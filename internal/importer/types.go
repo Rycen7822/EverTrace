@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"evertrace/internal/adapter"
@@ -287,6 +289,18 @@ type AdminBatchResult struct {
 	Replayed    bool             `json:"replayed,omitempty"`
 }
 
+type importerLiveConfig struct {
+	policy     config.SessionImportConfig
+	configHash [32]byte
+}
+
+func cloneSessionImportConfig(src config.SessionImportConfig) config.SessionImportConfig {
+	out := src
+	out.IncludePaths = slices.Clone(src.IncludePaths)
+	out.ExcludePaths = slices.Clone(src.ExcludePaths)
+	return out
+}
+
 // Dependencies bundles shared runtime dependencies for importer services.
 type Dependencies struct {
 	Store         *store.Store
@@ -301,6 +315,50 @@ type Dependencies struct {
 	AgyRootCheck  AgyRootChecker
 	Clock         func() time.Time
 	HomeDir       string
+
+	liveCfg atomic.Pointer[importerLiveConfig]
+}
+
+// UpdateLiveConfig atomically updates the hot-reloaded session import policy and
+// effective config hash without mutating the startup Policy/ConfigHash fields.
+func (d *Dependencies) UpdateLiveConfig(policy config.SessionImportConfig, configHash [32]byte) {
+	if d == nil {
+		return
+	}
+	d.liveCfg.Store(&importerLiveConfig{
+		policy:     cloneSessionImportConfig(policy),
+		configHash: configHash,
+	})
+}
+
+func (d *Dependencies) livePolicy() config.SessionImportConfig {
+	if d == nil {
+		return config.SessionImportConfig{}
+	}
+	if snap := d.liveCfg.Load(); snap != nil {
+		return snap.policy
+	}
+	return d.Policy
+}
+
+func (d *Dependencies) liveConfigHash() [32]byte {
+	if d == nil {
+		return [32]byte{}
+	}
+	if snap := d.liveCfg.Load(); snap != nil {
+		return snap.configHash
+	}
+	return d.ConfigHash
+}
+
+// LivePolicy returns a cloned snapshot of the active session import policy.
+func (d *Dependencies) LivePolicy() config.SessionImportConfig {
+	return cloneSessionImportConfig(d.livePolicy())
+}
+
+// LiveConfigHash returns the active effective config hash stamped onto jobs.
+func (d *Dependencies) LiveConfigHash() [32]byte {
+	return d.liveConfigHash()
 }
 
 func (d *Dependencies) now() time.Time {

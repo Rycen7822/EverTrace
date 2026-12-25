@@ -151,6 +151,9 @@ type Daemon struct {
 	watchRejectMu      sync.Mutex
 	lastWatchRejectKey string
 
+	// Optional test hook invoked in commitConfigAudit before persisting to SQLite.
+	commitConfigAuditHook func(config.ReloadAudit) error
+
 	// Pre-registered OS signal channel.
 	sigCh      <-chan os.Signal
 	ownedSigCh chan os.Signal
@@ -346,6 +349,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		Clock:         clkFn,
 		HomeDir:       homeDir,
 	}
+	d.importerDeps.UpdateLiveConfig(cfg.SessionImport, initialCfg.Hash())
 	d.catalogSvc = importer.NewCatalogService(d.importerDeps)
 	d.importWorker = importer.NewImportWorker(d.importerDeps)
 	d.importAdmin = importer.NewAdmin(d.importerDeps)
@@ -918,6 +922,7 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 		return
 	}
 	cfg := eff.Config()
+	hash := eff.Hash()
 	if d.logLevel != nil {
 		d.logLevel.Set(mapConfigLogLevel(cfg.Runtime.LogLevel))
 	}
@@ -938,6 +943,18 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 	if d.rerankClient != nil {
 		d.rerankClient.Reconfigure(cfg.Rerank, d.lookupEnv)
 	}
+	if d.importerDeps != nil {
+		d.importerDeps.UpdateLiveConfig(cfg.SessionImport, hash)
+	}
+	if d.procedureSvc != nil {
+		d.procedureSvc.UpdateLiveConfig(
+			cfg.Procedure.IncludeProbationary,
+			cfg.Procedure.StableMinOutcomeSupported,
+		)
+	}
+	if d.reviewSvc != nil {
+		d.reviewSvc.UpdateLiveConfig(hash, cfg.GlobalPromotion)
+	}
 	if d.recoverySvc != nil {
 		_ = d.recoverySvc.SetBudget(captureBudgetFromConfig(cfg.Recovery))
 	}
@@ -945,7 +962,7 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 		d.opsSvc.SetConfig(eff)
 	}
 	if d.mcpSvc != nil {
-		d.mcpSvc.UpdateConfig(cfg, eff.Hash())
+		d.mcpSvc.UpdateConfig(cfg, hash)
 	}
 }
 
@@ -1103,6 +1120,11 @@ func (d *Daemon) replayConfigAudit(ctx context.Context, req config.ReloadRequest
 // cfgMgr.serial -> cfgMgr.admission -> store.writerMu). Callers holding store.writerMu
 // must never call back into cfgMgr.Admit() or other Manager locking methods.
 func (d *Daemon) commitConfigAudit(ctx context.Context, audit config.ReloadAudit) error {
+	if d.commitConfigAuditHook != nil {
+		if err := d.commitConfigAuditHook(audit); err != nil {
+			return err
+		}
+	}
 	auditRaw, err := json.Marshal(audit)
 	if err != nil {
 		return err

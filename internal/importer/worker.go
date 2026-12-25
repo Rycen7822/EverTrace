@@ -222,7 +222,7 @@ func (w *ImportWorker) ProcessQueuedOnce(ctx context.Context, limit int) (int, e
 		selected = append(selected, activeJobs[i])
 	}
 
-	maxRunMiB := int64(w.deps.Policy.MaxBodyImportMiBPerRun)
+	maxRunMiB := int64(w.deps.livePolicy().MaxBodyImportMiBPerRun)
 	if maxRunMiB <= 0 {
 		maxRunMiB = DefaultMaxBodyImportMiBPerRun
 	}
@@ -310,7 +310,15 @@ func (w *ImportWorker) processOneJob(
 		return 0, true, nil
 	}
 
-	// Enforce read authorization before reading any transcript bytes.
+	// Enforce live workspace policy and read authorization before reading any transcript bytes.
+	if !w.deps.livePolicy().AllowsOptionalWorkspacePathWithHome(
+		strPtr(derefStr(sess.WorkspaceHint)),
+		w.deps.HomeDir,
+	) {
+		w.clearSessionCaches(sourceKey)
+		_ = w.failJobTerminal(ctx, job, sourceKey, sess, BodyStateBlockedUntrusted, "read_not_allowed")
+		return 0, true, nil
+	}
 	allowed, err := CheckSessionReadAllowed(ctx, w.deps.Store, *sess, meta, w.deps.Authority, w.deps.gitProbe())
 	if err != nil || !allowed {
 		w.clearSessionCaches(sourceKey)

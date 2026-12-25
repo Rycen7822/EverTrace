@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"evertrace/internal/codec"
@@ -376,6 +377,11 @@ func WithIncludeProbationary(include bool) Option {
 	}
 }
 
+type procedureLiveConfig struct {
+	includeProbationary       bool
+	stableMinOutcomeSupported uint32
+}
+
 // Service implements Router and full procedure usage, promotion, harm, quarantine,
 // review-hold, and rollback persistence against internal/store.
 type Service struct {
@@ -383,6 +389,7 @@ type Service struct {
 	clock                     func() int64
 	stableMinOutcomeSupported uint32
 	includeProbationary       bool
+	liveCfg                   atomic.Pointer[procedureLiveConfig]
 }
 
 var _ Router = (*Service)(nil)
@@ -400,6 +407,55 @@ func NewService(st *store.Store, opts ...Option) *Service {
 		}
 	}
 	return s
+}
+
+// UpdateLiveConfig atomically updates the hot-reloaded procedure routing and
+// promotion threshold settings without mutating startup fields.
+func (s *Service) UpdateLiveConfig(includeProbationary bool, stableMinOutcomeSupported uint32) {
+	if s == nil {
+		return
+	}
+	threshold := stableMinOutcomeSupported
+	if threshold < MinPromotionThreshold || threshold > MaxPromotionThreshold {
+		threshold = s.liveStableMinOutcomeSupported()
+		if threshold < MinPromotionThreshold || threshold > MaxPromotionThreshold {
+			threshold = DefaultPromotionThreshold
+		}
+	}
+	s.liveCfg.Store(&procedureLiveConfig{
+		includeProbationary:       includeProbationary,
+		stableMinOutcomeSupported: threshold,
+	})
+}
+
+func (s *Service) liveIncludeProbationary() bool {
+	if s == nil {
+		return false
+	}
+	if snap := s.liveCfg.Load(); snap != nil {
+		return snap.includeProbationary
+	}
+	return s.includeProbationary
+}
+
+func (s *Service) liveStableMinOutcomeSupported() uint32 {
+	if s == nil {
+		return DefaultPromotionThreshold
+	}
+	if snap := s.liveCfg.Load(); snap != nil {
+		return snap.stableMinOutcomeSupported
+	}
+	return s.stableMinOutcomeSupported
+}
+
+// LiveIncludeProbationary returns the active include_probationary setting.
+func (s *Service) LiveIncludeProbationary() bool {
+	return s.liveIncludeProbationary()
+}
+
+// LiveStableMinOutcomeSupported returns the active stable_min_outcome_supported threshold.
+func (s *Service) LiveStableMinOutcomeSupported() uint32 {
+	return s.liveStableMinOutcomeSupported()
 }
 
 func (s *Service) nowUS(override int64) int64 {
@@ -482,6 +538,7 @@ func (s *Service) RouteTracked(ctx context.Context, req TrackedRouteRequest) (Ro
 			mode = GuidanceGuardrailOnly
 		}
 
+		includeProbationary := s.liveIncludeProbationary()
 		routedItems := make([]RoutedProcedure, 0, len(req.CandidateRevisions))
 		for rank, revStr := range req.CandidateRevisions {
 			procRow, ok := procs[revStr]
@@ -489,7 +546,7 @@ func (s *Service) RouteTracked(ctx context.Context, req TrackedRouteRequest) (Ro
 				continue
 			}
 			pub := model.ProcedurePublicationState(procRow.PublicationState)
-			if !s.includeProbationary && pub == model.ProcedureActiveProbationary {
+			if !includeProbationary && pub == model.ProcedureActiveProbationary {
 				continue
 			}
 			var rev model.ProcedureRevision
@@ -730,6 +787,7 @@ func (s *Service) MatchUntracked(ctx context.Context, req UntrackedMatchRequest)
 		if err != nil {
 			return err
 		}
+		includeProbationary := s.liveIncludeProbationary()
 		cands := make([]UntrackedCandidate, 0, len(req.CandidateRevisions))
 		for rank, revStr := range req.CandidateRevisions {
 			row, ok := procs[revStr]
@@ -737,7 +795,7 @@ func (s *Service) MatchUntracked(ctx context.Context, req UntrackedMatchRequest)
 				continue
 			}
 			pub := model.ProcedurePublicationState(row.PublicationState)
-			if !s.includeProbationary && pub == model.ProcedureActiveProbationary {
+			if !includeProbationary && pub == model.ProcedureActiveProbationary {
 				continue
 			}
 			var rev model.ProcedureRevision
@@ -778,10 +836,11 @@ func (s *Service) BridgeFromDigests(ctx context.Context, authRevs, digestRefs ma
 		if err != nil {
 			return err
 		}
+		includeProbationary := s.liveIncludeProbationary()
 		cands := make([]BridgeCandidate, 0, len(procs))
 		for _, row := range procs {
 			pub := model.ProcedurePublicationState(row.PublicationState)
-			if !s.includeProbationary && pub == model.ProcedureActiveProbationary {
+			if !includeProbationary && pub == model.ProcedureActiveProbationary {
 				continue
 			}
 			var rev model.ProcedureRevision
@@ -998,7 +1057,7 @@ func (s *Service) AdvanceUsage(ctx context.Context, req AdvanceUsageRequest) (Ad
 	}
 	threshold := req.StableMinOutcomeSupported
 	if threshold == 0 {
-		threshold = s.stableMinOutcomeSupported
+		threshold = s.liveStableMinOutcomeSupported()
 	}
 	if err := ValidatePromotionThreshold(threshold); err != nil {
 		return AdvanceUsageResult{}, err

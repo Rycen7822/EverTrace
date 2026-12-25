@@ -351,12 +351,13 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 	}
 
 	// Enforce workspace policy.
+	pol := a.deps.livePolicy()
 	wsHint := derefStr(sess.WorkspaceHint)
 	if wsHint != "" {
-		if !a.deps.Policy.AllowsWorkspacePathWithHome(wsHint, a.deps.HomeDir) {
+		if !pol.AllowsWorkspacePathWithHome(wsHint, a.deps.HomeDir) {
 			return false, ErrUnavailable
 		}
-	} else if a.deps.Policy.OptInOnly {
+	} else if pol.OptInOnly {
 		return false, ErrUnavailable
 	}
 
@@ -530,7 +531,9 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 		if err := tx.UpsertSession(*live); err != nil {
 			return err
 		}
-		if _, err := enqueueSessionImportJob(tx, live.SourceKey, live.SourceRevision, live.FileSize, a.deps.ConfigHash, nowUS); err != nil {
+		if _, err := enqueueSessionImportJob(
+			tx, live.SourceKey, live.SourceRevision, live.FileSize, a.deps.liveConfigHash(), nowUS,
+		); err != nil {
 			return err
 		}
 		didChange = true

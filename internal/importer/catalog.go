@@ -247,11 +247,7 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 	root, err := security.OpenExternalSource(loc.RootDir)
 	if err != nil {
 		// If the root exists or ancestor chain is safe and transcript hasn't been created yet.
-		if req.AllowPending && safePendingSessionAncestor(canonicalAbs) {
-			c.registerPendingFresh(req.HostKind, loc.SessionID, canonicalAbs, req.Cwd, req.HasParentSession)
-			return ObserveSourceResult{Status: ObservePendingFresh}, nil
-		}
-		return ObserveSourceResult{}, ErrUnavailable
+		return c.observePendingFresh(req, loc.SessionID, canonicalAbs)
 	}
 	defer root.Close()
 
@@ -260,11 +256,7 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 		return ObserveSourceResult{}, mapConfinedErr(err)
 	}
 	if fileID == nil {
-		if req.AllowPending && safePendingSessionAncestor(canonicalAbs) {
-			c.registerPendingFresh(req.HostKind, loc.SessionID, canonicalAbs, req.Cwd, req.HasParentSession)
-			return ObserveSourceResult{Status: ObservePendingFresh}, nil
-		}
-		return ObserveSourceResult{}, ErrUnavailable
+		return c.observePendingFresh(req, loc.SessionID, canonicalAbs)
 	}
 
 	// Merge any pending fresh state (sticky has_parent_session & fallback cwd).
@@ -393,11 +385,12 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 	}
 
 	// Policy check: auto_track_active + include/exclude/opt_in_only.
+	pol := c.deps.livePolicy()
 	var wsPtr *string
 	if cand.WorkspaceHint != "" {
 		wsPtr = &cand.WorkspaceHint
 	}
-	if !c.deps.Policy.AutoTrackActive || !c.deps.Policy.AllowsOptionalWorkspacePathWithHome(wsPtr, c.deps.HomeDir) {
+	if !pol.AutoTrackActive || !pol.AllowsOptionalWorkspacePathWithHome(wsPtr, c.deps.HomeDir) {
 		bodyState, err := c.persistPassiveSession(ctx, cand, oldSess, loc.RootDir, BodyStateNotImported, "policy_excluded", view, nil)
 		if err != nil {
 			return ObserveSourceResult{}, err
@@ -654,7 +647,9 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 					return err
 				}
 				if shouldQueue {
-					q, err := enqueueSessionImportJob(tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, c.deps.ConfigHash, nowUS)
+					q, err := enqueueSessionImportJob(
+						tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, c.deps.liveConfigHash(), nowUS,
+					)
 					if err != nil {
 						return err
 					}
@@ -769,7 +764,9 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 				return err
 			}
 			if shouldQueue {
-				q, err := enqueueSessionImportJob(tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, c.deps.ConfigHash, nowUS)
+				q, err := enqueueSessionImportJob(
+					tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, c.deps.liveConfigHash(), nowUS,
+				)
 				if err != nil {
 					return err
 				}
@@ -858,6 +855,29 @@ func (c *CatalogService) ensureAGYRootSession(ctx context.Context, brainRoot, se
 			}
 		}
 	}
+}
+
+func (c *CatalogService) observePendingFresh(
+	req ObserveSourceReq,
+	sessionID string,
+	canonicalAbs string,
+) (ObserveSourceResult, error) {
+	if !req.AllowPending || !safePendingSessionAncestor(canonicalAbs) {
+		return ObserveSourceResult{}, ErrUnavailable
+	}
+	pol := c.deps.livePolicy()
+	var wsPtr *string
+	if req.Cwd != "" {
+		wsPtr = &req.Cwd
+	}
+	if !pol.AutoTrackActive || !pol.AllowsOptionalWorkspacePathWithHome(wsPtr, c.deps.HomeDir) {
+		return ObserveSourceResult{
+			Status:          ObservePassive,
+			ObservedPassive: true,
+		}, nil
+	}
+	c.registerPendingFresh(req.HostKind, sessionID, canonicalAbs, req.Cwd, req.HasParentSession)
+	return ObserveSourceResult{Status: ObservePendingFresh}, nil
 }
 
 func (c *CatalogService) persistPassiveSession(
@@ -1651,7 +1671,12 @@ func (c *CatalogService) applyCatalogUpdate(
 					meta.BodyStateReason = "trust_restored"
 				}
 
+				policyAllowsWS := c.deps.livePolicy().AllowsOptionalWorkspacePathWithHome(
+					strPtr(derefStr(sess.WorkspaceHint)),
+					c.deps.HomeDir,
+				)
 				canAutoQueueLive := !sess.IsSubagent && !liveRevoked && !localDisc.Untrusted &&
+					policyAllowsWS &&
 					sess.BodyState != BodyStateSourceReplaced &&
 					sess.WorkspaceResolutionKind != WorkspaceResolutionUnavailable &&
 					sess.WorkspaceResolutionKind != WorkspaceResolutionAmbiguous &&
@@ -1677,7 +1702,9 @@ func (c *CatalogService) applyCatalogUpdate(
 				return err
 			}
 			if shouldQueue {
-				q, err := enqueueSessionImportJob(tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, c.deps.ConfigHash, nowUS)
+				q, err := enqueueSessionImportJob(
+					tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, c.deps.liveConfigHash(), nowUS,
+				)
 				if err != nil {
 					return err
 				}
@@ -1922,6 +1949,12 @@ func (c *CatalogService) RefreshActive(ctx context.Context) (RefreshStats, error
 				if isSessionRevoked(*live) || !IsActiveProspectiveSession(*live, liveMeta, readyKinds) {
 					return nil
 				}
+				if !c.deps.livePolicy().AllowsOptionalWorkspacePathWithHome(
+					strPtr(derefStr(live.WorkspaceHint)),
+					c.deps.HomeDir,
+				) {
+					return nil
+				}
 				if live.SourceRevision != origSess.SourceRevision || live.BodyState == BodyStateSourceReplaced {
 					return nil
 				}
@@ -1945,7 +1978,9 @@ func (c *CatalogService) RefreshActive(ctx context.Context) (RefreshStats, error
 				if err := tx.UpsertSession(*live); err != nil {
 					return err
 				}
-				q, err := enqueueSessionImportJob(tx, live.SourceKey, live.SourceRevision, live.FileSize, c.deps.ConfigHash, nowUS)
+				q, err := enqueueSessionImportJob(
+					tx, live.SourceKey, live.SourceRevision, live.FileSize, c.deps.liveConfigHash(), nowUS,
+				)
 				if err != nil {
 					return err
 				}

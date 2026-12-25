@@ -5,6 +5,7 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"evertrace/internal/canonical"
@@ -205,6 +206,11 @@ func WithReviewAccessChecker(ac ReviewAccessChecker) ReviewOption {
 	}
 }
 
+type reviewLiveConfig struct {
+	configHash      [32]byte
+	globalPromotion config.GlobalPromotionConfig
+}
+
 // ReviewService implements Governance Shard G1: proposal FSM, Web review actions
 // (Accept/Merge/Edit-and-Accept/Reject/Defer/Recheck), Web Atom & Seeded Runbook
 // authoring, MCP add/organize, live core_memberships & support_contracts, and
@@ -215,6 +221,7 @@ type ReviewService struct {
 	deviceKey       *security.DeviceKey
 	configHash      [32]byte
 	globalPromotion config.GlobalPromotionConfig
+	liveCfg         atomic.Pointer[reviewLiveConfig]
 	access          ReviewAccessChecker
 
 	// Test hook invoked right before entering WithWriteTx on each optimistic
@@ -239,6 +246,48 @@ func NewReviewService(st *store.Store, opts ...ReviewOption) *ReviewService {
 		}
 	}
 	return svc
+}
+
+// UpdateLiveConfig atomically updates the hot-reloaded effective config hash
+// and global promotion policy without mutating immutable startup fields.
+func (s *ReviewService) UpdateLiveConfig(configHash [32]byte, gp config.GlobalPromotionConfig) {
+	if s == nil {
+		return
+	}
+	s.liveCfg.Store(&reviewLiveConfig{
+		configHash:      configHash,
+		globalPromotion: gp,
+	})
+}
+
+func (s *ReviewService) liveConfigHash() [32]byte {
+	if s == nil {
+		return [32]byte{}
+	}
+	if snap := s.liveCfg.Load(); snap != nil {
+		return snap.configHash
+	}
+	return s.configHash
+}
+
+func (s *ReviewService) liveGlobalPromotion() config.GlobalPromotionConfig {
+	if s == nil {
+		return config.GlobalPromotionConfig{}
+	}
+	if snap := s.liveCfg.Load(); snap != nil {
+		return snap.globalPromotion
+	}
+	return s.globalPromotion
+}
+
+// LiveConfigHash returns the active effective config hash snapshot.
+func (s *ReviewService) LiveConfigHash() [32]byte {
+	return s.liveConfigHash()
+}
+
+// LiveGlobalPromotion returns the active global promotion policy snapshot.
+func (s *ReviewService) LiveGlobalPromotion() config.GlobalPromotionConfig {
+	return s.liveGlobalPromotion()
 }
 
 func (s *ReviewService) revNowUS() int64 {
