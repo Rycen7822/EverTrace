@@ -23,6 +23,7 @@ import (
 	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/agy"
 	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/hostwire/pi"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
@@ -51,7 +52,6 @@ type pretoolBudgetMode uint8
 const (
 	budgetKnownShell pretoolBudgetMode = iota
 	budgetKnownNonShell
-	budgetRawPayload
 )
 
 type flushWriter interface {
@@ -527,26 +527,6 @@ func checkPretoolBudgetOrBlock(
 			}
 		}
 		return true
-	case budgetRawPayload:
-		var shellCmd string
-		var hasShell bool
-		switch hostKind {
-		case codex.HostPi:
-			if parsed, ok := pi.ParsePretoolPayload(payload); ok && parsed.Kind == pi.PretoolBash {
-				shellCmd = parsed.Command
-				hasShell = true
-			}
-		case codex.HostAgy:
-			if parsed, ok := agy.ParsePretoolPayload(payload); ok && parsed.Kind == agy.PretoolRunCommand {
-				shellCmd = parsed.Command
-				hasShell = true
-			}
-		}
-		if hasShell && len(shellCmd) > pi.MaxCommandBytes {
-			check = pi.BashInputExceedsClassifierBudget
-		} else {
-			check = pi.BashInputClassifiable
-		}
 	}
 
 	if check == pi.BashInputClassifiable {
@@ -847,14 +827,7 @@ func dispatchCaptureInput(
 	hostKind := hostKindForSource(input.SourceKind)
 	isPreTool := input.EventKind == "pre_tool_use"
 	if (hostKind == codex.HostPi || hostKind == codex.HostAgy) && isPreTool && snap.RecoveryGate == hostwire.RecoveryGateActive {
-		if !checkPretoolBudgetOrBlock(hostKind, input.Payload, budgetRawPayload, out) {
-			return nil
-		}
-		cwd, _ := os.Getwd()
-		if !recoveryCandidateMatches(hostKind, snap, input.Payload, cwd) {
-			return emitRecoveryAllow(hostKind, out)
-		}
-		return executeRecoveryBarrier(hostKind, snap, started, out)
+		return dispatchCapturePretoolRecovery(hostKind, snap, input.Payload, started, out)
 	}
 	if hostKind == codex.HostCodex && isPreTool && input.Lifecycle != nil {
 		if cue, ok := selectCodexRecallCue(
@@ -885,6 +858,146 @@ func dispatchCaptureInput(
 		}
 	}
 	return nil
+}
+
+func dispatchCapturePretoolRecovery(
+	hostKind codex.NativeHostKind,
+	snap *hostwire.RuntimeSnapshot,
+	payload string,
+	started time.Time,
+	out flushWriter,
+) error {
+	obj, objErr := jsonscan.DecodeExactJSONObject([]byte(payload))
+	if objErr != nil {
+		return emitRecoveryBlock(hostKind, out, denyReasonInvalidTool)
+	}
+
+	if hostKind == codex.HostPi {
+		parsed, ok := pi.ParsePretoolPayload(payload)
+		if !ok {
+			if extractPayloadToolName(obj, false) == "bash" {
+				return emitRecoveryBlock(codex.HostPi, out, denyReasonPiBashTrunc)
+			}
+			return emitRecoveryBlock(codex.HostPi, out, denyReasonInvalidTool)
+		}
+		if hasInvalidPayloadCwd(obj) {
+			return emitRecoveryBlock(codex.HostPi, out, denyReasonInvalidTool)
+		}
+		if parsed.Kind == pi.PretoolReadOnly {
+			return emitRecoveryAllow(codex.HostPi, out)
+		}
+		if payloadHasTruncatedToolInput(obj) {
+			reason := denyReasonPiToolTrunc
+			if parsed.Kind == pi.PretoolBash {
+				reason = denyReasonPiBashTrunc
+			}
+			return emitRecoveryBlock(codex.HostPi, out, reason)
+		}
+		if parsed.Kind == pi.PretoolBash && len(parsed.Command) > pi.MaxCommandBytes {
+			return emitRecoveryBlock(codex.HostPi, out, denyReasonPiBashBudget)
+		}
+		cwd, ok := resolveCapturePayloadCwd(obj, parsed.Cwd, parsed.HasCwd)
+		if !ok {
+			return emitRecoveryBlock(codex.HostPi, out, denyReasonInvalidTool)
+		}
+		if !recoveryCandidateMatches(codex.HostPi, snap, payload, cwd) {
+			return emitRecoveryAllow(codex.HostPi, out)
+		}
+		return executeRecoveryBarrier(codex.HostPi, snap, started, out)
+	}
+
+	parsed, ok := agy.ParsePretoolPayload(payload)
+	if !ok {
+		switch extractPayloadToolName(obj, true) {
+		case "run_command":
+			return emitRecoveryBlock(codex.HostAgy, out, denyReasonAgyCmdTrunc)
+		case "edit_file", "write_file":
+			return emitRecoveryBlock(codex.HostAgy, out, denyReasonAgyFileBad)
+		default:
+			return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
+		}
+	}
+	if hasInvalidPayloadCwd(obj) {
+		return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
+	}
+	if parsed.Kind == agy.PretoolReadOnly {
+		return emitRecoveryAllow(codex.HostAgy, out)
+	}
+	if payloadHasTruncatedToolInput(obj) {
+		reason := denyReasonInvalidTool
+		if parsed.Kind == agy.PretoolRunCommand {
+			reason = denyReasonAgyCmdTrunc
+		}
+		return emitRecoveryBlock(codex.HostAgy, out, reason)
+	}
+	if parsed.Kind == agy.PretoolRunCommand && len(parsed.Command) > pi.MaxCommandBytes {
+		return emitRecoveryBlock(codex.HostAgy, out, denyReasonAgyCmdBudget)
+	}
+	cwd, ok := resolveCapturePayloadCwd(obj, parsed.Cwd, parsed.HasCwd)
+	if !ok {
+		return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
+	}
+	if !recoveryCandidateMatches(codex.HostAgy, snap, payload, cwd) {
+		return emitRecoveryAllow(codex.HostAgy, out)
+	}
+	return executeRecoveryBarrier(codex.HostAgy, snap, started, out)
+}
+
+func extractPayloadToolName(obj map[string]json.RawMessage, checkToolCall bool) string {
+	if checkToolCall {
+		if rawTC, exists := obj["toolCall"]; exists {
+			if tcObj, err := jsonscan.DecodeExactJSONObject(rawTC); err == nil {
+				if rawName, ok := tcObj["name"]; ok {
+					if name, ok := jsonscan.DecodeJSONStringExact(rawName); ok {
+						return name
+					}
+				}
+			}
+		}
+	}
+	if rawName, exists := obj["tool_name"]; exists {
+		if name, ok := jsonscan.DecodeJSONStringExact(rawName); ok {
+			return name
+		}
+	}
+	return ""
+}
+
+func hasInvalidPayloadCwd(obj map[string]json.RawMessage) bool {
+	rawCwd, exists := obj["cwd"]
+	if !exists {
+		return false
+	}
+	cwd, ok := jsonscan.DecodeJSONStringExact(rawCwd)
+	return !ok || !codex.ValidLexicalAbsolutePath(cwd)
+}
+
+func resolveCapturePayloadCwd(obj map[string]json.RawMessage, parsedCwd string, hasParsedCwd bool) (string, bool) {
+	if hasInvalidPayloadCwd(obj) {
+		return "", false
+	}
+	if hasParsedCwd {
+		return parsedCwd, true
+	}
+	cwd, err := os.Getwd()
+	if err != nil || !codex.ValidLexicalAbsolutePath(cwd) {
+		return "", false
+	}
+	return cwd, true
+}
+
+func payloadHasTruncatedToolInput(obj map[string]json.RawMessage) bool {
+	if rawInput, exists := obj["tool_input"]; exists && pi.IsTruncatedToolInput(rawInput) {
+		return true
+	}
+	if rawTC, exists := obj["toolCall"]; exists {
+		if tcObj, err := jsonscan.DecodeExactJSONObject(rawTC); err == nil {
+			if rawArgs, exists := tcObj["args"]; exists && pi.IsTruncatedToolInput(rawArgs) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func validOversizedText(value string, maxBytes int) bool {
