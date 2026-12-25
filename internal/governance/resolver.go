@@ -1,9 +1,9 @@
 package governance
 
 import (
+	"cmp"
 	"slices"
 
-	"evertrace/internal/canonical"
 	"evertrace/internal/model"
 )
 
@@ -151,44 +151,61 @@ func ResolveNormative(atoms []model.Atom, rctx ResolverContext) []NormativeResol
 	remaining := eligible[:0]
 	for _, atom := range eligible {
 		if _, shadowed := explicitlyShadowed[atom.RevisionID]; shadowed {
-			if states[atom.RevisionID] == NormativeActive {
-				states[atom.RevisionID] = NormativeShadowed
-			}
+			states[atom.RevisionID] = NormativeShadowed
 			continue
 		}
 		remaining = append(remaining, atom)
 	}
-	for rev := range explicitlyShadowed {
-		if states[rev] == NormativeActive {
-			states[rev] = NormativeShadowed
-		}
-	}
 
-	groups := make(map[string][]model.Atom)
-	groupOrder := make([]string, 0, len(remaining))
+	type normBucketKey struct {
+		kind      model.AtomKind
+		subject   string
+		predicate string
+		hasObj    bool
+		obj       string
+	}
+	type normGroup struct {
+		key   model.NormativeKey
+		atoms []model.Atom
+	}
+	buckets := make(map[normBucketKey][]*normGroup)
+	var groups []*normGroup
 	for _, atom := range remaining {
-		key := revNormativeGroupKey(model.NormativeKeyFromAtom(atom))
-		if _, exists := groups[key]; !exists {
-			groupOrder = append(groupOrder, key)
+		k := model.NormativeKeyFromAtom(atom)
+		bk := normBucketKey{kind: k.Kind, subject: k.Subject, predicate: k.Predicate}
+		if k.Object != nil {
+			bk.hasObj = true
+			bk.obj = *k.Object
 		}
-		groups[key] = append(groups[key], atom)
+		var target *normGroup
+		for _, g := range buckets[bk] {
+			if g.key.Equal(k) {
+				target = g
+				break
+			}
+		}
+		if target == nil {
+			target = &normGroup{key: k}
+			buckets[bk] = append(buckets[bk], target)
+			groups = append(groups, target)
+		}
+		target.atoms = append(target.atoms, atom)
 	}
 
-	for _, key := range groupOrder {
-		group := groups[key]
-		if len(group) <= 1 {
+	for _, g := range groups {
+		if len(g.atoms) <= 1 {
 			continue
 		}
 		var winSpec, winAuth uint8
-		for i, atom := range group {
+		for i, atom := range g.atoms {
 			sp, au := atom.NormativeRank()
-			if i == 0 || revCompareNormativeRank(sp, au, winSpec, winAuth) > 0 {
+			if i == 0 || cmp.Or(cmp.Compare(sp, winSpec), cmp.Compare(au, winAuth)) > 0 {
 				winSpec, winAuth = sp, au
 			}
 		}
-		for _, atom := range group {
+		for _, atom := range g.atoms {
 			sp, au := atom.NormativeRank()
-			if revCompareNormativeRank(sp, au, winSpec, winAuth) < 0 {
+			if cmp.Or(cmp.Compare(sp, winSpec), cmp.Compare(au, winAuth)) < 0 {
 				states[atom.RevisionID] = NormativeShadowed
 			}
 		}
@@ -262,49 +279,6 @@ func revNormativePrecondition(atom model.Atom, rctx ResolverContext) NormativeRe
 	default:
 		return NormativeApplicabilityUnknown
 	}
-}
-
-func revCompareNormativeRank(specA, authA, specB, authB uint8) int {
-	if specA != specB {
-		if specA < specB {
-			return -1
-		}
-		return 1
-	}
-	if authA != authB {
-		if authA < authB {
-			return -1
-		}
-		return 1
-	}
-	return 0
-}
-
-func revNormativeGroupKey(k model.NormativeKey) string {
-	objVal := canonical.Null()
-	if k.Object != nil {
-		objVal = canonical.String(*k.Object)
-	}
-	quals := make([]canonical.Value, len(k.Qualifiers))
-	for i, q := range k.Qualifiers {
-		quals[i] = canonical.Map(
-			canonical.Entry("name", canonical.String(q.Name)),
-			canonical.Entry("value", canonical.String(q.Value)),
-		)
-	}
-	refs := make([]canonical.Value, len(k.CriticalRevisionRefs))
-	for i, r := range k.CriticalRevisionRefs {
-		refs[i] = canonical.String(r.String())
-	}
-	b, _ := canonical.Encode("normative_key_v1", 1, canonical.Map(
-		canonical.Entry("kind", canonical.String(string(k.Kind))),
-		canonical.Entry("subject", canonical.String(k.Subject)),
-		canonical.Entry("predicate", canonical.String(k.Predicate)),
-		canonical.Entry("object", objVal),
-		canonical.Entry("qualifiers", canonical.Seq(quals...)),
-		canonical.Entry("critical_revision_refs", canonical.Seq(refs...)),
-	))
-	return string(b)
 }
 
 // ResolveDescriptive resolves descriptive atoms under scope, validity, support,

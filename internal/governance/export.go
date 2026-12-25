@@ -510,10 +510,7 @@ type expSnapshot struct {
 
 func (s *OpsService) expResolveSelection(ctx context.Context, selections []ipc.HumanExportSelection) (*expSnapshot, error) {
 	snap := &expSnapshot{
-		dependencies:   make(map[string][]expObject),
-		deletedTargets: make(map[string]struct{}),
-		purgedRepos:    make(map[string]struct{}),
-		suppressedRefs: make(map[string]struct{}),
+		dependencies: make(map[string][]expObject),
 	}
 
 	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -523,27 +520,13 @@ func (s *OpsService) expResolveSelection(ctx context.Context, selections []ipc.H
 		}
 		snap.frontier = opsUint64(meta.SeqCounter)
 
-		dels, err := rx.ListObjectDeletions()
+		ts, err := govLoadTombstoneSets(rx)
 		if err != nil {
 			return expFailure{kind: expFailCorrupt, msg: err.Error()}
 		}
-		for _, d := range dels {
-			snap.deletedTargets[d.TargetKind+":"+d.TargetID] = struct{}{}
-		}
-		purges, err := rx.ListScopePurges()
-		if err != nil {
-			return expFailure{kind: expFailCorrupt, msg: err.Error()}
-		}
-		for _, p := range purges {
-			snap.purgedRepos[p.RepositoryID] = struct{}{}
-		}
-		supps, err := rx.ListSuppressionHashes()
-		if err != nil {
-			return expFailure{kind: expFailCorrupt, msg: err.Error()}
-		}
-		for _, sh := range supps {
-			snap.suppressedRefs[sh.RefHash] = struct{}{}
-		}
+		snap.deletedTargets = ts.deletedTargets
+		snap.purgedRepos = ts.purgedRepos
+		snap.suppressedRefs = ts.suppressedSet
 
 		byKey := make(map[string]expObject, len(selections))
 		orderKeys := make([]string, 0, len(selections))
@@ -774,65 +757,105 @@ func expLookupAnyObject(conn *sqlite3.Conn, ref string) (expObject, error) {
 	return expLookupObject(conn, ref, false)
 }
 
+type expTableSpec struct {
+	kind           string
+	query          string
+	singleArg      bool
+	hasIsCurrent   bool
+	checkAmbiguous bool
+	miscGroup      bool
+}
+
+var expTableSpecs = []expTableSpec{
+	{
+		kind:           "atom",
+		query:          `SELECT atom_id, revision_id, is_current, repository_id, worktree_id, task_id, lifecycle_status, NULL, support_state, updated_seq, payload_json FROM atoms WHERE (atom_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		hasIsCurrent:   true,
+		checkAmbiguous: true,
+	},
+	{
+		kind:           "procedure",
+		query:          `SELECT procedure_id, revision_id, is_current, repository_id, worktree_id, NULL, NULL, publication_state, support_state, updated_seq, payload_json FROM procedures WHERE (procedure_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		hasIsCurrent:   true,
+		checkAmbiguous: true,
+	},
+	{
+		kind:           "proposal",
+		query:          `SELECT proposal_id, proposal_revision_id, is_current, repository_id, worktree_id, task_id, status, NULL, NULL, updated_seq, payload_json FROM proposals WHERE (proposal_id = ? AND is_current = 1) OR proposal_revision_id = ? LIMIT 2`,
+		hasIsCurrent:   true,
+		checkAmbiguous: true,
+	},
+	{
+		kind:         "core_membership",
+		query:        `SELECT core_membership_id, membership_revision_id, is_current, repository_id, NULL, NULL, CASE WHEN active != 0 THEN 'active' ELSE 'inactive' END, NULL, NULL, updated_seq, payload_json FROM core_memberships WHERE (core_membership_id = ? AND is_current = 1) OR membership_revision_id = ? LIMIT 2`,
+		hasIsCurrent: true,
+	},
+	{
+		kind:      "semantic_digest",
+		query:     `SELECT semantic_digest_id, semantic_digest_id, 1, repository_id, worktree_id, task_id, status, NULL, NULL, updated_seq, payload_json FROM semantic_digests WHERE semantic_digest_id = ?`,
+		singleArg: true,
+	},
+	{
+		kind:         "task",
+		query:        `SELECT task_id, revision_id, is_current, NULL, NULL, NULL, lifecycle, NULL, NULL, updated_seq, payload_json FROM tasks WHERE (task_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		hasIsCurrent: true,
+	},
+	{
+		kind:         "work_episode",
+		query:        `SELECT episode_id, revision_id, is_current, repository_id, worktree_id, task_id, lifecycle_status, NULL, NULL, updated_seq, payload_json FROM work_episodes WHERE (episode_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		hasIsCurrent: true,
+	},
+	{
+		kind:         "workstream",
+		query:        `SELECT workstream_id, revision_id, is_current, repository_id, worktree_id, task_id, status, NULL, NULL, updated_seq, payload_json FROM workstreams WHERE (workstream_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		hasIsCurrent: true,
+	},
+	{
+		kind:      "repository",
+		query:     `SELECT repository_id, repository_id || '@' || repository_revision, 1, repository_id, NULL, NULL, NULL, NULL, NULL, updated_seq, payload_json FROM repositories WHERE repository_id = ?`,
+		singleArg: true,
+		miscGroup: true,
+	},
+	{
+		kind:      "worktree",
+		query:     `SELECT worktree_id, worktree_id || '@' || worktree_revision, 1, repository_id, worktree_id, NULL, lifecycle, NULL, NULL, updated_seq, payload_json FROM worktrees WHERE worktree_id = ? AND is_current = 1`,
+		singleArg: true,
+		miscGroup: true,
+	},
+	{
+		kind:         "work_artifact",
+		query:        `SELECT work_artifact_id, revision_id, is_current, repository_id, worktree_id, task_id, payload_status, NULL, NULL, updated_seq, payload_json FROM work_artifacts WHERE (work_artifact_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
+		hasIsCurrent: true,
+		miscGroup:    true,
+	},
+	{
+		kind:         "work_attempt",
+		query:        `SELECT attempt_id, revision_id, is_current, repository_id, worktree_id, task_id, lifecycle_status, NULL, NULL, updated_seq, payload_json FROM work_attempts WHERE (attempt_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
+		hasIsCurrent: true,
+		miscGroup:    true,
+	},
+}
+
 func expLookupObject(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, error) {
 	var matches []expObject
+	miscMatched := false
 
-	// 1. atoms
-	if obj, ok, err := expQueryAtom(conn, ref, requireCurrent); err != nil {
-		return expObject{}, err
-	} else if ok {
-		matches = append(matches, obj)
+	for _, spec := range expTableSpecs {
+		if spec.miscGroup && miscMatched {
+			continue
+		}
+		obj, ok, err := expQueryTableSpec(conn, spec, ref, requireCurrent)
+		if err != nil {
+			return expObject{}, err
+		}
+		if ok {
+			matches = append(matches, obj)
+			if spec.miscGroup {
+				miscMatched = true
+			}
+		}
 	}
-	// 2. procedures
-	if obj, ok, err := expQueryProcedure(conn, ref, requireCurrent); err != nil {
-		return expObject{}, err
-	} else if ok {
-		matches = append(matches, obj)
-	}
-	// 3. proposals
-	if obj, ok, err := expQueryProposal(conn, ref, requireCurrent); err != nil {
-		return expObject{}, err
-	} else if ok {
-		matches = append(matches, obj)
-	}
-	// 4. core_memberships
-	if obj, ok, err := expQueryCoreMembership(conn, ref, requireCurrent); err != nil {
-		return expObject{}, err
-	} else if ok {
-		matches = append(matches, obj)
-	}
-	// 5. semantic_digests
-	if obj, ok, err := expQueryDigest(conn, ref); err != nil {
-		return expObject{}, err
-	} else if ok {
-		matches = append(matches, obj)
-	}
-	// 6. source_records (obs: or src:)
 	if obj, ok, err := expQuerySourceRecord(conn, ref); err != nil {
-		return expObject{}, err
-	} else if ok {
-		matches = append(matches, obj)
-	}
-	// 7. tasks
-	if obj, ok, err := expQueryTask(conn, ref, requireCurrent); err != nil {
-		return expObject{}, err
-	} else if ok {
-		matches = append(matches, obj)
-	}
-	// 8. work_episodes
-	if obj, ok, err := expQueryEpisode(conn, ref, requireCurrent); err != nil {
-		return expObject{}, err
-	} else if ok {
-		matches = append(matches, obj)
-	}
-	// 9. workstreams
-	if obj, ok, err := expQueryWorkstream(conn, ref, requireCurrent); err != nil {
-		return expObject{}, err
-	} else if ok {
-		matches = append(matches, obj)
-	}
-	// 10. repositories / worktrees / work_artifacts / result_evidence / work_attempts
-	if obj, ok, err := expQueryWorkMisc(conn, ref, requireCurrent); err != nil {
 		return expObject{}, err
 	} else if ok {
 		matches = append(matches, obj)
@@ -844,172 +867,41 @@ func expLookupObject(conn *sqlite3.Conn, ref string, requireCurrent bool) (expOb
 	return matches[0], nil
 }
 
-func expQueryAtom(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, bool, error) {
-	q := `SELECT atom_id, revision_id, is_current, repository_id, worktree_id, task_id, lifecycle_status, support_state, updated_seq, payload_json
-	      FROM atoms WHERE (atom_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`
-	stmt, _, err := conn.Prepare(q)
+func expQueryTableSpec(conn *sqlite3.Conn, spec expTableSpec, ref string, requireCurrent bool) (expObject, bool, error) {
+	stmt, _, err := conn.Prepare(spec.query)
 	if err != nil {
 		return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
 	}
 	defer stmt.Close()
 	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
+	if !spec.singleArg {
+		stmt.BindText(2, ref)
+	}
 	if !stmt.Step() {
 		return expObject{}, false, stmt.Err()
 	}
-	isCur := stmt.ColumnInt64(2) != 0
-	if requireCurrent && !isCur {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "selected atom revision is not current"}
+	if spec.hasIsCurrent && requireCurrent && stmt.ColumnInt64(2) == 0 {
+		return expObject{}, false, expFailure{kind: expFailConflict, msg: "selected " + spec.kind + " revision is not current"}
 	}
-	lc := stmt.ColumnText(6)
+	objID := stmt.ColumnText(0)
 	obj := expObject{
-		StableKey:    "atom:" + stmt.ColumnText(0),
-		Kind:         "atom",
-		ObjectID:     stmt.ColumnText(0),
+		StableKey:    spec.kind + ":" + objID,
+		Kind:         spec.kind,
+		ObjectID:     objID,
 		RevisionID:   stmt.ColumnText(1),
-		RepositoryID: expNullText(stmt, 3),
-		WorktreeID:   expNullText(stmt, 4),
-		TaskID:       expNullText(stmt, 5),
-		Lifecycle:    &lc,
-		Support:      expNullText(stmt, 7),
-		UpdatedSeq:   stmt.ColumnInt64(8),
-		PayloadJSON:  stmt.ColumnText(9),
+		RepositoryID: govNullText(stmt, 3),
+		WorktreeID:   govNullText(stmt, 4),
+		TaskID:       govNullText(stmt, 5),
+		Lifecycle:    govNullText(stmt, 6),
+		Publication:  govNullText(stmt, 7),
+		Support:      govNullText(stmt, 8),
+		UpdatedSeq:   stmt.ColumnInt64(9),
+		PayloadJSON:  stmt.ColumnText(10),
 	}
-	if stmt.Step() {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "ambiguous atom ref"}
+	if spec.checkAmbiguous && stmt.Step() {
+		return expObject{}, false, expFailure{kind: expFailConflict, msg: "ambiguous " + spec.kind + " ref"}
 	}
 	return obj, true, stmt.Err()
-}
-
-func expQueryProcedure(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, bool, error) {
-	q := `SELECT procedure_id, revision_id, is_current, repository_id, worktree_id, publication_state, support_state, updated_seq, payload_json
-	      FROM procedures WHERE (procedure_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
-	if !stmt.Step() {
-		return expObject{}, false, stmt.Err()
-	}
-	if requireCurrent && stmt.ColumnInt64(2) == 0 {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "selected procedure revision is not current"}
-	}
-	pub := stmt.ColumnText(5)
-	obj := expObject{
-		StableKey:    "procedure:" + stmt.ColumnText(0),
-		Kind:         "procedure",
-		ObjectID:     stmt.ColumnText(0),
-		RevisionID:   stmt.ColumnText(1),
-		RepositoryID: expNullText(stmt, 3),
-		WorktreeID:   expNullText(stmt, 4),
-		Publication:  &pub,
-		Support:      expNullText(stmt, 6),
-		UpdatedSeq:   stmt.ColumnInt64(7),
-		PayloadJSON:  stmt.ColumnText(8),
-	}
-	if stmt.Step() {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "ambiguous procedure ref"}
-	}
-	return obj, true, stmt.Err()
-}
-
-func expQueryProposal(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, bool, error) {
-	q := `SELECT proposal_id, proposal_revision_id, is_current, repository_id, worktree_id, task_id, status, updated_seq, payload_json
-	      FROM proposals WHERE (proposal_id = ? AND is_current = 1) OR proposal_revision_id = ? LIMIT 2`
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
-	if !stmt.Step() {
-		return expObject{}, false, stmt.Err()
-	}
-	if requireCurrent && stmt.ColumnInt64(2) == 0 {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "selected proposal revision is not current"}
-	}
-	st := stmt.ColumnText(6)
-	obj := expObject{
-		StableKey:    "proposal:" + stmt.ColumnText(0),
-		Kind:         "proposal",
-		ObjectID:     stmt.ColumnText(0),
-		RevisionID:   stmt.ColumnText(1),
-		RepositoryID: expNullText(stmt, 3),
-		WorktreeID:   expNullText(stmt, 4),
-		TaskID:       expNullText(stmt, 5),
-		Lifecycle:    &st,
-		UpdatedSeq:   stmt.ColumnInt64(7),
-		PayloadJSON:  stmt.ColumnText(8),
-	}
-	if stmt.Step() {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "ambiguous proposal ref"}
-	}
-	return obj, true, stmt.Err()
-}
-
-func expQueryCoreMembership(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, bool, error) {
-	q := `SELECT core_membership_id, membership_revision_id, is_current, repository_id, active, updated_seq, payload_json
-	      FROM core_memberships WHERE (core_membership_id = ? AND is_current = 1) OR membership_revision_id = ? LIMIT 2`
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
-	if !stmt.Step() {
-		return expObject{}, false, stmt.Err()
-	}
-	if requireCurrent && stmt.ColumnInt64(2) == 0 {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "selected core membership revision is not current"}
-	}
-	lc := "inactive"
-	if stmt.ColumnInt64(4) != 0 {
-		lc = "active"
-	}
-	obj := expObject{
-		StableKey:    "core_membership:" + stmt.ColumnText(0),
-		Kind:         "core_membership",
-		ObjectID:     stmt.ColumnText(0),
-		RevisionID:   stmt.ColumnText(1),
-		RepositoryID: expNullText(stmt, 3),
-		Lifecycle:    &lc,
-		UpdatedSeq:   stmt.ColumnInt64(5),
-		PayloadJSON:  stmt.ColumnText(6),
-	}
-	return obj, true, stmt.Err()
-}
-
-func expQueryDigest(conn *sqlite3.Conn, ref string) (expObject, bool, error) {
-	q := `SELECT semantic_digest_id, repository_id, worktree_id, task_id, status, updated_seq, payload_json
-	      FROM semantic_digests WHERE semantic_digest_id = ?`
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	if !stmt.Step() {
-		return expObject{}, false, stmt.Err()
-	}
-	id := stmt.ColumnText(0)
-	st := stmt.ColumnText(4)
-	return expObject{
-		StableKey:    "semantic_digest:" + id,
-		Kind:         "semantic_digest",
-		ObjectID:     id,
-		RevisionID:   id,
-		RepositoryID: expNullText(stmt, 1),
-		WorktreeID:   expNullText(stmt, 2),
-		TaskID:       expNullText(stmt, 3),
-		Lifecycle:    &st,
-		UpdatedSeq:   stmt.ColumnInt64(5),
-		PayloadJSON:  stmt.ColumnText(6),
-	}, true, stmt.Err()
 }
 
 func expQuerySourceRecord(conn *sqlite3.Conn, ref string) (expObject, bool, error) {
@@ -1045,11 +937,11 @@ func expQuerySourceRecord(conn *sqlite3.Conn, ref string) (expObject, bool, erro
 		OriginalLength:       stmt.ColumnInt64(12),
 		EventTimeUS:          stmt.ColumnInt64(13),
 		RecordedAtUS:         stmt.ColumnInt64(14),
-		RepositoryID:         expNullText(stmt, 15),
-		WorktreeID:           expNullText(stmt, 16),
-		TaskID:               expNullText(stmt, 17),
-		SurfaceText:          expNullText(stmt, 18),
-		SuppressionRefHash:   expNullText(stmt, 19),
+		RepositoryID:         govNullText(stmt, 15),
+		WorktreeID:           govNullText(stmt, 16),
+		TaskID:               govNullText(stmt, 17),
+		SurfaceText:          govNullText(stmt, 18),
+		SuppressionRefHash:   govNullText(stmt, 19),
 		UpdatedSeq:           stmt.ColumnInt64(20),
 		ReceiptJSON:          stmt.ColumnText(21),
 		ObservationJSON:      stmt.ColumnText(22),
@@ -1074,222 +966,6 @@ func expQuerySourceRecord(conn *sqlite3.Conn, ref string) (expObject, bool, erro
 		PayloadJSON:  payload,
 		SourceRec:    &rec,
 	}, true, stmt.Err()
-}
-
-func expQueryTask(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, bool, error) {
-	q := `SELECT task_id, revision_id, is_current, lifecycle, updated_seq, payload_json
-	      FROM tasks WHERE (task_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
-	if !stmt.Step() {
-		return expObject{}, false, stmt.Err()
-	}
-	if requireCurrent && stmt.ColumnInt64(2) == 0 {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "selected task revision is not current"}
-	}
-	lc := stmt.ColumnText(3)
-	return expObject{
-		StableKey:   "task:" + stmt.ColumnText(0),
-		Kind:        "task",
-		ObjectID:    stmt.ColumnText(0),
-		RevisionID:  stmt.ColumnText(1),
-		Lifecycle:   &lc,
-		UpdatedSeq:  stmt.ColumnInt64(4),
-		PayloadJSON: stmt.ColumnText(5),
-	}, true, stmt.Err()
-}
-
-func expQueryEpisode(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, bool, error) {
-	q := `SELECT episode_id, revision_id, is_current, repository_id, worktree_id, task_id, lifecycle_status, updated_seq, payload_json
-	      FROM work_episodes WHERE (episode_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
-	if !stmt.Step() {
-		return expObject{}, false, stmt.Err()
-	}
-	if requireCurrent && stmt.ColumnInt64(2) == 0 {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "selected episode revision is not current"}
-	}
-	lc := stmt.ColumnText(6)
-	return expObject{
-		StableKey:    "work_episode:" + stmt.ColumnText(0),
-		Kind:         "work_episode",
-		ObjectID:     stmt.ColumnText(0),
-		RevisionID:   stmt.ColumnText(1),
-		RepositoryID: expNullText(stmt, 3),
-		WorktreeID:   expNullText(stmt, 4),
-		TaskID:       expNullText(stmt, 5),
-		Lifecycle:    &lc,
-		UpdatedSeq:   stmt.ColumnInt64(7),
-		PayloadJSON:  stmt.ColumnText(8),
-	}, true, stmt.Err()
-}
-
-func expQueryWorkstream(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, bool, error) {
-	q := `SELECT workstream_id, revision_id, is_current, repository_id, worktree_id, task_id, status, updated_seq, payload_json
-	      FROM workstreams WHERE (workstream_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
-	if !stmt.Step() {
-		return expObject{}, false, stmt.Err()
-	}
-	if requireCurrent && stmt.ColumnInt64(2) == 0 {
-		return expObject{}, false, expFailure{kind: expFailConflict, msg: "selected workstream revision is not current"}
-	}
-	st := stmt.ColumnText(6)
-	return expObject{
-		StableKey:    "workstream:" + stmt.ColumnText(0),
-		Kind:         "workstream",
-		ObjectID:     stmt.ColumnText(0),
-		RevisionID:   stmt.ColumnText(1),
-		RepositoryID: expNullText(stmt, 3),
-		WorktreeID:   expNullText(stmt, 4),
-		TaskID:       expNullText(stmt, 5),
-		Lifecycle:    &st,
-		UpdatedSeq:   stmt.ColumnInt64(7),
-		PayloadJSON:  stmt.ColumnText(8),
-	}, true, stmt.Err()
-}
-
-func expQueryWorkMisc(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, bool, error) {
-	// repositories
-	{
-		stmt, _, err := conn.Prepare(`SELECT repository_id, repository_revision, updated_seq, payload_json FROM repositories WHERE repository_id = ?`)
-		if err != nil {
-			return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-		stmt.BindText(1, ref)
-		if stmt.Step() {
-			id := stmt.ColumnText(0)
-			rev := fmt.Sprintf("%s@%d", id, stmt.ColumnInt64(1))
-			obj := expObject{
-				StableKey:    "repository:" + id,
-				Kind:         "repository",
-				ObjectID:     id,
-				RevisionID:   rev,
-				RepositoryID: &id,
-				UpdatedSeq:   stmt.ColumnInt64(2),
-				PayloadJSON:  stmt.ColumnText(3),
-			}
-			stmt.Close()
-			return obj, true, nil
-		}
-		stmt.Close()
-	}
-	// worktrees
-	{
-		stmt, _, err := conn.Prepare(`SELECT worktree_id, worktree_revision, repository_id, lifecycle, updated_seq, payload_json FROM worktrees WHERE worktree_id = ? AND is_current = 1`)
-		if err != nil {
-			return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-		stmt.BindText(1, ref)
-		if stmt.Step() {
-			id := stmt.ColumnText(0)
-			rev := fmt.Sprintf("%s@%d", id, stmt.ColumnInt64(1))
-			rid := stmt.ColumnText(2)
-			lc := stmt.ColumnText(3)
-			obj := expObject{
-				StableKey:    "worktree:" + id,
-				Kind:         "worktree",
-				ObjectID:     id,
-				RevisionID:   rev,
-				RepositoryID: &rid,
-				WorktreeID:   &id,
-				Lifecycle:    &lc,
-				UpdatedSeq:   stmt.ColumnInt64(4),
-				PayloadJSON:  stmt.ColumnText(5),
-			}
-			stmt.Close()
-			return obj, true, nil
-		}
-		stmt.Close()
-	}
-	// work_artifacts
-	{
-		stmt, _, err := conn.Prepare(`SELECT work_artifact_id, revision_id, is_current, repository_id, worktree_id, task_id, payload_status, updated_seq, payload_json FROM work_artifacts WHERE (work_artifact_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`)
-		if err != nil {
-			return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-		stmt.BindText(1, ref)
-		stmt.BindText(2, ref)
-		if stmt.Step() {
-			if requireCurrent && stmt.ColumnInt64(2) == 0 {
-				stmt.Close()
-				return expObject{}, false, expFailure{kind: expFailConflict, msg: "artifact revision not current"}
-			}
-			lc := stmt.ColumnText(6)
-			obj := expObject{
-				StableKey:    "work_artifact:" + stmt.ColumnText(0),
-				Kind:         "work_artifact",
-				ObjectID:     stmt.ColumnText(0),
-				RevisionID:   stmt.ColumnText(1),
-				RepositoryID: expNullText(stmt, 3),
-				WorktreeID:   expNullText(stmt, 4),
-				TaskID:       expNullText(stmt, 5),
-				Lifecycle:    &lc,
-				UpdatedSeq:   stmt.ColumnInt64(7),
-				PayloadJSON:  stmt.ColumnText(8),
-			}
-			stmt.Close()
-			return obj, true, nil
-		}
-		stmt.Close()
-	}
-	// work_attempts
-	{
-		stmt, _, err := conn.Prepare(`SELECT attempt_id, revision_id, is_current, repository_id, worktree_id, task_id, lifecycle_status, updated_seq, payload_json FROM work_attempts WHERE (attempt_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`)
-		if err != nil {
-			return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-		stmt.BindText(1, ref)
-		stmt.BindText(2, ref)
-		if stmt.Step() {
-			if requireCurrent && stmt.ColumnInt64(2) == 0 {
-				stmt.Close()
-				return expObject{}, false, expFailure{kind: expFailConflict, msg: "attempt revision not current"}
-			}
-			lc := stmt.ColumnText(6)
-			obj := expObject{
-				StableKey:    "work_attempt:" + stmt.ColumnText(0),
-				Kind:         "work_attempt",
-				ObjectID:     stmt.ColumnText(0),
-				RevisionID:   stmt.ColumnText(1),
-				RepositoryID: expNullText(stmt, 3),
-				WorktreeID:   expNullText(stmt, 4),
-				TaskID:       expNullText(stmt, 5),
-				Lifecycle:    &lc,
-				UpdatedSeq:   stmt.ColumnInt64(7),
-				PayloadJSON:  stmt.ColumnText(8),
-			}
-			stmt.Close()
-			return obj, true, nil
-		}
-		stmt.Close()
-	}
-	return expObject{}, false, nil
-}
-
-func expNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnText(col)
-	return &v
 }
 
 func expSnapshotsEqual(a, b *expSnapshot) bool {
@@ -1377,10 +1053,15 @@ func expCreateStage(dataDir string) (*expStage, error) {
 	if err != nil {
 		return nil, expFailure{kind: expFailIO, msg: "open exports confined failed"}
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = parent.Close()
+		}
+	}()
 
 	reqID, err := opsNewUUIDv7()
 	if err != nil {
-		_ = parent.Close()
 		return nil, expFailure{kind: expFailIO, msg: err.Error()}
 	}
 	destination := "export-" + reqID
@@ -1388,36 +1069,35 @@ func expCreateStage(dataDir string) (*expStage, error) {
 	locator := filepath.Join(exportsPath, stagingName)
 
 	if err := parent.RevalidateStable(); err != nil {
-		_ = parent.Close()
 		return nil, expFailure{kind: expFailIO, msg: "exports dir changed before staging"}
 	}
 	if err := os.Mkdir(locator, 0o700); err != nil {
-		_ = parent.Close()
 		return nil, expFailure{kind: expFailIO, msg: "create staging dir failed"}
 	}
+	createdDir := true
+	defer func() {
+		if !ok && createdDir {
+			_ = os.Remove(locator)
+		}
+	}()
 	if err := os.Chmod(locator, 0o700); err != nil {
-		_ = os.Remove(locator)
-		_ = parent.Close()
 		return nil, expFailure{kind: expFailIO, msg: "chmod staging dir failed"}
 	}
 	var createdSt unix.Stat_t
 	if err := unix.Lstat(locator, &createdSt); err != nil {
-		_ = os.Remove(locator)
-		_ = parent.Close()
 		return nil, expFailure{kind: expFailIO, msg: "stat staging dir failed"}
 	}
 	stageRoot, err := security.OpenOwnedPrivate(locator)
 	if err != nil {
-		_ = os.Remove(locator)
-		_ = parent.Close()
 		return nil, expFailure{kind: expFailIO, msg: "open staging confined failed"}
 	}
 	if stageRoot.Identity().Dev != createdSt.Dev || stageRoot.Identity().Ino != createdSt.Ino {
+		createdDir = false
 		_ = stageRoot.Close()
-		_ = parent.Close()
 		return nil, expFailure{kind: expFailIO, msg: "staging dir identity mismatch"}
 	}
 
+	ok = true
 	return &expStage{
 		parent:      parent,
 		root:        stageRoot,
@@ -1443,25 +1123,28 @@ func (st *expStage) writeFile(ctx context.Context, name string, data []byte) err
 	if err != nil {
 		return expFailure{kind: expFailIO, msg: "create staged export file failed"}
 	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = unix.Close(fd)
+		}
+	}()
 	var fstat unix.Stat_t
 	if err := unix.Fstat(fd, &fstat); err != nil {
-		_ = unix.Close(fd)
 		return expFailure{kind: expFailIO, msg: "fstat staged export file failed"}
 	}
 	st.files = append(st.files, expOwnedFile{name: name, dev: fstat.Dev, ino: fstat.Ino})
 
 	if err := unix.Fchmod(fd, 0o600); err != nil {
-		_ = unix.Close(fd)
 		return expFailure{kind: expFailIO, msg: "fchmod staged export file failed"}
 	}
 	if err := expWriteAllFD(fd, data); err != nil {
-		_ = unix.Close(fd)
 		return expFailure{kind: expFailIO, msg: "write staged export file failed"}
 	}
 	if err := unix.Fsync(fd); err != nil {
-		_ = unix.Close(fd)
 		return expFailure{kind: expFailIO, msg: "fsync staged export file failed"}
 	}
+	closed = true
 	if err := unix.Close(fd); err != nil {
 		return expFailure{kind: expFailIO, msg: "close staged export file failed"}
 	}
@@ -1645,10 +1328,15 @@ func expInspectDirectory(dataDir, exportID string, requestedFile *string) (*expI
 	if err != nil {
 		return nil, model.NewError(model.ErrorNotFound, "export bundle not found")
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = exportRoot.Close()
+		}
+	}()
 
 	entries, err := os.ReadDir(targetPath)
 	if err != nil {
-		_ = exportRoot.Close()
 		return nil, model.NewError(model.ErrorInternal, "read export directory failed")
 	}
 	euid := uint32(os.Geteuid())
@@ -1657,61 +1345,49 @@ func expInspectDirectory(dataDir, exportID string, requestedFile *string) (*expI
 	for _, de := range entries {
 		name := de.Name()
 		if !ValidExportFileName(name) {
-			_ = exportRoot.Close()
 			return nil, model.NewError(model.ErrorInternal, "unexpected file in export bundle")
 		}
 		var st unix.Stat_t
 		if err := unix.Lstat(filepath.Join(targetPath, name), &st); err != nil {
-			_ = exportRoot.Close()
 			return nil, model.NewError(model.ErrorInternal, "stat export entry failed")
 		}
 		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != euid || st.Mode&0o077 != 0 || st.Size < 0 || uint64(st.Size) > ExportMaxOutputBytes {
-			_ = exportRoot.Close()
 			return nil, model.NewError(model.ErrorInternal, "invalid export entry permissions or size")
 		}
-		files = append(files, ExportFileEntry{
-			FileName:  name,
-			SizeBytes: uint64(st.Size),
-		})
+		files = append(files, ExportFileEntry{FileName: name, SizeBytes: uint64(st.Size)})
 		if strings.HasSuffix(name, "-object.md") {
 			mdSet[name] = struct{}{}
 		}
 	}
-	sort.Slice(files, func(i, j int) bool {
-		return files[i].FileName < files[j].FileName
-	})
+	sort.Slice(files, func(i, j int) bool { return files[i].FileName < files[j].FileName })
 
 	for _, f := range files {
 		if strings.HasSuffix(f.FileName, "-protected.bin") {
-			expectedMD := f.FileName[:2] + "-object.md"
-			if _, ok := mdSet[expectedMD]; !ok {
-				_ = exportRoot.Close()
+			if _, hasMD := mdSet[f.FileName[:2]+"-object.md"]; !hasMD {
 				return nil, model.NewError(model.ErrorStoreCorrupt, "orphan protected attachment in export")
 			}
 		}
 	}
 	if len(mdSet) == 0 || len(mdSet) > MaxExportSelections {
-		_ = exportRoot.Close()
 		return nil, model.NewError(model.ErrorStoreCorrupt, "invalid export bundle file count")
 	}
-	if requestedFile != nil {
-		found := false
-		for _, f := range files {
-			if f.FileName == *requestedFile {
-				found = true
-				break
-			}
-		}
-		if !found {
-			_ = exportRoot.Close()
-			return nil, model.NewError(model.ErrorNotFound, "requested export file not found")
-		}
+	if requestedFile != nil && !expContainsFile(files, *requestedFile) {
+		return nil, model.NewError(model.ErrorNotFound, "requested export file not found")
 	}
 	if err := exportRoot.RevalidateStable(); err != nil {
-		_ = exportRoot.Close()
 		return nil, model.NewError(model.ErrorInternal, "export directory changed during inspection")
 	}
+	ok = true
 	return &expInspectedDir{root: exportRoot, files: files}, nil
+}
+
+func expContainsFile(files []ExportFileEntry, name string) bool {
+	for _, f := range files {
+		if f.FileName == name {
+			return true
+		}
+	}
+	return false
 }
 
 func expMapConfinedErr(err error) error {

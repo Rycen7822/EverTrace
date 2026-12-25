@@ -24,7 +24,6 @@ const (
 	sfMaxQueryBytes    = 8192
 	sfMaxFilterItemLen = 512
 	sfMaxLimit         = 32
-	sfTokenBudget      = 8192
 	sfDefaultDeadline  = 15 * time.Second
 	sfCursorDomain     = "evertrace_web_search_cursor_v1"
 	sfCursorRawBytes   = 8 + 4 + 16 // frontier(8) + offset(4) + bindingPrefix(16) = 28 bytes = 56 hex chars
@@ -277,14 +276,11 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 	protectedQuery := string(protRes.Protected)
 	queryRedacted := len(protRes.Spans) > 0
 
-	// Step 3: Load frontier, data identity, and current suppression hashes.
+	// Step 3: Load frontier, data identity, and current tombstone/suppression sets.
 	var (
-		frontier        uint64
-		dataIdentity    ipc.ReadDataIdentity
-		suppressedList  []string
-		suppressedSet   map[string]struct{}
-		deletedTargets  map[string]struct{}
-		purgedRepos     map[string]struct{}
+		frontier     uint64
+		dataIdentity ipc.ReadDataIdentity
+		tombstones   *govTombstoneSets
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
@@ -296,33 +292,8 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 		if err != nil {
 			return err
 		}
-		supps, err := rx.ListSuppressionHashes()
-		if err != nil {
-			return err
-		}
-		suppressedList = make([]string, 0, len(supps))
-		suppressedSet = make(map[string]struct{}, len(supps))
-		for _, sh := range supps {
-			suppressedList = append(suppressedList, sh.RefHash)
-			suppressedSet[sh.RefHash] = struct{}{}
-		}
-		dels, err := rx.ListObjectDeletions()
-		if err != nil {
-			return err
-		}
-		deletedTargets = make(map[string]struct{}, len(dels))
-		for _, d := range dels {
-			deletedTargets[d.TargetKind+":"+d.TargetID] = struct{}{}
-		}
-		purges, err := rx.ListScopePurges()
-		if err != nil {
-			return err
-		}
-		purgedRepos = make(map[string]struct{}, len(purges))
-		for _, p := range purges {
-			purgedRepos[p.RepositoryID] = struct{}{}
-		}
-		return nil
+		tombstones, err = govLoadTombstoneSets(rx)
+		return err
 	}); err != nil {
 		return nil, opsMapStoreErr(err)
 	}
@@ -393,7 +364,7 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 		Facets:                req.Facets,
 		Frontier:              frontier,
 		Limit:                 maxHits,
-		SuppressedRefHashes:   suppressedList,
+		SuppressedRefHashes:   tombstones.suppressedList,
 		AllowedStateRevisions: allowedStateRevs,
 		GlobalOnly:            req.Selection.Kind == ScopeSelectionGlobal,
 	})
@@ -427,7 +398,7 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 	if len(bRes.Candidates) > 0 {
 		var anyRestricted bool
 		authorized, anyRestricted, err = s.sfFilterAuthorizedCandidates(
-			ctx, bRes.Candidates, allowedStateRevs, deletedTargets, purgedRepos, suppressedSet,
+			ctx, bRes.Candidates, allowedStateRevs, tombstones,
 		)
 		if err != nil {
 			return nil, err
@@ -566,9 +537,7 @@ func (s *OpsService) sfFilterAuthorizedCandidates(
 	ctx context.Context,
 	candidates []HumanSearchCandidate,
 	allowedStateRevs map[string]struct{},
-	deletedTargets map[string]struct{},
-	purgedRepos map[string]struct{},
-	suppressedSet map[string]struct{},
+	tombstones *govTombstoneSets,
 ) ([]HumanSearchCandidate, bool, error) {
 	metas := make([]sfCandidateAuthInfo, len(candidates))
 	repoSet := make(map[model.RepositoryID]struct{})
@@ -576,23 +545,18 @@ func (s *OpsService) sfFilterAuthorizedCandidates(
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		conn := rx.Conn()
 		for i, cand := range candidates {
-			// Enforce record-state revision allow-list if active.
 			if allowedStateRevs != nil {
 				if _, ok := allowedStateRevs[cand.CandidateID]; !ok {
-					// Not a restriction violation; simply doesn't match record_states filter.
 					continue
 				}
 			}
-
-			// Check candidate's own suppression hash.
 			if cand.SuppressionRefHash != nil {
-				if _, supp := suppressedSet[*cand.SuppressionRefHash]; supp {
+				if _, supp := tombstones.suppressedSet[*cand.SuppressionRefHash]; supp {
 					metas[i].suppressed = true
 					continue
 				}
 			}
-
-			meta, err := sfInspectCandidateInStore(conn, cand, deletedTargets, suppressedSet)
+			meta, err := sfInspectCandidateInStore(conn, cand, tombstones)
 			if err != nil {
 				return err
 			}
@@ -606,7 +570,6 @@ func (s *OpsService) sfFilterAuthorizedCandidates(
 		return nil, false, opsMapStoreErr(err)
 	}
 
-	// Assess all controlling repositories once in a single batch.
 	allRepos := make([]model.RepositoryID, 0, len(repoSet))
 	for rid := range repoSet {
 		allRepos = append(allRepos, rid)
@@ -619,25 +582,19 @@ func (s *OpsService) sfFilterAuthorizedCandidates(
 	authorized := make([]HumanSearchCandidate, 0, len(candidates))
 	anyRestricted := false
 	for i, cand := range candidates {
-		// Record-state filter exclusions are non-restricted skips.
 		if allowedStateRevs != nil {
 			if _, ok := allowedStateRevs[cand.CandidateID]; !ok {
 				continue
 			}
 		}
 		meta := metas[i]
-		if meta.deleted || meta.suppressed {
-			anyRestricted = true
-			continue
-		}
-		// Fail closed: candidate not materialized in store -> restricted.
-		if !meta.found {
+		if meta.deleted || meta.suppressed || !meta.found {
 			anyRestricted = true
 			continue
 		}
 		isBlocked := false
 		for _, rid := range meta.repoIDs {
-			if _, purged := purgedRepos[rid.String()]; purged {
+			if _, purged := tombstones.purgedRepos[rid.String()]; purged {
 				isBlocked = true
 				break
 			}
@@ -668,8 +625,7 @@ type sfCandidateAuthInfo struct {
 func sfInspectCandidateInStore(
 	conn *sqlite3.Conn,
 	cand HumanSearchCandidate,
-	deletedTargets map[string]struct{},
-	suppressedSet map[string]struct{},
+	tombstones *govTombstoneSets,
 ) (sfCandidateAuthInfo, error) {
 	var out sfCandidateAuthInfo
 
@@ -681,60 +637,45 @@ func sfInspectCandidateInStore(
 	}
 	addRepo(cand.RepositoryID)
 
+	var obj expObject
 	if cand.RowVariant == SearchVariantEvidenceSurface {
-		// Evidence surfaces are backed by source_records (physical source scope isolation).
-		obj, ok, err := expQuerySourceRecord(conn, cand.SourceRef)
+		var ok bool
+		var err error
+		obj, ok, err = expQuerySourceRecord(conn, cand.SourceRef)
 		if err != nil {
 			return out, err
 		}
 		if !ok {
-			return out, nil // fail-closed: not found
-		}
-		if obj.SourceRec != nil && obj.SourceRec.SuppressionRefHash != nil {
-			if _, supp := suppressedSet[*obj.SourceRec.SuppressionRefHash]; supp {
-				out.suppressed = true
-				return out, nil
-			}
-		}
-		out.found = true
-		addRepo(obj.RepositoryID)
-		if obj.RepositoryID == nil && obj.WorktreeID != nil {
-			wtRepos, err := opsQueryStrings(conn, `SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`, *obj.WorktreeID)
-			if err != nil {
-				return out, err
-			}
-			for _, wr := range wtRepos {
-				repoStrSet[wr] = struct{}{}
-			}
+			return out, nil
 		}
 	} else {
-		// Object variant: resolve by candidate_id first, fallback source_ref.
 		targetRef := cand.CandidateID
 		if targetRef == "" {
 			targetRef = cand.SourceRef
 		}
-		obj, err := expLookupAnyObject(conn, targetRef)
-		if err != nil {
-			if cand.SourceRef != "" && cand.SourceRef != targetRef {
-				obj, err = expLookupAnyObject(conn, cand.SourceRef)
-			}
+		var err error
+		obj, err = expLookupAnyObject(conn, targetRef)
+		if err != nil && cand.SourceRef != "" && cand.SourceRef != targetRef {
+			obj, err = expLookupAnyObject(conn, cand.SourceRef)
 		}
 		if err != nil {
-			return out, nil // fail-closed: missing or ambiguous
+			return out, nil
 		}
 		if obj.Kind == "atom" || obj.Kind == "procedure" || obj.Kind == "core_membership" {
-			if _, del := deletedTargets[obj.Kind+":"+obj.ObjectID]; del {
+			if _, del := tombstones.deletedTargets[obj.Kind+":"+obj.ObjectID]; del {
 				out.deleted = true
 				return out, nil
 			}
 		}
-		if obj.SourceRec != nil && obj.SourceRec.SuppressionRefHash != nil {
-			if _, supp := suppressedSet[*obj.SourceRec.SuppressionRefHash]; supp {
-				out.suppressed = true
-				return out, nil
-			}
+	}
+
+	if obj.SourceRec != nil && obj.SourceRec.SuppressionRefHash != nil {
+		if _, supp := tombstones.suppressedSet[*obj.SourceRec.SuppressionRefHash]; supp {
+			out.suppressed = true
+			return out, nil
 		}
-		// Check if any source observation backing this object is suppressed.
+	}
+	if cand.RowVariant != SearchVariantEvidenceSurface {
 		suppHits, err := opsQueryStrings(conn, `
 			SELECT DISTINCT sr.suppression_ref_hash
 			FROM relations rel
@@ -747,35 +688,35 @@ func sfInspectCandidateInStore(
 			return out, err
 		}
 		for _, h := range suppHits {
-			if _, supp := suppressedSet[h]; supp {
+			if _, supp := tombstones.suppressedSet[h]; supp {
 				out.suppressed = true
 				return out, nil
 			}
 		}
+	}
 
-		out.found = true
-		addRepo(obj.RepositoryID)
-		if obj.WorktreeID != nil {
-			wtRepos, err := opsQueryStrings(conn, `SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`, *obj.WorktreeID)
-			if err != nil {
-				return out, err
-			}
-			for _, wr := range wtRepos {
-				repoStrSet[wr] = struct{}{}
-			}
+	out.found = true
+	addRepo(obj.RepositoryID)
+	if obj.WorktreeID != nil && (cand.RowVariant != SearchVariantEvidenceSurface || obj.RepositoryID == nil) {
+		wtRepos, err := opsQueryStrings(conn, `SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`, *obj.WorktreeID)
+		if err != nil {
+			return out, err
 		}
-		if obj.TaskID != nil {
-			tRepos, err := opsQueryStrings(conn, `
-				SELECT DISTINCT repository_id FROM workstreams WHERE task_id = ? AND repository_id IS NOT NULL
-				UNION
-				SELECT DISTINCT repository_id FROM work_episodes WHERE task_id = ? AND repository_id IS NOT NULL
-			`, *obj.TaskID, *obj.TaskID)
-			if err != nil {
-				return out, err
-			}
-			for _, tr := range tRepos {
-				repoStrSet[tr] = struct{}{}
-			}
+		for _, wr := range wtRepos {
+			repoStrSet[wr] = struct{}{}
+		}
+	}
+	if cand.RowVariant != SearchVariantEvidenceSurface && obj.TaskID != nil {
+		tRepos, err := opsQueryStrings(conn, `
+			SELECT DISTINCT repository_id FROM workstreams WHERE task_id = ? AND repository_id IS NOT NULL
+			UNION
+			SELECT DISTINCT repository_id FROM work_episodes WHERE task_id = ? AND repository_id IS NOT NULL
+		`, *obj.TaskID, *obj.TaskID)
+		if err != nil {
+			return out, err
+		}
+		for _, tr := range tRepos {
+			repoStrSet[tr] = struct{}{}
 		}
 	}
 
@@ -783,7 +724,6 @@ func sfInspectCandidateInStore(
 	for rs := range repoStrSet {
 		rid, parseErr := model.ParseRepositoryID(rs)
 		if parseErr != nil {
-			// Corrupt repository ID -> fail-closed by leaving found=false.
 			out.found = false
 			return out, nil
 		}
@@ -806,76 +746,38 @@ func (s *OpsService) sfResolveStateRevisions(ctx context.Context, states *Search
 	}
 
 	matched := make(map[string]struct{})
+	scanTable := func(conn *sqlite3.Conn, query string, wantCol1 *string, appMatch func(string, *ApplicabilityContextInput) bool) error {
+		return govForEachRow(conn, query, func(stmt *sqlite3.Stmt) error {
+			if wantCol1 != nil && stmt.ColumnText(1) != *wantCol1 {
+				return nil
+			}
+			if states.Support != nil {
+				if sup := govNullText(stmt, 2); sup == nil || *sup != *states.Support {
+					return nil
+				}
+			}
+			if states.ApplicabilityContext != nil && !appMatch(stmt.ColumnText(3), states.ApplicabilityContext) {
+				return nil
+			}
+			matched[stmt.ColumnText(0)] = struct{}{}
+			return nil
+		})
+	}
+
 	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		conn := rx.Conn()
-
-		// 1. Atoms (matches when publication is nil).
 		if states.Publication == nil {
-			stmt, _, err := conn.Prepare(`
-				SELECT revision_id, authority, support_state, payload_json
-				FROM atoms WHERE is_current = 1
-			`)
-			if err != nil {
+			var wantAuth *string
+			if states.Authority != nil {
+				v := string(*states.Authority)
+				wantAuth = &v
+			}
+			if err := scanTable(rx.Conn(), `SELECT revision_id, authority, support_state, payload_json FROM atoms WHERE is_current = 1`, wantAuth, sfAtomApplicabilityMatches); err != nil {
 				return err
-			}
-			for stmt.Step() {
-				revID := stmt.ColumnText(0)
-				auth := stmt.ColumnText(1)
-				sup := expNullText(stmt, 2)
-				payload := stmt.ColumnText(3)
-
-				if states.Authority != nil && auth != string(*states.Authority) {
-					continue
-				}
-				if states.Support != nil && (sup == nil || *sup != *states.Support) {
-					continue
-				}
-				if states.ApplicabilityContext != nil {
-					if !sfAtomApplicabilityMatches(payload, states.ApplicabilityContext) {
-						continue
-					}
-				}
-				matched[revID] = struct{}{}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return stepErr
 			}
 		}
-
-		// 2. Procedures (matches when authority is nil).
 		if states.Authority == nil {
-			stmt, _, err := conn.Prepare(`
-				SELECT revision_id, publication_state, support_state, payload_json
-				FROM procedures WHERE is_current = 1
-			`)
-			if err != nil {
+			if err := scanTable(rx.Conn(), `SELECT revision_id, publication_state, support_state, payload_json FROM procedures WHERE is_current = 1`, states.Publication, sfProcedureApplicabilityMatches); err != nil {
 				return err
-			}
-			for stmt.Step() {
-				revID := stmt.ColumnText(0)
-				pub := stmt.ColumnText(1)
-				sup := expNullText(stmt, 2)
-				payload := stmt.ColumnText(3)
-
-				if states.Publication != nil && pub != *states.Publication {
-					continue
-				}
-				if states.Support != nil && (sup == nil || *sup != *states.Support) {
-					continue
-				}
-				if states.ApplicabilityContext != nil {
-					if !sfProcedureApplicabilityMatches(payload, states.ApplicabilityContext) {
-						continue
-					}
-				}
-				matched[revID] = struct{}{}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return stepErr
 			}
 		}
 		return nil
@@ -1097,16 +999,7 @@ func sfEncodeCursor(frontier uint64, offset uint32, bindingHash [32]byte) string
 }
 
 func sfValidCursorSyntax(tok string) bool {
-	if len(tok) != sfCursorRawBytes*2 {
-		return false
-	}
-	for i := 0; i < len(tok); i++ {
-		c := tok[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return govIsLowerHex(tok, sfCursorRawBytes*2)
 }
 
 func sfDecodeCursor(tok string) (frontier uint64, offset uint32, prefix [16]byte, ok bool) {
