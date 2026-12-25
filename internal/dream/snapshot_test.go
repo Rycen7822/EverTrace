@@ -314,3 +314,41 @@ func TestDreamDeletionGuardsMatchForgetObjectAndReviewService(t *testing.T) {
 		t.Fatalf("dream proc different kind: got %v want deletionClear", got)
 	}
 }
+
+// TestProposalSuppressionKeyMatchesGovernance proves that dream's
+// computeProposalSuppressionKey agrees with governance.ComputeSuppressionKey
+// across both Create (nil BaseRevisionID) and non-Create (non-nil BaseRevisionID)
+// proposals and distinguishes fingerprint, source_cohort_hash, and base_revision_id.
+func TestProposalSuppressionKeyMatchesGovernance(t *testing.T) {
+	revA := model.NewRevisionID()
+	revB := model.NewRevisionID()
+	fpA := [32]byte{1, 2, 3}
+	fpB := [32]byte{4, 5, 6}
+	chA := [32]byte{7, 8, 9}
+	chB := [32]byte{10, 11, 12}
+
+	pCreate := model.RevisionProposal{Fingerprint: fpA, SourceCohortHash: chA}
+	pBaseA := model.RevisionProposal{Fingerprint: fpA, SourceCohortHash: chA, BaseRevisionID: &revA}
+	pBaseACopy := model.RevisionProposal{Fingerprint: fpA, SourceCohortHash: chA, BaseRevisionID: &revA}
+	pBaseB := model.RevisionProposal{Fingerprint: fpA, SourceCohortHash: chA, BaseRevisionID: &revB}
+	pDiffFP := model.RevisionProposal{Fingerprint: fpB, SourceCohortHash: chA, BaseRevisionID: &revA}
+	pDiffCH := model.RevisionProposal{Fingerprint: fpA, SourceCohortHash: chB, BaseRevisionID: &revA}
+
+	pairs := []struct {
+		name string
+		a, b model.RevisionProposal
+	}{
+		{"same_base", pBaseA, pBaseACopy},
+		{"nil_vs_non_nil_base", pCreate, pBaseA},
+		{"diff_base", pBaseA, pBaseB},
+		{"diff_fingerprint", pBaseA, pDiffFP},
+		{"diff_cohort_hash", pBaseA, pDiffCH},
+	}
+	for _, tc := range pairs {
+		dreamEq := computeProposalSuppressionKey(tc.a) == computeProposalSuppressionKey(tc.b)
+		govEq := governance.ComputeSuppressionKey(tc.a).Equal(governance.ComputeSuppressionKey(tc.b))
+		if dreamEq != govEq {
+			t.Fatalf("%s: dreamEq=%v != govEq=%v", tc.name, dreamEq, govEq)
+		}
+	}
+}

@@ -52,37 +52,61 @@ type negativePairRev struct {
 	RightRev string
 }
 
+// proposalSuppressionKey identifies a rejected proposal's permanent
+// anti-reproposal suppression key: (fingerprint, source_cohort_hash, base_revision_id),
+// matching governance.ComputeSuppressionKey and extract.proposalSuppressionKey.
+type proposalSuppressionKey struct {
+	Fingerprint      [32]byte
+	SourceCohortHash [32]byte
+	HasBaseRevision  bool
+	BaseRevisionID   model.RevisionID
+}
+
+func computeProposalSuppressionKey(p model.RevisionProposal) proposalSuppressionKey {
+	k := proposalSuppressionKey{
+		Fingerprint:      p.Fingerprint,
+		SourceCohortHash: p.SourceCohortHash,
+	}
+	if p.BaseRevisionID != nil {
+		k.HasBaseRevision = true
+		k.BaseRevisionID = *p.BaseRevisionID
+	}
+	return k
+}
+
 // repoSnapshot holds the consistent read state loaded from unified evertrace.sqlite
 // before dropping the read transaction prior to LLM HTTP calls, and re-loaded inside
 // the final write transaction before atomic commit.
 type repoSnapshot struct {
-	RepoID             model.RepositoryID
-	RepoKnown          bool
-	RepoBlocked        bool
-	RepoDisplayName    *string
-	LastRunSeq         int64
-	LastSucceededAtUS  *int64
-	Proposals          map[model.RevisionProposalID]model.RevisionProposal
-	ProposalSeqs       map[model.RevisionID]int64
-	ProposalRevisions  map[model.RevisionID]model.RevisionProposal
-	Atoms              map[model.AtomID]model.Atom
-	AtomSeqs           map[model.RevisionID]int64
-	AtomRevisions      map[model.RevisionID]model.Atom
-	ActiveProcs        map[model.ProcedureID]activeRepoProcedure
-	AllProcRevisions   map[model.RevisionID]model.ProcedureRevision
-	Digests            map[model.SemanticDigestID]digestWithSeq
-	SourceByObs        map[string]sourceRecordInfo
-	SourceByReceipt    map[string]string // receipt_id -> observation_id
-	Deletions          []objectDeletionRow
-	DeletedExactRevs   map[model.RevisionID]struct{}
-	DeletedTargets     map[string]struct{} // "<kind>:<id>"
-	SuppressionHashes  map[string]struct{}
-	ArtifactStatusByID map[string]string // work_artifact_id -> payload_status
-	ResultEvidenceByID map[string]resultEvidenceInfo
-	DormantIDs         map[string]struct{}
-	ProposalAudits     map[string]store.ProposalAudit
-	NegativePairs      map[string]negativePairRev
-	OpenProposalFPs    map[[32]byte]struct{}
+	RepoID               model.RepositoryID
+	RepoKnown            bool
+	RepoBlocked          bool
+	RepoDisplayName      *string
+	LastRunSeq           int64
+	LastSucceededAtUS    *int64
+	Proposals            map[model.RevisionProposalID]model.RevisionProposal
+	ProposalSeqs         map[model.RevisionID]int64
+	ProposalRevisions    map[model.RevisionID]model.RevisionProposal
+	Atoms                map[model.AtomID]model.Atom
+	AtomSeqs             map[model.RevisionID]int64
+	AtomRevisions        map[model.RevisionID]model.Atom
+	ActiveProcs          map[model.ProcedureID]activeRepoProcedure
+	AllProcRevisions     map[model.RevisionID]model.ProcedureRevision
+	Digests              map[model.SemanticDigestID]digestWithSeq
+	SourceByObs          map[string]sourceRecordInfo
+	SourceByReceipt      map[string]string // receipt_id -> observation_id
+	Deletions            []objectDeletionRow
+	DeletedExactRevs     map[model.RevisionID]struct{}
+	DeletedTargets       map[string]struct{} // "<kind>:<id>"
+	SuppressionHashes    map[string]struct{}
+	ArtifactStatusByID   map[string]string // work_artifact_id -> payload_status
+	ResultEvidenceByID   map[string]resultEvidenceInfo
+	DormantIDs           map[string]struct{}
+	ProposalAudits       map[string]store.ProposalAudit
+	NegativePairs        map[string]negativePairRev
+	OpenProposalFPs      map[[32]byte]struct{} // Pending, Validating, or Deferred current proposal fingerprints
+	RejectedProposalKeys map[proposalSuppressionKey]struct{}
+	AcceptedProposalFPs  map[[32]byte]struct{}
 }
 
 type digestWithSeq struct {
@@ -168,27 +192,29 @@ func (s *repoSnapshot) ResolveDirectObsRef(ref string) (string, bool) {
 func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.RepositoryID, bridge ForgettingBridge) (*repoSnapshot, error) {
 	conn := r.Conn()
 	snap := &repoSnapshot{
-		RepoID:             repoID,
-		Proposals:          make(map[model.RevisionProposalID]model.RevisionProposal),
-		ProposalSeqs:       make(map[model.RevisionID]int64),
-		ProposalRevisions:  make(map[model.RevisionID]model.RevisionProposal),
-		Atoms:              make(map[model.AtomID]model.Atom),
-		AtomSeqs:           make(map[model.RevisionID]int64),
-		AtomRevisions:      make(map[model.RevisionID]model.Atom),
-		ActiveProcs:        make(map[model.ProcedureID]activeRepoProcedure),
-		AllProcRevisions:   make(map[model.RevisionID]model.ProcedureRevision),
-		Digests:            make(map[model.SemanticDigestID]digestWithSeq),
-		SourceByObs:        make(map[string]sourceRecordInfo),
-		SourceByReceipt:    make(map[string]string),
-		DeletedExactRevs:   make(map[model.RevisionID]struct{}),
-		DeletedTargets:     make(map[string]struct{}),
-		SuppressionHashes:  make(map[string]struct{}),
-		ArtifactStatusByID: make(map[string]string),
-		ResultEvidenceByID: make(map[string]resultEvidenceInfo),
-		DormantIDs:         make(map[string]struct{}),
-		ProposalAudits:     make(map[string]store.ProposalAudit),
-		NegativePairs:      make(map[string]negativePairRev),
-		OpenProposalFPs:    make(map[[32]byte]struct{}),
+		RepoID:               repoID,
+		Proposals:            make(map[model.RevisionProposalID]model.RevisionProposal),
+		ProposalSeqs:         make(map[model.RevisionID]int64),
+		ProposalRevisions:    make(map[model.RevisionID]model.RevisionProposal),
+		Atoms:                make(map[model.AtomID]model.Atom),
+		AtomSeqs:             make(map[model.RevisionID]int64),
+		AtomRevisions:        make(map[model.RevisionID]model.Atom),
+		ActiveProcs:          make(map[model.ProcedureID]activeRepoProcedure),
+		AllProcRevisions:     make(map[model.RevisionID]model.ProcedureRevision),
+		Digests:              make(map[model.SemanticDigestID]digestWithSeq),
+		SourceByObs:          make(map[string]sourceRecordInfo),
+		SourceByReceipt:      make(map[string]string),
+		DeletedExactRevs:     make(map[model.RevisionID]struct{}),
+		DeletedTargets:       make(map[string]struct{}),
+		SuppressionHashes:    make(map[string]struct{}),
+		ArtifactStatusByID:   make(map[string]string),
+		ResultEvidenceByID:   make(map[string]resultEvidenceInfo),
+		DormantIDs:           make(map[string]struct{}),
+		ProposalAudits:       make(map[string]store.ProposalAudit),
+		NegativePairs:        make(map[string]negativePairRev),
+		OpenProposalFPs:      make(map[[32]byte]struct{}),
+		RejectedProposalKeys: make(map[proposalSuppressionKey]struct{}),
+		AcceptedProposalFPs:  make(map[[32]byte]struct{}),
 	}
 
 	repoKey := repoID.String()
@@ -408,8 +434,13 @@ func loadProposalsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
 		snap.ProposalSeqs[p.ProposalRevisionID] = seq
 		if isCur {
 			snap.Proposals[p.ProposalID] = p
-			if p.Status.IsOpen() {
+			switch p.Status {
+			case model.ProposalStatusPending, model.ProposalStatusValidating, model.ProposalStatusDeferred:
 				snap.OpenProposalFPs[p.Fingerprint] = struct{}{}
+			case model.ProposalStatusRejected:
+				snap.RejectedProposalKeys[computeProposalSuppressionKey(p)] = struct{}{}
+			case model.ProposalStatusAccepted:
+				snap.AcceptedProposalFPs[p.Fingerprint] = struct{}{}
 			}
 		}
 	}

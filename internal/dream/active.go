@@ -576,11 +576,20 @@ func (ctx *activeApplyCtx) emitActiveProposal(
 	if err := prop.Validate(); err != nil {
 		return false
 	}
+	if _, rejected := ctx.Snap.RejectedProposalKeys[computeProposalSuppressionKey(prop)]; rejected {
+		return false
+	}
+	if _, accepted := ctx.Snap.AcceptedProposalFPs[prop.Fingerprint]; accepted {
+		return false
+	}
 	if _, dupFP := ctx.Snap.OpenProposalFPs[prop.Fingerprint]; dupFP {
 		return false
 	}
 	if classifyProposalDeletion(ctx.Snap, prop) == deletionFixedSuppression {
 		return false
+	}
+	if ctx.Snap.OpenProposalFPs == nil {
+		ctx.Snap.OpenProposalFPs = make(map[[32]byte]struct{})
 	}
 	ctx.Snap.OpenProposalFPs[prop.Fingerprint] = struct{}{}
 	cp := prop

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"evertrace/internal/config"
+	"evertrace/internal/governance"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
@@ -1043,5 +1044,534 @@ func TestExecute_ConcurrentLeasedPeerNotDoubleSubtracted(t *testing.T) {
 	}
 	if h.client.CleanupCount() != 0 {
 		t.Fatalf("expected 0 LLM calls when concurrent peer holds budget, got %d", h.client.CleanupCount())
+	}
+}
+
+// TestStage2_RejectedSuppressionKey_NoResurrection verifies BUG-056:
+// When a user rejects an AutoDream Stage 2 active-inspection proposal (Replace,
+// Deprecate, or Merge), subsequent AutoDream runs MUST NOT resurrect the rejected
+// proposal with an identical suppression key (fingerprint, source_cohort_hash,
+// base_revision_id), while genuinely new source evidence (different
+// source_cohort_hash) remains eligible to emit a fresh proposal.
+func TestStage2_RejectedSuppressionKey_NoResurrection(t *testing.T) {
+	ctx := context.Background()
+
+	// Part 1: Replace & Deprecate rejection suppression + new-evidence non-over-suppression.
+	h := newDreamHarness(t)
+	reviewSvc := governance.NewReviewService(h.st, governance.WithReviewClock(h.clk.Now))
+	tBase := h.clk.NowUS() - int64(2*time.Hour/time.Microsecond)
+	repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+	obsOld := h.seedObservation(
+		h.repoID, "s-rej-old", "Legacy redis port 6379 and RESP2 protocol in redis.go",
+		tBase-500_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	obsNew1 := h.seedObservation(
+		h.repoID, "s-rej-new1", "Updated redis port 6380 and RESP3 protocol in redis.go",
+		tBase+500_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	dNew1 := h.seedDigest(
+		h.repoID, "Redis client port 6380 and RESP3 migration in redis.go", "updated redis.go",
+		[]string{obsNew1.ObsID.String()}, tBase+600_000, model.DigestStatusLLMEnriched,
+	)
+
+	atomReplace := h.seedActiveAtom(
+		makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified, repoScope,
+			"redis_client", "port", "Redis client connects to port 6379 in redis.go.",
+			[]model.SourceObservationID{obsOld.ObsID}, []string{obsOld.ObsID.String()},
+		),
+		model.AuthorityAgentInferred,
+		tBase,
+	)
+	atomDeprecate := h.seedActiveAtom(
+		makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified, repoScope,
+			"redis_client", "legacy_mode", "Redis client uses legacy RESP2 protocol in redis.go.",
+			[]model.SourceObservationID{obsOld.ObsID}, []string{obsOld.ObsID.String()},
+		),
+		model.AuthorityAgentInferred,
+		tBase,
+	)
+
+	h.client.onActive = func(_ context.Context, _ llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{
+				{
+					Action:            llm.DreamActiveReplace,
+					TargetID:          atomReplace.AtomID.String(),
+					SupportingDigests: []string{dNew1.SemanticDigestID.String()},
+					RefinedAtom:       refinedAtom(model.AtomKindClaim, "redis_client", "port", "Redis client connects to port 6380 in redis.go."),
+				},
+				{
+					Action:            llm.DreamActiveDeprecate,
+					TargetID:          atomDeprecate.AtomID.String(),
+					SupportingDigests: []string{dNew1.SemanticDigestID.String()},
+					Reason:            strRef("switched to RESP3 in redis.go"),
+				},
+			},
+		}, llm.Usage{InputTokens: 200, OutputTokens: 80, Calls: 1}, nil
+	}
+
+	// Run 1: Stage 2 emits Replace + Deprecate proposals.
+	job1 := h.makeManualLeasedJob(h.repoID)
+	out1, err := h.svc.Execute(ctx, job1, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 1: %v", err)
+	}
+	if out1.Applied != 2 {
+		t.Fatalf("run 1: expected 2 applied Stage 2 proposals, got %d", out1.Applied)
+	}
+	propsRun1 := h.allCurrentProposals()
+	if len(propsRun1) != 2 {
+		t.Fatalf("run 1: expected 2 current proposals, got %d", len(propsRun1))
+	}
+
+	// User explicitly rejects both Stage 2 proposals via ReviewService.
+	h.clk.Advance(time.Minute)
+	for _, p := range propsRun1 {
+		res, err := reviewSvc.ReviseProposalStatus(ctx, governance.ReviseProposalStatusRequest{
+			ProposalID:   p.ProposalID,
+			NextStatus:   model.ProposalStatusRejected,
+			ReviewReason: strRef("manual_review:keep_existing"),
+		})
+		if err != nil || res.Status != governance.ReviewStatusApplied {
+			t.Fatalf("ReviseProposalStatus(reject %s): res=%+v err=%v", p.ProposalID, res, err)
+		}
+	}
+
+	// Run 2: A new digest bumps seq past lastRunSeq so Stage 2 inspects both active atoms again,
+	// and the LLM proposes the exact same Replace & Deprecate backed by dNew1 (same source cohort).
+	h.clk.Advance(time.Minute)
+	_ = h.seedDigest(
+		h.repoID, "Redis client port 6380 and RESP3 check in redis.go", "rechecked redis.go",
+		[]string{obsNew1.ObsID.String()}, h.clk.NowUS()-500, model.DigestStatusLLMEnriched,
+	)
+
+	activeCallsBeforeRun2 := h.client.ActiveCount()
+	job2 := h.makeManualLeasedJob(h.repoID)
+	out2, err := h.svc.Execute(ctx, job2, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 2: %v", err)
+	}
+	if out2.Stage2Clusters < 1 || h.client.ActiveCount() <= activeCallsBeforeRun2 {
+		t.Fatalf(
+			"run 2 must invoke Stage 2 inspection: clusters=%d calls=%d (before=%d)",
+			out2.Stage2Clusters, h.client.ActiveCount(), activeCallsBeforeRun2,
+		)
+	}
+	if out2.Applied != 0 {
+		t.Fatalf("run 2 MUST NOT resurrect user-rejected Replace/Deprecate proposals: applied=%d", out2.Applied)
+	}
+	propsRun2 := h.allCurrentProposals()
+	if len(propsRun2) != 2 {
+		t.Fatalf("run 2: expected still 2 proposals (no resurrected pending proposals), got %d", len(propsRun2))
+	}
+	for _, p := range propsRun2 {
+		if p.Status != model.ProposalStatusRejected {
+			t.Fatalf("run 2: expected only rejected proposals to remain, got status=%s op=%s", p.Status, p.Operation)
+		}
+	}
+
+	// Run 3: Genuinely new source observation arrives -> new source_cohort_hash -> distinct suppression key -> allowed!
+	h.clk.Advance(time.Minute)
+	obsNew2 := h.seedObservation(
+		h.repoID, "s-rej-new2", "Confirmed redis port 6380 in production config redis.go",
+		h.clk.NowUS()-1000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	dNew2 := h.seedDigest(
+		h.repoID, "Confirmed redis port 6380 in redis.go", "verified redis.go",
+		[]string{obsNew2.ObsID.String()}, h.clk.NowUS()-500, model.DigestStatusLLMEnriched,
+	)
+	h.client.onActive = func(_ context.Context, _ llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{
+				Action:            llm.DreamActiveReplace,
+				TargetID:          atomReplace.AtomID.String(),
+				SupportingDigests: []string{dNew2.SemanticDigestID.String()},
+				RefinedAtom:       refinedAtom(model.AtomKindClaim, "redis_client", "port", "Redis client connects to port 6380 in redis.go."),
+			}},
+		}, llm.Usage{InputTokens: 200, OutputTokens: 80, Calls: 1}, nil
+	}
+	job3 := h.makeManualLeasedJob(h.repoID)
+	out3, err := h.svc.Execute(ctx, job3, h.cfg)
+	if err != nil {
+		t.Fatalf("Execute run 3: %v", err)
+	}
+	if out3.Applied != 1 {
+		t.Fatalf("run 3 with genuinely new source cohort should emit 1 Replace proposal, got applied=%d", out3.Applied)
+	}
+	propsRun3 := h.allCurrentProposals()
+	pendingCount := 0
+	for _, p := range propsRun3 {
+		if p.Status == model.ProposalStatusPending {
+			pendingCount++
+		}
+	}
+	if len(propsRun3) != 3 || pendingCount != 1 {
+		t.Fatalf("run 3: expected 3 total proposals (2 rejected + 1 pending), got total=%d pending=%d", len(propsRun3), pendingCount)
+	}
+
+	// Part 2: Stage 2 Merge rejection suppression (overlapping active atoms).
+	hMerge := newDreamHarness(t)
+	reviewMerge := governance.NewReviewService(hMerge.st, governance.WithReviewClock(hMerge.clk.Now))
+	tM := hMerge.clk.NowUS() - int64(2*time.Hour/time.Microsecond)
+	scopeM := model.Scope{Kind: model.ScopeRepository, RepositoryID: hMerge.repoID}
+
+	obsM1 := hMerge.seedObservation(
+		hMerge.repoID, "s-m1", "Rate limiter burst 120 and refill 30 in limiter.go",
+		tM, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	obsM2 := hMerge.seedObservation(
+		hMerge.repoID, "s-m2", "Confirmed rate limiter burst 120 refill 30 in limiter.go",
+		tM+500_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	dM := hMerge.seedDigest(
+		hMerge.repoID, "Rate limiter burst 120 and refill 30 in limiter.go", "inspected limiter.go",
+		[]string{obsM2.ObsID.String()}, tM+600_000, model.DigestStatusLLMEnriched,
+	)
+
+	a1 := hMerge.seedActiveAtom(
+		makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified, scopeM,
+			"rate_limiter", "burst", "Rate limiter configures burst limit 120 requests in limiter.go.",
+			[]model.SourceObservationID{obsM1.ObsID}, []string{obsM1.ObsID.String()},
+		),
+		model.AuthorityAgentInferred, tM+100,
+	)
+	a2 := hMerge.seedActiveAtom(
+		makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified, scopeM,
+			"rate_limiter", "refill", "Rate limiter configures refill rate 30 requests per second in limiter.go.",
+			[]model.SourceObservationID{obsM1.ObsID}, []string{obsM1.ObsID.String()},
+		),
+		model.AuthorityAgentInferred, tM+200,
+	)
+
+	mergedText := "Rate limiter configures burst limit 120 requests and refill rate 30 requests per second in limiter.go."
+	hMerge.client.onActive = func(_ context.Context, _ llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{
+				Action:            llm.DreamActiveMerge,
+				TargetID:          a1.AtomID.String(),
+				MergeTargetIDs:    []string{a2.AtomID.String()},
+				SupportingDigests: []string{dM.SemanticDigestID.String()},
+				RefinedAtom:       refinedAtom(model.AtomKindClaim, "rate_limiter", "limits", mergedText),
+			}},
+		}, llm.Usage{InputTokens: 200, OutputTokens: 80, Calls: 1}, nil
+	}
+
+	mJob1 := hMerge.makeManualLeasedJob(hMerge.repoID)
+	mOut1, err := hMerge.svc.Execute(ctx, mJob1, hMerge.cfg)
+	if err != nil {
+		t.Fatalf("Merge run 1: %v", err)
+	}
+	if mOut1.Applied != 1 {
+		t.Fatalf("Merge run 1: expected 1 applied Merge proposal, got %d", mOut1.Applied)
+	}
+	mProps1 := hMerge.allCurrentProposals()
+	if len(mProps1) != 1 || mProps1[0].Operation != model.ProposalOpMerge {
+		t.Fatalf("Merge run 1: expected 1 Merge proposal, got %+v", mProps1)
+	}
+
+	// User rejects the Merge proposal.
+	hMerge.clk.Advance(time.Minute)
+	if res, err := reviewMerge.ReviseProposalStatus(ctx, governance.ReviseProposalStatusRequest{
+		ProposalID:   mProps1[0].ProposalID,
+		NextStatus:   model.ProposalStatusRejected,
+		ReviewReason: strRef("manual_review:keep_separate"),
+	}); err != nil || res.Status != governance.ReviewStatusApplied {
+		t.Fatalf("reject merge proposal: res=%+v err=%v", res, err)
+	}
+
+	// Run 2: New digest triggers re-inspection; exact same Merge MUST be suppressed!
+	hMerge.clk.Advance(time.Minute)
+	_ = hMerge.seedDigest(
+		hMerge.repoID, "Rate limiter burst 120 and refill 30 check in limiter.go", "rechecked limiter.go",
+		[]string{obsM2.ObsID.String()}, hMerge.clk.NowUS()-500, model.DigestStatusLLMEnriched,
+	)
+
+	mCallsBefore := hMerge.client.ActiveCount()
+	mJob2 := hMerge.makeManualLeasedJob(hMerge.repoID)
+	mOut2, err := hMerge.svc.Execute(ctx, mJob2, hMerge.cfg)
+	if err != nil {
+		t.Fatalf("Merge run 2: %v", err)
+	}
+	if mOut2.Stage2Clusters < 1 || hMerge.client.ActiveCount() <= mCallsBefore {
+		t.Fatalf("Merge run 2 must invoke Stage 2: clusters=%d calls=%d (before=%d)", mOut2.Stage2Clusters, hMerge.client.ActiveCount(), mCallsBefore)
+	}
+	if mOut2.Applied != 0 {
+		t.Fatalf("Merge run 2 MUST NOT resurrect rejected Merge proposal: applied=%d", mOut2.Applied)
+	}
+	mProps2 := hMerge.allCurrentProposals()
+	if len(mProps2) != 1 || mProps2[0].Status != model.ProposalStatusRejected {
+		t.Fatalf("Merge run 2: expected only original rejected proposal, got %+v", mProps2)
+	}
+}
+
+// TestStage2_AcceptedAndDeferredFingerprint_Suppressed verifies that Stage 2
+// emitActiveProposal suppresses candidates matching an already-Accepted or
+// Deferred proposal fingerprint (matching extract/emit.go), while allowing
+// re-emission when only a Superseded proposal shares the fingerprint.
+func TestStage2_AcceptedAndDeferredFingerprint_Suppressed(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Accepted proposal fingerprint suppresses re-emission.
+	hAcc := newDreamHarness(t)
+	t0 := hAcc.clk.NowUS() - int64(2*time.Hour/time.Microsecond)
+	scopeAcc := model.Scope{Kind: model.ScopeRepository, RepositoryID: hAcc.repoID}
+
+	obsOld := hAcc.seedObservation(
+		hAcc.repoID, "s-acc-old", "Cache TTL 60s in cache.go",
+		t0-500_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	obsNew := hAcc.seedObservation(
+		hAcc.repoID, "s-acc-new", "Cache TTL updated to 120s in cache.go",
+		t0+500_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	dNew := hAcc.seedDigest(
+		hAcc.repoID, "Cache TTL updated to 120s in cache.go", "updated cache.go",
+		[]string{obsNew.ObsID.String()}, t0+600_000, model.DigestStatusLLMEnriched,
+	)
+	atomAcc := hAcc.seedActiveAtom(
+		makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified, scopeAcc,
+			"cache_cfg", "ttl", "Cache TTL is 60s in cache.go.",
+			[]model.SourceObservationID{obsOld.ObsID}, []string{obsOld.ObsID.String()},
+		),
+		model.AuthorityAgentInferred, t0,
+	)
+
+	hAcc.client.onActive = func(_ context.Context, _ llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{
+				Action:            llm.DreamActiveReplace,
+				TargetID:          atomAcc.AtomID.String(),
+				SupportingDigests: []string{dNew.SemanticDigestID.String()},
+				RefinedAtom:       refinedAtom(model.AtomKindClaim, "cache_cfg", "ttl", "Cache TTL is 120s in cache.go."),
+			}},
+		}, llm.Usage{InputTokens: 180, OutputTokens: 60, Calls: 1}, nil
+	}
+
+	job1 := hAcc.makeManualLeasedJob(hAcc.repoID)
+	out1, err := hAcc.svc.Execute(ctx, job1, hAcc.cfg)
+	if err != nil || out1.Applied != 1 {
+		t.Fatalf("Accepted test run 1: applied=%d err=%v", out1.Applied, err)
+	}
+	origProp := hAcc.allCurrentProposals()[0]
+
+	// Transition origProp Pending -> Validating -> Accepted while keeping atomAcc at its
+	// original revision so Stage 2 reaches emitActiveProposal with the identical fingerprint.
+	hAcc.clk.Advance(time.Minute)
+	valProp := origProp
+	valParent := origProp.ProposalRevisionID
+	valProp.ProposalRevisionID = model.NewRevisionID()
+	valProp.ParentProposalRevisionID = &valParent
+	valProp.Status = model.ProposalStatusValidating
+	valProp.CreatedAtUS = hAcc.clk.NowUS()
+	if err := origProp.ValidateSuccessor(valProp); err != nil {
+		t.Fatalf("ValidateSuccessor(validating): %v", err)
+	}
+	hAcc.upsertProposal(valProp)
+
+	hAcc.clk.Advance(time.Minute)
+	accAt := hAcc.clk.NowUS()
+	structHash, err := origProp.Payload.Atom.Draft.SemanticDigest()
+	if err != nil {
+		t.Fatalf("SemanticDigest: %v", err)
+	}
+	accProp := valProp
+	accParent := valProp.ProposalRevisionID
+	accProp.ProposalRevisionID = model.NewRevisionID()
+	accProp.ParentProposalRevisionID = &accParent
+	accProp.Status = model.ProposalStatusAccepted
+	accProp.CreatedAtUS = accAt
+	accProp.ReviewedAtUS = &accAt
+	accProp.Acceptance = &model.ProposalAcceptance{
+		ReviewerIdentity:           "user:test",
+		AcceptanceEventRef:         "evt-accept-1",
+		ReviewedProposalRevisionID: valProp.ProposalRevisionID,
+		ReviewedFingerprint:        valProp.Fingerprint,
+		AcceptedTarget: model.AcceptedProposalTarget{
+			Kind:           model.AcceptedTargetAtom,
+			AtomID:         atomAcc.AtomID,
+			AtomRevisionID: model.NewRevisionID(),
+			StructureHash:  structHash,
+		},
+		AuthorityBasis: model.ProposalAcceptanceAuthority{
+			Kind:                     model.AcceptanceAuthorityCurrentTaskExactMessage,
+			UserSourceObservationRef: obsNew.ObsID,
+		},
+		AcceptedAtUS: accAt,
+	}
+	if err := valProp.ValidateSuccessor(accProp); err != nil {
+		t.Fatalf("ValidateSuccessor(accepted): %v", err)
+	}
+	hAcc.upsertProposal(accProp)
+
+	// Run 2: New digest triggers Stage 2; identical accepted fingerprint MUST be suppressed!
+	hAcc.clk.Advance(time.Minute)
+	_ = hAcc.seedDigest(
+		hAcc.repoID, "Cache TTL 120s recheck in cache.go", "rechecked cache.go",
+		[]string{obsNew.ObsID.String()}, hAcc.clk.NowUS()-500, model.DigestStatusLLMEnriched,
+	)
+	accCallsBefore := hAcc.client.ActiveCount()
+	job2 := hAcc.makeManualLeasedJob(hAcc.repoID)
+	out2, err := hAcc.svc.Execute(ctx, job2, hAcc.cfg)
+	if err != nil {
+		t.Fatalf("Accepted test run 2: %v", err)
+	}
+	if out2.Stage2Clusters < 1 || hAcc.client.ActiveCount() <= accCallsBefore {
+		t.Fatalf("Accepted test run 2 must invoke Stage 2: clusters=%d calls=%d", out2.Stage2Clusters, hAcc.client.ActiveCount())
+	}
+	if out2.Applied != 0 {
+		t.Fatalf("Accepted test run 2 MUST NOT re-emit already-accepted fingerprint: applied=%d", out2.Applied)
+	}
+	propsAfterAcc := hAcc.allCurrentProposals()
+	if len(propsAfterAcc) != 1 || propsAfterAcc[0].Status != model.ProposalStatusAccepted {
+		t.Fatalf("expected only original accepted proposal, got %+v", propsAfterAcc)
+	}
+
+	// 2. Deferred proposal fingerprint suppresses duplicate emission, while Superseded does NOT.
+	hDef := newDreamHarness(t)
+	reviewDef := governance.NewReviewService(hDef.st, governance.WithReviewClock(hDef.clk.Now))
+	tD := hDef.clk.NowUS() - int64(2*time.Hour/time.Microsecond)
+	scopeDef := model.Scope{Kind: model.ScopeRepository, RepositoryID: hDef.repoID}
+
+	obsDOld := hDef.seedObservation(
+		hDef.repoID, "s-def-old", "Legacy feature flag alpha in flags.go",
+		tD-500_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	obsDNew := hDef.seedObservation(
+		hDef.repoID, "s-def-new", "Removed legacy feature flag alpha in flags.go",
+		tD+500_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	dDNew := hDef.seedDigest(
+		hDef.repoID, "Removed legacy feature flag alpha in flags.go", "updated flags.go",
+		[]string{obsDNew.ObsID.String()}, tD+600_000, model.DigestStatusLLMEnriched,
+	)
+	atomDef := hDef.seedActiveAtom(
+		makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified, scopeDef,
+			"feature_flags", "alpha", "Legacy feature flag alpha is enabled in flags.go.",
+			[]model.SourceObservationID{obsDOld.ObsID}, []string{obsDOld.ObsID.String()},
+		),
+		model.AuthorityAgentInferred, tD,
+	)
+
+	hDef.client.onActive = func(_ context.Context, _ llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{
+				Action:            llm.DreamActiveDeprecate,
+				TargetID:          atomDef.AtomID.String(),
+				SupportingDigests: []string{dDNew.SemanticDigestID.String()},
+				Reason:            strRef("flag alpha removed in flags.go"),
+			}},
+		}, llm.Usage{InputTokens: 180, OutputTokens: 60, Calls: 1}, nil
+	}
+
+	defJob1 := hDef.makeManualLeasedJob(hDef.repoID)
+	defOut1, err := hDef.svc.Execute(ctx, defJob1, hDef.cfg)
+	if err != nil || defOut1.Applied != 1 {
+		t.Fatalf("Deferred test run 1: applied=%d err=%v", defOut1.Applied, err)
+	}
+	defProp := hDef.allCurrentProposals()[0]
+
+	hDef.clk.Advance(time.Minute)
+	if res, err := reviewDef.ReviseProposalStatus(ctx, governance.ReviseProposalStatusRequest{
+		ProposalID:   defProp.ProposalID,
+		NextStatus:   model.ProposalStatusDeferred,
+		WaitingOn:    []model.ProposalWaitingOn{model.WaitingOnManualReview},
+		ReviewReason: strRef("manual_review:wait"),
+	}); err != nil || res.Status != governance.ReviewStatusApplied {
+		t.Fatalf("defer proposal: res=%+v err=%v", res, err)
+	}
+
+	// Run 2: Keep Stage 1 no-op on deferred proposal so it remains Deferred, and verify Stage 2 does not duplicate it.
+	hDef.clk.Advance(time.Minute)
+	_ = hDef.seedDigest(
+		hDef.repoID, "Legacy feature flag alpha check in flags.go", "checked flags.go",
+		[]string{obsDNew.ObsID.String()}, hDef.clk.NowUS()-500, model.DigestStatusLLMEnriched,
+	)
+	hDef.client.onCleanup = func(_ context.Context, _ llm.DeepDreamCleanupInput, _ llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
+		return llm.DeepDreamCleanupOutput{}, llm.Usage{InputTokens: 100, OutputTokens: 20, Calls: 1}, nil
+	}
+	defCallsBefore := hDef.client.ActiveCount()
+	defJob2 := hDef.makeManualLeasedJob(hDef.repoID)
+	defOut2, err := hDef.svc.Execute(ctx, defJob2, hDef.cfg)
+	if err != nil {
+		t.Fatalf("Deferred test run 2: %v", err)
+	}
+	if defOut2.Stage2Clusters < 1 || hDef.client.ActiveCount() <= defCallsBefore {
+		t.Fatalf("Deferred test run 2 must invoke Stage 2: clusters=%d calls=%d", defOut2.Stage2Clusters, hDef.client.ActiveCount())
+	}
+	if defOut2.Applied != 0 || len(hDef.allCurrentProposals()) != 1 {
+		t.Fatalf("Deferred fingerprint MUST suppress duplicate Stage 2 proposal: applied=%d props=%d", defOut2.Applied, len(hDef.allCurrentProposals()))
+	}
+
+	// Verify Superseded proposal does NOT suppress emitActiveProposal (matching extract/emit.go).
+	hSup := newDreamHarness(t)
+	reviewSup := governance.NewReviewService(hSup.st, governance.WithReviewClock(hSup.clk.Now))
+	tS := hSup.clk.NowUS() - int64(2*time.Hour/time.Microsecond)
+	scopeSup := model.Scope{Kind: model.ScopeRepository, RepositoryID: hSup.repoID}
+
+	obsSOld := hSup.seedObservation(
+		hSup.repoID, "s-sup-old", "Legacy worker mode in worker.go",
+		tS-500_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	obsSNew := hSup.seedObservation(
+		hSup.repoID, "s-sup-new", "Removed legacy worker mode in worker.go",
+		tS+500_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+	)
+	dSNew := hSup.seedDigest(
+		hSup.repoID, "Removed legacy worker mode in worker.go", "updated worker.go",
+		[]string{obsSNew.ObsID.String()}, tS+600_000, model.DigestStatusLLMEnriched,
+	)
+	atomSup := hSup.seedActiveAtom(
+		makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified, scopeSup,
+			"worker_mode", "legacy", "Legacy worker mode is active in worker.go.",
+			[]model.SourceObservationID{obsSOld.ObsID}, []string{obsSOld.ObsID.String()},
+		),
+		model.AuthorityAgentInferred, tS,
+	)
+	hSup.client.onActive = func(_ context.Context, _ llm.DeepDreamActiveInput, _ llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+		return llm.DeepDreamActiveOutput{
+			Ops: []llm.DeepDreamActiveOp{{
+				Action:            llm.DreamActiveDeprecate,
+				TargetID:          atomSup.AtomID.String(),
+				SupportingDigests: []string{dSNew.SemanticDigestID.String()},
+				Reason:            strRef("legacy worker mode removed"),
+			}},
+		}, llm.Usage{InputTokens: 180, OutputTokens: 60, Calls: 1}, nil
+	}
+
+	supJob1 := hSup.makeManualLeasedJob(hSup.repoID)
+	supOut1, err := hSup.svc.Execute(ctx, supJob1, hSup.cfg)
+	if err != nil || supOut1.Applied != 1 {
+		t.Fatalf("Superseded test run 1: applied=%d err=%v", supOut1.Applied, err)
+	}
+	supProp := hSup.allCurrentProposals()[0]
+	hSup.clk.Advance(time.Minute)
+	if res, err := reviewSup.ReviseProposalStatus(ctx, governance.ReviseProposalStatusRequest{
+		ProposalID:   supProp.ProposalID,
+		NextStatus:   model.ProposalStatusSuperseded,
+		ReviewReason: strRef("manual_review:superseded"),
+	}); err != nil || res.Status != governance.ReviewStatusApplied {
+		t.Fatalf("supersede proposal: res=%+v err=%v", res, err)
+	}
+
+	hSup.clk.Advance(time.Minute)
+	_ = hSup.seedDigest(
+		hSup.repoID, "Legacy worker mode recheck in worker.go", "rechecked worker.go",
+		[]string{obsSNew.ObsID.String()}, hSup.clk.NowUS()-500, model.DigestStatusLLMEnriched,
+	)
+	supJob2 := hSup.makeManualLeasedJob(hSup.repoID)
+	supOut2, err := hSup.svc.Execute(ctx, supJob2, hSup.cfg)
+	if err != nil {
+		t.Fatalf("Superseded test run 2: %v", err)
+	}
+	if supOut2.Applied != 1 || len(hSup.allCurrentProposals()) != 2 {
+		t.Fatalf("Superseded proposal MUST NOT suppress re-emission: applied=%d props=%d", supOut2.Applied, len(hSup.allCurrentProposals()))
 	}
 }
