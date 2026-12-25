@@ -10,6 +10,7 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 // ProposalSuppressionKey permanently suppresses re-emission of a rejected proposal
@@ -36,13 +37,9 @@ func ComputeSuppressionKey(p model.RevisionProposal) ProposalSuppressionKey {
 
 // Equal reports exact suppression key equality.
 func (k ProposalSuppressionKey) Equal(other ProposalSuppressionKey) bool {
-	if k.Fingerprint != other.Fingerprint || k.SourceCohortHash != other.SourceCohortHash {
-		return false
-	}
-	if (k.BaseRevisionID == nil) != (other.BaseRevisionID == nil) {
-		return false
-	}
-	return k.BaseRevisionID == nil || *k.BaseRevisionID == *other.BaseRevisionID
+	return k.Fingerprint == other.Fingerprint &&
+		k.SourceCohortHash == other.SourceCohortHash &&
+		govOptEqual(k.BaseRevisionID, other.BaseRevisionID)
 }
 
 // String returns a deterministic hex representation of the suppression key.
@@ -214,16 +211,22 @@ func (s *ReviewService) SubmitProposalTx(tx *store.Tx, req SubmitProposalRequest
 	}
 
 	candSuppKey := ComputeSuppressionKey(candidate)
+	var acceptedMatches int
+	var openMatches []model.RevisionProposal
 	for _, p := range existing {
-		if p.Status == model.ProposalStatusRejected && ComputeSuppressionKey(p).Equal(candSuppKey) {
-			return &SubmitProposalOutcome{Kind: SubmitOutcomeNoDelta}, nil
-		}
-	}
-
-	acceptedMatches := 0
-	for _, p := range existing {
-		if p.Status == model.ProposalStatusAccepted && p.Fingerprint == candidate.Fingerprint {
-			acceptedMatches++
+		switch p.Status {
+		case model.ProposalStatusRejected:
+			if ComputeSuppressionKey(p).Equal(candSuppKey) {
+				return &SubmitProposalOutcome{Kind: SubmitOutcomeNoDelta}, nil
+			}
+		case model.ProposalStatusAccepted:
+			if p.Fingerprint == candidate.Fingerprint {
+				acceptedMatches++
+			}
+		case model.ProposalStatusPending, model.ProposalStatusValidating, model.ProposalStatusDeferred:
+			if p.Fingerprint == candidate.Fingerprint {
+				openMatches = append(openMatches, p)
+			}
 		}
 	}
 	if acceptedMatches > 1 {
@@ -231,14 +234,6 @@ func (s *ReviewService) SubmitProposalTx(tx *store.Tx, req SubmitProposalRequest
 	}
 	if acceptedMatches == 1 {
 		return &SubmitProposalOutcome{Kind: SubmitOutcomeNoDelta}, nil
-	}
-
-	var openMatches []model.RevisionProposal
-	for _, p := range existing {
-		if (p.Status == model.ProposalStatusPending || p.Status == model.ProposalStatusValidating || p.Status == model.ProposalStatusDeferred) &&
-			p.Fingerprint == candidate.Fingerprint {
-			openMatches = append(openMatches, p)
-		}
 	}
 	if len(openMatches) > 1 {
 		return nil, model.NewError(model.ErrorConflict, "multiple open proposals share identical fingerprint")
@@ -330,10 +325,10 @@ func (s *ReviewService) ReviseProposalStatusTx(tx *store.Tx, req ReviseProposalS
 		return nil, false, model.NewError(model.ErrorConflict, "automated dream or mechanical forgetting cannot modify user-created proposals")
 	}
 
-	waiting := revNormalizeWaitingOn(req.WaitingOn)
+	waiting := govSortUnique(req.WaitingOn, false)
 	if cur.Status == req.NextStatus &&
 		slices.Equal(cur.WaitingOn, waiting) &&
-		revOptStrEqual(cur.ReviewReason, req.ReviewReason) {
+		govOptEqual(cur.ReviewReason, req.ReviewReason) {
 		return cur, false, nil
 	}
 
@@ -663,7 +658,7 @@ func revStatusSuccessor(
 	next.ProposalRevisionID = model.NewRevisionID()
 	next.ParentProposalRevisionID = &parent
 	next.Status = nextStatus
-	next.WaitingOn = revNormalizeWaitingOn(waitingOn)
+	next.WaitingOn = govSortUnique(waitingOn, false)
 	next.ReviewReason = reason
 	next.Acceptance = nil
 	next.CreatedAtUS = atUS
@@ -679,21 +674,16 @@ func revStatusSuccessor(
 	return next, nil
 }
 
-func revNormalizeWaitingOn(vals []model.ProposalWaitingOn) codec.NonNilSlice[model.ProposalWaitingOn] {
-	if len(vals) == 0 {
-		return codec.NonNilSlice[model.ProposalWaitingOn]{}
+func revMarshalDeletionGuards(target model.ObjectDeletionTarget, semKind string, payload any, scope model.Scope, sourceCohortRefs []string) (model.ObjectDeletionGuards, error) {
+	payloadJSON, err := codec.MarshalCanonical(payload)
+	if err != nil {
+		return model.ObjectDeletionGuards{}, err
 	}
-	cp := append([]model.ProposalWaitingOn(nil), vals...)
-	slices.Sort(cp)
-	cp = slices.Compact(cp)
-	return codec.NonNilSlice[model.ProposalWaitingOn](cp)
-}
-
-func revOptStrEqual(a, b *string) bool {
-	if (a == nil) != (b == nil) {
-		return false
+	scJSON, err := codec.MarshalCanonical(scope)
+	if err != nil {
+		return model.ObjectDeletionGuards{}, err
 	}
-	return a == nil || *a == *b
+	return model.DeriveObjectDeletionGuards(target, semKind, []string{string(payloadJSON)}, string(scJSON), revNormalizeStrings(sourceCohortRefs))
 }
 
 // ComputeAtomDeletionGuards computes the 4 content-free ETC1 SHA-256 object
@@ -705,20 +695,9 @@ func ComputeAtomDeletionGuards(
 	scope model.Scope,
 	sourceCohortRefs []string,
 ) (model.ObjectDeletionGuards, error) {
-	valJSON, err := codec.MarshalCanonical(val)
-	if err != nil {
-		return model.ObjectDeletionGuards{}, err
-	}
-	scJSON, err := codec.MarshalCanonical(scope)
-	if err != nil {
-		return model.ObjectDeletionGuards{}, err
-	}
-	return model.DeriveObjectDeletionGuards(
+	return revMarshalDeletionGuards(
 		model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: atomID},
-		string(kind),
-		[]string{string(valJSON)},
-		string(scJSON),
-		revNormalizeStrings(sourceCohortRefs),
+		string(kind), val, scope, sourceCohortRefs,
 	)
 }
 
@@ -729,20 +708,9 @@ func ComputeProcedureDeletionGuards(
 	draft model.ProcedureDraft,
 	sourceCohortRefs []string,
 ) (model.ObjectDeletionGuards, error) {
-	draftJSON, err := codec.MarshalCanonical(draft)
-	if err != nil {
-		return model.ObjectDeletionGuards{}, err
-	}
-	scJSON, err := codec.MarshalCanonical(draft.Scope)
-	if err != nil {
-		return model.ObjectDeletionGuards{}, err
-	}
-	return model.DeriveObjectDeletionGuards(
+	return revMarshalDeletionGuards(
 		model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: procID},
-		string(draft.Kind),
-		[]string{string(draftJSON)},
-		string(scJSON),
-		revNormalizeStrings(sourceCohortRefs),
+		string(draft.Kind), draft, draft.Scope, sourceCohortRefs,
 	)
 }
 
@@ -757,7 +725,9 @@ func revClassifyDeletionAdmission(r store.Reader, prop model.RevisionProposal) (
 		return DeletionClear, nil, err
 	}
 
-	stmt, _, err := r.Conn().Prepare(`
+	var fixedSuppressed bool
+	var conflictRef *model.ObjectReauthorizationRef
+	if err := govForEachRow(r.Conn(), `
 		SELECT target_id, deletion_generation, purge_job_id,
 		       canonical_payload_hash, source_derivation_guard_hash
 		FROM object_deletions
@@ -765,27 +735,16 @@ func revClassifyDeletionAdmission(r store.Reader, prop model.RevisionProposal) (
 		  AND semantic_kind_hash = ?
 		  AND scope_identity_hash = ?
 		ORDER BY recorded_at_us ASC, deletion_generation ASC, target_id ASC
-	`)
-	if err != nil {
-		return DeletionClear, nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, targetKind)
-	stmt.BindText(2, guards.SemanticKindHash)
-	stmt.BindText(3, guards.ScopeIdentityHash)
-
-	var conflictRef *model.ObjectReauthorizationRef
-	for stmt.Step() {
-		tid := stmt.ColumnText(0)
-		delGen := uint64(stmt.ColumnInt64(1))
-		purgeJobID := stmt.ColumnText(2)
-		storedPayloadHash := stmt.ColumnText(3)
-		storedSrcHash := stmt.ColumnText(4)
-
-		if storedPayloadHash == guards.CanonicalPayloadHash || storedSrcHash == guards.SourceDerivationGuardHash {
-			return DeletionFixedSuppression, nil, nil
+	`, func(stmt *sqlite3.Stmt) error {
+		if fixedSuppressed {
+			return nil
+		}
+		if stmt.ColumnText(3) == guards.CanonicalPayloadHash || stmt.ColumnText(4) == guards.SourceDerivationGuardHash {
+			fixedSuppressed = true
+			return nil
 		}
 		if conflictRef == nil {
+			tid := stmt.ColumnText(0)
 			var dt model.ObjectDeletionTarget
 			switch model.ProposalTargetKind(targetKind) {
 			case model.ProposalTargetAtom:
@@ -797,13 +756,16 @@ func revClassifyDeletionAdmission(r store.Reader, prop model.RevisionProposal) (
 			}
 			conflictRef = &model.ObjectReauthorizationRef{
 				Target:             dt,
-				DeletionGeneration: delGen,
-				PurgeJobAuditRef:   purgeJobID,
+				DeletionGeneration: uint64(stmt.ColumnInt64(1)),
+				PurgeJobAuditRef:   stmt.ColumnText(2),
 			}
 		}
-	}
-	if err := stmt.Err(); err != nil {
+		return nil
+	}, targetKind, guards.SemanticKindHash, guards.ScopeIdentityHash); err != nil {
 		return DeletionClear, nil, err
+	}
+	if fixedSuppressed {
+		return DeletionFixedSuppression, nil, nil
 	}
 	if conflictRef != nil {
 		return DeletionHistoricalConflict, conflictRef, nil

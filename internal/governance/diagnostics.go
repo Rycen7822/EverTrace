@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -333,15 +332,15 @@ func (s *OpsService) Diagnostics(ctx context.Context) (*DiagnosticsReport, error
 // HasFailedHistoricalJobs reports whether any historical failed job exists in the
 // durable jobs table (used by inbox degraded banner detection).
 func (s *OpsService) HasFailedHistoricalJobs(ctx context.Context) (bool, error) {
-	var count int64
+	var has bool
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		count, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM jobs WHERE state = 'failed'`)
+		has, err = revHasFailedJob(rx)
 		return err
 	}); err != nil {
 		return false, opsMapStoreErr(err)
 	}
-	return count > 0, nil
+	return has, nil
 }
 
 // ReadJobsPage returns paginated background jobs ordered newest-first, separating
@@ -356,10 +355,10 @@ func (s *OpsService) ReadJobsPage(ctx context.Context, afterJobID string, limit 
 	nowUS := s.opsNowUS()
 
 	var (
-		frontier   uint64
-		jobs       []store.Job
-		hasMore    bool
-		failedCnt  int64
+		frontier  uint64
+		jobs      []store.Job
+		hasMore   bool
+		hasFailed bool
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
@@ -371,7 +370,7 @@ func (s *OpsService) ReadJobsPage(ctx context.Context, afterJobID string, limit 
 		if err != nil {
 			return err
 		}
-		failedCnt, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM jobs WHERE state = 'failed'`)
+		hasFailed, err = revHasFailedJob(rx)
 		return err
 	}); err != nil {
 		return nil, opsMapStoreErr(err)
@@ -405,7 +404,7 @@ func (s *OpsService) ReadJobsPage(ctx context.Context, afterJobID string, limit 
 		PrimaryJobs:       primary,
 		NormalizationJobs: normalization,
 		HasMore:           hasMore,
-		HasFailedJob:      failedCnt > 0,
+		HasFailedJob:      hasFailed,
 		NextCursor:        nextCursor,
 	}, nil
 }
@@ -518,26 +517,13 @@ func diagCountObjectRows(rx *store.ReadTx) (uint64, error) {
 }
 
 func diagSummarizeJobs(rx *store.ReadTx, observedAtUS int64, schedulerPaused bool, out *diagStoreStats) error {
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT job_id, kind, state, lease_until_us, terminal_json
-		FROM jobs
-	`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
 	var latestBackupID string
-	for stmt.Step() {
+	err := govForEachRow(rx.Conn(), `SELECT job_id, kind, state, lease_until_us, terminal_json FROM jobs`, func(stmt *sqlite3.Stmt) error {
 		jobID := stmt.ColumnText(0)
 		kind := stmt.ColumnText(1)
 		state := stmt.ColumnText(2)
-		hasLease := stmt.ColumnType(3) != 0 && stmt.ColumnType(3) != sqlite3.NULL
-		leaseUntil := stmt.ColumnInt64(3)
-		var termJSON string
-		if stmt.ColumnType(4) != sqlite3.NULL {
-			termJSON = stmt.ColumnText(4)
-		}
+		leaseUntil := govNullInt64(stmt, 3)
+		termJSON := govNullText(stmt, 4)
 
 		switch state {
 		case "queued":
@@ -548,7 +534,7 @@ func diagSummarizeJobs(rx *store.ReadTx, observedAtUS int64, schedulerPaused boo
 				out.jobs.QueuedPrimary++
 			}
 		case "leased":
-			leaseLive := !hasLease || leaseUntil > observedAtUS
+			leaseLive := leaseUntil == nil || *leaseUntil > observedAtUS
 			if !leaseLive {
 				out.jobs.ExpiredLeases++
 			}
@@ -558,7 +544,7 @@ func diagSummarizeJobs(rx *store.ReadTx, observedAtUS int64, schedulerPaused boo
 		case "failed":
 			out.jobs.FailedHistory++
 		case "succeeded":
-			if diagTerminalCompleted(termJSON) {
+			if termJSON != nil && diagTerminalCompleted(*termJSON) {
 				switch kind {
 				case opsJobKindBackupCreate:
 					out.backupCreateCompleted++
@@ -570,8 +556,9 @@ func diagSummarizeJobs(rx *store.ReadTx, observedAtUS int64, schedulerPaused boo
 				}
 			}
 		}
-	}
-	if err := stmt.Err(); err != nil {
+		return nil
+	})
+	if err != nil {
 		return err
 	}
 	out.latestBackupCreateJobID = latestBackupID
@@ -602,38 +589,28 @@ func diagDailyLLMUsage(rx *store.ReadTx, observedAtUS int64) (model.DerivationQu
 
 	var total model.DerivationQuotaUsage
 	addUsage := func(u model.DerivationQuotaUsage) {
-		total.InputTokens = diagSaturatingAddU64(total.InputTokens, u.InputTokens)
-		total.OutputTokens = diagSaturatingAddU64(total.OutputTokens, u.OutputTokens)
+		total.InputTokens = govSaturatingAddU64(total.InputTokens, u.InputTokens)
+		total.OutputTokens = govSaturatingAddU64(total.OutputTokens, u.OutputTokens)
 		if uint64(total.Calls)+uint64(u.Calls) > math.MaxUint32 {
 			total.Calls = math.MaxUint32
 		} else {
 			total.Calls += u.Calls
 		}
-		total.WallTimeUS = diagSaturatingAddU64(total.WallTimeUS, u.WallTimeUS)
+		total.WallTimeUS = govSaturatingAddU64(total.WallTimeUS, u.WallTimeUS)
 	}
 
 	// 1. Primary source: derivation_runs recorded on the current UTC day.
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT usage_json
-		FROM derivation_runs
+	if err := govForEachRow(rx.Conn(), `
+		SELECT usage_json FROM derivation_runs
 		WHERE created_at_us >= ? AND created_at_us < ?
-	`)
-	if err != nil {
-		return total, err
-	}
-	stmt.BindInt64(1, dayStartUS)
-	stmt.BindInt64(2, dayEndUS)
-	for stmt.Step() {
-		raw := stmt.ColumnText(0)
+	`, func(stmt *sqlite3.Stmt) error {
 		var u model.DerivationQuotaUsage
-		if json.Unmarshal([]byte(raw), &u) == nil {
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &u) == nil {
 			addUsage(u)
 		}
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return total, stepErr
+		return nil
+	}, dayStartUS, dayEndUS); err != nil {
+		return total, err
 	}
 
 	// 2. Non-synthesis LLM jobs (deep_dream_v1, asset_extraction_v1,
@@ -806,8 +783,7 @@ func diagReadBackupSummary(dataDir, jobID string) *diagBackupSummary {
 		if f.Size < 0 {
 			return nil
 		}
-		next := diagSaturatingAddU64(totalBytes, uint64(f.Size))
-		totalBytes = next
+		totalBytes = govSaturatingAddU64(totalBytes, uint64(f.Size))
 	}
 	return &diagBackupSummary{
 		frontier:   opsUint64(manifest.SeqCounter),
@@ -835,14 +811,3 @@ func diagSaturatingMulUS(seconds uint64) uint64 {
 	}
 	return seconds * usPerSec
 }
-
-func diagSaturatingAddU64(a, b uint64) uint64 {
-	if a > math.MaxUint64-b {
-		return math.MaxUint64
-	}
-	return a + b
-}
-
-// diagHasValidDirForTest is unused in production; ensures os import stays clean when needed.
-var _ = errors.Is
-var _ = os.Geteuid

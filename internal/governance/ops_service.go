@@ -4,12 +4,10 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"evertrace/internal/config"
 	"evertrace/internal/hostwire"
@@ -18,8 +16,6 @@ import (
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
 	"evertrace/internal/store"
-	"github.com/google/uuid"
-	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
 )
 
@@ -266,6 +262,15 @@ func (s *OpsService) snapshotHostCanary() *ipc.HostCanaryDiagnostic {
 	return &cp
 }
 
+func (s *OpsService) sessionImportPolicy() *repo.SessionImportPolicy {
+	cfg := s.activeConfig().Config()
+	return &repo.SessionImportPolicy{
+		OptInOnly:    cfg.SessionImport.OptInOnly,
+		IncludePaths: cfg.SessionImport.IncludePaths,
+		ExcludePaths: cfg.SessionImport.ExcludePaths,
+	}
+}
+
 func (s *OpsService) effectiveAuthority() *repo.ReadAuthority {
 	s.mu.RLock()
 	auth := s.authority
@@ -273,13 +278,7 @@ func (s *OpsService) effectiveAuthority() *repo.ReadAuthority {
 	if auth == nil {
 		return nil
 	}
-	cfg := s.activeConfig().Config()
-	pol := &repo.SessionImportPolicy{
-		OptInOnly:    cfg.SessionImport.OptInOnly,
-		IncludePaths: cfg.SessionImport.IncludePaths,
-		ExcludePaths: cfg.SessionImport.ExcludePaths,
-	}
-	return auth.WithPolicy(pol).WithGateStore(&opsStoreGateAdapter{store: s.store, clock: s.clock})
+	return auth.WithPolicy(s.sessionImportPolicy()).WithGateStore(&opsStoreGateAdapter{store: s.store, clock: s.clock})
 }
 
 func (s *OpsService) opsNowUS() int64 {
@@ -352,12 +351,7 @@ func (s *OpsService) assessBlockedRepositories(ctx context.Context, repoIDs []mo
 	if err != nil {
 		return nil, opsMapStoreErr(err)
 	}
-	cfg := s.activeConfig().Config()
-	pol := &repo.SessionImportPolicy{
-		OptInOnly:    cfg.SessionImport.OptInOnly,
-		IncludePaths: cfg.SessionImport.IncludePaths,
-		ExcludePaths: cfg.SessionImport.ExcludePaths,
-	}
+	pol := s.sessionImportPolicy()
 	for _, id := range repoIDs {
 		st, ok := states[id]
 		if !ok || !repo.RepositoryReadGate(st.Repository, st.Purged) {
@@ -491,35 +485,6 @@ func opsMapStoreErr(err error) error {
 	}
 }
 
-func opsNewUUIDv7() (string, error) {
-	u, err := uuid.NewV7()
-	if err != nil {
-		return "", model.NewError(model.ErrorInternal, "uuid v7 generation failed")
-	}
-	return u.String(), nil
-}
-
-func opsValidWireRef(s string) bool {
-	if len(s) == 0 || len(s) > opsMaxWireRefBytes {
-		return false
-	}
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
-}
-
-func opsPtr[T any](v T) *T { return &v }
-
-func opsUint64(v int64) uint64 {
-	if v < 0 {
-		return 0
-	}
-	return uint64(v)
-}
-
 func opsPathBasename(p string) *string {
 	cleaned := strings.TrimRight(p, "/")
 	if cleaned == "" {
@@ -532,87 +497,6 @@ func opsPathBasename(p string) *string {
 	return &base
 }
 
-func opsQuerySingleInt64(conn *sqlite3.Conn, query string, args ...any) (int64, error) {
-	stmt, _, err := conn.Prepare(query)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	if err := opsBindArgs(stmt, args); err != nil {
-		return 0, err
-	}
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, err
-		}
-		return 0, nil
-	}
-	return stmt.ColumnInt64(0), nil
-}
-
-func opsQueryStrings(conn *sqlite3.Conn, query string, args ...any) ([]string, error) {
-	stmt, _, err := conn.Prepare(query)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	if err := opsBindArgs(stmt, args); err != nil {
-		return nil, err
-	}
-	out := make([]string, 0)
-	for stmt.Step() {
-		out = append(out, stmt.ColumnText(0))
-	}
-	return out, stmt.Err()
-}
-
-func opsExecSQL(conn *sqlite3.Conn, query string, args ...any) error {
-	stmt, _, err := conn.Prepare(query)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	if err := opsBindArgs(stmt, args); err != nil {
-		return err
-	}
-	return stmt.Exec()
-}
-
-func opsBindArgs(stmt *sqlite3.Stmt, args []any) error {
-	for i, arg := range args {
-		idx := i + 1
-		switch v := arg.(type) {
-		case nil:
-			stmt.BindNull(idx)
-		case string:
-			stmt.BindText(idx, v)
-		case *string:
-			if v == nil {
-				stmt.BindNull(idx)
-			} else {
-				stmt.BindText(idx, *v)
-			}
-		case int:
-			stmt.BindInt64(idx, int64(v))
-		case int64:
-			stmt.BindInt64(idx, v)
-		case uint64:
-			stmt.BindInt64(idx, int64(v))
-		case bool:
-			if v {
-				stmt.BindInt64(idx, 1)
-			} else {
-				stmt.BindInt64(idx, 0)
-			}
-		case []byte:
-			stmt.BindBlob(idx, v)
-		default:
-			return fmt.Errorf("governance: unsupported SQL bind type %T", arg)
-		}
-	}
-	return nil
-}
-
 func opsLoadDeviceKey(dataDir string) *security.DeviceKey {
 	if dataDir == "" {
 		return nil
@@ -622,19 +506,4 @@ func opsLoadDeviceKey(dataDir string) *security.DeviceKey {
 		return nil
 	}
 	return key
-}
-
-func opsPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(n*2 - 1)
-	for i := 0; i < n; i++ {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteByte('?')
-	}
-	return b.String()
 }

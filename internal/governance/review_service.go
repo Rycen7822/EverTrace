@@ -3,9 +3,7 @@ package governance
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -15,7 +13,6 @@ import (
 	"evertrace/internal/model"
 	"evertrace/internal/security"
 	"evertrace/internal/store"
-	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -279,43 +276,6 @@ type revProcedureWithState struct {
 	IsCurrent        bool
 }
 
-func revStrPtr(s string) *string { return &s }
-
-func revNormalizeStrings(vals []string) codec.NonNilSlice[string] {
-	if len(vals) == 0 {
-		return codec.NonNilSlice[string]{}
-	}
-	cp := make([]string, 0, len(vals))
-	for _, v := range vals {
-		if v != "" {
-			cp = append(cp, v)
-		}
-	}
-	sort.Strings(cp)
-	cp = slices.Compact(cp)
-	return codec.NonNilSlice[string](cp)
-}
-
-func revNormalizeRevisions(vals []model.RevisionID) codec.NonNilSlice[model.RevisionID] {
-	if len(vals) == 0 {
-		return codec.NonNilSlice[model.RevisionID]{}
-	}
-	cp := append([]model.RevisionID(nil), vals...)
-	slices.Sort(cp)
-	cp = slices.Compact(cp)
-	return codec.NonNilSlice[model.RevisionID](cp)
-}
-
-func revNormalizeObservations(vals []model.SourceObservationID) codec.NonNilSlice[model.SourceObservationID] {
-	if len(vals) == 0 {
-		return codec.NonNilSlice[model.SourceObservationID]{}
-	}
-	cp := append([]model.SourceObservationID(nil), vals...)
-	slices.Sort(cp)
-	cp = slices.Compact(cp)
-	return codec.NonNilSlice[model.SourceObservationID](cp)
-}
-
 func revNormalizeProvenance(vals []model.AtomProvenance) codec.NonNilSlice[model.AtomProvenance] {
 	order := func(p model.AtomProvenance) int {
 		switch p {
@@ -341,23 +301,6 @@ func revNormalizeProvenance(vals []model.AtomProvenance) codec.NonNilSlice[model
 	return codec.NonNilSlice[model.AtomProvenance](cp)
 }
 
-func revStrictlySorted[T ~string](vals []T) bool {
-	for i := 1; i < len(vals); i++ {
-		if vals[i-1] >= vals[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func revNewAuditID() (string, error) {
-	u, err := uuid.NewV7()
-	if err != nil {
-		return "", err
-	}
-	return "audit:" + u.String(), nil
-}
-
 // revDeriveAuditObservationID deterministically derives an obs:<64hex> observation
 // identifier and 32-byte message hash from a governance audit record, eliminating
 // Rust's synthetic SourceReceipt + FS CAS ceremony while satisfying strict
@@ -373,140 +316,6 @@ func revDeriveAuditObservationID(schemaTag, auditID, requestID string, extra ...
 		return "", [32]byte{}, err
 	}
 	return model.SourceObservationIDFromDigest(digest), digest, nil
-}
-
-func revGetFrontier(r store.Reader) (uint64, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT seq_counter FROM store_meta WHERE id = 1`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, err
-		}
-		return 0, store.ErrNotFound
-	}
-	v := stmt.ColumnInt64(0)
-	if v < 0 {
-		return 0, store.ErrStoreCorrupt
-	}
-	return uint64(v), nil
-}
-
-func revIsRepoPurged(r store.Reader, repoID model.RepositoryID) (bool, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT 1 FROM scope_purges WHERE repository_id = ? LIMIT 1`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, repoID.String())
-	if stmt.Step() {
-		return true, nil
-	}
-	return false, stmt.Err()
-}
-
-func revGetRepoFlags(r store.Reader, repoID model.RepositoryID) (userDisabled, trustRevoked, found bool, err error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT user_disabled, trust_revoked FROM repositories WHERE repository_id = ?`)
-	if err != nil {
-		return false, false, false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, repoID.String())
-	if !stmt.Step() {
-		return false, false, false, stmt.Err()
-	}
-	return stmt.ColumnInt64(0) != 0, stmt.ColumnInt64(1) != 0, true, nil
-}
-
-func revIsObjectDeleted(r store.Reader, targetKind, targetID string) (bool, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT 1 FROM object_deletions WHERE target_kind = ? AND target_id = ? LIMIT 1`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, targetKind)
-	stmt.BindText(2, targetID)
-	if stmt.Step() {
-		return true, nil
-	}
-	return false, stmt.Err()
-}
-
-func revFindAuditByRequestID(r store.Reader, requestID string) (*store.GovernanceAuditEvent, error) {
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT audit_id, request_id, actor, action, target_kind, target_id,
-		       review_digest, occurred_at_us, updated_seq, payload_json
-		FROM governance_audit_events
-		WHERE request_id = ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, requestID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	var revDigest *string
-	if stmt.ColumnType(6) != sqlite3.NULL {
-		s := stmt.ColumnText(6)
-		revDigest = &s
-	}
-	return &store.GovernanceAuditEvent{
-		AuditID:      stmt.ColumnText(0),
-		RequestID:    stmt.ColumnText(1),
-		Actor:        stmt.ColumnText(2),
-		Action:       stmt.ColumnText(3),
-		TargetKind:   stmt.ColumnText(4),
-		TargetID:     stmt.ColumnText(5),
-		ReviewDigest: revDigest,
-		OccurredAtUS: stmt.ColumnInt64(7),
-		UpdatedSeq:   stmt.ColumnInt64(8),
-		PayloadJSON:  stmt.ColumnText(9),
-	}, nil
-}
-
-func revRecordAudit(
-	tx *store.Tx,
-	requestID, actor, action, targetKind, targetID string,
-	reviewDigest *string,
-	occurredAtUS int64,
-	payload any,
-) (string, bool, error) {
-	auditID, err := revNewAuditID()
-	if err != nil {
-		return "", false, err
-	}
-	raw, err := codec.MarshalCanonical(payload)
-	if err != nil {
-		return "", false, err
-	}
-	replayed, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-		AuditID:      auditID,
-		RequestID:    requestID,
-		Actor:        actor,
-		Action:       action,
-		TargetKind:   targetKind,
-		TargetID:     targetID,
-		ReviewDigest: reviewDigest,
-		OccurredAtUS: occurredAtUS,
-		PayloadJSON:  string(raw),
-	})
-	if err != nil {
-		return "", false, err
-	}
-	if replayed {
-		existing, err := revFindAuditByRequestID(tx, requestID)
-		if err == nil && existing != nil {
-			return existing.AuditID, true, nil
-		}
-	}
-	return auditID, replayed, nil
 }
 
 // revScopeColumns extracts SQLite scope columns from an optional model.Scope.
@@ -623,75 +432,52 @@ func revUpsertProposalModel(tx *store.Tx, p model.RevisionProposal, isCurrent bo
 }
 
 func revGetCurrentProposal(r store.Reader, id model.RevisionProposalID) (*model.RevisionProposal, int64, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	type row struct {
+		prop model.RevisionProposal
+		seq  int64
+	}
+	res, err := govQueryRow(r.Conn(), `
 		SELECT updated_seq, payload_json
 		FROM proposals
 		WHERE proposal_id = ? AND is_current = 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (row, error) {
+		prop, err := govDecodeStrict[model.RevisionProposal](stmt.ColumnText(1), "proposal "+id.String())
+		return row{prop: prop, seq: stmt.ColumnInt64(0)}, err
+	}, id.String())
 	if err != nil {
 		return nil, 0, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, id.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, 0, err
-		}
-		return nil, 0, store.ErrNotFound
-	}
-	seq := stmt.ColumnInt64(0)
-	var prop model.RevisionProposal
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(1)), &prop); err != nil {
-		return nil, 0, fmt.Errorf("%w: decode proposal %s: %v", store.ErrStoreCorrupt, id, err)
-	}
-	return &prop, seq, nil
+	return &res.prop, res.seq, nil
 }
 
 func revGetProposalByRevision(r store.Reader, revID model.RevisionID) (*model.RevisionProposal, int64, bool, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	type row struct {
+		prop  model.RevisionProposal
+		seq   int64
+		isCur bool
+	}
+	res, err := govQueryRow(r.Conn(), `
 		SELECT updated_seq, is_current, payload_json
 		FROM proposals
 		WHERE proposal_revision_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (row, error) {
+		prop, err := govDecodeStrict[model.RevisionProposal](stmt.ColumnText(2), "proposal rev "+revID.String())
+		return row{prop: prop, seq: stmt.ColumnInt64(0), isCur: stmt.ColumnInt64(1) != 0}, err
+	}, revID.String())
 	if err != nil {
 		return nil, 0, false, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, revID.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, 0, false, err
-		}
-		return nil, 0, false, store.ErrNotFound
-	}
-	seq := stmt.ColumnInt64(0)
-	isCur := stmt.ColumnInt64(1) != 0
-	var prop model.RevisionProposal
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(2)), &prop); err != nil {
-		return nil, 0, false, fmt.Errorf("%w: decode proposal rev %s: %v", store.ErrStoreCorrupt, revID, err)
-	}
-	return &prop, seq, isCur, nil
+	return &res.prop, res.seq, res.isCur, nil
 }
 
 func revListCurrentProposals(r store.Reader) ([]model.RevisionProposal, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	return govQueryAll(r.Conn(), `
 		SELECT payload_json FROM proposals
 		WHERE is_current = 1
 		ORDER BY updated_seq DESC, proposal_revision_id DESC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	out := make([]model.RevisionProposal, 0)
-	for stmt.Step() {
-		var p model.RevisionProposal
-		if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(0)), &p); err != nil {
-			return nil, fmt.Errorf("%w: decode proposal: %v", store.ErrStoreCorrupt, err)
-		}
-		out = append(out, p)
-	}
-	return out, stmt.Err()
+	`, func(stmt *sqlite3.Stmt) (model.RevisionProposal, error) {
+		return govDecodeStrict[model.RevisionProposal](stmt.ColumnText(0), "proposal")
+	})
 }
 
 func revUpsertAtomModel(tx *store.Tx, a model.Atom, supportState *string) error {
@@ -742,16 +528,8 @@ func revUpsertAtomModel(tx *store.Tx, a model.Atom, supportState *string) error 
 }
 
 func revSyncAtomSearchDoc(tx *store.Tx, a model.Atom) error {
-	// Mark prior revision historical in search_docs if present.
-	if a.ParentRevisionID != nil {
-		if prevDoc, err := tx.GetSearchDoc(a.ParentRevisionID.String()); err == nil && prevDoc != nil {
-			hist := "historical"
-			prevDoc.Currentness = &hist
-			prevDoc.UpdatedSeq = tx.Seq()
-			if _, err := tx.UpsertSearchDoc(*prevDoc); err != nil {
-				return err
-			}
-		}
+	if err := revMarkParentSearchDocHistorical(tx, a.ParentRevisionID); err != nil {
+		return err
 	}
 	_, repoID, wtID, taskID := revScopeColumns(&a.Scope)
 	lifecycle := "active"
@@ -791,95 +569,50 @@ func revSyncAtomSearchDoc(tx *store.Tx, a model.Atom) error {
 }
 
 func revGetCurrentAtom(r store.Reader, id model.AtomID) (*model.Atom, *string, error) {
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT support_state, payload_json FROM atoms WHERE atom_id = ? AND is_current = 1
-	`)
+	type row struct {
+		atom model.Atom
+		sup  *string
+	}
+	res, err := govQueryRow(r.Conn(), `SELECT support_state, payload_json FROM atoms WHERE atom_id = ? AND is_current = 1`, func(stmt *sqlite3.Stmt) (row, error) {
+		atom, err := govDecodeStrict[model.Atom](stmt.ColumnText(1), "atom "+id.String())
+		return row{atom: atom, sup: govNullText(stmt, 0)}, err
+	}, id.String())
 	if err != nil {
 		return nil, nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, id.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, nil, err
-		}
-		return nil, nil, store.ErrNotFound
-	}
-	var sup *string
-	if stmt.ColumnType(0) != sqlite3.NULL {
-		s := stmt.ColumnText(0)
-		sup = &s
-	}
-	var atom model.Atom
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(1)), &atom); err != nil {
-		return nil, nil, fmt.Errorf("%w: decode atom %s: %v", store.ErrStoreCorrupt, id, err)
-	}
-	return &atom, sup, nil
+	return &res.atom, res.sup, nil
 }
 
 func revGetAtomByRevision(r store.Reader, revID model.RevisionID) (*model.Atom, bool, error) {
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT is_current, payload_json FROM atoms WHERE revision_id = ?
-	`)
+	type row struct {
+		atom  model.Atom
+		isCur bool
+	}
+	res, err := govQueryRow(r.Conn(), `SELECT is_current, payload_json FROM atoms WHERE revision_id = ?`, func(stmt *sqlite3.Stmt) (row, error) {
+		atom, err := govDecodeStrict[model.Atom](stmt.ColumnText(1), "atom rev "+revID.String())
+		return row{atom: atom, isCur: stmt.ColumnInt64(0) != 0}, err
+	}, revID.String())
 	if err != nil {
 		return nil, false, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, revID.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, false, err
-		}
-		return nil, false, store.ErrNotFound
-	}
-	isCur := stmt.ColumnInt64(0) != 0
-	var atom model.Atom
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(1)), &atom); err != nil {
-		return nil, false, fmt.Errorf("%w: decode atom rev %s: %v", store.ErrStoreCorrupt, revID, err)
-	}
-	return &atom, isCur, nil
+	return &res.atom, res.isCur, nil
 }
 
 func revGetAtomSupportState(r store.Reader, revID model.RevisionID) (*string, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT support_state FROM atoms WHERE revision_id = ?`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, revID.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	if stmt.ColumnType(0) == sqlite3.NULL {
-		return nil, nil
-	}
-	s := stmt.ColumnText(0)
-	return &s, nil
+	return govQueryRow(r.Conn(), `SELECT support_state FROM atoms WHERE revision_id = ?`, func(stmt *sqlite3.Stmt) (*string, error) {
+		return govNullText(stmt, 0), nil
+	}, revID.String())
 }
 
 func revListCurrentAtoms(r store.Reader) ([]model.Atom, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	return govQueryAll(r.Conn(), `
 		SELECT a.payload_json FROM atoms a
 		WHERE a.is_current = 1
 		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'atom' AND od.target_id = a.atom_id)
 		  AND (a.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = a.repository_id))
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	out := make([]model.Atom, 0)
-	for stmt.Step() {
-		var a model.Atom
-		if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(0)), &a); err != nil {
-			return nil, fmt.Errorf("%w: decode atom: %v", store.ErrStoreCorrupt, err)
-		}
-		out = append(out, a)
-	}
-	return out, stmt.Err()
+	`, func(stmt *sqlite3.Stmt) (model.Atom, error) {
+		return govDecodeStrict[model.Atom](stmt.ColumnText(0), "atom")
+	})
 }
 
 func revUpsertProcedureModel(
@@ -915,15 +648,8 @@ func revUpsertProcedureModel(
 }
 
 func revSyncProcedureSearchDoc(tx *store.Tx, pr model.ProcedureRevision, pubState model.ProcedurePublicationState) error {
-	if pr.ParentRevisionID != nil {
-		if prevDoc, err := tx.GetSearchDoc(pr.ParentRevisionID.String()); err == nil && prevDoc != nil {
-			hist := "historical"
-			prevDoc.Currentness = &hist
-			prevDoc.UpdatedSeq = tx.Seq()
-			if _, err := tx.UpsertSearchDoc(*prevDoc); err != nil {
-				return err
-			}
-		}
+	if err := revMarkParentSearchDocHistorical(tx, pr.ParentRevisionID); err != nil {
+		return err
 	}
 	_, repoID, wtID, _ := revScopeColumns(&pr.Draft.Scope)
 	lifecycle := "active"
@@ -957,84 +683,50 @@ func revSyncProcedureSearchDoc(tx *store.Tx, pr model.ProcedureRevision, pubStat
 }
 
 func revGetCurrentProcedure(r store.Reader, id model.ProcedureID) (*revProcedureWithState, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	res, err := govQueryRow(r.Conn(), `
 		SELECT publication_state, support_state, payload_json
 		FROM procedures WHERE procedure_id = ? AND is_current = 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (revProcedureWithState, error) {
+		pr, err := govDecodeStrict[model.ProcedureRevision](stmt.ColumnText(2), "procedure "+id.String())
+		return revProcedureWithState{
+			Revision:         pr,
+			PublicationState: model.ProcedurePublicationState(stmt.ColumnText(0)),
+			SupportState:     govNullText(stmt, 1),
+			IsCurrent:        true,
+		}, err
+	}, id.String())
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, id.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	pub := model.ProcedurePublicationState(stmt.ColumnText(0))
-	var sup *string
-	if stmt.ColumnType(1) != sqlite3.NULL {
-		s := stmt.ColumnText(1)
-		sup = &s
-	}
-	var pr model.ProcedureRevision
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(2)), &pr); err != nil {
-		return nil, fmt.Errorf("%w: decode procedure %s: %v", store.ErrStoreCorrupt, id, err)
-	}
-	return &revProcedureWithState{
-		Revision:         pr,
-		PublicationState: pub,
-		SupportState:     sup,
-		IsCurrent:        true,
-	}, nil
+	return &res, nil
 }
 
 func revGetProcedureByRevision(r store.Reader, revID model.RevisionID) (*model.ProcedureRevision, model.ProcedurePublicationState, bool, error) {
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT publication_state, is_current, payload_json
-		FROM procedures WHERE revision_id = ?
-	`)
+	type row struct {
+		pr    model.ProcedureRevision
+		pub   model.ProcedurePublicationState
+		isCur bool
+	}
+	res, err := govQueryRow(r.Conn(), `SELECT publication_state, is_current, payload_json FROM procedures WHERE revision_id = ?`, func(stmt *sqlite3.Stmt) (row, error) {
+		pr, err := govDecodeStrict[model.ProcedureRevision](stmt.ColumnText(2), "procedure rev "+revID.String())
+		return row{pr: pr, pub: model.ProcedurePublicationState(stmt.ColumnText(0)), isCur: stmt.ColumnInt64(1) != 0}, err
+	}, revID.String())
 	if err != nil {
 		return nil, "", false, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, revID.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, "", false, err
-		}
-		return nil, "", false, store.ErrNotFound
-	}
-	pub := model.ProcedurePublicationState(stmt.ColumnText(0))
-	isCur := stmt.ColumnInt64(1) != 0
-	var pr model.ProcedureRevision
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(2)), &pr); err != nil {
-		return nil, "", false, fmt.Errorf("%w: decode procedure rev %s: %v", store.ErrStoreCorrupt, revID, err)
-	}
-	return &pr, pub, isCur, nil
+	return &res.pr, res.pub, res.isCur, nil
 }
 
 func revGetCurrentProcedureStateEvent(r store.Reader, procRevID model.RevisionID) (*model.ProcedureStateEvent, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	ev, err := govQueryRow(r.Conn(), `
 		SELECT payload_json FROM procedure_state_events
 		WHERE procedure_revision_id = ? AND is_current = 1
 		ORDER BY updated_seq DESC LIMIT 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (model.ProcedureStateEvent, error) {
+		return govDecodeStrict[model.ProcedureStateEvent](stmt.ColumnText(0), "procedure state event")
+	}, procRevID.String())
 	if err != nil {
 		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, procRevID.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	var ev model.ProcedureStateEvent
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(0)), &ev); err != nil {
-		return nil, fmt.Errorf("%w: decode procedure state event: %v", store.ErrStoreCorrupt, err)
 	}
 	return &ev, nil
 }
@@ -1098,46 +790,27 @@ func revUpsertCoreMembershipModel(tx *store.Tx, cm ReviewCoreMembership, occurre
 }
 
 func revGetCoreMembershipByRevision(r store.Reader, revID model.RevisionID) (*ReviewCoreMembership, bool, error) {
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT is_current, payload_json FROM core_memberships WHERE membership_revision_id = ?
-	`)
+	type row struct {
+		cm    ReviewCoreMembership
+		isCur bool
+	}
+	res, err := govQueryRow(r.Conn(), `SELECT is_current, payload_json FROM core_memberships WHERE membership_revision_id = ?`, func(stmt *sqlite3.Stmt) (row, error) {
+		cm, err := govDecodeStrict[ReviewCoreMembership](stmt.ColumnText(1), "core membership "+revID.String())
+		return row{cm: cm, isCur: stmt.ColumnInt64(0) != 0}, err
+	}, revID.String())
 	if err != nil {
 		return nil, false, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, revID.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, false, err
-		}
-		return nil, false, store.ErrNotFound
-	}
-	isCur := stmt.ColumnInt64(0) != 0
-	var cm ReviewCoreMembership
-	if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(1)), &cm); err != nil {
-		return nil, false, fmt.Errorf("%w: decode core membership %s: %v", store.ErrStoreCorrupt, revID, err)
-	}
-	return &cm, isCur, nil
+	return &res.cm, res.isCur, nil
 }
 
 func revListCurrentCoreMemberships(r store.Reader) ([]ReviewCoreMembership, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	return govQueryAll(r.Conn(), `
 		SELECT payload_json FROM core_memberships WHERE is_current = 1
 		ORDER BY updated_seq DESC, membership_revision_id DESC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	out := make([]ReviewCoreMembership, 0)
-	for stmt.Step() {
-		var cm ReviewCoreMembership
-		if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(0)), &cm); err != nil {
-			return nil, fmt.Errorf("%w: decode core membership: %v", store.ErrStoreCorrupt, err)
-		}
-		out = append(out, cm)
-	}
-	return out, stmt.Err()
+	`, func(stmt *sqlite3.Stmt) (ReviewCoreMembership, error) {
+		return govDecodeStrict[ReviewCoreMembership](stmt.ColumnText(0), "core membership")
+	})
 }
 
 func revAnyActiveCoreMember(r store.Reader, atomRevID model.RevisionID, except *model.CoreMembershipID) (bool, error) {
@@ -1193,36 +866,25 @@ func revUpsertSupportContractModel(tx *store.Tx, sc ReviewSupportContract, val R
 }
 
 func revListSupportContracts(r store.Reader) ([]revSupportContractRow, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	return govQueryAll(r.Conn(), `
 		SELECT contract_json, validation_json, updated_seq
 		FROM support_contracts
 		ORDER BY updated_seq DESC, support_contract_revision_id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	out := make([]revSupportContractRow, 0)
-	for stmt.Step() {
-		var sc ReviewSupportContract
-		if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(0)), &sc); err != nil {
-			return nil, fmt.Errorf("%w: decode support contract: %v", store.ErrStoreCorrupt, err)
+	`, func(stmt *sqlite3.Stmt) (revSupportContractRow, error) {
+		sc, err := govDecodeStrict[ReviewSupportContract](stmt.ColumnText(0), "support contract")
+		if err != nil {
+			return revSupportContractRow{}, err
 		}
 		var val *ReviewSupportValidation
-		if stmt.ColumnType(1) != sqlite3.NULL {
-			var v ReviewSupportValidation
-			if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(1)), &v); err != nil {
-				return nil, fmt.Errorf("%w: decode support validation: %v", store.ErrStoreCorrupt, err)
+		if rawVal := govNullText(stmt, 1); rawVal != nil {
+			v, err := govDecodeStrict[ReviewSupportValidation](*rawVal, "support validation")
+			if err != nil {
+				return revSupportContractRow{}, err
 			}
 			val = &v
 		}
-		out = append(out, revSupportContractRow{
-			Contract:   sc,
-			Validation: val,
-			UpdatedSeq: stmt.ColumnInt64(2),
-		})
-	}
-	return out, stmt.Err()
+		return revSupportContractRow{Contract: sc, Validation: val, UpdatedSeq: stmt.ColumnInt64(2)}, nil
+	})
 }
 
 func revDigestRevisions(tag string, refs []model.RevisionID) ([32]byte, error) {
@@ -1357,22 +1019,8 @@ func revFanoutSupportPendingTx(
 				proc.Draft.Scope.Kind == model.ScopeGlobal &&
 				(pubState == model.ProcedureActiveProbationary || pubState == model.ProcedureActiveStable) {
 				pending := string(SupportStateRevalidationPending)
-				if err := revUpsertProcedureModel(tx, *proc, model.ProcedureReviewHold, &pending); err != nil {
-					return nil, nil, err
-				}
-				fromS := pubState
-				resumeS := pubState
-				ev := model.ProcedureStateEvent{
-					StateEventID:        model.NewRevisionID(),
-					ProcedureRevisionID: proc.RevisionID,
-					FromState:           &fromS,
-					ToState:             model.ProcedureReviewHold,
-					Reason:              model.ProcReasonSupportPending,
-					ResumeState:         &resumeS,
-					EvidenceRefs:        codec.NonNilSlice[string]{val.ValidationRevisionID.String()},
-					CreatedAtUS:         occurredAtUS,
-				}
-				if err := revUpsertProcedureStateEventModel(tx, ev); err != nil {
+				fromS, resumeS := pubState, pubState
+				if _, err := revTransitionProcedureTx(tx, *proc, &fromS, model.ProcedureReviewHold, model.ProcReasonSupportPending, &resumeS, &pending, []string{val.ValidationRevisionID.String()}, occurredAtUS); err != nil {
 					return nil, nil, err
 				}
 				heldProcedures = append(heldProcedures, proc.ProcedureID)
@@ -1398,9 +1046,9 @@ func (s *ReviewService) ReconcileSupportContract(ctx context.Context, contractRe
 			}
 			return err
 		}
-		var sc ReviewSupportContract
-		if err := codec.UnmarshalStrict([]byte(scRow.ContractJSON), &sc); err != nil {
-			return fmt.Errorf("%w: decode support contract: %v", store.ErrStoreCorrupt, err)
+		sc, err := govDecodeStrict[ReviewSupportContract](scRow.ContractJSON, "support contract")
+		if err != nil {
+			return err
 		}
 		var prevVal *ReviewSupportValidation
 		if scRow.ValidationJSON != nil {
@@ -1464,26 +1112,12 @@ func (s *ReviewService) ReconcileSupportContract(ctx context.Context, contractRe
 			}
 			if proc, pubState, isCur, pErr := revGetProcedureByRevision(tx, succRev); pErr == nil && isCur && proc.Draft.Scope.Kind == model.ScopeGlobal {
 				if state == SupportStateValid && pubState == model.ProcedureReviewHold {
-					if err := revUpsertProcedureModel(tx, *proc, model.ProcedureActiveProbationary, &stStr); err != nil {
-						return err
-					}
 					fromS := model.ProcedureReviewHold
-					ev := model.ProcedureStateEvent{
-						StateEventID:        model.NewRevisionID(),
-						ProcedureRevisionID: proc.RevisionID,
-						FromState:           &fromS,
-						ToState:             model.ProcedureActiveProbationary,
-						Reason:              model.ProcReasonSupportRestored,
-						EvidenceRefs:        codec.NonNilSlice[string]{val.ValidationRevisionID.String()},
-						CreatedAtUS:         nowUS,
-					}
-					if err := revUpsertProcedureStateEventModel(tx, ev); err != nil {
+					if _, err := revTransitionProcedureTx(tx, *proc, &fromS, model.ProcedureActiveProbationary, model.ProcReasonSupportRestored, nil, &stStr, []string{val.ValidationRevisionID.String()}, nowUS); err != nil {
 						return err
 					}
-				} else {
-					if err := revUpsertProcedureModel(tx, *proc, pubState, &stStr); err != nil {
-						return err
-					}
+				} else if err := revUpsertProcedureModel(tx, *proc, pubState, &stStr); err != nil {
+					return err
 				}
 			}
 		}

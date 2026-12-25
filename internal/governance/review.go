@@ -12,6 +12,7 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 var errRevRetryFrontier = errors.New("governance: retry frontier")
@@ -83,7 +84,7 @@ func (s *ReviewService) ReadInbox(ctx context.Context, q InboxQuery) (*InboxPage
 		}
 
 		// Pending + Deferred inbox ordered newest-first, then stable-pin explicit_add first.
-		stmt, _, err := rx.Conn().Prepare(`
+		all, err := govQueryAll(rx.Conn(), `
 			SELECT p.updated_seq, p.payload_json
 			FROM proposals p
 			WHERE p.is_current = 1
@@ -91,26 +92,15 @@ func (s *ReviewService) ReadInbox(ctx context.Context, q InboxQuery) (*InboxPage
 			  AND (p.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id))
 			  AND (p.target_id IS NULL OR NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id))
 			ORDER BY p.updated_seq DESC, p.proposal_revision_id DESC
-		`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-
-		all := make([]InboxEntry, 0)
-		for stmt.Step() {
-			seq := stmt.ColumnInt64(0)
-			var p model.RevisionProposal
-			if err := codec.UnmarshalStrict([]byte(stmt.ColumnText(1)), &p); err != nil {
-				return fmt.Errorf("%w: decode inbox proposal: %v", store.ErrStoreCorrupt, err)
-			}
-			all = append(all, InboxEntry{
+		`, func(stmt *sqlite3.Stmt) (InboxEntry, error) {
+			p, err := govDecodeStrict[model.RevisionProposal](stmt.ColumnText(1), "inbox proposal")
+			return InboxEntry{
 				Proposal:    p,
 				ExplicitAdd: revIsExplicitAddProposal(p),
-				UpdatedSeq:  seq,
-			})
-		}
-		if err := stmt.Err(); err != nil {
+				UpdatedSeq:  stmt.ColumnInt64(0),
+			}, err
+		})
+		if err != nil {
 			return err
 		}
 
@@ -154,18 +144,6 @@ func revIsExplicitAddProposal(p model.RevisionProposal) bool {
 		return slices.Contains(p.Payload.Atom.Draft.Provenance, model.ProvenanceAgentClaimed)
 	}
 	return false
-}
-
-func revHasFailedJob(r store.Reader) (bool, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT 1 FROM jobs WHERE state = 'failed' LIMIT 1`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	if stmt.Step() {
-		return true, nil
-	}
-	return false, stmt.Err()
 }
 
 // --- Proposal Review, Recheck & Edit Preview ---
@@ -352,13 +330,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 		return &ProposalReviewView{Frontier: frontier, Conflict: true}, nil
 	}
 
-	digestFrontier := frontier
-	if q.ExpectedFrontier > 0 {
-		digestFrontier = q.ExpectedFrontier
-	}
-	if digestFrontier == 0 {
-		digestFrontier = 1
-	}
+	digestFrontier := revDigestFrontier(q.ExpectedFrontier, frontier)
 
 	// Check scope access.
 	if sc := revProposalScope(*prop); sc != nil {
@@ -767,61 +739,30 @@ func revApplyProcedureEdit(prop model.RevisionProposal, edit model.WebProcedureE
 	return &edited, nil
 }
 
-// PreviewAtomEdit validates a content-only WebAtomEdit (preserving scope,
-// provenance, and conditions) and returns the preview draft + fresh confirmation_digest.
-func (s *ReviewService) PreviewAtomEdit(ctx context.Context, req AtomEditPreviewReq) (*ProposalEditPreview, error) {
-	var preview *ProposalEditPreview
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		view, err := s.revInspectProposalTx(ctx, rx, ProposalReviewQuery{
-			ProposalID:         req.ProposalID,
-			ExpectedRevisionID: req.ExpectedRevisionID,
-			ExpectedFrontier:   req.ExpectedFrontier,
-		})
-		if err != nil {
-			return err
-		}
-		if view.Conflict || view.Missing || view.AccessDenied || view.Proposal == nil || !view.WebEditAvailable {
-			return model.NewError(model.ErrorConflict, "proposal not editable at reviewed frontier")
-		}
-		edited, err := revApplyAtomEdit(*view.Proposal, req.Edit)
-		if err != nil {
-			return err
-		}
-		digestFrontier := view.Frontier
-		if req.ExpectedFrontier > 0 {
-			digestFrontier = req.ExpectedFrontier
-		}
-		if digestFrontier == 0 {
-			digestFrontier = 1
-		}
-		digest, _, err := ComputeReviewDigest(digestFrontier, *view.Proposal, ReviewDigestOptions{
-			ActionKind: "edit_atom",
-			EditedAtom: edited,
-		})
-		if err != nil {
-			return err
-		}
-		preview = &ProposalEditPreview{
-			Frontier:           digestFrontier,
-			ProposalID:         view.Proposal.ProposalID,
-			ProposalRevisionID: view.Proposal.ProposalRevisionID,
-			EditedAtomDraft:    edited,
-			ConfirmationDigest: digest,
-		}
-		return nil
-	})
-	return preview, err
+func revDigestFrontier(requested, current uint64) uint64 {
+	f := current
+	if requested > 0 {
+		f = requested
+	}
+	if f == 0 {
+		return 1
+	}
+	return f
 }
 
-// PreviewProcedureEdit validates a content-only WebProcedureEdit (preserving
-// scope, conditions, and evidence_refs) and returns the preview draft + fresh confirmation_digest.
-func (s *ReviewService) PreviewProcedureEdit(ctx context.Context, req ProcedureEditPreviewReq) (*ProposalEditPreview, error) {
+func (s *ReviewService) revPreviewProposalEdit(
+	ctx context.Context,
+	proposalID model.RevisionProposalID,
+	expectedRevID model.RevisionID,
+	expectedFrontier uint64,
+	apply func(prop model.RevisionProposal) (ReviewDigestOptions, *model.AtomDraft, *model.ProcedureDraft, error),
+) (*ProposalEditPreview, error) {
 	var preview *ProposalEditPreview
 	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		view, err := s.revInspectProposalTx(ctx, rx, ProposalReviewQuery{
-			ProposalID:         req.ProposalID,
-			ExpectedRevisionID: req.ExpectedRevisionID,
-			ExpectedFrontier:   req.ExpectedFrontier,
+			ProposalID:         proposalID,
+			ExpectedRevisionID: expectedRevID,
+			ExpectedFrontier:   expectedFrontier,
 		})
 		if err != nil {
 			return err
@@ -829,21 +770,12 @@ func (s *ReviewService) PreviewProcedureEdit(ctx context.Context, req ProcedureE
 		if view.Conflict || view.Missing || view.AccessDenied || view.Proposal == nil || !view.WebEditAvailable {
 			return model.NewError(model.ErrorConflict, "proposal not editable at reviewed frontier")
 		}
-		edited, err := revApplyProcedureEdit(*view.Proposal, req.Edit)
+		opts, editedAtom, editedProc, err := apply(*view.Proposal)
 		if err != nil {
 			return err
 		}
-		digestFrontier := view.Frontier
-		if req.ExpectedFrontier > 0 {
-			digestFrontier = req.ExpectedFrontier
-		}
-		if digestFrontier == 0 {
-			digestFrontier = 1
-		}
-		digest, _, err := ComputeReviewDigest(digestFrontier, *view.Proposal, ReviewDigestOptions{
-			ActionKind:      "edit_procedure",
-			EditedProcedure: edited,
-		})
+		digestFrontier := revDigestFrontier(expectedFrontier, view.Frontier)
+		digest, _, err := ComputeReviewDigest(digestFrontier, *view.Proposal, opts)
 		if err != nil {
 			return err
 		}
@@ -851,12 +783,39 @@ func (s *ReviewService) PreviewProcedureEdit(ctx context.Context, req ProcedureE
 			Frontier:             digestFrontier,
 			ProposalID:           view.Proposal.ProposalID,
 			ProposalRevisionID:   view.Proposal.ProposalRevisionID,
-			EditedProcedureDraft: edited,
+			EditedAtomDraft:      editedAtom,
+			EditedProcedureDraft: editedProc,
 			ConfirmationDigest:   digest,
 		}
 		return nil
 	})
 	return preview, err
+}
+
+// PreviewAtomEdit validates a content-only WebAtomEdit (preserving scope,
+// provenance, and conditions) and returns the preview draft + fresh confirmation_digest.
+func (s *ReviewService) PreviewAtomEdit(ctx context.Context, req AtomEditPreviewReq) (*ProposalEditPreview, error) {
+	return s.revPreviewProposalEdit(ctx, req.ProposalID, req.ExpectedRevisionID, req.ExpectedFrontier,
+		func(prop model.RevisionProposal) (ReviewDigestOptions, *model.AtomDraft, *model.ProcedureDraft, error) {
+			edited, err := revApplyAtomEdit(prop, req.Edit)
+			if err != nil {
+				return ReviewDigestOptions{}, nil, nil, err
+			}
+			return ReviewDigestOptions{ActionKind: "edit_atom", EditedAtom: edited}, edited, nil, nil
+		})
+}
+
+// PreviewProcedureEdit validates a content-only WebProcedureEdit (preserving
+// scope, conditions, and evidence_refs) and returns the preview draft + fresh confirmation_digest.
+func (s *ReviewService) PreviewProcedureEdit(ctx context.Context, req ProcedureEditPreviewReq) (*ProposalEditPreview, error) {
+	return s.revPreviewProposalEdit(ctx, req.ProposalID, req.ExpectedRevisionID, req.ExpectedFrontier,
+		func(prop model.RevisionProposal) (ReviewDigestOptions, *model.AtomDraft, *model.ProcedureDraft, error) {
+			edited, err := revApplyProcedureEdit(prop, req.Edit)
+			if err != nil {
+				return ReviewDigestOptions{}, nil, nil, err
+			}
+			return ReviewDigestOptions{ActionKind: "edit_procedure", EditedProcedure: edited}, nil, edited, nil
+		})
 }
 
 // --- Web Accept, Merge-Accept, Edit-and-Accept, Core Conflict/Replace/Withdraw ---
@@ -887,53 +846,65 @@ type revAcceptAuditPayload struct {
 	MaterializedRef    string                  `json:"materialized_ref,omitempty"`
 }
 
-// AcceptProposal executes Web Accept, Merge-Accept, Edit-and-Accept, Reauthorization,
-// Support-Repair, or Core Membership Create/Replace/Withdraw/Conflict actions with:
-//   - request_id UNIQUE idempotency via governance_audit_events (zero FS CAS ceremony);
-//   - MAX_FRONTIER_RETRIES = 3 tolerating unrelated live background ticks;
-//   - Pending -> Validating(reason=nil) -> Accepted FSM transition;
-//   - cascading supersede of competing open proposals on modified bases.
-func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalReq) (*ReviewActionResult, error) {
-	if err := req.RequestID.Validate(); err != nil {
+func (s *ReviewService) revCheckAuditReplay(
+	ctx context.Context,
+	reqID model.RequestID,
+	match func(store.GovernanceAuditEvent) (*ReviewActionResult, bool),
+) (*ReviewActionResult, bool, error) {
+	var existing *store.GovernanceAuditEvent
+	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		ev, err := revFindAuditByRequestID(rx, reqID.String())
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		existing = ev
+		return err
+	})
+	if err != nil || existing == nil {
+		return nil, false, err
+	}
+	res, ok := match(*existing)
+	if !ok {
+		return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}, true, nil
+	}
+	return res, true, nil
+}
+
+// revRunProposalReviewTx executes a frontier-retryable (MaxFrontierRetries=3)
+// idempotent review mutation shared by AcceptProposal and DisposeProposal.
+func (s *ReviewService) revRunProposalReviewTx(
+	ctx context.Context,
+	reqID model.RequestID,
+	query ProposalReviewQuery,
+	matchReplay func(store.GovernanceAuditEvent) (*ReviewActionResult, bool),
+	prepare func(view *ProposalReviewView, readFrontier uint64) (*ReviewActionResult, func(tx *store.Tx, curProp model.RevisionProposal) (*ReviewActionResult, error), error),
+) (*ReviewActionResult, error) {
+	if err := reqID.Validate(); err != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid request_id")
 	}
-	if err := req.ProposalID.Validate(); err != nil {
+	if err := query.ProposalID.Validate(); err != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid proposal_id")
 	}
-	if err := req.ExpectedRevisionID.Validate(); err != nil {
+	if err := query.ExpectedRevisionID.Validate(); err != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid expected_revision_id")
 	}
-	if req.AtomEdit != nil && req.ProcedureEdit != nil {
-		return nil, model.NewError(model.ErrorInvalidInput, "cannot supply both atom_edit and procedure_edit")
-	}
 
-	// Step 1: Idempotent replay check in governance_audit_events.
-	if replay, handled, err := s.revCheckAcceptReplay(ctx, req); err != nil {
+	if replay, handled, err := s.revCheckAuditReplay(ctx, reqID, matchReplay); err != nil {
 		return nil, err
 	} else if handled {
 		return replay, nil
 	}
 
-	// Step 2: Optimistic concurrency loop with MaxFrontierRetries = 3.
 	for attempt := 0; attempt < MaxFrontierRetries; attempt++ {
 		var readFrontier uint64
 		var view *ProposalReviewView
-		var editedAtom *model.AtomDraft
-		var editedProc *model.ProcedureDraft
-		var reviewDigestHex string
-		var reviewDigestBytes [32]byte
-
 		err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 			var err error
 			readFrontier, err = revGetFrontier(rx)
 			if err != nil {
 				return err
 			}
-			view, err = s.revInspectProposalTx(ctx, rx, ProposalReviewQuery{
-				ProposalID:         req.ProposalID,
-				ExpectedRevisionID: req.ExpectedRevisionID,
-				ExpectedFrontier:   req.ReviewedFrontier,
-			})
+			view, err = s.revInspectProposalTx(ctx, rx, query)
 			return err
 		})
 		if err != nil {
@@ -942,93 +913,38 @@ func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalRe
 		if view.Conflict {
 			return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
 		}
-		if view.Missing || view.AccessDenied || view.Proposal == nil {
-			return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_unavailable_for_proposal"}, nil
+
+		early, commitFn, err := prepare(view, readFrontier)
+		if err != nil {
+			return nil, err
+		}
+		if early != nil {
+			return early, nil
 		}
 
-		digestFrontier := req.ReviewedFrontier
-		if digestFrontier == 0 {
-			digestFrontier = readFrontier
-			if digestFrontier == 0 {
-				digestFrontier = 1
-			}
-		}
-
-		if req.AtomEdit != nil || req.ProcedureEdit != nil {
-			if !view.WebEditAvailable {
-				return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_unavailable_for_proposal"}, nil
-			}
-			var opts ReviewDigestOptions
-			if req.AtomEdit != nil {
-				editedAtom, err = revApplyAtomEdit(*view.Proposal, *req.AtomEdit)
-				if err != nil {
-					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "invalid_edit"}, nil
-				}
-				opts = ReviewDigestOptions{ActionKind: "edit_atom", EditedAtom: editedAtom}
-			} else {
-				editedProc, err = revApplyProcedureEdit(*view.Proposal, *req.ProcedureEdit)
-				if err != nil {
-					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "invalid_edit"}, nil
-				}
-				opts = ReviewDigestOptions{ActionKind: "edit_procedure", EditedProcedure: editedProc}
-			}
-			reviewDigestHex, reviewDigestBytes, err = ComputeReviewDigest(digestFrontier, *view.Proposal, opts)
-			if err != nil {
-				return nil, err
-			}
-			if req.ExpectedDigest != "" && req.ExpectedDigest != reviewDigestHex {
-				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-			}
-		} else {
-			if !view.WebAcceptAvailable {
-				return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_unavailable_for_proposal"}, nil
-			}
-			if (view.Reauthorization != nil) != req.Reauthorize {
-				if view.Reauthorization != nil && !req.Reauthorize {
-					return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_requires_reauthorization"}, nil
-				}
-				return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_action_does_not_match_review"}, nil
-			}
-			if req.ExpectedDigest != "" && req.ExpectedDigest != view.ConfirmationDigest {
-				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-			}
-			reviewDigestHex = view.ConfirmationDigest
-			rawSum, decErr := hex.DecodeString(reviewDigestHex)
-			if decErr == nil && len(rawSum) == 32 {
-				copy(reviewDigestBytes[:], rawSum)
-			}
-		}
-
-		// Optional test hook to inject concurrent background ticks right before write tx!
 		if s.revBeforeCommitHook != nil {
 			s.revBeforeCommitHook(attempt)
 		}
 
 		var result *ReviewActionResult
 		txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-			// Check idempotency again inside serialized write tx.
-			if existing, err := revFindAuditByRequestID(tx, req.RequestID.String()); err == nil && existing != nil {
-				res, match := revMatchAcceptReplay(*existing, req)
-				if match {
+			if existing, err := revFindAuditByRequestID(tx, reqID.String()); err == nil && existing != nil {
+				if res, ok := matchReplay(*existing); ok {
 					result = res
-					return nil
+				} else {
+					result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
 				}
-				result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
 				return nil
 			}
 
-			// Note: WithWriteTx already bumped seq_counter by 1 for this tx, so the
-			// pre-tx frontier is uint64(tx.Seq() - 1).
 			preTxFrontier := uint64(tx.Seq() - 1)
+			curProp, curSeq, err := revGetCurrentProposal(tx, query.ProposalID)
+			if err != nil || curProp.ProposalRevisionID != query.ExpectedRevisionID || !curProp.Status.IsOpen() {
+				result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
+				return nil
+			}
 			if preTxFrontier != readFrontier {
-				// Another background tick committed between our read and this write tx!
-				// Check if our proposal itself is still unchanged; if so, retry up to MaxFrontierRetries.
-				curProp, curSeq, err := revGetCurrentProposal(tx, req.ProposalID)
-				if err != nil || curProp.ProposalRevisionID != req.ExpectedRevisionID || !curProp.Status.IsOpen() {
-					result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-					return nil
-				}
-				if req.ReviewedFrontier > 0 && (req.ReviewedFrontier < uint64(curSeq) || req.ReviewedFrontier > preTxFrontier) {
+				if query.ExpectedFrontier > 0 && (query.ExpectedFrontier < uint64(curSeq) || query.ExpectedFrontier > preTxFrontier) {
 					result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
 					return nil
 				}
@@ -1039,15 +955,8 @@ func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalRe
 				return nil
 			}
 
-			// Re-verify proposal is still current & open inside the write tx.
-			curProp, _, err := revGetCurrentProposal(tx, req.ProposalID)
-			if err != nil || curProp.ProposalRevisionID != req.ExpectedRevisionID || !curProp.Status.IsOpen() {
-				result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-				return nil
-			}
-
 			var errExec error
-			result, errExec = s.revExecuteAcceptTx(ctx, tx, *curProp, req, digestFrontier, reviewDigestHex, reviewDigestBytes, editedAtom, editedProc, view.Reauthorization)
+			result, errExec = commitFn(tx, *curProp)
 			return errExec
 		})
 		if errors.Is(txErr, errRevRetryFrontier) {
@@ -1062,24 +971,83 @@ func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalRe
 	return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
 }
 
-func (s *ReviewService) revCheckAcceptReplay(ctx context.Context, req AcceptProposalReq) (*ReviewActionResult, bool, error) {
-	var existing *store.GovernanceAuditEvent
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		ev, err := revFindAuditByRequestID(rx, req.RequestID.String())
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		existing = ev
-		return err
-	})
-	if err != nil || existing == nil {
-		return nil, false, err
+// AcceptProposal executes Web Accept, Merge-Accept, Edit-and-Accept, Reauthorization,
+// Support-Repair, or Core Membership Create/Replace/Withdraw/Conflict actions with:
+//   - request_id UNIQUE idempotency via governance_audit_events (zero FS CAS ceremony);
+//   - MAX_FRONTIER_RETRIES = 3 tolerating unrelated live background ticks;
+//   - Pending -> Validating(reason=nil) -> Accepted FSM transition;
+//   - cascading supersede of competing open proposals on modified bases.
+func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalReq) (*ReviewActionResult, error) {
+	if req.AtomEdit != nil && req.ProcedureEdit != nil {
+		return nil, model.NewError(model.ErrorInvalidInput, "cannot supply both atom_edit and procedure_edit")
 	}
-	res, match := revMatchAcceptReplay(*existing, req)
-	if !match {
-		return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}, true, nil
-	}
-	return res, true, nil
+	return s.revRunProposalReviewTx(ctx, req.RequestID,
+		ProposalReviewQuery{
+			ProposalID:         req.ProposalID,
+			ExpectedRevisionID: req.ExpectedRevisionID,
+			ExpectedFrontier:   req.ReviewedFrontier,
+		},
+		func(ev store.GovernanceAuditEvent) (*ReviewActionResult, bool) { return revMatchAcceptReplay(ev, req) },
+		func(view *ProposalReviewView, readFrontier uint64) (*ReviewActionResult, func(*store.Tx, model.RevisionProposal) (*ReviewActionResult, error), error) {
+			if view.Missing || view.AccessDenied || view.Proposal == nil {
+				return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_unavailable_for_proposal"}, nil, nil
+			}
+			digestFrontier := revDigestFrontier(req.ReviewedFrontier, readFrontier)
+			var editedAtom *model.AtomDraft
+			var editedProc *model.ProcedureDraft
+			var reviewDigestHex string
+			var reviewDigestBytes [32]byte
+			var err error
+
+			if req.AtomEdit != nil || req.ProcedureEdit != nil {
+				if !view.WebEditAvailable {
+					return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_unavailable_for_proposal"}, nil, nil
+				}
+				var opts ReviewDigestOptions
+				if req.AtomEdit != nil {
+					editedAtom, err = revApplyAtomEdit(*view.Proposal, *req.AtomEdit)
+					if err != nil {
+						return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "invalid_edit"}, nil, nil
+					}
+					opts = ReviewDigestOptions{ActionKind: "edit_atom", EditedAtom: editedAtom}
+				} else {
+					editedProc, err = revApplyProcedureEdit(*view.Proposal, *req.ProcedureEdit)
+					if err != nil {
+						return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "invalid_edit"}, nil, nil
+					}
+					opts = ReviewDigestOptions{ActionKind: "edit_procedure", EditedProcedure: editedProc}
+				}
+				reviewDigestHex, reviewDigestBytes, err = ComputeReviewDigest(digestFrontier, *view.Proposal, opts)
+				if err != nil {
+					return nil, nil, err
+				}
+				if req.ExpectedDigest != "" && req.ExpectedDigest != reviewDigestHex {
+					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil, nil
+				}
+			} else {
+				if !view.WebAcceptAvailable {
+					return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_unavailable_for_proposal"}, nil, nil
+				}
+				if (view.Reauthorization != nil) != req.Reauthorize {
+					if view.Reauthorization != nil && !req.Reauthorize {
+						return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_requires_reauthorization"}, nil, nil
+					}
+					return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_action_does_not_match_review"}, nil, nil
+				}
+				if req.ExpectedDigest != "" && req.ExpectedDigest != view.ConfirmationDigest {
+					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil, nil
+				}
+				reviewDigestHex = view.ConfirmationDigest
+				if rawSum, decErr := hex.DecodeString(reviewDigestHex); decErr == nil && len(rawSum) == 32 {
+					copy(reviewDigestBytes[:], rawSum)
+				}
+			}
+
+			return nil, func(tx *store.Tx, curProp model.RevisionProposal) (*ReviewActionResult, error) {
+				return s.revExecuteAcceptTx(ctx, tx, curProp, req, digestFrontier, reviewDigestHex, reviewDigestBytes, editedAtom, editedProc, view.Reauthorization)
+			}, nil
+		},
+	)
 }
 
 func revMatchAcceptReplay(ev store.GovernanceAuditEvent, req AcceptProposalReq) (*ReviewActionResult, bool) {
@@ -1092,10 +1060,9 @@ func revMatchAcceptReplay(ev store.GovernanceAuditEvent, req AcceptProposalReq) 
 	}
 	if saved.ProposalID != req.ProposalID.String() ||
 		saved.ExpectedRevisionID != req.ExpectedRevisionID.String() ||
-		saved.Reauthorize != req.Reauthorize {
-		return nil, false
-	}
-	if req.ExpectedDigest != "" && saved.ExpectedDigest != req.ExpectedDigest {
+		saved.Reauthorize != req.Reauthorize ||
+		(req.ExpectedDigest != "" && saved.ExpectedDigest != req.ExpectedDigest) ||
+		!govOptEqual(saved.KeepCoreAtom, req.KeepCoreAtom) {
 		return nil, false
 	}
 	if (saved.AtomEdit == nil) != (req.AtomEdit == nil) ||
@@ -1106,10 +1073,6 @@ func revMatchAcceptReplay(ev store.GovernanceAuditEvent, req AcceptProposalReq) 
 		(saved.ProcedureEdit != nil && !revWebProcEditEqual(*saved.ProcedureEdit, *req.ProcedureEdit)) {
 		return nil, false
 	}
-	if (saved.KeepCoreAtom == nil) != (req.KeepCoreAtom == nil) ||
-		(saved.KeepCoreAtom != nil && *saved.KeepCoreAtom != *req.KeepCoreAtom) {
-		return nil, false
-	}
 	return &ReviewActionResult{
 		Status:             ReviewStatusNoDelta,
 		CurrentRevisionRef: saved.AcceptedRevRef,
@@ -1118,13 +1081,7 @@ func revMatchAcceptReplay(ev store.GovernanceAuditEvent, req AcceptProposalReq) 
 }
 
 func revWebAtomEditEqual(a, b model.WebAtomEdit) bool {
-	if a.Text != b.Text || a.Subject != b.Subject || a.Predicate != b.Predicate {
-		return false
-	}
-	if (a.Object == nil) != (b.Object == nil) {
-		return false
-	}
-	return a.Object == nil || *a.Object == *b.Object
+	return a.Text == b.Text && a.Subject == b.Subject && a.Predicate == b.Predicate && govOptEqual(a.Object, b.Object)
 }
 
 func revWebProcEditEqual(a, b model.WebProcedureEdit) bool {
@@ -1458,21 +1415,9 @@ func (s *ReviewService) revExecuteAcceptTx(
 			depScope := ceilingScope
 			intent.DeprecatedProcedureScope = &depScope
 
-			if err := revUpsertProcedureModel(tx, baseProc.Revision, model.ProcedureSuperseded, baseProc.SupportState); err != nil {
-				return nil, err
-			}
-			evRefs := revNormalizeStrings(append(append(slices.Clone(targetProposal.EvidenceRefs), acceptedRevID.String()), obsID.String()))
 			fromS := baseProc.PublicationState
-			ev := model.ProcedureStateEvent{
-				StateEventID:        model.NewRevisionID(),
-				ProcedureRevisionID: baseProc.Revision.RevisionID,
-				FromState:           &fromS,
-				ToState:             model.ProcedureSuperseded,
-				Reason:              model.ProcReasonManual,
-				EvidenceRefs:        evRefs,
-				CreatedAtUS:         nowUS,
-			}
-			if err := revUpsertProcedureStateEventModel(tx, ev); err != nil {
+			evRefs := append(slices.Clone(targetProposal.EvidenceRefs), acceptedRevID.String(), obsID.String())
+			if _, err := revTransitionProcedureTx(tx, baseProc.Revision, &fromS, model.ProcedureSuperseded, model.ProcReasonManual, nil, baseProc.SupportState, evRefs, nowUS); err != nil {
 				return nil, err
 			}
 			supersededProcs[baseProc.Revision.RevisionID] = struct{}{}
@@ -1484,48 +1429,23 @@ func (s *ReviewService) revExecuteAcceptTx(
 			materializedRef = baseProc.Revision.RevisionID.String()
 
 		default:
+			var toSupersede []revProcedureWithState
 			if pl.Operation == model.ProposalOpMerge {
 				mergedProcs, err := ValidateProcedureMergeTx(tx, targetProposal)
 				if err != nil {
 					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
 				}
-				for _, mp := range mergedProcs {
-					if err := revUpsertProcedureModel(tx, mp.Revision, model.ProcedureSuperseded, mp.SupportState); err != nil {
-						return nil, err
-					}
-					fromS := mp.PublicationState
-					ev := model.ProcedureStateEvent{
-						StateEventID:        model.NewRevisionID(),
-						ProcedureRevisionID: mp.Revision.RevisionID,
-						FromState:           &fromS,
-						ToState:             model.ProcedureSuperseded,
-						Reason:              model.ProcReasonReplaced,
-						EvidenceRefs:        revNormalizeStrings([]string{acceptedRevID.String(), obsID.String()}),
-						CreatedAtUS:         nowUS,
-					}
-					if err := revUpsertProcedureStateEventModel(tx, ev); err != nil {
-						return nil, err
-					}
-					supersededProcs[mp.Revision.RevisionID] = struct{}{}
-				}
+				toSupersede = mergedProcs
 			} else if baseProc != nil {
-				if err := revUpsertProcedureModel(tx, baseProc.Revision, model.ProcedureSuperseded, baseProc.SupportState); err != nil {
+				toSupersede = []revProcedureWithState{*baseProc}
+			}
+			replaceRefs := []string{acceptedRevID.String(), obsID.String()}
+			for _, sp := range toSupersede {
+				fromS := sp.PublicationState
+				if _, err := revTransitionProcedureTx(tx, sp.Revision, &fromS, model.ProcedureSuperseded, model.ProcReasonReplaced, nil, sp.SupportState, replaceRefs, nowUS); err != nil {
 					return nil, err
 				}
-				fromS := baseProc.PublicationState
-				ev := model.ProcedureStateEvent{
-					StateEventID:        model.NewRevisionID(),
-					ProcedureRevisionID: baseProc.Revision.RevisionID,
-					FromState:           &fromS,
-					ToState:             model.ProcedureSuperseded,
-					Reason:              model.ProcReasonReplaced,
-					EvidenceRefs:        revNormalizeStrings([]string{acceptedRevID.String(), obsID.String()}),
-					CreatedAtUS:         nowUS,
-				}
-				if err := revUpsertProcedureStateEventModel(tx, ev); err != nil {
-					return nil, err
-				}
-				supersededProcs[baseProc.Revision.RevisionID] = struct{}{}
+				supersededProcs[sp.Revision.RevisionID] = struct{}{}
 			}
 
 			draft := *pl.Draft
@@ -1575,19 +1495,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 				v := string(SupportStateValid)
 				supState = &v
 			}
-			if err := revUpsertProcedureModel(tx, newRev, model.ProcedureActiveProbationary, supState); err != nil {
-				return nil, err
-			}
-			initEv := model.ProcedureStateEvent{
-				StateEventID:        model.NewRevisionID(),
-				ProcedureRevisionID: newRev.RevisionID,
-				FromState:           nil,
-				ToState:             model.ProcedureActiveProbationary,
-				Reason:              model.ProcReasonAccepted,
-				EvidenceRefs:        revNormalizeStrings([]string{acceptedRevID.String(), obsID.String()}),
-				CreatedAtUS:         createdAt,
-			}
-			if err := revUpsertProcedureStateEventModel(tx, initEv); err != nil {
+			if _, err := revTransitionProcedureTx(tx, newRev, nil, model.ProcedureActiveProbationary, model.ProcReasonAccepted, nil, supState, replaceRefs, createdAt); err != nil {
 				return nil, err
 			}
 			if newRev.Draft.Scope.Kind == model.ScopeGlobal {
@@ -1676,21 +1584,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 		AcceptedRevRef:     accepted.ProposalRevisionID.String(),
 		MaterializedRef:    materializedRef,
 	}
-	auditPayloadBytes, err := codec.MarshalCanonical(auditPayload)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-		AuditID:      auditID,
-		RequestID:    req.RequestID.String(),
-		Actor:        "web_user",
-		Action:       actionName,
-		TargetKind:   string(original.TargetKind),
-		TargetID:     original.ProposalID.String(),
-		ReviewDigest: &reviewDigestHex,
-		OccurredAtUS: nowUS,
-		PayloadJSON:  string(auditPayloadBytes),
-	}); err != nil {
+	if _, err := govInsertAuditEvent(tx, auditID, req.RequestID.String(), "web_user", actionName, string(original.TargetKind), original.ProposalID.String(), &reviewDigestHex, nowUS, auditPayload); err != nil {
 		return nil, err
 	}
 
@@ -1699,6 +1593,83 @@ func (s *ReviewService) revExecuteAcceptTx(
 		CurrentRevisionRef: accepted.ProposalRevisionID.String(),
 		AuditEventRef:      auditID,
 	}, nil
+}
+
+func revLoadActiveCoreBase(tx *store.Tx, prop model.RevisionProposal, expectedAtomRev model.RevisionID) (*ReviewCoreMembership, *model.Atom, error) {
+	if prop.BaseRevisionID == nil || prop.TargetID == nil || prop.TargetID.Kind != model.ProposalTargetCoreMembership {
+		return nil, nil, model.NewError(model.ErrorConflict, "missing core membership base")
+	}
+	cm, isCur, err := revGetCoreMembershipByRevision(tx, *prop.BaseRevisionID)
+	if err != nil || !isCur || !cm.Active || cm.CoreMembershipID != prop.TargetID.CoreMembershipID || cm.AtomRevisionID != expectedAtomRev {
+		return nil, nil, model.NewError(model.ErrorConflict, "core membership base changed")
+	}
+	atom, aCur, err := revGetAtomByRevision(tx, expectedAtomRev)
+	if err != nil || !aCur {
+		return nil, nil, model.NewError(model.ErrorConflict, "core atom changed")
+	}
+	return cm, atom, nil
+}
+
+func revCreateActiveCoreMembershipTx(
+	tx *store.Tx,
+	memberID model.CoreMembershipID,
+	supersedes *model.RevisionID,
+	cand model.Atom,
+	scopeIdentity model.CoreScopeIdentity,
+	acceptedRevID model.RevisionID,
+	nowUS int64,
+) (model.AcceptedProposalTarget, string, error) {
+	memberRevID := model.NewRevisionID()
+	appBytes, _ := codec.MarshalCanonical(cand.ApplicabilityExpr)
+	sc, _, err := revCreateSupportContractTx(
+		tx,
+		memberRevID.String(),
+		[]model.RevisionID{cand.RevisionID},
+		acceptedRevID,
+		string(appBytes),
+		ReviewSupportThreshold{MinimumSurvivingSupport: 1, RequireAuthorization: true},
+		nowUS,
+	)
+	if err != nil {
+		return model.AcceptedProposalTarget{}, "", err
+	}
+	cm := ReviewCoreMembership{
+		CoreMembershipID:               memberID,
+		MembershipRevisionID:           memberRevID,
+		AtomRevisionID:                 cand.RevisionID,
+		ScopeIdentity:                  scopeIdentity,
+		SupportContractRef:             sc.SupportContractRevisionID,
+		AuthorizationRevisionRefs:      codec.NonNilSlice[model.RevisionID]{acceptedRevID},
+		SupersedesMembershipRevisionID: supersedes,
+		CreatedByAcceptanceRef:         acceptedRevID,
+		Active:                         true,
+	}
+	if err := revUpsertCoreMembershipModel(tx, cm, nowUS); err != nil {
+		return model.AcceptedProposalTarget{}, "", err
+	}
+	return model.AcceptedProposalTarget{
+		Kind:                 model.AcceptedTargetCoreMembership,
+		CoreMembershipID:     memberID,
+		MembershipRevisionID: memberRevID,
+	}, memberRevID.String(), nil
+}
+
+func revMarkCoreWithdrawalTargets(
+	atom *model.Atom,
+	cm *ReviewCoreMembership,
+	changedTargets map[model.RevisionID]model.ProposalTargetID,
+	supportSeeds map[model.RevisionID]struct{},
+	excludeSuccessors map[string]struct{},
+) {
+	if atom != nil {
+		changedTargets[atom.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: atom.AtomID}
+		supportSeeds[atom.RevisionID] = struct{}{}
+	}
+	if cm != nil {
+		changedTargets[cm.MembershipRevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: cm.CoreMembershipID}
+		supportSeeds[cm.MembershipRevisionID] = struct{}{}
+		excludeSuccessors[cm.MembershipRevisionID.String()] = struct{}{}
+	}
 }
 
 func (s *ReviewService) revExecuteCoreAcceptTx(
@@ -1723,58 +1694,17 @@ func (s *ReviewService) revExecuteCoreAcceptTx(
 		if cand == nil {
 			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "core candidate unavailable")
 		}
-		alreadyActive, err := revAnyActiveCoreMember(tx, pl.AtomRevisionID, nil)
-		if err != nil {
+		if alreadyActive, err := revAnyActiveCoreMember(tx, pl.AtomRevisionID, nil); err != nil {
 			return model.AcceptedProposalTarget{}, "", err
-		}
-		if alreadyActive {
+		} else if alreadyActive {
 			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "core membership already active")
 		}
-		memberID := model.NewCoreMembershipID()
-		memberRevID := model.NewRevisionID()
-		appBytes, _ := codec.MarshalCanonical(cand.ApplicabilityExpr)
-		sc, _, err := revCreateSupportContractTx(
-			tx,
-			memberRevID.String(),
-			[]model.RevisionID{cand.RevisionID},
-			acceptedRevID,
-			string(appBytes),
-			ReviewSupportThreshold{MinimumSurvivingSupport: 1, RequireAuthorization: true},
-			nowUS,
-		)
-		if err != nil {
-			return model.AcceptedProposalTarget{}, "", err
-		}
-		cm := ReviewCoreMembership{
-			CoreMembershipID:          memberID,
-			MembershipRevisionID:      memberRevID,
-			AtomRevisionID:            cand.RevisionID,
-			ScopeIdentity:             pl.ScopeIdentity,
-			SupportContractRef:        sc.SupportContractRevisionID,
-			AuthorizationRevisionRefs: codec.NonNilSlice[model.RevisionID]{acceptedRevID},
-			CreatedByAcceptanceRef:    acceptedRevID,
-			Active:                    true,
-		}
-		if err := revUpsertCoreMembershipModel(tx, cm, nowUS); err != nil {
-			return model.AcceptedProposalTarget{}, "", err
-		}
-		return model.AcceptedProposalTarget{
-			Kind:                 model.AcceptedTargetCoreMembership,
-			CoreMembershipID:     memberID,
-			MembershipRevisionID: memberRevID,
-		}, memberRevID.String(), nil
+		return revCreateActiveCoreMembershipTx(tx, model.NewCoreMembershipID(), nil, *cand, pl.ScopeIdentity, acceptedRevID, nowUS)
 
 	case model.CoreActionDeprecate:
-		if prop.BaseRevisionID == nil || prop.TargetID == nil || prop.TargetID.Kind != model.ProposalTargetCoreMembership {
-			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "missing core membership base")
-		}
-		cm, isCur, err := revGetCoreMembershipByRevision(tx, *prop.BaseRevisionID)
-		if err != nil || !isCur || !cm.Active || cm.CoreMembershipID != prop.TargetID.CoreMembershipID || cm.AtomRevisionID != pl.AtomRevisionID {
-			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "core membership base changed")
-		}
-		atom, aCur, err := revGetAtomByRevision(tx, pl.AtomRevisionID)
-		if err != nil || !aCur {
-			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "core atom changed")
+		cm, atom, err := revLoadActiveCoreBase(tx, prop, pl.AtomRevisionID)
+		if err != nil {
+			return model.AcceptedProposalTarget{}, "", err
 		}
 		withdrawn, err := revCoreWithdrawalSuccessor(*atom, model.NewRevisionID(), obsID, nowUS)
 		if err != nil {
@@ -1787,11 +1717,7 @@ func (s *ReviewService) revExecuteCoreAcceptTx(
 		if err := revUpsertCoreMembershipModel(tx, retiredCM, nowUS); err != nil {
 			return model.AcceptedProposalTarget{}, "", err
 		}
-		changedTargets[atom.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: atom.AtomID}
-		changedTargets[cm.MembershipRevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: cm.CoreMembershipID}
-		supportSeeds[atom.RevisionID] = struct{}{}
-		supportSeeds[cm.MembershipRevisionID] = struct{}{}
-		excludeSuccessors[cm.MembershipRevisionID.String()] = struct{}{}
+		revMarkCoreWithdrawalTargets(atom, cm, changedTargets, supportSeeds, excludeSuccessors)
 		return model.AcceptedProposalTarget{
 			Kind:                 model.AcceptedTargetCoreMembership,
 			CoreMembershipID:     retiredCM.CoreMembershipID,
@@ -1799,16 +1725,9 @@ func (s *ReviewService) revExecuteCoreAcceptTx(
 		}, retiredCM.MembershipRevisionID.String(), nil
 
 	case model.CoreActionReplace:
-		if prop.BaseRevisionID == nil || prop.TargetID == nil || prop.TargetID.Kind != model.ProposalTargetCoreMembership {
-			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "missing core replace base")
-		}
-		cm, isCur, err := revGetCoreMembershipByRevision(tx, *prop.BaseRevisionID)
-		if err != nil || !isCur || !cm.Active || cm.CoreMembershipID != prop.TargetID.CoreMembershipID || cm.AtomRevisionID != pl.CurrentAtomRevisionID {
-			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "core membership base changed")
-		}
-		oldAtom, oldCur, err := revGetAtomByRevision(tx, pl.CurrentAtomRevisionID)
-		if err != nil || !oldCur {
-			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "old core atom changed")
+		cm, oldAtom, err := revLoadActiveCoreBase(tx, prop, pl.CurrentAtomRevisionID)
+		if err != nil {
+			return model.AcceptedProposalTarget{}, "", err
 		}
 		newAtom, err := s.revResolveCoreCandidate(ctx, tx, pl.ScopeIdentity, pl.ReplacementAtomRevisionID)
 		if err != nil {
@@ -1817,11 +1736,9 @@ func (s *ReviewService) revExecuteCoreAcceptTx(
 		if newAtom == nil || !CoreMatchesProtectedConflictPair(pl.ScopeIdentity, *oldAtom, *newAtom) {
 			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "core replacement candidate invalid")
 		}
-		alreadyActive, err := revAnyActiveCoreMember(tx, newAtom.RevisionID, nil)
-		if err != nil {
+		if alreadyActive, err := revAnyActiveCoreMember(tx, newAtom.RevisionID, nil); err != nil {
 			return model.AcceptedProposalTarget{}, "", err
-		}
-		if alreadyActive {
+		} else if alreadyActive {
 			return model.AcceptedProposalTarget{}, "", model.NewError(model.ErrorConflict, "replacement atom already active in core")
 		}
 		withdrawnOld, err := revCoreWithdrawalSuccessor(*oldAtom, model.NewRevisionID(), obsID, nowUS)
@@ -1831,46 +1748,13 @@ func (s *ReviewService) revExecuteCoreAcceptTx(
 		if err := revUpsertAtomModel(tx, withdrawnOld, nil); err != nil {
 			return model.AcceptedProposalTarget{}, "", err
 		}
-
-		newMemberRevID := model.NewRevisionID()
-		appBytes, _ := codec.MarshalCanonical(newAtom.ApplicabilityExpr)
-		sc, _, err := revCreateSupportContractTx(
-			tx,
-			newMemberRevID.String(),
-			[]model.RevisionID{newAtom.RevisionID},
-			acceptedRevID,
-			string(appBytes),
-			ReviewSupportThreshold{MinimumSurvivingSupport: 1, RequireAuthorization: true},
-			nowUS,
-		)
+		prevRev := cm.MembershipRevisionID
+		target, matRef, err := revCreateActiveCoreMembershipTx(tx, cm.CoreMembershipID, &prevRev, *newAtom, pl.ScopeIdentity, acceptedRevID, nowUS)
 		if err != nil {
 			return model.AcceptedProposalTarget{}, "", err
 		}
-		prevRev := cm.MembershipRevisionID
-		replacedCM := ReviewCoreMembership{
-			CoreMembershipID:               cm.CoreMembershipID,
-			MembershipRevisionID:           newMemberRevID,
-			AtomRevisionID:                 newAtom.RevisionID,
-			ScopeIdentity:                  pl.ScopeIdentity,
-			SupportContractRef:             sc.SupportContractRevisionID,
-			AuthorizationRevisionRefs:      codec.NonNilSlice[model.RevisionID]{acceptedRevID},
-			SupersedesMembershipRevisionID: &prevRev,
-			CreatedByAcceptanceRef:         acceptedRevID,
-			Active:                         true,
-		}
-		if err := revUpsertCoreMembershipModel(tx, replacedCM, nowUS); err != nil {
-			return model.AcceptedProposalTarget{}, "", err
-		}
-		changedTargets[oldAtom.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: oldAtom.AtomID}
-		changedTargets[cm.MembershipRevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: cm.CoreMembershipID}
-		supportSeeds[oldAtom.RevisionID] = struct{}{}
-		supportSeeds[cm.MembershipRevisionID] = struct{}{}
-		excludeSuccessors[cm.MembershipRevisionID.String()] = struct{}{}
-		return model.AcceptedProposalTarget{
-			Kind:                 model.AcceptedTargetCoreMembership,
-			CoreMembershipID:     replacedCM.CoreMembershipID,
-			MembershipRevisionID: replacedCM.MembershipRevisionID,
-		}, replacedCM.MembershipRevisionID.String(), nil
+		revMarkCoreWithdrawalTargets(oldAtom, cm, changedTargets, supportSeeds, excludeSuccessors)
+		return target, matRef, nil
 
 	case model.CoreActionDeclareConflict:
 		left, lCur, errL := revGetAtomByRevision(tx, pl.LeftAtomRevisionID)
@@ -1935,8 +1819,7 @@ func (s *ReviewService) revExecuteCoreAcceptTx(
 		if err := revUpsertAtomModel(tx, withdrawnLoser, nil); err != nil {
 			return model.AcceptedProposalTarget{}, "", err
 		}
-		changedTargets[loserAtom.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: loserAtom.AtomID}
-		supportSeeds[loserAtom.RevisionID] = struct{}{}
+		revMarkCoreWithdrawalTargets(loserAtom, nil, changedTargets, supportSeeds, excludeSuccessors)
 
 		// Retire any active core memberships bound to the losing atom revision.
 		members, err := revListCurrentCoreMemberships(tx)
@@ -1949,9 +1832,8 @@ func (s *ReviewService) revExecuteCoreAcceptTx(
 				if err := revUpsertCoreMembershipModel(tx, retired, nowUS); err != nil {
 					return model.AcceptedProposalTarget{}, "", err
 				}
-				changedTargets[m.MembershipRevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: m.CoreMembershipID}
-				supportSeeds[m.MembershipRevisionID] = struct{}{}
-				excludeSuccessors[m.MembershipRevisionID.String()] = struct{}{}
+				mc := m
+				revMarkCoreWithdrawalTargets(nil, &mc, changedTargets, supportSeeds, excludeSuccessors)
 			}
 		}
 
@@ -2009,24 +1891,8 @@ func revValidWaitingOn(w model.ProposalWaitingOn) bool {
 // and request_id idempotency via governance_audit_events. Rejecting activates the
 // permanent suppression_key blocking identical re-emission.
 func (s *ReviewService) DisposeProposal(ctx context.Context, req DisposeProposalReq) (*ReviewActionResult, error) {
-	if err := req.RequestID.Validate(); err != nil {
-		return nil, model.NewError(model.ErrorInvalidInput, "invalid request_id")
-	}
-	if err := req.ProposalID.Validate(); err != nil {
-		return nil, model.NewError(model.ErrorInvalidInput, "invalid proposal_id")
-	}
-	if err := req.ExpectedRevisionID.Validate(); err != nil {
-		return nil, model.NewError(model.ErrorInvalidInput, "invalid expected_revision_id")
-	}
 	if req.WaitingOn != nil && !revValidWaitingOn(*req.WaitingOn) {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid waiting_on reason")
-	}
-
-	// Step 1: Idempotent replay check.
-	if existing, err := s.revCheckDisposeReplay(ctx, req); err != nil {
-		return nil, err
-	} else if existing != nil {
-		return existing, nil
 	}
 
 	nextStatus := model.ProposalStatusRejected
@@ -2040,131 +1906,48 @@ func (s *ReviewService) DisposeProposal(ctx context.Context, req DisposeProposal
 		waitingSlice = []model.ProposalWaitingOn{*req.WaitingOn}
 	}
 
-	for attempt := 0; attempt < MaxFrontierRetries; attempt++ {
-		var readFrontier uint64
-		var view *ProposalReviewView
-		err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			var err error
-			readFrontier, err = revGetFrontier(rx)
-			if err != nil {
-				return err
+	return s.revRunProposalReviewTx(ctx, req.RequestID,
+		ProposalReviewQuery{
+			ProposalID:         req.ProposalID,
+			ExpectedRevisionID: req.ExpectedRevisionID,
+			ExpectedFrontier:   req.ReviewedFrontier,
+			ExpectedDigest:     req.ExpectedDigest,
+		},
+		func(ev store.GovernanceAuditEvent) (*ReviewActionResult, bool) { return revMatchDisposeReplay(ev, req) },
+		func(view *ProposalReviewView, _ uint64) (*ReviewActionResult, func(*store.Tx, model.RevisionProposal) (*ReviewActionResult, error), error) {
+			if view.Missing || view.AccessDenied || view.Proposal == nil || !view.WebDispositionAvailable {
+				return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_disposition_unavailable_for_proposal"}, nil, nil
 			}
-			view, err = s.revInspectProposalTx(ctx, rx, ProposalReviewQuery{
-				ProposalID:         req.ProposalID,
-				ExpectedRevisionID: req.ExpectedRevisionID,
-				ExpectedFrontier:   req.ReviewedFrontier,
-				ExpectedDigest:     req.ExpectedDigest,
-			})
-			return err
-		})
-		if err != nil {
-			return nil, err
-		}
-		if view.Conflict {
-			return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-		}
-		if view.Missing || view.AccessDenied || view.Proposal == nil || !view.WebDispositionAvailable {
-			return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_disposition_unavailable_for_proposal"}, nil
-		}
-
-		if s.revBeforeCommitHook != nil {
-			s.revBeforeCommitHook(attempt)
-		}
-
-		var result *ReviewActionResult
-		txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-			if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err == nil && ev != nil {
-				res, match := revMatchDisposeReplay(*ev, req)
-				if match {
-					result = res
-					return nil
+			return nil, func(tx *store.Tx, curProp model.RevisionProposal) (*ReviewActionResult, error) {
+				nowUS := s.revNowUS()
+				next, err := revStatusSuccessor(curProp, nextStatus, waitingSlice, revStrPtr(reason), nowUS)
+				if err != nil {
+					return nil, err
 				}
-				result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
-				return nil
-			}
-			preTxFrontier := uint64(tx.Seq() - 1)
-			if preTxFrontier != readFrontier {
-				curProp, curSeq, err := revGetCurrentProposal(tx, req.ProposalID)
-				if err != nil || curProp.ProposalRevisionID != req.ExpectedRevisionID || !curProp.Status.IsOpen() {
-					result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-					return nil
+				if err := revUpsertProposalModel(tx, next, true, nowUS); err != nil {
+					return nil, err
 				}
-				if req.ReviewedFrontier > 0 && (req.ReviewedFrontier < uint64(curSeq) || req.ReviewedFrontier > preTxFrontier) {
-					result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-					return nil
+				digest := view.ConfirmationDigest
+				payload := revDisposeAuditPayload{
+					ProposalID:         curProp.ProposalID.String(),
+					ExpectedRevisionID: curProp.ProposalRevisionID.String(),
+					ReviewedFrontier:   req.ReviewedFrontier,
+					ExpectedDigest:     digest,
+					WaitingOn:          req.WaitingOn,
+					ResultRevRef:       next.ProposalRevisionID.String(),
 				}
-				if attempt+1 < MaxFrontierRetries {
-					return errRevRetryFrontier
+				auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "web_user", actionName, string(curProp.TargetKind), curProp.ProposalID.String(), &digest, nowUS, payload)
+				if err != nil {
+					return nil, err
 				}
-				result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-				return nil
-			}
-
-			curProp, _, err := revGetCurrentProposal(tx, req.ProposalID)
-			if err != nil || curProp.ProposalRevisionID != req.ExpectedRevisionID || !curProp.Status.IsOpen() {
-				result = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-				return nil
-			}
-
-			nowUS := s.revNowUS()
-			next, err := revStatusSuccessor(*curProp, nextStatus, waitingSlice, revStrPtr(reason), nowUS)
-			if err != nil {
-				return err
-			}
-			if err := revUpsertProposalModel(tx, next, true, nowUS); err != nil {
-				return err
-			}
-
-			digest := view.ConfirmationDigest
-			payload := revDisposeAuditPayload{
-				ProposalID:         curProp.ProposalID.String(),
-				ExpectedRevisionID: curProp.ProposalRevisionID.String(),
-				ReviewedFrontier:   req.ReviewedFrontier,
-				ExpectedDigest:     digest,
-				WaitingOn:          req.WaitingOn,
-				ResultRevRef:       next.ProposalRevisionID.String(),
-			}
-			auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "web_user", actionName, string(curProp.TargetKind), curProp.ProposalID.String(), &digest, nowUS, payload)
-			if err != nil {
-				return err
-			}
-			result = &ReviewActionResult{
-				Status:             ReviewStatusApplied,
-				CurrentRevisionRef: next.ProposalRevisionID.String(),
-				AuditEventRef:      auditID,
-			}
-			return nil
-		})
-		if errors.Is(txErr, errRevRetryFrontier) {
-			continue
-		}
-		if txErr != nil {
-			return nil, txErr
-		}
-		return result, nil
-	}
-
-	return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-}
-
-func (s *ReviewService) revCheckDisposeReplay(ctx context.Context, req DisposeProposalReq) (*ReviewActionResult, error) {
-	var existing *store.GovernanceAuditEvent
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		ev, err := revFindAuditByRequestID(rx, req.RequestID.String())
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		existing = ev
-		return err
-	})
-	if err != nil || existing == nil {
-		return nil, err
-	}
-	res, match := revMatchDisposeReplay(*existing, req)
-	if !match {
-		return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}, nil
-	}
-	return res, nil
+				return &ReviewActionResult{
+					Status:             ReviewStatusApplied,
+					CurrentRevisionRef: next.ProposalRevisionID.String(),
+					AuditEventRef:      auditID,
+				}, nil
+			}, nil
+		},
+	)
 }
 
 func revMatchDisposeReplay(ev store.GovernanceAuditEvent, req DisposeProposalReq) (*ReviewActionResult, bool) {
@@ -2176,14 +1959,9 @@ func revMatchDisposeReplay(ev store.GovernanceAuditEvent, req DisposeProposalReq
 		return nil, false
 	}
 	if saved.ProposalID != req.ProposalID.String() ||
-		saved.ExpectedRevisionID != req.ExpectedRevisionID.String() {
-		return nil, false
-	}
-	if req.ExpectedDigest != "" && saved.ExpectedDigest != req.ExpectedDigest {
-		return nil, false
-	}
-	if (saved.WaitingOn == nil) != (req.WaitingOn == nil) ||
-		(saved.WaitingOn != nil && *saved.WaitingOn != *req.WaitingOn) {
+		saved.ExpectedRevisionID != req.ExpectedRevisionID.String() ||
+		(req.ExpectedDigest != "" && saved.ExpectedDigest != req.ExpectedDigest) ||
+		!govOptEqual(saved.WaitingOn, req.WaitingOn) {
 		return nil, false
 	}
 	return &ReviewActionResult{
@@ -2191,6 +1969,23 @@ func revMatchDisposeReplay(ev store.GovernanceAuditEvent, req DisposeProposalReq
 		CurrentRevisionRef: saved.ResultRevRef,
 		AuditEventRef:      ev.AuditID,
 	}, true
+}
+
+func revTxIdempotentReplay(tx *store.Tx, reqID model.RequestID, action, targetID string, extractRef func(payloadJSON string) (string, bool)) (*ReviewActionResult, bool) {
+	ev, err := revFindAuditByRequestID(tx, reqID.String())
+	if err != nil || ev == nil {
+		return nil, false
+	}
+	if ev.Action == action && ev.TargetID == targetID {
+		if ref, ok := extractRef(ev.PayloadJSON); ok {
+			return &ReviewActionResult{
+				Status:             ReviewStatusNoDelta,
+				CurrentRevisionRef: ref,
+				AuditEventRef:      ev.AuditID,
+			}, true
+		}
+	}
+	return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}, true
 }
 
 // --- Procedure Suspension & Negative Evidence Review Actions ---
@@ -2212,20 +2007,14 @@ func (s *ReviewService) SuspendProcedure(ctx context.Context, req SuspendProcedu
 	}
 	var res *ReviewActionResult
 	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err == nil && ev != nil {
-			if ev.Action == "procedure_suspend" && ev.TargetID == req.ProcedureRevisionID.String() {
-				var saved struct {
-					StateEventID string `json:"state_event_id"`
-				}
-				_ = codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved)
-				res = &ReviewActionResult{
-					Status:             ReviewStatusNoDelta,
-					CurrentRevisionRef: saved.StateEventID,
-					AuditEventRef:      ev.AuditID,
-				}
-				return nil
+		if replay, handled := revTxIdempotentReplay(tx, req.RequestID, "procedure_suspend", req.ProcedureRevisionID.String(), func(raw string) (string, bool) {
+			var saved struct {
+				StateEventID string `json:"state_event_id"`
 			}
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
+			_ = codec.UnmarshalStrict([]byte(raw), &saved)
+			return saved.StateEventID, true
+		}); handled {
+			res = replay
 			return nil
 		}
 
@@ -2256,25 +2045,13 @@ func (s *ReviewService) SuspendProcedure(ctx context.Context, req SuspendProcedu
 		}
 
 		nowUS := s.revNowUS()
-		stateEvID := model.NewRevisionID()
 		fromS := pub
-		evRefs := codec.NonNilSlice[string]{pr.RevisionID.String()}
+		evRefs := []string{pr.RevisionID.String()}
 		if priorEv != nil {
-			evRefs = codec.NonNilSlice[string]{priorEv.StateEventID.String()}
+			evRefs = []string{priorEv.StateEventID.String()}
 		}
-		ev := model.ProcedureStateEvent{
-			StateEventID:        stateEvID,
-			ProcedureRevisionID: pr.RevisionID,
-			FromState:           &fromS,
-			ToState:             model.ProcedureSuspended,
-			Reason:              model.ProcReasonManual,
-			EvidenceRefs:        evRefs,
-			CreatedAtUS:         nowUS,
-		}
-		if err := revUpsertProcedureStateEventModel(tx, ev); err != nil {
-			return err
-		}
-		if err := revUpsertProcedureModel(tx, *pr, model.ProcedureSuspended, nil); err != nil {
+		stateEvID, err := revTransitionProcedureTx(tx, *pr, &fromS, model.ProcedureSuspended, model.ProcReasonManual, nil, nil, evRefs, nowUS)
+		if err != nil {
 			return err
 		}
 		auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "web_user", "procedure_suspend", "procedure", pr.RevisionID.String(), nil, nowUS, map[string]string{
@@ -2339,59 +2116,43 @@ func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req Negative
 
 	var res *ReviewActionResult
 	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err == nil && ev != nil {
-			if ev.Action == "negative_review" && ev.TargetID == req.NegativeEvidenceID.String() {
-				var saved struct {
-					ReviewID string                 `json:"review_id"`
-					Decision NegativeReviewDecision `json:"decision"`
-				}
-				if codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) == nil && saved.Decision == req.Decision {
-					res = &ReviewActionResult{
-						Status:             ReviewStatusNoDelta,
-						CurrentRevisionRef: saved.ReviewID,
-						AuditEventRef:      ev.AuditID,
-					}
-					return nil
-				}
+		if replay, handled := revTxIdempotentReplay(tx, req.RequestID, "negative_review", req.NegativeEvidenceID.String(), func(raw string) (string, bool) {
+			var saved struct {
+				ReviewID string                 `json:"review_id"`
+				Decision NegativeReviewDecision `json:"decision"`
 			}
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
+			if codec.UnmarshalStrict([]byte(raw), &saved) == nil && saved.Decision == req.Decision {
+				return saved.ReviewID, true
+			}
+			return "", false
+		}); handled {
+			res = replay
 			return nil
 		}
 
-		stmt, _, err := tx.Conn().Prepare(`
+		negRow, err := govQueryRow(tx.Conn(), `
 			SELECT procedure_revision_id, task_id, repository_id, worktree_id, level, review_status, payload_json
 			FROM procedure_negative_evidence WHERE negative_evidence_id = ?
-		`)
-		if err != nil {
-			return err
-		}
-		stmt.BindText(1, req.NegativeEvidenceID.String())
-		if !stmt.Step() {
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return stepErr
-			}
+		`, func(stmt *sqlite3.Stmt) (store.ProcedureNegativeEvidence, error) {
+			return store.ProcedureNegativeEvidence{
+				NegativeEvidenceID:  req.NegativeEvidenceID.String(),
+				ProcedureRevisionID: stmt.ColumnText(0),
+				TaskID:              stmt.ColumnText(1),
+				RepositoryID:        govNullText(stmt, 2),
+				WorktreeID:          govNullText(stmt, 3),
+				Level:               stmt.ColumnText(4),
+				ReviewStatus:        stmt.ColumnText(5),
+				PayloadJSON:         stmt.ColumnText(6),
+			}, nil
+		}, req.NegativeEvidenceID.String())
+		if errors.Is(err, store.ErrNotFound) {
 			res = &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_review_source_unavailable"}
 			return nil
 		}
-		procRevStr := stmt.ColumnText(0)
-		taskIDStr := stmt.ColumnText(1)
-		var repoID, wtID *string
-		if stmt.ColumnType(2) != 5 { // SQLITE_NULL == 5
-			v := stmt.ColumnText(2)
-			repoID = &v
+		if err != nil {
+			return err
 		}
-		if stmt.ColumnType(3) != 5 {
-			v := stmt.ColumnText(3)
-			wtID = &v
-		}
-		level := stmt.ColumnText(4)
-		curStatus := stmt.ColumnText(5)
-		payloadJSON := stmt.ColumnText(6)
-		stmt.Close()
-
-		if curStatus != string(model.ProcNegReviewPending) {
+		if negRow.ReviewStatus != string(model.ProcNegReviewPending) {
 			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
 			return nil
 		}
@@ -2410,40 +2171,20 @@ func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req Negative
 		}
 		reviewIDStr := reviewID.String()
 		reviewJSONStr := string(reviewJSONBytes)
-		if err := tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
-			NegativeEvidenceID:  req.NegativeEvidenceID.String(),
-			ProcedureRevisionID: procRevStr,
-			TaskID:              taskIDStr,
-			RepositoryID:        repoID,
-			WorktreeID:          wtID,
-			Level:               level,
-			ReviewStatus:        newStatus,
-			LatestReviewID:      &reviewIDStr,
-			PayloadJSON:         payloadJSON,
-			LatestReviewJSON:    &reviewJSONStr,
-		}); err != nil {
+		negRow.ReviewStatus = newStatus
+		negRow.LatestReviewID = &reviewIDStr
+		negRow.LatestReviewJSON = &reviewJSONStr
+		if err := tx.UpsertProcedureNegativeEvidence(negRow); err != nil {
 			return err
 		}
 
 		// Confirming harm suspends the associated current procedure revision with ConfirmedHarm!
 		if req.Decision == NegativeDecisionConfirmHarm {
-			if procRevID, parseErr := model.ParseRevisionID(procRevStr); parseErr == nil {
+			if procRevID, parseErr := model.ParseRevisionID(negRow.ProcedureRevisionID); parseErr == nil {
 				if pr, pub, isCur, pErr := revGetProcedureByRevision(tx, procRevID); pErr == nil && isCur &&
 					(pub == model.ProcedureActiveProbationary || pub == model.ProcedureActiveStable || pub == model.ProcedureReviewHold || pub == model.ProcedureSuspended) {
 					fromS := pub
-					ev := model.ProcedureStateEvent{
-						StateEventID:        model.NewRevisionID(),
-						ProcedureRevisionID: pr.RevisionID,
-						FromState:           &fromS,
-						ToState:             model.ProcedureSuspended,
-						Reason:              model.ProcReasonConfirmedHarm,
-						EvidenceRefs:        codec.NonNilSlice[string]{req.NegativeEvidenceID.String()},
-						CreatedAtUS:         nowUS,
-					}
-					if err := revUpsertProcedureStateEventModel(tx, ev); err != nil {
-						return err
-					}
-					if err := revUpsertProcedureModel(tx, *pr, model.ProcedureSuspended, nil); err != nil {
+					if _, err := revTransitionProcedureTx(tx, *pr, &fromS, model.ProcedureSuspended, model.ProcReasonConfirmedHarm, nil, nil, []string{req.NegativeEvidenceID.String()}, nowUS); err != nil {
 						return err
 					}
 				}
@@ -2482,39 +2223,27 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 
 	var res *ReviewActionResult
 	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err == nil && ev != nil {
-			if ev.Action == "negative_revision" && ev.TargetID == req.NegativeEvidenceID.String() {
-				var saved struct {
-					ProposalRevisionID string `json:"proposal_revision_id"`
-				}
-				_ = codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved)
-				res = &ReviewActionResult{
-					Status:             ReviewStatusNoDelta,
-					CurrentRevisionRef: saved.ProposalRevisionID,
-					AuditEventRef:      ev.AuditID,
-				}
-				return nil
+		if replay, handled := revTxIdempotentReplay(tx, req.RequestID, "negative_revision", req.NegativeEvidenceID.String(), func(raw string) (string, bool) {
+			var saved struct {
+				ProposalRevisionID string `json:"proposal_revision_id"`
 			}
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
+			_ = codec.UnmarshalStrict([]byte(raw), &saved)
+			return saved.ProposalRevisionID, true
+		}); handled {
+			res = replay
 			return nil
 		}
 
-		stmt, _, err := tx.Conn().Prepare(`SELECT procedure_revision_id FROM procedure_negative_evidence WHERE negative_evidence_id = ?`)
-		if err != nil {
-			return err
-		}
-		stmt.BindText(1, req.NegativeEvidenceID.String())
-		if !stmt.Step() {
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return stepErr
-			}
+		procRevStr, err := govQueryRow(tx.Conn(), `SELECT procedure_revision_id FROM procedure_negative_evidence WHERE negative_evidence_id = ?`, func(stmt *sqlite3.Stmt) (string, error) {
+			return stmt.ColumnText(0), nil
+		}, req.NegativeEvidenceID.String())
+		if errors.Is(err, store.ErrNotFound) {
 			res = &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_revision_source_unavailable"}
 			return nil
 		}
-		procRevStr := stmt.ColumnText(0)
-		stmt.Close()
+		if err != nil {
+			return err
+		}
 
 		procRevID, err := model.ParseRevisionID(procRevStr)
 		if err != nil {

@@ -8,6 +8,7 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 // HumanCreationKind is the Web authoring atom kind ("constraint" or "claim").
@@ -136,34 +137,33 @@ func (s *ReviewService) revCheckCreationScopeTx(ctx context.Context, r store.Rea
 		if err != nil || !ok {
 			return ok, reason, err
 		}
-		stmt, _, err := r.Conn().Prepare(`SELECT repository_id, lifecycle FROM worktrees WHERE worktree_id = ? AND is_current = 1`)
+		type wtRow struct{ repoID, lifecycle string }
+		wt, err := govQueryRow(r.Conn(), `SELECT repository_id, lifecycle FROM worktrees WHERE worktree_id = ? AND is_current = 1`, func(stmt *sqlite3.Stmt) (wtRow, error) {
+			return wtRow{repoID: stmt.ColumnText(0), lifecycle: stmt.ColumnText(1)}, nil
+		}, scope.WorktreeID.String())
+		if err == store.ErrNotFound {
+			return false, "worktree_not_found", nil
+		}
 		if err != nil {
 			return false, "", err
 		}
-		defer stmt.Close()
-		stmt.BindText(1, scope.WorktreeID.String())
-		if !stmt.Step() {
-			return false, "worktree_not_found", stmt.Err()
-		}
-		if stmt.ColumnText(0) != scope.RepositoryID.String() {
+		if wt.repoID != scope.RepositoryID.String() {
 			return false, "worktree_repository_mismatch", nil
 		}
-		lc := stmt.ColumnText(1)
-		if lc == "removed" || lc == "pruned" {
+		if wt.lifecycle == "removed" || wt.lifecycle == "pruned" {
 			return false, "worktree_inactive", nil
 		}
 		return true, "", nil
 	case model.ScopeTask:
-		stmt, _, err := r.Conn().Prepare(`SELECT lifecycle FROM tasks WHERE task_id = ? AND is_current = 1`)
+		lc, err := govQueryRow(r.Conn(), `SELECT lifecycle FROM tasks WHERE task_id = ? AND is_current = 1`, func(stmt *sqlite3.Stmt) (string, error) {
+			return stmt.ColumnText(0), nil
+		}, scope.TaskID.String())
+		if err == store.ErrNotFound {
+			return false, "task_not_found", nil
+		}
 		if err != nil {
 			return false, "", err
 		}
-		defer stmt.Close()
-		stmt.BindText(1, scope.TaskID.String())
-		if !stmt.Step() {
-			return false, "task_not_found", stmt.Err()
-		}
-		lc := stmt.ColumnText(0)
 		if lc == "completed" || lc == "abandoned" || lc == "merged" || lc == "closed" {
 			return false, "task_terminal", nil
 		}
@@ -188,6 +188,93 @@ func revAuthoredProposalID(requestID model.RequestID) (model.RevisionProposalID,
 	return model.RevisionProposalIDFromUUID(u)
 }
 
+type revAuthoredProposalStep struct {
+	submitReq   SubmitProposalRequest
+	audit       revAuthoringAuditPayload
+	afterSubmit func(tx *store.Tx, nowUS int64) error
+}
+
+func (s *ReviewService) revRunAuthoredProposalTx(
+	ctx context.Context,
+	reqID model.RequestID,
+	expectedFrontier uint64,
+	action, targetKind string,
+	matchReplay func(revAuthoringAuditPayload) bool,
+	build func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error),
+) (*ReviewActionResult, error) {
+	if err := reqID.Validate(); err != nil {
+		return nil, model.NewError(model.ErrorInvalidInput, "invalid request_id")
+	}
+	propID, err := revAuthoredProposalID(reqID)
+	if err != nil {
+		return nil, err
+	}
+
+	var res *ReviewActionResult
+	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if ev, err := revFindAuditByRequestID(tx, reqID.String()); err == nil && ev != nil {
+			var saved revAuthoringAuditPayload
+			if ev.Action == action && codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) == nil && matchReplay(saved) {
+				res = &ReviewActionResult{
+					Status:             ReviewStatusNoDelta,
+					CurrentRevisionRef: saved.ProposalRevisionID,
+					AuditEventRef:      ev.AuditID,
+				}
+				return nil
+			}
+			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
+			return nil
+		}
+		if expectedFrontier > 0 && uint64(tx.Seq()-1) < expectedFrontier {
+			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
+			return nil
+		}
+
+		step, early, nowUS, auditID, err := build(tx, propID)
+		if err != nil || early != nil {
+			res = early
+			return err
+		}
+		sub, err := s.SubmitProposalTx(tx, step.submitReq)
+		if err != nil {
+			return err
+		}
+		if sub.Kind != SubmitOutcomeRevision || sub.Proposal == nil {
+			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "proposal_suppressed_or_duplicate"}
+			return nil
+		}
+		if step.afterSubmit != nil {
+			if err := step.afterSubmit(tx, nowUS); err != nil {
+				return err
+			}
+		}
+
+		step.audit.Kind = action
+		step.audit.ProposalID = sub.Proposal.ProposalID.String()
+		step.audit.ProposalRevisionID = sub.Proposal.ProposalRevisionID.String()
+		if _, err := govInsertAuditEvent(tx, auditID, reqID.String(), "web_user", action, targetKind, sub.Proposal.ProposalID.String(), nil, nowUS, step.audit); err != nil {
+			return err
+		}
+		res = &ReviewActionResult{
+			Status:             ReviewStatusApplied,
+			CurrentRevisionRef: sub.Proposal.ProposalRevisionID.String(),
+			AuditEventRef:      auditID,
+		}
+		return nil
+	})
+	return res, err
+}
+
+func (s *ReviewService) revNewAuthoredObservation(schemaTag string, reqID model.RequestID, extra string) (nowUS int64, auditID string, obsID model.SourceObservationID, err error) {
+	nowUS = s.revNowUS()
+	auditID, err = revNewAuditID()
+	if err != nil {
+		return 0, "", "", err
+	}
+	obsID, _, err = revDeriveAuditObservationID(schemaTag, auditID, reqID.String(), extra)
+	return nowUS, auditID, obsID, err
+}
+
 // CreateAtom submits a User-authored Atom creation proposal (`constraint` or `claim`)
 // scoped to Repository, Worktree, or Task. Retrying with the same request_id returns
 // ReviewStatusNoDelta without creating a duplicate proposal.
@@ -195,8 +282,7 @@ func (s *ReviewService) CreateAtom(ctx context.Context, req CreateAtomReq) (*Rev
 	if err := req.RequestID.Validate(); err != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid request_id")
 	}
-	propID, err := revAuthoredProposalID(req.RequestID)
-	if err != nil {
+	if _, err := revAuthoredProposalID(req.RequestID); err != nil {
 		return nil, err
 	}
 	var atomKind model.AtomKind
@@ -224,115 +310,52 @@ func (s *ReviewService) CreateAtom(ctx context.Context, req CreateAtomReq) (*Rev
 		return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "invalid_atom_proposal"}, nil
 	}
 
-	var res *ReviewActionResult
-	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		// Idempotent replay check.
-		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err == nil && ev != nil {
-			var saved revAuthoringAuditPayload
-			if ev.Action == "create_atom" &&
-				codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) == nil &&
-				saved.Scope == req.Scope &&
-				saved.AtomKind == req.Kind &&
-				saved.Text == req.Content.Text {
-				res = &ReviewActionResult{
-					Status:             ReviewStatusNoDelta,
-					CurrentRevisionRef: saved.ProposalRevisionID,
-					AuditEventRef:      ev.AuditID,
-				}
-				return nil
+	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "create_atom", "atom",
+		func(saved revAuthoringAuditPayload) bool {
+			return saved.Scope == req.Scope && saved.AtomKind == req.Kind && saved.Text == req.Content.Text
+		},
+		func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error) {
+			ok, _, err := s.revCheckCreationScopeTx(ctx, tx, req.Scope)
+			if err != nil {
+				return nil, nil, 0, "", err
 			}
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
-			return nil
-		}
-
-		if req.ExpectedFrontier > 0 && uint64(tx.Seq()-1) < req.ExpectedFrontier {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-			return nil
-		}
-		ok, _, err := s.revCheckCreationScopeTx(ctx, tx, req.Scope)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "creation_scope_unavailable"}
-			return nil
-		}
-
-		nowUS := s.revNowUS()
-		auditID, err := revNewAuditID()
-		if err != nil {
-			return err
-		}
-		obsID, _, err := revDeriveAuditObservationID("governance_audit_create_atom_v1", auditID, req.RequestID.String(), propID.String())
-		if err != nil {
-			return err
-		}
-
-		draft := model.AtomDraft{
-			Kind:                    atomKind,
-			EpistemicStatus:         epistemic,
-			Value:                   val,
-			Scope:                   req.Scope,
-			ApplicabilityExpr:       model.ApplicabilityAlways(),
-			ValidityInterval:        model.ValidityInterval{ValidFromUS: nowUS},
-			Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceUserAsserted},
-			SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{obsID},
-			EvidenceRefs:            codec.NonNilSlice[string]{obsID.String()},
-			SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
-			SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
-			ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-		}
-		sub, err := s.SubmitProposalTx(tx, SubmitProposalRequest{
-			TargetKind:             model.ProposalTargetAtom,
-			Operation:              model.ProposalOpCreate,
-			Payload:                model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
-			EvidenceRefs:           []string{obsID.String()},
-			SourceCohortRefs:       []string{obsID.String()},
-			Eligibility:            model.EligibilityManualRequired,
-			CreatedBy:              model.ProposalCreatedByUser,
-			ProposalID:             &propID,
-			CheckDeletionAdmission: true,
-		})
-		if err != nil {
-			return err
-		}
-		if sub.Kind != SubmitOutcomeRevision || sub.Proposal == nil {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "proposal_suppressed_or_duplicate"}
-			return nil
-		}
-
-		payload := revAuthoringAuditPayload{
-			Kind:               "create_atom",
-			ProposalID:         sub.Proposal.ProposalID.String(),
-			ProposalRevisionID: sub.Proposal.ProposalRevisionID.String(),
-			Scope:              req.Scope,
-			AtomKind:           req.Kind,
-			Text:               req.Content.Text,
-		}
-		rawPayload, err := codec.MarshalCanonical(payload)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-			AuditID:      auditID,
-			RequestID:    req.RequestID.String(),
-			Actor:        "web_user",
-			Action:       "create_atom",
-			TargetKind:   "atom",
-			TargetID:     sub.Proposal.ProposalID.String(),
-			OccurredAtUS: nowUS,
-			PayloadJSON:  string(rawPayload),
-		}); err != nil {
-			return err
-		}
-		res = &ReviewActionResult{
-			Status:             ReviewStatusApplied,
-			CurrentRevisionRef: sub.Proposal.ProposalRevisionID.String(),
-			AuditEventRef:      auditID,
-		}
-		return nil
-	})
-	return res, err
+			if !ok {
+				return nil, &ReviewActionResult{Status: ReviewStatusConflict, Reason: "creation_scope_unavailable"}, 0, "", nil
+			}
+			nowUS, auditID, obsID, err := s.revNewAuthoredObservation("governance_audit_create_atom_v1", req.RequestID, propID.String())
+			if err != nil {
+				return nil, nil, 0, "", err
+			}
+			draft := model.AtomDraft{
+				Kind:                    atomKind,
+				EpistemicStatus:         epistemic,
+				Value:                   val,
+				Scope:                   req.Scope,
+				ApplicabilityExpr:       model.ApplicabilityAlways(),
+				ValidityInterval:        model.ValidityInterval{ValidFromUS: nowUS},
+				Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceUserAsserted},
+				SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{obsID},
+				EvidenceRefs:            codec.NonNilSlice[string]{obsID.String()},
+				SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
+				SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
+				ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+			}
+			return &revAuthoredProposalStep{
+				submitReq: SubmitProposalRequest{
+					TargetKind:             model.ProposalTargetAtom,
+					Operation:              model.ProposalOpCreate,
+					Payload:                model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
+					EvidenceRefs:           []string{obsID.String()},
+					SourceCohortRefs:       []string{obsID.String()},
+					Eligibility:            model.EligibilityManualRequired,
+					CreatedBy:              model.ProposalCreatedByUser,
+					ProposalID:             &propID,
+					CheckDeletionAdmission: true,
+				},
+				audit: revAuthoringAuditPayload{Scope: req.Scope, AtomKind: req.Kind, Text: req.Content.Text},
+			}, nil, nowUS, auditID, nil
+		},
+	)
 }
 
 // CorrectAtom submits a User-authored Replace proposal correcting an active local
@@ -347,159 +370,94 @@ func (s *ReviewService) CorrectAtom(ctx context.Context, req CorrectAtomReq) (*R
 	if err := req.BaseRevisionID.Validate(); err != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid base_revision_id")
 	}
-	propID, err := revAuthoredProposalID(req.RequestID)
-	if err != nil {
-		return nil, err
-	}
 
-	var res *ReviewActionResult
-	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err == nil && ev != nil {
-			var saved revAuthoringAuditPayload
-			if ev.Action == "correct_atom" &&
-				codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) == nil &&
-				saved.AtomID == req.AtomID.String() &&
-				saved.BaseRevisionID == req.BaseRevisionID.String() &&
-				saved.Text == req.Content.Text {
-				res = &ReviewActionResult{
-					Status:             ReviewStatusNoDelta,
-					CurrentRevisionRef: saved.ProposalRevisionID,
-					AuditEventRef:      ev.AuditID,
-				}
-				return nil
+	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "correct_atom", "atom",
+		func(saved revAuthoringAuditPayload) bool {
+			return saved.AtomID == req.AtomID.String() && saved.BaseRevisionID == req.BaseRevisionID.String() && saved.Text == req.Content.Text
+		},
+		func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error) {
+			base, _, err := revGetCurrentAtom(tx, req.AtomID)
+			if err != nil || base.RevisionID != req.BaseRevisionID {
+				return nil, &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, 0, "", nil
 			}
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
-			return nil
-		}
+			if base.LifecycleStatus != model.AtomLifecycleActive || !base.Scope.IsLocal() {
+				return nil, &ReviewActionResult{Status: ReviewStatusConflict, Reason: "atom_not_correctable"}, 0, "", nil
+			}
+			ok, err := s.revCanAccessScope(ctx, tx, base.Scope)
+			if err != nil {
+				return nil, nil, 0, "", err
+			}
+			if !ok {
+				return nil, &ReviewActionResult{Status: ReviewStatusConflict, Reason: "atom_access_denied"}, 0, "", nil
+			}
 
-		if req.ExpectedFrontier > 0 && uint64(tx.Seq()-1) < req.ExpectedFrontier {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-			return nil
-		}
+			newVal := base.Value
+			newVal.Text = req.Content.Text
+			newVal.Subject = req.Content.Subject
+			newVal.Predicate = req.Content.Predicate
+			if req.Content.Object != nil {
+				v := *req.Content.Object
+				newVal.Object = &v
+			} else {
+				newVal.Object = nil
+			}
+			if err := newVal.Validate(); err != nil || newVal.Equal(base.Value) {
+				return nil, &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "invalid_atom_proposal"}, 0, "", nil
+			}
 
-		base, _, err := revGetCurrentAtom(tx, req.AtomID)
-		if err != nil || base.RevisionID != req.BaseRevisionID {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-			return nil
-		}
-		if base.LifecycleStatus != model.AtomLifecycleActive || !base.Scope.IsLocal() {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "atom_not_correctable"}
-			return nil
-		}
-		ok, err := s.revCanAccessScope(ctx, tx, base.Scope)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "atom_access_denied"}
-			return nil
-		}
-
-		newVal := base.Value
-		newVal.Text = req.Content.Text
-		newVal.Subject = req.Content.Subject
-		newVal.Predicate = req.Content.Predicate
-		if req.Content.Object != nil {
-			v := *req.Content.Object
-			newVal.Object = &v
-		} else {
-			newVal.Object = nil
-		}
-		if err := newVal.Validate(); err != nil || newVal.Equal(base.Value) {
-			res = &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "invalid_atom_proposal"}
-			return nil
-		}
-
-		nowUS := s.revNowUS()
-		auditID, err := revNewAuditID()
-		if err != nil {
-			return err
-		}
-		obsID, _, err := revDeriveAuditObservationID("governance_audit_correct_atom_v1", auditID, req.RequestID.String(), base.RevisionID.String())
-		if err != nil {
-			return err
-		}
-
-		epistemic := model.EpistemicUnverified
-		if base.Kind.IsNormative() {
-			epistemic = model.EpistemicNotApplicable
-		}
-		draft := model.AtomDraft{
-			Kind:                    base.Kind,
-			EpistemicStatus:         epistemic,
-			Value:                   newVal,
-			Scope:                   base.Scope,
-			ApplicabilityExpr:       base.ApplicabilityExpr,
-			FutureCueLifecycleExprs: base.FutureCueLifecycleExprs,
-			ValidityInterval:        base.ValidityInterval,
-			Provenance:              revNormalizeProvenance(append(slices.Clone(base.Provenance), model.ProvenanceUserAsserted)),
-			SourceObservationRefs:   revNormalizeObservations(append(slices.Clone(base.SourceObservationRefs), obsID)),
-			EvidenceRefs:            revNormalizeStrings(append(slices.Clone(base.EvidenceRefs), obsID.String())),
-			SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{base.RevisionID},
-			SupportsRevisionRefs:    base.SupportsRevisionRefs,
-			ContradictsRevisionRefs: base.ContradictsRevisionRefs,
-		}
-		targetID := model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: base.AtomID}
-		baseRev := base.RevisionID
-		sub, err := s.SubmitProposalTx(tx, SubmitProposalRequest{
-			TargetKind:             model.ProposalTargetAtom,
-			TargetID:               &targetID,
-			BaseRevisionID:         &baseRev,
-			Operation:              model.ProposalOpReplace,
-			Payload:                model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpReplace, Draft: &draft}},
-			EvidenceRefs:           draft.EvidenceRefs,
-			SourceCohortRefs:       []string{obsID.String()},
-			Eligibility:            model.EligibilityManualRequired,
-			CreatedBy:              model.ProposalCreatedByUser,
-			ProposalID:             &propID,
-			CheckDeletionAdmission: true,
-		})
-		if err != nil {
-			return err
-		}
-		if sub.Kind != SubmitOutcomeRevision || sub.Proposal == nil {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "proposal_suppressed_or_duplicate"}
-			return nil
-		}
-
-		// Contract (§4.2 row 15 / webui-api §2.2): CorrectAtom records strong use in memory_vitality!
-		if _, err := tx.RecordStrongUse("atom", base.AtomID.String(), nowUS, true, false); err != nil {
-			return err
-		}
-
-		payload := revAuthoringAuditPayload{
-			Kind:               "correct_atom",
-			ProposalID:         sub.Proposal.ProposalID.String(),
-			ProposalRevisionID: sub.Proposal.ProposalRevisionID.String(),
-			Scope:              base.Scope,
-			AtomID:             base.AtomID.String(),
-			BaseRevisionID:     base.RevisionID.String(),
-			Text:               req.Content.Text,
-		}
-		rawPayload, err := codec.MarshalCanonical(payload)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-			AuditID:      auditID,
-			RequestID:    req.RequestID.String(),
-			Actor:        "web_user",
-			Action:       "correct_atom",
-			TargetKind:   "atom",
-			TargetID:     sub.Proposal.ProposalID.String(),
-			OccurredAtUS: nowUS,
-			PayloadJSON:  string(rawPayload),
-		}); err != nil {
-			return err
-		}
-		res = &ReviewActionResult{
-			Status:             ReviewStatusApplied,
-			CurrentRevisionRef: sub.Proposal.ProposalRevisionID.String(),
-			AuditEventRef:      auditID,
-		}
-		return nil
-	})
-	return res, err
+			nowUS, auditID, obsID, err := s.revNewAuthoredObservation("governance_audit_correct_atom_v1", req.RequestID, base.RevisionID.String())
+			if err != nil {
+				return nil, nil, 0, "", err
+			}
+			epistemic := model.EpistemicUnverified
+			if base.Kind.IsNormative() {
+				epistemic = model.EpistemicNotApplicable
+			}
+			draft := model.AtomDraft{
+				Kind:                    base.Kind,
+				EpistemicStatus:         epistemic,
+				Value:                   newVal,
+				Scope:                   base.Scope,
+				ApplicabilityExpr:       base.ApplicabilityExpr,
+				FutureCueLifecycleExprs: base.FutureCueLifecycleExprs,
+				ValidityInterval:        base.ValidityInterval,
+				Provenance:              revNormalizeProvenance(append(slices.Clone(base.Provenance), model.ProvenanceUserAsserted)),
+				SourceObservationRefs:   revNormalizeObservations(append(slices.Clone(base.SourceObservationRefs), obsID)),
+				EvidenceRefs:            revNormalizeStrings(append(slices.Clone(base.EvidenceRefs), obsID.String())),
+				SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{base.RevisionID},
+				SupportsRevisionRefs:    base.SupportsRevisionRefs,
+				ContradictsRevisionRefs: base.ContradictsRevisionRefs,
+			}
+			targetID := model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: base.AtomID}
+			baseRev := base.RevisionID
+			return &revAuthoredProposalStep{
+				submitReq: SubmitProposalRequest{
+					TargetKind:             model.ProposalTargetAtom,
+					TargetID:               &targetID,
+					BaseRevisionID:         &baseRev,
+					Operation:              model.ProposalOpReplace,
+					Payload:                model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpReplace, Draft: &draft}},
+					EvidenceRefs:           draft.EvidenceRefs,
+					SourceCohortRefs:       []string{obsID.String()},
+					Eligibility:            model.EligibilityManualRequired,
+					CreatedBy:              model.ProposalCreatedByUser,
+					ProposalID:             &propID,
+					CheckDeletionAdmission: true,
+				},
+				audit: revAuthoringAuditPayload{
+					Scope:          base.Scope,
+					AtomID:         base.AtomID.String(),
+					BaseRevisionID: base.RevisionID.String(),
+					Text:           req.Content.Text,
+				},
+				// Contract (§4.2 row 15 / webui-api §2.2): CorrectAtom records strong use in memory_vitality!
+				afterSubmit: func(tx *store.Tx, atUS int64) error {
+					_, err := tx.RecordStrongUse("atom", base.AtomID.String(), atUS, true, false)
+					return err
+				},
+			}, nil, nowUS, auditID, nil
+		},
+	)
 }
 
 // CreateProcedureSeed creates a User-authored, repository-scoped Seeded Runbook /
@@ -511,8 +469,7 @@ func (s *ReviewService) CreateProcedureSeed(ctx context.Context, req CreateProce
 	if err := req.RepositoryID.Validate(); err != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid repository_id")
 	}
-	propID, err := revAuthoredProposalID(req.RequestID)
-	if err != nil {
+	if _, err := revAuthoredProposalID(req.RequestID); err != nil {
 		return nil, err
 	}
 
@@ -578,103 +535,41 @@ func (s *ReviewService) CreateProcedureSeed(ctx context.Context, req CreateProce
 	}
 
 	repoScope := model.RepositoryScope(req.RepositoryID)
-	var res *ReviewActionResult
-	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err == nil && ev != nil {
-			var saved revAuthoringAuditPayload
-			if ev.Action == "seed_procedure" &&
-				codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) == nil &&
-				saved.Scope == repoScope &&
-				saved.ProcKind == req.Kind &&
-				saved.Title == strings.TrimSpace(req.Title) {
-				res = &ReviewActionResult{
-					Status:             ReviewStatusNoDelta,
-					CurrentRevisionRef: saved.ProposalRevisionID,
-					AuditEventRef:      ev.AuditID,
-				}
-				return nil
+	trimmedTitle := strings.TrimSpace(req.Title)
+	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "seed_procedure", "procedure",
+		func(saved revAuthoringAuditPayload) bool {
+			return saved.Scope == repoScope && saved.ProcKind == req.Kind && saved.Title == trimmedTitle
+		},
+		func(tx *store.Tx, propID model.RevisionProposalID) (*revAuthoredProposalStep, *ReviewActionResult, int64, string, error) {
+			ok, _, err := s.revCheckCreationScopeTx(ctx, tx, repoScope)
+			if err != nil {
+				return nil, nil, 0, "", err
 			}
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}
-			return nil
-		}
-
-		if req.ExpectedFrontier > 0 && uint64(tx.Seq()-1) < req.ExpectedFrontier {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}
-			return nil
-		}
-		ok, _, err := s.revCheckCreationScopeTx(ctx, tx, repoScope)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "creation_scope_unavailable"}
-			return nil
-		}
-
-		nowUS := s.revNowUS()
-		auditID, err := revNewAuditID()
-		if err != nil {
-			return err
-		}
-		obsID, _, err := revDeriveAuditObservationID("governance_audit_seed_procedure_v1", auditID, req.RequestID.String(), propID.String())
-		if err != nil {
-			return err
-		}
-		draft, err := buildDraft(obsID.String())
-		if err != nil {
-			res = &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "invalid_procedure_seed"}
-			return nil
-		}
-
-		sub, err := s.SubmitProposalTx(tx, SubmitProposalRequest{
-			TargetKind:             model.ProposalTargetProcedure,
-			Operation:              model.ProposalOpCreate,
-			Payload:                model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
-			EvidenceRefs:           []string{obsID.String()},
-			SourceCohortRefs:       []string{obsID.String()},
-			Eligibility:            model.EligibilityManualRequired,
-			CreatedBy:              model.ProposalCreatedByUser,
-			ProposalID:             &propID,
-			CheckDeletionAdmission: true,
-		})
-		if err != nil {
-			return err
-		}
-		if sub.Kind != SubmitOutcomeRevision || sub.Proposal == nil {
-			res = &ReviewActionResult{Status: ReviewStatusConflict, Reason: "proposal_suppressed_or_duplicate"}
-			return nil
-		}
-
-		payload := revAuthoringAuditPayload{
-			Kind:               "seed_procedure",
-			ProposalID:         sub.Proposal.ProposalID.String(),
-			ProposalRevisionID: sub.Proposal.ProposalRevisionID.String(),
-			Scope:              repoScope,
-			ProcKind:           req.Kind,
-			Title:              strings.TrimSpace(req.Title),
-		}
-		rawPayload, err := codec.MarshalCanonical(payload)
-		if err != nil {
-			return err
-		}
-		if _, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-			AuditID:      auditID,
-			RequestID:    req.RequestID.String(),
-			Actor:        "web_user",
-			Action:       "seed_procedure",
-			TargetKind:   "procedure",
-			TargetID:     sub.Proposal.ProposalID.String(),
-			OccurredAtUS: nowUS,
-			PayloadJSON:  string(rawPayload),
-		}); err != nil {
-			return err
-		}
-		res = &ReviewActionResult{
-			Status:             ReviewStatusApplied,
-			CurrentRevisionRef: sub.Proposal.ProposalRevisionID.String(),
-			AuditEventRef:      auditID,
-		}
-		return nil
-	})
-	return res, err
+			if !ok {
+				return nil, &ReviewActionResult{Status: ReviewStatusConflict, Reason: "creation_scope_unavailable"}, 0, "", nil
+			}
+			nowUS, auditID, obsID, err := s.revNewAuthoredObservation("governance_audit_seed_procedure_v1", req.RequestID, propID.String())
+			if err != nil {
+				return nil, nil, 0, "", err
+			}
+			draft, err := buildDraft(obsID.String())
+			if err != nil {
+				return nil, &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "invalid_procedure_seed"}, 0, "", nil
+			}
+			return &revAuthoredProposalStep{
+				submitReq: SubmitProposalRequest{
+					TargetKind:             model.ProposalTargetProcedure,
+					Operation:              model.ProposalOpCreate,
+					Payload:                model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft}},
+					EvidenceRefs:           []string{obsID.String()},
+					SourceCohortRefs:       []string{obsID.String()},
+					Eligibility:            model.EligibilityManualRequired,
+					CreatedBy:              model.ProposalCreatedByUser,
+					ProposalID:             &propID,
+					CheckDeletionAdmission: true,
+				},
+				audit: revAuthoringAuditPayload{Scope: repoScope, ProcKind: req.Kind, Title: trimmedTitle},
+			}, nil, nowUS, auditID, nil
+		},
+	)
 }

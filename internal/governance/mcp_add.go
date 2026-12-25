@@ -18,6 +18,7 @@ import (
 	"evertrace/internal/model"
 	"evertrace/internal/security"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 // ProtectedOrganizePatchKeys is the closed set of 9 privileged keys forbidden
@@ -284,6 +285,24 @@ type MCPActionOutcome struct {
 	AuditRef       string
 }
 
+func revMCPErrorOutcome(status, scope, reason string) *MCPActionOutcome {
+	return &MCPActionOutcome{
+		Status:       status,
+		Scope:        scope,
+		Freshness:    "unknown",
+		Completeness: "unknown",
+		Warnings:     []string{reason},
+	}
+}
+
+func revOptIDStr[T ~string](id *T) *string {
+	if id == nil {
+		return nil
+	}
+	s := string(*id)
+	return &s
+}
+
 // IsWorkAnnotation reports whether input is a JSON object with `"kind": "work_annotation"`.
 func IsWorkAnnotation(input string) bool {
 	var probe map[string]any
@@ -312,13 +331,7 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 		scopeLabel = revDefaultMCPScopeLabel(req.TaskID, req.RepositoryID, req.WorktreeID)
 	}
 	unresolved := func() *MCPActionOutcome {
-		return &MCPActionOutcome{
-			Status:       "scope_unresolved",
-			Scope:        scopeLabel,
-			Freshness:    "unknown",
-			Completeness: "unknown",
-			Warnings:     []string{"scope_unresolved"},
-		}
+		return revMCPErrorOutcome("scope_unresolved", scopeLabel, "scope_unresolved")
 	}
 
 	// Validate task: refs.
@@ -514,19 +527,9 @@ func revCaptureMCPObservationTx(
 		sessionRef = "mcp-unanchored-" + recordKey
 	}
 
-	var repoPtr, wtPtr, taskPtr *string
-	if req.RepositoryID != nil {
-		s := req.RepositoryID.String()
-		repoPtr = &s
-	}
-	if req.WorktreeID != nil {
-		s := req.WorktreeID.String()
-		wtPtr = &s
-	}
-	if resolvedTask != nil {
-		s := resolvedTask.String()
-		taskPtr = &s
-	}
+	repoPtr := revOptIDStr(req.RepositoryID)
+	wtPtr := revOptIDStr(req.WorktreeID)
+	taskPtr := revOptIDStr(resolvedTask)
 
 	var secretDigest *[32]byte
 	if len(protected.SecretDigest) == 32 {
@@ -730,22 +733,10 @@ func (d *revWorkAnnotationDecl) protectFields(key *security.DeviceKey) {
 
 func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddRequest) (*MCPActionOutcome, error) {
 	invalidWA := func(reason string) *MCPActionOutcome {
-		return &MCPActionOutcome{
-			Status:       "invalid_input",
-			Scope:        "explicit_work_evidence",
-			Freshness:    "unknown",
-			Completeness: "unknown",
-			Warnings:     []string{reason},
-		}
+		return revMCPErrorOutcome("invalid_input", "explicit_work_evidence", reason)
 	}
 	if !req.ExactClaim || req.SessionID == "" {
-		return &MCPActionOutcome{
-			Status:       "scope_unresolved",
-			Scope:        "explicit_work_evidence",
-			Freshness:    "unknown",
-			Completeness: "unknown",
-			Warnings:     []string{"scope_unresolved"},
-		}, nil
+		return revMCPErrorOutcome("scope_unresolved", "explicit_work_evidence", "scope_unresolved"), nil
 	}
 
 	var decl revWorkAnnotationDecl
@@ -958,22 +949,13 @@ func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddR
 				"phase_contract":               wsDecl.PhaseContract,
 				"annotation_ref":               obsID.String(),
 			})
-			var repoPtr, wtPtr *string
-			if req.RepositoryID != nil {
-				s := req.RepositoryID.String()
-				repoPtr = &s
-			}
-			if req.WorktreeID != nil {
-				s := req.WorktreeID.String()
-				wtPtr = &s
-			}
 			wsRow := store.Workstream{
 				RevisionID:   wsRev.String(),
 				WorkstreamID: wsDecl.WorkstreamID.String(),
 				IsCurrent:    true,
 				TaskID:       savedTask.TaskID,
-				RepositoryID: repoPtr,
-				WorktreeID:   wtPtr,
+				RepositoryID: revOptIDStr(req.RepositoryID),
+				WorktreeID:   revOptIDStr(req.WorktreeID),
 				Status:       "active",
 				PayloadJSON:  string(wsPayloadBytes),
 			}
@@ -1028,41 +1010,26 @@ func revMissingStreamFields(ws *revWorkstreamDecl) []string {
 }
 
 func revGetCurrentWorkstream(r store.Reader, wsID model.WorkstreamID) (*store.Workstream, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	ws, err := govQueryRow(r.Conn(), `
 		SELECT revision_id, workstream_id, is_current, task_id, repository_id, worktree_id, status, updated_seq, payload_json
 		FROM workstreams WHERE workstream_id = ? AND is_current = 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (store.Workstream, error) {
+		return store.Workstream{
+			RevisionID:   stmt.ColumnText(0),
+			WorkstreamID: stmt.ColumnText(1),
+			IsCurrent:    stmt.ColumnInt64(2) != 0,
+			TaskID:       stmt.ColumnText(3),
+			RepositoryID: govNullText(stmt, 4),
+			WorktreeID:   govNullText(stmt, 5),
+			Status:       stmt.ColumnText(6),
+			UpdatedSeq:   stmt.ColumnInt64(7),
+			PayloadJSON:  stmt.ColumnText(8),
+		}, nil
+	}, wsID.String())
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, wsID.String())
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	var repoID, wtID *string
-	if stmt.ColumnType(4) != 5 {
-		v := stmt.ColumnText(4)
-		repoID = &v
-	}
-	if stmt.ColumnType(5) != 5 {
-		v := stmt.ColumnText(5)
-		wtID = &v
-	}
-	return &store.Workstream{
-		RevisionID:   stmt.ColumnText(0),
-		WorkstreamID: stmt.ColumnText(1),
-		IsCurrent:    stmt.ColumnInt64(2) != 0,
-		TaskID:       stmt.ColumnText(3),
-		RepositoryID: repoID,
-		WorktreeID:   wtID,
-		Status:       stmt.ColumnText(6),
-		UpdatedSeq:   stmt.ColumnInt64(7),
-		PayloadJSON:  stmt.ColumnText(8),
-	}, nil
+	return &ws, nil
 }
 
 func revWorkstreamMatches(ws *store.Workstream, decl *revWorkstreamDecl) bool {
@@ -1087,35 +1054,37 @@ func revWorkstreamMatches(ws *store.Workstream, decl *revWorkstreamDecl) bool {
 }
 
 func revValidateWorkRootRefsTx(r store.Reader, sessionID string, refs []string) ([]string, bool, error) {
+	type refRow struct {
+		obsID, sess string
+		srcKind     model.EvidenceSourceKind
+		obsRole     model.ObservationRole
+	}
 	roots := make([]string, 0, len(refs))
 	for _, ref := range refs {
-		stmt, _, err := r.Conn().Prepare(`
+		row, err := govQueryRow(r.Conn(), `
 			SELECT source_observation_id, source_session_ref, source_kind, observation_role
 			FROM source_records
 			WHERE (source_observation_id = ? OR source_receipt_id = ?)
 			  AND (suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = suppression_ref_hash))
 			LIMIT 1
-		`)
+		`, func(stmt *sqlite3.Stmt) (refRow, error) {
+			return refRow{
+				obsID:   stmt.ColumnText(0),
+				sess:    stmt.ColumnText(1),
+				srcKind: model.EvidenceSourceKind(stmt.ColumnText(2)),
+				obsRole: model.ObservationRole(stmt.ColumnText(3)),
+			}, nil
+		}, ref, ref)
+		if err == store.ErrNotFound {
+			return nil, false, nil
+		}
 		if err != nil {
 			return nil, false, err
 		}
-		stmt.BindText(1, ref)
-		stmt.BindText(2, ref)
-		if !stmt.Step() {
-			stepErr := stmt.Err()
-			stmt.Close()
-			return nil, false, stepErr
-		}
-		obsID := stmt.ColumnText(0)
-		sess := stmt.ColumnText(1)
-		srcKind := model.EvidenceSourceKind(stmt.ColumnText(2))
-		obsRole := model.ObservationRole(stmt.ColumnText(3))
-		stmt.Close()
-
-		if sess != sessionID || !srcKind.IsHostHook() || obsRole != model.ObservationRoleMessage {
+		if row.sess != sessionID || !row.srcKind.IsHostHook() || row.obsRole != model.ObservationRoleMessage {
 			return nil, false, nil
 		}
-		roots = append(roots, obsID)
+		roots = append(roots, row.obsID)
 	}
 	return revNormalizeStrings(roots), true, nil
 }
@@ -1191,13 +1160,7 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 		scopeLabel = revDefaultMCPScopeLabel(req.TaskID, req.RepositoryID, req.WorktreeID)
 	}
 	invalidOrg := func(reason string) *MCPActionOutcome {
-		return &MCPActionOutcome{
-			Status:       "invalid_input",
-			Scope:        scopeLabel,
-			Freshness:    "unknown",
-			Completeness: "unknown",
-			Warnings:     []string{reason},
-		}
+		return revMCPErrorOutcome("invalid_input", scopeLabel, reason)
 	}
 
 	type rawOrganizeInput struct {
@@ -1239,13 +1202,7 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 
 	// Hard security invariant: reject all 9 protected governance keys anywhere in patch!
 	if ContainsProtectedPatchKey(parsed.Patch) {
-		return &MCPActionOutcome{
-			Status:       "conflict",
-			Scope:        scopeLabel,
-			Freshness:    "unknown",
-			Completeness: "unknown",
-			Warnings:     []string{"protected_patch_field"},
-		}, nil
+		return revMCPErrorOutcome("conflict", scopeLabel, "protected_patch_field"), nil
 	}
 
 	var op model.ProposalOperation
@@ -1320,13 +1277,7 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 		if subErr != nil {
 			var domErr *model.DomainError
 			if errors.As(subErr, &domErr) && domErr.Code == model.ErrorConflict {
-				out = &MCPActionOutcome{
-					Status:       "conflict",
-					Scope:        scopeLabel,
-					Freshness:    "unknown",
-					Completeness: "unknown",
-					Warnings:     []string{"proposal_conflict"},
-				}
+				out = revMCPErrorOutcome("conflict", scopeLabel, "proposal_conflict")
 				return nil
 			}
 			out = invalidOrg("invalid_proposal")
@@ -1589,14 +1540,33 @@ func revParseOrganizeTarget(target string, op model.ProposalOperation, patch any
 	return "", nil, false
 }
 
-func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOperation, patch any, reason string) (model.ProposalPayload, bool) {
-	if reason == "" || len(reason) > 4096 {
-		return model.ProposalPayload{}, false
+func revDecodeOrganizePatch[T interface{ Validate() error }](op model.ProposalOperation, patch any) (T, bool) {
+	var out T
+	m, ok := patch.(map[string]any)
+	if !ok {
+		return out, false
 	}
-	for _, r := range reason {
-		if unicode.IsControl(r) {
-			return model.ProposalPayload{}, false
-		}
+	cp := make(map[string]any, len(m)+1)
+	for k, v := range m {
+		cp[k] = v
+	}
+	cp["operation"] = string(op)
+	raw, err := codec.MarshalCanonical(cp)
+	if err != nil {
+		return out, false
+	}
+	if err := codec.UnmarshalStrict(raw, &out); err != nil {
+		return out, false
+	}
+	if err := out.Validate(); err != nil {
+		return out, false
+	}
+	return out, true
+}
+
+func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOperation, patch any, reason string) (model.ProposalPayload, bool) {
+	if reason == "" || len(reason) > 4096 || govHasControlRune(reason) {
+		return model.ProposalPayload{}, false
 	}
 
 	switch kind {
@@ -1620,10 +1590,7 @@ func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOpe
 			return model.ProposalPayload{}, false
 		}
 		var core model.CoreMembershipProposalPayload
-		if err := codec.UnmarshalStrict(raw, &core); err != nil {
-			return model.ProposalPayload{}, false
-		}
-		if core.Operation() != op {
+		if err := codec.UnmarshalStrict(raw, &core); err != nil || core.Operation() != op {
 			return model.ProposalPayload{}, false
 		}
 		if core.Action == model.CoreActionDeclareConflict || core.Action == model.CoreActionResolveConflict {
@@ -1647,24 +1614,8 @@ func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOpe
 			}
 			return model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &pl}, true
 		}
-		m, ok := patch.(map[string]any)
+		pl, ok := revDecodeOrganizePatch[model.AtomProposalPayload](op, patch)
 		if !ok {
-			return model.ProposalPayload{}, false
-		}
-		cp := make(map[string]any, len(m)+1)
-		for k, v := range m {
-			cp[k] = v
-		}
-		cp["operation"] = string(op)
-		raw, err := codec.MarshalCanonical(cp)
-		if err != nil {
-			return model.ProposalPayload{}, false
-		}
-		var pl model.AtomProposalPayload
-		if err := codec.UnmarshalStrict(raw, &pl); err != nil {
-			return model.ProposalPayload{}, false
-		}
-		if err := pl.Validate(); err != nil {
 			return model.ProposalPayload{}, false
 		}
 		return model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &pl}, true
@@ -1677,24 +1628,8 @@ func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOpe
 			}
 			return model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &pl}, true
 		}
-		m, ok := patch.(map[string]any)
+		pl, ok := revDecodeOrganizePatch[model.ProcedureProposalPayload](op, patch)
 		if !ok {
-			return model.ProposalPayload{}, false
-		}
-		cp := make(map[string]any, len(m)+1)
-		for k, v := range m {
-			cp[k] = v
-		}
-		cp["operation"] = string(op)
-		raw, err := codec.MarshalCanonical(cp)
-		if err != nil {
-			return model.ProposalPayload{}, false
-		}
-		var pl model.ProcedureProposalPayload
-		if err := codec.UnmarshalStrict(raw, &pl); err != nil {
-			return model.ProposalPayload{}, false
-		}
-		if err := pl.Validate(); err != nil {
 			return model.ProposalPayload{}, false
 		}
 		return model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &pl}, true
