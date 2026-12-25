@@ -181,7 +181,10 @@ func (s *Store) QuiesceForBackup(ctx context.Context, opts BackupOptions) (res *
 		if !s.closed.Load() && s.writer == nil {
 			if err := s.openWriterConnLocked(); err != nil {
 				pErr := s.poisonWriterLocked(fmt.Errorf("reopen writer after backup: %v", err))
-				if retErr == nil {
+				res = nil
+				if retErr != nil {
+					retErr = fmt.Errorf("%w (during backup error: %v)", pErr, retErr)
+				} else {
 					retErr = pErr
 				}
 			}

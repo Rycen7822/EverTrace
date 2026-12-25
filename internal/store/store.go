@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
@@ -289,14 +290,20 @@ func (s *Store) openWriterConnLocked() error {
 	if err := ensurePrivateDBFileAt(storeFD, dbFileName, euid); err != nil {
 		return err
 	}
-	// Reject pre-existing symlink or unsafe-permission sidecars before SQLite opens them.
+	// Validate pre-existing sidecars before SQLite opens them, tightening safe
+	// same-UID non-writable modes (e.g. 0644 from an external RO reader) to 0600.
 	for _, suffix := range []string{"-wal", "-shm"} {
 		if err := validateOptionalSidecarAt(storeFD, dbFileName+suffix, euid); err != nil {
 			return err
 		}
 	}
 
-	conn, err := sqlite3.OpenFlags(s.dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
+	writerURI := (&url.URL{
+		Scheme:   "file",
+		Path:     s.dbPath,
+		RawQuery: fmt.Sprintf("_pragma=busy_timeout(%d)", WriterBusyTimeoutMs),
+	}).String()
+	conn, err := sqlite3.OpenFlags(writerURI, sqlite3.OPEN_READWRITE|sqlite3.OPEN_URI|sqlite3.OPEN_NOFOLLOW)
 	if err != nil {
 		return fmt.Errorf("%w: open writer sqlite: %v", ErrUnsafePath, err)
 	}
@@ -364,12 +371,18 @@ func ensurePrivateDBFileAt(storeFD int, name string, euid uint32) error {
 }
 
 func validateOptionalSidecarAt(storeFD int, name string, euid uint32) error {
-	var st unix.Stat_t
-	if err := unix.Fstatat(storeFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	fd, err := unix.Openat(storeFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
-		return fmt.Errorf("%w: stat sidecar %s: %v", ErrUnsafePath, name, err)
+		return fmt.Errorf("%w: open sidecar %s: %v", ErrUnsafePath, name, err)
+	}
+	defer unix.Close(fd)
+
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("%w: fstat sidecar %s: %v", ErrUnsafePath, name, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return fmt.Errorf("%w: sidecar %s is not a regular file", ErrUnsafePath, name)
@@ -377,8 +390,13 @@ func validateOptionalSidecarAt(storeFD int, name string, euid uint32) error {
 	if st.Uid != euid {
 		return fmt.Errorf("%w: sidecar %s wrong owner %d", ErrUnsafePath, name, st.Uid)
 	}
+	if st.Mode&0o022 != 0 {
+		return fmt.Errorf("%w: sidecar %s mode %#o allows group/other write", ErrUnsafePath, name, st.Mode&0o777)
+	}
 	if st.Mode&0o077 != 0 {
-		return fmt.Errorf("%w: sidecar %s mode %#o allows group/other access", ErrUnsafePath, name, st.Mode&0o777)
+		if err := unix.Fchmod(fd, 0o600); err != nil {
+			return fmt.Errorf("store: chmod sidecar %s: %w", name, err)
+		}
 	}
 	return nil
 }
@@ -387,7 +405,7 @@ func tightenSidecars0600At(storeFD int, euid uint32) (bothPresent bool, err erro
 	presentCount := 0
 	for _, suffix := range []string{"-wal", "-shm"} {
 		name := dbFileName + suffix
-		fd, openErr := unix.Openat(storeFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		fd, openErr := unix.Openat(storeFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 		if openErr != nil {
 			if errors.Is(openErr, unix.ENOENT) {
 				continue
@@ -888,7 +906,12 @@ func (s *Store) releasePooledReader(pc pooledReader) {
 }
 
 func (s *Store) openReaderConn() (*sqlite3.Conn, error) {
-	conn, err := sqlite3.OpenFlags(s.dbPath, sqlite3.OPEN_READONLY|sqlite3.OPEN_NOFOLLOW)
+	readerURI := (&url.URL{
+		Scheme:   "file",
+		Path:     s.dbPath,
+		RawQuery: fmt.Sprintf("_pragma=busy_timeout(%d)", ReaderBusyTimeoutMs),
+	}).String()
+	conn, err := sqlite3.OpenFlags(readerURI, sqlite3.OPEN_READONLY|sqlite3.OPEN_URI|sqlite3.OPEN_NOFOLLOW)
 	if err != nil {
 		return nil, fmt.Errorf("%w: open reader sqlite: %v", ErrUnsafePath, err)
 	}
