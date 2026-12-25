@@ -491,6 +491,7 @@ type expObject struct {
 	RepositoryID *string
 	WorktreeID   *string
 	TaskID       *string
+	WorkstreamID *string
 	Lifecycle    *string
 	Publication  *string
 	Support      *string
@@ -499,18 +500,110 @@ type expObject struct {
 	SourceRec    *store.SourceRecord
 }
 
+type expDepRef struct {
+	ref    string
+	strict bool
+}
+
+type expTombstones struct {
+	deletedTargets map[string]struct{} // "<kind>:<id>"
+	deletedIDs     map[string]struct{} // "<target_id>"
+	deletedRevs    map[string]struct{} // exact_revision_ids from object_deletions
+	purgedRepos    map[string]struct{} // repository_id from scope_purges
+	suppressedRefs map[string]struct{} // suppression ref hashes
+}
+
+func (t *expTombstones) isRefBlocked(ref string) bool {
+	if _, ok := t.purgedRepos[ref]; ok {
+		return true
+	}
+	if _, ok := t.deletedIDs[ref]; ok {
+		return true
+	}
+	if _, ok := t.deletedRevs[ref]; ok {
+		return true
+	}
+	return false
+}
+
+func expLoadTombstones(rx *store.ReadTx) (*expTombstones, error) {
+	dels, err := rx.ListObjectDeletions()
+	if err != nil {
+		return nil, expFailure{kind: expFailCorrupt, msg: err.Error()}
+	}
+	purges, err := rx.ListScopePurges()
+	if err != nil {
+		return nil, expFailure{kind: expFailCorrupt, msg: err.Error()}
+	}
+	supps, err := rx.ListSuppressionHashes()
+	if err != nil {
+		return nil, expFailure{kind: expFailCorrupt, msg: err.Error()}
+	}
+	out := &expTombstones{
+		deletedTargets: make(map[string]struct{}, len(dels)),
+		deletedIDs:     make(map[string]struct{}, len(dels)),
+		deletedRevs:    make(map[string]struct{}, len(dels)),
+		purgedRepos:    make(map[string]struct{}, len(purges)),
+		suppressedRefs: make(map[string]struct{}, len(supps)),
+	}
+	for _, d := range dels {
+		out.deletedTargets[d.TargetKind+":"+d.TargetID] = struct{}{}
+		if d.TargetID != "" {
+			out.deletedIDs[d.TargetID] = struct{}{}
+		}
+		if d.ExactRevisionIDsJSON != "" {
+			var revs []string
+			if err := json.Unmarshal([]byte(d.ExactRevisionIDsJSON), &revs); err != nil {
+				return nil, expFailure{kind: expFailCorrupt, msg: "corrupt object_deletions exact_revision_ids_json"}
+			}
+			for _, r := range revs {
+				if r != "" {
+					out.deletedRevs[r] = struct{}{}
+				}
+			}
+		}
+		if d.PayloadJSON != "" {
+			var lp struct {
+				DefaultRetrievalSuppressionRefHashes []string `json:"default_retrieval_suppression_ref_hashes"`
+			}
+			if json.Unmarshal([]byte(d.PayloadJSON), &lp) == nil {
+				for _, h := range lp.DefaultRetrievalSuppressionRefHashes {
+					if h != "" {
+						out.suppressedRefs[h] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	for _, p := range purges {
+		if p.RepositoryID != "" {
+			out.purgedRepos[p.RepositoryID] = struct{}{}
+		}
+	}
+	for _, sh := range supps {
+		if sh.RefHash != "" {
+			out.suppressedRefs[sh.RefHash] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
 type expSnapshot struct {
-	frontier        uint64
-	objects         []expObject
-	dependencies    map[string][]expObject
-	deletedTargets  map[string]struct{} // "<kind>:<id>"
-	purgedRepos     map[string]struct{}
-	suppressedRefs  map[string]struct{}
+	frontier       uint64
+	objects        []expObject
+	dependencies   map[string][]expObject
+	extraRepos     map[string]struct{}
+	deletedTargets map[string]struct{} // "<kind>:<id>"
+	deletedIDs     map[string]struct{} // "<target_id>"
+	deletedRevs    map[string]struct{} // forgotten exact_revision_ids
+	purgedRepos    map[string]struct{}
+	suppressedRefs map[string]struct{}
 }
 
 func (s *OpsService) expResolveSelection(ctx context.Context, selections []ipc.HumanExportSelection) (*expSnapshot, error) {
 	snap := &expSnapshot{
 		dependencies: make(map[string][]expObject),
+		extraRepos:   make(map[string]struct{}),
 	}
 
 	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -520,19 +613,23 @@ func (s *OpsService) expResolveSelection(ctx context.Context, selections []ipc.H
 		}
 		snap.frontier = opsUint64(meta.SeqCounter)
 
-		ts, err := govLoadTombstoneSets(rx)
+		ts, err := expLoadTombstones(rx)
 		if err != nil {
-			return expFailure{kind: expFailCorrupt, msg: err.Error()}
+			return err
 		}
 		snap.deletedTargets = ts.deletedTargets
+		snap.deletedIDs = ts.deletedIDs
+		snap.deletedRevs = ts.deletedRevs
 		snap.purgedRepos = ts.purgedRepos
-		snap.suppressedRefs = ts.suppressedSet
+		snap.suppressedRefs = ts.suppressedRefs
+		hasPurged := len(ts.purgedRepos) > 0
 
 		byKey := make(map[string]expObject, len(selections))
 		orderKeys := make([]string, 0, len(selections))
 		charged := make(map[string]struct{})
+		expandedObjs := make(map[string]struct{})
 		remainingMeta := uint64(expMaxMetadataBytes)
-		pendingRefs := make([]string, 0)
+		pendingRefs := make([]expDepRef, 0)
 
 		for _, sel := range selections {
 			if err := ctx.Err(); err != nil {
@@ -543,6 +640,9 @@ func (s *OpsService) expResolveSelection(ctx context.Context, selections []ipc.H
 			}
 			if sel.ExpectedRevisionRef != nil && !opsValidWireRef(*sel.ExpectedRevisionRef) {
 				return expFailure{kind: expFailDenied, msg: "invalid expected_revision_ref"}
+			}
+			if ts.isRefBlocked(sel.ObjectRef) {
+				return expFailure{kind: expFailDenied, msg: "selected object deleted or purged"}
 			}
 
 			obj, err := expLookupCurrentObject(rx.Conn(), sel.ObjectRef)
@@ -559,7 +659,8 @@ func (s *OpsService) expResolveSelection(ctx context.Context, selections []ipc.H
 				byKey[obj.StableKey] = obj
 				orderKeys = append(orderKeys, obj.StableKey)
 			}
-			deps, err := expDirectDependencies(rx, obj)
+			expandedObjs[obj.StableKey+"@"+obj.RevisionID] = struct{}{}
+			deps, err := expDirectDependencies(rx, obj, snap.extraRepos, hasPurged)
 			if err != nil {
 				return err
 			}
@@ -567,43 +668,58 @@ func (s *OpsService) expResolveSelection(ctx context.Context, selections []ipc.H
 		}
 
 		// Collect transitive dependencies within bounded budget.
-		visitedRef := make(map[string]struct{})
+		// visited[ref] == true means ref was resolved to an object or validated strictly.
+		visited := make(map[string]bool)
 		for len(pendingRefs) > 0 {
 			if err := ctx.Err(); err != nil {
 				return expFailure{kind: expFailLimit, msg: "export deadline expired"}
 			}
-			ref := pendingRefs[0]
+			item := pendingRefs[0]
 			pendingRefs = pendingRefs[1:]
+			ref := item.ref
 			if ref == "" {
 				continue
 			}
-			if _, done := visitedRef[ref]; done {
-				continue
+			if ts.isRefBlocked(ref) {
+				return expFailure{kind: expFailDenied, msg: "dependency object deleted or purged"}
 			}
-			if len(visitedRef) >= expMaxDependencies {
-				return expFailure{kind: expFailLimit, msg: "dependency count limit exceeded"}
-			}
-			visitedRef[ref] = struct{}{}
-
-			depObj, err := expLookupAnyObject(rx.Conn(), ref)
-			if err != nil {
-				var fail expFailure
-				if errors.As(err, &fail) && fail.kind == expFailConflict {
-					// Referenced external/unmaterialized ref (e.g. non-row ref string); record empty list.
-					snap.dependencies[ref] = nil
+			if doneStrict, seen := visited[ref]; seen {
+				if doneStrict || !item.strict {
 					continue
 				}
+				return expFailure{kind: expFailDenied, msg: "referenced dependency unavailable or purged"}
+			}
+			if len(visited) >= expMaxDependencies {
+				return expFailure{kind: expFailLimit, msg: "dependency count limit exceeded"}
+			}
+			visited[ref] = item.strict
+
+			depObj, found, err := expLookupAnyObjectOptional(rx.Conn(), ref)
+			if err != nil {
 				return err
 			}
+			if !found {
+				if item.strict {
+					return expFailure{kind: expFailDenied, msg: "referenced dependency unavailable or purged"}
+				}
+				snap.dependencies[ref] = nil
+				continue
+			}
+			visited[ref] = true
 			if err := expChargeMeta(depObj, charged, &remainingMeta); err != nil {
 				return err
 			}
 			snap.dependencies[ref] = []expObject{depObj}
-			nextDeps, err := expDirectDependencies(rx, depObj)
-			if err != nil {
-				return err
+
+			expKey := depObj.StableKey + "@" + depObj.RevisionID
+			if _, already := expandedObjs[expKey]; !already {
+				expandedObjs[expKey] = struct{}{}
+				nextDeps, err := expDirectDependencies(rx, depObj, snap.extraRepos, hasPurged)
+				if err != nil {
+					return err
+				}
+				pendingRefs = append(pendingRefs, nextDeps...)
 			}
-			pendingRefs = append(pendingRefs, nextDeps...)
 		}
 
 		sort.Strings(orderKeys)
@@ -636,23 +752,38 @@ func expChargeMeta(obj expObject, charged map[string]struct{}, remaining *uint64
 
 func (s *OpsService) expCheckAccess(ctx context.Context, snap *expSnapshot) error {
 	repoSet := make(map[model.RepositoryID]struct{})
+	addRepoStr := func(raw string) error {
+		if raw == "" {
+			return nil
+		}
+		if _, purged := snap.purgedRepos[raw]; purged {
+			return expFailure{kind: expFailDenied, msg: "repository purged"}
+		}
+		rid, err := model.ParseRepositoryID(raw)
+		if err != nil {
+			return expFailure{kind: expFailCorrupt, msg: "corrupt repository_id"}
+		}
+		repoSet[rid] = struct{}{}
+		return nil
+	}
 	checkOne := func(obj expObject) error {
-		// Check object deletion tombstones.
+		// Check object deletion tombstones (by target_kind:id, target_id, and exact_revision_id).
 		if obj.Kind == "atom" || obj.Kind == "procedure" || obj.Kind == "core_membership" {
 			if _, deleted := snap.deletedTargets[obj.Kind+":"+obj.ObjectID]; deleted {
 				return expFailure{kind: expFailDenied, msg: "object deleted"}
 			}
 		}
+		if _, deleted := snap.deletedIDs[obj.ObjectID]; deleted {
+			return expFailure{kind: expFailDenied, msg: "object deleted"}
+		}
+		if _, deleted := snap.deletedRevs[obj.RevisionID]; deleted {
+			return expFailure{kind: expFailDenied, msg: "object revision deleted"}
+		}
 		// Check repository purge tombstones and collect controlling repos.
-		if obj.RepositoryID != nil && *obj.RepositoryID != "" {
-			if _, purged := snap.purgedRepos[*obj.RepositoryID]; purged {
-				return expFailure{kind: expFailDenied, msg: "repository purged"}
+		if obj.RepositoryID != nil {
+			if err := addRepoStr(*obj.RepositoryID); err != nil {
+				return err
 			}
-			rid, err := model.ParseRepositoryID(*obj.RepositoryID)
-			if err != nil {
-				return expFailure{kind: expFailCorrupt, msg: "corrupt repository_id"}
-			}
-			repoSet[rid] = struct{}{}
 		}
 		// Check suppressed source observations.
 		if obj.SourceRec != nil && obj.SourceRec.SuppressionRefHash != nil {
@@ -675,6 +806,11 @@ func (s *OpsService) expCheckAccess(ctx context.Context, snap *expSnapshot) erro
 			}
 		}
 	}
+	for repoStr := range snap.extraRepos {
+		if err := addRepoStr(repoStr); err != nil {
+			return err
+		}
+	}
 
 	if len(repoSet) == 0 {
 		return nil
@@ -683,6 +819,7 @@ func (s *OpsService) expCheckAccess(ctx context.Context, snap *expSnapshot) erro
 	for rid := range repoSet {
 		repoIDs = append(repoIDs, rid)
 	}
+	sort.Slice(repoIDs, func(i, j int) bool { return repoIDs[i] < repoIDs[j] })
 	blocked, err := s.assessBlockedRepositories(ctx, repoIDs)
 	if err != nil {
 		return expFailure{kind: expFailCorrupt, msg: err.Error()}
@@ -693,57 +830,940 @@ func (s *OpsService) expCheckAccess(ctx context.Context, snap *expSnapshot) erro
 	return nil
 }
 
-func expDirectDependencies(rx *store.ReadTx, obj expObject) ([]string, error) {
-	seen := make(map[string]struct{})
-	var out []string
-	add := func(ref string) {
+type expScopeJSON struct {
+	Kind                 string `json:"kind"`
+	TaskID               string `json:"task_id"`
+	RepositoryInstanceID string `json:"repository_instance_id"`
+	RepositoryID         string `json:"repository_id"`
+	WorktreeInstanceID   string `json:"worktree_instance_id"`
+	WorktreeID           string `json:"worktree_id"`
+}
+
+type expCoreScopeJSON struct {
+	Kind                 string `json:"kind"`
+	ID                   string `json:"id"`
+	RepositoryInstanceID string `json:"repository_instance_id"`
+	RepositoryID         string `json:"repository_id"`
+}
+
+type expAtomDraftJSON struct {
+	Scope expScopeJSON `json:"scope"`
+	Value struct {
+		CriticalRevisionRefs []string `json:"critical_revision_refs"`
+	} `json:"value"`
+	SourceObservationRefs   []string `json:"source_observation_refs"`
+	EvidenceRefs            []string `json:"evidence_refs"`
+	SupersedesRevisionRefs  []string `json:"supersedes_revision_refs"`
+	SupportsRevisionRefs    []string `json:"supports_revision_refs"`
+	ContradictsRevisionRefs []string `json:"contradicts_revision_refs"`
+}
+
+type expAtomPayloadJSON struct {
+	expAtomDraftJSON
+	UserAuthorizationProvenance *struct {
+		UserSourceObservationRef string `json:"user_source_observation_ref"`
+	} `json:"user_authorization_provenance"`
+	PolicyAuthorityProvenance *struct {
+		HostResolvedScope expScopeJSON `json:"host_resolved_scope"`
+	} `json:"policy_authority_provenance"`
+}
+
+type expProcedureDraftJSON struct {
+	Scope               expScopeJSON `json:"scope"`
+	EvidenceRefs        []string     `json:"evidence_refs"`
+	SupportRevisionRefs []string     `json:"support_revision_refs"`
+}
+
+type expProcedurePayloadJSON struct {
+	ParentRevisionID    *string               `json:"parent_revision_id"`
+	Draft               expProcedureDraftJSON `json:"draft"`
+	EvidenceRefs        []string              `json:"evidence_refs"`
+	SupportRevisionRefs []string              `json:"support_revision_refs"`
+}
+
+type expAtomProposalJSON struct {
+	Operation          string             `json:"operation"`
+	Draft              *expAtomDraftJSON  `json:"draft"`
+	MergedRevisionRefs []string           `json:"merged_revision_refs"`
+	Drafts             []expAtomDraftJSON `json:"drafts"`
+}
+
+type expProcedureProposalJSON struct {
+	Operation          string                 `json:"operation"`
+	Draft              *expProcedureDraftJSON `json:"draft"`
+	MergedRevisionRefs []string               `json:"merged_revision_refs"`
+}
+
+type expCoreMembershipPropJSON struct {
+	Action                    string           `json:"action"`
+	AtomRevisionID            string           `json:"atom_revision_id"`
+	CurrentAtomRevisionID     string           `json:"current_atom_revision_id"`
+	ReplacementAtomRevisionID string           `json:"replacement_atom_revision_id"`
+	LeftAtomRevisionID        string           `json:"left_atom_revision_id"`
+	RightAtomRevisionID       string           `json:"right_atom_revision_id"`
+	ScopeIdentity             expCoreScopeJSON `json:"scope_identity"`
+}
+
+type expProposalPayloadJSON struct {
+	TargetID         json.RawMessage `json:"target_id"`
+	BaseRevisionID   *string         `json:"base_revision_id"`
+	EvidenceRefs     []string        `json:"evidence_refs"`
+	SourceCohortRefs []string        `json:"source_cohort_refs"`
+	Payload          struct {
+		Kind           string                     `json:"kind"`
+		Value          json.RawMessage            `json:"value"`
+		Atom           *expAtomProposalJSON       `json:"atom"`
+		Procedure      *expProcedureProposalJSON  `json:"procedure"`
+		CoreMembership *expCoreMembershipPropJSON `json:"core_membership"`
+	} `json:"payload"`
+	Acceptance *struct {
+		AcceptedTarget struct {
+			AtomID               string `json:"atom_id"`
+			AtomRevisionID       string `json:"atom_revision_id"`
+			CoreMembershipID     string `json:"core_membership_id"`
+			MembershipRevisionID string `json:"membership_revision_id"`
+			ProcedureID          string `json:"procedure_id"`
+			ProcedureRevisionID  string `json:"procedure_revision_id"`
+		} `json:"accepted_target"`
+		AuthorityBasis struct {
+			UserSourceObservationRef string   `json:"user_source_observation_ref"`
+			AtomAcceptanceRevisionID string   `json:"atom_acceptance_revision_id"`
+			SupportValidationRevID   string   `json:"support_validation_revision_id"`
+			CorroboratingRefs        []string `json:"corroborating_refs"`
+		} `json:"authority_basis"`
+	} `json:"acceptance"`
+}
+
+type expCoreMembershipPayloadJSON struct {
+	AtomRevisionID                 string           `json:"atom_revision_id"`
+	SupportContractRef             string           `json:"support_contract_ref"`
+	AuthorizationRevisionRefs      []string         `json:"authorization_revision_refs"`
+	SupersedesMembershipRevisionID *string          `json:"supersedes_membership_revision_id"`
+	CreatedByAcceptanceRef         string           `json:"created_by_acceptance_ref"`
+	ScopeIdentity                  expCoreScopeJSON `json:"scope_identity"`
+}
+
+type expSupportContractPayloadJSON struct {
+	SuccessorRevisionOrMembershipRef string   `json:"successor_revision_or_membership_ref"`
+	SupportRevisionRefs              []string `json:"support_revision_refs"`
+	AuthorizationRevisionRefs        []string `json:"authorization_revision_refs"`
+	PromotionProposalRevisionID      string   `json:"promotion_proposal_revision_id"`
+	DependencyRefs                   []string `json:"dependency_refs"`
+}
+
+type expDigestDeltaJSON struct {
+	DirectRefs []string `json:"direct_refs"`
+}
+
+type expDigestCandidateJSON struct {
+	TargetAtomID     *string                   `json:"target_atom_id"`
+	TargetProcID     *string                   `json:"target_procedure_id"`
+	BaseRevisionID   *string                   `json:"base_revision_id"`
+	AtomPayload      *expAtomProposalJSON      `json:"atom_payload"`
+	ProcedurePayload *expProcedureProposalJSON `json:"procedure_payload"`
+}
+
+type expSemanticDigestPayloadJSON struct {
+	EpisodeID             *string  `json:"episode_id"`
+	EpisodeRevisionID     *string  `json:"episode_revision_id"`
+	TaskID                *string  `json:"task_id"`
+	RepositoryID          *string  `json:"repository_id"`
+	WorktreeID            *string  `json:"worktree_id"`
+	SelectedDirectRefs    []string `json:"selected_direct_refs"`
+	SourceRecordRefs      []string `json:"source_record_refs"`
+	SourceObservationRefs []string `json:"source_observation_refs"`
+	SourceTarget          *struct {
+		RepositoryID string `json:"repository_id"`
+		WorktreeID   string `json:"worktree_id"`
+	} `json:"source_target"`
+	Application struct {
+		ProgressDelta []expDigestDeltaJSON     `json:"progress_delta"`
+		DecisionDelta []expDigestDeltaJSON     `json:"decision_delta"`
+		FailedRoutes  []expDigestDeltaJSON     `json:"failed_routes"`
+		ResolvedItems []expDigestDeltaJSON     `json:"resolved_items"`
+		OpenLoops     []expDigestDeltaJSON     `json:"open_loops"`
+		OutcomeDelta  []expDigestDeltaJSON     `json:"outcome_delta"`
+		Omissions     []expDigestDeltaJSON     `json:"omissions"`
+		Candidates    []expDigestCandidateJSON `json:"candidates"`
+	} `json:"application"`
+}
+
+type expWorkEpisodePayloadJSON struct {
+	TaskID                         string   `json:"task_id"`
+	WorkstreamID                   string   `json:"workstream_id"`
+	RepositoryInstanceID           *string  `json:"repository_instance_id"`
+	RepositoryID                   *string  `json:"repository_id"`
+	WorktreeInstanceID             *string  `json:"worktree_instance_id"`
+	WorktreeID                     *string  `json:"worktree_id"`
+	EntryWorktreeSnapshotID        *string  `json:"entry_worktree_snapshot_id"`
+	ExitWorktreeSnapshotID         *string  `json:"exit_worktree_snapshot_id"`
+	AttemptIDs                     []string `json:"attempt_ids"`
+	FailedAttemptIDs               []string `json:"failed_attempt_ids"`
+	InterruptedAttemptIDs          []string `json:"interrupted_attempt_ids"`
+	ReturnedButUnselectedAttemptID []string `json:"returned_but_unselected_attempt_ids"`
+	SelectedAttemptIDs             []string `json:"selected_attempt_ids"`
+	FailureRefs                    []string `json:"failure_refs"`
+	VerificationRefs               []string `json:"verification_refs"`
+	CaptureReceiptRevisionIDs      []string `json:"capture_receipt_revision_ids"`
+	OperationBurstRefs             []string `json:"operation_burst_refs"`
+	WorkArtifactRefs               []string `json:"work_artifact_refs"`
+	SemanticDigestRefs             []string `json:"semantic_digest_refs"`
+	SourceObservationRefs          []string `json:"source_observation_refs"`
+	PhaseContract                  struct {
+		EntryConditions []string `json:"entry_conditions"`
+	} `json:"phase_contract"`
+	BoundaryCandidate *struct {
+		EvidenceRefs []string `json:"evidence_refs"`
+	} `json:"boundary_candidate"`
+}
+
+type expWorkstreamPayloadJSON struct {
+	TaskID                  string   `json:"task_id"`
+	RepositoryInstanceID    *string  `json:"repository_instance_id"`
+	RepositoryID            *string  `json:"repository_id"`
+	WorktreeInstanceID      *string  `json:"worktree_instance_id"`
+	WorktreeID              *string  `json:"worktree_id"`
+	ParentWorkstreamID      *string  `json:"parent_workstream_id"`
+	DependencyWorkstreamIDs []string `json:"dependency_workstream_ids"`
+	WorktreeLineageRefs     []string `json:"worktree_lineage_refs"`
+}
+
+type expTaskPayloadJSON struct {
+	RequestRootRefs       []string `json:"request_root_refs"`
+	EvidenceRefs          []string `json:"evidence_refs"`
+	SourceObservationRefs []string `json:"source_observation_refs"`
+}
+
+type expWorkAttemptPayloadJSON struct {
+	TaskID               string   `json:"task_id"`
+	WorkstreamID         string   `json:"workstream_id"`
+	EpisodeID            *string  `json:"episode_id"`
+	RepositoryInstanceID *string  `json:"repository_instance_id"`
+	RepositoryID         *string  `json:"repository_id"`
+	WorktreeInstanceID   *string  `json:"worktree_instance_id"`
+	WorktreeID           *string  `json:"worktree_id"`
+	ResumesFromAttemptID *string  `json:"resumes_from_attempt_id"`
+	EvidenceRefs         []string `json:"evidence_refs"`
+	SourceObservationRef []string `json:"source_observation_refs"`
+	ResultEvidenceIDs    []string `json:"result_evidence_ids"`
+	WorkArtifactRefs     []string `json:"work_artifact_refs"`
+}
+
+type expWorkArtifactPayloadJSON struct {
+	TaskID                *string  `json:"task_id"`
+	EpisodeID             *string  `json:"episode_id"`
+	AttemptID             *string  `json:"attempt_id"`
+	RepositoryInstanceID  *string  `json:"repository_instance_id"`
+	RepositoryID          *string  `json:"repository_id"`
+	WorktreeInstanceID    *string  `json:"worktree_instance_id"`
+	WorktreeID            *string  `json:"worktree_id"`
+	SourceObservationRefs []string `json:"source_observation_refs"`
+	EvidenceRefs          []string `json:"evidence_refs"`
+}
+
+type expSourcePayloadJSON struct {
+	SourceObservationID  string  `json:"source_observation_id"`
+	SourceReceiptRef     string  `json:"source_receipt_ref"`
+	RepositoryInstanceID *string `json:"repository_instance_id"`
+	RepositoryID         *string `json:"repository_id"`
+	WorktreeInstanceID   *string `json:"worktree_instance_id"`
+	WorktreeID           *string `json:"worktree_id"`
+	TaskID               *string `json:"task_id"`
+}
+
+func expIsStrictEntityRef(ref string) bool {
+	for _, prefix := range []string{
+		"obs:", "src:", "ep:", "ws:", "repo:", "wt:",
+		"atom:", "proc:", "proposal:", "coremem:", "sdig:", "att:", "art:",
+	} {
+		if strings.HasPrefix(ref, prefix) {
+			return true
+		}
+	}
+	_, err := model.ParseRevisionID(ref)
+	return err == nil
+}
+
+func expContractSupportRefs(conn *sqlite3.Conn, successorRev string) ([]string, error) {
+	rawContracts, err := opsQueryStrings(conn,
+		`SELECT contract_json FROM support_contracts WHERE successor_ref = ?`, successorRev)
+	if err != nil {
+		return nil, expFailure{kind: expFailIO, msg: err.Error()}
+	}
+	var refs []string
+	for _, cj := range rawContracts {
+		var p expSupportContractPayloadJSON
+		if json.Unmarshal([]byte(cj), &p) == nil {
+			refs = append(refs, p.SupportRevisionRefs...)
+		}
+	}
+	return refs, nil
+}
+
+func expTaskRepositoryClosure(conn *sqlite3.Conn, taskID string) ([]string, error) {
+	return opsQueryStrings(conn, `
+		SELECT DISTINCT repository_id FROM workstreams WHERE task_id = ? AND repository_id IS NOT NULL
+		UNION
+		SELECT DISTINCT w.repository_id FROM workstreams ws
+		JOIN worktrees w ON w.worktree_id = ws.worktree_id
+		WHERE ws.task_id = ? AND ws.worktree_id IS NOT NULL
+		UNION
+		SELECT DISTINCT repository_id FROM work_episodes WHERE task_id = ? AND repository_id IS NOT NULL
+		UNION
+		SELECT DISTINCT w.repository_id FROM work_episodes we
+		JOIN worktrees w ON w.worktree_id = we.worktree_id
+		WHERE we.task_id = ? AND we.worktree_id IS NOT NULL
+	`, taskID, taskID, taskID, taskID)
+}
+
+func expIsProcedureSupportRepair(
+	conn *sqlite3.Conn,
+	obj expObject,
+	parentRev string,
+	childSupport []string,
+) (bool, error) {
+	if obj.Kind != "procedure" || obj.RepositoryID != nil || obj.Support == nil ||
+		*obj.Support != string(SupportStateValid) || len(childSupport) == 0 {
+		return false, nil
+	}
+	type parentRow struct {
+		procID      string
+		repoID      *string
+		payloadJSON string
+	}
+	pr, err := govQueryRow(conn,
+		`SELECT procedure_id, repository_id, payload_json FROM procedures WHERE revision_id = ?`,
+		func(stmt *sqlite3.Stmt) (parentRow, error) {
+			return parentRow{
+				procID:      stmt.ColumnText(0),
+				repoID:      govNullText(stmt, 1),
+				payloadJSON: stmt.ColumnText(2),
+			}, nil
+		}, parentRev)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, expFailure{kind: expFailIO, msg: err.Error()}
+	}
+	if pr.procID != obj.ObjectID || pr.repoID != nil {
+		return false, nil
+	}
+	var parentParsed expProcedurePayloadJSON
+	if json.Unmarshal([]byte(pr.payloadJSON), &parentParsed) != nil {
+		return false, nil
+	}
+	parentSup := parentParsed.Draft.SupportRevisionRefs
+	if len(parentSup) == 0 {
+		parentSup = parentParsed.SupportRevisionRefs
+	}
+	if len(parentSup) != len(childSupport) {
+		return true, nil
+	}
+	for i := range parentSup {
+		if parentSup[i] != childSupport[i] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func expDirectDependencies(
+	rx *store.ReadTx,
+	obj expObject,
+	extraRepos map[string]struct{},
+	hasPurgedRepos bool,
+) ([]expDepRef, error) {
+	conn := rx.Conn()
+	indexByRef := make(map[string]int)
+	var out []expDepRef
+	add := func(ref string, strict bool) {
 		if ref == "" || ref == obj.ObjectID || ref == obj.RevisionID {
 			return
 		}
-		if _, ok := seen[ref]; ok {
+		if idx, ok := indexByRef[ref]; ok {
+			if strict {
+				out[idx].strict = true
+			}
 			return
 		}
-		seen[ref] = struct{}{}
-		out = append(out, ref)
+		indexByRef[ref] = len(out)
+		out = append(out, expDepRef{ref: ref, strict: strict})
+	}
+	addPtr := func(ref *string, strict bool) {
+		if ref != nil {
+			add(*ref, strict)
+		}
+	}
+	addAll := func(refs []string, strict bool) {
+		for _, r := range refs {
+			add(r, strict)
+		}
+	}
+	addRepo := func(repoID string) {
+		if repoID != "" {
+			extraRepos[repoID] = struct{}{}
+		}
+	}
+	addRepoPtr := func(repoID *string) {
+		if repoID != nil {
+			addRepo(*repoID)
+		}
+	}
+	addTask := func(taskID string) error {
+		if taskID == "" {
+			return nil
+		}
+		tRepos, err := expTaskRepositoryClosure(conn, taskID)
+		if err != nil {
+			return expFailure{kind: expFailIO, msg: err.Error()}
+		}
+		for _, r := range tRepos {
+			addRepo(r)
+		}
+		if obj.Kind != "task" || taskID != obj.ObjectID {
+			add(taskID, hasPurgedRepos && len(tRepos) == 0)
+		}
+		return nil
+	}
+	addScope := func(sc expScopeJSON) error {
+		addRepo(sc.RepositoryInstanceID)
+		addRepo(sc.RepositoryID)
+		if sc.WorktreeInstanceID != "" {
+			add(sc.WorktreeInstanceID, true)
+		}
+		if sc.WorktreeID != "" {
+			add(sc.WorktreeID, true)
+		}
+		return addTask(sc.TaskID)
+	}
+	addCoreScope := func(sc expCoreScopeJSON) {
+		if sc.Kind == "repository" && sc.ID != "" {
+			addRepo(sc.ID)
+		}
+		addRepo(sc.RepositoryInstanceID)
+		addRepo(sc.RepositoryID)
+	}
+	addAtomDraft := func(d *expAtomDraftJSON) error {
+		if d == nil {
+			return nil
+		}
+		if err := addScope(d.Scope); err != nil {
+			return err
+		}
+		addAll(d.Value.CriticalRevisionRefs, true)
+		addAll(d.SourceObservationRefs, false)
+		addAll(d.EvidenceRefs, false)
+		addAll(d.SupportsRevisionRefs, true)
+		addAll(d.SupersedesRevisionRefs, false)
+		addAll(d.ContradictsRevisionRefs, false)
+		return nil
+	}
+	addAtomProposal := func(ap *expAtomProposalJSON) error {
+		if ap == nil {
+			return nil
+		}
+		if err := addAtomDraft(ap.Draft); err != nil {
+			return err
+		}
+		addAll(ap.MergedRevisionRefs, true)
+		for i := range ap.Drafts {
+			if err := addAtomDraft(&ap.Drafts[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	addProcProposal := func(pp *expProcedureProposalJSON) error {
+		if pp == nil {
+			return nil
+		}
+		if pp.Draft != nil {
+			if err := addScope(pp.Draft.Scope); err != nil {
+				return err
+			}
+			addAll(pp.Draft.EvidenceRefs, false)
+			addAll(pp.Draft.SupportRevisionRefs, true)
+		}
+		addAll(pp.MergedRevisionRefs, true)
+		return nil
+	}
+	addCoreProposal := func(cp *expCoreMembershipPropJSON) {
+		if cp == nil {
+			return
+		}
+		add(cp.AtomRevisionID, true)
+		add(cp.CurrentAtomRevisionID, true)
+		add(cp.ReplacementAtomRevisionID, true)
+		add(cp.LeftAtomRevisionID, true)
+		add(cp.RightAtomRevisionID, true)
+		addCoreScope(cp.ScopeIdentity)
 	}
 
 	// Relations outgoing from revision or object ID.
 	for _, srcID := range []string{obj.RevisionID, obj.ObjectID} {
-		rels, err := rx.ListOutgoingRelations(srcID, "", 64)
+		rels, err := rx.ListOutgoingRelations(srcID, "", expMaxDependencies+1)
 		if err != nil {
 			return nil, expFailure{kind: expFailIO, msg: err.Error()}
 		}
 		for _, rel := range rels {
-			add(rel.TargetID)
+			add(rel.TargetID, false)
 		}
 	}
-	if obj.WorktreeID != nil {
-		add(*obj.WorktreeID)
+
+	// Column-level scope & structural references.
+	if obj.WorktreeID != nil && *obj.WorktreeID != "" {
+		wtRepos, err := opsQueryStrings(conn,
+			`SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`, *obj.WorktreeID)
+		if err != nil {
+			return nil, expFailure{kind: expFailIO, msg: err.Error()}
+		}
+		for _, wr := range wtRepos {
+			addRepo(wr)
+		}
+		if obj.Kind != "worktree" {
+			add(*obj.WorktreeID, true)
+		}
 	}
-	if obj.TaskID != nil {
-		add(*obj.TaskID)
+	if obj.WorkstreamID != nil && *obj.WorkstreamID != "" && obj.Kind != "workstream" {
+		wsRepos, err := opsQueryStrings(conn,
+			`SELECT DISTINCT repository_id FROM workstreams WHERE workstream_id = ? AND repository_id IS NOT NULL`,
+			*obj.WorkstreamID)
+		if err != nil {
+			return nil, expFailure{kind: expFailIO, msg: err.Error()}
+		}
+		for _, wr := range wsRepos {
+			addRepo(wr)
+		}
+		add(*obj.WorkstreamID, true)
+	}
+	if obj.Kind == "task" {
+		if err := addTask(obj.ObjectID); err != nil {
+			return nil, err
+		}
+	} else if obj.TaskID != nil {
+		if err := addTask(*obj.TaskID); err != nil {
+			return nil, err
+		}
 	}
 
-	// Extract well-known reference arrays from JSON payload for dependency tracking.
-	var payload map[string]any
-	if json.Unmarshal([]byte(obj.PayloadJSON), &payload) == nil {
-		for _, key := range []string{
-			"source_observation_refs", "evidence_refs", "supports_revision_refs",
-			"support_revision_refs", "supersedes_revision_refs", "contradicts_revision_refs",
-			"request_root_refs", "merged_revision_refs",
-		} {
-			if arr, ok := payload[key].([]any); ok {
-				for _, elem := range arr {
-					if str, ok := elem.(string); ok {
-						add(str)
-					}
+	raw := []byte(obj.PayloadJSON)
+	switch obj.Kind {
+	case "atom":
+		var p expAtomPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			if err := addAtomDraft(&p.expAtomDraftJSON); err != nil {
+				return nil, err
+			}
+			if p.UserAuthorizationProvenance != nil {
+				add(p.UserAuthorizationProvenance.UserSourceObservationRef, false)
+			}
+			if p.PolicyAuthorityProvenance != nil {
+				if err := addScope(p.PolicyAuthorityProvenance.HostResolvedScope); err != nil {
+					return nil, err
 				}
 			}
 		}
-		for _, key := range []string{"atom_revision_id", "base_revision_id", "episode_id"} {
-			if str, ok := payload[key].(string); ok {
-				add(str)
+		if obj.RepositoryID == nil && len(p.SupportsRevisionRefs) == 0 {
+			scRefs, err := expContractSupportRefs(conn, obj.RevisionID)
+			if err != nil {
+				return nil, err
 			}
+			addAll(scRefs, true)
+		}
+
+	case "procedure":
+		var p expProcedurePayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			if err := addScope(p.Draft.Scope); err != nil {
+				return nil, err
+			}
+			addAll(p.Draft.EvidenceRefs, false)
+			addAll(p.Draft.SupportRevisionRefs, true)
+			addAll(p.EvidenceRefs, false)
+			addAll(p.SupportRevisionRefs, true)
+			childSup := p.Draft.SupportRevisionRefs
+			if len(childSup) == 0 {
+				childSup = p.SupportRevisionRefs
+			}
+			if p.ParentRevisionID != nil && *p.ParentRevisionID != "" {
+				repaired, err := expIsProcedureSupportRepair(conn, obj, *p.ParentRevisionID, childSup)
+				if err != nil {
+					return nil, err
+				}
+				if !repaired {
+					add(*p.ParentRevisionID, true)
+				}
+			}
+			if obj.RepositoryID == nil && len(childSup) == 0 {
+				scRefs, err := expContractSupportRefs(conn, obj.RevisionID)
+				if err != nil {
+					return nil, err
+				}
+				addAll(scRefs, true)
+			}
+		}
+
+	case "proposal":
+		type propCols struct {
+			targetID *string
+			baseRev  *string
+		}
+		if cols, err := govQueryRow(conn,
+			`SELECT target_id, base_revision_id FROM proposals WHERE proposal_revision_id = ?`,
+			func(stmt *sqlite3.Stmt) (propCols, error) {
+				return propCols{targetID: govNullText(stmt, 0), baseRev: govNullText(stmt, 1)}, nil
+			}, obj.RevisionID); err == nil {
+			addPtr(cols.targetID, true)
+			addPtr(cols.baseRev, true)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return nil, expFailure{kind: expFailIO, msg: err.Error()}
+		}
+		var p expProposalPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			if len(p.TargetID) > 0 {
+				var strID string
+				if json.Unmarshal(p.TargetID, &strID) == nil {
+					add(strID, true)
+				} else {
+					var objID struct {
+						ID string `json:"id"`
+					}
+					if json.Unmarshal(p.TargetID, &objID) == nil {
+						add(objID.ID, true)
+					}
+				}
+			}
+			addPtr(p.BaseRevisionID, true)
+			addAll(p.EvidenceRefs, false)
+			addAll(p.SourceCohortRefs, false)
+			if p.Acceptance != nil {
+				ab := p.Acceptance.AuthorityBasis
+				add(ab.UserSourceObservationRef, false)
+				add(ab.AtomAcceptanceRevisionID, true)
+				add(ab.SupportValidationRevID, false)
+				addAll(ab.CorroboratingRefs, false)
+				at := p.Acceptance.AcceptedTarget
+				for _, r := range []string{
+					at.AtomID, at.AtomRevisionID, at.CoreMembershipID,
+					at.MembershipRevisionID, at.ProcedureID, at.ProcedureRevisionID,
+				} {
+					add(r, false)
+				}
+			}
+			switch p.Payload.Kind {
+			case "atom":
+				var ap expAtomProposalJSON
+				if len(p.Payload.Value) > 0 && json.Unmarshal(p.Payload.Value, &ap) == nil {
+					if err := addAtomProposal(&ap); err != nil {
+						return nil, err
+					}
+				}
+			case "procedure":
+				var pp expProcedureProposalJSON
+				if len(p.Payload.Value) > 0 && json.Unmarshal(p.Payload.Value, &pp) == nil {
+					if err := addProcProposal(&pp); err != nil {
+						return nil, err
+					}
+				}
+			case "core_membership":
+				var cp expCoreMembershipPropJSON
+				if len(p.Payload.Value) > 0 && json.Unmarshal(p.Payload.Value, &cp) == nil {
+					addCoreProposal(&cp)
+				}
+			}
+			if err := addAtomProposal(p.Payload.Atom); err != nil {
+				return nil, err
+			}
+			if err := addProcProposal(p.Payload.Procedure); err != nil {
+				return nil, err
+			}
+			addCoreProposal(p.Payload.CoreMembership)
+		}
+
+	case "core_membership":
+		type cmCols struct {
+			atomRev string
+			scRef   string
+		}
+		if cols, err := govQueryRow(conn,
+			`SELECT atom_revision_id, support_contract_ref FROM core_memberships WHERE membership_revision_id = ?`,
+			func(stmt *sqlite3.Stmt) (cmCols, error) {
+				return cmCols{atomRev: stmt.ColumnText(0), scRef: stmt.ColumnText(1)}, nil
+			}, obj.RevisionID); err == nil {
+			add(cols.atomRev, true)
+			add(cols.scRef, true)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return nil, expFailure{kind: expFailIO, msg: err.Error()}
+		}
+		var p expCoreMembershipPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			add(p.AtomRevisionID, true)
+			add(p.SupportContractRef, true)
+			addAll(p.AuthorizationRevisionRefs, false)
+			addPtr(p.SupersedesMembershipRevisionID, false)
+			add(p.CreatedByAcceptanceRef, false)
+			addCoreScope(p.ScopeIdentity)
+		}
+
+	case "support_contract":
+		var p expSupportContractPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			add(p.SuccessorRevisionOrMembershipRef, false)
+			addAll(p.SupportRevisionRefs, true)
+			addAll(p.AuthorizationRevisionRefs, false)
+			add(p.PromotionProposalRevisionID, false)
+			addAll(p.DependencyRefs, false)
+		}
+
+	case "semantic_digest":
+		type digCols struct {
+			epID      *string
+			srcInstID *string
+		}
+		if cols, err := govQueryRow(conn,
+			`SELECT episode_id, source_instance_id FROM semantic_digests WHERE semantic_digest_id = ?`,
+			func(stmt *sqlite3.Stmt) (digCols, error) {
+				return digCols{epID: govNullText(stmt, 0), srcInstID: govNullText(stmt, 1)}, nil
+			}, obj.ObjectID); err == nil {
+			addPtr(cols.epID, true)
+			if obj.RepositoryID == nil && cols.srcInstID != nil && *cols.srcInstID != "" {
+				sessRepos, qErr := opsQueryStrings(conn, `
+					SELECT DISTINCT resolved_repository_id FROM sessions
+					WHERE source_instance_id = ? AND resolved_repository_id IS NOT NULL
+					UNION
+					SELECT DISTINCT prospective_repository_id FROM sessions
+					WHERE source_instance_id = ? AND prospective_repository_id IS NOT NULL
+				`, *cols.srcInstID, *cols.srcInstID)
+				if qErr != nil {
+					return nil, expFailure{kind: expFailIO, msg: qErr.Error()}
+				}
+				for _, sr := range sessRepos {
+					addRepo(sr)
+				}
+			}
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return nil, expFailure{kind: expFailIO, msg: err.Error()}
+		}
+		var p expSemanticDigestPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			addPtr(p.EpisodeID, true)
+			addPtr(p.EpisodeRevisionID, true)
+			addRepoPtr(p.RepositoryID)
+			addPtr(p.WorktreeID, true)
+			if p.TaskID != nil {
+				if err := addTask(*p.TaskID); err != nil {
+					return nil, err
+				}
+			}
+			if p.SourceTarget != nil {
+				addRepo(p.SourceTarget.RepositoryID)
+				add(p.SourceTarget.WorktreeID, true)
+			}
+			addDigestRefs := func(refs []string) {
+				for _, r := range refs {
+					add(r, expIsStrictEntityRef(r))
+				}
+			}
+			addDigestRefs(p.SelectedDirectRefs)
+			addDigestRefs(p.SourceRecordRefs)
+			addDigestRefs(p.SourceObservationRefs)
+			for _, list := range [][]expDigestDeltaJSON{
+				p.Application.ProgressDelta, p.Application.DecisionDelta, p.Application.FailedRoutes,
+				p.Application.ResolvedItems, p.Application.OpenLoops, p.Application.OutcomeDelta,
+				p.Application.Omissions,
+			} {
+				for _, d := range list {
+					addDigestRefs(d.DirectRefs)
+				}
+			}
+			for i := range p.Application.Candidates {
+				c := &p.Application.Candidates[i]
+				addPtr(c.TargetAtomID, true)
+				addPtr(c.TargetProcID, true)
+				addPtr(c.BaseRevisionID, true)
+				if err := addAtomProposal(c.AtomPayload); err != nil {
+					return nil, err
+				}
+				if err := addProcProposal(c.ProcedurePayload); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+	case "work_episode":
+		var p expWorkEpisodePayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			add(p.WorkstreamID, true)
+			if err := addTask(p.TaskID); err != nil {
+				return nil, err
+			}
+			addRepoPtr(p.RepositoryInstanceID)
+			addRepoPtr(p.RepositoryID)
+			addPtr(p.WorktreeInstanceID, true)
+			addPtr(p.WorktreeID, true)
+			addPtr(p.EntryWorktreeSnapshotID, false)
+			addPtr(p.ExitWorktreeSnapshotID, false)
+			for _, list := range [][]string{
+				p.AttemptIDs, p.FailedAttemptIDs, p.InterruptedAttemptIDs,
+				p.ReturnedButUnselectedAttemptID, p.SelectedAttemptIDs,
+				p.FailureRefs, p.VerificationRefs, p.CaptureReceiptRevisionIDs,
+				p.OperationBurstRefs, p.WorkArtifactRefs, p.PhaseContract.EntryConditions,
+			} {
+				addAll(list, false)
+			}
+			addAll(p.SemanticDigestRefs, hasPurgedRepos)
+			addAll(p.SourceObservationRefs, hasPurgedRepos)
+			if p.BoundaryCandidate != nil {
+				addAll(p.BoundaryCandidate.EvidenceRefs, hasPurgedRepos)
+			}
+		}
+
+	case "task":
+		var p expTaskPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			addAll(p.RequestRootRefs, false)
+			addAll(p.EvidenceRefs, false)
+			addAll(p.SourceObservationRefs, false)
+		}
+
+	case "workstream":
+		var p expWorkstreamPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			if err := addTask(p.TaskID); err != nil {
+				return nil, err
+			}
+			addRepoPtr(p.RepositoryInstanceID)
+			addRepoPtr(p.RepositoryID)
+			addPtr(p.WorktreeInstanceID, true)
+			addPtr(p.WorktreeID, true)
+			addPtr(p.ParentWorkstreamID, true)
+			addAll(p.DependencyWorkstreamIDs, true)
+			addAll(p.WorktreeLineageRefs, false)
+		}
+
+	case "work_attempt":
+		type attCols struct {
+			episodeID *string
+			resumesID *string
+		}
+		if cols, err := govQueryRow(conn,
+			`SELECT episode_id, resumes_from_attempt_id FROM work_attempts WHERE revision_id = ?`,
+			func(stmt *sqlite3.Stmt) (attCols, error) {
+				return attCols{episodeID: govNullText(stmt, 0), resumesID: govNullText(stmt, 1)}, nil
+			}, obj.RevisionID); err == nil {
+			addPtr(cols.episodeID, true)
+			addPtr(cols.resumesID, false)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return nil, expFailure{kind: expFailIO, msg: err.Error()}
+		}
+		var p expWorkAttemptPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			add(p.WorkstreamID, true)
+			addPtr(p.EpisodeID, true)
+			if err := addTask(p.TaskID); err != nil {
+				return nil, err
+			}
+			addRepoPtr(p.RepositoryInstanceID)
+			addRepoPtr(p.RepositoryID)
+			addPtr(p.WorktreeInstanceID, true)
+			addPtr(p.WorktreeID, true)
+			addPtr(p.ResumesFromAttemptID, false)
+			addAll(p.EvidenceRefs, false)
+			addAll(p.SourceObservationRef, false)
+			addAll(p.ResultEvidenceIDs, false)
+			addAll(p.WorkArtifactRefs, false)
+		}
+
+	case "work_artifact":
+		var p expWorkArtifactPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			if p.TaskID != nil {
+				if err := addTask(*p.TaskID); err != nil {
+					return nil, err
+				}
+			}
+			addPtr(p.EpisodeID, false)
+			addPtr(p.AttemptID, false)
+			addRepoPtr(p.RepositoryInstanceID)
+			addRepoPtr(p.RepositoryID)
+			addPtr(p.WorktreeInstanceID, true)
+			addPtr(p.WorktreeID, true)
+			addAll(p.SourceObservationRefs, false)
+			addAll(p.EvidenceRefs, false)
+		}
+
+	case "result_evidence":
+		if attID, err := govQueryRow(conn,
+			`SELECT attempt_id FROM result_evidence WHERE revision_id = ?`,
+			func(stmt *sqlite3.Stmt) (string, error) {
+				return stmt.ColumnText(0), nil
+			}, obj.RevisionID); err == nil {
+			add(attID, true)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return nil, expFailure{kind: expFailIO, msg: err.Error()}
+		}
+
+	case "work_binding":
+		if epID, err := govQueryRow(conn,
+			`SELECT episode_id FROM work_bindings WHERE revision_id = ?`,
+			func(stmt *sqlite3.Stmt) (*string, error) {
+				return govNullText(stmt, 0), nil
+			}, obj.RevisionID); err == nil {
+			addPtr(epID, false)
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return nil, expFailure{kind: expFailIO, msg: err.Error()}
+		}
+		var p expWorkArtifactPayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			addRepoPtr(p.RepositoryInstanceID)
+			addRepoPtr(p.RepositoryID)
+			addPtr(p.WorktreeInstanceID, true)
+			addPtr(p.WorktreeID, true)
+			addAll(p.SourceObservationRefs, false)
+			addAll(p.EvidenceRefs, false)
+		}
+
+	case "source_observation", "source_receipt":
+		if obj.SourceRec != nil && obj.RepositoryID == nil {
+			sessRepos, err := opsQueryStrings(conn, `
+				SELECT DISTINCT resolved_repository_id FROM sessions
+				WHERE (source_instance_id = ? OR session_id = ?) AND resolved_repository_id IS NOT NULL
+				UNION
+				SELECT DISTINCT prospective_repository_id FROM sessions
+				WHERE (source_instance_id = ? OR session_id = ?) AND prospective_repository_id IS NOT NULL
+			`, obj.SourceRec.SourceInstanceID, obj.SourceRec.SourceSessionRef,
+				obj.SourceRec.SourceInstanceID, obj.SourceRec.SourceSessionRef)
+			if err != nil {
+				return nil, expFailure{kind: expFailIO, msg: err.Error()}
+			}
+			for _, sr := range sessRepos {
+				addRepo(sr)
+			}
+		}
+		var p expSourcePayloadJSON
+		if json.Unmarshal(raw, &p) == nil {
+			add(p.SourceObservationID, false)
+			add(p.SourceReceiptRef, false)
+			addRepoPtr(p.RepositoryInstanceID)
+			addRepoPtr(p.RepositoryID)
+			addPtr(p.WorktreeInstanceID, true)
+			addPtr(p.WorktreeID, true)
+			if p.TaskID != nil {
+				if err := addTask(*p.TaskID); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+	case "worktree":
+		var p struct {
+			RepositoryInstanceID *string `json:"repository_instance_id"`
+			RepositoryID         *string `json:"repository_id"`
+		}
+		if json.Unmarshal(raw, &p) == nil {
+			addRepoPtr(p.RepositoryInstanceID)
+			addRepoPtr(p.RepositoryID)
 		}
 	}
 	return out, nil
@@ -757,96 +1777,167 @@ func expLookupAnyObject(conn *sqlite3.Conn, ref string) (expObject, error) {
 	return expLookupObject(conn, ref, false)
 }
 
+func expLookupAnyObjectOptional(conn *sqlite3.Conn, ref string) (expObject, bool, error) {
+	return expLookupObjectOptional(conn, ref, false)
+}
+
 type expTableSpec struct {
 	kind           string
 	query          string
-	singleArg      bool
+	argCount       int // defaults to 2 when 0
 	hasIsCurrent   bool
 	checkAmbiguous bool
 	miscGroup      bool
+	depOnly        bool
 }
 
 var expTableSpecs = []expTableSpec{
 	{
-		kind:           "atom",
-		query:          `SELECT atom_id, revision_id, is_current, repository_id, worktree_id, task_id, lifecycle_status, NULL, support_state, updated_seq, payload_json FROM atoms WHERE (atom_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		kind: "atom",
+		query: `SELECT atom_id, revision_id, is_current, repository_id, worktree_id, task_id,
+		               lifecycle_status, NULL, support_state, updated_seq, payload_json, NULL
+		        FROM atoms WHERE (atom_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
 		hasIsCurrent:   true,
 		checkAmbiguous: true,
 	},
 	{
-		kind:           "procedure",
-		query:          `SELECT procedure_id, revision_id, is_current, repository_id, worktree_id, NULL, NULL, publication_state, support_state, updated_seq, payload_json FROM procedures WHERE (procedure_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		kind: "procedure",
+		query: `SELECT procedure_id, revision_id, is_current, repository_id, worktree_id, NULL,
+		               NULL, publication_state, support_state, updated_seq, payload_json, NULL
+		        FROM procedures WHERE (procedure_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
 		hasIsCurrent:   true,
 		checkAmbiguous: true,
 	},
 	{
-		kind:           "proposal",
-		query:          `SELECT proposal_id, proposal_revision_id, is_current, repository_id, worktree_id, task_id, status, NULL, NULL, updated_seq, payload_json FROM proposals WHERE (proposal_id = ? AND is_current = 1) OR proposal_revision_id = ? LIMIT 2`,
+		kind: "proposal",
+		query: `SELECT proposal_id, proposal_revision_id, is_current, repository_id, worktree_id, task_id,
+		               status, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM proposals WHERE (proposal_id = ? AND is_current = 1) OR proposal_revision_id = ? LIMIT 2`,
 		hasIsCurrent:   true,
 		checkAmbiguous: true,
 	},
 	{
-		kind:         "core_membership",
-		query:        `SELECT core_membership_id, membership_revision_id, is_current, repository_id, NULL, NULL, CASE WHEN active != 0 THEN 'active' ELSE 'inactive' END, NULL, NULL, updated_seq, payload_json FROM core_memberships WHERE (core_membership_id = ? AND is_current = 1) OR membership_revision_id = ? LIMIT 2`,
+		kind: "core_membership",
+		query: `SELECT core_membership_id, membership_revision_id, is_current, repository_id, NULL, NULL,
+		               CASE WHEN active != 0 THEN 'active' ELSE 'inactive' END, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM core_memberships WHERE (core_membership_id = ? AND is_current = 1) OR membership_revision_id = ? LIMIT 2`,
 		hasIsCurrent: true,
 	},
 	{
-		kind:      "semantic_digest",
-		query:     `SELECT semantic_digest_id, semantic_digest_id, 1, repository_id, worktree_id, task_id, status, NULL, NULL, updated_seq, payload_json FROM semantic_digests WHERE semantic_digest_id = ?`,
-		singleArg: true,
+		kind: "semantic_digest",
+		query: `SELECT semantic_digest_id, semantic_digest_id, 1, repository_id, worktree_id, task_id,
+		               status, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM semantic_digests WHERE semantic_digest_id = ?`,
+		argCount: 1,
 	},
 	{
-		kind:         "task",
-		query:        `SELECT task_id, revision_id, is_current, NULL, NULL, NULL, lifecycle, NULL, NULL, updated_seq, payload_json FROM tasks WHERE (task_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		kind: "task",
+		query: `SELECT task_id, revision_id, is_current, NULL, NULL, NULL,
+		               lifecycle, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM tasks WHERE (task_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
 		hasIsCurrent: true,
 	},
 	{
-		kind:         "work_episode",
-		query:        `SELECT episode_id, revision_id, is_current, repository_id, worktree_id, task_id, lifecycle_status, NULL, NULL, updated_seq, payload_json FROM work_episodes WHERE (episode_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		kind: "work_episode",
+		query: `SELECT episode_id, revision_id, is_current, repository_id, worktree_id, task_id,
+		               lifecycle_status, NULL, NULL, updated_seq, payload_json, workstream_id
+		        FROM work_episodes WHERE (episode_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
 		hasIsCurrent: true,
 	},
 	{
-		kind:         "workstream",
-		query:        `SELECT workstream_id, revision_id, is_current, repository_id, worktree_id, task_id, status, NULL, NULL, updated_seq, payload_json FROM workstreams WHERE (workstream_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		kind: "workstream",
+		query: `SELECT workstream_id, revision_id, is_current, repository_id, worktree_id, task_id,
+		               status, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM workstreams WHERE (workstream_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
 		hasIsCurrent: true,
 	},
 	{
-		kind:      "repository",
-		query:     `SELECT repository_id, repository_id || '@' || repository_revision, 1, repository_id, NULL, NULL, NULL, NULL, NULL, updated_seq, payload_json FROM repositories WHERE repository_id = ?`,
-		singleArg: true,
+		kind: "repository",
+		query: `SELECT repository_id, repository_id || '@' || repository_revision, 1, repository_id, NULL, NULL,
+		               NULL, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM repositories WHERE repository_id = ?`,
+		argCount:  1,
 		miscGroup: true,
 	},
 	{
-		kind:      "worktree",
-		query:     `SELECT worktree_id, worktree_id || '@' || worktree_revision, 1, repository_id, worktree_id, NULL, lifecycle, NULL, NULL, updated_seq, payload_json FROM worktrees WHERE worktree_id = ? AND is_current = 1`,
-		singleArg: true,
+		kind: "worktree",
+		query: `SELECT worktree_id, worktree_id || '@' || worktree_revision, 1, repository_id, worktree_id, NULL,
+		               lifecycle, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM worktrees WHERE worktree_id = ? AND is_current = 1`,
+		argCount:  1,
 		miscGroup: true,
 	},
 	{
-		kind:         "work_artifact",
-		query:        `SELECT work_artifact_id, revision_id, is_current, repository_id, worktree_id, task_id, payload_status, NULL, NULL, updated_seq, payload_json FROM work_artifacts WHERE (work_artifact_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
+		kind: "work_artifact",
+		query: `SELECT work_artifact_id, revision_id, is_current, repository_id, worktree_id, task_id,
+		               payload_status, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM work_artifacts WHERE (work_artifact_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
 		hasIsCurrent: true,
 		miscGroup:    true,
 	},
 	{
-		kind:         "work_attempt",
-		query:        `SELECT attempt_id, revision_id, is_current, repository_id, worktree_id, task_id, lifecycle_status, NULL, NULL, updated_seq, payload_json FROM work_attempts WHERE (attempt_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
+		kind: "work_attempt",
+		query: `SELECT attempt_id, revision_id, is_current, repository_id, worktree_id, task_id,
+		               lifecycle_status, NULL, NULL, updated_seq, payload_json, workstream_id
+		        FROM work_attempts WHERE (attempt_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
 		hasIsCurrent: true,
 		miscGroup:    true,
+	},
+	{
+		kind: "support_contract",
+		query: `SELECT support_contract_revision_id, support_contract_revision_id, 1, NULL, NULL, NULL,
+		               NULL, NULL, validation_state, updated_seq, contract_json, NULL
+		        FROM support_contracts WHERE support_contract_revision_id = ?`,
+		argCount:  1,
+		miscGroup: true,
+		depOnly:   true,
+	},
+	{
+		kind: "result_evidence",
+		query: `SELECT result_evidence_id, revision_id, is_current, NULL, NULL, NULL,
+		               completeness, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM result_evidence WHERE (result_evidence_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
+		hasIsCurrent: true,
+		miscGroup:    true,
+		depOnly:      true,
+	},
+	{
+		kind: "work_binding",
+		query: `SELECT object_id, revision_id, is_current, repository_id, worktree_id, primary_task_id,
+		               resolution_state, NULL, NULL, updated_seq, payload_json, primary_workstream_id
+		        FROM work_bindings WHERE (object_id = ? AND is_current = 1) OR revision_id = ? OR record_id = ? LIMIT 1`,
+		argCount:     3,
+		hasIsCurrent: true,
+		miscGroup:    true,
+		depOnly:      true,
 	},
 }
 
 func expLookupObject(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, error) {
+	obj, found, err := expLookupObjectOptional(conn, ref, requireCurrent)
+	if err != nil {
+		return expObject{}, err
+	}
+	if !found {
+		return expObject{}, expFailure{kind: expFailConflict, msg: "object reference missing, stale, or ambiguous"}
+	}
+	return obj, nil
+}
+
+func expLookupObjectOptional(conn *sqlite3.Conn, ref string, requireCurrent bool) (expObject, bool, error) {
 	var matches []expObject
 	miscMatched := false
 
 	for _, spec := range expTableSpecs {
+		if requireCurrent && spec.depOnly {
+			continue
+		}
 		if spec.miscGroup && miscMatched {
 			continue
 		}
 		obj, ok, err := expQueryTableSpec(conn, spec, ref, requireCurrent)
 		if err != nil {
-			return expObject{}, err
+			return expObject{}, false, err
 		}
 		if ok {
 			matches = append(matches, obj)
@@ -856,15 +1947,18 @@ func expLookupObject(conn *sqlite3.Conn, ref string, requireCurrent bool) (expOb
 		}
 	}
 	if obj, ok, err := expQuerySourceRecord(conn, ref); err != nil {
-		return expObject{}, err
+		return expObject{}, false, err
 	} else if ok {
 		matches = append(matches, obj)
 	}
 
-	if len(matches) != 1 {
-		return expObject{}, expFailure{kind: expFailConflict, msg: "object reference missing, stale, or ambiguous"}
+	if len(matches) == 0 {
+		return expObject{}, false, nil
 	}
-	return matches[0], nil
+	if len(matches) > 1 {
+		return expObject{}, false, expFailure{kind: expFailConflict, msg: "object reference missing, stale, or ambiguous"}
+	}
+	return matches[0], true, nil
 }
 
 func expQueryTableSpec(conn *sqlite3.Conn, spec expTableSpec, ref string, requireCurrent bool) (expObject, bool, error) {
@@ -873,9 +1967,12 @@ func expQueryTableSpec(conn *sqlite3.Conn, spec expTableSpec, ref string, requir
 		return expObject{}, false, expFailure{kind: expFailIO, msg: err.Error()}
 	}
 	defer stmt.Close()
-	stmt.BindText(1, ref)
-	if !spec.singleArg {
-		stmt.BindText(2, ref)
+	argCount := spec.argCount
+	if argCount == 0 {
+		argCount = 2
+	}
+	for i := 1; i <= argCount; i++ {
+		stmt.BindText(i, ref)
 	}
 	if !stmt.Step() {
 		return expObject{}, false, stmt.Err()
@@ -897,6 +1994,7 @@ func expQueryTableSpec(conn *sqlite3.Conn, spec expTableSpec, ref string, requir
 		Support:      govNullText(stmt, 8),
 		UpdatedSeq:   stmt.ColumnInt64(9),
 		PayloadJSON:  stmt.ColumnText(10),
+		WorkstreamID: govNullText(stmt, 11),
 	}
 	if spec.checkAmbiguous && stmt.Step() {
 		return expObject{}, false, expFailure{kind: expFailConflict, msg: "ambiguous " + spec.kind + " ref"}
@@ -969,7 +2067,9 @@ func expQuerySourceRecord(conn *sqlite3.Conn, ref string) (expObject, bool, erro
 }
 
 func expSnapshotsEqual(a, b *expSnapshot) bool {
-	if len(a.objects) != len(b.objects) || len(a.dependencies) != len(b.dependencies) {
+	if len(a.objects) != len(b.objects) ||
+		len(a.dependencies) != len(b.dependencies) ||
+		len(a.extraRepos) != len(b.extraRepos) {
 		return false
 	}
 	for i := range a.objects {
@@ -986,6 +2086,11 @@ func expSnapshotsEqual(a, b *expSnapshot) bool {
 			if !expObjectsEqual(listA[i], listB[i]) {
 				return false
 			}
+		}
+	}
+	for r := range a.extraRepos {
+		if _, ok := b.extraRepos[r]; !ok {
+			return false
 		}
 	}
 	return true

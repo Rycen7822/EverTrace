@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"evertrace/internal/codec"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
@@ -336,4 +337,708 @@ func TestExportConfinedSymlinkRejection(t *testing.T) {
 	if res.Result.Status != ipc.HumanExportFailed {
 		t.Fatalf("SECURITY VIOLATION: expected confined export to reject symlinked exports dir, got %+v", res.Result)
 	}
+}
+
+func expTestProcPayload(
+	t *testing.T,
+	procID model.ProcedureID,
+	revID model.RevisionID,
+	parentRev *model.RevisionID,
+	scope model.Scope,
+	supportRevs []model.RevisionID,
+	evRefs []string,
+	nowUS int64,
+) string {
+	t.Helper()
+	gen := uint32(1)
+	if parentRev != nil {
+		gen = 2
+	}
+	pr := model.ProcedureRevision{
+		ProcedureID:        procID,
+		RevisionID:         revID,
+		ParentRevisionID:   parentRev,
+		RevisionGeneration: gen,
+		Draft: model.ProcedureDraft{
+			Scope:              scope,
+			Title:              "Global Runbook",
+			Summary:            "Runbook summary",
+			Kind:               model.ProcedureKindWorkflow,
+			When:               model.ProcedureWhen{Stage: "verify"},
+			ConditionIRVersion: 1,
+			ApplicabilityExpr:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+			AvoidExpr:          model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+			CompletionExpr:     model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+			Actions:            model.ProcedureActions{Stages: []string{"step 1"}},
+			Done: model.ProcedureDone{
+				Success: []string{"done"},
+				Abort:   []string{"abort"},
+				Verify:  []string{"verify"},
+			},
+			EvidenceRefs:        evRefs,
+			SupportRevisionRefs: supportRevs,
+		},
+		SourceWatermark: 1,
+		CreatedAtUS:     nowUS,
+	}
+	raw, err := codec.MarshalCanonical(pr)
+	if err != nil {
+		t.Fatalf("MarshalCanonical procedure: %v", err)
+	}
+	return string(raw)
+}
+
+func expTestProposalPayload(
+	t *testing.T,
+	propID model.RevisionProposalID,
+	propRev model.RevisionID,
+	targetKind model.ProposalTargetKind,
+	op model.ProposalOperation,
+	payload model.ProposalPayload,
+	evRefs []string,
+	nowUS int64,
+) string {
+	t.Helper()
+	p := model.RevisionProposal{
+		ProposalID:         propID,
+		ProposalRevisionID: propRev,
+		TargetKind:         targetKind,
+		Operation:          op,
+		Payload:            payload,
+		EvidenceRefs:       evRefs,
+		SourceCohortRefs:   evRefs,
+		Eligibility:        model.EligibilityManualRequired,
+		Status:             model.ProposalStatusPending,
+		CreatedBy:          model.ProposalCreatedByAgent,
+		CreatedAtUS:        nowUS,
+	}
+	if err := p.Seal(); err != nil {
+		t.Fatalf("Seal proposal: %v", err)
+	}
+	raw, err := codec.MarshalCanonical(p)
+	if err != nil {
+		t.Fatalf("MarshalCanonical proposal: %v", err)
+	}
+	return string(raw)
+}
+
+func expTestAtomDraft(
+	scope model.Scope,
+	obsID model.SourceObservationID,
+	supports []model.RevisionID,
+	nowUS int64,
+) *model.AtomDraft {
+	return &model.AtomDraft{
+		Kind:            model.AtomKindFact,
+		EpistemicStatus: model.EpistemicUnverified,
+		Value: model.AtomValue{
+			Text:      "global derived fact",
+			Subject:   "deploy",
+			Predicate: "uses",
+		},
+		Scope:                 scope,
+		ApplicabilityExpr:     model.ApplicabilityAlways(),
+		ValidityInterval:      model.ValidityInterval{ValidFromUS: nowUS},
+		Provenance:            []model.AtomProvenance{model.ProvenanceAgentClaimed},
+		SourceObservationRefs: []model.SourceObservationID{obsID},
+		EvidenceRefs:          []string{obsID.String()},
+		SupportsRevisionRefs:  supports,
+	}
+}
+
+func expAssertStatus(
+	t *testing.T,
+	svc *OpsService,
+	objectRef string,
+	want ipc.HumanExportStatus,
+	label string,
+) {
+	t.Helper()
+	res := svc.Export(context.Background(), []ipc.HumanExportSelection{{ObjectRef: objectRef}}, true)
+	if res.Status != want {
+		t.Fatalf("%s: status=%q reason=%v want=%q", label, res.Status, expOptStr(res.Reason), want)
+	}
+	if res.Path != nil {
+		t.Fatalf("%s: Web redacted export leaked Path=%q", label, *res.Path)
+	}
+}
+
+func TestExportGlobalProcedureNestedSupportGates(t *testing.T) {
+	ctx := context.Background()
+	obsR1 := model.SourceObservationIDFromDigest([32]byte{0x11})
+	obsR2 := model.SourceObservationIDFromDigest([32]byte{0x22})
+
+	type mutateMode struct {
+		name   string
+		mutate func(t *testing.T, env *opsTestEnv, repoR1 model.RepositoryID, aR1 model.AtomID, aR1Rev model.RevisionID)
+	}
+	cases := []mutateMode{
+		{
+			name: "disabled_repo",
+			mutate: func(t *testing.T, env *opsTestEnv, repoR1 model.RepositoryID, _ model.AtomID, _ model.RevisionID) {
+				opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 2, true, false, env.nowUS())
+			},
+		},
+		{
+			name: "trust_revoked_repo",
+			mutate: func(t *testing.T, env *opsTestEnv, repoR1 model.RepositoryID, _ model.AtomID, _ model.RevisionID) {
+				opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 2, false, true, env.nowUS())
+			},
+		},
+		{
+			name: "forgotten_support_atom",
+			mutate: func(t *testing.T, env *opsTestEnv, _ model.RepositoryID, aR1 model.AtomID, aR1Rev model.RevisionID) {
+				guards, err := model.DeriveObjectDeletionGuards(
+					model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: aR1},
+					"fact", []string{"r1-secret"}, "repo", []string{},
+				)
+				if err != nil {
+					t.Fatalf("DeriveObjectDeletionGuards: %v", err)
+				}
+				if _, err := env.store.ForgetObject(ctx, store.ForgetObjectRequest{
+					TargetKind:       "atom",
+					TargetID:         aR1.String(),
+					Guards:           guards,
+					ExactRevisionIDs: []string{aR1Rev.String()},
+					RecordedAtUS:     env.nowUS(),
+				}); err != nil {
+					t.Fatalf("ForgetObject: %v", err)
+				}
+			},
+		},
+		{
+			name: "purged_repo",
+			mutate: func(t *testing.T, env *opsTestEnv, repoR1 model.RepositoryID, _ model.AtomID, _ model.RevisionID) {
+				if _, err := env.store.PurgeRepository(ctx, store.PurgeRepositoryRequest{
+					RepositoryID:       repoR1.String(),
+					RepositoryRevision: 1,
+					RecordedAtUS:       env.nowUS(),
+				}); err != nil {
+					t.Fatalf("PurgeRepository: %v", err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newOpsTestEnv(t)
+			nowUS := env.nowUS()
+			repoR1 := opsMustRepoID(t)
+			repoR2 := opsMustRepoID(t)
+			opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
+			opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
+
+			aR1 := opsMustAtomID(t)
+			aR1Rev := opsMustRevisionID(t)
+			opsSeedAtom(t, env.store, aR1, aR1Rev, "repository", &repoR1, "user_explicit", "r1", "secret", "", nowUS)
+
+			aR2 := opsMustAtomID(t)
+			aR2Rev := opsMustRevisionID(t)
+			opsSeedAtom(t, env.store, aR2, aR2Rev, "repository", &repoR2, "user_explicit", "r2", "clean", "", nowUS)
+
+			// Global Procedure supported by R1 atom via nested draft.support_revision_refs.
+			gProcR1 := opsMustProcID(t)
+			gProcR1Rev := opsMustRevisionID(t)
+			gProcR1JSON := expTestProcPayload(
+				t, gProcR1, gProcR1Rev, nil, model.GlobalScope(),
+				[]model.RevisionID{aR1Rev}, []string{obsR1.String()}, nowUS,
+			)
+			opsSeedProcedure(t, env.store, gProcR1, gProcR1Rev, "global", nil,
+				"active_probationary", "Global R1 Proc", "depends on R1", gProcR1JSON, nowUS)
+
+			// Clean Global Procedure supported by R2 atom.
+			gProcR2 := opsMustProcID(t)
+			gProcR2Rev := opsMustRevisionID(t)
+			gProcR2JSON := expTestProcPayload(
+				t, gProcR2, gProcR2Rev, nil, model.GlobalScope(),
+				[]model.RevisionID{aR2Rev}, []string{obsR2.String()}, nowUS,
+			)
+			opsSeedProcedure(t, env.store, gProcR2, gProcR2Rev, "global", nil,
+				"active_probationary", "Global R2 Proc", "depends on R2", gProcR2JSON, nowUS)
+
+			// Global Atoms supported by R1 vs R2 via supports_revision_refs.
+			gAtomR1 := opsMustAtomID(t)
+			gAtomR1Rev := opsMustRevisionID(t)
+			gAtomR1JSON := fmt.Sprintf(
+				`{"atom_id":%q,"revision_id":%q,"scope":{"kind":"global"},"supports_revision_refs":[%q]}`,
+				gAtomR1.String(), gAtomR1Rev.String(), aR1Rev.String(),
+			)
+			opsSeedAtom(t, env.store, gAtomR1, gAtomR1Rev, "global", nil,
+				"user_explicit", "g-r1", "depends on R1", gAtomR1JSON, nowUS)
+
+			gAtomR2 := opsMustAtomID(t)
+			gAtomR2Rev := opsMustRevisionID(t)
+			gAtomR2JSON := fmt.Sprintf(
+				`{"atom_id":%q,"revision_id":%q,"scope":{"kind":"global"},"supports_revision_refs":[%q]}`,
+				gAtomR2.String(), gAtomR2Rev.String(), aR2Rev.String(),
+			)
+			opsSeedAtom(t, env.store, gAtomR2, gAtomR2Rev, "global", nil,
+				"user_explicit", "g-r2", "depends on R2", gAtomR2JSON, nowUS)
+
+			// Baseline: all export cleanly while R1 and R2 are active.
+			expAssertStatus(t, env.svc, gProcR1.String(), ipc.HumanExportPublished, "baseline gProcR1")
+			expAssertStatus(t, env.svc, gProcR2.String(), ipc.HumanExportPublished, "baseline gProcR2")
+			expAssertStatus(t, env.svc, gAtomR1.String(), ipc.HumanExportPublished, "baseline gAtomR1")
+			expAssertStatus(t, env.svc, gAtomR2.String(), ipc.HumanExportPublished, "baseline gAtomR2")
+
+			tc.mutate(t, env, repoR1, aR1, aR1Rev)
+
+			// After R1 is disabled/revoked/forgotten/purged: R1-dependent globals MUST be Denied;
+			// clean R2 & R2-dependent globals STILL Publish!
+			expAssertStatus(t, env.svc, gProcR1.String(), ipc.HumanExportDenied, tc.name+" gProcR1")
+			expAssertStatus(t, env.svc, gAtomR1.String(), ipc.HumanExportDenied, tc.name+" gAtomR1")
+			expAssertStatus(t, env.svc, gProcR2.String(), ipc.HumanExportPublished, tc.name+" gProcR2")
+			expAssertStatus(t, env.svc, gAtomR2.String(), ipc.HumanExportPublished, tc.name+" gAtomR2")
+			expAssertStatus(t, env.svc, aR2.String(), ipc.HumanExportPublished, tc.name+" aR2")
+		})
+	}
+}
+
+func TestExportGlobalProposalNestedDependencyGates(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	repoR1 := opsMustRepoID(t)
+	repoR2 := opsMustRepoID(t)
+	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
+	opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
+
+	aR1 := opsMustAtomID(t)
+	aR1Rev := opsMustRevisionID(t)
+	opsSeedAtom(t, env.store, aR1, aR1Rev, "repository", &repoR1, "user_explicit", "r1", "secret", "", nowUS)
+
+	aR2 := opsMustAtomID(t)
+	aR2Rev := opsMustRevisionID(t)
+	opsSeedAtom(t, env.store, aR2, aR2Rev, "repository", &repoR2, "user_explicit", "r2", "clean", "", nowUS)
+
+	obs1 := model.SourceObservationIDFromDigest([32]byte{0x31})
+	obs2 := model.SourceObservationIDFromDigest([32]byte{0x32})
+
+	gPropAtomR1 := model.NewRevisionProposalID()
+	gPropAtomR1Rev := opsMustRevisionID(t)
+	gPropAtomR1JSON := expTestProposalPayload(
+		t, gPropAtomR1, gPropAtomR1Rev,
+		model.ProposalTargetAtom, model.ProposalOpCreate,
+		model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{
+				Operation: model.ProposalOpCreate,
+				Draft:     expTestAtomDraft(model.GlobalScope(), obs1, []model.RevisionID{aR1Rev}, nowUS),
+			},
+		},
+		[]string{obs1.String()}, nowUS,
+	)
+
+	gPropProcR1 := model.NewRevisionProposalID()
+	gPropProcR1Rev := opsMustRevisionID(t)
+	gPropProcR1JSON := expTestProposalPayload(
+		t, gPropProcR1, gPropProcR1Rev,
+		model.ProposalTargetProcedure, model.ProposalOpCreate,
+		model.ProposalPayload{
+			Kind: model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{
+				Operation: model.ProposalOpCreate,
+				Draft: &model.ProcedureDraft{
+					Scope:              model.GlobalScope(),
+					Title:              "Global Proc Prop",
+					Summary:            "depends on R1",
+					Kind:               model.ProcedureKindWorkflow,
+					When:               model.ProcedureWhen{Stage: "verify"},
+					ConditionIRVersion: 1,
+					ApplicabilityExpr:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+					AvoidExpr:          model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+					CompletionExpr:     model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+					Actions:            model.ProcedureActions{Stages: []string{"step 1"}},
+					Done: model.ProcedureDone{
+						Success: []string{"ok"},
+						Abort:   []string{"abort"},
+						Verify:  []string{"verify"},
+					},
+					EvidenceRefs:        []string{obs1.String()},
+					SupportRevisionRefs: []model.RevisionID{aR1Rev},
+				},
+			},
+		},
+		[]string{obs1.String()}, nowUS,
+	)
+
+	gPropAtomR2 := model.NewRevisionProposalID()
+	gPropAtomR2Rev := opsMustRevisionID(t)
+	gPropAtomR2JSON := expTestProposalPayload(
+		t, gPropAtomR2, gPropAtomR2Rev,
+		model.ProposalTargetAtom, model.ProposalOpCreate,
+		model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{
+				Operation: model.ProposalOpCreate,
+				Draft:     expTestAtomDraft(model.GlobalScope(), obs2, []model.RevisionID{aR2Rev}, nowUS),
+			},
+		},
+		[]string{obs2.String()}, nowUS,
+	)
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		for _, p := range []store.Proposal{
+			{
+				ProposalRevisionID: gPropAtomR1Rev.String(), ProposalID: gPropAtomR1.String(),
+				IsCurrent: true, TargetKind: "atom", Operation: "create", Status: "pending",
+				CreatedBy: "agent", ScopeKind: opsPtr("global"),
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: gPropAtomR1JSON,
+			},
+			{
+				ProposalRevisionID: gPropProcR1Rev.String(), ProposalID: gPropProcR1.String(),
+				IsCurrent: true, TargetKind: "procedure", Operation: "create", Status: "pending",
+				CreatedBy: "agent", ScopeKind: opsPtr("global"),
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: gPropProcR1JSON,
+			},
+			{
+				ProposalRevisionID: gPropAtomR2Rev.String(), ProposalID: gPropAtomR2.String(),
+				IsCurrent: true, TargetKind: "atom", Operation: "create", Status: "pending",
+				CreatedBy: "agent", ScopeKind: opsPtr("global"),
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: gPropAtomR2JSON,
+			},
+		} {
+			if err := tx.UpsertProposal(p); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed proposals: %v", err)
+	}
+
+	// Baseline: all 3 global proposals publish.
+	expAssertStatus(t, env.svc, gPropAtomR1.String(), ipc.HumanExportPublished, "baseline gPropAtomR1")
+	expAssertStatus(t, env.svc, gPropProcR1.String(), ipc.HumanExportPublished, "baseline gPropProcR1")
+	expAssertStatus(t, env.svc, gPropAtomR2.String(), ipc.HumanExportPublished, "baseline gPropAtomR2")
+
+	// Disable R1 -> R1-backed global proposals MUST be Denied; R2-backed global proposal still Publishes!
+	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 2, true, false, env.nowUS())
+	expAssertStatus(t, env.svc, gPropAtomR1.String(), ipc.HumanExportDenied, "disabled gPropAtomR1")
+	expAssertStatus(t, env.svc, gPropProcR1.String(), ipc.HumanExportDenied, "disabled gPropProcR1")
+	expAssertStatus(t, env.svc, gPropAtomR2.String(), ipc.HumanExportPublished, "disabled gPropAtomR2")
+
+	// Re-enable R1, then trust-revoke R1 -> STILL Denied!
+	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 3, false, true, env.nowUS())
+	expAssertStatus(t, env.svc, gPropAtomR1.String(), ipc.HumanExportDenied, "revoked gPropAtomR1")
+	expAssertStatus(t, env.svc, gPropProcR1.String(), ipc.HumanExportDenied, "revoked gPropProcR1")
+	expAssertStatus(t, env.svc, gPropAtomR2.String(), ipc.HumanExportPublished, "revoked gPropAtomR2")
+}
+
+func TestExportSemanticDigestWorkEpisodeAndTaskClosures(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	repoR1 := opsMustRepoID(t)
+	repoR2 := opsMustRepoID(t)
+	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
+	opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
+	repoR1Str := repoR1.String()
+	repoR2Str := repoR2.String()
+
+	obsR1 := model.SourceObservationIDFromDigest([32]byte{0x51})
+	srcR1 := model.SourceReceiptIDFromDigest([32]byte{0x51})
+	obsR2 := model.SourceObservationIDFromDigest([32]byte{0x52})
+	srcR2 := model.SourceReceiptIDFromDigest([32]byte{0x52})
+
+	taskR1 := model.NewTaskID()
+	taskR1Rev := opsMustRevisionID(t)
+	wsR1 := model.NewWorkstreamID()
+	wsR1Rev := opsMustRevisionID(t)
+	epR1 := model.NewWorkEpisodeID()
+	epR1Rev := opsMustRevisionID(t)
+
+	taskR2 := model.NewTaskID()
+	taskR2Rev := opsMustRevisionID(t)
+	wsR2 := model.NewWorkstreamID()
+	wsR2Rev := opsMustRevisionID(t)
+	epR2 := model.NewWorkEpisodeID()
+	epR2Rev := opsMustRevisionID(t)
+
+	digR1 := model.NewSemanticDigestID()
+	digR2 := model.NewSemanticDigestID()
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertSourceRecord(store.SourceRecord{
+			SourceObservationID: obsR1.String(), SourceReceiptID: srcR1.String(),
+			SourceInstanceID: "si:r1", SourceRevision: "rev:1", SourceRecordIdentity: "rid:r1",
+			SourceSessionRef: "sess:r1", SourceKind: "codex_session", ObservationRole: "user",
+			ArchiveMode: "exact", SourceSequence: 1, CasRef: "blake3:r1",
+			EventTimeUS: nowUS, RecordedAtUS: nowUS, RepositoryID: &repoR1Str,
+			ReceiptJSON: `{}`, ObservationJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertSourceRecord(store.SourceRecord{
+			SourceObservationID: obsR2.String(), SourceReceiptID: srcR2.String(),
+			SourceInstanceID: "si:r2", SourceRevision: "rev:1", SourceRecordIdentity: "rid:r2",
+			SourceSessionRef: "sess:r2", SourceKind: "codex_session", ObservationRole: "user",
+			ArchiveMode: "exact", SourceSequence: 1, CasRef: "blake3:r2",
+			EventTimeUS: nowUS, RecordedAtUS: nowUS, RepositoryID: &repoR2Str,
+			ReceiptJSON: `{}`, ObservationJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		for _, tk := range []store.Task{
+			{
+				RevisionID: taskR1Rev.String(), TaskID: taskR1.String(), IsCurrent: true,
+				Lifecycle: "active", CanonicalGoal: "R1 task",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+			},
+			{
+				RevisionID: taskR2Rev.String(), TaskID: taskR2.String(), IsCurrent: true,
+				Lifecycle: "active", CanonicalGoal: "R2 task",
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+			},
+		} {
+			if err := tx.UpsertTask(tk); err != nil {
+				return err
+			}
+		}
+		for _, ws := range []store.Workstream{
+			{
+				RevisionID: wsR1Rev.String(), WorkstreamID: wsR1.String(), IsCurrent: true,
+				TaskID: taskR1.String(), RepositoryID: &repoR1Str, Status: "active", PayloadJSON: `{}`,
+			},
+			{
+				RevisionID: wsR2Rev.String(), WorkstreamID: wsR2.String(), IsCurrent: true,
+				TaskID: taskR2.String(), RepositoryID: &repoR2Str, Status: "active", PayloadJSON: `{}`,
+			},
+		} {
+			if err := tx.UpsertWorkstream(ws); err != nil {
+				return err
+			}
+		}
+		// WorkEpisode with repository_id = NULL, linked to R1 ONLY via workstream_id + task_id!
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID: epR1Rev.String(), EpisodeID: epR1.String(), IsCurrent: true,
+			TaskID: taskR1.String(), WorkstreamID: wsR1.String(), RepositoryID: nil,
+			LifecycleStatus: "open", BoundaryStatus: "provisional",
+			SourceWatermark: 1, SemanticWatermark: 1,
+			OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID: epR2Rev.String(), EpisodeID: epR2.String(), IsCurrent: true,
+			TaskID: taskR2.String(), WorkstreamID: wsR2.String(), RepositoryID: nil,
+			LifecycleStatus: "open", BoundaryStatus: "provisional",
+			SourceWatermark: 1, SemanticWatermark: 1,
+			OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		// SemanticDigest with repository_id = NULL, referencing R1 source_observation via selected_direct_refs!
+		if err := tx.UpsertSemanticDigest(store.SemanticDigest{
+			SemanticDigestID: digR1.String(), Status: "deterministic_only",
+			TriggerKind: "source_messages", FromWatermark: 0, ToWatermark: 1,
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: fmt.Sprintf(`{"semantic_digest_id":%q,"selected_direct_refs":[%q]}`,
+				digR1.String(), obsR1.String()),
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertSemanticDigest(store.SemanticDigest{
+			SemanticDigestID: digR2.String(), Status: "deterministic_only",
+			TriggerKind: "source_messages", FromWatermark: 0, ToWatermark: 1,
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: fmt.Sprintf(`{"semantic_digest_id":%q,"selected_direct_refs":[%q]}`,
+				digR2.String(), obsR2.String()),
+		})
+	}); err != nil {
+		t.Fatalf("seed digest/episode/task fixtures: %v", err)
+	}
+
+	// Baseline: all publish while both repos are active.
+	expAssertStatus(t, env.svc, digR1.String(), ipc.HumanExportPublished, "baseline digR1")
+	expAssertStatus(t, env.svc, epR1.String(), ipc.HumanExportPublished, "baseline epR1")
+	expAssertStatus(t, env.svc, taskR1.String(), ipc.HumanExportPublished, "baseline taskR1")
+	expAssertStatus(t, env.svc, digR2.String(), ipc.HumanExportPublished, "baseline digR2")
+	expAssertStatus(t, env.svc, epR2.String(), ipc.HumanExportPublished, "baseline epR2")
+	expAssertStatus(t, env.svc, taskR2.String(), ipc.HumanExportPublished, "baseline taskR2")
+
+	// Disable R1 -> digR1 (selected_direct_refs->obsR1), epR1 (workstream_id->wsR1), and taskR1 (workstream->R1)
+	// MUST all be Denied, while clean R2 equivalents still Publish!
+	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 2, true, false, env.nowUS())
+	expAssertStatus(t, env.svc, digR1.String(), ipc.HumanExportDenied, "disabled digR1")
+	expAssertStatus(t, env.svc, epR1.String(), ipc.HumanExportDenied, "disabled epR1")
+	expAssertStatus(t, env.svc, taskR1.String(), ipc.HumanExportDenied, "disabled taskR1")
+	expAssertStatus(t, env.svc, digR2.String(), ipc.HumanExportPublished, "disabled digR2")
+	expAssertStatus(t, env.svc, epR2.String(), ipc.HumanExportPublished, "disabled epR2")
+	expAssertStatus(t, env.svc, taskR2.String(), ipc.HumanExportPublished, "disabled taskR2")
+
+	// Purge R1 (physically deleting obsR1, wsR1, epR1, taskR1) -> digR1 MUST STILL be Denied while R2 publishes!
+	if _, err := env.store.PurgeRepository(ctx, store.PurgeRepositoryRequest{
+		RepositoryID:       repoR1.String(),
+		RepositoryRevision: 2,
+		RecordedAtUS:       env.nowUS(),
+	}); err != nil {
+		t.Fatalf("PurgeRepository(R1): %v", err)
+	}
+	expAssertStatus(t, env.svc, digR1.String(), ipc.HumanExportDenied, "purged digR1")
+	expAssertStatus(t, env.svc, digR2.String(), ipc.HumanExportPublished, "purged digR2")
+	expAssertStatus(t, env.svc, epR2.String(), ipc.HumanExportPublished, "purged epR2")
+	expAssertStatus(t, env.svc, taskR2.String(), ipc.HumanExportPublished, "purged taskR2")
+}
+
+func TestExportCoreMembershipAndProcedureRepairGates(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	repoR1 := opsMustRepoID(t)
+	repoR2 := opsMustRepoID(t)
+	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
+	opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
+
+	aR1 := opsMustAtomID(t)
+	aR1Rev := opsMustRevisionID(t)
+	opsSeedAtom(t, env.store, aR1, aR1Rev, "repository", &repoR1, "user_explicit", "r1", "secret", "", nowUS)
+
+	aR2 := opsMustAtomID(t)
+	aR2Rev := opsMustRevisionID(t)
+	opsSeedAtom(t, env.store, aR2, aR2Rev, "repository", &repoR2, "user_explicit", "r2", "clean", "", nowUS)
+
+	obs1 := model.SourceObservationIDFromDigest([32]byte{0x61})
+	obs2 := model.SourceObservationIDFromDigest([32]byte{0x62})
+
+	// Procedure merge proposal referencing R1 procedure via payload.procedure.merged_revision_refs.
+	pR1 := opsMustProcID(t)
+	pR1Rev := opsMustRevisionID(t)
+	opsSeedProcedure(t, env.store, pR1, pR1Rev, "repository", &repoR1,
+		"active_probationary", "R1 Proc", "local R1",
+		expTestProcPayload(t, pR1, pR1Rev, nil, model.RepositoryScope(repoR1), nil, []string{obs1.String()}, nowUS), nowUS)
+
+	pR2 := opsMustProcID(t)
+	pR2Rev := opsMustRevisionID(t)
+	opsSeedProcedure(t, env.store, pR2, pR2Rev, "repository", &repoR2,
+		"active_probationary", "R2 Proc", "local R2",
+		expTestProcPayload(t, pR2, pR2Rev, nil, model.RepositoryScope(repoR2), nil, []string{obs2.String()}, nowUS), nowUS)
+
+	mergeRevs := []model.RevisionID{pR1Rev, pR2Rev}
+	if mergeRevs[0] > mergeRevs[1] {
+		mergeRevs[0], mergeRevs[1] = mergeRevs[1], mergeRevs[0]
+	}
+	mergePropID := model.NewRevisionProposalID()
+	mergePropRev := opsMustRevisionID(t)
+	mergeTarget := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: pR2}
+	mergeProp := model.RevisionProposal{
+		ProposalID:         mergePropID,
+		ProposalRevisionID: mergePropRev,
+		TargetKind:         model.ProposalTargetProcedure,
+		TargetID:           &mergeTarget,
+		BaseRevisionID:     &pR2Rev,
+		Operation:          model.ProposalOpMerge,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{
+				Operation: model.ProposalOpMerge,
+				Draft: &model.ProcedureDraft{
+					Scope:               model.GlobalScope(),
+					Title:               "Merged Global",
+					Summary:             "merged",
+					Kind:                model.ProcedureKindWorkflow,
+					When:                model.ProcedureWhen{Stage: "verify"},
+					ConditionIRVersion:  1,
+					ApplicabilityExpr:   model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+					AvoidExpr:           model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+					CompletionExpr:      model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+					Actions:             model.ProcedureActions{Stages: []string{"step 1"}},
+					Done:                model.ProcedureDone{Success: []string{"ok"}, Abort: []string{"no"}, Verify: []string{"check"}},
+					EvidenceRefs:        []string{obs2.String()},
+					SupportRevisionRefs: []model.RevisionID{aR2Rev},
+				},
+				MergedRevisionRefs: mergeRevs,
+			},
+		},
+		EvidenceRefs:     []string{obs2.String()},
+		SourceCohortRefs: []string{obs2.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		Status:           model.ProposalStatusPending,
+		CreatedBy:        model.ProposalCreatedByAgent,
+		CreatedAtUS:      nowUS,
+	}
+	if err := mergeProp.Seal(); err != nil {
+		t.Fatalf("Seal mergeProp: %v", err)
+	}
+	mergePropRaw, err := codec.MarshalCanonical(mergeProp)
+	if err != nil {
+		t.Fatalf("MarshalCanonical mergeProp: %v", err)
+	}
+
+	// CoreMembership proposal referencing R1 atom via payload.core_membership.atom_revision_id.
+	cmPropID := model.NewRevisionProposalID()
+	cmPropRev := opsMustRevisionID(t)
+	cmPropJSON := expTestProposalPayload(
+		t, cmPropID, cmPropRev,
+		model.ProposalTargetCoreMembership, model.ProposalOpCreate,
+		model.ProposalPayload{
+			Kind: model.ProposalTargetCoreMembership,
+			CoreMembership: &model.CoreMembershipProposalPayload{
+				Action:         model.CoreActionCreate,
+				AtomRevisionID: aR1Rev,
+				ScopeIdentity:  model.GlobalCoreScope(),
+			},
+		},
+		[]string{obs1.String()}, nowUS,
+	)
+
+	// Repaired Global Procedure: v1 depended on aR1Rev, v2 replaced support with clean aR2Rev.
+	repProc := opsMustProcID(t)
+	repProcV1 := opsMustRevisionID(t)
+	repProcV2 := opsMustRevisionID(t)
+	repV1JSON := expTestProcPayload(
+		t, repProc, repProcV1, nil, model.GlobalScope(),
+		[]model.RevisionID{aR1Rev}, []string{obs1.String()}, nowUS,
+	)
+	repV2JSON := expTestProcPayload(
+		t, repProc, repProcV2, &repProcV1, model.GlobalScope(),
+		[]model.RevisionID{aR2Rev}, []string{obs2.String()}, nowUS+1,
+	)
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertProposal(store.Proposal{
+			ProposalRevisionID: mergePropRev.String(), ProposalID: mergePropID.String(),
+			IsCurrent: true, TargetKind: "procedure", TargetID: opsPtr(pR2.String()),
+			BaseRevisionID: opsPtr(pR2Rev.String()), Operation: "merge", Status: "pending",
+			CreatedBy: "agent", ScopeKind: opsPtr("global"),
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: string(mergePropRaw),
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertProposal(store.Proposal{
+			ProposalRevisionID: cmPropRev.String(), ProposalID: cmPropID.String(),
+			IsCurrent: true, TargetKind: "core_membership", Operation: "create", Status: "pending",
+			CreatedBy: "agent", ScopeKind: opsPtr("global"),
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: cmPropJSON,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertProcedure(store.Procedure{
+			RevisionID: repProcV1.String(), ProcedureID: repProc.String(), IsCurrent: false,
+			ScopeKind: "global", PublicationState: "superseded", SupportState: opsPtr("insufficient"),
+			Title: "Repaired Proc", Summary: "old", CreatedAtUS: nowUS, OccurredAtUS: nowUS,
+			IngestedAtUS: nowUS, PayloadJSON: repV1JSON,
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertProcedure(store.Procedure{
+			RevisionID: repProcV2.String(), ProcedureID: repProc.String(), IsCurrent: true,
+			ScopeKind: "global", PublicationState: "active_probationary", SupportState: opsPtr("valid"),
+			Title: "Repaired Proc", Summary: "repaired with R2", CreatedAtUS: nowUS + 1,
+			OccurredAtUS: nowUS + 1, IngestedAtUS: nowUS + 1, PayloadJSON: repV2JSON,
+		})
+	}); err != nil {
+		t.Fatalf("seed core/merge/repair fixtures: %v", err)
+	}
+
+	// Disable R1 -> mergeProp (merged_revision_refs->pR1Rev) and cmProp (atom_revision_id->aR1Rev) MUST be Denied,
+	// while WebSupportRepair successor repProc (v2 supported cleanly by aR2Rev) still Publishes!
+	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 2, true, false, env.nowUS())
+	expAssertStatus(t, env.svc, mergePropID.String(), ipc.HumanExportDenied, "disabled mergeProp")
+	expAssertStatus(t, env.svc, cmPropID.String(), ipc.HumanExportDenied, "disabled cmProp")
+	expAssertStatus(t, env.svc, repProc.String(), ipc.HumanExportPublished, "repaired proc v2")
 }
