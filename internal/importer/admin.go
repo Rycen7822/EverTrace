@@ -18,13 +18,16 @@ import (
 	"github.com/google/uuid"
 )
 
+var errAuditRequestExists = errors.New("importer: governance audit request_id already exists")
+
 // Admin implements AdminService for idempotent manual QueueImport and RevokeAccess
 // operations (cap 16 sources per call, 2s deadline, aligned with session_import/admin.rs).
 type Admin struct {
 	deps *Dependencies
 
-	mu      sync.Mutex
-	results map[string]adminCachedResult
+	mu       sync.Mutex
+	results  map[string]adminCachedResult
+	inflight map[string]*adminInflightCall
 }
 
 type adminCachedResult struct {
@@ -33,13 +36,28 @@ type adminCachedResult struct {
 	result     AdminBatchResult
 }
 
+type adminInflightCall struct {
+	done chan struct{}
+}
+
+type adminStoreFlightKey struct {
+	st        *store.Store
+	requestID string
+}
+
+var (
+	adminStoreFlightsMu sync.Mutex
+	adminStoreFlights   = make(map[adminStoreFlightKey]*adminInflightCall)
+)
+
 var _ AdminService = (*Admin)(nil)
 
 // NewAdmin constructs an AdminService backed by deps.
 func NewAdmin(deps *Dependencies) *Admin {
 	return &Admin{
-		deps:    deps,
-		results: make(map[string]adminCachedResult),
+		deps:     deps,
+		results:  make(map[string]adminCachedResult),
+		inflight: make(map[string]*adminInflightCall),
 	}
 }
 
@@ -68,26 +86,36 @@ func (a *Admin) runBatch(ctx context.Context, action, requestID string, rawKeys 
 	}
 
 	keys := dedupeOrderedStrings(rawKeys)
-
-	// Check in-memory idempotency cache first.
-	a.mu.Lock()
-	if cached, ok := a.results[requestID]; ok {
-		a.mu.Unlock()
-		if cached.action != action || !slices.Equal(cached.sourceKeys, keys) {
-			return AdminBatchResult{}, ErrConflict
-		}
-		res := cached.result
-		res.Replayed = true
-		return res, nil
+	if len(keys) == 0 {
+		return AdminBatchResult{}, ErrInvalidCommand
 	}
-	a.mu.Unlock()
 
-	// Check persistent governance_audit_events table for cross-restart idempotency.
+	// Serialize concurrent calls for the same requestID on this Admin instance
+	// and check the in-memory idempotency cache before touching SQLite.
+	flight, cached, hit, err := a.acquireFlight(ctx, action, requestID, keys)
+	if err != nil {
+		return AdminBatchResult{}, err
+	}
+	if hit {
+		return cached, nil
+	}
+	defer a.releaseFlight(requestID, flight)
+
+	// Serialize concurrent calls for the same requestID across separate Admin
+	// instances sharing the same Store so persisted audit checks never race.
+	storeFlight, err := acquireAdminStoreFlight(ctx, a.deps.Store, requestID)
+	if err != nil {
+		return AdminBatchResult{}, err
+	}
+	defer releaseAdminStoreFlight(a.deps.Store, requestID, storeFlight)
+
+	// Check persistent governance_audit_events table across ALL actions for
+	// cross-restart idempotency and cross-action collision rejection.
 	if persisted, found, err := a.lookupPersistedResult(ctx, action, requestID, keys); err != nil {
 		return AdminBatchResult{}, err
 	} else if found {
-		persisted.Replayed = true
-		return persisted, nil
+		a.cacheResult(requestID, action, keys, persisted)
+		return cloneReplayedAdminBatchResult(persisted), nil
 	}
 
 	deadline := time.Now().Add(AdminBatchDeadline)
@@ -114,11 +142,22 @@ func (a *Admin) runBatch(ctx context.Context, action, requestID string, rawKeys 
 			err       error
 		)
 		if action == "queue_import" {
-			didChange, err = a.queueOne(ctx, key)
+			didChange, err = a.queueOne(ctx, requestID, key)
 		} else {
-			didChange, err = a.revokeOne(ctx, key)
+			didChange, err = a.revokeOne(ctx, requestID, key)
 		}
 		if err != nil {
+			if errors.Is(err, errAuditRequestExists) {
+				if len(changed) == 0 {
+					if persisted, found, lerr := a.lookupPersistedResult(ctx, action, requestID, keys); lerr != nil {
+						return AdminBatchResult{}, lerr
+					} else if found {
+						a.cacheResult(requestID, action, keys, persisted)
+						return cloneReplayedAdminBatchResult(persisted), nil
+					}
+				}
+				return AdminBatchResult{}, ErrConflict
+			}
 			if errors.Is(err, ErrUnavailable) || errors.Is(err, store.ErrNotFound) {
 				unavailable = append(unavailable, key)
 				continue
@@ -147,26 +186,112 @@ func (a *Admin) runBatch(ctx context.Context, action, requestID string, rawKeys 
 	}
 
 	if err := a.persistResult(ctx, action, requestID, keys, res); err != nil {
+		if errors.Is(err, ErrConflict) && len(changed) == 0 {
+			if persisted, found, lerr := a.lookupPersistedResult(ctx, action, requestID, keys); lerr == nil && found {
+				a.cacheResult(requestID, action, keys, persisted)
+				return cloneReplayedAdminBatchResult(persisted), nil
+			}
+		}
 		return AdminBatchResult{}, err
 	}
 
-	a.mu.Lock()
-	a.results[requestID] = adminCachedResult{
-		action:     action,
-		sourceKeys: keys,
-		result:     res,
-	}
-	a.mu.Unlock()
-
-	return res, nil
+	a.cacheResult(requestID, action, keys, res)
+	return cloneAdminBatchResult(res), nil
 }
 
-func (a *Admin) queueOne(ctx context.Context, sourceKey string) (bool, error) {
+func (a *Admin) acquireFlight(
+	ctx context.Context,
+	action, requestID string,
+	keys []string,
+) (*adminInflightCall, AdminBatchResult, bool, error) {
+	for {
+		a.mu.Lock()
+		if cached, ok := a.results[requestID]; ok {
+			a.mu.Unlock()
+			if cached.action != action || !slices.Equal(cached.sourceKeys, keys) {
+				return nil, AdminBatchResult{}, false, ErrConflict
+			}
+			return nil, cloneReplayedAdminBatchResult(cached.result), true, nil
+		}
+		if existing, ok := a.inflight[requestID]; ok {
+			a.mu.Unlock()
+			select {
+			case <-existing.done:
+				continue
+			case <-ctx.Done():
+				return nil, AdminBatchResult{}, false, ctx.Err()
+			}
+		}
+		if a.inflight == nil {
+			a.inflight = make(map[string]*adminInflightCall)
+		}
+		flight := &adminInflightCall{done: make(chan struct{})}
+		a.inflight[requestID] = flight
+		a.mu.Unlock()
+		return flight, AdminBatchResult{}, false, nil
+	}
+}
+
+func (a *Admin) releaseFlight(requestID string, flight *adminInflightCall) {
+	a.mu.Lock()
+	if a.inflight[requestID] == flight {
+		delete(a.inflight, requestID)
+	}
+	a.mu.Unlock()
+	close(flight.done)
+}
+
+func (a *Admin) cacheResult(requestID, action string, keys []string, res AdminBatchResult) {
+	stored := cloneAdminBatchResult(res)
+	stored.Replayed = false
+	a.mu.Lock()
+	if a.results == nil {
+		a.results = make(map[string]adminCachedResult)
+	}
+	a.results[requestID] = adminCachedResult{
+		action:     action,
+		sourceKeys: append([]string(nil), keys...),
+		result:     stored,
+	}
+	a.mu.Unlock()
+}
+
+func acquireAdminStoreFlight(ctx context.Context, st *store.Store, requestID string) (*adminInflightCall, error) {
+	key := adminStoreFlightKey{st: st, requestID: requestID}
+	for {
+		adminStoreFlightsMu.Lock()
+		if existing, ok := adminStoreFlights[key]; ok {
+			adminStoreFlightsMu.Unlock()
+			select {
+			case <-existing.done:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		flight := &adminInflightCall{done: make(chan struct{})}
+		adminStoreFlights[key] = flight
+		adminStoreFlightsMu.Unlock()
+		return flight, nil
+	}
+}
+
+func releaseAdminStoreFlight(st *store.Store, requestID string, flight *adminInflightCall) {
+	key := adminStoreFlightKey{st: st, requestID: requestID}
+	adminStoreFlightsMu.Lock()
+	if adminStoreFlights[key] == flight {
+		delete(adminStoreFlights, key)
+	}
+	adminStoreFlightsMu.Unlock()
+	close(flight.done)
+}
+
+func (a *Admin) queueOne(ctx context.Context, requestID, sourceKey string) (bool, error) {
 	for attempt := 0; attempt < maxRepoViewRetries; attempt++ {
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
-		didChange, err := a.queueOneOnce(ctx, sourceKey)
+		didChange, err := a.queueOneOnce(ctx, requestID, sourceKey)
 		if errors.Is(err, errRepoViewStale) {
 			continue
 		}
@@ -175,7 +300,7 @@ func (a *Admin) queueOne(ctx context.Context, sourceKey string) (bool, error) {
 	return false, ErrUnavailable
 }
 
-func (a *Admin) queueOneOnce(ctx context.Context, sourceKey string) (bool, error) {
+func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (bool, error) {
 	var (
 		sess *store.Session
 		wm   *store.SourceWatermark
@@ -309,6 +434,11 @@ func (a *Admin) queueOneOnce(ctx context.Context, sourceKey string) (bool, error
 	nowUS := a.deps.nowUS()
 	didChange := false
 	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if exists, err := auditRequestExistsTx(tx, requestID); err != nil {
+			return err
+		} else if exists {
+			return errAuditRequestExists
+		}
 		// Re-read the live session row inside WithWriteTx to avoid clobbering
 		// concurrent metadata/file/revocation/purge transitions.
 		live, err := getLiveSessionTx(tx, sourceKey)
@@ -412,9 +542,14 @@ func (a *Admin) queueOneOnce(ctx context.Context, sourceKey string) (bool, error
 	return didChange, nil
 }
 
-func (a *Admin) revokeOne(ctx context.Context, sourceKey string) (bool, error) {
+func (a *Admin) revokeOne(ctx context.Context, requestID, sourceKey string) (bool, error) {
 	didChange := false
 	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if exists, err := auditRequestExistsTx(tx, requestID); err != nil {
+			return err
+		} else if exists {
+			return errAuditRequestExists
+		}
 		live, err := getLiveSessionTx(tx, sourceKey)
 		if err != nil {
 			return err
@@ -479,14 +614,46 @@ type adminAuditPayload struct {
 	Result     AdminBatchResult `json:"result"`
 }
 
-func (a *Admin) lookupPersistedResult(ctx context.Context, action, requestID string, keys []string) (AdminBatchResult, bool, error) {
+func auditRequestExistsTx(tx *store.Tx, requestID string) (bool, error) {
+	stmt, _, err := tx.Conn().Prepare(
+		`SELECT 1 FROM governance_audit_events WHERE request_id = ? LIMIT 1`,
+	)
+	if err != nil {
+		return false, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, requestID)
+	if stmt.Step() {
+		return true, nil
+	}
+	return false, stmt.Err()
+}
+
+func adminAuditTargetID(keys []string) string {
+	if len(keys) == 1 {
+		return keys[0]
+	}
+	return "batch"
+}
+
+func (a *Admin) lookupPersistedResult(
+	ctx context.Context,
+	action, requestID string,
+	keys []string,
+) (AdminBatchResult, bool, error) {
 	var (
-		found   bool
-		act     string
-		payload string
+		found      bool
+		act        string
+		targetKind string
+		targetID   string
+		payload    string
 	)
 	err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT action, payload_json FROM governance_audit_events WHERE request_id = ?`)
+		stmt, _, err := rx.Conn().Prepare(`
+			SELECT action, target_kind, target_id, payload_json
+			FROM governance_audit_events
+			WHERE request_id = ?
+		`)
 		if err != nil {
 			return err
 		}
@@ -495,20 +662,28 @@ func (a *Admin) lookupPersistedResult(ctx context.Context, action, requestID str
 		if stmt.Step() {
 			found = true
 			act = stmt.ColumnText(0)
-			payload = stmt.ColumnText(1)
+			targetKind = stmt.ColumnText(1)
+			targetID = stmt.ColumnText(2)
+			payload = stmt.ColumnText(3)
 		}
 		return stmt.Err()
 	})
 	if err != nil || !found {
 		return AdminBatchResult{}, false, err
 	}
+	if act != action || targetKind != "session" || targetID != adminAuditTargetID(keys) {
+		return AdminBatchResult{}, false, ErrConflict
+	}
 	var doc adminAuditPayload
 	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
 		return AdminBatchResult{}, false, ErrCorrupt
 	}
-	if act != action || !slices.Equal(doc.SourceKeys, keys) {
+	if !slices.Equal(doc.SourceKeys, keys) {
 		return AdminBatchResult{}, false, ErrConflict
 	}
+	doc.Result.Changed = nonNilStrings(doc.Result.Changed)
+	doc.Result.Unavailable = nonNilStrings(doc.Result.Unavailable)
+	doc.Result.Remaining = nonNilStrings(doc.Result.Remaining)
 	return doc.Result, true, nil
 }
 
@@ -524,10 +699,7 @@ func (a *Admin) persistResult(ctx context.Context, action, requestID string, key
 	if err != nil {
 		return err
 	}
-	targetID := "batch"
-	if len(keys) == 1 {
-		targetID = keys[0]
-	}
+	targetID := adminAuditTargetID(keys)
 	return a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
 			AuditID:      "audit:" + u.String(),
@@ -545,6 +717,31 @@ func (a *Admin) persistResult(ctx context.Context, action, requestID string, key
 		}
 		return err
 	})
+}
+
+func cloneAdminBatchResult(res AdminBatchResult) AdminBatchResult {
+	return AdminBatchResult{
+		Status:      res.Status,
+		Changed:     cloneStringsNonNil(res.Changed),
+		Unavailable: cloneStringsNonNil(res.Unavailable),
+		Remaining:   cloneStringsNonNil(res.Remaining),
+		Replayed:    res.Replayed,
+	}
+}
+
+func cloneReplayedAdminBatchResult(res AdminBatchResult) AdminBatchResult {
+	out := cloneAdminBatchResult(res)
+	out.Replayed = true
+	return out
+}
+
+func cloneStringsNonNil(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }
 
 func dedupeOrderedStrings(in []string) []string {
