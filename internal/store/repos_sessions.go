@@ -1,7 +1,9 @@
 package store
 
 import (
+	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -604,6 +606,7 @@ type SourceCatalogQuery struct {
 	SessionIDPrefix  string // >= 4 chars prefix match
 	RepositoryID     string
 	WorktreeID       string
+	TaskID           string
 	Host             string
 }
 
@@ -629,6 +632,88 @@ func parseSourceCatalogCursor(cursor string) (int64, string, error) {
 		return 0, "", fmt.Errorf("%w: invalid source_catalog cursor timestamp", ErrInvalidInput)
 	}
 	return ts, key, nil
+}
+
+func (r *ReadTx) resolveTaskRequestRootSources(taskID string) (instIDs, sessIDs []string, err error) {
+	if r == nil || r.conn == nil || taskID == "" {
+		return nil, nil, nil
+	}
+	tStmt, _, err := r.conn.Prepare(`SELECT payload_json FROM tasks WHERE task_id = ? AND is_current = 1`)
+	if err != nil {
+		return nil, nil, err
+	}
+	tStmt.BindText(1, taskID)
+	refSet := make(map[string]struct{})
+	for tStmt.Step() {
+		var tp struct {
+			RequestRootRefs []string `json:"request_root_refs"`
+		}
+		if json.Unmarshal([]byte(tStmt.ColumnText(0)), &tp) == nil {
+			for _, ref := range tp.RequestRootRefs {
+				if ref != "" {
+					refSet[ref] = struct{}{}
+				}
+			}
+		}
+	}
+	tErr := tStmt.Err()
+	tStmt.Close()
+	if tErr != nil || len(refSet) == 0 {
+		return nil, nil, tErr
+	}
+
+	refs := make([]string, 0, len(refSet))
+	for ref := range refSet {
+		refs = append(refs, ref)
+	}
+	sort.Strings(refs)
+
+	instSet := make(map[string]struct{})
+	sessSet := make(map[string]struct{})
+	const batchSize = 64
+	for start := 0; start < len(refs); start += batchSize {
+		end := min(start+batchSize, len(refs))
+		batch := refs[start:end]
+		ph := strings.Repeat("?,", len(batch))
+		ph = ph[:len(ph)-1]
+		sStmt, _, err := r.conn.Prepare(`
+			SELECT DISTINCT source_instance_id, source_session_ref
+			FROM source_records
+			WHERE source_observation_id IN (` + ph + `) OR source_receipt_id IN (` + ph + `)
+		`)
+		if err != nil {
+			return nil, nil, err
+		}
+		idx := 1
+		for range 2 {
+			for _, ref := range batch {
+				sStmt.BindText(idx, ref)
+				idx++
+			}
+		}
+		for sStmt.Step() {
+			if v := sStmt.ColumnText(0); v != "" {
+				instSet[v] = struct{}{}
+			}
+			if v := sStmt.ColumnText(1); v != "" {
+				sessSet[v] = struct{}{}
+			}
+		}
+		sErr := sStmt.Err()
+		sStmt.Close()
+		if sErr != nil {
+			return nil, nil, sErr
+		}
+	}
+	for id := range instSet {
+		instIDs = append(instIDs, id)
+	}
+	for id := range sessSet {
+		sessIDs = append(sessIDs, id)
+	}
+	sort.Strings(instIDs)
+	sort.Strings(sessIDs)
+	return instIDs, sessIDs, nil
 }
 
 // ListSourceCatalog (Query #8): ordered by (updated_at_us DESC, source_key ASC),
@@ -687,6 +772,57 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 	if q.WorktreeID != "" {
 		conds = append(conds, `s.resolved_worktree_id = ?`)
 		args = append(args, q.WorktreeID)
+	}
+	if q.TaskID != "" {
+		taskConds := []string{
+			`EXISTS (` +
+				`SELECT 1 FROM source_records sr_t WHERE sr_t.task_id = ?` +
+				` AND (sr_t.source_instance_id = COALESCE(s.source_instance_id, s.source_key)` +
+				` OR sr_t.source_session_ref = s.session_id))`,
+			`EXISTS (` +
+				`SELECT 1 FROM episode_sessions es_t` +
+				` JOIN work_episodes ep_t ON ep_t.episode_id = es_t.episode_id AND ep_t.is_current = 1` +
+				` WHERE ep_t.task_id = ? AND es_t.session_id = s.session_id)`,
+			`EXISTS (` +
+				`SELECT 1 FROM work_attempts wa_t` +
+				` JOIN episode_sessions es_a ON es_a.episode_id = wa_t.episode_id` +
+				` WHERE wa_t.task_id = ? AND wa_t.episode_id IS NOT NULL AND es_a.session_id = s.session_id)`,
+			`EXISTS (` +
+				`SELECT 1 FROM work_bindings wb_t` +
+				` JOIN episode_sessions es_b ON es_b.episode_id = wb_t.episode_id` +
+				` WHERE wb_t.primary_task_id = ? AND wb_t.episode_id IS NOT NULL AND es_b.session_id = s.session_id)`,
+			`EXISTS (` +
+				`SELECT 1 FROM workstreams ws_t` +
+				` JOIN work_episodes ep_w ON ep_w.workstream_id = ws_t.workstream_id AND ep_w.is_current = 1` +
+				` JOIN episode_sessions es_w ON es_w.episode_id = ep_w.episode_id` +
+				` WHERE ws_t.task_id = ? AND es_w.session_id = s.session_id)`,
+			`EXISTS (` +
+				`SELECT 1 FROM semantic_digests sd_t` +
+				` WHERE sd_t.task_id = ?` +
+				` AND sd_t.source_instance_id = COALESCE(s.source_instance_id, s.source_key))`,
+		}
+		args = append(args, q.TaskID, q.TaskID, q.TaskID, q.TaskID, q.TaskID, q.TaskID)
+		reqInsts, reqSesses, rErr := r.resolveTaskRequestRootSources(q.TaskID)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if len(reqInsts) > 0 {
+			ph := strings.Repeat("?,", len(reqInsts))
+			ph = ph[:len(ph)-1]
+			taskConds = append(taskConds, `COALESCE(s.source_instance_id, s.source_key) IN (`+ph+`)`)
+			for _, id := range reqInsts {
+				args = append(args, id)
+			}
+		}
+		if len(reqSesses) > 0 {
+			ph := strings.Repeat("?,", len(reqSesses))
+			ph = ph[:len(ph)-1]
+			taskConds = append(taskConds, `s.session_id IN (`+ph+`)`)
+			for _, id := range reqSesses {
+				args = append(args, id)
+			}
+		}
+		conds = append(conds, `(`+strings.Join(taskConds, ` OR `)+`)`)
 	}
 	if q.Host != "" {
 		conds = append(conds, `s.host = ?`)

@@ -460,6 +460,26 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 				return nil
 			}
 		case "task":
+			tStmt, _, tErr := rx.Conn().Prepare(`
+				SELECT EXISTS (SELECT 1 FROM tasks WHERE task_id = ? AND is_current = 1)
+			`)
+			if tErr != nil {
+				return tErr
+			}
+			tStmt.BindText(1, q.Selection.TaskID)
+			var taskExists int64
+			if tStmt.Step() {
+				taskExists = tStmt.ColumnInt64(0)
+			}
+			stepErr := tStmt.Err()
+			tStmt.Close()
+			if stepErr != nil {
+				return stepErr
+			}
+			if taskExists == 0 {
+				catalogState = "missing"
+				return nil
+			}
 			ok, aErr := isTaskReadableTx(rx, q.Selection.TaskID)
 			if aErr != nil {
 				return aErr
@@ -480,6 +500,7 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 			UnassignedOnly:   q.UnassignedOnly || q.Selection.Kind == "unassigned",
 			RepositoryID:     q.Selection.RepositoryID,
 			WorktreeID:       q.Selection.WorktreeID,
+			TaskID:           q.Selection.TaskID,
 		}
 		if q.SessionID != nil {
 			if len(*q.SessionID) >= 4 {
