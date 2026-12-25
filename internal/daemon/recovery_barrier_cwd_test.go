@@ -1,0 +1,367 @@
+//go:build linux
+
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"evertrace/internal/hostwire"
+	"evertrace/internal/ipc"
+	"evertrace/internal/model"
+	"evertrace/internal/store"
+)
+
+func TestDaemonRecoveryBarrierResolvesTargetPathWhenHookCwdDiffers(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	env := newTestDaemonEnv(t, "")
+	parentDir := filepath.Join(env.root, "workspace")
+	repoA := filepath.Join(parentDir, "repo-a")
+	repoB := filepath.Join(parentDir, "repo-b")
+	unadmittedDir := filepath.Join(parentDir, "unadmitted")
+	for _, dir := range []string{repoA, repoB, unadmittedDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	initDirtyRepo := func(dir, initial, modified string) {
+		t.Helper()
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+				"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+			}
+		}
+		runGit("init", "-q")
+		filePath := filepath.Join(dir, "hello.txt")
+		if err := os.WriteFile(filePath, []byte(initial), 0o600); err != nil {
+			t.Fatalf("write initial hello.txt: %v", err)
+		}
+		runGit("add", "hello.txt")
+		runGit("commit", "-q", "-m", "init")
+		if err := os.WriteFile(filePath, []byte(modified), 0o600); err != nil {
+			t.Fatalf("modify hello.txt: %v", err)
+		}
+	}
+
+	initDirtyRepo(repoA, "a-v1\n", "a-v2-dirty\n")
+	initDirtyRepo(repoB, "b-v1\n", "b-v2-dirty\n")
+
+	symlinkRepoA := filepath.Join(parentDir, "symlink-repo-a")
+	if err := os.Symlink(repoA, symlinkRepoA); err != nil {
+		t.Fatalf("symlink repoA: %v", err)
+	}
+
+	repoAID := model.NewRepositoryID()
+	wtAID := model.NewWorktreeID()
+	repoBID := model.NewRepositoryID()
+	wtBID := model.NewWorktreeID()
+
+	admitWorktree := func(st *store.Store, rID model.RepositoryID, wID model.WorktreeID, dir string) {
+		t.Helper()
+		var gitStat syscall.Stat_t
+		if err := syscall.Lstat(filepath.Join(dir, ".git"), &gitStat); err != nil {
+			t.Fatalf("stat %s/.git: %v", dir, err)
+		}
+		nowUS := time.Now().UnixMicro()
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       rID.String(),
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CommonDirDev:       int64(gitStat.Dev),
+				CommonDirIno:       int64(gitStat.Ino),
+				CurrentPath:        dir,
+				RecordedAtUS:       nowUS,
+				PayloadJSON:        `{}`,
+			}); err != nil {
+				return err
+			}
+			return tx.UpsertWorktree(store.Worktree{
+				WorktreeID:       wID.String(),
+				WorktreeRevision: 1,
+				IsCurrent:        true,
+				RepositoryID:     rID.String(),
+				Kind:             "main",
+				Lifecycle:        "active",
+				CurrentPath:      &dir,
+				RecordedAtUS:     nowUS,
+				PayloadJSON:      `{}`,
+			})
+		}); err != nil {
+			t.Fatalf("admit %s: %v", dir, err)
+		}
+	}
+
+	{
+		st, err := store.OpenWriter(env.dataDir)
+		if err != nil {
+			t.Fatalf("pre-open store: %v", err)
+		}
+		admitWorktree(st, repoAID, wtAID, repoA)
+		admitWorktree(st, repoBID, wtBID, repoB)
+		_ = st.Close()
+	}
+
+	d, _, _ := startTestDaemon(t, env, Options{
+		RecoveryAdapterManifestID: "manifest-barrier-cwd-test",
+	})
+
+	hookBin := filepath.Join(t.TempDir(), "evertrace-hook")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", hookBin, "../../cmd/evertrace-hook")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build evertrace-hook: %v\n%s", err, out)
+	}
+	snapPath := hostwire.SnapshotPath(d.DataDir())
+
+	bundleCountForWT := func(wtID model.WorktreeID) int {
+		t.Helper()
+		var cnt int
+		err := d.Store().WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`
+				SELECT COUNT(*) FROM recovery_bundles
+				WHERE worktree_id = ? AND status = 'complete'
+			`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.BindText(1, wtID.String())
+			if stmt.Step() {
+				cnt = int(stmt.ColumnInt64(0))
+			}
+			return stmt.Err()
+		})
+		if err != nil {
+			t.Fatalf("count recovery bundles: %v", err)
+		}
+		return cnt
+	}
+
+	runHook := func(procCwd string, payload map[string]any) string {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		cmd := exec.Command(hookBin, "--runtime-snapshot", snapPath)
+		cmd.Dir = procCwd
+		cmd.Stdin = bytes.NewReader(raw)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("run evertrace-hook in %s: %v stderr=%q", procCwd, err, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected hook stderr: %q", stderr.String())
+		}
+		return stdout.String()
+	}
+
+	const convID = "1ef42da6-2578-4c43-856c-b2f85c301c23"
+
+	// 1. BUG-006 exact repro: Pi PreToolUse `bash` `git reset --hard` with payload cwd=repoA
+	// while hook OS cwd=parentDir MUST capture a real recovery bundle (bundlesDelta >= 1).
+	before := bundleCountForWT(wtAID)
+	out := runHook(parentDir, map[string]any{
+		"host_kind": "pi", "cwd": repoA, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "bug006-pi",
+		"tool_input": map[string]any{"command": "git reset --hard"}, "tool_name": "bash",
+		"tool_use_id": "call_pi_reset", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("Pi reset with parent OS cwd expected allow after capture, got %q", out)
+	}
+	if after := bundleCountForWT(wtAID); after != before+1 {
+		t.Fatalf("Pi reset with parent OS cwd bundlesDelta = %d, want 1 (before=%d after=%d)", after-before, before, after)
+	}
+
+	// 2. Pi PreToolUse `cd repo-a && git reset --hard` with payload cwd=parentDir and OS cwd=parentDir.
+	before = bundleCountForWT(wtAID)
+	out = runHook(parentDir, map[string]any{
+		"host_kind": "pi", "cwd": parentDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "bug006-pi",
+		"tool_input": map[string]any{"command": "cd repo-a && git reset --hard"}, "tool_name": "bash",
+		"tool_use_id": "call_pi_cd", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("Pi cd reset expected allow after capture, got %q", out)
+	}
+	if after := bundleCountForWT(wtAID); after != before+1 {
+		t.Fatalf("Pi cd reset bundlesDelta = %d, want 1", after-before)
+	}
+
+	// 3. AGY PreToolUse `edit_file` targeting repo-a/hello.txt while payload cwd=parentDir & OS cwd=parentDir.
+	before = bundleCountForWT(wtAID)
+	out = runHook(parentDir, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": convID, "cwd": parentDir, "stepIdx": 1,
+		"toolCall": map[string]any{
+			"id": "call_agy_edit", "name": "edit_file",
+			"args": map[string]any{"Path": filepath.Join(repoA, "hello.txt")},
+		},
+	})
+	if !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("AGY edit_file expected allow after capture, got %q", out)
+	}
+	if after := bundleCountForWT(wtAID); after != before+1 {
+		t.Fatalf("AGY edit_file bundlesDelta = %d, want 1", after-before)
+	}
+
+	// 4. AGY PreToolUse `write_file` creating a brand-new file in a not-yet-created subdir of repo-a.
+	before = bundleCountForWT(wtAID)
+	out = runHook(parentDir, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": convID, "cwd": parentDir, "stepIdx": 2,
+		"toolCall": map[string]any{
+			"id": "call_agy_write", "name": "write_file",
+			"args": map[string]any{"Path": filepath.Join(repoA, "new-sub", "brand-new.txt")},
+		},
+	})
+	if !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("AGY write_file expected allow after capture, got %q", out)
+	}
+	if after := bundleCountForWT(wtAID); after != before+1 {
+		t.Fatalf("AGY write_file bundlesDelta = %d, want 1", after-before)
+	}
+
+	// 5. Symlinked target path pointing to repoA resolves via EvalSymlinks and captures repoA.
+	before = bundleCountForWT(wtAID)
+	out = runHook(parentDir, map[string]any{
+		"host_kind": "pi", "cwd": symlinkRepoA, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "bug006-pi",
+		"tool_input": map[string]any{"command": "git reset --hard"}, "tool_name": "bash",
+		"tool_use_id": "call_pi_symlink", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("symlink repoA reset expected allow after capture, got %q", out)
+	}
+	if after := bundleCountForWT(wtAID); after != before+1 {
+		t.Fatalf("symlink repoA bundlesDelta = %d, want 1", after-before)
+	}
+
+	// 6. Unadmitted non-repo path behaves cleanly: ErrNotAdmitted -> allow with 0 bundles captured.
+	beforeA, beforeB := bundleCountForWT(wtAID), bundleCountForWT(wtBID)
+	out = runHook(parentDir, map[string]any{
+		"host_kind": "pi", "cwd": unadmittedDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "bug006-pi",
+		"tool_input": map[string]any{"command": "git reset --hard"}, "tool_name": "bash",
+		"tool_use_id": "call_unadmitted", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("unadmitted path expected allow, got %q", out)
+	}
+	if bundleCountForWT(wtAID) != beforeA || bundleCountForWT(wtBID) != beforeB {
+		t.Fatalf("unadmitted path must not create recovery bundles: A=%d->%d B=%d->%d",
+			beforeA, bundleCountForWT(wtAID), beforeB, bundleCountForWT(wtBID))
+	}
+
+	// 7. Cross-worktree destructive shell command spanning repoA AND repoB MUST fail closed (deny).
+	out = runHook(parentDir, map[string]any{
+		"host_kind": "pi", "cwd": parentDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "bug006-pi",
+		"tool_input": map[string]any{"command": "cd repo-a && git reset --hard && cd ../repo-b && git reset --hard"},
+		"tool_name": "bash", "tool_use_id": "call_cross_wt", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Fatalf("cross-worktree command must fail closed (deny), got %q", out)
+	}
+
+	// 8. When an admitted worktree is targeted and barrier capture fails (e.g. fence busy),
+	// hook MUST fail closed (deny) rather than silently allowing.
+	releaseFence, err := d.recoverySvc.Fence().TryAcquire(wtAID)
+	if err != nil {
+		t.Fatalf("TryAcquire wtA fence: %v", err)
+	}
+	out = runHook(parentDir, map[string]any{
+		"host_kind": "pi", "cwd": repoA, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "bug006-pi",
+		"tool_input": map[string]any{"command": "git reset --hard"}, "tool_name": "bash",
+		"tool_use_id": "call_fenced", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	releaseFence()
+	if !strings.Contains(out, `"permissionDecision":"deny"`) {
+		t.Fatalf("fenced admitted worktree must fail closed (deny), got %q", out)
+	}
+
+	// 9. Direct daemon handler checks:
+	// - Wrong peer UID (SO_PEERCRED mismatch) MUST be rejected even with an admitted TargetPath.
+	// - Unadmitted TargetPath with non-admitted peer cwd MUST return ErrorUntrusted.
+	// - Legacy omitted TargetPath with admitted /proc/<pid>/cwd still resolves cleanly.
+	locAdmitted := ipc.RecoveryBarrierLocator{
+		SpoolRecordID:            "spool-uid-check",
+		RecoveryCaptureRequestID: model.NewRecoveryCaptureRequestID(),
+		PendingRevisionID:        model.NewRevisionID(),
+		TargetPath:               repoA,
+	}
+	wrongUID := &ipc.ConnContext{
+		ClientKind: ipc.ClientHook,
+		PeerCred: &ipc.PeerCredentials{
+			PID: int32(os.Getpid()),
+			UID: uint32(os.Geteuid()) + 1,
+		},
+	}
+	if _, err := d.handleRecoveryBarrier(context.Background(), wrongUID, locAdmitted); err == nil {
+		t.Fatal("expected handleRecoveryBarrier to reject mismatched peer UID")
+	} else if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
+		t.Fatalf("mismatched peer UID err = %v, want ErrorUntrusted", err)
+	}
+
+	// Direct UDS check: unadmitted TargetPath returns ipc.ErrNotAdmitted cleanly.
+	hook, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientHook, 5*time.Second)
+	if err != nil {
+		t.Fatalf("Connect hook: %v", err)
+	}
+	defer hook.Close()
+
+	_, err = hook.RequestRecoveryBarrier(context.Background(), ipc.RecoveryBarrierLocator{
+		SpoolRecordID:            "spool-unadmitted",
+		RecoveryCaptureRequestID: model.NewRecoveryCaptureRequestID(),
+		PendingRevisionID:        model.NewRevisionID(),
+		TargetPath:               unadmittedDir,
+	})
+	if !errors.Is(err, ipc.ErrNotAdmitted) {
+		t.Fatalf("unadmitted TargetPath err = %v, want ipc.ErrNotAdmitted", err)
+	}
+
+	// Legacy omitted TargetPath resolves via /proc/<pid>/cwd when hook OS cwd IS in repoB.
+	beforeB = bundleCountForWT(wtBID)
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd: %v", err)
+	}
+	if err := os.Chdir(repoB); err != nil {
+		t.Fatalf("Chdir repoB: %v", err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	termLegacy, err := hook.RequestRecoveryBarrier(context.Background(), ipc.RecoveryBarrierLocator{
+		SpoolRecordID:            "spool-legacy-proc-cwd",
+		RecoveryCaptureRequestID: model.NewRecoveryCaptureRequestID(),
+		PendingRevisionID:        model.NewRevisionID(),
+	})
+	if err != nil || termLegacy.Status != ipc.RecoveryRequestComplete || termLegacy.RecoveryBundleID == nil {
+		t.Fatalf("legacy omitted TargetPath failed: term=%+v err=%v", termLegacy, err)
+	}
+	if afterB := bundleCountForWT(wtBID); afterB != beforeB+1 {
+		t.Fatalf("legacy omitted TargetPath bundlesDelta = %d, want 1", afterB-beforeB)
+	}
+}

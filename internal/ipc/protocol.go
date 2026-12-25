@@ -1003,6 +1003,8 @@ type RecoveryBarrierLocator struct {
 	SpoolRecordID            string                         `json:"spool_record_id"`
 	RecoveryCaptureRequestID model.RecoveryCaptureRequestID `json:"recovery_capture_request_id"`
 	PendingRevisionID        model.RevisionID               `json:"pending_revision_id"`
+	TargetPath               string                         `json:"target_path,omitempty"`
+	TargetPaths              []string                       `json:"target_paths,omitempty"`
 }
 
 func (l RecoveryBarrierLocator) Validate() bool {
@@ -1014,6 +1016,17 @@ func (l RecoveryBarrierLocator) Validate() bool {
 		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
 			b == '-' || b == '_' || b == ':' || b == '.'
 		if !ok {
+			return false
+		}
+	}
+	if l.TargetPath != "" && !isValidLexicalAbsPath(l.TargetPath, 4096) {
+		return false
+	}
+	if len(l.TargetPaths) > MaxRecoveryBarrierTargetPaths {
+		return false
+	}
+	for _, p := range l.TargetPaths {
+		if !isValidLexicalAbsPath(p, 4096) {
 			return false
 		}
 	}

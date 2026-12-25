@@ -1204,3 +1204,71 @@ func TestExtractPendingMcpReturnSkipsUntrackedProcedures(t *testing.T) {
 		t.Fatalf("ackedRev = %+v, want [[%s]]", ackedRev, trackedRev)
 	}
 }
+
+func TestRecoveryBarrierLocatorTargetPathWireAndValidation(t *testing.T) {
+	reqID := model.NewRecoveryCaptureRequestID()
+	revID := model.NewRevisionID()
+
+	// 1. Legacy locator omitting TargetPath / TargetPaths preserves exact backward wire format.
+	legacy := RecoveryBarrierLocator{
+		SpoolRecordID:            "rec:legacy",
+		RecoveryCaptureRequestID: reqID,
+		PendingRevisionID:        revID,
+	}
+	if !legacy.Validate() {
+		t.Fatal("legacy locator must validate")
+	}
+	rawLegacy, err := codec.MarshalCanonical(legacy)
+	if err != nil {
+		t.Fatalf("MarshalCanonical legacy: %v", err)
+	}
+	if strings.Contains(string(rawLegacy), "target_path") {
+		t.Fatalf("legacy locator must omit target_path/target_paths, got %s", rawLegacy)
+	}
+	var decodedLegacy RecoveryBarrierLocator
+	if err := codec.UnmarshalStrict(rawLegacy, &decodedLegacy); err != nil {
+		t.Fatalf("UnmarshalStrict legacy: %v", err)
+	}
+	if decodedLegacy.TargetPath != "" || len(decodedLegacy.TargetPaths) != 0 {
+		t.Fatalf("decoded legacy target fields should be empty, got %+v", decodedLegacy)
+	}
+
+	// 2. Locator carrying TargetPath and TargetPaths round-trips cleanly.
+	withTargets := RecoveryBarrierLocator{
+		SpoolRecordID:            "rec:targets",
+		RecoveryCaptureRequestID: reqID,
+		PendingRevisionID:        revID,
+		TargetPath:               "/work/repo-a",
+		TargetPaths:              []string{"/work/repo-a", "/work/repo-b/file.txt"},
+	}
+	if !withTargets.Validate() {
+		t.Fatal("locator with valid target paths must validate")
+	}
+	rawWith, err := codec.MarshalCanonical(withTargets)
+	if err != nil {
+		t.Fatalf("MarshalCanonical withTargets: %v", err)
+	}
+	var decodedWith RecoveryBarrierLocator
+	if err := codec.UnmarshalStrict(rawWith, &decodedWith); err != nil {
+		t.Fatalf("UnmarshalStrict withTargets: %v", err)
+	}
+	if decodedWith.TargetPath != withTargets.TargetPath || len(decodedWith.TargetPaths) != 2 ||
+		decodedWith.TargetPaths[0] != "/work/repo-a" || decodedWith.TargetPaths[1] != "/work/repo-b/file.txt" {
+		t.Fatalf("decoded withTargets mismatch: %+v", decodedWith)
+	}
+
+	// 3. Invalid target paths fail Validate().
+	badCases := []RecoveryBarrierLocator{
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPath: "relative/path"},
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPath: "/work/../etc"},
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPath: "/work/\nctrl"},
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPaths: []string{"/work/ok", "rel/bad"}},
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPaths: []string{""}},
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPaths: make([]string, MaxRecoveryBarrierTargetPaths+1)},
+	}
+	for i, tc := range badCases {
+		if tc.Validate() {
+			t.Fatalf("badCases[%d] unexpectedly validated: %+v", i, tc)
+		}
+	}
+}

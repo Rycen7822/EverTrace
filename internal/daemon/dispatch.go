@@ -848,6 +848,9 @@ func (d *Daemon) handleRecoveryBarrier(
 	cc *ipc.ConnContext,
 	loc ipc.RecoveryBarrierLocator,
 ) (ipc.RecoveryTerminalResponse, error) {
+	if cc == nil || cc.PeerCred == nil || cc.PeerCred.PID <= 0 || cc.PeerCred.UID != uint32(os.Geteuid()) {
+		return ipc.RecoveryTerminalResponse{}, model.NewError(model.ErrorUntrusted, "unauthorized recovery barrier peer")
+	}
 	if d.recoveryPaused.Load() {
 		return ipc.RecoveryTerminalResponse{}, model.NewError(model.ErrorMaintenanceMode, "recovery paused for maintenance")
 	}
@@ -907,12 +910,12 @@ func (d *Daemon) handleRecoveryBarrier(
 		}
 		worktreeRoot = wtPath
 	} else {
-		rID, wtID, wtPath, ok, err := d.resolveAdmittedWorktreeForPeer(ctx, cc)
+		rID, wtID, wtPath, ok, err := d.resolveAdmittedWorktreeForPeer(ctx, cc, loc)
 		if err != nil {
 			return ipc.RecoveryTerminalResponse{}, err
 		}
 		if !ok {
-			return ipc.RecoveryTerminalResponse{}, model.NewError(model.ErrorUntrusted, "peer cwd is not in an admitted worktree")
+			return ipc.RecoveryTerminalResponse{}, model.NewError(model.ErrorUntrusted, "target path and peer cwd are not in an admitted worktree")
 		}
 		repoID = rID
 		worktreeID = wtID
@@ -930,6 +933,12 @@ func (d *Daemon) handleRecoveryBarrier(
 		NowUs:             d.nowUS(),
 	})
 	if err != nil {
+		if errors.Is(err, recovery.ErrNotAdmitted) {
+			// Target worktree was already resolved as admitted in DB; failing
+			// capture/confinement here must fail closed rather than returning
+			// ErrorUntrusted (which hooks treat as unadmitted allow).
+			return ipc.RecoveryTerminalResponse{}, model.NewError(model.ErrorInternal, err.Error())
+		}
 		return ipc.RecoveryTerminalResponse{}, mapRecoveryErr(err)
 	}
 	bid := resp.BundleID
@@ -1038,25 +1047,96 @@ func (d *Daemon) loadActiveWorktreePath(ctx context.Context, wtID model.Worktree
 	return path, found, nil
 }
 
+type admittedWorktreeEntry struct {
+	repoID model.RepositoryID
+	wtID   model.WorktreeID
+	root   string
+}
+
 func (d *Daemon) resolveAdmittedWorktreeForPeer(
 	ctx context.Context,
 	cc *ipc.ConnContext,
+	loc ipc.RecoveryBarrierLocator,
 ) (model.RepositoryID, model.WorktreeID, string, bool, error) {
-	if cc == nil || cc.PeerCred == nil || cc.PeerCred.PID <= 0 {
+	if cc == nil || cc.PeerCred == nil || cc.PeerCred.PID <= 0 || cc.PeerCred.UID != uint32(os.Geteuid()) {
 		return "", "", "", false, nil
 	}
+
+	worktrees, err := d.loadActiveAdmittedWorktrees(ctx)
+	if err != nil {
+		return "", "", "", false, err
+	}
+	if len(worktrees) == 0 {
+		return "", "", "", false, nil
+	}
+
+	// 1. Prefer validated hook target path(s), canonicalized via EvalSymlinks and
+	// matched strictly against active admitted worktrees in the daemon's DB.
+	candidates := make([]string, 0, len(loc.TargetPaths)+1)
+	if len(loc.TargetPaths) > 0 {
+		candidates = append(candidates, loc.TargetPaths...)
+	}
+	if loc.TargetPath != "" {
+		dup := false
+		for _, c := range candidates {
+			if c == loc.TargetPath {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			candidates = append(candidates, loc.TargetPath)
+		}
+	}
+	if len(candidates) > 0 {
+		var matched *admittedWorktreeEntry
+		for _, rawTarget := range candidates {
+			canon, ok := canonicalizeExistingBarrierPath(rawTarget)
+			if !ok {
+				continue
+			}
+			wt, found, ambiguous := matchDeepestAdmittedWorktree(canon, worktrees)
+			if ambiguous {
+				return "", "", "", false, model.NewError(model.ErrorScopeUnresolved, "ambiguous admitted worktree match for recovery target")
+			}
+			if !found {
+				continue
+			}
+			if matched == nil {
+				cp := wt
+				matched = &cp
+			} else if matched.wtID != wt.wtID {
+				return "", "", "", false, model.NewError(model.ErrorScopeUnresolved, "recovery barrier targets span multiple admitted worktrees")
+			}
+		}
+		if matched != nil {
+			return matched.repoID, matched.wtID, matched.root, true, nil
+		}
+	}
+
+	// 2. Fallback to kernel-observed /proc/<pid>/cwd when target path is omitted
+	// or did not match an admitted worktree.
 	peerCwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", cc.PeerCred.PID))
 	if err != nil || peerCwd == "" {
 		return "", "", "", false, nil
 	}
-	peerCwd = filepath.Clean(peerCwd)
+	resolvedPeerCwd, err := filepath.EvalSymlinks(filepath.Clean(peerCwd))
+	if err != nil || resolvedPeerCwd == "" {
+		return "", "", "", false, nil
+	}
+	wt, found, ambiguous := matchDeepestAdmittedWorktree(filepath.Clean(resolvedPeerCwd), worktrees)
+	if ambiguous {
+		return "", "", "", false, model.NewError(model.ErrorScopeUnresolved, "ambiguous admitted worktree match for peer cwd")
+	}
+	if !found {
+		return "", "", "", false, nil
+	}
+	return wt.repoID, wt.wtID, wt.root, true, nil
+}
 
-	var (
-		bestRepo model.RepositoryID
-		bestWT   model.WorktreeID
-		bestRoot string
-	)
-	err = d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+func (d *Daemon) loadActiveAdmittedWorktrees(ctx context.Context) ([]admittedWorktreeEntry, error) {
+	var out []admittedWorktreeEntry
+	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		stmt, _, err := rx.Conn().Prepare(`
 			SELECT w.repository_id, w.worktree_id, w.current_path
 			FROM worktrees w
@@ -1072,31 +1152,77 @@ func (d *Daemon) resolveAdmittedWorktreeForPeer(
 		}
 		defer stmt.Close()
 		for stmt.Step() {
-			rStr := stmt.ColumnText(0)
-			wStr := stmt.ColumnText(1)
-			root := filepath.Clean(stmt.ColumnText(2))
-			if peerCwd != root && !strings.HasPrefix(peerCwd, root+string(os.PathSeparator)) {
+			rID, rErr := model.ParseRepositoryID(stmt.ColumnText(0))
+			wID, wErr := model.ParseWorktreeID(stmt.ColumnText(1))
+			rawRoot := stmt.ColumnText(2)
+			if rErr != nil || wErr != nil || rawRoot == "" {
 				continue
 			}
-			if len(root) > len(bestRoot) {
-				rID, rErr := model.ParseRepositoryID(rStr)
-				wID, wErr := model.ParseWorktreeID(wStr)
-				if rErr == nil && wErr == nil {
-					bestRepo = rID
-					bestWT = wID
-					bestRoot = root
-				}
+			root := filepath.Clean(rawRoot)
+			if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != "" {
+				root = filepath.Clean(resolved)
 			}
+			out = append(out, admittedWorktreeEntry{
+				repoID: rID,
+				wtID:   wID,
+				root:   root,
+			})
 		}
 		return stmt.Err()
 	})
 	if err != nil {
-		return "", "", "", false, mapSubsystemErr(err)
+		return nil, mapSubsystemErr(err)
 	}
-	if bestRoot == "" {
-		return "", "", "", false, nil
+	return out, nil
+}
+
+func canonicalizeExistingBarrierPath(rawPath string) (string, bool) {
+	if !hwcodex.ValidLexicalAbsolutePath(rawPath) {
+		return "", false
 	}
-	return bestRepo, bestWT, bestRoot, true, nil
+	cur := filepath.Clean(rawPath)
+	for {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil && resolved != "" {
+			return filepath.Clean(resolved), true
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		cur = parent
+	}
+}
+
+func matchDeepestAdmittedWorktree(
+	canonPath string,
+	worktrees []admittedWorktreeEntry,
+) (admittedWorktreeEntry, bool, bool) {
+	var (
+		best  admittedWorktreeEntry
+		found bool
+		tied  bool
+	)
+	for _, wt := range worktrees {
+		if !hwcodex.PathHasPrefix(canonPath, wt.root) {
+			continue
+		}
+		switch {
+		case !found || len(wt.root) > len(best.root):
+			best = wt
+			found = true
+			tied = false
+		case len(wt.root) == len(best.root) && wt.wtID != best.wtID:
+			tied = true
+		}
+	}
+	if !found || tied {
+		return admittedWorktreeEntry{}, false, tied
+	}
+	return best, true, false
 }
 
 // --- Audit Idempotency Helpers ---

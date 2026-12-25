@@ -40,6 +40,9 @@ const (
 	// HumanPageLimit is the closed upper bound on governance page sizes.
 	HumanPageLimit uint16 = 64
 
+	// MaxRecoveryBarrierTargetPaths caps explicit target paths in RecoveryBarrierLocator.
+	MaxRecoveryBarrierTargetPaths = 256
+
 	// SocketFilename is the daemon Unix-domain socket basename.
 	SocketFilename = "evertraced-v1.sock"
 
@@ -148,7 +151,7 @@ func isLowerHex64(s string) bool {
 }
 
 func isValidLexicalAbsPath(p string, maxBytes int) bool {
-	if len(p) == 0 || len(p) > maxBytes || p[0] != '/' || hasControlChars(p) {
+	if len(p) == 0 || len(p) > maxBytes || p[0] != '/' || !utf8.ValidString(p) || hasControlChars(p) {
 		return false
 	}
 	// Reject "." and ".." path segments without allocating.

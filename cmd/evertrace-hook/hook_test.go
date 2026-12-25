@@ -1689,3 +1689,174 @@ func TestV5CaptureHookInputActiveRecoveryFailClosedAndCwd(t *testing.T) {
 		t.Fatalf("offline AGY v5 destructive with payload cwd != os.Getwd() must deny, got %q", out)
 	}
 }
+
+func TestRecoveryBarrierLocatorTargetPathExtraction(t *testing.T) {
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	parentDir := filepath.Join(root, "parent")
+	repoA := filepath.Join(parentDir, "repo-a")
+	repoB := filepath.Join(parentDir, "repo-b")
+	for _, d := range []string{dataDir, repoA, repoB} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		mu   sync.Mutex
+		locs []ipc.RecoveryBarrierLocator
+	)
+	startMockHookDaemon(t, dataDir, ipc.Handlers{
+		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+			if cmd.Kind != ipc.CommandRecoveryBarrier || cmd.RecoveryBarrier == nil {
+				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
+			}
+			mu.Lock()
+			locs = append(locs, *cmd.RecoveryBarrier)
+			mu.Unlock()
+			bid := model.NewRecoveryBundleID()
+			return ipc.Response{
+				Kind: ipc.ResponseRecoveryTerminal,
+				RecoveryTerminal: &ipc.RecoveryTerminalResponse{
+					RecoveryCaptureRequestID: cmd.RecoveryBarrier.RecoveryCaptureRequestID,
+					PendingRevisionID:        cmd.RecoveryBarrier.PendingRevisionID,
+					TerminalRevisionID:       model.NewRevisionID(),
+					Status:                   ipc.RecoveryRequestComplete,
+					RecoveryBundleID:         &bid,
+					DurableTerminalProven:    true,
+				},
+			}, nil
+		},
+	})
+
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, hostwire.RecoveryGateActive, hostwire.RecallCueGateDisabled, 1_000)
+	snapPath := hostwire.SnapshotPath(dataDir)
+	if err := snap.Publish(snapPath); err != nil {
+		t.Fatal(err)
+	}
+
+	runInParent := func(payload []byte) string {
+		t.Helper()
+		cmd := exec.Command(compiledHookBinary(t), "--runtime-snapshot", snapPath)
+		cmd.Dir = parentDir
+		cmd.Stdin = bytes.NewReader(payload)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("hook exec failed: %v stderr=%q", err, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %q", stderr.String())
+		}
+		return stdout.String()
+	}
+
+	// 1. Pi native PreToolUse bash with payload cwd=repoA while process cwd=parentDir.
+	piReset := mustJSON(t, map[string]any{
+		"host_kind": "pi", "cwd": repoA, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "sess-cwd",
+		"tool_input": map[string]any{"command": "git reset --hard"}, "tool_name": "bash",
+		"tool_use_id": "call_1", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if out := runInParent(piReset); !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("pi reset out = %q", out)
+	}
+
+	// 2. Pi native PreToolUse bash `cd repo-a && git reset --hard` from parentDir.
+	piCdReset := mustJSON(t, map[string]any{
+		"host_kind": "pi", "cwd": parentDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "sess-cwd",
+		"tool_input": map[string]any{"command": "cd repo-a && git reset --hard"}, "tool_name": "bash",
+		"tool_use_id": "call_2", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if out := runInParent(piCdReset); !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("pi cd reset out = %q", out)
+	}
+
+	// 3. Pi native PreToolUse `edit` with relative path into repo-a from parentDir.
+	piEdit := mustJSON(t, map[string]any{
+		"host_kind": "pi", "cwd": parentDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "sess-cwd",
+		"tool_input": map[string]any{"path": "repo-a/hello.txt"}, "tool_name": "edit",
+		"tool_use_id": "call_3", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if out := runInParent(piEdit); !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("pi edit out = %q", out)
+	}
+
+	// 4. Pi native PreToolUse multi-repo bash carries both targets in TargetPaths.
+	piMulti := mustJSON(t, map[string]any{
+		"host_kind": "pi", "cwd": parentDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "sess-cwd",
+		"tool_input": map[string]any{"command": "cd repo-a && git reset --hard && cd ../repo-b && git clean -fd"},
+		"tool_name": "bash", "tool_use_id": "call_4", "transcript_path": nil, "turn_id": "turn-1",
+	})
+	if out := runInParent(piMulti); !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("pi multi out = %q", out)
+	}
+
+	// 5. AGY PreToolUse edit_file targeting repo-a/hello.txt with cwd=parentDir.
+	agyEdit := mustJSON(t, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": testConvID, "cwd": parentDir, "stepIdx": 1,
+		"toolCall": map[string]any{
+			"id": "agy_1", "name": "edit_file",
+			"args": map[string]any{"Path": filepath.Join(repoA, "hello.txt")},
+		},
+	})
+	if out := runInParent(agyEdit); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("agy edit_file out = %q", out)
+	}
+
+	// 6. AGY PreToolUse run_command with args.Cwd=repoA while payload cwd=parentDir.
+	agyRunCwd := mustJSON(t, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": testConvID, "cwd": parentDir, "stepIdx": 2,
+		"toolCall": map[string]any{
+			"id": "agy_2", "name": "run_command",
+			"args": map[string]any{"CommandLine": "git reset --hard", "Cwd": repoA},
+		},
+	})
+	if out := runInParent(agyRunCwd); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("agy run_command Cwd out = %q", out)
+	}
+
+	// 7. AGY PreToolUse run_command `cd repo-a && git reset --hard` from parentDir.
+	agyRunCd := mustJSON(t, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": testConvID, "cwd": parentDir, "stepIdx": 3,
+		"toolCall": map[string]any{
+			"id": "agy_3", "name": "run_command",
+			"args": map[string]any{"CommandLine": "cd repo-a && git reset --hard"},
+		},
+	})
+	if out := runInParent(agyRunCd); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("agy run_command cd out = %q", out)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(locs) != 7 {
+		t.Fatalf("expected 7 barrier locators, got %d: %+v", len(locs), locs)
+	}
+	wantSingle := []struct {
+		idx  int
+		path string
+	}{
+		{0, repoA},
+		{1, repoA},
+		{2, filepath.Join(repoA, "hello.txt")},
+		{4, filepath.Join(repoA, "hello.txt")},
+		{5, repoA},
+		{6, repoA},
+	}
+	for _, tc := range wantSingle {
+		if locs[tc.idx].TargetPath != tc.path || len(locs[tc.idx].TargetPaths) != 0 {
+			t.Errorf("locs[%d] = (TargetPath=%q, TargetPaths=%v), want (%q, nil)",
+				tc.idx, locs[tc.idx].TargetPath, locs[tc.idx].TargetPaths, tc.path)
+		}
+	}
+	if locs[3].TargetPath != repoA || len(locs[3].TargetPaths) != 2 ||
+		locs[3].TargetPaths[0] != repoA || locs[3].TargetPaths[1] != repoB {
+		t.Errorf("locs[3] multi = (TargetPath=%q, TargetPaths=%v), want (%q, [%q, %q])",
+			locs[3].TargetPath, locs[3].TargetPaths, repoA, repoA, repoB)
+	}
+}

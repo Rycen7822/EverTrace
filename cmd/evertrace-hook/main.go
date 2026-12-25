@@ -547,6 +547,11 @@ func checkPretoolBudgetOrBlock(
 	return false
 }
 
+type recoveryTargetHint struct {
+	targetPath  string
+	targetPaths []string
+}
+
 func blockingRecoveryPretool(
 	hostKind codex.NativeHostKind,
 	snap *hostwire.RuntimeSnapshot,
@@ -566,7 +571,135 @@ func blockingRecoveryPretool(
 	if !recoveryCandidateMatches(hostKind, snap, payload, observedCwd) {
 		return emitRecoveryAllow(hostKind, out)
 	}
-	return executeRecoveryBarrier(hostKind, snap, started, out)
+	target, ok := extractRecoveryTargetHint(hostKind, payload, observedCwd)
+	if !ok {
+		return emitRecoveryBlock(hostKind, out, denyReasonInvalidTool)
+	}
+	return executeRecoveryBarrier(hostKind, snap, target, started, out)
+}
+
+func extractRecoveryTargetHint(
+	hostKind codex.NativeHostKind,
+	payload string,
+	observedCwd string,
+) (recoveryTargetHint, bool) {
+	normCwd, ok := codex.NormalizeLexicalAbsolute(observedCwd)
+	if !ok {
+		return recoveryTargetHint{}, false
+	}
+	switch hostKind {
+	case codex.HostPi:
+		parsed, ok := pi.ParsePretoolPayload(payload)
+		if !ok {
+			return recoveryTargetHint{}, false
+		}
+		switch parsed.Kind {
+		case pi.PretoolBash:
+			return shellTargetHint(parsed.Command, normCwd)
+		case pi.PretoolCustomTool:
+			if target, ok := extractPiFileToolTarget(payload, parsed.ToolName, normCwd); ok {
+				return recoveryTargetHint{targetPath: target}, true
+			}
+			return recoveryTargetHint{targetPath: normCwd}, true
+		default:
+			return recoveryTargetHint{targetPath: normCwd}, true
+		}
+	case codex.HostAgy:
+		parsed, ok := agy.ParsePretoolPayload(payload)
+		if !ok {
+			return recoveryTargetHint{}, false
+		}
+		switch parsed.Kind {
+		case agy.PretoolRunCommand:
+			effectiveCwd := normCwd
+			if parsed.CommandCwd != "" {
+				effectiveCwd = parsed.CommandCwd
+			}
+			return shellTargetHint(parsed.Command, effectiveCwd)
+		case agy.PretoolMutationTool:
+			if parsed.TargetPath != "" {
+				return recoveryTargetHint{targetPath: parsed.TargetPath}, true
+			}
+			return recoveryTargetHint{targetPath: normCwd}, true
+		default:
+			return recoveryTargetHint{targetPath: normCwd}, true
+		}
+	default:
+		return recoveryTargetHint{targetPath: normCwd}, true
+	}
+}
+
+func shellTargetHint(command, effectiveCwd string) (recoveryTargetHint, bool) {
+	rawTargets := pi.ExtractMatchedSegmentTargets(command, effectiveCwd, nil)
+	if len(rawTargets) == 0 {
+		return recoveryTargetHint{targetPath: effectiveCwd}, true
+	}
+	seen := make(map[string]struct{}, len(rawTargets))
+	unique := make([]string, 0, len(rawTargets))
+	for _, raw := range rawTargets {
+		norm, ok := codex.NormalizeLexicalAbsolute(raw)
+		if !ok {
+			return recoveryTargetHint{}, false
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		unique = append(unique, norm)
+	}
+	if len(unique) == 0 {
+		return recoveryTargetHint{targetPath: effectiveCwd}, true
+	}
+	if len(unique) == 1 {
+		return recoveryTargetHint{targetPath: unique[0]}, true
+	}
+	if len(unique) > ipc.MaxRecoveryBarrierTargetPaths {
+		return recoveryTargetHint{}, false
+	}
+	return recoveryTargetHint{
+		targetPath:  unique[0],
+		targetPaths: unique,
+	}, true
+}
+
+func extractPiFileToolTarget(payload, toolName, normCwd string) (string, bool) {
+	switch toolName {
+	case "edit", "write", "edit_file", "write_file":
+	default:
+		return "", false
+	}
+	obj, err := jsonscan.DecodeExactJSONObject([]byte(payload))
+	if err != nil {
+		return "", false
+	}
+	rawInput, exists := obj["tool_input"]
+	if !exists {
+		return "", false
+	}
+	inputObj, err := jsonscan.DecodeExactJSONObject(rawInput)
+	if err != nil {
+		return "", false
+	}
+	for _, key := range []string{"path", "Path", "file_path"} {
+		rawPath, ok := inputObj[key]
+		if !ok {
+			continue
+		}
+		p, ok := jsonscan.DecodeJSONStringExact(rawPath)
+		if !ok || p == "" {
+			continue
+		}
+		resolved, ok := codex.ResolvePath(normCwd, p)
+		if !ok {
+			return "", false
+		}
+		norm, ok := codex.NormalizeLexicalAbsolute(resolved)
+		if !ok {
+			return "", false
+		}
+		return norm, true
+	}
+	return "", false
 }
 
 func recoveryCandidateMatches(
@@ -594,6 +727,7 @@ func recoveryCandidateMatches(
 func executeRecoveryBarrier(
 	hostKind codex.NativeHostKind,
 	snap *hostwire.RuntimeSnapshot,
+	target recoveryTargetHint,
 	started time.Time,
 	out flushWriter,
 ) error {
@@ -615,6 +749,8 @@ func executeRecoveryBarrier(
 		SpoolRecordID:            model.NewCaptureReceiptID().String(),
 		RecoveryCaptureRequestID: model.NewRecoveryCaptureRequestID(),
 		PendingRevisionID:        model.NewRevisionID(),
+		TargetPath:               target.targetPath,
+		TargetPaths:              target.targetPaths,
 	}
 	term, err := client.RequestRecoveryBarrier(ctx, loc)
 	if err != nil {
@@ -903,7 +1039,11 @@ func dispatchCapturePretoolRecovery(
 		if !recoveryCandidateMatches(codex.HostPi, snap, payload, cwd) {
 			return emitRecoveryAllow(codex.HostPi, out)
 		}
-		return executeRecoveryBarrier(codex.HostPi, snap, started, out)
+		target, ok := extractRecoveryTargetHint(codex.HostPi, payload, cwd)
+		if !ok {
+			return emitRecoveryBlock(codex.HostPi, out, denyReasonInvalidTool)
+		}
+		return executeRecoveryBarrier(codex.HostPi, snap, target, started, out)
 	}
 
 	parsed, ok := agy.ParsePretoolPayload(payload)
@@ -940,7 +1080,11 @@ func dispatchCapturePretoolRecovery(
 	if !recoveryCandidateMatches(codex.HostAgy, snap, payload, cwd) {
 		return emitRecoveryAllow(codex.HostAgy, out)
 	}
-	return executeRecoveryBarrier(codex.HostAgy, snap, started, out)
+	target, ok := extractRecoveryTargetHint(codex.HostAgy, payload, cwd)
+	if !ok {
+		return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
+	}
+	return executeRecoveryBarrier(codex.HostAgy, snap, target, started, out)
 }
 
 func extractPayloadToolName(obj map[string]json.RawMessage, checkToolCall bool) string {
