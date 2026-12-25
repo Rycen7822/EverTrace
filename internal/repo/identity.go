@@ -351,9 +351,13 @@ func resolveEstablished(
 	}
 
 	if len(identityMatches) == 0 {
+		repoRoot, ok := resolveMainRepositoryRoot(ev, root)
+		if !ok {
+			repoRoot = root
+		}
 		var pathMatches []RepositoryInstance
 		for _, r := range view.Repositories {
-			if r.CurrentPath == root {
+			if r.CurrentPath == repoRoot {
 				pathMatches = append(pathMatches, r)
 			}
 		}
@@ -494,22 +498,12 @@ func resolveExistingRepository(
 
 	// Probing a linked worktree MUST NOT trigger RepositoryMoved on the main repo:
 	// locate the main root via the worktree entry whose gitdir == common_dir.
-	repoRoot := root
-	if !equalOptString(ev.GitDir, ev.CommonDir) {
-		foundMain := false
-		for _, entry := range ev.WorktreeEntries {
-			if entry.GitDir != nil && equalOptString(entry.GitDir, ev.CommonDir) {
-				repoRoot = entry.Path
-				foundMain = true
-				break
-			}
-		}
-		if !foundMain {
-			if ev.CommonDir != nil && repository.GitCommonDirPath == *ev.CommonDir {
-				repoRoot = repository.CurrentPath
-			} else {
-				return RepositoryResolution{}, ErrInvalidEvidence
-			}
+	repoRoot, ok := resolveMainRepositoryRoot(ev, root)
+	if !ok {
+		if ev.CommonDir != nil && repository.GitCommonDirPath == *ev.CommonDir {
+			repoRoot = repository.CurrentPath
+		} else {
+			return RepositoryResolution{}, ErrInvalidEvidence
 		}
 	}
 
@@ -603,13 +597,17 @@ func createRepository(
 	if ev.CommonDirFilesystem == nil || !ev.ObjectFormat.Valid() || ev.CommonDir == nil {
 		return RepositoryResolution{}, ErrInvalidEvidence
 	}
+	repoRoot, ok := resolveMainRepositoryRoot(ev, root)
+	if !ok {
+		repoRoot = root
+	}
 	repoID := model.NewRepositoryID()
 	fsCopy := *ev.CommonDirFilesystem
 	repository := RepositoryInstance{
 		RepositoryID:         repoID,
 		RepositoryRevision:   1,
-		CurrentPath:          root,
-		PathHistory:          []PathObservation{pathObservation(root, ev)},
+		CurrentPath:          repoRoot,
+		PathHistory:          []PathObservation{pathObservation(repoRoot, ev)},
 		GitCommonDirPath:     *ev.CommonDir,
 		CommonDirFilesystem:  &fsCopy,
 		ObjectFormat:         ev.ObjectFormat,
@@ -1233,6 +1231,26 @@ func rebaseAdminPath(admin string, view *RepositoryCurrentView, repoID model.Rep
 		return newCommon + rest
 	}
 	return admin
+}
+
+// resolveMainRepositoryRoot resolves the repository's main checkout path from
+// probe evidence. When probing the main checkout (GitDir == CommonDir), that
+// path is worktreeRoot. When probing a linked worktree (GitDir != CommonDir),
+// it locates the non-prunable worktree entry whose GitDir equals CommonDir.
+// Returns ("", false) when probing a linked worktree without a resolvable main
+// checkout entry (e.g., bare repo or unavailable main worktree metadata).
+func resolveMainRepositoryRoot(ev *GitProbeEvidence, worktreeRoot string) (string, bool) {
+	if equalOptString(ev.GitDir, ev.CommonDir) {
+		return worktreeRoot, true
+	}
+	if ev.CommonDir != nil {
+		for _, entry := range ev.WorktreeEntries {
+			if !entry.Prunable && entry.GitDir != nil && *entry.GitDir == *ev.CommonDir && entry.Path != "" {
+				return entry.Path, true
+			}
+		}
+	}
+	return "", false
 }
 
 func candidateEntry(ev *GitProbeEvidence, root string) (*WorktreeAdminEntry, error) {

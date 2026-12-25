@@ -538,6 +538,49 @@ func readRemotesFromDisk(commonDir string, limits ProbeLimits, evidence *GitProb
 	}
 }
 
+func isBareRepositoryOnDisk(commonDir string, limits ProbeLimits) bool {
+	configPath := filepath.Join(commonDir, "config")
+	raw, perr := readRegularNoFollowBounded(configPath, int64(limits.MaxStdoutBytes))
+	if perr != nil || !utf8.Valid(raw) {
+		return false
+	}
+	inCore := false
+	bare := false
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || line[0] == '#' || line[0] == ';' {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			header := strings.TrimSpace(line[1 : len(line)-1])
+			inCore = strings.EqualFold(header, "core")
+			continue
+		}
+		if !inCore {
+			continue
+		}
+		key, val, ok := strings.Cut(line, "=")
+		if !ok {
+			if strings.EqualFold(strings.TrimSpace(line), "bare") {
+				bare = true
+			}
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(key), "bare") {
+			continue
+		}
+		v := strings.TrimSpace(val)
+		if idx := strings.IndexAny(v, "#;"); idx >= 0 {
+			v = strings.TrimSpace(v[:idx])
+		}
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = strings.TrimSpace(v[1 : len(v)-1])
+		}
+		bare = strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on") || v == "1"
+	}
+	return bare
+}
+
 func readWorktreesFromDisk(
 	commonDir string,
 	activeGitDir string,
@@ -547,28 +590,57 @@ func readWorktreesFromDisk(
 	evidence *GitProbeEvidence,
 ) {
 	var entries []WorktreeAdminEntry
-	mainRoot := filepath.Dir(commonDir)
-	if mainRoot != "" && mainRoot != commonDir {
-		mainPath := mainRoot
-		if canon, err := filepath.EvalSymlinks(mainRoot); err == nil {
+	if commonDir == activeGitDir {
+		mainPath := filepath.Dir(commonDir)
+		if evidence.WorktreeRoot != nil && *evidence.WorktreeRoot != "" {
+			mainPath = *evidence.WorktreeRoot
+		} else if canon, err := filepath.EvalSymlinks(mainPath); err == nil {
 			mainPath = canon
 		}
-		mainHead, mainHeadErr := readHeadFromDisk(commonDir, refMap)
-		var mainGitDir *string
-		if includeEntryGitDirs || commonDir == activeGitDir {
+		if mainPath != "" && mainPath != commonDir {
+			mainHead, mainHeadErr := readHeadFromDisk(commonDir, refMap)
 			c := commonDir
-			mainGitDir = &c
+			entry := WorktreeAdminEntry{
+				Path:   mainPath,
+				GitDir: &c,
+			}
+			if mainHeadErr == nil {
+				entry.Head = mainHead.oid
+				entry.Branch = mainHead.branch
+				entry.Detached = mainHead.detached
+			}
+			entries = append(entries, entry)
 		}
-		entry := WorktreeAdminEntry{
-			Path:   mainPath,
-			GitDir: mainGitDir,
+	} else if !isBareRepositoryOnDisk(commonDir, limits) {
+		mainRoot := filepath.Dir(commonDir)
+		if mainRoot != "" && mainRoot != commonDir {
+			mainPath := mainRoot
+			if canon, err := filepath.EvalSymlinks(mainRoot); err == nil {
+				mainPath = canon
+			}
+			var mainGitDir *string
+			emitMain := !includeEntryGitDirs
+			if includeEntryGitDirs {
+				if gd, ok := readWorktreeGitDirOnDisk(mainPath); ok && gd == commonDir {
+					c := commonDir
+					mainGitDir = &c
+					emitMain = true
+				}
+			}
+			if emitMain {
+				mainHead, mainHeadErr := readHeadFromDisk(commonDir, refMap)
+				entry := WorktreeAdminEntry{
+					Path:   mainPath,
+					GitDir: mainGitDir,
+				}
+				if mainHeadErr == nil {
+					entry.Head = mainHead.oid
+					entry.Branch = mainHead.branch
+					entry.Detached = mainHead.detached
+				}
+				entries = append(entries, entry)
+			}
 		}
-		if mainHeadErr == nil {
-			entry.Head = mainHead.oid
-			entry.Branch = mainHead.branch
-			entry.Detached = mainHead.detached
-		}
-		entries = append(entries, entry)
 	}
 
 	worktreesDir := filepath.Join(commonDir, "worktrees")
