@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"evertrace/internal/security"
 
@@ -35,68 +38,131 @@ type SidecarStamp struct {
 // and permissions of dbPath and any present -wal / -shm sidecars.
 // Returns os.ErrNotExist (wrapped) if dbPath itself does not exist.
 func WALSHMStamp(dbPath string) (SidecarStamp, error) {
+	stamp, _, err := walSHMStampWithPrivacy(dbPath)
+	return stamp, err
+}
+
+func openValidatedParentDir(dbPath string, uid uint32) (int, unix.Stat_t, string, error) {
 	parts, err := security.ValidateLexicalAbsolutePath(dbPath)
 	if err != nil || len(parts) == 0 {
-		return SidecarStamp{}, ErrUnsafePath
+		return -1, unix.Stat_t{}, "", ErrUnsafePath
 	}
-	uid := uint32(os.Geteuid())
 
 	// Walk every ancestor directory from / without following symlinks.
 	curFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return SidecarStamp{}, ErrUnsafePath
+		return -1, unix.Stat_t{}, "", ErrUnsafePath
 	}
-	defer func() {
-		if curFD >= 0 {
-			_ = unix.Close(curFD)
-		}
-	}()
 	for _, comp := range parts[:len(parts)-1] {
 		nextFD, err := unix.Openat(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		_ = unix.Close(curFD)
-		curFD = -1
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
-				return SidecarStamp{}, os.ErrNotExist
+				return -1, unix.Stat_t{}, "", os.ErrNotExist
 			}
-			return SidecarStamp{}, ErrUnsafePath
+			return -1, unix.Stat_t{}, "", ErrUnsafePath
 		}
 		curFD = nextFD
 	}
 
 	var parentSt unix.Stat_t
 	if err := unix.Fstat(curFD, &parentSt); err != nil {
-		return SidecarStamp{}, ErrUnsafePath
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, "", ErrUnsafePath
 	}
 	if parentSt.Mode&unix.S_IFMT != unix.S_IFDIR || parentSt.Uid != uid || parentSt.Mode&0o022 != 0 {
-		return SidecarStamp{}, ErrUnsafePath
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, "", ErrUnsafePath
 	}
+	return curFD, parentSt, filepath.Base(dbPath), nil
+}
 
-	base := filepath.Base(dbPath)
-	dbID, exists, err := statSafeRegularAt(curFD, base, uid)
+func walSHMStampWithPrivacy(dbPath string) (SidecarStamp, bool, error) {
+	uid := uint32(os.Geteuid())
+	dirFD, parentSt, base, err := openValidatedParentDir(dbPath, uid)
 	if err != nil {
-		return SidecarStamp{}, err
+		return SidecarStamp{}, false, err
+	}
+	defer unix.Close(dirFD)
+
+	dbID, exists, err := statSafeRegularAt(dirFD, base, uid)
+	if err != nil {
+		return SidecarStamp{}, false, err
 	}
 	if !exists {
-		return SidecarStamp{}, os.ErrNotExist
+		return SidecarStamp{}, false, os.ErrNotExist
 	}
 
-	walID, hasWAL, err := statSafeRegularAt(curFD, base+"-wal", uid)
+	walID, hasWAL, err := statSafeRegularAt(dirFD, base+"-wal", uid)
 	if err != nil {
-		return SidecarStamp{}, err
+		return SidecarStamp{}, false, err
 	}
-	shmID, hasSHM, err := statSafeRegularAt(curFD, base+"-shm", uid)
+	shmID, hasSHM, err := statSafeRegularAt(dirFD, base+"-shm", uid)
 	if err != nil {
-		return SidecarStamp{}, err
+		return SidecarStamp{}, false, err
 	}
 
+	parentPrivate := parentSt.Uid == uid && parentSt.Mode&0o777 == 0o700
 	return SidecarStamp{
 		DB:     dbID,
 		WAL:    walID,
 		SHM:    shmID,
 		HasWAL: hasWAL,
 		HasSHM: hasSHM,
-	}, nil
+	}, parentPrivate, nil
+}
+
+func tightenPrivateSidecars0600(dbPath string) error {
+	uid := uint32(os.Geteuid())
+	dirFD, parentSt, base, err := openValidatedParentDir(dbPath, uid)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(dirFD)
+	if parentSt.Uid != uid || parentSt.Mode&0o777 != 0o700 {
+		return nil
+	}
+	return tightenPrivateSidecars0600At(dirFD, base, uid)
+}
+
+func tightenPrivateSidecars0600At(dirFD int, base string, uid uint32) error {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		name := base + suffix
+		var pre unix.Stat_t
+		if err := unix.Fstatat(dirFD, name, &pre, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return ErrUnsafePath
+		}
+		if pre.Mode&unix.S_IFMT != unix.S_IFREG || pre.Uid != uid || pre.Mode&0o022 != 0 {
+			return ErrUnsafePath
+		}
+		if pre.Mode&0o077 == 0 {
+			continue
+		}
+		fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+		if err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return ErrUnsafePath
+		}
+		var st unix.Stat_t
+		statErr := unix.Fstat(fd, &st)
+		if statErr != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != uid || st.Mode&0o022 != 0 {
+			_ = unix.Close(fd)
+			return ErrUnsafePath
+		}
+		if st.Mode&0o077 != 0 {
+			if chErr := unix.Fchmod(fd, 0o600); chErr != nil {
+				_ = unix.Close(fd)
+				return fmt.Errorf("sqliteutil: chmod sidecar %s: %w", name, chErr)
+			}
+		}
+		_ = unix.Close(fd)
+	}
+	return nil
 }
 
 func statSafeRegularAt(dirFD int, name string, uid uint32) (security.FileIdentity, bool, error) {
@@ -115,33 +181,75 @@ func statSafeRegularAt(dirFD int, name string, uid uint32) (security.FileIdentit
 
 // OpenReadOnlyNoFollow validates non-symlink ancestors, owner UID, and
 // mode&0o022 == 0 on the DB and any -wal/-shm sidecars, opens path with
-// OPEN_READONLY|OPEN_NOFOLLOW, and configures PRAGMA query_only = ON and
-// PRAGMA busy_timeout.
+// OPEN_READONLY|OPEN_URI|OPEN_NOFOLLOW, configures busy_timeout BEFORE any
+// schema-reading extension init or PRAGMA query_only = ON, and tightens any
+// same-UID -wal/-shm sidecars inside an euid-owned 0700 parent dir to 0600.
 func OpenReadOnlyNoFollow(path string, busyTimeoutMs int) (*sqlite3.Conn, error) {
-	before, err := WALSHMStamp(path)
+	conn, _, err := openReadOnlyNoFollowStamped(path, busyTimeoutMs)
+	return conn, err
+}
+
+func openReadOnlyNoFollowStamped(path string, busyTimeoutMs int) (*sqlite3.Conn, SidecarStamp, error) {
+	before, parentPrivate, err := walSHMStampWithPrivacy(path)
 	if err != nil {
-		return nil, err
+		return nil, SidecarStamp{}, err
 	}
 	if busyTimeoutMs < 0 {
 		busyTimeoutMs = 0
 	}
-	conn, err := sqlite3.OpenFlags(path, sqlite3.OPEN_READONLY|sqlite3.OPEN_NOFOLLOW)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrDatabase, err)
+	if busyTimeoutMs > math.MaxInt32 {
+		busyTimeoutMs = math.MaxInt32
 	}
-	if err := conn.Exec(fmt.Sprintf("PRAGMA query_only = ON; PRAGMA busy_timeout = %d;", busyTimeoutMs)); err != nil {
+	// Pass _pragma=busy_timeout via OPEN_URI so go-sqlite3 configures busy_timeout
+	// BEFORE running AutoExtension callbacks (e.g. fts5.Register) on open.
+	uri := (&url.URL{
+		Scheme:   "file",
+		Path:     path,
+		RawQuery: fmt.Sprintf("_pragma=busy_timeout(%d)", busyTimeoutMs),
+	}).String()
+	conn, err := sqlite3.OpenFlags(uri, sqlite3.OPEN_READONLY|sqlite3.OPEN_URI|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		if parentPrivate {
+			_ = tightenPrivateSidecars0600(path)
+		}
+		return nil, SidecarStamp{}, fmt.Errorf("%w: %v", ErrDatabase, err)
+	}
+	if err := conn.BusyTimeout(time.Duration(busyTimeoutMs) * time.Millisecond); err != nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("%w: %v", ErrDatabase, err)
+		if parentPrivate {
+			_ = tightenPrivateSidecars0600(path)
+		}
+		return nil, SidecarStamp{}, fmt.Errorf("%w: %v", ErrDatabase, err)
+	}
+	if err := conn.Exec(`PRAGMA query_only = ON;`); err != nil {
+		_ = conn.Close()
+		if parentPrivate {
+			_ = tightenPrivateSidecars0600(path)
+		}
+		return nil, SidecarStamp{}, fmt.Errorf("%w: %v", ErrDatabase, err)
+	}
+	if parentPrivate {
+		// Materialize any lazy WAL/SHM sidecars now so they are tightened to
+		// 0600 inside the 0700 parent dir before returning the connection.
+		if err := conn.Exec(`PRAGMA data_version;`); err != nil {
+			_ = conn.Close()
+			_ = tightenPrivateSidecars0600(path)
+			return nil, SidecarStamp{}, fmt.Errorf("%w: %v", ErrDatabase, err)
+		}
+		if err := tightenPrivateSidecars0600(path); err != nil {
+			_ = conn.Close()
+			return nil, SidecarStamp{}, err
+		}
 	}
 	after, err := WALSHMStamp(path)
 	if err != nil || !after.DB.SameFile(before.DB) {
 		_ = conn.Close()
 		if err != nil {
-			return nil, err
+			return nil, SidecarStamp{}, err
 		}
-		return nil, ErrUnsafePath
+		return nil, SidecarStamp{}, ErrUnsafePath
 	}
-	return conn, nil
+	return conn, after, nil
 }
 
 type pooledConn struct {
@@ -197,7 +305,7 @@ func (p *PooledRO) WithConn(ctx context.Context, fn func(conn *sqlite3.Conn) err
 		return ctx.Err()
 	}
 
-	stamp, err := WALSHMStamp(p.dbPath)
+	stamp, parentPrivate, err := walSHMStampWithPrivacy(p.dbPath)
 	if err != nil {
 		p.evictAll()
 		return err
@@ -219,13 +327,24 @@ func (p *PooledRO) WithConn(ctx context.Context, fn func(conn *sqlite3.Conn) err
 		if !pc.conn.GetAutocommit() {
 			rbErr = pc.conn.Exec(`ROLLBACK`)
 		}
+		var tightenErr error
+		if parentPrivate {
+			tightenErr = tightenPrivateSidecars0600(p.dbPath)
+			if errors.Is(tightenErr, os.ErrNotExist) {
+				tightenErr = nil
+			}
+		}
 		dirty := panicked || interrupted || ctx.Err() != nil ||
-			rbErr != nil || !pc.conn.GetAutocommit() || hasOpenStmts(pc.conn)
+			rbErr != nil || tightenErr != nil || !pc.conn.GetAutocommit() || hasOpenStmts(pc.conn)
 		pc.conn.SetInterrupt(oldCtx)
 		if dirty {
 			closeConn(pc.conn)
-			if !panicked && retErr == nil && rbErr != nil {
-				retErr = fmt.Errorf("sqliteutil: rollback read tx: %w", rbErr)
+			if !panicked && retErr == nil {
+				if rbErr != nil {
+					retErr = fmt.Errorf("sqliteutil: rollback read tx: %w", rbErr)
+				} else if tightenErr != nil {
+					retErr = tightenErr
+				}
 			}
 			return
 		}
@@ -279,11 +398,11 @@ func (p *PooledRO) acquire(stamp SidecarStamp) (pooledConn, error) {
 	}
 	p.mu.Unlock()
 
-	conn, err := OpenReadOnlyNoFollow(p.dbPath, p.busyTimeoutMs)
+	conn, postStamp, err := openReadOnlyNoFollowStamped(p.dbPath, p.busyTimeoutMs)
 	if err != nil {
 		return pooledConn{}, err
 	}
-	return pooledConn{conn: conn, stamp: stamp}, nil
+	return pooledConn{conn: conn, stamp: postStamp}, nil
 }
 
 func (p *PooledRO) release(pc pooledConn) {

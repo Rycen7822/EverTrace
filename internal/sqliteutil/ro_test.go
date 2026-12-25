@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
+	"github.com/ncruces/go-sqlite3/ext/fts5"
 )
 
 func createWALTestDB(t *testing.T, dir string) (string, *sqlite3.Conn) {
@@ -483,5 +484,204 @@ func TestPooledROWithConnPanicAndCancelMidTxDiscardConn(t *testing.T) {
 	})
 	if err != nil || count != 4 || afterCancel == cancelledConn {
 		t.Fatalf("after cancel: count=%d err=%v sameConn=%v", count, err, afterCancel == cancelledConn)
+	}
+}
+
+func TestOpenReadOnlyNoFollowRespectsBusyTimeoutUnderExclusiveLock(t *testing.T) {
+	// Match production daemon where store registers fts5 globally via AutoExtension.
+	sqlite3.AutoExtension(fts5.Register)
+
+	base := t.TempDir()
+	dbDir := filepath.Join(base, "private")
+	if err := os.MkdirAll(dbDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	dbPath, writer := createWALTestDB(t, dbDir)
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close initial writer: %v", err)
+	}
+
+	// Hold an exclusive lock on the WAL DB for 80ms via another connection.
+	holder, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		t.Fatalf("open lock holder: %v", err)
+	}
+	if err := holder.Exec(`PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; INSERT INTO items(id, val) VALUES (2, 'locked');`); err != nil {
+		_ = holder.Close()
+		t.Fatalf("acquire exclusive lock: %v", err)
+	}
+	for _, suf := range []string{"-wal", "-shm"} {
+		if _, err := os.Lstat(dbPath + suf); err == nil {
+			_ = os.Chmod(dbPath+suf, 0o600)
+		}
+	}
+
+	releaseDone := make(chan error, 1)
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		rbErr := holder.Exec(`ROLLBACK;`)
+		clErr := holder.Close()
+		if rbErr != nil {
+			releaseDone <- rbErr
+			return
+		}
+		releaseDone <- clErr
+	}()
+
+	start := time.Now()
+	ro, err := OpenReadOnlyNoFollow(dbPath, 2000)
+	elapsed := time.Since(start)
+	if err != nil {
+		<-releaseDone
+		t.Fatalf("OpenReadOnlyNoFollow(2000) failed under 80ms exclusive lock after %v: %v", elapsed, err)
+	}
+	defer ro.Close()
+
+	if relErr := <-releaseDone; relErr != nil {
+		t.Fatalf("release exclusive lock: %v", relErr)
+	}
+
+	bt, err := QuerySingleInt64(ro, `PRAGMA busy_timeout`)
+	if err != nil || bt != 2000 {
+		t.Fatalf("PRAGMA busy_timeout=%d err=%v, want 2000", bt, err)
+	}
+	qo, err := QuerySingleInt64(ro, `PRAGMA query_only`)
+	if err != nil || qo != 1 {
+		t.Fatalf("PRAGMA query_only=%d err=%v, want 1", qo, err)
+	}
+	cnt, err := QuerySingleInt64(ro, `SELECT COUNT(*) FROM items`)
+	if err != nil || cnt != 1 {
+		t.Fatalf("SELECT COUNT(*) = %d err=%v, want 1", cnt, err)
+	}
+}
+
+func TestOpenReadOnlyNoFollowAndPooledROTightenPrivateSidecars(t *testing.T) {
+	assertSidecarsPrivate := func(t *testing.T, dbPath, phase string) {
+		t.Helper()
+		for _, suf := range []string{"-wal", "-shm"} {
+			p := dbPath + suf
+			fi, err := os.Lstat(p)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				t.Fatalf("%s: lstat %s: %v", phase, suf, err)
+			}
+			if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+				t.Fatalf("%s: sidecar %s mode=%#o exposes group/other bits", phase, suf, perm)
+			}
+		}
+	}
+	assertSidecarsAbsent := func(t *testing.T, dbPath, phase string) {
+		t.Helper()
+		for _, suf := range []string{"-wal", "-shm"} {
+			if _, err := os.Lstat(dbPath + suf); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s: expected %s absent, got err=%v", phase, suf, err)
+			}
+		}
+	}
+
+	// 1. Inside euid-owned 0700 dir, OpenReadOnlyNoFollow after unlinked sidecars
+	//    tightens any recreated -wal/-shm to 0600 and never leaves 0644 behind.
+	base := t.TempDir()
+	privDir := filepath.Join(base, "priv")
+	if err := os.MkdirAll(privDir, 0o700); err != nil {
+		t.Fatalf("mkdir priv: %v", err)
+	}
+	dbPath, writer := createWALTestDB(t, privDir)
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close writer 1: %v", err)
+	}
+	assertSidecarsAbsent(t, dbPath, "after clean writer close 1")
+
+	ro, err := OpenReadOnlyNoFollow(dbPath, 2000)
+	if err != nil {
+		t.Fatalf("OpenReadOnlyNoFollow: %v", err)
+	}
+	assertSidecarsPrivate(t, dbPath, "after OpenReadOnlyNoFollow")
+	if cnt, err := QuerySingleInt64(ro, `SELECT COUNT(*) FROM items`); err != nil || cnt != 1 {
+		_ = ro.Close()
+		t.Fatalf("ro select count=%d err=%v, want 1", cnt, err)
+	}
+	assertSidecarsPrivate(t, dbPath, "after OpenReadOnlyNoFollow query")
+	if err := ro.Close(); err != nil {
+		t.Fatalf("ro close: %v", err)
+	}
+	assertSidecarsPrivate(t, dbPath, "after OpenReadOnlyNoFollow close")
+
+	// 2. PooledRO on the same 0700 dir after clean writer unlink also never leaves 0644 sidecars.
+	w2, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		t.Fatalf("reopen writer: %v", err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("close writer 2: %v", err)
+	}
+	assertSidecarsAbsent(t, dbPath, "after clean writer close 2")
+
+	pool, err := OpenPooledRO(dbPath, 2, 2000)
+	if err != nil {
+		t.Fatalf("OpenPooledRO: %v", err)
+	}
+	var count int64
+	if err := pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
+		var qErr error
+		count, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
+		return qErr
+	}); err != nil || count != 1 {
+		_ = pool.Close()
+		t.Fatalf("PooledRO WithConn count=%d err=%v, want 1", count, err)
+	}
+	assertSidecarsPrivate(t, dbPath, "after PooledRO WithConn")
+	if err := pool.Close(); err != nil {
+		t.Fatalf("pool close: %v", err)
+	}
+	assertSidecarsPrivate(t, dbPath, "after PooledRO close")
+
+	// 3. Inside 0700 dir, group/world-writable sidecars (0664/0666) MUST still be
+	//    rejected with ErrUnsafePath and never silently chmodded to 0600.
+	walPath := dbPath + "-wal"
+	if err := os.Chmod(walPath, 0o664); err != nil {
+		t.Fatalf("chmod 0664 wal: %v", err)
+	}
+	if c, err := OpenReadOnlyNoFollow(dbPath, 2000); !errors.Is(err, ErrUnsafePath) {
+		if c != nil {
+			_ = c.Close()
+		}
+		t.Fatalf("expected ErrUnsafePath for 0664 -wal, got %v", err)
+	}
+	if fi, err := os.Lstat(walPath); err != nil || fi.Mode().Perm() != 0o664 {
+		t.Fatalf("0664 -wal must remain untouched on ErrUnsafePath: err=%v mode=%v", err, fi.Mode().Perm())
+	}
+	_ = os.Chmod(walPath, 0o600)
+
+	// 4. Non-0700 (0755) parent dir MUST NOT have its sidecars mutated.
+	sharedDir := filepath.Join(base, "shared")
+	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
+		t.Fatalf("mkdir shared: %v", err)
+	}
+	sharedDB, sw := createWALTestDB(t, sharedDir)
+	defer sw.Close()
+	if err := os.Chmod(sharedDir, 0o755); err != nil {
+		t.Fatalf("chmod shared dir 0755: %v", err)
+	}
+	for _, suf := range []string{"-wal", "-shm"} {
+		if err := os.Chmod(sharedDB+suf, 0o644); err != nil {
+			t.Fatalf("chmod shared %s 0644: %v", suf, err)
+		}
+	}
+	roShared, err := OpenReadOnlyNoFollow(sharedDB, 2000)
+	if err != nil {
+		t.Fatalf("OpenReadOnlyNoFollow on 0755 dir: %v", err)
+	}
+	_ = roShared.Close()
+	for _, suf := range []string{"-wal", "-shm"} {
+		fi, err := os.Lstat(sharedDB + suf)
+		if err != nil {
+			t.Fatalf("lstat shared %s: %v", suf, err)
+		}
+		if perm := fi.Mode().Perm(); perm != 0o644 {
+			t.Fatalf("expected non-0700 dir sidecar %s to keep mode 0644, got %#o", suf, perm)
+		}
 	}
 }
