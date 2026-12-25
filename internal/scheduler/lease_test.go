@@ -416,11 +416,22 @@ func TestLeaseCurrency_BlocksDisabledRevokedPurgedAndSuppressedTargets(t *testin
 		}
 
 		// --- 2. procedure_distillation_v1 cases ---
+		// Seed at least distill.MinNewDigestsInitial digests per repo so active_ok
+		// satisfies the initial batch threshold and blocked cases test access gates.
 		repoSupDist := model.NewRepositoryID()
 		seedBackfillRepo(t, tx, repoSupDist.String(), 306, false, false, nowUS)
-		seedLeaseTestEpisodeAndDigest(
-			t, tx, &repoSupDist, nil, model.NewTaskID(), &obsSuppressed, model.EpisodeClosed, 1, nowUS,
-		)
+		for i := 0; i < distill.MinNewDigestsInitial; i++ {
+			seedLeaseTestEpisodeAndDigest(
+				t, tx, &repoSupDist, nil, model.NewTaskID(), &obsSuppressed, model.EpisodeClosed, 1, nowUS,
+			)
+		}
+		for _, r := range []model.RepositoryID{repoDisabled, repoRevoked, repoPurged, repoActive} {
+			for i := 1; i < distill.MinNewDigestsInitial; i++ {
+				seedLeaseTestEpisodeAndDigest(
+					t, tx, &r, nil, model.NewTaskID(), &obsClean, model.EpisodeClosed, 1, nowUS,
+				)
+			}
+		}
 		for _, tc := range []struct {
 			name      string
 			repo      model.RepositoryID
