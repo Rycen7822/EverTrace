@@ -751,3 +751,460 @@ func TestRestoreOfflineCompletesPreExistingIncompleteScopePurges(t *testing.T) {
 		t.Fatalf("unexpected post-restore purge result: %+v", res)
 	}
 }
+
+func TestRestoreOfflineRaisesObjectDeletionWatermarkForPendingRows(t *testing.T) {
+	ctx := context.Background()
+
+	seedPendingObjDelStore := func(t *testing.T, dataDir string, includePendingScopePurge bool) *Store {
+		t.Helper()
+		s, err := Open(dataDir)
+		if err != nil {
+			t.Fatalf("Open(%s): %v", dataDir, err)
+		}
+		if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+			for _, a := range []struct {
+				atomID string
+				revID  string
+				text   string
+			}{
+				{"atom:pending-1", "arev:pending-1", "pending forget target"},
+				{"atom:survivor-1", "arev:survivor-1", "surviving atom"},
+			} {
+				if err := tx.UpsertAtom(Atom{
+					RevisionID:      a.revID,
+					AtomID:          a.atomID,
+					IsCurrent:       true,
+					Kind:            "fact",
+					ScopeKind:       "global",
+					LifecycleStatus: "active",
+					EpistemicStatus: "supported",
+					Authority:       "user_explicit",
+					Subject:         "s",
+					Predicate:       "p",
+					Text:            a.text,
+					CreatedAtUS:     100,
+					OccurredAtUS:    100,
+					IngestedAtUS:    100,
+					PayloadJSON:     `{}`,
+				}); err != nil {
+					return err
+				}
+				if _, err := tx.UpsertSearchDoc(SearchDoc{
+					DocID:                a.revID,
+					RowVariant:           "object",
+					SourceRef:            strPtr(a.atomID),
+					ObjectKind:           strPtr("atom_revision"),
+					Currentness:          strPtr("current"),
+					Lifecycle:            strPtr("active"),
+					InstructionAuthority: "none",
+					Text:                 a.text,
+				}); err != nil {
+					return err
+				}
+			}
+
+			g := testGuards(1)
+			if err := execSQL(tx.conn, `
+				INSERT INTO object_deletions (
+					target_kind, target_id, phase, deletion_generation, purge_job_id,
+					purge_job_audit_ref, semantic_kind_hash, canonical_payload_hash,
+					scope_identity_hash, source_derivation_guard_hash,
+					exact_revision_ids_json, recorded_at_us, updated_seq, payload_json
+				) VALUES (
+					'atom', 'atom:pending-1', 'pending', 1, 'pj:pending-1',
+					NULL, ?, ?, ?, ?, '["arev:pending-1"]', 500, 1, '{}'
+				)
+			`, g.SemanticKindHash, g.CanonicalPayloadHash,
+				g.ScopeIdentityHash, g.SourceDerivationGuardHash); err != nil {
+				return err
+			}
+
+			if includePendingScopePurge {
+				if err := tx.UpsertRepository(Repository{
+					RepositoryID:       "repo:01968abe-0000-7000-8000-000000000111",
+					RepositoryRevision: 1,
+					ObjectFormat:       "sha1",
+					CommonDirDev:       1,
+					CommonDirIno:       11,
+					CurrentPath:        "/repos/pending-sp",
+					RecordedAtUS:       100,
+					PayloadJSON:        `{}`,
+				}); err != nil {
+					return err
+				}
+				if err := tx.UpsertRepository(Repository{
+					RepositoryID:       "repo:01968abe-0000-7000-8000-000000000222",
+					RepositoryRevision: 1,
+					ObjectFormat:       "sha1",
+					CommonDirDev:       1,
+					CommonDirIno:       22,
+					CurrentPath:        "/repos/survivor-sp",
+					RecordedAtUS:       100,
+					PayloadJSON:        `{}`,
+				}); err != nil {
+					return err
+				}
+				if err := execSQL(tx.conn, `
+					INSERT INTO scope_purges (
+						repository_id, repository_revision, stage, confirmation_frontier,
+						deletion_generation, next_ordinal, purge_job_id, terminal_audit_ref,
+						recorded_at_us, updated_seq, payload_json
+					) VALUES (
+						'repo:01968abe-0000-7000-8000-000000000111', 1, 'pending', 1,
+						3, 0, 'pj:sp-pending', NULL, 500, 1, '{}'
+					)
+				`); err != nil {
+					return err
+				}
+			}
+			// Explicitly leave store_meta watermarks at 0 (< MAX(deletion_generation)).
+			return execSQL(tx.conn, `
+				UPDATE store_meta
+				SET object_deletion_generation = 0, scope_purge_generation = 0
+				WHERE id = 1
+			`)
+		}); err != nil {
+			_ = s.Close()
+			t.Fatalf("seed pending object_deletions: %v", err)
+		}
+		return s
+	}
+
+	t.Run("non_nil_ledger", func(t *testing.T) {
+		parent := t.TempDir()
+		srcDir := filepath.Join(parent, "src")
+		dstDir := filepath.Join(parent, "dst")
+
+		src := seedPendingObjDelStore(t, srcDir, false)
+		bRes, err := src.QuiesceForBackup(ctx, BackupOptions{JobID: "bk-pending-od-1"})
+		if err != nil {
+			t.Fatalf("QuiesceForBackup: %v", err)
+		}
+		extBackup := filepath.Join(parent, "ext-bk-pending-od-1")
+		if err := copyOptionalPrivateSubtree(bRes.BackupDir, extBackup); err != nil {
+			t.Fatalf("copy backup: %v", err)
+		}
+		if err := src.Close(); err != nil {
+			t.Fatalf("close src: %v", err)
+		}
+
+		dst, err := Open(dstDir)
+		if err != nil {
+			t.Fatalf("Open dst: %v", err)
+		}
+		if err := dst.Close(); err != nil {
+			t.Fatalf("close dst: %v", err)
+		}
+
+		if _, err := RestoreOffline(ctx, RestoreOfflineOptions{
+			DataDir:   dstDir,
+			BackupDir: extBackup,
+			JobID:     "restore-pending-od-1",
+		}); err != nil {
+			t.Fatalf("RestoreOffline: %v", err)
+		}
+
+		restored, err := Open(dstDir)
+		if err != nil {
+			t.Fatalf("Open restored: %v", err)
+		}
+		defer restored.Close()
+
+		if err := restored.WithReadTx(ctx, func(rx *ReadTx) error {
+			meta, err := rx.GetStoreMeta()
+			if err != nil {
+				return err
+			}
+			if meta.ObjectDeletionGeneration != 1 {
+				t.Fatalf("store_meta.object_deletion_generation = %d, want 1", meta.ObjectDeletionGeneration)
+			}
+			if _, err := rx.GetCurrentAtom("atom:pending-1"); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("pending atom:pending-1 not erased: err=%v", err)
+			}
+			dels, err := rx.ListObjectDeletions()
+			if err != nil || len(dels) != 1 || dels[0].Phase != "purged" || dels[0].DeletionGeneration != 1 {
+				t.Fatalf("unexpected object_deletions: %+v err=%v", dels, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("post-restore read check: %v", err)
+		}
+
+		fRes, err := restored.ForgetObject(ctx, ForgetObjectRequest{
+			TargetKind:   "atom",
+			TargetID:     "atom:survivor-1",
+			Guards:       testGuards(2),
+			RecordedAtUS: 1000,
+		})
+		if err != nil {
+			t.Fatalf("post-restore ForgetObject(atom:survivor-1): %v", err)
+		}
+		if fRes.DeletionGeneration != 2 {
+			t.Fatalf("post-restore ForgetObject DeletionGeneration = %d, want 2", fRes.DeletionGeneration)
+		}
+	})
+
+	t.Run("nil_ledger", func(t *testing.T) {
+		dataDir := filepath.Join(t.TempDir(), "cand")
+		s := seedPendingObjDelStore(t, dataDir, true)
+		dbPath := s.DBPath()
+		if err := s.Close(); err != nil {
+			t.Fatalf("close cand store: %v", err)
+		}
+
+		if _, _, _, _, err := prepareCandidateDB(dbPath, nil, nil); err != nil {
+			t.Fatalf("prepareCandidateDB(ledger=nil): %v", err)
+		}
+
+		restored, err := Open(dataDir)
+		if err != nil {
+			t.Fatalf("Open restored(ledger=nil): %v", err)
+		}
+		defer restored.Close()
+
+		if err := restored.WithReadTx(ctx, func(rx *ReadTx) error {
+			meta, err := rx.GetStoreMeta()
+			if err != nil {
+				return err
+			}
+			if meta.ObjectDeletionGeneration != 1 {
+				t.Fatalf("store_meta.object_deletion_generation = %d, want 1", meta.ObjectDeletionGeneration)
+			}
+			if meta.ScopePurgeGeneration != 3 {
+				t.Fatalf("store_meta.scope_purge_generation = %d, want 3", meta.ScopePurgeGeneration)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("post-prepare read check: %v", err)
+		}
+
+		fRes, err := restored.ForgetObject(ctx, ForgetObjectRequest{
+			TargetKind:   "atom",
+			TargetID:     "atom:survivor-1",
+			Guards:       testGuards(3),
+			RecordedAtUS: 1000,
+		})
+		if err != nil {
+			t.Fatalf("post-prepare ForgetObject(ledger=nil): %v", err)
+		}
+		if fRes.DeletionGeneration != 2 {
+			t.Fatalf("post-prepare ForgetObject DeletionGeneration = %d, want 2", fRes.DeletionGeneration)
+		}
+
+		pRes, err := restored.PurgeRepository(ctx, PurgeRepositoryRequest{
+			RepositoryID: "repo:01968abe-0000-7000-8000-000000000222",
+			RecordedAtUS: 1001,
+		})
+		if err != nil {
+			t.Fatalf("post-prepare PurgeRepository(ledger=nil): %v", err)
+		}
+		if pRes.DeletionGeneration != 4 {
+			t.Fatalf("post-prepare PurgeRepository DeletionGeneration = %d, want 4", pRes.DeletionGeneration)
+		}
+	})
+}
+
+func TestRestoreOfflineObjectDeletionCollisionWithHigherPendingGeneration(t *testing.T) {
+	ctx := context.Background()
+	parent := t.TempDir()
+	srcDir := filepath.Join(parent, "src")
+	dstDir := filepath.Join(parent, "dst")
+
+	// Backup DB: atom:bk-1@gen=1 (purged) + atom:bk-2@gen=2 (pending) with
+	// store_meta.object_deletion_generation=1 (lagging behind MAX=2).
+	src, err := Open(srcDir)
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	if err := src.WithWriteTx(ctx, func(tx *Tx) error {
+		for _, a := range []struct {
+			atomID string
+			revID  string
+			text   string
+		}{
+			{"atom:bk-2", "arev:bk-2", "pending backup atom 2"},
+			{"atom:survivor", "arev:survivor", "surviving atom"},
+		} {
+			if err := tx.UpsertAtom(Atom{
+				RevisionID:      a.revID,
+				AtomID:          a.atomID,
+				IsCurrent:       true,
+				Kind:            "fact",
+				ScopeKind:       "global",
+				LifecycleStatus: "active",
+				EpistemicStatus: "supported",
+				Authority:       "user_explicit",
+				Subject:         "s",
+				Predicate:       "p",
+				Text:            a.text,
+				CreatedAtUS:     100,
+				OccurredAtUS:    100,
+				IngestedAtUS:    100,
+				PayloadJSON:     `{}`,
+			}); err != nil {
+				return err
+			}
+			if _, err := tx.UpsertSearchDoc(SearchDoc{
+				DocID:                a.revID,
+				RowVariant:           "object",
+				SourceRef:            strPtr(a.atomID),
+				ObjectKind:           strPtr("atom_revision"),
+				Currentness:          strPtr("current"),
+				Lifecycle:            strPtr("active"),
+				InstructionAuthority: "none",
+				Text:                 a.text,
+			}); err != nil {
+				return err
+			}
+		}
+
+		g1 := testGuards(1)
+		if err := execSQL(tx.conn, `
+			INSERT INTO object_deletions (
+				target_kind, target_id, phase, deletion_generation, purge_job_id,
+				purge_job_audit_ref, semantic_kind_hash, canonical_payload_hash,
+				scope_identity_hash, source_derivation_guard_hash,
+				exact_revision_ids_json, recorded_at_us, updated_seq, payload_json
+			) VALUES (
+				'atom', 'atom:bk-1', 'purged', 1, 'pj:bk-1',
+				'pj:bk-1', ?, ?, ?, ?, '[]', 400, 1, '{}'
+			)
+		`, g1.SemanticKindHash, g1.CanonicalPayloadHash,
+			g1.ScopeIdentityHash, g1.SourceDerivationGuardHash); err != nil {
+			return err
+		}
+
+		g2 := testGuards(2)
+		if err := execSQL(tx.conn, `
+			INSERT INTO object_deletions (
+				target_kind, target_id, phase, deletion_generation, purge_job_id,
+				purge_job_audit_ref, semantic_kind_hash, canonical_payload_hash,
+				scope_identity_hash, source_derivation_guard_hash,
+				exact_revision_ids_json, recorded_at_us, updated_seq, payload_json
+			) VALUES (
+				'atom', 'atom:bk-2', 'pending', 2, 'pj:bk-2',
+				NULL, ?, ?, ?, ?, '["arev:bk-2"]', 401, 1, '{}'
+			)
+		`, g2.SemanticKindHash, g2.CanonicalPayloadHash,
+			g2.ScopeIdentityHash, g2.SourceDerivationGuardHash); err != nil {
+			return err
+		}
+
+		return execSQL(tx.conn, `
+			UPDATE store_meta SET object_deletion_generation = 1 WHERE id = 1
+		`)
+	}); err != nil {
+		t.Fatalf("seed backup src: %v", err)
+	}
+
+	bRes, err := src.QuiesceForBackup(ctx, BackupOptions{JobID: "bk-od-collision"})
+	if err != nil {
+		t.Fatalf("QuiesceForBackup: %v", err)
+	}
+	extBackup := filepath.Join(parent, "ext-bk-od-collision")
+	if err := copyOptionalPrivateSubtree(bRes.BackupDir, extBackup); err != nil {
+		t.Fatalf("copy backup: %v", err)
+	}
+	if err := src.Close(); err != nil {
+		t.Fatalf("close src: %v", err)
+	}
+
+	// Live DB: atom:live-3@gen=1 (purged) with store_meta.object_deletion_generation=1.
+	dst, err := Open(dstDir)
+	if err != nil {
+		t.Fatalf("Open dst: %v", err)
+	}
+	if _, err := dst.ForgetObject(ctx, ForgetObjectRequest{
+		TargetKind:   "atom",
+		TargetID:     "atom:live-3",
+		Guards:       testGuards(3),
+		RecordedAtUS: 500,
+	}); err != nil {
+		t.Fatalf("dst ForgetObject(atom:live-3): %v", err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatalf("close dst: %v", err)
+	}
+
+	// RestoreOffline must bump live atom:live-3 collision above MAX(2) -> gen=3
+	// without hitting UNIQUE constraint failed: object_deletions.deletion_generation.
+	restoreRes, err := RestoreOffline(ctx, RestoreOfflineOptions{
+		DataDir:   dstDir,
+		BackupDir: extBackup,
+		JobID:     "restore-od-collision",
+	})
+	if err != nil {
+		t.Fatalf("RestoreOffline: %v", err)
+	}
+	if restoreRes.ImportedObjectDeletions != 1 {
+		t.Fatalf("ImportedObjectDeletions = %d, want 1", restoreRes.ImportedObjectDeletions)
+	}
+
+	restored, err := Open(dstDir)
+	if err != nil {
+		t.Fatalf("Open restored: %v", err)
+	}
+	defer restored.Close()
+
+	if err := restored.WithReadTx(ctx, func(rx *ReadTx) error {
+		meta, err := rx.GetStoreMeta()
+		if err != nil {
+			return err
+		}
+		if meta.ObjectDeletionGeneration != 3 {
+			t.Fatalf("store_meta.object_deletion_generation = %d, want 3", meta.ObjectDeletionGeneration)
+		}
+		dels, err := rx.ListObjectDeletions()
+		if err != nil {
+			return err
+		}
+		if len(dels) != 3 {
+			t.Fatalf("len(object_deletions) = %d, want 3: %+v", len(dels), dels)
+		}
+		byTarget := make(map[string]ObjectDeletion, len(dels))
+		for _, d := range dels {
+			byTarget[d.TargetID] = d
+		}
+		for target, wantGen := range map[string]int64{
+			"atom:bk-1":   1,
+			"atom:bk-2":   2,
+			"atom:live-3": 3,
+		} {
+			got, ok := byTarget[target]
+			if !ok {
+				t.Fatalf("missing tombstone for %s", target)
+			}
+			if got.Phase != "purged" || got.DeletionGeneration != wantGen {
+				t.Fatalf("tombstone[%s] = (phase=%q, gen=%d), want (purged, %d)",
+					target, got.Phase, got.DeletionGeneration, wantGen)
+			}
+		}
+		if _, err := rx.GetCurrentAtom("atom:bk-2"); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("pending atom:bk-2 resurrected: err=%v", err)
+		}
+		if _, err := rx.GetCurrentAtom("atom:survivor"); err != nil {
+			t.Fatalf("surviving atom missing: %v", err)
+		}
+		docs, fts, ok, err := rx.CheckFTSParity()
+		if err != nil || !ok || docs != 1 || fts != 1 {
+			t.Fatalf("FTS parity = (%d, %d, %v, %v), want (1, 1, true, nil)", docs, fts, ok, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("post-restore assertions: %v", err)
+	}
+
+	// Subsequent ForgetObject must succeed at generation 4.
+	fRes, err := restored.ForgetObject(ctx, ForgetObjectRequest{
+		TargetKind:   "atom",
+		TargetID:     "atom:survivor",
+		Guards:       testGuards(4),
+		RecordedAtUS: 1000,
+	})
+	if err != nil {
+		t.Fatalf("post-restore ForgetObject(atom:survivor): %v", err)
+	}
+	if fRes.DeletionGeneration != 4 {
+		t.Fatalf("post-restore ForgetObject DeletionGeneration = %d, want 4", fRes.DeletionGeneration)
+	}
+}
