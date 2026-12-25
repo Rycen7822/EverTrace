@@ -1011,6 +1011,12 @@ func (s *Service) AdvanceUsage(ctx context.Context, req AdvanceUsageRequest) (Ad
 		if err != nil {
 			return err
 		}
+		if cur.Stage.Rank() < model.UsageStageReturned.Rank() {
+			return fmt.Errorf(
+				"%w: usage %s has not passed ConfirmReturn (stage=%s)",
+				ErrInvalidInput, req.UsageID, cur.Stage,
+			)
+		}
 		procRow, err := loadProcedureByRevision(tx.ReadTx, cur.ProcedureRevisionID.String())
 		if err != nil {
 			return err
@@ -1020,19 +1026,18 @@ func (s *Service) AdvanceUsage(ctx context.Context, req AdvanceUsageRequest) (Ad
 			return ErrStoreCorrupt
 		}
 
-		pctx := req.Physical
-		if pctx.ExposureWatermark == 0 || pctx.FirstReturnedTimeUS == 0 {
-			wm, firstRet, err := loadUsageReturnBoundary(tx.ReadTx, req.UsageID.String())
-			if err != nil {
-				return err
-			}
-			if pctx.ExposureWatermark == 0 {
-				pctx.ExposureWatermark = wm
-			}
-			if pctx.FirstReturnedTimeUS == 0 {
-				pctx.FirstReturnedTimeUS = firstRet
-			}
+		// Always enforce the persisted ConfirmReturn boundary so caller-supplied
+		// Physical watermarks can never bypass OperationAfterReturn.
+		wm, firstRet, err := loadUsageReturnBoundary(tx.ReadTx, req.UsageID.String())
+		if err != nil {
+			return err
 		}
+		if wm == 0 || firstRet <= 0 {
+			return fmt.Errorf("%w: usage %s missing persisted return boundary", ErrInvalidInput, req.UsageID)
+		}
+		pctx := req.Physical
+		pctx.ExposureWatermark = wm
+		pctx.FirstReturnedTimeUS = firstRet
 
 		// Gate every incoming operation through OperationAfterReturn!
 		for _, opID := range append(slices.Clone(req.ActionOperationRefs), req.VerificationOperationRefs...) {

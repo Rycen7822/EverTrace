@@ -651,3 +651,260 @@ func TestTransitionPublicationStateRejectsNonCurrentRevision(t *testing.T) {
 	}
 	assertSearchDocState(t, f.st, v2.RevisionID.String(), "current", "active")
 }
+
+func TestAdvanceUsageRejectsUnreturnedAndEnforcesPersistedBoundary(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	rev := makeRev(model.RepositoryScope(f.repoID), "return-gate-skill", f.nowUS)
+	rev.Draft.StageAlignment = &model.ProcedureStageAlignment{
+		Main: codec.NonNilSlice[model.ProcedureStepAlignment]{
+			alignStep("one", "two"),
+			alignStep("two", "done"),
+		},
+		Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
+	}
+	f.seedProcedureWithSearchDoc(rev, model.ProcedureActiveProbationary, true, "", "current", "active")
+
+	taskID, wsID, ep, _ := f.seedTaskWorkstreamEpisode(nil, nil, []string{"root:unret"})
+	reqID := model.NewRequestID()
+	curState := model.ConstraintState{
+		Bindings: []model.ConstraintBinding{
+			{Field: model.FieldPhaseKind, Value: model.TextValue(string(model.PhaseImplement))},
+			{Field: model.FieldRevisionActive, Value: model.BoolValue(true)},
+			{Field: model.FieldPhase, Value: model.TextValue("one")},
+		},
+	}
+	routeRes, err := f.svc.RouteTracked(ctx, procedure.TrackedRouteRequest{
+		RequestID:          reqID,
+		Context:            procedure.RouteContext{Intent: procedure.IntentStageAssistance, TaskID: &taskID, RepositoryID: &f.repoID, WorktreeID: &f.wtID},
+		WorkstreamID:       wsID,
+		EpisodeRevisionID:  ep.RevisionID,
+		CandidateRevisions: []string{rev.RevisionID.String()},
+		Constraints:        curState,
+		ScenarioFresh:      true,
+		RecordUsage:        true,
+		NowUS:              f.nowUS,
+	})
+	if err != nil || len(routeRes.Items) != 1 {
+		t.Fatalf("RouteTracked: err=%v res=%+v", err, routeRes)
+	}
+
+	loadCurrentUsage := func() model.ProcedureUsageRevision {
+		t.Helper()
+		var out model.ProcedureUsageRevision
+		found := false
+		if err := f.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			rows, _, err := rx.ListProcedureUsageRefs(rev.RevisionID.String(), "", 32)
+			if err != nil {
+				return err
+			}
+			for _, r := range rows {
+				if r.IsCurrent && r.TaskID == taskID.String() {
+					if err := json.Unmarshal([]byte(r.PayloadJSON), &out); err != nil {
+						return err
+					}
+					found = true
+					break
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !found {
+			t.Fatalf("missing current usage for task %s", taskID)
+		}
+		return out
+	}
+
+	routedUsage := loadCurrentUsage()
+	if routedUsage.Stage != model.UsageStageRouted {
+		t.Fatalf("initial usage stage = %s, want routed", routedUsage.Stage)
+	}
+
+	f.nowUS += 500
+	att, res, resSeq := f.seedAttemptAndResult(
+		taskID, wsID, ep, rev.RevisionID,
+		model.VerifierPassed, procedure.ExecCompleted, nil,
+		procedure.VerifierStatusPassed, nil,
+	)
+
+	makeAdvanceReq := func(
+		stage model.ProcedureUsageStage,
+		spoofWM uint64,
+		spoofRetUS int64,
+		opSeq uint64,
+		obsTimeUS int64,
+	) procedure.AdvanceUsageRequest {
+		opAct := model.NewOperationID()
+		opVer := model.NewOperationID()
+		wbAct := model.NewWorkBindingRevisionID()
+		wbVer := model.NewWorkBindingRevisionID()
+		seAct := model.NewScopeEffectID()
+		obsAct := model.SourceObservationIDFromDigest([32]byte{11})
+		obsVer := model.SourceObservationIDFromDigest([32]byte{12})
+
+		pctx := procedure.PhysicalContext{
+			ExposureWatermark:   spoofWM,
+			FirstReturnedTimeUS: spoofRetUS,
+			Operations: map[model.OperationID]procedure.OperationWithSeq{
+				opAct: {
+					Seq: opSeq,
+					Operation: procedure.OperationRecord{
+						OperationID:                opAct,
+						OperationRevision:          1,
+						HostOccurrenceID:           model.HostOccurrenceIDFromDigest([32]byte{11}),
+						PairingState:               "paired",
+						CorrelationStrength:        model.CorrelationExact,
+						NormalizationState:         "normalized",
+						InputSourceObservationRefs: []model.SourceObservationID{obsAct},
+						ScopeEffectIDs:             []model.ScopeEffectID{seAct},
+					},
+				},
+				opVer: {
+					Seq: opSeq + 1,
+					Operation: procedure.OperationRecord{
+						OperationID:                opVer,
+						OperationRevision:          1,
+						HostOccurrenceID:           model.HostOccurrenceIDFromDigest([32]byte{12}),
+						PairingState:               "paired",
+						CorrelationStrength:        model.CorrelationExact,
+						NormalizationState:         "normalized",
+						InputSourceObservationRefs: []model.SourceObservationID{obsVer},
+					},
+				},
+			},
+			InputObsByOp: map[model.OperationID][]procedure.InputObsTiming{
+				opAct: {{ObservationID: obsAct, ObsSeq: opSeq, ReceiptRecordedAtUS: obsTimeUS}},
+				opVer: {{ObservationID: obsVer, ObsSeq: opSeq + 1, ReceiptRecordedAtUS: obsTimeUS}},
+			},
+			Bindings: map[model.WorkBindingRevisionID]procedure.WorkBindingRecord{
+				wbAct: {
+					WorkBindingRevisionID: wbAct,
+					RevisionGeneration:    1,
+					OperationID:           opAct,
+					AssignmentStatus:      "resolved",
+					PrimaryBinding: procedure.PrimaryWorkBinding{
+						TaskID:       &taskID,
+						WorkstreamID: &wsID,
+						AttemptID:    &att.AttemptID,
+						EpisodeID:    &ep.EpisodeID,
+					},
+					ScopeEffectRefs: []model.ScopeEffectID{seAct},
+					RecordedAtUS:    obsTimeUS,
+				},
+				wbVer: {
+					WorkBindingRevisionID: wbVer,
+					RevisionGeneration:    1,
+					OperationID:           opVer,
+					AssignmentStatus:      "resolved",
+					PrimaryBinding: procedure.PrimaryWorkBinding{
+						TaskID:       &taskID,
+						WorkstreamID: &wsID,
+						AttemptID:    &att.AttemptID,
+						EpisodeID:    &ep.EpisodeID,
+					},
+					RecordedAtUS: obsTimeUS,
+				},
+			},
+			CurrentBindingByOperation: map[model.OperationID]model.WorkBindingRevisionID{
+				opAct: wbAct,
+				opVer: wbVer,
+			},
+			Attempts: map[model.AttemptID]procedure.AttemptRecord{att.AttemptID: att},
+			Episodes: map[model.RevisionID]model.WorkEpisode{ep.RevisionID: ep},
+			ScopeEffects: map[model.ScopeEffectID]procedure.ScopeEffectRecord{
+				seAct: {ScopeEffectID: seAct, OperationID: opAct, RepositoryID: &f.repoID, WorktreeID: &f.wtID},
+			},
+			Results: map[model.RevisionID]procedure.ResultWithSeq{
+				res.RevisionID: {Result: res, Seq: resSeq},
+			},
+		}
+		compState := model.ConstraintState{
+			Bindings: []model.ConstraintBinding{
+				{Field: model.FieldPhaseKind, Value: model.TextValue(string(model.PhaseDeliver))},
+				{Field: model.FieldRevisionActive, Value: model.BoolValue(true)},
+			},
+		}
+		return procedure.AdvanceUsageRequest{
+			UsageID:                   routedUsage.ProcedureUsageID,
+			Stage:                     stage,
+			AttemptIDs:                []model.AttemptID{att.AttemptID},
+			ActionEpisodeRevisionIDs:  []model.RevisionID{ep.RevisionID},
+			VerificationEpisodeRevIDs: []model.RevisionID{ep.RevisionID},
+			ActionOperationRefs:       []model.OperationID{opAct},
+			VerificationOperationRefs: []model.OperationID{opVer},
+			WorkBindingRevisionRefs:   []model.WorkBindingRevisionID{wbAct, wbVer},
+			ScopeEffectRefs:           []model.ScopeEffectID{seAct},
+			EvidenceRefs:              []string{res.RevisionID.String()},
+			Constraints:               compState,
+			Physical:                  pctx,
+			NowUS:                     f.nowUS,
+		}
+	}
+
+	// 1. Unreturned usage MUST be rejected even with caller-supplied non-zero Physical watermarks!
+	_, err = f.svc.AdvanceUsage(ctx, makeAdvanceReq(
+		model.UsageStageOutcome, 1, 1, routedUsage.SourceWatermark+10, f.nowUS,
+	))
+	if !errors.Is(err, procedure.ErrInvalidInput) {
+		t.Fatalf("AdvanceUsage on unreturned usage (outcome) err = %v, want ErrInvalidInput", err)
+	}
+	_, err = f.svc.AdvanceUsage(ctx, makeAdvanceReq(
+		model.UsageStageReturned, 1, 1, routedUsage.SourceWatermark+10, f.nowUS,
+	))
+	if !errors.Is(err, procedure.ErrInvalidInput) {
+		t.Fatalf("AdvanceUsage on unreturned usage (returned) err = %v, want ErrInvalidInput", err)
+	}
+	afterReject := loadCurrentUsage()
+	if afterReject.UsageRevisionID != routedUsage.UsageRevisionID ||
+		afterReject.Stage != model.UsageStageRouted ||
+		afterReject.OutcomeSupported != routedUsage.OutcomeSupported {
+		t.Fatalf("unreturned usage mutated: rev=%s stage=%s outcome_supported=%s",
+			afterReject.UsageRevisionID, afterReject.Stage, afterReject.OutcomeSupported)
+	}
+
+	// 2. ConfirmReturn establishes persisted return boundary.
+	f.nowUS += 200
+	if err := f.svc.ConfirmReturn(
+		ctx,
+		reqID.String(),
+		model.NewRequestID().String(),
+		[]string{rev.RevisionID.String()},
+	); err != nil {
+		t.Fatalf("ConfirmReturn: %v", err)
+	}
+	returnedUsage := loadCurrentUsage()
+	if returnedUsage.Stage != model.UsageStageReturned {
+		t.Fatalf("stage after ConfirmReturn = %s, want returned", returnedUsage.Stage)
+	}
+
+	// 3. Even after ConfirmReturn, caller cannot spoof a lower ExposureWatermark/FirstReturnedTimeUS
+	// to admit pre-return operations!
+	f.nowUS += 200
+	_, err = f.svc.AdvanceUsage(ctx, makeAdvanceReq(
+		model.UsageStageOutcome, 1, 1, returnedUsage.SourceWatermark, returnedUsage.CreatedAtUS,
+	))
+	if !errors.Is(err, procedure.ErrInvalidInput) {
+		t.Fatalf("AdvanceUsage with spoofed lower watermark err = %v, want ErrInvalidInput", err)
+	}
+
+	// 4. Genuine post-return operations (with post-return result) succeed against persisted boundary.
+	attPost, resPost, resPostSeq := f.seedAttemptAndResult(
+		taskID, wsID, ep, rev.RevisionID,
+		model.VerifierPassed, procedure.ExecCompleted, nil,
+		procedure.VerifierStatusPassed, nil,
+	)
+	att, res, resSeq = attPost, resPost, resPostSeq
+	advOK, err := f.svc.AdvanceUsage(ctx, makeAdvanceReq(
+		model.UsageStageOutcome, 0, 0, returnedUsage.SourceWatermark+10, f.nowUS,
+	))
+	if err != nil {
+		t.Fatalf("AdvanceUsage post-return failed: %v", err)
+	}
+	if advOK.Usage.Stage != model.UsageStageOutcome || advOK.Usage.OutcomeSupported != model.ProcTruthTrue {
+		t.Fatalf("expected outcome + outcome_supported=true, got stage=%s outcome=%s",
+			advOK.Usage.Stage, advOK.Usage.OutcomeSupported)
+	}
+}
