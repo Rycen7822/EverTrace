@@ -1,11 +1,12 @@
 package agy
 
 import (
-	"encoding/json"
 	"errors"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"evertrace/internal/hostwire/jsonscan"
 )
 
 const (
@@ -278,38 +279,37 @@ func stripYAMLPlainComment(value string) string {
 	return strings.TrimRight(value, " \t")
 }
 
-func parseYAMLDoubleQuoted(raw string) (string, error) {
+func parseYAMLDoubleQuotedPrefix(raw string) (string, string, error) {
 	if raw == "" || raw[0] != '"' {
-		return "", ErrInventoryUnsupported
+		return "", "", ErrInventoryUnsupported
 	}
-	escaped := false
-	closeIdx := -1
-	for i := 1; i < len(raw); i++ {
-		if escaped {
-			escaped = false
-		} else if raw[i] == '\\' {
-			escaped = true
-		} else if raw[i] == '"' {
-			closeIdx = i
-			break
-		}
+	data := []byte(raw)
+	pos := 0
+	span, ok := jsonscan.ScanJSONString(data, &pos)
+	if !ok {
+		return "", "", ErrInventoryUnsupported
 	}
-	if closeIdx < 0 {
-		return "", ErrInventoryUnsupported
+	out, ok := jsonscan.DecodeString(data, span)
+	if !ok {
+		return "", "", ErrInventoryUnsupported
 	}
-	if !validYAMLTrailingComment(raw[closeIdx+1:]) {
-		return "", ErrInventoryUnsupported
+	return out, raw[pos:], nil
+}
+
+func parseYAMLDoubleQuoted(raw string) (string, error) {
+	out, rest, err := parseYAMLDoubleQuotedPrefix(raw)
+	if err != nil {
+		return "", err
 	}
-	var out string
-	if err := json.Unmarshal([]byte(raw[:closeIdx+1]), &out); err != nil {
+	if !validYAMLTrailingComment(rest) {
 		return "", ErrInventoryUnsupported
 	}
 	return out, nil
 }
 
-func parseYAMLSingleQuoted(raw string) (string, error) {
+func parseYAMLSingleQuotedPrefix(raw string) (string, string, error) {
 	if raw == "" || raw[0] != '\'' {
-		return "", ErrInventoryUnsupported
+		return "", "", ErrInventoryUnsupported
 	}
 	var out strings.Builder
 	i := 1
@@ -320,15 +320,23 @@ func parseYAMLSingleQuoted(raw string) (string, error) {
 				i += 2
 				continue
 			}
-			if !validYAMLTrailingComment(raw[i+1:]) {
-				return "", ErrInventoryUnsupported
-			}
-			return out.String(), nil
+			return out.String(), raw[i+1:], nil
 		}
 		out.WriteByte(raw[i])
 		i++
 	}
-	return "", ErrInventoryUnsupported
+	return "", "", ErrInventoryUnsupported
+}
+
+func parseYAMLSingleQuoted(raw string) (string, error) {
+	out, rest, err := parseYAMLSingleQuotedPrefix(raw)
+	if err != nil {
+		return "", err
+	}
+	if !validYAMLTrailingComment(rest) {
+		return "", ErrInventoryUnsupported
+	}
+	return out, nil
 }
 
 func parseYAMLBlockScalar(
@@ -570,16 +578,30 @@ func validateYAMLSingleLineFlow(raw string) error {
 	return nil
 }
 
+type flowAtomKind uint8
+
+const (
+	flowAtomPlain flowAtomKind = iota
+	flowAtomQuoted
+	flowAtomCollection
+)
+
 func parseFlowCollection(raw string, depth int) (string, error) {
 	if depth >= maxYAMLFlowDepth || raw == "" {
 		return "", ErrInventoryUnsupported
 	}
-	var closeByte byte
+	var (
+		closeByte byte
+		isMapping bool
+		seenKeys  map[string]struct{}
+	)
 	switch raw[0] {
 	case '[':
 		closeByte = ']'
 	case '{':
 		closeByte = '}'
+		isMapping = true
+		seenKeys = make(map[string]struct{}, 4)
 	default:
 		return "", ErrInventoryUnsupported
 	}
@@ -589,17 +611,29 @@ func parseFlowCollection(raw string, depth int) (string, error) {
 		if len(rest) > 0 && rest[0] == closeByte {
 			return rest[1:], nil
 		}
-		afterFirst, wasQuoted, err := parseFlowAtom(rest, depth)
+		firstVal, afterFirst, firstKind, err := parseFlowAtom(rest, depth)
 		if err != nil {
 			return "", err
 		}
+		if isMapping {
+			if firstKind == flowAtomCollection {
+				return "", ErrInventoryUnsupported
+			}
+			if _, dup := seenKeys[firstVal]; dup {
+				return "", ErrInventoryUnsupported
+			}
+			seenKeys[firstVal] = struct{}{}
+		}
 		rest = strings.TrimLeft(afterFirst, " \t")
 		isColon := len(rest) > 0 && rest[0] == ':' &&
-			(wasQuoted || isYAMLFlowSep(len(rest) > 1, byteAtOrZero(rest, 1)))
+			(firstKind != flowAtomPlain || isYAMLFlowSep(len(rest) > 1, byteAtOrZero(rest, 1)))
 		if isColon {
+			if firstKind == flowAtomCollection {
+				return "", ErrInventoryUnsupported
+			}
 			rest = strings.TrimLeft(rest[1:], " \t")
 			if len(rest) == 0 || (rest[0] != ',' && rest[0] != ']' && rest[0] != '}') {
-				afterVal, _, err := parseFlowAtom(rest, depth)
+				_, afterVal, _, err := parseFlowAtom(rest, depth)
 				if err != nil {
 					return "", err
 				}
@@ -627,49 +661,32 @@ func byteAtOrZero(s string, idx int) byte {
 	return 0
 }
 
-func parseFlowAtom(raw string, depth int) (string, bool, error) {
+func parseFlowAtom(raw string, depth int) (string, string, flowAtomKind, error) {
 	if raw == "" {
-		return "", false, ErrInventoryUnsupported
+		return "", "", flowAtomPlain, ErrInventoryUnsupported
 	}
 	first := raw[0]
 	switch first {
 	case '[', '{':
 		rem, err := parseFlowCollection(raw, depth+1)
-		return rem, true, err
+		return "", rem, flowAtomCollection, err
 	case '"':
-		escaped := false
-		for i := 1; i < len(raw); i++ {
-			if escaped {
-				escaped = false
-			} else if raw[i] == '\\' {
-				escaped = true
-			} else if raw[i] == '"' {
-				var s string
-				if err := json.Unmarshal([]byte(raw[:i+1]), &s); err != nil {
-					return "", false, ErrInventoryUnsupported
-				}
-				return raw[i+1:], true, nil
-			}
+		decoded, rem, err := parseYAMLDoubleQuotedPrefix(raw)
+		if err != nil {
+			return "", "", flowAtomQuoted, err
 		}
-		return "", false, ErrInventoryUnsupported
+		return decoded, rem, flowAtomQuoted, nil
 	case '\'':
-		i := 1
-		for i < len(raw) {
-			if raw[i] == '\'' {
-				if i+1 < len(raw) && raw[i+1] == '\'' {
-					i += 2
-					continue
-				}
-				return raw[i+1:], true, nil
-			}
-			i++
+		decoded, rem, err := parseYAMLSingleQuotedPrefix(raw)
+		if err != nil {
+			return "", "", flowAtomQuoted, err
 		}
-		return "", false, ErrInventoryUnsupported
+		return decoded, rem, flowAtomQuoted, nil
 	case ',', ']', '}', ':', '&', '*', '!', '%', '@', '`', '|', '>', '#':
-		return "", false, ErrInventoryUnsupported
+		return "", "", flowAtomPlain, ErrInventoryUnsupported
 	case '?':
 		if isYAMLFlowSep(len(raw) > 1, byteAtOrZero(raw, 1)) {
-			return "", false, ErrInventoryUnsupported
+			return "", "", flowAtomPlain, ErrInventoryUnsupported
 		}
 	}
 
@@ -683,10 +700,11 @@ func parseFlowAtom(raw string, depth int) (string, bool, error) {
 		}
 		idx++
 	}
-	if strings.TrimRight(raw[:idx], " \t") == "" {
-		return "", false, ErrInventoryUnsupported
+	trimmed := strings.TrimRight(raw[:idx], " \t")
+	if trimmed == "" {
+		return "", "", flowAtomPlain, ErrInventoryUnsupported
 	}
-	return raw[idx:], false, nil
+	return trimmed, raw[idx:], flowAtomPlain, nil
 }
 
 func validateYAMLAuxValue(rest string, lines []string, idx *int, parentIndent, depth int) error {

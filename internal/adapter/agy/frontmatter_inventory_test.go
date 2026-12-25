@@ -156,6 +156,100 @@ func TestParseSkillFrontmatterYAML12Boundaries(t *testing.T) {
 	}
 }
 
+func TestParseSkillFrontmatterFlowDuplicateKeys(t *testing.T) {
+	// Duplicate keys in YAML flow mappings must fail closed at every nesting level.
+	for _, dup := range []string{
+		"---\ndescription: ok\nmetadata: {a: 1, a: 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {a : 1, a: 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"a\": 1, \"a\": 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {'a': 1, 'a': 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"a\": 1, a: 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {'a': 1, a: 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"a\": 1, 'a': 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"a\":1,\"a\":2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"\\u0061\": 1, a: 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"\\uD83D\\uDE00\": 1, \"😀\": 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {'it''s': 1, \"it's\": 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {'it''s': 1, it's: 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"\": 1, \"\": 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"\": 1, '': 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {a, a}\n---\n",
+		"---\ndescription: ok\nmetadata: {a, a: 1}\n---\n",
+		"---\ndescription: ok\nmetadata: {a: 1, a}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"a\", a}\n---\n",
+		"---\ndescription: ok\nmetadata: {a:, a: 1}\n---\n",
+		"---\ndescription: ok\nmetadata: {outer: {k: 1, k: 2}}\n---\n",
+		"---\ndescription: ok\nmetadata: {a: 1, b: {c: {d: 1, \"d\": 2}}}\n---\n",
+		"---\ndescription: ok\nmetadata: [{a: 1, a: 2}]\n---\n",
+		"---\ndescription: ok\nmetadata: [{ok: 1}, {dup: 1, 'dup': 2}]\n---\n",
+		"---\ndescription: ok\nmetadata: [outer: {k: 1, k: 2}]\n---\n",
+		"---\ndescription: ok\nmetadata: {[1, 2]: a, [1, 2]: b}\n---\n",
+		"---\ndescription: ok\nmetadata: {{k: 1}: a}\n---\n",
+		"---\ndescription: ok\nmetadata: [[1]: a]\n---\n",
+	} {
+		if _, _, err := ParseSkillFrontmatter([]byte(dup), "fb"); !errors.Is(err, ErrInventoryUnsupported) {
+			t.Fatalf("expected ErrInventoryUnsupported for %q, got %v", dup, err)
+		}
+	}
+
+	// Distinct keys (and repeated keys across distinct maps or list items) remain valid.
+	for _, valid := range []string{
+		"---\ndescription: ok\nmetadata: {a: 1, b: 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"a\": 1, 'b': 2, c: 3}\n---\n",
+		"---\ndescription: ok\nmetadata: {a: 1, A: 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"\": 1, a: 2}\n---\n",
+		"---\ndescription: ok\nmetadata: {a, b}\n---\n",
+		"---\ndescription: ok\nmetadata: {a: {a: 1}, b: {a: 2}}\n---\n",
+		"---\ndescription: ok\nmetadata: [{a: 1}, {a: 2}]\n---\n",
+		"---\ndescription: ok\nmetadata: [a, a, \"a\", 'a']\n---\n",
+		"---\ndescription: ok\nmetadata: [a: 1, a: 2]\n---\n",
+		"---\ndescription: ok\nmetadata: {a: 1, b: 1}\n---\n",
+	} {
+		if _, _, err := ParseSkillFrontmatter([]byte(valid), "fb"); err != nil {
+			t.Fatalf("expected valid flow for %q, got %v", valid, err)
+		}
+	}
+}
+
+func TestParseSkillFrontmatterDoubleQuotedSurrogates(t *testing.T) {
+	// Lone/unpaired UTF-16 surrogate escapes must fail closed rather than coercing to U+FFFD.
+	for _, bad := range []string{
+		"---\ndescription: \"bad \\uD800 surrogate\"\n---\n",
+		"---\ndescription: \"bad \\uDBFF\"\n---\n",
+		"---\ndescription: \"bad \\uDC00 surrogate\"\n---\n",
+		"---\nname: \"bad-\\uDFFF\"\ndescription: ok\n---\n",
+		"---\ndescription: \"rev \\uDE00\\uD83D\"\n---\n",
+		"---\ndescription: \"two \\uD800\\uD801\"\n---\n",
+		"---\ndescription: \"bmp \\uD800\\u0041\"\n---\n",
+		"---\ndescription: \"ok \\uD83D\\uDE00 bad \\uD800\"\n---\n",
+		"---\ndescription: \"lower \\ud800\"\n---\n",
+		"---\ndescription: ok\nmetadata:\n  note: \"bad \\uD800\"\n---\n",
+		"---\ndescription: ok\nmetadata: {k: \"bad \\uD800\"}\n---\n",
+		"---\ndescription: ok\nmetadata: {\"bad \\uDC00\": 1}\n---\n",
+		"---\ndescription: ok\nmetadata: [\"bad \\uDFFF\"]\n---\n",
+	} {
+		if _, _, err := ParseSkillFrontmatter([]byte(bad), "fb"); !errors.Is(err, ErrInventoryUnsupported) {
+			t.Fatalf("expected ErrInventoryUnsupported for %q, got %v", bad, err)
+		}
+	}
+
+	// Valid UTF-16 surrogate pairs, boundary non-surrogates, and escaped backslashes decode cleanly.
+	validSurrogateDoc := "---\n" +
+		"name: \"emoji-\\uD83D\\uDE00\"\n" +
+		"description: \"pair \\uD83D\\uDE00 bounds \\uD800\\uDC00 \\uDBFF\\uDFFF \\uD7FF \\uE000 literal \\\\uD800\"\n" +
+		"metadata: {\"\\uD83D\\uDE00\": \"\\uD83D\\uDE01\", items: [\"\\uD83D\\uDE02\"]}\n" +
+		"---\n"
+	name, desc, err := ParseSkillFrontmatter([]byte(validSurrogateDoc), "fb")
+	if err != nil {
+		t.Fatalf("expected valid surrogate pair frontmatter, got %v", err)
+	}
+	wantName := "emoji-😀"
+	wantDesc := "pair 😀 bounds \U00010000 \U0010FFFF \uD7FF \uE000 literal \\uD800"
+	if name != wantName || desc != wantDesc {
+		t.Fatalf("decoded mismatch: name=%q (want %q) desc=%q (want %q)", name, wantName, desc, wantDesc)
+	}
+}
+
 func makeRuneSlice(r rune, n int) []rune {
 	out := make([]rune, n)
 	for i := range out {
