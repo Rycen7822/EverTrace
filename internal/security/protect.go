@@ -303,14 +303,14 @@ func BuildProtectedPresentation(protected []byte, inlinePayloadBytes, previewByt
 // TruncatePreviewSafe truncates UTF-8 text to at most maxBytes without splitting a
 // UTF-8 rune or bisecting any [REDACTED] marker.
 func TruncatePreviewSafe(text string, maxBytes int) string {
-	if maxBytes <= 0 {
+	if maxBytes <= 0 || len(text) == 0 {
 		return ""
 	}
-	end := len(text)
-	if maxBytes < end {
-		end = maxBytes
+	if maxBytes >= len(text) {
+		return text
 	}
-	for end > 0 && !utf8.RuneStart(text[end]) {
+	end := maxBytes
+	for end > 0 && end < len(text) && !utf8.RuneStart(text[end]) {
 		end--
 	}
 	end = avoidSplitRedaction(text, end)
@@ -318,6 +318,12 @@ func TruncatePreviewSafe(text string, maxBytes int) string {
 }
 
 func avoidSplitRedaction(text string, end int) int {
+	if end <= 0 {
+		return 0
+	}
+	if end > len(text) {
+		end = len(text)
+	}
 	tokLen := len(RedactionToken)
 	searchFrom := 0
 	for searchFrom < end {

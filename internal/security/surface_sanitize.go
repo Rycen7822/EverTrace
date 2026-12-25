@@ -469,8 +469,14 @@ func jsonEscapedRuneLen(r rune) int {
 }
 
 func safePrefixEnd(text string, maxRaw int) int {
-	end := min(len(text), maxRaw)
-	for end > 0 && !utf8.RuneStart(text[end]) {
+	if maxRaw <= 0 || len(text) == 0 {
+		return 0
+	}
+	if maxRaw >= len(text) {
+		return len(text)
+	}
+	end := maxRaw
+	for end > 0 && end < len(text) && !utf8.RuneStart(text[end]) {
 		end--
 	}
 	return avoidSplitRedaction(text, end)
@@ -485,8 +491,8 @@ func fitJSONString(value string, maxJSONBytes int) (string, int, bool) {
 	truncEnd := 0
 	truncEncoded := quotesLen
 	fitsFull := true
-	for idx, r := range value {
-		rLen := utf8.RuneLen(r)
+	for idx := 0; idx < len(value); {
+		r, rLen := utf8.DecodeRuneInString(value[idx:])
 		nextTotal := totalEncoded + jsonEscapedRuneLen(r)
 		if nextTotal+3 <= maxJSONBytes {
 			truncEnd = idx + rLen
@@ -497,6 +503,7 @@ func fitJSONString(value string, maxJSONBytes int) (string, int, bool) {
 			fitsFull = false
 			break
 		}
+		idx += rLen
 	}
 	if fitsFull {
 		return value, totalEncoded, true
@@ -506,8 +513,10 @@ func fitJSONString(value string, maxJSONBytes int) (string, int, bool) {
 		return "", 0, false
 	}
 	trimmedEncoded := 0
-	for _, r := range value[safeEnd:truncEnd] {
+	for idx := safeEnd; idx < truncEnd; {
+		r, rLen := utf8.DecodeRuneInString(value[idx:truncEnd])
 		trimmedEncoded += jsonEscapedRuneLen(r)
+		idx += rLen
 	}
 	return value[:safeEnd] + "...", truncEncoded - trimmedEncoded + 3, true
 }
