@@ -366,3 +366,65 @@ func TestSearchFacadeDefaultFTS5CJKRecordStatesAndFrontierCursor(t *testing.T) {
 		t.Fatalf("expected search_cursor_conflict after frontier advance, got %+v", conflictPage.Result)
 	}
 }
+
+func TestSearchFacadeTemporalValidationAndPostBackendEnforcement(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	tOld := int64(1_700_000_000_000_000)
+	tNew := int64(1_750_000_000_000_000)
+
+	aOld := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "global", nil, "user_explicit", "old", "temporal_guard old", "", tOld)
+	aNew := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "global", nil, "user_explicit", "new", "temporal_guard new", "", tNew)
+	opsSeedSearchDocForAtom(t, env.store, aOld)
+	opsSeedSearchDocForAtom(t, env.store, aNew)
+
+	// Invalid temporal combinations rejected with ErrorInvalidInput.
+	neg := int64(-1)
+	s200 := int64(200)
+	e100 := int64(100)
+	for _, badFacets := range []HumanSearchFacets{
+		{TemporalMode: "after", TemporalQualifiers: []SearchTemporalQualifier{{Kind: "event_time_after", AtUS: &neg}}},
+		{TemporalMode: "interval", TemporalQualifiers: []SearchTemporalQualifier{{Kind: "event_time_interval", StartUS: &s200, EndUS: &e100}}},
+		{TemporalMode: "sequence", TemporalQualifiers: []SearchTemporalQualifier{{Kind: "source_sequence_at_most", SourceRef: "bad-obs"}}},
+		{StatementRole: "not_a_role"},
+	} {
+		_, err := env.svc.Search(ctx, HumanSearchRequest{
+			Text:      "temporal_guard",
+			Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+			Facets:    badFacets,
+			Limit:     10,
+		})
+		opsAssertDomainErr(t, err, model.ErrorInvalidInput)
+	}
+
+	// Even if a custom SearchBackend ignores TemporalQualifiers and returns both candidates,
+	// OpsService.Search MUST still enforce event_time_after without setting source_read_restricted.
+	env.svc.SetSearchBackend(&opsStubSearchBackend{
+		candidates: []HumanSearchCandidate{
+			{CandidateID: aOld.RevisionID, RowVariant: SearchVariantObject, SourceRef: aOld.AtomID, ObjectKind: opsPtr("atom"), Text: aOld.Text},
+			{CandidateID: aNew.RevisionID, RowVariant: SearchVariantObject, SourceRef: aNew.AtomID, ObjectKind: opsPtr("atom"), Text: aNew.Text},
+		},
+	})
+	cut := tOld + 1
+	page, err := env.svc.Search(ctx, HumanSearchRequest{
+		Text:      "temporal_guard",
+		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+		Facets: HumanSearchFacets{
+			TemporalMode: "after",
+			TemporalQualifiers: []SearchTemporalQualifier{
+				{Kind: "event_time_after", AtUS: &cut},
+			},
+		},
+		Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("Search with event_time_after: %v", err)
+	}
+	if len(page.Result.Candidates) != 1 || page.Result.Candidates[0].CandidateID != aNew.RevisionID {
+		t.Fatalf("expected ONLY aNew (%s), got %+v", aNew.RevisionID, page.Result.Candidates)
+	}
+	if page.Result.Completeness != RetrievalComplete || len(page.Result.DegradedReasons) != 0 {
+		t.Fatalf("temporal filtering must not mark source_read_restricted: comp=%s reasons=%v",
+			page.Result.Completeness, page.Result.DegradedReasons)
+	}
+}

@@ -325,6 +325,92 @@ func parseSearchContextState(raw string) (model.ConstraintState, error) {
 	return model.ConstraintState{Bindings: bindings}, nil
 }
 
+func compileSearchTime(filters map[string]string, shape string) (string, []governance.SearchTemporalQualifier, error) {
+	mode := firstNonEmpty(filters["temporal_mode"], "any")
+	domain := filters["time_domain"]
+	parseOptMicros := func(key string) (*int64, error) {
+		raw, ok := filters[key]
+		if !ok {
+			return nil, nil
+		}
+		return parseSignedMicros(raw)
+	}
+	start, err := parseOptMicros("from_us")
+	if err != nil {
+		return "", nil, err
+	}
+	end, err := parseOptMicros("until_us")
+	if err != nil {
+		return "", nil, err
+	}
+	at, err := parseOptMicros("as_of_us")
+	if err != nil {
+		return "", nil, err
+	}
+	source, seqRaw := filters["sequence_source"], filters["sequence"]
+	if source != "" || seqRaw != "" {
+		if source == "" || seqRaw == "" || (domain != "" && domain != "source_sequence") ||
+			start != nil || end != nil || at != nil ||
+			len(seqRaw) > 20 || !isASCIIDecimal(seqRaw) {
+			return "", nil, errInvalidInput()
+		}
+		seq, err := strconv.ParseUint(seqRaw, 10, 64)
+		if err != nil {
+			return "", nil, errInvalidInput()
+		}
+		if _, err := model.ParseSourceObservationID(source); err != nil {
+			return "", nil, errInvalidInput()
+		}
+		return "sequence", []governance.SearchTemporalQualifier{{
+			Kind:      "source_sequence_at_most",
+			SourceRef: source,
+			Sequence:  &seq,
+		}}, nil
+	}
+	if start == nil && end == nil && at == nil {
+		if domain != "" {
+			if shape != "timeline" && shape != "latest" && shape != "temporal_comparison" {
+				return "", nil, errInvalidInput()
+			}
+			return mode, []governance.SearchTemporalQualifier{{Kind: "order_by", Domain: domain}}, nil
+		}
+		return mode, nil, nil
+	}
+	if domain == "" {
+		domain = "event_time"
+	}
+	if (domain != "event_time" && domain != "validity_start") || shape == "temporal_comparison" ||
+		(start != nil && *start < 0) || (end != nil && *end < 0) || (at != nil && *at < 0) {
+		return "", nil, errInvalidInput()
+	}
+	measure := "event_time"
+	prefix := "event_time"
+	if domain == "validity_start" {
+		measure = "validity"
+		prefix = "validity_starts"
+	}
+	if at != nil {
+		if start != nil || end != nil {
+			return "", nil, errInvalidInput()
+		}
+		return "as_of", []governance.SearchTemporalQualifier{{Kind: measure + "_as_of", AtUS: at}}, nil
+	}
+	if start != nil && end != nil {
+		if *start >= *end {
+			return "", nil, errInvalidInput()
+		}
+		return "interval", []governance.SearchTemporalQualifier{{
+			Kind:    measure + "_interval",
+			StartUS: start,
+			EndUS:   end,
+		}}, nil
+	}
+	if start != nil {
+		return "after", []governance.SearchTemporalQualifier{{Kind: prefix + "_after", AtUS: start}}, nil
+	}
+	return "before", []governance.SearchTemporalQualifier{{Kind: prefix + "_before", AtUS: end}}, nil
+}
+
 func compileSearchRequest(body map[string]any) (governance.HumanSearchRequest, error) {
 	if !hasExactKeys(body, "text", "selection", "filters", "after") {
 		return governance.HumanSearchRequest{}, errInvalidInput()
@@ -412,11 +498,16 @@ func compileSearchRequest(body map[string]any) (governance.HumanSearchRequest, e
 	if shape == "" {
 		shape = "source_snippet"
 	}
+	temporalMode, temporalQualifiers, err := compileSearchTime(filters, shape)
+	if err != nil {
+		return governance.HumanSearchRequest{}, err
+	}
 	countUnit := filters["count_unit"]
 	if (shape == "count") != (countUnit != "") {
 		return governance.HumanSearchRequest{}, errInvalidInput()
 	}
-	if shape == "temporal_comparison" && (len(targets) != 2 || filters["time_domain"] == "") {
+	if shape == "temporal_comparison" &&
+		(len(targets) != 2 || len(temporalQualifiers) != 1 || temporalQualifiers[0].Kind != "order_by") {
 		return governance.HumanSearchRequest{}, errInvalidInput()
 	}
 
@@ -454,14 +545,25 @@ func compileSearchRequest(body map[string]any) (governance.HumanSearchRequest, e
 		}
 	}
 
+	var relReqs []string
+	if rawRel := filters["relation"]; rawRel != "" {
+		relReqs = strings.Split(rawRel, ",")
+	}
 	facets := governance.HumanSearchFacets{
-		Polarity:          "positive",
-		TemporalMode:      firstNonEmpty(filters["temporal_mode"], "any"),
-		LifecycleBoundary: firstNonEmpty(filters["lifecycle_boundary"], "any"),
-		AnswerShape:       &shape,
-		ExactIdentifiers:  identifiers,
-		ConditionLiterals: literals,
-		RecordStates:      states,
+		Polarity:             "positive",
+		TemporalMode:         temporalMode,
+		TemporalQualifiers:   temporalQualifiers,
+		LifecycleBoundary:    firstNonEmpty(filters["lifecycle_boundary"], "any"),
+		StatementRole:        firstNonEmpty(filters["statement_role"], "unknown"),
+		AnswerShape:          &shape,
+		TargetAnchors:        targets,
+		ExactIdentifiers:     identifiers,
+		ConditionLiterals:    literals,
+		RelationRequirements: relReqs,
+		RecordStates:         states,
+	}
+	if countUnit != "" {
+		facets.CountUnit = &countUnit
 	}
 	if v := filters["source_boundary"]; v != "" {
 		facets.SourceBoundary = &v
