@@ -1,0 +1,707 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"evertrace/internal/vector"
+	"github.com/ncruces/go-sqlite3"
+	"golang.org/x/sys/unix"
+)
+
+const (
+	storeSubdirName = "store"
+	dbFileName      = "evertrace.sqlite"
+)
+
+// Option configures Store creation.
+type Option func(*storeConfig)
+
+type storeConfig struct {
+	readerPoolCap int
+	vectorIndex   *vector.SQ8Index
+	clock         func() time.Time
+}
+
+// WithReaderPoolCapacity sets the bounded read-only SQLite connection pool size (default 4).
+func WithReaderPoolCapacity(cap int) Option {
+	return func(c *storeConfig) {
+		if cap > 0 {
+			c.readerPoolCap = cap
+		}
+	}
+}
+
+// WithVectorIndex attaches a shared lazy SQ8 vector index so destructive
+// operations (DeleteSearchDoc, ForgetObject, PurgeRepository) keep the arena synced.
+func WithVectorIndex(idx *vector.SQ8Index) Option {
+	return func(c *storeConfig) {
+		c.vectorIndex = idx
+	}
+}
+
+// WithClock overrides the wall clock used for default timestamps.
+func WithClock(fn func() time.Time) Option {
+	return func(c *storeConfig) {
+		if fn != nil {
+			c.clock = fn
+		}
+	}
+}
+
+// Reader is the read-only handle interface satisfied by both *ReadTx and *Tx.
+type Reader interface {
+	Conn() *sqlite3.Conn
+	Context() context.Context
+	readTx() *ReadTx
+}
+
+// ReadTx executes read-only queries against a validated RO connection (or the
+// writer connection when embedded inside *Tx).
+type ReadTx struct {
+	ctx   context.Context
+	conn  *sqlite3.Conn
+	store *Store
+}
+
+// Conn returns the underlying direct ncruces/go-sqlite3 connection.
+func (r *ReadTx) Conn() *sqlite3.Conn { return r.conn }
+
+// Context returns the context bound to this transaction.
+func (r *ReadTx) Context() context.Context { return r.ctx }
+
+func (r *ReadTx) readTx() *ReadTx { return r }
+
+// Tx is a serialized single-writer SQLite transaction (BEGIN IMMEDIATE) with a
+// monotonically increasing transaction sequence allocated from store_meta.seq_counter.
+type Tx struct {
+	*ReadTx
+	seq               int64
+	invalidateVectors bool
+}
+
+// Seq returns the monotonic transaction sequence allocated for this write transaction.
+func (tx *Tx) Seq() int64 { return tx.seq }
+
+// MarkVectorsDirty schedules an invalidation of any attached vector.SQ8Index upon commit.
+func (tx *Tx) MarkVectorsDirty() { tx.invalidateVectors = true }
+
+// PinnedReadLease holds fence.RLock() and a dedicated read-only connection
+// WITHOUT consuming a readerPool permit, preventing pool starvation during
+// multi-step pinned search snapshots while still blocking QuiesceForBackup.
+type PinnedReadLease struct {
+	store    *Store
+	conn     *sqlite3.Conn
+	released atomic.Bool
+}
+
+// Conn returns the dedicated read-only SQLite connection for this lease.
+func (p *PinnedReadLease) Conn() *sqlite3.Conn { return p.conn }
+
+// ReadTx returns a *ReadTx bound to ctx on this pinned lease's connection.
+// The caller must invoke the returned restore func when the read finishes.
+func (p *PinnedReadLease) ReadTx(ctx context.Context) (*ReadTx, func(), error) {
+	if p.released.Load() {
+		return nil, nil, ErrStoreClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	old := p.conn.SetInterrupt(ctx)
+	rx := &ReadTx{ctx: ctx, conn: p.conn, store: p.store}
+	return rx, func() { p.conn.SetInterrupt(old) }, nil
+}
+
+// Release closes the dedicated RO connection and releases fence.RLock().
+func (p *PinnedReadLease) Release() error {
+	if !p.released.CompareAndSwap(false, true) {
+		return nil
+	}
+	var err error
+	if p.conn != nil {
+		err = p.conn.Close()
+		p.conn = nil
+	}
+	p.store.fence.RUnlock()
+	return err
+}
+
+// Store is the single-writer, bounded-reader EverTrace v2 storage engine backed
+// directly by ncruces/go-sqlite3 (zero database/sql pool, zero CGO).
+type Store struct {
+	dataDir     string
+	storeDir    string
+	dbPath      string
+	lock        *SiblingWriterLock
+	clock       func() time.Time
+	vectorIndex *vector.SQ8Index
+
+	// Lock ordering invariant (strictly acyclic):
+	//   1. fence (RLock for readers & pinned leases; Lock for Quiesce/Compact/Close)
+	//   2. writerMu (for writer connection mutations & Quiesce/Compact/Close)
+	//   3. readerSem (pool permit acquired ONLY after fence.RLock)
+	//   4. readerMu (guards idleReaders slice)
+	fence             sync.RWMutex
+	writerMu          sync.Mutex
+	writer            *sqlite3.Conn
+	dataVer           int64
+	sidecarsTightened bool
+	poisoned          atomic.Bool
+	closed            atomic.Bool
+	quiesced          atomic.Bool
+
+	readerSem   chan struct{}
+	readerMu    sync.Mutex
+	idleReaders []*sqlite3.Conn
+}
+
+// Open opens or initializes the single-writer EverTrace v2 store at dataDir.
+func Open(dataDir string, opts ...Option) (*Store, error) {
+	return OpenWriter(dataDir, opts...)
+}
+
+// OpenWriter opens or initializes the single-writer EverTrace v2 store at dataDir.
+func OpenWriter(dataDir string, opts ...Option) (*Store, error) {
+	ensureFTS5Registered()
+
+	cfg := storeConfig{
+		readerPoolCap: DefaultReaderPoolCap,
+		clock:         time.Now,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+
+	lock, err := AcquireSiblingWriterLock(dataDir)
+	if err != nil {
+		return nil, err
+	}
+
+	s := &Store{
+		dataDir:     lock.DataDir(),
+		storeDir:    filepath.Join(lock.DataDir(), storeSubdirName),
+		dbPath:      filepath.Join(lock.DataDir(), storeSubdirName, dbFileName),
+		lock:        lock,
+		clock:       cfg.clock,
+		vectorIndex: cfg.vectorIndex,
+		readerSem:   make(chan struct{}, cfg.readerPoolCap),
+		idleReaders: make([]*sqlite3.Conn, 0, cfg.readerPoolCap),
+	}
+
+	if err := s.openWriterConnLocked(); err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// DataDir returns the canonical data directory path.
+func (s *Store) DataDir() string { return s.dataDir }
+
+// DBPath returns `<data_dir>/store/evertrace.sqlite`.
+func (s *Store) DBPath() string { return s.dbPath }
+
+// LockPath returns `<parent>/<data_dir>.writer.lock`.
+func (s *Store) LockPath() string { return s.lock.LockPath() }
+
+// VectorIndex returns the attached lazy SQ8 vector index, if any.
+func (s *Store) VectorIndex() *vector.SQ8Index { return s.vectorIndex }
+
+// Poisoned reports whether the writer handle was poisoned by an external write
+// or uncertain commit/rollback failure.
+func (s *Store) Poisoned() bool { return s.poisoned.Load() }
+
+func (s *Store) nowUS() int64 {
+	return s.clock().UnixMicro()
+}
+
+// openWriterConnLocked validates/creates store/ (0700) and pre-creates
+// evertrace.sqlite with O_CREAT|O_EXCL 0600 before SQLite opens it (so SQLite's
+// derived -wal/-shm files inherit 0600), opens the direct *sqlite3.Conn with
+// OPEN_READWRITE|OPEN_NOFOLLOW, applies PRAGMAs, initializes/validates schema,
+// and captures the baseline PRAGMA data_version.
+func (s *Store) openWriterConnLocked() error {
+	euid := uint32(os.Geteuid())
+
+	// Open data_dir without following symlinks and verify identity.
+	dataFD, err := unix.Open(s.dataDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("%w: open data_dir: %v", ErrUnsafePath, err)
+	}
+	defer unix.Close(dataFD)
+
+	if _, err := ensurePrivateDirAt(dataFD, storeSubdirName, euid); err != nil {
+		return err
+	}
+
+	storeFD, err := unix.Openat(dataFD, storeSubdirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("%w: open store dir: %v", ErrUnsafePath, err)
+	}
+	defer unix.Close(storeFD)
+
+	// Pre-create evertrace.sqlite via O_CREAT|O_EXCL 0600 before SQLite opens it.
+	if err := ensurePrivateDBFileAt(storeFD, dbFileName, euid); err != nil {
+		return err
+	}
+	// Reject pre-existing symlink or unsafe-permission sidecars before SQLite opens them.
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := validateOptionalSidecarAt(storeFD, dbFileName+suffix, euid); err != nil {
+			return err
+		}
+	}
+
+	conn, err := sqlite3.OpenFlags(s.dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		return fmt.Errorf("%w: open writer sqlite: %v", ErrUnsafePath, err)
+	}
+
+	if err := applyWriterPragmas(conn); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	if err := initOrValidateSchema(conn); err != nil {
+		_ = conn.Close()
+		return err
+	}
+
+	// ncruces/go-sqlite3's Go VFS creates -wal/-shm with 0666&^umask inside our
+	// 0700 store dir; explicitly tighten them to 0600 via O_NOFOLLOW+Fchmod.
+	bothPresent, err := tightenSidecars0600At(storeFD, euid)
+	if err != nil {
+		_ = conn.Close()
+		return err
+	}
+
+	dv, err := queryPragmaInt64(conn, `PRAGMA data_version`)
+	if err != nil {
+		_ = conn.Close()
+		return err
+	}
+
+	s.writer = conn
+	s.dataVer = dv
+	s.sidecarsTightened = bothPresent
+	return nil
+}
+
+func ensurePrivateDBFileAt(storeFD int, name string, euid uint32) error {
+	var st unix.Stat_t
+	err := unix.Fstatat(storeFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	if err != nil {
+		if !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("%w: stat db file: %v", ErrUnsafePath, err)
+		}
+		fd, createErr := unix.Openat(storeFD, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+		if createErr != nil {
+			return fmt.Errorf("%w: pre-create db file: %v", ErrUnsafePath, createErr)
+		}
+		chmodErr := unix.Fchmod(fd, 0o600)
+		syncErr := unix.Fsync(fd)
+		closeErr := unix.Close(fd)
+		if chmodErr != nil || syncErr != nil || closeErr != nil {
+			return fmt.Errorf("store: finalize pre-created db file: chmod=%v sync=%v close=%v", chmodErr, syncErr, closeErr)
+		}
+		_ = unix.Fsync(storeFD)
+		return nil
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("%w: db file is not a regular file", ErrUnsafePath)
+	}
+	if st.Uid != euid {
+		return fmt.Errorf("%w: db file wrong owner %d", ErrUnsafePath, st.Uid)
+	}
+	if st.Mode&0o077 != 0 {
+		return fmt.Errorf("%w: db file mode %#o allows group/other access", ErrUnsafePath, st.Mode&0o777)
+	}
+	return nil
+}
+
+func validateOptionalSidecarAt(storeFD int, name string, euid uint32) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(storeFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return nil
+		}
+		return fmt.Errorf("%w: stat sidecar %s: %v", ErrUnsafePath, name, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("%w: sidecar %s is not a regular file", ErrUnsafePath, name)
+	}
+	if st.Uid != euid {
+		return fmt.Errorf("%w: sidecar %s wrong owner %d", ErrUnsafePath, name, st.Uid)
+	}
+	if st.Mode&0o077 != 0 {
+		return fmt.Errorf("%w: sidecar %s mode %#o allows group/other access", ErrUnsafePath, name, st.Mode&0o777)
+	}
+	return nil
+}
+
+func tightenSidecars0600At(storeFD int, euid uint32) (bothPresent bool, err error) {
+	presentCount := 0
+	for _, suffix := range []string{"-wal", "-shm"} {
+		name := dbFileName + suffix
+		fd, openErr := unix.Openat(storeFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if openErr != nil {
+			if errors.Is(openErr, unix.ENOENT) {
+				continue
+			}
+			return false, fmt.Errorf("%w: open sidecar %s: %v", ErrUnsafePath, name, openErr)
+		}
+		var st unix.Stat_t
+		statErr := unix.Fstat(fd, &st)
+		if statErr != nil {
+			_ = unix.Close(fd)
+			return false, fmt.Errorf("%w: fstat sidecar %s: %v", ErrUnsafePath, name, statErr)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != euid {
+			_ = unix.Close(fd)
+			return false, fmt.Errorf("%w: sidecar %s invalid type or owner", ErrUnsafePath, name)
+		}
+		if st.Mode&0o777 != 0o600 {
+			if chErr := unix.Fchmod(fd, 0o600); chErr != nil {
+				_ = unix.Close(fd)
+				return false, fmt.Errorf("store: chmod sidecar %s: %w", name, chErr)
+			}
+		}
+		_ = unix.Close(fd)
+		presentCount++
+	}
+	return presentCount == 2, nil
+}
+
+func (s *Store) tightenSidecarsIfNeededLocked() error {
+	if s.sidecarsTightened {
+		return nil
+	}
+	storeFD, err := unix.Open(s.storeDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("%w: open store dir: %v", ErrUnsafePath, err)
+	}
+	defer unix.Close(storeFD)
+	bothPresent, err := tightenSidecars0600At(storeFD, uint32(os.Geteuid()))
+	if err != nil {
+		return err
+	}
+	s.sidecarsTightened = bothPresent
+	return nil
+}
+
+func (s *Store) poisonWriterLocked(cause error) error {
+	s.poisoned.Store(true)
+	if s.writer != nil {
+		_ = s.writer.Close()
+		s.writer = nil
+	}
+	if cause == nil {
+		return ErrStoreCorrupt
+	}
+	if errors.Is(cause, ErrStoreCorrupt) {
+		return cause
+	}
+	return fmt.Errorf("%w: %v", ErrStoreCorrupt, cause)
+}
+
+func (s *Store) checkDataVersionLocked() error {
+	if s.writer == nil {
+		return ErrStoreCorrupt
+	}
+	dv, err := queryPragmaInt64(s.writer, `PRAGMA data_version`)
+	if err != nil {
+		return s.poisonWriterLocked(err)
+	}
+	if dv != s.dataVer {
+		return s.poisonWriterLocked(fmt.Errorf("external write detected: data_version changed %d -> %d", s.dataVer, dv))
+	}
+	return nil
+}
+
+// WithWriteTx executes fn inside a serialized BEGIN IMMEDIATE transaction,
+// allocates a monotonic int64 seq from store_meta.seq_counter, verifies
+// SiblingWriterLock + PRAGMA data_version before and after commit, and poisons
+// the writer handle fail-closed on external writes or uncertain commit/rollback.
+func (s *Store) WithWriteTx(ctx context.Context, fn func(tx *Tx) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed.Load() {
+		return ErrStoreClosed
+	}
+	if s.poisoned.Load() {
+		return ErrStoreCorrupt
+	}
+
+	s.writerMu.Lock()
+	defer s.writerMu.Unlock()
+
+	if s.closed.Load() {
+		return ErrStoreClosed
+	}
+	if s.poisoned.Load() || s.writer == nil {
+		return ErrStoreCorrupt
+	}
+	if err := s.lock.ValidateHeld(); err != nil {
+		return s.poisonWriterLocked(err)
+	}
+	if err := s.checkDataVersionLocked(); err != nil {
+		return err
+	}
+
+	oldCtx := s.writer.SetInterrupt(ctx)
+	defer func() {
+		if s.writer != nil {
+			s.writer.SetInterrupt(oldCtx)
+		}
+	}()
+
+	if err := s.writer.Exec(`BEGIN IMMEDIATE`); err != nil {
+		return fmt.Errorf("store: begin immediate: %w", err)
+	}
+
+	// Re-check PRAGMA data_version inside BEGIN IMMEDIATE (after SQLite refreshes
+	// WAL index header) to catch external writes that raced right before BEGIN.
+	if err := s.checkDataVersionLocked(); err != nil {
+		return err
+	}
+
+	seq, err := bumpSeqCounter(s.writer)
+	if err != nil {
+		if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+			return s.poisonWriterLocked(fmt.Errorf("rollback after seq bump failed: %v (orig: %v)", rbErr, err))
+		}
+		return err
+	}
+
+	tx := &Tx{
+		ReadTx: &ReadTx{ctx: ctx, conn: s.writer, store: s},
+		seq:    seq,
+	}
+
+	fnErr := fn(tx)
+	if fnErr != nil {
+		// Clear interrupt before rollback so cancelled ctx never aborts ROLLBACK.
+		s.writer.SetInterrupt(context.Background())
+		if !s.writer.GetAutocommit() {
+			if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+				return s.poisonWriterLocked(fmt.Errorf("rollback failed: %v (orig: %v)", rbErr, fnErr))
+			}
+		}
+		return fnErr
+	}
+
+	// Commit with clean context so a last-microsecond cancel doesn't leave an uncertain commit.
+	s.writer.SetInterrupt(context.Background())
+	if err := s.writer.Exec(`COMMIT`); err != nil {
+		if !s.writer.GetAutocommit() {
+			_ = s.writer.Exec(`ROLLBACK`)
+		}
+		return s.poisonWriterLocked(fmt.Errorf("commit failed: %v", err))
+	}
+
+	if err := s.lock.ValidateHeld(); err != nil {
+		return s.poisonWriterLocked(err)
+	}
+	if err := s.checkDataVersionLocked(); err != nil {
+		return err
+	}
+	if err := s.tightenSidecarsIfNeededLocked(); err != nil {
+		return err
+	}
+
+	if tx.invalidateVectors && s.vectorIndex != nil {
+		s.vectorIndex.Invalidate()
+	}
+	return nil
+}
+
+func bumpSeqCounter(conn *sqlite3.Conn) (int64, error) {
+	stmt, _, err := conn.Prepare(`UPDATE store_meta SET seq_counter = seq_counter + 1 WHERE id = 1 RETURNING seq_counter`)
+	if err != nil {
+		return 0, fmt.Errorf("store: prepare seq bump: %w", err)
+	}
+	defer stmt.Close()
+	if !stmt.Step() {
+		if err := stmt.Err(); err != nil {
+			return 0, fmt.Errorf("store: step seq bump: %w", err)
+		}
+		return 0, fmt.Errorf("%w: store_meta singleton missing", ErrStoreCorrupt)
+	}
+	return stmt.ColumnInt64(0), nil
+}
+
+// WithReadTx executes fn on a pooled read-only connection under fence.RLock().
+// Strict lock order: fence.RLock() BEFORE readerSem permit acquisition.
+// Context cancellation is wired via conn.SetInterrupt(ctx).
+func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.closed.Load() {
+		return ErrStoreClosed
+	}
+
+	// Strict lock order: fence.RLock() BEFORE pool permit!
+	s.fence.RLock()
+	defer s.fence.RUnlock()
+
+	if s.closed.Load() {
+		return ErrStoreClosed
+	}
+
+	select {
+	case s.readerSem <- struct{}{}:
+		defer func() { <-s.readerSem }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	conn, err := s.acquirePooledReader()
+	if err != nil {
+		return err
+	}
+
+	oldCtx := conn.SetInterrupt(ctx)
+	rx := &ReadTx{ctx: ctx, conn: conn, store: s}
+	fnErr := fn(rx)
+	conn.SetInterrupt(oldCtx)
+
+	if fnErr != nil && (errors.Is(fnErr, sqlite3.INTERRUPT) || ctx.Err() != nil) {
+		// Discard interrupted connection rather than risking dirty statement state.
+		_ = conn.Close()
+		return fnErr
+	}
+	if !conn.GetAutocommit() {
+		_ = conn.Exec(`ROLLBACK`)
+	}
+	s.releasePooledReader(conn)
+	return fnErr
+}
+
+// AcquirePinnedReadLease acquires a dedicated read-only connection holding
+// fence.RLock() WITHOUT consuming a readerSem pool token.
+func (s *Store) AcquirePinnedReadLease(ctx context.Context) (*PinnedReadLease, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.closed.Load() {
+		return nil, ErrStoreClosed
+	}
+
+	s.fence.RLock()
+	if s.closed.Load() {
+		s.fence.RUnlock()
+		return nil, ErrStoreClosed
+	}
+
+	conn, err := s.openReaderConn()
+	if err != nil {
+		s.fence.RUnlock()
+		return nil, err
+	}
+	return &PinnedReadLease{store: s, conn: conn}, nil
+}
+
+func (s *Store) acquirePooledReader() (*sqlite3.Conn, error) {
+	s.readerMu.Lock()
+	if n := len(s.idleReaders); n > 0 {
+		conn := s.idleReaders[n-1]
+		s.idleReaders = s.idleReaders[:n-1]
+		s.readerMu.Unlock()
+		return conn, nil
+	}
+	s.readerMu.Unlock()
+	return s.openReaderConn()
+}
+
+func (s *Store) releasePooledReader(conn *sqlite3.Conn) {
+	s.readerMu.Lock()
+	if s.closed.Load() || s.quiesced.Load() || len(s.idleReaders) >= cap(s.readerSem) {
+		s.readerMu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	s.idleReaders = append(s.idleReaders, conn)
+	s.readerMu.Unlock()
+}
+
+func (s *Store) openReaderConn() (*sqlite3.Conn, error) {
+	conn, err := sqlite3.OpenFlags(s.dbPath, sqlite3.OPEN_READONLY|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		return nil, fmt.Errorf("%w: open reader sqlite: %v", ErrUnsafePath, err)
+	}
+	if err := applyReaderPragmas(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func (s *Store) closeAllIdleReaders() error {
+	s.readerMu.Lock()
+	conns := s.idleReaders
+	s.idleReaders = nil
+	s.readerMu.Unlock()
+
+	var firstErr error
+	for _, c := range conns {
+		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// Close shuts down the store in strict drop order:
+//  1. Wait for active readers/leases via fence.Lock() and close all RO conns.
+//  2. Close writer conn WITHOUT blocking on wal_checkpoint(TRUNCATE) so an
+//     external third-party reader cannot deadlock terminal process exit.
+//  3. Release SiblingWriterLock LAST (respecting ownerPID fork guard).
+func (s *Store) Close() error {
+	if !s.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+
+	s.fence.Lock()
+	s.writerMu.Lock()
+
+	var firstErr error
+	if err := s.closeAllIdleReaders(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	if s.writer != nil {
+		if err := s.writer.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		s.writer = nil
+	}
+
+	s.writerMu.Unlock()
+	s.fence.Unlock()
+
+	if s.lock != nil {
+		if err := s.lock.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
