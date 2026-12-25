@@ -85,12 +85,16 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 	}
 	newDigests := make([]digestFeats, 0)
 	for _, entry := range snap.Digests {
-		if entry.Seq > snap.LastRunSeq {
-			newDigests = append(newDigests, digestFeats{
-				digest: entry.Digest,
-				feats:  digestFeatureSet(entry.Digest),
-			})
+		if entry.Seq <= snap.LastRunSeq {
+			continue
 		}
+		if DigestHasSuppressedDirectRef(snap, entry.Digest) {
+			continue
+		}
+		newDigests = append(newDigests, digestFeats{
+			digest: entry.Digest,
+			feats:  digestFeatureSet(entry.Digest),
+		})
 	}
 	hasNewDigests := len(newDigests) > 0
 
@@ -101,6 +105,9 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 		}
 		aRepo, _, ok := scopeRepoAndWorktree(atom.Scope)
 		if !ok || aRepo != snap.RepoID {
+			continue
+		}
+		if isAtomExfilBlocked(snap, atom) {
 			continue
 		}
 		if snap.IsDormant(atom.AtomID.String()) {
@@ -128,6 +135,9 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 
 	activeProcList := make([]activeProcEntry, 0)
 	for _, active := range snap.ActiveProcs {
+		if isProcExfilBlocked(snap, active.Revision) {
+			continue
+		}
 		if snap.IsDormant(active.Revision.ProcedureID.String()) {
 			continue
 		}
@@ -355,7 +365,7 @@ func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCa
 			for k := range FeatureSet(atomSearchText(atom.Value)) {
 				clusterFeatures[k] = struct{}{}
 			}
-			for _, r := range atom.EvidenceRefs {
+			for _, r := range atomAllCitedRefs(atom) {
 				citedRefs[r] = struct{}{}
 			}
 			pred := atom.Value.Predicate
@@ -467,6 +477,9 @@ func selectOpEvidence(
 			maxTimeUS = t
 		}
 		for i, direct := range entry.Digest.SelectedDirectRefs {
+			if ctx.Snap.IsDirectRefExfilBlocked(direct) {
+				continue
+			}
 			validDirectRefs[direct] = struct{}{}
 			if i < 4 {
 				fallbackDirect = append(fallbackDirect, direct)
@@ -479,11 +492,27 @@ func selectOpEvidence(
 	}
 	digestIDs = []string(sortedUniqueStrings(digestIDs))
 
+	cleanFallback := make([]string, 0, len(fallbackRefs))
 	fallbackSet := make(map[string]struct{}, len(fallbackRefs))
 	for _, r := range fallbackRefs {
+		if ctx.Snap.IsDirectRefExfilBlocked(r) {
+			continue
+		}
+		if digID, err := model.ParseSemanticDigestID(r); err == nil {
+			if ctx.Snap.IsDigestSecondaryBlocked(digID) {
+				continue
+			}
+			if dEntry, exists := ctx.Snap.Digests[digID]; exists && DigestHasSuppressedDirectRef(ctx.Snap, dEntry.Digest) {
+				continue
+			}
+		}
+		cleanFallback = append(cleanFallback, r)
 		fallbackSet[r] = struct{}{}
 	}
 	for _, r := range op.SupportingRefs {
+		if ctx.Snap.IsDirectRefExfilBlocked(r) {
+			continue
+		}
 		t, hasRepoTime := sourceRefEventTimeInRepo(ctx.Snap, ctx.RepoID, r)
 		_, inValidDirect := validDirectRefs[r]
 		_, inFallback := fallbackSet[r]
@@ -511,8 +540,8 @@ func selectOpEvidence(
 		sourceRefs = fallbackDirect
 	}
 	if len(sourceRefs) == 0 {
-		capLen := min(len(fallbackRefs), MaxProposalSourceRefs)
-		sourceRefs = []string(sortedUniqueStrings(fallbackRefs[:capLen]))
+		capLen := min(len(cleanFallback), MaxProposalSourceRefs)
+		sourceRefs = []string(sortedUniqueStrings(cleanFallback[:capLen]))
 	}
 	if len(digestIDs) == 0 {
 		evidenceRefs = slices.Clone(sourceRefs)
@@ -585,7 +614,7 @@ func (ctx *activeApplyCtx) emitActiveProposal(
 	if _, dupFP := ctx.Snap.OpenProposalFPs[prop.Fingerprint]; dupFP {
 		return false
 	}
-	if classifyProposalDeletion(ctx.Snap, prop) == deletionFixedSuppression {
+	if classifyProposalDeletion(ctx.Snap, prop) == deletionFixedSuppression || isProposalExfilBlocked(ctx.Snap, prop) {
 		return false
 	}
 	if ctx.Snap.OpenProposalFPs == nil {
@@ -654,7 +683,8 @@ func applyActiveAtomOps(
 		live, liveExists := ctx.Snap.Atoms[atomID]
 		if !inCluster || !liveExists ||
 			live.RevisionID != snapAtom.RevisionID ||
-			live.LifecycleStatus != model.AtomLifecycleActive {
+			live.LifecycleStatus != model.AtomLifecycleActive ||
+			isAtomExfilBlocked(ctx.Snap, live) {
 			continue
 		}
 		hasOpen := false
@@ -736,7 +766,8 @@ func applyActiveAtomOps(
 					liveOther.RevisionID != snapOther.RevisionID ||
 					liveOther.LifecycleStatus != model.AtomLifecycleActive ||
 					liveOther.Kind != live.Kind ||
-					!liveOther.Scope.Contains(live.Scope) {
+					!liveOther.Scope.Contains(live.Scope) ||
+					isAtomExfilBlocked(ctx.Snap, liveOther) {
 					continue
 				}
 				otherOpen := false
@@ -895,7 +926,7 @@ func applyActiveProcedureOps(
 			continue
 		}
 		live := liveEntry.Revision
-		if live.RevisionID != snapProc.RevisionID {
+		if live.RevisionID != snapProc.RevisionID || isProcExfilBlocked(ctx.Snap, live) {
 			continue
 		}
 		hasOpen := false
@@ -979,7 +1010,8 @@ func applyActiveProcedureOps(
 				liveOther := liveOtherEntry.Revision
 				if liveOther.RevisionID != snapOther.RevisionID ||
 					liveOther.Draft.Kind != live.Draft.Kind ||
-					!liveOther.Draft.Scope.Contains(live.Draft.Scope) {
+					!liveOther.Draft.Scope.Contains(live.Draft.Scope) ||
+					isProcExfilBlocked(ctx.Snap, liveOther) {
 					continue
 				}
 				otherOpen := false

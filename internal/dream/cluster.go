@@ -190,6 +190,9 @@ func buildPendingClusters(snap *repoSnapshot, maxClusters int) []pendingCluster 
 		if !ok || sc.RepoID != snap.RepoID {
 			continue
 		}
+		if isProposalExfilBlocked(snap, p) {
+			continue
+		}
 		seq := snap.ProposalSeqs[p.ProposalRevisionID]
 		kindLabel, features := proposalFeaturesAndKind(snap, p)
 		refs := make(map[string]struct{}, len(p.EvidenceRefs)+len(p.SourceCohortRefs))

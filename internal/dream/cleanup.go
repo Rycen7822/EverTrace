@@ -127,6 +127,9 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 		for r := range m.Refs {
 			citedRefs[r] = struct{}{}
 		}
+		for _, r := range proposalAllCitedRefs(m.Proposal) {
+			citedRefs[r] = struct{}{}
+		}
 		for _, r := range m.RecurredDigestRefs {
 			citedRefs[r] = struct{}{}
 		}
@@ -143,6 +146,7 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 		sim       float64
 		createdAt int64
 		item      llm.DeepDreamActiveContextItem
+		citedRefs []string
 	}
 	var relatedScored []scoredActive
 	switch cluster.TargetKind {
@@ -153,6 +157,9 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 			}
 			aRepo, _, ok := scopeRepoAndWorktree(atom.Scope)
 			if !ok || aRepo != snap.RepoID {
+				continue
+			}
+			if isAtomExfilBlocked(snap, atom) {
 				continue
 			}
 			sim := LexicalSimilarity(clusterFeatures, FeatureSet(atomSearchText(atom.Value)))
@@ -170,11 +177,15 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 						Text:        atom.Value.Text,
 						CreatedAtUS: atom.CreatedAtUS,
 					},
+					citedRefs: atomAllCitedRefs(atom),
 				})
 			}
 		}
 	case model.ProposalTargetProcedure:
 		for _, active := range snap.ActiveProcs {
+			if isProcExfilBlocked(snap, active.Revision) {
+				continue
+			}
 			d := active.Revision.Draft
 			sim := LexicalSimilarity(clusterFeatures, FeatureSet(procedureSearchText(d)))
 			if sim >= 0.10 {
@@ -189,6 +200,7 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 						Text:        d.Summary,
 						CreatedAtUS: active.Revision.CreatedAtUS,
 					},
+					citedRefs: procAllCitedRefs(active.Revision),
 				})
 			}
 		}
@@ -205,10 +217,20 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 	if len(relatedScored) > MaxActiveContextItems {
 		relatedScored = relatedScored[:MaxActiveContextItems]
 	}
+	obsRefSet := make(map[string]struct{}, len(obsRefs)+len(relatedScored)*2)
+	for _, r := range obsRefs {
+		obsRefSet[r] = struct{}{}
+	}
 	relatedActive := make([]llm.DeepDreamActiveContextItem, len(relatedScored))
 	for i, s := range relatedScored {
 		relatedActive[i] = s.item
+		appendAdmissionSourceRefsWithDigests(snap, obsRefSet, s.citedRefs)
 	}
+	mergedObsRefs := make([]string, 0, len(obsRefSet))
+	for r := range obsRefSet {
+		mergedObsRefs = append(mergedObsRefs, r)
+	}
+	obsRefs = []string(sortedUniqueStrings(mergedObsRefs))
 
 	hasDescriptiveAtom := false
 	if cluster.TargetKind == model.ProposalTargetAtom {
@@ -565,7 +587,7 @@ func collectCorroboratingRefs(
 			continue
 		}
 		if _, err := model.ParseSourceObservationID(ref); err == nil {
-			if ctx.Snap.IsObsSuppressed(ref) {
+			if ctx.Snap.IsDirectRefExfilBlocked(ref) {
 				continue
 			}
 			rec, ok := ctx.Snap.SourceByObs[ref]
@@ -759,8 +781,8 @@ func tryAutoAcceptDescriptive(
 		}
 	}
 
-	// Case 10 (tombstoned/suppressed targets or sources): require DeletionClear.
-	if classifyProposalDeletion(ctx.Snap, proposal) != deletionClear {
+	// Case 10 (tombstoned/suppressed targets or sources): require DeletionClear and no exfil block.
+	if classifyProposalDeletion(ctx.Snap, proposal) != deletionClear || isProposalExfilBlocked(ctx.Snap, proposal) {
 		return nil, false
 	}
 
@@ -888,6 +910,9 @@ func currentUnchangedAgent(snap *repoSnapshot, m pendingMember) (model.RevisionP
 	if live.ProposalRevisionID != m.Proposal.ProposalRevisionID ||
 		(!live.Status.IsOpen() && live.Status != model.ProposalStatusDeferred) ||
 		live.CreatedBy != model.ProposalCreatedByAgent {
+		return model.RevisionProposal{}, false
+	}
+	if isProposalExfilBlocked(snap, live) {
 		return model.RevisionProposal{}, false
 	}
 	return live, true

@@ -705,21 +705,21 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 		return true, nil
 
 	case JobKindDeepDream:
+		if job.AlgorithmRevision != dream.Kind {
+			return false, nil
+		}
+		if _, err := model.ParseRepositoryID(job.TargetRevision); err != nil {
+			return false, nil
+		}
+		blocked, err := segment.IsRepositoryBlockedInDB(rx.Conn(), job.TargetRevision)
+		if err != nil || blocked {
+			return false, err
+		}
 		if s.dream != nil {
-			// Check inline without nested ReadTx: verify repo exists and isn't purged/blocked.
-			if _, err := model.ParseRepositoryID(job.TargetRevision); err != nil {
-				return false, nil
+			ok, err := dream.IsCurrentTx(rx, job)
+			if err != nil || !ok {
+				return ok, err
 			}
-			purged, err := rx.IsRepositoryPurged(job.TargetRevision)
-			if err != nil || purged {
-				return false, err
-			}
-			if repoRow, err := rx.GetRepository(job.TargetRevision); err == nil {
-				if repoRow.UserDisabled || repoRow.TrustRevoked {
-					return false, nil
-				}
-			}
-			return true, nil
 		}
 		return true, nil
 

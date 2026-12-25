@@ -713,6 +713,12 @@ func isCurrentInConn(conn *sqlite3.Conn, job store.Job) (bool, error) {
 	return job.TargetWatermark > lastRunSeq, nil
 }
 
+// IsCurrentTx reports whether a queued or leased deep_dream_v1 job is still
+// valid against the given store.Reader without opening a nested transaction.
+func IsCurrentTx(r store.Reader, job store.Job) (bool, error) {
+	return isCurrentInConn(r.Conn(), job)
+}
+
 // IsCurrent reports whether a queued or leased deep_dream_v1 job is still valid
 // against the current store state.
 func (s *Service) IsCurrent(ctx context.Context, job store.Job) (bool, error) {
@@ -749,8 +755,8 @@ func (s *Service) TargetRepositoryAndRefs(ctx context.Context, job store.Job) (m
 		refSet := make(map[string]struct{})
 		for _, entry := range snap.Digests {
 			for _, r := range entry.Digest.SelectedDirectRefs {
-				if _, err := model.ParseSourceObservationID(r); err == nil {
-					refSet[r] = struct{}{}
+				if obsID, ok := snap.ResolveDirectObsRef(r); ok {
+					refSet[obsID] = struct{}{}
 				}
 			}
 		}
@@ -762,14 +768,9 @@ func (s *Service) TargetRepositoryAndRefs(ctx context.Context, job store.Job) (m
 			if !hasScope || sc.RepoID != repoID {
 				continue
 			}
-			for _, r := range p.EvidenceRefs {
-				if _, err := model.ParseSourceObservationID(r); err == nil {
-					refSet[r] = struct{}{}
-				}
-			}
-			for _, r := range p.SourceCohortRefs {
-				if _, err := model.ParseSourceObservationID(r); err == nil {
-					refSet[r] = struct{}{}
+			for _, r := range proposalAllCitedRefs(p) {
+				if obsID, ok := snap.ResolveDirectObsRef(r); ok {
+					refSet[obsID] = struct{}{}
 				}
 			}
 		}

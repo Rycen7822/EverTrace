@@ -28,6 +28,9 @@ type sourceRecordInfo struct {
 	SourceSessionRef   string
 	EventTimeUS        int64
 	RepositoryID       *model.RepositoryID
+	RawRepositoryID    string
+	WorktreeID         string
+	TaskID             string
 	SurfaceText        *string
 	SurfaceSpanHash    *string
 	SuppressionRefHash *string
@@ -82,6 +85,12 @@ type repoSnapshot struct {
 	RepoKnown            bool
 	RepoBlocked          bool
 	RepoDisplayName      *string
+	BlockedRepos         map[model.RepositoryID]struct{}
+	BlockedWorktrees     map[string]struct{}
+	BlockedTasks         map[string]struct{}
+	BlockedSessionInsts  map[string]struct{}
+	BlockedSessionIDs    map[string]struct{}
+	BlockedDigests       map[model.SemanticDigestID]struct{}
 	LastRunSeq           int64
 	LastSucceededAtUS    *int64
 	Proposals            map[model.RevisionProposalID]model.RevisionProposal
@@ -99,7 +108,8 @@ type repoSnapshot struct {
 	DeletedExactRevs     map[model.RevisionID]struct{}
 	DeletedTargets       map[string]struct{} // "<kind>:<id>"
 	SuppressionHashes    map[string]struct{}
-	ArtifactStatusByID   map[string]string // work_artifact_id -> payload_status
+	SuppressedTargets    map[string]struct{} // "<kind>:<id>" from suppression_hashes
+	ArtifactStatusByID   map[string]string   // work_artifact_id -> payload_status
 	ResultEvidenceByID   map[string]resultEvidenceInfo
 	DormantIDs           map[string]struct{}
 	ProposalAudits       map[string]store.ProposalAudit
@@ -161,6 +171,105 @@ func (s *repoSnapshot) HasDeletions() bool {
 	return len(s.Deletions) > 0 || len(s.SuppressionHashes) > 0
 }
 
+func isDreamSessionBlocked(bodyState, accessDecision string) bool {
+	switch bodyState {
+	case "blocked_untrusted", "blocked_unapproved", "blocked_scope_unresolved":
+		return true
+	}
+	return accessDecision == "revoked"
+}
+
+func (s *repoSnapshot) IsRepoBlocked(repoID model.RepositoryID) bool {
+	if s == nil {
+		return true
+	}
+	_, blocked := s.BlockedRepos[repoID]
+	return blocked
+}
+
+func (s *repoSnapshot) IsRepoIDStringBlocked(raw string) bool {
+	if s == nil {
+		return true
+	}
+	if raw == "" {
+		return false
+	}
+	rid, err := model.ParseRepositoryID(raw)
+	if err != nil {
+		return true
+	}
+	_, blocked := s.BlockedRepos[rid]
+	return blocked
+}
+
+func (s *repoSnapshot) IsWorktreeBlocked(wtID string) bool {
+	if s == nil || wtID == "" {
+		return false
+	}
+	_, blocked := s.BlockedWorktrees[wtID]
+	return blocked
+}
+
+func (s *repoSnapshot) IsTaskBlocked(taskID string) bool {
+	if s == nil || taskID == "" {
+		return false
+	}
+	_, blocked := s.BlockedTasks[taskID]
+	return blocked
+}
+
+func (s *repoSnapshot) IsScopeBlocked(sc model.Scope) bool {
+	if s == nil {
+		return true
+	}
+	if sc.RepositoryID != "" && s.IsRepoBlocked(sc.RepositoryID) {
+		return true
+	}
+	if sc.WorktreeID != "" && s.IsWorktreeBlocked(sc.WorktreeID.String()) {
+		return true
+	}
+	if sc.TaskID != "" && s.IsTaskBlocked(sc.TaskID.String()) {
+		return true
+	}
+	return false
+}
+
+func (s *repoSnapshot) IsSourceRecordBlocked(rec sourceRecordInfo) bool {
+	if s == nil {
+		return true
+	}
+	if rec.SuppressionRefHash != nil && *rec.SuppressionRefHash != "" {
+		if _, suppressed := s.SuppressionHashes[*rec.SuppressionRefHash]; suppressed {
+			return true
+		}
+	}
+	if rec.RawRepositoryID != "" {
+		if rec.RepositoryID == nil {
+			return true
+		}
+		if _, blocked := s.BlockedRepos[*rec.RepositoryID]; blocked {
+			return true
+		}
+	}
+	if rec.WorktreeID != "" && s.IsWorktreeBlocked(rec.WorktreeID) {
+		return true
+	}
+	if rec.TaskID != "" && s.IsTaskBlocked(rec.TaskID) {
+		return true
+	}
+	if rec.SourceInstanceID != "" {
+		if _, blocked := s.BlockedSessionInsts[rec.SourceInstanceID]; blocked {
+			return true
+		}
+	}
+	if rec.SourceSessionRef != "" {
+		if _, blocked := s.BlockedSessionIDs[rec.SourceSessionRef]; blocked {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *repoSnapshot) IsObsSuppressed(obsID string) bool {
 	if s == nil {
 		return false
@@ -181,18 +290,81 @@ func (s *repoSnapshot) ResolveDirectObsRef(ref string) (string, bool) {
 	if _, err := model.ParseSourceObservationID(ref); err == nil {
 		return ref, true
 	}
+	if ev, err := model.ParseEvidenceCandidateRef(ref); err == nil {
+		return ev.ObservationID.String(), true
+	}
 	if _, err := model.ParseSourceReceiptID(ref); err == nil {
-		if obsID, ok := s.SourceByReceipt[ref]; ok {
-			return obsID, true
+		if s != nil {
+			if obsID, ok := s.SourceByReceipt[ref]; ok {
+				return obsID, true
+			}
 		}
 	}
 	return "", false
+}
+
+// IsDirectRefExfilBlocked fails closed whenever a cited obs:/src:/candidate ref
+// is missing from source_records, suppressed in suppression_hashes, bound to a
+// blocked/purged repository/worktree/task, or tied to a revoked/blocked session,
+// or whenever a cited RevisionID is present in object_deletions.
+func (s *repoSnapshot) IsDirectRefExfilBlocked(ref string) bool {
+	if s == nil {
+		return true
+	}
+	if ref == "" {
+		return false
+	}
+	if _, err := model.ParseSourceObservationID(ref); err == nil {
+		rec, ok := s.SourceByObs[ref]
+		if !ok {
+			return true
+		}
+		return s.IsSourceRecordBlocked(rec)
+	}
+	if ev, err := model.ParseEvidenceCandidateRef(ref); err == nil {
+		rec, ok := s.SourceByObs[ev.ObservationID.String()]
+		if !ok {
+			return true
+		}
+		return s.IsSourceRecordBlocked(rec)
+	}
+	if _, err := model.ParseSourceReceiptID(ref); err == nil {
+		obsID, ok := s.SourceByReceipt[ref]
+		if !ok {
+			return true
+		}
+		rec, ok := s.SourceByObs[obsID]
+		if !ok {
+			return true
+		}
+		return s.IsSourceRecordBlocked(rec)
+	}
+	if rev, err := model.ParseRevisionID(ref); err == nil {
+		if _, del := s.DeletedExactRevs[rev]; del {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *repoSnapshot) IsDigestSecondaryBlocked(digID model.SemanticDigestID) bool {
+	if s == nil {
+		return true
+	}
+	_, blocked := s.BlockedDigests[digID]
+	return blocked
 }
 
 func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.RepositoryID, bridge ForgettingBridge) (*repoSnapshot, error) {
 	conn := r.Conn()
 	snap := &repoSnapshot{
 		RepoID:               repoID,
+		BlockedRepos:         make(map[model.RepositoryID]struct{}),
+		BlockedWorktrees:     make(map[string]struct{}),
+		BlockedTasks:         make(map[string]struct{}),
+		BlockedSessionInsts:  make(map[string]struct{}),
+		BlockedSessionIDs:    make(map[string]struct{}),
+		BlockedDigests:       make(map[model.SemanticDigestID]struct{}),
 		Proposals:            make(map[model.RevisionProposalID]model.RevisionProposal),
 		ProposalSeqs:         make(map[model.RevisionID]int64),
 		ProposalRevisions:    make(map[model.RevisionID]model.RevisionProposal),
@@ -207,6 +379,7 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 		DeletedExactRevs:     make(map[model.RevisionID]struct{}),
 		DeletedTargets:       make(map[string]struct{}),
 		SuppressionHashes:    make(map[string]struct{}),
+		SuppressedTargets:    make(map[string]struct{}),
 		ArtifactStatusByID:   make(map[string]string),
 		ResultEvidenceByID:   make(map[string]resultEvidenceInfo),
 		DormantIDs:           make(map[string]struct{}),
@@ -219,13 +392,8 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 
 	repoKey := repoID.String()
 
-	// 1. Repository status & purge check.
-	if purged, err := repoIsPurged(conn, repoKey); err != nil {
-		return nil, err
-	} else if purged {
-		snap.RepoBlocked = true
-	}
-	if err := loadRepositoryInfo(conn, repoKey, snap); err != nil {
+	// 1. Repository status, purge check, and all blocked repos/worktrees/tasks/sessions.
+	if err := loadBlockedScopesAndSessionsInto(conn, snap); err != nil {
 		return nil, err
 	}
 
@@ -296,6 +464,161 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 	return snap, nil
 }
 
+func loadBlockedScopesAndSessionsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
+	// 1a. All purged repositories in scope_purges.
+	pStmt, _, err := conn.Prepare(`SELECT repository_id FROM scope_purges`)
+	if err != nil {
+		return err
+	}
+	for pStmt.Step() {
+		raw := pStmt.ColumnText(0)
+		if rid, parseErr := model.ParseRepositoryID(raw); parseErr == nil {
+			snap.BlockedRepos[rid] = struct{}{}
+			if rid == snap.RepoID {
+				snap.RepoBlocked = true
+			}
+		} else if raw == snap.RepoID.String() {
+			snap.RepoBlocked = true
+		}
+	}
+	pErr := pStmt.Err()
+	pStmt.Close()
+	if pErr != nil {
+		return pErr
+	}
+
+	// 1b. All repositories: target metadata + every disabled/trust_revoked repo.
+	rStmt, _, err := conn.Prepare(`
+		SELECT repository_id, current_path, user_disabled, trust_revoked
+		FROM repositories
+	`)
+	if err != nil {
+		return err
+	}
+	for rStmt.Step() {
+		raw := rStmt.ColumnText(0)
+		rid, parseErr := model.ParseRepositoryID(raw)
+		if parseErr != nil {
+			continue
+		}
+		if rid == snap.RepoID {
+			snap.RepoKnown = true
+			snap.RepoDisplayName = repositoryDisplayName(rStmt.ColumnText(1))
+		}
+		if rStmt.ColumnInt64(2) != 0 || rStmt.ColumnInt64(3) != 0 {
+			snap.BlockedRepos[rid] = struct{}{}
+			if rid == snap.RepoID {
+				snap.RepoBlocked = true
+			}
+		}
+	}
+	rErr := rStmt.Err()
+	rStmt.Close()
+	if rErr != nil {
+		return rErr
+	}
+
+	// 1c. All worktrees owned by any blocked/purged repository.
+	wtStmt, _, err := conn.Prepare(`SELECT worktree_id, repository_id FROM worktrees`)
+	if err != nil {
+		return err
+	}
+	for wtStmt.Step() {
+		wtID := wtStmt.ColumnText(0)
+		repoStr := wtStmt.ColumnText(1)
+		if wtID != "" && snap.IsRepoIDStringBlocked(repoStr) {
+			snap.BlockedWorktrees[wtID] = struct{}{}
+		}
+	}
+	wtErr := wtStmt.Err()
+	wtStmt.Close()
+	if wtErr != nil {
+		return wtErr
+	}
+
+	// 1d. All tasks bound via workstreams to any blocked repo or worktree.
+	wsStmt, _, err := conn.Prepare(`SELECT task_id, repository_id, worktree_id FROM workstreams`)
+	if err != nil {
+		return err
+	}
+	for wsStmt.Step() {
+		taskID := wsStmt.ColumnText(0)
+		if taskID == "" {
+			continue
+		}
+		var repoStr, wtStr string
+		if wsStmt.ColumnType(1) != sqlite3.NULL {
+			repoStr = wsStmt.ColumnText(1)
+		}
+		if wsStmt.ColumnType(2) != sqlite3.NULL {
+			wtStr = wsStmt.ColumnText(2)
+		}
+		if snap.IsRepoIDStringBlocked(repoStr) || snap.IsWorktreeBlocked(wtStr) {
+			snap.BlockedTasks[taskID] = struct{}{}
+		}
+	}
+	wsErr := wsStmt.Err()
+	wsStmt.Close()
+	if wsErr != nil {
+		return wsErr
+	}
+
+	// 1e. All blocked/revoked sessions (or sessions targeting a blocked repo/worktree).
+	sStmt, _, err := conn.Prepare(`
+		SELECT source_key, session_id, source_instance_id, body_state, access_decision,
+		       resolved_repository_id, resolved_worktree_id,
+		       prospective_repository_id, prospective_worktree_id
+		FROM sessions
+	`)
+	if err != nil {
+		return err
+	}
+	defer sStmt.Close()
+	for sStmt.Step() {
+		sourceKey := sStmt.ColumnText(0)
+		sessionID := sStmt.ColumnText(1)
+		var sourceInstID, accDec, resRepo, resWt, prosRepo, prosWt string
+		if sStmt.ColumnType(2) != sqlite3.NULL {
+			sourceInstID = sStmt.ColumnText(2)
+		}
+		bodyState := sStmt.ColumnText(3)
+		if sStmt.ColumnType(4) != sqlite3.NULL {
+			accDec = sStmt.ColumnText(4)
+		}
+		if sStmt.ColumnType(5) != sqlite3.NULL {
+			resRepo = sStmt.ColumnText(5)
+		}
+		if sStmt.ColumnType(6) != sqlite3.NULL {
+			resWt = sStmt.ColumnText(6)
+		}
+		if sStmt.ColumnType(7) != sqlite3.NULL {
+			prosRepo = sStmt.ColumnText(7)
+		}
+		if sStmt.ColumnType(8) != sqlite3.NULL {
+			prosWt = sStmt.ColumnText(8)
+		}
+		blocked := isDreamSessionBlocked(bodyState, accDec) ||
+			snap.IsRepoIDStringBlocked(resRepo) ||
+			snap.IsRepoIDStringBlocked(prosRepo) ||
+			snap.IsWorktreeBlocked(resWt) ||
+			snap.IsWorktreeBlocked(prosWt)
+		if !blocked {
+			continue
+		}
+		if sourceKey != "" {
+			snap.BlockedSessionInsts[sourceKey] = struct{}{}
+			snap.BlockedSessionIDs[sourceKey] = struct{}{}
+		}
+		if sourceInstID != "" {
+			snap.BlockedSessionInsts[sourceInstID] = struct{}{}
+		}
+		if sessionID != "" {
+			snap.BlockedSessionIDs[sessionID] = struct{}{}
+		}
+	}
+	return sStmt.Err()
+}
+
 func repoIsPurged(conn *sqlite3.Conn, repoKey string) (bool, error) {
 	stmt, _, err := conn.Prepare(`SELECT 1 FROM scope_purges WHERE repository_id = ? LIMIT 1`)
 	if err != nil {
@@ -307,27 +630,6 @@ func repoIsPurged(conn *sqlite3.Conn, repoKey string) (bool, error) {
 		return true, nil
 	}
 	return false, stmt.Err()
-}
-
-func loadRepositoryInfo(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) error {
-	stmt, _, err := conn.Prepare(`
-		SELECT current_path, user_disabled, trust_revoked
-		FROM repositories WHERE repository_id = ?
-	`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, repoKey)
-	if stmt.Step() {
-		snap.RepoKnown = true
-		snap.RepoDisplayName = repositoryDisplayName(stmt.ColumnText(0))
-		if stmt.ColumnInt64(1) != 0 || stmt.ColumnInt64(2) != 0 {
-			snap.RepoBlocked = true
-		}
-		return nil
-	}
-	return stmt.Err()
 }
 
 func parseSucceededAtUS(job store.Job) *int64 {
@@ -652,6 +954,38 @@ func loadProceduresInto(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) 
 }
 
 func loadDigestsInto(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) error {
+	bStmt, _, err := conn.Prepare(`
+		SELECT semantic_digest_id, repository_id, worktree_id, task_id
+		FROM semantic_digests
+	`)
+	if err != nil {
+		return err
+	}
+	for bStmt.Step() {
+		digID, parseErr := model.ParseSemanticDigestID(bStmt.ColumnText(0))
+		if parseErr != nil {
+			continue
+		}
+		var dRepo, dWt, dTask string
+		if bStmt.ColumnType(1) != sqlite3.NULL {
+			dRepo = bStmt.ColumnText(1)
+		}
+		if bStmt.ColumnType(2) != sqlite3.NULL {
+			dWt = bStmt.ColumnText(2)
+		}
+		if bStmt.ColumnType(3) != sqlite3.NULL {
+			dTask = bStmt.ColumnText(3)
+		}
+		if snap.IsRepoIDStringBlocked(dRepo) || snap.IsWorktreeBlocked(dWt) || snap.IsTaskBlocked(dTask) {
+			snap.BlockedDigests[digID] = struct{}{}
+		}
+	}
+	bErr := bStmt.Err()
+	bStmt.Close()
+	if bErr != nil {
+		return bErr
+	}
+
 	stmt, _, err := conn.Prepare(`
 		SELECT updated_seq, payload_json
 		FROM semantic_digests
@@ -681,7 +1015,8 @@ func loadDigestsInto(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) err
 func loadSourceRecordsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
 	stmt, _, err := conn.Prepare(`
 		SELECT source_observation_id, source_receipt_id, source_instance_id, source_session_ref,
-		       event_time_us, repository_id, surface_text, surface_span_hash, suppression_ref_hash,
+		       event_time_us, repository_id, worktree_id, task_id,
+		       surface_text, surface_span_hash, suppression_ref_hash,
 		       surface_json, observation_json
 		FROM source_records
 	`)
@@ -698,27 +1033,35 @@ func loadSourceRecordsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
 			SourceInstanceID: stmt.ColumnText(2),
 			SourceSessionRef: stmt.ColumnText(3),
 			EventTimeUS:      stmt.ColumnInt64(4),
-			ObservationJSON:  stmt.ColumnText(10),
+			ObservationJSON:  stmt.ColumnText(12),
 		}
 		if stmt.ColumnType(5) != sqlite3.NULL {
-			if rid, err := model.ParseRepositoryID(stmt.ColumnText(5)); err == nil {
+			rawRepo := stmt.ColumnText(5)
+			info.RawRepositoryID = rawRepo
+			if rid, err := model.ParseRepositoryID(rawRepo); err == nil {
 				info.RepositoryID = &rid
 			}
 		}
 		if stmt.ColumnType(6) != sqlite3.NULL {
-			t := stmt.ColumnText(6)
-			info.SurfaceText = &t
+			info.WorktreeID = stmt.ColumnText(6)
 		}
 		if stmt.ColumnType(7) != sqlite3.NULL {
-			h := stmt.ColumnText(7)
-			info.SurfaceSpanHash = &h
+			info.TaskID = stmt.ColumnText(7)
 		}
 		if stmt.ColumnType(8) != sqlite3.NULL {
-			sh := stmt.ColumnText(8)
-			info.SuppressionRefHash = &sh
+			t := stmt.ColumnText(8)
+			info.SurfaceText = &t
 		}
 		if stmt.ColumnType(9) != sqlite3.NULL {
-			sj := stmt.ColumnText(9)
+			h := stmt.ColumnText(9)
+			info.SurfaceSpanHash = &h
+		}
+		if stmt.ColumnType(10) != sqlite3.NULL {
+			sh := stmt.ColumnText(10)
+			info.SuppressionRefHash = &sh
+		}
+		if stmt.ColumnType(11) != sqlite3.NULL {
+			sj := stmt.ColumnText(11)
 			info.SurfaceJSON = &sj
 		}
 		snap.SourceByObs[obsID] = info
@@ -769,13 +1112,18 @@ func loadDeletionsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
 	}
 	stmt.Close()
 
-	hStmt, _, err := conn.Prepare(`SELECT ref_hash FROM suppression_hashes`)
+	hStmt, _, err := conn.Prepare(`SELECT ref_hash, target_kind, target_id FROM suppression_hashes`)
 	if err != nil {
 		return err
 	}
 	defer hStmt.Close()
 	for hStmt.Step() {
 		snap.SuppressionHashes[hStmt.ColumnText(0)] = struct{}{}
+		tk := hStmt.ColumnText(1)
+		tid := hStmt.ColumnText(2)
+		if tk != "" && tid != "" {
+			snap.SuppressedTargets[tk+":"+tid] = struct{}{}
+		}
 	}
 	return hStmt.Err()
 }
@@ -913,7 +1261,13 @@ func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposa
 			}
 		}
 		if pl.Draft != nil {
-			for _, rev := range slices.Concat(pl.Draft.SupersedesRevisionRefs, pl.Draft.SupportsRevisionRefs, pl.Draft.ContradictsRevisionRefs) {
+			relRevs := slices.Concat(
+				pl.Draft.SupersedesRevisionRefs,
+				pl.Draft.SupportsRevisionRefs,
+				pl.Draft.ContradictsRevisionRefs,
+				pl.Draft.Value.CriticalRevisionRefs,
+			)
+			for _, rev := range relRevs {
 				if _, del := snap.DeletedExactRevs[rev]; del {
 					return deletionFixedSuppression
 				}
@@ -978,6 +1332,26 @@ func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposa
 		return deletionClear
 	}
 
+	// Optional secondary cohort check when Atom Create draft carries SourceObservationRefs
+	// that differ from proposal.SourceCohortRefs.
+	var draftSourceGuardHash string
+	if proposal.Payload.Kind == model.ProposalTargetAtom &&
+		proposal.Payload.Atom != nil &&
+		proposal.Payload.Atom.Draft != nil &&
+		len(proposal.Payload.Atom.Draft.SourceObservationRefs) > 0 {
+		d := proposal.Payload.Atom.Draft
+		obsCohort := make([]string, len(d.SourceObservationRefs))
+		for i, o := range d.SourceObservationRefs {
+			obsCohort[i] = o.String()
+		}
+		if dg, dgErr := model.DeriveAtomDeletionGuards(
+			model.AtomID("atom:01900000-0000-7000-8000-000000000000"),
+			d.Kind, d.Value, d.Scope, obsCohort,
+		); dgErr == nil {
+			draftSourceGuardHash = dg.SourceDerivationGuardHash
+		}
+	}
+
 	hasConflict := false
 	for _, del := range snap.Deletions {
 		if del.TargetKind != family {
@@ -987,7 +1361,8 @@ func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposa
 			continue
 		}
 		if guards.CanonicalPayloadHash == del.CanonicalPayloadHash ||
-			guards.SourceDerivationGuardHash == del.SourceDerivationGuardHash {
+			guards.SourceDerivationGuardHash == del.SourceDerivationGuardHash ||
+			(draftSourceGuardHash != "" && draftSourceGuardHash == del.SourceDerivationGuardHash) {
 			return deletionFixedSuppression
 		}
 		hasConflict = true
@@ -996,6 +1371,231 @@ func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposa
 		return deletionHistoricalConflict
 	}
 	return deletionClear
+}
+
+// --- Pre-HTTP & Phase-3 Exfiltration Gate Helpers ---
+
+func proposalAllCitedRefs(p model.RevisionProposal) []string {
+	refs := make([]string, 0, len(p.EvidenceRefs)+len(p.SourceCohortRefs)+4)
+	refs = append(refs, p.EvidenceRefs...)
+	refs = append(refs, p.SourceCohortRefs...)
+	if p.Payload.Kind == model.ProposalTargetAtom && p.Payload.Atom != nil && p.Payload.Atom.Draft != nil {
+		for _, obs := range p.Payload.Atom.Draft.SourceObservationRefs {
+			refs = append(refs, obs.String())
+		}
+		refs = append(refs, p.Payload.Atom.Draft.EvidenceRefs...)
+	}
+	if p.Payload.Kind == model.ProposalTargetProcedure && p.Payload.Procedure != nil && p.Payload.Procedure.Draft != nil {
+		refs = append(refs, p.Payload.Procedure.Draft.EvidenceRefs...)
+	}
+	return refs
+}
+
+func atomAllCitedRefs(a model.Atom) []string {
+	refs := make([]string, 0, len(a.SourceObservationRefs)+len(a.EvidenceRefs))
+	for _, obs := range a.SourceObservationRefs {
+		refs = append(refs, obs.String())
+	}
+	refs = append(refs, a.EvidenceRefs...)
+	return refs
+}
+
+func procAllCitedRefs(pr model.ProcedureRevision) []string {
+	return pr.Draft.EvidenceRefs
+}
+
+func areCitedRefsExfilBlocked(snap *repoSnapshot, refs []string) bool {
+	if snap == nil {
+		return true
+	}
+	hasDigestRef := false
+	hasCleanDigest := false
+	hasNonDigestRef := false
+	for _, r := range refs {
+		if r == "" {
+			continue
+		}
+		if snap.IsDirectRefExfilBlocked(r) {
+			return true
+		}
+		if digID, err := model.ParseSemanticDigestID(r); err == nil {
+			hasDigestRef = true
+			if snap.IsDigestSecondaryBlocked(digID) {
+				return true
+			}
+			if entry, ok := snap.Digests[digID]; ok && !DigestHasSuppressedDirectRef(snap, entry.Digest) {
+				hasCleanDigest = true
+			}
+			continue
+		}
+		hasNonDigestRef = true
+	}
+	return hasDigestRef && !hasNonDigestRef && !hasCleanDigest
+}
+
+func atomMatchesObjectDeletionGuards(snap *repoSnapshot, a model.Atom) bool {
+	cohort := make([]string, 0, len(a.SourceObservationRefs))
+	for _, obs := range a.SourceObservationRefs {
+		cohort = append(cohort, obs.String())
+	}
+	guards, err := model.DeriveAtomDeletionGuards(a.AtomID, a.Kind, a.Value, a.Scope, cohort)
+	if err != nil {
+		return false
+	}
+	for _, del := range snap.Deletions {
+		if del.TargetKind != "atom" {
+			continue
+		}
+		if guards.SemanticKindHash != del.SemanticKindHash || guards.ScopeIdentityHash != del.ScopeIdentityHash {
+			continue
+		}
+		if guards.CanonicalPayloadHash == del.CanonicalPayloadHash {
+			return true
+		}
+		if len(cohort) > 0 && guards.SourceDerivationGuardHash == del.SourceDerivationGuardHash {
+			return true
+		}
+	}
+	return false
+}
+
+func procMatchesObjectDeletionGuards(snap *repoSnapshot, pr model.ProcedureRevision) bool {
+	guards, err := model.DeriveProcedureDeletionGuards(pr.ProcedureID, pr.Draft, pr.Draft.EvidenceRefs)
+	if err != nil {
+		return false
+	}
+	for _, del := range snap.Deletions {
+		if del.TargetKind != "procedure" {
+			continue
+		}
+		if guards.SemanticKindHash != del.SemanticKindHash || guards.ScopeIdentityHash != del.ScopeIdentityHash {
+			continue
+		}
+		if guards.CanonicalPayloadHash == del.CanonicalPayloadHash {
+			return true
+		}
+		if len(pr.Draft.EvidenceRefs) > 0 && guards.SourceDerivationGuardHash == del.SourceDerivationGuardHash {
+			return true
+		}
+	}
+	return false
+}
+
+// isProposalExfilBlocked fails closed whenever p targets or cites a deleted
+// object/revision, suppressed source ref, blocked/purged repository/worktree/task,
+// or revoked/blocked session.
+func isProposalExfilBlocked(snap *repoSnapshot, p model.RevisionProposal) bool {
+	if snap == nil || snap.RepoBlocked {
+		return true
+	}
+	if sc, ok := proposalResolvedScope(snap, p); ok && snap.IsScopeBlocked(sc) {
+		return true
+	}
+	if classifyProposalDeletion(snap, p) == deletionFixedSuppression {
+		return true
+	}
+	if p.TargetID != nil {
+		if _, sup := snap.SuppressedTargets[string(p.TargetKind)+":"+p.TargetID.String()]; sup {
+			return true
+		}
+	}
+	if p.BaseRevisionID != nil {
+		if baseAtom, ok := snap.AtomRevisions[*p.BaseRevisionID]; ok && isAtomExfilBlocked(snap, baseAtom) {
+			return true
+		}
+		if baseProc, ok := snap.AllProcRevisions[*p.BaseRevisionID]; ok && isProcExfilBlocked(snap, baseProc) {
+			return true
+		}
+	}
+	if p.Payload.Kind == model.ProposalTargetAtom && p.Payload.Atom != nil {
+		for _, rev := range p.Payload.Atom.MergedRevisionRefs {
+			if a, ok := snap.AtomRevisions[rev]; ok && isAtomExfilBlocked(snap, a) {
+				return true
+			}
+		}
+	}
+	if p.Payload.Kind == model.ProposalTargetProcedure && p.Payload.Procedure != nil {
+		for _, rev := range p.Payload.Procedure.MergedRevisionRefs {
+			if pr, ok := snap.AllProcRevisions[rev]; ok && isProcExfilBlocked(snap, pr) {
+				return true
+			}
+		}
+	}
+	return areCitedRefsExfilBlocked(snap, proposalAllCitedRefs(p))
+}
+
+// isAtomExfilBlocked fails closed whenever a matches object_deletions, carries
+// a blocked scope, or cites any suppressed/missing/blocked-repo/blocked-session ref.
+func isAtomExfilBlocked(snap *repoSnapshot, a model.Atom) bool {
+	if snap == nil || snap.RepoBlocked {
+		return true
+	}
+	if snap.IsScopeBlocked(a.Scope) {
+		return true
+	}
+	if _, del := snap.DeletedTargets["atom:"+a.AtomID.String()]; del {
+		return true
+	}
+	if _, sup := snap.SuppressedTargets["atom:"+a.AtomID.String()]; sup {
+		return true
+	}
+	if _, del := snap.DeletedExactRevs[a.RevisionID]; del {
+		return true
+	}
+	if a.ParentRevisionID != nil {
+		if _, del := snap.DeletedExactRevs[*a.ParentRevisionID]; del {
+			return true
+		}
+	}
+	relRevs := slices.Concat(
+		a.SupersedesRevisionRefs,
+		a.SupportsRevisionRefs,
+		a.ContradictsRevisionRefs,
+		a.Value.CriticalRevisionRefs,
+	)
+	for _, rev := range relRevs {
+		if _, del := snap.DeletedExactRevs[rev]; del {
+			return true
+		}
+	}
+	if len(snap.Deletions) > 0 && atomMatchesObjectDeletionGuards(snap, a) {
+		return true
+	}
+	return areCitedRefsExfilBlocked(snap, atomAllCitedRefs(a))
+}
+
+// isProcExfilBlocked fails closed whenever pr matches object_deletions, carries
+// a blocked scope, or cites any suppressed/missing/blocked-repo/blocked-session ref.
+func isProcExfilBlocked(snap *repoSnapshot, pr model.ProcedureRevision) bool {
+	if snap == nil || snap.RepoBlocked {
+		return true
+	}
+	if snap.IsScopeBlocked(pr.Draft.Scope) {
+		return true
+	}
+	if _, del := snap.DeletedTargets["procedure:"+pr.ProcedureID.String()]; del {
+		return true
+	}
+	if _, sup := snap.SuppressedTargets["procedure:"+pr.ProcedureID.String()]; sup {
+		return true
+	}
+	if _, del := snap.DeletedExactRevs[pr.RevisionID]; del {
+		return true
+	}
+	if pr.ParentRevisionID != nil {
+		if _, del := snap.DeletedExactRevs[*pr.ParentRevisionID]; del {
+			return true
+		}
+	}
+	for _, rev := range pr.Draft.SupportRevisionRefs {
+		if _, del := snap.DeletedExactRevs[rev]; del {
+			return true
+		}
+	}
+	if len(snap.Deletions) > 0 && procMatchesObjectDeletionGuards(snap, pr) {
+		return true
+	}
+	return areCitedRefsExfilBlocked(snap, procAllCitedRefs(pr))
 }
 
 // --- Persistence Row Conversion Helpers ---

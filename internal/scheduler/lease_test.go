@@ -7,6 +7,7 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
+	"evertrace/internal/dream"
 	"evertrace/internal/model"
 	"evertrace/internal/pipeline/distill"
 	"evertrace/internal/pipeline/extract"
@@ -485,9 +486,65 @@ func TestLeaseCurrency_BlocksDisabledRevokedPurgedAndSuppressedTargets(t *testin
 			}
 			cases = append(cases, jobCase{name: tc.name, job: j, wantAllow: tc.wantAllow})
 		}
+
+		// --- 4. deep_dream_v1 cases (must fail closed even when s.dream == nil!) ---
+		for _, tc := range []struct {
+			name      string
+			repo      model.RepositoryID
+			wantAllow bool
+		}{
+			{"dream/user_disabled", repoDisabled, false},
+			{"dream/trust_revoked", repoRevoked, false},
+			{"dream/scope_purges", repoPurged, false},
+			{"dream/active_ok", repoActive, true},
+		} {
+			j := makeQueuedJob(
+				JobKindDeepDream, dream.ManualKeyPrefix+tc.repo.String()+":lease-test",
+				tc.repo.String(), dream.ManualPriority, 999999, 1, cfgHash, &modelName, `{"max_wall_time_ms":60000}`,
+			)
+			if err := tx.UpsertJob(j); err != nil {
+				return err
+			}
+			cases = append(cases, jobCase{name: tc.name, job: j, wantAllow: tc.wantAllow})
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("seed lease currency fixtures: %v", err)
+	}
+
+	// Also verify JobKindDeepDream currency fails closed when s.dream IS wired.
+	dreamSvc := dream.NewService(st, nil, dream.Options{Clock: clk})
+	schedWithDream, err := New(Options{Store: st, Config: effCfg, Clock: clk, Dream: dreamSvc})
+	if err != nil {
+		t.Fatalf("New scheduler with dream: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		repo      model.RepositoryID
+		wantAllow bool
+	}{
+		{"dream_wired/user_disabled", repoDisabled, false},
+		{"dream_wired/trust_revoked", repoRevoked, false},
+		{"dream_wired/scope_purges", repoPurged, false},
+		{"dream_wired/active_ok", repoActive, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := makeQueuedJob(
+				JobKindDeepDream, dream.ManualKeyPrefix+tc.repo.String()+":lease-wired",
+				tc.repo.String(), dream.ManualPriority, 999999, 1, cfgHash, &modelName, `{"max_wall_time_ms":60000}`,
+			)
+			var cur bool
+			if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+				var cErr error
+				cur, cErr = schedWithDream.jobTargetIsCurrentInReader(rx, j, cfg, cfgHash)
+				return cErr
+			}); err != nil {
+				t.Fatalf("jobTargetIsCurrentInReader(%s): %v", tc.name, err)
+			}
+			if cur != tc.wantAllow {
+				t.Fatalf("jobTargetIsCurrentInReader(%s) = %v, want %v", tc.name, cur, tc.wantAllow)
+			}
+		})
 	}
 
 	for _, tc := range cases {
