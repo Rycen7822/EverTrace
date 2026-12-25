@@ -1293,15 +1293,24 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 	}
 
 	var (
-		fullBytes  []byte
-		found      bool
-		suppressed bool
-		frontier   = state.Frontier
+		fullBytes    []byte
+		found        bool
+		accessDenied bool
+		suppressed   bool
+		frontier     = state.Frontier
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		if repr == "source_text" {
 			rec, err := lookupSourceRecord(rx, ref, rev)
 			if err != nil || rec == nil {
+				return err
+			}
+			allowed, aErr := isSourceRecordReadableTx(rx, rec)
+			if aErr != nil {
+				return aErr
+			}
+			if !allowed {
+				accessDenied = true
 				return nil
 			}
 			found = true
@@ -1319,7 +1328,14 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 			fullBytes = []byte(text)
 			return nil
 		}
-		objText, objJSON, ok := lookupRecordPayload(rx, ref, rev)
+		objText, objJSON, ok, denied, err := lookupRecordPayloadChecked(rx, ref, rev)
+		if err != nil {
+			return err
+		}
+		if denied {
+			accessDenied = true
+			return nil
+		}
 		if !ok {
 			return nil
 		}
@@ -1334,8 +1350,12 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 		return nil, err
 	}
 
-	if !found {
-		vm := ContentData{State: "missing", Representation: repr}
+	if accessDenied || !found {
+		st := "missing"
+		if accessDenied {
+			st = "access_denied"
+		}
+		vm := ContentData{State: st, Representation: repr}
 		htmlStr, err := s.renderTemplate("content.html", vm)
 		if err != nil {
 			return nil, err
@@ -1343,7 +1363,7 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 		return map[string]any{
 			"html":            htmlStr,
 			"text":            nil,
-			"state":           "missing",
+			"state":           st,
 			"previous_cursor": nil,
 			"next_cursor":     nil,
 			"frontier":        strconv.FormatUint(frontier, 10),

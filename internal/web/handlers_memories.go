@@ -647,6 +647,22 @@ func (s *Server) queryFilteredMemories(
 		if rErr != nil || r == nil || r.UserDisabled || r.TrustRevoked {
 			return 0, nil, false, nil
 		}
+	} else if q.Selection.Kind == "worktree" {
+		wt, wtErr := rx.GetCurrentWorktree(q.Selection.WorktreeID)
+		if wtErr != nil || wt == nil {
+			return 0, nil, false, nil
+		}
+		purged, pErr := rx.IsRepositoryPurged(wt.RepositoryID)
+		if pErr != nil {
+			return 0, nil, false, pErr
+		}
+		if purged {
+			return 0, nil, false, nil
+		}
+		r, rErr := rx.GetRepository(wt.RepositoryID)
+		if rErr != nil || r == nil || r.UserDisabled || r.TrustRevoked {
+			return 0, nil, false, nil
+		}
 	}
 
 	var filters []store.MemoryBrowseFilter
@@ -979,8 +995,8 @@ func (s *Server) handleReadOverview(ctx context.Context, payload map[string]any)
 		scopeAvailable bool
 		summaries      []memoryCardRow
 		changes        []memoryCardRow
-		workRes        *store.OverviewWorkResult
-		reviewItems    []store.InboxItem
+		workRes        = &store.OverviewWorkResult{}
+		reviewRes      = &store.OverviewReviewResult{}
 		summaryTotal   int64
 		formalTotal    int64
 		reviewList     []ListItemView
@@ -1043,7 +1059,38 @@ func (s *Server) handleReadOverview(ctx context.Context, payload map[string]any)
 		}
 		changes = merged
 
-		workRes, err = rx.ListOverviewWork(useEvent, limit)
+		if !scopeAvailable {
+			return nil
+		}
+
+		workQ := store.OverviewWorkQuery{
+			SelectionKind: sel.Kind,
+			RepositoryID:  sel.RepositoryID,
+			WorktreeID:    sel.WorktreeID,
+			TaskID:        sel.TaskID,
+			IncludeGlobal: includeGlobal,
+			UseEventTime:  useEvent,
+			Limit:         limit,
+		}
+		revQ := store.OverviewReviewQuery{
+			SelectionKind: sel.Kind,
+			RepositoryID:  sel.RepositoryID,
+			WorktreeID:    sel.WorktreeID,
+			TaskID:        sel.TaskID,
+			IncludeGlobal: includeGlobal,
+			UseEventTime:  useEvent,
+			Limit:         limit,
+		}
+		if timeRange != nil {
+			workQ.TimeBasis = timeRange.Basis
+			workQ.FromTimeUS = timeRange.FromUS
+			workQ.UntilTimeUS = timeRange.UntilUS
+			revQ.TimeBasis = timeRange.Basis
+			revQ.FromTimeUS = timeRange.FromUS
+			revQ.UntilTimeUS = timeRange.UntilUS
+		}
+
+		workRes, err = rx.ListOverviewWorkQuery(workQ)
 		if err != nil {
 			return err
 		}
@@ -1082,14 +1129,11 @@ func (s *Server) handleReadOverview(ctx context.Context, payload map[string]any)
 			unresolvedList = append(unresolvedList, row.toListItemView(nil))
 		}
 
-		reviewItems, err = rx.ListOverviewReview(store.OverviewReviewQuery{
-			UseEventTime: useEvent,
-			Limit:        limit,
-		})
+		reviewRes, err = rx.ListOverviewReviewPage(revQ)
 		if err != nil {
 			return err
 		}
-		for _, it := range reviewItems {
+		for _, it := range reviewRes.Items {
 			reviewList = append(reviewList, inboxItemToListItemView(it))
 		}
 		return nil
@@ -1113,7 +1157,7 @@ func (s *Server) handleReadOverview(ctx context.Context, payload map[string]any)
 	}
 
 	loopCount := workRes.LoopCount
-	reviewCount := int64(len(reviewItems))
+	reviewCount := reviewRes.TotalCount
 
 	var genTexts []string
 	var lastRunView *OverviewLastRunView

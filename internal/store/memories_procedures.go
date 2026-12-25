@@ -713,10 +713,37 @@ type InboxItem struct {
 	RowID        string
 	ItemKind     string // proposal | procedure_negative | worktree_transition | work_episode | work_attempt | support_contract | capture_lane
 	ObjectID     string
+	ScopeKind    string // global | repository | worktree | task | unassigned
 	RepositoryID *string
+	WorktreeID   *string
+	TaskID       *string
 	UpdatedSeq   int64
 	OccurredAtUS int64
+	IngestedAtUS int64
 	PayloadJSON  string
+}
+
+// repoReadableCond excludes rows belonging to purged, user_disabled, or trust_revoked repositories.
+func repoReadableCond(col string) string {
+	return `(` + col + ` IS NULL OR (` +
+		`NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = ` + col + `)` +
+		` AND NOT EXISTS (` +
+		`SELECT 1 FROM repositories r WHERE r.repository_id = ` + col +
+		` AND (r.user_disabled = 1 OR r.trust_revoked = 1))` +
+		`))`
+}
+
+// worktreeReadableCond excludes rows whose worktree belongs to a purged, user_disabled, or trust_revoked repository.
+func worktreeReadableCond(col string) string {
+	return `(` + col + ` IS NULL OR (` +
+		`NOT EXISTS (` +
+		`SELECT 1 FROM worktrees w JOIN scope_purges sp ON sp.repository_id = w.repository_id` +
+		` WHERE w.worktree_id = ` + col + ` AND w.is_current = 1)` +
+		` AND NOT EXISTS (` +
+		`SELECT 1 FROM worktrees w JOIN repositories r ON r.repository_id = w.repository_id` +
+		` WHERE w.worktree_id = ` + col + ` AND w.is_current = 1` +
+		` AND (r.user_disabled = 1 OR r.trust_revoked = 1))` +
+		`))`
 }
 
 // ListInbox (Query #2): ordered by (updated_seq DESC, row_id DESC), excluding
@@ -760,53 +787,106 @@ func (r *ReadTx) ListInbox(afterRowID string, limit int) ([]InboxItem, bool, err
 
 func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
 	q := `
-		SELECT row_id, item_kind, object_id, repository_id, updated_seq, occurred_at_us, payload_json FROM (
+		SELECT row_id, item_kind, object_id, scope_kind, repository_id, worktree_id, task_id,
+		       updated_seq, occurred_at_us, ingested_at_us, payload_json FROM (
 			SELECT 'proposal:' || p.proposal_revision_id AS row_id, 'proposal' AS item_kind,
-			       p.proposal_id AS object_id, p.repository_id, p.updated_seq, p.occurred_at_us, p.payload_json
+			       p.proposal_id AS object_id,
+			       COALESCE(NULLIF(p.scope_kind, ''),
+			         CASE
+			           WHEN p.task_id IS NOT NULL THEN 'task'
+			           WHEN p.worktree_id IS NOT NULL THEN 'worktree'
+			           WHEN p.repository_id IS NOT NULL THEN 'repository'
+			           ELSE 'global'
+			         END) AS scope_kind,
+			       p.repository_id, p.worktree_id, p.task_id,
+			       p.updated_seq, p.occurred_at_us, p.ingested_at_us, p.payload_json
 			FROM proposals p
 			WHERE p.is_current = 1
 			  AND p.status IN ('pending', 'deferred')
-			  AND (p.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id))
-			  AND (p.target_id IS NULL OR NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id))
+			  AND ` + repoReadableCond("p.repository_id") + `
+			  AND ` + worktreeReadableCond("p.worktree_id") + `
+			  AND (p.target_id IS NULL OR NOT EXISTS (
+			    SELECT 1 FROM object_deletions od WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id
+			  ))
 
 			UNION ALL
 			SELECT 'procedure_negative:' || pn.negative_evidence_id AS row_id, 'procedure_negative' AS item_kind,
-			       pn.negative_evidence_id AS object_id, pn.repository_id, pn.updated_seq, 0 AS occurred_at_us, pn.payload_json
+			       pn.negative_evidence_id AS object_id,
+			       CASE
+			         WHEN pn.task_id <> '' THEN 'task'
+			         WHEN pn.worktree_id IS NOT NULL THEN 'worktree'
+			         WHEN pn.repository_id IS NOT NULL THEN 'repository'
+			         ELSE 'unassigned'
+			       END AS scope_kind,
+			       pn.repository_id, pn.worktree_id, NULLIF(pn.task_id, '') AS task_id,
+			       pn.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, pn.payload_json
 			FROM procedure_negative_evidence pn
 			WHERE pn.review_status = 'pending'
-			  AND (pn.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = pn.repository_id))
+			  AND ` + repoReadableCond("pn.repository_id") + `
+			  AND ` + worktreeReadableCond("pn.worktree_id") + `
 
 			UNION ALL
 			SELECT 'worktree_transition:' || wt.worktree_transition_id || ':' || wt.transition_revision AS row_id,
-			       'worktree_transition' AS item_kind, wt.worktree_transition_id AS object_id, NULL AS repository_id,
-			       wt.updated_seq, 0 AS occurred_at_us, wt.payload_json
+			       'worktree_transition' AS item_kind, wt.worktree_transition_id AS object_id,
+			       'worktree' AS scope_kind,
+			       COALESCE(wt_to.repository_id, wt_from.repository_id) AS repository_id,
+			       wt.to_worktree_id AS worktree_id, NULL AS task_id,
+			       wt.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, wt.payload_json
 			FROM worktree_transitions wt
+			LEFT JOIN worktrees wt_to ON wt_to.worktree_id = wt.to_worktree_id AND wt_to.is_current = 1
+			LEFT JOIN worktrees wt_from ON wt_from.worktree_id = wt.from_worktree_id AND wt_from.is_current = 1
 			WHERE wt.is_current = 1 AND wt.actionable = 1
+			  AND ` + repoReadableCond("COALESCE(wt_to.repository_id, wt_from.repository_id)") + `
 
 			UNION ALL
 			SELECT 'work_episode:' || ep.revision_id AS row_id, 'work_episode' AS item_kind,
-			       ep.episode_id AS object_id, ep.repository_id, ep.updated_seq, ep.occurred_at_us, ep.payload_json
+			       ep.episode_id AS object_id,
+			       CASE
+			         WHEN ep.task_id <> '' THEN 'task'
+			         WHEN ep.worktree_id IS NOT NULL THEN 'worktree'
+			         WHEN ep.repository_id IS NOT NULL THEN 'repository'
+			         ELSE 'unassigned'
+			       END AS scope_kind,
+			       ep.repository_id, ep.worktree_id, NULLIF(ep.task_id, '') AS task_id,
+			       ep.updated_seq, ep.occurred_at_us, ep.ingested_at_us, ep.payload_json
 			FROM work_episodes ep
 			WHERE ep.is_current = 1 AND ep.actionable = 1
-			  AND (ep.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = ep.repository_id))
+			  AND ` + repoReadableCond("ep.repository_id") + `
+			  AND ` + worktreeReadableCond("ep.worktree_id") + `
 
 			UNION ALL
 			SELECT 'work_attempt:' || wa.revision_id AS row_id, 'work_attempt' AS item_kind,
-			       wa.attempt_id AS object_id, wa.repository_id, wa.updated_seq, 0 AS occurred_at_us, wa.payload_json
+			       wa.attempt_id AS object_id,
+			       CASE
+			         WHEN wa.task_id <> '' THEN 'task'
+			         WHEN wa.worktree_id IS NOT NULL THEN 'worktree'
+			         WHEN wa.repository_id IS NOT NULL THEN 'repository'
+			         ELSE 'unassigned'
+			       END AS scope_kind,
+			       wa.repository_id, wa.worktree_id, NULLIF(wa.task_id, '') AS task_id,
+			       wa.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, wa.payload_json
 			FROM work_attempts wa
 			WHERE wa.is_current = 1 AND wa.actionable = 1
-			  AND NOT EXISTS (SELECT 1 FROM work_attempts wa2 WHERE wa2.is_current = 1 AND wa2.resumes_from_attempt_id = wa.attempt_id)
-			  AND (wa.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = wa.repository_id))
+			  AND NOT EXISTS (
+			    SELECT 1 FROM work_attempts wa2
+			    WHERE wa2.is_current = 1 AND wa2.resumes_from_attempt_id = wa.attempt_id
+			  )
+			  AND ` + repoReadableCond("wa.repository_id") + `
+			  AND ` + worktreeReadableCond("wa.worktree_id") + `
 
 			UNION ALL
 			SELECT 'support_contract:' || sc.support_contract_revision_id AS row_id, 'support_contract' AS item_kind,
-			       sc.support_contract_revision_id AS object_id, NULL AS repository_id, sc.updated_seq, 0 AS occurred_at_us, sc.contract_json AS payload_json
+			       sc.support_contract_revision_id AS object_id, 'unassigned' AS scope_kind,
+			       NULL AS repository_id, NULL AS worktree_id, NULL AS task_id,
+			       sc.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, sc.contract_json AS payload_json
 			FROM support_contracts sc
 			WHERE sc.validation_state IN ('revalidation_pending', 'insufficient', 'invalidated')
 
 			UNION ALL
 			SELECT 'capture_lane:' || cl.execution_lane_id AS row_id, 'capture_lane' AS item_kind,
-			       cl.execution_lane_id AS object_id, NULL AS repository_id, cl.updated_seq, 0 AS occurred_at_us, cl.lane_json AS payload_json
+			       cl.execution_lane_id AS object_id, 'unassigned' AS scope_kind,
+			       NULL AS repository_id, NULL AS worktree_id, NULL AS task_id,
+			       cl.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, cl.lane_json AS payload_json
 			FROM capture_lanes cl
 			WHERE cl.actionable = 1 OR cl.receipt_actionable = 1
 		)
@@ -822,10 +902,14 @@ func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
 			RowID:        stmt.ColumnText(0),
 			ItemKind:     stmt.ColumnText(1),
 			ObjectID:     stmt.ColumnText(2),
-			RepositoryID: scanNullText(stmt, 3),
-			UpdatedSeq:   stmt.ColumnInt64(4),
-			OccurredAtUS: stmt.ColumnInt64(5),
-			PayloadJSON:  stmt.ColumnText(6),
+			ScopeKind:    stmt.ColumnText(3),
+			RepositoryID: scanNullText(stmt, 4),
+			WorktreeID:   scanNullText(stmt, 5),
+			TaskID:       scanNullText(stmt, 6),
+			UpdatedSeq:   stmt.ColumnInt64(7),
+			OccurredAtUS: stmt.ColumnInt64(8),
+			IngestedAtUS: stmt.ColumnInt64(9),
+			PayloadJSON:  stmt.ColumnText(10),
 		})
 	}
 	return out, stmt.Err()
@@ -1017,7 +1101,8 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 			       a.scope_kind, a.repository_id, a.worktree_id, a.task_id, a.occurred_at_us, a.updated_seq, a.payload_json
 			FROM atoms a
 			WHERE a.is_current = 1
-			  AND (a.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = a.repository_id))
+			  AND `+repoReadableCond("a.repository_id")+`
+			  AND `+worktreeReadableCond("a.worktree_id")+`
 			  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'atom' AND od.target_id = a.atom_id)
 		`)
 	}
@@ -1027,36 +1112,57 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 			       p.scope_kind, p.repository_id, p.worktree_id, NULL AS task_id, p.occurred_at_us, p.updated_seq, p.payload_json
 			FROM procedures p
 			WHERE p.is_current = 1
-			  AND (p.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id))
+			  AND `+repoReadableCond("p.repository_id")+`
+			  AND `+worktreeReadableCond("p.worktree_id")+`
 			  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'procedure' AND od.target_id = p.procedure_id)
 		`)
 	}
 	if include("core_membership") {
 		parts = append(parts, `
-			SELECT 'core_membership:' || c.membership_revision_id AS row_id, 'core_membership' AS kind, c.core_membership_id AS object_id, c.membership_revision_id AS revision_id,
-			       c.scope_kind, c.repository_id, NULL AS worktree_id, NULL AS task_id, c.occurred_at_us, c.updated_seq, c.payload_json
+			SELECT 'core_membership:' || c.membership_revision_id AS row_id, 'core_membership' AS kind,
+			       c.core_membership_id AS object_id, c.membership_revision_id AS revision_id,
+			       c.scope_kind, c.repository_id, NULL AS worktree_id, NULL AS task_id,
+			       c.occurred_at_us, c.updated_seq, c.payload_json
 			FROM core_memberships c
 			WHERE c.is_current = 1
-			  AND (c.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = c.repository_id))
-			  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'core_membership' AND od.target_id = c.core_membership_id)
+			  AND `+repoReadableCond("c.repository_id")+`
+			  AND NOT EXISTS (
+			    SELECT 1 FROM object_deletions od WHERE od.target_kind = 'core_membership' AND od.target_id = c.core_membership_id
+			  )
 		`)
 	}
 	if include("semantic_digest") {
 		parts = append(parts, `
-			SELECT 'semantic_digest:' || d.semantic_digest_id AS row_id, 'semantic_digest' AS kind, d.semantic_digest_id AS object_id, d.semantic_digest_id AS revision_id,
-			       CASE WHEN d.task_id IS NOT NULL THEN 'task' WHEN d.worktree_id IS NOT NULL THEN 'worktree' WHEN d.repository_id IS NOT NULL THEN 'repository' ELSE 'global' END AS scope_kind,
+			SELECT 'semantic_digest:' || d.semantic_digest_id AS row_id, 'semantic_digest' AS kind,
+			       d.semantic_digest_id AS object_id, d.semantic_digest_id AS revision_id,
+			       CASE
+			         WHEN d.task_id IS NOT NULL THEN 'task'
+			         WHEN d.worktree_id IS NOT NULL THEN 'worktree'
+			         WHEN d.repository_id IS NOT NULL THEN 'repository'
+			         ELSE 'global'
+			       END AS scope_kind,
 			       d.repository_id, d.worktree_id, d.task_id, d.occurred_at_us, d.updated_seq, d.payload_json
 			FROM semantic_digests d
-			WHERE (d.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id))
+			WHERE `+repoReadableCond("d.repository_id")+`
+			  AND `+worktreeReadableCond("d.worktree_id")+`
 		`)
 	}
 	if include("proposal") {
 		parts = append(parts, `
-			SELECT 'proposal:' || pr.proposal_revision_id AS row_id, 'proposal' AS kind, pr.proposal_id AS object_id, pr.proposal_revision_id AS revision_id,
-			       COALESCE(pr.scope_kind, 'global') AS scope_kind, pr.repository_id, pr.worktree_id, pr.task_id, pr.occurred_at_us, pr.updated_seq, pr.payload_json
+			SELECT 'proposal:' || pr.proposal_revision_id AS row_id, 'proposal' AS kind,
+			       pr.proposal_id AS object_id, pr.proposal_revision_id AS revision_id,
+			       COALESCE(NULLIF(pr.scope_kind, ''),
+			         CASE
+			           WHEN pr.task_id IS NOT NULL THEN 'task'
+			           WHEN pr.worktree_id IS NOT NULL THEN 'worktree'
+			           WHEN pr.repository_id IS NOT NULL THEN 'repository'
+			           ELSE 'global'
+			         END) AS scope_kind,
+			       pr.repository_id, pr.worktree_id, pr.task_id, pr.occurred_at_us, pr.updated_seq, pr.payload_json
 			FROM proposals pr
 			WHERE pr.is_current = 1
-			  AND (pr.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = pr.repository_id))
+			  AND `+repoReadableCond("pr.repository_id")+`
+			  AND `+worktreeReadableCond("pr.worktree_id")+`
 		`)
 	}
 	if len(parts) == 0 {
@@ -1167,34 +1273,144 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 }
 
 type OverviewReviewQuery struct {
-	UseEventTime bool
-	Limit        int
+	SelectionKind string // "" | "all" | "global" | "unassigned" | "repository" | "worktree" | "task"
+	RepositoryID  string
+	WorktreeID    string
+	TaskID        string
+	IncludeGlobal bool
+	UseEventTime  bool
+	TimeBasis     string // "" | "event" | "recorded"
+	FromTimeUS    *int64
+	UntilTimeUS   *int64
+	Limit         int
 }
 
-// ListOverviewReview (Query #5a): event_clock DESC when UseEventTime is true,
-// else updated_seq DESC, row_id ASC.
-func (r *ReadTx) ListOverviewReview(q OverviewReviewQuery) ([]InboxItem, error) {
+type OverviewReviewResult struct {
+	Items      []InboxItem
+	TotalCount int64
+}
+
+func resolveOverviewSelectionKind(selKind, repoID, wtID, taskID string) string {
+	if selKind != "" {
+		return selKind
+	}
+	switch {
+	case taskID != "":
+		return "task"
+	case wtID != "":
+		return "worktree"
+	case repoID != "":
+		return "repository"
+	default:
+		return "all"
+	}
+}
+
+func matchesOverviewReviewScope(it InboxItem, q OverviewReviewQuery) bool {
+	selKind := resolveOverviewSelectionKind(q.SelectionKind, q.RepositoryID, q.WorktreeID, q.TaskID)
+	switch selKind {
+	case "all":
+		return true
+	case "global":
+		return it.ScopeKind == "global" && it.RepositoryID == nil && it.WorktreeID == nil
+	case "unassigned":
+		return it.RepositoryID == nil && it.WorktreeID == nil && it.ScopeKind != "global"
+	case "repository":
+		if it.RepositoryID != nil && *it.RepositoryID == q.RepositoryID {
+			return true
+		}
+		return q.IncludeGlobal && it.ScopeKind == "global"
+	case "worktree":
+		if it.WorktreeID != nil && *it.WorktreeID == q.WorktreeID {
+			return true
+		}
+		return q.IncludeGlobal && it.ScopeKind == "global"
+	case "task":
+		if it.TaskID != nil && *it.TaskID == q.TaskID {
+			return true
+		}
+		return q.IncludeGlobal && it.ScopeKind == "global"
+	default:
+		return false
+	}
+}
+
+func matchesOverviewReviewTime(it InboxItem, q OverviewReviewQuery) bool {
+	if q.FromTimeUS == nil && q.UntilTimeUS == nil {
+		return true
+	}
+	ts := it.OccurredAtUS
+	if q.TimeBasis == "recorded" {
+		ts = it.IngestedAtUS
+	}
+	if q.FromTimeUS != nil && ts < *q.FromTimeUS {
+		return false
+	}
+	if q.UntilTimeUS != nil && ts > *q.UntilTimeUS {
+		return false
+	}
+	return true
+}
+
+// ListOverviewReviewPage (Query #5a): scoped, time-filtered, and disabled-repo-filtered
+// pending reviews ordered by event_clock DESC when UseEventTime is true, else
+// updated_seq DESC, row_id ASC, returning both the page items and exact TotalCount.
+func (r *ReadTx) ListOverviewReviewPage(q OverviewReviewQuery) (*OverviewReviewResult, error) {
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 32
+	}
+	if q.TimeBasis != "" && q.TimeBasis != "event" && q.TimeBasis != "recorded" {
+		return nil, fmt.Errorf("%w: unknown overview review time basis %q", ErrInvalidInput, q.TimeBasis)
 	}
 	all, err := r.collectInboxItems()
 	if err != nil {
 		return nil, err
 	}
-	sort.Slice(all, func(i, j int) bool {
-		if q.UseEventTime && all[i].OccurredAtUS != all[j].OccurredAtUS {
-			return all[i].OccurredAtUS > all[j].OccurredAtUS
+	filtered := make([]InboxItem, 0, len(all))
+	for _, it := range all {
+		if !matchesOverviewReviewScope(it, q) || !matchesOverviewReviewTime(it, q) {
+			continue
 		}
-		if all[i].UpdatedSeq != all[j].UpdatedSeq {
-			return all[i].UpdatedSeq > all[j].UpdatedSeq
-		}
-		return all[i].RowID < all[j].RowID
-	})
-	if len(all) > limit {
-		all = all[:limit]
+		filtered = append(filtered, it)
 	}
-	return all, nil
+	totalCount := int64(len(filtered))
+	sort.Slice(filtered, func(i, j int) bool {
+		if q.UseEventTime && filtered[i].OccurredAtUS != filtered[j].OccurredAtUS {
+			return filtered[i].OccurredAtUS > filtered[j].OccurredAtUS
+		}
+		if filtered[i].UpdatedSeq != filtered[j].UpdatedSeq {
+			return filtered[i].UpdatedSeq > filtered[j].UpdatedSeq
+		}
+		return filtered[i].RowID < filtered[j].RowID
+	})
+	if len(filtered) > limit {
+		filtered = filtered[:limit]
+	}
+	return &OverviewReviewResult{Items: filtered, TotalCount: totalCount}, nil
+}
+
+// ListOverviewReview (Query #5a): event_clock DESC when UseEventTime is true,
+// else updated_seq DESC, row_id ASC.
+func (r *ReadTx) ListOverviewReview(q OverviewReviewQuery) ([]InboxItem, error) {
+	res, err := r.ListOverviewReviewPage(q)
+	if err != nil {
+		return nil, err
+	}
+	return res.Items, nil
+}
+
+type OverviewWorkQuery struct {
+	SelectionKind string // "" | "all" | "global" | "unassigned" | "repository" | "worktree" | "task"
+	RepositoryID  string
+	WorktreeID    string
+	TaskID        string
+	IncludeGlobal bool
+	UseEventTime  bool
+	TimeBasis     string // "" | "event" | "recorded"
+	FromTimeUS    *int64
+	UntilTimeUS   *int64
+	Limit         int
 }
 
 type OverviewWorkItem struct {
@@ -1209,39 +1425,76 @@ type OverviewWorkResult struct {
 	LoopCount     int64
 }
 
-// ListOverviewWork (Query #5b): only current episodes with has_open_loops = 1,
-// ordered by event_clock DESC if UseEventTime else updated_seq DESC, revision_id ASC;
-// attaches last_run max by (created_at_us DESC, derivation_run_id DESC).
-func (r *ReadTx) ListOverviewWork(useEventTime bool, limit int) (*OverviewWorkResult, error) {
+// ListOverviewWorkQuery (Query #5b): only current episodes with has_open_loops = 1
+// matching scope, time_range, and readable repositories, ordered by event_clock DESC
+// if UseEventTime else updated_seq DESC, revision_id ASC; attaches last_run max by
+// (created_at_us DESC, derivation_run_id DESC).
+func (r *ReadTx) ListOverviewWorkQuery(q OverviewWorkQuery) (*OverviewWorkResult, error) {
+	limit := q.Limit
 	if limit <= 0 {
 		limit = 32
 	}
+	selKind := resolveOverviewSelectionKind(q.SelectionKind, q.RepositoryID, q.WorktreeID, q.TaskID)
+	if selKind == "global" {
+		// Work episodes are never global scope.
+		return &OverviewWorkResult{}, nil
+	}
+
+	conds := []string{
+		`e.is_current = 1`,
+		repoReadableCond("e.repository_id"),
+		worktreeReadableCond("e.worktree_id"),
+	}
+	var args []any
+	switch selKind {
+	case "all":
+	case "unassigned":
+		conds = append(conds, `e.repository_id IS NULL AND e.worktree_id IS NULL`)
+	case "repository":
+		conds = append(conds, `e.repository_id = ?`)
+		args = append(args, q.RepositoryID)
+	case "worktree":
+		conds = append(conds, `e.worktree_id = ?`)
+		args = append(args, q.WorktreeID)
+	case "task":
+		conds = append(conds, `e.task_id = ?`)
+		args = append(args, q.TaskID)
+	default:
+		return nil, fmt.Errorf("%w: unknown overview work selection kind %q", ErrInvalidInput, selKind)
+	}
+
+	timeCol := `e.occurred_at_us`
+	if q.TimeBasis == "recorded" {
+		timeCol = `e.ingested_at_us`
+	} else if q.TimeBasis != "" && q.TimeBasis != "event" {
+		return nil, fmt.Errorf("%w: unknown overview work time basis %q", ErrInvalidInput, q.TimeBasis)
+	}
+	if q.FromTimeUS != nil {
+		conds = append(conds, timeCol+` >= ?`)
+		args = append(args, *q.FromTimeUS)
+	}
+	if q.UntilTimeUS != nil {
+		conds = append(conds, timeCol+` <= ?`)
+		args = append(args, *q.UntilTimeUS)
+	}
+
+	baseWhere := strings.Join(conds, ` AND `)
+	openWhere := baseWhere + ` AND e.has_open_loops = 1`
 	orderBy := `e.updated_seq DESC, e.revision_id ASC`
-	if useEventTime {
+	if q.UseEventTime {
 		orderBy = `e.occurred_at_us DESC, e.updated_seq DESC, e.revision_id ASC`
 	}
 
-	workCount, err := querySingleInt64(r.conn, `
-		SELECT COUNT(*) FROM work_episodes e
-		WHERE e.is_current = 1
-		  AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))
-	`)
+	workCount, err := querySingleInt64(r.conn, `SELECT COUNT(*) FROM work_episodes e WHERE `+baseWhere, args...)
 	if err != nil {
 		return nil, err
 	}
-	openWorkCount, err := querySingleInt64(r.conn, `
-		SELECT COUNT(*) FROM work_episodes e
-		WHERE e.is_current = 1 AND e.has_open_loops = 1
-		  AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))
-	`)
+	openWorkCount, err := querySingleInt64(r.conn, `SELECT COUNT(*) FROM work_episodes e WHERE `+openWhere, args...)
 	if err != nil {
 		return nil, err
 	}
-	loopCount, err := querySingleInt64(r.conn, `
-		SELECT COALESCE(SUM(e.open_loop_count), 0) FROM work_episodes e
-		WHERE e.is_current = 1 AND e.has_open_loops = 1
-		  AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))
-	`)
+	loopCount, err := querySingleInt64(r.conn,
+		`SELECT COALESCE(SUM(e.open_loop_count), 0) FROM work_episodes e WHERE `+openWhere, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1252,8 +1505,7 @@ func (r *ReadTx) ListOverviewWork(useEventTime bool, limit int) (*OverviewWorkRe
 		       e.has_open_loops, e.open_loop_count, e.actionable, e.started_at_us, e.ended_at_us,
 		       e.occurred_at_us, e.ingested_at_us, e.updated_seq, e.payload_json
 		FROM work_episodes e
-		WHERE e.is_current = 1 AND e.has_open_loops = 1
-		  AND (e.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))
+		WHERE ` + openWhere + `
 		ORDER BY ` + orderBy + `
 		LIMIT ?
 	`)
@@ -1261,7 +1513,10 @@ func (r *ReadTx) ListOverviewWork(useEventTime bool, limit int) (*OverviewWorkRe
 		return nil, err
 	}
 	defer stmt.Close()
-	stmt.BindInt64(1, int64(limit))
+	itemArgs := append(append([]any(nil), args...), int64(limit))
+	if err := bindAnyArgs(stmt, itemArgs); err != nil {
+		return nil, err
+	}
 
 	var eps []WorkEpisode
 	for stmt.Step() {
@@ -1285,6 +1540,16 @@ func (r *ReadTx) ListOverviewWork(useEventTime bool, limit int) (*OverviewWorkRe
 		OpenWorkCount: openWorkCount,
 		LoopCount:     loopCount,
 	}, nil
+}
+
+// ListOverviewWork (Query #5b): only current episodes with has_open_loops = 1,
+// ordered by event_clock DESC if UseEventTime else updated_seq DESC, revision_id ASC;
+// attaches last_run max by (created_at_us DESC, derivation_run_id DESC).
+func (r *ReadTx) ListOverviewWork(useEventTime bool, limit int) (*OverviewWorkResult, error) {
+	return r.ListOverviewWorkQuery(OverviewWorkQuery{
+		UseEventTime: useEventTime,
+		Limit:        limit,
+	})
 }
 
 func (r *ReadTx) getLatestDerivationRun(episodeID string) (*DerivationRun, error) {
