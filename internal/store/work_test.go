@@ -624,3 +624,183 @@ func TestListSessionEpisodesDirectSuppressionAndSharedSourceRetention(t *testing
 		t.Fatalf("verify after atom2 forget: %v", err)
 	}
 }
+
+func TestListSessionEpisodesPendingUncutIgnoresSuppressedNewerEpisode(t *testing.T) {
+	t.Parallel()
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	const (
+		sessionID = "sess-pending-uncut-suppressed-maxwm"
+		srcInst   = "session-rollout:sess-pending-uncut-suppressed-maxwm:live"
+		taskID    = "task:019d0000-0000-7000-8000-000000000901"
+		wsID      = "ws:019d0000-0000-7000-8000-000000000902"
+		repoID    = "repo:019d0000-0000-7000-8000-000000000903"
+		ep1ID     = "ep:019d0000-0000-7000-8000-000000000910"
+		ep1Rev    = "019d0000-0000-7000-8000-000000000911"
+		ep2ID     = "ep:019d0000-0000-7000-8000-000000000912"
+		ep2Rev    = "019d0000-0000-7000-8000-000000000913"
+		atomID    = "atom:019d0000-0000-7000-8000-000000000914"
+		atomRev   = "019d0000-0000-7000-8000-000000000915"
+	)
+
+	obs1 := "obs:" + strings.Repeat("1", 64)
+	rec1 := "src:" + strings.Repeat("1", 64)
+	obsUncut := "obs:" + strings.Repeat("7", 64)
+	recUncut := "src:" + strings.Repeat("7", 64)
+	obsSup := "obs:" + strings.Repeat("a", 64)
+	recSup := "src:" + strings.Repeat("a", 64)
+	supHash := strings.Repeat("a", 64)
+	supDirectEp1 := strings.Repeat("b", 64)
+
+	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		for _, rec := range []SourceRecord{
+			{
+				SourceObservationID: obs1, SourceReceiptID: rec1,
+				SourceInstanceID: srcInst, SourceRevision: "r1", SourceRecordIdentity: "rec-1",
+				SourceSessionRef: sessionID, SourceKind: "codex_session_jsonl", ObservationRole: "message",
+				ArchiveMode: "exact", SourceSequence: 5, CasRef: "cas:1",
+				EventTimeUS: 500, RecordedAtUS: 500, RepositoryID: strPtr(repoID),
+				ReceiptJSON: `{}`, ObservationJSON: `{}`,
+			},
+			{
+				SourceObservationID: obsUncut, SourceReceiptID: recUncut,
+				SourceInstanceID: srcInst, SourceRevision: "r1", SourceRecordIdentity: "rec-uncut-7",
+				SourceSessionRef: sessionID, SourceKind: "codex_session_jsonl", ObservationRole: "message",
+				ArchiveMode: "exact", SourceSequence: 7, CasRef: "cas:7",
+				EventTimeUS: 700, RecordedAtUS: 700, RepositoryID: strPtr(repoID),
+				ReceiptJSON: `{}`, ObservationJSON: `{}`,
+			},
+			{
+				SourceObservationID: obsSup, SourceReceiptID: recSup,
+				SourceInstanceID: srcInst, SourceRevision: "r1", SourceRecordIdentity: "rec-sup-10",
+				SourceSessionRef: sessionID, SourceKind: "codex_session_jsonl", ObservationRole: "message",
+				ArchiveMode: "exact", SourceSequence: 10, CasRef: "cas:10",
+				EventTimeUS: 1000, RecordedAtUS: 1000, RepositoryID: strPtr(repoID),
+				SuppressionRefHash: strPtr(supHash), ReceiptJSON: `{}`, ObservationJSON: `{}`,
+			},
+		} {
+			if err := tx.UpsertSourceRecord(rec); err != nil {
+				return err
+			}
+		}
+
+		// Visible episode ep1 (wm=5) and newer episode ep2 (wm=10) citing obsSup.
+		if err := tx.UpsertWorkEpisode(WorkEpisode{
+			RevisionID: ep1Rev, EpisodeID: ep1ID, IsCurrent: true,
+			TaskID: taskID, WorkstreamID: wsID, RepositoryID: strPtr(repoID),
+			LifecycleStatus: "closed", BoundaryStatus: "confirmed",
+			SourceWatermark: 5, SemanticWatermark: 5, OccurredAtUS: 500, IngestedAtUS: 500,
+			PayloadJSON: fmt.Sprintf(`{"source_observation_refs":[%q]}`, obs1),
+		}, sessionID); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkEpisode(WorkEpisode{
+			RevisionID: ep2Rev, EpisodeID: ep2ID, IsCurrent: true,
+			TaskID: taskID, WorkstreamID: wsID, RepositoryID: strPtr(repoID),
+			LifecycleStatus: "closed", BoundaryStatus: "confirmed",
+			SourceWatermark: 10, SemanticWatermark: 10, OccurredAtUS: 1000, IngestedAtUS: 1000,
+			PayloadJSON: fmt.Sprintf(`{"source_observation_refs":[%q]}`, obsSup),
+		}, sessionID); err != nil {
+			return err
+		}
+
+		return tx.UpsertAtom(Atom{
+			RevisionID: atomRev, AtomID: atomID, IsCurrent: true,
+			Kind: "claim", ScopeKind: "repository", RepositoryID: strPtr(repoID),
+			LifecycleStatus: "active", EpistemicStatus: "unverified", Authority: "agent_inferred",
+			Subject: "s", Predicate: "p", Text: "to forget",
+			CreatedAtUS: 1000, OccurredAtUS: 1000, IngestedAtUS: 1000, PayloadJSON: `{}`,
+		})
+	}); err != nil {
+		t.Fatalf("seed fixture: %v", err)
+	}
+
+	// Pre-forget: ep2 (wm=10) is visible, so seq=7 is not above maxWM (PendingUncutCount=0).
+	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+		page, err := rx.ListSessionEpisodes(SessionEpisodesQuery{SessionID: sessionID, Descending: true, Limit: 10})
+		if err != nil {
+			return err
+		}
+		if len(page.Items) != 2 || page.PendingUncutCount != 0 {
+			return fmt.Errorf("pre-forget mismatch: items=%d pending_uncut=%d, want items=2 pending_uncut=0",
+				len(page.Items), page.PendingUncutCount)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("pre-forget check: %v", err)
+	}
+
+	// Forget obsSup -> suppresses ep2 (wm=10); visible maxWM drops to ep1 (wm=5),
+	// so unsuppressed source_record seq=7 MUST be counted in PendingUncutCount.
+	g := strings.Repeat("9", 64)
+	if _, err := s.ForgetObject(ctx, ForgetObjectRequest{
+		TargetKind:                    "atom",
+		TargetID:                      atomID,
+		CandidateSuppressionRefHashes: []string{supHash},
+		Guards: model.ObjectDeletionGuards{
+			SemanticKindHash: g, CanonicalPayloadHash: g, ScopeIdentityHash: g, SourceDerivationGuardHash: g,
+		},
+		RecordedAtUS: 5000,
+	}); err != nil {
+		t.Fatalf("ForgetObject: %v", err)
+	}
+
+	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+		for _, desc := range []bool{true, false} {
+			page, err := rx.ListSessionEpisodes(SessionEpisodesQuery{SessionID: sessionID, Descending: desc, Limit: 10})
+			if err != nil {
+				return err
+			}
+			if len(page.Items) != 1 || page.Items[0].Episode.EpisodeID != ep1ID {
+				return fmt.Errorf("desc=%v: expected only ep1 visible, got %+v", desc, page.Items)
+			}
+			if page.PendingUncutCount != 1 {
+				return fmt.Errorf("desc=%v: PendingUncutCount=%d, want 1 (seq=7 above visible ep1 wm=5, ignoring suppressed ep2 wm=10)",
+					desc, page.PendingUncutCount)
+			}
+		}
+		total, err := rx.CountSessionEpisodes(sessionID)
+		if err != nil {
+			return err
+		}
+		if total != 1 {
+			return fmt.Errorf("CountSessionEpisodes=%d, want 1", total)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("post-forget check: %v", err)
+	}
+
+	// Directly suppressing ep1 as well leaves zero visible episodes (maxWM=0),
+	// so both unsuppressed source records (seq=5 and seq=7) count as pending uncut.
+	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		return execSQL(tx.conn, `
+			INSERT INTO suppression_hashes (ref_hash, target_kind, target_id)
+			VALUES (?, 'work_episode', ?)
+		`, supDirectEp1, ep1ID)
+	}); err != nil {
+		t.Fatalf("suppress ep1 directly: %v", err)
+	}
+
+	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+		page, err := rx.ListSessionEpisodes(SessionEpisodesQuery{SessionID: sessionID, Descending: true, Limit: 10})
+		if err != nil {
+			return err
+		}
+		if len(page.Items) != 0 || page.PendingUncutCount != 2 {
+			return fmt.Errorf("all-suppressed mismatch: items=%d pending_uncut=%d, want items=0 pending_uncut=2",
+				len(page.Items), page.PendingUncutCount)
+		}
+		total, err := rx.CountSessionEpisodes(sessionID)
+		if err != nil {
+			return err
+		}
+		if total != 0 {
+			return fmt.Errorf("all-suppressed CountSessionEpisodes=%d, want 0", total)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("all-suppressed check: %v", err)
+	}
+}

@@ -560,6 +560,42 @@ func (r *ReadTx) collectVisibleSessionEpisodes(
 	return candidates, hasMore, nil
 }
 
+func (r *ReadTx) maxVisibleSessionEpisodeWatermark(sessionID string, supp *sessionEpisodeSuppression) (int64, error) {
+	if supp.empty() {
+		return querySingleInt64(r.conn, `
+			SELECT COALESCE(MAX(es.source_watermark), 0)
+			FROM episode_sessions es
+			JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
+			WHERE `+sessionEpisodeBaseWhere, sessionID)
+	}
+	stmt, _, err := r.conn.Prepare(`
+		SELECT e.revision_id, e.episode_id, e.is_current, e.task_id, e.workstream_id, e.repository_id, e.worktree_id,
+		       e.lifecycle_status, e.boundary_status, e.source_watermark, e.semantic_watermark,
+		       e.has_open_loops, e.open_loop_count, e.actionable, e.started_at_us, e.ended_at_us,
+		       e.occurred_at_us, e.ingested_at_us, e.updated_seq, e.payload_json, es.source_watermark
+		FROM episode_sessions es
+		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
+		WHERE ` + sessionEpisodeBaseWhere + `
+		ORDER BY es.source_watermark DESC, es.episode_id DESC
+	`)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, sessionID)
+	for stmt.Step() {
+		ep := scanWorkEpisode(stmt)
+		if supp.isEpisodeSuppressed(ep) {
+			continue
+		}
+		return stmt.ColumnInt64(20), nil
+	}
+	if err := stmt.Err(); err != nil {
+		return 0, err
+	}
+	return 0, nil
+}
+
 // ListSessionEpisodes (Query #11): ordered by (source_watermark, episode_id)
 // DESC or ASC (`Descending` toggle), enforcing the 224 KiB page byte budget,
 // attaching per-episode digests in ASC watermark order, excluding suppressed
@@ -625,12 +661,8 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 		}
 	}
 
-	// Pending uncut source records above max episode watermark for this session, excluding suppressed records.
-	maxWM, err := querySingleInt64(r.conn, `
-		SELECT COALESCE(MAX(es.source_watermark), 0)
-		FROM episode_sessions es
-		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
-		WHERE `+sessionEpisodeBaseWhere, q.SessionID)
+	// Pending uncut source records above max visible episode watermark for this session, excluding suppressed records.
+	maxWM, err := r.maxVisibleSessionEpisodeWatermark(q.SessionID, supp)
 	if err != nil {
 		return nil, err
 	}
