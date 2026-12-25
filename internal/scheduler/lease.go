@@ -567,6 +567,24 @@ func (s *Scheduler) FinishJob(
 		if live.State != "leased" && live.State != "queued" {
 			return nil
 		}
+		// Fencing guard: never let a stale worker clobber a job that was re-queued
+		// or reclaimed under a newer attempt or lease token.
+		if job.Attempt > 0 && live.Attempt != job.Attempt {
+			return nil
+		}
+		if job.TargetGeneration > 0 && live.TargetGeneration != job.TargetGeneration {
+			return nil
+		}
+		switch job.State {
+		case "leased":
+			if live.State != "leased" || !equalOptionalInt64(live.LeaseUntilUS, job.LeaseUntilUS) {
+				return nil
+			}
+		case "queued":
+			if live.State != "queued" {
+				return nil
+			}
+		}
 		wasLeased := live.State == "leased"
 		term := *live
 		term.State = state
@@ -829,6 +847,13 @@ func supersedeOlderQueuedJobs(tx *store.Tx, current store.Job, nowUS int64) erro
 		}
 	}
 	return nil
+}
+
+func equalOptionalInt64(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 type storeDailyUsageSource struct {
