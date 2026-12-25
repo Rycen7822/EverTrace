@@ -226,8 +226,9 @@ func (c *LocalClient) ReadNotification(ctx context.Context) (ServerEnvelope, err
 	return env, nil
 }
 
-// Health sends Command::Health and validates that the daemon reports normal readiness.
-func (c *LocalClient) Health(ctx context.Context) (HealthResponse, error) {
+// HealthAnyMode sends Command::Health and validates structural invariants
+// across all valid operating modes (Normal and Maintenance).
+func (c *LocalClient) HealthAnyMode(ctx context.Context) (HealthResponse, error) {
 	resp, err := c.Call(ctx, model.NewRequestID(), Command{Kind: CommandHealth})
 	if err != nil {
 		return HealthResponse{}, err
@@ -235,10 +236,22 @@ func (c *LocalClient) Health(ctx context.Context) (HealthResponse, error) {
 	if resp.Kind != ResponseHealth || resp.Health == nil {
 		return HealthResponse{}, ErrUnexpectedMessage
 	}
-	if !resp.Health.Validate() {
+	if !resp.Health.ValidateAnyMode() {
 		return HealthResponse{}, ErrInvalidHealth
 	}
 	return *resp.Health, nil
+}
+
+// Health sends Command::Health and validates that the daemon reports normal readiness.
+func (c *LocalClient) Health(ctx context.Context) (HealthResponse, error) {
+	health, err := c.HealthAnyMode(ctx)
+	if err != nil {
+		return HealthResponse{}, err
+	}
+	if !health.Validate() {
+		return HealthResponse{}, ErrInvalidHealth
+	}
+	return health, nil
 }
 
 // RequestRecoveryBarrier executes a validated RecoveryBarrier RPC and verifies

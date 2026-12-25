@@ -1272,3 +1272,83 @@ func TestRecoveryBarrierLocatorTargetPathWireAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestHealthAnyModeAndValidateMaintenance(t *testing.T) {
+	hex64 := strings.Repeat("b", 64)
+	normal := HealthResponse{
+		ProtocolVersion:     ProtocolVersion,
+		Mode:                HealthModeNormal,
+		ConfigVersion:       1,
+		EffectiveConfigHash: hex64,
+		AlgorithmRevision:   1,
+	}
+	maint := normal
+	maint.Mode = HealthModeMaintenance
+
+	if !normal.Validate() || !normal.ValidateAnyMode() {
+		t.Fatalf("normal health must pass Validate and ValidateAnyMode: %+v", normal)
+	}
+	if maint.Validate() {
+		t.Fatalf("maintenance health must not pass normal-only Validate(): %+v", maint)
+	}
+	if !maint.ValidateAnyMode() {
+		t.Fatalf("maintenance health must pass ValidateAnyMode(): %+v", maint)
+	}
+
+	badHealths := []HealthResponse{
+		{ProtocolVersion: ProtocolVersion, Mode: HealthMode("bogus"), ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 1},
+		{ProtocolVersion: 99, Mode: HealthModeMaintenance, ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 1},
+		{ProtocolVersion: ProtocolVersion, Mode: HealthModeMaintenance, ConfigVersion: 2, EffectiveConfigHash: hex64, AlgorithmRevision: 1},
+		{ProtocolVersion: ProtocolVersion, Mode: HealthModeMaintenance, ConfigVersion: 1, EffectiveConfigHash: "short", AlgorithmRevision: 1},
+		{ProtocolVersion: ProtocolVersion, Mode: HealthModeMaintenance, ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 0},
+		{
+			ProtocolVersion:     ProtocolVersion,
+			Mode:                HealthModeMaintenance,
+			ConfigVersion:       1,
+			EffectiveConfigHash: hex64,
+			AlgorithmRevision:   1,
+			HostCanary:          &HostCanaryDiagnostic{Status: HostCanaryObserved},
+		},
+	}
+	for i, tc := range badHealths {
+		if tc.ValidateAnyMode() || tc.Validate() {
+			t.Fatalf("badHealths[%d] unexpectedly validated: %+v", i, tc)
+		}
+	}
+
+	var curHealth atomic.Pointer[HealthResponse]
+	curHealth.Store(&maint)
+	srv, _, _ := startTestServer(t, DefaultServerOptions("ver-maint-1"), Handlers{
+		Handle: func(_ context.Context, _ *ConnContext, _ model.RequestID, cmd Command) (Response, error) {
+			if cmd.Kind == CommandHealth {
+				h := *curHealth.Load()
+				return Response{Kind: ResponseHealth, Health: &h}, nil
+			}
+			return Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
+		},
+	})
+
+	cli, err := Connect(context.Background(), srv.SocketPath(), "ver-maint-1", ClientCLI, time.Second)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer cli.Close()
+
+	if _, err := cli.Health(context.Background()); !errors.Is(err, ErrInvalidHealth) {
+		t.Fatalf("Health() during maintenance = %v, want ErrInvalidHealth", err)
+	}
+	got, err := cli.HealthAnyMode(context.Background())
+	if err != nil {
+		t.Fatalf("HealthAnyMode() during maintenance: %v", err)
+	}
+	if got.Mode != HealthModeMaintenance || got.EffectiveConfigHash != hex64 || got.AlgorithmRevision != 1 {
+		t.Fatalf("HealthAnyMode() = %+v, want maintenance/%s/1", got, hex64)
+	}
+
+	corrupt := maint
+	corrupt.EffectiveConfigHash = "not-hex64"
+	curHealth.Store(&corrupt)
+	if _, err := cli.HealthAnyMode(context.Background()); !errors.Is(err, ErrInvalidHealth) {
+		t.Fatalf("HealthAnyMode() with corrupt hash = %v, want ErrInvalidHealth", err)
+	}
+}

@@ -934,14 +934,20 @@ type HealthResponse struct {
 	HostCanary          *HostCanaryDiagnostic `json:"host_canary,omitempty"`
 }
 
-// Validate enforces normal-mode daemon readiness matching Rust HealthResponse::validate.
-func (h HealthResponse) Validate() bool {
+// ValidateAnyMode validates structural HealthResponse invariants across all
+// valid operating modes (Normal and Maintenance).
+func (h HealthResponse) ValidateAnyMode() bool {
 	return h.ProtocolVersion == ProtocolVersion &&
 		(h.HostCanary == nil || h.HostCanary.Validate()) &&
 		h.ConfigVersion == 1 &&
-		h.Mode == HealthModeNormal &&
+		h.Mode.Valid() &&
 		h.AlgorithmRevision != 0 &&
 		isLowerHex64(h.EffectiveConfigHash)
+}
+
+// Validate enforces normal-mode daemon readiness matching Rust HealthResponse::validate.
+func (h HealthResponse) Validate() bool {
+	return h.ValidateAnyMode() && h.Mode == HealthModeNormal
 }
 
 type ConfigWriteCommand struct {

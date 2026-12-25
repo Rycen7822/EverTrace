@@ -85,6 +85,32 @@ func printLocalMetadata(stdout io.Writer, label, path string, expectDir bool) {
 	)
 }
 
+func printDaemonHealth(stdout io.Writer, health ipc.HealthResponse) {
+	fmt.Fprintf(
+		stdout,
+		"protocol_version=%d mode=%s config_version=%d config_hash=%s algorithm_revision=%d\n",
+		health.ProtocolVersion,
+		formatHealthMode(health.Mode),
+		health.ConfigVersion,
+		health.EffectiveConfigHash,
+		health.AlgorithmRevision,
+	)
+}
+
+func printMaintenanceDoctor(stdout io.Writer, health ipc.HealthResponse) {
+	if health.HostCanary != nil {
+		printCanary(stdout, *health.HostCanary, false)
+	} else {
+		fmt.Fprintln(stdout, "host_canary=not_run: no current observation in this daemon")
+	}
+	fmt.Fprintln(stdout, "refresh: evertrace --doctor --refresh-host [--host codex|pi|agy] [/absolute/host]")
+	printDaemonHealth(stdout, health)
+	fmt.Fprintln(
+		stdout,
+		"current_diagnostics=deferred; live diagnostics unavailable during maintenance mode; local checks retained",
+	)
+}
+
 // runDoctor performs strictly side-effect-free, zero-secret-leak diagnostics.
 // It never repairs file permissions, never echoes raw invalid config text, and
 // never executes any host binary unless --refresh-host is explicitly specified.
@@ -146,19 +172,34 @@ func runDoctor(ctx context.Context, cfgPath string, refresh *RefreshHostSpec, d 
 	if refresh != nil {
 		res, isAgy, err := runDoctorHostRefresh(ctx, socketPath, selectedConfig, dataDir, refresh, d)
 		if err != nil {
+			if code, ok := ipc.ErrorCodeOf(err); ok && code == model.ErrorMaintenanceMode {
+				return fmt.Errorf("daemon is in maintenance mode; retry host refresh once maintenance completes: %w", err)
+			}
 			return err
 		}
 		printCanary(d.stdout, res, isAgy)
 	}
 
-	health, err := daemonHealth(ctx, socketPath, d.buildVersion)
+	health, err := daemonHealthAnyMode(ctx, socketPath, d.buildVersion)
 	if err != nil {
 		fmt.Fprintln(d.stdout, "daemon=unavailable; protocol=unavailable; current_diagnostics=unavailable; local checks retained")
 		return errors.New("daemon unavailable")
 	}
+	if health.Mode == ipc.HealthModeMaintenance {
+		printMaintenanceDoctor(d.stdout, health)
+		return nil
+	}
 
 	diag, hosts, err := daemonSystemDiagnostics(ctx, socketPath, d.buildVersion)
 	if err != nil {
+		if code, ok := ipc.ErrorCodeOf(err); ok && code == model.ErrorMaintenanceMode {
+			if refreshed, rErr := daemonHealthAnyMode(ctx, socketPath, d.buildVersion); rErr == nil {
+				health = refreshed
+			}
+			health.Mode = ipc.HealthModeMaintenance
+			printMaintenanceDoctor(d.stdout, health)
+			return nil
+		}
 		return err
 	}
 
@@ -177,15 +218,7 @@ func runDoctor(ctx context.Context, cfgPath string, refresh *RefreshHostSpec, d 
 		)
 	}
 	fmt.Fprintln(d.stdout, "refresh: evertrace --doctor --refresh-host [--host codex|pi|agy] [/absolute/host]")
-	fmt.Fprintf(
-		d.stdout,
-		"protocol_version=%d mode=%s config_version=%d config_hash=%s algorithm_revision=%d\n",
-		health.ProtocolVersion,
-		formatHealthMode(health.Mode),
-		health.ConfigVersion,
-		health.EffectiveConfigHash,
-		health.AlgorithmRevision,
-	)
+	printDaemonHealth(d.stdout, health)
 	fmt.Fprintf(
 		d.stdout,
 		"diagnostics_config_hash=%s observed_at_us=%d; carriers are not an atomic snapshot\n",
@@ -348,6 +381,15 @@ func daemonHealth(ctx context.Context, socketPath, buildVersion string) (ipc.Hea
 	}
 	defer client.Close()
 	return client.Health(ctx)
+}
+
+func daemonHealthAnyMode(ctx context.Context, socketPath, buildVersion string) (ipc.HealthResponse, error) {
+	client, err := ipc.Connect(ctx, socketPath, buildVersion, ipc.ClientCLI, 2*time.Second)
+	if err != nil {
+		return ipc.HealthResponse{}, err
+	}
+	defer client.Close()
+	return client.HealthAnyMode(ctx)
 }
 
 func daemonSystemDiagnostics(ctx context.Context, socketPath, buildVersion string) (ipc.HumanDiagnostics, []ipc.RegisteredHostInfo, error) {
