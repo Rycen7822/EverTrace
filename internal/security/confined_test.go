@@ -465,3 +465,209 @@ func TestPeerCredAndProcInspection(t *testing.T) {
 		t.Fatalf("expected error on duplicate env key")
 	}
 }
+
+func TestExternalSourceSubdirSiblingMutationAndABADirSwap(t *testing.T) {
+	ctx := context.Background()
+	base, err := os.MkdirTemp("/tmp", "et-ext-subdir-")
+	if err != nil {
+		t.Fatalf("mkdirtemp: %v", err)
+	}
+	defer os.RemoveAll(base)
+	if err := os.Chmod(base, 0o755); err != nil {
+		t.Fatalf("chmod base: %v", err)
+	}
+	privDir := filepath.Join(base, "private")
+	mkdirMode(t, privDir, 0o700)
+	extRootPath := filepath.Join(privDir, "sessions")
+	dateDir := filepath.Join(extRootPath, "2026", "06", "03")
+	mkdirMode(t, dateDir, 0o755)
+	if err := os.Chmod(extRootPath, 0o755); err != nil {
+		t.Fatalf("chmod extRoot: %v", err)
+	}
+
+	relA := "2026/06/03/rolloutA.jsonl"
+	fileA := filepath.Join(dateDir, "rolloutA.jsonl")
+	wantBody := "header\nbody-line\n"
+	if err := os.WriteFile(fileA, []byte(wantBody), 0o600); err != nil {
+		t.Fatalf("write rolloutA: %v", err)
+	}
+
+	extRoot, err := OpenExternalSource(extRootPath)
+	if err != nil {
+		t.Fatalf("OpenExternalSource: %v", err)
+	}
+	defer extRoot.Close()
+
+	idA, err := extRoot.ProbeRegularFile(ctx, relA)
+	if err != nil || idA == nil {
+		t.Fatalf("ProbeRegularFile(fileA): (%+v, %v)", idA, err)
+	}
+	rr, err := extRoot.OpenRangeReader(ctx, relA, *idA)
+	if err != nil {
+		t.Fatalf("OpenRangeReader(fileA): %v", err)
+	}
+	defer rr.Close()
+
+	chunk, eof, err := rr.ReadRange(ctx, 0, len(wantBody))
+	if err != nil || !eof || string(chunk) != wantBody {
+		t.Fatalf("ReadRange(fileA): chunk=%q eof=%v err=%v", chunk, eof, err)
+	}
+
+	// Mutate unrelated siblings in the same subdir and parent dir (plus bump dir mtime)
+	// while rolloutA.jsonl stays open and untouched.
+	siblingB := filepath.Join(dateDir, "rolloutB.jsonl")
+	siblingC := filepath.Join(dateDir, "rolloutC.jsonl")
+	if err := os.WriteFile(siblingB, []byte("sibling\n"), 0o600); err != nil {
+		t.Fatalf("create siblingB: %v", err)
+	}
+	if err := os.Rename(siblingB, siblingC); err != nil {
+		t.Fatalf("rename siblingB->C: %v", err)
+	}
+	if err := os.Remove(siblingC); err != nil {
+		t.Fatalf("remove siblingC: %v", err)
+	}
+	siblingDay := filepath.Join(extRootPath, "2026", "06", "04")
+	mkdirMode(t, siblingDay, 0o755)
+	future := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(dateDir, future, future); err != nil {
+		t.Fatalf("chtimes dateDir: %v", err)
+	}
+	if err := os.Chtimes(filepath.Dir(dateDir), future, future); err != nil {
+		t.Fatalf("chtimes parent month dir: %v", err)
+	}
+
+	// 1. Revalidate, OpenRegularFile, and ReadFile MUST succeed without spurious ErrChanged.
+	if err := rr.Revalidate(ctx); err != nil {
+		t.Fatalf("rr.Revalidate after sibling mutation: got %v, want nil", err)
+	}
+	f, openID, err := extRoot.OpenRegularFile(relA)
+	if err != nil {
+		t.Fatalf("OpenRegularFile after sibling mutation: got %v, want nil", err)
+	}
+	_ = f.Close()
+	if !openID.SameStamp(*idA) {
+		t.Fatalf("OpenRegularFile identity mismatch: got %+v want %+v", openID, *idA)
+	}
+
+	gotBytes, _, err := extRoot.readFileImpl(ctx, relA, ReadLimits{
+		SingleFileRemaining:     1024,
+		UntrackedTotalRemaining: 1024,
+		BundleRemaining:         1024,
+	}, true, func() {
+		sib := filepath.Join(dateDir, "mid-read-sibling.jsonl")
+		_ = os.WriteFile(sib, []byte("s"), 0o600)
+		_ = os.Remove(sib)
+		next := future.Add(5 * time.Second)
+		_ = os.Chtimes(dateDir, next, next)
+	})
+	if err != nil || string(gotBytes) != wantBody {
+		t.Fatalf("readFileImpl during sibling mutation: got (%q, %v), want (%q, nil)", gotBytes, err, wantBody)
+	}
+
+	// 2. Modifying the open target file itself STILL fails closed with ErrChanged.
+	fileT := filepath.Join(dateDir, "target-mut.jsonl")
+	relT := "2026/06/03/target-mut.jsonl"
+	if err := os.WriteFile(fileT, []byte("v1\n"), 0o600); err != nil {
+		t.Fatalf("write target-mut: %v", err)
+	}
+	idT, err := extRoot.ProbeRegularFile(ctx, relT)
+	if err != nil || idT == nil {
+		t.Fatalf("ProbeRegularFile(target-mut): (%+v, %v)", idT, err)
+	}
+	rrT, err := extRoot.OpenRangeReader(ctx, relT, *idT)
+	if err != nil {
+		t.Fatalf("OpenRangeReader(target-mut): %v", err)
+	}
+	defer rrT.Close()
+	if err := os.WriteFile(fileT, []byte("v2-changed\n"), 0o600); err != nil {
+		t.Fatalf("overwrite target-mut: %v", err)
+	}
+	if err := rrT.Revalidate(ctx); !errors.Is(err, ErrChanged) {
+		t.Fatalf("rr.Revalidate after target file mutation: got %v, want ErrChanged", err)
+	}
+
+	// 3. ABA directory inode swap MUST STILL fail closed with ErrChanged on rr.Revalidate & readFileImpl.
+	movedDir := filepath.Join(extRootPath, "2026", "06", "03-old")
+	if err := os.Rename(dateDir, movedDir); err != nil {
+		t.Fatalf("rename dateDir away: %v", err)
+	}
+	mkdirMode(t, dateDir, 0o755)
+	if err := os.WriteFile(filepath.Join(dateDir, "rolloutA.jsonl"), []byte(wantBody), 0o600); err != nil {
+		t.Fatalf("recreate rolloutA in swapped dir: %v", err)
+	}
+	if err := rr.Revalidate(ctx); !errors.Is(err, ErrChanged) {
+		t.Fatalf("rr.Revalidate after ABA subdir swap: got %v, want ErrChanged", err)
+	}
+
+	// Also verify readFileImpl catches ABA subdir swap mid-read.
+	_, _, err = extRoot.readFileImpl(ctx, relA, ReadLimits{
+		SingleFileRemaining:     1024,
+		UntrackedTotalRemaining: 1024,
+		BundleRemaining:         1024,
+	}, true, func() {
+		moved2 := filepath.Join(extRootPath, "2026", "06", "03-old2")
+		_ = os.Rename(dateDir, moved2)
+		_ = os.Mkdir(dateDir, 0o755)
+		_ = os.WriteFile(filepath.Join(dateDir, "rolloutA.jsonl"), []byte(wantBody), 0o600)
+	})
+	if !errors.Is(err, ErrChanged) {
+		t.Fatalf("readFileImpl after mid-read ABA subdir swap: got %v, want ErrChanged", err)
+	}
+
+	// 4. Symlink replacement of subdir MUST fail closed with ErrUnsupportedType.
+	idNew, err := extRoot.ProbeRegularFile(ctx, relA)
+	if err != nil || idNew == nil {
+		t.Fatalf("ProbeRegularFile after recreate: (%+v, %v)", idNew, err)
+	}
+	rrSym, err := extRoot.OpenRangeReader(ctx, relA, *idNew)
+	if err != nil {
+		t.Fatalf("OpenRangeReader before symlink swap: %v", err)
+	}
+	defer rrSym.Close()
+	moved3 := filepath.Join(extRootPath, "2026", "06", "03-old3")
+	if err := os.Rename(dateDir, moved3); err != nil {
+		t.Fatalf("rename dateDir before symlink: %v", err)
+	}
+	if err := os.Symlink(moved3, dateDir); err != nil {
+		t.Fatalf("symlink dateDir: %v", err)
+	}
+	if err := rrSym.Revalidate(ctx); !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("rr.Revalidate after symlink subdir swap: got %v, want ErrUnsupportedType", err)
+	}
+
+	// 5. Non-external ConfineOwnedPrivate STILL enforces strict SameStamp on intermediate subdirs.
+	ownedRootPath := filepath.Join(privDir, "owned")
+	ownedSub := filepath.Join(ownedRootPath, "sub")
+	mkdirMode(t, ownedSub, 0o700)
+	if err := os.Chmod(ownedRootPath, 0o700); err != nil {
+		t.Fatalf("chmod ownedRoot: %v", err)
+	}
+	ownedFile := filepath.Join(ownedSub, "a.txt")
+	if err := os.WriteFile(ownedFile, []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write owned a.txt: %v", err)
+	}
+	ownedRoot, err := OpenOwnedPrivate(ownedRootPath)
+	if err != nil {
+		t.Fatalf("OpenOwnedPrivate: %v", err)
+	}
+	defer ownedRoot.Close()
+	ownedID, err := ownedRoot.ProbeRegularFile(ctx, "sub/a.txt")
+	if err != nil || ownedID == nil {
+		t.Fatalf("ProbeRegularFile owned: (%+v, %v)", ownedID, err)
+	}
+	rrOwned, err := ownedRoot.OpenRangeReader(ctx, "sub/a.txt", *ownedID)
+	if err != nil {
+		t.Fatalf("OpenRangeReader owned: %v", err)
+	}
+	defer rrOwned.Close()
+	if err := os.WriteFile(filepath.Join(ownedSub, "sib.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write owned sibling: %v", err)
+	}
+	futureOwned := time.Now().Add(10 * time.Second)
+	if err := os.Chtimes(ownedSub, futureOwned, futureOwned); err != nil {
+		t.Fatalf("chtimes ownedSub: %v", err)
+	}
+	if err := rrOwned.Revalidate(ctx); !errors.Is(err, ErrChanged) {
+		t.Fatalf("ConfineOwnedPrivate rr.Revalidate after subdir mtime change: got %v, want ErrChanged", err)
+	}
+}

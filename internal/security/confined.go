@@ -31,7 +31,7 @@ const (
 	// ConfineExternalSource requires a lexically canonical absolute path with no
 	// symlink ancestors, at least one private (0700 owned) ancestor, root/owner
 	// sticky-protected directories above it, and owner-owned descendants below it.
-	// Root directory mtime/ctime changes are ignored on revalidation.
+	// Root and intermediate directory mtime/ctime changes are ignored on revalidation.
 	ConfineExternalSource
 )
 
@@ -582,6 +582,13 @@ func (r *ConfinedRoot) validateExternalEntry(st *unix.Stat_t) error {
 	return nil
 }
 
+func (r *ConfinedRoot) matchesDirectoryIdentity(got, expected FileIdentity) bool {
+	if r.mode == ConfineExternalSource {
+		return got.SameFile(expected)
+	}
+	return got.SameStamp(expected)
+}
+
 // ProbeRegularFile inspects a strict relative path under ctx deadline.
 // It returns (nil, nil) ONLY when a missing path component (ENOENT) is confirmed
 // beneath a revalidated parent chain and root. Symlinks, non-regular files,
@@ -863,7 +870,11 @@ func (r *ConfinedRoot) readFileImpl(
 		if err := r.validateExternalEntry(&openSt); err != nil {
 			return nil, FileIdentity{}, err
 		}
-		if !FileIdentityFromStat(&entSt).SameStamp(parentIDs[i]) || !FileIdentityFromStat(&openSt).SameStamp(parentIDs[i]) {
+		if entSt.Mode&unix.S_IFMT != unix.S_IFDIR || openSt.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return nil, FileIdentity{}, ErrUnsupportedType
+		}
+		if !r.matchesDirectoryIdentity(FileIdentityFromStat(&entSt), parentIDs[i]) ||
+			!r.matchesDirectoryIdentity(FileIdentityFromStat(&openSt), parentIDs[i]) {
 			return nil, FileIdentity{}, ErrChanged
 		}
 	}
@@ -1556,7 +1567,10 @@ func (r *ConfinedRoot) validateDirectoryChainLocked(
 		if err := r.validateExternalEntry(&st); err != nil {
 			return err
 		}
-		if !FileIdentityFromStat(&st).SameStamp(identities[i]) {
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			return ErrUnsupportedType
+		}
+		if !r.matchesDirectoryIdentity(FileIdentityFromStat(&st), identities[i]) {
 			return ErrChanged
 		}
 		curFD = nextFD

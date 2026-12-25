@@ -3,9 +3,11 @@ package importer
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"evertrace/internal/adapter"
@@ -271,7 +273,7 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 
 	cand, err := hostAdapter.ReadHeader(root, loc.RootDir, loc.RelPath, *fileID)
 	if err != nil {
-		return ObserveSourceResult{}, ErrUnsupported
+		return ObserveSourceResult{}, mapReadHeaderErr(err)
 	}
 	batch := []adapter.SessionCandidate{cand}
 	hostAdapter.EnrichBatch(ctx, loc.RootDir, batch)
@@ -2365,4 +2367,43 @@ func markRepoTrustRevokedInView(view *repo.RepositoryCurrentView, repoID string,
 		inst.RecordedAtUs = recordedAtUS
 	}
 	view.Repositories[id] = inst
+}
+
+func mapReadHeaderErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if isConfinedReadErr(err) {
+		return mapConfinedErr(err)
+	}
+	return ErrUnsupported
+}
+
+func isConfinedReadErr(err error) bool {
+	if errors.Is(err, security.ErrChanged) ||
+		errors.Is(err, security.ErrDeadline) ||
+		errors.Is(err, security.ErrLimitExceeded) ||
+		errors.Is(err, security.ErrInvalidPath) ||
+		errors.Is(err, security.ErrUnsupportedType) ||
+		errors.Is(err, security.ErrArithmetic) ||
+		errors.Is(err, security.ErrIO) ||
+		errors.Is(err, security.ErrClosed) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, os.ErrPermission) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return true
+	}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return true
+	}
+	var syscallErr *os.SyscallError
+	return errors.As(err, &syscallErr)
 }
