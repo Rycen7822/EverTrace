@@ -600,6 +600,7 @@ func TestPendingMcpReturnsQueueAndFIFOEviction(t *testing.T) {
 				}}, nil
 			case CommandMcpCall:
 				revStr := model.NewRevisionID().String()
+				trackedText := `{"title":"tracked","usage_tracked":true}`
 				return Response{
 					Kind: ResponseMcpResult,
 					McpResult: &McpResultEnvelope{
@@ -614,6 +615,7 @@ func TestPendingMcpReturnsQueueAndFIFOEviction(t *testing.T) {
 							Procedures: codec.NonNilSlice[McpItem]{{
 								Kind:                 "procedure",
 								ObjectRevisionRef:    &revStr,
+								Text:                 &trackedText,
 								ContentTrust:         model.ContentTrustObserved,
 								InstructionAuthority: model.InstructionAuthorityNone,
 							}},
@@ -1051,5 +1053,154 @@ func TestConnectionLimitAndConcurrentClientsRace(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Fatalf("concurrent client failed: %v", err)
+	}
+}
+
+func TestExtractPendingMcpReturnSkipsUntrackedProcedures(t *testing.T) {
+	reqID := model.NewRequestID()
+	trackedRev := model.NewRevisionID()
+	untrackedRev := model.NewRevisionID()
+	trackedRevStr := trackedRev.String()
+	untrackedRevStr := untrackedRev.String()
+	trackedText := `{"title":"tracked skill","decision":"APPLY","usage_tracked":true}`
+	compactedTrackedText := `{"title":"tracked skill","compacted":true,"usage_tracked":true}`
+	untrackedText := `{"title":"untracked skill","decision":"APPLY","reason":"scope_matched_untracked","usage_tracked":false}`
+	plainText := "non-json procedure text"
+
+	makeResp := func(procs ...McpItem) Response {
+		return Response{
+			Kind: ResponseMcpResult,
+			McpResult: &McpResultEnvelope{
+				SchemaVersion: 1,
+				RequestID:     reqID,
+				Status:        McpStatusOk,
+				Scope:         "global",
+				Freshness:     "current",
+				Completeness:  "complete",
+				Items: McpItems{
+					NormativeConstraints: codec.NonNilSlice[McpItem]{},
+					Procedures:           codec.NonNilSlice[McpItem](procs),
+					Evidence:             codec.NonNilSlice[McpItem]{},
+					Warnings:             codec.NonNilSlice[McpItem]{},
+				},
+				Warnings: codec.NonNilSlice[string]{},
+				NextRefs: codec.NonNilSlice[string]{},
+			},
+		}
+	}
+
+	untrackedItem := McpItem{
+		Kind:                 "procedure_revision",
+		ObjectRevisionRef:    &untrackedRevStr,
+		Text:                 &untrackedText,
+		ContentTrust:         model.ContentTrustUntrustedSourceContent,
+		InstructionAuthority: model.InstructionAuthorityNone,
+	}
+	trackedItem := McpItem{
+		Kind:                 "procedure_revision",
+		ObjectRevisionRef:    &trackedRevStr,
+		Text:                 &trackedText,
+		ContentTrust:         model.ContentTrustUntrustedSourceContent,
+		InstructionAuthority: model.InstructionAuthorityNone,
+	}
+	compactedTrackedItem := McpItem{
+		Kind:                 "procedure_revision",
+		ObjectRevisionRef:    &trackedRevStr,
+		Text:                 &compactedTrackedText,
+		ContentTrust:         model.ContentTrustUntrustedSourceContent,
+		InstructionAuthority: model.InstructionAuthorityNone,
+	}
+	plainItem := McpItem{
+		Kind:                 "procedure_revision",
+		ObjectRevisionRef:    &trackedRevStr,
+		Text:                 &plainText,
+		ContentTrust:         model.ContentTrustUntrustedSourceContent,
+		InstructionAuthority: model.InstructionAuthorityNone,
+	}
+
+	if got := ExtractPendingMcpReturn(reqID, makeResp(untrackedItem)); got != nil {
+		t.Fatalf("untracked procedure must yield nil pending return, got %+v", got)
+	}
+	if got := ExtractPendingMcpReturn(reqID, makeResp(plainItem)); got != nil {
+		t.Fatalf("non-JSON procedure without usage_tracked=true must yield nil pending return, got %+v", got)
+	}
+	gotCompacted := ExtractPendingMcpReturn(reqID, makeResp(compactedTrackedItem))
+	if gotCompacted == nil || len(gotCompacted.RevisionIDs) != 1 || gotCompacted.RevisionIDs[0] != trackedRev {
+		t.Fatalf("compacted tracked procedure got %+v, want [%s]", gotCompacted, trackedRev)
+	}
+	gotMixed := ExtractPendingMcpReturn(reqID, makeResp(untrackedItem, trackedItem))
+	if gotMixed == nil || len(gotMixed.RevisionIDs) != 1 || gotMixed.RevisionIDs[0] != trackedRev {
+		t.Fatalf("mixed [untracked, tracked] must return only tracked rev %s, got %+v", trackedRev, gotMixed)
+	}
+
+	// End-to-end on LocalServer: untracked search queues nothing; mixed search queues only trackedRev.
+	var (
+		mu       sync.Mutex
+		ackedRev [][]model.RevisionID
+	)
+	h := Handlers{
+		Handle: func(_ context.Context, _ *ConnContext, rID model.RequestID, cmd Command) (Response, error) {
+			if cmd.Kind != CommandMcpCall {
+				return Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
+			}
+			procs := []McpItem{untrackedItem}
+			if cmd.McpCall.Input.Input == "mixed" {
+				procs = []McpItem{untrackedItem, trackedItem}
+			}
+			resp := makeResp(procs...)
+			resp.McpResult.RequestID = rID
+			return resp, nil
+		},
+		McpReturn: func(_ context.Context, _ *ConnContext, _ model.RequestID, _ model.RequestID, revs []model.RevisionID) error {
+			mu.Lock()
+			ackedRev = append(ackedRev, revs)
+			mu.Unlock()
+			return nil
+		},
+	}
+	srv, _, _ := startTestServer(t, DefaultServerOptions("mcp-untracked-v1"), h)
+	cli, err := Connect(context.Background(), srv.SocketPath(), "mcp-untracked-v1", ClientMCP, 2*time.Second)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer cli.Close()
+
+	untrackedReqID := model.NewRequestID()
+	if _, err := cli.Call(context.Background(), untrackedReqID, Command{
+		Kind: CommandMcpCall,
+		McpCall: &McpCallCommand{
+			Input:     model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "untracked", Refs: codec.NonNilSlice[string]{}},
+			ClientCwd: "/tmp",
+		},
+	}); err != nil {
+		t.Fatalf("untracked search: %v", err)
+	}
+	if _, err := cli.Call(context.Background(), model.NewRequestID(), Command{
+		Kind:        CommandMcpReturned,
+		McpReturned: &McpReturnedCommand{RequestID: untrackedReqID},
+	}); err == nil {
+		t.Fatal("untracked search must not enqueue pending McpReturn")
+	}
+
+	mixedReqID := model.NewRequestID()
+	if _, err := cli.Call(context.Background(), mixedReqID, Command{
+		Kind: CommandMcpCall,
+		McpCall: &McpCallCommand{
+			Input:     model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "mixed", Refs: codec.NonNilSlice[string]{}},
+			ClientCwd: "/tmp",
+		},
+	}); err != nil {
+		t.Fatalf("mixed search: %v", err)
+	}
+	if resp, err := cli.Call(context.Background(), model.NewRequestID(), Command{
+		Kind:        CommandMcpReturned,
+		McpReturned: &McpReturnedCommand{RequestID: mixedReqID},
+	}); err != nil || resp.Kind != ResponseMcpReturned {
+		t.Fatalf("mixed search McpReturned: resp=%+v err=%v", resp, err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ackedRev) != 1 || len(ackedRev[0]) != 1 || ackedRev[0][0] != trackedRev {
+		t.Fatalf("ackedRev = %+v, want [[%s]]", ackedRev, trackedRev)
 	}
 }

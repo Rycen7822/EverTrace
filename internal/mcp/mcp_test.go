@@ -228,19 +228,34 @@ func revForInput(input string) string {
 	return testRev1
 }
 
-func procedureItem(objectRef *string, rev, text string) ipc.McpItem {
+func procedureItemWithTracking(objectRef *string, rev, text string, usageTracked bool) ipc.McpItem {
 	deferApp := "defer"
 	authNone := "none"
+	payload, err := json.Marshal(struct {
+		Title        string `json:"title"`
+		UsageTracked bool   `json:"usage_tracked"`
+	}{
+		Title:        text,
+		UsageTracked: usageTracked,
+	})
+	if err != nil {
+		panic(err)
+	}
+	body := string(payload)
 	return ipc.McpItem{
 		Kind:                 "procedure_revision",
 		ObjectRef:            objectRef,
 		ObjectRevisionRef:    &rev,
 		Applicability:        &deferApp,
 		Authority:            &authNone,
-		Text:                 &text,
+		Text:                 &body,
 		ContentTrust:         model.ContentTrustUntrustedSourceContent,
 		InstructionAuthority: model.InstructionAuthorityNone,
 	}
+}
+
+func procedureItem(objectRef *string, rev, text string) ipc.McpItem {
+	return procedureItemWithTracking(objectRef, rev, text, true)
 }
 
 func mcpOKEnvelope(reqID model.RequestID, scope string, procs, ev []ipc.McpItem) *ipc.McpResultEnvelope {
@@ -1330,5 +1345,93 @@ func TestStdioMCPRejectsExplicitNullToolArguments(t *testing.T) {
 	defer mu.Unlock()
 	if daemonCalls != 1 || lastWS != "@active" || len(lastRefs) != 0 {
 		t.Fatalf("daemonCalls=%d lastWS=%q lastRefs=%v, want 1 / @active / []", daemonCalls, lastWS, lastRefs)
+	}
+}
+
+func TestStdioUntrackedSkillSearchEmitsZeroMcpReturned(t *testing.T) {
+	h := newMCPHarness(t)
+	var (
+		mu          sync.Mutex
+		searchCalls int
+		returnCalls [][]string
+	)
+	h.startUDS(t, "untracked-no-ack", ipc.Handlers{
+		Handle: func(_ context.Context, _ *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+			if cmd.Kind != ipc.CommandMcpCall {
+				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "bad cmd")
+			}
+			mu.Lock()
+			searchCalls++
+			mu.Unlock()
+
+			var procs []ipc.McpItem
+			switch cmd.McpCall.Input.Input {
+			case "untracked-only":
+				procs = []ipc.McpItem{
+					procedureItemWithTracking(nil, testRev1, "scope matched skill", false),
+				}
+			case "mixed":
+				procs = []ipc.McpItem{
+					procedureItemWithTracking(nil, testRev1, "scope matched skill", false),
+					procedureItemWithTracking(nil, testRev2, "tracked procedure", true),
+				}
+			}
+			return ipc.Response{
+				Kind:      ipc.ResponseMcpResult,
+				McpResult: mcpOKEnvelope(reqID, cmd.McpCall.Input.Workspace, procs, nil),
+			}, nil
+		},
+		McpReturn: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, _ model.RequestID, revs []model.RevisionID) error {
+			got := make([]string, len(revs))
+			for i, r := range revs {
+				got[i] = r.String()
+			}
+			mu.Lock()
+			returnCalls = append(returnCalls, got)
+			mu.Unlock()
+			return nil
+		},
+	})
+
+	// 1. Untracked-only search must return the skill card and emit ZERO CommandMcpReturned!
+	payloadUntracked := formatLines(
+		jsonrpcInit("2025-11-25", "test"),
+		jsonrpcInitialized(),
+		jsonrpcToolCall(2, "search", "untracked-only", nil),
+	)
+	msgs := h.runBinaryStdio(t, payloadUntracked)
+	if len(msgs) != 2 {
+		t.Fatalf("untracked msgs len = %d, want 2: %#v", len(msgs), msgs)
+	}
+	res := asMap(t, asMap(t, msgs[1])["result"])
+	sc := asMap(t, res["structuredContent"])
+	procs := asSlice(t, asMap(t, sc["items"])["procedures"])
+	if len(procs) != 1 {
+		t.Fatalf("expected 1 untracked skill card in response, got %#v", procs)
+	}
+	mu.Lock()
+	if searchCalls != 1 || len(returnCalls) != 0 {
+		t.Fatalf("untracked search must emit 0 McpReturned, got searchCalls=%d returnCalls=%+v", searchCalls, returnCalls)
+	}
+	mu.Unlock()
+
+	// 2. Mixed [untracked, tracked] search emits McpReturned ONLY for the tracked revision!
+	payloadMixed := formatLines(
+		jsonrpcInit("2025-11-25", "test"),
+		jsonrpcInitialized(),
+		jsonrpcToolCall(3, "search", "untracked-only", nil),
+		jsonrpcToolCall(4, "search", "mixed", nil),
+	)
+	msgs = h.runBinaryStdio(t, payloadMixed)
+	if len(msgs) != 3 {
+		t.Fatalf("mixed msgs len = %d, want 3: %#v", len(msgs), msgs)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if searchCalls != 3 {
+		t.Fatalf("searchCalls = %d, want 3", searchCalls)
+	}
+	if len(returnCalls) != 1 || len(returnCalls[0]) != 1 || returnCalls[0][0] != testRev2 {
+		t.Fatalf("returnCalls = %+v, want [[%s]]", returnCalls, testRev2)
 	}
 }

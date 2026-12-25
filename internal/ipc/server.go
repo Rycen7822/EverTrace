@@ -4,6 +4,7 @@ package ipc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"path/filepath"
@@ -480,7 +481,7 @@ func (s *LocalServer) handleConnection(
 
 		var queuedReturn *PendingMcpReturn
 		if isMcpSearch {
-			queuedReturn = extractPendingMcpReturn(reqID, resp)
+			queuedReturn = ExtractPendingMcpReturn(reqID, resp)
 		}
 
 		respEnv := ServerEnvelope{
@@ -745,7 +746,26 @@ func findPendingMcpReturn(queue []PendingMcpReturn, reqID model.RequestID) int {
 	return -1
 }
 
-func extractPendingMcpReturn(reqID model.RequestID, resp Response) *PendingMcpReturn {
+// IsTrackedProcedureCard reports whether an MCP search procedure card is
+// explicitly marked `usage_tracked: true` in its JSON payload text, matching
+// mcpsvc.ExtractProcedureDeliveryAck.
+func IsTrackedProcedureCard(card McpItem) bool {
+	if card.Text == nil || *card.Text == "" {
+		return false
+	}
+	var probe struct {
+		UsageTracked bool `json:"usage_tracked"`
+	}
+	if err := json.Unmarshal([]byte(*card.Text), &probe); err != nil {
+		return false
+	}
+	return probe.UsageTracked
+}
+
+// ExtractPendingMcpReturn extracts the server-owned PendingMcpReturn entry for
+// a Search response ONLY when 1..=2 procedure cards are marked
+// `usage_tracked: true` with valid RFC9562 RevisionIDs in ObjectRevisionRef.
+func ExtractPendingMcpReturn(reqID model.RequestID, resp Response) *PendingMcpReturn {
 	if resp.Kind != ResponseMcpResult || resp.McpResult == nil {
 		return nil
 	}
@@ -754,15 +774,23 @@ func extractPendingMcpReturn(reqID model.RequestID, resp Response) *PendingMcpRe
 		return nil
 	}
 	revs := make([]model.RevisionID, 0, len(env.Items.Procedures))
+	seen := make(map[model.RevisionID]struct{}, len(env.Items.Procedures))
 	for _, proc := range env.Items.Procedures {
-		if proc.ObjectRevisionRef == nil {
-			return nil
+		if !IsTrackedProcedureCard(proc) || proc.ObjectRevisionRef == nil {
+			continue
 		}
 		rev, err := model.ParseRevisionID(*proc.ObjectRevisionRef)
 		if err != nil {
-			return nil
+			continue
 		}
+		if _, dup := seen[rev]; dup {
+			continue
+		}
+		seen[rev] = struct{}{}
 		revs = append(revs, rev)
+	}
+	if len(revs) == 0 || len(revs) > 2 {
+		return nil
 	}
 	return &PendingMcpReturn{
 		RequestID:   reqID,

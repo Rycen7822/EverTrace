@@ -822,8 +822,51 @@ func (s *Service) ConfirmReturn(ctx context.Context, originalReqID, ackReqID str
 		parsedRevs = append(parsedRevs, rev)
 	}
 
+	// Fast read-only pre-check: skip acquiring a write TX (and never write a
+	// governance_audit_events row) when originalReqID has no matching tracked
+	// route audit (e.g. untracked skill search or unproven-context DEFER).
+	var hasMatch bool
+	if err := s.store.WithReadTx(ctx, func(r *store.ReadTx) error {
+		routePayload, found, err := loadRouteAudit(r, "proc-route:"+originalReqID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		matches, err := matchRoutedAuditRefs(routePayload, parsedRevs)
+		if err != nil {
+			return err
+		}
+		hasMatch = len(matches) > 0
+		return nil
+	}); err != nil {
+		return err
+	}
+	if !hasMatch {
+		return nil
+	}
+
 	now := s.nowUS(0)
 	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		// Re-verify exact Routed usages committed by originalReqID BEFORE inserting
+		// any governance_audit_events row so untracked/unproven requests never
+		// pollute governance_audit_events.
+		routePayload, found, err := loadRouteAudit(tx.ReadTx, "proc-route:"+originalReqID)
+		if err != nil {
+			return err
+		}
+		if !found {
+			return nil
+		}
+		matches, err := matchRoutedAuditRefs(routePayload, parsedRevs)
+		if err != nil {
+			return err
+		}
+		if len(matches) == 0 {
+			return nil
+		}
+
 		// Check idempotency for ackReqID.
 		ackPayloadBytes, err := json.Marshal(struct {
 			OriginalRequestID string   `json:"original_request_id"`
@@ -843,7 +886,7 @@ func (s *Service) ConfirmReturn(ctx context.Context, originalReqID, ackReqID str
 			Actor:        "mcp_client",
 			Action:       "procedure_return",
 			TargetKind:   "procedure",
-			TargetID:     parsedRevs[0].String(),
+			TargetID:     matches[0].ProcedureRevisionID.String(),
 			OccurredAtUS: now,
 			PayloadJSON:  string(ackPayloadBytes),
 		})
@@ -857,31 +900,7 @@ func (s *Service) ConfirmReturn(ctx context.Context, originalReqID, ackReqID str
 			return nil
 		}
 
-		// Load exact Routed usages committed by originalReqID.
-		routePayload, found, err := loadRouteAudit(tx.ReadTx, "proc-route:"+originalReqID)
-		if err != nil {
-			return err
-		}
-		if !found || len(routePayload.RoutedUsages) == 0 || len(routePayload.RoutedUsages) > 2 {
-			return nil
-		}
-
-		for _, rev := range parsedRevs {
-			var match *routedUsageAuditRef
-			matchCount := 0
-			for i := range routePayload.RoutedUsages {
-				if routePayload.RoutedUsages[i].ProcedureRevisionID == rev {
-					match = &routePayload.RoutedUsages[i]
-					matchCount++
-				}
-			}
-			if matchCount == 0 {
-				continue
-			}
-			if matchCount > 1 {
-				return ErrInvalidInput
-			}
-
+		for _, match := range matches {
 			cur, err := loadCurrentProcedureUsage(tx.ReadTx, match.ProcedureUsageID.String())
 			if err != nil {
 				return err
@@ -915,6 +934,31 @@ func (s *Service) ConfirmReturn(ctx context.Context, originalReqID, ackReqID str
 		}
 		return nil
 	})
+}
+
+func matchRoutedAuditRefs(routePayload routeCommandAuditPayload, parsedRevs []model.RevisionID) ([]routedUsageAuditRef, error) {
+	if len(routePayload.RoutedUsages) == 0 || len(routePayload.RoutedUsages) > 2 {
+		return nil, nil
+	}
+	matches := make([]routedUsageAuditRef, 0, len(parsedRevs))
+	for _, rev := range parsedRevs {
+		var match *routedUsageAuditRef
+		matchCount := 0
+		for i := range routePayload.RoutedUsages {
+			if routePayload.RoutedUsages[i].ProcedureRevisionID == rev {
+				match = &routePayload.RoutedUsages[i]
+				matchCount++
+			}
+		}
+		if matchCount == 0 {
+			continue
+		}
+		if matchCount > 1 {
+			return nil, ErrInvalidInput
+		}
+		matches = append(matches, *match)
+	}
+	return matches, nil
 }
 
 // AdvanceUsageRequest advances an already-Returned ProcedureUsageRevision using

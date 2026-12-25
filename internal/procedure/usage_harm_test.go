@@ -1195,3 +1195,150 @@ func TestProcedureServiceConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestConfirmReturnUntrackedAndUnprovenNoAuditPollution(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	countAuditEvents := func(action string) int {
+		t.Helper()
+		var n int
+		if err := f.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			q := `SELECT COUNT(*) FROM governance_audit_events`
+			if action != "" {
+				q += ` WHERE action = ?`
+			}
+			stmt, _, err := rx.Conn().Prepare(q)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			if action != "" {
+				stmt.BindText(1, action)
+			}
+			if stmt.Step() {
+				n = int(stmt.ColumnInt64(0))
+			}
+			return stmt.Err()
+		}); err != nil {
+			t.Fatalf("count governance_audit_events(%q): %v", action, err)
+		}
+		return n
+	}
+
+	// 1. Untracked skill search (no proc-route audit row): direct ConfirmReturn
+	// must return nil and write ZERO governance_audit_events rows.
+	untrackedRev := makeRev(model.RepositoryScope(f.repoID), "untracked skill", f.nowUS)
+	f.seedProcedure(untrackedRev, model.ProcedureActiveStable)
+
+	beforeTotal := countAuditEvents("")
+	if err := f.svc.ConfirmReturn(
+		ctx,
+		model.NewRequestID().String(),
+		model.NewRequestID().String(),
+		[]string{untrackedRev.RevisionID.String()},
+	); err != nil {
+		t.Fatalf("ConfirmReturn on untracked skill: %v", err)
+	}
+	if got := countAuditEvents("procedure_return"); got != 0 {
+		t.Fatalf("untracked ConfirmReturn inserted %d procedure_return audit rows, want 0", got)
+	}
+	if got := countAuditEvents(""); got != beforeTotal {
+		t.Fatalf("untracked ConfirmReturn changed total governance_audit_events from %d to %d", beforeTotal, got)
+	}
+
+	// 2. Unproven-context DEFER (no RouteProof.Phase -> RouteTracked writes 0
+	// usages and 0 proc-route audit rows): ConfirmReturn must insert 0 audit rows.
+	taskID, wsID, ep, _ := f.seedTaskWorkstreamEpisode(nil, nil, []string{"root:unproven"})
+	unprovenReqID := model.NewRequestID()
+	unprovenRes, err := f.svc.RouteTracked(ctx, procedure.TrackedRouteRequest{
+		RequestID:          unprovenReqID,
+		Context:            procedure.RouteContext{Intent: procedure.IntentStageAssistance, TaskID: &taskID, RepositoryID: &f.repoID, WorktreeID: &f.wtID},
+		WorkstreamID:       wsID,
+		EpisodeRevisionID:  ep.RevisionID,
+		CandidateRevisions: []string{untrackedRev.RevisionID.String()},
+		Constraints:        model.ConstraintState{},
+		ScenarioFresh:      true,
+		RecordUsage:        true,
+		NowUS:              f.nowUS + 10,
+	})
+	if err != nil || len(unprovenRes.Items) != 1 || unprovenRes.Items[0].Decision != procedure.DecisionDefer {
+		t.Fatalf("expected unproven-context DEFER item, err=%v res=%+v", err, unprovenRes)
+	}
+	if got := countAuditEvents("procedure_route"); got != 0 {
+		t.Fatalf("unproven DEFER unexpectedly wrote %d procedure_route rows", got)
+	}
+	if err := f.svc.ConfirmReturn(
+		ctx,
+		unprovenReqID.String(),
+		model.NewRequestID().String(),
+		[]string{untrackedRev.RevisionID.String()},
+	); err != nil {
+		t.Fatalf("ConfirmReturn on unproven DEFER: %v", err)
+	}
+	if got := countAuditEvents("procedure_return"); got != 0 {
+		t.Fatalf("unproven DEFER ConfirmReturn inserted %d procedure_return rows, want 0", got)
+	}
+
+	// 3. Tracked route for trackedRev: ConfirmReturn naming only an unrelated
+	// revision writes 0 procedure_return rows and leaves trackedRev at Routed;
+	// ConfirmReturn naming trackedRev writes 1 row and advances Routed -> Returned.
+	trackedRev := makeRev(model.RepositoryScope(f.repoID), "tracked skill", f.nowUS+20)
+	trackedRev.Draft.StageAlignment = &model.ProcedureStageAlignment{
+		Main: codec.NonNilSlice[model.ProcedureStepAlignment]{
+			alignStep("one", "two"),
+			alignStep("two", "done"),
+		},
+		Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
+	}
+	f.seedProcedure(trackedRev, model.ProcedureActiveProbationary)
+
+	trackedReqID := model.NewRequestID()
+	curState := model.ConstraintState{
+		Bindings: []model.ConstraintBinding{
+			{Field: model.FieldPhaseKind, Value: model.TextValue(string(model.PhaseImplement))},
+			{Field: model.FieldRevisionActive, Value: model.BoolValue(true)},
+			{Field: model.FieldPhase, Value: model.TextValue("one")},
+		},
+	}
+	trackedRes, err := f.svc.RouteTracked(ctx, procedure.TrackedRouteRequest{
+		RequestID:          trackedReqID,
+		Context:            procedure.RouteContext{Intent: procedure.IntentStageAssistance, TaskID: &taskID, RepositoryID: &f.repoID, WorktreeID: &f.wtID},
+		WorkstreamID:       wsID,
+		EpisodeRevisionID:  ep.RevisionID,
+		CandidateRevisions: []string{trackedRev.RevisionID.String()},
+		Constraints:        curState,
+		ScenarioFresh:      true,
+		RecordUsage:        true,
+		NowUS:              f.nowUS + 30,
+	})
+	if err != nil || len(trackedRes.Items) != 1 {
+		t.Fatalf("RouteTracked tracked: err=%v res=%+v", err, trackedRes)
+	}
+	if err := f.svc.ConfirmReturn(
+		ctx,
+		trackedReqID.String(),
+		model.NewRequestID().String(),
+		[]string{untrackedRev.RevisionID.String()},
+	); err != nil {
+		t.Fatalf("ConfirmReturn unmatched rev: %v", err)
+	}
+	if got := countAuditEvents("procedure_return"); got != 0 {
+		t.Fatalf("unmatched rev ConfirmReturn inserted %d procedure_return rows, want 0", got)
+	}
+
+	ackID := model.NewRequestID().String()
+	if err := f.svc.ConfirmReturn(ctx, trackedReqID.String(), ackID, []string{trackedRev.RevisionID.String()}); err != nil {
+		t.Fatalf("ConfirmReturn tracked rev: %v", err)
+	}
+	if got := countAuditEvents("procedure_return"); got != 1 {
+		t.Fatalf("tracked ConfirmReturn procedure_return rows = %d, want 1", got)
+	}
+	// Idempotent replay succeeds with still 1 audit row.
+	if err := f.svc.ConfirmReturn(ctx, trackedReqID.String(), ackID, []string{trackedRev.RevisionID.String()}); err != nil {
+		t.Fatalf("idempotent ConfirmReturn replay: %v", err)
+	}
+	if got := countAuditEvents("procedure_return"); got != 1 {
+		t.Fatalf("after replay procedure_return rows = %d, want 1", got)
+	}
+}

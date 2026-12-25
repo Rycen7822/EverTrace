@@ -886,7 +886,7 @@ func TestMcpStdioDriverSingleBatchAndBrokenPipe(t *testing.T) {
 			searchCalls.Add(1)
 			objRef := "proc:019c0000-0000-7000-8000-0000000000aa"
 			revRef := rev1
-			text := "Test Procedure: always run go test -race"
+			text := `{"title":"Test Procedure: always run go test -race","usage_tracked":true}`
 			return ipc.Response{
 				Kind: ipc.ResponseMcpResult,
 				McpResult: &ipc.McpResultEnvelope{

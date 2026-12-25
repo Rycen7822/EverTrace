@@ -142,13 +142,23 @@ func mcpStdioRunBatchLines(t testing.TB, bin, configPath, cwd, homeDir, payload 
 }
 
 func mcpStdioProcedureItem(objectRef *string, rev, text string) ipc.McpItem {
+	payload, err := json.Marshal(struct {
+		Title        string `json:"title"`
+		UsageTracked bool   `json:"usage_tracked"`
+	}{
+		Title:        text,
+		UsageTracked: true,
+	})
+	if err != nil {
+		panic(err)
+	}
 	return ipc.McpItem{
 		Kind:                 "procedure_revision",
 		ObjectRef:            objectRef,
 		ObjectRevisionRef:    mcpStdioStrPtr(rev),
 		Applicability:        mcpStdioStrPtr("defer"),
 		Authority:            mcpStdioStrPtr("none"),
-		Text:                 mcpStdioStrPtr(text),
+		Text:                 mcpStdioStrPtr(string(payload)),
 		ContentTrust:         model.ContentTrustUntrustedSourceContent,
 		InstructionAuthority: model.InstructionAuthorityNone,
 	}

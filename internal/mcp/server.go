@@ -520,7 +520,7 @@ func (s *Server) handleToolsCall(
 		return
 	}
 
-	if isSearch && len(resp.McpResult.Items.Procedures) > 0 {
+	if isSearch && ipc.ExtractPendingMcpReturn(reqID, resp) != nil {
 		*returned = append(*returned, reqID)
 	}
 
