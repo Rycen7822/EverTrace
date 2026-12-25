@@ -1054,3 +1054,116 @@ func TestExecuteJob_ContextCancelAndStaleAttemptFencing(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteJob_TerminalUpdatedSeqAdvancesPastClaimSeq(t *testing.T) {
+	ctx := context.Background()
+	nowUS := int64(5_000_000)
+	var cfgHash [32]byte
+	cfgHash[0] = 0x89
+
+	for _, failHTTP := range []bool{false, true} {
+		name := "Succeeded"
+		if failHTTP {
+			name = "Failed"
+		}
+		t.Run(name, func(t *testing.T) {
+			st := openTestStore(t)
+			sess := "sess-seg-seq-" + name
+			repoID := model.NewRepositoryID()
+			wtID := model.NewWorktreeID()
+			if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+				if err := tx.UpsertSession(store.Session{
+					SourceKey: "src-" + sess, SessionID: sess, Revision: 1,
+					SourcePath: "/p/" + sess, SourceFormat: "codex", SourceRevision: "r1", SourceFingerprint: "fp-" + sess,
+					MetadataState: "ready", BodyState: "partial", ProspectiveOriginClosed: boolPtr(true),
+					WorkspaceResolutionKind: "resolved", MetadataJSON: `{}`,
+				}); err != nil {
+					return err
+				}
+				insertCodexRecord(
+					t, tx, sess, "inst-"+sess, "r1", 1, 1_000_000, 1_000_000,
+					&repoID, &wtID, model.ObservationRoleMessage, codexEventUserJSON("Build module cleanly"), nil,
+				)
+				insertCodexRecord(
+					t, tx, sess, "inst-"+sess, "r1", 2, 2_000_000, 2_000_000,
+					&repoID, &wtID, model.ObservationRoleMessage, codexEventAgentJSON("Built and verified"), nil,
+				)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+				if failHTTP {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				respBody := `{"segments":[{"end_msg_idx":2,"phase_kind":"implement",` +
+					`"phase_label":"ok","local_goal":"ok"}],"tail_start_msg_idx":2}`
+				writeChatJSONResponse(w, respBody, 50, 20)
+			})
+			jobs, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, nowUS, 4, true, nil)
+			if err != nil || len(jobs) != 1 {
+				t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+			}
+			leaseUntil := nowUS + int64(time.Minute/time.Microsecond)
+			if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+				j := jobs[0]
+				j.State = "leased"
+				j.LeaseUntilUS = &leaseUntil
+				j.UpdatedSeq = tx.Seq()
+				return tx.UpsertJob(j)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var claimed store.Job
+			if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+				got, err := rx.GetJob(jobs[0].JobID)
+				if err != nil {
+					return err
+				}
+				claimed = *got
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if claimed.UpdatedSeq <= 0 {
+				t.Fatalf("expected non-zero claimed UpdatedSeq, got %d", claimed.UpdatedSeq)
+			}
+
+			out, err := segment.ExecuteJob(ctx, st, client, nil, nil, cfg, claimed, cfgHash, nowUS, nil)
+			if err != nil {
+				t.Fatalf("ExecuteJob: %v", err)
+			}
+			if out.Job.UpdatedSeq <= claimed.UpdatedSeq {
+				t.Fatalf("returned terminal job retained stale updated_seq=%d <= claimed_seq=%d",
+					out.Job.UpdatedSeq, claimed.UpdatedSeq)
+			}
+
+			if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+				got, err := rx.GetJob(claimed.JobID)
+				if err != nil {
+					return err
+				}
+				if got.UpdatedSeq != out.Job.UpdatedSeq || got.UpdatedSeq <= claimed.UpdatedSeq {
+					t.Fatalf("DB terminal job updated_seq=%d (out=%d) must advance past claimed_seq=%d",
+						got.UpdatedSeq, out.Job.UpdatedSeq, claimed.UpdatedSeq)
+				}
+				if !failHTTP {
+					stmt, _, err := rx.Conn().Prepare(`SELECT COALESCE(MAX(updated_seq), 0) FROM work_episodes`)
+					if err != nil {
+						return err
+					}
+					defer stmt.Close()
+					if stmt.Step() && got.UpdatedSeq < stmt.ColumnInt64(0) {
+						t.Fatalf("succeeded job updated_seq=%d < max episode updated_seq=%d",
+							got.UpdatedSeq, stmt.ColumnInt64(0))
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

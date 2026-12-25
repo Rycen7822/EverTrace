@@ -937,6 +937,7 @@ func ExecuteJob(
 		}
 
 		terminalJob = makeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
+		terminalJob.UpdatedSeq = tx.Seq()
 		return tx.UpsertJob(terminalJob)
 	})
 	if err != nil {
@@ -1373,6 +1374,7 @@ func finishFailedJob(
 			leaseLost = true
 			return nil
 		}
+		terminal.UpdatedSeq = tx.Seq()
 		return tx.UpsertJob(terminal)
 	}); err != nil {
 		return ExecuteOutcome{}, err
@@ -1397,6 +1399,7 @@ func makeTerminalJob(job store.Job, state, outcome, reason string, resultRef *st
 	out.State = state
 	out.LeaseUntilUS = nil
 	out.BackoffUntilUS = backoffUntilUS
+	out.UpdatedSeq = 0
 	raw, _ := codec.MarshalCanonical(JobTerminalAudit{
 		Outcome:   outcome,
 		Reason:    reason,

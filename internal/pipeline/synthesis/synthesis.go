@@ -494,6 +494,7 @@ func RetryFailedJobs(
 		retry.BackoffUntilUS = nil
 		retry.LeaseUntilUS = nil
 		retry.TerminalJSON = nil
+		retry.UpdatedSeq = 0
 		retries = append(retries, retry)
 	}
 	if err := stmt.Err(); err != nil {
@@ -651,6 +652,7 @@ func ExecuteJob(
 				leaseLost = true
 				return nil
 			}
+			term.UpdatedSeq = tx.Seq()
 			return tx.UpsertJob(term)
 		}); err != nil {
 			return ExecuteOutcome{}, err
@@ -675,6 +677,7 @@ func ExecuteJob(
 				leaseLost = true
 				return nil
 			}
+			term.UpdatedSeq = tx.Seq()
 			return tx.UpsertJob(term)
 		}); err != nil {
 			return ExecuteOutcome{}, err
@@ -955,6 +958,7 @@ func ExecuteJob(
 
 		digRef := digest.SemanticDigestID.String()
 		terminalJob = makeTerminalJob(job, "succeeded", "succeeded", "completed", &digRef, nil)
+		terminalJob.UpdatedSeq = tx.Seq()
 		if err := tx.UpsertJob(terminalJob); err != nil {
 			return err
 		}
@@ -1083,6 +1087,7 @@ func commitTrivialMicroEpisode(
 		if err := persistEpisodeSuccessorTx(tx, prepared.Episode, successor, digest, nowUS); err != nil {
 			return err
 		}
+		termJob.UpdatedSeq = tx.Seq()
 		return tx.UpsertJob(termJob)
 	}); err != nil {
 		return ExecuteOutcome{}, err
@@ -1152,6 +1157,7 @@ func auditProviderErrorDirect(
 		if err := persistDerivationRunTx(tx, run); err != nil {
 			return err
 		}
+		termJob.UpdatedSeq = tx.Seq()
 		return tx.UpsertJob(termJob)
 	}); err != nil {
 		return ExecuteOutcome{}, err
@@ -1740,6 +1746,7 @@ func makeTerminalJob(job store.Job, state, outcome, reason string, resultRef *st
 	out.State = state
 	out.LeaseUntilUS = nil
 	out.BackoffUntilUS = backoffUntilUS
+	out.UpdatedSeq = 0
 	raw, _ := codec.MarshalCanonical(segment.JobTerminalAudit{
 		Outcome:   outcome,
 		Reason:    reason,

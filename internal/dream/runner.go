@@ -370,6 +370,7 @@ func (s *Service) ExecuteWithOptions(
 		terminalJob.BackoffUntilUS = nil
 		terminalJob.TerminalJSON = &termStr
 		terminalJob.OccurredAtUS = commitAtUS
+		terminalJob.UpdatedSeq = tx.Seq()
 		if err := tx.UpsertJob(terminalJob); err != nil {
 			return err
 		}
@@ -551,6 +552,7 @@ func (s *Service) deferJobForBudget(
 		if backoffPtr != nil {
 			cur.BackoffUntilUS = backoffPtr
 		}
+		cur.UpdatedSeq = tx.Seq()
 		return tx.UpsertJob(*cur)
 	})
 	return backoffPtr, err

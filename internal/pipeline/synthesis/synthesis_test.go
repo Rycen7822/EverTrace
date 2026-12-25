@@ -1747,3 +1747,230 @@ func TestExecuteJob_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 		}
 	})
 }
+
+func TestExecuteJob_TerminalAndRetryUpdatedSeqAdvancesPastClaimSeq(t *testing.T) {
+	ctx := context.Background()
+	nowUS := int64(260_000_000)
+	var cfgHash [32]byte
+	cfgHash[0] = 0x56
+
+	claimAndReload := func(t *testing.T, st *store.Store, job store.Job) store.Job {
+		t.Helper()
+		leaseUntil := nowUS + int64(time.Minute/time.Microsecond)
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			j := job
+			j.State = "leased"
+			j.LeaseUntilUS = &leaseUntil
+			j.UpdatedSeq = tx.Seq()
+			return tx.UpsertJob(j)
+		}); err != nil {
+			t.Fatalf("persist claimed job: %v", err)
+		}
+		var claimed store.Job
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(job.JobID)
+			if err != nil {
+				return err
+			}
+			claimed = *got
+			return nil
+		}); err != nil {
+			t.Fatalf("reload claimed job: %v", err)
+		}
+		if claimed.UpdatedSeq <= 0 {
+			t.Fatalf("expected non-zero claimed UpdatedSeq, got %d", claimed.UpdatedSeq)
+		}
+		return claimed
+	}
+
+	seedRich := func(t *testing.T, st *store.Store, sess string) {
+		t.Helper()
+		repoID := model.NewRepositoryID()
+		wtID := model.NewWorktreeID()
+		taskID := model.NewTaskID()
+		wsID := model.NewWorkstreamID()
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			o1 := seedRecord(t, tx, sess, "inst-seq", 1, nowUS-30_000_000, repoID, wtID, model.ObservationRoleMessage,
+				codexUserJSON("Verify synthesis terminal job updated_seq advances past claim sequence"), "", nil)
+			o2 := seedRecord(t, tx, sess, "inst-seq", 2, nowUS-20_000_000, repoID, wtID, model.ObservationRoleOther,
+				codexToolCallJSON("run_command", `{"command":"go test -race ./internal/pipeline/synthesis/..."}`),
+				`{"source_role":"tool","content_trust":"observed"}`, nil)
+			o3 := seedRecord(t, tx, sess, "inst-seq", 3, nowUS-10_000_000, repoID, wtID, model.ObservationRoleOther,
+				codexToolOutJSON("ok evertrace/internal/pipeline/synthesis"), `{"source_role":"tool","content_trust":"observed"}`, nil)
+			_ = seedClosedEpisode(
+				t, tx, sess, taskID, wsID, repoID, wtID, 10,
+				"Check seq", "Stamp terminal job updated_seq cleanly",
+				[]string{"internal/pipeline/synthesis/synthesis.go"}, []model.SourceObservationID{o1, o2, o3}, nowUS-10_000_000,
+			)
+			return nil
+		}); err != nil {
+			t.Fatalf("seed rich episode: %v", err)
+		}
+	}
+
+	t.Run("SucceededMainCommit", func(t *testing.T) {
+		st := openTestStore(t)
+		seedRich(t, st, "sess-synth-seq-ok")
+		client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			writeChatJSON(w, `{"approach":"1. Verified.","key_insight":"Stamped seq.","outcome_score":90,`+
+				`"has_exploration":false,"has_user_correction":false,"decision_delta":[],"failed_routes":[],`+
+				`"outcome_delta":[{"label":"Result","value":"ok","evidence_indices":[2]}],"open_loops":[],`+
+				`"resolved_items":[],"progress_delta":[{"label":"Work","value":"done","evidence_indices":[0]}],`+
+				`"omissions":[],"completeness":"complete","atoms":[]}`, 180, 60)
+		})
+		jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 4)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+		}
+		claimed := claimAndReload(t, st, jobs[0])
+
+		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, claimed, cfgHash, time.Minute, nowUS, nil)
+		if err != nil {
+			t.Fatalf("ExecuteJob: %v", err)
+		}
+		if out.Job.State != "succeeded" || out.Job.UpdatedSeq <= claimed.UpdatedSeq {
+			t.Fatalf("returned job updated_seq=%d must advance past claimed_seq=%d",
+				out.Job.UpdatedSeq, claimed.UpdatedSeq)
+		}
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(claimed.JobID)
+			if err != nil {
+				return err
+			}
+			if got.UpdatedSeq != out.Job.UpdatedSeq {
+				t.Fatalf("DB updated_seq=%d != out.Job.UpdatedSeq=%d", got.UpdatedSeq, out.Job.UpdatedSeq)
+			}
+			stmt, _, err := rx.Conn().Prepare(`
+				SELECT MAX(seq) FROM (
+					SELECT COALESCE(MAX(updated_seq), 0) AS seq FROM semantic_digests
+					UNION ALL
+					SELECT COALESCE(MAX(updated_seq), 0) AS seq FROM derivation_runs
+					UNION ALL
+					SELECT COALESCE(MAX(updated_seq), 0) AS seq FROM work_episodes
+				)
+			`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			if stmt.Step() && got.UpdatedSeq < stmt.ColumnInt64(0) {
+				t.Fatalf("succeeded job updated_seq=%d < max written seq=%d", got.UpdatedSeq, stmt.ColumnInt64(0))
+			}
+			return stmt.Err()
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("FailedAndRetryClearsStaleSeq", func(t *testing.T) {
+		st := openTestStore(t)
+		seedRich(t, st, "sess-synth-seq-fail")
+		client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "upstream 503", http.StatusServiceUnavailable)
+		})
+		jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 4)
+		if err != nil || len(jobs) != 1 {
+			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+		}
+		claimed := claimAndReload(t, st, jobs[0])
+
+		failOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, claimed, cfgHash, time.Minute, nowUS, nil)
+		if err != nil {
+			t.Fatalf("ExecuteJob 503: %v", err)
+		}
+		if failOut.Job.State != "failed" || failOut.Job.UpdatedSeq <= claimed.UpdatedSeq {
+			t.Fatalf("failed job updated_seq=%d must advance past claimed_seq=%d",
+				failOut.Job.UpdatedSeq, claimed.UpdatedSeq)
+		}
+
+		var retries []store.Job
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(claimed.JobID)
+			if err != nil {
+				return err
+			}
+			if got.UpdatedSeq != failOut.Job.UpdatedSeq {
+				t.Fatalf("DB failed updated_seq=%d != out=%d", got.UpdatedSeq, failOut.Job.UpdatedSeq)
+			}
+			retries, err = synthesis.RetryFailedJobs(rx, cfg.Llm, cfgHash, time.Minute, *failOut.Job.BackoffUntilUS+1, 4)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if len(retries) != 1 || retries[0].UpdatedSeq != 0 {
+			t.Fatalf("RetryFailedJobs must reset UpdatedSeq=0, got %+v", retries)
+		}
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			return tx.UpsertJob(retries[0])
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(claimed.JobID)
+			if err != nil {
+				return err
+			}
+			if got.UpdatedSeq <= failOut.Job.UpdatedSeq {
+				t.Fatalf("retried job updated_seq=%d must advance past failed_seq=%d",
+					got.UpdatedSeq, failOut.Job.UpdatedSeq)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("MicroEpisodeAndEmptyTrajectoryAdvanceSeq", func(t *testing.T) {
+		st := openTestStore(t)
+		repoID := model.NewRepositoryID()
+		wtID := model.NewWorktreeID()
+		taskID := model.NewTaskID()
+		wsID := model.NewWorkstreamID()
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			o1 := seedRecord(t, tx, "sess-synth-micro", "inst-m", 1, nowUS-5_000_000, repoID, wtID,
+				model.ObservationRoleMessage, codexUserJSON("ok"), "", nil)
+			_ = seedClosedEpisode(
+				t, tx, "sess-synth-micro", taskID, wsID, repoID, wtID, 10,
+				"Micro", "Short note", nil, []model.SourceObservationID{o1}, nowUS-5_000_000,
+			)
+			missingObs := model.SourceObservationID("obs:0000000000000000000000000000000000000000000000000000000000000099")
+			_ = seedClosedEpisode(
+				t, tx, "sess-synth-empty", taskID, wsID, repoID, wtID, 11,
+				"Empty", "Missing obs", nil, []model.SourceObservationID{missingObs}, nowUS-4_000_000,
+			)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		client, cfg := newMockLLMClient(t, func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("unexpected HTTP call for micro/empty episode")
+		})
+		jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 4)
+		if err != nil || len(jobs) != 2 {
+			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+		}
+		for _, job := range jobs {
+			claimed := claimAndReload(t, st, job)
+			out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, claimed, cfgHash, time.Minute, nowUS, nil)
+			if err != nil {
+				t.Fatalf("ExecuteJob(%s): %v", job.JobID, err)
+			}
+			if out.Job.UpdatedSeq <= claimed.UpdatedSeq {
+				t.Fatalf("job %s (%s) retained stale updated_seq=%d <= claimed_seq=%d",
+					job.JobID, out.TerminalReason, out.Job.UpdatedSeq, claimed.UpdatedSeq)
+			}
+			if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+				got, err := rx.GetJob(claimed.JobID)
+				if err != nil {
+					return err
+				}
+				if got.UpdatedSeq != out.Job.UpdatedSeq {
+					t.Fatalf("DB updated_seq=%d != out=%d", got.UpdatedSeq, out.Job.UpdatedSeq)
+				}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+}

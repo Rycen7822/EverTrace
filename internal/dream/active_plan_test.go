@@ -1736,3 +1736,291 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 		}
 	})
 }
+
+// TestExecute_TerminalAndDeferredUpdatedSeqPreventsSelfRetrigger verifies R2-BUG-019:
+//  1. Phase 3 stamps terminalJob.UpdatedSeq = tx.Seq() (>= max written atom/proposal seq)
+//     even when job.UpdatedSeq carries a prior ClaimJob sequence.
+//  2. PlanScheduled does NOT self-retrigger on AutoDream's own Stage 1/Stage 2 outputs
+//     with zero new user activity.
+//  3. wasAlreadyAuditedUnchanged and buildPendingClusters treat Stage 2 emitted proposals
+//     (review_reason == nil) as already audited unchanged.
+//  4. deferJobForBudget also stamps cur.UpdatedSeq = tx.Seq() instead of keeping stale seq.
+func TestExecute_TerminalAndDeferredUpdatedSeqPreventsSelfRetrigger(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("SucceededJobAdvancesSeqPreventingSelfRetriggerAndStage2Reaudit", func(t *testing.T) {
+		h := newDreamHarness(t)
+		h.cfg.Dreaming.DeepEnabled = true
+		h.cfg.Dreaming.DeepMinDelta = 1
+		h.cfg.Dreaming.DeepAutoAcceptDescriptive = true
+		if d, ok := config.DurationFromSeconds(60); ok {
+			h.cfg.Dreaming.DeepInterval = d
+		}
+
+		t0 := h.clk.NowUS() - int64(2*time.Hour/time.Microsecond)
+		repoScope := model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID}
+
+		obs1 := h.seedObservation(
+			h.repoID, "sess-seq-1", "Cache TTL uses 300s sliding window in cache.go",
+			t0, model.SourceRoleTool, model.ContentTrustObserved, "",
+		)
+		d1 := h.seedDigest(
+			h.repoID, "Cache TTL uses 300s sliding window in cache.go", "inspected cache.go",
+			[]string{obs1.ObsID.String()}, t0+100_000, model.DigestStatusLLMEnriched,
+		)
+
+		// Active atom older than obs2/d2 so Stage 2 replace passes time monotonicity (review_reason == nil).
+		activeAtom := h.seedActiveAtom(
+			makeAtomDraft(
+				model.AtomKindClaim, model.EpistemicUnverified, repoScope,
+				"redis_client", "port", "Redis client connects to port 6379 in redis.go.",
+				[]model.SourceObservationID{obs1.ObsID}, []string{obs1.ObsID.String()},
+			),
+			model.AuthorityAgentInferred,
+			t0+200_000,
+		)
+		obs2 := h.seedObservation(
+			h.repoID, "sess-seq-2", "Redis port migrated to 6380 in redis.go and cache TTL 300s confirmed",
+			t0+300_000, model.SourceRoleTool, model.ContentTrustObserved, "",
+		)
+		d2 := h.seedDigest(
+			h.repoID, "Redis client port migrated to 6380 in redis.go and cache TTL confirmed", "verified redis.go",
+			[]string{obs2.ObsID.String()}, t0+400_000, model.DigestStatusLLMEnriched,
+		)
+
+		// Pending Stage 1 proposal backed by >=2 repo digests so Stage 1 auto-accepts an atom!
+		claimDraft := makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified, repoScope,
+			"cache.go", "ttl_policy", "Cache TTL uses a 300s sliding window across cache.go workers.",
+			[]model.SourceObservationID{obs1.ObsID},
+			[]string{d1.SemanticDigestID.String(), d2.SemanticDigestID.String()},
+		)
+		pStage1 := h.seedAtomProposal(
+			claimDraft, model.ProposalCreatedByAgent, model.ProposalStatusPending,
+			[]string{d1.SemanticDigestID.String(), d2.SemanticDigestID.String()},
+			[]string{obs1.ObsID.String()}, t0+500_000,
+		)
+
+		// Plan scheduled job, persist queued, then claim/lease & reload from SQLite so UpdatedSeq > 0.
+		planned, err := h.svc.PlanScheduled(ctx, h.cfg, h.cfgHash, h.clk.NowUS(), 4)
+		if err != nil || len(planned) != 1 {
+			t.Fatalf("PlanScheduled initial: len=%d err=%v", len(planned), err)
+		}
+		if err := h.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			j := planned[0]
+			j.UpdatedSeq = tx.Seq()
+			return tx.UpsertJob(j)
+		}); err != nil {
+			t.Fatalf("persist queued job: %v", err)
+		}
+		leaseUntil := h.clk.NowUS() + int64(5*time.Minute/time.Microsecond)
+		if err := h.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			j := planned[0]
+			j.State = "leased"
+			j.LeaseUntilUS = &leaseUntil
+			j.OccurredAtUS = h.clk.NowUS()
+			j.UpdatedSeq = tx.Seq()
+			return tx.UpsertJob(j)
+		}); err != nil {
+			t.Fatalf("claim/lease job: %v", err)
+		}
+		var claimedJob store.Job
+		if err := h.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(planned[0].JobID)
+			if err != nil {
+				return err
+			}
+			claimedJob = *got
+			return nil
+		}); err != nil {
+			t.Fatalf("reload claimed job: %v", err)
+		}
+		if claimedJob.UpdatedSeq <= 0 {
+			t.Fatalf("expected non-zero claimed UpdatedSeq, got %d", claimedJob.UpdatedSeq)
+		}
+
+		h.client.onCleanup = func(
+			_ context.Context, _ llm.DeepDreamCleanupInput, _ llm.AdmissionFunc,
+		) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
+			return llm.DeepDreamCleanupOutput{
+				Decisions: []llm.DeepDreamCleanupDecision{{
+					ProposalID:            pStage1.ProposalID.String(),
+					Action:                llm.DreamCleanupKeep,
+					AutoAcceptRecommended: true,
+				}},
+			}, llm.Usage{InputTokens: 120, OutputTokens: 40, Calls: 1}, nil
+		}
+		h.client.onActive = func(
+			_ context.Context, _ llm.DeepDreamActiveInput, _ llm.AdmissionFunc,
+		) (llm.DeepDreamActiveOutput, llm.Usage, error) {
+			return llm.DeepDreamActiveOutput{
+				Ops: []llm.DeepDreamActiveOp{{
+					Action:            llm.DreamActiveReplace,
+					TargetID:          activeAtom.AtomID.String(),
+					SupportingDigests: []string{d2.SemanticDigestID.String()},
+					RefinedAtom: refinedAtom(
+						model.AtomKindClaim, "redis_client", "port",
+						"Redis client connects to port 6380 in redis.go.",
+					),
+				}},
+			}, llm.Usage{InputTokens: 140, OutputTokens: 50, Calls: 1}, nil
+		}
+
+		out, err := h.svc.Execute(ctx, claimedJob, h.cfg)
+		if err != nil {
+			t.Fatalf("Execute claimed job: %v", err)
+		}
+		if len(out.AutoAcceptedAtoms) != 1 || out.Applied < 2 {
+			t.Fatalf("expected Stage 1 auto-accept + Stage 2 replace applied, got out=%+v", out)
+		}
+
+		// Verify terminal job updated_seq >= max(written_seq) and > claimedSeq.
+		var (
+			gotJob        *store.Job
+			maxWrittenSeq int64
+			lastRunSeq    int64
+			snap          *repoSnapshot
+		)
+		if err := h.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			gotJob, err = rx.GetJob(claimedJob.JobID)
+			if err != nil {
+				return err
+			}
+			stmt, _, err := rx.Conn().Prepare(`
+				SELECT MAX(seq) FROM (
+					SELECT COALESCE(MAX(updated_seq), 0) AS seq FROM atoms WHERE repository_id = ?
+					UNION ALL
+					SELECT COALESCE(MAX(updated_seq), 0) AS seq FROM proposals WHERE repository_id = ?
+				)
+			`)
+			if err != nil {
+				return err
+			}
+			stmt.BindText(1, h.repoID.String())
+			stmt.BindText(2, h.repoID.String())
+			if stmt.Step() {
+				maxWrittenSeq = stmt.ColumnInt64(0)
+			}
+			stepErr := stmt.Err()
+			stmt.Close()
+			if stepErr != nil {
+				return stepErr
+			}
+			lastRunSeq, _, err = repoLastSucceededRun(rx.Conn(), h.repoID.String())
+			if err != nil {
+				return err
+			}
+			snap, err = loadRepoSnapshot(ctx, rx, h.repoID, nil)
+			return err
+		}); err != nil {
+			t.Fatalf("verify persisted state: %v", err)
+		}
+		if gotJob.State != "succeeded" {
+			t.Fatalf("expected succeeded job state, got %q", gotJob.State)
+		}
+		if gotJob.UpdatedSeq <= claimedJob.UpdatedSeq {
+			t.Fatalf("terminal job retained stale updated_seq=%d <= claimed_seq=%d",
+				gotJob.UpdatedSeq, claimedJob.UpdatedSeq)
+		}
+		if gotJob.UpdatedSeq < maxWrittenSeq {
+			t.Fatalf("terminal job updated_seq=%d < max_written_seq=%d", gotJob.UpdatedSeq, maxWrittenSeq)
+		}
+		if lastRunSeq < maxWrittenSeq {
+			t.Fatalf("repoLastSucceededRun=%d < max_written_seq=%d", lastRunSeq, maxWrittenSeq)
+		}
+
+		// With zero new user activity and cooldown elapsed, PlanScheduled MUST NOT self-retrigger!
+		h.clk.Advance(2 * time.Minute)
+		retriggered, err := h.svc.PlanScheduled(ctx, h.cfg, h.cfgHash, h.clk.NowUS(), 4)
+		if err != nil {
+			t.Fatalf("PlanScheduled after run: %v", err)
+		}
+		if len(retriggered) != 0 {
+			t.Fatalf("PlanScheduled self-retriggered on AutoDream's own outputs: got %d jobs (%+v)",
+				len(retriggered), retriggered)
+		}
+
+		// Stage 2 emitted proposal (review_reason == nil) MUST be treated as audited unchanged!
+		var stage2Prop *model.RevisionProposal
+		for _, p := range snap.Proposals {
+			if p.Status == model.ProposalStatusPending && p.Operation == model.ProposalOpReplace {
+				pCopy := p
+				stage2Prop = &pCopy
+				break
+			}
+		}
+		if stage2Prop == nil {
+			t.Fatal("expected Stage 2 emitted pending replace proposal in snapshot")
+		}
+		if stage2Prop.ReviewReason != nil {
+			t.Fatalf("expected Stage 2 emitted proposal review_reason == nil, got %q", *stage2Prop.ReviewReason)
+		}
+		propSeq := snap.ProposalSeqs[stage2Prop.ProposalRevisionID]
+		if !wasAlreadyAuditedUnchanged(snap, *stage2Prop, propSeq, snap.LastRunSeq) {
+			t.Fatalf("Stage 2 proposal (seq=%d, lastRunSeq=%d) must be treated as already audited unchanged",
+				propSeq, snap.LastRunSeq)
+		}
+		if clusters := buildPendingClusters(snap, 8); len(clusters) != 0 {
+			t.Fatalf("expected 0 Stage 1 pending clusters after Stage 2 emission, got %d", len(clusters))
+		}
+	})
+
+	t.Run("DeferJobForBudgetAdvancesUpdatedSeq", func(t *testing.T) {
+		h := newDreamHarness(t)
+		t0 := h.clk.NowUS() - int64(time.Hour/time.Microsecond)
+		obs := h.seedObservation(
+			h.repoID, "sess-defer", "Defer budget test observation",
+			t0, model.SourceRoleTool, model.ContentTrustObserved, "",
+		)
+		draft := makeAtomDraft(
+			model.AtomKindClaim, model.EpistemicUnverified,
+			model.Scope{Kind: model.ScopeRepository, RepositoryID: h.repoID},
+			"budget_defer", "rule", "Defer budget job must advance updated_seq.",
+			[]model.SourceObservationID{obs.ObsID}, []string{obs.ObsID.String()},
+		)
+		_ = h.seedAtomProposal(
+			draft, model.ProposalCreatedByAgent, model.ProposalStatusPending,
+			[]string{obs.ObsID.String()}, []string{obs.ObsID.String()}, t0+1000,
+		)
+
+		job := h.makeManualLeasedJob(h.repoID)
+		var claimedJob store.Job
+		if err := h.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			got, err := rx.GetJob(job.JobID)
+			if err != nil {
+				return err
+			}
+			claimedJob = *got
+			return nil
+		}); err != nil {
+			t.Fatalf("reload leased job: %v", err)
+		}
+		if claimedJob.UpdatedSeq <= 0 {
+			t.Fatalf("expected non-zero claimed UpdatedSeq, got %d", claimedJob.UpdatedSeq)
+		}
+
+		cfgExhausted := h.cfg
+		cfgExhausted.Llm.DailyCallBudget = 0
+		out, err := h.svc.Execute(ctx, claimedJob, cfgExhausted)
+		if !errors.Is(err, ErrBudgetExhausted) || !out.DeferredBudget {
+			t.Fatalf("expected ErrBudgetExhausted + DeferredBudget, got out=%+v err=%v", out, err)
+		}
+
+		var parked *store.Job
+		if err := h.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			parked, err = rx.GetJob(claimedJob.JobID)
+			return err
+		}); err != nil {
+			t.Fatalf("GetJob after budget deferral: %v", err)
+		}
+		if parked.State != "queued" || parked.LeaseUntilUS != nil {
+			t.Fatalf("expected queued deferred job, got %+v", parked)
+		}
+		if parked.UpdatedSeq <= claimedJob.UpdatedSeq {
+			t.Fatalf("deferJobForBudget retained stale updated_seq=%d <= claimed_seq=%d",
+				parked.UpdatedSeq, claimedJob.UpdatedSeq)
+		}
+	})
+}
