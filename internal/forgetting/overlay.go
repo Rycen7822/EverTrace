@@ -181,11 +181,11 @@ func (o *VitalityOverlay) SyncFromReader(r store.Reader) error {
 	if err != nil {
 		return err
 	}
-	deletions, err := loadAllObjectDeletions(r.Conn())
+	deletions, err := loadObjectDeletions(r)
 	if err != nil {
 		return err
 	}
-	suppHashes, err := loadAllSuppressionHashes(r.Conn())
+	suppHashes, err := loadSuppressionHashes(r)
 	if err != nil {
 		return err
 	}
@@ -247,14 +247,7 @@ func (o *VitalityOverlay) replaceLocked(
 }
 
 func (o *VitalityOverlay) upsertEntry(v store.MemoryVitality) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	key := Key{ObjectKind: v.ObjectKind, ObjectID: v.ObjectID}
-	if _, forgotten := o.forgottenByKey[key]; forgotten {
-		return
-	}
-	o.entries[key] = cloneVitality(v)
-	o.rebuildVitalityIndexesLocked()
+	o.upsertEntries([]store.MemoryVitality{v})
 }
 
 func (o *VitalityOverlay) upsertEntries(vs []store.MemoryVitality) {
