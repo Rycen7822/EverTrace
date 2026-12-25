@@ -1,4 +1,0 @@
-{% macro source_time(value) -%}
-{% set ts = value.get('event_time_us') if value.get('event_time_us') is not none else value.get('recorded_at_us') %}
-<span title="event_time_us={{ value.get('event_time_us') }} recorded_at_us={{ value.get('recorded_at_us') }}">{{ ts|local_time(true) }}</span>
-{%- endmacro %}
