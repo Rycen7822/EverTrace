@@ -1100,3 +1100,334 @@ func TestMCPOrganizeS04SecretRedaction(t *testing.T) {
 	// Verify ZERO raw secret leaks across proposals, atoms, procedures, search_docs, audit, and source_records!
 	assertNoSecretLeaksInStore(t, ctx, env.store, canaries)
 }
+
+func TestMCPOrganizeScopeIsolationAndProcedureBaseValidation(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0xe1)
+
+	// Seed 4 additional repos: another trusted repo, disabled repo, trust-revoked repo, purged repo.
+	repoOther := model.NewRepositoryID()
+	repoDisabled := model.NewRepositoryID()
+	repoRevoked := model.NewRepositoryID()
+	repoPurged := model.NewRepositoryID()
+	otherTask := model.NewTaskID()
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		nowUS := env.clock.Add(100)
+		for i, r := range []struct {
+			id       model.RepositoryID
+			disabled bool
+			revoked  bool
+			path     string
+		}{
+			{repoOther, false, false, "/tmp/evertrace-other"},
+			{repoDisabled, true, false, "/tmp/evertrace-disabled"},
+			{repoRevoked, false, true, "/tmp/evertrace-revoked"},
+			{repoPurged, false, false, "/tmp/evertrace-purged"},
+		} {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       r.id.String(),
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CommonDirDev:       1,
+				CommonDirIno:       int64(100 + i),
+				CurrentPath:        r.path,
+				UserDisabled:       r.disabled,
+				TrustRevoked:       r.revoked,
+				RecordedAtUS:       nowUS,
+				PayloadJSON:        `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		return tx.UpsertTask(store.Task{
+			RevisionID:    model.NewRevisionID().String(),
+			TaskID:        otherTask.String(),
+			IsCurrent:     true,
+			Lifecycle:     "active",
+			CanonicalGoal: "Other task",
+			CreatedAtUS:   nowUS,
+			OccurredAtUS:  nowUS,
+			IngestedAtUS:  nowUS,
+			PayloadJSON:   `{}`,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed active atoms & procedures in each external/blocked repo BEFORE setting purged flag.
+	seedInRepo := func(rid model.RepositoryID, tag string) (model.Atom, revProcedureWithState) {
+		sc := model.RepositoryScope(rid)
+		a := model.Atom{
+			AtomID:             model.NewAtomID(),
+			RevisionID:         model.NewRevisionID(),
+			Kind:               model.AtomKindFact,
+			EpistemicStatus:    model.EpistemicUnverified,
+			LifecycleStatus:    model.AtomLifecycleActive,
+			Authority:          model.AuthorityAgentInferred,
+			Value:              env.atomDraft(model.AtomKindFact, sc, tag, "records", "Fact in "+tag, obs).Value,
+			Scope:              sc,
+			ConditionIRVersion: 1,
+			ApplicabilityExpr:  model.ApplicabilityAlways(),
+			ValidityInterval:   model.ValidityInterval{ValidFromUS: 1_000_000},
+			Provenance:         codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceAgentClaimed},
+			SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{
+				obs,
+			},
+			EvidenceRefs:            codec.NonNilSlice[string]{obs.String()},
+			SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
+			SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
+			ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+			CreatedAtUS:             env.clock.Add(100),
+		}
+		pr := model.ProcedureRevision{
+			ProcedureID:        model.NewProcedureID(),
+			RevisionID:         model.NewRevisionID(),
+			RevisionGeneration: 1,
+			Draft:              env.procDraft(sc, "Proc "+tag, "Summary "+tag, nil, obs.String()),
+			SourceWatermark:    1,
+			CreatedAtUS:        env.clock.Add(100),
+		}
+		if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+			if err := revUpsertAtomModel(tx, a, nil); err != nil {
+				return err
+			}
+			return revUpsertProcedureModel(tx, pr, model.ProcedureActiveProbationary, nil)
+		}); err != nil {
+			t.Fatalf("seedInRepo(%s): %v", tag, err)
+		}
+		return a, revProcedureWithState{Revision: pr, PublicationState: model.ProcedureActiveProbationary, IsCurrent: true}
+	}
+
+	atomOther, procOther := seedInRepo(repoOther, "other")
+	atomDisabled, procDisabled := seedInRepo(repoDisabled, "disabled")
+	atomRevoked, procRevoked := seedInRepo(repoRevoked, "revoked")
+	atomPurged, procPurged := seedInRepo(repoPurged, "purged")
+
+	// Mark repoPurged as purged in scope_purges.
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return opsExecSQL(tx.Conn(), `
+			INSERT INTO scope_purges (
+				repository_id, repository_revision, stage, confirmation_frontier,
+				deletion_generation, next_ordinal, purge_job_id, terminal_audit_ref,
+				recorded_at_us, updated_seq, payload_json
+			) VALUES (?, 1, 'purged', ?, 1, 0, ?, NULL, ?, ?, '{}')
+		`, repoPurged.String(), tx.Seq(), model.NewJobID().String(), env.clock.Add(100), tx.Seq())
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an active local atom & procedure in trusted repoA (env.repoID).
+	localAtom, _ := env.submitAndAcceptAtom(
+		env.atomDraft(model.AtomKindFact, env.repoScope(), "local", "records", "Local fact", obs),
+	)
+	localProc, _ := env.submitAndAcceptProcedure(
+		env.procDraft(env.repoScope(), "Local proc", "Local summary", nil, obs.String()),
+	)
+
+	countProposals := func() int64 {
+		var n int64
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM proposals`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.Step()
+			n = stmt.ColumnInt64(0)
+			return stmt.Err()
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	beforeProps := countProposals()
+
+	runOrg := func(req MCPOrganizeRequest, in MCPOrganizeInput) *MCPActionOutcome {
+		t.Helper()
+		raw, err := codec.MarshalCanonical(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.RequestID = model.NewRequestID()
+		req.Input = string(raw)
+		if len(req.Refs) == 0 {
+			req.Refs = []string{obs.String()}
+		}
+		out, err := env.svc.MCPOrganize(ctx, req)
+		if err != nil {
+			t.Fatalf("MCPOrganize unexpected error: %v", err)
+		}
+		return out
+	}
+	assertDenied := func(label string, out *MCPActionOutcome, wantStatuses ...string) {
+		t.Helper()
+		for _, ws := range wantStatuses {
+			if out.Status == ws {
+				return
+			}
+		}
+		t.Fatalf("%s: expected status in %v, got %+v", label, wantStatuses, out)
+	}
+
+	trustedReq := MCPOrganizeRequest{TaskID: &env.taskID, RepositoryID: &env.repoID}
+
+	// 1. From trusted repoA, creating atoms in other/disabled/revoked/purged repos or otherTask is blocked.
+	for name, sc := range map[string]model.Scope{
+		"other":      model.RepositoryScope(repoOther),
+		"disabled":   model.RepositoryScope(repoDisabled),
+		"revoked":    model.RepositoryScope(repoRevoked),
+		"purged":     model.RepositoryScope(repoPurged),
+		"other_wt":   model.WorktreeScope(repoRevoked, model.NewWorktreeID()),
+		"other_task": model.TaskScope(otherTask),
+	} {
+		d := env.atomDraft(model.AtomKindFact, sc, "escape", "records", "Escape attempt "+name, obs)
+		out := runOrg(trustedReq, MCPOrganizeInput{
+			V:      1,
+			Op:     "create",
+			Target: "new",
+			Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, d)},
+			Reason: "cross-scope create " + name,
+		})
+		assertDenied("create_in_"+name, out, "scope_unresolved", "untrusted")
+	}
+
+	// 2. From trusted repoA, deprecating or replacing existing atoms/procedures in blocked or external repos fails.
+	for name, pair := range map[string]struct {
+		a model.Atom
+		p revProcedureWithState
+	}{
+		"other":    {atomOther, procOther},
+		"disabled": {atomDisabled, procDisabled},
+		"revoked":  {atomRevoked, procRevoked},
+		"purged":   {atomPurged, procPurged},
+	} {
+		aRev := pair.a.RevisionID.String()
+		outDepA := runOrg(trustedReq, MCPOrganizeInput{
+			V:                1,
+			Op:               "deprecate",
+			Target:           pair.a.AtomID.String(),
+			ExpectedRevision: &aRev,
+			Patch:            map[string]any{},
+			Reason:           "deprecate blocked atom " + name,
+		})
+		assertDenied("deprecate_atom_"+name, outDepA, "scope_unresolved", "untrusted")
+
+		replDraft := env.atomDraft(model.AtomKindFact, pair.a.Scope, "esc", "records", "Mutated "+name, obs)
+		outReplA := runOrg(trustedReq, MCPOrganizeInput{
+			V:                1,
+			Op:               "replace",
+			Target:           pair.a.AtomID.String(),
+			ExpectedRevision: &aRev,
+			Patch:            map[string]any{"draft": decodeJSONMapWithNumbers(t, replDraft)},
+			Reason:           "replace blocked atom " + name,
+		})
+		assertDenied("replace_atom_"+name, outReplA, "scope_unresolved", "untrusted")
+
+		pRev := pair.p.Revision.RevisionID.String()
+		outDepP := runOrg(trustedReq, MCPOrganizeInput{
+			V:                1,
+			Op:               "deprecate",
+			Target:           pair.p.Revision.ProcedureID.String(),
+			ExpectedRevision: &pRev,
+			Patch:            map[string]any{},
+			Reason:           "deprecate blocked proc " + name,
+		})
+		assertDenied("deprecate_proc_"+name, outDepP, "scope_unresolved", "untrusted")
+
+		replProc := env.procDraft(pair.p.Revision.Draft.Scope, "Mutated "+name, "Summary", nil, obs.String())
+		outReplP := runOrg(trustedReq, MCPOrganizeInput{
+			V:                1,
+			Op:               "replace",
+			Target:           pair.p.Revision.ProcedureID.String(),
+			ExpectedRevision: &pRev,
+			Patch:            map[string]any{"draft": decodeJSONMapWithNumbers(t, replProc)},
+			Reason:           "replace blocked proc " + name,
+		})
+		assertDenied("replace_proc_"+name, outReplP, "scope_unresolved", "untrusted")
+	}
+
+	// 3. Replacing a local repoA atom with a draft targeting repoRevoked is blocked.
+	localAtomRev := localAtom.RevisionID.String()
+	escapeMoveDraft := env.atomDraft(model.AtomKindFact, model.RepositoryScope(repoRevoked), "local", "records", "Moved", obs)
+	outMove := runOrg(trustedReq, MCPOrganizeInput{
+		V:                1,
+		Op:               "replace",
+		Target:           localAtom.AtomID.String(),
+		ExpectedRevision: &localAtomRev,
+		Patch:            map[string]any{"draft": decodeJSONMapWithNumbers(t, escapeMoveDraft)},
+		Reason:           "attempt scope migration to revoked repo",
+	})
+	assertDenied("move_atom_to_revoked", outMove, "scope_unresolved", "untrusted")
+
+	// 4. Caller anchored directly on a disabled/revoked/purged repo gets status="untrusted".
+	for name, rid := range map[string]model.RepositoryID{
+		"disabled": repoDisabled,
+		"revoked":  repoRevoked,
+		"purged":   repoPurged,
+	} {
+		rCopy := rid
+		d := env.atomDraft(model.AtomKindFact, model.RepositoryScope(rid), "blocked", "records", "Direct "+name, obs)
+		out := runOrg(MCPOrganizeRequest{RepositoryID: &rCopy}, MCPOrganizeInput{
+			V:      1,
+			Op:     "create",
+			Target: "new",
+			Patch:  map[string]any{"draft": decodeJSONMapWithNumbers(t, d)},
+			Reason: "direct call on " + name,
+		})
+		assertDenied("direct_anchor_"+name, out, "untrusted")
+	}
+
+	// 5. Non-create procedure proposals with nonexistent target or stale base_revision_id are rejected!
+	missingProcID := model.NewProcedureID()
+	fakeRev := model.NewRevisionID().String()
+	outMissingProc := runOrg(trustedReq, MCPOrganizeInput{
+		V:                1,
+		Op:               "deprecate",
+		Target:           missingProcID.String(),
+		ExpectedRevision: &fakeRev,
+		Patch:            map[string]any{},
+		Reason:           "deprecate missing procedure",
+	})
+	assertDenied("missing_procedure_deprecate", outMissingProc, "conflict")
+
+	staleProcDraft := env.procDraft(env.repoScope(), "Stale replace", "Stale summary", nil, obs.String())
+	outStaleProc := runOrg(trustedReq, MCPOrganizeInput{
+		V:                1,
+		Op:               "replace",
+		Target:           localProc.Revision.ProcedureID.String(),
+		ExpectedRevision: &fakeRev,
+		Patch:            map[string]any{"draft": decodeJSONMapWithNumbers(t, staleProcDraft)},
+		Reason:           "replace procedure with stale base revision",
+	})
+	assertDenied("stale_procedure_replace", outStaleProc, "conflict")
+
+	// Direct SubmitProposal check on revValidateProposalTargetBase for non-create procedure proposal.
+	procTarget := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: localProc.Revision.ProcedureID}
+	staleRevID := model.NewRevisionID()
+	if _, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind:     model.ProposalTargetProcedure,
+		TargetID:       &procTarget,
+		BaseRevisionID: &staleRevID,
+		Operation:      model.ProposalOpDeprecate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{
+				Operation: model.ProposalOpDeprecate,
+				Reason:    "stale direct submit",
+			},
+		},
+		EvidenceRefs:     []string{obs.String()},
+		SourceCohortRefs: []string{obs.String()},
+		Eligibility:      model.EligibilityManualRequired,
+		CreatedBy:        model.ProposalCreatedByAgent,
+	}); err == nil {
+		t.Fatal("expected SubmitProposal to reject stale procedure base_revision_id")
+	}
+
+	// Confirm ZERO unauthorized or invalid proposals were persisted!
+	if afterProps := countProposals(); afterProps != beforeProps {
+		t.Fatalf("expected 0 new proposals after rejected organize calls, delta=%d", afterProps-beforeProps)
+	}
+}

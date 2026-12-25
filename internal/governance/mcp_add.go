@@ -1253,6 +1253,15 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 
 	var out *MCPActionOutcome
 	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		denyOut, scopeErr := s.revValidateOrganizeAccessTx(ctx, tx, req, targetKind, targetID, payload, scopeLabel)
+		if scopeErr != nil {
+			return scopeErr
+		}
+		if denyOut != nil {
+			out = denyOut
+			return nil
+		}
+
 		refs := req.Refs
 		isCore := targetKind == model.ProposalTargetCoreMembership && payload.CoreMembership != nil
 		if isCore {
@@ -1414,6 +1423,11 @@ func (s *ReviewService) revValidateCoreOrganizeTx(
 			return nil, failFor(), nil
 		}
 	}
+	if scopeOK, err := s.revCanAccessScope(ctx, tx, pl.ScopeIdentity.AsScope()); err != nil {
+		return nil, "", err
+	} else if !scopeOK {
+		return nil, failFor(), nil
+	}
 
 	var first, second *model.Atom
 	switch pl.Action {
@@ -1505,6 +1519,11 @@ func (s *ReviewService) revValidateCoreOrganizeTx(
 		if atom == nil {
 			continue
 		}
+		if atomOK, err := s.revCanAccessScope(ctx, tx, atom.Scope); err != nil {
+			return nil, "", err
+		} else if !atomOK {
+			return nil, failFor(), nil
+		}
 		if len(atom.SourceObservationRefs) == 0 ||
 			atom.UserAuthorizationProvenance == nil ||
 			atom.UserAuthorizationProvenance.Mode != model.UserAuthWebAcceptance ||
@@ -1525,6 +1544,145 @@ func (s *ReviewService) revValidateCoreOrganizeTx(
 		out = append(out, k)
 	}
 	return revNormalizeStrings(out), "", nil
+}
+
+func (s *ReviewService) revValidateOrganizeAccessTx(
+	ctx context.Context,
+	tx *store.Tx,
+	req MCPOrganizeRequest,
+	targetKind model.ProposalTargetKind,
+	targetID *model.ProposalTargetID,
+	payload model.ProposalPayload,
+	scopeLabel string,
+) (*MCPActionOutcome, error) {
+	if req.RepositoryID == nil && req.TaskID == nil {
+		return revMCPErrorOutcome("scope_unresolved", scopeLabel, "scope_unresolved"), nil
+	}
+	if req.RepositoryID != nil {
+		ok, err := s.revCanAccessScope(ctx, tx, model.RepositoryScope(*req.RepositoryID))
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return revMCPErrorOutcome("untrusted", scopeLabel, "repository_read_restricted"), nil
+		}
+		if req.WorktreeID != nil {
+			wtOK, err := s.revCanAccessScope(ctx, tx, model.WorktreeScope(*req.RepositoryID, *req.WorktreeID))
+			if err != nil {
+				return nil, err
+			}
+			if !wtOK {
+				return revMCPErrorOutcome("untrusted", scopeLabel, "repository_read_restricted"), nil
+			}
+		}
+	}
+	if req.TaskID != nil {
+		ok, err := s.revCanAccessScope(ctx, tx, model.TaskScope(*req.TaskID))
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return revMCPErrorOutcome("untrusted", scopeLabel, "repository_read_restricted"), nil
+		}
+	}
+
+	var scopes []model.Scope
+	switch targetKind {
+	case model.ProposalTargetAtom:
+		if payload.Atom != nil {
+			if payload.Atom.Draft != nil {
+				scopes = append(scopes, payload.Atom.Draft.Scope)
+			}
+			for _, d := range payload.Atom.Drafts {
+				scopes = append(scopes, d.Scope)
+			}
+			for _, revID := range payload.Atom.MergedRevisionRefs {
+				a, _, err := revGetAtomByRevision(tx, revID)
+				if err == nil {
+					scopes = append(scopes, a.Scope)
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return nil, err
+				}
+			}
+		}
+		if targetID != nil && targetID.Kind == model.ProposalTargetAtom {
+			baseAtom, _, err := revGetCurrentAtom(tx, targetID.AtomID)
+			if err == nil {
+				scopes = append(scopes, baseAtom.Scope)
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+		}
+	case model.ProposalTargetProcedure:
+		if payload.Procedure != nil {
+			if payload.Procedure.Draft != nil {
+				scopes = append(scopes, payload.Procedure.Draft.Scope)
+			}
+			for _, revID := range payload.Procedure.MergedRevisionRefs {
+				pr, _, _, err := revGetProcedureByRevision(tx, revID)
+				if err == nil {
+					scopes = append(scopes, pr.Draft.Scope)
+				} else if !errors.Is(err, store.ErrNotFound) {
+					return nil, err
+				}
+			}
+		}
+		if targetID != nil && targetID.Kind == model.ProposalTargetProcedure {
+			baseProc, err := revGetCurrentProcedure(tx, targetID.ProcedureID)
+			if err == nil {
+				scopes = append(scopes, baseProc.Revision.Draft.Scope)
+			} else if !errors.Is(err, store.ErrNotFound) {
+				return nil, err
+			}
+		}
+	case model.ProposalTargetCoreMembership:
+		return nil, nil
+	}
+
+	for _, sc := range scopes {
+		if deny, err := s.revCheckOrganizeScopeTx(ctx, tx, req, sc, scopeLabel); err != nil || deny != nil {
+			return deny, err
+		}
+	}
+	return nil, nil
+}
+
+func (s *ReviewService) revCheckOrganizeScopeTx(
+	ctx context.Context,
+	tx *store.Tx,
+	req MCPOrganizeRequest,
+	sc model.Scope,
+	scopeLabel string,
+) (*MCPActionOutcome, error) {
+	switch sc.Kind {
+	case model.ScopeRepository:
+		if req.RepositoryID == nil || *req.RepositoryID != sc.RepositoryID {
+			return revMCPErrorOutcome("scope_unresolved", scopeLabel, "scope_unresolved"), nil
+		}
+	case model.ScopeWorktree:
+		if req.RepositoryID == nil || *req.RepositoryID != sc.RepositoryID {
+			return revMCPErrorOutcome("scope_unresolved", scopeLabel, "scope_unresolved"), nil
+		}
+		if req.WorktreeID != nil && *req.WorktreeID != sc.WorktreeID {
+			return revMCPErrorOutcome("scope_unresolved", scopeLabel, "scope_unresolved"), nil
+		}
+	case model.ScopeTask:
+		if req.TaskID == nil || *req.TaskID != sc.TaskID {
+			return revMCPErrorOutcome("scope_unresolved", scopeLabel, "scope_unresolved"), nil
+		}
+	case model.ScopeGlobal:
+		// Allowed when caller holds a valid accessible anchor and global scope is accessible.
+	default:
+		return revMCPErrorOutcome("scope_unresolved", scopeLabel, "scope_unresolved"), nil
+	}
+	ok, err := s.revCanAccessScope(ctx, tx, sc)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return revMCPErrorOutcome("untrusted", scopeLabel, "repository_read_restricted"), nil
+	}
+	return nil, nil
 }
 
 func revParseOrganizeTarget(target string, op model.ProposalOperation, patch any) (model.ProposalTargetKind, *model.ProposalTargetID, bool) {

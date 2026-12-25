@@ -677,23 +677,40 @@ func ValidateProcedureMergeTx(r store.Reader, prop model.RevisionProposal) ([]re
 }
 
 func revValidateProposalTargetBase(r store.Reader, req SubmitProposalRequest) error {
-	if req.TargetKind != model.ProposalTargetAtom {
-		return nil
-	}
-	if req.Operation == model.ProposalOpCreate {
-		if req.TargetID != nil || req.BaseRevisionID != nil {
-			return model.NewError(model.ErrorInvalidInput, "create atom proposal must not carry target_id or base_revision_id")
+	switch req.TargetKind {
+	case model.ProposalTargetAtom:
+		if req.Operation == model.ProposalOpCreate {
+			if req.TargetID != nil || req.BaseRevisionID != nil {
+				return model.NewError(model.ErrorInvalidInput, "create atom proposal must not carry target_id or base_revision_id")
+			}
+			return nil
+		}
+		if req.TargetID == nil || req.TargetID.Kind != model.ProposalTargetAtom || req.BaseRevisionID == nil {
+			return model.NewError(model.ErrorInvalidInput, "non-create atom proposal requires atom target_id and base_revision_id")
+		}
+		atom, _, err := revGetCurrentAtom(r, req.TargetID.AtomID)
+		if err != nil || atom.RevisionID != *req.BaseRevisionID {
+			return model.NewError(model.ErrorConflict, "proposal base_revision_id does not match current atom revision")
 		}
 		return nil
+	case model.ProposalTargetProcedure:
+		if req.Operation == model.ProposalOpCreate {
+			if req.TargetID != nil || req.BaseRevisionID != nil {
+				return model.NewError(model.ErrorInvalidInput, "create procedure proposal must not carry target_id or base_revision_id")
+			}
+			return nil
+		}
+		if req.TargetID == nil || req.TargetID.Kind != model.ProposalTargetProcedure || req.BaseRevisionID == nil {
+			return model.NewError(model.ErrorInvalidInput, "non-create procedure proposal requires procedure target_id and base_revision_id")
+		}
+		proc, err := revGetCurrentProcedure(r, req.TargetID.ProcedureID)
+		if err != nil || proc.Revision.RevisionID != *req.BaseRevisionID {
+			return model.NewError(model.ErrorConflict, "proposal base_revision_id does not match current procedure revision")
+		}
+		return nil
+	default:
+		return nil
 	}
-	if req.TargetID == nil || req.TargetID.Kind != model.ProposalTargetAtom || req.BaseRevisionID == nil {
-		return model.NewError(model.ErrorInvalidInput, "non-create atom proposal requires atom target_id and base_revision_id")
-	}
-	atom, _, err := revGetCurrentAtom(r, req.TargetID.AtomID)
-	if err != nil || atom.RevisionID != *req.BaseRevisionID {
-		return model.NewError(model.ErrorConflict, "proposal base_revision_id does not match current atom revision")
-	}
-	return nil
 }
 
 func revStatusSuccessor(
