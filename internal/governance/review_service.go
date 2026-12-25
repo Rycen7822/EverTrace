@@ -294,16 +294,48 @@ func (s *ReviewService) revNowUS() int64 {
 	return s.clock().UnixMicro()
 }
 
-func (s *ReviewService) revCanAccessScope(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {
-	if scope.RepositoryID != "" {
-		purged, err := revIsRepoPurged(r, scope.RepositoryID)
+func revResolveWorktreeRepos(r store.Reader, wtID string) ([]model.RepositoryID, error) {
+	if r == nil || wtID == "" {
+		return nil, nil
+	}
+	raw, err := opsQueryStrings(r.Conn(), `
+		SELECT repository_id FROM worktrees
+		WHERE worktree_id = ?
+		ORDER BY is_current DESC, repository_id ASC
+	`, wtID)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]model.RepositoryID, 0, len(raw))
+	for _, rs := range raw {
+		if rs == "" {
+			continue
+		}
+		if _, dup := seen[rs]; dup {
+			continue
+		}
+		seen[rs] = struct{}{}
+		out = append(out, model.RepositoryID(rs))
+	}
+	return out, nil
+}
+
+func (s *ReviewService) revCanAccessRepoOnly(
+	ctx context.Context, r store.Reader, repoID model.RepositoryID, checkScope bool,
+) (bool, error) {
+	if repoID == "" {
+		return true, nil
+	}
+	if r != nil {
+		purged, err := revIsRepoPurged(r, repoID)
 		if err != nil {
 			return false, err
 		}
 		if purged {
 			return false, nil
 		}
-		userDisabled, trustRevoked, repoFound, err := revGetRepoFlags(r, scope.RepositoryID)
+		userDisabled, trustRevoked, repoFound, err := revGetRepoFlags(r, repoID)
 		if err != nil {
 			return false, err
 		}
@@ -313,21 +345,115 @@ func (s *ReviewService) revCanAccessScope(ctx context.Context, r store.Reader, s
 	}
 	if s.access != nil {
 		if txChecker, ok := s.access.(TxReviewAccessChecker); ok && r != nil {
-			if scope.RepositoryID != "" {
-				ok, err := txChecker.CanAccessRepositoryInTx(ctx, r, scope.RepositoryID)
-				if err != nil || !ok {
-					return ok, err
-				}
+			ok, err := txChecker.CanAccessRepositoryInTx(ctx, r, repoID)
+			if err != nil || !ok {
+				return ok, err
 			}
-			return txChecker.CanAccessScopeInTx(ctx, r, scope)
+			if checkScope {
+				return txChecker.CanAccessScopeInTx(ctx, r, model.RepositoryScope(repoID))
+			}
+			return true, nil
 		}
-		if scope.RepositoryID != "" {
-			ok, err := s.access.CanAccessRepository(ctx, scope.RepositoryID)
+		ok, err := s.access.CanAccessRepository(ctx, repoID)
+		if err != nil || !ok {
+			return ok, err
+		}
+		if checkScope {
+			return s.access.CanAccessScope(ctx, model.RepositoryScope(repoID))
+		}
+	}
+	return true, nil
+}
+
+func (s *ReviewService) revCanAccessTaskClosure(ctx context.Context, r store.Reader, taskID string) (bool, error) {
+	if taskID == "" || r == nil {
+		return true, nil
+	}
+	ok, err := store.IsTaskReadable(r, taskID)
+	if err != nil || !ok {
+		return ok, err
+	}
+	repos, err := store.ResolveTaskControllingRepos(r, taskID)
+	if err != nil {
+		return false, err
+	}
+	for _, rid := range repos {
+		if rid == "" {
+			continue
+		}
+		ok, err := s.revCanAccessRepoOnly(ctx, r, model.RepositoryID(rid), true)
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	return true, nil
+}
+
+func (s *ReviewService) revCanAccessScope(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {
+	resolved := scope
+	if resolved.RepositoryID != "" {
+		ok, err := s.revCanAccessRepoOnly(ctx, r, resolved.RepositoryID, false)
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	if resolved.WorktreeID != "" && r != nil {
+		wtRepos, err := revResolveWorktreeRepos(r, resolved.WorktreeID.String())
+		if err != nil {
+			return false, err
+		}
+		for _, rid := range wtRepos {
+			if resolved.RepositoryID == "" {
+				resolved.RepositoryID = rid
+			}
+			if rid == scope.RepositoryID {
+				continue
+			}
+			ok, err := s.revCanAccessRepoOnly(ctx, r, rid, true)
 			if err != nil || !ok {
 				return ok, err
 			}
 		}
-		return s.access.CanAccessScope(ctx, scope)
+	}
+	if resolved.TaskID != "" {
+		ok, err := s.revCanAccessTaskClosure(ctx, r, resolved.TaskID.String())
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	if s.access != nil {
+		if txChecker, ok := s.access.(TxReviewAccessChecker); ok && r != nil {
+			return txChecker.CanAccessScopeInTx(ctx, r, resolved)
+		}
+		return s.access.CanAccessScope(ctx, resolved)
+	}
+	return true, nil
+}
+
+func (s *ReviewService) revCanAccessScopeRefs(
+	ctx context.Context, r store.Reader, repoID, wtID, taskID string,
+) (bool, error) {
+	if repoID != "" {
+		ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(model.RepositoryID(repoID)))
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	if wtID != "" {
+		wtScope := model.Scope{Kind: model.ScopeWorktree, WorktreeID: model.WorktreeID(wtID)}
+		if repoID != "" {
+			wtScope.RepositoryID = model.RepositoryID(repoID)
+		}
+		ok, err := s.revCanAccessScope(ctx, r, wtScope)
+		if err != nil || !ok {
+			return ok, err
+		}
+	}
+	if taskID != "" {
+		ok, err := s.revCanAccessScope(ctx, r, model.TaskScope(model.TaskID(taskID)))
+		if err != nil || !ok {
+			return ok, err
+		}
 	}
 	return true, nil
 }

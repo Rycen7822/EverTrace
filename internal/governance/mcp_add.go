@@ -488,6 +488,26 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 			if err != nil || t.Lifecycle != "active" {
 				return unresolved(), nil
 			}
+			ok, err := s.revCanAccessScope(ctx, tx, model.TaskScope(*resolvedTask))
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return unresolved(), nil
+			}
+		}
+		if req.WorktreeID != nil {
+			wtScope := model.Scope{Kind: model.ScopeWorktree, WorktreeID: *req.WorktreeID}
+			if req.RepositoryID != nil {
+				wtScope.RepositoryID = *req.RepositoryID
+			}
+			ok, err := s.revCanAccessScope(ctx, tx, wtScope)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return unresolved(), nil
+			}
 		}
 
 		// Determine target AtomScope: Repository preferred (a2f9b523), else Task.
@@ -2079,6 +2099,14 @@ func (s *ReviewService) revValidateOrganizeAccessTx(
 			if !wtOK {
 				return revMCPErrorOutcome("untrusted", scopeLabel, "repository_read_restricted"), nil
 			}
+		}
+	} else if req.WorktreeID != nil {
+		wtOK, err := s.revCanAccessScope(ctx, tx, model.Scope{Kind: model.ScopeWorktree, WorktreeID: *req.WorktreeID})
+		if err != nil {
+			return nil, err
+		}
+		if !wtOK {
+			return revMCPErrorOutcome("untrusted", scopeLabel, "repository_read_restricted"), nil
 		}
 	}
 	if req.TaskID != nil {
