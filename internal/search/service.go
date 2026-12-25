@@ -1280,6 +1280,44 @@ func (s *Service) Get(ctx context.Context, req GetRequest) (*GetResult, error) {
 			}
 			return rErr
 		}
+		if obj.repoID == nil && obj.wtID != nil && *obj.wtID != "" {
+			wt, wErr := rx.GetCurrentWorktree(*obj.wtID)
+			if wErr != nil {
+				if errors.Is(wErr, store.ErrNotFound) {
+					if anchor.RepositoryID != nil {
+						restricted = true
+						return nil
+					}
+				} else {
+					return wErr
+				}
+			} else if wt.RepositoryID != "" {
+				r := wt.RepositoryID
+				obj.repoID = &r
+			}
+		}
+		if anchor.RepositoryID != nil {
+			if obj.repoID != nil && *obj.repoID != "" {
+				objRepoID, pErr := model.ParseRepositoryID(*obj.repoID)
+				if pErr != nil || objRepoID != *anchor.RepositoryID {
+					restricted = true
+					return nil
+				}
+			} else if obj.kind == "task" {
+				if tid, pErr := model.ParseTaskID(obj.objectRef); pErr == nil {
+					taskRepos, _, tErr := resolveTaskScopeOwnership(rx, tid)
+					if tErr != nil {
+						return tErr
+					}
+					if len(taskRepos) > 0 {
+						if _, ok := taskRepos[*anchor.RepositoryID]; !ok {
+							restricted = true
+							return nil
+						}
+					}
+				}
+			}
+		}
 		allowed, aErr := auth.AuthorizeObject(ctx, rx, anchor.RepositoryID, obj.kind, obj.objectRef, obj.revisionRef, obj.repoID)
 		if aErr != nil {
 			return aErr

@@ -183,9 +183,14 @@ func (a *DefaultReadAuthorizer) AuthorizeObject(
 		repoIDs = append(repoIDs, *repoCtx)
 	}
 	if docRepoID != nil && *docRepoID != "" {
-		if rid, err := model.ParseRepositoryID(*docRepoID); err == nil {
-			repoIDs = append(repoIDs, rid)
+		rid, err := model.ParseRepositoryID(*docRepoID)
+		if err != nil {
+			return false, nil
 		}
+		if repoCtx != nil && rid != *repoCtx {
+			return false, nil
+		}
+		repoIDs = append(repoIDs, rid)
 	}
 	blocked, err := a.BlockedRepositories(ctx, rx, repoIDs)
 	if err != nil {
@@ -936,6 +941,7 @@ type resolvedObject struct {
 	revisionRef  string
 	sourceRevRef string
 	repoID       *string
+	wtID         *string
 	authority    string
 	contentTrust model.ContentTrust
 	completeness string
@@ -984,6 +990,7 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 			objectRef:    ep.EpisodeID,
 			revisionRef:  ep.RevisionID,
 			repoID:       ep.RepositoryID,
+			wtID:         ep.WorktreeID,
 			contentTrust: model.ContentTrustObserved,
 			completeness: "complete",
 			payloadText:  ep.PayloadJSON,
@@ -1012,6 +1019,7 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 			revisionRef:  sr.SourceObservationID,
 			sourceRevRef: sr.SourceReceiptID,
 			repoID:       sr.RepositoryID,
+			wtID:         sr.WorktreeID,
 			contentTrust: model.ContentTrustObserved,
 			completeness: "complete",
 			payloadText:  text,
@@ -1063,6 +1071,7 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 			revisionRef:  revRef,
 			sourceRevRef: objRef,
 			repoID:       doc.RepositoryID,
+			wtID:         doc.WorktreeID,
 			authority:    derefStr(doc.Authority),
 			contentTrust: trust,
 			completeness: derefStr(doc.CaptureCompleteness),
@@ -1089,6 +1098,7 @@ func atomRowToResolved(a store.Atom) *resolvedObject {
 		objectRef:    a.AtomID,
 		revisionRef:  a.RevisionID,
 		repoID:       a.RepositoryID,
+		wtID:         a.WorktreeID,
 		authority:    a.Authority,
 		contentTrust: trustForAuthority(a.Authority),
 		completeness: "complete",
@@ -1108,6 +1118,7 @@ func procedureRowToResolved(p store.Procedure) *resolvedObject {
 		objectRef:    p.ProcedureID,
 		revisionRef:  p.RevisionID,
 		repoID:       p.RepositoryID,
+		wtID:         p.WorktreeID,
 		authority:    "none",
 		contentTrust: model.ContentTrustUntrustedSourceContent,
 		completeness: "complete",
@@ -1129,6 +1140,7 @@ func digestRowToResolved(d store.SemanticDigest) *resolvedObject {
 		objectRef:    d.SemanticDigestID,
 		revisionRef:  d.SemanticDigestID,
 		repoID:       d.RepositoryID,
+		wtID:         d.WorktreeID,
 		contentTrust: model.ContentTrustObserved,
 		completeness: "complete",
 		payloadText:  d.PayloadJSON,
@@ -1306,7 +1318,10 @@ func getSourceRecordByRef(conn *sqlite3.Conn, ref string) (*store.SourceRecord, 
 func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error) {
 	// Workstream
 	if strings.HasPrefix(ref, "ws:") {
-		stmt, _, err := conn.Prepare(`SELECT workstream_id, revision_id, repository_id, payload_json FROM workstreams WHERE workstream_id = ? AND is_current = 1 LIMIT 1`)
+		stmt, _, err := conn.Prepare(
+			`SELECT workstream_id, revision_id, repository_id, worktree_id, payload_json ` +
+				`FROM workstreams WHERE workstream_id = ? AND is_current = 1 LIMIT 1`,
+		)
 		if err == nil {
 			stmt.BindText(1, ref)
 			if stmt.Step() {
@@ -1316,9 +1331,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					objectRef:    stmt.ColumnText(0),
 					revisionRef:  stmt.ColumnText(1),
 					repoID:       scanOptText(stmt, 2),
+					wtID:         scanOptText(stmt, 3),
 					contentTrust: model.ContentTrustObserved,
 					completeness: "complete",
-					payloadText:  stmt.ColumnText(3),
+					payloadText:  stmt.ColumnText(4),
 				}
 				stmt.Close()
 				return res, nil
@@ -1328,7 +1344,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 	}
 	// Proposal
 	if strings.HasPrefix(ref, "proposal:") {
-		stmt, _, err := conn.Prepare(`SELECT proposal_id, proposal_revision_id, repository_id, payload_json FROM proposals WHERE proposal_id = ? AND is_current = 1 LIMIT 1`)
+		stmt, _, err := conn.Prepare(
+			`SELECT proposal_id, proposal_revision_id, repository_id, worktree_id, payload_json ` +
+				`FROM proposals WHERE proposal_id = ? AND is_current = 1 LIMIT 1`,
+		)
 		if err == nil {
 			stmt.BindText(1, ref)
 			if stmt.Step() {
@@ -1338,9 +1357,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					objectRef:    stmt.ColumnText(0),
 					revisionRef:  stmt.ColumnText(1),
 					repoID:       scanOptText(stmt, 2),
+					wtID:         scanOptText(stmt, 3),
 					contentTrust: model.ContentTrustAgentClaim,
 					completeness: "complete",
-					payloadText:  stmt.ColumnText(3),
+					payloadText:  stmt.ColumnText(4),
 				}
 				stmt.Close()
 				return res, nil
@@ -1350,7 +1370,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 	}
 	// Core membership
 	if strings.HasPrefix(ref, "coremem:") {
-		stmt, _, err := conn.Prepare(`SELECT core_membership_id, membership_revision_id, repository_id, payload_json FROM core_memberships WHERE core_membership_id = ? AND is_current = 1 LIMIT 1`)
+		stmt, _, err := conn.Prepare(
+			`SELECT core_membership_id, membership_revision_id, repository_id, payload_json ` +
+				`FROM core_memberships WHERE core_membership_id = ? AND is_current = 1 LIMIT 1`,
+		)
 		if err == nil {
 			stmt.BindText(1, ref)
 			if stmt.Step() {
@@ -1372,7 +1395,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 	}
 	// Procedure usage
 	if strings.HasPrefix(ref, "puse:") {
-		stmt, _, err := conn.Prepare(`SELECT procedure_usage_id, usage_revision_id, repository_id, payload_json FROM procedure_usages WHERE procedure_usage_id = ? AND is_current = 1 LIMIT 1`)
+		stmt, _, err := conn.Prepare(
+			`SELECT procedure_usage_id, usage_revision_id, repository_id, worktree_id, payload_json ` +
+				`FROM procedure_usages WHERE procedure_usage_id = ? AND is_current = 1 LIMIT 1`,
+		)
 		if err == nil {
 			stmt.BindText(1, ref)
 			if stmt.Step() {
@@ -1382,9 +1408,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					objectRef:    stmt.ColumnText(0),
 					revisionRef:  stmt.ColumnText(1),
 					repoID:       scanOptText(stmt, 2),
+					wtID:         scanOptText(stmt, 3),
 					contentTrust: model.ContentTrustObserved,
 					completeness: "complete",
-					payloadText:  stmt.ColumnText(3),
+					payloadText:  stmt.ColumnText(4),
 				}
 				stmt.Close()
 				return res, nil
@@ -1394,7 +1421,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 	}
 	// Procedure negative evidence
 	if strings.HasPrefix(ref, "pneg:") {
-		stmt, _, err := conn.Prepare(`SELECT negative_evidence_id, repository_id, payload_json FROM procedure_negative_evidence WHERE negative_evidence_id = ? LIMIT 1`)
+		stmt, _, err := conn.Prepare(
+			`SELECT negative_evidence_id, repository_id, worktree_id, payload_json ` +
+				`FROM procedure_negative_evidence WHERE negative_evidence_id = ? LIMIT 1`,
+		)
 		if err == nil {
 			stmt.BindText(1, ref)
 			if stmt.Step() {
@@ -1405,9 +1435,10 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					objectRef:    id,
 					revisionRef:  id,
 					repoID:       scanOptText(stmt, 1),
+					wtID:         scanOptText(stmt, 2),
 					contentTrust: model.ContentTrustObserved,
 					completeness: "complete",
-					payloadText:  stmt.ColumnText(2),
+					payloadText:  stmt.ColumnText(3),
 				}
 				stmt.Close()
 				return res, nil

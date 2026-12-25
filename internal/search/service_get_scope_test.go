@@ -278,3 +278,245 @@ func TestServiceGetEnforcesWorktreeRepoScopeAndFailClosedGates(t *testing.T) {
 		})
 	}
 }
+
+// TestServiceGetEnforcesCrossRepoIsolationWhileAllowingGlobal verifies R2-BUG-041 (#924):
+//   - A caller bound to repo0 or wt0 MUST NOT retrieve repo1 objects across ALL non-history ref kinds
+//     (atom, proc, sdig, ep, obs, src, proposal, coremem, puse, pneg, ws, task, wt-only atom);
+//   - Global objects (RepositoryID == nil) remain readable when repo0/wt0 is trusted;
+//   - DefaultReadAuthorizer.AuthorizeObject rejects cross-repo docRepoID != repoCtx directly.
+func TestServiceGetEnforcesCrossRepoIsolationWhileAllowingGlobal(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+
+	repo0 := model.NewRepositoryID()
+	wt0 := model.NewWorktreeID()
+	repo1 := model.NewRepositoryID()
+	wt1 := model.NewWorktreeID()
+	seedRepo(t, st, repo0, false, false)
+	seedWorktreeRow(t, st, wt0, repo0, "active")
+	seedRepo(t, st, repo1, false, false)
+	seedWorktreeRow(t, st, wt1, repo1, "active")
+
+	r0, w0 := repo0.String(), wt0.String()
+	r1, w1 := repo1.String(), wt1.String()
+
+	atomR0 := model.NewAtomID()
+	atomR1 := model.NewAtomID()
+	atomR1Rev := model.NewRevisionID()
+	atomWt1Only := model.NewAtomID()
+	atomGlobal := model.NewAtomID()
+	procR1 := model.NewProcedureID()
+	procR1Rev := model.NewRevisionID()
+	sdigR1 := "sdig:" + model.NewRevisionID().String()[4:]
+	taskR1 := model.NewTaskID()
+	wsR1 := model.NewWorkstreamID()
+	epR1 := model.NewWorkEpisodeID()
+	obsR1 := seedEditSurfaceRow(t, st, repo1, wt1, 11, "edit_file app.go: REPO1_PRIVATE_OBS")
+	var srcDigest [32]byte
+	srcDigest[0] = 0x71
+	srcDigest[31] = 11
+	srcR1 := model.SourceReceiptIDFromDigest(srcDigest)
+	propR1 := model.NewRevisionProposalID()
+	corememR1 := model.NewCoreMembershipID()
+	puseR1 := model.NewProcedureUsageID()
+	pnegR1 := model.NewProcedureNegativeEvidenceID()
+
+	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertAtom(store.Atom{
+			RevisionID: model.NewRevisionID().String(), AtomID: atomR0.String(), IsCurrent: true,
+			Kind: "fact", ScopeKind: "repository", RepositoryID: &r0, WorktreeID: &w0,
+			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+			Subject: "r0", Predicate: "val", Text: "REPO0_OWNED_ATOM",
+			CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"REPO0_OWNED_ATOM"}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertAtom(store.Atom{
+			RevisionID: atomR1Rev.String(), AtomID: atomR1.String(), IsCurrent: true,
+			Kind: "fact", ScopeKind: "repository", RepositoryID: &r1, WorktreeID: &w1,
+			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+			Subject: "r1", Predicate: "val", Text: "REPO1_PRIVATE_ATOM",
+			CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"REPO1_PRIVATE_ATOM"}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertAtom(store.Atom{
+			RevisionID: model.NewRevisionID().String(), AtomID: atomWt1Only.String(), IsCurrent: true,
+			Kind: "fact", ScopeKind: "worktree", WorktreeID: &w1,
+			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+			Subject: "wt1", Predicate: "val", Text: "REPO1_WT_ONLY_ATOM",
+			CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"REPO1_WT_ONLY_ATOM"}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertAtom(store.Atom{
+			RevisionID: model.NewRevisionID().String(), AtomID: atomGlobal.String(), IsCurrent: true,
+			Kind: "fact", ScopeKind: "global",
+			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+			Subject: "glob", Predicate: "val", Text: "GLOBAL_SHARED_ATOM",
+			CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"GLOBAL_SHARED_ATOM"}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertProcedure(store.Procedure{
+			RevisionID: procR1Rev.String(), ProcedureID: procR1.String(), IsCurrent: true,
+			ScopeKind: "repository", RepositoryID: &r1, WorktreeID: &w1,
+			PublicationState: "active_stable", Title: "REPO1_PROC", Summary: "private",
+			CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"secret":"REPO1_PROC"}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertTask(store.Task{
+			TaskID: taskR1.String(), RevisionID: model.NewRevisionID().String(), IsCurrent: true,
+			Lifecycle: "active", CanonicalGoal: "REPO1_TASK",
+			OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"secret":"REPO1_TASK"}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkstream(store.Workstream{
+			WorkstreamID: wsR1.String(), RevisionID: model.NewRevisionID().String(), IsCurrent: true,
+			TaskID: taskR1.String(), RepositoryID: &r1, WorktreeID: &w1, Status: "active",
+			PayloadJSON: `{"secret":"REPO1_WS"}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID: model.NewRevisionID().String(), EpisodeID: epR1.String(), IsCurrent: true,
+			TaskID: taskR1.String(), WorkstreamID: wsR1.String(), RepositoryID: &r1, WorktreeID: &w1,
+			LifecycleStatus: "open", BoundaryStatus: "stable", SourceWatermark: 1, Actionable: true,
+			OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"secret":"REPO1_EP"}`,
+		}); err != nil {
+			return err
+		}
+		t1Str := taskR1.String()
+		ep1Str := epR1.String()
+		if err := tx.UpsertSemanticDigest(store.SemanticDigest{
+			SemanticDigestID: sdigR1, EpisodeID: &ep1Str, Status: "current", TriggerKind: "episode_closed",
+			FromWatermark: 1, ToWatermark: 2, RepositoryID: &r1, WorktreeID: &w1, TaskID: &t1Str,
+			CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"secret":"REPO1_SDIG"}`,
+		}); err != nil {
+			return err
+		}
+		skRepo := "repository"
+		a1Str := atomR1.String()
+		if err := tx.UpsertProposal(store.Proposal{
+			ProposalRevisionID: model.NewRevisionID().String(), ProposalID: propR1.String(), IsCurrent: true,
+			TargetKind: "atom", TargetID: &a1Str, Operation: "create", Status: "pending", CreatedBy: "agent",
+			ScopeKind: &skRepo, RepositoryID: &r1, WorktreeID: &w1, TaskID: &t1Str,
+			CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"secret":"REPO1_PROP"}`,
+		}); err != nil {
+			return err
+		}
+		scRev := model.NewRevisionID().String()
+		validState := "valid"
+		if err := tx.UpsertSupportContract(store.SupportContract{
+			SupportContractRevisionID: scRev, SuccessorRef: atomR1Rev.String(),
+			ValidationState: &validState, ContractJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertCoreMembership(store.CoreMembership{
+			MembershipRevisionID: model.NewRevisionID().String(), CoreMembershipID: corememR1.String(),
+			IsCurrent: true, ScopeKind: "repository", RepositoryID: &r1, AtomRevisionID: atomR1Rev.String(),
+			SupportContractRef: scRev, Active: true, OccurredAtUS: 100, IngestedAtUS: 100,
+			PayloadJSON: `{"secret":"REPO1_COREMEM"}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertProcedureUsage(store.ProcedureUsage{
+			UsageRevisionID: model.NewRevisionID().String(), ProcedureUsageID: puseR1.String(),
+			ProcedureRevisionID: procR1Rev.String(), IsCurrent: true, TaskID: taskR1.String(),
+			WorkstreamID: wsR1.String(), RepositoryID: &r1, WorktreeID: &w1, OutcomeSupported: "unknown",
+			PayloadJSON: `{"secret":"REPO1_PUSE"}`,
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
+			NegativeEvidenceID: pnegR1.String(), ProcedureRevisionID: procR1Rev.String(),
+			TaskID: taskR1.String(), RepositoryID: &r1, WorktreeID: &w1, Level: "suspected_harm",
+			ReviewStatus: "pending", PayloadJSON: `{"secret":"REPO1_PNEG"}`,
+		})
+	})
+	if err != nil {
+		t.Fatalf("seed cross-repo get fixture: %v", err)
+	}
+
+	svc := &Service{Store: st}
+	repo1Refs := []struct {
+		name string
+		ref  string
+	}{
+		{"atom_id", atomR1.String()},
+		{"atom_rev", atomR1Rev.String()},
+		{"atom_wt_only", atomWt1Only.String()},
+		{"proc", procR1.String()},
+		{"sdig", sdigR1},
+		{"ep", epR1.String()},
+		{"obs", obsR1.String()},
+		{"src", srcR1.String()},
+		{"proposal", propR1.String()},
+		{"coremem", corememR1.String()},
+		{"puse", puseR1.String()},
+		{"pneg", pnegR1.String()},
+		{"ws", wsR1.String()},
+		{"task", taskR1.String()},
+	}
+
+	for _, ws := range []struct {
+		label string
+		val   string
+	}{
+		{"repo0", repo0.String()},
+		{"wt0", wt0.String()},
+	} {
+		for _, tc := range repo1Refs {
+			t.Run(ws.label+"/deny_repo1/"+tc.name, func(t *testing.T) {
+				res, err := svc.Get(ctx, GetRequest{
+					RequestID: model.NewRequestID().String(),
+					Workspace: ws.val,
+					Input:     tc.ref,
+				})
+				if err != nil {
+					t.Fatalf("Get(%s, %s): %v", ws.label, tc.ref, err)
+				}
+				if res.Status != StatusNotFound || len(res.Items) != 0 ||
+					!slices.Contains(res.Warnings, "source_read_restricted") {
+					t.Fatalf("cross-repo Get leaked %s from %s: got %+v", tc.name, ws.label, res)
+				}
+			})
+		}
+
+		// Same-repo and global objects MUST stay readable.
+		for _, allowedRef := range []string{atomR0.String(), atomGlobal.String()} {
+			t.Run(ws.label+"/allow/"+allowedRef[:8], func(t *testing.T) {
+				res, err := svc.Get(ctx, GetRequest{
+					RequestID: model.NewRequestID().String(),
+					Workspace: ws.val,
+					Input:     allowedRef,
+				})
+				if err != nil {
+					t.Fatalf("Get(%s, %s): %v", ws.label, allowedRef, err)
+				}
+				if res.Status != StatusOk || len(res.Items) == 0 {
+					t.Fatalf("expected StatusOk for %s from %s, got %+v", allowedRef, ws.label, res)
+				}
+			})
+		}
+	}
+
+	// Direct DefaultReadAuthorizer.AuthorizeObject check.
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		auth := &DefaultReadAuthorizer{}
+		okCross, err := auth.AuthorizeObject(ctx, rx, &repo0, "atom_revision", atomR1.String(), atomR1Rev.String(), &r1)
+		if err != nil || okCross {
+			t.Fatalf("DefaultReadAuthorizer.AuthorizeObject must deny cross-repo: ok=%v err=%v", okCross, err)
+		}
+		okGlobal, err := auth.AuthorizeObject(ctx, rx, &repo0, "atom_revision", atomGlobal.String(), "", nil)
+		if err != nil || !okGlobal {
+			t.Fatalf("DefaultReadAuthorizer.AuthorizeObject must allow global on trusted repo: ok=%v err=%v", okGlobal, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithReadTx: %v", err)
+	}
+}

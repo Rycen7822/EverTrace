@@ -325,9 +325,14 @@ func (a *liveReadAuthorizer) AuthorizeObject(
 		repoIDs = append(repoIDs, *repoCtx)
 	}
 	if docRepoID != nil && *docRepoID != "" {
-		if rid, err := model.ParseRepositoryID(*docRepoID); err == nil {
-			repoIDs = append(repoIDs, rid)
+		rid, err := model.ParseRepositoryID(*docRepoID)
+		if err != nil {
+			return false, nil
 		}
+		if repoCtx != nil && rid != *repoCtx {
+			return false, nil
+		}
+		repoIDs = append(repoIDs, rid)
 	}
 	blocked, err := a.BlockedRepositories(ctx, rx, repoIDs)
 	if err != nil {
