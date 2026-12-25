@@ -130,6 +130,19 @@ func (s *InventoryService) ScanQuantum(ctx context.Context, req InventoryScanReq
 	if hostAdapter == nil {
 		return InventoryScanResult{}, ErrUnavailable
 	}
+	if req.RepositoryID != "" {
+		var purged bool
+		if err := s.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			purged, err = rx.IsRepositoryPurged(req.RepositoryID)
+			return err
+		}); err != nil {
+			return InventoryScanResult{}, err
+		}
+		if purged {
+			return InventoryScanResult{}, ErrUnavailable
+		}
+	}
 
 	deadline := time.Now().Add(InventoryMaxWallTime)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
@@ -308,6 +321,15 @@ func (s *InventoryService) ScanQuantum(ctx context.Context, req InventoryScanReq
 		repoRev = 1
 	}
 	if err := s.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if req.RepositoryID != "" {
+			purged, err := tx.IsRepositoryPurged(req.RepositoryID)
+			if err != nil {
+				return err
+			}
+			if purged {
+				return ErrUnavailable
+			}
+		}
 		return tx.UpsertCapabilityInventory(store.CapabilityInventory{
 			JobID:              jobID,
 			RepositoryID:       req.RepositoryID,
@@ -403,17 +425,32 @@ func (s *InventoryService) IsSnapshotCurrent(ctx context.Context, snapshotID str
 		ctx = context.Background()
 	}
 
-	var inv *store.CapabilityInventory
+	var (
+		inv    *store.CapabilityInventory
+		purged bool
+	)
 	err := s.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
 		inv, err = loadCapabilityInventoryByJobID(rx.Conn(), snapshotID)
-		return err
+		if err != nil {
+			return err
+		}
+		if inv.RepositoryID != "" {
+			purged, err = rx.IsRepositoryPurged(inv.RepositoryID)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return false, nil
 		}
 		return false, err
+	}
+	if purged {
+		return false, nil
 	}
 
 	var snap CapabilityInventorySnapshot
