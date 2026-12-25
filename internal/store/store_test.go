@@ -171,8 +171,8 @@ func TestStoreWithReadTxSnapshotIsolationAndWALCheckpointRelease(t *testing.T) {
 	// Verify pooled idle reader connections returned to autocommit mode (no leaked tx).
 	s.readerMu.Lock()
 	idleCount := len(s.idleReaders)
-	for i, c := range s.idleReaders {
-		if !c.GetAutocommit() {
+	for i, pc := range s.idleReaders {
+		if !pc.conn.GetAutocommit() {
 			s.readerMu.Unlock()
 			t.Fatalf("idle reader %d still has an open transaction after WithReadTx returned", i)
 		}
@@ -455,4 +455,237 @@ func TestStoreWriterBusyTimeoutRidesOutTransientContention(t *testing.T) {
 	if s2.Poisoned() {
 		t.Fatalf("reopened store unexpectedly poisoned")
 	}
+}
+
+func TestStorePooledReadTxFTS5IntegrityCheckAfterWriterCommits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	runIntegrityCheck := func(rx *ReadTx) error {
+		stmt, _, err := rx.Conn().Prepare(`PRAGMA integrity_check`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		var rows []string
+		for stmt.Step() {
+			rows = append(rows, stmt.ColumnText(0))
+		}
+		if err := stmt.Err(); err != nil {
+			return err
+		}
+		if len(rows) != 1 || rows[0] != "ok" {
+			return fmt.Errorf("PRAGMA integrity_check = %v, want [ok]", rows)
+		}
+		return nil
+	}
+
+	// 1. Sequential reuse with pool cap = 1 (15 iterations): warm pooled RO conn via
+	//    SearchFTS, verify connection reuse when no write intervenes, then commit new/updated
+	//    FTS5 docs on writer and verify pooled WithReadTx PRAGMA integrity_check returns "ok".
+	t.Run("sequential_pool_cap_1", func(t *testing.T) {
+		s := openTestStore(t, WithReaderPoolCapacity(1))
+		for i := range 15 {
+			docID := fmt.Sprintf("doc:fts-seq-%02d", i)
+			if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+				_, err := tx.UpsertSearchDoc(SearchDoc{
+					DocID:                docID,
+					RowVariant:           "object",
+					InstructionAuthority: "none",
+					Text:                 fmt.Sprintf("alpha beta gamma seqtoken%02d", i),
+				})
+				return err
+			}); err != nil {
+				t.Fatalf("iter %d seed FTS doc: %v", i, err)
+			}
+
+			// Warm pooled RO conn via SearchFTS and record handle pointer.
+			var firstConn *sqlite3.Conn
+			if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+				firstConn = rx.Conn()
+				hits, err := rx.SearchFTS(FTSSearchRequest{
+					Query: fmt.Sprintf("seqtoken%02d", i),
+					Limit: 5,
+				})
+				if err != nil {
+					return err
+				}
+				if len(hits) != 1 {
+					return fmt.Errorf("iter %d expected 1 SearchFTS hit, got %d", i, len(hits))
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("iter %d warm SearchFTS: %v", i, err)
+			}
+
+			// With no intervening write, the next WithReadTx must reuse the pooled RO conn
+			// and still pass PRAGMA integrity_check.
+			if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+				if rx.Conn() != firstConn {
+					return fmt.Errorf("iter %d expected pooled RO conn reuse without intervening write", i)
+				}
+				return runIntegrityCheck(rx)
+			}); err != nil {
+				t.Fatalf("iter %d no-write pooled reuse integrity_check: %v", i, err)
+			}
+
+			// Commit a new FTS5 doc (and update an existing doc on odd iterations) on writer.
+			if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+				if _, err := tx.UpsertSearchDoc(SearchDoc{
+					DocID:                fmt.Sprintf("doc:fts-post-%02d", i),
+					RowVariant:           "object",
+					InstructionAuthority: "none",
+					Text:                 fmt.Sprintf("delta epsilon zeta posttoken%02d", i),
+				}); err != nil {
+					return err
+				}
+				if i%2 == 1 {
+					if _, err := tx.UpsertSearchDoc(SearchDoc{
+						DocID:                docID,
+						RowVariant:           "object",
+						InstructionAuthority: "none",
+						Text:                 fmt.Sprintf("updated alpha beta seqtoken%02d", i),
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("iter %d post-warm FTS write: %v", i, err)
+			}
+
+			// Pooled WithReadTx must recycle stale RO conn and return "ok" on PRAGMA integrity_check.
+			if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+				if rx.Conn() == firstConn {
+					return fmt.Errorf("iter %d stale pooled RO conn was not recycled after writer FTS5 commit", i)
+				}
+				return runIntegrityCheck(rx)
+			}); err != nil {
+				t.Fatalf("iter %d post-write pooled integrity_check: %v", i, err)
+			}
+		}
+	})
+
+	// 2. Concurrent writers committing FTS5 docs while readers warm SearchFTS and run
+	//    PRAGMA integrity_check on pooled WithReadTx (catches writeEpoch/data_version races).
+	t.Run("concurrent_writers_and_pooled_integrity", func(t *testing.T) {
+		s := openTestStore(t)
+		done := make(chan struct{})
+		errCh := make(chan error, 8)
+		writersDone := make(chan struct{}, 2)
+
+		for w := range 2 {
+			go func(wid int) {
+				defer func() { writersDone <- struct{}{} }()
+				for i := 0; ; i++ {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+						_, err := tx.UpsertSearchDoc(SearchDoc{
+							DocID:                fmt.Sprintf("doc:conc-fts-%d-%d", wid, i),
+							RowVariant:           "object",
+							InstructionAuthority: "none",
+							Text:                 fmt.Sprintf("concurrent search document worker%d iter%d", wid, i),
+						})
+						return err
+					}); err != nil {
+						select {
+						case errCh <- fmt.Errorf("writer %d iter %d: %w", wid, i, err):
+						default:
+						}
+						return
+					}
+				}
+			}(w)
+		}
+
+		for iter := range 25 {
+			if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+				_, err := rx.SearchFTS(FTSSearchRequest{
+					Query: "concurrent search",
+					Limit: 10,
+				})
+				return err
+			}); err != nil {
+				close(done)
+				<-writersDone
+				<-writersDone
+				t.Fatalf("iter %d SearchFTS: %v", iter, err)
+			}
+			if err := s.WithReadTx(ctx, runIntegrityCheck); err != nil {
+				close(done)
+				<-writersDone
+				<-writersDone
+				t.Fatalf("iter %d pooled PRAGMA integrity_check failed: %v", iter, err)
+			}
+		}
+
+		close(done)
+		<-writersDone
+		<-writersDone
+		select {
+		case err := <-errCh:
+			t.Fatalf("concurrent writer failed: %v", err)
+		default:
+		}
+	})
+
+	// 3. Direct SQLite commit bypassing writeEpoch (e.g. external connection) must ALSO
+	//    be detected via pinned PRAGMA data_version and recycle the stale pooled RO conn.
+	t.Run("data_version_fallback_without_write_epoch", func(t *testing.T) {
+		s := openTestStore(t, WithReaderPoolCapacity(1))
+		if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+			_, err := tx.UpsertSearchDoc(SearchDoc{
+				DocID:                "doc:dv-seed",
+				RowVariant:           "object",
+				InstructionAuthority: "none",
+				Text:                 "dataversion seed token",
+			})
+			return err
+		}); err != nil {
+			t.Fatalf("seed write: %v", err)
+		}
+
+		var warmConn *sqlite3.Conn
+		if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+			warmConn = rx.Conn()
+			hits, err := rx.SearchFTS(FTSSearchRequest{Query: "dataversion", Limit: 5})
+			if err != nil {
+				return err
+			}
+			if len(hits) != 1 {
+				return fmt.Errorf("expected 1 hit, got %d", len(hits))
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("warm SearchFTS: %v", err)
+		}
+
+		// Commit an FTS5 row through a separate SQLite conn without touching s.writeEpoch.
+		ext, err := sqlite3.OpenFlags(s.DBPath(), sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
+		if err != nil {
+			t.Fatalf("open ext conn: %v", err)
+		}
+		if err := applyWriterPragmas(ext); err != nil {
+			_ = ext.Close()
+			t.Fatalf("applyWriterPragmas ext: %v", err)
+		}
+		if err := ext.Exec(`INSERT INTO search_fts(rowid, text_fts) VALUES (9999, 'external fts commit');`); err != nil {
+			_ = ext.Close()
+			t.Fatalf("ext FTS insert: %v", err)
+		}
+		_ = ext.Close()
+
+		if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+			if rx.Conn() == warmConn {
+				return fmt.Errorf("expected PRAGMA data_version mismatch to recycle pooled RO conn")
+			}
+			return runIntegrityCheck(rx)
+		}); err != nil {
+			t.Fatalf("pooled integrity_check after external FTS commit: %v", err)
+		}
+	})
 }

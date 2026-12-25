@@ -135,6 +135,12 @@ func (p *PinnedReadLease) Release() error {
 	return err
 }
 
+type pooledReader struct {
+	conn       *sqlite3.Conn
+	dataVer    int64
+	writeEpoch uint64
+}
+
 // Store is the single-writer, bounded-reader EverTrace v2 storage engine backed
 // directly by ncruces/go-sqlite3 (zero database/sql pool, zero CGO).
 type Store struct {
@@ -158,10 +164,11 @@ type Store struct {
 	poisoned          atomic.Bool
 	closed            atomic.Bool
 	quiesced          atomic.Bool
+	writeEpoch        atomic.Uint64
 
 	readerSem   chan struct{}
 	readerMu    sync.Mutex
-	idleReaders []*sqlite3.Conn
+	idleReaders []pooledReader
 }
 
 // Open opens or initializes the single-writer EverTrace v2 store at dataDir.
@@ -196,7 +203,7 @@ func OpenWriter(dataDir string, opts ...Option) (*Store, error) {
 		clock:       cfg.clock,
 		vectorIndex: cfg.vectorIndex,
 		readerSem:   make(chan struct{}, cfg.readerPoolCap),
-		idleReaders: make([]*sqlite3.Conn, 0, cfg.readerPoolCap),
+		idleReaders: make([]pooledReader, 0, cfg.readerPoolCap),
 	}
 
 	if err := s.openWriterConnLocked(); err != nil {
@@ -293,6 +300,7 @@ func (s *Store) openWriterConnLocked() error {
 	s.writer = conn
 	s.dataVer = dv
 	s.sidecarsTightened = bothPresent
+	s.writeEpoch.Add(1)
 	return nil
 }
 
@@ -511,6 +519,7 @@ func (s *Store) WithWriteTx(ctx context.Context, fn func(tx *Tx) error) error {
 		}
 		return s.poisonWriterLocked(fmt.Errorf("commit failed: %v", err))
 	}
+	s.writeEpoch.Add(1)
 
 	if err := s.lock.ValidateHeld(); err != nil {
 		return s.poisonWriterLocked(err)
@@ -548,6 +557,11 @@ func bumpSeqCounter(conn *sqlite3.Conn) (int64, error) {
 // providing WAL snapshot isolation across all queries executed inside fn.
 // Strict lock order: fence.RLock() BEFORE readerSem permit acquisition.
 // Context cancellation is wired via conn.SetInterrupt(ctx).
+//
+// Pooled RO connections are recycled whenever the store's writeEpoch or the
+// connection's pinned PRAGMA data_version has changed since the connection was
+// opened, preventing SQLite FTS5 from retaining stale cached structure across
+// writer commits (e.g. false checksum mismatches on PRAGMA integrity_check).
 func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) (retErr error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -563,6 +577,9 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) (retE
 	s.fence.RLock()
 	defer s.fence.RUnlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if s.closed.Load() {
 		return ErrStoreClosed
 	}
@@ -574,24 +591,26 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) (retE
 		return ctx.Err()
 	}
 
-	conn, err := s.acquirePooledReader()
+	pc, err := s.checkoutPinnedReader(ctx)
 	if err != nil {
 		return err
 	}
 
+	conn := pc.conn
 	oldCtx := conn.SetInterrupt(ctx)
 	var (
 		completed bool
 		discard   bool
 	)
 	defer func() {
-		// Restore interrupt before ROLLBACK so a cancelled ctx cannot abort
+		// Clear interrupt before ROLLBACK so a cancelled ctx cannot abort
 		// cleanup and leave a WAL read mark pinned.
-		conn.SetInterrupt(oldCtx)
+		conn.SetInterrupt(context.Background())
 		var rbErr error
 		if !conn.GetAutocommit() {
 			rbErr = conn.Exec(`ROLLBACK`)
 		}
+		conn.SetInterrupt(oldCtx)
 		if !completed || discard || rbErr != nil || !conn.GetAutocommit() {
 			// Discard panicked, interrupted, or dirty connections rather than
 			// returning them to the pool with active statements or an open tx.
@@ -601,17 +620,8 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) (retE
 			}
 			return
 		}
-		s.releasePooledReader(conn)
+		s.releasePooledReader(pc)
 	}()
-
-	if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
-		discard = true
-		completed = true
-		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
-			return fmt.Errorf("store: begin read tx: %w (%w)", ctx.Err(), err)
-		}
-		return fmt.Errorf("store: begin read tx: %w", err)
-	}
 
 	rx := &ReadTx{ctx: ctx, conn: conn, store: s}
 	fnErr := fn(rx)
@@ -649,26 +659,123 @@ func (s *Store) AcquirePinnedReadLease(ctx context.Context) (*PinnedReadLease, e
 	return &PinnedReadLease{store: s, conn: conn}, nil
 }
 
-func (s *Store) acquirePooledReader() (*sqlite3.Conn, error) {
-	s.readerMu.Lock()
-	if n := len(s.idleReaders); n > 0 {
-		conn := s.idleReaders[n-1]
-		s.idleReaders = s.idleReaders[:n-1]
-		s.readerMu.Unlock()
-		return conn, nil
+// checkoutPinnedReader obtains a read-only connection already inside an active
+// BEGIN DEFERRED transaction whose WAL snapshot has been pinned by
+// PRAGMA data_version, ensuring any reused pooled connection sees the exact
+// same database version as when its cached FTS5 structures were built.
+func (s *Store) checkoutPinnedReader(ctx context.Context) (pooledReader, error) {
+	for {
+		pc, ok := s.popMatchingIdleReader()
+		if !ok {
+			break
+		}
+		curDV, err := beginPinnedReadTx(ctx, pc.conn)
+		if err != nil {
+			rollbackAndCloseReader(pc.conn)
+			if ctx.Err() != nil {
+				if errors.Is(err, sqlite3.INTERRUPT) {
+					return pooledReader{}, fmt.Errorf("store: begin read tx: %w (%w)", ctx.Err(), err)
+				}
+				return pooledReader{}, ctx.Err()
+			}
+			continue
+		}
+		if curDV == pc.dataVer {
+			return pc, nil
+		}
+		// Database changed since pc was opened (e.g. concurrent commit raced with
+		// writeEpoch or an external connection wrote): roll back and recycle.
+		rollbackAndCloseReader(pc.conn)
 	}
-	s.readerMu.Unlock()
-	return s.openReaderConn()
+
+	if err := ctx.Err(); err != nil {
+		return pooledReader{}, err
+	}
+	epoch := s.writeEpoch.Load()
+	conn, err := s.openReaderConn()
+	if err != nil {
+		return pooledReader{}, err
+	}
+	dv, err := beginPinnedReadTx(ctx, conn)
+	if err != nil {
+		rollbackAndCloseReader(conn)
+		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return pooledReader{}, fmt.Errorf("store: begin read tx: %w (%w)", ctx.Err(), err)
+		}
+		return pooledReader{}, fmt.Errorf("store: begin read tx: %w", err)
+	}
+	return pooledReader{
+		conn:       conn,
+		dataVer:    dv,
+		writeEpoch: epoch,
+	}, nil
 }
 
-func (s *Store) releasePooledReader(conn *sqlite3.Conn) {
+func beginPinnedReadTx(ctx context.Context, conn *sqlite3.Conn) (int64, error) {
+	oldCtx := conn.SetInterrupt(ctx)
+	defer conn.SetInterrupt(oldCtx)
+
+	if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
+		return 0, err
+	}
+	// Querying PRAGMA data_version inside BEGIN DEFERRED acquires and pins the
+	// WAL read snapshot atomically with checking the connection's data_version.
+	dv, err := queryPragmaInt64(conn, `PRAGMA data_version`)
+	if err != nil {
+		conn.SetInterrupt(context.Background())
+		if !conn.GetAutocommit() {
+			_ = conn.Exec(`ROLLBACK`)
+		}
+		return 0, err
+	}
+	return dv, nil
+}
+
+func rollbackAndCloseReader(conn *sqlite3.Conn) {
+	if conn == nil {
+		return
+	}
+	conn.SetInterrupt(context.Background())
+	if !conn.GetAutocommit() {
+		_ = conn.Exec(`ROLLBACK`)
+	}
+	_ = conn.Close()
+}
+
+func (s *Store) popMatchingIdleReader() (pooledReader, bool) {
+	curEpoch := s.writeEpoch.Load()
+	var stale []*sqlite3.Conn
+
+	s.readerMu.Lock()
+	var matched pooledReader
+	found := false
+	for len(s.idleReaders) > 0 {
+		n := len(s.idleReaders)
+		pc := s.idleReaders[n-1]
+		s.idleReaders = s.idleReaders[:n-1]
+		if pc.writeEpoch == curEpoch {
+			matched = pc
+			found = true
+			break
+		}
+		stale = append(stale, pc.conn)
+	}
+	s.readerMu.Unlock()
+
+	for _, c := range stale {
+		_ = c.Close()
+	}
+	return matched, found
+}
+
+func (s *Store) releasePooledReader(pc pooledReader) {
 	s.readerMu.Lock()
 	if s.closed.Load() || s.quiesced.Load() || len(s.idleReaders) >= cap(s.readerSem) {
 		s.readerMu.Unlock()
-		_ = conn.Close()
+		_ = pc.conn.Close()
 		return
 	}
-	s.idleReaders = append(s.idleReaders, conn)
+	s.idleReaders = append(s.idleReaders, pc)
 	s.readerMu.Unlock()
 }
 
@@ -691,8 +798,8 @@ func (s *Store) closeAllIdleReaders() error {
 	s.readerMu.Unlock()
 
 	var firstErr error
-	for _, c := range conns {
-		if err := c.Close(); err != nil && firstErr == nil {
+	for _, pc := range conns {
+		if err := pc.conn.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
