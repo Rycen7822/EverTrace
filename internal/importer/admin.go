@@ -1,0 +1,474 @@
+package importer
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"evertrace/internal/adapter"
+	"evertrace/internal/model"
+	"evertrace/internal/repo"
+	"evertrace/internal/store"
+
+	"github.com/google/uuid"
+)
+
+// Admin implements AdminService for idempotent manual QueueImport and RevokeAccess
+// operations (cap 16 sources per call, 2s deadline, aligned with session_import/admin.rs).
+type Admin struct {
+	deps *Dependencies
+
+	mu      sync.Mutex
+	results map[string]adminCachedResult
+}
+
+type adminCachedResult struct {
+	action     string
+	sourceKeys []string
+	result     AdminBatchResult
+}
+
+var _ AdminService = (*Admin)(nil)
+
+// NewAdmin constructs an AdminService backed by deps.
+func NewAdmin(deps *Dependencies) *Admin {
+	return &Admin{
+		deps:    deps,
+		results: make(map[string]adminCachedResult),
+	}
+}
+
+// QueueImport idempotently queues up to 16 cataloged sessions for import within
+// a 2-second deadline, enforcing workspace policy, host trust, and ADR-0001 #2.
+func (a *Admin) QueueImport(ctx context.Context, requestID string, sourceKeys []string) (AdminBatchResult, error) {
+	return a.runBatch(ctx, "queue_import", requestID, sourceKeys)
+}
+
+// RevokeAccess idempotently revokes access for up to 16 sessions, transitioning
+// active body states to blocked_unapproved, recording access_decision=revoked,
+// and failing any queued/leased import jobs.
+func (a *Admin) RevokeAccess(ctx context.Context, requestID string, sourceKeys []string) (AdminBatchResult, error) {
+	return a.runBatch(ctx, "revoke_access", requestID, sourceKeys)
+}
+
+func (a *Admin) runBatch(ctx context.Context, action, requestID string, rawKeys []string) (AdminBatchResult, error) {
+	if a == nil || a.deps == nil || a.deps.Store == nil {
+		return AdminBatchResult{}, ErrUnavailable
+	}
+	if strings.TrimSpace(requestID) == "" || len(rawKeys) == 0 {
+		return AdminBatchResult{}, ErrInvalidCommand
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	keys := dedupeOrderedStrings(rawKeys)
+
+	// Check in-memory idempotency cache first.
+	a.mu.Lock()
+	if cached, ok := a.results[requestID]; ok {
+		a.mu.Unlock()
+		if cached.action != action || !slices.Equal(cached.sourceKeys, keys) {
+			return AdminBatchResult{}, ErrConflict
+		}
+		res := cached.result
+		res.Replayed = true
+		return res, nil
+	}
+	a.mu.Unlock()
+
+	// Check persistent governance_audit_events table for cross-restart idempotency.
+	if persisted, found, err := a.lookupPersistedResult(ctx, action, requestID, keys); err != nil {
+		return AdminBatchResult{}, err
+	} else if found {
+		persisted.Replayed = true
+		return persisted, nil
+	}
+
+	deadline := time.Now().Add(AdminBatchDeadline)
+	processLimit := min(len(keys), MaxAdminBatchSources)
+	toProcess := keys[:processLimit]
+	remaining := append([]string(nil), keys[processLimit:]...)
+
+	var (
+		changed     []string
+		unavailable []string
+	)
+
+	for i, key := range toProcess {
+		if ctx.Err() != nil {
+			return AdminBatchResult{}, ctx.Err()
+		}
+		if i > 0 && !time.Now().Before(deadline) {
+			remaining = append(append([]string(nil), toProcess[i:]...), remaining...)
+			break
+		}
+
+		var (
+			didChange bool
+			err       error
+		)
+		if action == "queue_import" {
+			didChange, err = a.queueOne(ctx, key)
+		} else {
+			didChange, err = a.revokeOne(ctx, key)
+		}
+		if err != nil {
+			if errors.Is(err, ErrUnavailable) || errors.Is(err, store.ErrNotFound) {
+				unavailable = append(unavailable, key)
+				continue
+			}
+			return AdminBatchResult{}, err
+		}
+		if didChange {
+			changed = append(changed, key)
+		}
+	}
+
+	res := AdminBatchResult{
+		Changed:     nonNilStrings(changed),
+		Unavailable: nonNilStrings(unavailable),
+		Remaining:   nonNilStrings(remaining),
+	}
+	switch {
+	case len(unavailable) > 0 || len(remaining) > 0:
+		res.Status = AdminStatusPartial
+	case len(changed) == 0:
+		res.Status = AdminStatusNoDelta
+	case action == "queue_import":
+		res.Status = AdminStatusQueued
+	default:
+		res.Status = AdminStatusRevoked
+	}
+
+	if err := a.persistResult(ctx, action, requestID, keys, res); err != nil {
+		return AdminBatchResult{}, err
+	}
+
+	a.mu.Lock()
+	a.results[requestID] = adminCachedResult{
+		action:     action,
+		sourceKeys: keys,
+		result:     res,
+	}
+	a.mu.Unlock()
+
+	return res, nil
+}
+
+func (a *Admin) queueOne(ctx context.Context, sourceKey string) (bool, error) {
+	var (
+		sess *store.Session
+		wm   *store.SourceWatermark
+		job  *store.Job
+		view *repo.RepositoryCurrentView
+	)
+	if err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var err error
+		sess, err = loadSessionByKey(rx.Conn(), sourceKey)
+		if err != nil {
+			return err
+		}
+		if sess == nil {
+			return store.ErrNotFound
+		}
+		wm, err = loadWatermarkForSession(rx.Conn(), *sess)
+		if err != nil {
+			return err
+		}
+		j, err := rx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(sourceKey))
+		if err != nil && err != store.ErrNotFound {
+			return err
+		}
+		job = j
+		view, err = loadRepositoryCurrentView(rx.Conn())
+		return err
+	}); err != nil {
+		return false, err
+	}
+
+	if sess.SourceMissing {
+		return false, ErrUnavailable
+	}
+
+	meta := decodeSessionMetadata(sess.MetadataJSON)
+
+	// Skip if an active job is already queued or leased.
+	if job != nil && (job.State == "queued" || job.State == "leased") {
+		return false, nil
+	}
+
+	durableEnd := durableWatermarkEnd(wm, meta)
+	// Skip if already fully imported up to file size (and no unfinished half-fence prefix).
+	hasUnfinishedPrefix := meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.RecordStart != nil &&
+		*meta.ProspectiveOrigin.RecordStart > 0 && durablePrefixEnd(wm, *meta.ProspectiveOrigin.RecordStart) < *meta.ProspectiveOrigin.RecordStart
+	if sess.BodyState == BodyStateImported && sess.FileSize <= durableEnd && !hasUnfinishedPrefix {
+		return false, nil
+	}
+
+	// Enforce workspace policy.
+	wsHint := derefStr(sess.WorkspaceHint)
+	if wsHint != "" {
+		if !a.deps.Policy.AllowsWorkspacePathWithHome(wsHint, a.deps.HomeDir) {
+			return false, ErrUnavailable
+		}
+	} else if a.deps.Policy.OptInOnly {
+		return false, ErrUnavailable
+	}
+
+	// Enforce host trust and repository read gate (not purged, not disabled, not revoked).
+	var disc *workspaceDiscoveryResult
+	if wsHint != "" {
+		d, err := discoverWorkspace(ctx, a.deps, view, wsHint, derefStr(sess.SourceInstanceID), nil, 0)
+		if err != nil {
+			return false, err
+		}
+		disc = &d
+		if d.Untrusted {
+			if d.RevokeRepoID != nil {
+				_ = a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+					return markRepoTrustRevokedTx(tx, *d.RevokeRepoID, a.deps.nowUS())
+				})
+			}
+			return false, ErrUnavailable
+		}
+		if d.Kind == WorkspaceResolutionUnavailable || d.Kind == WorkspaceResolutionAmbiguous {
+			return false, ErrUnavailable
+		}
+		if err := RetainReadRestrictions(&meta, &meta, wsHint, d.RepositoryID, view, d.GitLocation); err != nil {
+			return false, ErrUnavailable
+		}
+		if sess.WorkspaceResolutionKind != WorkspaceResolutionNonRepository && d.RepositoryID != nil {
+			sess.WorkspaceResolutionKind = d.Kind
+			sess.ResolvedRepositoryID = d.RepositoryID
+			sess.ResolvedWorktreeID = d.WorktreeID
+		}
+	}
+
+	// Verify all controlling repositories are not purged and pass ReadAuthority.
+	if sess.ResolvedRepositoryID != nil && *sess.ResolvedRepositoryID != "" {
+		allowed, err := CheckSessionReadAllowed(ctx, a.deps.Store, *sess, meta, a.deps.Authority, a.deps.gitProbe())
+		if err != nil || !allowed {
+			return false, ErrUnavailable
+		}
+	}
+
+	// ADR-0001 #2: closed prospective origin manual QueueImport is permitted only
+	// for NonRepository OR (AGY + Repository + Indexed + Approved).
+	if meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.Closed {
+		isAgy := sess.SourceFormat == "agy_transcript_jsonl_v1"
+		isNonRepo := sess.WorkspaceResolutionKind == WorkspaceResolutionNonRepository
+		isAllowedAgyClosed := isAgy &&
+			sess.WorkspaceResolutionKind == WorkspaceResolutionRepository &&
+			sess.MetadataState == MetadataStateIndexed
+		if !isNonRepo && !isAllowedAgyClosed {
+			return false, ErrUnavailable
+		}
+	}
+
+	approved := AccessDecisionApproved
+	sess.AccessDecision = &approved
+	sess.BodyState = BodyStateQueued
+	sess.Revision++
+	meta.BodyStateReason = "manual_queue"
+	sess.MetadataJSON = encodeSessionMetadata(meta)
+
+	nowUS := a.deps.nowUS()
+	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if disc != nil && disc.Resolution != nil {
+			if err := persistRepositoryResolution(tx, *disc.Resolution); err != nil {
+				return err
+			}
+		}
+		sess.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertSession(*sess); err != nil {
+			return err
+		}
+		_, err := enqueueSessionImportJob(tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, a.deps.ConfigHash, nowUS)
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (a *Admin) revokeOne(ctx context.Context, sourceKey string) (bool, error) {
+	var (
+		sess      *store.Session
+		hasWM     bool
+		activeJob bool
+	)
+	if err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var err error
+		sess, err = loadSessionByKey(rx.Conn(), sourceKey)
+		if err != nil {
+			return err
+		}
+		if sess == nil {
+			return store.ErrNotFound
+		}
+		instID := derefStr(sess.SourceInstanceID)
+		if instID == "" {
+			instID = sess.SourceKey
+		}
+		hasWM, err = hasAnyWatermark(rx.Conn(), instID)
+		if err != nil {
+			return err
+		}
+		j, err := rx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(sourceKey))
+		if err != nil && err != store.ErrNotFound {
+			return err
+		}
+		if j != nil && (j.State == "queued" || j.State == "leased") {
+			activeJob = true
+		}
+		return nil
+	}); err != nil {
+		return false, err
+	}
+
+	meta := decodeSessionMetadata(sess.MetadataJSON)
+	hasPriorAdmission := sess.AccessDecision != nil || meta.ProspectiveOrigin != nil || hasWM
+	if !hasPriorAdmission {
+		return false, ErrUnavailable
+	}
+
+	alreadyRevoked := sess.AccessDecision != nil && *sess.AccessDecision == AccessDecisionRevoked &&
+		sess.BodyState == BodyStateBlockedUnapproved && !activeJob
+	if alreadyRevoked {
+		return false, nil
+	}
+
+	revoked := AccessDecisionRevoked
+	sess.AccessDecision = &revoked
+	switch sess.BodyState {
+	case BodyStateQueued, BodyStateImporting, BodyStateImported, BodyStatePartial, BodyStateNotImported:
+		sess.BodyState = BodyStateBlockedUnapproved
+	}
+	if meta.ProspectiveOrigin != nil {
+		meta.ProspectiveOrigin.Closed = true
+		sess.ProspectiveOriginClosed = boolPtr(true)
+	}
+	meta.BodyStateReason = "revoked"
+	sess.Revision++
+	sess.MetadataJSON = encodeSessionMetadata(meta)
+
+	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		sess.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertSession(*sess); err != nil {
+			return err
+		}
+		_, err := failActiveSessionImportJobs(tx, sess.SourceKey, "revoked")
+		return err
+	})
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+type adminAuditPayload struct {
+	SourceKeys []string         `json:"source_keys"`
+	Result     AdminBatchResult `json:"result"`
+}
+
+func (a *Admin) lookupPersistedResult(ctx context.Context, action, requestID string, keys []string) (AdminBatchResult, bool, error) {
+	var (
+		found   bool
+		act     string
+		payload string
+	)
+	err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		stmt, _, err := rx.Conn().Prepare(`SELECT action, payload_json FROM governance_audit_events WHERE request_id = ?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		stmt.BindText(1, requestID)
+		if stmt.Step() {
+			found = true
+			act = stmt.ColumnText(0)
+			payload = stmt.ColumnText(1)
+		}
+		return stmt.Err()
+	})
+	if err != nil || !found {
+		return AdminBatchResult{}, false, err
+	}
+	var doc adminAuditPayload
+	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+		return AdminBatchResult{}, false, ErrCorrupt
+	}
+	if act != action || !slices.Equal(doc.SourceKeys, keys) {
+		return AdminBatchResult{}, false, ErrConflict
+	}
+	return doc.Result, true, nil
+}
+
+func (a *Admin) persistResult(ctx context.Context, action, requestID string, keys []string, res AdminBatchResult) error {
+	payloadBytes, err := json.Marshal(adminAuditPayload{
+		SourceKeys: keys,
+		Result:     res,
+	})
+	if err != nil {
+		return err
+	}
+	u, err := uuid.NewV7()
+	if err != nil {
+		return err
+	}
+	targetID := "batch"
+	if len(keys) == 1 {
+		targetID = keys[0]
+	}
+	return a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
+			AuditID:      "audit:" + u.String(),
+			RequestID:    requestID,
+			Actor:        "cli_admin",
+			Action:       action,
+			TargetKind:   "session",
+			TargetID:     targetID,
+			OccurredAtUS: a.deps.nowUS(),
+			UpdatedSeq:   tx.Seq(),
+			PayloadJSON:  string(payloadBytes),
+		})
+		if errors.Is(err, store.ErrConflict) {
+			return fmt.Errorf("%w: %v", ErrConflict, err)
+		}
+		return err
+	})
+}
+
+func dedupeOrderedStrings(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
+}
+
+// Helper for compile-time verification of model usage.
+var _ = model.TrustTrusted
+var _ = adapter.HostCodex
