@@ -1825,3 +1825,304 @@ func TestProposalReviewFrontierDigestConsistencyUnderBackgroundWrites(t *testing
 		t.Fatalf("AcceptProposal after RecheckProposal failed: %+v err=%v", accRecheck, err)
 	}
 }
+
+func TestNegativeReviewRevisionAndSuspendOptimisticConcurrency(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0x9e)
+
+	curFrontier := func() uint64 {
+		t.Helper()
+		var f uint64
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			f, err = revGetFrontier(rx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+
+	// 1. SuspendProcedure: rejects stale & future ExpectedFrontier without advancing frontier,
+	// applies on exact frontier, and enforces exact-request idempotency replay.
+	proc1, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Proc Suspend Concurrency", "Check exact frontier", nil, obs.String()))
+	fProc1 := curFrontier()
+	if fProc1 < 2 {
+		t.Fatalf("expected frontier >= 2 after procedure creation, got %d", fProc1)
+	}
+
+	futureSusp, err := env.svc.SuspendProcedure(ctx, SuspendProcedureReq{
+		RequestID:           model.NewRequestID(),
+		ExpectedFrontier:    fProc1 + 999,
+		ProcedureRevisionID: proc1.Revision.RevisionID,
+	})
+	if err != nil || futureSusp.Status != ReviewStatusConflict {
+		t.Fatalf("expected conflict on future frontier suspend, got %+v err=%v", futureSusp, err)
+	}
+	if got := curFrontier(); got != fProc1 {
+		t.Fatalf("conflict suspend must not advance frontier: got %d want %d", got, fProc1)
+	}
+
+	staleSusp, err := env.svc.SuspendProcedure(ctx, SuspendProcedureReq{
+		RequestID:           model.NewRequestID(),
+		ExpectedFrontier:    fProc1 - 1,
+		ProcedureRevisionID: proc1.Revision.RevisionID,
+	})
+	if err != nil || staleSusp.Status != ReviewStatusConflict {
+		t.Fatalf("expected conflict on stale frontier suspend, got %+v err=%v", staleSusp, err)
+	}
+	if got := curFrontier(); got != fProc1 {
+		t.Fatalf("stale suspend must not advance frontier: got %d want %d", got, fProc1)
+	}
+
+	suspReqID := model.NewRequestID()
+	appliedSusp, err := env.svc.SuspendProcedure(ctx, SuspendProcedureReq{
+		RequestID:           suspReqID,
+		ExpectedFrontier:    fProc1,
+		ProcedureRevisionID: proc1.Revision.RevisionID,
+	})
+	if err != nil || appliedSusp.Status != ReviewStatusApplied {
+		t.Fatalf("expected exact-frontier suspend applied, got %+v err=%v", appliedSusp, err)
+	}
+	fAfterSusp := curFrontier()
+	if fAfterSusp <= fProc1 {
+		t.Fatalf("expected frontier advance after suspend: %d <= %d", fAfterSusp, fProc1)
+	}
+
+	replaySusp, err := env.svc.SuspendProcedure(ctx, SuspendProcedureReq{
+		RequestID:           suspReqID,
+		ExpectedFrontier:    fProc1,
+		ProcedureRevisionID: proc1.Revision.RevisionID,
+	})
+	if err != nil || replaySusp.Status != ReviewStatusNoDelta || replaySusp.CurrentRevisionRef != appliedSusp.CurrentRevisionRef {
+		t.Fatalf("expected idempotent replay NoDelta with same ref, got %+v err=%v", replaySusp, err)
+	}
+	if got := curFrontier(); got != fAfterSusp {
+		t.Fatalf("replay suspend must not advance frontier: got %d want %d", got, fAfterSusp)
+	}
+
+	badReplaySusp, err := env.svc.SuspendProcedure(ctx, SuspendProcedureReq{
+		RequestID:           suspReqID,
+		ExpectedFrontier:    fAfterSusp,
+		ProcedureRevisionID: proc1.Revision.RevisionID,
+	})
+	if err != nil || badReplaySusp.Status != ReviewStatusConflict || badReplaySusp.Reason != "idempotency_conflict" {
+		t.Fatalf("expected idempotency_conflict on mismatched replay frontier, got %+v err=%v", badReplaySusp, err)
+	}
+	if got := curFrontier(); got != fAfterSusp {
+		t.Fatalf("idempotency conflict suspend must not advance frontier: got %d want %d", got, fAfterSusp)
+	}
+
+	// 2. RecordNegativeRevision & ReviewNegativeEvidence: enforce ExpectedFrontier and ExpectedReviewRevisionID.
+	proc2, _ := env.submitAndAcceptProcedure(
+		env.procDraft(env.repoScope(), "Proc Neg Concurrency", "Enforce frontier and review_revision", nil, obs.String()),
+	)
+	negWithRev := model.NewProcedureNegativeEvidenceID()
+	initialRev := model.NewRevisionID()
+	initialRevStr := initialRev.String()
+	negWithoutRev := model.NewProcedureNegativeEvidenceID()
+
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
+			NegativeEvidenceID:  negWithRev.String(),
+			ProcedureRevisionID: proc2.Revision.RevisionID.String(),
+			TaskID:              env.taskID.String(),
+			RepositoryID:        revStrPtr(env.repoID.String()),
+			Level:               "suspected_harm",
+			ReviewStatus:        string(model.ProcNegReviewPending),
+			LatestReviewID:      &initialRevStr,
+			PayloadJSON:         `{"note":"needs review"}`,
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
+			NegativeEvidenceID:  negWithoutRev.String(),
+			ProcedureRevisionID: proc2.Revision.RevisionID.String(),
+			TaskID:              env.taskID.String(),
+			RepositoryID:        revStrPtr(env.repoID.String()),
+			Level:               "suspected_harm",
+			ReviewStatus:        string(model.ProcNegReviewPending),
+			LatestReviewID:      nil,
+			PayloadJSON:         `{"note":"missing latest review id"}`,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fNeg := curFrontier()
+	wrongRev := model.NewRevisionID()
+
+	// 2a. RecordNegativeRevision rejects future frontier, stale frontier, mismatched review_revision, and NULL latest_review_id.
+	for _, tc := range []struct {
+		name  string
+		negID model.ProcedureNegativeEvidenceID
+		f     uint64
+		rev   model.RevisionID
+	}{
+		{"future_frontier", negWithRev, fNeg + 500, initialRev},
+		{"stale_frontier", negWithRev, fNeg - 1, initialRev},
+		{"wrong_review_revision", negWithRev, fNeg, wrongRev},
+		{"null_latest_review_id", negWithoutRev, fNeg, wrongRev},
+		{"missing_negative_with_rev", model.NewProcedureNegativeEvidenceID(), fNeg, wrongRev},
+	} {
+		res, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+			RequestID:                model.NewRequestID(),
+			ExpectedFrontier:         tc.f,
+			NegativeEvidenceID:       tc.negID,
+			ExpectedReviewRevisionID: tc.rev,
+			UseCurrentDraft:          true,
+		})
+		if err != nil || res.Status != ReviewStatusConflict {
+			t.Fatalf("RecordNegativeRevision(%s): expected conflict, got %+v err=%v", tc.name, res, err)
+		}
+		if got := curFrontier(); got != fNeg {
+			t.Fatalf("RecordNegativeRevision(%s) advanced frontier: got %d want %d", tc.name, got, fNeg)
+		}
+	}
+
+	// Exact frontier + exact review_revision applies via UseCurrentDraft!
+	negRevReqID := model.NewRequestID()
+	appliedNegRev, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:                negRevReqID,
+		ExpectedFrontier:         fNeg,
+		NegativeEvidenceID:       negWithRev,
+		ExpectedReviewRevisionID: initialRev,
+		UseCurrentDraft:          true,
+	})
+	if err != nil || appliedNegRev.Status != ReviewStatusApplied {
+		t.Fatalf("RecordNegativeRevision exact match failed: %+v err=%v", appliedNegRev, err)
+	}
+	fAfterNegRev := curFrontier()
+	if fAfterNegRev <= fNeg {
+		t.Fatalf("expected frontier advance after RecordNegativeRevision: %d <= %d", fAfterNegRev, fNeg)
+	}
+
+	// Replay with original coordinates returns NoDelta without advancing frontier.
+	replayNegRev, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:                negRevReqID,
+		ExpectedFrontier:         fNeg,
+		NegativeEvidenceID:       negWithRev,
+		ExpectedReviewRevisionID: initialRev,
+		UseCurrentDraft:          true,
+	})
+	if err != nil || replayNegRev.Status != ReviewStatusNoDelta || replayNegRev.CurrentRevisionRef != appliedNegRev.CurrentRevisionRef {
+		t.Fatalf("RecordNegativeRevision replay failed: %+v err=%v", replayNegRev, err)
+	}
+	if got := curFrontier(); got != fAfterNegRev {
+		t.Fatalf("RecordNegativeRevision replay advanced frontier: got %d want %d", got, fAfterNegRev)
+	}
+
+	// Same RequestID with mismatched ExpectedReviewRevisionID returns idempotency_conflict.
+	badReplayNegRev, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:                negRevReqID,
+		ExpectedFrontier:         fNeg,
+		NegativeEvidenceID:       negWithRev,
+		ExpectedReviewRevisionID: wrongRev,
+		UseCurrentDraft:          true,
+	})
+	if err != nil || badReplayNegRev.Status != ReviewStatusConflict || badReplayNegRev.Reason != "idempotency_conflict" {
+		t.Fatalf("expected idempotency_conflict on RecordNegativeRevision replay mismatch, got %+v err=%v", badReplayNegRev, err)
+	}
+
+	// 2b. ReviewNegativeEvidence rejects future frontier, stale frontier, mismatched review_revision, and NULL latest_review_id.
+	for _, tc := range []struct {
+		name  string
+		negID model.ProcedureNegativeEvidenceID
+		f     uint64
+		rev   model.RevisionID
+	}{
+		{"future_frontier", negWithRev, 999999999, initialRev},
+		{"stale_frontier", negWithRev, fNeg, initialRev},
+		{"wrong_review_revision", negWithRev, fAfterNegRev, wrongRev},
+		{"null_latest_review_id", negWithoutRev, fAfterNegRev, wrongRev},
+		{"missing_negative_with_rev", model.NewProcedureNegativeEvidenceID(), fAfterNegRev, wrongRev},
+	} {
+		res, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+			RequestID:                model.NewRequestID(),
+			ExpectedFrontier:         tc.f,
+			NegativeEvidenceID:       tc.negID,
+			ExpectedReviewRevisionID: tc.rev,
+			Decision:                 NegativeDecisionConfirmHarm,
+		})
+		if err != nil || res.Status != ReviewStatusConflict {
+			t.Fatalf("ReviewNegativeEvidence(%s): expected conflict, got %+v err=%v", tc.name, res, err)
+		}
+		if got := curFrontier(); got != fAfterNegRev {
+			t.Fatalf("ReviewNegativeEvidence(%s) advanced frontier: got %d want %d", tc.name, got, fAfterNegRev)
+		}
+	}
+
+	// Verify proc2 is still active (no conflict call mutated procedure state).
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		curP, err := revGetCurrentProcedure(rx, proc2.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if curP.PublicationState == model.ProcedureSuspended {
+			t.Fatalf("conflicted confirm_harm must not suspend procedure")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact frontier + exact review_revision succeeds and suspends proc2 on confirm_harm.
+	reviewReqID := model.NewRequestID()
+	appliedReview, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                reviewReqID,
+		ExpectedFrontier:         fAfterNegRev,
+		NegativeEvidenceID:       negWithRev,
+		ExpectedReviewRevisionID: initialRev,
+		Decision:                 NegativeDecisionConfirmHarm,
+	})
+	if err != nil || appliedReview.Status != ReviewStatusApplied {
+		t.Fatalf("ReviewNegativeEvidence exact match failed: %+v err=%v", appliedReview, err)
+	}
+	fAfterReview := curFrontier()
+	if fAfterReview <= fAfterNegRev {
+		t.Fatalf("expected frontier advance after ReviewNegativeEvidence: %d <= %d", fAfterReview, fAfterNegRev)
+	}
+
+	// Subsequent attempt with old review_revision at new frontier must conflict.
+	staleRevAfterReview, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                model.NewRequestID(),
+		ExpectedFrontier:         fAfterReview,
+		NegativeEvidenceID:       negWithRev,
+		ExpectedReviewRevisionID: initialRev,
+		Decision:                 NegativeDecisionDismissAttribution,
+	})
+	if err != nil || staleRevAfterReview.Status != ReviewStatusConflict {
+		t.Fatalf("expected conflict on stale review_revision after review, got %+v err=%v", staleRevAfterReview, err)
+	}
+	if got := curFrontier(); got != fAfterReview {
+		t.Fatalf("stale review_revision attempt advanced frontier: got %d want %d", got, fAfterReview)
+	}
+
+	// Replay with original coordinates returns NoDelta without advancing frontier.
+	replayReview, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                reviewReqID,
+		ExpectedFrontier:         fAfterNegRev,
+		NegativeEvidenceID:       negWithRev,
+		ExpectedReviewRevisionID: initialRev,
+		Decision:                 NegativeDecisionConfirmHarm,
+	})
+	if err != nil || replayReview.Status != ReviewStatusNoDelta || replayReview.CurrentRevisionRef != appliedReview.CurrentRevisionRef {
+		t.Fatalf("ReviewNegativeEvidence replay failed: %+v err=%v", replayReview, err)
+	}
+	if got := curFrontier(); got != fAfterReview {
+		t.Fatalf("ReviewNegativeEvidence replay advanced frontier: got %d want %d", got, fAfterReview)
+	}
+
+	// Same RequestID with different decision returns idempotency_conflict.
+	badReplayReview, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                reviewReqID,
+		ExpectedFrontier:         fAfterNegRev,
+		NegativeEvidenceID:       negWithRev,
+		ExpectedReviewRevisionID: initialRev,
+		Decision:                 NegativeDecisionDismissAttribution,
+	})
+	if err != nil || badReplayReview.Status != ReviewStatusConflict || badReplayReview.Reason != "idempotency_conflict" {
+		t.Fatalf("expected idempotency_conflict on mismatched review decision replay, got %+v err=%v", badReplayReview, err)
+	}
+}

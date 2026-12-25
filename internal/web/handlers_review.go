@@ -739,6 +739,12 @@ func (s *Server) handleReadProposalConfirmation(ctx context.Context, payload map
 	if !validHex64(payload["review_digest"]) {
 		return nil, errInvalidInput()
 	}
+	if *frontier == 0 {
+		return map[string]any{
+			"confirmation":   "conflict",
+			"edit_available": false,
+		}, nil
+	}
 	digest := payload["review_digest"].(string)
 
 	view, err := s.review.ReadProposalReview(ctx, governance.ProposalReviewQuery{
@@ -916,6 +922,9 @@ func (s *Server) handleReadProposalEdit(ctx context.Context, kind string, payloa
 	}
 	if !validHex64(payload["review_digest"]) {
 		return nil, errInvalidInput()
+	}
+	if *frontier == 0 {
+		return map[string]any{"conflict": true}, nil
 	}
 
 	view, err := s.review.ReadProposalReview(ctx, governance.ProposalReviewQuery{
@@ -1183,7 +1192,8 @@ func (s *Server) handleNegativeReview(ctx context.Context, payload map[string]an
 		!validPrefixedID(payload["negative_evidence_id"], "pneg:") {
 		return nil, errInvalidInput()
 	}
-	if _, err := parseFrontier(payload["frontier"], false, true); err != nil {
+	frontier, err := parseFrontier(payload["frontier"], false, true)
+	if err != nil {
 		return nil, err
 	}
 	dec, ok := payload["decision"].(string)
@@ -1191,9 +1201,11 @@ func (s *Server) handleNegativeReview(ctx context.Context, payload map[string]an
 		return nil, errInvalidInput()
 	}
 	res, err := s.review.ReviewNegativeEvidence(ctx, governance.NegativeReviewReq{
-		RequestID:          model.RequestID(payload["request_id"].(string)),
-		NegativeEvidenceID: model.ProcedureNegativeEvidenceID(payload["negative_evidence_id"].(string)),
-		Decision:           governance.NegativeReviewDecision(dec),
+		RequestID:                model.RequestID(payload["request_id"].(string)),
+		ExpectedFrontier:         *frontier,
+		NegativeEvidenceID:       model.ProcedureNegativeEvidenceID(payload["negative_evidence_id"].(string)),
+		ExpectedReviewRevisionID: model.RevisionID(payload["review_revision"].(string)),
+		Decision:                 governance.NegativeReviewDecision(dec),
 	})
 	return formatActionResultJSON(res, err)
 }
@@ -1206,33 +1218,16 @@ func (s *Server) handleNegativeRevision(ctx context.Context, payload map[string]
 		!validPrefixedID(payload["negative_evidence_id"], "pneg:") {
 		return nil, errInvalidInput()
 	}
-	if _, err := parseFrontier(payload["frontier"], false, true); err != nil {
+	frontier, err := parseFrontier(payload["frontier"], false, true)
+	if err != nil {
 		return nil, err
 	}
-	negID := model.ProcedureNegativeEvidenceID(payload["negative_evidence_id"].(string))
-
-	// Load current procedure draft to open a revision proposal linked to this negative evidence.
-	var draft *model.ProcedureDraft
-	_ = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		row, err := lookupNegativeEvidenceByID(rx, negID.String())
-		if err != nil || row == nil {
-			return err
-		}
-		pr, _, _, _, err := lookupProcedureByRevision(rx, row.ProcedureRevisionID)
-		if err != nil || pr == nil {
-			return err
-		}
-		d := pr.Draft
-		draft = &d
-		return nil
-	})
-	if draft == nil {
-		return &governance.ReviewActionResult{Status: governance.ReviewStatusUnavailable, Reason: "negative_revision_source_unavailable"}, nil
-	}
 	res, err := s.review.RecordNegativeRevision(ctx, governance.NegativeRevisionReq{
-		RequestID:          model.RequestID(payload["request_id"].(string)),
-		NegativeEvidenceID: negID,
-		Draft:              *draft,
+		RequestID:                model.RequestID(payload["request_id"].(string)),
+		ExpectedFrontier:         *frontier,
+		NegativeEvidenceID:       model.ProcedureNegativeEvidenceID(payload["negative_evidence_id"].(string)),
+		ExpectedReviewRevisionID: model.RevisionID(payload["review_revision"].(string)),
+		UseCurrentDraft:          true,
 	})
 	return formatActionResultJSON(res, err)
 }
