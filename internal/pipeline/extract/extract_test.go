@@ -1183,14 +1183,8 @@ func TestIntraBatchDedupRejectionSuppressionAndDeletionAdmission(t *testing.T) {
 	// Test FixedSuppression via object_deletions blocks forgotten atom payload re-creation,
 	// while HistoricalConflict (same kind+scope, different payload) stamps forgotten_object_historical_conflict.
 	forgottenDraft := makeAtomDraft(repo, model.AtomKindFailure, "Forgotten secret crash", "Secret endpoint failed with code 502", obs)
-	forgottenDigest, err := forgottenDraft.SemanticDigest()
-	if err != nil {
-		t.Fatal(err)
-	}
-	skBytes, _ := json.Marshal(forgottenDraft.Kind)
-	scBytes, _ := json.Marshal(forgottenDraft.Scope)
 	target := model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: model.NewAtomID()}
-	guards, err := model.DeriveObjectDeletionGuards(target, string(skBytes), []string{hex.EncodeToString(forgottenDigest[:])}, string(scBytes), []string{obs})
+	guards, err := model.DeriveAtomDeletionGuards(target.AtomID, forgottenDraft.Kind, forgottenDraft.Value, forgottenDraft.Scope, []string{obs})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,6 @@
 package extract
 
 import (
-	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"slices"
@@ -252,62 +251,12 @@ func (da *DeletionAdmission) ClassifyProposal(proposal model.RevisionProposal, b
 		return AdmissionFixedSuppression, nil
 	}
 
-	// 2. For root Create proposals, derive content-free ObjectDeletionGuards and compare.
-	if proposal.Operation != model.ProposalOpCreate || proposal.TargetID != nil || proposal.BaseRevisionID != nil {
-		return AdmissionClear, nil
+	// 2. For root Create proposals, derive content-free ObjectDeletionGuards via the shared canonical helper.
+	family, guards, ok, err := model.DeriveProposalDeletionGuards(proposal)
+	if err != nil {
+		return AdmissionClear, err
 	}
-
-	var (
-		family           string
-		semanticKind     string
-		canonicalPayload string
-		scopeIdentity    string
-	)
-	switch proposal.Payload.Kind {
-	case model.ProposalTargetAtom:
-		if proposal.Payload.Atom == nil || proposal.Payload.Atom.Operation != model.ProposalOpCreate || proposal.Payload.Atom.Draft == nil {
-			return AdmissionClear, nil
-		}
-		draft := proposal.Payload.Atom.Draft
-		digest, err := draft.SemanticDigest()
-		if err != nil {
-			return AdmissionClear, err
-		}
-		skBytes, err := codec.MarshalCanonical(draft.Kind)
-		if err != nil {
-			return AdmissionClear, err
-		}
-		scBytes, err := codec.MarshalCanonical(draft.Scope)
-		if err != nil {
-			return AdmissionClear, err
-		}
-		family = "atom"
-		semanticKind = string(skBytes)
-		canonicalPayload = hex.EncodeToString(digest[:])
-		scopeIdentity = string(scBytes)
-
-	case model.ProposalTargetProcedure:
-		if proposal.Payload.Procedure == nil || proposal.Payload.Procedure.Operation != model.ProposalOpCreate || proposal.Payload.Procedure.Draft == nil {
-			return AdmissionClear, nil
-		}
-		draft := proposal.Payload.Procedure.Draft
-		plBytes, err := codec.MarshalCanonical(draft)
-		if err != nil {
-			return AdmissionClear, err
-		}
-		skBytes, err := codec.MarshalCanonical(draft.Kind)
-		if err != nil {
-			return AdmissionClear, err
-		}
-		scBytes, err := codec.MarshalCanonical(draft.Scope)
-		if err != nil {
-			return AdmissionClear, err
-		}
-		family = "procedure"
-		semanticKind = string(skBytes)
-		canonicalPayload = string(plBytes)
-		scopeIdentity = string(scBytes)
-	default:
+	if !ok {
 		return AdmissionClear, nil
 	}
 
@@ -319,21 +268,6 @@ func (da *DeletionAdmission) ClassifyProposal(proposal model.RevisionProposal, b
 	}
 	if len(familyDeletions) == 0 {
 		return AdmissionClear, nil
-	}
-
-	dummyTarget, ok := targetFromDeletionRow(familyDeletions[0].row)
-	if !ok {
-		return AdmissionClear, nil
-	}
-	guards, err := model.DeriveObjectDeletionGuards(
-		dummyTarget,
-		semanticKind,
-		[]string{canonicalPayload},
-		scopeIdentity,
-		proposal.SourceCohortRefs,
-	)
-	if err != nil {
-		return AdmissionClear, err
 	}
 
 	// Collect per-ref suppression hashes for proposal.SourceCohortRefs.
@@ -388,31 +322,6 @@ func (da *DeletionAdmission) cohortSuppressionHashes(refs []string) ([]string, b
 		hashes = append(hashes, h)
 	}
 	return hashes, true
-}
-
-func targetFromDeletionRow(row store.ObjectDeletion) (model.ObjectDeletionTarget, bool) {
-	switch row.TargetKind {
-	case "atom":
-		id, err := model.ParseAtomID(row.TargetID)
-		if err != nil {
-			return model.ObjectDeletionTarget{}, false
-		}
-		return model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: id}, true
-	case "procedure":
-		id, err := model.ParseProcedureID(row.TargetID)
-		if err != nil {
-			return model.ObjectDeletionTarget{}, false
-		}
-		return model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: id}, true
-	case "core_membership":
-		id, err := model.ParseCoreMembershipID(row.TargetID)
-		if err != nil {
-			return model.ObjectDeletionTarget{}, false
-		}
-		return model.ObjectDeletionTarget{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: id}, true
-	default:
-		return model.ObjectDeletionTarget{}, false
-	}
 }
 
 func proposalIntroducesForgottenAtomRev(

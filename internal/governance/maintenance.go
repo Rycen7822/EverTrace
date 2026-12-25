@@ -801,10 +801,10 @@ func (s *OpsService) EnqueueMaintenanceJob(ctx context.Context, req MaintenanceJ
 
 	jobID := req.RequestID.String()
 	var (
-		storeKind    string
-		algoRev      string
-		targetRev    string
-		budgetJSON   string
+		storeKind  string
+		algoRev    string
+		targetRev  string
+		budgetJSON string
 	)
 	switch req.JobKind {
 	case MaintenanceJobCreateBackup:
@@ -1165,56 +1165,399 @@ func maintCountDownstreamImpacts(conn *sqlite3.Conn, allTargetIDs []string) (con
 }
 
 func maintDeriveDeletionGuards(conn *sqlite3.Conn, target model.ObjectDeletionTarget) (model.ObjectDeletionGuards, error) {
-	targetID := target.ObjectRef()
-	type guardSpec struct {
-		query       string
-		fixedSemKey string
+	switch target.Kind {
+	case model.ProposalTargetAtom:
+		return maintDeriveAtomDeletionGuards(conn, target)
+	case model.ProposalTargetProcedure:
+		return maintDeriveProcedureDeletionGuards(conn, target)
+	case model.ProposalTargetCoreMembership:
+		return maintDeriveCoreMembershipDeletionGuards(conn, target)
+	default:
+		return model.ObjectDeletionGuards{}, model.NewError(model.ErrorInvalidInput, "invalid object deletion target")
 	}
-	specs := map[model.ProposalTargetKind]guardSpec{
-		model.ProposalTargetAtom: {
-			query: `SELECT kind, scope_kind, COALESCE(repository_id, ''), payload_json FROM atoms WHERE atom_id = ? ORDER BY revision_id ASC`,
-		},
-		model.ProposalTargetProcedure: {
-			query:       `SELECT '', scope_kind, COALESCE(repository_id, ''), payload_json FROM procedures WHERE procedure_id = ? ORDER BY revision_id ASC`,
-			fixedSemKey: "procedure",
-		},
-		model.ProposalTargetCoreMembership: {
-			query:       `SELECT '', scope_kind, COALESCE(repository_id, ''), payload_json FROM core_memberships WHERE core_membership_id = ? ORDER BY membership_revision_id ASC`,
-			fixedSemKey: "core_membership",
-		},
+}
+
+func maintDeriveAtomDeletionGuards(conn *sqlite3.Conn, target model.ObjectDeletionTarget) (model.ObjectDeletionGuards, error) {
+	type atomRow struct {
+		kind        string
+		scopeKind   string
+		repoID      string
+		wtID        string
+		taskID      string
+		subject     string
+		predicate   string
+		text        string
+		revisionID  string
+		payloadJSON string
+	}
+	row, err := govQueryRow(conn, `
+		SELECT kind, scope_kind, COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, ''),
+		       subject, predicate, text, revision_id, payload_json
+		FROM atoms
+		WHERE atom_id = ?
+		ORDER BY is_current DESC, revision_id DESC
+		LIMIT 1
+	`, func(stmt *sqlite3.Stmt) (atomRow, error) {
+		return atomRow{
+			kind:        stmt.ColumnText(0),
+			scopeKind:   stmt.ColumnText(1),
+			repoID:      stmt.ColumnText(2),
+			wtID:        stmt.ColumnText(3),
+			taskID:      stmt.ColumnText(4),
+			subject:     stmt.ColumnText(5),
+			predicate:   stmt.ColumnText(6),
+			text:        stmt.ColumnText(7),
+			revisionID:  stmt.ColumnText(8),
+			payloadJSON: stmt.ColumnText(9),
+		}, nil
+	}, target.AtomID.String())
+	if err != nil {
+		return model.ObjectDeletionGuards{}, err
 	}
 
-	var semKind, scopeID string
-	var payloads []string
-	if spec, ok := specs[target.Kind]; ok {
-		if err := govForEachRow(conn, spec.query, func(stmt *sqlite3.Stmt) error {
-			if spec.fixedSemKey != "" {
-				semKind = spec.fixedSemKey
-			} else {
-				semKind = stmt.ColumnText(0)
-			}
-			sk, rid := stmt.ColumnText(1), stmt.ColumnText(2)
-			if rid != "" {
-				scopeID = sk + ":" + rid
-			} else {
-				scopeID = sk
-			}
-			payloads = append(payloads, stmt.ColumnText(3))
-			return nil
-		}, targetID); err != nil {
+	var atom model.Atom
+	if json.Unmarshal([]byte(row.payloadJSON), &atom) == nil &&
+		atom.Kind.Valid() &&
+		atom.Scope.Validate() == nil {
+		if atom.AtomID == "" {
+			atom.AtomID = target.AtomID
+		}
+		if atom.RevisionID == "" {
+			atom.RevisionID = model.RevisionID(row.revisionID)
+		}
+		cohortRefs, err := maintAtomSourceCohortRefs(conn, atom)
+		if err != nil {
 			return model.ObjectDeletionGuards{}, err
 		}
+		return model.DeriveAtomDeletionGuards(target.AtomID, atom.Kind, atom.Value, atom.Scope, cohortRefs)
 	}
-	if semKind == "" {
-		semKind = target.KindName()
+
+	// Fallback for minimal/synthetic atom rows whose payload_json omits full model fields.
+	kind := model.AtomKind(row.kind)
+	if !kind.Valid() {
+		kind = model.AtomKindFact
 	}
-	if scopeID == "" {
-		scopeID = "global"
+	scope, ok := maintScopeFromColumns(row.scopeKind, row.repoID, row.wtID, row.taskID)
+	if !ok {
+		scope = model.GlobalScope()
 	}
-	if len(payloads) == 0 {
-		payloads = []string{targetID}
+	val := model.AtomValue{
+		Text:                 row.text,
+		Subject:              row.subject,
+		Predicate:            row.predicate,
+		Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
+		CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
 	}
-	return model.DeriveObjectDeletionGuards(target, semKind, payloads, scopeID, []string{})
+	relRefs, err := opsQueryStrings(conn, `
+		SELECT target_id FROM relations
+		WHERE relation_kind = 'atom_from_source_observation' AND source_id = ?
+	`, row.revisionID)
+	if err != nil {
+		return model.ObjectDeletionGuards{}, err
+	}
+	return model.DeriveAtomDeletionGuards(target.AtomID, kind, val, scope, relRefs)
+}
+
+func maintAtomSourceCohortRefs(conn *sqlite3.Conn, atom model.Atom) ([]string, error) {
+	if atom.AcceptedProposalRevisionID != nil {
+		if refs, found, err := maintAcceptedProposalCohortRefsByRev(conn, atom.AcceptedProposalRevisionID.String(), func(p model.RevisionProposal) bool {
+			return p.Acceptance != nil &&
+				p.Acceptance.AcceptedTarget.Kind == model.AcceptedTargetAtom &&
+				p.Acceptance.AcceptedTarget.AtomID == atom.AtomID &&
+				p.Acceptance.AcceptedTarget.AtomRevisionID == atom.RevisionID
+		}); err != nil {
+			return nil, err
+		} else if found {
+			return refs, nil
+		}
+	}
+	if refs, found, err := maintAcceptedProposalCohortRefsScan(conn, "atom", atom.RevisionID.String(), func(p model.RevisionProposal) bool {
+		return p.Acceptance != nil &&
+			p.Acceptance.AcceptedTarget.Kind == model.AcceptedTargetAtom &&
+			p.Acceptance.AcceptedTarget.AtomID == atom.AtomID &&
+			p.Acceptance.AcceptedTarget.AtomRevisionID == atom.RevisionID
+	}); err != nil {
+		return nil, err
+	} else if found {
+		return refs, nil
+	}
+
+	refs := make([]string, 0, len(atom.SourceObservationRefs)+len(atom.EvidenceRefs))
+	for _, obs := range atom.SourceObservationRefs {
+		refs = append(refs, obs.String())
+	}
+	refs = append(refs, atom.EvidenceRefs...)
+	if len(refs) == 0 && atom.RevisionID != "" {
+		relRefs, err := opsQueryStrings(conn, `
+			SELECT target_id FROM relations
+			WHERE relation_kind = 'atom_from_source_observation' AND source_id = ?
+		`, atom.RevisionID.String())
+		if err != nil {
+			return nil, err
+		}
+		refs = append(refs, relRefs...)
+	}
+	return model.NormalizeDeletionGuardRefs(refs), nil
+}
+
+func maintDeriveProcedureDeletionGuards(conn *sqlite3.Conn, target model.ObjectDeletionTarget) (model.ObjectDeletionGuards, error) {
+	type procRow struct {
+		scopeKind   string
+		repoID      string
+		wtID        string
+		title       string
+		summary     string
+		revisionID  string
+		payloadJSON string
+	}
+	row, err := govQueryRow(conn, `
+		SELECT scope_kind, COALESCE(repository_id, ''), COALESCE(worktree_id, ''),
+		       title, summary, revision_id, payload_json
+		FROM procedures
+		WHERE procedure_id = ?
+		ORDER BY is_current DESC, revision_id DESC
+		LIMIT 1
+	`, func(stmt *sqlite3.Stmt) (procRow, error) {
+		return procRow{
+			scopeKind:   stmt.ColumnText(0),
+			repoID:      stmt.ColumnText(1),
+			wtID:        stmt.ColumnText(2),
+			title:       stmt.ColumnText(3),
+			summary:     stmt.ColumnText(4),
+			revisionID:  stmt.ColumnText(5),
+			payloadJSON: stmt.ColumnText(6),
+		}, nil
+	}, target.ProcedureID.String())
+	if err != nil {
+		return model.ObjectDeletionGuards{}, err
+	}
+
+	var procRev model.ProcedureRevision
+	if json.Unmarshal([]byte(row.payloadJSON), &procRev) == nil &&
+		procRev.Draft.Kind.Valid() &&
+		procRev.Draft.Scope.ValidateForProcedure() == nil {
+		if procRev.ProcedureID == "" {
+			procRev.ProcedureID = target.ProcedureID
+		}
+		if procRev.RevisionID == "" {
+			procRev.RevisionID = model.RevisionID(row.revisionID)
+		}
+		cohortRefs, err := maintProcedureSourceCohortRefs(conn, procRev)
+		if err != nil {
+			return model.ObjectDeletionGuards{}, err
+		}
+		return model.DeriveProcedureDeletionGuards(target.ProcedureID, procRev.Draft, cohortRefs)
+	}
+
+	// Fallback for minimal/synthetic procedure rows whose payload_json omits ProcedureDraft fields.
+	scope, ok := maintScopeFromColumns(row.scopeKind, row.repoID, row.wtID, "")
+	if !ok || scope.ValidateForProcedure() != nil {
+		scope = model.GlobalScope()
+	}
+	draft := model.ProcedureDraft{
+		Scope:   scope,
+		Title:   row.title,
+		Summary: row.summary,
+		Kind:    model.ProcedureKindWorkflow,
+	}
+	return model.DeriveProcedureDeletionGuards(target.ProcedureID, draft, nil)
+}
+
+func maintProcedureSourceCohortRefs(conn *sqlite3.Conn, procRev model.ProcedureRevision) ([]string, error) {
+	if refs, found, err := maintAcceptedProposalCohortRefsScan(conn, "procedure", procRev.RevisionID.String(), func(p model.RevisionProposal) bool {
+		return p.Acceptance != nil &&
+			p.Acceptance.AcceptedTarget.Kind == model.AcceptedTargetProcedure &&
+			p.Acceptance.AcceptedTarget.ProcedureID == procRev.ProcedureID &&
+			p.Acceptance.AcceptedTarget.ProcedureRevisionID == procRev.RevisionID
+	}); err != nil {
+		return nil, err
+	} else if found {
+		return refs, nil
+	}
+	return model.NormalizeDeletionGuardRefs(procRev.Draft.EvidenceRefs), nil
+}
+
+func maintDeriveCoreMembershipDeletionGuards(conn *sqlite3.Conn, target model.ObjectDeletionTarget) (model.ObjectDeletionGuards, error) {
+	type cmRow struct {
+		scopeKind   string
+		repoID      string
+		atomRevID   string
+		memRevID    string
+		payloadJSON string
+	}
+	row, err := govQueryRow(conn, `
+		SELECT scope_kind, COALESCE(repository_id, ''), atom_revision_id, membership_revision_id, payload_json
+		FROM core_memberships
+		WHERE core_membership_id = ?
+		ORDER BY is_current DESC, membership_revision_id DESC
+		LIMIT 1
+	`, func(stmt *sqlite3.Stmt) (cmRow, error) {
+		return cmRow{
+			scopeKind:   stmt.ColumnText(0),
+			repoID:      stmt.ColumnText(1),
+			atomRevID:   stmt.ColumnText(2),
+			memRevID:    stmt.ColumnText(3),
+			payloadJSON: stmt.ColumnText(4),
+		}, nil
+	}, target.CoreMembershipID.String())
+	if err != nil {
+		return model.ObjectDeletionGuards{}, err
+	}
+
+	var cm ReviewCoreMembership
+	_ = json.Unmarshal([]byte(row.payloadJSON), &cm)
+
+	scopeIdentity := cm.ScopeIdentity
+	if scopeIdentity.Validate() != nil {
+		switch model.ScopeKind(row.scopeKind) {
+		case model.ScopeRepository:
+			if rid, parseErr := model.ParseRepositoryID(row.repoID); parseErr == nil {
+				scopeIdentity = model.RepositoryCoreScope(rid)
+			}
+		case model.ScopeGlobal:
+			scopeIdentity = model.GlobalCoreScope()
+		}
+	}
+	atomRevID := cm.AtomRevisionID
+	if atomRevID.Validate() != nil {
+		atomRevID = model.RevisionID(row.atomRevID)
+	}
+	grantRev := cm.MembershipRevisionID
+	if grantRev == "" {
+		grantRev = model.RevisionID(row.memRevID)
+	}
+	if !cm.Active && cm.SupersedesMembershipRevisionID != nil && *cm.SupersedesMembershipRevisionID != "" {
+		grantRev = *cm.SupersedesMembershipRevisionID
+	}
+
+	var cohortRefs []string
+	if cm.CreatedByAcceptanceRef != "" {
+		if refs, found, err := maintAcceptedProposalCohortRefsByRev(conn, cm.CreatedByAcceptanceRef.String(), func(p model.RevisionProposal) bool {
+			return p.Acceptance != nil &&
+				p.Acceptance.AcceptedTarget.Kind == model.AcceptedTargetCoreMembership &&
+				p.Acceptance.AcceptedTarget.CoreMembershipID == target.CoreMembershipID &&
+				p.Acceptance.AcceptedTarget.MembershipRevisionID == grantRev
+		}); err != nil {
+			return model.ObjectDeletionGuards{}, err
+		} else if found {
+			cohortRefs = refs
+		}
+	}
+	if len(cohortRefs) == 0 && grantRev != "" {
+		if refs, found, err := maintAcceptedProposalCohortRefsScan(conn, "core_membership", grantRev.String(), func(p model.RevisionProposal) bool {
+			return p.Acceptance != nil &&
+				p.Acceptance.AcceptedTarget.Kind == model.AcceptedTargetCoreMembership &&
+				p.Acceptance.AcceptedTarget.CoreMembershipID == target.CoreMembershipID &&
+				p.Acceptance.AcceptedTarget.MembershipRevisionID == grantRev
+		}); err != nil {
+			return model.ObjectDeletionGuards{}, err
+		} else if found {
+			cohortRefs = refs
+		}
+	}
+
+	if atomRevID.Validate() == nil && scopeIdentity.Validate() == nil {
+		return model.DeriveCoreMembershipDeletionGuards(target.CoreMembershipID, atomRevID, scopeIdentity, cohortRefs)
+	}
+
+	// Fallback for synthetic core_membership rows carrying non-UUID placeholder IDs.
+	scopeStr := row.scopeKind
+	if scopeIdentity.Validate() == nil {
+		if b, mErr := codec.MarshalCanonical(scopeIdentity); mErr == nil {
+			scopeStr = string(b)
+		}
+	}
+	if scopeStr == "" {
+		scopeStr = `{"kind":"global"}`
+	}
+	payloadStr := row.payloadJSON
+	if payloadStr == "" {
+		payloadStr = target.CoreMembershipID.String()
+	}
+	return model.DeriveObjectDeletionGuards(target, "core_membership", []string{payloadStr}, scopeStr, model.NormalizeDeletionGuardRefs(cohortRefs))
+}
+
+func maintAcceptedProposalCohortRefsByRev(conn *sqlite3.Conn, propRevID string, match func(model.RevisionProposal) bool) ([]string, bool, error) {
+	raw, err := govQueryRow(conn, `
+		SELECT payload_json FROM proposals
+		WHERE proposal_revision_id = ? AND status = 'accepted'
+		LIMIT 1
+	`, func(stmt *sqlite3.Stmt) (string, error) {
+		return stmt.ColumnText(0), nil
+	}, propRevID)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	var prop model.RevisionProposal
+	if json.Unmarshal([]byte(raw), &prop) != nil || !match(prop) {
+		return nil, false, nil
+	}
+	return model.NormalizeDeletionGuardRefs(prop.SourceCohortRefs), true, nil
+}
+
+func maintAcceptedProposalCohortRefsScan(
+	conn *sqlite3.Conn,
+	targetKind, revNeedle string,
+	match func(model.RevisionProposal) bool,
+) ([]string, bool, error) {
+	if revNeedle == "" {
+		return nil, false, nil
+	}
+	var foundRefs []string
+	found := false
+	err := govForEachRow(conn, `
+		SELECT payload_json FROM proposals
+		WHERE target_kind = ? AND status = 'accepted' AND instr(payload_json, ?) > 0
+		ORDER BY updated_seq DESC
+	`, func(stmt *sqlite3.Stmt) error {
+		if found {
+			return nil
+		}
+		var prop model.RevisionProposal
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &prop) != nil {
+			return nil
+		}
+		if match(prop) {
+			foundRefs = model.NormalizeDeletionGuardRefs(prop.SourceCohortRefs)
+			found = true
+		}
+		return nil
+	}, targetKind, revNeedle)
+	if err != nil {
+		return nil, false, err
+	}
+	return foundRefs, found, nil
+}
+
+func maintScopeFromColumns(scopeKind, repoID, wtID, taskID string) (model.Scope, bool) {
+	switch model.ScopeKind(scopeKind) {
+	case model.ScopeGlobal:
+		return model.GlobalScope(), true
+	case model.ScopeRepository:
+		rid, err := model.ParseRepositoryID(repoID)
+		if err != nil {
+			return model.Scope{}, false
+		}
+		return model.RepositoryScope(rid), true
+	case model.ScopeWorktree:
+		rid, err1 := model.ParseRepositoryID(repoID)
+		wid, err2 := model.ParseWorktreeID(wtID)
+		if err1 != nil || err2 != nil {
+			return model.Scope{}, false
+		}
+		return model.WorktreeScope(rid, wid), true
+	case model.ScopeTask:
+		tid, err := model.ParseTaskID(taskID)
+		if err != nil {
+			return model.Scope{}, false
+		}
+		return model.TaskScope(tid), true
+	default:
+		return model.Scope{}, false
+	}
 }
 
 func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.RepositoryID, expectedRev uint32) (*PurgePreviewResult, error) {

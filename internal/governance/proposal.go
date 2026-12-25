@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -674,20 +675,8 @@ func revStatusSuccessor(
 	return next, nil
 }
 
-func revMarshalDeletionGuards(target model.ObjectDeletionTarget, semKind string, payload any, scope model.Scope, sourceCohortRefs []string) (model.ObjectDeletionGuards, error) {
-	payloadJSON, err := codec.MarshalCanonical(payload)
-	if err != nil {
-		return model.ObjectDeletionGuards{}, err
-	}
-	scJSON, err := codec.MarshalCanonical(scope)
-	if err != nil {
-		return model.ObjectDeletionGuards{}, err
-	}
-	return model.DeriveObjectDeletionGuards(target, semKind, []string{string(payloadJSON)}, string(scJSON), revNormalizeStrings(sourceCohortRefs))
-}
-
 // ComputeAtomDeletionGuards computes the 4 content-free ETC1 SHA-256 object
-// deletion guards for an Atom matching revClassifyDeletionAdmission.
+// deletion guards for an Atom using the shared canonical model helper.
 func ComputeAtomDeletionGuards(
 	atomID model.AtomID,
 	kind model.AtomKind,
@@ -695,77 +684,111 @@ func ComputeAtomDeletionGuards(
 	scope model.Scope,
 	sourceCohortRefs []string,
 ) (model.ObjectDeletionGuards, error) {
-	return revMarshalDeletionGuards(
-		model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: atomID},
-		string(kind), val, scope, sourceCohortRefs,
-	)
+	return model.DeriveAtomDeletionGuards(atomID, kind, val, scope, sourceCohortRefs)
 }
 
 // ComputeProcedureDeletionGuards computes the 4 content-free ETC1 SHA-256 object
-// deletion guards for a Procedure matching revClassifyDeletionAdmission.
+// deletion guards for a Procedure using the shared canonical model helper.
 func ComputeProcedureDeletionGuards(
 	procID model.ProcedureID,
 	draft model.ProcedureDraft,
 	sourceCohortRefs []string,
 ) (model.ObjectDeletionGuards, error) {
-	return revMarshalDeletionGuards(
-		model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: procID},
-		string(draft.Kind), draft, draft.Scope, sourceCohortRefs,
-	)
+	return model.DeriveProcedureDeletionGuards(procID, draft, sourceCohortRefs)
 }
 
 // revClassifyDeletionAdmission compares a candidate proposal against object_deletions
-// tombstones (4 content-free ETC1 SHA-256 guards), matching Rust projections.rs:
-//   - Same (target_kind, semantic_kind_hash, scope_identity_hash):
-//   - exact payload match OR exact source cohort guard match -> FixedSuppression
-//   - otherwise (new content from fresh evidence in same kind+scope) -> HistoricalConflict
+// tombstones (4 content-free ETC1 SHA-256 guards) and suppression_hashes:
+//   - Direct reference to a forgotten target -> FixedSuppression
+//   - Root Create proposal with same (target_kind, semantic_kind_hash, scope_identity_hash):
+//     - exact payload match OR exact source cohort guard match OR all cohort refs suppressed -> FixedSuppression
+//     - otherwise (new content from fresh evidence in same kind+scope) -> HistoricalConflict
 func revClassifyDeletionAdmission(r store.Reader, prop model.RevisionProposal) (DeletionAdmissionKind, *model.ObjectReauthorizationRef, error) {
+	if prop.TargetID != nil {
+		deleted, err := revIsObjectDeleted(r, string(prop.TargetID.Kind), prop.TargetID.String())
+		if err != nil {
+			return DeletionClear, nil, err
+		}
+		if deleted {
+			return DeletionFixedSuppression, nil, nil
+		}
+	}
+
 	targetKind, guards, ok, err := revProposalDeletionGuards(prop)
 	if err != nil || !ok {
 		return DeletionClear, nil, err
 	}
 
-	var fixedSuppressed bool
-	var conflictRef *model.ObjectReauthorizationRef
+	type deletionMatch struct {
+		targetID                  string
+		deletionGeneration        uint64
+		purgeJobAuditRef          string
+		canonicalPayloadHash      string
+		sourceDerivationGuardHash string
+		payloadJSON               string
+	}
+	var matches []deletionMatch
 	if err := govForEachRow(r.Conn(), `
-		SELECT target_id, deletion_generation, purge_job_id,
-		       canonical_payload_hash, source_derivation_guard_hash
+		SELECT target_id, deletion_generation, COALESCE(purge_job_audit_ref, purge_job_id),
+		       canonical_payload_hash, source_derivation_guard_hash, payload_json
 		FROM object_deletions
 		WHERE target_kind = ?
 		  AND semantic_kind_hash = ?
 		  AND scope_identity_hash = ?
 		ORDER BY recorded_at_us ASC, deletion_generation ASC, target_id ASC
 	`, func(stmt *sqlite3.Stmt) error {
-		if fixedSuppressed {
-			return nil
-		}
-		if stmt.ColumnText(3) == guards.CanonicalPayloadHash || stmt.ColumnText(4) == guards.SourceDerivationGuardHash {
-			fixedSuppressed = true
-			return nil
-		}
-		if conflictRef == nil {
-			tid := stmt.ColumnText(0)
-			var dt model.ObjectDeletionTarget
-			switch model.ProposalTargetKind(targetKind) {
-			case model.ProposalTargetAtom:
-				dt = model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: model.AtomID(tid)}
-			case model.ProposalTargetProcedure:
-				dt = model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: model.ProcedureID(tid)}
-			case model.ProposalTargetCoreMembership:
-				dt = model.ObjectDeletionTarget{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: model.CoreMembershipID(tid)}
-			}
-			conflictRef = &model.ObjectReauthorizationRef{
-				Target:             dt,
-				DeletionGeneration: uint64(stmt.ColumnInt64(1)),
-				PurgeJobAuditRef:   stmt.ColumnText(2),
-			}
-		}
+		matches = append(matches, deletionMatch{
+			targetID:                  stmt.ColumnText(0),
+			deletionGeneration:        uint64(stmt.ColumnInt64(1)),
+			purgeJobAuditRef:          stmt.ColumnText(2),
+			canonicalPayloadHash:      stmt.ColumnText(3),
+			sourceDerivationGuardHash: stmt.ColumnText(4),
+			payloadJSON:               stmt.ColumnText(5),
+		})
 		return nil
 	}, targetKind, guards.SemanticKindHash, guards.ScopeIdentityHash); err != nil {
 		return DeletionClear, nil, err
 	}
-	if fixedSuppressed {
-		return DeletionFixedSuppression, nil, nil
+	if len(matches) == 0 {
+		return DeletionClear, nil, nil
+	}
+
+	cohortHashes, allHaveHash, err := revResolveCohortSuppressionHashes(r.Conn(), prop.SourceCohortRefs)
+	if err != nil {
+		return DeletionClear, nil, err
+	}
+
+	var conflictRef *model.ObjectReauthorizationRef
+	for _, m := range matches {
+		if m.canonicalPayloadHash == guards.CanonicalPayloadHash ||
+			m.sourceDerivationGuardHash == guards.SourceDerivationGuardHash {
+			return DeletionFixedSuppression, nil, nil
+		}
+		if allHaveHash && len(cohortHashes) > 0 {
+			suppressed, err := revAllHashesSuppressedForTarget(r.Conn(), targetKind, m.targetID, m.payloadJSON, cohortHashes)
+			if err != nil {
+				return DeletionClear, nil, err
+			}
+			if suppressed {
+				return DeletionFixedSuppression, nil, nil
+			}
+		}
+		if conflictRef == nil {
+			var dt model.ObjectDeletionTarget
+			switch model.ProposalTargetKind(targetKind) {
+			case model.ProposalTargetAtom:
+				dt = model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: model.AtomID(m.targetID)}
+			case model.ProposalTargetProcedure:
+				dt = model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: model.ProcedureID(m.targetID)}
+			case model.ProposalTargetCoreMembership:
+				dt = model.ObjectDeletionTarget{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: model.CoreMembershipID(m.targetID)}
+			}
+			conflictRef = &model.ObjectReauthorizationRef{
+				Target:             dt,
+				DeletionGeneration: m.deletionGeneration,
+				PurgeJobAuditRef:   m.purgeJobAuditRef,
+			}
+		}
 	}
 	if conflictRef != nil {
 		return DeletionHistoricalConflict, conflictRef, nil
@@ -773,29 +796,64 @@ func revClassifyDeletionAdmission(r store.Reader, prop model.RevisionProposal) (
 	return DeletionClear, nil, nil
 }
 
-func revProposalDeletionGuards(prop model.RevisionProposal) (string, model.ObjectDeletionGuards, bool, error) {
-	switch prop.Payload.Kind {
-	case model.ProposalTargetAtom:
-		if prop.Payload.Atom == nil || prop.Payload.Atom.Draft == nil {
-			return "", model.ObjectDeletionGuards{}, false, nil
-		}
-		d := prop.Payload.Atom.Draft
-		g, err := ComputeAtomDeletionGuards(model.NewAtomID(), d.Kind, d.Value, d.Scope, prop.SourceCohortRefs)
-		if err != nil {
-			return "", model.ObjectDeletionGuards{}, false, err
-		}
-		return "atom", g, true, nil
-	case model.ProposalTargetProcedure:
-		if prop.Payload.Procedure == nil || prop.Payload.Procedure.Draft == nil {
-			return "", model.ObjectDeletionGuards{}, false, nil
-		}
-		d := prop.Payload.Procedure.Draft
-		g, err := ComputeProcedureDeletionGuards(model.NewProcedureID(), *d, prop.SourceCohortRefs)
-		if err != nil {
-			return "", model.ObjectDeletionGuards{}, false, err
-		}
-		return "procedure", g, true, nil
-	default:
-		return "", model.ObjectDeletionGuards{}, false, nil
+func revResolveCohortSuppressionHashes(conn *sqlite3.Conn, refs []string) ([]string, bool, error) {
+	if len(refs) == 0 {
+		return nil, false, nil
 	}
+	hashes := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		var query string
+		switch {
+		case strings.HasPrefix(ref, "obs:"):
+			query = `SELECT COALESCE(suppression_ref_hash, '') FROM source_records WHERE source_observation_id = ? LIMIT 1`
+		case strings.HasPrefix(ref, "src:"):
+			query = `SELECT COALESCE(suppression_ref_hash, '') FROM source_records WHERE source_receipt_id = ? LIMIT 1`
+		default:
+			return nil, false, nil
+		}
+		h, err := govQueryRow(conn, query, func(stmt *sqlite3.Stmt) (string, error) {
+			return stmt.ColumnText(0), nil
+		}, ref)
+		if errors.Is(err, store.ErrNotFound) || h == "" {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		hashes = append(hashes, h)
+	}
+	return hashes, true, nil
+}
+
+func revAllHashesSuppressedForTarget(conn *sqlite3.Conn, targetKind, targetID, payloadJSON string, cohortHashes []string) (bool, error) {
+	targetHashes := make(map[string]struct{})
+	var ledgerPayload struct {
+		DefaultRetrievalSuppressionRefHashes []string `json:"default_retrieval_suppression_ref_hashes"`
+	}
+	if json.Unmarshal([]byte(payloadJSON), &ledgerPayload) == nil {
+		for _, h := range ledgerPayload.DefaultRetrievalSuppressionRefHashes {
+			if h != "" {
+				targetHashes[h] = struct{}{}
+			}
+		}
+	}
+	if err := govForEachRow(conn, `
+		SELECT ref_hash FROM suppression_hashes
+		WHERE target_kind = ? AND target_id = ?
+	`, func(stmt *sqlite3.Stmt) error {
+		targetHashes[stmt.ColumnText(0)] = struct{}{}
+		return nil
+	}, targetKind, targetID); err != nil {
+		return false, err
+	}
+	for _, h := range cohortHashes {
+		if _, ok := targetHashes[h]; !ok {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func revProposalDeletionGuards(prop model.RevisionProposal) (string, model.ObjectDeletionGuards, bool, error) {
+	return model.DeriveProposalDeletionGuards(prop)
 }

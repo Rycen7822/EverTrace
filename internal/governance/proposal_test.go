@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"evertrace/internal/codec"
+	"evertrace/internal/config"
+	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
 	"evertrace/internal/store"
@@ -667,5 +669,446 @@ func TestDeletionAdmissionFixedSuppressionAndHistoricalConflict(t *testing.T) {
 	})
 	if err != nil || withReauth.Status != ReviewStatusApplied {
 		t.Fatalf("accept with Reauthorize must succeed: %+v err=%v", withReauth, err)
+	}
+}
+
+// TestForgetObjectAndDeletionAdmissionEndToEnd verifies BUG-022 end-to-end:
+// OpsService.ForgetPreview + ForgetObject writes canonical object_deletions guards
+// matching ReviewService.SubmitProposal(CheckDeletionAdmission=true) for both
+// atoms (proposal-accepted and direct-seeded, across repository/worktree/task scopes)
+// and procedures (proposal-accepted and direct-seeded).
+func TestForgetObjectAndDeletionAdmissionEndToEnd(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+
+	cfg := config.DefaultConfig()
+	cfg.Runtime.DataDir = env.store.DataDir()
+	eff, err := config.NewEffectiveConfig(cfg)
+	if err != nil {
+		t.Fatalf("NewEffectiveConfig: %v", err)
+	}
+	opsSvc, err := NewOpsService(env.store, OpsServiceOptions{
+		Config: eff,
+		Clock:  func() time.Time { return time.UnixMicro(env.clock.Add(1000)) },
+	})
+	if err != nil {
+		t.Fatalf("NewOpsService: %v", err)
+	}
+
+	forgetTarget := func(target model.ObjectDeletionTarget) {
+		t.Helper()
+		prev, err := opsSvc.ForgetPreview(ctx, target)
+		if err != nil || prev.Status != DeletionPreviewAvailable || prev.Preview == nil {
+			t.Fatalf("ForgetPreview(%s) failed: prev=%+v err=%v", target.ObjectRef(), prev, err)
+		}
+		res, err := opsSvc.ForgetObject(ctx, ForgetObjectRequest{
+			RequestID:                  model.NewRequestID(),
+			ExpectedFrontier:           prev.Frontier,
+			Target:                     target,
+			ExpectedRevisionIDs:        prev.Preview.ExactRevisionIDs,
+			ExpectedDeletionGeneration: prev.Preview.DeletionGeneration,
+		})
+		if err != nil || res.Status != ipc.HumanActionApplied {
+			t.Fatalf("ForgetObject(%s) failed: res=%+v err=%v", target.ObjectRef(), res, err)
+		}
+	}
+
+	lookupDeletion := func(kind, id string) store.ObjectDeletion {
+		t.Helper()
+		var found *store.ObjectDeletion
+		err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			dels, err := rx.ListObjectDeletions()
+			if err != nil {
+				return err
+			}
+			for i := range dels {
+				if dels[i].TargetKind == kind && dels[i].TargetID == id {
+					d := dels[i]
+					found = &d
+					break
+				}
+			}
+			return nil
+		})
+		if err != nil || found == nil {
+			t.Fatalf("expected object_deletions row for %s/%s (err=%v)", kind, id, err)
+		}
+		return *found
+	}
+
+	// ---- 1. Atom created via accepted proposal, forgotten via OpsService.ForgetObject ----
+	obsAtomOrig := revTestObs(0x41)
+	obsAtomFresh := revTestObs(0x42)
+	origAtomDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "deploy_secret", "uses", "Legacy deploy token lives in .env.old.", obsAtomOrig)
+	atom, acceptedAtomProp := env.submitAndAcceptAtom(origAtomDraft)
+
+	forgetTarget(model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: atom.AtomID})
+
+	// Stored object_deletions row MUST match ComputeAtomDeletionGuards & model.DeriveAtomDeletionGuards bit-for-bit!
+	atomRow := lookupDeletion("atom", atom.AtomID.String())
+	wantAtomGuards, err := ComputeAtomDeletionGuards(atom.AtomID, atom.Kind, atom.Value, atom.Scope, acceptedAtomProp.SourceCohortRefs)
+	if err != nil {
+		t.Fatalf("ComputeAtomDeletionGuards: %v", err)
+	}
+	if atomRow.SemanticKindHash != wantAtomGuards.SemanticKindHash ||
+		atomRow.CanonicalPayloadHash != wantAtomGuards.CanonicalPayloadHash ||
+		atomRow.ScopeIdentityHash != wantAtomGuards.ScopeIdentityHash ||
+		atomRow.SourceDerivationGuardHash != wantAtomGuards.SourceDerivationGuardHash {
+		t.Fatalf("ForgetObject atom guards mismatch:\n got=(%s,%s,%s,%s)\nwant=(%s,%s,%s,%s)",
+			atomRow.SemanticKindHash, atomRow.CanonicalPayloadHash, atomRow.ScopeIdentityHash, atomRow.SourceDerivationGuardHash,
+			wantAtomGuards.SemanticKindHash, wantAtomGuards.CanonicalPayloadHash, wantAtomGuards.ScopeIdentityHash, wantAtomGuards.SourceDerivationGuardHash)
+	}
+
+	// 1a. Re-proposing exact forgotten atom content with fresh obs & newer ValidFromUS -> FixedSuppression!
+	sameAtomDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "deploy_secret", "uses", "Legacy deploy token lives in .env.old.", obsAtomFresh)
+	sameAtomDraft.ValidityInterval.ValidFromUS = env.clock.Add(5000)
+	supAtom1, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetAtom,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &sameAtomDraft},
+		},
+		EvidenceRefs:           []string{obsAtomFresh.String()},
+		SourceCohortRefs:       []string{obsAtomFresh.String()},
+		Eligibility:            model.EligibilityAutoEligible,
+		CreatedBy:              model.ProposalCreatedByAgent,
+		CheckDeletionAdmission: true,
+	})
+	if err != nil || supAtom1.Kind != SubmitOutcomeFixedSuppression {
+		t.Fatalf("expected FixedSuppression on forgotten atom exact payload, got %+v err=%v", supAtom1, err)
+	}
+
+	// 1b. Re-proposing different atom content from SAME forgotten cohort -> FixedSuppression!
+	sameCohortDraft := env.atomDraft(
+		model.AtomKindFact, env.repoScope(), "deploy_secret", "uses",
+		"Restated legacy token note from forgotten source.", obsAtomOrig,
+	)
+	supAtom2, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetAtom,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &sameCohortDraft},
+		},
+		EvidenceRefs:           []string{obsAtomOrig.String()},
+		SourceCohortRefs:       []string{obsAtomOrig.String()},
+		Eligibility:            model.EligibilityAutoEligible,
+		CreatedBy:              model.ProposalCreatedByAgent,
+		CheckDeletionAdmission: true,
+	})
+	if err != nil || supAtom2.Kind != SubmitOutcomeFixedSuppression {
+		t.Fatalf("expected FixedSuppression on forgotten atom same source cohort, got %+v err=%v", supAtom2, err)
+	}
+
+	// 1c. Re-proposing different atom content from FRESH cohort in same (kind, scope) -> HistoricalConflict + Reauthorize!
+	freshAtomDraft := env.atomDraft(
+		model.AtomKindFact, env.repoScope(), "deploy_kms", "uses",
+		"Deployments now authenticate via OIDC workload identity.", obsAtomFresh,
+	)
+	hcAtom, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetAtom,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &freshAtomDraft},
+		},
+		EvidenceRefs:           []string{obsAtomFresh.String()},
+		SourceCohortRefs:       []string{obsAtomFresh.String()},
+		Eligibility:            model.EligibilityAutoEligible,
+		CreatedBy:              model.ProposalCreatedByAgent,
+		CheckDeletionAdmission: true,
+	})
+	if err != nil || hcAtom.Kind != SubmitOutcomeRevision || !hcAtom.HistoricalConflict {
+		t.Fatalf("expected HistoricalConflict for fresh atom in same (kind,scope), got %+v err=%v", hcAtom, err)
+	}
+	if hcAtom.Proposal.Eligibility != model.EligibilityManualRequired ||
+		hcAtom.Proposal.ReviewReason == nil || *hcAtom.Proposal.ReviewReason != "forgotten_object_historical_conflict" {
+		t.Fatalf("unexpected historical conflict metadata: %+v", hcAtom.Proposal)
+	}
+	atomView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         hcAtom.Proposal.ProposalID,
+		ExpectedRevisionID: hcAtom.Proposal.ProposalRevisionID,
+	})
+	if err != nil || atomView.Reauthorization == nil || atomView.Reauthorization.Target.AtomID != atom.AtomID {
+		t.Fatalf("expected Reauthorization pointing to forgotten atom %s, got %+v err=%v", atom.AtomID, atomView, err)
+	}
+	if noReauth, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   atomView.Frontier,
+		ProposalID:         hcAtom.Proposal.ProposalID,
+		ExpectedRevisionID: hcAtom.Proposal.ProposalRevisionID,
+		ExpectedDigest:     atomView.ConfirmationDigest,
+		Reauthorize:        false,
+	}); err != nil || noReauth.Status != ReviewStatusUnavailable {
+		t.Fatalf("accept without Reauthorize must be unavailable, got %+v err=%v", noReauth, err)
+	}
+	if withReauth, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+		RequestID:          model.NewRequestID(),
+		ReviewedFrontier:   atomView.Frontier,
+		ProposalID:         hcAtom.Proposal.ProposalID,
+		ExpectedRevisionID: hcAtom.Proposal.ProposalRevisionID,
+		ExpectedDigest:     atomView.ConfirmationDigest,
+		Reauthorize:        true,
+	}); err != nil || withReauth.Status != ReviewStatusApplied {
+		t.Fatalf("accept with Reauthorize must succeed, got %+v err=%v", withReauth, err)
+	}
+
+	// 1d. Different AtomKind in same scope -> Clear (HistoricalConflict=false)!
+	diffKindDraft := env.atomDraft(model.AtomKindConstraint, env.repoScope(), "ci", "requires", "Run race detector on CI.", obsAtomFresh)
+	clearAtom, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetAtom,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &diffKindDraft},
+		},
+		EvidenceRefs:           []string{obsAtomFresh.String()},
+		SourceCohortRefs:       []string{obsAtomFresh.String()},
+		Eligibility:            model.EligibilityManualRequired,
+		CreatedBy:              model.ProposalCreatedByAgent,
+		CheckDeletionAdmission: true,
+	})
+	if err != nil || clearAtom.Kind != SubmitOutcomeRevision || clearAtom.HistoricalConflict {
+		t.Fatalf("different kind in same scope must be clear, got %+v err=%v", clearAtom, err)
+	}
+
+	// ---- 2. Directly seeded atoms (no accepted proposal) in Worktree & Task scopes ----
+	for idx, tc := range []struct {
+		name  string
+		scope model.Scope
+		seed  byte
+	}{
+		{"worktree", env.wtScope(), 0x51},
+		{"task", env.taskScope(), 0x55},
+	} {
+		obsDir := revTestObs(tc.seed)
+		obsNew := revTestObs(tc.seed + 1)
+		directDraft := env.atomDraft(model.AtomKindClaim, tc.scope, "direct_"+tc.name, "states", "Direct seeded canary content.", obsDir)
+		directAtom := model.Atom{
+			AtomID:                  model.NewAtomID(),
+			RevisionID:              model.NewRevisionID(),
+			Kind:                    directDraft.Kind,
+			EpistemicStatus:         directDraft.EpistemicStatus,
+			LifecycleStatus:         model.AtomLifecycleActive,
+			Authority:               model.AuthorityAgentInferred,
+			Value:                   directDraft.Value,
+			Scope:                   directDraft.Scope,
+			ConditionIRVersion:      1,
+			ApplicabilityExpr:       directDraft.ApplicabilityExpr,
+			ValidityInterval:        directDraft.ValidityInterval,
+			Provenance:              directDraft.Provenance,
+			SourceObservationRefs:   directDraft.SourceObservationRefs,
+			EvidenceRefs:            directDraft.EvidenceRefs,
+			SupersedesRevisionRefs:  directDraft.SupersedesRevisionRefs,
+			SupportsRevisionRefs:    directDraft.SupportsRevisionRefs,
+			ContradictsRevisionRefs: directDraft.ContradictsRevisionRefs,
+			CreatedAtUS:             env.clock.Add(int64(idx+1) * 1000),
+		}
+		if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+			return revUpsertAtomModel(tx, directAtom, nil)
+		}); err != nil {
+			t.Fatalf("seed direct %s atom: %v", tc.name, err)
+		}
+
+		forgetTarget(model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: directAtom.AtomID})
+
+		repropExact := env.atomDraft(model.AtomKindClaim, tc.scope, "direct_"+tc.name, "states", "Direct seeded canary content.", obsNew)
+		repropExact.ValidityInterval.ValidFromUS = env.clock.Add(9000)
+		outExact, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind: model.ProposalTargetAtom,
+			Operation:  model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &repropExact},
+			},
+			EvidenceRefs:           []string{obsNew.String()},
+			SourceCohortRefs:       []string{obsNew.String()},
+			Eligibility:            model.EligibilityAutoEligible,
+			CreatedBy:              model.ProposalCreatedByAgent,
+			CheckDeletionAdmission: true,
+		})
+		if err != nil || outExact.Kind != SubmitOutcomeFixedSuppression {
+			t.Fatalf("%s direct atom exact reproposal expected FixedSuppression, got %+v err=%v", tc.name, outExact, err)
+		}
+
+		repropSameSrc := env.atomDraft(model.AtomKindClaim, tc.scope, "direct_"+tc.name, "states", "Reworded from same direct obs.", obsDir)
+		outSameSrc, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind: model.ProposalTargetAtom,
+			Operation:  model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &repropSameSrc},
+			},
+			EvidenceRefs:           []string{obsDir.String()},
+			SourceCohortRefs:       []string{obsDir.String()},
+			Eligibility:            model.EligibilityAutoEligible,
+			CreatedBy:              model.ProposalCreatedByAgent,
+			CheckDeletionAdmission: true,
+		})
+		if err != nil || outSameSrc.Kind != SubmitOutcomeFixedSuppression {
+			t.Fatalf("%s direct atom same-source reproposal expected FixedSuppression, got %+v err=%v", tc.name, outSameSrc, err)
+		}
+
+		repropFresh := env.atomDraft(model.AtomKindClaim, tc.scope, "other_"+tc.name, "states", "Brand new claim in same scope.", obsNew)
+		outFresh, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind: model.ProposalTargetAtom,
+			Operation:  model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &repropFresh},
+			},
+			EvidenceRefs:           []string{obsNew.String()},
+			SourceCohortRefs:       []string{obsNew.String()},
+			Eligibility:            model.EligibilityAutoEligible,
+			CreatedBy:              model.ProposalCreatedByAgent,
+			CheckDeletionAdmission: true,
+		})
+		if err != nil || outFresh.Kind != SubmitOutcomeRevision || !outFresh.HistoricalConflict {
+			t.Fatalf("%s direct atom fresh reproposal expected HistoricalConflict, got %+v err=%v", tc.name, outFresh, err)
+		}
+	}
+
+	// ---- 3. Procedure created via accepted proposal, forgotten via OpsService.ForgetObject ----
+	obsProcOrig := revTestObs(0x61)
+	obsProcFresh := revTestObs(0x62)
+	origProcDraft := env.procDraft(env.repoScope(), "Legacy Rollout Runbook", "Outdated manual rollout procedure", nil, obsProcOrig.String())
+	proc, acceptedProcProp := env.submitAndAcceptProcedure(origProcDraft)
+
+	forgetTarget(model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: proc.Revision.ProcedureID})
+
+	procRow := lookupDeletion("procedure", proc.Revision.ProcedureID.String())
+	wantProcGuards, err := ComputeProcedureDeletionGuards(proc.Revision.ProcedureID, proc.Revision.Draft, acceptedProcProp.SourceCohortRefs)
+	if err != nil {
+		t.Fatalf("ComputeProcedureDeletionGuards: %v", err)
+	}
+	if procRow.SemanticKindHash != wantProcGuards.SemanticKindHash ||
+		procRow.CanonicalPayloadHash != wantProcGuards.CanonicalPayloadHash ||
+		procRow.ScopeIdentityHash != wantProcGuards.ScopeIdentityHash ||
+		procRow.SourceDerivationGuardHash != wantProcGuards.SourceDerivationGuardHash {
+		t.Fatalf("ForgetObject procedure guards mismatch:\n got=(%s,%s,%s,%s)\nwant=(%s,%s,%s,%s)",
+			procRow.SemanticKindHash, procRow.CanonicalPayloadHash, procRow.ScopeIdentityHash, procRow.SourceDerivationGuardHash,
+			wantProcGuards.SemanticKindHash, wantProcGuards.CanonicalPayloadHash, wantProcGuards.ScopeIdentityHash, wantProcGuards.SourceDerivationGuardHash)
+	}
+
+	// 3a. Re-proposing exact forgotten procedure content with FRESH evidence ref -> FixedSuppression!
+	sameProcDraft := env.procDraft(env.repoScope(), "Legacy Rollout Runbook", "Outdated manual rollout procedure", nil, obsProcFresh.String())
+	supProc1, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetProcedure,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind:      model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &sameProcDraft},
+		},
+		EvidenceRefs:           []string{obsProcFresh.String()},
+		SourceCohortRefs:       []string{obsProcFresh.String()},
+		Eligibility:            model.EligibilityAutoEligible,
+		CreatedBy:              model.ProposalCreatedByAgent,
+		CheckDeletionAdmission: true,
+	})
+	if err != nil || supProc1.Kind != SubmitOutcomeFixedSuppression {
+		t.Fatalf("expected FixedSuppression on forgotten procedure exact payload, got %+v err=%v", supProc1, err)
+	}
+
+	// 3b. Re-proposing DIFFERENT procedure content from SAME forgotten cohort -> FixedSuppression!
+	sameCohortProcDraft := env.procDraft(env.repoScope(), "Renamed Rollout Runbook", "Reworded from same forgotten source", nil, obsProcOrig.String())
+	supProc2, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetProcedure,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind:      model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &sameCohortProcDraft},
+		},
+		EvidenceRefs:           []string{obsProcOrig.String()},
+		SourceCohortRefs:       []string{obsProcOrig.String()},
+		Eligibility:            model.EligibilityAutoEligible,
+		CreatedBy:              model.ProposalCreatedByAgent,
+		CheckDeletionAdmission: true,
+	})
+	if err != nil || supProc2.Kind != SubmitOutcomeFixedSuppression {
+		t.Fatalf("expected FixedSuppression on forgotten procedure same source cohort, got %+v err=%v", supProc2, err)
+	}
+
+	// 3c. Re-proposing DIFFERENT procedure content from FRESH cohort in same (kind, scope) -> HistoricalConflict!
+	freshProcDraft := env.procDraft(env.repoScope(), "Automated Canary Rollout", "Fresh automated rollout workflow", nil, obsProcFresh.String())
+	hcProc, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetProcedure,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind:      model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &freshProcDraft},
+		},
+		EvidenceRefs:           []string{obsProcFresh.String()},
+		SourceCohortRefs:       []string{obsProcFresh.String()},
+		Eligibility:            model.EligibilityAutoEligible,
+		CreatedBy:              model.ProposalCreatedByAgent,
+		CheckDeletionAdmission: true,
+	})
+	if err != nil || hcProc.Kind != SubmitOutcomeRevision || !hcProc.HistoricalConflict {
+		t.Fatalf("expected HistoricalConflict for fresh procedure in same (kind,scope), got %+v err=%v", hcProc, err)
+	}
+	procView, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+		ProposalID:         hcProc.Proposal.ProposalID,
+		ExpectedRevisionID: hcProc.Proposal.ProposalRevisionID,
+	})
+	if err != nil || procView.Reauthorization == nil || procView.Reauthorization.Target.ProcedureID != proc.Revision.ProcedureID {
+		t.Fatalf("expected Reauthorization pointing to forgotten procedure %s, got %+v err=%v", proc.Revision.ProcedureID, procView, err)
+	}
+
+	// 3d. Different ProcedureKind in same scope -> Clear!
+	diagProcDraft := env.procDraft(env.repoScope(), "Diagnose Latency", "Inspect trace spans", nil, obsProcFresh.String())
+	diagProcDraft.Kind = model.ProcedureKindDiagnostic
+	clearProc, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetProcedure,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind:      model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &diagProcDraft},
+		},
+		EvidenceRefs:           []string{obsProcFresh.String()},
+		SourceCohortRefs:       []string{obsProcFresh.String()},
+		Eligibility:            model.EligibilityManualRequired,
+		CreatedBy:              model.ProposalCreatedByAgent,
+		CheckDeletionAdmission: true,
+	})
+	if err != nil || clearProc.Kind != SubmitOutcomeRevision || clearProc.HistoricalConflict {
+		t.Fatalf("different procedure kind in same scope must be clear, got %+v err=%v", clearProc, err)
+	}
+
+	// ---- 4. Directly seeded procedure (no accepted proposal, matching gov_forget Tear suite) ----
+	obsDirectProc := revTestObs(0x71)
+	obsDirectProcFresh := revTestObs(0x72)
+	directProcDraft := env.procDraft(env.wtScope(), "Worktree Direct Procedure", "Direct procedure summary", nil, obsDirectProc.String())
+	directProcRev := model.ProcedureRevision{
+		ProcedureID:        model.NewProcedureID(),
+		RevisionID:         model.NewRevisionID(),
+		RevisionGeneration: 1,
+		Draft:              directProcDraft,
+		SourceWatermark:    1,
+		CreatedAtUS:        env.clock.Add(1000),
+	}
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return revUpsertProcedureModel(tx, directProcRev, model.ProcedureActiveProbationary, nil)
+	}); err != nil {
+		t.Fatalf("seed direct procedure: %v", err)
+	}
+	forgetTarget(model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: directProcRev.ProcedureID})
+
+	repropDirectProc := env.procDraft(env.wtScope(), "Worktree Direct Procedure", "Direct procedure summary", nil, obsDirectProcFresh.String())
+	supDirectProc, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+		TargetKind: model.ProposalTargetProcedure,
+		Operation:  model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind:      model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &repropDirectProc},
+		},
+		EvidenceRefs:           []string{obsDirectProcFresh.String()},
+		SourceCohortRefs:       []string{obsDirectProcFresh.String()},
+		Eligibility:            model.EligibilityAutoEligible,
+		CreatedBy:              model.ProposalCreatedByAgent,
+		CheckDeletionAdmission: true,
+	})
+	if err != nil || supDirectProc.Kind != SubmitOutcomeFixedSuppression {
+		t.Fatalf("expected FixedSuppression on direct forgotten procedure, got %+v err=%v", supDirectProc, err)
 	}
 }

@@ -2,7 +2,6 @@ package dream
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strconv"
@@ -853,28 +852,10 @@ const (
 	deletionFixedSuppression
 )
 
-// AtomDeletionGuards computes content-free ObjectDeletionGuards matching
-// model.DeriveObjectDeletionGuards for a descriptive/normative atom draft.
+// AtomDeletionGuards computes content-free ObjectDeletionGuards using the shared
+// canonical model helper matching ForgetObject, ReviewService, and extract.
 func AtomDeletionGuards(atomID model.AtomID, draft model.AtomDraft, sourceCohortRefs []string) (model.ObjectDeletionGuards, error) {
-	digest, err := draft.SemanticDigest()
-	if err != nil {
-		return model.ObjectDeletionGuards{}, err
-	}
-	kindJSON, err := json.Marshal(draft.Kind)
-	if err != nil {
-		return model.ObjectDeletionGuards{}, err
-	}
-	scopeJSON, err := codec.MarshalCanonical(draft.Scope)
-	if err != nil {
-		return model.ObjectDeletionGuards{}, err
-	}
-	return model.DeriveObjectDeletionGuards(
-		model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: atomID},
-		string(kindJSON),
-		[]string{hex.EncodeToString(digest[:])},
-		string(scopeJSON),
-		sortedUniqueStrings(sourceCohortRefs),
-	)
+	return model.DeriveAtomDeletionGuards(atomID, draft.Kind, draft.Value, draft.Scope, sourceCohortRefs)
 }
 
 func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposal) deletionAdmissionKind {
@@ -957,84 +938,20 @@ func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposa
 		}
 	}
 
-	// 3. Create proposal tombstone guard comparison (matching Rust classify_deletion_candidate).
-	if proposal.Operation != model.ProposalOpCreate || proposal.TargetID != nil || proposal.BaseRevisionID != nil {
-		return deletionClear
-	}
-	var family string
-	var semanticKind, canonicalPayload, scopeIdentity string
-	switch proposal.Payload.Kind {
-	case model.ProposalTargetAtom:
-		if proposal.Payload.Atom == nil || proposal.Payload.Atom.Draft == nil {
-			return deletionClear
-		}
-		family = "atom"
-		digest, err := proposal.Payload.Atom.Draft.SemanticDigest()
-		if err != nil {
-			return deletionFixedSuppression
-		}
-		canonicalPayload = hex.EncodeToString(digest[:])
-		kb, _ := json.Marshal(proposal.Payload.Atom.Draft.Kind)
-		sb, _ := codec.MarshalCanonical(proposal.Payload.Atom.Draft.Scope)
-		semanticKind = string(kb)
-		scopeIdentity = string(sb)
-	case model.ProposalTargetProcedure:
-		if proposal.Payload.Procedure == nil || proposal.Payload.Procedure.Draft == nil {
-			return deletionClear
-		}
-		family = "procedure"
-		db, err := codec.MarshalCanonical(proposal.Payload.Procedure.Draft)
-		if err != nil {
-			return deletionFixedSuppression
-		}
-		canonicalPayload = string(db)
-		kb, _ := json.Marshal(proposal.Payload.Procedure.Draft.Kind)
-		sb, _ := codec.MarshalCanonical(proposal.Payload.Procedure.Draft.Scope)
-		semanticKind = string(kb)
-		scopeIdentity = string(sb)
-	default:
-		return deletionClear
-	}
-
-	var familyDeletions []objectDeletionRow
-	for _, d := range snap.Deletions {
-		if d.TargetKind == family {
-			familyDeletions = append(familyDeletions, d)
-		}
-	}
-	if len(familyDeletions) == 0 {
-		return deletionClear
-	}
-
-	// Derive candidate guards once using first deletion's valid target ID (DeriveObjectDeletionGuards only hashes kind name).
-	var target model.ObjectDeletionTarget
-	switch family {
-	case "atom":
-		aid, err := model.ParseAtomID(familyDeletions[0].TargetID)
-		if err != nil {
-			aid = model.NewAtomID()
-		}
-		target = model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: aid}
-	case "procedure":
-		pid, err := model.ParseProcedureID(familyDeletions[0].TargetID)
-		if err != nil {
-			pid = model.NewProcedureID()
-		}
-		target = model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: pid}
-	}
-	guards, err := model.DeriveObjectDeletionGuards(
-		target,
-		semanticKind,
-		[]string{canonicalPayload},
-		scopeIdentity,
-		proposal.SourceCohortRefs,
-	)
+	// 3. Create proposal tombstone guard comparison via the shared canonical helper.
+	family, guards, ok, err := model.DeriveProposalDeletionGuards(proposal)
 	if err != nil {
 		return deletionFixedSuppression
 	}
+	if !ok {
+		return deletionClear
+	}
 
 	hasConflict := false
-	for _, del := range familyDeletions {
+	for _, del := range snap.Deletions {
+		if del.TargetKind != family {
+			continue
+		}
 		if guards.SemanticKindHash != del.SemanticKindHash || guards.ScopeIdentityHash != del.ScopeIdentityHash {
 			continue
 		}
