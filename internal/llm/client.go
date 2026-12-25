@@ -519,11 +519,17 @@ func (c *HTTPSemanticClient) completeJSONCapped(
 		return "", Usage{}, ErrNonSuccess
 	}
 
-	c.circuit.RecordSuccess(c.endpoint)
 	body, err := readBoundedBody(callCtx, resp, ProviderResponseMaxBytes)
 	if err != nil {
+		if errors.Is(callCtx.Err(), context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
+			return "", Usage{}, ctx.Err()
+		}
+		if errors.Is(err, ErrTransport) || errors.Is(err, ErrTimeout) {
+			c.circuit.RecordTransportFailure(c.endpoint)
+		}
 		return "", Usage{}, err
 	}
+	c.circuit.RecordSuccess(c.endpoint)
 
 	content, inputTokens, outputTokens, err := extractResponseContent(c.protocol, body)
 	if err != nil {

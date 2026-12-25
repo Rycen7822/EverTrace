@@ -3,6 +3,7 @@ package llm
 import (
 	"context"
 	"errors"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -392,4 +393,412 @@ func TestQuotaLedgerDualSQLiteAtomic0600RAIIAndDeferFix(t *testing.T) {
 	if raw, _ := os.ReadFile(target); string(raw) != "untouched" {
 		t.Fatalf("symlink target was modified!")
 	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+type errReadCloser struct {
+	err error
+}
+
+func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
+func (e errReadCloser) Close() error             { return nil }
+
+type blockingReadCloser struct {
+	ctx    context.Context
+	onRead chan struct{}
+	once   sync.Once
+}
+
+func (b *blockingReadCloser) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.onRead) })
+	<-b.ctx.Done()
+	return 0, b.ctx.Err()
+}
+
+func (b *blockingReadCloser) Close() error { return nil }
+
+func assertRoundTripStatus(t *testing.T, base http.RoundTripper, count *atomic.Int32) http.RoundTripper {
+	t.Helper()
+	return roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(req)
+		if err != nil {
+			t.Errorf("expected 200 OK headers before mid-body failure, RoundTrip failed early: %v", err)
+			return nil, err
+		}
+		if resp.StatusCode == http.StatusOK {
+			count.Add(1)
+		}
+		return resp, nil
+	})
+}
+
+func TestCircuitBreakerMidBodyFailuresPreserveAndTrip(t *testing.T) {
+	t.Parallel()
+
+	const validDeepSearchBody = `{
+		"choices": [{
+			"finish_reason": "stop",
+			"message": {"role": "assistant", "content": "{\"sufficient\":true,\"rewritten_queries\":[]}"}
+		}],
+		"usage": {"prompt_tokens": 10, "completion_tokens": 5}
+	}`
+
+	newTestClient := func(
+		t *testing.T, baseURL string, clk *fakeClock, cb *CircuitBreaker,
+		timeout time.Duration, rt http.RoundTripper,
+	) *HTTPSemanticClient {
+		t.Helper()
+		cfg := config.DefaultConfig().Llm
+		cfg.BaseURL = mustTestBaseURL(t, baseURL)
+		cfg.APIKeyEnv = "K"
+		opts := []ClientOption{
+			WithClock(clk),
+			WithCircuitBreaker(cb),
+			WithEnvLookup(testEnv(map[string]string{"K": "secret"})),
+		}
+		if rt != nil {
+			opts = append(opts, WithTransport(rt))
+		}
+		c, err := NewSemanticClient(cfg, opts...)
+		if err != nil {
+			t.Fatalf("NewSemanticClient: %v", err)
+		}
+		if timeout > 0 {
+			c.timeout = timeout
+		}
+		return c
+	}
+
+	t.Run("midbody_tcp_drop_trips_circuit_and_escalates", func(t *testing.T) {
+		t.Parallel()
+
+		var httpHits, admitHits, ok200Count atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "512")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"choices":[`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			panic(http.ErrAbortHandler)
+		}))
+		defer srv.Close()
+
+		clk := newFakeClock(time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC))
+		cb := NewCircuitBreaker(clk)
+		client := newTestClient(t, srv.URL+"/v1", clk, cb, 2*time.Second, assertRoundTripStatus(t, srv.Client().Transport, &ok200Count))
+		admit := func(context.Context) error {
+			admitHits.Add(1)
+			return nil
+		}
+
+		for strike := 1; strike <= 3; strike++ {
+			_, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, admit)
+			if !errors.Is(err, ErrTransport) {
+				t.Fatalf("strike %d: expected ErrTransport, got %v", strike, err)
+			}
+			rem := client.CooldownRemaining("")
+			if strike < 3 && rem != 0 {
+				t.Fatalf("strike %d: expected 0 cooldown before 3rd strike, got %v", strike, rem)
+			}
+			if strike == 3 && rem != 60*time.Second {
+				t.Fatalf("strike 3: expected 60s cooldown, got %v", rem)
+			}
+		}
+		if ok200Count.Load() != 3 {
+			t.Fatalf("expected 3 HTTP 200 header responses before mid-body drops, got %d", ok200Count.Load())
+		}
+
+		// 4th call must short-circuit before admission & HTTP dial.
+		_, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, admit)
+		if !errors.Is(err, ErrTransport) {
+			t.Fatalf("call 4: expected ErrTransport short-circuit, got %v", err)
+		}
+		if httpHits.Load() != 3 || admitHits.Load() != 3 {
+			t.Fatalf("expected 3 HTTP & 3 admit calls before short-circuit, got http=%d admit=%d", httpHits.Load(), admitHits.Load())
+		}
+
+		// After cooldown expires, next mid-body drop escalates to 300s.
+		clk.Advance(61 * time.Second)
+		_, _, err = client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, admit)
+		if !errors.Is(err, ErrTransport) {
+			t.Fatalf("strike 4: expected ErrTransport, got %v", err)
+		}
+		if rem := client.CooldownRemaining(""); rem != 300*time.Second {
+			t.Fatalf("strike 4: expected 300s escalated cooldown, got %v", rem)
+		}
+	})
+
+	t.Run("midbody_stall_timeout_trips_circuit", func(t *testing.T) {
+		t.Parallel()
+
+		unblock := make(chan struct{})
+		var httpHits, ok200Count atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			httpHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"choices":[`))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-unblock:
+			}
+		}))
+		defer srv.Close()
+		defer close(unblock)
+
+		clk := newFakeClock(time.Date(2026, 12, 25, 13, 10, 0, 0, time.UTC))
+		cb := NewCircuitBreaker(clk)
+		client := newTestClient(t, srv.URL+"/v1", clk, cb, 60*time.Millisecond, assertRoundTripStatus(t, srv.Client().Transport, &ok200Count))
+
+		for strike := 1; strike <= 3; strike++ {
+			_, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil)
+			if !errors.Is(err, ErrTimeout) {
+				t.Fatalf("strike %d: expected ErrTimeout, got %v", strike, err)
+			}
+			rem := client.CooldownRemaining("")
+			if strike < 3 && rem != 0 {
+				t.Fatalf("strike %d: expected 0 cooldown before 3rd strike, got %v", strike, rem)
+			}
+			if strike == 3 && rem != 60*time.Second {
+				t.Fatalf("strike 3: expected 60s cooldown, got %v", rem)
+			}
+		}
+		if ok200Count.Load() != 3 {
+			t.Fatalf("expected 3 HTTP 200 header responses before mid-body stalls, got %d", ok200Count.Load())
+		}
+
+		// 4th call short-circuits immediately without hitting the server.
+		_, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil)
+		if !errors.Is(err, ErrTransport) {
+			t.Fatalf("call 4: expected ErrTransport short-circuit, got %v", err)
+		}
+		if httpHits.Load() != 3 {
+			t.Fatalf("expected 3 HTTP calls before short-circuit, got %d", httpHits.Load())
+		}
+	})
+
+	t.Run("midbody_failure_and_caller_cancel_preserve_prior_failure_streak", func(t *testing.T) {
+		t.Parallel()
+
+		// mode: 0 = 503, 1 = 200 mid-body TCP drop, 2 = 200 stall (for timeout), 3 = valid 200, 4 = 200 oversize
+		var mode, ok200Count atomic.Int32
+		unblock := make(chan struct{})
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch mode.Load() {
+			case 0:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 1:
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "512")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"choices":[`))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				panic(http.ErrAbortHandler)
+			case 2:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"choices":[`))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				select {
+				case <-r.Context().Done():
+				case <-unblock:
+				}
+			case 3:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, validDeepSearchBody)
+			case 4:
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Content-Length", "1048576")
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		defer srv.Close()
+		defer close(unblock)
+
+		clk := newFakeClock(time.Date(2026, 12, 25, 13, 20, 0, 0, time.UTC))
+		cb := NewCircuitBreaker(clk)
+		client := newTestClient(t, srv.URL+"/v1", clk, cb, 80*time.Millisecond, assertRoundTripStatus(t, srv.Client().Transport, &ok200Count))
+
+		// A. 2x 503 + 1x 200 mid-body TCP drop -> immediately trips 60s (prior streak not reset).
+		mode.Store(0)
+		for i := 0; i < 2; i++ {
+			if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); !errors.Is(err, ErrNonSuccess) {
+				t.Fatalf("503 #%d: got %v, want ErrNonSuccess", i+1, err)
+			}
+		}
+		if client.CooldownRemaining("") != 0 {
+			t.Fatalf("expected 0 cooldown after 2x 503")
+		}
+		mode.Store(1)
+		if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); !errors.Is(err, ErrTransport) {
+			t.Fatalf("mid-body drop after 2x 503: got %v, want ErrTransport", err)
+		}
+		if rem := client.CooldownRemaining(""); rem != 60*time.Second {
+			t.Fatalf("mid-body drop after 2x 503 must trip 60s cooldown, got %v", rem)
+		}
+
+		// B. 2x 503 + 1x 200 mid-body timeout -> immediately trips 60s.
+		client.ResetCircuitForReload()
+		mode.Store(0)
+		for i := 0; i < 2; i++ {
+			if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); !errors.Is(err, ErrNonSuccess) {
+				t.Fatalf("503 #%d: got %v, want ErrNonSuccess", i+1, err)
+			}
+		}
+		mode.Store(2)
+		if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); !errors.Is(err, ErrTimeout) {
+			t.Fatalf("mid-body stall after 2x 503: got %v, want ErrTimeout", err)
+		}
+		if rem := client.CooldownRemaining(""); rem != 60*time.Second {
+			t.Fatalf("mid-body stall after 2x 503 must trip 60s cooldown, got %v", rem)
+		}
+
+		// C. Caller-initiated context.Canceled deterministically inside readBoundedBody
+		// neither trips circuit nor resets prior streak.
+		client.ResetCircuitForReload()
+		inBodyRead := make(chan struct{})
+		var cancelMode atomic.Int32
+		cancelRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if cancelMode.Load() == 0 {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Header:     make(http.Header),
+					Body:       http.NoBody,
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       &blockingReadCloser{ctx: req.Context(), onRead: inBodyRead},
+				Request:    req,
+			}, nil
+		})
+		cancelClient := newTestClient(t, srv.URL+"/v1", clk, cb, 2*time.Second, cancelRT)
+		cancelMode.Store(0)
+		for i := 0; i < 2; i++ {
+			if _, _, err := cancelClient.EvaluateDeepSearch(
+				context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil,
+			); !errors.Is(err, ErrNonSuccess) {
+				t.Fatalf("503 #%d: got %v, want ErrNonSuccess", i+1, err)
+			}
+		}
+		cancelMode.Store(1)
+		callCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-inBodyRead
+			cancel()
+		}()
+		_, _, err := cancelClient.EvaluateDeepSearch(callCtx, DeepSearchRewriteInput{Query: "q"}, 256, nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("caller mid-body cancel: got %v, want context.Canceled", err)
+		}
+		if rem := cancelClient.CooldownRemaining(""); rem != 0 {
+			t.Fatalf("caller mid-body cancel must not trip circuit, got cooldown=%v", rem)
+		}
+		// One more 503 must trip immediately (proving the 200 OK headers did NOT reset the 2 prior 503s).
+		cancelMode.Store(0)
+		if _, _, err := cancelClient.EvaluateDeepSearch(
+			context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil,
+		); !errors.Is(err, ErrNonSuccess) {
+			t.Fatalf("503 after cancel: got %v, want ErrNonSuccess", err)
+		}
+		if rem := cancelClient.CooldownRemaining(""); rem != 60*time.Second {
+			t.Fatalf("503 after caller mid-body cancel must preserve prior streak and trip 60s, got %v", rem)
+		}
+
+		// D. 200 oversize response neither trips circuit nor resets prior streak.
+		client.ResetCircuitForReload()
+		mode.Store(0)
+		for i := 0; i < 2; i++ {
+			if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); !errors.Is(err, ErrNonSuccess) {
+				t.Fatalf("503 #%d: got %v, want ErrNonSuccess", i+1, err)
+			}
+		}
+		mode.Store(4)
+		if _, _, err := client.EvaluateDeepSearch(
+			context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil,
+		); !errors.Is(err, ErrResponseOversize) {
+			t.Fatalf("oversize 200: got %v, want ErrResponseOversize", err)
+		}
+		if rem := client.CooldownRemaining(""); rem != 0 {
+			t.Fatalf("oversize 200 must not trip circuit, got cooldown=%v", rem)
+		}
+		mode.Store(0)
+		if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); !errors.Is(err, ErrNonSuccess) {
+			t.Fatalf("503 after oversize: got %v, want ErrNonSuccess", err)
+		}
+		if rem := client.CooldownRemaining(""); rem != 60*time.Second {
+			t.Fatalf("503 after oversize 200 must preserve prior streak and trip 60s, got %v", rem)
+		}
+
+		// E. Completed 200 body read DOES reset prior failure streak.
+		client.ResetCircuitForReload()
+		mode.Store(0)
+		for i := 0; i < 2; i++ {
+			if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); !errors.Is(err, ErrNonSuccess) {
+				t.Fatalf("503 #%d: got %v, want ErrNonSuccess", i+1, err)
+			}
+		}
+		mode.Store(3)
+		if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); err != nil {
+			t.Fatalf("valid 200: unexpected err=%v", err)
+		}
+		mode.Store(1)
+		for i := 0; i < 2; i++ {
+			if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); !errors.Is(err, ErrTransport) {
+				t.Fatalf("drop #%d after reset: got %v, want ErrTransport", i+1, err)
+			}
+			if rem := client.CooldownRemaining(""); rem != 0 {
+				t.Fatalf("drop #%d after reset must not trip yet, got %v", i+1, rem)
+			}
+		}
+		if _, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil); !errors.Is(err, ErrTransport) {
+			t.Fatalf("drop #3 after reset: got %v, want ErrTransport", err)
+		}
+		if rem := client.CooldownRemaining(""); rem != 60*time.Second {
+			t.Fatalf("drop #3 after reset must trip 60s, got %v", rem)
+		}
+	})
+
+	t.Run("spurious_transport_canceled_midbody_counts_as_transport_failure", func(t *testing.T) {
+		t.Parallel()
+
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       errReadCloser{err: context.Canceled},
+				Request:    req,
+			}, nil
+		})
+		clk := newFakeClock(time.Date(2026, 12, 25, 13, 30, 0, 0, time.UTC))
+		cb := NewCircuitBreaker(clk)
+		client := newTestClient(t, "http://127.0.0.1:1/v1", clk, cb, time.Second, rt)
+
+		for strike := 1; strike <= 3; strike++ {
+			_, _, err := client.EvaluateDeepSearch(context.Background(), DeepSearchRewriteInput{Query: "q"}, 256, nil)
+			if !errors.Is(err, ErrTransport) {
+				t.Fatalf("strike %d: expected ErrTransport on spurious body context.Canceled, got %v", strike, err)
+			}
+		}
+		if rem := client.CooldownRemaining(""); rem != 60*time.Second {
+			t.Fatalf("expected 60s cooldown after 3 spurious body cancels, got %v", rem)
+		}
+	})
 }

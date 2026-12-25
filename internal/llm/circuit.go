@@ -135,7 +135,7 @@ func (cb *CircuitBreaker) recordFailure(endpoint string, status *int, retryAfter
 	return 0, false
 }
 
-// RecordSuccess resets the circuit state for endpoint after any HTTP 2xx response.
+// RecordSuccess resets the circuit state for endpoint after a completed HTTP 2xx response.
 func (cb *CircuitBreaker) RecordSuccess(endpoint string) {
 	if cb == nil || endpoint == "" {
 		return

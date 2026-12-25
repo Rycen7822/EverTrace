@@ -305,7 +305,7 @@ func readBoundedBody(ctx context.Context, resp *http.Response, maxBytes int) ([]
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			return nil, ErrTimeout
 		}
-		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil, ctx.Err()
 		}
 		return nil, fmt.Errorf("%w: %v", ErrTransport, err)
