@@ -713,162 +713,283 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 
-	// Gather full transitive closure IDs for this repository.
+	// Gather full transitive closure IDs for this repository BEFORE physical deletes.
 	worktreeIDs, err := queryStringColumn(conn, `SELECT DISTINCT worktree_id FROM worktrees WHERE repository_id = ?`, repoID)
 	if err != nil {
 		return nil, err
 	}
-	sessionIDs, err := queryStringColumn(conn, `SELECT DISTINCT session_id FROM sessions WHERE resolved_repository_id = ? OR prospective_repository_id = ?`, repoID, repoID)
-	if err != nil {
-		return nil, err
-	}
-	sourceInstanceIDs, err := queryStringColumn(conn, `SELECT DISTINCT source_instance_id FROM sessions WHERE (resolved_repository_id = ? OR prospective_repository_id = ?) AND source_instance_id IS NOT NULL`, repoID, repoID)
-	if err != nil {
-		return nil, err
-	}
-	srcInstFromRecs, err := queryStringColumn(conn, `SELECT DISTINCT source_instance_id FROM source_records WHERE repository_id = ?`, repoID)
-	if err != nil {
-		return nil, err
-	}
-	sourceInstanceIDs = uniqueStrings(append(sourceInstanceIDs, srcInstFromRecs...))
+	worktreeIDs = uniqueStrings(worktreeIDs)
 
+	capInvJobIDs, err := queryStringColumn(conn, `SELECT DISTINCT job_id FROM capability_inventories WHERE repository_id = ?`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	capInvJobIDs = uniqueStrings(capInvJobIDs)
+
+	// Sessions belonging to R1 (by resolved/prospective repo or R1 worktree).
+	sessionKeys, sessionIDs, purgedSessionSourceInstanceIDs, err := queryStringTriples(conn, `
+		SELECT source_key, session_id, source_instance_id
+		FROM sessions
+		WHERE resolved_repository_id = ? OR prospective_repository_id = ?
+	`, repoID, repoID)
+	if err != nil {
+		return nil, err
+	}
+	if err := forEachChunk(worktreeIDs, 128, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		args := append([]any{repoID}, append(stringsToAny(chunk), stringsToAny(chunk)...)...)
+		ks, sids, insts, err := queryStringTriples(conn, `
+			SELECT source_key, session_id, source_instance_id
+			FROM sessions
+			WHERE (resolved_repository_id IS NULL OR resolved_repository_id = ?)
+			  AND (resolved_worktree_id IN (`+ph+`) OR prospective_worktree_id IN (`+ph+`))
+		`, args...)
+		if err != nil {
+			return err
+		}
+		sessionKeys = append(sessionKeys, ks...)
+		sessionIDs = append(sessionIDs, sids...)
+		purgedSessionSourceInstanceIDs = append(purgedSessionSourceInstanceIDs, insts...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	sessionKeys = uniqueStrings(sessionKeys)
+	sessionIDs = uniqueStrings(sessionIDs)
+	purgedSessionSourceInstanceIDs = uniqueStrings(purgedSessionSourceInstanceIDs)
+
+	// Workstreams belonging to R1 (by repository_id or worktree_id).
+	workstreamIDs, err := queryStringColumn(conn, `SELECT DISTINCT workstream_id FROM workstreams WHERE repository_id = ?`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	if err := appendScopedColumnBy(conn, repoID, "workstreams", "workstream_id", "worktree_id", worktreeIDs, &workstreamIDs); err != nil {
+		return nil, err
+	}
+	workstreamIDs = uniqueStrings(workstreamIDs)
+
+	var workstreamRevIDs, candidateTaskIDs []string
+	if err := appendPairsBy(
+		conn, "workstreams", "revision_id", "task_id", "workstream_id",
+		workstreamIDs, &workstreamRevIDs, &candidateTaskIDs,
+	); err != nil {
+		return nil, err
+	}
+	workstreamRevIDs = uniqueStrings(workstreamRevIDs)
+
+	// Work episodes belonging to R1 (by repository_id, worktree_id, or workstream_id — even when repository_id IS NULL!).
 	episodeIDs, err := queryStringColumn(conn, `SELECT DISTINCT episode_id FROM work_episodes WHERE repository_id = ?`, repoID)
 	if err != nil {
 		return nil, err
 	}
-	episodeRevIDs, err := queryStringColumn(conn, `SELECT revision_id FROM work_episodes WHERE repository_id = ?`, repoID)
-	if err != nil {
+	if err := appendScopedColumnBy(conn, repoID, "work_episodes", "episode_id", "worktree_id", worktreeIDs, &episodeIDs); err != nil {
 		return nil, err
 	}
+	if err := appendScopedColumnBy(conn, repoID, "work_episodes", "episode_id", "workstream_id", workstreamIDs, &episodeIDs); err != nil {
+		return nil, err
+	}
+	episodeIDs = uniqueStrings(episodeIDs)
+
+	var episodeRevIDs []string
+	if err := appendPairsBy(conn, "work_episodes", "revision_id", "task_id", "episode_id", episodeIDs, &episodeRevIDs, &candidateTaskIDs); err != nil {
+		return nil, err
+	}
+	episodeRevIDs = uniqueStrings(episodeRevIDs)
+
+	// Work attempts belonging to R1 (by repository_id, worktree_id, workstream_id, or episode_id).
 	attemptIDs, err := queryStringColumn(conn, `SELECT DISTINCT attempt_id FROM work_attempts WHERE repository_id = ?`, repoID)
 	if err != nil {
 		return nil, err
 	}
-	taskIDs, err := queryStringColumn(conn, `
-		SELECT DISTINCT task_id FROM workstreams WHERE repository_id = ?
-		UNION SELECT DISTINCT task_id FROM work_episodes WHERE repository_id = ?
-		UNION SELECT DISTINCT task_id FROM atoms WHERE repository_id = ? AND task_id IS NOT NULL
-	`, repoID, repoID, repoID)
-	if err != nil {
+	if err := appendScopedColumnBy(conn, repoID, "work_attempts", "attempt_id", "worktree_id", worktreeIDs, &attemptIDs); err != nil {
 		return nil, err
 	}
-	atomIDs, err := queryStringColumn(conn, `SELECT DISTINCT atom_id FROM atoms WHERE repository_id = ?`, repoID)
-	if err != nil {
+	if err := appendScopedColumnBy(conn, repoID, "work_attempts", "attempt_id", "workstream_id", workstreamIDs, &attemptIDs); err != nil {
 		return nil, err
 	}
-	atomRevIDs, err := queryStringColumn(conn, `SELECT revision_id FROM atoms WHERE repository_id = ?`, repoID)
-	if err != nil {
+	if err := appendScopedColumnBy(conn, repoID, "work_attempts", "attempt_id", "episode_id", episodeIDs, &attemptIDs); err != nil {
 		return nil, err
 	}
-	procIDs, err := queryStringColumn(conn, `SELECT DISTINCT procedure_id FROM procedures WHERE repository_id = ?`, repoID)
-	if err != nil {
+	attemptIDs = uniqueStrings(attemptIDs)
+
+	var attemptRevIDs, resultEvIDs, resultEvRevIDs []string
+	if err := appendPairsBy(conn, "work_attempts", "revision_id", "task_id", "attempt_id", attemptIDs, &attemptRevIDs, &candidateTaskIDs); err != nil {
 		return nil, err
 	}
-	procRevIDs, err := queryStringColumn(conn, `SELECT revision_id FROM procedures WHERE repository_id = ?`, repoID)
-	if err != nil {
-		return nil, err
-	}
-	propIDs, err := queryStringColumn(conn, `SELECT DISTINCT proposal_id FROM proposals WHERE repository_id = ?`, repoID)
-	if err != nil {
-		return nil, err
-	}
-	needIDs, err := queryStringColumn(conn, `SELECT recall_need_id FROM recall_needs WHERE repository_id = ?`, repoID)
-	if err != nil {
+	attemptRevIDs = uniqueStrings(attemptRevIDs)
+	if err := appendPairsBy(
+		conn, "result_evidence", "result_evidence_id", "revision_id", "attempt_id",
+		attemptIDs, &resultEvIDs, &resultEvRevIDs,
+	); err != nil {
 		return nil, err
 	}
 
+	// Work artifacts (Phase A: by repository_id or worktree_id).
+	artifactIDs, artifactRevIDs, artTaskIDs, err := queryStringTriples(conn, `
+		SELECT work_artifact_id, revision_id, task_id FROM work_artifacts WHERE repository_id = ?
+	`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	candidateTaskIDs = append(candidateTaskIDs, artTaskIDs...)
+	if err := forEachChunk(worktreeIDs, 256, func(chunk []string) error {
+		args := append([]any{repoID}, stringsToAny(chunk)...)
+		ids, revs, tids, err := queryStringTriples(conn, `
+			SELECT work_artifact_id, revision_id, task_id FROM work_artifacts
+			WHERE (repository_id IS NULL OR repository_id = ?) AND worktree_id IN (`+placeholders(len(chunk))+`)
+		`, args...)
+		if err != nil {
+			return err
+		}
+		artifactIDs = append(artifactIDs, ids...)
+		artifactRevIDs = append(artifactRevIDs, revs...)
+		candidateTaskIDs = append(candidateTaskIDs, tids...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+
+	// Additional candidate tasks referenced directly by R1-scoped atoms/proposals/digests/sources/bindings.
+	directTaskIDs, err := queryStringColumn(conn, `
+		SELECT DISTINCT task_id FROM atoms WHERE repository_id = ? AND task_id IS NOT NULL
+		UNION SELECT DISTINCT task_id FROM proposals WHERE repository_id = ? AND task_id IS NOT NULL
+		UNION SELECT DISTINCT task_id FROM source_records WHERE repository_id = ? AND task_id IS NOT NULL
+		UNION SELECT DISTINCT task_id FROM semantic_digests WHERE repository_id = ? AND task_id IS NOT NULL
+		UNION SELECT DISTINCT primary_task_id FROM work_bindings WHERE repository_id = ? AND primary_task_id IS NOT NULL
+	`, repoID, repoID, repoID, repoID, repoID)
+	if err != nil {
+		return nil, err
+	}
+	candidateTaskIDs = append(candidateTaskIDs, directTaskIDs...)
+
 	// Stage 3: physical_deleting
-	if err := execSQL(conn, `UPDATE scope_purges SET stage = 'physical_deleting', next_ordinal = 1, updated_seq = ? WHERE repository_id = ?`, seq, repoID); err != nil {
+	if err := execSQL(conn, `
+		UPDATE scope_purges
+		SET stage = 'physical_deleting', next_ordinal = 1, updated_seq = ?
+		WHERE repository_id = ?
+	`, seq, repoID); err != nil {
 		return nil, err
 	}
 
 	// Delete repository & worktree tables.
-	if err := execSQL(conn, `DELETE FROM repositories WHERE repository_id = ?`, repoID); err != nil {
-		return nil, err
-	}
-	if err := execSQL(conn, `DELETE FROM worktrees WHERE repository_id = ?`, repoID); err != nil {
-		return nil, err
-	}
-	if err := execSQL(conn, `DELETE FROM worktree_snapshots WHERE repository_id = ?`, repoID); err != nil {
-		return nil, err
-	}
-	if len(worktreeIDs) > 0 {
-		ph := placeholders(len(worktreeIDs))
-		wArgs := append(stringsToAny(worktreeIDs), stringsToAny(worktreeIDs)...)
-		if err := execSQL(conn, `DELETE FROM worktree_transitions WHERE from_worktree_id IN (`+ph+`) OR to_worktree_id IN (`+ph+`)`, wArgs...); err != nil {
+	for _, q := range []string{
+		`DELETE FROM repositories WHERE repository_id = ?`,
+		`DELETE FROM worktrees WHERE repository_id = ?`,
+		`DELETE FROM worktree_snapshots WHERE repository_id = ?`,
+		`DELETE FROM capability_inventories WHERE repository_id = ?`,
+	} {
+		if err := execSQL(conn, q, repoID); err != nil {
 			return nil, err
 		}
 	}
-	if err := execSQL(conn, `DELETE FROM capability_inventories WHERE repository_id = ?`, repoID); err != nil {
+	if err := deleteByIn(conn, "worktree_snapshots", "worktree_id", worktreeIDs); err != nil {
+		return nil, err
+	}
+	if err := forEachChunk(worktreeIDs, 128, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		wArgs := append(stringsToAny(chunk), stringsToAny(chunk)...)
+		return execSQL(conn, `DELETE FROM worktree_transitions WHERE from_worktree_id IN (`+ph+`) OR to_worktree_id IN (`+ph+`)`, wArgs...)
+	}); err != nil {
 		return nil, err
 	}
 
-	// Delete sessions, watermarks, source_records, capture_gaps.
-	if err := execSQL(conn, `DELETE FROM sessions WHERE resolved_repository_id = ? OR prospective_repository_id = ?`, repoID, repoID); err != nil {
+	// Delete sessions belonging to R1.
+	if err := deleteByIn(conn, "sessions", "source_key", sessionKeys); err != nil {
 		return nil, err
 	}
-	if len(sourceInstanceIDs) > 0 {
-		ph := placeholders(len(sourceInstanceIDs))
-		sArgs := stringsToAny(sourceInstanceIDs)
-		if err := execSQL(conn, `DELETE FROM source_watermarks WHERE source_instance_id IN (`+ph+`)`, sArgs...); err != nil {
-			return nil, err
-		}
-		if err := execSQL(conn, `DELETE FROM capture_gaps WHERE source_instance_id IN (`+ph+`)`, sArgs...); err != nil {
-			return nil, err
-		}
-	}
-	if len(sessionIDs) > 0 {
-		ph := placeholders(len(sessionIDs))
-		if err := execSQL(conn, `DELETE FROM capture_gaps WHERE session_ref IN (`+ph+`)`, stringsToAny(sessionIDs)...); err != nil {
-			return nil, err
-		}
-	}
-	if err := execSQL(conn, `DELETE FROM source_records WHERE repository_id = ?`, repoID); err != nil {
+	purgedOnlySessionIDs, err := filterAbsentIDs(conn, "sessions", "session_id", sessionIDs)
+	if err != nil {
 		return nil, err
 	}
 
-	// Delete work layer tables.
-	if err := execSQL(conn, `DELETE FROM workstreams WHERE repository_id = ?`, repoID); err != nil {
+	// Collect Phase-A source_records (by repository_id, worktree_id, purged session source_instance_id, or purged-only session_ref).
+	var sourceObsIDs, sourceReceiptIDs, srcRecInstanceIDs []string
+	collectSourceRecords := func(whereSQL string, args ...any) error {
+		stmt, _, err := conn.Prepare(`
+			SELECT source_observation_id, source_receipt_id, source_instance_id, task_id
+			FROM source_records
+			WHERE ` + whereSQL)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		if err := bindAnyArgs(stmt, args); err != nil {
+			return err
+		}
+		for stmt.Step() {
+			sourceObsIDs = append(sourceObsIDs, stmt.ColumnText(0))
+			sourceReceiptIDs = append(sourceReceiptIDs, stmt.ColumnText(1))
+			srcRecInstanceIDs = append(srcRecInstanceIDs, stmt.ColumnText(2))
+			if stmt.ColumnType(3) != sqlite3.NULL {
+				candidateTaskIDs = append(candidateTaskIDs, stmt.ColumnText(3))
+			}
+		}
+		return stmt.Err()
+	}
+	collectScopedSources := func(col string, ids []string) error {
+		return forEachChunk(ids, 256, func(chunk []string) error {
+			args := append([]any{repoID}, stringsToAny(chunk)...)
+			return collectSourceRecords(`(repository_id IS NULL OR repository_id = ?) AND `+col+` IN (`+placeholders(len(chunk))+`)`, args...)
+		})
+	}
+	if err := collectSourceRecords(`repository_id = ?`, repoID); err != nil {
 		return nil, err
 	}
-	if err := execSQL(conn, `DELETE FROM work_episodes WHERE repository_id = ?`, repoID); err != nil {
+	if err := collectScopedSources("worktree_id", worktreeIDs); err != nil {
 		return nil, err
 	}
-	if len(episodeIDs) > 0 {
-		ph := placeholders(len(episodeIDs))
-		if err := execSQL(conn, `DELETE FROM episode_sessions WHERE episode_id IN (`+ph+`)`, stringsToAny(episodeIDs)...); err != nil {
-			return nil, err
-		}
-		if err := execSQL(conn, `DELETE FROM derivation_runs WHERE episode_id IN (`+ph+`)`, stringsToAny(episodeIDs)...); err != nil {
-			return nil, err
-		}
-	}
-	if len(episodeRevIDs) > 0 {
-		ph := placeholders(len(episodeRevIDs))
-		if err := execSQL(conn, `DELETE FROM work_checkpoints WHERE episode_revision_id IN (`+ph+`)`, stringsToAny(episodeRevIDs)...); err != nil {
-			return nil, err
-		}
-	}
-	if err := execSQL(conn, `DELETE FROM work_attempts WHERE repository_id = ?`, repoID); err != nil {
+	if err := collectScopedSources("source_instance_id", purgedSessionSourceInstanceIDs); err != nil {
 		return nil, err
 	}
-	if len(attemptIDs) > 0 {
-		ph := placeholders(len(attemptIDs))
-		if err := execSQL(conn, `DELETE FROM result_evidence WHERE attempt_id IN (`+ph+`)`, stringsToAny(attemptIDs)...); err != nil {
+	if err := collectScopedSources("source_session_ref", purgedOnlySessionIDs); err != nil {
+		return nil, err
+	}
+
+	// Delete work layer tables BEFORE checking R1-exclusive tasks (so remWS == 0 && remEP == 0 sees purged workstream episodes!).
+	if err := deleteByIn(conn, "workstreams", "workstream_id", workstreamIDs); err != nil {
+		return nil, err
+	}
+	for _, tbl := range []string{"work_episodes", "episode_sessions", "derivation_runs"} {
+		if err := deleteByIn(conn, tbl, "episode_id", episodeIDs); err != nil {
 			return nil, err
 		}
 	}
-	if err := execSQL(conn, `DELETE FROM work_artifacts WHERE repository_id = ?`, repoID); err != nil {
+	for _, tbl := range []string{"work_checkpoints", "derivation_runs"} {
+		if err := deleteByIn(conn, tbl, "episode_revision_id", episodeRevIDs); err != nil {
+			return nil, err
+		}
+	}
+	for _, tbl := range []string{"work_attempts", "result_evidence"} {
+		if err := deleteByIn(conn, tbl, "attempt_id", attemptIDs); err != nil {
+			return nil, err
+		}
+	}
+	if err := deleteByIn(conn, "work_artifacts", "revision_id", uniqueStrings(artifactRevIDs)); err != nil {
 		return nil, err
 	}
 	if err := execSQL(conn, `DELETE FROM work_bindings WHERE repository_id = ?`, repoID); err != nil {
 		return nil, err
 	}
+	if err := deleteScopedByIn(conn, repoID, "work_bindings", "worktree_id", worktreeIDs); err != nil {
+		return nil, err
+	}
+	if err := deleteScopedByIn(conn, repoID, "work_bindings", "primary_workstream_id", workstreamIDs); err != nil {
+		return nil, err
+	}
+	if err := deleteScopedByIn(conn, repoID, "work_bindings", "episode_id", episodeIDs); err != nil {
+		return nil, err
+	}
 	if err := execSQL(conn, `DELETE FROM recovery_bundles WHERE repository_id = ?`, repoID); err != nil {
 		return nil, err
 	}
-	// Delete tasks that have no surviving workstreams/episodes in other repositories.
-	for _, tid := range taskIDs {
+	if err := deleteByIn(conn, "recovery_bundles", "worktree_id", worktreeIDs); err != nil {
+		return nil, err
+	}
+
+	// Identify & delete R1-exclusive tasks (those with no surviving workstreams/episodes in other repositories).
+	candidateTaskIDs = uniqueStrings(candidateTaskIDs)
+	var deletedTaskIDs, deletedTaskRevIDs []string
+	for _, tid := range candidateTaskIDs {
 		remWS, err := querySingleInt64(conn, `SELECT COUNT(*) FROM workstreams WHERE task_id = ?`, tid)
 		if err != nil {
 			return nil, err
@@ -878,104 +999,436 @@ func applyRepositoryPurgeInConn(
 			return nil, err
 		}
 		if remWS == 0 && remEP == 0 {
-			if err := execSQL(conn, `DELETE FROM tasks WHERE task_id = ?`, tid); err != nil {
+			deletedTaskIDs = append(deletedTaskIDs, tid)
+		}
+	}
+	deletedTaskIDs = uniqueStrings(deletedTaskIDs)
+	if len(deletedTaskIDs) > 0 {
+		if err := forEachChunk(deletedTaskIDs, 256, func(chunk []string) error {
+			revs, err := queryStringColumn(conn, `SELECT revision_id FROM tasks WHERE task_id IN (`+placeholders(len(chunk))+`)`, stringsToAny(chunk)...)
+			if err != nil {
+				return err
+			}
+			deletedTaskRevIDs = append(deletedTaskRevIDs, revs...)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if err := deleteByIn(conn, "tasks", "task_id", deletedTaskIDs); err != nil {
+			return nil, err
+		}
+
+		// Clean any remaining task-scoped attempts/result_evidence/artifacts/bindings/source_records for deleted tasks.
+		var extraAttIDs, extraAttRevs []string
+		if err := appendScopedPairsBy(
+			conn, repoID, "work_attempts", "attempt_id", "revision_id", "task_id",
+			deletedTaskIDs, &extraAttIDs, &extraAttRevs,
+		); err != nil {
+			return nil, err
+		}
+		extraAttIDs = uniqueStrings(extraAttIDs)
+		if len(extraAttIDs) > 0 {
+			attemptIDs = append(attemptIDs, extraAttIDs...)
+			attemptRevIDs = append(attemptRevIDs, extraAttRevs...)
+			if err := appendPairsBy(
+				conn, "result_evidence", "result_evidence_id", "revision_id", "attempt_id",
+				extraAttIDs, &resultEvIDs, &resultEvRevIDs,
+			); err != nil {
+				return nil, err
+			}
+			for _, tbl := range []string{"result_evidence", "work_attempts"} {
+				if err := deleteByIn(conn, tbl, "attempt_id", extraAttIDs); err != nil {
+					return nil, err
+				}
+			}
+		}
+
+		var extraArtIDs, extraArtRevs []string
+		if err := appendScopedPairsBy(
+			conn, repoID, "work_artifacts", "work_artifact_id", "revision_id", "task_id",
+			deletedTaskIDs, &extraArtIDs, &extraArtRevs,
+		); err != nil {
+			return nil, err
+		}
+		if len(extraArtRevs) > 0 {
+			artifactIDs = append(artifactIDs, extraArtIDs...)
+			artifactRevIDs = append(artifactRevIDs, extraArtRevs...)
+			if err := deleteByIn(conn, "work_artifacts", "revision_id", uniqueStrings(extraArtRevs)); err != nil {
 				return nil, err
 			}
 		}
+		if err := deleteScopedByIn(conn, repoID, "work_bindings", "primary_task_id", deletedTaskIDs); err != nil {
+			return nil, err
+		}
+		if err := collectScopedSources("task_id", deletedTaskIDs); err != nil {
+			return nil, err
+		}
+	}
+	deletedTaskRevIDs = uniqueStrings(deletedTaskRevIDs)
+	attemptIDs = uniqueStrings(attemptIDs)
+	attemptRevIDs = uniqueStrings(attemptRevIDs)
+	resultEvIDs = uniqueStrings(resultEvIDs)
+	resultEvRevIDs = uniqueStrings(resultEvRevIDs)
+	artifactIDs = uniqueStrings(artifactIDs)
+	artifactRevIDs = uniqueStrings(artifactRevIDs)
+
+	// Delete collected source_records (Phase A + Phase B) and orphaned watermarks/capture_gaps.
+	sourceObsIDs = uniqueStrings(sourceObsIDs)
+	sourceReceiptIDs = uniqueStrings(sourceReceiptIDs)
+	if err := deleteByIn(conn, "source_records", "source_observation_id", sourceObsIDs); err != nil {
+		return nil, err
+	}
+	candidateSourceInstanceIDs := uniqueStrings(append(purgedSessionSourceInstanceIDs, srcRecInstanceIDs...))
+	orphanSourceInstanceIDs, err := filterAbsentIDs(conn, "sessions", "source_instance_id", candidateSourceInstanceIDs)
+	if err != nil {
+		return nil, err
+	}
+	orphanSourceInstanceIDs, err = filterAbsentIDs(conn, "source_records", "source_instance_id", orphanSourceInstanceIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, tbl := range []string{"source_watermarks", "capture_gaps"} {
+		if err := deleteByIn(conn, tbl, "source_instance_id", orphanSourceInstanceIDs); err != nil {
+			return nil, err
+		}
+	}
+	if err := deleteByIn(conn, "capture_gaps", "session_ref", purgedOnlySessionIDs); err != nil {
+		return nil, err
 	}
 
-	// Delete semantic memories, digests, procedures, proposals, core_memberships, recall.
-	if err := execSQL(conn, `DELETE FROM semantic_digests WHERE repository_id = ?`, repoID); err != nil {
+	// Collect & delete semantic_digests (by repo, worktree, episode, purged session source_instance_id, or deleted task).
+	digestIDs, err := queryStringColumn(conn, `SELECT semantic_digest_id FROM semantic_digests WHERE repository_id = ?`, repoID)
+	if err != nil {
 		return nil, err
 	}
-	if err := execSQL(conn, `DELETE FROM atoms WHERE repository_id = ?`, repoID); err != nil {
-		return nil, err
-	}
-	if err := execSQL(conn, `DELETE FROM procedures WHERE repository_id = ?`, repoID); err != nil {
-		return nil, err
-	}
-	if len(procRevIDs) > 0 {
-		ph := placeholders(len(procRevIDs))
-		pArgs := stringsToAny(procRevIDs)
-		if err := execSQL(conn, `DELETE FROM procedure_state_events WHERE procedure_revision_id IN (`+ph+`)`, pArgs...); err != nil {
-			return nil, err
-		}
-		if err := execSQL(conn, `DELETE FROM procedure_usages WHERE procedure_revision_id IN (`+ph+`)`, pArgs...); err != nil {
-			return nil, err
-		}
-		if err := execSQL(conn, `DELETE FROM procedure_negative_evidence WHERE procedure_revision_id IN (`+ph+`)`, pArgs...); err != nil {
+	for _, f := range []struct {
+		col string
+		ids []string
+	}{
+		{"worktree_id", worktreeIDs},
+		{"episode_id", episodeIDs},
+		{"source_instance_id", purgedSessionSourceInstanceIDs},
+		{"task_id", deletedTaskIDs},
+	} {
+		if err := appendScopedColumnBy(conn, repoID, "semantic_digests", "semantic_digest_id", f.col, f.ids, &digestIDs); err != nil {
 			return nil, err
 		}
 	}
-	if err := execSQL(conn, `DELETE FROM procedure_usages WHERE repository_id = ?`, repoID); err != nil {
+	digestIDs = uniqueStrings(digestIDs)
+	if err := deleteByIn(conn, "semantic_digests", "semantic_digest_id", digestIDs); err != nil {
 		return nil, err
 	}
-	if err := execSQL(conn, `DELETE FROM procedure_negative_evidence WHERE repository_id = ?`, repoID); err != nil {
+
+	// Collect & delete atoms (by repository_id, worktree_id, or deleted R1-exclusive task_id).
+	atomIDs, atomRevIDs, err := queryStringPairs(conn, `SELECT atom_id, revision_id FROM atoms WHERE repository_id = ?`, repoID)
+	if err != nil {
 		return nil, err
 	}
-	if err := execSQL(conn, `DELETE FROM proposals WHERE repository_id = ?`, repoID); err != nil {
+	if err := appendScopedPairsBy(conn, repoID, "atoms", "atom_id", "revision_id", "worktree_id", worktreeIDs, &atomIDs, &atomRevIDs); err != nil {
 		return nil, err
 	}
-	if err := execSQL(conn, `DELETE FROM core_memberships WHERE repository_id = ?`, repoID); err != nil {
+	if err := appendScopedPairsBy(conn, repoID, "atoms", "atom_id", "revision_id", "task_id", deletedTaskIDs, &atomIDs, &atomRevIDs); err != nil {
 		return nil, err
 	}
+	atomIDs = uniqueStrings(atomIDs)
+	atomRevIDs = uniqueStrings(atomRevIDs)
+	if err := deleteByIn(conn, "atoms", "revision_id", atomRevIDs); err != nil {
+		return nil, err
+	}
+	fullyDeletedAtomIDs, err := filterAbsentIDs(conn, "atoms", "atom_id", atomIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Collect & delete procedures (by repository_id or worktree_id) plus state events, usages, and negative evidence.
+	procIDs, procRevIDs, err := queryStringPairs(conn, `SELECT procedure_id, revision_id FROM procedures WHERE repository_id = ?`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	if err := appendScopedPairsBy(
+		conn, repoID, "procedures", "procedure_id", "revision_id", "worktree_id",
+		worktreeIDs, &procIDs, &procRevIDs,
+	); err != nil {
+		return nil, err
+	}
+	procIDs = uniqueStrings(procIDs)
+	procRevIDs = uniqueStrings(procRevIDs)
+	if err := deleteByIn(conn, "procedures", "revision_id", procRevIDs); err != nil {
+		return nil, err
+	}
+	for _, tbl := range []string{"procedure_state_events", "procedure_usages", "procedure_negative_evidence"} {
+		if err := deleteByIn(conn, tbl, "procedure_revision_id", procRevIDs); err != nil {
+			return nil, err
+		}
+	}
+	fullyDeletedProcIDs, err := filterAbsentIDs(conn, "procedures", "procedure_id", procIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, tbl := range []string{"procedure_usages", "procedure_negative_evidence"} {
+		if err := execSQL(conn, `DELETE FROM `+tbl+` WHERE repository_id = ?`, repoID); err != nil {
+			return nil, err
+		}
+		if err := deleteScopedByIn(conn, repoID, tbl, "worktree_id", worktreeIDs); err != nil {
+			return nil, err
+		}
+		if err := deleteScopedByIn(conn, repoID, tbl, "task_id", deletedTaskIDs); err != nil {
+			return nil, err
+		}
+	}
+	if err := deleteScopedByIn(conn, repoID, "procedure_usages", "workstream_id", workstreamIDs); err != nil {
+		return nil, err
+	}
+
+	// Collect & delete repo-local core_memberships and owned support_contracts.
+	coreMemIDs, coreMemRevIDs, coreMemSCRefs, err := queryStringTriples(conn, `
+		SELECT core_membership_id, membership_revision_id, support_contract_ref
+		FROM core_memberships WHERE repository_id = ?
+	`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	if err := forEachChunk(atomRevIDs, 256, func(chunk []string) error {
+		args := append([]any{repoID}, stringsToAny(chunk)...)
+		ids, revs, scs, err := queryStringTriples(conn, `
+			SELECT core_membership_id, membership_revision_id, support_contract_ref
+			FROM core_memberships
+			WHERE scope_kind <> 'global'
+			  AND (repository_id IS NULL OR repository_id = ?)
+			  AND atom_revision_id IN (`+placeholders(len(chunk))+`)
+		`, args...)
+		if err != nil {
+			return err
+		}
+		coreMemIDs = append(coreMemIDs, ids...)
+		coreMemRevIDs = append(coreMemRevIDs, revs...)
+		coreMemSCRefs = append(coreMemSCRefs, scs...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	coreMemIDs = uniqueStrings(coreMemIDs)
+	coreMemRevIDs = uniqueStrings(coreMemRevIDs)
+	coreMemSCRefs = uniqueStrings(coreMemSCRefs)
+	if err := deleteByIn(conn, "core_memberships", "membership_revision_id", coreMemRevIDs); err != nil {
+		return nil, err
+	}
+	fullyDeletedCoreMemIDs, err := filterAbsentIDs(conn, "core_memberships", "core_membership_id", coreMemIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	ownedContractSuccessors := uniqueStrings(concatSlices(
+		fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs, fullyDeletedCoreMemIDs, coreMemRevIDs,
+	))
+	var ownedContractIDs []string
+	if err := forEachChunk(ownedContractSuccessors, 256, func(chunk []string) error {
+		rows, err := queryStringColumn(conn, `
+			SELECT support_contract_revision_id FROM support_contracts
+			WHERE successor_ref IN (`+placeholders(len(chunk))+`)
+		`, stringsToAny(chunk)...)
+		if err != nil {
+			return err
+		}
+		ownedContractIDs = append(ownedContractIDs, rows...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := forEachChunk(coreMemSCRefs, 256, func(chunk []string) error {
+		rows, err := queryStringColumn(conn, `
+			SELECT support_contract_revision_id FROM support_contracts
+			WHERE support_contract_revision_id IN (`+placeholders(len(chunk))+`)
+		`, stringsToAny(chunk)...)
+		if err != nil {
+			return err
+		}
+		ownedContractIDs = append(ownedContractIDs, rows...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	ownedContractIDs = uniqueStrings(ownedContractIDs)
+	if err := deleteByIn(conn, "support_contracts", "support_contract_revision_id", ownedContractIDs); err != nil {
+		return nil, err
+	}
+
+	// Collect & delete proposals (by repo, worktree, deleted task, or non-global target/base_revision of deleted entities) + proposal_audits.
+	propIDs, propRevIDs, err := queryStringPairs(conn, `SELECT proposal_id, proposal_revision_id FROM proposals WHERE repository_id = ?`, repoID)
+	if err != nil {
+		return nil, err
+	}
+	if err := appendScopedPairsBy(
+		conn, repoID, "proposals", "proposal_id", "proposal_revision_id", "worktree_id",
+		worktreeIDs, &propIDs, &propRevIDs,
+	); err != nil {
+		return nil, err
+	}
+	if err := appendScopedPairsBy(
+		conn, repoID, "proposals", "proposal_id", "proposal_revision_id", "task_id",
+		deletedTaskIDs, &propIDs, &propRevIDs,
+	); err != nil {
+		return nil, err
+	}
+	if err := forEachChunk(ownedContractSuccessors, 128, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		args := append([]any{repoID}, append(stringsToAny(chunk), stringsToAny(chunk)...)...)
+		ids, revs, err := queryStringPairs(conn, `
+			SELECT proposal_id, proposal_revision_id FROM proposals
+			WHERE (scope_kind IS NULL OR scope_kind <> 'global')
+			  AND (repository_id IS NULL OR repository_id = ?)
+			  AND (target_id IN (`+ph+`) OR base_revision_id IN (`+ph+`))
+		`, args...)
+		if err != nil {
+			return err
+		}
+		propIDs = append(propIDs, ids...)
+		propRevIDs = append(propRevIDs, revs...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	propIDs = uniqueStrings(propIDs)
+	propRevIDs = uniqueStrings(propRevIDs)
+	if err := deleteByIn(conn, "proposals", "proposal_revision_id", propRevIDs); err != nil {
+		return nil, err
+	}
+	fullyDeletedPropIDs, err := filterAbsentIDs(conn, "proposals", "proposal_id", propIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	// Delete recall_triggers, recall_needs, and recall_ledger_events for the full repo closure.
 	if err := execSQL(conn, `DELETE FROM recall_triggers WHERE repository_id = ?`, repoID); err != nil {
 		return nil, err
 	}
-	if err := execSQL(conn, `DELETE FROM recall_needs WHERE repository_id = ?`, repoID); err != nil {
+	triggerSourceRevs := uniqueStrings(concatSlices(ownedContractSuccessors, episodeRevIDs, digestIDs))
+	for _, f := range []struct {
+		col string
+		ids []string
+	}{
+		{"worktree_id", worktreeIDs},
+		{"task_id", deletedTaskIDs},
+		{"source_revision_id", triggerSourceRevs},
+	} {
+		if err := deleteScopedByIn(conn, repoID, "recall_triggers", f.col, f.ids); err != nil {
+			return nil, err
+		}
+	}
+
+	needIDs, err := queryStringColumn(conn, `SELECT recall_need_id FROM recall_needs WHERE repository_id = ?`, repoID)
+	if err != nil {
 		return nil, err
 	}
-	if len(needIDs) > 0 {
-		ph := placeholders(len(needIDs))
-		if err := execSQL(conn, `DELETE FROM recall_ledger_events WHERE recall_need_id IN (`+ph+`)`, stringsToAny(needIDs)...); err != nil {
+	for _, f := range []struct {
+		col string
+		ids []string
+	}{
+		{"worktree_id", worktreeIDs},
+		{"workstream_id", workstreamIDs},
+		{"episode_revision_id", episodeRevIDs},
+		{"task_id", deletedTaskIDs},
+		{"session_id", purgedOnlySessionIDs},
+	} {
+		if err := appendScopedColumnBy(conn, repoID, "recall_needs", "recall_need_id", f.col, f.ids, &needIDs); err != nil {
+			return nil, err
+		}
+	}
+	needIDs = uniqueStrings(needIDs)
+	for _, tbl := range []string{"recall_ledger_events", "recall_needs"} {
+		if err := deleteByIn(conn, tbl, "recall_need_id", needIDs); err != nil {
 			return nil, err
 		}
 	}
 
 	// Clean vitality, proposal_audits, negative pairs, relations.
-	if len(atomIDs) > 0 {
-		ph := placeholders(len(atomIDs))
-		aArgs := stringsToAny(atomIDs)
-		if err := execSQL(conn, `DELETE FROM memory_vitality WHERE object_kind = 'atom' AND object_id IN (`+ph+`)`, aArgs...); err != nil {
-			return nil, err
-		}
-		if err := execSQL(conn, `DELETE FROM deep_dream_negative_pairs WHERE left_id IN (`+ph+`) OR right_id IN (`+ph+`)`, append(aArgs, aArgs...)...); err != nil {
-			return nil, err
-		}
+	if err := forEachChunk(fullyDeletedAtomIDs, 256, func(chunk []string) error {
+		q := `DELETE FROM memory_vitality WHERE object_kind = 'atom' AND object_id IN (` + placeholders(len(chunk)) + `)`
+		return execSQL(conn, q, stringsToAny(chunk)...)
+	}); err != nil {
+		return nil, err
 	}
-	if len(procIDs) > 0 {
-		ph := placeholders(len(procIDs))
-		pArgs := stringsToAny(procIDs)
-		if err := execSQL(conn, `DELETE FROM memory_vitality WHERE object_kind = 'procedure' AND object_id IN (`+ph+`)`, pArgs...); err != nil {
-			return nil, err
-		}
-		if err := execSQL(conn, `DELETE FROM deep_dream_negative_pairs WHERE left_id IN (`+ph+`) OR right_id IN (`+ph+`)`, append(pArgs, pArgs...)...); err != nil {
-			return nil, err
-		}
+	if err := forEachChunk(fullyDeletedProcIDs, 256, func(chunk []string) error {
+		q := `DELETE FROM memory_vitality WHERE object_kind = 'procedure' AND object_id IN (` + placeholders(len(chunk)) + `)`
+		return execSQL(conn, q, stringsToAny(chunk)...)
+	}); err != nil {
+		return nil, err
 	}
-	if len(propIDs) > 0 {
-		ph := placeholders(len(propIDs))
-		if err := execSQL(conn, `DELETE FROM proposal_audits WHERE proposal_id IN (`+ph+`)`, stringsToAny(propIDs)...); err != nil {
-			return nil, err
-		}
+	negPairIDs := uniqueStrings(concatSlices(fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs))
+	if err := forEachChunk(negPairIDs, 64, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		cArgs := stringsToAny(chunk)
+		args := make([]any, 0, len(cArgs)*4)
+		args = append(args, cArgs...)
+		args = append(args, cArgs...)
+		args = append(args, cArgs...)
+		args = append(args, cArgs...)
+		return execSQL(conn, `
+			DELETE FROM deep_dream_negative_pairs
+			WHERE left_id IN (`+ph+`) OR right_id IN (`+ph+`)
+			   OR left_rev IN (`+ph+`) OR right_rev IN (`+ph+`)
+		`, args...)
+	}); err != nil {
+		return nil, err
+	}
+	if err := deleteByIn(conn, "proposal_audits", "proposal_id", fullyDeletedPropIDs); err != nil {
+		return nil, err
 	}
 
 	allClosedIDs := uniqueStrings(concatSlices(
-		[]string{repoID}, worktreeIDs, episodeIDs, episodeRevIDs, attemptIDs, atomIDs, atomRevIDs, procIDs, procRevIDs,
+		[]string{repoID},
+		worktreeIDs, capInvJobIDs, sourceObsIDs, sourceReceiptIDs,
+		workstreamIDs, workstreamRevIDs, episodeIDs, episodeRevIDs, digestIDs,
+		attemptIDs, attemptRevIDs, artifactIDs, artifactRevIDs, resultEvIDs, resultEvRevIDs,
+		deletedTaskIDs, deletedTaskRevIDs,
+		fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs,
+		fullyDeletedPropIDs, propRevIDs, fullyDeletedCoreMemIDs, coreMemRevIDs, ownedContractIDs,
 	))
-	for start := 0; start < len(allClosedIDs); start += 256 {
-		end := min(start+256, len(allClosedIDs))
-		chunk := allClosedIDs[start:end]
+	if err := forEachChunk(allClosedIDs, 256, func(chunk []string) error {
 		ph := placeholders(len(chunk))
 		cArgs := append(stringsToAny(chunk), stringsToAny(chunk)...)
-		if err := execSQL(conn, `DELETE FROM relations WHERE source_id IN (`+ph+`) OR target_id IN (`+ph+`)`, cArgs...); err != nil {
+		return execSQL(conn, `DELETE FROM relations WHERE source_id IN (`+ph+`) OR target_id IN (`+ph+`)`, cArgs...)
+	}); err != nil {
+		return nil, err
+	}
+
+	// Delete search_fts + search_docs for the full repository closure -> ON DELETE CASCADE wipes search_vectors!
+	deletedDocs, err := deleteSearchDocsConnWhere(conn, `repository_id = ?`, []any{repoID})
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range []struct {
+		col string
+		ids []string
+	}{
+		{"worktree_id", worktreeIDs},
+		{"task_id", deletedTaskIDs},
+	} {
+		if err := forEachChunk(f.ids, 256, func(chunk []string) error {
+			args := append([]any{repoID}, stringsToAny(chunk)...)
+			n, err := deleteSearchDocsConnWhere(conn, `(repository_id IS NULL OR repository_id = ?) AND `+f.col+` IN (`+placeholders(len(chunk))+`)`, args)
+			deletedDocs += n
+			return err
+		}); err != nil {
 			return nil, err
 		}
 	}
-
-	// Delete search_fts + search_docs for repository -> ON DELETE CASCADE wipes search_vectors!
-	deletedDocs, err := deleteSearchDocsConnWhere(conn, `repository_id = ?`, []any{repoID})
-	if err != nil {
+	surfDocIDs := make([]string, 0, len(sourceObsIDs))
+	for _, obsID := range sourceObsIDs {
+		surfDocIDs = append(surfDocIDs, "surf:"+obsID)
+	}
+	searchClosedIDs := uniqueStrings(concatSlices(allClosedIDs, surfDocIDs))
+	if err := forEachChunk(searchClosedIDs, 100, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		cArgs := stringsToAny(chunk)
+		args := make([]any, 0, len(cArgs)*3)
+		args = append(args, cArgs...)
+		args = append(args, cArgs...)
+		args = append(args, cArgs...)
+		n, err := deleteSearchDocsConnWhere(conn, `doc_id IN (`+ph+`) OR candidate_id IN (`+ph+`) OR source_ref IN (`+ph+`)`, args)
+		deletedDocs += n
+		return err
+	}); err != nil {
 		return nil, err
 	}
 
@@ -1192,9 +1645,165 @@ func queryStringColumn(conn *sqlite3.Conn, q string, args ...any) ([]string, err
 	}
 	out := make([]string, 0)
 	for stmt.Step() {
-		out = append(out, stmt.ColumnText(0))
+		if stmt.ColumnType(0) != sqlite3.NULL {
+			out = append(out, stmt.ColumnText(0))
+		}
 	}
 	return out, stmt.Err()
+}
+
+func queryStringPairs(conn *sqlite3.Conn, q string, args ...any) ([]string, []string, error) {
+	stmt, _, err := conn.Prepare(q)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer stmt.Close()
+	if err := bindAnyArgs(stmt, args); err != nil {
+		return nil, nil, err
+	}
+	var c0, c1 []string
+	for stmt.Step() {
+		if stmt.ColumnType(0) != sqlite3.NULL {
+			c0 = append(c0, stmt.ColumnText(0))
+		}
+		if stmt.ColumnType(1) != sqlite3.NULL {
+			c1 = append(c1, stmt.ColumnText(1))
+		}
+	}
+	return c0, c1, stmt.Err()
+}
+
+func queryStringTriples(conn *sqlite3.Conn, q string, args ...any) ([]string, []string, []string, error) {
+	stmt, _, err := conn.Prepare(q)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer stmt.Close()
+	if err := bindAnyArgs(stmt, args); err != nil {
+		return nil, nil, nil, err
+	}
+	var c0, c1, c2 []string
+	for stmt.Step() {
+		if stmt.ColumnType(0) != sqlite3.NULL {
+			c0 = append(c0, stmt.ColumnText(0))
+		}
+		if stmt.ColumnType(1) != sqlite3.NULL {
+			c1 = append(c1, stmt.ColumnText(1))
+		}
+		if stmt.ColumnType(2) != sqlite3.NULL {
+			c2 = append(c2, stmt.ColumnText(2))
+		}
+	}
+	return c0, c1, c2, stmt.Err()
+}
+
+func forEachChunk(ids []string, chunkSize int, fn func(chunk []string) error) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	if chunkSize <= 0 {
+		chunkSize = 256
+	}
+	for start := 0; start < len(ids); start += chunkSize {
+		end := min(start+chunkSize, len(ids))
+		if err := fn(ids[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func appendScopedColumnBy(conn *sqlite3.Conn, repoID, table, selectCol, filterCol string, ids []string, dst *[]string) error {
+	return forEachChunk(ids, 256, func(chunk []string) error {
+		args := append([]any{repoID}, stringsToAny(chunk)...)
+		rows, err := queryStringColumn(conn, `
+			SELECT DISTINCT `+selectCol+` FROM `+table+`
+			WHERE (repository_id IS NULL OR repository_id = ?) AND `+filterCol+` IN (`+placeholders(len(chunk))+`)
+		`, args...)
+		if err != nil {
+			return err
+		}
+		*dst = append(*dst, rows...)
+		return nil
+	})
+}
+
+func appendPairsBy(conn *sqlite3.Conn, table, col0, col1, filterCol string, ids []string, dst0, dst1 *[]string) error {
+	return forEachChunk(ids, 256, func(chunk []string) error {
+		c0, c1, err := queryStringPairs(conn, `
+			SELECT `+col0+`, `+col1+` FROM `+table+`
+			WHERE `+filterCol+` IN (`+placeholders(len(chunk))+`)
+		`, stringsToAny(chunk)...)
+		if err != nil {
+			return err
+		}
+		*dst0 = append(*dst0, c0...)
+		*dst1 = append(*dst1, c1...)
+		return nil
+	})
+}
+
+func appendScopedPairsBy(conn *sqlite3.Conn, repoID, table, col0, col1, filterCol string, ids []string, dst0, dst1 *[]string) error {
+	return forEachChunk(ids, 256, func(chunk []string) error {
+		args := append([]any{repoID}, stringsToAny(chunk)...)
+		c0, c1, err := queryStringPairs(conn, `
+			SELECT `+col0+`, `+col1+` FROM `+table+`
+			WHERE (repository_id IS NULL OR repository_id = ?) AND `+filterCol+` IN (`+placeholders(len(chunk))+`)
+		`, args...)
+		if err != nil {
+			return err
+		}
+		*dst0 = append(*dst0, c0...)
+		*dst1 = append(*dst1, c1...)
+		return nil
+	})
+}
+
+func deleteByIn(conn *sqlite3.Conn, table, col string, ids []string) error {
+	return forEachChunk(ids, 256, func(chunk []string) error {
+		return execSQL(conn, `DELETE FROM `+table+` WHERE `+col+` IN (`+placeholders(len(chunk))+`)`, stringsToAny(chunk)...)
+	})
+}
+
+func deleteScopedByIn(conn *sqlite3.Conn, repoID, table, filterCol string, ids []string) error {
+	return forEachChunk(ids, 256, func(chunk []string) error {
+		args := append([]any{repoID}, stringsToAny(chunk)...)
+		return execSQL(conn, `
+			DELETE FROM `+table+`
+			WHERE (repository_id IS NULL OR repository_id = ?)
+			  AND `+filterCol+` IN (`+placeholders(len(chunk))+`)
+		`, args...)
+	})
+}
+
+func filterAbsentIDs(conn *sqlite3.Conn, table, col string, ids []string) ([]string, error) {
+	ids = uniqueStrings(ids)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	present := make(map[string]struct{})
+	if err := forEachChunk(ids, 256, func(chunk []string) error {
+		rows, err := queryStringColumn(conn, `
+			SELECT DISTINCT `+col+` FROM `+table+`
+			WHERE `+col+` IN (`+placeholders(len(chunk))+`)
+		`, stringsToAny(chunk)...)
+		if err != nil {
+			return err
+		}
+		for _, r := range rows {
+			present[r] = struct{}{}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if _, ok := present[id]; !ok {
+			out = append(out, id)
+		}
+	}
+	return out, nil
 }
 
 func stringsToAny(xs []string) []any {
