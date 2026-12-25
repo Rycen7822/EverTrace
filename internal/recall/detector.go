@@ -351,17 +351,18 @@ func (w *Worker) ProcessBatch(ctx context.Context, abandonClaims bool) error {
 			if err != nil {
 				return err
 			}
-			repoIDs := collectContextRepoIDs(contexts)
+			ctxClosures, _, repoIDs, err := collectContextRepoIDs(rx, contexts, false)
+			if err != nil {
+				return err
+			}
 			blocked, err := w.blockedRepos.BlockedRepositories(ctx, rx, repoIDs)
 			if err != nil {
 				return err
 			}
 
-			for _, cur := range contexts {
-				if cur.Episode.RepositoryInstanceID != nil {
-					if _, isBlocked := blocked[*cur.Episode.RepositoryInstanceID]; isBlocked {
-						continue
-					}
+			for i, cur := range contexts {
+				if ctxClosures[i].hasBlocked(blocked) {
+					continue
 				}
 				terminalized := false
 				for _, need := range cur.Needs {
@@ -508,7 +509,11 @@ func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
 		if err != nil {
 			return err
 		}
-		blocked, err := w.blockedRepos.BlockedRepositories(ctx, rx, collectContextRepoIDs(contexts))
+		ctxClosures, needClosures, repoIDs, err := collectContextRepoIDs(rx, contexts, true)
+		if err != nil {
+			return err
+		}
+		blocked, err := w.blockedRepos.BlockedRepositories(ctx, rx, repoIDs)
 		if err != nil {
 			return err
 		}
@@ -517,20 +522,21 @@ func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
 		var freshCues []hostwire.RecallCueSnapshot
 		priorCount := len(w.runtime.RecallCues)
 
-		for _, cur := range contexts {
+		for i, cur := range contexts {
 			if len(reusableCues) >= MaxPublishedCues ||
 				(priorCount == 0 && len(freshCues) >= MaxPublishedCues) {
 				break
 			}
-			if cur.Episode.RepositoryInstanceID != nil {
-				if _, isBlocked := blocked[*cur.Episode.RepositoryInstanceID]; isBlocked {
-					continue
-				}
+			if ctxClosures[i].hasBlocked(blocked) {
+				continue
 			}
 			if !slices.Contains(cur.Lane.AdapterManifestIDs, manifest) {
 				continue
 			}
 			for _, need := range cur.Needs {
+				if needClosures[need.RecallNeedID].hasBlocked(blocked) {
+					continue
+				}
 				if need.ObligationState != model.RecallObligationActive ||
 					need.EpisodeRevisionID != cur.Episode.RevisionID ||
 					need.PresentationExpiresAtUS <= nowUS ||
@@ -986,19 +992,48 @@ func applyPresentationAttemptTx(tx *store.Tx, ev PresentationAttemptEvent) error
 	return tx.UpsertRecallNeed(updatedRow)
 }
 
-func collectContextRepoIDs(contexts []CurrentContext) []model.RepositoryID {
+func collectContextRepoIDs(
+	r *store.ReadTx,
+	contexts []CurrentContext,
+	includeNeeds bool,
+) ([]controllingRepoClosure, map[model.RecallNeedID]controllingRepoClosure, []model.RepositoryID, error) {
+	ctxClosures := make([]controllingRepoClosure, len(contexts))
+	var needClosures map[model.RecallNeedID]controllingRepoClosure
+	if includeNeeds {
+		needClosures = make(map[model.RecallNeedID]controllingRepoClosure)
+	}
 	seen := make(map[model.RepositoryID]struct{})
-	var out []model.RepositoryID
-	for _, c := range contexts {
-		if c.Episode.RepositoryInstanceID != nil {
-			id := *c.Episode.RepositoryInstanceID
-			if _, ok := seen[id]; !ok {
-				seen[id] = struct{}{}
-				out = append(out, id)
+	addRepos := func(cl controllingRepoClosure) {
+		for id := range cl.Repos {
+			seen[id] = struct{}{}
+		}
+	}
+	for i := range contexts {
+		cur := &contexts[i]
+		cl, err := resolveContextAndNeedControllingRepos(r, cur, nil)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		ctxClosures[i] = cl
+		addRepos(cl)
+		if includeNeeds {
+			for j := range cur.Needs {
+				need := &cur.Needs[j]
+				ncl, err := resolveContextAndNeedControllingRepos(r, cur, need)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				needClosures[need.RecallNeedID] = ncl
+				addRepos(ncl)
 			}
 		}
 	}
-	return out
+	out := make([]model.RepositoryID, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	slices.Sort(out)
+	return ctxClosures, needClosures, out, nil
 }
 
 func containsHash32(list [][32]byte, target [32]byte) bool {

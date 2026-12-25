@@ -1172,32 +1172,13 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 		}
 		frontier = meta.SeqCounter
 
-		dueRepos := make(map[model.RepositoryID]struct{})
-		if anchor.RepositoryID != nil {
-			dueRepos[*anchor.RepositoryID] = struct{}{}
+		blk, bErr := checkDueScopeBlocked(ctx, rx, auth, &anchor, nil)
+		if bErr != nil {
+			return bErr
 		}
-		if anchor.TaskID != nil {
-			tRepos, _, tInv, tErr := resolveTaskScopeOwnership(ctx, rx, *anchor.TaskID)
-			if tErr != nil {
-				return tErr
-			}
-			if tInv {
-				repoBlocked = true
-				return nil
-			}
-			for rid := range tRepos {
-				dueRepos[rid] = struct{}{}
-			}
-		}
-		if len(dueRepos) > 0 {
-			blocked, bErr := auth.BlockedRepositories(ctx, rx, sortedRepoIDKeys(dueRepos))
-			if bErr != nil {
-				return bErr
-			}
-			if len(blocked) > 0 {
-				repoBlocked = true
-				return nil
-			}
+		if blk {
+			repoBlocked = true
+			return nil
 		}
 
 		stmt, _, pErr := rx.Conn().Prepare(`
@@ -1242,6 +1223,16 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 		if sErr := stmt.Err(); sErr != nil {
 			return sErr
 		}
+		if len(matching) > 0 {
+			blk, bErr := checkDueScopeBlocked(ctx, rx, auth, &anchor, matching)
+			if bErr != nil {
+				return bErr
+			}
+			if blk {
+				repoBlocked = true
+				return nil
+			}
+		}
 		if len(matching) == 1 && s.RecallValidator != nil {
 			vOut, vErr := s.RecallValidator.RevalidateForDelivery(ctx, rx, matching[0], nowUS)
 			if vErr != nil {
@@ -1283,11 +1274,17 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 		*need.ActiveRetrievalRequestID == claimReqID &&
 		need.AgentResponse == model.RecallResponseRetrievalReturned
 	if !alreadyReturned {
-		liveNeed, outcome, err := s.updateRecallAgentResponse(ctx, need.RecallNeedID, model.RecallResponseRetrievalClaimed, claimReqID, nowUS)
+		liveNeed, outcome, err := s.updateRecallAgentResponse(
+			ctx, anchor, need.RecallNeedID, model.RecallResponseRetrievalClaimed, claimReqID, nowUS,
+		)
 		if err != nil {
 			return nil, err
 		}
 		switch outcome {
+		case recallUpdateRepoRestricted:
+			return emptySearchResult(
+				req.RequestID, StatusNoMatch, scopeLabel, CompletenessComplete, "repository_read_restricted",
+			), nil
 		case recallUpdateNotClaimable:
 			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
 		case recallUpdateUnavailable:
@@ -1304,7 +1301,9 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 	planBytes, err := json.Marshal(need.RecallPlan)
 	if err != nil {
 		if !alreadyReturned {
-			_, _, _ = s.updateRecallAgentResponse(ctx, need.RecallNeedID, model.RecallResponseRetrievalUnknown, claimReqID, nowUS)
+			_, _, _ = s.updateRecallAgentResponse(
+				ctx, anchor, need.RecallNeedID, model.RecallResponseRetrievalUnknown, claimReqID, nowUS,
+			)
 		}
 		return nil, err
 	}
@@ -1405,11 +1404,17 @@ func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult,
 
 	// Phase 2 ledger commit: Returned.
 	if !alreadyReturned {
-		liveNeed, outcome, err := s.updateRecallAgentResponse(ctx, need.RecallNeedID, model.RecallResponseRetrievalReturned, claimReqID, nowUS)
+		liveNeed, outcome, err := s.updateRecallAgentResponse(
+			ctx, anchor, need.RecallNeedID, model.RecallResponseRetrievalReturned, claimReqID, nowUS,
+		)
 		if err != nil {
 			return nil, err
 		}
 		switch outcome {
+		case recallUpdateRepoRestricted:
+			return emptySearchResult(
+				req.RequestID, StatusNoMatch, scopeLabel, CompletenessComplete, "repository_read_restricted",
+			), nil
 		case recallUpdateNotClaimable:
 			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
 		case recallUpdateUnavailable:
@@ -2091,7 +2096,101 @@ const (
 	recallUpdateAlreadyReturned
 	recallUpdateNotClaimable
 	recallUpdateUnavailable
+	recallUpdateRepoRestricted
 )
+
+// checkDueScopeBlocked resolves controlling repositories via ResolveScopeClosure
+// across BOTH anchor (RepositoryID, WorktreeID, TaskID, WorkstreamID,
+// EpisodeRevisionID) AND every matched RecallNeed (RepositoryID, WorktreeID,
+// TaskID, WorkstreamID, EpisodeRevisionID), returning true if any controlling
+// repository is invalid, disabled, trust-revoked, or purged.
+func checkDueScopeBlocked(
+	ctx context.Context,
+	rx *store.ReadTx,
+	auth ReadAuthorizer,
+	anchor *QueryAnchor,
+	needs []model.RecallNeed,
+) (bool, error) {
+	var repoStrs, wtStrs, taskStrs []string
+	var conn *sqlite3.Conn
+	if rx != nil {
+		conn = rx.Conn()
+	}
+	appendHints := func(kind, objID, revID string) error {
+		if conn == nil || (objID == "" && revID == "") {
+			return nil
+		}
+		rH, wH, tH, err := lookupObjectScopeHints(ctx, conn, kind, objID, revID)
+		if err != nil {
+			return err
+		}
+		repoStrs = append(repoStrs, rH...)
+		wtStrs = append(wtStrs, wH...)
+		taskStrs = append(taskStrs, tH...)
+		return nil
+	}
+
+	if anchor != nil {
+		if anchor.RepositoryID != nil {
+			repoStrs = append(repoStrs, anchor.RepositoryID.String())
+		}
+		if anchor.WorktreeID != nil {
+			wtStrs = append(wtStrs, anchor.WorktreeID.String())
+		}
+		if anchor.TaskID != nil {
+			taskStrs = append(taskStrs, anchor.TaskID.String())
+		}
+		if anchor.EpisodeRevisionID != nil {
+			if err := appendHints("work_episode", "", anchor.EpisodeRevisionID.String()); err != nil {
+				return false, err
+			}
+		}
+		if anchor.WorkstreamID != nil {
+			if err := appendHints("workstream", anchor.WorkstreamID.String(), ""); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	for i := range needs {
+		need := &needs[i]
+		if need.RepositoryID != nil {
+			repoStrs = append(repoStrs, need.RepositoryID.String())
+		}
+		if need.WorktreeID != nil {
+			wtStrs = append(wtStrs, need.WorktreeID.String())
+		}
+		if need.TaskID != "" {
+			taskStrs = append(taskStrs, need.TaskID.String())
+		}
+		if need.EpisodeRevisionID != "" {
+			if err := appendHints("work_episode", "", need.EpisodeRevisionID.String()); err != nil {
+				return false, err
+			}
+		}
+		if need.WorkstreamID != "" {
+			if err := appendHints("workstream", need.WorkstreamID.String(), ""); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	cl, err := ResolveScopeClosure(ctx, rx, repoStrs, wtStrs, taskStrs)
+	if err != nil {
+		return false, err
+	}
+	if cl.InvalidRepo {
+		return true, nil
+	}
+	if len(cl.AllRepos) == 0 || auth == nil {
+		return false, nil
+	}
+	blocked, err := auth.BlockedRepositories(ctx, rx, sortedRepoIDKeys(cl.AllRepos))
+	if err != nil {
+		return false, err
+	}
+	return len(blocked) > 0, nil
+}
 
 func retireRecallNeedTx(
 	tx *store.Tx,
@@ -2138,6 +2237,7 @@ func retireRecallNeedTx(
 
 func (s *Service) updateRecallAgentResponse(
 	ctx context.Context,
+	anchor QueryAnchor,
 	needID model.RecallNeedID,
 	resp model.RecallAgentResponse,
 	requestID string,
@@ -2172,6 +2272,14 @@ func (s *Service) updateRecallAgentResponse(
 
 		switch resp {
 		case model.RecallResponseRetrievalClaimed:
+			blk, bErr := checkDueScopeBlocked(ctx, tx.ReadTx, s.authorizer(), &anchor, []model.RecallNeed{live})
+			if bErr != nil {
+				return bErr
+			}
+			if blk {
+				outcome = recallUpdateRepoRestricted
+				return nil
+			}
 			if live.ObligationExpiresAtUS != nil && *live.ObligationExpiresAtUS <= nowUS {
 				if err := retireRecallNeedTx(tx, row, live, model.RecallObligationExpired, nowUS); err != nil {
 					return err
@@ -2223,6 +2331,14 @@ func (s *Service) updateRecallAgentResponse(
 		case model.RecallResponseRetrievalReturned:
 			if !ownedByReq {
 				outcome = recallUpdateNotClaimable
+				return nil
+			}
+			blk, bErr := checkDueScopeBlocked(ctx, tx.ReadTx, s.authorizer(), &anchor, []model.RecallNeed{live})
+			if bErr != nil {
+				return bErr
+			}
+			if blk {
+				outcome = recallUpdateRepoRestricted
 				return nil
 			}
 			if row.AgentResponse == string(model.RecallResponseRetrievalReturned) &&

@@ -153,14 +153,12 @@ func (s *Service) Authorize(ctx context.Context, req CueAuthorizeRequest) (CueAu
 		if err != nil {
 			return err
 		}
-		if cur.Episode.RepositoryInstanceID != nil {
-			blocked, err := s.blockedRepos.BlockedRepositories(ctx, tx.ReadTx, []model.RepositoryID{*cur.Episode.RepositoryInstanceID})
-			if err != nil {
-				return ErrStore
-			}
-			if len(blocked) > 0 {
-				return ErrInvalidInput
-			}
+		blockedRepo, err := isContextOrNeedRepoBlocked(ctx, tx.ReadTx, s.blockedRepos, cur, need)
+		if err != nil {
+			return ErrStore
+		}
+		if blockedRepo {
+			return ErrInvalidInput
 		}
 		if !latestValid(*cur, *need, index, nowUS, claim.AdapterManifestID) {
 			return ErrStore

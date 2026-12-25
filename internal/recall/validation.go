@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"strings"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/ipc"
@@ -356,6 +357,17 @@ func RevalidateNeedForDelivery(
 	cur, ok, err := LoadContextForNeed(r, need)
 	if err != nil {
 		return NeedValidity{}, err
+	}
+	var curPtr *CurrentContext
+	if ok {
+		curPtr = &cur
+	}
+	blocked, err := isContextOrNeedRepoBlocked(ctx, r, DefaultBlockedRepoChecker{}, curPtr, &need)
+	if err != nil {
+		return NeedValidity{}, err
+	}
+	if blocked {
+		return NeedValidity{Kind: ValidityUnavailable}, nil
 	}
 	if !ok {
 		return NeedValidity{Kind: ValidityTerminal, TerminalState: model.RecallObligationSuperseded}, nil
@@ -1369,4 +1381,332 @@ func recallPlanEqual(a, b model.RecallPlan) bool {
 		slices.Equal(a.OpenLoops, b.OpenLoops) &&
 		slices.Equal(a.StaleDeliveredObjects, b.StaleDeliveredObjects) &&
 		slices.Equal(a.SupportingEvidenceRefs, b.SupportingEvidenceRefs)
+}
+
+const recallClosureBatchSize = 64
+
+// controllingRepoClosure holds the full set of controlling repositories resolved
+// for a CurrentContext and/or RecallNeed across direct repo IDs, worktrees, and
+// the 6-table task scope closure (workstreams, work_episodes, work_attempts,
+// work_bindings, tasks.payload_json.scope_memberships, and worktrees).
+type controllingRepoClosure struct {
+	Repos       map[model.RepositoryID]struct{}
+	InvalidRepo bool
+}
+
+func (c *controllingRepoClosure) addRepo(rid model.RepositoryID) {
+	if c.Repos == nil {
+		c.Repos = make(map[model.RepositoryID]struct{}, 1)
+	}
+	c.Repos[rid] = struct{}{}
+}
+
+func (c controllingRepoClosure) sortedRepoIDs() []model.RepositoryID {
+	if len(c.Repos) == 0 {
+		return nil
+	}
+	out := make([]model.RepositoryID, 0, len(c.Repos))
+	for rid := range c.Repos {
+		out = append(out, rid)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (c controllingRepoClosure) hasBlocked(blocked map[model.RepositoryID]struct{}) bool {
+	if c.InvalidRepo {
+		return true
+	}
+	for rid := range c.Repos {
+		if _, isBlocked := blocked[rid]; isBlocked {
+			return true
+		}
+	}
+	return false
+}
+
+func recallSQLPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
+func dedupNonEmptyRecallStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func resolveControllingRepos(
+	r *store.ReadTx,
+	repoStrs, wtStrs, taskStrs []string,
+) (controllingRepoClosure, error) {
+	var cl controllingRepoClosure
+	recordRepo := func(rStr string) {
+		if rStr == "" {
+			return
+		}
+		rid, err := model.ParseRepositoryID(rStr)
+		if err != nil {
+			cl.InvalidRepo = true
+			return
+		}
+		cl.addRepo(rid)
+	}
+
+	for _, rStr := range dedupNonEmptyRecallStrings(repoStrs) {
+		recordRepo(rStr)
+	}
+
+	wtSet := make(map[string]struct{}, len(wtStrs))
+	for _, wStr := range dedupNonEmptyRecallStrings(wtStrs) {
+		wtSet[wStr] = struct{}{}
+	}
+	cleanTasks := dedupNonEmptyRecallStrings(taskStrs)
+
+	if r == nil {
+		return cl, nil
+	}
+	conn := r.Conn()
+
+	for start := 0; start < len(cleanTasks); start += recallClosureBatchSize {
+		end := min(start+recallClosureBatchSize, len(cleanTasks))
+		batch := cleanTasks[start:end]
+		ph := recallSQLPlaceholders(len(batch))
+
+		q := `SELECT repository_id, worktree_id FROM workstreams WHERE task_id IN (` + ph + `)
+			UNION
+			SELECT repository_id, worktree_id FROM work_episodes WHERE task_id IN (` + ph + `)
+			UNION
+			SELECT repository_id, worktree_id FROM work_attempts WHERE task_id IN (` + ph + `)
+			UNION
+			SELECT repository_id, worktree_id FROM work_bindings WHERE primary_task_id IN (` + ph + `)`
+		stmt, _, err := conn.Prepare(q)
+		if err != nil {
+			return controllingRepoClosure{}, err
+		}
+		idx := 1
+		for range 4 {
+			for _, id := range batch {
+				stmt.BindText(idx, id)
+				idx++
+			}
+		}
+		for stmt.Step() {
+			if rStr := scanNullText(stmt, 0); rStr != nil {
+				recordRepo(*rStr)
+			}
+			if wStr := scanNullText(stmt, 1); wStr != nil && *wStr != "" {
+				wtSet[*wStr] = struct{}{}
+			}
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return controllingRepoClosure{}, stepErr
+		}
+
+		tStmt, _, err := conn.Prepare(
+			`SELECT payload_json FROM tasks WHERE task_id IN (` + ph + `)`,
+		)
+		if err != nil {
+			return controllingRepoClosure{}, err
+		}
+		for i, id := range batch {
+			tStmt.BindText(i+1, id)
+		}
+		for tStmt.Step() {
+			raw := tStmt.ColumnText(0)
+			var tp struct {
+				ScopeMemberships []struct {
+					RepositoryInstanceID *string  `json:"repository_instance_id"`
+					WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
+				} `json:"scope_memberships"`
+			}
+			if json.Unmarshal([]byte(raw), &tp) == nil {
+				for _, sm := range tp.ScopeMemberships {
+					if sm.RepositoryInstanceID != nil {
+						recordRepo(*sm.RepositoryInstanceID)
+					}
+					for _, wStr := range sm.WorktreeInstanceIDs {
+						if wStr != "" {
+							wtSet[wStr] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+		tErr := tStmt.Err()
+		tStmt.Close()
+		if tErr != nil {
+			return controllingRepoClosure{}, tErr
+		}
+	}
+
+	if len(wtSet) > 0 {
+		wtList := make([]string, 0, len(wtSet))
+		for w := range wtSet {
+			wtList = append(wtList, w)
+		}
+		slices.Sort(wtList)
+		for start := 0; start < len(wtList); start += recallClosureBatchSize {
+			end := min(start+recallClosureBatchSize, len(wtList))
+			batch := wtList[start:end]
+			q := `SELECT DISTINCT worktree_id, repository_id FROM worktrees WHERE worktree_id IN (` +
+				recallSQLPlaceholders(len(batch)) + `)`
+			stmt, _, err := conn.Prepare(q)
+			if err != nil {
+				return controllingRepoClosure{}, err
+			}
+			for i, id := range batch {
+				stmt.BindText(i+1, id)
+			}
+			for stmt.Step() {
+				recordRepo(stmt.ColumnText(1))
+			}
+			stepErr := stmt.Err()
+			stmt.Close()
+			if stepErr != nil {
+				return controllingRepoClosure{}, stepErr
+			}
+		}
+	}
+
+	return cl, nil
+}
+
+func appendScopeFromQuery(
+	conn *sqlite3.Conn,
+	q string,
+	arg string,
+	repos, wts, tasks *[]string,
+) error {
+	stmt, _, err := conn.Prepare(q)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, arg)
+	for stmt.Step() {
+		if rStr := scanNullText(stmt, 0); rStr != nil && *rStr != "" {
+			*repos = append(*repos, *rStr)
+		}
+		if wStr := scanNullText(stmt, 1); wStr != nil && *wStr != "" {
+			*wts = append(*wts, *wStr)
+		}
+		if tStr := scanNullText(stmt, 2); tStr != nil && *tStr != "" {
+			*tasks = append(*tasks, *tStr)
+		}
+	}
+	return stmt.Err()
+}
+
+// resolveContextAndNeedControllingRepos resolves ALL controlling repositories
+// for cur and/or need across Episode, Workstream, RecallNeed, worktrees, and
+// the full 6-table task scope closure.
+func resolveContextAndNeedControllingRepos(
+	r *store.ReadTx,
+	cur *CurrentContext,
+	need *model.RecallNeed,
+) (controllingRepoClosure, error) {
+	var repos, wts, tasks []string
+	if cur != nil {
+		if cur.Episode.RepositoryInstanceID != nil {
+			repos = append(repos, cur.Episode.RepositoryInstanceID.String())
+		}
+		if cur.Workstream.RepositoryID != nil {
+			repos = append(repos, cur.Workstream.RepositoryID.String())
+		}
+		if cur.Episode.WorktreeInstanceID != nil {
+			wts = append(wts, cur.Episode.WorktreeInstanceID.String())
+		}
+		if cur.Workstream.WorktreeID != nil {
+			wts = append(wts, cur.Workstream.WorktreeID.String())
+		}
+		if cur.TaskID != "" {
+			tasks = append(tasks, cur.TaskID.String())
+		}
+		if cur.Workstream.TaskID != "" {
+			tasks = append(tasks, cur.Workstream.TaskID.String())
+		}
+		if cur.Episode.TaskID != "" {
+			tasks = append(tasks, cur.Episode.TaskID.String())
+		}
+	}
+	if need != nil {
+		if need.RepositoryID != nil {
+			repos = append(repos, need.RepositoryID.String())
+		}
+		if need.WorktreeID != nil {
+			wts = append(wts, need.WorktreeID.String())
+		}
+		if need.TaskID != "" {
+			tasks = append(tasks, need.TaskID.String())
+		}
+		if r != nil {
+			if need.EpisodeRevisionID != "" {
+				if err := appendScopeFromQuery(
+					r.Conn(),
+					`SELECT repository_id, worktree_id, task_id FROM work_episodes WHERE revision_id = ?`,
+					need.EpisodeRevisionID.String(),
+					&repos, &wts, &tasks,
+				); err != nil {
+					return controllingRepoClosure{}, err
+				}
+			}
+			if need.WorkstreamID != "" {
+				if err := appendScopeFromQuery(
+					r.Conn(),
+					`SELECT repository_id, worktree_id, task_id FROM workstreams WHERE workstream_id = ?`,
+					need.WorkstreamID.String(),
+					&repos, &wts, &tasks,
+				); err != nil {
+					return controllingRepoClosure{}, err
+				}
+			}
+		}
+	}
+	return resolveControllingRepos(r, repos, wts, tasks)
+}
+
+func isContextOrNeedRepoBlocked(
+	ctx context.Context,
+	r *store.ReadTx,
+	checker BlockedRepoChecker,
+	cur *CurrentContext,
+	need *model.RecallNeed,
+) (bool, error) {
+	cl, err := resolveContextAndNeedControllingRepos(r, cur, need)
+	if err != nil {
+		return false, err
+	}
+	if cl.InvalidRepo {
+		return true, nil
+	}
+	repoIDs := cl.sortedRepoIDs()
+	if len(repoIDs) == 0 {
+		return false, nil
+	}
+	if checker == nil {
+		checker = DefaultBlockedRepoChecker{}
+	}
+	blocked, err := checker.BlockedRepositories(ctx, r, repoIDs)
+	if err != nil {
+		return false, err
+	}
+	return len(blocked) > 0, nil
 }
