@@ -939,14 +939,24 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 	sourceRole, authority := sourceFilter(sctx.QueryFacets.SourceBoundary)
 
 	var taskID, repoID, wtID string
+	var boundRepoID, boundWtID string
 	if sctx.QueryFacets.ScopeBoundary != nil {
 		switch sctx.QueryFacets.ScopeBoundary.Kind {
 		case ScopeBoundaryTask:
 			taskID = sctx.QueryFacets.ScopeBoundary.TaskID.String()
+			if sctx.RepositoryID != nil {
+				boundRepoID = sctx.RepositoryID.String()
+			}
+			if sctx.WorktreeID != nil && sctx.TaskID == nil {
+				boundWtID = sctx.WorktreeID.String()
+			}
 		case ScopeBoundaryRepository:
 			repoID = sctx.QueryFacets.ScopeBoundary.RepositoryID.String()
 		case ScopeBoundaryWorktree:
 			wtID = sctx.QueryFacets.ScopeBoundary.WorktreeID.String()
+			if sctx.RepositoryID != nil {
+				boundRepoID = sctx.RepositoryID.String()
+			}
 		}
 	} else {
 		if sctx.TaskID != nil {
@@ -1018,6 +1028,8 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		TaskID:                     taskID,
 		RepositoryID:               repoID,
 		WorktreeID:                 wtID,
+		BoundRepositoryID:          boundRepoID,
+		BoundWorktreeID:            boundWtID,
 		InheritedGlobalConstraints: p.InheritedGlobalConstraints,
 		SourceRole:                 sourceRole,
 		CaptureCompleteness:        captureLabel,

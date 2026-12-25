@@ -25,6 +25,8 @@ type HardFilter struct {
 	TaskID                     string
 	RepositoryID               string
 	WorktreeID                 string
+	BoundRepositoryID          string // AND-enforced workspace ceiling when ScopeBoundary narrows
+	BoundWorktreeID            string // AND-enforced worktree ceiling when ScopeBoundary narrows
 	InheritedGlobalConstraints map[string]struct{}
 	SourceKind                 string
 	SourceRole                 string
@@ -184,6 +186,14 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 			}
 		}
 		conds = append(conds, `(`+strings.Join(scopeOr, ` OR `)+`)`)
+	}
+	if f.BoundRepositoryID != "" {
+		conds = append(conds, `(s.repository_id IS NULL OR s.repository_id = ?)`)
+		args = append(args, f.BoundRepositoryID)
+	}
+	if f.BoundWorktreeID != "" {
+		conds = append(conds, `(s.worktree_id IS NULL OR s.worktree_id = ?)`)
+		args = append(args, f.BoundWorktreeID)
 	}
 
 	for _, kv := range [][2]string{

@@ -185,10 +185,6 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	}
 
 	scopedRepo := anchor.RepositoryID
-	if scopeBoundary != nil && scopeBoundary.Kind == ScopeBoundaryRepository {
-		r := scopeBoundary.RepositoryID
-		scopedRepo = &r
-	}
 
 	// Build relation requirements and exact identifiers from DSL.
 	var relReqs []string
@@ -260,15 +256,14 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 
 	auth := s.authorizer()
 
-	// Phase 1 DB read: repository gate check, suppression snapshot, vitality overlay, normative rules.
+	// Phase 1 DB read: scope containment, repository gate check, suppression, vitality, rules.
 	var (
 		frontier        int64
 		suppression     SuppressionSnapshot
 		vitalitySnap    VitalityOverlaySnapshot
 		activeRules     map[string]struct{}
 		inheritedGlobal map[string]struct{}
-		repoBlocked     bool
-		authTimedOut    bool
+		scopeCheck      searchScopeCheck
 	)
 	readCtx, cancelRead := context.WithDeadline(ctx, deadline)
 	err = s.Store.WithReadTx(readCtx, func(rx *store.ReadTx) error {
@@ -278,28 +273,16 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		}
 		frontier = meta.SeqCounter
 
-		if scopedRepo == nil && anchor.WorktreeID != nil {
-			if wt, wErr := rx.GetCurrentWorktree(anchor.WorktreeID.String()); wErr == nil {
-				if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
-					scopedRepo = &rid
-					anchor.RepositoryID = &rid
-				}
-			}
+		sc, scErr := resolveAndValidateSearchScope(
+			readCtx, rx, wsSpec, &anchor, filters.Scope, auth,
+		)
+		if scErr != nil {
+			return scErr
 		}
-
-		if scopedRepo != nil {
-			blocked, bErr := auth.BlockedRepositories(readCtx, rx, []model.RepositoryID{*scopedRepo})
-			if bErr != nil {
-				if errors.Is(bErr, ErrDeadlineExhausted) {
-					authTimedOut = true
-					return nil
-				}
-				return bErr
-			}
-			if _, isBlocked := blocked[*scopedRepo]; isBlocked {
-				repoBlocked = true
-				return nil
-			}
+		scopeCheck = sc
+		scopedRepo = sc.scopedRepo
+		if sc.authTimedOut || sc.scopeUnresolved || sc.repoBlocked || sc.scopeRejected {
+			return nil
 		}
 
 		supp, sErr := LoadCurrentSuppression(rx)
@@ -344,11 +327,17 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		}
 		return nil, err
 	}
-	if authTimedOut {
+	if scopeCheck.authTimedOut {
 		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
 	}
-	if repoBlocked {
+	if scopeCheck.scopeUnresolved {
+		return emptySearchResult(req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessUnknown, "scope_unresolved"), nil
+	}
+	if scopeCheck.repoBlocked {
 		return emptySearchResult(req.RequestID, StatusUntrusted, scopeLabel, CompletenessUnknown, "repository_read_restricted"), nil
+	}
+	if scopeCheck.scopeRejected {
+		return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_filter"), nil
 	}
 
 	// Optional pagination cursor verification against current frontier + query binding.
@@ -1397,6 +1386,225 @@ func (s *Service) Get(ctx context.Context, req GetRequest) (*GetResult, error) {
 		Truncated:    payloadOmitted,
 		NextRefs:     overflowRefs,
 	}, nil
+}
+
+type searchScopeCheck struct {
+	scopedRepo      *model.RepositoryID
+	scopeUnresolved bool
+	scopeRejected   bool
+	repoBlocked     bool
+	authTimedOut    bool
+}
+
+// resolveAndValidateSearchScope resolves any worktree-bound workspace to its owning
+// repository, enforces BlockedRepositories on the bound workspace BEFORE validating
+// explicit `; filter scope=` narrowing, rejects cross-workspace escapes or widenings
+// fail-closed, and also validates the owning repository of any narrowed filter scope.
+func resolveAndValidateSearchScope(
+	ctx context.Context,
+	rx *store.ReadTx,
+	wsSpec WorkspaceSpec,
+	anchor *QueryAnchor,
+	filterScope *ScopeBoundary,
+	auth ReadAuthorizer,
+) (searchScopeCheck, error) {
+	if anchor.RepositoryID == nil && anchor.WorktreeID != nil {
+		wt, wErr := rx.GetCurrentWorktree(anchor.WorktreeID.String())
+		if wErr != nil {
+			if errors.Is(wErr, store.ErrNotFound) {
+				if wsSpec.Kind == WorkspaceWorktree {
+					return searchScopeCheck{scopeUnresolved: true}, nil
+				}
+			} else {
+				return searchScopeCheck{}, wErr
+			}
+		} else if wt.Lifecycle != "" && wt.Lifecycle != "active" {
+			if wsSpec.Kind == WorkspaceWorktree {
+				return searchScopeCheck{scopeUnresolved: true}, nil
+			}
+		} else if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
+			anchor.RepositoryID = &rid
+		} else if wsSpec.Kind == WorkspaceWorktree {
+			return searchScopeCheck{scopeUnresolved: true}, nil
+		}
+	}
+
+	checkBlocked := func(repoIDs []model.RepositoryID) (blocked bool, timedOut bool, err error) {
+		if len(repoIDs) == 0 || auth == nil {
+			return false, false, nil
+		}
+		blk, bErr := auth.BlockedRepositories(ctx, rx, repoIDs)
+		if bErr != nil {
+			if errors.Is(bErr, ErrDeadlineExhausted) {
+				return false, true, nil
+			}
+			return false, false, bErr
+		}
+		return len(blk) > 0, false, nil
+	}
+
+	// Gate the bound workspace's owning repository FIRST so a disabled/revoked/purged
+	// workspace can NEVER bypass StatusUntrusted via `; filter scope=repo:<trusted>`.
+	if anchor.RepositoryID != nil {
+		blk, timedOut, bErr := checkBlocked([]model.RepositoryID{*anchor.RepositoryID})
+		if bErr != nil {
+			return searchScopeCheck{}, bErr
+		}
+		if timedOut {
+			return searchScopeCheck{authTimedOut: true}, nil
+		}
+		if blk {
+			return searchScopeCheck{repoBlocked: true}, nil
+		}
+	}
+
+	scopedRepo := anchor.RepositoryID
+	if filterScope == nil {
+		return searchScopeCheck{scopedRepo: scopedRepo}, nil
+	}
+
+	switch filterScope.Kind {
+	case ScopeBoundaryRepository:
+		fRepo := filterScope.RepositoryID
+		if anchor.RepositoryID != nil && *anchor.RepositoryID != fRepo {
+			return searchScopeCheck{scopeRejected: true}, nil
+		}
+		if anchor.WorktreeID != nil && anchor.TaskID == nil {
+			return searchScopeCheck{scopeRejected: true}, nil
+		}
+		if anchor.RepositoryID == nil {
+			blk, timedOut, bErr := checkBlocked([]model.RepositoryID{fRepo})
+			if bErr != nil {
+				return searchScopeCheck{}, bErr
+			}
+			if timedOut {
+				return searchScopeCheck{authTimedOut: true}, nil
+			}
+			if blk {
+				return searchScopeCheck{repoBlocked: true}, nil
+			}
+		}
+		scopedRepo = &fRepo
+
+	case ScopeBoundaryWorktree:
+		fWt := filterScope.WorktreeID
+		if anchor.WorktreeID != nil && anchor.TaskID == nil && *anchor.WorktreeID != fWt {
+			return searchScopeCheck{scopeRejected: true}, nil
+		}
+		wt, wErr := rx.GetCurrentWorktree(fWt.String())
+		if wErr != nil {
+			if errors.Is(wErr, store.ErrNotFound) {
+				if anchor.WorktreeID != nil && *anchor.WorktreeID == fWt {
+					return searchScopeCheck{scopedRepo: scopedRepo}, nil
+				}
+				return searchScopeCheck{scopeRejected: true}, nil
+			}
+			return searchScopeCheck{}, wErr
+		}
+		if wt.Lifecycle != "" && wt.Lifecycle != "active" {
+			return searchScopeCheck{scopeRejected: true}, nil
+		}
+		wtRepoID, pErr := model.ParseRepositoryID(wt.RepositoryID)
+		if pErr != nil {
+			return searchScopeCheck{scopeRejected: true}, nil
+		}
+		if anchor.RepositoryID != nil && *anchor.RepositoryID != wtRepoID {
+			return searchScopeCheck{scopeRejected: true}, nil
+		}
+		if anchor.RepositoryID == nil {
+			blk, timedOut, bErr := checkBlocked([]model.RepositoryID{wtRepoID})
+			if bErr != nil {
+				return searchScopeCheck{}, bErr
+			}
+			if timedOut {
+				return searchScopeCheck{authTimedOut: true}, nil
+			}
+			if blk {
+				return searchScopeCheck{repoBlocked: true}, nil
+			}
+		}
+		scopedRepo = &wtRepoID
+
+	case ScopeBoundaryTask:
+		fTask := filterScope.TaskID
+		if anchor.TaskID != nil && *anchor.TaskID != fTask {
+			return searchScopeCheck{scopeRejected: true}, nil
+		}
+		taskRepos, taskWts, tErr := resolveTaskScopeOwnership(rx, fTask)
+		if tErr != nil {
+			return searchScopeCheck{}, tErr
+		}
+		if anchor.TaskID == nil {
+			if anchor.RepositoryID != nil {
+				if _, ok := taskRepos[*anchor.RepositoryID]; !ok {
+					return searchScopeCheck{scopeRejected: true}, nil
+				}
+			}
+			if anchor.WorktreeID != nil {
+				if _, ok := taskWts[*anchor.WorktreeID]; !ok {
+					return searchScopeCheck{scopeRejected: true}, nil
+				}
+			}
+		}
+		if anchor.RepositoryID == nil && len(taskRepos) > 0 {
+			repoList := make([]model.RepositoryID, 0, len(taskRepos))
+			for rid := range taskRepos {
+				repoList = append(repoList, rid)
+			}
+			blk, timedOut, bErr := checkBlocked(repoList)
+			if bErr != nil {
+				return searchScopeCheck{}, bErr
+			}
+			if timedOut {
+				return searchScopeCheck{authTimedOut: true}, nil
+			}
+			if blk {
+				return searchScopeCheck{repoBlocked: true}, nil
+			}
+			if len(repoList) == 1 {
+				r := repoList[0]
+				scopedRepo = &r
+			}
+		}
+
+	default:
+		return searchScopeCheck{scopeRejected: true}, nil
+	}
+
+	return searchScopeCheck{scopedRepo: scopedRepo}, nil
+}
+
+func resolveTaskScopeOwnership(
+	rx *store.ReadTx,
+	taskID model.TaskID,
+) (map[model.RepositoryID]struct{}, map[model.WorktreeID]struct{}, error) {
+	repos := make(map[model.RepositoryID]struct{})
+	wts := make(map[model.WorktreeID]struct{})
+	stmt, _, err := rx.Conn().Prepare(`
+		SELECT repository_id, worktree_id FROM workstreams WHERE task_id = ? AND is_current = 1
+		UNION
+		SELECT repository_id, worktree_id FROM work_episodes WHERE task_id = ? AND is_current = 1
+	`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer stmt.Close()
+	tStr := taskID.String()
+	stmt.BindText(1, tStr)
+	stmt.BindText(2, tStr)
+	for stmt.Step() {
+		if rStr := scanOptText(stmt, 0); rStr != nil && *rStr != "" {
+			if rid, pErr := model.ParseRepositoryID(*rStr); pErr == nil {
+				repos[rid] = struct{}{}
+			}
+		}
+		if wStr := scanOptText(stmt, 1); wStr != nil && *wStr != "" {
+			if wid, pErr := model.ParseWorktreeID(*wStr); pErr == nil {
+				wts[wid] = struct{}{}
+			}
+		}
+	}
+	return repos, wts, stmt.Err()
 }
 
 // resolveGetScope resolves a worktree-only anchor to its owning repository and
