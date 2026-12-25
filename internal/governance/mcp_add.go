@@ -1,0 +1,1718 @@
+package governance
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"evertrace/internal/codec"
+	"evertrace/internal/config"
+	"evertrace/internal/model"
+	"evertrace/internal/security"
+	"evertrace/internal/store"
+)
+
+// ProtectedOrganizePatchKeys is the closed set of 9 privileged keys forbidden
+// anywhere inside an MCP organize patch JSON tree (actions.rs:682-699).
+var ProtectedOrganizePatchKeys = [9]string{
+	"authority",
+	"user_authorization_provenance",
+	"policy_authority_provenance",
+	"trust",
+	"authorized_scope_ceiling",
+	"acceptance",
+	"acceptance_event",
+	"reviewer",
+	"reviewer_identity",
+}
+
+var revProtectedPatchKeySet = func() map[string]struct{} {
+	m := make(map[string]struct{}, len(ProtectedOrganizePatchKeys))
+	for _, k := range ProtectedOrganizePatchKeys {
+		m[k] = struct{}{}
+	}
+	return m
+}()
+
+// ContainsProtectedPatchKey recursively scans a decoded JSON value tree and
+// returns true if any object contains one of the 9 protected governance keys.
+func ContainsProtectedPatchKey(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			if _, banned := revProtectedPatchKeySet[k]; banned {
+				return true
+			}
+			if ContainsProtectedPatchKey(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, elem := range x {
+			if ContainsProtectedPatchKey(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ClassifyAddedMemory routes an MCP `add` note into Constraint / Decision /
+// Failure / Fact with exact Rust write.rs:822-875 Chinese & English keywords.
+func ClassifyAddedMemory(text string) (kind model.AtomKind, predicate string) {
+	type rule struct {
+		keywords  []string
+		kind      model.AtomKind
+		predicate string
+	}
+	rules := []rule{
+		{
+			keywords: []string{
+				"preference", "prefer ", "constraint", "must ", "never ", "always ",
+				"do not ", "don't ", "forbid", "single source of truth",
+				"偏好", "必须", "禁止", "不要", "规范", "约束", "始终",
+			},
+			kind:      model.AtomKindConstraint,
+			predicate: "requires",
+		},
+		{
+			keywords: []string{
+				"decision", "decided", "settled on", "architecture",
+				"决策", "决定", "选定", "方案",
+			},
+			kind:      model.AtomKindDecision,
+			predicate: "decides",
+		},
+		{
+			keywords: []string{
+				"pitfall", "gotcha", "avoid ", "broken", "failed", "bug", "error",
+				"避坑", "踩坑", "报错", "失败",
+			},
+			kind:      model.AtomKindFailure,
+			predicate: "warns",
+		},
+	}
+	lower := strings.ToLower(text)
+	for _, r := range rules {
+		for _, kw := range r.keywords {
+			if strings.Contains(lower, kw) {
+				return r.kind, r.predicate
+			}
+		}
+	}
+	return model.AtomKindFact, "records"
+}
+
+// BuildAgentAddedAtomDraft constructs the ManualRequired AtomDraft queued by MCP `add`,
+// matching Rust build_agent_added_atom_draft (write.rs:877-944).
+func BuildAgentAddedAtomDraft(
+	protectedText string,
+	repoName string,
+	scope model.Scope,
+	obsRef string,
+	occurredAtUS int64,
+) *model.AtomDraft {
+	text := revSanitizeSingleLine(protectedText, model.MaxAtomValueTextBytes)
+	if text == "" {
+		return nil
+	}
+	kind, predicate := ClassifyAddedMemory(text)
+	rawSubject := revExtractAddedSubject(text)
+	subject := rawSubject
+	if repoName != "" && !strings.Contains(strings.ToLower(rawSubject), strings.ToLower(repoName)) {
+		subject = revSanitizeSingleLine(repoName+": "+rawSubject, 128)
+	} else {
+		subject = revSanitizeSingleLine(rawSubject, 128)
+	}
+	if subject == "" {
+		subject = revSanitizeSingleLine(text, 72)
+	}
+	epistemic := model.EpistemicUnverified
+	if kind.IsNormative() {
+		epistemic = model.EpistemicNotApplicable
+	}
+	draft := model.AtomDraft{
+		Kind:            kind,
+		EpistemicStatus: epistemic,
+		Value: model.AtomValue{
+			Text:                 text,
+			Subject:              subject,
+			Predicate:            predicate,
+			Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
+			CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+		},
+		Scope:                   scope,
+		ApplicabilityExpr:       model.ApplicabilityAlways(),
+		ValidityInterval:        model.ValidityInterval{ValidFromUS: occurredAtUS},
+		Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceAgentClaimed},
+		SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{},
+		EvidenceRefs:            codec.NonNilSlice[string]{obsRef},
+		SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
+		SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
+		ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+	}
+	if err := draft.ValidateUnprivileged(); err != nil {
+		return nil
+	}
+	return &draft
+}
+
+func revExtractAddedSubject(text string) string {
+	idxASCII := strings.IndexByte(text, ':')
+	idxCJK := strings.Index(text, "：")
+	splitIdx := -1
+	if idxASCII >= 0 && (idxCJK < 0 || idxASCII < idxCJK) {
+		splitIdx = idxASCII
+	} else if idxCJK >= 0 {
+		splitIdx = idxCJK
+	}
+	if splitIdx >= 0 {
+		head := strings.TrimSpace(text[:splitIdx])
+		if len(head) >= 4 && len(head) <= 96 {
+			return head
+		}
+	}
+	end := revFloorUTF8Boundary(text, min(72, len(text)))
+	return strings.TrimRightFunc(text[:end], unicode.IsSpace)
+}
+
+func revFloorUTF8Boundary(s string, maxBytes int) int {
+	if maxBytes >= len(s) {
+		return len(s)
+	}
+	if maxBytes <= 0 {
+		return 0
+	}
+	for maxBytes > 0 && !utf8.RuneStart(s[maxBytes]) {
+		maxBytes--
+	}
+	return maxBytes
+}
+
+func revSanitizeSingleLine(raw string, maxBytes int) string {
+	var b strings.Builder
+	b.Grow(min(len(raw), maxBytes))
+	pendingSpace := false
+	for _, r := range raw {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			if b.Len() > 0 {
+				pendingSpace = true
+			}
+			continue
+		}
+		rLen := utf8.RuneLen(r)
+		if rLen < 0 {
+			continue
+		}
+		need := rLen
+		if pendingSpace {
+			need++
+		}
+		if b.Len()+need > maxBytes {
+			break
+		}
+		if pendingSpace {
+			b.WriteByte(' ')
+			pendingSpace = false
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// --- MCP `add` & `work_annotation` & `organize` Types ---
+
+// MCPAddRequest holds resolved scope and inputs for MCP `add` (memory note OR work_annotation JSON).
+type MCPAddRequest struct {
+	RequestID    model.RequestID
+	TaskID       *model.TaskID
+	RepositoryID *model.RepositoryID
+	WorktreeID   *model.WorktreeID
+	ScopeLabel   string
+	SessionID    string
+	TurnID       string
+	ToolUseID    string
+	ExactClaim   bool // required for work_annotation
+	Input        string
+	Refs         []string
+}
+
+// MCPOrganizeRequest holds resolved scope and inputs for MCP `organize`.
+type MCPOrganizeRequest struct {
+	RequestID    model.RequestID
+	TaskID       *model.TaskID
+	RepositoryID *model.RepositoryID
+	WorktreeID   *model.WorktreeID
+	ScopeLabel   string
+	CwdOnly      bool
+	Input        string
+	Refs         []string
+}
+
+// MCPActionOutcomeItem represents one evidence/proposal/work item returned to internal/mcpsvc.
+type MCPActionOutcomeItem struct {
+	Kind              string
+	ObjectRef         string
+	ObjectRevisionRef string
+	SourceRevisionRef string
+	Scope             string
+	Authority         string
+	ContentTrust      model.ContentTrust
+	Completeness      string
+	Text              string
+}
+
+// MCPActionOutcome is the governance result returned for MCP `add` / `organize`.
+type MCPActionOutcome struct {
+	Status         string // ok | partial | conflict | invalid_input | scope_unresolved
+	Scope          string
+	Freshness      string
+	Completeness   string // proposal_only | l0_only | no_delta | partial | unknown
+	Items          []MCPActionOutcomeItem
+	Warnings       []string
+	NextRefs       []string
+	ObservationRef string
+	ProposalRef    string
+	AuditRef       string
+}
+
+// IsWorkAnnotation reports whether input is a JSON object with `"kind": "work_annotation"`.
+func IsWorkAnnotation(input string) bool {
+	var probe map[string]any
+	if err := json.Unmarshal([]byte(input), &probe); err != nil {
+		return false
+	}
+	k, ok := probe["kind"].(string)
+	return ok && k == "work_annotation"
+}
+
+// MCPAdd handles MCP `add`:
+//   - If input is `work_annotation` JSON, executes the ExactClaim task/workstream annotation flow.
+//   - Otherwise captures an L0 `source_records` observation (with secret protection) and
+//     immediately queues a `ManualRequired` Atom Create proposal routed by CJK/EN keywords
+//     (supporting repo-scoped add without an active task per commit a2f9b523!).
+func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActionOutcome, error) {
+	if err := req.RequestID.Validate(); err != nil {
+		return nil, model.NewError(model.ErrorInvalidInput, "invalid request_id")
+	}
+	if IsWorkAnnotation(req.Input) {
+		return s.revHandleWorkAnnotation(ctx, req)
+	}
+
+	scopeLabel := req.ScopeLabel
+	if scopeLabel == "" {
+		scopeLabel = revDefaultMCPScopeLabel(req.TaskID, req.RepositoryID, req.WorktreeID)
+	}
+	unresolved := func() *MCPActionOutcome {
+		return &MCPActionOutcome{
+			Status:       "scope_unresolved",
+			Scope:        scopeLabel,
+			Freshness:    "unknown",
+			Completeness: "unknown",
+			Warnings:     []string{"scope_unresolved"},
+		}
+	}
+
+	// Validate task: refs.
+	refTaskSet := make(map[model.TaskID]struct{})
+	for _, ref := range req.Refs {
+		if strings.HasPrefix(ref, "task:") {
+			tid, err := model.ParseTaskID(ref)
+			if err != nil {
+				return unresolved(), nil
+			}
+			refTaskSet[tid] = struct{}{}
+		}
+	}
+	var refTask *model.TaskID
+	if len(refTaskSet) == 1 {
+		for tid := range refTaskSet {
+			v := tid
+			refTask = &v
+		}
+	}
+
+	// Commit a2f9b523: allow (anchorTask=nil, refTask=nil) when RepositoryID != nil!
+	var resolvedTask *model.TaskID
+	switch {
+	case req.TaskID != nil && refTask == nil && len(refTaskSet) == 0:
+		resolvedTask = req.TaskID
+	case req.TaskID != nil && refTask != nil && *req.TaskID == *refTask:
+		resolvedTask = req.TaskID
+	case req.TaskID == nil && refTask != nil:
+		resolvedTask = refTask
+	case req.TaskID == nil && refTask == nil && len(refTaskSet) == 0 && req.RepositoryID != nil:
+		resolvedTask = nil
+	default:
+		return unresolved(), nil
+	}
+
+	// Redact secrets before writing L0 observation or L2 proposal!
+	protected := security.Protect([]byte(req.Input), s.deviceKey)
+	protectedText := string(protected.Protected)
+
+	var out *MCPActionOutcome
+	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if resolvedTask != nil {
+			t, err := tx.GetCurrentTask(resolvedTask.String())
+			if err != nil || t.Lifecycle != "active" {
+				out = unresolved()
+				return nil
+			}
+		}
+
+		// Determine target AtomScope: Repository preferred (a2f9b523), else Task.
+		var atomScope model.Scope
+		if req.RepositoryID != nil {
+			atomScope = model.RepositoryScope(*req.RepositoryID)
+		} else if resolvedTask != nil {
+			atomScope = model.TaskScope(*resolvedTask)
+		} else {
+			out = unresolved()
+			return nil
+		}
+		ok, err := s.revCanAccessScope(ctx, tx, atomScope)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			out = unresolved()
+			return nil
+		}
+
+		nowUS := s.revNowUS()
+		obsID, recID, srcRev, err := revCaptureMCPObservationTx(tx, req, resolvedTask, protected, nowUS)
+		if err != nil {
+			return err
+		}
+
+		var repoName string
+		if req.RepositoryID != nil {
+			if repo, err := tx.GetRepository(req.RepositoryID.String()); err == nil && repo.CurrentPath != "" {
+				repoName = filepath.Base(repo.CurrentPath)
+			}
+		}
+
+		var proposalRef string
+		if draft := BuildAgentAddedAtomDraft(protectedText, repoName, atomScope, obsID.String(), nowUS); draft != nil {
+			sub, subErr := s.SubmitProposalTx(tx, SubmitProposalRequest{
+				TargetKind:             model.ProposalTargetAtom,
+				Operation:              model.ProposalOpCreate,
+				Payload:                model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: draft}},
+				EvidenceRefs:           []string{obsID.String()},
+				SourceCohortRefs:       []string{obsID.String()},
+				Eligibility:            model.EligibilityManualRequired,
+				CreatedBy:              model.ProposalCreatedByAgent,
+				CheckDeletionAdmission: true,
+			})
+			if subErr == nil && sub.Kind == SubmitOutcomeRevision && sub.Proposal != nil {
+				proposalRef = sub.Proposal.ProposalID.String()
+			}
+		}
+
+		detailsObj := struct {
+			AuthorizationStatus string  `json:"authorization_status"`
+			ProposalCreated     bool    `json:"proposal_created"`
+			ProposalRef         *string `json:"proposal_ref,omitempty"`
+		}{
+			AuthorizationStatus: "unverified",
+			ProposalCreated:     proposalRef != "",
+		}
+		if proposalRef != "" {
+			detailsObj.ProposalRef = &proposalRef
+		}
+		detailsBytes, err := codec.MarshalCanonical(detailsObj)
+		if err != nil {
+			return err
+		}
+
+		completeness := "l0_only"
+		warnings := []string{"no_atom_emitted"}
+		var nextRefs []string
+		if proposalRef != "" {
+			completeness = "proposal_only"
+			warnings = []string{"pending_human_review"}
+			nextRefs = []string{proposalRef}
+		}
+
+		itemScope := ""
+		if resolvedTask != nil {
+			itemScope = resolvedTask.String()
+		} else if req.RepositoryID != nil {
+			itemScope = req.RepositoryID.String()
+		}
+
+		targetID := obsID.String()
+		if proposalRef != "" {
+			targetID = proposalRef
+		}
+		auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "mcp_client", "mcp_add", "source_observation", targetID, nil, nowUS, map[string]any{
+			"observation_id": obsID.String(),
+			"receipt_id":     recID.String(),
+			"proposal_ref":   proposalRef,
+			"completeness":   completeness,
+		})
+		if err != nil {
+			return err
+		}
+
+		out = &MCPActionOutcome{
+			Status:         "ok",
+			Scope:          scopeLabel,
+			Freshness:      "current",
+			Completeness:   completeness,
+			ObservationRef: obsID.String(),
+			ProposalRef:    proposalRef,
+			AuditRef:       auditID,
+			Warnings:       warnings,
+			NextRefs:       nextRefs,
+			Items: []MCPActionOutcomeItem{
+				{
+					Kind:              "source_observation",
+					ObjectRef:         obsID.String(),
+					SourceRevisionRef: srcRev,
+					Scope:             itemScope,
+					ContentTrust:      model.ContentTrustAgentClaim,
+					Completeness:      "complete",
+					Text:              string(detailsBytes),
+				},
+			},
+		}
+		return nil
+	})
+	return out, err
+}
+
+func revCaptureMCPObservationTx(
+	tx *store.Tx,
+	req MCPAddRequest,
+	resolvedTask *model.TaskID,
+	protected security.ProtectResult,
+	nowUS int64,
+) (model.SourceObservationID, model.SourceReceiptID, string, error) {
+	recordKey := req.RequestID.String()
+	srcInst := "evertrace-mcp-" + recordKey
+	srcRev := "mcp-v1-" + recordKey
+	obsID, err := model.DeriveSourceObservationID(srcInst, srcRev, recordKey)
+	if err != nil {
+		return "", "", "", err
+	}
+	recID, err := model.DeriveSourceReceiptID(srcInst, srcRev, recordKey)
+	if err != nil {
+		return "", "", "", err
+	}
+	sessionRef := req.SessionID
+	if sessionRef == "" {
+		sessionRef = "mcp-unanchored-" + recordKey
+	}
+
+	var repoPtr, wtPtr, taskPtr *string
+	if req.RepositoryID != nil {
+		s := req.RepositoryID.String()
+		repoPtr = &s
+	}
+	if req.WorktreeID != nil {
+		s := req.WorktreeID.String()
+		wtPtr = &s
+	}
+	if resolvedTask != nil {
+		s := resolvedTask.String()
+		taskPtr = &s
+	}
+
+	var secretDigest *[32]byte
+	if len(protected.SecretDigest) == 32 {
+		var d [32]byte
+		copy(d[:], protected.SecretDigest)
+		secretDigest = &d
+	}
+	fp, err := model.DerivePayloadFingerprint(1, protected.Protected, secretDigest)
+	if err != nil {
+		return "", "", "", err
+	}
+	casRef := model.CasIDFromDigest(fp).String()
+
+	var surfaceText, spanHashStr, surfaceJSON *string
+	var surfaceSeq *int64
+	if len(protected.Protected) > 0 && len(protected.Protected) <= model.MaxEvidenceSurfaceBytes && utf8.Valid(protected.Protected) {
+		pt := string(protected.Protected)
+		sh, err := model.DeriveEvidenceSpanHash(obsID, 1, pt)
+		if err != nil {
+			return "", "", "", err
+		}
+		shHex := hex.EncodeToString(sh[:])
+		surf := model.EvidenceSurface{
+			SourceObservationRef:    obsID,
+			CanonicalizationVersion: 1,
+			ProjectionGeneration:    1,
+			ContentTrust:            model.ContentTrustAgentClaim,
+			InstructionAuthority:    model.InstructionAuthorityNone,
+			SourceSequence:          uint64(nowUS),
+			CaptureCompleteness:     model.CaptureCompletenessComplete,
+			EventTimeUS:             nowUS,
+			RecordedAtUS:            nowUS,
+			SpanHash:                shHex,
+			ProtectedText:           pt,
+		}
+		sBytes, err := codec.MarshalCanonical(surf)
+		if err != nil {
+			return "", "", "", err
+		}
+		sStr := string(sBytes)
+		seqVal := tx.Seq()
+		surfaceText = &pt
+		spanHashStr = &shHex
+		surfaceJSON = &sStr
+		surfaceSeq = &seqVal
+	}
+
+	recJSONBytes, _ := codec.MarshalCanonical(map[string]any{
+		"source_receipt_id":           recID.String(),
+		"source_observation_id":       obsID.String(),
+		"source_instance_id":          srcInst,
+		"source_revision":             srcRev,
+		"source_record_identity":      recordKey,
+		"source_session_ref":          sessionRef,
+		"source_kind":                 string(model.EvidenceSourceOther),
+		"observation_role":            string(model.ObservationRoleResult),
+		"capture_completeness":        string(model.CaptureCompletenessComplete),
+		"eligible_event_manifest_ref": "evertrace-mcp-add-v1",
+		"event_time_us":               nowUS,
+		"recorded_at_us":              nowUS,
+	})
+	obsJSONBytes, _ := codec.MarshalCanonical(map[string]any{
+		"source_observation_id": obsID.String(),
+		"source_receipt_ref":    recID.String(),
+		"source_role":           string(model.SourceRoleAssistant),
+		"content_trust":         string(model.ContentTrustAgentClaim),
+		"observation_role":      string(model.ObservationRoleResult),
+		"payload_fingerprint":   hex.EncodeToString(fp[:]),
+	})
+
+	closeWM := nowUS
+	if err := tx.UpsertSourceRecord(store.SourceRecord{
+		SourceObservationID:  obsID.String(),
+		SourceReceiptID:      recID.String(),
+		SourceInstanceID:     srcInst,
+		SourceRevision:       srcRev,
+		SourceRecordIdentity: recordKey,
+		SourceSessionRef:     sessionRef,
+		SourceKind:           string(model.EvidenceSourceOther),
+		ObservationRole:      string(model.ObservationRoleResult),
+		ArchiveMode:          string(protected.ArchiveMode),
+		SourceSequence:       nowUS,
+		SourceSequenceOrigin: &closeWM,
+		CloseWatermark:       &closeWM,
+		CasRef:               casRef,
+		ProtectedLength:      int64(len(protected.Protected)),
+		OriginalLength:       protected.RawLength,
+		EventTimeUS:          nowUS,
+		RecordedAtUS:         nowUS,
+		RepositoryID:         repoPtr,
+		WorktreeID:           wtPtr,
+		TaskID:               taskPtr,
+		SurfaceText:          surfaceText,
+		SurfaceSpanHash:      spanHashStr,
+		SurfaceSeq:           surfaceSeq,
+		ReceiptJSON:          string(recJSONBytes),
+		ObservationJSON:      string(obsJSONBytes),
+		SurfaceJSON:          surfaceJSON,
+	}); err != nil {
+		return "", "", "", err
+	}
+
+	if surfaceText != nil && spanHashStr != nil {
+		candRef := model.EvidenceCandidateRef{
+			ObservationID:           obsID,
+			CanonicalizationVersion: 1,
+			SpanHash:                *spanHashStr,
+		}.String()
+		srcKind := string(model.EvidenceSourceOther)
+		srcRole := string(model.SourceRoleAssistant)
+		trust := string(model.ContentTrustAgentClaim)
+		comp := string(model.CaptureCompletenessComplete)
+		obsStr := obsID.String()
+		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+			DocID:                 candRef,
+			RowVariant:            "evidence_surface",
+			CandidateID:           &candRef,
+			SourceRef:             &obsStr,
+			SourceKind:            &srcKind,
+			InstructionAuthority:  string(model.InstructionAuthorityNone),
+			SourceRole:            &srcRole,
+			ContentTrust:          &trust,
+			CaptureCompleteness:   &comp,
+			TaskID:                taskPtr,
+			RepositoryID:          repoPtr,
+			WorktreeID:            wtPtr,
+			EventTimeUS:           nowUS,
+			RecordedAtUS:          nowUS,
+			SourceSequence:        nowUS,
+			TimeDomain:            "event",
+			RetrievalCompleteness: "complete",
+			Text:                  *surfaceText,
+		}); err != nil {
+			return "", "", "", err
+		}
+	}
+	return obsID, recID, srcRev, nil
+}
+
+// --- MCP `work_annotation` JSON Handler ---
+
+type revWorkAnnotationChoice string
+
+const (
+	revWorkChoiceRoot     revWorkAnnotationChoice = "root"
+	revWorkChoiceContinue revWorkAnnotationChoice = "continue"
+	revWorkChoiceSwitch   revWorkAnnotationChoice = "switch"
+	revWorkChoiceFork     revWorkAnnotationChoice = "fork"
+)
+
+type revWorkstreamDecl struct {
+	WorkstreamID              model.WorkstreamID   `json:"workstream_id"`
+	ExpectedRevision          *model.RevisionID    `json:"expected_revision"`
+	ParentWorkstreamID        *model.WorkstreamID  `json:"parent_workstream_id"`
+	Goal                      *string              `json:"goal"`
+	TargetFamily              *string              `json:"target_family"`
+	HypothesisOrFailureFamily *string              `json:"hypothesis_or_failure_family"`
+	AcceptanceBoundary        *string              `json:"acceptance_boundary"`
+	PhaseContract             *model.PhaseContract `json:"phase_contract"`
+}
+
+type revWorkAnnotationDecl struct {
+	Kind                 string                  `json:"kind"`
+	Choice               revWorkAnnotationChoice `json:"choice"`
+	TaskID               model.TaskID            `json:"task_id"`
+	ExpectedTaskRevision *model.RevisionID       `json:"expected_task_revision"`
+	FromTaskID           *model.TaskID           `json:"from_task_id"`
+	Goal                 string                  `json:"goal"`
+	Workstream           *revWorkstreamDecl      `json:"workstream"`
+}
+
+func (d *revWorkAnnotationDecl) protectFields(key *security.DeviceKey) {
+	protectStr := func(s *string) {
+		if s == nil {
+			return
+		}
+		res := security.Protect([]byte(*s), key)
+		*s = string(res.Protected)
+	}
+	protectStr(&d.Goal)
+	if d.Workstream != nil {
+		protectStr(d.Workstream.Goal)
+		protectStr(d.Workstream.TargetFamily)
+		protectStr(d.Workstream.HypothesisOrFailureFamily)
+		protectStr(d.Workstream.AcceptanceBoundary)
+		if d.Workstream.PhaseContract != nil {
+			pc := d.Workstream.PhaseContract
+			protectStr(&pc.LocalGoal)
+			protectStr(&pc.PhaseLabel)
+			protectStr(&pc.AcceptanceBoundary)
+			protectStr(&pc.ExpectedStateTransition)
+			for i := range pc.PrimaryTargets {
+				protectStr(&pc.PrimaryTargets[i])
+			}
+			for i := range pc.EntryConditions {
+				protectStr(&pc.EntryConditions[i])
+			}
+		}
+	}
+}
+
+func (s *ReviewService) revHandleWorkAnnotation(ctx context.Context, req MCPAddRequest) (*MCPActionOutcome, error) {
+	invalidWA := func(reason string) *MCPActionOutcome {
+		return &MCPActionOutcome{
+			Status:       "invalid_input",
+			Scope:        "explicit_work_evidence",
+			Freshness:    "unknown",
+			Completeness: "unknown",
+			Warnings:     []string{reason},
+		}
+	}
+	if !req.ExactClaim || req.SessionID == "" {
+		return &MCPActionOutcome{
+			Status:       "scope_unresolved",
+			Scope:        "explicit_work_evidence",
+			Freshness:    "unknown",
+			Completeness: "unknown",
+			Warnings:     []string{"scope_unresolved"},
+		}, nil
+	}
+
+	var decl revWorkAnnotationDecl
+	if err := codec.UnmarshalStrict([]byte(req.Input), &decl); err != nil {
+		return invalidWA("invalid_work_annotation"), nil
+	}
+	if decl.Kind != "work_annotation" || strings.TrimSpace(decl.Goal) == "" {
+		return invalidWA("invalid_work_annotation"), nil
+	}
+	switch decl.Choice {
+	case revWorkChoiceRoot, revWorkChoiceContinue, revWorkChoiceSwitch, revWorkChoiceFork:
+	default:
+		return invalidWA("invalid_work_annotation"), nil
+	}
+	if err := decl.TaskID.Validate(); err != nil {
+		return invalidWA("invalid_new_task_target"), nil
+	}
+	decl.protectFields(s.deviceKey)
+
+	if decl.Choice == revWorkChoiceFork && (decl.Workstream == nil || decl.Workstream.ParentWorkstreamID == nil) {
+		return invalidWA("fork_requires_parent_workstream"), nil
+	}
+
+	missingStream := revMissingStreamFields(decl.Workstream)
+	if len(req.Refs) == 0 {
+		return invalidWA("source_refs_unavailable"), nil
+	}
+
+	protected := security.Protect([]byte(req.Input), s.deviceKey)
+	var out *MCPActionOutcome
+	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		// Validate submitted host-hook refs belong to this verified session.
+		roots, ok, err := revValidateWorkRootRefsTx(tx, req.SessionID, req.Refs)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			out = invalidWA("source_refs_unavailable")
+			return nil
+		}
+
+		curTask, taskErr := tx.GetCurrentTask(decl.TaskID.String())
+		if taskErr != nil && !errors.Is(taskErr, store.ErrNotFound) {
+			return taskErr
+		}
+		var curStream *store.Workstream
+		if decl.Workstream != nil {
+			if err := decl.Workstream.WorkstreamID.Validate(); err != nil {
+				out = invalidWA("invalid_workstream_target")
+				return nil
+			}
+			curStream, err = revGetCurrentWorkstream(tx, decl.Workstream.WorkstreamID)
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+		}
+
+		if decl.FromTaskID != nil && decl.Choice != revWorkChoiceContinue {
+			out = invalidWA("unexpected_continuation_source")
+			return nil
+		}
+		if curTask != nil {
+			if curTask.Lifecycle == "completed" || curTask.Lifecycle == "abandoned" || curTask.Lifecycle == "merged" {
+				out = revWorkConflictOutcome(curTask, curStream)
+				return nil
+			}
+			goalSame := curTask.CanonicalGoal == decl.Goal
+			streamUnchanged := decl.Workstream == nil || (len(missingStream) == 0 && curStream != nil && curStream.TaskID == curTask.TaskID && revWorkstreamMatches(curStream, decl.Workstream))
+			if goalSame && streamUnchanged {
+				out = revWorkResultOutcome(curTask, curStream, missingStream, "no_delta")
+				return nil
+			}
+			if decl.Choice == revWorkChoiceSwitch ||
+				(decl.Choice == revWorkChoiceFork && !goalSame) ||
+				((!goalSame || len(missingStream) == 0) && (decl.ExpectedTaskRevision == nil || curTask.RevisionID != decl.ExpectedTaskRevision.String())) {
+				out = revWorkConflictOutcome(curTask, curStream)
+				return nil
+			}
+		} else {
+			if decl.ExpectedTaskRevision != nil || decl.Choice == revWorkChoiceSwitch || decl.Choice == revWorkChoiceFork {
+				out = invalidWA("invalid_new_task_target")
+				return nil
+			}
+			if decl.Choice == revWorkChoiceContinue {
+				if decl.FromTaskID == nil {
+					out = invalidWA("continuation_source_missing")
+					return nil
+				}
+				srcTask, sErr := tx.GetCurrentTask(decl.FromTaskID.String())
+				if sErr != nil {
+					out = invalidWA("continuation_source_missing")
+					return nil
+				}
+				if (srcTask.Lifecycle != "completed" && srcTask.Lifecycle != "abandoned") || srcTask.CanonicalGoal != decl.Goal {
+					out = invalidWA("continuation_not_established")
+					return nil
+				}
+			}
+		}
+
+		nowUS := s.revNowUS()
+		obsID, _, _, err := revCaptureMCPObservationTx(tx, req, nil, protected, nowUS)
+		if err != nil {
+			return err
+		}
+
+		var savedTask store.Task
+		mutated := false
+		if curTask == nil {
+			taskRev := model.NewRevisionID()
+			var contStr *string
+			if decl.FromTaskID != nil {
+				s := decl.FromTaskID.String()
+				contStr = &s
+			}
+			payloadBytes, _ := codec.MarshalCanonical(map[string]any{
+				"task_id":                 decl.TaskID.String(),
+				"revision_id":             taskRev.String(),
+				"canonical_goal":          decl.Goal,
+				"request_root_refs":       roots,
+				"continuation_of_task_id": contStr,
+				"identity_confidence":     "provisional",
+				"lifecycle":               "active",
+				"annotation_ref":          obsID.String(),
+			})
+			savedTask = store.Task{
+				RevisionID:    taskRev.String(),
+				TaskID:        decl.TaskID.String(),
+				IsCurrent:     true,
+				Lifecycle:     "active",
+				CanonicalGoal: decl.Goal,
+				CreatedAtUS:   nowUS,
+				OccurredAtUS:  nowUS,
+				IngestedAtUS:  nowUS,
+				PayloadJSON:   string(payloadBytes),
+			}
+			if err := tx.UpsertTask(savedTask); err != nil {
+				return err
+			}
+			mutated = true
+		} else if curTask.CanonicalGoal != decl.Goal {
+			taskRev := model.NewRevisionID()
+			payloadBytes, _ := codec.MarshalCanonical(map[string]any{
+				"task_id":                 curTask.TaskID,
+				"revision_id":             taskRev.String(),
+				"predecessor_revision_id": curTask.RevisionID,
+				"canonical_goal":          decl.Goal,
+				"request_root_refs":       roots,
+				"identity_confidence":     "provisional",
+				"lifecycle":               curTask.Lifecycle,
+				"annotation_ref":          obsID.String(),
+			})
+			savedTask = *curTask
+			savedTask.RevisionID = taskRev.String()
+			savedTask.CanonicalGoal = decl.Goal
+			savedTask.OccurredAtUS = nowUS
+			savedTask.PayloadJSON = string(payloadBytes)
+			if err := tx.UpsertTask(savedTask); err != nil {
+				return err
+			}
+			mutated = true
+		} else {
+			savedTask = *curTask
+		}
+
+		var savedStream *store.Workstream
+		if len(missingStream) == 0 && decl.Workstream != nil {
+			wsDecl := decl.Workstream
+			if curStream != nil && curStream.TaskID != savedTask.TaskID {
+				out = invalidWA("invalid_workstream_target")
+				return nil
+			}
+			if wsDecl.ParentWorkstreamID != nil {
+				parentWS, pErr := revGetCurrentWorkstream(tx, *wsDecl.ParentWorkstreamID)
+				if pErr != nil || parentWS.TaskID != savedTask.TaskID {
+					out = invalidWA("invalid_workstream_target")
+					return nil
+				}
+			}
+			var prevRevStr string
+			if curStream != nil {
+				prevRevStr = curStream.RevisionID
+			}
+			var expRevStr string
+			if wsDecl.ExpectedRevision != nil {
+				expRevStr = wsDecl.ExpectedRevision.String()
+			}
+			if prevRevStr != expRevStr {
+				if curTask != nil {
+					out = revWorkConflictOutcome(curTask, curStream)
+					return nil
+				}
+				out = invalidWA("invalid_workstream_target")
+				return nil
+			}
+			if err := wsDecl.PhaseContract.Validate(); err != nil {
+				out = invalidWA("invalid_workstream")
+				return nil
+			}
+			wsRev := model.NewRevisionID()
+			wsPayloadBytes, _ := codec.MarshalCanonical(map[string]any{
+				"workstream_id":                wsDecl.WorkstreamID.String(),
+				"revision_id":                  wsRev.String(),
+				"task_id":                      savedTask.TaskID,
+				"parent_workstream_id":         wsDecl.ParentWorkstreamID,
+				"goal":                         *wsDecl.Goal,
+				"target_family":                *wsDecl.TargetFamily,
+				"hypothesis_or_failure_family": *wsDecl.HypothesisOrFailureFamily,
+				"acceptance_boundary":          *wsDecl.AcceptanceBoundary,
+				"phase_contract":               wsDecl.PhaseContract,
+				"annotation_ref":               obsID.String(),
+			})
+			var repoPtr, wtPtr *string
+			if req.RepositoryID != nil {
+				s := req.RepositoryID.String()
+				repoPtr = &s
+			}
+			if req.WorktreeID != nil {
+				s := req.WorktreeID.String()
+				wtPtr = &s
+			}
+			wsRow := store.Workstream{
+				RevisionID:   wsRev.String(),
+				WorkstreamID: wsDecl.WorkstreamID.String(),
+				IsCurrent:    true,
+				TaskID:       savedTask.TaskID,
+				RepositoryID: repoPtr,
+				WorktreeID:   wtPtr,
+				Status:       "active",
+				PayloadJSON:  string(wsPayloadBytes),
+			}
+			if err := tx.UpsertWorkstream(wsRow); err != nil {
+				return err
+			}
+			savedStream = &wsRow
+			mutated = true
+		}
+
+		outcomeLabel := "annotation_only"
+		if mutated {
+			outcomeLabel = "recorded_agent_claim"
+		}
+		auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "mcp_client", "work_annotation", "task", savedTask.TaskID, nil, nowUS, map[string]any{
+			"task_revision_id": savedTask.RevisionID,
+			"observation_id":   obsID.String(),
+			"outcome":          outcomeLabel,
+		})
+		if err != nil {
+			return err
+		}
+		out = revWorkResultOutcome(&savedTask, savedStream, missingStream, outcomeLabel)
+		out.ObservationRef = obsID.String()
+		out.AuditRef = auditID
+		return nil
+	})
+	return out, err
+}
+
+func revMissingStreamFields(ws *revWorkstreamDecl) []string {
+	if ws == nil {
+		return []string{"missing_workstream_declaration"}
+	}
+	var out []string
+	if ws.Goal == nil {
+		out = append(out, "missing_workstream_goal")
+	}
+	if ws.TargetFamily == nil {
+		out = append(out, "missing_target_family")
+	}
+	if ws.HypothesisOrFailureFamily == nil {
+		out = append(out, "missing_hypothesis_or_failure_family")
+	}
+	if ws.AcceptanceBoundary == nil {
+		out = append(out, "missing_acceptance_boundary")
+	}
+	if ws.PhaseContract == nil {
+		out = append(out, "missing_phase_contract")
+	}
+	return out
+}
+
+func revGetCurrentWorkstream(r store.Reader, wsID model.WorkstreamID) (*store.Workstream, error) {
+	stmt, _, err := r.Conn().Prepare(`
+		SELECT revision_id, workstream_id, is_current, task_id, repository_id, worktree_id, status, updated_seq, payload_json
+		FROM workstreams WHERE workstream_id = ? AND is_current = 1
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	stmt.BindText(1, wsID.String())
+	if !stmt.Step() {
+		if err := stmt.Err(); err != nil {
+			return nil, err
+		}
+		return nil, store.ErrNotFound
+	}
+	var repoID, wtID *string
+	if stmt.ColumnType(4) != 5 {
+		v := stmt.ColumnText(4)
+		repoID = &v
+	}
+	if stmt.ColumnType(5) != 5 {
+		v := stmt.ColumnText(5)
+		wtID = &v
+	}
+	return &store.Workstream{
+		RevisionID:   stmt.ColumnText(0),
+		WorkstreamID: stmt.ColumnText(1),
+		IsCurrent:    stmt.ColumnInt64(2) != 0,
+		TaskID:       stmt.ColumnText(3),
+		RepositoryID: repoID,
+		WorktreeID:   wtID,
+		Status:       stmt.ColumnText(6),
+		UpdatedSeq:   stmt.ColumnInt64(7),
+		PayloadJSON:  stmt.ColumnText(8),
+	}, nil
+}
+
+func revWorkstreamMatches(ws *store.Workstream, decl *revWorkstreamDecl) bool {
+	if ws.Status == "completed" || ws.Status == "abandoned" {
+		return false
+	}
+	var saved struct {
+		Goal                      string               `json:"goal"`
+		TargetFamily              string               `json:"target_family"`
+		HypothesisOrFailureFamily string               `json:"hypothesis_or_failure_family"`
+		AcceptanceBoundary        string               `json:"acceptance_boundary"`
+		PhaseContract             *model.PhaseContract `json:"phase_contract"`
+	}
+	if err := json.Unmarshal([]byte(ws.PayloadJSON), &saved); err != nil {
+		return false
+	}
+	return decl.Goal != nil && saved.Goal == *decl.Goal &&
+		decl.TargetFamily != nil && saved.TargetFamily == *decl.TargetFamily &&
+		decl.HypothesisOrFailureFamily != nil && saved.HypothesisOrFailureFamily == *decl.HypothesisOrFailureFamily &&
+		decl.AcceptanceBoundary != nil && saved.AcceptanceBoundary == *decl.AcceptanceBoundary &&
+		decl.PhaseContract != nil && saved.PhaseContract != nil && saved.PhaseContract.Equal(*decl.PhaseContract)
+}
+
+func revValidateWorkRootRefsTx(r store.Reader, sessionID string, refs []string) ([]string, bool, error) {
+	roots := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		stmt, _, err := r.Conn().Prepare(`
+			SELECT source_observation_id, source_session_ref, source_kind, observation_role
+			FROM source_records
+			WHERE (source_observation_id = ? OR source_receipt_id = ?)
+			  AND (suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = suppression_ref_hash))
+			LIMIT 1
+		`)
+		if err != nil {
+			return nil, false, err
+		}
+		stmt.BindText(1, ref)
+		stmt.BindText(2, ref)
+		if !stmt.Step() {
+			stepErr := stmt.Err()
+			stmt.Close()
+			return nil, false, stepErr
+		}
+		obsID := stmt.ColumnText(0)
+		sess := stmt.ColumnText(1)
+		srcKind := model.EvidenceSourceKind(stmt.ColumnText(2))
+		obsRole := model.ObservationRole(stmt.ColumnText(3))
+		stmt.Close()
+
+		if sess != sessionID || !srcKind.IsHostHook() || obsRole != model.ObservationRoleMessage {
+			return nil, false, nil
+		}
+		roots = append(roots, obsID)
+	}
+	return revNormalizeStrings(roots), true, nil
+}
+
+func revWorkResultOutcome(task *store.Task, ws *store.Workstream, warnings []string, outcome string) *MCPActionOutcome {
+	w := append(slices.Clone(warnings), "agent_claim_plan_not_execution_or_authorization")
+	tText, _ := codec.MarshalCanonical(map[string]any{
+		"outcome":             outcome,
+		"goal":                task.CanonicalGoal,
+		"identity_confidence": "provisional",
+	})
+	items := []MCPActionOutcomeItem{
+		{
+			Kind:              "task",
+			ObjectRef:         task.TaskID,
+			ObjectRevisionRef: task.RevisionID,
+			Scope:             task.TaskID,
+			Authority:         "none",
+			ContentTrust:      model.ContentTrustAgentClaim,
+			Completeness:      "partial",
+			Text:              string(tText),
+		},
+	}
+	if ws != nil {
+		items = append(items, MCPActionOutcomeItem{
+			Kind:              "workstream",
+			ObjectRef:         ws.WorkstreamID,
+			ObjectRevisionRef: ws.RevisionID,
+			Scope:             task.TaskID,
+			Authority:         "none",
+			ContentTrust:      model.ContentTrustAgentClaim,
+			Completeness:      "partial",
+			Text:              ws.PayloadJSON,
+		})
+	}
+	return &MCPActionOutcome{
+		Status:       "partial",
+		Scope:        "explicit_work_evidence",
+		Freshness:    "current",
+		Completeness: "partial",
+		Items:        items,
+		Warnings:     w,
+	}
+}
+
+func revWorkConflictOutcome(task *store.Task, ws *store.Workstream) *MCPActionOutcome {
+	res := revWorkResultOutcome(task, ws, []string{"current_revision_conflict_retry_with_current_refs"}, "conflict")
+	res.Status = "conflict"
+	return res
+}
+
+// --- MCP `organize` Action ---
+
+// MCPOrganizeInput is the strict canonical v1 JSON contract for MCP `organize`.
+type MCPOrganizeInput struct {
+	V                uint32  `json:"v"`
+	Op               string  `json:"op"`
+	Target           string  `json:"target"`
+	ExpectedRevision *string `json:"expected_revision"`
+	Patch            any     `json:"patch"`
+	Reason           string  `json:"reason"`
+}
+
+// MCPOrganize validates canonical v1 JSON input, rejects any of the 9 protected
+// governance keys anywhere in the patch tree (status="conflict"), and queues a
+// ManualRequired proposal (or enqueues core_automatic_v1 if FullAuto on Global Core).
+func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest) (*MCPActionOutcome, error) {
+	if err := req.RequestID.Validate(); err != nil {
+		return nil, model.NewError(model.ErrorInvalidInput, "invalid request_id")
+	}
+	scopeLabel := req.ScopeLabel
+	if scopeLabel == "" {
+		scopeLabel = revDefaultMCPScopeLabel(req.TaskID, req.RepositoryID, req.WorktreeID)
+	}
+	invalidOrg := func(reason string) *MCPActionOutcome {
+		return &MCPActionOutcome{
+			Status:       "invalid_input",
+			Scope:        scopeLabel,
+			Freshness:    "unknown",
+			Completeness: "unknown",
+			Warnings:     []string{reason},
+		}
+	}
+
+	type rawOrganizeInput struct {
+		V                uint32          `json:"v"`
+		Op               string          `json:"op"`
+		Target           string          `json:"target"`
+		ExpectedRevision *string         `json:"expected_revision"`
+		Patch            json.RawMessage `json:"patch"`
+		Reason           string          `json:"reason"`
+	}
+	var rawParsed rawOrganizeInput
+	if err := codec.UnmarshalStrict([]byte(req.Input), &rawParsed); err != nil {
+		return invalidOrg("noncanonical_input"), nil
+	}
+	if rawParsed.V != 1 || len(rawParsed.Patch) == 0 {
+		return invalidOrg("noncanonical_input"), nil
+	}
+	var patchVal any
+	patchDec := json.NewDecoder(bytes.NewReader(rawParsed.Patch))
+	patchDec.UseNumber()
+	if err := patchDec.Decode(&patchVal); err != nil {
+		return invalidOrg("noncanonical_input"), nil
+	}
+	if err := patchDec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return invalidOrg("noncanonical_input"), nil
+	}
+	parsed := MCPOrganizeInput{
+		V:                rawParsed.V,
+		Op:               rawParsed.Op,
+		Target:           rawParsed.Target,
+		ExpectedRevision: rawParsed.ExpectedRevision,
+		Patch:            patchVal,
+		Reason:           rawParsed.Reason,
+	}
+	reencoded, err := codec.MarshalCanonical(parsed)
+	if err != nil || string(reencoded) != req.Input {
+		return invalidOrg("noncanonical_input"), nil
+	}
+
+	// Hard security invariant: reject all 9 protected governance keys anywhere in patch!
+	if ContainsProtectedPatchKey(parsed.Patch) {
+		return &MCPActionOutcome{
+			Status:       "conflict",
+			Scope:        scopeLabel,
+			Freshness:    "unknown",
+			Completeness: "unknown",
+			Warnings:     []string{"protected_patch_field"},
+		}, nil
+	}
+
+	var op model.ProposalOperation
+	switch parsed.Op {
+	case "create":
+		op = model.ProposalOpCreate
+	case "replace":
+		op = model.ProposalOpReplace
+	case "merge":
+		op = model.ProposalOpMerge
+	case "split":
+		op = model.ProposalOpSplit
+	case "deprecate":
+		op = model.ProposalOpDeprecate
+	case "reclassify":
+		op = model.ProposalOpReclassify
+	default:
+		return invalidOrg("unsupported_operation"), nil
+	}
+
+	targetKind, targetID, ok := revParseOrganizeTarget(parsed.Target, op, parsed.Patch)
+	if !ok {
+		return invalidOrg("invalid_target"), nil
+	}
+
+	var baseRev *model.RevisionID
+	if parsed.ExpectedRevision != nil {
+		rev, err := model.ParseRevisionID(*parsed.ExpectedRevision)
+		if err != nil {
+			return invalidOrg("invalid_expected_revision"), nil
+		}
+		baseRev = &rev
+	}
+
+	payload, ok := revBuildOrganizePayload(targetKind, op, parsed.Patch, parsed.Reason)
+	if !ok {
+		return invalidOrg("invalid_patch"), nil
+	}
+
+	var out *MCPActionOutcome
+	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		refs := req.Refs
+		isCore := targetKind == model.ProposalTargetCoreMembership && payload.CoreMembership != nil
+		if isCore {
+			var membershipPair *[2]string
+			if targetID != nil && targetID.Kind == model.ProposalTargetCoreMembership && baseRev != nil {
+				membershipPair = &[2]string{targetID.CoreMembershipID.String(), baseRev.String()}
+			}
+			coreSources, reason, cErr := s.revValidateCoreOrganizeTx(ctx, tx, req, *payload.CoreMembership, membershipPair)
+			if cErr != nil {
+				return cErr
+			}
+			if reason != "" {
+				out = invalidOrg(reason)
+				return nil
+			}
+			refs = coreSources
+		}
+
+		sub, subErr := s.SubmitProposalTx(tx, SubmitProposalRequest{
+			TargetKind:             targetKind,
+			TargetID:               targetID,
+			BaseRevisionID:         baseRev,
+			Operation:              op,
+			Payload:                payload,
+			EvidenceRefs:           refs,
+			SourceCohortRefs:       refs,
+			Eligibility:            model.EligibilityManualRequired,
+			CreatedBy:              model.ProposalCreatedByAgent,
+			CheckDeletionAdmission: true,
+		})
+		if subErr != nil {
+			var domErr *model.DomainError
+			if errors.As(subErr, &domErr) && domErr.Code == model.ErrorConflict {
+				out = &MCPActionOutcome{
+					Status:       "conflict",
+					Scope:        scopeLabel,
+					Freshness:    "unknown",
+					Completeness: "unknown",
+					Warnings:     []string{"proposal_conflict"},
+				}
+				return nil
+			}
+			out = invalidOrg("invalid_proposal")
+			return nil
+		}
+		if sub.Kind != SubmitOutcomeRevision || sub.Proposal == nil {
+			out = &MCPActionOutcome{
+				Status:       "ok",
+				Scope:        scopeLabel,
+				Freshness:    "current",
+				Completeness: "no_delta",
+				Warnings:     []string{"proposal_no_delta"},
+			}
+			return nil
+		}
+
+		nowUS := s.revNowUS()
+		// When global_promotion.core_membership == full_auto on Global Core creation, enqueue core_automatic_v1 job.
+		if isCore && s.globalPromotion.CoreMembership == config.PromotionFullAuto &&
+			payload.CoreMembership.Action == model.CoreActionCreate &&
+			payload.CoreMembership.ScopeIdentity.Kind == model.ScopeGlobal {
+			targetRev := sub.Proposal.ProposalRevisionID.String()
+			jobID := model.NewJobID()
+			budgetBytes, _ := codec.MarshalCanonical(map[string]any{
+				"max_items":        1,
+				"max_wall_time_ms": 1000,
+			})
+			if err := tx.UpsertJob(store.Job{
+				JobID:             jobID.String(),
+				IdempotencyKey:    "core_automatic_v1:" + targetRev,
+				Kind:              "core_automatic_v1",
+				TargetRevision:    targetRev,
+				TargetWatermark:   tx.Seq(),
+				TargetGeneration:  1,
+				AlgorithmRevision: "core_automatic_v1",
+				Priority:          0,
+				State:             "queued",
+				Attempt:           1,
+				ConfigHash:        s.configHash,
+				BudgetJSON:        string(budgetBytes),
+				OccurredAtUS:      nowUS,
+			}); err != nil {
+				return err
+			}
+		}
+
+		auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "mcp_client", "mcp_organize", string(targetKind), sub.Proposal.ProposalID.String(), nil, nowUS, map[string]any{
+			"proposal_id":          sub.Proposal.ProposalID.String(),
+			"proposal_revision_id": sub.Proposal.ProposalRevisionID.String(),
+			"operation":            string(op),
+			"target":               parsed.Target,
+		})
+		if err != nil {
+			return err
+		}
+
+		detailsBytes, err := codec.MarshalCanonical(struct {
+			Target    string `json:"target"`
+			Operation string `json:"operation"`
+			Status    string `json:"status"`
+		}{
+			Target:    parsed.Target,
+			Operation: string(op),
+			Status:    string(sub.Proposal.Status),
+		})
+		if err != nil {
+			return err
+		}
+
+		itemScope := ""
+		if req.TaskID != nil {
+			itemScope = req.TaskID.String()
+		}
+		out = &MCPActionOutcome{
+			Status:       "ok",
+			Scope:        scopeLabel,
+			Freshness:    "current",
+			Completeness: "proposal_only",
+			ProposalRef:  sub.Proposal.ProposalID.String(),
+			AuditRef:     auditID,
+			Warnings:     []string{"manual_review_required"},
+			Items: []MCPActionOutcomeItem{
+				{
+					Kind:              "revision_proposal",
+					ObjectRef:         sub.Proposal.ProposalID.String(),
+					ObjectRevisionRef: sub.Proposal.ProposalRevisionID.String(),
+					Scope:             itemScope,
+					Authority:         "agent_inferred",
+					ContentTrust:      model.ContentTrustAgentClaim,
+					Text:              string(detailsBytes),
+				},
+			},
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (s *ReviewService) revValidateCoreOrganizeTx(
+	ctx context.Context,
+	tx *store.Tx,
+	req MCPOrganizeRequest,
+	pl model.CoreMembershipProposalPayload,
+	membership *[2]string,
+) (sources []string, failReason string, err error) {
+	failFor := func() string {
+		switch pl.Action {
+		case model.CoreActionCreate:
+			return "core_nomination_unavailable"
+		case model.CoreActionDeprecate:
+			return "core_removal_unavailable"
+		case model.CoreActionReplace:
+			return "core_replacement_unavailable"
+		default:
+			return "core_conflict_unavailable"
+		}
+	}
+	if req.TaskID == nil || req.CwdOnly {
+		return nil, failFor(), nil
+	}
+	if pl.ScopeIdentity.Kind == model.ScopeRepository {
+		if req.RepositoryID == nil || *req.RepositoryID != pl.ScopeIdentity.RepositoryID {
+			return nil, failFor(), nil
+		}
+	}
+
+	var first, second *model.Atom
+	switch pl.Action {
+	case model.CoreActionCreate:
+		cand, err := s.revResolveCoreCandidate(ctx, tx, pl.ScopeIdentity, pl.AtomRevisionID)
+		if err != nil {
+			return nil, "", err
+		}
+		alreadyActive, err := revAnyActiveCoreMember(tx, pl.AtomRevisionID, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		if cand == nil || alreadyActive {
+			return nil, failFor(), nil
+		}
+		first = cand
+	case model.CoreActionDeprecate:
+		if membership == nil {
+			return nil, failFor(), nil
+		}
+		cmRev, _ := model.ParseRevisionID(membership[1])
+		cm, isCur, err := revGetCoreMembershipByRevision(tx, cmRev)
+		if err != nil || !isCur || !cm.Active || cm.CoreMembershipID.String() != membership[0] || cm.AtomRevisionID != pl.AtomRevisionID || cm.ScopeIdentity != pl.ScopeIdentity {
+			return nil, failFor(), nil
+		}
+		a, aCur, err := revGetAtomByRevision(tx, pl.AtomRevisionID)
+		if err != nil || !aCur || !CoreScopePermitsAtom(pl.ScopeIdentity, *a) {
+			return nil, failFor(), nil
+		}
+		first = a
+	case model.CoreActionReplace:
+		if membership == nil {
+			return nil, failFor(), nil
+		}
+		cmRev, _ := model.ParseRevisionID(membership[1])
+		cm, isCur, err := revGetCoreMembershipByRevision(tx, cmRev)
+		if err != nil || !isCur || !cm.Active || cm.CoreMembershipID.String() != membership[0] || cm.AtomRevisionID != pl.CurrentAtomRevisionID || cm.ScopeIdentity != pl.ScopeIdentity {
+			return nil, failFor(), nil
+		}
+		oldA, oCur, err := revGetAtomByRevision(tx, pl.CurrentAtomRevisionID)
+		if err != nil || !oCur {
+			return nil, failFor(), nil
+		}
+		newA, err := s.revResolveCoreCandidate(ctx, tx, pl.ScopeIdentity, pl.ReplacementAtomRevisionID)
+		if err != nil {
+			return nil, "", err
+		}
+		alreadyActive, err := revAnyActiveCoreMember(tx, pl.ReplacementAtomRevisionID, nil)
+		if err != nil {
+			return nil, "", err
+		}
+		if newA == nil || oldA.AtomID == newA.AtomID || alreadyActive || !CoreMatchesProtectedConflictPair(pl.ScopeIdentity, *oldA, *newA) {
+			return nil, failFor(), nil
+		}
+		first, second = oldA, newA
+	case model.CoreActionDeclareConflict, model.CoreActionResolveConflict:
+		left, lCur, errL := revGetAtomByRevision(tx, pl.LeftAtomRevisionID)
+		right, rCur, errR := revGetAtomByRevision(tx, pl.RightAtomRevisionID)
+		if errL != nil || errR != nil || !lCur || !rCur || !CoreMatchesProtectedConflictPair(pl.ScopeIdentity, *left, *right) {
+			return nil, failFor(), nil
+		}
+		known := CoreAdmitsWebConflict(pl.ScopeIdentity, *left, *right)
+		if !known {
+			props, err := revListCurrentProposals(tx)
+			if err != nil {
+				return nil, "", err
+			}
+			for _, p := range props {
+				if p.Payload.Kind == model.ProposalTargetCoreMembership && p.Payload.CoreMembership != nil &&
+					p.Payload.CoreMembership.Action == model.CoreActionDeclareConflict &&
+					p.Payload.CoreMembership.LeftAtomRevisionID == left.RevisionID &&
+					p.Payload.CoreMembership.RightAtomRevisionID == right.RevisionID {
+					known = true
+					break
+				}
+			}
+		}
+		declare := pl.Action == model.CoreActionDeclareConflict
+		if declare == known {
+			return nil, failFor(), nil
+		}
+		first, second = left, right
+	default:
+		return nil, failFor(), nil
+	}
+
+	sourceSet := make(map[string]struct{})
+	for _, atom := range []*model.Atom{first, second} {
+		if atom == nil {
+			continue
+		}
+		if len(atom.SourceObservationRefs) == 0 ||
+			atom.UserAuthorizationProvenance == nil ||
+			atom.UserAuthorizationProvenance.Mode != model.UserAuthWebAcceptance ||
+			atom.UserAuthorizationProvenance.AuthorizedScopeCeiling != atom.Scope {
+			return nil, failFor(), nil
+		}
+		for _, obs := range atom.SourceObservationRefs {
+			sourceSet[obs.String()] = struct{}{}
+		}
+	}
+	for _, r := range req.Refs {
+		if _, ok := sourceSet[r]; !ok {
+			return nil, failFor(), nil
+		}
+	}
+	out := make([]string, 0, len(sourceSet))
+	for k := range sourceSet {
+		out = append(out, k)
+	}
+	return revNormalizeStrings(out), "", nil
+}
+
+func revParseOrganizeTarget(target string, op model.ProposalOperation, patch any) (model.ProposalTargetKind, *model.ProposalTargetID, bool) {
+	if target == "new" && op == model.ProposalOpCreate {
+		if m, ok := patch.(map[string]any); ok {
+			if _, hasAction := m["action"]; hasAction {
+				return model.ProposalTargetCoreMembership, nil, true
+			}
+		}
+		return model.ProposalTargetAtom, nil, true
+	}
+	if op == model.ProposalOpCreate {
+		return "", nil, false
+	}
+	if id, err := model.ParseAtomID(target); err == nil {
+		return model.ProposalTargetAtom, &model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: id}, true
+	}
+	if id, err := model.ParseProcedureID(target); err == nil {
+		return model.ProposalTargetProcedure, &model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: id}, true
+	}
+	if id, err := model.ParseCoreMembershipID(target); err == nil {
+		return model.ProposalTargetCoreMembership, &model.ProposalTargetID{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: id}, true
+	}
+	return "", nil, false
+}
+
+func revBuildOrganizePayload(kind model.ProposalTargetKind, op model.ProposalOperation, patch any, reason string) (model.ProposalPayload, bool) {
+	if reason == "" || len(reason) > 4096 {
+		return model.ProposalPayload{}, false
+	}
+	for _, r := range reason {
+		if unicode.IsControl(r) {
+			return model.ProposalPayload{}, false
+		}
+	}
+
+	switch kind {
+	case model.ProposalTargetCoreMembership:
+		m, ok := patch.(map[string]any)
+		if !ok {
+			return model.ProposalPayload{}, false
+		}
+		cp := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			cp[k] = v
+		}
+		if op == model.ProposalOpDeprecate || op == model.ProposalOpReplace {
+			if _, exists := cp["reason"]; exists {
+				return model.ProposalPayload{}, false
+			}
+			cp["reason"] = reason
+		}
+		raw, err := codec.MarshalCanonical(cp)
+		if err != nil {
+			return model.ProposalPayload{}, false
+		}
+		var core model.CoreMembershipProposalPayload
+		if err := codec.UnmarshalStrict(raw, &core); err != nil {
+			return model.ProposalPayload{}, false
+		}
+		if core.Operation() != op {
+			return model.ProposalPayload{}, false
+		}
+		if core.Action == model.CoreActionDeclareConflict || core.Action == model.CoreActionResolveConflict {
+			if core.LeftAtomRevisionID == core.RightAtomRevisionID {
+				return model.ProposalPayload{}, false
+			}
+			if core.LeftAtomRevisionID > core.RightAtomRevisionID {
+				core.LeftAtomRevisionID, core.RightAtomRevisionID = core.RightAtomRevisionID, core.LeftAtomRevisionID
+			}
+		}
+		if err := core.Validate(); err != nil {
+			return model.ProposalPayload{}, false
+		}
+		return model.ProposalPayload{Kind: model.ProposalTargetCoreMembership, CoreMembership: &core}, true
+
+	case model.ProposalTargetAtom:
+		if op == model.ProposalOpDeprecate {
+			pl := model.AtomProposalPayload{Operation: model.ProposalOpDeprecate, Reason: reason}
+			if err := pl.Validate(); err != nil {
+				return model.ProposalPayload{}, false
+			}
+			return model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &pl}, true
+		}
+		m, ok := patch.(map[string]any)
+		if !ok {
+			return model.ProposalPayload{}, false
+		}
+		cp := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			cp[k] = v
+		}
+		cp["operation"] = string(op)
+		raw, err := codec.MarshalCanonical(cp)
+		if err != nil {
+			return model.ProposalPayload{}, false
+		}
+		var pl model.AtomProposalPayload
+		if err := codec.UnmarshalStrict(raw, &pl); err != nil {
+			return model.ProposalPayload{}, false
+		}
+		if err := pl.Validate(); err != nil {
+			return model.ProposalPayload{}, false
+		}
+		return model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &pl}, true
+
+	case model.ProposalTargetProcedure:
+		if op == model.ProposalOpDeprecate {
+			pl := model.ProcedureProposalPayload{Operation: model.ProposalOpDeprecate, Reason: reason}
+			if err := pl.Validate(); err != nil {
+				return model.ProposalPayload{}, false
+			}
+			return model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &pl}, true
+		}
+		m, ok := patch.(map[string]any)
+		if !ok {
+			return model.ProposalPayload{}, false
+		}
+		cp := make(map[string]any, len(m)+1)
+		for k, v := range m {
+			cp[k] = v
+		}
+		cp["operation"] = string(op)
+		raw, err := codec.MarshalCanonical(cp)
+		if err != nil {
+			return model.ProposalPayload{}, false
+		}
+		var pl model.ProcedureProposalPayload
+		if err := codec.UnmarshalStrict(raw, &pl); err != nil {
+			return model.ProposalPayload{}, false
+		}
+		if err := pl.Validate(); err != nil {
+			return model.ProposalPayload{}, false
+		}
+		return model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &pl}, true
+
+	default:
+		return model.ProposalPayload{}, false
+	}
+}
+
+func revDefaultMCPScopeLabel(taskID *model.TaskID, repoID *model.RepositoryID, wtID *model.WorktreeID) string {
+	if taskID != nil {
+		return taskID.String()
+	}
+	if wtID != nil {
+		return wtID.String()
+	}
+	if repoID != nil {
+		return repoID.String()
+	}
+	return "unresolved"
+}
