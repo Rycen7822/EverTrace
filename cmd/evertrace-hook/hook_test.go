@@ -1791,7 +1791,7 @@ func TestRecoveryBarrierLocatorTargetPathExtraction(t *testing.T) {
 		"host_kind": "pi", "cwd": parentDir, "hook_event_name": "PreToolUse",
 		"model": "claude", "permission_mode": "default", "session_id": "sess-cwd",
 		"tool_input": map[string]any{"command": "cd repo-a && git reset --hard && cd ../repo-b && git clean -fd"},
-		"tool_name": "bash", "tool_use_id": "call_4", "transcript_path": nil, "turn_id": "turn-1",
+		"tool_name":  "bash", "tool_use_id": "call_4", "transcript_path": nil, "turn_id": "turn-1",
 	})
 	if out := runInParent(piMulti); !strings.Contains(out, `"permissionDecision":"allow"`) {
 		t.Fatalf("pi multi out = %q", out)
@@ -2397,5 +2397,187 @@ func TestPiFileMutationTargetPathAndMalformedPathFailClosed(t *testing.T) {
 		locs[6].TargetPaths[0] != decoyPath || locs[6].TargetPaths[1] != tpSmall {
 		t.Errorf("locs[6] multi = (TargetPath=%q, TargetPaths=%v), want (%q, [%q %q])",
 			locs[6].TargetPath, locs[6].TargetPaths, decoyPath, decoyPath, tpSmall)
+	}
+}
+
+func TestR3Bug022ShellTargetHintAndLiveHookBarrier(t *testing.T) {
+	// Repro 1: nested/env-prefixed chdir wrappers MUST fail closed (ok=false).
+	for _, tc := range []struct{ cmd, cwd string }{
+		{"FOO=1 env -C /admitted-repo git reset --hard", "/tmp"},
+		{"FOO=1 sudo -D /admitted-repo git reset --hard", "/tmp"},
+		{"nice env -C /admitted-repo git reset --hard", "/tmp"},
+		{"timeout 5 env -C /admitted-repo git reset --hard", "/tmp"},
+		{"command env -C /admitted-repo git reset --hard", "/tmp"},
+		{"exec env -C /admitted-repo git reset --hard", "/tmp"},
+		{"sudo env -C /admitted-repo git reset --hard", "/tmp"},
+		{"rm /tmp/x && FOO=1 env -C /admitted-repo git reset --hard", "/tmp"},
+		{"rm /repoA/x && timeout 5 env -C /repoB git reset --hard", "/repoA"},
+		{"rm /repoA/x && FOO=1 sudo --chdir=/repoB git reset --hard", "/repoA"},
+	} {
+		if hint, ok := shellTargetHint(tc.cmd, tc.cwd); ok {
+			t.Errorf("Repro1 shellTargetHint(%q, %s) = (%+v, true), want fail-closed ok=false", tc.cmd, tc.cwd, hint)
+		}
+	}
+
+	// Repro 2 & 3: trailing complex segments MUST include the external target (never narrowing).
+	for _, tc := range []struct {
+		suffix string
+		wantB  string
+	}{
+		{"env git -C /repoB reset --hard", "/repoB"},
+		{"FOO=1 git -C /repoB reset --hard", "/repoB"},
+		{"env rm -rf /repoB/a.txt", "/repoB/a.txt"},
+		{"rm -rf /repoB/*.go", "/repoB"},
+		{"rm /repoB/a.txt | cat", "/repoB/a.txt"},
+		{"(rm /repoB/a.txt)", "/repoB/a.txt"},
+	} {
+		cmdTmp := "rm /tmp/x && " + tc.suffix
+		hTmp, ok := shellTargetHint(cmdTmp, "/tmp")
+		if !ok || len(hTmp.targetPaths) != 2 || hTmp.targetPaths[0] != "/tmp/x" || hTmp.targetPaths[1] != tc.wantB {
+			t.Errorf("Repro2 shellTargetHint(%q, /tmp) = (%+v, %v), want [/tmp/x %s]", cmdTmp, hTmp, ok, tc.wantB)
+		}
+		cmdA := "rm /repoA/x && " + tc.suffix
+		hA, ok := shellTargetHint(cmdA, "/repoA")
+		if !ok || len(hA.targetPaths) != 2 || hA.targetPaths[0] != "/repoA/x" || hA.targetPaths[1] != tc.wantB {
+			t.Errorf("Repro3 shellTargetHint(%q, /repoA) = (%+v, %v), want [/repoA/x %s]", cmdA, hA, ok, tc.wantB)
+		}
+	}
+
+	// Benign controls MUST stay single-worktree /repoA without extra targets.
+	for _, cmd := range []string{
+		"git reset --hard && cargo test | tail -n 20",
+		"git reset --hard && cargo test 2>&1 | tail -n 20",
+	} {
+		hint, ok := shellTargetHint(cmd, "/repoA")
+		if !ok || hint.targetPath != "/repoA" || len(hint.targetPaths) != 0 {
+			t.Errorf("benign shellTargetHint(%q, /repoA) = (%+v, %v), want (/repoA, true)", cmd, hint, ok)
+		}
+	}
+
+	// Live hook binary check: verify TargetPaths sent to daemon and fail-closed deny behavior.
+	root := shortTempDir(t)
+	dataDir := filepath.Join(root, "data")
+	outsideDir := filepath.Join(root, "outside")
+	repoA := filepath.Join(root, "repo-a")
+	repoB := filepath.Join(root, "repo-b")
+	for _, d := range []string{dataDir, outsideDir, repoA, repoB} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		mu   sync.Mutex
+		locs []ipc.RecoveryBarrierLocator
+	)
+	startMockHookDaemon(t, dataDir, ipc.Handlers{
+		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+			if cmd.Kind != ipc.CommandRecoveryBarrier || cmd.RecoveryBarrier == nil {
+				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
+			}
+			mu.Lock()
+			locs = append(locs, *cmd.RecoveryBarrier)
+			mu.Unlock()
+			var hitsA, hitsB bool
+			paths := cmd.RecoveryBarrier.TargetPaths
+			if len(paths) == 0 && cmd.RecoveryBarrier.TargetPath != "" {
+				paths = []string{cmd.RecoveryBarrier.TargetPath}
+			}
+			for _, p := range paths {
+				if codex.PathHasPrefix(p, repoA) {
+					hitsA = true
+				}
+				if codex.PathHasPrefix(p, repoB) {
+					hitsB = true
+				}
+			}
+			if hitsA && hitsB {
+				return ipc.Response{}, model.NewError(model.ErrorScopeUnresolved, "spans multiple worktrees")
+			}
+			bid := model.NewRecoveryBundleID()
+			return ipc.Response{
+				Kind: ipc.ResponseRecoveryTerminal,
+				RecoveryTerminal: &ipc.RecoveryTerminalResponse{
+					RecoveryCaptureRequestID: cmd.RecoveryBarrier.RecoveryCaptureRequestID,
+					PendingRevisionID:        cmd.RecoveryBarrier.PendingRevisionID,
+					TerminalRevisionID:       model.NewRevisionID(),
+					Status:                   ipc.RecoveryRequestComplete,
+					RecoveryBundleID:         &bid,
+					DurableTerminalProven:    true,
+				},
+			}, nil
+		},
+	})
+
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, hostwire.RecoveryGateActive, hostwire.RecallCueGateDisabled, 1_000)
+	snapPath := hostwire.SnapshotPath(dataDir)
+	if err := snap.Publish(snapPath); err != nil {
+		t.Fatal(err)
+	}
+
+	piBash := func(cwd, command string) string {
+		t.Helper()
+		payload := mustJSON(t, map[string]any{
+			"host_kind": "pi", "cwd": cwd, "hook_event_name": "PreToolUse",
+			"model": "claude", "permission_mode": "default", "session_id": "sess-r3-022",
+			"tool_input": map[string]any{"command": command}, "tool_name": "bash",
+			"tool_use_id": "call_r3_022", "transcript_path": nil, "turn_id": "turn-1",
+		})
+		o, e := invokeHookBinary(t, snapPath, payload)
+		if e != "" {
+			t.Fatalf("unexpected stderr: %q", e)
+		}
+		return o
+	}
+
+	// Repro 1 live: nested chdir wrapper after matched rm denies before RPC.
+	for _, tc := range []struct{ cwd, cmd string }{
+		{outsideDir, "rm /tmp/x && FOO=1 env -C " + repoA + " git reset --hard"},
+		{repoA, "rm " + repoA + "/x && timeout 5 env -C " + repoB + " git reset --hard"},
+	} {
+		out := piBash(tc.cwd, tc.cmd)
+		if !strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("Repro1 live (%q) = %q, want deny", tc.cmd, out)
+		}
+	}
+
+	// Repro 2 live: trailing complex targeting repoA from outsideDir routes repoA to daemon.
+	out := piBash(outsideDir, "rm /tmp/x && env git -C "+repoA+" reset --hard")
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("Repro2 live expected allow after repoA capture, got %q", out)
+	}
+
+	// Repro 3 live: trailing complex targeting repoB from repoA sends both -> daemon rejects -> deny!
+	for _, suffix := range []string{
+		"env git -C " + repoB + " reset --hard",
+		"FOO=1 git -C " + repoB + " reset --hard",
+		"env rm -rf " + repoB + "/a.txt",
+		"rm -rf " + repoB + "/*.go",
+		"rm " + repoB + "/a.txt | cat",
+		"(rm " + repoB + "/a.txt)",
+	} {
+		cmd := "rm " + repoA + "/x && " + suffix
+		out := piBash(repoA, cmd)
+		if !strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("Repro3 live (%q) = %q, want fail-closed deny", cmd, out)
+		}
+	}
+
+	// Benign live control from repoA: single targetPath=repoA -> allow!
+	benignOut := piBash(repoA, "git reset --hard && cargo test 2>&1 | tail -n 20")
+	if !strings.Contains(benignOut, `"permissionDecision":"allow"`) {
+		t.Fatalf("benign live expected allow, got %q", benignOut)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(locs) != 8 {
+		t.Fatalf("expected 8 barrier RPCs (1 Repro2 + 6 Repro3 + 1 benign; 0 for Repro1), got %d: %+v", len(locs), locs)
+	}
+	if len(locs[0].TargetPaths) != 2 || locs[0].TargetPaths[0] != "/tmp/x" || locs[0].TargetPaths[1] != repoA {
+		t.Errorf("locs[0] Repro2 = %+v, want [/tmp/x %s]", locs[0].TargetPaths, repoA)
+	}
+	if locs[7].TargetPath != repoA || len(locs[7].TargetPaths) != 0 {
+		t.Errorf("locs[7] benign = (%q, %v), want (%q, nil)", locs[7].TargetPath, locs[7].TargetPaths, repoA)
 	}
 }

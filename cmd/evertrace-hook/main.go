@@ -876,7 +876,7 @@ func shellTargetHint(command, effectiveCwd string) (recoveryTargetHint, bool) {
 	unique := make([]string, 0, len(rawTargets))
 	for _, raw := range rawTargets {
 		norm, ok := codex.NormalizeLexicalAbsolute(raw)
-		if !ok {
+		if !ok || norm == "/" {
 			return recoveryTargetHint{}, false
 		}
 		if _, dup := seen[norm]; dup {

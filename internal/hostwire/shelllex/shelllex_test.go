@@ -591,3 +591,218 @@ func TestComplexShellAndUnknownRMTargetExtractionAndWorktreeResolution(t *testin
 		}
 	}
 }
+
+func TestR3Bug022NestedChdirWrappersAndEnvPrefixes(t *testing.T) {
+	admittedOnly := []string{"/admitted-repo"}
+	twoRepos := []string{"/repoA", "/repoB"}
+
+	// Explicit -C / -D / --chdir forms: must set HasUnknownCwd=true, fail closed to
+	// OutcomeProbe from both /tmp and /repoA, AND emit the visible directory target.
+	chdirTemplates := []string{
+		"FOO=1 env -C %s git reset --hard",
+		"FOO=1 BAR=2 env --chdir=%s git reset --hard",
+		"FOO=1 env --chdir %s git reset --hard",
+		"FOO=1 env -i -u HOME -C %s git reset --hard",
+		"FOO=1 env -iC%s git reset --hard",
+		"FOO=1 env -S '-C %s git reset --hard'",
+		"FOO=1 sudo -D %s git reset --hard",
+		"FOO=1 sudo --chdir=%s git reset --hard",
+		"FOO=1 sudo -u root -g wheel -D %s git reset --hard",
+		"nice env -C %s git reset --hard",
+		"nice -n 10 env -C %s git reset --hard",
+		"nice -10 env -C %s git reset --hard",
+		"timeout 5 env -C %s git reset --hard",
+		"timeout -k 2 -s KILL 5 env -C %s git reset --hard",
+		"timeout --signal=TERM 5 sudo -D %s git reset --hard",
+		"nohup env -C %s git reset --hard",
+		"command env -C %s git reset --hard",
+		"command -p env -C %s git reset --hard",
+		"exec env -C %s git reset --hard",
+		"exec -a fake env -C %s git reset --hard",
+		"sudo env -C %s git reset --hard",
+		"sudo -u root env -C %s git reset --hard",
+		"stdbuf -o0 env -C %s git reset --hard",
+		"ionice -c3 env -C %s git reset --hard",
+		"time -p env -C %s git reset --hard",
+		"/usr/bin/nice -n 5 /usr/bin/env -C %s git reset --hard",
+		"/usr/bin/timeout 5 /usr/bin/sudo -D %s git reset --hard",
+		"GIT_WORK_TREE=%s git reset --hard",
+		"(FOO=1 env -C %s git reset --hard)",
+		"FOO=1 env -C %s git reset --hard | cat",
+	}
+
+	for _, tmpl := range chdirTemplates {
+		cmdTmp := strings.ReplaceAll(tmpl, "%s", "/admitted-repo")
+		segs := shelllex.SplitBashChain(cmdTmp, "/tmp")
+		if len(segs) == 0 || segs[0].CwdKnown {
+			t.Errorf("SplitBashChain(%q, /tmp) = %+v, want CwdKnown=false", cmdTmp, segs)
+		}
+		ext := shelllex.ExtractShellChainTargets(cmdTmp, "/tmp", admittedOnly)
+		if !ext.HasUnknownCwd {
+			t.Errorf("ExtractShellChainTargets(%q, /tmp) HasUnknownCwd=false, want true", cmdTmp)
+		}
+		if !slices.Contains(ext.Targets, "/admitted-repo") {
+			t.Errorf("ExtractShellChainTargets(%q, /tmp) Targets=%v, want /admitted-repo", cmdTmp, ext.Targets)
+		}
+		decTmp := shelllex.ResolveShellChainWorktree(cmdTmp, "/tmp", "/tmp", admittedOnly, nil)
+		if decTmp.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("Repro1(/tmp) ResolveShellChainWorktree(%q) = %+v, want Probe", cmdTmp, decTmp)
+		}
+
+		cmdRepoB := strings.ReplaceAll(tmpl, "%s", "/repoB")
+		extB := shelllex.ExtractShellChainTargets(cmdRepoB, "/repoA", twoRepos)
+		if !extB.HasUnknownCwd || !slices.Contains(extB.Targets, "/repoB") {
+			t.Errorf("ExtractShellChainTargets(%q, /repoA) = %+v, want HasUnknownCwd+[/repoB]", cmdRepoB, extB)
+		}
+		decRepoA := shelllex.ResolveShellChainWorktree(cmdRepoB, "/repoA", "/repoA", twoRepos, nil)
+		if decRepoA.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("Repro1(/repoA) ResolveShellChainWorktree(%q) = %+v, want Probe", cmdRepoB, decRepoA)
+		}
+	}
+
+	// Env-prefixed/wrapped cd, pushd, popd, and subshell cd must fail closed to Probe.
+	for _, cmd := range []string{
+		"FOO=1 cd /admitted-repo && git reset --hard",
+		"FOO=1 command cd /admitted-repo && git reset --hard",
+		"FOO=1 builtin cd /admitted-repo && git reset --hard",
+		"FOO=1 pushd /admitted-repo && git reset --hard",
+		"FOO=1 popd && git reset --hard",
+		"time command cd /admitted-repo && git reset --hard",
+		"(cd /admitted-repo && git reset --hard)",
+		"rm /tmp/x && FOO=1 env -C /admitted-repo git reset --hard",
+		"rm /tmp/x && timeout 5 env -C /admitted-repo git reset --hard",
+	} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/tmp", "/tmp", admittedOnly, nil)
+		if dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("wrapped-cd ResolveShellChainWorktree(%q, /tmp) = %+v, want Probe", cmd, dec)
+		}
+	}
+}
+
+func TestR3Bug022TrailingComplexSegmentsAndBenignControls(t *testing.T) {
+	admittedOnly := []string{"/admitted-repo"}
+	twoRepos := []string{"/repoA", "/repoB"}
+
+	complexTargets := []struct {
+		suffix     string
+		wantSuffix string
+	}{
+		{"env git -C %s reset --hard", ""},
+		{"FOO=1 git -C %s reset --hard", ""},
+		{"nice -n 5 git -C %s reset --hard", ""},
+		{"timeout 10 git -C %s clean -fdx", ""},
+		{"env rm -rf %s/a.txt", "/a.txt"},
+		{"FOO=1 rm -rf %s/a.txt", "/a.txt"},
+		{"rm -rf %s/*.go", ""},
+		{"rm -rf %s/sub/*.go", "/sub"},
+		{"rm %s/a.txt | cat", "/a.txt"},
+		{"(rm %s/a.txt)", "/a.txt"},
+		{"false || rm %s/a.txt", "/a.txt"},
+		{"(git -C %s reset --hard)", ""},
+		{"echo bad > %s/a.txt", "/a.txt"},
+	}
+
+	for _, tc := range complexTargets {
+		// Repro 2: `rm /tmp/x && <complex targeting /admitted-repo>` from /tmp.
+		subAdm := strings.ReplaceAll(tc.suffix, "%s", "/admitted-repo")
+		wantAdm := "/admitted-repo" + tc.wantSuffix
+
+		// Standalone from /tmp matches /admitted-repo (never NotAdmitted).
+		standaloneAdm := shelllex.ResolveShellChainWorktree(subAdm, "/tmp", "/tmp", admittedOnly, nil)
+		if standaloneAdm.Outcome != shelllex.OutcomeMatched || standaloneAdm.WorktreeRoot != "/admitted-repo" {
+			t.Errorf("standalone /tmp (%q) = %+v, want Matched(/admitted-repo)", subAdm, standaloneAdm)
+		}
+
+		// Trailing after `rm /tmp/x &&` emits both /tmp/x and /admitted-repo target -> Probe.
+		chainAdm := "rm /tmp/x && " + subAdm
+		extAdm := shelllex.ExtractShellChainTargets(chainAdm, "/tmp", admittedOnly)
+		if !slices.Contains(extAdm.Targets, wantAdm) {
+			t.Errorf("Repro2 ExtractShellChainTargets(%q) = %+v, missing %q", chainAdm, extAdm, wantAdm)
+		}
+		decAdm := shelllex.ResolveShellChainWorktree(chainAdm, "/tmp", "/tmp", admittedOnly, nil)
+		if decAdm.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("Repro2 ResolveShellChainWorktree(%q) = %+v, want Probe", chainAdm, decAdm)
+		}
+
+		// Repro 3: `rm /repoA/x && <complex targeting /repoB>` from /repoA.
+		subB := strings.ReplaceAll(tc.suffix, "%s", "/repoB")
+		wantB := "/repoB" + tc.wantSuffix
+
+		// Standalone from /repoA resolves /repoB (never /repoA).
+		standaloneB := shelllex.ResolveShellChainWorktree(subB, "/repoA", "/repoA", twoRepos, nil)
+		if standaloneB.Outcome != shelllex.OutcomeMatched || standaloneB.WorktreeRoot != "/repoB" {
+			t.Errorf("standalone /repoA (%q) = %+v, want Matched(/repoB)", subB, standaloneB)
+		}
+
+		// Trailing after `rm /repoA/x &&` detects BOTH /repoA and /repoB -> Probe.
+		chainB := "rm /repoA/x && " + subB
+		extB := shelllex.ExtractShellChainTargets(chainB, "/repoA", twoRepos)
+		if !slices.Contains(extB.Targets, "/repoA/x") || !slices.Contains(extB.Targets, wantB) {
+			t.Errorf("Repro3 ExtractShellChainTargets(%q) = %+v, want /repoA/x and %q", chainB, extB, wantB)
+		}
+		decB := shelllex.ResolveShellChainWorktree(chainB, "/repoA", "/repoA", twoRepos, nil)
+		if decB.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("Repro3 ResolveShellChainWorktree(%q) = %+v, want Probe", chainB, decB)
+		}
+	}
+
+	// Pre-`..` symlink parent with glob, root-level globs, unsafe braces, xargs rm, and bash -c.
+	symGlob := shelllex.ResolveShellChainWorktree(
+		"rm /tmp/x && rm -rf /tmp/link_to_sub/../*.go",
+		"/tmp",
+		"/tmp",
+		admittedOnly,
+		func(p string) (string, bool) {
+			if p == "/tmp/link_to_sub" {
+				return "/admitted-repo/sub", true
+			}
+			return p, true
+		},
+	)
+	if symGlob.Outcome != shelllex.OutcomeProbe {
+		t.Fatalf("symlink parent + glob = %+v, want Probe", symGlob)
+	}
+	for _, cmd := range []string{
+		"{ rm /admitted-repo/a.txt; }",
+		"rm /tmp/x && { rm /admitted-repo/a.txt; }",
+		"rm /tmp/x && rm -rf /admitted*",
+		"rm /tmp/x && rm -rf {/tmp,/admitted-repo}/a.txt",
+		"rm /tmp/x && echo /admitted-repo/a.txt | xargs rm -rf",
+		"rm /tmp/x && bash -c 'rm /admitted-repo/a.txt'",
+		"rm /tmp/x && rm -rf $TARGET",
+		"rm /tmp/x && rm -rf ~/admitted-repo/a.txt",
+	} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/tmp", "/tmp", admittedOnly, nil)
+		if dec.Outcome != shelllex.OutcomeProbe {
+			t.Errorf("unbounded complex (%q) = %+v, want Probe", cmd, dec)
+		}
+	}
+	if braceExt := shelllex.ExtractShellChainTargets("rm /repoA/x && { rm /repoB/a.txt; }", "/repoA", twoRepos); !slices.Contains(
+		braceExt.Targets,
+		"/repoB/a.txt",
+	) || !braceExt.HasUnknownCwd {
+		t.Errorf("brace group targets = %+v, want /repoB/a.txt + HasUnknownCwd", braceExt)
+	}
+
+	// Strict benign controls MUST NOT false-positive.
+	for _, cmd := range []string{
+		"ls -la | grep foo",
+		"rm -rf /tmp/scratch/*.tmp",
+		"rm /tmp/x && env git -C /admitted-repo status",
+	} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/tmp", "/tmp", admittedOnly, nil)
+		if dec.Outcome != shelllex.OutcomeNotAdmitted {
+			t.Errorf("benign /tmp (%q) = %+v, want NotAdmitted", cmd, dec)
+		}
+	}
+	for _, cmd := range []string{
+		"git reset --hard && cargo test | tail -n 20",
+		"git reset --hard && cargo test 2>&1 | tail -n 20",
+		"git reset --hard && cargo test > /dev/null 2>&1",
+	} {
+		dec := shelllex.ResolveShellChainWorktree(cmd, "/repoA", "/repoA", twoRepos, nil)
+		if dec.Outcome != shelllex.OutcomeMatched || dec.WorktreeRoot != "/repoA" {
+			t.Errorf("benign /repoA (%q) = %+v, want Matched(/repoA)", cmd, dec)
+		}
+	}
+}
