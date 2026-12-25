@@ -93,19 +93,27 @@ func (tx *Tx) Seq() int64 { return tx.seq }
 func (tx *Tx) MarkVectorsDirty() { tx.invalidateVectors = true }
 
 // PinnedReadLease holds fence.RLock() and a dedicated read-only connection
-// WITHOUT consuming a readerPool permit, preventing pool starvation during
-// multi-step pinned search snapshots while still blocking QuiesceForBackup.
+// pinned to a single WAL read snapshot WITHOUT consuming a readerPool permit,
+// preventing pool starvation during multi-step pinned search snapshots while
+// still blocking QuiesceForBackup.
 type PinnedReadLease struct {
 	store    *Store
+	mu       sync.Mutex
 	conn     *sqlite3.Conn
 	released atomic.Bool
 }
 
 // Conn returns the dedicated read-only SQLite connection for this lease.
-func (p *PinnedReadLease) Conn() *sqlite3.Conn { return p.conn }
+func (p *PinnedReadLease) Conn() *sqlite3.Conn {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.conn
+}
 
 // ReadTx returns a *ReadTx bound to ctx on this pinned lease's connection.
-// The caller must invoke the returned restore func when the read finishes.
+// The caller must invoke the returned restore func when the read finishes;
+// restore only resets the interrupt context and preserves the lease's pinned
+// WAL read transaction until Release is called.
 func (p *PinnedReadLease) ReadTx(ctx context.Context) (*ReadTx, func(), error) {
 	if p.released.Load() {
 		return nil, nil, ErrStoreClosed
@@ -116,21 +124,40 @@ func (p *PinnedReadLease) ReadTx(ctx context.Context) (*ReadTx, func(), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
-	old := p.conn.SetInterrupt(ctx)
-	rx := &ReadTx{ctx: ctx, conn: p.conn, store: p.store}
-	return rx, func() { p.conn.SetInterrupt(old) }, nil
+	p.mu.Lock()
+	if p.released.Load() || p.conn == nil {
+		p.mu.Unlock()
+		return nil, nil, ErrStoreClosed
+	}
+	conn := p.conn
+	old := conn.SetInterrupt(ctx)
+	p.mu.Unlock()
+
+	rx := &ReadTx{ctx: ctx, conn: conn, store: p.store}
+	var restored atomic.Bool
+	restore := func() {
+		if !restored.CompareAndSwap(false, true) {
+			return
+		}
+		p.mu.Lock()
+		if p.conn != nil {
+			p.conn.SetInterrupt(old)
+		}
+		p.mu.Unlock()
+	}
+	return rx, restore, nil
 }
 
-// Release closes the dedicated RO connection and releases fence.RLock().
+// Release rolls back the pinned WAL read transaction, closes the dedicated
+// RO connection, and releases fence.RLock().
 func (p *PinnedReadLease) Release() error {
 	if !p.released.CompareAndSwap(false, true) {
 		return nil
 	}
-	var err error
-	if p.conn != nil {
-		err = p.conn.Close()
-		p.conn = nil
-	}
+	p.mu.Lock()
+	err := rollbackAndCloseReader(p.conn)
+	p.conn = nil
+	p.mu.Unlock()
 	p.store.fence.RUnlock()
 	return err
 }
@@ -686,7 +713,8 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) (retE
 	return fnErr
 }
 
-// AcquirePinnedReadLease acquires a dedicated read-only connection holding
+// AcquirePinnedReadLease acquires a dedicated read-only connection pinned to
+// a WAL read snapshot (BEGIN DEFERRED + PRAGMA data_version) and holding
 // fence.RLock() WITHOUT consuming a readerSem pool token.
 func (s *Store) AcquirePinnedReadLease(ctx context.Context) (*PinnedReadLease, error) {
 	if ctx == nil {
@@ -700,6 +728,10 @@ func (s *Store) AcquirePinnedReadLease(ctx context.Context) (*PinnedReadLease, e
 	}
 
 	s.fence.RLock()
+	if err := ctx.Err(); err != nil {
+		s.fence.RUnlock()
+		return nil, err
+	}
 	if s.closed.Load() {
 		s.fence.RUnlock()
 		return nil, ErrStoreClosed
@@ -709,6 +741,14 @@ func (s *Store) AcquirePinnedReadLease(ctx context.Context) (*PinnedReadLease, e
 	if err != nil {
 		s.fence.RUnlock()
 		return nil, err
+	}
+	if _, err := beginPinnedReadTx(ctx, conn); err != nil {
+		_ = rollbackAndCloseReader(conn)
+		s.fence.RUnlock()
+		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
+			return nil, fmt.Errorf("store: begin pinned read tx: %w (%w)", ctx.Err(), err)
+		}
+		return nil, fmt.Errorf("store: begin pinned read tx: %w", err)
 	}
 	return &PinnedReadLease{store: s, conn: conn}, nil
 }
@@ -725,7 +765,7 @@ func (s *Store) checkoutPinnedReader(ctx context.Context) (pooledReader, error) 
 		}
 		curDV, err := beginPinnedReadTx(ctx, pc.conn)
 		if err != nil {
-			rollbackAndCloseReader(pc.conn)
+			_ = rollbackAndCloseReader(pc.conn)
 			if ctx.Err() != nil {
 				if errors.Is(err, sqlite3.INTERRUPT) {
 					return pooledReader{}, fmt.Errorf("store: begin read tx: %w (%w)", ctx.Err(), err)
@@ -739,7 +779,7 @@ func (s *Store) checkoutPinnedReader(ctx context.Context) (pooledReader, error) 
 		}
 		// Database changed since pc was opened (e.g. concurrent commit raced with
 		// writeEpoch or an external connection wrote): roll back and recycle.
-		rollbackAndCloseReader(pc.conn)
+		_ = rollbackAndCloseReader(pc.conn)
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -752,7 +792,7 @@ func (s *Store) checkoutPinnedReader(ctx context.Context) (pooledReader, error) 
 	}
 	dv, err := beginPinnedReadTx(ctx, conn)
 	if err != nil {
-		rollbackAndCloseReader(conn)
+		_ = rollbackAndCloseReader(conn)
 		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
 			return pooledReader{}, fmt.Errorf("store: begin read tx: %w (%w)", ctx.Err(), err)
 		}
@@ -785,15 +825,23 @@ func beginPinnedReadTx(ctx context.Context, conn *sqlite3.Conn) (int64, error) {
 	return dv, nil
 }
 
-func rollbackAndCloseReader(conn *sqlite3.Conn) {
+func rollbackAndCloseReader(conn *sqlite3.Conn) error {
 	if conn == nil {
-		return
+		return nil
 	}
 	conn.SetInterrupt(context.Background())
+	var rbErr error
 	if !conn.GetAutocommit() {
-		_ = conn.Exec(`ROLLBACK`)
+		rbErr = conn.Exec(`ROLLBACK`)
 	}
-	_ = conn.Close()
+	closeErr := conn.Close()
+	if rbErr != nil {
+		if closeErr != nil {
+			return errors.Join(fmt.Errorf("store: rollback read tx: %w", rbErr), closeErr)
+		}
+		return fmt.Errorf("store: rollback read tx: %w", rbErr)
+	}
+	return closeErr
 }
 
 func (s *Store) popMatchingIdleReader() (pooledReader, bool) {
