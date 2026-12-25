@@ -542,7 +542,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			out.PlainAcceptEligible = open
 			if pl.Draft != nil && pl.Draft.Scope.Kind == model.ScopeGlobal {
 				// Global creation or support replacement requires valid current support refs.
-				supOK, err := revGlobalAtomSupportsCurrent(r, pl.Draft.SupportsRevisionRefs, s.revNowUS())
+				supOK, err := s.revGlobalAtomSupportsCurrent(ctx, r, pl.Draft.SupportsRevisionRefs, s.revNowUS())
 				if err != nil {
 					return nil, err
 				}
@@ -578,7 +578,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 				}
 			}
 			if mergeOK && pl.Draft != nil && pl.Draft.Scope.Kind == model.ScopeGlobal {
-				supOK, err := revGlobalAtomSupportsCurrent(r, pl.Draft.SupportsRevisionRefs, s.revNowUS())
+				supOK, err := s.revGlobalAtomSupportsCurrent(ctx, r, pl.Draft.SupportsRevisionRefs, s.revNowUS())
 				if err != nil {
 					return nil, err
 				}
@@ -594,7 +594,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 		case model.ProposalOpCreate, model.ProposalOpReplace:
 			out.PlainAcceptEligible = open
 			if pl.Draft != nil && pl.Draft.Scope.Kind == model.ScopeGlobal {
-				supOK, err := revGlobalAtomSupportsCurrent(r, pl.Draft.SupportRevisionRefs, s.revNowUS())
+				supOK, err := s.revGlobalAtomSupportsCurrent(ctx, r, pl.Draft.SupportRevisionRefs, s.revNowUS())
 				if err != nil {
 					return nil, err
 				}
@@ -635,7 +635,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 				}
 			}
 			if mergeOK && pl.Draft != nil && pl.Draft.Scope.Kind == model.ScopeGlobal {
-				supOK, err := revGlobalAtomSupportsCurrent(r, pl.Draft.SupportRevisionRefs, s.revNowUS())
+				supOK, err := s.revGlobalAtomSupportsCurrent(ctx, r, pl.Draft.SupportRevisionRefs, s.revNowUS())
 				if err != nil {
 					return nil, err
 				}
@@ -747,7 +747,7 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 
 	out.ConfirmationDigest = digest
 	out.WebAcceptAvailable = canAccept
-	out.WebEditAvailable = open && baseCurrent && out.Reauthorization == nil && revCanEditProposal(*prop) && !out.WebSupportRepair
+	out.WebEditAvailable = canAccept && out.Reauthorization == nil && revCanEditProposal(*prop) && !out.WebSupportRepair
 	out.WebDispositionAvailable = open && baseCurrent
 	return out, nil
 }
@@ -782,13 +782,21 @@ func (s *ReviewService) revResolveCoreCandidate(
 	return cand, nil
 }
 
-func revGlobalAtomSupportsCurrent(r store.Reader, supportRefs []model.RevisionID, nowUS int64) (bool, error) {
+func (s *ReviewService) revGlobalAtomSupportsCurrent(
+	ctx context.Context, r store.Reader, supportRefs []model.RevisionID, nowUS int64,
+) (bool, error) {
 	if len(supportRefs) == 0 {
 		return false, nil
 	}
 	for _, ref := range supportRefs {
 		a, isCur, err := revGetAtomByRevision(r, ref)
-		if err != nil || !isCur || a.LifecycleStatus != model.AtomLifecycleActive {
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return false, nil
+			}
+			return false, err
+		}
+		if !isCur || a.LifecycleStatus != model.AtomLifecycleActive {
 			return false, nil
 		}
 		del, err := revIsObjectDeleted(r, "atom", a.AtomID.String())
@@ -797,6 +805,19 @@ func revGlobalAtomSupportsCurrent(r store.Reader, supportRefs []model.RevisionID
 		}
 		if del || !a.ValidityInterval.Contains(nowUS) {
 			return false, nil
+		}
+		if a.Scope.Kind == model.ScopeGlobal {
+			supState, err := revGetAtomSupportState(r, a.RevisionID)
+			if err != nil {
+				return false, err
+			}
+			if supState != nil && *supState != string(SupportStateValid) {
+				return false, nil
+			}
+		}
+		ok, err := s.revCanAccessScope(ctx, r, a.Scope)
+		if err != nil || !ok {
+			return ok, err
 		}
 	}
 	return true, nil
@@ -1499,7 +1520,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 
 		var atomSupState *string
 		if atom.Scope.Kind == model.ScopeGlobal && atom.LifecycleStatus == model.AtomLifecycleActive {
-			supOK, err := revGlobalAtomSupportsCurrent(tx, atom.SupportsRevisionRefs, nowUS)
+			supOK, err := s.revGlobalAtomSupportsCurrent(ctx, tx, atom.SupportsRevisionRefs, nowUS)
 			if err != nil {
 				return nil, err
 			}
@@ -1639,7 +1660,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 
 			var supState *string
 			if newRev.Draft.Scope.Kind == model.ScopeGlobal {
-				supOK, err := revGlobalAtomSupportsCurrent(tx, newRev.Draft.SupportRevisionRefs, nowUS)
+				supOK, err := s.revGlobalAtomSupportsCurrent(ctx, tx, newRev.Draft.SupportRevisionRefs, nowUS)
 				if err != nil {
 					return nil, err
 				}

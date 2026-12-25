@@ -1258,7 +1258,14 @@ func (s *ReviewService) ReconcileSupportContract(ctx context.Context, contractRe
 		invalid := make([]model.RevisionID, 0)
 		for _, ref := range sc.SupportRevisionRefs {
 			atom, isCur, err := revGetAtomByRevision(tx, ref)
-			if err != nil || !isCur || atom.LifecycleStatus != model.AtomLifecycleActive {
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					invalid = append(invalid, ref)
+					continue
+				}
+				return err
+			}
+			if !isCur || atom.LifecycleStatus != model.AtomLifecycleActive {
 				invalid = append(invalid, ref)
 				continue
 			}
@@ -1267,6 +1274,24 @@ func (s *ReviewService) ReconcileSupportContract(ctx context.Context, contractRe
 				return err
 			}
 			if del || !atom.ValidityInterval.Contains(nowUS) {
+				invalid = append(invalid, ref)
+				continue
+			}
+			if atom.Scope.Kind == model.ScopeGlobal {
+				supState, err := revGetAtomSupportState(tx, atom.RevisionID)
+				if err != nil {
+					return err
+				}
+				if supState != nil && *supState != string(SupportStateValid) {
+					invalid = append(invalid, ref)
+					continue
+				}
+			}
+			ok, err := s.revCanAccessScope(ctx, tx, atom.Scope)
+			if err != nil {
+				return err
+			}
+			if !ok {
 				invalid = append(invalid, ref)
 				continue
 			}
@@ -1308,7 +1333,21 @@ func (s *ReviewService) ReconcileSupportContract(ctx context.Context, contractRe
 			if proc, pubState, isCur, pErr := revGetProcedureByRevision(tx, succRev); pErr == nil && isCur && proc.Draft.Scope.Kind == model.ScopeGlobal {
 				if state == SupportStateValid && pubState == model.ProcedureReviewHold {
 					fromS := model.ProcedureReviewHold
-					if _, err := revTransitionProcedureTx(tx, *proc, &fromS, model.ProcedureActiveProbationary, model.ProcReasonSupportRestored, nil, &stStr, []string{val.ValidationRevisionID.String()}, nowUS); err != nil {
+					if _, err := revTransitionProcedureTx(
+						tx, *proc, &fromS, model.ProcedureActiveProbationary,
+						model.ProcReasonSupportRestored, nil, &stStr,
+						[]string{val.ValidationRevisionID.String()}, nowUS,
+					); err != nil {
+						return err
+					}
+				} else if state == SupportStateInsufficient &&
+					(pubState == model.ProcedureActiveProbationary || pubState == model.ProcedureActiveStable) {
+					fromS, resumeS := pubState, pubState
+					if _, err := revTransitionProcedureTx(
+						tx, *proc, &fromS, model.ProcedureReviewHold,
+						model.ProcReasonSupportPending, &resumeS, &stStr,
+						[]string{val.ValidationRevisionID.String()}, nowUS,
+					); err != nil {
 						return err
 					}
 				} else if err := revUpsertProcedureModel(tx, *proc, pubState, &stStr); err != nil {

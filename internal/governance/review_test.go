@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -2820,5 +2821,287 @@ func TestTxReviewAccessCheckerReusesActiveTxNoNestedReadTx(t *testing.T) {
 	}
 	if got := checker.nonTxCalls.Load(); got != 0 {
 		t.Fatalf("expected 0 non-tx calls after concurrent burst, got %d", got)
+	}
+}
+
+func TestGlobalPromotionProposalsAndReconcileEnforceSupportScopeAndHold(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0xd4)
+	nowUS := env.clock.Add(500)
+
+	const (
+		repoDis   = model.RepositoryID("repo:01982000-0000-7000-8000-000000000001")
+		repoRev   = model.RepositoryID("repo:01982000-0000-7000-8000-000000000002")
+		repoPurge = model.RepositoryID("repo:01982000-0000-7000-8000-000000000003")
+		repoFlip  = model.RepositoryID("repo:01982000-0000-7000-8000-000000000004")
+		taskDis   = model.TaskID("task:01982000-0000-7000-8000-000000000011")
+	)
+
+	var supDis, supRev, supPurge, supTaskDis, supFlip, supExp model.Atom
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		repos := []struct {
+			id       model.RepositoryID
+			disabled bool
+			revoked  bool
+			ino      int64
+		}{
+			{repoDis, true, false, 41},
+			{repoRev, false, true, 42},
+			{repoPurge, false, false, 43},
+			{repoFlip, false, false, 44},
+		}
+		for i, r := range repos {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID: r.id.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
+				CommonDirDev: 1, CommonDirIno: r.ino, CurrentPath: fmt.Sprintf("/sup/r-%d", i+1),
+				UserDisabled: r.disabled, TrustRevoked: r.revoked, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		if err := opsExecSQL(tx.Conn(), `
+			INSERT INTO scope_purges (
+				repository_id, repository_revision, stage, confirmation_frontier,
+				deletion_generation, next_ordinal, purge_job_id, recorded_at_us, updated_seq, payload_json
+			) VALUES (?, 1, 'purged', 1, 1, 0, 'job:sup-purge-1', ?, 10, '{}')
+		`, repoPurge.String(), nowUS); err != nil {
+			return err
+		}
+		if err := tx.UpsertTask(store.Task{
+			RevisionID: model.NewRevisionID().String(), TaskID: taskDis.String(), IsCurrent: true,
+			Lifecycle: "active", CanonicalGoal: "blocked-support-task", CreatedAtUS: nowUS,
+			OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		rDisStr, tDisStr := repoDis.String(), taskDis.String()
+		if err := tx.UpsertWorkBinding(store.WorkBinding{
+			RecordID: "wb:sup-dis", RecordKind: "work_binding", ObjectID: "wbobj:sup-dis",
+			RevisionID: model.NewRevisionID().String(), Generation: 1, IsCurrent: true,
+			PrimaryTaskID: &tDisStr, RepositoryID: &rDisStr, ResolutionState: "resolved",
+			RecordedAtUS: nowUS, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+
+		supDis = revTestUserWebAtom(t, model.AtomKindFact, model.EpistemicSupported,
+			model.RepositoryScope(repoDis), "sup", "is", "disabled", nil, nil)
+		supRev = revTestUserWebAtom(t, model.AtomKindFact, model.EpistemicSupported,
+			model.RepositoryScope(repoRev), "sup", "is", "revoked", nil, nil)
+		supPurge = revTestUserWebAtom(t, model.AtomKindFact, model.EpistemicSupported,
+			model.RepositoryScope(repoPurge), "sup", "is", "purged", nil, nil)
+		supTaskDis = revTestUserWebAtom(t, model.AtomKindFact, model.EpistemicSupported,
+			model.TaskScope(taskDis), "sup", "is", "task-disabled", nil, nil)
+		supFlip = revTestUserWebAtom(t, model.AtomKindFact, model.EpistemicSupported,
+			model.RepositoryScope(repoFlip), "sup", "is", "flippable", nil, nil)
+		supExp = revTestUserWebAtom(t, model.AtomKindFact, model.EpistemicSupported,
+			env.repoScope(), "sup", "is", "expiring", nil, nil)
+		until := nowUS + 100_000
+		supExp.ValidityInterval.ValidUntilUS = &until
+
+		for _, a := range []model.Atom{supDis, supRev, supPurge, supTaskDis, supFlip, supExp} {
+			if err := revUpsertAtomModel(tx, a, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed support scope fixtures: %v", err)
+	}
+
+	// 1. Global Atom & Procedure proposals backed by blocked support atoms must NOT be acceptable.
+	blockedSupports := []struct {
+		name string
+		ref  model.RevisionID
+	}{
+		{"disabled_repo", supDis.RevisionID},
+		{"revoked_repo", supRev.RevisionID},
+		{"purged_repo", supPurge.RevisionID},
+		{"disabled_task_binding", supTaskDis.RevisionID},
+	}
+	for _, tc := range blockedSupports {
+		gAtomDraft := env.atomDraft(model.AtomKindFact, model.GlobalScope(), "glob-"+tc.name, "states", "global atom "+tc.name, obs)
+		gAtomDraft.SupportsRevisionRefs = codec.NonNilSlice[model.RevisionID]{tc.ref}
+		subA, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind: model.ProposalTargetAtom,
+			Operation:  model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &gAtomDraft},
+			},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatalf("%s submit global atom: %v", tc.name, err)
+		}
+		vA, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID: subA.Proposal.ProposalID, ExpectedRevisionID: subA.Proposal.ProposalRevisionID,
+		})
+		if err != nil || vA.WebAcceptAvailable {
+			t.Fatalf("%s global atom ReadProposalReview must report WebAcceptAvailable=false: %+v err=%v", tc.name, vA, err)
+		}
+		accA, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   vA.Frontier,
+			ProposalID:         subA.Proposal.ProposalID,
+			ExpectedRevisionID: subA.Proposal.ProposalRevisionID,
+			ExpectedDigest:     vA.ConfirmationDigest,
+		})
+		if err != nil || accA.Status == ReviewStatusApplied {
+			t.Fatalf("%s global atom AcceptProposal must refuse blocked support, got %+v err=%v", tc.name, accA, err)
+		}
+
+		gProcDraft := env.procDraft(model.GlobalScope(), "Global Proc "+tc.name, "summary", []model.RevisionID{tc.ref}, obs.String())
+		subP, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
+			TargetKind: model.ProposalTargetProcedure,
+			Operation:  model.ProposalOpCreate,
+			Payload: model.ProposalPayload{
+				Kind:      model.ProposalTargetProcedure,
+				Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &gProcDraft},
+			},
+			EvidenceRefs:     []string{obs.String()},
+			SourceCohortRefs: []string{obs.String()},
+			Eligibility:      model.EligibilityManualRequired,
+			CreatedBy:        model.ProposalCreatedByAgent,
+		})
+		if err != nil {
+			t.Fatalf("%s submit global proc: %v", tc.name, err)
+		}
+		vP, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
+			ProposalID: subP.Proposal.ProposalID, ExpectedRevisionID: subP.Proposal.ProposalRevisionID,
+		})
+		if err != nil || vP.WebAcceptAvailable || vP.WebEditAvailable {
+			t.Fatalf("%s global proc must have WebAcceptAvailable=false & WebEditAvailable=false: %+v err=%v", tc.name, vP, err)
+		}
+		accP, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
+			RequestID:          model.NewRequestID(),
+			ReviewedFrontier:   vP.Frontier,
+			ProposalID:         subP.Proposal.ProposalID,
+			ExpectedRevisionID: subP.Proposal.ProposalRevisionID,
+			ExpectedDigest:     vP.ConfirmationDigest,
+		})
+		if err != nil || accP.Status == ReviewStatusApplied {
+			t.Fatalf("%s global proc AcceptProposal must refuse blocked support, got %+v err=%v", tc.name, accP, err)
+		}
+	}
+
+	// 2. ReconcileSupportContract: expired support moves active_stable Global proc -> ProcedureReviewHold.
+	expProc, _ := env.submitAndAcceptProcedure(
+		env.procDraft(model.GlobalScope(), "Expiring Support Global Proc", "summary", []model.RevisionID{supExp.RevisionID}, obs.String()),
+	)
+	flipProc, _ := env.submitAndAcceptProcedure(
+		env.procDraft(model.GlobalScope(), "Flippable Support Global Proc", "summary", []model.RevisionID{supFlip.RevisionID}, obs.String()),
+	)
+	var expContractID, flipContractID model.RevisionID
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		// Promote expProc to active_stable to verify active_stable -> review_hold transition.
+		fromProb := model.ProcedureActiveProbationary
+		if _, err := revTransitionProcedureTx(
+			tx, expProc.Revision, &fromProb, model.ProcedureActiveStable,
+			model.ProcReasonObjectiveSuccesses, nil, expProc.SupportState,
+			[]string{obs.String()}, env.clock.Add(10),
+		); err != nil {
+			return err
+		}
+		contracts, err := revListSupportContracts(tx)
+		if err != nil {
+			return err
+		}
+		for _, c := range contracts {
+			switch c.Contract.SuccessorRevisionOrMembershipRef {
+			case expProc.Revision.RevisionID.String():
+				expContractID = c.Contract.SupportContractRevisionID
+			case flipProc.Revision.RevisionID.String():
+				flipContractID = c.Contract.SupportContractRevisionID
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("prepare global procedures: %v", err)
+	}
+
+	// Advance clock past supExp.ValidityInterval.ValidUntilUS and reconcile!
+	env.clock.Add(200_000)
+	valExp, err := env.svc.ReconcileSupportContract(ctx, expContractID)
+	if err != nil || valExp.State != SupportStateInsufficient {
+		t.Fatalf("expected SupportStateInsufficient on expired support, got %+v err=%v", valExp, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		cur, err := revGetCurrentProcedure(rx, expProc.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if cur.PublicationState != model.ProcedureReviewHold {
+			t.Fatalf("expected active_stable proc moved to review_hold, got %s", cur.PublicationState)
+		}
+		if cur.SupportState == nil || *cur.SupportState != string(SupportStateInsufficient) {
+			t.Fatalf("expected support_state=insufficient, got %v", cur.SupportState)
+		}
+		ev, err := revGetCurrentProcedureStateEvent(rx, expProc.Revision.RevisionID)
+		if err != nil {
+			return err
+		}
+		if ev.ToState != model.ProcedureReviewHold || ev.Reason != model.ProcReasonSupportPending ||
+			ev.ResumeState == nil || *ev.ResumeState != model.ProcedureActiveStable {
+			t.Fatalf("unexpected review_hold state event: %+v", ev)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify expired support hold: %v", err)
+	}
+
+	// 3. Disable repoFlip -> ReconcileSupportContract marks insufficient, moves active_probationary -> review_hold,
+	//    and repeated reconcile while disabled MUST NOT restore to active_probationary!
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return opsExecSQL(tx.Conn(), `UPDATE repositories SET user_disabled = 1 WHERE repository_id = ?`, repoFlip.String())
+	}); err != nil {
+		t.Fatalf("disable repoFlip: %v", err)
+	}
+	valDis1, err := env.svc.ReconcileSupportContract(ctx, flipContractID)
+	if err != nil || valDis1.State != SupportStateInsufficient {
+		t.Fatalf("expected SupportStateInsufficient after disabling repoFlip, got %+v err=%v", valDis1, err)
+	}
+	valDis2, err := env.svc.ReconcileSupportContract(ctx, flipContractID)
+	if err != nil || valDis2.State != SupportStateInsufficient {
+		t.Fatalf("second reconcile while disabled must stay insufficient, got %+v err=%v", valDis2, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		cur, err := revGetCurrentProcedure(rx, flipProc.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if cur.PublicationState != model.ProcedureReviewHold {
+			t.Fatalf("expected flipProc held in review_hold while repo disabled, got %s", cur.PublicationState)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify disabled support hold: %v", err)
+	}
+
+	// 4. Re-enable repoFlip -> ReconcileSupportContract restores flipProc -> active_probationary!
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return opsExecSQL(tx.Conn(), `UPDATE repositories SET user_disabled = 0 WHERE repository_id = ?`, repoFlip.String())
+	}); err != nil {
+		t.Fatalf("re-enable repoFlip: %v", err)
+	}
+	valRestored, err := env.svc.ReconcileSupportContract(ctx, flipContractID)
+	if err != nil || valRestored.State != SupportStateValid {
+		t.Fatalf("expected SupportStateValid after re-enabling repoFlip, got %+v err=%v", valRestored, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		cur, err := revGetCurrentProcedure(rx, flipProc.Revision.ProcedureID)
+		if err != nil {
+			return err
+		}
+		if cur.PublicationState != model.ProcedureActiveProbationary {
+			t.Fatalf("expected flipProc restored to active_probationary, got %s", cur.PublicationState)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify restored proc: %v", err)
 	}
 }
