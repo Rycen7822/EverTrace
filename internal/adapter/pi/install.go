@@ -223,10 +223,17 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 	}
 
 	agentDir := filepath.Dir(hostConfig)
+	var candidates []string
+	if hostExe != "" {
+		candidates = []string{hostExe}
+	}
 	targets := adapter.WiringTargets{
-		HostKind:     adapter.HostPi,
-		ConfigDir:    agentDir,
-		SessionRoots: []string{filepath.Join(agentDir, "sessions")},
+		HostKind:       adapter.HostPi,
+		ConfigDir:      agentDir,
+		SessionRoots:   []string{filepath.Join(agentDir, "sessions")},
+		HostExecutable: hostExe,
+		WiringHash:     wiringHash,
+		HostCandidates: candidates,
 		Files: []adapter.WiringTarget{
 			{Path: hostConfig, Mode: mcpID.Mode & 0o777, Exists: true, FileID: mcpID},
 			{Path: extPath, Mode: extID.Mode & 0o777, Exists: true, FileID: extID},

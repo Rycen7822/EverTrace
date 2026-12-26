@@ -146,11 +146,14 @@ func (a *Adapter) VerifyWiring(dataRoot, configPath, hostConfig string) (adapter
 	}
 	sessionRoots := discoverSessionRootsForConfigDir(detail.ConfigDir)
 	return adapter.WiringTargets{
-		HostKind:     adapter.HostAgy,
-		ConfigDir:    detail.ConfigDir,
-		SessionRoots: sessionRoots,
-		Files:        detail.Files,
-		Verified:     true,
+		HostKind:       adapter.HostAgy,
+		ConfigDir:      detail.ConfigDir,
+		SessionRoots:   sessionRoots,
+		HostExecutable: detail.HostExecutable,
+		WiringHash:     detail.WiringHash,
+		HostCandidates: detail.HostCandidates,
+		Files:          detail.Files,
+		Verified:       true,
 	}, nil
 }
 

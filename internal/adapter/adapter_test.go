@@ -8,8 +8,8 @@ import (
 	"evertrace/internal/security"
 )
 
-// stubAdapter verifies at compile time that all 6 Wave-0 frozen interfaces are
-// coherent, non-conflicting, and decoupled from internal/repo and SQLite.
+// stubAdapter verifies at compile time that the adapter contracts are coherent
+// and decoupled from internal/repo and SQLite.
 type stubAdapter struct{ kind HostKind }
 
 func (s stubAdapter) Kind() HostKind             { return s.kind }
@@ -18,8 +18,6 @@ func (s stubAdapter) LayoutRevision() string     { return "stub_layout_v1" }
 func (s stubAdapter) AllowCorruptLineGaps() bool { return false }
 func (s stubAdapter) OversizedRecordCap() int64  { return 0 }
 func (s stubAdapter) TailScanCap() int64         { return 0 }
-func (s stubAdapter) DefaultStopOutput() []byte  { return nil }
-func (s stubAdapter) IsReadOnlyTool(string) bool { return false }
 func (s stubAdapter) ExtractEntryID([]byte) (string, bool) {
 	return "", false
 }
@@ -39,12 +37,6 @@ func (s stubAdapter) ClassifyRecord([]byte) (ClassifiedRecord, error) {
 func (s stubAdapter) SanitizeForSurface(protected []byte, _ int) ([]byte, bool) {
 	return protected, false
 }
-func (s stubAdapter) ParseHookPayload(raw []byte, oversized bool) (HookEnvelope, bool, error) {
-	return HookEnvelope{HostKind: s.kind, Oversized: oversized, RawPayload: raw}, true, nil
-}
-func (s stubAdapter) ClassifyToolMutation(string, []byte, string, string, []string, []string) (RecoveryAssessment, error) {
-	return RecoveryAssessment{DetectionStatus: "unsupported"}, nil
-}
 func (s stubAdapter) ProbeHost(context.Context, string, string) (HostProbe, error) {
 	return HostProbe{HostKind: s.kind}, nil
 }
@@ -61,14 +53,15 @@ func (s stubAdapter) ReadTrust(context.Context, TrustRoots) (model.TrustEvidence
 func (s stubAdapter) PlanInventory(context.Context, InventoryPlanReq, *PlanBudget) (FiniteAssetPlan, error) {
 	return FiniteAssetPlan{HostKind: s.kind, SelectionsObserved: true}, nil
 }
+func (s stubAdapter) ParseSkillFrontmatter(protected []byte, fallbackName string) (string, string, error) {
+	return ParseScalarSkillFrontmatter(protected, fallbackName)
+}
 
 func TestHostKindAndAdapterContracts(t *testing.T) {
 	var (
 		s                       = stubAdapter{kind: HostCodex}
 		_ HostAdapter           = s
 		_ SessionAdapter        = s
-		_ HookAdapter           = s
-		_ RecoveryAdapter       = s
 		_ InstallAdapter        = s
 		_ TrustInventoryAdapter = s
 	)
@@ -98,5 +91,39 @@ func TestHostKindAndAdapterContracts(t *testing.T) {
 	ev, err := s.ReadTrust(context.Background(), TrustRoots{WorkspacePath: "/tmp/repo"})
 	if err != nil || ev.Validate() != nil || ev.State != model.TrustTrusted {
 		t.Fatalf("unexpected trust evidence: %+v err=%v", ev, err)
+	}
+}
+
+func TestResolveHostHomesAndSharedHelpers(t *testing.T) {
+	env := map[string]string{
+		"HOME":                "/home/tester",
+		"PI_CODING_AGENT_DIR": "~/custom-pi/agent",
+		"EVERTRACE_AGY_HOME":  "../invalid",
+	}
+	homes := ResolveHostHomes(func(k string) (string, bool) {
+		v, ok := env[k]
+		return v, ok
+	})
+	if homes.CodexHome != "/home/tester/.codex" || homes.CodexHomeErr != nil {
+		t.Fatalf("unexpected CodexHome: %+v", homes)
+	}
+	if homes.PiAgentDir != "/home/tester/custom-pi/agent" || homes.PiAgentDirErr != nil {
+		t.Fatalf("PI_CODING_AGENT_DIR tilde expansion failed: %+v", homes)
+	}
+	if homes.GeminiConfigErr == nil || homes.GeminiConfigDir != "" {
+		t.Fatalf("invalid EVERTRACE_AGY_HOME must isolate error in GeminiConfigErr: %+v", homes)
+	}
+
+	cmd, err := FormatHookCommand("/opt/it's/evertrace-hook", "/var/lib/evertrace")
+	if err != nil {
+		t.Fatalf("FormatHookCommand: %v", err)
+	}
+	parsedHook, err := ParseHookCommand(cmd, "/var/lib/evertrace")
+	if err != nil || parsedHook != "/opt/it's/evertrace-hook" {
+		t.Fatalf("ParseHookCommand round-trip got (%q, %v)", parsedHook, err)
+	}
+
+	if !ValidCalendarDateTime(2024, 2, 29, 23, 59, 59) || ValidCalendarDateTime(2025, 2, 29, 0, 0, 0) {
+		t.Fatalf("leap-year calendar check mismatch")
 	}
 }

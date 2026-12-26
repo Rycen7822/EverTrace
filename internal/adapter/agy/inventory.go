@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -44,7 +45,7 @@ var (
 
 var (
 	ErrPlanInvalid = errors.New("agy: invalid inventory plan request")
-	ErrPlanBudget  = errors.New("agy: inventory planning budget exhausted")
+	ErrPlanBudget  = fmt.Errorf("%w: agy inventory planning budget exhausted", adapter.ErrInventoryBudget)
 )
 
 // IsSkippedScanEntryName reports whether an entry name is skipped during AGY

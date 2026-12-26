@@ -62,13 +62,14 @@ func isManagedHookEvent(name string) bool {
 	}
 }
 
-// InstalledWiringInfo reports the verified binaries and canonical wiring hash
-// extracted from a Codex config.toml.
+// InstalledWiringInfo reports the verified binaries, canonical wiring hash,
+// and pinned file identity extracted from a Codex config.toml.
 type InstalledWiringInfo struct {
 	CLI            string
 	Hook           string
 	HostExecutable string
 	WiringHash     string
+	FileID         security.FileIdentity
 }
 
 // FormatHookCommand formats the managed hook command string:
@@ -1296,30 +1297,33 @@ func InstalledWiringTargets(dataRoot, configPath, hostConfig string) (InstalledW
 		Hook:           hookPath,
 		HostExecutable: hostExe,
 		WiringHash:     hex.EncodeToString(sum[:]),
+		FileID:         origID,
 	}, nil
 }
 
 // VerifyWiring implements adapter.InstallAdapter.
 func (*Adapter) VerifyWiring(dataRoot, configPath, hostConfig string) (adapter.WiringTargets, error) {
-	if _, err := InstalledWiringTargets(dataRoot, configPath, hostConfig); err != nil {
-		return adapter.WiringTargets{HostKind: adapter.HostCodex}, err
-	}
-	f, err := adapter.OpenInstallFile(hostConfig)
+	info, err := InstalledWiringTargets(dataRoot, configPath, hostConfig)
 	if err != nil {
 		return adapter.WiringTargets{HostKind: adapter.HostCodex}, err
 	}
-	defer f.Close()
-	id, exists := f.OriginalIdentity()
 	configDir := filepath.Dir(hostConfig)
+	var candidates []string
+	if info.HostExecutable != "" {
+		candidates = []string{info.HostExecutable}
+	}
 	return adapter.WiringTargets{
-		HostKind:     adapter.HostCodex,
-		ConfigDir:    configDir,
-		SessionRoots: []string{filepath.Join(configDir, "sessions")},
+		HostKind:       adapter.HostCodex,
+		ConfigDir:      configDir,
+		SessionRoots:   []string{filepath.Join(configDir, "sessions")},
+		HostExecutable: info.HostExecutable,
+		WiringHash:     info.WiringHash,
+		HostCandidates: candidates,
 		Files: []adapter.WiringTarget{{
 			Path:   hostConfig,
-			Mode:   id.Mode & 0o777,
-			Exists: exists,
-			FileID: id,
+			Mode:   info.FileID.Mode & 0o777,
+			Exists: true,
+			FileID: info.FileID,
 		}},
 		Verified: true,
 	}, nil

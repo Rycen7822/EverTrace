@@ -10,12 +10,12 @@ package agy
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -58,8 +58,7 @@ type Options struct {
 	SummaryPoolCapacity int
 }
 
-// Adapter implements adapter.HostAdapter (as well as HookAdapter and
-// RecoveryAdapter) for Antigravity (AGY).
+// Adapter implements adapter.HostAdapter and adapter.RootSessionVerifier for Antigravity (AGY).
 type Adapter struct {
 	opts      Options
 	summaries *SummaryPool
@@ -67,9 +66,8 @@ type Adapter struct {
 
 // Compile-time interface conformance checks.
 var (
-	_ adapter.HostAdapter     = (*Adapter)(nil)
-	_ adapter.HookAdapter     = (*Adapter)(nil)
-	_ adapter.RecoveryAdapter = (*Adapter)(nil)
+	_ adapter.HostAdapter         = (*Adapter)(nil)
+	_ adapter.RootSessionVerifier = (*Adapter)(nil)
 )
 
 // New constructs a default AGY Adapter with a pooled read-only summary reader.
@@ -120,123 +118,28 @@ func (a *Adapter) TailScanCap() int64 { return 0 }
 // by byte range (immune to step_index rewinds), not per-entry IDs.
 func (a *Adapter) ExtractEntryID(_ []byte) (string, bool) { return "", false }
 
-// IsReadOnlyTool implements adapter.HookAdapter.
-func (a *Adapter) IsReadOnlyTool(toolName string) bool {
-	return hwagy.IsReadOnlyTool(toolName, nil)
+// ParseSkillFrontmatter implements adapter.TrustInventoryAdapter.
+func (a *Adapter) ParseSkillFrontmatter(protected []byte, fallbackName string) (string, string, error) {
+	return ParseSkillFrontmatter(protected, fallbackName)
 }
 
-// DefaultStopOutput implements adapter.HookAdapter. AGY Stop hooks MUST emit
-// `{"decision":""}` (never `{}`).
-func (a *Adapter) DefaultStopOutput() []byte {
-	return hwagy.RenderStopOutput()
-}
-
-// ParseHookPayload implements adapter.HookAdapter by delegating to zero-SQLite
-// internal/hostwire/agy.
-func (a *Adapter) ParseHookPayload(raw []byte, oversized bool) (adapter.HookEnvelope, bool, error) {
-	if oversized {
-		evName, isAgy := hwagy.DetectEventName(raw, true)
-		if !isAgy {
-			return adapter.HookEnvelope{}, false, nil
-		}
-		return adapter.HookEnvelope{
-			HostKind:   adapter.HostAgy,
-			EventKind:  mapAgyHookEventKind(hwagy.HookEventKind(evName)),
-			Oversized:  true,
-			RawPayload: raw,
-		}, true, nil
+// VerifyRootSession implements adapter.RootSessionVerifier by reusing the
+// adapter's pooled read-only conversation_summaries.db reader.
+func (a *Adapter) VerifyRootSession(ctx context.Context, brainRoot, sessionID string) adapter.RootSessionCheckOutcome {
+	if a == nil || a.summaries == nil {
+		return adapter.RootSessionReadError
 	}
-	ev, err := hwagy.ParseHookInput(raw)
+	summaries, err := a.summaries.FetchForBrainRoot(ctx, brainRoot, []string{sessionID})
 	if err != nil {
-		if errors.Is(err, hwagy.ErrNotAgyEvent) {
-			return adapter.HookEnvelope{}, false, nil
-		}
-		return adapter.HookEnvelope{}, true, err
+		return adapter.RootSessionReadError
 	}
-	env := adapter.HookEnvelope{
-		HostKind:         adapter.HostAgy,
-		EventKind:        mapAgyHookEventKind(ev.Kind),
-		SessionID:        ev.Common.ConversationID,
-		Cwd:              ev.Common.Cwd,
-		TranscriptPath:   ev.Common.TranscriptPath,
-		HasParentSession: ev.Common.HasParentSession(),
-		RawPayload:       raw,
+	if summaries == nil {
+		return adapter.RootSessionRoot
 	}
-	if ev.ToolCall != nil {
-		env.ToolUseID = ev.ToolCall.ID
-		env.ToolName = ev.ToolCall.Name
-		env.TurnID = "step-" + strconv.FormatUint(ev.StepIdx, 10)
-		env.IsReadOnlyTool = hwagy.IsReadOnlyTool(ev.ToolCall.Name, ev.ToolCall.Args)
-		env.IsEvertraceMCP = hwagy.IsEvertraceMCPToolCall(ev.ToolCall.Name, ev.ToolCall.Args)
+	if sum, ok := summaries[sessionID]; ok && sum.HasParentSession() {
+		return adapter.RootSessionChild
 	}
-	return env, true, nil
-}
-
-func mapAgyHookEventKind(k hwagy.HookEventKind) adapter.HookEventKind {
-	switch k {
-	case hwagy.EventSessionStart:
-		return adapter.HookEventSessionStart
-	case hwagy.EventPreInvocation:
-		return adapter.HookEventPreInvocation
-	case hwagy.EventPostInvocation:
-		return adapter.HookEventPostInvocation
-	case hwagy.EventPreToolUse:
-		return adapter.HookEventPreToolUse
-	case hwagy.EventPostToolUse:
-		return adapter.HookEventPostToolUse
-	case hwagy.EventStop:
-		return adapter.HookEventStop
-	default:
-		return ""
-	}
-}
-
-// ClassifyToolMutation implements adapter.RecoveryAdapter by delegating to
-// internal/hostwire/agy.
-func (a *Adapter) ClassifyToolMutation(
-	toolName string,
-	toolInput []byte,
-	cwd string,
-	worktreeRoot string,
-	knownWorktrees []string,
-	protectedPaths []string,
-) (adapter.RecoveryAssessment, error) {
-	_ = knownWorktrees
-	_ = protectedPaths
-	envelope := map[string]any{
-		"cwd":        cwd,
-		"tool_name":  toolName,
-		"tool_input": json.RawMessage(toolInput),
-	}
-	if len(bytes.TrimSpace(toolInput)) == 0 {
-		envelope["tool_input"] = json.RawMessage("{}")
-	}
-	raw, err := json.Marshal(envelope)
-	if err != nil {
-		return adapter.RecoveryAssessment{
-			DetectionStatus: "unknown",
-			ReasonCode:      "untyped_or_complex_host_payload",
-			FailClosed:      true,
-		}, nil
-	}
-	cls := hwagy.ClassifyPretoolCandidate(string(raw), cwd)
-	if cls.DetectionStatus == codex.DetectionMatched && worktreeRoot != "" && toolName != "run_command" {
-		targetPath := ""
-		if len(cls.TargetPaths) > 0 {
-			targetPath = cls.TargetPaths[0]
-		}
-		cls = hwagy.ClassifyMutationTool(toolName, cwd, targetPath, worktreeRoot)
-	}
-	return adapter.RecoveryAssessment{
-		DetectionStatus:       string(cls.DetectionStatus),
-		DestructiveClass:      string(cls.DestructiveClass),
-		UntrackedCaptureScope: string(cls.UntrackedCaptureScope),
-		TargetWorktree:        cls.TargetWorktree,
-		TargetPaths:           cls.TargetPaths,
-		CommandFingerprint:    cls.CommandFingerprint,
-		ReasonCode:            cls.ReasonCode,
-		FailClosed:            cls.DetectionStatus == codex.DetectionUnknown,
-	}, nil
+	return adapter.RootSessionRoot
 }
 
 // ---- Shared safe filesystem, URI, and path helpers ----

@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -44,8 +43,8 @@ var (
 	ErrTrustMalformed   = errors.New("codex: trust configuration is malformed")
 	ErrUnsafeRoot       = errors.New("codex: session root identity is unsafe or stale")
 	ErrInventoryParse   = errors.New("codex: finite host source selection is unavailable")
-	ErrAssetInvalid     = errors.New("codex: invalid finite asset")
-	ErrAssetUnsupported = errors.New("codex: unsupported finite asset syntax")
+	ErrAssetInvalid     = fmt.Errorf("%w: codex invalid finite asset", adapter.ErrInventoryInvalid)
+	ErrAssetUnsupported = fmt.Errorf("%w: codex unsupported finite asset syntax", adapter.ErrInventoryUnsupported)
 )
 
 // ---- Trust Policy & Root Qualification ----
@@ -679,97 +678,21 @@ func IsAgentPluginManifest(data []byte) bool {
 
 // AuthoredSkillFields parses Codex's closed scalar-only YAML frontmatter subset
 // from SKILL.md bytes (matching evertrace-codex/src/inventory.rs:362-447).
+// AuthoredSkillFields parses Codex's closed scalar-only SKILL.md frontmatter.
 func AuthoredSkillFields(data []byte, fallbackName string) (name, description string, err error) {
-	if !utf8.Valid(data) {
-		return "", "", ErrAssetInvalid
-	}
-	text := string(data)
-	lines := splitLines(text)
-	if len(lines) == 0 || strings.TrimSpace(lines[0]) != "---" {
-		return "", "", ErrAssetInvalid
-	}
-	fields := make(map[string]*string)
-	closed := false
-	for _, line := range lines[1:] {
-		if strings.TrimSpace(line) == "---" {
-			closed = true
-			break
-		}
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if r, _ := utf8.DecodeRuneInString(line); unicode.IsSpace(r) {
+	name, description, err = adapter.ParseScalarSkillFrontmatter(data, fallbackName)
+	if err != nil {
+		if errors.Is(err, adapter.ErrInventoryUnsupported) {
 			return "", "", ErrAssetUnsupported
 		}
-		key, val, ok := strings.Cut(line, ":")
-		if !ok || !validFrontmatterKey(key) {
-			return "", "", ErrAssetUnsupported
-		}
-		if val != "" {
-			if r, _ := utf8.DecodeRuneInString(val); !unicode.IsSpace(r) {
-				return "", "", ErrAssetUnsupported
-			}
-		}
-		v := strings.TrimSpace(val)
-		var scalar *string
-		switch {
-		case strings.HasPrefix(v, `"`):
-			var decoded string
-			if err := json.Unmarshal([]byte(v), &decoded); err != nil {
-				return "", "", ErrAssetUnsupported
-			}
-			scalar = &decoded
-		case v == "" || v == "null" || v == "Null" || v == "NULL" || v == "~":
-			if key != "name" && key != "description" {
-				return "", "", ErrAssetUnsupported
-			}
-			scalar = nil
-		default:
-			if strings.ContainsAny(v, "#[]{}&*!|>'\"%@`") ||
-				strings.Contains(v, ": ") ||
-				strings.HasPrefix(v, "-") || strings.HasPrefix(v, "?") || strings.HasPrefix(v, ":") ||
-				v == "true" || v == "false" || v == "yes" || v == "no" {
-				return "", "", ErrAssetUnsupported
-			}
-			if _, err := strconv.ParseFloat(v, 64); err == nil {
-				return "", "", ErrAssetUnsupported
-			}
-			cp := v
-			scalar = &cp
-		}
-		if _, dup := fields[key]; dup {
-			if key == "name" || key == "description" {
-				return "", "", ErrAssetInvalid
-			}
-			return "", "", ErrAssetUnsupported
-		}
-		fields[key] = scalar
-	}
-	if !closed || len(fields) == 0 {
 		return "", "", ErrAssetInvalid
 	}
-	if _, hasMeta := fields["metadata"]; hasMeta {
-		return "", "", ErrAssetUnsupported
-	}
-	cleanWS := func(s string) string {
-		return strings.Join(strings.Fields(s), " ")
-	}
-	resolvedName := fallbackName
-	if np := fields["name"]; np != nil {
-		if c := cleanWS(*np); c != "" {
-			resolvedName = c
-		}
-	}
-	dp := fields["description"]
-	if dp == nil {
-		return "", "", ErrAssetInvalid
-	}
-	resolvedDesc := cleanWS(*dp)
-	if resolvedName == "" || utf8.RuneCountInString(resolvedName) > 64 || resolvedDesc == "" {
-		return "", "", ErrAssetInvalid
-	}
-	return resolvedName, resolvedDesc, nil
+	return name, description, nil
+}
+
+// ParseSkillFrontmatter implements adapter.TrustInventoryAdapter.
+func (*Adapter) ParseSkillFrontmatter(protected []byte, fallbackName string) (string, string, error) {
+	return AuthoredSkillFields(protected, fallbackName)
 }
 
 // PlanInventory implements adapter.TrustInventoryAdapter for Codex finite assets.
@@ -1229,24 +1152,6 @@ func safeVersionDir(s string) bool {
 	return true
 }
 
-func validFrontmatterKey(k string) bool {
-	if k == "" {
-		return false
-	}
-	first := k[0]
-	if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_') {
-		return false
-	}
-	for i := 1; i < len(k); i++ {
-		c := k[i]
-		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
-		if !ok {
-			return false
-		}
-	}
-	return true
-}
-
 func hasControlRune(s string) bool {
 	for _, r := range s {
 		if unicode.IsControl(r) {
@@ -1254,12 +1159,4 @@ func hasControlRune(s string) bool {
 		}
 	}
 	return false
-}
-
-func splitLines(s string) []string {
-	raw := strings.Split(s, "\n")
-	for i := range raw {
-		raw[i] = strings.TrimSuffix(raw[i], "\r")
-	}
-	return raw
 }

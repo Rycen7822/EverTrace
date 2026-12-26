@@ -2,10 +2,23 @@ package adapter
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"evertrace/internal/model"
 	"evertrace/internal/security"
+)
+
+var (
+	// ErrInventoryInvalid indicates an inventory asset is missing required
+	// frontmatter structure or required fields.
+	ErrInventoryInvalid = errors.New("adapter: invalid inventory asset")
+	// ErrInventoryUnsupported indicates an inventory asset uses unsupported or
+	// malformed syntax.
+	ErrInventoryUnsupported = errors.New("adapter: unsupported inventory syntax")
+	// ErrInventoryBudget indicates finite capability inventory planning exceeded
+	// its item, byte, or deadline budget.
+	ErrInventoryBudget = errors.New("adapter: inventory planning budget exceeded")
 )
 
 // HostKind identifies a supported EverTrace host integration.
@@ -158,71 +171,20 @@ type SessionAdapter interface {
 	TailScanCap() int64         // 16 MiB+1: Codex/Pi, 0: AGY
 }
 
-// HookEventKind identifies the normalized lifecycle hook event emitted by a host.
-type HookEventKind string
+// RootSessionCheckOutcome classifies an asynchronous root-vs-child session check
+// on hosts whose parent-session linkage lives in an auxiliary index (e.g. AGY).
+type RootSessionCheckOutcome uint8
 
 const (
-	HookEventSessionStart   HookEventKind = "session_start"
-	HookEventPreInvocation  HookEventKind = "pre_invocation"
-	HookEventPostInvocation HookEventKind = "post_invocation"
-	HookEventPreToolUse     HookEventKind = "pre_tool_use"
-	HookEventPostToolUse    HookEventKind = "post_tool_use"
-	HookEventStop           HookEventKind = "stop"
-	HookEventInputSubmit    HookEventKind = "input_submit"
+	RootSessionRoot RootSessionCheckOutcome = iota
+	RootSessionChild
+	RootSessionReadError
 )
 
-// HookEnvelope carries normalized host hook metadata without SQLite coupling.
-type HookEnvelope struct {
-	HostKind         HostKind
-	EventKind        HookEventKind
-	SessionID        string
-	TurnID           string
-	ToolUseID        string
-	ToolName         string
-	AgentID          string
-	Cwd              string
-	TranscriptPath   string
-	HasParentSession *bool
-	IsReadOnlyTool   bool
-	IsEvertraceMCP   bool
-	Oversized        bool
-	RawPayload       []byte
-}
-
-// HookAdapter abstracts host-specific hook envelope recognition and read-only
-// tool classification.
-type HookAdapter interface {
-	Kind() HostKind
-	ParseHookPayload(raw []byte, oversized bool) (HookEnvelope, bool, error)
-	IsReadOnlyTool(toolName string) bool
-	DefaultStopOutput() []byte // AGY: {"decision":""}, Codex/Pi: nil
-}
-
-// RecoveryAssessment captures the deterministic destructive-mutation decision
-// for a host tool invocation.
-type RecoveryAssessment struct {
-	DetectionStatus       string // "matched" | "unknown" | "unsupported"
-	DestructiveClass      string
-	UntrackedCaptureScope string // "standard" | "standard_and_ignored" | "ignored_only"
-	TargetWorktree        string
-	TargetPaths           []string
-	CommandFingerprint    string
-	ReasonCode            string
-	FailClosed            bool
-}
-
-// RecoveryAdapter abstracts host-specific pre-tool mutation classification for
-// the recovery barrier.
-type RecoveryAdapter interface {
-	Kind() HostKind
-	ClassifyToolMutation(
-		toolName string,
-		toolInput []byte,
-		cwd string,
-		worktreeRoot string,
-		knownWorktrees []string,
-		protectedPaths []string,
-	) (RecoveryAssessment, error)
+// RootSessionVerifier is an optional capability implemented by adapters that
+// distinguish root sessions from subagent child sessions via an auxiliary index.
+type RootSessionVerifier interface {
+	VerifyRootSession(ctx context.Context, rootDir, sessionID string) RootSessionCheckOutcome
 }
 
 // HostProbe summarizes verified host executable and feature-probe results.
@@ -246,11 +208,14 @@ type WiringTarget struct {
 
 // WiringTargets summarizes the verified installation state of a host.
 type WiringTargets struct {
-	HostKind     HostKind
-	ConfigDir    string
-	SessionRoots []string
-	Files        []WiringTarget
-	Verified     bool
+	HostKind       HostKind
+	ConfigDir      string
+	SessionRoots   []string
+	HostExecutable string
+	WiringHash     string
+	HostCandidates []string
+	Files          []WiringTarget
+	Verified       bool
 }
 
 // ManagedInstallPaths specifies the absolute paths used to plan host wiring.
@@ -354,13 +319,14 @@ type FiniteAssetPlan struct {
 	Warnings           []string
 }
 
-// TrustInventoryAdapter abstracts host trust reading (returning Layer 0
-// model.TrustEvidence with zero dependency on internal/repo) and bounded host
-// capability inventory planning.
+// TrustInventoryAdapter abstracts host trust reading, bounded host capability
+// inventory planning, and skill frontmatter parsing.
 type TrustInventoryAdapter interface {
 	Kind() HostKind
+	// TODO(wave2b/3): remove ReadTrust after testkit_test migrates to internal/repo.
 	ReadTrust(ctx context.Context, roots TrustRoots) (model.TrustEvidence, error)
 	PlanInventory(ctx context.Context, req InventoryPlanReq, budget *PlanBudget) (FiniteAssetPlan, error)
+	ParseSkillFrontmatter(protected []byte, fallbackName string) (name, description string, err error)
 }
 
 // HostAdapter is the unified Wave-1 adapter contract implemented by

@@ -1,11 +1,12 @@
 package agy
 
 import (
-	"errors"
+	"fmt"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"evertrace/internal/adapter"
 	"evertrace/internal/hostwire/jsonscan"
 )
 
@@ -19,10 +20,10 @@ const (
 var (
 	// ErrInventoryInvalid indicates an asset is missing required frontmatter
 	// structure or required fields (`---`, non-empty `description`, `name <= 64` runes).
-	ErrInventoryInvalid = errors.New("agy: invalid skill frontmatter")
+	ErrInventoryInvalid = fmt.Errorf("%w: agy invalid skill frontmatter", adapter.ErrInventoryInvalid)
 	// ErrInventoryUnsupported indicates frontmatter uses unsupported or
 	// malformed YAML syntax (ADR-0001 #4 fail-closed boundary).
-	ErrInventoryUnsupported = errors.New("agy: unsupported or malformed YAML frontmatter")
+	ErrInventoryUnsupported = fmt.Errorf("%w: agy unsupported or malformed YAML frontmatter", adapter.ErrInventoryUnsupported)
 )
 
 // ParseSkillFrontmatter parses AGY `SKILL.md` YAML 1.2 frontmatter using a

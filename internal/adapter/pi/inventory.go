@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -28,7 +29,7 @@ const (
 
 var (
 	ErrInventoryParse  = errors.New("pi: invalid inventory settings or paths")
-	ErrInventoryBudget = errors.New("pi: inventory planning budget exceeded")
+	ErrInventoryBudget = fmt.Errorf("%w: pi inventory planning budget exceeded", adapter.ErrInventoryBudget)
 )
 
 // ContextFilenames lists Pi's context documentation files walked from

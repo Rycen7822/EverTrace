@@ -420,38 +420,3 @@ func TestInstallNormalizesDotSegmentExecutableAndRemovableWithoutBinaries(t *tes
 		t.Fatal("HasRemovableManagedWiring should remain true after binaries are deleted")
 	}
 }
-
-func TestHookAndRecoveryAdapterDelegation(t *testing.T) {
-	a := pi.New()
-	if a.DefaultStopOutput() != nil {
-		t.Fatal("Pi DefaultStopOutput must be nil")
-	}
-	if !a.IsReadOnlyTool("read") || !a.IsReadOnlyTool("mcp__evertrace__evertrace") || a.IsReadOnlyTool("bash") {
-		t.Fatal("unexpected IsReadOnlyTool result")
-	}
-
-	preTool := []byte(`{"host_kind":"pi","cwd":"/repo","hook_event_name":"PreToolUse","model":"claude-sonnet","permission_mode":"default","session_id":"s1","tool_input":{"command":"git reset --hard"},"tool_name":"bash","tool_use_id":"call_1|fc_2+x=/0","transcript_path":"/home/u/.pi/agent/sessions/--repo--/2026-12-10T00-00-00-000Z_s1.jsonl","turn_id":"turn-0"}`)
-	env, matched, err := a.ParseHookPayload(preTool, false)
-	if err != nil || !matched || env.EventKind != adapter.HookEventPreToolUse || env.ToolName != "bash" {
-		t.Fatalf("ParseHookPayload PreToolUse: env=%+v matched=%v err=%v", env, matched, err)
-	}
-
-	// Destructive bash command -> matched.
-	assess, err := a.ClassifyToolMutation("bash", []byte(`{"command":"git reset --hard"}`), "/repo", "/repo", []string{"/repo"}, nil)
-	if err != nil || assess.DetectionStatus != "matched" || assess.DestructiveClass != "git_reset_hard" {
-		t.Fatalf("ClassifyToolMutation git reset --hard: %+v err=%v", assess, err)
-	}
-
-	// > 64 KiB command -> fail-closed command_too_large.
-	bigInput, _ := json.Marshal(map[string]string{"command": "echo " + strings.Repeat("a", 70*1024)})
-	bigAssess, err := a.ClassifyToolMutation("bash", bigInput, "/repo", "/repo", []string{"/repo"}, nil)
-	if err != nil || !bigAssess.FailClosed || bigAssess.ReasonCode != "command_too_large" {
-		t.Fatalf("ClassifyToolMutation >64KiB: %+v err=%v", bigAssess, err)
-	}
-
-	// _truncated tool input -> fail-closed.
-	truncAssess, err := a.ClassifyToolMutation("write", []byte(`{"_truncated":true}`), "/repo", "/repo", []string{"/repo"}, nil)
-	if err != nil || !truncAssess.FailClosed || truncAssess.ReasonCode != "truncated_tool_input" {
-		t.Fatalf("ClassifyToolMutation _truncated: %+v err=%v", truncAssess, err)
-	}
-}

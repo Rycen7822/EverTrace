@@ -225,23 +225,6 @@ func TestDualTranscriptCanonicalizationWitnessAndWalkPage(t *testing.T) {
 	if !symPage.Unavailable || len(symPage.Entries) != 2 {
 		t.Fatalf("expected Unavailable=true and 2 valid entries, got %+v", symPage)
 	}
-
-	// Verify HookAdapter and RecoveryAdapter methods on Adapter.
-	if string(a.DefaultStopOutput()) != `{"decision":""}` {
-		t.Fatalf("DefaultStopOutput = %q, want {\"decision\":\"\"}", a.DefaultStopOutput())
-	}
-	if !a.IsReadOnlyTool("read_file") || a.IsReadOnlyTool("run_command") {
-		t.Fatal("unexpected IsReadOnlyTool results")
-	}
-	hookPayload := []byte(`{"hookEventName":"PreToolUse","conversationId":"` + testConvA + `","cwd":"/work/repo","transcriptPath":"` + full + `","stepIdx":4,"toolCall":{"id":"tc1","name":"write_file","args":{"Path":"/work/repo/a.txt"}}}`)
-	env, isAgy, err := a.ParseHookPayload(hookPayload, false)
-	if err != nil || !isAgy || env.EventKind != adapter.HookEventPreToolUse || env.TurnID != "step-4" || env.TranscriptPath != full {
-		t.Fatalf("unexpected ParseHookPayload: %+v isAgy=%v err=%v", env, isAgy, err)
-	}
-	recAssess, err := a.ClassifyToolMutation("write_file", []byte(`{"Path":"/work/repo/a.txt"}`), "/work/repo", "/work/repo", nil, nil)
-	if err != nil || recAssess.DetectionStatus != "matched" {
-		t.Fatalf("unexpected ClassifyToolMutation: %+v err=%v", recAssess, err)
-	}
 }
 
 func TestClassifyRecordAndNormalizeUserInput(t *testing.T) {
