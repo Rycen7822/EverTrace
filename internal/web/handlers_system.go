@@ -867,264 +867,291 @@ func (s *Server) handleReadPurgePreview(ctx context.Context, payload map[string]
 
 // --- System & Governance Action Endpoints ---
 
-func (s *Server) handleSessionImportAdmin(ctx context.Context, payload map[string]any) (int, any) {
-	if !hasExactKeys(payload, "request_id", "session_id", "action") {
-		return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
-	}
-	reqID, _ := payload["request_id"].(string)
-	sessionID, _ := payload["session_id"].(string)
-	action, _ := payload["action"].(string)
-	if !validUUID7(reqID) || !validWireRef(sessionID) || (action != "queue_import" && action != "revoke_access") {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-
-	var (
-		resp *ipc.SessionImportAdminResponse
-		err  error
-	)
-	if action == "queue_import" {
-		if s.queueSessionImport == nil {
-			err = model.NewError(model.ErrorInternal, "session import handler not wired")
-		} else {
-			resp, err = s.queueSessionImport(ctx, reqID, sessionID)
-		}
-	} else {
-		if s.revokeSessionAccess == nil {
-			err = model.NewError(model.ErrorInternal, "session revoke handler not wired")
-		} else {
-			resp, err = s.revokeSessionAccess(ctx, reqID, sessionID)
-		}
-	}
+func runUncertainWrite(reqID any, fn func() (any, error)) (int, any) {
+	out, err := fn()
 	if err != nil {
 		return mapUncertainWriteError(err, reqID)
 	}
-	if resp == nil {
-		return 200, map[string]any{"status": "unknown", "request_id": reqID}
-	}
-	out := map[string]any{
-		"status":     string(resp.Status),
-		"request_id": reqID,
-		"session_id": sessionID,
-		"action":     action,
-	}
-	if resp.Status == ipc.SessionImportPartial && resp.Partial != nil {
-		out["changed"] = resp.Partial.Changed
-		out["unavailable"] = resp.Partial.Unavailable
-		out["remaining"] = resp.Partial.Remaining
-	}
 	return 200, out
+}
+
+func (s *Server) handleSessionImportAdmin(ctx context.Context, payload map[string]any) (int, any) {
+	return runUncertainWrite(payload["request_id"], func() (any, error) {
+		if !hasExactKeys(payload, "request_id", "session_id", "action") {
+			return nil, errInvalidInput()
+		}
+		reqID, _ := payload["request_id"].(string)
+		sessionID, _ := payload["session_id"].(string)
+		action, _ := payload["action"].(string)
+		if !validUUID7(reqID) || !validWireRef(sessionID) || (action != "queue_import" && action != "revoke_access") {
+			return nil, errInvalidInput()
+		}
+
+		var (
+			resp *ipc.SessionImportAdminResponse
+			err  error
+		)
+		if action == "queue_import" {
+			if s.queueSessionImport == nil {
+				err = model.NewError(model.ErrorInternal, "session import handler not wired")
+			} else {
+				resp, err = s.queueSessionImport(ctx, reqID, sessionID)
+			}
+		} else {
+			if s.revokeSessionAccess == nil {
+				err = model.NewError(model.ErrorInternal, "session revoke handler not wired")
+			} else {
+				resp, err = s.revokeSessionAccess(ctx, reqID, sessionID)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if resp == nil {
+			return map[string]any{"status": "unknown", "request_id": reqID}, nil
+		}
+		out := map[string]any{
+			"status":     string(resp.Status),
+			"request_id": reqID,
+			"session_id": sessionID,
+			"action":     action,
+		}
+		if resp.Status == ipc.SessionImportPartial && resp.Partial != nil {
+			out["changed"] = resp.Partial.Changed
+			out["unavailable"] = resp.Partial.Unavailable
+			out["remaining"] = resp.Partial.Remaining
+		}
+		return out, nil
+	})
 }
 
 func (s *Server) handleRepositoryAccess(ctx context.Context, payload map[string]any) (int, any) {
-	if !hasOnlyKeys(payload, "request_id", "frontier", "repository_id", "repository_revision", "action", "worktree_id", "inventory_ref") {
-		return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
-	}
-	for _, k := range []string{"request_id", "frontier", "repository_id", "repository_revision", "action"} {
-		if _, ok := payload[k]; !ok {
-			return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
+	return runUncertainWrite(payload["request_id"], func() (any, error) {
+		if !hasOnlyKeys(
+			payload,
+			"request_id", "frontier", "repository_id", "repository_revision", "action", "worktree_id", "inventory_ref",
+		) {
+			return nil, errInvalidInput()
 		}
-	}
-	reqID, _ := payload["request_id"].(string)
-	frontier, err := parseFrontier(payload["frontier"], false, true)
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	rev, err := parseExactInt(payload["repository_revision"])
-	if err != nil || rev <= 0 || !validUUID7(reqID) || !validPrefixedID(payload["repository_id"], "repo:") {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-	action, _ := payload["action"].(string)
-	if action != "disable" && action != "enable" && action != "rescan" {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-	var wtPtr *model.WorktreeID
-	if rawWT, ok := payload["worktree_id"]; ok && rawWT != nil {
-		if !validPrefixedID(rawWT, "wt:") {
-			return mapUncertainWriteError(errInvalidInput(), reqID)
+		for _, k := range []string{"request_id", "frontier", "repository_id", "repository_revision", "action"} {
+			if _, ok := payload[k]; !ok {
+				return nil, errInvalidInput()
+			}
 		}
-		w := model.WorktreeID(rawWT.(string))
-		wtPtr = &w
-	}
-	var invPtr *model.JobID
-	if rawInv, ok := payload["inventory_ref"]; ok && rawInv != nil {
-		if !validUUID7(rawInv) {
-			return mapUncertainWriteError(errInvalidInput(), reqID)
+		reqID, _ := payload["request_id"].(string)
+		frontier, err := parseFrontier(payload["frontier"], false, true)
+		if err != nil {
+			return nil, err
 		}
-		j := model.JobID(rawInv.(string))
-		invPtr = &j
-	}
-	if action == "disable" && (wtPtr != nil || invPtr != nil) {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-	if action != "disable" && wtPtr == nil {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
+		rev, err := parseExactInt(payload["repository_revision"])
+		if err != nil || rev <= 0 || !validUUID7(reqID) || !validPrefixedID(payload["repository_id"], "repo:") {
+			return nil, errInvalidInput()
+		}
+		action, _ := payload["action"].(string)
+		if action != "disable" && action != "enable" && action != "rescan" {
+			return nil, errInvalidInput()
+		}
+		var wtPtr *model.WorktreeID
+		if rawWT, ok := payload["worktree_id"]; ok && rawWT != nil {
+			if !validPrefixedID(rawWT, "wt:") {
+				return nil, errInvalidInput()
+			}
+			w := model.WorktreeID(rawWT.(string))
+			wtPtr = &w
+		}
+		var invPtr *model.JobID
+		if rawInv, ok := payload["inventory_ref"]; ok && rawInv != nil {
+			if !validUUID7(rawInv) {
+				return nil, errInvalidInput()
+			}
+			j := model.JobID(rawInv.(string))
+			invPtr = &j
+		}
+		if action == "disable" && (wtPtr != nil || invPtr != nil) {
+			return nil, errInvalidInput()
+		}
+		if action != "disable" && wtPtr == nil {
+			return nil, errInvalidInput()
+		}
 
-	res, err := s.ops.SetRepositoryAccess(ctx, governance.RepoAccessRequest{
-		RequestID:                  model.RequestID(reqID),
-		ExpectedFrontier:           *frontier,
-		RepositoryID:               model.RepositoryID(payload["repository_id"].(string)),
-		ExpectedRepositoryRevision: uint32(rev),
-		Action:                     ipc.RepositoryAccessAction(action),
-		WorktreeID:                 wtPtr,
-		InventoryRef:               invPtr,
-		Actor:                      "web_user",
+		res, err := s.ops.SetRepositoryAccess(ctx, governance.RepoAccessRequest{
+			RequestID:                  model.RequestID(reqID),
+			ExpectedFrontier:           *frontier,
+			RepositoryID:               model.RepositoryID(payload["repository_id"].(string)),
+			ExpectedRepositoryRevision: uint32(rev),
+			Action:                     ipc.RepositoryAccessAction(action),
+			WorktreeID:                 wtPtr,
+			InventoryRef:               invPtr,
+			Actor:                      "web_user",
+		})
+		if err != nil {
+			return nil, err
+		}
+		return mergeActionResult(reqID, res), nil
 	})
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	return 200, mergeActionResult(reqID, res)
 }
 
 func (s *Server) handleForgetObject(ctx context.Context, payload map[string]any) (int, any) {
-	if !hasExactKeys(payload, "request_id", "frontier", "target", "expected_revision_ids", "expected_deletion_generation") {
-		return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
-	}
-	reqID, _ := payload["request_id"].(string)
-	frontier, err := parseFrontier(payload["frontier"], false, true)
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	target, err := parseForgetTarget(payload["target"])
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	gen, err := parseExactInt(payload["expected_deletion_generation"])
-	if err != nil || gen <= 0 || !validUUID7(reqID) {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-	rawRevs, ok := parseStringSlice(payload["expected_revision_ids"])
-	if !ok || len(rawRevs) == 0 || len(rawRevs) > 256 {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-	revs := make([]model.RevisionID, len(rawRevs))
-	for i, rv := range rawRevs {
-		if !validUUID7(rv) {
-			return mapUncertainWriteError(errInvalidInput(), reqID)
+	return runUncertainWrite(payload["request_id"], func() (any, error) {
+		if !hasExactKeys(payload, "request_id", "frontier", "target", "expected_revision_ids", "expected_deletion_generation") {
+			return nil, errInvalidInput()
 		}
-		revs[i] = model.RevisionID(rv)
-	}
-	res, err := s.ops.ForgetObject(ctx, governance.ForgetObjectRequest{
-		RequestID:                  model.RequestID(reqID),
-		ExpectedFrontier:           *frontier,
-		Target:                     target,
-		ExpectedRevisionIDs:        revs,
-		ExpectedDeletionGeneration: uint64(gen),
-		Actor:                      "web_user",
+		reqID, _ := payload["request_id"].(string)
+		frontier, err := parseFrontier(payload["frontier"], false, true)
+		if err != nil {
+			return nil, err
+		}
+		target, err := parseForgetTarget(payload["target"])
+		if err != nil {
+			return nil, err
+		}
+		gen, err := parseExactInt(payload["expected_deletion_generation"])
+		if err != nil || gen <= 0 || !validUUID7(reqID) {
+			return nil, errInvalidInput()
+		}
+		rawRevs, ok := parseStringSlice(payload["expected_revision_ids"])
+		if !ok || len(rawRevs) == 0 || len(rawRevs) > 256 {
+			return nil, errInvalidInput()
+		}
+		revs := make([]model.RevisionID, len(rawRevs))
+		for i, rv := range rawRevs {
+			if !validUUID7(rv) {
+				return nil, errInvalidInput()
+			}
+			revs[i] = model.RevisionID(rv)
+		}
+		res, err := s.ops.ForgetObject(ctx, governance.ForgetObjectRequest{
+			RequestID:                  model.RequestID(reqID),
+			ExpectedFrontier:           *frontier,
+			Target:                     target,
+			ExpectedRevisionIDs:        revs,
+			ExpectedDeletionGeneration: uint64(gen),
+			Actor:                      "web_user",
+		})
+		if err != nil {
+			return nil, err
+		}
+		return mergeActionResult(reqID, res), nil
 	})
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	return 200, mergeActionResult(reqID, res)
 }
 
 func (s *Server) handleWakeMemory(ctx context.Context, payload map[string]any) (int, any) {
-	if !hasExactKeys(payload, "request_id", "frontier", "target") {
-		return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
-	}
-	reqID, _ := payload["request_id"].(string)
-	frontier, err := parseFrontier(payload["frontier"], false, false)
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	target, err := parseForgetTarget(payload["target"])
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	// Core membership is exempt and cannot be woken via /api/wake-memory (400).
-	if !validUUID7(reqID) || (target.Kind != model.ProposalTargetAtom && target.Kind != model.ProposalTargetProcedure) {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-	res, err := s.ops.WakeMemory(ctx, governance.WakeMemoryRequest{
-		RequestID:        model.RequestID(reqID),
-		ExpectedFrontier: *frontier,
-		Target:           target,
-		Actor:            "web_user",
+	return runUncertainWrite(payload["request_id"], func() (any, error) {
+		if !hasExactKeys(payload, "request_id", "frontier", "target") {
+			return nil, errInvalidInput()
+		}
+		reqID, _ := payload["request_id"].(string)
+		frontier, err := parseFrontier(payload["frontier"], false, false)
+		if err != nil {
+			return nil, err
+		}
+		target, err := parseForgetTarget(payload["target"])
+		if err != nil {
+			return nil, err
+		}
+		// Core membership is exempt and cannot be woken via /api/wake-memory (400).
+		if !validUUID7(reqID) || (target.Kind != model.ProposalTargetAtom && target.Kind != model.ProposalTargetProcedure) {
+			return nil, errInvalidInput()
+		}
+		res, err := s.ops.WakeMemory(ctx, governance.WakeMemoryRequest{
+			RequestID:        model.RequestID(reqID),
+			ExpectedFrontier: *frontier,
+			Target:           target,
+			Actor:            "web_user",
+		})
+		if err != nil {
+			return nil, err
+		}
+		// Sync in-memory forgetting overlay if present.
+		if s.forgetting != nil && res != nil && res.Status == ipc.HumanActionApplied {
+			_ = s.forgetting.WakeManual(ctx, string(target.Kind), target.ObjectRef(), s.now().UnixMicro())
+		}
+		return mergeActionResult(reqID, res), nil
 	})
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	// Sync in-memory forgetting overlay if present.
-	if s.forgetting != nil && res != nil && res.Status == ipc.HumanActionApplied {
-		_ = s.forgetting.WakeManual(ctx, string(target.Kind), target.ObjectRef(), s.now().UnixMicro())
-	}
-	return 200, mergeActionResult(reqID, res)
 }
 
 func (s *Server) handlePurgeRepository(ctx context.Context, payload map[string]any) (int, any) {
-	if !hasExactKeys(payload, "request_id", "frontier", "repository_id", "repository_confirmation", "repository_revision", "expected_deletion_generation") {
-		return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
-	}
-	reqID, _ := payload["request_id"].(string)
-	frontier, err := parseFrontier(payload["frontier"], false, true)
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	repoID, _ := payload["repository_id"].(string)
-	confirm, _ := payload["repository_confirmation"].(string)
-	rev, err1 := parseExactInt(payload["repository_revision"])
-	gen, err2 := parseExactInt(payload["expected_deletion_generation"])
-	if err1 != nil || err2 != nil || rev <= 0 || gen <= 0 ||
-		!validUUID7(reqID) || !validPrefixedID(repoID, "repo:") || confirm != repoID {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-	res, err := s.ops.PurgeRepository(ctx, governance.PurgeRepositoryRequest{
-		RequestID:                  model.RequestID(reqID),
-		ExpectedFrontier:           *frontier,
-		RepositoryID:               model.RepositoryID(repoID),
-		RepositoryConfirmation:     confirm,
-		ExpectedRepositoryRevision: uint32(rev),
-		ExpectedDeletionGeneration: uint64(gen),
-		Actor:                      "web_user",
+	return runUncertainWrite(payload["request_id"], func() (any, error) {
+		if !hasExactKeys(
+			payload,
+			"request_id", "frontier", "repository_id", "repository_confirmation",
+			"repository_revision", "expected_deletion_generation",
+		) {
+			return nil, errInvalidInput()
+		}
+		reqID, _ := payload["request_id"].(string)
+		frontier, err := parseFrontier(payload["frontier"], false, true)
+		if err != nil {
+			return nil, err
+		}
+		repoID, _ := payload["repository_id"].(string)
+		confirm, _ := payload["repository_confirmation"].(string)
+		rev, err1 := parseExactInt(payload["repository_revision"])
+		gen, err2 := parseExactInt(payload["expected_deletion_generation"])
+		if err1 != nil || err2 != nil || rev <= 0 || gen <= 0 ||
+			!validUUID7(reqID) || !validPrefixedID(repoID, "repo:") || confirm != repoID {
+			return nil, errInvalidInput()
+		}
+		res, err := s.ops.PurgeRepository(ctx, governance.PurgeRepositoryRequest{
+			RequestID:                  model.RequestID(reqID),
+			ExpectedFrontier:           *frontier,
+			RepositoryID:               model.RepositoryID(repoID),
+			RepositoryConfirmation:     confirm,
+			ExpectedRepositoryRevision: uint32(rev),
+			ExpectedDeletionGeneration: uint64(gen),
+			Actor:                      "web_user",
+		})
+		if err != nil {
+			return nil, err
+		}
+		return mergeActionResult(reqID, res), nil
 	})
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	return 200, mergeActionResult(reqID, res)
 }
 
 func (s *Server) handleMaintenanceJob(ctx context.Context, payload map[string]any) (int, any) {
-	if !hasOnlyKeys(payload, "request_id", "frontier", "job_kind", "backup_job_id") {
-		return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
-	}
-	for _, k := range []string{"request_id", "frontier", "job_kind"} {
-		if _, ok := payload[k]; !ok {
-			return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
+	return runUncertainWrite(payload["request_id"], func() (any, error) {
+		if !hasOnlyKeys(payload, "request_id", "frontier", "job_kind", "backup_job_id") {
+			return nil, errInvalidInput()
 		}
-	}
-	reqID, _ := payload["request_id"].(string)
-	frontier, err := parseFrontier(payload["frontier"], false, true)
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	jobKind, _ := payload["job_kind"].(string)
-	if !validUUID7(reqID) || (jobKind != "create_backup" && jobKind != "verify_backup" && jobKind != "collect_garbage") {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-	var backupJobPtr *model.JobID
-	if rawBJ, ok := payload["backup_job_id"]; ok && rawBJ != nil {
-		if !validUUID7(rawBJ) {
-			return mapUncertainWriteError(errInvalidInput(), reqID)
+		for _, k := range []string{"request_id", "frontier", "job_kind"} {
+			if _, ok := payload[k]; !ok {
+				return nil, errInvalidInput()
+			}
 		}
-		j := model.JobID(rawBJ.(string))
-		backupJobPtr = &j
-	}
-	if (jobKind == "verify_backup") != (backupJobPtr != nil) {
-		return mapUncertainWriteError(errInvalidInput(), reqID)
-	}
-	res, err := s.ops.EnqueueMaintenanceJob(ctx, governance.MaintenanceJobRequest{
-		RequestID:        model.RequestID(reqID),
-		ExpectedFrontier: *frontier,
-		JobKind:          governance.MaintenanceJobKind(jobKind),
-		BackupJobID:      backupJobPtr,
-		Actor:            "web_user",
+		reqID, _ := payload["request_id"].(string)
+		frontier, err := parseFrontier(payload["frontier"], false, true)
+		if err != nil {
+			return nil, err
+		}
+		jobKind, _ := payload["job_kind"].(string)
+		if !validUUID7(reqID) || (jobKind != "create_backup" && jobKind != "verify_backup" && jobKind != "collect_garbage") {
+			return nil, errInvalidInput()
+		}
+		var backupJobPtr *model.JobID
+		if rawBJ, ok := payload["backup_job_id"]; ok && rawBJ != nil {
+			if !validUUID7(rawBJ) {
+				return nil, errInvalidInput()
+			}
+			j := model.JobID(rawBJ.(string))
+			backupJobPtr = &j
+		}
+		if (jobKind == "verify_backup") != (backupJobPtr != nil) {
+			return nil, errInvalidInput()
+		}
+		res, err := s.ops.EnqueueMaintenanceJob(ctx, governance.MaintenanceJobRequest{
+			RequestID:        model.RequestID(reqID),
+			ExpectedFrontier: *frontier,
+			JobKind:          governance.MaintenanceJobKind(jobKind),
+			BackupJobID:      backupJobPtr,
+			Actor:            "web_user",
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := mergeActionResult(reqID, res)
+		out["job_kind"] = jobKind
+		return out, nil
 	})
-	if err != nil {
-		return mapUncertainWriteError(err, reqID)
-	}
-	out := mergeActionResult(reqID, res)
-	out["job_kind"] = jobKind
-	return 200, out
 }
 
 func mergeActionResult(reqID string, res *ipc.HumanActionResult) map[string]any {
@@ -1189,6 +1216,37 @@ func (s *Server) handleConfigPrecheck(payload map[string]any) (any, error) {
 	}, nil
 }
 
+func (s *Server) finishConfigReload(
+	ctx context.Context,
+	reqID string,
+	run func() (outcome string, activeHash [32]byte, pendingHash *[32]byte, err error),
+) (int, any) {
+	return runUncertainWrite(reqID, func() (any, error) {
+		outcome, activeHash, pendingHash, err := run()
+		if err != nil {
+			return nil, err
+		}
+		var pendingOut any
+		if pendingHash != nil {
+			pendingOut = hex.EncodeToString(pendingHash[:])
+		}
+		doc := s.readConfigDocument(ctx)
+		fileHash, docSrc := "", ""
+		if doc != nil {
+			fileHash = doc.FileHash
+			docSrc = doc.Source
+		}
+		return map[string]any{
+			"request_id":   reqID,
+			"outcome":      outcome,
+			"active_hash":  hex.EncodeToString(activeHash[:]),
+			"pending_hash": pendingOut,
+			"file_hash":    fileHash,
+			"source":       docSrc,
+		}, nil
+	})
+}
+
 func (s *Server) handleConfigWrite(ctx context.Context, payload map[string]any) (int, any) {
 	if !hasExactKeys(payload, "request_id", "source", "expected_file_hash") {
 		return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
@@ -1199,50 +1257,23 @@ func (s *Server) handleConfigWrite(ctx context.Context, payload map[string]any) 
 	if !validUUID7(reqID) || !okSrc || len(src) > config.MaxEditableConfigBytes || !validHex64(expHash) {
 		return mapUncertainWriteError(errInvalidInput(), reqID)
 	}
-
-	var (
-		outcome     string
-		activeHash  string
-		pendingHash any
-	)
-	if s.configWriteOptimistic != nil {
-		res, err := s.configWriteOptimistic(ctx, reqID, src, expHash)
-		if err != nil {
-			return mapUncertainWriteError(err, reqID)
+	return s.finishConfigReload(ctx, reqID, func() (string, [32]byte, *[32]byte, error) {
+		if s.configWriteOptimistic != nil {
+			res, err := s.configWriteOptimistic(ctx, reqID, src, expHash)
+			if err != nil {
+				return "", [32]byte{}, nil, err
+			}
+			return string(res.Outcome), res.ActiveHash, res.PendingHash, nil
 		}
-		outcome = string(res.Outcome)
-		activeHash = hex.EncodeToString(res.ActiveHash[:])
-		if res.PendingHash != nil {
-			pendingHash = hex.EncodeToString(res.PendingHash[:])
+		if s.cfgMgr != nil {
+			res, err := s.cfgMgr.WriteOptimisticWithSource(ctx, src, expHash, config.ReloadSourceWeb, reqID)
+			if err != nil {
+				return "", [32]byte{}, nil, err
+			}
+			return string(res.Outcome), res.ActiveHash, res.PendingHash, nil
 		}
-	} else if s.cfgMgr != nil {
-		res, err := s.cfgMgr.WriteOptimisticWithSource(ctx, src, expHash, config.ReloadSourceWeb, reqID)
-		if err != nil {
-			return mapUncertainWriteError(err, reqID)
-		}
-		outcome = string(res.Outcome)
-		activeHash = hex.EncodeToString(res.ActiveHash[:])
-		if res.PendingHash != nil {
-			pendingHash = hex.EncodeToString(res.PendingHash[:])
-		}
-	} else {
-		return mapUncertainWriteError(model.NewError(model.ErrorInternal, "config manager not wired"), reqID)
-	}
-
-	doc := s.readConfigDocument(ctx)
-	fileHash, docSrc := "", ""
-	if doc != nil {
-		fileHash = doc.FileHash
-		docSrc = doc.Source
-	}
-	return 200, map[string]any{
-		"request_id":   reqID,
-		"outcome":      outcome,
-		"active_hash":  activeHash,
-		"pending_hash": pendingHash,
-		"file_hash":    fileHash,
-		"source":       docSrc,
-	}
+		return "", [32]byte{}, nil, model.NewError(model.ErrorInternal, "config manager not wired")
+	})
 }
 
 func (s *Server) handleConfigReload(ctx context.Context, payload map[string]any) (int, any) {
@@ -1250,50 +1281,23 @@ func (s *Server) handleConfigReload(ctx context.Context, payload map[string]any)
 		return mapUncertainWriteError(errInvalidInput(), payload["request_id"])
 	}
 	reqID := payload["request_id"].(string)
-
-	var (
-		outcome     string
-		activeHash  string
-		pendingHash any
-	)
-	if s.configReload != nil {
-		res, err := s.configReload(ctx, reqID)
-		if err != nil {
-			return mapUncertainWriteError(err, reqID)
+	return s.finishConfigReload(ctx, reqID, func() (string, [32]byte, *[32]byte, error) {
+		if s.configReload != nil {
+			res, err := s.configReload(ctx, reqID)
+			if err != nil {
+				return "", [32]byte{}, nil, err
+			}
+			return string(res.Outcome), res.ActiveHash, res.PendingHash, nil
 		}
-		outcome = string(res.Outcome)
-		activeHash = hex.EncodeToString(res.ActiveHash[:])
-		if res.PendingHash != nil {
-			pendingHash = hex.EncodeToString(res.PendingHash[:])
+		if s.cfgMgr != nil {
+			res, err := s.cfgMgr.ReloadWithRequestID(ctx, config.ReloadSourceWeb, reqID)
+			if err != nil {
+				return "", [32]byte{}, nil, err
+			}
+			return string(res.Outcome), res.ActiveHash, res.PendingHash, nil
 		}
-	} else if s.cfgMgr != nil {
-		res, err := s.cfgMgr.ReloadWithRequestID(ctx, config.ReloadSourceWeb, reqID)
-		if err != nil {
-			return mapUncertainWriteError(err, reqID)
-		}
-		outcome = string(res.Outcome)
-		activeHash = hex.EncodeToString(res.ActiveHash[:])
-		if res.PendingHash != nil {
-			pendingHash = hex.EncodeToString(res.PendingHash[:])
-		}
-	} else {
-		return mapUncertainWriteError(model.NewError(model.ErrorInternal, "config manager not wired"), reqID)
-	}
-
-	doc := s.readConfigDocument(ctx)
-	fileHash, docSrc := "", ""
-	if doc != nil {
-		fileHash = doc.FileHash
-		docSrc = doc.Source
-	}
-	return 200, map[string]any{
-		"request_id":   reqID,
-		"outcome":      outcome,
-		"active_hash":  activeHash,
-		"pending_hash": pendingHash,
-		"file_hash":    fileHash,
-		"source":       docSrc,
-	}
+		return "", [32]byte{}, nil, model.NewError(model.ErrorInternal, "config manager not wired")
+	})
 }
 
 // --- Selective Export (Path Strictly Redacted on Web!) ---
@@ -1381,34 +1385,36 @@ func (s *Server) handleHostCheck(ctx context.Context, payload map[string]any) (a
 }
 
 func (s *Server) handleTriggerDeepDream(ctx context.Context, payload map[string]any) (int, any) {
-	if !hasOnlyKeys(payload, "repository_id") {
-		return mapUncertainWriteError(errInvalidInput(), nil)
-	}
-	var repoPtr *model.RepositoryID
-	if rawRepo, exists := payload["repository_id"]; exists && rawRepo != nil {
-		if !validPrefixedID(rawRepo, "repo:") {
-			return mapUncertainWriteError(errInvalidInput(), nil)
+	return runUncertainWrite(nil, func() (any, error) {
+		if !hasOnlyKeys(payload, "repository_id") {
+			return nil, errInvalidInput()
 		}
-		rid := model.RepositoryID(rawRepo.(string))
-		repoPtr = &rid
-	}
-	if s.triggerDeepDream == nil {
-		return mapUncertainWriteError(model.NewError(model.ErrorInternal, "deep dream handler not wired"), nil)
-	}
-	res, err := s.triggerDeepDream(ctx, repoPtr)
-	if err != nil {
-		return mapUncertainWriteError(err, nil)
-	}
-	if res == nil {
-		return 200, map[string]any{"status": "unknown", "request_id": nil}
-	}
-	jobIDs := make([]string, len(res.QueuedJobIDs))
-	for i, j := range res.QueuedJobIDs {
-		jobIDs[i] = j.String()
-	}
-	return 200, map[string]any{
-		"status":               string(res.Status),
-		"queued_job_ids":       jobIDs,
-		"skipped_repositories": res.SkippedRepositories,
-	}
+		var repoPtr *model.RepositoryID
+		if rawRepo, exists := payload["repository_id"]; exists && rawRepo != nil {
+			if !validPrefixedID(rawRepo, "repo:") {
+				return nil, errInvalidInput()
+			}
+			rid := model.RepositoryID(rawRepo.(string))
+			repoPtr = &rid
+		}
+		if s.triggerDeepDream == nil {
+			return nil, model.NewError(model.ErrorInternal, "deep dream handler not wired")
+		}
+		res, err := s.triggerDeepDream(ctx, repoPtr)
+		if err != nil {
+			return nil, err
+		}
+		if res == nil {
+			return map[string]any{"status": "unknown", "request_id": nil}, nil
+		}
+		jobIDs := make([]string, len(res.QueuedJobIDs))
+		for i, j := range res.QueuedJobIDs {
+			jobIDs[i] = j.String()
+		}
+		return map[string]any{
+			"status":               string(res.Status),
+			"queued_job_ids":       jobIDs,
+			"skipped_repositories": res.SkippedRepositories,
+		}, nil
+	})
 }

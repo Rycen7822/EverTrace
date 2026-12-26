@@ -461,18 +461,19 @@ func validPrefixedID(v any, prefix string) bool {
 	return validUUID7(s[len(prefix):])
 }
 
-func validHex64(v any) bool {
-	s, ok := v.(string)
-	if !ok || len(s) != 64 {
-		return false
-	}
-	for i := 0; i < 64; i++ {
+func isLowerHex(s string) bool {
+	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
 	}
 	return true
+}
+
+func validHex64(v any) bool {
+	s, ok := v.(string)
+	return ok && len(s) == 64 && isLowerHex(s)
 }
 
 func validWireRef(v any) bool {
@@ -519,16 +520,7 @@ func validBoundedText(v any, maxBytes int) bool {
 
 func validUsageCursor(v any) bool {
 	s, ok := v.(string)
-	if !ok || len(s) != 128 {
-		return false
-	}
-	for i := 0; i < 128; i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return ok && len(s) == 128 && isLowerHex(s)
 }
 
 func parseFrontier(v any, optional, positive bool) (*uint64, error) {

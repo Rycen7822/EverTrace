@@ -428,47 +428,32 @@ func obsIDsToStrings(ids []model.SourceObservationID) []string {
 	return out
 }
 
+func atomAsDraft(a model.Atom) model.AtomDraft {
+	return model.AtomDraft{
+		Kind:                    a.Kind,
+		EpistemicStatus:         a.EpistemicStatus,
+		Value:                   a.Value,
+		Scope:                   a.Scope,
+		ApplicabilityExpr:       a.ApplicabilityExpr,
+		FutureCueLifecycleExprs: a.FutureCueLifecycleExprs,
+		ValidityInterval:        a.ValidityInterval,
+		Provenance:              a.Provenance,
+		SourceObservationRefs:   a.SourceObservationRefs,
+		EvidenceRefs:            a.EvidenceRefs,
+		SupersedesRevisionRefs:  a.SupersedesRevisionRefs,
+		SupportsRevisionRefs:    a.SupportsRevisionRefs,
+		ContradictsRevisionRefs: a.ContradictsRevisionRefs,
+	}
+}
+
 func buildAtomContentView(a model.Atom, scopeDisplay string) *AtomContentView {
-	if scopeDisplay == "" {
-		scopeDisplay = TranslateEnum(string(a.Scope.Kind))
-	}
-	quals := make([]QualifierView, len(a.Value.Qualifiers))
-	for i, q := range a.Value.Qualifiers {
-		quals[i] = QualifierView{Name: q.Name, Value: q.Value}
-	}
-	hasObj := a.Value.Object != nil && *a.Value.Object != ""
-	objStr := ""
-	if hasObj {
-		objStr = *a.Value.Object
-	}
-	return &AtomContentView{
-		Subject:                        a.Value.Subject,
-		AtomKind:                       string(a.Kind),
-		ScopeDisplay:                   scopeDisplay,
-		ValidityLabel:                  FormatValidityInterval(&a.ValidityInterval),
-		ApplicabilityHint:              FormatHumanApplicability(a.ApplicabilityExpr),
-		Text:                           a.Value.Text,
-		Qualifiers:                     quals,
-		EvidenceRefs:                   append([]string(nil), a.EvidenceRefs...),
-		Predicate:                      a.Value.Predicate,
-		HasObject:                      hasObj,
-		Object:                         objStr,
-		CriticalRevisionRefs:           revIDsToStrings(a.Value.CriticalRevisionRefs),
-		Scope:                          a.Scope,
-		ConditionIRVersion:             int(a.ConditionIRVersion),
-		ApplicabilityExpr:              a.ApplicabilityExpr,
-		HasFutureCueLifecycleExprs:     a.FutureCueLifecycleExprs != nil,
-		FutureCueLifecycleExprs:        a.FutureCueLifecycleExprs,
-		SourceObservationRefs:          obsIDsToStrings(a.SourceObservationRefs),
-		SupersedesRevisionRefs:         revIDsToStrings(a.SupersedesRevisionRefs),
-		SupportsRevisionRefs:           revIDsToStrings(a.SupportsRevisionRefs),
-		ContradictsRevisionRefs:        revIDsToStrings(a.ContradictsRevisionRefs),
-		Provenance:                     a.Provenance,
-		HasUserAuthorizationProvenance: a.UserAuthorizationProvenance != nil,
-		UserAuthorizationProvenance:    a.UserAuthorizationProvenance,
-		HasPolicyAuthorityProvenance:   a.PolicyAuthorityProvenance != nil,
-		PolicyAuthorityProvenance:      a.PolicyAuthorityProvenance,
-	}
+	v := buildAtomDraftContentView(atomAsDraft(a), scopeDisplay)
+	v.ConditionIRVersion = int(a.ConditionIRVersion)
+	v.HasUserAuthorizationProvenance = a.UserAuthorizationProvenance != nil
+	v.UserAuthorizationProvenance = a.UserAuthorizationProvenance
+	v.HasPolicyAuthorityProvenance = a.PolicyAuthorityProvenance != nil
+	v.PolicyAuthorityProvenance = a.PolicyAuthorityProvenance
+	return v
 }
 
 func buildAtomDraftContentView(d model.AtomDraft, scopeDisplay string) *AtomContentView {
@@ -633,6 +618,25 @@ func (s *Server) buildWorkEpisodeContentView(ctx context.Context, rx *store.Read
 	}
 }
 
+type digestDeltaSpec struct {
+	shortTitle string
+	title      string
+	items      []model.SemanticStructuredDelta
+}
+
+// digestDeltaSpecs returns the fixed 6-group display order matching
+// semantic_content.html and episode digest cards.
+func digestDeltaSpecs(app model.SemanticDigestApplication) []digestDeltaSpec {
+	return []digestDeltaSpec{
+		{"决定", "关键决定", app.DecisionDelta},
+		{"未走通", "未走通路径", app.FailedRoutes},
+		{"结果", "产出结果", app.OutcomeDelta},
+		{"未解决", "未解决事项", app.OpenLoops},
+		{"已解决", "已解决事项", app.ResolvedItems},
+		{"进展", "阶段进展", app.ProgressDelta},
+	}
+}
+
 func buildDigestContentView(d model.SemanticDigest, epPhaseLabel, epLocalGoal string) *DigestContentView {
 	app := d.Application
 	heading := epPhaseLabel
@@ -666,23 +670,10 @@ func buildDigestContentView(d model.SemanticDigest, epPhaseLabel, epLocalGoal st
 		epRevID = d.EpisodeRevisionID.String()
 	}
 
-	// Fixed 6-group order matching semantic_content.html & test_session_episodes_ui.py
-	groupSpecs := []struct {
-		shortTitle string
-		title      string
-		items      []model.SemanticStructuredDelta
-	}{
-		{"决定", "关键决定", app.DecisionDelta},
-		{"未走通", "未走通路径", app.FailedRoutes},
-		{"结果", "产出结果", app.OutcomeDelta},
-		{"未解决", "未解决事项", app.OpenLoops},
-		{"已解决", "已解决事项", app.ResolvedItems},
-		{"进展", "阶段进展", app.ProgressDelta},
-	}
 	var deltaGroups []DigestDeltaGroupView
 	var summaryParts []string
 	deltaTotal := 0
-	for _, gs := range groupSpecs {
+	for _, gs := range digestDeltaSpecs(app) {
 		if len(gs.items) == 0 {
 			continue
 		}

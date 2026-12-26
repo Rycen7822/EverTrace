@@ -665,22 +665,13 @@ func buildEpisodeDigestCardView(d store.SemanticDigest, legacy bool) EpisodeDige
 
 	app := dm.Application
 	var counts []string
-	countSpecs := []struct {
-		lbl string
-		n   int
-	}{
-		{"决定", len(app.DecisionDelta)},
-		{"未走通", len(app.FailedRoutes)},
-		{"结果", len(app.OutcomeDelta)},
-		{"未解决", len(app.OpenLoops)},
-		{"已解决", len(app.ResolvedItems)},
-		{"进展", len(app.ProgressDelta)},
-		{"略过", len(app.Omissions)},
-	}
-	for _, cs := range countSpecs {
-		if cs.n > 0 {
-			counts = append(counts, cs.lbl+" "+strconv.Itoa(cs.n))
+	for _, gs := range digestDeltaSpecs(app) {
+		if len(gs.items) > 0 {
+			counts = append(counts, gs.shortTitle+" "+strconv.Itoa(len(gs.items)))
 		}
+	}
+	if len(app.Omissions) > 0 {
+		counts = append(counts, "略过 "+strconv.Itoa(len(app.Omissions)))
 	}
 
 	preview := ""

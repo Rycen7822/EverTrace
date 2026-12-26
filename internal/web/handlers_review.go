@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"slices"
 	"strconv"
@@ -180,26 +181,26 @@ type labeledVal struct {
 	val   any
 }
 
-func atomReviewFields(val model.AtomValue, kind model.AtomKind, ep model.EpistemicStatus, scope model.Scope, appExpr model.ApplicabilityExpr, vi model.ValidityInterval, fcl *model.FutureCueLifecycleExprs, prov []model.AtomProvenance, srcObs []model.SourceObservationID, evRefs []string, supRefs, suppRefs, contraRefs []model.RevisionID) []labeledVal {
+func atomDraftReviewFields(d model.AtomDraft) []labeledVal {
 	return []labeledVal{
-		{"规范正文", val.Text},
-		{"主体", val.Subject},
-		{"关系", val.Predicate},
-		{"对象", val.Object},
-		{"结构化限定", val.Qualifiers},
-		{"关键修订引用", revIDsToStrings(val.CriticalRevisionRefs)},
-		{"类型", string(kind)},
-		{"认识状态", string(ep)},
-		{"范围", scope},
-		{"适用条件", appExpr},
-		{"有效期", vi},
-		{"未来提示生命周期条件", fcl},
-		{"记录的来源属性", prov},
-		{"来源观察", obsIDsToStrings(srcObs)},
-		{"证据引用", evRefs},
-		{"替代的修订", revIDsToStrings(supRefs)},
-		{"支持修订", revIDsToStrings(suppRefs)},
-		{"矛盾修订", revIDsToStrings(contraRefs)},
+		{"规范正文", d.Value.Text},
+		{"主体", d.Value.Subject},
+		{"关系", d.Value.Predicate},
+		{"对象", d.Value.Object},
+		{"结构化限定", d.Value.Qualifiers},
+		{"关键修订引用", revIDsToStrings(d.Value.CriticalRevisionRefs)},
+		{"类型", string(d.Kind)},
+		{"认识状态", string(d.EpistemicStatus)},
+		{"范围", d.Scope},
+		{"适用条件", d.ApplicabilityExpr},
+		{"有效期", d.ValidityInterval},
+		{"未来提示生命周期条件", d.FutureCueLifecycleExprs},
+		{"记录的来源属性", []model.AtomProvenance(d.Provenance)},
+		{"来源观察", obsIDsToStrings(d.SourceObservationRefs)},
+		{"证据引用", []string(d.EvidenceRefs)},
+		{"替代的修订", revIDsToStrings(d.SupersedesRevisionRefs)},
+		{"支持修订", revIDsToStrings(d.SupportsRevisionRefs)},
+		{"矛盾修订", revIDsToStrings(d.ContradictsRevisionRefs)},
 	}
 }
 
@@ -247,15 +248,11 @@ func diffLabeledVals(before, after []labeledVal) []ProposalChangeRow {
 }
 
 func diffAtomBaseToDraft(base model.Atom, draft model.AtomDraft) []ProposalChangeRow {
-	b := atomReviewFields(base.Value, base.Kind, base.EpistemicStatus, base.Scope, base.ApplicabilityExpr, base.ValidityInterval, base.FutureCueLifecycleExprs, base.Provenance, base.SourceObservationRefs, base.EvidenceRefs, base.SupersedesRevisionRefs, base.SupportsRevisionRefs, base.ContradictsRevisionRefs)
-	a := atomReviewFields(draft.Value, draft.Kind, draft.EpistemicStatus, draft.Scope, draft.ApplicabilityExpr, draft.ValidityInterval, draft.FutureCueLifecycleExprs, draft.Provenance, draft.SourceObservationRefs, draft.EvidenceRefs, draft.SupersedesRevisionRefs, draft.SupportsRevisionRefs, draft.ContradictsRevisionRefs)
-	return diffLabeledVals(b, a)
+	return diffLabeledVals(atomDraftReviewFields(atomAsDraft(base)), atomDraftReviewFields(draft))
 }
 
 func diffAtomDrafts(before, after model.AtomDraft) []ProposalChangeRow {
-	b := atomReviewFields(before.Value, before.Kind, before.EpistemicStatus, before.Scope, before.ApplicabilityExpr, before.ValidityInterval, before.FutureCueLifecycleExprs, before.Provenance, before.SourceObservationRefs, before.EvidenceRefs, before.SupersedesRevisionRefs, before.SupportsRevisionRefs, before.ContradictsRevisionRefs)
-	a := atomReviewFields(after.Value, after.Kind, after.EpistemicStatus, after.Scope, after.ApplicabilityExpr, after.ValidityInterval, after.FutureCueLifecycleExprs, after.Provenance, after.SourceObservationRefs, after.EvidenceRefs, after.SupersedesRevisionRefs, after.SupportsRevisionRefs, after.ContradictsRevisionRefs)
-	return diffLabeledVals(b, a)
+	return diffLabeledVals(atomDraftReviewFields(before), atomDraftReviewFields(after))
 }
 
 func diffProcedureDrafts(before, after model.ProcedureDraft) []ProposalChangeRow {
@@ -954,37 +951,28 @@ func (s *Server) handleReadProposalEdit(ctx context.Context, kind string, payloa
 			ExpectedFrontier:   *frontier,
 			Edit:               edit,
 		})
-		if err != nil {
-			var domErr *model.DomainError
-			if asDomainError(err, &domErr) && domErr.Code == model.ErrorConflict {
-				return map[string]any{"conflict": true}, nil
+		avail := preview != nil && preview.EditedAtomDraft != nil &&
+			view.Proposal.Payload.Atom != nil && view.Proposal.Payload.Atom.Draft != nil
+		return s.renderProposalEditPreview(err, avail, func() ProposalEditData {
+			return ProposalEditData{
+				Target:     "atom",
+				KindLabel:  "Atom",
+				ProposalID: propID.String(),
+				Revision:   revID.String(),
+				Base:       baseRev,
+				Frontier:   strconv.FormatUint(preview.Frontier, 10),
+				Digest:     preview.ConfirmationDigest,
+				RequestID:  newUUIDv7String(),
+				Edit:       editMap,
+				Changes:    diffAtomDrafts(*view.Proposal.Payload.Atom.Draft, *preview.EditedAtomDraft),
+				CandidateContent: SemanticContentView{
+					Kind: "atom_draft",
+					Atom: buildAtomDraftContentView(
+						*preview.EditedAtomDraft, s.resolveScopeDisplay(ctx, preview.EditedAtomDraft.Scope),
+					),
+				},
 			}
-			return nil, err
-		}
-		if preview.EditedAtomDraft == nil || view.Proposal.Payload.Atom == nil || view.Proposal.Payload.Atom.Draft == nil {
-			return map[string]any{"unavailable": true}, nil
-		}
-		changes := diffAtomDrafts(*view.Proposal.Payload.Atom.Draft, *preview.EditedAtomDraft)
-		htmlStr, err := s.renderTemplate("proposal_edit.html", ProposalEditData{
-			Target:     "atom",
-			KindLabel:  "Atom",
-			ProposalID: propID.String(),
-			Revision:   revID.String(),
-			Base:       baseRev,
-			Frontier:   strconv.FormatUint(preview.Frontier, 10),
-			Digest:     preview.ConfirmationDigest,
-			RequestID:  newUUIDv7String(),
-			Edit:       editMap,
-			Changes:    changes,
-			CandidateContent: SemanticContentView{
-				Kind: "atom_draft",
-				Atom: buildAtomDraftContentView(*preview.EditedAtomDraft, s.resolveScopeDisplay(ctx, preview.EditedAtomDraft.Scope)),
-			},
 		})
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"html": htmlStr}, nil
 	}
 
 	edit, editMap, err := parseWebProcedureEdit(payload[editKey])
@@ -997,34 +985,47 @@ func (s *Server) handleReadProposalEdit(ctx context.Context, kind string, payloa
 		ExpectedFrontier:   *frontier,
 		Edit:               edit,
 	})
-	if err != nil {
+	avail := preview != nil && preview.EditedProcedureDraft != nil &&
+		view.Proposal.Payload.Procedure != nil && view.Proposal.Payload.Procedure.Draft != nil
+	return s.renderProposalEditPreview(err, avail, func() ProposalEditData {
+		return ProposalEditData{
+			Target:     "procedure",
+			KindLabel:  "Procedure",
+			ProposalID: propID.String(),
+			Revision:   revID.String(),
+			Base:       baseRev,
+			Frontier:   strconv.FormatUint(preview.Frontier, 10),
+			Digest:     preview.ConfirmationDigest,
+			RequestID:  newUUIDv7String(),
+			Edit:       editMap,
+			Changes:    diffProcedureDrafts(*view.Proposal.Payload.Procedure.Draft, *preview.EditedProcedureDraft),
+			CandidateContent: SemanticContentView{
+				Kind: "procedure_draft",
+				Procedure: buildProcedureDraftContentView(
+					*preview.EditedProcedureDraft, s.resolveScopeDisplay(ctx, preview.EditedProcedureDraft.Scope),
+				),
+			},
+			Coverage: ProcedureCoverageView{Edited: true, Available: true, IncrementalBaseRevision: baseRev},
+		}
+	})
+}
+
+func (s *Server) renderProposalEditPreview(
+	previewErr error,
+	available bool,
+	buildData func() ProposalEditData,
+) (any, error) {
+	if previewErr != nil {
 		var domErr *model.DomainError
-		if asDomainError(err, &domErr) && domErr.Code == model.ErrorConflict {
+		if errors.As(previewErr, &domErr) && domErr.Code == model.ErrorConflict {
 			return map[string]any{"conflict": true}, nil
 		}
-		return nil, err
+		return nil, previewErr
 	}
-	if preview.EditedProcedureDraft == nil || view.Proposal.Payload.Procedure == nil || view.Proposal.Payload.Procedure.Draft == nil {
+	if !available {
 		return map[string]any{"unavailable": true}, nil
 	}
-	changes := diffProcedureDrafts(*view.Proposal.Payload.Procedure.Draft, *preview.EditedProcedureDraft)
-	htmlStr, err := s.renderTemplate("proposal_edit.html", ProposalEditData{
-		Target:     "procedure",
-		KindLabel:  "Procedure",
-		ProposalID: propID.String(),
-		Revision:   revID.String(),
-		Base:       baseRev,
-		Frontier:   strconv.FormatUint(preview.Frontier, 10),
-		Digest:     preview.ConfirmationDigest,
-		RequestID:  newUUIDv7String(),
-		Edit:       editMap,
-		Changes:    changes,
-		CandidateContent: SemanticContentView{
-			Kind:      "procedure_draft",
-			Procedure: buildProcedureDraftContentView(*preview.EditedProcedureDraft, s.resolveScopeDisplay(ctx, preview.EditedProcedureDraft.Scope)),
-		},
-		Coverage: ProcedureCoverageView{Edited: true, Available: true, IncrementalBaseRevision: baseRev},
-	})
+	htmlStr, err := s.renderTemplate("proposal_edit.html", buildData())
 	if err != nil {
 		return nil, err
 	}
@@ -1048,24 +1049,68 @@ func parseProposalCoordinates(propRaw, revRaw any) (model.RevisionProposalID, mo
 	return pID, rID, nil
 }
 
-func (s *Server) handleProposalAccept(ctx context.Context, payload map[string]any) (any, error) {
-	allowed := []string{"request_id", "proposal_id", "revision", "frontier", "review_digest", "atom_edit", "procedure_edit", "reauthorize", "keep_core_atom"}
-	if !hasOnlyKeys(payload, allowed...) {
-		return nil, errInvalidInput()
-	}
-	for _, k := range []string{"request_id", "proposal_id", "revision", "frontier", "review_digest"} {
-		if _, ok := payload[k]; !ok {
-			return nil, errInvalidInput()
-		}
-	}
+type proposalActionHeader struct {
+	requestID model.RequestID
+	propID    model.RevisionProposalID
+	revID     model.RevisionID
+	frontier  uint64
+	digest    string
+}
+
+func parseProposalActionHeader(payload map[string]any) (proposalActionHeader, error) {
 	if !validUUID7(payload["request_id"]) || !validHex64(payload["review_digest"]) {
-		return nil, errInvalidInput()
+		return proposalActionHeader{}, errInvalidInput()
 	}
 	propID, revID, err := parseProposalCoordinates(payload["proposal_id"], payload["revision"])
 	if err != nil {
-		return nil, err
+		return proposalActionHeader{}, err
 	}
 	frontier, err := parseFrontier(payload["frontier"], false, true)
+	if err != nil {
+		return proposalActionHeader{}, err
+	}
+	return proposalActionHeader{
+		requestID: model.RequestID(payload["request_id"].(string)),
+		propID:    propID,
+		revID:     revID,
+		frontier:  *frontier,
+		digest:    payload["review_digest"].(string),
+	}, nil
+}
+
+type negativeActionHeader struct {
+	requestID model.RequestID
+	negID     model.ProcedureNegativeEvidenceID
+	revID     model.RevisionID
+	frontier  uint64
+}
+
+func parseNegativeActionHeader(payload map[string]any) (negativeActionHeader, error) {
+	if !validUUID7(payload["request_id"]) || !validUUID7(payload["review_revision"]) ||
+		!validPrefixedID(payload["negative_evidence_id"], "pneg:") {
+		return negativeActionHeader{}, errInvalidInput()
+	}
+	frontier, err := parseFrontier(payload["frontier"], false, true)
+	if err != nil {
+		return negativeActionHeader{}, err
+	}
+	return negativeActionHeader{
+		requestID: model.RequestID(payload["request_id"].(string)),
+		negID:     model.ProcedureNegativeEvidenceID(payload["negative_evidence_id"].(string)),
+		revID:     model.RevisionID(payload["review_revision"].(string)),
+		frontier:  *frontier,
+	}, nil
+}
+
+func (s *Server) handleProposalAccept(ctx context.Context, payload map[string]any) (any, error) {
+	allowed := []string{
+		"request_id", "proposal_id", "revision", "frontier", "review_digest",
+		"atom_edit", "procedure_edit", "reauthorize", "keep_core_atom",
+	}
+	if !hasOnlyKeys(payload, allowed...) {
+		return nil, errInvalidInput()
+	}
+	hdr, err := parseProposalActionHeader(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -1097,11 +1142,11 @@ func (s *Server) handleProposalAccept(ctx context.Context, payload map[string]an
 	}
 
 	req := governance.AcceptProposalReq{
-		RequestID:          model.RequestID(payload["request_id"].(string)),
-		ReviewedFrontier:   *frontier,
-		ProposalID:         propID,
-		ExpectedRevisionID: revID,
-		ExpectedDigest:     payload["review_digest"].(string),
+		RequestID:          hdr.requestID,
+		ReviewedFrontier:   hdr.frontier,
+		ProposalID:         hdr.propID,
+		ExpectedRevisionID: hdr.revID,
+		ExpectedDigest:     hdr.digest,
 		Reauthorize:        hasReauth,
 		KeepCoreAtom:       keepPtr,
 	}
@@ -1128,14 +1173,7 @@ func (s *Server) handleProposalDisposition(ctx context.Context, payload map[stri
 	if !hasExactKeys(payload, "request_id", "proposal_id", "revision", "frontier", "review_digest", "decision") {
 		return nil, errInvalidInput()
 	}
-	if !validUUID7(payload["request_id"]) || !validHex64(payload["review_digest"]) {
-		return nil, errInvalidInput()
-	}
-	propID, revID, err := parseProposalCoordinates(payload["proposal_id"], payload["revision"])
-	if err != nil {
-		return nil, err
-	}
-	frontier, err := parseFrontier(payload["frontier"], false, true)
+	hdr, err := parseProposalActionHeader(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -1169,11 +1207,11 @@ func (s *Server) handleProposalDisposition(ctx context.Context, payload map[stri
 	}
 
 	res, err := s.review.DisposeProposal(ctx, governance.DisposeProposalReq{
-		RequestID:          model.RequestID(payload["request_id"].(string)),
-		ReviewedFrontier:   *frontier,
-		ProposalID:         propID,
-		ExpectedRevisionID: revID,
-		ExpectedDigest:     payload["review_digest"].(string),
+		RequestID:          hdr.requestID,
+		ReviewedFrontier:   hdr.frontier,
+		ProposalID:         hdr.propID,
+		ExpectedRevisionID: hdr.revID,
+		ExpectedDigest:     hdr.digest,
 		WaitingOn:          waitingPtr,
 	})
 	return formatActionResultJSON(res, err)
@@ -1183,11 +1221,7 @@ func (s *Server) handleNegativeReview(ctx context.Context, payload map[string]an
 	if !hasExactKeys(payload, "request_id", "negative_evidence_id", "review_revision", "frontier", "decision") {
 		return nil, errInvalidInput()
 	}
-	if !validUUID7(payload["request_id"]) || !validUUID7(payload["review_revision"]) ||
-		!validPrefixedID(payload["negative_evidence_id"], "pneg:") {
-		return nil, errInvalidInput()
-	}
-	frontier, err := parseFrontier(payload["frontier"], false, true)
+	hdr, err := parseNegativeActionHeader(payload)
 	if err != nil {
 		return nil, err
 	}
@@ -1196,10 +1230,10 @@ func (s *Server) handleNegativeReview(ctx context.Context, payload map[string]an
 		return nil, errInvalidInput()
 	}
 	res, err := s.review.ReviewNegativeEvidence(ctx, governance.NegativeReviewReq{
-		RequestID:                model.RequestID(payload["request_id"].(string)),
-		ExpectedFrontier:         *frontier,
-		NegativeEvidenceID:       model.ProcedureNegativeEvidenceID(payload["negative_evidence_id"].(string)),
-		ExpectedReviewRevisionID: model.RevisionID(payload["review_revision"].(string)),
+		RequestID:                hdr.requestID,
+		ExpectedFrontier:         hdr.frontier,
+		NegativeEvidenceID:       hdr.negID,
+		ExpectedReviewRevisionID: hdr.revID,
 		Decision:                 governance.NegativeReviewDecision(dec),
 	})
 	return formatActionResultJSON(res, err)
@@ -1209,19 +1243,15 @@ func (s *Server) handleNegativeRevision(ctx context.Context, payload map[string]
 	if !hasExactKeys(payload, "request_id", "negative_evidence_id", "review_revision", "frontier") {
 		return nil, errInvalidInput()
 	}
-	if !validUUID7(payload["request_id"]) || !validUUID7(payload["review_revision"]) ||
-		!validPrefixedID(payload["negative_evidence_id"], "pneg:") {
-		return nil, errInvalidInput()
-	}
-	frontier, err := parseFrontier(payload["frontier"], false, true)
+	hdr, err := parseNegativeActionHeader(payload)
 	if err != nil {
 		return nil, err
 	}
 	res, err := s.review.RecordNegativeRevision(ctx, governance.NegativeRevisionReq{
-		RequestID:                model.RequestID(payload["request_id"].(string)),
-		ExpectedFrontier:         *frontier,
-		NegativeEvidenceID:       model.ProcedureNegativeEvidenceID(payload["negative_evidence_id"].(string)),
-		ExpectedReviewRevisionID: model.RevisionID(payload["review_revision"].(string)),
+		RequestID:                hdr.requestID,
+		ExpectedFrontier:         hdr.frontier,
+		NegativeEvidenceID:       hdr.negID,
+		ExpectedReviewRevisionID: hdr.revID,
 		UseCurrentDraft:          true,
 	})
 	return formatActionResultJSON(res, err)

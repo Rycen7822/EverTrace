@@ -446,14 +446,8 @@ func compileSearchRequest(body map[string]any) (governance.HumanSearchRequest, e
 	var afterPtr *string
 	if body["after"] != nil {
 		afterStr, ok := body["after"].(string)
-		if !ok || len(afterStr) < 56 || len(afterStr) > searchCursorBytes || len(afterStr)%2 != 0 {
+		if !ok || len(afterStr) < 56 || len(afterStr) > searchCursorBytes || len(afterStr)%2 != 0 || !isLowerHex(afterStr) {
 			return governance.HumanSearchRequest{}, errInvalidInput()
-		}
-		for i := 0; i < len(afterStr); i++ {
-			c := afterStr[i]
-			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-				return governance.HumanSearchRequest{}, errInvalidInput()
-			}
 		}
 		afterPtr = &afterStr
 	}
