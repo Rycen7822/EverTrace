@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"io"
 	"math"
@@ -24,9 +25,7 @@ import (
 	"evertrace/edge/ipc"
 )
 
-const (
-	maxStdioLineBytes = 16 * 1024 * 1024
-)
+const maxStdioLineBytes = 16 * 1024 * 1024
 
 type lifecycleState uint8
 
@@ -117,7 +116,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		if err != nil {
 			if errors.Is(err, errLineTooLong) {
 				outBuf.Reset()
-				writeErrorResponse(&outBuf, rawNullID, -32600, "invalid request")
+				writeRPC(&outBuf, rawNullID, nil, &rpcError{Code: -32600, Message: "invalid request"})
 				outBuf.WriteByte('\n')
 				if _, wErr := writer.Write(outBuf.Bytes()); wErr != nil {
 					return wErr
@@ -132,9 +131,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		if eof && len(line) == 0 {
 			return nil
 		}
-
-		trimmed := trimLineEnding(line)
-		if len(trimmed) > 0 {
+		if trimmed := bytes.TrimRight(line, "\r\n"); len(trimmed) > 0 {
 			outBuf.Reset()
 			s.dispatchLine(ctx, trimmed, &outBuf)
 			if outBuf.Len() > 0 {
@@ -146,7 +143,6 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 				}
 			}
 		}
-
 		if eof {
 			return nil
 		}
@@ -184,13 +180,6 @@ func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, bool, error) {
 	}
 }
 
-func trimLineEnding(line []byte) []byte {
-	for len(line) > 0 && (line[len(line)-1] == '\n' || line[len(line)-1] == '\r') {
-		line = line[:len(line)-1]
-	}
-	return line
-}
-
 func (s *Server) dropClient() {
 	if s.client != nil {
 		_ = s.client.Close()
@@ -199,25 +188,16 @@ func (s *Server) dropClient() {
 }
 
 func isWireError(err error) bool {
-	if err == nil {
-		return false
-	}
 	var we ipc.WireError
-	if errors.As(err, &we) {
-		return true
-	}
 	var wePtr *ipc.WireError
-	return errors.As(err, &wePtr) && wePtr != nil
+	return err != nil && (errors.As(err, &we) || (errors.As(err, &wePtr) && wePtr != nil))
 }
 
 func shouldRetryStaleConn(action model.McpAction, err error) bool {
 	if err == nil || isWireError(err) || errors.Is(err, ipc.ErrTimeout) || errors.Is(err, ipc.ErrFrameTimeout) {
 		return false
 	}
-	if errors.Is(err, ipc.ErrServerStopping) {
-		return true
-	}
-	if isWriteDisconnectError(err) {
+	if errors.Is(err, ipc.ErrServerStopping) || isWriteDisconnectError(err) {
 		return true
 	}
 	if action == model.McpActionSearch || action == model.McpActionGet {
@@ -234,27 +214,20 @@ func isWriteDisconnectError(err error) bool {
 	if !errors.As(err, &opErr) || opErr.Op != "write" {
 		return false
 	}
-	return errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ENOTCONN) ||
-		errors.Is(err, syscall.ESHUTDOWN) ||
-		errors.Is(err, net.ErrClosed)
+	return errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ENOTCONN) || errors.Is(err, syscall.ESHUTDOWN) || errors.Is(err, net.ErrClosed)
 }
 
 func isReadDisconnectError(err error) bool {
-	return errors.Is(err, ipc.ErrFrameClosed) ||
-		errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) ||
-		errors.Is(err, syscall.ECONNABORTED) ||
-		errors.Is(err, syscall.ENOTCONN) ||
-		errors.Is(err, net.ErrClosed)
+	return errors.Is(err, ipc.ErrFrameClosed) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ENOTCONN) || errors.Is(err, net.ErrClosed)
 }
 
 func (s *Server) dispatchLine(ctx context.Context, line []byte, out *bytes.Buffer) {
 	kind, raw, ok := parseSingleJSONValue(line)
 	if !ok {
-		writeErrorResponse(out, rawNullID, -32700, "parse error")
+		writeRPC(out, rawNullID, nil, &rpcError{Code: -32700, Message: "parse error"})
 		out.WriteByte('\n')
 		return
 	}
@@ -263,35 +236,38 @@ func (s *Server) dispatchLine(ctx context.Context, line []byte, out *bytes.Buffe
 		return
 	}
 	before := out.Len()
-	s.dispatchSingle(ctx, kind, raw, out)
+	s.dispatchSingle(ctx, raw, out)
 	if out.Len() > before {
 		out.WriteByte('\n')
 	}
 }
 
-func (s *Server) dispatchBatch(ctx context.Context, rawArray []byte, out *bytes.Buffer) {
-	items, ok := splitJSONArray(rawArray)
-	if !ok {
-		writeErrorResponse(out, rawNullID, -32700, "parse error")
+func (s *Server) dispatchBatch(ctx context.Context, rawArray json.RawMessage, out *bytes.Buffer) {
+	var items []json.RawMessage
+	if err := jsonv2.Unmarshal(rawArray, &items, rpcDecodeOpts); err != nil {
+		writeRPC(out, rawNullID, nil, &rpcError{Code: -32700, Message: "parse error"})
 		out.WriteByte('\n')
 		return
 	}
 	if len(items) == 0 {
-		writeErrorResponse(out, rawNullID, -32600, "invalid request")
+		writeRPC(out, rawNullID, nil, &rpcError{Code: -32600, Message: "invalid request"})
 		out.WriteByte('\n')
 		return
 	}
 
-	var (
-		itemBuf bytes.Buffer
-		count   int
-	)
+	var itemBuf bytes.Buffer
+	count := 0
 	for idx, item := range items {
 		itemBuf.Reset()
 		if idx >= MaxBatchItems {
-			s.writeBatchOverflowError(item, &itemBuf)
+			_, id, hasID, ok := parseRPCRequest(item)
+			if !ok {
+				writeRPC(&itemBuf, id, nil, &rpcError{Code: -32600, Message: "invalid request"})
+			} else if hasID {
+				writeRPC(&itemBuf, id, nil, &rpcError{Code: -32600, Message: "batch limit exceeded"})
+			}
 		} else {
-			s.dispatchSingle(ctx, firstJSONKind(item), item, &itemBuf)
+			s.dispatchSingle(ctx, item, &itemBuf)
 		}
 		if itemBuf.Len() == 0 {
 			continue
@@ -309,107 +285,67 @@ func (s *Server) dispatchBatch(ctx context.Context, rawArray []byte, out *bytes.
 	}
 }
 
-func (s *Server) writeBatchOverflowError(item json.RawMessage, out *bytes.Buffer) {
-	_, id, hasID, errOK := parseJSONRPCEnvelope(firstJSONKind(item), item)
-	if !errOK {
-		writeErrorResponse(out, id, -32600, "invalid request")
-		return
-	}
-	if !hasID {
-		return
-	}
-	writeErrorResponse(out, id, -32600, "batch limit exceeded")
-}
-
-func (s *Server) dispatchSingle(
-	ctx context.Context,
-	kind jsontext.Kind,
-	raw json.RawMessage,
-	out *bytes.Buffer,
-) {
-	fields, id, hasID, method, ok := parseJSONRPCObject(kind, raw)
+func (s *Server) dispatchSingle(ctx context.Context, raw json.RawMessage, out *bytes.Buffer) {
+	req, id, hasID, ok := parseRPCRequest(raw)
 	if !ok {
-		writeErrorResponse(out, id, -32600, "invalid request")
+		writeRPC(out, id, nil, &rpcError{Code: -32600, Message: "invalid request"})
 		return
 	}
 	if !hasID {
-		if s.lifecycle == lifecycleAwaitInitialized && method == "notifications/initialized" {
+		if s.lifecycle == lifecycleAwaitInitialized && req.method == "notifications/initialized" {
 			s.lifecycle = lifecycleReady
 		}
 		return
 	}
 
-	if s.lifecycle == lifecycleAwaitInitialize && method != "initialize" {
-		writeErrorResponse(out, id, -32002, "server not initialized")
+	if s.lifecycle == lifecycleAwaitInitialize && req.method != "initialize" {
+		writeRPC(out, id, nil, &rpcError{Code: -32002, Message: "server not initialized"})
 		return
 	}
 	if s.lifecycle == lifecycleAwaitInitialized {
-		writeErrorResponse(out, id, -32002, "initialization notification required")
+		writeRPC(out, id, nil, &rpcError{Code: -32002, Message: "initialization notification required"})
 		return
 	}
-	if s.lifecycle == lifecycleReady && method == "initialize" {
-		writeErrorResponse(out, id, -32600, "already initialized")
+	if s.lifecycle == lifecycleReady && req.method == "initialize" {
+		writeRPC(out, id, nil, &rpcError{Code: -32600, Message: "already initialized"})
 		return
 	}
 
-	switch method {
+	switch req.method {
 	case "initialize":
-		s.handleInitialize(id, fields["params"], out)
+		s.handleInitialize(id, req.Params, out)
 	case "ping":
-		writeSuccessRaw(out, id, rawEmptyObject)
+		writeRPC(out, id, rawEmptyObject, nil)
 	case "tools/list":
-		var res bytes.Buffer
-		res.WriteString(`{"tools":[`)
-		res.Write(s.toolJSON)
-		res.WriteString(`]}`)
-		writeSuccessRaw(out, id, res.Bytes())
+		writeRPC(out, id, struct {
+			Tools []json.RawMessage `json:"tools"`
+		}{Tools: []json.RawMessage{s.toolJSON}}, nil)
 	case "tools/call":
-		s.handleToolsCall(ctx, id, fields["params"], out)
+		s.handleToolsCall(ctx, id, req.Params, out)
 	default:
-		writeErrorResponse(out, id, -32601, "method not found")
+		writeRPC(out, id, nil, &rpcError{Code: -32601, Message: "method not found"})
 	}
 }
 
 func (s *Server) handleInitialize(id json.RawMessage, rawParams json.RawMessage, out *bytes.Buffer) {
-	if len(rawParams) == 0 || firstJSONKind(rawParams) != '{' {
-		writeErrorResponse(out, id, -32602, "invalid initialize params")
-		return
+	var params struct {
+		ProtocolVersion *string `json:"protocolVersion"`
+		ClientInfo      *struct {
+			Name    *string `json:"name"`
+			Version *string `json:"version"`
+		} `json:"clientInfo"`
+		Capabilities json.RawMessage `json:"capabilities"`
 	}
-	params, ok := decodeJSONObjectMap(rawParams)
-	if !ok {
-		writeErrorResponse(out, id, -32602, "invalid initialize params")
-		return
-	}
-	offeredVersion, ok := decodeJSONString(params["protocolVersion"])
-	if !ok {
-		writeErrorResponse(out, id, -32602, "invalid initialize params")
-		return
-	}
-	if len(params["clientInfo"]) == 0 || firstJSONKind(params["clientInfo"]) != '{' {
-		writeErrorResponse(out, id, -32602, "invalid initialize params")
-		return
-	}
-	clientInfo, ok := decodeJSONObjectMap(params["clientInfo"])
-	if !ok {
-		writeErrorResponse(out, id, -32602, "invalid initialize params")
-		return
-	}
-	if _, ok := decodeJSONString(clientInfo["name"]); !ok {
-		writeErrorResponse(out, id, -32602, "invalid initialize params")
-		return
-	}
-	if _, ok := decodeJSONString(clientInfo["version"]); !ok {
-		writeErrorResponse(out, id, -32602, "invalid initialize params")
-		return
-	}
-	if len(params["capabilities"]) == 0 || firstJSONKind(params["capabilities"]) != '{' {
-		writeErrorResponse(out, id, -32602, "invalid initialize params")
+	if trimmed := bytes.TrimSpace(rawParams); len(trimmed) == 0 || trimmed[0] != '{' ||
+		jsonv2.Unmarshal(trimmed, &params, rpcDecodeOpts) != nil ||
+		params.ProtocolVersion == nil || params.ClientInfo == nil ||
+		params.ClientInfo.Name == nil || params.ClientInfo.Version == nil ||
+		len(bytes.TrimSpace(params.Capabilities)) == 0 || bytes.TrimSpace(params.Capabilities)[0] != '{' {
+		writeRPC(out, id, nil, &rpcError{Code: -32602, Message: "invalid initialize params"})
 		return
 	}
 
-	negotiated := NegotiateProtocolVersion(offeredVersion)
 	s.lifecycle = lifecycleAwaitInitialized
-
 	result := struct {
 		ProtocolVersion string `json:"protocolVersion"`
 		Capabilities    struct {
@@ -421,52 +357,35 @@ func (s *Server) handleInitialize(id json.RawMessage, rawParams json.RawMessage,
 		} `json:"serverInfo"`
 		Instructions string `json:"instructions"`
 	}{
-		ProtocolVersion: negotiated,
+		ProtocolVersion: NegotiateProtocolVersion(*params.ProtocolVersion),
 		Instructions:    StaticInstructions,
 	}
 	result.ServerInfo.Name = ToolName
 	result.ServerInfo.Version = s.buildVersion
-
-	resBytes, err := codec.MarshalCanonical(result)
-	if err != nil {
-		writeErrorResponse(out, id, -32603, "internal error")
-		return
-	}
-	writeSuccessRaw(out, id, resBytes)
+	writeRPC(out, id, result, nil)
 }
 
-func (s *Server) handleToolsCall(
-	ctx context.Context,
-	id json.RawMessage,
-	rawParams json.RawMessage,
-	out *bytes.Buffer,
-) {
-	if len(rawParams) == 0 || firstJSONKind(rawParams) != '{' {
-		writeErrorResponse(out, id, -32602, "invalid tool call")
+func (s *Server) handleToolsCall(ctx context.Context, id json.RawMessage, rawParams json.RawMessage, out *bytes.Buffer) {
+	var params struct {
+		Name      *string `json:"name"`
+		Arguments optRaw  `json:"arguments"`
+	}
+	if trimmed := bytes.TrimSpace(rawParams); len(trimmed) == 0 || trimmed[0] != '{' ||
+		jsonv2.Unmarshal(trimmed, &params, rpcDecodeOpts) != nil || params.Name == nil {
+		writeRPC(out, id, nil, &rpcError{Code: -32602, Message: "invalid tool call"})
 		return
 	}
-	params, ok := decodeJSONObjectMap(rawParams)
-	if !ok {
-		writeErrorResponse(out, id, -32602, "invalid tool call")
+	if *params.Name != ToolName {
+		writeRPC(out, id, nil, &rpcError{Code: -32602, Message: "unknown tool"})
 		return
 	}
-	name, ok := decodeJSONString(params["name"])
-	if !ok {
-		writeErrorResponse(out, id, -32602, "invalid tool call")
-		return
-	}
-	if name != ToolName {
-		writeErrorResponse(out, id, -32602, "unknown tool")
-		return
-	}
-	rawArgs, exists := params["arguments"]
-	if !exists {
-		writeErrorResponse(out, id, -32602, "missing arguments")
+	if !params.Arguments.set {
+		writeRPC(out, id, nil, &rpcError{Code: -32602, Message: "missing arguments"})
 		return
 	}
 	var input model.McpToolInput
-	if err := codec.UnmarshalStrict(rawArgs, &input); err != nil || input.Validate() != nil {
-		writeErrorResponse(out, id, -32602, "invalid arguments")
+	if err := codec.UnmarshalStrict(params.Arguments.val, &input); err != nil || input.Validate() != nil {
+		writeRPC(out, id, nil, &rpcError{Code: -32602, Message: "invalid arguments"})
 		return
 	}
 
@@ -474,7 +393,7 @@ func (s *Server) handleToolsCall(
 	if s.client == nil {
 		conn, err := ipc.Connect(ctx, s.socketPath, s.buildVersion, ipc.ClientMCP, s.frameTimeout)
 		if err != nil {
-			writeErrorResponse(out, id, -32603, "daemon unavailable")
+			writeRPC(out, id, nil, &rpcError{Code: -32603, Message: "daemon unavailable"})
 			return
 		}
 		s.client = conn
@@ -488,62 +407,101 @@ func (s *Server) handleToolsCall(
 		},
 	}
 
-	reqID := model.NewRequestID()
-	resp, err := s.client.Call(ctx, reqID, cmd)
+	resp, err := s.client.Call(ctx, model.NewRequestID(), cmd)
 	if err != nil && reused && ctx.Err() == nil && shouldRetryStaleConn(input.Action, err) {
 		s.dropClient()
 		conn, connErr := ipc.Connect(ctx, s.socketPath, s.buildVersion, ipc.ClientMCP, s.frameTimeout)
 		if connErr != nil {
-			writeErrorResponse(out, id, -32603, "daemon unavailable")
+			writeRPC(out, id, nil, &rpcError{Code: -32603, Message: "daemon unavailable"})
 			return
 		}
 		s.client = conn
-		reqID = model.NewRequestID()
-		resp, err = s.client.Call(ctx, reqID, cmd)
+		resp, err = s.client.Call(ctx, model.NewRequestID(), cmd)
 	}
 	if err != nil {
 		if !isWireError(err) {
 			s.dropClient()
 		}
-		writeErrorResponse(out, id, -32603, "daemon request failed")
+		writeRPC(out, id, nil, &rpcError{Code: -32603, Message: "daemon request failed"})
 		return
 	}
 	if resp.Kind != ipc.ResponseMcpResult || resp.McpResult == nil {
 		s.dropClient()
-		writeErrorResponse(out, id, -32603, "unexpected daemon response")
+		writeRPC(out, id, nil, &rpcError{Code: -32603, Message: "unexpected daemon response"})
 		return
 	}
 
 	envBytes, err := codec.MarshalCanonical(*resp.McpResult)
 	if err != nil {
-		writeErrorResponse(out, id, -32603, "failed to encode tool result")
+		writeRPC(out, id, nil, &rpcError{Code: -32603, Message: "failed to encode tool result"})
 		return
 	}
-	textJSON, err := codec.MarshalCanonical(string(envBytes))
-	if err != nil {
-		writeErrorResponse(out, id, -32603, "failed to encode tool result")
-		return
+	type textItem struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
 	}
-
-	out.WriteString(`{"jsonrpc":"2.0","id":`)
-	writeCanonicalID(out, id)
-	out.WriteString(`,"result":{"content":[{"type":"text","text":`)
-	out.Write(textJSON)
-	out.WriteString(`}],"structuredContent":`)
-	out.Write(envBytes)
-	out.WriteString(`,"isError":false}}`)
+	writeRPC(out, id, struct {
+		Content           []textItem      `json:"content"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+		IsError           bool            `json:"isError"`
+	}{
+		Content:           []textItem{{Type: "text", Text: string(envBytes)}},
+		StructuredContent: json.RawMessage(envBytes),
+		IsError:           false,
+	}, nil)
 }
 
 var (
 	rawNullID      = json.RawMessage("null")
-	rawEmptyObject = []byte("{}")
+	rawEmptyObject = json.RawMessage("{}")
+	rpcDecodeOpts  = jsonv2.JoinOptions(
+		json.DefaultOptionsV1(),
+		jsonv2.MatchCaseInsensitiveNames(false),
+		jsontext.AllowDuplicateNames(true),
+		jsontext.AllowInvalidUTF8(false),
+	)
 )
+
+type optRaw struct {
+	val json.RawMessage
+	set bool
+}
+
+func (r *optRaw) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	v, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	r.val = append(json.RawMessage(nil), bytes.TrimSpace(v)...)
+	r.set = true
+	return nil
+}
+
+type rpcRequest struct {
+	JSONRPC json.RawMessage `json:"jsonrpc"`
+	ID      optRaw          `json:"id"`
+	Method  json.RawMessage `json:"method"`
+	Params  json.RawMessage `json:"params"`
+	method  string
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
 
 func parseSingleJSONValue(data []byte) (jsontext.Kind, json.RawMessage, bool) {
 	if !utf8.Valid(data) {
 		return 0, nil, false
 	}
-	dec := jsontext.NewDecoder(bytes.NewReader(data), jsontext.AllowInvalidUTF8(false))
+	dec := jsontext.NewDecoder(bytes.NewReader(data), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(false))
 	val, err := dec.ReadValue()
 	if err != nil {
 		return 0, nil, false
@@ -560,75 +518,34 @@ func parseSingleJSONValue(data []byte) (jsontext.Kind, json.RawMessage, bool) {
 	return kind, copied, true
 }
 
-func firstJSONKind(raw json.RawMessage) jsontext.Kind {
+func parseRPCRequest(raw json.RawMessage) (rpcRequest, json.RawMessage, bool, bool) {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return 0
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return rpcRequest{}, rawNullID, false, false
 	}
-	return jsontext.Value(trimmed).Kind()
-}
-
-func splitJSONArray(raw json.RawMessage) ([]json.RawMessage, bool) {
-	dec := jsontext.NewDecoder(bytes.NewReader(raw), jsontext.AllowInvalidUTF8(false))
-	tok, err := dec.ReadToken()
-	if err != nil || tok.Kind() != '[' {
-		return nil, false
+	var req rpcRequest
+	if err := jsonv2.Unmarshal(trimmed, &req, rpcDecodeOpts); err != nil {
+		return rpcRequest{}, rawNullID, false, false
 	}
-	var items []json.RawMessage
-	for dec.PeekKind() != ']' {
-		v, err := dec.ReadValue()
-		if err != nil {
-			return nil, false
+	id := rawNullID
+	hasID := false
+	if req.ID.set {
+		canonID, ok := validateJSONRPCID(req.ID.val)
+		if !ok {
+			return rpcRequest{}, rawNullID, false, false
 		}
-		items = append(items, append(json.RawMessage(nil), bytes.TrimSpace(v)...))
+		id, hasID = canonID, true
 	}
-	if _, err := dec.ReadToken(); err != nil {
-		return nil, false
+	ver, err := jsontext.AppendUnquote(nil, bytes.TrimSpace(req.JSONRPC))
+	if err != nil || string(ver) != "2.0" {
+		return rpcRequest{}, id, hasID, false
 	}
-	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return nil, false
+	method, err := jsontext.AppendUnquote(nil, bytes.TrimSpace(req.Method))
+	if err != nil {
+		return rpcRequest{}, id, hasID, false
 	}
-	return items, true
-}
-
-func decodeJSONObjectMap(raw json.RawMessage) (map[string]json.RawMessage, bool) {
-	dec := jsontext.NewDecoder(bytes.NewReader(raw), jsontext.AllowInvalidUTF8(false))
-	tok, err := dec.ReadToken()
-	if err != nil || tok.Kind() != '{' {
-		return nil, false
-	}
-	out := make(map[string]json.RawMessage)
-	for dec.PeekKind() != '}' {
-		kTok, err := dec.ReadToken()
-		if err != nil || kTok.Kind() != '"' {
-			return nil, false
-		}
-		key := kTok.String()
-		v, err := dec.ReadValue()
-		if err != nil {
-			return nil, false
-		}
-		out[key] = append(json.RawMessage(nil), bytes.TrimSpace(v)...)
-	}
-	if _, err := dec.ReadToken(); err != nil {
-		return nil, false
-	}
-	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return nil, false
-	}
-	return out, true
-}
-
-func decodeJSONString(raw json.RawMessage) (string, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '"' {
-		return "", false
-	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err != nil {
-		return "", false
-	}
-	return s, true
+	req.method = string(method)
+	return req, id, hasID, true
 }
 
 func validateJSONRPCID(raw json.RawMessage) (json.RawMessage, bool) {
@@ -674,68 +591,20 @@ func validateJSONRPCID(raw json.RawMessage) (json.RawMessage, bool) {
 	}
 }
 
-func writeCanonicalID(out *bytes.Buffer, id json.RawMessage) {
+func writeRPC(out *bytes.Buffer, id json.RawMessage, result any, rpcErr *rpcError) {
 	canon, ok := validateJSONRPCID(id)
 	if !ok {
 		canon = rawNullID
 	}
-	out.Write(canon)
-}
-
-func parseJSONRPCEnvelope(kind jsontext.Kind, raw json.RawMessage) (method string, id json.RawMessage, hasID bool, ok bool) {
-	_, id, hasID, method, ok = parseJSONRPCObject(kind, raw)
-	return method, id, hasID, ok
-}
-
-func parseJSONRPCObject(kind jsontext.Kind, raw json.RawMessage) (fields map[string]json.RawMessage, id json.RawMessage, hasID bool, method string, ok bool) {
-	if kind != '{' {
-		return nil, rawNullID, false, "", false
-	}
-	fields, decOK := decodeJSONObjectMap(raw)
-	if !decOK {
-		return nil, rawNullID, false, "", false
-	}
-	idVal, idPresent := fields["id"]
-	if idPresent {
-		canonID, idOK := validateJSONRPCID(idVal)
-		if !idOK {
-			return nil, rawNullID, false, "", false
-		}
-		id = canonID
-		hasID = true
-	} else {
-		id = rawNullID
-	}
-	ver, verOK := decodeJSONString(fields["jsonrpc"])
-	if !verOK || ver != "2.0" {
-		return nil, id, hasID, "", false
-	}
-	m, mOK := decodeJSONString(fields["method"])
-	if !mOK {
-		return nil, id, hasID, "", false
-	}
-	return fields, id, hasID, m, true
-}
-
-func writeSuccessRaw(out *bytes.Buffer, id json.RawMessage, resultJSON []byte) {
-	out.WriteString(`{"jsonrpc":"2.0","id":`)
-	writeCanonicalID(out, id)
-	out.WriteString(`,"result":`)
-	out.Write(resultJSON)
-	out.WriteByte('}')
-}
-
-func writeErrorResponse(out *bytes.Buffer, id json.RawMessage, code int, message string) {
-	msgBytes, err := codec.MarshalCanonical(message)
+	b, err := codec.MarshalCanonical(rpcResponse{
+		JSONRPC: "2.0",
+		ID:      canon,
+		Result:  result,
+		Error:   rpcErr,
+	})
 	if err != nil {
-		msgBytes = []byte(`"internal error"`)
+		out.WriteString(`{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"internal error"}}`)
+		return
 	}
-	var numBuf [24]byte
-	out.WriteString(`{"jsonrpc":"2.0","id":`)
-	writeCanonicalID(out, id)
-	out.WriteString(`,"error":{"code":`)
-	out.Write(strconv.AppendInt(numBuf[:0], int64(code), 10))
-	out.WriteString(`,"message":`)
-	out.Write(msgBytes)
-	out.WriteString(`}}`)
+	out.Write(b)
 }

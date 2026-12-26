@@ -463,7 +463,7 @@ func expDirectDependencies(
 		if taskID == "" {
 			return nil
 		}
-		closures, err := rx.ResolveTaskScopeClosures(rx.Context(), []string{taskID})
+		closures, err := store.ResolveTaskScopeClosures(rx.Context(), rx, []string{taskID})
 		if err != nil {
 			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
@@ -496,7 +496,7 @@ func expDirectDependencies(
 	}
 
 	if obj.WorktreeID != nil && *obj.WorktreeID != "" {
-		wtMap, err := rx.ResolveWorktreeReposBatch(rx.Context(), []string{*obj.WorktreeID})
+		wtMap, err := store.ResolveWorktreeReposBatch(rx.Context(), rx, []string{*obj.WorktreeID})
 		if err != nil {
 			return nil, expFailure{kind: expFailIO, msg: err.Error()}
 		}
@@ -509,7 +509,7 @@ func expDirectDependencies(
 	}
 	if obj.WorkstreamID != nil && *obj.WorkstreamID != "" && obj.Kind != "workstream" {
 		wsRepos, err := opsQueryStrings(conn,
-			`SELECT DISTINCT repository_id FROM workstreams WHERE workstream_id = ? AND repository_id IS NOT NULL`,
+			`SELECT DISTINCT repository_id FROM work_episodes WHERE episode_id = ? AND boundary_status = 'workstream' AND repository_id IS NOT NULL`,
 			*obj.WorkstreamID)
 		if err != nil {
 			return nil, expFailure{kind: expFailIO, msg: err.Error()}
@@ -763,14 +763,14 @@ var expTableSpecs = []expTableSpec{
 		kind: "work_episode",
 		query: `SELECT episode_id, revision_id, is_current, repository_id, worktree_id, task_id,
 		               lifecycle_status, NULL, NULL, updated_seq, payload_json, workstream_id
-		        FROM work_episodes WHERE (episode_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		        FROM work_episodes WHERE boundary_status <> 'workstream' AND ((episode_id = ? AND is_current = 1) OR revision_id = ?) LIMIT 2`,
 		hasIsCurrent: true,
 	},
 	{
 		kind: "workstream",
 		query: `SELECT workstream_id, revision_id, is_current, repository_id, worktree_id, task_id,
-		               status, NULL, NULL, updated_seq, payload_json, NULL
-		        FROM workstreams WHERE (workstream_id = ? AND is_current = 1) OR revision_id = ? LIMIT 2`,
+		               lifecycle_status, NULL, NULL, updated_seq, payload_json, NULL
+		        FROM work_episodes WHERE boundary_status = 'workstream' AND ((episode_id = ? AND is_current = 1) OR revision_id = ?) LIMIT 2`,
 		hasIsCurrent: true,
 	},
 	{

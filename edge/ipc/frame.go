@@ -19,6 +19,11 @@ import (
 var aLongTimeAgo = time.Unix(1, 0)
 
 func EncodeFrame(v any, maxPayload int) ([]byte, error) {
+	if validatable, ok := v.(interface{ Validate() error }); ok {
+		if err := validatable.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrFrameSerialization, err)
+		}
+	}
 	payload, err := codec.MarshalCanonical(v)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrFrameSerialization, err)
@@ -55,6 +60,11 @@ func decodePayload(payload []byte, dst any) error {
 			return fmt.Errorf("%w: %v", ErrFrameInvalidUTF8, err)
 		}
 		return fmt.Errorf("%w: %v", ErrFrameInvalidJSON, err)
+	}
+	if validatable, ok := dst.(interface{ Validate() error }); ok {
+		if err := validatable.Validate(); err != nil {
+			return fmt.Errorf("%w: %v", ErrFrameInvalidJSON, err)
+		}
 	}
 	return nil
 }

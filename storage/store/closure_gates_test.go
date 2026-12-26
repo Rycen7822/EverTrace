@@ -361,7 +361,7 @@ func TestReadGatesInspectSourceRefsAndMarkTrustRevoked(t *testing.T) {
 		if err != nil || stActive.Blocked() || stActive.Repository == nil {
 			t.Fatalf("LoadRepositoryGateState(active) = (%+v,%v), want non-blocked", stActive, err)
 		}
-		stDis, err := rx.LoadRepositoryGateState(repoDis)
+		stDis, err := LoadRepositoryGateState(rx, repoDis)
 		if err != nil || !stDis.Blocked() || stDis.Purged {
 			t.Fatalf("LoadRepositoryGateState(disabled) = (%+v,%v), want blocked non-purged", stDis, err)
 		}
@@ -517,7 +517,7 @@ func TestResolveSourceRefsClosureAndRevisionSearchHelpers(t *testing.T) {
 				len(page2), total2, hasMore2, err)
 		}
 
-		clOK, err := rx.ResolveSourceRefsClosure(ctx, []string{atomOK})
+		clOK, err := ResolveSourceRefsClosure(ctx, rx, []string{atomOK})
 		if err != nil || clOK.Blocked || !slices.Equal(clOK.Repos, []string{repoOK}) {
 			t.Fatalf("ResolveSourceRefsClosure(atomOK) = (%+v,%v), want clean repoOK", clOK, err)
 		}

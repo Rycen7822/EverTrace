@@ -2,7 +2,8 @@ package codec
 
 import (
 	"bytes"
-	"encoding/json"
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"testing"
 )
@@ -197,7 +198,7 @@ func TestNonNilSlice(t *testing.T) {
 	}
 }
 
-func TestTaggedAdjacentAndExternalHelpers(t *testing.T) {
+func TestPeekTagAndCanonicalHashing(t *testing.T) {
 	tag, err := PeekTag([]byte(`{"kind":"alpha","a":7}`), "kind")
 	if err != nil || tag != "alpha" {
 		t.Fatalf("PeekTag = (%q, %v)", tag, err)
@@ -209,54 +210,30 @@ func TestTaggedAdjacentAndExternalHelpers(t *testing.T) {
 		t.Fatalf("want ErrDuplicateKey, got %v", err)
 	}
 
-	tag, raw, hasContent, err := UnmarshalAdjacent([]byte(`{"kind":"text","value":"hi"}`), "kind", "value")
-	if err != nil || tag != "text" || !hasContent || string(raw) != `"hi"` {
-		t.Fatalf("UnmarshalAdjacent = (%q, %s, %v, %v)", tag, raw, hasContent, err)
+	if _, err := SHA256Canonical("", 1, "x"); err == nil {
+		t.Fatal("empty schemaTag must fail")
 	}
-	if _, _, _, err := UnmarshalAdjacent([]byte(`{"kind":"text","value":"hi","extra":1}`), "kind", "value"); !errors.Is(err, ErrUnknownField) {
-		t.Fatalf("want ErrUnknownField, got %v", err)
+	env, err := MarshalCanonicalEnvelope("test.hash", 2, map[string]any{"b": 2, "a": 1})
+	if err != nil {
+		t.Fatalf("MarshalCanonicalEnvelope: %v", err)
 	}
-	if _, _, _, err := UnmarshalAdjacent([]byte(`{"kind":"text","kind":"text"}`), "kind", "value"); !errors.Is(err, ErrDuplicateKey) {
-		t.Fatalf("want ErrDuplicateKey, got %v", err)
+	wantEnv := `{"schema_tag":"test.hash","schema_version":2,"value":{"a":1,"b":2}}`
+	if string(env) != wantEnv {
+		t.Fatalf("env = %s, want %s", env, wantEnv)
 	}
-
-	adjBytes, err := MarshalAdjacent("kind", "text", "value", "a<&>b", true)
-	if err != nil || string(adjBytes) != `{"kind":"text","value":"a<&>b"}` {
-		t.Fatalf("MarshalAdjacent = (%s, %v)", adjBytes, err)
+	sum, err := SHA256Canonical("test.hash", 2, map[string]any{"b": 2, "a": 1})
+	if err != nil || sum != sha256.Sum256(env) {
+		t.Fatalf("SHA256Canonical mismatch: err=%v", err)
 	}
-	unitBytes, err := MarshalAdjacent("kind", "always", "expr", nil, false)
-	if err != nil || string(unitBytes) != `{"kind":"always"}` {
-		t.Fatalf("MarshalAdjacent unit = (%s, %v)", unitBytes, err)
+	mac, err := HMACCanonical([]byte("k"), "test.hash", 2, map[string]any{"b": 2, "a": 1})
+	if err != nil {
+		t.Fatalf("HMACCanonical: %v", err)
 	}
-	var check json.RawMessage
-	if err := UnmarshalStrict(adjBytes, &check); err != nil {
-		t.Fatalf("strict re-parse failed: %v", err)
-	}
-
-	extBytes, err := MarshalExternalVariant("ping", struct {
-		Text string `json:"text"`
-	}{Text: "a<&>b"})
-	if err != nil || string(extBytes) != `{"ping":{"text":"a<&>b"}}` {
-		t.Fatalf("MarshalExternalVariant = (%s, %v)", extBytes, err)
-	}
-	variant, body, isUnit, err := UnmarshalExternalEnum(extBytes)
-	if err != nil || variant != "ping" || isUnit || string(body) != `{"text":"a<&>b"}` {
-		t.Fatalf("UnmarshalExternalEnum object = (%q, %s, %v, %v)", variant, body, isUnit, err)
-	}
-	variant, body, isUnit, err = UnmarshalExternalEnum([]byte(`"health"`))
-	if err != nil || variant != "health" || !isUnit || body != nil {
-		t.Fatalf("UnmarshalExternalEnum unit = (%q, %s, %v, %v)", variant, body, isUnit, err)
-	}
-	if _, _, _, err := UnmarshalExternalEnum([]byte(`{}`)); !errors.Is(err, ErrMissingDiscriminator) {
-		t.Fatalf("empty object got %v, want ErrMissingDiscriminator", err)
-	}
-	if _, _, _, err := UnmarshalExternalEnum([]byte(`{"a":1,"b":2}`)); !errors.Is(err, ErrUnknownField) {
-		t.Fatalf("multi-key got %v, want ErrUnknownField", err)
-	}
-	if _, _, _, err := UnmarshalExternalEnum([]byte(`"health" trailing`)); !errors.Is(err, ErrTrailingData) {
-		t.Fatalf("trailing unit got %v, want ErrTrailingData", err)
-	}
-	if _, _, _, err := UnmarshalExternalEnum([]byte(`123`)); !errors.Is(err, ErrMissingDiscriminator) {
-		t.Fatalf("non-string/object got %v, want ErrMissingDiscriminator", err)
+	hm := hmac.New(sha256.New, []byte("k"))
+	hm.Write(env)
+	var wantMac [32]byte
+	hm.Sum(wantMac[:0])
+	if mac != wantMac {
+		t.Fatalf("HMACCanonical mismatch: got %x want %x", mac, wantMac)
 	}
 }

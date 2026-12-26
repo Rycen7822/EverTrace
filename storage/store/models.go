@@ -16,14 +16,14 @@ type StoreMeta struct {
 }
 
 type Repository struct {
-	RepositoryID           string
-	RepositoryRevision     int64
-	PredecessorRevision    *int64
-	DerivedFrom            *string
-	ObjectFormat           string
-	CommonDirDev           int64
-	CommonDirIno           int64
-	CurrentPath            string
+	RepositoryID        string
+	RepositoryRevision  int64
+	PredecessorRevision *int64
+	DerivedFrom         *string
+	ObjectFormat        string
+	CommonDirDev        int64
+	CommonDirIno        int64
+	CurrentPath         string
 	UserDisabled        bool
 	TrustRevoked        bool
 	RecordedAtUS        int64
@@ -44,18 +44,7 @@ type Worktree struct {
 	RecordedAtUS            int64
 	UpdatedSeq              int64
 	PayloadJSON             string
-}
-
-type WorktreeSnapshot struct {
-	WorktreeSnapshotID string
-	WorktreeID         string
-	RepositoryID       string
-	BranchRef          *string
-	HeadOID            *string
-	CaptureStatus      string
-	RecordedAtUS       int64
-	UpdatedSeq         int64
-	PayloadJSON        string
+	SnapshotJSON            *string
 }
 
 type Session struct {

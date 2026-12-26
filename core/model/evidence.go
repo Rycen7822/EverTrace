@@ -2,7 +2,6 @@ package model
 
 import (
 	"encoding/hex"
-	"fmt"
 
 	"evertrace/core/canonical"
 	"evertrace/core/codec"
@@ -94,61 +93,19 @@ const (
 	PresentationUnavailable ProtectedPresentationKind = "unavailable"
 )
 
+func (k *ProtectedPresentationKind) UnmarshalText(b []byte) error {
+	v := ProtectedPresentationKind(b)
+	if v != PresentationInline && v != PresentationPreview && v != PresentationUnavailable {
+		return NewError(ErrorInvalidInput, "invalid protected presentation kind")
+	}
+	*k = v
+	return nil
+}
+
 type ProtectedPresentation struct {
 	Kind   ProtectedPresentationKind `json:"kind"`
 	Text   string                    `json:"text,omitempty"`
 	Reason string                    `json:"reason,omitempty"`
-}
-
-func (p ProtectedPresentation) MarshalJSON() ([]byte, error) {
-	switch p.Kind {
-	case PresentationInline, PresentationPreview:
-		return codec.MarshalCanonical(struct {
-			Kind ProtectedPresentationKind `json:"kind"`
-			Text string                    `json:"text"`
-		}{Kind: p.Kind, Text: p.Text})
-	case PresentationUnavailable:
-		return codec.MarshalCanonical(struct {
-			Kind   ProtectedPresentationKind `json:"kind"`
-			Reason string                    `json:"reason"`
-		}{Kind: p.Kind, Reason: p.Reason})
-	default:
-		return nil, NewError(ErrorInvalidInput, "invalid protected presentation kind")
-	}
-}
-
-func (p *ProtectedPresentation) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "kind")
-	if err != nil {
-		return err
-	}
-	switch ProtectedPresentationKind(tag) {
-	case PresentationInline, PresentationPreview:
-		var v struct {
-			Kind ProtectedPresentationKind `json:"kind"`
-			Text string                    `json:"text"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*p = ProtectedPresentation{Kind: v.Kind, Text: v.Text}
-		return nil
-	case PresentationUnavailable:
-		var v struct {
-			Kind   ProtectedPresentationKind `json:"kind"`
-			Reason string                    `json:"reason"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		if v.Reason != "non_text" {
-			return NewError(ErrorInvalidInput, "invalid unavailable reason")
-		}
-		*p = ProtectedPresentation{Kind: v.Kind, Reason: v.Reason}
-		return nil
-	default:
-		return fmt.Errorf("%w: kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
 }
 
 func deriveSourceIdentityDigest(schemaTag, instanceID, revision, recordIdentity string) ([32]byte, error) {
@@ -157,11 +114,7 @@ func deriveSourceIdentityDigest(schemaTag, instanceID, revision, recordIdentity 
 		!validBoundedText(recordIdentity, MaxSourceIdentityBytes) {
 		return [32]byte{}, NewError(ErrorInvalidInput, "invalid source identity component")
 	}
-	return canonical.SHA256(schemaTag, 1, canonical.Seq(
-		canonical.String(instanceID),
-		canonical.String(revision),
-		canonical.String(recordIdentity),
-	))
+	return codec.SHA256Canonical(schemaTag, 1, [3]string{instanceID, revision, recordIdentity})
 }
 
 func DeriveSourceObservationID(instanceID, revision, recordIdentity string) (SourceObservationID, error) {
@@ -187,11 +140,15 @@ func DeriveEvidenceSpanHash(obsID SourceObservationID, canonicalizationVersion u
 	if canonicalizationVersion == 0 || len(protectedText) == 0 || len(protectedText) > MaxEvidenceSurfaceBytes {
 		return [32]byte{}, NewError(ErrorInvalidInput, "invalid evidence surface span input")
 	}
-	return canonical.SHA256("evidence_surface_span", 1, canonical.Map(
-		canonical.Entry("source_observation_revision_ref", canonical.String(obsID.String())),
-		canonical.Entry("canonicalization_version", canonical.Uint64(uint64(canonicalizationVersion))),
-		canonical.Entry("protected_text", canonical.String(protectedText)),
-	))
+	return codec.SHA256Canonical("evidence_surface_span", 1, struct {
+		SourceObservationRef    SourceObservationID `json:"source_observation_revision_ref"`
+		CanonicalizationVersion uint32              `json:"canonicalization_version"`
+		ProtectedText           string              `json:"protected_text"`
+	}{
+		SourceObservationRef:    obsID,
+		CanonicalizationVersion: canonicalizationVersion,
+		ProtectedText:           protectedText,
+	})
 }
 
 type SourcePayloadFingerprint struct {

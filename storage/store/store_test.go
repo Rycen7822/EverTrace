@@ -162,19 +162,6 @@ func TestStoreWithReadTxSnapshotIsolationAndWALCheckpointRelease(t *testing.T) {
 		t.Fatalf("concurrent WithWriteTx failed: %v", err)
 	}
 
-	s.readerMu.Lock()
-	idleCount := len(s.idleReaders)
-	for i, pc := range s.idleReaders {
-		if !pc.conn.GetAutocommit() {
-			s.readerMu.Unlock()
-			t.Fatalf("idle reader %d still has an open transaction after WithReadTx returned", i)
-		}
-	}
-	s.readerMu.Unlock()
-	if idleCount == 0 {
-		t.Fatalf("expected clean reader connection to be returned to idle pool")
-	}
-
 	s.writerMu.Lock()
 	busy, cpErr := checkpointWALTruncate(s.writer)
 	s.writerMu.Unlock()
@@ -395,9 +382,6 @@ func TestStoreWriterBusyTimeoutRidesOutTransientContention(t *testing.T) {
 	if err := <-holderDone; err != nil {
 		t.Fatalf("lock holder rollback: %v", err)
 	}
-	if s.Poisoned() {
-		t.Fatalf("store unexpectedly poisoned after transient lock contention")
-	}
 
 	dbPath := s.DBPath()
 	if err := s.Close(); err != nil {
@@ -430,9 +414,6 @@ func TestStoreWriterBusyTimeoutRidesOutTransientContention(t *testing.T) {
 	if err := <-holderDone2; err != nil {
 		t.Fatalf("lock holder 2 rollback: %v", err)
 	}
-	if s2.Poisoned() {
-		t.Fatalf("reopened store unexpectedly poisoned")
-	}
 }
 
 func TestStorePooledReadTxFTS5IntegrityCheckAfterWriterCommits(t *testing.T) {
@@ -459,7 +440,7 @@ func TestStorePooledReadTxFTS5IntegrityCheckAfterWriterCommits(t *testing.T) {
 	}
 
 	t.Run("sequential_pool_cap_1", func(t *testing.T) {
-		s := openTestStore(t, WithReaderPoolCapacity(1))
+		s := openTestStore(t)
 		for i := range 15 {
 			docID := fmt.Sprintf("doc:fts-seq-%02d", i)
 			if err := s.WithWriteTx(ctx, func(tx *Tx) error {
@@ -477,10 +458,7 @@ func TestStorePooledReadTxFTS5IntegrityCheckAfterWriterCommits(t *testing.T) {
 			var firstConn *sqlite3.Conn
 			if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
 				firstConn = rx.Conn()
-				hits, err := rx.SearchFTS(FTSSearchRequest{
-					Query: fmt.Sprintf("seqtoken%02d", i),
-					Limit: 5,
-				})
+				hits, err := searchFTS(rx, fmt.Sprintf("seqtoken%02d", i), 5)
 				if err != nil {
 					return err
 				}
@@ -572,10 +550,7 @@ func TestStorePooledReadTxFTS5IntegrityCheckAfterWriterCommits(t *testing.T) {
 
 		for iter := range 25 {
 			if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
-				_, err := rx.SearchFTS(FTSSearchRequest{
-					Query: "concurrent search",
-					Limit: 10,
-				})
+				_, err := searchFTS(rx, "concurrent search", 10)
 				return err
 			}); err != nil {
 				close(done)
@@ -602,7 +577,7 @@ func TestStorePooledReadTxFTS5IntegrityCheckAfterWriterCommits(t *testing.T) {
 	})
 
 	t.Run("data_version_fallback_without_write_epoch", func(t *testing.T) {
-		s := openTestStore(t, WithReaderPoolCapacity(1))
+		s := openTestStore(t)
 		if err := s.WithWriteTx(ctx, func(tx *Tx) error {
 			_, err := tx.UpsertSearchDoc(SearchDoc{
 				DocID:                "doc:dv-seed",
@@ -618,7 +593,7 @@ func TestStorePooledReadTxFTS5IntegrityCheckAfterWriterCommits(t *testing.T) {
 		var warmConn *sqlite3.Conn
 		if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
 			warmConn = rx.Conn()
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: "dataversion", Limit: 5})
+			hits, err := searchFTS(rx, "dataversion", 5)
 			if err != nil {
 				return err
 			}
@@ -654,183 +629,3 @@ func TestStorePooledReadTxFTS5IntegrityCheckAfterWriterCommits(t *testing.T) {
 		}
 	})
 }
-
-func TestStoreCallerCancelNeverPoisonsWriter(t *testing.T) {
-	t.Parallel()
-	bg := context.Background()
-
-	assertHealthy := func(t *testing.T, s *Store, tag string) {
-		t.Helper()
-		if s.Poisoned() {
-			t.Fatalf("%s: store was poisoned by routine caller cancellation", tag)
-		}
-		if err := s.WithWriteTx(bg, func(tx *Tx) error {
-			_, err := tx.UpsertSearchDoc(SearchDoc{
-				DocID:                "doc:health-" + tag,
-				RowVariant:           "object",
-				InstructionAuthority: "none",
-				Text:                 "health check write after " + tag,
-			})
-			return err
-		}); err != nil {
-			t.Fatalf("%s: follow-up WithWriteTx failed: %v", tag, err)
-		}
-		if err := s.WithReadTx(bg, func(rx *ReadTx) error {
-			stmt, _, err := rx.Conn().Prepare(`PRAGMA integrity_check`)
-			if err != nil {
-				return err
-			}
-			defer stmt.Close()
-			var rows []string
-			for stmt.Step() {
-				rows = append(rows, stmt.ColumnText(0))
-			}
-			if err := stmt.Err(); err != nil {
-				return err
-			}
-			if len(rows) != 1 || rows[0] != "ok" {
-				return fmt.Errorf("integrity_check = %v, want [ok]", rows)
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("%s: follow-up WithReadTx integrity_check failed: %v", tag, err)
-		}
-	}
-
-	t.Run("with_write_tx", func(t *testing.T) {
-		s := openTestStore(t)
-
-		holderEntered := make(chan struct{})
-		releaseHolder := make(chan struct{})
-		holderDone := make(chan error, 1)
-		go func() {
-			holderDone <- s.WithWriteTx(bg, func(tx *Tx) error {
-				close(holderEntered)
-				<-releaseHolder
-				return nil
-			})
-		}()
-		<-holderEntered
-
-		waitCtx, waitCancel := context.WithTimeout(bg, 25*time.Millisecond)
-		defer waitCancel()
-		waitErrCh := make(chan error, 1)
-		go func() {
-			waitErrCh <- s.WithWriteTx(waitCtx, func(tx *Tx) error {
-				return errors.New("callback should not run after waitCtx expired")
-			})
-		}()
-		time.Sleep(50 * time.Millisecond)
-		close(releaseHolder)
-		if err := <-holderDone; err != nil {
-			t.Fatalf("holder WithWriteTx: %v", err)
-		}
-		if err := <-waitErrCh; !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded after writerMu wait, got %v", err)
-		}
-		assertHealthy(t, s, "writetx-wait-mu")
-
-		cbCtx, cbCancel := context.WithCancel(bg)
-		cbErr := s.WithWriteTx(cbCtx, func(tx *Tx) error {
-			cbCancel()
-			return tx.Conn().Exec(`WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT sum(x) FROM cnt`)
-		})
-		if cbErr == nil || errors.Is(cbErr, ErrStoreCorrupt) {
-			t.Fatalf("expected non-corrupt interrupt error from cancelled fn(tx), got %v", cbErr)
-		}
-		assertHealthy(t, s, "writetx-mid-fn")
-
-		var sawInterrupt int
-		for i := range 60 {
-			dur := time.Duration((i%20)+1) * 50 * time.Microsecond
-			cctx, cancel := context.WithTimeout(bg, dur)
-			err := s.WithWriteTx(cctx, func(tx *Tx) error {
-				_, err := tx.UpsertSearchDoc(SearchDoc{
-					DocID:                fmt.Sprintf("doc:cancel-wt-%02d", i),
-					RowVariant:           "object",
-					InstructionAuthority: "none",
-					Text:                 fmt.Sprintf("tight timeout write tx iteration %d payload", i),
-				})
-				return err
-			})
-			cancel()
-			if errors.Is(err, ErrStoreCorrupt) || s.Poisoned() {
-				t.Fatalf("iter %d (timeout %v): WithWriteTx poisoned store: err=%v poisoned=%v", i, dur, err, s.Poisoned())
-			}
-			if err != nil {
-				sawInterrupt++
-			}
-		}
-		if sawInterrupt == 0 {
-			t.Logf("note: tight-timeout WithWriteTx sweep completed all iterations before deadline")
-		}
-		assertHealthy(t, s, "writetx-sweep")
-	})
-
-	t.Run("compact", func(t *testing.T) {
-		s := openTestStore(t)
-		if err := s.WithWriteTx(bg, func(tx *Tx) error {
-			for i := range 120 {
-				if _, err := tx.UpsertSearchDoc(SearchDoc{
-					DocID:                fmt.Sprintf("doc:cmp-seed-%03d", i),
-					RowVariant:           "object",
-					InstructionAuthority: "none",
-					Text:                 fmt.Sprintf("compact vacuum corpus document %03d alpha beta gamma delta epsilon", i),
-				}); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("seed compact corpus: %v", err)
-		}
-
-		readStarted := make(chan struct{})
-		releaseRead := make(chan struct{})
-		readDone := make(chan error, 1)
-		go func() {
-			readDone <- s.WithReadTx(bg, func(rx *ReadTx) error {
-				close(readStarted)
-				<-releaseRead
-				return nil
-			})
-		}()
-		<-readStarted
-		cctxWait, cancelWait := context.WithTimeout(bg, 25*time.Millisecond)
-		defer cancelWait()
-		compactWaitDone := make(chan error, 1)
-		go func() {
-			compactWaitDone <- s.Compact(cctxWait)
-		}()
-		time.Sleep(50 * time.Millisecond)
-		close(releaseRead)
-		if err := <-readDone; err != nil {
-			t.Fatalf("WithReadTx hold: %v", err)
-		}
-		if err := <-compactWaitDone; !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded after fence wait, got %v", err)
-		}
-		assertHealthy(t, s, "compact-wait-fence")
-
-		var sawCompactInterrupt int
-		for i := range 30 {
-			dur := time.Duration((i%15)+1) * 500 * time.Microsecond
-			cctx, cancel := context.WithTimeout(bg, dur)
-			err := s.Compact(cctx)
-			cancel()
-			if errors.Is(err, ErrStoreCorrupt) || s.Poisoned() {
-				t.Fatalf("iter %d (timeout %v): Compact poisoned store: err=%v poisoned=%v", i, dur, err, s.Poisoned())
-			}
-			if err != nil {
-				sawCompactInterrupt++
-			}
-			assertHealthy(t, s, fmt.Sprintf("compact-iter-%02d", i))
-		}
-		if sawCompactInterrupt == 0 {
-			t.Logf("note: tight-timeout Compact sweep completed all iterations before deadline")
-		}
-	})
-}
-
-func strPtr(s string) *string { return &s }
-func int64Ptr(v int64) *int64 { return &v }

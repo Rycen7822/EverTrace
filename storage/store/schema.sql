@@ -30,7 +30,7 @@ CREATE TABLE repositories (
   updated_seq               INTEGER NOT NULL,
   payload_json              TEXT NOT NULL
 );
-CREATE INDEX idx_repositories_fs  ON repositories (common_dir_dev, common_dir_ino);
+CREATE INDEX idx_repositories_fs ON repositories (common_dir_dev, common_dir_ino);
 
 CREATE TABLE worktrees (
   worktree_id                   TEXT NOT NULL,
@@ -45,24 +45,13 @@ CREATE TABLE worktrees (
   recorded_at_us                INTEGER NOT NULL,
   updated_seq                   INTEGER NOT NULL,
   payload_json                  TEXT NOT NULL,
+  snapshot_json                 TEXT,
   PRIMARY KEY (worktree_id, worktree_revision)
 );
 CREATE UNIQUE INDEX idx_worktrees_current
   ON worktrees (worktree_id) WHERE is_current = 1;
 CREATE INDEX idx_worktrees_repo_current
   ON worktrees (repository_id, updated_seq DESC, worktree_id DESC) WHERE is_current = 1;
-
-CREATE TABLE worktree_snapshots (
-  worktree_snapshot_id TEXT PRIMARY KEY,
-  worktree_id          TEXT NOT NULL,
-  repository_id        TEXT NOT NULL,
-  branch_ref           TEXT,
-  head_oid             TEXT,
-  capture_status       TEXT NOT NULL,
-  recorded_at_us       INTEGER NOT NULL,
-  updated_seq          INTEGER NOT NULL,
-  payload_json         TEXT NOT NULL
-);
 
 CREATE TABLE sessions (
   source_key                     TEXT PRIMARY KEY,
@@ -163,8 +152,6 @@ CREATE INDEX idx_source_records_repo
   ON source_records (repository_id) WHERE repository_id IS NOT NULL;
 CREATE INDEX idx_source_records_task_seq
   ON source_records (task_id, updated_seq) WHERE task_id IS NOT NULL;
-CREATE INDEX idx_source_records_seq
-  ON source_records (updated_seq);
 CREATE INDEX idx_source_records_suppression
   ON source_records (suppression_ref_hash) WHERE suppression_ref_hash IS NOT NULL;
 
@@ -181,20 +168,6 @@ CREATE TABLE tasks (
   payload_json     TEXT NOT NULL
 );
 CREATE UNIQUE INDEX idx_tasks_current ON tasks (task_id) WHERE is_current = 1;
-
-CREATE TABLE workstreams (
-  revision_id       TEXT PRIMARY KEY,
-  workstream_id     TEXT NOT NULL,
-  is_current        INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  task_id           TEXT NOT NULL,
-  repository_id     TEXT,
-  worktree_id       TEXT,
-  status            TEXT NOT NULL,
-  updated_seq       INTEGER NOT NULL,
-  payload_json      TEXT NOT NULL
-);
-CREATE UNIQUE INDEX idx_workstreams_current ON workstreams (workstream_id) WHERE is_current = 1;
-CREATE INDEX idx_workstreams_task           ON workstreams (task_id) WHERE is_current = 1;
 
 CREATE TABLE work_episodes (
   revision_id         TEXT PRIMARY KEY,
@@ -250,8 +223,6 @@ CREATE UNIQUE INDEX idx_work_bindings_current
   ON work_bindings (record_kind, object_id) WHERE is_current = 1;
 CREATE INDEX idx_work_bindings_episode
   ON work_bindings (episode_id, updated_seq DESC) WHERE episode_id IS NOT NULL;
-CREATE INDEX idx_work_bindings_repo
-  ON work_bindings (repository_id) WHERE repository_id IS NOT NULL;
 
 CREATE TABLE semantic_digests (
   semantic_digest_id TEXT PRIMARY KEY,
@@ -288,95 +259,103 @@ CREATE TABLE derivation_runs (
   usage_json          TEXT NOT NULL,
   payload_json        TEXT NOT NULL
 );
-CREATE INDEX idx_derivation_runs_ep   ON derivation_runs (episode_id, to_watermark, created_at_us DESC, derivation_run_id DESC);
-CREATE INDEX idx_derivation_runs_time ON derivation_runs (created_at_us DESC);
+CREATE INDEX idx_derivation_runs_ep ON derivation_runs (episode_id, to_watermark, created_at_us DESC, derivation_run_id DESC);
 
 CREATE TABLE atoms (
-  revision_id        TEXT PRIMARY KEY,
-  atom_id            TEXT NOT NULL,
-  is_current         INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  parent_revision_id TEXT,
-  kind               TEXT NOT NULL,
-  scope_kind         TEXT NOT NULL,
-  repository_id      TEXT,
-  worktree_id        TEXT,
-  task_id            TEXT,
-  lifecycle_status   TEXT NOT NULL,
-  epistemic_status   TEXT NOT NULL,
-  authority          TEXT NOT NULL,
-  support_state      TEXT,
-  subject            TEXT NOT NULL,
-  predicate          TEXT NOT NULL,
-  text               TEXT NOT NULL,
-  created_at_us      INTEGER NOT NULL,
-  occurred_at_us     INTEGER NOT NULL,
-  ingested_at_us     INTEGER NOT NULL,
-  updated_seq        INTEGER NOT NULL,
-  payload_json       TEXT NOT NULL
+  revision_id             TEXT PRIMARY KEY,
+  atom_id                 TEXT NOT NULL,
+  is_current              INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
+  parent_revision_id      TEXT,
+  kind                    TEXT NOT NULL,
+  scope_kind              TEXT NOT NULL,
+  repository_id           TEXT,
+  worktree_id             TEXT,
+  task_id                 TEXT,
+  lifecycle_status        TEXT NOT NULL,
+  epistemic_status        TEXT NOT NULL,
+  authority               TEXT NOT NULL,
+  support_state           TEXT,
+  subject                 TEXT NOT NULL,
+  predicate               TEXT NOT NULL,
+  text                    TEXT NOT NULL,
+  created_at_us           INTEGER NOT NULL,
+  occurred_at_us          INTEGER NOT NULL,
+  ingested_at_us          INTEGER NOT NULL,
+  updated_seq             INTEGER NOT NULL,
+  payload_json            TEXT NOT NULL,
+  vitality_state          TEXT NOT NULL DEFAULT 'active' CHECK (vitality_state IN ('active', 'fading', 'dormant')),
+  last_strong_use_at_us   INTEGER NOT NULL DEFAULT 0,
+  strong_use_count        INTEGER NOT NULL DEFAULT 0,
+  last_weak_hit_at_us     INTEGER NOT NULL DEFAULT 0,
+  weak_streak             INTEGER NOT NULL DEFAULT 0,
+  last_corroborated_at_us INTEGER NOT NULL DEFAULT 0,
+  manual_wake_at_us       INTEGER NOT NULL DEFAULT 0,
+  dormant_at_us           INTEGER,
+  dormant_reason          TEXT,
+  fade_multiplier_bps     INTEGER NOT NULL DEFAULT 10000 CHECK (fade_multiplier_bps BETWEEN 0 AND 10000),
+  vitality_updated_at_us  INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX idx_atoms_current ON atoms (atom_id) WHERE is_current = 1;
 CREATE INDEX idx_atoms_history        ON atoms (atom_id, updated_seq DESC, revision_id ASC);
-CREATE INDEX idx_atoms_browse_seq     ON atoms (updated_seq DESC, revision_id ASC) WHERE is_current = 1;
-CREATE INDEX idx_atoms_browse_event   ON atoms (occurred_at_us DESC, updated_seq DESC, revision_id ASC) WHERE is_current = 1;
 CREATE INDEX idx_atoms_scope_repo     ON atoms (repository_id, updated_seq DESC) WHERE is_current = 1 AND repository_id IS NOT NULL;
 
 CREATE TABLE procedures (
-  revision_id       TEXT PRIMARY KEY,
-  procedure_id      TEXT NOT NULL,
-  is_current        INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  scope_kind        TEXT NOT NULL,
-  repository_id     TEXT,
-  worktree_id       TEXT,
-  publication_state TEXT NOT NULL,
-  support_state     TEXT,
-  title             TEXT NOT NULL,
-  summary           TEXT NOT NULL,
-  created_at_us     INTEGER NOT NULL,
-  occurred_at_us    INTEGER NOT NULL,
-  ingested_at_us    INTEGER NOT NULL,
-  updated_seq       INTEGER NOT NULL,
-  payload_json      TEXT NOT NULL
+  revision_id             TEXT PRIMARY KEY,
+  procedure_id            TEXT NOT NULL,
+  is_current              INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
+  scope_kind              TEXT NOT NULL,
+  repository_id           TEXT,
+  worktree_id             TEXT,
+  publication_state       TEXT NOT NULL,
+  support_state           TEXT,
+  title                   TEXT NOT NULL,
+  summary                 TEXT NOT NULL,
+  created_at_us           INTEGER NOT NULL,
+  occurred_at_us          INTEGER NOT NULL,
+  ingested_at_us          INTEGER NOT NULL,
+  updated_seq             INTEGER NOT NULL,
+  payload_json            TEXT NOT NULL,
+  state_events_json       TEXT NOT NULL DEFAULT '[]',
+  vitality_state          TEXT NOT NULL DEFAULT 'active' CHECK (vitality_state IN ('active', 'fading', 'dormant')),
+  last_strong_use_at_us   INTEGER NOT NULL DEFAULT 0,
+  strong_use_count        INTEGER NOT NULL DEFAULT 0,
+  last_weak_hit_at_us     INTEGER NOT NULL DEFAULT 0,
+  weak_streak             INTEGER NOT NULL DEFAULT 0,
+  last_corroborated_at_us INTEGER NOT NULL DEFAULT 0,
+  manual_wake_at_us       INTEGER NOT NULL DEFAULT 0,
+  dormant_at_us           INTEGER,
+  dormant_reason          TEXT,
+  fade_multiplier_bps     INTEGER NOT NULL DEFAULT 10000 CHECK (fade_multiplier_bps BETWEEN 0 AND 10000),
+  vitality_updated_at_us  INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX idx_procedures_current ON procedures (procedure_id) WHERE is_current = 1;
 CREATE INDEX idx_procedures_history        ON procedures (procedure_id, updated_seq DESC, revision_id ASC);
-CREATE INDEX idx_procedures_browse_seq     ON procedures (updated_seq DESC, revision_id ASC) WHERE is_current = 1;
-CREATE INDEX idx_procedures_scope_repo     ON procedures (repository_id, publication_state) WHERE is_current = 1;
-
-CREATE TABLE procedure_state_events (
-  state_event_id        TEXT PRIMARY KEY,
-  procedure_revision_id TEXT NOT NULL,
-  from_state            TEXT,
-  to_state              TEXT NOT NULL,
-  reason                TEXT NOT NULL,
-  resume_state          TEXT,
-  is_current            INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  created_at_us         INTEGER NOT NULL,
-  updated_seq           INTEGER NOT NULL,
-  payload_json          TEXT NOT NULL
-);
-CREATE INDEX idx_proc_state_rev ON procedure_state_events (procedure_revision_id, updated_seq DESC);
 
 CREATE TABLE proposals (
-  proposal_revision_id  TEXT PRIMARY KEY,
-  proposal_id           TEXT NOT NULL,
-  is_current            INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  target_kind           TEXT NOT NULL,
-  target_id             TEXT,
-  base_revision_id      TEXT,
-  operation             TEXT NOT NULL,
-  status                TEXT NOT NULL,
-  created_by            TEXT NOT NULL,
-  acceptance_authority  TEXT,
-  review_reason         TEXT,
-  scope_kind            TEXT,
-  repository_id         TEXT,
-  worktree_id           TEXT,
-  task_id               TEXT,
-  created_at_us         INTEGER NOT NULL,
-  occurred_at_us        INTEGER NOT NULL,
-  ingested_at_us        INTEGER NOT NULL,
-  updated_seq           INTEGER NOT NULL,
-  payload_json          TEXT NOT NULL
+  proposal_revision_id    TEXT PRIMARY KEY,
+  proposal_id             TEXT NOT NULL,
+  is_current              INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
+  target_kind             TEXT NOT NULL,
+  target_id               TEXT,
+  base_revision_id        TEXT,
+  operation               TEXT NOT NULL,
+  status                  TEXT NOT NULL,
+  created_by              TEXT NOT NULL,
+  acceptance_authority    TEXT,
+  review_reason           TEXT,
+  scope_kind              TEXT,
+  repository_id           TEXT,
+  worktree_id             TEXT,
+  task_id                 TEXT,
+  created_at_us           INTEGER NOT NULL,
+  occurred_at_us          INTEGER NOT NULL,
+  ingested_at_us          INTEGER NOT NULL,
+  updated_seq             INTEGER NOT NULL,
+  payload_json            TEXT NOT NULL,
+  deep_dream_ignore_count INTEGER NOT NULL DEFAULT 0,
+  recurrence_count        INTEGER NOT NULL DEFAULT 0,
+  last_recurred_at_us     INTEGER NOT NULL DEFAULT 0,
+  audit_updated_at_us     INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX idx_proposals_current ON proposals (proposal_id) WHERE is_current = 1;
 CREATE INDEX idx_proposals_history        ON proposals (proposal_id, updated_seq DESC, proposal_revision_id ASC);
@@ -384,7 +363,6 @@ CREATE INDEX idx_proposals_inbox          ON proposals (updated_seq DESC, propos
   WHERE is_current = 1 AND status IN ('pending', 'deferred');
 CREATE INDEX idx_proposals_auto_accept    ON proposals (proposal_revision_id DESC)
   WHERE status = 'accepted' AND acceptance_authority IN ('core_automatic', 'objective_evidence', 'deep_dream_descriptive');
-CREATE INDEX idx_proposals_target         ON proposals (target_id) WHERE target_id IS NOT NULL;
 
 CREATE TABLE core_memberships (
   membership_revision_id TEXT PRIMARY KEY,
@@ -490,35 +468,7 @@ CREATE TABLE search_vectors (
   vec_sq8       BLOB NOT NULL CHECK (length(vec_sq8) = dimension),
   updated_at_us INTEGER NOT NULL
 );
-CREATE INDEX idx_search_vectors_model_scope
-  ON search_vectors (model, dimension, object_kind, repository_id, worktree_id, task_id);
-
-CREATE TABLE memory_vitality (
-  object_kind             TEXT NOT NULL CHECK (object_kind IN ('atom', 'procedure')),
-  object_id               TEXT NOT NULL,
-  state                   TEXT NOT NULL CHECK (state IN ('active', 'fading', 'dormant')),
-  last_strong_use_at_us   INTEGER NOT NULL DEFAULT 0,
-  strong_use_count        INTEGER NOT NULL DEFAULT 0,
-  last_weak_hit_at_us     INTEGER NOT NULL DEFAULT 0,
-  weak_streak             INTEGER NOT NULL DEFAULT 0,
-  last_corroborated_at_us INTEGER NOT NULL DEFAULT 0,
-  manual_wake_at_us       INTEGER NOT NULL DEFAULT 0,
-  dormant_at_us           INTEGER,
-  dormant_reason          TEXT,
-  fade_multiplier_bps     INTEGER NOT NULL DEFAULT 10000 CHECK (fade_multiplier_bps BETWEEN 0 AND 10000),
-  updated_at_us           INTEGER NOT NULL,
-  PRIMARY KEY (object_kind, object_id)
-) WITHOUT ROWID;
-CREATE INDEX idx_memory_vitality_state ON memory_vitality (state, object_kind);
-
-CREATE TABLE proposal_audits (
-  proposal_id             TEXT PRIMARY KEY,
-  proposal_revision_id    TEXT NOT NULL,
-  deep_dream_ignore_count INTEGER NOT NULL DEFAULT 0,
-  recurrence_count        INTEGER NOT NULL DEFAULT 0,
-  last_recurred_at_us     INTEGER NOT NULL DEFAULT 0,
-  updated_at_us           INTEGER NOT NULL
-) WITHOUT ROWID;
+CREATE INDEX idx_search_vectors_model_dim ON search_vectors (model, dimension);
 
 CREATE TABLE deep_dream_negative_pairs (
   pair_key      TEXT PRIMARY KEY,

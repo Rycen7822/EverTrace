@@ -33,34 +33,6 @@ func BindNullText(s *sqlite3.Stmt, i int, v *string) {
 		s.BindText(i, *v)
 	}
 }
-func BindNullInt64(s *sqlite3.Stmt, i int, v *int64) {
-	if v == nil {
-		s.BindNull(i)
-	} else {
-		s.BindInt64(i, *v)
-	}
-}
-func BindNullBlob(s *sqlite3.Stmt, i int, v []byte) {
-	if v == nil {
-		s.BindNull(i)
-	} else {
-		s.BindBlob(i, v)
-	}
-}
-func BindBool(s *sqlite3.Stmt, i int, v bool) {
-	if v {
-		s.BindInt64(i, 1)
-	} else {
-		s.BindInt64(i, 0)
-	}
-}
-func BindNullBool(s *sqlite3.Stmt, i int, v *bool) {
-	if v == nil {
-		s.BindNull(i)
-	} else {
-		BindBool(s, i, *v)
-	}
-}
 
 func BindArgs(stmt *sqlite3.Stmt, args ...any) error {
 	for i, a := range args {
@@ -77,15 +49,33 @@ func BindArgs(stmt *sqlite3.Stmt, args ...any) error {
 		case int64:
 			stmt.BindInt64(idx, v)
 		case *int64:
-			BindNullInt64(stmt, idx, v)
+			if v == nil {
+				stmt.BindNull(idx)
+			} else {
+				stmt.BindInt64(idx, *v)
+			}
 		case float64:
 			stmt.BindFloat(idx, v)
 		case bool:
-			BindBool(stmt, idx, v)
+			if v {
+				stmt.BindInt64(idx, 1)
+			} else {
+				stmt.BindInt64(idx, 0)
+			}
 		case *bool:
-			BindNullBool(stmt, idx, v)
+			if v == nil {
+				stmt.BindNull(idx)
+			} else if *v {
+				stmt.BindInt64(idx, 1)
+			} else {
+				stmt.BindInt64(idx, 0)
+			}
 		case []byte:
-			BindNullBlob(stmt, idx, v)
+			if v == nil {
+				stmt.BindNull(idx)
+			} else {
+				stmt.BindBlob(idx, v)
+			}
 		default:
 			return fmt.Errorf("%w: %T at arg %d", ErrUnsupportedArg, a, idx)
 		}

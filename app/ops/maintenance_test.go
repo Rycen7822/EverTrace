@@ -17,6 +17,7 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
+	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 )
 
@@ -486,7 +487,8 @@ func TestMaintenanceTwoPhasePurgeRepositoryBlockersAndConfirmation(t *testing.T)
 	mustPurgeRepo(t, env.svc, repoTarget, 1, blockedPrev.Preview.DeletionGeneration, blockedPrev.Frontier, ipc.HumanActionUnavailable)
 
 	maintWriteTx(t, env.store, func(tx *store.Tx) error {
-		return tx.DeleteRelation("atom_derived_from", globalAtomRev.String(), atomRev.String())
+		return sqlite.Exec(tx.Conn(), `DELETE FROM relations WHERE relation_kind = ? AND source_id = ? AND target_id = ?`,
+			"atom_derived_from", globalAtomRev.String(), atomRev.String())
 	})
 
 	cleanPrev, err := env.svc.PurgePreview(ctx, repoTarget, 1)

@@ -1,7 +1,6 @@
 package model
 
 import (
-	"fmt"
 	"math"
 	"strings"
 
@@ -72,6 +71,15 @@ const (
 	EventTimeRecordedAtFallback EventTimeProvenanceKind = "recorded_at_fallback"
 )
 
+func (k *EventTimeProvenanceKind) UnmarshalText(b []byte) error {
+	v := EventTimeProvenanceKind(b)
+	if v != EventTimeSourceTimestamp && v != EventTimeRecordedAtFallback {
+		return NewError(ErrorInvalidInput, "invalid event_time_provenance kind")
+	}
+	*k = v
+	return nil
+}
+
 type EventTimeProvenance struct {
 	Kind             EventTimeProvenanceKind `json:"kind"`
 	UTCOffsetSeconds int32                   `json:"utc_offset_seconds,omitempty"`
@@ -114,66 +122,6 @@ func (p EventTimeProvenance) Validate(eventTimeUS, recordedAtUS int64) error {
 		return nil
 	default:
 		return NewError(ErrorInvalidInput, "invalid event_time_provenance kind")
-	}
-}
-
-func (p EventTimeProvenance) MarshalJSON() ([]byte, error) {
-	switch p.Kind {
-	case EventTimeSourceTimestamp:
-		return codec.MarshalCanonical(struct {
-			Kind             EventTimeProvenanceKind `json:"kind"`
-			UTCOffsetSeconds int32                   `json:"utc_offset_seconds"`
-			PrecisionUS      uint32                  `json:"precision_us"`
-			UncertaintyUS    *uint64                 `json:"uncertainty_us,omitempty"`
-		}{
-			Kind:             p.Kind,
-			UTCOffsetSeconds: p.UTCOffsetSeconds,
-			PrecisionUS:      p.PrecisionUS,
-			UncertaintyUS:    p.UncertaintyUS,
-		})
-	case EventTimeRecordedAtFallback:
-		return codec.MarshalCanonical(struct {
-			Kind EventTimeProvenanceKind `json:"kind"`
-		}{Kind: p.Kind})
-	default:
-		return nil, NewError(ErrorInvalidInput, "invalid event_time_provenance kind")
-	}
-}
-
-func (p *EventTimeProvenance) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "kind")
-	if err != nil {
-		return err
-	}
-	switch EventTimeProvenanceKind(tag) {
-	case EventTimeSourceTimestamp:
-		var v struct {
-			Kind             EventTimeProvenanceKind `json:"kind"`
-			UTCOffsetSeconds int32                   `json:"utc_offset_seconds"`
-			PrecisionUS      uint32                  `json:"precision_us"`
-			UncertaintyUS    *uint64                 `json:"uncertainty_us"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*p = EventTimeProvenance{
-			Kind:             EventTimeSourceTimestamp,
-			UTCOffsetSeconds: v.UTCOffsetSeconds,
-			PrecisionUS:      v.PrecisionUS,
-			UncertaintyUS:    v.UncertaintyUS,
-		}
-		return nil
-	case EventTimeRecordedAtFallback:
-		var v struct {
-			Kind EventTimeProvenanceKind `json:"kind"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*p = EventTimeProvenance{Kind: EventTimeRecordedAtFallback}
-		return nil
-	default:
-		return fmt.Errorf("%w: kind=%q", codec.ErrUnknownDiscriminator, tag)
 	}
 }
 

@@ -1089,7 +1089,7 @@ func isEpisodeScopeOrSourceBlockedInReader(
 	if ep.WorkstreamID != "" {
 		if err := sqlite.ForEach(
 			rx.Conn(),
-			`SELECT repository_id, worktree_id, task_id FROM workstreams WHERE workstream_id = ?`,
+			`SELECT repository_id, worktree_id, task_id FROM work_episodes WHERE episode_id = ? AND boundary_status = 'workstream'`,
 			func(stmt *sqlite3.Stmt) error {
 				if r := sqlite.ScanNullText(stmt, 0); r != nil && *r != "" {
 					repos = append(repos, *r)

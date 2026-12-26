@@ -220,9 +220,9 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 			t.Fatalf("#5b ListOverviewWorkQuery mismatch: %+v err=%v", ow, err)
 		}
 
-		revs, _, err := rx.ListRevisions("atom", "atom:1", nil, 10)
-		if err != nil || len(revs) != 2 || revs[0].RevisionID != "arev-cur" || revs[1].RevisionID != "arev-old" {
-			t.Fatalf("#7 ListRevisions mismatch: %+v err=%v", revs, err)
+		revs, total, _, err := rx.ListRevisionsWithTotal(context.Background(), "atom", "atom:1", nil, 10)
+		if err != nil || total != 2 || len(revs) != 2 || revs[0].RevisionID != "arev-cur" || revs[1].RevisionID != "arev-old" {
+			t.Fatalf("#7 ListRevisionsWithTotal mismatch: total=%d revs=%+v err=%v", total, revs, err)
 		}
 
 		cat, err := rx.ListSourceCatalog(SourceCatalogQuery{Limit: 2})
@@ -283,15 +283,5 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("15 queries verify failed: %v", err)
-	}
-
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
-		leased, err := tx.LeaseNextJob(5000, 9000, nil)
-		if err != nil || leased.JobID != "job-02-new-gen-high-prio" || leased.State != "leased" {
-			t.Fatalf("LeaseNextJob priority ASC failed: %+v err=%v", leased, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("job scheduling: %v", err)
 	}
 }

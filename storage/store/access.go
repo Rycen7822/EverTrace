@@ -12,6 +12,14 @@ func (r *ReadTx) IsRepositoryReadable(repoID string) (bool, error) {
 	return !blocked, err
 }
 
+// CheckScopeAccess verifies repository/worktree/task-closure readability on any Reader (shared GOV-B3 helper).
+func CheckScopeAccess(r Reader, repoID, worktreeID, taskID string) (bool, error) {
+	if r == nil {
+		return true, nil
+	}
+	return r.readTx().IsScopeReadable(repoID, worktreeID, taskID)
+}
+
 func (r *ReadTx) IsScopeReadable(repoID, worktreeID, taskID string) (bool, error) {
 	if repoID != "" {
 		ok, err := r.IsRepositoryReadable(repoID)
@@ -126,7 +134,7 @@ func (r *ReadTx) IsSessionReadable(sessionID, srcInstID string) (bool, error) {
 		       COALESCE(ws.repository_id, ''), COALESCE(ws.worktree_id, '')
 		FROM episode_sessions es
 		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
-		LEFT JOIN workstreams ws ON ws.workstream_id = e.workstream_id AND ws.is_current = 1
+		LEFT JOIN work_episodes ws ON ws.episode_id = e.workstream_id AND ws.is_current = 1 AND ws.boundary_status = 'workstream'
 		WHERE es.session_id = ? AND e.lifecycle_status <> 'superseded'
 	`, func(stmt *sqlite3.Stmt) (epScopeRow, error) {
 		return epScopeRow{

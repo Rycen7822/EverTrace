@@ -55,15 +55,6 @@ func ReadNoEINTR(fd int, buf []byte) (int, error) {
 	}
 }
 
-func PreadNoEINTR(fd int, buf []byte, offset int64) (int, error) {
-	for {
-		n, err := unix.Pread(fd, buf, offset)
-		if !errors.Is(err, unix.EINTR) {
-			return n, err
-		}
-	}
-}
-
 func WriteAllFD(fd int, buf []byte) error {
 	for len(buf) > 0 {
 		n, err := unix.Write(fd, buf)
@@ -112,15 +103,6 @@ func FchmodNoEINTR(fd int, mode uint32) error {
 func RenameatNoEINTR(oldDirFD int, oldPath string, newDirFD int, newPath string) error {
 	for {
 		err := unix.Renameat(oldDirFD, oldPath, newDirFD, newPath)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
-func Renameat2NoEINTR(oldDirFD int, oldPath string, newDirFD int, newPath string, flags uint) error {
-	for {
-		err := unix.Renameat2(oldDirFD, oldPath, newDirFD, newPath, flags)
 		if !errors.Is(err, unix.EINTR) {
 			return err
 		}

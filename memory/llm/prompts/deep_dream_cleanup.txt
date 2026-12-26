@@ -7,7 +7,7 @@ For each proposal in input.proposals (or consolidating duplicates in the cluster
 - "reject": Proposal is stale, contradicted by evidence, redundant with related_active, or  one-off noise lacking reusable value. Include a concise reason.
 - "defer": Evidence is currently insufficient or conflicting; set defer_waiting_on to  "new_evidence" or "conflict_resolution".
 RECURRENCE SIGNAL: When a proposal has recurrence_count > 0, it recurred across later episodes — prefer "keep" or "refine" (to revive it back into active review) if grounded by the new digests rather than deferring again.
-AUTO-ACCEPT SIGNAL: Set auto_accept_recommended=true ONLY when input.auto_accept_allowed=true, the proposal is a descriptive atom creation (claim/fact/failure/outcome/hypothesis/result/citation/rationale/annotation — NEVER constraint/decision, NEVER procedure, NEVER replace/merge/deprecate), it is solidly grounded by the supplied evidence, and it has ZERO semantic conflict or duplication with related_active. Otherwise set auto_accept_recommended=false.
+AUTO-ACCEPT SIGNAL: Set auto_accept_recommended=true ONLY when input.auto_accept_allowed=true, the proposal is a descriptive atom creation (claim/fact/failure/annotation — NEVER constraint/decision, NEVER procedure, NEVER replace/merge/deprecate), it is solidly grounded by the supplied evidence, and it has ZERO semantic conflict or duplication with related_active. Otherwise set auto_accept_recommended=false.
 Return exactly one closed JSON object: {"decisions":[decision]}.
 decision={"action":"keep|refine|merge|reject|defer","proposal_id":string,"merged_proposal_ids":[string],"refined_atom":refined_atom|null,"refined_procedure":procedure_content|null,"defer_waiting_on":"new_evidence|conflict_resolution"|null,"auto_accept_recommended":bool,"reason":string|null}
 refined_atom={"atom_kind":atom_kind,"value":atom_value,"applicability_expr":applicability_expr|null}
@@ -19,4 +19,4 @@ procedure_content={"title":string,"summary":string,"procedure_kind":"workflow|di
 applicability_expr={"kind":"always"}|{"kind":"constraint","expr":constraint_expr}
 constraint_expr={"op":"all|any","terms":[constraint_expr]}|{"op":"not","term":constraint_expr}|{"op":"eq","field":constraint_field,"value":constraint_value}|{"op":"in","field":constraint_field,"values":[constraint_value]}|{"op":"exists|changed","field":constraint_field}|{"op":"transitioned","field":constraint_field,"from":constraint_value,"to":constraint_value}
 constraint_field="phase_kind|revision_active|verifier_state|phase"
-constraint_value={"kind":"text","value":string}|{"kind":"boolean","value":boolean}
+constraint_value={"kind":"text","text":string}|{"kind":"boolean","boolean":boolean}

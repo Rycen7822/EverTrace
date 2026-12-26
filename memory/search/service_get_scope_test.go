@@ -2,6 +2,7 @@ package search
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"testing"
@@ -58,7 +59,7 @@ func seedEditSurfaceRow(
 			ObservationRole:      "tool",
 			ArchiveMode:          "full",
 			SourceSequence:       seq,
-			CasRef:               model.CasIDFromDigest(d).String(),
+			CasRef:               "cas:" + hex.EncodeToString(d[:]),
 			ProtectedLength:      int64(len(surface)),
 			OriginalLength:       int64(len(surface)),
 			EventTimeUS:          seq * 1_000,

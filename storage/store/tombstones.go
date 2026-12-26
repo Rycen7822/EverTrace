@@ -4,8 +4,105 @@ import (
 	"encoding/json"
 	"sort"
 
+	"evertrace/core/model"
+	"evertrace/storage/sqlite"
 	"github.com/ncruces/go-sqlite3"
 )
+
+type DeletionAdmissionKind string
+
+const (
+	DeletionAdmitAllow              DeletionAdmissionKind = "allow"
+	DeletionAdmitBlockedDeleted     DeletionAdmissionKind = "blocked_deleted"
+	DeletionAdmitBlockedSuppressed  DeletionAdmissionKind = "blocked_suppressed"
+	DeletionAdmitHistoricalConflict DeletionAdmissionKind = "historical_conflict"
+)
+
+type DeletionAdmissionResult struct {
+	Kind                   DeletionAdmissionKind
+	MatchedDeletion        *ObjectDeletion
+	MatchedSuppressionHash string
+}
+
+// ClassifyDeletionAdmission checks object_deletions (4-hash anti-resurrection guards) and suppression_hashes (shared GOV-B1 helper).
+func ClassifyDeletionAdmission(
+	r Reader,
+	targetKind, targetID string,
+	guards model.ObjectDeletionGuards,
+	cohortHashes []string,
+) (DeletionAdmissionResult, error) {
+	if r == nil || r.Conn() == nil {
+		return DeletionAdmissionResult{Kind: DeletionAdmitAllow}, nil
+	}
+	conn := r.Conn()
+	if targetKind != "" && targetID != "" {
+		del, err := queryOne(conn, `
+			SELECT target_kind, target_id, phase, deletion_generation, purge_job_id, purge_job_audit_ref,
+			       semantic_kind_hash, canonical_payload_hash, scope_identity_hash, source_derivation_guard_hash,
+			       exact_revision_ids_json, recorded_at_us, updated_seq, payload_json
+			FROM object_deletions WHERE target_kind = ? AND target_id = ?`,
+			scanObjectDeletion, targetKind, targetID)
+		if err == nil {
+			return DeletionAdmissionResult{Kind: DeletionAdmitBlockedDeleted, MatchedDeletion: &del}, nil
+		}
+		if err != ErrNotFound {
+			return DeletionAdmissionResult{}, err
+		}
+	}
+	if len(cohortHashes) > 0 {
+		unique := uniqueStrings(cohortHashes)
+		for _, h := range unique {
+			found, err := querySingleInt64(conn, `SELECT COUNT(*) FROM suppression_hashes WHERE ref_hash = ?`, h)
+			if err != nil {
+				return DeletionAdmissionResult{}, err
+			}
+			if found > 0 {
+				return DeletionAdmissionResult{Kind: DeletionAdmitBlockedSuppressed, MatchedSuppressionHash: h}, nil
+			}
+		}
+	}
+	if guards.SemanticKindHash != "" && guards.CanonicalPayloadHash != "" && guards.ScopeIdentityHash != "" {
+		dels, err := queryAll(conn, `
+			SELECT target_kind, target_id, phase, deletion_generation, purge_job_id, purge_job_audit_ref,
+			       semantic_kind_hash, canonical_payload_hash, scope_identity_hash, source_derivation_guard_hash,
+			       exact_revision_ids_json, recorded_at_us, updated_seq, payload_json
+			FROM object_deletions
+			WHERE semantic_kind_hash = ? AND canonical_payload_hash = ? AND scope_identity_hash = ?
+			ORDER BY deletion_generation ASC`,
+			scanObjectDeletion, guards.SemanticKindHash, guards.CanonicalPayloadHash, guards.ScopeIdentityHash)
+		if err != nil {
+			return DeletionAdmissionResult{}, err
+		}
+		for i := range dels {
+			if guards.SourceDerivationGuardHash != "" && dels[i].SourceDerivationGuardHash == guards.SourceDerivationGuardHash {
+				return DeletionAdmissionResult{Kind: DeletionAdmitBlockedDeleted, MatchedDeletion: &dels[i]}, nil
+			}
+		}
+		if len(dels) > 0 {
+			return DeletionAdmissionResult{Kind: DeletionAdmitHistoricalConflict, MatchedDeletion: &dels[0]}, nil
+		}
+	}
+	return DeletionAdmissionResult{Kind: DeletionAdmitAllow}, nil
+}
+
+func scanObjectDeletion(stmt *sqlite3.Stmt) (ObjectDeletion, error) {
+	return ObjectDeletion{
+		TargetKind:                stmt.ColumnText(0),
+		TargetID:                  stmt.ColumnText(1),
+		Phase:                     stmt.ColumnText(2),
+		DeletionGeneration:        stmt.ColumnInt64(3),
+		PurgeJobID:                stmt.ColumnText(4),
+		PurgeJobAuditRef:          sqlite.ScanNullText(stmt, 5),
+		SemanticKindHash:          stmt.ColumnText(6),
+		CanonicalPayloadHash:      stmt.ColumnText(7),
+		ScopeIdentityHash:         stmt.ColumnText(8),
+		SourceDerivationGuardHash: stmt.ColumnText(9),
+		ExactRevisionIDsJSON:      stmt.ColumnText(10),
+		RecordedAtUS:              stmt.ColumnInt64(11),
+		UpdatedSeq:                stmt.ColumnInt64(12),
+		PayloadJSON:               stmt.ColumnText(13),
+	}, nil
+}
 
 func (r *ReadTx) ListObjectDeletions() ([]ObjectDeletion, error) {
 	return listObjectDeletionsConn(r.conn)
@@ -31,24 +128,7 @@ func listObjectDeletionsConn(conn *sqlite3.Conn) ([]ObjectDeletion, error) {
 		       exact_revision_ids_json, recorded_at_us, updated_seq, payload_json
 		FROM object_deletions
 		ORDER BY deletion_generation ASC
-	`, func(stmt *sqlite3.Stmt) (ObjectDeletion, error) {
-		return ObjectDeletion{
-			TargetKind:                stmt.ColumnText(0),
-			TargetID:                  stmt.ColumnText(1),
-			Phase:                     stmt.ColumnText(2),
-			DeletionGeneration:        stmt.ColumnInt64(3),
-			PurgeJobID:                stmt.ColumnText(4),
-			PurgeJobAuditRef:          scanNullText(stmt, 5),
-			SemanticKindHash:          stmt.ColumnText(6),
-			CanonicalPayloadHash:      stmt.ColumnText(7),
-			ScopeIdentityHash:         stmt.ColumnText(8),
-			SourceDerivationGuardHash: stmt.ColumnText(9),
-			ExactRevisionIDsJSON:      stmt.ColumnText(10),
-			RecordedAtUS:              stmt.ColumnInt64(11),
-			UpdatedSeq:                stmt.ColumnInt64(12),
-			PayloadJSON:               stmt.ColumnText(13),
-		}, nil
-	})
+	`, scanObjectDeletion)
 }
 
 func listScopePurgesConn(conn *sqlite3.Conn) ([]ScopePurge, error) {
@@ -67,7 +147,7 @@ func listScopePurgesConn(conn *sqlite3.Conn) ([]ScopePurge, error) {
 			DeletionGeneration:   stmt.ColumnInt64(4),
 			NextOrdinal:          stmt.ColumnInt64(5),
 			PurgeJobID:           stmt.ColumnText(6),
-			TerminalAuditRef:     scanNullText(stmt, 7),
+			TerminalAuditRef:     sqlite.ScanNullText(stmt, 7),
 			RecordedAtUS:         stmt.ColumnInt64(8),
 			UpdatedSeq:           stmt.ColumnInt64(9),
 			PayloadJSON:          stmt.ColumnText(10),
@@ -87,56 +167,20 @@ func listSuppressionHashesConn(conn *sqlite3.Conn) ([]SuppressionHash, error) {
 }
 
 func deleteSearchDocsConnWhere(conn *sqlite3.Conn, whereSQL string, args []any) (int, error) {
-	stmt, _, err := conn.Prepare(`SELECT rowid, doc_id FROM search_docs WHERE ` + whereSQL)
-	if err != nil {
-		return 0, err
-	}
-	if err := bindAnyArgs(stmt, args); err != nil {
-		stmt.Close()
-		return 0, err
-	}
 	type pair struct {
 		rowID int64
 		docID string
 	}
-	var pairs []pair
-	for stmt.Step() {
-		pairs = append(pairs, pair{rowID: stmt.ColumnInt64(0), docID: stmt.ColumnText(1)})
-	}
-	if err := stmt.Err(); err != nil {
-		stmt.Close()
+	pairs, err := sqlite.QueryAll(conn, `SELECT rowid, doc_id FROM search_docs WHERE `+whereSQL,
+		func(stmt *sqlite3.Stmt) (pair, error) { return pair{stmt.ColumnInt64(0), stmt.ColumnText(1)}, nil }, args...)
+	if err != nil || len(pairs) == 0 {
 		return 0, err
 	}
-	stmt.Close()
-	if len(pairs) == 0 {
-		return 0, nil
-	}
-
-	ftsDel, _, err := conn.Prepare(`DELETE FROM search_fts WHERE rowid = ?`)
-	if err != nil {
-		return 0, err
-	}
-	defer ftsDel.Close()
-
-	docDel, _, err := conn.Prepare(`DELETE FROM search_docs WHERE doc_id = ?`)
-	if err != nil {
-		return 0, err
-	}
-	defer docDel.Close()
-
 	for _, p := range pairs {
-		ftsDel.BindInt64(1, p.rowID)
-		if err := ftsDel.Exec(); err != nil {
+		if err := sqlite.Exec(conn, `DELETE FROM search_fts WHERE rowid = ?`, p.rowID); err != nil {
 			return 0, err
 		}
-		if err := ftsDel.Reset(); err != nil {
-			return 0, err
-		}
-		docDel.BindText(1, p.docID)
-		if err := docDel.Exec(); err != nil {
-			return 0, err
-		}
-		if err := docDel.Reset(); err != nil {
+		if err := sqlite.Exec(conn, `DELETE FROM search_docs WHERE doc_id = ?`, p.docID); err != nil {
 			return 0, err
 		}
 	}
@@ -144,55 +188,33 @@ func deleteSearchDocsConnWhere(conn *sqlite3.Conn, whereSQL string, args []any) 
 }
 
 func queryStringColumn(conn *sqlite3.Conn, q string, args ...any) ([]string, error) {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, err
-	}
 	out := make([]string, 0)
-	for stmt.Step() {
+	err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 		if stmt.ColumnType(0) != sqlite3.NULL {
 			out = append(out, stmt.ColumnText(0))
 		}
-	}
-	return out, stmt.Err()
+		return nil
+	}, args...)
+	return out, err
 }
 
 func queryStringPairs(conn *sqlite3.Conn, q string, args ...any) ([]string, []string, error) {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, nil, err
-	}
 	var c0, c1 []string
-	for stmt.Step() {
+	err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 		if stmt.ColumnType(0) != sqlite3.NULL {
 			c0 = append(c0, stmt.ColumnText(0))
 		}
 		if stmt.ColumnType(1) != sqlite3.NULL {
 			c1 = append(c1, stmt.ColumnText(1))
 		}
-	}
-	return c0, c1, stmt.Err()
+		return nil
+	}, args...)
+	return c0, c1, err
 }
 
 func queryStringTriples(conn *sqlite3.Conn, q string, args ...any) ([]string, []string, []string, error) {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, nil, nil, err
-	}
 	var c0, c1, c2 []string
-	for stmt.Step() {
+	err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 		if stmt.ColumnType(0) != sqlite3.NULL {
 			c0 = append(c0, stmt.ColumnText(0))
 		}
@@ -202,8 +224,9 @@ func queryStringTriples(conn *sqlite3.Conn, q string, args ...any) ([]string, []
 		if stmt.ColumnType(2) != sqlite3.NULL {
 			c2 = append(c2, stmt.ColumnText(2))
 		}
-	}
-	return c0, c1, c2, stmt.Err()
+		return nil
+	}, args...)
+	return c0, c1, c2, err
 }
 
 func forEachChunk(ids []string, chunkSize int, fn func(chunk []string) error) error {
@@ -227,7 +250,7 @@ func appendScopedColumnBy(conn *sqlite3.Conn, repoID, table, selectCol, filterCo
 		args := append([]any{repoID}, stringsToAny(chunk)...)
 		rows, err := queryStringColumn(conn, `
 			SELECT DISTINCT `+selectCol+` FROM `+table+`
-			WHERE (repository_id IS NULL OR repository_id = ?) AND `+filterCol+` IN (`+placeholders(len(chunk))+`)
+			WHERE (repository_id IS NULL OR repository_id = ?) AND `+filterCol+` IN (`+sqlite.Placeholders(len(chunk))+`)
 		`, args...)
 		if err != nil {
 			return err
@@ -241,7 +264,7 @@ func appendPairsBy(conn *sqlite3.Conn, table, col0, col1, filterCol string, ids 
 	return forEachChunk(ids, 256, func(chunk []string) error {
 		c0, c1, err := queryStringPairs(conn, `
 			SELECT `+col0+`, `+col1+` FROM `+table+`
-			WHERE `+filterCol+` IN (`+placeholders(len(chunk))+`)
+			WHERE `+filterCol+` IN (`+sqlite.Placeholders(len(chunk))+`)
 		`, stringsToAny(chunk)...)
 		if err != nil {
 			return err
@@ -257,7 +280,7 @@ func appendScopedPairsBy(conn *sqlite3.Conn, repoID, table, col0, col1, filterCo
 		args := append([]any{repoID}, stringsToAny(chunk)...)
 		c0, c1, err := queryStringPairs(conn, `
 			SELECT `+col0+`, `+col1+` FROM `+table+`
-			WHERE (repository_id IS NULL OR repository_id = ?) AND `+filterCol+` IN (`+placeholders(len(chunk))+`)
+			WHERE (repository_id IS NULL OR repository_id = ?) AND `+filterCol+` IN (`+sqlite.Placeholders(len(chunk))+`)
 		`, args...)
 		if err != nil {
 			return err
@@ -270,7 +293,7 @@ func appendScopedPairsBy(conn *sqlite3.Conn, repoID, table, col0, col1, filterCo
 
 func deleteByIn(conn *sqlite3.Conn, table, col string, ids []string) error {
 	return forEachChunk(ids, 256, func(chunk []string) error {
-		return execSQL(conn, `DELETE FROM `+table+` WHERE `+col+` IN (`+placeholders(len(chunk))+`)`, stringsToAny(chunk)...)
+		return execSQL(conn, `DELETE FROM `+table+` WHERE `+col+` IN (`+sqlite.Placeholders(len(chunk))+`)`, stringsToAny(chunk)...)
 	})
 }
 
@@ -283,7 +306,7 @@ func filterAbsentIDs(conn *sqlite3.Conn, table, col string, ids []string) ([]str
 	if err := forEachChunk(ids, 256, func(chunk []string) error {
 		rows, err := queryStringColumn(conn, `
 			SELECT DISTINCT `+col+` FROM `+table+`
-			WHERE `+col+` IN (`+placeholders(len(chunk))+`)
+			WHERE `+col+` IN (`+sqlite.Placeholders(len(chunk))+`)
 		`, stringsToAny(chunk)...)
 		if err != nil {
 			return err
@@ -309,7 +332,7 @@ func deleteOwnedSupportContracts(conn *sqlite3.Conn, successors, explicitRefs []
 	if err := forEachChunk(successors, 256, func(chunk []string) error {
 		rows, err := queryStringColumn(conn, `
 			SELECT support_contract_revision_id FROM support_contracts
-			WHERE successor_ref IN (`+placeholders(len(chunk))+`)
+			WHERE successor_ref IN (`+sqlite.Placeholders(len(chunk))+`)
 		`, stringsToAny(chunk)...)
 		if err != nil {
 			return err
@@ -322,7 +345,7 @@ func deleteOwnedSupportContracts(conn *sqlite3.Conn, successors, explicitRefs []
 	if err := forEachChunk(explicitRefs, 256, func(chunk []string) error {
 		rows, err := queryStringColumn(conn, `
 			SELECT support_contract_revision_id FROM support_contracts
-			WHERE support_contract_revision_id IN (`+placeholders(len(chunk))+`)
+			WHERE support_contract_revision_id IN (`+sqlite.Placeholders(len(chunk))+`)
 		`, stringsToAny(chunk)...)
 		if err != nil {
 			return err
@@ -341,7 +364,7 @@ func deleteOwnedSupportContracts(conn *sqlite3.Conn, successors, explicitRefs []
 
 func deleteRelationsByIDs(conn *sqlite3.Conn, ids []string) error {
 	return forEachChunk(ids, 256, func(chunk []string) error {
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 		args := append(stringsToAny(chunk), stringsToAny(chunk)...)
 		return execSQL(conn, `DELETE FROM relations WHERE source_id IN (`+ph+`) OR target_id IN (`+ph+`)`, args...)
 	})
@@ -350,7 +373,7 @@ func deleteRelationsByIDs(conn *sqlite3.Conn, ids []string) error {
 func deleteSearchDocsByIDs(conn *sqlite3.Conn, ids []string) (int, error) {
 	deleted := 0
 	err := forEachChunk(ids, 100, func(chunk []string) error {
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 		cArgs := stringsToAny(chunk)
 		args := make([]any, 0, len(cArgs)*3)
 		args = append(args, cArgs...)
@@ -526,20 +549,16 @@ func CollectRepoTaskClosure(rx *ReadTx, repoStr string) (*RepoTaskClosure, error
 	}
 
 	directTasks, err := queryStringColumn(conn, `
-		SELECT DISTINCT task_id FROM workstreams
-		 WHERE repository_id = ?
-		    OR ((repository_id IS NULL OR repository_id = ?)
-		        AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
-		UNION
 		SELECT DISTINCT task_id FROM work_episodes
 		 WHERE repository_id = ?
 		    OR ((repository_id IS NULL OR repository_id = ?)
 		        AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
 		    OR workstream_id IN (
-		        SELECT workstream_id FROM workstreams
-		        WHERE repository_id = ?
-		           OR ((repository_id IS NULL OR repository_id = ?)
-		               AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
+		        SELECT workstream_id FROM work_episodes
+		        WHERE boundary_status = 'workstream'
+		          AND (repository_id = ?
+		               OR ((repository_id IS NULL OR repository_id = ?)
+		                   AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
 		    )
 		UNION
 		SELECT DISTINCT primary_task_id FROM work_bindings
@@ -548,10 +567,11 @@ func CollectRepoTaskClosure(rx *ReadTx, repoStr string) (*RepoTaskClosure, error
 		        OR ((repository_id IS NULL OR repository_id = ?)
 		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
 		        OR primary_workstream_id IN (
-		            SELECT workstream_id FROM workstreams
-		            WHERE repository_id = ?
-		               OR ((repository_id IS NULL OR repository_id = ?)
-		                   AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
+		            SELECT workstream_id FROM work_episodes
+		            WHERE boundary_status = 'workstream'
+		              AND (repository_id = ?
+		                   OR ((repository_id IS NULL OR repository_id = ?)
+		                       AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
 		        ))
 		UNION
 		SELECT DISTINCT task_id FROM atoms
@@ -587,7 +607,6 @@ func CollectRepoTaskClosure(rx *ReadTx, repoStr string) (*RepoTaskClosure, error
 		   OR s.resolved_worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)
 		   OR s.prospective_worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)
 	`,
-		repoStr, repoStr, repoStr,
 		repoStr, repoStr, repoStr, repoStr, repoStr, repoStr,
 		repoStr, repoStr, repoStr, repoStr, repoStr, repoStr,
 		repoStr, repoStr, repoStr,
@@ -661,7 +680,7 @@ func CollectRepoTaskClosure(rx *ReadTx, repoStr string) (*RepoTaskClosure, error
 				FROM work_episodes e
 				JOIN episode_sessions es ON es.episode_id = e.episode_id
 				JOIN sessions s ON s.session_id = es.session_id
-				WHERE e.task_id IN (` + placeholders(len(chunk)) + `)
+				WHERE e.task_id IN (` + sqlite.Placeholders(len(chunk)) + `)
 			`
 			return forEachRow(conn, q, func(stmt *sqlite3.Stmt) error {
 				tid := stmt.ColumnText(0)
@@ -720,26 +739,22 @@ func collectTaskIDsByScopeMemberships(
 	repoID string,
 	worktreeSet map[string]struct{},
 ) ([]string, error) {
-	stmt, _, err := conn.Prepare(`SELECT task_id, payload_json FROM tasks`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
 	var matched []string
-	for stmt.Step() {
+	err := forEachRow(conn, `SELECT task_id, payload_json FROM tasks`, func(stmt *sqlite3.Stmt) error {
 		tid := stmt.ColumnText(0)
 		if tid == "" {
-			continue
+			return nil
 		}
 		var tp taskScopePayload
 		if json.Unmarshal([]byte(stmt.ColumnText(1)), &tp) != nil || len(tp.ScopeMemberships) == 0 {
-			continue
+			return nil
 		}
 		if scopeMembershipsMatchTarget(tp.ScopeMemberships, repoID, worktreeSet) {
 			matched = append(matched, tid)
 		}
-	}
-	return uniqueStrings(matched), stmt.Err()
+		return nil
+	})
+	return uniqueStrings(matched), err
 }
 
 func scopeMembershipsMatchTarget(
@@ -769,22 +784,21 @@ func taskHasSurvivingScopeMembership(
 	targetWorktreeSet map[string]struct{},
 	survivingWorktreeSet map[string]struct{},
 ) (bool, error) {
-	stmt, _, err := conn.Prepare(`SELECT payload_json FROM tasks WHERE task_id = ?`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, taskID)
-	for stmt.Step() {
+	survived := false
+	err := forEachRow(conn, `SELECT payload_json FROM tasks WHERE task_id = ?`, func(stmt *sqlite3.Stmt) error {
+		if survived {
+			return nil
+		}
 		var tp taskScopePayload
 		if json.Unmarshal([]byte(stmt.ColumnText(0)), &tp) != nil || len(tp.ScopeMemberships) == 0 {
-			continue
+			return nil
 		}
 		if scopeMembershipsHaveSurvivor(tp.ScopeMemberships, purgedRepoSet, targetWorktreeSet, survivingWorktreeSet) {
-			return true, nil
+			survived = true
 		}
-	}
-	return false, stmt.Err()
+		return nil
+	}, taskID)
+	return survived, err
 }
 
 func scopeMembershipsHaveSurvivor(
@@ -819,13 +833,15 @@ func scopeMembershipsHaveSurvivor(
 }
 
 const (
-	survivingWorkstreamCond = `(w.repository_id IS NULL OR NOT EXISTS (` +
-		`SELECT 1 FROM scope_purges sp WHERE sp.repository_id = w.repository_id))`
+	survivingWorkstreamCond = `(w.boundary_status = 'workstream' AND (w.repository_id IS NULL OR NOT EXISTS (` +
+		`SELECT 1 FROM scope_purges sp WHERE sp.repository_id = w.repository_id)))`
 	survivingEpisodeCond = `(` +
-		`(e.repository_id IS NOT NULL AND NOT EXISTS (` +
+		`(e.boundary_status = 'workstream' AND (e.repository_id IS NULL OR NOT EXISTS (` +
+		`SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id)))` +
+		` OR (e.repository_id IS NOT NULL AND NOT EXISTS (` +
 		`SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id))` +
 		` OR e.worktree_id IS NOT NULL` +
-		` OR EXISTS (SELECT 1 FROM workstreams w WHERE w.workstream_id = e.workstream_id AND ` +
+		` OR EXISTS (SELECT 1 FROM work_episodes w WHERE w.episode_id = e.workstream_id AND ` +
 		survivingWorkstreamCond + `)` +
 		` OR EXISTS (SELECT 1 FROM episode_sessions es JOIN sessions s` +
 		` ON s.session_id = es.session_id WHERE es.episode_id = e.episode_id)` +
@@ -833,12 +849,6 @@ const (
 )
 
 func taskHasSurvivingWorkRefs(conn *sqlite3.Conn, taskID string) (bool, error) {
-	remWS, err := querySingleInt64(conn, `
-		SELECT COUNT(*) FROM workstreams w
-		WHERE w.task_id = ? AND `+survivingWorkstreamCond, taskID)
-	if err != nil || remWS > 0 {
-		return remWS > 0, err
-	}
 	remEP, err := querySingleInt64(conn, `
 		SELECT COUNT(*) FROM work_episodes e
 		WHERE e.task_id = ? AND `+survivingEpisodeCond, taskID)
@@ -854,8 +864,8 @@ func taskHasSurvivingWorkRefs(conn *sqlite3.Conn, taskID string) (bool, error) {
 			))
 			OR wb.worktree_id IS NOT NULL
 			OR (wb.primary_workstream_id IS NOT NULL AND EXISTS (
-				SELECT 1 FROM workstreams w
-				WHERE w.workstream_id = wb.primary_workstream_id AND `+survivingWorkstreamCond+`
+				SELECT 1 FROM work_episodes w
+				WHERE w.episode_id = wb.primary_workstream_id AND `+survivingWorkstreamCond+`
 			))
 			OR (wb.episode_id IS NOT NULL AND EXISTS (
 				SELECT 1 FROM work_episodes e
@@ -871,26 +881,18 @@ func collectWorkBindings(
 	args []any,
 	recIDs, objIDs, revIDs, taskIDs *[]string,
 ) error {
-	stmt, _, err := conn.Prepare(`
+	return forEachRow(conn, `
 		SELECT record_id, object_id, revision_id, primary_task_id
 		FROM work_bindings
-		WHERE ` + whereSQL)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return err
-	}
-	for stmt.Step() {
+		WHERE `+whereSQL, func(stmt *sqlite3.Stmt) error {
 		*recIDs = append(*recIDs, stmt.ColumnText(0))
 		*objIDs = append(*objIDs, stmt.ColumnText(1))
 		*revIDs = append(*revIDs, stmt.ColumnText(2))
 		if taskIDs != nil && stmt.ColumnType(3) != sqlite3.NULL {
 			*taskIDs = append(*taskIDs, stmt.ColumnText(3))
 		}
-	}
-	return stmt.Err()
+		return nil
+	}, args...)
 }
 
 func collectScopedWorkBindingsBy(
@@ -902,7 +904,7 @@ func collectScopedWorkBindingsBy(
 	return forEachChunk(ids, 256, func(chunk []string) error {
 		args := append([]any{repoID}, stringsToAny(chunk)...)
 		where := `(repository_id IS NULL OR repository_id = ?) AND ` +
-			filterCol + ` IN (` + placeholders(len(chunk)) + `)`
+			filterCol + ` IN (` + sqlite.Placeholders(len(chunk)) + `)`
 		return collectWorkBindings(conn, where, args, recIDs, objIDs, revIDs, taskIDs)
 	})
 }

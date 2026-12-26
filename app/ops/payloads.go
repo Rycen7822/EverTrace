@@ -301,9 +301,18 @@ func opsExtractPayloadRefs(kind, fallbackProposalKind, raw string, hasPurgedRepo
 				}
 			}
 		}
-		out.addAtomProposal(p.Payload.Atom)
-		out.addProcProposal(p.Payload.Procedure)
-		out.addCoreProposal(p.Payload.CoreMembership)
+		if p.Payload.Atom != nil {
+			out.proposalSubKind = "atom"
+			out.addAtomProposal(p.Payload.Atom)
+		}
+		if p.Payload.Procedure != nil {
+			out.proposalSubKind = "procedure"
+			out.addProcProposal(p.Payload.Procedure)
+		}
+		if p.Payload.CoreMembership != nil {
+			out.proposalSubKind = "core_membership"
+			out.addCoreProposal(p.Payload.CoreMembership)
+		}
 		return out, true
 
 	case "semantic_digest":
@@ -552,10 +561,17 @@ func (p govProposalPayloadJSON) targetIDString() string {
 		return strID
 	}
 	var objID struct {
-		ID string `json:"id"`
+		ID               string `json:"id"`
+		AtomID           string `json:"atom_id"`
+		ProcedureID      string `json:"procedure_id"`
+		CoreMembershipID string `json:"core_membership_id"`
 	}
 	if json.Unmarshal(p.TargetID, &objID) == nil {
-		return objID.ID
+		for _, id := range []string{objID.ID, objID.AtomID, objID.ProcedureID, objID.CoreMembershipID} {
+			if id != "" {
+				return id
+			}
+		}
 	}
 	return ""
 }

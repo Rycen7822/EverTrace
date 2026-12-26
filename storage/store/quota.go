@@ -37,15 +37,18 @@ func UTCDayBoundsUS(nowUS int64) (start, end int64) {
 
 // ReadDailyLLMUsage returns reservation-inclusive UTC-day quota admission spend and whether another leased LLM job is in flight.
 // A non-empty excludeJobID omits that leased job from both the usage sum and the in-flight flag.
-func ReadDailyLLMUsage(
+func (r *ReadTx) ReadDailyLLMUsage(
 	ctx context.Context,
-	conn *sqlite3.Conn,
 	nowUS int64,
 	excludeJobID string,
 ) (model.DerivationQuotaUsage, bool, error) {
-	if conn == nil {
+	if r == nil || r.conn == nil {
 		return model.DerivationQuotaUsage{}, false, errors.New("store: nil sqlite connection")
 	}
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	conn := r.conn
 	if ctx != nil {
 		if err := ctx.Err(); err != nil {
 			return model.DerivationQuotaUsage{}, false, err
@@ -103,13 +106,6 @@ func ReadDailyLLMUsage(
 		return model.DerivationQuotaUsage{}, false, fmt.Errorf("store: jobs daily usage: %w", err)
 	}
 	return total, hasInFlightLeased, nil
-}
-
-func (r *ReadTx) ReadDailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (model.DerivationQuotaUsage, bool, error) {
-	if ctx == nil {
-		ctx = r.ctx
-	}
-	return ReadDailyLLMUsage(ctx, r.conn, nowUS, excludeJobID)
 }
 
 func (s *Store) ReadDailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (model.DerivationQuotaUsage, bool, error) {

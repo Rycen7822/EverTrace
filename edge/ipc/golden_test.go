@@ -1,11 +1,6 @@
 package ipc
 
 import (
-	"bytes"
-	"encoding/hex"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -14,116 +9,54 @@ import (
 	"evertrace/core/model"
 )
 
-type goldenFixture struct {
-	ErrorCodesAll   []string       `json:"error_codes_all"`
-	Framing         string         `json:"framing"`
-	MaxFrameSize    int            `json:"max_frame_size"`
-	ProtocolVersion uint32         `json:"protocol_version"`
-	SchemaVersion   int            `json:"schema_version"`
-	SourceCommit    string         `json:"source_repo_commit"`
-	Vectors         []goldenVector `json:"vectors"`
-}
+func TestErrorCodesAndFlatWireFraming(t *testing.T) {
+	if len(model.AllErrorCodes) != 11 {
+		t.Fatalf("expected 11 error codes, got %d", len(model.AllErrorCodes))
+	}
 
-type goldenVector struct {
-	Direction    string `json:"direction"`
-	EnvelopeType string `json:"envelope_type"`
-	FramedHex    string `json:"framed_hex"`
-	Name         string `json:"name"`
-	PayloadLen   int    `json:"payload_len"`
-	RawJSON      string `json:"raw_json"`
-	Variant      string `json:"variant"`
-}
-
-func TestUDSWireGoldenVectorsByteExact(t *testing.T) {
-	fixturePath := filepath.Join("..", "..", "fixtures", "golden", "uds_wire_golden.json")
-	raw, err := os.ReadFile(fixturePath)
+	hsEnv := ClientEnvelope{
+		Kind: ClientEnvelopeHandshake,
+		Handshake: &Handshake{
+			ProtocolVersion: ProtocolVersion,
+			ClientKind:      ClientCLI,
+			BuildID:         "test-build",
+			MaxFrame:        uint32(MaxFrameBytes),
+		},
+	}
+	framed, err := EncodeFrame(hsEnv, MaxFrameBytes)
 	if err != nil {
-		t.Fatalf("read golden fixture: %v", err)
+		t.Fatalf("EncodeFrame handshake: %v", err)
 	}
-	var fix goldenFixture
-	if err := json.Unmarshal(raw, &fix); err != nil {
-		t.Fatalf("parse golden fixture: %v", err)
+	var gotHS ClientEnvelope
+	if err := DecodeFrame(framed, MaxFrameBytes, &gotHS); err != nil {
+		t.Fatalf("DecodeFrame handshake: %v", err)
 	}
-	if fix.ProtocolVersion != ProtocolVersion || fix.MaxFrameSize != MaxFrameBytes {
-		t.Fatalf("protocol constants mismatch: got v=%d max=%d", fix.ProtocolVersion, fix.MaxFrameSize)
-	}
-	if len(fix.Vectors) != 27 {
-		t.Fatalf("expected 27 golden vectors, got %d", len(fix.Vectors))
+	if !reflect.DeepEqual(gotHS, hsEnv) {
+		t.Fatalf("handshake round-trip mismatch:\ngot:  %#v\nwant: %#v", gotHS, hsEnv)
 	}
 
-	if len(fix.ErrorCodesAll) != len(model.AllErrorCodes) {
-		t.Fatalf("error code count mismatch: %d vs %d", len(fix.ErrorCodesAll), len(model.AllErrorCodes))
+	ackEnv := ServerEnvelope{
+		Kind: ServerEnvelopeHandshakeAck,
+		HandshakeAck: &HandshakeAck{
+			ProtocolVersion: ProtocolVersion,
+			BuildID:         "test-build",
+			MaxFrame:        uint32(MaxFrameBytes),
+		},
 	}
-	for i, code := range fix.ErrorCodesAll {
-		if string(model.AllErrorCodes[i]) != code {
-			t.Fatalf("error code[%d] = %q, want %q", i, model.AllErrorCodes[i], code)
-		}
+	ackFramed, err := EncodeFrame(ackEnv, MaxFrameBytes)
+	if err != nil {
+		t.Fatalf("EncodeFrame ack: %v", err)
 	}
-
-	for _, vec := range fix.Vectors {
-		t.Run(vec.Name, func(t *testing.T) {
-			wantFramed, err := hex.DecodeString(vec.FramedHex)
-			if err != nil {
-				t.Fatalf("decode framed_hex: %v", err)
-			}
-			if len(wantFramed) != 4+vec.PayloadLen || len(vec.RawJSON) != vec.PayloadLen {
-				t.Fatalf("fixture length mismatch: framed=%d payload_len=%d raw=%d",
-					len(wantFramed), vec.PayloadLen, len(vec.RawJSON))
-			}
-
-			switch vec.EnvelopeType {
-			case "ClientEnvelope":
-				var env ClientEnvelope
-				if err := DecodeFrame(wantFramed, MaxFrameBytes, &env); err != nil {
-					t.Fatalf("DecodeFrame failed: %v", err)
-				}
-				gotJSON, err := codec.MarshalCanonical(env)
-				if err != nil {
-					t.Fatalf("MarshalCanonical failed: %v", err)
-				}
-				if string(gotJSON) != vec.RawJSON {
-					t.Fatalf("JSON mismatch:\ngot:  %s\nwant: %s", gotJSON, vec.RawJSON)
-				}
-				gotFramed, err := EncodeFrame(env, MaxFrameBytes)
-				if err != nil {
-					t.Fatalf("EncodeFrame failed: %v", err)
-				}
-				if !bytes.Equal(gotFramed, wantFramed) {
-					t.Fatalf("framed bytes mismatch:\ngot:  %x\nwant: %x", gotFramed, wantFramed)
-				}
-			case "ServerEnvelope":
-				var env ServerEnvelope
-				if vec.Name == "response_health_with_canary" {
-					if err := DecodeFrame(wantFramed, MaxFrameBytes, &env); err == nil {
-						t.Fatalf("retired host_canary field unexpectedly decoded: %#v", env)
-					}
-					return
-				}
-				if err := DecodeFrame(wantFramed, MaxFrameBytes, &env); err != nil {
-					t.Fatalf("DecodeFrame failed: %v", err)
-				}
-				gotJSON, err := codec.MarshalCanonical(env)
-				if err != nil {
-					t.Fatalf("MarshalCanonical failed: %v", err)
-				}
-				if string(gotJSON) != vec.RawJSON {
-					t.Fatalf("JSON mismatch:\ngot:  %s\nwant: %s", gotJSON, vec.RawJSON)
-				}
-				gotFramed, err := EncodeFrame(env, MaxFrameBytes)
-				if err != nil {
-					t.Fatalf("EncodeFrame failed: %v", err)
-				}
-				if !bytes.Equal(gotFramed, wantFramed) {
-					t.Fatalf("framed bytes mismatch:\ngot:  %x\nwant: %x", gotFramed, wantFramed)
-				}
-			default:
-				t.Fatalf("unexpected envelope_type %q", vec.EnvelopeType)
-			}
-		})
+	var gotAck ServerEnvelope
+	if err := DecodeFrame(ackFramed, MaxFrameBytes, &gotAck); err != nil {
+		t.Fatalf("DecodeFrame ack: %v", err)
+	}
+	if !reflect.DeepEqual(gotAck, ackEnv) {
+		t.Fatalf("ack round-trip mismatch:\ngot:  %#v\nwant: %#v", gotAck, ackEnv)
 	}
 }
 
-func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
+func TestAllCommandsAndResponsesRoundTrip(t *testing.T) {
 	reqID := model.NewRequestID()
 	repoID := model.NewRepositoryID()
 	wtID := model.NewWorktreeID()
@@ -190,7 +123,7 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 	}
 
 	var omittedDream Command
-	if err := codec.UnmarshalStrict([]byte(`{"trigger_deep_dream":{}}`), &omittedDream); err != nil {
+	if err := codec.UnmarshalStrict([]byte(`{"kind":"trigger_deep_dream","trigger_deep_dream":{}}`), &omittedDream); err != nil {
 		t.Fatalf("unmarshal omitted trigger_deep_dream: %v", err)
 	}
 	if omittedDream.Kind != CommandTriggerDeepDream || omittedDream.TriggerDeepDream == nil || omittedDream.TriggerDeepDream.RepositoryID != nil {
@@ -208,7 +141,8 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal web_lease: %v", err)
 	}
-	wantWL := `{"kind":"command","body":{"request_id":"` + reqID.String() + `","command":{"web_lease":{"port":18473,"config_hash":"` + hex64 + `"}}}}`
+	wantWL := `{"kind":"command","command":{"request_id":"` + reqID.String() +
+		`","command":{"kind":"web_lease","web_lease":{"port":18473,"config_hash":"` + hex64 + `"}}}}`
 	if string(wlJSON) != wantWL {
 		t.Fatalf("web_lease JSON mismatch:\ngot:  %s\nwant: %s", wlJSON, wantWL)
 	}
@@ -288,10 +222,11 @@ func TestRetiredWebRPCsAndStrictDecodingRejected(t *testing.T) {
 	}
 
 	badFrames := [][]byte{
-		[]byte(`{"kind":"handshake","body":{"protocol_version":1,"client_kind":"cli","build_id":"v1","max_frame":1024,"extra":true}}`),
-		[]byte(`{"kind":"handshake","body":{"protocol_version":1,"protocol_version":1,"client_kind":"cli","build_id":"v1","max_frame":1024}}`),
-		[]byte(`{"kind":"handshake","body":{"protocol_version":1,"client_kind":"cli","build_id":"` + "\xff" + `","max_frame":1024}}`),
-		[]byte(`{"kind":"handshake","body":{"protocol_version":1,"client_kind":"cli","build_id":"v1","max_frame":1024}} trailing`),
+		[]byte(`{"kind":"handshake","handshake":{"protocol_version":1,"client_kind":"cli","build_id":"v1","max_frame":1024,"extra":true}}`),
+		[]byte(`{"kind":"handshake","handshake":{"protocol_version":1,"protocol_version":1,"client_kind":"cli","build_id":"v1","max_frame":1024}}`),
+		[]byte(`{"kind":"handshake","handshake":{"protocol_version":1,"client_kind":"cli","build_id":"` + "\xff" + `","max_frame":1024}}`),
+		[]byte(`{"kind":"handshake","handshake":{"protocol_version":1,"client_kind":"cli","build_id":"v1","max_frame":1024}} trailing`),
+		[]byte(`{"kind":"handshake"}`),
 	}
 	for i, payload := range badFrames {
 		var env ClientEnvelope

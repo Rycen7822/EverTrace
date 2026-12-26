@@ -321,8 +321,6 @@ func TestSchedulerCoreAutomaticJobEndToEnd(t *testing.T) {
 	}
 
 	reviewSvc.UpdateLiveConfig(effCfg.Hash(), config.GlobalPromotionConfig{
-		Atom:           config.PromotionSemiAuto,
-		Procedure:      config.PromotionSemiAuto,
 		CoreMembership: config.PromotionManual,
 	})
 

@@ -60,30 +60,15 @@ func TestScheduler_CollectGarbageTransitionsToSucceededWithTerminalAudit(t *test
 		}
 	}
 
-	oldTime := time.Now().Add(-10 * time.Minute)
-	staleRoot := filepath.Join(dataDir, "orphan.tmp")
-	staleRuntime := filepath.Join(runtimeDir, ".runtime-snapshot-1-0.tmp")
-	staleStage := filepath.Join(backupsDir, ".backup-stage-stale")
-	if err := os.WriteFile(staleRoot, []byte("old-root"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(staleRuntime, []byte("old-rt"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	staleStage := filepath.Join(backupsDir, ".staging-stale")
 	if err := os.MkdirAll(staleStage, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{staleRoot, staleRuntime, staleStage} {
-		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
-			t.Fatal(err)
-		}
-	}
 
-	freshTmp := filepath.Join(dataDir, "fresh.tmp")
-	runtimeSnap := filepath.Join(dataDir, filepath.FromSlash(store.RuntimeSnapshotRelPath))
+	runtimeSnap := filepath.Join(runtimeDir, "hook-runtime-v1.json")
 	configPath := filepath.Join(dataDir, "config.toml")
 	keyFile := filepath.Join(keysDir, "device.key")
-	for _, p := range []string{freshTmp, runtimeSnap, configPath, keyFile} {
+	for _, p := range []string{runtimeSnap, configPath, keyFile} {
 		if err := os.WriteFile(p, []byte("keep"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -146,16 +131,14 @@ func TestScheduler_CollectGarbageTransitionsToSucceededWithTerminalAudit(t *test
 	if !ok || audit.Outcome != "succeeded" || audit.Reason != "completed" || audit.ResultRef == nil {
 		t.Fatalf("unexpected gc terminal audit: ok=%v audit=%+v", ok, audit)
 	}
-	if !strings.HasPrefix(*audit.ResultRef, "gc:files=2,dirs=1,") {
+	if !strings.HasPrefix(*audit.ResultRef, "gc:dirs=1") {
 		t.Fatalf("unexpected gc summary ref: %q", *audit.ResultRef)
 	}
 
-	for _, removed := range []string{staleRoot, staleRuntime, staleStage} {
-		if _, err := os.Lstat(removed); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected %q removed, err=%v", removed, err)
-		}
+	if _, err := os.Lstat(staleStage); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected %q removed, err=%v", staleStage, err)
 	}
-	for _, kept := range []string{freshTmp, runtimeSnap, configPath, keyFile, st.DBPath()} {
+	for _, kept := range []string{runtimeSnap, configPath, keyFile, st.DBPath()} {
 		if _, err := os.Lstat(kept); err != nil {
 			t.Fatalf("expected %q kept, err=%v", kept, err)
 		}

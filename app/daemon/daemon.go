@@ -459,12 +459,7 @@ func (d *Daemon) initScheduler(
 			ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
 		},
 		BackupOptions: func(job store.Job) store.BackupOptions {
-			return store.BackupOptions{
-				JobID:                   job.JobID,
-				SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
-				ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
-				NowUS:                   d.nowUS(),
-			}
+			return store.BackupOptions{JobID: job.JobID}
 		},
 		Paused: opts.Paused || opts.Maintenance,
 	})

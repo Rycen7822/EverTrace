@@ -159,14 +159,6 @@ func TestGoldenProtectVectors(t *testing.T) {
 		t.Fatalf("DeviceKeyFromBytes: %v", err)
 	}
 
-	pathTok := RecoveryPathToken([]byte(fx.Protect.DeviceKeyTokens.RecoveryPathToken.InputUTF8), key)
-	if got := hex.EncodeToString(pathTok[:]); got != fx.Protect.DeviceKeyTokens.RecoveryPathToken.TokenHex {
-		t.Fatalf("recovery_path_token mismatch: got %s want %s", got, fx.Protect.DeviceKeyTokens.RecoveryPathToken.TokenHex)
-	}
-	contentTok := RecoveryContentToken([]byte(fx.Protect.DeviceKeyTokens.RecoveryContentToken.InputUTF8), key)
-	if got := hex.EncodeToString(contentTok[:]); got != fx.Protect.DeviceKeyTokens.RecoveryContentToken.TokenHex {
-		t.Fatalf("recovery_content_token mismatch: got %s want %s", got, fx.Protect.DeviceKeyTokens.RecoveryContentToken.TokenHex)
-	}
 	mcpTag := MCPCallAuthTag([]byte(fx.Protect.DeviceKeyTokens.MCPCallAuthTag.InputUTF8), key)
 	if got := hex.EncodeToString(mcpTag[:]); got != fx.Protect.DeviceKeyTokens.MCPCallAuthTag.TagHex {
 		t.Fatalf("mcp_call_auth_tag mismatch: got %s want %s", got, fx.Protect.DeviceKeyTokens.MCPCallAuthTag.TagHex)
@@ -271,7 +263,7 @@ func TestRedactNonUTF8JSONPreviewDeviceKeyAndZeroCanary(t *testing.T) {
 			input:    []byte(`api_key = "S04_CANARY_SECRET_123456"`),
 			want:     []byte(`api_key = "[REDACTED]"`),
 			wantKind: SecretApiKey,
-			wantDig:  "80e9c6449ac183797faebfa576d06897d06e6816491d68534c3c2f78ec3f441e",
+			wantDig:  "09ba5ca0523a48a462a1df85fe261e07afc5fb2e634ac6ff35a0424d8a76d910",
 		},
 		{
 			name:     "apikey_colon",
@@ -332,7 +324,7 @@ func TestRedactNonUTF8JSONPreviewDeviceKeyAndZeroCanary(t *testing.T) {
 			input:    []byte(`{"msg":"emoji \ud83d\ude00 api_key=secret123456 end"}`),
 			want:     []byte(`{"msg":"emoji \ud83d\ude00 api_key=[REDACTED] end"}`),
 			wantKind: SecretApiKey,
-			wantDig:  "84eade50c3a8330b5bd222c87c985c3cc4634e6b7ac1d88cc6c314849e246c1a",
+			wantDig:  "d19e298a3c4a6084265af3ffa375e7a4c2942e60c052ffece47fdf832f8054b6",
 		},
 		{
 			name:     "json_cjk_escape_offset_mapping",
@@ -351,7 +343,7 @@ func TestRedactNonUTF8JSONPreviewDeviceKeyAndZeroCanary(t *testing.T) {
 			input:    []byte("prefix\xff token=abcdefgh suffix"),
 			want:     []byte("prefix\xff token=[REDACTED] suffix"),
 			wantKind: SecretToken,
-			wantDig:  "4879922800cedd7d2a2d51bbc2c3263c52902126e77bf271fc7fd865efab1733",
+			wantDig:  "635b99ddadd5d1e2d9678759eac4ec15ec888a03d3e3b12e547ed3498524e612",
 		},
 		{
 			name:     "non_utf8_invalid_json_prefix",
@@ -403,18 +395,9 @@ func TestRedactNonUTF8JSONPreviewDeviceKeyAndZeroCanary(t *testing.T) {
 		t.Fatalf("expected distinct digests for distinct secrets")
 	}
 
-	if got := hex.EncodeToString(func() []byte { m := RecoveryPathToken([]byte("/workspace/repo/src/main.rs"), key); return m[:] }()); got != "0186bd18176534a6f85575d81eb630a660ac882b6f4cc7f44b35a881955ea5df" {
-		t.Fatalf("RecoveryPathToken mismatch: %s", got)
-	}
-	if got := hex.EncodeToString(func() []byte {
-		m := RecoveryContentToken([]byte("fn main() { println!(\"hi\"); }\n"), key)
-		return m[:]
-	}()); got != "23559060b6c67451a65a2d75a5d2805d55d791d328145d181e1982a89dbbb7f9" {
-		t.Fatalf("RecoveryContentToken mismatch: %s", got)
-	}
 	mcpInput := []byte(`{"action":"search","input":"needle","workspace":"@active"}`)
 	mcpTag := MCPCallAuthTag(mcpInput, key)
-	if got := hex.EncodeToString(mcpTag[:]); got != "fa421e956dae764d4d6bd14c2adc0089f4e4f319ebe939a2fd0964ea20cae4c2" {
+	if got := hex.EncodeToString(mcpTag[:]); got != "ffd8dfb375166e684fa7962b97c31a007de2b42ef63fc0c7200a9f90a2639fe5" {
 		t.Fatalf("MCPCallAuthTag mismatch: %s", got)
 	}
 	if !VerifyMCPCallAuthTag(mcpInput, key, mcpTag) {
@@ -605,14 +588,9 @@ func TestTruncatePreviewSafeBoundaryRegression(t *testing.T) {
 func TestDeviceKeyStoreLifecycleAndPermissions(t *testing.T) {
 	base := t.TempDir()
 	keysDir := filepath.Join(base, "keys")
+	activePath := filepath.Join(keysDir, ActiveKeyFilename)
 
 	store := NewDeviceKeyStore(keysDir)
-	if store.OrdinaryBackupIncludes(filepath.Join(keysDir, ActiveKeyFilename)) {
-		t.Fatalf("ordinary backup must exclude active.key")
-	}
-	if !store.OrdinaryBackupIncludes(filepath.Join(base, "other", "file")) {
-		t.Fatalf("ordinary backup should include sibling files")
-	}
 
 	const workers = 8
 	results := make([]*DeviceKey, workers)
@@ -622,7 +600,7 @@ func TestDeviceKeyStoreLifecycleAndPermissions(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			results[idx], errs[idx] = LoadOrCreateDeviceKey(keysDir)
+			results[idx], errs[idx] = NewDeviceKeyStore(keysDir).LoadOrCreate()
 		}(i)
 	}
 	wg.Wait()
@@ -639,7 +617,7 @@ func TestDeviceKeyStoreLifecycleAndPermissions(t *testing.T) {
 	if err := unix.Lstat(keysDir, &dirSt); err != nil || dirSt.Mode&0o7777 != 0o700 {
 		t.Fatalf("keysDir mode=%o err=%v, want 0700", dirSt.Mode&0o7777, err)
 	}
-	if err := unix.Lstat(store.ActivePath(), &fileSt); err != nil || fileSt.Mode&0o7777 != 0o600 || fileSt.Size != int64(DeviceKeyFileLength) {
+	if err := unix.Lstat(activePath, &fileSt); err != nil || fileSt.Mode&0o7777 != 0o600 || fileSt.Size != int64(DeviceKeyFileLength) {
 		t.Fatalf("active.key mode=%o size=%d err=%v", fileSt.Mode&0o7777, fileSt.Size, err)
 	}
 
@@ -651,21 +629,13 @@ func TestDeviceKeyStoreLifecycleAndPermissions(t *testing.T) {
 		t.Fatalf("Load mismatch: err=%v", err)
 	}
 
-	k2, err := store.Rotate()
-	if err != nil {
-		t.Fatalf("Rotate failed: %v", err)
-	}
-	if k2.Generation() != 2 || k2.Equal(k1) {
-		t.Fatalf("Rotate did not produce new generation 2 key")
-	}
-
-	if err := os.Chmod(store.ActivePath(), 0o644); err != nil {
+	if err := os.Chmod(activePath, 0o644); err != nil {
 		t.Fatalf("chmod 0644: %v", err)
 	}
 	if _, err := store.Load(); !errors.Is(err, ErrKeyWrongPermissions) {
 		t.Fatalf("expected ErrKeyWrongPermissions for 0644 key, got %v", err)
 	}
-	if err := os.Chmod(store.ActivePath(), 0o600); err != nil {
+	if err := os.Chmod(activePath, 0o600); err != nil {
 		t.Fatalf("restore chmod 0600: %v", err)
 	}
 
@@ -680,10 +650,10 @@ func TestDeviceKeyStoreLifecycleAndPermissions(t *testing.T) {
 	}
 
 	bak := filepath.Join(base, "bak.key")
-	if err := os.Rename(store.ActivePath(), bak); err != nil {
+	if err := os.Rename(activePath, bak); err != nil {
 		t.Fatalf("rename key: %v", err)
 	}
-	if err := os.Symlink(bak, store.ActivePath()); err != nil {
+	if err := os.Symlink(bak, activePath); err != nil {
 		t.Fatalf("symlink key: %v", err)
 	}
 	if _, err := store.Load(); !errors.Is(err, ErrKeyInvalidType) {

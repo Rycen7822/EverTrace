@@ -226,13 +226,19 @@ func loadRepositoryCurrentView(conn *sqlite3.Conn) (*repo.RepositoryCurrentView,
 
 	wStmt, _, err := conn.Prepare(`
 		SELECT worktree_id, worktree_revision, repository_id, kind, lifecycle,
-		       current_path, current_snapshot_id, recorded_at_us, payload_json
+		       current_path, current_snapshot_id, recorded_at_us, payload_json, snapshot_json
 		FROM worktrees WHERE is_current = 1
 	`)
 	if err != nil {
 		return nil, err
 	}
 	for wStmt.Step() {
+		if snapRaw := sqlite.ScanNullText(wStmt, 9); snapRaw != nil && *snapRaw != "" {
+			var snap repo.WorktreeSnapshot
+			if json.Unmarshal([]byte(*snapRaw), &snap) == nil && snap.WorktreeSnapshotID != "" {
+				view.Snapshots[snap.WorktreeSnapshotID] = snap
+			}
+		}
 		var wt repo.WorktreeInstance
 		payload := wStmt.ColumnText(8)
 		if payload != "" && json.Unmarshal([]byte(payload), &wt) == nil && wt.WorktreeInstanceID != "" {
@@ -259,37 +265,6 @@ func loadRepositoryCurrentView(conn *sqlite3.Conn) (*repo.RepositoryCurrentView,
 	wStmt.Close()
 	if wErr != nil {
 		return nil, wErr
-	}
-
-	sStmt, _, err := conn.Prepare(`
-		SELECT worktree_snapshot_id, worktree_id, branch_ref, head_oid, capture_status, recorded_at_us, payload_json
-		FROM worktree_snapshots
-	`)
-	if err != nil {
-		return nil, err
-	}
-	for sStmt.Step() {
-		var snap repo.WorktreeSnapshot
-		payload := sStmt.ColumnText(6)
-		if payload != "" && json.Unmarshal([]byte(payload), &snap) == nil && snap.WorktreeSnapshotID != "" {
-			view.Snapshots[snap.WorktreeSnapshotID] = snap
-			continue
-		}
-		sid := model.WorktreeSnapshotID(sStmt.ColumnText(0))
-		snap = repo.WorktreeSnapshot{
-			WorktreeSnapshotID: sid,
-			WorktreeInstanceID: model.WorktreeID(sStmt.ColumnText(1)),
-			BranchRef:          sqlite.ScanNullText(sStmt, 2),
-			HeadOid:            sqlite.ScanNullText(sStmt, 3),
-			CaptureStatus:      repo.SnapshotCaptureStatus(sStmt.ColumnText(4)),
-			CapturedAtUs:       sStmt.ColumnInt64(5),
-		}
-		view.Snapshots[sid] = snap
-	}
-	sErr := sStmt.Err()
-	sStmt.Close()
-	if sErr != nil {
-		return nil, sErr
 	}
 
 	return view, nil
@@ -630,26 +605,7 @@ func persistRepositoryResolutionMapped(
 		if err != nil {
 			return nil, nil, err
 		}
-		repoID := ""
-		if rid, ok := wtRepoByID[snap.WorktreeInstanceID]; ok {
-			repoID = rid.String()
-		}
-		if repoID == "" {
-			if wt, err := tx.GetCurrentWorktree(snap.WorktreeInstanceID.String()); err == nil {
-				repoID = wt.RepositoryID
-			}
-		}
-		if err := tx.UpsertWorktreeSnapshot(store.WorktreeSnapshot{
-			WorktreeSnapshotID: snap.WorktreeSnapshotID.String(),
-			WorktreeID:         snap.WorktreeInstanceID.String(),
-			RepositoryID:       repoID,
-			BranchRef:          snap.BranchRef,
-			HeadOID:            snap.HeadOid,
-			CaptureStatus:      string(snap.CaptureStatus),
-			RecordedAtUS:       snap.CapturedAtUs,
-			UpdatedSeq:         tx.Seq(),
-			PayloadJSON:        string(payloadBytes),
-		}); err != nil {
+		if err := tx.SetWorktreeSnapshotJSON(snap.WorktreeInstanceID.String(), string(payloadBytes)); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -673,7 +629,7 @@ func (a storeGateAdapter) LoadRepositoryGateState(
 		rawIDs[i] = id.String()
 	}
 	err := a.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		states, err := rx.GetRepositoryGateStates(rawIDs)
+		states, err := store.GetRepositoryGateStates(rx, rawIDs)
 		if err != nil {
 			return err
 		}

@@ -86,14 +86,14 @@ func seedRepo(t *testing.T, st *store.Store, id model.RepositoryID, disabled, re
 }
 
 func seedSourceTurn(
-	tx *store.Tx, obsID model.SourceObservationID, recID model.SourceReceiptID, casID model.CasID,
+	tx *store.Tx, obsID model.SourceObservationID, recID model.SourceReceiptID, casRef string,
 	inst, rev, ident, sess, role string, seq, tsUS int64, repoStr, surf string,
 ) error {
 	return tx.UpsertSourceRecord(store.SourceRecord{
 		SourceObservationID: obsID.String(), SourceReceiptID: recID.String(),
 		SourceInstanceID: inst, SourceRevision: rev, SourceRecordIdentity: ident, SourceSessionRef: sess,
 		SourceKind: "codex_session_jsonl", ObservationRole: role, ArchiveMode: "exact", SourceSequence: seq,
-		CasRef: casID.String(), ProtectedLength: int64(len(surf)), OriginalLength: int64(len(surf)),
+		CasRef: casRef, ProtectedLength: int64(len(surf)), OriginalLength: int64(len(surf)),
 		EventTimeUS: tsUS, RecordedAtUS: tsUS, RepositoryID: &repoStr, SurfaceText: &surf,
 		ReceiptJSON: `{}`, ObservationJSON: `{}`,
 	})
@@ -464,6 +464,14 @@ func TestZeroHitOnlyDormantFallbackAndVitalityRecording(t *testing.T) {
 		for i := 0; i < 5; i++ {
 			rev, atomID := model.NewRevisionID().String(), model.NewAtomID().String()
 			dormantIDs[atomID] = struct{}{}
+			if err := tx.UpsertAtom(store.Atom{
+				RevisionID: rev, AtomID: atomID, IsCurrent: true, Kind: "fact", ScopeKind: "repository",
+				RepositoryID: &repoStr, LifecycleStatus: "active", EpistemicStatus: "supported",
+				Authority: "user_explicit", Subject: "s", Predicate: "p", Text: fmt.Sprintf("dormant memory item %d archive", i),
+				CreatedAtUS: 1_000, OccurredAtUS: 1_000, IngestedAtUS: 1_000, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
 			d := makeSearchDoc(rev, "atom_revision", fmt.Sprintf("dormant memory item %d archive", i), &repoStr, nil)
 			d.SourceRef = strPtr(atomID)
 			if _, err := tx.UpsertSearchDoc(d); err != nil {
@@ -532,21 +540,21 @@ func TestHistoryCodeEvolutionChainAndGetGroundedEvidenceWindow(t *testing.T) {
 			d := [32]byte{0xa0, byte(i + 1)}
 			surf := fmt.Sprintf("edit_file internal/router.go step %d change api_key=super_secret_key_999999999", i+1)
 			ts := int64(1_700_000_000_000_000 + i*1_000_000)
-			if err := seedSourceTurn(tx, model.SourceObservationIDFromDigest(d), model.SourceReceiptIDFromDigest(d), model.CasIDFromDigest(d),
+			if err := seedSourceTurn(tx, model.SourceObservationIDFromDigest(d), model.SourceReceiptIDFromDigest(d), fmt.Sprintf("cas:%x", d),
 				"hist-stream", "rev1", fmt.Sprintf("rec-%d", i), "sess-hist", "tool", int64(i+1), ts, repoStr, surf); err != nil {
 				return err
 			}
 		}
 		failD := [32]byte{0xf0}
 		if err := seedSourceTurn(tx, model.SourceObservationIDFromDigest(failD), model.SourceReceiptIDFromDigest(failD),
-			model.CasIDFromDigest(failD), "hist-stream", "rev1", "rec-fail", "sess-hist", "tool", 99, 1_700_000_999_000_000, repoStr,
+			fmt.Sprintf("cas:%x", failD), "hist-stream", "rev1", "rec-fail", "sess-hist", "tool", 99, 1_700_000_999_000_000, repoStr,
 			"apply_patch internal/router.go patch failed: not found in the file"); err != nil {
 			return err
 		}
 		for seq := 1; seq <= 8; seq++ {
 			rDig := [32]byte{0x50, byte(seq)}
 			surf := fmt.Sprintf("turn-%d context %s", seq, strings.Repeat("x", 900))
-			if err := seedSourceTurn(tx, obsIDs[seq], model.SourceReceiptIDFromDigest(rDig), model.CasIDFromDigest(rDig),
+			if err := seedSourceTurn(tx, obsIDs[seq], model.SourceReceiptIDFromDigest(rDig), fmt.Sprintf("cas:%x", rDig),
 				"msg-stream", "v1", fmt.Sprintf("msg-%d", seq), "sess-msg", "message", int64(seq), int64(seq*1000), repoStr, surf); err != nil {
 				return err
 			}
@@ -809,7 +817,7 @@ func TestServicePaginationProtectedFilterMismatchAndDigestBridgeAndDigestGet(t *
 		}
 		for i := 0; i < 3; i++ {
 			d := [32]byte{0x55, byte(i + 1)}
-			if err := seedSourceTurn(tx, obs[i], model.SourceReceiptIDFromDigest(d), model.CasIDFromDigest(d),
+			if err := seedSourceTurn(tx, obs[i], model.SourceReceiptIDFromDigest(d), fmt.Sprintf("cas:%x", d),
 				"digest-stream", "rev1", fmt.Sprintf("dig-rec-%d", i), "sess-dig", string(model.ObservationRoleMessage),
 				int64(i+1), int64((i+1)*1000), repoStr, fmt.Sprintf("digest stream turn %d", i+1)); err != nil {
 				return err

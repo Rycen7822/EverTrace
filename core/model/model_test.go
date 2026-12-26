@@ -10,40 +10,29 @@ import (
 	"evertrace/core/codec"
 )
 
-func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
+func TestIDFamiliesAndStrictValidation(t *testing.T) {
 	prefixedUUIDs := []struct {
 		family string
 		val    string
 		parse  func(string) error
 	}{
-		{"cap", NewCaptureReceiptID().String(), func(s string) error { _, e := ParseCaptureReceiptID(s); return e }},
-		{"outage", NewCaptureOutageIntervalID().String(), func(s string) error { _, e := ParseCaptureOutageIntervalID(s); return e }},
-		{"op", NewOperationID().String(), func(s string) error { _, e := ParseOperationID(s); return e }},
-		{"wb", NewWorkBindingRevisionID().String(), func(s string) error { _, e := ParseWorkBindingRevisionID(s); return e }},
+		{"op", NewOperationID().String(), func(s string) error { return OperationID(s).Validate() }},
 		{"sdig", NewSemanticDigestID().String(), func(s string) error { _, e := ParseSemanticDigestID(s); return e }},
-		{"srun", NewSemanticDerivationRunID().String(), func(s string) error { _, e := ParseSemanticDerivationRunID(s); return e }},
+		{"srun", NewSemanticDerivationRunID().String(), func(s string) error { return SemanticDerivationRunID(s).Validate() }},
 		{"repo", NewRepositoryID().String(), func(s string) error { _, e := ParseRepositoryID(s); return e }},
 		{"wt", NewWorktreeID().String(), func(s string) error { _, e := ParseWorktreeID(s); return e }},
-		{"wts", NewWorktreeSnapshotID().String(), func(s string) error { _, e := ParseWorktreeSnapshotID(s); return e }},
-		{"wtt", NewWorktreeTransitionID().String(), func(s string) error { _, e := ParseWorktreeTransitionID(s); return e }},
-		{"recreq", NewRecoveryCaptureRequestID().String(), func(s string) error { _, e := ParseRecoveryCaptureRequestID(s); return e }},
-		{"rec", NewRecoveryBundleID().String(), func(s string) error { _, e := ParseRecoveryBundleID(s); return e }},
+		{"wts", NewWorktreeSnapshotID().String(), func(s string) error { return WorktreeSnapshotID(s).Validate() }},
 		{"task", NewTaskID().String(), func(s string) error { _, e := ParseTaskID(s); return e }},
 		{"ws", NewWorkstreamID().String(), func(s string) error { _, e := ParseWorkstreamID(s); return e }},
-		{"lane", NewExecutionLaneID().String(), func(s string) error { _, e := ParseExecutionLaneID(s); return e }},
-		{"ep", NewWorkEpisodeID().String(), func(s string) error { _, e := ParseWorkEpisodeID(s); return e }},
-		{"burst", NewOperationBurstID().String(), func(s string) error { _, e := ParseOperationBurstID(s); return e }},
-		{"att", NewAttemptID().String(), func(s string) error { _, e := ParseAttemptID(s); return e }},
-		{"cmp", NewCompetingAttemptGroupID().String(), func(s string) error { _, e := ParseCompetingAttemptGroupID(s); return e }},
+		{"lane", NewExecutionLaneID().String(), func(s string) error { return ExecutionLaneID(s).Validate() }},
+		{"ep", NewWorkEpisodeID().String(), func(s string) error { return WorkEpisodeID(s).Validate() }},
 		{"atom", NewAtomID().String(), func(s string) error { _, e := ParseAtomID(s); return e }},
 		{"proc", NewProcedureID().String(), func(s string) error { _, e := ParseProcedureID(s); return e }},
 		{"proposal", NewRevisionProposalID().String(), func(s string) error { _, e := ParseRevisionProposalID(s); return e }},
 		{"coremem", NewCoreMembershipID().String(), func(s string) error { _, e := ParseCoreMembershipID(s); return e }},
-		{"art", NewWorkArtifactID().String(), func(s string) error { _, e := ParseWorkArtifactID(s); return e }},
-		{"present", NewPresentationAttemptID().String(), func(s string) error { _, e := ParsePresentationAttemptID(s); return e }},
 	}
-	if len(prefixedUUIDs) != 25 {
-		t.Fatalf("expected 25 prefixed UUIDv7 families, got %d", len(prefixedUUIDs))
+	if len(prefixedUUIDs) != 14 {
+		t.Fatalf("expected 14 prefixed UUIDv7 families, got %d", len(prefixedUUIDs))
 	}
 	for _, tc := range prefixedUUIDs {
 		if !strings.HasPrefix(tc.val, tc.family+":") {
@@ -86,7 +75,7 @@ func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
 		{"wiki", "wiki:" + hex64, func(s string) error { _, e := ParseAnyPublicID(s); return e }},
 		{"core", "core:" + hex64, func(s string) error { _, e := ParseAnyPublicID(s); return e }},
 		{"scenario", "scenario:" + hex64, func(s string) error { _, e := ParseAnyPublicID(s); return e }},
-		{"cas", CasIDFromDigest(d).String(), func(s string) error { _, e := ParseCasID(s); return e }},
+		{"cas", "cas:" + hex64, func(s string) error { _, e := ParseAnyPublicID(s); return e }},
 	}
 	if len(digests) != 6 {
 		t.Fatalf("expected 6 digest families, got %d", len(digests))
@@ -113,7 +102,7 @@ func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := ParseAnyPublicID(NewPresentationAttemptID().String()); !errors.Is(err, ErrUnknownIDFamily) {
+	if _, err := ParseAnyPublicID("present:" + validU7.String()); !errors.Is(err, ErrUnknownIDFamily) {
 		t.Fatalf("non-public present ID should fail AnyPublicID, got %v", err)
 	}
 }
@@ -675,5 +664,67 @@ func TestSuppressionKeyDeepCloneConstraintOrderAndQuotaIsZero(t *testing.T) {
 	if (DerivationQuotaUsage{Calls: 1}).IsZero() || (DerivationQuotaUsage{InputTokens: 1}).IsZero() ||
 		(DerivationQuotaUsage{OutputTokens: 1}).IsZero() || (DerivationQuotaUsage{WallTimeUS: 1}).IsZero() {
 		t.Fatal("non-zero DerivationQuotaUsage must report IsZero() == false")
+	}
+}
+
+func TestFlattenedUnionJSONRoundTripAndDomainHashes(t *testing.T) {
+	atomID := NewAtomID()
+	repoID := NewRepositoryID()
+	target := ProposalTargetID{Kind: ProposalTargetAtom, AtomID: atomID}
+	rawTarget, err := codec.MarshalCanonical(target)
+	if err != nil {
+		t.Fatalf("marshal target: %v", err)
+	}
+	var gotTarget ProposalTargetID
+	if err := codec.UnmarshalStrict(rawTarget, &gotTarget); err != nil || gotTarget != target {
+		t.Fatalf("target round-trip = (%+v, %v)", gotTarget, err)
+	}
+
+	cs := RepositoryCoreScope(repoID)
+	rawCS, err := codec.MarshalCanonical(cs)
+	if err != nil {
+		t.Fatalf("marshal core scope: %v", err)
+	}
+	var gotCS CoreScopeIdentity
+	if err := codec.UnmarshalStrict(rawCS, &gotCS); err != nil || gotCS != cs {
+		t.Fatalf("core scope round-trip = (%+v, %v)", gotCS, err)
+	}
+
+	for _, app := range []ApplicabilityExpr{
+		ApplicabilityAlways(),
+		ApplicabilityConstraint(ConstraintAll(
+			ConstraintEq(FieldRevisionActive, BoolValue(false)),
+			ConstraintIn(FieldPhaseKind, TextValue("implement"), TextValue("verify")),
+		)),
+	} {
+		raw, err := codec.MarshalCanonical(app)
+		if err != nil {
+			t.Fatalf("marshal app: %v", err)
+		}
+		var got ApplicabilityExpr
+		if err := codec.UnmarshalStrict(raw, &got); err != nil || !got.Equal(app) {
+			t.Fatalf("app round-trip = (%+v, %v), want %+v", got, err, app)
+		}
+	}
+
+	obs1, err := DeriveSourceObservationID("inst", "rev", "rec")
+	if err != nil {
+		t.Fatal(err)
+	}
+	obs2, err := DeriveSourceObservationID("inst", "rev", "rec")
+	if err != nil || obs1 != obs2 {
+		t.Fatalf("DeriveSourceObservationID nondeterministic: %s vs %s (%v)", obs1, obs2, err)
+	}
+	rec1, err := DeriveSourceReceiptID("inst", "rev", "rec")
+	if err != nil || string(rec1) == string(obs1) {
+		t.Fatalf("DeriveSourceReceiptID collision/err: %s (%v)", rec1, err)
+	}
+	h1, err := DeriveEvidenceSpanHash(obs1, 1, "protected text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, err := DeriveEvidenceSpanHash(obs1, 1, "protected text")
+	if err != nil || h1 != h2 {
+		t.Fatalf("DeriveEvidenceSpanHash nondeterministic: %v", err)
 	}
 }

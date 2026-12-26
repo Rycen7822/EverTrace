@@ -321,7 +321,7 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 			"[session_import]\nauto_track_active = true\nopt_in_only = false\n"+
 			"max_body_import_mib_per_run = 64\nexclude_paths = [%q]\n\n"+
 			"[procedure]\ninclude_probationary = false\n\n"+
-			"[global_promotion]\natom = \"full_auto\"\nprocedure = \"manual\"\ncore_membership = \"full_auto\"\n",
+			"[global_promotion]\ncore_membership = \"full_auto\"\n",
 		env.dataDir, wsA,
 	)
 	writeDaemonConfigAtomic(t, env.configPath, cfgV1)
@@ -332,8 +332,6 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 	hashV1 := d.ConfigManager().Admit().Hash()
 
 	wantGP1 := config.GlobalPromotionConfig{
-		Atom:           config.PromotionFullAuto,
-		Procedure:      config.PromotionManual,
 		CoreMembership: config.PromotionFullAuto,
 	}
 	assertV1 := func(label string) {
@@ -366,7 +364,7 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 			"[session_import]\nauto_track_active = false\nopt_in_only = true\n"+
 			"max_body_import_mib_per_run = 192\nexclude_paths = [%q]\n\n"+
 			"[procedure]\ninclude_probationary = true\n\n"+
-			"[global_promotion]\natom = \"manual\"\nprocedure = \"full_auto\"\ncore_membership = \"semi_auto\"\n",
+			"[global_promotion]\ncore_membership = \"semi_auto\"\n",
 		env.dataDir, wsB,
 	)
 	writeDaemonConfigAtomic(t, env.configPath, cfgV2)

@@ -3,6 +3,8 @@ package agy
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -157,29 +159,16 @@ func (e *HookEvent) ToNativeToolUse() (*wire.NativeToolUse, bool) {
 		args = json.RawMessage("null")
 	}
 	return &wire.NativeToolUse{
-		HostKind:        wire.HostAgy,
-		Cwd:             e.Common.Cwd,
-		HookEventName:   ev,
-		Model:           e.Common.EffectiveModel(),
-		PermissionMode:  wire.PermissionDefault,
-		SessionID:       e.Common.ConversationID,
-		ToolInput:       append(json.RawMessage(nil), args...),
-		ToolResponse:    toolResponse,
-		HasToolResponse: hasResp,
-		ToolName:        e.ToolCall.Name,
-		ToolUseID:       e.ToolCall.ID,
-		TranscriptPath:  tp,
-		TurnID:          fmt.Sprintf("step-%d", e.StepIdx),
+		HostKind: wire.HostAgy, Cwd: e.Common.Cwd, HookEventName: ev,
+		Model: e.Common.EffectiveModel(), PermissionMode: wire.PermissionDefault,
+		SessionID: e.Common.ConversationID, ToolInput: append(json.RawMessage(nil), args...),
+		ToolResponse: toolResponse, HasToolResponse: hasResp, ToolName: e.ToolCall.Name,
+		ToolUseID: e.ToolCall.ID, TranscriptPath: tp, TurnID: fmt.Sprintf("step-%d", e.StepIdx),
 	}, true
 }
 
 func IsEvertraceServerName(serverName string) bool {
-	switch serverName {
-	case MCPServerName, PluginName, MCPServerNameAlt:
-		return true
-	default:
-		return false
-	}
+	return serverName == MCPServerName || serverName == PluginName || serverName == MCPServerNameAlt
 }
 
 func EagerEvertraceServerName(toolName string) (string, bool) {
@@ -194,28 +183,25 @@ func EagerEvertraceServerName(toolName string) (string, bool) {
 	return server, true
 }
 
-func evertraceLazyServerName(args json.RawMessage) (string, bool) {
-	obj, err := jsonscan.DecodeExactJSONObject(args)
-	if err != nil {
-		return "", false
+type lazyCallWire struct {
+	ServerName agyReqStr  `json:"ServerName"`
+	ToolName   agyReqStr  `json:"ToolName"`
+	Arguments  rawPresent `json:"Arguments"`
+}
+
+func decodeLazyCall(args json.RawMessage) (lazyCallWire, bool) {
+	trimmed := bytes.TrimSpace(args)
+	if len(trimmed) == 0 || trimmed[0] != '{' || !utf8.Valid(trimmed) {
+		return lazyCallWire{}, false
 	}
-	rawServer, exists := obj["ServerName"]
-	if !exists {
-		return "", false
+	var w lazyCallWire
+	if err := jsonv2.Unmarshal(trimmed, &w, agyDecodeOpts); err != nil {
+		return lazyCallWire{}, false
 	}
-	server, ok := jsonscan.DecodeJSONStringExact(rawServer)
-	if !ok || !IsEvertraceServerName(server) {
-		return "", false
+	if !w.ServerName.set || !IsEvertraceServerName(w.ServerName.val) || !w.ToolName.set || w.ToolName.val != "evertrace" {
+		return lazyCallWire{}, false
 	}
-	rawTool, exists := obj["ToolName"]
-	if !exists {
-		return "", false
-	}
-	toolName, ok := jsonscan.DecodeJSONStringExact(rawTool)
-	if !ok || toolName != "evertrace" {
-		return "", false
-	}
-	return server, true
+	return w, true
 }
 
 func IsEvertraceMCPToolCall(toolName string, toolArgs json.RawMessage) bool {
@@ -223,7 +209,7 @@ func IsEvertraceMCPToolCall(toolName string, toolArgs json.RawMessage) bool {
 		return true
 	}
 	if toolName == "call_mcp_tool" && len(toolArgs) > 0 {
-		_, ok := evertraceLazyServerName(toolArgs)
+		_, ok := decodeLazyCall(toolArgs)
 		return ok
 	}
 	return false
@@ -233,38 +219,25 @@ func IsEvertraceMCPToolCall(toolName string, toolArgs json.RawMessage) bool {
 // Per AGY wire format, Eager mode strips optional string/null toolSummary; Lazy mode rejects it inside Arguments.
 func (tc ToolCall) ExtractEvertraceCall() (*EvertraceCall, error) {
 	if tc.Name == "call_mcp_tool" {
-		server, ok := evertraceLazyServerName(tc.Args)
+		w, ok := decodeLazyCall(tc.Args)
 		if !ok {
 			return nil, nil
 		}
-		obj, err := jsonscan.DecodeExactJSONObject(tc.Args)
-		if err != nil {
+		if !w.Arguments.set {
 			return nil, ErrInvalidMCPArguments
 		}
-		rawArguments, exists := obj["Arguments"]
-		if !exists {
-			return nil, ErrInvalidMCPArguments
-		}
-		call, err := parseCanonicalBindingCall(rawArguments, false)
+		call, err := parseCanonicalBindingCall(w.Arguments.raw, false)
 		if err != nil {
 			return nil, err
 		}
-		return &EvertraceCall{
-			Mode:       CallModeLazy,
-			ServerName: server,
-			Call:       call,
-		}, nil
+		return &EvertraceCall{Mode: CallModeLazy, ServerName: w.ServerName.val, Call: call}, nil
 	}
 	if server, ok := EagerEvertraceServerName(tc.Name); ok {
 		call, err := parseCanonicalBindingCall(tc.Args, true)
 		if err != nil {
 			return nil, err
 		}
-		return &EvertraceCall{
-			Mode:       CallModeEager,
-			ServerName: server,
-			Call:       call,
-		}, nil
+		return &EvertraceCall{Mode: CallModeEager, ServerName: server, Call: call}, nil
 	}
 	return nil, nil
 }
@@ -287,13 +260,155 @@ func parseCanonicalBindingCall(raw json.RawMessage, stripToolSummary bool) (wire
 		return wire.CanonicalBindingCall{}, ErrInvalidMCPArguments
 	}
 	var call wire.CanonicalBindingCall
-	if err := json.Unmarshal(cleanedBytes, &call); err != nil {
-		return wire.CanonicalBindingCall{}, ErrInvalidMCPArguments
-	}
-	if err := call.ValidateTransport(); err != nil {
+	if err := json.Unmarshal(cleanedBytes, &call); err != nil || call.ValidateTransport() != nil {
 		return wire.CanonicalBindingCall{}, ErrInvalidMCPArguments
 	}
 	return call, nil
+}
+
+var agyDecodeOpts = jsonv2.JoinOptions(
+	json.DefaultOptionsV1(),
+	jsonv2.MatchCaseInsensitiveNames(false),
+	json.MatchCaseSensitiveDelimiter(false),
+	json.ReportErrorsWithLegacySemantics(false),
+	jsontext.AllowDuplicateNames(true),
+	jsontext.AllowInvalidUTF8(false),
+)
+
+type rawPresent struct {
+	raw json.RawMessage
+	set bool
+}
+
+func (r *rawPresent) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	v, err := dec.ReadValue()
+	if err != nil {
+		return err
+	}
+	r.raw = append(json.RawMessage(nil), bytes.TrimSpace(v)...)
+	r.set = true
+	return nil
+}
+
+type agyReqStr struct {
+	val string
+	set bool
+}
+
+func (s *agyReqStr) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '"' {
+		return ErrInvalidField
+	}
+	s.val, s.set = tok.String(), true
+	return nil
+}
+
+type agyOptStr struct {
+	val string
+}
+
+func (s *agyOptStr) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return ErrInvalidField
+	}
+	switch tok.Kind() {
+	case 'n':
+		s.val = ""
+	case '"':
+		s.val = tok.String()
+	default:
+		return ErrInvalidField
+	}
+	return nil
+}
+
+type agyU64 uint64
+
+func (u *agyU64) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	v, err := dec.ReadValue()
+	if err != nil {
+		return ErrInvalidField
+	}
+	trimmed := bytes.TrimSpace(v)
+	if len(trimmed) == 0 {
+		return ErrInvalidField
+	}
+	for _, b := range trimmed {
+		if b < '0' || b > '9' {
+			return ErrInvalidField
+		}
+	}
+	n, err := strconv.ParseUint(string(trimmed), 10, 64)
+	if err != nil {
+		return ErrInvalidField
+	}
+	*u = agyU64(n)
+	return nil
+}
+
+type agyBool bool
+
+func (b *agyBool) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	tok, err := dec.ReadToken()
+	if err != nil || (tok.Kind() != 't' && tok.Kind() != 'f') {
+		return ErrInvalidField
+	}
+	*b = agyBool(tok.Bool())
+	return nil
+}
+
+type agyStrSlice []string
+
+func (s *agyStrSlice) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '[' {
+		return ErrInvalidField
+	}
+	out := make([]string, 0)
+	for dec.PeekKind() != ']' {
+		it, err := dec.ReadToken()
+		if err != nil || it.Kind() != '"' {
+			return ErrInvalidField
+		}
+		out = append(out, it.String())
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return ErrInvalidField
+	}
+	*s = out
+	return nil
+}
+
+type agyToolCallWire struct {
+	ID   agyReqStr  `json:"id"`
+	Name agyReqStr  `json:"name"`
+	Args rawPresent `json:"args"`
+}
+
+func (w *agyToolCallWire) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	if dec.PeekKind() != '{' {
+		return ErrInvalidField
+	}
+	type alias agyToolCallWire
+	var a alias
+	if err := jsonv2.UnmarshalDecode(dec, &a, agyDecodeOpts); err != nil {
+		return ErrInvalidField
+	}
+	*w = agyToolCallWire(a)
+	return nil
+}
+
+func (w *agyToolCallWire) toToolCall() (*ToolCall, error) {
+	if w == nil || !w.ID.set || !wire.ValidToolRef(w.ID.val) || !w.Name.set || !wire.ValidBoundedText(w.Name.val, maxIDBytes) {
+		return nil, ErrInvalidField
+	}
+	args := json.RawMessage("null")
+	if w.Args.set {
+		args = w.Args.raw
+	}
+	return &ToolCall{ID: w.ID.val, Name: w.Name.val, Args: args}, nil
 }
 
 func ParseHookInput(data []byte) (*HookEvent, error) {
@@ -303,331 +418,154 @@ func ParseHookInput(data []byte) (*HookEvent, error) {
 	if !utf8.Valid(data) {
 		return nil, ErrInvalidJSON
 	}
-	trimmed := bytes.TrimSpace(data)
+	dec := jsontext.NewDecoder(bytes.NewReader(data), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(false))
+	val, err := dec.ReadValue()
+	if err != nil {
+		return nil, ErrInvalidJSON
+	}
+	trimmed := append([]byte(nil), bytes.TrimSpace(val)...)
 	if len(trimmed) == 0 {
 		return nil, ErrInvalidJSON
 	}
-	var probe any
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	if err := dec.Decode(&probe); err != nil {
-		return nil, ErrInvalidJSON
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return nil, ErrInvalidJSON
 	}
 	if trimmed[0] != '{' {
 		return nil, ErrNotAgyEvent
 	}
-	fields, err := jsonscan.DecodeExactJSONObject(trimmed)
-	if err != nil {
+
+	var probe struct {
+		HookEventName rawPresent `json:"hookEventName"`
+		ConvID        rawPresent `json:"conversationId"`
+		ToolCall      rawPresent `json:"toolCall"`
+		Foreign1      rawPresent `json:"hook_event_name"`
+		Foreign2      rawPresent `json:"event_kind"`
+		Foreign3      rawPresent `json:"tool_name"`
+		Foreign4      rawPresent `json:"tool_input"`
+		Foreign5      rawPresent `json:"session_id"`
+	}
+	if err := jsonv2.Unmarshal(trimmed, &probe, agyDecodeOpts); err != nil {
 		return nil, ErrInvalidJSON
 	}
-
-	hasExplicitAgyEvent := false
-	if rawEv, exists := fields["hookEventName"]; exists {
-		if _, ok := jsonscan.DecodeJSONStringExact(rawEv); ok {
-			hasExplicitAgyEvent = true
-		}
-	}
-	if !hasExplicitAgyEvent && isForeignNativeObject(fields) {
+	hasExplicitEvent := probe.HookEventName.set && len(probe.HookEventName.raw) >= 2 && probe.HookEventName.raw[0] == '"'
+	hasForeign := probe.Foreign1.set || probe.Foreign2.set || probe.Foreign3.set || probe.Foreign4.set || probe.Foreign5.set
+	if !hasExplicitEvent && hasForeign {
 		return nil, ErrNotAgyEvent
 	}
-	_, hasHookEventKey := fields["hookEventName"]
-	_, hasConvIDKey := fields["conversationId"]
-	_, hasToolCallKey := fields["toolCall"]
-	if !hasHookEventKey && !(hasConvIDKey && hasToolCallKey) {
+	if !probe.HookEventName.set && !(probe.ConvID.set && probe.ToolCall.set) {
 		return nil, ErrNotAgyEvent
 	}
 
-	common, err := takeAndValidateCommon(fields)
-	if err != nil {
-		return nil, err
+	var cw struct {
+		HookEventName         agyReqStr   `json:"hookEventName"`
+		ConversationID        agyReqStr   `json:"conversationId"`
+		RootConversationID    agyOptStr   `json:"rootConversationId"`
+		Cwd                   agyReqStr   `json:"cwd"`
+		WorkspacePaths        agyStrSlice `json:"workspacePaths"`
+		TranscriptPath        agyOptStr   `json:"transcriptPath"`
+		ArtifactDirectoryPath agyOptStr   `json:"artifactDirectoryPath"`
+		ModelName             agyOptStr   `json:"modelName"`
+		LastUserInput         agyOptStr   `json:"lastUserInput"`
+	}
+	if err := jsonv2.Unmarshal(trimmed, &cw, agyDecodeOpts); err != nil {
+		return nil, ErrInvalidField
+	}
+	normCwd, ok := wire.NormalizeLexicalAbsolute(cw.Cwd.val)
+	if !cw.HookEventName.set || !cw.ConversationID.set || !wire.ValidRef(cw.ConversationID.val) || !cw.Cwd.set || !ok {
+		return nil, ErrInvalidField
+	}
+	if (cw.RootConversationID.val != "" && !wire.ValidRef(cw.RootConversationID.val)) ||
+		(cw.TranscriptPath.val != "" && !wire.ValidBoundedText(cw.TranscriptPath.val, maxPathBytes)) ||
+		(cw.ArtifactDirectoryPath.val != "" && !wire.ValidBoundedText(cw.ArtifactDirectoryPath.val, maxPathBytes)) ||
+		(cw.ModelName.val != "" && !wire.ValidBoundedText(cw.ModelName.val, maxModelBytes)) {
+		return nil, ErrInvalidField
+	}
+	common := HookCommon{
+		HookEventName: cw.HookEventName.val, ConversationID: cw.ConversationID.val,
+		RootConversationID: cw.RootConversationID.val, Cwd: normCwd, WorkspacePaths: cw.WorkspacePaths,
+		TranscriptPath: cw.TranscriptPath.val, ArtifactDirectoryPath: cw.ArtifactDirectoryPath.val,
+		ModelName: cw.ModelName.val, LastUserInput: cw.LastUserInput.val,
 	}
 
 	switch HookEventKind(common.HookEventName) {
 	case EventSessionStart:
 		return &HookEvent{Kind: EventSessionStart, Common: common}, nil
 	case EventPreToolUse:
-		tc, err := takeToolCall(fields)
+		var ev struct {
+			ToolCall *agyToolCallWire `json:"toolCall"`
+			StepIdx  agyU64           `json:"stepIdx"`
+		}
+		if err := jsonv2.Unmarshal(trimmed, &ev, agyDecodeOpts); err != nil {
+			return nil, ErrInvalidField
+		}
+		tc, err := ev.ToolCall.toToolCall()
 		if err != nil {
 			return nil, err
 		}
-		stepIdx, err := takeDefaultU64(fields, "stepIdx")
-		if err != nil {
-			return nil, err
-		}
-		return &HookEvent{
-			Kind:     EventPreToolUse,
-			Common:   common,
-			ToolCall: tc,
-			StepIdx:  stepIdx,
-		}, nil
+		return &HookEvent{Kind: EventPreToolUse, Common: common, ToolCall: tc, StepIdx: uint64(ev.StepIdx)}, nil
 	case EventPostToolUse:
-		tc, err := takeToolCall(fields)
-		if err != nil {
-			return nil, err
+		var ev struct {
+			ToolCall *agyToolCallWire `json:"toolCall"`
+			StepIdx  agyU64           `json:"stepIdx"`
+			Error    agyOptStr        `json:"error"`
+			Result   agyOptStr        `json:"result"`
 		}
-		stepIdx, err := takeDefaultU64(fields, "stepIdx")
-		if err != nil {
-			return nil, err
+		if err := jsonv2.Unmarshal(trimmed, &ev, agyDecodeOpts); err != nil {
+			return nil, ErrInvalidField
 		}
-		errStr, err := takeOptionalStr(fields, "error")
-		if err != nil {
-			return nil, err
-		}
-		resStr, err := takeOptionalStr(fields, "result")
+		tc, err := ev.ToolCall.toToolCall()
 		if err != nil {
 			return nil, err
 		}
 		return &HookEvent{
-			Kind:     EventPostToolUse,
-			Common:   common,
-			ToolCall: tc,
-			StepIdx:  stepIdx,
-			Error:    errStr,
-			Result:   resStr,
+			Kind: EventPostToolUse, Common: common, ToolCall: tc,
+			StepIdx: uint64(ev.StepIdx), Error: ev.Error.val, Result: ev.Result.val,
 		}, nil
 	case EventPreInvocation:
-		invNum, err := takeDefaultU64(fields, "invocationNum")
-		if err != nil {
-			return nil, err
+		var ev struct {
+			InvocationNum   agyU64 `json:"invocationNum"`
+			InitialNumSteps agyU64 `json:"initialNumSteps"`
 		}
-		initSteps, err := takeDefaultU64(fields, "initialNumSteps")
-		if err != nil {
-			return nil, err
+		if err := jsonv2.Unmarshal(trimmed, &ev, agyDecodeOpts); err != nil {
+			return nil, ErrInvalidField
 		}
 		return &HookEvent{
-			Kind:            EventPreInvocation,
-			Common:          common,
-			InvocationNum:   invNum,
-			InitialNumSteps: initSteps,
+			Kind: EventPreInvocation, Common: common,
+			InvocationNum: uint64(ev.InvocationNum), InitialNumSteps: uint64(ev.InitialNumSteps),
 		}, nil
 	case EventPostInvocation:
-		invNum, err := takeDefaultU64(fields, "invocationNum")
-		if err != nil {
-			return nil, err
+		var ev struct {
+			InvocationNum   agyU64 `json:"invocationNum"`
+			InitialNumSteps agyU64 `json:"initialNumSteps"`
+			FinalNumSteps   agyU64 `json:"finalNumSteps"`
 		}
-		initSteps, err := takeDefaultU64(fields, "initialNumSteps")
-		if err != nil {
-			return nil, err
-		}
-		finalSteps, err := takeDefaultU64(fields, "finalNumSteps")
-		if err != nil {
-			return nil, err
+		if err := jsonv2.Unmarshal(trimmed, &ev, agyDecodeOpts); err != nil {
+			return nil, ErrInvalidField
 		}
 		return &HookEvent{
-			Kind:            EventPostInvocation,
-			Common:          common,
-			InvocationNum:   invNum,
-			InitialNumSteps: initSteps,
-			FinalNumSteps:   finalSteps,
+			Kind: EventPostInvocation, Common: common,
+			InvocationNum: uint64(ev.InvocationNum), InitialNumSteps: uint64(ev.InitialNumSteps),
+			FinalNumSteps: uint64(ev.FinalNumSteps),
 		}, nil
 	case EventStop:
-		execNum, err := takeDefaultU64(fields, "executionNum")
-		if err != nil {
-			return nil, err
+		var ev struct {
+			ExecutionNum       agyU64    `json:"executionNum"`
+			TerminationReason  agyOptStr `json:"terminationReason"`
+			FullyIdle          agyBool   `json:"fullyIdle"`
+			ContinuationActive agyBool   `json:"continuationActive"`
+			Error              agyOptStr `json:"error"`
 		}
-		termReason, err := takeOptionalStr(fields, "terminationReason")
-		if err != nil {
-			return nil, err
-		}
-		fullyIdle, err := takeDefaultBool(fields, "fullyIdle")
-		if err != nil {
-			return nil, err
-		}
-		contActive, err := takeDefaultBool(fields, "continuationActive")
-		if err != nil {
-			return nil, err
-		}
-		errStr, err := takeOptionalStr(fields, "error")
-		if err != nil {
-			return nil, err
+		if err := jsonv2.Unmarshal(trimmed, &ev, agyDecodeOpts); err != nil {
+			return nil, ErrInvalidField
 		}
 		return &HookEvent{
-			Kind:               EventStop,
-			Common:             common,
-			ExecutionNum:       execNum,
-			TerminationReason:  termReason,
-			FullyIdle:          fullyIdle,
-			ContinuationActive: contActive,
-			Error:              errStr,
+			Kind: EventStop, Common: common, ExecutionNum: uint64(ev.ExecutionNum),
+			TerminationReason: ev.TerminationReason.val, FullyIdle: bool(ev.FullyIdle),
+			ContinuationActive: bool(ev.ContinuationActive), Error: ev.Error.val,
 		}, nil
 	default:
 		return nil, ErrUnsupportedEvent
 	}
-}
-
-const maxHookEventNameRaw = 128
-
-type TopLevelEventProbe struct {
-	hasForeignSnake   bool
-	hasHookEventKey   bool
-	hasHookEventName  bool
-	hookEventConflict bool
-	sawPreToolUse     bool
-	hookEventName     string
-	hasToolCallObj    bool
-	hasResult         bool
-	hasError          bool
-	hasStopMarker     bool
-	hasAgyMarker      bool
-	hasConversationID bool
-	hasArtifactDir    bool
-}
-
-// ScanField consumes AGY-specific fields and returns (step, true);
-// for foreign snake_case keys it marks foreign without consuming the value and returns (StepContinue, false).
-func (p *TopLevelEventProbe) ScanField(
-	key string,
-	keyTooLong bool,
-	stream *jsonscan.TopLevelStream,
-) (jsonscan.FieldStep, bool) {
-	if keyTooLong {
-		return jsonscan.StepContinue, false
-	}
-	switch key {
-	case "hook_event_name", "event_kind", "tool_name", "tool_input", "session_id":
-		p.hasForeignSnake = true
-		return jsonscan.StepContinue, false
-	case "hookEventName":
-		p.hasHookEventKey = true
-		c, ok := stream.PeekByte()
-		if !ok {
-			return jsonscan.StepStop, true
-		}
-		if c == '"' {
-			val, st := stream.ReadOptString(maxHookEventNameRaw)
-			switch st {
-			case jsonscan.StreamFieldTruncated:
-				return jsonscan.StepStop, true
-			case jsonscan.StreamFieldTooLong:
-				p.recordHookEventName("")
-				return jsonscan.StepContinue, true
-			case jsonscan.StreamFieldString:
-				p.recordHookEventName(val)
-				return jsonscan.StepContinue, true
-			default:
-				return jsonscan.StepAbort, true
-			}
-		}
-		if p.hasHookEventName {
-			p.hookEventConflict = true
-		}
-		return stream.SkipFieldValue(), true
-	case "toolCall":
-		c, ok := stream.PeekByte()
-		if !ok {
-			return jsonscan.StepStop, true
-		}
-		if c == '{' {
-			p.hasToolCallObj = true
-		}
-		return stream.SkipFieldValue(), true
-	case "result":
-		p.hasResult = true
-		return stream.SkipFieldValue(), true
-	case "error":
-		p.hasError = true
-		return stream.SkipFieldValue(), true
-	case "conversationId":
-		p.hasAgyMarker = true
-		p.hasConversationID = true
-		return stream.SkipFieldValue(), true
-	case "artifactDirectoryPath":
-		p.hasAgyMarker = true
-		p.hasArtifactDir = true
-		return stream.SkipFieldValue(), true
-	case "executionNum", "terminationReason", "fullyIdle", "continuationActive":
-		p.hasAgyMarker = true
-		p.hasStopMarker = true
-		return stream.SkipFieldValue(), true
-	case "workspacePaths", "transcriptPath", "lastUserInput", "stepIdx",
-		"invocationNum", "initialNumSteps", "finalNumSteps",
-		"rootConversationId", "modelName":
-		p.hasAgyMarker = true
-		return stream.SkipFieldValue(), true
-	default:
-		return jsonscan.StepContinue, false
-	}
-}
-
-func (p *TopLevelEventProbe) recordHookEventName(val string) {
-	if val == string(EventPreToolUse) {
-		p.sawPreToolUse = true
-	}
-	if p.hasHookEventName && p.hookEventName != val {
-		p.hookEventConflict = true
-	}
-	p.hookEventName = val
-	p.hasHookEventName = true
-}
-
-func (p *TopLevelEventProbe) ConsumeField(
-	key string,
-	keyTooLong bool,
-	stream *jsonscan.TopLevelStream,
-) jsonscan.FieldStep {
-	if step, consumed := p.ScanField(key, keyTooLong, stream); consumed {
-		return step
-	}
-	return stream.SkipFieldValue()
-}
-
-func (p *TopLevelEventProbe) EventName(oversized bool) (string, bool) {
-	if p.hasHookEventName {
-		if p.hookEventConflict {
-			if p.sawPreToolUse {
-				return "PreToolUse", true
-			}
-			return "Unknown", true
-		}
-		return canonicalEventName(p.hookEventName), true
-	}
-	if p.hasForeignSnake {
-		return "", false
-	}
-	if p.hasToolCallObj && (p.hasAgyMarker || p.hasHookEventKey || oversized) {
-		if p.hasResult || p.hasError {
-			return "PostToolUse", true
-		}
-		return "PreToolUse", true
-	}
-	if p.hasStopMarker && (p.hasHookEventKey || p.hasConversationID || oversized) {
-		return "Stop", true
-	}
-	if p.hasHookEventKey ||
-		(p.hasConversationID && p.hasArtifactDir) ||
-		(oversized && p.hasAgyMarker) {
-		return "Unknown", true
-	}
-	return "", false
-}
-
-func (p *TopLevelEventProbe) RenderFallbackOutput(oversized bool) ([]byte, bool) {
-	eventName, ok := p.EventName(oversized)
-	if !ok {
-		return nil, false
-	}
-	return renderFallbackOutputForEvent(eventName)
-}
-
-func canonicalEventName(name string) string {
-	switch name {
-	case "PreToolUse", "PostToolUse", "SessionStart", "PreInvocation", "PostInvocation", "Stop":
-		return name
-	default:
-		return "Unknown"
-	}
-}
-
-func isForeignNativeObject(fields map[string]json.RawMessage) bool {
-	for _, k := range []string{"hook_event_name", "event_kind", "tool_name", "tool_input", "session_id"} {
-		if _, exists := fields[k]; exists {
-			return true
-		}
-	}
-	return false
 }
 
 type PreToolUseDecision string
@@ -644,10 +582,7 @@ type PreToolUseOutput struct {
 }
 
 func DenyOutput(reason string) PreToolUseOutput {
-	return PreToolUseOutput{
-		Decision: DecisionDeny,
-		Reason:   reason,
-	}
+	return PreToolUseOutput{Decision: DecisionDeny, Reason: reason}
 }
 
 // AllowWithBoundWorkspace returns an AGY allow response using AGY's shallow-merge overwrite:
@@ -674,10 +609,7 @@ func AllowWithBoundWorkspace(call *EvertraceCall, issuedWorkspace string) (PreTo
 	default:
 		return PreToolUseOutput{}, ErrInvalidMCPArguments
 	}
-	return PreToolUseOutput{
-		Decision:  DecisionAllow,
-		Overwrite: overwrite,
-	}, nil
+	return PreToolUseOutput{Decision: DecisionAllow, Overwrite: overwrite}, nil
 }
 
 func (o PreToolUseOutput) ToJSON() ([]byte, error) {
@@ -688,206 +620,73 @@ func (o PreToolUseOutput) ToJSON() ([]byte, error) {
 	return out, nil
 }
 
-func RenderEmptyOutput() []byte {
-	return []byte("{}")
-}
+func RenderEmptyOutput() []byte { return []byte("{}") }
 
 // RenderStopOutput returns `{"decision":""}` (AGY Stop MUST NOT emit `{}`).
-func RenderStopOutput() []byte {
-	return []byte(`{"decision":""}`)
-}
+func RenderStopOutput() []byte { return []byte(`{"decision":""}`) }
 
-func RenderFallbackOutput(data []byte, oversized bool) ([]byte, bool) {
-	var probe TopLevelEventProbe
-	jsonscan.ScanTopLevelObjectStream(bytes.NewReader(data), 0, probe.ConsumeField)
-	return probe.RenderFallbackOutput(oversized)
-}
-
-func renderFallbackOutputForEvent(eventName string) ([]byte, bool) {
-	switch eventName {
-	case "PreToolUse":
-		return []byte(`{"decision":"allow"}`), true
-	case "Stop":
-		return RenderStopOutput(), true
-	default:
-		return RenderEmptyOutput(), true
-	}
-}
-
-func takeAndValidateCommon(fields map[string]json.RawMessage) (HookCommon, error) {
-	eventName, err := takeRequiredStr(fields, "hookEventName")
-	if err != nil {
-		return HookCommon{}, err
-	}
-	convID, err := takeRequiredStr(fields, "conversationId")
-	if err != nil || !wire.ValidRef(convID) {
-		return HookCommon{}, ErrInvalidField
-	}
-	cwdRaw, err := takeRequiredStr(fields, "cwd")
-	if err != nil {
-		return HookCommon{}, ErrInvalidField
-	}
-	normCwd, ok := wire.NormalizeLexicalAbsolute(cwdRaw)
-	if !ok {
-		return HookCommon{}, ErrInvalidField
-	}
-	rootConvID, err := takeOptionalStr(fields, "rootConversationId")
-	if err != nil {
-		return HookCommon{}, ErrInvalidField
-	}
-	if rootConvID != "" && !wire.ValidRef(rootConvID) {
-		return HookCommon{}, ErrInvalidField
-	}
-	wsPaths, err := takeDefaultStrSlice(fields, "workspacePaths")
-	if err != nil {
-		return HookCommon{}, ErrInvalidField
-	}
-	transcriptPath, err := takeOptionalBoundedStr(fields, "transcriptPath", maxPathBytes)
-	if err != nil {
-		return HookCommon{}, ErrInvalidField
-	}
-	artifactDir, err := takeOptionalBoundedStr(fields, "artifactDirectoryPath", maxPathBytes)
-	if err != nil {
-		return HookCommon{}, ErrInvalidField
-	}
-	modelName, err := takeOptionalBoundedStr(fields, "modelName", maxModelBytes)
-	if err != nil {
-		return HookCommon{}, ErrInvalidField
-	}
-	lastUserInput, err := takeOptionalStr(fields, "lastUserInput")
-	if err != nil {
-		return HookCommon{}, ErrInvalidField
-	}
-	return HookCommon{
-		HookEventName:         eventName,
-		ConversationID:        convID,
-		RootConversationID:    rootConvID,
-		Cwd:                   normCwd,
-		WorkspacePaths:        wsPaths,
-		TranscriptPath:        transcriptPath,
-		ArtifactDirectoryPath: artifactDir,
-		ModelName:             modelName,
-		LastUserInput:         lastUserInput,
-	}, nil
-}
-
-func takeToolCall(fields map[string]json.RawMessage) (*ToolCall, error) {
-	raw, exists := fields["toolCall"]
-	if !exists {
-		return nil, ErrInvalidField
-	}
-	delete(fields, "toolCall")
-	tcFields, err := jsonscan.DecodeExactJSONObject(raw)
-	if err != nil {
-		return nil, ErrInvalidField
-	}
-	id, err := takeRequiredStr(tcFields, "id")
-	if err != nil || !wire.ValidToolRef(id) {
-		return nil, ErrInvalidField
-	}
-	name, err := takeRequiredStr(tcFields, "name")
-	if err != nil || !wire.ValidBoundedText(name, maxIDBytes) {
-		return nil, ErrInvalidField
-	}
-	args := json.RawMessage("null")
-	if rawArgs, exists := tcFields["args"]; exists {
-		args = append(json.RawMessage(nil), bytes.TrimSpace(rawArgs)...)
-	}
-	return &ToolCall{
-		ID:   id,
-		Name: name,
-		Args: args,
-	}, nil
-}
-
-func takeRequiredStr(fields map[string]json.RawMessage, key string) (string, error) {
-	raw, exists := fields[key]
-	if !exists {
-		return "", ErrInvalidField
-	}
-	delete(fields, key)
-	s, ok := jsonscan.DecodeJSONStringExact(raw)
-	if !ok {
-		return "", ErrInvalidField
-	}
-	return s, nil
-}
-
-func takeOptionalStr(fields map[string]json.RawMessage, key string) (string, error) {
-	raw, exists := fields[key]
-	if !exists {
-		return "", nil
-	}
-	delete(fields, key)
-	opt, ok := jsonscan.DecodeJSONOptStringExact(raw)
-	if !ok {
-		return "", ErrInvalidField
-	}
-	if opt == nil {
-		return "", nil
-	}
-	return *opt, nil
-}
-
-func takeOptionalBoundedStr(fields map[string]json.RawMessage, key string, maxBytes int) (string, error) {
-	val, err := takeOptionalStr(fields, key)
-	if err != nil {
-		return "", err
-	}
-	if val != "" && !wire.ValidBoundedText(val, maxBytes) {
-		return "", ErrInvalidField
-	}
-	return val, nil
-}
-
-func takeDefaultU64(fields map[string]json.RawMessage, key string) (uint64, error) {
-	raw, exists := fields[key]
-	if !exists {
-		return 0, nil
-	}
-	delete(fields, key)
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] < '0' || trimmed[0] > '9' {
-		return 0, ErrInvalidField
-	}
-	for _, b := range trimmed {
-		if b < '0' || b > '9' {
-			return 0, ErrInvalidField
+// RenderFallbackOutput inspects a <=1 MiB prefix of a malformed or oversized AGY payload
+// and returns the fail-open AGY JSON response when AGY markers are detected.
+func RenderFallbackOutput(data []byte) ([]byte, bool) {
+	var (
+		hasForeign   bool
+		hasHookEvent bool
+		hookEvent    string
+		hasToolCall  bool
+		hasResultErr bool
+		hasAgyMarker bool
+	)
+	jsonscan.ScanTopLevelObject(data, func(keySpan jsonscan.RawStr, buf []byte, pos *int) jsonscan.FieldStep {
+		key, ok := jsonscan.DecodeStringBounded(buf, keySpan, 64)
+		if !ok {
+			return jsonscan.SkipFieldValue(buf, pos)
+		}
+		switch key {
+		case "hook_event_name", "event_kind", "tool_name", "tool_input", "session_id":
+			hasForeign = true
+		case "hookEventName":
+			hasHookEvent = true
+			if *pos < len(buf) && buf[*pos] == '"' {
+				if vSpan, ok := jsonscan.ScanJSONString(buf, pos); ok {
+					if v, ok := jsonscan.DecodeStringBounded(buf, vSpan, 64); ok {
+						hookEvent = v
+					}
+					return jsonscan.StepContinue
+				}
+				return jsonscan.StepStop
+			}
+		case "toolCall":
+			if *pos < len(buf) && buf[*pos] == '{' {
+				hasToolCall = true
+			}
+		case "result", "error":
+			hasResultErr = true
+		case "conversationId", "artifactDirectoryPath", "executionNum", "terminationReason":
+			hasAgyMarker = true
+		}
+		return jsonscan.SkipFieldValue(buf, pos)
+	})
+	if hookEvent != "" {
+		switch hookEvent {
+		case "PreToolUse":
+			return []byte(`{"decision":"allow"}`), true
+		case "Stop":
+			return RenderStopOutput(), true
+		default:
+			return RenderEmptyOutput(), true
 		}
 	}
-	v, err := strconv.ParseUint(string(trimmed), 10, 64)
-	if err != nil {
-		return 0, ErrInvalidField
+	if hasForeign {
+		return nil, false
 	}
-	return v, nil
-}
-
-func takeDefaultBool(fields map[string]json.RawMessage, key string) (bool, error) {
-	raw, exists := fields[key]
-	if !exists {
-		return false, nil
+	if hasToolCall {
+		if hasResultErr {
+			return RenderEmptyOutput(), true
+		}
+		return []byte(`{"decision":"allow"}`), true
 	}
-	delete(fields, key)
-	trimmed := bytes.TrimSpace(raw)
-	switch string(trimmed) {
-	case "true":
-		return true, nil
-	case "false":
-		return false, nil
-	default:
-		return false, ErrInvalidField
+	if hasHookEvent || hasAgyMarker {
+		return RenderEmptyOutput(), true
 	}
-}
-
-func takeDefaultStrSlice(fields map[string]json.RawMessage, key string) ([]string, error) {
-	raw, exists := fields[key]
-	if !exists {
-		return nil, nil
-	}
-	delete(fields, key)
-	out, ok := jsonscan.DecodeJSONStringSliceExact(raw)
-	if !ok {
-		return nil, ErrInvalidField
-	}
-	return out, nil
+	return nil, false
 }

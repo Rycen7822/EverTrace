@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -124,31 +125,31 @@ func scanSession(stmt *sqlite3.Stmt) Session {
 	return Session{
 		SourceKey:               stmt.ColumnText(0),
 		SessionID:               stmt.ColumnText(1),
-		SourceInstanceID:        scanNullText(stmt, 2),
+		SourceInstanceID:        sqlite.ScanNullText(stmt, 2),
 		Revision:                stmt.ColumnInt64(3),
 		SourcePath:              stmt.ColumnText(4),
 		SourceFormat:            stmt.ColumnText(5),
 		SourceRevision:          stmt.ColumnText(6),
 		SourceFingerprint:       stmt.ColumnText(7),
-		Host:                    scanNullText(stmt, 8),
-		ModelProfile:            scanNullText(stmt, 9),
-		Title:                   scanNullText(stmt, 10),
-		IsSubagent:              scanBool(stmt, 11),
-		SourceMissing:           scanBool(stmt, 12),
+		Host:                    sqlite.ScanNullText(stmt, 8),
+		ModelProfile:            sqlite.ScanNullText(stmt, 9),
+		Title:                   sqlite.ScanNullText(stmt, 10),
+		IsSubagent:              sqlite.ScanBool(stmt, 11),
+		SourceMissing:           sqlite.ScanBool(stmt, 12),
 		MetadataState:           stmt.ColumnText(13),
 		BodyState:               stmt.ColumnText(14),
-		AccessDecision:          scanNullText(stmt, 15),
+		AccessDecision:          sqlite.ScanNullText(stmt, 15),
 		WorkspaceResolutionKind: stmt.ColumnText(16),
-		WorkspaceHint:           scanNullText(stmt, 17),
-		ResolvedRepositoryID:    scanNullText(stmt, 18),
-		ResolvedWorktreeID:      scanNullText(stmt, 19),
-		ProspectiveRepositoryID: scanNullText(stmt, 20),
-		ProspectiveWorktreeID:   scanNullText(stmt, 21),
-		ProspectiveOriginClosed: scanNullBool(stmt, 22),
+		WorkspaceHint:           sqlite.ScanNullText(stmt, 17),
+		ResolvedRepositoryID:    sqlite.ScanNullText(stmt, 18),
+		ResolvedWorktreeID:      sqlite.ScanNullText(stmt, 19),
+		ProspectiveRepositoryID: sqlite.ScanNullText(stmt, 20),
+		ProspectiveWorktreeID:   sqlite.ScanNullText(stmt, 21),
+		ProspectiveOriginClosed: sqlite.ScanNullBool(stmt, 22),
 		FileSize:                stmt.ColumnInt64(23),
 		FileMtimeUS:             stmt.ColumnInt64(24),
-		StartedAtUS:             scanNullInt64(stmt, 25),
-		EndedAtUS:               scanNullInt64(stmt, 26),
+		StartedAtUS:             sqlite.ScanNullInt64(stmt, 25),
+		EndedAtUS:               sqlite.ScanNullInt64(stmt, 26),
 		UpdatedAtUS:             stmt.ColumnInt64(27),
 		UpdatedSeq:              stmt.ColumnInt64(28),
 		MetadataJSON:            stmt.ColumnText(29),
@@ -197,35 +198,29 @@ func (r *ReadTx) resolveTaskRequestRootSources(taskID string) (instIDs, sessIDs 
 	if r == nil || r.conn == nil || taskID == "" {
 		return nil, nil, nil
 	}
-	tStmt, _, err := r.conn.Prepare(`SELECT payload_json FROM tasks WHERE task_id = ? AND is_current = 1`)
-	if err != nil {
-		return nil, nil, err
-	}
-	tStmt.BindText(1, taskID)
 	refSet := make(map[string]struct{})
-	for tStmt.Step() {
+	err = forEachRow(r.conn, `SELECT payload_json FROM tasks WHERE task_id = ? AND is_current = 1`, func(stmt *sqlite3.Stmt) error {
 		var tp struct {
 			RequestRootRefs []string `json:"request_root_refs"`
 		}
-		if json.Unmarshal([]byte(tStmt.ColumnText(0)), &tp) == nil {
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &tp) == nil {
 			for _, ref := range tp.RequestRootRefs {
 				if ref != "" {
 					refSet[ref] = struct{}{}
 				}
 			}
 		}
-	}
-	tErr := tStmt.Err()
-	tStmt.Close()
-	if tErr != nil || len(refSet) == 0 {
-		return nil, nil, tErr
+		return nil
+	}, taskID)
+	if err != nil || len(refSet) == 0 {
+		return nil, nil, err
 	}
 
 	refs := sortedKeys(refSet)
 	instSet := make(map[string]struct{})
 	sessSet := make(map[string]struct{})
 	if err := forEachChunk(refs, scopeBatchSize, func(batch []string) error {
-		ph := placeholders(len(batch))
+		ph := sqlite.Placeholders(len(batch))
 		args := append(stringsToAny(batch), stringsToAny(batch)...)
 		return forEachRow(r.conn, `
 			SELECT DISTINCT source_instance_id, source_session_ref
@@ -316,10 +311,10 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 				` JOIN episode_sessions es_b ON es_b.episode_id = wb_t.episode_id` +
 				` WHERE wb_t.primary_task_id = ? AND wb_t.episode_id IS NOT NULL AND es_b.session_id = s.session_id)`,
 			`EXISTS (` +
-				`SELECT 1 FROM workstreams ws_t` +
+				`SELECT 1 FROM work_episodes ws_t` +
 				` JOIN work_episodes ep_w ON ep_w.workstream_id = ws_t.workstream_id AND ep_w.is_current = 1` +
 				` JOIN episode_sessions es_w ON es_w.episode_id = ep_w.episode_id` +
-				` WHERE ws_t.task_id = ? AND es_w.session_id = s.session_id)`,
+				` WHERE ws_t.task_id = ? AND ws_t.boundary_status = 'workstream' AND es_w.session_id = s.session_id)`,
 			`EXISTS (` +
 				`SELECT 1 FROM semantic_digests sd_t` +
 				` WHERE sd_t.task_id = ?` +
@@ -331,11 +326,11 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 			return nil, rErr
 		}
 		if len(reqInsts) > 0 {
-			taskConds = append(taskConds, `COALESCE(s.source_instance_id, s.source_key) IN (`+placeholders(len(reqInsts))+`)`)
+			taskConds = append(taskConds, `COALESCE(s.source_instance_id, s.source_key) IN (`+sqlite.Placeholders(len(reqInsts))+`)`)
 			args = append(args, stringsToAny(reqInsts)...)
 		}
 		if len(reqSesses) > 0 {
-			taskConds = append(taskConds, `s.session_id IN (`+placeholders(len(reqSesses))+`)`)
+			taskConds = append(taskConds, `s.session_id IN (`+sqlite.Placeholders(len(reqSesses))+`)`)
 			args = append(args, stringsToAny(reqSesses)...)
 		}
 		conds = append(conds, `(`+strings.Join(taskConds, ` OR `)+`)`)
@@ -472,15 +467,12 @@ func (r *ReadTx) ListSourceArchiveRevisions(
 		limit = 64
 	}
 	if currentRevision == "" {
-		stmt, _, err := r.conn.Prepare(`SELECT source_revision FROM sessions WHERE source_instance_id = ? LIMIT 1`)
-		if err != nil {
+		rev, err := queryOne(r.conn, `SELECT source_revision FROM sessions WHERE source_instance_id = ? LIMIT 1`,
+			func(stmt *sqlite3.Stmt) (string, error) { return stmt.ColumnText(0), nil }, sourceInstanceID)
+		if err != nil && !errors.Is(err, ErrNotFound) {
 			return nil, false, err
 		}
-		stmt.BindText(1, sourceInstanceID)
-		if stmt.Step() {
-			currentRevision = stmt.ColumnText(0)
-		}
-		stmt.Close()
+		currentRevision = rev
 	}
 
 	conds := []string{
@@ -522,17 +514,17 @@ func (r *ReadTx) ListSourceArchiveRevisions(
 			Watermark: SourceWatermark{
 				SourceInstanceID:      stmt.ColumnText(0),
 				SourceRevision:        stmt.ColumnText(1),
-				PreviousRevision:      scanNullText(stmt, 2),
+				PreviousRevision:      sqlite.ScanNullText(stmt, 2),
 				RevisionMode:          stmt.ColumnText(3),
 				AdmissionSeq:          stmt.ColumnInt64(4),
 				SourceSequence:        stmt.ColumnInt64(5),
-				ConfirmedPrefixDigest: scanNullText(stmt, 6),
-				EarlierFenceByte:      scanNullInt64(stmt, 7),
-				EarlierThroughByte:    scanNullInt64(stmt, 8),
-				EarlierPrefixDigest:   scanNullText(stmt, 9),
+				ConfirmedPrefixDigest: sqlite.ScanNullText(stmt, 6),
+				EarlierFenceByte:      sqlite.ScanNullInt64(stmt, 7),
+				EarlierThroughByte:    sqlite.ScanNullInt64(stmt, 8),
+				EarlierPrefixDigest:   sqlite.ScanNullText(stmt, 9),
 				UpdatedSeq:            stmt.ColumnInt64(10),
 			},
-			IsCurrent: scanBool(stmt, 11),
+			IsCurrent: sqlite.ScanBool(stmt, 11),
 		}, nil
 	}, args...)
 }
@@ -629,29 +621,29 @@ func ScanSourceRecord(stmt *sqlite3.Stmt) SourceRecord {
 		ObservationRole:      stmt.ColumnText(7),
 		ArchiveMode:          stmt.ColumnText(8),
 		SourceSequence:       stmt.ColumnInt64(9),
-		SourceSequenceOrigin: scanNullInt64(stmt, 10),
-		CloseWatermark:       scanNullInt64(stmt, 11),
-		ByteStart:            scanNullInt64(stmt, 12),
-		ByteEnd:              scanNullInt64(stmt, 13),
+		SourceSequenceOrigin: sqlite.ScanNullInt64(stmt, 10),
+		CloseWatermark:       sqlite.ScanNullInt64(stmt, 11),
+		ByteStart:            sqlite.ScanNullInt64(stmt, 12),
+		ByteEnd:              sqlite.ScanNullInt64(stmt, 13),
 		CasRef:               stmt.ColumnText(14),
 		ProtectedLength:      stmt.ColumnInt64(15),
 		OriginalLength:       stmt.ColumnInt64(16),
 		EventTimeUS:          stmt.ColumnInt64(17),
 		RecordedAtUS:         stmt.ColumnInt64(18),
-		RepositoryID:         scanNullText(stmt, 19),
-		WorktreeID:           scanNullText(stmt, 20),
-		TaskID:               scanNullText(stmt, 21),
-		HasUnsupportedClass:  scanBool(stmt, 22),
-		HasLifecycle:         scanBool(stmt, 23),
-		IsWeakSessionImport:  scanBool(stmt, 24),
-		SurfaceText:          scanNullText(stmt, 25),
-		SurfaceSpanHash:      scanNullText(stmt, 26),
-		SuppressionRefHash:   scanNullText(stmt, 27),
-		SurfaceSeq:           scanNullInt64(stmt, 28),
+		RepositoryID:         sqlite.ScanNullText(stmt, 19),
+		WorktreeID:           sqlite.ScanNullText(stmt, 20),
+		TaskID:               sqlite.ScanNullText(stmt, 21),
+		HasUnsupportedClass:  sqlite.ScanBool(stmt, 22),
+		HasLifecycle:         sqlite.ScanBool(stmt, 23),
+		IsWeakSessionImport:  sqlite.ScanBool(stmt, 24),
+		SurfaceText:          sqlite.ScanNullText(stmt, 25),
+		SurfaceSpanHash:      sqlite.ScanNullText(stmt, 26),
+		SuppressionRefHash:   sqlite.ScanNullText(stmt, 27),
+		SurfaceSeq:           sqlite.ScanNullInt64(stmt, 28),
 		UpdatedSeq:           stmt.ColumnInt64(29),
 		ReceiptJSON:          stmt.ColumnText(30),
 		ObservationJSON:      stmt.ColumnText(31),
-		SurfaceJSON:          scanNullText(stmt, 32),
+		SurfaceJSON:          sqlite.ScanNullText(stmt, 32),
 	}
 }
 
@@ -678,7 +670,7 @@ func (r *ReadTx) ListSourceRecordsByObsIDs(obsIDs []string) ([]SourceRecord, err
 		chunk := unique[start:min(start+scopeBatchSize, len(unique))]
 		q := `SELECT ` + sourceRecordSelectCols + `
 			FROM source_records
-			WHERE source_observation_id IN (` + placeholders(len(chunk)) + `)`
+			WHERE source_observation_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
 		if err := sqlite.ForEach(r.conn, q, func(stmt *sqlite3.Stmt) error {
 			out = append(out, ScanSourceRecord(stmt))
 			return nil

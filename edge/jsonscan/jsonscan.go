@@ -3,12 +3,11 @@ package jsonscan
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"io"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -22,9 +21,7 @@ type RawStr struct {
 	Escaped bool
 }
 
-func (s RawStr) RawSlice(data []byte) []byte {
-	return data[s.Start:s.End]
-}
+func (s RawStr) RawSlice(data []byte) []byte { return data[s.Start:s.End] }
 
 type ScanOutcome uint8
 
@@ -43,16 +40,14 @@ const (
 	StepAbort
 )
 
+func trimJSONWS(b []byte) []byte { return bytes.Trim(b, " \t\n\r") }
+
+func isJSONWS(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
 func SkipWS(data []byte, pos *int) {
 	i := *pos
-	for i < len(data) {
-		switch data[i] {
-		case ' ', '\t', '\n', '\r':
-			i++
-		default:
-			*pos = i
-			return
-		}
+	for i < len(data) && isJSONWS(data[i]) {
+		i++
 	}
 	*pos = i
 }
@@ -61,28 +56,27 @@ func SkipWS(data []byte, pos *int) {
 // or to the failure offset (len(data) if truncated).
 func ScanJSONString(data []byte, pos *int) (RawStr, bool) {
 	i := *pos
-	if i >= len(data) || data[i] != '"' {
+	if i < 0 || i >= len(data) || data[i] != '"' {
 		return RawStr{}, false
 	}
 	start := i + 1
 	i = start
 	escaped := false
 	for i < len(data) {
-		b := data[i]
-		if b == '"' {
+		switch data[i] {
+		case '"':
 			*pos = i + 1
 			return RawStr{Start: start, End: i, Escaped: escaped}, true
-		}
-		if b == '\\' {
+		case '\\':
 			escaped = true
 			i += 2
 			if i > len(data) {
 				*pos = len(data)
 				return RawStr{}, false
 			}
-			continue
+		default:
+			i++
 		}
-		i++
 	}
 	*pos = len(data)
 	return RawStr{}, false
@@ -96,265 +90,60 @@ func DecodeStringBounded(data []byte, span RawStr, maxBytes int) (string, bool) 
 	if span.Start < 0 || span.End < span.Start || span.End > len(data) {
 		return "", false
 	}
-	raw := data[span.Start:span.End]
-	if !span.Escaped {
-		if maxBytes > 0 && len(raw) > maxBytes {
-			return "", false
-		}
-		if !validUnescapedJSONString(raw) {
-			return "", false
-		}
-		return string(raw), true
+	var quoted []byte
+	if span.Start > 0 && span.End < len(data) && data[span.Start-1] == '"' && data[span.End] == '"' {
+		quoted = data[span.Start-1 : span.End+1]
+	} else {
+		inner := data[span.Start:span.End]
+		quoted = make([]byte, len(inner)+2)
+		quoted[0], quoted[len(quoted)-1] = '"', '"'
+		copy(quoted[1:], inner)
 	}
-	s, _, ok := unescapeJSONString(raw, maxBytes, false)
-	return s, ok
+	out, err := jsontext.AppendUnquote(nil, quoted)
+	if err != nil || (maxBytes > 0 && len(out) > maxBytes) {
+		return "", false
+	}
+	return string(out), true
 }
 
 func DecodeStringPrefix(raw []byte, maxDecoded int) (string, bool, bool) {
 	if maxDecoded < 0 {
 		return "", false, false
 	}
-	pos := 0
-	span, ok := ScanJSONString(raw, &pos)
-	if !ok || pos != len(raw) || !validateScannedString(raw, span) {
+	out, err := jsontext.AppendUnquote(nil, raw)
+	if err != nil {
 		return "", false, false
 	}
-	inner := raw[span.Start:span.End]
-	if !span.Escaped {
-		if len(inner) <= maxDecoded {
-			return string(inner), false, true
-		}
-		end := maxDecoded
-		for end > 0 && end < len(inner) && !utf8.RuneStart(inner[end]) {
-			end--
-		}
-		return string(inner[:end]), true, true
+	if len(out) <= maxDecoded {
+		return string(out), false, true
 	}
-	if maxDecoded == 0 {
-		return "", len(inner) > 0, true
+	end := maxDecoded
+	for end > 0 && !utf8.RuneStart(out[end]) {
+		end--
 	}
-	return unescapeJSONString(inner, maxDecoded, true)
-}
-
-func validUnescapedJSONString(raw []byte) bool {
-	valid, _ := scanUnescapedJSONString(raw)
-	return valid
-}
-
-func scanUnescapedJSONString(raw []byte) (valid, hasNonSpace bool) {
-	for i := 0; i < len(raw); {
-		c := raw[i]
-		if c < 0x20 || c == '"' || c == '\\' {
-			return false, false
-		}
-		if c < utf8.RuneSelf {
-			if c != ' ' {
-				hasNonSpace = true
-			}
-			i++
-			continue
-		}
-		r, size := utf8.DecodeRune(raw[i:])
-		if r == utf8.RuneError && size == 1 {
-			return false, false
-		}
-		if !unicode.IsSpace(r) {
-			hasNonSpace = true
-		}
-		i += size
-	}
-	return true, hasNonSpace
-}
-
-func unescapeJSONString(raw []byte, maxBytes int, truncate bool) (string, bool, bool) {
-	var b strings.Builder
-	if maxBytes > 0 && len(raw) > maxBytes {
-		b.Grow(maxBytes)
-	} else {
-		b.Grow(len(raw))
-	}
-	i := 0
-	for i < len(raw) {
-		c := raw[i]
-		if c < 0x20 || c == '"' {
-			return "", false, false
-		}
-		if c != '\\' {
-			if c < utf8.RuneSelf {
-				if maxBytes > 0 && b.Len()+1 > maxBytes {
-					if truncate {
-						return b.String(), true, true
-					}
-					return "", false, false
-				}
-				b.WriteByte(c)
-				i++
-				continue
-			}
-			r, size := utf8.DecodeRune(raw[i:])
-			if r == utf8.RuneError && size == 1 {
-				return "", false, false
-			}
-			if maxBytes > 0 && b.Len()+size > maxBytes {
-				if truncate {
-					return b.String(), true, true
-				}
-				return "", false, false
-			}
-			b.Write(raw[i : i+size])
-			i += size
-			continue
-		}
-		r, next, ok := decodeJSONEscape(raw, i)
-		if !ok {
-			return "", false, false
-		}
-		n := utf8.RuneLen(r)
-		if n < 0 {
-			return "", false, false
-		}
-		if maxBytes > 0 && b.Len()+n > maxBytes {
-			if truncate {
-				return b.String(), true, true
-			}
-			return "", false, false
-		}
-		if r < utf8.RuneSelf {
-			b.WriteByte(byte(r))
-		} else {
-			b.WriteRune(r)
-		}
-		i = next
-	}
-	return b.String(), false, true
-}
-
-func decodeJSONEscape(raw []byte, i int) (rune, int, bool) {
-	i++
-	if i >= len(raw) {
-		return 0, i, false
-	}
-	switch raw[i] {
-	case '"':
-		return '"', i + 1, true
-	case '\\':
-		return '\\', i + 1, true
-	case '/':
-		return '/', i + 1, true
-	case 'b':
-		return '\b', i + 1, true
-	case 'f':
-		return '\f', i + 1, true
-	case 'n':
-		return '\n', i + 1, true
-	case 'r':
-		return '\r', i + 1, true
-	case 't':
-		return '\t', i + 1, true
-	case 'u':
-		if i+5 > len(raw) {
-			return 0, i, false
-		}
-		u1, ok := parseHex4(raw[i+1 : i+5])
-		if !ok {
-			return 0, i, false
-		}
-		i += 5
-		if utf16.IsSurrogate(rune(u1)) {
-			if u1 >= 0xDC00 {
-				return 0, i, false
-			}
-			if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
-				return 0, i, false
-			}
-			u2, ok := parseHex4(raw[i+2 : i+6])
-			if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
-				return 0, i, false
-			}
-			return utf16.DecodeRune(rune(u1), rune(u2)), i + 6, true
-		}
-		return rune(u1), i, true
-	default:
-		return 0, i, false
-	}
-}
-
-func parseHex4(b []byte) (uint16, bool) {
-	if len(b) != 4 {
-		return 0, false
-	}
-	var v uint16
-	for _, c := range b {
-		v <<= 4
-		switch {
-		case c >= '0' && c <= '9':
-			v |= uint16(c - '0')
-		case c >= 'a' && c <= 'f':
-			v |= uint16(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			v |= uint16(c-'A') + 10
-		default:
-			return 0, false
-		}
-	}
-	return v, true
+	return string(out[:end]), true, true
 }
 
 func SkipJSONValue(data []byte, pos *int) bool {
-	if *pos >= len(data) {
+	if *pos < 0 || *pos >= len(data) || isJSONWS(data[*pos]) {
 		return false
 	}
-	switch data[*pos] {
-	case '"':
-		_, ok := ScanJSONString(data, pos)
-		return ok
-	case '{', '[':
-		var stack [MaxNestingDepth]byte
-		top := 0
-		for *pos < len(data) {
-			switch data[*pos] {
-			case '"':
-				if _, ok := ScanJSONString(data, pos); !ok {
-					return false
-				}
-			case '{':
-				if top >= len(stack) {
-					return false
-				}
-				stack[top] = '}'
-				top++
-				*pos++
-			case '[':
-				if top >= len(stack) {
-					return false
-				}
-				stack[top] = ']'
-				top++
-				*pos++
-			case '}', ']':
-				if top == 0 || stack[top-1] != data[*pos] {
-					return false
-				}
-				top--
-				*pos++
-				if top == 0 {
-					return true
-				}
-			default:
-				*pos++
+	base := *pos
+	dec := jsontext.NewDecoder(bytes.NewReader(data[base:]), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(false))
+	for {
+		if _, err := dec.ReadToken(); err != nil {
+			if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) {
+				*pos = len(data)
 			}
+			return false
 		}
-		return false
-	default:
-		start := *pos
-		for *pos < len(data) {
-			b := data[*pos]
-			if b == ',' || b == '}' || b == ']' || b == ' ' || b == '\t' || b == '\n' || b == '\r' {
-				break
-			}
-			*pos++
+		if dec.StackDepth() > MaxNestingDepth {
+			return false
 		}
-		return *pos > start
+		if dec.StackDepth() == 0 {
+			*pos = base + int(dec.InputOffset())
+			return true
+		}
 	}
 }
 
@@ -444,13 +233,15 @@ func ExtractRootStringField(data []byte, field string) (string, bool) {
 		found    bool
 	)
 	err := ScanRootFieldsStrict(data, func(key RawStr, val []byte) error {
-		if matchRawKey(data, key, field) {
-			if len(val) >= 2 && val[0] == '"' {
-				foundVal = val
-				found = true
-			} else {
-				found = false
-			}
+		matched := false
+		if !key.Escaped {
+			matched = string(data[key.Start:key.End]) == field
+		} else if decoded, ok := DecodeStringBounded(data, key, len(field)+4); ok {
+			matched = decoded == field
+		}
+		if matched {
+			foundVal = val
+			found = len(val) >= 2 && val[0] == '"'
 		}
 		return nil
 	})
@@ -461,323 +252,85 @@ func ExtractRootStringField(data []byte, field string) (string, bool) {
 }
 
 func ScanRootFieldsStrict(data []byte, onField func(key RawStr, val []byte) error) error {
-	pos := 0
-	SkipWS(data, &pos)
-	if pos >= len(data) || data[pos] != '{' {
+	if !utf8.Valid(data) {
 		return ErrMalformedJSON
 	}
-	pos++
-	expectComma := false
-	for {
-		SkipWS(data, &pos)
-		if pos >= len(data) {
+	dec := jsontext.NewDecoder(bytes.NewReader(data), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(false))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
+		return ErrMalformedJSON
+	}
+	for dec.PeekKind() != '}' {
+		keyRaw, err := dec.ReadValue()
+		if err != nil || keyRaw.Kind() != '"' {
 			return ErrMalformedJSON
 		}
-		if data[pos] == '}' {
-			pos++
-			SkipWS(data, &pos)
-			if pos != len(data) {
-				return ErrMalformedJSON
-			}
-			return nil
+		keyEnd := int(dec.InputOffset())
+		keyStart := keyEnd - len(keyRaw)
+		keySpan := RawStr{
+			Start:   keyStart + 1,
+			End:     keyEnd - 1,
+			Escaped: bytes.IndexByte(keyRaw, '\\') >= 0,
 		}
-		if expectComma {
-			if data[pos] != ',' {
-				return ErrMalformedJSON
-			}
-			pos++
-			SkipWS(data, &pos)
-			if pos >= len(data) || data[pos] == '}' {
-				return ErrMalformedJSON
-			}
-		}
-		keySpan, ok := ScanJSONString(data, &pos)
-		if !ok || !validateScannedString(data, keySpan) {
+		valRaw, err := dec.ReadValue()
+		if err != nil {
 			return ErrMalformedJSON
 		}
-		SkipWS(data, &pos)
-		if pos >= len(data) || data[pos] != ':' {
-			return ErrMalformedJSON
-		}
-		pos++
-		SkipWS(data, &pos)
-		if pos >= len(data) {
-			return ErrMalformedJSON
-		}
-		valStart := pos
-		if !validateJSONValue(data, &pos, 0) {
-			return ErrMalformedJSON
-		}
-		if err := onField(keySpan, data[valStart:pos]); err != nil {
+		valEnd := int(dec.InputOffset())
+		valStart := valEnd - len(valRaw)
+		if err := onField(keySpan, data[valStart:valEnd]); err != nil {
 			return err
 		}
-		expectComma = true
 	}
-}
-
-func matchRawKey(data []byte, key RawStr, target string) bool {
-	if !key.Escaped {
-		return string(data[key.Start:key.End]) == target
+	if _, err := dec.ReadToken(); err != nil {
+		return ErrMalformedJSON
 	}
-	decoded, ok := DecodeStringBounded(data, key, len(target)+4)
-	return ok && decoded == target
-}
-
-func validateScannedString(data []byte, span RawStr) bool {
-	raw := data[span.Start:span.End]
-	if !span.Escaped {
-		return validUnescapedJSONString(raw)
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return ErrMalformedJSON
 	}
-	return validateEscapedJSONString(raw)
-}
-
-func validateEscapedJSONString(raw []byte) bool {
-	valid, _ := scanEscapedJSONString(raw)
-	return valid
-}
-
-func scanEscapedJSONString(raw []byte) (valid, hasNonSpace bool) {
-	i := 0
-	for i < len(raw) {
-		c := raw[i]
-		if c < 0x20 || c == '"' {
-			return false, false
-		}
-		if c != '\\' {
-			if c < utf8.RuneSelf {
-				if c != ' ' {
-					hasNonSpace = true
-				}
-				i++
-				continue
-			}
-			r, size := utf8.DecodeRune(raw[i:])
-			if r == utf8.RuneError && size == 1 {
-				return false, false
-			}
-			if !unicode.IsSpace(r) {
-				hasNonSpace = true
-			}
-			i += size
-			continue
-		}
-		r, next, ok := decodeJSONEscape(raw, i)
-		if !ok {
-			return false, false
-		}
-		if !unicode.IsSpace(r) {
-			hasNonSpace = true
-		}
-		i = next
-	}
-	return true, hasNonSpace
-}
-
-func validateJSONValue(data []byte, pos *int, depth int) bool {
-	if depth > MaxNestingDepth || *pos >= len(data) {
-		return false
-	}
-	switch data[*pos] {
-	case '"':
-		span, ok := ScanJSONString(data, pos)
-		return ok && validateScannedString(data, span)
-	case '{':
-		*pos++
-		expectComma := false
-		for {
-			SkipWS(data, pos)
-			if *pos >= len(data) {
-				return false
-			}
-			if data[*pos] == '}' {
-				*pos++
-				return true
-			}
-			if expectComma {
-				if data[*pos] != ',' {
-					return false
-				}
-				*pos++
-				SkipWS(data, pos)
-				if *pos >= len(data) || data[*pos] == '}' {
-					return false
-				}
-			}
-			span, ok := ScanJSONString(data, pos)
-			if !ok || !validateScannedString(data, span) {
-				return false
-			}
-			SkipWS(data, pos)
-			if *pos >= len(data) || data[*pos] != ':' {
-				return false
-			}
-			*pos++
-			SkipWS(data, pos)
-			if !validateJSONValue(data, pos, depth+1) {
-				return false
-			}
-			expectComma = true
-		}
-	case '[':
-		*pos++
-		expectComma := false
-		for {
-			SkipWS(data, pos)
-			if *pos >= len(data) {
-				return false
-			}
-			if data[*pos] == ']' {
-				*pos++
-				return true
-			}
-			if expectComma {
-				if data[*pos] != ',' {
-					return false
-				}
-				*pos++
-				SkipWS(data, pos)
-				if *pos >= len(data) || data[*pos] == ']' {
-					return false
-				}
-			}
-			if !validateJSONValue(data, pos, depth+1) {
-				return false
-			}
-			expectComma = true
-		}
-	case 't':
-		if *pos+4 <= len(data) && string(data[*pos:*pos+4]) == "true" {
-			*pos += 4
-			return true
-		}
-		return false
-	case 'f':
-		if *pos+5 <= len(data) && string(data[*pos:*pos+5]) == "false" {
-			*pos += 5
-			return true
-		}
-		return false
-	case 'n':
-		if *pos+4 <= len(data) && string(data[*pos:*pos+4]) == "null" {
-			*pos += 4
-			return true
-		}
-		return false
-	default:
-		return validateJSONNumber(data, pos)
-	}
-}
-
-func validateJSONNumber(data []byte, pos *int) bool {
-	i := *pos
-	if i >= len(data) {
-		return false
-	}
-	if data[i] == '-' {
-		i++
-		if i >= len(data) {
-			return false
-		}
-	}
-	switch {
-	case data[i] == '0':
-		i++
-	case data[i] >= '1' && data[i] <= '9':
-		i++
-		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
-			i++
-		}
-	default:
-		return false
-	}
-	if i < len(data) && data[i] == '.' {
-		i++
-		if i >= len(data) || data[i] < '0' || data[i] > '9' {
-			return false
-		}
-		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
-			i++
-		}
-	}
-	if i < len(data) && (data[i] == 'e' || data[i] == 'E') {
-		i++
-		if i < len(data) && (data[i] == '+' || data[i] == '-') {
-			i++
-		}
-		if i >= len(data) || data[i] < '0' || data[i] > '9' {
-			return false
-		}
-		for i < len(data) && data[i] >= '0' && data[i] <= '9' {
-			i++
-		}
-	}
-	*pos = i
-	return true
+	return nil
 }
 
 func ParseLenientString(val []byte) (string, bool) {
-	pos := 0
-	SkipWS(val, &pos)
-	if pos >= len(val) || val[pos] != '"' {
+	trimmed := trimJSONWS(val)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
 		return "", false
 	}
-	span, ok := ScanJSONString(val, &pos)
-	if !ok {
+	out, err := jsontext.AppendUnquote(nil, trimmed)
+	if err != nil {
 		return "", false
 	}
-	SkipWS(val, &pos)
-	if pos != len(val) {
-		return "", false
-	}
-	return DecodeString(val, span)
+	return string(out), true
 }
 
 func HasNonEmptyString(val []byte) bool {
-	pos := 0
-	SkipWS(val, &pos)
-	if pos >= len(val) || val[pos] != '"' {
-		return false
-	}
-	span, ok := ScanJSONString(val, &pos)
-	if !ok {
-		return false
-	}
-	SkipWS(val, &pos)
-	if pos != len(val) {
-		return false
-	}
-	raw := val[span.Start:span.End]
-	var valid, hasNonSpace bool
-	if !span.Escaped {
-		valid, hasNonSpace = scanUnescapedJSONString(raw)
-	} else {
-		valid, hasNonSpace = scanEscapedJSONString(raw)
-	}
-	return valid && hasNonSpace
+	s, ok := ParseLenientString(val)
+	return ok && strings.TrimSpace(s) != ""
 }
 
 func IsNonEmptyArray(val []byte) bool {
-	pos := 0
-	SkipWS(val, &pos)
-	if pos >= len(val) || val[pos] != '[' {
+	if !utf8.Valid(val) {
 		return false
 	}
-	start := pos
-	if !validateJSONValue(val, &pos, 0) {
+	dec := jsontext.NewDecoder(bytes.NewReader(val), jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(false))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '[' || dec.PeekKind() == ']' {
 		return false
 	}
-	SkipWS(val, &pos)
-	if pos != len(val) {
+	for dec.PeekKind() != ']' {
+		if err := dec.SkipValue(); err != nil {
+			return false
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil {
 		return false
 	}
-	inner := start + 1
-	SkipWS(val, &inner)
-	return inner < len(val) && val[inner] != ']'
+	_, err = dec.ReadToken()
+	return errors.Is(err, io.EOF)
 }
 
 func ParseLenientBool(val []byte) (bool, bool) {
-	trimmed := bytes.TrimSpace(val)
-	switch string(trimmed) {
+	switch string(trimJSONWS(val)) {
 	case "true":
 		return true, true
 	case "false":
@@ -788,22 +341,20 @@ func ParseLenientBool(val []byte) (bool, bool) {
 }
 
 func ParseLenientInt64(val []byte) (int64, bool) {
-	trimmed := bytes.TrimSpace(val)
-	if len(trimmed) == 0 {
+	trimmed := trimJSONWS(val)
+	if len(trimmed) == 0 || bytes.IndexAny(trimmed, ".eE") >= 0 {
 		return 0, false
 	}
-	pos := 0
-	if !validateJSONNumber(trimmed, &pos) || pos != len(trimmed) {
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowInvalidUTF8(false))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '0' {
 		return 0, false
 	}
-	if bytes.IndexAny(trimmed, ".eE") >= 0 {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return 0, false
 	}
 	n, err := strconv.ParseInt(string(trimmed), 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
+	return n, err == nil
 }
 
 func DecodeExactJSONObject(data []byte) (map[string]json.RawMessage, error) {
@@ -818,70 +369,43 @@ func decodeJSONObject(data []byte, rejectDups bool) (map[string]json.RawMessage,
 	if !utf8.Valid(data) {
 		return nil, ErrMalformedJSON
 	}
-	dec := json.NewDecoder(bytes.NewReader(data))
-	tok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+	dec := jsontext.NewDecoder(bytes.NewReader(data), jsontext.AllowDuplicateNames(!rejectDups), jsontext.AllowInvalidUTF8(false))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
 		return nil, ErrMalformedJSON
 	}
 	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil || keyTok.Kind() != '"' {
 			return nil, ErrMalformedJSON
 		}
-		if rejectDups {
-			if _, dup := fields[key]; dup {
-				return nil, ErrMalformedJSON
-			}
+		key := keyTok.String()
+		rawVal, err := dec.ReadValue()
+		if err != nil {
+			return nil, ErrMalformedJSON
 		}
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err != nil {
-			return nil, err
-		}
-		fields[key] = raw
+		fields[key] = append(json.RawMessage(nil), rawVal...)
 	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+	if _, err := dec.ReadToken(); err != nil {
 		return nil, ErrMalformedJSON
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return nil, ErrMalformedJSON
 	}
 	return fields, nil
 }
 
 func DecodeJSONStringExact(raw json.RawMessage) (string, bool) {
-	if !utf8.Valid(raw) {
-		return "", false
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '"' {
-		return "", false
-	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err != nil {
-		return "", false
-	}
-	return s, true
+	return ParseLenientString(raw)
 }
 
 func DecodeJSONOptStringExact(raw json.RawMessage) (*string, bool) {
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := trimJSONWS(raw)
 	if bytes.Equal(trimmed, []byte("null")) {
 		return nil, true
 	}
-	s, ok := DecodeJSONStringExact(trimmed)
+	s, ok := ParseLenientString(trimmed)
 	if !ok {
 		return nil, false
 	}
@@ -892,21 +416,24 @@ func DecodeJSONStringSliceExact(raw json.RawMessage) ([]string, bool) {
 	if !utf8.Valid(raw) {
 		return nil, false
 	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
+	dec := jsontext.NewDecoder(bytes.NewReader(raw), jsontext.AllowInvalidUTF8(false))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '[' {
 		return nil, false
 	}
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(trimmed, &rawItems); err != nil {
-		return nil, false
-	}
-	out := make([]string, len(rawItems))
-	for i, item := range rawItems {
-		s, ok := DecodeJSONStringExact(item)
-		if !ok {
+	out := make([]string, 0)
+	for dec.PeekKind() != ']' {
+		item, err := dec.ReadToken()
+		if err != nil || item.Kind() != '"' {
 			return nil, false
 		}
-		out[i] = s
+		out = append(out, item.String())
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, false
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return nil, false
 	}
 	return out, true
 }
@@ -918,9 +445,5 @@ func MarshalCompactNoEscape(v any) ([]byte, error) {
 	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
-	out := buf.Bytes()
-	if len(out) > 0 && out[len(out)-1] == '\n' {
-		out = out[:len(out)-1]
-	}
-	return out, nil
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
 }

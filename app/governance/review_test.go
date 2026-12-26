@@ -1275,7 +1275,7 @@ func TestTxReviewAccessCheckerReusesActiveTxNoNestedReadTx(t *testing.T) {
 		defer wg.Done()
 		<-start
 		for range 4 {
-			_, err := env.store.QuiesceForBackup(runCtx, store.BackupOptions{SpaceReserveBytes: 1})
+			_, err := env.store.CreateBackup(runCtx, store.BackupOptions{})
 			if err != nil && !errors.Is(err, store.ErrBackupWALBusy) {
 				errCh <- err
 				return

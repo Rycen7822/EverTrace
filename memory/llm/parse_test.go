@@ -176,7 +176,7 @@ func TestLenientJSONNormalizersAll6(t *testing.T) {
 							"requires": [],
 							"excludes": []
 						},
-						"applicability_expr": {"kind":"constraint","expr":{"op":"eq","field":"phase_kind","value":{"kind":"text","value":"deliver"}}},
+						"applicability_expr": {"kind":"constraint","expr":{"op":"eq","field":"phase_kind","value":{"kind":"text","text":"deliver"}}},
 						"avoid_expr": {"kind":"always"},
 						"completion_expr": null,
 						"actions": {

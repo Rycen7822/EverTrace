@@ -9,10 +9,49 @@ import (
 	"strings"
 	"unicode"
 
+	"evertrace/storage/sqlite"
 	"github.com/ncruces/go-sqlite3"
 )
 
 const MaxQueryTerms = 64
+
+const ftsSelectCols = `
+	s.doc_id, s.row_variant, s.candidate_id, s.source_ref, s.source_kind, s.object_kind,
+	s.currentness, s.lifecycle, s.epistemic, s.authority, s.instruction_authority,
+	s.source_role, s.content_trust, s.capture_completeness, s.task_id, s.repository_id,
+	s.worktree_id, s.event_time_us, s.recorded_at_us, s.source_sequence, s.time_domain,
+	s.retrieval_completeness, s.suppression_ref_hash, s.text, s.updated_seq
+`
+
+func ScanSearchDoc(stmt *sqlite3.Stmt, off int) SearchDoc {
+	return SearchDoc{
+		DocID:                 stmt.ColumnText(off + 0),
+		RowVariant:            stmt.ColumnText(off + 1),
+		CandidateID:           sqlite.ScanNullText(stmt, off+2),
+		SourceRef:             sqlite.ScanNullText(stmt, off+3),
+		SourceKind:            sqlite.ScanNullText(stmt, off+4),
+		ObjectKind:            sqlite.ScanNullText(stmt, off+5),
+		Currentness:           sqlite.ScanNullText(stmt, off+6),
+		Lifecycle:             sqlite.ScanNullText(stmt, off+7),
+		Epistemic:             sqlite.ScanNullText(stmt, off+8),
+		Authority:             sqlite.ScanNullText(stmt, off+9),
+		InstructionAuthority:  stmt.ColumnText(off + 10),
+		SourceRole:            sqlite.ScanNullText(stmt, off+11),
+		ContentTrust:          sqlite.ScanNullText(stmt, off+12),
+		CaptureCompleteness:   sqlite.ScanNullText(stmt, off+13),
+		TaskID:                sqlite.ScanNullText(stmt, off+14),
+		RepositoryID:          sqlite.ScanNullText(stmt, off+15),
+		WorktreeID:            sqlite.ScanNullText(stmt, off+16),
+		EventTimeUS:           stmt.ColumnInt64(off + 17),
+		RecordedAtUS:          stmt.ColumnInt64(off + 18),
+		SourceSequence:        stmt.ColumnInt64(off + 19),
+		TimeDomain:            stmt.ColumnText(off + 20),
+		RetrievalCompleteness: stmt.ColumnText(off + 21),
+		SuppressionRefHash:    sqlite.ScanNullText(stmt, off+22),
+		Text:                  stmt.ColumnText(off + 23),
+		UpdatedSeq:            stmt.ColumnInt64(off + 24),
+	}
+}
 
 func NormalizeIndexText(input string) string {
 	return strings.Join(collectQueryTerms(input, true, false), " ")
@@ -45,8 +84,7 @@ func collectQueryTerms(input string, includeCJKUnigrams, groupUnderscores bool) 
 	var cjk []rune
 
 	flushWord := func() {
-		trimmed := strings.TrimSpace(word.String())
-		if trimmed != "" {
+		if trimmed := strings.TrimSpace(word.String()); trimmed != "" {
 			out = append(out, trimmed)
 		}
 		word.Reset()
@@ -82,11 +120,8 @@ func collectQueryTerms(input string, includeCJKUnigrams, groupUnderscores bool) 
 		if isAlphanumeric(folded) {
 			word.WriteRune(folded)
 		} else if groupUnderscores && folded == '_' {
-			if word.Len() > 0 {
-				s := word.String()
-				if s[len(s)-1] != ' ' {
-					word.WriteByte(' ')
-				}
+			if word.Len() > 0 && word.String()[word.Len()-1] != ' ' {
+				word.WriteByte(' ')
 			}
 		} else {
 			flushWord()
@@ -170,30 +205,22 @@ func (tx *Tx) UpsertSearchDoc(doc SearchDoc) (int64, error) {
 		seq = tx.seq
 	}
 
-	oldRowID, found, err := lookupSearchDocRowID(tx.conn, doc.DocID)
-	if err != nil {
+	if oldRowID, found, err := lookupSearchDocRowID(tx.conn, doc.DocID); err != nil {
 		return 0, err
-	}
-	if found {
+	} else if found {
 		if err := deleteSearchFTSByRowID(tx.conn, oldRowID); err != nil {
 			return 0, err
 		}
 	}
 
-	stmt, _, err := tx.conn.Prepare(`
+	rowID, err := sqlite.QuerySingleInt64(tx.conn, `
 		INSERT INTO search_docs (
 			doc_id, row_variant, candidate_id, source_ref, source_kind, object_kind,
 			currentness, lifecycle, epistemic, authority, instruction_authority,
 			source_role, content_trust, capture_completeness, task_id, repository_id,
 			worktree_id, event_time_us, recorded_at_us, source_sequence, time_domain,
 			retrieval_completeness, suppression_ref_hash, text, updated_seq
-		) VALUES (
-			?, ?, ?, ?, ?, ?,
-			?, ?, ?, ?, ?,
-			?, ?, ?, ?, ?,
-			?, ?, ?, ?, ?,
-			?, ?, ?, ?
-		)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(doc_id) DO UPDATE SET
 			row_variant            = excluded.row_variant,
 			candidate_id           = excluded.candidate_id,
@@ -219,57 +246,20 @@ func (tx *Tx) UpsertSearchDoc(doc SearchDoc) (int64, error) {
 			suppression_ref_hash   = excluded.suppression_ref_hash,
 			text                   = excluded.text,
 			updated_seq            = excluded.updated_seq
-		RETURNING rowid
-	`)
+		RETURNING rowid`,
+		doc.DocID, doc.RowVariant, doc.CandidateID, doc.SourceRef, doc.SourceKind, doc.ObjectKind,
+		doc.Currentness, doc.Lifecycle, doc.Epistemic, doc.Authority, doc.InstructionAuthority,
+		doc.SourceRole, doc.ContentTrust, doc.CaptureCompleteness, doc.TaskID, doc.RepositoryID,
+		doc.WorktreeID, doc.EventTimeUS, doc.RecordedAtUS, doc.SourceSequence, doc.TimeDomain,
+		doc.RetrievalCompleteness, doc.SuppressionRefHash, doc.Text, seq)
 	if err != nil {
-		return 0, fmt.Errorf("store: prepare upsert search_docs: %w", err)
-	}
-	defer stmt.Close()
-
-	stmt.BindText(1, doc.DocID)
-	stmt.BindText(2, doc.RowVariant)
-	bindNullText(stmt, 3, doc.CandidateID)
-	bindNullText(stmt, 4, doc.SourceRef)
-	bindNullText(stmt, 5, doc.SourceKind)
-	bindNullText(stmt, 6, doc.ObjectKind)
-	bindNullText(stmt, 7, doc.Currentness)
-	bindNullText(stmt, 8, doc.Lifecycle)
-	bindNullText(stmt, 9, doc.Epistemic)
-	bindNullText(stmt, 10, doc.Authority)
-	stmt.BindText(11, doc.InstructionAuthority)
-	bindNullText(stmt, 12, doc.SourceRole)
-	bindNullText(stmt, 13, doc.ContentTrust)
-	bindNullText(stmt, 14, doc.CaptureCompleteness)
-	bindNullText(stmt, 15, doc.TaskID)
-	bindNullText(stmt, 16, doc.RepositoryID)
-	bindNullText(stmt, 17, doc.WorktreeID)
-	stmt.BindInt64(18, doc.EventTimeUS)
-	stmt.BindInt64(19, doc.RecordedAtUS)
-	stmt.BindInt64(20, doc.SourceSequence)
-	stmt.BindText(21, doc.TimeDomain)
-	stmt.BindText(22, doc.RetrievalCompleteness)
-	bindNullText(stmt, 23, doc.SuppressionRefHash)
-	stmt.BindText(24, doc.Text)
-	stmt.BindInt64(25, seq)
-
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, fmt.Errorf("store: upsert search_docs: %w", err)
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return 0, fmt.Errorf("%w: upsert search_docs returned no rowid", ErrStoreCorrupt)
 		}
-		return 0, fmt.Errorf("%w: upsert search_docs returned no rowid", ErrStoreCorrupt)
+		return 0, fmt.Errorf("store: upsert search_docs: %w", err)
 	}
-	rowID := stmt.ColumnInt64(0)
-
-	ftsStmt, _, err := tx.conn.Prepare(`INSERT INTO search_fts(rowid, text_fts) VALUES (?, ?)`)
-	if err != nil {
-		return 0, fmt.Errorf("store: prepare insert search_fts: %w", err)
-	}
-	ftsStmt.BindInt64(1, rowID)
-	ftsStmt.BindText(2, NormalizeIndexText(doc.Text))
-	ftsErr := ftsStmt.Exec()
-	ftsStmt.Close()
-	if ftsErr != nil {
-		return 0, fmt.Errorf("store: insert search_fts: %w", ftsErr)
+	if err := sqlite.Exec(tx.conn, `INSERT INTO search_fts(rowid, text_fts) VALUES (?, ?)`, rowID, NormalizeIndexText(doc.Text)); err != nil {
+		return 0, fmt.Errorf("store: insert search_fts: %w", err)
 	}
 	return rowID, nil
 }
@@ -360,51 +350,13 @@ func findSearchDocIDsByRevision(conn *sqlite3.Conn, revID string) ([]string, err
 	if revID == "" {
 		return nil, nil
 	}
-	return queryStringColumn(conn, `
-		SELECT doc_id
-		FROM search_docs
-		WHERE doc_id = ? OR candidate_id = ?
-		ORDER BY doc_id ASC
-	`, revID, revID)
-}
-
-func (tx *Tx) DeleteSearchDoc(docID string) error {
-	if docID == "" {
-		return nil
-	}
-	rowID, found, err := lookupSearchDocRowID(tx.conn, docID)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return nil
-	}
-	if err := deleteSearchFTSByRowID(tx.conn, rowID); err != nil {
-		return err
-	}
-	stmt, _, err := tx.conn.Prepare(`DELETE FROM search_docs WHERE doc_id = ?`)
-	if err != nil {
-		return fmt.Errorf("store: prepare delete search_docs: %w", err)
-	}
-	stmt.BindText(1, docID)
-	delErr := stmt.Exec()
-	stmt.Close()
-	if delErr != nil {
-		return fmt.Errorf("store: delete search_docs %q: %w", docID, delErr)
-	}
-	tx.MarkVectorsDirty()
-	return nil
+	return queryStringColumn(conn, `SELECT doc_id FROM search_docs WHERE doc_id = ? OR candidate_id = ? ORDER BY doc_id ASC`, revID, revID)
 }
 
 func (r *ReadTx) GetSearchDoc(docID string) (*SearchDoc, error) {
-	doc, err := queryOne(r.conn, `
-		SELECT doc_id, row_variant, candidate_id, source_ref, source_kind, object_kind,
-		       currentness, lifecycle, epistemic, authority, instruction_authority,
-		       source_role, content_trust, capture_completeness, task_id, repository_id,
-		       worktree_id, event_time_us, recorded_at_us, source_sequence, time_domain,
-		       retrieval_completeness, suppression_ref_hash, text, updated_seq
-		FROM search_docs WHERE doc_id = ?
-	`, func(stmt *sqlite3.Stmt) (SearchDoc, error) { return ScanSearchDoc(stmt, 0), nil }, docID)
+	doc, err := queryOne(r.conn,
+		`SELECT `+ftsSelectCols+` FROM search_docs s WHERE s.doc_id = ?`,
+		func(stmt *sqlite3.Stmt) (SearchDoc, error) { return ScanSearchDoc(stmt, 0), nil }, docID)
 	if err != nil {
 		return nil, err
 	}
@@ -412,135 +364,21 @@ func (r *ReadTx) GetSearchDoc(docID string) (*SearchDoc, error) {
 }
 
 func (r *ReadTx) CheckFTSParity() (docsCount, ftsCount int64, ok bool, err error) {
-	return checkFTSParityConn(r.conn)
-}
-
-func checkFTSParityConn(conn *sqlite3.Conn) (docsCount, ftsCount int64, ok bool, err error) {
-	docsCount, err = querySingleInt64(conn, `SELECT COUNT(*) FROM search_docs`)
+	docsCount, err = querySingleInt64(r.conn, `SELECT COUNT(*) FROM search_docs`)
 	if err != nil {
 		return 0, 0, false, err
 	}
-	ftsCount, err = querySingleInt64(conn, `SELECT COUNT(*) FROM search_fts_docsize`)
+	ftsCount, err = querySingleInt64(r.conn, `SELECT COUNT(*) FROM search_fts_docsize`)
 	if err != nil {
 		return 0, 0, false, err
 	}
 	return docsCount, ftsCount, docsCount == ftsCount, nil
 }
 
-type FTSSearchRequest struct {
-	Query               string
-	Limit               int
-	ObjectKinds         []string
-	CurrentOnly         bool
-	Lifecycle           string
-	RepositoryID        string
-	WorktreeID          string
-	TaskID              string
-	GlobalOnly          bool
-	IncludeGlobalAtoms  bool
-	RowVariant          string
-	SuppressedRefHashes []string
-	ExcludeSuppressedDB bool
-	ConditionLiterals   []string
-	ExcludedIdentifiers []string
-}
-
 type FTSSearchHit struct {
 	Doc   SearchDoc
 	Score float64 // positive higher-is-better (-bm25)
 }
-
-func (r *ReadTx) SearchFTS(req FTSSearchRequest) ([]FTSSearchHit, error) {
-	if req.Limit <= 0 {
-		return []FTSSearchHit{}, nil
-	}
-	matchExpr, ok := BuildMatchQuery(req.Query)
-	if !ok {
-		return []FTSSearchHit{}, nil
-	}
-
-	var conds []string
-	var args []any
-
-	conds = append(conds, `search_fts MATCH ?`)
-	args = append(args, matchExpr)
-
-	if req.RowVariant != "" {
-		conds = append(conds, `s.row_variant = ?`)
-		args = append(args, req.RowVariant)
-	}
-	if len(req.ObjectKinds) > 0 {
-		conds = append(conds, `s.object_kind IN (`+placeholders(len(req.ObjectKinds))+`)`)
-		for _, k := range req.ObjectKinds {
-			args = append(args, k)
-		}
-	}
-	if req.CurrentOnly {
-		conds = append(conds, `s.currentness = 'current'`)
-	}
-	if req.Lifecycle != "" {
-		conds = append(conds, `s.lifecycle = ?`)
-		args = append(args, req.Lifecycle)
-	}
-	if req.GlobalOnly {
-		conds = append(conds, `s.repository_id IS NULL AND s.worktree_id IS NULL AND s.task_id IS NULL`)
-	} else if req.TaskID != "" || req.RepositoryID != "" || req.WorktreeID != "" {
-		var scopeOr []string
-		if req.TaskID != "" {
-			scopeOr = append(scopeOr, `s.task_id = ?`)
-			args = append(args, req.TaskID)
-		}
-		if req.RepositoryID != "" {
-			scopeOr = append(scopeOr, `s.repository_id = ?`)
-			args = append(args, req.RepositoryID)
-		}
-		if req.WorktreeID != "" {
-			scopeOr = append(scopeOr, `s.worktree_id = ?`)
-			args = append(args, req.WorktreeID)
-		}
-		if req.IncludeGlobalAtoms {
-			scopeOr = append(scopeOr, `(s.object_kind = 'atom_revision' AND s.repository_id IS NULL AND s.worktree_id IS NULL AND s.task_id IS NULL)`)
-		}
-		conds = append(conds, `(`+strings.Join(scopeOr, ` OR `)+`)`)
-	}
-
-	if req.ExcludeSuppressedDB {
-		conds = append(conds, `(s.suppression_ref_hash IS NULL OR NOT EXISTS (`+
-			`SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = s.suppression_ref_hash))`)
-	}
-	if len(req.SuppressedRefHashes) > 0 {
-		conds = append(conds, `(s.suppression_ref_hash IS NULL OR s.suppression_ref_hash NOT IN (`+placeholders(len(req.SuppressedRefHashes))+`))`)
-		for _, h := range req.SuppressedRefHashes {
-			args = append(args, h)
-		}
-	}
-	for _, lit := range req.ConditionLiterals {
-		if lit == "" {
-			continue
-		}
-		// Strictly instr() — immune to SQL LIKE % and _ wildcards.
-		conds = append(conds, `instr(s.text, ?) > 0`)
-		args = append(args, lit)
-	}
-	for _, ex := range req.ExcludedIdentifiers {
-		if ex == "" {
-			continue
-		}
-		conds = append(conds, `s.doc_id <> ? AND (s.source_ref IS NULL OR s.source_ref <> ?) AND instr(s.text, ?) = 0`)
-		args = append(args, ex, ex, ex)
-	}
-
-	whereClause := strings.Join(conds, ` AND `)
-	return QueryFTSWithTieBreak(r, whereClause, args, req.Limit)
-}
-
-const ftsSelectCols = `
-	s.doc_id, s.row_variant, s.candidate_id, s.source_ref, s.source_kind, s.object_kind,
-	s.currentness, s.lifecycle, s.epistemic, s.authority, s.instruction_authority,
-	s.source_role, s.content_trust, s.capture_completeness, s.task_id, s.repository_id,
-	s.worktree_id, s.event_time_us, s.recorded_at_us, s.source_sequence, s.time_domain,
-	s.retrieval_completeness, s.suppression_ref_hash, s.text, s.updated_seq
-`
 
 // QueryFTSWithTieBreak requires whereClause to contain "search_fts MATCH ?" and returns ErrStoreCorrupt on non-finite BM25 scores.
 func QueryFTSWithTieBreak(r Reader, whereClause string, args []any, limit int) ([]FTSSearchHit, error) {
@@ -554,9 +392,7 @@ func QueryFTSWithTieBreak(r Reader, whereClause string, args []any, limit int) (
 	fastSQL := `SELECT ` + ftsSelectCols + `, -search_fts.rank AS _score ` +
 		`FROM search_fts JOIN search_docs s ON s.rowid = search_fts.rowid WHERE ` +
 		whereClause + ` ORDER BY search_fts.rank ASC LIMIT ?`
-	fastArgs := append(append([]any(nil), args...), int64(limit+1))
-
-	rows, err := runFTSSearchQuery(conn, fastSQL, fastArgs)
+	rows, err := runFTSSearchQuery(conn, fastSQL, append(append([]any(nil), args...), int64(limit+1)))
 	if err != nil {
 		return nil, err
 	}
@@ -565,8 +401,7 @@ func QueryFTSWithTieBreak(r Reader, whereClause string, args []any, limit int) (
 		tieSQL := `SELECT ` + ftsSelectCols + `, -bm25(search_fts) AS _score ` +
 			`FROM search_fts JOIN search_docs s ON s.rowid = search_fts.rowid WHERE ` +
 			whereClause + ` ORDER BY bm25(search_fts) ASC, s.doc_id ASC LIMIT ?`
-		tieArgs := append(append([]any(nil), args...), int64(limit))
-		return runFTSSearchQuery(conn, tieSQL, tieArgs)
+		return runFTSSearchQuery(conn, tieSQL, append(append([]any(nil), args...), int64(limit)))
 	}
 
 	if len(rows) > limit {
@@ -582,34 +417,19 @@ func QueryFTSWithTieBreak(r Reader, whereClause string, args []any, limit int) (
 }
 
 func runFTSSearchQuery(conn *sqlite3.Conn, querySQL string, args []any) ([]FTSSearchHit, error) {
-	stmt, _, err := conn.Prepare(querySQL)
-	if err != nil {
-		return nil, fmt.Errorf("store: prepare fts search: %w", err)
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, err
-	}
-	hits := make([]FTSSearchHit, 0)
-	for stmt.Step() {
+	return sqlite.QueryAll(conn, querySQL, func(stmt *sqlite3.Stmt) (FTSSearchHit, error) {
 		doc := ScanSearchDoc(stmt, 0)
 		score := stmt.ColumnFloat(25)
 		if math.IsNaN(score) || math.IsInf(score, 0) {
-			return nil, fmt.Errorf("%w: non-finite bm25 score for %q", ErrStoreCorrupt, doc.DocID)
+			return FTSSearchHit{}, fmt.Errorf("%w: non-finite bm25 score for %q", ErrStoreCorrupt, doc.DocID)
 		}
-		hits = append(hits, FTSSearchHit{Doc: doc, Score: score})
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, fmt.Errorf("store: step fts search: %w", err)
-	}
-	return hits, nil
+		return FTSSearchHit{Doc: doc, Score: score}, nil
+	}, args...)
 }
 
 func (s *Store) Compact(ctx context.Context) error {
 	return s.runWriterMaintenance(ctx, true, func(ctx context.Context) error {
-		if err := s.closeAllIdleReaders(); err != nil {
-			return err
-		}
+		s.roPool.EvictAll()
 
 		oldCtx := s.writer.SetInterrupt(ctx)
 		defer func() {
@@ -619,15 +439,11 @@ func (s *Store) Compact(ctx context.Context) error {
 		}()
 
 		execErr := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize; VACUUM;`)
-		// Clear interrupt before housekeeping/rollback/data_version refresh so routine
-		// caller cancellation never aborts PRAGMA data_version and poisons the store.
 		s.writer.SetInterrupt(context.Background())
 		s.writeEpoch.Add(1)
 		if execErr != nil {
 			if !s.writer.GetAutocommit() {
-				if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
-					return s.poisonWriterLocked(fmt.Errorf("rollback after compact failed: %v (orig: %v)", rbErr, execErr))
-				}
+				_ = s.writer.Exec(`ROLLBACK`)
 			}
 			if errors.Is(execErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
 				return fmt.Errorf("store: compact vacuum: %w (%w)", ctx.Err(), execErr)
@@ -637,16 +453,6 @@ func (s *Store) Compact(ctx context.Context) error {
 		if s.vectorIndex != nil {
 			s.vectorIndex.Invalidate()
 		}
-		// SQLite VACUUM can advance PRAGMA data_version on the executing connection;
-		// refresh baseline to avoid false external-write poisoning.
-		dv, err := queryPragmaInt64(s.writer, `PRAGMA data_version`)
-		if err != nil {
-			if isContextInterruptErr(err) {
-				return err
-			}
-			return s.poisonWriterLocked(err)
-		}
-		s.dataVer = dv
 
 		if err := ctx.Err(); err != nil {
 			return err
@@ -668,9 +474,9 @@ func (s *Store) Compact(ctx context.Context) error {
 }
 
 func lookupSearchDocRowID(conn *sqlite3.Conn, docID string) (int64, bool, error) {
-	rowID, err := querySingleInt64(conn, `SELECT rowid FROM search_docs WHERE doc_id = ?`, docID)
+	rowID, err := sqlite.QuerySingleInt64(conn, `SELECT rowid FROM search_docs WHERE doc_id = ?`, docID)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, sqlite.ErrNotFound) {
 			return 0, false, nil
 		}
 		return 0, false, err
@@ -679,16 +485,16 @@ func lookupSearchDocRowID(conn *sqlite3.Conn, docID string) (int64, bool, error)
 }
 
 func deleteSearchFTSByRowID(conn *sqlite3.Conn, rowID int64) error {
-	if err := execSQL(conn, `DELETE FROM search_fts WHERE rowid = ?`, rowID); err != nil {
+	if err := sqlite.Exec(conn, `DELETE FROM search_fts WHERE rowid = ?`, rowID); err != nil {
 		return fmt.Errorf("store: delete search_fts rowid=%d: %w", rowID, err)
 	}
 	return nil
 }
 
 func checkpointWALTruncate(conn *sqlite3.Conn) (busy int64, err error) {
-	busy, err = querySingleInt64(conn, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	busy, err = sqlite.QuerySingleInt64(conn, `PRAGMA wal_checkpoint(TRUNCATE)`)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, sqlite.ErrNotFound) {
 			return 0, fmt.Errorf("%w: wal_checkpoint returned no rows", ErrStoreCorrupt)
 		}
 		return 0, err

@@ -6,12 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
-	"evertrace/core/codec"
 	"evertrace/core/config"
-	"evertrace/core/model"
 	"evertrace/edge/ipc"
 )
 
@@ -35,6 +34,15 @@ const (
 	MaxToolDefinitionBytes = 1_000
 
 	OnlyMCPModeMessage = "evertrace-mcp only accepts evertrace --mcp (no other CLI mode)"
+
+	toolDefinitionJSON = `{"description":"` + ToolDescription + `",` +
+		`"inputSchema":{"additionalProperties":false,"properties":{` +
+		`"action":{"enum":["search","get","add","organize"],"type":"string"},` +
+		`"input":{"maxLength":4096,"minLength":1,"type":"string"},` +
+		`"refs":{"items":{"maxLength":512,"minLength":1,"type":"string"},"maxItems":32,"type":"array"},` +
+		`"workspace":{"default":"@active","description":"@active (default), /abs/path, repo:<id>, or wt:<id>",` +
+		`"maxLength":4096,"minLength":1,"type":"string"}},` +
+		`"required":["action","input"],"type":"object"},"name":"` + ToolName + `"}`
 )
 
 var SupportedProtocolVersions = []string{
@@ -45,109 +53,14 @@ var SupportedProtocolVersions = []string{
 }
 
 func NegotiateProtocolVersion(offered string) string {
-	for _, supported := range SupportedProtocolVersions {
-		if offered == supported {
-			return supported
-		}
+	if slices.Contains(SupportedProtocolVersions, offered) {
+		return offered
 	}
 	return ProtocolVersion
 }
 
-type ToolSchema struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema ToolInputSchema `json:"inputSchema"`
-}
-
-type ToolInputSchema struct {
-	Type                 string         `json:"type"`
-	Properties           ToolInputProps `json:"properties"`
-	Required             []string       `json:"required"`
-	AdditionalProperties bool           `json:"additionalProperties"`
-}
-
-type ToolInputProps struct {
-	Action    ToolEnumProp      `json:"action"`
-	Workspace ToolWorkspaceProp `json:"workspace"`
-	Input     ToolStringProp    `json:"input"`
-	Refs      ToolRefsProp      `json:"refs"`
-}
-
-type ToolEnumProp struct {
-	Type string   `json:"type"`
-	Enum []string `json:"enum"`
-}
-
-type ToolWorkspaceProp struct {
-	Type        string `json:"type"`
-	MinLength   int    `json:"minLength"`
-	MaxLength   int    `json:"maxLength"`
-	Default     string `json:"default"`
-	Description string `json:"description"`
-}
-
-type ToolStringProp struct {
-	Type      string `json:"type"`
-	MinLength int    `json:"minLength"`
-	MaxLength int    `json:"maxLength"`
-}
-
-type ToolRefsProp struct {
-	Type     string         `json:"type"`
-	Items    ToolStringProp `json:"items"`
-	MaxItems int            `json:"maxItems"`
-}
-
-func ToolDefinition() ToolSchema {
-	return ToolSchema{
-		Name:        ToolName,
-		Description: ToolDescription,
-		InputSchema: ToolInputSchema{
-			Type: "object",
-			Properties: ToolInputProps{
-				Action: ToolEnumProp{
-					Type: "string",
-					Enum: []string{
-						string(model.McpActionSearch),
-						string(model.McpActionGet),
-						string(model.McpActionAdd),
-						string(model.McpActionOrganize),
-					},
-				},
-				Workspace: ToolWorkspaceProp{
-					Type:        "string",
-					MinLength:   1,
-					MaxLength:   model.MaxMCPWorkspace,
-					Default:     "@active",
-					Description: "@active (default), /abs/path, repo:<id>, or wt:<id>",
-				},
-				Input: ToolStringProp{
-					Type:      "string",
-					MinLength: 1,
-					MaxLength: model.MaxMCPInput,
-				},
-				Refs: ToolRefsProp{
-					Type: "array",
-					Items: ToolStringProp{
-						Type:      "string",
-						MinLength: 1,
-						MaxLength: model.MaxMCPRefBytes,
-					},
-					MaxItems: model.MaxMCPRefs,
-				},
-			},
-			Required:             []string{"action", "input"},
-			AdditionalProperties: false,
-		},
-	}
-}
-
 func ToolDefinitionJSON() (json.RawMessage, error) {
-	b, err := codec.MarshalCanonical(ToolDefinition())
-	if err != nil {
-		return nil, err
-	}
-	return json.RawMessage(b), nil
+	return json.RawMessage(toolDefinitionJSON), nil
 }
 
 // HostLocator holds validated absolute host executable and config paths passed
@@ -194,18 +107,13 @@ func ParseMCPArgs(args []string) (CLIArgs, error) {
 	if args[i] != "--host-executable" || i+4 != len(args) {
 		return CLIArgs{}, ErrInvalidArgs
 	}
-	exe := args[i+1]
-	cfgFlag := args[i+2]
-	cfg := args[i+3]
+	exe, cfgFlag, cfg := args[i+1], args[i+2], args[i+3]
 	if cfgFlag != "--host-config" ||
 		exe == "" || strings.HasPrefix(exe, "--") || !filepath.IsAbs(exe) ||
 		cfg == "" || strings.HasPrefix(cfg, "--") || !filepath.IsAbs(cfg) {
 		return CLIArgs{}, ErrInvalidArgs
 	}
-	out.HostLocator = &HostLocator{
-		Executable: exe,
-		Config:     cfg,
-	}
+	out.HostLocator = &HostLocator{Executable: exe, Config: cfg}
 	return out, nil
 }
 

@@ -1069,7 +1069,7 @@ func getExtraEntityByRef(rx *store.ReadTx, ref string) (*resolvedObject, error) 
 	if strings.HasPrefix(ref, "ws:") {
 		stmt, _, err := conn.Prepare(
 			`SELECT workstream_id, revision_id, repository_id, worktree_id, task_id, payload_json ` +
-				`FROM workstreams WHERE workstream_id = ? AND is_current = 1 LIMIT 1`,
+				`FROM work_episodes WHERE episode_id = ? AND is_current = 1 AND boundary_status = 'workstream' LIMIT 1`,
 		)
 		if err == nil {
 			stmt.BindText(1, ref)

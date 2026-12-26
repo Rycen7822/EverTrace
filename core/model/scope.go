@@ -1,11 +1,9 @@
 package model
 
 import (
-	"fmt"
 	"strings"
 	"unicode"
 
-	"evertrace/core/canonical"
 	"evertrace/core/codec"
 )
 
@@ -17,6 +15,19 @@ const (
 	ScopeWorktree   ScopeKind = "worktree"
 	ScopeTask       ScopeKind = "task"
 )
+
+func (k ScopeKind) Valid() bool {
+	return k == ScopeGlobal || k == ScopeRepository || k == ScopeWorktree || k == ScopeTask
+}
+
+func (k *ScopeKind) UnmarshalText(b []byte) error {
+	v := ScopeKind(b)
+	if !v.Valid() {
+		return NewError(ErrorInvalidInput, "unknown scope kind")
+	}
+	*k = v
+	return nil
+}
 
 type Scope struct {
 	Kind         ScopeKind    `json:"kind"`
@@ -106,122 +117,6 @@ func (s Scope) Contains(candidate Scope) bool {
 	}
 }
 
-func (s Scope) CanonicalValue() canonical.Value {
-	switch s.Kind {
-	case ScopeTask:
-		return canonical.Map(
-			canonical.Entry("kind", canonical.String("task")),
-			canonical.Entry("task_id", canonical.String(s.TaskID.String())),
-		)
-	case ScopeWorktree:
-		return canonical.Map(
-			canonical.Entry("kind", canonical.String("worktree")),
-			canonical.Entry("repository_instance_id", canonical.String(s.RepositoryID.String())),
-			canonical.Entry("worktree_instance_id", canonical.String(s.WorktreeID.String())),
-		)
-	case ScopeRepository:
-		return canonical.Map(
-			canonical.Entry("kind", canonical.String("repository")),
-			canonical.Entry("repository_instance_id", canonical.String(s.RepositoryID.String())),
-		)
-	default:
-		return canonical.Map(canonical.Entry("kind", canonical.String("global")))
-	}
-}
-
-func (s *Scope) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "kind")
-	if err != nil {
-		return err
-	}
-	switch ScopeKind(tag) {
-	case ScopeGlobal:
-		var v struct {
-			Kind string `json:"kind"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*s = GlobalScope()
-		return nil
-	case ScopeTask:
-		var v struct {
-			Kind   string `json:"kind"`
-			TaskID TaskID `json:"task_id"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		out := TaskScope(v.TaskID)
-		if err := out.Validate(); err != nil {
-			return err
-		}
-		*s = out
-		return nil
-	case ScopeRepository:
-		var v struct {
-			Kind         string       `json:"kind"`
-			RepositoryID RepositoryID `json:"repository_instance_id"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		out := RepositoryScope(v.RepositoryID)
-		if err := out.Validate(); err != nil {
-			return err
-		}
-		*s = out
-		return nil
-	case ScopeWorktree:
-		var v struct {
-			Kind         string       `json:"kind"`
-			RepositoryID RepositoryID `json:"repository_instance_id"`
-			WorktreeID   WorktreeID   `json:"worktree_instance_id"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		out := WorktreeScope(v.RepositoryID, v.WorktreeID)
-		if err := out.Validate(); err != nil {
-			return err
-		}
-		*s = out
-		return nil
-	default:
-		return fmt.Errorf("%w: kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-}
-
-func (s Scope) MarshalJSON() ([]byte, error) {
-	if err := s.Validate(); err != nil {
-		return nil, err
-	}
-	switch s.Kind {
-	case ScopeGlobal:
-		return codec.MarshalCanonical(struct {
-			Kind ScopeKind `json:"kind"`
-		}{Kind: ScopeGlobal})
-	case ScopeTask:
-		return codec.MarshalCanonical(struct {
-			Kind   ScopeKind `json:"kind"`
-			TaskID TaskID    `json:"task_id"`
-		}{Kind: ScopeTask, TaskID: s.TaskID})
-	case ScopeRepository:
-		return codec.MarshalCanonical(struct {
-			Kind         ScopeKind    `json:"kind"`
-			RepositoryID RepositoryID `json:"repository_instance_id"`
-		}{Kind: ScopeRepository, RepositoryID: s.RepositoryID})
-	case ScopeWorktree:
-		return codec.MarshalCanonical(struct {
-			Kind         ScopeKind    `json:"kind"`
-			RepositoryID RepositoryID `json:"repository_instance_id"`
-			WorktreeID   WorktreeID   `json:"worktree_instance_id"`
-		}{Kind: ScopeWorktree, RepositoryID: s.RepositoryID, WorktreeID: s.WorktreeID})
-	default:
-		return nil, NewError(ErrorInvalidInput, "unknown scope kind")
-	}
-}
-
 type CoreScopeIdentity struct {
 	Kind         ScopeKind    `json:"kind"`
 	RepositoryID RepositoryID `json:"id,omitempty"`
@@ -251,43 +146,6 @@ func (c CoreScopeIdentity) AsScope() Scope {
 		return RepositoryScope(c.RepositoryID)
 	}
 	return GlobalScope()
-}
-
-func (c CoreScopeIdentity) MarshalJSON() ([]byte, error) {
-	if err := c.Validate(); err != nil {
-		return nil, err
-	}
-	if c.Kind == ScopeGlobal {
-		return codec.MarshalAdjacent("kind", "global", "id", nil, false)
-	}
-	return codec.MarshalAdjacent("kind", "repository", "id", c.RepositoryID, true)
-}
-
-func (c *CoreScopeIdentity) UnmarshalJSON(data []byte) error {
-	tag, content, hasContent, err := codec.UnmarshalAdjacent(data, "kind", "id")
-	if err != nil {
-		return err
-	}
-	switch ScopeKind(tag) {
-	case ScopeGlobal:
-		if hasContent {
-			return NewError(ErrorInvalidInput, "global core scope must not include id")
-		}
-		*c = GlobalCoreScope()
-		return nil
-	case ScopeRepository:
-		if !hasContent {
-			return NewError(ErrorInvalidInput, "repository core scope requires id")
-		}
-		var id RepositoryID
-		if err := codec.UnmarshalStrict(content, &id); err != nil {
-			return err
-		}
-		*c = RepositoryCoreScope(id)
-		return nil
-	default:
-		return fmt.Errorf("%w: kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
 }
 
 func hasControlCharsExceptNewline(s string) bool {

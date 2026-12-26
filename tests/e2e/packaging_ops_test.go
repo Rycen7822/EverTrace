@@ -130,7 +130,7 @@ func (f *pkgOpsFixture) runEvertrace(args, env []string) (int, string, string) {
 }
 
 func pkgOpsQueryJobState(dbPath, jobID string) (state, termReason string, found bool) {
-	conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 1000)
+	conn, err := sqlite.OpenReadOnly(dbPath, 1000)
 	if err != nil {
 		return "", "", false
 	}
@@ -533,9 +533,9 @@ func TestPackagingDaemonRoutesRootChildAndImportsWithSIGTERMRecovery(t *testing.
 		JobID string `json:"job_id"`
 	}
 	_ = json.Unmarshal([]byte(strings.TrimSpace(stdout)), &bk)
-	manifestPath := filepath.Join(fx.env.DataDir, "backups", "backup-"+bk.JobID, "manifest.json")
-	if !e2ePollUntil(15*time.Second, 100*time.Millisecond, func() bool { _, err := os.Stat(manifestPath); return err == nil }) {
-		t.Fatalf("backup manifest not created at %s", manifestPath)
+	bkDBPath := filepath.Join(fx.env.DataDir, "backups", "backup-"+bk.JobID, "evertrace.sqlite")
+	if !e2ePollUntil(15*time.Second, 100*time.Millisecond, func() bool { _, err := os.Stat(bkDBPath); return err == nil }) {
+		t.Fatalf("backup sqlite not created at %s", bkDBPath)
 	}
 
 	if err := dp.Signal(syscall.SIGTERM); err != nil {
@@ -546,10 +546,10 @@ func TestPackagingDaemonRoutesRootChildAndImportsWithSIGTERMRecovery(t *testing.
 	}
 
 	bkDir := filepath.Join(fx.env.DataDir, "backups", "backup-"+bk.JobID)
-	if err := os.WriteFile(filepath.Join(bkDir, "store", "evertrace.sqlite"), []byte("corrupt-backup-db"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(bkDir, "evertrace.sqlite"), []byte("corrupt-backup-db"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.VerifyBackup(bkDir, store.VerifyBackupOptions{}); err == nil {
+	if _, err := store.VerifyBackup(bkDir); err == nil {
 		t.Fatal("VerifyBackup must reject tampered backup SQLite")
 	}
 

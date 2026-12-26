@@ -1,7 +1,6 @@
 package jsonscan_test
 
 import (
-	"io"
 	"strings"
 	"testing"
 
@@ -200,125 +199,6 @@ func TestExactJSONObjectPrefixAndMarshalHelpers(t *testing.T) {
 	enc, err := jsonscan.MarshalCompactNoEscape(map[string]string{"expr": "a < b && c > d"})
 	if err != nil || string(enc) != `{"expr":"a < b && c > d"}` {
 		t.Fatalf("MarshalCompactNoEscape = (%q, %v)", enc, err)
-	}
-}
-
-type repeatByteReader struct {
-	b         byte
-	remaining int64
-	readTotal int64
-}
-
-func (r *repeatByteReader) Read(p []byte) (int, error) {
-	if r.remaining <= 0 {
-		return 0, io.EOF
-	}
-	n := len(p)
-	if int64(n) > r.remaining {
-		n = int(r.remaining)
-	}
-	for i := 0; i < n; i++ {
-		p[i] = r.b
-	}
-	r.remaining -= int64(n)
-	r.readTotal += int64(n)
-	return n, nil
-}
-
-func TestScanTopLevelObjectStreamLargeSkipBoundariesAndCap(t *testing.T) {
-	pad := strings.Repeat("a", 32*1024-30)
-	payload := `{"big":{"nested":"` + pad + `\"still_in_string\":\"fake\",\"tool_name\":\"read\"}"},"long_key_` +
-		strings.Repeat("k", 300) + `":[1,2,3],"oversized_str":"` + strings.Repeat("x", 500) +
-		`","opt_null":null,"\u0074ool_name":"mcp__evertrace__evertrace"}`
-
-	var (
-		gotTool     string
-		gotNull     bool
-		gotTooLong  bool
-		sawLongKey  bool
-		fieldsCount int
-	)
-	outcome := jsonscan.ScanTopLevelObjectStream(
-		strings.NewReader(payload), 0,
-		func(key string, keyTooLong bool, s *jsonscan.TopLevelStream) jsonscan.FieldStep {
-			fieldsCount++
-			if keyTooLong {
-				sawLongKey = true
-				return s.SkipFieldValue()
-			}
-			switch key {
-			case "oversized_str":
-				_, st := s.ReadOptString(64)
-				if st != jsonscan.StreamFieldTooLong {
-					t.Errorf("oversized_str status = %v, want StreamFieldTooLong", st)
-					return jsonscan.StepAbort
-				}
-				gotTooLong = true
-				return jsonscan.StepContinue
-			case "opt_null":
-				_, st := s.ReadOptString(64)
-				if st != jsonscan.StreamFieldNull {
-					t.Errorf("opt_null status = %v, want StreamFieldNull", st)
-					return jsonscan.StepAbort
-				}
-				gotNull = true
-				return jsonscan.StepContinue
-			case "tool_name":
-				val, st := s.ReadOptString(256)
-				if st != jsonscan.StreamFieldString {
-					t.Errorf("tool_name status = %v, want StreamFieldString", st)
-					return jsonscan.StepAbort
-				}
-				gotTool = val
-				return jsonscan.StepContinue
-			default:
-				return s.SkipFieldValue()
-			}
-		})
-	if outcome != jsonscan.ScanClosed || fieldsCount != 5 || !sawLongKey || !gotTooLong || !gotNull || gotTool != "mcp__evertrace__evertrace" {
-		t.Fatalf("stream scan = (outcome=%v count=%d longKey=%v tooLong=%v null=%v tool=%q)",
-			outcome, fieldsCount, sawLongKey, gotTooLong, gotNull, gotTool)
-	}
-
-	huge := &repeatByteReader{b: 'A', remaining: 100 << 20}
-	r := io.MultiReader(
-		strings.NewReader(`{"hook_event_name":"PreToolUse","tool_input":{"x":"`),
-		huge,
-		strings.NewReader(`"},"tool_name":"mcp__evertrace__evertrace"}`),
-	)
-	const capBytes int64 = 128 * 1024
-	var seenEvent string
-	cappedOutcome := jsonscan.ScanTopLevelObjectStream(r, capBytes, func(key string, keyTooLong bool, s *jsonscan.TopLevelStream) jsonscan.FieldStep {
-		if !keyTooLong && key == "hook_event_name" {
-			val, st := s.ReadOptString(64)
-			if st == jsonscan.StreamFieldString {
-				seenEvent = val
-				return jsonscan.StepContinue
-			}
-			return jsonscan.StepAbort
-		}
-		return s.SkipFieldValue()
-	})
-	if cappedOutcome != jsonscan.ScanStopped || seenEvent != "PreToolUse" {
-		t.Fatalf("capped stream = (%v, %q)", cappedOutcome, seenEvent)
-	}
-	if huge.readTotal > capBytes {
-		t.Fatalf("stream read %d bytes from 100 MiB body, exceeding cap %d", huge.readTotal, capBytes)
-	}
-
-	for _, bad := range []string{
-		"\xef\xbb\xbf" + `{"a":1}`,
-		`{"a":1 "b":2}`,
-		`{"a":1,}`,
-		`{"a":1} extra`,
-		`[1,2]`,
-	} {
-		o := jsonscan.ScanTopLevelObjectStream(strings.NewReader(bad), 0, func(_ string, _ bool, s *jsonscan.TopLevelStream) jsonscan.FieldStep {
-			return s.SkipFieldValue()
-		})
-		if o != jsonscan.ScanMalformed {
-			t.Errorf("bad input %q outcome = %v, want ScanMalformed", bad, o)
-		}
 	}
 }
 

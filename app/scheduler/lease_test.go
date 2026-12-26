@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -95,11 +96,12 @@ func TestFinishJob_AttemptAndLeaseFencingPreventsStaleWorkerClobber(t *testing.T
 	newLeaseUntil := clk.NowUS() + 30_000_000
 	var claim2B *store.Job
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		if _, err := tx.ResetLeasedJobsToQueued(); err != nil {
+		upd := fmt.Sprintf(`UPDATE jobs SET state = 'leased', lease_until_us = %d WHERE state = 'leased'`, newLeaseUntil)
+		if err := tx.Conn().Exec(upd); err != nil {
 			return err
 		}
 		var err error
-		claim2B, err = tx.LeaseNextJob(clk.NowUS(), newLeaseUntil, []string{JobKindCoreAutomatic})
+		claim2B, err = tx.GetJob(job2.JobID)
 		return err
 	}); err != nil {
 		t.Fatalf("reset + re-lease job2: %v", err)

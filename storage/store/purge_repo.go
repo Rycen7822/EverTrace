@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"evertrace/storage/sqlite"
 	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -129,7 +130,7 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 	if err := forEachChunk(worktreeIDs, 128, func(chunk []string) error {
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 		args := append([]any{repoID}, append(stringsToAny(chunk), stringsToAny(chunk)...)...)
 		ks, sids, insts, err := queryStringTriples(conn, `
 			SELECT source_key, session_id, source_instance_id
@@ -151,24 +152,17 @@ func applyRepositoryPurgeInConn(
 	sessionIDs = uniqueStrings(sessionIDs)
 	purgedSessionSourceInstanceIDs = uniqueStrings(purgedSessionSourceInstanceIDs)
 
-	workstreamIDs, err := queryStringColumn(conn, `SELECT DISTINCT workstream_id FROM workstreams WHERE repository_id = ?`, repoID)
+	workstreamIDs, err := queryStringColumn(conn,
+		`SELECT DISTINCT workstream_id FROM work_episodes WHERE boundary_status = 'workstream' AND repository_id = ?`, repoID)
 	if err != nil {
 		return nil, err
 	}
-	if err := appendScopedColumnBy(conn, repoID, "workstreams", "workstream_id", "worktree_id", worktreeIDs, &workstreamIDs); err != nil {
+	if err := appendScopedColumnBy(conn, repoID, "work_episodes", "workstream_id", "worktree_id", worktreeIDs, &workstreamIDs); err != nil {
 		return nil, err
 	}
 	workstreamIDs = uniqueStrings(workstreamIDs)
 
-	var workstreamRevIDs, candidateTaskIDs []string
-	if err := appendPairsBy(
-		conn, "workstreams", "revision_id", "task_id", "workstream_id",
-		workstreamIDs, &workstreamRevIDs, &candidateTaskIDs,
-	); err != nil {
-		return nil, err
-	}
-	workstreamRevIDs = uniqueStrings(workstreamRevIDs)
-
+	var candidateTaskIDs []string
 	episodeIDs, err := queryStringColumn(conn, `SELECT DISTINCT episode_id FROM work_episodes WHERE repository_id = ?`, repoID)
 	if err != nil {
 		return nil, err
@@ -249,14 +243,10 @@ func applyRepositoryPurgeInConn(
 	for _, q := range []string{
 		`DELETE FROM repositories WHERE repository_id = ?`,
 		`DELETE FROM worktrees WHERE repository_id = ?`,
-		`DELETE FROM worktree_snapshots WHERE repository_id = ?`,
 	} {
 		if err := execSQL(conn, q, repoID); err != nil {
 			return nil, err
 		}
-	}
-	if err := deleteByIn(conn, "worktree_snapshots", "worktree_id", worktreeIDs); err != nil {
-		return nil, err
 	}
 
 	if err := deleteByIn(conn, "sessions", "source_key", sessionKeys); err != nil {
@@ -269,31 +259,23 @@ func applyRepositoryPurgeInConn(
 
 	var sourceObsIDs, sourceReceiptIDs, srcRecInstanceIDs []string
 	collectSourceRecords := func(whereSQL string, args ...any) error {
-		stmt, _, err := conn.Prepare(`
+		return forEachRow(conn, `
 			SELECT source_observation_id, source_receipt_id, source_instance_id, task_id
 			FROM source_records
-			WHERE ` + whereSQL)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		if err := bindAnyArgs(stmt, args); err != nil {
-			return err
-		}
-		for stmt.Step() {
+			WHERE `+whereSQL, func(stmt *sqlite3.Stmt) error {
 			sourceObsIDs = append(sourceObsIDs, stmt.ColumnText(0))
 			sourceReceiptIDs = append(sourceReceiptIDs, stmt.ColumnText(1))
 			srcRecInstanceIDs = append(srcRecInstanceIDs, stmt.ColumnText(2))
 			if stmt.ColumnType(3) != sqlite3.NULL {
 				candidateTaskIDs = append(candidateTaskIDs, stmt.ColumnText(3))
 			}
-		}
-		return stmt.Err()
+			return nil
+		}, args...)
 	}
 	collectScopedSources := func(col string, ids []string) error {
 		return forEachChunk(ids, 256, func(chunk []string) error {
 			args := append([]any{repoID}, stringsToAny(chunk)...)
-			return collectSourceRecords(`(repository_id IS NULL OR repository_id = ?) AND `+col+` IN (`+placeholders(len(chunk))+`)`, args...)
+			return collectSourceRecords(`(repository_id IS NULL OR repository_id = ?) AND `+col+` IN (`+sqlite.Placeholders(len(chunk))+`)`, args...)
 		})
 	}
 	if err := collectSourceRecords(`repository_id = ?`, repoID); err != nil {
@@ -309,9 +291,6 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 
-	if err := deleteByIn(conn, "workstreams", "workstream_id", workstreamIDs); err != nil {
-		return nil, err
-	}
 	for _, tbl := range []string{"work_episodes", "episode_sessions", "derivation_runs"} {
 		if err := deleteByIn(conn, tbl, "episode_id", episodeIDs); err != nil {
 			return nil, err
@@ -363,7 +342,8 @@ func applyRepositoryPurgeInConn(
 	deletedTaskIDs = uniqueStrings(deletedTaskIDs)
 	if len(deletedTaskIDs) > 0 {
 		if err := forEachChunk(deletedTaskIDs, 256, func(chunk []string) error {
-			revs, err := queryStringColumn(conn, `SELECT revision_id FROM tasks WHERE task_id IN (`+placeholders(len(chunk))+`)`, stringsToAny(chunk)...)
+			q := `SELECT revision_id FROM tasks WHERE task_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
+			revs, err := queryStringColumn(conn, q, stringsToAny(chunk)...)
 			if err != nil {
 				return err
 			}
@@ -506,9 +486,6 @@ func applyRepositoryPurgeInConn(
 	if err := deleteByIn(conn, "procedures", "revision_id", procRevIDs); err != nil {
 		return nil, err
 	}
-	if err := deleteByIn(conn, "procedure_state_events", "procedure_revision_id", procRevIDs); err != nil {
-		return nil, err
-	}
 	fullyDeletedProcIDs, err := filterAbsentIDs(conn, "procedures", "procedure_id", procIDs)
 	if err != nil {
 		return nil, err
@@ -528,7 +505,7 @@ func applyRepositoryPurgeInConn(
 			FROM core_memberships
 			WHERE scope_kind <> 'global'
 			  AND (repository_id IS NULL OR repository_id = ?)
-			  AND atom_revision_id IN (`+placeholders(len(chunk))+`)
+			  AND atom_revision_id IN (`+sqlite.Placeholders(len(chunk))+`)
 		`, args...)
 		if err != nil {
 			return err
@@ -576,7 +553,7 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 	if err := forEachChunk(ownedContractSuccessors, 128, func(chunk []string) error {
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 		args := append([]any{repoID}, append(stringsToAny(chunk), stringsToAny(chunk)...)...)
 		ids, revs, err := queryStringPairs(conn, `
 			SELECT proposal_id, proposal_revision_id FROM proposals
@@ -603,23 +580,9 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 
-	for _, mv := range []struct {
-		kind string
-		ids  []string
-	}{
-		{"atom", fullyDeletedAtomIDs},
-		{"procedure", fullyDeletedProcIDs},
-	} {
-		if err := forEachChunk(mv.ids, 256, func(chunk []string) error {
-			q := `DELETE FROM memory_vitality WHERE object_kind = ? AND object_id IN (` + placeholders(len(chunk)) + `)`
-			return execSQL(conn, q, append([]any{mv.kind}, stringsToAny(chunk)...)...)
-		}); err != nil {
-			return nil, err
-		}
-	}
 	negPairIDs := uniqueStrings(concatSlices(fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs))
 	if err := forEachChunk(negPairIDs, 64, func(chunk []string) error {
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 		cArgs := stringsToAny(chunk)
 		args := make([]any, 0, len(cArgs)*4)
 		args = append(args, cArgs...)
@@ -634,14 +597,11 @@ func applyRepositoryPurgeInConn(
 	}); err != nil {
 		return nil, err
 	}
-	if err := deleteByIn(conn, "proposal_audits", "proposal_id", fullyDeletedPropIDs); err != nil {
-		return nil, err
-	}
 
 	allClosedIDs := uniqueStrings(concatSlices(
 		[]string{repoID},
 		worktreeIDs, sourceObsIDs, sourceReceiptIDs,
-		workstreamIDs, workstreamRevIDs, episodeIDs, episodeRevIDs, digestIDs,
+		workstreamIDs, episodeIDs, episodeRevIDs, digestIDs,
 		wbRecordIDs, wbRevIDs, fullyDeletedWBObjectIDs,
 		deletedTaskIDs, deletedTaskRevIDs,
 		fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs,
@@ -664,7 +624,8 @@ func applyRepositoryPurgeInConn(
 	} {
 		if err := forEachChunk(f.ids, 256, func(chunk []string) error {
 			args := append([]any{repoID}, stringsToAny(chunk)...)
-			n, err := deleteSearchDocsConnWhere(conn, `(repository_id IS NULL OR repository_id = ?) AND `+f.col+` IN (`+placeholders(len(chunk))+`)`, args)
+			where := `(repository_id IS NULL OR repository_id = ?) AND ` + f.col + ` IN (` + sqlite.Placeholders(len(chunk)) + `)`
+			n, err := deleteSearchDocsConnWhere(conn, where, args)
 			deletedDocs += n
 			return err
 		}); err != nil {

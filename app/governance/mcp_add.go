@@ -642,7 +642,7 @@ func revCaptureMCPObservationTx(
 	if err != nil {
 		return "", "", "", err
 	}
-	casRef := model.CasIDFromDigest(fp).String()
+	casRef := "cas:" + hex.EncodeToString(fp[:])
 
 	var surfaceText, spanHashStr, surfaceJSON *string
 	var surfaceSeq *int64

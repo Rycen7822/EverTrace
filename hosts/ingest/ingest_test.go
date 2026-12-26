@@ -27,7 +27,7 @@ func openTestIngestEnv(t *testing.T) (*store.Store, *security.DeviceKey, *Servic
 		t.Fatalf("mkdir dataDir: %v", err)
 	}
 	keysDir := filepath.Join(dataDir, "keys")
-	key, err := security.LoadOrCreateDeviceKey(keysDir)
+	key, err := security.NewDeviceKeyStore(keysDir).LoadOrCreate()
 	if err != nil {
 		t.Fatalf("LoadOrCreateDeviceKey: %v", err)
 	}
@@ -195,14 +195,20 @@ func TestCommitExternalBatchZeroCASAndPrefixDigestChain(t *testing.T) {
 		if recs[0].SurfaceText == nil || !strings.Contains(*recs[0].SurfaceText, security.RedactionToken) {
 			t.Fatalf("expected [REDACTED] in surface_text, got %v", recs[0].SurfaceText)
 		}
-		hits, err := rx.SearchFTS(store.FTSSearchRequest{Query: secret, Limit: 10})
-		if err != nil {
-			return err
+		if mq, ok := store.BuildMatchQuery(secret); ok {
+			hits, err := store.QueryFTSWithTieBreak(rx, `search_fts MATCH ?`, []any{mq}, 10)
+			if err != nil {
+				return err
+			}
+			if len(hits) != 0 {
+				t.Fatalf("raw secret matched FTS5 search: %d hits", len(hits))
+			}
 		}
-		if len(hits) != 0 {
-			t.Fatalf("raw secret matched FTS5 search: %d hits", len(hits))
+		mq2, ok := store.BuildMatchQuery("configuring safely")
+		if !ok {
+			t.Fatal("BuildMatchQuery returned false")
 		}
-		hits2, err := rx.SearchFTS(store.FTSSearchRequest{Query: "configuring safely", Limit: 10})
+		hits2, err := store.QueryFTSWithTieBreak(rx, `search_fts MATCH ?`, []any{mq2}, 10)
 		if err != nil {
 			return err
 		}
@@ -292,7 +298,8 @@ func TestCommitExternalBatchMax200RowsGuardAndChunkedConcurrentReaders(t *testin
 					return
 				default:
 					_ = st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-						_, err := rx.SearchFTS(store.FTSSearchRequest{Query: "row number", Limit: 5})
+						mq, _ := store.BuildMatchQuery("row number")
+						_, err := store.QueryFTSWithTieBreak(rx, `search_fts MATCH ?`, []any{mq}, 5)
 						return err
 					})
 				}

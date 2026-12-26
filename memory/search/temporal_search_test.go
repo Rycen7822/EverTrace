@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 
@@ -72,7 +73,7 @@ func TestTemporalDSLQualifiersAndEventTimeAsOfObsTargets(t *testing.T) {
 				ObservationRole:      string(model.ObservationRoleMessage),
 				ArchiveMode:          "exact",
 				SourceSequence:       seq,
-				CasRef:               model.CasIDFromDigest(d).String(),
+				CasRef:               "cas:" + hex.EncodeToString(d[:]),
 				ProtectedLength:      int64(len(text)),
 				OriginalLength:       int64(len(text)),
 				EventTimeUS:          evTime,

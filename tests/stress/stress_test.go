@@ -4,7 +4,6 @@ package stress_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -23,7 +22,6 @@ import (
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
-	"evertrace/edge/wire"
 	"evertrace/memory/llm"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
@@ -168,7 +166,8 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 					webReadSuccess.Add(1)
 				}
 				if err := d.Store().WithReadTx(loadCtx, func(rx *store.ReadTx) error {
-					_, err := rx.SearchFTS(store.FTSSearchRequest{Query: "stress_canary_memory", Limit: 8})
+					mq, _ := store.BuildMatchQuery("stress_canary_memory")
+					_, err := store.QueryFTSWithTieBreak(rx, `search_fts MATCH ?`, []any{mq}, 8)
 					return err
 				}); err != nil {
 					recordErr(err)
@@ -274,20 +273,13 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	time.Sleep(15 * time.Millisecond)
 	bkRes, bkErr := d.Barrier().RunQuiescedBackup(
 		loadCtx, d.Store(),
-		store.BackupOptions{
-			JobID:                   model.NewJobID().String(),
-			SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
-			ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
-			NowUS:                   time.Now().UTC().UnixMicro(),
-		},
+		store.BackupOptions{JobID: model.NewJobID().String()},
 		scheduler.MaintenanceHooks{},
 	)
 	if bkErr != nil {
-		t.Fatalf("QuiesceForBackup failed under concurrent load: %v", bkErr)
+		t.Fatalf("CreateBackup failed under concurrent load: %v", bkErr)
 	}
-	if _, err := store.VerifyBackup(bkRes.BackupDir, store.VerifyBackupOptions{
-		ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
-	}); err != nil {
+	if _, err := store.VerifyBackup(bkRes.BackupDir); err != nil {
 		t.Fatalf("VerifyBackup failed: %v", err)
 	}
 	wg.Wait()
@@ -302,7 +294,7 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		t.Fatalf("4-way LLM pool anomaly: calls=%d peak=%d inUse=%d", llmCalls.Load(), llmPeak, llmSem.InUse())
 	}
 
-	extRO, err := sqlite.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 1000)
+	extRO, err := sqlite.OpenReadOnly(filepath.Join(env.StoreDir, "evertrace.sqlite"), 1000)
 	if err != nil {
 		t.Fatalf("open external RO: %v", err)
 	}
@@ -320,13 +312,11 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 			IsCurrent: true, Lifecycle: "active", CanonicalGoal: "stress-wal-pin", PayloadJSON: `{}`,
 		})
 	})
-	_, walBusyErr := d.Store().QuiesceForBackup(context.Background(), store.BackupOptions{
-		JobID: model.NewJobID().String(), NowUS: time.Now().UTC().UnixMicro(),
-	})
+	bk2, bk2Err := d.Store().CreateBackup(context.Background(), store.BackupOptions{JobID: model.NewJobID().String()})
 	_ = extRO.Exec(`COMMIT`)
 	_ = extRO.Close()
-	if !errors.Is(walBusyErr, store.ErrBackupWALBusy) {
-		t.Fatalf("expected ErrBackupWALBusy while external RO pins WAL, got %v", walBusyErr)
+	if bk2Err != nil || bk2 == nil {
+		t.Fatalf("VACUUM INTO backup should succeed while external RO holds read tx: %v", bk2Err)
 	}
 
 	sigCh <- syscall.SIGTERM

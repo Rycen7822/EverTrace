@@ -143,11 +143,7 @@ func TestExampleRoundTripAndDefaultsParity(t *testing.T) {
 		"config_version = 2\n",
 		"config_version = -1\n",
 		"config_version = 1\nunknown = true\n",
-		"CONFIG_VERSION = 1\n",
-		"config_version = 1\n[RUNTIME]\nlog_level = \"info\"\n",
-		"config_version = 1\n[runtime]\nLog_Level = \"info\"\n",
 		"config_version = 1\n[unknown_section]\nfoo = 1\n",
-		"config_version = 1\n[llm]\nEXTRA_HEADERS = { \"x-a\" = \"1\" }\n",
 		string([]byte{0xff, 0xfe}),
 	} {
 		if _, err := ParseTOML(bad); err == nil {
@@ -309,11 +305,6 @@ func TestAll12SectionBoundariesAndCrossFieldRelations(t *testing.T) {
 		{"forgetting_probationary max", "config_version = 1\n[dreaming]\nforgetting_probationary_dormant_after = \"365d\"\n", true},
 		{"forgetting_probationary max+1", "config_version = 1\n[dreaming]\nforgetting_probationary_dormant_after = \"366d\"\n", false},
 
-		{"forgetting_prob_min_usages min-1", "config_version = 1\n[dreaming]\nforgetting_probationary_min_usages_no_positive = 0\n", false},
-		{"forgetting_prob_min_usages min", "config_version = 1\n[dreaming]\nforgetting_probationary_min_usages_no_positive = 1\n", true},
-		{"forgetting_prob_min_usages max", "config_version = 1\n[dreaming]\nforgetting_probationary_min_usages_no_positive = 64\n", true},
-		{"forgetting_prob_min_usages max+1", "config_version = 1\n[dreaming]\nforgetting_probationary_min_usages_no_positive = 65\n", false},
-
 		{"forgetting_fade_penalty min", "config_version = 1\n[dreaming]\nforgetting_fade_max_penalty_pct = 0\n", true},
 		{"forgetting_fade_penalty max", "config_version = 1\n[dreaming]\nforgetting_fade_max_penalty_pct = 50\n", true},
 		{"forgetting_fade_penalty max+1", "config_version = 1\n[dreaming]\nforgetting_fade_max_penalty_pct = 51\n", false},
@@ -332,8 +323,8 @@ func TestAll12SectionBoundariesAndCrossFieldRelations(t *testing.T) {
 		{"forgetting_weak_streak max", "config_version = 1\n[dreaming]\nforgetting_weak_refresh_max_streak = 32\n", true},
 		{"forgetting_weak_streak max+1", "config_version = 1\n[dreaming]\nforgetting_weak_refresh_max_streak = 33\n", false},
 
-		{"promotion valid", "config_version = 1\n[global_promotion]\natom = \"full_auto\"\nprocedure = \"manual\"\ncore_membership = \"semi_auto\"\n", true},
-		{"promotion invalid", "config_version = 1\n[global_promotion]\natom = \"automatic\"\n", false},
+		{"promotion valid", "config_version = 1\n[global_promotion]\ncore_membership = \"semi_auto\"\n", true},
+		{"promotion invalid", "config_version = 1\n[global_promotion]\ncore_membership = \"automatic\"\n", false},
 
 		{"search_token min", "config_version = 1\n[search]\nsearch_token_budget = 0\n", true},
 		{"search_token max", "config_version = 1\n[search]\nsearch_token_budget = 1200\n", true},

@@ -3,15 +3,16 @@ package wire
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"io"
+	"unicode/utf8"
 
 	"evertrace/edge/jsonscan"
 )
 
-const (
-	MaxCaptureHookInput = 1_048_576
-
-	MaxOversizedScanBytes int64 = 32 << 20
-)
+const MaxCaptureHookInput = 1_048_576
 
 type NativeHostKind string
 
@@ -21,17 +22,10 @@ const (
 	HostAgy   NativeHostKind = "agy"
 )
 
-func (k NativeHostKind) IsCodex() bool {
-	return k == "" || k == HostCodex
-}
+func (k NativeHostKind) IsCodex() bool { return k == "" || k == HostCodex }
 
 func (k NativeHostKind) Valid() bool {
-	switch k {
-	case HostCodex, HostPi, HostAgy:
-		return true
-	default:
-		return false
-	}
+	return k == HostCodex || k == HostPi || k == HostAgy
 }
 
 type NativePermissionMode string
@@ -80,131 +74,152 @@ type NativeToolUse struct {
 	AgentType       *string              `json:"agent_type,omitempty"`
 }
 
-type nativeCommonFields struct {
-	hostKind       NativeHostKind
-	cwd            string
-	hookEventName  string
-	model          string
-	permissionMode NativePermissionMode
-	sessionID      string
-	transcriptPath *string
+var strictWireOpts = jsonv2.JoinOptions(
+	json.DefaultOptionsV1(),
+	jsonv2.RejectUnknownMembers(true),
+	jsonv2.MatchCaseInsensitiveNames(false),
+	json.MatchCaseSensitiveDelimiter(false),
+	json.ReportErrorsWithLegacySemantics(false),
+	jsontext.AllowDuplicateNames(false),
+	jsontext.AllowInvalidUTF8(false),
+)
+
+func unmarshalStrictWire(data []byte, dst any) error {
+	if !utf8.Valid(data) {
+		return ErrInvalidCall
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ErrInvalidCall
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), jsontext.AllowDuplicateNames(false), jsontext.AllowInvalidUTF8(false))
+	if err := jsonv2.UnmarshalDecode(dec, dst, strictWireOpts); err != nil {
+		return ErrInvalidCall
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return ErrInvalidCall
+	}
+	return nil
 }
 
-func takeRequiredString(fields map[string]json.RawMessage, key string) (string, bool) {
-	raw, exists := fields[key]
-	if !exists {
-		return "", false
-	}
-	delete(fields, key)
-	return jsonscan.DecodeJSONStringExact(raw)
+type reqStr struct {
+	val string
+	set bool
 }
 
-func takeOptionalString(fields map[string]json.RawMessage, key string) (*string, bool) {
-	raw, exists := fields[key]
-	if !exists {
-		return nil, true
+func (s *reqStr) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '"' {
+		return ErrInvalidCall
 	}
-	delete(fields, key)
-	return jsonscan.DecodeJSONOptStringExact(raw)
+	s.val, s.set = tok.String(), true
+	return nil
 }
 
-func takeOptionalAgentFields(fields map[string]json.RawMessage) (*string, *string, bool) {
-	agentID, ok := takeOptionalString(fields, "agent_id")
-	if !ok {
-		return nil, nil, false
-	}
-	agentType, ok := takeOptionalString(fields, "agent_type")
-	if !ok {
-		return nil, nil, false
-	}
-	return agentID, agentType, true
+type reqRaw struct {
+	val json.RawMessage
+	set bool
 }
 
-func parseNativeCommon(data []byte) (nativeCommonFields, map[string]json.RawMessage, error) {
-	fields, err := jsonscan.DecodeUniqueJSONObject(data)
+func (r *reqRaw) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	v, err := dec.ReadValue()
 	if err != nil {
-		return nativeCommonFields{}, nil, ErrInvalidCall
+		return err
 	}
-	c := nativeCommonFields{hostKind: HostCodex}
-	if raw, exists := fields["host_kind"]; exists {
-		delete(fields, "host_kind")
-		s, ok := jsonscan.DecodeJSONStringExact(raw)
-		if !ok || !NativeHostKind(s).Valid() {
-			return nativeCommonFields{}, nil, ErrInvalidCall
+	r.val = append(json.RawMessage(nil), bytes.TrimSpace(v)...)
+	r.set = true
+	return nil
+}
+
+type reqStrSlice struct {
+	val []string
+	set bool
+}
+
+func (s *reqStrSlice) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '[' {
+		return ErrInvalidCall
+	}
+	out := make([]string, 0)
+	for dec.PeekKind() != ']' {
+		it, err := dec.ReadToken()
+		if err != nil || it.Kind() != '"' {
+			return ErrInvalidCall
 		}
-		c.hostKind = NativeHostKind(s)
+		out = append(out, it.String())
 	}
-	var ok bool
-	if c.cwd, ok = takeRequiredString(fields, "cwd"); !ok {
-		return nativeCommonFields{}, nil, ErrInvalidCall
+	if _, err := dec.ReadToken(); err != nil {
+		return ErrInvalidCall
 	}
-	if c.hookEventName, ok = takeRequiredString(fields, "hook_event_name"); !ok {
-		return nativeCommonFields{}, nil, ErrInvalidCall
+	s.val, s.set = out, true
+	return nil
+}
+
+type nativeCommonWire struct {
+	HostKind       reqStr  `json:"host_kind"`
+	Cwd            reqStr  `json:"cwd"`
+	HookEventName  reqStr  `json:"hook_event_name"`
+	Model          reqStr  `json:"model"`
+	PermissionMode reqStr  `json:"permission_mode"`
+	SessionID      reqStr  `json:"session_id"`
+	TranscriptPath *string `json:"transcript_path"`
+}
+
+func (c nativeCommonWire) resolve() (NativeHostKind, NativePermissionMode, bool) {
+	hk := HostCodex
+	if c.HostKind.set {
+		hk = NativeHostKind(c.HostKind.val)
+		if !hk.Valid() {
+			return "", "", false
+		}
 	}
-	if c.model, ok = takeRequiredString(fields, "model"); !ok {
-		return nativeCommonFields{}, nil, ErrInvalidCall
+	pm := NativePermissionMode(c.PermissionMode.val)
+	if !c.Cwd.set || !c.HookEventName.set || !c.Model.set || !c.PermissionMode.set || !pm.Valid() || !c.SessionID.set {
+		return "", "", false
 	}
-	permStr, ok := takeRequiredString(fields, "permission_mode")
-	if !ok || !NativePermissionMode(permStr).Valid() {
-		return nativeCommonFields{}, nil, ErrInvalidCall
-	}
-	c.permissionMode = NativePermissionMode(permStr)
-	if c.sessionID, ok = takeRequiredString(fields, "session_id"); !ok {
-		return nativeCommonFields{}, nil, ErrInvalidCall
-	}
-	if c.transcriptPath, ok = takeOptionalString(fields, "transcript_path"); !ok {
-		return nativeCommonFields{}, nil, ErrInvalidCall
-	}
-	return c, fields, nil
+	return hk, pm, true
 }
 
 func ParseNativeToolUse(data []byte) (*NativeToolUse, error) {
-	common, fields, err := parseNativeCommon(data)
-	if err != nil {
+	var w struct {
+		nativeCommonWire
+		ToolInput    reqRaw  `json:"tool_input"`
+		ToolResponse reqRaw  `json:"tool_response"`
+		ToolName     reqStr  `json:"tool_name"`
+		ToolUseID    reqStr  `json:"tool_use_id"`
+		TurnID       reqStr  `json:"turn_id"`
+		AgentID      *string `json:"agent_id"`
+		AgentType    *string `json:"agent_type"`
+	}
+	if err := unmarshalStrictWire(data, &w); err != nil {
 		return nil, ErrInvalidCall
 	}
-	ev := NativeToolUseEvent(common.hookEventName)
-	if ev != EventPreToolUse && ev != EventPostToolUse {
+	hk, pm, ok := w.resolve()
+	if !ok || !w.ToolInput.set || !w.ToolName.set || !w.ToolUseID.set || !w.TurnID.set {
 		return nil, ErrInvalidCall
 	}
-	rawInput, hasInput := fields["tool_input"]
-	if !hasInput {
+	ev := NativeToolUseEvent(w.HookEventName.val)
+	if (ev != EventPreToolUse && ev != EventPostToolUse) || (ev == EventPostToolUse) != w.ToolResponse.set {
 		return nil, ErrInvalidCall
 	}
-	delete(fields, "tool_input")
-
-	out := &NativeToolUse{
-		HostKind:       common.hostKind,
-		Cwd:            common.cwd,
-		HookEventName:  ev,
-		Model:          common.model,
-		PermissionMode: common.permissionMode,
-		SessionID:      common.sessionID,
-		ToolInput:      append(json.RawMessage(nil), bytes.TrimSpace(rawInput)...),
-		TranscriptPath: common.transcriptPath,
-	}
-	if rawResp, hasResp := fields["tool_response"]; hasResp {
-		delete(fields, "tool_response")
-		out.ToolResponse = append(json.RawMessage(nil), bytes.TrimSpace(rawResp)...)
-		out.HasToolResponse = true
-	}
-	var ok bool
-	if out.ToolName, ok = takeRequiredString(fields, "tool_name"); !ok {
-		return nil, ErrInvalidCall
-	}
-	if out.ToolUseID, ok = takeRequiredString(fields, "tool_use_id"); !ok {
-		return nil, ErrInvalidCall
-	}
-	if out.TurnID, ok = takeRequiredString(fields, "turn_id"); !ok {
-		return nil, ErrInvalidCall
-	}
-	if out.AgentID, out.AgentType, ok = takeOptionalAgentFields(fields); !ok {
-		return nil, ErrInvalidCall
-	}
-	if len(fields) != 0 || (out.HookEventName == EventPostToolUse) != out.HasToolResponse {
-		return nil, ErrInvalidCall
-	}
-	return out, nil
+	return &NativeToolUse{
+		HostKind:        hk,
+		Cwd:             w.Cwd.val,
+		HookEventName:   ev,
+		Model:           w.Model.val,
+		PermissionMode:  pm,
+		SessionID:       w.SessionID.val,
+		ToolInput:       w.ToolInput.val,
+		ToolResponse:    w.ToolResponse.val,
+		HasToolResponse: w.ToolResponse.set,
+		ToolName:        w.ToolName.val,
+		ToolUseID:       w.ToolUseID.val,
+		TranscriptPath:  w.TranscriptPath,
+		TurnID:          w.TurnID.val,
+		AgentID:         w.AgentID,
+		AgentType:       w.AgentType,
+	}, nil
 }
 
 func (n NativeToolUse) MarshalJSON() ([]byte, error) {
@@ -241,20 +256,10 @@ func (n NativeToolUse) MarshalJSON() ([]byte, error) {
 		tr = &resp
 	}
 	return jsonscan.MarshalCompactNoEscape(wire{
-		HostKind:       hk,
-		Cwd:            n.Cwd,
-		HookEventName:  n.HookEventName,
-		Model:          n.Model,
-		PermissionMode: n.PermissionMode,
-		SessionID:      n.SessionID,
-		ToolInput:      ti,
-		ToolResponse:   tr,
-		ToolName:       n.ToolName,
-		ToolUseID:      n.ToolUseID,
-		TranscriptPath: n.TranscriptPath,
-		TurnID:         n.TurnID,
-		AgentID:        n.AgentID,
-		AgentType:      n.AgentType,
+		HostKind: hk, Cwd: n.Cwd, HookEventName: n.HookEventName, Model: n.Model,
+		PermissionMode: n.PermissionMode, SessionID: n.SessionID, ToolInput: ti,
+		ToolResponse: tr, ToolName: n.ToolName, ToolUseID: n.ToolUseID,
+		TranscriptPath: n.TranscriptPath, TurnID: n.TurnID, AgentID: n.AgentID, AgentType: n.AgentType,
 	})
 }
 
@@ -284,23 +289,20 @@ type NativeSessionStart struct {
 }
 
 func ParseNativeSessionStart(data []byte) (*NativeSessionStart, error) {
-	common, fields, err := parseNativeCommon(data)
-	if err != nil {
+	var w struct {
+		nativeCommonWire
+		Source reqStr `json:"source"`
+	}
+	if err := unmarshalStrictWire(data, &w); err != nil {
 		return nil, ErrInvalidCall
 	}
-	source, ok := takeRequiredString(fields, "source")
-	if !ok || len(fields) != 0 {
+	hk, pm, ok := w.resolve()
+	if !ok || !w.Source.set {
 		return nil, ErrInvalidCall
 	}
 	out := &NativeSessionStart{
-		HostKind:       common.hostKind,
-		Cwd:            common.cwd,
-		HookEventName:  common.hookEventName,
-		Model:          common.model,
-		PermissionMode: common.permissionMode,
-		SessionID:      common.sessionID,
-		Source:         source,
-		TranscriptPath: common.transcriptPath,
+		HostKind: hk, Cwd: w.Cwd.val, HookEventName: w.HookEventName.val, Model: w.Model.val,
+		PermissionMode: pm, SessionID: w.SessionID.val, Source: w.Source.val, TranscriptPath: w.TranscriptPath,
 	}
 	if err := out.ValidateHostFields(); err != nil {
 		return nil, err
@@ -314,21 +316,12 @@ func (s *NativeSessionStart) ValidateHostFields() error {
 	case "", HostCodex:
 		validSource = s.Source == "startup"
 	case HostPi:
-		switch s.Source {
-		case "startup", "new", "resume", "fork", "reload":
-			validSource = true
-		}
+		validSource = s.Source == "startup" || s.Source == "new" || s.Source == "resume" || s.Source == "fork" || s.Source == "reload"
 	case HostAgy:
-		switch s.Source {
-		case "startup", "new", "resume", "fork":
-			validSource = true
-		}
+		validSource = s.Source == "startup" || s.Source == "new" || s.Source == "resume" || s.Source == "fork"
 	}
-	if s.HookEventName != "SessionStart" ||
-		!validSource ||
-		!ValidLexicalAbsolutePath(s.Cwd) ||
-		!ValidBoundedText(s.Model, 512) ||
-		!ValidBoundedText(s.SessionID, 512) ||
+	if s.HookEventName != "SessionStart" || !validSource ||
+		!ValidLexicalAbsolutePath(s.Cwd) || !ValidBoundedText(s.Model, 512) || !ValidBoundedText(s.SessionID, 512) ||
 		(s.TranscriptPath != nil && !ValidBoundedText(*s.TranscriptPath, MaxPathBytes)) {
 		return ErrInvalidAnchor
 	}
@@ -350,34 +343,24 @@ type NativeInputSubmission struct {
 }
 
 func ParseNativeInputSubmission(data []byte) (*NativeInputSubmission, error) {
-	common, fields, err := parseNativeCommon(data)
-	if err != nil || common.hookEventName != "UserPromptSubmit" {
+	var w struct {
+		nativeCommonWire
+		TurnID    reqStr  `json:"turn_id"`
+		Prompt    reqStr  `json:"prompt"`
+		AgentID   *string `json:"agent_id"`
+		AgentType *string `json:"agent_type"`
+	}
+	if err := unmarshalStrictWire(data, &w); err != nil {
 		return nil, ErrInvalidCall
 	}
-	turnID, ok := takeRequiredString(fields, "turn_id")
-	if !ok {
-		return nil, ErrInvalidCall
-	}
-	prompt, ok := takeRequiredString(fields, "prompt")
-	if !ok {
-		return nil, ErrInvalidCall
-	}
-	agentID, agentType, ok := takeOptionalAgentFields(fields)
-	if !ok || len(fields) != 0 {
+	hk, pm, ok := w.resolve()
+	if !ok || w.HookEventName.val != "UserPromptSubmit" || !w.TurnID.set || !w.Prompt.set {
 		return nil, ErrInvalidCall
 	}
 	out := &NativeInputSubmission{
-		HostKind:       common.hostKind,
-		Cwd:            common.cwd,
-		HookEventName:  common.hookEventName,
-		Model:          common.model,
-		PermissionMode: common.permissionMode,
-		SessionID:      common.sessionID,
-		TurnID:         turnID,
-		TranscriptPath: common.transcriptPath,
-		AgentID:        agentID,
-		AgentType:      agentType,
-		Prompt:         prompt,
+		HostKind: hk, Cwd: w.Cwd.val, HookEventName: w.HookEventName.val, Model: w.Model.val,
+		PermissionMode: pm, SessionID: w.SessionID.val, TurnID: w.TurnID.val,
+		TranscriptPath: w.TranscriptPath, AgentID: w.AgentID, AgentType: w.AgentType, Prompt: w.Prompt.val,
 	}
 	if err := out.ValidateHostFields(); err != nil {
 		return nil, err
@@ -402,28 +385,22 @@ type NativeStop struct {
 }
 
 func ParseNativeStop(data []byte) (*NativeStop, error) {
-	common, fields, err := parseNativeCommon(data)
-	if err != nil {
+	var w struct {
+		nativeCommonWire
+		TurnID *string `json:"turn_id"`
+		Reason *string `json:"reason"`
+	}
+	if err := unmarshalStrictWire(data, &w); err != nil {
 		return nil, ErrInvalidCall
 	}
-	turnID, ok := takeOptionalString(fields, "turn_id")
+	hk, pm, ok := w.resolve()
 	if !ok {
 		return nil, ErrInvalidCall
 	}
-	reason, ok := takeOptionalString(fields, "reason")
-	if !ok || len(fields) != 0 {
-		return nil, ErrInvalidCall
-	}
 	out := &NativeStop{
-		HostKind:       common.hostKind,
-		Cwd:            common.cwd,
-		HookEventName:  common.hookEventName,
-		Model:          common.model,
-		PermissionMode: common.permissionMode,
-		SessionID:      common.sessionID,
-		TurnID:         turnID,
-		TranscriptPath: common.transcriptPath,
-		Reason:         reason,
+		HostKind: hk, Cwd: w.Cwd.val, HookEventName: w.HookEventName.val, Model: w.Model.val,
+		PermissionMode: pm, SessionID: w.SessionID.val, TurnID: w.TurnID,
+		TranscriptPath: w.TranscriptPath, Reason: w.Reason,
 	}
 	if err := out.ValidateHostFields(); err != nil {
 		return nil, err
@@ -433,9 +410,7 @@ func ParseNativeStop(data []byte) (*NativeStop, error) {
 
 func (s *NativeStop) ValidateHostFields() error {
 	if s.HookEventName != "Stop" ||
-		!ValidLexicalAbsolutePath(s.Cwd) ||
-		!ValidBoundedText(s.Model, 512) ||
-		!ValidBoundedText(s.SessionID, 512) ||
+		!ValidLexicalAbsolutePath(s.Cwd) || !ValidBoundedText(s.Model, 512) || !ValidBoundedText(s.SessionID, 512) ||
 		(s.TurnID != nil && !ValidBoundedText(*s.TurnID, 512)) ||
 		(s.TranscriptPath != nil && !ValidBoundedText(*s.TranscriptPath, MaxPathBytes)) ||
 		(s.Reason != nil && !ValidBoundedText(*s.Reason, 128)) {
@@ -445,10 +420,8 @@ func (s *NativeStop) ValidateHostFields() error {
 }
 
 func validateNativeHostFields(cwd, model, sessionID, turnID string, transcript *string) error {
-	if !ValidLexicalAbsolutePath(cwd) ||
-		!ValidBoundedText(model, 512) ||
-		!ValidBoundedText(sessionID, 512) ||
-		!ValidBoundedText(turnID, 512) ||
+	if !ValidLexicalAbsolutePath(cwd) || !ValidBoundedText(model, 512) ||
+		!ValidBoundedText(sessionID, 512) || !ValidBoundedText(turnID, 512) ||
 		(transcript != nil && !ValidBoundedText(*transcript, MaxPathBytes)) {
 		return ErrInvalidAnchor
 	}
@@ -495,7 +468,7 @@ func ValidRef(value string) bool {
 	if value == "" || len(value) > 256 {
 		return false
 	}
-	for i := 0; i < len(value); i++ {
+	for i := range len(value) {
 		b := value[i]
 		isAlnum := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 		if !isAlnum && b != '-' && b != '_' && b != ':' && b != '.' {
@@ -510,7 +483,7 @@ func ValidToolRef(value string) bool {
 	if value == "" || len(value) > 256 {
 		return false
 	}
-	for i := 0; i < len(value); i++ {
+	for i := range len(value) {
 		b := value[i]
 		isAlnum := (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 		if !isAlnum && b != '-' && b != '_' && b != ':' && b != '.' && b != '/' && b != '|' && b != '+' && b != '=' {
@@ -554,8 +527,7 @@ func ProbeHookPayloadRoute(data []byte) HookPayloadRoute {
 		if keySpan.Escaped {
 			return jsonscan.StepAbort
 		}
-		key := string(keySpan.RawSlice(buf))
-		switch key {
+		switch string(keySpan.RawSlice(buf)) {
 		case "hookEventName", "conversationId", "toolCall":
 			hasAgyMarker = true
 		case "hook_event_name":
@@ -618,242 +590,4 @@ func ProbeHookPayloadRoute(data []byte) HookPayloadRoute {
 		return RouteNativeStop
 	}
 	return RouteFallback
-}
-
-type OversizedNativeFields struct {
-	HostKind          NativeHostKind
-	HasHostKind       bool
-	HookEventName     string
-	HasHookEventName  bool
-	HookEventConflict bool
-	SawPreToolUse     bool
-	SessionID         string
-	TranscriptPath    *string
-	AgentID           *string
-	Cwd               string
-	ToolName          string
-	HasToolName       bool
-	ToolNameConflict  bool
-	SawEvertraceTool  bool
-	HasToolInput      bool
-	HasToolResponse   bool
-	Source            string
-	Truncated         bool
-}
-
-const (
-	oversizedMaxSmallFieldRaw = 128
-	oversizedMaxIDFieldRaw    = 4096
-	oversizedMaxPathFieldRaw  = 32768
-	oversizedInvalidSentinel  = "\x00"
-)
-
-// OversizedNativeProbe scans top-level native hook fields in O(1) memory.
-// With ContinueOnInvalid=true, invalid native fields are skipped so combined scans still see trailing AGY markers.
-type OversizedNativeProbe struct {
-	ContinueOnInvalid bool
-	fields            OversizedNativeFields
-	invalid           bool
-}
-
-func (p *OversizedNativeProbe) ScanField(
-	key string,
-	keyTooLong bool,
-	stream *jsonscan.TopLevelStream,
-) jsonscan.FieldStep {
-	if keyTooLong {
-		return stream.SkipFieldValue()
-	}
-	switch key {
-	case "host_kind":
-		c, ok := stream.PeekByte()
-		if !ok {
-			return jsonscan.StepStop
-		}
-		if c != '"' {
-			return p.failOrSkip(stream)
-		}
-		val, st := stream.ReadOptString(oversizedMaxSmallFieldRaw)
-		switch st {
-		case jsonscan.StreamFieldTruncated:
-			return jsonscan.StepStop
-		case jsonscan.StreamFieldTooLong:
-			return p.failOrContinue()
-		case jsonscan.StreamFieldString:
-			hk := NativeHostKind(val)
-			if !hk.Valid() {
-				return p.failOrContinue()
-			}
-			p.fields.HostKind = hk
-			p.fields.HasHostKind = true
-			return jsonscan.StepContinue
-		default:
-			return jsonscan.StepAbort
-		}
-	case "hook_event_name":
-		c, ok := stream.PeekByte()
-		if !ok {
-			return jsonscan.StepStop
-		}
-		if c != '"' {
-			return p.failOrSkip(stream)
-		}
-		val, st := stream.ReadOptString(oversizedMaxSmallFieldRaw)
-		switch st {
-		case jsonscan.StreamFieldTruncated:
-			return jsonscan.StepStop
-		case jsonscan.StreamFieldTooLong:
-			return p.failOrContinue()
-		case jsonscan.StreamFieldString:
-			if val == string(EventPreToolUse) {
-				p.fields.SawPreToolUse = true
-			}
-			if p.fields.HasHookEventName {
-				p.fields.HookEventConflict = true
-			}
-			p.fields.HookEventName = val
-			p.fields.HasHookEventName = true
-			return jsonscan.StepContinue
-		default:
-			return jsonscan.StepAbort
-		}
-	case "session_id":
-		return p.scanReqStringInto(stream, oversizedMaxIDFieldRaw, &p.fields.SessionID)
-	case "transcript_path":
-		return p.scanOptStringInto(stream, oversizedMaxPathFieldRaw, &p.fields.TranscriptPath, true)
-	case "agent_id":
-		return p.scanOptStringInto(stream, oversizedMaxIDFieldRaw, &p.fields.AgentID, false)
-	case "cwd":
-		return p.scanReqStringInto(stream, oversizedMaxPathFieldRaw, &p.fields.Cwd)
-	case "tool_name":
-		c, ok := stream.PeekByte()
-		if !ok {
-			return jsonscan.StepStop
-		}
-		if c != '"' {
-			return p.failOrSkip(stream)
-		}
-		val, st := stream.ReadOptString(oversizedMaxIDFieldRaw)
-		switch st {
-		case jsonscan.StreamFieldTruncated:
-			return jsonscan.StepStop
-		case jsonscan.StreamFieldTooLong:
-			if p.fields.HasToolName {
-				p.fields.ToolNameConflict = true
-			}
-			p.fields.HasToolName = true
-			p.fields.ToolName = ""
-			return jsonscan.StepContinue
-		case jsonscan.StreamFieldString:
-			if val == EvertraceToolName {
-				p.fields.SawEvertraceTool = true
-			}
-			if p.fields.HasToolName {
-				p.fields.ToolNameConflict = true
-			}
-			p.fields.HasToolName = true
-			p.fields.ToolName = val
-			return jsonscan.StepContinue
-		default:
-			return jsonscan.StepAbort
-		}
-	case "source":
-		return p.scanReqStringInto(stream, oversizedMaxSmallFieldRaw, &p.fields.Source)
-	case "tool_input":
-		p.fields.HasToolInput = true
-		return stream.SkipFieldValue()
-	case "tool_response":
-		p.fields.HasToolResponse = true
-		return stream.SkipFieldValue()
-	default:
-		return stream.SkipFieldValue()
-	}
-}
-
-func (p *OversizedNativeProbe) Fields(outcome jsonscan.ScanOutcome) (OversizedNativeFields, bool) {
-	if outcome == jsonscan.ScanMalformed || p.invalid {
-		return OversizedNativeFields{}, false
-	}
-	f := p.fields
-	f.Truncated = outcome != jsonscan.ScanClosed
-	return f, true
-}
-
-func (p *OversizedNativeProbe) failOrSkip(stream *jsonscan.TopLevelStream) jsonscan.FieldStep {
-	if !p.ContinueOnInvalid {
-		return jsonscan.StepAbort
-	}
-	p.invalid = true
-	return stream.SkipFieldValue()
-}
-
-func (p *OversizedNativeProbe) failOrContinue() jsonscan.FieldStep {
-	if !p.ContinueOnInvalid {
-		return jsonscan.StepAbort
-	}
-	p.invalid = true
-	return jsonscan.StepContinue
-}
-
-func (p *OversizedNativeProbe) scanReqStringInto(
-	stream *jsonscan.TopLevelStream,
-	maxRaw int,
-	dst *string,
-) jsonscan.FieldStep {
-	c, ok := stream.PeekByte()
-	if !ok {
-		return jsonscan.StepStop
-	}
-	if c != '"' {
-		return p.failOrSkip(stream)
-	}
-	val, st := stream.ReadOptString(maxRaw)
-	switch st {
-	case jsonscan.StreamFieldTruncated:
-		return jsonscan.StepStop
-	case jsonscan.StreamFieldTooLong:
-		*dst = ""
-		return jsonscan.StepContinue
-	case jsonscan.StreamFieldString:
-		*dst = val
-		return jsonscan.StepContinue
-	default:
-		return jsonscan.StepAbort
-	}
-}
-
-func (p *OversizedNativeProbe) scanOptStringInto(
-	stream *jsonscan.TopLevelStream,
-	maxRaw int,
-	dst **string,
-	failOnWrongType bool,
-) jsonscan.FieldStep {
-	c, ok := stream.PeekByte()
-	if !ok {
-		return jsonscan.StepStop
-	}
-	if c != '"' && c != 'n' {
-		if failOnWrongType {
-			return p.failOrSkip(stream)
-		}
-		return stream.SkipFieldValue()
-	}
-	val, st := stream.ReadOptString(maxRaw)
-	switch st {
-	case jsonscan.StreamFieldTruncated:
-		return jsonscan.StepStop
-	case jsonscan.StreamFieldNull:
-		*dst = nil
-		return jsonscan.StepContinue
-	case jsonscan.StreamFieldTooLong:
-		bad := oversizedInvalidSentinel
-		*dst = &bad
-		return jsonscan.StepContinue
-	case jsonscan.StreamFieldString:
-		v := val
-		*dst = &v
-		return jsonscan.StepContinue
-	default:
-		return jsonscan.StepAbort
-	}
 }

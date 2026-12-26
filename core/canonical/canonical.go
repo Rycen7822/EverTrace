@@ -1,22 +1,28 @@
 package canonical
 
 import (
-	"crypto/hmac"
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json/jsontext"
 	"errors"
 	"hash"
+	"math/big"
 	"slices"
+	"strconv"
 	"strings"
-)
 
-const formatMagic = "ETC1"
+	"evertrace/core/codec"
+)
 
 var (
 	ErrEmptySchemaTag    = errors.New("canonical: schema tag must not be empty")
 	ErrDuplicateMapKey   = errors.New("canonical: map contains a duplicate key")
 	ErrInvalidByteStream = errors.New("canonical: byte stream is invalid, incomplete or excessive")
 	ErrInvalidValue      = errors.New("canonical: invalid value kind")
+
+	twoPow128 = new(big.Int).Lsh(big.NewInt(1), 128)
 )
 
 type Int128 struct {
@@ -40,6 +46,21 @@ func (v Int128) Bytes() [16]byte {
 	binary.BigEndian.PutUint64(out[0:8], uint64(v.Hi))
 	binary.BigEndian.PutUint64(out[8:16], v.Lo)
 	return out
+}
+
+func (v Int128) decimal() string {
+	if v.Hi == 0 {
+		return strconv.FormatUint(v.Lo, 10)
+	}
+	if v.Hi == -1 && v.Lo >= 1<<63 {
+		return strconv.FormatInt(int64(v.Lo), 10)
+	}
+	b := v.Bytes()
+	n := new(big.Int).SetBytes(b[:])
+	if v.Hi < 0 {
+		n.Sub(n, twoPow128)
+	}
+	return n.String()
 }
 
 type ValueKind uint8
@@ -80,35 +101,81 @@ func Seq(items ...Value) Value         { return Value{Kind: KindSeq, Seq: items}
 func Map(entries ...MapEntry) Value    { return Value{Kind: KindMap, Map: entries} }
 func Entry(k string, v Value) MapEntry { return MapEntry{Key: k, Value: v} }
 
+type canonicalBytesJSON struct {
+	Hex string `json:"$b"`
+}
+
+func toJSONValue(val Value) (any, error) {
+	switch val.Kind {
+	case KindNull:
+		return nil, nil
+	case KindBool:
+		return val.Bool, nil
+	case KindInt:
+		return jsontext.Value(val.Int.decimal()), nil
+	case KindString:
+		return val.Str, nil
+	case KindBytes:
+		return canonicalBytesJSON{Hex: hex.EncodeToString(val.Bytes)}, nil
+	case KindSeq:
+		items := make([]any, len(val.Seq))
+		for i, item := range val.Seq {
+			v, err := toJSONValue(item)
+			if err != nil {
+				return nil, err
+			}
+			items[i] = v
+		}
+		return items, nil
+	case KindMap:
+		m := make(map[string]any, len(val.Map))
+		for _, entry := range val.Map {
+			if _, dup := m[entry.Key]; dup {
+				return nil, ErrDuplicateMapKey
+			}
+			v, err := toJSONValue(entry.Value)
+			if err != nil {
+				return nil, err
+			}
+			m[entry.Key] = v
+		}
+		return m, nil
+	default:
+		return nil, ErrInvalidValue
+	}
+}
+
 func Encode(schemaTag string, schemaVersion uint32, val Value) ([]byte, error) {
-	out, err := encodeHeader(schemaTag, schemaVersion)
+	if schemaTag == "" {
+		return nil, ErrEmptySchemaTag
+	}
+	jv, err := toJSONValue(val)
 	if err != nil {
 		return nil, err
 	}
-	if err := encodeValue(val, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
+	return codec.MarshalCanonicalEnvelope(schemaTag, schemaVersion, jv)
 }
 
 func SHA256(schemaTag string, schemaVersion uint32, val Value) ([32]byte, error) {
-	encoded, err := Encode(schemaTag, schemaVersion, val)
+	if schemaTag == "" {
+		return [32]byte{}, ErrEmptySchemaTag
+	}
+	jv, err := toJSONValue(val)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return sha256.Sum256(encoded), nil
+	return codec.SHA256Canonical(schemaTag, schemaVersion, jv)
 }
 
 func HMACSHA256(key []byte, schemaTag string, schemaVersion uint32, val Value) ([32]byte, error) {
-	encoded, err := Encode(schemaTag, schemaVersion, val)
+	if schemaTag == "" {
+		return [32]byte{}, ErrEmptySchemaTag
+	}
+	jv, err := toJSONValue(val)
 	if err != nil {
 		return [32]byte{}, err
 	}
-	mac := hmac.New(sha256.New, key)
-	mac.Write(encoded)
-	var out [32]byte
-	mac.Sum(out[:0])
-	return out, nil
+	return codec.HMACCanonical(key, schemaTag, schemaVersion, jv)
 }
 
 type BytesHasher struct {
@@ -118,26 +185,75 @@ type BytesHasher struct {
 	finished  bool
 }
 
-// NewBytesHasher creates a streaming ETC1 SHA-256 hasher where entries[field]
+// NewBytesHasher creates a streaming canonical-JSON SHA-256 hasher where entries[field]
 // must be Bytes(empty), replaced by exactly length streamed bytes.
 func NewBytesHasher(schemaTag string, schemaVersion uint32, entries []MapEntry, field string, length uint64) (*BytesHasher, error) {
-	prefix, err := encodeHeader(schemaTag, schemaVersion)
+	if schemaTag == "" {
+		return nil, ErrEmptySchemaTag
+	}
+	sorted := slices.Clone(entries)
+	slices.SortFunc(sorted, func(a, b MapEntry) int {
+		return strings.Compare(a.Key, b.Key)
+	})
+	for i := 1; i < len(sorted); i++ {
+		if sorted[i-1].Key == sorted[i].Key {
+			return nil, ErrDuplicateMapKey
+		}
+	}
+
+	tagJSON, err := codec.MarshalCanonical(schemaTag)
 	if err != nil {
 		return nil, err
 	}
-	split, ok, err := encodeMap(entries, &prefix, true, field, length)
-	if err != nil {
-		return nil, err
+	var prefix, suffix bytes.Buffer
+	prefix.WriteString(`{"schema_tag":`)
+	prefix.Write(tagJSON)
+	prefix.WriteString(`,"schema_version":`)
+	prefix.WriteString(strconv.FormatUint(uint64(schemaVersion), 10))
+	prefix.WriteString(`,"value":{`)
+
+	buf := &prefix
+	foundStream := false
+	for i, entry := range sorted {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		keyJSON, err := codec.MarshalCanonical(entry.Key)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(keyJSON)
+		buf.WriteByte(':')
+		if entry.Key == field {
+			if entry.Value.Kind != KindBytes || len(entry.Value.Bytes) != 0 {
+				return nil, ErrInvalidByteStream
+			}
+			buf.WriteString(`{"$b":"`)
+			buf = &suffix
+			buf.WriteString(`"}`)
+			foundStream = true
+			continue
+		}
+		jv, err := toJSONValue(entry.Value)
+		if err != nil {
+			return nil, err
+		}
+		valJSON, err := codec.MarshalCanonical(jv)
+		if err != nil {
+			return nil, err
+		}
+		buf.Write(valJSON)
 	}
-	if !ok {
+	if !foundStream {
 		return nil, ErrInvalidByteStream
 	}
-	suffix := append([]byte(nil), prefix[split:]...)
+	suffix.WriteString(`}}`)
+
 	checksum := sha256.New()
-	checksum.Write(prefix[:split])
+	checksum.Write(prefix.Bytes())
 	return &BytesHasher{
 		checksum:  checksum,
-		suffix:    suffix,
+		suffix:    suffix.Bytes(),
 		remaining: length,
 	}, nil
 }
@@ -151,7 +267,11 @@ func (h *BytesHasher) Update(p []byte) error {
 		return ErrInvalidByteStream
 	}
 	h.remaining -= n
-	h.checksum.Write(p)
+	if len(p) > 0 {
+		dst := make([]byte, hex.EncodedLen(len(p)))
+		hex.Encode(dst, p)
+		h.checksum.Write(dst)
+	}
 	return nil
 }
 
@@ -164,97 +284,4 @@ func (h *BytesHasher) Finish() ([32]byte, error) {
 	var out [32]byte
 	h.checksum.Sum(out[:0])
 	return out, nil
-}
-
-func encodeHeader(schemaTag string, schemaVersion uint32) ([]byte, error) {
-	if schemaTag == "" {
-		return nil, ErrEmptySchemaTag
-	}
-	out := make([]byte, 0, 4+8+len(schemaTag)+4+64)
-	out = append(out, formatMagic...)
-	out = appendUint64(out, uint64(len(schemaTag)))
-	out = append(out, schemaTag...)
-	out = binary.BigEndian.AppendUint32(out, schemaVersion)
-	return out, nil
-}
-
-func encodeValue(val Value, out *[]byte) error {
-	switch val.Kind {
-	case KindNull:
-		*out = append(*out, 'N')
-	case KindBool:
-		*out = append(*out, 'B')
-		if val.Bool {
-			*out = append(*out, 1)
-		} else {
-			*out = append(*out, 0)
-		}
-	case KindInt:
-		*out = append(*out, 'I')
-		b := val.Int.Bytes()
-		*out = append(*out, b[:]...)
-	case KindString:
-		*out = append(*out, 'S')
-		*out = appendUint64(*out, uint64(len(val.Str)))
-		*out = append(*out, val.Str...)
-	case KindBytes:
-		*out = append(*out, 'Y')
-		*out = appendUint64(*out, uint64(len(val.Bytes)))
-		*out = append(*out, val.Bytes...)
-	case KindSeq:
-		*out = append(*out, 'Q')
-		*out = appendUint64(*out, uint64(len(val.Seq)))
-		for _, item := range val.Seq {
-			if err := encodeValue(item, out); err != nil {
-				return err
-			}
-		}
-	case KindMap:
-		_, _, err := encodeMap(val.Map, out, false, "", 0)
-		return err
-	default:
-		return ErrInvalidValue
-	}
-	return nil
-}
-
-func encodeMap(entries []MapEntry, out *[]byte, hasStream bool, streamField string, streamLen uint64) (int, bool, error) {
-	*out = append(*out, 'M')
-	*out = appendUint64(*out, uint64(len(entries)))
-
-	sorted := make([]MapEntry, len(entries))
-	copy(sorted, entries)
-	slices.SortFunc(sorted, func(a, b MapEntry) int {
-		return strings.Compare(a.Key, b.Key)
-	})
-	for i := 1; i < len(sorted); i++ {
-		if sorted[i-1].Key == sorted[i].Key {
-			return 0, false, ErrDuplicateMapKey
-		}
-	}
-
-	split := 0
-	foundStream := false
-	for _, entry := range sorted {
-		*out = appendUint64(*out, uint64(len(entry.Key)))
-		*out = append(*out, entry.Key...)
-		if hasStream && entry.Key == streamField {
-			if entry.Value.Kind != KindBytes || len(entry.Value.Bytes) != 0 {
-				return 0, false, ErrInvalidByteStream
-			}
-			*out = append(*out, 'Y')
-			*out = appendUint64(*out, streamLen)
-			split = len(*out)
-			foundStream = true
-		} else {
-			if err := encodeValue(entry.Value, out); err != nil {
-				return 0, false, err
-			}
-		}
-	}
-	return split, foundStream, nil
-}
-
-func appendUint64(dst []byte, v uint64) []byte {
-	return binary.BigEndian.AppendUint64(dst, v)
 }

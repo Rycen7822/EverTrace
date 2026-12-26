@@ -266,13 +266,9 @@ func TestSourceLineageAndAutomaticAcceptanceAccessFiltering(t *testing.T) {
 			if sp.tag == "active" {
 				want = 1
 			}
-			cnt, err := rx.CountReadableRevisions("atom", sp.atomID)
-			if err != nil || cnt != want {
-				t.Fatalf("CountReadableRevisions(%s)=%d err=%v want %d", sp.tag, cnt, err, want)
-			}
-			revs, _, err := rx.ListRevisions("atom", sp.atomID, nil, 10)
-			if err != nil || int64(len(revs)) != want {
-				t.Fatalf("ListRevisions(%s)=%d err=%v want %d", sp.tag, len(revs), err, want)
+			revs, cnt, _, err := rx.ListRevisionsWithTotal(ctx, "atom", sp.atomID, nil, 10)
+			if err != nil || cnt != want || int64(len(revs)) != want {
+				t.Fatalf("ListRevisionsWithTotal(%s)=%d (len %d) err=%v want %d", sp.tag, cnt, len(revs), err, want)
 			}
 		}
 

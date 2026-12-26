@@ -1,7 +1,6 @@
 package model
 
 import (
-	"evertrace/core/canonical"
 	"evertrace/core/codec"
 )
 
@@ -240,18 +239,29 @@ func JobFingerprint(
 	algorithmRevision string,
 	effectiveConfigHash [32]byte,
 ) ([32]byte, error) {
-	return canonical.SHA256("evertrace.semantic_derivation.job", 1, canonical.Seq(
-		canonical.String(episodeID.String()),
-		canonical.String(episodeRevisionID.String()),
-		canonical.Uint64(fromWatermark),
-		canonical.Uint64(toWatermark),
-		canonicalStringSeq(selectedDirectRefs),
-		canonical.String(modelID),
-		canonical.Bytes(promptHash[:]),
-		canonical.Uint64(uint64(schemaVersion)),
-		canonical.String(algorithmRevision),
-		canonical.Bytes(effectiveConfigHash[:]),
-	))
+	return codec.SHA256Canonical("evertrace.semantic_derivation.job", 1, struct {
+		EpisodeID           WorkEpisodeID `json:"episode_id"`
+		EpisodeRevisionID   RevisionID    `json:"episode_revision_id"`
+		FromWatermark       uint64        `json:"from_watermark"`
+		ToWatermark         uint64        `json:"to_watermark"`
+		SelectedDirectRefs  []string      `json:"selected_direct_refs"`
+		ModelID             string        `json:"model_id"`
+		PromptHash          [32]byte      `json:"prompt_hash"`
+		SchemaVersion       uint32        `json:"schema_version"`
+		AlgorithmRevision   string        `json:"algorithm_revision"`
+		EffectiveConfigHash [32]byte      `json:"effective_config_hash"`
+	}{
+		EpisodeID:           episodeID,
+		EpisodeRevisionID:   episodeRevisionID,
+		FromWatermark:       fromWatermark,
+		ToWatermark:         toWatermark,
+		SelectedDirectRefs:  selectedDirectRefs,
+		ModelID:             modelID,
+		PromptHash:          promptHash,
+		SchemaVersion:       schemaVersion,
+		AlgorithmRevision:   algorithmRevision,
+		EffectiveConfigHash: effectiveConfigHash,
+	})
 }
 
 type DerivationRunStatus string

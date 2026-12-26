@@ -1013,7 +1013,7 @@ func TestSemanticDigestSearchDocLifecycleAndDefaultSearchHit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	key, err := security.LoadOrCreateDeviceKey(filepath.Join(t.TempDir(), "keys"))
+	key, err := security.NewDeviceKeyStore(filepath.Join(t.TempDir(), "keys")).LoadOrCreate()
 	if err != nil {
 		t.Fatalf("load device key: %v", err)
 	}

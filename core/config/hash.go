@@ -163,7 +163,6 @@ func canonicalValue(cfg *ConfigFile) (canonical.Value, error) {
 			canonical.Entry("forgetting_proposal_max_defers", canonical.Uint64(uint64(cfg.Dreaming.ForgettingProposalMaxDefers))),
 			canonical.Entry("forgetting_ephemeral_dormant_after", canonical.String(cfg.Dreaming.ForgettingEphemeralDormantAfter.CanonicalLiteral())),
 			canonical.Entry("forgetting_probationary_dormant_after", canonical.String(cfg.Dreaming.ForgettingProbationaryDormantAfter.CanonicalLiteral())),
-			canonical.Entry("forgetting_probationary_min_usages_no_positive", canonical.Uint64(uint64(cfg.Dreaming.ForgettingProbationaryMinUsagesNoPos))),
 			canonical.Entry("forgetting_atom_fade_after", canonical.String(cfg.Dreaming.ForgettingAtomFadeAfter.CanonicalLiteral())),
 			canonical.Entry("forgetting_fade_max_penalty_pct", canonical.Uint64(uint64(cfg.Dreaming.ForgettingFadeMaxPenaltyPct))),
 			canonical.Entry("forgetting_atom_dormant_after", canonical.String(cfg.Dreaming.ForgettingAtomDormantAfter.CanonicalLiteral())),
@@ -176,8 +175,6 @@ func canonicalValue(cfg *ConfigFile) (canonical.Value, error) {
 			canonical.Entry("include_probationary", canonical.Bool(cfg.Procedure.IncludeProbationary)),
 		)),
 		canonical.Entry("global_promotion", canonical.Map(
-			canonical.Entry("atom", canonical.String(string(cfg.GlobalPromotion.Atom))),
-			canonical.Entry("procedure", canonical.String(string(cfg.GlobalPromotion.Procedure))),
 			canonical.Entry("core_membership", canonical.String(string(cfg.GlobalPromotion.CoreMembership))),
 		)),
 		canonical.Entry("search", canonical.Map(

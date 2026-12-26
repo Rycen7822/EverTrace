@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 
-	"evertrace/core/canonical"
 	"evertrace/core/codec"
 )
 
@@ -217,48 +216,6 @@ func (d ProcedureDraft) Validate() error {
 		return err
 	}
 	return nil
-}
-
-func (d ProcedureDraft) CanonicalValue() canonical.Value {
-	branches := make([]canonical.Value, len(d.Actions.Branches))
-	for i, b := range d.Actions.Branches {
-		branches[i] = canonical.Map(
-			canonical.Entry("label", canonical.String(b.Label)),
-			canonical.Entry("condition", b.Condition.CanonicalValue()),
-			canonical.Entry("stages", canonicalStringSeq(b.Stages)),
-		)
-	}
-	return canonical.Map(
-		canonical.Entry("scope", d.Scope.CanonicalValue()),
-		canonical.Entry("title", canonical.String(d.Title)),
-		canonical.Entry("summary", canonical.String(d.Summary)),
-		canonical.Entry("kind", canonical.String(string(d.Kind))),
-		canonical.Entry("when", canonical.Map(
-			canonical.Entry("goals", canonicalStringSeq(d.When.Goals)),
-			canonical.Entry("targets", canonicalStringSeq(d.When.Targets)),
-			canonical.Entry("signals", canonicalStringSeq(d.When.Signals)),
-			canonical.Entry("stage", canonical.String(d.When.Stage)),
-			canonical.Entry("requires", canonicalStringSeq(d.When.Requires)),
-			canonical.Entry("excludes", canonicalStringSeq(d.When.Excludes)),
-		)),
-		canonical.Entry("condition_ir_version", canonical.Uint64(uint64(d.ConditionIRVersion))),
-		canonical.Entry("applicability_expr", d.ApplicabilityExpr.CanonicalValue()),
-		canonical.Entry("avoid_expr", d.AvoidExpr.CanonicalValue()),
-		canonical.Entry("completion_expr", d.CompletionExpr.CanonicalValue()),
-		canonical.Entry("actions", canonical.Map(
-			canonical.Entry("stages", canonicalStringSeq(d.Actions.Stages)),
-			canonical.Entry("branches", canonical.Seq(branches...)),
-			canonical.Entry("avoid", canonicalStringSeq(d.Actions.Avoid)),
-		)),
-		canonical.Entry("done", canonical.Map(
-			canonical.Entry("success", canonicalStringSeq(d.Done.Success)),
-			canonical.Entry("abort", canonicalStringSeq(d.Done.Abort)),
-			canonical.Entry("verify", canonicalStringSeq(d.Done.Verify)),
-		)),
-		canonical.Entry("pitfalls", canonicalStringSeq(d.Pitfalls)),
-		canonical.Entry("evidence_refs", canonicalStringSeq(d.EvidenceRefs)),
-		canonical.Entry("support_revision_refs", canonicalStringSeq(d.SupportRevisionRefs)),
-	)
 }
 
 type ProcedureRevision struct {

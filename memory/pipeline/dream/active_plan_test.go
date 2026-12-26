@@ -786,7 +786,7 @@ func TestStage2_AcceptedAndDeferredFingerprint_Suppressed(t *testing.T) {
 			Kind: model.AcceptedTargetAtom, AtomID: atomAcc.AtomID, AtomRevisionID: model.NewRevisionID(), StructureHash: structHash,
 		},
 		AuthorityBasis: model.ProposalAcceptanceAuthority{
-			Kind: model.AcceptanceAuthorityCurrentTaskExactMessage, UserSourceObservationRef: obsNew.ObsID,
+			Kind: model.AcceptanceAuthorityObjectiveEvidence, UserSourceObservationRef: obsNew.ObsID,
 		},
 		AcceptedAtUS: accAt,
 	}

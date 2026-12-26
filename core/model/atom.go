@@ -4,7 +4,6 @@ import (
 	"slices"
 	"strings"
 
-	"evertrace/core/canonical"
 	"evertrace/core/codec"
 )
 
@@ -22,12 +21,7 @@ const (
 	AtomKindConstraint AtomKind = "constraint"
 	AtomKindDecision   AtomKind = "decision"
 	AtomKindFailure    AtomKind = "failure"
-	AtomKindOutcome    AtomKind = "outcome"
-	AtomKindHypothesis AtomKind = "hypothesis"
-	AtomKindResult     AtomKind = "result"
 	AtomKindClaim      AtomKind = "claim"
-	AtomKindCitation   AtomKind = "citation"
-	AtomKindRationale  AtomKind = "rationale"
 	AtomKindAnnotation AtomKind = "annotation"
 )
 
@@ -41,8 +35,7 @@ func (k AtomKind) IsNormative() bool {
 
 func (k AtomKind) IsDescriptive() bool {
 	switch k {
-	case AtomKindFact, AtomKindFailure, AtomKindOutcome, AtomKindHypothesis,
-		AtomKindResult, AtomKindClaim, AtomKindCitation, AtomKindRationale, AtomKindAnnotation:
+	case AtomKindFact, AtomKindFailure, AtomKindClaim, AtomKindAnnotation:
 		return true
 	default:
 		return false
@@ -59,17 +52,10 @@ const (
 	EpistemicNotApplicable EpistemicStatus = "not_applicable"
 	EpistemicUnverified    EpistemicStatus = "unverified"
 	EpistemicSupported     EpistemicStatus = "supported"
-	EpistemicDisputed      EpistemicStatus = "disputed"
-	EpistemicRefuted       EpistemicStatus = "refuted"
 )
 
 func (e EpistemicStatus) Valid() bool {
-	switch e {
-	case EpistemicNotApplicable, EpistemicUnverified, EpistemicSupported, EpistemicDisputed, EpistemicRefuted:
-		return true
-	default:
-		return false
-	}
+	return e == EpistemicNotApplicable || e == EpistemicUnverified || e == EpistemicSupported
 }
 
 type AtomLifecycleStatus string
@@ -210,37 +196,11 @@ func (v AtomValue) Validate() error {
 	return nil
 }
 
-func (v AtomValue) CanonicalValue() canonical.Value {
-	objVal := canonical.Null()
-	if v.Object != nil {
-		objVal = canonical.String(*v.Object)
-	}
-	quals := make([]canonical.Value, len(v.Qualifiers))
-	for i, q := range v.Qualifiers {
-		quals[i] = canonical.Map(
-			canonical.Entry("name", canonical.String(q.Name)),
-			canonical.Entry("value", canonical.String(q.Value)),
-		)
-	}
-	refs := make([]canonical.Value, len(v.CriticalRevisionRefs))
-	for i, r := range v.CriticalRevisionRefs {
-		refs[i] = canonical.String(r.String())
-	}
-	return canonical.Map(
-		canonical.Entry("text", canonical.String(v.Text)),
-		canonical.Entry("subject", canonical.String(v.Subject)),
-		canonical.Entry("predicate", canonical.String(v.Predicate)),
-		canonical.Entry("object", objVal),
-		canonical.Entry("qualifiers", canonical.Seq(quals...)),
-		canonical.Entry("critical_revision_refs", canonical.Seq(refs...)),
-	)
-}
-
 func (v AtomValue) ExactHash() ([32]byte, error) {
 	if err := v.Validate(); err != nil {
 		return [32]byte{}, err
 	}
-	return canonical.SHA256("atom_value_v1", 1, v.CanonicalValue())
+	return codec.SHA256Canonical("atom_value_v1", 1, v)
 }
 
 type ValidityInterval struct {
@@ -277,17 +237,6 @@ func (vi ValidityInterval) IsWithin(ceiling ValidityInterval) bool {
 		return true
 	}
 	return vi.ValidUntilUS != nil && *vi.ValidUntilUS <= *ceiling.ValidUntilUS
-}
-
-func (vi ValidityInterval) CanonicalValue() canonical.Value {
-	until := canonical.Null()
-	if vi.ValidUntilUS != nil {
-		until = canonical.Int64(*vi.ValidUntilUS)
-	}
-	return canonical.Map(
-		canonical.Entry("valid_from_us", canonical.Int64(vi.ValidFromUS)),
-		canonical.Entry("valid_until_us", until),
-	)
 }
 
 type UserAuthorizationProvenance struct {
@@ -383,28 +332,11 @@ func (d AtomDraft) ValidateUnprivileged() error {
 	)
 }
 
-func (d AtomDraft) CanonicalValue() canonical.Value {
-	return canonical.Map(
-		canonical.Entry("kind", canonical.String(string(d.Kind))),
-		canonical.Entry("epistemic_status", canonical.String(string(d.EpistemicStatus))),
-		canonical.Entry("value", d.Value.CanonicalValue()),
-		canonical.Entry("scope", d.Scope.CanonicalValue()),
-		canonical.Entry("applicability_expr", d.ApplicabilityExpr.CanonicalValue()),
-		canonical.Entry("validity_interval", d.ValidityInterval.CanonicalValue()),
-		canonical.Entry("provenance", canonicalStringSeq(d.Provenance)),
-		canonical.Entry("source_observation_refs", canonicalStringSeq(d.SourceObservationRefs)),
-		canonical.Entry("evidence_refs", canonicalStringSeq(d.EvidenceRefs)),
-		canonical.Entry("supersedes_revision_refs", canonicalStringSeq(d.SupersedesRevisionRefs)),
-		canonical.Entry("supports_revision_refs", canonicalStringSeq(d.SupportsRevisionRefs)),
-		canonical.Entry("contradicts_revision_refs", canonicalStringSeq(d.ContradictsRevisionRefs)),
-	)
-}
-
 func (d AtomDraft) SemanticDigest() ([32]byte, error) {
 	if err := d.ValidateUnprivileged(); err != nil {
 		return [32]byte{}, err
 	}
-	return canonical.SHA256("atom_draft_v1", 1, d.CanonicalValue())
+	return codec.SHA256Canonical("atom_draft_v1", 1, d)
 }
 
 type Atom struct {
@@ -728,12 +660,4 @@ func validateAtomReferences(
 		}
 	}
 	return nil
-}
-
-func canonicalStringSeq[T ~string](vals []T) canonical.Value {
-	items := make([]canonical.Value, len(vals))
-	for i, v := range vals {
-		items[i] = canonical.String(string(v))
-	}
-	return canonical.Seq(items...)
 }

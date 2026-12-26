@@ -37,22 +37,22 @@ func (e *revTestEnv) dbSnap() govDBSnap {
 			return err
 		}
 		tables := []struct {
-			name string
-			dst  *int64
+			query string
+			dst   *int64
 		}{
-			{"atoms", &s.atoms},
-			{"procedures", &s.procs},
-			{"procedure_state_events", &s.procEvs},
-			{"proposals", &s.proposals},
-			{"jobs", &s.jobs},
-			{"tasks", &s.tasks},
-			{"workstreams", &s.workstreams},
-			{"source_records", &s.sources},
-			{"search_docs", &s.searchDocs},
-			{"governance_audit_events", &s.audits},
+			{`SELECT COUNT(*) FROM atoms`, &s.atoms},
+			{`SELECT COUNT(*) FROM procedures`, &s.procs},
+			{`SELECT COUNT(*) FROM procedures WHERE state_events_json <> '[]'`, &s.procEvs},
+			{`SELECT COUNT(*) FROM proposals`, &s.proposals},
+			{`SELECT COUNT(*) FROM jobs`, &s.jobs},
+			{`SELECT COUNT(*) FROM tasks`, &s.tasks},
+			{`SELECT COUNT(*) FROM work_episodes WHERE boundary_status = 'workstream'`, &s.workstreams},
+			{`SELECT COUNT(*) FROM source_records`, &s.sources},
+			{`SELECT COUNT(*) FROM search_docs`, &s.searchDocs},
+			{`SELECT COUNT(*) FROM governance_audit_events`, &s.audits},
 		}
 		for _, tb := range tables {
-			if *tb.dst, err = opsQuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM `+tb.name); err != nil {
+			if *tb.dst, err = opsQuerySingleInt64(rx.Conn(), tb.query); err != nil {
 				return err
 			}
 		}

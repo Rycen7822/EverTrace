@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"unicode"
+
+	"evertrace/core/codec"
 )
 
 // SanitizePiSurface strips Pi thinking/signature/image.data fields regardless of key order;
@@ -39,7 +41,7 @@ func SanitizePiSurface(protected []byte, maxBytes int) ([]byte, bool) {
 		return protected, false
 	}
 
-	encoded, err := marshalJSONNoEscape(root)
+	encoded, err := codec.MarshalCanonical(root)
 	if err != nil {
 		return nil, true
 	}
@@ -74,7 +76,7 @@ func sanitizePiMessage(raw json.RawMessage) (json.RawMessage, bool) {
 	if !changed {
 		return raw, false
 	}
-	encoded, err := marshalJSONNoEscape(msg)
+	encoded, err := codec.MarshalCanonical(msg)
 	if err != nil {
 		return raw, false
 	}
@@ -126,7 +128,7 @@ func sanitizePiContentArray(raw json.RawMessage) (json.RawMessage, bool) {
 		}
 		if blkChanged {
 			changed = true
-			encoded, err := marshalJSONNoEscape(blk)
+			encoded, err := codec.MarshalCanonical(blk)
 			if err != nil {
 				out = append(out, elem)
 			} else {
@@ -139,7 +141,7 @@ func sanitizePiContentArray(raw json.RawMessage) (json.RawMessage, bool) {
 	if !changed {
 		return raw, false
 	}
-	encoded, err := marshalJSONNoEscape(out)
+	encoded, err := codec.MarshalCanonical(out)
 	if err != nil {
 		return raw, false
 	}
@@ -242,18 +244,4 @@ func unwrapTagPair(input, openTag, closeTag string) string {
 	}
 	s := strings.ReplaceAll(input, openTag, "")
 	return strings.ReplaceAll(s, closeTag, "")
-}
-
-func marshalJSONNoEscape(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	b := buf.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
-	}
-	return b, nil
 }

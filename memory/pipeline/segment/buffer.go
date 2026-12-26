@@ -727,8 +727,8 @@ func queryCurrentTask(conn *sqlite3.Conn, taskID string) (*store.Task, error) {
 func queryCurrentWorkstream(conn *sqlite3.Conn, wsID string) (*store.Workstream, error) {
 	ws, err := sqlite.QueryOne(conn, `
 		SELECT revision_id, workstream_id, is_current, task_id, repository_id, worktree_id,
-		       status, updated_seq, payload_json
-		FROM workstreams WHERE workstream_id = ? AND is_current = 1
+		       lifecycle_status, updated_seq, payload_json
+		FROM work_episodes WHERE episode_id = ? AND is_current = 1 AND boundary_status = 'workstream'
 	`, func(stmt *sqlite3.Stmt) (store.Workstream, error) {
 		return store.Workstream{
 			RevisionID:   stmt.ColumnText(0),

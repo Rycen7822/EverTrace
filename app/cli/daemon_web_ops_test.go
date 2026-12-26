@@ -636,10 +636,7 @@ func TestOfflineCompactAndRestore(t *testing.T) {
 		_ = st.Close()
 		t.Fatal(err)
 	}
-	bRes, err := st.CreateBackup(context.Background(), store.BackupOptions{
-		SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
-		ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
-	})
+	bRes, err := st.CreateBackup(context.Background(), store.BackupOptions{})
 	if err != nil {
 		_ = st.Close()
 		t.Fatal(err)

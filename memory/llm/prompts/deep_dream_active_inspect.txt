@@ -15,4 +15,4 @@ procedure_content={"title":string,"summary":string,"procedure_kind":"workflow|di
 applicability_expr={"kind":"always"}|{"kind":"constraint","expr":constraint_expr}
 constraint_expr={"op":"all|any","terms":[constraint_expr]}|{"op":"not","term":constraint_expr}|{"op":"eq","field":constraint_field,"value":constraint_value}|{"op":"in","field":constraint_field,"values":[constraint_value]}|{"op":"exists|changed","field":constraint_field}|{"op":"transitioned","field":constraint_field,"from":constraint_value,"to":constraint_value}
 constraint_field="phase_kind|revision_active|verifier_state|phase"
-constraint_value={"kind":"text","value":string}|{"kind":"boolean","value":boolean}
+constraint_value={"kind":"text","text":string}|{"kind":"boolean","boolean":boolean}

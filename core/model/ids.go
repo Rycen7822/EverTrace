@@ -164,37 +164,25 @@ func unmarshalBare[T ~string](dst *T, b []byte) error {
 }
 
 type (
-	CaptureReceiptID            string
-	CaptureOutageIntervalID     string
-	OperationID                 string
-	WorkBindingRevisionID    string
-	SemanticDigestID         string
-	SemanticDerivationRunID     string
-	RepositoryID                string
-	WorktreeID                  string
-	WorktreeSnapshotID          string
-	WorktreeTransitionID        string
-	RecoveryCaptureRequestID    string
-	RecoveryBundleID            string
-	TaskID                      string
-	WorkstreamID                string
-	ExecutionLaneID             string
-	WorkEpisodeID               string
-	OperationBurstID            string
-	AttemptID                   string
-	CompetingAttemptGroupID     string
-	AtomID                      string
-	ProcedureID                 string
-	RevisionProposalID          string
-	CoreMembershipID            string
-	WorkArtifactID              string
-	PresentationAttemptID       string
+	OperationID             string
+	SemanticDigestID        string
+	SemanticDerivationRunID string
+	RepositoryID            string
+	WorktreeID              string
+	WorktreeSnapshotID      string
+	TaskID                  string
+	WorkstreamID            string
+	ExecutionLaneID         string
+	WorkEpisodeID           string
+	AtomID                  string
+	ProcedureID             string
+	RevisionProposalID      string
+	CoreMembershipID        string
 )
 
 type (
 	SourceObservationID string
 	SourceReceiptID     string
-	CasID               string
 )
 
 type (
@@ -203,41 +191,11 @@ type (
 	RevisionID string
 )
 
-func NewCaptureReceiptID() CaptureReceiptID { return newID[CaptureReceiptID]("cap") }
-func ParseCaptureReceiptID(s string) (CaptureReceiptID, error) {
-	return parseID[CaptureReceiptID](s, "cap")
-}
-func (id CaptureReceiptID) Validate() error               { return validID(id, "cap") }
-func (id CaptureReceiptID) String() string                { return string(id) }
-func (id CaptureReceiptID) MarshalText() ([]byte, error)  { return marshalID(id, "cap") }
-func (id *CaptureReceiptID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "cap") }
-
-func NewCaptureOutageIntervalID() CaptureOutageIntervalID {
-	return newID[CaptureOutageIntervalID]("outage")
-}
-func ParseCaptureOutageIntervalID(s string) (CaptureOutageIntervalID, error) {
-	return parseID[CaptureOutageIntervalID](s, "outage")
-}
-func (id CaptureOutageIntervalID) Validate() error               { return validID(id, "outage") }
-func (id CaptureOutageIntervalID) String() string                { return string(id) }
-func (id CaptureOutageIntervalID) MarshalText() ([]byte, error)  { return marshalID(id, "outage") }
-func (id *CaptureOutageIntervalID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "outage") }
-
 func NewOperationID() OperationID                    { return newID[OperationID]("op") }
-func ParseOperationID(s string) (OperationID, error) { return parseID[OperationID](s, "op") }
 func (id OperationID) Validate() error               { return validID(id, "op") }
 func (id OperationID) String() string                { return string(id) }
 func (id OperationID) MarshalText() ([]byte, error)  { return marshalID(id, "op") }
 func (id *OperationID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "op") }
-
-func NewWorkBindingRevisionID() WorkBindingRevisionID { return newID[WorkBindingRevisionID]("wb") }
-func ParseWorkBindingRevisionID(s string) (WorkBindingRevisionID, error) {
-	return parseID[WorkBindingRevisionID](s, "wb")
-}
-func (id WorkBindingRevisionID) Validate() error               { return validID(id, "wb") }
-func (id WorkBindingRevisionID) String() string                { return string(id) }
-func (id WorkBindingRevisionID) MarshalText() ([]byte, error)  { return marshalID(id, "wb") }
-func (id *WorkBindingRevisionID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "wb") }
 
 func NewSemanticDigestID() SemanticDigestID { return newID[SemanticDigestID]("sdig") }
 func ParseSemanticDigestID(s string) (SemanticDigestID, error) {
@@ -250,9 +208,6 @@ func (id *SemanticDigestID) UnmarshalText(b []byte) error { return unmarshalID(i
 
 func NewSemanticDerivationRunID() SemanticDerivationRunID {
 	return newID[SemanticDerivationRunID]("srun")
-}
-func ParseSemanticDerivationRunID(s string) (SemanticDerivationRunID, error) {
-	return parseID[SemanticDerivationRunID](s, "srun")
 }
 func (id SemanticDerivationRunID) Validate() error               { return validID(id, "srun") }
 func (id SemanticDerivationRunID) String() string                { return string(id) }
@@ -275,45 +230,11 @@ func (id *WorktreeID) UnmarshalText(b []byte) error {
 	return unmarshalID(id, b, "wt")
 }
 
-func NewWorktreeSnapshotID() WorktreeSnapshotID { return newID[WorktreeSnapshotID]("wts") }
-func ParseWorktreeSnapshotID(s string) (WorktreeSnapshotID, error) {
-	return parseID[WorktreeSnapshotID](s, "wts")
-}
+func NewWorktreeSnapshotID() WorktreeSnapshotID             { return newID[WorktreeSnapshotID]("wts") }
 func (id WorktreeSnapshotID) Validate() error               { return validID(id, "wts") }
 func (id WorktreeSnapshotID) String() string                { return string(id) }
 func (id WorktreeSnapshotID) MarshalText() ([]byte, error)  { return marshalID(id, "wts") }
 func (id *WorktreeSnapshotID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "wts") }
-
-func NewWorktreeTransitionID() WorktreeTransitionID { return newID[WorktreeTransitionID]("wtt") }
-func ParseWorktreeTransitionID(s string) (WorktreeTransitionID, error) {
-	return parseID[WorktreeTransitionID](s, "wtt")
-}
-func (id WorktreeTransitionID) Validate() error               { return validID(id, "wtt") }
-func (id WorktreeTransitionID) String() string                { return string(id) }
-func (id WorktreeTransitionID) MarshalText() ([]byte, error)  { return marshalID(id, "wtt") }
-func (id *WorktreeTransitionID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "wtt") }
-
-func NewRecoveryCaptureRequestID() RecoveryCaptureRequestID {
-	return newID[RecoveryCaptureRequestID]("recreq")
-}
-func ParseRecoveryCaptureRequestID(s string) (RecoveryCaptureRequestID, error) {
-	return parseID[RecoveryCaptureRequestID](s, "recreq")
-}
-func (id RecoveryCaptureRequestID) Validate() error              { return validID(id, "recreq") }
-func (id RecoveryCaptureRequestID) String() string               { return string(id) }
-func (id RecoveryCaptureRequestID) MarshalText() ([]byte, error) { return marshalID(id, "recreq") }
-func (id *RecoveryCaptureRequestID) UnmarshalText(b []byte) error {
-	return unmarshalID(id, b, "recreq")
-}
-
-func NewRecoveryBundleID() RecoveryBundleID { return newID[RecoveryBundleID]("rec") }
-func ParseRecoveryBundleID(s string) (RecoveryBundleID, error) {
-	return parseID[RecoveryBundleID](s, "rec")
-}
-func (id RecoveryBundleID) Validate() error               { return validID(id, "rec") }
-func (id RecoveryBundleID) String() string                { return string(id) }
-func (id RecoveryBundleID) MarshalText() ([]byte, error)  { return marshalID(id, "rec") }
-func (id *RecoveryBundleID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "rec") }
 
 func NewTaskID() TaskID                          { return newID[TaskID]("task") }
 func ParseTaskID(s string) (TaskID, error)       { return parseID[TaskID](s, "task") }
@@ -331,17 +252,13 @@ func (id WorkstreamID) String() string                       { return string(id)
 func (id WorkstreamID) MarshalText() ([]byte, error)         { return marshalID(id, "ws") }
 func (id *WorkstreamID) UnmarshalText(b []byte) error        { return unmarshalID(id, b, "ws") }
 
-func NewExecutionLaneID() ExecutionLaneID { return newID[ExecutionLaneID]("lane") }
-func ParseExecutionLaneID(s string) (ExecutionLaneID, error) {
-	return parseID[ExecutionLaneID](s, "lane")
-}
+func NewExecutionLaneID() ExecutionLaneID                { return newID[ExecutionLaneID]("lane") }
 func (id ExecutionLaneID) Validate() error               { return validID(id, "lane") }
 func (id ExecutionLaneID) String() string                { return string(id) }
 func (id ExecutionLaneID) MarshalText() ([]byte, error)  { return marshalID(id, "lane") }
 func (id *ExecutionLaneID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "lane") }
 
-func NewWorkEpisodeID() WorkEpisodeID                    { return newID[WorkEpisodeID]("ep") }
-func ParseWorkEpisodeID(s string) (WorkEpisodeID, error) { return parseID[WorkEpisodeID](s, "ep") }
+func NewWorkEpisodeID() WorkEpisodeID { return newID[WorkEpisodeID]("ep") }
 func WorkEpisodeIDFromUUID(u uuid.UUID) (WorkEpisodeID, error) {
 	return fromUUID[WorkEpisodeID]("ep", u)
 }
@@ -350,42 +267,11 @@ func (id WorkEpisodeID) String() string                { return string(id) }
 func (id WorkEpisodeID) MarshalText() ([]byte, error)  { return marshalID(id, "ep") }
 func (id *WorkEpisodeID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "ep") }
 
-func NewOperationBurstID() OperationBurstID { return newID[OperationBurstID]("burst") }
-func ParseOperationBurstID(s string) (OperationBurstID, error) {
-	return parseID[OperationBurstID](s, "burst")
-}
-func (id OperationBurstID) Validate() error               { return validID(id, "burst") }
-func (id OperationBurstID) String() string                { return string(id) }
-func (id OperationBurstID) MarshalText() ([]byte, error)  { return marshalID(id, "burst") }
-func (id *OperationBurstID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "burst") }
-
-func NewAttemptID() AttemptID                    { return newID[AttemptID]("att") }
-func ParseAttemptID(s string) (AttemptID, error) { return parseID[AttemptID](s, "att") }
-func (id AttemptID) Validate() error             { return validID(id, "att") }
-func (id AttemptID) String() string              { return string(id) }
-func (id AttemptID) MarshalText() ([]byte, error) {
-	return marshalID(id, "att")
-}
-func (id *AttemptID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "att") }
-
-func NewCompetingAttemptGroupID() CompetingAttemptGroupID {
-	return newID[CompetingAttemptGroupID]("cmp")
-}
-func ParseCompetingAttemptGroupID(s string) (CompetingAttemptGroupID, error) {
-	return parseID[CompetingAttemptGroupID](s, "cmp")
-}
-func (id CompetingAttemptGroupID) Validate() error               { return validID(id, "cmp") }
-func (id CompetingAttemptGroupID) String() string                { return string(id) }
-func (id CompetingAttemptGroupID) MarshalText() ([]byte, error)  { return marshalID(id, "cmp") }
-func (id *CompetingAttemptGroupID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "cmp") }
-
-func NewAtomID() AtomID                    { return newID[AtomID]("atom") }
-func ParseAtomID(s string) (AtomID, error) { return parseID[AtomID](s, "atom") }
-func (id AtomID) Validate() error          { return validID(id, "atom") }
-func (id AtomID) String() string           { return string(id) }
-func (id AtomID) MarshalText() ([]byte, error) {
-	return marshalID(id, "atom")
-}
+func NewAtomID() AtomID                         { return newID[AtomID]("atom") }
+func ParseAtomID(s string) (AtomID, error)      { return parseID[AtomID](s, "atom") }
+func (id AtomID) Validate() error               { return validID(id, "atom") }
+func (id AtomID) String() string                { return string(id) }
+func (id AtomID) MarshalText() ([]byte, error)  { return marshalID(id, "atom") }
 func (id *AtomID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "atom") }
 
 func NewProcedureID() ProcedureID                    { return newID[ProcedureID]("proc") }
@@ -416,22 +302,6 @@ func (id CoreMembershipID) String() string                { return string(id) }
 func (id CoreMembershipID) MarshalText() ([]byte, error)  { return marshalID(id, "coremem") }
 func (id *CoreMembershipID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "coremem") }
 
-func NewWorkArtifactID() WorkArtifactID                    { return newID[WorkArtifactID]("art") }
-func ParseWorkArtifactID(s string) (WorkArtifactID, error) { return parseID[WorkArtifactID](s, "art") }
-func (id WorkArtifactID) Validate() error                  { return validID(id, "art") }
-func (id WorkArtifactID) String() string                   { return string(id) }
-func (id WorkArtifactID) MarshalText() ([]byte, error)     { return marshalID(id, "art") }
-func (id *WorkArtifactID) UnmarshalText(b []byte) error    { return unmarshalID(id, b, "art") }
-
-func NewPresentationAttemptID() PresentationAttemptID { return newID[PresentationAttemptID]("present") }
-func ParsePresentationAttemptID(s string) (PresentationAttemptID, error) {
-	return parseID[PresentationAttemptID](s, "present")
-}
-func (id PresentationAttemptID) Validate() error               { return validID(id, "present") }
-func (id PresentationAttemptID) String() string                { return string(id) }
-func (id PresentationAttemptID) MarshalText() ([]byte, error)  { return marshalID(id, "present") }
-func (id *PresentationAttemptID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "present") }
-
 func SourceObservationIDFromDigest(d [32]byte) SourceObservationID {
 	return fromDig[SourceObservationID]("obs", d)
 }
@@ -452,13 +322,6 @@ func (id SourceReceiptID) String() string                { return string(id) }
 func (id SourceReceiptID) MarshalText() ([]byte, error)  { return marshalDig(id, "src") }
 func (id *SourceReceiptID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "src") }
 
-func CasIDFromDigest(d [32]byte) CasID         { return fromDig[CasID]("cas", d) }
-func ParseCasID(s string) (CasID, error)       { return parseDig[CasID](s, "cas") }
-func (id CasID) Validate() error               { return validDig(id, "cas") }
-func (id CasID) String() string                { return string(id) }
-func (id CasID) MarshalText() ([]byte, error)  { return marshalDig(id, "cas") }
-func (id *CasID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "cas") }
-
 func NewJobID() JobID                         { return newBare[JobID]() }
 func ParseJobID(s string) (JobID, error)      { return parseBare[JobID](s) }
 func (id JobID) Validate() error              { return validBare(id) }
@@ -468,14 +331,13 @@ func (id *JobID) UnmarshalText(b []byte) error {
 	return unmarshalBare(id, b)
 }
 
-func NewRequestID() RequestID                    { return newBare[RequestID]() }
-func ParseRequestID(s string) (RequestID, error) { return parseBare[RequestID](s) }
-func (id RequestID) Validate() error             { return validBare(id) }
-func (id RequestID) String() string              { return string(id) }
-func (id RequestID) MarshalText() ([]byte, error) {
-	return marshalBare(id)
+func NewRequestID() RequestID                     { return newBare[RequestID]() }
+func (id RequestID) Validate() error              { return validBare(id) }
+func (id RequestID) String() string               { return string(id) }
+func (id RequestID) MarshalText() ([]byte, error) { return marshalBare(id) }
+func (id *RequestID) UnmarshalText(b []byte) error {
+	return unmarshalBare(id, b)
 }
-func (id *RequestID) UnmarshalText(b []byte) error { return unmarshalBare(id, b) }
 
 func NewRevisionID() RevisionID                    { return newBare[RevisionID]() }
 func ParseRevisionID(s string) (RevisionID, error) { return parseBare[RevisionID](s) }

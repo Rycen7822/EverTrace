@@ -338,12 +338,12 @@ func TestListSessionEpisodesSuppressesForgottenObservationsAndPagination(t *test
 		if err != nil {
 			return err
 		}
-		epDigs, err := rx.listEpisodeDigestsWithSuppression(epHideID, supp)
+		epDigsMap, err := rx.listEpisodeDigestsBatchWithSuppression([]string{epHideID}, supp)
 		if err != nil {
 			return err
 		}
-		if len(epDigs) != 0 {
-			return fmt.Errorf("listEpisodeDigestsWithSuppression(epHideID) leaked %d digests", len(epDigs))
+		if len(epDigsMap[epHideID]) != 0 {
+			return fmt.Errorf("listEpisodeDigestsBatchWithSuppression(epHideID) leaked %d digests", len(epDigsMap[epHideID]))
 		}
 		legDigs, err := rx.listLegacySourceDigestsWithSuppression(srcInstHide, true, supp)
 		if err != nil {

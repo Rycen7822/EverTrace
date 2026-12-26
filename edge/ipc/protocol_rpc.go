@@ -1,11 +1,5 @@
 package ipc
 
-import (
-	"fmt"
-
-	"evertrace/core/codec"
-)
-
 type CommandKind string
 
 const (
@@ -20,15 +14,27 @@ const (
 	CommandWebLease             CommandKind = "web_lease"
 )
 
+func (k CommandKind) Valid() bool {
+	switch k {
+	case CommandHealth, CommandConfigReload, CommandIssueMcpBinding, CommandObserveSessionSource,
+		CommandMcpCall, CommandSessionImportAdmin, CommandHumanGovernance, CommandTriggerDeepDream, CommandWebLease:
+		return true
+	default:
+		return false
+	}
+}
+
+func (k *CommandKind) UnmarshalText(b []byte) error { return unmarshalEnum(k, b, "command kind") }
+
 type Command struct {
-	Kind                 CommandKind
-	IssueMcpBinding      *McpBindingIssueCommand
-	ObserveSessionSource *ObserveSessionSourceCommand
-	McpCall              *McpCallCommand
-	SessionImportAdmin   *SessionImportAdminCommand
-	HumanGovernance      *HumanGovernanceRequest
-	TriggerDeepDream     *TriggerDeepDreamCommand
-	WebLease             *WebLeaseCommand
+	Kind                 CommandKind                  `json:"kind"`
+	IssueMcpBinding      *McpBindingIssueCommand      `json:"issue_mcp_binding,omitempty"`
+	ObserveSessionSource *ObserveSessionSourceCommand `json:"observe_session_source,omitempty"`
+	McpCall              *McpCallCommand              `json:"mcp_call,omitempty"`
+	SessionImportAdmin   *SessionImportAdminCommand   `json:"session_import_admin,omitempty"`
+	HumanGovernance      *HumanGovernanceRequest      `json:"human_governance,omitempty"`
+	TriggerDeepDream     *TriggerDeepDreamCommand     `json:"trigger_deep_dream,omitempty"`
+	WebLease             *WebLeaseCommand             `json:"web_lease,omitempty"`
 }
 
 func (c Command) IsDurable() bool {
@@ -96,21 +102,30 @@ func (c Command) AllowedFor(kind ClientKind, verifiedWeb bool) bool {
 }
 
 func (c Command) Validate() bool {
+	nonNil := 0
+	for _, set := range []bool{
+		c.IssueMcpBinding != nil, c.ObserveSessionSource != nil, c.McpCall != nil,
+		c.SessionImportAdmin != nil, c.HumanGovernance != nil, c.TriggerDeepDream != nil, c.WebLease != nil,
+	} {
+		if set {
+			nonNil++
+		}
+	}
 	switch c.Kind {
 	case CommandHealth, CommandConfigReload:
-		return true
+		return nonNil == 0
 	case CommandIssueMcpBinding:
-		return c.IssueMcpBinding != nil && c.IssueMcpBinding.OriginalInput.Validate() == nil
+		return nonNil == 1 && c.IssueMcpBinding != nil && c.IssueMcpBinding.OriginalInput.Validate() == nil
 	case CommandObserveSessionSource:
-		return c.ObserveSessionSource != nil && c.ObserveSessionSource.Validate()
+		return nonNil == 1 && c.ObserveSessionSource != nil && c.ObserveSessionSource.Validate()
 	case CommandMcpCall:
-		return c.McpCall != nil && c.McpCall.Input.Validate() == nil
+		return nonNil == 1 && c.McpCall != nil && c.McpCall.Input.Validate() == nil
 	case CommandSessionImportAdmin:
-		return c.SessionImportAdmin != nil && c.SessionImportAdmin.Action.Valid()
+		return nonNil == 1 && c.SessionImportAdmin != nil && c.SessionImportAdmin.Action.Valid()
 	case CommandHumanGovernance:
-		return c.HumanGovernance != nil && c.HumanGovernance.Validate()
+		return nonNil == 1 && c.HumanGovernance != nil && c.HumanGovernance.Validate()
 	case CommandTriggerDeepDream:
-		if c.TriggerDeepDream == nil {
+		if nonNil != 1 || c.TriggerDeepDream == nil {
 			return false
 		}
 		if c.TriggerDeepDream.RepositoryID != nil {
@@ -118,73 +133,10 @@ func (c Command) Validate() bool {
 		}
 		return true
 	case CommandWebLease:
-		return c.WebLease != nil && c.WebLease.Validate()
+		return nonNil == 1 && c.WebLease != nil && c.WebLease.Validate()
 	default:
 		return false
 	}
-}
-
-func (c Command) MarshalJSON() ([]byte, error) {
-	switch c.Kind {
-	case CommandHealth, CommandConfigReload:
-		return codec.MarshalCanonical(string(c.Kind))
-	case CommandIssueMcpBinding:
-		return marshalExternalPtr(string(c.Kind), c.IssueMcpBinding)
-	case CommandObserveSessionSource:
-		return marshalExternalPtr(string(c.Kind), c.ObserveSessionSource)
-	case CommandMcpCall:
-		return marshalExternalPtr(string(c.Kind), c.McpCall)
-	case CommandSessionImportAdmin:
-		return marshalExternalPtr(string(c.Kind), c.SessionImportAdmin)
-	case CommandHumanGovernance:
-		return marshalExternalPtr(string(c.Kind), c.HumanGovernance)
-	case CommandTriggerDeepDream:
-		return marshalExternalPtr(string(c.Kind), c.TriggerDeepDream)
-	case CommandWebLease:
-		return marshalExternalPtr(string(c.Kind), c.WebLease)
-	default:
-		return nil, ErrFrameSerialization
-	}
-}
-
-func (c *Command) UnmarshalJSON(data []byte) error {
-	variant, body, isUnit, err := codec.UnmarshalExternalEnum(data)
-	if err != nil {
-		return err
-	}
-	if isUnit {
-		switch CommandKind(variant) {
-		case CommandHealth, CommandConfigReload:
-			*c = Command{Kind: CommandKind(variant)}
-			return nil
-		default:
-			return fmt.Errorf("%w: unit command=%q", codec.ErrUnknownDiscriminator, variant)
-		}
-	}
-	out := Command{Kind: CommandKind(variant)}
-	switch out.Kind {
-	case CommandIssueMcpBinding:
-		out.IssueMcpBinding, err = unmarshalStrictPtr[McpBindingIssueCommand](body)
-	case CommandObserveSessionSource:
-		out.ObserveSessionSource, err = unmarshalStrictPtr[ObserveSessionSourceCommand](body)
-	case CommandMcpCall:
-		out.McpCall, err = unmarshalStrictPtr[McpCallCommand](body)
-	case CommandSessionImportAdmin:
-		out.SessionImportAdmin, err = unmarshalStrictPtr[SessionImportAdminCommand](body)
-	case CommandHumanGovernance:
-		out.HumanGovernance, err = unmarshalStrictPtr[HumanGovernanceRequest](body)
-	case CommandTriggerDeepDream:
-		out.TriggerDeepDream, err = unmarshalStrictPtr[TriggerDeepDreamCommand](body)
-	case CommandWebLease:
-		out.WebLease, err = unmarshalStrictPtr[WebLeaseCommand](body)
-	default:
-		return fmt.Errorf("%w: command=%q", codec.ErrUnknownDiscriminator, variant)
-	}
-	if err != nil {
-		return err
-	}
-	*c = out
-	return nil
 }
 
 type ResponseKind string
@@ -201,78 +153,65 @@ const (
 	ResponseWebLeaseReady         ResponseKind = "web_lease_ready"
 )
 
-type Response struct {
-	Kind                  ResponseKind
-	Health                *HealthResponse
-	ConfigReload          *ConfigReloadResponse
-	McpBindingIssued      *McpBindingIssuedResponse
-	SessionSourceObserved *SessionSourceObservedResponse
-	McpResult             *McpResultEnvelope
-	SessionImportAdmin    *SessionImportAdminResponse
-	HumanGovernance       *HumanGovernanceResponse
-	DeepDreamTriggered    *DeepDreamTriggerResponse
-	WebLeaseReady         *WebLeaseReadyResponse
+func (k ResponseKind) Valid() bool {
+	switch k {
+	case ResponseHealth, ResponseConfigReload, ResponseMcpBindingIssued, ResponseSessionSourceObserved,
+		ResponseMcpResult, ResponseSessionImportAdmin, ResponseHumanGovernance, ResponseDeepDreamTriggered, ResponseWebLeaseReady:
+		return true
+	default:
+		return false
+	}
 }
 
-func (r Response) MarshalJSON() ([]byte, error) {
+func (k *ResponseKind) UnmarshalText(b []byte) error { return unmarshalEnum(k, b, "response kind") }
+
+type Response struct {
+	Kind                  ResponseKind                   `json:"kind"`
+	Health                *HealthResponse                `json:"health,omitempty"`
+	ConfigReload          *ConfigReloadResponse          `json:"config_reload,omitempty"`
+	McpBindingIssued      *McpBindingIssuedResponse      `json:"mcp_binding_issued,omitempty"`
+	SessionSourceObserved *SessionSourceObservedResponse `json:"session_source_observed,omitempty"`
+	McpResult             *McpResultEnvelope             `json:"mcp_result,omitempty"`
+	SessionImportAdmin    *SessionImportAdminResponse    `json:"session_import_admin,omitempty"`
+	HumanGovernance       *HumanGovernanceResponse       `json:"human_governance,omitempty"`
+	DeepDreamTriggered    *DeepDreamTriggerResponse      `json:"deep_dream_triggered,omitempty"`
+	WebLeaseReady         *WebLeaseReadyResponse         `json:"web_lease_ready,omitempty"`
+}
+
+func (r Response) Validate() bool {
+	nonNil := 0
+	for _, set := range []bool{
+		r.Health != nil, r.ConfigReload != nil, r.McpBindingIssued != nil,
+		r.SessionSourceObserved != nil, r.McpResult != nil, r.SessionImportAdmin != nil,
+		r.HumanGovernance != nil, r.DeepDreamTriggered != nil, r.WebLeaseReady != nil,
+	} {
+		if set {
+			nonNil++
+		}
+	}
+	if nonNil != 1 {
+		return false
+	}
 	switch r.Kind {
 	case ResponseHealth:
-		return marshalExternalPtr(string(r.Kind), r.Health)
+		return r.Health != nil
 	case ResponseConfigReload:
-		return marshalExternalPtr(string(r.Kind), r.ConfigReload)
+		return r.ConfigReload != nil
 	case ResponseMcpBindingIssued:
-		return marshalExternalPtr(string(r.Kind), r.McpBindingIssued)
+		return r.McpBindingIssued != nil
 	case ResponseSessionSourceObserved:
-		return marshalExternalPtr(string(r.Kind), r.SessionSourceObserved)
+		return r.SessionSourceObserved != nil
 	case ResponseMcpResult:
-		return marshalExternalPtr(string(r.Kind), r.McpResult)
+		return r.McpResult != nil
 	case ResponseSessionImportAdmin:
-		return marshalExternalPtr(string(r.Kind), r.SessionImportAdmin)
+		return r.SessionImportAdmin != nil && r.SessionImportAdmin.Validate()
 	case ResponseHumanGovernance:
-		return marshalExternalPtr(string(r.Kind), r.HumanGovernance)
+		return r.HumanGovernance != nil && r.HumanGovernance.Validate()
 	case ResponseDeepDreamTriggered:
-		return marshalExternalPtr(string(r.Kind), r.DeepDreamTriggered)
+		return r.DeepDreamTriggered != nil
 	case ResponseWebLeaseReady:
-		return marshalExternalPtr(string(r.Kind), r.WebLeaseReady)
+		return r.WebLeaseReady != nil
 	default:
-		return nil, ErrFrameSerialization
+		return false
 	}
-}
-
-func (r *Response) UnmarshalJSON(data []byte) error {
-	variant, body, isUnit, err := codec.UnmarshalExternalEnum(data)
-	if err != nil {
-		return err
-	}
-	if isUnit {
-		return fmt.Errorf("%w: unit response=%q", codec.ErrUnknownDiscriminator, variant)
-	}
-	out := Response{Kind: ResponseKind(variant)}
-	switch out.Kind {
-	case ResponseHealth:
-		out.Health, err = unmarshalStrictPtr[HealthResponse](body)
-	case ResponseConfigReload:
-		out.ConfigReload, err = unmarshalStrictPtr[ConfigReloadResponse](body)
-	case ResponseMcpBindingIssued:
-		out.McpBindingIssued, err = unmarshalStrictPtr[McpBindingIssuedResponse](body)
-	case ResponseSessionSourceObserved:
-		out.SessionSourceObserved, err = unmarshalStrictPtr[SessionSourceObservedResponse](body)
-	case ResponseMcpResult:
-		out.McpResult, err = unmarshalStrictPtr[McpResultEnvelope](body)
-	case ResponseSessionImportAdmin:
-		out.SessionImportAdmin, err = unmarshalStrictPtr[SessionImportAdminResponse](body)
-	case ResponseHumanGovernance:
-		out.HumanGovernance, err = unmarshalStrictPtr[HumanGovernanceResponse](body)
-	case ResponseDeepDreamTriggered:
-		out.DeepDreamTriggered, err = unmarshalStrictPtr[DeepDreamTriggerResponse](body)
-	case ResponseWebLeaseReady:
-		out.WebLeaseReady, err = unmarshalStrictPtr[WebLeaseReadyResponse](body)
-	default:
-		return fmt.Errorf("%w: response=%q", codec.ErrUnknownDiscriminator, variant)
-	}
-	if err != nil {
-		return err
-	}
-	*r = out
-	return nil
 }

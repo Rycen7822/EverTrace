@@ -320,7 +320,6 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 		t.Fatalf("seed backup job: %v", err)
 	}
 
-	var availOverride uint64 = 1024 * 1024 * 1024
 	sched, err := New(Options{
 		Store:              st,
 		Config:             effCfg,
@@ -345,12 +344,7 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 			},
 		},
 		BackupOptions: func(job store.Job) store.BackupOptions {
-			return store.BackupOptions{
-				JobID:                  job.TargetRevision,
-				NowUS:                  clk.NowUS(),
-				SpaceReserveBytes:      1024,
-				AvailableSpaceOverride: &availOverride,
-			}
+			return store.BackupOptions{JobID: job.TargetRevision}
 		},
 	})
 	if err != nil {

@@ -3,7 +3,6 @@ package security
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -356,25 +355,6 @@ func TestPeerCredAndProcInspection(t *testing.T) {
 	}
 	if int(cred.PID) != os.Getpid() || cred.UID != euid {
 		t.Fatalf("unexpected peer cred: %+v", cred)
-	}
-
-	proc, err := InspectProcess(int32(os.Getpid()))
-	if err != nil {
-		t.Fatalf("InspectProcess(self): %v", err)
-	}
-	defer proc.Close()
-	if err := proc.Revalidate(); err != nil {
-		t.Fatalf("ProcessInfo.Revalidate: %v", err)
-	}
-	cwd, err := proc.ReadCwd()
-	if err != nil || cwd == "" {
-		t.Fatalf("ReadCwd: %q err=%v", cwd, err)
-	}
-
-	statLine := fmt.Sprintf("4242 (my (weird) proc) S 1001 4242 1001 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654321 0 0")
-	ppid, startTime, err := ParseProcStat([]byte(statLine))
-	if err != nil || ppid != 1001 || startTime != 987654321 {
-		t.Fatalf("ParseProcStat failed: ppid=%d start=%d err=%v", ppid, startTime, err)
 	}
 }
 

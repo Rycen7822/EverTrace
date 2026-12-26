@@ -33,35 +33,32 @@ func buildBenchArena(b *testing.B, numDocs, dim int, scopedFraction float64) (*a
 
 func BenchmarkVectorSQ8(b *testing.B) {
 	cases := []struct {
-		name       string
-		numDocs    int
-		dim        int
-		filter     ScopeFilter
-		maxWorkers int
+		name    string
+		numDocs int
+		dim     int
+		filter  ScopeFilter
 	}{
-		{"100k_1024d_unfiltered", 100_000, 1024, ScopeFilter{}, defaultMaxWorkers},
-		{"100k_1024d_scoped15pct", 100_000, 1024, ScopeFilter{RepoID: "repo:target"}, defaultMaxWorkers},
-		{"100k_1536d_unfiltered", 100_000, 1536, ScopeFilter{}, defaultMaxWorkers},
-		{"100k_1536d_scoped15pct", 100_000, 1536, ScopeFilter{RepoID: "repo:target"}, defaultMaxWorkers},
-		{"100k_1536d_unfiltered_1w", 100_000, 1536, ScopeFilter{}, 1},
+		{"100k_1024d_unfiltered", 100_000, 1024, ScopeFilter{}},
+		{"100k_1024d_scoped15pct", 100_000, 1024, ScopeFilter{RepoID: "repo:target"}},
+		{"100k_1536d_unfiltered", 100_000, 1536, ScopeFilter{}},
+		{"100k_1536d_scoped15pct", 100_000, 1536, ScopeFilter{RepoID: "repo:target"}},
 	}
 
 	ctx := context.Background()
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
 			a, q, qScale := buildBenchArena(b, tc.numDocs, tc.dim, 0.15)
-			arenaMiB := float64(a.arenaBytes()) / (1024 * 1024)
 			b.ResetTimer()
 			var sink []Hit
 			for range b.N {
-				hits, err := a.search(ctx, q, qScale, tc.filter, 10, tc.maxWorkers)
+				hits, err := a.search(ctx, q, qScale, tc.filter, 10)
 				if err != nil {
 					b.Fatal(err)
 				}
 				sink = hits
 			}
 			b.StopTimer()
-			b.ReportMetric(arenaMiB, "arena_MiB")
+			b.ReportMetric(float64(len(a.data))/(1024*1024), "data_MiB")
 			if len(sink) != 10 {
 				b.Fatalf("expected 10 hits, got %d", len(sink))
 			}

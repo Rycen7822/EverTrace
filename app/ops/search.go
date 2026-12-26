@@ -605,11 +605,11 @@ func (s *Service) sfFilterAuthorizedCandidates(
 			}
 		}
 
-		wtReposByID, err := rx.ResolveWorktreeReposBatch(ctx, allWts)
+		wtReposByID, err := store.ResolveWorktreeReposBatch(ctx, rx, allWts)
 		if err != nil {
 			return err
 		}
-		taskClosures, err := rx.ResolveTaskScopeClosures(ctx, allTasks)
+		taskClosures, err := store.ResolveTaskScopeClosures(ctx, rx, allTasks)
 		if err != nil {
 			return err
 		}

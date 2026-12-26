@@ -7,71 +7,71 @@ import (
 	"testing"
 )
 
-func TestEmbeddedPromptsMatchManifestSHA256AndETC1Hashes(t *testing.T) {
+func TestEmbeddedPromptsMatchManifestSHA256AndCanonicalHashes(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name        string
-		content     string
-		wantBytes   int
-		wantRawHex  string
-		wantETC1Hex string
+		name         string
+		content      string
+		wantBytes    int
+		wantRawHex   string
+		wantCanonHex string
 	}{
 		{
-			name:        "episode_summary.txt",
-			content:     PromptEpisodeSummary,
-			wantBytes:   5798,
-			wantRawHex:  "c71d096290830fe47f7f45a63d53a52dbb90ce41d93ef561d7453bb55c4f09f9",
-			wantETC1Hex: "b8724bd464127a23bfda85a5ac0fa345c91e2cea6c198d156a21525ff26ee9f8",
+			name:         "episode_summary.txt",
+			content:      PromptEpisodeSummary,
+			wantBytes:    5788,
+			wantRawHex:   "57623f41947d0d8df40d6da9a4f5d017da5c5ab8d26aee2d92419b0d0c56da33",
+			wantCanonHex: "aa4c4657194074b892de4d2873c7efc8060bf31c2ae3f1e0cce780c38b09b622",
 		},
 		{
-			name:        "tool_pre_compress.txt",
-			content:     PromptToolPreCompress,
-			wantBytes:   823,
-			wantRawHex:  "07503a8087e14fb5493551d09502f12b540d2d738b287de9d0790acf35d2e428",
-			wantETC1Hex: "d97634be73749341248b597eb89bd5eb192efe7000b23391ea415bbc41c9b28c",
+			name:         "tool_pre_compress.txt",
+			content:      PromptToolPreCompress,
+			wantBytes:    823,
+			wantRawHex:   "07503a8087e14fb5493551d09502f12b540d2d738b287de9d0790acf35d2e428",
+			wantCanonHex: "5641595cf2ae6cb505e909af10d571ab8ece92df0931f15a027fdbae05012419",
 		},
 		{
-			name:        "asset_reconcile.txt",
-			content:     PromptAssetReconcile,
-			wantBytes:   2652,
-			wantRawHex:  "a28760671e1fb2874dfdc8e649d87a2a788572b45fbf53ba305d00eaf791f17b",
-			wantETC1Hex: "3515480a5f709cd92e97c7f0c1e446afecd4b98f6d88a1d71a8a6b4da00f805b",
+			name:         "asset_reconcile.txt",
+			content:      PromptAssetReconcile,
+			wantBytes:    2652,
+			wantRawHex:   "a28760671e1fb2874dfdc8e649d87a2a788572b45fbf53ba305d00eaf791f17b",
+			wantCanonHex: "f164efe565915c4c28bd38f5509d91361c40b81ca55ef48897fd8e895b3c5fa1",
 		},
 		{
-			name:        "procedure_distillation.txt",
-			content:     PromptProcedureDistillation,
-			wantBytes:   6667,
-			wantRawHex:  "19cc52fda6d90fe5b7f92d0b4a4d73ac4dd500f159e870c9d5395e220844f166",
-			wantETC1Hex: "c586f7b2d81ad6edf15ecb33ecd1739a8b11ff2507b60452231113f09abaa4c6",
+			name:         "procedure_distillation.txt",
+			content:      PromptProcedureDistillation,
+			wantBytes:    6668,
+			wantRawHex:   "cd8e76ee1a51e2920d6766aa346e85fcea9cc97a3cc43970a882f4d2617dc421",
+			wantCanonHex: "d2da5aeb4ba8f8426471741df673d3515a6677ed54bb01d60676de35cd4374a0",
 		},
 		{
-			name:        "deep_dream_cleanup.txt",
-			content:     PromptDeepDreamCleanup,
-			wantBytes:   5743,
-			wantRawHex:  "166f4d421a63f7e45af07a4f5cc1e106dc73956b505727404aba754af9806af7",
-			wantETC1Hex: "a14be4881a3795da82321a8cae82dbdd2d0ef65301eb24ca79e83a00b2aab5f3",
+			name:         "deep_dream_cleanup.txt",
+			content:      PromptDeepDreamCleanup,
+			wantBytes:    5699,
+			wantRawHex:   "5b9c313772cba85ebeab5ed8ee8a1362ecccf6d839f4007ef3e16be20bc6ad36",
+			wantCanonHex: "fbafb13031ce052d19aef338637bf4337626725d39d663e3a68dc3c4fac50cf6",
 		},
 		{
-			name:        "deep_dream_active_inspect.txt",
-			content:     PromptDeepDreamActiveInspect,
-			wantBytes:   4423,
-			wantRawHex:  "3947d1d85a2accd99c817dd9170ca787379fba00a41af3d9d4b094cf6e2eb4fa",
-			wantETC1Hex: "8d431def2dbd30d4cf0a8b8498169ea77acafcf87dd84523e6a310598642c438",
+			name:         "deep_dream_active_inspect.txt",
+			content:      PromptDeepDreamActiveInspect,
+			wantBytes:    4424,
+			wantRawHex:   "4879f3569bf15401cbeb4de068f7b289d55c995ba11853e6cdd18de69b10d9c5",
+			wantCanonHex: "32ac52943eb3f8e9e4630afc8e59a19af23097f9b66892287d8f08a9e785a656",
 		},
 		{
-			name:        "deep_search.txt",
-			content:     PromptDeepSearch,
-			wantBytes:   550,
-			wantRawHex:  "e893ab08da1272c328cb2c2a3bc6b5f4a5f1901295f0f7939db8ed9103301214",
-			wantETC1Hex: "48d80cf59a72c1dfc60e6c33de3d40b7334c22143eee432287fee9330173ab4a",
+			name:         "deep_search.txt",
+			content:      PromptDeepSearch,
+			wantBytes:    550,
+			wantRawHex:   "e893ab08da1272c328cb2c2a3bc6b5f4a5f1901295f0f7939db8ed9103301214",
+			wantCanonHex: "fd6af4874ec5fc5b5b0e504f7a1e4f8913636cc9868f2374900dc6b0bb923e78",
 		},
 		{
-			name:        "session_boundary.txt",
-			content:     PromptSessionBoundary,
-			wantBytes:   1942,
-			wantRawHex:  "966e1a9b080a1926459ada8e93305ce563adbe7a8db2e5148255c954083ddec9",
-			wantETC1Hex: "2ed954c961ee4e8318f0515357c3db21279d8fb56fe66548955d386a5cfed81e",
+			name:         "session_boundary.txt",
+			content:      PromptSessionBoundary,
+			wantBytes:    1942,
+			wantRawHex:   "966e1a9b080a1926459ada8e93305ce563adbe7a8db2e5148255c954083ddec9",
+			wantCanonHex: "68d7dc78b46794865e8ca574727fcb604763470f442fcdf66901cf22a9789674",
 		},
 	}
 
@@ -91,17 +91,17 @@ func TestEmbeddedPromptsMatchManifestSHA256AndETC1Hashes(t *testing.T) {
 		if got := hex.EncodeToString(rawSum[:]); got != tc.wantRawHex {
 			t.Errorf("%s: raw sha256=%s, want %s", tc.name, got, tc.wantRawHex)
 		}
-		etc1Sum := PromptHash(tc.content)
-		if got := hex.EncodeToString(etc1Sum[:]); got != tc.wantETC1Hex {
-			t.Errorf("%s: ETC1 hash=%s, want %s", tc.name, got, tc.wantETC1Hex)
+		canonSum := PromptHash(tc.content)
+		if got := hex.EncodeToString(canonSum[:]); got != tc.wantCanonHex {
+			t.Errorf("%s: canonical hash=%s, want %s", tc.name, got, tc.wantCanonHex)
 		}
 	}
-	if totalBytes != 28598 {
-		t.Errorf("total embedded prompt bytes=%d, want 28598", totalBytes)
+	if totalBytes != 28546 {
+		t.Errorf("total embedded prompt bytes=%d, want 28546", totalBytes)
 	}
 
 	epHash := EpisodeSummaryPromptHash()
-	const wantEpHash = "b8724bd464127a23bfda85a5ac0fa345c91e2cea6c198d156a21525ff26ee9f8"
+	const wantEpHash = "aa4c4657194074b892de4d2873c7efc8060bf31c2ae3f1e0cce780c38b09b622"
 	if got := hex.EncodeToString(epHash[:]); got != wantEpHash {
 		t.Fatalf("EpisodeSummaryPromptHash()=%s, want %s", got, wantEpHash)
 	}

@@ -15,8 +15,6 @@ max_wall_time = "10m"
 include_probationary = true
 
 [global_promotion]
-atom = "semi_auto"
-procedure = "semi_auto"
 core_membership = "manual"
 
 [search]

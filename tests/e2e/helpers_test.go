@@ -238,7 +238,7 @@ func e2eDefaultConfigTOML(t testing.TB, dataDir string) (*config.EffectiveConfig
 }
 
 func e2eQueryInt64(dbPath, query string, args ...string) (int64, bool) {
-	conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 500)
+	conn, err := sqlite.OpenReadOnly(dbPath, 500)
 	if err != nil {
 		return 0, false
 	}
@@ -258,7 +258,7 @@ func e2eQueryInt64(dbPath, query string, args ...string) (int64, bool) {
 }
 
 func e2eQueryString(dbPath, query string, args ...string) (string, bool) {
-	conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 500)
+	conn, err := sqlite.OpenReadOnly(dbPath, 500)
 	if err != nil {
 		return "", false
 	}

@@ -203,7 +203,7 @@ func TestCorrectAtomAuthoringAndVitality(t *testing.T) {
 
 	var strongUses int64
 	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT strong_use_count FROM memory_vitality WHERE object_kind = 'atom' AND object_id = ?`)
+		stmt, _, err := rx.Conn().Prepare(`SELECT strong_use_count FROM atoms WHERE atom_id = ? AND is_current = 1 AND vitality_updated_at_us > 0`)
 		if err != nil {
 			return err
 		}

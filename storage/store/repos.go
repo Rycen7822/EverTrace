@@ -4,8 +4,24 @@ import (
 	"fmt"
 	"strings"
 
+	"evertrace/storage/sqlite"
 	"github.com/ncruces/go-sqlite3"
 )
+
+const (
+	repoSelectCols = `repository_id, repository_revision, predecessor_revision, derived_from,
+       object_format, common_dir_dev, common_dir_ino, current_path,
+       user_disabled, trust_revoked, recorded_at_us, updated_seq, payload_json`
+	worktreeSelectCols = `worktree_id, worktree_revision, is_current, repository_id, kind, lifecycle,
+       current_path, current_snapshot_id, recreated_from_worktree_id,
+       recorded_at_us, updated_seq, payload_json, snapshot_json`
+)
+
+func demoteCurrent(conn *sqlite3.Conn, table, idCol, revCol, id, rev string) error {
+	return execSQL(conn,
+		`UPDATE `+table+` SET is_current = 0 WHERE `+idCol+` = ? AND `+revCol+` <> ? AND is_current = 1`,
+		id, rev)
+}
 
 func (r *ReadTx) GetStoreMeta() (*StoreMeta, error) {
 	m, err := queryOne(r.conn, `
@@ -23,14 +39,13 @@ func (r *ReadTx) GetStoreMeta() (*StoreMeta, error) {
 		m.ScopePurgeGeneration = stmt.ColumnInt64(4)
 		m.LastVitalitySweepAtUS = stmt.ColumnInt64(5)
 		m.ConfigVersion = stmt.ColumnInt64(6)
-		hashBlob := stmt.ColumnRawBlob(7)
-		if len(hashBlob) == 32 {
+		if hashBlob := stmt.ColumnRawBlob(7); len(hashBlob) == 32 {
 			copy(m.EffectiveConfigHash[:], hashBlob)
 		}
 		m.VectorModel = stmt.ColumnText(8)
 		m.VectorDimension = stmt.ColumnInt64(9)
-		m.ConfigCurrentJSON = scanNullText(stmt, 10)
-		m.ConfigAttemptJSON = scanNullText(stmt, 11)
+		m.ConfigCurrentJSON = sqlite.ScanNullText(stmt, 10)
+		m.ConfigAttemptJSON = sqlite.ScanNullText(stmt, 11)
 		return m, nil
 	})
 	if err != nil {
@@ -60,12 +75,7 @@ func (tx *Tx) UpsertRepository(repo Repository) error {
 		seq = tx.seq
 	}
 	return execSQL(tx.conn, `
-		INSERT INTO repositories (
-			repository_id, repository_revision, predecessor_revision, derived_from,
-			object_format, common_dir_dev, common_dir_ino, current_path,
-			user_disabled, trust_revoked,
-			recorded_at_us, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO repositories (`+repoSelectCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(repository_id) DO UPDATE SET
 			repository_revision  = excluded.repository_revision,
 			predecessor_revision = excluded.predecessor_revision,
@@ -86,13 +96,9 @@ func (tx *Tx) UpsertRepository(repo Repository) error {
 }
 
 func (r *ReadTx) GetRepository(repositoryID string) (*Repository, error) {
-	repo, err := queryOne(r.conn, `
-		SELECT repository_id, repository_revision, predecessor_revision, derived_from,
-		       object_format, common_dir_dev, common_dir_ino, current_path,
-		       user_disabled, trust_revoked,
-		       recorded_at_us, updated_seq, payload_json
-		FROM repositories WHERE repository_id = ?
-	`, func(stmt *sqlite3.Stmt) (Repository, error) { return scanRepository(stmt), nil }, repositoryID)
+	repo, err := queryOne(r.conn,
+		`SELECT `+repoSelectCols+` FROM repositories WHERE repository_id = ?`,
+		func(stmt *sqlite3.Stmt) (Repository, error) { return scanRepository(stmt), nil }, repositoryID)
 	if err != nil {
 		return nil, err
 	}
@@ -103,14 +109,14 @@ func scanRepository(stmt *sqlite3.Stmt) Repository {
 	return Repository{
 		RepositoryID:        stmt.ColumnText(0),
 		RepositoryRevision:  stmt.ColumnInt64(1),
-		PredecessorRevision: scanNullInt64(stmt, 2),
-		DerivedFrom:         scanNullText(stmt, 3),
+		PredecessorRevision: sqlite.ScanNullInt64(stmt, 2),
+		DerivedFrom:         sqlite.ScanNullText(stmt, 3),
 		ObjectFormat:        stmt.ColumnText(4),
 		CommonDirDev:        stmt.ColumnInt64(5),
 		CommonDirIno:        stmt.ColumnInt64(6),
 		CurrentPath:         stmt.ColumnText(7),
-		UserDisabled:        scanBool(stmt, 8),
-		TrustRevoked:        scanBool(stmt, 9),
+		UserDisabled:        sqlite.ScanBool(stmt, 8),
+		TrustRevoked:        sqlite.ScanBool(stmt, 9),
 		RecordedAtUS:        stmt.ColumnInt64(10),
 		UpdatedSeq:          stmt.ColumnInt64(11),
 		PayloadJSON:         stmt.ColumnText(12),
@@ -121,24 +127,16 @@ func (r *ReadTx) ListRepositories(afterRepositoryID string, limit int) ([]Reposi
 	if limit <= 0 {
 		limit = 64
 	}
-	var conds []string
+	conds := []string{`NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = repositories.repository_id)`}
 	var args []any
-	conds = append(conds, `NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = r.repository_id)`)
 	if afterRepositoryID != "" {
-		conds = append(conds, `r.repository_id < ?`)
+		conds = append(conds, `repository_id < ?`)
 		args = append(args, afterRepositoryID)
 	}
 	args = append(args, int64(limit+1))
-	return queryPage(r.conn, `
-		SELECT r.repository_id, r.repository_revision, r.predecessor_revision, r.derived_from,
-		       r.object_format, r.common_dir_dev, r.common_dir_ino, r.current_path,
-		       r.user_disabled, r.trust_revoked,
-		       r.recorded_at_us, r.updated_seq, r.payload_json
-		FROM repositories r
-		WHERE `+strings.Join(conds, ` AND `)+`
-		ORDER BY r.repository_id DESC
-		LIMIT ?
-	`, limit, func(stmt *sqlite3.Stmt) (Repository, error) { return scanRepository(stmt), nil }, args...)
+	return queryPage(r.conn,
+		`SELECT `+repoSelectCols+` FROM repositories WHERE `+strings.Join(conds, ` AND `)+` ORDER BY repository_id DESC LIMIT ?`,
+		limit, func(stmt *sqlite3.Stmt) (Repository, error) { return scanRepository(stmt), nil }, args...)
 }
 
 func (tx *Tx) UpsertWorktree(wt Worktree) error {
@@ -150,17 +148,13 @@ func (tx *Tx) UpsertWorktree(wt Worktree) error {
 		seq = tx.seq
 	}
 	if wt.IsCurrent {
-		if err := execSQL(tx.conn, `UPDATE worktrees SET is_current = 0 WHERE worktree_id = ? AND worktree_revision <> ? AND is_current = 1`,
-			wt.WorktreeID, wt.WorktreeRevision); err != nil {
+		wtRev := fmt.Sprintf("%d", wt.WorktreeRevision)
+		if err := demoteCurrent(tx.conn, "worktrees", "worktree_id", "worktree_revision", wt.WorktreeID, wtRev); err != nil {
 			return err
 		}
 	}
 	return execSQL(tx.conn, `
-		INSERT INTO worktrees (
-			worktree_id, worktree_revision, is_current, repository_id, kind, lifecycle,
-			current_path, current_snapshot_id, recreated_from_worktree_id,
-			recorded_at_us, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO worktrees (`+worktreeSelectCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(worktree_id, worktree_revision) DO UPDATE SET
 			is_current                 = excluded.is_current,
 			repository_id              = excluded.repository_id,
@@ -171,19 +165,23 @@ func (tx *Tx) UpsertWorktree(wt Worktree) error {
 			recreated_from_worktree_id = excluded.recreated_from_worktree_id,
 			recorded_at_us             = excluded.recorded_at_us,
 			updated_seq                = excluded.updated_seq,
-			payload_json               = excluded.payload_json
+			payload_json               = excluded.payload_json,
+			snapshot_json              = COALESCE(excluded.snapshot_json, worktrees.snapshot_json)
 	`, wt.WorktreeID, wt.WorktreeRevision, wt.IsCurrent, wt.RepositoryID, wt.Kind, wt.Lifecycle,
 		wt.CurrentPath, wt.CurrentSnapshotID, wt.RecreatedFromWorktreeID,
-		wt.RecordedAtUS, seq, wt.PayloadJSON)
+		wt.RecordedAtUS, seq, wt.PayloadJSON, wt.SnapshotJSON)
+}
+
+func (tx *Tx) SetWorktreeSnapshotJSON(worktreeID, snapshotJSON string) error {
+	return execSQL(tx.conn,
+		`UPDATE worktrees SET snapshot_json = ?, updated_seq = ? WHERE worktree_id = ? AND is_current = 1`,
+		snapshotJSON, tx.seq, worktreeID)
 }
 
 func (r *ReadTx) GetCurrentWorktree(worktreeID string) (*Worktree, error) {
-	wt, err := queryOne(r.conn, `
-		SELECT worktree_id, worktree_revision, is_current, repository_id, kind, lifecycle,
-		       current_path, current_snapshot_id, recreated_from_worktree_id,
-		       recorded_at_us, updated_seq, payload_json
-		FROM worktrees WHERE worktree_id = ? AND is_current = 1
-	`, func(stmt *sqlite3.Stmt) (Worktree, error) { return scanWorktree(stmt), nil }, worktreeID)
+	wt, err := queryOne(r.conn,
+		`SELECT `+worktreeSelectCols+` FROM worktrees WHERE worktree_id = ? AND is_current = 1`,
+		func(stmt *sqlite3.Stmt) (Worktree, error) { return scanWorktree(stmt), nil }, worktreeID)
 	if err != nil {
 		return nil, err
 	}
@@ -194,16 +192,17 @@ func scanWorktree(stmt *sqlite3.Stmt) Worktree {
 	return Worktree{
 		WorktreeID:              stmt.ColumnText(0),
 		WorktreeRevision:        stmt.ColumnInt64(1),
-		IsCurrent:               scanBool(stmt, 2),
+		IsCurrent:               sqlite.ScanBool(stmt, 2),
 		RepositoryID:            stmt.ColumnText(3),
 		Kind:                    stmt.ColumnText(4),
 		Lifecycle:               stmt.ColumnText(5),
-		CurrentPath:             scanNullText(stmt, 6),
-		CurrentSnapshotID:       scanNullText(stmt, 7),
-		RecreatedFromWorktreeID: scanNullText(stmt, 8),
+		CurrentPath:             sqlite.ScanNullText(stmt, 6),
+		CurrentSnapshotID:       sqlite.ScanNullText(stmt, 7),
+		RecreatedFromWorktreeID: sqlite.ScanNullText(stmt, 8),
 		RecordedAtUS:            stmt.ColumnInt64(9),
 		UpdatedSeq:              stmt.ColumnInt64(10),
 		PayloadJSON:             stmt.ColumnText(11),
+		SnapshotJSON:            sqlite.ScanNullText(stmt, 12),
 	}
 }
 
@@ -211,45 +210,18 @@ func (r *ReadTx) ListWorktrees(repositoryID, afterWorktreeID string, limit int) 
 	if limit <= 0 {
 		limit = 64
 	}
-	conds := []string{`w.is_current = 1`, `NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = w.repository_id)`}
+	conds := []string{`is_current = 1`, `NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = worktrees.repository_id)`}
 	var args []any
 	if repositoryID != "" {
-		conds = append(conds, `w.repository_id = ?`)
+		conds = append(conds, `repository_id = ?`)
 		args = append(args, repositoryID)
 	}
 	if afterWorktreeID != "" {
-		conds = append(conds, `w.worktree_id < ?`)
+		conds = append(conds, `worktree_id < ?`)
 		args = append(args, afterWorktreeID)
 	}
 	args = append(args, int64(limit+1))
-	return queryPage(r.conn, `
-		SELECT w.worktree_id, w.worktree_revision, w.is_current, w.repository_id, w.kind, w.lifecycle,
-		       w.current_path, w.current_snapshot_id, w.recreated_from_worktree_id,
-		       w.recorded_at_us, w.updated_seq, w.payload_json
-		FROM worktrees w
-		WHERE `+strings.Join(conds, ` AND `)+`
-		ORDER BY w.worktree_id DESC
-		LIMIT ?
-	`, limit, func(stmt *sqlite3.Stmt) (Worktree, error) { return scanWorktree(stmt), nil }, args...)
-}
-
-func (tx *Tx) UpsertWorktreeSnapshot(snap WorktreeSnapshot) error {
-	seq := snap.UpdatedSeq
-	if seq == 0 {
-		seq = tx.seq
-	}
-	return execSQL(tx.conn, `
-		INSERT INTO worktree_snapshots (
-			worktree_snapshot_id, worktree_id, repository_id, branch_ref, head_oid,
-			capture_status, recorded_at_us, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(worktree_snapshot_id) DO UPDATE SET
-			branch_ref     = excluded.branch_ref,
-			head_oid       = excluded.head_oid,
-			capture_status = excluded.capture_status,
-			recorded_at_us = excluded.recorded_at_us,
-			updated_seq    = excluded.updated_seq,
-			payload_json   = excluded.payload_json
-	`, snap.WorktreeSnapshotID, snap.WorktreeID, snap.RepositoryID, snap.BranchRef, snap.HeadOID,
-		snap.CaptureStatus, snap.RecordedAtUS, seq, snap.PayloadJSON)
+	return queryPage(r.conn,
+		`SELECT `+worktreeSelectCols+` FROM worktrees WHERE `+strings.Join(conds, ` AND `)+` ORDER BY worktree_id DESC LIMIT ?`,
+		limit, func(stmt *sqlite3.Stmt) (Worktree, error) { return scanWorktree(stmt), nil }, args...)
 }

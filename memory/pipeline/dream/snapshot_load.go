@@ -157,13 +157,11 @@ func loadBlockedScopesAndSessionsInto(r store.Reader, snap *repoSnapshot) error 
 			for start := 0; start < len(keys); start += 64 {
 				chunk := keys[start:min(start+64, len(keys))]
 				ph := sqlite.Placeholders(len(chunk))
-				q := `SELECT task_id FROM workstreams WHERE ` + col + ` IN (` + ph + `)
-					UNION
-					SELECT task_id FROM work_episodes WHERE ` + col + ` IN (` + ph + `)
+				q := `SELECT task_id FROM work_episodes WHERE ` + col + ` IN (` + ph + `)
 					UNION
 					SELECT primary_task_id FROM work_bindings WHERE primary_task_id IS NOT NULL AND ` + col + ` IN (` + ph + `)`
-				args := make([]any, 0, len(chunk)*3)
-				for range 3 {
+				args := make([]any, 0, len(chunk)*2)
+				for range 2 {
 					for _, k := range chunk {
 						args = append(args, k)
 					}
@@ -774,39 +772,26 @@ func loadDeletionsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
 }
 
 func loadDormantIDsFromDB(conn *sqlite3.Conn, out map[string]struct{}) error {
-	stmt, _, err := conn.Prepare(`SELECT object_id FROM memory_vitality WHERE state = 'dormant'`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for stmt.Step() {
+	return sqlite.ForEach(conn, `
+		SELECT atom_id FROM atoms WHERE is_current = 1 AND vitality_state = 'dormant'
+		UNION ALL
+		SELECT procedure_id FROM procedures WHERE is_current = 1 AND vitality_state = 'dormant'
+	`, func(stmt *sqlite3.Stmt) error {
 		out[stmt.ColumnText(0)] = struct{}{}
-	}
-	return stmt.Err()
+		return nil
+	})
 }
 
 func loadProposalAuditsInto(conn *sqlite3.Conn, out map[string]store.ProposalAudit) error {
-	stmt, _, err := conn.Prepare(`
+	return sqlite.ForEach(conn, `
 		SELECT proposal_id, proposal_revision_id, deep_dream_ignore_count,
-		       recurrence_count, last_recurred_at_us, updated_at_us
-		FROM proposal_audits
-	`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for stmt.Step() {
-		pa := store.ProposalAudit{
-			ProposalID:           stmt.ColumnText(0),
-			ProposalRevisionID:   stmt.ColumnText(1),
-			DeepDreamIgnoreCount: stmt.ColumnInt64(2),
-			RecurrenceCount:      stmt.ColumnInt64(3),
-			LastRecurredAtUS:     stmt.ColumnInt64(4),
-			UpdatedAtUS:          stmt.ColumnInt64(5),
-		}
+		       recurrence_count, last_recurred_at_us, audit_updated_at_us
+		FROM proposals WHERE is_current = 1 AND audit_updated_at_us > 0
+	`, func(stmt *sqlite3.Stmt) error {
+		pa := store.ScanProposalAudit(stmt)
 		out[pa.ProposalID] = pa
-	}
-	return stmt.Err()
+		return nil
+	})
 }
 
 func loadNegativePairsInto(conn *sqlite3.Conn, out map[string]negativePairRev) error {

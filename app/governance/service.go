@@ -203,8 +203,6 @@ func NewReviewService(st *store.Store, opts ...ReviewOption) *ReviewService {
 		store: st,
 		clock: time.Now,
 		globalPromotion: config.GlobalPromotionConfig{
-			Atom:           config.PromotionSemiAuto,
-			Procedure:      config.PromotionSemiAuto,
 			CoreMembership: config.PromotionManual,
 		},
 	}
@@ -835,13 +833,17 @@ func revGetProcedureByRevision(r store.Reader, revID model.RevisionID) (*model.P
 }
 
 func revGetCurrentProcedureStateEvent(r store.Reader, procRevID model.RevisionID) (*model.ProcedureStateEvent, error) {
-	ev, err := govQueryRow(r.Conn(), `
-		SELECT payload_json FROM procedure_state_events
-		WHERE procedure_revision_id = ? AND is_current = 1
-		ORDER BY updated_seq DESC LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (model.ProcedureStateEvent, error) {
-		return govDecodeStrict[model.ProcedureStateEvent](stmt.ColumnText(0), "procedure state event")
-	}, procRevID.String())
+	rx, ok := r.(interface {
+		GetCurrentProcedureStateEventJSON(string) (string, error)
+	})
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	raw, err := rx.GetCurrentProcedureStateEventJSON(procRevID.String())
+	if err != nil {
+		return nil, err
+	}
+	ev, err := govDecodeStrict[model.ProcedureStateEvent](raw, "procedure state event")
 	if err != nil {
 		return nil, err
 	}

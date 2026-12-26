@@ -531,7 +531,7 @@ func TestHandleReadObjectDetailConcurrentStoreCloseAndFenceContention(t *testing
 			<-start
 			for range 3 {
 				qCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-				_, _ = env.store.QuiesceForBackup(qCtx, store.BackupOptions{SpaceReserveBytes: 1})
+				_, _ = env.store.CreateBackup(qCtx, store.BackupOptions{})
 				cancel()
 			}
 		}()

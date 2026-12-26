@@ -355,7 +355,7 @@ func (a *opsStoreGateAdapter) LoadRepositoryGateState(
 		rawIDs[i] = id.String()
 	}
 	err := a.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		states, err := rx.GetRepositoryGateStates(rawIDs)
+		states, err := store.GetRepositoryGateStates(rx, rawIDs)
 		if err != nil {
 			return err
 		}

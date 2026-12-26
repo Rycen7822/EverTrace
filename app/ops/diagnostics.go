@@ -446,9 +446,9 @@ func (s *Service) collectDiagStoreStats(ctx context.Context, observedAtUS int64,
 
 func diagCountObjectRows(rx *store.ReadTx) (uint64, error) {
 	tables := []string{
-		"repositories", "worktrees", "worktree_snapshots",
+		"repositories", "worktrees",
 		"sessions", "source_records", "tasks",
-		"workstreams", "work_episodes", "work_bindings",
+		"work_episodes", "work_bindings",
 		"semantic_digests", "derivation_runs", "atoms", "procedures",
 		"proposals", "core_memberships", "support_contracts",
 	}
@@ -686,35 +686,13 @@ func diagReadBackupSummary(dataDir, jobID string) *diagBackupSummary {
 		return nil
 	}
 	backupDir := filepath.Join(dataDir, "backups", "backup-"+jobID)
-	root, err := security.OpenOwnedPrivate(backupDir)
-	if err != nil {
+	res, err := store.VerifyBackup(backupDir)
+	if err != nil || res.SizeBytes < 0 {
 		return nil
-	}
-	defer func() { _ = root.Close() }()
-
-	ctx, cancel := context.WithTimeout(context.Background(), diagMetadataTimeout)
-	defer cancel()
-	raw, _, err := root.ReadFileBounded(ctx, store.BackupManifestFileName, store.BackupMaxManifestBytes, security.LimitSingleFile)
-	if err != nil {
-		return nil
-	}
-	var manifest store.BackupManifest
-	if err := codec.UnmarshalStrict(raw, &manifest); err != nil {
-		return nil
-	}
-	if manifest.ManifestVersion != store.BackupManifestVersion || manifest.JobID != jobID {
-		return nil
-	}
-	var totalBytes uint64
-	for _, f := range manifest.Files {
-		if f.Size < 0 {
-			return nil
-		}
-		totalBytes = codec.SatAddU64(totalBytes, uint64(f.Size))
 	}
 	return &diagBackupSummary{
-		frontier:   opsUint64(manifest.SeqCounter),
-		totalBytes: totalBytes,
+		frontier:   opsUint64(res.SeqCounter),
+		totalBytes: uint64(res.SizeBytes),
 	}
 }
 

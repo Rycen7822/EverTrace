@@ -10,8 +10,6 @@ import (
 func TestReviewServiceLiveConfigSnapshotAndConcurrency(t *testing.T) {
 	initHash := revTestHash(0x10)
 	initGP := config.GlobalPromotionConfig{
-		Atom:           config.PromotionSemiAuto,
-		Procedure:      config.PromotionManual,
 		CoreMembership: config.PromotionManual,
 	}
 	env := newRevTestEnv(
@@ -29,8 +27,6 @@ func TestReviewServiceLiveConfigSnapshotAndConcurrency(t *testing.T) {
 
 	nextHash := revTestHash(0x22)
 	nextGP := config.GlobalPromotionConfig{
-		Atom:           config.PromotionFullAuto,
-		Procedure:      config.PromotionSemiAuto,
 		CoreMembership: config.PromotionFullAuto,
 	}
 	env.svc.UpdateLiveConfig(nextHash, nextGP)

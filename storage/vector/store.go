@@ -2,6 +2,7 @@ package vector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 
@@ -13,17 +14,12 @@ import (
 const sqlBatchChunkSize = 256
 
 type preparedEntry struct {
-	docID       string
-	contentHash string
-	objectKind  string
-	repoID      string
-	wtID        string
-	taskID      string
-	scale       float32
-	vecSQ8      []int8
+	entry  *UpsertEntry
+	scale  float32
+	vecSQ8 []int8
 }
 
-func withInterrupt(ctx context.Context, conn *sqlite3.Conn) (restore func(), err error) {
+func withInterrupt(ctx context.Context, conn *sqlite3.Conn) (func(), error) {
 	if conn == nil {
 		return nil, ErrNilConn
 	}
@@ -38,96 +34,33 @@ func withInterrupt(ctx context.Context, conn *sqlite3.Conn) (restore func(), err
 }
 
 func readStoreMeta(conn *sqlite3.Conn) (arenaKey, error) {
-	stmt, _, err := conn.Prepare(
+	key, err := sqlite.QueryOne(conn,
 		`SELECT vector_model, vector_dimension, seq_counter, object_deletion_generation, scope_purge_generation
 		 FROM store_meta WHERE id = 1`,
+		func(stmt *sqlite3.Stmt) (arenaKey, error) {
+			dim64 := stmt.ColumnInt64(1)
+			if dim64 < 0 || dim64 > math.MaxUint32 {
+				return arenaKey{}, fmt.Errorf("%w: invalid store_meta.vector_dimension=%d", ErrCorruptVector, dim64)
+			}
+			return arenaKey{
+				model:         stmt.ColumnText(0),
+				dim:           uint32(dim64),
+				seqCounter:    stmt.ColumnInt64(2),
+				objDelGen:     stmt.ColumnInt64(3),
+				scopePurgeGen: stmt.ColumnInt64(4),
+			}, nil
+		},
 	)
-	if err != nil {
-		return arenaKey{}, fmt.Errorf("vector: prepare read store_meta: %w", err)
-	}
-	defer stmt.Close()
-
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return arenaKey{}, fmt.Errorf("vector: step read store_meta: %w", err)
-		}
+	if errors.Is(err, sqlite.ErrNotFound) {
 		return arenaKey{}, ErrStoreMetaMissing
 	}
-	dim64 := stmt.ColumnInt64(1)
-	if dim64 < 0 || dim64 > math.MaxUint32 {
-		return arenaKey{}, fmt.Errorf("%w: invalid store_meta.vector_dimension=%d", ErrCorruptVector, dim64)
-	}
-	return arenaKey{
-		model:         stmt.ColumnText(0),
-		dim:           uint32(dim64),
-		seqCounter:    stmt.ColumnInt64(2),
-		objDelGen:     stmt.ColumnInt64(3),
-		scopePurgeGen: stmt.ColumnInt64(4),
-	}, nil
-}
-
-func countVectors(conn *sqlite3.Conn, model string, dim uint32) (int64, error) {
-	stmt, _, err := conn.Prepare(
-		`SELECT COUNT(*) FROM search_vectors WHERE model = ? AND dimension = ?`,
-	)
 	if err != nil {
-		return 0, fmt.Errorf("vector: prepare count search_vectors: %w", err)
+		return arenaKey{}, fmt.Errorf("vector: read store_meta: %w", err)
 	}
-	defer stmt.Close()
-	stmt.BindText(1, model)
-	stmt.BindInt64(2, int64(dim))
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, fmt.Errorf("vector: step count search_vectors: %w", err)
-		}
-		return 0, nil
-	}
-	return stmt.ColumnInt64(0), nil
+	return key, nil
 }
 
-func scanVectorRows(conn *sqlite3.Conn, model string, dim uint32, dst *arena) error {
-	stmt, _, err := conn.Prepare(
-		`SELECT doc_id, object_kind, repository_id, worktree_id, task_id, scale_f32, vec_sq8
-		 FROM search_vectors
-		 WHERE model = ? AND dimension = ?`,
-	)
-	if err != nil {
-		return fmt.Errorf("vector: prepare load search_vectors: %w", err)
-	}
-	defer stmt.Close()
-	stmt.BindText(1, model)
-	stmt.BindInt64(2, int64(dim))
-
-	dimInt := int(dim)
-	for stmt.Step() {
-		docID := stmt.ColumnText(0)
-		objectKind := stmt.ColumnText(1)
-		repoID := stmt.ColumnText(2)
-		wtID := stmt.ColumnText(3)
-		taskID := stmt.ColumnText(4)
-		scale64 := stmt.ColumnFloat(5)
-		if scale64 <= 0 || math.IsNaN(scale64) || math.IsInf(scale64, 0) {
-			return fmt.Errorf("%w: doc_id=%q invalid scale_f32=%v", ErrCorruptVector, docID, scale64)
-		}
-		rawVec := stmt.ColumnRawBlob(6)
-		if len(rawVec) != dimInt {
-			return fmt.Errorf("%w: doc_id=%q vec_sq8 len=%d want=%d", ErrCorruptVector, docID, len(rawVec), dimInt)
-		}
-		dst.appendRaw(docID, objectKind, repoID, wtID, taskID, float32(scale64), rawVec)
-	}
-	if err := stmt.Err(); err != nil {
-		return fmt.Errorf("vector: step load search_vectors: %w", err)
-	}
-	return nil
-}
-
-func loadArena(
-	ctx context.Context,
-	conn *sqlite3.Conn,
-	model string,
-	dim uint32,
-	afterReadHook func(),
-) (slab *arena, key arenaKey, metaMatched bool, err error) {
+func loadArena(ctx context.Context, conn *sqlite3.Conn, model string, dim uint32) (slab *arena, key arenaKey, metaMatched bool, err error) {
 	restore, err := withInterrupt(ctx, conn)
 	if err != nil {
 		return nil, arenaKey{}, false, err
@@ -138,46 +71,56 @@ func loadArena(
 		tx := conn.Begin()
 		endTx = tx.End
 	}
-	var retErr error
 	defer func() {
-		// Restore interrupt before ending the read transaction so a cancelled
-		// context never aborts ROLLBACK/COMMIT cleanup.
 		restore()
 		if endTx != nil {
-			endTx(&retErr)
+			endTx(&err)
 		}
 	}()
 
 	key, err = readStoreMeta(conn)
 	if err != nil {
-		retErr = err
 		return nil, arenaKey{}, false, err
 	}
 	if key.model != model || key.dim == 0 || key.dim != dim {
 		return nil, key, false, nil
 	}
 
-	n64, err := countVectors(conn, model, dim)
+	n64, err := sqlite.QuerySingleInt64(conn,
+		`SELECT COUNT(*) FROM search_vectors WHERE model = ? AND dimension = ?`,
+		model, int64(dim),
+	)
 	if err != nil {
-		retErr = err
-		return nil, arenaKey{}, false, err
+		return nil, arenaKey{}, false, fmt.Errorf("vector: count search_vectors: %w", err)
 	}
 	if n64 == 0 {
-		if afterReadHook != nil {
-			afterReadHook()
-		}
 		return nil, key, true, nil
 	}
 
 	a := newArena(key, int(n64))
-	if err := scanVectorRows(conn, model, dim, a); err != nil {
-		retErr = err
-		return nil, arenaKey{}, false, err
+	dimInt := int(dim)
+	err = sqlite.ForEach(conn,
+		`SELECT doc_id, object_kind, repository_id, worktree_id, task_id, scale_f32, vec_sq8
+		 FROM search_vectors WHERE model = ? AND dimension = ?`,
+		func(stmt *sqlite3.Stmt) error {
+			docID := stmt.ColumnText(0)
+			scale64 := stmt.ColumnFloat(5)
+			if scale64 <= 0 || math.IsNaN(scale64) || math.IsInf(scale64, 0) {
+				return fmt.Errorf("%w: doc_id=%q invalid scale_f32=%v", ErrCorruptVector, docID, scale64)
+			}
+			rawVec := stmt.ColumnRawBlob(6)
+			if len(rawVec) != dimInt {
+				return fmt.Errorf("%w: doc_id=%q vec_sq8 len=%d want=%d", ErrCorruptVector, docID, len(rawVec), dimInt)
+			}
+			a.appendRaw(docID, stmt.ColumnText(1), stmt.ColumnText(2), stmt.ColumnText(3), stmt.ColumnText(4), float32(scale64), rawVec)
+			return nil
+		},
+		model, int64(dim),
+	)
+	if err != nil {
+		return nil, arenaKey{}, false, fmt.Errorf("vector: load search_vectors: %w", err)
 	}
-	if afterReadHook != nil {
-		afterReadHook()
-	}
-	if a.count() == 0 {
+	if len(a.docs) == 0 {
 		return nil, key, true, nil
 	}
 	return a, key, true, nil
@@ -190,27 +133,16 @@ func runAtomic(conn *sqlite3.Conn, fn func() error) (wasAutocommit bool, err err
 			return true, fmt.Errorf("vector: begin immediate: %w", err)
 		}
 		defer tx.End(&err)
-		if err = fn(); err != nil {
-			return true, err
-		}
-		return true, nil
+		return true, fn()
 	}
 	sp := conn.Savepoint()
 	defer sp.Release(&err)
-	if err = fn(); err != nil {
-		return false, err
-	}
-	return false, nil
+	return false, fn()
 }
 
 func upsertSQLite(
-	ctx context.Context,
-	conn *sqlite3.Conn,
-	model string,
-	dim uint32,
-	prepared []preparedEntry,
-	nowUS int64,
-) (wasAutocommit bool, err error) {
+	ctx context.Context, conn *sqlite3.Conn, model string, dim uint32, prepared []preparedEntry, nowUS int64,
+) (bool, error) {
 	restore, err := withInterrupt(ctx, conn)
 	if err != nil {
 		return false, err
@@ -226,21 +158,13 @@ func upsertSQLite(
 			if err := conn.Exec(`DELETE FROM search_vectors`); err != nil {
 				return fmt.Errorf("vector: clear search_vectors on model/dim drift: %w", err)
 			}
-			upd, _, err := conn.Prepare(
+			if err := sqlite.Exec(conn,
 				`UPDATE store_meta SET vector_model = ?, vector_dimension = ? WHERE id = 1`,
-			)
-			if err != nil {
-				return fmt.Errorf("vector: prepare update store_meta: %w", err)
-			}
-			upd.BindText(1, model)
-			upd.BindInt64(2, int64(dim))
-			uErr := upd.Exec()
-			upd.Close()
-			if uErr != nil {
-				return fmt.Errorf("vector: update store_meta: %w", uErr)
+				model, int64(dim),
+			); err != nil {
+				return fmt.Errorf("vector: update store_meta: %w", err)
 			}
 		}
-
 		if len(prepared) == 0 {
 			return nil
 		}
@@ -269,21 +193,17 @@ func upsertSQLite(
 		defer stmt.Close()
 
 		for i := range prepared {
-			e := &prepared[i]
-			stmt.BindText(1, e.docID)
-			stmt.BindText(2, model)
-			stmt.BindInt64(3, int64(dim))
-			stmt.BindText(4, e.contentHash)
-			stmt.BindText(5, e.objectKind)
-			stmt.BindText(6, e.repoID)
-			stmt.BindText(7, e.wtID)
-			stmt.BindText(8, e.taskID)
-			stmt.BindFloat(9, float64(e.scale))
-			stmt.BindBlob(10, int8SliceAsBytes(e.vecSQ8))
-			stmt.BindInt64(11, nowUS)
-
+			p := &prepared[i]
+			e := p.entry
+			if err := sqlite.BindArgs(stmt,
+				e.DocID, model, int64(dim), e.ContentHash,
+				e.ObjectKind, e.RepoID, e.WtID, e.TaskID,
+				float64(p.scale), int8SliceAsBytes(p.vecSQ8), nowUS,
+			); err != nil {
+				return fmt.Errorf("vector: bind doc_id=%q: %w", e.DocID, err)
+			}
 			if err := stmt.Exec(); err != nil {
-				return fmt.Errorf("vector: upsert doc_id=%q: %w", e.docID, err)
+				return fmt.Errorf("vector: upsert doc_id=%q: %w", e.DocID, err)
 			}
 			if err := stmt.Reset(); err != nil {
 				return fmt.Errorf("vector: reset upsert stmt: %w", err)
@@ -293,13 +213,7 @@ func upsertSQLite(
 	})
 }
 
-func existingHashesSQLite(
-	ctx context.Context,
-	conn *sqlite3.Conn,
-	model string,
-	dim uint32,
-	docIDs []string,
-) (map[string]string, error) {
+func existingHashesSQLite(ctx context.Context, conn *sqlite3.Conn, model string, dim uint32, docIDs []string) (map[string]string, error) {
 	restore, err := withInterrupt(ctx, conn)
 	if err != nil {
 		return nil, err
@@ -308,37 +222,24 @@ func existingHashesSQLite(
 
 	out := make(map[string]string)
 	meta, err := readStoreMeta(conn)
-	if err != nil {
-		return nil, err
-	}
-	if meta.model != model || meta.dim != dim {
-		return out, nil
+	if err != nil || meta.model != model || meta.dim != dim {
+		return out, err
 	}
 
 	for start := 0; start < len(docIDs); start += sqlBatchChunkSize {
-		end := start + sqlBatchChunkSize
-		if end > len(docIDs) {
-			end = len(docIDs)
+		chunk := docIDs[start:min(start+sqlBatchChunkSize, len(docIDs))]
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, model, int64(dim))
+		for _, id := range chunk {
+			args = append(args, id)
 		}
-		chunk := docIDs[start:end]
-		sql := "SELECT doc_id, content_hash FROM search_vectors WHERE model = ? AND dimension = ? AND doc_id IN (" +
+		query := "SELECT doc_id, content_hash FROM search_vectors WHERE model = ? AND dimension = ? AND doc_id IN (" +
 			sqlite.Placeholders(len(chunk)) + ")"
-		stmt, _, err := conn.Prepare(sql)
-		if err != nil {
-			return nil, fmt.Errorf("vector: prepare existing_hashes: %w", err)
-		}
-		stmt.BindText(1, model)
-		stmt.BindInt64(2, int64(dim))
-		for i, id := range chunk {
-			stmt.BindText(i+3, id)
-		}
-		for stmt.Step() {
+		if err := sqlite.ForEach(conn, query, func(stmt *sqlite3.Stmt) error {
 			out[stmt.ColumnText(0)] = stmt.ColumnText(1)
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, fmt.Errorf("vector: step existing_hashes: %w", stepErr)
+			return nil
+		}, args...); err != nil {
+			return nil, fmt.Errorf("vector: existing_hashes: %w", err)
 		}
 	}
 	return out, nil

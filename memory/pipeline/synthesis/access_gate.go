@@ -187,7 +187,7 @@ func collectWorkstreamPayloadRefs(conn *sqlite3.Conn, taskIDs, wsIDs []string, d
 			for i, id := range chunk {
 				args[i] = id
 			}
-			q := `SELECT repository_id, worktree_id, payload_json FROM workstreams WHERE ` + col +
+			q := `SELECT repository_id, worktree_id, payload_json FROM work_episodes WHERE boundary_status = 'workstream' AND ` + col +
 				` IN (` + sqlite.Placeholders(len(chunk)) + `)`
 			if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 				for _, idx := range []int{0, 1} {

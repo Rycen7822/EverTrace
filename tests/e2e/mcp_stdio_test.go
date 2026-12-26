@@ -31,7 +31,7 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 	taskID, taskRev := model.NewTaskID(), model.NewRevisionID()
 	wsID, wsRev := model.NewWorkstreamID(), model.NewRevisionID()
 	epID, epRev := model.NewWorkEpisodeID(), model.NewRevisionID()
-	opID, bindID := model.NewOperationID(), model.NewWorkBindingRevisionID()
+	opID, bindID := model.NewOperationID(), "wb:"+model.NewRevisionID().String()
 	atomID, atomRev := model.NewAtomID(), model.NewRevisionID()
 	procID, procRev := model.NewProcedureID(), model.NewRevisionID()
 	nowUS := time.Now().UTC().UnixMicro()
@@ -113,11 +113,11 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 			return err
 		}
 		bindJSON, _ := json.Marshal(map[string]any{
-			"work_binding_revision_id": bindID.String(), "operation_id": opID.String(), "assignment_status": "resolved",
+			"work_binding_revision_id": bindID, "operation_id": opID.String(), "assignment_status": "resolved",
 			"task_id": taskStr, "workstream_id": wsStr, "episode_id": epStr, "scope_effect_refs": []string{},
 		})
 		if err := tx.UpsertWorkBinding(store.WorkBinding{
-			RecordID: bindID.String(), RecordKind: "work_binding", ObjectID: opID.String(), RevisionID: bindID.String(),
+			RecordID: bindID, RecordKind: "work_binding", ObjectID: opID.String(), RevisionID: bindID,
 			Generation: 1, IsCurrent: true, PrimaryTaskID: &taskStr, PrimaryWorkstreamID: &wsStr, EpisodeID: &epStr,
 			RepositoryID: &repoStr, WorktreeID: &wtStr, ResolutionState: "resolved", RecordedAtUS: nowUS, PayloadJSON: string(bindJSON),
 		}); err != nil {

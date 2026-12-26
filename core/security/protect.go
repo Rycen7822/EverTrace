@@ -2,10 +2,10 @@ package security
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -458,11 +458,11 @@ func detectJSONCandidates(input []byte) ([]candidate, bool) {
 }
 
 func jsonSecretKind(name string) (SecretKind, bool) {
-	if equalFoldASCIIString(name, "authorization") {
+	if len(name) == len("authorization") && strings.EqualFold(name, "authorization") {
 		return SecretAuthorizationBearer, true
 	}
 	for _, spec := range assignmentSpecs {
-		if equalFoldASCIIBytesString(spec.name, name) {
+		if len(name) == len(spec.name) && strings.EqualFold(name, string(spec.name)) {
 			return spec.kind, true
 		}
 	}
@@ -489,14 +489,11 @@ func jsonSecretValue(kind SecretKind, rawValue []byte) bool {
 	if kind != SecretAuthorizationBearer {
 		return shouldRedactValue([]byte(decoded))
 	}
-	header := trimASCIIStart(decoded)
-	if len(header) < 7 {
+	header := strings.TrimLeft(decoded, " \t\n\f\r")
+	if len(header) < 7 || !strings.EqualFold(header[:6], "bearer") || !isASCIIWhitespace(header[6]) {
 		return false
 	}
-	if !equalFoldASCIIString(header[:6], "bearer") || !isASCIIWhitespace(header[6]) {
-		return false
-	}
-	return shouldRedactValue([]byte(trimASCII(header[6:])))
+	return shouldRedactValue([]byte(strings.Trim(header[6:], " \t\n\f\r")))
 }
 
 func isRedactedPlaceholder(v []byte) bool {
@@ -667,7 +664,7 @@ func detectBearer(input []byte, out *[]candidate) {
 			quote = input[pos]
 			pos++
 		}
-		if pos+len(bearer) > len(input) || !equalFoldASCIIBytes(input[pos:pos+len(bearer)], bearer) {
+		if pos+len(bearer) > len(input) || !bytes.EqualFold(input[pos:pos+len(bearer)], bearer) {
 			continue
 		}
 		pos += len(bearer)
@@ -814,16 +811,11 @@ func scanJSONValueEnd(input []byte, start int) (int, bool) {
 }
 
 func decodeJSONString(rawWithQuotes []byte) (string, bool) {
-	if len(rawWithQuotes) < 2 || rawWithQuotes[0] != '"' || rawWithQuotes[len(rawWithQuotes)-1] != '"' {
+	if len(rawWithQuotes) < 2 || rawWithQuotes[0] != '"' || rawWithQuotes[len(rawWithQuotes)-1] != '"' || !utf8.Valid(rawWithQuotes) {
 		return "", false
 	}
-	dec := jsontext.NewDecoder(bytes.NewReader(rawWithQuotes), jsontext.AllowInvalidUTF8(false))
-	tok, err := dec.ReadToken()
-	if err != nil || tok.Kind() != '"' {
-		return "", false
-	}
-	s := tok.String()
-	if _, err := dec.ReadToken(); err != io.EOF {
+	var s string
+	if err := json.Unmarshal(rawWithQuotes, &s); err != nil {
 		return "", false
 	}
 	return s, true
@@ -871,87 +863,15 @@ func isNameByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
-func asciiLower(b byte) byte {
-	if b >= 'A' && b <= 'Z' {
-		return b + ('a' - 'A')
-	}
-	return b
-}
-
-func equalFoldASCIIBytes(a, b []byte) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if asciiLower(a[i]) != asciiLower(b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func equalFoldASCIIString(a, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range len(a) {
-		if asciiLower(a[i]) != asciiLower(b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-func equalFoldASCIIBytesString(a []byte, b string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if asciiLower(a[i]) != asciiLower(b[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 func findASCIICaseInsensitive(haystack, needle []byte) int {
 	n := len(needle)
 	if n == 0 {
 		return 0
 	}
-	if n > len(haystack) {
-		return -1
-	}
-	firstLo := asciiLower(needle[0])
-	firstHi := firstLo
-	if firstLo >= 'a' && firstLo <= 'z' {
-		firstHi = firstLo - ('a' - 'A')
-	}
-	limit := len(haystack) - n
-	for i := 0; i <= limit; i++ {
-		if haystack[i] != firstLo && haystack[i] != firstHi {
-			continue
-		}
-		if equalFoldASCIIBytes(haystack[i:i+n], needle) {
+	for i := 0; i+n <= len(haystack); i++ {
+		if bytes.EqualFold(haystack[i:i+n], needle) {
 			return i
 		}
 	}
 	return -1
-}
-
-func trimASCIIStart(s string) string {
-	i := 0
-	for i < len(s) && isASCIIWhitespace(s[i]) {
-		i++
-	}
-	return s[i:]
-}
-
-func trimASCII(s string) string {
-	s = trimASCIIStart(s)
-	j := len(s)
-	for j > 0 && isASCIIWhitespace(s[j-1]) {
-		j--
-	}
-	return s[:j]
 }

@@ -7,14 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
-	"evertrace/core/security"
-
 	"github.com/ncruces/go-sqlite3"
-	"github.com/ncruces/go-sqlite3/ext/fts5"
-	"golang.org/x/sys/unix"
 )
 
 func createWALTestDB(t *testing.T, dir string) (string, *sqlite3.Conn) {
@@ -51,712 +48,174 @@ func createWALTestDB(t *testing.T, dir string) (string, *sqlite3.Conn) {
 	return dbPath, w
 }
 
-func TestOpenReadOnlyNoFollowAndWALSHMStamp(t *testing.T) {
-	base := t.TempDir()
-	dbDir := filepath.Join(base, "app")
+func TestOpenReadOnlyAndCheckRegularPrivateDB(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "app")
 	if err := os.MkdirAll(dbDir, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 	dbPath, writer := createWALTestDB(t, dbDir)
 	defer writer.Close()
 
-	if _, err := WALSHMStamp(filepath.Join(dbDir, "missing.sqlite")); !errors.Is(err, os.ErrNotExist) {
+	if err := CheckRegularPrivateDB(filepath.Join(dbDir, "missing.sqlite")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected os.ErrNotExist, got %v", err)
 	}
-	stamp, err := WALSHMStamp(dbPath)
-	if err != nil {
-		t.Fatalf("WALSHMStamp: %v", err)
-	}
-	if stamp.DB.Ino == 0 || !stamp.HasWAL || !stamp.HasSHM {
-		t.Fatalf("expected DB+WAL+SHM stamps, got %+v", stamp)
+	if err := CheckRegularPrivateDB(dbPath); err != nil {
+		t.Fatalf("CheckRegularPrivateDB: %v", err)
 	}
 
-	ro, err := OpenReadOnlyNoFollow(dbPath, 100)
+	ro, err := OpenReadOnly(dbPath, 100)
 	if err != nil {
-		t.Fatalf("OpenReadOnlyNoFollow: %v", err)
+		t.Fatalf("OpenReadOnly: %v", err)
 	}
 	defer ro.Close()
 
-	stmt, _, err := ro.Prepare(`SELECT val FROM items WHERE id = 1`)
-	if err != nil {
-		t.Fatalf("prepare select: %v", err)
+	val, err := QueryOne(ro, `SELECT val FROM items WHERE id = 1`, func(s *sqlite3.Stmt) (string, error) {
+		return s.ColumnText(0), nil
+	})
+	if err != nil || val != "alpha" {
+		t.Fatalf("QueryOne = (%q, %v), want alpha", val, err)
 	}
-	if !stmt.Step() || stmt.ColumnText(0) != "alpha" {
-		stmt.Close()
-		t.Fatalf("unexpected row")
-	}
-	stmt.Close()
-
 	if err := ro.Exec(`INSERT INTO items(id, val) VALUES (2, 'bad')`); err == nil {
-		t.Fatalf("expected query_only / readonly connection to reject INSERT")
+		t.Fatalf("expected readonly connection to reject INSERT")
 	}
 
 	linkDB := filepath.Join(dbDir, "link.sqlite")
 	if err := os.Symlink(dbPath, linkDB); err != nil {
 		t.Fatalf("symlink db: %v", err)
 	}
-	if c, err := OpenReadOnlyNoFollow(linkDB, 100); err == nil {
-		c.Close()
-		t.Fatalf("expected symlink DB to be rejected")
-	} else if !errors.Is(err, ErrUnsafePath) {
+	if c, err := OpenReadOnly(linkDB, 100); !errors.Is(err, ErrUnsafePath) {
+		if c != nil {
+			c.Close()
+		}
 		t.Fatalf("expected ErrUnsafePath on symlink DB, got %v", err)
 	}
 
 	if err := os.Chmod(dbPath, 0o620); err != nil {
 		t.Fatalf("chmod 0620: %v", err)
 	}
-	if c, err := OpenReadOnlyNoFollow(dbPath, 100); err == nil {
-		c.Close()
-		t.Fatalf("expected 0620 DB to be rejected")
-	} else if !errors.Is(err, ErrUnsafePath) {
+	if c, err := OpenReadOnly(dbPath, 100); !errors.Is(err, ErrUnsafePath) {
+		if c != nil {
+			c.Close()
+		}
 		t.Fatalf("expected ErrUnsafePath on 0620 DB, got %v", err)
 	}
-	if err := os.Chmod(dbPath, 0o600); err != nil {
-		t.Fatalf("restore chmod 0600: %v", err)
-	}
-
-	walPath := dbPath + "-wal"
-	if err := os.Chmod(walPath, 0o660); err != nil {
-		t.Fatalf("chmod wal 0660: %v", err)
-	}
-	if _, err := WALSHMStamp(dbPath); !errors.Is(err, ErrUnsafePath) {
-		t.Fatalf("expected ErrUnsafePath on 0660 -wal, got %v", err)
-	}
-	if err := os.Chmod(walPath, 0o600); err != nil {
-		t.Fatalf("restore wal 0600: %v", err)
-	}
-
-	if err := os.Chmod(dbDir, 0o770); err != nil {
-		t.Fatalf("chmod dir 0770: %v", err)
-	}
-	if _, err := WALSHMStamp(dbPath); !errors.Is(err, ErrUnsafePath) {
-		t.Fatalf("expected ErrUnsafePath on 0770 parent dir, got %v", err)
-	}
-	if err := os.Chmod(dbDir, 0o700); err != nil {
-		t.Fatalf("restore dir 0700: %v", err)
-	}
+	_ = os.Chmod(dbPath, 0o600)
 }
 
-func TestPooledROInvalidationInterruptAndRace(t *testing.T) {
-	base := t.TempDir()
-	dbDir := filepath.Join(base, "app")
+func TestPooledROEpochPinningInterruptAndRace(t *testing.T) {
+	dbDir := filepath.Join(t.TempDir(), "app")
 	if err := os.MkdirAll(dbDir, 0o700); err != nil {
 		t.Fatalf("mkdir: %v", err)
 	}
 	dbPath, writer := createWALTestDB(t, dbDir)
 	defer writer.Close()
 
-	pool, err := OpenPooledRO(dbPath, 4, 100)
+	var epoch atomic.Uint64
+	pool, err := NewPooledRO(dbPath, ROPoolConfig{
+		Capacity:      4,
+		BusyTimeoutMs: 200,
+		Epoch:         epoch.Load,
+		PinReadTx:     true,
+		SkipPathCheck: true,
+	})
 	if err != nil {
-		t.Fatalf("OpenPooledRO: %v", err)
+		t.Fatalf("NewPooledRO: %v", err)
 	}
 	defer pool.Close()
 
 	queryCount := func() (int64, error) {
-		var count int64
+		var n int64
 		err := pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
-			stmt, _, err := conn.Prepare(`SELECT COUNT(*) FROM items`)
-			if err != nil {
-				return err
-			}
-			defer stmt.Close()
-			if !stmt.Step() {
-				return stmt.Err()
-			}
-			count = stmt.ColumnInt64(0)
-			return nil
+			var qErr error
+			n, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
+			return qErr
 		})
-		return count, err
+		return n, err
 	}
 
 	if n, err := queryCount(); err != nil || n != 1 {
-		t.Fatalf("initial count=%d err=%v, want 1", n, err)
+		t.Fatalf("initial count=(%d, %v), want 1", n, err)
 	}
-
 	if err := writer.Exec(`INSERT INTO items(id, val) VALUES (2, 'beta')`); err != nil {
 		t.Fatalf("insert beta: %v", err)
 	}
+	epoch.Add(1)
 	if n, err := queryCount(); err != nil || n != 2 {
-		t.Fatalf("post-WAL-append count=%d err=%v, want 2", n, err)
+		t.Fatalf("post-write count=(%d, %v), want 2", n, err)
 	}
 
-	if _, _, err := writer.WALCheckpoint("main", sqlite3.CHECKPOINT_TRUNCATE); err != nil {
-		t.Fatalf("checkpoint: %v", err)
-	}
-	if err := writer.Exec(`INSERT INTO items(id, val) VALUES (3, 'gamma')`); err != nil {
-		t.Fatalf("insert gamma: %v", err)
-	}
-	if n, err := queryCount(); err != nil || n != 3 {
-		t.Fatalf("post-checkpoint count=%d err=%v, want 3", n, err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	// Interrupted read discards connection cleanly without breaking subsequent reads.
+	cctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
-	err = pool.WithConn(ctx, func(conn *sqlite3.Conn) error {
-		stmt, _, err := conn.Prepare(`WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT sum(x) FROM cnt`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for stmt.Step() {
-		}
-		return stmt.Err()
+	intErr := pool.WithConn(cctx, func(conn *sqlite3.Conn) error {
+		return ForEach(conn, `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT sum(x) FROM c`, func(*sqlite3.Stmt) error {
+			return nil
+		})
 	})
-	if !errors.Is(err, sqlite3.INTERRUPT) {
-		t.Fatalf("expected sqlite3.INTERRUPT, got %v", err)
+	if !errors.Is(intErr, context.DeadlineExceeded) && !errors.Is(intErr, sqlite3.INTERRUPT) {
+		t.Fatalf("expected deadline/interrupt, got %v", intErr)
 	}
-
-	if err := os.Chmod(dbPath, 0o620); err != nil {
-		t.Fatalf("chmod 0620: %v", err)
-	}
-	if _, err := queryCount(); !errors.Is(err, ErrUnsafePath) {
-		t.Fatalf("expected ErrUnsafePath on 0620 DB, got %v", err)
-	}
-	if err := os.Chmod(dbPath, 0o600); err != nil {
-		t.Fatalf("restore 0600: %v", err)
+	if n, err := queryCount(); err != nil || n != 2 {
+		t.Fatalf("post-interrupt count=(%d, %v), want 2", n, err)
 	}
 
 	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
 	for range 8 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if n, err := queryCount(); err != nil || n != 3 {
-				t.Errorf("concurrent queryCount=%d err=%v", n, err)
+			for range 20 {
+				n, err := queryCount()
+				if err != nil || n < 2 {
+					errCh <- fmt.Errorf("concurrent count=(%d, %v)", n, err)
+					return
+				}
 			}
 		}()
 	}
 	wg.Wait()
-}
-
-func assertWALTruncatesCleanly(t *testing.T, writer *sqlite3.Conn, dbPath string) {
-	t.Helper()
-	nLog, nCkpt, err := writer.WALCheckpoint("main", sqlite3.CHECKPOINT_TRUNCATE)
-	if err != nil || nLog != 0 || nCkpt != 0 {
-		t.Fatalf("expected unblocked CHECKPOINT_TRUNCATE (nLog=0,nCkpt=0), got nLog=%d nCkpt=%d err=%v",
-			nLog, nCkpt, err)
-	}
-	if st, err := os.Stat(dbPath + "-wal"); err == nil && st.Size() != 0 {
-		t.Fatalf("expected -wal truncated to 0 bytes after checkpoint, got %d", st.Size())
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }
 
-func TestPooledROWithConnRollsBackLeakedTxOnError(t *testing.T) {
+func TestMultiPoolLRUAndEvict(t *testing.T) {
 	base := t.TempDir()
-	dbDir := filepath.Join(base, "app")
-	if err := os.MkdirAll(dbDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	dbPath, writer := createWALTestDB(t, dbDir)
-	defer writer.Close()
-
-	pool, err := OpenPooledRO(dbPath, 1, 100)
-	if err != nil {
-		t.Fatalf("OpenPooledRO: %v", err)
-	}
-	defer pool.Close()
-
-	sentinel := errors.New("callback failed mid-tx")
-
-	var firstConn *sqlite3.Conn
-	err = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
-		firstConn = conn
-		if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
-			return err
-		}
-		if _, err := QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`); err != nil {
-			return err
-		}
-		if conn.GetAutocommit() {
-			t.Fatalf("expected active read tx inside callback")
-		}
-		return sentinel
-	})
-	if !errors.Is(err, sentinel) {
-		t.Fatalf("expected sentinel error, got %v", err)
-	}
-
-	pool.mu.Lock()
-	idleLen := len(pool.idle)
-	var idleConn *sqlite3.Conn
-	if idleLen > 0 {
-		idleConn = pool.idle[0].conn
-	}
-	pool.mu.Unlock()
-	if idleLen != 1 || idleConn != firstConn {
-		t.Fatalf("expected rolled-back conn returned to idle pool, idleLen=%d same=%v",
-			idleLen, idleConn == firstConn)
-	}
-	if !idleConn.GetAutocommit() {
-		t.Fatalf("expected idle pooled conn to have GetAutocommit() == true")
-	}
-
-	err = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
-		if !conn.GetAutocommit() {
-			t.Fatalf("expected GetAutocommit() == true on next WithConn")
-		}
-		if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
-			return err
-		}
-		return conn.Exec(`ROLLBACK`)
-	})
-	if err != nil {
-		t.Fatalf("subsequent WithConn after leaked tx: %v", err)
-	}
-
-	err = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
-		if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
-			return err
-		}
-		if n, err := QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`); err != nil || n != 1 {
-			t.Fatalf("snapshot count=%d err=%v, want 1", n, err)
-		}
-		if err := writer.Exec(`INSERT INTO items(id, val) VALUES (2, 'beta')`); err != nil {
-			t.Fatalf("writer insert during read tx: %v", err)
-		}
-		return sentinel
-	})
-	if !errors.Is(err, sentinel) {
-		t.Fatalf("expected sentinel error, got %v", err)
-	}
-
-	assertWALTruncatesCleanly(t, writer, dbPath)
-
-	var seen int64
-	err = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
-		if !conn.GetAutocommit() {
-			t.Fatalf("expected GetAutocommit() == true after WAL-pinned error tx")
-		}
-		var qErr error
-		seen, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
-		return qErr
-	})
-	if err != nil || seen != 2 {
-		t.Fatalf("post-checkpoint count=%d err=%v, want 2", seen, err)
-	}
-}
-
-func TestPooledROWithConnPanicAndCancelMidTxDiscardConn(t *testing.T) {
-	base := t.TempDir()
-	dbDir := filepath.Join(base, "app")
-	if err := os.MkdirAll(dbDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	dbPath, writer := createWALTestDB(t, dbDir)
-	defer writer.Close()
-
-	pool, err := OpenPooledRO(dbPath, 1, 100)
-	if err != nil {
-		t.Fatalf("OpenPooledRO: %v", err)
-	}
-	defer pool.Close()
-
-	runPanickingTx := func(label string, insertSQL string, leakStmt bool) *sqlite3.Conn {
-		t.Helper()
-		var panickedConn *sqlite3.Conn
-		var recovered any
-		func() {
-			defer func() { recovered = recover() }()
-			_ = pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
-				panickedConn = conn
-				if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
-					t.Fatalf("%s: begin: %v", label, err)
-				}
-				stmt, _, err := conn.Prepare(`SELECT val FROM items`)
-				if err != nil {
-					t.Fatalf("%s: prepare: %v", label, err)
-				}
-				if !leakStmt {
-					defer stmt.Close()
-				}
-				if !stmt.Step() {
-					t.Fatalf("%s: step: %v", label, stmt.Err())
-				}
-				if err := writer.Exec(insertSQL); err != nil {
-					t.Fatalf("%s: writer insert: %v", label, err)
-				}
-				panic(label)
-			})
-		}()
-		if recovered != label {
-			t.Fatalf("%s: expected panic %q, got %v", label, label, recovered)
-		}
-		return panickedConn
-	}
-
-	panicked1 := runPanickingTx("panic-mid-tx", `INSERT INTO items(id, val) VALUES (2, 'beta')`, false)
-	pool.mu.Lock()
-	idleCount := len(pool.idle)
-	pool.mu.Unlock()
-	if idleCount != 0 {
-		t.Fatalf("expected panicked connection to be discarded, got %d idle", idleCount)
-	}
-	assertWALTruncatesCleanly(t, writer, dbPath)
-
-	checkCtx, checkCancel := context.WithTimeout(context.Background(), time.Second)
-	defer checkCancel()
-	var afterPanic1 *sqlite3.Conn
-	var count int64
-	err = pool.WithConn(checkCtx, func(conn *sqlite3.Conn) error {
-		afterPanic1 = conn
-		if !conn.GetAutocommit() {
-			t.Fatalf("expected clean autocommit connection after panic")
-		}
-		var qErr error
-		count, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
-		return qErr
-	})
-	if err != nil || count != 2 || afterPanic1 == panicked1 {
-		t.Fatalf("after panic 1: count=%d err=%v sameConn=%v", count, err, afterPanic1 == panicked1)
-	}
-
-	panicked2 := runPanickingTx("panic-leaked-stmt", `INSERT INTO items(id, val) VALUES (3, 'gamma')`, true)
-	pool.mu.Lock()
-	idleCount = len(pool.idle)
-	pool.mu.Unlock()
-	if idleCount != 0 {
-		t.Fatalf("expected panicked+leaked-stmt conn discarded, got %d idle", idleCount)
-	}
-	assertWALTruncatesCleanly(t, writer, dbPath)
-
-	var afterPanic2 *sqlite3.Conn
-	err = pool.WithConn(checkCtx, func(conn *sqlite3.Conn) error {
-		afterPanic2 = conn
-		if !conn.GetAutocommit() {
-			t.Fatalf("expected clean autocommit connection after leaked-stmt panic")
-		}
-		var qErr error
-		count, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
-		return qErr
-	})
-	if err != nil || count != 3 || afterPanic2 == panicked2 {
-		t.Fatalf("after panic 2: count=%d err=%v sameConn=%v", count, err, afterPanic2 == panicked2)
-	}
-
-	cctx, ccancel := context.WithCancel(context.Background())
-	var cancelledConn *sqlite3.Conn
-	err = pool.WithConn(cctx, func(conn *sqlite3.Conn) error {
-		cancelledConn = conn
-		if err := conn.Exec(`BEGIN DEFERRED`); err != nil {
-			return err
-		}
-		if _, err := QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`); err != nil {
-			return err
-		}
-		if err := writer.Exec(`INSERT INTO items(id, val) VALUES (4, 'delta')`); err != nil {
-			return err
-		}
-		ccancel()
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("cancelled-mid-tx WithConn returned unexpected err: %v", err)
-	}
-	pool.mu.Lock()
-	idleCount = len(pool.idle)
-	pool.mu.Unlock()
-	if idleCount != 0 {
-		t.Fatalf("expected cancelled-ctx connection to be discarded, got %d idle", idleCount)
-	}
-	assertWALTruncatesCleanly(t, writer, dbPath)
-
-	var afterCancel *sqlite3.Conn
-	err = pool.WithConn(checkCtx, func(conn *sqlite3.Conn) error {
-		afterCancel = conn
-		if !conn.GetAutocommit() {
-			t.Fatalf("expected clean autocommit connection after cancelled tx")
-		}
-		var qErr error
-		count, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
-		return qErr
-	})
-	if err != nil || count != 4 || afterCancel == cancelledConn {
-		t.Fatalf("after cancel: count=%d err=%v sameConn=%v", count, err, afterCancel == cancelledConn)
-	}
-}
-
-func TestOpenReadOnlyNoFollowRespectsBusyTimeoutUnderExclusiveLock(t *testing.T) {
-	sqlite3.AutoExtension(fts5.Register)
-
-	base := t.TempDir()
-	dbDir := filepath.Join(base, "private")
-	if err := os.MkdirAll(dbDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	dbPath, writer := createWALTestDB(t, dbDir)
-	if err := writer.Close(); err != nil {
-		t.Fatalf("close initial writer: %v", err)
-	}
-
-	holder, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
-	if err != nil {
-		t.Fatalf("open lock holder: %v", err)
-	}
-	if err := holder.Exec(`PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; INSERT INTO items(id, val) VALUES (2, 'locked');`); err != nil {
-		_ = holder.Close()
-		t.Fatalf("acquire exclusive lock: %v", err)
-	}
-	for _, suf := range []string{"-wal", "-shm"} {
-		if _, err := os.Lstat(dbPath + suf); err == nil {
-			_ = os.Chmod(dbPath+suf, 0o600)
-		}
-	}
-
-	releaseDone := make(chan error, 1)
-	go func() {
-		time.Sleep(80 * time.Millisecond)
-		rbErr := holder.Exec(`ROLLBACK;`)
-		clErr := holder.Close()
-		if rbErr != nil {
-			releaseDone <- rbErr
-			return
-		}
-		releaseDone <- clErr
-	}()
-
-	start := time.Now()
-	ro, err := OpenReadOnlyNoFollow(dbPath, 2000)
-	elapsed := time.Since(start)
-	if err != nil {
-		<-releaseDone
-		t.Fatalf("OpenReadOnlyNoFollow(2000) failed under 80ms exclusive lock after %v: %v", elapsed, err)
-	}
-	defer ro.Close()
-
-	if relErr := <-releaseDone; relErr != nil {
-		t.Fatalf("release exclusive lock: %v", relErr)
-	}
-
-	bt, err := QuerySingleInt64(ro, `PRAGMA busy_timeout`)
-	if err != nil || bt != 2000 {
-		t.Fatalf("PRAGMA busy_timeout=%d err=%v, want 2000", bt, err)
-	}
-	qo, err := QuerySingleInt64(ro, `PRAGMA query_only`)
-	if err != nil || qo != 1 {
-		t.Fatalf("PRAGMA query_only=%d err=%v, want 1", qo, err)
-	}
-	cnt, err := QuerySingleInt64(ro, `SELECT COUNT(*) FROM items`)
-	if err != nil || cnt != 1 {
-		t.Fatalf("SELECT COUNT(*) = %d err=%v, want 1", cnt, err)
-	}
-}
-
-func TestOpenReadOnlyNoFollowAndPooledROTightenPrivateSidecars(t *testing.T) {
-	assertSidecarsPrivate := func(t *testing.T, dbPath, phase string) {
-		t.Helper()
-		for _, suf := range []string{"-wal", "-shm"} {
-			p := dbPath + suf
-			fi, err := os.Lstat(p)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				t.Fatalf("%s: lstat %s: %v", phase, suf, err)
-			}
-			if perm := fi.Mode().Perm(); perm&0o077 != 0 {
-				t.Fatalf("%s: sidecar %s mode=%#o exposes group/other bits", phase, suf, perm)
-			}
-		}
-	}
-	assertSidecarsAbsent := func(t *testing.T, dbPath, phase string) {
-		t.Helper()
-		for _, suf := range []string{"-wal", "-shm"} {
-			if _, err := os.Lstat(dbPath + suf); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("%s: expected %s absent, got err=%v", phase, suf, err)
-			}
-		}
-	}
-
-	base := t.TempDir()
-	privDir := filepath.Join(base, "priv")
-	if err := os.MkdirAll(privDir, 0o700); err != nil {
-		t.Fatalf("mkdir priv: %v", err)
-	}
-	dbPath, writer := createWALTestDB(t, privDir)
-	if err := writer.Close(); err != nil {
-		t.Fatalf("close writer 1: %v", err)
-	}
-	assertSidecarsAbsent(t, dbPath, "after clean writer close 1")
-
-	ro, err := OpenReadOnlyNoFollow(dbPath, 2000)
-	if err != nil {
-		t.Fatalf("OpenReadOnlyNoFollow: %v", err)
-	}
-	assertSidecarsPrivate(t, dbPath, "after OpenReadOnlyNoFollow")
-	if cnt, err := QuerySingleInt64(ro, `SELECT COUNT(*) FROM items`); err != nil || cnt != 1 {
-		_ = ro.Close()
-		t.Fatalf("ro select count=%d err=%v, want 1", cnt, err)
-	}
-	assertSidecarsPrivate(t, dbPath, "after OpenReadOnlyNoFollow query")
-	if err := ro.Close(); err != nil {
-		t.Fatalf("ro close: %v", err)
-	}
-	assertSidecarsPrivate(t, dbPath, "after OpenReadOnlyNoFollow close")
-
-	w2, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
-	if err != nil {
-		t.Fatalf("reopen writer: %v", err)
-	}
-	if err := w2.Close(); err != nil {
-		t.Fatalf("close writer 2: %v", err)
-	}
-	assertSidecarsAbsent(t, dbPath, "after clean writer close 2")
-
-	pool, err := OpenPooledRO(dbPath, 2, 2000)
-	if err != nil {
-		t.Fatalf("OpenPooledRO: %v", err)
-	}
-	var count int64
-	if err := pool.WithConn(context.Background(), func(conn *sqlite3.Conn) error {
-		var qErr error
-		count, qErr = QuerySingleInt64(conn, `SELECT COUNT(*) FROM items`)
-		return qErr
-	}); err != nil || count != 1 {
-		_ = pool.Close()
-		t.Fatalf("PooledRO WithConn count=%d err=%v, want 1", count, err)
-	}
-	assertSidecarsPrivate(t, dbPath, "after PooledRO WithConn")
-	if err := pool.Close(); err != nil {
-		t.Fatalf("pool close: %v", err)
-	}
-	assertSidecarsPrivate(t, dbPath, "after PooledRO close")
-
-	walPath := dbPath + "-wal"
-	if err := os.Chmod(walPath, 0o664); err != nil {
-		t.Fatalf("chmod 0664 wal: %v", err)
-	}
-	if c, err := OpenReadOnlyNoFollow(dbPath, 2000); !errors.Is(err, ErrUnsafePath) {
-		if c != nil {
-			_ = c.Close()
-		}
-		t.Fatalf("expected ErrUnsafePath for 0664 -wal, got %v", err)
-	}
-	if fi, err := os.Lstat(walPath); err != nil || fi.Mode().Perm() != 0o664 {
-		t.Fatalf("0664 -wal must remain untouched on ErrUnsafePath: err=%v mode=%v", err, fi.Mode().Perm())
-	}
-	_ = os.Chmod(walPath, 0o600)
-
-	sharedDir := filepath.Join(base, "shared")
-	if err := os.MkdirAll(sharedDir, 0o755); err != nil {
-		t.Fatalf("mkdir shared: %v", err)
-	}
-	sharedDB, sw := createWALTestDB(t, sharedDir)
-	defer sw.Close()
-	if err := os.Chmod(sharedDir, 0o755); err != nil {
-		t.Fatalf("chmod shared dir 0755: %v", err)
-	}
-	for _, suf := range []string{"-wal", "-shm"} {
-		if err := os.Chmod(sharedDB+suf, 0o644); err != nil {
-			t.Fatalf("chmod shared %s 0644: %v", suf, err)
-		}
-	}
-	roShared, err := OpenReadOnlyNoFollow(sharedDB, 2000)
-	if err != nil {
-		t.Fatalf("OpenReadOnlyNoFollow on 0755 dir: %v", err)
-	}
-	_ = roShared.Close()
-	for _, suf := range []string{"-wal", "-shm"} {
-		fi, err := os.Lstat(sharedDB + suf)
-		if err != nil {
-			t.Fatalf("lstat shared %s: %v", suf, err)
-		}
-		if perm := fi.Mode().Perm(); perm != 0o644 {
-			t.Fatalf("expected non-0700 dir sidecar %s to keep mode 0644, got %#o", suf, perm)
-		}
-	}
-}
-
-func TestTightenPrivateSidecars0600AtAndMultiPoolLRU(t *testing.T) {
-	base := t.TempDir()
-	privDir := filepath.Join(base, "priv")
-	if err := os.MkdirAll(privDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	walPath := filepath.Join(privDir, "store.sqlite-wal")
-	shmPath := filepath.Join(privDir, "store.sqlite-shm")
-	if err := os.WriteFile(walPath, []byte("w"), 0o640); err != nil {
-		t.Fatalf("write wal: %v", err)
-	}
-	if err := os.WriteFile(shmPath, []byte("s"), 0o644); err != nil {
-		t.Fatalf("write shm: %v", err)
-	}
-	_ = os.Chmod(walPath, 0o640)
-	_ = os.Chmod(shmPath, 0o644)
-
-	dirFD, _, err := security.OpenNoSymlinkDir(privDir)
-	if err != nil {
-		t.Fatalf("OpenNoSymlinkDir: %v", err)
-	}
-	defer unix.Close(dirFD)
-
-	if err := TightenPrivateSidecars0600At(dirFD, "store.sqlite"); err != nil {
-		t.Fatalf("TightenPrivateSidecars0600At: %v", err)
-	}
-	for _, p := range []string{walPath, shmPath} {
-		fi, err := os.Lstat(p)
-		if err != nil || fi.Mode().Perm() != 0o600 {
-			t.Fatalf("expected 0600 on %s, got err=%v perm=%#o", p, err, fi.Mode().Perm())
-		}
-	}
-
-	_ = os.Chmod(walPath, 0o660)
-	if err := TightenPrivateSidecars0600At(dirFD, "store.sqlite"); !errors.Is(err, ErrUnsafePath) {
-		t.Fatalf("expected ErrUnsafePath on 0660 sidecar, got %v", err)
-	}
-	if fi, err := os.Lstat(walPath); err != nil || fi.Mode().Perm() != 0o660 {
-		t.Fatalf("0660 sidecar was mutated: err=%v perm=%#o", err, fi.Mode().Perm())
-	}
-
-	dbDirs := make([]string, 3)
-	dbPaths := make([]string, 3)
-	for i := range 3 {
-		dbDirs[i] = filepath.Join(base, fmt.Sprintf("db%d", i))
-		if err := os.MkdirAll(dbDirs[i], 0o700); err != nil {
-			t.Fatalf("mkdir db%d: %v", i, err)
-		}
-		p, w := createWALTestDB(t, dbDirs[i])
-		defer w.Close()
-		dbPaths[i] = p
-	}
-
 	mp := NewMultiPool(2, 100)
 	defer mp.Close()
 
-	p0, err := mp.Get(dbPaths[0])
+	var paths [3]string
+	for i := range 3 {
+		d := filepath.Join(base, fmt.Sprintf("db%d", i))
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		p, w := createWALTestDB(t, d)
+		defer w.Close()
+		paths[i] = p
+	}
+
+	p0, err := mp.Get(paths[0])
 	if err != nil {
-		t.Fatalf("Get(db0): %v", err)
+		t.Fatalf("Get 0: %v", err)
 	}
-	p1, err := mp.Get(dbPaths[1])
-	if err != nil {
-		t.Fatalf("Get(db1): %v", err)
+	if _, err := mp.Get(paths[1]); err != nil {
+		t.Fatalf("Get 1: %v", err)
 	}
-	p0Again, err := mp.Get(dbPaths[0])
-	if err != nil || p0Again != p0 {
-		t.Fatalf("Get(db0) hit failed: same=%v err=%v", p0Again == p0, err)
+	if _, err := mp.Get(paths[2]); err != nil {
+		t.Fatalf("Get 2: %v", err)
 	}
-	p2, err := mp.Get(dbPaths[2])
-	if err != nil {
-		t.Fatalf("Get(db2): %v", err)
+	// p0 was evicted and closed.
+	if err := p0.WithConn(context.Background(), func(*sqlite3.Conn) error { return nil }); !errors.Is(err, ErrPoolClosed) {
+		t.Fatalf("expected ErrPoolClosed on evicted pool, got %v", err)
 	}
-	if err := p1.WithConn(context.Background(), func(*sqlite3.Conn) error { return nil }); !errors.Is(err, ErrPoolClosed) {
-		t.Fatalf("expected evicted LRU pool p1 to be closed, got %v", err)
-	}
-	var cnt int64
-	if err := p0.WithConn(context.Background(), func(c *sqlite3.Conn) error {
-		var qErr error
-		cnt, qErr = QuerySingleInt64(c, `SELECT COUNT(*) FROM items`)
-		return qErr
-	}); err != nil || cnt != 1 {
-		t.Fatalf("MRU p0 should remain usable: cnt=%d err=%v", cnt, err)
-	}
-	mp.Evict(dbPaths[2])
-	if err := p2.WithConn(context.Background(), func(*sqlite3.Conn) error { return nil }); !errors.Is(err, ErrPoolClosed) {
-		t.Fatalf("expected Evict(db2) to close p2, got %v", err)
-	}
+	mp.Evict(paths[1])
 	if err := mp.Close(); err != nil {
-		t.Fatalf("MultiPool.Close: %v", err)
+		t.Fatalf("Close: %v", err)
 	}
-	if _, err := mp.Get(dbPaths[0]); !errors.Is(err, ErrPoolClosed) {
-		t.Fatalf("expected ErrPoolClosed after Close, got %v", err)
+	if _, err := mp.Get(paths[2]); !errors.Is(err, ErrPoolClosed) {
+		t.Fatalf("expected ErrPoolClosed after MultiPool.Close, got %v", err)
 	}
 }

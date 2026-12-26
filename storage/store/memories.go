@@ -3,8 +3,14 @@ package store
 import (
 	"fmt"
 
+	"evertrace/storage/sqlite"
 	"github.com/ncruces/go-sqlite3"
 )
+
+const atomSelectCols = `revision_id, atom_id, is_current, parent_revision_id, kind, scope_kind,
+       repository_id, worktree_id, task_id, lifecycle_status, epistemic_status,
+       authority, support_state, subject, predicate, text,
+       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json`
 
 func (tx *Tx) UpsertSemanticDigest(d SemanticDigest) error {
 	if d.SemanticDigestID == "" {
@@ -42,15 +48,15 @@ func (tx *Tx) UpsertSemanticDigest(d SemanticDigest) error {
 func scanSemanticDigest(stmt *sqlite3.Stmt) SemanticDigest {
 	return SemanticDigest{
 		SemanticDigestID: stmt.ColumnText(0),
-		EpisodeID:        scanNullText(stmt, 1),
-		SourceInstanceID: scanNullText(stmt, 2),
+		EpisodeID:        sqlite.ScanNullText(stmt, 1),
+		SourceInstanceID: sqlite.ScanNullText(stmt, 2),
 		Status:           stmt.ColumnText(3),
 		TriggerKind:      stmt.ColumnText(4),
 		FromWatermark:    stmt.ColumnInt64(5),
 		ToWatermark:      stmt.ColumnInt64(6),
-		RepositoryID:     scanNullText(stmt, 7),
-		WorktreeID:       scanNullText(stmt, 8),
-		TaskID:           scanNullText(stmt, 9),
+		RepositoryID:     sqlite.ScanNullText(stmt, 7),
+		WorktreeID:       sqlite.ScanNullText(stmt, 8),
+		TaskID:           sqlite.ScanNullText(stmt, 9),
 		CreatedAtUS:      stmt.ColumnInt64(10),
 		OccurredAtUS:     stmt.ColumnInt64(11),
 		IngestedAtUS:     stmt.ColumnInt64(12),
@@ -90,19 +96,17 @@ func (tx *Tx) UpsertAtom(a Atom) error {
 	if seq == 0 {
 		seq = tx.seq
 	}
+	var prevVit *MemoryVitality
 	if a.IsCurrent {
-		if err := execSQL(tx.conn, `UPDATE atoms SET is_current = 0 WHERE atom_id = ? AND revision_id <> ? AND is_current = 1`,
-			a.AtomID, a.RevisionID); err != nil {
+		if v, err := tx.GetMemoryVitality("atom", a.AtomID); err == nil {
+			prevVit = v
+		}
+		if err := demoteCurrent(tx.conn, "atoms", "atom_id", "revision_id", a.AtomID, a.RevisionID); err != nil {
 			return err
 		}
 	}
-	return execSQL(tx.conn, `
-		INSERT INTO atoms (
-			revision_id, atom_id, is_current, parent_revision_id, kind, scope_kind,
-			repository_id, worktree_id, task_id, lifecycle_status, epistemic_status,
-			authority, support_state, subject, predicate, text,
-			created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	if err := execSQL(tx.conn, `
+		INSERT INTO atoms (`+atomSelectCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(revision_id) DO UPDATE SET
 			is_current       = excluded.is_current,
 			lifecycle_status = excluded.lifecycle_status,
@@ -119,17 +123,19 @@ func (tx *Tx) UpsertAtom(a Atom) error {
 	`, a.RevisionID, a.AtomID, a.IsCurrent, a.ParentRevisionID, a.Kind, a.ScopeKind,
 		a.RepositoryID, a.WorktreeID, a.TaskID, a.LifecycleStatus, a.EpistemicStatus,
 		a.Authority, a.SupportState, a.Subject, a.Predicate, a.Text,
-		a.CreatedAtUS, a.OccurredAtUS, a.IngestedAtUS, seq, a.PayloadJSON)
+		a.CreatedAtUS, a.OccurredAtUS, a.IngestedAtUS, seq, a.PayloadJSON); err != nil {
+		return err
+	}
+	if prevVit != nil {
+		return tx.UpsertMemoryVitality(*prevVit)
+	}
+	return nil
 }
 
 func (r *ReadTx) GetCurrentAtom(atomID string) (*Atom, error) {
-	a, err := queryOne(r.conn, `
-		SELECT revision_id, atom_id, is_current, parent_revision_id, kind, scope_kind,
-		       repository_id, worktree_id, task_id, lifecycle_status, epistemic_status,
-		       authority, support_state, subject, predicate, text,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM atoms WHERE atom_id = ? AND is_current = 1
-	`, func(stmt *sqlite3.Stmt) (Atom, error) { return scanAtom(stmt), nil }, atomID)
+	a, err := queryOne(r.conn,
+		`SELECT `+atomSelectCols+` FROM atoms WHERE atom_id = ? AND is_current = 1`,
+		func(stmt *sqlite3.Stmt) (Atom, error) { return scanAtom(stmt), nil }, atomID)
 	if err != nil {
 		return nil, err
 	}
@@ -140,17 +146,17 @@ func scanAtom(stmt *sqlite3.Stmt) Atom {
 	return Atom{
 		RevisionID:       stmt.ColumnText(0),
 		AtomID:           stmt.ColumnText(1),
-		IsCurrent:        scanBool(stmt, 2),
-		ParentRevisionID: scanNullText(stmt, 3),
+		IsCurrent:        sqlite.ScanBool(stmt, 2),
+		ParentRevisionID: sqlite.ScanNullText(stmt, 3),
 		Kind:             stmt.ColumnText(4),
 		ScopeKind:        stmt.ColumnText(5),
-		RepositoryID:     scanNullText(stmt, 6),
-		WorktreeID:       scanNullText(stmt, 7),
-		TaskID:           scanNullText(stmt, 8),
+		RepositoryID:     sqlite.ScanNullText(stmt, 6),
+		WorktreeID:       sqlite.ScanNullText(stmt, 7),
+		TaskID:           sqlite.ScanNullText(stmt, 8),
 		LifecycleStatus:  stmt.ColumnText(9),
 		EpistemicStatus:  stmt.ColumnText(10),
 		Authority:        stmt.ColumnText(11),
-		SupportState:     scanNullText(stmt, 12),
+		SupportState:     sqlite.ScanNullText(stmt, 12),
 		Subject:          stmt.ColumnText(13),
 		Predicate:        stmt.ColumnText(14),
 		Text:             stmt.ColumnText(15),

@@ -16,6 +16,7 @@ import (
 	"evertrace/core/codec"
 	"evertrace/core/security"
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -126,20 +127,11 @@ type Manager struct {
 	configPath string
 	hooks      ManagerHooks
 
-	serial    sync.Mutex
-	admission sync.RWMutex
-
-	stateMu     sync.Mutex
+	mu          sync.RWMutex
 	active      *EffectiveConfig
 	pendingHash *[32]byte
-
-	observed *observedFile
-
-	cbMu      sync.Mutex
-	callbacks []ReloadCallback
-
-	beforeWriteLockReRead func()
-	beforeRenameReRead    func()
+	observed    *observedFile
+	callbacks   []ReloadCallback
 }
 
 func NewManager(configPath string, initial *EffectiveConfig, hooks ManagerHooks, callbacks ...ReloadCallback) (*Manager, error) {
@@ -166,23 +158,21 @@ func (m *Manager) OnReload(cb ReloadCallback) {
 	if cb == nil {
 		return
 	}
-	m.cbMu.Lock()
+	m.mu.Lock()
 	m.callbacks = append(m.callbacks, cb)
-	m.cbMu.Unlock()
+	m.mu.Unlock()
 }
 
 func (m *Manager) Admit() *EffectiveConfig {
-	m.admission.RLock()
-	m.stateMu.Lock()
+	m.mu.RLock()
 	cfg := m.active
-	m.stateMu.Unlock()
-	m.admission.RUnlock()
+	m.mu.RUnlock()
 	return cfg
 }
 
 func (m *Manager) Status() ([32]byte, *[32]byte) {
-	m.stateMu.Lock()
-	defer m.stateMu.Unlock()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	activeHash := m.active.Hash()
 	var pending *[32]byte
 	if m.pendingHash != nil {
@@ -193,15 +183,12 @@ func (m *Manager) Status() ([32]byte, *[32]byte) {
 }
 
 func (m *Manager) Initialize(ctx context.Context, previousHash *[32]byte) error {
-	m.serial.Lock()
-	defer m.serial.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
 
-	cfg := m.Admit()
+	cfg := m.active
 	input, err := readConfinedConfig(ctx, m.configPath)
-	if err != nil {
-		return ErrReloadInvalid
-	}
-	if !utf8.Valid(input.bytes) {
+	if err != nil || !utf8.Valid(input.bytes) {
 		return ErrReloadInvalid
 	}
 	parsed, err := ParseTOML(string(input.bytes))
@@ -211,10 +198,6 @@ func (m *Manager) Initialize(ctx context.Context, previousHash *[32]byte) error 
 	prev := cfg.Hash()
 	if previousHash != nil {
 		prev = *previousHash
-	}
-	reRead, err := readConfinedConfig(ctx, m.configPath)
-	if err != nil || !observedEqual(reRead, input) {
-		return ErrReloadInvalid
 	}
 	if m.hooks.PublishRuntime != nil {
 		if err := m.hooks.PublishRuntime(ctx, cfg); err != nil {
@@ -241,20 +224,21 @@ func (m *Manager) Initialize(ctx context.Context, previousHash *[32]byte) error 
 // WatchOnce polls the named configuration path (not an opened inode) so atomic renames trigger reload.
 // Returns (nil, nil) if the file has not changed since the last observed state.
 func (m *Manager) WatchOnce(ctx context.Context) (*ReloadResult, error) {
-	m.serial.Lock()
-	defer m.serial.Unlock()
-
+	m.mu.Lock()
 	input, err := readConfinedConfig(ctx, m.configPath)
 	if err != nil {
 		input = nil
 	}
 	if observedEqual(m.observed, input) {
+		m.mu.Unlock()
 		return nil, nil
 	}
-	res, err := m.reloadLocked(ctx, ReloadSourceWatcher, ReloadRequest{Operation: ReloadOperationReload})
+	res, cbs, cfg, err := m.applyInputLocked(ctx, ReloadSourceWatcher, ReloadRequest{Operation: ReloadOperationReload}, input)
+	m.mu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	invokeCallbacks(cbs, cfg)
 	return &res, nil
 }
 
@@ -263,29 +247,32 @@ func (m *Manager) Reload(ctx context.Context, source ReloadSource) (ReloadResult
 }
 
 func (m *Manager) ReloadWithRequestID(ctx context.Context, source ReloadSource, requestID string) (ReloadResult, error) {
-	m.serial.Lock()
-	defer m.serial.Unlock()
-
-	req := ReloadRequest{
-		RequestID: requestID,
-		Operation: ReloadOperationReload,
-	}
+	m.mu.Lock()
+	req := ReloadRequest{RequestID: requestID, Operation: ReloadOperationReload}
 	if replayed, err := m.replayedAudit(ctx, req); err != nil || replayed != nil {
+		m.mu.Unlock()
 		if err != nil {
 			return ReloadResult{}, err
 		}
 		return *replayed, nil
 	}
-	return m.reloadLocked(ctx, source, req)
+	input, err := readConfinedConfig(ctx, m.configPath)
+	if err != nil {
+		input = nil
+	}
+	res, cbs, cfg, err := m.applyInputLocked(ctx, source, req, input)
+	m.mu.Unlock()
+	if err != nil {
+		return ReloadResult{}, err
+	}
+	invokeCallbacks(cbs, cfg)
+	return res, nil
 }
 
 // ReadEditable returns the UTF-8 config text (<=128 KiB) and raw file SHA-256 hex (not EffectiveConfig.Hash()).
 func (m *Manager) ReadEditable(ctx context.Context) (string, string, error) {
 	file, err := readConfinedConfig(ctx, m.configPath)
-	if err != nil {
-		return "", "", ErrReloadInvalid
-	}
-	if len(file.bytes) > MaxEditableConfigBytes || !utf8.Valid(file.bytes) {
+	if err != nil || len(file.bytes) > MaxEditableConfigBytes || !utf8.Valid(file.bytes) {
 		return "", "", ErrReloadInvalid
 	}
 	return string(file.bytes), rawFileSHA256Hex(file.bytes), nil
@@ -305,13 +292,12 @@ func (m *Manager) WriteOptimisticWithSource(
 	if len(source) > MaxEditableConfigBytes || !utf8.ValidString(source) || !codec.IsLowerHex(expectedRawFileSHA256, 64) {
 		return ReloadResult{}, ErrReloadInvalid
 	}
-	if _, err := ParseTOML(source); err != nil {
+	candidate, err := ParseTOML(source)
+	if err != nil {
 		return ReloadResult{}, ErrReloadInvalid
 	}
 
-	m.serial.Lock()
-	defer m.serial.Unlock()
-
+	m.mu.Lock()
 	req := ReloadRequest{
 		RequestID:        requestID,
 		Operation:        ReloadOperationWrite,
@@ -319,6 +305,7 @@ func (m *Manager) WriteOptimisticWithSource(
 		ExpectedFileHash: expectedRawFileSHA256,
 	}
 	if replayed, err := m.replayedAudit(ctx, req); err != nil || replayed != nil {
+		m.mu.Unlock()
 		if err != nil {
 			return ReloadResult{}, err
 		}
@@ -326,79 +313,77 @@ func (m *Manager) WriteOptimisticWithSource(
 	}
 	previous, err := readConfinedConfig(ctx, m.configPath)
 	if err != nil {
+		m.mu.Unlock()
 		return ReloadResult{}, ErrReloadInvalid
 	}
 	if rawFileSHA256Hex(previous.bytes) != expectedRawFileSHA256 {
+		m.mu.Unlock()
 		return ReloadResult{}, ErrReloadConflict
 	}
 
-	parentDir := filepath.Dir(m.configPath)
-	baseName := filepath.Base(m.configPath)
+	obs, err := writeConfigAtomic(m.configPath, []byte(source))
+	if err != nil {
+		m.mu.Unlock()
+		return ReloadResult{}, err
+	}
+	res, cbs, cfg, err := m.applyCandidateLocked(ctx, reloadSource, req, candidate, obs)
+	m.mu.Unlock()
+	if err != nil {
+		return ReloadResult{}, err
+	}
+	invokeCallbacks(cbs, cfg)
+	return res, nil
+}
+
+func writeConfigAtomic(configPath string, data []byte) (*observedFile, error) {
+	parentDir := filepath.Dir(configPath)
+	baseName := filepath.Base(configPath)
 	if baseName == "" || baseName == "." || baseName == "/" {
-		return ReloadResult{}, ErrReloadInvalid
+		return nil, ErrReloadInvalid
 	}
 	parent, err := security.OpenConfinedBasic(parentDir)
 	if err != nil {
-		return ReloadResult{}, ErrReloadInvalid
+		return nil, ErrReloadInvalid
 	}
 	defer func() { _ = parent.Close() }()
 
 	tmpID, err := uuid.NewV7()
 	if err != nil {
-		return ReloadResult{}, ErrReloadInvalid
+		return nil, ErrReloadInvalid
 	}
 	tmpPath := filepath.Join(parent.Path(), fmt.Sprintf(".%s.%s.tmp", baseName, tmpID.String()))
 	targetPath := filepath.Join(parent.Path(), baseName)
 
 	tmpFile, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
-		return ReloadResult{}, ErrReloadInvalid
+		return nil, ErrReloadInvalid
 	}
-	prepareErr := func() error {
+	if err := func() error {
+		defer tmpFile.Close()
 		if err := tmpFile.Chmod(0o600); err != nil {
 			return ErrReloadInvalid
 		}
-		if _, err := tmpFile.Write([]byte(source)); err != nil {
+		if _, err := tmpFile.Write(data); err != nil {
 			return ErrReloadInvalid
 		}
 		if err := tmpFile.Sync(); err != nil {
 			return ErrReloadInvalid
 		}
-		if err := tmpFile.Close(); err != nil {
-			return ErrReloadInvalid
-		}
-		tmpFile = nil
-		if err := parent.RevalidateStable(); err != nil {
-			return ErrReloadInvalid
-		}
-		if m.beforeRenameReRead != nil {
-			m.beforeRenameReRead()
-		}
-		curr, err := readConfinedConfig(ctx, m.configPath)
-		if err != nil {
-			return ErrReloadInvalid
-		}
-		if !observedEqual(curr, previous) {
-			return ErrReloadConflict
-		}
-		return nil
-	}()
-	if tmpFile != nil {
-		_ = tmpFile.Close()
-	}
-	if prepareErr != nil {
+		return tmpFile.Close()
+	}(); err != nil {
 		_ = os.Remove(tmpPath)
-		return ReloadResult{}, prepareErr
+		return nil, ErrReloadInvalid
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return ReloadResult{}, ErrReloadInvalid
+		return nil, ErrReloadInvalid
 	}
-	if dir, err := os.Open(parent.Path()); err == nil {
-		_ = dir.Sync()
-		_ = dir.Close()
+	_ = security.FsyncDir(parent.Path())
+	var st unix.Stat_t
+	if err := security.LstatNoEINTR(targetPath, &st); err != nil {
+		return nil, ErrReloadInvalid
 	}
-	return m.reloadLocked(ctx, reloadSource, req)
+	return &observedFile{identity: security.FileIdentityFromStat(&st), bytes: data}, nil
 }
 
 func (m *Manager) replayedAudit(ctx context.Context, req ReloadRequest) (*ReloadResult, error) {
@@ -433,127 +418,84 @@ func newReloadAudit(
 	return audit
 }
 
-func (m *Manager) reloadLocked(ctx context.Context, source ReloadSource, req ReloadRequest) (ReloadResult, error) {
-	m.stateMu.Lock()
-	old := m.active
-	m.pendingHash = nil
-	m.stateMu.Unlock()
-
-	input, readErr := readConfinedConfig(ctx, m.configPath)
+func (m *Manager) applyInputLocked(
+	ctx context.Context,
+	source ReloadSource,
+	req ReloadRequest,
+	input *observedFile,
+) (ReloadResult, []ReloadCallback, *EffectiveConfig, error) {
 	var candidate *EffectiveConfig
-	if readErr == nil && utf8.Valid(input.bytes) {
+	if input != nil && utf8.Valid(input.bytes) {
 		if parsed, err := ParseTOML(string(input.bytes)); err == nil {
 			candidate = parsed
 		}
 	}
+	return m.applyCandidateLocked(ctx, source, req, candidate, input)
+}
+
+func (m *Manager) applyCandidateLocked(
+	ctx context.Context,
+	source ReloadSource,
+	req ReloadRequest,
+	candidate *EffectiveConfig,
+	input *observedFile,
+) (ReloadResult, []ReloadCallback, *EffectiveConfig, error) {
+	old := m.active
+	m.pendingHash = nil
+
 	if candidate == nil {
 		if m.hooks.CommitAudit != nil {
-			audit := newReloadAudit(
-				req,
-				old.Config().ConfigVersion,
-				old.Hash(),
-				old.Hash(),
-				ReloadOutcomeRejected,
-				source,
-			)
+			audit := newReloadAudit(req, old.Config().ConfigVersion, old.Hash(), old.Hash(), ReloadOutcomeRejected, source)
 			if err := m.hooks.CommitAudit(ctx, audit); err != nil {
-				return ReloadResult{}, err
+				return ReloadResult{}, nil, nil, err
 			}
 		}
-		if readErr == nil {
-			m.observed = input
-		} else {
-			m.observed = nil
-		}
-		return ReloadResult{
-			ActiveHash:  old.Hash(),
-			PendingHash: nil,
-			Outcome:     ReloadOutcomeRejected,
-		}, nil
+		m.observed = input
+		return ReloadResult{ActiveHash: old.Hash(), Outcome: ReloadOutcomeRejected}, nil, nil, nil
 	}
 
 	if candidate.Config().Runtime.DataDir != old.Config().Runtime.DataDir {
 		candHash := candidate.Hash()
 		if m.hooks.CommitAudit != nil {
-			audit := newReloadAudit(
-				req,
-				candidate.Config().ConfigVersion,
-				candHash,
-				old.Hash(),
-				ReloadOutcomeRestartRequired,
-				source,
-			)
+			audit := newReloadAudit(req, candidate.Config().ConfigVersion, candHash, old.Hash(), ReloadOutcomeRestartRequired, source)
 			if err := m.hooks.CommitAudit(ctx, audit); err != nil {
-				return ReloadResult{}, err
+				return ReloadResult{}, nil, nil, err
 			}
 		}
-		m.stateMu.Lock()
 		pendingCopy := candHash
 		m.pendingHash = &pendingCopy
-		m.stateMu.Unlock()
 		m.observed = input
 		resPending := candHash
-		return ReloadResult{
-			ActiveHash:  old.Hash(),
-			PendingHash: &resPending,
-			Outcome:     ReloadOutcomeRestartRequired,
-		}, nil
+		return ReloadResult{ActiveHash: old.Hash(), PendingHash: &resPending, Outcome: ReloadOutcomeRestartRequired}, nil, nil, nil
 	}
 
 	if m.hooks.Prepare != nil {
 		if err := m.hooks.Prepare(ctx, old, candidate); err != nil {
-			return ReloadResult{}, ErrReloadInvalid
+			return ReloadResult{}, nil, nil, ErrReloadInvalid
 		}
-	}
-
-	appliedAudit := newReloadAudit(
-		req,
-		candidate.Config().ConfigVersion,
-		candidate.Hash(),
-		old.Hash(),
-		ReloadOutcomeApplied,
-		source,
-	)
-
-	m.admission.Lock()
-	if m.beforeWriteLockReRead != nil {
-		m.beforeWriteLockReRead()
-	}
-	reRead, err := readConfinedConfig(ctx, m.configPath)
-	if err != nil {
-		m.admission.Unlock()
-		return ReloadResult{}, ErrReloadInvalid
-	}
-	if !observedEqual(reRead, input) {
-		m.admission.Unlock()
-		return ReloadResult{}, ErrReloadConflict
 	}
 	if m.hooks.PublishRuntime != nil {
 		if err := m.hooks.PublishRuntime(ctx, candidate); err != nil {
-			m.admission.Unlock()
-			return ReloadResult{}, ErrReloadInvalid
+			return ReloadResult{}, nil, nil, ErrReloadInvalid
 		}
 	}
 
-	m.stateMu.Lock()
 	m.active = candidate
-	m.stateMu.Unlock()
 	if m.hooks.ApplyConfig != nil {
 		m.hooks.ApplyConfig(candidate)
 	}
 
 	if m.hooks.CommitAudit != nil {
+		appliedAudit := newReloadAudit(req, candidate.Config().ConfigVersion, candidate.Hash(), old.Hash(), ReloadOutcomeApplied, source)
 		if err := m.hooks.CommitAudit(ctx, appliedAudit); err != nil {
 			if m.hooks.RollbackRuntime != nil {
 				_ = m.hooks.RollbackRuntime(ctx, old)
 			}
-			m.stateMu.Lock()
 			m.active = old
-			m.stateMu.Unlock()
 			if m.hooks.ApplyConfig != nil {
 				m.hooks.ApplyConfig(old)
 			}
-			rejectedAudit := ReloadAudit{
+			_ = m.hooks.CommitAudit(ctx, ReloadAudit{
 				Operation:           req.Operation,
 				ConfigVersion:       candidate.Config().ConfigVersion,
 				EffectiveConfigHash: candidate.Hash(),
@@ -561,32 +503,18 @@ func (m *Manager) reloadLocked(ctx context.Context, source ReloadSource, req Rel
 				Outcome:             ReloadOutcomeRejected,
 				Source:              source,
 				Actor:               currentActor(),
-			}
-			_ = m.hooks.CommitAudit(ctx, rejectedAudit)
-			m.admission.Unlock()
-			return ReloadResult{}, err
+			})
+			return ReloadResult{}, nil, nil, err
 		}
 	}
 
-	m.stateMu.Lock()
 	m.pendingHash = nil
-	m.stateMu.Unlock()
 	m.observed = input
-	m.admission.Unlock()
-
-	m.invokeCallbacks(candidate)
-
-	return ReloadResult{
-		ActiveHash:  candidate.Hash(),
-		PendingHash: nil,
-		Outcome:     ReloadOutcomeApplied,
-	}, nil
+	cbs := append([]ReloadCallback(nil), m.callbacks...)
+	return ReloadResult{ActiveHash: candidate.Hash(), Outcome: ReloadOutcomeApplied}, cbs, candidate, nil
 }
 
-func (m *Manager) invokeCallbacks(cfg *EffectiveConfig) {
-	m.cbMu.Lock()
-	cbs := append([]ReloadCallback(nil), m.callbacks...)
-	m.cbMu.Unlock()
+func invokeCallbacks(cbs []ReloadCallback, cfg *EffectiveConfig) {
 	for _, cb := range cbs {
 		cb(cfg)
 	}
@@ -629,6 +557,4 @@ func rawFileSHA256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func currentActor() string {
-	return fmt.Sprintf("uid:%d", os.Getuid())
-}
+func currentActor() string { return fmt.Sprintf("uid:%d", os.Getuid()) }

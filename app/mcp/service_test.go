@@ -222,7 +222,7 @@ type activeWorkChain struct {
 	wsID      model.WorkstreamID
 	epID      model.WorkEpisodeID
 	epRevID   model.RevisionID
-	bindingID model.WorkBindingRevisionID
+	bindingID string
 	opID      model.OperationID
 }
 
@@ -236,7 +236,7 @@ func (e *svcTestEnv) seedActiveWorkChain(
 	taskID, taskRev := model.NewTaskID(), model.NewRevisionID()
 	wsID, wsRev := model.NewWorkstreamID(), model.NewRevisionID()
 	epID, epRev := model.NewWorkEpisodeID(), model.NewRevisionID()
-	opID, bindID := model.NewOperationID(), model.NewWorkBindingRevisionID()
+	opID, bindID := model.NewOperationID(), "wb:"+model.NewRevisionID().String()
 	nowUS := e.clk.Now().UnixMicro()
 
 	ep := model.WorkEpisode{
@@ -276,7 +276,7 @@ func (e *svcTestEnv) seedActiveWorkChain(
 		"canonical_goal": "implement feature", "request_root_refs": []string{"req:root-1"},
 	})
 	bindJSON, _ := json.Marshal(map[string]any{
-		"work_binding_revision_id": bindID.String(), "operation_id": opID.String(),
+		"work_binding_revision_id": bindID, "operation_id": opID.String(),
 		"assignment_status": "resolved", "task_id": taskID.String(),
 		"workstream_id": wsID.String(), "episode_id": epID.String(), "scope_effect_refs": []string{},
 	})
@@ -306,8 +306,8 @@ func (e *svcTestEnv) seedActiveWorkChain(
 		}
 		taskStr, wsStr, epStr := taskID.String(), wsID.String(), epID.String()
 		return tx.UpsertWorkBinding(store.WorkBinding{
-			RecordID: bindID.String(), RecordKind: "work_binding", ObjectID: opID.String(),
-			RevisionID: bindID.String(), Generation: 1, IsCurrent: true,
+			RecordID: bindID, RecordKind: "work_binding", ObjectID: opID.String(),
+			RevisionID: bindID, Generation: 1, IsCurrent: true,
 			PrimaryTaskID: &taskStr, PrimaryWorkstreamID: &wsStr, EpisodeID: &epStr,
 			RepositoryID: repoStr, WorktreeID: wtStr, ResolutionState: "resolved",
 			RecordedAtUS: nowUS, PayloadJSON: string(bindJSON),
@@ -1352,7 +1352,7 @@ func TestLiveReadAuthorizerWriteTxConcurrentWithQuiesceAndClose(t *testing.T) {
 		go func() {
 			<-inWriteTx
 			close(quiesceLaunched)
-			_, err := env.st.QuiesceForBackup(ctx, store.BackupOptions{JobID: "det-fence-inversion", SpaceReserveBytes: 1})
+			_, err := env.st.CreateBackup(ctx, store.BackupOptions{JobID: "det-fence-inversion"})
 			quiesceErrCh <- err
 		}()
 
@@ -1478,8 +1478,8 @@ func TestLiveReadAuthorizerWriteTxConcurrentWithQuiesceAndClose(t *testing.T) {
 		})
 		spawn(1, func(_ int) error {
 			for i := range 6 {
-				_, err := env.st.QuiesceForBackup(runCtx, store.BackupOptions{
-					JobID: "stress-quiesce-" + strconv.Itoa(i), SpaceReserveBytes: 1,
+				_, err := env.st.CreateBackup(runCtx, store.BackupOptions{
+					JobID: "stress-quiesce-" + strconv.Itoa(i),
 				})
 				if err != nil && !errors.Is(err, store.ErrBackupWALBusy) {
 					return err

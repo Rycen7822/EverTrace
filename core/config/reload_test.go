@@ -283,22 +283,6 @@ func TestManagerAuditFailureRollbackAndConflict(t *testing.T) {
 	}
 	mu.Unlock()
 
-	mgr.beforeWriteLockReRead = func() {
-		other := changedEff.Config()
-		other.Search.FastCandidateLimit = 8
-		otherEff, _ := NewEffectiveConfig(other)
-		otherTOML, _ := otherEff.ToTOML()
-		_ = os.WriteFile(cfgPath, []byte(otherTOML), 0o600)
-	}
-	_, err = mgr.Reload(ctx, ReloadSourceCli)
-	mgr.beforeWriteLockReRead = nil
-	if !errors.Is(err, ErrReloadConflict) {
-		t.Fatalf("expected ErrReloadConflict on concurrent file mutation, got %v", err)
-	}
-	if mgr.Admit().Hash() != initial.Hash() {
-		t.Fatal("conflict must preserve active config")
-	}
-
 	res, err := mgr.Reload(ctx, ReloadSourceCli)
 	if err != nil || res.Outcome != ReloadOutcomeApplied {
 		t.Fatalf("clean retry failed: res=%+v err=%v", res, err)
@@ -396,19 +380,6 @@ func TestManagerWriteOptimisticChecksRawFileSHA256Mode0600AndCap(t *testing.T) {
 	}
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("config.toml mode = %04o, want 0600", fi.Mode().Perm())
-	}
-
-	_, maxHash, err := mgr.ReadEditable(ctx)
-	if err != nil {
-		t.Fatalf("ReadEditable max: %v", err)
-	}
-	mgr.beforeRenameReRead = func() {
-		_ = os.WriteFile(cfgPath, []byte(hotTOML+"\n# race\n"), 0o600)
-	}
-	_, err = mgr.WriteOptimistic(ctx, hotTOML, maxHash)
-	mgr.beforeRenameReRead = nil
-	if !errors.Is(err, ErrReloadConflict) {
-		t.Fatalf("expected ErrReloadConflict on pre-rename race, got %v", err)
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

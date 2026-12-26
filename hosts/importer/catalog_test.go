@@ -87,7 +87,7 @@ func newTestHarness(t *testing.T) *testHarness {
 		}
 	}
 
-	key, err := security.LoadOrCreateDeviceKey(filepath.Join(dataDir, "keys"))
+	key, err := security.NewDeviceKeyStore(filepath.Join(dataDir, "keys")).LoadOrCreate()
 	if err != nil {
 		t.Fatalf("LoadOrCreateDeviceKey: %v", err)
 	}

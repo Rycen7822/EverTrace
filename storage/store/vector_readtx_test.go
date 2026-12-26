@@ -246,9 +246,10 @@ func TestStoreOldPinnedReadTxRacingWithWriteTxNeverClobbersArena(t *testing.T) {
 
 	<-pinnedA
 	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
-		if err := tx.DeleteSearchDoc("doc:del1"); err != nil {
+		if _, err := deleteSearchDocsByIDs(tx.conn, []string{"doc:del1"}); err != nil {
 			return err
 		}
+		tx.invalidateVectors = true
 		return tx.UpsertVectors("embed-v1", 4, []vector.UpsertEntry{
 			{DocID: "doc:keep", ContentHash: "hk2", ObjectKind: "atom_revision", Embedding: []float32{1, 0, 0, 0}},
 		}, 20)
@@ -308,7 +309,9 @@ func TestStoreOldPinnedReadTxRacingWithWriteTxNeverClobbersArena(t *testing.T) {
 
 	<-pinnedB
 	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
-		return tx.DeleteSearchDoc("doc:del2")
+		_, err := deleteSearchDocsByIDs(tx.conn, []string{"doc:del2"})
+		tx.invalidateVectors = true
+		return err
 	}); err != nil {
 		close(resumeB)
 		t.Fatalf("Case B WriteTx delete: %v", err)

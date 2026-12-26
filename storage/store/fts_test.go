@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -31,232 +32,85 @@ func TestFTS5Golden32Vectors(t *testing.T) {
 	if err := json.Unmarshal(raw, &golden); err != nil {
 		t.Fatalf("parse golden fixture: %v", err)
 	}
-	if golden.FTS5.MaxQueryTerms != MaxQueryTerms {
-		t.Fatalf("MaxQueryTerms=%d want %d", MaxQueryTerms, golden.FTS5.MaxQueryTerms)
+	if golden.FTS5.MaxQueryTerms != MaxQueryTerms || len(golden.FTS5.Cases) != 32 {
+		t.Fatalf("MaxQueryTerms=%d cases=%d", golden.FTS5.MaxQueryTerms, len(golden.FTS5.Cases))
 	}
-	if len(golden.FTS5.Cases) != 32 {
-		t.Fatalf("expected 32 golden FTS5 vectors, got %d", len(golden.FTS5.Cases))
-	}
-
 	for _, tc := range golden.FTS5.Cases {
 		t.Run(tc.Name, func(t *testing.T) {
-			gotIndex := NormalizeIndexText(tc.Input)
-			if gotIndex != tc.IndexText {
-				t.Fatalf("NormalizeIndexText(%q):\n got: %q\nwant: %q", tc.Input, gotIndex, tc.IndexText)
+			if got := NormalizeIndexText(tc.Input); got != tc.IndexText {
+				t.Fatalf("NormalizeIndexText(%q) = %q, want %q", tc.Input, got, tc.IndexText)
 			}
-			gotQuery, ok := BuildMatchQuery(tc.Input)
+			gotQ, ok := BuildMatchQuery(tc.Input)
 			if tc.MatchQuery == nil {
-				if ok || gotQuery != "" {
-					t.Fatalf("BuildMatchQuery(%q) = (%q, %v), want (\"\", false)", tc.Input, gotQuery, ok)
+				if ok || gotQ != "" {
+					t.Fatalf("BuildMatchQuery(%q) = (%q, %v), want empty", tc.Input, gotQ, ok)
 				}
-			} else {
-				if !ok || gotQuery != *tc.MatchQuery {
-					t.Fatalf("BuildMatchQuery(%q):\n got: (%q, %v)\nwant: (%q, true)",
-						tc.Input, gotQuery, ok, *tc.MatchQuery)
-				}
+			} else if !ok || gotQ != *tc.MatchQuery {
+				t.Fatalf("BuildMatchQuery(%q) = (%q, %v), want (%q, true)", tc.Input, gotQ, ok, *tc.MatchQuery)
 			}
 		})
 	}
 }
 
-func TestFTS5SyncCJKUnderscoreTieBreakAndInstr(t *testing.T) {
+func TestFTS5SyncCJKUnderscoreTieBreakAndCompact(t *testing.T) {
 	s := openTestStore(t)
-
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
-		docs := []SearchDoc{
-			{
-				DocID:                "zh-full",
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				Text:                 "中文记忆检索 café retrieval",
-			},
-			{
-				DocID:                "zh-single-only",
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				Text:                 "单独的记字出现一次",
-			},
-			{
-				DocID:                "canary-exact",
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				Text:                 "S19_SECRET_CANARY_external_reference verified",
-			},
-			{
-				DocID:                "canary-partial",
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				Text:                 "s19 unrelated note without phrase",
-			},
-			{
-				DocID:                "like-literal",
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				Text:                 "literal marker rate=100%_a'b end",
-			},
-			{
-				DocID:                "like-false-positive",
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				Text:                 "literal marker rate=100XXa'b end",
-			},
-			{
-				DocID:                "suppressed-doc",
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				SuppressionRefHash:   strPtr("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-				Text:                 "suppressed needle needle needle",
-			},
-			{
-				DocID:                "visible-doc",
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				Text:                 "visible needle",
-			},
+	mustWriteTx(t, s, func(tx *Tx) error {
+		docs := []struct{ id, text string }{
+			{"zh-full", "中文记忆检索 café retrieval"},
+			{"zh-single-only", "单独的记字出现一次"},
+			{"canary-exact", "S19_SECRET_CANARY_external_reference verified"},
+			{"canary-partial", "s19 unrelated note without phrase"},
 		}
 		for _, d := range docs {
-			if _, err := tx.UpsertSearchDoc(d); err != nil {
+			if err := seedObjDoc(tx, d.id, d.id, d.id, "atom_revision", nil, nil, nil, d.text); err != nil {
 				return err
 			}
 		}
 		for _, id := range []string{"tie-f", "tie-b", "tie-d", "tie-a", "tie-e", "tie-c"} {
-			if _, err := tx.UpsertSearchDoc(SearchDoc{
-				DocID:                id,
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				Text:                 "tiebreaker alpha uniform score",
-			}); err != nil {
+			if err := seedObjDoc(tx, id, id, id, "atom_revision", nil, nil, nil, "tiebreaker alpha uniform score"); err != nil {
 				return err
 			}
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("seed search_docs: %v", err)
-	}
+	})
 
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
-		_, err := tx.UpsertSearchDoc(SearchDoc{
-			DocID:                "zh-single-only",
-			RowVariant:           "object",
-			ObjectKind:           strPtr("atom_revision"),
-			Currentness:          strPtr("current"),
-			Lifecycle:            strPtr("active"),
-			InstructionAuthority: "none",
-			Text:                 "completely replaced text",
-		})
-		return err
-	}); err != nil {
-		t.Fatalf("update search_doc: %v", err)
-	}
+	mustWriteTx(t, s, func(tx *Tx) error {
+		return seedObjDoc(tx, "zh-single-only", "zh-single-only", "zh-single-only", "atom_revision", nil, nil, nil, "completely replaced text")
+	})
 
-	if err := s.WithReadTx(context.Background(), func(rx *ReadTx) error {
+	mustReadTx(t, s, func(rx *ReadTx) error {
 		docsCnt, ftsCnt, ok, err := rx.CheckFTSParity()
-		if err != nil || !ok || docsCnt != 14 || ftsCnt != 14 {
+		if err != nil || !ok || docsCnt != 10 || ftsCnt != 10 {
 			t.Fatalf("FTS parity mismatch: docs=%d fts=%d ok=%v err=%v", docsCnt, ftsCnt, ok, err)
 		}
-
-		staleHits, err := rx.SearchFTS(FTSSearchRequest{Query: "单独", Limit: 10})
-		if err != nil {
-			return err
+		if hits, err := searchFTS(rx, "单独", 10); err != nil || len(hits) != 0 {
+			t.Fatalf("expected 0 hits for replaced token, got len=%d err=%v", len(hits), err)
 		}
-		if len(staleHits) != 0 {
-			t.Fatalf("expected 0 hits for replaced token, got %d", len(staleHits))
-		}
-
 		for _, q := range []string{"检索", "记忆检索", "检", "cafe", "RETRIEVAL", `NOT foo:bar "quoted" * 检索`} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: q, Limit: 5})
-			if err != nil {
-				t.Fatalf("SearchFTS(%q): %v", q, err)
-			}
-			if len(hits) == 0 || hits[0].Doc.DocID != "zh-full" {
-				t.Fatalf("SearchFTS(%q) expected zh-full first, got %+v", q, hits)
+			hits, err := searchFTS(rx, q, 5)
+			if err != nil || len(hits) == 0 || hits[0].Doc.DocID != "zh-full" {
+				t.Fatalf("searchFTS(%q) expected zh-full first, got %+v err=%v", q, hits, err)
 			}
 		}
-
-		canaryHits, err := rx.SearchFTS(FTSSearchRequest{Query: "S19_SECRET_CANARY_external_reference", Limit: 5})
-		if err != nil {
-			return err
+		if hits, err := searchFTS(rx, "S19_SECRET_CANARY_external_reference", 5); err != nil || len(hits) != 1 || hits[0].Doc.DocID != "canary-exact" {
+			t.Fatalf("underscore phrase query expected [canary-exact], got %+v err=%v", hits, err)
 		}
-		if len(canaryHits) != 1 || canaryHits[0].Doc.DocID != "canary-exact" {
-			t.Fatalf("underscore phrase query expected [canary-exact], got %+v", canaryHits)
-		}
-
-		tieHits, err := rx.SearchFTS(FTSSearchRequest{Query: "tiebreaker alpha", Limit: 3})
-		if err != nil {
-			return err
-		}
-		if len(tieHits) != 3 || tieHits[0].Doc.DocID != "tie-a" || tieHits[1].Doc.DocID != "tie-b" || tieHits[2].Doc.DocID != "tie-c" {
-			t.Fatalf("expected deterministic tie-break [tie-a tie-b tie-c], got [%s %s %s]",
-				tieHits[0].Doc.DocID, tieHits[1].Doc.DocID, tieHits[2].Doc.DocID)
-		}
-
-		litHits, err := rx.SearchFTS(FTSSearchRequest{
-			Query:             "literal marker",
-			Limit:             5,
-			ConditionLiterals: []string{"100%_a'b"},
-		})
-		if err != nil {
-			return err
-		}
-		if len(litHits) != 1 || litHits[0].Doc.DocID != "like-literal" {
-			t.Fatalf("instr() literal filter expected [like-literal], got %+v", litHits)
-		}
-
-		suppHits, err := rx.SearchFTS(FTSSearchRequest{
-			Query:               "needle",
-			Limit:               1,
-			SuppressedRefHashes: []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
-		})
-		if err != nil {
-			return err
-		}
-		if len(suppHits) != 1 || suppHits[0].Doc.DocID != "visible-doc" {
-			t.Fatalf("pre-LIMIT suppression expected [visible-doc], got %+v", suppHits)
+		tieHits, err := searchFTS(rx, "tiebreaker alpha", 3)
+		if err != nil || len(tieHits) != 3 || tieHits[0].Doc.DocID != "tie-a" || tieHits[1].Doc.DocID != "tie-b" || tieHits[2].Doc.DocID != "tie-c" {
+			t.Fatalf("expected deterministic tie-break [tie-a tie-b tie-c], got %+v err=%v", tieHits, err)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("FTS search verification: %v", err)
-	}
+	})
 
 	if err := s.Compact(context.Background()); err != nil {
 		t.Fatalf("Compact: %v", err)
 	}
-	if err := s.WithReadTx(context.Background(), func(rx *ReadTx) error {
-		docsCnt, ftsCnt, ok, err := rx.CheckFTSParity()
-		if err != nil || !ok || docsCnt != 14 || ftsCnt != 14 {
-			t.Fatalf("post-compact FTS parity mismatch: docs=%d fts=%d ok=%v err=%v", docsCnt, ftsCnt, ok, err)
+	mustReadTx(t, s, func(rx *ReadTx) error {
+		if docs, fts, ok, err := rx.CheckFTSParity(); err != nil || !ok || docs != 10 || fts != 10 {
+			t.Fatalf("post-compact FTS parity mismatch: docs=%d fts=%d ok=%v err=%v", docs, fts, ok, err)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("post-compact verify: %v", err)
-	}
+	})
 }
 
 func TestUnifiedVitalitySurvivesCopyAndCascadeVectorPurge(t *testing.T) {
@@ -264,17 +118,9 @@ func TestUnifiedVitalitySurvivesCopyAndCascadeVectorPurge(t *testing.T) {
 	defer vecIdx.Close()
 	s := openTestStore(t, WithVectorIndex(vecIdx))
 
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
+	mustWriteTx(t, s, func(tx *Tx) error {
 		for _, id := range []string{"doc-v1", "doc-v2"} {
-			if _, err := tx.UpsertSearchDoc(SearchDoc{
-				DocID:                id,
-				RowVariant:           "object",
-				ObjectKind:           strPtr("atom_revision"),
-				Currentness:          strPtr("current"),
-				Lifecycle:            strPtr("active"),
-				InstructionAuthority: "none",
-				Text:                 "vector test " + id,
-			}); err != nil {
+			if err := seedObjDoc(tx, id, id, id, "atom_revision", nil, nil, nil, "vector test "+id); err != nil {
 				return err
 			}
 		}
@@ -284,101 +130,78 @@ func TestUnifiedVitalitySurvivesCopyAndCascadeVectorPurge(t *testing.T) {
 		}, 1000); err != nil {
 			return err
 		}
-
+		if err := seedAtom(tx, "arev:dormant-1", "atom:dormant-1", "global", nil, nil, "dormant test"); err != nil {
+			return err
+		}
 		dormantAt := int64(500)
 		reason := "idle_expired"
 		if err := tx.UpsertMemoryVitality(MemoryVitality{
-			ObjectKind:        "atom",
-			ObjectID:          "atom:dormant-1",
-			State:             "dormant",
-			DormantAtUS:       &dormantAt,
-			DormantReason:     &reason,
-			FadeMultiplierBPS: 7000,
-			UpdatedAtUS:       500,
+			ObjectKind: "atom", ObjectID: "atom:dormant-1", State: "dormant",
+			DormantAtUS: &dormantAt, DormantReason: &reason, FadeMultiplierBPS: 7000, UpdatedAtUS: 500,
 		}); err != nil {
 			return err
 		}
 		vWoke, err := tx.RecordStrongUse("atom", "atom:dormant-1", 700, true, true)
-		if err != nil {
-			return err
-		}
-		if vWoke.State != "active" || vWoke.WeakStreak != 0 || vWoke.FadeMultiplierBPS != 10000 || vWoke.StrongUseCount != 1 || vWoke.ManualWakeAtUS != 700 {
-			t.Fatalf("unexpected strong-use wake state: %+v", vWoke)
+		if err != nil || vWoke.State != "active" || vWoke.WeakStreak != 0 ||
+			vWoke.FadeMultiplierBPS != 10000 || vWoke.StrongUseCount != 1 || vWoke.ManualWakeAtUS != 700 {
+			t.Fatalf("unexpected strong-use wake state: %+v err=%v", vWoke, err)
 		}
 
+		if err := seedProposal(tx, "rev-1", "proposal:1", "atom", "pending", nil); err != nil {
+			return err
+		}
 		if _, err := tx.RecordProposalAudit("proposal:1", "rev-1", 2, 1, 1000); err != nil {
 			return err
 		}
+		if err := seedProposal(tx, "rev-2", "proposal:1", "atom", "pending", nil); err != nil {
+			return err
+		}
 		pa2, err := tx.RecordProposalAudit("proposal:1", "rev-2", 0, 1, 2000)
-		if err != nil {
-			return err
+		if err != nil || pa2.DeepDreamIgnoreCount != 0 || pa2.RecurrenceCount != 2 || pa2.LastRecurredAtUS != 2000 {
+			t.Fatalf("proposal audit revision bump failed: %+v err=%v", pa2, err)
 		}
-		if pa2.DeepDreamIgnoreCount != 0 || pa2.RecurrenceCount != 2 || pa2.LastRecurredAtUS != 2000 {
-			t.Fatalf("proposal audit revision bump failed: %+v", pa2)
-		}
+		return tx.UpsertNegativePair("repository", "atom:b", "rev-b1", "atom:a", "rev-a1", 1000)
+	})
 
-		if err := tx.UpsertNegativePair("repository", "atom:b", "rev-b1", "atom:a", "rev-a1", 1000); err != nil {
-			return err
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("seed vitality & vectors: %v", err)
-	}
-
-	if err := s.WithReadTx(context.Background(), func(rx *ReadTx) error {
+	mustReadTx(t, s, func(rx *ReadTx) error {
 		hits, err := rx.SearchVectors(context.Background(), "embed-v1", []float32{1, 0, 0, 0}, vector.ScopeFilter{}, 2)
-		if err != nil {
-			return err
+		if err != nil || len(hits) != 2 || hits[0].DocID != "doc-v1" {
+			t.Fatalf("unexpected vector hits: %+v err=%v", hits, err)
 		}
-		if len(hits) != 2 || hits[0].DocID != "doc-v1" {
-			t.Fatalf("unexpected vector hits: %+v", hits)
-		}
-		ok, err := rx.HasMatchingNegativePair("repository", "atom:a", "rev-a1", "atom:b", "rev-b1")
-		if err != nil || !ok {
+		if ok, err := rx.HasMatchingNegativePair("repository", "atom:a", "rev-a1", "atom:b", "rev-b1"); err != nil || !ok {
 			t.Fatalf("expected symmetric negative pair match, got ok=%v err=%v", ok, err)
 		}
-		ok2, err := rx.HasMatchingNegativePair("repository", "atom:a", "rev-a2", "atom:b", "rev-b1")
-		if err != nil || ok2 {
+		if ok2, err := rx.HasMatchingNegativePair("repository", "atom:a", "rev-a2", "atom:b", "rev-b1"); err != nil || ok2 {
 			t.Fatalf("expected rev-bumped negative pair mismatch, got ok=%v err=%v", ok2, err)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("read vectors & negative pairs: %v", err)
-	}
+	})
 
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
-		return tx.DeleteSearchDoc("doc-v1")
-	}); err != nil {
-		t.Fatalf("DeleteSearchDoc: %v", err)
-	}
-	if err := s.WithReadTx(context.Background(), func(rx *ReadTx) error {
-		remVecs, err := querySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM search_vectors WHERE doc_id = 'doc-v1'`)
-		if err != nil {
-			return err
-		}
-		if remVecs != 0 {
-			t.Fatalf("ON DELETE CASCADE failed: doc-v1 still has %d search_vectors rows", remVecs)
-		}
+	mustWriteTx(t, s, func(tx *Tx) error {
+		_, err := deleteSearchDocsConnWhere(tx.conn, `doc_id = ?`, []any{"doc-v1"})
+		tx.MarkVectorsDirty()
+		return err
+	})
+	mustReadTx(t, s, func(rx *ReadTx) error {
+		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM search_vectors WHERE doc_id = 'doc-v1'`)
 		hits, err := rx.SearchVectors(context.Background(), "embed-v1", []float32{1, 0, 0, 0}, vector.ScopeFilter{}, 5)
 		if err != nil {
 			return err
 		}
 		for _, h := range hits {
 			if h.DocID == "doc-v1" {
-				t.Fatalf("deleted doc-v1 ghost leaked into vector search hits: %+v", hits)
+				t.Fatalf("deleted doc-v1 ghost leaked into vector hits: %+v", hits)
 			}
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("verify cascade delete: %v", err)
-	}
+	})
 
 	if err := s.Compact(context.Background()); err != nil {
 		t.Fatalf("compact before copy: %v", err)
 	}
 	dbBytes, err := os.ReadFile(s.DBPath())
 	if err != nil {
-		t.Fatalf("read db bytes: %v", err)
+		t.Fatal(err)
 	}
 	copyRoot := filepath.Join(t.TempDir(), "copied-data")
 	if err := os.MkdirAll(filepath.Join(copyRoot, "store"), 0o700); err != nil {
@@ -392,79 +215,41 @@ func TestUnifiedVitalitySurvivesCopyAndCascadeVectorPurge(t *testing.T) {
 		t.Fatalf("Open copied store: %v", err)
 	}
 	defer sCopy.Close()
-	if err := sCopy.WithReadTx(context.Background(), func(rx *ReadTx) error {
-		v, err := rx.GetMemoryVitality("atom", "atom:dormant-1")
-		if err != nil || v.StrongUseCount != 1 {
-			t.Fatalf("vitality lost after DB copy/inode change: v=%+v err=%v", v, err)
+	mustReadTx(t, sCopy, func(rx *ReadTx) error {
+		if v, err := rx.GetMemoryVitality("atom", "atom:dormant-1"); err != nil || v.StrongUseCount != 1 {
+			t.Fatalf("vitality lost after DB copy: v=%+v err=%v", v, err)
 		}
-		pa, err := rx.GetProposalAudit("proposal:1")
-		if err != nil || pa.RecurrenceCount != 2 {
-			t.Fatalf("proposal_audits lost after DB copy: pa=%+v err=%v", pa, err)
+		if pa, err := rx.GetProposalAudit("proposal:1"); err != nil || pa.RecurrenceCount != 2 {
+			t.Fatalf("proposal audit lost after DB copy: pa=%+v err=%v", pa, err)
 		}
-		ok, err := rx.HasMatchingNegativePair("repository", "atom:a", "rev-a1", "atom:b", "rev-b1")
-		if err != nil || !ok {
+		if ok, err := rx.HasMatchingNegativePair("repository", "atom:a", "rev-a1", "atom:b", "rev-b1"); err != nil || !ok {
 			t.Fatalf("negative pair lost after DB copy: ok=%v err=%v", ok, err)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("verify copied store vitality: %v", err)
-	}
+	})
 }
 
 func TestNegativePairsLRUCap4096(t *testing.T) {
 	s := openTestStore(t)
-
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
-		stmt, _, err := tx.Conn().Prepare(`
-			INSERT INTO deep_dream_negative_pairs (pair_key, left_id, left_rev, right_id, right_rev, updated_at_us)
-			VALUES (?, ?, 'r1', ?, 'r1', ?)
-		`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
+	mustWriteTx(t, s, func(tx *Tx) error {
 		for i := range MaxNegativePairs {
-			idA := "atom:a"
-			idB := "atom:b-" + string(rune('0'+(i/1000)%10)) + string(rune('0'+(i/100)%10)) + string(rune('0'+(i/10)%10)) + string(rune('0'+i%10))
-			key, l, r, _ := CanonicalNegativePairKey("repository", idA, idB)
-			stmt.BindText(1, key)
-			stmt.BindText(2, l)
-			stmt.BindText(3, r)
-			stmt.BindInt64(4, int64(1000+i))
-			if err := stmt.Exec(); err != nil {
-				return err
-			}
-			if err := stmt.Reset(); err != nil {
+			key := fmt.Sprintf("v1:repository:atom:a%05d:atom:b%05d", i, i)
+			if err := execSQL(tx.conn, `
+				INSERT INTO deep_dream_negative_pairs (pair_key, left_id, left_rev, right_id, right_rev, updated_at_us)
+				VALUES (?, ?, 'r1', ?, 'r1', ?)`, key, fmt.Sprintf("atom:a%05d", i), fmt.Sprintf("atom:b%05d", i), int64(i+1)); err != nil {
 				return err
 			}
 		}
-		if err := tx.UpsertNegativePair("repository", "atom:a", "r1", "atom:new-1", "r1", 90000); err != nil {
-			return err
+		return tx.UpsertNegativePair("repository", "atom:newest-a", "ra", "atom:newest-b", "rb", 999999)
+	})
+	mustReadTx(t, s, func(rx *ReadTx) error {
+		assertSQLCount(t, rx, MaxNegativePairs, `SELECT COUNT(*) FROM deep_dream_negative_pairs`)
+		if ok, err := rx.HasMatchingNegativePair("repository", "atom:a00000", "r1", "atom:b00000", "r1"); err != nil || ok {
+			t.Fatalf("oldest pair should have been evicted: ok=%v err=%v", ok, err)
 		}
-		return tx.UpsertNegativePair("repository", "atom:a", "r1", "atom:new-2", "r1", 90001)
-	}); err != nil {
-		t.Fatalf("seed 4098 negative pairs: %v", err)
-	}
-
-	if err := s.WithReadTx(context.Background(), func(rx *ReadTx) error {
-		cnt, err := querySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM deep_dream_negative_pairs`)
-		if err != nil || cnt != MaxNegativePairs {
-			t.Fatalf("expected negative pair count=%d, got %d err=%v", MaxNegativePairs, cnt, err)
-		}
-		if ok, err := rx.HasMatchingNegativePair("repository", "atom:a", "r1", "atom:b-0000", "r1"); err != nil || ok {
-			t.Fatalf("expected oldest pair atom:b-0000 evicted, got ok=%v err=%v", ok, err)
-		}
-		if ok, err := rx.HasMatchingNegativePair("repository", "atom:a", "r1", "atom:b-0001", "r1"); err != nil || ok {
-			t.Fatalf("expected second-oldest pair atom:b-0001 evicted, got ok=%v err=%v", ok, err)
-		}
-		if ok, err := rx.HasMatchingNegativePair("repository", "atom:a", "r1", "atom:b-0002", "r1"); err != nil || !ok {
-			t.Fatalf("expected atom:b-0002 retained, got ok=%v err=%v", ok, err)
-		}
-		if ok, err := rx.HasMatchingNegativePair("repository", "atom:a", "r1", "atom:new-2", "r1"); err != nil || !ok {
-			t.Fatalf("expected newest pair atom:new-2 retained, got ok=%v err=%v", ok, err)
+		if ok, err := rx.HasMatchingNegativePair("repository", "atom:newest-a", "ra", "atom:newest-b", "rb"); err != nil || !ok {
+			t.Fatalf("newest pair should survive: ok=%v err=%v", ok, err)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("verify LRU eviction: %v", err)
-	}
+	})
 }

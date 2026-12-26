@@ -249,6 +249,9 @@ func TestProposalAuditUpsertAndQuotaHelpers(t *testing.T) {
 	ctx := context.Background()
 
 	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		if err := seedProposal(tx, "prev:m1", "prop:m1", "atom", "pending", nil); err != nil {
+			return err
+		}
 		return tx.UpsertProposalAudit(ProposalAudit{
 			ProposalID: "prop:m1", ProposalRevisionID: "prev:m1",
 			DeepDreamIgnoreCount: 3, RecurrenceCount: 2, LastRecurredAtUS: 500, UpdatedAtUS: 600,

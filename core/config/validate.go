@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"math"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -18,6 +19,11 @@ var (
 	ErrUnsupportedCanonicalType = errors.New("configuration contains an unsupported canonical value")
 )
 
+type u64Bound struct {
+	val, min, max uint64
+	field         string
+}
+
 func Validate(cfg *ConfigFile) error {
 	if cfg == nil {
 		return fieldError(ErrInvalidField, "config")
@@ -25,264 +31,135 @@ func Validate(cfg *ConfigFile) error {
 	if cfg.ConfigVersion != ConfigVersionV1 {
 		return fieldError(ErrInvalidField, "config_version")
 	}
-
 	if err := validateDataDir(cfg.Runtime.DataDir); err != nil {
 		return err
 	}
-	if !cfg.Runtime.LogLevel.Valid() {
-		return fieldError(ErrInvalidField, "runtime.log_level")
-	}
-
-	if err := rangeDuration(cfg.Dreaming.IdleAfter, 300, 86_400, "dreaming.idle_after"); err != nil {
-		return err
-	}
-	if err := rangeDuration(cfg.Dreaming.IntegritySweepInterval, 3_600, 604_800, "dreaming.integrity_sweep_interval"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Dreaming.MaxLlmTasksPerRun), 0, 16, "dreaming.max_llm_tasks_per_run"); err != nil {
-		return err
-	}
-	if err := rangeDuration(cfg.Dreaming.MaxWallTime, 60, 86_400, "dreaming.max_wall_time"); err != nil {
-		return err
-	}
-	if err := rangeDuration(cfg.Dreaming.DeepInterval, 60, 2_592_000, "dreaming.deep_interval"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Dreaming.DeepMinDelta), 1, 10_000, "dreaming.deep_min_delta"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Dreaming.DeepMaxClustersPerRun), 1, 32, "dreaming.deep_max_clusters_per_run"); err != nil {
-		return err
-	}
-	if !cfg.Dreaming.ProcedureDistillationMode.Valid() {
-		return fieldError(ErrInvalidField, "dreaming.procedure_distillation_mode")
-	}
-	if err := validateForgettingConfig(&cfg.Dreaming); err != nil {
-		return err
-	}
-
-	if !cfg.GlobalPromotion.Atom.Valid() {
-		return fieldError(ErrInvalidField, "global_promotion.atom")
-	}
-	if !cfg.GlobalPromotion.Procedure.Valid() {
-		return fieldError(ErrInvalidField, "global_promotion.procedure")
-	}
-	if !cfg.GlobalPromotion.CoreMembership.Valid() {
-		return fieldError(ErrInvalidField, "global_promotion.core_membership")
-	}
-
-	if err := rangeU64(uint64(cfg.Search.SearchTokenBudget), 0, 1_200, "search.search_token_budget"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Search.GetTokenBudget), 0, 2_400, "search.get_token_budget"); err != nil {
-		return err
-	}
-	if !cfg.Search.DefaultMode.Valid() {
-		return fieldError(ErrInvalidField, "search.default_mode")
-	}
-	if err := rangeU64(uint64(cfg.Search.FastCandidateLimit), 1, 10, "search.fast_candidate_limit"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Search.DeepCandidateLimit), 1, 16, "search.deep_candidate_limit"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Search.DeepMaxRounds), 1, 2, "search.deep_max_rounds"); err != nil {
-		return err
-	}
-
-	if err := rangeU64(uint64(cfg.SessionImport.MaxBodyImportMiBPerRun), 16, 2_048, "session_import.max_body_import_mib_per_run"); err != nil {
-		return err
-	}
-	if err := validateSessionImportPaths(cfg.SessionImport.IncludePaths, "session_import.include_paths"); err != nil {
-		return err
-	}
-	if err := validateSessionImportPaths(cfg.SessionImport.ExcludePaths, "session_import.exclude_paths"); err != nil {
-		return err
-	}
-
-	if err := rangeDuration(cfg.Recovery.CaptureTimeout, 1, 120, "recovery.capture_timeout"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Recovery.MaxBundleMiB), 16, 4_096, "recovery.max_bundle_mib"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Recovery.MaxUntrackedFileMiB), 1, 1_024, "recovery.max_untracked_file_mib"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Recovery.MaxUntrackedTotalMiB), 1, 4_096, "recovery.max_untracked_total_mib"); err != nil {
-		return err
-	}
-	if cfg.Recovery.MaxUntrackedTotalMiB > cfg.Recovery.MaxBundleMiB {
-		return fieldError(ErrInvalidRelation, "recovery.max_untracked_total_mib <= recovery.max_bundle_mib")
-	}
-
-	if err := rangeU64(uint64(cfg.Segmentation.BatchMessages), 2, 64, "segmentation.batch_messages"); err != nil {
-		return err
-	}
-	if err := rangeDuration(cfg.Segmentation.QuietWindow, 30, 3_600, "segmentation.quiet_window"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Segmentation.MaxBufferMessages), 8, 128, "segmentation.max_buffer_messages"); err != nil {
-		return err
-	}
-	if cfg.Segmentation.MaxBufferMessages < cfg.Segmentation.BatchMessages {
-		return fieldError(ErrInvalidRelation, "segmentation.max_buffer_messages >= segmentation.batch_messages")
-	}
-
-	if err := cfg.Embedding.BaseURL.Validate(); err != nil {
-		return fieldError(ErrInvalidField, "embedding.base_url")
-	}
-	if err := validateShortText(cfg.Embedding.Model, "embedding.model"); err != nil {
-		return err
-	}
-	if cfg.Embedding.APIKeyEnv != "" {
-		if err := validateEnvName(cfg.Embedding.APIKeyEnv, "embedding.api_key_env"); err != nil {
-			return err
+	for _, e := range []struct {
+		ok    bool
+		field string
+	}{
+		{cfg.Runtime.LogLevel.Valid(), "runtime.log_level"},
+		{cfg.Dreaming.ProcedureDistillationMode.Valid(), "dreaming.procedure_distillation_mode"},
+		{cfg.GlobalPromotion.CoreMembership.Valid(), "global_promotion.core_membership"},
+		{cfg.Search.DefaultMode.Valid(), "search.default_mode"},
+		{cfg.Llm.ReasoningEffort == nil || cfg.Llm.ReasoningEffort.Valid(), "llm.reasoning_effort"},
+		{cfg.Llm.EpisodeEnrichment.Valid(), "llm.episode_enrichment"},
+	} {
+		if !e.ok {
+			return fieldError(ErrInvalidField, e.field)
 		}
 	}
-	if err := ValidateExtraHeaders(cfg.Embedding.ExtraHeaders, "embedding.extra_headers"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Embedding.Dimensions), 64, 4_096, "embedding.dimensions"); err != nil {
-		return err
-	}
-	if err := rangeDuration(cfg.Embedding.Timeout, 1, 120, "embedding.timeout"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Embedding.BatchSize), 1, 64, "embedding.batch_size"); err != nil {
-		return err
-	}
-	if err := positiveU64(uint64(cfg.Embedding.DailyCallBudget), "embedding.daily_call_budget"); err != nil {
-		return err
-	}
 
-	if err := cfg.Rerank.BaseURL.Validate(); err != nil {
-		return fieldError(ErrInvalidField, "rerank.base_url")
-	}
-	if err := validateShortText(cfg.Rerank.Model, "rerank.model"); err != nil {
-		return err
-	}
-	if cfg.Rerank.APIKeyEnv != "" {
-		if err := validateEnvName(cfg.Rerank.APIKeyEnv, "rerank.api_key_env"); err != nil {
-			return err
-		}
-	}
-	if err := ValidateExtraHeaders(cfg.Rerank.ExtraHeaders, "rerank.extra_headers"); err != nil {
-		return err
-	}
-	if err := rangeDuration(cfg.Rerank.Timeout, 1, 30, "rerank.timeout"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Rerank.TopN), 1, 32, "rerank.top_n"); err != nil {
-		return err
-	}
-
-	if err := validateShortText(cfg.Llm.Provider, "llm.provider"); err != nil {
-		return err
-	}
-	if err := cfg.Llm.BaseURL.Validate(); err != nil {
-		return fieldError(ErrInvalidField, "llm.base_url")
-	}
-	if err := validateShortText(cfg.Llm.Model, "llm.model"); err != nil {
-		return err
-	}
-	if cfg.Llm.ReasoningEffort != nil && !cfg.Llm.ReasoningEffort.Valid() {
-		return fieldError(ErrInvalidField, "llm.reasoning_effort")
-	}
-	if err := ValidateExtraHeaders(cfg.Llm.ExtraHeaders, "llm.extra_headers"); err != nil {
-		return err
-	}
-	if err := validateEnvName(cfg.Llm.APIKeyEnv, "llm.api_key_env"); err != nil {
-		return err
-	}
-	if err := rangeDuration(cfg.Llm.Timeout, 1, 600, "llm.timeout"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Llm.MaxConcurrency), 1, 8, "llm.max_concurrency"); err != nil {
-		return err
-	}
-	if !cfg.Llm.EpisodeEnrichment.Valid() {
-		return fieldError(ErrInvalidField, "llm.episode_enrichment")
-	}
+	d := &cfg.Dreaming
 	enrichmentMin := uint64(0)
 	if cfg.Llm.EpisodeEnrichment == EpisodeEnrichmentAdaptive {
 		enrichmentMin = 1
 	}
-	if err := rangeU64(uint64(cfg.Llm.MaxEpisodeEnrichments), enrichmentMin, 4, "llm.max_episode_enrichments"); err != nil {
-		return err
+	bounds := []u64Bound{
+		{d.IdleAfter.Seconds(), 300, 86_400, "dreaming.idle_after"},
+		{d.IntegritySweepInterval.Seconds(), 3_600, 604_800, "dreaming.integrity_sweep_interval"},
+		{uint64(d.MaxLlmTasksPerRun), 0, 16, "dreaming.max_llm_tasks_per_run"},
+		{d.MaxWallTime.Seconds(), 60, 86_400, "dreaming.max_wall_time"},
+		{d.DeepInterval.Seconds(), 60, 2_592_000, "dreaming.deep_interval"},
+		{uint64(d.DeepMinDelta), 1, 10_000, "dreaming.deep_min_delta"},
+		{uint64(d.DeepMaxClustersPerRun), 1, 32, "dreaming.deep_max_clusters_per_run"},
+		{d.ForgettingSweepInterval.Seconds(), 60, 2_592_000, "dreaming.forgetting_sweep_interval"},
+		{d.ForgettingProposalExpireAfter.Seconds(), 3_600, 31_536_000, "dreaming.forgetting_proposal_expire_after"},
+		{uint64(d.ForgettingProposalMaxDefers), 1, 32, "dreaming.forgetting_proposal_max_defers"},
+		{d.ForgettingEphemeralDormantAfter.Seconds(), 3_600, 31_536_000, "dreaming.forgetting_ephemeral_dormant_after"},
+		{d.ForgettingProbationaryDormantAfter.Seconds(), 3_600, 31_536_000, "dreaming.forgetting_probationary_dormant_after"},
+		{d.ForgettingAtomFadeAfter.Seconds(), 3_600, 31_536_000, "dreaming.forgetting_atom_fade_after"},
+		{uint64(d.ForgettingFadeMaxPenaltyPct), 0, 50, "dreaming.forgetting_fade_max_penalty_pct"},
+		{d.ForgettingAtomDormantAfter.Seconds(), 3_600, 31_536_000, "dreaming.forgetting_atom_dormant_after"},
+		{d.ForgettingAtomExtendedDormantAfter.Seconds(), 3_600, 31_536_000, "dreaming.forgetting_atom_extended_dormant_after"},
+		{uint64(d.ForgettingAtomExtensionMinStrongUses), 1, 1_000, "dreaming.forgetting_atom_extension_min_strong_uses"},
+		{d.ForgettingWeakRefreshBonus.Seconds(), 60, 2_592_000, "dreaming.forgetting_weak_refresh_bonus"},
+		{uint64(d.ForgettingWeakRefreshMaxStreak), 0, 32, "dreaming.forgetting_weak_refresh_max_streak"},
+		{uint64(cfg.Search.SearchTokenBudget), 0, 1_200, "search.search_token_budget"},
+		{uint64(cfg.Search.GetTokenBudget), 0, 2_400, "search.get_token_budget"},
+		{uint64(cfg.Search.FastCandidateLimit), 1, 10, "search.fast_candidate_limit"},
+		{uint64(cfg.Search.DeepCandidateLimit), 1, 16, "search.deep_candidate_limit"},
+		{uint64(cfg.Search.DeepMaxRounds), 1, 2, "search.deep_max_rounds"},
+		{uint64(cfg.SessionImport.MaxBodyImportMiBPerRun), 16, 2_048, "session_import.max_body_import_mib_per_run"},
+		{cfg.Recovery.CaptureTimeout.Seconds(), 1, 120, "recovery.capture_timeout"},
+		{uint64(cfg.Recovery.MaxBundleMiB), 16, 4_096, "recovery.max_bundle_mib"},
+		{uint64(cfg.Recovery.MaxUntrackedFileMiB), 1, 1_024, "recovery.max_untracked_file_mib"},
+		{uint64(cfg.Recovery.MaxUntrackedTotalMiB), 1, 4_096, "recovery.max_untracked_total_mib"},
+		{uint64(cfg.Segmentation.BatchMessages), 2, 64, "segmentation.batch_messages"},
+		{cfg.Segmentation.QuietWindow.Seconds(), 30, 3_600, "segmentation.quiet_window"},
+		{uint64(cfg.Segmentation.MaxBufferMessages), 8, 128, "segmentation.max_buffer_messages"},
+		{uint64(cfg.Embedding.Dimensions), 64, 4_096, "embedding.dimensions"},
+		{cfg.Embedding.Timeout.Seconds(), 1, 120, "embedding.timeout"},
+		{uint64(cfg.Embedding.BatchSize), 1, 64, "embedding.batch_size"},
+		{uint64(cfg.Embedding.DailyCallBudget), 1, math.MaxUint64, "embedding.daily_call_budget"},
+		{cfg.Rerank.Timeout.Seconds(), 1, 30, "rerank.timeout"},
+		{uint64(cfg.Rerank.TopN), 1, 32, "rerank.top_n"},
+		{cfg.Llm.Timeout.Seconds(), 1, 600, "llm.timeout"},
+		{uint64(cfg.Llm.MaxConcurrency), 1, 8, "llm.max_concurrency"},
+		{uint64(cfg.Llm.MaxEpisodeEnrichments), enrichmentMin, 4, "llm.max_episode_enrichments"},
+		{cfg.Llm.DailyInputTokenBudget, 1, math.MaxUint64, "llm.daily_input_token_budget"},
+		{cfg.Llm.DailyOutputTokenBudget, 1, math.MaxUint64, "llm.daily_output_token_budget"},
+		{uint64(cfg.Llm.DailyCallBudget), 1, math.MaxUint64, "llm.daily_call_budget"},
+		{cfg.Llm.DailyWallTimeBudget.Seconds(), 60, 86_400, "llm.daily_wall_time_budget"},
 	}
-	if err := positiveU64(cfg.Llm.DailyInputTokenBudget, "llm.daily_input_token_budget"); err != nil {
-		return err
-	}
-	if err := positiveU64(cfg.Llm.DailyOutputTokenBudget, "llm.daily_output_token_budget"); err != nil {
-		return err
-	}
-	if err := positiveU64(uint64(cfg.Llm.DailyCallBudget), "llm.daily_call_budget"); err != nil {
-		return err
-	}
-	if err := rangeDuration(cfg.Llm.DailyWallTimeBudget, 60, 86_400, "llm.daily_wall_time_budget"); err != nil {
-		return err
+	for _, b := range bounds {
+		if b.val < b.min || b.val > b.max {
+			return fieldError(ErrOutOfRange, b.field)
+		}
 	}
 
-	return nil
-}
-
-func validateForgettingConfig(d *DreamingConfig) error {
-	if err := rangeDuration(d.ForgettingSweepInterval, 60, 2_592_000, "dreaming.forgetting_sweep_interval"); err != nil {
-		return err
-	}
-	if err := rangeDuration(d.ForgettingProposalExpireAfter, 3_600, 31_536_000, "dreaming.forgetting_proposal_expire_after"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(d.ForgettingProposalMaxDefers), 1, 32, "dreaming.forgetting_proposal_max_defers"); err != nil {
-		return err
-	}
-	if err := rangeDuration(d.ForgettingEphemeralDormantAfter, 3_600, 31_536_000, "dreaming.forgetting_ephemeral_dormant_after"); err != nil {
-		return err
-	}
-	if err := rangeDuration(d.ForgettingProbationaryDormantAfter, 3_600, 31_536_000, "dreaming.forgetting_probationary_dormant_after"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(d.ForgettingProbationaryMinUsagesNoPos), 1, 64, "dreaming.forgetting_probationary_min_usages_no_positive"); err != nil {
-		return err
-	}
-	if err := rangeDuration(d.ForgettingAtomFadeAfter, 3_600, 31_536_000, "dreaming.forgetting_atom_fade_after"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(d.ForgettingFadeMaxPenaltyPct), 0, 50, "dreaming.forgetting_fade_max_penalty_pct"); err != nil {
-		return err
-	}
-	if err := rangeDuration(d.ForgettingAtomDormantAfter, 3_600, 31_536_000, "dreaming.forgetting_atom_dormant_after"); err != nil {
-		return err
-	}
-	if err := rangeDuration(d.ForgettingAtomExtendedDormantAfter, 3_600, 31_536_000, "dreaming.forgetting_atom_extended_dormant_after"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(d.ForgettingAtomExtensionMinStrongUses), 1, 1_000, "dreaming.forgetting_atom_extension_min_strong_uses"); err != nil {
-		return err
-	}
-	if err := rangeDuration(d.ForgettingWeakRefreshBonus, 60, 2_592_000, "dreaming.forgetting_weak_refresh_bonus"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(d.ForgettingWeakRefreshMaxStreak), 0, 32, "dreaming.forgetting_weak_refresh_max_streak"); err != nil {
-		return err
-	}
 	if d.ForgettingAtomFadeAfter.Seconds() >= d.ForgettingAtomDormantAfter.Seconds() {
 		return fieldError(ErrInvalidRelation, "dreaming.forgetting_atom_fade_after < dreaming.forgetting_atom_dormant_after")
 	}
 	if d.ForgettingAtomDormantAfter.Seconds() > d.ForgettingAtomExtendedDormantAfter.Seconds() {
 		return fieldError(ErrInvalidRelation, "dreaming.forgetting_atom_dormant_after <= dreaming.forgetting_atom_extended_dormant_after")
 	}
-	return nil
+	if cfg.Recovery.MaxUntrackedTotalMiB > cfg.Recovery.MaxBundleMiB {
+		return fieldError(ErrInvalidRelation, "recovery.max_untracked_total_mib <= recovery.max_bundle_mib")
+	}
+	if cfg.Segmentation.MaxBufferMessages < cfg.Segmentation.BatchMessages {
+		return fieldError(ErrInvalidRelation, "segmentation.max_buffer_messages >= segmentation.batch_messages")
+	}
+
+	if err := validateSessionImportPaths(cfg.SessionImport.IncludePaths, "session_import.include_paths"); err != nil {
+		return err
+	}
+	if err := validateSessionImportPaths(cfg.SessionImport.ExcludePaths, "session_import.exclude_paths"); err != nil {
+		return err
+	}
+	if err := validateShortText(cfg.Llm.Provider, "llm.provider"); err != nil {
+		return err
+	}
+	if err := validateEndpoint(
+		cfg.Embedding.BaseURL, cfg.Embedding.Model, cfg.Embedding.APIKeyEnv, true, cfg.Embedding.ExtraHeaders, "embedding",
+	); err != nil {
+		return err
+	}
+	if err := validateEndpoint(cfg.Rerank.BaseURL, cfg.Rerank.Model, cfg.Rerank.APIKeyEnv, true, cfg.Rerank.ExtraHeaders, "rerank"); err != nil {
+		return err
+	}
+	return validateEndpoint(cfg.Llm.BaseURL, cfg.Llm.Model, cfg.Llm.APIKeyEnv, false, cfg.Llm.ExtraHeaders, "llm")
+}
+
+func validateEndpoint(baseURL ValidatedBaseUrl, model, apiKeyEnv string, allowEmptyKey bool, headers map[string]string, prefix string) error {
+	if err := baseURL.Validate(); err != nil {
+		return fieldError(ErrInvalidField, prefix+".base_url")
+	}
+	if err := validateShortText(model, prefix+".model"); err != nil {
+		return err
+	}
+	if !allowEmptyKey || apiKeyEnv != "" {
+		if !isValidEnvName(apiKeyEnv) {
+			return fieldError(ErrInvalidField, prefix+".api_key_env")
+		}
+	}
+	return ValidateExtraHeaders(headers, prefix+".extra_headers")
 }
 
 func validateDataDir(value string) error {
 	valid := value != "" &&
 		strings.IndexByte(value, 0) < 0 &&
-		(strings.HasPrefix(value, "/") ||
-			value == "~" ||
-			strings.HasPrefix(value, "~/") ||
-			validVariablePath(value))
+		(strings.HasPrefix(value, "/") || value == "~" || strings.HasPrefix(value, "~/") || validVariablePath(value))
 	if !valid {
 		return fieldError(ErrInvalidField, "runtime.data_dir")
 	}
@@ -295,8 +172,7 @@ func validVariablePath(value string) bool {
 		if closing < 0 {
 			return false
 		}
-		name := rest[:closing]
-		suffix := rest[closing+1:]
+		name, suffix := rest[:closing], rest[closing+1:]
 		return isValidEnvName(name) && (suffix == "" || strings.HasPrefix(suffix, "/"))
 	}
 	rest, ok := strings.CutPrefix(value, "$")
@@ -313,11 +189,7 @@ func validateSessionImportPaths(values []string, field string) error {
 	}
 	for _, value := range values {
 		validPrefix := strings.HasPrefix(value, "/") || value == "~" || strings.HasPrefix(value, "~/")
-		if value == "" ||
-			len(value) > 4096 ||
-			codec.HasControlRune(value) ||
-			!validPrefix ||
-			hasParentDirSegment(value) {
+		if value == "" || len(value) > 4096 || codec.HasControlRune(value) || !validPrefix || hasParentDirSegment(value) {
 			return fieldError(ErrInvalidField, field)
 		}
 	}
@@ -340,10 +212,7 @@ func (c SessionImportConfig) AllowsWorkspacePathWithHome(workspace, home string)
 	}
 	for _, pattern := range c.ExcludePaths {
 		patSegs, ok := normalizePolicyPath(pattern, home)
-		if !ok {
-			return false
-		}
-		if hasPathSegmentPrefix(wsSegs, patSegs) {
+		if !ok || hasPathSegmentPrefix(wsSegs, patSegs) {
 			return false
 		}
 	}
@@ -351,8 +220,7 @@ func (c SessionImportConfig) AllowsWorkspacePathWithHome(workspace, home string)
 		return true
 	}
 	for _, pattern := range c.IncludePaths {
-		patSegs, ok := normalizePolicyPath(pattern, home)
-		if ok && hasPathSegmentPrefix(wsSegs, patSegs) {
+		if patSegs, ok := normalizePolicyPath(pattern, home); ok && hasPathSegmentPrefix(wsSegs, patSegs) {
 			return true
 		}
 	}
@@ -428,24 +296,15 @@ func validateShortText(value, field string) error {
 	return nil
 }
 
-func validateEnvName(value, field string) error {
-	if !isValidEnvName(value) {
-		return fieldError(ErrInvalidField, field)
-	}
-	return nil
-}
-
 func isValidEnvName(value string) bool {
 	if len(value) == 0 || len(value) > 128 {
 		return false
 	}
-	first := value[0]
-	if !((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') || first == '_') {
-		return false
-	}
-	for i := 1; i < len(value); i++ {
+	for i := 0; i < len(value); i++ {
 		b := value[i]
-		if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') {
+		letter := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+		digit := b >= '0' && b <= '9'
+		if !letter && (i == 0 || !digit) {
 			return false
 		}
 	}
@@ -478,17 +337,8 @@ func ValidateExtraHeaders(headers map[string]string, field string) error {
 
 func isForbiddenExtraHeader(lower string) bool {
 	switch lower {
-	case "authorization",
-		"proxy-authorization",
-		"x-api-key",
-		"api-key",
-		"cookie",
-		"host",
-		"content-type",
-		"content-length",
-		"transfer-encoding",
-		"connection",
-		"anthropic-version":
+	case "authorization", "proxy-authorization", "x-api-key", "api-key", "cookie",
+		"host", "content-type", "content-length", "transfer-encoding", "connection", "anthropic-version":
 		return true
 	default:
 		return false
@@ -497,23 +347,14 @@ func isForbiddenExtraHeader(lower string) bool {
 
 func allHTTPHeaderTokens(s string) bool {
 	for i := 0; i < len(s); i++ {
-		if !isHTTPHeaderToken(s[i]) {
+		b := s[i]
+		ok := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+			strings.IndexByte("!#$%&'*+-.^_`|~", b) >= 0
+		if !ok {
 			return false
 		}
 	}
 	return true
-}
-
-func isHTTPHeaderToken(b byte) bool {
-	if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-		return true
-	}
-	switch b {
-	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-		return true
-	default:
-		return false
-	}
 }
 
 func allPrintableASCII(s string) bool {
@@ -523,22 +364,4 @@ func allPrintableASCII(s string) bool {
 		}
 	}
 	return true
-}
-
-func rangeDuration(v DurationValue, minSec, maxSec uint64, field string) error {
-	return rangeU64(v.Seconds(), minSec, maxSec, field)
-}
-
-func rangeU64(v, minVal, maxVal uint64, field string) error {
-	if v < minVal || v > maxVal {
-		return fieldError(ErrOutOfRange, field)
-	}
-	return nil
-}
-
-func positiveU64(v uint64, field string) error {
-	if v == 0 {
-		return fieldError(ErrOutOfRange, field)
-	}
-	return nil
 }

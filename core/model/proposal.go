@@ -2,11 +2,9 @@ package model
 
 import (
 	"encoding/hex"
-	"fmt"
 	"slices"
 	"strings"
 
-	"evertrace/core/canonical"
 	"evertrace/core/codec"
 )
 
@@ -44,11 +42,20 @@ func (k ProposalTargetKind) Valid() bool {
 	return k == ProposalTargetProcedure || k == ProposalTargetAtom || k == ProposalTargetCoreMembership
 }
 
+func (k *ProposalTargetKind) UnmarshalText(b []byte) error {
+	v := ProposalTargetKind(b)
+	if !v.Valid() {
+		return NewError(ErrorInvalidInput, "invalid proposal target kind")
+	}
+	*k = v
+	return nil
+}
+
 type ProposalTargetID struct {
-	Kind             ProposalTargetKind
-	ProcedureID      ProcedureID
-	AtomID           AtomID
-	CoreMembershipID CoreMembershipID
+	Kind             ProposalTargetKind `json:"kind"`
+	ProcedureID      ProcedureID        `json:"procedure_id,omitempty"`
+	AtomID           AtomID             `json:"atom_id,omitempty"`
+	CoreMembershipID CoreMembershipID   `json:"core_membership_id,omitempty"`
 }
 
 func (t ProposalTargetID) String() string {
@@ -67,54 +74,23 @@ func (t ProposalTargetID) String() string {
 func (t ProposalTargetID) Validate() error {
 	switch t.Kind {
 	case ProposalTargetProcedure:
+		if t.AtomID != "" || t.CoreMembershipID != "" {
+			return NewError(ErrorInvalidInput, "procedure target id must not carry other IDs")
+		}
 		return t.ProcedureID.Validate()
 	case ProposalTargetAtom:
+		if t.ProcedureID != "" || t.CoreMembershipID != "" {
+			return NewError(ErrorInvalidInput, "atom target id must not carry other IDs")
+		}
 		return t.AtomID.Validate()
 	case ProposalTargetCoreMembership:
+		if t.ProcedureID != "" || t.AtomID != "" {
+			return NewError(ErrorInvalidInput, "core_membership target id must not carry other IDs")
+		}
 		return t.CoreMembershipID.Validate()
 	default:
 		return NewError(ErrorInvalidInput, "invalid proposal target id kind")
 	}
-}
-
-func (t ProposalTargetID) MarshalJSON() ([]byte, error) {
-	if err := t.Validate(); err != nil {
-		return nil, err
-	}
-	return codec.MarshalAdjacent("kind", string(t.Kind), "id", t.String(), true)
-}
-
-func (t *ProposalTargetID) UnmarshalJSON(data []byte) error {
-	tag, content, hasContent, err := codec.UnmarshalAdjacent(data, "kind", "id")
-	if err != nil {
-		return err
-	}
-	if !hasContent {
-		return NewError(ErrorInvalidInput, "proposal target id requires id field")
-	}
-	switch ProposalTargetKind(tag) {
-	case ProposalTargetProcedure:
-		var id ProcedureID
-		if err := codec.UnmarshalStrict(content, &id); err != nil {
-			return err
-		}
-		*t = ProposalTargetID{Kind: ProposalTargetProcedure, ProcedureID: id}
-	case ProposalTargetAtom:
-		var id AtomID
-		if err := codec.UnmarshalStrict(content, &id); err != nil {
-			return err
-		}
-		*t = ProposalTargetID{Kind: ProposalTargetAtom, AtomID: id}
-	case ProposalTargetCoreMembership:
-		var id CoreMembershipID
-		if err := codec.UnmarshalStrict(content, &id); err != nil {
-			return err
-		}
-		*t = ProposalTargetID{Kind: ProposalTargetCoreMembership, CoreMembershipID: id}
-	default:
-		return fmt.Errorf("%w: kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-	return nil
 }
 
 type ProposalOperation string
@@ -241,29 +217,6 @@ func (p AtomProposalPayload) Validate() error {
 	}
 }
 
-func (p AtomProposalPayload) CanonicalValue() canonical.Value {
-	entries := []canonical.MapEntry{
-		canonical.Entry("operation", canonical.String(string(p.Operation))),
-	}
-	if p.Draft != nil {
-		entries = append(entries, canonical.Entry("draft", p.Draft.CanonicalValue()))
-	}
-	if len(p.MergedRevisionRefs) > 0 {
-		entries = append(entries, canonical.Entry("merged_revision_refs", canonicalStringSeq(p.MergedRevisionRefs)))
-	}
-	if len(p.Drafts) > 0 {
-		drafts := make([]canonical.Value, len(p.Drafts))
-		for i, d := range p.Drafts {
-			drafts[i] = d.CanonicalValue()
-		}
-		entries = append(entries, canonical.Entry("drafts", canonical.Seq(drafts...)))
-	}
-	if p.Reason != "" {
-		entries = append(entries, canonical.Entry("reason", canonical.String(p.Reason)))
-	}
-	return canonical.Map(entries...)
-}
-
 type ProcedureProposalPayload struct {
 	Operation          ProposalOperation             `json:"operation"`
 	Draft              *ProcedureDraft               `json:"draft,omitempty"`
@@ -307,22 +260,6 @@ func (p ProcedureProposalPayload) Validate() error {
 	default:
 		return NewError(ErrorInvalidInput, "unknown procedure proposal operation")
 	}
-}
-
-func (p ProcedureProposalPayload) CanonicalValue() canonical.Value {
-	entries := []canonical.MapEntry{
-		canonical.Entry("operation", canonical.String(string(p.Operation))),
-	}
-	if p.Draft != nil {
-		entries = append(entries, canonical.Entry("draft", p.Draft.CanonicalValue()))
-	}
-	if len(p.MergedRevisionRefs) > 0 {
-		entries = append(entries, canonical.Entry("merged_revision_refs", canonicalStringSeq(p.MergedRevisionRefs)))
-	}
-	if p.Reason != "" {
-		entries = append(entries, canonical.Entry("reason", canonical.String(p.Reason)))
-	}
-	return canonical.Map(entries...)
 }
 
 type CoreMembershipAction string
@@ -398,24 +335,11 @@ func (p CoreMembershipProposalPayload) Validate() error {
 	}
 }
 
-func (p CoreMembershipProposalPayload) CanonicalValue() canonical.Value {
-	return canonical.Map(
-		canonical.Entry("action", canonical.String(string(p.Action))),
-		canonical.Entry("atom_revision_id", canonical.String(p.AtomRevisionID.String())),
-		canonical.Entry("current_atom_revision_id", canonical.String(p.CurrentAtomRevisionID.String())),
-		canonical.Entry("replacement_atom_revision_id", canonical.String(p.ReplacementAtomRevisionID.String())),
-		canonical.Entry("left_atom_revision_id", canonical.String(p.LeftAtomRevisionID.String())),
-		canonical.Entry("right_atom_revision_id", canonical.String(p.RightAtomRevisionID.String())),
-		canonical.Entry("scope_identity", p.ScopeIdentity.AsScope().CanonicalValue()),
-		canonical.Entry("reason", canonical.String(p.Reason)),
-	)
-}
-
 type ProposalPayload struct {
-	Kind           ProposalTargetKind
-	Atom           *AtomProposalPayload
-	Procedure      *ProcedureProposalPayload
-	CoreMembership *CoreMembershipProposalPayload
+	Kind           ProposalTargetKind             `json:"kind"`
+	Atom           *AtomProposalPayload           `json:"atom,omitempty"`
+	Procedure      *ProcedureProposalPayload      `json:"procedure,omitempty"`
+	CoreMembership *CoreMembershipProposalPayload `json:"core_membership,omitempty"`
 }
 
 func (p ProposalPayload) Equal(other ProposalPayload) bool {
@@ -500,18 +424,18 @@ func (p ProposalPayload) Validate(targetKind ProposalTargetKind) error {
 	}
 	switch targetKind {
 	case ProposalTargetAtom:
-		if p.Atom == nil {
-			return NewError(ErrorInvalidInput, "missing atom proposal payload")
+		if p.Atom == nil || p.Procedure != nil || p.CoreMembership != nil {
+			return NewError(ErrorInvalidInput, "invalid atom proposal payload")
 		}
 		return p.Atom.Validate()
 	case ProposalTargetProcedure:
-		if p.Procedure == nil {
-			return NewError(ErrorInvalidInput, "missing procedure proposal payload")
+		if p.Procedure == nil || p.Atom != nil || p.CoreMembership != nil {
+			return NewError(ErrorInvalidInput, "invalid procedure proposal payload")
 		}
 		return p.Procedure.Validate()
 	case ProposalTargetCoreMembership:
-		if p.CoreMembership == nil {
-			return NewError(ErrorInvalidInput, "missing core membership proposal payload")
+		if p.CoreMembership == nil || p.Atom != nil || p.Procedure != nil {
+			return NewError(ErrorInvalidInput, "invalid core membership proposal payload")
 		}
 		return p.CoreMembership.Validate()
 	default:
@@ -519,82 +443,13 @@ func (p ProposalPayload) Validate(targetKind ProposalTargetKind) error {
 	}
 }
 
-func (p ProposalPayload) CanonicalValue() canonical.Value {
-	switch p.Kind {
-	case ProposalTargetAtom:
-		return canonical.Map(canonical.Entry("kind", canonical.String("atom")), canonical.Entry("value", p.Atom.CanonicalValue()))
-	case ProposalTargetProcedure:
-		return canonical.Map(canonical.Entry("kind", canonical.String("procedure")), canonical.Entry("value", p.Procedure.CanonicalValue()))
-	case ProposalTargetCoreMembership:
-		return canonical.Map(canonical.Entry("kind", canonical.String("core_membership")), canonical.Entry("value", p.CoreMembership.CanonicalValue()))
-	default:
-		return canonical.Null()
-	}
-}
-
-func (p ProposalPayload) MarshalJSON() ([]byte, error) {
-	switch p.Kind {
-	case ProposalTargetAtom:
-		if p.Atom == nil {
-			return nil, NewError(ErrorInvalidInput, "missing atom proposal payload")
-		}
-		return codec.MarshalAdjacent("kind", "atom", "value", p.Atom, true)
-	case ProposalTargetProcedure:
-		if p.Procedure == nil {
-			return nil, NewError(ErrorInvalidInput, "missing procedure proposal payload")
-		}
-		return codec.MarshalAdjacent("kind", "procedure", "value", p.Procedure, true)
-	case ProposalTargetCoreMembership:
-		if p.CoreMembership == nil {
-			return nil, NewError(ErrorInvalidInput, "missing core membership proposal payload")
-		}
-		return codec.MarshalAdjacent("kind", "core_membership", "value", p.CoreMembership, true)
-	default:
-		return nil, NewError(ErrorInvalidInput, "unknown proposal payload kind")
-	}
-}
-
-func (p *ProposalPayload) UnmarshalJSON(data []byte) error {
-	tag, content, hasContent, err := codec.UnmarshalAdjacent(data, "kind", "value")
-	if err != nil {
-		return err
-	}
-	if !hasContent {
-		return NewError(ErrorInvalidInput, "proposal payload requires value")
-	}
-	switch ProposalTargetKind(tag) {
-	case ProposalTargetAtom:
-		var v AtomProposalPayload
-		if err := codec.UnmarshalStrict(content, &v); err != nil {
-			return err
-		}
-		*p = ProposalPayload{Kind: ProposalTargetAtom, Atom: &v}
-	case ProposalTargetProcedure:
-		var v ProcedureProposalPayload
-		if err := codec.UnmarshalStrict(content, &v); err != nil {
-			return err
-		}
-		*p = ProposalPayload{Kind: ProposalTargetProcedure, Procedure: &v}
-	case ProposalTargetCoreMembership:
-		var v CoreMembershipProposalPayload
-		if err := codec.UnmarshalStrict(content, &v); err != nil {
-			return err
-		}
-		*p = ProposalPayload{Kind: ProposalTargetCoreMembership, CoreMembership: &v}
-	default:
-		return fmt.Errorf("%w: kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-	return nil
-}
-
 type ProposalAcceptanceAuthorityKind string
 
 const (
-	AcceptanceAuthorityCurrentTaskExactMessage ProposalAcceptanceAuthorityKind = "current_task_exact_message"
-	AcceptanceAuthorityWebAcceptance           ProposalAcceptanceAuthorityKind = "web_acceptance"
-	AcceptanceAuthorityObjectiveEvidence       ProposalAcceptanceAuthorityKind = "objective_evidence"
-	AcceptanceAuthorityCoreAutomatic           ProposalAcceptanceAuthorityKind = "core_automatic"
-	AcceptanceAuthorityDeepDreamDescriptive    ProposalAcceptanceAuthorityKind = "deep_dream_descriptive"
+	AcceptanceAuthorityWebAcceptance        ProposalAcceptanceAuthorityKind = "web_acceptance"
+	AcceptanceAuthorityObjectiveEvidence    ProposalAcceptanceAuthorityKind = "objective_evidence"
+	AcceptanceAuthorityCoreAutomatic        ProposalAcceptanceAuthorityKind = "core_automatic"
+	AcceptanceAuthorityDeepDreamDescriptive ProposalAcceptanceAuthorityKind = "deep_dream_descriptive"
 )
 
 type CoreAutomaticGateResults struct {
@@ -726,26 +581,30 @@ type RevisionProposal struct {
 }
 
 func (p RevisionProposal) RecomputeSourceCohortHash() ([32]byte, error) {
-	return canonical.SHA256("revision_proposal_source_cohort_v1", 1, canonicalStringSeq(p.SourceCohortRefs))
+	return codec.SHA256Canonical("revision_proposal_source_cohort_v1", 1, p.SourceCohortRefs)
 }
 
 func (p RevisionProposal) RecomputeFingerprint() ([32]byte, error) {
-	targetIDVal := canonical.Null()
+	var targetID *string
 	if p.TargetID != nil {
-		targetIDVal = canonical.String(p.TargetID.String())
+		s := p.TargetID.String()
+		targetID = &s
 	}
-	baseRevVal := canonical.Null()
-	if p.BaseRevisionID != nil {
-		baseRevVal = canonical.String(p.BaseRevisionID.String())
-	}
-	return canonical.SHA256("revision_proposal_fingerprint_v1", 1, canonical.Map(
-		canonical.Entry("target_kind", canonical.String(string(p.TargetKind))),
-		canonical.Entry("target_id", targetIDVal),
-		canonical.Entry("base_revision_id", baseRevVal),
-		canonical.Entry("operation", canonical.String(string(p.Operation))),
-		canonical.Entry("payload", p.Payload.CanonicalValue()),
-		canonical.Entry("source_cohort_hash", canonical.Bytes(p.SourceCohortHash[:])),
-	))
+	return codec.SHA256Canonical("revision_proposal_fingerprint_v1", 1, struct {
+		TargetKind       ProposalTargetKind `json:"target_kind"`
+		TargetID         *string            `json:"target_id"`
+		BaseRevisionID   *RevisionID        `json:"base_revision_id"`
+		Operation        ProposalOperation  `json:"operation"`
+		Payload          ProposalPayload    `json:"payload"`
+		SourceCohortHash [32]byte           `json:"source_cohort_hash"`
+	}{
+		TargetKind:       p.TargetKind,
+		TargetID:         targetID,
+		BaseRevisionID:   p.BaseRevisionID,
+		Operation:        p.Operation,
+		Payload:          p.Payload,
+		SourceCohortHash: p.SourceCohortHash,
+	})
 }
 
 type ProposalSuppressionKey struct {
@@ -888,7 +747,7 @@ func (p RevisionProposal) validateStatus() error {
 		return NewError(ErrorInvalidInput, "proposal acceptance fingerprint or revision mismatch")
 	}
 	switch acc.AuthorityBasis.Kind {
-	case AcceptanceAuthorityCurrentTaskExactMessage, AcceptanceAuthorityObjectiveEvidence:
+	case AcceptanceAuthorityObjectiveEvidence:
 		if err := acc.AuthorityBasis.UserSourceObservationRef.Validate(); err != nil {
 			return err
 		}

@@ -461,10 +461,7 @@ func loadAuthorizedBridgeProcedureRevs(
 		FROM procedures p
 		WHERE p.is_current = 1
 		  AND ` + pubClause + `
-		  AND NOT EXISTS (
-			SELECT 1 FROM memory_vitality mv
-			WHERE mv.object_kind = 'procedure' AND mv.object_id = p.procedure_id AND mv.state = 'dormant'
-		  )
+		  AND p.vitality_state <> 'dormant'
 		  AND NOT EXISTS (
 			SELECT 1 FROM object_deletions od
 			WHERE od.target_kind = 'procedure' AND od.target_id = p.procedure_id

@@ -498,7 +498,7 @@ func TestDiagnosticsPendingRestartConfinedDirsAndBackupSample(t *testing.T) {
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		return tx.UpsertJob(store.Job{
 			JobID: bkJobID, IdempotencyKey: "backup:" + bkJobID, Kind: opsJobKindBackupCreate,
-			TargetRevision: "store", TargetWatermark: bkRes.Manifest.SeqCounter, TargetGeneration: 1,
+			TargetRevision: "store", TargetWatermark: bkRes.SeqCounter, TargetGeneration: 1,
 			AlgorithmRevision: "v1", State: "succeeded", Attempt: 1,
 			ConfigHash: svc.activeConfigHashBytes(), BudgetJSON: `{}`,
 			TerminalJSON: opsPtr(`{"reason":"completed"}`), OccurredAtUS: time.Now().UnixMicro(),

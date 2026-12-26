@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"evertrace/storage/sqlite"
 	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
@@ -38,11 +39,8 @@ var expectedRegularTables = []string{
 	"episode_sessions",
 	"governance_audit_events",
 	"jobs",
-	"memory_vitality",
 	"object_deletions",
-	"procedure_state_events",
 	"procedures",
-	"proposal_audits",
 	"proposals",
 	"relations",
 	"repositories",
@@ -59,8 +57,6 @@ var expectedRegularTables = []string{
 	"tasks",
 	"work_bindings",
 	"work_episodes",
-	"workstreams",
-	"worktree_snapshots",
 	"worktrees",
 }
 
@@ -90,28 +86,19 @@ func applyWriterPragmas(conn *sqlite3.Conn) error {
 	if err := conn.Exec(pragmas); err != nil {
 		return fmt.Errorf("store: apply writer pragmas: %w", err)
 	}
-
-	mode, err := queryPragmaText(conn, `PRAGMA journal_mode`)
-	if err != nil {
+	if mode, err := queryPragmaText(conn, `PRAGMA journal_mode`); err != nil {
 		return err
-	}
-	if strings.ToLower(mode) != "wal" {
+	} else if strings.ToLower(mode) != "wal" {
 		return fmt.Errorf("%w: expected journal_mode=wal, got %q", ErrStoreCorrupt, mode)
 	}
-
-	syncVal, err := queryPragmaInt64(conn, `PRAGMA synchronous`)
-	if err != nil {
+	if syncVal, err := queryPragmaInt64(conn, `PRAGMA synchronous`); err != nil {
 		return err
-	}
-	if syncVal != 2 {
+	} else if syncVal != 2 {
 		return fmt.Errorf("%w: expected synchronous=2 (FULL), got %d", ErrStoreCorrupt, syncVal)
 	}
-
-	fkVal, err := queryPragmaInt64(conn, `PRAGMA foreign_keys`)
-	if err != nil {
+	if fkVal, err := queryPragmaInt64(conn, `PRAGMA foreign_keys`); err != nil {
 		return err
-	}
-	if fkVal != 1 {
+	} else if fkVal != 1 {
 		return fmt.Errorf("%w: expected foreign_keys=1, got %d", ErrStoreCorrupt, fkVal)
 	}
 	return nil
@@ -132,11 +119,9 @@ func applyReaderPragmas(conn *sqlite3.Conn) error {
 	if err := conn.Exec(pragmas); err != nil {
 		return fmt.Errorf("store: apply reader pragmas: %w", err)
 	}
-	qo, err := queryPragmaInt64(conn, `PRAGMA query_only`)
-	if err != nil {
+	if qo, err := queryPragmaInt64(conn, `PRAGMA query_only`); err != nil {
 		return err
-	}
-	if qo != 1 {
+	} else if qo != 1 {
 		return fmt.Errorf("%w: reader query_only=%d", ErrStoreCorrupt, qo)
 	}
 	return nil
@@ -151,7 +136,6 @@ func initOrValidateSchema(conn *sqlite3.Conn) error {
 	if err != nil {
 		return err
 	}
-
 	tableCount, err := countUserTables(conn)
 	if err != nil {
 		return err
@@ -173,17 +157,9 @@ func initOrValidateSchema(conn *sqlite3.Conn) error {
 			txErr = fmt.Errorf("store: execute schema.sql: %w", err)
 			return txErr
 		}
-		stmt, _, err := conn.Prepare(`INSERT INTO store_meta (id, schema_version, store_uuid) VALUES (1, ?, ?)`)
-		if err != nil {
-			txErr = fmt.Errorf("store: prepare store_meta seed: %w", err)
-			return txErr
-		}
-		stmt.BindInt64(1, SchemaVersion)
-		stmt.BindText(2, storeUUID.String())
-		execErr := stmt.Exec()
-		stmt.Close()
-		if execErr != nil {
-			txErr = fmt.Errorf("store: seed store_meta: %w", execErr)
+		if err := sqlite.Exec(conn, `INSERT INTO store_meta (id, schema_version, store_uuid) VALUES (1, ?, ?)`,
+			SchemaVersion, storeUUID.String()); err != nil {
+			txErr = fmt.Errorf("store: seed store_meta: %w", err)
 			return txErr
 		}
 		if err := conn.Exec(fmt.Sprintf(`PRAGMA application_id = %d; PRAGMA user_version = %d;`, ApplicationID, UserVersion)); err != nil {
@@ -202,16 +178,11 @@ func initOrValidateSchema(conn *sqlite3.Conn) error {
 
 func validatePhysicalSchema(conn *sqlite3.Conn) error {
 	present := make(map[string]bool, len(expectedRegularTables)+8)
-	stmt, _, err := conn.Prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
-	if err != nil {
-		return fmt.Errorf("%w: inspect sqlite_master: %v", ErrStoreCorrupt, err)
-	}
-	defer stmt.Close()
-	for stmt.Step() {
+	if err := sqlite.ForEach(conn, `SELECT name FROM sqlite_master WHERE type = 'table'`, func(stmt *sqlite3.Stmt) error {
 		present[stmt.ColumnText(0)] = true
-	}
-	if err := stmt.Err(); err != nil {
-		return fmt.Errorf("%w: step sqlite_master: %v", ErrStoreCorrupt, err)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("%w: inspect sqlite_master: %v", ErrStoreCorrupt, err)
 	}
 
 	for _, name := range expectedRegularTables {
@@ -223,30 +194,30 @@ func validatePhysicalSchema(conn *sqlite3.Conn) error {
 		return fmt.Errorf("%w: missing required virtual table search_fts", ErrStoreCorrupt)
 	}
 
-	metaStmt, _, err := conn.Prepare(`SELECT schema_version, store_uuid FROM store_meta WHERE id = 1`)
+	type metaCheck struct {
+		sv   int64
+		uuid string
+	}
+	mc, err := sqlite.QueryOne(conn, `SELECT schema_version, store_uuid FROM store_meta WHERE id = 1`,
+		func(stmt *sqlite3.Stmt) (metaCheck, error) {
+			return metaCheck{sv: stmt.ColumnInt64(0), uuid: stmt.ColumnText(1)}, nil
+		})
 	if err != nil {
-		return fmt.Errorf("%w: prepare store_meta check: %v", ErrStoreCorrupt, err)
+		return fmt.Errorf("%w: store_meta check: %v", ErrStoreCorrupt, err)
 	}
-	defer metaStmt.Close()
-	if !metaStmt.Step() {
-		if err := metaStmt.Err(); err != nil {
-			return fmt.Errorf("%w: step store_meta check: %v", ErrStoreCorrupt, err)
-		}
-		return fmt.Errorf("%w: store_meta singleton row missing", ErrStoreCorrupt)
+	if mc.sv != SchemaVersion {
+		return fmt.Errorf("%w: unsupported store_meta.schema_version=%d", ErrStoreCorrupt, mc.sv)
 	}
-	if sv := metaStmt.ColumnInt64(0); sv != SchemaVersion {
-		return fmt.Errorf("%w: unsupported store_meta.schema_version=%d", ErrStoreCorrupt, sv)
-	}
-	if metaStmt.ColumnText(1) == "" {
+	if mc.uuid == "" {
 		return fmt.Errorf("%w: empty store_meta.store_uuid", ErrStoreCorrupt)
 	}
 	return nil
 }
 
 func countUserTables(conn *sqlite3.Conn) (int64, error) {
-	n, err := querySingleInt64(conn, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+	n, err := sqlite.QuerySingleInt64(conn, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, sqlite.ErrNotFound) {
 			return 0, nil
 		}
 		return 0, fmt.Errorf("store: count tables: %w", err)
@@ -255,9 +226,9 @@ func countUserTables(conn *sqlite3.Conn) (int64, error) {
 }
 
 func queryPragmaInt64(conn *sqlite3.Conn, pragmaSQL string) (int64, error) {
-	v, err := querySingleInt64(conn, pragmaSQL)
+	v, err := sqlite.QuerySingleInt64(conn, pragmaSQL)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, sqlite.ErrNotFound) {
 			return 0, fmt.Errorf("%w: %s returned no rows", ErrStoreCorrupt, pragmaSQL)
 		}
 		return 0, fmt.Errorf("store: %s: %w", pragmaSQL, err)
@@ -266,11 +237,11 @@ func queryPragmaInt64(conn *sqlite3.Conn, pragmaSQL string) (int64, error) {
 }
 
 func queryPragmaText(conn *sqlite3.Conn, pragmaSQL string) (string, error) {
-	v, err := queryOne(conn, pragmaSQL, func(stmt *sqlite3.Stmt) (string, error) {
+	v, err := sqlite.QueryOne(conn, pragmaSQL, func(stmt *sqlite3.Stmt) (string, error) {
 		return stmt.ColumnText(0), nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
+		if errors.Is(err, sqlite.ErrNotFound) {
 			return "", fmt.Errorf("%w: %s returned no rows", ErrStoreCorrupt, pragmaSQL)
 		}
 		return "", fmt.Errorf("store: %s: %w", pragmaSQL, err)

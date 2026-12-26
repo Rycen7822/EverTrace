@@ -382,8 +382,6 @@ func TestPurgeRepositoryExclusiveTaskScopedClosure(t *testing.T) {
 		}
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM atoms WHERE atom_id IN ('atom:t1', 'atom:r1-core')`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM proposals WHERE proposal_id = 'prop:t1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM proposal_audits WHERE proposal_id = 'prop:t1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM memory_vitality WHERE object_id = 'atom:t1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM deep_dream_negative_pairs WHERE left_id = 'atom:t1' OR right_id = 'atom:t1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM source_records WHERE source_observation_id = 'obs:t1-only'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_bindings WHERE record_id = 'wb:t1'`)
@@ -403,7 +401,7 @@ func TestPurgeRepositoryExclusiveTaskScopedClosure(t *testing.T) {
 			"R1_TASK_GOAL_CANARY",
 			"R1_SUPPORT_CONTRACT_CANARY",
 		} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: canary, Limit: 10})
+			hits, err := searchFTS(rx, canary, 10)
 			if err != nil {
 				t.Fatalf("SearchFTS(%q): %v", canary, err)
 			}
@@ -430,10 +428,9 @@ func TestPurgeRepositoryExclusiveTaskScopedClosure(t *testing.T) {
 		if _, err := rx.GetCurrentAtom("atom:global"); err != nil {
 			t.Fatalf("global atom deleted: %v", err)
 		}
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM workstreams WHERE workstream_id = ?`, wsSharedR2)
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM proposals WHERE proposal_id = 'prop:shared'`)
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM proposal_audits WHERE proposal_id = 'prop:shared'`)
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM memory_vitality WHERE object_id = 'atom:shared-t'`)
+		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM work_episodes WHERE episode_id = ? AND boundary_status = 'workstream'`, wsSharedR2)
+		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM proposals WHERE proposal_id = 'prop:shared' AND audit_updated_at_us > 0`)
+		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM atoms WHERE atom_id = 'atom:shared-t' AND vitality_updated_at_us > 0`)
 		assertSQLCount(t, rx, 1, `
 			SELECT COUNT(*) FROM deep_dream_negative_pairs
 			WHERE left_id = 'atom:shared-t' OR right_id = 'atom:shared-t'
@@ -442,7 +439,7 @@ func TestPurgeRepositoryExclusiveTaskScopedClosure(t *testing.T) {
 		assertSQLCount(t, rx, 2, `SELECT COUNT(*) FROM search_vectors WHERE doc_id IN ('arev:shared-t', 'arev:global')`)
 
 		for _, survivor := range []string{"SHARED_TASK_SURVIVOR_CANARY", "GLOBAL_SURVIVOR_CANARY"} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: survivor, Limit: 10})
+			hits, err := searchFTS(rx, survivor, 10)
 			if err != nil || len(hits) != 1 {
 				t.Fatalf("expected survivor %q in SearchFTS, got len=%d err=%v", survivor, len(hits), err)
 			}
@@ -775,8 +772,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM source_records WHERE source_observation_id IN ('obs:r1-wt', 'obs:r1-sess')`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM source_watermarks WHERE source_instance_id IN (?, 'si:wt-only-r1')`, siR1)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM procedures WHERE procedure_id = 'proc:wt-r1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM procedure_state_events WHERE state_event_id = 'pse:wt-r1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM memory_vitality WHERE object_id = 'proc:wt-r1'`)
 		assertSQLCount(t, rx, 0, `
 			SELECT COUNT(*) FROM search_vectors
 			WHERE doc_id IN (
@@ -795,7 +790,7 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 			"R1_SESS_SOURCE_NULL_REPO_CANARY",
 			"R1_WT_PROC_CANARY",
 		} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: canary, Limit: 10})
+			hits, err := searchFTS(rx, canary, 10)
 			if err != nil {
 				t.Fatalf("SearchFTS(%q): %v", canary, err)
 			}
@@ -835,7 +830,7 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 			"R2_SESS_SOURCE_SURVIVOR",
 			"SHARED_TASK_CASEB_SURVIVOR",
 		} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: survivor, Limit: 10})
+			hits, err := searchFTS(rx, survivor, 10)
 			if err != nil || len(hits) != 1 {
 				t.Fatalf("expected Case B survivor %q in SearchFTS, got len=%d err=%v", survivor, len(hits), err)
 			}
@@ -1046,10 +1041,6 @@ func TestForgetObjectCascadedCoreMembershipAndProposalSearchDocs(t *testing.T) {
 			WHERE proposal_id IN ('prop:atom-fg', 'prop:core-fg', 'prop:proc-fg-t', 'prop:proc-fg-b')
 		`)
 		assertSQLCount(t, rx, 0, `
-			SELECT COUNT(*) FROM proposal_audits
-			WHERE proposal_id IN ('prop:atom-fg', 'prop:core-fg', 'prop:proc-fg-t', 'prop:proc-fg-b')
-		`)
-		assertSQLCount(t, rx, 0, `
 			SELECT COUNT(*) FROM search_vectors
 			WHERE doc_id IN (?, ?, ?, 'proprev:proc-fg-b')
 		`, cmFgDoc, propAtomDoc, propProcTDoc)
@@ -1064,7 +1055,7 @@ func TestForgetObjectCascadedCoreMembershipAndProposalSearchDocs(t *testing.T) {
 			"FORGET_PROC_PROP_TARGET_CANARY",
 			"FORGET_PROC_PROP_BASE_CANARY",
 		} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: canary, Limit: 10})
+			hits, err := searchFTS(rx, canary, 10)
 			if err != nil {
 				t.Fatalf("SearchFTS(%q): %v", canary, err)
 			}
@@ -1075,8 +1066,7 @@ func TestForgetObjectCascadedCoreMembershipAndProposalSearchDocs(t *testing.T) {
 
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM core_memberships WHERE core_membership_id = 'core:keep-1'`)
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM support_contracts WHERE support_contract_revision_id = 'sc:cm-keep-1'`)
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM proposals WHERE proposal_id = 'prop:proc-keep'`)
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM proposal_audits WHERE proposal_id = 'prop:proc-keep'`)
+		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM proposals WHERE proposal_id = 'prop:proc-keep' AND audit_updated_at_us > 0`)
 		assertSQLCount(t, rx, 2, `
 			SELECT COUNT(*) FROM search_vectors
 			WHERE doc_id IN (?, ?)
@@ -1088,7 +1078,7 @@ func TestForgetObjectCascadedCoreMembershipAndProposalSearchDocs(t *testing.T) {
 			"KEEP_PROC_SURVIVOR",
 			"KEEP_PROC_PROP_SURVIVOR",
 		} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: survivor, Limit: 10})
+			hits, err := searchFTS(rx, survivor, 10)
 			if err != nil || len(hits) != 1 {
 				t.Fatalf("expected survivor %q in SearchFTS, got len=%d err=%v", survivor, len(hits), err)
 			}

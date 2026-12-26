@@ -636,7 +636,7 @@ func (s *Server) queryRawMemories(
 ) (rawItems []store.MemoryBrowseItem, scopeAvailable bool, err error) {
 	scopeAvailable = true
 	if q.Selection.Kind == "repository" {
-		st, stErr := rx.LoadRepositoryGateState(q.Selection.RepositoryID)
+		st, stErr := store.LoadRepositoryGateState(rx, q.Selection.RepositoryID)
 		if stErr != nil {
 			return nil, false, stErr
 		}
@@ -648,7 +648,7 @@ func (s *Server) queryRawMemories(
 		if wtErr != nil || wt == nil {
 			return nil, false, nil
 		}
-		st, stErr := rx.LoadRepositoryGateState(wt.RepositoryID)
+		st, stErr := store.LoadRepositoryGateState(rx, wt.RepositoryID)
 		if stErr != nil {
 			return nil, false, stErr
 		}

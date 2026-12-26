@@ -466,8 +466,8 @@ func revMissingStreamFields(ws *revWorkstreamDecl) []string {
 
 func revGetCurrentWorkstream(r store.Reader, wsID model.WorkstreamID) (*store.Workstream, error) {
 	ws, err := govQueryRow(r.Conn(), `
-		SELECT revision_id, workstream_id, is_current, task_id, repository_id, worktree_id, status, updated_seq, payload_json
-		FROM workstreams WHERE workstream_id = ? AND is_current = 1
+		SELECT revision_id, workstream_id, is_current, task_id, repository_id, worktree_id, lifecycle_status, updated_seq, payload_json
+		FROM work_episodes WHERE episode_id = ? AND is_current = 1 AND boundary_status = 'workstream'
 	`, func(stmt *sqlite3.Stmt) (store.Workstream, error) {
 		return store.Workstream{
 			RevisionID:   stmt.ColumnText(0),

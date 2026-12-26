@@ -1102,7 +1102,7 @@ func inspectBackfillDocProvenance(
 
 	for _, wsID := range dedupStrings(workstreamIDs) {
 		if err := sqlite.ForEach(conn,
-			`SELECT repository_id, worktree_id, task_id FROM workstreams WHERE workstream_id = ?`,
+			`SELECT repository_id, worktree_id, task_id FROM work_episodes WHERE episode_id = ? AND boundary_status = 'workstream'`,
 			func(stmt *sqlite3.Stmt) error {
 				addPtr(repoSet, sqlite.ScanNullText(stmt, 0))
 				addPtr(wtSet, sqlite.ScanNullText(stmt, 1))

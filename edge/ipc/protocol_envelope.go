@@ -1,7 +1,6 @@
 package ipc
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"evertrace/core/codec"
@@ -62,57 +61,40 @@ const (
 	ClientEnvelopeCommand   ClientEnvelopeKind = "command"
 )
 
-type ClientEnvelope struct {
-	Kind      ClientEnvelopeKind
-	Handshake *Handshake
-	Command   *CommandEnvelope
+func (k ClientEnvelopeKind) Valid() bool {
+	return k == ClientEnvelopeHandshake || k == ClientEnvelopeCommand
 }
 
-func (e ClientEnvelope) MarshalJSON() ([]byte, error) {
+func (k *ClientEnvelopeKind) UnmarshalText(b []byte) error {
+	return unmarshalEnum(k, b, "client_envelope kind")
+}
+
+type ClientEnvelope struct {
+	Kind      ClientEnvelopeKind `json:"kind"`
+	Handshake *Handshake         `json:"handshake,omitempty"`
+	Command   *CommandEnvelope   `json:"command,omitempty"`
+}
+
+func (e ClientEnvelope) Validate() error {
 	switch e.Kind {
 	case ClientEnvelopeHandshake:
-		return marshalAdjacentPtr(string(e.Kind), e.Handshake)
-	case ClientEnvelopeCommand:
-		return marshalAdjacentPtr(string(e.Kind), e.Command)
-	default:
-		return nil, ErrFrameSerialization
-	}
-}
-
-func (e *ClientEnvelope) UnmarshalJSON(data []byte) error {
-	tag, body, hasBody, err := codec.UnmarshalAdjacent(data, "kind", "body")
-	if err != nil {
-		return err
-	}
-	if !hasBody {
-		return fmt.Errorf("%w: missing body", ErrFrameInvalidJSON)
-	}
-	switch ClientEnvelopeKind(tag) {
-	case ClientEnvelopeHandshake:
-		hs, err := unmarshalStrictPtr[Handshake](body)
-		if err != nil {
-			return err
+		if e.Handshake == nil || e.Command != nil || !e.Handshake.ClientKind.Valid() {
+			return fmt.Errorf("%w: invalid handshake envelope", ErrFrameInvalidJSON)
 		}
-		if !hs.ClientKind.Valid() {
-			return fmt.Errorf("%w: missing client_kind", ErrFrameInvalidJSON)
-		}
-		*e = ClientEnvelope{Kind: ClientEnvelopeHandshake, Handshake: hs}
 		return nil
 	case ClientEnvelopeCommand:
-		cmd, err := unmarshalStrictPtr[CommandEnvelope](body)
-		if err != nil {
+		if e.Command == nil || e.Handshake != nil {
+			return fmt.Errorf("%w: invalid command envelope", ErrFrameInvalidJSON)
+		}
+		if err := e.Command.RequestID.Validate(); err != nil {
 			return err
 		}
-		if err := cmd.RequestID.Validate(); err != nil {
-			return err
-		}
-		if cmd.Command.Kind == "" {
+		if !e.Command.Command.Kind.Valid() {
 			return fmt.Errorf("%w: missing command", ErrFrameInvalidJSON)
 		}
-		*e = ClientEnvelope{Kind: ClientEnvelopeCommand, Command: cmd}
 		return nil
 	default:
-		return fmt.Errorf("%w: client envelope kind=%q", codec.ErrUnknownDiscriminator, tag)
+		return fmt.Errorf("%w: client envelope kind=%q", codec.ErrUnknownDiscriminator, e.Kind)
 	}
 }
 
@@ -125,80 +107,57 @@ const (
 	ServerEnvelopeError        ServerEnvelopeKind = "error"
 )
 
-type ServerEnvelope struct {
-	Kind         ServerEnvelopeKind
-	HandshakeAck *HandshakeAck
-	Response     *ResponseEnvelope
-	Notification *NotificationEnvelope
-	Error        *WireError
+func (k ServerEnvelopeKind) Valid() bool {
+	switch k {
+	case ServerEnvelopeHandshakeAck, ServerEnvelopeResponse, ServerEnvelopeNotification, ServerEnvelopeError:
+		return true
+	default:
+		return false
+	}
 }
 
-func (e ServerEnvelope) MarshalJSON() ([]byte, error) {
+func (k *ServerEnvelopeKind) UnmarshalText(b []byte) error {
+	return unmarshalEnum(k, b, "server_envelope kind")
+}
+
+type ServerEnvelope struct {
+	Kind         ServerEnvelopeKind    `json:"kind"`
+	HandshakeAck *HandshakeAck         `json:"handshake_ack,omitempty"`
+	Response     *ResponseEnvelope     `json:"response,omitempty"`
+	Notification *NotificationEnvelope `json:"notification,omitempty"`
+	Error        *WireError            `json:"error,omitempty"`
+}
+
+func (e ServerEnvelope) Validate() error {
 	switch e.Kind {
 	case ServerEnvelopeHandshakeAck:
-		return marshalAdjacentPtr(string(e.Kind), e.HandshakeAck)
-	case ServerEnvelopeResponse:
-		return marshalAdjacentPtr(string(e.Kind), e.Response)
-	case ServerEnvelopeNotification:
-		return marshalAdjacentPtr(string(e.Kind), e.Notification)
-	case ServerEnvelopeError:
-		return marshalAdjacentPtr(string(e.Kind), e.Error)
-	default:
-		return nil, ErrFrameSerialization
-	}
-}
-
-func (e *ServerEnvelope) UnmarshalJSON(data []byte) error {
-	tag, body, hasBody, err := codec.UnmarshalAdjacent(data, "kind", "body")
-	if err != nil {
-		return err
-	}
-	if !hasBody {
-		return fmt.Errorf("%w: missing body", ErrFrameInvalidJSON)
-	}
-	switch ServerEnvelopeKind(tag) {
-	case ServerEnvelopeHandshakeAck:
-		ack, err := unmarshalStrictPtr[HandshakeAck](body)
-		if err != nil {
-			return err
+		if e.HandshakeAck == nil || e.Response != nil || e.Notification != nil || e.Error != nil {
+			return fmt.Errorf("%w: invalid handshake_ack envelope", ErrFrameInvalidJSON)
 		}
-		*e = ServerEnvelope{Kind: ServerEnvelopeHandshakeAck, HandshakeAck: ack}
 		return nil
 	case ServerEnvelopeResponse:
-		resp, err := unmarshalStrictPtr[ResponseEnvelope](body)
-		if err != nil {
+		if e.Response == nil || e.HandshakeAck != nil || e.Notification != nil || e.Error != nil {
+			return fmt.Errorf("%w: invalid response envelope", ErrFrameInvalidJSON)
+		}
+		if err := e.Response.RequestID.Validate(); err != nil {
 			return err
 		}
-		if err := resp.RequestID.Validate(); err != nil {
-			return err
+		if !e.Response.Response.Validate() {
+			return fmt.Errorf("%w: invalid response payload", ErrFrameInvalidJSON)
 		}
-		if resp.Response.Kind == "" {
-			return fmt.Errorf("%w: missing response", ErrFrameInvalidJSON)
-		}
-		*e = ServerEnvelope{Kind: ServerEnvelopeResponse, Response: resp}
 		return nil
 	case ServerEnvelopeNotification:
-		notif, err := unmarshalStrictPtr[NotificationEnvelope](body)
-		if err != nil {
-			return err
+		if e.Notification == nil || e.HandshakeAck != nil || e.Response != nil || e.Error != nil || !e.Notification.Notification.Valid() {
+			return fmt.Errorf("%w: invalid notification envelope", ErrFrameInvalidJSON)
 		}
-		if !notif.Notification.Valid() {
-			return fmt.Errorf("%w: invalid notification", ErrFrameInvalidJSON)
-		}
-		*e = ServerEnvelope{Kind: ServerEnvelopeNotification, Notification: notif}
 		return nil
 	case ServerEnvelopeError:
-		we, err := unmarshalStrictPtr[WireError](body)
-		if err != nil {
-			return err
+		if e.Error == nil || e.HandshakeAck != nil || e.Response != nil || e.Notification != nil {
+			return fmt.Errorf("%w: invalid error envelope", ErrFrameInvalidJSON)
 		}
-		if err := we.Validate(); err != nil {
-			return err
-		}
-		*e = ServerEnvelope{Kind: ServerEnvelopeError, Error: we}
-		return nil
+		return e.Error.Validate()
 	default:
-		return fmt.Errorf("%w: server envelope kind=%q", codec.ErrUnknownDiscriminator, tag)
+		return fmt.Errorf("%w: server envelope kind=%q", codec.ErrUnknownDiscriminator, e.Kind)
 	}
 }
 
@@ -222,28 +181,6 @@ func unmarshalEnum[T interface {
 	}
 	*dst = v
 	return nil
-}
-
-func marshalExternalPtr[T any](kind string, ptr *T) ([]byte, error) {
-	if ptr == nil {
-		return nil, ErrFrameSerialization
-	}
-	return codec.MarshalExternalVariant(kind, *ptr)
-}
-
-func marshalAdjacentPtr[T any](kind string, ptr *T) ([]byte, error) {
-	if ptr == nil {
-		return nil, ErrFrameSerialization
-	}
-	return codec.MarshalAdjacent("kind", kind, "body", *ptr, true)
-}
-
-func unmarshalStrictPtr[T any](body json.RawMessage) (*T, error) {
-	var v T
-	if err := codec.UnmarshalStrict(body, &v); err != nil {
-		return nil, err
-	}
-	return &v, nil
 }
 
 func validWireRef(v string) bool {

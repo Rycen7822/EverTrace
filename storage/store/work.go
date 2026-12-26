@@ -2,8 +2,10 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 
+	"evertrace/storage/sqlite"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -49,7 +51,7 @@ func (r *ReadTx) GetCurrentTask(taskID string) (*Task, error) {
 		return Task{
 			RevisionID:    stmt.ColumnText(0),
 			TaskID:        stmt.ColumnText(1),
-			IsCurrent:     scanBool(stmt, 2),
+			IsCurrent:     sqlite.ScanBool(stmt, 2),
 			Lifecycle:     stmt.ColumnText(3),
 			CanonicalGoal: stmt.ColumnText(4),
 			CreatedAtUS:   stmt.ColumnInt64(5),
@@ -69,32 +71,53 @@ func (tx *Tx) UpsertWorkstream(ws Workstream) error {
 	if ws.RevisionID == "" || ws.WorkstreamID == "" {
 		return fmt.Errorf("%w: workstream requires revision_id and workstream_id", ErrInvalidInput)
 	}
-	seq := ws.UpdatedSeq
-	if seq == 0 {
-		seq = tx.seq
+	status := ws.Status
+	if status == "" {
+		status = "active"
 	}
-	if ws.IsCurrent {
-		if err := execSQL(tx.conn, `UPDATE workstreams SET is_current = 0 WHERE workstream_id = ? AND revision_id <> ? AND is_current = 1`,
-			ws.WorkstreamID, ws.RevisionID); err != nil {
-			return err
-		}
-	}
-	return execSQL(tx.conn, `
-		INSERT INTO workstreams (
-			revision_id, workstream_id, is_current, task_id, repository_id, worktree_id,
-			status, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(revision_id) DO UPDATE SET
-			is_current    = excluded.is_current,
-			task_id       = excluded.task_id,
-			repository_id = excluded.repository_id,
-			worktree_id   = excluded.worktree_id,
-			status        = excluded.status,
-			updated_seq   = excluded.updated_seq,
-			payload_json  = excluded.payload_json
-	`, ws.RevisionID, ws.WorkstreamID, ws.IsCurrent, ws.TaskID, ws.RepositoryID, ws.WorktreeID,
-		ws.Status, seq, ws.PayloadJSON)
+	return tx.UpsertWorkEpisode(WorkEpisode{
+		RevisionID:      ws.RevisionID,
+		EpisodeID:       ws.WorkstreamID,
+		IsCurrent:       ws.IsCurrent,
+		TaskID:          ws.TaskID,
+		WorkstreamID:    ws.WorkstreamID,
+		RepositoryID:    ws.RepositoryID,
+		WorktreeID:      ws.WorktreeID,
+		LifecycleStatus: status,
+		BoundaryStatus:  "workstream",
+		UpdatedSeq:      ws.UpdatedSeq,
+		PayloadJSON:     ws.PayloadJSON,
+	})
 }
+
+func (r *ReadTx) GetCurrentWorkstream(wsID string) (*Workstream, error) {
+	ws, err := queryOne(r.conn, `
+		SELECT revision_id, workstream_id, is_current, task_id, repository_id, worktree_id,
+		       lifecycle_status, updated_seq, payload_json
+		FROM work_episodes WHERE episode_id = ? AND is_current = 1 AND boundary_status = 'workstream'
+	`, func(stmt *sqlite3.Stmt) (Workstream, error) {
+		return Workstream{
+			RevisionID:   stmt.ColumnText(0),
+			WorkstreamID: stmt.ColumnText(1),
+			IsCurrent:    sqlite.ScanBool(stmt, 2),
+			TaskID:       stmt.ColumnText(3),
+			RepositoryID: sqlite.ScanNullText(stmt, 4),
+			WorktreeID:   sqlite.ScanNullText(stmt, 5),
+			Status:       stmt.ColumnText(6),
+			UpdatedSeq:   stmt.ColumnInt64(7),
+			PayloadJSON:  stmt.ColumnText(8),
+		}, nil
+	}, wsID)
+	if err != nil {
+		return nil, err
+	}
+	return &ws, nil
+}
+
+const workEpisodeSelectCols = `revision_id, episode_id, is_current, task_id, workstream_id, repository_id, worktree_id,
+       lifecycle_status, boundary_status, source_watermark, semantic_watermark,
+       has_open_loops, open_loop_count, actionable, started_at_us, ended_at_us,
+       occurred_at_us, ingested_at_us, updated_seq, payload_json`
 
 func (tx *Tx) UpsertWorkEpisode(ep WorkEpisode, sessionIDs ...string) error {
 	if ep.RevisionID == "" || ep.EpisodeID == "" {
@@ -105,18 +128,12 @@ func (tx *Tx) UpsertWorkEpisode(ep WorkEpisode, sessionIDs ...string) error {
 		seq = tx.seq
 	}
 	if ep.IsCurrent {
-		if err := execSQL(tx.conn, `UPDATE work_episodes SET is_current = 0 WHERE episode_id = ? AND revision_id <> ? AND is_current = 1`,
-			ep.EpisodeID, ep.RevisionID); err != nil {
+		if err := demoteCurrent(tx.conn, "work_episodes", "episode_id", "revision_id", ep.EpisodeID, ep.RevisionID); err != nil {
 			return err
 		}
 	}
 	if err := execSQL(tx.conn, `
-		INSERT INTO work_episodes (
-			revision_id, episode_id, is_current, task_id, workstream_id, repository_id, worktree_id,
-			lifecycle_status, boundary_status, source_watermark, semantic_watermark,
-			has_open_loops, open_loop_count, actionable, started_at_us, ended_at_us,
-			occurred_at_us, ingested_at_us, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO work_episodes (`+workEpisodeSelectCols+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(revision_id) DO UPDATE SET
 			is_current         = excluded.is_current,
 			task_id            = excluded.task_id,
@@ -167,20 +184,20 @@ func scanWorkEpisode(stmt *sqlite3.Stmt) WorkEpisode {
 	return WorkEpisode{
 		RevisionID:        stmt.ColumnText(0),
 		EpisodeID:         stmt.ColumnText(1),
-		IsCurrent:         scanBool(stmt, 2),
+		IsCurrent:         sqlite.ScanBool(stmt, 2),
 		TaskID:            stmt.ColumnText(3),
 		WorkstreamID:      stmt.ColumnText(4),
-		RepositoryID:      scanNullText(stmt, 5),
-		WorktreeID:        scanNullText(stmt, 6),
+		RepositoryID:      sqlite.ScanNullText(stmt, 5),
+		WorktreeID:        sqlite.ScanNullText(stmt, 6),
 		LifecycleStatus:   stmt.ColumnText(7),
 		BoundaryStatus:    stmt.ColumnText(8),
 		SourceWatermark:   stmt.ColumnInt64(9),
 		SemanticWatermark: stmt.ColumnInt64(10),
-		HasOpenLoops:      scanBool(stmt, 11),
+		HasOpenLoops:      sqlite.ScanBool(stmt, 11),
 		OpenLoopCount:     stmt.ColumnInt64(12),
-		Actionable:        scanBool(stmt, 13),
-		StartedAtUS:       scanNullInt64(stmt, 14),
-		EndedAtUS:         scanNullInt64(stmt, 15),
+		Actionable:        sqlite.ScanBool(stmt, 13),
+		StartedAtUS:       sqlite.ScanNullInt64(stmt, 14),
+		EndedAtUS:         sqlite.ScanNullInt64(stmt, 15),
 		OccurredAtUS:      stmt.ColumnInt64(16),
 		IngestedAtUS:      stmt.ColumnInt64(17),
 		UpdatedSeq:        stmt.ColumnInt64(18),
@@ -216,12 +233,12 @@ type SessionEpisodesPage struct {
 	PageBytes         int
 }
 
-var sessionEpisodeBaseWhere = `es.session_id = ? AND e.lifecycle_status <> 'superseded'` +
+var sessionEpisodeBaseWhere = `es.session_id = ? AND e.lifecycle_status <> 'superseded' AND e.boundary_status <> 'workstream'` +
 	` AND ` + repoReadableCond("e.repository_id") +
 	` AND ` + worktreeReadableCond("e.worktree_id") +
 	` AND ` + sessionReadableCond("es.session_id") +
 	` AND NOT EXISTS (` +
-	`SELECT 1 FROM workstreams ws_chk WHERE ws_chk.workstream_id = e.workstream_id AND ws_chk.is_current = 1` +
+	`SELECT 1 FROM work_episodes ws_chk WHERE ws_chk.episode_id = e.workstream_id AND ws_chk.is_current = 1 AND ws_chk.boundary_status = 'workstream'` +
 	` AND (` + repoBlockedCond("ws_chk.repository_id") + ` OR ` + worktreeBlockedCond("ws_chk.worktree_id") + `))`
 
 type episodeSuppressionPayload struct {
@@ -364,21 +381,15 @@ func (s *sessionEpisodeSuppression) isDigestSuppressed(d SemanticDigest) bool {
 }
 
 func (r *ReadTx) loadSessionEpisodeSuppression() (*sessionEpisodeSuppression, error) {
-	stmt, _, err := r.conn.Prepare(`SELECT ref_hash, target_kind, target_id FROM suppression_hashes`)
-	if err != nil {
-		return nil, err
-	}
 	supp := &sessionEpisodeSuppression{}
 	hasHashes := false
-	for stmt.Step() {
+	if err := sqlite.ForEach(r.conn, `SELECT ref_hash, target_kind, target_id FROM suppression_hashes`, func(stmt *sqlite3.Stmt) error {
 		if !hasHashes {
 			hasHashes = true
 			supp.suppressedRefs = make(map[string]struct{})
 			supp.suppressedObjects = make(map[string]struct{})
 		}
-		refHash := stmt.ColumnText(0)
-		targetKind := stmt.ColumnText(1)
-		targetID := stmt.ColumnText(2)
+		refHash, targetKind, targetID := stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2)
 		if refHash != "" {
 			supp.suppressedRefs[refHash] = struct{}{}
 			supp.suppressedObjects[refHash] = struct{}{}
@@ -386,68 +397,48 @@ func (r *ReadTx) loadSessionEpisodeSuppression() (*sessionEpisodeSuppression, er
 		if targetID != "" && (targetKind == "work_episode" || targetKind == "semantic_digest") {
 			supp.suppressedObjects[targetID] = struct{}{}
 		}
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return nil, stepErr
-	}
-	if !hasHashes {
-		return supp, nil
+		return nil
+	}); err != nil || !hasHashes {
+		return supp, err
 	}
 
 	// Explicit IS NOT NULL is required for SQLite's planner to match partial index idx_source_records_suppression on a JOIN.
-	srStmt, _, err := r.conn.Prepare(`
+	if err := sqlite.ForEach(r.conn, `
 		SELECT sr.source_observation_id, sr.source_receipt_id
 		FROM suppression_hashes sh
 		JOIN source_records sr ON sr.suppression_ref_hash = sh.ref_hash
-		WHERE sr.suppression_ref_hash IS NOT NULL
-	`)
-	if err != nil {
-		return nil, err
-	}
-	for srStmt.Step() {
-		if obsID := srStmt.ColumnText(0); obsID != "" {
+		WHERE sr.suppression_ref_hash IS NOT NULL`, func(stmt *sqlite3.Stmt) error {
+		if obsID := stmt.ColumnText(0); obsID != "" {
 			supp.suppressedRefs[obsID] = struct{}{}
 		}
-		if recID := srStmt.ColumnText(1); recID != "" {
+		if recID := stmt.ColumnText(1); recID != "" {
 			supp.suppressedRefs[recID] = struct{}{}
 		}
-	}
-	stepErr = srStmt.Err()
-	srStmt.Close()
-	if stepErr != nil {
-		return nil, stepErr
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	// Explicit IS NOT NULL is required for SQLite's planner to match partial index idx_search_docs_supp on a JOIN.
-	sdStmt, _, err := r.conn.Prepare(`
+	if err := sqlite.ForEach(r.conn, `
 		SELECT sd.doc_id, sd.candidate_id, sd.source_ref
 		FROM suppression_hashes sh
 		JOIN search_docs sd ON sd.suppression_ref_hash = sh.ref_hash
 		WHERE sd.suppression_ref_hash IS NOT NULL
-		  AND sd.object_kind IN ('work_episode', 'semantic_digest')
-	`)
-	if err != nil {
-		return nil, err
-	}
-	for sdStmt.Step() {
-		if docID := sdStmt.ColumnText(0); docID != "" {
+		  AND sd.object_kind IN ('work_episode', 'semantic_digest')`, func(stmt *sqlite3.Stmt) error {
+		if docID := stmt.ColumnText(0); docID != "" {
 			supp.suppressedObjects[docID] = struct{}{}
 		}
-		if candID := scanNullText(sdStmt, 1); candID != nil && *candID != "" {
+		if candID := sqlite.ScanNullText(stmt, 1); candID != nil && *candID != "" {
 			supp.suppressedObjects[*candID] = struct{}{}
 		}
-		if srcRef := scanNullText(sdStmt, 2); srcRef != nil && *srcRef != "" {
+		if srcRef := sqlite.ScanNullText(stmt, 2); srcRef != nil && *srcRef != "" {
 			supp.suppressedObjects[*srcRef] = struct{}{}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
-	stepErr = sdStmt.Err()
-	sdStmt.Close()
-	if stepErr != nil {
-		return nil, stepErr
-	}
-
 	return supp, nil
 }
 
@@ -461,36 +452,25 @@ func (r *ReadTx) CountSessionEpisodes(sessionID string) (int64, error) {
 	}
 	if supp.empty() {
 		return querySingleInt64(r.conn, `
-			SELECT COUNT(*)
-			FROM episode_sessions es
+			SELECT COUNT(*) FROM episode_sessions es
 			JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
 			WHERE `+sessionEpisodeBaseWhere, sessionID)
 	}
-	stmt, _, err := r.conn.Prepare(`
+	var total int64
+	err = sqlite.ForEach(r.conn, `
 		SELECT e.revision_id, e.episode_id, e.is_current, e.task_id, e.workstream_id, e.repository_id, e.worktree_id,
 		       e.lifecycle_status, e.boundary_status, e.source_watermark, e.semantic_watermark,
 		       e.has_open_loops, e.open_loop_count, e.actionable, e.started_at_us, e.ended_at_us,
 		       e.occurred_at_us, e.ingested_at_us, e.updated_seq, e.payload_json
 		FROM episode_sessions es
 		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
-		WHERE ` + sessionEpisodeBaseWhere)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, sessionID)
-	var total int64
-	for stmt.Step() {
-		ep := scanWorkEpisode(stmt)
-		if supp.isEpisodeSuppressed(ep) {
-			continue
+		WHERE `+sessionEpisodeBaseWhere, func(stmt *sqlite3.Stmt) error {
+		if !supp.isEpisodeSuppressed(scanWorkEpisode(stmt)) {
+			total++
 		}
-		total++
-	}
-	if err := stmt.Err(); err != nil {
-		return 0, err
-	}
-	return total, nil
+		return nil
+	}, sessionID)
+	return total, err
 }
 
 func (r *ReadTx) collectVisibleSessionEpisodes(
@@ -498,21 +478,20 @@ func (r *ReadTx) collectVisibleSessionEpisodes(
 	supp *sessionEpisodeSuppression,
 	limit int,
 ) ([]WorkEpisode, bool, error) {
-	dir := `DESC`
-	cmpOp := `<`
+	dir, cmpOp := `DESC`, `<`
 	if !q.Descending {
-		dir = `ASC`
-		cmpOp = `>`
+		dir, cmpOp = `ASC`, `>`
 	}
-
 	where := sessionEpisodeBaseWhere
 	args := []any{q.SessionID}
 	if q.After != nil {
 		where += fmt.Sprintf(` AND (es.source_watermark %s ? OR (es.source_watermark = ? AND es.episode_id %s ?))`, cmpOp, cmpOp)
 		args = append(args, q.After.SourceWatermark, q.After.SourceWatermark, q.After.EpisodeID)
 	}
-
-	stmt, _, err := r.conn.Prepare(fmt.Sprintf(`
+	candidates := make([]WorkEpisode, 0, min(limit, 64))
+	hasMore := false
+	errStop := errors.New("stop")
+	err := sqlite.ForEach(r.conn, fmt.Sprintf(`
 		SELECT e.revision_id, e.episode_id, e.is_current, e.task_id, e.workstream_id, e.repository_id, e.worktree_id,
 		       e.lifecycle_status, e.boundary_status, e.source_watermark, e.semantic_watermark,
 		       e.has_open_loops, e.open_loop_count, e.actionable, e.started_at_us, e.ended_at_us,
@@ -520,30 +499,19 @@ func (r *ReadTx) collectVisibleSessionEpisodes(
 		FROM episode_sessions es
 		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
 		WHERE %s
-		ORDER BY es.source_watermark %s, es.episode_id %s
-	`, where, dir, dir))
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-
-	candidates := make([]WorkEpisode, 0, min(limit, 64))
-	hasMore := false
-	for stmt.Step() {
+		ORDER BY es.source_watermark %s, es.episode_id %s`, where, dir, dir), func(stmt *sqlite3.Stmt) error {
 		ep := scanWorkEpisode(stmt)
 		if supp.isEpisodeSuppressed(ep) {
-			continue
+			return nil
 		}
 		if len(candidates) >= limit {
 			hasMore = true
-			break
+			return errStop
 		}
 		candidates = append(candidates, ep)
-	}
-	if err := stmt.Err(); err != nil {
+		return nil
+	}, args...)
+	if err != nil && !errors.Is(err, errStop) {
 		return nil, false, err
 	}
 	return candidates, hasMore, nil
@@ -557,32 +525,27 @@ func (r *ReadTx) maxVisibleSessionEpisodeWatermark(sessionID string, supp *sessi
 			JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
 			WHERE `+sessionEpisodeBaseWhere, sessionID)
 	}
-	stmt, _, err := r.conn.Prepare(`
+	var maxWM int64
+	errFound := errors.New("found")
+	err := sqlite.ForEach(r.conn, `
 		SELECT e.revision_id, e.episode_id, e.is_current, e.task_id, e.workstream_id, e.repository_id, e.worktree_id,
 		       e.lifecycle_status, e.boundary_status, e.source_watermark, e.semantic_watermark,
 		       e.has_open_loops, e.open_loop_count, e.actionable, e.started_at_us, e.ended_at_us,
 		       e.occurred_at_us, e.ingested_at_us, e.updated_seq, e.payload_json, es.source_watermark
 		FROM episode_sessions es
 		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
-		WHERE ` + sessionEpisodeBaseWhere + `
-		ORDER BY es.source_watermark DESC, es.episode_id DESC
-	`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, sessionID)
-	for stmt.Step() {
-		ep := scanWorkEpisode(stmt)
-		if supp.isEpisodeSuppressed(ep) {
-			continue
+		WHERE `+sessionEpisodeBaseWhere+`
+		ORDER BY es.source_watermark DESC, es.episode_id DESC`, func(stmt *sqlite3.Stmt) error {
+		if supp.isEpisodeSuppressed(scanWorkEpisode(stmt)) {
+			return nil
 		}
-		return stmt.ColumnInt64(20), nil
-	}
-	if err := stmt.Err(); err != nil {
+		maxWM = stmt.ColumnInt64(20)
+		return errFound
+	}, sessionID)
+	if err != nil && !errors.Is(err, errFound) {
 		return 0, err
 	}
-	return 0, nil
+	return maxWM, nil
 }
 
 func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPage, error) {
@@ -710,7 +673,7 @@ func (r *ReadTx) listEpisodeDigestsBatchWithSuppression(
 			       from_watermark, to_watermark, repository_id, worktree_id, task_id,
 			       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
 			FROM semantic_digests d
-			WHERE d.episode_id IN (` + placeholders(len(chunk)) + `)
+			WHERE d.episode_id IN (` + sqlite.Placeholders(len(chunk)) + `)
 			  AND d.status <> 'rejected_invalid'
 			  AND ` + repoReadableCond("d.repository_id") + `
 			  AND ` + worktreeReadableCond("d.worktree_id") + `
@@ -725,18 +688,6 @@ func (r *ReadTx) listEpisodeDigestsBatchWithSuppression(
 		}, stringsToAny(chunk)...)
 	})
 	return out, err
-}
-
-func (r *ReadTx) listEpisodeDigestsWithSuppression(episodeID string, supp *sessionEpisodeSuppression) ([]SemanticDigest, error) {
-	byEp, err := r.listEpisodeDigestsBatchWithSuppression([]string{episodeID}, supp)
-	if err != nil {
-		return nil, err
-	}
-	out := byEp[episodeID]
-	if out == nil {
-		return make([]SemanticDigest, 0), nil
-	}
-	return out, nil
 }
 
 func (r *ReadTx) listLegacySourceDigestsWithSuppression(

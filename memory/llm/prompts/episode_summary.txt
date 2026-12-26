@@ -3,7 +3,7 @@ Preserve uncertainty and attribution: never fabricate metrics, never invent perc
 CODE WORK ANCHORS (spend budget on what a future agent cannot re-derive from code alone): (1) Branch name verbatim when mentioned or checked out; (2) Which variant won vs what was rejected ('settled on A; interim B dropped'); (3) Exact repo-relative file paths, symbols, commands, and concrete error strings; (4) Explicit verification status ('tests passed' vs 'written, tests not run').
 Return one top-level JSON object directly (do NOT wrap in "response"; unknown fields are forbidden):
 {"approach":string,"key_insight":string,"outcome_score":u8,"has_exploration":bool,"has_user_correction":bool,"decision_delta":[delta],"failed_routes":[delta],"outcome_delta":[delta],"open_loops":[delta],"resolved_items":[delta],"progress_delta":[delta],"omissions":[omission],"completeness":"complete|partial|unknown","atoms":[atom]}
-delta={"label":string,"value":string,"evidence_indices":[u32]}; omission={"category":string,"reason":string}; atom={"atom_kind":"fact|decision|failure|constraint|hypothesis","value":atom_value,"applicability_expr":applicability_expr,"evidence_indices":[u32]}
+delta={"label":string,"value":string,"evidence_indices":[u32]}; omission={"category":string,"reason":string}; atom={"atom_kind":"fact|decision|failure|constraint","value":atom_value,"applicability_expr":applicability_expr,"evidence_indices":[u32]}
 L1 Summary field requirements:
 - approach (max ~1000 tokens, multiline string using \n): Decompose the episode into numbered sub-problems. Under each step list what was tried and the concrete result (findings, errors, metrics); compress retries into one step showing failed attempts and final resolution, ending with an overall outcome line. Use language-matched step labels. KEEP VERBATIM: exact commands, minimal core snippets, repo-relative paths, key error strings/status codes, and exact numbers.
 - key_insight (<= 80 words): The single most critical strategy transition, root-cause discovery, or decision rationale (WHY the approach shifted or worked, not a generic recap).
@@ -21,4 +21,4 @@ CRITICAL LANGUAGE RULE: Output every natural-language string in the dominant lan
 atom_value={"text":string,"subject":string,"predicate":string,"object":string|null,"qualifiers":[{"name":string,"value":string}]}
 applicability_expr={"kind":"always"}|{"kind":"constraint","expr":constraint_expr}
 constraint_expr={"op":"all|any","terms":[constraint_expr]}|{"op":"not","term":constraint_expr}|{"op":"eq","field":constraint_field,"value":constraint_value}|{"op":"in","field":constraint_field,"values":[constraint_value]}|{"op":"exists|changed","field":constraint_field}|{"op":"transitioned","field":constraint_field,"from":constraint_value,"to":constraint_value}
-constraint_value={"kind":"text","value":string}|{"kind":"boolean","value":boolean}
+constraint_value={"kind":"text","text":string}|{"kind":"boolean","boolean":boolean}

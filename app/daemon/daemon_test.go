@@ -631,7 +631,7 @@ func TestDaemonMcpBindingCallReturned(t *testing.T) {
 	taskID, taskRevID := model.NewTaskID(), model.NewRevisionID()
 	wsID, wsRevID := model.NewWorkstreamID(), model.NewRevisionID()
 	epID, epRevID := model.NewWorkEpisodeID(), model.NewRevisionID()
-	opID, bindID := model.NewOperationID(), model.NewWorkBindingRevisionID()
+	opID, bindID := model.NewOperationID(), "wb:"+model.NewRevisionID().String()
 	procID, procRevID := model.NewProcedureID(), model.NewRevisionID()
 	nowUS := time.Now().UnixMicro()
 
@@ -695,7 +695,7 @@ func TestDaemonMcpBindingCallReturned(t *testing.T) {
 	})
 	epJSON := mustJSON(epRec)
 	bindJSON := mustJSON(map[string]any{
-		"work_binding_revision_id": bindID.String(), "operation_id": opID.String(), "assignment_status": "resolved",
+		"work_binding_revision_id": bindID, "operation_id": opID.String(), "assignment_status": "resolved",
 		"task_id": taskID.String(), "workstream_id": wsID.String(), "episode_id": epID.String(), "scope_effect_refs": []string{},
 	})
 	procJSON := mustJSON(procObj)
@@ -725,7 +725,7 @@ func TestDaemonMcpBindingCallReturned(t *testing.T) {
 			return err
 		}
 		if err := tx.UpsertWorkBinding(store.WorkBinding{
-			RecordID: bindID.String(), RecordKind: "work_binding", ObjectID: opID.String(), RevisionID: bindID.String(),
+			RecordID: bindID, RecordKind: "work_binding", ObjectID: opID.String(), RevisionID: bindID,
 			Generation: 1, IsCurrent: true, PrimaryTaskID: &taskIDStr, PrimaryWorkstreamID: &wsIDStr, EpisodeID: &epIDStr,
 			RepositoryID: &repoIDStr, WorktreeID: &wtIDStr, ResolutionState: "resolved", RecordedAtUS: nowUS, PayloadJSON: bindJSON,
 		}); err != nil {
@@ -942,8 +942,8 @@ func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T
 		t.Fatalf("expected quiesced backup job to succeed, got state=%q", jobState)
 	}
 	backupDir := filepath.Join(d.DataDir(), "backups", "backup-"+backupReqID.String())
-	if _, err := wire.LoadRuntimeSnapshot(filepath.Join(backupDir, store.RuntimeSnapshotRelPath)); err != nil {
-		t.Fatalf("load backed-up runtime snapshot: %v", err)
+	if _, err := store.VerifyBackup(backupDir); err != nil {
+		t.Fatalf("verify backup: %v", err)
 	}
 }
 
@@ -1490,7 +1490,7 @@ func TestDaemonMaintenanceBarrierBlocksWatchOnceAndWebUICallbacksUnderRace(t *te
 		for i := 0; i < 12; i++ {
 			if i%4 == 0 {
 				if _, err := d.Barrier().RunQuiescedBackup(stressCtx, d.Store(), store.BackupOptions{
-					JobID: fmt.Sprintf("race-backup-%d", i), NowUS: d.nowUS(),
+					JobID: fmt.Sprintf("race-backup-%d", i),
 				}, hooks); err != nil {
 					return fmt.Errorf("RunQuiescedBackup iter %d: %w", i, err)
 				}

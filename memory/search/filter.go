@@ -603,9 +603,11 @@ func LoadVitalityOverlayFromDB(rx *store.ReadTx) (VitalityOverlaySnapshot, error
 		return snap, nil
 	}
 	stmt, _, err := rx.Conn().Prepare(`
-		SELECT object_id, state, fade_multiplier_bps
-		FROM memory_vitality
-		WHERE state IN ('fading', 'dormant')
+		SELECT atom_id, vitality_state, fade_multiplier_bps
+		FROM atoms WHERE is_current = 1 AND vitality_state IN ('fading', 'dormant')
+		UNION ALL
+		SELECT procedure_id, vitality_state, fade_multiplier_bps
+		FROM procedures WHERE is_current = 1 AND vitality_state IN ('fading', 'dormant')
 	`)
 	if err != nil {
 		return snap, err

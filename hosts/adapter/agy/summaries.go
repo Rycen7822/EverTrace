@@ -114,7 +114,7 @@ func (p *SummaryPool) Fetch(
 		ctx = context.Background()
 	}
 
-	if _, err := sqlite.WALSHMStamp(norm); err != nil {
+	if err := sqlite.CheckRegularPrivateDB(norm); err != nil {
 		p.pools.Evict(norm)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil

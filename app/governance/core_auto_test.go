@@ -96,8 +96,6 @@ func seedGlobalCoreAutoProposal(t *testing.T, env *revTestEnv, obsByte byte, tex
 
 func TestExecuteCoreAutomaticJob_FullAutoAcceptsGlobalCore(t *testing.T) {
 	env := newRevTestEnv(t, WithReviewGlobalPromotion(config.GlobalPromotionConfig{
-		Atom:           config.PromotionSemiAuto,
-		Procedure:      config.PromotionSemiAuto,
 		CoreMembership: config.PromotionFullAuto,
 	}))
 	ctx := context.Background()
@@ -175,8 +173,6 @@ func TestExecuteCoreAutomaticJob_FullAutoAcceptsGlobalCore(t *testing.T) {
 
 func TestExecuteCoreAutomaticJob_PolicyDisabledFailsClosed(t *testing.T) {
 	env := newRevTestEnv(t, WithReviewGlobalPromotion(config.GlobalPromotionConfig{
-		Atom:           config.PromotionSemiAuto,
-		Procedure:      config.PromotionSemiAuto,
 		CoreMembership: config.PromotionFullAuto,
 	}))
 	ctx := context.Background()
@@ -184,8 +180,6 @@ func TestExecuteCoreAutomaticJob_PolicyDisabledFailsClosed(t *testing.T) {
 	_, _, job, propRef := seedGlobalCoreAutoProposal(t, env, 0x72, "Never bypass TLS verification.")
 
 	env.svc.UpdateLiveConfig(revTestHash(0xd1), config.GlobalPromotionConfig{
-		Atom:           config.PromotionSemiAuto,
-		Procedure:      config.PromotionSemiAuto,
 		CoreMembership: config.PromotionManual,
 	})
 

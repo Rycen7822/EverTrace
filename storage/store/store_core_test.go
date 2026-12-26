@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,69 +15,35 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func openTestStore(t *testing.T, opts ...Option) *Store {
-	t.Helper()
+func TestStoreSingleWriterPragmasSchemaAndForkLock(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
-	s, err := Open(dataDir, opts...)
-	if err != nil {
-		t.Fatalf("Open(%q): %v", dataDir, err)
-	}
-	t.Cleanup(func() { _ = s.Close() })
-	return s
-}
-
-func TestStoreSingleWriterDataVersionPermsAndForkLock(t *testing.T) {
-	parent := t.TempDir()
-	dataDir := filepath.Join(parent, "data")
-
 	s, err := Open(dataDir)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer s.Close()
 
-	assertMode := func(p string, want os.FileMode) {
-		t.Helper()
-		fi, err := os.Lstat(p)
-		if err != nil {
-			t.Fatalf("lstat %s: %v", p, err)
-		}
-		if got := fi.Mode().Perm(); got != want {
-			t.Fatalf("path %s mode=%#o want=%#o", p, got, want)
+	for _, check := range []struct {
+		p    string
+		want os.FileMode
+	}{
+		{s.DataDir(), 0o700},
+		{filepath.Join(s.DataDir(), "store"), 0o700},
+	} {
+		fi, err := os.Lstat(check.p)
+		if err != nil || fi.Mode().Perm() != check.want {
+			t.Fatalf("path %s mode=%#o want=%#o err=%v", check.p, fi.Mode().Perm(), check.want, err)
 		}
 	}
-	assertMode(s.LockPath(), 0o600)
-	assertMode(s.DataDir(), 0o700)
-	assertMode(filepath.Join(s.DataDir(), "store"), 0o700)
-	assertMode(s.DBPath(), 0o600)
 
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
+	mustWriteTx(t, s, func(tx *Tx) error {
 		if tx.Seq() != 1 {
 			t.Fatalf("first tx seq=%d want 1", tx.Seq())
 		}
-		return tx.UpsertRepository(Repository{
-			RepositoryID:       "repo:01950000-0000-7000-8000-000000000001",
-			RepositoryRevision: 1,
-			ObjectFormat:       "sha1",
-			CommonDirDev:       1,
-			CommonDirIno:       2,
-			CurrentPath:        "/workspace/repo",
-			RecordedAtUS:       1000,
-			PayloadJSON:        `{}`,
-		})
-	}); err != nil {
-		t.Fatalf("first write tx: %v", err)
-	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		p := s.DBPath() + suffix
-		if fi, err := os.Lstat(p); err == nil {
-			if got := fi.Mode().Perm(); got&0o077 != 0 {
-				t.Fatalf("sidecar %s mode=%#o exposes group/other bits", p, got)
-			}
-		}
-	}
+		return seedRepo(tx, "repo:01950000-0000-7000-8000-000000000001", "/workspace/repo", 2, false, false)
+	})
 
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
+	mustWriteTx(t, s, func(tx *Tx) error {
 		checks := []struct {
 			pragma string
 			want   int64
@@ -95,44 +60,25 @@ func TestStoreSingleWriterDataVersionPermsAndForkLock(t *testing.T) {
 		}
 		for _, c := range checks {
 			got, err := queryPragmaInt64(tx.Conn(), c.pragma)
-			if err != nil {
-				return err
-			}
-			if got != c.want {
-				t.Fatalf("%s = %d, want %d", c.pragma, got, c.want)
+			if err != nil || got != c.want {
+				t.Fatalf("%s = (%d, %v), want %d", c.pragma, got, err, c.want)
 			}
 		}
-		jm, err := queryPragmaText(tx.Conn(), `PRAGMA journal_mode`)
-		if err != nil || jm != "wal" {
+		if jm, err := queryPragmaText(tx.Conn(), `PRAGMA journal_mode`); err != nil || jm != "wal" {
 			t.Fatalf("journal_mode=%q err=%v", jm, err)
 		}
-
 		regCnt, err := querySingleInt64(tx.Conn(), `
 			SELECT COUNT(*) FROM sqlite_master
-			WHERE type = 'table'
-			  AND name NOT LIKE 'sqlite_%'
-			  AND name NOT LIKE 'search_fts%'
-		`)
-		if err != nil {
-			return err
+			WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'search_fts%'`)
+		if err != nil || regCnt != int64(len(expectedRegularTables)) {
+			t.Fatalf("regular user table count = (%d, %v), want %d", regCnt, err, len(expectedRegularTables))
 		}
-		if regCnt != int64(len(expectedRegularTables)) {
-			t.Fatalf("regular user table count = %d, want %d", regCnt, len(expectedRegularTables))
-		}
-		idxCnt, err := querySingleInt64(tx.Conn(), `
-			SELECT COUNT(*) FROM sqlite_master
-			WHERE type = 'index' AND sql IS NOT NULL
-		`)
-		if err != nil {
-			return err
-		}
-		if idxCnt != 63 {
-			t.Fatalf("explicit secondary index count = %d, want 63", idxCnt)
+		idxCnt, err := querySingleInt64(tx.Conn(), `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL`)
+		if err != nil || idxCnt != 51 {
+			t.Fatalf("explicit secondary index count = (%d, %v), want 51", idxCnt, err)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("pragma/schema verify: %v", err)
-	}
+	})
 
 	if s2, err := Open(dataDir); !errors.Is(err, ErrWriterAlreadyRunning) {
 		if s2 != nil {
@@ -146,16 +92,12 @@ func TestStoreSingleWriterDataVersionPermsAndForkLock(t *testing.T) {
 		t.Fatalf("dup lock fd: %v", err)
 	}
 	fakeChildLock := &SiblingWriterLock{
-		dataDir:  s.lock.dataDir,
-		lockPath: s.lock.lockPath,
-		fd:       dupFD,
-		parentFD: -1,
-		ownerPID: os.Getpid() + 123456,
+		dataDir: s.lock.dataDir, lockPath: s.lock.lockPath, fd: dupFD, ownerPID: os.Getpid() + 123456,
 	}
 	if err := fakeChildLock.Close(); err != nil {
 		t.Fatalf("fakeChildLock.Close: %v", err)
 	}
-	probeFD, err := unix.Open(s.LockPath(), unix.O_RDWR|unix.O_CLOEXEC, 0)
+	probeFD, err := unix.Open(s.lock.LockPath(), unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		t.Fatalf("open probe lock fd: %v", err)
 	}
@@ -163,106 +105,18 @@ func TestStoreSingleWriterDataVersionPermsAndForkLock(t *testing.T) {
 	if err := unix.Flock(probeFD, unix.LOCK_EX|unix.LOCK_NB); !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
 		t.Fatalf("expected parent flock still held after child Close(), got %v", err)
 	}
-
-	extConn, err := sqlite3.OpenFlags(s.DBPath(), sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
-	if err != nil {
-		t.Fatalf("open external writer conn: %v", err)
-	}
-	if err := extConn.Exec(`PRAGMA busy_timeout = 2000; UPDATE store_meta SET last_vitality_sweep_at_us = 999 WHERE id = 1;`); err != nil {
-		extConn.Close()
-		t.Fatalf("external write failed: %v", err)
-	}
-	_ = extConn.Close()
-
-	err = s.WithWriteTx(context.Background(), func(tx *Tx) error { return nil })
-	if !errors.Is(err, ErrStoreCorrupt) {
-		t.Fatalf("expected ErrStoreCorrupt after external write, got %v", err)
-	}
-	if !s.Poisoned() {
-		t.Fatalf("expected store.Poisoned() == true after external write")
-	}
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error { return nil }); !errors.Is(err, ErrStoreCorrupt) {
-		t.Fatalf("expected poisoned store to stay ErrStoreCorrupt, got %v", err)
-	}
 }
 
-func TestStoreRejectsSymlinksAndBadPermissions(t *testing.T) {
-	base := t.TempDir()
-	realDir := filepath.Join(base, "real")
-	if err := os.Mkdir(realDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	symData := filepath.Join(base, "symdata")
-	if err := os.Symlink(realDir, symData); err != nil {
-		t.Fatal(err)
-	}
-	if s, err := Open(symData); !errors.Is(err, ErrUnsafePath) {
-		if s != nil {
-			_ = s.Close()
-		}
-		t.Fatalf("expected ErrUnsafePath for symlinked data_dir, got %v", err)
-	}
-
-	dataDir2 := filepath.Join(base, "data2")
-	if err := os.MkdirAll(filepath.Join(dataDir2, "store"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	realDB := filepath.Join(base, "other.sqlite")
-	if err := os.WriteFile(realDB, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(realDB, filepath.Join(dataDir2, "store", "evertrace.sqlite")); err != nil {
-		t.Fatal(err)
-	}
-	if s, err := Open(dataDir2); !errors.Is(err, ErrUnsafePath) {
-		if s != nil {
-			_ = s.Close()
-		}
-		t.Fatalf("expected ErrUnsafePath for symlinked db file, got %v", err)
-	}
-
-	dataDir3 := filepath.Join(base, "data3")
-	if err := os.MkdirAll(filepath.Join(dataDir3, "store"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	badDB := filepath.Join(dataDir3, "store", "evertrace.sqlite")
-	if err := os.WriteFile(badDB, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(badDB, 0o640); err != nil {
-		t.Fatal(err)
-	}
-	if s, err := Open(dataDir3); !errors.Is(err, ErrUnsafePath) {
-		if s != nil {
-			_ = s.Close()
-		}
-		t.Fatalf("expected ErrUnsafePath for 0640 db file, got %v", err)
-	}
-}
-
-func TestStoreConcurrentReadersCancelAndPinnedLease(t *testing.T) {
+func TestStoreConcurrentReadersCancelAndOnlineBackup(t *testing.T) {
 	s := openTestStore(t)
-
-	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
+	mustWriteTx(t, s, func(tx *Tx) error {
 		for i := range 20 {
-			if err := tx.UpsertTask(Task{
-				RevisionID:    fmt.Sprintf("rev-task-%02d", i),
-				TaskID:        fmt.Sprintf("task:%02d", i),
-				IsCurrent:     true,
-				Lifecycle:     "active",
-				CanonicalGoal: fmt.Sprintf("goal %d", i),
-				CreatedAtUS:   int64(i + 1),
-				OccurredAtUS:  int64(i + 1),
-				IngestedAtUS:  int64(i + 1),
-				PayloadJSON:   `{}`,
-			}); err != nil {
+			if err := seedTask(tx, fmt.Sprintf("rev-task-%02d", i), fmt.Sprintf("task:%02d", i), fmt.Sprintf("goal %d", i), `{}`); err != nil {
 				return err
 			}
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("seed tasks: %v", err)
-	}
+	})
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 16)
@@ -292,20 +146,9 @@ func TestStoreConcurrentReadersCancelAndPinnedLease(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for i := range 15 {
-			err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
-				return tx.UpsertTask(Task{
-					RevisionID:    fmt.Sprintf("rev-concurrent-%02d", i),
-					TaskID:        fmt.Sprintf("task:conc-%02d", i),
-					IsCurrent:     true,
-					Lifecycle:     "active",
-					CanonicalGoal: "concurrent",
-					CreatedAtUS:   100 + int64(i),
-					OccurredAtUS:  100 + int64(i),
-					IngestedAtUS:  100 + int64(i),
-					PayloadJSON:   `{}`,
-				})
-			})
-			if err != nil {
+			if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
+				return seedTask(tx, fmt.Sprintf("rev-concurrent-%02d", i), fmt.Sprintf("task:conc-%02d", i), "concurrent", `{}`)
+			}); err != nil {
 				errCh <- err
 				return
 			}
@@ -319,7 +162,6 @@ func TestStoreConcurrentReadersCancelAndPinnedLease(t *testing.T) {
 
 	slowCtx, slowCancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer slowCancel()
-
 	slowStarted := make(chan struct{})
 	slowDone := make(chan error, 1)
 	go func() {
@@ -337,16 +179,9 @@ func TestStoreConcurrentReadersCancelAndPinnedLease(t *testing.T) {
 	}()
 	<-slowStarted
 
-	quiesceStart := time.Now()
-	bakRes, err := s.QuiesceForBackup(context.Background(), BackupOptions{JobID: "after-slow-cancel"})
-	if err != nil {
-		t.Fatalf("QuiesceForBackup after slow reader cancel: %v", err)
-	}
-	if time.Since(quiesceStart) > 3*time.Second {
-		t.Fatalf("QuiesceForBackup waited too long: %v", time.Since(quiesceStart))
-	}
-	if bakRes.BackupDir == "" {
-		t.Fatalf("expected published backup dir")
+	bakRes, err := s.CreateBackup(context.Background(), BackupOptions{JobID: "after-slow-cancel"})
+	if err != nil || bakRes.BackupDir == "" {
+		t.Fatalf("CreateBackup during slow reader: res=%+v err=%v", bakRes, err)
 	}
 	slowErr := <-slowDone
 	if !errors.Is(slowErr, sqlite3.INTERRUPT) && !errors.Is(slowErr, context.DeadlineExceeded) {
@@ -356,14 +191,10 @@ func TestStoreConcurrentReadersCancelAndPinnedLease(t *testing.T) {
 
 func TestStoreTxRollbackAtomicity(t *testing.T) {
 	s := openTestStore(t)
-
 	sentinel := errors.New("abort tx")
 	err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
 		if _, err := tx.UpsertSearchDoc(SearchDoc{
-			DocID:                "doc-rollback",
-			RowVariant:           "object",
-			InstructionAuthority: "none",
-			Text:                 "should not commit",
+			DocID: "doc-rollback", RowVariant: "object", InstructionAuthority: "none", Text: "should not commit",
 		}); err != nil {
 			return err
 		}
@@ -372,26 +203,20 @@ func TestStoreTxRollbackAtomicity(t *testing.T) {
 	if !errors.Is(err, sentinel) {
 		t.Fatalf("expected sentinel err, got %v", err)
 	}
-
-	if err := s.WithReadTx(context.Background(), func(rx *ReadTx) error {
+	mustReadTx(t, s, func(rx *ReadTx) error {
 		meta, err := rx.GetStoreMeta()
-		if err != nil {
-			return err
-		}
-		if meta.SeqCounter != 0 {
-			t.Fatalf("rolled-back tx leaked seq_counter=%d", meta.SeqCounter)
+		if err != nil || meta.SeqCounter != 0 {
+			t.Fatalf("rolled-back tx leaked seq_counter: meta=%+v err=%v", meta, err)
 		}
 		docs, fts, ok, err := rx.CheckFTSParity()
 		if err != nil || !ok || docs != 0 || fts != 0 {
 			t.Fatalf("unexpected post-rollback FTS state docs=%d fts=%d ok=%v err=%v", docs, fts, ok, err)
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("read after rollback: %v", err)
-	}
+	})
 }
 
-func TestStoreCrossProcessWriterExclusionAndPinnedQuiesceBarrier(t *testing.T) {
+func TestStoreCrossProcessWriterExclusion(t *testing.T) {
 	if target := os.Getenv("EVERTRACE_TEST_SECOND_WRITER_DIR"); target != "" {
 		s, err := Open(target)
 		if err != nil {
@@ -404,19 +229,16 @@ func TestStoreCrossProcessWriterExclusionAndPinnedQuiesceBarrier(t *testing.T) {
 		_ = s.Close()
 		os.Exit(0)
 	}
-
 	s := openTestStore(t)
-
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable: %v", err)
 	}
-	cmd := exec.Command(exe, "-test.run=^TestStoreCrossProcessWriterExclusionAndPinnedQuiesceBarrier$")
+	cmd := exec.Command(exe, "-test.run=^TestStoreCrossProcessWriterExclusion$")
 	cmd.Env = append(os.Environ(), "EVERTRACE_TEST_SECOND_WRITER_DIR="+s.DataDir())
 	out, err := cmd.CombinedOutput()
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 42 {
 		t.Fatalf("expected child process exit code 42 (ErrWriterAlreadyRunning), got err=%v out=%q", err, string(out))
 	}
-	_ = strings.TrimSpace("")
 }

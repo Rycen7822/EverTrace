@@ -120,8 +120,8 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 
 	sessCnt := countQ(`SELECT COUNT(*) FROM sessions WHERE resolved_repository_id = ? OR prospective_repository_id = ?`, repoStr, repoStr)
 	evCnt := countQ(`SELECT COUNT(*) FROM source_records WHERE repository_id = ?`, repoStr)
-	wsCnt := countQ(`SELECT COUNT(DISTINCT workstream_id) FROM workstreams WHERE repository_id = ?`, repoStr)
-	epCnt := countQ(`SELECT COUNT(DISTINCT episode_id) FROM work_episodes WHERE repository_id = ?`, repoStr)
+	wsCnt := countQ(`SELECT COUNT(DISTINCT workstream_id) FROM work_episodes WHERE repository_id = ? AND boundary_status = 'workstream'`, repoStr)
+	epCnt := countQ(`SELECT COUNT(DISTINCT episode_id) FROM work_episodes WHERE repository_id = ? AND boundary_status <> 'workstream'`, repoStr)
 	if qErr != nil {
 		return nil, qErr
 	}
@@ -438,7 +438,7 @@ func maintCollectRepoRefSeeds(
 	if err := govForEachRow(conn, `
 		SELECT episode_id, revision_id
 		FROM work_episodes
-		WHERE workstream_id IN (SELECT workstream_id FROM workstreams WHERE repository_id = ?)
+		WHERE workstream_id IN (SELECT workstream_id FROM work_episodes WHERE repository_id = ? AND boundary_status = 'workstream')
 	`, func(stmt *sqlite3.Stmt) error {
 		epID := stmt.ColumnText(0)
 		repoEpisodes[epID] = struct{}{}

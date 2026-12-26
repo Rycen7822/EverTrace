@@ -684,8 +684,8 @@ func lookupObjectScopeHints(
 
 	case "workstream":
 		_, err = lookupRevOrObj(
-			`SELECT repository_id, worktree_id, task_id FROM workstreams WHERE revision_id = ?`,
-			`SELECT repository_id, worktree_id, task_id FROM workstreams WHERE workstream_id = ? AND is_current = 1`,
+			`SELECT repository_id, worktree_id, task_id FROM work_episodes WHERE revision_id = ?`,
+			`SELECT repository_id, worktree_id, task_id FROM work_episodes WHERE episode_id = ? AND is_current = 1 AND boundary_status = 'workstream'`,
 		)
 		return repos, wts, tasks, err
 

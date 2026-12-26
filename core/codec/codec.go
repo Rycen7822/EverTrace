@@ -2,6 +2,8 @@ package codec
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
 	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
@@ -75,6 +77,46 @@ func MarshalCanonical(v any) ([]byte, error) {
 		return nil, err
 	}
 	return bytes.TrimSuffix(out, []byte{'\n'}), nil
+}
+
+type canonicalDigestEnvelope struct {
+	SchemaTag     string `json:"schema_tag"`
+	SchemaVersion uint32 `json:"schema_version"`
+	Value         any    `json:"value"`
+}
+
+// MarshalCanonicalEnvelope serializes a versioned domain-separated value as canonical JSON.
+func MarshalCanonicalEnvelope(schemaTag string, schemaVersion uint32, v any) ([]byte, error) {
+	if schemaTag == "" {
+		return nil, errors.New("codec: schema tag must not be empty")
+	}
+	return MarshalCanonical(canonicalDigestEnvelope{
+		SchemaTag:     schemaTag,
+		SchemaVersion: schemaVersion,
+		Value:         v,
+	})
+}
+
+// SHA256Canonical hashes a domain-separated value serialized via MarshalCanonical.
+func SHA256Canonical(schemaTag string, schemaVersion uint32, v any) ([32]byte, error) {
+	encoded, err := MarshalCanonicalEnvelope(schemaTag, schemaVersion, v)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(encoded), nil
+}
+
+// HMACCanonical computes HMAC-SHA256 over a domain-separated value serialized via MarshalCanonical.
+func HMACCanonical(key []byte, schemaTag string, schemaVersion uint32, v any) ([32]byte, error) {
+	encoded, err := MarshalCanonicalEnvelope(schemaTag, schemaVersion, v)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(encoded)
+	var out [32]byte
+	mac.Sum(out[:0])
+	return out, nil
 }
 
 func wrapDecodeError(err error) error {
@@ -197,157 +239,4 @@ func PeekTag(data []byte, tagField string) (string, error) {
 		return "", fmt.Errorf("%w: %q", ErrMissingDiscriminator, tagField)
 	}
 	return tagVal, nil
-}
-
-func UnmarshalAdjacent(data []byte, tagField, contentField string) (tag string, content jsonv1.RawMessage, hasContent bool, err error) {
-	if !utf8.Valid(data) {
-		return "", nil, false, ErrInvalidUTF8
-	}
-	dec := jsontext.NewDecoder(bytes.NewReader(data), strictSyntaxOpts)
-	tok, err := dec.ReadToken()
-	if err != nil {
-		return "", nil, false, wrapDecodeError(err)
-	}
-	if tok.Kind() != '{' {
-		return "", nil, false, fmt.Errorf("%w: expected json object for %q", ErrMissingDiscriminator, tagField)
-	}
-
-	var foundTag bool
-	for dec.PeekKind() != '}' {
-		keyTok, err := dec.ReadToken()
-		if err != nil {
-			return "", nil, false, wrapDecodeError(err)
-		}
-		key := keyTok.String()
-		valRaw, err := dec.ReadValue()
-		if err != nil {
-			return "", nil, false, wrapDecodeError(err)
-		}
-		switch key {
-		case tagField:
-			if err := UnmarshalStrict(valRaw, &tag); err != nil {
-				return "", nil, false, fmt.Errorf("%w: field %q must be string: %v", ErrMissingDiscriminator, tagField, err)
-			}
-			foundTag = true
-		case contentField:
-			content = append(jsonv1.RawMessage(nil), valRaw...)
-			hasContent = true
-		default:
-			return "", nil, false, fmt.Errorf("%w: %q", ErrUnknownField, key)
-		}
-	}
-	if _, err := dec.ReadToken(); err != nil {
-		return "", nil, false, wrapDecodeError(err)
-	}
-	if extra, err := dec.ReadToken(); err == nil {
-		return "", nil, false, fmt.Errorf("%w: unexpected %v", ErrTrailingData, extra.Kind())
-	} else if !errors.Is(err, io.EOF) {
-		return "", nil, false, fmt.Errorf("%w: %v", ErrTrailingData, err)
-	}
-	if !foundTag {
-		return "", nil, false, fmt.Errorf("%w: %q", ErrMissingDiscriminator, tagField)
-	}
-	return tag, content, hasContent, nil
-}
-
-func MarshalAdjacent(tagField, tagValue, contentField string, content any, includeContent bool) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := jsontext.NewEncoder(&buf, jsontext.EscapeForHTML(false), jsontext.EscapeForJS(false))
-	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteToken(jsontext.String(tagField)); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteToken(jsontext.String(tagValue)); err != nil {
-		return nil, err
-	}
-	if includeContent {
-		if err := enc.WriteToken(jsontext.String(contentField)); err != nil {
-			return nil, err
-		}
-		raw, err := MarshalCanonical(content)
-		if err != nil {
-			return nil, err
-		}
-		if err := enc.WriteValue(raw); err != nil {
-			return nil, err
-		}
-	}
-	if err := enc.WriteToken(jsontext.EndObject); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
-}
-
-func MarshalExternalVariant(key string, payload any) ([]byte, error) {
-	raw, err := MarshalCanonical(payload)
-	if err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	enc := jsontext.NewEncoder(&buf, jsontext.EscapeForHTML(false), jsontext.EscapeForJS(false))
-	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteToken(jsontext.String(key)); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteValue(raw); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteToken(jsontext.EndObject); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
-}
-
-// UnmarshalExternalEnum strictly decodes a unit string variant ("v") or single-key object ({"v":body}).
-func UnmarshalExternalEnum(data []byte) (variant string, body jsonv1.RawMessage, isUnit bool, err error) {
-	if !utf8.Valid(data) {
-		return "", nil, false, ErrInvalidUTF8
-	}
-	dec := jsontext.NewDecoder(bytes.NewReader(data), strictSyntaxOpts)
-	tok, err := dec.ReadToken()
-	if err != nil {
-		return "", nil, false, wrapDecodeError(err)
-	}
-	switch tok.Kind() {
-	case '"':
-		variant = tok.String()
-		if extra, err := dec.ReadToken(); err == nil {
-			return "", nil, false, fmt.Errorf("%w: unexpected %v", ErrTrailingData, extra.Kind())
-		} else if !errors.Is(err, io.EOF) {
-			return "", nil, false, fmt.Errorf("%w: %v", ErrTrailingData, err)
-		}
-		return variant, nil, true, nil
-	case '{':
-		if dec.PeekKind() == '}' {
-			return "", nil, false, fmt.Errorf("%w: empty enum object", ErrMissingDiscriminator)
-		}
-		keyTok, err := dec.ReadToken()
-		if err != nil {
-			return "", nil, false, wrapDecodeError(err)
-		}
-		key := keyTok.String()
-		valRaw, err := dec.ReadValue()
-		if err != nil {
-			return "", nil, false, wrapDecodeError(err)
-		}
-		valCopy := append(jsonv1.RawMessage(nil), valRaw...)
-		if dec.PeekKind() != '}' {
-			return "", nil, false, fmt.Errorf("%w: external enum must have exactly one key", ErrUnknownField)
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return "", nil, false, wrapDecodeError(err)
-		}
-		if extra, err := dec.ReadToken(); err == nil {
-			return "", nil, false, fmt.Errorf("%w: unexpected %v", ErrTrailingData, extra.Kind())
-		} else if !errors.Is(err, io.EOF) {
-			return "", nil, false, fmt.Errorf("%w: %v", ErrTrailingData, err)
-		}
-		return key, valCopy, false, nil
-	default:
-		return "", nil, false, fmt.Errorf("%w: expected string or object enum", ErrMissingDiscriminator)
-	}
 }

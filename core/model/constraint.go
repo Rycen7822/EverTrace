@@ -1,11 +1,9 @@
 package model
 
 import (
-	"fmt"
 	"slices"
 	"strings"
 
-	"evertrace/core/canonical"
 	"evertrace/core/codec"
 )
 
@@ -90,10 +88,19 @@ const (
 	ConstraintValueBoolean ConstraintValueKind = "boolean"
 )
 
+func (k *ConstraintValueKind) UnmarshalText(b []byte) error {
+	v := ConstraintValueKind(b)
+	if v != ConstraintValueText && v != ConstraintValueBoolean {
+		return NewError(ErrorInvalidInput, "invalid constraint value kind")
+	}
+	*k = v
+	return nil
+}
+
 type ConstraintValue struct {
-	Kind    ConstraintValueKind
-	Text    string
-	Boolean bool
+	Kind    ConstraintValueKind `json:"kind"`
+	Text    string              `json:"text,omitempty"`
+	Boolean bool                `json:"boolean,omitempty"`
 }
 
 func TextValue(s string) ConstraintValue { return ConstraintValue{Kind: ConstraintValueText, Text: s} }
@@ -104,11 +111,14 @@ func BoolValue(b bool) ConstraintValue {
 func (v ConstraintValue) Validate() error {
 	switch v.Kind {
 	case ConstraintValueText:
-		if len(v.Text) == 0 || len(v.Text) > MaxConstraintValueBytes || codec.HasControlRune(v.Text) {
+		if v.Boolean || len(v.Text) == 0 || len(v.Text) > MaxConstraintValueBytes || codec.HasControlRune(v.Text) {
 			return NewError(ErrorInvalidInput, "invalid constraint text value")
 		}
 		return nil
 	case ConstraintValueBoolean:
+		if v.Text != "" {
+			return NewError(ErrorInvalidInput, "invalid constraint boolean value")
+		}
 		return nil
 	default:
 		return NewError(ErrorInvalidInput, "invalid constraint value kind")
@@ -132,51 +142,6 @@ func (v ConstraintValue) Compare(other ConstraintValue) int {
 		return -1
 	}
 	return 1
-}
-
-func (v ConstraintValue) CanonicalValue() canonical.Value {
-	if v.Kind == ConstraintValueBoolean {
-		return canonical.Bool(v.Boolean)
-	}
-	return canonical.String(v.Text)
-}
-
-func (v ConstraintValue) MarshalJSON() ([]byte, error) {
-	if err := v.Validate(); err != nil {
-		return nil, err
-	}
-	if v.Kind == ConstraintValueBoolean {
-		return codec.MarshalAdjacent("kind", "boolean", "value", v.Boolean, true)
-	}
-	return codec.MarshalAdjacent("kind", "text", "value", v.Text, true)
-}
-
-func (v *ConstraintValue) UnmarshalJSON(data []byte) error {
-	tag, content, hasContent, err := codec.UnmarshalAdjacent(data, "kind", "value")
-	if err != nil {
-		return err
-	}
-	if !hasContent {
-		return NewError(ErrorInvalidInput, "constraint value requires content")
-	}
-	switch ConstraintValueKind(tag) {
-	case ConstraintValueText:
-		var s string
-		if err := codec.UnmarshalStrict(content, &s); err != nil {
-			return err
-		}
-		*v = TextValue(s)
-		return nil
-	case ConstraintValueBoolean:
-		var b bool
-		if err := codec.UnmarshalStrict(content, &b); err != nil {
-			return err
-		}
-		*v = BoolValue(b)
-		return nil
-	default:
-		return fmt.Errorf("%w: kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
 }
 
 type ConstraintBinding struct {
@@ -279,15 +244,25 @@ const (
 	OpTransitioned ConstraintOp = "transitioned"
 )
 
+func (op *ConstraintOp) UnmarshalText(b []byte) error {
+	switch v := ConstraintOp(b); v {
+	case OpAll, OpAny, OpNot, OpEq, OpIn, OpExists, OpChanged, OpTransitioned:
+		*op = v
+		return nil
+	default:
+		return NewError(ErrorInvalidInput, "unknown constraint op")
+	}
+}
+
 type ConstraintExpr struct {
-	Op     ConstraintOp
-	Terms  []ConstraintExpr
-	Term   *ConstraintExpr
-	Field  ConstraintField
-	Value  ConstraintValue
-	Values []ConstraintValue
-	From   ConstraintValue
-	To     ConstraintValue
+	Op     ConstraintOp      `json:"op"`
+	Terms  []ConstraintExpr  `json:"terms,omitempty"`
+	Term   *ConstraintExpr   `json:"term,omitempty"`
+	Field  ConstraintField   `json:"field,omitempty"`
+	Value  ConstraintValue   `json:"value,omitzero"`
+	Values []ConstraintValue `json:"values,omitempty"`
+	From   ConstraintValue   `json:"from,omitzero"`
+	To     ConstraintValue   `json:"to,omitzero"`
 }
 
 func ConstraintAll(terms ...ConstraintExpr) ConstraintExpr {
@@ -523,159 +498,6 @@ func (e ConstraintExpr) evaluateInner(current, previous map[ConstraintField]Cons
 	}
 }
 
-func (e ConstraintExpr) CanonicalValue() canonical.Value {
-	switch e.Op {
-	case OpAll, OpAny:
-		items := make([]canonical.Value, len(e.Terms))
-		for i, term := range e.Terms {
-			items[i] = term.CanonicalValue()
-		}
-		return canonical.Seq(canonical.String(string(e.Op)), canonical.Seq(items...))
-	case OpNot:
-		return canonical.Seq(canonical.String("not"), e.Term.CanonicalValue())
-	case OpEq:
-		return canonical.Seq(canonical.String("eq"), canonical.String(string(e.Field)), e.Value.CanonicalValue())
-	case OpIn:
-		vals := make([]canonical.Value, len(e.Values))
-		for i, v := range e.Values {
-			vals[i] = v.CanonicalValue()
-		}
-		return canonical.Seq(canonical.String("in"), canonical.String(string(e.Field)), canonical.Seq(vals...))
-	case OpExists:
-		return canonical.Seq(canonical.String("exists"), canonical.String(string(e.Field)))
-	case OpChanged:
-		return canonical.Seq(canonical.String("changed"), canonical.String(string(e.Field)))
-	case OpTransitioned:
-		return canonical.Seq(
-			canonical.String("transitioned"),
-			canonical.String(string(e.Field)),
-			e.From.CanonicalValue(),
-			e.To.CanonicalValue(),
-		)
-	default:
-		return canonical.Null()
-	}
-}
-
-func (e ConstraintExpr) MarshalJSON() ([]byte, error) {
-	switch e.Op {
-	case OpAll, OpAny:
-		return codec.MarshalCanonical(struct {
-			Op    ConstraintOp                      `json:"op"`
-			Terms codec.NonNilSlice[ConstraintExpr] `json:"terms"`
-		}{Op: e.Op, Terms: codec.NonNilSlice[ConstraintExpr](e.Terms)})
-	case OpNot:
-		return codec.MarshalCanonical(struct {
-			Op   ConstraintOp    `json:"op"`
-			Term *ConstraintExpr `json:"term"`
-		}{Op: e.Op, Term: e.Term})
-	case OpEq:
-		return codec.MarshalCanonical(struct {
-			Op    ConstraintOp    `json:"op"`
-			Field ConstraintField `json:"field"`
-			Value ConstraintValue `json:"value"`
-		}{Op: e.Op, Field: e.Field, Value: e.Value})
-	case OpIn:
-		return codec.MarshalCanonical(struct {
-			Op     ConstraintOp                       `json:"op"`
-			Field  ConstraintField                    `json:"field"`
-			Values codec.NonNilSlice[ConstraintValue] `json:"values"`
-		}{Op: e.Op, Field: e.Field, Values: codec.NonNilSlice[ConstraintValue](e.Values)})
-	case OpExists, OpChanged:
-		return codec.MarshalCanonical(struct {
-			Op    ConstraintOp    `json:"op"`
-			Field ConstraintField `json:"field"`
-		}{Op: e.Op, Field: e.Field})
-	case OpTransitioned:
-		return codec.MarshalCanonical(struct {
-			Op    ConstraintOp    `json:"op"`
-			Field ConstraintField `json:"field"`
-			From  ConstraintValue `json:"from"`
-			To    ConstraintValue `json:"to"`
-		}{Op: e.Op, Field: e.Field, From: e.From, To: e.To})
-	default:
-		return nil, NewError(ErrorInvalidInput, "unknown constraint op")
-	}
-}
-
-func (e *ConstraintExpr) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "op")
-	if err != nil {
-		return err
-	}
-	switch ConstraintOp(tag) {
-	case OpAll, OpAny:
-		var v struct {
-			Op    ConstraintOp     `json:"op"`
-			Terms []ConstraintExpr `json:"terms"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*e = ConstraintExpr{Op: v.Op, Terms: v.Terms}
-		return nil
-	case OpNot:
-		var v struct {
-			Op   ConstraintOp    `json:"op"`
-			Term *ConstraintExpr `json:"term"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		if v.Term == nil {
-			return NewError(ErrorInvalidInput, "not constraint requires term")
-		}
-		*e = ConstraintExpr{Op: OpNot, Term: v.Term}
-		return nil
-	case OpEq:
-		var v struct {
-			Op    ConstraintOp    `json:"op"`
-			Field ConstraintField `json:"field"`
-			Value ConstraintValue `json:"value"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*e = ConstraintExpr{Op: OpEq, Field: v.Field, Value: v.Value}
-		return nil
-	case OpIn:
-		var v struct {
-			Op     ConstraintOp      `json:"op"`
-			Field  ConstraintField   `json:"field"`
-			Values []ConstraintValue `json:"values"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*e = ConstraintExpr{Op: OpIn, Field: v.Field, Values: v.Values}
-		return nil
-	case OpExists, OpChanged:
-		var v struct {
-			Op    ConstraintOp    `json:"op"`
-			Field ConstraintField `json:"field"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*e = ConstraintExpr{Op: v.Op, Field: v.Field}
-		return nil
-	case OpTransitioned:
-		var v struct {
-			Op    ConstraintOp    `json:"op"`
-			Field ConstraintField `json:"field"`
-			From  ConstraintValue `json:"from"`
-			To    ConstraintValue `json:"to"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*e = ConstraintExpr{Op: OpTransitioned, Field: v.Field, From: v.From, To: v.To}
-		return nil
-	default:
-		return fmt.Errorf("%w: op=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-}
-
 type ApplicabilityKind string
 
 const (
@@ -683,9 +505,18 @@ const (
 	ApplicabilityKindConstraint ApplicabilityKind = "constraint"
 )
 
+func (k *ApplicabilityKind) UnmarshalText(b []byte) error {
+	v := ApplicabilityKind(b)
+	if v != ApplicabilityKindAlways && v != ApplicabilityKindConstraint {
+		return NewError(ErrorInvalidInput, "invalid applicability kind")
+	}
+	*k = v
+	return nil
+}
+
 type ApplicabilityExpr struct {
-	Kind       ApplicabilityKind
-	Constraint *ConstraintExpr
+	Kind       ApplicabilityKind `json:"kind"`
+	Constraint *ConstraintExpr   `json:"expr,omitempty"`
 }
 
 func ApplicabilityAlways() ApplicabilityExpr { return ApplicabilityExpr{Kind: ApplicabilityKindAlways} }
@@ -740,50 +571,6 @@ func (a ApplicabilityExpr) Evaluate(current ConstraintState, previous *Constrain
 		return a.Constraint.Evaluate(current, previous)
 	}
 	return TruthUnknown
-}
-
-func (a ApplicabilityExpr) CanonicalValue() canonical.Value {
-	if a.Kind == ApplicabilityKindAlways {
-		return canonical.Seq(canonical.String("always"))
-	}
-	return canonical.Seq(canonical.String("constraint"), a.Constraint.CanonicalValue())
-}
-
-func (a ApplicabilityExpr) MarshalJSON() ([]byte, error) {
-	if err := a.Validate(); err != nil {
-		return nil, err
-	}
-	if a.Kind == ApplicabilityKindAlways {
-		return codec.MarshalAdjacent("kind", "always", "expr", nil, false)
-	}
-	return codec.MarshalAdjacent("kind", "constraint", "expr", a.Constraint, true)
-}
-
-func (a *ApplicabilityExpr) UnmarshalJSON(data []byte) error {
-	tag, content, hasContent, err := codec.UnmarshalAdjacent(data, "kind", "expr")
-	if err != nil {
-		return err
-	}
-	switch ApplicabilityKind(tag) {
-	case ApplicabilityKindAlways:
-		if hasContent {
-			return NewError(ErrorInvalidInput, "always applicability must not have expr")
-		}
-		*a = ApplicabilityAlways()
-		return nil
-	case ApplicabilityKindConstraint:
-		if !hasContent {
-			return NewError(ErrorInvalidInput, "constraint applicability requires expr")
-		}
-		var expr ConstraintExpr
-		if err := codec.UnmarshalStrict(content, &expr); err != nil {
-			return err
-		}
-		*a = ApplicabilityConstraint(expr)
-		return nil
-	default:
-		return fmt.Errorf("%w: kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
 }
 
 func IsValidClosedLLMConstraintValue(field ConstraintField, value ConstraintValue) bool {

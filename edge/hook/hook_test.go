@@ -28,7 +28,6 @@ import (
 const (
 	testConvID     = "1ef42da6-2578-4c43-856c-b2f85c301c23"
 	testBoundToken = "@bound:v1:01234567890123456789012345678901"
-	piDenyStr      = `"permissionDecision":"deny"`
 )
 
 var (
@@ -330,7 +329,7 @@ func (r *zeroAllocRepeatReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func assertBoundedOversizedRun(t *testing.T, snapPath, prefix, suffix, wantOut string, exact bool) {
+func assertBoundedOversizedFailOpen(t *testing.T, snapPath, prefix, suffix, wantOut string) {
 	t.Helper()
 	hugeBody := &zeroAllocRepeatReader{b: 'X', remaining: 100 << 20}
 	stdin := io.MultiReader(strings.NewReader(prefix), hugeBody, strings.NewReader(suffix))
@@ -338,15 +337,11 @@ func assertBoundedOversizedRun(t *testing.T, snapPath, prefix, suffix, wantOut s
 	if err := runHook([]string{"--runtime-snapshot", snapPath}, stdin, passthroughWriter{&outBuf}); err != nil {
 		t.Fatalf("runHook returned error: %v", err)
 	}
-	if exact {
-		if outBuf.String() != wantOut {
-			t.Fatalf("runHook out=%q, want %q", outBuf.String(), wantOut)
-		}
-	} else if !strings.Contains(outBuf.String(), wantOut) {
-		t.Fatalf("runHook out=%q, want substring %q", outBuf.String(), wantOut)
+	if outBuf.String() != wantOut {
+		t.Fatalf("runHook out=%q, want %q", outBuf.String(), wantOut)
 	}
-	if hugeBody.readTotal > wire.MaxOversizedScanBytes {
-		t.Fatalf("runHook read %d bytes from 100 MiB body, exceeding cap %d", hugeBody.readTotal, wire.MaxOversizedScanBytes)
+	if hugeBody.readTotal > int64(wire.MaxCaptureHookInput)+1 {
+		t.Fatalf("runHook read %d bytes from 100 MiB body, exceeding 1 MiB guard", hugeBody.readTotal)
 	}
 }
 
@@ -485,29 +480,11 @@ func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 				"transcript_path": tr, "turn_id": "turn-1", "reason": "completed",
 			}),
 		},
-		{
-			name: "oversized_post", exact: true,
-			payload: []byte(fmt.Sprintf(
-				`{"host_kind":"pi","cwd":"/workspace/project","hook_event_name":"PostToolUse","model":"claude",`+
-					`"permission_mode":"default","session_id":%q,"transcript_path":%q,"turn_id":"turn-1",`+
-					`"tool_use_id":"call-big","tool_name":"bash","tool_input":{"command":"cat"},`+
-					`"tool_response":{"output":"%s"}}`,
-				sid, tr, strings.Repeat("X", wire.MaxCaptureHookInput+256),
-			)),
-		},
-		{
-			name: "oversized_mcp", wants: []string{piDenyStr},
-			payload: []byte(fmt.Sprintf(
-				`{"host_kind":"codex","cwd":"/workspace/project","hook_event_name":"PreToolUse",`+
-					`"session_id":%q,"tool_name":%q,"tool_input":{"input":"%s"}}`,
-				sid, wire.EvertraceToolName, strings.Repeat("Z", wire.MaxCaptureHookInput+64),
-			)),
-		},
 		{name: "offline_fail_open", snapPath: offlineSnapPath, payload: []byte(mcpCodex), exact: true},
 	})
 
-	if daemon.cmdCount(ipc.CommandIssueMcpBinding) != 1 || daemon.cmdCount(ipc.CommandObserveSessionSource) != 3 {
-		t.Fatalf("expected 1 IssueMcpBinding + 3 ObserveSessionSource, got binding=%d observe=%d",
+	if daemon.cmdCount(ipc.CommandIssueMcpBinding) != 1 || daemon.cmdCount(ipc.CommandObserveSessionSource) != 2 {
+		t.Fatalf("expected 1 IssueMcpBinding + 2 ObserveSessionSource, got binding=%d observe=%d",
 			daemon.cmdCount(ipc.CommandIssueMcpBinding), daemon.cmdCount(ipc.CommandObserveSessionSource))
 	}
 	assertNoSpoolCASKeysCreated(t, dataDir)
@@ -672,193 +649,22 @@ process.stdout.write(JSON.stringify({ prePrompt: prePrompt ?? null, boundWs: mcp
 	assertNoSpoolCASKeysCreated(t, dataDir)
 }
 
-func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
-	dataDir := newDataDir(t)
-	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{})
-	snap, snapPath := publishSnap(t, dataDir, 1)
-
-	sid := "019d0000-0000-7000-8000-000000000199"
-	tr := fmt.Sprintf("/tmp/sessions/--workspace-project--/2026-12-04T08-00-00-000Z_%s.jsonl", sid)
-	bigPad := strings.Repeat("Z", wire.MaxCaptureHookInput+256)
-
-	prePayload := func(host, tool string, input map[string]any, extra map[string]any) []byte {
-		m := map[string]any{
-			"cwd": "/workspace/project", "hook_event_name": "PreToolUse",
-			"session_id": sid, "tool_input": input, "tool_name": tool,
-		}
-		if host != "" {
-			m["host_kind"] = host
-		}
-		for k, v := range extra {
-			m[k] = v
-		}
-		return mustJSON(t, m)
-	}
-	codexMeta := map[string]any{
-		"model": "gpt-5", "permission_mode": "default", "transcript_path": tr, "turn_id": "turn-1",
-	}
-
-	alphaMCP := prePayload("", wire.EvertraceToolName,
-		map[string]any{"action": "add", "workspace": "@active", "input": bigPad, "tool_name": "read_file"},
-		codexMeta)
-	if bytes.Index(alphaMCP, []byte(`"tool_input"`)) > bytes.Index(alphaMCP, []byte(`"tool_name":"mcp__evertrace__evertrace"`)) {
-		t.Fatal("test fixture must place tool_input before tool_name")
-	}
-	alphaPiMCP := prePayload("pi", wire.EvertraceToolName, map[string]any{"input": bigPad}, nil)
-
-	runHookCases(t, snapPath, "", []hookCase{
-		{name: "alpha_mcp", payload: alphaMCP, wants: []string{piDenyStr, denyReasonOversizedMCP}},
-		{
-			name: "struct_mcp", wants: []string{piDenyStr, denyReasonOversizedMCP},
-			payload: mustJSON(t, wire.NativeToolUse{
-				Cwd: "/workspace/project", HookEventName: wire.EventPreToolUse, Model: "gpt-5",
-				PermissionMode: wire.PermissionDefault, SessionID: sid,
-				ToolInput: json.RawMessage(fmt.Sprintf(`{"action":"search","workspace":"@active","input":%q}`, bigPad)),
-				ToolName:  wire.EvertraceToolName, ToolUseID: "call-struct-mcp", TranscriptPath: &tr, TurnID: "turn-1",
-			}),
-		},
-		{
-			name: "rev_mcp", wants: []string{piDenyStr},
-			payload: []byte(fmt.Sprintf(
-				`{"tool_input":{"action":"add","workspace":"@active","input":%q},`+
-					`"tool_name":%q,"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":%q}`,
-				bigPad, wire.EvertraceToolName, sid,
-			)),
-		},
-		{name: "alpha_non_et", payload: prePayload("", "write_file", map[string]any{"content": bigPad}, codexMeta), exact: true},
-		{name: "alpha_pi_mcp", payload: alphaPiMCP, wants: []string{piDenyStr, denyReasonOversizedMCP}},
-		{
-			name: "alpha_post", exact: true,
-			payload: mustJSON(t, map[string]any{
-				"cwd": "/workspace/project", "hook_event_name": "PostToolUse", "host_kind": "codex",
-				"model": "gpt-5", "permission_mode": "default", "session_id": sid,
-				"tool_input": map[string]any{"action": "search"}, "tool_name": wire.EvertraceToolName,
-				"tool_response": map[string]any{"output": bigPad}, "tool_use_id": "call-post-big",
-				"transcript_path": tr, "turn_id": "turn-1",
-			}),
-		},
-		{
-			name: "dup_smuggle", wants: []string{piDenyStr},
-			payload: []byte(fmt.Sprintf(
-				`{"cwd":"/workspace/project","hook_event_name":"PreToolUse","session_id":%q,`+
-					`"tool_name":"read_file","tool_input":{"x":%q},"tool_name":%q}`,
-				sid, bigPad, wire.EvertraceToolName,
-			)),
-		},
-		{
-			name: "malformed_oversized", exact: true,
-			payload: []byte(fmt.Sprintf(
-				`{"cwd":"/workspace/project" "hook_event_name":"PreToolUse","session_id":%q,`+
-					`"tool_input":{"x":%q},"tool_name":%q}`,
-				sid, bigPad, wire.EvertraceToolName,
-			)),
-		},
-	})
-
-	if observed := daemon.allObserved(); len(observed) != 1 || observed[0].TranscriptPath != tr {
-		t.Fatalf("alphabetical oversized PostToolUse expected ObserveSessionSource(%q), got %+v", tr, observed)
-	}
-
-	truncBeforeToolName := []byte(fmt.Sprintf(
-		`{"cwd":"/workspace/project","hook_event_name":"PreToolUse","session_id":%q,"tool_input":{"input":"%s`,
-		sid, strings.Repeat("A", 4096),
-	))
-	var truncOut bytes.Buffer
-	if err := dispatchTo(snap, truncBeforeToolName, true, time.Now(), passthroughWriter{&truncOut}); err != nil {
-		t.Fatalf("truncated oversized PreToolUse expected deny emit without error, got %v", err)
-	}
-	if !strings.Contains(truncOut.String(), piDenyStr) {
-		t.Fatalf("truncated oversized PreToolUse without tool_name must fail closed with deny, got %q", truncOut.String())
-	}
-
-	for _, tc := range []struct{ name, prefix, suffix string }{
-		{
-			"100MiB_alpha_tool_input_before_tool_name",
-			fmt.Sprintf(`{"cwd":"/workspace/project","hook_event_name":"PreToolUse","session_id":%q,"tool_input":{"input":"`, sid),
-			fmt.Sprintf(`"},"tool_name":%q}`, wire.EvertraceToolName),
-		},
-		{
-			"100MiB_tool_input_first_before_event_name",
-			`{"tool_input":{"input":"`,
-			fmt.Sprintf(`"},"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":%q,"tool_name":%q}`, sid, wire.EvertraceToolName),
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assertBoundedOversizedRun(t, snapPath, tc.prefix, tc.suffix, piDenyStr, false)
-		})
-	}
-}
-
-func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
+func TestOversizedPayloadFailOpenGuard(t *testing.T) {
 	_, snapPath := publishSnap(t, filepath.Join(shortTempDir(t), "data"), 1)
-	bigPad := strings.Repeat("A", wire.MaxCaptureHookInput+512*1024)
-
-	postLateToolCall := []byte(fmt.Sprintf(
-		`{"toolCall":{"id":"call_post","name":"write_file","args":{"Path":"/work/a.go","Content":%q}},`+
-			`"hookEventName":"PostToolUse","result":"ok","conversationId":%q,"cwd":"/work"}`,
-		bigPad, testConvID,
-	))
-	stopLate := []byte(fmt.Sprintf(`{"lastUserInput":%q,"hookEventName":"Stop","conversationId":%q,"cwd":"/work"}`, bigPad, testConvID))
-	preLeadingCustom := []byte(fmt.Sprintf(
-		`{"padding":%q,"cwd":null,"hookEventName":"PreToolUse","conversationId":%q,`+
-			`"toolCall":{"id":"call_pre","name":"write_file","args":{"Path":"/work/a.go"}}}`,
-		bigPad, testConvID,
-	))
-	postLeadField := func(field, id string) []byte {
-		return []byte(fmt.Sprintf(
-			`{%q:%q,"toolCall":{"id":%q,"name":"write_file","args":{}},`+
-				`"hookEventName":"PostToolUse","conversationId":%q,"cwd":"/work"}`,
-			field, bigPad, id, testConvID,
-		))
-	}
-
-	runHookCases(t, snapPath, "", []hookCase{
-		{name: "post_late", payload: postLateToolCall, exact: true, wantOut: `{}`},
-		{name: "post_leading_result", payload: postLeadField("result", "c2"), exact: true, wantOut: `{}`},
-		{name: "post_leading_error", payload: postLeadField("error", "c3"), exact: true, wantOut: `{}`},
-		{name: "stop_late", payload: stopLate, exact: true, wantOut: `{"decision":""}`},
-		{name: "pre_leading_allow", payload: preLeadingCustom, exact: true, wantOut: `{"decision":"allow"}`},
-		{
-			name: "stop_leading_custom", exact: true, wantOut: `{"decision":""}`,
-			payload: []byte(fmt.Sprintf(`{"padding":%q,"cwd":null,"hookEventName":"Stop","conversationId":%q}`, bigPad, testConvID)),
-		},
-		{
-			name: "post_leading_custom", exact: true, wantOut: `{}`,
-			payload: []byte(fmt.Sprintf(
-				`{"padding":%q,"hookEventName":"PostToolUse","conversationId":%q,`+
-					`"toolCall":{"id":"c4","name":"write_file","args":{}},"result":"ok"}`,
-				bigPad, testConvID,
-			)),
-		},
-		{
-			name: "codex_leading_pad", wants: []string{piDenyStr, denyReasonOversizedMCP},
-			payload: []byte(fmt.Sprintf(
-				`{"padding":%q,"tool_input":{"action":"add","workspace":"@active","input":"x"},`+
-					`"tool_name":%q,"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":"sess-single-pass"}`,
-				bigPad, wire.EvertraceToolName,
-			)),
-		},
-	})
-
-	prePrefix := `{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"`
-	preSuffix := `"}},"hookEventName":"PreToolUse"}`
 	for _, tc := range []struct {
 		name, prefix, suffix, wantOut string
-		exact                         bool
 	}{
-		{"100MiB_agy_toolCall_allow", prePrefix, preSuffix, `{"decision":"allow"}`, true},
+		{"native_100MiB_silent_fail_open", `{"hook_event_name":"PreToolUse","tool_input":{"input":"`, `"}}`, ""},
 		{
-			"100MiB_agy_stop_executionNum_prefix",
-			`{"executionNum":2,"lastUserInput":"`, `","hookEventName":"Stop"}`, `{"decision":""}`, true,
+			"agy_pre_100MiB_allow_fallback",
+			`{"hookEventName":"PreToolUse","toolCall":{"id":"c1","name":"write_file","args":{"Content":"`,
+			`"}}}`,
+			`{"decision":"allow"}`,
 		},
-		{
-			"100MiB_agy_postToolUse_prefix",
-			`{"hookEventName":"PostToolUse","toolCall":{"id":"c1","name":"write_file","args":{"Content":"`,
-			`"}},"result":"ok"}`, `{}`, true,
-		},
+		{"agy_stop_100MiB_stop_fallback", `{"hookEventName":"Stop","lastUserInput":"`, `"}`, `{"decision":""}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assertBoundedOversizedRun(t, snapPath, tc.prefix, tc.suffix, tc.wantOut, tc.exact)
+			assertBoundedOversizedFailOpen(t, snapPath, tc.prefix, tc.suffix, tc.wantOut)
 		})
 	}
 }

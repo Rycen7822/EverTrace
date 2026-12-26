@@ -3,7 +3,10 @@ package scheduler
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -89,17 +92,10 @@ func (b *MaintenanceBarrier) RunQuiescedBackup(
 	if st == nil {
 		return nil, ErrStoreCorrupt
 	}
-	if opts.SanitizeRuntimeSnapshot == nil && hooks.SanitizeRuntimeSnapshot != nil {
-		opts.SanitizeRuntimeSnapshot = hooks.SanitizeRuntimeSnapshot
-	}
-	if opts.ValidateRuntimeSnapshot == nil && hooks.ValidateRuntimeSnapshot != nil {
-		opts.ValidateRuntimeSnapshot = hooks.ValidateRuntimeSnapshot
-	}
-
 	var res *store.BackupResult
 	err := b.RunExclusive(ctx, hooks, func(innerCtx context.Context) error {
 		var bErr error
-		res, bErr = st.QuiesceForBackup(innerCtx, opts)
+		res, bErr = st.CreateBackup(innerCtx, opts)
 		return bErr
 	})
 	return res, err
@@ -122,39 +118,45 @@ func (b *MaintenanceBarrier) RunGarbageCollect(
 	ctx context.Context,
 	st *store.Store,
 	hooks MaintenanceHooks,
-) (*store.GCResult, error) {
+) (string, error) {
 	if st == nil {
-		return nil, ErrStoreCorrupt
+		return "", ErrStoreCorrupt
 	}
-	var res *store.GCResult
+	removed := 0
 	err := b.RunExclusive(ctx, hooks, func(innerCtx context.Context) error {
-		var gcErr error
-		res, gcErr = store.CollectOrphanTempFiles(innerCtx, st.DataDir(), store.DefaultGCMinAge)
-		return gcErr
+		if err := innerCtx.Err(); err != nil {
+			return err
+		}
+		backupsDir := filepath.Join(st.DataDir(), "backups")
+		entries, err := os.ReadDir(backupsDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".staging-") {
+				if err := os.RemoveAll(filepath.Join(backupsDir, e.Name())); err == nil {
+					removed++
+				}
+			}
+		}
+		return nil
 	})
-	return res, err
+	return fmt.Sprintf("gc:dirs=%d", removed), err
 }
 
 func (s *Scheduler) executeQuiescedBackupJob(ctx context.Context, job store.Job, nowUS int64) (Progress, error) {
-	opts := store.BackupOptions{
-		JobID: job.TargetRevision,
-		NowUS: nowUS,
-	}
+	opts := store.BackupOptions{JobID: job.TargetRevision}
 	if s.backupOptsFn != nil {
 		opts = s.backupOptsFn(job)
 		if opts.JobID == "" {
 			opts.JobID = job.TargetRevision
 		}
-		if opts.NowUS == 0 {
-			opts.NowUS = nowUS
-		}
 	}
 	res, err := s.barrier.RunQuiescedBackup(ctx, s.store, opts, s.maintHooks)
 	if err != nil {
-		if err == store.ErrBackupWALBusy {
-			_ = s.FinishJob(ctx, job, "failed", "source_unavailable", nil, s.clock.NowUS())
-			return Progress{Completed: 1, Retryable: true}, nil
-		}
 		_ = s.FinishJob(ctx, job, "failed", "integrity_failure", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, nil
 	}
@@ -174,10 +176,7 @@ func (s *Scheduler) executeQuiescedBackupJob(ctx context.Context, job store.Job,
 
 func (s *Scheduler) executeQuiescedBackupVerifyJob(ctx context.Context, job store.Job) (Progress, error) {
 	backupDir := filepath.Join(s.store.DataDir(), "backups", "backup-"+job.TargetRevision)
-	_, err := store.VerifyBackup(backupDir, store.VerifyBackupOptions{
-		ValidateRuntimeSnapshot: s.maintHooks.ValidateRuntimeSnapshot,
-	})
-	if err != nil {
+	if _, err := store.VerifyBackup(backupDir); err != nil {
 		_ = s.FinishJob(ctx, job, "failed", "integrity_failure", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, nil
 	}
@@ -232,7 +231,7 @@ func (s *Scheduler) runPreTickMaintenance(ctx context.Context) (int, error) {
 					completed += prog.Completed
 				}
 			} else {
-				res, err := s.barrier.RunGarbageCollect(ctx, s.store, s.maintHooks)
+				summary, err := s.barrier.RunGarbageCollect(ctx, s.store, s.maintHooks)
 				if err != nil {
 					reason := "integrity_failure"
 					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -240,10 +239,6 @@ func (s *Scheduler) runPreTickMaintenance(ctx context.Context) (int, error) {
 					}
 					_ = s.FinishJob(ctx, job, "failed", reason, nil, s.clock.NowUS())
 				} else {
-					var summary string
-					if res != nil {
-						summary = res.SummaryRef()
-					}
 					_ = s.finishJobWithRef(ctx, job, "succeeded", "completed", &summary, nil, s.clock.NowUS())
 				}
 				completed++

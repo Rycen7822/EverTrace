@@ -62,7 +62,6 @@ type DreamingConfig struct {
 	ForgettingProposalMaxDefers          uint8                     `toml:"forgetting_proposal_max_defers"`
 	ForgettingEphemeralDormantAfter      DurationValue             `toml:"forgetting_ephemeral_dormant_after"`
 	ForgettingProbationaryDormantAfter   DurationValue             `toml:"forgetting_probationary_dormant_after"`
-	ForgettingProbationaryMinUsagesNoPos uint8                     `toml:"forgetting_probationary_min_usages_no_positive"`
 	ForgettingAtomFadeAfter              DurationValue             `toml:"forgetting_atom_fade_after"`
 	ForgettingFadeMaxPenaltyPct          uint8                     `toml:"forgetting_fade_max_penalty_pct"`
 	ForgettingAtomDormantAfter           DurationValue             `toml:"forgetting_atom_dormant_after"`
@@ -77,8 +76,6 @@ type ProcedureConfig struct {
 }
 
 type GlobalPromotionConfig struct {
-	Atom           PromotionLevel `toml:"atom"`
-	Procedure      PromotionLevel `toml:"procedure"`
 	CoreMembership PromotionLevel `toml:"core_membership"`
 }
 
@@ -425,7 +422,7 @@ type ValidatedBaseUrl struct {
 }
 
 func ParseBaseURL(value string) (ValidatedBaseUrl, error) {
-	if value == "" || !utf8.ValidString(value) {
+	if value == "" || !utf8.ValidString(value) || strings.ContainsRune(value, '#') || !strings.Contains(value, "://") {
 		return ValidatedBaseUrl{}, fieldError(ErrInvalidField, "base_url")
 	}
 	for i := 0; i < len(value); i++ {
@@ -433,29 +430,12 @@ func ParseBaseURL(value string) (ValidatedBaseUrl, error) {
 			return ValidatedBaseUrl{}, fieldError(ErrInvalidField, "base_url")
 		}
 	}
-	if strings.ContainsRune(value, '#') {
-		return ValidatedBaseUrl{}, fieldError(ErrInvalidField, "base_url")
-	}
-	schemeRaw, rest, hasSep := strings.Cut(value, "://")
-	if !hasSep || schemeRaw == "" || rest == "" {
-		return ValidatedBaseUrl{}, fieldError(ErrInvalidField, "base_url")
-	}
-	authority := rest
-	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
-		authority = rest[:idx]
-	}
-	if authority == "" || strings.ContainsRune(authority, '@') {
-		return ValidatedBaseUrl{}, fieldError(ErrInvalidField, "base_url")
-	}
 	parsed, err := url.Parse(value)
 	if err != nil {
 		return ValidatedBaseUrl{}, fieldError(ErrInvalidField, "base_url")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	if (scheme != "http" && scheme != "https") ||
-		parsed.Opaque != "" ||
-		parsed.User != nil ||
-		parsed.Fragment != "" {
+	if (scheme != "http" && scheme != "https") || parsed.Opaque != "" || parsed.User != nil || parsed.Fragment != "" {
 		return ValidatedBaseUrl{}, fieldError(ErrInvalidField, "base_url")
 	}
 	host := parsed.Hostname()
@@ -487,7 +467,6 @@ func ParseBaseURL(value string) (ValidatedBaseUrl, error) {
 	if scheme == "http" && !isLoopbackHost(host, isIPv6) {
 		return ValidatedBaseUrl{}, fieldError(ErrInvalidField, "base_url")
 	}
-
 	canonicalHost := strings.ToLower(host)
 	if isIPv6 {
 		canonicalHost = "[" + canonicalHost + "]"
@@ -580,7 +559,6 @@ func DefaultConfig() ConfigFile {
 			ForgettingProposalMaxDefers:          2,
 			ForgettingEphemeralDormantAfter:      mustDuration("3d"),
 			ForgettingProbationaryDormantAfter:   mustDuration("14d"),
-			ForgettingProbationaryMinUsagesNoPos: 3,
 			ForgettingAtomFadeAfter:              mustDuration("7d"),
 			ForgettingFadeMaxPenaltyPct:          30,
 			ForgettingAtomDormantAfter:           mustDuration("30d"),
@@ -593,8 +571,6 @@ func DefaultConfig() ConfigFile {
 			IncludeProbationary: true,
 		},
 		GlobalPromotion: GlobalPromotionConfig{
-			Atom:           PromotionSemiAuto,
-			Procedure:      PromotionSemiAuto,
 			CoreMembership: PromotionManual,
 		},
 		Search: SearchConfig{
@@ -700,59 +676,13 @@ func decodeStrictTOML(input string) (ConfigFile, error) {
 	if !utf8.ValidString(input) {
 		return ConfigFile{}, ErrInvalidToml
 	}
-	// pelletier/go-toml/v2 folds ASCII case on struct tags; reject non-lowercase keys upfront.
-	var raw map[string]any
-	if err := toml.Unmarshal([]byte(input), &raw); err != nil {
-		return ConfigFile{}, ErrInvalidToml
-	}
-	if err := validateRawKeyCasing(raw); err != nil {
-		return ConfigFile{}, err
-	}
-
 	cfg := DefaultConfig()
 	// config_version is mandatory in TOML; zero it before decoding so omission fails validation.
 	cfg.ConfigVersion = 0
-	dec := toml.NewDecoder(bytes.NewReader([]byte(input))).DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
+	if err := toml.NewDecoder(bytes.NewReader([]byte(input))).DisallowUnknownFields().Decode(&cfg); err != nil {
 		return ConfigFile{}, ErrInvalidToml
 	}
 	return cfg, nil
-}
-
-func validateRawKeyCasing(raw map[string]any) error {
-	for topKey, topVal := range raw {
-		if !isLowerSchemaKey(topKey) {
-			return ErrInvalidToml
-		}
-		sec, ok := topVal.(map[string]any)
-		if !ok {
-			continue
-		}
-		for fieldKey, fieldVal := range sec {
-			if !isLowerSchemaKey(fieldKey) {
-				return ErrInvalidToml
-			}
-			if fieldKey == "extra_headers" {
-				if _, isMap := fieldVal.(map[string]any); !isMap {
-					return ErrInvalidToml
-				}
-			}
-		}
-	}
-	return nil
-}
-
-func isLowerSchemaKey(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {
-			return false
-		}
-	}
-	return true
 }
 
 var (

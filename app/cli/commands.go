@@ -24,7 +24,6 @@ import (
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
 	"evertrace/edge/mcpstdio"
-	"evertrace/edge/wire"
 	"evertrace/hosts/adapter"
 	"evertrace/hosts/repo"
 	"evertrace/storage/store"
@@ -663,7 +662,7 @@ func runCompact(ctx context.Context, cfgPath string, d *resolvedDeps) error {
 }
 
 func runRestore(ctx context.Context, cfgPath, backupPath string, d *resolvedDeps) error {
-	absCfg, _, dataDir, err := resolveConfigAndDataDir(cfgPath, d)
+	_, _, dataDir, err := resolveConfigAndDataDir(cfgPath, d)
 	if err != nil {
 		return err
 	}
@@ -680,11 +679,8 @@ func runRestore(ctx context.Context, cfgPath, backupPath string, d *resolvedDeps
 	}
 
 	res, err := store.RestoreOffline(ctx, store.RestoreOfflineOptions{
-		DataDir:                 dataDir,
-		BackupDir:               absBackup,
-		ConfigPath:              absCfg,
-		SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
-		ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
+		DataDir:   dataDir,
+		BackupDir: absBackup,
 	})
 	if err != nil {
 		return err

@@ -114,7 +114,7 @@ func ResolveWorktreeReposBatch(
 		}
 		chunk := unique[start:min(start+scopeBatchSize, len(unique))]
 		q := `SELECT DISTINCT worktree_id, repository_id FROM worktrees` +
-			` WHERE worktree_id IN (` + placeholders(len(chunk)) + `)` +
+			` WHERE worktree_id IN (` + sqlite.Placeholders(len(chunk)) + `)` +
 			` AND repository_id IS NOT NULL AND repository_id <> ''`
 		if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 			wtID := stmt.ColumnText(0)
@@ -135,16 +135,6 @@ func ResolveWorktreeReposBatch(
 		out[wtID] = sortedKeys(rset)
 	}
 	return out, nil
-}
-
-func (r *ReadTx) ResolveWorktreeReposBatch(
-	ctx context.Context,
-	worktreeIDs []string,
-) (map[string][]string, error) {
-	if ctx == nil {
-		ctx = r.ctx
-	}
-	return ResolveWorktreeReposBatch(ctx, r, worktreeIDs)
 }
 
 func ResolveTaskScopeClosures(
@@ -212,15 +202,13 @@ func ResolveTaskScopeClosures(
 			}
 		}
 		chunk := unique[start:min(start+scopeBatchSize, len(unique))]
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 
-		workQ := `SELECT task_id, repository_id, worktree_id FROM workstreams WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT task_id, repository_id, worktree_id FROM work_episodes WHERE task_id IN (` + ph + `)
+		workQ := `SELECT task_id, repository_id, worktree_id FROM work_episodes WHERE task_id IN (` + ph + `)
 			UNION
 			SELECT primary_task_id, repository_id, worktree_id FROM work_bindings WHERE primary_task_id IN (` + ph + `)`
-		workArgs := make([]any, 0, len(chunk)*3)
-		for range 3 {
+		workArgs := make([]any, 0, len(chunk)*2)
+		for range 2 {
 			for _, tid := range chunk {
 				workArgs = append(workArgs, tid)
 			}
@@ -228,10 +216,10 @@ func ResolveTaskScopeClosures(
 		if err := sqlite.ForEach(conn, workQ, func(stmt *sqlite3.Stmt) error {
 			tid := stmt.ColumnText(0)
 			hasRepo := false
-			if rid := scanNullText(stmt, 1); rid != nil && *rid != "" {
+			if rid := sqlite.ScanNullText(stmt, 1); rid != nil && *rid != "" {
 				hasRepo = addRepo(tid, *rid)
 			}
-			if wid := scanNullText(stmt, 2); wid != nil && *wid != "" {
+			if wid := sqlite.ScanNullText(stmt, 2); wid != nil && *wid != "" {
 				addWt(tid, *wid, hasRepo)
 			}
 			return nil
@@ -306,16 +294,6 @@ func ResolveTaskScopeClosures(
 	return out, nil
 }
 
-func (r *ReadTx) ResolveTaskScopeClosures(
-	ctx context.Context,
-	taskIDs []string,
-) (map[string]TaskScopeClosure, error) {
-	if ctx == nil {
-		ctx = r.ctx
-	}
-	return ResolveTaskScopeClosures(ctx, r, taskIDs)
-}
-
 func IsRepositoryBlocked(r Reader, repoID string) (bool, error) {
 	if r == nil || r.Conn() == nil || repoID == "" {
 		return false, nil
@@ -342,7 +320,7 @@ func BlockedRepositories(r Reader, repoIDs []string) (map[string]struct{}, error
 	conn := r.Conn()
 	for start := 0; start < len(unique); start += scopeBatchSize {
 		chunk := unique[start:min(start+scopeBatchSize, len(unique))]
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 		q := `SELECT repository_id FROM scope_purges WHERE repository_id IN (` + ph + `)
 			UNION
 			SELECT repository_id FROM repositories WHERE repository_id IN (` + ph + `)
@@ -365,10 +343,6 @@ func BlockedRepositories(r Reader, repoIDs []string) (map[string]struct{}, error
 	return out, nil
 }
 
-func (r *ReadTx) BlockedRepositories(repoIDs []string) (map[string]struct{}, error) {
-	return BlockedRepositories(r, repoIDs)
-}
-
 func AnyRepositoryBlocked(r Reader, repoIDs []string) (bool, error) {
 	unique := uniqueStrings(repoIDs)
 	if r == nil || r.Conn() == nil || len(unique) == 0 {
@@ -377,7 +351,7 @@ func AnyRepositoryBlocked(r Reader, repoIDs []string) (bool, error) {
 	conn := r.Conn()
 	for start := 0; start < len(unique); start += scopeBatchSize {
 		chunk := unique[start:min(start+scopeBatchSize, len(unique))]
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 		q := `SELECT EXISTS (SELECT 1 FROM scope_purges WHERE repository_id IN (` + ph + `))
 			OR EXISTS (
 			  SELECT 1 FROM repositories
@@ -409,7 +383,7 @@ func GetRepositoryGateStates(r Reader, repoIDs []string) (map[string]RepositoryG
 	conn := r.Conn()
 	for start := 0; start < len(unique); start += scopeBatchSize {
 		chunk := unique[start:min(start+scopeBatchSize, len(unique))]
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 		args := stringsToAny(chunk)
 
 		qRepo := `
@@ -443,10 +417,6 @@ func GetRepositoryGateStates(r Reader, repoIDs []string) (map[string]RepositoryG
 	return out, nil
 }
 
-func (r *ReadTx) GetRepositoryGateStates(repoIDs []string) (map[string]RepositoryGateState, error) {
-	return GetRepositoryGateStates(r, repoIDs)
-}
-
 func LoadRepositoryGateState(r Reader, repoID string) (RepositoryGateState, error) {
 	if r == nil || r.Conn() == nil || repoID == "" {
 		return RepositoryGateState{}, nil
@@ -456,10 +426,6 @@ func LoadRepositoryGateState(r Reader, repoID string) (RepositoryGateState, erro
 		return RepositoryGateState{}, err
 	}
 	return states[repoID], nil
-}
-
-func (r *ReadTx) LoadRepositoryGateState(repoID string) (RepositoryGateState, error) {
-	return LoadRepositoryGateState(r, repoID)
 }
 
 func IsSessionBlocked(bodyState, accessDecision string) bool {
@@ -487,10 +453,6 @@ func IsObjectDeleted(r Reader, kind, id string) (bool, error) {
 		return false, err
 	}
 	return n != 0, nil
-}
-
-func (r *ReadTx) IsObjectDeleted(kind, id string) (bool, error) {
-	return IsObjectDeleted(r, kind, id)
 }
 
 func InspectSourceRefsScope(
@@ -542,7 +504,7 @@ func InspectSourceRefsScope(
 
 	for start := 0; start < len(lookups); start += scopeBatchSize {
 		chunk := lookups[start:min(start+scopeBatchSize, len(lookups))]
-		ph := placeholders(len(chunk))
+		ph := sqlite.Placeholders(len(chunk))
 		q := `SELECT source_observation_id, source_receipt_id, source_instance_id, ` +
 			`source_session_ref, repository_id, worktree_id, task_id, suppression_ref_hash ` +
 			`FROM source_records ` +
@@ -561,16 +523,16 @@ func InspectSourceRefsScope(
 			addNonEmpty(matchedRefs, recID)
 			addNonEmpty(instSet, stmt.ColumnText(2))
 			addNonEmpty(sessSet, stmt.ColumnText(3))
-			if v := scanNullText(stmt, 4); v != nil {
+			if v := sqlite.ScanNullText(stmt, 4); v != nil {
 				addNonEmpty(repoSet, *v)
 			}
-			if v := scanNullText(stmt, 5); v != nil {
+			if v := sqlite.ScanNullText(stmt, 5); v != nil {
 				addNonEmpty(wtSet, *v)
 			}
-			if v := scanNullText(stmt, 6); v != nil {
+			if v := sqlite.ScanNullText(stmt, 6); v != nil {
 				addNonEmpty(taskSet, *v)
 			}
-			if v := scanNullText(stmt, 7); v != nil {
+			if v := sqlite.ScanNullText(stmt, 7); v != nil {
 				addNonEmpty(supHashSet, *v)
 			}
 			return nil
@@ -589,7 +551,7 @@ func InspectSourceRefsScope(
 	for start := 0; start < len(supHashes); start += scopeBatchSize {
 		chunk := supHashes[start:min(start+scopeBatchSize, len(supHashes))]
 		q := `SELECT EXISTS (SELECT 1 FROM suppression_hashes WHERE ref_hash IN (` +
-			placeholders(len(chunk)) + `))`
+			sqlite.Placeholders(len(chunk)) + `))`
 		n, err := querySingleInt64(conn, q, stringsToAny(chunk)...)
 		if err != nil {
 			return nil, err
@@ -607,23 +569,23 @@ func InspectSourceRefsScope(
 				q := `SELECT body_state, access_decision, resolved_repository_id, ` +
 					`resolved_worktree_id, prospective_repository_id, ` +
 					`prospective_worktree_id, metadata_json ` +
-					`FROM sessions WHERE ` + col + ` IN (` + placeholders(len(chunk)) + `)`
+					`FROM sessions WHERE ` + col + ` IN (` + sqlite.Placeholders(len(chunk)) + `)`
 				if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 					bodyState := stmt.ColumnText(0)
 					accDec := ""
-					if v := scanNullText(stmt, 1); v != nil {
+					if v := sqlite.ScanNullText(stmt, 1); v != nil {
 						accDec = *v
 					}
 					if IsSessionBlocked(bodyState, accDec) {
 						res.SessionBlocked = true
 					}
 					for _, colIdx := range []int{2, 4} {
-						if v := scanNullText(stmt, colIdx); v != nil {
+						if v := sqlite.ScanNullText(stmt, colIdx); v != nil {
 							addNonEmpty(repoSet, *v)
 						}
 					}
 					for _, colIdx := range []int{3, 5} {
-						if v := scanNullText(stmt, colIdx); v != nil {
+						if v := sqlite.ScanNullText(stmt, colIdx); v != nil {
 							addNonEmpty(wtSet, *v)
 						}
 					}
@@ -769,10 +731,10 @@ func ResolveSourceRefsClosure(
 	if len(propIDs) > 0 {
 		if err := forEachChunk(propIDs, scopeBatchSize, func(chunk []string) error {
 			q := `SELECT target_kind, target_id, base_revision_id, repository_id, worktree_id, task_id ` +
-				`FROM proposals WHERE proposal_id IN (` + placeholders(len(chunk)) + `)`
+				`FROM proposals WHERE proposal_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
 			return sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 				kind := stmt.ColumnText(0)
-				if tid := scanNullText(stmt, 1); tid != nil && *tid != "" {
+				if tid := sqlite.ScanNullText(stmt, 1); tid != nil && *tid != "" {
 					switch kind {
 					case "atom":
 						atomIDs = append(atomIDs, *tid)
@@ -782,16 +744,16 @@ func ResolveSourceRefsClosure(
 						coreIDs = append(coreIDs, *tid)
 					}
 				}
-				if base := scanNullText(stmt, 2); base != nil && *base != "" {
+				if base := sqlite.ScanNullText(stmt, 2); base != nil && *base != "" {
 					revSet[*base] = struct{}{}
 				}
-				if rp := scanNullText(stmt, 3); rp != nil && *rp != "" {
+				if rp := sqlite.ScanNullText(stmt, 3); rp != nil && *rp != "" {
 					repoSet[*rp] = struct{}{}
 				}
-				if wt := scanNullText(stmt, 4); wt != nil && *wt != "" {
+				if wt := sqlite.ScanNullText(stmt, 4); wt != nil && *wt != "" {
 					wtSet[*wt] = struct{}{}
 				}
-				if tk := scanNullText(stmt, 5); tk != nil && *tk != "" {
+				if tk := sqlite.ScanNullText(stmt, 5); tk != nil && *tk != "" {
 					taskSet[*tk] = struct{}{}
 				}
 				return nil
@@ -904,13 +866,6 @@ func ResolveSourceRefsClosure(
 	return res, nil
 }
 
-func (r *ReadTx) ResolveSourceRefsClosure(ctx context.Context, refs []string) (SourceRefClosure, error) {
-	if ctx == nil {
-		ctx = r.ctx
-	}
-	return ResolveSourceRefsClosure(ctx, r, refs)
-}
-
 func anyObjectDeletedBatch(conn *sqlite3.Conn, kind string, ids []string) (bool, error) {
 	found := false
 	err := forEachChunk(ids, scopeBatchSize, func(chunk []string) error {
@@ -919,7 +874,7 @@ func anyObjectDeletedBatch(conn *sqlite3.Conn, kind string, ids []string) (bool,
 		}
 		args := append([]any{kind}, stringsToAny(chunk)...)
 		q := `SELECT EXISTS (SELECT 1 FROM object_deletions WHERE target_kind = ? AND target_id IN (` +
-			placeholders(len(chunk)) + `))`
+			sqlite.Placeholders(len(chunk)) + `))`
 		n, err := querySingleInt64(conn, q, args...)
 		if err != nil {
 			return err
@@ -973,16 +928,16 @@ func collectScopedTableRefs(
 	}
 	return forEachChunk(ids, scopeBatchSize, func(chunk []string) error {
 		q := `SELECT ` + selectCols + ` FROM ` + table +
-			` WHERE ` + idCol + ` IN (` + placeholders(len(chunk)) + `) AND (` + whereNonNull + `)`
+			` WHERE ` + idCol + ` IN (` + sqlite.Placeholders(len(chunk)) + `) AND (` + whereNonNull + `)`
 		return sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
-			if rp := scanNullText(stmt, 0); rp != nil && *rp != "" {
+			if rp := sqlite.ScanNullText(stmt, 0); rp != nil && *rp != "" {
 				repoSet[*rp] = struct{}{}
 			}
-			if wt := scanNullText(stmt, 1); wt != nil && *wt != "" {
+			if wt := sqlite.ScanNullText(stmt, 1); wt != nil && *wt != "" {
 				wtSet[*wt] = struct{}{}
 			}
 			if hasTask && taskSet != nil {
-				if tk := scanNullText(stmt, 2); tk != nil && *tk != "" {
+				if tk := sqlite.ScanNullText(stmt, 2); tk != nil && *tk != "" {
 					taskSet[*tk] = struct{}{}
 				}
 			}
@@ -1002,9 +957,9 @@ func collectCoreMembershipRefs(
 	}
 	return forEachChunk(ids, scopeBatchSize, func(chunk []string) error {
 		q := `SELECT repository_id, atom_revision_id FROM core_memberships ` +
-			`WHERE ` + idCol + ` IN (` + placeholders(len(chunk)) + `)`
+			`WHERE ` + idCol + ` IN (` + sqlite.Placeholders(len(chunk)) + `)`
 		return sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
-			if rp := scanNullText(stmt, 0); rp != nil && *rp != "" {
+			if rp := sqlite.ScanNullText(stmt, 0); rp != nil && *rp != "" {
 				repoSet[*rp] = struct{}{}
 			}
 			if rev := stmt.ColumnText(1); rev != "" {

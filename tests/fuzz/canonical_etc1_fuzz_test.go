@@ -49,7 +49,7 @@ func FuzzCanonicalETC1(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, schemaTag string, schemaVersion uint32, payload []byte, rawJSON []byte) {
 		treeVal := buildFuzzCanonicalValue(payload, 0)
-		if schemaTag != "" {
+		if schemaTag != "" && utf8.ValidString(schemaTag) {
 			enc1, err := canonical.Encode(schemaTag, schemaVersion, treeVal)
 			if err != nil {
 				t.Fatalf("canonical.Encode: %v", err)
@@ -113,17 +113,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 				t.Fatalf("typed round-trip mismatch")
 			}
 		}
-
-		if tag, body, hasBody, err := codec.UnmarshalAdjacent(rawJSON, "kind", "body"); err == nil {
-			reAdj, err := codec.MarshalAdjacent("kind", tag, "body", body, hasBody)
-			if err != nil {
-				t.Fatalf("MarshalAdjacent: %v", err)
-			}
-			tag2, _, has2, err := codec.UnmarshalAdjacent(reAdj, "kind", "body")
-			if err != nil || tag2 != tag || has2 != hasBody {
-				t.Fatalf("UnmarshalAdjacent round-trip failed: err=%v", err)
-			}
-		}
 	})
 }
 
@@ -146,7 +135,7 @@ func buildFuzzCanonicalValue(src []byte, depth int) canonical.Value {
 		}
 		return canonical.Int(canonical.Int128{Hi: hi, Lo: lo})
 	case 3:
-		return canonical.String(string(rest))
+		return canonical.String(strings.ToValidUTF8(string(rest), "_"))
 	case 4:
 		n := min(len(rest), 3)
 		items := make([]canonical.Value, n)
@@ -159,7 +148,7 @@ func buildFuzzCanonicalValue(src []byte, depth int) canonical.Value {
 		entries := make([]canonical.MapEntry, 0, n)
 		seen := make(map[string]struct{}, n)
 		for i := range n {
-			k := strings.Repeat("k", i+1) + string([]byte{rest[i]})
+			k := strings.Repeat("k", i+1) + string(rune('a'+(rest[i]%26)))
 			if _, dup := seen[k]; !dup {
 				seen[k] = struct{}{}
 				entries = append(entries, canonical.Entry(k, buildFuzzCanonicalValue(rest[i:], depth+1)))

@@ -279,6 +279,19 @@ const (
 	SessionImportPartial SessionImportAdminStatus = "partial"
 )
 
+func (s SessionImportAdminStatus) Valid() bool {
+	switch s {
+	case SessionImportQueued, SessionImportRevoked, SessionImportNoDelta, SessionImportPartial:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *SessionImportAdminStatus) UnmarshalText(b []byte) error {
+	return unmarshalEnum(s, b, "session_import_admin status")
+}
+
 type SessionImportAdminPartial struct {
 	Changed     uint32 `json:"changed"`
 	Unavailable uint32 `json:"unavailable"`
@@ -286,44 +299,19 @@ type SessionImportAdminPartial struct {
 }
 
 type SessionImportAdminResponse struct {
-	Status  SessionImportAdminStatus
-	Partial *SessionImportAdminPartial
+	Status  SessionImportAdminStatus   `json:"status"`
+	Partial *SessionImportAdminPartial `json:"partial,omitempty"`
 }
 
-func (r SessionImportAdminResponse) MarshalJSON() ([]byte, error) {
+func (r SessionImportAdminResponse) Validate() bool {
 	switch r.Status {
 	case SessionImportQueued, SessionImportRevoked, SessionImportNoDelta:
-		return codec.MarshalCanonical(string(r.Status))
+		return r.Partial == nil
 	case SessionImportPartial:
-		return marshalExternalPtr(string(SessionImportPartial), r.Partial)
+		return r.Partial != nil
 	default:
-		return nil, ErrFrameSerialization
+		return false
 	}
-}
-
-func (r *SessionImportAdminResponse) UnmarshalJSON(data []byte) error {
-	variant, body, isUnit, err := codec.UnmarshalExternalEnum(data)
-	if err != nil {
-		return err
-	}
-	if isUnit {
-		switch SessionImportAdminStatus(variant) {
-		case SessionImportQueued, SessionImportRevoked, SessionImportNoDelta:
-			*r = SessionImportAdminResponse{Status: SessionImportAdminStatus(variant)}
-			return nil
-		default:
-			return fmt.Errorf("%w: session_import_admin=%q", codec.ErrUnknownDiscriminator, variant)
-		}
-	}
-	if SessionImportAdminStatus(variant) == SessionImportPartial {
-		p, err := unmarshalStrictPtr[SessionImportAdminPartial](body)
-		if err != nil {
-			return err
-		}
-		*r = SessionImportAdminResponse{Status: SessionImportPartial, Partial: p}
-		return nil
-	}
-	return fmt.Errorf("%w: session_import_admin=%q", codec.ErrUnknownDiscriminator, variant)
 }
 
 type TriggerDeepDreamCommand struct {
@@ -385,6 +373,14 @@ const (
 	HumanGovernanceAct    HumanGovernanceOperation = "act"
 )
 
+func (o HumanGovernanceOperation) Valid() bool {
+	return o == HumanGovernanceExport || o == HumanGovernanceRead || o == HumanGovernanceAct
+}
+
+func (o *HumanGovernanceOperation) UnmarshalText(b []byte) error {
+	return unmarshalEnum(o, b, "human_governance operation")
+}
+
 type HumanExportSelection struct {
 	ObjectRef           string  `json:"object_ref"`
 	ExpectedRevisionRef *string `json:"expected_revision_ref"`
@@ -397,32 +393,17 @@ const (
 	HumanReadDiagnostics HumanReadKind = "diagnostics"
 )
 
+func (k HumanReadKind) Valid() bool {
+	return k == HumanReadState || k == HumanReadDiagnostics
+}
+
+func (k *HumanReadKind) UnmarshalText(b []byte) error { return unmarshalEnum(k, b, "human_read kind") }
+
 type HumanReadRequest struct {
 	Kind HumanReadKind `json:"kind"`
 }
 
-func (r HumanReadRequest) Validate() bool {
-	return r.Kind == HumanReadState || r.Kind == HumanReadDiagnostics
-}
-
-func (r *HumanReadRequest) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "kind")
-	if err != nil {
-		return err
-	}
-	switch HumanReadKind(tag) {
-	case HumanReadState, HumanReadDiagnostics:
-		type rawHumanReadRequest HumanReadRequest
-		var v rawHumanReadRequest
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*r = HumanReadRequest(v)
-		return nil
-	default:
-		return fmt.Errorf("%w: human_read kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-}
+func (r HumanReadRequest) Validate() bool { return r.Kind.Valid() }
 
 type RepositoryAccessAction string
 
@@ -447,6 +428,14 @@ const (
 	HumanActionVerifyBackup     HumanActionKind = "verify_backup"
 	HumanActionRepositoryAccess HumanActionKind = "repository_access"
 )
+
+func (k HumanActionKind) Valid() bool {
+	return k == HumanActionCreateBackup || k == HumanActionVerifyBackup || k == HumanActionRepositoryAccess
+}
+
+func (k *HumanActionKind) UnmarshalText(b []byte) error {
+	return unmarshalEnum(k, b, "human_action kind")
+}
 
 type HumanActionRequest struct {
 	Kind                       HumanActionKind        `json:"kind"`
@@ -489,37 +478,6 @@ func (a HumanActionRequest) Validate() bool {
 	}
 }
 
-func (a HumanActionRequest) MarshalJSON() ([]byte, error) {
-	if !a.Validate() {
-		return nil, ErrFrameSerialization
-	}
-	type rawHumanActionRequest HumanActionRequest
-	return codec.MarshalCanonical(rawHumanActionRequest(a))
-}
-
-func (a *HumanActionRequest) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "kind")
-	if err != nil {
-		return err
-	}
-	switch HumanActionKind(tag) {
-	case HumanActionCreateBackup, HumanActionVerifyBackup, HumanActionRepositoryAccess:
-		type rawHumanActionRequest HumanActionRequest
-		var v rawHumanActionRequest
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		out := HumanActionRequest(v)
-		if !out.Validate() {
-			return ErrFrameInvalidJSON
-		}
-		*a = out
-		return nil
-	default:
-		return fmt.Errorf("%w: human_action kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-}
-
 type HumanGovernanceRequest struct {
 	Operation        HumanGovernanceOperation                `json:"operation"`
 	Selections       codec.NonNilSlice[HumanExportSelection] `json:"selections,omitempty"`
@@ -549,37 +507,6 @@ func (r HumanGovernanceRequest) Validate() bool {
 		return len(r.Selections) == 0 && r.Read == nil && r.Action != nil && r.Action.Validate()
 	default:
 		return false
-	}
-}
-
-func (r HumanGovernanceRequest) MarshalJSON() ([]byte, error) {
-	if !r.Validate() {
-		return nil, ErrFrameSerialization
-	}
-	type rawHumanGovernanceRequest HumanGovernanceRequest
-	return codec.MarshalCanonical(rawHumanGovernanceRequest(r))
-}
-
-func (r *HumanGovernanceRequest) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "operation")
-	if err != nil {
-		return err
-	}
-	switch HumanGovernanceOperation(tag) {
-	case HumanGovernanceExport, HumanGovernanceRead, HumanGovernanceAct:
-		type rawHumanGovernanceRequest HumanGovernanceRequest
-		var v rawHumanGovernanceRequest
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		out := HumanGovernanceRequest(v)
-		if !out.Validate() {
-			return ErrFrameInvalidJSON
-		}
-		*r = out
-		return nil
-	default:
-		return fmt.Errorf("%w: human_governance operation=%q", codec.ErrUnknownDiscriminator, tag)
 	}
 }
 
@@ -742,109 +669,35 @@ const (
 	HumanGovRespAction      HumanGovernanceResponseKind = "action"
 )
 
+func (k HumanGovernanceResponseKind) Valid() bool {
+	return k == HumanGovRespState || k == HumanGovRespDiagnostics || k == HumanGovRespExport || k == HumanGovRespAction
+}
+
+func (k *HumanGovernanceResponseKind) UnmarshalText(b []byte) error {
+	return unmarshalEnum(k, b, "human_governance response kind")
+}
+
 type HumanGovernanceResponse struct {
 	Kind            HumanGovernanceResponseKind           `json:"kind"`
 	State           *ObjectReadState                      `json:"state,omitempty"`
 	Frontier        uint64                                `json:"frontier,omitempty"`
 	Diagnostics     *HumanDiagnostics                     `json:"diagnostics,omitempty"`
 	RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts,omitempty"`
-	Export          *HumanExportResult                    `json:"-"`
-	Action          *HumanActionResult                    `json:"-"`
+	Export          *HumanExportResult                    `json:"export,omitempty"`
+	Action          *HumanActionResult                    `json:"action,omitempty"`
 }
 
-type wireTaggedResult[T any] struct {
-	Kind   HumanGovernanceResponseKind `json:"kind"`
-	Result T                           `json:"result"`
-}
-
-func (r HumanGovernanceResponse) MarshalJSON() ([]byte, error) {
+func (r HumanGovernanceResponse) Validate() bool {
 	switch r.Kind {
 	case HumanGovRespState:
-		if r.State == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalCanonical(struct {
-			Kind  HumanGovernanceResponseKind `json:"kind"`
-			State ObjectReadState             `json:"state"`
-		}{Kind: HumanGovRespState, State: *r.State})
+		return r.State != nil && r.Diagnostics == nil && r.Export == nil && r.Action == nil
 	case HumanGovRespDiagnostics:
-		if r.Diagnostics == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalCanonical(struct {
-			Kind            HumanGovernanceResponseKind           `json:"kind"`
-			Frontier        uint64                                `json:"frontier"`
-			Diagnostics     HumanDiagnostics                      `json:"diagnostics"`
-			RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts"`
-		}{
-			Kind:            HumanGovRespDiagnostics,
-			Frontier:        r.Frontier,
-			Diagnostics:     *r.Diagnostics,
-			RegisteredHosts: r.RegisteredHosts,
-		})
+		return r.Diagnostics != nil && r.State == nil && r.Export == nil && r.Action == nil
 	case HumanGovRespExport:
-		if r.Export == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalCanonical(wireTaggedResult[HumanExportResult]{Kind: HumanGovRespExport, Result: *r.Export})
+		return r.Export != nil && r.State == nil && r.Diagnostics == nil && r.Action == nil
 	case HumanGovRespAction:
-		if r.Action == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalCanonical(wireTaggedResult[HumanActionResult]{Kind: HumanGovRespAction, Result: *r.Action})
+		return r.Action != nil && r.State == nil && r.Diagnostics == nil && r.Export == nil
 	default:
-		return nil, ErrFrameSerialization
-	}
-}
-
-func (r *HumanGovernanceResponse) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "kind")
-	if err != nil {
-		return err
-	}
-	switch HumanGovernanceResponseKind(tag) {
-	case HumanGovRespState:
-		var v struct {
-			Kind  HumanGovernanceResponseKind `json:"kind"`
-			State ObjectReadState             `json:"state"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*r = HumanGovernanceResponse{Kind: HumanGovRespState, State: &v.State}
-		return nil
-	case HumanGovRespDiagnostics:
-		var v struct {
-			Kind            HumanGovernanceResponseKind           `json:"kind"`
-			Frontier        uint64                                `json:"frontier"`
-			Diagnostics     HumanDiagnostics                      `json:"diagnostics"`
-			RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*r = HumanGovernanceResponse{
-			Kind:            HumanGovRespDiagnostics,
-			Frontier:        v.Frontier,
-			Diagnostics:     &v.Diagnostics,
-			RegisteredHosts: v.RegisteredHosts,
-		}
-		return nil
-	case HumanGovRespExport:
-		var v wireTaggedResult[HumanExportResult]
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*r = HumanGovernanceResponse{Kind: HumanGovRespExport, Export: &v.Result}
-		return nil
-	case HumanGovRespAction:
-		var v wireTaggedResult[HumanActionResult]
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*r = HumanGovernanceResponse{Kind: HumanGovRespAction, Action: &v.Result}
-		return nil
-	default:
-		return fmt.Errorf("%w: human_governance response kind=%q", codec.ErrUnknownDiscriminator, tag)
+		return false
 	}
 }

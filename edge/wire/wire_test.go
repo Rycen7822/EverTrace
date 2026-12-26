@@ -3,24 +3,11 @@ package wire_test
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 	"math"
-	"strings"
 	"testing"
 
-	"evertrace/edge/jsonscan"
 	"evertrace/edge/wire"
 )
-
-func probeOversizedNativeFields(data []byte) (wire.OversizedNativeFields, bool) {
-	return probeOversizedNativeFieldsReader(bytes.NewReader(data), 0)
-}
-
-func probeOversizedNativeFieldsReader(r io.Reader, maxBytes int64) (wire.OversizedNativeFields, bool) {
-	var probe wire.OversizedNativeProbe
-	outcome := jsonscan.ScanTopLevelObjectStream(r, maxBytes, probe.ScanField)
-	return probe.Fields(outcome)
-}
 
 const (
 	testRepoID     = "repo:019d0000-0000-7000-8000-000000000001"
@@ -312,7 +299,7 @@ func TestStrictRFC3339ParseSourceTime(t *testing.T) {
 	}
 }
 
-func TestHookPayloadRouteAndOversizedNativeProbe(t *testing.T) {
+func TestHookPayloadRouteAndNativeEvents(t *testing.T) {
 	mcpPre := []byte(`{"hook_event_name":"PreToolUse","tool_name":"mcp__evertrace__evertrace"}`)
 	if r := wire.ProbeHookPayloadRoute(mcpPre); r != wire.RouteNativeMCPPreToolUse {
 		t.Fatalf("route = %v, want RouteNativeMCPPreToolUse", r)
@@ -322,86 +309,6 @@ func TestHookPayloadRouteAndOversizedNativeProbe(t *testing.T) {
 	}
 	if r := wire.ProbeHookPayloadRoute([]byte(`{"\u0068ook_event_name":"PreToolUse"}`)); r != wire.RouteFallback {
 		t.Fatalf("escaped key route = %v, want RouteFallback", r)
-	}
-
-	truncPost := []byte(
-		`{"host_kind":"pi","hook_event_name":"PostToolUse","session_id":"s1","cwd":"/repo",` +
-			`"transcript_path":"/tmp/t.jsonl","tool_name":"bash","tool_response":{"output":"aaaa`,
-	)
-	fields, ok := probeOversizedNativeFields(truncPost)
-	if !ok || fields.HostKind != wire.HostPi || fields.HookEventName != "PostToolUse" ||
-		fields.SessionID != "s1" || fields.Cwd != "/repo" || fields.ToolName != "bash" ||
-		fields.TranscriptPath == nil || *fields.TranscriptPath != "/tmp/t.jsonl" || !fields.Truncated {
-		t.Fatalf("probeOversizedNativeFields = (%+v, %v)", fields, ok)
-	}
-
-	trPath := "/tmp/sessions/s1.jsonl"
-	alphaMCP := wire.NativeToolUse{
-		Cwd:            "/workspace/project",
-		HookEventName:  wire.EventPreToolUse,
-		Model:          "gpt-5",
-		PermissionMode: wire.PermissionDefault,
-		SessionID:      "s1",
-		ToolInput: json.RawMessage(
-			`{"action":"add","workspace":"@active","tool_name":"read_file","input":"` +
-				strings.Repeat("Z", wire.MaxCaptureHookInput+256) + `"}`,
-		),
-		ToolName:       wire.EvertraceToolName,
-		ToolUseID:      "call-big",
-		TranscriptPath: &trPath,
-		TurnID:         "turn-1",
-	}
-	alphaRaw, err := json.Marshal(alphaMCP)
-	if err != nil {
-		t.Fatalf("marshal oversized NativeToolUse: %v", err)
-	}
-	if bytes.Index(alphaRaw, []byte(`"tool_input"`)) > bytes.Index(alphaRaw, []byte(`"tool_name"`)) {
-		t.Fatal("expected tool_input before tool_name in marshaled NativeToolUse")
-	}
-	alphaFields, ok := probeOversizedNativeFieldsReader(
-		bytes.NewReader(alphaRaw),
-		wire.MaxOversizedScanBytes,
-	)
-	if !ok || alphaFields.Truncated || alphaFields.HookEventName != "PreToolUse" ||
-		!alphaFields.HasToolName || alphaFields.ToolName != wire.EvertraceToolName ||
-		!alphaFields.SawEvertraceTool || alphaFields.ToolNameConflict ||
-		alphaFields.TranscriptPath == nil || *alphaFields.TranscriptPath != trPath {
-		t.Fatalf("probeOversizedNativeFieldsReader(alphaMCP) = (%+v, %v)", alphaFields, ok)
-	}
-
-	dupRaw := []byte(
-		`{"cwd":"/repo","hook_event_name":"PreToolUse","session_id":"s1","tool_name":"read_file","tool_input":{"x":"` +
-			strings.Repeat("a", 64) + `"},"tool_name":"mcp__evertrace__evertrace"}`,
-	)
-	dupFields, ok := probeOversizedNativeFields(dupRaw)
-	if !ok || !dupFields.ToolNameConflict || !dupFields.SawEvertraceTool {
-		t.Fatalf("duplicate tool_name probe = (%+v, %v)", dupFields, ok)
-	}
-
-	var (
-		contProbe = wire.OversizedNativeProbe{ContinueOnInvalid: true}
-		sawTrail  bool
-	)
-	contRaw := []byte(`{"host_kind":123,"hook_event_name":99,"hookEventName":"PreToolUse"}`)
-	contOut := jsonscan.ScanTopLevelObjectStream(
-		bytes.NewReader(contRaw),
-		0,
-		func(key string, keyTooLong bool, stream *jsonscan.TopLevelStream) jsonscan.FieldStep {
-			if key == "hookEventName" {
-				sawTrail = true
-				return stream.SkipFieldValue()
-			}
-			return contProbe.ScanField(key, keyTooLong, stream)
-		},
-	)
-	if contOut != jsonscan.ScanClosed || !sawTrail {
-		t.Fatalf("ContinueOnInvalid aborted early: outcome=%v sawTrail=%v", contOut, sawTrail)
-	}
-	if _, ok := contProbe.Fields(contOut); ok {
-		t.Fatal("ContinueOnInvalid probe must report ok=false when native fields were invalid")
-	}
-	if _, ok := probeOversizedNativeFields(contRaw); ok {
-		t.Fatal("standalone probeOversizedNativeFields must reject non-string host_kind")
 	}
 
 	subRaw := []byte(

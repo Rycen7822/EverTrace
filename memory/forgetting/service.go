@@ -762,13 +762,7 @@ func loadClosedWorktreeTimestamps(conn *sqlite3.Conn) (map[string]int64, error) 
 func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]store.Procedure, map[string]struct{}, error) {
 	allProcs, err := sqlite.QueryAll(conn, `
 		SELECT p.revision_id, p.procedure_id, p.is_current, p.scope_kind, p.repository_id, p.worktree_id,
-		       COALESCE(
-		         (SELECT pse.to_state FROM procedure_state_events pse
-		          WHERE pse.procedure_revision_id = p.revision_id AND pse.is_current = 1
-		          ORDER BY pse.updated_seq DESC LIMIT 1),
-		         p.publication_state
-		       ) AS effective_state,
-		       p.created_at_us
+		       p.publication_state, p.created_at_us
 		FROM procedures p
 		WHERE p.is_current = 1
 		ORDER BY p.procedure_id ASC
@@ -805,10 +799,15 @@ func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]store.Proced
 func loadAllMemoryVitality(conn *sqlite3.Conn) (map[Key]store.MemoryVitality, error) {
 	out := make(map[Key]store.MemoryVitality)
 	err := sqlite.ForEach(conn, `
-		SELECT object_kind, object_id, state, last_strong_use_at_us, strong_use_count,
+		SELECT 'atom', atom_id, vitality_state, last_strong_use_at_us, strong_use_count,
 		       last_weak_hit_at_us, weak_streak, last_corroborated_at_us, manual_wake_at_us,
-		       dormant_at_us, dormant_reason, fade_multiplier_bps, updated_at_us
-		FROM memory_vitality
+		       dormant_at_us, dormant_reason, fade_multiplier_bps, vitality_updated_at_us
+		FROM atoms WHERE is_current = 1 AND vitality_updated_at_us > 0
+		UNION ALL
+		SELECT 'procedure', procedure_id, vitality_state, last_strong_use_at_us, strong_use_count,
+		       last_weak_hit_at_us, weak_streak, last_corroborated_at_us, manual_wake_at_us,
+		       dormant_at_us, dormant_reason, fade_multiplier_bps, vitality_updated_at_us
+		FROM procedures WHERE is_current = 1 AND vitality_updated_at_us > 0
 	`, func(stmt *sqlite3.Stmt) error {
 		v := store.ScanMemoryVitality(stmt)
 		out[Key{ObjectKind: v.ObjectKind, ObjectID: v.ObjectID}] = v
@@ -821,8 +820,8 @@ func loadAllProposalAudits(conn *sqlite3.Conn) (map[string]store.ProposalAudit, 
 	out := make(map[string]store.ProposalAudit)
 	err := sqlite.ForEach(conn, `
 		SELECT proposal_id, proposal_revision_id, deep_dream_ignore_count,
-		       recurrence_count, last_recurred_at_us, updated_at_us
-		FROM proposal_audits
+		       recurrence_count, last_recurred_at_us, audit_updated_at_us
+		FROM proposals WHERE is_current = 1 AND audit_updated_at_us > 0
 	`, func(stmt *sqlite3.Stmt) error {
 		a := store.ScanProposalAudit(stmt)
 		out[a.ProposalID] = a
@@ -840,11 +839,27 @@ func loadLastVitalitySweepAt(conn *sqlite3.Conn) (int64, error) {
 }
 
 func deleteMemoryVitality(conn *sqlite3.Conn, kind, objectID string) error {
-	return sqlite.Exec(conn, `DELETE FROM memory_vitality WHERE object_kind = ? AND object_id = ?`, kind, objectID)
+	tbl, idCol := "atoms", "atom_id"
+	if kind == "procedure" {
+		tbl, idCol = "procedures", "procedure_id"
+	}
+	return sqlite.Exec(conn, `
+		UPDATE `+tbl+` SET
+			vitality_state = 'active', last_strong_use_at_us = 0, strong_use_count = 0,
+			last_weak_hit_at_us = 0, weak_streak = 0, last_corroborated_at_us = 0,
+			manual_wake_at_us = 0, dormant_at_us = NULL, dormant_reason = NULL,
+			fade_multiplier_bps = 10000, vitality_updated_at_us = 0
+		WHERE `+idCol+` = ?
+	`, objectID)
 }
 
 func deleteProposalAudit(conn *sqlite3.Conn, proposalID string) error {
-	return sqlite.Exec(conn, `DELETE FROM proposal_audits WHERE proposal_id = ?`, proposalID)
+	return sqlite.Exec(conn, `
+		UPDATE proposals SET
+			deep_dream_ignore_count = 0, recurrence_count = 0,
+			last_recurred_at_us = 0, audit_updated_at_us = 0
+		WHERE proposal_id = ?
+	`, proposalID)
 }
 
 func pruneNegativePairsNotIn(conn *sqlite3.Conn, liveIDs map[string]struct{}) (int, error) {

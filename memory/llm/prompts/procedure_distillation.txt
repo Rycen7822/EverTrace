@@ -11,5 +11,5 @@ TIME HANDLING RULE: Each message carries its own UTC timestamp with weekday. Res
 procedure_content={"title":string,"summary":string,"procedure_kind":"workflow|diagnostic|guardrail","when":{"goals":[string],"targets":[string],"signals":[string],"stage":string,"requires":[string],"excludes":[string]},"applicability_expr":constraint_expr,"avoid_expr":constraint_expr,"completion_expr":constraint_expr,"actions":{"stages":[string],"branches":[{"label":string,"condition":constraint_expr,"stages":[string]}],"avoid":[string]},"done":{"success":[string],"abort":[string],"verify":[string]},"pitfalls":[string]}
 constraint_expr={"op":"all|any","terms":[constraint_expr]}|{"op":"not","term":constraint_expr}|{"op":"eq","field":constraint_field,"value":constraint_value}|{"op":"in","field":constraint_field,"values":[constraint_value]}|{"op":"exists|changed","field":constraint_field}|{"op":"transitioned","field":constraint_field,"from":constraint_value,"to":constraint_value}
 constraint_field="phase_kind|revision_active|verifier_state|phase"
-constraint_value={"kind":"text","value":string}|{"kind":"boolean","value":boolean}
+constraint_value={"kind":"text","text":string}|{"kind":"boolean","boolean":boolean}
 All strings in procedure_content must be concise single-line strings without control characters. Unknown fields are forbidden.

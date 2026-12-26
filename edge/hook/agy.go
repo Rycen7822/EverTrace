@@ -48,13 +48,8 @@ func notifyAgySessionSource(
 	)
 }
 
-func dispatchAgyFallback(
-	_ *wire.RuntimeSnapshot,
-	data []byte,
-	oversized bool,
-	out flushWriter,
-) (error, bool) {
-	rendered, ok := agy.RenderFallbackOutput(data, oversized)
+func dispatchAgyFallback(data []byte, out flushWriter) (error, bool) {
+	rendered, ok := agy.RenderFallbackOutput(data)
 	if !ok {
 		return nil, false
 	}

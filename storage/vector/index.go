@@ -45,7 +45,6 @@ type Stats struct {
 	Dimension  uint32
 	DocCount   int
 	ArenaBytes int64
-	LastAccess time.Time
 	Loads      uint64
 }
 
@@ -60,24 +59,16 @@ func WithClock(fn func() time.Time) Option {
 }
 
 type SQ8Index struct {
-	loadMu sync.Mutex
-	mu     sync.RWMutex
-
-	clock func() time.Time
-
+	mu           sync.RWMutex
+	clock        func() time.Time
 	slab         *arena
 	lastAccessNS atomic.Int64
-	loads        atomic.Uint64
-	invalGen     uint64
+	loads        uint64
 	minSeq       int64
-
-	testAfterLoadRead func()
 }
 
 func NewIndex(opts ...Option) *SQ8Index {
-	idx := &SQ8Index{
-		clock: time.Now,
-	}
+	idx := &SQ8Index{clock: time.Now}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(idx)
@@ -87,14 +78,7 @@ func NewIndex(opts ...Option) *SQ8Index {
 }
 
 // UpsertTx atomically clears search_vectors and updates store_meta on model or dimension drift, leaving an unloaded arena at 0 B RAM.
-func (idx *SQ8Index) UpsertTx(
-	ctx context.Context,
-	conn *sqlite3.Conn,
-	model string,
-	dim uint32,
-	entries []UpsertEntry,
-	nowUS int64,
-) error {
+func (idx *SQ8Index) UpsertTx(ctx context.Context, conn *sqlite3.Conn, model string, dim uint32, entries []UpsertEntry, nowUS int64) error {
 	model = strings.TrimSpace(model)
 	if model == "" || dim == 0 {
 		return ErrInvalidInput
@@ -121,16 +105,7 @@ func (idx *SQ8Index) UpsertTx(
 		if err != nil {
 			return fmt.Errorf("doc_id=%q: %w", e.DocID, err)
 		}
-		prepared[i] = preparedEntry{
-			docID:       e.DocID,
-			contentHash: e.ContentHash,
-			objectKind:  e.ObjectKind,
-			repoID:      e.RepoID,
-			wtID:        e.WtID,
-			taskID:      e.TaskID,
-			scale:       scale,
-			vecSQ8:      q,
-		}
+		prepared[i] = preparedEntry{entry: e, scale: scale, vecSQ8: q}
 	}
 
 	wasAutocommit, err := upsertSQLite(ctx, conn, model, dim, prepared, nowUS)
@@ -143,13 +118,7 @@ func (idx *SQ8Index) UpsertTx(
 	return nil
 }
 
-func (idx *SQ8Index) ExistingHashes(
-	ctx context.Context,
-	conn *sqlite3.Conn,
-	model string,
-	dim uint32,
-	docIDs []string,
-) (map[string]string, error) {
+func (idx *SQ8Index) ExistingHashes(ctx context.Context, conn *sqlite3.Conn, model string, dim uint32, docIDs []string) (map[string]string, error) {
 	if conn == nil {
 		return nil, ErrNilConn
 	}
@@ -167,14 +136,7 @@ func (idx *SQ8Index) ExistingHashes(
 
 // Search returns an empty slice (nil error) on (vector_model, vector_dimension) mismatch;
 // bad or zero-norm queries return ErrInvalidVector/ErrZeroNorm.
-func (idx *SQ8Index) Search(
-	ctx context.Context,
-	conn *sqlite3.Conn,
-	model string,
-	query []float32,
-	filter ScopeFilter,
-	topK int,
-) ([]Hit, error) {
+func (idx *SQ8Index) Search(ctx context.Context, conn *sqlite3.Conn, model string, query []float32, filter ScopeFilter, topK int) ([]Hit, error) {
 	if conn == nil {
 		return nil, ErrNilConn
 	}
@@ -194,130 +156,80 @@ func (idx *SQ8Index) Search(
 	}
 	queryDim := uint32(len(query))
 
+	var slab *arena
 	if !conn.GetAutocommit() && conn.TxnState("") == sqlite3.TXN_WRITE {
-		return idx.searchDirect(ctx, conn, model, queryDim, qQuery, qScale, filter, topK)
+		slab, _, _, err = loadArena(ctx, conn, model, queryDim)
+	} else {
+		slab, err = idx.resolveArena(ctx, conn, model, queryDim)
 	}
+	if err != nil || slab == nil {
+		return []Hit{}, err
+	}
+	return slab.search(ctx, qQuery, qScale, filter, topK)
+}
 
+func (idx *SQ8Index) resolveArena(ctx context.Context, conn *sqlite3.Conn, model string, queryDim uint32) (*arena, error) {
 	restore, err := withInterrupt(ctx, conn)
 	if err != nil {
 		return nil, err
 	}
 	meta, err := readStoreMeta(conn)
 	restore()
-	if err != nil {
+	if err != nil || meta.model != model || meta.dim == 0 || meta.dim != queryDim {
 		return nil, err
-	}
-	if meta.model != model || meta.dim == 0 || meta.dim != queryDim {
-		return []Hit{}, nil
 	}
 
 	idx.mu.RLock()
 	slab := idx.slab
-	minSeq := idx.minSeq
+	stale := meta.seqCounter < idx.minSeq || (slab != nil && meta.olderThan(slab.key))
 	idx.mu.RUnlock()
 
 	if slab != nil && slab.key == meta {
-		idx.touchLastAccess()
-		return slab.search(ctx, qQuery, qScale, filter, topK, defaultMaxWorkers)
-	}
-
-	if meta.seqCounter < minSeq || (slab != nil && meta.olderThan(slab.key)) {
-		return idx.searchDirect(ctx, conn, model, queryDim, qQuery, qScale, filter, topK)
-	}
-
-	slab, err = idx.loadAndCache(ctx, conn, model, queryDim, meta)
-	if err != nil || slab == nil {
-		return []Hit{}, err
-	}
-	return slab.search(ctx, qQuery, qScale, filter, topK, defaultMaxWorkers)
-}
-
-func (idx *SQ8Index) searchDirect(
-	ctx context.Context,
-	conn *sqlite3.Conn,
-	model string,
-	queryDim uint32,
-	qQuery []int8,
-	qScale float32,
-	filter ScopeFilter,
-	topK int,
-) ([]Hit, error) {
-	slab, _, matched, err := loadArena(ctx, conn, model, queryDim, nil)
-	if err != nil || !matched || slab == nil {
-		return []Hit{}, err
-	}
-	return slab.search(ctx, qQuery, qScale, filter, topK, defaultMaxWorkers)
-}
-
-func (idx *SQ8Index) loadAndCache(
-	ctx context.Context,
-	conn *sqlite3.Conn,
-	model string,
-	queryDim uint32,
-	wantKey arenaKey,
-) (*arena, error) {
-	idx.loadMu.Lock()
-	defer idx.loadMu.Unlock()
-
-	idx.mu.RLock()
-	curSlab := idx.slab
-	minSeq := idx.minSeq
-	startInvalGen := idx.invalGen
-	afterLoadRead := idx.testAfterLoadRead
-	idx.mu.RUnlock()
-
-	if curSlab != nil && curSlab.key == wantKey {
-		idx.touchLastAccess()
-		return curSlab, nil
-	}
-	if wantKey.seqCounter < minSeq || (curSlab != nil && wantKey.olderThan(curSlab.key)) {
-		slab, _, matched, err := loadArena(ctx, conn, model, queryDim, nil)
-		if err != nil || !matched {
-			return nil, err
-		}
+		idx.lastAccessNS.Store(idx.clock().UnixNano())
 		return slab, nil
 	}
-
-	slab, snapKey, matched, err := loadArena(ctx, conn, model, queryDim, afterLoadRead)
-	if err != nil || !matched {
-		return nil, err
+	if stale {
+		s, _, _, err := loadArena(ctx, conn, model, queryDim)
+		return s, err
 	}
-	idx.loads.Add(1)
 
 	idx.mu.Lock()
-	canInstall := idx.invalGen == startInvalGen &&
-		snapKey.seqCounter >= idx.minSeq &&
-		(idx.slab == nil || !snapKey.olderThan(idx.slab.key))
-	if canInstall {
-		idx.slab = slab
-		if slab != nil {
+	if idx.slab != nil && idx.slab.key == meta {
+		s := idx.slab
+		idx.lastAccessNS.Store(idx.clock().UnixNano())
+		idx.mu.Unlock()
+		return s, nil
+	}
+	if meta.seqCounter < idx.minSeq || (idx.slab != nil && meta.olderThan(idx.slab.key)) {
+		idx.mu.Unlock()
+		s, _, _, err := loadArena(ctx, conn, model, queryDim)
+		return s, err
+	}
+
+	loaded, snapKey, matched, err := loadArena(ctx, conn, model, queryDim)
+	if err != nil || !matched {
+		idx.mu.Unlock()
+		return nil, err
+	}
+	idx.loads++
+	if snapKey.seqCounter >= idx.minSeq && (idx.slab == nil || !snapKey.olderThan(idx.slab.key)) {
+		idx.slab = loaded
+		if loaded != nil {
 			idx.lastAccessNS.Store(idx.clock().UnixNano())
 		} else {
 			idx.lastAccessNS.Store(0)
 		}
 	}
 	idx.mu.Unlock()
-
-	return slab, nil
+	return loaded, nil
 }
 
-func (idx *SQ8Index) touchLastAccess() {
-	idx.lastAccessNS.Store(idx.clock().UnixNano())
-}
-
-func (idx *SQ8Index) Invalidate() {
-	idx.mu.Lock()
-	idx.slab = nil
-	idx.lastAccessNS.Store(0)
-	idx.invalGen++
-	idx.mu.Unlock()
-}
+func (idx *SQ8Index) Invalidate() { idx.InvalidateSeq(0) }
 
 func (idx *SQ8Index) InvalidateSeq(seq int64) {
 	idx.mu.Lock()
 	idx.slab = nil
 	idx.lastAccessNS.Store(0)
-	idx.invalGen++
 	if seq > idx.minSeq {
 		idx.minSeq = seq
 	}
@@ -337,8 +249,7 @@ func (idx *SQ8Index) EvictIdle(maxIdle time.Duration) {
 		maxIdle = DefaultIdleEvictTimeout
 	}
 	now := idx.clock()
-	lastNS := idx.lastAccessNS.Load()
-	if lastNS != 0 && now.Sub(time.Unix(0, lastNS)) < maxIdle {
+	if lastNS := idx.lastAccessNS.Load(); lastNS != 0 && now.Sub(time.Unix(0, lastNS)) < maxIdle {
 		return
 	}
 	idx.mu.Lock()
@@ -346,8 +257,7 @@ func (idx *SQ8Index) EvictIdle(maxIdle time.Duration) {
 	if idx.slab == nil {
 		return
 	}
-	lastNS = idx.lastAccessNS.Load()
-	if lastNS == 0 || now.Sub(time.Unix(0, lastNS)) >= maxIdle {
+	if lastNS := idx.lastAccessNS.Load(); lastNS == 0 || now.Sub(time.Unix(0, lastNS)) >= maxIdle {
 		idx.slab = nil
 		idx.lastAccessNS.Store(0)
 	}
@@ -357,7 +267,6 @@ func (idx *SQ8Index) Close() error {
 	idx.mu.Lock()
 	idx.slab = nil
 	idx.lastAccessNS.Store(0)
-	idx.invalGen++
 	idx.minSeq = 0
 	idx.mu.Unlock()
 	return nil
@@ -365,23 +274,17 @@ func (idx *SQ8Index) Close() error {
 
 func (idx *SQ8Index) Stats() Stats {
 	idx.mu.RLock()
-	slab := idx.slab
+	slab, loads := idx.slab, idx.loads
 	idx.mu.RUnlock()
-	loads := idx.loads.Load()
 	if slab == nil {
 		return Stats{Loads: loads}
-	}
-	var last time.Time
-	if ns := idx.lastAccessNS.Load(); ns != 0 {
-		last = time.Unix(0, ns)
 	}
 	return Stats{
 		Loaded:     true,
 		Model:      slab.key.model,
 		Dimension:  slab.key.dim,
-		DocCount:   slab.count(),
-		ArenaBytes: slab.arenaBytes(),
-		LastAccess: last,
+		DocCount:   len(slab.docs),
+		ArenaBytes: int64(len(slab.data)),
 		Loads:      loads,
 	}
 }

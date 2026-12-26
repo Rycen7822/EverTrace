@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"evertrace/core/model"
+	"evertrace/storage/sqlite"
 	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -136,7 +137,7 @@ func applyObjectForgetInConn(
 	docHashes, err := queryStringColumn(conn,
 		`SELECT DISTINCT suppression_ref_hash FROM search_docs
 		 WHERE suppression_ref_hash IS NOT NULL
-		   AND (source_ref = ? OR doc_id IN (`+placeholders(len(allTargetIDs))+`) OR candidate_id IN (`+placeholders(len(allTargetIDs))+`))`,
+		   AND (source_ref = ? OR doc_id IN (`+sqlite.Placeholders(len(allTargetIDs))+`) OR candidate_id IN (`+sqlite.Placeholders(len(allTargetIDs))+`))`,
 		append(append([]any{req.TargetID}, stringsToAny(allTargetIDs)...), stringsToAny(allTargetIDs)...)...,
 	)
 	if err != nil {
@@ -151,7 +152,7 @@ func applyObjectForgetInConn(
 			 FROM relations rel
 			 JOIN source_records sr ON sr.source_observation_id = rel.target_id
 			 WHERE rel.relation_kind = 'atom_from_source_observation'
-			   AND rel.source_id IN (`+placeholders(len(allTargetIDs))+`)
+			   AND rel.source_id IN (`+sqlite.Placeholders(len(allTargetIDs))+`)
 			   AND sr.suppression_ref_hash IS NOT NULL`,
 			stringsToAny(allTargetIDs)...,
 		)
@@ -200,7 +201,7 @@ func applyObjectForgetInConn(
 				ids, mRevs, scs, err := queryStringTriples(conn, `
 					SELECT core_membership_id, membership_revision_id, support_contract_ref
 					FROM core_memberships
-					WHERE atom_revision_id IN (`+placeholders(len(chunk))+`)
+					WHERE atom_revision_id IN (`+sqlite.Placeholders(len(chunk))+`)
 				`, stringsToAny(chunk)...)
 				if err != nil {
 					return err
@@ -218,9 +219,6 @@ func applyObjectForgetInConn(
 		}
 	case "procedure":
 		if err := execSQL(conn, `DELETE FROM procedures WHERE procedure_id = ?`, req.TargetID); err != nil {
-			return nil, err
-		}
-		if err := deleteByIn(conn, "procedure_state_events", "procedure_revision_id", revs); err != nil {
 			return nil, err
 		}
 	case "core_membership":
@@ -242,16 +240,16 @@ func applyObjectForgetInConn(
 	propConds := []string{`(target_kind = ? AND target_id = ?)`}
 	propArgs := []any{req.TargetKind, req.TargetID}
 	if len(revs) > 0 {
-		propConds = append(propConds, `base_revision_id IN (`+placeholders(len(revs))+`)`)
+		propConds = append(propConds, `base_revision_id IN (`+sqlite.Placeholders(len(revs))+`)`)
 		propArgs = append(propArgs, stringsToAny(revs)...)
 	}
 	if len(delCoreIDs) > 0 {
-		ph := placeholders(len(delCoreIDs))
+		ph := sqlite.Placeholders(len(delCoreIDs))
 		propConds = append(propConds, `(target_kind = 'core_membership' AND target_id IN (`+ph+`))`)
 		propArgs = append(propArgs, stringsToAny(delCoreIDs)...)
 	}
 	if len(delCoreRevIDs) > 0 {
-		propConds = append(propConds, `base_revision_id IN (`+placeholders(len(delCoreRevIDs))+`)`)
+		propConds = append(propConds, `base_revision_id IN (`+sqlite.Placeholders(len(delCoreRevIDs))+`)`)
 		propArgs = append(propArgs, stringsToAny(delCoreRevIDs)...)
 	}
 	propWhere := strings.Join(propConds, ` OR `)
@@ -270,9 +268,6 @@ func applyObjectForgetInConn(
 	if err != nil {
 		return nil, err
 	}
-	if err := deleteByIn(conn, "proposal_audits", "proposal_id", fullyDeletedForgetPropIDs); err != nil {
-		return nil, err
-	}
 
 	ownedSuccessors := uniqueStrings(concatSlices(allTargetIDs, delCoreIDs, delCoreRevIDs))
 	delOwnedContractIDs, err := deleteOwnedSupportContracts(conn, ownedSuccessors, delCoreSCRefs)
@@ -280,13 +275,6 @@ func applyObjectForgetInConn(
 		return nil, err
 	}
 
-	if req.TargetKind == "atom" || req.TargetKind == "procedure" {
-		if err := execSQL(conn, `
-			DELETE FROM memory_vitality WHERE object_kind = ? AND object_id = ?
-		`, req.TargetKind, req.TargetID); err != nil {
-			return nil, err
-		}
-	}
 	if err := execSQL(conn, `
 		DELETE FROM deep_dream_negative_pairs WHERE left_id = ? OR right_id = ?
 	`, req.TargetID, req.TargetID); err != nil {
@@ -355,7 +343,7 @@ func applyObjectForgetInConn(
 }
 
 func isSuppressionHashSharedWithSurvivor(conn *sqlite3.Conn, refHash, targetID string, allTargetIDs []string) (bool, error) {
-	ph := placeholders(len(allTargetIDs))
+	ph := sqlite.Placeholders(len(allTargetIDs))
 	args := append([]any{refHash, targetID}, stringsToAny(allTargetIDs)...)
 	n, err := querySingleInt64(conn, `
 		SELECT COUNT(*) FROM search_docs
@@ -386,6 +374,116 @@ func isSuppressionHashSharedWithSurvivor(conn *sqlite3.Conn, refHash, targetID s
 	return n2 > 0, nil
 }
 
+// ForgetSuppressionImpact summarizes exclusive vs shared suppression hashes for a forget preview (shared GOV-B1 helper).
+type ForgetSuppressionImpact struct {
+	ExclusiveHashes []string
+	SharedHashes    []string
+}
+
+func AnalyzeForgetSuppressionImpact(r Reader, targetID string, allTargetIDs, refHashes []string) (ForgetSuppressionImpact, error) {
+	var out ForgetSuppressionImpact
+	if r == nil || len(refHashes) == 0 {
+		return out, nil
+	}
+	for _, h := range uniqueStrings(refHashes) {
+		shared, err := isSuppressionHashSharedWithSurvivor(r.Conn(), h, targetID, allTargetIDs)
+		if err != nil {
+			return out, err
+		}
+		if shared {
+			out.SharedHashes = append(out.SharedHashes, h)
+		} else {
+			out.ExclusiveHashes = append(out.ExclusiveHashes, h)
+		}
+	}
+	return out, nil
+}
+
+// DownstreamSupportImpact summarizes support contracts and global procedures impacted by forgetting an object (shared GOV-B1 helper).
+type DownstreamSupportImpact struct {
+	ContractIDs  []string
+	ProcedureIDs []string
+}
+
+type downstreamProcRow struct {
+	revID, procID, prevState string
+}
+
+func findDownstreamContractsAndProcs(conn *sqlite3.Conn, allTargetIDs []string) (map[string]string, []downstreamProcRow, error) {
+	contractSet := make(map[string]string)
+	if len(allTargetIDs) == 0 {
+		return contractSet, nil, nil
+	}
+	ph := sqlite.Placeholders(len(allTargetIDs))
+	rArgs := append(append(stringsToAny(allTargetIDs), stringsToAny(allTargetIDs)...), stringsToAny(allTargetIDs)...)
+	if err := sqlite.ForEach(conn, `
+		SELECT sc.support_contract_revision_id, sc.successor_ref
+		FROM support_contracts sc
+		JOIN relations rel ON (rel.source_id = sc.support_contract_revision_id OR rel.target_id = sc.support_contract_revision_id)
+		WHERE (rel.target_id IN (`+ph+`) OR rel.source_id IN (`+ph+`))
+		  AND sc.successor_ref NOT IN (`+ph+`)`, func(stmt *sqlite3.Stmt) error {
+		contractSet[stmt.ColumnText(0)] = stmt.ColumnText(1)
+		return nil
+	}, rArgs...); err != nil {
+		return nil, nil, err
+	}
+
+	jsonConds := make([]string, len(allTargetIDs))
+	jsonArgs := make([]any, 0, len(allTargetIDs)*2)
+	for i, id := range allTargetIDs {
+		jsonConds[i] = `instr(contract_json, ?) > 0`
+		jsonArgs = append(jsonArgs, id)
+	}
+	jsonArgs = append(jsonArgs, stringsToAny(allTargetIDs)...)
+	if err := sqlite.ForEach(conn, `
+		SELECT support_contract_revision_id, successor_ref
+		FROM support_contracts
+		WHERE (`+strings.Join(jsonConds, ` OR `)+`)
+		  AND successor_ref NOT IN (`+ph+`)`, func(stmt *sqlite3.Stmt) error {
+		contractSet[stmt.ColumnText(0)] = stmt.ColumnText(1)
+		return nil
+	}, jsonArgs...); err != nil {
+		return nil, nil, err
+	}
+
+	depSuccessors := make(map[string]struct{}, len(contractSet))
+	for _, succ := range contractSet {
+		depSuccessors[succ] = struct{}{}
+	}
+	if len(depSuccessors) == 0 {
+		return contractSet, nil, nil
+	}
+	succList := sortedKeys(depSuccessors)
+	sph := sqlite.Placeholders(len(succList))
+	pArgs := append(stringsToAny(succList), stringsToAny(succList)...)
+	procs, err := sqlite.QueryAll(conn, `
+		SELECT revision_id, procedure_id, publication_state
+		FROM procedures
+		WHERE scope_kind = 'global'
+		  AND is_current = 1
+		  AND publication_state IN ('active_probationary', 'active_stable')
+		  AND (revision_id IN (`+sph+`) OR procedure_id IN (`+sph+`))
+		ORDER BY revision_id ASC`, func(stmt *sqlite3.Stmt) (downstreamProcRow, error) {
+		return downstreamProcRow{stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2)}, nil
+	}, pArgs...)
+	return contractSet, procs, err
+}
+
+func FindDownstreamSupportImpact(r Reader, allTargetIDs []string) (DownstreamSupportImpact, error) {
+	if r == nil || len(allTargetIDs) == 0 {
+		return DownstreamSupportImpact{}, nil
+	}
+	contracts, procs, err := findDownstreamContractsAndProcs(r.Conn(), allTargetIDs)
+	if err != nil {
+		return DownstreamSupportImpact{}, err
+	}
+	out := DownstreamSupportImpact{ContractIDs: sortedKeys(contracts)}
+	for _, pr := range procs {
+		out.ProcedureIDs = append(out.ProcedureIDs, pr.procID)
+	}
+	return out, nil
+}
+
 func applyForgetDownstreamCascades(
 	conn *sqlite3.Conn,
 	seq int64,
@@ -393,68 +491,11 @@ func applyForgetDownstreamCascades(
 	targetID string,
 	allTargetIDs []string,
 ) (cascadedContracts []string, cascadedProcs []string, err error) {
-	if len(allTargetIDs) == 0 {
-		return nil, nil, nil
-	}
-	ph := placeholders(len(allTargetIDs))
-	contractSet := make(map[string]string)
-
-	stmt, _, err := conn.Prepare(`
-		SELECT sc.support_contract_revision_id, sc.successor_ref
-		FROM support_contracts sc
-		JOIN relations rel ON (rel.source_id = sc.support_contract_revision_id OR rel.target_id = sc.support_contract_revision_id)
-		WHERE (rel.target_id IN (` + ph + `) OR rel.source_id IN (` + ph + `))
-		  AND sc.successor_ref NOT IN (` + ph + `)
-	`)
+	contractSet, toHold, err := findDownstreamContractsAndProcs(conn, allTargetIDs)
 	if err != nil {
 		return nil, nil, err
 	}
-	rArgs := append(append(stringsToAny(allTargetIDs), stringsToAny(allTargetIDs)...), stringsToAny(allTargetIDs)...)
-	if err := bindAnyArgs(stmt, rArgs); err != nil {
-		stmt.Close()
-		return nil, nil, err
-	}
-	for stmt.Step() {
-		contractSet[stmt.ColumnText(0)] = stmt.ColumnText(1)
-	}
-	if err := stmt.Err(); err != nil {
-		stmt.Close()
-		return nil, nil, err
-	}
-	stmt.Close()
-
-	var jsonConds []string
-	var jsonArgs []any
-	for _, id := range allTargetIDs {
-		jsonConds = append(jsonConds, `instr(contract_json, ?) > 0`)
-		jsonArgs = append(jsonArgs, id)
-	}
-	jsonArgs = append(jsonArgs, stringsToAny(allTargetIDs)...)
-	stmt2, _, err := conn.Prepare(`
-		SELECT support_contract_revision_id, successor_ref
-		FROM support_contracts
-		WHERE (` + strings.Join(jsonConds, ` OR `) + `)
-		  AND successor_ref NOT IN (` + ph + `)
-	`)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := bindAnyArgs(stmt2, jsonArgs); err != nil {
-		stmt2.Close()
-		return nil, nil, err
-	}
-	for stmt2.Step() {
-		contractSet[stmt2.ColumnText(0)] = stmt2.ColumnText(1)
-	}
-	if err := stmt2.Err(); err != nil {
-		stmt2.Close()
-		return nil, nil, err
-	}
-	stmt2.Close()
-
-	depSuccessors := make(map[string]struct{})
 	for _, contractID := range sortedKeys(contractSet) {
-		succ := contractSet[contractID]
 		if err := execSQL(conn, `
 			UPDATE support_contracts
 			SET validation_state = 'revalidation_pending',
@@ -465,80 +506,37 @@ func applyForgetDownstreamCascades(
 			return nil, nil, err
 		}
 		cascadedContracts = append(cascadedContracts, contractID)
-		depSuccessors[succ] = struct{}{}
 	}
-
-	if len(depSuccessors) > 0 {
-		succList := sortedKeys(depSuccessors)
-		sph := placeholders(len(succList))
-		pArgs := append(stringsToAny(succList), stringsToAny(succList)...)
-		pStmt, _, err := conn.Prepare(`
-			SELECT revision_id, procedure_id, publication_state
-			FROM procedures
-			WHERE scope_kind = 'global'
-			  AND is_current = 1
-			  AND publication_state IN ('active_probationary', 'active_stable')
-			  AND (revision_id IN (` + sph + `) OR procedure_id IN (` + sph + `))
-			ORDER BY revision_id ASC
-		`)
+	for _, pr := range toHold {
+		if err := execSQL(conn, `
+			UPDATE procedures
+			SET publication_state = 'review_hold',
+			    support_state = 'revalidation_pending',
+			    updated_seq = ?
+			WHERE revision_id = ?
+		`, seq, pr.revID); err != nil {
+			return nil, nil, err
+		}
+		evUUID, err := uuid.NewV7()
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := bindAnyArgs(pStmt, pArgs); err != nil {
-			pStmt.Close()
+		fromS, resumeS := pr.prevState, pr.prevState
+		if err := (&Tx{ReadTx: &ReadTx{conn: conn}, seq: seq}).UpsertProcedureStateEvent(ProcedureStateEvent{
+			StateEventID:        "pstate:" + evUUID.String(),
+			ProcedureRevisionID: pr.revID,
+			FromState:           &fromS,
+			ToState:             "review_hold",
+			Reason:              "support_pending",
+			ResumeState:         &resumeS,
+			IsCurrent:           true,
+			CreatedAtUS:         recordedAtUS,
+			UpdatedSeq:          seq,
+			PayloadJSON:         fmt.Sprintf(`{"reason":"support_pending","forgotten_target_id":%q}`, targetID),
+		}); err != nil {
 			return nil, nil, err
 		}
-		type procRow struct {
-			revID, procID, prevState string
-		}
-		var toHold []procRow
-		for pStmt.Step() {
-			toHold = append(toHold, procRow{
-				revID:     pStmt.ColumnText(0),
-				procID:    pStmt.ColumnText(1),
-				prevState: pStmt.ColumnText(2),
-			})
-		}
-		if err := pStmt.Err(); err != nil {
-			pStmt.Close()
-			return nil, nil, err
-		}
-		pStmt.Close()
-
-		for _, pr := range toHold {
-			if err := execSQL(conn, `
-				UPDATE procedures
-				SET publication_state = 'review_hold',
-				    support_state = 'revalidation_pending',
-				    updated_seq = ?
-				WHERE revision_id = ?
-			`, seq, pr.revID); err != nil {
-				return nil, nil, err
-			}
-			if err := execSQL(conn, `
-				UPDATE procedure_state_events SET is_current = 0
-				WHERE procedure_revision_id = ? AND is_current = 1
-			`, pr.revID); err != nil {
-				return nil, nil, err
-			}
-			evUUID, err := uuid.NewV7()
-			if err != nil {
-				return nil, nil, err
-			}
-			evID := "pstate:" + evUUID.String()
-			fromS := pr.prevState
-			resumeS := pr.prevState
-			if err := execSQL(conn, `
-				INSERT INTO procedure_state_events (
-					state_event_id, procedure_revision_id, from_state, to_state,
-					reason, resume_state, is_current, created_at_us, updated_seq, payload_json
-				) VALUES (?, ?, ?, 'review_hold', 'support_pending', ?, 1, ?, ?, ?)
-			`, evID, pr.revID, &fromS, &resumeS, recordedAtUS, seq,
-				fmt.Sprintf(`{"reason":"support_pending","forgotten_target_id":%q}`, targetID)); err != nil {
-				return nil, nil, err
-			}
-			cascadedProcs = append(cascadedProcs, pr.procID)
-		}
+		cascadedProcs = append(cascadedProcs, pr.procID)
 	}
 	return cascadedContracts, cascadedProcs, nil
 }

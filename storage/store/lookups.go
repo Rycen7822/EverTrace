@@ -17,12 +17,12 @@ func scanCoreMembership(stmt *sqlite3.Stmt) CoreMembership {
 	return CoreMembership{
 		MembershipRevisionID: stmt.ColumnText(0),
 		CoreMembershipID:     stmt.ColumnText(1),
-		IsCurrent:            scanBool(stmt, 2),
+		IsCurrent:            sqlite.ScanBool(stmt, 2),
 		ScopeKind:            stmt.ColumnText(3),
-		RepositoryID:         scanNullText(stmt, 4),
+		RepositoryID:         sqlite.ScanNullText(stmt, 4),
 		AtomRevisionID:       stmt.ColumnText(5),
 		SupportContractRef:   stmt.ColumnText(6),
-		Active:               scanBool(stmt, 7),
+		Active:               sqlite.ScanBool(stmt, 7),
 		OccurredAtUS:         stmt.ColumnInt64(8),
 		IngestedAtUS:         stmt.ColumnInt64(9),
 		UpdatedSeq:           stmt.ColumnInt64(10),
@@ -38,7 +38,7 @@ func scanGovernanceAuditEvent(stmt *sqlite3.Stmt) GovernanceAuditEvent {
 		Action:       stmt.ColumnText(3),
 		TargetKind:   stmt.ColumnText(4),
 		TargetID:     stmt.ColumnText(5),
-		ReviewDigest: scanNullText(stmt, 6),
+		ReviewDigest: sqlite.ScanNullText(stmt, 6),
 		OccurredAtUS: stmt.ColumnInt64(7),
 		UpdatedSeq:   stmt.ColumnInt64(8),
 		PayloadJSON:  stmt.ColumnText(9),
@@ -49,15 +49,9 @@ func (r *ReadTx) GetAtomByRef(revOrID string) (*Atom, error) {
 	if revOrID == "" {
 		return nil, ErrNotFound
 	}
-	a, err := queryOne(r.conn, `
-		SELECT revision_id, atom_id, is_current, parent_revision_id, kind, scope_kind,
-		       repository_id, worktree_id, task_id, lifecycle_status, epistemic_status,
-		       authority, support_state, subject, predicate, text,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM atoms
-		WHERE revision_id = ? OR (atom_id = ? AND is_current = 1)
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (Atom, error) { return scanAtom(stmt), nil }, revOrID, revOrID)
+	a, err := queryOne(r.conn,
+		`SELECT `+atomSelectCols+` FROM atoms WHERE revision_id = ? OR (atom_id = ? AND is_current = 1) LIMIT 1`,
+		func(stmt *sqlite3.Stmt) (Atom, error) { return scanAtom(stmt), nil }, revOrID, revOrID)
 	if err != nil {
 		return nil, err
 	}
@@ -68,14 +62,9 @@ func (r *ReadTx) GetProcedureByRef(revOrID string) (*Procedure, error) {
 	if revOrID == "" {
 		return nil, ErrNotFound
 	}
-	p, err := queryOne(r.conn, `
-		SELECT revision_id, procedure_id, is_current, scope_kind, repository_id, worktree_id,
-		       publication_state, support_state, title, summary,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM procedures
-		WHERE revision_id = ? OR (procedure_id = ? AND is_current = 1)
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (Procedure, error) { return scanProcedure(stmt), nil }, revOrID, revOrID)
+	p, err := queryOne(r.conn,
+		`SELECT `+procedureSelectCols+` FROM procedures WHERE revision_id = ? OR (procedure_id = ? AND is_current = 1) LIMIT 1`,
+		func(stmt *sqlite3.Stmt) (Procedure, error) { return scanProcedure(stmt), nil }, revOrID, revOrID)
 	if err != nil {
 		return nil, err
 	}
@@ -86,15 +75,13 @@ func (r *ReadTx) GetWorkEpisodeByRef(revOrID string) (*WorkEpisode, error) {
 	if revOrID == "" {
 		return nil, ErrNotFound
 	}
-	ep, err := queryOne(r.conn, `
-		SELECT revision_id, episode_id, is_current, task_id, workstream_id, repository_id, worktree_id,
-		       lifecycle_status, boundary_status, source_watermark, semantic_watermark,
-		       has_open_loops, open_loop_count, actionable, started_at_us, ended_at_us,
-		       occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM work_episodes
-		WHERE revision_id = ? OR (episode_id = ? AND is_current = 1)
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (WorkEpisode, error) { return scanWorkEpisode(stmt), nil }, revOrID, revOrID)
+	ep, err := queryOne(r.conn,
+		`SELECT revision_id, episode_id, is_current, task_id, workstream_id, repository_id, worktree_id,
+		        lifecycle_status, boundary_status, source_watermark, semantic_watermark,
+		        has_open_loops, open_loop_count, actionable, started_at_us, ended_at_us,
+		        occurred_at_us, ingested_at_us, updated_seq, payload_json
+		 FROM work_episodes WHERE revision_id = ? OR (episode_id = ? AND is_current = 1) LIMIT 1`,
+		func(stmt *sqlite3.Stmt) (WorkEpisode, error) { return scanWorkEpisode(stmt), nil }, revOrID, revOrID)
 	if err != nil {
 		return nil, err
 	}
@@ -109,10 +96,8 @@ func (r *ReadTx) GetSemanticDigestByID(digestID string) (*SemanticDigest, error)
 		SELECT semantic_digest_id, episode_id, source_instance_id, status, trigger_kind,
 		       from_watermark, to_watermark, repository_id, worktree_id, task_id,
 		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM semantic_digests
-		WHERE semantic_digest_id = ?
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (SemanticDigest, error) { return scanSemanticDigest(stmt), nil }, digestID)
+		FROM semantic_digests WHERE semantic_digest_id = ? LIMIT 1`,
+		func(stmt *sqlite3.Stmt) (SemanticDigest, error) { return scanSemanticDigest(stmt), nil }, digestID)
 	if err != nil {
 		return nil, err
 	}
@@ -123,15 +108,9 @@ func (r *ReadTx) GetProposalByRef(revOrID string) (*Proposal, error) {
 	if revOrID == "" {
 		return nil, ErrNotFound
 	}
-	p, err := queryOne(r.conn, `
-		SELECT proposal_revision_id, proposal_id, is_current, target_kind, target_id,
-		       base_revision_id, operation, status, created_by, acceptance_authority,
-		       review_reason, scope_kind, repository_id, worktree_id, task_id,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM proposals
-		WHERE proposal_revision_id = ? OR (proposal_id = ? AND is_current = 1)
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (Proposal, error) { return scanProposal(stmt), nil }, revOrID, revOrID)
+	p, err := queryOne(r.conn,
+		`SELECT `+proposalSelectCols+` FROM proposals WHERE proposal_revision_id = ? OR (proposal_id = ? AND is_current = 1) LIMIT 1`,
+		func(stmt *sqlite3.Stmt) (Proposal, error) { return scanProposal(stmt), nil }, revOrID, revOrID)
 	if err != nil {
 		return nil, err
 	}
@@ -148,8 +127,8 @@ func (r *ReadTx) GetCoreMembershipByRef(revOrID string) (*CoreMembership, error)
 		       occurred_at_us, ingested_at_us, updated_seq, payload_json
 		FROM core_memberships
 		WHERE membership_revision_id = ? OR (core_membership_id = ? AND is_current = 1)
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (CoreMembership, error) { return scanCoreMembership(stmt), nil }, revOrID, revOrID)
+		LIMIT 1`,
+		func(stmt *sqlite3.Stmt) (CoreMembership, error) { return scanCoreMembership(stmt), nil }, revOrID, revOrID)
 	if err != nil {
 		return nil, err
 	}
@@ -167,12 +146,11 @@ func (r *ReadTx) GetSourceRecordByRef(ref, rev string) (*SourceRecord, error) {
 		rev = ref
 	}
 	rec, err := queryOne(r.conn, `
-		SELECT `+sourceRecordSelectCols+`
-		FROM source_records
+		SELECT `+sourceRecordSelectCols+` FROM source_records
 		WHERE source_observation_id = ? OR source_receipt_id = ?
 		   OR source_observation_id = ? OR source_receipt_id = ?
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (SourceRecord, error) { return ScanSourceRecord(stmt), nil }, ref, ref, rev, rev)
+		LIMIT 1`,
+		func(stmt *sqlite3.Stmt) (SourceRecord, error) { return ScanSourceRecord(stmt), nil }, ref, ref, rev, rev)
 	if err != nil {
 		return nil, err
 	}
@@ -188,8 +166,7 @@ func (r *ReadTx) ListActiveAdmittedWorktrees(worktreeID string) ([]AdmittedWorkt
 		WHERE w.is_current = 1 AND w.lifecycle = 'active'
 		  AND w.current_path IS NOT NULL
 		  AND r.user_disabled = 0 AND r.trust_revoked = 0
-		  AND sp.repository_id IS NULL
-	`
+		  AND sp.repository_id IS NULL`
 	var args []any
 	if worktreeID != "" {
 		q += ` AND w.worktree_id = ?`
@@ -197,11 +174,7 @@ func (r *ReadTx) ListActiveAdmittedWorktrees(worktreeID string) ([]AdmittedWorkt
 	}
 	q += ` ORDER BY w.worktree_id ASC`
 	return sqlite.QueryAll(r.conn, q, func(stmt *sqlite3.Stmt) (AdmittedWorktree, error) {
-		return AdmittedWorktree{
-			RepositoryID: stmt.ColumnText(0),
-			WorktreeID:   stmt.ColumnText(1),
-			CurrentPath:  stmt.ColumnText(2),
-		}, nil
+		return AdmittedWorktree{stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2)}, nil
 	}, args...)
 }
 
@@ -212,11 +185,8 @@ func (r *ReadTx) GetGovernanceAuditByRequestID(requestID string) (*GovernanceAud
 	ev, err := queryOne(r.conn, `
 		SELECT audit_id, request_id, actor, action, target_kind, target_id,
 		       review_digest, occurred_at_us, updated_seq, payload_json
-		FROM governance_audit_events
-		WHERE request_id = ?
-	`, func(stmt *sqlite3.Stmt) (GovernanceAuditEvent, error) {
-		return scanGovernanceAuditEvent(stmt), nil
-	}, requestID)
+		FROM governance_audit_events WHERE request_id = ?`,
+		func(stmt *sqlite3.Stmt) (GovernanceAuditEvent, error) { return scanGovernanceAuditEvent(stmt), nil }, requestID)
 	if err != nil {
 		return nil, err
 	}
@@ -227,13 +197,8 @@ func (r *ReadTx) ResolveSessionSourceKeys(idOrKey string) ([]string, error) {
 	if idOrKey == "" {
 		return []string{}, nil
 	}
-	return sqlite.QueryAll(r.conn, `
-		SELECT source_key FROM sessions
-		WHERE source_key = ? OR session_id = ?
-		ORDER BY source_key ASC
-	`, func(stmt *sqlite3.Stmt) (string, error) {
-		return stmt.ColumnText(0), nil
-	}, idOrKey, idOrKey)
+	return sqlite.QueryAll(r.conn, `SELECT source_key FROM sessions WHERE source_key = ? OR session_id = ? ORDER BY source_key ASC`,
+		func(stmt *sqlite3.Stmt) (string, error) { return stmt.ColumnText(0), nil }, idOrKey, idOrKey)
 }
 
 func (r *ReadTx) ListAllSessions() ([]Session, error) {
@@ -247,8 +212,7 @@ func (r *ReadTx) GetSessionByPath(sourceFormat, sourcePath string) (*Session, er
 	}
 	s, err := queryOne(r.conn,
 		`SELECT `+sessionSelectCols+` FROM sessions WHERE source_format = ? AND source_path = ? LIMIT 1`,
-		func(stmt *sqlite3.Stmt) (Session, error) { return scanSession(stmt), nil },
-		sourceFormat, sourcePath)
+		func(stmt *sqlite3.Stmt) (Session, error) { return scanSession(stmt), nil }, sourceFormat, sourcePath)
 	if err != nil {
 		return nil, err
 	}
@@ -263,14 +227,11 @@ func (r *ReadTx) ListQueuedJobsByKind(kind string, nowUS int64, limit int) ([]Jo
 		limit = 64
 	}
 	return sqlite.QueryAll(r.conn, `
-		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
-		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
-		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
-		FROM jobs
+		SELECT `+jobSelectCols+` FROM jobs
 		WHERE kind = ? AND state = 'queued' AND (backoff_until_us IS NULL OR backoff_until_us <= ?)
 		ORDER BY priority ASC, COALESCE(backoff_until_us, 0) ASC, updated_seq ASC, job_id ASC
-		LIMIT ?
-	`, func(stmt *sqlite3.Stmt) (Job, error) { return ScanJob(stmt), nil }, kind, nowUS, int64(limit))
+		LIMIT ?`,
+		func(stmt *sqlite3.Stmt) (Job, error) { return ScanJob(stmt), nil }, kind, nowUS, int64(limit))
 }
 
 func (r *ReadTx) VerifyStoreIntegrity() error {
@@ -282,7 +243,6 @@ func (r *ReadTx) VerifyStoreIntegrity() error {
 	if len(rows) != 1 || rows[0] != "ok" {
 		return fmt.Errorf("%w: integrity_check returned %v", ErrStoreCorrupt, rows)
 	}
-
 	fkViolation := false
 	if err := sqlite.ForEach(r.conn, `PRAGMA foreign_key_check`, func(*sqlite3.Stmt) error {
 		fkViolation = true
@@ -293,7 +253,6 @@ func (r *ReadTx) VerifyStoreIntegrity() error {
 	if fkViolation {
 		return fmt.Errorf("%w: foreign_key_check detected violations", ErrStoreCorrupt)
 	}
-
 	docsCount, ftsCount, ok, err := r.CheckFTSParity()
 	if err != nil {
 		return err

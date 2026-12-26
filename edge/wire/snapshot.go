@@ -1,6 +1,7 @@
 package wire
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -108,10 +109,8 @@ func (s *RuntimeSnapshot) Validate() error {
 		return ErrSnapshotInvalid
 	}
 	var zeroHash [32]byte
-	if s.SnapshotVersion != RuntimeSnapshotVersion ||
-		s.Generation == 0 ||
-		!filepath.IsAbs(s.SocketPath) ||
-		s.EffectiveConfigHash == zeroHash {
+	if s.SnapshotVersion != RuntimeSnapshotVersion || s.Generation == 0 ||
+		!filepath.IsAbs(s.SocketPath) || s.EffectiveConfigHash == zeroHash {
 		return ErrSnapshotInvalid
 	}
 	if _, err := s.DataDir(); err != nil {
@@ -124,13 +123,12 @@ func (s *RuntimeSnapshot) Encode() ([]byte, error) {
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
-	wireObj := runtimeSnapshotJSON{
+	data, err := json.Marshal(runtimeSnapshotJSON{
 		SnapshotVersion:     s.SnapshotVersion,
 		Generation:          s.Generation,
 		SocketPath:          s.SocketPath,
 		EffectiveConfigHash: hex.EncodeToString(s.EffectiveConfigHash[:]),
-	}
-	data, err := json.Marshal(wireObj)
+	})
 	if err != nil {
 		return nil, ErrSnapshotInvalid
 	}
@@ -138,7 +136,7 @@ func (s *RuntimeSnapshot) Encode() ([]byte, error) {
 }
 
 func DecodeSnapshot(data []byte) (*RuntimeSnapshot, error) {
-	dec := json.NewDecoder(newBytesReader(data))
+	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	var wireObj runtimeSnapshotJSON
 	if err := dec.Decode(&wireObj); err != nil {
@@ -167,36 +165,7 @@ func DecodeSnapshot(data []byte) (*RuntimeSnapshot, error) {
 	return s, nil
 }
 
-type byteSliceReader struct {
-	b []byte
-	i int
-}
-
-func newBytesReader(b []byte) *byteSliceReader {
-	return &byteSliceReader{b: b}
-}
-
-func (r *byteSliceReader) Read(p []byte) (int, error) {
-	if r.i >= len(r.b) {
-		return 0, io.EOF
-	}
-	n := copy(p, r.b[r.i:])
-	r.i += n
-	return n, nil
-}
-
 func LoadRuntimeSnapshot(path string) (*RuntimeSnapshot, error) {
-	var lst unix.Stat_t
-	if err := unix.Lstat(path, &lst); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrSnapshotIO, err)
-	}
-	if lst.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, ErrSnapshotInvalidType
-	}
-	euid := uint32(os.Geteuid())
-	if lst.Uid != euid || lst.Mode&0o777 != 0o600 {
-		return nil, ErrSnapshotInvalidPerm
-	}
 	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
@@ -214,7 +183,7 @@ func LoadRuntimeSnapshot(path string) (*RuntimeSnapshot, error) {
 	if fst.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil, ErrSnapshotInvalidType
 	}
-	if fst.Uid != euid || fst.Mode&0o777 != 0o600 {
+	if fst.Uid != uint32(os.Geteuid()) || fst.Mode&0o777 != 0o600 {
 		return nil, ErrSnapshotInvalidPerm
 	}
 	const maxSnapshotFileBytes = 4 * 1024 * 1024
@@ -239,29 +208,21 @@ func (s *RuntimeSnapshot) Publish(path string) error {
 	if err := ensurePrivateDir(parent); err != nil {
 		return err
 	}
-	euid := uint32(os.Geteuid())
-	var st unix.Stat_t
-	if err := unix.Lstat(path, &st); err == nil {
-		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != euid {
-			return ErrSnapshotInvalidType
-		}
-	} else if !errors.Is(err, unix.ENOENT) {
-		return fmt.Errorf("%w: %v", ErrSnapshotIO, err)
-	}
-
 	encoded, err := s.Encode()
 	if err != nil {
 		return err
 	}
-	staging, err := createStagingFile(parent, encoded)
+	tmp, err := os.CreateTemp(parent, ".runtime-snapshot-*.tmp")
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %v", ErrSnapshotIO, err)
 	}
-	if err := os.Rename(staging, path); err != nil {
+	staging := tmp.Name()
+	if err := writeAndSyncTemp(tmp, encoded); err != nil {
 		_ = os.Remove(staging)
 		return fmt.Errorf("%w: %v", ErrSnapshotIO, err)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
+	if err := os.Rename(staging, path); err != nil {
+		_ = os.Remove(staging)
 		return fmt.Errorf("%w: %v", ErrSnapshotIO, err)
 	}
 	dirFile, err := os.Open(parent)
@@ -269,22 +230,19 @@ func (s *RuntimeSnapshot) Publish(path string) error {
 		return fmt.Errorf("%w: %v", ErrSnapshotIO, err)
 	}
 	syncErr := dirFile.Sync()
-	closeErr := dirFile.Close()
-	if syncErr != nil {
+	if closeErr := dirFile.Close(); syncErr != nil {
 		return fmt.Errorf("%w: %v", ErrSnapshotIO, syncErr)
-	}
-	if closeErr != nil {
+	} else if closeErr != nil {
 		return fmt.Errorf("%w: %v", ErrSnapshotIO, closeErr)
 	}
 	return nil
 }
 
 func ensurePrivateDir(dir string) error {
-	euid := uint32(os.Geteuid())
 	var st unix.Stat_t
 	err := unix.Lstat(dir, &st)
 	if err == nil {
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != euid || st.Mode&0o777 != 0o700 {
+		if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != uint32(os.Geteuid()) || st.Mode&0o777 != 0o700 {
 			return ErrSnapshotInvalidPerm
 		}
 		return nil
@@ -301,37 +259,18 @@ func ensurePrivateDir(dir string) error {
 	return nil
 }
 
-func createStagingFile(parent string, data []byte) (string, error) {
-	pid := os.Getpid()
-	for attempt := 0; attempt < 32; attempt++ {
-		staging := filepath.Join(parent, fmt.Sprintf(".runtime-snapshot-%d-%d.tmp", pid, attempt))
-		f, err := os.OpenFile(staging, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-		if err != nil {
-			if errors.Is(err, os.ErrExist) {
-				continue
-			}
-			return "", fmt.Errorf("%w: %v", ErrSnapshotIO, err)
-		}
-		if err := f.Chmod(0o600); err != nil {
-			_ = f.Close()
-			_ = os.Remove(staging)
-			return "", fmt.Errorf("%w: %v", ErrSnapshotIO, err)
-		}
-		if _, err := f.Write(data); err != nil {
-			_ = f.Close()
-			_ = os.Remove(staging)
-			return "", fmt.Errorf("%w: %v", ErrSnapshotIO, err)
-		}
-		if err := f.Sync(); err != nil {
-			_ = f.Close()
-			_ = os.Remove(staging)
-			return "", fmt.Errorf("%w: %v", ErrSnapshotIO, err)
-		}
-		if err := f.Close(); err != nil {
-			_ = os.Remove(staging)
-			return "", fmt.Errorf("%w: %v", ErrSnapshotIO, err)
-		}
-		return staging, nil
+func writeAndSyncTemp(f *os.File, data []byte) error {
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return err
 	}
-	return "", ErrSnapshotIO
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }

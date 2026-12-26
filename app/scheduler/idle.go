@@ -142,7 +142,7 @@ func (t *IdleTracker) RefreshFromReader(rx *store.ReadTx) error {
 		SELECT episode_id, revision_id, COALESCE(repository_id, ''), COALESCE(worktree_id, ''),
 		       lifecycle_status, source_watermark, semantic_watermark, payload_json
 		FROM work_episodes
-		WHERE is_current = 1
+		WHERE is_current = 1 AND boundary_status <> 'workstream'
 	`)
 	if err != nil {
 		return err

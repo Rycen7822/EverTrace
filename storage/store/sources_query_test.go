@@ -229,11 +229,11 @@ func TestSourceArchiveCountsAndRevisionsCount(t *testing.T) {
 			t.Fatalf("CountSourceArchiveRecords [2,4)=%d err=%v, want 2", rangeCnt, err)
 		}
 
-		atomRevCnt, err := rx.CountReadableRevisions("atom", "atom:count-test")
+		_, atomRevCnt, _, err := rx.ListRevisionsWithTotal(ctx, "atom", "atom:count-test", nil, 10)
 		if err != nil || atomRevCnt != 3 {
-			t.Fatalf("CountReadableRevisions(atom)=%d err=%v, want 3", atomRevCnt, err)
+			t.Fatalf("ListRevisionsWithTotal(atom)=%d err=%v, want 3", atomRevCnt, err)
 		}
-		if _, err := rx.CountReadableRevisions("unknown_kind", "x"); !errors.Is(err, ErrInvalidInput) {
+		if _, _, _, err := rx.ListRevisionsWithTotal(ctx, "unknown_kind", "x", nil, 10); !errors.Is(err, ErrInvalidInput) {
 			t.Fatalf("expected ErrInvalidInput for unknown revision kind, got %v", err)
 		}
 		return nil

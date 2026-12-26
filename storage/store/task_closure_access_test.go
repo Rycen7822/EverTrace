@@ -303,11 +303,7 @@ func TestTaskControllingRepoClosureAndReadAccess(t *testing.T) {
 				{"semantic_digest", fmt.Sprintf("sdig:tc-%02d", idx)},
 				{"proposal", fmt.Sprintf("proposal:pend-%02d", idx)},
 			} {
-				cnt, err := rx.CountReadableRevisions(pair[0], pair[1])
-				if err != nil {
-					return err
-				}
-				revs, _, err := rx.ListRevisions(pair[0], pair[1], nil, 10)
+				revs, cnt, _, err := rx.ListRevisionsWithTotal(ctx, pair[0], pair[1], nil, 10)
 				if err != nil {
 					return err
 				}

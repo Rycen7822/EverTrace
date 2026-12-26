@@ -6,7 +6,6 @@ import (
 	"errors"
 	"slices"
 
-	"evertrace/core/canonical"
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/storage/store"
@@ -88,36 +87,29 @@ func ComputeReviewDigest(frontier uint64, prop model.RevisionProposal, opts Revi
 	if kind == "" {
 		kind = "review"
 	}
-	baseVal := canonical.Null()
-	if prop.BaseRevisionID != nil {
-		baseVal = canonical.String(prop.BaseRevisionID.String())
-	}
-	entries := []canonical.MapEntry{
-		canonical.Entry("action_kind", canonical.String(kind)),
-		canonical.Entry("frontier", canonical.Uint64(frontier)),
-		canonical.Entry("proposal_id", canonical.String(prop.ProposalID.String())),
-		canonical.Entry("proposal_revision_id", canonical.String(prop.ProposalRevisionID.String())),
-		canonical.Entry("fingerprint", canonical.Bytes(prop.Fingerprint[:])),
-		canonical.Entry("base_revision_id", baseVal),
-	}
-	if opts.EditedAtom != nil {
-		entries = append(entries, canonical.Entry("edited_atom", opts.EditedAtom.CanonicalValue()))
-	}
-	if opts.EditedProcedure != nil {
-		entries = append(entries, canonical.Entry("edited_procedure", opts.EditedProcedure.CanonicalValue()))
-	}
-	if opts.Reauthorization != nil {
-		entries = append(entries, canonical.Entry("reauthorization", canonical.Map(
-			canonical.Entry("target_kind", canonical.String(string(opts.Reauthorization.Target.Kind))),
-			canonical.Entry("target_ref", canonical.String(opts.Reauthorization.Target.ObjectRef())),
-			canonical.Entry("deletion_generation", canonical.Uint64(opts.Reauthorization.DeletionGeneration)),
-			canonical.Entry("purge_job_audit_ref", canonical.String(opts.Reauthorization.PurgeJobAuditRef)),
-		)))
-	}
-	if opts.DeprecatedScope != nil {
-		entries = append(entries, canonical.Entry("deprecated_scope", opts.DeprecatedScope.CanonicalValue()))
-	}
-	sum, err := canonical.SHA256("web_proposal_review_digest_v2", 2, canonical.Map(entries...))
+	sum, err := codec.SHA256Canonical("web_proposal_review_digest_v2", 2, struct {
+		ActionKind         string                          `json:"action_kind"`
+		Frontier           uint64                          `json:"frontier"`
+		ProposalID         model.RevisionProposalID        `json:"proposal_id"`
+		ProposalRevisionID model.RevisionID                `json:"proposal_revision_id"`
+		Fingerprint        [32]byte                        `json:"fingerprint"`
+		BaseRevisionID     *model.RevisionID               `json:"base_revision_id"`
+		EditedAtom         *model.AtomDraft                `json:"edited_atom,omitempty"`
+		EditedProcedure    *model.ProcedureDraft           `json:"edited_procedure,omitempty"`
+		Reauthorization    *model.ObjectReauthorizationRef `json:"reauthorization,omitempty"`
+		DeprecatedScope    *model.Scope                    `json:"deprecated_scope,omitempty"`
+	}{
+		ActionKind:         kind,
+		Frontier:           frontier,
+		ProposalID:         prop.ProposalID,
+		ProposalRevisionID: prop.ProposalRevisionID,
+		Fingerprint:        prop.Fingerprint,
+		BaseRevisionID:     prop.BaseRevisionID,
+		EditedAtom:         opts.EditedAtom,
+		EditedProcedure:    opts.EditedProcedure,
+		Reauthorization:    opts.Reauthorization,
+		DeprecatedScope:    opts.DeprecatedScope,
+	})
 	if err != nil {
 		return "", [32]byte{}, err
 	}

@@ -2,10 +2,8 @@ package model
 
 import (
 	"encoding/hex"
-	"fmt"
 	"slices"
 
-	"evertrace/core/canonical"
 	"evertrace/core/codec"
 )
 
@@ -40,78 +38,23 @@ func (t ObjectDeletionTarget) ObjectRef() string {
 func (t ObjectDeletionTarget) Validate() error {
 	switch t.Kind {
 	case ProposalTargetAtom:
+		if t.ProcedureID != "" || t.CoreMembershipID != "" {
+			return NewError(ErrorInvalidInput, "atom deletion target must not carry other IDs")
+		}
 		return t.AtomID.Validate()
 	case ProposalTargetProcedure:
+		if t.AtomID != "" || t.CoreMembershipID != "" {
+			return NewError(ErrorInvalidInput, "procedure deletion target must not carry other IDs")
+		}
 		return t.ProcedureID.Validate()
 	case ProposalTargetCoreMembership:
+		if t.AtomID != "" || t.ProcedureID != "" {
+			return NewError(ErrorInvalidInput, "core_membership deletion target must not carry other IDs")
+		}
 		return t.CoreMembershipID.Validate()
 	default:
 		return NewError(ErrorInvalidInput, "invalid object deletion target")
 	}
-}
-
-func (t ObjectDeletionTarget) MarshalJSON() ([]byte, error) {
-	if err := t.Validate(); err != nil {
-		return nil, err
-	}
-	switch t.Kind {
-	case ProposalTargetAtom:
-		return codec.MarshalCanonical(struct {
-			Kind   ProposalTargetKind `json:"kind"`
-			AtomID AtomID             `json:"atom_id"`
-		}{Kind: t.Kind, AtomID: t.AtomID})
-	case ProposalTargetProcedure:
-		return codec.MarshalCanonical(struct {
-			Kind        ProposalTargetKind `json:"kind"`
-			ProcedureID ProcedureID        `json:"procedure_id"`
-		}{Kind: t.Kind, ProcedureID: t.ProcedureID})
-	case ProposalTargetCoreMembership:
-		return codec.MarshalCanonical(struct {
-			Kind             ProposalTargetKind `json:"kind"`
-			CoreMembershipID CoreMembershipID   `json:"core_membership_id"`
-		}{Kind: t.Kind, CoreMembershipID: t.CoreMembershipID})
-	default:
-		return nil, NewError(ErrorInvalidInput, "invalid object deletion target")
-	}
-}
-
-func (t *ObjectDeletionTarget) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "kind")
-	if err != nil {
-		return err
-	}
-	switch ProposalTargetKind(tag) {
-	case ProposalTargetAtom:
-		var v struct {
-			Kind   ProposalTargetKind `json:"kind"`
-			AtomID AtomID             `json:"atom_id"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*t = ObjectDeletionTarget{Kind: ProposalTargetAtom, AtomID: v.AtomID}
-	case ProposalTargetProcedure:
-		var v struct {
-			Kind        ProposalTargetKind `json:"kind"`
-			ProcedureID ProcedureID        `json:"procedure_id"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*t = ObjectDeletionTarget{Kind: ProposalTargetProcedure, ProcedureID: v.ProcedureID}
-	case ProposalTargetCoreMembership:
-		var v struct {
-			Kind             ProposalTargetKind `json:"kind"`
-			CoreMembershipID CoreMembershipID   `json:"core_membership_id"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*t = ObjectDeletionTarget{Kind: ProposalTargetCoreMembership, CoreMembershipID: v.CoreMembershipID}
-	default:
-		return fmt.Errorf("%w: kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-	return t.Validate()
 }
 
 type ObjectDeletionPhase string
@@ -162,28 +105,29 @@ func deriveObjectDeletionGuardsByKind(
 		}
 	}
 	kindName := string(kind)
-	d1, err := canonical.SHA256("object_deletion_semantic_kind", 1, canonical.Seq(
-		canonical.String(kindName), canonical.String(semanticKind),
-	))
+	d1, err := codec.SHA256Canonical("object_deletion_semantic_kind", 1, [2]string{kindName, semanticKind})
 	if err != nil {
 		return ObjectDeletionGuards{}, err
 	}
-	d2, err := canonical.SHA256("object_deletion_canonical_payload", 1, canonicalStringSeq(canonicalPayloads))
+	d2, err := codec.SHA256Canonical("object_deletion_canonical_payload", 1, canonicalPayloads)
 	if err != nil {
 		return ObjectDeletionGuards{}, err
 	}
-	d3, err := canonical.SHA256("object_deletion_scope_identity", 1, canonical.Seq(
-		canonical.String(kindName), canonical.String(scopeIdentity),
-	))
+	d3, err := codec.SHA256Canonical("object_deletion_scope_identity", 1, [2]string{kindName, scopeIdentity})
 	if err != nil {
 		return ObjectDeletionGuards{}, err
 	}
-	d4, err := canonical.SHA256("object_deletion_source_derivation_guard", 1, canonical.Seq(
-		canonical.String(kindName),
-		canonical.String(semanticKind),
-		canonical.String(scopeIdentity),
-		canonicalStringSeq(sourceDerivationRefs),
-	))
+	d4, err := codec.SHA256Canonical("object_deletion_source_derivation_guard", 1, struct {
+		Kind                 string   `json:"kind"`
+		SemanticKind         string   `json:"semantic_kind"`
+		ScopeIdentity        string   `json:"scope_identity"`
+		SourceDerivationRefs []string `json:"source_derivation_refs"`
+	}{
+		Kind:                 kindName,
+		SemanticKind:         semanticKind,
+		ScopeIdentity:        scopeIdentity,
+		SourceDerivationRefs: sourceDerivationRefs,
+	})
 	if err != nil {
 		return ObjectDeletionGuards{}, err
 	}

@@ -119,59 +119,24 @@ type CanonicalBindingCall struct {
 
 // UnmarshalJSON strictly decodes CanonicalBindingCall, defaulting omitted workspace to "@active" and refs to [].
 func (c *CanonicalBindingCall) UnmarshalJSON(data []byte) error {
-	fields, err := jsonscan.DecodeUniqueJSONObject(data)
-	if err != nil {
+	var w struct {
+		Action    reqStr      `json:"action"`
+		Workspace reqStr      `json:"workspace"`
+		Input     reqStr      `json:"input"`
+		Refs      reqStrSlice `json:"refs"`
+	}
+	if err := unmarshalStrictWire(data, &w); err != nil || !w.Action.set || !w.Input.set {
 		return ErrInvalidCall
 	}
-	var (
-		action    string
-		hasAction bool
-		workspace = DefaultWorkspace
-		input     string
-		hasInput  bool
-		refs      = []string{}
-	)
-	for k, raw := range fields {
-		switch k {
-		case "action":
-			s, ok := jsonscan.DecodeJSONStringExact(raw)
-			if !ok {
-				return ErrInvalidCall
-			}
-			action = s
-			hasAction = true
-		case "workspace":
-			s, ok := jsonscan.DecodeJSONStringExact(raw)
-			if !ok {
-				return ErrInvalidCall
-			}
-			workspace = s
-		case "input":
-			s, ok := jsonscan.DecodeJSONStringExact(raw)
-			if !ok {
-				return ErrInvalidCall
-			}
-			input = s
-			hasInput = true
-		case "refs":
-			parsedRefs, ok := jsonscan.DecodeJSONStringSliceExact(raw)
-			if !ok {
-				return ErrInvalidCall
-			}
-			refs = parsedRefs
-		default:
-			return ErrInvalidCall
-		}
+	ws := DefaultWorkspace
+	if w.Workspace.set {
+		ws = w.Workspace.val
 	}
-	if !hasAction || !hasInput {
-		return ErrInvalidCall
+	refs := []string{}
+	if w.Refs.set {
+		refs = w.Refs.val
 	}
-	*c = CanonicalBindingCall{
-		Action:    action,
-		Workspace: workspace,
-		Input:     input,
-		Refs:      refs,
-	}
+	*c = CanonicalBindingCall{Action: w.Action.val, Workspace: ws, Input: w.Input.val, Refs: refs}
 	return nil
 }
 

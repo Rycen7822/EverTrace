@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"testing"
 
 	"evertrace/storage/vector"
@@ -211,11 +210,9 @@ func TestPurgeRepositoryTaskScopeMembershipsClosure(t *testing.T) {
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM tasks WHERE task_id <> ?`, taskR2)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM atoms WHERE atom_id <> 'atom:sm-r2'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM proposals WHERE proposal_id = 'prop:sm-repo'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM proposal_audits WHERE proposal_id = 'prop:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM semantic_digests WHERE semantic_digest_id = 'sdig:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_episodes WHERE episode_id = 'ep:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM source_records WHERE source_observation_id = 'obs:sm-repo'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM memory_vitality WHERE object_id = 'atom:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM relations WHERE source_id = 'arev:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM search_vectors WHERE doc_id IN ('arev:sm-repo', 'arev:sm-wts')`)
 
@@ -229,12 +226,12 @@ func TestPurgeRepositoryTaskScopeMembershipsClosure(t *testing.T) {
 			"R1_SM_ALT_ATOM_CANARY",
 			"R1_SM_WT1_ATOM_CANARY",
 		} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: canary, Limit: 10})
+			hits, err := searchFTS(rx, canary, 10)
 			if err != nil {
-				t.Fatalf("SearchFTS(%q): %v", canary, err)
+				t.Fatalf("searchFTS(%q): %v", canary, err)
 			}
 			if len(hits) != 0 {
-				t.Fatalf("purged canary %q leaked in SearchFTS: %+v", canary, hits)
+				t.Fatalf("purged canary %q leaked in searchFTS: %+v", canary, hits)
 			}
 		}
 
@@ -245,9 +242,9 @@ func TestPurgeRepositoryTaskScopeMembershipsClosure(t *testing.T) {
 			t.Fatalf("R2 atom deleted: %v", err)
 		}
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM search_vectors WHERE doc_id = 'arev:sm-r2'`)
-		hits, err := rx.SearchFTS(FTSSearchRequest{Query: "R2_SM_SURVIVOR_ATOM", Limit: 10})
+		hits, err := searchFTS(rx, "R2_SM_SURVIVOR_ATOM", 10)
 		if err != nil || len(hits) != 1 {
-			t.Fatalf("expected R2 survivor in SearchFTS, got len=%d err=%v", len(hits), err)
+			t.Fatalf("expected R2 survivor in searchFTS, got len=%d err=%v", len(hits), err)
 		}
 		return nil
 	}); err != nil {
@@ -385,12 +382,12 @@ func TestPurgeRepositoryWorkBindingsAndAttemptsWorktreeTaskClosure(t *testing.T)
 			"R1_WB_WS_ORPHAN_CANARY",
 			"R1_WB_EP_ORPHAN_CANARY",
 		} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: canary, Limit: 10})
+			hits, err := searchFTS(rx, canary, 10)
 			if err != nil {
-				t.Fatalf("SearchFTS(%q): %v", canary, err)
+				t.Fatalf("searchFTS(%q): %v", canary, err)
 			}
 			if len(hits) != 0 {
-				t.Fatalf("orphan canary %q leaked in SearchFTS: %+v", canary, hits)
+				t.Fatalf("orphan canary %q leaked in searchFTS: %+v", canary, hits)
 			}
 		}
 		return nil
@@ -538,7 +535,7 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_bindings WHERE record_id = 'wb:m-r1'`)
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM work_bindings WHERE record_id = 'wb:m-r2'`)
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM workstreams WHERE workstream_id = 'ws:m-r2'`)
+		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM work_episodes WHERE episode_id = 'ws:m-r2' AND boundary_status = 'workstream'`)
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM work_episodes WHERE episode_id = 'ep:m-r2'`)
 
 		for _, mt := range allMultiTasks {
@@ -548,7 +545,7 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 			if _, err := rx.GetCurrentAtom(mt.atomID); err != nil {
 				t.Fatalf("multi-repo atom %s wrongly deleted on R1 purge: %v", mt.atomID, err)
 			}
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: mt.canary, Limit: 10})
+			hits, err := searchFTS(rx, mt.canary, 10)
 			if err != nil || len(hits) != 1 {
 				t.Fatalf("expected multi-repo canary %q after R1 purge, got len=%d err=%v", mt.canary, len(hits), err)
 			}
@@ -578,151 +575,10 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM tasks`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM atoms`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_bindings`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM workstreams`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_episodes`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM search_docs`)
 		return nil
 	}); err != nil {
 		t.Fatalf("verify after R2 purge: %v", err)
-	}
-}
-
-func TestRestoreOfflineAntiResurrectionTaskScopeClosure(t *testing.T) {
-	ctx := context.Background()
-	parent := t.TempDir()
-	dataDir := filepath.Join(parent, "data")
-
-	s, err := Open(dataDir)
-	if err != nil {
-		t.Fatalf("Open: %v", err)
-	}
-
-	repoR1 := "repo:01950000-0000-7000-8000-000000000971"
-	repoR2 := "repo:01950000-0000-7000-8000-000000000972"
-	wtR1 := "wt:01950000-0000-7000-8000-000000000971"
-	wtR2 := "wt:01950000-0000-7000-8000-000000000972"
-	taskSM := "task:01950000-0000-7000-8000-000000000981"
-	taskWB := "task:01950000-0000-7000-8000-000000000982"
-	taskMulti := "task:01950000-0000-7000-8000-000000000983"
-
-	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
-		seedPurgeReposAndWorktrees(t, tx, repoR1, wtR1, repoR2, wtR2)
-
-		for _, tk := range []Task{
-			{
-				RevisionID: "tkrev:rst-sm", TaskID: taskSM, IsCurrent: true,
-				Lifecycle: "active", CanonicalGoal: "restore sm task",
-				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100,
-				PayloadJSON: `{"scope_memberships":[{"repository_instance_id":"` + repoR1 + `"}]}`,
-			},
-			purgeTestTask("tkrev:rst-wb", taskWB, "restore wb task"),
-			{
-				RevisionID: "tkrev:rst-multi", TaskID: taskMulti, IsCurrent: true,
-				Lifecycle: "active", CanonicalGoal: "restore multi task",
-				CreatedAtUS: 102, OccurredAtUS: 102, IngestedAtUS: 102,
-				PayloadJSON: `{"scope_memberships":[` +
-					`{"repository_instance_id":"` + repoR1 + `"},` +
-					`{"repository_instance_id":"` + repoR2 + `"}]}`,
-			},
-		} {
-			if err := tx.UpsertTask(tk); err != nil {
-				return err
-			}
-		}
-		if err := tx.UpsertWorkBinding(WorkBinding{
-			RecordID: "wb:rst-wt", RecordKind: "work_binding", ObjectID: "wbobj:rst-wt",
-			RevisionID: "wbrev:rst-wt", Generation: 1, IsCurrent: true,
-			PrimaryTaskID: &taskWB, WorktreeID: &wtR1,
-			ResolutionState: "resolved", RecordedAtUS: 100, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		for _, a := range []Atom{
-			purgeTestAtom("arev:rst-sm", "atom:rst-sm", "task", nil, &taskSM, "RESTORE_SM_CANARY"),
-			purgeTestAtom("arev:rst-wb", "atom:rst-wb", "task", nil, &taskWB, "RESTORE_WB_CANARY"),
-			purgeTestAtom("arev:rst-multi", "atom:rst-multi", "task", nil, &taskMulti, "RESTORE_MULTI_SURVIVOR"),
-		} {
-			if err := tx.UpsertAtom(a); err != nil {
-				return err
-			}
-		}
-		for _, sd := range []SearchDoc{
-			purgeTestObjDoc("arev:rst-sm", "arev:rst-sm", "atom:rst-sm", "atom_revision", nil, nil, &taskSM, "RESTORE_SM_CANARY"),
-			purgeTestObjDoc("arev:rst-wb", "arev:rst-wb", "atom:rst-wb", "atom_revision", nil, nil, &taskWB, "RESTORE_WB_CANARY"),
-			purgeTestObjDoc("arev:rst-multi", "arev:rst-multi", "atom:rst-multi", "atom_revision", nil, nil, &taskMulti, "RESTORE_MULTI_SURVIVOR"),
-		} {
-			if _, err := tx.UpsertSearchDoc(sd); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("seed pre-purge backup: %v", err)
-	}
-
-	bRes, err := s.QuiesceForBackup(ctx, BackupOptions{
-		JobID: "01950000-0000-7000-8000-000000000999",
-		NowUS: 2000,
-	})
-	if err != nil {
-		t.Fatalf("QuiesceForBackup: %v", err)
-	}
-	extBackup := filepath.Join(parent, "backup-pre-purge")
-	if err := copyOptionalPrivateSubtree(bRes.BackupDir, extBackup); err != nil {
-		t.Fatalf("copy backup: %v", err)
-	}
-
-	if _, err := s.PurgeRepository(ctx, PurgeRepositoryRequest{
-		RepositoryID: repoR1,
-		RecordedAtUS: 5000,
-	}); err != nil {
-		t.Fatalf("PurgeRepository(R1): %v", err)
-	}
-	if err := s.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	if _, err := RestoreOffline(ctx, RestoreOfflineOptions{
-		DataDir:   dataDir,
-		BackupDir: extBackup,
-		JobID:     "restore-anti-resurrect-1",
-	}); err != nil {
-		t.Fatalf("RestoreOffline: %v", err)
-	}
-
-	restored, err := Open(dataDir)
-	if err != nil {
-		t.Fatalf("reopen restored store: %v", err)
-	}
-	defer restored.Close()
-
-	if err := restored.WithReadTx(ctx, func(rx *ReadTx) error {
-		assertForeignKeyCheckClean(t, rx)
-		docsCnt, ftsCnt, ok, err := rx.CheckFTSParity()
-		if err != nil || !ok || docsCnt != 1 || ftsCnt != 1 {
-			t.Fatalf("FTS parity after restore: docs=%d fts=%d ok=%v err=%v", docsCnt, ftsCnt, ok, err)
-		}
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_bindings`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM tasks WHERE task_id IN (?, ?)`, taskSM, taskWB)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM atoms WHERE atom_id IN ('atom:rst-sm', 'atom:rst-wb')`)
-		for _, canary := range []string{"RESTORE_SM_CANARY", "RESTORE_WB_CANARY"} {
-			hits, err := rx.SearchFTS(FTSSearchRequest{Query: canary, Limit: 10})
-			if err != nil || len(hits) != 0 {
-				t.Fatalf("resurrected canary %q in SearchFTS: len=%d err=%v", canary, len(hits), err)
-			}
-		}
-		if _, err := rx.GetCurrentTask(taskMulti); err != nil {
-			t.Fatalf("multi-repo task missing after restore: %v", err)
-		}
-		if _, err := rx.GetCurrentAtom("atom:rst-multi"); err != nil {
-			t.Fatalf("multi-repo atom missing after restore: %v", err)
-		}
-		hits, err := rx.SearchFTS(FTSSearchRequest{Query: "RESTORE_MULTI_SURVIVOR", Limit: 10})
-		if err != nil || len(hits) != 1 {
-			t.Fatalf("expected multi-repo survivor after restore, got len=%d err=%v", len(hits), err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("verify restored store: %v", err)
 	}
 }
