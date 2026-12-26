@@ -864,10 +864,6 @@ func isBoundedExactLiteral(s string) bool {
 	return hasAlnum
 }
 
-func IsDueQuery(input string) bool {
-	return strings.TrimSpace(input) == "@due"
-}
-
 func ParseHistoryQuery(input string) (string, bool) {
 	rest, ok := strings.CutPrefix(strings.TrimSpace(input), "history:")
 	if !ok {
@@ -905,7 +901,6 @@ type ParsedDSL struct {
 	Temporal        *ExplicitTemporalQuery
 	CountUnit       *CountUnit
 	EntityTopic     string
-	IsDue           bool
 	HistoryFile     string
 	IsHistory       bool
 }
@@ -915,11 +910,6 @@ func ParseQueryDSL(input string, targets []string) (*ParsedDSL, error) {
 		return nil, ErrInvalidQuery
 	}
 	out := &ParsedDSL{RawInput: input}
-	if IsDueQuery(input) {
-		out.IsDue = true
-		out.QueryText = "@due"
-		return out, nil
-	}
 	if file, ok := ParseHistoryQuery(input); ok {
 		out.IsHistory = true
 		out.HistoryFile = file

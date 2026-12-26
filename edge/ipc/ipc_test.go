@@ -17,7 +17,6 @@ import (
 
 	"evertrace/core/codec"
 	"evertrace/core/model"
-	"evertrace/edge/wire"
 
 	"golang.org/x/sys/unix"
 )
@@ -743,52 +742,14 @@ func TestWebLeaseReleaseOnEOFAndShutdown(t *testing.T) {
 	}
 }
 
-func TestGracefulServerStoppingNotificationAndRecallCue(t *testing.T) {
-	var seenOutcome atomic.Value
+func TestGracefulServerStoppingNotification(t *testing.T) {
 	h := Handlers{
-		Handle: func(_ context.Context, _ *ConnContext, _ model.RequestID, cmd Command) (Response, error) {
-			if cmd.Kind == CommandRecallCue {
-				switch cmd.RecallCue.Action {
-				case RecallCueAuthorize:
-					return Response{Kind: ResponseRecallCue, RecallCue: &RecallCueResponse{Status: RecallCueStatusAuthorized}}, nil
-				case RecallCueOutcome:
-					seenOutcome.Store(cmd.RecallCue.Outcome)
-					return Response{Kind: ResponseRecallCue, RecallCue: &RecallCueResponse{Status: RecallCueStatusOutcomeAccepted}}, nil
-				}
-			}
+		Handle: func(_ context.Context, _ *ConnContext, _ model.RequestID, _ Command) (Response, error) {
 			return Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
 		},
 	}
 
 	srv, cancelSrv, srvDone := startTestServer(t, DefaultServerOptions("stop-v1"), h)
-
-	snap := model.RecallCueSnapshot{
-		SessionID:             "sess-rc",
-		ExecutionLaneID:       model.NewExecutionLaneID(),
-		HostLaneKey:           "lane-1",
-		AdapterManifestID:     "codex-v1",
-		RuntimeGeneration:     1,
-		RecallNeedHash:        [32]byte{1, 2, 3},
-		PresentationAttemptID: model.NewPresentationAttemptID(),
-		ExpiresAtUS:           time.Now().Add(time.Minute).UnixMicro(),
-	}
-	if err := snap.Seal(); err != nil {
-		t.Fatalf("seal snap: %v", err)
-	}
-	hook, err := Connect(context.Background(), srv.SocketPath(), "stop-v1", ClientHook, time.Second)
-	if err != nil {
-		t.Fatalf("hook connect: %v", err)
-	}
-	emitted, err := hook.RecallCueSession(context.Background(), snap, func(_ model.RecallCueSnapshot) PresentationAttemptState {
-		return PresentationEmitted
-	})
-	if err != nil || !emitted {
-		t.Fatalf("RecallCueSession: emitted=%v err=%v", emitted, err)
-	}
-	if seenOutcome.Load() != PresentationEmitted {
-		t.Fatalf("unexpected recorded outcome: %v", seenOutcome.Load())
-	}
-	_ = hook.Close()
 
 	idleCli, err := Connect(context.Background(), srv.SocketPath(), "stop-v1", ClientCLI, time.Second)
 	if err != nil {
@@ -1281,51 +1242,5 @@ func TestHealthAnyModeAndValidateMaintenance(t *testing.T) {
 	curHealth.Store(&corrupt)
 	if _, err := cli.HealthAnyMode(context.Background()); !errors.Is(err, ErrInvalidHealth) {
 		t.Fatalf("HealthAnyMode() with corrupt hash = %v, want ErrInvalidHealth", err)
-	}
-}
-
-func TestFromWireCue(t *testing.T) {
-	laneID := model.NewExecutionLaneID()
-	attID := model.NewPresentationAttemptID()
-	hw := wire.RecallCueSnapshot{
-		SessionID:             "sess-hw",
-		ExecutionLaneID:       laneID.String(),
-		HostLaneKey:           "lane-key",
-		AdapterManifestID:     "codex-v1",
-		RuntimeGeneration:     2,
-		RecallNeedHash:        wire.Digest32{1, 2, 3, 4},
-		PresentationAttemptID: attID.String(),
-		ExpiresAtUs:           1_900_000_000_000_000,
-	}
-	hw.Seal()
-
-	got, err := FromWireCue(hw)
-	if err != nil {
-		t.Fatalf("FromWireCue(valid): %v", err)
-	}
-	if got.SessionID != hw.SessionID ||
-		got.ExecutionLaneID != laneID ||
-		got.PresentationAttemptID != attID ||
-		got.ExpiresAtUS != hw.ExpiresAtUs ||
-		got.Checksum != [32]byte(hw.Checksum) {
-		t.Fatalf("FromWireCue mismatch: got=%+v", got)
-	}
-
-	badLane := hw
-	badLane.ExecutionLaneID = "not-a-lane-id"
-	if _, err := FromWireCue(badLane); err == nil {
-		t.Fatal("FromWireCue must reject invalid ExecutionLaneID")
-	}
-
-	badAtt := hw
-	badAtt.PresentationAttemptID = "not-an-attempt-id"
-	if _, err := FromWireCue(badAtt); err == nil {
-		t.Fatal("FromWireCue must reject invalid PresentationAttemptID")
-	}
-
-	badChecksum := hw
-	badChecksum.Checksum[0] ^= 0xff
-	if _, err := FromWireCue(badChecksum); err == nil {
-		t.Fatal("FromWireCue must reject tampered checksum")
 	}
 }

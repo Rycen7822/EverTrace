@@ -417,14 +417,13 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 	taskPayload := model.NewTaskID()
 	taskWorkstream := model.NewTaskID()
 	taskEpisode := model.NewTaskID()
-	taskAttempt := model.NewTaskID()
 	taskBinding := model.NewTaskID()
 	taskB := model.NewTaskID()
 
 	rDis, wDis := repoDisabled.String(), wtDisabled.String()
 	rB, wB, wA := env.repoB.String(), env.wtB.String(), env.wtA.String()
 	tPay, tWs, tEp := taskPayload.String(), taskWorkstream.String(), taskEpisode.String()
-	tAtt, tBnd, tB := taskAttempt.String(), taskBinding.String(), taskB.String()
+	tBnd, tB := taskBinding.String(), taskB.String()
 
 	atomPay := model.NewAtomID()
 	revPay := model.NewRevisionID()
@@ -450,7 +449,6 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 		{revPay.String(), atomPay.String(), nil, &tPay, "live_nullrepo_canary SECRET_PAYLOAD"},
 		{model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tWs, "live_nullrepo_canary SECRET_WORKSTREAM"},
 		{model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tEp, "live_nullrepo_canary SECRET_EPISODE"},
-		{model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tAtt, "live_nullrepo_canary SECRET_ATTEMPT"},
 		{model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tBnd, "live_nullrepo_canary SECRET_BINDING"},
 		{revWtDis.String(), atomWtDis.String(), &wDis, nil, "live_nullrepo_canary SECRET_WT_DISABLED"},
 		{revTaskB.String(), atomTaskB.String(), nil, &tB, "live_nullrepo_canary REPOB_TASK_ONLY"},
@@ -501,13 +499,6 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 			IsCurrent: true, TaskID: tEp, WorkstreamID: model.NewWorkstreamID().String(),
 			RepositoryID: &rDis, LifecycleStatus: "open", BoundaryStatus: "stable",
 			SourceWatermark: 1, Actionable: true, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-			RevisionID: model.NewRevisionID().String(), AttemptID: model.NewAttemptID().String(),
-			IsCurrent: true, TaskID: tAtt, WorkstreamID: model.NewWorkstreamID().String(),
-			RepositoryID: &rDis, LifecycleStatus: "active", Actionable: true, PayloadJSON: `{}`,
 		}); err != nil {
 			return err
 		}
@@ -609,8 +600,8 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 				t.Fatalf("liveReadAuthorizer.AuthorizeCandidates(nil) leaked disabled doc: %+v", c)
 			}
 		}
-		if len(blkNil) != 6 || len(allowNil) != 4 {
-			t.Fatalf("expected 6 blocked and 4 allowed under nil repoCtx, got blk=%d allow=%d",
+		if len(blkNil) != 5 || len(allowNil) != 4 {
+			t.Fatalf("expected 5 blocked and 4 allowed under nil repoCtx, got blk=%d allow=%d",
 				len(blkNil), len(allowNil))
 		}
 
@@ -623,8 +614,8 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 				t.Fatalf("liveReadAuthorizer.AuthorizeCandidates(repoA) leaked doc: %+v", c)
 			}
 		}
-		if len(allowA) != 2 || len(blkA) != 8 {
-			t.Fatalf("expected 2 allowed (wtA + global) and 8 blocked under repoA, got allow=%d blk=%d",
+		if len(allowA) != 2 || len(blkA) != 7 {
+			t.Fatalf("expected 2 allowed (wtA + global) and 7 blocked under repoA, got allow=%d blk=%d",
 				len(allowA), len(blkA))
 		}
 
@@ -667,7 +658,7 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 	}
 
 	searchSvc := &search.Service{Store: env.st, Authorizer: liveAuth}
-	for _, tid := range []model.TaskID{taskPayload, taskWorkstream, taskEpisode, taskAttempt, taskBinding} {
+	for _, tid := range []model.TaskID{taskPayload, taskWorkstream, taskEpisode, taskBinding} {
 		tidCopy := tid
 		res, err := searchSvc.Search(ctx, search.SearchRequest{
 			RequestID: model.NewRequestID().String(),

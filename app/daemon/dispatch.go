@@ -25,7 +25,6 @@ import (
 	"evertrace/memory/forgetting"
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/dream"
-	"evertrace/memory/recall"
 	"evertrace/storage/store"
 	"github.com/google/uuid"
 )
@@ -369,13 +368,6 @@ func (d *Daemon) HandleCommand(
 		}
 		return ipc.Response{Kind: ipc.ResponseRecoveryTerminal, RecoveryTerminal: &term}, nil
 
-	case ipc.CommandRequestRecovery:
-		act, err := d.handleRequestRecovery(ctx, reqID, *cmd.RequestRecovery)
-		if err != nil {
-			return ipc.Response{}, err
-		}
-		return ipc.Response{Kind: ipc.ResponseRecoveryAction, RecoveryAction: &act}, nil
-
 	case ipc.CommandIssueMcpBinding:
 		report := d.hostCanary.ObserveHostReportForHook(cmd.IssueMcpBinding.TranscriptPath)
 		issued, err := d.mcpSvc.HandleIssueMcpBinding(*cmd.IssueMcpBinding, report)
@@ -400,14 +392,6 @@ func (d *Daemon) HandleCommand(
 			d.notifyFrontierAdvanced()
 		}
 		return ipc.Response{Kind: ipc.ResponseMcpResult, McpResult: outcome.Envelope}, nil
-
-	case ipc.CommandRecallCue:
-		res, err := d.mcpSvc.HandleRecallCue(ctx, *cmd.RecallCue)
-		if err != nil {
-			return ipc.Response{}, mapSubsystemErr(err)
-		}
-		d.notifyRecallWorker()
-		return ipc.Response{Kind: ipc.ResponseRecallCue, RecallCue: &res}, nil
 
 	case ipc.CommandSessionImportAdmin:
 		res, err := d.handleSessionImportAdmin(ctx, reqID.String(), *cmd.SessionImportAdmin)
@@ -941,27 +925,6 @@ func mapRecoveryErr(err error) error {
 	}
 }
 
-func mapPatchRejectReason(reason string) ipc.RecoveryUnsupportedReason {
-	switch reason {
-	case "ambiguous_patch_content":
-		return ipc.RecoveryUnsupportedAmbiguousPatchContent
-	case "unsupported_patch_shape":
-		return ipc.RecoveryUnsupportedPatchShape
-	case "redacted_content":
-		return ipc.RecoveryUnsupportedRedactedContent
-	case "incomplete_or_raced_bundle", "corrupt_metadata", "corrupt_payload", "length_mismatch":
-		return ipc.RecoveryUnsupportedIncompleteBundle
-	case "unsafe_worktree_root", "pin_failed", "target_unreadable", "invalid_input":
-		return ipc.RecoveryUnsupportedTargetUnavailable
-	case "git_proof_unavailable":
-		return ipc.RecoveryUnsupportedPhysicalPreflightUnavl
-	case "preflight_raced", "preflight_git_raced", "root_raced":
-		return ipc.RecoveryUnsupportedPhysicalPreflightRaced
-	default:
-		return ipc.RecoveryUnsupportedPatchPreflightFailed
-	}
-}
-
 func mapSubsystemErr(err error) error {
 	if err == nil {
 		return nil
@@ -977,15 +940,13 @@ func mapSubsystemErr(err error) error {
 	case errors.Is(err, scheduler.ErrMaintenanceMode):
 		return model.NewError(model.ErrorMaintenanceMode, err.Error())
 	case errors.Is(err, importer.ErrConflict), errors.Is(err, store.ErrConflict),
-		errors.Is(err, recall.ErrConflict), errors.Is(err, dream.ErrBaseConflict):
+		errors.Is(err, dream.ErrBaseConflict):
 		return model.NewError(model.ErrorConflict, err.Error())
 	case errors.Is(err, importer.ErrInvalidCommand), errors.Is(err, store.ErrInvalidInput),
-		errors.Is(err, mcp.ErrInvalidInput), errors.Is(err, recall.ErrInvalidInput),
-		errors.Is(err, dream.ErrInvalidInput):
+		errors.Is(err, mcp.ErrInvalidInput), errors.Is(err, dream.ErrInvalidInput):
 		return model.NewError(model.ErrorInvalidInput, err.Error())
 	case errors.Is(err, importer.ErrUnavailable), errors.Is(err, mcp.ErrUntrusted),
-		errors.Is(err, mcp.ErrScopeUnresolved), errors.Is(err, recall.ErrCueNotPublished),
-		errors.Is(err, recall.ErrCueExpired):
+		errors.Is(err, mcp.ErrScopeUnresolved):
 		return model.NewError(model.ErrorUntrusted, err.Error())
 	case errors.Is(err, importer.ErrBusy), errors.Is(err, importer.ErrBudget),
 		errors.Is(err, dream.ErrBudgetExhausted), errors.Is(err, dream.ErrTimeout),
@@ -994,7 +955,7 @@ func mapSubsystemErr(err error) error {
 	case errors.Is(err, store.ErrNotFound):
 		return model.NewError(model.ErrorNotFound, err.Error())
 	case errors.Is(err, store.ErrStoreCorrupt), errors.Is(err, importer.ErrCorrupt),
-		errors.Is(err, recall.ErrStoreCorrupt), errors.Is(err, scheduler.ErrStoreCorrupt):
+		errors.Is(err, scheduler.ErrStoreCorrupt):
 		return model.NewError(model.ErrorStoreCorrupt, err.Error())
 	default:
 		return model.NewError(model.ErrorInternal, err.Error())

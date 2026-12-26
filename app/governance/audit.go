@@ -4,14 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"unicode"
 
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
-	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -49,14 +47,6 @@ func govDecodeStrict[T any](raw, label string) (T, error) {
 }
 
 func opsPtr[T any](v T) *T { return &v }
-
-func revNewAuditID() (string, error) {
-	u, err := uuid.NewV7()
-	if err != nil {
-		return "", model.NewError(model.ErrorInternal, "uuid v7 generation failed")
-	}
-	return "audit:" + u.String(), nil
-}
 
 func govOptEqual[T comparable](a, b *T) bool {
 	if (a == nil) != (b == nil) {
@@ -110,32 +100,13 @@ func govHasControlRune(s string) bool {
 	return false
 }
 
-func revGetFrontier(r store.Reader) (uint64, error) {
-	v, err := govQueryRow(r.Conn(), `SELECT seq_counter FROM store_meta WHERE id = 1`, func(stmt *sqlite3.Stmt) (int64, error) {
-		return stmt.ColumnInt64(0), nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	if v < 0 {
-		return 0, store.ErrStoreCorrupt
-	}
-	return uint64(v), nil
-}
+func revGetFrontier(r store.Reader) (uint64, error) { return store.GetFrontier(r) }
 
 func revIsObjectDeleted(r store.Reader, targetKind, targetID string) (bool, error) {
 	return store.IsObjectDeleted(r, targetKind, targetID)
 }
 
-func revHasFailedJob(r store.Reader) (bool, error) {
-	_, err := sqlite.QueryOne(r.Conn(), `SELECT 1 FROM jobs WHERE state = 'failed' LIMIT 1`, func(*sqlite3.Stmt) (struct{}, error) {
-		return struct{}{}, nil
-	})
-	if errors.Is(err, sqlite.ErrNotFound) {
-		return false, nil
-	}
-	return err == nil, err
-}
+func revHasFailedJob(r store.Reader) (bool, error) { return store.HasFailedJob(r) }
 
 type govStoreGetter interface {
 	GetAtomByRef(revOrID string) (*store.Atom, error)
@@ -170,37 +141,6 @@ func revFindAuditByRequestID(r store.Reader, requestID string) (*store.Governanc
 	return g.GetGovernanceAuditByRequestID(requestID)
 }
 
-func govInsertAuditEvent(
-	tx *store.Tx,
-	auditID, requestID, actor, action, targetKind, targetID string,
-	reviewDigest *string,
-	occurredAtUS int64,
-	payload any,
-) (bool, error) {
-	var payloadJSON string
-	if s, ok := payload.(string); ok {
-		payloadJSON = s
-	} else {
-		raw, err := codec.MarshalCanonical(payload)
-		if err != nil {
-			return false, err
-		}
-		payloadJSON = string(raw)
-	}
-	return tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-		AuditID:      auditID,
-		RequestID:    requestID,
-		Actor:        actor,
-		Action:       action,
-		TargetKind:   targetKind,
-		TargetID:     targetID,
-		ReviewDigest: reviewDigest,
-		OccurredAtUS: occurredAtUS,
-		UpdatedSeq:   tx.Seq(),
-		PayloadJSON:  payloadJSON,
-	})
-}
-
 func revRecordAudit(
 	tx *store.Tx,
 	requestID, actor, action, targetKind, targetID string,
@@ -208,20 +148,7 @@ func revRecordAudit(
 	occurredAtUS int64,
 	payload any,
 ) (string, bool, error) {
-	auditID, err := revNewAuditID()
-	if err != nil {
-		return "", false, err
-	}
-	replayed, err := govInsertAuditEvent(tx, auditID, requestID, actor, action, targetKind, targetID, reviewDigest, occurredAtUS, payload)
-	if err != nil {
-		return "", false, err
-	}
-	if replayed {
-		if existing, err := revFindAuditByRequestID(tx, requestID); err == nil && existing != nil {
-			return existing.AuditID, true, nil
-		}
-	}
-	return auditID, replayed, nil
+	return tx.RecordGovernanceAudit(requestID, actor, action, targetKind, targetID, reviewDigest, occurredAtUS, payload)
 }
 
 func revFindSearchDocIDsByRevision(r store.Reader, revID string) ([]string, error) {
@@ -305,9 +232,6 @@ func revUpsertRevisionSearchDoc(tx *store.Tx, doc store.SearchDoc) error {
 		}
 		if updated.SourceSequence == 0 {
 			updated.SourceSequence = existing.SourceSequence
-		}
-		if existing.Text != "" && strings.HasPrefix(existing.DocID, "search:object:") {
-			updated.Text = existing.Text
 		}
 		updated.UpdatedSeq = tx.Seq()
 		if _, err := tx.UpsertSearchDoc(updated); err != nil {

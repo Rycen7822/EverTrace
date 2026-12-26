@@ -428,17 +428,6 @@ func ParseEpisodeSummaryOutput(content string) (EpisodeSummary, error) {
 	return summary, nil
 }
 
-func ParseAssetExtractionOutput(content string) (AssetExtractionOutput, error) {
-	atoms, err := parseLenientEnvelope[ProviderExtractedAtom](content, "asset_extraction", "atoms", "asset_extraction_atom", "")
-	if err != nil {
-		return AssetExtractionOutput{}, err
-	}
-	if len(atoms) > 2 {
-		atoms = atoms[:2]
-	}
-	return AssetExtractionOutput{Atoms: atoms}, nil
-}
-
 func ParseAssetReconcileOutput(content string) (AssetReconcileOutput, error) {
 	rootBytes, err := UnwrapJSONRoot(content)
 	if err != nil {

@@ -502,7 +502,6 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 	taskPayloadWt := model.NewTaskID()
 	taskWorkstream := model.NewTaskID()
 	taskEpisode := model.NewTaskID()
-	taskAttempt := model.NewTaskID()
 	taskBinding := model.NewTaskID()
 	taskMixed := model.NewTaskID()
 	taskOther := model.NewTaskID()
@@ -514,8 +513,6 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 
 	atomPayloadRepo := model.NewAtomID()
 	revPayloadRepo := model.NewRevisionID()
-	atomAttempt := model.NewAtomID()
-	revAttempt := model.NewRevisionID()
 	atomWtDis := model.NewAtomID()
 	revWtDis := model.NewRevisionID()
 	atomWtOth := model.NewAtomID()
@@ -537,7 +534,6 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 	tPayloadWt := taskPayloadWt.String()
 	tWorkstream := taskWorkstream.String()
 	tEpisode := taskEpisode.String()
-	tAttempt := taskAttempt.String()
 	tBinding := taskBinding.String()
 	tMixed := taskMixed.String()
 	tOther := taskOther.String()
@@ -551,8 +547,6 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 			"nullrepo_closure_canary SECRET_TASK_WORKSTREAM"},
 		{"task_episode", model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tEpisode,
 			"nullrepo_closure_canary SECRET_TASK_EPISODE"},
-		{"task_attempt", revAttempt.String(), atomAttempt.String(), nil, &tAttempt,
-			"nullrepo_closure_canary SECRET_TASK_ATTEMPT"},
 		{"task_binding", model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tBinding,
 			"nullrepo_closure_canary SECRET_TASK_BINDING"},
 		{"task_mixed", model.NewRevisionID().String(), model.NewAtomID().String(), nil, &tMixed,
@@ -625,14 +619,6 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 			return err
 		}
 
-		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-			RevisionID: model.NewRevisionID().String(), AttemptID: model.NewAttemptID().String(),
-			IsCurrent: true, TaskID: tAttempt, WorkstreamID: model.NewWorkstreamID().String(),
-			RepositoryID: &rPrg, LifecycleStatus: "active", Actionable: true, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-
 		if err := tx.UpsertWorkBinding(store.WorkBinding{
 			RecordID: "wb:" + model.NewRevisionID().String()[4:], RecordKind: "work_binding",
 			ObjectID: "wb:" + model.NewRevisionID().String()[4:], RevisionID: model.NewRevisionID().String(),
@@ -649,13 +635,6 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
 				Subject: "s", Predicate: "p", Text: "SECRET_TASK_PAYLOAD_REPO",
 				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"SECRET_TASK_PAYLOAD_REPO"}`,
-			},
-			{
-				RevisionID: revAttempt.String(), AtomID: atomAttempt.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "task", TaskID: &tAttempt,
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "s", Predicate: "p", Text: "SECRET_TASK_ATTEMPT",
-				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"SECRET_TASK_ATTEMPT"}`,
 			},
 			{
 				RevisionID: revWtDis.String(), AtomID: atomWtDis.String(), IsCurrent: true,
@@ -715,7 +694,6 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 		{"payload_wt", taskPayloadWt},
 		{"workstream", taskWorkstream},
 		{"episode", taskEpisode},
-		{"attempt", taskAttempt},
 		{"binding_wt", taskBinding},
 		{"mixed_trusted_and_disabled", taskMixed},
 	}
@@ -783,8 +761,8 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 				t.Fatalf("AuthorizeCandidates(nil) leaked blocked doc: %+v", c)
 			}
 		}
-		if len(blkUnbound) != 10 {
-			t.Fatalf("expected 10 blocked candidates under repoCtx=nil, got %d (%v)", len(blkUnbound), blkUnbound)
+		if len(blkUnbound) != 9 {
+			t.Fatalf("expected 9 blocked candidates under repoCtx=nil, got %d (%v)", len(blkUnbound), blkUnbound)
 		}
 
 		allowRepoTr, blkRepoTr, err := auth.AuthorizeCandidates(ctx, rx, &repoTrusted, strippedCands)
@@ -798,8 +776,8 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 				t.Fatalf("AuthorizeCandidates(repoTrusted) leaked blocked/cross-repo doc: %+v", c)
 			}
 		}
-		if len(allowRepoTr) != 2 || len(blkRepoTr) != 12 {
-			t.Fatalf("expected 2 allowed (wt_trusted + global) and 12 blocked, got allow=%d blk=%d",
+		if len(allowRepoTr) != 2 || len(blkRepoTr) != 11 {
+			t.Fatalf("expected 2 allowed (wt_trusted + global) and 11 blocked, got allow=%d blk=%d",
 				len(allowRepoTr), len(blkRepoTr))
 		}
 		if !gotTexts["nullrepo_closure_canary TRUSTED_WT_ONLY"] || !gotTexts["nullrepo_closure_canary GLOBAL_SHARED"] {
@@ -814,7 +792,6 @@ func TestServiceSearchNullRepoTaskAndWorktreeClosure(t *testing.T) {
 			revID   string
 		}{
 			{"task_payload_atom_unbound", nil, "atom_revision", atomPayloadRepo.String(), revPayloadRepo.String()},
-			{"task_attempt_atom_unbound", nil, "atom_revision", atomAttempt.String(), revAttempt.String()},
 			{"wt_disabled_atom_unbound", nil, "atom_revision", atomWtDis.String(), revWtDis.String()},
 			{"task_other_atom_cross_repo", &repoTrusted, "atom_revision", atomTaskOth.String(), revTaskOth.String()},
 			{"wt_other_atom_cross_repo", &repoTrusted, "atom_revision", atomWtOth.String(), revWtOth.String()},

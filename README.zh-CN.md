@@ -100,7 +100,7 @@ cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
 - `edge/`：零数据库、零 HTTP 瘦边缘层（`jsonscan`、`semver`、`shelllex`、`wire/{agy,codex,pi}`、`ipc`、`hook`、`mcpstdio`）；
 - `storage/`：SQLite 存储与 SQ8 向量层（`sqlite`、`store`、`vector`）；
 - `hosts/`：宿主接入与工作区安全层（`repo`、`adapter/{agy,codex,pi}`、`ingest`、`importer`、`recovery`）；
-- `memory/`：记忆推导、动态演化与检索层（`llm`、`pipeline/{segment,synthesis,extract,distill,dream,textguard}`、`forgetting`、`procedure`、`recall`、`search`）；
+- `memory/`：记忆推导、动态演化与检索层（`llm`、`pipeline/{segment,synthesis,extract,distill,dream,textguard}`、`forgetting`、`procedure`、`search`）；
 - `app/`：应用服务、调度、内嵌 WebUI、Daemon 与 CLI（`governance`、`ops`、`mcp`、`scheduler`、`web`、`daemon`、`cli`）；
 - `tests/`：共享测试夹具（`testkit`）与烟雾、端到端、Fuzz、集成、压测套件；
 - `config/` 提供完整配置示例；`packaging/` 包含受管接入模板；`fixtures/` 是测试输入与黄金测试向量；`docs/` 是公开的使用与开发指南。

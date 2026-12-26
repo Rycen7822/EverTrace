@@ -152,7 +152,6 @@ func TestEmbeddingBackfill_NullRepoClosureBlocksAllSixTablesAndProvenance(t *tes
 	taskWSDisabled := model.NewTaskID().String()
 	taskWSWtRevoked := model.NewTaskID().String()
 	taskEpRevoked := model.NewTaskID().String()
-	taskAttemptPurged := model.NewTaskID().String()
 	taskBindingWtDis := model.NewTaskID().String()
 	taskPayloadRepo := model.NewTaskID().String()
 	taskPayloadWt := model.NewTaskID().String()
@@ -247,14 +246,6 @@ func TestEmbeddingBackfill_NullRepoClosureBlocksAllSixTablesAndProvenance(t *tes
 			if err := tx.UpsertWorkEpisode(ep); err != nil {
 				return err
 			}
-		}
-
-		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-			RevisionID: model.NewRevisionID().String(), AttemptID: model.NewAttemptID().String(),
-			IsCurrent: true, TaskID: taskAttemptPurged, WorkstreamID: model.NewWorkstreamID().String(),
-			RepositoryID: &repoPurged, LifecycleStatus: "active", Actionable: true, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
 		}
 
 		wbID := "wb:" + model.NewRevisionID().String()[4:]
@@ -370,7 +361,6 @@ func TestEmbeddingBackfill_NullRepoClosureBlocksAllSixTablesAndProvenance(t *tes
 		seedNullRepoSearchDoc(t, tx, "doc-ws-disabled", "atom_revision", nil, nil, nil, &taskWSDisabled, "SECRET_WS_DIS", nowUS)
 		seedNullRepoSearchDoc(t, tx, "doc-ws-wt-revoked", "atom_revision", nil, nil, nil, &taskWSWtRevoked, "SECRET_WS_WT_REV", nowUS)
 		seedNullRepoSearchDoc(t, tx, "doc-ep-revoked", "atom_revision", nil, nil, nil, &taskEpRevoked, "SECRET_EP_REV", nowUS)
-		seedNullRepoSearchDoc(t, tx, "doc-attempt-purged", "atom_revision", nil, nil, nil, &taskAttemptPurged, "SECRET_ATT_PRG", nowUS)
 		seedNullRepoSearchDoc(t, tx, "doc-binding-wt-disabled", "atom_revision", nil, nil, nil, &taskBindingWtDis, "SECRET_WB_DIS", nowUS)
 		seedNullRepoSearchDoc(t, tx, "doc-payload-repo-disabled", "atom_revision", nil, nil, nil, &taskPayloadRepo, "SECRET_TP_REPO", nowUS)
 		seedNullRepoSearchDoc(t, tx, "doc-payload-wt-revoked", "atom_revision", nil, nil, nil, &taskPayloadWt, "SECRET_TP_WT", nowUS)

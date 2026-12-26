@@ -170,29 +170,6 @@ type SourceRecord struct {
 	SurfaceJSON          *string
 }
 
-type CaptureLane struct {
-	ExecutionLaneID    string
-	LaneRevision       int64
-	Status             string
-	Actionable         bool
-	LatestReceiptRevID *string
-	ReceiptActionable  bool
-	UpdatedSeq         int64
-	LaneJSON           string
-	ReceiptJSON        *string
-}
-
-type CaptureGap struct {
-	MarkerID               string
-	SourceInstanceID       *string
-	SourceRevision         *string
-	SessionRef             string
-	Reconciled             bool
-	ReconciliationRevision int64
-	UpdatedSeq             int64
-	PayloadJSON            string
-}
-
 type Task struct {
 	RevisionID    string
 	TaskID        string
@@ -239,54 +216,6 @@ type WorkEpisode struct {
 	IngestedAtUS      int64
 	UpdatedSeq        int64
 	PayloadJSON       string
-}
-
-type WorkAttempt struct {
-	RevisionID           string
-	AttemptID            string
-	IsCurrent            bool
-	TaskID               string
-	WorkstreamID         string
-	EpisodeID            *string
-	RepositoryID         *string
-	WorktreeID           *string
-	ResumesFromAttemptID *string
-	LifecycleStatus      string
-	Actionable           bool
-	UpdatedSeq           int64
-	PayloadJSON          string
-}
-
-type WorkCheckpoint struct {
-	CheckpointKey     string
-	EpisodeRevisionID string
-	UpdatedSeq        int64
-	PayloadJSON       string
-}
-
-type WorkArtifact struct {
-	RevisionID     string
-	WorkArtifactID string
-	IsCurrent      bool
-	PayloadStatus  string
-	ContentBlobRef *string
-	RepositoryID   *string
-	WorktreeID     *string
-	TaskID         *string
-	CreatedAtUS    int64
-	UpdatedSeq     int64
-	PayloadJSON    string
-}
-
-type ResultEvidence struct {
-	RevisionID       string
-	ResultEvidenceID string
-	IsCurrent        bool
-	AttemptID        string
-	Completeness     string
-	CreatedAtUS      int64
-	UpdatedSeq       int64
-	PayloadJSON      string
 }
 
 type WorkBinding struct {
@@ -407,34 +336,6 @@ type ProcedureStateEvent struct {
 	PayloadJSON         string
 }
 
-type ProcedureUsage struct {
-	UsageRevisionID     string
-	ProcedureUsageID    string
-	ProcedureRevisionID string
-	IsCurrent           bool
-	TaskID              string
-	WorkstreamID        string
-	RepositoryID        *string
-	WorktreeID          *string
-	OutcomeSupported    string
-	UpdatedSeq          int64
-	PayloadJSON         string
-}
-
-type ProcedureNegativeEvidence struct {
-	NegativeEvidenceID  string
-	ProcedureRevisionID string
-	TaskID              string
-	RepositoryID        *string
-	WorktreeID          *string
-	Level               string
-	ReviewStatus        string
-	LatestReviewID      *string
-	UpdatedSeq          int64
-	PayloadJSON         string
-	LatestReviewJSON    *string
-}
-
 type Proposal struct {
 	ProposalRevisionID  string
 	ProposalID          string
@@ -502,46 +403,6 @@ type Relation struct {
 	SourceID     string
 	TargetID     string
 	UpdatedSeq   int64
-}
-
-type RecallTrigger struct {
-	ContractID       string
-	SourceRevisionID string
-	RepositoryID     *string
-	WorktreeID       *string
-	TaskID           *string
-	SupportState     *string
-	SourceWatermark  int64
-	PayloadJSON      string
-}
-
-type RecallNeed struct {
-	RecallNeedID                string
-	RevisionID                  string
-	SessionID                   string
-	ExecutionLaneID             string
-	TaskID                      string
-	WorkstreamID                string
-	EpisodeRevisionID           string
-	RepositoryID                *string
-	WorktreeID                  *string
-	ObligationState             string
-	DeliveryState               string
-	AgentResponse               string
-	ActivePresentationAttemptID *string
-	ActiveRetrievalRequestID    *string
-	UpdatedSeq                  int64
-	PayloadJSON                 string
-}
-
-type RecallLedgerEvent struct {
-	EventSeq         int64
-	RecallNeedID     string
-	EventKind        string
-	RetirementReason *string
-	OccurredAtUS     int64
-	SourceSeq        int64
-	PayloadJSON      string
 }
 
 type SearchDoc struct {

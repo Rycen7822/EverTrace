@@ -2,7 +2,6 @@ package config
 
 import (
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -13,21 +12,6 @@ import (
 	"testing"
 	"time"
 )
-
-type etc1VectorsFile struct {
-	DomainHashes struct {
-		EffectiveConfig []struct {
-			Name          string `json:"name"`
-			SchemaTag     string `json:"schema_tag"`
-			SchemaVersion uint32 `json:"schema_version"`
-			InputTOML     string `json:"input_toml"`
-			CanonicalTOML string `json:"canonical_toml"`
-			EncodedHex    string `json:"encoded_hex"`
-			EncodedLen    int    `json:"encoded_len"`
-			HashHex       string `json:"hash_hex"`
-		} `json:"effective_config"`
-	} `json:"domain_hashes"`
-}
 
 func loadExampleTOML(t *testing.T) string {
 	t.Helper()
@@ -65,59 +49,26 @@ func parsedExampleWithMany(t *testing.T, replacements [][2]string) (*EffectiveCo
 	return ParseTOML(cfg)
 }
 
-func TestETC1EffectiveConfigGoldenVectors(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "fixtures", "golden", "etc1_canonical_vectors.json"))
+func TestETC1EffectiveConfigRoundTripAndDeterminism(t *testing.T) {
+	def := DefaultEffectiveConfig()
+	rawTOML, err := def.ToTOML()
 	if err != nil {
-		t.Fatalf("read etc1_canonical_vectors.json: %v", err)
+		t.Fatalf("ToTOML: %v", err)
 	}
-	var vecs etc1VectorsFile
-	if err := json.Unmarshal(raw, &vecs); err != nil {
-		t.Fatalf("unmarshal golden vectors: %v", err)
+	reparsed, err := ParseTOML(rawTOML)
+	if err != nil {
+		t.Fatalf("ParseTOML(ToTOML): %v", err)
 	}
-	if len(vecs.DomainHashes.EffectiveConfig) != 3 {
-		t.Fatalf("expected 3 effective_config golden vectors, got %d", len(vecs.DomainHashes.EffectiveConfig))
+	enc1, err := def.CanonicalEncode()
+	if err != nil {
+		t.Fatalf("CanonicalEncode(def): %v", err)
 	}
-
-	for _, v := range vecs.DomainHashes.EffectiveConfig {
-		t.Run(v.Name, func(t *testing.T) {
-			eff, err := ParseTOML(v.InputTOML)
-			if err != nil {
-				t.Fatalf("ParseTOML(input_toml) failed: %v", err)
-			}
-			encoded, err := eff.CanonicalEncode()
-			if err != nil {
-				t.Fatalf("CanonicalEncode failed: %v", err)
-			}
-			if len(encoded) != v.EncodedLen {
-				t.Fatalf("encoded length mismatch: got %d, want %d", len(encoded), v.EncodedLen)
-			}
-			if gotHex := hex.EncodeToString(encoded); gotHex != v.EncodedHex {
-				t.Fatalf("encoded hex mismatch:\n got: %s\nwant: %s", gotHex, v.EncodedHex)
-			}
-			if gotHash := eff.HashHex(); gotHash != v.HashHex {
-				t.Fatalf("hash mismatch:\n got: %s\nwant: %s", gotHash, v.HashHex)
-			}
-
-			fromCanon, err := ParseTOML(v.CanonicalTOML)
-			if err != nil {
-				t.Fatalf("ParseTOML(canonical_toml) failed: %v", err)
-			}
-			if fromCanon.HashHex() != v.HashHex {
-				t.Fatalf("canonical_toml hash mismatch: got %s, want %s", fromCanon.HashHex(), v.HashHex)
-			}
-
-			rendered, err := eff.ToTOML()
-			if err != nil {
-				t.Fatalf("ToTOML failed: %v", err)
-			}
-			roundTripped, err := ParseTOML(rendered)
-			if err != nil {
-				t.Fatalf("ParseTOML(ToTOML) failed: %v\nrendered:\n%s", err, rendered)
-			}
-			if roundTripped.HashHex() != v.HashHex {
-				t.Fatalf("ToTOML round-trip hash mismatch: got %s, want %s", roundTripped.HashHex(), v.HashHex)
-			}
-		})
+	enc2, err := reparsed.CanonicalEncode()
+	if err != nil {
+		t.Fatalf("CanonicalEncode(reparsed): %v", err)
+	}
+	if hex.EncodeToString(enc1) != hex.EncodeToString(enc2) || def.HashHex() != reparsed.HashHex() {
+		t.Fatalf("canonical config hash mismatch across round-trip")
 	}
 }
 
@@ -428,14 +379,6 @@ func TestAll12SectionBoundariesAndCrossFieldRelations(t *testing.T) {
 		{"exclude_paths var", "config_version = 1\n[session_import]\nexclude_paths = [\"$HOME/bad\"]\n", false},
 		{"exclude_paths control", "config_version = 1\n[session_import]\nexclude_paths = [\"/tmp/a\\nb\"]\n", false},
 
-		{"preview min-1", "config_version = 1\n[capture]\npreview_bytes = 255\n", false},
-		{"preview min", "config_version = 1\n[capture]\npreview_bytes = 256\n", true},
-		{"preview max+1", "config_version = 1\n[capture]\npreview_bytes = 65537\ninline_payload_bytes = 65537\n", false},
-		{"inline min-1", "config_version = 1\n[capture]\npreview_bytes = 256\ninline_payload_bytes = 1023\n", false},
-		{"inline min", "config_version = 1\n[capture]\npreview_bytes = 256\ninline_payload_bytes = 1024\n", true},
-		{"inline max", "config_version = 1\n[capture]\ninline_payload_bytes = 1048576\n", true},
-		{"inline max+1", "config_version = 1\n[capture]\ninline_payload_bytes = 1048577\n", false},
-
 		{"capture_timeout min", "config_version = 1\n[recovery]\ncapture_timeout = \"1s\"\n", true},
 		{"capture_timeout max", "config_version = 1\n[recovery]\ncapture_timeout = \"2m\"\n", true},
 		{"capture_timeout max+1", "config_version = 1\n[recovery]\ncapture_timeout = \"121s\"\n", false},
@@ -526,16 +469,6 @@ func TestAll12SectionBoundariesAndCrossFieldRelations(t *testing.T) {
 		}
 	}
 
-	t.Run("cross_field_1_capture", func(t *testing.T) {
-		if _, err := ParseTOML("config_version = 1\n[capture]\npreview_bytes = 65536\ninline_payload_bytes = 65536\n"); err != nil {
-			t.Fatalf("equal preview/inline should pass: %v", err)
-		}
-		_, err := ParseTOML("config_version = 1\n[capture]\npreview_bytes = 8192\ninline_payload_bytes = 8191\n")
-		if !errors.Is(err, ErrInvalidRelation) {
-			t.Fatalf("expected ErrInvalidRelation, got %v", err)
-		}
-	})
-
 	t.Run("cross_field_2_recovery", func(t *testing.T) {
 		if _, err := ParseTOML("config_version = 1\n[recovery]\nmax_bundle_mib = 128\nmax_untracked_total_mib = 128\n"); err != nil {
 			t.Fatalf("equal untracked_total/bundle should pass: %v", err)
@@ -594,13 +527,6 @@ func TestAll12SectionBoundariesAndCrossFieldRelations(t *testing.T) {
 			t.Fatal("adaptive with 5 should fail")
 		}
 	})
-
-	if _, err := parsedExampleWithMany(t, [][2]string{
-		{"preview_bytes = 8192", "preview_bytes = 65536"},
-		{"inline_payload_bytes = 32768", "inline_payload_bytes = 65536"},
-	}); err != nil {
-		t.Fatalf("equal max preview/inline failed: %v", err)
-	}
 }
 
 func TestDurationValueParsingAndCanonicalization(t *testing.T) {

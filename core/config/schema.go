@@ -29,7 +29,6 @@ type ConfigFile struct {
 	GlobalPromotion GlobalPromotionConfig     `toml:"global_promotion"`
 	Search          SearchConfig              `toml:"search"`
 	SessionImport   SessionImportConfig       `toml:"session_import"`
-	Capture         CaptureConfig             `toml:"capture"`
 	Recovery        RecoveryConfig            `toml:"recovery"`
 	Segmentation    SessionSegmentationConfig `toml:"segmentation"`
 	Embedding       EmbeddingConfig           `toml:"embedding"`
@@ -99,11 +98,6 @@ type SessionImportConfig struct {
 	OptInOnly                  bool     `toml:"opt_in_only"`
 	IncludePaths               []string `toml:"include_paths"`
 	ExcludePaths               []string `toml:"exclude_paths"`
-}
-
-type CaptureConfig struct {
-	PreviewBytes       uint32 `toml:"preview_bytes"`
-	InlinePayloadBytes uint32 `toml:"inline_payload_bytes"`
 }
 
 type RecoveryConfig struct {
@@ -619,10 +613,6 @@ func DefaultConfig() ConfigFile {
 			OptInOnly:                  false,
 			IncludePaths:               []string{},
 			ExcludePaths:               []string{},
-		},
-		Capture: CaptureConfig{
-			PreviewBytes:       8_192,
-			InlinePayloadBytes: 32_768,
 		},
 		Recovery: RecoveryConfig{
 			CaptureTimeout:       mustDuration("10s"),

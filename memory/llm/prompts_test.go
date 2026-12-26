@@ -32,13 +32,6 @@ func TestEmbeddedPromptsMatchManifestSHA256AndETC1Hashes(t *testing.T) {
 			wantETC1Hex: "d97634be73749341248b597eb89bd5eb192efe7000b23391ea415bbc41c9b28c",
 		},
 		{
-			name:        "asset_extraction.txt",
-			content:     PromptAssetExtraction,
-			wantBytes:   6416,
-			wantRawHex:  "efade328840207ae0058a3c032fd76c895d60c962bcdc598b780501d99d15c27",
-			wantETC1Hex: "0d3e28b10e9ddc04ddc735618a7cfee6fa85dc12d9dbd09903d77b105fc293e3",
-		},
-		{
 			name:        "asset_reconcile.txt",
 			content:     PromptAssetReconcile,
 			wantBytes:   2652,
@@ -103,8 +96,8 @@ func TestEmbeddedPromptsMatchManifestSHA256AndETC1Hashes(t *testing.T) {
 			t.Errorf("%s: ETC1 hash=%s, want %s", tc.name, got, tc.wantETC1Hex)
 		}
 	}
-	if totalBytes != 36209 {
-		t.Errorf("total embedded prompt bytes=%d, want 36209", totalBytes)
+	if totalBytes != 29793 {
+		t.Errorf("total embedded prompt bytes=%d, want 29793", totalBytes)
 	}
 
 	epHash := EpisodeSummaryPromptHash()

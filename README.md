@@ -110,7 +110,7 @@ Background summaries are useful memory in their own right. Method proposals are 
 - Enabling an LLM is necessary for new LLM-generated summaries and method suggestions; it is not necessary for all local storage and read operations.
 - Ordinary source-backed reads do not require modifying host source code. Trust and source access still apply.
 - Without a read request, proactive delivery is not guaranteed.
-- Capture completeness, recovery qualification, active recall, strong cross-source normalization and project-policy authority have independent host gates. Installation or one successful probe does not enable all of them.
+- Capture completeness, recovery qualification, strong cross-source normalization and project-policy authority have independent host gates. Installation or one successful probe does not enable all of them.
 - **Complete AutoFull qualification and initial automatic acceptance are not delivered.** Full-auto procedure publication is not yet operational.
 - General experiment-result verification has service-level implementation, not a verified autonomous path for every normal tool result.
 - Real authenticated-host acceptance, model quality, natural method effectiveness and advanced retrieval-quality evaluation are not established by the local test suite.
@@ -124,7 +124,7 @@ Use a non-sensitive test project first. Do not treat recovery bundles as your on
 - `edge/` — zero-DB, zero-HTTP thin edge (`jsonscan`, `semver`, `shelllex`, `wire/{agy,codex,pi}`, `ipc`, `hook`, `mcpstdio`).
 - `storage/` — SQLite wrapper, single-writer store, and SQ8 vector index (`sqlite`, `store`, `vector`).
 - `hosts/` — host adapters, Git identity/trust, ingestion, importing, and recovery barrier (`repo`, `adapter/{agy,codex,pi}`, `ingest`, `importer`, `recovery`).
-- `memory/` — LLM client, 5-stage derivation pipeline, forgetting, procedures, recall, and hybrid search (`llm`, `pipeline/{segment,synthesis,extract,distill,dream,textguard}`, `forgetting`, `procedure`, `recall`, `search`).
+- `memory/` — LLM client, 5-stage derivation pipeline, forgetting, procedures, and hybrid search (`llm`, `pipeline/{segment,synthesis,extract,distill,dream,textguard}`, `forgetting`, `procedure`, `search`).
 - `app/` — application services, daemon, embedded WebUI, and CLI (`governance`, `ops`, `mcp`, `scheduler`, `web`, `daemon`, `cli`).
 - `tests/` — shared `testkit` harness plus smoke, e2e, fuzz, integration, and stress suites.
 - `config/` — full configuration example; `packaging/` — managed integration templates; `fixtures/` — test inputs & golden test vectors; `docs/` — public user and contributor guides.

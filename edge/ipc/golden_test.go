@@ -126,9 +126,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 	jobID := model.NewJobID()
 	recReqID := model.NewRecoveryCaptureRequestID()
 	recBundleID := model.NewRecoveryBundleID()
-	recAppID := model.NewRecoveryApplicationID()
-	laneID := model.NewExecutionLaneID()
-	presentID := model.NewPresentationAttemptID()
 	hex64 := strings.Repeat("a", 64)
 	cfgPath := "/home/user/.codex/config.toml"
 	boundCwd := "/workspace/repo"
@@ -136,26 +133,11 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 	transcriptPath := "/home/user/.codex/sessions/2026/01/01/rollout.jsonl"
 	hasParent := false
 	pendingHash := [32]byte{1, 2, 3}
-	appStatus := RecoveryApplicationApplied
 	diagTrue := true
 	diagVer := uint64(1)
 	diagCount := uint64(5)
 	exportPath := "/home/user/.evertrace/exports/out"
 	revRef := "rev:1"
-
-	snap := model.RecallCueSnapshot{
-		SessionID:             "sess-1",
-		ExecutionLaneID:       laneID,
-		HostLaneKey:           "lane-key",
-		AdapterManifestID:     "codex-v1",
-		RuntimeGeneration:     3,
-		RecallNeedHash:        [32]byte{9, 8, 7},
-		PresentationAttemptID: presentID,
-		ExpiresAtUS:           1_900_000_000_000_000,
-	}
-	if err := snap.Seal(); err != nil {
-		t.Fatalf("seal snapshot: %v", err)
-	}
 
 	commands := []Command{
 		{Kind: CommandHealth},
@@ -165,7 +147,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 		{Kind: CommandRunHostCanary, RunHostCanary: &RunHostCanaryCommand{HostExecutable: "/usr/bin/codex", HostConfig: cfgPath}},
 		{Kind: CommandRunRegisteredHostCanary, RunRegisteredHostCanary: &RunRegisteredHostCanaryCommand{HostID: "codex_installed", HostConfig: &cfgPath}},
 		{Kind: CommandRecoveryBarrier, RecoveryBarrier: &RecoveryBarrierLocator{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: recReqID, PendingRevisionID: rev1}},
-		{Kind: CommandRequestRecovery, RequestRecovery: &RequestRecoveryCommand{RecoveryBundleID: recBundleID, TargetWorktreeInstanceID: wtID, ApplicationKind: RecoveryApplicationPatch}},
 		{Kind: CommandIssueMcpBinding, IssueMcpBinding: &McpBindingIssueCommand{
 			SessionID: "s1", TurnID: "t1", ToolUseID: "u1", AgentID: &agentID, TranscriptPath: &transcriptPath, BoundCwd: &boundCwd,
 			OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}},
@@ -178,8 +159,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 			Input: model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}}, ClientCwd: boundCwd,
 		}},
 		{Kind: CommandMcpReturned, McpReturned: &McpReturnedCommand{RequestID: reqID}},
-		{Kind: CommandRecallCue, RecallCue: &RecallCueCommand{Action: RecallCueAuthorize, Snapshot: snap}},
-		{Kind: CommandRecallCue, RecallCue: &RecallCueCommand{Action: RecallCueOutcome, Snapshot: snap, Outcome: PresentationEmitted}},
 		{Kind: CommandSessionImportAdmin, SessionImportAdmin: &SessionImportAdminCommand{SessionID: "s1", Action: SessionImportQueueImport}},
 		{Kind: CommandHumanGovernance, HumanGovernance: &HumanGovernanceRequest{Operation: HumanGovernanceRead, Read: &HumanReadRequest{Kind: HumanReadState}}},
 		{Kind: CommandHumanGovernance, HumanGovernance: &HumanGovernanceRequest{Operation: HumanGovernanceRead, Read: &HumanReadRequest{Kind: HumanReadDiagnostics}}},
@@ -245,7 +224,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 		{Kind: ResponseConfigDocument, ConfigDocument: &ConfigDocumentResponse{Source: "config_version = 1\n", FileHash: hex64, ActiveHash: hex64}},
 		{Kind: ResponseHostCanary, HostCanary: &HostCanaryDiagnostic{Status: HostCanaryObserved, NativeDeliveryObserved: true, McpClaimConsumed: true}},
 		{Kind: ResponseRecoveryTerminal, RecoveryTerminal: &RecoveryTerminalResponse{RecoveryCaptureRequestID: recReqID, PendingRevisionID: rev1, TerminalRevisionID: rev2, Status: RecoveryRequestComplete, RecoveryBundleID: &recBundleID, DurableTerminalProven: true}},
-		{Kind: ResponseRecoveryAction, RecoveryAction: &RecoveryActionResponse{RecoveryApplicationID: &recAppID, ApplicationStatus: &appStatus, Replayed: false}},
 		{Kind: ResponseMcpBindingIssued, McpBindingIssued: &McpBindingIssuedResponse{BoundWorkspace: "@bound:v1:" + reqID.String(), ExpiresAtUS: 123456}},
 		{Kind: ResponseSessionSourceObserved, SessionSourceObserved: &SessionSourceObservedResponse{Changed: true}},
 		{Kind: ResponseMcpResult, McpResult: &McpResultEnvelope{
@@ -254,8 +232,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 			Warnings: codec.NonNilSlice[string]{}, NextRefs: codec.NonNilSlice[string]{},
 		}},
 		{Kind: ResponseMcpReturned},
-		{Kind: ResponseRecallCue, RecallCue: &RecallCueResponse{Status: RecallCueStatusAuthorized}},
-		{Kind: ResponseRecallCue, RecallCue: &RecallCueResponse{Status: RecallCueStatusOutcomeAccepted}},
 		{Kind: ResponseSessionImportAdmin, SessionImportAdmin: &SessionImportAdminResponse{Status: SessionImportQueued}},
 		{Kind: ResponseSessionImportAdmin, SessionImportAdmin: &SessionImportAdminResponse{Status: SessionImportPartial, Partial: &SessionImportAdminPartial{Changed: 1, Unavailable: 2, Remaining: 3}}},
 		{Kind: ResponseHumanGovernance, HumanGovernance: &HumanGovernanceResponse{Kind: HumanGovRespState, State: &ObjectReadState{Frontier: 42, DataIdentity: ReadDataIdentity{1, 2, 3}, EffectiveConfigHash: hex64}}},

@@ -24,8 +24,6 @@ import (
 	"evertrace/edge/ipc"
 	"evertrace/edge/mcpstdio"
 	"evertrace/edge/wire"
-	"evertrace/memory/procedure"
-	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"evertrace/tests/testkit"
 )
@@ -991,8 +989,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 	epRev := model.NewRevisionID()
 	opID := model.NewOperationID()
 	bindID := model.NewWorkBindingRevisionID()
-	attID := model.NewAttemptID()
-	attRev := model.NewRevisionID()
 	atomID := model.NewAtomID()
 	atomRev := model.NewRevisionID()
 	procID := model.NewProcedureID()
@@ -1011,37 +1007,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		AcceptanceBoundary:      "tests pass",
 		ExpectedStateTransition: "verified",
 	}
-	attRec := procedure.AttemptRecord{
-		AttemptID:          attID,
-		RevisionID:         attRev,
-		RevisionGeneration: 1,
-		TaskID:             taskID,
-		WorkstreamID:       wsID,
-		EpisodeID:          &epID,
-		RepositoryID:       &repoID,
-		WorktreeIDs:        []model.WorktreeID{wtID},
-		ExecutionStatus:    procedure.ExecRunning,
-		AdoptionStatus:     procedure.AdoptionCandidate,
-		Verification:       model.VerifierUnverified,
-		LifecycleStatus:    procedure.AttemptLifecycleActive,
-		StrategyContract:   procedure.StrategyContract{AcceptanceBoundaryRef: "tests pass", ExpectedEffect: "verified"},
-		SourceWatermark:    10,
-	}
-	cp := procedure.WorkCheckpointRecord{
-		EpisodeID:             epID,
-		EpisodeRevisionID:     epRev,
-		SourceWatermark:       10,
-		ActiveAttemptIDs:      []model.AttemptID{attID},
-		AttemptRevisionRefs:   []procedure.CheckpointAttemptRef{{AttemptID: attID, RevisionID: attRev}},
-		PhaseContract:         phase,
-		OpenLoops:             []string{},
-		VerifierState:         model.VerifierUnverified,
-		VerifierRefs:          []string{},
-		CreatedReason:         model.CheckpointManual,
-		ContinuationCandidate: false,
-		AlgorithmRevision:     1,
-	}
-	cpKey := cp.StableKey()
 
 	ep := model.WorkEpisode{
 		EpisodeID:                  epID,
@@ -1058,7 +1023,7 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		BoundaryStatus:             model.BoundaryProvisional,
 		SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
 		CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-		CheckpointRefs:             codec.NonNilSlice[string]{cpKey},
+		CheckpointRefs:             codec.NonNilSlice[string]{},
 		SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
 		SourceWatermark:            10,
 	}
@@ -1166,23 +1131,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		}); err != nil {
 			return err
 		}
-		laneJSON, _ := json.Marshal(map[string]any{
-			"execution_lane_id":    laneID.String(),
-			"host_session_id":      sessionID,
-			"agent_id":             agentID,
-			"host_lane_key":        "main",
-			"status":               "active",
-			"adapter_manifest_ids": []string{"codex-local-v1"},
-			"operation_ids":        []string{opID.String()},
-		})
-		if err := tx.UpsertCaptureLane(store.CaptureLane{
-			ExecutionLaneID: laneID.String(),
-			LaneRevision:    1,
-			Status:          "active",
-			LaneJSON:        string(laneJSON),
-		}); err != nil {
-			return err
-		}
 		taskJSON, _ := json.Marshal(map[string]any{
 			"task_id":           taskStr,
 			"revision_id":       taskRev.String(),
@@ -1240,30 +1188,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 			IngestedAtUS:    nowUS,
 			PayloadJSON:     string(epJSON),
 		}, sessionID); err != nil {
-			return err
-		}
-		attJSON, _ := json.Marshal(attRec)
-		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-			RevisionID:      attRev.String(),
-			AttemptID:       attID.String(),
-			IsCurrent:       true,
-			TaskID:          taskStr,
-			WorkstreamID:    wsStr,
-			EpisodeID:       &epStr,
-			RepositoryID:    &repoStr,
-			WorktreeID:      &wtStr,
-			LifecycleStatus: "active",
-			Actionable:      true,
-			PayloadJSON:     string(attJSON),
-		}); err != nil {
-			return err
-		}
-		cpJSON, _ := json.Marshal(cp)
-		if err := tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
-			CheckpointKey:     cpKey,
-			EpisodeRevisionID: epRev.String(),
-			PayloadJSON:       string(cpJSON),
-		}); err != nil {
 			return err
 		}
 		bindJSON, _ := json.Marshal(map[string]any{
@@ -1437,33 +1361,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		return out.HookSpecificOutput.UpdatedInput.Workspace
 	}
 
-	readUsageStages := func() []model.ProcedureUsageStage {
-		t.Helper()
-		conn, err := sqlite.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 1000)
-		if err != nil {
-			t.Fatalf("OpenReadOnlyNoFollow: %v", err)
-		}
-		defer conn.Close()
-		stmt, _, err := conn.Prepare(`SELECT payload_json FROM procedure_usages WHERE procedure_revision_id = ? AND is_current = 1 ORDER BY updated_seq ASC`)
-		if err != nil {
-			t.Fatalf("prepare procedure_usages: %v", err)
-		}
-		defer stmt.Close()
-		stmt.BindText(1, procRev.String())
-		var stages []model.ProcedureUsageStage
-		for stmt.Step() {
-			var u model.ProcedureUsageRevision
-			if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &u); err != nil {
-				t.Fatalf("unmarshal procedure_usage: %v", err)
-			}
-			stages = append(stages, u.Stage)
-		}
-		if err := stmt.Err(); err != nil {
-			t.Fatalf("query procedure_usages: %v", err)
-		}
-		return stages
-	}
-
 	boundBroken := issueBoundWorkspace("tool-broken-pipe", "search", canaryToken)
 	{
 		cmd := exec.Command(bins.Require(t, "evertrace-mcp"), "--config", env.ConfigPath, "--mcp")
@@ -1509,12 +1406,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		if err := cmd.Wait(); err == nil {
 			t.Fatal("expected non-zero exit when stdout pipe is broken")
 		}
-	}
-
-	stagesAfterBroken := readUsageStages()
-	if len(stagesAfterBroken) != 1 || stagesAfterBroken[0] != model.UsageStageRouted {
-		t.Fatalf("after broken stdout pipe, procedure_usages stages = %v, want [%s]",
-			stagesAfterBroken, model.UsageStageRouted)
 	}
 
 	boundOK := issueBoundWorkspace("tool-healthy-flush", "search", canaryToken)
@@ -1575,12 +1466,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 	}
 	if getBody.IsError || getBody.StructuredContent.Status != ipc.McpStatusOk || len(getBody.StructuredContent.Items.Evidence) == 0 {
 		t.Fatalf("unexpected get envelope: %+v", getBody.StructuredContent)
-	}
-
-	stagesAfterFlush := readUsageStages()
-	if len(stagesAfterFlush) != 1 || stagesAfterFlush[0] != model.UsageStageReturned {
-		t.Fatalf("after healthy stdout flush, procedure_usages stages=%v, want [%s]",
-			stagesAfterFlush, model.UsageStageReturned)
 	}
 
 	health, err := daemonProc.Health(context.Background())

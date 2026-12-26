@@ -294,60 +294,6 @@ func (c *LocalClient) ObserveSessionSource(ctx context.Context, req ObserveSessi
 	return *resp.SessionSourceObserved, nil
 }
 
-// RecallCueSession runs Authorize -> emit -> Outcome on one connection; returns true iff emitted and accepted.
-func (c *LocalClient) RecallCueSession(
-	ctx context.Context,
-	snap model.RecallCueSnapshot,
-	emit func(model.RecallCueSnapshot) PresentationAttemptState,
-) (bool, error) {
-	if err := snap.Validate(); err != nil {
-		return false, err
-	}
-	authResp, err := c.Call(ctx, model.NewRequestID(), Command{
-		Kind: CommandRecallCue,
-		RecallCue: &RecallCueCommand{
-			Action:   RecallCueAuthorize,
-			Snapshot: snap,
-		},
-	})
-	if err != nil {
-		if _, ok := ErrorCodeOf(err); ok {
-			return false, fmt.Errorf("%w: %v", ErrNotAdmitted, err)
-		}
-		return false, err
-	}
-	if authResp.Kind != ResponseRecallCue || authResp.RecallCue == nil || authResp.RecallCue.Status != RecallCueStatusAuthorized {
-		return false, ErrUnexpectedMessage
-	}
-
-	nowUS := time.Now().UnixMicro()
-	var outcome PresentationAttemptState
-	if snap.ExpiresAtUS > nowUS && emit != nil {
-		outcome = emit(snap)
-	} else {
-		outcome = PresentationFailedPreEmit
-	}
-	if !outcome.IsValidHookOutcome() {
-		return false, model.NewError(model.ErrorInvalidInput, "invalid recall cue hook outcome")
-	}
-
-	outResp, err := c.Call(ctx, model.NewRequestID(), Command{
-		Kind: CommandRecallCue,
-		RecallCue: &RecallCueCommand{
-			Action:   RecallCueOutcome,
-			Snapshot: snap,
-			Outcome:  outcome,
-		},
-	})
-	if err != nil {
-		return false, err
-	}
-	if outResp.Kind != ResponseRecallCue || outResp.RecallCue == nil || outResp.RecallCue.Status != RecallCueStatusOutcomeAccepted {
-		return false, ErrUnexpectedMessage
-	}
-	return outcome == PresentationEmitted, nil
-}
-
 // HoldWebLease acquires an in-process WebUI HTTP lease; the returned channel signals daemon stop/EOF,
 // and Close releases the lease.
 func (c *LocalClient) HoldWebLease(

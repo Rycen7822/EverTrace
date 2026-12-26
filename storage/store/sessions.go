@@ -342,10 +342,6 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 				` JOIN work_episodes ep_t ON ep_t.episode_id = es_t.episode_id AND ep_t.is_current = 1` +
 				` WHERE ep_t.task_id = ? AND es_t.session_id = s.session_id)`,
 			`EXISTS (` +
-				`SELECT 1 FROM work_attempts wa_t` +
-				` JOIN episode_sessions es_a ON es_a.episode_id = wa_t.episode_id` +
-				` WHERE wa_t.task_id = ? AND wa_t.episode_id IS NOT NULL AND es_a.session_id = s.session_id)`,
-			`EXISTS (` +
 				`SELECT 1 FROM work_bindings wb_t` +
 				` JOIN episode_sessions es_b ON es_b.episode_id = wb_t.episode_id` +
 				` WHERE wb_t.primary_task_id = ? AND wb_t.episode_id IS NOT NULL AND es_b.session_id = s.session_id)`,
@@ -359,7 +355,7 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 				` WHERE sd_t.task_id = ?` +
 				` AND sd_t.source_instance_id = COALESCE(s.source_instance_id, s.source_key))`,
 		}
-		args = append(args, q.TaskID, q.TaskID, q.TaskID, q.TaskID, q.TaskID, q.TaskID)
+		args = append(args, q.TaskID, q.TaskID, q.TaskID, q.TaskID, q.TaskID)
 		reqInsts, reqSesses, rErr := r.resolveTaskRequestRootSources(q.TaskID)
 		if rErr != nil {
 			return nil, rErr
@@ -812,97 +808,4 @@ func (r *ReadTx) ListSourceArchiveRecords(q SourceArchiveRecordsQuery) ([]Source
 		ORDER BY sr.source_sequence ASC, sr.source_receipt_id ASC
 		LIMIT ?
 	`, limit, func(stmt *sqlite3.Stmt) (SourceRecord, error) { return ScanSourceRecord(stmt), nil }, args...)
-}
-
-type PassiveSourceRecentItem struct {
-	Kind         string
-	ID           string
-	RepositoryID *string
-	UpdatedSeq   int64
-	PayloadJSON  string
-}
-
-func (r *ReadTx) ListPassiveSourceRecent(repositoryID string, limit int) ([]PassiveSourceRecentItem, bool, error) {
-	if limit <= 0 || limit > 32 {
-		limit = 32
-	}
-	var repoFilterRec, repoFilterDig string
-	var args []any
-	if repositoryID != "" {
-		repoFilterRec = ` AND sr.repository_id = ?`
-		repoFilterDig = ` AND sd.repository_id = ?`
-	}
-
-	q := `
-		SELECT kind, id, repository_id, updated_seq, payload_json FROM (
-			SELECT 'source_record' AS kind, sr.source_receipt_id AS id, sr.repository_id, sr.updated_seq, sr.receipt_json AS payload_json
-			FROM source_records sr
-			WHERE (sr.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = sr.repository_id))` + repoFilterRec + `
-			UNION ALL
-			SELECT 'semantic_digest' AS kind, sd.semantic_digest_id AS id, sd.repository_id, sd.updated_seq, sd.payload_json
-			FROM semantic_digests sd
-			WHERE (sd.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = sd.repository_id))` + repoFilterDig + `
-		)
-		ORDER BY updated_seq DESC, id DESC
-		LIMIT ?
-	`
-	if repositoryID != "" {
-		args = append(args, repositoryID, repositoryID)
-	}
-	args = append(args, int64(limit+1))
-
-	return queryPage(r.conn, q, limit, func(stmt *sqlite3.Stmt) (PassiveSourceRecentItem, error) {
-		return PassiveSourceRecentItem{
-			Kind:         stmt.ColumnText(0),
-			ID:           stmt.ColumnText(1),
-			RepositoryID: scanNullText(stmt, 2),
-			UpdatedSeq:   stmt.ColumnInt64(3),
-			PayloadJSON:  stmt.ColumnText(4),
-		}, nil
-	}, args...)
-}
-
-func (tx *Tx) UpsertCaptureLane(lane CaptureLane) error {
-	seq := lane.UpdatedSeq
-	if seq == 0 {
-		seq = tx.seq
-	}
-	return execSQL(tx.conn, `
-		INSERT INTO capture_lanes (
-			execution_lane_id, lane_revision, status, actionable,
-			latest_receipt_rev_id, receipt_actionable, updated_seq, lane_json, receipt_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(execution_lane_id) DO UPDATE SET
-			lane_revision         = excluded.lane_revision,
-			status                = excluded.status,
-			actionable            = excluded.actionable,
-			latest_receipt_rev_id = excluded.latest_receipt_rev_id,
-			receipt_actionable    = excluded.receipt_actionable,
-			updated_seq           = excluded.updated_seq,
-			lane_json             = excluded.lane_json,
-			receipt_json          = excluded.receipt_json
-	`, lane.ExecutionLaneID, lane.LaneRevision, lane.Status, lane.Actionable,
-		lane.LatestReceiptRevID, lane.ReceiptActionable, seq, lane.LaneJSON, lane.ReceiptJSON)
-}
-
-func (tx *Tx) UpsertCaptureGap(gap CaptureGap) error {
-	seq := gap.UpdatedSeq
-	if seq == 0 {
-		seq = tx.seq
-	}
-	return execSQL(tx.conn, `
-		INSERT INTO capture_gaps (
-			marker_id, source_instance_id, source_revision, session_ref,
-			reconciled, reconciliation_revision, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(marker_id) DO UPDATE SET
-			source_instance_id      = excluded.source_instance_id,
-			source_revision         = excluded.source_revision,
-			session_ref             = excluded.session_ref,
-			reconciled              = excluded.reconciled,
-			reconciliation_revision = excluded.reconciliation_revision,
-			updated_seq             = excluded.updated_seq,
-			payload_json            = excluded.payload_json
-	`, gap.MarkerID, gap.SourceInstanceID, gap.SourceRevision, gap.SessionRef,
-		gap.Reconciled, gap.ReconciliationRevision, seq, gap.PayloadJSON)
 }

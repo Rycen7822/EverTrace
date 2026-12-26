@@ -250,9 +250,9 @@ Without a reliable current binding, use an actual repository/worktree ID or an e
 {"action":"get","workspace":"path_hint:/absolute/path/to/project","input":"<object_ref returned by search>"}
 ```
 
-`@due` 是保留的主动召回输入，仅在宿主提供相应 cue 且独立能力门、绑定和权限都满足时使用；不要用它测试普通关键词搜索。无可靠绑定时，显式范围普通读取仍需满足对应来源/信任条件，并非全库搜索后门。
+无可靠绑定时，显式范围普通读取仍需满足对应来源/信任条件，并非全库搜索后门。
 
-`@due` is reserved for active recall when a host cue and the independent gate/binding/permissions allow it. Do not use it as a general search test. Explicit-scope reads still require source access and trust; they are not a full-database bypass.
+Explicit-scope reads still require source access and trust; they are not a full-database bypass.
 
 `add`/`organize` 接受显式声明或整理提议，使用固定格式。人工接受和删除是单独操作，Web 写操作仍在接入。
 

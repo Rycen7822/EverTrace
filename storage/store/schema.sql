@@ -212,30 +212,6 @@ CREATE INDEX idx_source_records_suppression
 CREATE INDEX idx_source_records_cas
   ON source_records (cas_ref) WHERE archive_mode <> 'external_indexed';
 
-CREATE TABLE capture_lanes (
-  execution_lane_id       TEXT PRIMARY KEY,
-  lane_revision           INTEGER NOT NULL,
-  status                  TEXT NOT NULL,
-  actionable              INTEGER NOT NULL DEFAULT 0 CHECK (actionable IN (0, 1)),
-  latest_receipt_rev_id   TEXT,
-  receipt_actionable      INTEGER NOT NULL DEFAULT 0 CHECK (receipt_actionable IN (0, 1)),
-  updated_seq             INTEGER NOT NULL,
-  lane_json               TEXT NOT NULL,
-  receipt_json            TEXT
-);
-
-CREATE TABLE capture_gaps (
-  marker_id               TEXT PRIMARY KEY,
-  source_instance_id      TEXT,
-  source_revision         TEXT,
-  session_ref             TEXT NOT NULL,
-  reconciled              INTEGER NOT NULL DEFAULT 0 CHECK (reconciled IN (0, 1)),
-  reconciliation_revision INTEGER NOT NULL,
-  updated_seq             INTEGER NOT NULL,
-  payload_json            TEXT NOT NULL
-);
-CREATE INDEX idx_capture_gaps_session ON capture_gaps (session_ref, reconciled);
-
 CREATE TABLE tasks (
   revision_id      TEXT PRIMARY KEY,
   task_id          TEXT NOT NULL,
@@ -299,61 +275,6 @@ CREATE TABLE episode_sessions (
   source_watermark INTEGER NOT NULL,
   PRIMARY KEY (session_id, source_watermark, episode_id)
 ) WITHOUT ROWID;
-
-CREATE TABLE work_attempts (
-  revision_id              TEXT PRIMARY KEY,
-  attempt_id               TEXT NOT NULL,
-  is_current               INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  task_id                  TEXT NOT NULL,
-  workstream_id            TEXT NOT NULL,
-  episode_id               TEXT,
-  repository_id            TEXT,
-  worktree_id              TEXT,
-  resumes_from_attempt_id  TEXT,
-  lifecycle_status         TEXT NOT NULL,
-  actionable               INTEGER NOT NULL DEFAULT 0 CHECK (actionable IN (0, 1)),
-  updated_seq              INTEGER NOT NULL,
-  payload_json             TEXT NOT NULL
-);
-CREATE UNIQUE INDEX idx_attempts_current ON work_attempts (attempt_id) WHERE is_current = 1;
-CREATE INDEX idx_attempts_task           ON work_attempts (task_id) WHERE is_current = 1;
-
-CREATE TABLE work_checkpoints (
-  checkpoint_key      TEXT PRIMARY KEY,
-  episode_revision_id TEXT NOT NULL,
-  updated_seq         INTEGER NOT NULL,
-  payload_json        TEXT NOT NULL
-);
-CREATE INDEX idx_work_checkpoints_ep ON work_checkpoints (episode_revision_id, updated_seq DESC);
-
-CREATE TABLE work_artifacts (
-  revision_id      TEXT PRIMARY KEY,
-  work_artifact_id TEXT NOT NULL,
-  is_current       INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  payload_status   TEXT NOT NULL,
-  content_blob_ref TEXT,
-  repository_id    TEXT,
-  worktree_id      TEXT,
-  task_id          TEXT,
-  created_at_us    INTEGER NOT NULL,
-  updated_seq      INTEGER NOT NULL,
-  payload_json     TEXT NOT NULL
-);
-CREATE UNIQUE INDEX idx_artifacts_current ON work_artifacts (work_artifact_id) WHERE is_current = 1;
-CREATE INDEX idx_artifacts_cas            ON work_artifacts (content_blob_ref) WHERE content_blob_ref IS NOT NULL;
-
-CREATE TABLE result_evidence (
-  revision_id        TEXT PRIMARY KEY,
-  result_evidence_id TEXT NOT NULL,
-  is_current         INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  attempt_id         TEXT NOT NULL,
-  completeness       TEXT NOT NULL,
-  created_at_us      INTEGER NOT NULL,
-  updated_seq        INTEGER NOT NULL,
-  payload_json       TEXT NOT NULL
-);
-CREATE UNIQUE INDEX idx_results_current ON result_evidence (result_evidence_id) WHERE is_current = 1;
-CREATE INDEX idx_results_attempt        ON result_evidence (attempt_id) WHERE is_current = 1;
 
 CREATE TABLE work_bindings (
   record_id              TEXT PRIMARY KEY,
@@ -503,39 +424,6 @@ CREATE TABLE procedure_state_events (
 );
 CREATE INDEX idx_proc_state_rev ON procedure_state_events (procedure_revision_id, updated_seq DESC);
 
-CREATE TABLE procedure_usages (
-  usage_revision_id     TEXT PRIMARY KEY,
-  procedure_usage_id    TEXT NOT NULL,
-  procedure_revision_id TEXT NOT NULL,
-  is_current            INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  task_id               TEXT NOT NULL,
-  workstream_id         TEXT NOT NULL,
-  repository_id         TEXT,
-  worktree_id           TEXT,
-  outcome_supported     TEXT NOT NULL,
-  updated_seq           INTEGER NOT NULL,
-  payload_json          TEXT NOT NULL
-);
-CREATE UNIQUE INDEX idx_proc_usages_current ON procedure_usages (procedure_usage_id) WHERE is_current = 1;
-CREATE INDEX idx_proc_usages_by_rev         ON procedure_usages (procedure_revision_id, usage_revision_id DESC);
-
-CREATE TABLE procedure_negative_evidence (
-  negative_evidence_id  TEXT PRIMARY KEY,
-  procedure_revision_id TEXT NOT NULL,
-  task_id               TEXT NOT NULL,
-  repository_id         TEXT,
-  worktree_id           TEXT,
-  level                 TEXT NOT NULL,
-  review_status         TEXT NOT NULL DEFAULT 'pending',
-  latest_review_id      TEXT,
-  updated_seq           INTEGER NOT NULL,
-  payload_json          TEXT NOT NULL,
-  latest_review_json    TEXT
-);
-CREATE INDEX idx_proc_neg_rev    ON procedure_negative_evidence (procedure_revision_id, review_status);
-CREATE INDEX idx_proc_neg_action ON procedure_negative_evidence (updated_seq DESC, negative_evidence_id DESC)
-  WHERE review_status = 'pending';
-
 CREATE TABLE proposals (
   proposal_revision_id  TEXT PRIMARY KEY,
   proposal_id           TEXT NOT NULL,
@@ -621,50 +509,6 @@ CREATE TABLE relations (
 ) WITHOUT ROWID;
 CREATE INDEX idx_relations_target ON relations (relation_kind, target_id, source_id);
 CREATE INDEX idx_relations_source ON relations (source_id, relation_kind, target_id);
-
-CREATE TABLE recall_triggers (
-  contract_id          TEXT PRIMARY KEY,
-  source_revision_id   TEXT NOT NULL,
-  repository_id        TEXT,
-  worktree_id          TEXT,
-  task_id              TEXT,
-  support_state        TEXT,
-  source_watermark     INTEGER NOT NULL,
-  payload_json         TEXT NOT NULL
-);
-CREATE INDEX idx_recall_triggers_rev ON recall_triggers (source_revision_id);
-
-CREATE TABLE recall_needs (
-  recall_need_id                 TEXT PRIMARY KEY,
-  revision_id                    TEXT NOT NULL,
-  session_id                     TEXT NOT NULL,
-  execution_lane_id              TEXT NOT NULL,
-  task_id                        TEXT NOT NULL,
-  workstream_id                  TEXT NOT NULL,
-  episode_revision_id            TEXT NOT NULL,
-  repository_id                  TEXT,
-  worktree_id                    TEXT,
-  obligation_state               TEXT NOT NULL,
-  delivery_state                 TEXT NOT NULL,
-  agent_response                 TEXT NOT NULL,
-  active_presentation_attempt_id TEXT,
-  active_retrieval_request_id    TEXT,
-  updated_seq                    INTEGER NOT NULL,
-  payload_json                   TEXT NOT NULL
-);
-CREATE INDEX idx_recall_needs_active  ON recall_needs (obligation_state, delivery_state, agent_response);
-CREATE INDEX idx_recall_needs_episode ON recall_needs (episode_revision_id);
-
-CREATE TABLE recall_ledger_events (
-  event_seq          INTEGER PRIMARY KEY AUTOINCREMENT,
-  recall_need_id     TEXT NOT NULL,
-  event_kind         TEXT NOT NULL,
-  retirement_reason  TEXT,
-  occurred_at_us     INTEGER NOT NULL,
-  source_seq         INTEGER NOT NULL,
-  payload_json       TEXT NOT NULL
-);
-CREATE INDEX idx_recall_ledger_by_need ON recall_ledger_events (recall_need_id, source_seq ASC);
 
 -- Must remain a ROWID table: search_fts joins and syncs via search_docs.rowid.
 CREATE TABLE search_docs (

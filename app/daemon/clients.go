@@ -82,14 +82,6 @@ func (c *dynamicSemanticClient) DeriveEpisodeSummary(ctx context.Context, in llm
 	return cur.DeriveEpisodeSummary(ctx, in, admit)
 }
 
-func (c *dynamicSemanticClient) ExtractAssets(ctx context.Context, in llm.AssetExtractionInput, maxOut uint64, admit llm.AdmissionFunc) (llm.AssetExtractionOutput, llm.Usage, error) {
-	cur := c.current.Load()
-	if cur == nil {
-		return llm.AssetExtractionOutput{}, llm.Usage{}, llm.ErrDisabled
-	}
-	return cur.ExtractAssets(ctx, in, maxOut, admit)
-}
-
 func (c *dynamicSemanticClient) ReconcileAssets(ctx context.Context, in llm.AssetReconcileInput, maxOut uint64, admit llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
 	cur := c.current.Load()
 	if cur == nil {

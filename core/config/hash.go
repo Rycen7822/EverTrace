@@ -212,10 +212,6 @@ func canonicalValue(cfg *ConfigFile) (canonical.Value, error) {
 			canonical.Entry("include_paths", canonicalStrings(cfg.SessionImport.IncludePaths)),
 			canonical.Entry("exclude_paths", canonicalStrings(cfg.SessionImport.ExcludePaths)),
 		)),
-		canonical.Entry("capture", canonical.Map(
-			canonical.Entry("preview_bytes", canonical.Uint64(uint64(cfg.Capture.PreviewBytes))),
-			canonical.Entry("inline_payload_bytes", canonical.Uint64(uint64(cfg.Capture.InlinePayloadBytes))),
-		)),
 		canonical.Entry("recovery", canonical.Map(
 			canonical.Entry("capture_timeout", canonical.String(cfg.Recovery.CaptureTimeout.CanonicalLiteral())),
 			canonical.Entry("max_bundle_mib", canonical.Uint64(uint64(cfg.Recovery.MaxBundleMiB))),

@@ -114,7 +114,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		return uint32(opsUint64(n))
 	}
 
-	closure, err := maintCollectRepoClosure(rx, repoStr)
+	closure, err := store.CollectRepoTaskClosure(rx, repoStr)
 	if err != nil {
 		return nil, err
 	}
@@ -123,12 +123,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 	evCnt := countQ(`SELECT COUNT(*) FROM source_records WHERE repository_id = ?`, repoStr)
 	wsCnt := countQ(`SELECT COUNT(DISTINCT workstream_id) FROM workstreams WHERE repository_id = ?`, repoStr)
 	epCnt := countQ(`SELECT COUNT(DISTINCT episode_id) FROM work_episodes WHERE repository_id = ?`, repoStr)
-	attCnt := countQ(`SELECT COUNT(DISTINCT attempt_id) FROM work_attempts WHERE repository_id = ?`, repoStr)
-	resEvCnt := countQ(`SELECT COUNT(DISTINCT re.result_evidence_id) FROM result_evidence re JOIN work_attempts wa ON wa.attempt_id = re.attempt_id WHERE wa.repository_id = ?`, repoStr)
-	artCnt := countQ(`SELECT COUNT(DISTINCT work_artifact_id) FROM work_artifacts WHERE repository_id = ?`, repoStr)
 	recCnt := countQ(`SELECT COUNT(*) FROM recovery_bundles WHERE repository_id = ?`, repoStr)
-	recallTrigCnt := countQ(`SELECT COUNT(*) FROM recall_triggers WHERE repository_id = ?`, repoStr)
-	recallNeedCnt := countQ(`SELECT COUNT(*) FROM recall_needs WHERE repository_id = ?`, repoStr)
 	if qErr != nil {
 		return nil, qErr
 	}
@@ -151,8 +146,8 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		rID := stmt.ColumnText(2)
 		wID := stmt.ColumnText(3)
 		tID := stmt.ColumnText(4)
-		_, wtMatch := closure.repoWorktrees[wID]
-		_, taskMatch := closure.repoTasks[tID]
+		_, wtMatch := closure.Worktrees[wID]
+		_, taskMatch := closure.Tasks[tID]
 		if rID == repoStr || (rID == "" && ((wID != "" && wtMatch) || (tID != "" && taskMatch))) {
 			atomIDSet[aID] = struct{}{}
 			addTarget(aID)
@@ -170,7 +165,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		revID := stmt.ColumnText(1)
 		rID := stmt.ColumnText(2)
 		wID := stmt.ColumnText(3)
-		_, wtMatch := closure.repoWorktrees[wID]
+		_, wtMatch := closure.Worktrees[wID]
 		if rID == repoStr || (rID == "" && wID != "" && wtMatch) {
 			procIDSet[pID] = struct{}{}
 			addTarget(pID)
@@ -190,9 +185,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 
 	repoCAS, err := opsQueryStrings(conn, `
 		SELECT DISTINCT cas_ref FROM source_records WHERE repository_id = ? AND archive_mode <> 'external_indexed' AND cas_ref <> ''
-		UNION
-		SELECT DISTINCT content_blob_ref FROM work_artifacts WHERE repository_id = ? AND content_blob_ref IS NOT NULL AND content_blob_ref <> ''
-	`, repoStr, repoStr)
+	`, repoStr)
 	if err != nil {
 		return nil, err
 	}
@@ -201,12 +194,8 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 	hasReclaim := false
 	for _, ref := range repoCAS {
 		otherCnt, err := opsQuerySingleInt64(conn, `
-			SELECT (
-				SELECT COUNT(*) FROM source_records WHERE cas_ref = ? AND (repository_id IS NULL OR repository_id <> ?)
-			) + (
-				SELECT COUNT(*) FROM work_artifacts WHERE content_blob_ref = ? AND (repository_id IS NULL OR repository_id <> ?)
-			)
-		`, ref, repoStr, ref, repoStr)
+			SELECT COUNT(*) FROM source_records WHERE cas_ref = ? AND (repository_id IS NULL OR repository_id <> ?)
+		`, ref, repoStr)
 		if err != nil {
 			return nil, err
 		}
@@ -231,12 +220,12 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 	}
 
 	repoGlobalDepCnt, err := maintCountRepoDerivedGlobalDeps(
-		conn, repoStr, closure.repoWorktrees, closure.repoTasks,
+		conn, repoStr, closure.Worktrees, closure.Tasks,
 	)
 	if err != nil {
 		return nil, err
 	}
-	crossScopeCnt := uint32(len(closure.crossScopeTasks))
+	crossScopeCnt := uint32(len(closure.CrossScopeTasks))
 	relCnt := countQ(`SELECT COUNT(*) FROM relations WHERE source_id = ? OR target_id = ?`, repoStr, repoStr)
 	if qErr != nil {
 		return nil, qErr
@@ -259,13 +248,13 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		RepositoryDerivedGlobalDependencyCount: repoGlobalDepCnt,
 		AffectedSessionCount:                   sessCnt,
 		AffectedEvidenceReceiptCaptureCount:    evCnt,
-		AffectedWorkCount:                      wsCnt + epCnt + attCnt,
+		AffectedWorkCount:                      wsCnt + epCnt,
 		AffectedAtomCount:                      atomCnt,
 		AffectedProcedureCount:                 procCnt,
-		AffectedResultEvidenceCount:            resEvCnt,
-		AffectedArtifactCount:                  artCnt,
+		AffectedResultEvidenceCount:            0,
+		AffectedArtifactCount:                  0,
 		AffectedRecoveryCount:                  recCnt,
-		AffectedRecallDerivedCount:             recallTrigCnt + recallNeedCnt,
+		AffectedRecallDerivedCount:             0,
 		RelationshipOnlyCount:                  relCnt,
 		EstimatedReclaimableBytes:              estBytes,
 		Blockers:                               blockers,
@@ -318,288 +307,6 @@ func (s maintScopeInfo) isLocalToRepo(repoStr string, repoWorktrees, repoTasks m
 	default:
 		return false
 	}
-}
-
-type maintRepoClosure struct {
-	repoWorktrees   map[string]struct{}
-	repoTasks       map[string]struct{}
-	crossScopeTasks map[string]struct{}
-}
-
-func maintCollectRepoClosure(rx *store.ReadTx, repoStr string) (*maintRepoClosure, error) {
-	conn := rx.Conn()
-	repoWorktrees := make(map[string]struct{})
-	if err := govForEachRow(conn, `
-		SELECT DISTINCT worktree_id FROM worktrees WHERE repository_id = ?
-	`, func(stmt *sqlite3.Stmt) error {
-		if id := stmt.ColumnText(0); id != "" {
-			repoWorktrees[id] = struct{}{}
-		}
-		return nil
-	}, repoStr); err != nil {
-		return nil, err
-	}
-
-	repoTasks := make(map[string]struct{})
-	addTask := func(id string) {
-		if id != "" {
-			repoTasks[id] = struct{}{}
-		}
-	}
-
-	if err := govForEachRow(conn, `
-		SELECT DISTINCT task_id FROM workstreams
-		 WHERE repository_id = ?
-		    OR ((repository_id IS NULL OR repository_id = ?)
-		        AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
-		UNION
-		SELECT DISTINCT task_id FROM work_episodes
-		 WHERE repository_id = ?
-		    OR ((repository_id IS NULL OR repository_id = ?)
-		        AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
-		    OR workstream_id IN (
-		        SELECT workstream_id FROM workstreams
-		        WHERE repository_id = ?
-		           OR ((repository_id IS NULL OR repository_id = ?)
-		               AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
-		    )
-		UNION
-		SELECT DISTINCT task_id FROM work_attempts
-		 WHERE repository_id = ?
-		    OR ((repository_id IS NULL OR repository_id = ?)
-		        AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
-		    OR workstream_id IN (
-		        SELECT workstream_id FROM workstreams
-		        WHERE repository_id = ?
-		           OR ((repository_id IS NULL OR repository_id = ?)
-		               AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
-		    )
-		UNION
-		SELECT DISTINCT task_id FROM work_artifacts
-		 WHERE task_id IS NOT NULL
-		   AND (repository_id = ?
-		        OR ((repository_id IS NULL OR repository_id = ?)
-		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
-		UNION
-		SELECT DISTINCT primary_task_id FROM work_bindings
-		 WHERE primary_task_id IS NOT NULL
-		   AND (repository_id = ?
-		        OR ((repository_id IS NULL OR repository_id = ?)
-		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
-		        OR primary_workstream_id IN (
-		            SELECT workstream_id FROM workstreams
-		            WHERE repository_id = ?
-		               OR ((repository_id IS NULL OR repository_id = ?)
-		                   AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
-		        ))
-		UNION
-		SELECT DISTINCT task_id FROM atoms
-		 WHERE task_id IS NOT NULL
-		   AND (repository_id = ?
-		        OR ((repository_id IS NULL OR repository_id = ?)
-		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
-		UNION
-		SELECT DISTINCT task_id FROM proposals
-		 WHERE task_id IS NOT NULL
-		   AND (repository_id = ?
-		        OR ((repository_id IS NULL OR repository_id = ?)
-		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
-		UNION
-		SELECT DISTINCT task_id FROM source_records
-		 WHERE task_id IS NOT NULL
-		   AND (repository_id = ?
-		        OR ((repository_id IS NULL OR repository_id = ?)
-		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
-		UNION
-		SELECT DISTINCT task_id FROM semantic_digests
-		 WHERE task_id IS NOT NULL
-		   AND (repository_id = ?
-		        OR ((repository_id IS NULL OR repository_id = ?)
-		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
-		UNION
-		SELECT DISTINCT e.task_id
-		FROM work_episodes e
-		JOIN episode_sessions es ON es.episode_id = e.episode_id
-		JOIN sessions s ON s.session_id = es.session_id
-		WHERE s.resolved_repository_id = ?
-		   OR s.prospective_repository_id = ?
-		   OR s.resolved_worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)
-		   OR s.prospective_worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)
-	`, func(stmt *sqlite3.Stmt) error {
-		addTask(stmt.ColumnText(0))
-		return nil
-	},
-		repoStr, repoStr, repoStr,
-		repoStr, repoStr, repoStr, repoStr, repoStr, repoStr,
-		repoStr, repoStr, repoStr, repoStr, repoStr, repoStr,
-		repoStr, repoStr, repoStr,
-		repoStr, repoStr, repoStr, repoStr, repoStr, repoStr,
-		repoStr, repoStr, repoStr,
-		repoStr, repoStr, repoStr,
-		repoStr, repoStr, repoStr,
-		repoStr, repoStr, repoStr,
-		repoStr, repoStr, repoStr, repoStr,
-	); err != nil {
-		return nil, err
-	}
-
-	if err := govForEachRow(conn, `SELECT task_id, payload_json FROM tasks`, func(stmt *sqlite3.Stmt) error {
-		tid := stmt.ColumnText(0)
-		raw := stmt.ColumnText(1)
-		if tid == "" || raw == "" {
-			return nil
-		}
-		var tp struct {
-			ScopeMemberships []struct {
-				RepositoryInstanceID *string  `json:"repository_instance_id"`
-				RepositoryID         *string  `json:"repository_id"`
-				WorktreeInstanceID   *string  `json:"worktree_instance_id"`
-				WorktreeID           *string  `json:"worktree_id"`
-				WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
-				WorktreeIDs          []string `json:"worktree_ids"`
-			} `json:"scope_memberships"`
-		}
-		if json.Unmarshal([]byte(raw), &tp) != nil {
-			return nil
-		}
-		for _, sm := range tp.ScopeMemberships {
-			if (sm.RepositoryInstanceID != nil && *sm.RepositoryInstanceID == repoStr) ||
-				(sm.RepositoryID != nil && *sm.RepositoryID == repoStr) {
-				addTask(tid)
-				return nil
-			}
-			for _, wPtr := range []*string{sm.WorktreeInstanceID, sm.WorktreeID} {
-				if wPtr != nil {
-					if _, ok := repoWorktrees[*wPtr]; ok {
-						addTask(tid)
-						return nil
-					}
-				}
-			}
-			for _, w := range append(sm.WorktreeInstanceIDs, sm.WorktreeIDs...) {
-				if _, ok := repoWorktrees[w]; ok {
-					addTask(tid)
-					return nil
-				}
-			}
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-
-	purgedRepos := make(map[string]struct{})
-	if err := govForEachRow(conn, `SELECT DISTINCT repository_id FROM scope_purges`, func(stmt *sqlite3.Stmt) error {
-		if id := stmt.ColumnText(0); id != "" {
-			purgedRepos[id] = struct{}{}
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-
-	crossScopeTasks := make(map[string]struct{})
-	checkOtherRepo := func(tid, rid string) bool {
-		if rid == "" || rid == repoStr {
-			return false
-		}
-		if _, purged := purgedRepos[rid]; purged {
-			return false
-		}
-		crossScopeTasks[tid] = struct{}{}
-		return true
-	}
-	checkOtherWt := func(tid, wtID string) (bool, error) {
-		if wtID == "" {
-			return false, nil
-		}
-		repos, err := revResolveWorktreeRepos(rx, wtID)
-		if err != nil {
-			return false, err
-		}
-		for _, r := range repos {
-			if checkOtherRepo(tid, r) {
-				return true, nil
-			}
-		}
-		return false, nil
-	}
-
-	for tid := range repoTasks {
-		repos, err := rx.ResolveTaskControllingRepos(tid)
-		if err != nil {
-			return nil, err
-		}
-		matched := false
-		for _, rid := range repos {
-			if checkOtherRepo(tid, rid) {
-				matched = true
-				break
-			}
-		}
-		if matched {
-			continue
-		}
-		if err := govForEachRow(conn, `
-			SELECT DISTINCT COALESCE(repository_id, ''), COALESCE(worktree_id, '')
-			FROM work_artifacts WHERE task_id = ?
-		`, func(stmt *sqlite3.Stmt) error {
-			if matched {
-				return nil
-			}
-			if checkOtherRepo(tid, stmt.ColumnText(0)) {
-				matched = true
-				return nil
-			}
-			hit, err := checkOtherWt(tid, stmt.ColumnText(1))
-			if hit {
-				matched = true
-			}
-			return err
-		}, tid); err != nil {
-			return nil, err
-		}
-		if matched {
-			continue
-		}
-		if err := govForEachRow(conn, `
-			SELECT DISTINCT COALESCE(s.resolved_repository_id, ''),
-			                COALESCE(s.prospective_repository_id, ''),
-			                COALESCE(s.resolved_worktree_id, ''),
-			                COALESCE(s.prospective_worktree_id, '')
-			FROM work_episodes e
-			JOIN episode_sessions es ON es.episode_id = e.episode_id
-			JOIN sessions s ON s.session_id = es.session_id
-			WHERE e.task_id = ?
-		`, func(stmt *sqlite3.Stmt) error {
-			if matched {
-				return nil
-			}
-			if checkOtherRepo(tid, stmt.ColumnText(0)) || checkOtherRepo(tid, stmt.ColumnText(1)) {
-				matched = true
-				return nil
-			}
-			for _, col := range []int{2, 3} {
-				hit, err := checkOtherWt(tid, stmt.ColumnText(col))
-				if err != nil {
-					return err
-				}
-				if hit {
-					matched = true
-					return nil
-				}
-			}
-			return nil
-		}, tid); err != nil {
-			return nil, err
-		}
-	}
-
-	return &maintRepoClosure{
-		repoWorktrees:   repoWorktrees,
-		repoTasks:       repoTasks,
-		crossScopeTasks: crossScopeTasks,
-	}, nil
 }
 
 func maintCountRepoDerivedGlobalDeps(

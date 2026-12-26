@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -97,7 +96,6 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 		hookOrder    []string
 		backupCalled = make(chan struct{})
 		releaseBk    = make(chan struct{})
-		recallPaused atomic.Bool
 	)
 	bkJobID := model.NewJobID().String()
 	bkJob := store.Job{
@@ -121,13 +119,6 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 				hookMu.Lock()
 				hookOrder = append(hookOrder, "quiesce_recovery")
 				hookMu.Unlock()
-				return nil
-			},
-			PauseRecall: func(context.Context) error {
-				recallPaused.Store(true)
-				hookMu.Lock()
-				hookOrder = append(hookOrder, "pause_recall")
-				hookMu.Unlock()
 				close(backupCalled)
 				<-releaseBk
 				return nil
@@ -135,13 +126,6 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 			ResumeRecovery: func(context.Context) error {
 				hookMu.Lock()
 				hookOrder = append(hookOrder, "resume_recovery")
-				hookMu.Unlock()
-				return nil
-			},
-			ResumeRecall: func(context.Context) error {
-				recallPaused.Store(false)
-				hookMu.Lock()
-				hookOrder = append(hookOrder, "resume_recall")
 				hookMu.Unlock()
 				return nil
 			},
@@ -174,9 +158,6 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 	}
 	releaseInFlight()
 	<-backupCalled
-	if !recallPaused.Load() {
-		t.Fatal("recall must be paused during quiesced backup")
-	}
 	close(releaseBk)
 	if err := <-tickErr; err != nil {
 		t.Fatalf("quiesced backup tick: %v", err)
@@ -184,7 +165,7 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 	hookMu.Lock()
 	gotHooks := strings.Join(hookOrder, "->")
 	hookMu.Unlock()
-	if gotHooks != "quiesce_recovery->pause_recall->resume_recovery->resume_recall" {
+	if gotHooks != "quiesce_recovery->resume_recovery" {
 		t.Fatalf("unexpected barrier hook sequence: %s", gotHooks)
 	}
 
@@ -218,23 +199,7 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 		j.Attempt = 3
 		j.LeaseUntilUS = &leaseUntil
 		j.BackoffUntilUS = &backoffUntil
-		if err := tx.UpsertJob(j); err != nil {
-			return err
-		}
-		if err := tx.UpsertRecallNeed(store.RecallNeed{
-			RecallNeedID: "need:claimed-bak", RevisionID: "nrev:claimed", SessionID: "s-bak",
-			ExecutionLaneID: "lane:1", TaskID: "task:1", WorkstreamID: "ws:1", EpisodeRevisionID: "ep:1",
-			ObligationState: "active", DeliveryState: "claimed_for_boundary", AgentResponse: "retrieval_claimed",
-			PayloadJSON: `{"delivery_state":"claimed_for_boundary","agent_response":"retrieval_claimed"}`,
-		}); err != nil {
-			return err
-		}
-		return tx.UpsertRecallNeed(store.RecallNeed{
-			RecallNeedID: "need:emitted-bak", RevisionID: "nrev:emitted", SessionID: "s-bak",
-			ExecutionLaneID: "lane:1", TaskID: "task:1", WorkstreamID: "ws:1", EpisodeRevisionID: "ep:1",
-			ObligationState: "active", DeliveryState: "emitted", AgentResponse: "retrieval_returned",
-			PayloadJSON: `{"delivery_state":"emitted","agent_response":"retrieval_returned"}`,
-		})
+		return tx.UpsertJob(j)
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -449,7 +414,7 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 		t.Fatalf("RestoreOffline: %v", err)
 	}
 	if restRes.ImportedObjectDeletions != 1 || restRes.ImportedScopePurges != 1 ||
-		restRes.ResetLeasedJobs != 1 || restRes.DowngradedRecallBoundaries != 1 {
+		restRes.ResetLeasedJobs != 1 {
 		t.Fatalf("unexpected RestoreOffline counters: %+v", restRes)
 	}
 
@@ -478,14 +443,6 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 		if err != nil || j == nil || j.State != "queued" || j.LeaseUntilUS != nil || j.Attempt != 3 ||
 			j.BackoffUntilUS == nil || *j.BackoffUntilUS != backoffUntil {
 			t.Fatalf("leased job not normalized preserving attempt/backoff: %+v err=%v", j, err)
-		}
-		n1, err := rx.GetRecallNeed("need:claimed-bak")
-		if err != nil || n1.DeliveryState != "presentation_unknown" || n1.AgentResponse != "retrieval_unknown" {
-			t.Fatalf("claimed_for_boundary recall need not downgraded: %+v err=%v", n1, err)
-		}
-		n2, err := rx.GetRecallNeed("need:emitted-bak")
-		if err != nil || n2.DeliveryState != "emitted" {
-			t.Fatalf("emitted recall need altered on restore: %+v err=%v", n2, err)
 		}
 		return nil
 	}); err != nil {

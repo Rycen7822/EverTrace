@@ -65,17 +65,11 @@ func (b *MaintenanceBarrier) RunExclusive(
 	b.maintenanceActive.Store(true)
 	b.dispatchGate.Lock()
 
-	var (
-		recallPaused    bool
-		recoveryQuiesce bool
-	)
+	var recoveryQuiesce bool
 	defer func() {
 		resumeCtx := context.Background()
 		if recoveryQuiesce && hooks.ResumeRecovery != nil {
 			_ = hooks.ResumeRecovery(resumeCtx)
-		}
-		if recallPaused && hooks.ResumeRecall != nil {
-			_ = hooks.ResumeRecall(resumeCtx)
 		}
 		b.maintenanceActive.Store(false)
 		b.dispatchGate.Unlock()
@@ -86,12 +80,6 @@ func (b *MaintenanceBarrier) RunExclusive(
 			return err
 		}
 		recoveryQuiesce = true
-	}
-	if hooks.PauseRecall != nil {
-		if err := hooks.PauseRecall(ctx); err != nil {
-			return err
-		}
-		recallPaused = true
 	}
 	return fn(ctx)
 }

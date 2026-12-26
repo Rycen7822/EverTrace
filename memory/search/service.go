@@ -26,8 +26,6 @@ type Service struct {
 	Vitality         VitalityOverlay
 	VitalityRecorder VitalityRecorder
 	ProcedureRouter  ProcedureRouter
-	RecallValidator  RecallNeedValidator
-	RecallLedger     RecallLedgerWriter
 	Authorizer       ReadAuthorizer
 	Clock            Clock
 }
@@ -87,13 +85,6 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	}
 	if ctx == nil {
 		ctx = context.Background()
-	}
-	if IsDueQuery(req.Input) {
-		return s.SearchDue(ctx, DueRequest{
-			RequestID: req.RequestID,
-			Workspace: req.Workspace,
-			Anchor:    req.Anchor,
-		})
 	}
 
 	wsSpec, err := ParseWorkspaceSpec(req.Workspace)

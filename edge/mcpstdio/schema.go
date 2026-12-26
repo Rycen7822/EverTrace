@@ -26,7 +26,7 @@ const (
 		"add: save a concise durable conclusion/preference (queued for review; also accepts work_annotation JSON). " +
 		"workspace defaults to @active (or /abs/path, repo:<id>, wt:<id>)."
 
-	StaticInstructions = "When an EverTrace due cue appears, call search(@due)."
+	StaticInstructions = "Use evertrace search, get, and add to query and save local project memory and methods."
 
 	FrameTimeout = 12 * time.Second
 

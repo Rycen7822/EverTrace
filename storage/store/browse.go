@@ -133,14 +133,12 @@ func (r *ReadTx) ListWorktreeLinkedTaskIDs(worktreeID string) ([]string, error) 
 		UNION
 		SELECT task_id FROM work_episodes WHERE worktree_id = ?
 		UNION
-		SELECT task_id FROM work_attempts WHERE worktree_id = ?
-		UNION
 		SELECT primary_task_id FROM work_bindings WHERE worktree_id = ? AND primary_task_id IS NOT NULL
 	`)
 	if err != nil {
 		return nil, err
 	}
-	for i := 1; i <= 4; i++ {
+	for i := 1; i <= 3; i++ {
 		stmt.BindText(i, worktreeID)
 	}
 	for stmt.Step() {
@@ -575,22 +573,6 @@ func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
 			  ))
 
 			UNION ALL
-			SELECT 'procedure_negative:' || pn.negative_evidence_id AS row_id, 'procedure_negative' AS item_kind,
-			       pn.negative_evidence_id AS object_id,
-			       CASE
-			         WHEN pn.task_id <> '' THEN 'task'
-			         WHEN pn.worktree_id IS NOT NULL THEN 'worktree'
-			         WHEN pn.repository_id IS NOT NULL THEN 'repository'
-			         ELSE 'unassigned'
-			       END AS scope_kind,
-			       pn.repository_id, pn.worktree_id, NULLIF(pn.task_id, '') AS task_id,
-			       pn.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, pn.payload_json
-			FROM procedure_negative_evidence pn
-			WHERE pn.review_status = 'pending'
-			  AND ` + repoCond("pn.repository_id") + `
-			  AND ` + wtCond("pn.worktree_id") + `
-
-			UNION ALL
 			SELECT 'worktree_transition:' || wt.worktree_transition_id || ':' || wt.transition_revision AS row_id,
 			       'worktree_transition' AS item_kind, wt.worktree_transition_id AS object_id,
 			       'worktree' AS scope_kind,
@@ -620,40 +602,12 @@ func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
 			  AND ` + wtCond("ep.worktree_id") + `
 
 			UNION ALL
-			SELECT 'work_attempt:' || wa.revision_id AS row_id, 'work_attempt' AS item_kind,
-			       wa.attempt_id AS object_id,
-			       CASE
-			         WHEN wa.task_id <> '' THEN 'task'
-			         WHEN wa.worktree_id IS NOT NULL THEN 'worktree'
-			         WHEN wa.repository_id IS NOT NULL THEN 'repository'
-			         ELSE 'unassigned'
-			       END AS scope_kind,
-			       wa.repository_id, wa.worktree_id, NULLIF(wa.task_id, '') AS task_id,
-			       wa.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, wa.payload_json
-			FROM work_attempts wa
-			WHERE wa.is_current = 1 AND wa.actionable = 1
-			  AND NOT EXISTS (
-			    SELECT 1 FROM work_attempts wa2
-			    WHERE wa2.is_current = 1 AND wa2.resumes_from_attempt_id = wa.attempt_id
-			  )
-			  AND ` + repoCond("wa.repository_id") + `
-			  AND ` + wtCond("wa.worktree_id") + `
-
-			UNION ALL
 			SELECT 'support_contract:' || sc.support_contract_revision_id AS row_id, 'support_contract' AS item_kind,
 			       sc.support_contract_revision_id AS object_id, 'unassigned' AS scope_kind,
 			       NULL AS repository_id, NULL AS worktree_id, NULL AS task_id,
 			       sc.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, sc.contract_json AS payload_json
 			FROM support_contracts sc
 			WHERE sc.validation_state IN ('revalidation_pending', 'insufficient', 'invalidated')
-
-			UNION ALL
-			SELECT 'capture_lane:' || cl.execution_lane_id AS row_id, 'capture_lane' AS item_kind,
-			       cl.execution_lane_id AS object_id, 'unassigned' AS scope_kind,
-			       NULL AS repository_id, NULL AS worktree_id, NULL AS task_id,
-			       cl.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, cl.lane_json AS payload_json
-			FROM capture_lanes cl
-			WHERE cl.actionable = 1 OR cl.receipt_actionable = 1
 		)
 	`
 	stmt, _, err := r.conn.Prepare(q)
@@ -1389,67 +1343,6 @@ func (r *ReadTx) getLatestDerivationRun(episodeID string) (*DerivationRun, error
 		return nil, err
 	}
 	return &run, nil
-}
-
-type ReferenceItem struct {
-	StableKey   string
-	Kind        string
-	RevisionID  string
-	UpdatedSeq  int64
-	PayloadJSON string
-}
-
-func (r *ReadTx) ListReferences(afterStableKey string, limit int) ([]ReferenceItem, bool, error) {
-	if limit <= 0 {
-		limit = 64
-	}
-	q := `
-		SELECT stable_key, kind, revision_id, updated_seq, payload_json FROM (
-			SELECT p.proposal_id AS stable_key, 'proposal' AS kind, p.proposal_revision_id AS revision_id, p.updated_seq, p.payload_json
-			FROM proposals p
-			WHERE p.is_current = 1
-			  AND (p.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id))
-
-			UNION ALL
-			SELECT a.atom_id AS stable_key, 'atom' AS kind, a.revision_id, a.updated_seq, a.payload_json
-			FROM atoms a
-			WHERE a.is_current = 1
-			  AND (a.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = a.repository_id))
-
-			UNION ALL
-			SELECT pr.procedure_id AS stable_key, 'procedure' AS kind, pr.revision_id, pr.updated_seq, pr.payload_json
-			FROM procedures pr
-			WHERE pr.is_current = 1
-			  AND (pr.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = pr.repository_id))
-
-			UNION ALL
-			SELECT c.core_membership_id AS stable_key, 'core_membership' AS kind, c.membership_revision_id AS revision_id, c.updated_seq, c.payload_json
-			FROM core_memberships c
-			WHERE c.is_current = 1
-			  AND (c.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = c.repository_id))
-
-			UNION ALL
-			SELECT d.semantic_digest_id AS stable_key, 'semantic_digest' AS kind, d.semantic_digest_id AS revision_id, d.updated_seq, d.payload_json
-			FROM semantic_digests d
-			WHERE (d.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id))
-		)
-		ORDER BY updated_seq DESC, stable_key DESC
-	`
-	all, err := queryAll(r.conn, q, func(stmt *sqlite3.Stmt) (ReferenceItem, error) {
-		return ReferenceItem{
-			StableKey:   stmt.ColumnText(0),
-			Kind:        stmt.ColumnText(1),
-			RevisionID:  stmt.ColumnText(2),
-			UpdatedSeq:  stmt.ColumnInt64(3),
-			PayloadJSON: stmt.ColumnText(4),
-		}, nil
-	})
-	if err != nil {
-		return nil, false, err
-	}
-	return sliceAfterCursor(all, afterStableKey != "",
-		func(it ReferenceItem) bool { return it.StableKey == afterStableKey },
-		limit, fmt.Sprintf("reference cursor %q not found", afterStableKey))
 }
 
 type RevisionCursor struct {

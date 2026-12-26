@@ -42,13 +42,12 @@ type RestoreOfflineOptions struct {
 }
 
 type RestoreResult struct {
-	JobID                      string
-	DataDir                    string
-	RollbackDir                string
-	ImportedObjectDeletions    int
-	ImportedScopePurges        int
-	ResetLeasedJobs            int
-	DowngradedRecallBoundaries int
+	JobID                   string
+	DataDir                 string
+	RollbackDir             string
+	ImportedObjectDeletions int
+	ImportedScopePurges     int
+	ResetLeasedJobs         int
 }
 
 // RestoreOffline requires an exclusive SiblingWriterLock (rejecting a live daemon), replays live deletion/purge tombstones,
@@ -177,7 +176,7 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 	}
 
 	candDBPath := filepath.Join(candidateDir, storeSubdirName, dbFileName)
-	importedObjDels, importedPurges, resetJobs, downgradedRecall, err := prepareCandidateDB(candDBPath, ledger, manifest)
+	importedObjDels, importedPurges, resetJobs, err := prepareCandidateDB(candDBPath, ledger, manifest)
 	if err != nil {
 		return nil, fmt.Errorf("%w: prepare candidate DB: %v", ErrRestoreFailed, err)
 	}
@@ -233,13 +232,12 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 	}
 
 	return &RestoreResult{
-		JobID:                      jobID,
-		DataDir:                    activeDir,
-		RollbackDir:                rollbackDir,
-		ImportedObjectDeletions:    importedObjDels,
-		ImportedScopePurges:        importedPurges,
-		ResetLeasedJobs:            resetJobs,
-		DowngradedRecallBoundaries: downgradedRecall,
+		JobID:                   jobID,
+		DataDir:                 activeDir,
+		RollbackDir:             rollbackDir,
+		ImportedObjectDeletions: importedObjDels,
+		ImportedScopePurges:     importedPurges,
+		ResetLeasedJobs:         resetJobs,
 	}, nil
 }
 
@@ -321,24 +319,24 @@ func prepareCandidateDB(
 	candDBPath string,
 	ledger *CurrentLedger,
 	manifest *BackupManifest,
-) (importedDels, importedPurges, resetJobs, downgradedRecall int, err error) {
+) (importedDels, importedPurges, resetJobs int, err error) {
 	conn, err := sqlite3.OpenFlags(candDBPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer func() {
 		_ = conn.Close()
 	}()
 
 	if err := applyWriterPragmas(conn); err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 	if err := validatePhysicalSchema(conn); err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	if err := conn.Exec(`BEGIN IMMEDIATE`); err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 	committed := false
 	defer func() {
@@ -349,7 +347,7 @@ func prepareCandidateDB(
 
 	seq, err := bumpSeqCounter(conn)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	var liveObjDelGen, liveScopePurgeGen int64
@@ -381,7 +379,7 @@ func prepareCandidateDB(
 		    )
 		WHERE id = 1
 	`, liveObjDelGen, liveScopePurgeGen); err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	if ledger != nil {
@@ -400,12 +398,12 @@ func prepareCandidateDB(
 				WHERE deletion_generation = ? AND NOT (target_kind = ? AND target_id = ?)
 			`, delGen, od.TargetKind, od.TargetID)
 			if err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 			if conflictCnt > 0 {
 				delGen, err = bumpRestoreObjectDeletionGeneration(conn)
 				if err != nil {
-					return 0, 0, 0, 0, err
+					return 0, 0, 0, err
 				}
 			}
 			_, err = applyObjectForgetInConn(
@@ -427,14 +425,14 @@ func prepareCandidateDB(
 				},
 			)
 			if err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 			if err := execSQL(conn, `
 				UPDATE store_meta
 				SET object_deletion_generation = MAX(object_deletion_generation, ?)
 				WHERE id = 1
 			`, delGen); err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 			importedDels++
 		}
@@ -444,7 +442,7 @@ func prepareCandidateDB(
 				INSERT INTO suppression_hashes (ref_hash, target_kind, target_id)
 				VALUES (?, ?, ?) ON CONFLICT(ref_hash) DO NOTHING
 			`, sh.RefHash, sh.TargetKind, sh.TargetID); err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 
@@ -455,12 +453,12 @@ func prepareCandidateDB(
 				WHERE deletion_generation = ? AND repository_id <> ?
 			`, purgeGen, sp.RepositoryID)
 			if err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 			if conflictCnt > 0 {
 				purgeGen, err = bumpRestoreScopePurgeGeneration(conn)
 				if err != nil {
-					return 0, 0, 0, 0, err
+					return 0, 0, 0, err
 				}
 			}
 			_, err = applyRepositoryPurgeInConn(
@@ -468,14 +466,14 @@ func prepareCandidateDB(
 				sp.PurgeJobID, sp.RecordedAtUS, sp.PayloadJSON, sp.RepositoryID,
 			)
 			if err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 			if err := execSQL(conn, `
 				UPDATE store_meta
 				SET scope_purge_generation = MAX(scope_purge_generation, ?)
 				WHERE id = 1
 			`, purgeGen); err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 			importedPurges++
 		}
@@ -483,7 +481,7 @@ func prepareCandidateDB(
 
 	pendingODs, err := listObjectDeletionsConn(conn)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 	for _, od := range pendingODs {
 		if od.Phase == "pending" {
@@ -506,21 +504,21 @@ func prepareCandidateDB(
 					PayloadJSON:      od.PayloadJSON,
 				},
 			); err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 			if err := execSQL(conn, `
 				UPDATE store_meta
 				SET object_deletion_generation = MAX(object_deletion_generation, ?)
 				WHERE id = 1
 			`, od.DeletionGeneration); err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 	}
 
 	pendingSPs, err := listScopePurgesConn(conn)
 	if err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 	for _, sp := range pendingSPs {
 		if sp.Stage != "purged" {
@@ -528,14 +526,14 @@ func prepareCandidateDB(
 				conn, seq, sp.DeletionGeneration, sp.RepositoryRevision,
 				sp.PurgeJobID, sp.RecordedAtUS, sp.PayloadJSON, sp.RepositoryID,
 			); err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 			if err := execSQL(conn, `
 				UPDATE store_meta
 				SET scope_purge_generation = MAX(scope_purge_generation, ?)
 				WHERE id = 1
 			`, sp.DeletionGeneration); err != nil {
-				return 0, 0, 0, 0, err
+				return 0, 0, 0, err
 			}
 		}
 	}
@@ -543,7 +541,7 @@ func prepareCandidateDB(
 	nowUS := time.Now().UnixMicro()
 
 	if err := finalizeSelfBackupJob(conn, seq, nowUS, manifest); err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 
 	if err := execSQL(conn, `
@@ -551,21 +549,16 @@ func prepareCandidateDB(
 		SET state = 'queued', lease_until_us = NULL, updated_seq = ?
 		WHERE state = 'leased'
 	`, seq); err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 	resetJobs = int(conn.Changes())
 
-	downgradedRecall, err = downgradeClaimedRecallNeeds(conn, seq, nowUS)
-	if err != nil {
-		return 0, 0, 0, 0, err
-	}
-
 	if err := conn.Exec(`COMMIT`); err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 	committed = true
 	if _, err := checkpointWALTruncate(conn); err != nil {
-		return 0, 0, 0, 0, err
+		return 0, 0, 0, err
 	}
 	if storeFD, fdErr := security.OpenNoEINTR(
 		filepath.Dir(candDBPath), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
@@ -573,7 +566,7 @@ func prepareCandidateDB(
 		_ = validateAndTightenSidecarsAt(storeFD)
 		_ = unix.Close(storeFD)
 	}
-	return importedDels, importedPurges, resetJobs, downgradedRecall, nil
+	return importedDels, importedPurges, resetJobs, nil
 }
 
 func bumpRestoreObjectDeletionGeneration(conn *sqlite3.Conn) (int64, error) {
@@ -628,188 +621,6 @@ func finalizeSelfBackupJob(conn *sqlite3.Conn, seq, nowUS int64, manifest *Backu
 		  AND state = 'leased'
 		  AND (job_id = ? OR target_revision = ?)
 	`, termJSON, completedAtUS, seq, quiescedBackupCreateJobKind, backupJobID, backupJobID)
-}
-
-type restorePresentationAttemptEvent struct {
-	PresentationAttemptID string   `json:"presentation_attempt_id"`
-	RecallNeedID          string   `json:"recall_need_id"`
-	RecallNeedHash        [32]byte `json:"recall_need_hash"`
-	BoundaryEventRef      string   `json:"boundary_event_ref"`
-	State                 string   `json:"state"`
-	OccurredAtUS          int64    `json:"occurred_at_us"`
-}
-
-type restoreRetrievalOutcomeEvent struct {
-	RequestID      string   `json:"request_id"`
-	RecallNeedID   string   `json:"recall_need_id"`
-	RecallNeedHash [32]byte `json:"recall_need_hash"`
-	AgentResponse  string   `json:"agent_response"`
-	State          string   `json:"state"`
-	OccurredAtUS   int64    `json:"occurred_at_us"`
-}
-
-func downgradeClaimedRecallNeeds(conn *sqlite3.Conn, seq, nowUS int64) (int, error) {
-	type claimedRow struct {
-		recallNeedID                string
-		deliveryState               string
-		agentResponse               string
-		activePresentationAttemptID *string
-		activeRetrievalRequestID    *string
-		payloadJSON                 string
-	}
-	stmt, _, err := conn.Prepare(`
-		SELECT recall_need_id, delivery_state, agent_response,
-		       active_presentation_attempt_id, active_retrieval_request_id, payload_json
-		FROM recall_needs
-		WHERE delivery_state = 'claimed_for_boundary'
-		   OR agent_response = 'retrieval_claimed'
-		ORDER BY recall_need_id ASC
-	`)
-	if err != nil {
-		return 0, err
-	}
-	var rows []claimedRow
-	for stmt.Step() {
-		rows = append(rows, claimedRow{
-			recallNeedID:                stmt.ColumnText(0),
-			deliveryState:               stmt.ColumnText(1),
-			agentResponse:               stmt.ColumnText(2),
-			activePresentationAttemptID: scanNullText(stmt, 3),
-			activeRetrievalRequestID:    scanNullText(stmt, 4),
-			payloadJSON:                 stmt.ColumnText(5),
-		})
-	}
-	stepErr := stmt.Err()
-	_ = stmt.Close()
-	if stepErr != nil {
-		return 0, stepErr
-	}
-
-	downgradedRecall := 0
-	for _, r := range rows {
-		var payloadObj map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(r.payloadJSON), &payloadObj); err != nil || payloadObj == nil {
-			return 0, fmt.Errorf("%w: invalid recall_needs.payload_json for %q: %v", ErrStoreCorrupt, r.recallNeedID, err)
-		}
-		var meta struct {
-			RecallNeedHash              [32]byte `json:"recall_need_hash"`
-			BoundaryEventRef            string   `json:"boundary_event_ref"`
-			ActivePresentationAttemptID *string  `json:"active_presentation_attempt_id"`
-			ActiveRetrievalRequestID    *string  `json:"active_retrieval_request_id"`
-		}
-		if err := json.Unmarshal([]byte(r.payloadJSON), &meta); err != nil {
-			return 0, fmt.Errorf("%w: decode recall_needs metadata for %q: %v", ErrStoreCorrupt, r.recallNeedID, err)
-		}
-
-		downgradeDelivery := r.deliveryState == string(model.RecallDeliveryClaimedForBoundary)
-		downgradeResponse := r.agentResponse == string(model.RecallResponseRetrievalClaimed)
-
-		nextDelivery := r.deliveryState
-		nextResponse := r.agentResponse
-		nextAttID := r.activePresentationAttemptID
-		nextReqID := r.activeRetrievalRequestID
-
-		attID := ""
-		if r.activePresentationAttemptID != nil && *r.activePresentationAttemptID != "" {
-			attID = *r.activePresentationAttemptID
-		} else if meta.ActivePresentationAttemptID != nil && *meta.ActivePresentationAttemptID != "" {
-			attID = *meta.ActivePresentationAttemptID
-		}
-		reqID := ""
-		if r.activeRetrievalRequestID != nil && *r.activeRetrievalRequestID != "" {
-			reqID = *r.activeRetrievalRequestID
-		} else if meta.ActiveRetrievalRequestID != nil && *meta.ActiveRetrievalRequestID != "" {
-			reqID = *meta.ActiveRetrievalRequestID
-		}
-
-		if downgradeDelivery {
-			nextDelivery = string(model.RecallDeliveryPresentationUnknown)
-			payloadObj["delivery_state"] = json.RawMessage(`"presentation_unknown"`)
-			if attID != "" {
-				attCopy := attID
-				nextAttID = &attCopy
-				rawAtt, err := json.Marshal(attID)
-				if err != nil {
-					return 0, err
-				}
-				payloadObj["active_presentation_attempt_id"] = rawAtt
-			}
-			downgradedRecall++
-		}
-		if downgradeResponse {
-			nextResponse = string(model.RecallResponseRetrievalUnknown)
-			payloadObj["agent_response"] = json.RawMessage(`"retrieval_unknown"`)
-			if reqID != "" {
-				reqCopy := reqID
-				nextReqID = &reqCopy
-				rawReq, err := json.Marshal(reqID)
-				if err != nil {
-					return 0, err
-				}
-				payloadObj["active_retrieval_request_id"] = rawReq
-			}
-		}
-
-		updatedPayload, err := json.Marshal(payloadObj)
-		if err != nil {
-			return 0, err
-		}
-		if err := execSQL(conn, `
-			UPDATE recall_needs
-			SET delivery_state = ?,
-			    agent_response = ?,
-			    active_presentation_attempt_id = ?,
-			    active_retrieval_request_id = ?,
-			    updated_seq = ?,
-			    payload_json = ?
-			WHERE recall_need_id = ?
-		`, nextDelivery, nextResponse, nextAttID, nextReqID, seq, string(updatedPayload), r.recallNeedID); err != nil {
-			return 0, err
-		}
-
-		if downgradeDelivery && attID != "" {
-			evJSON, err := json.Marshal(restorePresentationAttemptEvent{
-				PresentationAttemptID: attID,
-				RecallNeedID:          r.recallNeedID,
-				RecallNeedHash:        meta.RecallNeedHash,
-				BoundaryEventRef:      meta.BoundaryEventRef,
-				State:                 string(model.RecallDeliveryPresentationUnknown),
-				OccurredAtUS:          nowUS,
-			})
-			if err != nil {
-				return 0, err
-			}
-			if err := execSQL(conn, `
-				INSERT INTO recall_ledger_events (
-					recall_need_id, event_kind, retirement_reason, occurred_at_us, source_seq, payload_json
-				) VALUES (?, 'presentation_attempt', NULL, ?, ?, ?)
-			`, r.recallNeedID, nowUS, seq, string(evJSON)); err != nil {
-				return 0, err
-			}
-		}
-
-		if downgradeResponse && reqID != "" {
-			evJSON, err := json.Marshal(restoreRetrievalOutcomeEvent{
-				RequestID:      reqID,
-				RecallNeedID:   r.recallNeedID,
-				RecallNeedHash: meta.RecallNeedHash,
-				AgentResponse:  string(model.RecallResponseRetrievalUnknown),
-				State:          "unknown",
-				OccurredAtUS:   nowUS,
-			})
-			if err != nil {
-				return 0, err
-			}
-			if err := execSQL(conn, `
-				INSERT INTO recall_ledger_events (
-					recall_need_id, event_kind, retirement_reason, occurred_at_us, source_seq, payload_json
-				) VALUES (?, 'retrieval_outcome', NULL, ?, ?, ?)
-			`, r.recallNeedID, nowUS, seq, string(evJSON)); err != nil {
-				return 0, err
-			}
-		}
-	}
-	return downgradedRecall, nil
 }
 
 func verifyActiveRestoredDB(dbPath string) error {
@@ -1113,347 +924,6 @@ func applyRestoreConfigSwap(plan *restoreConfigPlan) error {
 	return nil
 }
 
-func validateOwnedPrivateDirStat(st *unix.Stat_t, euid uint32, displayPath string) error {
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return fmt.Errorf("%w: %q is not a directory", ErrUnsafePath, displayPath)
-	}
-	if st.Uid != euid || st.Mode&0o022 != 0 {
-		return fmt.Errorf(
-			"%w: dir %q unsafe owner=%d mode=%#o",
-			ErrUnsafePath, displayPath, st.Uid, st.Mode&0o7777,
-		)
-	}
-	return nil
-}
-
-func validatePrivateConfigStat(st *unix.Stat_t, euid uint32, displayPath string) error {
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return fmt.Errorf("%w: config %q is not a regular file", ErrUnsafePath, displayPath)
-	}
-	if st.Uid != euid {
-		return fmt.Errorf("%w: config %q wrong owner %d", ErrUnsafePath, displayPath, st.Uid)
-	}
-	if st.Mode&0o7777 != 0o600 {
-		return fmt.Errorf(
-			"%w: config %q mode %#o must be 0600",
-			ErrUnsafePath, displayPath, st.Mode&0o7777,
-		)
-	}
-	return nil
-}
-
-func wrapUnsafePathErr(msg string, cause error) error {
-	if cause != nil {
-		return fmt.Errorf("%w: %s: %w", ErrUnsafePath, msg, cause)
-	}
-	return fmt.Errorf("%w: %s", ErrUnsafePath, msg)
-}
-
-func openNoSymlinkPrivateDir(
-	dir string,
-	statCheck func(*unix.Stat_t, uint32, string) error,
-	wrapErr func(string, error) error,
-) (int, unix.Stat_t, error) {
-	if dir == "/" {
-		return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("invalid dir %q", dir), nil)
-	}
-	curFD, st, err := security.OpenNoSymlinkDir(dir)
-	if err != nil {
-		return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("open dir %q", dir), err)
-	}
-	if err := statCheck(&st, uint32(os.Geteuid()), dir); err != nil {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, err
-	}
-	return curFD, st, nil
-}
-
-func revalidatePrivateDir(
-	dir string,
-	dirFD int,
-	expected security.FileIdentity,
-	euid uint32,
-	statCheck func(*unix.Stat_t, uint32, string) error,
-	openFn func(string) (int, unix.Stat_t, error),
-	wrapErr func(string, error) error,
-) error {
-	var heldSt unix.Stat_t
-	if err := security.FstatNoEINTR(dirFD, &heldSt); err != nil {
-		return wrapErr("fstat pinned dir", err)
-	}
-	if err := statCheck(&heldSt, euid, dir); err != nil {
-		return err
-	}
-	if !security.FileIdentityFromStat(&heldSt).SameFile(expected) {
-		return wrapErr("pinned dir identity mismatch", nil)
-	}
-	checkFD, checkSt, err := openFn(dir)
-	if err != nil {
-		return err
-	}
-	_ = unix.Close(checkFD)
-	if !security.FileIdentityFromStat(&checkSt).SameFile(expected) {
-		return wrapErr("dir replaced during operation", nil)
-	}
-	return nil
-}
-
-func openOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
-	return openNoSymlinkPrivateDir(dir, validateOwnedPrivateDirStat, wrapUnsafePathErr)
-}
-
-func inspectOwnedPrivateParent(dir string) (int, unix.Stat_t, bool, error) {
-	parts, err := security.ValidateLexicalAbsolutePath(dir)
-	if err != nil || len(parts) == 0 {
-		return -1, unix.Stat_t{}, false, fmt.Errorf("%w: invalid dir %q", ErrUnsafePath, dir)
-	}
-	euid := uint32(os.Geteuid())
-	curFD, err := security.OpenNoEINTR(
-		"/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
-	)
-	if err != nil {
-		return -1, unix.Stat_t{}, false, fmt.Errorf("%w: open root: %v", ErrUnsafePath, err)
-	}
-	for i, comp := range parts {
-		nextFD, err := security.OpenatNoEINTR(
-			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
-		)
-		if err != nil {
-			if errors.Is(err, unix.ENOENT) {
-				var missSt unix.Stat_t
-				if stErr := security.FstatatNoEINTR(curFD, comp, &missSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(stErr, unix.ENOENT) {
-					_ = unix.Close(curFD)
-					return -1, unix.Stat_t{}, false, fmt.Errorf("%w: unsafe ancestor %q", ErrUnsafePath, comp)
-				}
-				if i == 0 {
-					_ = unix.Close(curFD)
-					return -1, unix.Stat_t{}, false, fmt.Errorf("%w: root ancestor is not owned private", ErrUnsafePath)
-				}
-				var ancSt unix.Stat_t
-				if fErr := security.FstatNoEINTR(curFD, &ancSt); fErr != nil {
-					_ = unix.Close(curFD)
-					return -1, unix.Stat_t{}, false, fmt.Errorf("%w: fstat ancestor: %v", ErrUnsafePath, fErr)
-				}
-				_ = unix.Close(curFD)
-				if vErr := validateOwnedPrivateDirStat(&ancSt, euid, dir); vErr != nil {
-					return -1, unix.Stat_t{}, false, vErr
-				}
-				return -1, unix.Stat_t{}, false, nil
-			}
-			_ = unix.Close(curFD)
-			return -1, unix.Stat_t{}, false, fmt.Errorf("%w: open ancestor %q: %v", ErrUnsafePath, comp, err)
-		}
-		_ = unix.Close(curFD)
-		var st unix.Stat_t
-		if err := security.FstatNoEINTR(nextFD, &st); err != nil {
-			_ = unix.Close(nextFD)
-			return -1, unix.Stat_t{}, false, fmt.Errorf("%w: fstat ancestor %q: %v", ErrUnsafePath, comp, err)
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-			_ = unix.Close(nextFD)
-			return -1, unix.Stat_t{}, false, fmt.Errorf("%w: ancestor %q is not a directory", ErrUnsafePath, comp)
-		}
-		curFD = nextFD
-	}
-	var st unix.Stat_t
-	if err := security.FstatNoEINTR(curFD, &st); err != nil {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, false, fmt.Errorf("%w: fstat dir %q: %v", ErrUnsafePath, dir, err)
-	}
-	if err := validateOwnedPrivateDirStat(&st, euid, dir); err != nil {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, false, err
-	}
-	return curFD, st, true, nil
-}
-
-func openOrCreateOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
-	parts, err := security.ValidateLexicalAbsolutePath(dir)
-	if err != nil || len(parts) == 0 {
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: invalid dir %q", ErrUnsafePath, dir)
-	}
-	euid := uint32(os.Geteuid())
-	curFD, err := security.OpenNoEINTR(
-		"/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
-	)
-	if err != nil {
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: open root: %v", ErrUnsafePath, err)
-	}
-	creating := false
-	for i, comp := range parts {
-		if !creating {
-			nextFD, err := security.OpenatNoEINTR(
-				curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
-			)
-			if err == nil {
-				_ = unix.Close(curFD)
-				var st unix.Stat_t
-				if fErr := security.FstatNoEINTR(nextFD, &st); fErr != nil {
-					_ = unix.Close(nextFD)
-					return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat ancestor %q: %v", ErrUnsafePath, comp, fErr)
-				}
-				if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-					_ = unix.Close(nextFD)
-					return -1, unix.Stat_t{}, fmt.Errorf("%w: ancestor %q is not a directory", ErrUnsafePath, comp)
-				}
-				curFD = nextFD
-				continue
-			}
-			if !errors.Is(err, unix.ENOENT) {
-				_ = unix.Close(curFD)
-				return -1, unix.Stat_t{}, fmt.Errorf("%w: open ancestor %q: %v", ErrUnsafePath, comp, err)
-			}
-			var missSt unix.Stat_t
-			if stErr := security.FstatatNoEINTR(curFD, comp, &missSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(stErr, unix.ENOENT) {
-				_ = unix.Close(curFD)
-				return -1, unix.Stat_t{}, fmt.Errorf("%w: unsafe ancestor %q", ErrUnsafePath, comp)
-			}
-			if i == 0 {
-				_ = unix.Close(curFD)
-				return -1, unix.Stat_t{}, fmt.Errorf("%w: root ancestor is not owned private", ErrUnsafePath)
-			}
-			var ancSt unix.Stat_t
-			if fErr := security.FstatNoEINTR(curFD, &ancSt); fErr != nil {
-				_ = unix.Close(curFD)
-				return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat ancestor: %v", ErrUnsafePath, fErr)
-			}
-			if vErr := validateOwnedPrivateDirStat(&ancSt, euid, dir); vErr != nil {
-				_ = unix.Close(curFD)
-				return -1, unix.Stat_t{}, vErr
-			}
-			creating = true
-		}
-
-		if err := unix.Mkdirat(curFD, comp, 0o700); err != nil {
-			_ = unix.Close(curFD)
-			return -1, unix.Stat_t{}, fmt.Errorf("store: mkdir config parent %q: %w", comp, err)
-		}
-		nextFD, err := security.OpenatNoEINTR(
-			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
-		)
-		if err != nil {
-			_ = unix.Close(curFD)
-			return -1, unix.Stat_t{}, fmt.Errorf("%w: open created dir %q: %v", ErrUnsafePath, comp, err)
-		}
-		if err := security.FchmodNoEINTR(nextFD, 0o700); err != nil {
-			_ = unix.Close(nextFD)
-			_ = unix.Close(curFD)
-			return -1, unix.Stat_t{}, err
-		}
-		if err := security.FsyncFD(nextFD); err != nil {
-			_ = unix.Close(nextFD)
-			_ = unix.Close(curFD)
-			return -1, unix.Stat_t{}, err
-		}
-		if err := security.FsyncFD(curFD); err != nil {
-			_ = unix.Close(nextFD)
-			_ = unix.Close(curFD)
-			return -1, unix.Stat_t{}, err
-		}
-		_ = unix.Close(curFD)
-		curFD = nextFD
-	}
-
-	var st unix.Stat_t
-	if err := security.FstatNoEINTR(curFD, &st); err != nil {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat dir %q: %v", ErrUnsafePath, dir, err)
-	}
-	if err := validateOwnedPrivateDirStat(&st, euid, dir); err != nil {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, err
-	}
-	return curFD, st, nil
-}
-
-func revalidateOwnedPrivateParent(
-	dirFD int,
-	parentPath string,
-	expected security.FileIdentity,
-	euid uint32,
-) error {
-	return revalidatePrivateDir(
-		parentPath, dirFD, expected, euid,
-		validateOwnedPrivateDirStat, openOwnedPrivateDir, wrapUnsafePathErr,
-	)
-}
-
-func validateExistingConfigAt(dirFD int, name string, euid uint32, displayPath string) error {
-	var st unix.Stat_t
-	err := security.FstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
-		}
-		return fmt.Errorf("%w: stat config %q: %v", ErrUnsafePath, displayPath, err)
-	}
-	return validatePrivateConfigStat(&st, euid, displayPath)
-}
-
-func readPrivateRegularFileAt(
-	dirFD int,
-	name string,
-	displayPath string,
-	maxBytes int64,
-) ([]byte, security.FileIdentity, error) {
-	euid := uint32(os.Geteuid())
-	var preSt unix.Stat_t
-	if err := security.FstatatNoEINTR(dirFD, name, &preSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, security.FileIdentity{}, err
-		}
-		return nil, security.FileIdentity{}, fmt.Errorf("%w: stat config %q: %v", ErrUnsafePath, displayPath, err)
-	}
-	if err := validatePrivateConfigStat(&preSt, euid, displayPath); err != nil {
-		return nil, security.FileIdentity{}, err
-	}
-	fd, err := security.OpenatNoEINTR(
-		dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
-	)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, security.FileIdentity{}, err
-		}
-		return nil, security.FileIdentity{}, fmt.Errorf("%w: open config %q: %v", ErrUnsafePath, displayPath, err)
-	}
-	f := os.NewFile(uintptr(fd), displayPath)
-	defer f.Close()
-
-	var beforeSt unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &beforeSt); err != nil {
-		return nil, security.FileIdentity{}, err
-	}
-	if err := validatePrivateConfigStat(&beforeSt, euid, displayPath); err != nil {
-		return nil, security.FileIdentity{}, err
-	}
-	beforeID := security.FileIdentityFromStat(&beforeSt)
-	if !beforeID.SameFile(security.FileIdentityFromStat(&preSt)) {
-		return nil, security.FileIdentity{}, fmt.Errorf("%w: config %q changed during open", ErrUnsafePath, displayPath)
-	}
-	if beforeSt.Size > maxBytes {
-		return nil, security.FileIdentity{}, fmt.Errorf("%w: config %q exceeds %d bytes", ErrInvalidInput, displayPath, maxBytes)
-	}
-	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
-		return nil, security.FileIdentity{}, err
-	}
-	if int64(len(raw)) > maxBytes {
-		return nil, security.FileIdentity{}, fmt.Errorf("%w: config %q exceeds %d bytes", ErrInvalidInput, displayPath, maxBytes)
-	}
-	var afterSt, entrySt unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &afterSt); err != nil {
-		return nil, security.FileIdentity{}, err
-	}
-	if err := security.FstatatNoEINTR(dirFD, name, &entrySt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return nil, security.FileIdentity{}, fmt.Errorf("%w: re-stat config %q: %v", ErrUnsafePath, displayPath, err)
-	}
-	if !security.FileIdentityFromStat(&afterSt).SameStamp(beforeID) ||
-		!security.FileIdentityFromStat(&entrySt).SameStamp(beforeID) {
-		return nil, security.FileIdentity{}, fmt.Errorf("%w: config %q changed during read", ErrUnsafePath, displayPath)
-	}
-	return raw, beforeID, nil
-}
-
 func atomicReplaceConfigFileAt(
 	dirFD int,
 	parentPath string,
@@ -1522,12 +992,4 @@ func atomicReplaceConfigFileAt(
 		return true, err
 	}
 	return true, nil
-}
-
-func isPathInsideDir(p, dir string) bool {
-	rel, err := filepath.Rel(dir, p)
-	if err != nil {
-		return false
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

@@ -15,7 +15,6 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
-	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"evertrace/storage/vector"
@@ -104,13 +103,10 @@ func isAtomCreateCandidate(cand model.SemanticCandidate) bool {
 }
 
 func DigestEligibleForAtomReconcile(digest model.SemanticDigest, episode model.WorkEpisode) bool {
-	if digest.SchemaVersion >= model.SingleHopSchemaVersion {
-		if !DigestBaseEligible(digest, episode) {
-			return false
-		}
-		return slices.ContainsFunc(digest.Application.Candidates, isAtomCreateCandidate)
+	if !DigestBaseEligible(digest, episode) {
+		return false
 	}
-	return DigestHasDistillationSignal(digest, episode)
+	return slices.ContainsFunc(digest.Application.Candidates, isAtomCreateCandidate)
 }
 
 func nonEmptyPtr(s *string) bool {
@@ -169,70 +165,6 @@ func CheckRefsChunked(ctx context.Context, refs []string, admit RefsAdmissionFun
 		}
 	}
 	return nil
-}
-
-func BuildExtractedAtomDraft(
-	atom llm.ProviderExtractedAtom,
-	scope model.Scope,
-	itemRefs []string,
-	occurredAtUS int64,
-) (model.AtomDraft, bool) {
-	val := atom.Value.ToModelAtomValue()
-	textguard.NormalizeAtomValue(&val)
-	appExpr := model.SanitizeLLMApplicability(atom.ApplicabilityExpr)
-
-	epistemic := model.EpistemicUnverified
-	if atom.AtomKind.IsNormative() {
-		epistemic = model.EpistemicNotApplicable
-	}
-	refs := sortedUniqueStrings(itemRefs)
-	draft := model.AtomDraft{
-		Kind:              atom.AtomKind,
-		EpistemicStatus:   epistemic,
-		Value:             val,
-		Scope:             scope,
-		ApplicabilityExpr: appExpr,
-		ValidityInterval: model.ValidityInterval{
-			ValidFromUS: occurredAtUS,
-		},
-		Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceLlmDerived},
-		SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{},
-		EvidenceRefs:            codec.NonNilSlice[string](refs),
-		SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
-		SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
-		ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-	}
-	if err := draft.ValidateUnprivileged(); err != nil {
-		return model.AtomDraft{}, false
-	}
-	return draft, true
-}
-
-func PrepareExtractedDrafts(
-	out llm.AssetExtractionOutput,
-	episode model.WorkEpisode,
-	digest model.SemanticDigest,
-	occurredAtUS int64,
-) []PreparedDraft {
-	scope := model.TaskScope(episode.TaskID)
-	if episode.RepositoryInstanceID != nil {
-		scope = model.RepositoryScope(*episode.RepositoryInstanceID)
-	}
-	limit := min(len(out.Atoms), MaxAtomsPerEpisode)
-	prepared := make([]PreparedDraft, 0, limit)
-	for _, atom := range out.Atoms[:limit] {
-		itemRefs := SelectSupportingRefs(digest, atom.SupportingRefs)
-		draft, ok := BuildExtractedAtomDraft(atom, scope, itemRefs, occurredAtUS)
-		if !ok {
-			slog.Warn("asset extraction dropped invalid atom draft", "digest", digest.SemanticDigestID)
-			continue
-		}
-		prepared = append(prepared, PreparedDraft{
-			Draft:      draft,
-			SourceRefs: itemRefs,
-		})
-	}
-	return prepared
 }
 
 func PrepareSingleHopDrafts(digest model.SemanticDigest) []PreparedDraft {
@@ -493,56 +425,8 @@ func (s *Service) Execute(
 	}
 	maxOut := llm.BudgetMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
 
-	var (
-		totalUsage     llm.Usage
-		preparedDrafts []PreparedDraft
-	)
-	if digest.SchemaVersion >= model.SingleHopSchemaVersion {
-		preparedDrafts = PrepareSingleHopDrafts(digest)
-	} else {
-		if err := checkAll(ctx); err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return Outcome{Usage: totalUsage}, err
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return Outcome{Usage: totalUsage}, ctxErr
-			}
-			return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
-		}
-		targets := episode.PhaseContract.PrimaryTargets
-		if len(targets) > MaxPrimaryTargets {
-			targets = targets[:MaxPrimaryTargets]
-		}
-		input := llm.AssetExtractionInput{
-			RepositoryName: repositoryName,
-			EpisodeLabel:   episode.PhaseContract.PhaseLabel,
-			EpisodeGoal:    episode.PhaseContract.LocalGoal,
-			PrimaryTargets: slices.Clone(targets),
-			OutcomeScore:   digest.Application.OutcomeScore,
-			KeyInsight:     digest.Application.KeyInsight,
-			Approach:       digest.Application.Approach,
-			DecisionDelta:  slices.Clone(digest.Application.DecisionDelta),
-			FailedRoutes:   slices.Clone(digest.Application.FailedRoutes),
-			OutcomeDelta:   slices.Clone(digest.Application.OutcomeDelta),
-			ResolvedItems:  slices.Clone(digest.Application.ResolvedItems),
-		}
-		out, usage, err := s.client.ExtractAssets(ctx, input, maxOut, checkAll)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return Outcome{Usage: totalUsage}, err
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return Outcome{Usage: totalUsage}, ctxErr
-			}
-			slog.Warn("asset extraction provider call failed", "digest", digestID, "error", err)
-			if errors.Is(err, llm.ErrSchema) {
-				return Outcome{Usage: totalUsage}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
-			}
-			return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
-		}
-		totalUsage = llm.AddUsage(totalUsage, usage)
-		preparedDrafts = PrepareExtractedDrafts(out, episode, digest, occurredAtUS)
-	}
+	var totalUsage llm.Usage
+	preparedDrafts := PrepareSingleHopDrafts(digest)
 
 	var (
 		offered         [][]RankedCandidate

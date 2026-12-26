@@ -18,7 +18,6 @@ import (
 	"evertrace/memory/forgetting"
 	"evertrace/memory/llm"
 	"evertrace/memory/procedure"
-	"evertrace/memory/recall"
 	"evertrace/memory/search"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
@@ -49,13 +48,11 @@ type ServiceConfig struct {
 	DeviceKey       *security.DeviceKey
 	ReadAuthority   *repo.ReadAuthority
 	Procedure       *procedure.Service
-	CueService      recall.CueService
 	Vitality        *forgetting.Engine
 	SemanticClient  llm.SemanticClient
 	EmbeddingClient llm.EmbeddingClient
 	RerankClient    llm.RerankClient
 	QuotaLedger     llm.QuotaLedger
-	SourceReadable  recall.SourceReadabilityChecker
 	Clock           func() time.Time
 }
 
@@ -65,13 +62,11 @@ type Service struct {
 	deviceKey       *security.DeviceKey
 	readAuthority   *repo.ReadAuthority
 	procSvc         *procedure.Service
-	cueSvc          recall.CueService
 	vitality        *forgetting.Engine
 	semanticClient  llm.SemanticClient
 	embeddingClient llm.EmbeddingClient
 	rerankClient    llm.RerankClient
 	quotaLedger     llm.QuotaLedger
-	sourceReadable  recall.SourceReadabilityChecker
 	clock           func() time.Time
 
 	cfgMu      sync.RWMutex
@@ -97,7 +92,6 @@ func NewService(sc ServiceConfig) (*Service, error) {
 			sc.Store,
 			procedure.WithClock(func() int64 { return clk().UnixMicro() }),
 			procedure.WithIncludeProbationary(cfg.Procedure.IncludeProbationary),
-			procedure.WithStableMinOutcomeSupported(cfg.Procedure.StableMinOutcomeSupported),
 		)
 	}
 	return &Service{
@@ -106,13 +100,11 @@ func NewService(sc ServiceConfig) (*Service, error) {
 		deviceKey:       sc.DeviceKey,
 		readAuthority:   sc.ReadAuthority,
 		procSvc:         procSvc,
-		cueSvc:          sc.CueService,
 		vitality:        sc.Vitality,
 		semanticClient:  sc.SemanticClient,
 		embeddingClient: sc.EmbeddingClient,
 		rerankClient:    sc.RerankClient,
 		quotaLedger:     sc.QuotaLedger,
-		sourceReadable:  sc.SourceReadable,
 		clock:           clk,
 		cfg:             cfg,
 		configHash:      sc.ConfigHash,
@@ -160,42 +152,12 @@ func (s *Service) HandleIssueMcpBinding(
 	}, nil
 }
 
-func (s *Service) HandleRecallCue(ctx context.Context, cmd ipc.RecallCueCommand) (ipc.RecallCueResponse, error) {
-	if s.cueSvc == nil || !cmd.Validate() {
-		return ipc.RecallCueResponse{}, ErrUntrusted
-	}
-	switch cmd.Action {
-	case ipc.RecallCueAuthorize:
-		res, err := s.cueSvc.Authorize(ctx, recall.CueAuthorizeRequest{Snapshot: cmd.Snapshot})
-		if err != nil {
-			return ipc.RecallCueResponse{}, ErrUntrusted
-		}
-		return ipc.RecallCueResponse{Status: res.Status}, nil
-	case ipc.RecallCueOutcome:
-		res, err := s.cueSvc.RecordOutcome(ctx, recall.CueOutcomeRequest{
-			Snapshot: cmd.Snapshot,
-			Outcome:  cmd.Outcome,
-		})
-		if err != nil {
-			return ipc.RecallCueResponse{}, ErrUntrusted
-		}
-		return ipc.RecallCueResponse{Status: res.Status}, nil
-	default:
-		return ipc.RecallCueResponse{}, ErrUntrusted
-	}
-}
-
-// HandleMcpReturned confirms post-stdout delivery, advancing only originalReqID's
-// still-current Routed usages in returnedRevs to Returned.
 func (s *Service) HandleMcpReturned(
-	ctx context.Context,
+	_ context.Context,
 	originalReqID model.RequestID,
 	ackReqID model.RequestID,
 	returnedRevs []model.RevisionID,
 ) error {
-	if s.procSvc == nil {
-		return ErrInvalidInput
-	}
 	if err := originalReqID.Validate(); err != nil {
 		return ErrInvalidInput
 	}
@@ -205,14 +167,12 @@ func (s *Service) HandleMcpReturned(
 	if len(returnedRevs) == 0 || len(returnedRevs) > 2 {
 		return ErrInvalidInput
 	}
-	revStrs := make([]string, len(returnedRevs))
-	for i, rev := range returnedRevs {
+	for _, rev := range returnedRevs {
 		if err := rev.Validate(); err != nil {
 			return ErrInvalidInput
 		}
-		revStrs[i] = rev.String()
 	}
-	return s.procSvc.ConfirmReturn(ctx, originalReqID.String(), ackReqID.String(), revStrs)
+	return nil
 }
 
 func (s *Service) HandleMcpCall(
@@ -279,7 +239,7 @@ func (s *Service) Handle(ctx context.Context, req Request) (*CallOutcome, error)
 		return s.handleWorkAnnotation(ctx, reqID, binding, req, cfg, cfgHash, liveAuth)
 	}
 
-	standaloneSearch := req.Action == model.McpActionSearch && !search.IsDueQuery(req.Input)
+	standaloneSearch := req.Action == model.McpActionSearch
 	var anchor *QueryAnchor
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var rErr error
@@ -347,10 +307,6 @@ func (s *Service) buildSearchService(cfg config.Config, liveAuth *liveReadAuthor
 		vitOverlay = va
 		vitRecorder = va
 	}
-	recallAdapter := &recallServiceAdapter{
-		sourceReadable: s.sourceReadable,
-		blockedChecker: liveAuth,
-	}
 	return &search.Service{
 		Store:            s.store,
 		Config:           &cfg,
@@ -369,10 +325,8 @@ func (s *Service) buildSearchService(cfg config.Config, liveAuth *liveReadAuthor
 			fallbackWorktreeID:  clonePtr(fallbackWtID),
 			clock:               s.clock,
 		},
-		RecallValidator: recallAdapter,
-		RecallLedger:    recallAdapter,
-		Authorizer:      liveAuth,
-		Clock:           serviceClock{fn: s.clock},
+		Authorizer: liveAuth,
+		Clock:      serviceClock{fn: s.clock},
 	}
 }
 
@@ -787,12 +741,8 @@ func scopeUnresolvedEnvelope(reqID model.RequestID) *ipc.McpResultEnvelope {
 	return emptyEnvelope(reqID, ipc.McpStatusScopeUnresolved, "unresolved", "unknown", "scope_unresolved")
 }
 
-func untrustedEnvelopeForAction(reqID model.RequestID, action model.McpAction, input, scopeLabel string) *ipc.McpResultEnvelope {
+func untrustedEnvelopeForAction(reqID model.RequestID, action model.McpAction, _, scopeLabel string) *ipc.McpResultEnvelope {
 	switch {
-	case action == model.McpActionSearch && search.IsDueQuery(input):
-		env := emptyEnvelope(reqID, ipc.McpStatusNoMatch, scopeLabel, "complete", "repository_read_restricted")
-		env.Freshness = "current"
-		return env
 	case action == model.McpActionGet:
 		env := emptyEnvelope(reqID, ipc.McpStatusNotFound, scopeLabel, "complete", "source_read_restricted")
 		env.Freshness = "current"

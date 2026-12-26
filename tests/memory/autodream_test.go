@@ -87,9 +87,6 @@ func (c *dreamStubClient) CompressToolChunk(context.Context, []llm.ToolPreCompre
 func (c *dreamStubClient) DeriveEpisodeSummary(context.Context, llm.EpisodeTrajectoryInput, llm.AdmissionFunc) (llm.EpisodeSummary, llm.Usage, error) {
 	panic("unexpected DeriveEpisodeSummary")
 }
-func (c *dreamStubClient) ExtractAssets(context.Context, llm.AssetExtractionInput, uint64, llm.AdmissionFunc) (llm.AssetExtractionOutput, llm.Usage, error) {
-	panic("unexpected ExtractAssets")
-}
 func (c *dreamStubClient) ReconcileAssets(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
 	panic("unexpected ReconcileAssets")
 }

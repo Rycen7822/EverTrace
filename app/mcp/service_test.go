@@ -24,8 +24,6 @@ import (
 	"evertrace/edge/mcpstdio"
 	"evertrace/edge/wire"
 	"evertrace/hosts/repo"
-	"evertrace/memory/procedure"
-	"evertrace/memory/recall"
 	"evertrace/storage/store"
 )
 
@@ -200,7 +198,6 @@ type activeWorkChain struct {
 	wsID      model.WorkstreamID
 	epID      model.WorkEpisodeID
 	epRevID   model.RevisionID
-	cpKey     string
 	bindingID model.WorkBindingRevisionID
 	opID      model.OperationID
 }
@@ -235,21 +232,9 @@ func (e *svcTestEnv) seedActiveWorkChain(
 		ExpectedStateTransition: "verified",
 	}
 
-	cp := procedure.WorkCheckpointRecord{
-		EpisodeID:             epID,
-		EpisodeRevisionID:     epRev,
-		SourceWatermark:       10,
-		ActiveAttemptIDs:      []model.AttemptID{},
-		AttemptRevisionRefs:   []procedure.CheckpointAttemptRef{},
-		PhaseContract:         phase,
-		OpenLoops:             openLoops,
-		VerifierState:         model.VerifierUnverified,
-		VerifierRefs:          []string{},
-		CreatedReason:         cpReason,
-		ContinuationCandidate: contCand,
-		AlgorithmRevision:     1,
-	}
-	cpKey := cp.StableKey()
+	_ = cpReason
+	_ = contCand
+	_ = openLoops
 
 	ep := model.WorkEpisode{
 		EpisodeID:                  epID,
@@ -266,21 +251,12 @@ func (e *svcTestEnv) seedActiveWorkChain(
 		BoundaryStatus:             model.BoundaryProvisional,
 		SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
 		CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-		CheckpointRefs:             codec.NonNilSlice[string]{cpKey},
+		CheckpointRefs:             codec.NonNilSlice[string]{},
 		SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
 		SourceWatermark:            10,
 		ConfirmationWatermark:      0,
 	}
 
-	laneJSON, _ := json.Marshal(map[string]any{
-		"execution_lane_id":    laneID.String(),
-		"host_session_id":      sessionID,
-		"agent_id":             agentID,
-		"host_lane_key":        "main",
-		"status":               "active",
-		"adapter_manifest_ids": []string{"codex-local-v1"},
-		"operation_ids":        []string{opID.String()},
-	})
 	wsPayloadMap := map[string]any{
 		"workstream_id":      wsID.String(),
 		"task_id":            taskID.String(),
@@ -296,7 +272,6 @@ func (e *svcTestEnv) seedActiveWorkChain(
 	}
 	wsJSON, _ := json.Marshal(wsPayloadMap)
 	epJSON, _ := json.Marshal(ep)
-	cpJSON, _ := json.Marshal(cp)
 	taskJSON, _ := json.Marshal(map[string]any{
 		"task_id":           taskID.String(),
 		"revision_id":       taskRev.String(),
@@ -326,14 +301,6 @@ func (e *svcTestEnv) seedActiveWorkChain(
 
 	ctx := context.Background()
 	if err := e.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if err := tx.UpsertCaptureLane(store.CaptureLane{
-			ExecutionLaneID: laneID.String(),
-			LaneRevision:    1,
-			Status:          "active",
-			LaneJSON:        string(laneJSON),
-		}); err != nil {
-			return err
-		}
 		if err := tx.UpsertTask(store.Task{
 			RevisionID:    taskRev.String(),
 			TaskID:        taskID.String(),
@@ -376,13 +343,6 @@ func (e *svcTestEnv) seedActiveWorkChain(
 		}, sessionID); err != nil {
 			return err
 		}
-		if err := tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
-			CheckpointKey:     cpKey,
-			EpisodeRevisionID: epRev.String(),
-			PayloadJSON:       string(cpJSON),
-		}); err != nil {
-			return err
-		}
 		taskStr := taskID.String()
 		wsStr := wsID.String()
 		epStr := epID.String()
@@ -414,7 +374,6 @@ func (e *svcTestEnv) seedActiveWorkChain(
 		wsID:      wsID,
 		epID:      epID,
 		epRevID:   epRev,
-		cpKey:     cpKey,
 		bindingID: bindID,
 		opID:      opID,
 	}
@@ -719,45 +678,16 @@ func TestScopeResolutionExactChainAgyIsolationAndShardOverride(t *testing.T) {
 		t.Fatalf("client_cwd drift on pinned connection MUST fail closed, got %+v err=%v", outDrift.Envelope, err)
 	}
 
-	chain := env.seedActiveWorkChain("sess-exact", "agent-primary", &env.repoA, &env.wtA, model.CheckpointManual, false, nil)
-	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		l2 := model.NewExecutionLaneID()
-		b, _ := json.Marshal(map[string]any{
-			"execution_lane_id": l2.String(),
-			"host_session_id":   "sess-exact",
-			"agent_id":          "agent-secondary",
-			"status":            "active",
-		})
-		return tx.UpsertCaptureLane(store.CaptureLane{
-			ExecutionLaneID: l2.String(),
-			LaneRevision:    1,
-			Status:          "active",
-			LaneJSON:        string(b),
-		})
-	}); err != nil {
-		t.Fatal(err)
-	}
 	err = env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		ambigScope := ResolvedScope{
-			Workspace: wire.PublicWorkspace{Kind: wire.WorkspaceActive},
-			Anchor:    &wire.BindingAnchor{SessionID: "sess-exact", TurnID: "t1", ToolUseID: "u1"},
-			Mechanism: ScopeExactClaim,
-		}
-		aAmbig, err := ResolveQueryAnchor(rx, ambigScope, pluginCwd, false)
-		if err != nil || aAmbig != nil {
-			t.Fatalf("expected ambiguous lanes to fail closed, got %+v err=%v", aAmbig, err)
-		}
 		exactOverride := ResolvedScope{
 			Workspace: wire.PublicWorkspace{Kind: wire.WorkspaceRepository, Value: env.repoB.String()},
 			Anchor:    &wire.BindingAnchor{SessionID: "sess-exact", TurnID: "t1", ToolUseID: "u1", AgentID: strPtr("agent-primary")},
+			BoundCwd:  strPtr(env.repoAPath),
 			Mechanism: ScopeExactClaim,
 		}
 		aOver, err := ResolveQueryAnchor(rx, exactOverride, pluginCwd, false)
 		if err != nil || aOver == nil {
 			t.Fatalf("expected exact override anchor, got %+v err=%v", aOver, err)
-		}
-		if aOver.TaskID == nil || *aOver.TaskID != chain.taskID || aOver.EpisodeID == nil || *aOver.EpisodeID != chain.epID {
-			t.Fatalf("expected active task/episode preserved, got %+v", aOver)
 		}
 		if aOver.RepositoryID == nil || *aOver.RepositoryID != env.repoB || aOver.WorktreeID != nil {
 			t.Fatalf("expected repoB shard override, got %+v", aOver)
@@ -836,86 +766,12 @@ func TestLiveHostTrustRecheckAndStickyRevocation(t *testing.T) {
 	}
 }
 
-func TestSearchTrackedProcedureAndPostStdoutMcpReturnedAlignment(t *testing.T) {
+func TestSearchProcedureCardBudgetAndUntrackedDelivery(t *testing.T) {
 	env := newSvcTestEnv(t)
 	ctx := context.Background()
 
-	chain := env.seedActiveWorkChain("sess-proc", "codex", &env.repoA, &env.wtA, model.CheckpointManual, false, nil)
-	attID := model.NewAttemptID()
-	attRevID := model.NewRevisionID()
-	nowUS := env.clk.Now().UnixMicro()
-	attRec := procedure.AttemptRecord{
-		AttemptID:          attID,
-		RevisionID:         attRevID,
-		RevisionGeneration: 1,
-		TaskID:             chain.taskID,
-		WorkstreamID:       chain.wsID,
-		EpisodeID:          &chain.epID,
-		RepositoryID:       &env.repoA,
-		WorktreeIDs:        []model.WorktreeID{env.wtA},
-		ExecutionStatus:    procedure.ExecRunning,
-		AdoptionStatus:     procedure.AdoptionCandidate,
-		Verification:       model.VerifierUnverified,
-		LifecycleStatus:    procedure.AttemptLifecycleActive,
-		StrategyContract: procedure.StrategyContract{
-			AcceptanceBoundaryRef: "tests pass",
-			ExpectedEffect:        "verified",
-		},
-		SourceWatermark: 10,
-	}
-	attJSON, _ := json.Marshal(attRec)
-	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		epStr := chain.epID.String()
-		repoStr := env.repoA.String()
-		wtStr := env.wtA.String()
-		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-			RevisionID:      attRevID.String(),
-			AttemptID:       attID.String(),
-			IsCurrent:       true,
-			TaskID:          chain.taskID.String(),
-			WorkstreamID:    chain.wsID.String(),
-			EpisodeID:       &epStr,
-			RepositoryID:    &repoStr,
-			WorktreeID:      &wtStr,
-			LifecycleStatus: "active",
-			Actionable:      true,
-			PayloadJSON:     string(attJSON),
-		}); err != nil {
-			return err
-		}
-		cps, err := tx.ListWorkCheckpointsByEpisode(chain.epRevID.String(), 8)
-		if err != nil || len(cps) == 0 {
-			return err
-		}
-		var cp procedure.WorkCheckpointRecord
-		if err := json.Unmarshal([]byte(cps[0].PayloadJSON), &cp); err != nil {
-			return err
-		}
-		cp.ActiveAttemptIDs = []model.AttemptID{attID}
-		cp.AttemptRevisionRefs = []procedure.CheckpointAttemptRef{{AttemptID: attID, RevisionID: attRevID}}
-		cpBytes, _ := json.Marshal(cp)
-		if err := tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
-			CheckpointKey:     cp.StableKey(),
-			EpisodeRevisionID: chain.epRevID.String(),
-			PayloadJSON:       string(cpBytes),
-		}); err != nil {
-			return err
-		}
-		stmt, _, err := tx.Conn().Prepare(`UPDATE work_episodes SET updated_seq = ? WHERE revision_id = ?`)
-		if err != nil {
-			return err
-		}
-		stmt.BindInt64(1, tx.Seq())
-		stmt.BindText(2, chain.epRevID.String())
-		stmt.Step()
-		sErr := stmt.Err()
-		stmt.Close()
-		return sErr
-	}); err != nil {
-		t.Fatalf("seed active attempt: %v", err)
-	}
-	_ = nowUS
-	procID, procRevID := env.seedProcedure(env.repoA, "Deploy Go v2 Runbook", "deploy_runbook_canary", true)
+	env.seedActiveWorkChain("sess-proc", "codex", &env.repoA, &env.wtA, model.CheckpointManual, false, nil)
+	_, procRevID := env.seedProcedure(env.repoA, "Deploy Go v2 Runbook", "deploy_runbook_canary", true)
 
 	grant, err := env.svc.HandleIssueMcpBinding(ipc.McpBindingIssueCommand{
 		SessionID:                "sess-proc",
@@ -939,66 +795,34 @@ func TestSearchTrackedProcedureAndPostStdoutMcpReturnedAlignment(t *testing.T) {
 		ClientCwd:    env.repoAPath,
 	})
 	if err != nil {
-		t.Fatalf("Handle tracked search: %v", err)
+		t.Fatalf("Handle search: %v", err)
 	}
-	if out.Envelope.Status != ipc.McpStatusOk || len(out.Envelope.Items.Procedures) != 1 {
-		t.Fatalf("expected 1 tracked procedure card, got status=%s procs=%+v", out.Envelope.Status, out.Envelope.Items.Procedures)
+	if out.Envelope.Status != ipc.McpStatusOk || len(out.Envelope.Items.Procedures) != 1 ||
+		*out.Envelope.Items.Procedures[0].ObjectRevisionRef != procRevID.String() {
+		t.Fatalf("expected 1 procedure card for %s, got status=%s procs=%+v", procRevID, out.Envelope.Status, out.Envelope.Items.Procedures)
 	}
-	if out.DeliveryAck == nil || out.DeliveryAck.RequestID != searchReqID ||
-		len(out.DeliveryAck.RevisionIDs) != 1 || out.DeliveryAck.RevisionIDs[0] != procRevID {
-		t.Fatalf("unexpected DeliveryAck: %+v (want req=%s rev=%s)", out.DeliveryAck, searchReqID, procRevID)
+	if out.DeliveryAck != nil {
+		t.Fatalf("untracked procedure card MUST NOT produce DeliveryAck, got %+v", out.DeliveryAck)
 	}
-
 	var cardBody map[string]any
 	if err := json.Unmarshal([]byte(*out.Envelope.Items.Procedures[0].Text), &cardBody); err != nil {
 		t.Fatal(err)
 	}
-	if cardBody["usage_tracked"] != true || cardBody["decision"] != "APPLY" {
-		t.Fatalf("unexpected tracked card JSON: %+v", cardBody)
+	if cardBody["usage_tracked"] != false || cardBody["reason"] != "scope_matched_untracked" {
+		t.Fatalf("unexpected procedure card JSON: %+v", cardBody)
 	}
 
-	readUsageStage := func() model.ProcedureUsageStage {
-		var stage model.ProcedureUsageStage
-		if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			stmt, _, err := rx.Conn().Prepare(`SELECT payload_json FROM procedure_usages WHERE procedure_revision_id = ? AND is_current = 1`)
-			if err != nil {
-				return err
-			}
-			defer stmt.Close()
-			stmt.BindText(1, procRevID.String())
-			if !stmt.Step() {
-				t.Fatalf("no current procedure_usages row for %s", procRevID)
-			}
-			var u model.ProcedureUsageRevision
-			if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &u); err != nil {
-				return err
-			}
-			stage = u.Stage
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return stage
+	if err := env.svc.HandleMcpReturned(ctx, searchReqID, model.NewRequestID(), []model.RevisionID{procRevID}); err != nil {
+		t.Fatalf("HandleMcpReturned valid args: %v", err)
 	}
-	if got := readUsageStage(); got != model.UsageStageRouted {
-		t.Fatalf("before McpReturned, usage stage = %q, want %q", got, model.UsageStageRouted)
+	if err := env.svc.HandleMcpReturned(ctx, "", model.NewRequestID(), []model.RevisionID{procRevID}); err == nil {
+		t.Fatalf("expected error on empty originalRequestID")
 	}
 
-	ackReqID := model.NewRequestID()
-	if err := env.svc.HandleMcpReturned(ctx, out.DeliveryAck.RequestID, ackReqID, out.DeliveryAck.RevisionIDs); err != nil {
-		t.Fatalf("HandleMcpReturned: %v", err)
-	}
-	if got := readUsageStage(); got != model.UsageStageReturned {
-		t.Fatalf("after McpReturned, usage stage = %q, want %q", got, model.UsageStageReturned)
-	}
-	if err := env.svc.HandleMcpReturned(ctx, out.DeliveryAck.RequestID, ackReqID, out.DeliveryAck.RevisionIDs); err != nil {
-		t.Fatalf("idempotent HandleMcpReturned replay failed: %v", err)
-	}
-
-	procZeroID, procZeroRevID := env.seedProcedure(env.repoA, "Zero Budget Runbook", "zero_budget_canary", true)
-	zeroCfg := config.DefaultConfig()
-	zeroCfg.Search.SearchTokenBudget = 0
-	env.svc.UpdateConfig(zeroCfg, [32]byte{1})
+	_, procZeroRevID := env.seedProcedure(env.repoA, "Tight Budget Runbook", "zero_budget_canary", true)
+	tightCfg := config.DefaultConfig()
+	tightCfg.Search.SearchTokenBudget = 1
+	env.svc.UpdateConfig(tightCfg, [32]byte{1})
 	grantZero, err := env.svc.HandleIssueMcpBinding(ipc.McpBindingIssueCommand{
 		SessionID:                "sess-proc",
 		TurnID:                   "turn-zero",
@@ -1008,7 +832,7 @@ func TestSearchTrackedProcedureAndPostStdoutMcpReturnedAlignment(t *testing.T) {
 		LauncherProtocolRevision: wire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
-		t.Fatalf("HandleIssueMcpBinding zero budget: %v", err)
+		t.Fatalf("HandleIssueMcpBinding tight budget: %v", err)
 	}
 	outZero, err := env.svc.Handle(ctx, Request{
 		ConnectionID: "conn-proc",
@@ -1018,17 +842,16 @@ func TestSearchTrackedProcedureAndPostStdoutMcpReturnedAlignment(t *testing.T) {
 		ClientCwd:    env.repoAPath,
 	})
 	if err != nil {
-		t.Fatalf("Handle zero budget search: %v", err)
+		t.Fatalf("Handle tight budget search: %v", err)
 	}
 	if len(outZero.Envelope.Items.Procedures) != 0 || outZero.DeliveryAck != nil || !outZero.Envelope.Truncated {
-		t.Fatalf("search_token_budget=0 must drop tracked card & omit DeliveryAck, got procs=%d ack=%+v trunc=%v",
+		t.Fatalf("tight search_token_budget must drop procedure card, got procs=%d ack=%+v trunc=%v",
 			len(outZero.Envelope.Items.Procedures), outZero.DeliveryAck, outZero.Envelope.Truncated)
 	}
 	if !slices.Contains(outZero.Envelope.NextRefs, procZeroRevID.String()) {
-		t.Fatalf("expected dropped tracked card ref %s in next_refs, got %v", procZeroRevID, outZero.Envelope.NextRefs)
+		t.Fatalf("expected dropped procedure card ref %s in next_refs, got %v", procZeroRevID, outZero.Envelope.NextRefs)
 	}
 	env.svc.UpdateConfig(config.DefaultConfig(), [32]byte{2})
-	_ = procZeroID
 
 	_, procBRevID := env.seedProcedure(env.repoB, "Untracked Skill Card", "untracked_skill_canary", false)
 	outUntracked, err := env.svc.Handle(ctx, Request{
@@ -1046,229 +869,6 @@ func TestSearchTrackedProcedureAndPostStdoutMcpReturnedAlignment(t *testing.T) {
 	}
 	if outUntracked.DeliveryAck != nil {
 		t.Fatalf("untracked skill card MUST NOT produce DeliveryAck, got %+v", outUntracked.DeliveryAck)
-	}
-	var untrackedBody map[string]any
-	if err := json.Unmarshal([]byte(*outUntracked.Envelope.Items.Procedures[0].Text), &untrackedBody); err != nil {
-		t.Fatal(err)
-	}
-	if untrackedBody["usage_tracked"] != false || untrackedBody["reason"] != "scope_matched_untracked" {
-		t.Fatalf("unexpected untracked card JSON: %+v", untrackedBody)
-	}
-	if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM procedure_usages WHERE procedure_revision_id = ?`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		stmt.BindText(1, procBRevID.String())
-		if stmt.Step() && stmt.ColumnInt64(0) != 0 {
-			t.Fatalf("untracked skill delivery wrote %d procedure_usages rows, want 0", stmt.ColumnInt64(0))
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	_ = procID
-}
-
-func TestSearchDueRecallCueEndToEnd(t *testing.T) {
-	env := newSvcTestEnv(t)
-	ctx := context.Background()
-
-	chain := env.seedActiveWorkChain("sess-due", "codex", &env.repoA, &env.wtA, model.CheckpointCompact, true, []string{"finish auth migration"})
-	nowUS := env.clk.Now().UnixMicro()
-	expUS := nowUS + int64(time.Hour/time.Microsecond)
-
-	epRev := chain.epRevID
-	bindID := chain.bindingID
-	need := model.RecallNeed{
-		RecallNeedID:            model.NewRecallNeedID(),
-		RevisionID:              model.NewRevisionID(),
-		SessionID:               chain.sessionID,
-		ExecutionLaneID:         chain.laneID,
-		TaskID:                  chain.taskID,
-		WorkstreamID:            chain.wsID,
-		EpisodeRevisionID:       chain.epRevID,
-		RepositoryID:            &env.repoA,
-		WorktreeID:              &env.wtA,
-		SourceWatermark:         10,
-		BoundaryEventRef:        chain.cpKey,
-		TriggerFamily:           model.TriggerExplicitOrRecovery,
-		TriggerState:            model.RecallTriggerState{PhaseKind: model.PhaseImplement, VerifierState: model.VerifierUnverified, AttemptIDs: codec.NonNilSlice[model.AttemptID]{}, BindingRevisionID: &bindID, ScopeEffectRefs: codec.NonNilSlice[model.ScopeEffectID]{}},
-		MatchedContractIDs:      codec.NonNilSlice[[32]byte]{},
-		SourceRevisionIDs:       codec.NonNilSlice[model.RevisionID]{chain.epRevID},
-		RecallPlan:              model.RecallPlan{Reason: string(model.TriggerExplicitOrRecovery), NormativeConstraintRefs: codec.NonNilSlice[string]{}, RelevantEpisodeRevision: &epRev, OpenLoops: codec.NonNilSlice[string]{"finish auth migration"}, StaleDeliveredObjects: codec.NonNilSlice[string]{}, SupportingEvidenceRefs: codec.NonNilSlice[string]{}},
-		ObligationState:         model.RecallObligationActive,
-		DeliveryState:           model.RecallDeliveryDetected,
-		AgentResponse:           model.RecallResponseNotRetrieved,
-		ObligationExpiresAtUS:   &expUS,
-		PresentationExpiresAtUS: expUS,
-		CreatedAtUS:             nowUS,
-	}
-	if err := need.Seal(); err != nil {
-		t.Fatalf("need.Seal: %v", err)
-	}
-	needJSON, _ := json.Marshal(need)
-	repoStr := env.repoA.String()
-	wtStr := env.wtA.String()
-	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		return tx.UpsertRecallNeed(store.RecallNeed{
-			RecallNeedID:      need.RecallNeedID.String(),
-			RevisionID:        need.RevisionID.String(),
-			SessionID:         need.SessionID,
-			ExecutionLaneID:   need.ExecutionLaneID.String(),
-			TaskID:            need.TaskID.String(),
-			WorkstreamID:      need.WorkstreamID.String(),
-			EpisodeRevisionID: need.EpisodeRevisionID.String(),
-			RepositoryID:      &repoStr,
-			WorktreeID:        &wtStr,
-			ObligationState:   string(need.ObligationState),
-			DeliveryState:     string(need.DeliveryState),
-			AgentResponse:     string(need.AgentResponse),
-			PayloadJSON:       string(needJSON),
-		})
-	}); err != nil {
-		t.Fatalf("UpsertRecallNeed: %v", err)
-	}
-
-	var cfgHash [32]byte
-	cfgHash[0] = 9
-	snap, err := wire.ForDataDir(
-		env.dataDir,
-		1,
-		wire.SpoolLimits{HighWatermarkBytes: 1 << 20, LowWatermarkBytes: 1 << 19, MaxMainFiles: 8, EmergencySlots: 2},
-		wire.RecoverySnapshotSettings{
-			Gate:                       wire.RecoveryGateDisabled,
-			PreflightTimeoutMs:         100,
-			EffectiveConfigHash:        cfgHash,
-			ClassifierRevision:         1,
-			MaxBundleBytes:             4096,
-			MaxUntrackedFileBytes:      1024,
-			MaxUntrackedTotalBytes:     2048,
-			RecallCueGate:              wire.RecallCueGateActive,
-			RecallCueAdapterManifestID: "codex-local-v1",
-		},
-	)
-	if err != nil {
-		t.Fatalf("wire.ForDataDir: %v", err)
-	}
-	attID := model.NewPresentationAttemptID()
-	cueSnap := model.RecallCueSnapshot{
-		PresentationAttemptID: attID,
-		SessionID:             chain.sessionID,
-		ExecutionLaneID:       chain.laneID,
-		HostLaneKey:           "main",
-		RecallNeedHash:        need.RecallNeedHash,
-		ExpiresAtUS:           expUS,
-		RuntimeGeneration:     1,
-		AdapterManifestID:     "codex-local-v1",
-	}
-	if err := cueSnap.Seal(); err != nil {
-		t.Fatalf("cueSnap.Seal: %v", err)
-	}
-	snap.RecallCues = []wire.RecallCueSnapshot{recall.ToHostwireCue(cueSnap)}
-	snapPath := wire.SnapshotPath(env.dataDir)
-	if err := snap.Publish(snapPath); err != nil {
-		t.Fatalf("snap.Publish: %v", err)
-	}
-
-	cueSvc := recall.NewCueService(recall.CueServiceConfig{
-		Store:             env.st,
-		Gate:              wire.RecallCueGateActive,
-		AdapterManifestID: "codex-local-v1",
-		RuntimeGeneration: 1,
-		DataDir:           env.dataDir,
-		Clock:             func() int64 { return env.clk.Now().UnixMicro() },
-	})
-	cfg := config.DefaultConfig()
-	svcWithCue, err := NewService(ServiceConfig{
-		Store:         env.st,
-		Bindings:      env.bindings,
-		Config:        &cfg,
-		DeviceKey:     env.key,
-		ReadAuthority: repo.NewCurrentConfigAuthority(env.codexDir, "", ""),
-		CueService:    cueSvc,
-		Clock:         env.clk.Now,
-	})
-	if err != nil {
-		t.Fatalf("NewService with CueService: %v", err)
-	}
-
-	authResp, err := svcWithCue.HandleRecallCue(ctx, ipc.RecallCueCommand{
-		Action:   ipc.RecallCueAuthorize,
-		Snapshot: cueSnap,
-	})
-	if err != nil || authResp.Status != ipc.RecallCueStatusAuthorized {
-		t.Fatalf("HandleRecallCue authorize failed: %+v err=%v", authResp, err)
-	}
-	outResp, err := svcWithCue.HandleRecallCue(ctx, ipc.RecallCueCommand{
-		Action:   ipc.RecallCueOutcome,
-		Snapshot: cueSnap,
-		Outcome:  ipc.PresentationEmitted,
-	})
-	if err != nil || outResp.Status != ipc.RecallCueStatusOutcomeAccepted {
-		t.Fatalf("HandleRecallCue outcome failed: %+v err=%v", outResp, err)
-	}
-
-	unboundDue, err := svcWithCue.Handle(ctx, Request{
-		ConnectionID: "conn-due",
-		Action:       model.McpActionSearch,
-		Workspace:    "@active",
-		Input:        "@due",
-		ClientCwd:    env.repoAPath,
-	})
-	if err != nil || unboundDue.Envelope.Status != ipc.McpStatusScopeUnresolved {
-		t.Fatalf("unbound @due expected scope_unresolved, got %+v err=%v", unboundDue.Envelope, err)
-	}
-
-	grantDue, err := svcWithCue.HandleIssueMcpBinding(ipc.McpBindingIssueCommand{
-		SessionID:                chain.sessionID,
-		TurnID:                   "turn-due",
-		ToolUseID:                "tool-due",
-		AgentID:                  strPtr("codex"),
-		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "@due"},
-		LauncherProtocolRevision: wire.BindingProtocolRevision,
-	}, nil)
-	if err != nil {
-		t.Fatalf("HandleIssueMcpBinding @due: %v", err)
-	}
-	dueRes, err := svcWithCue.Handle(ctx, Request{
-		ConnectionID: "conn-due",
-		Action:       model.McpActionSearch,
-		Workspace:    grantDue.BoundWorkspace,
-		Input:        "@due",
-		ClientCwd:    env.repoAPath,
-	})
-	if err != nil {
-		t.Fatalf("Handle @due: %v", err)
-	}
-	if dueRes.Envelope.Status != ipc.McpStatusOk || len(dueRes.Envelope.Items.Evidence) == 0 || dueRes.Envelope.Items.Evidence[0].Kind != "recall_brief" {
-		t.Fatalf("expected recall_brief for @due, got %+v", dueRes.Envelope)
-	}
-	if !strings.Contains(*dueRes.Envelope.Items.Evidence[0].Text, "finish auth migration") {
-		t.Fatalf("expected open loop inside recall_brief, got %s", *dueRes.Envelope.Items.Evidence[0].Text)
-	}
-
-	grantDue2, err := svcWithCue.HandleIssueMcpBinding(ipc.McpBindingIssueCommand{
-		SessionID:                chain.sessionID,
-		TurnID:                   "turn-due-2",
-		ToolUseID:                "tool-due-2",
-		AgentID:                  strPtr("codex"),
-		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "@due"},
-		LauncherProtocolRevision: wire.BindingProtocolRevision,
-	}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	dueRes2, err := svcWithCue.Handle(ctx, Request{
-		ConnectionID: "conn-due",
-		Action:       model.McpActionSearch,
-		Workspace:    grantDue2.BoundWorkspace,
-		Input:        "@due",
-		ClientCwd:    env.repoAPath,
-	})
-	if err != nil || dueRes2.Envelope.Status != ipc.McpStatusNoRecallNeeded {
-		t.Fatalf("second @due expected no_recall_needed, got %+v err=%v", dueRes2.Envelope, err)
 	}
 }
 
@@ -1777,7 +1377,7 @@ func TestObservedHostReportPolicyNormativePartitionAndStrictEnvelope(t *testing.
 			ConfirmationWatermark:      10,
 			SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
 			CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-			CheckpointRefs:             codec.NonNilSlice[string]{chain.cpKey},
+			CheckpointRefs:             codec.NonNilSlice[string]{},
 			SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
 		}
 		b, _ := json.Marshal(closedEp)
@@ -1817,81 +1417,12 @@ func TestObservedHostReportPolicyNormativePartitionAndStrictEnvelope(t *testing.
 	}
 }
 
-func TestEndToEndStdioFlushMcpReturnedAndBrokenPipe(t *testing.T) {
+func TestEndToEndStdioFlushAndBrokenPipe(t *testing.T) {
 	env := newSvcTestEnv(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	chain := env.seedActiveWorkChain("sess-e2e-ret", "codex", &env.repoA, &env.wtA, model.CheckpointManual, false, nil)
-	attID := model.NewAttemptID()
-	attRevID := model.NewRevisionID()
-	attRec := procedure.AttemptRecord{
-		AttemptID:          attID,
-		RevisionID:         attRevID,
-		RevisionGeneration: 1,
-		TaskID:             chain.taskID,
-		WorkstreamID:       chain.wsID,
-		EpisodeID:          &chain.epID,
-		RepositoryID:       &env.repoA,
-		WorktreeIDs:        []model.WorktreeID{env.wtA},
-		ExecutionStatus:    procedure.ExecRunning,
-		AdoptionStatus:     procedure.AdoptionCandidate,
-		Verification:       model.VerifierUnverified,
-		LifecycleStatus:    procedure.AttemptLifecycleActive,
-		StrategyContract:   procedure.StrategyContract{AcceptanceBoundaryRef: "tests pass", ExpectedEffect: "verified"},
-		SourceWatermark:    10,
-	}
-	attJSON, _ := json.Marshal(attRec)
-	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		epStr := chain.epID.String()
-		repoStr := env.repoA.String()
-		wtStr := env.wtA.String()
-		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-			RevisionID:      attRevID.String(),
-			AttemptID:       attID.String(),
-			IsCurrent:       true,
-			TaskID:          chain.taskID.String(),
-			WorkstreamID:    chain.wsID.String(),
-			EpisodeID:       &epStr,
-			RepositoryID:    &repoStr,
-			WorktreeID:      &wtStr,
-			LifecycleStatus: "active",
-			Actionable:      true,
-			PayloadJSON:     string(attJSON),
-		}); err != nil {
-			return err
-		}
-		cps, err := tx.ListWorkCheckpointsByEpisode(chain.epRevID.String(), 8)
-		if err != nil || len(cps) == 0 {
-			return err
-		}
-		var cp procedure.WorkCheckpointRecord
-		if err := json.Unmarshal([]byte(cps[0].PayloadJSON), &cp); err != nil {
-			return err
-		}
-		cp.ActiveAttemptIDs = []model.AttemptID{attID}
-		cp.AttemptRevisionRefs = []procedure.CheckpointAttemptRef{{AttemptID: attID, RevisionID: attRevID}}
-		cpBytes, _ := json.Marshal(cp)
-		if err := tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
-			CheckpointKey:     cp.StableKey(),
-			EpisodeRevisionID: chain.epRevID.String(),
-			PayloadJSON:       string(cpBytes),
-		}); err != nil {
-			return err
-		}
-		stmt, _, err := tx.Conn().Prepare(`UPDATE work_episodes SET updated_seq = ? WHERE revision_id = ?`)
-		if err != nil {
-			return err
-		}
-		stmt.BindInt64(1, tx.Seq())
-		stmt.BindText(2, chain.epRevID.String())
-		stmt.Step()
-		sErr := stmt.Err()
-		stmt.Close()
-		return sErr
-	}); err != nil {
-		t.Fatal(err)
-	}
 	_, procRevID := env.seedProcedure(env.repoA, "E2E Stdio Flush Runbook", "e2e_stdio_flush_canary", true)
 
 	// Short /tmp socket dir to stay well under Linux UNIX_PATH_MAX = 108.
@@ -1937,30 +1468,6 @@ func TestEndToEndStdioFlushMcpReturnedAndBrokenPipe(t *testing.T) {
 		})
 	}()
 
-	readStage := func() model.ProcedureUsageStage {
-		var stg model.ProcedureUsageStage
-		if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			stmt, _, err := rx.Conn().Prepare(`SELECT payload_json FROM procedure_usages WHERE procedure_revision_id = ? AND is_current = 1`)
-			if err != nil {
-				return err
-			}
-			defer stmt.Close()
-			stmt.BindText(1, procRevID.String())
-			if !stmt.Step() {
-				return nil
-			}
-			var u model.ProcedureUsageRevision
-			if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &u); err != nil {
-				return err
-			}
-			stg = u.Stage
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		return stg
-	}
-
 	initLines := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"test","version":"1"},"capabilities":{}}}` + "\n" +
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}` + "\n"
 
@@ -1994,9 +1501,6 @@ func TestEndToEndStdioFlushMcpReturnedAndBrokenPipe(t *testing.T) {
 	_ = mcpBroken.Close()
 	if errBroken == nil {
 		t.Fatal("expected broken stdout error on second response line")
-	}
-	if got := readStage(); got != model.UsageStageRouted {
-		t.Fatalf("broken stdout MUST leave usage stage=%q, got %q", model.UsageStageRouted, got)
 	}
 	ackMu.Lock()
 	if ackCount != 0 {
@@ -2034,15 +1538,9 @@ func TestEndToEndStdioFlushMcpReturnedAndBrokenPipe(t *testing.T) {
 		t.Fatalf("healthy mcpstdio.Serve: %v", err)
 	}
 	_ = mcpOK.Close()
-
-	if got := readStage(); got != model.UsageStageReturned {
-		t.Fatalf("after healthy stdout flush, usage stage = %q, want %q", got, model.UsageStageReturned)
+	if !strings.Contains(stdoutBuf.String(), procRevID.String()) {
+		t.Fatalf("healthy stdout missing procedure revision %s: %s", procRevID, stdoutBuf.String())
 	}
-	ackMu.Lock()
-	if ackCount != 1 {
-		t.Fatalf("expected exactly 1 McpReturned ack after flush, got %d", ackCount)
-	}
-	ackMu.Unlock()
 
 	cancel()
 	<-srvDone

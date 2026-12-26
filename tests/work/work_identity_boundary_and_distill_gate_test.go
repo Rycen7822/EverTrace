@@ -338,7 +338,6 @@ func TestSourceStartBoundaryCatalogResolutionAndWorkIdentityRelationalInvariants
 	ep1Rev := model.NewRevisionID().String()
 	ep2 := model.NewWorkEpisodeID().String()
 	ep2Rev := model.NewRevisionID().String()
-	att1 := model.NewAttemptID().String()
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		if err := tx.UpsertTask(store.Task{
@@ -372,18 +371,7 @@ func TestSourceStartBoundaryCatalogResolutionAndWorkIdentityRelationalInvariants
 				return err
 			}
 		}
-		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-			RevisionID: model.NewRevisionID().String(), AttemptID: att1, IsCurrent: true,
-			TaskID: task1Cont, WorkstreamID: ws1, EpisodeID: &ep1,
-			LifecycleStatus: "completed", Actionable: true, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		cp := store.WorkCheckpoint{CheckpointKey: "cp:ep1:1", EpisodeRevisionID: ep1Rev, PayloadJSON: `{"step":"verified"}`}
-		if err := tx.UpsertWorkCheckpoint(cp); err != nil {
-			return err
-		}
-		return tx.UpsertWorkCheckpoint(cp)
+		return nil
 	}); err != nil {
 		t.Fatalf("seed work identity rows: %v", err)
 	}
@@ -400,10 +388,6 @@ func TestSourceStartBoundaryCatalogResolutionAndWorkIdentityRelationalInvariants
 		page, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{SessionID: "sess-two-ws", Descending: false, Limit: 10})
 		if err != nil || len(page.Items) != 2 || page.Items[0].Episode.WorkstreamID == page.Items[1].Episode.WorkstreamID {
 			t.Fatalf("expected 2 distinct open workstream episodes in one session, got %+v err=%v", page, err)
-		}
-		cps, err := rx.ListWorkCheckpointsByEpisode(ep1Rev, 10)
-		if err != nil || len(cps) != 1 || cps[0].CheckpointKey != "cp:ep1:1" {
-			t.Fatalf("expected 1 idempotent checkpoint for ep1Rev, got %+v err=%v", cps, err)
 		}
 		return nil
 	}); err != nil {

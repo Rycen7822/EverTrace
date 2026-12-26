@@ -463,6 +463,203 @@ func (p taskScopePayload) topLevelWorktreeIDs() []string {
 	return out
 }
 
+type RepoTaskClosure struct {
+	Worktrees       map[string]struct{}
+	Tasks           map[string]struct{}
+	CrossScopeTasks map[string]struct{}
+}
+
+func CollectRepoTaskClosure(rx *ReadTx, repoStr string) (*RepoTaskClosure, error) {
+	conn := rx.Conn()
+	wtList, err := queryStringColumn(conn, `SELECT DISTINCT worktree_id FROM worktrees WHERE repository_id = ?`, repoStr)
+	if err != nil {
+		return nil, err
+	}
+	repoWorktrees := toStringSet(wtList)
+	repoTasks := make(map[string]struct{})
+	addTask := func(id string) {
+		if id != "" {
+			repoTasks[id] = struct{}{}
+		}
+	}
+
+	directTasks, err := queryStringColumn(conn, `
+		SELECT DISTINCT task_id FROM workstreams
+		 WHERE repository_id = ?
+		    OR ((repository_id IS NULL OR repository_id = ?)
+		        AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
+		UNION
+		SELECT DISTINCT task_id FROM work_episodes
+		 WHERE repository_id = ?
+		    OR ((repository_id IS NULL OR repository_id = ?)
+		        AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
+		    OR workstream_id IN (
+		        SELECT workstream_id FROM workstreams
+		        WHERE repository_id = ?
+		           OR ((repository_id IS NULL OR repository_id = ?)
+		               AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
+		    )
+		UNION
+		SELECT DISTINCT primary_task_id FROM work_bindings
+		 WHERE primary_task_id IS NOT NULL
+		   AND (repository_id = ?
+		        OR ((repository_id IS NULL OR repository_id = ?)
+		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
+		        OR primary_workstream_id IN (
+		            SELECT workstream_id FROM workstreams
+		            WHERE repository_id = ?
+		               OR ((repository_id IS NULL OR repository_id = ?)
+		                   AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?))
+		        ))
+		UNION
+		SELECT DISTINCT task_id FROM atoms
+		 WHERE task_id IS NOT NULL
+		   AND (repository_id = ?
+		        OR ((repository_id IS NULL OR repository_id = ?)
+		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
+		UNION
+		SELECT DISTINCT task_id FROM proposals
+		 WHERE task_id IS NOT NULL
+		   AND (repository_id = ?
+		        OR ((repository_id IS NULL OR repository_id = ?)
+		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
+		UNION
+		SELECT DISTINCT task_id FROM source_records
+		 WHERE task_id IS NOT NULL
+		   AND (repository_id = ?
+		        OR ((repository_id IS NULL OR repository_id = ?)
+		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
+		UNION
+		SELECT DISTINCT task_id FROM semantic_digests
+		 WHERE task_id IS NOT NULL
+		   AND (repository_id = ?
+		        OR ((repository_id IS NULL OR repository_id = ?)
+		            AND worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)))
+		UNION
+		SELECT DISTINCT e.task_id
+		FROM work_episodes e
+		JOIN episode_sessions es ON es.episode_id = e.episode_id
+		JOIN sessions s ON s.session_id = es.session_id
+		WHERE s.resolved_repository_id = ?
+		   OR s.prospective_repository_id = ?
+		   OR s.resolved_worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)
+		   OR s.prospective_worktree_id IN (SELECT worktree_id FROM worktrees WHERE repository_id = ?)
+	`,
+		repoStr, repoStr, repoStr,
+		repoStr, repoStr, repoStr, repoStr, repoStr, repoStr,
+		repoStr, repoStr, repoStr, repoStr, repoStr, repoStr,
+		repoStr, repoStr, repoStr,
+		repoStr, repoStr, repoStr,
+		repoStr, repoStr, repoStr,
+		repoStr, repoStr, repoStr,
+		repoStr, repoStr, repoStr, repoStr,
+	)
+	if err != nil {
+		return nil, err
+	}
+	for _, tid := range directTasks {
+		addTask(tid)
+	}
+
+	membershipTasks, err := collectTaskIDsByScopeMemberships(conn, repoStr, repoWorktrees)
+	if err != nil {
+		return nil, err
+	}
+	for _, tid := range membershipTasks {
+		addTask(tid)
+	}
+
+	purgedList, err := queryStringColumn(conn, `SELECT DISTINCT repository_id FROM scope_purges`)
+	if err != nil {
+		return nil, err
+	}
+	purgedRepos := toStringSet(purgedList)
+
+	crossScopeTasks := make(map[string]struct{})
+	checkOtherRepo := func(tid, rid string) bool {
+		if rid == "" || rid == repoStr {
+			return false
+		}
+		if _, purged := purgedRepos[rid]; purged {
+			return false
+		}
+		crossScopeTasks[tid] = struct{}{}
+		return true
+	}
+
+	for tid := range repoTasks {
+		repos, err := rx.ResolveTaskControllingRepos(tid)
+		if err != nil {
+			return nil, err
+		}
+		matched := false
+		for _, rid := range repos {
+			if checkOtherRepo(tid, rid) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		stmt, _, err := conn.Prepare(`
+			SELECT DISTINCT COALESCE(s.resolved_repository_id, ''),
+			                COALESCE(s.prospective_repository_id, ''),
+			                COALESCE(s.resolved_worktree_id, ''),
+			                COALESCE(s.prospective_worktree_id, '')
+			FROM work_episodes e
+			JOIN episode_sessions es ON es.episode_id = e.episode_id
+			JOIN sessions s ON s.session_id = es.session_id
+			WHERE e.task_id = ?
+		`)
+		if err != nil {
+			return nil, err
+		}
+		stmt.BindText(1, tid)
+		var wtCheck []string
+		for stmt.Step() {
+			if checkOtherRepo(tid, stmt.ColumnText(0)) || checkOtherRepo(tid, stmt.ColumnText(1)) {
+				matched = true
+				break
+			}
+			for _, col := range []int{2, 3} {
+				if w := stmt.ColumnText(col); w != "" {
+					wtCheck = append(wtCheck, w)
+				}
+			}
+		}
+		stepErr := stmt.Err()
+		stmt.Close()
+		if stepErr != nil {
+			return nil, stepErr
+		}
+		if matched || len(wtCheck) == 0 {
+			continue
+		}
+		wtRepos, err := ResolveWorktreeReposBatch(rx.Context(), rx, wtCheck)
+		if err != nil {
+			return nil, err
+		}
+		for _, w := range wtCheck {
+			for _, r := range wtRepos[w] {
+				if checkOtherRepo(tid, r) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				break
+			}
+		}
+	}
+
+	return &RepoTaskClosure{
+		Worktrees:       repoWorktrees,
+		Tasks:           repoTasks,
+		CrossScopeTasks: crossScopeTasks,
+	}, nil
+}
+
 func collectTaskIDsByScopeMemberships(
 	conn *sqlite3.Conn,
 	repoID string,
@@ -592,26 +789,6 @@ func taskHasSurvivingWorkRefs(conn *sqlite3.Conn, taskID string) (bool, error) {
 		WHERE e.task_id = ? AND `+survivingEpisodeCond, taskID)
 	if err != nil || remEP > 0 {
 		return remEP > 0, err
-	}
-	remAtt, err := querySingleInt64(conn, `
-		SELECT COUNT(*) FROM work_attempts a
-		WHERE a.task_id = ?
-		  AND (
-			(a.repository_id IS NOT NULL AND NOT EXISTS (
-				SELECT 1 FROM scope_purges sp WHERE sp.repository_id = a.repository_id
-			))
-			OR a.worktree_id IS NOT NULL
-			OR EXISTS (
-				SELECT 1 FROM workstreams w
-				WHERE w.workstream_id = a.workstream_id AND `+survivingWorkstreamCond+`
-			)
-			OR (a.episode_id IS NOT NULL AND EXISTS (
-				SELECT 1 FROM work_episodes e
-				WHERE e.episode_id = a.episode_id AND `+survivingEpisodeCond+`
-			))
-		  )`, taskID)
-	if err != nil || remAtt > 0 {
-		return remAtt > 0, err
 	}
 	remWB, err := querySingleInt64(conn, `
 		SELECT COUNT(*) FROM work_bindings wb

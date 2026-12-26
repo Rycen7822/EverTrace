@@ -109,22 +109,6 @@ func isProposalReadableTx(rx *store.ReadTx, row *store.Proposal, p *model.Revisi
 	return true, nil
 }
 
-func isNegativeEvidenceReadableTx(rx *store.ReadTx, row *store.ProcedureNegativeEvidence) (bool, error) {
-	if row == nil {
-		return false, nil
-	}
-	ok, err := rx.IsScopeReadable(derefStr(row.RepositoryID), derefStr(row.WorktreeID), row.TaskID)
-	if err != nil || !ok {
-		return ok, err
-	}
-	if row.ProcedureRevisionID != "" {
-		if pRow, pr, pErr := lookupProcedureByRef(rx, row.ProcedureRevisionID); pErr == nil && pr != nil {
-			return isModelScopeReadableTx(rx, derefStr(pRow.RepositoryID), derefStr(pRow.WorktreeID), "", pr.Draft.Scope)
-		}
-	}
-	return true, nil
-}
-
 func lookupAtomByRef(rx *store.ReadTx, revOrID string) (*store.Atom, *model.Atom, error) {
 	row, err := rx.GetAtomByRef(revOrID)
 	if err != nil {
@@ -224,17 +208,6 @@ func lookupSourceRecord(rx *store.ReadTx, ref, rev string) (*store.SourceRecord,
 		return nil, err
 	}
 	return rec, nil
-}
-
-func lookupNegativeEvidenceByRef(rx *store.ReadTx, id string) (*store.ProcedureNegativeEvidence, error) {
-	row, err := rx.GetNegativeEvidenceByRef(id)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return row, nil
 }
 
 type checkedRecord struct {
@@ -890,146 +863,4 @@ func enrichSourceDigestsTx(rx *store.ReadTx, evidenceRefs []string) []SourceDige
 		})
 	}
 	return out
-}
-
-var usageStageOrder = map[string]int{
-	"eligible":      0,
-	"routed":        1,
-	"returned":      2,
-	"claimed":       3,
-	"adopted":       4,
-	"stage_aligned": 5,
-	"action":        6,
-	"completion":    7,
-	"outcome":       8,
-}
-
-func buildProcedureUsageLedger(rx *store.ReadTx, procRevID, after string) *ProcedureUsageLedgerView {
-	usages, hasMore, err := rx.ListProcedureUsageRefs(procRevID, after, 8)
-	if err != nil {
-		return nil
-	}
-	recs := make([]ProcedureUsageRecordView, 0, len(usages))
-	for _, u := range usages {
-		var modelU model.ProcedureUsageRevision
-		_ = codec.UnmarshalStrict([]byte(u.PayloadJSON), &modelU)
-		stage := string(modelU.Stage)
-		routedLbl, exposedLbl := "未知", "未知"
-		if pos, ok := usageStageOrder[stage]; ok {
-			if pos >= 1 {
-				routedLbl = "是"
-			} else {
-				routedLbl = "否"
-			}
-			if pos >= 2 {
-				exposedLbl = "是"
-			} else {
-				exposedLbl = "否"
-			}
-		}
-		recs = append(recs, ProcedureUsageRecordView{
-			Stage:            stage,
-			RevisionID:       u.UsageRevisionID,
-			UsageID:          u.ProcedureUsageID,
-			Eligible:         modelU.Eligible == model.ProcTruthTrue,
-			RoutedLabel:      routedLbl,
-			ExposedLabel:     exposedLbl,
-			ActionAligned:    string(modelU.ActionAligned),
-			VerifierAligned:  string(modelU.VerifierAligned),
-			OutcomeSupported: string(modelU.OutcomeSupported),
-		})
-	}
-	nextCur := ""
-	if hasMore && len(usages) > 0 {
-		nextCur = usages[len(usages)-1].UsageRevisionID
-	}
-	return &ProcedureUsageLedgerView{
-		ContentState: "ready",
-		Partial:      false,
-		NextCursor:   nextCur,
-		Records:      recs,
-	}
-}
-
-type parsedNegativeReviewPayload struct {
-	ReviewEventID    string   `json:"review_event_id"`
-	Status           string   `json:"status"`
-	Reason           string   `json:"reason"`
-	CreatedAtUS      *int64   `json:"created_at_us"`
-	ReviewGeneration uint32   `json:"review_generation"`
-	EvidenceRefs     []string `json:"evidence_refs"`
-}
-
-func parseNegativeReviewJSON(raw *string) (revID, status, reason string, createdAt *int64) {
-	s := derefStr(raw)
-	if s == "" {
-		return "", "", "", nil
-	}
-	var p parsedNegativeReviewPayload
-	if json.Unmarshal([]byte(s), &p) != nil {
-		return "", "", "", nil
-	}
-	return p.ReviewEventID, p.Status, p.Reason, p.CreatedAtUS
-}
-
-func buildNegativeCardView(row store.ProcedureNegativeEvidence, frontier uint64) NegativeCardView {
-	var ev model.ProcedureNegativeEvidence
-	_ = codec.UnmarshalStrict([]byte(row.PayloadJSON), &ev)
-
-	levelLabel := row.Level
-	switch row.Level {
-	case "ineffective":
-		levelLabel = "未见效果"
-	case "suspected_harm":
-		levelLabel = "疑似有害"
-	case "confirmed_harm":
-		levelLabel = "确认有害"
-	}
-
-	phase, sig := "", ""
-	if ev.LocalContext != nil {
-		phase = string(ev.LocalContext.Phase)
-		if ev.LocalContext.FailureSignature != nil {
-			sig = *ev.LocalContext.FailureSignature
-		}
-	}
-	parsedRevID, parsedStatus, _, _ := parseNegativeReviewJSON(row.LatestReviewJSON)
-	revRevID := row.NegativeEvidenceID
-	if row.LatestReviewID != nil && *row.LatestReviewID != "" {
-		revRevID = *row.LatestReviewID
-	} else if parsedRevID != "" {
-		revRevID = parsedRevID
-	} else {
-		revRevID = newUUIDv7String()
-	}
-	nativeStatus := row.ReviewStatus
-	if nativeStatus == "" {
-		nativeStatus = parsedStatus
-	}
-
-	var choices []NegativeChoiceView
-	if row.ReviewStatus == "pending" {
-		choices = []NegativeChoiceView{
-			{Decision: "resolve_as_ineffective", Label: "归类为未见效果", RequestID: newUUIDv7String()},
-			{Decision: "dismiss_attribution", Label: "排除归因", RequestID: newUUIDv7String()},
-			{Decision: "confirm_harm", Label: "确认有害并停用", RequestID: newUUIDv7String()},
-		}
-	}
-
-	return NegativeCardView{
-		EvidenceID:            row.NegativeEvidenceID,
-		LevelLabel:            levelLabel,
-		ReviewStatus:          row.ReviewStatus,
-		HasReview:             true,
-		NativeReviewStatus:    nativeStatus,
-		ReviewRevisionID:      revRevID,
-		ObservedEffect:        ev.ObservedEffect,
-		ExpectedEffect:        ev.ExpectedEffect,
-		AttributionBasis:      string(ev.AttributionBasis),
-		Confounders:           append([]string(nil), ev.Confounders...),
-		LocalPhase:            phase,
-		LocalFailureSignature: sig,
-		Frontier:              strconv.FormatUint(frontier, 10),
-		Choices:               choices,
-	}
 }

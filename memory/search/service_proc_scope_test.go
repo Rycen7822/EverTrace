@@ -19,16 +19,14 @@ import (
 type spyRealProcedureRouter struct {
 	procSvc *procedure.Service
 
-	mu                sync.Mutex
-	lastAuthRevs      map[string]struct{}
-	lastUntrackedReq  *search.UntrackedMatchRequest
-	lastTrackedReq    *search.TrackedRouteRequest
-	rogueTrackedItems []search.RoutedProcedureItem
+	mu               sync.Mutex
+	lastAuthRevs     map[string]struct{}
+	lastUntrackedReq *search.UntrackedMatchRequest
 }
 
 func (r *spyRealProcedureRouter) BridgeFromDigests(
-	ctx context.Context,
-	_ *store.ReadTx,
+	_ context.Context,
+	rx *store.ReadTx,
 	authRevs map[string]struct{},
 	digestRefs map[string]struct{},
 	limit int,
@@ -39,20 +37,7 @@ func (r *spyRealProcedureRouter) BridgeFromDigests(
 		r.lastAuthRevs[id] = struct{}{}
 	}
 	r.mu.Unlock()
-	return r.procSvc.BridgeFromDigests(ctx, authRevs, digestRefs, limit), nil
-}
-
-func (r *spyRealProcedureRouter) RouteTracked(
-	_ context.Context,
-	req search.TrackedRouteRequest,
-) ([]search.RoutedProcedureItem, error) {
-	r.mu.Lock()
-	cp := req
-	cp.CandidateRevisions = slices.Clone(req.CandidateRevisions)
-	r.lastTrackedReq = &cp
-	out := slices.Clone(r.rogueTrackedItems)
-	r.mu.Unlock()
-	return out, nil
+	return r.procSvc.BridgeFromDigestsTx(rx, authRevs, digestRefs, limit)
 }
 
 func (r *spyRealProcedureRouter) MatchUntracked(
@@ -280,7 +265,6 @@ func TestSearchPhase6ProcedureScopeEnforcementAndEffectiveScope(t *testing.T) {
 	wt2 := model.NewWorktreeID()
 	task0 := model.NewTaskID()
 	wsID := model.NewWorkstreamID()
-	epRevID := model.NewRevisionID()
 
 	sdigWt0 := "sdig:" + model.NewRevisionID().String()[4:]
 	sdigGlobal := "sdig:" + model.NewRevisionID().String()[4:]
@@ -466,62 +450,6 @@ func TestSearchPhase6ProcedureScopeEnforcementAndEffectiveScope(t *testing.T) {
 		if uReq == nil || uReq.RepositoryID == nil || *uReq.RepositoryID != repo0 ||
 			uReq.WorktreeID == nil || *uReq.WorktreeID != wt0 {
 			t.Fatalf("MatchUntracked received wrong effective scope: %+v", uReq)
-		}
-	})
-
-	t.Run("tracked_route_anchor_wt1_task0_filter_scope_wt0_blocks_rogue_wt1", func(t *testing.T) {
-		router.mu.Lock()
-		router.rogueTrackedItems = []search.RoutedProcedureItem{
-			{
-				ProcedureID: procWt1ID, RevisionID: procWt1RevID, Decision: "APPLY",
-				Reason: "applicable", UsageTracked: true, Draft: &procWt1Rev.Draft,
-				UpdatedAtUS: 10_004, Actions: &procWt1Rev.Draft.Actions, Done: &procWt1Rev.Draft.Done,
-			},
-			{
-				ProcedureID: procWt0ID, RevisionID: procWt0RevID, Decision: "APPLY",
-				Reason: "applicable", UsageTracked: true, Draft: &procWt0Rev.Draft,
-				UpdatedAtUS: 10_003, Actions: &procWt0Rev.Draft.Actions, Done: &procWt0Rev.Draft.Done,
-			},
-		}
-		router.mu.Unlock()
-		t.Cleanup(func() {
-			router.mu.Lock()
-			router.rogueTrackedItems = nil
-			router.mu.Unlock()
-		})
-
-		res, err := svc.Search(ctx, search.SearchRequest{
-			RequestID: model.NewRequestID().String(),
-			Workspace: "@active",
-			Anchor: search.QueryAnchor{
-				Strength:          search.BindingExactClaim,
-				RepositoryID:      &repo0,
-				WorktreeID:        &wt1,
-				TaskID:            &task0,
-				WorkstreamID:      &wsID,
-				EpisodeRevisionID: &epRevID,
-			},
-			Input: "r4_sdig_wt0_bridge_canary; filter scope=" + wt0.String(),
-		})
-		if err != nil {
-			t.Fatalf("Search err: %v", err)
-		}
-		if hasProc(res.Items, procWt1ID) {
-			t.Fatalf("rogue procWt1 leaked through RouteTracked under scope=wt0: %+v", res.Items)
-		}
-		if !hasProc(res.Items, procWt0ID) {
-			t.Fatalf("expected procWt0 from RouteTracked under scope=wt0, got %+v", res.Items)
-		}
-		router.mu.Lock()
-		tReq := router.lastTrackedReq
-		router.mu.Unlock()
-		if tReq == nil || tReq.Anchor.WorktreeID == nil || *tReq.Anchor.WorktreeID != wt0 ||
-			tReq.Anchor.RepositoryID == nil || *tReq.Anchor.RepositoryID != repo0 {
-			t.Fatalf("RouteTracked received wrong effective anchor: %+v", tReq)
-		}
-		if slices.Contains(tReq.CandidateRevisions, procWt1RevID.String()) {
-			t.Fatalf("RouteTracked CandidateRevisions contained out-of-scope procWt1: %v",
-				tReq.CandidateRevisions)
 		}
 	})
 

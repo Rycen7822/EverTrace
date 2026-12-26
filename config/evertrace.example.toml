@@ -28,10 +28,6 @@ get_token_budget = 1200
 historical_metadata_backfill = true
 max_body_import_mib_per_run = 256
 
-[capture]
-preview_bytes = 8192
-inline_payload_bytes = 32768
-
 [recovery]
 capture_timeout = "10s"
 max_bundle_mib = 256

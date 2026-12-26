@@ -1140,27 +1140,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			}
 		}
 
-		for _, neg := range []store.ProcedureNegativeEvidence{
-			{
-				NegativeEvidenceID: seed.NegEvReviewID, ProcedureRevisionID: seed.ProcARev,
-				TaskID: seed.TaskAlphaID, RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-				Level: "ineffective", ReviewStatus: "pending",
-				LatestReviewID: webuiStrPtr(seed.NegEvReviewRev),
-				PayloadJSON:    `{"note":"flaky network retry"}`,
-			},
-			{
-				NegativeEvidenceID: seed.NegEvRevisionID, ProcedureRevisionID: seed.ProcBRev,
-				TaskID: seed.TaskAlphaID, RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-				Level: "ineffective", ReviewStatus: "pending",
-				LatestReviewID: webuiStrPtr(seed.NegEvRevisionRev),
-				PayloadJSON:    `{"note":"needs stricter check"}`,
-			},
-		} {
-			if err := tx.UpsertProcedureNegativeEvidence(neg); err != nil {
-				return err
-			}
-		}
-
 		seedAtomProposal := func(propID, propRev, subj, text string, prov model.AtomProvenance, status model.ProposalStatus, elig model.ProposalEligibility, createdBy model.ProposalCreatedBy, reason *string, acc *model.ProposalAcceptance, updatedSeq int64) error {
 			draft := model.AtomDraft{
 				Kind:              model.AtomKindConstraint,
@@ -1991,71 +1970,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	}
 
 	curFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
-
-	negRevDet := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "detail", "reference": seed.NegEvRevisionID, "revision": seed.NegEvRevisionID,
-		"frontier": curFrontier, "surface": "explorer", "object_kind": "procedure_negative_evidence",
-	})
-	negRevHTML := negRevDet["html"].(string)
-	webuiAssertNoTemplateLeak(t, "read:detail:negative_revision", negRevHTML)
-	negRevRev := webuiExtractAttr(t, negRevHTML, "data-review-revision")
-	negRevFrontier := webuiExtractAttr(t, negRevHTML, "data-frontier")
-	if negRevRev != seed.NegEvRevisionRev {
-		t.Fatalf("negative-revision detail review_revision=%q want %q", negRevRev, seed.NegEvRevisionRev)
-	}
-	negRevStale := cli.mustPostOK("/api/negative-revision", map[string]any{
-		"request_id":           webuiNewUUIDv7(t),
-		"negative_evidence_id": seed.NegEvRevisionID,
-		"review_revision":      webuiNewUUIDv7(t),
-		"frontier":             negRevFrontier,
-	})
-	if negRevStale["status"] != "conflict" || negRevStale["reason"] != "optimistic_conflict" {
-		t.Fatalf("negative-revision stale review_revision expected optimistic_conflict, got %#v", negRevStale)
-	}
-	negRevRes := cli.mustPostOK("/api/negative-revision", map[string]any{
-		"request_id":           webuiNewUUIDv7(t),
-		"negative_evidence_id": seed.NegEvRevisionID,
-		"review_revision":      negRevRev,
-		"frontier":             negRevFrontier,
-	})
-	if negRevRes["status"] != "applied" {
-		t.Fatalf("negative-revision failed: %#v", negRevRes)
-	}
-
-	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
-	negReviewDet := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "detail", "reference": seed.NegEvReviewID, "revision": seed.NegEvReviewID,
-		"frontier": curFrontier, "surface": "explorer", "object_kind": "procedure_negative_evidence",
-	})
-	negReviewHTML := negReviewDet["html"].(string)
-	webuiAssertNoTemplateLeak(t, "read:detail:negative_review", negReviewHTML)
-	negReviewRev := webuiExtractAttr(t, negReviewHTML, "data-review-revision")
-	negReviewFrontier := webuiExtractAttr(t, negReviewHTML, "data-frontier")
-	if negReviewRev != seed.NegEvReviewRev {
-		t.Fatalf("negative-review detail review_revision=%q want %q", negReviewRev, seed.NegEvReviewRev)
-	}
-	negReviewStale := cli.mustPostOK("/api/negative-review", map[string]any{
-		"request_id":           webuiNewUUIDv7(t),
-		"negative_evidence_id": seed.NegEvReviewID,
-		"review_revision":      webuiNewUUIDv7(t),
-		"frontier":             negReviewFrontier,
-		"decision":             "dismiss_attribution",
-	})
-	if negReviewStale["status"] != "conflict" || negReviewStale["reason"] != "optimistic_conflict" {
-		t.Fatalf("negative-review stale review_revision expected optimistic_conflict, got %#v", negReviewStale)
-	}
-	negReviewRes := cli.mustPostOK("/api/negative-review", map[string]any{
-		"request_id":           webuiNewUUIDv7(t),
-		"negative_evidence_id": seed.NegEvReviewID,
-		"review_revision":      negReviewRev,
-		"frontier":             negReviewFrontier,
-		"decision":             "dismiss_attribution",
-	})
-	if negReviewRes["status"] != "applied" {
-		t.Fatalf("negative-review failed: %#v", negReviewRes)
-	}
-
-	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	suspRes := cli.mustPostOK("/api/procedure-suspend", map[string]any{
 		"request_id": webuiNewUUIDv7(t),
 		"revision":   seed.ProcSuspendRev,

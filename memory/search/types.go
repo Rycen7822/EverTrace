@@ -736,58 +736,7 @@ type UntrackedMatchRequest struct {
 
 type ProcedureRouter interface {
 	BridgeFromDigests(ctx context.Context, r *store.ReadTx, authRevs map[string]struct{}, digestRefs map[string]struct{}, limit int) ([]string, error)
-	RouteTracked(ctx context.Context, req TrackedRouteRequest) ([]RoutedProcedureItem, error)
 	MatchUntracked(ctx context.Context, req UntrackedMatchRequest) ([]model.ProcedureRevision, error)
-}
-
-type RecallValidityKind uint8
-
-const (
-	RecallValid RecallValidityKind = iota
-	RecallUnavailable
-	RecallTerminal
-)
-
-type RecallValidationOutcome struct {
-	Kind          RecallValidityKind
-	TerminalState model.RecallObligationState
-}
-
-type RecallNeedValidator interface {
-	RevalidateForDelivery(ctx context.Context, r *store.ReadTx, need model.RecallNeed, nowUS int64) (RecallValidationOutcome, error)
-}
-
-type RecallAgentResponseOutcome uint8
-
-const (
-	RecallUpdateCommitted RecallAgentResponseOutcome = iota
-	RecallUpdateAlreadyReturned
-	RecallUpdateNotClaimable
-	RecallUpdateUnavailable
-	RecallUpdateRepoRestricted
-)
-
-// RecallLedgerWriter is wired via Service.RecallLedger or type-asserted on Service.RecallValidator
-// so memory/recall owns recall_needs ledger mutations without cyclic imports.
-type RecallLedgerWriter interface {
-	RecordAgentResponse(
-		ctx context.Context,
-		st *store.Store,
-		needID model.RecallNeedID,
-		resp model.RecallAgentResponse,
-		requestID string,
-		nowUS int64,
-		checkScopeBlocked func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed) (bool, error),
-		revalidate func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed, nowUS int64) (RecallValidationOutcome, error),
-	) (model.RecallNeed, RecallAgentResponseOutcome, error)
-	TransitionNeedTerminal(
-		ctx context.Context,
-		st *store.Store,
-		needID model.RecallNeedID,
-		terminalState model.RecallObligationState,
-		nowUS int64,
-		revalidate func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed, nowUS int64) (RecallValidationOutcome, error),
-	) error
 }
 
 // ReadAuthorizer gates repository and source reads prior to egress; implementations must return

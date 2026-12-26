@@ -192,9 +192,6 @@ func TestExactSlotsRelationsTemporalCountAndEntityDSL(t *testing.T) {
 	if topic, ok := EntityListTopic("list entities: sqlite wal"); !ok || topic != "sqlite wal" {
 		t.Fatalf("EntityListTopic failed: %q %v", topic, ok)
 	}
-	if !IsDueQuery(" @due ") {
-		t.Fatalf("IsDueQuery failed")
-	}
 	if file, ok := ParseHistoryQuery("history:internal/search/rank.go"); !ok || file != "internal/search/rank.go" {
 		t.Fatalf("ParseHistoryQuery failed: %q %v", file, ok)
 	}

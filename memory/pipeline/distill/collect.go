@@ -477,31 +477,16 @@ func procedureUsageFeedbackFromSummary(
 	rowPubState string,
 ) *llm.ProcedureUsageFeedback {
 	var summary llm.ProcedureUsageFeedback
-	if sum != nil {
-		if sum.PublicationState != nil {
-			ps := *sum.PublicationState
-			summary.PublicationState = &ps
-		}
-		summary.RoutedCount = sum.RoutedCount
-		summary.ExecutedCount = sum.ExecutedCount
-		summary.PositiveCount = sum.PositiveCount
-		summary.NegativePendingCount = sum.NegativePendingCount
-		summary.NegativeUpheldCount = sum.NegativeUpheldCount
-		summary.IneffectiveCount = sum.IneffectiveCount
-		summary.HarmfulCount = sum.HarmfulCount
-		summary.QuarantinedContexts = sum.SuspectedHarmLocalCount
+	if sum != nil && sum.PublicationState != nil {
+		ps := *sum.PublicationState
+		summary.PublicationState = &ps
 	}
 	if summary.PublicationState == nil {
 		if ps := strings.TrimSpace(rowPubState); ps != "" {
 			summary.PublicationState = &ps
 		}
 	}
-	hasSignal := summary.PublicationState != nil ||
-		summary.RoutedCount > 0 ||
-		summary.NegativePendingCount > 0 ||
-		summary.NegativeUpheldCount > 0 ||
-		summary.QuarantinedContexts > 0
-	if !hasSignal {
+	if summary.PublicationState == nil {
 		return nil
 	}
 	return &summary

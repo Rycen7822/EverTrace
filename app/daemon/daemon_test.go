@@ -31,7 +31,6 @@ import (
 	"evertrace/hosts/adapter"
 	"evertrace/hosts/importer"
 	"evertrace/hosts/recovery"
-	"evertrace/memory/procedure"
 	"evertrace/storage/store"
 	"evertrace/storage/vector"
 )
@@ -381,16 +380,13 @@ func TestDaemonConfigReadWriteReloadAndPoll(t *testing.T) {
 	}
 }
 
-func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
+func TestDaemonMcpBindingCallReturned(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary unavailable")
 	}
 
 	env := newTestDaemonEnv(t, "")
-	const manifestID = "manifest-recall-test-v1"
-	d, _, _ := startTestDaemon(t, env, Options{
-		RecallCueAdapterManifestID: manifestID,
-	})
+	d, _, _ := startTestDaemon(t, env, Options{})
 
 	repoDir := filepath.Join(env.root, "mcp-repo")
 	if err := os.MkdirAll(repoDir, 0o700); err != nil {
@@ -413,8 +409,6 @@ func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
 	wsRevID := model.NewRevisionID()
 	epID := model.NewWorkEpisodeID()
 	epRevID := model.NewRevisionID()
-	attID := model.NewAttemptID()
-	attRevID := model.NewRevisionID()
 	opID := model.NewOperationID()
 	bindID := model.NewWorkBindingRevisionID()
 	procID := model.NewProcedureID()
@@ -430,21 +424,6 @@ func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
 		AcceptanceBoundary:      "zebrafish smoke ok",
 		ExpectedStateTransition: "verified",
 	}
-	cpRec := procedure.WorkCheckpointRecord{
-		EpisodeID:             epID,
-		EpisodeRevisionID:     epRevID,
-		SourceWatermark:       10,
-		ActiveAttemptIDs:      []model.AttemptID{attID},
-		AttemptRevisionRefs:   []procedure.CheckpointAttemptRef{{AttemptID: attID, RevisionID: attRevID}},
-		PhaseContract:         phase,
-		OpenLoops:             []string{},
-		VerifierState:         model.VerifierUnverified,
-		VerifierRefs:          []string{},
-		CreatedReason:         model.CheckpointManual,
-		ContinuationCandidate: false,
-		AlgorithmRevision:     1,
-	}
-	cpKey := cpRec.StableKey()
 	epRec := model.WorkEpisode{
 		EpisodeID:                  epID,
 		RevisionID:                 epRevID,
@@ -460,29 +439,10 @@ func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
 		BoundaryStatus:             model.BoundaryProvisional,
 		SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
 		CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-		CheckpointRefs:             codec.NonNilSlice[string]{cpKey},
+		CheckpointRefs:             codec.NonNilSlice[string]{},
 		SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
 		SourceWatermark:            10,
 		ConfirmationWatermark:      0,
-	}
-	attRec := procedure.AttemptRecord{
-		AttemptID:          attID,
-		RevisionID:         attRevID,
-		RevisionGeneration: 1,
-		TaskID:             taskID,
-		WorkstreamID:       wsID,
-		EpisodeID:          &epID,
-		RepositoryID:       &repoID,
-		WorktreeIDs:        []model.WorktreeID{wtID},
-		ExecutionStatus:    procedure.ExecRunning,
-		AdoptionStatus:     procedure.AdoptionCandidate,
-		Verification:       model.VerifierUnverified,
-		LifecycleStatus:    procedure.AttemptLifecycleActive,
-		StrategyContract: procedure.StrategyContract{
-			AcceptanceBoundaryRef: "zebrafish smoke ok",
-			ExpectedEffect:        "verified",
-		},
-		SourceWatermark: 10,
 	}
 	procObj := model.ProcedureRevision{
 		ProcedureID:        procID,
@@ -535,15 +495,6 @@ func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
 	if err := procObj.Validate(); err != nil {
 		t.Fatalf("procObj.Validate: %v", err)
 	}
-	laneJSON, _ := json.Marshal(map[string]any{
-		"execution_lane_id":    laneID.String(),
-		"host_session_id":      "sess-1",
-		"agent_id":             "codex",
-		"host_lane_key":        "main",
-		"status":               "active",
-		"adapter_manifest_ids": []string{"codex-local-v1"},
-		"operation_ids":        []string{opID.String()},
-	})
 	taskJSON, _ := json.Marshal(map[string]any{
 		"task_id":           taskID.String(),
 		"revision_id":       taskRevID.String(),
@@ -561,8 +512,6 @@ func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
 		"active_worktree_instance_id": wtID.String(),
 	})
 	epJSON, _ := json.Marshal(epRec)
-	cpJSON, _ := json.Marshal(cpRec)
-	attJSON, _ := json.Marshal(attRec)
 	bindJSON, _ := json.Marshal(map[string]any{
 		"work_binding_revision_id": bindID.String(),
 		"operation_id":             opID.String(),
@@ -607,14 +556,6 @@ func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if err := tx.UpsertCaptureLane(store.CaptureLane{
-			ExecutionLaneID: laneID.String(),
-			LaneRevision:    1,
-			Status:          "active",
-			LaneJSON:        string(laneJSON),
-		}); err != nil {
-			return err
-		}
 		if err := tx.UpsertTask(store.Task{
 			RevisionID:    taskRevID.String(),
 			TaskID:        taskIDStr,
@@ -637,28 +578,6 @@ func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
 			WorktreeID:   &wtIDStr,
 			Status:       "active",
 			PayloadJSON:  string(wsJSON),
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-			RevisionID:      attRevID.String(),
-			AttemptID:       attID.String(),
-			IsCurrent:       true,
-			TaskID:          taskIDStr,
-			WorkstreamID:    wsIDStr,
-			EpisodeID:       &epIDStr,
-			RepositoryID:    &repoIDStr,
-			WorktreeID:      &wtIDStr,
-			LifecycleStatus: "active",
-			Actionable:      true,
-			PayloadJSON:     string(attJSON),
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
-			CheckpointKey:     cpKey,
-			EpisodeRevisionID: epRevID.String(),
-			PayloadJSON:       string(cpJSON),
 		}); err != nil {
 			return err
 		}
@@ -792,83 +711,17 @@ func TestDaemonMcpBindingCallReturnedAndRecallCue(t *testing.T) {
 	if err != nil || searchResp.Kind != ipc.ResponseMcpResult || searchResp.McpResult == nil {
 		t.Fatalf("McpCall(search): resp=%+v err=%v", searchResp, err)
 	}
-	if len(searchResp.McpResult.Items.Procedures) != 1 {
-		t.Fatalf("expected 1 tracked procedure card in search result, got %+v", searchResp.McpResult)
+	if len(searchResp.McpResult.Items.Procedures) != 1 ||
+		searchResp.McpResult.Items.Procedures[0].ObjectRevisionRef == nil ||
+		*searchResp.McpResult.Items.Procedures[0].ObjectRevisionRef != procRevID.String() {
+		t.Fatalf("expected 1 procedure card for %s in search result, got %+v", procRevID, searchResp.McpResult)
 	}
 
-	readUsageStage := func() model.ProcedureUsageStage {
-		t.Helper()
-		var stage model.ProcedureUsageStage
-		if err := d.Store().WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-			stmt, _, err := rx.Conn().Prepare(`SELECT payload_json FROM procedure_usages WHERE procedure_revision_id = ? AND is_current = 1`)
-			if err != nil {
-				return err
-			}
-			defer stmt.Close()
-			stmt.BindText(1, procRevID.String())
-			if !stmt.Step() {
-				t.Fatalf("no current procedure_usages row for %s", procRevID)
-			}
-			var u model.ProcedureUsageRevision
-			if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &u); err != nil {
-				return err
-			}
-			stage = u.Stage
-			return nil
-		}); err != nil {
-			t.Fatalf("readUsageStage: %v", err)
-		}
-		return stage
-	}
-	if got := readUsageStage(); got != model.UsageStageRouted {
-		t.Fatalf("usage stage before McpReturned = %q, want routed", got)
-	}
-
-	ackResp, err := mcpClient.Call(context.Background(), model.NewRequestID(), ipc.Command{
+	if _, err := mcpClient.Call(context.Background(), model.NewRequestID(), ipc.Command{
 		Kind:        ipc.CommandMcpReturned,
 		McpReturned: &ipc.McpReturnedCommand{RequestID: searchReqID},
-	})
-	if err != nil || ackResp.Kind != ipc.ResponseMcpReturned {
-		t.Fatalf("McpReturned: resp=%+v err=%v", ackResp, err)
-	}
-	if got := readUsageStage(); got != model.UsageStageReturned {
-		t.Fatalf("usage stage after McpReturned = %q, want returned", got)
-	}
-
-	snap := d.RuntimeSnapshot()
-	if snap == nil || snap.RecallCueGate != wire.RecallCueGateActive {
-		t.Fatalf("expected RecallCueGate active on snapshot, got %+v", snap)
-	}
-	hwCue := wire.RecallCueSnapshot{
-		SessionID:             "sess-unpub",
-		ExecutionLaneID:       model.NewExecutionLaneID().String(),
-		HostLaneKey:           "codex:main",
-		AdapterManifestID:     manifestID,
-		RuntimeGeneration:     snap.Generation,
-		RecallNeedHash:        wire.Digest32(sha256.Sum256([]byte("need-1"))),
-		PresentationAttemptID: model.NewPresentationAttemptID().String(),
-		ExpiresAtUs:           time.Now().Add(time.Minute).UnixMicro(),
-	}
-	hwCue.Checksum = hwCue.ComputeChecksum()
-	_, err = hook.Call(context.Background(), model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandRecallCue,
-		RecallCue: &ipc.RecallCueCommand{
-			Action: ipc.RecallCueAuthorize,
-			Snapshot: model.RecallCueSnapshot{
-				SessionID:             hwCue.SessionID,
-				ExecutionLaneID:       model.ExecutionLaneID(hwCue.ExecutionLaneID),
-				HostLaneKey:           hwCue.HostLaneKey,
-				AdapterManifestID:     hwCue.AdapterManifestID,
-				RuntimeGeneration:     hwCue.RuntimeGeneration,
-				RecallNeedHash:        [32]byte(hwCue.RecallNeedHash),
-				PresentationAttemptID: model.PresentationAttemptID(hwCue.PresentationAttemptID),
-				ExpiresAtUS:           hwCue.ExpiresAtUs,
-				Checksum:              [32]byte(hwCue.Checksum),
-			},
-		},
-	})
-	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
-		t.Fatalf("expected untrusted error for unpublished recall cue, got %v", err)
+	}); err == nil {
+		t.Fatalf("expected untrusted error for McpReturned without pending tracked delivery")
 	}
 }
 
@@ -1089,68 +942,16 @@ func TestDaemonRecoveryBarrierRequestRecoveryAndStartupReconcile(t *testing.T) {
 	if err != nil || term2.RecoveryBundleID == nil || *term2.RecoveryBundleID != *term.RecoveryBundleID {
 		t.Fatalf("RecoveryBarrier replay mismatch: %+v vs %+v, err=%v", term2, term, err)
 	}
-
-	runGit("checkout", "--", "hello.txt")
-	cli, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientCLI, 5*time.Second)
-	if err != nil {
-		t.Fatalf("Connect cli: %v", err)
-	}
-	defer cli.Close()
-
-	applyReqID := model.NewRequestID()
-	applyResp, err := cli.Call(context.Background(), applyReqID, ipc.Command{
-		Kind: ipc.CommandRequestRecovery,
-		RequestRecovery: &ipc.RequestRecoveryCommand{
-			RecoveryBundleID:         *term.RecoveryBundleID,
-			TargetWorktreeInstanceID: wtID,
-			ApplicationKind:          ipc.RecoveryApplicationPatch,
-		},
-	})
-	if err != nil || applyResp.RecoveryAction == nil || !applyResp.RecoveryAction.Validate() {
-		t.Fatalf("RequestRecovery: resp=%+v err=%v", applyResp, err)
-	}
-	if applyResp.RecoveryAction.ApplicationStatus == nil || *applyResp.RecoveryAction.ApplicationStatus != ipc.RecoveryApplicationApplied {
-		t.Fatalf("expected patch applied, got %+v", applyResp.RecoveryAction)
-	}
-	restored, err := os.ReadFile(targetFile)
-	if err != nil || string(restored) != "line1\nline2-modified\n" {
-		t.Fatalf("restored file content = %q, err=%v", string(restored), err)
-	}
-
-	replayApply, err := cli.Call(context.Background(), applyReqID, ipc.Command{
-		Kind: ipc.CommandRequestRecovery,
-		RequestRecovery: &ipc.RequestRecoveryCommand{
-			RecoveryBundleID:         *term.RecoveryBundleID,
-			TargetWorktreeInstanceID: wtID,
-			ApplicationKind:          ipc.RecoveryApplicationPatch,
-		},
-	})
-	if err != nil || replayApply.RecoveryAction == nil || !replayApply.RecoveryAction.Replayed {
-		t.Fatalf("RequestRecovery replay expected Replayed=true, got %+v, err=%v", replayApply, err)
-	}
-
-	unsupResp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandRequestRecovery,
-		RequestRecovery: &ipc.RequestRecoveryCommand{
-			RecoveryBundleID:         *term.RecoveryBundleID,
-			TargetWorktreeInstanceID: wtID,
-			ApplicationKind:          ipc.RecoveryApplicationMixed,
-		},
-	})
-	if err != nil || unsupResp.RecoveryAction == nil ||
-		unsupResp.RecoveryAction.UnsupportedReason == nil ||
-		*unsupResp.RecoveryAction.UnsupportedReason != ipc.RecoveryUnsupportedApplicationKind {
-		t.Fatalf("expected unsupported_application_kind, got %+v, err=%v", unsupResp, err)
-	}
 }
 
 func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T) {
 	env := newTestDaemonEnv(t, "\n[llm]\nenabled = false\n")
-	d, _, _ := startTestDaemon(t, env, Options{
-		RecallCueAdapterManifestID: "manifest-sanitizer-test",
-	})
+	d, _, _ := startTestDaemon(t, env, Options{})
 
-	snap := d.RuntimeSnapshot()
+	snapCopy := *d.RuntimeSnapshot()
+	snap := &snapCopy
+	snap.RecallCueGate = wire.RecallCueGateActive
+	snap.RecallCueAdapterManifestID = "manifest-sanitizer-test"
 	cue := wire.RecallCueSnapshot{
 		SessionID:             "sess-san",
 		ExecutionLaneID:       model.NewExecutionLaneID().String(),
@@ -1998,23 +1799,6 @@ func TestDaemonConcurrentConfigReloadBackupCreateAndHealth(t *testing.T) {
 		}
 	}()
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		baseSnap := d.RuntimeSnapshot()
-		if baseSnap == nil {
-			errCh <- fmt.Errorf("initial RuntimeSnapshot is nil")
-			return
-		}
-		for i := 0; i < iters; i++ {
-			cp := *baseSnap
-			if err := d.publishRuntimeSnapshotFromRecall(&cp); err != nil {
-				errCh <- fmt.Errorf("publishRuntimeSnapshotFromRecall iter %d: %w", i, err)
-				return
-			}
-		}
-	}()
-
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
@@ -2315,8 +2099,6 @@ func TestDaemonMaintenanceBarrierBlocksWatchOnceAndWebUICallbacksUnderRace(t *te
 		defer wg.Done()
 		defer stopW.Store(true)
 		hooks := scheduler.MaintenanceHooks{
-			PauseRecall:             d.pauseRecallForMaintenance,
-			ResumeRecall:            d.resumeRecallAfterMaintenance,
 			QuiesceRecovery:         d.quiesceRecoveryForMaintenance,
 			ResumeRecovery:          d.resumeRecoveryAfterMaintenance,
 			SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
@@ -2710,19 +2492,17 @@ func TestDaemonConfigIdempotencyValidationAndConflict(t *testing.T) {
 	}
 }
 
-func TestDaemonHotReloadRecoveryBudgetAndRecallPreservation(t *testing.T) {
+func TestDaemonHotReloadRecoveryBudget(t *testing.T) {
 	ctx := context.Background()
 	const (
 		recManifest = "manifest-rec-reload-v1"
-		cueManifest = "manifest-cue-reload-v1"
 		mib         = uint64(1 << 20)
 		mibInt64    = int64(1 << 20)
 	)
 	env := newTestDaemonEnv(t, "")
 	d, _, _ := startTestDaemon(t, env, Options{
-		RecoveryAdapterManifestID:  recManifest,
-		RecallCueAdapterManifestID: cueManifest,
-		ConfigPollInterval:         time.Hour,
+		RecoveryAdapterManifestID: recManifest,
+		ConfigPollInterval:        time.Hour,
 	})
 
 	startupSnap := d.RuntimeSnapshot()
@@ -2822,34 +2602,6 @@ func TestDaemonHotReloadRecoveryBudgetAndRecallPreservation(t *testing.T) {
 	}
 	assertSnapAndBudget("after rejected SetBudget", 3_000, 64, 16, 16, hotHash, 0)
 
-	cue := wire.RecallCueSnapshot{
-		SessionID:             "sess-rec-reload",
-		ExecutionLaneID:       model.NewExecutionLaneID().String(),
-		HostLaneKey:           "codex:main",
-		AdapterManifestID:     cueManifest,
-		RuntimeGeneration:     startupSnap.Generation,
-		RecallNeedHash:        wire.Digest32(sha256.Sum256([]byte("need-reload"))),
-		PresentationAttemptID: model.NewPresentationAttemptID().String(),
-		ExpiresAtUs:           time.Now().Add(time.Minute).UnixMicro(),
-	}
-	cue.Seal()
-
-	staleNext := *startupSnap
-	staleNext.RecoveryGate = wire.RecoveryGateDisabled
-	staleNext.RecoveryAdapterManifestID = ""
-	staleNext.RecallCues = []wire.RecallCueSnapshot{cue}
-	if err := d.publishRuntimeSnapshotFromRecall(&staleNext); err != nil {
-		t.Fatalf("publishRuntimeSnapshotFromRecall(with cue): %v", err)
-	}
-	assertSnapAndBudget("after recall cue publish", 3_000, 64, 16, 16, hotHash, 1)
-
-	staleClear := *startupSnap
-	staleClear.RecallCues = nil
-	if err := d.publishRuntimeSnapshotFromRecall(&staleClear); err != nil {
-		t.Fatalf("publishRuntimeSnapshotFromRecall(clear cues): %v", err)
-	}
-	assertSnapAndBudget("after recall cue clear", 3_000, 64, 16, 16, hotHash, 0)
-
 	cfgNormal := fmt.Sprintf(
 		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
 			"[recovery]\ncapture_timeout = \"5s\"\nmax_bundle_mib = 128\n"+
@@ -2867,8 +2619,8 @@ func TestDaemonHotReloadRecoveryBudgetAndRecallPreservation(t *testing.T) {
 	assertSnapAndBudget("after normal hot-reload", 5_000, 128, 8, 64, hotHash2, 0)
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, 3)
-	wg.Add(3)
+	errCh := make(chan error, 2)
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 6; i++ {
@@ -2886,19 +2638,6 @@ func TestDaemonHotReloadRecoveryBudgetAndRecallPreservation(t *testing.T) {
 				return
 			}
 			if _, err := d.ConfigReload(ctx, model.NewRequestID().String(), config.ReloadSourceCli); err != nil {
-				errCh <- err
-				return
-			}
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 12; i++ {
-			cp := *startupSnap
-			if i%2 == 0 {
-				cp.RecallCues = []wire.RecallCueSnapshot{cue}
-			}
-			if err := d.publishRuntimeSnapshotFromRecall(&cp); err != nil {
 				errCh <- err
 				return
 			}

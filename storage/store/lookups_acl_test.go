@@ -77,13 +77,6 @@ func TestTypedByRefGettersVisibilityAndDaemonImporterAPIs(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if err := tx.UpsertProcedureNegativeEvidence(ProcedureNegativeEvidence{
-			NegativeEvidenceID: "pneg:1", ProcedureRevisionID: "prev-1", TaskID: "t1",
-			RepositoryID: strPtr(repoAct), Level: "suspected_harm", ReviewStatus: "pending",
-			LatestReviewID: strPtr("pnegr:1"), PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
 		if err := tx.UpsertWorkEpisode(WorkEpisode{
 			RevisionID: "erev-1", EpisodeID: "ep:1", IsCurrent: true, TaskID: taskDis,
 			WorkstreamID: "ws-dis", RepositoryID: strPtr(repoAct), LifecycleStatus: "open",
@@ -210,13 +203,6 @@ func TestTypedByRefGettersVisibilityAndDaemonImporterAPIs(t *testing.T) {
 		}
 		if sr, err := rx.GetSourceRecordByRef("src:1", ""); err != nil || sr.SourceObservationID != "obs:1" {
 			t.Fatalf("GetSourceRecordByRef = (%+v, %v)", sr, err)
-		}
-		negs, err := rx.ListProcedureNegativesByRevision("prev-1", 0)
-		if err != nil || len(negs) != 1 || negs[0].NegativeEvidenceID != "pneg:1" {
-			t.Fatalf("ListProcedureNegativesByRevision = (%+v, %v)", negs, err)
-		}
-		if neg, err := rx.GetNegativeEvidenceByRef("pnegr:1"); err != nil || neg.NegativeEvidenceID != "pneg:1" {
-			t.Fatalf("GetNegativeEvidenceByRef(latest_review_id) = (%+v, %v)", neg, err)
 		}
 		if _, err := rx.GetAtomByRef("missing"); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("expected ErrNotFound, got %v", err)

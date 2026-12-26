@@ -419,24 +419,6 @@ func (s *EpisodeSummary) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type AssetExtractionInput struct {
-	RepositoryName *string                         `json:"repository_name,omitempty"`
-	EpisodeLabel   string                          `json:"episode_label"`
-	EpisodeGoal    string                          `json:"episode_goal"`
-	PrimaryTargets []string                        `json:"primary_targets,omitempty"`
-	OutcomeScore   *uint8                          `json:"outcome_score"`
-	KeyInsight     *string                         `json:"key_insight"`
-	Approach       *string                         `json:"approach"`
-	DecisionDelta  []model.SemanticStructuredDelta `json:"decision_delta"`
-	FailedRoutes   []model.SemanticStructuredDelta `json:"failed_routes"`
-	OutcomeDelta   []model.SemanticStructuredDelta `json:"outcome_delta,omitempty"`
-	ResolvedItems  []model.SemanticStructuredDelta `json:"resolved_items"`
-}
-
-type AssetExtractionOutput struct {
-	Atoms []ProviderExtractedAtom `json:"atoms"`
-}
-
 type AssetReconcileDraft struct {
 	DraftIdx      int     `json:"draft_idx"`
 	AssetKind     string  `json:"asset_kind"`

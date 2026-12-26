@@ -1051,50 +1051,14 @@ func TestNormativeResolutionPrecedenceAndSupersessionAndCore(t *testing.T) {
 	}
 }
 
-func TestSearchDueAndProcedureRoutingAndConcurrentRace(t *testing.T) {
+func TestSearchProcedureRoutingAndConcurrentRace(t *testing.T) {
 	st, _ := openTestStore(t)
 	ctx := context.Background()
 	repoID := model.NewRepositoryID()
 	repoStr := repoID.String()
 	seedRepo(t, st, repoID, false, false)
 
-	laneID := model.NewExecutionLaneID()
-	taskID := model.NewTaskID()
-	wsID := model.NewWorkstreamID()
-	epRevID := model.NewRevisionID()
-	needID := model.NewRecallNeedID()
-	needRevID := model.NewRevisionID()
 	srcRevID := model.NewRevisionID()
-	extraRevID := model.NewRevisionID()
-
-	plan := model.RecallPlan{
-		Reason:                 "Check WAL rule before editing",
-		OpenLoops:              codec.NonNilSlice[string]{"verify wal mode"},
-		SupportingEvidenceRefs: codec.NonNilSlice[string]{"obs:1111111111111111111111111111111111111111111111111111111111111111"},
-	}
-	need := model.RecallNeed{
-		RecallNeedID:            needID,
-		RevisionID:              needRevID,
-		TriggerFamily:           model.TriggerProspectiveObligation,
-		SourceRevisionIDs:       codec.NonNilSlice[model.RevisionID]{srcRevID},
-		SessionID:               "sess-due",
-		ExecutionLaneID:         laneID,
-		TaskID:                  taskID,
-		WorkstreamID:            wsID,
-		EpisodeRevisionID:       epRevID,
-		RepositoryID:            &repoID,
-		BoundaryEventRef:        "evt-1",
-		TriggerState:            model.RecallTriggerState{PhaseKind: model.PhaseImplement, VerifierState: model.VerifierUnverified},
-		SourceWatermark:         1,
-		RecallPlan:              plan,
-		DeliveryState:           model.RecallDeliveryEmitted,
-		AgentResponse:           model.RecallResponseNotRetrieved,
-		ObligationState:         model.RecallObligationActive,
-		CreatedAtUS:             100,
-		PresentationExpiresAtUS: 9_999_999_999_999_999,
-	}
-	_ = need.Seal()
-	needBytes, _ := json.Marshal(need)
 
 	procID := model.NewProcedureID()
 	procRevID := model.NewRevisionID()
@@ -1114,26 +1078,7 @@ func TestSearchDueAndProcedureRoutingAndConcurrentRace(t *testing.T) {
 	}
 
 	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if err := tx.UpsertRecallNeed(store.RecallNeed{
-			RecallNeedID:      needID.String(),
-			RevisionID:        needRevID.String(),
-			SessionID:         "sess-due",
-			ExecutionLaneID:   laneID.String(),
-			TaskID:            taskID.String(),
-			WorkstreamID:      wsID.String(),
-			EpisodeRevisionID: epRevID.String(),
-			RepositoryID:      &repoStr,
-			ObligationState:   "active",
-			DeliveryState:     "emitted",
-			AgentResponse:     "not_retrieved",
-			PayloadJSON:       string(needBytes),
-		}); err != nil {
-			return err
-		}
 		if _, err := tx.UpsertSearchDoc(makeSearchDoc(srcRevID.String(), "atom_revision", "WAL rule supplemental text", &repoStr, nil)); err != nil {
-			return err
-		}
-		if _, err := tx.UpsertSearchDoc(makeSearchDoc(extraRevID.String(), "atom_revision", srcRevID.String()+" extra unreviewed doc", &repoStr, nil)); err != nil {
 			return err
 		}
 		procDoc := makeSearchDoc(procRevID.String(), "procedure_revision", "WAL recovery procedure runbook", &repoStr, nil)
@@ -1142,7 +1087,7 @@ func TestSearchDueAndProcedureRoutingAndConcurrentRace(t *testing.T) {
 		return err
 	})
 	if err != nil {
-		t.Fatalf("seed due/proc: %v", err)
+		t.Fatalf("seed proc: %v", err)
 	}
 
 	router := &stubProcedureRouter{
@@ -1157,40 +1102,6 @@ func TestSearchDueAndProcedureRoutingAndConcurrentRace(t *testing.T) {
 		}},
 	}
 	svc := &Service{Store: st, ProcedureRouter: router}
-
-	unres, err := svc.Search(ctx, SearchRequest{
-		RequestID: model.NewRequestID().String(),
-		Workspace: "@active",
-		Input:     "@due",
-	})
-	if err != nil || unres.Status != StatusScopeUnresolved {
-		t.Fatalf("expected ScopeUnresolved for unanchored @due, got %+v err=%v", unres, err)
-	}
-
-	dueReqID := model.NewRequestID().String()
-	dueRes, err := svc.Search(ctx, SearchRequest{
-		RequestID: dueReqID,
-		Workspace: "@active",
-		Input:     "@due",
-		Anchor: QueryAnchor{
-			Strength:          BindingExactClaim,
-			SessionID:         "sess-due",
-			ExecutionLaneID:   &laneID,
-			TaskID:            &taskID,
-			WorkstreamID:      &wsID,
-			EpisodeRevisionID: &epRevID,
-			RepositoryID:      &repoID,
-		},
-	})
-	if err != nil {
-		t.Fatalf("@due search: %v", err)
-	}
-	if len(dueRes.Items) == 0 || dueRes.Items[0].Kind != "recall_brief" {
-		t.Fatalf("expected recall_brief as first @due item, got %+v", dueRes)
-	}
-	if len(dueRes.NextRefs) != 1 || dueRes.NextRefs[0] != plan.SupportingEvidenceRefs[0] {
-		t.Fatalf("next_refs must ONLY contain supporting_evidence_refs, got %v", dueRes.NextRefs)
-	}
 
 	findProcItem := func(items []ServiceItem) (ServiceItem, bool) {
 		for _, it := range items {
@@ -1213,25 +1124,6 @@ func TestSearchDueAndProcedureRoutingAndConcurrentRace(t *testing.T) {
 	if !ok || !strings.Contains(untrackedProc.Text, `"usage_tracked":false`) ||
 		!strings.Contains(untrackedProc.Text, `"scope_matched_untracked"`) {
 		t.Fatalf("untracked procedure payload mismatch: ok=%v items=%+v", ok, untrackedRes.Items)
-	}
-
-	trackedRes, err := svc.Search(ctx, SearchRequest{
-		RequestID: model.NewRequestID().String(),
-		Workspace: "@active",
-		Input:     "WAL recovery procedure",
-		Anchor: QueryAnchor{
-			Strength:          BindingExactClaim,
-			WorkstreamID:      &wsID,
-			EpisodeRevisionID: &epRevID,
-			RepositoryID:      &repoID,
-		},
-	})
-	if err != nil || router.trackedN.Load() != 1 {
-		t.Fatalf("expected tracked procedure route, got err=%v count=%d", err, router.trackedN.Load())
-	}
-	trackedProc, ok := findProcItem(trackedRes.Items)
-	if !ok || !strings.Contains(trackedProc.Text, `"usage_tracked":true`) {
-		t.Fatalf("tracked procedure payload mismatch: ok=%v items=%+v", ok, trackedRes.Items)
 	}
 
 	var wg sync.WaitGroup

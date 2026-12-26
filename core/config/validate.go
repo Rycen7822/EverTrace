@@ -103,16 +103,6 @@ func Validate(cfg *ConfigFile) error {
 		return err
 	}
 
-	if err := rangeU64(uint64(cfg.Capture.PreviewBytes), 256, 65_536, "capture.preview_bytes"); err != nil {
-		return err
-	}
-	if err := rangeU64(uint64(cfg.Capture.InlinePayloadBytes), 1_024, 1_048_576, "capture.inline_payload_bytes"); err != nil {
-		return err
-	}
-	if cfg.Capture.InlinePayloadBytes < cfg.Capture.PreviewBytes {
-		return fieldError(ErrInvalidRelation, "capture.inline_payload_bytes >= capture.preview_bytes")
-	}
-
 	if err := rangeDuration(cfg.Recovery.CaptureTimeout, 1, 120, "recovery.capture_timeout"); err != nil {
 		return err
 	}

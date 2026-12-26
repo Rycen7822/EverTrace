@@ -834,14 +834,12 @@ func TestSemanticClientAllRemainingMethodsRoundTrip(t *testing.T) {
 		case 2:
 			content = `{"compressed_items":[{"idx":5,"text":"wrong-order"},{"idx":2,"text":"wrong-order"}]}`
 		case 3:
-			content = `{"atoms":[{"atom_kind":"fact","value":{"text":"Use atomic mv","subject":"deploy","predicate":"uses","object":null},"applicability_expr":{"kind":"always"},"supporting_refs":["obs:1"]}]}`
-		case 4:
 			content = `{"ops":[{"draft_idx":0,"action":"add","target_id":null,"merged_value":null,"reason":"distinct"}]}`
-		case 5:
+		case 4:
 			content = `{"ops":[{"action":"skip","target_id":"proc:1","supporting_digests":["sdig:1"],"supporting_refs":[],"procedure":null,"patch_ops":[],"reason":"covered"}]}`
-		case 6:
+		case 5:
 			content = `{"decisions":[{"action":"keep","proposal_id":"prop:1","auto_accept_recommended":true}]}`
-		case 7:
+		case 6:
 			content = `{"ops":[{"action":"no_op","target_id":"atom:1"}]}`
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -872,11 +870,6 @@ func TestSemanticClientAllRemainingMethodsRoundTrip(t *testing.T) {
 	}
 	if _, _, err := client.CompressToolChunk(context.Background(), toolItems, nil); !errors.Is(err, ErrSchema) {
 		t.Fatalf("CompressToolChunk idx mismatch: expected ErrSchema, got %v", err)
-	}
-
-	ext, _, err := client.ExtractAssets(context.Background(), AssetExtractionInput{EpisodeLabel: "l", EpisodeGoal: "g"}, 4096, nil)
-	if err != nil || len(ext.Atoms) != 1 {
-		t.Fatalf("ExtractAssets: %+v %v", ext, err)
 	}
 
 	rec, _, err := client.ReconcileAssets(context.Background(), AssetReconcileInput{}, 1536, nil)

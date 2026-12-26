@@ -463,11 +463,9 @@ func diagCountObjectRows(rx *store.ReadTx) (uint64, error) {
 	tables := []string{
 		"repositories", "worktrees", "worktree_snapshots", "worktree_transitions",
 		"capability_inventories", "sessions", "source_records", "tasks",
-		"workstreams", "work_episodes", "work_attempts", "work_checkpoints",
-		"work_artifacts", "result_evidence", "work_bindings", "recovery_bundles",
+		"workstreams", "work_episodes", "work_bindings", "recovery_bundles",
 		"semantic_digests", "derivation_runs", "atoms", "procedures",
-		"procedure_usages", "procedure_negative_evidence", "proposals",
-		"core_memberships", "support_contracts", "recall_needs",
+		"proposals", "core_memberships", "support_contracts",
 	}
 	var total uint64
 	for _, tbl := range tables {

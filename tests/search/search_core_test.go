@@ -104,28 +104,8 @@ func TestCJKAsymmetricFTS5PreLimitSuppressionAndExternalRefExclusion(t *testing.
 	suppHash := "supp-hash-prelimit-cjk"
 	_, suppRev, _ := h.seedRepoAtom(h.repoA, "suppressed", "records", "检索 检索 检索 suppressed-secret-doc", model.AtomKindFact, model.AuthorityUserExplicit, nowUS+4, &suppHash)
 
-	const secretCanary = "S19_SECRET_CANARY_external_reference"
-	artID := model.NewWorkArtifactID()
-	artRev := model.NewRevisionID()
 	repoStr := h.repoA.String()
-	artPayload, _ := json.Marshal(map[string]any{
-		"work_artifact_id":   artID.String(),
-		"revision_id":        artRev.String(),
-		"logical_name":       "safe-metrics.json",
-		"external_reference": secretCanary,
-	})
 	if err := h.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if err := tx.UpsertWorkArtifact(store.WorkArtifact{
-			RevisionID:     artRev.String(),
-			WorkArtifactID: artID.String(),
-			IsCurrent:      true,
-			PayloadStatus:  "metadata_only",
-			RepositoryID:   &repoStr,
-			CreatedAtUS:    nowUS + 5,
-			PayloadJSON:    string(artPayload),
-		}); err != nil {
-			return err
-		}
 		stmt, _, err := tx.Conn().Prepare(`INSERT INTO suppression_hashes (ref_hash, target_kind, target_id) VALUES (?, 'atom', 'atom:supp')`)
 		if err != nil {
 			return err
@@ -135,7 +115,7 @@ func TestCJKAsymmetricFTS5PreLimitSuppressionAndExternalRefExclusion(t *testing.
 		stmt.Step()
 		return stmt.Err()
 	}); err != nil {
-		t.Fatalf("seed artifact & suppression: %v", err)
+		t.Fatalf("seed suppression: %v", err)
 	}
 
 	if err := h.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -176,17 +156,6 @@ func TestCJKAsymmetricFTS5PreLimitSuppressionAndExternalRefExclusion(t *testing.
 		}
 		if len(symHits) != 1 || symHits[0].Doc.CandidateID == nil || *symHits[0].Doc.CandidateID != symRev.String() {
 			t.Fatalf("underscore phrase grouping failed: got %+v (want %s, not decoy %s)", symHits, symRev, decoyRev)
-		}
-
-		canaryHits, err := rx.SearchFTS(store.FTSSearchRequest{
-			Query: secretCanary,
-			Limit: 10,
-		})
-		if err != nil {
-			return err
-		}
-		if len(canaryHits) != 0 {
-			t.Fatalf("WorkArtifact.external_reference leaked into FTS5: %+v", canaryHits)
 		}
 
 		engine := search.NewProductionSearch()

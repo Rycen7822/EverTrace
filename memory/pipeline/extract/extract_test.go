@@ -25,9 +25,7 @@ import (
 
 type fakeSemanticClient struct {
 	mu              sync.Mutex
-	extractFn       func(ctx context.Context, in llm.AssetExtractionInput, maxOut uint64, admit llm.AdmissionFunc) (llm.AssetExtractionOutput, llm.Usage, error)
 	reconcileFn     func(ctx context.Context, in llm.AssetReconcileInput, maxOut uint64, admit llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error)
-	extractCalls    atomic.Int32
 	reconcileCalls  atomic.Int32
 	lastReconcileIn *llm.AssetReconcileInput
 }
@@ -40,18 +38,6 @@ func (f *fakeSemanticClient) CompressToolChunk(context.Context, []llm.ToolPreCom
 }
 func (f *fakeSemanticClient) DeriveEpisodeSummary(context.Context, llm.EpisodeTrajectoryInput, llm.AdmissionFunc) (llm.EpisodeSummary, llm.Usage, error) {
 	return llm.EpisodeSummary{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) ExtractAssets(ctx context.Context, in llm.AssetExtractionInput, maxOut uint64, admit llm.AdmissionFunc) (llm.AssetExtractionOutput, llm.Usage, error) {
-	f.extractCalls.Add(1)
-	if admit != nil {
-		if err := admit(ctx); err != nil {
-			return llm.AssetExtractionOutput{}, llm.Usage{}, err
-		}
-	}
-	if f.extractFn != nil {
-		return f.extractFn(ctx, in, maxOut, admit)
-	}
-	return llm.AssetExtractionOutput{}, llm.Usage{InputTokens: 100, OutputTokens: 20, Calls: 1, WallTimeUS: 1000}, nil
 }
 func (f *fakeSemanticClient) ReconcileAssets(ctx context.Context, in llm.AssetReconcileInput, maxOut uint64, admit llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
 	f.reconcileCalls.Add(1)
@@ -479,17 +465,16 @@ func TestDecoupledEligibility24281f95AndV1Fallback(t *testing.T) {
 		t.Fatal("digest with has_exploration=false and has_user_correction=false must not pass distillation signal")
 	}
 
-	v1Routine := makeDigest(ep, 1, u8Ptr(90), boolPtr(false), boolPtr(false), []string{obs}, nil)
-	if extract.DigestEligibleForAtomReconcile(v1Routine, ep) || extract.DigestHasDistillationSignal(v1Routine, ep) {
-		t.Fatal("routine v1 digest with no signal must be rejected")
-	}
-	v1NoRepo := makeDigest(epNoRepo, 1, u8Ptr(90), boolPtr(true), boolPtr(false), []string{obs}, nil)
-	if extract.DigestEligibleForAtomReconcile(v1NoRepo, epNoRepo) || extract.DigestHasDistillationSignal(v1NoRepo, epNoRepo) {
+	v2NoRepo := makeDigest(epNoRepo, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(true), boolPtr(false), []string{obs}, []model.SemanticCandidate{{
+		Kind:        model.CandidateKindAtomProposal,
+		AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
+	}})
+	if extract.DigestEligibleForAtomReconcile(v2NoRepo, epNoRepo) || extract.DigestHasDistillationSignal(v2NoRepo, epNoRepo) {
 		t.Fatal("episode without repository_id must be rejected")
 	}
-	v1FallbackSignals := makeDigest(ep, 1, u8Ptr(40), nil, nil, []string{obs}, nil)
-	if !extract.DigestEligibleForAtomReconcile(v1FallbackSignals, ep) || !extract.DigestHasDistillationSignal(v1FallbackSignals, ep) {
-		t.Fatal("legacy v1 digest with nil flags and non-empty decision_delta must pass fallback signal gate")
+	v2FallbackSignals := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(40), nil, nil, []string{obs}, nil)
+	if !extract.DigestHasDistillationSignal(v2FallbackSignals, ep) {
+		t.Fatal("digest with nil flags and non-empty decision_delta must pass distillation signal gate")
 	}
 }
 
@@ -1013,9 +998,6 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 	if _, err := svc.Execute(context.Background(), job, cfg, 20_000, nil); !errors.Is(err, extract.ErrBaseConflict) {
 		t.Fatalf("expected ErrBaseConflict on retryable reconcile failure, got %v", err)
 	}
-	if client.extractCalls.Load() != 0 {
-		t.Fatalf("v2 single-hop digest must make 0 ExtractAssets calls, got %d", client.extractCalls.Load())
-	}
 	if client.lastReconcileIn == nil || len(client.lastReconcileIn.Groups) != 1 {
 		t.Fatalf("expected 1 reconcile group (vector-recalled cnAtom for draft 0), got %+v", client.lastReconcileIn)
 	}
@@ -1270,7 +1252,7 @@ func TestExecuteConcurrentRaceSafety(t *testing.T) {
 	}
 }
 
-func TestExecuteLegacyV1AndPendingSkipCorroboration(t *testing.T) {
+func TestExecuteSingleHopPendingSkipCorroboration(t *testing.T) {
 	st := openTestStore(t)
 	repo := model.NewRepositoryID()
 	obs1 := makeObsID(0xC1).String()
@@ -1310,32 +1292,19 @@ func TestExecuteLegacyV1AndPendingSkipCorroboration(t *testing.T) {
 		}
 
 		ep := makeClosedEpisode(&repo)
-		digV1 := makeDigest(ep, 1, u8Ptr(85), boolPtr(true), boolPtr(false), []string{obs2}, nil)
-		seedEpisodeAndDigest(t, tx, ep, digV1)
+		dDup := makeAtomDraft(repo, model.AtomKindFact, "WAL checkpoint interval", "SQLite WAL checkpoints every 1000 pages under go-sqlite3", obs2)
+		dNew := makeAtomDraft(repo, model.AtomKindConstraint, "go-sqlite3 busy timeout", "Set busy_timeout=5000 on SQLite write connections", obs2)
+		digV2 := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(85), boolPtr(true), boolPtr(false), []string{obs2}, []model.SemanticCandidate{
+			{Kind: model.CandidateKindAtomProposal, AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &dDup}},
+			{Kind: model.CandidateKindAtomProposal, AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &dNew}},
+		})
+		seedEpisodeAndDigest(t, tx, ep, digV2)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	client := &fakeSemanticClient{
-		extractFn: func(context.Context, llm.AssetExtractionInput, uint64, llm.AdmissionFunc) (llm.AssetExtractionOutput, llm.Usage, error) {
-			return llm.AssetExtractionOutput{
-				Atoms: []llm.ProviderExtractedAtom{
-					{
-						AtomKind:          model.AtomKindFact,
-						Value:             llm.ProviderAtomValue{Subject: "WAL checkpoint interval", Predicate: "requires", Text: "SQLite WAL checkpoints every 1000 pages under go-sqlite3"},
-						ApplicabilityExpr: model.ApplicabilityAlways(),
-						SupportingRefs:    []string{obs2},
-					},
-					{
-						AtomKind:          model.AtomKindConstraint,
-						Value:             llm.ProviderAtomValue{Subject: "go-sqlite3 busy timeout", Predicate: "requires", Text: "Set busy_timeout=5000 on SQLite write connections"},
-						ApplicabilityExpr: model.ApplicabilityAlways(),
-						SupportingRefs:    []string{obs2},
-					},
-				},
-			}, llm.Usage{InputTokens: 120, OutputTokens: 60, Calls: 1, WallTimeUS: 900}, nil
-		},
 		reconcileFn: func(_ context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
 			return llm.AssetReconcileOutput{
 				Ops: []llm.AssetReconcileOp{
@@ -1348,14 +1317,14 @@ func TestExecuteLegacyV1AndPendingSkipCorroboration(t *testing.T) {
 	svc := extract.NewService(st, client, nil, fixedClock(20_000))
 	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
 	if err != nil || len(jobs) != 1 {
-		t.Fatalf("PlanJobs legacy v1: len=%d err=%v", len(jobs), err)
+		t.Fatalf("PlanJobs single-hop: len=%d err=%v", len(jobs), err)
 	}
 	out, err := svc.Execute(context.Background(), leaseTestJob(t, st, jobs[0]), cfg, 21_000, nil)
 	if err != nil {
-		t.Fatalf("Execute legacy v1: %v", err)
+		t.Fatalf("Execute single-hop: %v", err)
 	}
-	if client.extractCalls.Load() != 1 || client.reconcileCalls.Load() != 1 {
-		t.Fatalf("expected 1 extract + 1 reconcile call on v1 digest, got extract=%d reconcile=%d", client.extractCalls.Load(), client.reconcileCalls.Load())
+	if client.reconcileCalls.Load() != 1 {
+		t.Fatalf("expected 1 reconcile call on single-hop digest, got %d", client.reconcileCalls.Load())
 	}
 	if out.CreatedProposals != 2 {
 		t.Fatalf("expected 2 applied proposals (1 pending skip corroboration + 1 new Add), got %d", out.CreatedProposals)

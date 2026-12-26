@@ -819,77 +819,35 @@ func TestSearchPhase8CursorGuardsConcurrentForgetDisableAndDormant(t *testing.T)
 	}
 }
 
-type trackedWriteProcedureRouter struct {
-	st     *store.Store
+type stubUntrackedProcedureRouter struct {
 	procID model.ProcedureID
 	revID  model.RevisionID
 	repoID model.RepositoryID
-	taskID model.TaskID
-	wsID   model.WorkstreamID
-	writes atomic.Int32
 }
 
-func (r *trackedWriteProcedureRouter) BridgeFromDigests(
+func (r *stubUntrackedProcedureRouter) BridgeFromDigests(
 	_ context.Context, _ *store.ReadTx, _, _ map[string]struct{}, _ int,
 ) ([]string, error) {
 	return nil, nil
 }
 
-func (r *trackedWriteProcedureRouter) MatchUntracked(
+func (r *stubUntrackedProcedureRouter) MatchUntracked(
 	_ context.Context, _ search.UntrackedMatchRequest,
 ) ([]model.ProcedureRevision, error) {
-	return nil, nil
-}
-
-func (r *trackedWriteProcedureRouter) RouteTracked(
-	ctx context.Context, req search.TrackedRouteRequest,
-) ([]search.RoutedProcedureItem, error) {
-	n := r.writes.Add(1)
-	repoStr := r.repoID.String()
-	if err := r.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if err := tx.UpsertProcedureUsage(store.ProcedureUsage{
-			UsageRevisionID:     model.NewRevisionID().String(),
-			ProcedureUsageID:    model.NewProcedureUsageID().String(),
-			ProcedureRevisionID: r.revID.String(),
-			IsCurrent:           true,
-			TaskID:              r.taskID.String(),
-			WorkstreamID:        r.wsID.String(),
-			RepositoryID:        &repoStr,
-			OutcomeSupported:    "unknown",
-			PayloadJSON:         `{}`,
-		}); err != nil {
-			return err
-		}
-		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-			AuditID:      model.NewRevisionID().String(),
-			RequestID:    fmt.Sprintf("proc-route-test-%d-%s", n, req.RequestID),
-			Actor:        "mcp_client",
-			Action:       "procedure_route",
-			TargetKind:   "procedure",
-			TargetID:     r.revID.String(),
-			OccurredAtUS: 30_000 + int64(n),
-			PayloadJSON:  `{}`,
-		})
-		return err
-	}); err != nil {
-		return nil, err
-	}
-	return []search.RoutedProcedureItem{{
-		ProcedureID:  r.procID,
-		RevisionID:   r.revID,
-		Decision:     "APPLY",
-		Reason:       "matched",
-		UsageTracked: true,
-		UpdatedAtUS:  30_000,
-		Draft: &model.ProcedureDraft{
-			Title:   "tracked procedure",
-			Summary: "r2_self_write_canary tracked procedure summary",
+	return []model.ProcedureRevision{{
+		ProcedureID: r.procID,
+		RevisionID:  r.revID,
+		CreatedAtUS: 30_000,
+		Draft: model.ProcedureDraft{
+			Scope:   model.RepositoryScope(r.repoID),
+			Title:   "matched procedure",
+			Summary: "r2_self_write_canary matched procedure summary",
 			Kind:    model.ProcedureKindWorkflow,
 		},
 	}}, nil
 }
 
-func TestSearchPhase8CursorAdvancesOnSelfWritesRecordWeakHitsAndRouteTracked(t *testing.T) {
+func TestSearchPhase8CursorAdvancesOnSelfWritesRecordWeakHits(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "evertrace.sqlite"))
 	if err != nil {
@@ -935,8 +893,8 @@ func TestSearchPhase8CursorAdvancesOnSelfWritesRecordWeakHitsAndRouteTracked(t *
 			ScopeKind:        string(model.ScopeRepository),
 			RepositoryID:     &repoStr,
 			PublicationState: string(model.ProcedureActiveStable),
-			Title:            "tracked procedure",
-			Summary:          "r2_self_write_canary tracked procedure summary",
+			Title:            "matched procedure",
+			Summary:          "r2_self_write_canary matched procedure summary",
 			CreatedAtUS:      10_001,
 			OccurredAtUS:     10_001,
 			IngestedAtUS:     10_001,
@@ -965,7 +923,7 @@ func TestSearchPhase8CursorAdvancesOnSelfWritesRecordWeakHitsAndRouteTracked(t *
 			Authority:            &procAuth,
 			Lifecycle:            &lifecycle,
 			InstructionAuthority: string(model.InstructionAuthorityNone),
-			Text:                 "r2_self_write_canary tracked procedure summary",
+			Text:                 "r2_self_write_canary matched procedure summary",
 			EventTimeUS:          10_001,
 			RecordedAtUS:         10_001,
 		}); err != nil {
@@ -981,13 +939,10 @@ func TestSearchPhase8CursorAdvancesOnSelfWritesRecordWeakHitsAndRouteTracked(t *
 		t.Fatalf("forgetting.New: %v", err)
 	}
 	vit := &realForgettingVitality{eng: eng}
-	router := &trackedWriteProcedureRouter{
-		st:     st,
+	router := &stubUntrackedProcedureRouter{
 		procID: procID,
 		revID:  procRevID,
 		repoID: repoID,
-		taskID: taskID,
-		wsID:   wsID,
 	}
 	cfg := config.DefaultConfig()
 	cfg.Search.FastCandidateLimit = 10
@@ -1018,9 +973,8 @@ func TestSearchPhase8CursorAdvancesOnSelfWritesRecordWeakHitsAndRouteTracked(t *
 		t.Fatalf("self-write page 1 err: %v", err)
 	}
 	seqAfterP1 := readMetaSeq(t, st)
-	if router.writes.Load() != 1 || seqAfterP1 < seqBeforeP1+2 {
-		t.Fatalf("expected RouteTracked + RecordWeakHits writes: routes=%d before=%d after=%d",
-			router.writes.Load(), seqBeforeP1, seqAfterP1)
+	if seqAfterP1 < seqBeforeP1+1 {
+		t.Fatalf("expected RecordWeakHits write: before=%d after=%d", seqBeforeP1, seqAfterP1)
 	}
 	if p1.Status != search.StatusOk || len(p1.Items) != 1 || len(p1.NextCursor) != 56 {
 		t.Fatalf("self-write page 1 invalid: %+v", p1)
@@ -1078,9 +1032,8 @@ func TestSearchPhase8CursorAdvancesOnSelfWritesRecordWeakHitsAndRouteTracked(t *
 		t.Fatalf("route-only concurrent page 1 err: %v", err)
 	}
 	seqAfterExt := readMetaSeq(t, st)
-	if seqAfterExt < seqBeforeExt+2 {
-		t.Fatalf("expected external write + RouteTracked seq bumps: before=%d after=%d",
-			seqBeforeExt, seqAfterExt)
+	if seqAfterExt < seqBeforeExt+1 {
+		t.Fatalf("expected external write seq bump: before=%d after=%d", seqBeforeExt, seqAfterExt)
 	}
 	if pExt1.Frontier != seqBeforeExt {
 		t.Fatalf("route-only concurrent page 1 frontier=%d, want Phase 3 snapshot=%d (post=%d)",

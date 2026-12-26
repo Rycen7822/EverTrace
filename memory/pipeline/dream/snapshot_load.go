@@ -39,8 +39,6 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 		DeletedTargets:       make(map[string]struct{}),
 		SuppressionHashes:    make(map[string]struct{}),
 		SuppressedTargets:    make(map[string]struct{}),
-		ArtifactStatusByID:   make(map[string]string),
-		ResultEvidenceByID:   make(map[string]resultEvidenceInfo),
 		DormantIDs:           make(map[string]struct{}),
 		ProposalAudits:       make(map[string]store.ProposalAudit),
 		NegativePairs:        make(map[string]negativePairRev),
@@ -84,10 +82,6 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 	}
 
 	if err := loadDeletionsInto(conn, snap); err != nil {
-		return nil, err
-	}
-
-	if err := loadArtifactsAndResultsInto(conn, snap); err != nil {
 		return nil, err
 	}
 
@@ -182,11 +176,9 @@ func loadBlockedScopesAndSessionsInto(conn *sqlite3.Conn, snap *repoSnapshot) er
 					UNION
 					SELECT task_id FROM work_episodes WHERE ` + col + ` IN (` + ph + `)
 					UNION
-					SELECT task_id FROM work_attempts WHERE ` + col + ` IN (` + ph + `)
-					UNION
 					SELECT primary_task_id FROM work_bindings WHERE primary_task_id IS NOT NULL AND ` + col + ` IN (` + ph + `)`
-				args := make([]any, 0, len(chunk)*4)
-				for range 4 {
+				args := make([]any, 0, len(chunk)*3)
+				for range 3 {
 					for _, k := range chunk {
 						args = append(args, k)
 					}
@@ -507,16 +499,9 @@ func loadProcedureUsageSummaries(
 	for revID, pub := range procRevs {
 		pubStr := string(pub)
 		dst := &ProcedureUsageSummary{PublicationState: &pubStr}
-		if src := raw[revID.String()]; src != nil {
-			dst.RoutedCount = src.RoutedCount
-			dst.ExecutedCount = src.ExecutedCount
-			dst.PositiveCount = src.PositiveCount
-			dst.NegativePendingCount = src.NegativePendingCount
-			dst.NegativeUpheldCount = src.NegativeUpheldCount
-			dst.IneffectiveCount = src.IneffectiveCount
-			dst.HarmfulCount = src.HarmfulCount
-			dst.QuarantinedContexts = src.QuarantinedContexts
-			dst.LatestNegativeSeq = src.LatestNegativeSeq
+		if src := raw[revID.String()]; src != nil && src.PublicationState != nil {
+			ps := *src.PublicationState
+			dst.PublicationState = &ps
 		}
 		summaries[revID] = dst
 	}
@@ -842,45 +827,6 @@ func loadDeletionsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
 		}
 	}
 	return hStmt.Err()
-}
-
-func loadArtifactsAndResultsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
-	aStmt, _, err := conn.Prepare(`SELECT work_artifact_id, payload_status FROM work_artifacts WHERE is_current = 1`)
-	if err != nil {
-		return err
-	}
-	for aStmt.Step() {
-		snap.ArtifactStatusByID[aStmt.ColumnText(0)] = aStmt.ColumnText(1)
-	}
-	if err := aStmt.Err(); err != nil {
-		aStmt.Close()
-		return err
-	}
-	aStmt.Close()
-
-	rStmt, _, err := conn.Prepare(`SELECT result_evidence_id, completeness, payload_json FROM result_evidence WHERE is_current = 1`)
-	if err != nil {
-		return err
-	}
-	defer rStmt.Close()
-	for rStmt.Step() {
-		rid := rStmt.ColumnText(0)
-		comp := rStmt.ColumnText(1)
-		var meta struct {
-			VerifierReceipt *struct {
-				Status string `json:"status"`
-			} `json:"verifier_receipt"`
-		}
-		passed := false
-		if json.Unmarshal([]byte(rStmt.ColumnText(2)), &meta) == nil && meta.VerifierReceipt != nil {
-			passed = meta.VerifierReceipt.Status == "passed"
-		}
-		snap.ResultEvidenceByID[rid] = resultEvidenceInfo{
-			Completeness: comp,
-			VerifierPass: passed,
-		}
-	}
-	return rStmt.Err()
 }
 
 func loadDormantIDsFromDB(conn *sqlite3.Conn, out map[string]struct{}) error {

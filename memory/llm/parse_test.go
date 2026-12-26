@@ -263,25 +263,7 @@ func TestLenientJSONNormalizersAll6(t *testing.T) {
 		}
 	})
 
-	t.Run("asset_extraction_reconcile_and_deep_dream_parsers", func(t *testing.T) {
-		ext, err := ParseAssetExtractionOutput(`{
-			"atoms": [
-				{
-					"atom_kind": "decision",
-					"value": {"text": "Keep strict gate", "subject": "gate", "predicate": "requires", "object": "4/4"},
-					"applicability_expr": {"kind": "always"},
-					"supporting_refs": ["obs:001", "obs:002"]
-				},
-				{"atom_kind": "not_a_kind", "value": {"text": "bad"}}
-			]
-		}`)
-		if err != nil || len(ext.Atoms) != 1 {
-			t.Fatalf("ParseAssetExtractionOutput = (%+v, %v), want 1 valid atom", ext, err)
-		}
-		if _, err := ParseAssetExtractionOutput(`{"atoms":[],"authority":"user_explicit"}`); !errors.Is(err, ErrSchema) {
-			t.Fatalf("expected ErrSchema on unknown root field")
-		}
-
+	t.Run("reconcile_and_deep_dream_parsers", func(t *testing.T) {
 		rec, err := ParseAssetReconcileOutput(`{"ops":[
 			{"draft_idx":0,"action":"skip","target_id":"proposal:1","reason":"dup"},
 			{"draft_idx":1,"action":"update","target_id":"atom:2","merged_value":{"text":"Merged","subject":"Sub","predicate":"pred","object":null},"reason":"refined"},

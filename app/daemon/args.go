@@ -89,8 +89,7 @@ type Options struct {
 	LogWriter                  io.Writer
 	WebLeaseStarter            WebLeaseStarter
 	WebLeaseFactory            func(*Daemon) WebLeaseStarter
-	RecoveryAdapterManifestID  string
-	RecallCueAdapterManifestID string
+	RecoveryAdapterManifestID string
 }
 
 func mapConfigLogLevel(level config.LogLevel) slog.Level {

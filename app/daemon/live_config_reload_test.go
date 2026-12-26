@@ -345,12 +345,11 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 		if got := d.importerDeps.LiveConfigHash(); got != hashV1 {
 			t.Fatalf("%s: importerDeps.LiveConfigHash() = %x, want %x", label, got, hashV1)
 		}
-		if d.procedureSvc.LiveIncludeProbationary() || d.procedureSvc.LiveStableMinOutcomeSupported() != 5 {
+		if d.procedureSvc.LiveIncludeProbationary() {
 			t.Fatalf(
-				"%s: procedureSvc live = (%v, %d), want (false, 5)",
+				"%s: procedureSvc LiveIncludeProbationary = %v, want false",
 				label,
 				d.procedureSvc.LiveIncludeProbationary(),
-				d.procedureSvc.LiveStableMinOutcomeSupported(),
 			)
 		}
 		if got := d.reviewSvc.LiveConfigHash(); got != hashV1 {
@@ -384,7 +383,6 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 			pol.MaxBodyImportMiBPerRun == 192 &&
 			slices.Equal(pol.ExcludePaths, []string{wsB}) &&
 			d.procedureSvc.LiveIncludeProbationary() &&
-			d.procedureSvc.LiveStableMinOutcomeSupported() == 7 &&
 			d.reviewSvc.LiveConfigHash() == audit.EffectiveConfigHash &&
 			d.reviewSvc.LiveGlobalPromotion().CoreMembership == config.PromotionSemiAuto {
 			sawCandidateDuringAudit = true

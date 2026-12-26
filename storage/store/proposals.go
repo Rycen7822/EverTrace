@@ -1,9 +1,14 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 
+	"evertrace/core/codec"
+	"evertrace/core/model"
+	"evertrace/storage/sqlite"
+	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -271,6 +276,94 @@ func (tx *Tx) InsertGovernanceAuditEvent(ev GovernanceAuditEvent) (replayed bool
 		return false, err
 	}
 	return false, nil
+}
+
+func GetFrontier(r Reader) (uint64, error) {
+	v, err := sqlite.QueryOne(r.Conn(), `SELECT seq_counter FROM store_meta WHERE id = 1`, func(stmt *sqlite3.Stmt) (int64, error) {
+		return stmt.ColumnInt64(0), nil
+	})
+	if err != nil {
+		if errors.Is(err, sqlite.ErrNotFound) {
+			return 0, ErrNotFound
+		}
+		return 0, err
+	}
+	if v < 0 {
+		return 0, ErrStoreCorrupt
+	}
+	return uint64(v), nil
+}
+
+func HasFailedJob(r Reader) (bool, error) {
+	_, err := sqlite.QueryOne(r.Conn(), `SELECT 1 FROM jobs WHERE state = 'failed' LIMIT 1`, func(*sqlite3.Stmt) (struct{}, error) {
+		return struct{}{}, nil
+	})
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func NewGovernanceAuditID() (string, error) {
+	u, err := uuid.NewV7()
+	if err != nil {
+		return "", model.NewError(model.ErrorInternal, "uuid v7 generation failed")
+	}
+	return "audit:" + u.String(), nil
+}
+
+func (tx *Tx) InsertGovernanceAuditPayload(
+	auditID, requestID, actor, action, targetKind, targetID string,
+	reviewDigest *string,
+	occurredAtUS int64,
+	payload any,
+) (bool, error) {
+	var payloadJSON string
+	if s, ok := payload.(string); ok {
+		payloadJSON = s
+	} else {
+		raw, err := codec.MarshalCanonical(payload)
+		if err != nil {
+			return false, err
+		}
+		payloadJSON = string(raw)
+	}
+	return tx.InsertGovernanceAuditEvent(GovernanceAuditEvent{
+		AuditID:      auditID,
+		RequestID:    requestID,
+		Actor:        actor,
+		Action:       action,
+		TargetKind:   targetKind,
+		TargetID:     targetID,
+		ReviewDigest: reviewDigest,
+		OccurredAtUS: occurredAtUS,
+		UpdatedSeq:   tx.Seq(),
+		PayloadJSON:  payloadJSON,
+	})
+}
+
+func (tx *Tx) RecordGovernanceAudit(
+	requestID, actor, action, targetKind, targetID string,
+	reviewDigest *string,
+	occurredAtUS int64,
+	payload any,
+) (string, bool, error) {
+	auditID, err := NewGovernanceAuditID()
+	if err != nil {
+		return "", false, err
+	}
+	replayed, err := tx.InsertGovernanceAuditPayload(
+		auditID, requestID, actor, action, targetKind, targetID, reviewDigest, occurredAtUS, payload,
+	)
+	if err != nil {
+		return "", false, err
+	}
+	if replayed {
+		if existing, err := tx.GetGovernanceAuditByRequestID(requestID); err == nil && existing != nil {
+			return existing.AuditID, true, nil
+		}
+	}
+	return auditID, replayed, nil
 }
 
 func (tx *Tx) UpsertRelation(rel Relation) error {

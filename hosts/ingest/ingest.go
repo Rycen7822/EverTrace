@@ -27,32 +27,17 @@ func WithClock(fn func() time.Time) Option {
 	}
 }
 
-func WithPresentationLimits(inlineBytes, previewBytes int) Option {
-	return func(s *Service) {
-		if inlineBytes > 0 {
-			s.inlinePayloadBytes = inlineBytes
-		}
-		if previewBytes > 0 {
-			s.previewBytes = previewBytes
-		}
-	}
-}
-
 type Service struct {
-	store              *store.Store
-	deviceKey          *security.DeviceKey
-	clock              func() time.Time
-	inlinePayloadBytes int
-	previewBytes       int
+	store     *store.Store
+	deviceKey *security.DeviceKey
+	clock     func() time.Time
 }
 
 func NewService(st *store.Store, deviceKey *security.DeviceKey, opts ...Option) *Service {
 	s := &Service{
-		store:              st,
-		deviceKey:          deviceKey,
-		clock:              time.Now,
-		inlinePayloadBytes: DefaultInlinePayloadBytes,
-		previewBytes:       DefaultPreviewBytes,
+		store:     st,
+		deviceKey: deviceKey,
+		clock:     time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -259,8 +244,8 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 		if !sanitized {
 			pres := toModelPresentation(security.BuildProtectedPresentation(
 				prot.Protected,
-				s.inlinePayloadBytes,
-				s.previewBytes,
+				DefaultInlinePayloadBytes,
+				DefaultPreviewBytes,
 			))
 			presentation = &pres
 		}

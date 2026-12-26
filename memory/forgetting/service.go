@@ -106,21 +106,6 @@ func (e *Engine) Sweep(ctx context.Context, cfg config.DreamingConfig) (SweepRep
 	return e.EvaluateAndApply(ctx, cfg, e.NowUS())
 }
 
-func (e *Engine) SweepIfDue(ctx context.Context, cfg config.DreamingConfig) (SweepReport, bool, error) {
-	if !cfg.ForgettingEnabled {
-		return SweepReport{SkippedDisabled: true}, false, nil
-	}
-	nowUS := e.NowUS()
-	if !e.ShouldSweep(cfg, nowUS) {
-		return SweepReport{}, false, nil
-	}
-	rep, err := e.EvaluateAndApply(ctx, cfg, nowUS)
-	if err != nil {
-		return SweepReport{}, false, err
-	}
-	return rep, true, nil
-}
-
 func (e *Engine) EvaluateAndApply(ctx context.Context, cfg config.DreamingConfig, nowUS int64) (SweepReport, error) {
 	if !cfg.ForgettingEnabled {
 		return SweepReport{SkippedDisabled: true}, nil
@@ -554,98 +539,6 @@ func (e *Engine) WakeManual(ctx context.Context, kind, id string, nowUS int64) e
 	})
 }
 
-func (e *Engine) mutateProposalAudit(
-	ctx context.Context,
-	proposalID, proposalRevisionID string,
-	nowUS int64,
-	apply func(cur *store.ProposalAudit, existed bool, atUS int64) int64,
-) (int64, error) {
-	if proposalID == "" || proposalRevisionID == "" {
-		return 0, fmt.Errorf("%w: proposal_id and proposal_revision_id required", store.ErrInvalidInput)
-	}
-	atUS := e.resolveNowUS(nowUS)
-
-	e.writeMu.Lock()
-	defer e.writeMu.Unlock()
-
-	var (
-		rec store.ProposalAudit
-		ret int64
-	)
-	err := e.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		cur, err := tx.GetProposalAudit(proposalID)
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		existed := cur != nil
-		if cur == nil {
-			cur = &store.ProposalAudit{
-				ProposalID:         proposalID,
-				ProposalRevisionID: proposalRevisionID,
-			}
-		}
-		ret = apply(cur, existed, atUS)
-		cur.UpdatedAtUS = max(cur.UpdatedAtUS, atUS)
-		if err := tx.UpsertProposalAudit(*cur); err != nil {
-			return err
-		}
-		rec = *cur
-		return nil
-	})
-	if err != nil {
-		return 0, err
-	}
-	e.overlay.upsertProposalAudit(rec)
-	return ret, nil
-}
-
-func (e *Engine) IncrementProposalIgnore(ctx context.Context, proposalID, proposalRevisionID string, nowUS int64) (int64, error) {
-	return e.mutateProposalAudit(ctx, proposalID, proposalRevisionID, nowUS, func(cur *store.ProposalAudit, existed bool, _ int64) int64 {
-		if !existed || cur.ProposalRevisionID != proposalRevisionID {
-			cur.ProposalRevisionID = proposalRevisionID
-			cur.DeepDreamIgnoreCount = 1
-		} else {
-			cur.DeepDreamIgnoreCount++
-		}
-		return cur.DeepDreamIgnoreCount
-	})
-}
-
-func (e *Engine) RecordProposalRecurrence(ctx context.Context, proposalID, proposalRevisionID string, nowUS int64) (int64, error) {
-	return e.mutateProposalAudit(ctx, proposalID, proposalRevisionID, nowUS, func(cur *store.ProposalAudit, _ bool, atUS int64) int64 {
-		cur.ProposalRevisionID = proposalRevisionID
-		cur.DeepDreamIgnoreCount = 0
-		cur.RecurrenceCount++
-		cur.LastRecurredAtUS = max(cur.LastRecurredAtUS, atUS)
-		return cur.RecurrenceCount
-	})
-}
-
-func (e *Engine) RecordNegativePairs(ctx context.Context, pairs []NegativePair, nowUS int64) (int, error) {
-	if len(pairs) == 0 {
-		return 0, nil
-	}
-	atUS := e.resolveNowUS(nowUS)
-
-	e.writeMu.Lock()
-	defer e.writeMu.Unlock()
-
-	written := 0
-	err := e.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		for _, p := range pairs {
-			if p.IDA == "" || p.IDB == "" || p.IDA == p.IDB {
-				continue
-			}
-			if err := tx.UpsertNegativePair(p.ScopeKind, p.IDA, p.RevA, p.IDB, p.RevB, atUS); err != nil {
-				return err
-			}
-			written++
-		}
-		return nil
-	})
-	return written, err
-}
-
 func (e *Engine) IsNegativePair(ctx context.Context, scopeKind, idA, revA, idB, revB string) (bool, error) {
 	if idA == "" || idB == "" || idA == idB {
 		return false, nil
@@ -936,52 +829,9 @@ func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]Probationary
 		return nil, searchable, nil
 	}
 
-	type usageAgg struct {
-		lastExecUS    int64
-		executedCount uint32
-		positiveCount uint32
-	}
-	aggs := make(map[string]*usageAgg)
-	err = sqlite.ForEach(conn,
-		`SELECT procedure_revision_id, outcome_supported, payload_json FROM procedure_usages WHERE is_current = 1`,
-		func(stmt *sqlite3.Stmt) error {
-			procRevID := stmt.ColumnText(0)
-			outcomeCol := stmt.ColumnText(1)
-			var parsed struct {
-				Stage            model.ProcedureUsageStage `json:"stage"`
-				OutcomeSupported model.ProcedureTruth      `json:"outcome_supported"`
-				CreatedAtUS      int64                     `json:"created_at_us"`
-			}
-			_ = json.Unmarshal([]byte(stmt.ColumnText(2)), &parsed)
-
-			agg := aggs[procRevID]
-			if agg == nil {
-				agg = &usageAgg{}
-				aggs[procRevID] = agg
-			}
-			if parsed.Stage.Rank() >= model.UsageStageAction.Rank() {
-				agg.executedCount++
-				agg.lastExecUS = max(agg.lastExecUS, parsed.CreatedAtUS)
-			}
-			if outcomeCol == string(model.ProcTruthTrue) || parsed.OutcomeSupported == model.ProcTruthTrue {
-				agg.positiveCount++
-				agg.lastExecUS = max(agg.lastExecUS, parsed.CreatedAtUS)
-			}
-			return nil
-		})
-	if err != nil {
-		return nil, nil, err
-	}
-
 	out := make([]ProbationaryUsageSummary, 0, len(probList))
 	for _, p := range probList {
-		sum := ProbationaryUsageSummary{Procedure: p}
-		if agg := aggs[p.RevisionID]; agg != nil {
-			sum.LastExecUS = agg.lastExecUS
-			sum.ExecutedCount = agg.executedCount
-			sum.PositiveCount = agg.positiveCount
-		}
-		out = append(out, sum)
+		out = append(out, ProbationaryUsageSummary{Procedure: p})
 	}
 	return out, searchable, nil
 }

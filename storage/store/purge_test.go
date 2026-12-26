@@ -298,31 +298,6 @@ func TestPurgeRepositoryExclusiveTaskScopedClosure(t *testing.T) {
 			return err
 		}
 
-		if err := tx.UpsertRecallTrigger(RecallTrigger{
-			ContractID: "rt:t1", SourceRevisionID: "arev:t1-v2", TaskID: &taskR1,
-			SourceWatermark: 1, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertRecallNeed(RecallNeed{
-			RecallNeedID: "need:t1", RevisionID: "nrev:t1", SessionID: "sess:t1-only",
-			ExecutionLaneID: "lane:1", TaskID: taskR1, WorkstreamID: wsR1,
-			EpisodeRevisionID: "eprev:none", ObligationState: "active",
-			DeliveryState: "detected", AgentResponse: "not_retrieved", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if _, err := tx.AppendRecallLedgerEvent(RecallLedgerEvent{
-			RecallNeedID: "need:t1", EventKind: "need_recorded", OccurredAtUS: 100, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkArtifact(WorkArtifact{
-			RevisionID: "artrev:t1", WorkArtifactID: "art:t1", IsCurrent: true,
-			PayloadStatus: "inline", TaskID: &taskR1, CreatedAtUS: 100, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
 		if err := tx.UpsertWorkBinding(WorkBinding{
 			RecordID: "wb:t1", RecordKind: "work_binding", ObjectID: "obj:t1", RevisionID: "wbrev:t1",
 			Generation: 1, IsCurrent: true, PrimaryTaskID: &taskR1, ResolutionState: "resolved",
@@ -411,10 +386,6 @@ func TestPurgeRepositoryExclusiveTaskScopedClosure(t *testing.T) {
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM memory_vitality WHERE object_id = 'atom:t1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM deep_dream_negative_pairs WHERE left_id = 'atom:t1' OR right_id = 'atom:t1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM source_records WHERE source_observation_id = 'obs:t1-only'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM recall_triggers WHERE contract_id = 'rt:t1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM recall_needs WHERE recall_need_id = 'need:t1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM recall_ledger_events WHERE recall_need_id = 'need:t1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_artifacts WHERE work_artifact_id = 'art:t1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_bindings WHERE record_id = 'wb:t1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM core_memberships WHERE core_membership_id = 'core:r1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM support_contracts WHERE support_contract_revision_id = 'sc:r1-core'`)
@@ -503,7 +474,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 	wsR2 := "ws:01950000-0000-7000-8000-000000000202"
 	wsSharedR1 := "ws:01950000-0000-7000-8000-000000000291"
 	wsSharedR2 := "ws:01950000-0000-7000-8000-000000000292"
-	resEvDocID := "search:object:object:work:result_evidence:resrev:r1"
 
 	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
 		for _, rid := range []string{repoR1, repoR2} {
@@ -557,14 +527,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 			{SourceInstanceID: "si:wt-only-r1", SourceRevision: "r1", AdmissionSeq: 1, SourceSequence: 5},
 		} {
 			if err := tx.UpsertSourceWatermark(wm); err != nil {
-				return err
-			}
-		}
-		for _, gap := range []CaptureGap{
-			{MarkerID: "gap:r1", SourceInstanceID: &siR1, SessionRef: sessR1, ReconciliationRevision: 1, PayloadJSON: `{}`},
-			{MarkerID: "gap:r2", SourceInstanceID: &siR2, SessionRef: sessR2, ReconciliationRevision: 1, PayloadJSON: `{}`},
-		} {
-			if err := tx.UpsertCaptureGap(gap); err != nil {
 				return err
 			}
 		}
@@ -651,16 +613,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 			}
 		}
 
-		if err := tx.UpsertWorkCheckpoint(WorkCheckpoint{
-			CheckpointKey: "ck:r1", EpisodeRevisionID: "eprev:r1-null", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkCheckpoint(WorkCheckpoint{
-			CheckpointKey: "ck:r2", EpisodeRevisionID: "eprev:r2-null", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
 		if err := tx.UpsertDerivationRun(DerivationRun{
 			DerivationRunID: "drun:r1", EpisodeID: strPtr("ep:r1-null"), EpisodeRevisionID: strPtr("eprev:r1-null"),
 			ToWatermark: 10, Status: "succeeded", CreatedAtUS: 100, UsageJSON: `{}`, PayloadJSON: `{}`,
@@ -670,32 +622,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 		if err := tx.UpsertDerivationRun(DerivationRun{
 			DerivationRunID: "drun:r2", EpisodeID: strPtr("ep:r2-null"), EpisodeRevisionID: strPtr("eprev:r2-null"),
 			ToWatermark: 10, Status: "succeeded", CreatedAtUS: 100, UsageJSON: `{}`, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkAttempt(WorkAttempt{
-			RevisionID: "attrev:r1", AttemptID: "att:r1", IsCurrent: true,
-			TaskID: taskR1, WorkstreamID: wsR1, EpisodeID: strPtr("ep:r1-null"),
-			LifecycleStatus: "closed", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertResultEvidence(ResultEvidence{
-			RevisionID: "resrev:r1", ResultEvidenceID: "res:r1", IsCurrent: true,
-			AttemptID: "att:r1", Completeness: "complete", CreatedAtUS: 100, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertRecallNeed(RecallNeed{
-			RecallNeedID: "need:ep-r1", RevisionID: "nrev:ep-r1", SessionID: sessR1,
-			ExecutionLaneID: "lane:1", TaskID: taskR1, WorkstreamID: wsR1,
-			EpisodeRevisionID: "eprev:r1-null", ObligationState: "active",
-			DeliveryState: "detected", AgentResponse: "not_retrieved", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if _, err := tx.AppendRecallLedgerEvent(RecallLedgerEvent{
-			RecallNeedID: "need:ep-r1", EventKind: "need_recorded", OccurredAtUS: 100, PayloadJSON: `{}`,
 		}); err != nil {
 			return err
 		}
@@ -757,18 +683,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 		}); err != nil {
 			return err
 		}
-		if err := tx.UpsertProcedureUsage(ProcedureUsage{
-			UsageRevisionID: "purev:wt-r1", ProcedureUsageID: "pu:wt-r1", ProcedureRevisionID: "prev:wt-r1",
-			IsCurrent: true, TaskID: taskR1, WorkstreamID: wsR1, OutcomeSupported: "true", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertProcedureNegativeEvidence(ProcedureNegativeEvidence{
-			NegativeEvidenceID: "pneg:wt-r1", ProcedureRevisionID: "prev:wt-r1",
-			TaskID: taskR1, Level: "suspected", ReviewStatus: "pending", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
 		if err := tx.UpsertMemoryVitality(MemoryVitality{
 			ObjectKind: "procedure", ObjectID: "proc:wt-r1", State: "active",
 			FadeMultiplierBPS: 10000, UpdatedAtUS: 100,
@@ -796,7 +710,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 			purgeTestSurfDoc("surf:obs:r1-wt", "obs:r1-wt", &wtR1, nil, "R1_WT_SOURCE_NULL_REPO_CANARY"),
 			purgeTestSurfDoc("search:evidence:obs:r1-sess:span1", "obs:r1-sess", nil, nil, "R1_SESS_SOURCE_NULL_REPO_CANARY"),
 			purgeTestObjDoc("prev:wt-r1", "prev:wt-r1", "proc:wt-r1", "procedure_revision", nil, &wtR1, nil, "R1_WT_PROC_CANARY"),
-			purgeTestObjDoc(resEvDocID, "resrev:r1", "res:r1", "result_evidence", nil, nil, nil, "R1_RESULT_EVIDENCE_NULL_REPO_CANARY"),
 			epDoc("eprev:r2-null", "ep:r2-null", &taskR2, "R2_WS_EPISODE_SURVIVOR"),
 			purgeTestObjDoc("sdig:ep-r2", "sdig:ep-r2", "sdig:ep-r2", "semantic_digest", nil, nil, nil, "R2_EP_DIGEST_SURVIVOR"),
 			purgeTestSurfDoc("surf:obs:r2-wt", "obs:r2-wt", &wtR2, nil, "R2_WT_SOURCE_SURVIVOR"),
@@ -813,7 +726,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 			{DocID: "surf:obs:r1-wt", ContentHash: "v3", ObjectKind: "evidence_surface", Embedding: []float32{1, 0, 0, 0}},
 			{DocID: "search:evidence:obs:r1-sess:span1", ContentHash: "v4", ObjectKind: "evidence_surface", Embedding: []float32{1, 0, 0, 0}},
 			{DocID: "prev:wt-r1", ContentHash: "v5", ObjectKind: "procedure_revision", Embedding: []float32{1, 0, 0, 0}},
-			{DocID: resEvDocID, ContentHash: "v5b", ObjectKind: "result_evidence", Embedding: []float32{1, 0, 0, 0}},
 			{DocID: "eprev:r2-null", ContentHash: "v6", ObjectKind: "work_episode", Embedding: []float32{0, 1, 0, 0}},
 			{DocID: "arev:sh-keep", ContentHash: "v7", ObjectKind: "atom_revision", Embedding: []float32{0, 0, 1, 0}},
 		}, 1000)
@@ -828,7 +740,7 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 	if err != nil {
 		t.Fatalf("PurgeRepository(R1): %v", err)
 	}
-	if res.Stage != "purged" || res.DeletedSearchDocs != 9 {
+	if res.Stage != "purged" || res.DeletedSearchDocs != 8 {
 		t.Fatalf("unexpected PurgeRepositoryResult: %+v", res)
 	}
 
@@ -855,31 +767,23 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 		}
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_episodes WHERE episode_id IN ('ep:r1-null', 'ep:sh-r1-null')`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM episode_sessions WHERE episode_id IN ('ep:r1-null', 'ep:sh-r1-null')`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_checkpoints WHERE checkpoint_key = 'ck:r1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM derivation_runs WHERE derivation_run_id = 'drun:r1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_attempts WHERE attempt_id = 'att:r1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM result_evidence WHERE result_evidence_id = 'res:r1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM recall_needs WHERE recall_need_id = 'need:ep-r1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM recall_ledger_events WHERE recall_need_id = 'need:ep-r1'`)
 		assertSQLCount(t, rx, 0, `
 			SELECT COUNT(*) FROM semantic_digests
 			WHERE semantic_digest_id IN ('sdig:ep-r1', 'sdig:ep-sh-r1', 'sdig:sess-r1')
 		`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM source_records WHERE source_observation_id IN ('obs:r1-wt', 'obs:r1-sess')`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM source_watermarks WHERE source_instance_id IN (?, 'si:wt-only-r1')`, siR1)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM capture_gaps WHERE marker_id = 'gap:r1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM procedures WHERE procedure_id = 'proc:wt-r1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM procedure_state_events WHERE state_event_id = 'pse:wt-r1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM procedure_usages WHERE procedure_usage_id = 'pu:wt-r1'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM procedure_negative_evidence WHERE negative_evidence_id = 'pneg:wt-r1'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM memory_vitality WHERE object_id = 'proc:wt-r1'`)
 		assertSQLCount(t, rx, 0, `
 			SELECT COUNT(*) FROM search_vectors
 			WHERE doc_id IN (
 				'eprev:r1-null', 'sdig:ep-r1', 'surf:obs:r1-wt',
-				'search:evidence:obs:r1-sess:span1', 'prev:wt-r1', ?
+				'search:evidence:obs:r1-sess:span1', 'prev:wt-r1'
 			)
-		`, resEvDocID)
+		`)
 
 		for _, canary := range []string{
 			"R1_WS_EPISODE_NULL_REPO_CANARY",
@@ -890,7 +794,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 			"R1_WT_SOURCE_NULL_REPO_CANARY",
 			"R1_SESS_SOURCE_NULL_REPO_CANARY",
 			"R1_WT_PROC_CANARY",
-			"R1_RESULT_EVIDENCE_NULL_REPO_CANARY",
 		} {
 			hits, err := rx.SearchFTS(FTSSearchRequest{Query: canary, Limit: 10})
 			if err != nil {
@@ -922,8 +825,6 @@ func TestPurgeRepositoryWorkstreamAndSessionLinkedNullRepoClosure(t *testing.T) 
 		}
 		assertSQLCount(t, rx, 2, `SELECT COUNT(*) FROM source_records WHERE source_observation_id IN ('obs:r2-wt', 'obs:r2-sess')`)
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM source_watermarks WHERE source_instance_id = ?`, siR2)
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM capture_gaps WHERE marker_id = 'gap:r2'`)
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM work_checkpoints WHERE checkpoint_key = 'ck:r2'`)
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM derivation_runs WHERE derivation_run_id = 'drun:r2'`)
 		assertSQLCount(t, rx, 2, `SELECT COUNT(*) FROM search_vectors WHERE doc_id IN ('eprev:r2-null', 'arev:sh-keep')`)
 

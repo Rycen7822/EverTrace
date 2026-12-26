@@ -17,7 +17,7 @@ Supported host events / permitted session records
               |
    storage/ (authoritative SQLite evertrace.sqlite + SQ8 vectors)
               |
-   memory/ (llm, 5-stage pipeline, forgetting, procedure, recall, search)
+   memory/ (llm, 5-stage pipeline, forgetting, procedure, search)
               |
    app/ (governance, ops, mcp, scheduler, embedded web, daemon, cli)
 ```
@@ -47,7 +47,7 @@ Supported host events / permitted session records
 | Layer 1a | `edge/` | `jsonscan`, `semver`, `shelllex`, `wire/{agy,codex,pi}`, `ipc`, `hook`, `mcpstdio` | 零-SQLite / 零-HTTP 瘦边缘层：通用解析器、宿主线协议与 `ETRUN001` 运行快照、UDS 帧协议、Hook 运行时、MCP stdio 代理。 |
 | Layer 1b | `storage/` | `sqlite`, `store`, `vector` | 零-CGO 只读连接池与语句封装、单写者 SQLite 权威存储（`schema.sql`、FTS5、备份/恢复/遗忘/清库）、SQ8 向量索引。 |
 | Layer 2a | `hosts/` | `repo`, `adapter/{agy,codex,pi}`, `ingest`, `importer`, `recovery` | Git 仓库身份与宿主信任、三宿主适配器（安装/清单/解析）、确认前缀批量摄入、目录与并发导入、破坏性操作恢复屏障（与 `memory/` 互不依赖）。 |
-| Layer 2b | `memory/` | `llm`, `pipeline/{segment,synthesis,extract,distill,dream,textguard}`, `forgetting`, `procedure`, `recall`, `search` | LLM/Embedding/Rerank 客户端与断路器、五阶段后台记忆推导流水线（切分→摘要→抽取→方法蒸馏→AutoDream）、机械遗忘、方法路由、主动召回与混合检索。 |
+| Layer 2b | `memory/` | `llm`, `pipeline/{segment,synthesis,extract,distill,dream,textguard}`, `forgetting`, `procedure`, `search` | LLM/Embedding/Rerank 客户端与断路器、五阶段后台记忆推导流水线（切分→摘要→抽取→方法蒸馏→AutoDream）、机械遗忘、方法匹配与混合检索。 |
 | Layer 3 | `app/` | `governance`, `ops`, `mcp`, `scheduler`, `web`, `daemon`, `cli` | 提案与人工审核（`governance`）、诊断/维护/预览/导出/人类检索（`ops`，与 `governance` 互不依赖）、Daemon 侧 MCP 服务、后台调度、内嵌 WebUI、Daemon 装配与 CLI。 |
 
 依赖边界由 `make check-deps` 与 [hook_dep_boundary_test.go](../tests/e2e/hook_dep_boundary_test.go) 强制校验：`cmd/evertrace-hook`、`cmd/evertrace-mcp` 与整个 `edge/...` 不得传递依赖 SQLite、`net/http` 或 `storage/`/`hosts/`/`memory/`/`app/`；`edge/wire/*` 各宿主子包之间禁止跨宿主导入。
@@ -58,7 +58,7 @@ Supported host events / permitted session records
 
 ## 持久化与身份 / Persistence and identity
 
-`evertrace.sqlite`（定义于 [schema.sql](../storage/store/schema.sql)）是唯一权威存储，由单 writer 维护 45 张常规表、1 张 `search_fts` FTS5 虚表与 97 个二级索引，统一涵盖对象修订、关系、来源索引、检索投影、SQ8 向量、活力记录、恢复包与治理审计。客户端统一经 daemon 访问，无需外部数据库服务。
+`evertrace.sqlite`（定义于 [schema.sql](../storage/store/schema.sql)）是唯一权威存储，由单 writer 维护 34 张常规表、1 张 `search_fts` FTS5 虚表与 81 个二级索引，统一涵盖对象修订、关系、来源索引、检索投影、SQ8 向量、活力记录、恢复包与治理审计。客户端统一经 daemon 访问，无需外部数据库服务。
 
 Task、Workstream、Atom 等使用 UUIDv7，来源记录按各自的来源身份规则生成 ID。状态通过不可变 revision 推进并保留历史。
 

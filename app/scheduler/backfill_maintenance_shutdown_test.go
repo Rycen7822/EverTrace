@@ -286,7 +286,6 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 		events         []string
 		backupEntered  = make(chan struct{})
 		releaseHook    = make(chan struct{})
-		recallPaused   atomic.Bool
 		recoveryPaused atomic.Bool
 	)
 
@@ -329,22 +328,8 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 				mu.Lock()
 				events = append(events, "quiesce_recovery")
 				mu.Unlock()
-				return nil
-			},
-			PauseRecall: func(_ context.Context) error {
-				recallPaused.Store(true)
-				mu.Lock()
-				events = append(events, "pause_recall")
-				mu.Unlock()
 				close(backupEntered)
 				<-releaseHook
-				return nil
-			},
-			ResumeRecall: func(_ context.Context) error {
-				recallPaused.Store(false)
-				mu.Lock()
-				events = append(events, "resume_recall")
-				mu.Unlock()
 				return nil
 			},
 			ResumeRecovery: func(_ context.Context) error {
@@ -397,8 +382,8 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("timed out waiting for backup to enter after drain")
 	}
-	if !recallPaused.Load() || !recoveryPaused.Load() {
-		t.Fatalf("expected recall & recovery paused during quiesced backup")
+	if !recoveryPaused.Load() {
+		t.Fatalf("expected recovery paused during quiesced backup")
 	}
 
 	close(releaseHook)
@@ -406,7 +391,7 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 		t.Fatalf("backup tick failed: %v", err)
 	}
 
-	if barrier.IsMaintenanceActive() || recallPaused.Load() || recoveryPaused.Load() {
+	if barrier.IsMaintenanceActive() || recoveryPaused.Load() {
 		t.Fatalf("maintenance state was not cleanly restored after backup")
 	}
 	relAfter, err := barrier.EnterDispatch()
@@ -418,8 +403,7 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 	mu.Lock()
 	gotEvents := append([]string(nil), events...)
 	mu.Unlock()
-	if len(gotEvents) != 4 || gotEvents[0] != "quiesce_recovery" || gotEvents[1] != "pause_recall" ||
-		gotEvents[2] != "resume_recovery" || gotEvents[3] != "resume_recall" {
+	if len(gotEvents) != 2 || gotEvents[0] != "quiesce_recovery" || gotEvents[1] != "resume_recovery" {
 		t.Fatalf("unexpected maintenance hook lifecycle order: %v", gotEvents)
 	}
 

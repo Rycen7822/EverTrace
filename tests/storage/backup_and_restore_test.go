@@ -384,9 +384,6 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 	atomR2 := model.NewAtomID().String()
 	atomR2Rev := model.NewRevisionID().String()
 	leasedJobID := model.NewJobID().String()
-	needClaimedID := model.NewRecallNeedID().String()
-	needEmittedID := model.NewRecallNeedID().String()
-	needRetClaimedID := model.NewRecallNeedID().String()
 	hashA1Exclusive := strings.Repeat("c", 64)
 	backoffUS := int64(9_999_000)
 
@@ -453,37 +450,6 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 			OccurredAtUS:      100,
 		}); err != nil {
 			return err
-		}
-
-		for _, rn := range []store.RecallNeed{
-			{
-				RecallNeedID: needClaimedID, RevisionID: model.NewRevisionID().String(),
-				SessionID: "sess-r2", ExecutionLaneID: model.NewExecutionLaneID().String(),
-				TaskID: model.NewTaskID().String(), WorkstreamID: model.NewWorkstreamID().String(),
-				EpisodeRevisionID: model.NewRevisionID().String(), RepositoryID: &repoR2,
-				ObligationState: "active", DeliveryState: "claimed_for_boundary", AgentResponse: "none",
-				PayloadJSON: `{}`,
-			},
-			{
-				RecallNeedID: needEmittedID, RevisionID: model.NewRevisionID().String(),
-				SessionID: "sess-r2", ExecutionLaneID: model.NewExecutionLaneID().String(),
-				TaskID: model.NewTaskID().String(), WorkstreamID: model.NewWorkstreamID().String(),
-				EpisodeRevisionID: model.NewRevisionID().String(), RepositoryID: &repoR2,
-				ObligationState: "active", DeliveryState: "emitted", AgentResponse: "none",
-				PayloadJSON: `{}`,
-			},
-			{
-				RecallNeedID: needRetClaimedID, RevisionID: model.NewRevisionID().String(),
-				SessionID: "sess-r2", ExecutionLaneID: model.NewExecutionLaneID().String(),
-				TaskID: model.NewTaskID().String(), WorkstreamID: model.NewWorkstreamID().String(),
-				EpisodeRevisionID: model.NewRevisionID().String(), RepositoryID: &repoR2,
-				ObligationState: "active", DeliveryState: "emitted", AgentResponse: "retrieval_claimed",
-				PayloadJSON: `{}`,
-			},
-		} {
-			if err := tx.UpsertRecallNeed(rn); err != nil {
-				return err
-			}
 		}
 		return nil
 	}); err != nil {
@@ -555,8 +521,8 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 	if restoreRes.ImportedObjectDeletions != 1 || restoreRes.ImportedScopePurges != 1 {
 		t.Fatalf("expected 1 imported deletion + 1 imported scope purge, got %+v", restoreRes)
 	}
-	if restoreRes.ResetLeasedJobs != 1 || restoreRes.DowngradedRecallBoundaries != 1 {
-		t.Fatalf("expected 1 reset leased job + 1 downgraded recall boundary, got %+v", restoreRes)
+	if restoreRes.ResetLeasedJobs != 1 {
+		t.Fatalf("expected 1 reset leased job, got %+v", restoreRes)
 	}
 	if _, err := os.Stat(restoreRes.RollbackDir); err != nil {
 		t.Fatalf("rollback directory must be permanently preserved: %v", err)
@@ -638,19 +604,6 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 		}
 		if job.State != "queued" || job.Attempt != 3 || job.LeaseUntilUS != nil || job.BackoffUntilUS == nil || *job.BackoffUntilUS != backoffUS {
 			t.Fatalf("restored job mismatch: %+v", job)
-		}
-
-		rnClaimed, err := rx.GetRecallNeed(needClaimedID)
-		if err != nil || rnClaimed.DeliveryState != "presentation_unknown" {
-			t.Fatalf("claimed_for_boundary recall need not downgraded: %+v err=%v", rnClaimed, err)
-		}
-		rnEmitted, err := rx.GetRecallNeed(needEmittedID)
-		if err != nil || rnEmitted.DeliveryState != "emitted" {
-			t.Fatalf("emitted recall need was not preserved: %+v err=%v", rnEmitted, err)
-		}
-		rnRet, err := rx.GetRecallNeed(needRetClaimedID)
-		if err != nil || rnRet.AgentResponse != "retrieval_unknown" || rnRet.DeliveryState != "emitted" {
-			t.Fatalf("retrieval_claimed recall need not downgraded: %+v err=%v", rnRet, err)
 		}
 		return nil
 	}); err != nil {

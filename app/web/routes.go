@@ -18,8 +18,6 @@ var apiRouteMethods = map[string]string{
 	"/api/search":               http.MethodPost,
 	"/api/proposal-accept":      http.MethodPost,
 	"/api/proposal-disposition": http.MethodPost,
-	"/api/negative-revision":    http.MethodPost,
-	"/api/negative-review":      http.MethodPost,
 	"/api/procedure-suspend":    http.MethodPost,
 	"/api/proposal-correction":  http.MethodPost,
 	"/api/proposal-creation":    http.MethodPost,
@@ -320,14 +318,6 @@ func (s *Server) dispatchAPI(ctx context.Context, urlPath string, payload map[st
 
 	case "/api/proposal-disposition":
 		res, err := s.handleProposalDisposition(ctx, payload)
-		return http.StatusOK, res, err
-
-	case "/api/negative-revision":
-		res, err := s.handleNegativeRevision(ctx, payload)
-		return http.StatusOK, res, err
-
-	case "/api/negative-review":
-		res, err := s.handleNegativeReview(ctx, payload)
 		return http.StatusOK, res, err
 
 	case "/api/procedure-suspend":

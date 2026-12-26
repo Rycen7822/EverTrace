@@ -143,25 +143,6 @@ func TestPurgeRepositoryTaskScopeMembershipsClosure(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if err := tx.UpsertWorkAttempt(WorkAttempt{
-			RevisionID: "attrev:sm-repo", AttemptID: "att:sm-repo", IsCurrent: true,
-			TaskID: taskRepoInst, WorkstreamID: "ws:inline-only", EpisodeID: strPtr("ep:sm-repo"),
-			LifecycleStatus: "closed", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertResultEvidence(ResultEvidence{
-			RevisionID: "resrev:sm-repo", ResultEvidenceID: "res:sm-repo", IsCurrent: true,
-			AttemptID: "att:sm-repo", Completeness: "complete", CreatedAtUS: 105, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkArtifact(WorkArtifact{
-			RevisionID: "artrev:sm-repo", WorkArtifactID: "art:sm-repo", IsCurrent: true,
-			PayloadStatus: "inline", TaskID: &taskRepoInst, CreatedAtUS: 105, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
 		if err := tx.UpsertSourceRecord(purgeTestSourceRec(
 			"obs:sm-repo", "src:sm-repo", "si:sm-repo", "sess:sm-repo", "k-sm", 1, nil, &taskRepoInst,
 		)); err != nil {
@@ -233,9 +214,6 @@ func TestPurgeRepositoryTaskScopeMembershipsClosure(t *testing.T) {
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM proposal_audits WHERE proposal_id = 'prop:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM semantic_digests WHERE semantic_digest_id = 'sdig:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_episodes WHERE episode_id = 'ep:sm-repo'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_attempts WHERE attempt_id = 'att:sm-repo'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM result_evidence WHERE result_evidence_id = 'res:sm-repo'`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_artifacts WHERE work_artifact_id = 'art:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM source_records WHERE source_observation_id = 'obs:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM memory_vitality WHERE object_id = 'atom:sm-repo'`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM relations WHERE source_id = 'arev:sm-repo'`)
@@ -291,7 +269,6 @@ func TestPurgeRepositoryWorkBindingsAndAttemptsWorktreeTaskClosure(t *testing.T)
 	taskWBWt := "task:01950000-0000-7000-8000-000000000941"
 	taskWBWs := "task:01950000-0000-7000-8000-000000000942"
 	taskWBEp := "task:01950000-0000-7000-8000-000000000943"
-	taskAttWt := "task:01950000-0000-7000-8000-000000000944"
 	taskAnchorR1 := "task:01950000-0000-7000-8000-000000000945"
 	wsR1 := "ws:01950000-0000-7000-8000-000000000945"
 	epR1 := "ep:01950000-0000-7000-8000-000000000945"
@@ -303,7 +280,6 @@ func TestPurgeRepositoryWorkBindingsAndAttemptsWorktreeTaskClosure(t *testing.T)
 			purgeTestTask("tkrev:wb-wt", taskWBWt, "WB worktree-only task"),
 			purgeTestTask("tkrev:wb-ws", taskWBWs, "WB workstream-linked task"),
 			purgeTestTask("tkrev:wb-ep", taskWBEp, "WB episode-linked task"),
-			purgeTestTask("tkrev:att-wt", taskAttWt, "Attempt worktree-only task"),
 			purgeTestTask("tkrev:anchor", taskAnchorR1, "R1 anchor task"),
 		} {
 			if err := tx.UpsertTask(tk); err != nil {
@@ -353,19 +329,10 @@ func TestPurgeRepositoryWorkBindingsAndAttemptsWorktreeTaskClosure(t *testing.T)
 			}
 		}
 
-		if err := tx.UpsertWorkAttempt(WorkAttempt{
-			RevisionID: "attrev:wt-only", AttemptID: "att:wt-only", IsCurrent: true,
-			TaskID: taskAttWt, WorkstreamID: "ws:unseeded", WorktreeID: &wtR1,
-			LifecycleStatus: "closed", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-
 		for _, a := range []Atom{
 			purgeTestAtom("arev:wb-wt", "atom:wb-wt", "task", nil, &taskWBWt, "R1_WB_WT_ORPHAN_CANARY"),
 			purgeTestAtom("arev:wb-ws", "atom:wb-ws", "task", nil, &taskWBWs, "R1_WB_WS_ORPHAN_CANARY"),
 			purgeTestAtom("arev:wb-ep", "atom:wb-ep", "task", nil, &taskWBEp, "R1_WB_EP_ORPHAN_CANARY"),
-			purgeTestAtom("arev:att-wt", "atom:att-wt", "task", nil, &taskAttWt, "R1_ATT_WT_ORPHAN_CANARY"),
 		} {
 			if err := tx.UpsertAtom(a); err != nil {
 				return err
@@ -376,7 +343,6 @@ func TestPurgeRepositoryWorkBindingsAndAttemptsWorktreeTaskClosure(t *testing.T)
 			purgeTestObjDoc("wb:wt-only", "wbrev:wt-only", "wbobj:wt-only", "work_binding", nil, nil, nil, "R1_WB_DOC_CANARY"),
 			purgeTestObjDoc("arev:wb-ws", "arev:wb-ws", "atom:wb-ws", "atom_revision", nil, nil, &taskWBWs, "R1_WB_WS_ORPHAN_CANARY"),
 			purgeTestObjDoc("arev:wb-ep", "arev:wb-ep", "atom:wb-ep", "atom_revision", nil, nil, &taskWBEp, "R1_WB_EP_ORPHAN_CANARY"),
-			purgeTestObjDoc("arev:att-wt", "arev:att-wt", "atom:att-wt", "atom_revision", nil, nil, &taskAttWt, "R1_ATT_WT_ORPHAN_CANARY"),
 		} {
 			if _, err := tx.UpsertSearchDoc(sd); err != nil {
 				return err
@@ -384,7 +350,6 @@ func TestPurgeRepositoryWorkBindingsAndAttemptsWorktreeTaskClosure(t *testing.T)
 		}
 		return tx.UpsertVectors("m1", 4, []vector.UpsertEntry{
 			{DocID: "arev:wb-wt", ContentHash: "h1", ObjectKind: "atom_revision", TaskID: taskWBWt, Embedding: []float32{1, 0, 0, 0}},
-			{DocID: "arev:att-wt", ContentHash: "h2", ObjectKind: "atom_revision", TaskID: taskAttWt, Embedding: []float32{0, 1, 0, 0}},
 		}, 1000)
 	}); err != nil {
 		t.Fatalf("seed Repro 2: %v", err)
@@ -397,7 +362,7 @@ func TestPurgeRepositoryWorkBindingsAndAttemptsWorktreeTaskClosure(t *testing.T)
 	if err != nil {
 		t.Fatalf("PurgeRepository(R1): %v", err)
 	}
-	if res.Stage != "purged" || res.DeletedSearchDocs != 5 {
+	if res.Stage != "purged" || res.DeletedSearchDocs != 4 {
 		t.Fatalf("unexpected PurgeRepositoryResult: %+v", res)
 	}
 
@@ -409,7 +374,6 @@ func TestPurgeRepositoryWorkBindingsAndAttemptsWorktreeTaskClosure(t *testing.T)
 		}
 
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_bindings`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_attempts`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM tasks`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM atoms`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM search_docs`)
@@ -420,7 +384,6 @@ func TestPurgeRepositoryWorkBindingsAndAttemptsWorktreeTaskClosure(t *testing.T)
 			"R1_WB_DOC_CANARY",
 			"R1_WB_WS_ORPHAN_CANARY",
 			"R1_WB_EP_ORPHAN_CANARY",
-			"R1_ATT_WT_ORPHAN_CANARY",
 		} {
 			hits, err := rx.SearchFTS(FTSSearchRequest{Query: canary, Limit: 10})
 			if err != nil {
@@ -451,7 +414,6 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 	taskScopeWt := "task:01950000-0000-7000-8000-000000000962"
 	taskMultiWB := "task:01950000-0000-7000-8000-000000000963"
 	taskMultiWS := "task:01950000-0000-7000-8000-000000000964"
-	taskMultiAtt := "task:01950000-0000-7000-8000-000000000965"
 	taskMultiEp := "task:01950000-0000-7000-8000-000000000966"
 
 	allMultiTasks := []struct {
@@ -461,7 +423,6 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 		{taskScopeWt, "atom:m-swt", "arev:m-swt", "MULTI_SCOPE_WT_SURVIVOR"},
 		{taskMultiWB, "atom:m-wb", "arev:m-wb", "MULTI_WB_SURVIVOR"},
 		{taskMultiWS, "atom:m-ws", "arev:m-ws", "MULTI_WS_SURVIVOR"},
-		{taskMultiAtt, "atom:m-att", "arev:m-att", "MULTI_ATT_SURVIVOR"},
 		{taskMultiEp, "atom:m-ep", "arev:m-ep", "MULTI_EP_SURVIVOR"},
 	}
 
@@ -492,7 +453,6 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 				CreatedAtUS: 103, OccurredAtUS: 103, IngestedAtUS: 103,
 				PayloadJSON: `{"scope_memberships":[{"repository_instance_id":"` + repoR1 + `"}]}`,
 			},
-			purgeTestTask("tkrev:m-att", taskMultiAtt, "Multi attempt"),
 			{
 				RevisionID: "tkrev:m-ep", TaskID: taskMultiEp, IsCurrent: true,
 				Lifecycle: "active", CanonicalGoal: "Multi episode",
@@ -519,12 +479,6 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 				PrimaryTaskID: &taskMultiWB, WorktreeID: &wtR2,
 				ResolutionState: "resolved", RecordedAtUS: 101, PayloadJSON: `{}`,
 			},
-			{
-				RecordID: "wb:m-att-r1", RecordKind: "work_binding", ObjectID: "wbobj:m-att-r1",
-				RevisionID: "wbrev:m-att-r1", Generation: 1, IsCurrent: true,
-				PrimaryTaskID: &taskMultiAtt, WorktreeID: &wtR1,
-				ResolutionState: "resolved", RecordedAtUS: 102, PayloadJSON: `{}`,
-			},
 		} {
 			if err := tx.UpsertWorkBinding(wb); err != nil {
 				return err
@@ -534,14 +488,6 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 		if err := tx.UpsertWorkstream(Workstream{
 			RevisionID: "wsrev:m-r2", WorkstreamID: "ws:m-r2", IsCurrent: true,
 			TaskID: taskMultiWS, RepositoryID: &repoR2, Status: "active", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-
-		if err := tx.UpsertWorkAttempt(WorkAttempt{
-			RevisionID: "attrev:m-r2", AttemptID: "att:m-r2", IsCurrent: true,
-			TaskID: taskMultiAtt, WorkstreamID: "ws:unseeded-r2", WorktreeID: &wtR2,
-			LifecycleStatus: "closed", PayloadJSON: `{}`,
 		}); err != nil {
 			return err
 		}
@@ -586,14 +532,13 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
 		assertForeignKeyCheckClean(t, rx)
 		docsCnt, ftsCnt, ok, err := rx.CheckFTSParity()
-		if err != nil || !ok || docsCnt != 6 || ftsCnt != 6 {
+		if err != nil || !ok || docsCnt != 5 || ftsCnt != 5 {
 			t.Fatalf("FTS parity after R1 purge: docs=%d fts=%d ok=%v err=%v", docsCnt, ftsCnt, ok, err)
 		}
 
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_bindings WHERE record_id IN ('wb:m-r1', 'wb:m-att-r1')`)
+		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_bindings WHERE record_id = 'wb:m-r1'`)
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM work_bindings WHERE record_id = 'wb:m-r2'`)
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM workstreams WHERE workstream_id = 'ws:m-r2'`)
-		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM work_attempts WHERE attempt_id = 'att:m-r2'`)
 		assertSQLCount(t, rx, 1, `SELECT COUNT(*) FROM work_episodes WHERE episode_id = 'ep:m-r2'`)
 
 		for _, mt := range allMultiTasks {
@@ -620,7 +565,7 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PurgeRepository(R2): %v", err)
 	}
-	if res2.Stage != "purged" || res2.DeletedSearchDocs != 6 {
+	if res2.Stage != "purged" || res2.DeletedSearchDocs != 5 {
 		t.Fatalf("unexpected PurgeRepository(R2) result: %+v", res2)
 	}
 
@@ -634,7 +579,6 @@ func TestPurgeRepositoryMultiRepoTaskSurvivesAcrossAllRefTypes(t *testing.T) {
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM atoms`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_bindings`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM workstreams`)
-		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_attempts`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM work_episodes`)
 		assertSQLCount(t, rx, 0, `SELECT COUNT(*) FROM search_docs`)
 		return nil

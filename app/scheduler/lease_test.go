@@ -240,9 +240,32 @@ func seedLeaseTestEpisodeAndDigest(
 			DecisionDelta: codec.NonNilSlice[model.SemanticStructuredDelta]{
 				{Label: "decision", Value: "chose clean approach", DirectRefs: directRefs},
 			},
+			Candidates: codec.NonNilSlice[model.SemanticCandidate]{
+				{
+					Kind: model.CandidateKindAtomProposal,
+					AtomPayload: &model.AtomProposalPayload{
+						Operation: model.ProposalOpCreate,
+						Draft: &model.AtomDraft{
+							Kind:            model.AtomKindDecision,
+							EpistemicStatus: model.EpistemicUnverified,
+							Value: model.AtomValue{
+								Subject:   "lease",
+								Predicate: "uses",
+								Text:      "Chose clean approach for lease test",
+							},
+							Scope:                 model.GlobalScope(),
+							ApplicabilityExpr:     model.ApplicabilityAlways(),
+							ValidityInterval:      model.ValidityInterval{ValidFromUS: nowUS},
+							Provenance:            codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceLlmDerived},
+							SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{},
+							EvidenceRefs:          directRefs,
+						},
+					},
+				},
+			},
 		},
 		ModelID:           "gpt-test",
-		SchemaVersion:     1,
+		SchemaVersion:     model.SingleHopSchemaVersion,
 		AlgorithmRevision: "semantic_synthesis_v1",
 		Status:            model.DigestStatusLLMEnriched,
 		CreatedAtUS:       nowUS,

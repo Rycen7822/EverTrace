@@ -43,7 +43,6 @@ import (
 	"evertrace/memory/pipeline/dream"
 	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/procedure"
-	"evertrace/memory/recall"
 	"evertrace/storage/store"
 	"evertrace/storage/vector"
 
@@ -102,13 +101,11 @@ type Daemon struct {
 	dreamSvc     *dream.Service
 	reviewSvc    *governance.ReviewService
 	opsSvc       *ops.Service
-	bundleStore  *sqliteBundleStore
-	recoverySvc  *recovery.RecoveryBarrierService
-	cueSvc       *recall.Service
-	recallWorker *recall.Worker
-	mcpSvc       *mcp.Service
-	barrier      *scheduler.MaintenanceBarrier
-	scheduler    *scheduler.Scheduler
+	bundleStore *sqliteBundleStore
+	recoverySvc *recovery.RecoveryBarrierService
+	mcpSvc      *mcp.Service
+	barrier     *scheduler.MaintenanceBarrier
+	scheduler   *scheduler.Scheduler
 
 	ipcServer *ipc.LocalServer
 	webLeases *WebLeaseController
@@ -118,16 +115,7 @@ type Daemon struct {
 	snapLimits         wire.SpoolLimits
 	recoveryGate       wire.RecoveryGateMode
 	recoveryManifestID string
-	recallCueGate      wire.RecallCueGateMode
-	recallManifestID   string
 	currentSnap        *wire.RuntimeSnapshot
-
-	recallNotify    chan struct{}
-	recallMu        sync.Mutex
-	recallParentCtx context.Context
-	recallCancel    context.CancelFunc
-	recallDone      <-chan struct{}
-	recallStopped   bool
 
 	recoveryGateMu sync.RWMutex
 	recoveryPaused atomic.Bool
@@ -235,7 +223,6 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		logLevel:           logLevel,
 		pollInterval:       pollInterval,
 		shutdownGrace:      shutdownGrace,
-		recallNotify:       make(chan struct{}, 1),
 		sigCh:              sigCh,
 		ownedSigCh:         ownedSigCh,
 	}
@@ -328,7 +315,6 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		d.store,
 		procedure.WithClock(func() int64 { return clkFn().UnixMicro() }),
 		procedure.WithIncludeProbationary(cfg.Procedure.IncludeProbationary),
-		procedure.WithStableMinOutcomeSupported(cfg.Procedure.StableMinOutcomeSupported),
 	)
 	d.extractSvc = extract.NewService(d.store, d.semanticClient, d.embeddingClient, clk)
 	d.distillSvc = distill.NewService(d.store, d.semanticClient, d.embeddingClient, clk)
@@ -399,27 +385,6 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		return nil, formatStartupErr("initialize config manager", err)
 	}
 
-	pubSnap := d.RuntimeSnapshot()
-	d.cueSvc = recall.NewCueService(recall.CueServiceConfig{
-		Store:             d.store,
-		Gate:              pubSnap.RecallCueGate,
-		AdapterManifestID: pubSnap.RecallCueAdapterManifestID,
-		RuntimeGeneration: pubSnap.Generation,
-		DataDir:           dataDir,
-		Clock:             func() int64 { return clkFn().UnixMicro() },
-	})
-	recWorker, err := recall.NewWorker(recall.WorkerConfig{
-		Store:       d.store,
-		DataDir:     dataDir,
-		Runtime:     pubSnap,
-		Clock:       func() int64 { return clkFn().UnixMicro() },
-		PublishHook: d.publishRuntimeSnapshotFromRecall,
-	})
-	if err != nil {
-		return nil, formatStartupErr("init recall worker", err)
-	}
-	d.recallWorker = recWorker
-
 	mcpSvc, err := mcp.NewService(mcp.ServiceConfig{
 		Store:           d.store,
 		Bindings:        d.bindings,
@@ -428,7 +393,6 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		DeviceKey:       d.deviceKey,
 		ReadAuthority:   d.readAuthority,
 		Procedure:       d.procedureSvc,
-		CueService:      d.cueSvc,
 		Vitality:        d.forgetting,
 		SemanticClient:  d.semanticClient,
 		EmbeddingClient: d.embeddingClient,
@@ -459,11 +423,8 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		Catalog:            d.catalogSvc,
 		Importer:           d.importWorker,
 		Inventory:          d.inventorySvc,
-		Procedure:          d.procedureSvc,
 		MaintenanceBarrier: d.barrier,
 		MaintenanceHooks: scheduler.MaintenanceHooks{
-			PauseRecall:             d.pauseRecallForMaintenance,
-			ResumeRecall:            d.resumeRecallAfterMaintenance,
 			QuiesceRecovery:         d.quiesceRecoveryForMaintenance,
 			ResumeRecovery:          d.resumeRecoveryAfterMaintenance,
 			SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
@@ -477,8 +438,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 				NowUS:                   d.nowUS(),
 			}
 		},
-		Paused:       opts.BrowseOnly || opts.Maintenance,
-		RecallNotify: d.recallNotify,
+		Paused: opts.BrowseOnly || opts.Maintenance,
 	})
 	if err != nil {
 		return nil, formatStartupErr("init scheduler", err)
@@ -491,9 +451,6 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	if !opts.Maintenance {
 		if err := d.reconcilePendingSupportContracts(ctx); err != nil {
 			d.logger.Warn("startup support contract reconciliation warning", "err", err)
-		}
-		if err := d.reconcileInterruptedRecallRetrievals(ctx); err != nil {
-			d.logger.Warn("startup recall retrieval reconciliation warning", "err", err)
 		}
 	}
 
@@ -522,7 +479,6 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	defer cancelRun()
 
 	if !d.browseOnly && !d.startupMaintenance {
-		d.startRecallWorker(runCtx)
 		d.scheduler.Start(runCtx)
 	}
 
@@ -564,7 +520,6 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	if d.scheduler != nil {
 		_ = d.scheduler.Stop(stopCtx)
 	}
-	d.stopRecallWorkerPermanently(stopCtx)
 	if watchDone != nil {
 		select {
 		case <-watchDone:
@@ -673,7 +628,6 @@ func (d *Daemon) Close() {
 	if d.scheduler != nil {
 		_ = d.scheduler.Stop(ctx)
 	}
-	d.stopRecallWorkerPermanently(ctx)
 	if d.webLeases != nil {
 		_ = d.webLeases.Close(d.shutdownGrace)
 	}
@@ -710,8 +664,6 @@ func (d *Daemon) initRuntimeSnapshotDefaults(opts Options) {
 		gen         uint64 = 1
 		recGate            = wire.RecoveryGateDisabled
 		recManifest        = ""
-		cueGate            = wire.RecallCueGateDisabled
-		cueManifest        = ""
 	)
 
 	if prev, err := wire.LoadRuntimeSnapshot(wire.SnapshotPath(d.dataDir)); err == nil && prev != nil {
@@ -723,18 +675,10 @@ func (d *Daemon) initRuntimeSnapshotDefaults(opts Options) {
 			recGate = wire.RecoveryGateActive
 			recManifest = prev.RecoveryAdapterManifestID
 		}
-		if prev.RecallCueGate == wire.RecallCueGateActive && prev.RecallCueAdapterManifestID != "" {
-			cueGate = wire.RecallCueGateActive
-			cueManifest = prev.RecallCueAdapterManifestID
-		}
 	}
 	if opts.RecoveryAdapterManifestID != "" {
 		recGate = wire.RecoveryGateActive
 		recManifest = opts.RecoveryAdapterManifestID
-	}
-	if opts.RecallCueAdapterManifestID != "" {
-		cueGate = wire.RecallCueGateActive
-		cueManifest = opts.RecallCueAdapterManifestID
 	}
 
 	d.snapMu.Lock()
@@ -742,8 +686,6 @@ func (d *Daemon) initRuntimeSnapshotDefaults(opts Options) {
 	d.snapLimits = limits
 	d.recoveryGate = recGate
 	d.recoveryManifestID = recManifest
-	d.recallCueGate = cueGate
-	d.recallManifestID = cueManifest
 	d.snapMu.Unlock()
 }
 
@@ -764,23 +706,19 @@ func (d *Daemon) publishRuntimeSnapshotForConfig(_ context.Context, cfg *config.
 		d.snapGeneration,
 		d.snapLimits,
 		wire.RecoverySnapshotSettings{
-			Gate:                       d.recoveryGate,
-			PreflightTimeoutMs:         timeoutMs,
-			EffectiveConfigHash:        cfg.Hash(),
-			AdapterManifestID:          d.recoveryManifestID,
-			ClassifierRevision:         recovery.RecoveryClassifierRevision,
-			MaxBundleBytes:             uint64(budget.MaxBundleBytes),
-			MaxUntrackedFileBytes:      uint64(budget.MaxUntrackedFileBytes),
-			MaxUntrackedTotalBytes:     uint64(budget.MaxUntrackedTotalBytes),
-			RecallCueGate:              d.recallCueGate,
-			RecallCueAdapterManifestID: d.recallManifestID,
+			Gate:                   d.recoveryGate,
+			PreflightTimeoutMs:     timeoutMs,
+			EffectiveConfigHash:    cfg.Hash(),
+			AdapterManifestID:      d.recoveryManifestID,
+			ClassifierRevision:     recovery.RecoveryClassifierRevision,
+			MaxBundleBytes:         uint64(budget.MaxBundleBytes),
+			MaxUntrackedFileBytes:  uint64(budget.MaxUntrackedFileBytes),
+			MaxUntrackedTotalBytes: uint64(budget.MaxUntrackedTotalBytes),
+			RecallCueGate:          wire.RecallCueGateDisabled,
 		},
 	)
 	if err != nil {
 		return err
-	}
-	if d.currentSnap != nil && len(d.currentSnap.RecallCues) > 0 && d.recallCueGate == wire.RecallCueGateActive {
-		snap.RecallCues = append([]wire.RecallCueSnapshot(nil), d.currentSnap.RecallCues...)
 	}
 	if err := snap.Publish(wire.SnapshotPath(d.dataDir)); err != nil {
 		return err
@@ -790,50 +728,6 @@ func (d *Daemon) publishRuntimeSnapshotForConfig(_ context.Context, cfg *config.
 		d.opsSvc.SetRuntimeSnapshot(snap)
 	}
 	return nil
-}
-
-func (d *Daemon) publishRuntimeSnapshotFromRecall(next *wire.RuntimeSnapshot) error {
-	if next == nil {
-		return errors.New("nil recall runtime snapshot")
-	}
-	return d.cfgMgr.RunSerialized(func() error {
-		var (
-			effHash    [32]byte
-			hasEffHash bool
-		)
-		if d.cfgMgr != nil {
-			if eff := d.cfgMgr.Admit(); eff != nil {
-				effHash = eff.Hash()
-				hasEffHash = true
-			}
-		}
-
-		d.snapMu.Lock()
-		defer d.snapMu.Unlock()
-
-		var cp wire.RuntimeSnapshot
-		if d.currentSnap != nil {
-			cp = *d.currentSnap
-		} else {
-			cp = *next
-		}
-		if len(next.RecallCues) > 0 {
-			cp.RecallCues = append([]wire.RecallCueSnapshot(nil), next.RecallCues...)
-		} else {
-			cp.RecallCues = nil
-		}
-		if hasEffHash {
-			cp.EffectiveConfigHash = effHash
-		}
-		if err := cp.Publish(wire.SnapshotPath(d.dataDir)); err != nil {
-			return err
-		}
-		d.currentSnap = &cp
-		if d.opsSvc != nil {
-			d.opsSvc.SetRuntimeSnapshot(&cp)
-		}
-		return nil
-	})
 }
 
 func (d *Daemon) prepareConfigReload(_ context.Context, _, next *config.EffectiveConfig) error {
@@ -871,10 +765,7 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 		d.importerDeps.UpdateLiveConfig(cfg.SessionImport, hash)
 	}
 	if d.procedureSvc != nil {
-		d.procedureSvc.UpdateLiveConfig(
-			cfg.Procedure.IncludeProbationary,
-			cfg.Procedure.StableMinOutcomeSupported,
-		)
+		d.procedureSvc.UpdateLiveConfig(cfg.Procedure.IncludeProbationary)
 	}
 	if d.reviewSvc != nil {
 		d.reviewSvc.UpdateLiveConfig(hash, cfg.GlobalPromotion)
@@ -1099,75 +990,6 @@ func (d *Daemon) commitConfigAudit(ctx context.Context, audit config.ReloadAudit
 	})
 }
 
-func (d *Daemon) startRecallWorker(parentCtx context.Context) {
-	d.recallMu.Lock()
-	defer d.recallMu.Unlock()
-	if d.recallStopped || d.recallWorker == nil || d.recallDone != nil {
-		return
-	}
-	d.recallParentCtx = parentCtx
-	rCtx, cancel := context.WithCancel(parentCtx)
-	d.recallCancel = cancel
-	d.recallDone = d.recallWorker.Start(rCtx, d.recallNotify)
-}
-
-func (d *Daemon) pauseRecallForMaintenance(ctx context.Context) error {
-	d.recallMu.Lock()
-	cancel := d.recallCancel
-	done := d.recallDone
-	d.recallCancel = nil
-	d.recallDone = nil
-	d.recallMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-	}
-	return nil
-}
-
-func (d *Daemon) resumeRecallAfterMaintenance(_ context.Context) error {
-	d.recallMu.Lock()
-	defer d.recallMu.Unlock()
-	if d.recallStopped || d.browseOnly || d.startupMaintenance || d.recallWorker == nil || d.recallDone != nil {
-		return nil
-	}
-	parent := d.recallParentCtx
-	if parent == nil {
-		return nil
-	}
-	rCtx, cancel := context.WithCancel(parent)
-	d.recallCancel = cancel
-	d.recallDone = d.recallWorker.Start(rCtx, d.recallNotify)
-	return nil
-}
-
-func (d *Daemon) stopRecallWorkerPermanently(ctx context.Context) {
-	d.recallMu.Lock()
-	d.recallStopped = true
-	cancel := d.recallCancel
-	done := d.recallDone
-	d.recallCancel = nil
-	d.recallDone = nil
-	d.recallMu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	if done != nil {
-		select {
-		case <-done:
-		case <-ctx.Done():
-		}
-	}
-}
-
 func (d *Daemon) quiesceRecoveryForMaintenance(_ context.Context) error {
 	d.recoveryPaused.Store(true)
 	d.recoveryGateMu.Lock()
@@ -1186,15 +1008,7 @@ func (d *Daemon) drainRecoveryBarriers() {
 	d.recoveryGateMu.Unlock()
 }
 
-func (d *Daemon) notifyRecallWorker() {
-	select {
-	case d.recallNotify <- struct{}{}:
-	default:
-	}
-}
-
 func (d *Daemon) notifyFrontierAdvanced() {
-	d.notifyRecallWorker()
 	if d.scheduler != nil {
 		d.scheduler.NotifyDurable()
 		d.scheduler.Wake()
@@ -1256,82 +1070,6 @@ func (d *Daemon) reconcilePendingSupportContracts(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-func (d *Daemon) reconcileInterruptedRecallRetrievals(ctx context.Context) error {
-	nowUS := d.nowUS()
-	return d.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		stmt, _, err := tx.Conn().Prepare(`
-			SELECT recall_need_id, active_retrieval_request_id, payload_json
-			FROM recall_needs
-			WHERE active_retrieval_request_id IS NOT NULL
-		`)
-		if err != nil {
-			return err
-		}
-		type interruptedRow struct {
-			needID    string
-			reqID     string
-			payloadJS string
-		}
-		var rows []interruptedRow
-		for stmt.Step() {
-			rows = append(rows, interruptedRow{
-				needID:    stmt.ColumnText(0),
-				reqID:     stmt.ColumnText(1),
-				payloadJS: stmt.ColumnText(2),
-			})
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return stepErr
-		}
-		for _, r := range rows {
-			upd, _, err := tx.Conn().Prepare(`
-				UPDATE recall_needs
-				SET active_retrieval_request_id = NULL,
-				    agent_response = CASE WHEN agent_response = 'retrieval_claimed' THEN 'retrieval_unknown' ELSE agent_response END,
-				    updated_seq = ?
-				WHERE recall_need_id = ?
-			`)
-			if err != nil {
-				return err
-			}
-			upd.BindInt64(1, tx.Seq())
-			upd.BindText(2, r.needID)
-			uErr := upd.Exec()
-			upd.Close()
-			if uErr != nil {
-				return uErr
-			}
-
-			evJSON, _ := json.Marshal(map[string]any{
-				"recall_need_id":    r.needID,
-				"request_id":        r.reqID,
-				"outcome":           "retrieval_unknown",
-				"recovered_on_boot": true,
-			})
-			ins, _, err := tx.Conn().Prepare(`
-				INSERT INTO recall_ledger_events (
-					recall_need_id, event_kind, retirement_reason, occurred_at_us, source_seq, payload_json
-				) VALUES (?, 'retrieval_outcome', NULL, ?, ?, ?)
-			`)
-			if err != nil {
-				return err
-			}
-			ins.BindText(1, r.needID)
-			ins.BindInt64(2, nowUS)
-			ins.BindInt64(3, tx.Seq())
-			ins.BindText(4, string(evJSON))
-			iErr := ins.Exec()
-			ins.Close()
-			if iErr != nil {
-				return iErr
-			}
-		}
-		return nil
-	})
 }
 
 func ensurePrivateDataDirs(dataDir string) error {

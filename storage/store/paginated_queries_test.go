@@ -107,13 +107,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 			return err
 		}
 
-		if err := tx.UpsertWorkAttempt(WorkAttempt{RevisionID: "attrev-1", AttemptID: "att:1", IsCurrent: true, TaskID: "task:01950000-0000-7000-8000-000000000001", WorkstreamID: "ws:1", LifecycleStatus: "failed", Actionable: true, UpdatedSeq: 60, PayloadJSON: `{}`}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkAttempt(WorkAttempt{RevisionID: "attrev-2", AttemptID: "att:2", IsCurrent: true, TaskID: "task:01950000-0000-7000-8000-000000000001", WorkstreamID: "ws:1", ResumesFromAttemptID: strPtr("att:1"), LifecycleStatus: "active", Actionable: true, UpdatedSeq: 61, PayloadJSON: `{}`}); err != nil {
-			return err
-		}
-
 		if err := tx.UpsertSemanticDigest(SemanticDigest{SemanticDigestID: "sdig:1", EpisodeID: strPtr("ep:1"), Status: "llm_enriched", TriggerKind: "episode_finalization", FromWatermark: 1, ToWatermark: 10, CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, UpdatedSeq: 70, PayloadJSON: `{}`}); err != nil {
 			return err
 		}
@@ -128,11 +121,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 		}
 		if err := tx.UpsertProcedure(Procedure{RevisionID: "prev-1", ProcedureID: "proc:1", IsCurrent: true, ScopeKind: "global", PublicationState: "active_stable", Title: "P1", Summary: "S1", CreatedAtUS: 250, OccurredAtUS: 250, IngestedAtUS: 250, UpdatedSeq: 85, PayloadJSON: `{}`}); err != nil {
 			return err
-		}
-		for _, urev := range []string{"urev-01", "urev-03", "urev-02"} {
-			if err := tx.UpsertProcedureUsage(ProcedureUsage{UsageRevisionID: urev, ProcedureUsageID: "puse:" + urev, ProcedureRevisionID: "prev-1", IsCurrent: true, TaskID: "task:01950000-0000-7000-8000-000000000001", WorkstreamID: "ws:1", OutcomeSupported: "true", PayloadJSON: `{}`}); err != nil {
-				return err
-			}
 		}
 
 		if err := tx.UpsertProposal(Proposal{ProposalRevisionID: "prop-rev-pend", ProposalID: "proposal:pend", IsCurrent: true, TargetKind: "atom", Operation: "create", Status: "pending", CreatedBy: "synthesis", CreatedAtUS: 300, OccurredAtUS: 300, IngestedAtUS: 300, UpdatedSeq: 90, PayloadJSON: `{}`}); err != nil {
@@ -172,15 +160,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 		if err := tx.UpsertRecoveryBundle(RecoveryBundle{BundleID: "rec:1", RequestID: "recreq:1", RepositoryID: "repo:01950000-0000-7000-8000-000000000001", WorktreeID: "wt:01950000-0000-7000-8000-000000000001", Status: "pending", CreatedAtUS: 100, MetadataJSON: `{}`}); err != nil {
 			return err
 		}
-		if err := tx.UpsertWorkCheckpoint(WorkCheckpoint{CheckpointKey: "cp:1", EpisodeRevisionID: "eprev-1", PayloadJSON: `{}`}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkArtifact(WorkArtifact{RevisionID: "artrev-1", WorkArtifactID: "art:1", IsCurrent: true, PayloadStatus: "inline", CreatedAtUS: 100, PayloadJSON: `{}`}); err != nil {
-			return err
-		}
-		if err := tx.UpsertResultEvidence(ResultEvidence{RevisionID: "resrev-1", ResultEvidenceID: "result:1", IsCurrent: true, AttemptID: "att:2", Completeness: "complete", CreatedAtUS: 100, PayloadJSON: `{}`}); err != nil {
-			return err
-		}
 		if err := tx.UpsertWorkBinding(WorkBinding{RecordID: "wb:1", RecordKind: "work_binding", ObjectID: "wb:1", RevisionID: "wbrev-1", Generation: 1, IsCurrent: true, ResolutionState: "resolved", RecordedAtUS: 100, PayloadJSON: `{}`}); err != nil {
 			return err
 		}
@@ -211,7 +190,7 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if len(inbox) != 3 || inbox[0].RowID != "proposal:prop-rev-pend" || inbox[1].RowID != "work_attempt:attrev-2" || inbox[2].RowID != "work_episode:eprev-1" {
+		if len(inbox) != 2 || inbox[0].RowID != "proposal:prop-rev-pend" || inbox[1].RowID != "work_episode:eprev-1" {
 			t.Fatalf("#2 ListInbox order/exclusion mismatch: %+v", inbox)
 		}
 
@@ -260,14 +239,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 		if err != nil || ow.WorkCount != 2 || ow.OpenWorkCount != 1 || ow.LoopCount != 2 || len(ow.Items) != 1 ||
 			ow.Items[0].LastRun == nil || ow.Items[0].LastRun.DerivationRunID != "srun:2" {
 			t.Fatalf("#5b ListOverviewWorkQuery mismatch: %+v err=%v", ow, err)
-		}
-
-		refs, _, err := rx.ListReferences("", 10)
-		if err != nil || len(refs) == 0 || refs[0].StableKey != "proposal:web" {
-			t.Fatalf("#6 ListReferences mismatch: %+v err=%v", refs, err)
-		}
-		if _, _, err := rx.ListReferences("nonexistent-key", 10); !errors.Is(err, ErrInvalidInput) {
-			t.Fatalf("#6 expected ErrInvalidInput for unseen cursor, got %v", err)
 		}
 
 		revs, _, err := rx.ListRevisions("atom", "atom:1", nil, 10)
@@ -322,16 +293,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 			t.Fatalf("#12 ListAutomaticAcceptanceRefs mismatch: %+v err=%v", autoRefs, err)
 		}
 
-		usageRefs, _, err := rx.ListProcedureUsageRefs("prev-1", "", 10)
-		if err != nil || len(usageRefs) != 3 || usageRefs[0].UsageRevisionID != "urev-03" || usageRefs[1].UsageRevisionID != "urev-02" || usageRefs[2].UsageRevisionID != "urev-01" {
-			t.Fatalf("#13 ListProcedureUsageRefs mismatch: %+v err=%v", usageRefs, err)
-		}
-
-		passive, trunc, err := rx.ListPassiveSourceRecent("", 3)
-		if err != nil || !trunc || len(passive) != 3 || passive[0].Kind != "semantic_digest" {
-			t.Fatalf("#14 ListPassiveSourceRecent mismatch: trunc=%v items=%+v err=%v", trunc, passive, err)
-		}
-
 		repos, _, err := rx.ListRepositories("", 10)
 		if err != nil || len(repos) != 2 || repos[0].RepositoryID != "repo:01950000-0000-7000-8000-000000000002" {
 			t.Fatalf("#15a ListRepositories mismatch: %+v err=%v", repos, err)
@@ -350,14 +311,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 	}
 
 	if err := s.WithWriteTx(context.Background(), func(tx *Tx) error {
-		evicted, err := tx.FailIncompatibleQueuedJobs(cfgHash1, `{"reason":"unsupported"}`)
-		if err != nil || evicted != 1 {
-			t.Fatalf("FailIncompatibleQueuedJobs: evicted=%d err=%v", evicted, err)
-		}
-		evJob, err := tx.GetJob("job-03-mid-prio-other-cfg")
-		if err != nil || evJob.State != "failed" || evJob.Attempt != 1 {
-			t.Fatalf("evicted job must remain attempt=1: %+v err=%v", evJob, err)
-		}
 		leased, err := tx.LeaseNextJob(5000, 9000, nil)
 		if err != nil || leased.JobID != "job-02-new-gen-high-prio" || leased.State != "leased" {
 			t.Fatalf("LeaseNextJob priority ASC failed: %+v err=%v", leased, err)

@@ -75,8 +75,6 @@ type repoSnapshot struct {
 	DeletedTargets       map[string]struct{}
 	SuppressionHashes    map[string]struct{}
 	SuppressedTargets    map[string]struct{}
-	ArtifactStatusByID   map[string]string
-	ResultEvidenceByID   map[string]resultEvidenceInfo
 	DormantIDs           map[string]struct{}
 	ProposalAudits       map[string]store.ProposalAudit
 	NegativePairs        map[string]negativePairRev
@@ -88,11 +86,6 @@ type repoSnapshot struct {
 type digestWithSeq struct {
 	Digest model.SemanticDigest
 	Seq    int64
-}
-
-type resultEvidenceInfo struct {
-	Completeness string
-	VerifierPass bool
 }
 
 func (s *repoSnapshot) IsNegativePair(scopeKind, idA, revA, idB, revB string) bool {

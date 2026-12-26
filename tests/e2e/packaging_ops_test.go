@@ -400,7 +400,7 @@ func TestPackagingCLIBackupQueuesRealDaemonJobsAndReportsCompletionSeparately(t 
 
 func TestPackagingProtectedExportCLIAndSystemPublishCompleteContent(t *testing.T) {
 	fx := newPkgOpsFixture(t)
-	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\npreview_bytes = 256\ninline_payload_bytes = 1024\n")
+	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[search]\nsearch_token_budget = 600\n")
 
 	const canarySecret = "sk-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv"
 	scanner := testkit.NewCanaryScanner(canarySecret)
@@ -1199,7 +1199,7 @@ func TestPackagingOrdinaryDaemonKeepsExplorerAndDoctorReadableWithUnownedSpoolFa
 
 func TestPackagingOrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSIGTERM(t *testing.T) {
 	fx := newPkgOpsFixture(t)
-	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\npreview_bytes = 256\ninline_payload_bytes = 1024\n")
+	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[search]\nsearch_token_budget = 600\n")
 
 	workspace := filepath.Join(fx.env.Root, "imp-ws")
 	gitRepo := testkit.InitGitRepo(t, workspace)
@@ -1273,7 +1273,7 @@ func TestPackagingOrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSIGT
 		t.Fatalf("boot 1 expected 1 imported record for token 1, got %d", c)
 	}
 
-	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\npreview_bytes = 512\ninline_payload_bytes = 2048\n")
+	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[search]\nsearch_token_budget = 800\n")
 	if res, err := dp.TriggerConfigReload(context.Background()); err != nil || res.Outcome != ipc.ConfigReloadApplied {
 		t.Fatalf("boot 1 ConfigReload failed: %+v err=%v", res, err)
 	}
@@ -1370,7 +1370,7 @@ func TestPackagingOrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSIGT
 
 func TestPackagingSubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLeak(t *testing.T) {
 	fx := newPkgOpsFixture(t)
-	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\ninline_payload_bytes = 131072\n")
+	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 
 	const canary = "sk-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv"
 	scanner := testkit.NewCanaryScanner(canary)
@@ -1725,9 +1725,6 @@ func TestPackagingSubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T) {
 		t.Fatalf("revised task expected new revision, got %+v", revised)
 	}
 
-	if due := callBound("work-session", "search", "@due", nil); due.Status != ipc.McpStatusScopeUnresolved {
-		t.Fatalf("@due without cue expected scope_unresolved, got %+v", due)
-	}
 	sepTask := model.NewTaskID()
 	sepBytes, _ := codec.MarshalCanonical(map[string]any{"kind": "work_annotation", "choice": "root", "task_id": sepTask.String(), "goal": "separate"})
 	if badRef := callBound("work-session", "add", string(sepBytes), []string{"src:missing"}); badRef.Status != ipc.McpStatusInvalidInput {

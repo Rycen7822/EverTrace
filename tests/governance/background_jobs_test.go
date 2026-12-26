@@ -847,7 +847,7 @@ func TestPlanIncompatibleJobsEvictionRestartBackoffZeroTasksAndSurfaceOnlySynthe
 	})
 	repoSStr := repoS.String()
 	if err := h.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if err := tx.UpsertSourceRecord(store.SourceRecord{
+		return tx.UpsertSourceRecord(store.SourceRecord{
 			SourceObservationID:  obsS.String(),
 			SourceReceiptID:      "src:" + strings.TrimPrefix(obsS.String(), "obs:"),
 			SourceInstanceID:     "si:surf",
@@ -864,30 +864,10 @@ func TestPlanIncompatibleJobsEvictionRestartBackoffZeroTasksAndSurfaceOnlySynthe
 			RepositoryID:         &repoSStr,
 			SurfaceText:          strPtr(string(codexMsg)),
 			ReceiptJSON:          `{}`,
-			ObservationJSON:      `{}`,
-		}); err != nil {
-			return err
-		}
-		stmt, _, err := tx.Conn().Prepare(`
-			INSERT INTO work_artifacts (revision_id, work_artifact_id, is_current, payload_status, content_blob_ref, repository_id, worktree_id, task_id, created_at_us, updated_seq, payload_json)
-			VALUES (?, ?, 1, 'inline', NULL, ?, ?, ?, ?, ?, ?)
-		`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		stmt.BindText(1, model.NewRevisionID().String())
-		stmt.BindText(2, model.NewWorkArtifactID().String())
-		stmt.BindText(3, repoSStr)
-		stmt.BindText(4, wtS.String())
-		stmt.BindText(5, epS.TaskID.String())
-		stmt.BindInt64(6, h.clk.NowUS())
-		stmt.BindInt64(7, tx.Seq())
-		stmt.BindText(8, fmt.Sprintf(`{"external_reference":"ext-ref-secret","secret_payload":%q}`, artifactCanary))
-		stmt.Step()
-		return stmt.Err()
+			ObservationJSON:      fmt.Sprintf(`{"external_reference":"ext-ref-secret","secret_payload":%q}`, artifactCanary),
+		})
 	}); err != nil {
-		t.Fatalf("seed surface + work_artifact: %v", err)
+		t.Fatalf("seed surface + observation: %v", err)
 	}
 
 	sBudget, _ := synthesis.SynthesisBudget(cfgSurf.Llm, cfgSurf.Dreaming.MaxWallTime.Duration())

@@ -686,17 +686,15 @@ func TestAgyHooksBindingRecoveryRecallCueAndStop(t *testing.T) {
 	}
 
 	var (
-		mu              sync.Mutex
-		recorded        []ipc.Command
-		barrierMode     = "complete"
-		rejectedAttempt model.PresentationAttemptID
+		mu          sync.Mutex
+		recorded    []ipc.Command
+		barrierMode = "complete"
 	)
 	startMockHookDaemon(t, dataDir, ipc.Handlers{
 		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
 			mu.Lock()
 			recorded = append(recorded, cmd)
 			mode := barrierMode
-			rej := rejectedAttempt
 			mu.Unlock()
 
 			switch cmd.Kind {
@@ -744,34 +742,13 @@ func TestAgyHooksBindingRecoveryRecallCueAndStop(t *testing.T) {
 				default:
 					return ipc.Response{}, model.NewError(model.ErrorStoreCorrupt, "corrupt")
 				}
-			case ipc.CommandRecallCue:
-				if cmd.RecallCue.Action == ipc.RecallCueAuthorize {
-					if rej != "" && cmd.RecallCue.Snapshot.PresentationAttemptID == rej {
-						return ipc.Response{}, model.NewError(model.ErrorConflict, "already claimed")
-					}
-					return ipc.Response{
-						Kind:      ipc.ResponseRecallCue,
-						RecallCue: &ipc.RecallCueResponse{Status: ipc.RecallCueStatusAuthorized},
-					}, nil
-				}
-				return ipc.Response{
-					Kind:      ipc.ResponseRecallCue,
-					RecallCue: &ipc.RecallCueResponse{Status: ipc.RecallCueStatusOutcomeAccepted},
-				}, nil
 			default:
 				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
 			}
 		},
 	})
 
-	snap := buildTestSnapshot(t, dataDir, 7, "native-hook-v1-generation-7", wire.RecoveryGateActive, wire.RecallCueGateActive, 1_000)
-	earlierCue := makeTestRecallCue(testConvID, "lane:agy-2", "native-hook-v1-generation-7", 7, 10, math.MaxInt64-1)
-	laterCue := makeTestRecallCue(testConvID, "lane:agy", "native-hook-v1-generation-7", 7, 9, math.MaxInt64)
-	cues := []wire.RecallCueSnapshot{earlierCue, laterCue}
-	if cues[0].ExecutionLaneID > cues[1].ExecutionLaneID {
-		cues[0], cues[1] = cues[1], cues[0]
-	}
-	snap.RecallCues = cues
+	snap := buildTestSnapshot(t, dataDir, 7, "native-hook-v1-generation-7", wire.RecoveryGateActive, wire.RecallCueGateDisabled, 1_000)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatalf("Publish AGY snapshot: %v", err)
@@ -874,17 +851,12 @@ func TestAgyHooksBindingRecoveryRecallCueAndStop(t *testing.T) {
 		t.Fatalf("StoreCorrupt = %#v", out)
 	}
 
-	rejID, _ := model.ParsePresentationAttemptID(earlierCue.PresentationAttemptID)
-	mu.Lock()
-	rejectedAttempt = rejID
-	mu.Unlock()
 	preInv0 := mustJSON(t, map[string]any{
 		"hookEventName": "PreInvocation", "conversationId": testConvID, "cwd": "/work/repo",
 		"transcriptPath": fullTx, "invocationNum": 0, "initialNumSteps": 1,
 	})
-	o, _ := invokeHookBinary(t, snapPath, preInv0)
-	if !strings.Contains(o, `"injectSteps"`) || !strings.Contains(o, wire.RecallCueMessage) {
-		t.Fatalf("PreInvocation(0) recall cue = %q", o)
+	if o, _ := invokeHookBinary(t, snapPath, preInv0); o != "{}" {
+		t.Fatalf("PreInvocation(0) = %q, want {}", o)
 	}
 	preInv1 := mustJSON(t, map[string]any{
 		"hookEventName": "PreInvocation", "conversationId": testConvID, "cwd": "/work/repo",
@@ -1160,81 +1132,6 @@ func (p *probeWriter) Flush() error {
 		return errors.New("flush err")
 	}
 	return nil
-}
-
-func TestCodexRecallCueEmitStatesAndLiveSession(t *testing.T) {
-	cueBytes, err := wire.RenderRecallCueContext()
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantCue := `{"hookSpecificOutput":{"hookEventName":"PreToolUse","additionalContext":"EverTrace recall is due. Call evertrace with action=search and input=@due before continuing."}}`
-	if string(cueBytes) != wantCue {
-		t.Fatalf("RenderRecallCueContext = %q, want %q", cueBytes, wantCue)
-	}
-
-	if st := emitRecallBytes(&probeWriter{firstWrite: 0}, cueBytes); st != ipc.PresentationFailedPreEmit {
-		t.Fatalf("0-byte write = %s, want failed_pre_emit", st)
-	}
-	if st := emitRecallBytes(&probeWriter{firstWrite: 1}, cueBytes); st != ipc.PresentationPresentationUnknown {
-		t.Fatalf("partial write = %s, want presentation_unknown", st)
-	}
-	if st := emitRecallBytes(&probeWriter{firstWrite: len(cueBytes), failFlush: true}, cueBytes); st != ipc.PresentationPresentationUnknown {
-		t.Fatalf("flush failure = %s, want presentation_unknown", st)
-	}
-
-	dataDir := filepath.Join(shortTempDir(t), "data")
-	if err := os.Mkdir(dataDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	var (
-		mu       sync.Mutex
-		outcomes []ipc.PresentationAttemptState
-	)
-	startMockHookDaemon(t, dataDir, ipc.Handlers{
-		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
-			if cmd.Kind != ipc.CommandRecallCue {
-				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
-			}
-			if cmd.RecallCue.Action == ipc.RecallCueAuthorize {
-				return ipc.Response{
-					Kind:      ipc.ResponseRecallCue,
-					RecallCue: &ipc.RecallCueResponse{Status: ipc.RecallCueStatusAuthorized},
-				}, nil
-			}
-			mu.Lock()
-			outcomes = append(outcomes, cmd.RecallCue.Outcome)
-			mu.Unlock()
-			return ipc.Response{
-				Kind:      ipc.ResponseRecallCue,
-				RecallCue: &ipc.RecallCueResponse{Status: ipc.RecallCueStatusOutcomeAccepted},
-			}, nil
-		},
-	})
-
-	snap := buildTestSnapshot(t, dataDir, 3, "manifest:a", wire.RecoveryGateDisabled, wire.RecallCueGateActive, 500)
-	snap.RecallCues = []wire.RecallCueSnapshot{
-		makeTestRecallCue("session:a", "lane:a", "manifest:a", 3, 8, math.MaxInt64),
-	}
-	snapPath := wire.SnapshotPath(dataDir)
-	if err := snap.Publish(snapPath); err != nil {
-		t.Fatal(err)
-	}
-
-	v5Payload := mustJSON(t, map[string]any{
-		"input_version": 5, "source_kind": "codex_hook", "adapter_manifest_ref": "manifest:a",
-		"session_id": "session:a", "event_kind": "pre_tool_use",
-		"lifecycle": map[string]any{"host_lane_key": "lane:a"},
-		"payload":   "{}",
-	})
-	out, stderr := invokeHookBinary(t, snapPath, v5Payload)
-	if out != wantCue || stderr != "" {
-		t.Fatalf("Codex recall cue out=%q err=%q", out, stderr)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(outcomes) != 1 || outcomes[0] != ipc.PresentationEmitted {
-		t.Fatalf("recall outcomes = %v, want [emitted]", outcomes)
-	}
 }
 
 type zeroAllocRepeatReader struct {

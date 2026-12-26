@@ -524,28 +524,6 @@ func TestAccessGate_NullRepoEpisodeBlockedSourcesWorktreeSessionsTaskClosure(t *
 			},
 		},
 		{
-			name: "task_closure_work_attempts",
-			setup: func(t *testing.T, tx *store.Tx, sess, inst string, bRepo model.RepositoryID,
-				_ model.WorktreeID, taskID model.TaskID, wsID model.WorkstreamID) model.WorkEpisode {
-				rStr := bRepo.String()
-				if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-					RevisionID:      model.NewRevisionID().String(),
-					AttemptID:       model.NewAttemptID().String(),
-					IsCurrent:       true,
-					TaskID:          taskID.String(),
-					WorkstreamID:    wsID.String(),
-					RepositoryID:    &rStr,
-					LifecycleStatus: "completed",
-					PayloadJSON:     `{}`,
-				}); err != nil {
-					t.Fatalf("upsert work_attempt: %v", err)
-				}
-				obs := seedRichObs(t, tx, sess, inst, nil, nil)
-				return seedNullableClosedEpisode(t, tx, sess, taskID, wsID, nil, nil, 10,
-					"TaskAttempt", "Fix auth gate", obs, nowUS-10_000_000)
-			},
-		},
-		{
 			name: "task_closure_work_bindings",
 			setup: func(t *testing.T, tx *store.Tx, sess, inst string, bRepo model.RepositoryID,
 				_ model.WorktreeID, taskID model.TaskID, wsID model.WorkstreamID) model.WorkEpisode {

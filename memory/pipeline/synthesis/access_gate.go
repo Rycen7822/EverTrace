@@ -298,8 +298,6 @@ func collectWorkstreamAndEpisodeClosure(
 
 	if epIDStr != "" {
 		if err := sqlite.ForEach(conn, `
-			SELECT repository_id, worktree_id FROM work_attempts WHERE episode_id = ?
-			UNION
 			SELECT repository_id, worktree_id FROM work_bindings WHERE episode_id = ?
 		`, func(stmt *sqlite3.Stmt) error {
 			if v := sqlite.ScanNullText(stmt, 0); v != nil {
@@ -309,7 +307,7 @@ func collectWorkstreamAndEpisodeClosure(
 				addNonEmpty(wtSet, *v)
 			}
 			return nil
-		}, epIDStr, epIDStr); err != nil {
+		}, epIDStr); err != nil {
 			return fmt.Errorf("%w: query episode work closure: %v", ErrStore, err)
 		}
 	}

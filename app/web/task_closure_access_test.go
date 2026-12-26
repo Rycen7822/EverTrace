@@ -88,19 +88,6 @@ func TestWebUITaskClosureAccessControlAcrossAllEndpoints(t *testing.T) {
 			blocked:  true,
 		},
 		{
-			tag: "REV_ATTEMPT_WT", taskID: "task:01982000-0000-7000-8000-000000000104",
-			atomID:   "atom:01982000-0000-7000-8000-000000000204",
-			atomRev1: "01982000-0000-7000-8000-000000000304",
-			atomR2:   "01982000-0000-7000-8000-000000000404",
-			digID:    "sdig:01982000-0000-7000-8000-000000000504",
-			pendID:   "proposal:01982000-0000-7000-8000-000000000604",
-			pendRev:  "01982000-0000-7000-8000-000000000704",
-			autoID:   "proposal:01982000-0000-7000-8000-000000000804",
-			autoRev:  "01982000-0000-7000-8000-000000000904",
-			obsID:    "obs:" + strings.Repeat("d", 64),
-			blocked:  true,
-		},
-		{
 			tag: "DIS_BINDING_WT", taskID: "task:01982000-0000-7000-8000-000000000105",
 			atomID:   "atom:01982000-0000-7000-8000-000000000205",
 			atomRev1: "01982000-0000-7000-8000-000000000305",
@@ -161,7 +148,7 @@ func TestWebUITaskClosureAccessControlAcrossAllEndpoints(t *testing.T) {
 			}
 
 			rAct, rRev, rDis := repoActive, repoRevoked, repoDisabled
-			wRev, wDis := wtRevoked, wtDisabled
+			wDis := wtDisabled
 			tCopy := fx.taskID
 			switch fx.tag {
 			case "ACT_WS":
@@ -186,14 +173,6 @@ func TestWebUITaskClosureAccessControlAcrossAllEndpoints(t *testing.T) {
 					SourceWatermark: 5, SemanticWatermark: 5, HasOpenLoops: true, OpenLoopCount: 2,
 					Actionable: true, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
 				}, "sess-dis-ep"); err != nil {
-					return err
-				}
-			case "REV_ATTEMPT_WT":
-				if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-					RevisionID: newUUIDv7String(), AttemptID: "att:01982000-0000-7000-8000-000000000004",
-					IsCurrent: true, TaskID: fx.taskID, WorkstreamID: "ws:01982000-0000-7000-8000-000000000004",
-					WorktreeID: &wRev, LifecycleStatus: "failed", Actionable: true, PayloadJSON: `{}`,
-				}); err != nil {
 					return err
 				}
 			case "DIS_BINDING_WT":

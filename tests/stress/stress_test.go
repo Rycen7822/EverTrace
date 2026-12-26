@@ -4,7 +4,6 @@ package stress_test
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +29,6 @@ import (
 	"evertrace/edge/ipc"
 	"evertrace/edge/wire"
 	"evertrace/memory/llm"
-	"evertrace/memory/recall"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"evertrace/tests/testkit"
@@ -464,10 +462,13 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	_ = stmt.Step()
 	_ = stmt.Close()
 	if err := d.Store().WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
-			CheckpointKey:     "stress-wal-pin-" + model.NewRevisionID().String(),
-			EpisodeRevisionID: model.NewRevisionID().String(),
-			PayloadJSON:       `{}`,
+		return tx.UpsertTask(store.Task{
+			RevisionID:    model.NewRevisionID().String(),
+			TaskID:        model.NewTaskID().String(),
+			IsCurrent:     true,
+			Lifecycle:     "active",
+			CanonicalGoal: "stress-wal-pin",
+			PayloadJSON:   `{}`,
 		})
 	}); err != nil {
 		_ = extRO.Close()
@@ -490,10 +491,13 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		}
 	}
 	if err := d.Store().WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
-			CheckpointKey:     "stress-post-wal-busy-" + model.NewRevisionID().String(),
-			EpisodeRevisionID: model.NewRevisionID().String(),
-			PayloadJSON:       `{}`,
+		return tx.UpsertTask(store.Task{
+			RevisionID:    model.NewRevisionID().String(),
+			TaskID:        model.NewTaskID().String(),
+			IsCurrent:     true,
+			Lifecycle:     "active",
+			CanonicalGoal: "stress-post-wal-busy",
+			PayloadJSON:   `{}`,
 		})
 	}); err != nil {
 		t.Fatalf("writer unhealthy after ErrBackupWALBusy: %v", err)
@@ -932,197 +936,6 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 		wg.Wait()
 		if got := winners.Load(); got != 1 {
 			t.Fatalf("single-use @bound:v1: race winners=%d, want strictly 1", got)
-		}
-	})
-
-	t.Run("CueAuthorizeSingleWinnerRace", func(t *testing.T) {
-		env := testkit.NewEnv(t)
-		st, err := store.OpenWriter(env.DataDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer st.Close()
-
-		nowUS := int64(1_700_000_000_000_000)
-		manifest := "adapter:stress-v1"
-		sessionID := "session:stress-cue"
-		laneID := model.NewExecutionLaneID()
-		laneKey := "lane:main"
-		taskID := model.NewTaskID()
-		wsID := model.NewWorkstreamID()
-		epID := model.NewWorkEpisodeID()
-		epRev := model.NewRevisionID()
-		repoID := model.NewRepositoryID()
-		wtID := model.NewWorktreeID()
-		opID := model.NewOperationID()
-		bindID := model.NewWorkBindingRevisionID()
-		srcRev := model.NewRevisionID()
-
-		contract := model.FutureCueContract{
-			SourceRevisionID:     srcRev,
-			TriggerFamily:        model.TriggerProspectiveObligation,
-			ConditionIRVersion:   1,
-			MatchExpr:            model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseVerify))),
-			SuppressExpr:         model.ConstraintEq(model.FieldVerifierState, model.TextValue("failed")),
-			ResolveExpr:          model.ConstraintEq(model.FieldVerifierState, model.TextValue("passed")),
-			FieldRegistryVersion: model.FutureCueFieldRegistryVersion,
-			CompilerVersion:      model.FutureCueCompilerVersion,
-			SourceWatermark:      1,
-		}
-		cid, err := contract.ComputeContractID()
-		if err != nil {
-			t.Fatal(err)
-		}
-		contract.FutureCueContractID = cid
-
-		cp := recall.CheckpointRecord{
-			EpisodeID:         epID,
-			EpisodeRevisionID: epRev,
-			SourceWatermark:   1,
-			PhaseContract: model.PhaseContract{
-				LocalGoal:               "verify stress cue",
-				PhaseKind:               model.PhaseVerify,
-				PhaseLabel:              "verify",
-				PrimaryTargets:          codec.NonNilSlice[string]{"stress"},
-				EntryConditions:         codec.NonNilSlice[string]{"open"},
-				AcceptanceBoundary:      "typed checkpoint",
-				ExpectedStateTransition: "continue",
-			},
-			OpenLoops:             []string{"check race"},
-			VerifierState:         model.VerifierUnverified,
-			VerifierRefs:          []string{"verifier:go-test"},
-			CreatedReason:         model.CheckpointManual,
-			ContinuationCandidate: true,
-			AlgorithmRevision:     1,
-		}
-
-		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-			tStr, wsStr, epStr, rStr, wStr := taskID.String(), wsID.String(), epID.String(), repoID.String(), wtID.String()
-			laneJSON, _ := json.Marshal(recall.LaneRecord{
-				ExecutionLaneID: laneID, HostSessionID: sessionID, HostLaneKey: laneKey,
-				Status: "active", AdapterManifestIDs: []string{manifest}, OperationIDs: []model.OperationID{opID},
-			})
-			if err := tx.UpsertCaptureLane(store.CaptureLane{ExecutionLaneID: laneID.String(), LaneRevision: 1, Status: "active", LaneJSON: string(laneJSON)}); err != nil {
-				return err
-			}
-			taskJSON, _ := json.Marshal(map[string]any{"task_id": tStr, "lifecycle": "active", "canonical_goal": "stress cue"})
-			if err := tx.UpsertTask(store.Task{RevisionID: model.NewRevisionID().String(), TaskID: tStr, IsCurrent: true, Lifecycle: "active", CanonicalGoal: "stress cue", CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: string(taskJSON)}); err != nil {
-				return err
-			}
-			wsJSON, _ := json.Marshal(recall.WorkstreamRecord{WorkstreamID: wsID, TaskID: taskID, Status: "active", ExecutionLaneIDs: []model.ExecutionLaneID{laneID}, ActiveEpisodeID: &epID, RepositoryID: &repoID, WorktreeID: &wtID})
-			if err := tx.UpsertWorkstream(store.Workstream{RevisionID: model.NewRevisionID().String(), WorkstreamID: wsStr, IsCurrent: true, TaskID: tStr, RepositoryID: &rStr, WorktreeID: &wStr, Status: "active", PayloadJSON: string(wsJSON)}); err != nil {
-				return err
-			}
-			epJSON, _ := json.Marshal(model.WorkEpisode{
-				EpisodeID: epID, RevisionID: epRev, RevisionGeneration: 1, TaskID: taskID, WorkstreamID: wsID,
-				RepositoryInstanceID: &repoID, WorktreeInstanceID: &wtID, PhaseContract: cp.PhaseContract,
-				SessionIDs: codec.NonNilSlice[string]{sessionID}, ExecutionLaneIDs: codec.NonNilSlice[model.ExecutionLaneID]{laneID},
-				LifecycleStatus: model.EpisodeOpen, BoundaryStatus: model.BoundaryProvisional,
-				SelectedAttemptIDs: codec.NonNilSlice[model.AttemptID]{}, CompetingAttemptGroupIDs: codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-				CheckpointRefs: codec.NonNilSlice[string]{cp.StableKey()}, SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
-				SourceWatermark: 1,
-			})
-			if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-				RevisionID: epRev.String(), EpisodeID: epStr, IsCurrent: true, TaskID: tStr, WorkstreamID: wsStr,
-				RepositoryID: &rStr, WorktreeID: &wStr, LifecycleStatus: "open", BoundaryStatus: "provisional",
-				SourceWatermark: 1, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: string(epJSON),
-			}, sessionID); err != nil {
-				return err
-			}
-			cpJSON, _ := json.Marshal(cp)
-			if err := tx.UpsertWorkCheckpoint(store.WorkCheckpoint{CheckpointKey: cp.StableKey(), EpisodeRevisionID: epRev.String(), PayloadJSON: string(cpJSON)}); err != nil {
-				return err
-			}
-			bindJSON, _ := json.Marshal(map[string]any{
-				"work_binding_revision_id": bindID.String(), "operation_id": opID.String(), "assignment_status": "resolved",
-				"task_id": tStr, "workstream_id": wsStr, "episode_id": epStr, "scope_effect_refs": []string{},
-			})
-			if err := tx.UpsertWorkBinding(store.WorkBinding{
-				RecordID: bindID.String(), RecordKind: "work_binding", ObjectID: opID.String(), RevisionID: bindID.String(),
-				Generation: 1, IsCurrent: true, PrimaryTaskID: &tStr, PrimaryWorkstreamID: &wsStr, EpisodeID: &epStr,
-				RepositoryID: &rStr, WorktreeID: &wStr, ResolutionState: "resolved", RecordedAtUS: nowUS, PayloadJSON: string(bindJSON),
-			}); err != nil {
-				return err
-			}
-			contractJSON, _ := json.Marshal(contract)
-			if err := tx.UpsertRecallTrigger(store.RecallTrigger{
-				ContractID:       hex.EncodeToString(cid[:]),
-				SourceRevisionID: srcRev.String(),
-				TaskID:           &tStr,
-				SourceWatermark:  1,
-				PayloadJSON:      string(contractJSON),
-			}); err != nil {
-				return err
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("seed cue context: %v", err)
-		}
-
-		snap := env.PublishSnapshot(t, testkit.SnapshotOptions{
-			Generation:                 1,
-			RecoveryGate:               wire.RecoveryGateDisabled,
-			RecallCueGate:              wire.RecallCueGateActive,
-			RecallCueAdapterManifestID: manifest,
-		})
-		worker, err := recall.NewWorker(recall.WorkerConfig{
-			Store:   st,
-			DataDir: env.DataDir,
-			Runtime: snap,
-			Clock:   func() int64 { return nowUS },
-		})
-		if err != nil {
-			t.Fatalf("recall.NewWorker: %v", err)
-		}
-		if err := worker.ProcessBatch(context.Background(), false); err != nil {
-			t.Fatalf("worker.ProcessBatch: %v", err)
-		}
-		pubSnap, err := wire.LoadRuntimeSnapshot(env.SnapshotPath)
-		if err != nil || len(pubSnap.RecallCues) != 1 {
-			t.Fatalf("expected 1 published recall cue, got %+v err=%v", pubSnap, err)
-		}
-		modelCue, err := recall.FromWireCue(pubSnap.RecallCues[0])
-		if err != nil {
-			t.Fatalf("FromWireCue: %v", err)
-		}
-
-		cueSvc := recall.NewCueService(recall.CueServiceConfig{
-			Store:             st,
-			Gate:              wire.RecallCueGateActive,
-			AdapterManifestID: manifest,
-			RuntimeGeneration: 1,
-			DataDir:           env.DataDir,
-			Clock:             func() int64 { return nowUS + 1000 },
-		})
-
-		const racers = 16
-		var (
-			wg        sync.WaitGroup
-			winners   atomic.Int32
-			busyCount atomic.Int32
-		)
-		start := make(chan struct{})
-		for i := 0; i < racers; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				res, err := cueSvc.Authorize(context.Background(), recall.CueAuthorizeRequest{Snapshot: modelCue})
-				if stressIsSQLiteBusy(err) {
-					busyCount.Add(1)
-				}
-				if err == nil && res.Status == ipc.RecallCueStatusAuthorized {
-					winners.Add(1)
-				}
-			}()
-		}
-		close(start)
-		wg.Wait()
-		if busyCount.Load() != 0 {
-			t.Fatalf("CueAuthorize race saw %d SQLITE_BUSY errors", busyCount.Load())
-		}
-		if got := winners.Load(); got != 1 {
-			t.Fatalf("CueAuthorize race winners=%d, want strictly 1", got)
 		}
 	})
 }

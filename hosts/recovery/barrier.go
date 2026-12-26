@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -388,4 +391,40 @@ func (s *RecoveryBarrierService) EvaluateAndCapture(
 		status = StatusPartial
 	}
 	return commitTerminal(status, ordering, beforeFP, capturedBytes, omissions, zstdBytes, len(payload.Items))
+}
+
+func ResolveCanonicalTargetPath(rawPath string) (string, bool) {
+	if rawPath == "" || rawPath[0] != '/' || strings.IndexByte(rawPath, 0) >= 0 {
+		return "", false
+	}
+	for _, seg := range strings.Split(rawPath, "/") {
+		if seg == "." || seg == ".." {
+			return "", false
+		}
+	}
+	cur := filepath.Clean(rawPath)
+	var missing []string
+	for {
+		if _, err := os.Lstat(cur); err == nil {
+			resolved, err := filepath.EvalSymlinks(cur)
+			if err != nil {
+				return "", false
+			}
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			if _, err := security.ValidateLexicalAbsolutePath(resolved); err != nil {
+				return "", false
+			}
+			return resolved, true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		missing = append(missing, filepath.Base(cur))
+		cur = parent
+	}
 }

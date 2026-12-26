@@ -2,7 +2,6 @@ package store
 
 import (
 	"fmt"
-	"strings"
 
 	"github.com/ncruces/go-sqlite3"
 )
@@ -97,90 +96,4 @@ func (tx *Tx) UpsertProcedureStateEvent(ev ProcedureStateEvent) error {
 			payload_json = excluded.payload_json
 	`, ev.StateEventID, ev.ProcedureRevisionID, ev.FromState, ev.ToState, ev.Reason,
 		ev.ResumeState, ev.IsCurrent, ev.CreatedAtUS, seq, ev.PayloadJSON)
-}
-
-func (tx *Tx) UpsertProcedureUsage(u ProcedureUsage) error {
-	seq := u.UpdatedSeq
-	if seq == 0 {
-		seq = tx.seq
-	}
-	if u.IsCurrent {
-		if err := execSQL(tx.conn, `UPDATE procedure_usages SET is_current = 0 WHERE procedure_usage_id = ? AND usage_revision_id <> ? AND is_current = 1`,
-			u.ProcedureUsageID, u.UsageRevisionID); err != nil {
-			return err
-		}
-	}
-	return execSQL(tx.conn, `
-		INSERT INTO procedure_usages (
-			usage_revision_id, procedure_usage_id, procedure_revision_id, is_current,
-			task_id, workstream_id, repository_id, worktree_id, outcome_supported, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(usage_revision_id) DO UPDATE SET
-			is_current        = excluded.is_current,
-			outcome_supported = excluded.outcome_supported,
-			updated_seq       = excluded.updated_seq,
-			payload_json      = excluded.payload_json
-	`, u.UsageRevisionID, u.ProcedureUsageID, u.ProcedureRevisionID, u.IsCurrent,
-		u.TaskID, u.WorkstreamID, u.RepositoryID, u.WorktreeID, u.OutcomeSupported, seq, u.PayloadJSON)
-}
-
-func (r *ReadTx) ListProcedureUsageRefs(procedureRevisionID, afterUsageRevisionID string, limit int) ([]ProcedureUsage, bool, error) {
-	if procedureRevisionID == "" {
-		return nil, false, fmt.Errorf("%w: empty procedure_revision_id", ErrInvalidInput)
-	}
-	if limit <= 0 || limit > 128 {
-		limit = 128
-	}
-	conds := []string{`procedure_revision_id = ?`}
-	args := []any{procedureRevisionID}
-	if afterUsageRevisionID != "" {
-		conds = append(conds, `usage_revision_id < ?`)
-		args = append(args, afterUsageRevisionID)
-	}
-	args = append(args, int64(limit+1))
-	return queryPage(r.conn, `
-		SELECT usage_revision_id, procedure_usage_id, procedure_revision_id, is_current,
-		       task_id, workstream_id, repository_id, worktree_id, outcome_supported, updated_seq, payload_json
-		FROM procedure_usages
-		WHERE `+strings.Join(conds, ` AND `)+`
-		ORDER BY usage_revision_id DESC
-		LIMIT ?
-	`, limit, func(stmt *sqlite3.Stmt) (ProcedureUsage, error) {
-		return ProcedureUsage{
-			UsageRevisionID:     stmt.ColumnText(0),
-			ProcedureUsageID:    stmt.ColumnText(1),
-			ProcedureRevisionID: stmt.ColumnText(2),
-			IsCurrent:           scanBool(stmt, 3),
-			TaskID:              stmt.ColumnText(4),
-			WorkstreamID:        stmt.ColumnText(5),
-			RepositoryID:        scanNullText(stmt, 6),
-			WorktreeID:          scanNullText(stmt, 7),
-			OutcomeSupported:    stmt.ColumnText(8),
-			UpdatedSeq:          stmt.ColumnInt64(9),
-			PayloadJSON:         stmt.ColumnText(10),
-		}, nil
-	}, args...)
-}
-
-func (tx *Tx) UpsertProcedureNegativeEvidence(neg ProcedureNegativeEvidence) error {
-	seq := neg.UpdatedSeq
-	if seq == 0 {
-		seq = tx.seq
-	}
-	if neg.ReviewStatus == "" {
-		neg.ReviewStatus = "pending"
-	}
-	return execSQL(tx.conn, `
-		INSERT INTO procedure_negative_evidence (
-			negative_evidence_id, procedure_revision_id, task_id, repository_id, worktree_id,
-			level, review_status, latest_review_id, updated_seq, payload_json, latest_review_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(negative_evidence_id) DO UPDATE SET
-			review_status      = excluded.review_status,
-			latest_review_id   = excluded.latest_review_id,
-			updated_seq        = excluded.updated_seq,
-			payload_json       = excluded.payload_json,
-			latest_review_json = excluded.latest_review_json
-	`, neg.NegativeEvidenceID, neg.ProcedureRevisionID, neg.TaskID, neg.RepositoryID, neg.WorktreeID,
-		neg.Level, neg.ReviewStatus, neg.LatestReviewID, seq, neg.PayloadJSON, neg.LatestReviewJSON)
 }

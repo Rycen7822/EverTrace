@@ -23,8 +23,6 @@ import (
 	"evertrace/hosts/repo"
 	"evertrace/memory/forgetting"
 	"evertrace/memory/llm"
-	"evertrace/memory/procedure"
-	"evertrace/memory/recall"
 	"evertrace/memory/search"
 	"evertrace/storage/store"
 	"evertrace/storage/vector"
@@ -406,8 +404,6 @@ type activeWorkFixture struct {
 	wsID      model.WorkstreamID
 	epID      model.WorkEpisodeID
 	epRevID   model.RevisionID
-	cpKey     string
-	cp        procedure.WorkCheckpointRecord
 	ep        model.WorkEpisode
 }
 
@@ -415,8 +411,8 @@ func (h *searchHarness) seedActiveWorkChain(
 	sessionID, agentID string,
 	repoID *model.RepositoryID,
 	wtID *model.WorktreeID,
-	cpReason model.CheckpointReason,
-	contCand bool,
+	_ model.CheckpointReason,
+	_ bool,
 	openLoops []string,
 ) activeWorkFixture {
 	h.t.Helper()
@@ -440,21 +436,6 @@ func (h *searchHarness) seedActiveWorkChain(
 		AcceptanceBoundary:      "tests pass",
 		ExpectedStateTransition: "verified",
 	}
-	cp := procedure.WorkCheckpointRecord{
-		EpisodeID:             epID,
-		EpisodeRevisionID:     epRev,
-		SourceWatermark:       10,
-		ActiveAttemptIDs:      []model.AttemptID{},
-		AttemptRevisionRefs:   []procedure.CheckpointAttemptRef{},
-		PhaseContract:         phase,
-		OpenLoops:             openLoops,
-		VerifierState:         model.VerifierUnverified,
-		VerifierRefs:          []string{},
-		CreatedReason:         cpReason,
-		ContinuationCandidate: contCand,
-		AlgorithmRevision:     1,
-	}
-	cpKey := cp.StableKey()
 	ep := model.WorkEpisode{
 		EpisodeID:                  epID,
 		RevisionID:                 epRev,
@@ -470,21 +451,12 @@ func (h *searchHarness) seedActiveWorkChain(
 		BoundaryStatus:             model.BoundaryProvisional,
 		SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
 		CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-		CheckpointRefs:             codec.NonNilSlice[string]{cpKey},
+		CheckpointRefs:             codec.NonNilSlice[string]{},
 		SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
 		SourceWatermark:            10,
 		ConfirmationWatermark:      0,
 	}
 
-	laneJSON, _ := json.Marshal(map[string]any{
-		"execution_lane_id":    laneID.String(),
-		"host_session_id":      sessionID,
-		"agent_id":             agentID,
-		"host_lane_key":        "main",
-		"status":               "active",
-		"adapter_manifest_ids": []string{"native-hook-v1-generation-1"},
-		"operation_ids":        []string{opID.String()},
-	})
 	wsMap := map[string]any{
 		"workstream_id":      wsID.String(),
 		"task_id":            taskID.String(),
@@ -505,7 +477,6 @@ func (h *searchHarness) seedActiveWorkChain(
 	}
 	wsJSON, _ := json.Marshal(wsMap)
 	epJSON, _ := json.Marshal(ep)
-	cpJSON, _ := json.Marshal(cp)
 	taskJSON, _ := json.Marshal(map[string]any{
 		"task_id":           taskID.String(),
 		"revision_id":       taskRev.String(),
@@ -527,15 +498,6 @@ func (h *searchHarness) seedActiveWorkChain(
 	wsStr := wsID.String()
 	epStr := epID.String()
 	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		if err := tx.UpsertCaptureLane(store.CaptureLane{
-			ExecutionLaneID: laneID.String(),
-			LaneRevision:    1,
-			Status:          "active",
-			Actionable:      true,
-			LaneJSON:        string(laneJSON),
-		}); err != nil {
-			return err
-		}
 		if err := tx.UpsertTask(store.Task{
 			RevisionID:    taskRev.String(),
 			TaskID:        taskStr,
@@ -581,13 +543,6 @@ func (h *searchHarness) seedActiveWorkChain(
 		}, sessionID); err != nil {
 			return err
 		}
-		if err := tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
-			CheckpointKey:     cpKey,
-			EpisodeRevisionID: epRev.String(),
-			PayloadJSON:       string(cpJSON),
-		}); err != nil {
-			return err
-		}
 		return tx.UpsertWorkBinding(store.WorkBinding{
 			RecordID:            bindID.String(),
 			RecordKind:          "work_binding",
@@ -616,8 +571,6 @@ func (h *searchHarness) seedActiveWorkChain(
 		wsID:      wsID,
 		epID:      epID,
 		epRevID:   epRev,
-		cpKey:     cpKey,
-		cp:        cp,
 		ep:        ep,
 	}
 }
@@ -846,14 +799,7 @@ func sanitizeSnapshotForBackup(raw []byte) ([]byte, error) {
 }
 
 func validateSnapshotForBackup(raw []byte) error {
-	snap, err := wire.DecodeSnapshot(raw)
-	if err != nil {
-		return err
-	}
-	if len(snap.RecallCues) > 0 {
-		return recall.ErrInvalidInput
-	}
-	return nil
+	return wire.ValidateSnapshotBytes(raw)
 }
 
 func mustDurationSec(sec uint64) config.DurationValue {

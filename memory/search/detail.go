@@ -1185,59 +1185,6 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 			stmt.Close()
 		}
 	}
-	if strings.HasPrefix(ref, "puse:") {
-		stmt, _, err := conn.Prepare(
-			`SELECT procedure_usage_id, usage_revision_id, repository_id, worktree_id, task_id, payload_json ` +
-				`FROM procedure_usages WHERE procedure_usage_id = ? AND is_current = 1 LIMIT 1`,
-		)
-		if err == nil {
-			stmt.BindText(1, ref)
-			if stmt.Step() {
-				res := &resolvedObject{
-					kind:         "procedure_usage_revision",
-					partition:    PartitionProcedure,
-					objectRef:    stmt.ColumnText(0),
-					revisionRef:  stmt.ColumnText(1),
-					repoID:       sqlite.ScanNullText(stmt, 2),
-					wtID:         sqlite.ScanNullText(stmt, 3),
-					taskID:       sqlite.ScanNullText(stmt, 4),
-					contentTrust: model.ContentTrustObserved,
-					completeness: "complete",
-					payloadText:  stmt.ColumnText(5),
-				}
-				stmt.Close()
-				return res, nil
-			}
-			stmt.Close()
-		}
-	}
-	if strings.HasPrefix(ref, "pneg:") {
-		stmt, _, err := conn.Prepare(
-			`SELECT negative_evidence_id, repository_id, worktree_id, task_id, payload_json ` +
-				`FROM procedure_negative_evidence WHERE negative_evidence_id = ? LIMIT 1`,
-		)
-		if err == nil {
-			stmt.BindText(1, ref)
-			if stmt.Step() {
-				id := stmt.ColumnText(0)
-				res := &resolvedObject{
-					kind:         "procedure_negative_evidence",
-					partition:    PartitionProcedure,
-					objectRef:    id,
-					revisionRef:  id,
-					repoID:       sqlite.ScanNullText(stmt, 1),
-					wtID:         sqlite.ScanNullText(stmt, 2),
-					taskID:       sqlite.ScanNullText(stmt, 3),
-					contentTrust: model.ContentTrustObserved,
-					completeness: "complete",
-					payloadText:  stmt.ColumnText(4),
-				}
-				stmt.Close()
-				return res, nil
-			}
-			stmt.Close()
-		}
-	}
 	return nil, store.ErrNotFound
 }
 

@@ -37,7 +37,6 @@ func TestReviewInboxAndProposalReviewEnforceTaskClosureAccess(t *testing.T) {
 		{"active_ws", "task:01981000-0000-7000-8000-000000000101", false},
 		{"workstream_revoked", "task:01981000-0000-7000-8000-000000000102", true},
 		{"episode_disabled", "task:01981000-0000-7000-8000-000000000103", true},
-		{"attempt_wt_revoked", "task:01981000-0000-7000-8000-000000000104", true},
 		{"binding_wt_disabled", "task:01981000-0000-7000-8000-000000000105", true},
 		{"payload_membership_purged", "task:01981000-0000-7000-8000-000000000106", true},
 		{"payload_wt_disabled", "task:01981000-0000-7000-8000-000000000107", true},
@@ -119,7 +118,6 @@ func TestReviewInboxAndProposalReviewEnforceTaskClosureAccess(t *testing.T) {
 			rAct := repoActive.String()
 			rRev := repoRevoked.String()
 			rDis := repoDisabled.String()
-			wRev := wtRevoked.String()
 			wDis := wtDisabled.String()
 			tStr := sp.taskID.String()
 
@@ -146,14 +144,6 @@ func TestReviewInboxAndProposalReviewEnforceTaskClosureAccess(t *testing.T) {
 					SourceWatermark: 5, SemanticWatermark: 5, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
 					PayloadJSON: `{}`,
 				}, "sess-ep-dis"); err != nil {
-					return err
-				}
-			case "attempt_wt_revoked":
-				if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-					RevisionID: model.NewRevisionID().String(), AttemptID: "att:" + model.NewRevisionID().String(),
-					IsCurrent: true, TaskID: tStr, WorkstreamID: model.NewWorkstreamID().String(),
-					WorktreeID: &wRev, LifecycleStatus: "failed", PayloadJSON: `{}`,
-				}); err != nil {
 					return err
 				}
 			case "binding_wt_disabled":
@@ -344,7 +334,6 @@ func TestReviewServiceScopeAccessNilCheckerEnforcesTaskAndWorktreeClosure(t *tes
 		{name: "active_ws", taskID: "task:01981000-0000-7000-8000-000000000301", blocked: false},
 		{name: "ws_disabled", taskID: "task:01981000-0000-7000-8000-000000000302", blocked: true},
 		{name: "episode_revoked", taskID: "task:01981000-0000-7000-8000-000000000303", blocked: true},
-		{name: "attempt_wt_disabled", taskID: "task:01981000-0000-7000-8000-000000000304", blocked: true},
 		{name: "binding_revoked", taskID: "task:01981000-0000-7000-8000-000000000305", blocked: true},
 		{name: "payload_purged", taskID: "task:01981000-0000-7000-8000-000000000306", blocked: true},
 	}
@@ -391,7 +380,6 @@ func TestReviewServiceScopeAccessNilCheckerEnforcesTaskAndWorktreeClosure(t *tes
 		rAct := repoActive.String()
 		rDis := repoDisabled.String()
 		rRev := repoRevoked.String()
-		wDis := wtDisabled.String()
 		for i := range cases {
 			tc := &cases[i]
 			payload := `{}`
@@ -429,14 +417,6 @@ func TestReviewServiceScopeAccessNilCheckerEnforcesTaskAndWorktreeClosure(t *tes
 					SourceWatermark: 5, SemanticWatermark: 5, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
 					PayloadJSON: `{}`,
 				}, "sess-r3-rev"); err != nil {
-					return err
-				}
-			case "attempt_wt_disabled":
-				if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-					RevisionID: model.NewRevisionID().String(), AttemptID: "att:" + model.NewRevisionID().String(),
-					IsCurrent: true, TaskID: tStr, WorkstreamID: model.NewWorkstreamID().String(),
-					WorktreeID: &wDis, LifecycleStatus: "failed", PayloadJSON: `{}`,
-				}); err != nil {
 					return err
 				}
 			case "binding_revoked":

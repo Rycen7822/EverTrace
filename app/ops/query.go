@@ -5,7 +5,6 @@ import (
 	"math"
 	"unicode"
 
-	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
@@ -155,9 +154,7 @@ func revIsObjectDeleted(r store.Reader, targetKind, targetID string) (bool, erro
 	return store.IsObjectDeleted(r, targetKind, targetID)
 }
 
-func revHasFailedJob(r store.Reader) (bool, error) {
-	return govExists(r.Conn(), `SELECT 1 FROM jobs WHERE state = 'failed' LIMIT 1`)
-}
+func revHasFailedJob(r store.Reader) (bool, error) { return store.HasFailedJob(r) }
 
 func revResolveWorktreeRepos(r store.Reader, wtID string) ([]string, error) {
 	if r == nil || wtID == "" {
@@ -189,40 +186,5 @@ func revRecordAudit(
 	occurredAtUS int64,
 	payload any,
 ) (string, bool, error) {
-	u, err := opsNewUUIDv7()
-	if err != nil {
-		return "", false, err
-	}
-	auditID := "audit:" + u
-	var payloadJSON string
-	if s, ok := payload.(string); ok {
-		payloadJSON = s
-	} else {
-		raw, err := codec.MarshalCanonical(payload)
-		if err != nil {
-			return "", false, err
-		}
-		payloadJSON = string(raw)
-	}
-	replayed, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-		AuditID:      auditID,
-		RequestID:    requestID,
-		Actor:        actor,
-		Action:       action,
-		TargetKind:   targetKind,
-		TargetID:     targetID,
-		ReviewDigest: reviewDigest,
-		OccurredAtUS: occurredAtUS,
-		UpdatedSeq:   tx.Seq(),
-		PayloadJSON:  payloadJSON,
-	})
-	if err != nil {
-		return "", false, err
-	}
-	if replayed {
-		if existing, err := revFindAuditByRequestID(tx, requestID); err == nil && existing != nil {
-			return existing.AuditID, true, nil
-		}
-	}
-	return auditID, replayed, nil
+	return tx.RecordGovernanceAudit(requestID, actor, action, targetKind, targetID, reviewDigest, occurredAtUS, payload)
 }

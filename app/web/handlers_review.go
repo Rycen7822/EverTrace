@@ -316,7 +316,6 @@ func (s *Server) buildProposalReviewData(
 	var (
 		srcDigests   []SourceDigestPillView
 		scopeDisplay string
-		usageLedger  *ProcedureUsageLedgerView
 		splitScopes  []string
 		baseAtomDisp string
 		baseProcDisp string
@@ -350,9 +349,6 @@ func (s *Server) buildProposalReviewData(
 		}
 		if view.BaseAtom != nil {
 			baseAtomDisp = resolveScopeDisplayTx(rx, view.BaseAtom.Scope)
-		}
-		if p.TargetKind == model.ProposalTargetProcedure && p.Payload.Procedure != nil && p.Payload.Procedure.Draft != nil && baseRevStr != "" {
-			usageLedger = buildProcedureUsageLedger(rx, baseRevStr, usageAfter)
 		}
 		if view.BaseProcedure != nil {
 			baseProcDisp = resolveScopeDisplayTx(rx, view.BaseProcedure.Draft.Scope)
@@ -517,7 +513,6 @@ func (s *Server) buildProposalReviewData(
 						Loaded:     true,
 						Continuing: usageAfter != "",
 						Frontier:   strconv.FormatUint(view.Frontier, 10),
-						Usage:      usageLedger,
 					}
 				}
 				if view.WebEditAvailable {
@@ -1111,30 +1106,6 @@ func parseProposalActionHeader(payload map[string]any) (proposalActionHeader, er
 	}, nil
 }
 
-type negativeActionHeader struct {
-	requestID model.RequestID
-	negID     model.ProcedureNegativeEvidenceID
-	revID     model.RevisionID
-	frontier  uint64
-}
-
-func parseNegativeActionHeader(payload map[string]any) (negativeActionHeader, error) {
-	if !validUUID7(payload["request_id"]) || !validUUID7(payload["review_revision"]) ||
-		!validPrefixedID(payload["negative_evidence_id"], "pneg:") {
-		return negativeActionHeader{}, errInvalidInput()
-	}
-	frontier, err := parseFrontier(payload["frontier"], false, true)
-	if err != nil {
-		return negativeActionHeader{}, err
-	}
-	return negativeActionHeader{
-		requestID: model.RequestID(payload["request_id"].(string)),
-		negID:     model.ProcedureNegativeEvidenceID(payload["negative_evidence_id"].(string)),
-		revID:     model.RevisionID(payload["review_revision"].(string)),
-		frontier:  *frontier,
-	}, nil
-}
-
 func (s *Server) handleProposalAccept(ctx context.Context, payload map[string]any) (any, error) {
 	allowed := []string{
 		"request_id", "proposal_id", "revision", "frontier", "review_digest",
@@ -1246,46 +1217,6 @@ func (s *Server) handleProposalDisposition(ctx context.Context, payload map[stri
 		ExpectedRevisionID: hdr.revID,
 		ExpectedDigest:     hdr.digest,
 		WaitingOn:          waitingPtr,
-	})
-	return formatActionResultJSON(res, err)
-}
-
-func (s *Server) handleNegativeReview(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasExactKeys(payload, "request_id", "negative_evidence_id", "review_revision", "frontier", "decision") {
-		return nil, errInvalidInput()
-	}
-	hdr, err := parseNegativeActionHeader(payload)
-	if err != nil {
-		return nil, err
-	}
-	dec, ok := payload["decision"].(string)
-	if !ok || (dec != "resolve_as_ineffective" && dec != "dismiss_attribution" && dec != "confirm_harm") {
-		return nil, errInvalidInput()
-	}
-	res, err := s.review.ReviewNegativeEvidence(ctx, governance.NegativeReviewReq{
-		RequestID:                hdr.requestID,
-		ExpectedFrontier:         hdr.frontier,
-		NegativeEvidenceID:       hdr.negID,
-		ExpectedReviewRevisionID: hdr.revID,
-		Decision:                 governance.NegativeReviewDecision(dec),
-	})
-	return formatActionResultJSON(res, err)
-}
-
-func (s *Server) handleNegativeRevision(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasExactKeys(payload, "request_id", "negative_evidence_id", "review_revision", "frontier") {
-		return nil, errInvalidInput()
-	}
-	hdr, err := parseNegativeActionHeader(payload)
-	if err != nil {
-		return nil, err
-	}
-	res, err := s.review.RecordNegativeRevision(ctx, governance.NegativeRevisionReq{
-		RequestID:                hdr.requestID,
-		ExpectedFrontier:         hdr.frontier,
-		NegativeEvidenceID:       hdr.negID,
-		ExpectedReviewRevisionID: hdr.revID,
-		UseCurrentDraft:          true,
 	})
 	return formatActionResultJSON(res, err)
 }

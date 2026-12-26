@@ -707,13 +707,6 @@ func lookupObjectScopeHints(
 		)
 		return repos, wts, tasks, err
 
-	case "work_attempt":
-		_, err = lookupRevOrObj(
-			`SELECT repository_id, worktree_id, task_id FROM work_attempts WHERE revision_id = ?`,
-			`SELECT repository_id, worktree_id, task_id FROM work_attempts WHERE attempt_id = ? AND is_current = 1`,
-		)
-		return repos, wts, tasks, err
-
 	case "work_binding", "operation", "scope_effect":
 		ref := revisionID
 		if ref == "" {
@@ -740,25 +733,6 @@ func lookupObjectScopeHints(
 			`SELECT repository_id, NULL, NULL FROM core_memberships WHERE core_membership_id = ? AND is_current = 1`,
 		)
 		return repos, wts, tasks, err
-
-	case "procedure_usage_revision", "procedure_usage":
-		_, err = lookupRevOrObj(
-			`SELECT repository_id, worktree_id, task_id FROM procedure_usages WHERE usage_revision_id = ?`,
-			`SELECT repository_id, worktree_id, task_id FROM procedure_usages WHERE procedure_usage_id = ? AND is_current = 1`,
-		)
-		return repos, wts, tasks, err
-
-	case "procedure_negative_evidence":
-		ref := objectID
-		if ref == "" {
-			ref = revisionID
-		}
-		r, w, t, _, qErr := queryScopeTriple(
-			ctx, conn,
-			`SELECT repository_id, worktree_id, task_id FROM procedure_negative_evidence WHERE negative_evidence_id = ?`,
-			ref,
-		)
-		return r, w, t, qErr
 
 	case "task":
 		if revisionID != "" && !strings.HasPrefix(revisionID, "task:") {

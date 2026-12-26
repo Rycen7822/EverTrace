@@ -63,16 +63,6 @@ type ReviseProposalStatusRequest struct {
 	ReviewReason *string
 }
 
-type UpdatePendingProposalRequest struct {
-	ProposalID            model.RevisionProposalID
-	ExpectedRevisionID    *model.RevisionID
-	Payload               model.ProposalPayload
-	AddEvidenceRefs       []string
-	AddSourceCohortRefs   []string
-	ReviewReason          string
-	WakeDeferredToPending bool
-}
-
 type ProposalAcceptanceAudit struct {
 	ReviewerIdentity   string
 	AcceptanceEventRef string
@@ -287,107 +277,6 @@ func (s *ReviewService) ReviseProposalStatusTx(tx *store.Tx, req ReviseProposalS
 		return nil, false, err
 	}
 	return &next, true, nil
-}
-
-func (s *ReviewService) UpdatePendingProposal(ctx context.Context, req UpdatePendingProposalRequest) (*model.RevisionProposal, error) {
-	if !model.IsAssetReconcileReason(&req.ReviewReason) {
-		return nil, model.NewError(model.ErrorInvalidInput, "invalid asset reconcile review_reason")
-	}
-	var updated *model.RevisionProposal
-	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		cur, _, err := revGetCurrentProposal(tx, req.ProposalID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return model.NewError(model.ErrorNotFound, "proposal not found")
-			}
-			return err
-		}
-		if cur.CreatedBy == model.ProposalCreatedByUser {
-			return model.NewError(model.ErrorConflict, "automated reconciliation cannot mutate user-created proposals")
-		}
-		if req.ExpectedRevisionID != nil && cur.ProposalRevisionID != *req.ExpectedRevisionID {
-			return model.NewError(model.ErrorConflict, "proposal revision changed")
-		}
-		nowUS := s.revNowUS()
-		if nowUS < cur.CreatedAtUS {
-			nowUS = cur.CreatedAtUS
-		}
-		parentRev := cur.ProposalRevisionID
-		next := *cur
-		next.ProposalRevisionID = model.NewRevisionID()
-		next.ParentProposalRevisionID = &parentRev
-		next.Payload = req.Payload
-		next.EvidenceRefs = revNormalizeStrings(append(slices.Clone(cur.EvidenceRefs), req.AddEvidenceRefs...))
-		next.SourceCohortRefs = revNormalizeStrings(append(slices.Clone(cur.SourceCohortRefs), req.AddSourceCohortRefs...))
-		next.Eligibility = model.EligibilityManualRequired
-		reason := req.ReviewReason
-		next.ReviewReason = &reason
-		next.CreatedAtUS = nowUS
-		if cur.Status == model.ProposalStatusDeferred && req.WakeDeferredToPending {
-			next.Status = model.ProposalStatusPending
-			next.WaitingOn = codec.NonNilSlice[model.ProposalWaitingOn]{}
-			next.ReviewedAtUS = nil
-		}
-		if err := next.Seal(); err != nil {
-			return err
-		}
-		if err := cur.ValidateSuccessor(next); err != nil {
-			return err
-		}
-
-		adm, _, err := revClassifyDeletionAdmission(tx, next)
-		if err != nil {
-			return err
-		}
-		switch adm {
-		case DeletionFixedSuppression:
-			return model.NewError(model.ErrorConflict, "updated proposal suppressed by forgotten object deletion guard")
-		case DeletionHistoricalConflict:
-			next.Eligibility = model.EligibilityManualRequired
-		}
-
-		existing, err := revListCurrentProposals(tx)
-		if err != nil {
-			return err
-		}
-		nextSuppKey := next.SuppressionKey()
-		var rejectedMatch, acceptedMatch, openMatch bool
-		for _, p := range existing {
-			if p.ProposalID == next.ProposalID {
-				continue
-			}
-			switch p.Status {
-			case model.ProposalStatusRejected:
-				if p.SuppressionKey() == nextSuppKey {
-					rejectedMatch = true
-				}
-			case model.ProposalStatusAccepted:
-				if p.Fingerprint == next.Fingerprint {
-					acceptedMatch = true
-				}
-			case model.ProposalStatusPending, model.ProposalStatusValidating, model.ProposalStatusDeferred:
-				if p.Fingerprint == next.Fingerprint {
-					openMatch = true
-				}
-			}
-		}
-		if rejectedMatch {
-			return model.NewError(model.ErrorConflict, "updated proposal matches rejected suppression_key")
-		}
-		if acceptedMatch {
-			return model.NewError(model.ErrorConflict, "updated proposal matches accepted proposal fingerprint")
-		}
-		if openMatch {
-			return model.NewError(model.ErrorConflict, "updated proposal duplicates existing open proposal fingerprint")
-		}
-
-		if err := revUpsertProposalModel(tx, next, true, nowUS); err != nil {
-			return err
-		}
-		updated = &next
-		return nil
-	})
-	return updated, err
 }
 
 func BuildAcceptedProposalTransition(

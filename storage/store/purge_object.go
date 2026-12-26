@@ -220,14 +220,8 @@ func applyObjectForgetInConn(
 		if err := execSQL(conn, `DELETE FROM procedures WHERE procedure_id = ?`, req.TargetID); err != nil {
 			return nil, err
 		}
-		for _, tbl := range []string{
-			"procedure_state_events",
-			"procedure_usages",
-			"procedure_negative_evidence",
-		} {
-			if err := deleteByIn(conn, tbl, "procedure_revision_id", revs); err != nil {
-				return nil, err
-			}
+		if err := deleteByIn(conn, "procedure_state_events", "procedure_revision_id", revs); err != nil {
+			return nil, err
 		}
 	case "core_membership":
 		scs, err := queryStringColumn(conn, `
@@ -311,29 +305,6 @@ func applyObjectForgetInConn(
 	delOwnedContractIDs = uniqueStrings(delOwnedContractIDs)
 	if err := deleteByIn(conn, "support_contracts", "support_contract_revision_id", delOwnedContractIDs); err != nil {
 		return nil, err
-	}
-
-	if len(allTargetIDs) > 0 {
-		if err := deleteByIn(conn, "recall_triggers", "source_revision_id", allTargetIDs); err != nil {
-			return nil, err
-		}
-		var needConds []string
-		var needArgs []any
-		for _, id := range allTargetIDs {
-			needConds = append(needConds, `revision_id = ? OR instr(payload_json, ?) > 0`)
-			needArgs = append(needArgs, id, id)
-		}
-		needWhere := strings.Join(needConds, ` OR `)
-		delNeedIDs, err := queryStringColumn(conn, `SELECT recall_need_id FROM recall_needs WHERE `+needWhere, needArgs...)
-		if err != nil {
-			return nil, err
-		}
-		delNeedIDs = uniqueStrings(delNeedIDs)
-		for _, tbl := range []string{"recall_ledger_events", "recall_needs"} {
-			if err := deleteByIn(conn, tbl, "recall_need_id", delNeedIDs); err != nil {
-				return nil, err
-			}
-		}
 	}
 
 	if req.TargetKind == "atom" || req.TargetKind == "procedure" {

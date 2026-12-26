@@ -189,18 +189,12 @@ func FuzzIPCFraming(f *testing.F) {
 				return r.HostCanary != nil && r.HostCanary.Status.Valid()
 			case ipc.ResponseRecoveryTerminal:
 				return r.RecoveryTerminal != nil && r.RecoveryTerminal.Status.Valid()
-			case ipc.ResponseRecoveryAction:
-				return r.RecoveryAction != nil &&
-					(r.RecoveryAction.ApplicationStatus == nil || r.RecoveryAction.ApplicationStatus.Valid()) &&
-					(r.RecoveryAction.UnsupportedReason == nil || r.RecoveryAction.UnsupportedReason.Valid())
 			case ipc.ResponseMcpBindingIssued:
 				return r.McpBindingIssued != nil
 			case ipc.ResponseSessionSourceObserved:
 				return r.SessionSourceObserved != nil
 			case ipc.ResponseMcpResult:
 				return r.McpResult != nil && r.McpResult.Status.Valid() && r.McpResult.RequestID.Validate() == nil
-			case ipc.ResponseRecallCue:
-				return r.RecallCue != nil && r.RecallCue.Status.Valid()
 			case ipc.ResponseSessionImportAdmin:
 				return r.SessionImportAdmin != nil && r.SessionImportAdmin.Status != ""
 			case ipc.ResponseHumanGovernance:

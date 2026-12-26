@@ -3,21 +3,18 @@
 package hook
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
-	"strings"
 	"time"
 
 	"evertrace/core/buildinfo"
 	"evertrace/core/codec"
+	"evertrace/core/model"
+	"evertrace/edge/ipc"
 	"evertrace/edge/wire"
 	"evertrace/edge/wire/agy"
-	"evertrace/edge/ipc"
-	"evertrace/core/model"
 )
 
 var (
@@ -95,46 +92,7 @@ func dispatchAgy(
 
 	case agy.EventPreInvocation:
 		if ev.InvocationNum == 0 {
-			stdoutWritten := false
-			if snap.RecallCueGate == wire.RecallCueGateActive && len(snap.RecallCues) > 0 {
-				cues := selectAgyRecallCues(snap, ev.Common.ConversationID)
-				if len(cues) > 0 {
-					if cueBytes, err := agy.RenderPreInvocationOutput(wire.RecallCueMessage); err == nil {
-						for _, cue := range cues {
-							remaining := recallCueTimeout - time.Since(started)
-							if remaining < time.Millisecond {
-								break
-							}
-							modelCue, err := ipc.FromWireCue(cue)
-							if err != nil {
-								continue
-							}
-							emitAttempted := false
-							ctx, cancel := context.WithTimeout(context.Background(), remaining)
-							client, err := ipc.Connect(ctx, snap.RecoverySocketPath, buildinfo.Version, ipc.ClientHook, remaining)
-							if err == nil {
-								_, _ = client.RecallCueSession(ctx, modelCue, func(model.RecallCueSnapshot) ipc.PresentationAttemptState {
-									emitAttempted = true
-									state := emitRecallBytes(out, cueBytes)
-									if state != ipc.PresentationFailedPreEmit {
-										stdoutWritten = true
-									}
-									return state
-								})
-								_ = client.Close()
-							}
-							cancel()
-							if emitAttempted {
-								break
-							}
-						}
-					}
-				}
-			}
 			notifyAgySessionSource(snap, started, &ev.Common, true)
-			if stdoutWritten {
-				return nil
-			}
 		}
 		return writeAndFlush(out, agyEmptyOutput)
 
@@ -272,22 +230,4 @@ func agyRecoveryPretool(
 		started,
 		out,
 	)
-}
-
-func selectAgyRecallCues(snap *wire.RuntimeSnapshot, conversationID string) []wire.RecallCueSnapshot {
-	cues := eligibleRecallCues(snap, conversationID, "")
-	sort.Slice(cues, func(i, j int) bool {
-		a, b := cues[i], cues[j]
-		if a.ExpiresAtUs != b.ExpiresAtUs {
-			return a.ExpiresAtUs < b.ExpiresAtUs
-		}
-		if c := strings.Compare(a.ExecutionLaneID, b.ExecutionLaneID); c != 0 {
-			return c < 0
-		}
-		if c := strings.Compare(a.PresentationAttemptID, b.PresentationAttemptID); c != 0 {
-			return c < 0
-		}
-		return bytes.Compare(a.RecallNeedHash[:], b.RecallNeedHash[:]) < 0
-	})
-	return cues
 }

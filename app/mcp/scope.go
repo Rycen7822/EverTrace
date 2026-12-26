@@ -1,14 +1,10 @@
 package mcp
 
 import (
-	"encoding/json"
-	"slices"
-
 	"evertrace/core/model"
 	"evertrace/edge/wire"
 	"evertrace/memory/search"
 	"evertrace/storage/store"
-	"github.com/ncruces/go-sqlite3"
 )
 
 type QueryAnchor struct {
@@ -95,19 +91,14 @@ func ResolveQueryAnchor(
 		if !wire.ValidLexicalAbsolutePath(effectiveCwd) {
 			return nil, nil
 		}
-		active, err := resolveExactAnchor(rx, *binding.Anchor, binding.Mechanism)
+		var active *QueryAnchor
+		cwdMatch, err := resolveCwdAnchor(rx, effectiveCwd)
 		if err != nil {
 			return nil, err
 		}
-		if active == nil {
-			cwdMatch, err := resolveCwdAnchor(rx, effectiveCwd)
-			if err != nil {
-				return nil, err
-			}
-			if cwdMatch != nil {
-				cwdMatch.SessionID = binding.Anchor.SessionID
-				active = cwdMatch
-			}
+		if cwdMatch != nil {
+			cwdMatch.SessionID = binding.Anchor.SessionID
+			active = cwdMatch
 		}
 		if active != nil {
 			return selectWorkspaceShard(rx, active, binding.Workspace)
@@ -188,92 +179,6 @@ func resolveExplicitAnchor(rx *store.ReadTx, ws wire.PublicWorkspace) (*QueryAnc
 	default:
 		return nil, nil
 	}
-}
-
-type lanePayload struct {
-	ExecutionLaneID model.ExecutionLaneID `json:"execution_lane_id"`
-	HostSessionID   string                `json:"host_session_id"`
-	AgentID         string                `json:"agent_id"`
-	Status          string                `json:"status"`
-}
-
-type workstreamPayload struct {
-	WorkstreamID     model.WorkstreamID      `json:"workstream_id"`
-	TaskID           model.TaskID            `json:"task_id"`
-	Status           string                  `json:"status"`
-	RepositoryID     *model.RepositoryID     `json:"repository_instance_id,omitempty"`
-	WorktreeID       *model.WorktreeID       `json:"active_worktree_instance_id,omitempty"`
-	ExecutionLaneIDs []model.ExecutionLaneID `json:"execution_lane_ids,omitempty"`
-	ActiveEpisodeID  *model.WorkEpisodeID    `json:"active_episode_id,omitempty"`
-}
-
-func resolveExactAnchor(rx *store.ReadTx, anchor wire.BindingAnchor, mechanism ScopeMechanism) (*QueryAnchor, error) {
-	lane, ok, err := findUniqueActiveLane(rx, anchor.SessionID, anchor.AgentID)
-	if err != nil || !ok {
-		return nil, err
-	}
-
-	ws, ok, err := findUniqueActiveWorkstream(rx, lane.ExecutionLaneID)
-	if err != nil || !ok {
-		return nil, err
-	}
-
-	taskOK, err := activeTaskExists(rx, ws.TaskID)
-	if err != nil || !taskOK {
-		return nil, err
-	}
-
-	if ws.ActiveEpisodeID == nil {
-		return nil, nil
-	}
-	ep, ok, err := findCurrentEpisode(rx, *ws.ActiveEpisodeID)
-	if err != nil || !ok {
-		return nil, err
-	}
-	if ep.LifecycleStatus != model.EpisodeOpen ||
-		ep.TaskID != ws.TaskID ||
-		ep.WorkstreamID != ws.WorkstreamID ||
-		!slices.Contains(ep.ExecutionLaneIDs, lane.ExecutionLaneID) ||
-		!slices.Contains(ep.SessionIDs, anchor.SessionID) ||
-		!equalPtr(ep.RepositoryInstanceID, ws.RepositoryID) ||
-		!equalPtr(ep.WorktreeInstanceID, ws.WorktreeID) {
-		return nil, nil
-	}
-
-	if ws.RepositoryID != nil {
-		repoOK, err := repositoryExists(rx, *ws.RepositoryID)
-		if err != nil || !repoOK {
-			return nil, err
-		}
-	}
-	if ws.WorktreeID != nil {
-		wt, wtOK, err := findActiveWorktree(rx, *ws.WorktreeID)
-		if err != nil || !wtOK {
-			return nil, err
-		}
-		if ws.RepositoryID == nil || wt.RepositoryID != ws.RepositoryID.String() {
-			return nil, nil
-		}
-	}
-
-	laneID := lane.ExecutionLaneID
-	taskID := ws.TaskID
-	wsID := ws.WorkstreamID
-	epID := ep.EpisodeID
-	epRev := ep.RevisionID
-	return &QueryAnchor{
-		Mechanism:         mechanism,
-		SessionID:         anchor.SessionID,
-		TurnID:            anchor.TurnID,
-		ExecutionLaneID:   &laneID,
-		TaskID:            &taskID,
-		WorkstreamID:      &wsID,
-		EpisodeID:         &epID,
-		EpisodeRevisionID: &epRev,
-		RepositoryID:      clonePtr(ws.RepositoryID),
-		WorktreeID:        clonePtr(ws.WorktreeID),
-		CwdOnly:           false,
-	}, nil
 }
 
 func resolveCwdAnchor(rx *store.ReadTx, rawCwd string) (*QueryAnchor, error) {
@@ -376,140 +281,6 @@ func resolveCwdAnchor(rx *store.ReadTx, rawCwd string) (*QueryAnchor, error) {
 		RepositoryID: &repoID,
 		CwdOnly:      true,
 	}, nil
-}
-
-func findUniqueActiveLane(rx *store.ReadTx, sessionID string, agentID *string) (lanePayload, bool, error) {
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT execution_lane_id, lane_json
-		FROM capture_lanes
-		WHERE status = 'active'
-	`)
-	if err != nil {
-		return lanePayload{}, false, err
-	}
-	defer stmt.Close()
-
-	var matched lanePayload
-	count := 0
-	for stmt.Step() {
-		var lp lanePayload
-		if err := json.Unmarshal([]byte(stmt.ColumnText(1)), &lp); err != nil {
-			continue
-		}
-		if lp.ExecutionLaneID == "" {
-			lp.ExecutionLaneID = model.ExecutionLaneID(stmt.ColumnText(0))
-		}
-		if lp.HostSessionID != sessionID {
-			continue
-		}
-		if agentID != nil && lp.AgentID != *agentID {
-			continue
-		}
-		if lp.Status != "" && lp.Status != "active" {
-			continue
-		}
-		count++
-		if count > 1 {
-			return lanePayload{}, false, nil
-		}
-		matched = lp
-	}
-	if err := stmt.Err(); err != nil {
-		return lanePayload{}, false, err
-	}
-	return matched, count == 1, nil
-}
-
-func findUniqueActiveWorkstream(rx *store.ReadTx, laneID model.ExecutionLaneID) (workstreamPayload, bool, error) {
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT workstream_id, task_id, repository_id, worktree_id, status, payload_json
-		FROM workstreams
-		WHERE is_current = 1 AND status = 'active'
-	`)
-	if err != nil {
-		return workstreamPayload{}, false, err
-	}
-	defer stmt.Close()
-
-	var matched workstreamPayload
-	count := 0
-	for stmt.Step() {
-		var wp workstreamPayload
-		raw := stmt.ColumnText(5)
-		if raw != "" {
-			if err := json.Unmarshal([]byte(raw), &wp); err != nil {
-				continue
-			}
-		}
-		if wp.WorkstreamID == "" {
-			wp.WorkstreamID = model.WorkstreamID(stmt.ColumnText(0))
-		}
-		if wp.TaskID == "" {
-			wp.TaskID = model.TaskID(stmt.ColumnText(1))
-		}
-		if wp.RepositoryID == nil && stmt.ColumnType(2) != sqlite3.NULL {
-			id := model.RepositoryID(stmt.ColumnText(2))
-			wp.RepositoryID = &id
-		}
-		if wp.WorktreeID == nil && stmt.ColumnType(3) != sqlite3.NULL {
-			id := model.WorktreeID(stmt.ColumnText(3))
-			wp.WorktreeID = &id
-		}
-		if !slices.Contains(wp.ExecutionLaneIDs, laneID) {
-			continue
-		}
-		count++
-		if count > 1 {
-			return workstreamPayload{}, false, nil
-		}
-		matched = wp
-	}
-	if err := stmt.Err(); err != nil {
-		return workstreamPayload{}, false, err
-	}
-	return matched, count == 1, nil
-}
-
-func activeTaskExists(rx *store.ReadTx, taskID model.TaskID) (bool, error) {
-	t, err := rx.GetCurrentTask(taskID.String())
-	if err != nil {
-		if err == store.ErrNotFound {
-			return false, nil
-		}
-		return false, err
-	}
-	return t.Lifecycle == "active", nil
-}
-
-func findCurrentEpisode(rx *store.ReadTx, episodeID model.WorkEpisodeID) (model.WorkEpisode, bool, error) {
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT payload_json
-		FROM work_episodes
-		WHERE episode_id = ? AND is_current = 1
-	`)
-	if err != nil {
-		return model.WorkEpisode{}, false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, episodeID.String())
-
-	var matched model.WorkEpisode
-	count := 0
-	for stmt.Step() {
-		var ep model.WorkEpisode
-		if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &ep); err != nil {
-			continue
-		}
-		count++
-		if count > 1 {
-			return model.WorkEpisode{}, false, nil
-		}
-		matched = ep
-	}
-	if err := stmt.Err(); err != nil {
-		return model.WorkEpisode{}, false, err
-	}
-	return matched, count == 1, nil
 }
 
 func repositoryExists(rx *store.ReadTx, repoID model.RepositoryID) (bool, error) {

@@ -13,7 +13,6 @@ var promptFS embed.FS
 var (
 	PromptEpisodeSummary         string
 	PromptToolPreCompress        string
-	PromptAssetExtraction        string
 	PromptAssetReconcile         string
 	PromptProcedureDistillation  string
 	PromptDeepDreamCleanup       string
@@ -27,7 +26,6 @@ var (
 func init() {
 	PromptEpisodeSummary = mustReadPrompt("prompts/episode_summary.txt")
 	PromptToolPreCompress = mustReadPrompt("prompts/tool_pre_compress.txt")
-	PromptAssetExtraction = mustReadPrompt("prompts/asset_extraction.txt")
 	PromptAssetReconcile = mustReadPrompt("prompts/asset_reconcile.txt")
 	PromptProcedureDistillation = mustReadPrompt("prompts/procedure_distillation.txt")
 	PromptDeepDreamCleanup = mustReadPrompt("prompts/deep_dream_cleanup.txt")

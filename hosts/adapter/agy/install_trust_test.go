@@ -152,12 +152,38 @@ func TestFourFilePluginInstallRollbackTamperAndSemverUpgrade(t *testing.T) {
 	siblingManifest := filepath.Join(siblingDir, "plugin.json")
 	write600(t, siblingManifest, []byte("{\"name\":\"other\"}\n"))
 
-	if _, err := ExecuteInstall(context.Background(), paths, nil); err != nil {
-		t.Fatalf("ExecuteInstall: %v", err)
+	applyInstall := func(p adapter.ManagedInstallPaths, uninstall bool, post func() error) error {
+		if !uninstall {
+			dir, err := ManagedPluginDir(p.HostConfigDir)
+			if err != nil {
+				return err
+			}
+			for _, d := range []string{dir, filepath.Join(dir, "rules")} {
+				if err := adapter.EnsureInstallParent(d); err != nil {
+					return err
+				}
+			}
+		}
+		plan, err := PlanInstall(p, uninstall)
+		if err != nil {
+			return err
+		}
+		_, err = adapter.ApplyInstallPlan(plan, post)
+		return err
 	}
-	files, err := ManagedPluginFiles(paths.HostConfigDir)
-	if err != nil || len(files) != 4 {
-		t.Fatalf("ManagedPluginFiles: %v err=%v", files, err)
+
+	if err := applyInstall(paths, false, nil); err != nil {
+		t.Fatalf("PlanInstall+ApplyInstallPlan: %v", err)
+	}
+	pluginDir, err := ManagedPluginDir(paths.HostConfigDir)
+	if err != nil {
+		t.Fatalf("ManagedPluginDir: %v", err)
+	}
+	files := []string{
+		filepath.Join(pluginDir, "plugin.json"),
+		filepath.Join(pluginDir, "mcp_config.json"),
+		filepath.Join(pluginDir, "hooks.json"),
+		filepath.Join(pluginDir, "rules", "AGENTS.md"),
 	}
 	for _, f := range files {
 		fi, err := os.Lstat(f)
@@ -188,20 +214,20 @@ func TestFourFilePluginInstallRollbackTamperAndSemverUpgrade(t *testing.T) {
 	if !HasServiceManagedWiring(paths.DataRoot, paths.ConfigPath, paths.HostConfigDir) || !a.HasRemovableManagedWiring(paths.DataRoot, paths.ConfigPath, paths.HostConfigDir) {
 		t.Fatal("expected managed wiring detection true")
 	}
-	_, hash1, err := InstalledWiringHash(paths.DataRoot, paths.ConfigPath, paths.HostConfigDir)
-	if err != nil || len(hash1) != 64 {
-		t.Fatalf("InstalledWiringHash: %q err=%v", hash1, err)
+	det1, err := InstalledWiringTargets(paths.DataRoot, paths.ConfigPath, paths.HostConfigDir)
+	if err != nil || len(det1.WiringHash) != 64 {
+		t.Fatalf("InstalledWiringTargets: %+v err=%v", det1, err)
 	}
-	if _, err := ExecuteInstall(context.Background(), paths, nil); err != nil {
+	if err := applyInstall(paths, false, nil); err != nil {
 		t.Fatalf("idempotent reinstall: %v", err)
 	}
-	_, hash2, err := InstalledWiringHash(paths.DataRoot, paths.ConfigPath, paths.HostConfigDir)
-	if err != nil || hash1 != hash2 {
-		t.Fatalf("reinstall changed wiring hash: %q vs %q", hash1, hash2)
+	det2, err := InstalledWiringTargets(paths.DataRoot, paths.ConfigPath, paths.HostConfigDir)
+	if err != nil || det1.WiringHash != det2.WiringHash {
+		t.Fatalf("reinstall changed wiring hash: %q vs %q", det1.WiringHash, det2.WiringHash)
 	}
 
 	sentinelErr := errors.New("simulated post-publish failure")
-	if _, err := ExecuteUninstall(paths, func() error { return sentinelErr }); !errors.Is(err, sentinelErr) {
+	if err := applyInstall(paths, true, func() error { return sentinelErr }); !errors.Is(err, sentinelErr) {
 		t.Fatalf("expected sentinelErr from failed uninstall, got %v", err)
 	}
 	if _, err := a.VerifyWiring(paths.DataRoot, paths.ConfigPath, paths.HostConfigDir); err != nil {
@@ -213,15 +239,15 @@ func TestFourFilePluginInstallRollbackTamperAndSemverUpgrade(t *testing.T) {
 	if _, err := a.VerifyWiring(paths.DataRoot, paths.ConfigPath, paths.HostConfigDir); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatalf("expected ErrInstallInvalidType on tampered rule, got %v", err)
 	}
-	if _, err := ExecuteInstall(context.Background(), paths, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
+	if err := applyInstall(paths, false, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatalf("expected reinstall refusal on tampered rule, got %v", err)
 	}
-	if _, err := ExecuteUninstall(paths, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
+	if err := applyInstall(paths, true, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatalf("expected uninstall refusal on tampered rule, got %v", err)
 	}
 	write600(t, files[3], []byte(managedRuleAgentsMD))
-	if _, err := ExecuteUninstall(paths, nil); err != nil {
-		t.Fatalf("ExecuteUninstall: %v", err)
+	if err := applyInstall(paths, true, nil); err != nil {
+		t.Fatalf("uninstall: %v", err)
 	}
 	for _, f := range files {
 		if _, err := os.Lstat(f); !os.IsNotExist(err) {
@@ -237,8 +263,8 @@ func TestFourFilePluginInstallRollbackTamperAndSemverUpgrade(t *testing.T) {
 	}
 
 	lsRoot, lsPaths := makeInstallFixture(t, true)
-	if _, err := ExecuteInstall(context.Background(), lsPaths, nil); err != nil {
-		t.Fatalf("ExecuteInstall LS: %v", err)
+	if err := applyInstall(lsPaths, false, nil); err != nil {
+		t.Fatalf("install LS: %v", err)
 	}
 	srvBin := filepath.Join(lsRoot, ".antigravity-server", "bin")
 	newDir := filepath.Join(srvBin, "2.38.0")
@@ -290,7 +316,7 @@ func TestFourFilePluginInstallRollbackTamperAndSemverUpgrade(t *testing.T) {
 	if _, err := ManagedPluginDir(filepath.Join(pRoot, ".gemini", "config", "mcp_config.json")); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatal("expected global mcp_config.json rejected")
 	}
-	if _, err := ManagedConfigDir("/plugins/evertrace/mcp_config.json"); !errors.Is(err, adapter.ErrInstallInvalidType) {
+	if _, err := ManagedPluginDir("/plugins/evertrace/mcp_config.json"); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatal("expected root /plugins/evertrace/mcp_config.json rejected")
 	}
 }

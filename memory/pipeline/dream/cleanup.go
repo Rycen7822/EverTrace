@@ -525,14 +525,6 @@ func evidenceExistsInSnapshot(snap *repoSnapshot, ref string) bool {
 		_, ok := snap.AtomRevisions[revID]
 		return ok
 	}
-	if _, err := model.ParseResultEvidenceID(ref); err == nil {
-		_, ok := snap.ResultEvidenceByID[ref]
-		return ok
-	}
-	if _, err := model.ParseWorkArtifactID(ref); err == nil {
-		_, ok := snap.ArtifactStatusByID[ref]
-		return ok
-	}
 	return false
 }
 
@@ -561,14 +553,6 @@ func objectiveEvidenceExistsInSnapshot(snap *repoSnapshot, ref string) bool {
 	}
 	if _, err := model.ParseSourceObservationID(ref); err == nil {
 		return obsIsObjective(ref)
-	}
-	if _, err := model.ParseResultEvidenceID(ref); err == nil {
-		info, ok := snap.ResultEvidenceByID[ref]
-		return ok && info.Completeness == string(model.CompletenessComplete) && info.VerifierPass
-	}
-	if _, err := model.ParseWorkArtifactID(ref); err == nil {
-		status, ok := snap.ArtifactStatusByID[ref]
-		return ok && (status == "available" || status == "inline")
 	}
 	return false
 }

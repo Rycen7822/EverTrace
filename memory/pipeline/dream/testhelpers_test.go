@@ -176,9 +176,6 @@ func (f *fakeSemanticClient) CompressToolChunk(context.Context, []llm.ToolPreCom
 func (f *fakeSemanticClient) DeriveEpisodeSummary(context.Context, llm.EpisodeTrajectoryInput, llm.AdmissionFunc) (llm.EpisodeSummary, llm.Usage, error) {
 	panic("unexpected DeriveEpisodeSummary")
 }
-func (f *fakeSemanticClient) ExtractAssets(context.Context, llm.AssetExtractionInput, uint64, llm.AdmissionFunc) (llm.AssetExtractionOutput, llm.Usage, error) {
-	panic("unexpected ExtractAssets")
-}
 func (f *fakeSemanticClient) ReconcileAssets(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
 	panic("unexpected ReconcileAssets")
 }

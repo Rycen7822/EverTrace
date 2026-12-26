@@ -36,8 +36,6 @@ func TestTaskControllingRepoClosureAndReadAccess(t *testing.T) {
 		{"ws_disabled_wt", "task:01980000-0000-7000-8000-000000000103", repoDisabled, true, false},
 		{"ep_disabled_repo", "task:01980000-0000-7000-8000-000000000104", repoDisabled, true, false},
 		{"ep_revoked_wt", "task:01980000-0000-7000-8000-000000000105", repoRevoked, true, false},
-		{"att_revoked_repo", "task:01980000-0000-7000-8000-000000000106", repoRevoked, true, false},
-		{"att_purged_wt", "task:01980000-0000-7000-8000-000000000107", repoPurged, true, true},
 		{"bind_disabled_repo", "task:01980000-0000-7000-8000-000000000108", repoDisabled, true, false},
 		{"bind_revoked_wt", "task:01980000-0000-7000-8000-000000000109", repoRevoked, true, false},
 		{"payload_repo_inst", "task:01980000-0000-7000-8000-000000000110", repoDisabled, true, false},
@@ -170,24 +168,9 @@ func TestTaskControllingRepoClosureAndReadAccess(t *testing.T) {
 			return err
 		}
 
-		if err := tx.UpsertWorkAttempt(WorkAttempt{
-			RevisionID: "attrev-6", AttemptID: "att:6", IsCurrent: true,
-			TaskID: cases[5].taskID, WorkstreamID: "ws:6", RepositoryID: strPtr(repoRevoked),
-			LifecycleStatus: "failed", Actionable: true, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorkAttempt(WorkAttempt{
-			RevisionID: "attrev-7", AttemptID: "att:7", IsCurrent: true,
-			TaskID: cases[6].taskID, WorkstreamID: "ws:7", WorktreeID: strPtr(wtPurged),
-			LifecycleStatus: "failed", Actionable: true, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-
 		if err := tx.UpsertWorkBinding(WorkBinding{
 			RecordID: "wb:8", RecordKind: "work_binding", ObjectID: "wbobj:8", RevisionID: "wbrev-8",
-			Generation: 1, IsCurrent: true, PrimaryTaskID: strPtr(cases[7].taskID),
+			Generation: 1, IsCurrent: true, PrimaryTaskID: strPtr(cases[5].taskID),
 			RepositoryID: strPtr(repoDisabled), ResolutionState: "resolved",
 			RecordedAtUS: 1000, PayloadJSON: `{}`,
 		}); err != nil {
@@ -195,7 +178,7 @@ func TestTaskControllingRepoClosureAndReadAccess(t *testing.T) {
 		}
 		if err := tx.UpsertWorkBinding(WorkBinding{
 			RecordID: "wb:9", RecordKind: "work_binding", ObjectID: "wbobj:9", RevisionID: "wbrev-9",
-			Generation: 1, IsCurrent: true, PrimaryTaskID: strPtr(cases[8].taskID),
+			Generation: 1, IsCurrent: true, PrimaryTaskID: strPtr(cases[6].taskID),
 			WorktreeID: strPtr(wtRevoked), ResolutionState: "resolved",
 			RecordedAtUS: 1000, PayloadJSON: `{}`,
 		}); err != nil {
@@ -367,7 +350,7 @@ func TestTaskControllingRepoClosureAndReadAccess(t *testing.T) {
 		if !seen["proposal:pend-01"] || !seen["proposal:pend-02"] || !seen["proposal:pend-03"] {
 			t.Fatalf("ListInbox purge-only contract broken: missing active/revoked/disabled proposals: %v", seen)
 		}
-		if seen["proposal:pend-07"] || seen["proposal:pend-12"] || seen["att:7"] {
+		if seen["proposal:pend-10"] {
 			t.Fatalf("ListInbox leaked scope-purged task items: %v", seen)
 		}
 		return nil

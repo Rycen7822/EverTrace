@@ -239,11 +239,9 @@ func ResolveTaskScopeClosures(
 			UNION
 			SELECT task_id, repository_id, worktree_id FROM work_episodes WHERE task_id IN (` + ph + `)
 			UNION
-			SELECT task_id, repository_id, worktree_id FROM work_attempts WHERE task_id IN (` + ph + `)
-			UNION
 			SELECT primary_task_id, repository_id, worktree_id FROM work_bindings WHERE primary_task_id IN (` + ph + `)`
-		workArgs := make([]any, 0, len(chunk)*4)
-		for range 4 {
+		workArgs := make([]any, 0, len(chunk)*3)
+		for range 3 {
 			for _, tid := range chunk {
 				workArgs = append(workArgs, tid)
 			}

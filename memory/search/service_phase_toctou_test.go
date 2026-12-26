@@ -208,8 +208,8 @@ func TestSearchPhase1To3CursorFrontierTOCTOU(t *testing.T) {
 	}
 }
 
-func TestSearchPhase8WatermarkGuardsTasksAttemptsAndBindings(t *testing.T) {
-	cases := []string{"work_bindings", "tasks", "work_attempts"}
+func TestSearchPhase8WatermarkGuardsTasksAndBindings(t *testing.T) {
+	cases := []string{"work_bindings", "tasks"}
 	for _, table := range cases {
 		t.Run(table, func(t *testing.T) {
 			ctx := context.Background()
@@ -345,17 +345,6 @@ func TestSearchPhase8WatermarkGuardsTasksAttemptsAndBindings(t *testing.T) {
 							OccurredAtUS:  20_000,
 							IngestedAtUS:  20_000,
 							PayloadJSON:   `{"scope_memberships":[{"repository_instance_id":"` + repoDis + `"}]}`,
-						})
-					case "work_attempts":
-						return tx.UpsertWorkAttempt(store.WorkAttempt{
-							RevisionID:      model.NewRevisionID().String(),
-							AttemptID:       model.NewAttemptID().String(),
-							IsCurrent:       true,
-							TaskID:          taskID,
-							WorkstreamID:    wsID,
-							RepositoryID:    &repoDis,
-							LifecycleStatus: "active",
-							PayloadJSON:     `{}`,
 						})
 					default:
 						return nil

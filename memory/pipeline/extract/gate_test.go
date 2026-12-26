@@ -139,123 +139,98 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 	}
 
 	for _, tc := range modes {
-		for _, schemaVer := range []uint32{model.SingleHopSchemaVersion, 1} {
-			subName := tc.name + "_v2"
-			if schemaVer == 1 {
-				subName = tc.name + "_v1"
+		t.Run("PreHTTP_"+tc.name, func(t *testing.T) {
+			st := openTestStore(t)
+			cfg := makeCfg()
+			repo := model.NewRepositoryID()
+			obs := makeObsID(0x51)
+			rec := makeReceiptID(0x51)
+			suppHash := strings.Repeat("a", 64)
+			delAtom := model.NewAtomID()
+
+			if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+				seedRepoRow(t, tx, repo, 10, false, false)
+				seedSourceSurface(t, tx, obs, rec, repo, 9_000, "Private repo secret token", &suppHash)
+				seedActiveAtom(t, tx, repo, model.AtomKindFact, "Retry policy",
+					"Use bounded exponential retry backoff on transient errors", 5_000, obs)
+
+				refs := []string{obs.String()}
+				if tc.name == "object_deletions" {
+					refs = append(refs, delAtom.String())
+				}
+				ep := makeClosedEpisode(&repo)
+				d := makeAtomDraft(repo, model.AtomKindFact, "Retry policy",
+					"Use bounded exponential retry backoff in workers", obs.String())
+				cands := []model.SemanticCandidate{{
+					Kind:        model.CandidateKindAtomProposal,
+					AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d},
+				}}
+				dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(true), boolPtr(false), refs, cands)
+				seedEpisodeAndDigest(t, tx, ep, dig)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
 			}
-			t.Run("PreHTTP_"+subName, func(t *testing.T) {
-				st := openTestStore(t)
-				cfg := makeCfg()
-				repo := model.NewRepositoryID()
-				obs := makeObsID(0x51)
-				rec := makeReceiptID(0x51)
-				suppHash := strings.Repeat("a", 64)
-				delAtom := model.NewAtomID()
 
-				if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-					seedRepoRow(t, tx, repo, 10, false, false)
-					seedSourceSurface(t, tx, obs, rec, repo, 9_000, "Private repo secret token", &suppHash)
-					seedActiveAtom(t, tx, repo, model.AtomKindFact, "Retry policy",
-						"Use bounded exponential retry backoff on transient errors", 5_000, obs)
-
-					refs := []string{obs.String()}
-					if tc.name == "object_deletions" {
-						refs = append(refs, delAtom.String())
+			var embedCalls atomic.Int32
+			embClient := &fakeEmbeddingClient{
+				model: "embed-test",
+				dim:   4,
+				fn: func(_ context.Context, texts []string) ([][]float32, error) {
+					embedCalls.Add(1)
+					out := make([][]float32, len(texts))
+					for i := range texts {
+						out[i] = []float32{1, 0, 0, 0}
 					}
-					ep := makeClosedEpisode(&repo)
-					var cands []model.SemanticCandidate
-					if schemaVer >= model.SingleHopSchemaVersion {
-						d := makeAtomDraft(repo, model.AtomKindFact, "Retry policy",
-							"Use bounded exponential retry backoff in workers", obs.String())
-						cands = []model.SemanticCandidate{{
-							Kind:        model.CandidateKindAtomProposal,
-							AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d},
-						}}
-					}
-					dig := makeDigest(ep, schemaVer, u8Ptr(90), boolPtr(true), boolPtr(false), refs, cands)
-					seedEpisodeAndDigest(t, tx, ep, dig)
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+					return out, nil
+				},
+			}
+			client := &fakeSemanticClient{
+				reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
+					llm.AssetReconcileOutput, llm.Usage, error,
+				) {
+					return llm.AssetReconcileOutput{
+						Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}},
+					}, llm.Usage{Calls: 1}, nil
+				},
+			}
+			svc := extract.NewService(st, client, embClient, fixedClock(20_000))
 
-				var embedCalls atomic.Int32
-				embClient := &fakeEmbeddingClient{
-					model: "embed-test",
-					dim:   4,
-					fn: func(_ context.Context, texts []string) ([][]float32, error) {
-						embedCalls.Add(1)
-						out := make([][]float32, len(texts))
-						for i := range texts {
-							out[i] = []float32{1, 0, 0, 0}
-						}
-						return out, nil
-					},
-				}
-				client := &fakeSemanticClient{
-					extractFn: func(context.Context, llm.AssetExtractionInput, uint64, llm.AdmissionFunc) (
-						llm.AssetExtractionOutput, llm.Usage, error,
-					) {
-						return llm.AssetExtractionOutput{
-							Atoms: []llm.ProviderExtractedAtom{{
-								AtomKind: model.AtomKindFact,
-								Value: llm.ProviderAtomValue{
-									Subject:   "Retry policy",
-									Predicate: "requires",
-									Text:      "Use bounded exponential retry backoff in workers",
-								},
-								ApplicabilityExpr: model.ApplicabilityAlways(),
-								SupportingRefs:    []string{obs.String()},
-							}},
-						}, llm.Usage{Calls: 1}, nil
-					},
-					reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
-						llm.AssetReconcileOutput, llm.Usage, error,
-					) {
-						return llm.AssetReconcileOutput{
-							Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}},
-						}, llm.Usage{Calls: 1}, nil
-					},
-				}
-				svc := extract.NewService(st, client, embClient, fixedClock(20_000))
+			plannedBefore, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
+			if err != nil || len(plannedBefore) != 1 {
+				t.Fatalf("PlanJobs before block: len=%d err=%v", len(plannedBefore), err)
+			}
 
-				plannedBefore, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
-				if err != nil || len(plannedBefore) != 1 {
-					t.Fatalf("PlanJobs before block: len=%d err=%v", len(plannedBefore), err)
-				}
+			if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+				tc.apply(t, tx, repo, suppHash, delAtom)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 
-				if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-					tc.apply(t, tx, repo, suppHash, delAtom)
-					return nil
-				}); err != nil {
-					t.Fatal(err)
-				}
+			plannedAfter, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 21_000)
+			if err != nil || len(plannedAfter) != 0 {
+				t.Fatalf("expected 0 planned jobs after %s, got len=%d err=%v", tc.name, len(plannedAfter), err)
+			}
 
-				plannedAfter, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 21_000)
-				if err != nil || len(plannedAfter) != 0 {
-					t.Fatalf("expected 0 planned jobs after %s, got len=%d err=%v", tc.name, len(plannedAfter), err)
-				}
+			cur, err := svc.IsCurrent(ctx, plannedBefore[0])
+			if err != nil || cur {
+				t.Fatalf("expected IsCurrent=false after %s, got cur=%v err=%v", tc.name, cur, err)
+			}
 
-				cur, err := svc.IsCurrent(ctx, plannedBefore[0])
-				if err != nil || cur {
-					t.Fatalf("expected IsCurrent=false after %s, got cur=%v err=%v", tc.name, cur, err)
-				}
-
-				out, err := svc.Execute(ctx, plannedBefore[0], cfg, 22_000, nil)
-				if !errors.Is(err, extract.ErrBaseConflict) {
-					t.Fatalf("expected ErrBaseConflict after %s, got %v", tc.name, err)
-				}
-				if client.extractCalls.Load() != 0 || client.reconcileCalls.Load() != 0 || embedCalls.Load() != 0 {
-					t.Fatalf("expected 0 outbound calls after %s, got extract=%d reconcile=%d embed=%d",
-						tc.name, client.extractCalls.Load(), client.reconcileCalls.Load(), embedCalls.Load())
-				}
-				if out.CreatedProposals != 0 || countProposals(t, st) != 0 {
-					t.Fatalf("expected 0 committed proposals after %s, got out=%d db=%d",
-						tc.name, out.CreatedProposals, countProposals(t, st))
-				}
-			})
-		}
+			out, err := svc.Execute(ctx, plannedBefore[0], cfg, 22_000, nil)
+			if !errors.Is(err, extract.ErrBaseConflict) {
+				t.Fatalf("expected ErrBaseConflict after %s, got %v", tc.name, err)
+			}
+			if client.reconcileCalls.Load() != 0 || embedCalls.Load() != 0 {
+				t.Fatalf("expected 0 outbound calls after %s, got reconcile=%d embed=%d",
+					tc.name, client.reconcileCalls.Load(), embedCalls.Load())
+			}
+			if out.CreatedProposals != 0 || countProposals(t, st) != 0 {
+				t.Fatalf("expected 0 committed proposals after %s, got out=%d db=%d",
+					tc.name, out.CreatedProposals, countProposals(t, st))
+			}
+		})
 
 		t.Run("MidFlightDuringHTTP_"+tc.name, func(t *testing.T) {
 			st := openTestStore(t)
@@ -473,7 +448,7 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 		if _, err := svc.Execute(ctx, jobs[0], cfg, 22_000, nil); !errors.Is(err, extract.ErrBaseConflict) {
 			t.Fatalf("expected ErrBaseConflict after receipt suppression, got %v", err)
 		}
-		if client.extractCalls.Load() != 0 || client.reconcileCalls.Load() != 0 || countProposals(t, st) != 0 {
+		if client.reconcileCalls.Load() != 0 || countProposals(t, st) != 0 {
 			t.Fatalf("expected 0 calls & 0 proposals after receipt suppression")
 		}
 	})

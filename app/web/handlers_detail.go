@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"evertrace/app/governance"
-	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/storage/store"
 )
@@ -399,13 +398,6 @@ func (s *Server) handleReadObjectDetail(
 				badges = append(badges, LabeledBadge{Label: "支持", Value: suppState})
 			}
 
-			usageLedger := buildProcedureUsageLedger(rx, pr.RevisionID.String(), usageAfter)
-			negRows, _ := rx.ListProcedureNegativesByRevision(pr.RevisionID.String(), 16)
-			negs := make([]NegativeCardView, 0, len(negRows))
-			for _, nr := range negRows {
-				negs = append(negs, buildNegativeCardView(nr, frontier))
-			}
-
 			var suspendAct *SuspendActionView
 			if surface == "explorer" && isCur &&
 				(pubState == "active_probationary" || pubState == "active_stable" || pubState == "review_hold") {
@@ -449,8 +441,6 @@ func (s *Server) handleReadObjectDetail(
 					ShowProbationBanner: pubState != "" || suppState != "",
 					PublicationState:    pubState,
 					SupportState:        suppState,
-					Usage:               usageLedger,
-					Negatives:           negs,
 				},
 				ShowDetailContentButtons: true,
 				ShowRevisionsButton:      true,
@@ -610,86 +600,6 @@ func (s *Server) handleReadObjectDetail(
 			selection = map[string]any{
 				"key": vm.Item.StableKey, "revision": p.ProposalRevisionID.String(),
 				"object": p.ProposalID.String(), "kind": objKind, "surface": surface,
-			}
-
-		case "procedure_negative_evidence":
-			row, err := lookupNegativeEvidenceByRef(rx, target)
-			if err != nil || row == nil || row.NegativeEvidenceID != target {
-				return err
-			}
-			allowed, aErr := isNegativeEvidenceReadableTx(rx, row)
-			if aErr != nil || !allowed {
-				return aErr
-			}
-			var ev model.ProcedureNegativeEvidence
-			_ = codec.UnmarshalStrict([]byte(row.PayloadJSON), &ev)
-			vm = DetailData{
-				Item: &DetailItemView{
-					StableKey:   row.NegativeEvidenceID,
-					ObjectRef:   row.NegativeEvidenceID,
-					RevisionRef: row.NegativeEvidenceID,
-					DisplayRef:  row.NegativeEvidenceID,
-					ExportRef:   row.NegativeEvidenceID,
-					ObjectKind:  objKind,
-				},
-				Detail: &DetailMetaView{State: "ready"},
-				Semantic: &SemanticContentView{
-					Kind: "procedure_negative",
-					ProcedureNegative: &NegativeEvidenceDetailView{
-						Card:                buildNegativeCardView(*row, frontier),
-						ProcedureRevisionID: row.ProcedureRevisionID,
-						EvidenceRefs:        append([]string(nil), ev.EvidenceRefs...),
-					},
-				},
-			}
-			selection = map[string]any{
-				"key": row.NegativeEvidenceID, "revision": row.NegativeEvidenceID,
-				"object": row.NegativeEvidenceID, "kind": objKind, "surface": surface,
-			}
-
-		case "procedure_negative_review":
-			row, err := lookupNegativeEvidenceByRef(rx, target)
-			if err != nil || row == nil {
-				return err
-			}
-			allowed, aErr := isNegativeEvidenceReadableTx(rx, row)
-			if aErr != nil || !allowed {
-				return aErr
-			}
-			parsedRevID, parsedStatus, reason, createdPtr := parseNegativeReviewJSON(row.LatestReviewJSON)
-			revID := target
-			if row.LatestReviewID != nil && *row.LatestReviewID != "" {
-				revID = *row.LatestReviewID
-			} else if parsedRevID != "" {
-				revID = parsedRevID
-			}
-			status := row.ReviewStatus
-			if status == "" {
-				status = parsedStatus
-			}
-			vm = DetailData{
-				Item: &DetailItemView{
-					StableKey:   revID,
-					ObjectRef:   revID,
-					RevisionRef: revID,
-					DisplayRef:  revID,
-					ExportRef:   revID,
-					ObjectKind:  objKind,
-				},
-				Detail: &DetailMetaView{State: "ready"},
-				Semantic: &SemanticContentView{
-					Kind: "procedure_negative_review",
-					ProcedureNegativeReview: &NegativeReviewDetailView{
-						ReviewEventID:      revID,
-						Status:             status,
-						Reason:             reason,
-						NegativeEvidenceID: row.NegativeEvidenceID,
-						CreatedAtUS:        createdPtr,
-					},
-				},
-			}
-			selection = map[string]any{
-				"key": revID, "revision": revID, "object": revID, "kind": objKind, "surface": surface,
 			}
 		}
 		return nil

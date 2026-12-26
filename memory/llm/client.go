@@ -271,27 +271,6 @@ func (c *HTTPSemanticClient) DeriveEpisodeSummary(
 	return summary, usage, nil
 }
 
-func (c *HTTPSemanticClient) ExtractAssets(
-	ctx context.Context,
-	in AssetExtractionInput,
-	maxOut uint64,
-	admit AdmissionFunc,
-) (AssetExtractionOutput, Usage, error) {
-	inputJSON, err := encodeCompactJSON(in)
-	if err != nil {
-		return AssetExtractionOutput{}, Usage{}, ErrSchema
-	}
-	content, usage, err := c.completeJSON(ctx, PromptAssetExtraction, inputJSON, maxOut, admit)
-	if err != nil {
-		return AssetExtractionOutput{}, usage, err
-	}
-	out, err := ParseAssetExtractionOutput(content)
-	if err != nil {
-		return AssetExtractionOutput{}, usage, err
-	}
-	return out, usage, nil
-}
-
 func (c *HTTPSemanticClient) ReconcileAssets(
 	ctx context.Context,
 	in AssetReconcileInput,

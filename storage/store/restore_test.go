@@ -496,22 +496,6 @@ func TestRestoreOfflineCompletesPreExistingIncompleteScopePurges(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			if err := tx.UpsertRecallNeed(RecallNeed{
-				RecallNeedID:      needID,
-				RevisionID:        "nrev:" + needID,
-				SessionID:         sessID,
-				ExecutionLaneID:   "lane:" + sessID,
-				TaskID:            "task:" + sessID,
-				WorkstreamID:      "ws:" + sessID,
-				EpisodeRevisionID: "ep:" + sessID,
-				RepositoryID:      &rid,
-				ObligationState:   "active",
-				DeliveryState:     "claimed_for_boundary",
-				AgentResponse:     "retrieval_claimed",
-				PayloadJSON:       `{}`,
-			}); err != nil {
-				return err
-			}
 			return nil
 		}
 
@@ -591,9 +575,6 @@ func TestRestoreOfflineCompletesPreExistingIncompleteScopePurges(t *testing.T) {
 	if restoreRes.ResetLeasedJobs != 1 {
 		t.Fatalf("ResetLeasedJobs = %d, want 1 (only survivor job)", restoreRes.ResetLeasedJobs)
 	}
-	if restoreRes.DowngradedRecallBoundaries != 1 {
-		t.Fatalf("DowngradedRecallBoundaries = %d, want 1 (only survivor recall need)", restoreRes.DowngradedRecallBoundaries)
-	}
 
 	restored, err := Open(targetDataDir)
 	if err != nil {
@@ -640,7 +621,6 @@ func TestRestoreOfflineCompletesPreExistingIncompleteScopePurges(t *testing.T) {
 				{"atoms", `SELECT COUNT(*) FROM atoms WHERE repository_id = ?`, []any{c.repoID}},
 				{"search_docs", `SELECT COUNT(*) FROM search_docs WHERE repository_id = ?`, []any{c.repoID}},
 				{"search_vectors", `SELECT COUNT(*) FROM search_vectors WHERE doc_id = ?`, []any{c.atomRevID}},
-				{"recall_needs", `SELECT COUNT(*) FROM recall_needs WHERE repository_id = ?`, []any{c.repoID}},
 			}
 			for _, chk := range checks {
 				cnt, err := querySingleInt64(rx.Conn(), chk.query, chk.args...)
@@ -685,10 +665,6 @@ func TestRestoreOfflineCompletesPreExistingIncompleteScopePurges(t *testing.T) {
 		survJob, err := rx.GetJob("job:survivor")
 		if err != nil || survJob.State != "queued" || survJob.LeaseUntilUS != nil {
 			t.Fatalf("surviving job = %+v (err=%v), want queued/nil", survJob, err)
-		}
-		survNeed, err := rx.GetRecallNeed("need:survivor")
-		if err != nil || survNeed.DeliveryState != "presentation_unknown" {
-			t.Fatalf("surviving recall need = %+v (err=%v), want presentation_unknown", survNeed, err)
 		}
 
 		fkStmt, _, err := rx.Conn().Prepare(`PRAGMA foreign_key_check`)
@@ -925,7 +901,7 @@ func TestRestoreOfflineRaisesObjectDeletionWatermarkForPendingRows(t *testing.T)
 			t.Fatalf("close cand store: %v", err)
 		}
 
-		if _, _, _, _, err := prepareCandidateDB(dbPath, nil, nil); err != nil {
+		if _, _, _, err := prepareCandidateDB(dbPath, nil, nil); err != nil {
 			t.Fatalf("prepareCandidateDB(ledger=nil): %v", err)
 		}
 

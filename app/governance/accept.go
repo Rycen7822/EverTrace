@@ -286,7 +286,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 		nowUS = original.CreatedAtUS
 	}
 
-	auditID, err := revNewAuditID()
+	auditID, err := store.NewGovernanceAuditID()
 	if err != nil {
 		return nil, err
 	}
@@ -786,7 +786,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 		AcceptedRevRef:     accepted.ProposalRevisionID.String(),
 		MaterializedRef:    materializedRef,
 	}
-	if _, err := govInsertAuditEvent(tx, auditID, req.RequestID.String(), "web_user", actionName, string(original.TargetKind), original.ProposalID.String(), &reviewDigestHex, nowUS, auditPayload); err != nil {
+	if _, err := tx.InsertGovernanceAuditPayload(auditID, req.RequestID.String(), "web_user", actionName, string(original.TargetKind), original.ProposalID.String(), &reviewDigestHex, nowUS, auditPayload); err != nil {
 		return nil, err
 	}
 

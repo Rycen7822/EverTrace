@@ -201,15 +201,6 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 				}
 			}
 		}
-		negs, err := rx.ListProcedureNegativesByRevision(rev, 16)
-		if err == nil {
-			for _, n := range negs {
-				if ok, aErr := rx.IsScopeReadable(derefStr(n.RepositoryID), derefStr(n.WorktreeID), n.TaskID); aErr != nil || !ok {
-					continue
-				}
-				addLink(n.NegativeEvidenceID, "procedure_negative_evidence")
-			}
-		}
 		return nil
 	}); err != nil {
 		if err == store.ErrConflict {
@@ -306,8 +297,6 @@ func inferKindFromRef(ref string) string {
 		return "revision_proposal_revision"
 	case strings.HasPrefix(ref, "ep:"):
 		return "work_episode"
-	case strings.HasPrefix(ref, "pneg:"):
-		return "procedure_negative_evidence"
 	default:
 		return "atom_revision"
 	}
@@ -316,8 +305,8 @@ func inferKindFromRef(ref string) string {
 func isOpenableKind(kind string) bool {
 	switch kind {
 	case "atom_revision", "procedure_revision", "core_membership", "semantic_digest",
-		"revision_proposal_revision", "work_episode", "procedure_negative_evidence",
-		"procedure_negative_review", "source_receipt", "source_observation":
+		"revision_proposal_revision", "work_episode",
+		"source_receipt", "source_observation":
 		return true
 	default:
 		return false
@@ -525,18 +514,6 @@ func checkRecordTargetAccessTx(rx *store.ReadTx, ref, rev string) (revRec *check
 	return revRec, revFound, false, nil
 }
 
-func checkNegativeEvidenceAccessTx(rx *store.ReadTx, id string) (found, denied bool, err error) {
-	row, err := lookupNegativeEvidenceByRef(rx, id)
-	if err != nil || row == nil {
-		return false, false, err
-	}
-	ok, aErr := isNegativeEvidenceReadableTx(rx, row)
-	if aErr != nil {
-		return false, false, aErr
-	}
-	return true, !ok, nil
-}
-
 func checkSourceRootAccessTx(rx *store.ReadTx, ref, rev string) (revRec *checkedRecord, found, denied bool, err error) {
 	revRec, found, denied, err = checkRecordTargetAccessTx(rx, ref, rev)
 	if err != nil || denied {
@@ -554,21 +531,6 @@ func checkSourceRootAccessTx(rx *store.ReadTx, ref, rev string) (revRec *checked
 		}
 		found = true
 	}
-	for _, id := range []string{rev, ref} {
-		if id == "" {
-			continue
-		}
-		nFound, nDenied, nErr := checkNegativeEvidenceAccessTx(rx, id)
-		if nErr != nil {
-			return nil, false, false, nErr
-		}
-		if nDenied {
-			return nil, true, true, nil
-		}
-		if nFound {
-			found = true
-		}
-	}
 	return revRec, found, false, nil
 }
 
@@ -585,14 +547,7 @@ func isLinkedTargetReadableTx(rx *store.ReadTx, targetRef string) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	if denied {
-		return false, nil
-	}
-	_, nDenied, err := checkNegativeEvidenceAccessTx(rx, targetRef)
-	if err != nil {
-		return false, err
-	}
-	return !nDenied, nil
+	return !denied, nil
 }
 
 func resolveLineageTarget(ref string) (kind, objectID string) {

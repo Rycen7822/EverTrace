@@ -328,7 +328,6 @@ func TestConstraintKleene3ValuedAndLLMSanitizer(t *testing.T) {
 func TestAtomMatrixNormativeKeyAndFutureCue(t *testing.T) {
 	obs := SourceObservationIDFromDigest([32]byte{9})
 	repo := NewRepositoryID()
-	task := NewTaskID()
 	propID := NewRevisionProposalID()
 	propRev := NewRevisionID()
 	supportRev := NewRevisionID()
@@ -403,27 +402,6 @@ func TestAtomMatrixNormativeKeyAndFutureCue(t *testing.T) {
 	badSupported.Authority = AuthorityObjectiveEvidence
 	if err := badSupported.Validate(); err != nil {
 		t.Fatalf("ObjectiveEvidence Supported atom failed: %v", err)
-	}
-
-	cueAtom := a1
-	cueAtom.Scope = TaskScope(task)
-	cueAtom.UserAuthorizationProvenance = &UserAuthorizationProvenance{
-		Mode: UserAuthWebAcceptance, UserSourceObservationRef: obs,
-		SourceMessageHash: [32]byte{1}, ExactValueHash: valHash,
-		AuthorizedScopeCeiling: TaskScope(task), AcceptanceEventRef: &accRef,
-	}
-	cueAtom.ApplicabilityExpr = ApplicabilityConstraint(ConstraintEq(FieldPhaseKind, TextValue("verify")))
-	cueAtom.FutureCueLifecycleExprs = &FutureCueLifecycleExprs{
-		SuppressExpr: ConstraintEq(FieldVerifierState, TextValue("passed")),
-		ResolveExpr:  ConstraintEq(FieldPhaseKind, TextValue("deliver")),
-	}
-	cueAtom.SupportsRevisionRefs = nil
-	contract, diag, ok := CompileAtomFutureCue(cueAtom, true, nil, 10)
-	if !ok || diag != "" {
-		t.Fatalf("CompileAtomFutureCue failed: diag=%s", diag)
-	}
-	if contract.EvaluateMatch(ConstraintState{Bindings: []ConstraintBinding{{Field: FieldPhaseKind, Value: TextValue("verify")}}}, nil) != TruthTrue {
-		t.Fatal("expected contract match true")
 	}
 }
 

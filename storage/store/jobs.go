@@ -247,17 +247,6 @@ func (tx *Tx) LeaseNextJob(nowUS, leaseUntilUS int64, kinds []string) (*Job, err
 	return tx.GetJob(jobID)
 }
 
-func (tx *Tx) FailIncompatibleQueuedJobs(activeConfigHash [32]byte, terminalJSON string) (int, error) {
-	if err := execSQL(tx.conn, `
-		UPDATE jobs
-		SET state = 'failed', terminal_json = ?, lease_until_us = NULL, updated_seq = ?
-		WHERE state = 'queued' AND config_hash <> ?
-	`, terminalJSON, tx.seq, activeConfigHash[:]); err != nil {
-		return 0, err
-	}
-	return int(tx.conn.Changes()), nil
-}
-
 func (tx *Tx) ResetLeasedJobsToQueued() (int, error) {
 	if err := execSQL(tx.conn, `
 		UPDATE jobs

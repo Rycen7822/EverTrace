@@ -1188,34 +1188,6 @@ func TestExportFullTaskRepositoryClosureAccessGates(t *testing.T) {
 			},
 		},
 		{
-			name:        "work_attempts_repo",
-			taskPayload: func(model.RepositoryID, model.WorktreeID) string { return `{}` },
-			linkFn: func(repoID model.RepositoryID, _ model.WorktreeID) func(*store.Tx, model.TaskID, int64) error {
-				return func(tx *store.Tx, taskID model.TaskID, _ int64) error {
-					rStr := repoID.String()
-					return tx.UpsertWorkAttempt(store.WorkAttempt{
-						RevisionID: opsMustRevisionID(t).String(), AttemptID: model.NewAttemptID().String(),
-						IsCurrent: true, TaskID: taskID.String(), WorkstreamID: model.NewWorkstreamID().String(),
-						RepositoryID: &rStr, LifecycleStatus: "active", PayloadJSON: `{}`,
-					})
-				}
-			},
-		},
-		{
-			name:        "work_attempts_worktree",
-			taskPayload: func(model.RepositoryID, model.WorktreeID) string { return `{}` },
-			linkFn: func(_ model.RepositoryID, wtID model.WorktreeID) func(*store.Tx, model.TaskID, int64) error {
-				return func(tx *store.Tx, taskID model.TaskID, _ int64) error {
-					wStr := wtID.String()
-					return tx.UpsertWorkAttempt(store.WorkAttempt{
-						RevisionID: opsMustRevisionID(t).String(), AttemptID: model.NewAttemptID().String(),
-						IsCurrent: true, TaskID: taskID.String(), WorkstreamID: model.NewWorkstreamID().String(),
-						RepositoryID: nil, WorktreeID: &wStr, LifecycleStatus: "active", PayloadJSON: `{}`,
-					})
-				}
-			},
-		},
-		{
 			name: "scope_memberships_repo_instance_id",
 			taskPayload: func(repoID model.RepositoryID, _ model.WorktreeID) string {
 				return fmt.Sprintf(`{"scope_memberships":[{"repository_instance_id":%q}]}`, repoID.String())

@@ -253,7 +253,7 @@ func (s *ReviewService) revRunAuthoredProposalTx(
 		step.audit.Kind = action
 		step.audit.ProposalID = sub.Proposal.ProposalID.String()
 		step.audit.ProposalRevisionID = sub.Proposal.ProposalRevisionID.String()
-		if _, err := govInsertAuditEvent(tx, auditID, reqID.String(), "web_user", action, targetKind, sub.Proposal.ProposalID.String(), nil, nowUS, step.audit); err != nil {
+		if _, err := tx.InsertGovernanceAuditPayload(auditID, reqID.String(), "web_user", action, targetKind, sub.Proposal.ProposalID.String(), nil, nowUS, step.audit); err != nil {
 			return nil, err
 		}
 		return &ReviewActionResult{
@@ -266,7 +266,7 @@ func (s *ReviewService) revRunAuthoredProposalTx(
 
 func (s *ReviewService) revNewAuthoredObservation(schemaTag string, reqID model.RequestID, extra string) (nowUS int64, auditID string, obsID model.SourceObservationID, err error) {
 	nowUS = s.revNowUS()
-	auditID, err = revNewAuditID()
+	auditID, err = store.NewGovernanceAuditID()
 	if err != nil {
 		return 0, "", "", err
 	}

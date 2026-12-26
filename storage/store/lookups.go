@@ -30,22 +30,6 @@ func scanCoreMembership(stmt *sqlite3.Stmt) CoreMembership {
 	}
 }
 
-func scanProcedureNegativeEvidence(stmt *sqlite3.Stmt) ProcedureNegativeEvidence {
-	return ProcedureNegativeEvidence{
-		NegativeEvidenceID:  stmt.ColumnText(0),
-		ProcedureRevisionID: stmt.ColumnText(1),
-		TaskID:              stmt.ColumnText(2),
-		RepositoryID:        scanNullText(stmt, 3),
-		WorktreeID:          scanNullText(stmt, 4),
-		Level:               stmt.ColumnText(5),
-		ReviewStatus:        stmt.ColumnText(6),
-		LatestReviewID:      scanNullText(stmt, 7),
-		UpdatedSeq:          stmt.ColumnInt64(8),
-		PayloadJSON:         stmt.ColumnText(9),
-		LatestReviewJSON:    scanNullText(stmt, 10),
-	}
-}
-
 func scanGovernanceAuditEvent(stmt *sqlite3.Stmt) GovernanceAuditEvent {
 	return GovernanceAuditEvent{
 		AuditID:      stmt.ColumnText(0),
@@ -193,44 +177,6 @@ func (r *ReadTx) GetSourceRecordByRef(ref, rev string) (*SourceRecord, error) {
 		return nil, err
 	}
 	return &rec, nil
-}
-
-func (r *ReadTx) ListProcedureNegativesByRevision(procRevID string, limit int) ([]ProcedureNegativeEvidence, error) {
-	if procRevID == "" {
-		return []ProcedureNegativeEvidence{}, nil
-	}
-	if limit <= 0 {
-		limit = 16
-	}
-	return queryAll(r.conn, `
-		SELECT negative_evidence_id, procedure_revision_id, task_id, repository_id, worktree_id,
-		       level, review_status, latest_review_id, updated_seq, payload_json, latest_review_json
-		FROM procedure_negative_evidence
-		WHERE procedure_revision_id = ?
-		ORDER BY updated_seq DESC, negative_evidence_id DESC
-		LIMIT ?
-	`, func(stmt *sqlite3.Stmt) (ProcedureNegativeEvidence, error) {
-		return scanProcedureNegativeEvidence(stmt), nil
-	}, procRevID, int64(limit))
-}
-
-func (r *ReadTx) GetNegativeEvidenceByRef(id string) (*ProcedureNegativeEvidence, error) {
-	if id == "" {
-		return nil, ErrNotFound
-	}
-	row, err := queryOne(r.conn, `
-		SELECT negative_evidence_id, procedure_revision_id, task_id, repository_id, worktree_id,
-		       level, review_status, latest_review_id, updated_seq, payload_json, latest_review_json
-		FROM procedure_negative_evidence
-		WHERE negative_evidence_id = ? OR latest_review_id = ?
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (ProcedureNegativeEvidence, error) {
-		return scanProcedureNegativeEvidence(stmt), nil
-	}, id, id)
-	if err != nil {
-		return nil, err
-	}
-	return &row, nil
 }
 
 func (r *ReadTx) ListActiveAdmittedWorktrees(worktreeID string) ([]AdmittedWorktree, error) {

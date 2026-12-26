@@ -939,19 +939,6 @@ func TestAll29RoutesMatrix(t *testing.T) {
 		t.Fatalf("/api/proposal-disposition unexpected status: %d", c)
 	}
 
-	negID := "pneg:" + newUUIDv7String()
-	c, _, _ = env.postJSON(cookie, csrf, "/api/negative-revision", map[string]any{
-		"request_id": newUUIDv7String(), "negative_evidence_id": negID, "review_revision": newUUIDv7String(), "frontier": "1",
-	})
-	if c != 200 {
-		t.Fatalf("/api/negative-revision failed: %d", c)
-	}
-	c, _, _ = env.postJSON(cookie, csrf, "/api/negative-review", map[string]any{
-		"request_id": newUUIDv7String(), "negative_evidence_id": negID, "review_revision": newUUIDv7String(), "frontier": "1", "decision": "dismiss_attribution",
-	})
-	if c != 200 {
-		t.Fatalf("/api/negative-review failed: %d", c)
-	}
 	c, _, _ = env.postJSON(cookie, csrf, "/api/procedure-suspend", map[string]any{
 		"request_id": newUUIDv7String(), "revision": testProcRevA, "frontier": "1",
 	})

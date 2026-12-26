@@ -1722,10 +1722,6 @@ func TestMaintenanceWakeMemoryRejectsPurgedWorktreeAndTaskClosure(t *testing.T) 
 			taskID: "task:01984000-0000-7000-8000-000000000103", purged: true,
 		},
 		{
-			name: "purged_task_att_wt", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
-			taskID: "task:01984000-0000-7000-8000-000000000104", purged: true,
-		},
-		{
 			name: "purged_task_binding", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
 			taskID: "task:01984000-0000-7000-8000-000000000105", purged: true,
 		},
@@ -1813,14 +1809,6 @@ func TestMaintenanceWakeMemoryRejectsPurgedWorktreeAndTaskClosure(t *testing.T) 
 						SourceWatermark: 1, SemanticWatermark: 1, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
 						PayloadJSON: `{}`,
 					}, "sess-wake-purged"); err != nil {
-						return err
-					}
-				case "purged_task_att_wt":
-					if err := tx.UpsertWorkAttempt(store.WorkAttempt{
-						RevisionID: model.NewRevisionID().String(), AttemptID: "att:" + model.NewRevisionID().String(),
-						IsCurrent: true, TaskID: tStr, WorkstreamID: model.NewWorkstreamID().String(),
-						WorktreeID: &wPurg, LifecycleStatus: "failed", PayloadJSON: `{}`,
-					}); err != nil {
 						return err
 					}
 				case "purged_task_binding":
@@ -2082,7 +2070,7 @@ func TestMaintenancePurgePreviewAndExecuteEnforceSixTableTaskClosureBlockers(t *
 		}
 	})
 
-	for _, mode := range []string{"work_bindings", "scope_memberships", "work_artifacts", "other_already_purged"} {
+	for _, mode := range []string{"work_bindings", "scope_memberships", "other_already_purged"} {
 		t.Run("cross_scope_"+mode, func(t *testing.T) {
 			env := newOpsTestEnv(t)
 			nowUS := env.nowUS()
@@ -2142,21 +2130,6 @@ func TestMaintenancePurgePreviewAndExecuteEnforceSixTableTaskClosureBlockers(t *
 						`, r2Str, nowUS); err != nil {
 							return err
 						}
-					}
-				case "work_artifacts":
-					if err := tx.UpsertWorkArtifact(store.WorkArtifact{
-						RevisionID: model.NewRevisionID().String(), WorkArtifactID: "wart:cross-1",
-						IsCurrent: true, PayloadStatus: "inline", RepositoryID: &r1Str, TaskID: &tStr,
-						CreatedAtUS: nowUS, PayloadJSON: `{}`,
-					}); err != nil {
-						return err
-					}
-					if err := tx.UpsertWorkArtifact(store.WorkArtifact{
-						RevisionID: model.NewRevisionID().String(), WorkArtifactID: "wart:cross-2",
-						IsCurrent: true, PayloadStatus: "inline", RepositoryID: &r2Str, TaskID: &tStr,
-						CreatedAtUS: nowUS, PayloadJSON: `{}`,
-					}); err != nil {
-						return err
 					}
 				}
 				return nil

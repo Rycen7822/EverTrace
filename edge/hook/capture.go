@@ -4,16 +4,12 @@ package hook
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"os"
 	"time"
 	"unicode/utf8"
 
-	"evertrace/core/buildinfo"
-	"evertrace/edge/ipc"
 	"evertrace/edge/jsonscan"
-	"evertrace/core/model"
 	"evertrace/edge/shelllex"
 	"evertrace/edge/wire"
 	"evertrace/edge/wire/agy"
@@ -80,34 +76,6 @@ func dispatchCaptureInput(
 	isPreTool := input.EventKind == "pre_tool_use"
 	if (hostKind == wire.HostPi || hostKind == wire.HostAgy) && isPreTool && snap.RecoveryGate == wire.RecoveryGateActive {
 		return dispatchCapturePretoolRecovery(hostKind, snap, input.Payload, started, out)
-	}
-	if hostKind == wire.HostCodex && isPreTool && input.Lifecycle != nil {
-		if cue, ok := selectCodexRecallCue(
-			snap,
-			hostKind,
-			input.SessionID,
-			input.Lifecycle.HostLaneKey,
-			input.AdapterManifestRef,
-			true,
-		); ok {
-			modelCue, err := ipc.FromWireCue(cue)
-			if err == nil {
-				remaining := recallCueTimeout - time.Since(started)
-				if remaining >= time.Millisecond {
-					cueBytes, err := wire.RenderRecallCueContext()
-					if err == nil {
-						ctx, cancel := context.WithTimeout(context.Background(), remaining)
-						defer cancel()
-						if client, err := ipc.Connect(ctx, snap.RecoverySocketPath, buildinfo.Version, ipc.ClientHook, remaining); err == nil {
-							defer client.Close()
-							_, _ = client.RecallCueSession(ctx, modelCue, func(model.RecallCueSnapshot) ipc.PresentationAttemptState {
-								return emitRecallBytes(out, cueBytes)
-							})
-						}
-					}
-				}
-			}
-		}
 	}
 	return nil
 }

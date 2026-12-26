@@ -194,6 +194,7 @@ func TestThreeLLMWireProtocolsTruncationOversizeRedirectAndSanitization(t *testi
 
 	t.Run("lenient_json_and_constraint_whitelist", func(t *testing.T) {
 		raw := "```json\n" + `{
+			"completeness": "complete",
 			"atoms": [{
 				"atom_kind": "FACT",
 				"value": {
@@ -205,9 +206,9 @@ func TestThreeLLMWireProtocolsTruncationOversizeRedirectAndSanitization(t *testi
 				"supporting_refs": ["obs:1"]
 			}]
 		}` + "\n```"
-		parsed, err := llm.ParseAssetExtractionOutput(raw)
+		parsed, err := llm.ParseEpisodeSummaryOutput(raw)
 		if err != nil || len(parsed.Atoms) != 1 {
-			t.Fatalf("ParseAssetExtractionOutput lenient markdown fence failed: parsed=%+v err=%v", parsed, err)
+			t.Fatalf("ParseEpisodeSummaryOutput lenient markdown fence failed: parsed=%+v err=%v", parsed, err)
 		}
 		if parsed.Atoms[0].AtomKind != model.AtomKindFact {
 			t.Fatalf("expected normalized AtomKindFact, got %s", parsed.Atoms[0].AtomKind)

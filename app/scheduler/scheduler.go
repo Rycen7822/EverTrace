@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"evertrace/core/config"
-	"evertrace/core/model"
 	"evertrace/hosts/importer"
 	"evertrace/memory/forgetting"
 	"evertrace/memory/llm"
@@ -18,7 +17,6 @@ import (
 	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/segment"
 	"evertrace/memory/pipeline/synthesis"
-	"evertrace/memory/procedure"
 	"evertrace/storage/store"
 )
 
@@ -41,7 +39,6 @@ type Scheduler struct {
 	catalog    importer.CatalogSyncer
 	importer   importer.SessionImporter
 	inventory  importer.InventoryScanner
-	procedure  *procedure.Service
 	cas        segment.CASReader
 
 	captureAdmission   CaptureAdmissionFunc
@@ -56,7 +53,6 @@ type Scheduler struct {
 	backupOptsFn       func(job store.Job) store.BackupOptions
 	customHandlers     map[string]JobExecutor
 	llmJobOverride     LLMJobHook
-	recallNotify       chan<- struct{}
 
 	idle     *IdleTracker
 	backfill *EmbeddingBackfillCoordinator
@@ -74,8 +70,6 @@ type Scheduler struct {
 	runMu   sync.Mutex
 	running bool
 	loopEnd chan struct{}
-
-	lastFrontier atomic.Int64
 }
 
 func New(opts Options) (*Scheduler, error) {
@@ -118,7 +112,6 @@ func New(opts Options) (*Scheduler, error) {
 		catalog:            opts.Catalog,
 		importer:           opts.Importer,
 		inventory:          opts.Inventory,
-		procedure:          opts.Procedure,
 		cas:                opts.CAS,
 		captureAdmission:   opts.CaptureAdmission,
 		accessChecker:      opts.AccessChecker,
@@ -132,7 +125,6 @@ func New(opts Options) (*Scheduler, error) {
 		backupOptsFn:       opts.BackupOptions,
 		customHandlers:     custom,
 		llmJobOverride:     opts.LLMJobOverride,
-		recallNotify:       opts.RecallNotify,
 		idle:               NewIdleTracker(),
 		backfill:           NewEmbeddingBackfillCoordinator(),
 		wakeupCh:           make(chan struct{}, 1),
@@ -610,8 +602,6 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 		}
 	}
 
-	s.notifyRecallIfFrontierAdvanced(ctx)
-
 	return TickOutcome{
 		Progress:    progress,
 		NextWakeAt:  nextWakeAt,
@@ -808,9 +798,6 @@ func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, cfg con
 	case JobKindQuiescedBackupVer:
 		return s.executeQuiescedBackupVerifyJob(ctx, job)
 
-	case JobKindProcedurePromotion:
-		return s.executeProcedurePromotion(ctx, job, cfg, nowUS)
-
 	case JobKindCapabilityInventory:
 		return s.executeCapabilityInventory(ctx, job, nowUS)
 
@@ -830,32 +817,6 @@ func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, cfg con
 		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, nil
 	}
-}
-
-func (s *Scheduler) executeProcedurePromotion(ctx context.Context, job store.Job, cfg config.Config, nowUS int64) (Progress, error) {
-	if s.procedure == nil {
-		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
-		return Progress{Completed: 1}, nil
-	}
-	revID, err := model.ParseRevisionID(job.TargetRevision)
-	if err != nil {
-		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
-		return Progress{Completed: 1}, nil
-	}
-	threshold := cfg.Procedure.StableMinOutcomeSupported
-	cohorts, err := s.procedure.FindPromotionCohorts(ctx, threshold, nowUS, &revID, 1)
-	if err != nil {
-		_ = s.FinishJob(ctx, job, "failed", "source_unavailable", nil, s.clock.NowUS())
-		return Progress{Retryable: true}, nil
-	}
-	if len(cohorts) > 0 {
-		if _, err := s.procedure.PromoteProcedureFromCohort(ctx, revID, threshold, cohorts[0].UsageRevisionRefs, nowUS); err != nil {
-			_ = s.FinishJob(ctx, job, "failed", "stale_generation", nil, s.clock.NowUS())
-			return Progress{Completed: 1}, nil
-		}
-	}
-	_ = s.FinishJob(ctx, job, "succeeded", "completed", nil, s.clock.NowUS())
-	return Progress{Completed: 1}, nil
 }
 
 func (s *Scheduler) executeCapabilityInventory(
@@ -1073,31 +1034,6 @@ func (s *Scheduler) probeCaptureAdmission(ctx context.Context) (CaptureAdmission
 		return CaptureNormal, false
 	}
 	return s.captureAdmission(ctx)
-}
-
-func (s *Scheduler) notifyRecallIfFrontierAdvanced(ctx context.Context) {
-	if s.recallNotify == nil {
-		return
-	}
-	var seq int64
-	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		meta, err := rx.GetStoreMeta()
-		if err != nil {
-			return err
-		}
-		seq = meta.SeqCounter
-		return nil
-	}); err != nil {
-		return
-	}
-	prev := s.lastFrontier.Swap(seq)
-	if seq <= prev {
-		return
-	}
-	select {
-	case s.recallNotify <- struct{}{}:
-	default:
-	}
 }
 
 func hasPausedOptionalPending(jobs []store.Job) bool {

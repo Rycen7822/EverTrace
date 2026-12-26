@@ -83,7 +83,6 @@ type SemanticClient interface {
 	DetectSessionBoundaries(ctx context.Context, in BoundaryInput, maxOut uint64, admit AdmissionFunc) (BoundaryDecision, Usage, error)
 	CompressToolChunk(ctx context.Context, items []ToolPreCompressItem, admit AdmissionFunc) ([]CompressedToolItem, Usage, error)
 	DeriveEpisodeSummary(ctx context.Context, in EpisodeTrajectoryInput, admit AdmissionFunc) (EpisodeSummary, Usage, error)
-	ExtractAssets(ctx context.Context, in AssetExtractionInput, maxOut uint64, admit AdmissionFunc) (AssetExtractionOutput, Usage, error)
 	ReconcileAssets(ctx context.Context, in AssetReconcileInput, maxOut uint64, admit AdmissionFunc) (AssetReconcileOutput, Usage, error)
 	DistillProcedures(ctx context.Context, in ProcedureDistillInput, maxOut uint64, admit AdmissionFunc) (ProcedureDistillOutput, Usage, error)
 	CleanupDeepDream(ctx context.Context, in DeepDreamCleanupInput, admit AdmissionFunc) (DeepDreamCleanupOutput, Usage, error)

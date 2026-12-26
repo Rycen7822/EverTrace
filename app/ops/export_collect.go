@@ -907,68 +907,6 @@ func expDirectDependencies(
 			addAll(p.WorktreeLineageRefs, false)
 		}
 
-	case "work_attempt":
-		type attCols struct {
-			episodeID *string
-			resumesID *string
-		}
-		if cols, err := govQueryRow(conn,
-			`SELECT episode_id, resumes_from_attempt_id FROM work_attempts WHERE revision_id = ?`,
-			func(stmt *sqlite3.Stmt) (attCols, error) {
-				return attCols{episodeID: govNullText(stmt, 0), resumesID: govNullText(stmt, 1)}, nil
-			}, obj.RevisionID); err == nil {
-			addPtr(cols.episodeID, true)
-			addPtr(cols.resumesID, false)
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return nil, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-		var p govWorkAttemptPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			add(p.WorkstreamID, true)
-			addPtr(p.EpisodeID, true)
-			if err := addTask(p.TaskID); err != nil {
-				return nil, err
-			}
-			addRepoPtr(p.RepositoryInstanceID)
-			addRepoPtr(p.RepositoryID)
-			addPtr(p.WorktreeInstanceID, true)
-			addPtr(p.WorktreeID, true)
-			addPtr(p.ResumesFromAttemptID, false)
-			addAll(p.EvidenceRefs, false)
-			addAll(p.SourceObservationRef, false)
-			addAll(p.ResultEvidenceIDs, false)
-			addAll(p.WorkArtifactRefs, false)
-		}
-
-	case "work_artifact":
-		var p govWorkArtifactPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			if p.TaskID != nil {
-				if err := addTask(*p.TaskID); err != nil {
-					return nil, err
-				}
-			}
-			addPtr(p.EpisodeID, false)
-			addPtr(p.AttemptID, false)
-			addRepoPtr(p.RepositoryInstanceID)
-			addRepoPtr(p.RepositoryID)
-			addPtr(p.WorktreeInstanceID, true)
-			addPtr(p.WorktreeID, true)
-			addAll(p.SourceObservationRefs, false)
-			addAll(p.EvidenceRefs, false)
-		}
-
-	case "result_evidence":
-		if attID, err := govQueryRow(conn,
-			`SELECT attempt_id FROM result_evidence WHERE revision_id = ?`,
-			func(stmt *sqlite3.Stmt) (string, error) {
-				return stmt.ColumnText(0), nil
-			}, obj.RevisionID); err == nil {
-			add(attID, true)
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return nil, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-
 	case "work_binding":
 		if epID, err := govQueryRow(conn,
 			`SELECT episode_id FROM work_bindings WHERE revision_id = ?`,
@@ -1138,22 +1076,6 @@ var expTableSpecs = []expTableSpec{
 		miscGroup: true,
 	},
 	{
-		kind: "work_artifact",
-		query: `SELECT work_artifact_id, revision_id, is_current, repository_id, worktree_id, task_id,
-		               payload_status, NULL, NULL, updated_seq, payload_json, NULL
-		        FROM work_artifacts WHERE (work_artifact_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
-		hasIsCurrent: true,
-		miscGroup:    true,
-	},
-	{
-		kind: "work_attempt",
-		query: `SELECT attempt_id, revision_id, is_current, repository_id, worktree_id, task_id,
-		               lifecycle_status, NULL, NULL, updated_seq, payload_json, workstream_id
-		        FROM work_attempts WHERE (attempt_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
-		hasIsCurrent: true,
-		miscGroup:    true,
-	},
-	{
 		kind: "support_contract",
 		query: `SELECT support_contract_revision_id, support_contract_revision_id, 1, NULL, NULL, NULL,
 		               NULL, NULL, validation_state, updated_seq, contract_json, NULL
@@ -1161,15 +1083,6 @@ var expTableSpecs = []expTableSpec{
 		argCount:  1,
 		miscGroup: true,
 		depOnly:   true,
-	},
-	{
-		kind: "result_evidence",
-		query: `SELECT result_evidence_id, revision_id, is_current, NULL, NULL, NULL,
-		               completeness, NULL, NULL, updated_seq, payload_json, NULL
-		        FROM result_evidence WHERE (result_evidence_id = ? AND is_current = 1) OR revision_id = ? LIMIT 1`,
-		hasIsCurrent: true,
-		miscGroup:    true,
-		depOnly:      true,
 	},
 	{
 		kind: "work_binding",

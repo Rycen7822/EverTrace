@@ -239,39 +239,6 @@ func makeProcedureRow(
 	return proc, ev
 }
 
-func makeProcedureUsageRow(
-	procRevID string,
-	repo model.RepositoryID,
-	taskID model.TaskID,
-	stage model.ProcedureUsageStage,
-	outcome model.ProcedureTruth,
-	createdAtUS int64,
-) store.ProcedureUsage {
-	usageID := model.NewProcedureUsageID()
-	usageRevID := model.NewRevisionID()
-	repoStr := repo.String()
-	payload, _ := json.Marshal(struct {
-		Stage            model.ProcedureUsageStage `json:"stage"`
-		OutcomeSupported model.ProcedureTruth      `json:"outcome_supported"`
-		CreatedAtUS      int64                     `json:"created_at_us"`
-	}{
-		Stage:            stage,
-		OutcomeSupported: outcome,
-		CreatedAtUS:      createdAtUS,
-	})
-	return store.ProcedureUsage{
-		UsageRevisionID:     usageRevID.String(),
-		ProcedureUsageID:    usageID.String(),
-		ProcedureRevisionID: procRevID,
-		IsCurrent:           true,
-		TaskID:              taskID.String(),
-		WorkstreamID:        model.NewWorkstreamID().String(),
-		RepositoryID:        &repoStr,
-		OutcomeSupported:    string(outcome),
-		PayloadJSON:         string(payload),
-	}
-}
-
 func TestComputeFadeBpsCurveAndCaps(t *testing.T) {
 	t.Parallel()
 
@@ -363,10 +330,8 @@ func TestForgetting4Classes7ExemptionsAndLlmDisabled(t *testing.T) {
 	weakNoisyAtom := makeAtomRow(model.AtomKindClaim, model.AuthorityAgentInferred, model.RepositoryScope(repoID), t0)
 	weakSavedAtom := makeAtomRow(model.AtomKindClaim, model.AuthorityAgentInferred, model.RepositoryScope(repoID), t0+8*dayUS)
 
-	probNoPosProc, probNoPosState := makeProcedureRow(repoID, model.ProcedureActiveProbationary, t0+38*dayUS)
 	probIdleProc, probIdleState := makeProcedureRow(repoID, model.ProcedureActiveProbationary, t0+26*dayUS)
-	probFadeExecProc, probFadeExecState := makeProcedureRow(repoID, model.ProcedureActiveProbationary, t0+38*dayUS)
-	probRoutedOnlyProc, probRoutedOnlyState := makeProcedureRow(repoID, model.ProcedureActiveProbationary, t0+38*dayUS)
+	probRecentProc, probRecentState := makeProcedureRow(repoID, model.ProcedureActiveProbationary, t0+38*dayUS)
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		if err := tx.UpsertRepository(store.Repository{
@@ -440,31 +405,13 @@ func TestForgetting4Classes7ExemptionsAndLlmDisabled(t *testing.T) {
 			e store.ProcedureStateEvent
 		}{
 			{exemptStableProc, exemptStableState},
-			{probNoPosProc, probNoPosState},
 			{probIdleProc, probIdleState},
-			{probFadeExecProc, probFadeExecState},
-			{probRoutedOnlyProc, probRoutedOnlyState},
+			{probRecentProc, probRecentState},
 		} {
 			if err := tx.UpsertProcedure(pair.p); err != nil {
 				return err
 			}
 			if err := tx.UpsertProcedureStateEvent(pair.e); err != nil {
-				return err
-			}
-		}
-
-		for i := range 3 {
-			u := makeProcedureUsageRow(probNoPosProc.RevisionID, repoID, model.NewTaskID(), model.UsageStageAction, model.ProcTruthUnknown, t0+38*dayUS+int64(i)*hourUS)
-			if err := tx.UpsertProcedureUsage(u); err != nil {
-				return err
-			}
-		}
-		if err := tx.UpsertProcedureUsage(makeProcedureUsageRow(probFadeExecProc.RevisionID, repoID, model.NewTaskID(), model.UsageStageAction, model.ProcTruthUnknown, t0+39*dayUS)); err != nil {
-			return err
-		}
-		for i := range 3 {
-			u := makeProcedureUsageRow(probRoutedOnlyProc.RevisionID, repoID, model.NewTaskID(), model.UsageStageRouted, model.ProcTruthUnknown, t0+39*dayUS+int64(i)*hourUS)
-			if err := tx.UpsertProcedureUsage(u); err != nil {
 				return err
 			}
 		}
@@ -479,14 +426,22 @@ func TestForgetting4Classes7ExemptionsAndLlmDisabled(t *testing.T) {
 		t.Fatalf("seed unified store: %v", err)
 	}
 
-	for i := range 2 {
-		cnt, err := eng.IncrementProposalIgnore(ctx, ignoredAgentProp.ProposalID, ignoredAgentProp.ProposalRevisionID, t0+39*dayUS+int64(i))
-		if err != nil {
-			t.Fatalf("IncrementProposalIgnore: %v", err)
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		for i := range 2 {
+			pa, err := tx.RecordProposalAudit(ignoredAgentProp.ProposalID, ignoredAgentProp.ProposalRevisionID, 1, 0, t0+39*dayUS+int64(i))
+			if err != nil {
+				return err
+			}
+			if pa.DeepDreamIgnoreCount != int64(i+1) {
+				t.Fatalf("ignore count = %d, want %d", pa.DeepDreamIgnoreCount, i+1)
+			}
 		}
-		if cnt != int64(i+1) {
-			t.Fatalf("ignore count = %d, want %d", cnt, i+1)
-		}
+		return nil
+	}); err != nil {
+		t.Fatalf("RecordProposalAudit: %v", err)
+	}
+	if err := eng.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
 	}
 
 	for range 3 {
@@ -610,21 +565,15 @@ func TestForgetting4Classes7ExemptionsAndLlmDisabled(t *testing.T) {
 		t.Fatalf("strongAtom fade_bps = %d, want [7000, 10000)", ent.FadeMultiplierBPS)
 	}
 
-	if ent, ok := ov.Entry(forgetting.ObjectKindProcedure, probNoPosProc.ProcedureID); !ok || ent.State != forgetting.StateDormant || ent.DormantReason == nil || *ent.DormantReason != forgetting.ReasonProbationaryNoPositive {
-		t.Fatalf("probNoPosProc = %+v, want dormant/probationary_no_positive", ent)
-	}
 	if ent, ok := ov.Entry(forgetting.ObjectKindProcedure, probIdleProc.ProcedureID); !ok || ent.State != forgetting.StateDormant || ent.DormantReason == nil || *ent.DormantReason != forgetting.ReasonProbationaryIdle {
 		t.Fatalf("probIdleProc = %+v, want dormant/probationary_idle", ent)
 	}
-	if ent, ok := ov.Entry(forgetting.ObjectKindProcedure, probFadeExecProc.ProcedureID); !ok || ent.State != forgetting.StateFading || ent.FadeMultiplierBPS != 9_500 {
-		t.Fatalf("probFadeExecProc = %+v, want fading with 9500 bps (500 bps extra penalty)", ent)
-	}
-	if ov.IsDormant(probRoutedOnlyProc.ProcedureID) || ov.FadeBps(probRoutedOnlyProc.ProcedureID) != 10_000 {
-		t.Fatalf("probRoutedOnlyProc (routed-only, 2d old) must stay active/10000")
+	if ov.IsDormant(probRecentProc.ProcedureID) || ov.FadeBps(probRecentProc.ProcedureID) != 10_000 {
+		t.Fatalf("probRecentProc (2d old) must stay active/10000")
 	}
 
 	snap := eng.OverlaySnapshot()
-	if !snap.IsDormant(dormantAtom.AtomID) || !snap.IsDormant(probNoPosProc.ProcedureID) {
+	if !snap.IsDormant(dormantAtom.AtomID) || !snap.IsDormant(probIdleProc.ProcedureID) {
 		t.Fatalf("snapshot missing dormant IDs")
 	}
 	if snap.FadeBpsFor(fadingAtom.AtomID) != ov.FadeBps(fadingAtom.AtomID) {
@@ -732,27 +681,33 @@ func TestForgettingDisabledNoOpAndSweepIfDueInterval(t *testing.T) {
 	if eng.Overlay().LastSweepAtUS() != 0 {
 		t.Fatalf("disabled forgetting advanced last_vitality_sweep_at_us=%d", eng.Overlay().LastSweepAtUS())
 	}
-	if _, ran, err := eng.SweepIfDue(ctx, disabledCfg); err != nil || ran {
-		t.Fatalf("SweepIfDue when disabled: ran=%v err=%v", ran, err)
+	if eng.ShouldSweep(disabledCfg, clk.now.Load()) {
+		t.Fatalf("ShouldSweep when disabled: want false")
 	}
 
 	enabledCfg := config.DefaultConfig().Dreaming
-	rep, ran, err := eng.SweepIfDue(ctx, enabledCfg)
-	if err != nil || !ran {
-		t.Fatalf("first SweepIfDue: ran=%v err=%v", ran, err)
+	if !eng.ShouldSweep(enabledCfg, clk.now.Load()) {
+		t.Fatalf("first ShouldSweep: want true")
+	}
+	rep, err = eng.EvaluateAndApply(ctx, enabledCfg, clk.now.Load())
+	if err != nil {
+		t.Fatalf("first EvaluateAndApply: err=%v", err)
 	}
 	if rep.ExpiredProposals != 1 || !eng.Overlay().IsDormant(probProc.ProcedureID) || !eng.Overlay().IsDormant(oldAtom.AtomID) {
 		t.Fatalf("first enabled sweep did not expire/dormant items: rep=%+v", rep)
 	}
 
 	clk.AdvanceUS(5*hourUS + 59*(hourUS/60))
-	if _, ran, err := eng.SweepIfDue(ctx, enabledCfg); err != nil || ran {
-		t.Fatalf("SweepIfDue at +5h59m: ran=%v err=%v, want false", ran, err)
+	if eng.ShouldSweep(enabledCfg, clk.now.Load()) {
+		t.Fatalf("ShouldSweep at +5h59m: want false")
 	}
 
 	clk.AdvanceUS(hourUS / 60)
-	if _, ran, err := eng.SweepIfDue(ctx, enabledCfg); err != nil || !ran {
-		t.Fatalf("SweepIfDue at +6h: ran=%v err=%v, want true", ran, err)
+	if !eng.ShouldSweep(enabledCfg, clk.now.Load()) {
+		t.Fatalf("ShouldSweep at +6h: want true")
+	}
+	if _, err := eng.EvaluateAndApply(ctx, enabledCfg, clk.now.Load()); err != nil {
+		t.Fatalf("EvaluateAndApply at +6h: err=%v", err)
 	}
 }
 
@@ -1049,10 +1004,18 @@ func TestProposalRecurrenceResetsDeferIgnoreAgeAndCap64(t *testing.T) {
 		t.Fatalf("seed proposal lineage: %v", err)
 	}
 
-	for range 2 {
-		if _, err := eng.IncrementProposalIgnore(ctx, pending.ProposalID.String(), def2.ProposalRevisionID.String(), now-19*dayUS); err != nil {
-			t.Fatalf("IncrementProposalIgnore: %v", err)
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		for range 2 {
+			if _, err := tx.RecordProposalAudit(pending.ProposalID.String(), def2.ProposalRevisionID.String(), 1, 0, now-19*dayUS); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		t.Fatalf("RecordProposalAudit ignore: %v", err)
+	}
+	if err := eng.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
 	}
 	if info := eng.Overlay().ProposalAudit(pending.ProposalID.String(), def2.ProposalRevisionID.String()); info.IgnoreCount != 2 {
 		t.Fatalf("ignore_count = %d, want 2", info.IgnoreCount)
@@ -1081,9 +1044,20 @@ func TestProposalRecurrenceResetsDeferIgnoreAgeAndCap64(t *testing.T) {
 		t.Fatalf("pre-recurrence plan = %+v, want 1 deferred_limit expiry", prePlan.ProposalExpirations)
 	}
 
-	recCount, err := eng.RecordProposalRecurrence(ctx, pending.ProposalID.String(), def2.ProposalRevisionID.String(), now-2*dayUS)
-	if err != nil || recCount != 1 {
-		t.Fatalf("RecordProposalRecurrence: count=%d err=%v", recCount, err)
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertProposalAudit(store.ProposalAudit{
+			ProposalID:           pending.ProposalID.String(),
+			ProposalRevisionID:   def2.ProposalRevisionID.String(),
+			DeepDreamIgnoreCount: 0,
+			RecurrenceCount:      1,
+			LastRecurredAtUS:     now - 2*dayUS,
+			UpdatedAtUS:          now - 2*dayUS,
+		})
+	}); err != nil {
+		t.Fatalf("UpsertProposalAudit recurrence: %v", err)
+	}
+	if err := eng.Sync(ctx); err != nil {
+		t.Fatalf("Sync recurrence: %v", err)
 	}
 	info := eng.Overlay().ProposalAudit(pending.ProposalID.String(), def2.ProposalRevisionID.String())
 	if info.IgnoreCount != 0 || info.RecurrenceCount != 1 || info.LastRecurredAtUS != now-2*dayUS {
@@ -1175,11 +1149,13 @@ func TestPruningExemptionTransitionsAndNegativePairs(t *testing.T) {
 		t.Fatalf("aPromote should be fading at +20d")
 	}
 
-	if _, err := eng.RecordNegativePairs(ctx, []forgetting.NegativePair{
-		{ScopeKind: "active_atom", IDA: aKeep.AtomID, RevA: aKeep.RevisionID, IDB: aPromote.AtomID, RevB: aPromote.RevisionID},
-		{ScopeKind: "active_atom", IDA: aKeep.AtomID, RevA: aKeep.RevisionID, IDB: aDeprecate.AtomID, RevB: aDeprecate.RevisionID},
-	}, t0+20*dayUS); err != nil {
-		t.Fatalf("RecordNegativePairs: %v", err)
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertNegativePair("active_atom", aKeep.AtomID, aKeep.RevisionID, aPromote.AtomID, aPromote.RevisionID, t0+20*dayUS); err != nil {
+			return err
+		}
+		return tx.UpsertNegativePair("active_atom", aKeep.AtomID, aKeep.RevisionID, aDeprecate.AtomID, aDeprecate.RevisionID, t0+20*dayUS)
+	}); err != nil {
+		t.Fatalf("UpsertNegativePair: %v", err)
 	}
 	if ok, err := eng.IsNegativePair(ctx, "active_atom", aPromote.AtomID, aPromote.RevisionID, aKeep.AtomID, aKeep.RevisionID); err != nil || !ok {
 		t.Fatalf("expected symmetric negative pair match: ok=%v err=%v", ok, err)
@@ -1374,14 +1350,6 @@ func TestProbationaryPositiveFadeClockSkewAndValidationEdges(t *testing.T) {
 		if err := tx.UpsertProcedureStateEvent(procPosState); err != nil {
 			return err
 		}
-		for i := range 2 {
-			if err := tx.UpsertProcedureUsage(makeProcedureUsageRow(procPos.RevisionID, repoID, model.NewTaskID(), model.UsageStageAction, model.ProcTruthUnknown, t0+int64(i)*hourUS)); err != nil {
-				return err
-			}
-		}
-		if err := tx.UpsertProcedureUsage(makeProcedureUsageRow(procPos.RevisionID, repoID, model.NewTaskID(), model.UsageStageOutcome, model.ProcTruthTrue, t0+dayUS)); err != nil {
-			return err
-		}
 		if err := tx.UpsertWorktree(store.Worktree{
 			WorktreeID: wtRemoved.String(), WorktreeRevision: 1, IsCurrent: true,
 			RepositoryID: repoID.String(), Kind: "linked", Lifecycle: "removed",
@@ -1421,12 +1389,12 @@ func TestProbationaryPositiveFadeClockSkewAndValidationEdges(t *testing.T) {
 		t.Fatalf("backwards clock caused false expiration/dormancy: %+v", repBack)
 	}
 
-	if _, err := eng.EvaluateAndApply(ctx, dreaming, t0+11*dayUS+dayUS/2); err != nil {
+	if _, err := eng.EvaluateAndApply(ctx, dreaming, t0+10*dayUS+dayUS/2); err != nil {
 		t.Fatalf("midpoint probationary sweep: %v", err)
 	}
 	ent, ok := eng.Overlay().Entry(forgetting.ObjectKindProcedure, procPos.ProcedureID)
-	if !ok || ent.State != forgetting.StateFading || ent.FadeMultiplierBPS != 8_500 || ent.StrongUseCount != 1 {
-		t.Fatalf("procPos at 10.5d idle = %+v (ok=%v), want fading/8500/strong=1", ent, ok)
+	if !ok || ent.State != forgetting.StateFading || ent.FadeMultiplierBPS != 8_500 {
+		t.Fatalf("procPos at 10.5d idle = %+v (ok=%v), want fading/8500", ent, ok)
 	}
 	for _, id := range []string{atomWtRemoved.AtomID, atomWtPruned.AtomID, atomTaskSup.AtomID} {
 		ae, ok := eng.Overlay().Entry(forgetting.ObjectKindAtom, id)

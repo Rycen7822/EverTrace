@@ -6,8 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"evertrace/core/codec"
 )
 
 func findModelGoldenVectorsPath() string {
@@ -79,11 +77,6 @@ func TestModelDomainHashGoldenVectors(t *testing.T) {
 					HashHex string `json:"hash_hex"`
 				} `json:"guards"`
 			} `json:"object_deletion_guards"`
-			RecallCueSnapshotV2 []struct {
-				Name        string            `json:"name"`
-				Snapshot    RecallCueSnapshot `json:"snapshot"`
-				ChecksumHex string            `json:"checksum_hex"`
-			} `json:"recall_cue_snapshot_v2"`
 			SourceObservationID []struct {
 				Name                 string              `json:"name"`
 				SourceInstanceID     string              `json:"source_instance_id"`
@@ -177,29 +170,6 @@ func TestModelDomainHashGoldenVectors(t *testing.T) {
 			}
 			if got.SourceDerivationGuardHash != tc.Guards["object_deletion_source_derivation_guard"].HashHex {
 				t.Fatalf("source_derivation_guard_hash mismatch: got %s", got.SourceDerivationGuardHash)
-			}
-		})
-	}
-
-	for _, tc := range doc.DomainHashes.RecallCueSnapshotV2 {
-		t.Run("recall_cue_snapshot_v2/"+tc.Name, func(t *testing.T) {
-			if err := tc.Snapshot.Validate(); err != nil {
-				t.Fatalf("Validate: %v", err)
-			}
-			sum, err := tc.Snapshot.ComputeChecksum()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := hex.EncodeToString(sum[:]); got != tc.ChecksumHex {
-				t.Fatalf("checksum mismatch: got %s want %s", got, tc.ChecksumHex)
-			}
-			wire, err := codec.MarshalCanonical(tc.Snapshot)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var rt RecallCueSnapshot
-			if err := codec.UnmarshalStrict(wire, &rt); err != nil || rt != tc.Snapshot {
-				t.Fatalf("roundtrip failed: err=%v", err)
 			}
 		})
 	}

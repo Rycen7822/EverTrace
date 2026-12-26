@@ -15,7 +15,6 @@ import (
 	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/segment"
 	"evertrace/memory/pipeline/synthesis"
-	"evertrace/memory/procedure"
 	"evertrace/storage/store"
 )
 
@@ -145,8 +144,6 @@ type CaptureArtifactHandler interface {
 }
 
 type MaintenanceHooks struct {
-	PauseRecall             func(ctx context.Context) error
-	ResumeRecall            func(ctx context.Context) error
 	QuiesceRecovery         func(ctx context.Context) error
 	ResumeRecovery          func(ctx context.Context) error
 	SanitizeRuntimeSnapshot func([]byte) ([]byte, error)
@@ -172,7 +169,6 @@ type Options struct {
 	Catalog    importer.CatalogSyncer
 	Importer   importer.SessionImporter
 	Inventory  importer.InventoryScanner
-	Procedure  *procedure.Service
 	CAS        segment.CASReader
 
 	CaptureAdmission   CaptureAdmissionFunc
@@ -189,8 +185,7 @@ type Options struct {
 	CustomHandlers map[string]JobExecutor
 	LLMJobOverride LLMJobHook
 
-	Paused       bool
-	RecallNotify chan<- struct{}
+	Paused bool
 }
 
 func resolveClock(c llm.Clock) llm.Clock {

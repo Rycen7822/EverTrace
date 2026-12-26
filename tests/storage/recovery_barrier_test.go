@@ -5,7 +5,6 @@ package storage_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -298,34 +297,8 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 	release()
 }
 
-func TestStrictPatchTargetBansDotGitAtAnyDepthAndSupervisedPatchApply(t *testing.T) {
+func TestRecoverySingleFileDiffCapture(t *testing.T) {
 	t.Parallel()
-
-	validPatch := "diff --git a/src/main.go b/src/main.go\n--- a/src/main.go\n+++ b/src/main.go\n@@ -1 +1 @@\n-old\n+new\n"
-	if target, ok := recovery.StrictPatchTarget([]byte(validPatch)); !ok || target != "src/main.go" {
-		t.Fatalf("valid single-file patch rejected: target=%q ok=%v", target, ok)
-	}
-
-	rejected := []struct {
-		name  string
-		patch string
-	}{
-		{"dotgit_root", "diff --git a/.git/config b/.git/config\n--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n"},
-		{"dotgit_nested_hook", "diff --git a/sub/mod/.git/hooks/pre-commit b/sub/mod/.git/hooks/pre-commit\n--- a/sub/mod/.git/hooks/pre-commit\n+++ b/sub/mod/.git/hooks/pre-commit\n@@ -1 +1 @@\n-a\n+b\n"},
-		{"dotgit_leaf", "diff --git a/nested/.git b/nested/.git\n--- a/nested/.git\n+++ b/nested/.git\n@@ -1 +1 @@\n-a\n+b\n"},
-		{"parent_traversal", "diff --git a/a/../b.txt b/a/../b.txt\n--- a/a/../b.txt\n+++ b/a/../b.txt\n@@ -1 +1 @@\n-a\n+b\n"},
-		{"multi_file", validPatch + "diff --git a/other.go b/other.go\n--- a/other.go\n+++ b/other.go\n@@ -1 +1 @@\n-x\n+y\n"},
-		{"rename", "diff --git a/a.go b/a.go\nrename from a.go\nrename to b.go\n--- a/a.go\n+++ b/a.go\n"},
-		{"new_file", "diff --git a/new.go b/new.go\nnew file mode 100644\n--- a/new.go\n+++ b/new.go\n"},
-		{"deleted_file", "diff --git a/del.go b/del.go\ndeleted file mode 100644\n--- a/del.go\n+++ b/del.go\n"},
-		{"binary_patch", "diff --git a/bin.dat b/bin.dat\nGIT binary patch\n--- a/bin.dat\n+++ b/bin.dat\n"},
-		{"space_in_path", "diff --git a/bad name.go b/bad name.go\n--- a/bad name.go\n+++ b/bad name.go\n@@ -1 +1 @@\n-a\n+b\n"},
-	}
-	for _, tc := range rejected {
-		if target, ok := recovery.StrictPatchTarget([]byte(tc.patch)); ok {
-			t.Errorf("StrictPatchTarget(%s) unexpectedly allowed target=%q", tc.name, target)
-		}
-	}
 
 	env := testkit.NewEnv(t)
 	st, err := store.OpenWriter(env.DataDir)
@@ -358,60 +331,6 @@ func TestStrictPatchTargetBansDotGitAtAnyDepthAndSupervisedPatchApply(t *testing
 	})
 	if err != nil || capResp.Status != recovery.StatusComplete {
 		t.Fatalf("capture single-file diff: resp=%+v err=%v", capResp, err)
-	}
-
-	gitRepo.Run(t, "reset", "--hard", "HEAD")
-	if raw, _ := os.ReadFile(filepath.Join(gitRepo.Dir, "hello.txt")); string(raw) != "v1\n" {
-		t.Fatalf("reset failed: %q", raw)
-	}
-
-	applyRes, err := svc.ApplySupervisedPatch(context.Background(), recovery.ApplyPatchReq{
-		BundleID:     capResp.BundleID,
-		WorktreeID:   wtID,
-		WorktreeRoot: gitRepo.Dir,
-	})
-	if err != nil || applyRes.Status != recovery.PatchApplied || applyRes.TargetPath != "hello.txt" {
-		t.Fatalf("ApplySupervisedPatch: res=%+v err=%v", applyRes, err)
-	}
-	if raw, _ := os.ReadFile(filepath.Join(gitRepo.Dir, "hello.txt")); string(raw) != "v2-captured\n" {
-		t.Fatalf("patched content mismatch: %q", raw)
-	}
-
-	evilPatch := []byte("diff --git a/sub/.git/config b/sub/.git/config\n--- a/sub/.git/config\n+++ b/sub/.git/config\n@@ -1 +1 @@\n-a\n+b\n")
-	evilZstd, err := recovery.EncodePayloadZstd(&recovery.BundlePayload{
-		Version: 1,
-		Items: []recovery.BundleItem{{
-			ItemRef:         "git:tracked_diff",
-			Kind:            recovery.ItemTrackedDiff,
-			ProtectedBytes:  evilPatch,
-			OriginalLength:  int64(len(evilPatch)),
-			ProtectedLength: int64(len(evilPatch)),
-		}},
-	})
-	if err != nil {
-		t.Fatalf("EncodePayloadZstd evil: %v", err)
-	}
-	evilMeta, _ := json.Marshal(recovery.BundleMetadata{OrderingIntegrity: recovery.OrderingComplete, Omissions: []recovery.BundleOmission{}})
-	evilID := model.NewRecoveryBundleID()
-	if err := bStore.CompleteBundle(context.Background(), recovery.BundleRecord{
-		BundleID:     evilID,
-		RequestID:    model.NewRecoveryCaptureRequestID(),
-		RepositoryID: repoID,
-		WorktreeID:   wtID,
-		Status:       recovery.StatusComplete,
-		CreatedAtUs:  time.Now().UnixMicro(),
-		MetadataJSON: string(evilMeta),
-		PayloadZstd:  evilZstd,
-	}); err != nil {
-		t.Fatalf("persist evil bundle: %v", err)
-	}
-	evilRes, err := svc.ApplySupervisedPatch(context.Background(), recovery.ApplyPatchReq{
-		BundleID:     evilID,
-		WorktreeID:   wtID,
-		WorktreeRoot: gitRepo.Dir,
-	})
-	if !errors.Is(err, recovery.ErrPatchRejected) || evilRes.Status != recovery.PatchRejected {
-		t.Fatalf("evil .git patch must be rejected: res=%+v err=%v", evilRes, err)
 	}
 }
 

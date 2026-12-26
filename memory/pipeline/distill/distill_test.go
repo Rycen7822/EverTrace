@@ -37,9 +37,6 @@ func (f *fakeSemanticClient) CompressToolChunk(context.Context, []llm.ToolPreCom
 func (f *fakeSemanticClient) DeriveEpisodeSummary(context.Context, llm.EpisodeTrajectoryInput, llm.AdmissionFunc) (llm.EpisodeSummary, llm.Usage, error) {
 	return llm.EpisodeSummary{}, llm.Usage{}, errors.New("unexpected call")
 }
-func (f *fakeSemanticClient) ExtractAssets(context.Context, llm.AssetExtractionInput, uint64, llm.AdmissionFunc) (llm.AssetExtractionOutput, llm.Usage, error) {
-	return llm.AssetExtractionOutput{}, llm.Usage{}, errors.New("unexpected call")
-}
 func (f *fakeSemanticClient) ReconcileAssets(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
 	return llm.AssetReconcileOutput{}, llm.Usage{}, errors.New("unexpected call")
 }
@@ -567,96 +564,8 @@ func TestUsageTelemetryInjectionIntoPrompt(t *testing.T) {
 	cfg.Llm.Model = "test-model"
 	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
 
-	var procRev model.ProcedureRevision
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		procRev = seedActiveProcedure(t, tx, repo, "Signed Artifact Staging Deploy", model.ProcedureActiveProbationary, 5_000, makeObsID(1).String())
-		repoStr := repo.String()
-
-		mkUsage := func(stage model.ProcedureUsageStage, outcome model.ProcedureTruth) {
-			u := model.ProcedureUsageRevision{
-				ProcedureUsageID:          model.NewProcedureUsageID(),
-				UsageRevisionID:           model.NewRevisionID(),
-				RevisionGeneration:        1,
-				ProcedureRevisionID:       procRev.RevisionID,
-				TaskID:                    model.NewTaskID(),
-				WorkstreamID:              model.NewWorkstreamID(),
-				ExposureEpisodeRevisionID: model.NewRevisionID(),
-				DecisionBoundaryRef:       "req-1",
-				RouteDecision:             model.RouteDecisionApply,
-				Stage:                     stage,
-				CorrelationState:          model.ProcCorrelationResolved,
-				Eligible:                  model.ProcTruthTrue,
-				ActionAligned:             model.ProcTruthTrue,
-				VerifierAligned:           model.ProcTruthTrue,
-				OutcomeSupported:          outcome,
-				LocalContext:              model.ProcedureLocalContext{RepositoryID: &repo, Phase: model.UsagePhaseAtEntry},
-				SourceWatermark:           1,
-				EvidenceRefs:              codec.NonNilSlice[string]{makeObsID(1).String()},
-				CreatedAtUS:               6_000,
-			}
-			b, _ := codec.MarshalCanonical(u)
-			if err := tx.UpsertProcedureUsage(store.ProcedureUsage{
-				UsageRevisionID:     u.UsageRevisionID.String(),
-				ProcedureUsageID:    u.ProcedureUsageID.String(),
-				ProcedureRevisionID: procRev.RevisionID.String(),
-				IsCurrent:           true,
-				TaskID:              u.TaskID.String(),
-				WorkstreamID:        u.WorkstreamID.String(),
-				RepositoryID:        &repoStr,
-				OutcomeSupported:    string(outcome),
-				PayloadJSON:         string(b),
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		mkUsage(model.UsageStageRouted, model.ProcTruthUnknown)
-		mkUsage(model.UsageStageAction, model.ProcTruthFalse)
-		mkUsage(model.UsageStageOutcome, model.ProcTruthTrue)
-
-		mkNeg := func(level model.ProcedureNegativeLevel, status model.ProcedureNegativeReviewStatus, localized bool) {
-			var localCtx *model.ProcedureLocalContext
-			basis := model.AttributionContextUnbounded
-			if level == model.ProcNegativeIneffective {
-				basis = model.AttributionNoAdditionalHarm
-			} else if level == model.ProcNegativeConfirmedHarm {
-				basis = model.AttributionReplayInvariantViolation
-			} else if localized {
-				basis = model.AttributionResolvedLocalized
-				localCtx = &model.ProcedureLocalContext{RepositoryID: &repo, Phase: model.UsagePhaseInProgress}
-			}
-			neg := model.ProcedureNegativeEvidence{
-				NegativeEvidenceID:  model.NewProcedureNegativeEvidenceID(),
-				Level:               level,
-				ProcedureRevisionID: procRev.RevisionID,
-				ProcedureUsageID:    model.NewProcedureUsageID(),
-				TaskID:              model.NewTaskID(),
-				SessionID:           "s1",
-				EvidenceRefs:        codec.NonNilSlice[string]{makeObsID(1).String()},
-				ObservedEffect:      "failed",
-				ExpectedEffect:      "pass",
-				Confounders:         codec.NonNilSlice[string]{"none"},
-				AttributionBasis:    basis,
-				DecisionSource:      model.NegativeSourceAdoptedAttemptFailed,
-				LocalContext:        localCtx,
-				CreatedAtUS:         7_000,
-			}
-			b, _ := codec.MarshalCanonical(neg)
-			if err := tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
-				NegativeEvidenceID:  neg.NegativeEvidenceID.String(),
-				ProcedureRevisionID: procRev.RevisionID.String(),
-				TaskID:              neg.TaskID.String(),
-				RepositoryID:        &repoStr,
-				Level:               string(level),
-				ReviewStatus:        string(status),
-				PayloadJSON:         string(b),
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		mkNeg(model.ProcNegativeIneffective, model.ProcNegReviewPending, false)
-		mkNeg(model.ProcNegativeSuspectedHarm, model.ProcNegReviewPending, true)
-		mkNeg(model.ProcNegativeConfirmedHarm, model.ProcNegReviewUpheld, false)
-		mkNeg(model.ProcNegativeSuspectedHarm, model.ProcNegReviewDismissed, true)
+		seedActiveProcedure(t, tx, repo, "Signed Artifact Staging Deploy", model.ProcedureActiveProbationary, 5_000, makeObsID(1).String())
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -681,10 +590,7 @@ func TestUsageTelemetryInjectionIntoPrompt(t *testing.T) {
 	if u == nil {
 		t.Fatal("expected ProcedureUsageFeedback injected into LLM prompt")
 	}
-	if u.PublicationState == nil || *u.PublicationState != "active_probationary" ||
-		u.RoutedCount != 3 || u.ExecutedCount != 2 || u.PositiveCount != 1 ||
-		u.NegativePendingCount != 2 || u.NegativeUpheldCount != 1 ||
-		u.IneffectiveCount != 1 || u.HarmfulCount != 2 || u.QuarantinedContexts != 1 {
+	if u.PublicationState == nil || *u.PublicationState != "active_probationary" {
 		t.Fatalf("unexpected usage telemetry injected: %+v", *u)
 	}
 }

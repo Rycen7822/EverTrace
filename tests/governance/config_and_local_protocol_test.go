@@ -70,37 +70,6 @@ func TestDomainIDsETC1CanonicalConfigBoundsAndExampleRoundTrip(t *testing.T) {
 		t.Fatalf("example hash %s != default hash %s", parsedEx.HashHex(), config.DefaultEffectiveConfig().HashHex())
 	}
 
-	etcRaw, err := os.ReadFile(filepath.Join(root, "fixtures", "golden", "etc1_canonical_vectors.json"))
-	if err != nil {
-		t.Fatalf("read etc1_canonical_vectors.json: %v", err)
-	}
-	var etcVecs struct {
-		DomainHashes struct {
-			EffectiveConfig []struct {
-				Name       string `json:"name"`
-				InputTOML  string `json:"input_toml"`
-				EncodedHex string `json:"encoded_hex"`
-				HashHex    string `json:"hash_hex"`
-			} `json:"effective_config"`
-		} `json:"domain_hashes"`
-	}
-	if err := json.Unmarshal(etcRaw, &etcVecs); err != nil {
-		t.Fatal(err)
-	}
-	for _, v := range etcVecs.DomainHashes.EffectiveConfig {
-		eff, err := config.ParseTOML(v.InputTOML)
-		if err != nil {
-			t.Fatalf("ETC1 vector %s ParseTOML: %v", v.Name, err)
-		}
-		enc, err := eff.CanonicalEncode()
-		if err != nil {
-			t.Fatalf("ETC1 vector %s CanonicalEncode: %v", v.Name, err)
-		}
-		if hex.EncodeToString(enc) != v.EncodedHex || eff.HashHex() != v.HashHex {
-			t.Fatalf("ETC1 golden vector %s mismatch", v.Name)
-		}
-	}
-
 	if _, err := config.ParseTOML("config_version = 1\nunknown_field = 1\n"); err == nil {
 		t.Fatal("unknown TOML field must be rejected")
 	}

@@ -2,14 +2,12 @@ package agy
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"path/filepath"
 
 	"evertrace/core/buildinfo"
@@ -85,33 +83,12 @@ func ManagedMCPConfigPath(configDir string) string {
 	return filepath.Join(configDir, "plugins", PluginName, "mcp_config.json")
 }
 
-func ManagedConfigDir(hostConfig string) (string, error) {
-	layout, err := resolveManagedPluginLayout(hostConfig)
-	if err != nil {
-		return "", err
-	}
-	return layout.configDir, nil
-}
-
 func ManagedPluginDir(hostConfig string) (string, error) {
 	layout, err := resolveManagedPluginLayout(hostConfig)
 	if err != nil {
 		return "", err
 	}
 	return layout.pluginDir, nil
-}
-
-func ManagedPluginFiles(hostConfig string) ([]string, error) {
-	layout, err := resolveManagedPluginLayout(hostConfig)
-	if err != nil {
-		return nil, err
-	}
-	return []string{
-		layout.pluginJSON,
-		layout.mcpConfig,
-		layout.hooksJSON,
-		layout.rulesAgents,
-	}, nil
 }
 
 type InstalledWiringDetail struct {
@@ -258,14 +235,6 @@ func RegisteredCanaryHostCandidates(dataRoot, configPath, hostConfig string) ([]
 		return nil, err
 	}
 	return detail.HostCandidates, nil
-}
-
-func InstalledWiringHash(dataRoot, configPath, hostConfig string) (string, string, error) {
-	detail, err := InstalledWiringTargets(dataRoot, configPath, hostConfig)
-	if err != nil {
-		return "", "", err
-	}
-	return detail.CLI, detail.WiringHash, nil
 }
 
 func HasServiceManagedWiring(dataRoot, configPath, hostConfig string) bool {
@@ -433,53 +402,6 @@ func PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (*adapter.In
 			{Path: layout.rulesAgents, Mode: 0o600, Content: ruleBytes},
 		},
 	}, nil
-}
-
-func ExecuteInstall(
-	ctx context.Context,
-	paths adapter.ManagedInstallPaths,
-	postPublish func() error,
-) (*adapter.TxResult, error) {
-	hostConfig := resolveHostConfigPath(paths.HostConfigDir)
-	layout, err := resolveManagedPluginLayout(hostConfig)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := ProbeAgyHost(ctx, paths.HostExecutable, layout.configDir); err != nil {
-		return nil, err
-	}
-	for _, dir := range []string{layout.pluginDir, layout.rulesDir} {
-		if err := adapter.EnsureInstallParent(dir); err != nil {
-			return nil, err
-		}
-	}
-	plan, err := PlanInstall(paths, false)
-	if err != nil {
-		return nil, err
-	}
-	return adapter.ApplyInstallPlan(plan, postPublish)
-}
-
-func ExecuteUninstall(
-	paths adapter.ManagedInstallPaths,
-	postPublish func() error,
-) (*adapter.TxResult, error) {
-	hostConfig := resolveHostConfigPath(paths.HostConfigDir)
-	layout, err := resolveManagedPluginLayout(hostConfig)
-	if err != nil {
-		return nil, err
-	}
-	plan, err := PlanInstall(paths, true)
-	if err != nil {
-		return nil, err
-	}
-	res, err := adapter.ApplyInstallPlan(plan, postPublish)
-	if err != nil {
-		return nil, err
-	}
-	_ = os.Remove(layout.rulesDir)
-	_ = os.Remove(layout.pluginDir)
-	return res, nil
 }
 
 func resolveHostConfigPath(hostConfigOrDir string) string {

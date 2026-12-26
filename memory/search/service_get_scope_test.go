@@ -300,8 +300,6 @@ func TestServiceGetEnforcesCrossRepoIsolationWhileAllowingGlobal(t *testing.T) {
 	srcR1 := model.SourceReceiptIDFromDigest(srcDigest)
 	propR1 := model.NewRevisionProposalID()
 	corememR1 := model.NewCoreMembershipID()
-	puseR1 := model.NewProcedureUsageID()
-	pnegR1 := model.NewProcedureNegativeEvidenceID()
 
 	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		if err := tx.UpsertAtom(store.Atom{
@@ -397,26 +395,11 @@ func TestServiceGetEnforcesCrossRepoIsolationWhileAllowingGlobal(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if err := tx.UpsertCoreMembership(store.CoreMembership{
+		return tx.UpsertCoreMembership(store.CoreMembership{
 			MembershipRevisionID: model.NewRevisionID().String(), CoreMembershipID: corememR1.String(),
 			IsCurrent: true, ScopeKind: "repository", RepositoryID: &r1, AtomRevisionID: atomR1Rev.String(),
 			SupportContractRef: scRev, Active: true, OccurredAtUS: 100, IngestedAtUS: 100,
 			PayloadJSON: `{"secret":"REPO1_COREMEM"}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertProcedureUsage(store.ProcedureUsage{
-			UsageRevisionID: model.NewRevisionID().String(), ProcedureUsageID: puseR1.String(),
-			ProcedureRevisionID: procR1Rev.String(), IsCurrent: true, TaskID: taskR1.String(),
-			WorkstreamID: wsR1.String(), RepositoryID: &r1, WorktreeID: &w1, OutcomeSupported: "unknown",
-			PayloadJSON: `{"secret":"REPO1_PUSE"}`,
-		}); err != nil {
-			return err
-		}
-		return tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
-			NegativeEvidenceID: pnegR1.String(), ProcedureRevisionID: procR1Rev.String(),
-			TaskID: taskR1.String(), RepositoryID: &r1, WorktreeID: &w1, Level: "suspected_harm",
-			ReviewStatus: "pending", PayloadJSON: `{"secret":"REPO1_PNEG"}`,
 		})
 	})
 	if err != nil {
@@ -438,8 +421,6 @@ func TestServiceGetEnforcesCrossRepoIsolationWhileAllowingGlobal(t *testing.T) {
 		{"src", srcR1.String()},
 		{"proposal", propR1.String()},
 		{"coremem", corememR1.String()},
-		{"puse", puseR1.String()},
-		{"pneg", pnegR1.String()},
 		{"ws", wsR1.String()},
 		{"task", taskR1.String()},
 	}

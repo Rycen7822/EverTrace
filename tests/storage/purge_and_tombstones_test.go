@@ -35,7 +35,6 @@ func TestHardPurgeForgetCascadeSharedSourceAndZeroResidualVectors(t *testing.T) 
 	contractRev := model.NewRevisionID().String()
 	propID := model.NewRevisionProposalID().String()
 	propRev := model.NewRevisionID().String()
-	needID := model.NewRecallNeedID().String()
 	hashShared := strings.Repeat("a", 64)
 	hashExclusive := strings.Repeat("b", 64)
 
@@ -111,22 +110,6 @@ func TestHardPurgeForgetCascadeSharedSourceAndZeroResidualVectors(t *testing.T) 
 			return err
 		}
 		if _, err := tx.RecordProposalAudit(propID, propRev, 1, 1, 160); err != nil {
-			return err
-		}
-		if err := tx.UpsertRecallTrigger(store.RecallTrigger{
-			ContractID: "trig:1", SourceRevisionID: atomForgetRev,
-			SourceWatermark: 1, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertRecallNeed(store.RecallNeed{
-			RecallNeedID: needID, RevisionID: atomForgetRev,
-			SessionID: "sess:1", ExecutionLaneID: model.NewExecutionLaneID().String(),
-			TaskID: model.NewTaskID().String(), WorkstreamID: model.NewWorkstreamID().String(),
-			EpisodeRevisionID: model.NewRevisionID().String(),
-			ObligationState:   "active", DeliveryState: "pending", AgentResponse: "none",
-			PayloadJSON: `{}`,
-		}); err != nil {
 			return err
 		}
 
@@ -207,8 +190,6 @@ func TestHardPurgeForgetCascadeSharedSourceAndZeroResidualVectors(t *testing.T) 
 				{"negative_pairs", `SELECT COUNT(*) FROM deep_dream_negative_pairs WHERE left_id=? OR right_id=?`, atomForget},
 				{"proposals", `SELECT COUNT(*) FROM proposals WHERE proposal_id=?`, propID},
 				{"proposal_audits", `SELECT COUNT(*) FROM proposal_audits WHERE proposal_id=?`, propID},
-				{"recall_triggers", `SELECT COUNT(*) FROM recall_triggers WHERE source_revision_id=?`, atomForgetRev},
-				{"recall_needs", `SELECT COUNT(*) FROM recall_needs WHERE recall_need_id=?`, needID},
 				{"search_vectors", `SELECT COUNT(*) FROM search_vectors WHERE doc_id=?`, atomForgetRev},
 			} {
 				var cnt int64

@@ -193,57 +193,6 @@ func applyRepositoryPurgeInConn(
 	}
 	episodeRevIDs = uniqueStrings(episodeRevIDs)
 
-	attemptIDs, err := queryStringColumn(conn, `SELECT DISTINCT attempt_id FROM work_attempts WHERE repository_id = ?`, repoID)
-	if err != nil {
-		return nil, err
-	}
-	if err := appendScopedColumnBy(conn, repoID, "work_attempts", "attempt_id", "worktree_id", worktreeIDs, &attemptIDs); err != nil {
-		return nil, err
-	}
-	if err := appendScopedColumnBy(conn, repoID, "work_attempts", "attempt_id", "workstream_id", workstreamIDs, &attemptIDs); err != nil {
-		return nil, err
-	}
-	if err := appendScopedColumnBy(conn, repoID, "work_attempts", "attempt_id", "episode_id", episodeIDs, &attemptIDs); err != nil {
-		return nil, err
-	}
-	attemptIDs = uniqueStrings(attemptIDs)
-
-	var attemptRevIDs, resultEvIDs, resultEvRevIDs []string
-	if err := appendPairsBy(conn, "work_attempts", "revision_id", "task_id", "attempt_id", attemptIDs, &attemptRevIDs, &candidateTaskIDs); err != nil {
-		return nil, err
-	}
-	attemptRevIDs = uniqueStrings(attemptRevIDs)
-	if err := appendPairsBy(
-		conn, "result_evidence", "result_evidence_id", "revision_id", "attempt_id",
-		attemptIDs, &resultEvIDs, &resultEvRevIDs,
-	); err != nil {
-		return nil, err
-	}
-
-	artifactIDs, artifactRevIDs, artTaskIDs, err := queryStringTriples(conn, `
-		SELECT work_artifact_id, revision_id, task_id FROM work_artifacts WHERE repository_id = ?
-	`, repoID)
-	if err != nil {
-		return nil, err
-	}
-	candidateTaskIDs = append(candidateTaskIDs, artTaskIDs...)
-	if err := forEachChunk(worktreeIDs, 256, func(chunk []string) error {
-		args := append([]any{repoID}, stringsToAny(chunk)...)
-		ids, revs, tids, err := queryStringTriples(conn, `
-			SELECT work_artifact_id, revision_id, task_id FROM work_artifacts
-			WHERE (repository_id IS NULL OR repository_id = ?) AND worktree_id IN (`+placeholders(len(chunk))+`)
-		`, args...)
-		if err != nil {
-			return err
-		}
-		artifactIDs = append(artifactIDs, ids...)
-		artifactRevIDs = append(artifactRevIDs, revs...)
-		candidateTaskIDs = append(candidateTaskIDs, tids...)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-
 	directTaskIDs, err := queryStringColumn(conn, `
 		SELECT DISTINCT task_id FROM atoms WHERE repository_id = ? AND task_id IS NOT NULL
 		UNION SELECT DISTINCT task_id FROM proposals WHERE repository_id = ? AND task_id IS NOT NULL
@@ -382,17 +331,7 @@ func applyRepositoryPurgeInConn(
 			return nil, err
 		}
 	}
-	for _, tbl := range []string{"work_checkpoints", "derivation_runs"} {
-		if err := deleteByIn(conn, tbl, "episode_revision_id", episodeRevIDs); err != nil {
-			return nil, err
-		}
-	}
-	for _, tbl := range []string{"work_attempts", "result_evidence"} {
-		if err := deleteByIn(conn, tbl, "attempt_id", attemptIDs); err != nil {
-			return nil, err
-		}
-	}
-	if err := deleteByIn(conn, "work_artifacts", "revision_id", uniqueStrings(artifactRevIDs)); err != nil {
+	if err := deleteByIn(conn, "derivation_runs", "episode_revision_id", episodeRevIDs); err != nil {
 		return nil, err
 	}
 	if err := deleteByIn(conn, "work_bindings", "record_id", wbRecordIDs); err != nil {
@@ -474,57 +413,11 @@ func applyRepositoryPurgeInConn(
 					return nil, err
 				}
 			}
-			for _, tbl := range []string{"work_checkpoints", "derivation_runs"} {
-				if err := deleteByIn(conn, tbl, "episode_revision_id", extraEpRevs); err != nil {
-					return nil, err
-				}
-			}
-		}
-
-		var extraAttIDs, extraAttRevs []string
-		if err := appendScopedPairsBy(
-			conn, repoID, "work_attempts", "attempt_id", "revision_id", "task_id",
-			deletedTaskIDs, &extraAttIDs, &extraAttRevs,
-		); err != nil {
-			return nil, err
-		}
-		if err := appendScopedPairsBy(
-			conn, repoID, "work_attempts", "attempt_id", "revision_id", "episode_id",
-			extraEpIDs, &extraAttIDs, &extraAttRevs,
-		); err != nil {
-			return nil, err
-		}
-		extraAttIDs = uniqueStrings(extraAttIDs)
-		if len(extraAttIDs) > 0 {
-			attemptIDs = append(attemptIDs, extraAttIDs...)
-			attemptRevIDs = append(attemptRevIDs, extraAttRevs...)
-			if err := appendPairsBy(
-				conn, "result_evidence", "result_evidence_id", "revision_id", "attempt_id",
-				extraAttIDs, &resultEvIDs, &resultEvRevIDs,
-			); err != nil {
-				return nil, err
-			}
-			for _, tbl := range []string{"result_evidence", "work_attempts"} {
-				if err := deleteByIn(conn, tbl, "attempt_id", extraAttIDs); err != nil {
-					return nil, err
-				}
-			}
-		}
-
-		var extraArtIDs, extraArtRevs []string
-		if err := appendScopedPairsBy(
-			conn, repoID, "work_artifacts", "work_artifact_id", "revision_id", "task_id",
-			deletedTaskIDs, &extraArtIDs, &extraArtRevs,
-		); err != nil {
-			return nil, err
-		}
-		if len(extraArtRevs) > 0 {
-			artifactIDs = append(artifactIDs, extraArtIDs...)
-			artifactRevIDs = append(artifactRevIDs, extraArtRevs...)
-			if err := deleteByIn(conn, "work_artifacts", "revision_id", uniqueStrings(extraArtRevs)); err != nil {
+			if err := deleteByIn(conn, "derivation_runs", "episode_revision_id", extraEpRevs); err != nil {
 				return nil, err
 			}
 		}
+
 		var extraWBRecs, extraWBObjs, extraWBRevs []string
 		if err := collectScopedWorkBindingsBy(conn, repoID, "primary_task_id", deletedTaskIDs,
 			&extraWBRecs, &extraWBObjs, &extraWBRevs, nil); err != nil {
@@ -550,12 +443,6 @@ func applyRepositoryPurgeInConn(
 	deletedTaskRevIDs = uniqueStrings(deletedTaskRevIDs)
 	episodeIDs = uniqueStrings(episodeIDs)
 	episodeRevIDs = uniqueStrings(episodeRevIDs)
-	attemptIDs = uniqueStrings(attemptIDs)
-	attemptRevIDs = uniqueStrings(attemptRevIDs)
-	resultEvIDs = uniqueStrings(resultEvIDs)
-	resultEvRevIDs = uniqueStrings(resultEvRevIDs)
-	artifactIDs = uniqueStrings(artifactIDs)
-	artifactRevIDs = uniqueStrings(artifactRevIDs)
 	wbRecordIDs = uniqueStrings(wbRecordIDs)
 	wbObjectIDs = uniqueStrings(wbObjectIDs)
 	wbRevIDs = uniqueStrings(wbRevIDs)
@@ -578,12 +465,7 @@ func applyRepositoryPurgeInConn(
 	if err != nil {
 		return nil, err
 	}
-	for _, tbl := range []string{"source_watermarks", "capture_gaps"} {
-		if err := deleteByIn(conn, tbl, "source_instance_id", orphanSourceInstanceIDs); err != nil {
-			return nil, err
-		}
-	}
-	if err := deleteByIn(conn, "capture_gaps", "session_ref", purgedOnlySessionIDs); err != nil {
+	if err := deleteByIn(conn, "source_watermarks", "source_instance_id", orphanSourceInstanceIDs); err != nil {
 		return nil, err
 	}
 
@@ -644,27 +526,11 @@ func applyRepositoryPurgeInConn(
 	if err := deleteByIn(conn, "procedures", "revision_id", procRevIDs); err != nil {
 		return nil, err
 	}
-	for _, tbl := range []string{"procedure_state_events", "procedure_usages", "procedure_negative_evidence"} {
-		if err := deleteByIn(conn, tbl, "procedure_revision_id", procRevIDs); err != nil {
-			return nil, err
-		}
+	if err := deleteByIn(conn, "procedure_state_events", "procedure_revision_id", procRevIDs); err != nil {
+		return nil, err
 	}
 	fullyDeletedProcIDs, err := filterAbsentIDs(conn, "procedures", "procedure_id", procIDs)
 	if err != nil {
-		return nil, err
-	}
-	for _, tbl := range []string{"procedure_usages", "procedure_negative_evidence"} {
-		if err := execSQL(conn, `DELETE FROM `+tbl+` WHERE repository_id = ?`, repoID); err != nil {
-			return nil, err
-		}
-		if err := deleteScopedByIn(conn, repoID, tbl, "worktree_id", worktreeIDs); err != nil {
-			return nil, err
-		}
-		if err := deleteScopedByIn(conn, repoID, tbl, "task_id", deletedTaskIDs); err != nil {
-			return nil, err
-		}
-	}
-	if err := deleteScopedByIn(conn, repoID, "procedure_usages", "workstream_id", workstreamIDs); err != nil {
 		return nil, err
 	}
 
@@ -784,48 +650,6 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 
-	if err := execSQL(conn, `DELETE FROM recall_triggers WHERE repository_id = ?`, repoID); err != nil {
-		return nil, err
-	}
-	triggerSourceRevs := uniqueStrings(concatSlices(ownedContractSuccessors, episodeRevIDs, digestIDs))
-	for _, f := range []struct {
-		col string
-		ids []string
-	}{
-		{"worktree_id", worktreeIDs},
-		{"task_id", deletedTaskIDs},
-		{"source_revision_id", triggerSourceRevs},
-	} {
-		if err := deleteScopedByIn(conn, repoID, "recall_triggers", f.col, f.ids); err != nil {
-			return nil, err
-		}
-	}
-
-	needIDs, err := queryStringColumn(conn, `SELECT recall_need_id FROM recall_needs WHERE repository_id = ?`, repoID)
-	if err != nil {
-		return nil, err
-	}
-	for _, f := range []struct {
-		col string
-		ids []string
-	}{
-		{"worktree_id", worktreeIDs},
-		{"workstream_id", workstreamIDs},
-		{"episode_revision_id", episodeRevIDs},
-		{"task_id", deletedTaskIDs},
-		{"session_id", purgedOnlySessionIDs},
-	} {
-		if err := appendScopedColumnBy(conn, repoID, "recall_needs", "recall_need_id", f.col, f.ids, &needIDs); err != nil {
-			return nil, err
-		}
-	}
-	needIDs = uniqueStrings(needIDs)
-	for _, tbl := range []string{"recall_ledger_events", "recall_needs"} {
-		if err := deleteByIn(conn, tbl, "recall_need_id", needIDs); err != nil {
-			return nil, err
-		}
-	}
-
 	if err := forEachChunk(fullyDeletedAtomIDs, 256, func(chunk []string) error {
 		q := `DELETE FROM memory_vitality WHERE object_kind = 'atom' AND object_id IN (` + placeholders(len(chunk)) + `)`
 		return execSQL(conn, q, stringsToAny(chunk)...)
@@ -863,7 +687,6 @@ func applyRepositoryPurgeInConn(
 		[]string{repoID},
 		worktreeIDs, capInvJobIDs, sourceObsIDs, sourceReceiptIDs,
 		workstreamIDs, workstreamRevIDs, episodeIDs, episodeRevIDs, digestIDs,
-		attemptIDs, attemptRevIDs, artifactIDs, artifactRevIDs, resultEvIDs, resultEvRevIDs,
 		wbRecordIDs, wbRevIDs, fullyDeletedWBObjectIDs,
 		deletedTaskIDs, deletedTaskRevIDs,
 		fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs,

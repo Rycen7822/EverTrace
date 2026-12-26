@@ -332,12 +332,6 @@ func TestForgetProcedureAndCoreMembership(t *testing.T) {
 		if err := tx.UpsertProcedureStateEvent(ProcedureStateEvent{StateEventID: "pse:1", ProcedureRevisionID: "prev:p1", ToState: "active_probationary", Reason: "init", IsCurrent: true, CreatedAtUS: 100, PayloadJSON: `{}`}); err != nil {
 			return err
 		}
-		if err := tx.UpsertProcedureUsage(ProcedureUsage{UsageRevisionID: "pu:1", ProcedureUsageID: "puse:1", ProcedureRevisionID: "prev:p1", IsCurrent: true, TaskID: "task:1", WorkstreamID: "ws:1", OutcomeSupported: "true", PayloadJSON: `{}`}); err != nil {
-			return err
-		}
-		if err := tx.UpsertProcedureNegativeEvidence(ProcedureNegativeEvidence{NegativeEvidenceID: "pneg:1", ProcedureRevisionID: "prev:p1", TaskID: "task:1", Level: "suspected", ReviewStatus: "pending", PayloadJSON: `{}`}); err != nil {
-			return err
-		}
 		if _, err := tx.UpsertSearchDoc(SearchDoc{DocID: "prev:p1", RowVariant: "object", SourceRef: strPtr("proc:p1"), ObjectKind: strPtr("procedure_revision"), Currentness: strPtr("current"), Lifecycle: strPtr("active"), InstructionAuthority: "none", Text: "procedure to forget"}); err != nil {
 			return err
 		}
@@ -365,8 +359,6 @@ func TestForgetProcedureAndCoreMembership(t *testing.T) {
 		for _, q := range []string{
 			`SELECT COUNT(*) FROM procedures`,
 			`SELECT COUNT(*) FROM procedure_state_events`,
-			`SELECT COUNT(*) FROM procedure_usages`,
-			`SELECT COUNT(*) FROM procedure_negative_evidence`,
 			`SELECT COUNT(*) FROM core_memberships`,
 			`SELECT COUNT(*) FROM search_docs`,
 		} {
@@ -466,21 +458,6 @@ func TestOfflineRestoreImportsLiveTombstonesNoResurrection(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-
-		if err := tx.UpsertRecallNeed(RecallNeed{
-			RecallNeedID: "need:claimed", RevisionID: "nrev:1", SessionID: "s1", ExecutionLaneID: "lane:1",
-			TaskID: "task:1", WorkstreamID: "ws:1", EpisodeRevisionID: "ep:1", RepositoryID: &repoR2,
-			ObligationState: "active", DeliveryState: "claimed_for_boundary", AgentResponse: "retrieval_claimed", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertRecallNeed(RecallNeed{
-			RecallNeedID: "need:emitted", RevisionID: "nrev:2", SessionID: "s1", ExecutionLaneID: "lane:1",
-			TaskID: "task:1", WorkstreamID: "ws:1", EpisodeRevisionID: "ep:1", RepositoryID: &repoR2,
-			ObligationState: "active", DeliveryState: "emitted", AgentResponse: "retrieval_returned", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
 		return nil
 	}); err != nil {
 		t.Fatalf("seed pre-backup state: %v", err)
@@ -542,7 +519,7 @@ func TestOfflineRestoreImportsLiveTombstonesNoResurrection(t *testing.T) {
 		t.Fatalf("RestoreOffline: %v", err)
 	}
 	if restoreRes.ImportedObjectDeletions != 1 || restoreRes.ImportedScopePurges != 1 ||
-		restoreRes.ResetLeasedJobs != 1 || restoreRes.DowngradedRecallBoundaries != 1 {
+		restoreRes.ResetLeasedJobs != 1 {
 		t.Fatalf("unexpected RestoreResult stats: %+v", restoreRes)
 	}
 
@@ -618,17 +595,6 @@ func TestOfflineRestoreImportsLiveTombstonesNoResurrection(t *testing.T) {
 		j, err := rx.GetJob("job:leased-1")
 		if err != nil || j.State != "queued" || j.LeaseUntilUS != nil || j.Attempt != 3 || j.BackoffUntilUS == nil || *j.BackoffUntilUS != 12345 {
 			t.Fatalf("leased job normalization mismatch after restore: %+v err=%v", j, err)
-		}
-
-		n1, err := rx.GetRecallNeed("need:claimed")
-		if err != nil || n1.DeliveryState != "presentation_unknown" || n1.AgentResponse != "retrieval_unknown" ||
-			!strings.Contains(n1.PayloadJSON, `"delivery_state":"presentation_unknown"`) ||
-			!strings.Contains(n1.PayloadJSON, `"agent_response":"retrieval_unknown"`) {
-			t.Fatalf("claimed recall need not downgraded in SQL + payload_json: %+v err=%v", n1, err)
-		}
-		n2, err := rx.GetRecallNeed("need:emitted")
-		if err != nil || n2.DeliveryState != "emitted" || n2.AgentResponse != "retrieval_returned" {
-			t.Fatalf("emitted recall need unexpectedly modified: %+v err=%v", n2, err)
 		}
 		return nil
 	}); err != nil {

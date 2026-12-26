@@ -9,14 +9,10 @@ import (
 )
 
 const (
-	MCPProtocolVersion    = "2025-11-25"
-	MCPToolName           = "evertrace"
-	MCPToolDescription    = "Local memory & runbook tool. search: query memories/methods/digests (optional '; mode=fast|deep source=user scope=repo:<id> lifecycle=terminal'). get: expand full text for any ref (or history:<file> for code edit chain). add: save a concise durable conclusion/preference (queued for review; also accepts work_annotation JSON). workspace defaults to @active (or /abs/path, repo:<id>, wt:<id>)."
-	MCPStaticInstructions = "When an EverTrace due cue appears, call search(@due)."
-	MaxMCPInput           = 4096
-	MaxMCPWorkspace       = 4096
-	MaxMCPRefs            = 32
-	MaxMCPRefBytes        = 512
+	MaxMCPInput     = 4096
+	MaxMCPWorkspace = 4096
+	MaxMCPRefs      = 32
+	MaxMCPRefBytes  = 512
 )
 
 type McpAction string
