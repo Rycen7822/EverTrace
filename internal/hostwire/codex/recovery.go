@@ -188,7 +188,7 @@ func ClassifyCodexPretoolCandidate(payload, observedCwd string) DestructiveClass
 	prog, _ := programBasename(cmd.Program)
 	var protectedPaths []ProtectedPath
 	if prog == "rm" || prog == "unlink" || prog == "rmdir" {
-		for _, arg := range extractPositionalArgs(cmd.Args) {
+		for _, arg := range ExtractPositionalArgs(cmd.Args) {
 			if resolved, ok := ResolvePath(cmd.Cwd, arg); ok {
 				protectedPaths = append(protectedPaths, ProtectedPath{
 					Path: resolved,
@@ -199,7 +199,7 @@ func ClassifyCodexPretoolCandidate(payload, observedCwd string) DestructiveClass
 	}
 	knownRoots := []string{cmd.Cwd}
 	if prog == "git" && len(cmd.Args) >= 2 && cmd.Args[0] == "worktree" && cmd.Args[1] == "remove" {
-		targets := extractPositionalArgs(cmd.Args[2:])
+		targets := ExtractPositionalArgs(cmd.Args[2:])
 		if len(targets) == 1 {
 			if resolved, ok := ResolvePath(cmd.Cwd, targets[0]); ok && !containsStr(knownRoots, resolved) {
 				knownRoots = append(knownRoots, resolved)
@@ -349,7 +349,7 @@ func classifyRemove(input DestructiveCommandInput, fp string) DestructiveClassif
 		if matchedProtected == nil {
 			continue
 		}
-		candidate := protectedKindToClass(matchedProtected.Kind)
+		candidate := ProtectedKindToClass(matchedProtected.Kind)
 		if class != "" && class != candidate {
 			return UnknownClassification(fp, "mixed_destructive_classes")
 		}
@@ -380,7 +380,8 @@ func isSupportedNonRecursiveRemoveOption(arg string) bool {
 	return true
 }
 
-func extractPositionalArgs(args []string) []string {
+// ExtractPositionalArgs returns non-option operands from args, honoring `--`.
+func ExtractPositionalArgs(args []string) []string {
 	endOfOpts := false
 	var targets []string
 	for _, arg := range args {
@@ -492,7 +493,8 @@ func classifyCleanScope(args []string) (UntrackedCaptureScope, bool) {
 	return ScopeStandard, true
 }
 
-func protectedKindToClass(kind ProtectedPathKind) DestructiveClass {
+// ProtectedKindToClass maps a ProtectedPathKind to its destructive removal class.
+func ProtectedKindToClass(kind ProtectedPathKind) DestructiveClass {
 	switch kind {
 	case ProtectedTracked:
 		return ClassTrackedFileRemove

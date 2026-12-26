@@ -97,10 +97,10 @@ func unwrapCommandWrappers(tokens []complexToken) unwrapResult {
 			res.inner = cur
 			return res
 		case "command", "builtin":
-			cur = skipSimpleWrapperOpts(cur[1:])
+			cur = skipWrapperOpts(cur[1:], simpleWrapperOptSpec)
 			continue
 		case "exec":
-			cur = skipExecOpts(cur[1:])
+			cur = skipWrapperOpts(cur[1:], execWrapperOptSpec)
 			continue
 		}
 		switch baseName(word) {
@@ -126,23 +126,23 @@ func unwrapCommandWrappers(tokens []complexToken) unwrapResult {
 			cur = skipNiceOpts(cur[1:])
 			continue
 		case "timeout":
-			cur = skipTimeoutOpts(cur[1:])
+			cur = skipWrapperOpts(cur[1:], timeoutWrapperOptSpec)
 			continue
 		case "nohup":
-			cur = skipNohupOpts(cur[1:])
+			cur = skipWrapperOpts(cur[1:], nohupWrapperOptSpec)
 			continue
 		case "stdbuf":
-			cur = skipStdbufOpts(cur[1:])
+			cur = skipWrapperOpts(cur[1:], stdbufWrapperOptSpec)
 			continue
 		case "ionice":
-			cur = skipIoniceOpts(cur[1:])
+			cur = skipWrapperOpts(cur[1:], ioniceWrapperOptSpec)
 			continue
 		case "time":
-			cur = skipTimeOpts(cur[1:])
+			cur = skipWrapperOpts(cur[1:], timeWrapperOptSpec)
 			continue
 		case "xargs":
 			res.sawXargs = true
-			cur = skipXargsOpts(cur[1:])
+			cur = skipWrapperOpts(cur[1:], xargsWrapperOptSpec)
 			continue
 		default:
 			res.inner = cur
@@ -152,44 +152,89 @@ func unwrapCommandWrappers(tokens []complexToken) unwrapResult {
 	return res
 }
 
-func skipSimpleWrapperOpts(args []complexToken) []complexToken {
-	i := 0
-	for i < len(args) {
-		a := args[i].text
-		if a == "--" {
-			return args[i+1:]
-		}
-		if strings.HasPrefix(a, "-") && len(a) > 1 {
-			i++
-			continue
-		}
-		break
-	}
-	return args[i:]
+type wrapperOptSpec struct {
+	doubleDashOnly        bool
+	longValueOpts         []string
+	shortValueFlags       string
+	shortAttachedOptFlags string
+	skipTrailingOperands  int
 }
 
-func skipExecOpts(args []complexToken) []complexToken {
+var (
+	simpleWrapperOptSpec  = wrapperOptSpec{}
+	execWrapperOptSpec    = wrapperOptSpec{shortValueFlags: "a"}
+	nohupWrapperOptSpec   = wrapperOptSpec{doubleDashOnly: true}
+	timeoutWrapperOptSpec = wrapperOptSpec{
+		longValueOpts:        []string{"--kill-after", "--signal"},
+		shortValueFlags:      "ks",
+		skipTrailingOperands: 1,
+	}
+	stdbufWrapperOptSpec = wrapperOptSpec{
+		longValueOpts:   []string{"--input", "--output", "--error"},
+		shortValueFlags: "ioe",
+	}
+	ioniceWrapperOptSpec = wrapperOptSpec{
+		longValueOpts:   []string{"--class", "--classdata", "--pid", "--pgid", "--uid"},
+		shortValueFlags: "cnpPu",
+	}
+	timeWrapperOptSpec = wrapperOptSpec{
+		longValueOpts:   []string{"--format", "--output"},
+		shortValueFlags: "fo",
+	}
+	xargsWrapperOptSpec = wrapperOptSpec{
+		longValueOpts: []string{
+			"--arg-file", "--delimiter", "--eof", "--replace",
+			"--max-lines", "--max-args", "--max-procs", "--max-chars",
+			"--process-slot-var",
+		},
+		shortValueFlags:       "adEILnPs",
+		shortAttachedOptFlags: "eil",
+	}
+)
+
+func skipWrapperOpts(args []complexToken, spec wrapperOptSpec) []complexToken {
+	if spec.doubleDashOnly {
+		if len(args) > 0 && args[0].text == "--" {
+			return args[1:]
+		}
+		return args
+	}
 	i := 0
 	for i < len(args) {
 		a := args[i].text
 		if a == "--" {
-			return args[i+1:]
+			i++
+			break
 		}
 		if !strings.HasPrefix(a, "-") || a == "-" {
 			break
 		}
-		nextI := i + 1
-		if !strings.HasPrefix(a, "--") {
+		switch {
+		case slices.Contains(spec.longValueOpts, a):
+			i++
+			if i < len(args) {
+				i++
+			}
+		case strings.HasPrefix(a, "--"):
+			i++
+		default:
+			nextI := i + 1
 			for j := 1; j < len(a); j++ {
-				if a[j] == 'a' {
+				if strings.IndexByte(spec.shortValueFlags, a[j]) >= 0 {
 					if j == len(a)-1 && nextI < len(args) {
 						nextI++
 					}
 					break
 				}
+				if strings.IndexByte(spec.shortAttachedOptFlags, a[j]) >= 0 {
+					break
+				}
 			}
+			i = nextI
 		}
-		i = nextI
+	}
+	for k := 0; k < spec.skipTrailingOperands && i < len(args); k++ {
+		i++
 	}
 	return args[i:]
 }
@@ -433,194 +478,6 @@ func isNiceNumericFlag(a string) bool {
 		}
 	}
 	return true
-}
-
-func skipTimeoutOpts(args []complexToken) []complexToken {
-	i := 0
-	for i < len(args) {
-		a := args[i].text
-		if a == "--" {
-			i++
-			break
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		switch {
-		case a == "--kill-after" || a == "--signal":
-			i++
-			if i < len(args) {
-				i++
-			}
-		case strings.HasPrefix(a, "--"):
-			i++
-		default:
-			nextI := i + 1
-			for j := 1; j < len(a); j++ {
-				if a[j] == 'k' || a[j] == 's' {
-					if j == len(a)-1 && nextI < len(args) {
-						nextI++
-					}
-					break
-				}
-			}
-			i = nextI
-		}
-	}
-	if i < len(args) {
-		// Skip required DURATION operand.
-		i++
-	}
-	return args[i:]
-}
-
-func skipNohupOpts(args []complexToken) []complexToken {
-	if len(args) > 0 && args[0].text == "--" {
-		return args[1:]
-	}
-	return args
-}
-
-func skipStdbufOpts(args []complexToken) []complexToken {
-	i := 0
-	for i < len(args) {
-		a := args[i].text
-		if a == "--" {
-			return args[i+1:]
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		switch {
-		case a == "--input" || a == "--output" || a == "--error":
-			i++
-			if i < len(args) {
-				i++
-			}
-		case strings.HasPrefix(a, "--"):
-			i++
-		default:
-			nextI := i + 1
-			for j := 1; j < len(a); j++ {
-				if a[j] == 'i' || a[j] == 'o' || a[j] == 'e' {
-					if j == len(a)-1 && nextI < len(args) {
-						nextI++
-					}
-					break
-				}
-			}
-			i = nextI
-		}
-	}
-	return args[i:]
-}
-
-func skipIoniceOpts(args []complexToken) []complexToken {
-	i := 0
-	for i < len(args) {
-		a := args[i].text
-		if a == "--" {
-			return args[i+1:]
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		switch {
-		case a == "--class" || a == "--classdata" || a == "--pid" || a == "--pgid" || a == "--uid":
-			i++
-			if i < len(args) {
-				i++
-			}
-		case strings.HasPrefix(a, "--"):
-			i++
-		default:
-			nextI := i + 1
-			for j := 1; j < len(a); j++ {
-				switch a[j] {
-				case 'c', 'n', 'p', 'P', 'u':
-					if j == len(a)-1 && nextI < len(args) {
-						nextI++
-					}
-					j = len(a)
-				}
-			}
-			i = nextI
-		}
-	}
-	return args[i:]
-}
-
-func skipTimeOpts(args []complexToken) []complexToken {
-	i := 0
-	for i < len(args) {
-		a := args[i].text
-		if a == "--" {
-			return args[i+1:]
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		switch {
-		case a == "--format" || a == "--output":
-			i++
-			if i < len(args) {
-				i++
-			}
-		case strings.HasPrefix(a, "--"):
-			i++
-		default:
-			nextI := i + 1
-			for j := 1; j < len(a); j++ {
-				if a[j] == 'f' || a[j] == 'o' {
-					if j == len(a)-1 && nextI < len(args) {
-						nextI++
-					}
-					break
-				}
-			}
-			i = nextI
-		}
-	}
-	return args[i:]
-}
-
-func skipXargsOpts(args []complexToken) []complexToken {
-	i := 0
-	for i < len(args) {
-		a := args[i].text
-		if a == "--" {
-			return args[i+1:]
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			break
-		}
-		switch {
-		case a == "--arg-file" || a == "--delimiter" || a == "--eof" ||
-			a == "--replace" || a == "--max-lines" || a == "--max-args" ||
-			a == "--max-procs" || a == "--max-chars" || a == "--process-slot-var":
-			i++
-			if i < len(args) {
-				i++
-			}
-		case strings.HasPrefix(a, "--"):
-			i++
-		default:
-			nextI := i + 1
-			for j := 1; j < len(a); j++ {
-				switch a[j] {
-				case 'a', 'd', 'E', 'I', 'L', 'n', 'P', 's':
-					if j == len(a)-1 && nextI < len(args) {
-						nextI++
-					}
-					j = len(a)
-				case 'e', 'i', 'l':
-					j = len(a)
-				}
-			}
-			i = nextI
-		}
-	}
-	return args[i:]
 }
 
 const (
@@ -1710,19 +1567,7 @@ func appendComplexGitTargets(
 	}
 
 	subTok := args[subIdx]
-	if subTok.hasDynamicVar {
-		if gitCwdKnown && gitCwd != "" {
-			out.Targets = append(out.Targets, gitCwd)
-		} else {
-			out.HasUnknownCwd = true
-		}
-		for _, et := range extraTargets {
-			appendComplexPathTarget(gitCwd, gitCwdKnown, et, knownWorktreeRoots, false, out)
-		}
-		out.Targets = append(out.Targets, dotDotParents...)
-		return
-	}
-	if subTok.text == "rm" {
+	if subTok.hasDynamicVar || subTok.text == "rm" {
 		if gitCwdKnown && gitCwd != "" {
 			out.Targets = append(out.Targets, gitCwd)
 		} else {

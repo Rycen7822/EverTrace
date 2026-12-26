@@ -349,7 +349,7 @@ func appendUnknownCommandTargetsDepth(
 	progName := baseName(seg.Program)
 	switch progName {
 	case "rm", "unlink", "rmdir":
-		rawTargets := extractRemoveTargets(seg.Args)
+		rawTargets := codex.ExtractPositionalArgs(seg.Args)
 		if len(rawTargets) == 0 {
 			if seg.CwdKnown && seg.EffectiveCwd != "" {
 				out.Targets = append(out.Targets, seg.EffectiveCwd)
@@ -369,7 +369,7 @@ func appendUnknownCommandTargetsDepth(
 		if !seg.CwdKnown {
 			out.HasUnknownCwd = true
 			if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
-				for _, raw := range extractRemoveTargets(seg.Args[2:]) {
+				for _, raw := range codex.ExtractPositionalArgs(seg.Args[2:]) {
 					if strings.HasPrefix(raw, "/") {
 						appendResolvedPathTargets("", false, []string{raw}, knownWorktreeRoots, false, out)
 					}
@@ -378,7 +378,7 @@ func appendUnknownCommandTargetsDepth(
 			return
 		}
 		if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
-			rawTargets := extractRemoveTargets(seg.Args[2:])
+			rawTargets := codex.ExtractPositionalArgs(seg.Args[2:])
 			if appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, knownWorktreeRoots, false, out) {
 				return
 			}
@@ -421,7 +421,7 @@ func appendUnsupportedCandidateTargets(
 	switch progName {
 	case "rm", "unlink", "rmdir":
 		if res.ReasonCode == "unsupported_remove_options" {
-			rawTargets := extractRemoveTargets(seg.Args)
+			rawTargets := codex.ExtractPositionalArgs(seg.Args)
 			if len(rawTargets) > 0 {
 				allowAncestor := progName == "rm" && isRecursiveRemoveArgs(seg.Args)
 				appendResolvedPathTargets(
@@ -723,7 +723,7 @@ func collectSegmentPretoolTargets(
 	name := baseName(seg.Program)
 	switch name {
 	case "rm", "unlink", "rmdir":
-		for _, target := range extractRemoveTargets(seg.Args) {
+		for _, target := range codex.ExtractPositionalArgs(seg.Args) {
 			if resolved, ok := codex.ResolvePath(seg.EffectiveCwd, target); ok {
 				*protectedPaths = append(*protectedPaths, codex.ProtectedPath{
 					Path: resolved,
@@ -733,18 +733,7 @@ func collectSegmentPretoolTargets(
 		}
 	case "git":
 		if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
-			var targets []string
-			endOfOpts := false
-			for _, v := range seg.Args[2:] {
-				if !endOfOpts && v == "--" {
-					endOfOpts = true
-					continue
-				}
-				if !endOfOpts && strings.HasPrefix(v, "-") {
-					continue
-				}
-				targets = append(targets, v)
-			}
+			targets := codex.ExtractPositionalArgs(seg.Args[2:])
 			if len(targets) == 1 {
 				if resolved, ok := codex.ResolvePath(seg.EffectiveCwd, targets[0]); ok {
 					if !slices.Contains(*knownWorktreeRoots, resolved) {
@@ -764,7 +753,7 @@ func classifySegment(seg Segment, parent BashCommandInput) codex.DestructiveClas
 			return codex.UnknownClassification(fp, "unknown_cwd")
 		}
 		if progName == "rm" || progName == "unlink" || progName == "rmdir" {
-			for _, target := range extractRemoveTargets(seg.Args) {
+			for _, target := range codex.ExtractPositionalArgs(seg.Args) {
 				if !filepath.IsAbs(target) {
 					return codex.UnknownClassification(fp, "unknown_cwd")
 				}
@@ -853,7 +842,7 @@ func classifyRecursiveRM(
 				continue
 			}
 			if knownNorm == target || codex.PathHasPrefix(knownNorm, target) {
-				candidate := protectedKindToClass(known.Kind)
+				candidate := codex.ProtectedKindToClass(known.Kind)
 				if class != "" && class != candidate {
 					return codex.UnknownClassification(fp, "mixed_destructive_classes")
 				}
@@ -981,19 +970,6 @@ func classRank(c codex.DestructiveClass) uint8 {
 		return 9
 	default:
 		return 0
-	}
-}
-
-func protectedKindToClass(kind codex.ProtectedPathKind) codex.DestructiveClass {
-	switch kind {
-	case codex.ProtectedTracked:
-		return codex.ClassTrackedFileRemove
-	case codex.ProtectedAttemptAnchor:
-		return codex.ClassAttemptAnchorRemove
-	case codex.ProtectedRegisteredArtifact:
-		return codex.ClassRegisteredArtifactRemove
-	default:
-		return codex.ClassTrackedFileRemove
 	}
 }
 
@@ -1296,22 +1272,6 @@ func isExecWrapperBasename(name string) bool {
 	default:
 		return false
 	}
-}
-
-func extractRemoveTargets(args []string) []string {
-	endOfOpts := false
-	var targets []string
-	for _, arg := range args {
-		if !endOfOpts && arg == "--" {
-			endOfOpts = true
-			continue
-		}
-		if !endOfOpts && strings.HasPrefix(arg, "-") {
-			continue
-		}
-		targets = append(targets, arg)
-	}
-	return targets
 }
 
 func baseName(program string) string {
