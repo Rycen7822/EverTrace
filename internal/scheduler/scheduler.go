@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -868,6 +869,9 @@ func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, cfg con
 	case JobKindProcedurePromotion:
 		return s.executeProcedurePromotion(ctx, job, cfg, nowUS)
 
+	case JobKindCapabilityInventory:
+		return s.executeCapabilityInventory(ctx, job, nowUS)
+
 	case JobKindRepoScopePurge:
 		if _, err := s.store.PurgeRepository(ctx, store.PurgeRepositoryRequest{
 			RepositoryID: job.TargetRevision,
@@ -911,6 +915,75 @@ func (s *Scheduler) executeProcedurePromotion(ctx context.Context, job store.Job
 	}
 	_ = s.FinishJob(ctx, job, "succeeded", "completed", nil, s.clock.NowUS())
 	return Progress{Completed: 1}, nil
+}
+
+func (s *Scheduler) executeCapabilityInventory(
+	ctx context.Context,
+	job store.Job,
+	nowUS int64,
+) (Progress, error) {
+	if s.inventory == nil {
+		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
+		return Progress{Completed: 1}, nil
+	}
+	runner, ok := s.inventory.(importer.InventoryJobRunner)
+	if !ok {
+		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
+		return Progress{Completed: 1}, nil
+	}
+
+	res, err := runner.RunInventoryJob(ctx, job)
+	finishNowUS := s.clock.NowUS()
+	if finishNowUS < nowUS {
+		finishNowUS = nowUS
+	}
+	if err == nil {
+		ref := res.SnapshotID
+		if ref == "" {
+			ref = job.JobID
+		}
+		_ = s.finishJobWithRef(ctx, job, "succeeded", "completed", &ref, nil, finishNowUS)
+		return Progress{Completed: 1}, nil
+	}
+
+	if errors.Is(err, importer.ErrInventoryLeaseLost) {
+		return Progress{Retryable: true}, nil
+	}
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		return Progress{Retryable: true}, nil
+	}
+	if errors.Is(err, importer.ErrStaleFrontier) || errors.Is(err, importer.ErrBusy) {
+		if job.Attempt >= MaxLLMAttempts {
+			_ = s.FinishJob(ctx, job, "failed", "source_unavailable", nil, finishNowUS)
+			return Progress{Completed: 1}, nil
+		}
+		backoff := satAddI64(finishNowUS, RetryDelay.Microseconds())
+		_ = s.requeueLeasedJob(ctx, job, &backoff, finishNowUS)
+		return Progress{Retryable: true}, nil
+	}
+
+	reason := mapInventoryFailureReason(err)
+	_ = s.FinishJob(ctx, job, "failed", reason, nil, finishNowUS)
+	return Progress{Completed: 1}, nil
+}
+
+func mapInventoryFailureReason(err error) string {
+	switch {
+	case errors.Is(err, importer.ErrInventoryRevoked):
+		return "revoked"
+	case errors.Is(err, importer.ErrInventoryStale):
+		return "stale_generation"
+	case errors.Is(err, importer.ErrBudget), errors.Is(err, context.DeadlineExceeded):
+		return "budget_exhausted"
+	case errors.Is(err, importer.ErrChanged):
+		return "source_replaced"
+	case errors.Is(err, importer.ErrCorrupt), errors.Is(err, store.ErrStoreCorrupt):
+		return "integrity_failure"
+	case errors.Is(err, importer.ErrInvalidCommand), errors.Is(err, importer.ErrUnsupported):
+		return "unsupported"
+	default:
+		return "source_unavailable"
+	}
 }
 
 // ComputeNextWakeAt computes the exact earliest wakeup timestamp considering:
@@ -1005,6 +1078,11 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 		}
 		isCapture := IsCaptureJob(job.Kind) || job.Kind == JobKindCaptureArtifact
 		if isCapture && (job.State == "queued" || (job.State == "failed" && job.ConfigHash == cfgHash)) {
+			rem := *job.BackoffUntilUS - nowUS
+			minTime(now.Add(time.Duration(rem) * time.Microsecond))
+			continue
+		}
+		if job.Kind == JobKindCapabilityInventory && job.State == "queued" {
 			rem := *job.BackoffUntilUS - nowUS
 			minTime(now.Add(time.Duration(rem) * time.Microsecond))
 			continue

@@ -327,7 +327,8 @@ func (s *Scheduler) ClaimJob(
 	}
 
 	llmJob := IsSynthesisLLMJobKind(current.Kind)
-	if llmJob && current.BackoffUntilUS != nil && *current.BackoffUntilUS > nowUS {
+	respectsBackoff := llmJob || current.Kind == JobKindCapabilityInventory
+	if respectsBackoff && current.BackoffUntilUS != nil && *current.BackoffUntilUS > nowUS {
 		return nil, nil
 	}
 
@@ -374,7 +375,7 @@ func (s *Scheduler) ClaimJob(
 			if live.State != "queued" || live.TargetGeneration != current.TargetGeneration || live.Attempt != current.Attempt {
 				return nil
 			}
-			if llmJob && live.BackoffUntilUS != nil && *live.BackoffUntilUS > nowUS {
+			if respectsBackoff && live.BackoffUntilUS != nil && *live.BackoffUntilUS > nowUS {
 				return nil
 			}
 			superseded, err := hasNewerJobGeneration(tx.Conn(), *live)
@@ -525,6 +526,19 @@ func (s *Scheduler) FinishJob(
 	backoffUntilUS *int64,
 	nowUS int64,
 ) error {
+	ref := job.TargetRevision
+	return s.finishJobWithRef(ctx, job, outcome, reason, &ref, backoffUntilUS, nowUS)
+}
+
+func (s *Scheduler) finishJobWithRef(
+	ctx context.Context,
+	job store.Job,
+	outcome string,
+	reason string,
+	resultRef *string,
+	backoffUntilUS *int64,
+	nowUS int64,
+) error {
 	if s.store == nil {
 		return nil
 	}
@@ -532,7 +546,6 @@ func (s *Scheduler) FinishJob(
 	if outcome == "succeeded" {
 		state = "succeeded"
 	}
-	ref := job.TargetRevision
 	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		live, err := tx.GetJob(job.JobID)
 		if err != nil {
@@ -564,7 +577,7 @@ func (s *Scheduler) FinishJob(
 			}
 		}
 		wasLeased := live.State == "leased"
-		term := store.MakeTerminalJob(*live, state, outcome, reason, &ref, backoffUntilUS)
+		term := store.MakeTerminalJob(*live, state, outcome, reason, resultRef, backoffUntilUS)
 		term.OccurredAtUS = nowUS
 		term.UpdatedSeq = tx.Seq()
 		if err := tx.UpsertJob(term); err != nil {
@@ -574,6 +587,57 @@ func (s *Scheduler) FinishJob(
 			return supersedeOlderQueuedJobs(tx, term, nowUS)
 		}
 		return nil
+	})
+}
+
+func (s *Scheduler) requeueLeasedJob(
+	ctx context.Context,
+	job store.Job,
+	backoffUntilUS *int64,
+	nowUS int64,
+) error {
+	if s.store == nil {
+		return nil
+	}
+	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		live, err := tx.GetJob(job.JobID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
+			return err
+		}
+		if live.State != "leased" {
+			return nil
+		}
+		if job.Attempt > 0 && live.Attempt != job.Attempt {
+			return nil
+		}
+		if job.TargetGeneration > 0 && live.TargetGeneration != job.TargetGeneration {
+			return nil
+		}
+		if !equalOptionalInt64(live.LeaseUntilUS, job.LeaseUntilUS) {
+			return nil
+		}
+		superseded, err := hasNewerJobGeneration(tx.Conn(), *live)
+		if err != nil {
+			return err
+		}
+		if superseded {
+			ref := live.TargetRevision
+			stale := store.MakeTerminalJob(*live, "failed", "failed", "stale_generation", &ref, nil)
+			stale.OccurredAtUS = nowUS
+			stale.UpdatedSeq = tx.Seq()
+			return tx.UpsertJob(stale)
+		}
+		retry := *live
+		retry.State = "queued"
+		retry.LeaseUntilUS = nil
+		retry.BackoffUntilUS = backoffUntilUS
+		retry.TerminalJSON = nil
+		retry.OccurredAtUS = nowUS
+		retry.UpdatedSeq = tx.Seq()
+		return tx.UpsertJob(retry)
 	})
 }
 

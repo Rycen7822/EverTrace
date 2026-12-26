@@ -139,7 +139,8 @@ func SelectJobs(
 		if mg, exists := maxGen[key]; exists && job.TargetGeneration < mg {
 			continue
 		}
-		if IsSynthesisLLMJobKind(job.Kind) && job.BackoffUntilUS != nil && *job.BackoffUntilUS > nowUS {
+		if (IsSynthesisLLMJobKind(job.Kind) || job.Kind == JobKindCapabilityInventory) &&
+			job.BackoffUntilUS != nil && *job.BackoffUntilUS > nowUS {
 			continue
 		}
 		if existing, exists := active[key]; exists {
