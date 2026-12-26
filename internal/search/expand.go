@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 )
 
@@ -76,8 +77,8 @@ func QueryAdjacentRelations(
 	if rx == nil || len(seeds) == 0 || len(kinds) == 0 || limit <= 0 {
 		return nil, false, nil
 	}
-	seedPh := sqlPlaceholders(len(seeds))
-	kindPh := sqlPlaceholders(len(kinds))
+	seedPh := sqliteutil.Placeholders(len(seeds))
+	kindPh := sqliteutil.Placeholders(len(kinds))
 
 	var where string
 	var args []any
@@ -114,7 +115,7 @@ func QueryAdjacentRelations(
 		return nil, false, fmt.Errorf("search: prepare relations query: %w", err)
 	}
 	defer stmt.Close()
-	if err := bindArgs(stmt, args); err != nil {
+	if err := sqliteutil.BindArgs(stmt, args...); err != nil {
 		return nil, false, err
 	}
 

@@ -1036,3 +1036,72 @@ func TestLoadAuthorizedBridgeProcedureRevsUnknownScopeFailsClosed(t *testing.T) 
 		t.Fatalf("WithReadTx: %v", err)
 	}
 }
+
+func TestDefaultReadAuthorizerLiveTrustHooks(t *testing.T) {
+	st, _ := openTestStore(t)
+	ctx := context.Background()
+	rTrusted := model.NewRepositoryID()
+	rUntrusted := model.NewRepositoryID()
+	rUnknown := model.NewRepositoryID()
+	rDisabled := model.NewRepositoryID()
+	rMissing := model.NewRepositoryID()
+	seedRepo(t, st, rTrusted, false, false)
+	seedRepo(t, st, rUntrusted, false, false)
+	seedRepo(t, st, rUnknown, false, false)
+	seedRepo(t, st, rDisabled, true, false)
+
+	var evalCalls []string
+	var untrustedCalls []model.RepositoryID
+	auth := &DefaultReadAuthorizer{
+		LiveTrustEval: func(_ context.Context, locator string) model.TrustState {
+			evalCalls = append(evalCalls, locator)
+			switch locator {
+			case "/tmp/" + rTrusted.String():
+				return model.TrustTrusted
+			case "/tmp/" + rUntrusted.String():
+				return model.TrustUntrusted
+			default:
+				return model.TrustUnknown
+			}
+		},
+		OnUntrusted: func(rid model.RepositoryID) {
+			untrustedCalls = append(untrustedCalls, rid)
+		},
+	}
+
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		ids := []model.RepositoryID{rTrusted, rUntrusted, rUnknown, rDisabled, rMissing}
+		blk, err := auth.BlockedRepositories(ctx, rx, ids)
+		if err != nil {
+			return err
+		}
+		if _, ok := blk[rTrusted]; ok {
+			t.Fatalf("trusted repo should not be blocked")
+		}
+		for _, id := range []model.RepositoryID{rUntrusted, rUnknown, rDisabled, rMissing} {
+			if _, ok := blk[id]; !ok {
+				t.Fatalf("repo %s should be blocked", id)
+			}
+		}
+		if !slices.Equal(untrustedCalls, []model.RepositoryID{rUntrusted}) {
+			t.Fatalf("OnUntrusted = %v, want [%s]", untrustedCalls, rUntrusted)
+		}
+		if slices.Contains(evalCalls, "/tmp/"+rDisabled.String()) {
+			t.Fatalf("disabled repo must short-circuit before LiveTrustEval: %v", evalCalls)
+		}
+		// Without LiveTrustEval, missing unregistered repo remains allowed.
+		noLive, err := (&DefaultReadAuthorizer{}).BlockedRepositories(ctx, rx, []model.RepositoryID{rMissing, rDisabled})
+		if err != nil {
+			return err
+		}
+		if _, ok := noLive[rMissing]; ok {
+			t.Fatalf("unregistered repo should be allowed when LiveTrustEval is nil")
+		}
+		if _, ok := noLive[rDisabled]; !ok {
+			t.Fatalf("disabled repo must still be blocked when LiveTrustEval is nil")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("WithReadTx: %v", err)
+	}
+}

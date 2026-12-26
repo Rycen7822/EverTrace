@@ -514,3 +514,93 @@ func TestRecallWorkerAndCueServiceBlockNullEpisodeRepoAcrossClosure(t *testing.T
 		})
 	}
 }
+
+type stubBlockedRepoChecker struct {
+	blocked map[model.RepositoryID]struct{}
+}
+
+func (s stubBlockedRepoChecker) BlockedRepositories(
+	_ context.Context,
+	_ *store.ReadTx,
+	repoIDs []model.RepositoryID,
+) (map[model.RepositoryID]struct{}, error) {
+	out := make(map[model.RepositoryID]struct{})
+	for _, id := range repoIDs {
+		if _, ok := s.blocked[id]; ok {
+			out[id] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+func TestRevalidateNeedForDeliveryWithCheckerAndAliasClosure(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	aliasRepo := f.repoID
+	cp := f.makeCheckpoint(1, model.VerifierPassed, model.CheckpointCompact, []string{"alias loop"})
+
+	seedNullEpisodeRepoContext(t, f, cp, nullEpisodeContextOpts{
+		taskPayloadJSON: `{"scope_memberships":[{"repository_id":"` + aliasRepo.String() + `"}]}`,
+	})
+	if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertRepository(store.Repository{
+			RepositoryID:       aliasRepo.String(),
+			RepositoryRevision: 1,
+			ObjectFormat:       "sha1",
+			CurrentPath:        "/tmp/" + aliasRepo.String(),
+			RecordedAtUS:       f.nowUS,
+			PayloadJSON:        `{}`,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := makeRuntimeSnapshot(t, f.dataDir, 101, f.manifest, hostwire.RecallCueGateActive)
+	w, err := recall.NewWorker(recall.WorkerConfig{
+		Store:   f.st,
+		DataDir: f.dataDir,
+		Runtime: rt,
+		Clock:   func() int64 { return f.nowUS },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if err := w.ProcessBatch(ctx, true); err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+
+	var activeNeed model.RecallNeed
+	if err := f.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		ctxs, err := recall.LoadCurrentContexts(rx, 8)
+		if err != nil || len(ctxs) != 1 || len(ctxs[0].Needs) != 1 {
+			t.Fatalf("expected 1 active need, err=%v ctxs=%+v", err, ctxs)
+		}
+		activeNeed = ctxs[0].Needs[0]
+
+		// Default checker allows trusted aliasRepo -> ValidityValid.
+		valOK, err := recall.RevalidateNeedForDelivery(
+			ctx, rx, activeNeed, recall.DefaultSourceReadabilityChecker{}, f.nowUS+5,
+		)
+		if err != nil {
+			return err
+		}
+		if valOK.Kind != recall.ValidityValid {
+			t.Fatalf("default checker got %+v, want ValidityValid", valOK)
+		}
+		// Pluggable checker blocking aliasRepo MUST reject via ValidityUnavailable.
+		valBlk, err := recall.RevalidateNeedForDeliveryWithChecker(
+			ctx, rx, activeNeed, recall.DefaultSourceReadabilityChecker{},
+			stubBlockedRepoChecker{blocked: map[model.RepositoryID]struct{}{aliasRepo: {}}},
+			f.nowUS+5,
+		)
+		if err != nil {
+			return err
+		}
+		if valBlk.Kind != recall.ValidityUnavailable {
+			t.Fatalf("pluggable checker blocking aliasRepo got %+v, want ValidityUnavailable", valBlk)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

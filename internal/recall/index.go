@@ -11,6 +11,7 @@ import (
 
 	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -87,45 +88,26 @@ type BlockedRepoChecker interface {
 // DefaultBlockedRepoChecker inspects SQLite `repositories` and `scope_purges`.
 type DefaultBlockedRepoChecker struct{}
 
-func (DefaultBlockedRepoChecker) BlockedRepositories(_ context.Context, r *store.ReadTx, repoIDs []model.RepositoryID) (map[model.RepositoryID]struct{}, error) {
+func (DefaultBlockedRepoChecker) BlockedRepositories(
+	_ context.Context,
+	r *store.ReadTx,
+	repoIDs []model.RepositoryID,
+) (map[model.RepositoryID]struct{}, error) {
 	blocked := make(map[model.RepositoryID]struct{})
 	if r == nil || len(repoIDs) == 0 {
 		return blocked, nil
 	}
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT r.user_disabled, r.trust_revoked,
-		       EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = r.repository_id)
-		FROM repositories r WHERE r.repository_id = ?
-	`)
+	idStrs := make([]string, len(repoIDs))
+	for i, id := range repoIDs {
+		idStrs[i] = id.String()
+	}
+	blockedStrs, err := store.BlockedRepositories(r, idStrs)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	purgeStmt, _, err := r.Conn().Prepare(`SELECT 1 FROM scope_purges WHERE repository_id = ? LIMIT 1`)
-	if err != nil {
-		return nil, err
-	}
-	defer purgeStmt.Close()
-
 	for _, id := range repoIDs {
-		stmt.Reset()
-		stmt.BindText(1, id.String())
-		if stmt.Step() {
-			if stmt.ColumnInt64(0) != 0 || stmt.ColumnInt64(1) != 0 || stmt.ColumnInt64(2) != 0 {
-				blocked[id] = struct{}{}
-			}
-			continue
-		}
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		purgeStmt.Reset()
-		purgeStmt.BindText(1, id.String())
-		if purgeStmt.Step() {
+		if _, ok := blockedStrs[id.String()]; ok {
 			blocked[id] = struct{}{}
-		}
-		if err := purgeStmt.Err(); err != nil {
-			return nil, err
 		}
 	}
 	return blocked, nil
@@ -214,10 +196,10 @@ func LoadTriggerIndex(r *store.ReadTx) (*TriggerIndex, error) {
 	for stmt.Step() {
 		contractIDHex := stmt.ColumnText(0)
 		sourceRevStr := stmt.ColumnText(1)
-		repoID := scanNullText(stmt, 2)
-		wtID := scanNullText(stmt, 3)
-		taskID := scanNullText(stmt, 4)
-		supportState := scanNullText(stmt, 5)
+		repoID := sqliteutil.ScanNullText(stmt, 2)
+		wtID := sqliteutil.ScanNullText(stmt, 3)
+		taskID := sqliteutil.ScanNullText(stmt, 4)
+		supportState := sqliteutil.ScanNullText(stmt, 5)
 		payloadJSON := stmt.ColumnText(7)
 
 		var contract model.FutureCueContract
@@ -440,14 +422,6 @@ func FromHostwireCue(c hostwire.RecallCueSnapshot) (model.RecallCueSnapshot, err
 		return model.RecallCueSnapshot{}, ErrInvalidInput
 	}
 	return out, nil
-}
-
-func scanNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnText(col)
-	return &v
 }
 
 func readStoreFrontier(r *store.ReadTx) (int64, error) {

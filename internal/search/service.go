@@ -14,6 +14,7 @@ import (
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -988,7 +989,7 @@ func filterLiveCandidates(
 			}
 		}
 		if conn != nil {
-			if isObjectDeleted(conn, c.ObjectKind, c.SourceRef) ||
+			if isObjectDeleted(rx, c.ObjectKind, c.SourceRef) ||
 				isObjectSuppressedInDB(conn, c.ObjectKind, c.SourceRef, c.CandidateID) {
 				continue
 			}
@@ -1232,7 +1233,7 @@ func (s *Service) routeOrMatchProcedures(
 				delete(procRevSet, revID)
 				continue
 			}
-			pRow, lookupErr := getProcedureByRevision(rx.Conn(), revID)
+			pRow, lookupErr := rx.GetProcedureByRef(revID)
 			if lookupErr == nil {
 				if !pRow.IsCurrent ||
 					isDormantOrSuppressedRef(pRow.ProcedureID, vitalitySnap, suppression) ||
@@ -1262,7 +1263,7 @@ func (s *Service) routeOrMatchProcedures(
 				if !strings.HasPrefix(digID, "sdig:") {
 					continue
 				}
-				if d, err := getSemanticDigestByID(rx.Conn(), digID); err == nil {
+				if d, err := rx.GetSemanticDigestByID(digID); err == nil {
 					var parsed model.SemanticDigest
 					if json.Unmarshal([]byte(d.PayloadJSON), &parsed) == nil {
 						n := min(len(parsed.SelectedDirectRefs), 12)
@@ -1297,14 +1298,14 @@ func (s *Service) routeOrMatchProcedures(
 				// Defense-in-depth: reject any revision persisted in SQLite that failed
 				// authRevs (dormant, tombstoned, suppressed, or out-of-scope), while still
 				// permitting purely in-memory stub routers that do not seed `procedures`.
-				if _, lookupErr := getProcedureByRevision(rx.Conn(), revID); lookupErr == nil {
+				if _, lookupErr := rx.GetProcedureByRef(revID); lookupErr == nil {
 					continue
 				} else if !errors.Is(lookupErr, store.ErrNotFound) {
 					continue
 				}
 				if isDormantOrSuppressedRef(revID, vitalitySnap, suppression) ||
 					hasInSet(deletedProcIDs, revID) || hasInSet(suppressedProcIDs, revID) ||
-					isObjectDeleted(rx.Conn(), "procedure", revID) ||
+					isObjectDeleted(rx, "procedure", revID) ||
 					isObjectSuppressedInDB(rx.Conn(), "procedure", "", revID) {
 					continue
 				}
@@ -1778,8 +1779,8 @@ func loadAuthorizedBridgeProcedureRevs(
 			revID:     stmt.ColumnText(0),
 			procID:    stmt.ColumnText(1),
 			scopeKind: stmt.ColumnText(2),
-			repoID:    scanOptText(stmt, 3),
-			wtID:      scanOptText(stmt, 4),
+			repoID:    sqliteutil.ScanNullText(stmt, 3),
+			wtID:      sqliteutil.ScanNullText(stmt, 4),
 		})
 	}
 	stepErr := stmt.Err()
@@ -2187,7 +2188,7 @@ func (s *Service) Get(ctx context.Context, req GetRequest) (*GetResult, error) {
 			return rErr
 		}
 		if obj.repoID == nil && obj.wtID != nil && *obj.wtID != "" {
-			wtRepos, wtInv, wErr := resolveWorktreeRepoIDs(ctx, rx.Conn(), []string{*obj.wtID})
+			wtRepos, wtInv, wErr := resolveWorktreeRepoIDs(ctx, rx, []string{*obj.wtID})
 			if wErr != nil {
 				return wErr
 			}
@@ -2368,7 +2369,7 @@ func resolveAndValidateSearchScope(
 				if wsSpec.Kind == WorkspaceWorktree {
 					return searchScopeCheck{scopeUnresolved: true}, nil
 				}
-				wtRepos, wtInv, rErr := resolveWorktreeRepoIDs(ctx, rx.Conn(), []string{wtStr})
+				wtRepos, wtInv, rErr := resolveWorktreeRepoIDs(ctx, rx, []string{wtStr})
 				if rErr != nil {
 					if errors.Is(rErr, ErrDeadlineExhausted) {
 						return searchScopeCheck{authTimedOut: true}, nil

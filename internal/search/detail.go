@@ -3,34 +3,57 @@ package search
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
-	"evertrace/internal/repo"
 	"evertrace/internal/security"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
 
 // ============================================================================
-// Default SQLite + repo.ReadAuthority Authorizer (Deadline-Safe)
+// Default SQLite + Live-Trust Hook Authorizer (Deadline-Safe)
 // ============================================================================
 
+// TrustEvaluator evaluates live host trust for a repository locator
+// (satisfied by *repo.ReadAuthority without importing internal/repo).
+type TrustEvaluator interface {
+	EvaluateTrust(ctx context.Context, locator string) model.TrustState
+}
+
 // DefaultReadAuthorizer evaluates durable repository gates (scope_purges,
-// user_disabled, trust_revoked), optional live host trust via *repo.ReadAuthority,
-// object_deletions, and suppression_hashes.
+// user_disabled, trust_revoked), optional live host trust via LiveTrustEval or
+// Authority, object_deletions, and suppression_hashes.
 //
-// Critical invariant: context deadline expiry returns ErrDeadlineExhausted
-// instead of misclassifying healthy rows as blocked ("source_read_restricted").
+// Critical invariants:
+//   - Context deadline expiry returns ErrDeadlineExhausted instead of
+//     misclassifying healthy rows as blocked ("source_read_restricted").
+//   - Zero nested transactions: OnUntrusted records newly observed untrusted
+//     repositories for deferred revocation outside the enclosing ReadTx.
 type DefaultReadAuthorizer struct {
-	Authority *repo.ReadAuthority
+	Authority     TrustEvaluator
+	LiveTrustEval func(ctx context.Context, locator string) model.TrustState
+	OnUntrusted   func(model.RepositoryID)
 }
 
 var _ ReadAuthorizer = (*DefaultReadAuthorizer)(nil)
+
+func (a *DefaultReadAuthorizer) liveTrustEvaluator() func(context.Context, string) model.TrustState {
+	if a == nil {
+		return nil
+	}
+	if a.LiveTrustEval != nil {
+		return a.LiveTrustEval
+	}
+	if a.Authority != nil {
+		return a.Authority.EvaluateTrust
+	}
+	return nil
+}
 
 func (a *DefaultReadAuthorizer) BlockedRepositories(
 	ctx context.Context,
@@ -48,49 +71,61 @@ func (a *DefaultReadAuthorizer) BlockedRepositories(
 		return nil, ErrStore
 	}
 
+	uniqueIDs := make([]model.RepositoryID, 0, len(repoIDs))
+	idStrs := make([]string, 0, len(repoIDs))
 	seen := make(map[model.RepositoryID]struct{}, len(repoIDs))
 	for _, rid := range repoIDs {
-		if ctx != nil && ctx.Err() != nil {
-			return nil, ErrDeadlineExhausted
-		}
 		if _, dup := seen[rid]; dup {
 			continue
 		}
 		seen[rid] = struct{}{}
+		uniqueIDs = append(uniqueIDs, rid)
+		idStrs = append(idStrs, rid.String())
+	}
 
-		purged, err := isRepoPurged(rx.Conn(), rid.String())
+	if ctx != nil && ctx != rx.Context() && ctx.Done() != nil {
+		old := rx.Conn().SetInterrupt(ctx)
+		defer rx.Conn().SetInterrupt(old)
+	}
+
+	liveEval := a.liveTrustEvaluator()
+	if liveEval == nil {
+		blockedStrs, err := store.BlockedRepositories(rx, idStrs)
 		if err != nil {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, ErrDeadlineExhausted
-			}
-			return nil, err
+			return nil, checkClosureCtx(ctx, err)
 		}
-		if purged {
-			blocked[rid] = struct{}{}
-			continue
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ErrDeadlineExhausted
 		}
-		repoRow, err := rx.GetRepository(rid.String())
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				// If a repository row was not explicitly registered in repositories
-				// table, treat as allowed unless a live ReadAuthority denies it.
-				if a != nil && a.Authority != nil {
-					blocked[rid] = struct{}{}
-				}
-				continue
-			}
-			if ctx != nil && ctx.Err() != nil {
-				return nil, ErrDeadlineExhausted
-			}
-			return nil, err
-		}
-		if repoRow.UserDisabled || repoRow.TrustRevoked {
-			blocked[rid] = struct{}{}
-			continue
-		}
-		if a != nil && a.Authority != nil {
-			if a.Authority.EvaluateTrust(ctx, repoRow.CurrentPath) != model.TrustTrusted {
+		for _, rid := range uniqueIDs {
+			if _, ok := blockedStrs[rid.String()]; ok {
 				blocked[rid] = struct{}{}
+			}
+		}
+		return blocked, nil
+	}
+
+	states, err := store.GetRepositoryGateStates(rx, idStrs)
+	if err != nil {
+		return nil, checkClosureCtx(ctx, err)
+	}
+	for _, rid := range uniqueIDs {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ErrDeadlineExhausted
+		}
+		st := states[rid.String()]
+		if st.Purged || st.Repository == nil || st.Repository.UserDisabled || st.Repository.TrustRevoked {
+			blocked[rid] = struct{}{}
+			continue
+		}
+		trust := liveEval(ctx, st.Repository.CurrentPath)
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ErrDeadlineExhausted
+		}
+		if trust != model.TrustTrusted {
+			blocked[rid] = struct{}{}
+			if trust == model.TrustUntrusted && a != nil && a.OnUntrusted != nil {
+				a.OnUntrusted(rid)
 			}
 		}
 	}
@@ -153,7 +188,7 @@ func (a *DefaultReadAuthorizer) AuthorizeCandidates(
 				continue
 			}
 		}
-		if rx != nil && isObjectDeleted(rx.Conn(), c.ObjectKind, c.SourceRef) {
+		if rx != nil && isObjectDeleted(rx, c.ObjectKind, c.SourceRef) {
 			blockedIDs[c.CandidateID] = struct{}{}
 			continue
 		}
@@ -193,25 +228,14 @@ func (a *DefaultReadAuthorizer) AuthorizeObject(
 	if !ClosureAllowed(closure, repoCtx, blocked) {
 		return false, nil
 	}
-	if rx != nil && isObjectDeleted(rx.Conn(), objectKind, objectID) {
+	if rx != nil && isObjectDeleted(rx, objectKind, objectID) {
 		return false, nil
 	}
 	return true, nil
 }
 
-func isRepoPurged(conn *sqlite3.Conn, repoID string) (bool, error) {
-	stmt, _, err := conn.Prepare(`SELECT 1 FROM scope_purges WHERE repository_id = ? LIMIT 1`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, repoID)
-	found := stmt.Step()
-	return found, stmt.Err()
-}
-
-func isObjectDeleted(conn *sqlite3.Conn, objectKind, objectID string) bool {
-	if conn == nil || objectID == "" {
+func isObjectDeleted(r store.Reader, objectKind, objectID string) bool {
+	if r == nil || objectID == "" {
 		return false
 	}
 	var targetKind string
@@ -225,14 +249,8 @@ func isObjectDeleted(conn *sqlite3.Conn, objectKind, objectID string) bool {
 	default:
 		return false
 	}
-	stmt, _, err := conn.Prepare(`SELECT 1 FROM object_deletions WHERE target_kind = ? AND target_id = ? LIMIT 1`)
-	if err != nil {
-		return false
-	}
-	defer stmt.Close()
-	stmt.BindText(1, targetKind)
-	stmt.BindText(2, objectID)
-	return stmt.Step()
+	deleted, err := store.IsObjectDeleted(r, targetKind, objectID)
+	return err == nil && deleted
 }
 
 func isSuppressionHashPresent(conn *sqlite3.Conn, hash string) bool {
@@ -367,7 +385,7 @@ func collectCodeEvolutionChain(
 	if err != nil {
 		return nil, err
 	}
-	if err := bindArgs(stmt, args); err != nil {
+	if err := sqliteutil.BindArgs(stmt, args...); err != nil {
 		stmt.Close()
 		return nil, err
 	}
@@ -375,8 +393,8 @@ func collectCodeEvolutionChain(
 		obsRef := stmt.ColumnText(0)
 		evTime := stmt.ColumnInt64(1)
 		srcSeq := stmt.ColumnInt64(2)
-		wtID := derefStr(scanOptText(stmt, 3))
-		rID := scanOptText(stmt, 4)
+		wtID := derefStr(sqliteutil.ScanNullText(stmt, 3))
+		rID := sqliteutil.ScanNullText(stmt, 4)
 		text := stmt.ColumnText(5)
 		if !IsSuccessfulEditSurface(text, queryLower) {
 			continue
@@ -418,7 +436,7 @@ func collectCodeEvolutionChain(
 	if err != nil {
 		return nil, err
 	}
-	if err := bindArgs(sdStmt, sdArgs); err != nil {
+	if err := sqliteutil.BindArgs(sdStmt, sdArgs...); err != nil {
 		sdStmt.Close()
 		return nil, err
 	}
@@ -435,9 +453,9 @@ func collectCodeEvolutionChain(
 		raw = append(raw, rawStep{
 			eventTimeUS: sdStmt.ColumnInt64(1),
 			sourceSeq:   sdStmt.ColumnInt64(2),
-			worktreeID:  derefStr(scanOptText(sdStmt, 3)),
+			worktreeID:  derefStr(sqliteutil.ScanNullText(sdStmt, 3)),
 			obsRef:      obsRef,
-			repoID:      scanOptText(sdStmt, 4),
+			repoID:      sqliteutil.ScanNullText(sdStmt, 4),
 			text:        text,
 		})
 	}
@@ -603,12 +621,12 @@ func expandGroundedEvidenceWindow(
 		       sr.source_sequence, sr.observation_role, sr.repository_id,
 		       sr.surface_text, sr.suppression_ref_hash
 		FROM source_records sr
-		WHERE sr.source_observation_id IN (` + sqlPlaceholders(len(anchorIDs)) + `)
+		WHERE sr.source_observation_id IN (` + sqliteutil.Placeholders(len(anchorIDs)) + `)
 	`)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := bindArgs(aStmt, stringsToAny(anchorIDs)); err != nil {
+	if err := sqliteutil.BindArgs(aStmt, stringsToAny(anchorIDs)...); err != nil {
 		aStmt.Close()
 		return nil, nil, err
 	}
@@ -618,9 +636,9 @@ func expandGroundedEvidenceWindow(
 		rev := aStmt.ColumnText(2)
 		seq := aStmt.ColumnInt64(3)
 		role := aStmt.ColumnText(4)
-		rID := scanOptText(aStmt, 5)
-		surfText := scanOptText(aStmt, 6)
-		suppHash := scanOptText(aStmt, 7)
+		rID := sqliteutil.ScanNullText(aStmt, 5)
+		surfText := sqliteutil.ScanNullText(aStmt, 6)
+		suppHash := sqliteutil.ScanNullText(aStmt, 7)
 
 		lo := seq - GetEvidenceWindowRadius
 		if lo < 0 {
@@ -685,7 +703,7 @@ func expandGroundedEvidenceWindow(
 		if err != nil {
 			return nil, nil, err
 		}
-		if err := bindArgs(nStmt, []any{sk.inst, sk.rev, bounds[0], bounds[1], repoID.String()}); err != nil {
+		if err := sqliteutil.BindArgs(nStmt, sk.inst, sk.rev, bounds[0], bounds[1], repoID.String()); err != nil {
 			nStmt.Close()
 			return nil, nil, err
 		}
@@ -693,9 +711,9 @@ func expandGroundedEvidenceWindow(
 			obsID := nStmt.ColumnText(0)
 			seq := nStmt.ColumnInt64(1)
 			role := nStmt.ColumnText(2)
-			rID := scanOptText(nStmt, 3)
+			rID := sqliteutil.ScanNullText(nStmt, 3)
 			surfText := nStmt.ColumnText(4)
-			suppHash := scanOptText(nStmt, 5)
+			suppHash := sqliteutil.ScanNullText(nStmt, 5)
 			if _, wanted := targetSlots[seqSlot{inst: sk.inst, rev: sk.rev, seq: seq}]; !wanted {
 				continue
 			}
@@ -948,32 +966,22 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 	conn := rx.Conn()
 
 	// 1. Atoms (by atom_id current OR exact revision_id).
-	if strings.HasPrefix(identifier, "atom:") {
-		if a, err := rx.GetCurrentAtom(identifier); err == nil {
-			return atomRowToResolved(*a), nil
-		}
-	}
-	if a, err := getAtomByRevision(rx, identifier); err == nil {
+	if a, err := rx.GetAtomByRef(identifier); err == nil {
 		return atomRowToResolved(*a), nil
 	}
 
 	// 2. Procedures (by procedure_id current OR exact revision_id).
-	if strings.HasPrefix(identifier, "proc:") {
-		if p, err := rx.GetCurrentProcedure(identifier); err == nil {
-			return procedureRowToResolved(*p), nil
-		}
-	}
-	if p, err := getProcedureByRevision(conn, identifier); err == nil {
+	if p, err := rx.GetProcedureByRef(identifier); err == nil {
 		return procedureRowToResolved(*p), nil
 	}
 
 	// 3. Semantic digests (sdig:).
-	if d, err := getSemanticDigestByID(conn, identifier); err == nil {
+	if d, err := rx.GetSemanticDigestByID(identifier); err == nil {
 		return digestRowToResolved(*d), nil
 	}
 
 	// 4. Work episodes (ep: current OR revision_id).
-	if ep, err := getWorkEpisodeByRef(conn, identifier); err == nil {
+	if ep, err := rx.GetWorkEpisodeByRef(identifier); err == nil {
 		tid := ep.TaskID
 		var taskPtr *string
 		if tid != "" {
@@ -998,7 +1006,7 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 	if cand, err := model.ParseEvidenceCandidateRef(identifier); err == nil {
 		obsLookup = cand.ObservationID.String()
 	}
-	if sr, err := getSourceRecordByRef(conn, obsLookup); err == nil {
+	if sr, err := rx.GetSourceRecordByRef(obsLookup, obsLookup); err == nil {
 		text := sr.ObservationJSON
 		kind := "source_observation"
 		if strings.HasPrefix(identifier, "src:") {
@@ -1150,173 +1158,6 @@ func digestRowToResolved(d store.SemanticDigest) *resolvedObject {
 	}
 }
 
-func getProcedureByRevision(conn *sqlite3.Conn, revID string) (*store.Procedure, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT revision_id, procedure_id, is_current, scope_kind, repository_id, worktree_id,
-		       publication_state, support_state, title, summary,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM procedures WHERE revision_id = ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, revID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	return &store.Procedure{
-		RevisionID:       stmt.ColumnText(0),
-		ProcedureID:      stmt.ColumnText(1),
-		IsCurrent:        stmt.ColumnInt64(2) != 0,
-		ScopeKind:        stmt.ColumnText(3),
-		RepositoryID:     scanOptText(stmt, 4),
-		WorktreeID:       scanOptText(stmt, 5),
-		PublicationState: stmt.ColumnText(6),
-		SupportState:     scanOptText(stmt, 7),
-		Title:            stmt.ColumnText(8),
-		Summary:          stmt.ColumnText(9),
-		CreatedAtUS:      stmt.ColumnInt64(10),
-		OccurredAtUS:     stmt.ColumnInt64(11),
-		IngestedAtUS:     stmt.ColumnInt64(12),
-		UpdatedSeq:       stmt.ColumnInt64(13),
-		PayloadJSON:      stmt.ColumnText(14),
-	}, nil
-}
-
-func getSemanticDigestByID(conn *sqlite3.Conn, digestID string) (*store.SemanticDigest, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT semantic_digest_id, episode_id, source_instance_id, status, trigger_kind,
-		       from_watermark, to_watermark, repository_id, worktree_id, task_id,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM semantic_digests WHERE semantic_digest_id = ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, digestID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	return &store.SemanticDigest{
-		SemanticDigestID: stmt.ColumnText(0),
-		EpisodeID:        scanOptText(stmt, 1),
-		SourceInstanceID: scanOptText(stmt, 2),
-		Status:           stmt.ColumnText(3),
-		TriggerKind:      stmt.ColumnText(4),
-		FromWatermark:    stmt.ColumnInt64(5),
-		ToWatermark:      stmt.ColumnInt64(6),
-		RepositoryID:     scanOptText(stmt, 7),
-		WorktreeID:       scanOptText(stmt, 8),
-		TaskID:           scanOptText(stmt, 9),
-		CreatedAtUS:      stmt.ColumnInt64(10),
-		OccurredAtUS:     stmt.ColumnInt64(11),
-		IngestedAtUS:     stmt.ColumnInt64(12),
-		UpdatedSeq:       stmt.ColumnInt64(13),
-		PayloadJSON:      stmt.ColumnText(14),
-	}, nil
-}
-
-func getWorkEpisodeByRef(conn *sqlite3.Conn, ref string) (*store.WorkEpisode, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT revision_id, episode_id, is_current, task_id, workstream_id, repository_id, worktree_id,
-		       lifecycle_status, boundary_status, source_watermark, semantic_watermark,
-		       has_open_loops, open_loop_count, actionable, started_at_us, ended_at_us,
-		       occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM work_episodes
-		WHERE revision_id = ? OR (episode_id = ? AND is_current = 1)
-		LIMIT 1
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	return &store.WorkEpisode{
-		RevisionID:        stmt.ColumnText(0),
-		EpisodeID:         stmt.ColumnText(1),
-		IsCurrent:         stmt.ColumnInt64(2) != 0,
-		TaskID:            stmt.ColumnText(3),
-		WorkstreamID:      stmt.ColumnText(4),
-		RepositoryID:      scanOptText(stmt, 5),
-		WorktreeID:        scanOptText(stmt, 6),
-		LifecycleStatus:   stmt.ColumnText(7),
-		BoundaryStatus:    stmt.ColumnText(8),
-		SourceWatermark:   stmt.ColumnInt64(9),
-		SemanticWatermark: stmt.ColumnInt64(10),
-		HasOpenLoops:      stmt.ColumnInt64(11) != 0,
-		OpenLoopCount:     stmt.ColumnInt64(12),
-		Actionable:        stmt.ColumnInt64(13) != 0,
-		StartedAtUS:       scanOptInt64(stmt, 14),
-		EndedAtUS:         scanOptInt64(stmt, 15),
-		OccurredAtUS:      stmt.ColumnInt64(16),
-		IngestedAtUS:      stmt.ColumnInt64(17),
-		UpdatedSeq:        stmt.ColumnInt64(18),
-		PayloadJSON:       stmt.ColumnText(19),
-	}, nil
-}
-
-func getSourceRecordByRef(conn *sqlite3.Conn, ref string) (*store.SourceRecord, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT source_observation_id, source_receipt_id, source_instance_id, source_revision,
-		       source_record_identity, source_session_ref, source_kind, observation_role, archive_mode,
-		       source_sequence, event_time_us, recorded_at_us, repository_id, worktree_id, task_id,
-		       surface_text, surface_span_hash, suppression_ref_hash, receipt_json, observation_json, surface_json
-		FROM source_records
-		WHERE source_observation_id = ? OR source_receipt_id = ?
-		LIMIT 1
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	return &store.SourceRecord{
-		SourceObservationID:  stmt.ColumnText(0),
-		SourceReceiptID:      stmt.ColumnText(1),
-		SourceInstanceID:     stmt.ColumnText(2),
-		SourceRevision:       stmt.ColumnText(3),
-		SourceRecordIdentity: stmt.ColumnText(4),
-		SourceSessionRef:     stmt.ColumnText(5),
-		SourceKind:           stmt.ColumnText(6),
-		ObservationRole:      stmt.ColumnText(7),
-		ArchiveMode:          stmt.ColumnText(8),
-		SourceSequence:       stmt.ColumnInt64(9),
-		EventTimeUS:          stmt.ColumnInt64(10),
-		RecordedAtUS:         stmt.ColumnInt64(11),
-		RepositoryID:         scanOptText(stmt, 12),
-		WorktreeID:           scanOptText(stmt, 13),
-		TaskID:               scanOptText(stmt, 14),
-		SurfaceText:          scanOptText(stmt, 15),
-		SurfaceSpanHash:      scanOptText(stmt, 16),
-		SuppressionRefHash:   scanOptText(stmt, 17),
-		ReceiptJSON:          stmt.ColumnText(18),
-		ObservationJSON:      stmt.ColumnText(19),
-		SurfaceJSON:          scanOptText(stmt, 20),
-	}, nil
-}
-
 func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error) {
 	// Workstream
 	if strings.HasPrefix(ref, "ws:") {
@@ -1332,9 +1173,9 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					partition:    PartitionEvidence,
 					objectRef:    stmt.ColumnText(0),
 					revisionRef:  stmt.ColumnText(1),
-					repoID:       scanOptText(stmt, 2),
-					wtID:         scanOptText(stmt, 3),
-					taskID:       scanOptText(stmt, 4),
+					repoID:       sqliteutil.ScanNullText(stmt, 2),
+					wtID:         sqliteutil.ScanNullText(stmt, 3),
+					taskID:       sqliteutil.ScanNullText(stmt, 4),
 					contentTrust: model.ContentTrustObserved,
 					completeness: "complete",
 					payloadText:  stmt.ColumnText(5),
@@ -1359,9 +1200,9 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					partition:    PartitionMemory,
 					objectRef:    stmt.ColumnText(0),
 					revisionRef:  stmt.ColumnText(1),
-					repoID:       scanOptText(stmt, 2),
-					wtID:         scanOptText(stmt, 3),
-					taskID:       scanOptText(stmt, 4),
+					repoID:       sqliteutil.ScanNullText(stmt, 2),
+					wtID:         sqliteutil.ScanNullText(stmt, 3),
+					taskID:       sqliteutil.ScanNullText(stmt, 4),
 					contentTrust: model.ContentTrustAgentClaim,
 					completeness: "complete",
 					payloadText:  stmt.ColumnText(5),
@@ -1386,7 +1227,7 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					partition:    PartitionMemory,
 					objectRef:    stmt.ColumnText(0),
 					revisionRef:  stmt.ColumnText(1),
-					repoID:       scanOptText(stmt, 2),
+					repoID:       sqliteutil.ScanNullText(stmt, 2),
 					contentTrust: model.ContentTrustUserStatement,
 					completeness: "complete",
 					payloadText:  stmt.ColumnText(3),
@@ -1411,9 +1252,9 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					partition:    PartitionProcedure,
 					objectRef:    stmt.ColumnText(0),
 					revisionRef:  stmt.ColumnText(1),
-					repoID:       scanOptText(stmt, 2),
-					wtID:         scanOptText(stmt, 3),
-					taskID:       scanOptText(stmt, 4),
+					repoID:       sqliteutil.ScanNullText(stmt, 2),
+					wtID:         sqliteutil.ScanNullText(stmt, 3),
+					taskID:       sqliteutil.ScanNullText(stmt, 4),
 					contentTrust: model.ContentTrustObserved,
 					completeness: "complete",
 					payloadText:  stmt.ColumnText(5),
@@ -1439,9 +1280,9 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 					partition:    PartitionProcedure,
 					objectRef:    id,
 					revisionRef:  id,
-					repoID:       scanOptText(stmt, 1),
-					wtID:         scanOptText(stmt, 2),
-					taskID:       scanOptText(stmt, 3),
+					repoID:       sqliteutil.ScanNullText(stmt, 1),
+					wtID:         sqliteutil.ScanNullText(stmt, 2),
+					taskID:       sqliteutil.ScanNullText(stmt, 3),
 					contentTrust: model.ContentTrustObserved,
 					completeness: "complete",
 					payloadText:  stmt.ColumnText(4),
@@ -1475,7 +1316,7 @@ func getSearchDocByAnyRef(conn *sqlite3.Conn, ref string) (*store.SearchDoc, err
 		}
 		return nil, store.ErrNotFound
 	}
-	doc := scanSearchDocRow(stmt)
+	doc := store.ScanSearchDoc(stmt, 0)
 	return &doc, nil
 }
 

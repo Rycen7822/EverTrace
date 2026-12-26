@@ -2,11 +2,11 @@ package search
 
 import (
 	"context"
-	"encoding/json"
 	"slices"
 	"strings"
 
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -153,36 +153,21 @@ func addRefPrefixScope(
 
 func resolveWorktreeRepoIDs(
 	ctx context.Context,
-	conn *sqlite3.Conn,
+	rx *store.ReadTx,
 	wtIDs []string,
 ) (map[string][]model.RepositoryID, map[string]bool, error) {
 	reposByWt := make(map[string][]model.RepositoryID)
 	invalidWt := make(map[string]bool)
 	unique := dedupNonEmpty(wtIDs)
-	if conn == nil || len(unique) == 0 {
+	if rx == nil || len(unique) == 0 {
 		return reposByWt, invalidWt, nil
 	}
-	for start := 0; start < len(unique); start += closureBatchSize {
-		if ctx != nil && ctx.Err() != nil {
-			return nil, nil, ErrDeadlineExhausted
-		}
-		end := min(start+closureBatchSize, len(unique))
-		batch := unique[start:end]
-		q := `SELECT DISTINCT worktree_id, repository_id FROM worktrees WHERE worktree_id IN (` +
-			sqlPlaceholders(len(batch)) + `)`
-		stmt, _, err := conn.Prepare(q)
-		if err != nil {
-			return nil, nil, checkClosureCtx(ctx, err)
-		}
-		for i, id := range batch {
-			stmt.BindText(i+1, id)
-		}
-		for stmt.Step() {
-			wtID := stmt.ColumnText(0)
-			rStr := stmt.ColumnText(1)
-			if rStr == "" {
-				continue
-			}
+	rawByWt, err := store.ResolveWorktreeReposBatch(ctx, rx, unique)
+	if err != nil {
+		return nil, nil, checkClosureCtx(ctx, err)
+	}
+	for wtID, rawRepos := range rawByWt {
+		for _, rStr := range rawRepos {
 			rid, pErr := model.ParseRepositoryID(rStr)
 			if pErr != nil {
 				invalidWt[wtID] = true
@@ -190,18 +175,14 @@ func resolveWorktreeRepoIDs(
 			}
 			reposByWt[wtID] = append(reposByWt[wtID], rid)
 		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, nil, checkClosureCtx(ctx, stepErr)
-		}
 	}
 	return reposByWt, invalidWt, nil
 }
 
 // ResolveTaskScopeClosure resolves controlling repositories and worktrees for
 // every task ID in taskIDs across workstreams, work_episodes, work_attempts,
-// work_bindings, tasks.payload_json.scope_memberships, and worktrees.
+// work_bindings, tasks.payload_json (all 6 scope_memberships aliases + top-level
+// scope fields), and worktrees.
 func ResolveTaskScopeClosure(
 	ctx context.Context,
 	rx *store.ReadTx,
@@ -218,136 +199,30 @@ func ResolveTaskScopeClosure(
 	if rx == nil {
 		return out, nil
 	}
-	conn := rx.Conn()
-	taskWts := make(map[string]map[string]struct{}, len(unique))
-	allWtSet := make(map[string]struct{})
-
-	recordRepo := func(tid, rStr string) {
-		if rStr == "" {
-			return
-		}
-		cl := out[tid]
-		rid, pErr := model.ParseRepositoryID(rStr)
-		if pErr != nil {
-			cl.InvalidRepo = true
-		} else {
+	rawClosures, err := store.ResolveTaskScopeClosures(ctx, rx, unique)
+	if err != nil {
+		return nil, checkClosureCtx(ctx, err)
+	}
+	for tid, raw := range rawClosures {
+		var cl ScopeClosure
+		for _, rStr := range raw.Repos {
+			rid, pErr := model.ParseRepositoryID(rStr)
+			if pErr != nil {
+				cl.InvalidRepo = true
+				continue
+			}
 			cl.addAllRepo(rid)
+		}
+		for _, wStr := range raw.Worktrees {
+			if wid, pErr := model.ParseWorktreeID(wStr); pErr == nil {
+				cl.addWorktree(wid)
+			}
+		}
+		if len(raw.StrictUnresolvedWorktrees) > 0 && len(raw.Repos) == 0 {
+			cl.HasUnresolvedWorktree = true
 		}
 		out[tid] = cl
 	}
-	recordWt := func(tid, wStr string) {
-		if wStr == "" {
-			return
-		}
-		if taskWts[tid] == nil {
-			taskWts[tid] = make(map[string]struct{})
-		}
-		taskWts[tid][wStr] = struct{}{}
-		allWtSet[wStr] = struct{}{}
-		if wid, pErr := model.ParseWorktreeID(wStr); pErr == nil {
-			cl := out[tid]
-			cl.addWorktree(wid)
-			out[tid] = cl
-		}
-	}
-
-	for start := 0; start < len(unique); start += closureBatchSize {
-		if ctx != nil && ctx.Err() != nil {
-			return nil, ErrDeadlineExhausted
-		}
-		end := min(start+closureBatchSize, len(unique))
-		batch := unique[start:end]
-		ph := sqlPlaceholders(len(batch))
-
-		q := `SELECT task_id, repository_id, worktree_id FROM workstreams WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT task_id, repository_id, worktree_id FROM work_episodes WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT task_id, repository_id, worktree_id FROM work_attempts WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT primary_task_id, repository_id, worktree_id FROM work_bindings WHERE primary_task_id IN (` + ph + `)`
-		stmt, _, err := conn.Prepare(q)
-		if err != nil {
-			return nil, checkClosureCtx(ctx, err)
-		}
-		idx := 1
-		for range 4 {
-			for _, id := range batch {
-				stmt.BindText(idx, id)
-				idx++
-			}
-		}
-		for stmt.Step() {
-			tid := stmt.ColumnText(0)
-			if rStr := scanOptText(stmt, 1); rStr != nil {
-				recordRepo(tid, *rStr)
-			}
-			if wStr := scanOptText(stmt, 2); wStr != nil {
-				recordWt(tid, *wStr)
-			}
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, checkClosureCtx(ctx, stepErr)
-		}
-
-		tStmt, _, err := conn.Prepare(
-			`SELECT task_id, payload_json FROM tasks WHERE task_id IN (` + ph + `)`,
-		)
-		if err != nil {
-			return nil, checkClosureCtx(ctx, err)
-		}
-		for i, id := range batch {
-			tStmt.BindText(i+1, id)
-		}
-		for tStmt.Step() {
-			tid := tStmt.ColumnText(0)
-			raw := tStmt.ColumnText(1)
-			var tp struct {
-				ScopeMemberships []struct {
-					RepositoryInstanceID *string  `json:"repository_instance_id"`
-					WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
-				} `json:"scope_memberships"`
-			}
-			if json.Unmarshal([]byte(raw), &tp) == nil {
-				for _, sm := range tp.ScopeMemberships {
-					if sm.RepositoryInstanceID != nil {
-						recordRepo(tid, *sm.RepositoryInstanceID)
-					}
-					for _, wStr := range sm.WorktreeInstanceIDs {
-						recordWt(tid, wStr)
-					}
-				}
-			}
-		}
-		tErr := tStmt.Err()
-		tStmt.Close()
-		if tErr != nil {
-			return nil, checkClosureCtx(ctx, tErr)
-		}
-	}
-
-	if len(allWtSet) > 0 {
-		allWtIDs := sortedSetKeys(allWtSet)
-		reposByWt, invalidWt, err := resolveWorktreeRepoIDs(ctx, conn, allWtIDs)
-		if err != nil {
-			return nil, err
-		}
-		for tid, wts := range taskWts {
-			cl := out[tid]
-			for wStr := range wts {
-				if invalidWt[wStr] {
-					cl.InvalidRepo = true
-				}
-				for _, rid := range reposByWt[wStr] {
-					cl.addAllRepo(rid)
-				}
-			}
-			out[tid] = cl
-		}
-	}
-
 	return out, nil
 }
 
@@ -384,7 +259,7 @@ func ResolveScopeClosure(
 	}
 
 	if len(cleanWts) > 0 {
-		reposByWt, invalidWt, err := resolveWorktreeRepoIDs(ctx, rx.Conn(), cleanWts)
+		reposByWt, invalidWt, err := resolveWorktreeRepoIDs(ctx, rx, cleanWts)
 		if err != nil {
 			return ScopeClosure{}, err
 		}
@@ -413,6 +288,9 @@ func ResolveScopeClosure(
 			}
 			if tc.InvalidRepo {
 				cl.InvalidRepo = true
+			}
+			if tc.HasUnresolvedWorktree && len(cl.DirectRepos) == 0 {
+				cl.HasUnresolvedWorktree = true
 			}
 			for rid := range tc.AllRepos {
 				cl.addAllRepo(rid)
@@ -505,7 +383,7 @@ func ResolveCandidateClosures(
 		var err error
 		if len(allWtSet) > 0 {
 			reposByWt, invalidWt, err = resolveWorktreeRepoIDs(
-				ctx, rx.Conn(), sortedSetKeys(allWtSet),
+				ctx, rx, sortedSetKeys(allWtSet),
 			)
 			if err != nil {
 				return nil, err
@@ -555,6 +433,9 @@ func ResolveCandidateClosures(
 			}
 			if tc.InvalidRepo {
 				cl.InvalidRepo = true
+			}
+			if tc.HasUnresolvedWorktree && len(cl.DirectRepos) == 0 {
+				cl.HasUnresolvedWorktree = true
 			}
 			for rid := range tc.AllRepos {
 				cl.addAllRepo(rid)
@@ -676,7 +557,7 @@ func enrichCandidatesFromSearchDocs(
 			end := min(start+closureBatchSize, len(keys))
 			batch := keys[start:end]
 			q := `SELECT ` + col + `, repository_id, worktree_id, task_id FROM search_docs WHERE ` +
-				col + ` IN (` + sqlPlaceholders(len(batch)) + `)`
+				col + ` IN (` + sqliteutil.Placeholders(len(batch)) + `)`
 			stmt, _, err := conn.Prepare(q)
 			if err != nil {
 				return nil, checkClosureCtx(ctx, err)
@@ -687,9 +568,9 @@ func enrichCandidatesFromSearchDocs(
 			for stmt.Step() {
 				k := stmt.ColumnText(0)
 				r := docScopeRow{
-					repoID: scanOptText(stmt, 1),
-					wtID:   scanOptText(stmt, 2),
-					taskID: scanOptText(stmt, 3),
+					repoID: sqliteutil.ScanNullText(stmt, 1),
+					wtID:   sqliteutil.ScanNullText(stmt, 2),
+					taskID: sqliteutil.ScanNullText(stmt, 3),
 				}
 				for _, i := range keyToIdxs[k] {
 					matched[i] = struct{}{}
@@ -744,13 +625,13 @@ func queryScopeTriple(
 	}
 	for stmt.Step() {
 		found = true
-		if r := scanOptText(stmt, 0); r != nil && *r != "" {
+		if r := sqliteutil.ScanNullText(stmt, 0); r != nil && *r != "" {
 			repos = append(repos, *r)
 		}
-		if w := scanOptText(stmt, 1); w != nil && *w != "" {
+		if w := sqliteutil.ScanNullText(stmt, 1); w != nil && *w != "" {
 			wts = append(wts, *w)
 		}
-		if t := scanOptText(stmt, 2); t != nil && *t != "" {
+		if t := sqliteutil.ScanNullText(stmt, 2); t != nil && *t != "" {
 			tasks = append(tasks, *t)
 		}
 	}

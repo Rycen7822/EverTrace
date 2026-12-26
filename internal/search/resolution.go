@@ -10,6 +10,7 @@ import (
 
 	"evertrace/internal/canonical"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -216,8 +217,8 @@ func loadVerifiedEpisodePhase(
 	if !stmt.Step() {
 		return model.ConstraintState{}, false
 	}
-	epRepo := scanOptText(stmt, 0)
-	epWt := scanOptText(stmt, 1)
+	epRepo := sqliteutil.ScanNullText(stmt, 0)
+	epWt := sqliteutil.ScanNullText(stmt, 1)
 	payloadJSON := stmt.ColumnText(2)
 
 	if (repoID == nil) != (epRepo == nil) || (repoID != nil && repoID.String() != *epRepo) {
@@ -708,7 +709,7 @@ func loadScopedNormativeAtoms(rx *store.ReadTx, rctx ResolverContext, limit int)
 		return nil, false, err
 	}
 	defer stmt.Close()
-	if err := bindArgs(stmt, args); err != nil {
+	if err := sqliteutil.BindArgs(stmt, args...); err != nil {
 		return nil, false, err
 	}
 	var out []store.Atom
@@ -741,7 +742,7 @@ func loadActiveCoreMemberships(rx *store.ReadTx, repoID *model.RepositoryID) ([]
 		return nil, err
 	}
 	defer stmt.Close()
-	if err := bindArgs(stmt, args); err != nil {
+	if err := sqliteutil.BindArgs(stmt, args...); err != nil {
 		return nil, err
 	}
 	var out []store.CoreMembership
@@ -751,7 +752,7 @@ func loadActiveCoreMemberships(rx *store.ReadTx, repoID *model.RepositoryID) ([]
 			CoreMembershipID:     stmt.ColumnText(1),
 			IsCurrent:            stmt.ColumnInt64(2) != 0,
 			ScopeKind:            stmt.ColumnText(3),
-			RepositoryID:         scanOptText(stmt, 4),
+			RepositoryID:         sqliteutil.ScanNullText(stmt, 4),
 			AtomRevisionID:       stmt.ColumnText(5),
 			SupportContractRef:   stmt.ColumnText(6),
 			Active:               stmt.ColumnInt64(7) != 0,
@@ -793,16 +794,16 @@ func scanAtomRow(stmt *sqlite3.Stmt) store.Atom {
 		RevisionID:       stmt.ColumnText(0),
 		AtomID:           stmt.ColumnText(1),
 		IsCurrent:        stmt.ColumnInt64(2) != 0,
-		ParentRevisionID: scanOptText(stmt, 3),
+		ParentRevisionID: sqliteutil.ScanNullText(stmt, 3),
 		Kind:             stmt.ColumnText(4),
 		ScopeKind:        stmt.ColumnText(5),
-		RepositoryID:     scanOptText(stmt, 6),
-		WorktreeID:       scanOptText(stmt, 7),
-		TaskID:           scanOptText(stmt, 8),
+		RepositoryID:     sqliteutil.ScanNullText(stmt, 6),
+		WorktreeID:       sqliteutil.ScanNullText(stmt, 7),
+		TaskID:           sqliteutil.ScanNullText(stmt, 8),
 		LifecycleStatus:  stmt.ColumnText(9),
 		EpistemicStatus:  stmt.ColumnText(10),
 		Authority:        stmt.ColumnText(11),
-		SupportState:     scanOptText(stmt, 12),
+		SupportState:     sqliteutil.ScanNullText(stmt, 12),
 		Subject:          stmt.ColumnText(13),
 		Predicate:        stmt.ColumnText(14),
 		Text:             stmt.ColumnText(15),

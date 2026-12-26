@@ -351,7 +351,7 @@ func (w *Worker) ProcessBatch(ctx context.Context, abandonClaims bool) error {
 			if err != nil {
 				return err
 			}
-			ctxClosures, _, repoIDs, err := collectContextRepoIDs(rx, contexts, false)
+			ctxClosures, _, repoIDs, err := collectContextRepoIDs(ctx, rx, contexts, false)
 			if err != nil {
 				return err
 			}
@@ -509,7 +509,7 @@ func (w *Worker) publishCuesLocked(ctx context.Context, nowUS int64) error {
 		if err != nil {
 			return err
 		}
-		ctxClosures, needClosures, repoIDs, err := collectContextRepoIDs(rx, contexts, true)
+		ctxClosures, needClosures, repoIDs, err := collectContextRepoIDs(ctx, rx, contexts, true)
 		if err != nil {
 			return err
 		}
@@ -993,6 +993,7 @@ func applyPresentationAttemptTx(tx *store.Tx, ev PresentationAttemptEvent) error
 }
 
 func collectContextRepoIDs(
+	ctx context.Context,
 	r *store.ReadTx,
 	contexts []CurrentContext,
 	includeNeeds bool,
@@ -1010,7 +1011,7 @@ func collectContextRepoIDs(
 	}
 	for i := range contexts {
 		cur := &contexts[i]
-		cl, err := resolveContextAndNeedControllingRepos(r, cur, nil)
+		cl, err := resolveContextAndNeedControllingRepos(ctx, r, cur, nil)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -1019,7 +1020,7 @@ func collectContextRepoIDs(
 		if includeNeeds {
 			for j := range cur.Needs {
 				need := &cur.Needs[j]
-				ncl, err := resolveContextAndNeedControllingRepos(r, cur, need)
+				ncl, err := resolveContextAndNeedControllingRepos(ctx, r, cur, need)
 				if err != nil {
 					return nil, nil, nil, err
 				}

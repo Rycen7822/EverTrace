@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"strings"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -350,6 +350,20 @@ func RevalidateNeedForDelivery(
 	checker SourceReadabilityChecker,
 	nowUS int64,
 ) (NeedValidity, error) {
+	return RevalidateNeedForDeliveryWithChecker(ctx, r, need, checker, DefaultBlockedRepoChecker{}, nowUS)
+}
+
+// RevalidateNeedForDeliveryWithChecker revalidates a RecallNeed directly against
+// SQLite for `@due` delivery using a pluggable BlockedRepoChecker (defaulting to
+// DefaultBlockedRepoChecker when blockedChecker is nil).
+func RevalidateNeedForDeliveryWithChecker(
+	ctx context.Context,
+	r *store.ReadTx,
+	need model.RecallNeed,
+	checker SourceReadabilityChecker,
+	blockedChecker BlockedRepoChecker,
+	nowUS int64,
+) (NeedValidity, error) {
 	index, err := LoadTriggerIndex(r)
 	if err != nil {
 		return NeedValidity{}, err
@@ -362,7 +376,7 @@ func RevalidateNeedForDelivery(
 	if ok {
 		curPtr = &cur
 	}
-	blocked, err := isContextOrNeedRepoBlocked(ctx, r, DefaultBlockedRepoChecker{}, curPtr, &need)
+	blocked, err := isContextOrNeedRepoBlocked(ctx, r, blockedChecker, curPtr, &need)
 	if err != nil {
 		return NeedValidity{}, err
 	}
@@ -806,8 +820,8 @@ func isTaskActive(r *store.ReadTx, taskID model.TaskID) (bool, error) {
 func decodeWorkstreamRow(stmt *sqlite3.Stmt) (WorkstreamRecord, error) {
 	wsID := model.WorkstreamID(stmt.ColumnText(0))
 	taskID := model.TaskID(stmt.ColumnText(1))
-	repoStr := scanNullText(stmt, 2)
-	wtStr := scanNullText(stmt, 3)
+	repoStr := sqliteutil.ScanNullText(stmt, 2)
+	wtStr := sqliteutil.ScanNullText(stmt, 3)
 	status := stmt.ColumnText(4)
 	raw := stmt.ColumnText(5)
 	var ws WorkstreamRecord
@@ -974,7 +988,7 @@ func loadActiveNeedsForSessionLane(
 	stmt.BindText(2, laneID.String())
 	var out []activeSessionNeed
 	for stmt.Step() {
-		epIDStr := scanNullText(stmt, 0)
+		epIDStr := sqliteutil.ScanNullText(stmt, 0)
 		var n model.RecallNeed
 		if err := json.Unmarshal([]byte(stmt.ColumnText(1)), &n); err != nil {
 			return nil, ErrStoreCorrupt
@@ -1274,7 +1288,7 @@ func loadActiveNeedsByEpisode(r *store.ReadTx, openEpisodeIDs map[model.WorkEpis
 		fallbackByAnchor: make(map[activeNeedAnchorKey][]model.RecallNeed),
 	}
 	for stmt.Step() {
-		epIDStr := scanNullText(stmt, 0)
+		epIDStr := sqliteutil.ScanNullText(stmt, 0)
 		var n model.RecallNeed
 		if err := json.Unmarshal([]byte(stmt.ColumnText(1)), &n); err != nil {
 			return nil, ErrStoreCorrupt
@@ -1383,8 +1397,6 @@ func recallPlanEqual(a, b model.RecallPlan) bool {
 		slices.Equal(a.SupportingEvidenceRefs, b.SupportingEvidenceRefs)
 }
 
-const recallClosureBatchSize = 64
-
 // controllingRepoClosure holds the full set of controlling repositories resolved
 // for a CurrentContext and/or RecallNeed across direct repo IDs, worktrees, and
 // the 6-table task scope closure (workstreams, work_episodes, work_attempts,
@@ -1425,13 +1437,6 @@ func (c controllingRepoClosure) hasBlocked(blocked map[model.RepositoryID]struct
 	return false
 }
 
-func recallSQLPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	return strings.Repeat("?,", n-1) + "?"
-}
-
 func dedupNonEmptyRecallStrings(in []string) []string {
 	if len(in) == 0 {
 		return nil
@@ -1452,6 +1457,7 @@ func dedupNonEmptyRecallStrings(in []string) []string {
 }
 
 func resolveControllingRepos(
+	ctx context.Context,
 	r *store.ReadTx,
 	repoStrs, wtStrs, taskStrs []string,
 ) (controllingRepoClosure, error) {
@@ -1472,120 +1478,34 @@ func resolveControllingRepos(
 		recordRepo(rStr)
 	}
 
-	wtSet := make(map[string]struct{}, len(wtStrs))
-	for _, wStr := range dedupNonEmptyRecallStrings(wtStrs) {
-		wtSet[wStr] = struct{}{}
-	}
+	cleanWts := dedupNonEmptyRecallStrings(wtStrs)
 	cleanTasks := dedupNonEmptyRecallStrings(taskStrs)
-
 	if r == nil {
 		return cl, nil
 	}
-	conn := r.Conn()
 
-	for start := 0; start < len(cleanTasks); start += recallClosureBatchSize {
-		end := min(start+recallClosureBatchSize, len(cleanTasks))
-		batch := cleanTasks[start:end]
-		ph := recallSQLPlaceholders(len(batch))
-
-		q := `SELECT repository_id, worktree_id FROM workstreams WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT repository_id, worktree_id FROM work_episodes WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT repository_id, worktree_id FROM work_attempts WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT repository_id, worktree_id FROM work_bindings WHERE primary_task_id IN (` + ph + `)`
-		stmt, _, err := conn.Prepare(q)
+	if len(cleanTasks) > 0 {
+		closures, err := store.ResolveTaskScopeClosures(ctx, r, cleanTasks)
 		if err != nil {
 			return controllingRepoClosure{}, err
 		}
-		idx := 1
-		for range 4 {
-			for _, id := range batch {
-				stmt.BindText(idx, id)
-				idx++
+		for _, tc := range closures {
+			for _, rStr := range tc.Repos {
+				recordRepo(rStr)
 			}
 		}
-		for stmt.Step() {
-			if rStr := scanNullText(stmt, 0); rStr != nil {
-				recordRepo(*rStr)
-			}
-			if wStr := scanNullText(stmt, 1); wStr != nil && *wStr != "" {
-				wtSet[*wStr] = struct{}{}
-			}
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return controllingRepoClosure{}, stepErr
-		}
-
-		tStmt, _, err := conn.Prepare(
-			`SELECT payload_json FROM tasks WHERE task_id IN (` + ph + `)`,
-		)
+	}
+	if len(cleanWts) > 0 {
+		byWt, err := store.ResolveWorktreeReposBatch(ctx, r, cleanWts)
 		if err != nil {
 			return controllingRepoClosure{}, err
 		}
-		for i, id := range batch {
-			tStmt.BindText(i+1, id)
-		}
-		for tStmt.Step() {
-			raw := tStmt.ColumnText(0)
-			var tp struct {
-				ScopeMemberships []struct {
-					RepositoryInstanceID *string  `json:"repository_instance_id"`
-					WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
-				} `json:"scope_memberships"`
-			}
-			if json.Unmarshal([]byte(raw), &tp) == nil {
-				for _, sm := range tp.ScopeMemberships {
-					if sm.RepositoryInstanceID != nil {
-						recordRepo(*sm.RepositoryInstanceID)
-					}
-					for _, wStr := range sm.WorktreeInstanceIDs {
-						if wStr != "" {
-							wtSet[wStr] = struct{}{}
-						}
-					}
-				}
-			}
-		}
-		tErr := tStmt.Err()
-		tStmt.Close()
-		if tErr != nil {
-			return controllingRepoClosure{}, tErr
-		}
-	}
-
-	if len(wtSet) > 0 {
-		wtList := make([]string, 0, len(wtSet))
-		for w := range wtSet {
-			wtList = append(wtList, w)
-		}
-		slices.Sort(wtList)
-		for start := 0; start < len(wtList); start += recallClosureBatchSize {
-			end := min(start+recallClosureBatchSize, len(wtList))
-			batch := wtList[start:end]
-			q := `SELECT DISTINCT worktree_id, repository_id FROM worktrees WHERE worktree_id IN (` +
-				recallSQLPlaceholders(len(batch)) + `)`
-			stmt, _, err := conn.Prepare(q)
-			if err != nil {
-				return controllingRepoClosure{}, err
-			}
-			for i, id := range batch {
-				stmt.BindText(i+1, id)
-			}
-			for stmt.Step() {
-				recordRepo(stmt.ColumnText(1))
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return controllingRepoClosure{}, stepErr
+		for _, repos := range byWt {
+			for _, rStr := range repos {
+				recordRepo(rStr)
 			}
 		}
 	}
-
 	return cl, nil
 }
 
@@ -1602,13 +1522,13 @@ func appendScopeFromQuery(
 	defer stmt.Close()
 	stmt.BindText(1, arg)
 	for stmt.Step() {
-		if rStr := scanNullText(stmt, 0); rStr != nil && *rStr != "" {
+		if rStr := sqliteutil.ScanNullText(stmt, 0); rStr != nil && *rStr != "" {
 			*repos = append(*repos, *rStr)
 		}
-		if wStr := scanNullText(stmt, 1); wStr != nil && *wStr != "" {
+		if wStr := sqliteutil.ScanNullText(stmt, 1); wStr != nil && *wStr != "" {
 			*wts = append(*wts, *wStr)
 		}
-		if tStr := scanNullText(stmt, 2); tStr != nil && *tStr != "" {
+		if tStr := sqliteutil.ScanNullText(stmt, 2); tStr != nil && *tStr != "" {
 			*tasks = append(*tasks, *tStr)
 		}
 	}
@@ -1619,6 +1539,7 @@ func appendScopeFromQuery(
 // for cur and/or need across Episode, Workstream, RecallNeed, worktrees, and
 // the full 6-table task scope closure.
 func resolveContextAndNeedControllingRepos(
+	ctx context.Context,
 	r *store.ReadTx,
 	cur *CurrentContext,
 	need *model.RecallNeed,
@@ -1680,7 +1601,7 @@ func resolveContextAndNeedControllingRepos(
 			}
 		}
 	}
-	return resolveControllingRepos(r, repos, wts, tasks)
+	return resolveControllingRepos(ctx, r, repos, wts, tasks)
 }
 
 func isContextOrNeedRepoBlocked(
@@ -1690,7 +1611,7 @@ func isContextOrNeedRepoBlocked(
 	cur *CurrentContext,
 	need *model.RecallNeed,
 ) (bool, error) {
-	cl, err := resolveContextAndNeedControllingRepos(r, cur, need)
+	cl, err := resolveContextAndNeedControllingRepos(ctx, r, cur, need)
 	if err != nil {
 		return false, err
 	}

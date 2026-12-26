@@ -2,12 +2,14 @@ package search
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
 	"strings"
 
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"evertrace/internal/vector"
 	"github.com/ncruces/go-sqlite3"
@@ -110,7 +112,7 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 			return nil, nil, false
 		}
 		refs := sortedSetKeys(f.ReadableRefs)
-		ph := sqlPlaceholders(len(refs))
+		ph := sqliteutil.Placeholders(len(refs))
 		conds = append(conds, `(s.candidate_id IN (`+ph+`) OR s.source_ref IN (`+ph+`))`)
 		for _, id := range refs {
 			args = append(args, id)
@@ -125,7 +127,7 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 			return nil, nil, false
 		}
 		revs := sortedSetKeys(f.StateRevisions)
-		conds = append(conds, `s.candidate_id IN (`+sqlPlaceholders(len(revs))+`)`)
+		conds = append(conds, `s.candidate_id IN (`+sqliteutil.Placeholders(len(revs))+`)`)
 		for _, id := range revs {
 			args = append(args, id)
 		}
@@ -136,7 +138,10 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 			conds = append(conds, `(s.object_kind IS NULL OR s.object_kind <> 'revision_proposal_revision')`)
 		} else {
 			revs := sortedSetKeys(f.MethodProposalRevisions)
-			conds = append(conds, `(s.object_kind IS NULL OR s.object_kind <> 'revision_proposal_revision' OR s.candidate_id IN (`+sqlPlaceholders(len(revs))+`))`)
+			conds = append(conds,
+				`(s.object_kind IS NULL OR s.object_kind <> 'revision_proposal_revision' OR s.candidate_id IN (`+
+					sqliteutil.Placeholders(len(revs))+`))`,
+			)
 			for _, id := range revs {
 				args = append(args, id)
 			}
@@ -148,7 +153,10 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 			conds = append(conds, `(s.object_kind IS NULL OR s.object_kind <> 'procedure_revision')`)
 		} else {
 			revs := sortedSetKeys(f.ProcedureRevisions)
-			conds = append(conds, `(s.object_kind IS NULL OR s.object_kind <> 'procedure_revision' OR s.candidate_id IN (`+sqlPlaceholders(len(revs))+`))`)
+			conds = append(conds,
+				`(s.object_kind IS NULL OR s.object_kind <> 'procedure_revision' OR s.candidate_id IN (`+
+					sqliteutil.Placeholders(len(revs))+`))`,
+			)
 			for _, id := range revs {
 				args = append(args, id)
 			}
@@ -198,7 +206,11 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 	if len(scopeOr) > 0 {
 		if len(f.InheritedGlobalConstraints) > 0 {
 			refs := sortedSetKeys(f.InheritedGlobalConstraints)
-			scopeOr = append(scopeOr, `(s.object_kind = 'atom_revision' AND s.currentness = 'current' AND s.task_id IS NULL AND s.repository_id IS NULL AND s.worktree_id IS NULL AND s.candidate_id IN (`+sqlPlaceholders(len(refs))+`))`)
+			scopeOr = append(scopeOr,
+				`(s.object_kind = 'atom_revision' AND s.currentness = 'current' AND s.task_id IS NULL AND `+
+					`s.repository_id IS NULL AND s.worktree_id IS NULL AND s.candidate_id IN (`+
+					sqliteutil.Placeholders(len(refs))+`))`,
+			)
 			for _, id := range refs {
 				args = append(args, id)
 			}
@@ -229,7 +241,7 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 	}
 
 	if len(f.SourceRoles) > 0 {
-		conds = append(conds, `s.source_role IN (`+sqlPlaceholders(len(f.SourceRoles))+`)`)
+		conds = append(conds, `s.source_role IN (`+sqliteutil.Placeholders(len(f.SourceRoles))+`)`)
 		for _, r := range f.SourceRoles {
 			args = append(args, r)
 		}
@@ -240,14 +252,17 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 	}
 	if len(f.SuppressedHashes) > 0 {
 		hashes := sortedSetKeys(f.SuppressedHashes)
-		conds = append(conds, `(s.suppression_ref_hash IS NULL OR s.suppression_ref_hash NOT IN (`+sqlPlaceholders(len(hashes))+`))`)
+		conds = append(conds,
+			`(s.suppression_ref_hash IS NULL OR s.suppression_ref_hash NOT IN (`+
+				sqliteutil.Placeholders(len(hashes))+`))`,
+		)
 		for _, h := range hashes {
 			args = append(args, h)
 		}
 	}
 	if len(f.SuppressedRefs) > 0 {
 		refs := sortedSetKeys(f.SuppressedRefs)
-		ph := sqlPlaceholders(len(refs))
+		ph := sqliteutil.Placeholders(len(refs))
 		conds = append(conds, `(s.candidate_id IS NULL OR s.candidate_id NOT IN (`+ph+`)) AND (s.source_ref IS NULL OR s.source_ref NOT IN (`+ph+`))`)
 		for _, ref := range refs {
 			args = append(args, ref)
@@ -392,7 +407,7 @@ func loadAtomValidityMap(rx *store.ReadTx, revIDs []string) map[string]model.Val
 	}
 	stmt, _, err := rx.Conn().Prepare(
 		`SELECT revision_id, payload_json FROM atoms WHERE revision_id IN (` +
-			sqlPlaceholders(len(dedup)) + `)`,
+			sqliteutil.Placeholders(len(dedup)) + `)`,
 	)
 	if err != nil {
 		return out
@@ -447,7 +462,7 @@ func loadSourceStreamMap(rx *store.ReadTx, obsIDs []string) map[string]sourceStr
 	stmt, _, err := rx.Conn().Prepare(
 		`SELECT source_observation_id, source_instance_id, source_revision ` +
 			`FROM source_records WHERE source_observation_id IN (` +
-			sqlPlaceholders(len(dedup)) + `)`,
+			sqliteutil.Placeholders(len(dedup)) + `)`,
 	)
 	if err != nil {
 		return out
@@ -490,7 +505,7 @@ func QueryStructured(rx *store.ReadTx, exactIDs []string, filter HardFilter, lim
 	if !ok {
 		return nil, nil
 	}
-	ph := sqlPlaceholders(len(dedup))
+	ph := sqliteutil.Placeholders(len(dedup))
 	selector := `(s.doc_id IN (` + ph + `) OR s.candidate_id IN (` + ph + `) OR s.source_ref IN (` + ph + `))`
 	selArgs := make([]any, 0, len(dedup)*3+len(args)+1)
 	for range 3 {
@@ -536,8 +551,8 @@ func QueryStructured(rx *store.ReadTx, exactIDs []string, filter HardFilter, lim
 }
 
 // QueryFTS executes a pre-tokenized CJK/ASCII FTS5 search using store.BuildMatchQuery,
-// applies full HardFilter predicates BEFORE LIMIT, and enforces deterministic
-// `ORDER BY bm25(search_fts) ASC, s.doc_id ASC` fallback on boundary ties.
+// applies full HardFilter predicates BEFORE LIMIT, and delegates deterministic
+// `ORDER BY bm25(search_fts) ASC, s.doc_id ASC` tie-break fallback to store.QueryFTSWithTieBreak.
 func QueryFTS(rx *store.ReadTx, query string, filter HardFilter, limit int) ([]store.FTSSearchHit, error) {
 	if rx == nil || limit <= 0 {
 		return nil, nil
@@ -552,38 +567,19 @@ func QueryFTS(rx *store.ReadTx, query string, filter HardFilter, limit int) ([]s
 	}
 
 	allConds := append([]string{`search_fts MATCH ?`}, conds...)
-	baseArgs := make([]any, 0, len(filterArgs)+2)
+	baseArgs := make([]any, 0, len(filterArgs)+1)
 	baseArgs = append(baseArgs, matchExpr)
 	baseArgs = append(baseArgs, filterArgs...)
 	whereClause := strings.Join(allConds, ` AND `)
 
-	fastSQL := `SELECT ` + searchDocSelectCols + `, -search_fts.rank AS _score FROM search_fts JOIN search_docs s ON s.rowid = search_fts.rowid WHERE ` +
-		whereClause + ` ORDER BY search_fts.rank ASC LIMIT ?`
-	fastArgs := append(append([]any(nil), baseArgs...), int64(limit+1))
-
-	rows, err := runFTSSearch(rx.Conn(), fastSQL, fastArgs)
+	hits, err := store.QueryFTSWithTieBreak(rx, whereClause, baseArgs, limit)
 	if err != nil {
+		if errors.Is(err, store.ErrStoreCorrupt) {
+			return nil, fmt.Errorf("%w: %w", ErrCorrupt, err)
+		}
 		return nil, err
 	}
-
-	// Deterministic BM25 boundary tie-break fallback.
-	if len(rows) > limit && rows[limit-1].Score == rows[limit].Score {
-		tieSQL := `SELECT ` + searchDocSelectCols + `, -bm25(search_fts) AS _score FROM search_fts JOIN search_docs s ON s.rowid = search_fts.rowid WHERE ` +
-			whereClause + ` ORDER BY bm25(search_fts) ASC, s.doc_id ASC LIMIT ?`
-		tieArgs := append(append([]any(nil), baseArgs...), int64(limit))
-		return runFTSSearch(rx.Conn(), tieSQL, tieArgs)
-	}
-
-	if len(rows) > limit {
-		rows = rows[:limit]
-	}
-	sort.Slice(rows, func(i, j int) bool {
-		if rows[i].Score != rows[j].Score {
-			return rows[i].Score > rows[j].Score
-		}
-		return rows[i].Doc.DocID < rows[j].Doc.DocID
-	})
-	return rows, nil
+	return hits, nil
 }
 
 // QueryByDocIDs post-filters vector candidate doc_ids through full HardFilter.
@@ -609,7 +605,7 @@ func QueryByDocIDs(rx *store.ReadTx, docIDs []string, filter HardFilter, limit i
 	if !satisfiable {
 		return nil, nil
 	}
-	allConds := append([]string{`s.doc_id IN (` + sqlPlaceholders(len(dedup)) + `)`}, conds...)
+	allConds := append([]string{`s.doc_id IN (` + sqliteutil.Placeholders(len(dedup)) + `)`}, conds...)
 	args := make([]any, 0, len(dedup)+len(filterArgs)+1)
 	for _, id := range dedup {
 		args = append(args, id)
@@ -808,140 +804,13 @@ func loadEffectiveVitalityOverlay(
 // --- SQLite Row Scanning & Binding Helpers ---
 
 func querySearchDocs(conn *sqlite3.Conn, q string, args []any) ([]store.SearchDoc, error) {
-	stmt, _, err := conn.Prepare(q)
+	docs, err := sqliteutil.QueryAll(conn, q, func(stmt *sqlite3.Stmt) (store.SearchDoc, error) {
+		return store.ScanSearchDoc(stmt, 0), nil
+	}, args...)
 	if err != nil {
-		return nil, fmt.Errorf("search: prepare search_docs query: %w", err)
-	}
-	defer stmt.Close()
-	if err := bindArgs(stmt, args); err != nil {
-		return nil, err
-	}
-	docs := make([]store.SearchDoc, 0)
-	for stmt.Step() {
-		docs = append(docs, scanSearchDocRow(stmt))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, fmt.Errorf("search: step search_docs query: %w", err)
+		return nil, fmt.Errorf("search: query search_docs: %w", err)
 	}
 	return docs, nil
-}
-
-func runFTSSearch(conn *sqlite3.Conn, q string, args []any) ([]store.FTSSearchHit, error) {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return nil, fmt.Errorf("search: prepare fts query: %w", err)
-	}
-	defer stmt.Close()
-	if err := bindArgs(stmt, args); err != nil {
-		return nil, err
-	}
-	hits := make([]store.FTSSearchHit, 0)
-	for stmt.Step() {
-		doc := scanSearchDocRow(stmt)
-		score := stmt.ColumnFloat(25)
-		if math.IsNaN(score) || math.IsInf(score, 0) {
-			return nil, fmt.Errorf("%w: non-finite bm25 score for %q", ErrCorrupt, doc.DocID)
-		}
-		hits = append(hits, store.FTSSearchHit{Doc: doc, Score: score})
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, fmt.Errorf("search: step fts query: %w", err)
-	}
-	return hits, nil
-}
-
-func scanSearchDocRow(stmt *sqlite3.Stmt) store.SearchDoc {
-	return store.SearchDoc{
-		DocID:                 stmt.ColumnText(0),
-		RowVariant:            stmt.ColumnText(1),
-		CandidateID:           scanOptText(stmt, 2),
-		SourceRef:             scanOptText(stmt, 3),
-		SourceKind:            scanOptText(stmt, 4),
-		ObjectKind:            scanOptText(stmt, 5),
-		Currentness:           scanOptText(stmt, 6),
-		Lifecycle:             scanOptText(stmt, 7),
-		Epistemic:             scanOptText(stmt, 8),
-		Authority:             scanOptText(stmt, 9),
-		InstructionAuthority:  stmt.ColumnText(10),
-		SourceRole:            scanOptText(stmt, 11),
-		ContentTrust:          scanOptText(stmt, 12),
-		CaptureCompleteness:   scanOptText(stmt, 13),
-		TaskID:                scanOptText(stmt, 14),
-		RepositoryID:          scanOptText(stmt, 15),
-		WorktreeID:            scanOptText(stmt, 16),
-		EventTimeUS:           stmt.ColumnInt64(17),
-		RecordedAtUS:          stmt.ColumnInt64(18),
-		SourceSequence:        stmt.ColumnInt64(19),
-		TimeDomain:            stmt.ColumnText(20),
-		RetrievalCompleteness: stmt.ColumnText(21),
-		SuppressionRefHash:    scanOptText(stmt, 22),
-		Text:                  stmt.ColumnText(23),
-		UpdatedSeq:            stmt.ColumnInt64(24),
-	}
-}
-
-func scanOptText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	s := stmt.ColumnText(col)
-	return &s
-}
-
-func scanOptInt64(stmt *sqlite3.Stmt, col int) *int64 {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnInt64(col)
-	return &v
-}
-
-func bindArgs(stmt *sqlite3.Stmt, args []any) error {
-	for i, arg := range args {
-		idx := i + 1
-		switch v := arg.(type) {
-		case nil:
-			stmt.BindNull(idx)
-		case string:
-			stmt.BindText(idx, v)
-		case *string:
-			if v == nil {
-				stmt.BindNull(idx)
-			} else {
-				stmt.BindText(idx, *v)
-			}
-		case int64:
-			stmt.BindInt64(idx, v)
-		case int:
-			stmt.BindInt64(idx, int64(v))
-		case bool:
-			if v {
-				stmt.BindInt64(idx, 1)
-			} else {
-				stmt.BindInt64(idx, 0)
-			}
-		case []byte:
-			stmt.BindBlob(idx, v)
-		default:
-			return fmt.Errorf("search: unsupported sql arg type %T", arg)
-		}
-	}
-	return nil
-}
-
-func sqlPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	var sb strings.Builder
-	sb.Grow(n*2 - 1)
-	for i := 0; i < n; i++ {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		sb.WriteByte('?')
-	}
-	return sb.String()
 }
 
 func sortedSetKeys(m map[string]struct{}) []string {
