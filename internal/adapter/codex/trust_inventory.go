@@ -19,6 +19,7 @@ import (
 	"evertrace/internal/adapter"
 	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/model"
+	"evertrace/internal/repo"
 	"evertrace/internal/security"
 
 	"github.com/pelletier/go-toml/v2"
@@ -43,46 +44,27 @@ var (
 	ErrTrustMalformed   = errors.New("codex: trust configuration is malformed")
 	ErrUnsafeRoot       = errors.New("codex: session root identity is unsafe or stale")
 	ErrInventoryParse   = errors.New("codex: finite host source selection is unavailable")
+	ErrInventoryBudget  = fmt.Errorf("%w: %w", adapter.ErrInventoryBudget, security.ErrLimitExceeded)
 	ErrAssetInvalid     = fmt.Errorf("%w: codex invalid finite asset", adapter.ErrInventoryInvalid)
 	ErrAssetUnsupported = fmt.Errorf("%w: codex unsupported finite asset syntax", adapter.ErrInventoryUnsupported)
 )
 
 // ---- Trust Policy & Root Qualification ----
 
-// ParseRepositoryTrust extracts only `[projects."<canonicalRepoPath>"].trust_level`
-// from Codex config.toml bytes, never returning unrelated config keys.
+// ParseRepositoryTrust delegates to repo.ParseCodexRepositoryTrust.
 func ParseRepositoryTrust(configBytes []byte, canonicalRepoPath string) (model.TrustState, error) {
 	if canonicalRepoPath == "" || len(canonicalRepoPath) > hwcodex.MaxPathBytes ||
 		!hwcodex.ValidLexicalAbsolutePath(canonicalRepoPath) {
 		return model.TrustUnknown, ErrTrustInvalidPath
 	}
-	if !utf8.Valid(configBytes) {
+	state, err := repo.ParseCodexRepositoryTrust(configBytes, canonicalRepoPath)
+	if err != nil {
+		if errors.Is(err, repo.ErrTrustUnsafePath) {
+			return model.TrustUnknown, ErrTrustInvalidPath
+		}
 		return model.TrustUnknown, ErrTrustMalformed
 	}
-	var doc map[string]any
-	if err := toml.Unmarshal(configBytes, &doc); err != nil {
-		return model.TrustUnknown, ErrTrustMalformed
-	}
-	projects, ok := doc["projects"].(map[string]any)
-	if !ok {
-		return model.TrustUnknown, nil
-	}
-	project, ok := projects[canonicalRepoPath].(map[string]any)
-	if !ok {
-		return model.TrustUnknown, nil
-	}
-	level, ok := project["trust_level"].(string)
-	if !ok {
-		return model.TrustUnknown, nil
-	}
-	switch level {
-	case "trusted":
-		return model.TrustTrusted, nil
-	case "untrusted":
-		return model.TrustUntrusted, nil
-	default:
-		return model.TrustUnknown, nil
-	}
+	return state, nil
 }
 
 // HasPrivateOwnerAncestor reports whether path has at least one real directory
@@ -331,6 +313,10 @@ func SelectedProfile(data []byte, requested string) (string, error) {
 	if err := toml.Unmarshal(data, &base); err != nil {
 		return "", ErrInventoryParse
 	}
+	return selectedProfileFromMap(base, requested)
+}
+
+func selectedProfileFromMap(base map[string]any, requested string) (string, error) {
 	selected := requested
 	if selected == "" {
 		if raw, exists := base["profile"]; exists {
@@ -370,7 +356,7 @@ func ParseSourceSelection(data []byte, requestedProfile string) (FiniteSourceSel
 	if base == nil {
 		base = make(map[string]any)
 	}
-	profileName, err := SelectedProfile(data, requestedProfile)
+	profileName, err := selectedProfileFromMap(base, requestedProfile)
 	if err != nil {
 		return FiniteSourceSelection{}, err
 	}
@@ -750,7 +736,7 @@ func (*Adapter) PlanInventory(
 	}
 	if cfgID != nil {
 		if !b.consumeItem() || !b.consumeBytes(cfgID.Size) {
-			return plan, security.ErrLimitExceeded
+			return plan, ErrInventoryBudget
 		}
 		cfgBytes, _, err := configRoot.ReadFileBounded(ctx, "config.toml", MaxTrustConfigBytes, security.LimitSingleFile)
 		if err != nil {
@@ -784,14 +770,14 @@ func (*Adapter) PlanInventory(
 	// 2. Repository boundary via root_markers (recording DevInoOnly MarkerProofs).
 	ancestors := collectAncestors(req.Cwd, req.WorktreeRoot)
 	if len(ancestors) > maxAncestorWalk {
-		return plan, security.ErrLimitExceeded
+		return plan, ErrInventoryBudget
 	}
 	boundary := req.Cwd
 	foundBoundary := false
 	for _, dir := range ancestors {
 		for _, marker := range sel.RootMarkers {
 			if !b.consumeItem() {
-				return plan, security.ErrLimitExceeded
+				return plan, ErrInventoryBudget
 			}
 			markerPath := filepath.Join(dir, marker)
 			plan.MarkerProofs = append(plan.MarkerProofs, adapter.MarkerProofSpec{
@@ -829,7 +815,7 @@ func (*Adapter) PlanInventory(
 				hasRepoCodexCfg = true
 				if !b.consumeItem() || !b.consumeBytes(id.Size) {
 					_ = dirRoot.Close()
-					return plan, security.ErrLimitExceeded
+					return plan, ErrInventoryBudget
 				}
 				raw, _, err := dirRoot.ReadFileBounded(ctx, ".codex/config.toml", MaxTrustConfigBytes, security.LimitSingleFile)
 				if err != nil {
@@ -956,7 +942,7 @@ func planCachedPlugin(
 		var verDirs []string
 		for _, e := range entries {
 			if !b.consumeItem() {
-				return false, security.ErrLimitExceeded
+				return false, ErrInventoryBudget
 			}
 			if e.Type == security.EntryDirectory && safeVersionDir(e.Name) {
 				verDirs = append(verDirs, e.Name)
@@ -978,7 +964,7 @@ func planCachedPlugin(
 	// Reject Agent Plugin manifests (fail-closed!).
 	if apID, err := pRoot.ProbeRegularFile(ctx, "plugin.json"); err == nil && apID != nil {
 		if !b.consumeItem() || !b.consumeBytes(apID.Size) {
-			return false, security.ErrLimitExceeded
+			return false, ErrInventoryBudget
 		}
 		apBytes, _, err := pRoot.ReadFileBounded(ctx, "plugin.json", MaxTrustConfigBytes, security.LimitSingleFile)
 		if err != nil {
@@ -997,7 +983,7 @@ func planCachedPlugin(
 		return false, nil
 	}
 	if !b.consumeItem() || !b.consumeBytes(manID.Size) {
-		return false, security.ErrLimitExceeded
+		return false, ErrInventoryBudget
 	}
 	manBytes, _, err := pRoot.ReadFileBounded(ctx, ".codex-plugin/plugin.json", MaxTrustConfigBytes, security.LimitSingleFile)
 	if err != nil {
@@ -1070,7 +1056,7 @@ func collectSkillAssets(
 		}
 		for _, e := range entries {
 			if !b.consumeItem() {
-				return security.ErrLimitExceeded
+				return ErrInventoryBudget
 			}
 			childRel := e.Name
 			if rel != "" {
@@ -1079,7 +1065,7 @@ func collectSkillAssets(
 			switch e.Type {
 			case security.EntryDirectory:
 				if depth >= MaxSkillDepth {
-					return security.ErrLimitExceeded
+					return ErrInventoryBudget
 				}
 				if err := walk(childRel, depth+1); err != nil {
 					return err

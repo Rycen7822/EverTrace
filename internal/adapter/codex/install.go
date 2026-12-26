@@ -6,10 +6,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
@@ -17,6 +14,7 @@ import (
 	"strings"
 
 	"evertrace/internal/adapter"
+	"evertrace/internal/hostwire"
 	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/security"
 
@@ -34,7 +32,7 @@ const (
 
 	// SnapshotRelativePath is the authoritative ETRUN001 v4 runtime snapshot path
 	// relative to data_root.
-	SnapshotRelativePath = "runtime/hook-runtime-v1.json"
+	SnapshotRelativePath = hostwire.SnapshotRelPath
 )
 
 var (
@@ -72,101 +70,26 @@ type InstalledWiringInfo struct {
 	FileID         security.FileIdentity
 }
 
-// FormatHookCommand formats the managed hook command string:
-// `'<hook_abs>' --runtime-snapshot '<data_root>/runtime/hook-runtime-v1.json'`.
+// FormatHookCommand formats the managed hook command string.
 func FormatHookCommand(hookPath, dataRoot string) (string, error) {
-	qHook, err := adapter.ShellQuotePath(hookPath)
-	if err != nil {
-		return "", err
-	}
-	qSnap, err := adapter.ShellQuotePath(filepath.Join(dataRoot, SnapshotRelativePath))
-	if err != nil {
-		return "", err
-	}
-	return qHook + " --runtime-snapshot " + qSnap, nil
+	return adapter.FormatHookCommand(hookPath, dataRoot)
 }
 
 // ParseHookCommand validates a managed hook command against dataRoot and returns
 // the normalized absolute hook executable path.
 func ParseHookCommand(command, dataRoot string) (string, error) {
-	rawSnap := filepath.Join(dataRoot, SnapshotRelativePath)
-	qRawSnap, err := adapter.ShellQuotePath(rawSnap)
-	if err != nil {
-		return "", err
-	}
-	rawSuffix := " --runtime-snapshot " + qRawSnap
-	quoted, ok := strings.CutSuffix(command, rawSuffix)
-	if !ok {
-		normRoot, okNorm := hwcodex.NormalizeLexicalAbsolute(dataRoot)
-		if !okNorm {
-			return "", adapter.ErrInstallInvalidType
-		}
-		qNormSnap, err := adapter.ShellQuotePath(filepath.Join(normRoot, SnapshotRelativePath))
-		if err != nil {
-			return "", err
-		}
-		quoted, ok = strings.CutSuffix(command, " --runtime-snapshot "+qNormSnap)
-		if !ok {
-			return "", adapter.ErrInstallInvalidType
-		}
-	}
-	if len(quoted) < 2 || quoted[0] != '\'' || quoted[len(quoted)-1] != '\'' {
-		return "", adapter.ErrInstallInvalidType
-	}
-	rawHook := strings.ReplaceAll(quoted[1:len(quoted)-1], `'\''`, "'")
-	normHook, ok := hwcodex.NormalizeLexicalAbsolute(rawHook)
-	if !ok {
-		return "", adapter.ErrInstallInvalidType
-	}
-	reQuoted, err := adapter.ShellQuotePath(rawHook)
-	if err != nil || reQuoted != quoted {
-		return "", adapter.ErrInstallInvalidType
-	}
-	return normHook, nil
+	return adapter.ParseHookCommand(command, dataRoot)
 }
 
 // FormatMCPLocatorArgs builds the managed `[mcp_servers.evertrace].args` slice.
 func FormatMCPLocatorArgs(configPath, hostExecutable, hostConfig string) ([]string, error) {
-	if !hwcodex.ValidLexicalAbsolutePath(configPath) {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	args := []string{"--config", configPath, "--mcp"}
-	if hostExecutable != "" || hostConfig != "" {
-		if !hwcodex.ValidLexicalAbsolutePath(hostExecutable) || !hwcodex.ValidLexicalAbsolutePath(hostConfig) {
-			return nil, adapter.ErrInstallInvalidType
-		}
-		args = append(args, "--host-executable", hostExecutable, "--host-config", hostConfig)
-	}
-	return args, nil
+	return adapter.FormatMCPLocatorArgs(configPath, hostExecutable, hostConfig)
 }
 
 // ParseMCPLocatorArgs validates `[mcp_servers.evertrace].args`.
 func ParseMCPLocatorArgs(args []string, expectedConfig, expectedHostConfig string) (cfgPath, hostExe, hostCfg string, err error) {
-	switch len(args) {
-	case 3:
-		if args[0] != "--config" || args[2] != "--mcp" || !hwcodex.ValidLexicalAbsolutePath(args[1]) {
-			return "", "", "", adapter.ErrInstallInvalidType
-		}
-		if expectedConfig != "" && args[1] != expectedConfig {
-			return "", "", "", adapter.ErrInstallInvalidType
-		}
-		return args[1], "", "", nil
-	case 7:
-		if args[0] != "--config" || args[2] != "--mcp" ||
-			args[3] != "--host-executable" || args[5] != "--host-config" ||
-			!hwcodex.ValidLexicalAbsolutePath(args[1]) ||
-			!hwcodex.ValidLexicalAbsolutePath(args[4]) ||
-			!hwcodex.ValidLexicalAbsolutePath(args[6]) {
-			return "", "", "", adapter.ErrInstallInvalidType
-		}
-		if (expectedConfig != "" && args[1] != expectedConfig) ||
-			(expectedHostConfig != "" && args[6] != expectedHostConfig) {
-			return "", "", "", adapter.ErrInstallInvalidType
-		}
-		return args[1], args[4], args[6], nil
-	default:
-		return "", "", "", adapter.ErrInstallInvalidType
-	}
+	cfgPath, hostExe, hostCfg, _, err = adapter.ParseMCPLocatorArgs(args, expectedConfig, expectedHostConfig, false)
+	return cfgPath, hostExe, hostCfg, err
 }
 
 type templateHookCommand struct {
@@ -1152,93 +1075,21 @@ func MergeManagedHooksJSON(existing []byte, hookBin, dataRoot string, uninstall 
 	if uninstall && len(root) == 0 {
 		return nil, nil
 	}
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(root); err != nil {
-		return nil, adapter.ErrInstallIO
-	}
-	if int64(buf.Len()) > adapter.MaxInstallFileBytes {
-		return nil, adapter.ErrInstallResourceExhausted
-	}
-	return buf.Bytes(), nil
+	return adapter.MarshalPrettyJSON(root)
 }
 
 // ---- Verification, Planning, and Transactional Execution ----
 
-func validateExecAncestors(path string) (uint32, unix.Stat_t, error) {
-	parts, err := security.ValidateLexicalAbsolutePath(path)
-	if err != nil || len(parts) == 0 {
-		return 0, unix.Stat_t{}, adapter.ErrInstallInvalidType
-	}
-	uid := uint32(os.Geteuid())
-	cur := "/"
-	for _, comp := range parts[:len(parts)-1] {
-		cur = filepath.Join(cur, comp)
-		var st unix.Stat_t
-		if err := unix.Fstatat(unix.AT_FDCWD, cur, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return 0, unix.Stat_t{}, adapter.ErrInstallIO
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-			return 0, unix.Stat_t{}, adapter.ErrInstallInvalidType
-		}
-	}
-	var parentSt unix.Stat_t
-	if err := unix.Fstatat(unix.AT_FDCWD, filepath.Dir(path), &parentSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return 0, unix.Stat_t{}, adapter.ErrInstallIO
-	}
-	if (parentSt.Uid != 0 && parentSt.Uid != uid) || parentSt.Mode&0o022 != 0 {
-		return 0, unix.Stat_t{}, adapter.ErrInstallInvalidPermissions
-	}
-	var st unix.Stat_t
-	if err := unix.Fstatat(unix.AT_FDCWD, path, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return 0, unix.Stat_t{}, adapter.ErrInstallIO
-	}
-	return uid, st, nil
-}
-
-// PackageMetadata verifies that path is a non-symlink regular executable file
-// owned by root or the current user, non-group/world-writable, with safe
-// non-symlink ancestor directories.
+// PackageMetadata delegates to adapter.ValidatePackageBinary.
+// TODO(wave2b/3): remove after cli/{commands,systemd} migrate to adapter.ValidatePackageBinary.
 func PackageMetadata(path string) (unix.Stat_t, error) {
-	uid, st, err := validateExecAncestors(path)
-	if err != nil {
-		return unix.Stat_t{}, err
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG ||
-		(st.Uid != 0 && st.Uid != uid) ||
-		st.Mode&0o022 != 0 ||
-		st.Mode&0o111 == 0 {
-		return unix.Stat_t{}, adapter.ErrInstallInvalidType
-	}
-	return st, nil
+	return adapter.ValidatePackageBinary(path)
 }
 
-// ValidateHostExecutable validates a host CLI binary (permitting a root/user-owned
-// symlink whose canonical target satisfies PackageMetadata).
+// ValidateHostExecutable delegates to adapter.ValidateHostExecutable.
+// TODO(wave2b/3): remove after cli/install migrates to adapter.ValidateHostExecutable.
 func ValidateHostExecutable(path string) (string, error) {
-	uid, st, err := validateExecAncestors(path)
-	if err != nil {
-		return "", err
-	}
-	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		if st.Uid != 0 && st.Uid != uid {
-			return "", adapter.ErrInstallInvalidPermissions
-		}
-		canonical, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			return "", adapter.ErrInstallIO
-		}
-		if _, err := PackageMetadata(canonical); err != nil {
-			return "", err
-		}
-		return canonical, nil
-	}
-	if _, err := PackageMetadata(path); err != nil {
-		return "", err
-	}
-	return path, nil
+	return adapter.ValidateHostExecutable(path)
 }
 
 // InstalledWiringTargets validates Codex's config.toml managed wiring, checks
@@ -1472,7 +1323,7 @@ func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (
 					})
 				}
 			}
-		} else if !errors.Is(err, io.EOF) {
+		} else {
 			return nil, err
 		}
 	}
@@ -1481,32 +1332,7 @@ func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (
 }
 
 // ApplyInstallPlan executes a planned Codex installation or uninstallation
-// transactionally via adapter.Tx and adapter.InstallFile with automatic
-// reverse-order rollback on any publication or postPublish failure.
+// transactionally via adapter.ApplyInstallPlan.
 func ApplyInstallPlan(plan *adapter.InstallPlan, postPublish func() error) (*adapter.TxResult, error) {
-	if plan == nil {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	tx := adapter.NewTx()
-	defer tx.Close()
-
-	for _, pf := range plan.Files {
-		if !pf.Delete {
-			if err := adapter.EnsureInstallParent(filepath.Dir(pf.Path)); err != nil {
-				return nil, err
-			}
-			f, err := tx.Stage(pf.Path, pf.Content)
-			if err != nil {
-				return nil, err
-			}
-			if pf.Mode != 0 {
-				f.SetMode(pf.Mode)
-			}
-		} else {
-			if _, err := tx.StageDelete(pf.Path); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return tx.Commit(postPublish)
+	return adapter.ApplyInstallPlan(plan, postPublish)
 }

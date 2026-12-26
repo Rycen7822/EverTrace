@@ -14,6 +14,7 @@ import (
 	"evertrace/internal/adapter"
 	"evertrace/internal/hostwire"
 	hwcodex "evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire/jsonscan"
 	hwpi "evertrace/internal/hostwire/pi"
 )
 
@@ -416,41 +417,19 @@ func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (
 }
 
 // ApplyInstallPlan executes a planned Pi installation or uninstallation
-// transactionally using adapter.Tx / adapter.InstallFile with automatic
-// reverse-order rollback on any publication or postPublish failure.
+// transactionally via adapter.ApplyInstallPlan, pruning empty managed extension
+// directories on delete.
 func ApplyInstallPlan(plan *adapter.InstallPlan, postPublish func() error) (*adapter.TxResult, error) {
 	if plan == nil || plan.HostKind != adapter.HostPi {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	tx := adapter.NewTx()
-	defer tx.Close()
-
 	var deletedExtDirs []string
 	for _, spec := range plan.Files {
-		if !spec.Delete {
-			if err := adapter.EnsureInstallParent(filepath.Dir(spec.Path)); err != nil {
-				return nil, err
-			}
-			f, err := tx.Stage(spec.Path, spec.Content)
-			if err != nil {
-				return nil, err
-			}
-			mode := spec.Mode
-			if mode == 0 {
-				mode = 0o600
-			}
-			f.SetMode(mode)
-		} else {
-			if _, err := tx.StageDelete(spec.Path); err != nil {
-				return nil, err
-			}
-			if filepath.Base(spec.Path) == "index.ts" && filepath.Base(filepath.Dir(spec.Path)) == "evertrace" {
-				deletedExtDirs = append(deletedExtDirs, filepath.Dir(spec.Path))
-			}
+		if spec.Delete && filepath.Base(spec.Path) == "index.ts" && filepath.Base(filepath.Dir(spec.Path)) == "evertrace" {
+			deletedExtDirs = append(deletedExtDirs, filepath.Dir(spec.Path))
 		}
 	}
-
-	res, err := tx.Commit(postPublish)
+	res, err := adapter.ApplyInstallPlan(plan, postPublish)
 	if err != nil {
 		return nil, err
 	}
@@ -486,61 +465,14 @@ func (a *Adapter) Uninstall(paths adapter.ManagedInstallPaths, postPublish func(
 
 // FormatMCPLocatorArgs builds the canonical EverTrace MCP argv slice.
 func FormatMCPLocatorArgs(configPath, hostExe, hostConfig string) ([]string, error) {
-	if _, ok := hwcodex.NormalizeLexicalAbsolute(configPath); !ok {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	args := []string{"--config", configPath, "--mcp"}
-	if hostExe != "" || hostConfig != "" {
-		if _, ok := hwcodex.NormalizeLexicalAbsolute(hostExe); !ok {
-			return nil, adapter.ErrInstallInvalidType
-		}
-		if _, ok := hwcodex.NormalizeLexicalAbsolute(hostConfig); !ok {
-			return nil, adapter.ErrInstallInvalidType
-		}
-		args = append(args, "--host-executable", hostExe, "--host-config", hostConfig)
-	}
-	return args, nil
+	return adapter.FormatMCPLocatorArgs(configPath, hostExe, hostConfig)
 }
 
 // ParseMCPLocatorArgs validates EverTrace's MCP argv slice and optional
 // expected config/host-config paths. Accepts legacy interior `/./` segments in
 // `--host-executable`.
 func ParseMCPLocatorArgs(args []string, expectedConfig, expectedHostConfig string) (cfg, hostExe, hostCfg string, hasHost bool, err error) {
-	switch len(args) {
-	case 3:
-		if args[0] != "--config" || args[2] != "--mcp" {
-			return "", "", "", false, adapter.ErrInstallInvalidType
-		}
-		if _, ok := normalizeLexicalAllowDot(args[1]); !ok {
-			return "", "", "", false, adapter.ErrInstallInvalidType
-		}
-		if expectedConfig != "" && args[1] != expectedConfig {
-			return "", "", "", false, adapter.ErrInstallInvalidType
-		}
-		return args[1], "", "", false, nil
-	case 7:
-		if args[0] != "--config" || args[2] != "--mcp" || args[3] != "--host-executable" || args[5] != "--host-config" {
-			return "", "", "", false, adapter.ErrInstallInvalidType
-		}
-		if _, ok := normalizeLexicalAllowDot(args[1]); !ok {
-			return "", "", "", false, adapter.ErrInstallInvalidType
-		}
-		if _, ok := normalizeLexicalAllowDot(args[4]); !ok {
-			return "", "", "", false, adapter.ErrInstallInvalidType
-		}
-		if _, ok := normalizeLexicalAllowDot(args[6]); !ok {
-			return "", "", "", false, adapter.ErrInstallInvalidType
-		}
-		if expectedConfig != "" && args[1] != expectedConfig {
-			return "", "", "", false, adapter.ErrInstallInvalidType
-		}
-		if expectedHostConfig != "" && args[6] != expectedHostConfig {
-			return "", "", "", false, adapter.ErrInstallInvalidType
-		}
-		return args[1], args[4], args[6], true, nil
-	default:
-		return "", "", "", false, adapter.ErrInstallInvalidType
-	}
+	return adapter.ParseMCPLocatorArgs(args, expectedConfig, expectedHostConfig, true)
 }
 
 func mergeMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPath string) ([]byte, error) {
@@ -605,12 +537,9 @@ func mergeMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPath st
 	}
 	servers["evertrace"] = entry
 
-	rendered, err := marshalPrettyJSON(root)
+	rendered, err := adapter.MarshalPrettyJSON(root)
 	if err != nil {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	if int64(len(rendered)) > maxConfigBytes {
-		return nil, adapter.ErrInstallResourceExhausted
+		return nil, err
 	}
 	return rendered, nil
 }
@@ -643,9 +572,9 @@ func removeFromMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPa
 		return nil, err
 	}
 	delete(servers, "evertrace")
-	rendered, err := marshalPrettyJSON(root)
+	rendered, err := adapter.MarshalPrettyJSON(root)
 	if err != nil {
-		return nil, adapter.ErrInstallInvalidType
+		return nil, err
 	}
 	return rendered, nil
 }
@@ -749,7 +678,7 @@ func validateOptionalDescription(entry map[string]any) error {
 }
 
 func computeWiringHash(entry map[string]any, extensionBytes []byte) (string, error) {
-	canonicalMCP, err := marshalCompactJSON(entry)
+	canonicalMCP, err := jsonscan.MarshalCompactNoEscape(entry)
 	if err != nil {
 		return "", adapter.ErrInstallInvalidType
 	}
@@ -816,29 +745,4 @@ func decodeJSONObject(data []byte) (map[string]any, error) {
 		return nil, adapter.ErrInstallInvalidType
 	}
 	return obj, nil
-}
-
-func marshalPrettyJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-func marshalCompactJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return nil, err
-	}
-	out := buf.Bytes()
-	if len(out) > 0 && out[len(out)-1] == '\n' {
-		out = out[:len(out)-1]
-	}
-	return out, nil
 }

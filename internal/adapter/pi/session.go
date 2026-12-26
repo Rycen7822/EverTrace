@@ -3,13 +3,9 @@ package pi
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -412,8 +408,8 @@ func (*Adapter) ReadHeader(
 		RelPath:          relPath,
 		FileID:           id,
 		MetadataLength:   int64(len(headerLine)),
-		Fingerprint:      sessionSourceFingerprint(id),
-		SourceRevision:   sessionSourceRevision(id),
+		Fingerprint:      adapter.SessionSourceFingerprint(id),
+		SourceRevision:   adapter.SessionSourceRevision(id),
 		WorkspaceHint:    header.Cwd,
 		Title:            title,
 		ParentSession:    parentSession,
@@ -1002,7 +998,7 @@ func scanPiMessageProbe(val []byte) piMessageProbe {
 				probe.role = ""
 			}
 		case rawKeyEquals(val, key, "excludeFromContext"):
-			if b, ok := parseLenientBool(fieldVal); ok {
+			if b, ok := jsonscan.ParseLenientBool(fieldVal); ok {
 				probe.excludeFromContext = b
 			} else {
 				probe.excludeFromContext = false
@@ -1013,7 +1009,7 @@ func scanPiMessageProbe(val []byte) piMessageProbe {
 			probe.hasContent = true
 			probe.content = scanPiContentSummary(fieldVal)
 		case rawKeyEquals(val, key, "timestamp"):
-			if n, ok := parseLenientInt64(fieldVal); ok {
+			if n, ok := jsonscan.ParseLenientInt64(fieldVal); ok {
 				probe.hasTimestampMS = true
 				probe.timestampMS = n
 			} else {
@@ -1149,7 +1145,7 @@ func extractMessageEpochMillis(val []byte) (int64, bool) {
 	)
 	err := jsonscan.ScanRootFieldsStrict(val, func(key jsonscan.RawStr, fieldVal []byte) error {
 		if rawKeyEquals(val, key, "timestamp") {
-			if n, ok := parseLenientInt64(fieldVal); ok {
+			if n, ok := jsonscan.ParseLenientInt64(fieldVal); ok {
 				found = true
 				ts = n
 			} else {
@@ -1173,37 +1169,6 @@ func rawKeyEquals(data []byte, key jsonscan.RawStr, target string) bool {
 	return ok && decoded == target
 }
 
-func parseLenientBool(val []byte) (bool, bool) {
-	trimmed := bytes.TrimSpace(val)
-	if bytes.Equal(trimmed, []byte("true")) {
-		return true, true
-	}
-	if bytes.Equal(trimmed, []byte("false")) {
-		return false, true
-	}
-	return false, false
-}
-
-func parseLenientInt64(val []byte) (int64, bool) {
-	trimmed := bytes.TrimSpace(val)
-	if len(trimmed) == 0 {
-		return 0, false
-	}
-	for i, b := range trimmed {
-		if i == 0 && b == '-' {
-			continue
-		}
-		if b < '0' || b > '9' {
-			return 0, false
-		}
-	}
-	n, err := strconv.ParseInt(string(trimmed), 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return n, true
-}
-
 func completedDirectory(after, dirName string) bool {
 	if after == "" {
 		return false
@@ -1216,21 +1181,6 @@ func completedDirectory(after, dirName string) bool {
 		return false
 	}
 	return afterRest == ""
-}
-
-func sessionSourceFingerprint(id security.FileIdentity) string {
-	s := fmt.Sprintf(
-		"%d:%d:%d:%d:%d:%d:%d",
-		id.Dev, id.Ino, id.Size, id.MtimeSec, id.MtimeNsec, id.CtimeSec, id.CtimeNsec,
-	)
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
-}
-
-func sessionSourceRevision(id security.FileIdentity) string {
-	s := fmt.Sprintf("%d:%d", id.Dev, id.Ino)
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
 }
 
 func validFilenameTimestamp(value string) bool {
@@ -1264,23 +1214,7 @@ func validFilenameTimestamp(value string) bool {
 	hour := parseDigits(value[11:13])
 	minute := parseDigits(value[14:16])
 	second := parseDigits(value[17:19])
-
-	var days int
-	switch month {
-	case 1, 3, 5, 7, 8, 10, 12:
-		days = 31
-	case 4, 6, 9, 11:
-		days = 30
-	case 2:
-		if year%4 == 0 && (year%100 != 0 || year%400 == 0) {
-			days = 29
-		} else {
-			days = 28
-		}
-	default:
-		return false
-	}
-	return day >= 1 && day <= days && hour < 24 && minute < 60 && second < 60
+	return adapter.ValidCalendarDateTime(year, month, day, hour, minute, second)
 }
 
 func parseDigits(s string) int {

@@ -36,9 +36,8 @@ const (
 
 // Adapter implements adapter.HostAdapter for Codex. The zero value is ready to use.
 type Adapter struct {
-	mu        sync.Mutex
-	poolOrder []string
-	pools     map[string]*sqliteutil.PooledRO
+	mu    sync.Mutex
+	pools *sqliteutil.MultiPool
 }
 
 var (
@@ -50,7 +49,9 @@ var (
 
 // New constructs a Codex HostAdapter.
 func New() *Adapter {
-	return &Adapter{}
+	return &Adapter{
+		pools: sqliteutil.NewMultiPool(maxCachedStatePools, stateDBBusyTimeoutMs),
+	}
 }
 
 // Close releases any cached read-only SQLite pools held for state_5.sqlite.
@@ -58,42 +59,21 @@ func (a *Adapter) Close() error {
 	a.mu.Lock()
 	pools := a.pools
 	a.pools = nil
-	a.poolOrder = nil
 	a.mu.Unlock()
-
-	var firstErr error
-	for _, p := range pools {
-		if err := p.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
+	if pools == nil {
+		return nil
 	}
-	return firstErr
+	return pools.Close()
 }
 
 func (a *Adapter) stateDBPool(dbPath string) (*sqliteutil.PooledRO, error) {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.pools == nil {
-		a.pools = make(map[string]*sqliteutil.PooledRO, maxCachedStatePools)
+		a.pools = sqliteutil.NewMultiPool(maxCachedStatePools, stateDBBusyTimeoutMs)
 	}
-	if p, ok := a.pools[dbPath]; ok {
-		return p, nil
-	}
-	p, err := sqliteutil.OpenPooledRO(dbPath, 4, stateDBBusyTimeoutMs)
-	if err != nil {
-		return nil, err
-	}
-	if len(a.poolOrder) >= maxCachedStatePools {
-		evict := a.poolOrder[0]
-		a.poolOrder = a.poolOrder[1:]
-		if old := a.pools[evict]; old != nil {
-			_ = old.Close()
-		}
-		delete(a.pools, evict)
-	}
-	a.pools[dbPath] = p
-	a.poolOrder = append(a.poolOrder, dbPath)
-	return p, nil
+	pools := a.pools
+	a.mu.Unlock()
+	return pools.Get(dbPath)
 }
 
 // Kind implements adapter.SessionAdapter / InstallAdapter / TrustInventoryAdapter / HookAdapter / RecoveryAdapter.

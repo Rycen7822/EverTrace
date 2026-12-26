@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -14,6 +15,7 @@ import (
 	"evertrace/internal/adapter"
 	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/model"
+	"evertrace/internal/repo"
 	"evertrace/internal/security"
 
 	"golang.org/x/sys/unix"
@@ -668,7 +670,7 @@ func PlanInventoryWithFlags(
 			Path: filepath.Join(normAgent, "trust.json"),
 		})
 	}
-	globalBytes, _, hasGlobal, err := readSafeOptionalOwnedFile(normAgent, "settings.json", maxSettingsFileBytes)
+	globalBytes, _, hasGlobal, err := repo.ReadSafeOptionalOwnedFile(normAgent, "settings.json", maxSettingsFileBytes)
 	if err != nil {
 		return adapter.FiniteAssetPlan{}, err
 	}
@@ -690,7 +692,7 @@ func PlanInventoryWithFlags(
 	var projectLayer *SettingsLayer
 	if trustEvidence.Decision.IsTrusted() {
 		piDir := filepath.Join(normCwd, ".pi")
-		projBytes, _, hasProj, err := readSafeOptionalOwnedFile(piDir, "settings.json", maxSettingsFileBytes)
+		projBytes, _, hasProj, err := repo.ReadSafeOptionalOwnedFile(piDir, "settings.json", maxSettingsFileBytes)
 		if err != nil {
 			return adapter.FiniteAssetPlan{}, err
 		}
@@ -1232,7 +1234,7 @@ func parseSelectorEntries(entries []string, baseDir, home string, observed *bool
 			*observed = false
 		default:
 			if resolved, ok := resolveLocalSettingPath(entry, baseDir, home); ok {
-				if !sliceContains(set.ExtraPaths, resolved) {
+				if !slices.Contains(set.ExtraPaths, resolved) {
 					set.ExtraPaths = append(set.ExtraPaths, resolved)
 				}
 			} else {
@@ -1330,13 +1332,4 @@ func relPathStrict(baseDir, target string) (string, bool) {
 		return strings.TrimPrefix(target, "/"), true
 	}
 	return strings.TrimPrefix(target, baseDir+"/"), true
-}
-
-func sliceContains(vals []string, target string) bool {
-	for _, v := range vals {
-		if v == target {
-			return true
-		}
-	}
-	return false
 }

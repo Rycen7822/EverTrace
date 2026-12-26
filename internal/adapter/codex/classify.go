@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"io"
 	"math"
 	"strconv"
 	"strings"
@@ -718,46 +717,8 @@ func validateRustDuration(raw json.RawMessage) bool {
 // ---- Strict JSON primitive helpers ----
 
 func decodeExactObject(data []byte) (map[string]json.RawMessage, error) {
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil, ErrUnsupportedRecord
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	tok, err := dec.Token()
+	fields, err := jsonscan.DecodeUniqueJSONObject(data)
 	if err != nil {
-		return nil, err
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return nil, ErrUnsupportedRecord
-	}
-	fields := make(map[string]json.RawMessage)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return nil, ErrUnsupportedRecord
-		}
-		if _, dup := fields[key]; dup {
-			return nil, ErrUnsupportedRecord
-		}
-		var val json.RawMessage
-		if err := dec.Decode(&val); err != nil {
-			return nil, err
-		}
-		fields[key] = val
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, err
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, ErrUnsupportedRecord
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
 		return nil, ErrUnsupportedRecord
 	}
 	return fields, nil

@@ -4,8 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -292,22 +290,7 @@ func validRolloutTimestamp(value string) bool {
 	if errY != nil || errMo != nil || errD != nil || errH != nil || errMi != nil || errS != nil {
 		return false
 	}
-	var days int
-	switch month {
-	case 1, 3, 5, 7, 8, 10, 12:
-		days = 31
-	case 4, 6, 9, 11:
-		days = 30
-	case 2:
-		if year%4 == 0 && (year%100 != 0 || year%400 == 0) {
-			days = 29
-		} else {
-			days = 28
-		}
-	default:
-		return false
-	}
-	return day >= 1 && day <= days && hour < 24 && minute < 60 && second < 60
+	return adapter.ValidCalendarDateTime(year, month, day, hour, minute, second)
 }
 
 func isASCIIWidthDigits(s string, width int) bool {
@@ -527,20 +510,14 @@ func (*Adapter) ReadHeader(
 	return cand, nil
 }
 
-// SessionSourceFingerprint computes the deterministic SHA-256 hex identity of a
-// file stat stamp (`dev:ino:size:mtime_s:mtime_ns:ctime_s:ctime_ns`).
+// SessionSourceFingerprint delegates to adapter.SessionSourceFingerprint.
 func SessionSourceFingerprint(id security.FileIdentity) string {
-	raw := fmt.Sprintf("%d:%d:%d:%d:%d:%d:%d",
-		id.Dev, id.Ino, id.Size, id.MtimeSec, id.MtimeNsec, id.CtimeSec, id.CtimeNsec)
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
+	return adapter.SessionSourceFingerprint(id)
 }
 
-// SessionSourceRevision computes the initial SHA-256 hex file identity (`dev:ino`).
+// SessionSourceRevision delegates to adapter.SessionSourceRevision.
 func SessionSourceRevision(id security.FileIdentity) string {
-	raw := fmt.Sprintf("%d:%d", id.Dev, id.Ino)
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
+	return adapter.SessionSourceRevision(id)
 }
 
 // ThreadTitle holds display-only title and subagent metadata enriched from

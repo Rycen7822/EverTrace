@@ -6,18 +6,13 @@ import (
 	"errors"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/semver"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -36,36 +31,7 @@ func ValidVersion(value string) bool {
 // PI_CODING_AGENT_DIR override (expanding `~` / `~/...`, rejecting relative
 // paths, `..`, and control characters; defaulting to `<home>/.pi/agent`).
 func DefaultAgentDir(home, envAgentDir string) (string, error) {
-	normHome, ok := normalizeLexicalAllowDot(home)
-	if !ok {
-		return "", adapter.ErrInstallInvalidType
-	}
-	var resolved string
-	if envAgentDir != "" {
-		if hasControlChars(envAgentDir) {
-			return "", adapter.ErrInstallInvalidType
-		}
-		switch {
-		case envAgentDir == "~":
-			resolved = normHome
-		case strings.HasPrefix(envAgentDir, "~/"):
-			rest := strings.TrimLeft(envAgentDir[2:], "/")
-			if rest == "" {
-				resolved = normHome
-			} else {
-				resolved = normHome + "/" + rest
-			}
-		default:
-			resolved = envAgentDir
-		}
-	} else {
-		resolved = filepath.Join(normHome, ".pi", "agent")
-	}
-	normalized, ok := normalizeLexicalAllowDot(resolved)
-	if !ok {
-		return "", adapter.ErrInstallInvalidType
-	}
-	return normalized, nil
+	return adapter.ResolveHomeDirFromEnv(home, envAgentDir, filepath.Join(".pi", "agent"), true)
 }
 
 // IsExecutableBasename reports whether name is a recognized Pi executable
@@ -84,7 +50,7 @@ func NormalizeExecutablePath(executable string) (string, error) {
 	if strings.HasSuffix(executable, "/.") {
 		return "", adapter.ErrInstallInvalidType
 	}
-	normalized, ok := normalizeLexicalAllowDot(executable)
+	normalized, ok := adapter.NormalizeLexicalAllowDot(executable)
 	if !ok || normalized == "/" {
 		return "", adapter.ErrInstallInvalidType
 	}
@@ -264,130 +230,20 @@ func InventoryProfileVersionWithRuntime(ctx context.Context, runtimePath, script
 	return err == nil && status == 0 && ValidVersion(strings.TrimSpace(out))
 }
 
-// ValidateHostExecutable verifies path (allowing a final symlink owned by root
-// or euid pointing to a verified regular executable) and returns its canonical
-// executable path.
+// ValidateHostExecutable delegates to adapter.ValidateHostExecutable.
 func ValidateHostExecutable(path string) (string, error) {
-	normalized, ok := hwcodex.NormalizeLexicalAbsolute(path)
-	if !ok || normalized == "/" {
-		return "", adapter.ErrInstallInvalidType
-	}
-	parent := filepath.Dir(normalized)
-	if err := verifyRealDirAncestors(parent); err != nil {
-		return "", err
-	}
-	uid := uint32(os.Geteuid())
-	var parentSt unix.Stat_t
-	if err := unix.Fstatat(unix.AT_FDCWD, parent, &parentSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return "", adapter.ErrInstallIO
-	}
-	if (parentSt.Uid != 0 && parentSt.Uid != uid) || parentSt.Mode&0o022 != 0 {
-		return "", adapter.ErrInstallInvalidPermissions
-	}
-	var st unix.Stat_t
-	if err := unix.Fstatat(unix.AT_FDCWD, normalized, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return "", adapter.ErrInstallIO
-	}
-	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		if st.Uid != 0 && st.Uid != uid {
-			return "", adapter.ErrInstallInvalidPermissions
-		}
-		canonical, err := filepath.EvalSymlinks(normalized)
-		if err != nil {
-			return "", adapter.ErrInstallIO
-		}
-		if err := ValidatePackageBinary(canonical); err != nil {
-			return "", err
-		}
-		return canonical, nil
-	}
-	if err := ValidatePackageBinary(normalized); err != nil {
-		return "", err
-	}
-	return normalized, nil
+	return adapter.ValidateHostExecutable(path)
 }
 
-// ValidatePackageBinary verifies that path is a regular executable non-symlink
-// file owned by root or euid with mode&0o022 == 0 and mode&0o111 != 0 beneath
-// safe non-symlink ancestors.
+// ValidatePackageBinary delegates to adapter.ValidatePackageBinary.
 func ValidatePackageBinary(path string) error {
-	normalized, ok := hwcodex.NormalizeLexicalAbsolute(path)
-	if !ok || normalized == "/" {
-		return adapter.ErrInstallInvalidType
-	}
-	parent := filepath.Dir(normalized)
-	if err := verifyRealDirAncestors(parent); err != nil {
-		return err
-	}
-	uid := uint32(os.Geteuid())
-	var st unix.Stat_t
-	if err := unix.Fstatat(unix.AT_FDCWD, normalized, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return adapter.ErrInstallIO
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG ||
-		(st.Uid != 0 && st.Uid != uid) ||
-		st.Mode&0o022 != 0 ||
-		st.Mode&0o111 == 0 {
-		return adapter.ErrInstallInvalidType
-	}
-	var parentSt unix.Stat_t
-	if err := unix.Stat(parent, &parentSt); err != nil {
-		return adapter.ErrInstallIO
-	}
-	if (parentSt.Uid != 0 && parentSt.Uid != uid) || parentSt.Mode&0o022 != 0 {
-		return adapter.ErrInstallInvalidPermissions
-	}
-	return nil
+	_, err := adapter.ValidatePackageBinary(path)
+	return err
 }
 
-// ValidateOptionalUserDir checks that dir is a strict lexical absolute path
-// whose existing ancestors are real non-symlink directories, and if dir itself
-// exists it is owned by euid with mode&0o022 == 0.
+// ValidateOptionalUserDir delegates to adapter.ValidateOptionalUserDir.
 func ValidateOptionalUserDir(dir string) error {
-	normalized, ok := hwcodex.NormalizeLexicalAbsolute(dir)
-	if !ok {
-		return adapter.ErrInstallInvalidType
-	}
-	uid := uint32(os.Geteuid())
-	cur := normalized
-	for {
-		var st unix.Stat_t
-		err := unix.Fstatat(unix.AT_FDCWD, cur, &st, unix.AT_SYMLINK_NOFOLLOW)
-		if err == nil {
-			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-				return adapter.ErrInstallInvalidType
-			}
-			if cur == normalized && (st.Uid != uid || st.Mode&0o022 != 0) {
-				return adapter.ErrInstallInvalidPermissions
-			}
-		} else if !errors.Is(err, unix.ENOENT) {
-			return adapter.ErrInstallIO
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return nil
-}
-
-func verifyRealDirAncestors(dir string) error {
-	cur := dir
-	for {
-		var st unix.Stat_t
-		if err := unix.Fstatat(unix.AT_FDCWD, cur, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return adapter.ErrInstallIO
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-			return adapter.ErrInstallInvalidType
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return nil
-		}
-		cur = parent
-	}
+	return adapter.ValidateOptionalUserDir(dir)
 }
 
 func envJSRuntimeFromScript(path string) (string, bool) {
@@ -430,65 +286,10 @@ func withBoundedProbeTimeout(ctx context.Context) (context.Context, context.Canc
 }
 
 func runBoundedCommand(ctx context.Context, exe string, args []string, extraEnv []string) (int, string, error) {
-	cmd := exec.CommandContext(ctx, exe, args...)
-	cmd.Stdin = nil
-	cmd.Stderr = io.Discard
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return 0, "", adapter.ErrInstallIO
-	}
-	if err := cmd.Start(); err != nil {
-		return 0, "", adapter.ErrInstallIO
-	}
-	out, readErr := io.ReadAll(io.LimitReader(stdout, maxProbeOutputBytes+1))
-	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
-		return 0, "", adapter.ErrInstallResourceExhausted
-	}
-	if readErr != nil {
-		return 0, "", adapter.ErrInstallIO
-	}
-	if len(out) > maxProbeOutputBytes {
-		return 0, "", adapter.ErrInstallResourceExhausted
-	}
-	status := 0
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			status = exitErr.ExitCode()
-		} else {
-			return 0, "", adapter.ErrInstallIO
-		}
-	}
-	return status, string(out), nil
-}
-
-// normalizeLexicalAllowDot accepts absolute paths up to 4096 bytes with no
-// control chars and no `..` segments, collapsing redundant `/` and `.` segments.
-func normalizeLexicalAllowDot(raw string) (string, bool) {
-	if raw == "" || len(raw) > hwcodex.MaxPathBytes || raw[0] != '/' || !utf8.ValidString(raw) {
-		return "", false
-	}
-	for _, r := range raw {
-		if unicode.IsControl(r) {
-			return "", false
-		}
-	}
-	var parts []string
-	for _, seg := range strings.Split(raw, "/") {
-		switch seg {
-		case "", ".":
-		case "..":
-			return "", false
-		default:
-			parts = append(parts, seg)
-		}
-	}
-	if len(parts) == 0 {
-		return "/", true
-	}
-	return "/" + strings.Join(parts, "/"), true
+	return adapter.RunBoundedProbeCommand(ctx, exe, args, adapter.ProbeCommandOpts{
+		Timeout:        defaultProbeTimeout,
+		MaxBytes:       maxProbeOutputBytes,
+		ExtraEnv:       extraEnv,
+		FailOnOverflow: true,
+	})
 }
