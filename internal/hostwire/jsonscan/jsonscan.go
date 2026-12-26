@@ -228,79 +228,78 @@ func unescapeJSONString(raw []byte, maxBytes int, truncate bool) (string, bool, 
 			i += size
 			continue
 		}
-		i++
-		if i >= len(raw) {
+		r, next, ok := decodeJSONEscape(raw, i)
+		if !ok {
 			return "", false, false
 		}
-		var outByte byte
-		switch raw[i] {
-		case '"':
-			outByte = '"'
-		case '\\':
-			outByte = '\\'
-		case '/':
-			outByte = '/'
-		case 'b':
-			outByte = '\b'
-		case 'f':
-			outByte = '\f'
-		case 'n':
-			outByte = '\n'
-		case 'r':
-			outByte = '\r'
-		case 't':
-			outByte = '\t'
-		case 'u':
-			if i+5 > len(raw) {
-				return "", false, false
-			}
-			u1, ok := parseHex4(raw[i+1 : i+5])
-			if !ok {
-				return "", false, false
-			}
-			i += 5
-			var r rune
-			if utf16.IsSurrogate(rune(u1)) {
-				if u1 >= 0xDC00 {
-					return "", false, false
-				}
-				if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
-					return "", false, false
-				}
-				u2, ok := parseHex4(raw[i+2 : i+6])
-				if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
-					return "", false, false
-				}
-				i += 6
-				r = utf16.DecodeRune(rune(u1), rune(u2))
-			} else {
-				r = rune(u1)
-			}
-			n := utf8.RuneLen(r)
-			if n < 0 {
-				return "", false, false
-			}
-			if maxBytes > 0 && b.Len()+n > maxBytes {
-				if truncate {
-					return b.String(), true, true
-				}
-				return "", false, false
-			}
-			b.WriteRune(r)
-			continue
-		default:
+		n := utf8.RuneLen(r)
+		if n < 0 {
 			return "", false, false
 		}
-		if maxBytes > 0 && b.Len()+1 > maxBytes {
+		if maxBytes > 0 && b.Len()+n > maxBytes {
 			if truncate {
 				return b.String(), true, true
 			}
 			return "", false, false
 		}
-		b.WriteByte(outByte)
-		i++
+		if r < utf8.RuneSelf {
+			b.WriteByte(byte(r))
+		} else {
+			b.WriteRune(r)
+		}
+		i = next
 	}
 	return b.String(), false, true
+}
+
+func decodeJSONEscape(raw []byte, i int) (rune, int, bool) {
+	i++
+	if i >= len(raw) {
+		return 0, i, false
+	}
+	switch raw[i] {
+	case '"':
+		return '"', i + 1, true
+	case '\\':
+		return '\\', i + 1, true
+	case '/':
+		return '/', i + 1, true
+	case 'b':
+		return '\b', i + 1, true
+	case 'f':
+		return '\f', i + 1, true
+	case 'n':
+		return '\n', i + 1, true
+	case 'r':
+		return '\r', i + 1, true
+	case 't':
+		return '\t', i + 1, true
+	case 'u':
+		if i+5 > len(raw) {
+			return 0, i, false
+		}
+		u1, ok := parseHex4(raw[i+1 : i+5])
+		if !ok {
+			return 0, i, false
+		}
+		i += 5
+		if utf16.IsSurrogate(rune(u1)) {
+			if u1 >= 0xDC00 {
+				return 0, i, false
+			}
+			if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
+				return 0, i, false
+			}
+			u2, ok := parseHex4(raw[i+2 : i+6])
+			if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
+				return 0, i, false
+			}
+			return utf16.DecodeRune(rune(u1), rune(u2)), i + 6, true
+		}
+		return rune(u1), i, true
+	default:
+		return 0, i, false
+	}
 }
 
 func parseHex4(b []byte) (uint16, bool) {
@@ -621,48 +620,14 @@ func scanEscapedJSONString(raw []byte) (valid, hasNonSpace bool) {
 			i += size
 			continue
 		}
-		i++
-		if i >= len(raw) {
+		r, next, ok := decodeJSONEscape(raw, i)
+		if !ok {
 			return false, false
 		}
-		switch raw[i] {
-		case '"', '\\', '/', 'b':
+		if !unicode.IsSpace(r) {
 			hasNonSpace = true
-			i++
-		case 'f', 'n', 'r', 't':
-			i++
-		case 'u':
-			if i+5 > len(raw) {
-				return false, false
-			}
-			u1, ok := parseHex4(raw[i+1 : i+5])
-			if !ok {
-				return false, false
-			}
-			i += 5
-			var r rune
-			if utf16.IsSurrogate(rune(u1)) {
-				if u1 >= 0xDC00 {
-					return false, false
-				}
-				if i+6 > len(raw) || raw[i] != '\\' || raw[i+1] != 'u' {
-					return false, false
-				}
-				u2, ok := parseHex4(raw[i+2 : i+6])
-				if !ok || u2 < 0xDC00 || u2 > 0xDFFF {
-					return false, false
-				}
-				i += 6
-				r = utf16.DecodeRune(rune(u1), rune(u2))
-			} else {
-				r = rune(u1)
-			}
-			if !unicode.IsSpace(r) {
-				hasNonSpace = true
-			}
-		default:
-			return false, false
 		}
+		i = next
 	}
 	return true, hasNonSpace
 }

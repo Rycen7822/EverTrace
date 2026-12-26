@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire/jsonscan"
 )
 
 const (
@@ -64,16 +65,16 @@ func RenderManagedExtension(hookExecutable, runtimeSnapshot string) ([]byte, err
 		strings.Count(extensionTemplate, snapshotPlaceholder) != 1 {
 		return nil, ErrInvalidExtension
 	}
-	hookLiteral, err := marshalJSONStringNoEscape(hookExecutable)
+	hookLiteral, err := jsonscan.MarshalCompactNoEscape(hookExecutable)
 	if err != nil {
 		return nil, ErrInvalidExtension
 	}
-	snapshotLiteral, err := marshalJSONStringNoEscape(runtimeSnapshot)
+	snapshotLiteral, err := jsonscan.MarshalCompactNoEscape(runtimeSnapshot)
 	if err != nil {
 		return nil, ErrInvalidExtension
 	}
-	rendered := strings.Replace(extensionTemplate, hookPlaceholder, hookLiteral, 1)
-	rendered = strings.Replace(rendered, snapshotPlaceholder, snapshotLiteral, 1)
+	rendered := strings.Replace(extensionTemplate, hookPlaceholder, string(hookLiteral), 1)
+	rendered = strings.Replace(rendered, snapshotPlaceholder, string(snapshotLiteral), 1)
 	return []byte(rendered), nil
 }
 
@@ -194,18 +195,4 @@ func splitLines(s string) []string {
 		lines[i] = strings.TrimSuffix(lines[i], "\r")
 	}
 	return lines
-}
-
-func marshalJSONStringNoEscape(s string) (string, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
-		return "", err
-	}
-	out := buf.Bytes()
-	if len(out) > 0 && out[len(out)-1] == '\n' {
-		out = out[:len(out)-1]
-	}
-	return string(out), nil
 }

@@ -8,7 +8,6 @@ import (
 	"io"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"evertrace/internal/hostwire/codex"
@@ -928,7 +927,7 @@ func takeToolCall(fields map[string]json.RawMessage) (*ToolCall, error) {
 		return nil, ErrInvalidField
 	}
 	name, err := takeRequiredStr(tcFields, "name")
-	if err != nil || !validBoundedText(name, maxIDBytes) {
+	if err != nil || !codex.ValidBoundedText(name, maxIDBytes) {
 		return nil, ErrInvalidField
 	}
 	args := json.RawMessage("null")
@@ -976,7 +975,7 @@ func takeOptionalBoundedStr(fields map[string]json.RawMessage, key string, maxBy
 	if err != nil {
 		return "", err
 	}
-	if val != "" && !validBoundedText(val, maxBytes) {
+	if val != "" && !codex.ValidBoundedText(val, maxBytes) {
 		return "", ErrInvalidField
 	}
 	return val, nil
@@ -1032,16 +1031,4 @@ func takeDefaultStrSlice(fields map[string]json.RawMessage, key string) ([]strin
 		return nil, ErrInvalidField
 	}
 	return out, nil
-}
-
-func validBoundedText(value string, maxBytes int) bool {
-	if value == "" || len(value) > maxBytes || !utf8.ValidString(value) {
-		return false
-	}
-	for _, r := range value {
-		if unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
 }

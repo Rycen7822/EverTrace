@@ -309,7 +309,7 @@ func (n *NativeToolUse) ValidateHostFields() error {
 	if err := validateNativeHostFields(n.Cwd, n.Model, n.SessionID, n.TurnID, n.TranscriptPath); err != nil {
 		return err
 	}
-	if !validBoundedText(n.ToolUseID, 512) {
+	if !ValidBoundedText(n.ToolUseID, 512) {
 		return ErrInvalidAnchor
 	}
 	return nil
@@ -373,9 +373,9 @@ func (s *NativeSessionStart) ValidateHostFields() error {
 	if s.HookEventName != "SessionStart" ||
 		!validSource ||
 		!ValidLexicalAbsolutePath(s.Cwd) ||
-		!validBoundedText(s.Model, 512) ||
-		!validBoundedText(s.SessionID, 512) ||
-		(s.TranscriptPath != nil && !validBoundedText(*s.TranscriptPath, MaxPathBytes)) {
+		!ValidBoundedText(s.Model, 512) ||
+		!ValidBoundedText(s.SessionID, 512) ||
+		(s.TranscriptPath != nil && !ValidBoundedText(*s.TranscriptPath, MaxPathBytes)) {
 		return ErrInvalidAnchor
 	}
 	return nil
@@ -486,11 +486,11 @@ func ParseNativeStop(data []byte) (*NativeStop, error) {
 func (s *NativeStop) ValidateHostFields() error {
 	if s.HookEventName != "Stop" ||
 		!ValidLexicalAbsolutePath(s.Cwd) ||
-		!validBoundedText(s.Model, 512) ||
-		!validBoundedText(s.SessionID, 512) ||
-		(s.TurnID != nil && !validBoundedText(*s.TurnID, 512)) ||
-		(s.TranscriptPath != nil && !validBoundedText(*s.TranscriptPath, MaxPathBytes)) ||
-		(s.Reason != nil && !validBoundedText(*s.Reason, 128)) {
+		!ValidBoundedText(s.Model, 512) ||
+		!ValidBoundedText(s.SessionID, 512) ||
+		(s.TurnID != nil && !ValidBoundedText(*s.TurnID, 512)) ||
+		(s.TranscriptPath != nil && !ValidBoundedText(*s.TranscriptPath, MaxPathBytes)) ||
+		(s.Reason != nil && !ValidBoundedText(*s.Reason, 128)) {
 		return ErrInvalidAnchor
 	}
 	return nil
@@ -498,10 +498,10 @@ func (s *NativeStop) ValidateHostFields() error {
 
 func validateNativeHostFields(cwd, model, sessionID, turnID string, transcript *string) error {
 	if !ValidLexicalAbsolutePath(cwd) ||
-		!validBoundedText(model, 512) ||
-		!validBoundedText(sessionID, 512) ||
-		!validBoundedText(turnID, 512) ||
-		(transcript != nil && !validBoundedText(*transcript, MaxPathBytes)) {
+		!ValidBoundedText(model, 512) ||
+		!ValidBoundedText(sessionID, 512) ||
+		!ValidBoundedText(turnID, 512) ||
+		(transcript != nil && !ValidBoundedText(*transcript, MaxPathBytes)) {
 		return ErrInvalidAnchor
 	}
 	return nil
@@ -725,160 +725,189 @@ type OversizedNativeFields struct {
 	Truncated         bool
 }
 
-// ProbeOversizedNativeFields extracts key top-level routing fields from an
-// oversized/truncated native hook payload buffer without building a DOM.
-func ProbeOversizedNativeFields(data []byte) (OversizedNativeFields, bool) {
-	return ProbeOversizedNativeFieldsReader(bytes.NewReader(data), 0)
+const (
+	oversizedMaxSmallFieldRaw = 128
+	oversizedMaxIDFieldRaw    = 4096
+	oversizedMaxPathFieldRaw  = 32768
+	oversizedInvalidSentinel  = "\x00"
+)
+
+// OversizedNativeProbe incrementally accumulates top-level routing fields from
+// a streaming JSON object scan (jsonscan.ScanTopLevelObjectStream).
+//
+// When ContinueOnInvalid is false (standalone native scan), invalid native
+// field types/values abort scanning immediately and `input_version` stops early.
+// When ContinueOnInvalid is true (combined AGY + native scan), invalid native
+// fields are marked invalid and skipped so trailing AGY markers in the same
+// stream remain observable.
+type OversizedNativeProbe struct {
+	ContinueOnInvalid bool
+	fields            OversizedNativeFields
+	invalid           bool
 }
 
-// ProbeOversizedNativeFieldsReader streams key top-level routing fields from an
-// oversized native hook payload in O(1) memory, skipping large values such as
-// tool_input/tool_response up to maxBytes (unlimited if <= 0) so trailing keys
-// like tool_name and transcript_path are recovered regardless of JSON key order.
-func ProbeOversizedNativeFieldsReader(r io.Reader, maxBytes int64) (OversizedNativeFields, bool) {
-	const (
-		maxSmallFieldRaw = 128
-		maxIDFieldRaw    = 4096
-		maxPathFieldRaw  = 32768
-		invalidSentinel  = "\x00"
-	)
-	var f OversizedNativeFields
-	outcome := jsonscan.ScanTopLevelObjectStream(r, maxBytes, func(key string, keyTooLong bool, stream *jsonscan.TopLevelStream) jsonscan.FieldStep {
-		if keyTooLong {
+// ScanField inspects one top-level JSON field from stream, advancing past its
+// value in O(1) memory.
+func (p *OversizedNativeProbe) ScanField(
+	key string,
+	keyTooLong bool,
+	stream *jsonscan.TopLevelStream,
+) jsonscan.FieldStep {
+	if keyTooLong {
+		return stream.SkipFieldValue()
+	}
+	switch key {
+	case "input_version":
+		p.fields.HasInputVersion = true
+		if p.ContinueOnInvalid {
 			return stream.SkipFieldValue()
 		}
-		switch key {
-		case "input_version":
-			f.HasInputVersion = true
+		return jsonscan.StepStop
+	case "host_kind":
+		c, ok := stream.PeekByte()
+		if !ok {
 			return jsonscan.StepStop
-		case "host_kind":
-			val, st := stream.ReadOptString(maxSmallFieldRaw)
-			switch st {
-			case jsonscan.StreamFieldTruncated:
-				return jsonscan.StepStop
-			case jsonscan.StreamFieldString:
-				hk := NativeHostKind(val)
-				if !hk.Valid() {
-					return jsonscan.StepAbort
-				}
-				f.HostKind = hk
-				f.HasHostKind = true
-				return jsonscan.StepContinue
-			default:
-				return jsonscan.StepAbort
-			}
-		case "hook_event_name":
-			val, st := stream.ReadOptString(maxSmallFieldRaw)
-			switch st {
-			case jsonscan.StreamFieldTruncated:
-				return jsonscan.StepStop
-			case jsonscan.StreamFieldString:
-				if val == string(EventPreToolUse) {
-					f.SawPreToolUse = true
-				}
-				if f.HasHookEventName {
-					f.HookEventConflict = true
-				}
-				f.HookEventName = val
-				f.HasHookEventName = true
-				return jsonscan.StepContinue
-			default:
-				return jsonscan.StepAbort
-			}
-		case "session_id":
-			return scanStreamReqStringInto(stream, maxIDFieldRaw, &f.SessionID)
-		case "transcript_path":
-			val, st := stream.ReadOptString(maxPathFieldRaw)
-			switch st {
-			case jsonscan.StreamFieldTruncated:
-				return jsonscan.StepStop
-			case jsonscan.StreamFieldNull:
-				f.TranscriptPath = nil
-				return jsonscan.StepContinue
-			case jsonscan.StreamFieldTooLong:
-				bad := invalidSentinel
-				f.TranscriptPath = &bad
-				return jsonscan.StepContinue
-			case jsonscan.StreamFieldString:
-				v := val
-				f.TranscriptPath = &v
-				return jsonscan.StepContinue
-			default:
-				return jsonscan.StepAbort
-			}
-		case "agent_id":
-			c, ok := stream.PeekByte()
-			if !ok {
-				return jsonscan.StepStop
-			}
-			if c != '"' && c != 'n' {
-				return stream.SkipFieldValue()
-			}
-			val, st := stream.ReadOptString(maxIDFieldRaw)
-			switch st {
-			case jsonscan.StreamFieldTruncated:
-				return jsonscan.StepStop
-			case jsonscan.StreamFieldNull:
-				f.AgentID = nil
-				return jsonscan.StepContinue
-			case jsonscan.StreamFieldTooLong:
-				bad := invalidSentinel
-				f.AgentID = &bad
-				return jsonscan.StepContinue
-			case jsonscan.StreamFieldString:
-				v := val
-				f.AgentID = &v
-				return jsonscan.StepContinue
-			default:
-				return jsonscan.StepAbort
-			}
-		case "cwd":
-			return scanStreamReqStringInto(stream, maxPathFieldRaw, &f.Cwd)
-		case "tool_name":
-			val, st := stream.ReadOptString(maxIDFieldRaw)
-			switch st {
-			case jsonscan.StreamFieldTruncated:
-				return jsonscan.StepStop
-			case jsonscan.StreamFieldTooLong:
-				if f.HasToolName {
-					f.ToolNameConflict = true
-				}
-				f.HasToolName = true
-				f.ToolName = ""
-				return jsonscan.StepContinue
-			case jsonscan.StreamFieldString:
-				if val == EvertraceToolName {
-					f.SawEvertraceTool = true
-				}
-				if f.HasToolName {
-					f.ToolNameConflict = true
-				}
-				f.HasToolName = true
-				f.ToolName = val
-				return jsonscan.StepContinue
-			default:
-				return jsonscan.StepAbort
-			}
-		case "source":
-			return scanStreamReqStringInto(stream, maxSmallFieldRaw, &f.Source)
-		case "tool_input":
-			f.HasToolInput = true
-			return stream.SkipFieldValue()
-		case "tool_response":
-			f.HasToolResponse = true
-			return stream.SkipFieldValue()
-		default:
-			return stream.SkipFieldValue()
 		}
-	})
-	if outcome == jsonscan.ScanMalformed {
+		if c != '"' {
+			return p.failOrSkip(stream)
+		}
+		val, st := stream.ReadOptString(oversizedMaxSmallFieldRaw)
+		switch st {
+		case jsonscan.StreamFieldTruncated:
+			return jsonscan.StepStop
+		case jsonscan.StreamFieldTooLong:
+			return p.failOrContinue()
+		case jsonscan.StreamFieldString:
+			hk := NativeHostKind(val)
+			if !hk.Valid() {
+				return p.failOrContinue()
+			}
+			p.fields.HostKind = hk
+			p.fields.HasHostKind = true
+			return jsonscan.StepContinue
+		default:
+			return jsonscan.StepAbort
+		}
+	case "hook_event_name":
+		c, ok := stream.PeekByte()
+		if !ok {
+			return jsonscan.StepStop
+		}
+		if c != '"' {
+			return p.failOrSkip(stream)
+		}
+		val, st := stream.ReadOptString(oversizedMaxSmallFieldRaw)
+		switch st {
+		case jsonscan.StreamFieldTruncated:
+			return jsonscan.StepStop
+		case jsonscan.StreamFieldTooLong:
+			return p.failOrContinue()
+		case jsonscan.StreamFieldString:
+			if val == string(EventPreToolUse) {
+				p.fields.SawPreToolUse = true
+			}
+			if p.fields.HasHookEventName {
+				p.fields.HookEventConflict = true
+			}
+			p.fields.HookEventName = val
+			p.fields.HasHookEventName = true
+			return jsonscan.StepContinue
+		default:
+			return jsonscan.StepAbort
+		}
+	case "session_id":
+		return p.scanReqStringInto(stream, oversizedMaxIDFieldRaw, &p.fields.SessionID)
+	case "transcript_path":
+		return p.scanOptStringInto(stream, oversizedMaxPathFieldRaw, &p.fields.TranscriptPath, true)
+	case "agent_id":
+		return p.scanOptStringInto(stream, oversizedMaxIDFieldRaw, &p.fields.AgentID, false)
+	case "cwd":
+		return p.scanReqStringInto(stream, oversizedMaxPathFieldRaw, &p.fields.Cwd)
+	case "tool_name":
+		c, ok := stream.PeekByte()
+		if !ok {
+			return jsonscan.StepStop
+		}
+		if c != '"' {
+			return p.failOrSkip(stream)
+		}
+		val, st := stream.ReadOptString(oversizedMaxIDFieldRaw)
+		switch st {
+		case jsonscan.StreamFieldTruncated:
+			return jsonscan.StepStop
+		case jsonscan.StreamFieldTooLong:
+			if p.fields.HasToolName {
+				p.fields.ToolNameConflict = true
+			}
+			p.fields.HasToolName = true
+			p.fields.ToolName = ""
+			return jsonscan.StepContinue
+		case jsonscan.StreamFieldString:
+			if val == EvertraceToolName {
+				p.fields.SawEvertraceTool = true
+			}
+			if p.fields.HasToolName {
+				p.fields.ToolNameConflict = true
+			}
+			p.fields.HasToolName = true
+			p.fields.ToolName = val
+			return jsonscan.StepContinue
+		default:
+			return jsonscan.StepAbort
+		}
+	case "source":
+		return p.scanReqStringInto(stream, oversizedMaxSmallFieldRaw, &p.fields.Source)
+	case "tool_input":
+		p.fields.HasToolInput = true
+		return stream.SkipFieldValue()
+	case "tool_response":
+		p.fields.HasToolResponse = true
+		return stream.SkipFieldValue()
+	default:
+		return stream.SkipFieldValue()
+	}
+}
+
+// Fields resolves the probed native fields after ScanTopLevelObjectStream
+// completes. Returns (zero, false) if the stream was malformed or any native
+// field failed validation.
+func (p *OversizedNativeProbe) Fields(outcome jsonscan.ScanOutcome) (OversizedNativeFields, bool) {
+	if outcome == jsonscan.ScanMalformed || p.invalid {
 		return OversizedNativeFields{}, false
 	}
+	f := p.fields
 	f.Truncated = outcome != jsonscan.ScanClosed
 	return f, true
 }
 
-func scanStreamReqStringInto(stream *jsonscan.TopLevelStream, maxRaw int, dst *string) jsonscan.FieldStep {
+func (p *OversizedNativeProbe) failOrSkip(stream *jsonscan.TopLevelStream) jsonscan.FieldStep {
+	if !p.ContinueOnInvalid {
+		return jsonscan.StepAbort
+	}
+	p.invalid = true
+	return stream.SkipFieldValue()
+}
+
+func (p *OversizedNativeProbe) failOrContinue() jsonscan.FieldStep {
+	if !p.ContinueOnInvalid {
+		return jsonscan.StepAbort
+	}
+	p.invalid = true
+	return jsonscan.StepContinue
+}
+
+func (p *OversizedNativeProbe) scanReqStringInto(
+	stream *jsonscan.TopLevelStream,
+	maxRaw int,
+	dst *string,
+) jsonscan.FieldStep {
+	c, ok := stream.PeekByte()
+	if !ok {
+		return jsonscan.StepStop
+	}
+	if c != '"' {
+		return p.failOrSkip(stream)
+	}
 	val, st := stream.ReadOptString(maxRaw)
 	switch st {
 	case jsonscan.StreamFieldTruncated:
@@ -892,4 +921,56 @@ func scanStreamReqStringInto(stream *jsonscan.TopLevelStream, maxRaw int, dst *s
 	default:
 		return jsonscan.StepAbort
 	}
+}
+
+func (p *OversizedNativeProbe) scanOptStringInto(
+	stream *jsonscan.TopLevelStream,
+	maxRaw int,
+	dst **string,
+	failOnWrongType bool,
+) jsonscan.FieldStep {
+	c, ok := stream.PeekByte()
+	if !ok {
+		return jsonscan.StepStop
+	}
+	if c != '"' && c != 'n' {
+		if failOnWrongType {
+			return p.failOrSkip(stream)
+		}
+		return stream.SkipFieldValue()
+	}
+	val, st := stream.ReadOptString(maxRaw)
+	switch st {
+	case jsonscan.StreamFieldTruncated:
+		return jsonscan.StepStop
+	case jsonscan.StreamFieldNull:
+		*dst = nil
+		return jsonscan.StepContinue
+	case jsonscan.StreamFieldTooLong:
+		bad := oversizedInvalidSentinel
+		*dst = &bad
+		return jsonscan.StepContinue
+	case jsonscan.StreamFieldString:
+		v := val
+		*dst = &v
+		return jsonscan.StepContinue
+	default:
+		return jsonscan.StepAbort
+	}
+}
+
+// ProbeOversizedNativeFields extracts key top-level routing fields from an
+// oversized/truncated native hook payload buffer without building a DOM.
+func ProbeOversizedNativeFields(data []byte) (OversizedNativeFields, bool) {
+	return ProbeOversizedNativeFieldsReader(bytes.NewReader(data), 0)
+}
+
+// ProbeOversizedNativeFieldsReader streams key top-level routing fields from an
+// oversized native hook payload in O(1) memory, skipping large values such as
+// tool_input/tool_response up to maxBytes (unlimited if <= 0) so trailing keys
+// like tool_name and transcript_path are recovered regardless of JSON key order.
+func ProbeOversizedNativeFieldsReader(r io.Reader, maxBytes int64) (OversizedNativeFields, bool) {
+	var probe OversizedNativeProbe
+	outcome := jsonscan.ScanTopLevelObjectStream(r, maxBytes, probe.ScanField)
+	return probe.Fields(outcome)
 }

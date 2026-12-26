@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire/jsonscan"
 )
 
 const (
@@ -430,6 +431,34 @@ func TestCodexDestructiveClassifierAndRouteProbe(t *testing.T) {
 	dupFields, ok := codex.ProbeOversizedNativeFields(dupRaw)
 	if !ok || !dupFields.ToolNameConflict || !dupFields.SawEvertraceTool {
 		t.Fatalf("duplicate tool_name probe = (%+v, %v)", dupFields, ok)
+	}
+
+	// ContinueOnInvalid mode marks native fields invalid without aborting stream so
+	// combined callers (e.g. AGY + native single-pass probe) keep seeing trailing keys.
+	var (
+		contProbe = codex.OversizedNativeProbe{ContinueOnInvalid: true}
+		sawTrail  bool
+	)
+	contRaw := []byte(`{"host_kind":123,"hook_event_name":99,"hookEventName":"PreToolUse"}`)
+	contOut := jsonscan.ScanTopLevelObjectStream(
+		bytes.NewReader(contRaw),
+		0,
+		func(key string, keyTooLong bool, stream *jsonscan.TopLevelStream) jsonscan.FieldStep {
+			if key == "hookEventName" {
+				sawTrail = true
+				return stream.SkipFieldValue()
+			}
+			return contProbe.ScanField(key, keyTooLong, stream)
+		},
+	)
+	if contOut != jsonscan.ScanClosed || !sawTrail {
+		t.Fatalf("ContinueOnInvalid aborted early: outcome=%v sawTrail=%v", contOut, sawTrail)
+	}
+	if _, ok := contProbe.Fields(contOut); ok {
+		t.Fatal("ContinueOnInvalid probe must report ok=false when native fields were invalid")
+	}
+	if _, ok := codex.ProbeOversizedNativeFields(contRaw); ok {
+		t.Fatal("standalone ProbeOversizedNativeFields must reject non-string host_kind")
 	}
 
 	// NativeInputSubmission and NativeStop parsing.

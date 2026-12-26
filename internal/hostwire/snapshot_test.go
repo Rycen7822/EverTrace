@@ -346,6 +346,32 @@ func TestSnapshotRoundTripRecallCuesAndSanitizedForBackup(t *testing.T) {
 	if badCue.Validate() {
 		t.Fatalf("expected tampered cue checksum to fail validation")
 	}
+
+	// DefaultSpoolLimits matches canonical ETRUN001 v4 defaults and validates.
+	defLimits := hostwire.DefaultSpoolLimits()
+	if err := defLimits.Validate(); err != nil ||
+		defLimits.HighWatermarkBytes != 64<<20 ||
+		defLimits.LowWatermarkBytes != 48<<20 ||
+		defLimits.MaxMainFiles != 16_384 ||
+		defLimits.EmergencySlots != 8 {
+		t.Fatalf("unexpected DefaultSpoolLimits: %+v err=%v", defLimits, err)
+	}
+
+	// Control characters (\n, \r) in data_dir are rejected by ValidLexicalAbsolutePath.
+	for _, badDir := range []string{"/tmp/bad\ndir", "/tmp/bad\rdir"} {
+		if _, err := hostwire.ForDataDir(badDir, 1, defLimits, hostwire.RecoverySnapshotSettings{
+			Gate:                   hostwire.RecoveryGateDisabled,
+			PreflightTimeoutMs:     1000,
+			EffectiveConfigHash:    testHash(1),
+			ClassifierRevision:     1,
+			MaxBundleBytes:         4096,
+			MaxUntrackedFileBytes:  1024,
+			MaxUntrackedTotalBytes: 2048,
+			RecallCueGate:          hostwire.RecallCueGateDisabled,
+		}); !errors.Is(err, hostwire.ErrSnapshotInvalid) {
+			t.Errorf("ForDataDir(%q) = %v, want ErrSnapshotInvalid", badDir, err)
+		}
+	}
 }
 
 func TestSnapshotPublishAndLoadSecurity(t *testing.T) {
@@ -503,5 +529,18 @@ func TestETRUN001v4ByteExactRustGoldenVectors(t *testing.T) {
 	}
 	if !bytes.Equal(sanBytes, sanitizedGolden) {
 		t.Fatalf("SanitizedForBackup bytes differ from Rust golden vector")
+	}
+	sanBytesDirect, err := hostwire.SanitizeSnapshotBytes(activeRaw)
+	if err != nil {
+		t.Fatalf("SanitizeSnapshotBytes failed: %v", err)
+	}
+	if !bytes.Equal(sanBytesDirect, sanitizedGolden) {
+		t.Fatalf("SanitizeSnapshotBytes differs from Rust golden vector")
+	}
+	if err := hostwire.ValidateSnapshotBytes(sanBytesDirect); err != nil {
+		t.Fatalf("ValidateSnapshotBytes failed: %v", err)
+	}
+	if err := hostwire.ValidateSnapshotBytes([]byte("bad")); !errors.Is(err, hostwire.ErrSnapshotInvalid) {
+		t.Fatalf("ValidateSnapshotBytes(bad) = %v, want ErrSnapshotInvalid", err)
 	}
 }

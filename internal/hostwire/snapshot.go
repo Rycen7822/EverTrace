@@ -5,7 +5,6 @@ package hostwire
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -15,9 +14,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
+	"evertrace/internal/canonical"
 	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/jsonscan"
 	"golang.org/x/sys/unix"
@@ -42,7 +41,6 @@ const (
 	maxRecallCues                = 32
 	maxRecallTextBytes           = 512
 	maxEmergencySlots     uint16 = 64
-	etc1Magic                    = "ETC1"
 )
 
 var (
@@ -99,6 +97,16 @@ type SpoolLimits struct {
 	LowWatermarkBytes  uint64
 	MaxMainFiles       uint32
 	EmergencySlots     uint16
+}
+
+// DefaultSpoolLimits returns the canonical ETRUN001 v4 spool limits.
+func DefaultSpoolLimits() SpoolLimits {
+	return SpoolLimits{
+		HighWatermarkBytes: 64 << 20,
+		LowWatermarkBytes:  48 << 20,
+		MaxMainFiles:       16_384,
+		EmergencySlots:     8,
+	}
 }
 
 // Validate checks SpoolLimits invariants matching spool.rs:33-42.
@@ -192,36 +200,29 @@ func (c *RecallCueSnapshot) Seal() {
 // ComputeChecksum computes the exact ETC1 v2 SHA-256 checksum matching
 // evertrace-domain/src/recall.rs:104-121.
 func (c RecallCueSnapshot) ComputeChecksum() Digest32 {
-	var buf bytes.Buffer
-	buf.Grow(256)
-	const tag = "recall_cue_snapshot_v2"
-	buf.WriteString(etc1Magic)
-	writeETC1Len(&buf, len(tag))
-	buf.WriteString(tag)
-	var v [4]byte
-	binary.BigEndian.PutUint32(v[:], 2)
-	buf.Write(v[:])
-
-	buf.WriteByte('Q')
-	writeETC1Len(&buf, 8)
-	writeETC1String(&buf, c.SessionID)
-	writeETC1String(&buf, c.ExecutionLaneID)
-	writeETC1String(&buf, c.HostLaneKey)
-	writeETC1String(&buf, c.AdapterManifestID)
-	writeETC1Uint64(&buf, c.RuntimeGeneration)
-	writeETC1Bytes(&buf, c.RecallNeedHash[:])
-	writeETC1String(&buf, c.PresentationAttemptID)
-	writeETC1Int64(&buf, c.ExpiresAtUs)
-
-	return Digest32(sha256.Sum256(buf.Bytes()))
+	sum, _ := canonical.SHA256(
+		"recall_cue_snapshot_v2",
+		2,
+		canonical.Seq(
+			canonical.String(c.SessionID),
+			canonical.String(c.ExecutionLaneID),
+			canonical.String(c.HostLaneKey),
+			canonical.String(c.AdapterManifestID),
+			canonical.Uint64(c.RuntimeGeneration),
+			canonical.Bytes(c.RecallNeedHash[:]),
+			canonical.String(c.PresentationAttemptID),
+			canonical.Int64(c.ExpiresAtUs),
+		),
+	)
+	return Digest32(sum)
 }
 
 // Validate verifies all field constraints and the ETC1 checksum of a cue.
 func (c RecallCueSnapshot) Validate() bool {
-	if !validBoundedNoControl(c.SessionID, maxRecallTextBytes) ||
+	if !codex.ValidBoundedText(c.SessionID, maxRecallTextBytes) ||
 		!codex.ValidPrefixedUUIDv7(c.ExecutionLaneID, "lane") ||
-		!validBoundedNoControl(c.HostLaneKey, maxRecallTextBytes) ||
-		!validBoundedNoControl(c.AdapterManifestID, maxRecallTextBytes) ||
+		!codex.ValidBoundedText(c.HostLaneKey, maxRecallTextBytes) ||
+		!codex.ValidBoundedText(c.AdapterManifestID, maxRecallTextBytes) ||
 		c.RuntimeGeneration == 0 ||
 		!codex.ValidPrefixedUUIDv7(c.PresentationAttemptID, "present") ||
 		c.ExpiresAtUs <= 0 {
@@ -295,7 +296,7 @@ func ForDataDir(
 	limits SpoolLimits,
 	recovery RecoverySnapshotSettings,
 ) (*RuntimeSnapshot, error) {
-	if !isNormalAbsolute(dataDir) {
+	if !codex.ValidLexicalAbsolutePath(dataDir) {
 		return nil, ErrSnapshotInvalid
 	}
 	cleanDataDir := filepath.Clean(dataDir)
@@ -331,15 +332,15 @@ func ForDataDir(
 // DataDir validates the snapshot's internal path layout and returns its data_dir.
 func (s *RuntimeSnapshot) DataDir() (string, error) {
 	if s == nil ||
-		!isNormalAbsolute(s.DeviceKeyDir) ||
-		!isNormalAbsolute(s.CasDir) ||
-		!isNormalAbsolute(s.SpoolDir) ||
-		!isNormalAbsolute(s.RecoverySocketPath) {
+		!codex.ValidLexicalAbsolutePath(s.DeviceKeyDir) ||
+		!codex.ValidLexicalAbsolutePath(s.CasDir) ||
+		!codex.ValidLexicalAbsolutePath(s.SpoolDir) ||
+		!codex.ValidLexicalAbsolutePath(s.RecoverySocketPath) {
 		return "", ErrSnapshotInvalid
 	}
 	cleanSpool := filepath.Clean(s.SpoolDir)
 	dataDir := filepath.Dir(cleanSpool)
-	if !isNormalAbsolute(dataDir) ||
+	if !codex.ValidLexicalAbsolutePath(dataDir) ||
 		filepath.Clean(s.DeviceKeyDir) != filepath.Join(dataDir, "keys") ||
 		filepath.Clean(s.CasDir) != filepath.Join(dataDir, "cas") ||
 		cleanSpool != filepath.Join(dataDir, "spool") ||
@@ -376,6 +377,26 @@ func (s *RuntimeSnapshot) SanitizedForBackup() (*RuntimeSnapshot, error) {
 	return &cp, nil
 }
 
+// SanitizeSnapshotBytes decodes an ETRUN001 v4 runtime snapshot, clears
+// transient recall cues via SanitizedForBackup, and re-encodes it.
+func SanitizeSnapshotBytes(raw []byte) ([]byte, error) {
+	snap, err := DecodeSnapshot(raw)
+	if err != nil {
+		return nil, err
+	}
+	sanitized, err := snap.SanitizedForBackup()
+	if err != nil {
+		return nil, err
+	}
+	return sanitized.Encode()
+}
+
+// ValidateSnapshotBytes verifies that raw is a valid ETRUN001 v4 snapshot.
+func ValidateSnapshotBytes(raw []byte) error {
+	_, err := DecodeSnapshot(raw)
+	return err
+}
+
 // Validate enforces all ETRUN001 v4 invariants matching runtime_snapshot.rs:159-216.
 func (s *RuntimeSnapshot) Validate() error {
 	if s == nil {
@@ -405,7 +426,7 @@ func (s *RuntimeSnapshot) Validate() error {
 	if (s.RecoveryGate == RecoveryGateActive) != (s.RecoveryAdapterManifestID != "") {
 		return ErrSnapshotInvalid
 	}
-	if s.RecoveryAdapterManifestID != "" && !validBoundedNoControl(s.RecoveryAdapterManifestID, maxManifestIDBytes) {
+	if s.RecoveryAdapterManifestID != "" && !codex.ValidBoundedText(s.RecoveryAdapterManifestID, maxManifestIDBytes) {
 		return ErrSnapshotInvalid
 	}
 	if s.RecallCueGate != RecallCueGateDisabled && s.RecallCueGate != RecallCueGateActive {
@@ -414,7 +435,7 @@ func (s *RuntimeSnapshot) Validate() error {
 	if (s.RecallCueGate == RecallCueGateActive) != (s.RecallCueAdapterManifestID != "") {
 		return ErrSnapshotInvalid
 	}
-	if s.RecallCueAdapterManifestID != "" && !validBoundedNoControl(s.RecallCueAdapterManifestID, maxManifestIDBytes) {
+	if s.RecallCueAdapterManifestID != "" && !codex.ValidBoundedText(s.RecallCueAdapterManifestID, maxManifestIDBytes) {
 		return ErrSnapshotInvalid
 	}
 	if len(s.RecallCues) > maxRecallCues {
@@ -857,70 +878,6 @@ func writeLenPrefixedStr(buf *bytes.Buffer, s string) error {
 	writeU16BE(buf, uint16(len(s)))
 	buf.WriteString(s)
 	return nil
-}
-
-func writeETC1Len(buf *bytes.Buffer, n int) {
-	writeU64BE(buf, uint64(n))
-}
-
-func writeETC1String(buf *bytes.Buffer, s string) {
-	buf.WriteByte('S')
-	writeETC1Len(buf, len(s))
-	buf.WriteString(s)
-}
-
-func writeETC1Bytes(buf *bytes.Buffer, b []byte) {
-	buf.WriteByte('Y')
-	writeETC1Len(buf, len(b))
-	buf.Write(b)
-}
-
-func writeETC1Uint64(buf *bytes.Buffer, v uint64) {
-	buf.WriteByte('I')
-	var b [16]byte
-	binary.BigEndian.PutUint64(b[8:], v)
-	buf.Write(b[:])
-}
-
-func writeETC1Int64(buf *bytes.Buffer, v int64) {
-	buf.WriteByte('I')
-	var b [16]byte
-	if v < 0 {
-		for i := 0; i < 8; i++ {
-			b[i] = 0xFF
-		}
-	}
-	binary.BigEndian.PutUint64(b[8:], uint64(v))
-	buf.Write(b[:])
-}
-
-func isNormalAbsolute(p string) bool {
-	if p == "" || p[0] != '/' {
-		return false
-	}
-	for i := 0; i < len(p); i++ {
-		if p[i] == 0 {
-			return false
-		}
-	}
-	for _, seg := range strings.Split(p, "/") {
-		if seg == "." || seg == ".." {
-			return false
-		}
-	}
-	return true
-}
-
-func validBoundedNoControl(s string, maxBytes int) bool {
-	if s == "" || len(s) > maxBytes {
-		return false
-	}
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
 }
 
 func unmarshalStrictJSON(raw json.RawMessage, dst any) error {

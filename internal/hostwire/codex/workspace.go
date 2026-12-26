@@ -6,13 +6,12 @@ package codex
 
 import (
 	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/binary"
 	"errors"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"evertrace/internal/canonical"
 	"evertrace/internal/hostwire/jsonscan"
 )
 
@@ -308,12 +307,13 @@ func VerifyMCPCallAuthTag(call CanonicalBindingCall, key []byte, provided [32]by
 
 // MCPCallAuthTagBytes computes the ETC1 HMAC-SHA256 tag over raw canonical bytes.
 func MCPCallAuthTagBytes(canonicalBytes, key []byte) [32]byte {
-	encoded := encodeETC1Bytes(mcpCanonicalCallTag, mcpCanonicalCallVersion, canonicalBytes)
-	mac := hmac.New(sha256.New, key)
-	mac.Write(encoded)
-	var out [32]byte
-	copy(out[:], mac.Sum(nil))
-	return out
+	tag, _ := canonical.HMACSHA256(
+		key,
+		mcpCanonicalCallTag,
+		mcpCanonicalCallVersion,
+		canonical.Bytes(canonicalBytes),
+	)
+	return tag
 }
 
 // VerifyMCPCallAuthTagBytes verifies an ETC1 HMAC-SHA256 tag over raw canonical
@@ -321,23 +321,6 @@ func MCPCallAuthTagBytes(canonicalBytes, key []byte) [32]byte {
 func VerifyMCPCallAuthTagBytes(canonicalBytes, key []byte, provided [32]byte) bool {
 	expected := MCPCallAuthTagBytes(canonicalBytes, key)
 	return hmac.Equal(expected[:], provided[:])
-}
-
-func encodeETC1Bytes(schemaTag string, schemaVersion uint32, payload []byte) []byte {
-	out := make([]byte, 0, 4+8+len(schemaTag)+4+1+8+len(payload))
-	out = append(out, "ETC1"...)
-	var u64 [8]byte
-	binary.BigEndian.PutUint64(u64[:], uint64(len(schemaTag)))
-	out = append(out, u64[:]...)
-	out = append(out, schemaTag...)
-	var u32 [4]byte
-	binary.BigEndian.PutUint32(u32[:], schemaVersion)
-	out = append(out, u32[:]...)
-	out = append(out, 'Y')
-	binary.BigEndian.PutUint64(u64[:], uint64(len(payload)))
-	out = append(out, u64[:]...)
-	out = append(out, payload...)
-	return out
 }
 
 // ValidatedBoundWorkspace verifies issuedWorkspace is a valid `@bound:v1:`
@@ -364,11 +347,11 @@ type BindingAnchor struct {
 // Validate checks BindingAnchor field lengths and rejects control characters.
 func (a BindingAnchor) Validate() error {
 	for _, v := range []string{a.SessionID, a.TurnID, a.ToolUseID} {
-		if !validBoundedText(v, 256) {
+		if !ValidBoundedText(v, 256) {
 			return ErrInvalidAnchor
 		}
 	}
-	if a.AgentID != nil && !validBoundedText(*a.AgentID, 256) {
+	if a.AgentID != nil && !ValidBoundedText(*a.AgentID, 256) {
 		return ErrInvalidAnchor
 	}
 	return nil
@@ -526,7 +509,9 @@ func PathHasPrefix(path, prefix string) bool {
 	return len(path) > len(prefix) && strings.HasPrefix(path, prefix) && path[len(prefix)] == '/'
 }
 
-func validBoundedText(value string, maxBytes int) bool {
+// ValidBoundedText reports whether value is non-empty valid UTF-8 within
+// maxBytes containing no Unicode control characters.
+func ValidBoundedText(value string, maxBytes int) bool {
 	if value == "" || len(value) > maxBytes || !utf8.ValidString(value) {
 		return false
 	}
