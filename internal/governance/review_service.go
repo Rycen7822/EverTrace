@@ -669,26 +669,6 @@ func revGetCurrentProposal(r store.Reader, id model.RevisionProposalID) (*model.
 	return &prop, row.UpdatedSeq, nil
 }
 
-func revGetProposalByRevision(r store.Reader, revID model.RevisionID) (*model.RevisionProposal, int64, bool, error) {
-	type row struct {
-		prop  model.RevisionProposal
-		seq   int64
-		isCur bool
-	}
-	res, err := govQueryRow(r.Conn(), `
-		SELECT updated_seq, is_current, payload_json
-		FROM proposals
-		WHERE proposal_revision_id = ?
-	`, func(stmt *sqlite3.Stmt) (row, error) {
-		prop, err := govDecodeStrict[model.RevisionProposal](stmt.ColumnText(2), "proposal rev "+revID.String())
-		return row{prop: prop, seq: stmt.ColumnInt64(0), isCur: stmt.ColumnInt64(1) != 0}, err
-	}, revID.String())
-	if err != nil {
-		return nil, 0, false, err
-	}
-	return &res.prop, res.seq, res.isCur, nil
-}
-
 func revListCurrentProposals(r store.Reader) ([]model.RevisionProposal, error) {
 	return govQueryAll(r.Conn(), `
 		SELECT payload_json FROM proposals
@@ -767,7 +747,7 @@ func revSyncAtomSearchDoc(tx *store.Tx, a model.Atom) error {
 	return revUpsertRevisionSearchDoc(tx, store.SearchDoc{
 		DocID:                 a.RevisionID.String(),
 		RowVariant:            "object",
-		CandidateID:           revStrPtr(a.RevisionID.String()),
+		CandidateID:           opsPtr(a.RevisionID.String()),
 		SourceRef:             &srcRef,
 		ObjectKind:            &objKind,
 		Currentness:           &cur,
@@ -897,7 +877,7 @@ func revSyncProcedureSearchDoc(tx *store.Tx, pr model.ProcedureRevision, pubStat
 	return revUpsertRevisionSearchDoc(tx, store.SearchDoc{
 		DocID:                 pr.RevisionID.String(),
 		RowVariant:            "object",
-		CandidateID:           revStrPtr(pr.RevisionID.String()),
+		CandidateID:           opsPtr(pr.RevisionID.String()),
 		SourceRef:             &srcRef,
 		ObjectKind:            &objKind,
 		Currentness:           &cur,

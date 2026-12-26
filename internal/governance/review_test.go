@@ -18,6 +18,25 @@ import (
 	"github.com/ncruces/go-sqlite3"
 )
 
+func revGetProposalByRevision(r store.Reader, revID model.RevisionID) (*model.RevisionProposal, int64, bool, error) {
+	g, ok := govStoreReader(r)
+	if !ok {
+		return nil, 0, false, store.ErrNotFound
+	}
+	row, err := g.GetProposalByRef(revID.String())
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if row.ProposalRevisionID != revID.String() {
+		return nil, 0, false, store.ErrNotFound
+	}
+	prop, err := govDecodeStrict[model.RevisionProposal](row.PayloadJSON, "proposal rev "+revID.String())
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return &prop, row.UpdatedSeq, row.IsCurrent, nil
+}
+
 func TestReadInboxOrderingAndFailedJob(t *testing.T) {
 	env := newRevTestEnv(t)
 	ctx := context.Background()
@@ -1364,7 +1383,7 @@ func TestSuspendProcedureAndNegativeEvidence(t *testing.T) {
 			NegativeEvidenceID:  negID1.String(),
 			ProcedureRevisionID: proc2.Revision.RevisionID.String(),
 			TaskID:              env.taskID.String(),
-			RepositoryID:        revStrPtr(env.repoID.String()),
+			RepositoryID:        opsPtr(env.repoID.String()),
 			Level:               "ineffective",
 			ReviewStatus:        string(model.ProcNegReviewPending),
 			PayloadJSON:         `{"note":"transient flake"}`,
@@ -1401,7 +1420,7 @@ func TestSuspendProcedureAndNegativeEvidence(t *testing.T) {
 			NegativeEvidenceID:  negID2.String(),
 			ProcedureRevisionID: proc2.Revision.RevisionID.String(),
 			TaskID:              env.taskID.String(),
-			RepositoryID:        revStrPtr(env.repoID.String()),
+			RepositoryID:        opsPtr(env.repoID.String()),
 			Level:               "suspected_harm",
 			ReviewStatus:        string(model.ProcNegReviewPending),
 			PayloadJSON:         `{"note":"destructive flag"}`,
@@ -1933,7 +1952,7 @@ func TestNegativeReviewRevisionAndSuspendOptimisticConcurrency(t *testing.T) {
 			NegativeEvidenceID:  negWithRev.String(),
 			ProcedureRevisionID: proc2.Revision.RevisionID.String(),
 			TaskID:              env.taskID.String(),
-			RepositoryID:        revStrPtr(env.repoID.String()),
+			RepositoryID:        opsPtr(env.repoID.String()),
 			Level:               "suspected_harm",
 			ReviewStatus:        string(model.ProcNegReviewPending),
 			LatestReviewID:      &initialRevStr,
@@ -1945,7 +1964,7 @@ func TestNegativeReviewRevisionAndSuspendOptimisticConcurrency(t *testing.T) {
 			NegativeEvidenceID:  negWithoutRev.String(),
 			ProcedureRevisionID: proc2.Revision.RevisionID.String(),
 			TaskID:              env.taskID.String(),
-			RepositoryID:        revStrPtr(env.repoID.String()),
+			RepositoryID:        opsPtr(env.repoID.String()),
 			Level:               "suspected_harm",
 			ReviewStatus:        string(model.ProcNegReviewPending),
 			LatestReviewID:      nil,

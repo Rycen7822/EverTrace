@@ -17,6 +17,7 @@ import (
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -922,48 +923,34 @@ func (b *sfDefaultFTSBackend) Search(ctx context.Context, req SearchBackendReque
 		}, nil
 	}
 
-	ftsReq := store.FTSSearchRequest{
-		Query:               req.ProtectedQuery,
-		Limit:               req.Limit,
-		CurrentOnly:         req.Facets.TemporalMode == "current",
-		GlobalOnly:          req.GlobalOnly,
-		SuppressedRefHashes: req.SuppressedRefHashes,
-		ExcludeSuppressedDB: true,
-		ConditionLiterals:   req.Facets.ConditionLiterals,
-		ExcludedIdentifiers: req.Facets.ExplicitExclusions,
-	}
-	if req.Facets.LifecycleBoundary == "active" || req.Facets.LifecycleBoundary == "terminal" {
-		ftsReq.Lifecycle = req.Facets.LifecycleBoundary
-	}
-	if req.Facets.ObjectKind != nil && *req.Facets.ObjectKind != "" {
-		if *req.Facets.ObjectKind == "evidence_surface" {
-			ftsReq.RowVariant = "evidence_surface"
-		} else {
-			ftsReq.ObjectKinds = []string{*req.Facets.ObjectKind}
-		}
-	}
-	if req.Selection.Kind == ScopeSelectionRepository && req.Selection.RepositoryID != nil {
-		ftsReq.RepositoryID = req.Selection.RepositoryID.String()
-	} else if req.Selection.Kind == ScopeSelectionWorktree && req.Selection.WorktreeID != nil {
-		ftsReq.WorktreeID = req.Selection.WorktreeID.String()
-	} else if req.Selection.Kind == ScopeSelectionTask && req.Selection.TaskID != nil {
-		ftsReq.TaskID = req.Selection.TaskID.String()
+	matchExpr, ok := store.BuildMatchQuery(req.ProtectedQuery)
+	if !ok {
+		return &SearchBackendResult{
+			Layer:              "A",
+			ProjectionFrontier: req.Frontier,
+			Candidates:         []HumanSearchCandidate{},
+			Completeness:       RetrievalComplete,
+		}, nil
 	}
 
 	// Overfetch when post-FTS facet filters are active so excluded rows don't starve valid hits.
+	fetchLimit := req.Limit
 	needsPostFilter := req.AllowedStateRevisions != nil ||
 		req.AllowedTemporalRevisions != nil ||
 		req.Facets.SourceBoundary != nil ||
 		req.Facets.CaptureCompleteness != nil ||
 		len(req.Facets.TemporalQualifiers) > 0 ||
 		len(req.Facets.RelationRequirements) > 0
-	if needsPostFilter && ftsReq.Limit < sfPostFilterFetchLimit {
-		ftsReq.Limit = sfPostFilterFetchLimit
+	if needsPostFilter && fetchLimit < sfPostFilterFetchLimit {
+		fetchLimit = sfPostFilterFetchLimit
 	}
+
+	conds, args := sfAppendDocFilterConds([]string{`search_fts MATCH ?`}, []any{matchExpr}, req)
+	whereClause := strings.Join(conds, ` AND `)
 
 	var cands []HumanSearchCandidate
 	if err := b.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		hits, err := rx.SearchFTS(ftsReq)
+		hits, err := store.QueryFTSWithTieBreak(rx, whereClause, args, fetchLimit)
 		if err != nil {
 			return err
 		}
@@ -1005,6 +992,61 @@ func (b *sfDefaultFTSBackend) Search(ctx context.Context, req SearchBackendReque
 		Candidates:         cands,
 		Completeness:       RetrievalComplete,
 	}, nil
+}
+
+// sfAppendDocFilterConds appends the shared SQL WHERE predicates for search_docs s
+// used by both sfDefaultFTSBackend.Search (via store.QueryFTSWithTieBreak) and
+// sfLoadSearchDocsByRefs (relation expansion).
+func sfAppendDocFilterConds(conds []string, args []any, req SearchBackendRequest) ([]string, []any) {
+	conds = append(conds,
+		`(s.suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = s.suppression_ref_hash))`)
+	if req.Facets.TemporalMode == "current" {
+		conds = append(conds, `s.currentness = 'current'`)
+	}
+	if req.Facets.LifecycleBoundary == "active" || req.Facets.LifecycleBoundary == "terminal" {
+		conds = append(conds, `s.lifecycle = ?`)
+		args = append(args, req.Facets.LifecycleBoundary)
+	}
+	if req.Facets.ObjectKind != nil && *req.Facets.ObjectKind != "" {
+		if *req.Facets.ObjectKind == "evidence_surface" {
+			conds = append(conds, `s.row_variant = 'evidence_surface'`)
+		} else {
+			conds = append(conds, `s.object_kind = ?`)
+			args = append(args, *req.Facets.ObjectKind)
+		}
+	}
+	if req.GlobalOnly {
+		conds = append(conds, `s.repository_id IS NULL AND s.worktree_id IS NULL AND s.task_id IS NULL`)
+	} else if req.Selection.Kind == ScopeSelectionRepository && req.Selection.RepositoryID != nil {
+		conds = append(conds, `s.repository_id = ?`)
+		args = append(args, req.Selection.RepositoryID.String())
+	} else if req.Selection.Kind == ScopeSelectionWorktree && req.Selection.WorktreeID != nil {
+		conds = append(conds, `s.worktree_id = ?`)
+		args = append(args, req.Selection.WorktreeID.String())
+	} else if req.Selection.Kind == ScopeSelectionTask && req.Selection.TaskID != nil {
+		conds = append(conds, `s.task_id = ?`)
+		args = append(args, req.Selection.TaskID.String())
+	}
+	if len(req.SuppressedRefHashes) > 0 {
+		conds = append(conds, `(s.suppression_ref_hash IS NULL OR s.suppression_ref_hash NOT IN (`+
+			sqliteutil.Placeholders(len(req.SuppressedRefHashes))+`))`)
+		args = govAppendAnyArgs(args, req.SuppressedRefHashes)
+	}
+	for _, lit := range req.Facets.ConditionLiterals {
+		if lit == "" {
+			continue
+		}
+		conds = append(conds, `instr(s.text, ?) > 0`)
+		args = append(args, lit)
+	}
+	for _, ex := range req.Facets.ExplicitExclusions {
+		if ex == "" {
+			continue
+		}
+		conds = append(conds, `s.doc_id <> ? AND (s.source_ref IS NULL OR s.source_ref <> ?) AND instr(s.text, ?) = 0`)
+		args = append(args, ex, ex, ex)
+	}
+	return conds, args
 }
 
 func sfDocToCandidate(
@@ -1127,20 +1169,14 @@ func sfExpandRelationCandidates(
 	maxDiscover := max(req.Limit*2, 32)
 	for hop := 0; hop < 2 && len(frontier) > 0 && len(discovered) < maxDiscover; hop++ {
 		var next []string
-		phKinds := sfSQLPlaceholders(len(kinds))
-		phFront := sfSQLPlaceholders(len(frontier))
+		phKinds := sqliteutil.Placeholders(len(kinds))
+		phFront := sqliteutil.Placeholders(len(frontier))
 		q := `SELECT source_id, target_id FROM relations WHERE relation_kind IN (` + phKinds +
 			`) AND (source_id IN (` + phFront + `) OR target_id IN (` + phFront + `)) LIMIT ?`
 		args := make([]any, 0, len(kinds)+len(frontier)*2+1)
-		for _, k := range kinds {
-			args = append(args, k)
-		}
-		for _, f := range frontier {
-			args = append(args, f)
-		}
-		for _, f := range frontier {
-			args = append(args, f)
-		}
+		args = govAppendAnyArgs(args, kinds)
+		args = govAppendAnyArgs(args, frontier)
+		args = govAppendAnyArgs(args, frontier)
 		args = append(args, int64(maxDiscover-len(discovered)+len(frontier)))
 		if err := govForEachRow(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
 			for col := 0; col < 2; col++ {
@@ -1193,65 +1229,13 @@ func sfLoadSearchDocsByRefs(conn *sqlite3.Conn, refs []string, req SearchBackend
 	if len(refs) == 0 {
 		return nil, nil
 	}
-	ph := sfSQLPlaceholders(len(refs))
-	conds := []string{
-		`(s.doc_id IN (` + ph + `) OR s.candidate_id IN (` + ph + `) OR s.source_ref IN (` + ph + `))`,
-		`(s.suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = s.suppression_ref_hash))`,
-	}
-	args := make([]any, 0, len(refs)*3+8)
+	ph := sqliteutil.Placeholders(len(refs))
+	initConds := []string{`(s.doc_id IN (` + ph + `) OR s.candidate_id IN (` + ph + `) OR s.source_ref IN (` + ph + `))`}
+	initArgs := make([]any, 0, len(refs)*3+8)
 	for range 3 {
-		for _, r := range refs {
-			args = append(args, r)
-		}
+		initArgs = govAppendAnyArgs(initArgs, refs)
 	}
-	if req.Facets.TemporalMode == "current" {
-		conds = append(conds, `s.currentness = 'current'`)
-	}
-	if req.Facets.LifecycleBoundary == "active" || req.Facets.LifecycleBoundary == "terminal" {
-		conds = append(conds, `s.lifecycle = ?`)
-		args = append(args, req.Facets.LifecycleBoundary)
-	}
-	if req.Facets.ObjectKind != nil && *req.Facets.ObjectKind != "" {
-		if *req.Facets.ObjectKind == "evidence_surface" {
-			conds = append(conds, `s.row_variant = 'evidence_surface'`)
-		} else {
-			conds = append(conds, `s.object_kind = ?`)
-			args = append(args, *req.Facets.ObjectKind)
-		}
-	}
-	if req.GlobalOnly {
-		conds = append(conds, `s.repository_id IS NULL AND s.worktree_id IS NULL AND s.task_id IS NULL`)
-	} else if req.Selection.Kind == ScopeSelectionRepository && req.Selection.RepositoryID != nil {
-		conds = append(conds, `s.repository_id = ?`)
-		args = append(args, req.Selection.RepositoryID.String())
-	} else if req.Selection.Kind == ScopeSelectionWorktree && req.Selection.WorktreeID != nil {
-		conds = append(conds, `s.worktree_id = ?`)
-		args = append(args, req.Selection.WorktreeID.String())
-	} else if req.Selection.Kind == ScopeSelectionTask && req.Selection.TaskID != nil {
-		conds = append(conds, `s.task_id = ?`)
-		args = append(args, req.Selection.TaskID.String())
-	}
-	if len(req.SuppressedRefHashes) > 0 {
-		conds = append(conds, `(s.suppression_ref_hash IS NULL OR s.suppression_ref_hash NOT IN (`+
-			sfSQLPlaceholders(len(req.SuppressedRefHashes))+`))`)
-		for _, h := range req.SuppressedRefHashes {
-			args = append(args, h)
-		}
-	}
-	for _, lit := range req.Facets.ConditionLiterals {
-		if lit == "" {
-			continue
-		}
-		conds = append(conds, `instr(s.text, ?) > 0`)
-		args = append(args, lit)
-	}
-	for _, ex := range req.Facets.ExplicitExclusions {
-		if ex == "" {
-			continue
-		}
-		conds = append(conds, `s.doc_id <> ? AND (s.source_ref IS NULL OR s.source_ref <> ?) AND instr(s.text, ?) = 0`)
-		args = append(args, ex, ex, ex)
-	}
+	conds, args := sfAppendDocFilterConds(initConds, initArgs, req)
 	q := `SELECT s.doc_id, s.row_variant, s.candidate_id, s.source_ref, s.source_kind, s.object_kind,
 	             s.currentness, s.lifecycle, s.epistemic, s.authority, s.instruction_authority,
 	             s.source_role, s.content_trust, s.capture_completeness, s.task_id, s.repository_id,
@@ -1259,40 +1243,9 @@ func sfLoadSearchDocsByRefs(conn *sqlite3.Conn, refs []string, req SearchBackend
 	             s.retrieval_completeness, s.suppression_ref_hash, s.text, s.updated_seq
 	      FROM search_docs s WHERE ` + strings.Join(conds, ` AND `) + ` ORDER BY s.doc_id ASC LIMIT ?`
 	args = append(args, int64(max(req.Limit*2, 32)))
-	var docs []store.SearchDoc
-	if err := govForEachRow(conn, q, func(stmt *sqlite3.Stmt) error {
-		docs = append(docs, store.SearchDoc{
-			DocID:                 stmt.ColumnText(0),
-			RowVariant:            stmt.ColumnText(1),
-			CandidateID:           govNullText(stmt, 2),
-			SourceRef:             govNullText(stmt, 3),
-			SourceKind:            govNullText(stmt, 4),
-			ObjectKind:            govNullText(stmt, 5),
-			Currentness:           govNullText(stmt, 6),
-			Lifecycle:             govNullText(stmt, 7),
-			Epistemic:             govNullText(stmt, 8),
-			Authority:             govNullText(stmt, 9),
-			InstructionAuthority:  stmt.ColumnText(10),
-			SourceRole:            govNullText(stmt, 11),
-			ContentTrust:          govNullText(stmt, 12),
-			CaptureCompleteness:   govNullText(stmt, 13),
-			TaskID:                govNullText(stmt, 14),
-			RepositoryID:          govNullText(stmt, 15),
-			WorktreeID:            govNullText(stmt, 16),
-			EventTimeUS:           stmt.ColumnInt64(17),
-			RecordedAtUS:          stmt.ColumnInt64(18),
-			SourceSequence:        stmt.ColumnInt64(19),
-			TimeDomain:            stmt.ColumnText(20),
-			RetrievalCompleteness: stmt.ColumnText(21),
-			SuppressionRefHash:    govNullText(stmt, 22),
-			Text:                  stmt.ColumnText(23),
-			UpdatedSeq:            stmt.ColumnInt64(24),
-		})
-		return nil
-	}, args...); err != nil {
-		return nil, err
-	}
-	return docs, nil
+	return sqliteutil.QueryAll(conn, q, func(stmt *sqlite3.Stmt) (store.SearchDoc, error) {
+		return store.ScanSearchDoc(stmt, 0), nil
+	}, args...)
 }
 
 // ---- Temporal, Sequence, Relation & Ordering Helpers ----
@@ -1676,21 +1629,6 @@ func sfExpandRelationKinds(reqs []string) []string {
 		}
 	}
 	return out
-}
-
-func sfSQLPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	var sb strings.Builder
-	sb.Grow(n*2 - 1)
-	for i := 0; i < n; i++ {
-		if i > 0 {
-			sb.WriteByte(',')
-		}
-		sb.WriteByte('?')
-	}
-	return sb.String()
 }
 
 // ---- Validation & Cursor Codec Helpers ----

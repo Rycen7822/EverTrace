@@ -349,7 +349,7 @@ func TestSubmitProposalDedupAndSuppressionKey(t *testing.T) {
 		ProposalID:   first.Proposal.ProposalID,
 		NextStatus:   model.ProposalStatusDeferred,
 		WaitingOn:    []model.ProposalWaitingOn{w},
-		ReviewReason: revStrPtr("web_deferred"),
+		ReviewReason: opsPtr("web_deferred"),
 	})
 	if err != nil {
 		t.Fatalf("defer failed: %v", err)
@@ -378,7 +378,7 @@ func TestSubmitProposalDedupAndSuppressionKey(t *testing.T) {
 	if _, err := env.svc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
 		ProposalID:   sub2.Proposal.ProposalID,
 		NextStatus:   model.ProposalStatusRejected,
-		ReviewReason: revStrPtr("web_rejected"),
+		ReviewReason: opsPtr("web_rejected"),
 	}); err != nil {
 		t.Fatalf("reject sub2 failed: %v", err)
 	}
@@ -496,7 +496,7 @@ func TestUserProposalImmunity(t *testing.T) {
 		_, err := env.svc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
 			ProposalID:   userSub.Proposal.ProposalID,
 			NextStatus:   model.ProposalStatusRejected,
-			ReviewReason: revStrPtr(immuneReason),
+			ReviewReason: opsPtr(immuneReason),
 		})
 		var domErr *model.DomainError
 		if !errors.As(err, &domErr) || domErr.Code != model.ErrorConflict {
@@ -536,7 +536,7 @@ func TestUserProposalImmunity(t *testing.T) {
 		ProposalID:   agentSub.Proposal.ProposalID,
 		NextStatus:   model.ProposalStatusDeferred,
 		WaitingOn:    []model.ProposalWaitingOn{model.WaitingOnNewEvidence},
-		ReviewReason: revStrPtr("web_deferred"),
+		ReviewReason: opsPtr("web_deferred"),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -556,7 +556,7 @@ func TestUserProposalImmunity(t *testing.T) {
 	res, err := env.svc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
 		ProposalID:   agentSub.Proposal.ProposalID,
 		NextStatus:   model.ProposalStatusRejected,
-		ReviewReason: revStrPtr("dream_mechanical_expired"),
+		ReviewReason: opsPtr("dream_mechanical_expired"),
 	})
 	if err != nil || res.Status != ReviewStatusApplied {
 		t.Fatalf("agent proposal should allow dream_mechanical_expired: res=%+v err=%v", res, err)
@@ -1186,7 +1186,7 @@ func TestUpdatePendingProposalEnforcesSubmissionInvariants(t *testing.T) {
 		if _, err := env.svc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
 			ProposalID:   subA.Proposal.ProposalID,
 			NextStatus:   model.ProposalStatusRejected,
-			ReviewReason: revStrPtr("web_rejected"),
+			ReviewReason: opsPtr("web_rejected"),
 		}); err != nil {
 			t.Fatalf("reject A failed: %v", err)
 		}
@@ -1226,7 +1226,7 @@ func TestUpdatePendingProposalEnforcesSubmissionInvariants(t *testing.T) {
 		if _, err := env.svc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
 			ProposalID:   subMulti.Proposal.ProposalID,
 			NextStatus:   model.ProposalStatusRejected,
-			ReviewReason: revStrPtr("web_rejected"),
+			ReviewReason: opsPtr("web_rejected"),
 		}); err != nil {
 			t.Fatalf("reject multi-cohort proposal failed: %v", err)
 		}
@@ -1358,7 +1358,7 @@ func TestUpdatePendingProposalEnforcesSubmissionInvariants(t *testing.T) {
 			ProposalID:   subC.Proposal.ProposalID,
 			NextStatus:   model.ProposalStatusDeferred,
 			WaitingOn:    []model.ProposalWaitingOn{model.WaitingOnNewEvidence},
-			ReviewReason: revStrPtr("web_deferred"),
+			ReviewReason: opsPtr("web_deferred"),
 		}); err != nil {
 			t.Fatalf("defer C failed: %v", err)
 		}

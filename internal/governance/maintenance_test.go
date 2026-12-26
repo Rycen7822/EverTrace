@@ -999,7 +999,7 @@ func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T)
 	if _, err := revSvc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
 		ProposalID:   globalAtomSub.Proposal.ProposalID,
 		NextStatus:   model.ProposalStatusRejected,
-		ReviewReason: revStrPtr("rejected_before_purge"),
+		ReviewReason: opsPtr("rejected_before_purge"),
 	}); err != nil {
 		t.Fatalf("reject global atom proposal: %v", err)
 	}
@@ -1095,7 +1095,7 @@ func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T)
 		if _, err := revSvc.ReviseProposalStatus(ctx, ReviseProposalStatusRequest{
 			ProposalID:   pid,
 			NextStatus:   model.ProposalStatusRejected,
-			ReviewReason: revStrPtr("cleared"),
+			ReviewReason: opsPtr("cleared"),
 		}); err != nil {
 			t.Fatalf("reject proposal %s: %v", pid, err)
 		}

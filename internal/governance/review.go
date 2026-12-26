@@ -1300,7 +1300,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 	var editedNewProp *model.RevisionProposal
 	if editedAtom != nil || editedProc != nil {
 		actionName = "edit_accept"
-		sup, err := revStatusSuccessor(original, model.ProposalStatusSuperseded, nil, revStrPtr("human_edit_superseded"), nowUS)
+		sup, err := revStatusSuccessor(original, model.ProposalStatusSuperseded, nil, opsPtr("human_edit_superseded"), nowUS)
 		if err != nil {
 			return nil, err
 		}
@@ -2111,7 +2111,7 @@ func (s *ReviewService) DisposeProposal(ctx context.Context, req DisposeProposal
 			}
 			return nil, func(tx *store.Tx, curProp model.RevisionProposal) (*ReviewActionResult, error) {
 				nowUS := s.revNowUS()
-				next, err := revStatusSuccessor(curProp, nextStatus, waitingSlice, revStrPtr(reason), nowUS)
+				next, err := revStatusSuccessor(curProp, nextStatus, waitingSlice, opsPtr(reason), nowUS)
 				if err != nil {
 					return nil, err
 				}

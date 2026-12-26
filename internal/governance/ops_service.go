@@ -121,9 +121,6 @@ func NewOpsService(st *store.Store, opts OpsServiceOptions) (*OpsService, error)
 	}, nil
 }
 
-// Store returns the underlying single-writer store handle.
-func (s *OpsService) Store() *store.Store { return s.store }
-
 // SetConfig updates the active EffectiveConfig snapshot atomically.
 func (s *OpsService) SetConfig(cfg *config.EffectiveConfig) {
 	if cfg == nil {

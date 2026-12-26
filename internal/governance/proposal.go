@@ -178,7 +178,7 @@ func (s *ReviewService) SubmitProposalTx(tx *store.Tx, req SubmitProposalRequest
 		case DeletionHistoricalConflict:
 			historicalConflict = true
 			candidate.Eligibility = model.EligibilityManualRequired
-			candidate.ReviewReason = revStrPtr("forgotten_object_historical_conflict")
+			candidate.ReviewReason = opsPtr("forgotten_object_historical_conflict")
 			if err := candidate.Seal(); err != nil {
 				return nil, err
 			}
@@ -560,7 +560,7 @@ func CascadeSupersedeProposalsTx(
 		if at < prop.CreatedAtUS {
 			at = prop.CreatedAtUS
 		}
-		next, err := revStatusSuccessor(prop, model.ProposalStatusSuperseded, nil, revStrPtr("base_revision_changed"), at)
+		next, err := revStatusSuccessor(prop, model.ProposalStatusSuperseded, nil, opsPtr("base_revision_changed"), at)
 		if err != nil {
 			return nil, err
 		}
@@ -765,7 +765,7 @@ func revClassifyDeletionAdmission(r store.Reader, prop model.RevisionProposal) (
 		}
 	}
 
-	targetKind, guards, ok, err := revProposalDeletionGuards(prop)
+	targetKind, guards, ok, err := model.DeriveProposalDeletionGuards(prop)
 	if err != nil || !ok {
 		return DeletionClear, nil, err
 	}
@@ -903,8 +903,4 @@ func revAllHashesSuppressedForTarget(conn *sqlite3.Conn, targetKind, targetID, p
 		}
 	}
 	return true, nil
-}
-
-func revProposalDeletionGuards(prop model.RevisionProposal) (string, model.ObjectDeletionGuards, bool, error) {
-	return model.DeriveProposalDeletionGuards(prop)
 }

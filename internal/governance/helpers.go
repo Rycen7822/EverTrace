@@ -18,12 +18,6 @@ import (
 
 // --- Generic SQLite Query / Bind / Scan Helpers (backed by internal/sqliteutil) ---
 
-func opsPlaceholders(n int) string { return sqliteutil.Placeholders(n) }
-
-func opsExecSQL(conn *sqlite3.Conn, query string, args ...any) error {
-	return sqliteutil.Exec(conn, query, args...)
-}
-
 func govForEachRow(conn *sqlite3.Conn, query string, fn func(*sqlite3.Stmt) error, args ...any) error {
 	return sqliteutil.ForEach(conn, query, fn, args...)
 }
@@ -84,8 +78,6 @@ func govAppendAnyArgs[T any](dst []any, vals []T) []any {
 // --- Shared Pointer, Slice, Validation, and Numeric Helpers ---
 
 func opsPtr[T any](v T) *T { return &v }
-
-func revStrPtr(s string) *string { return &s }
 
 func opsUint64(v int64) uint64 {
 	if v < 0 {

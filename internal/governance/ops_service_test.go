@@ -14,9 +14,15 @@ import (
 	"evertrace/internal/config"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/google/uuid"
+	"github.com/ncruces/go-sqlite3"
 )
+
+func opsExecSQL(conn *sqlite3.Conn, query string, args ...any) error {
+	return sqliteutil.Exec(conn, query, args...)
+}
 
 type opsTestEnv struct {
 	t       *testing.T

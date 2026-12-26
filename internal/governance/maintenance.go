@@ -14,6 +14,7 @@ import (
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
@@ -1068,7 +1069,7 @@ func maintLoadTargetRevisions(conn *sqlite3.Conn, query, targetID string) ([]str
 }
 
 func maintCountSuppressionImpact(conn *sqlite3.Conn, targetID string, allTargetIDs []string) (sharedCnt, suppressedCnt uint32, err error) {
-	ph := opsPlaceholders(len(allTargetIDs))
+	ph := sqliteutil.Placeholders(len(allTargetIDs))
 	candSet := make(map[string]struct{})
 
 	args1 := govAppendAnyArgs(govAppendAnyArgs([]any{targetID}, allTargetIDs), allTargetIDs)
@@ -1140,7 +1141,7 @@ func maintCountDownstreamImpacts(conn *sqlite3.Conn, allTargetIDs []string) (con
 	if len(allTargetIDs) == 0 {
 		return 0, 0, nil
 	}
-	ph := opsPlaceholders(len(allTargetIDs))
+	ph := sqliteutil.Placeholders(len(allTargetIDs))
 	contractMap := make(map[string]string)
 	collectContracts := func(query string, args []any) error {
 		return govForEachRow(conn, query, func(stmt *sqlite3.Stmt) error {
@@ -1187,7 +1188,7 @@ func maintCountDownstreamImpacts(conn *sqlite3.Conn, allTargetIDs []string) (con
 			succs = append(succs, succ)
 		}
 	}
-	sph := opsPlaceholders(len(succs))
+	sph := sqliteutil.Placeholders(len(succs))
 	pArgs := govAppendAnyArgs(govAppendAnyArgs(nil, succs), succs)
 	n, err := opsQuerySingleInt64(conn, `
 		SELECT COUNT(*) FROM procedures
