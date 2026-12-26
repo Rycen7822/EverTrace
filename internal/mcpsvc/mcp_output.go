@@ -1,7 +1,6 @@
 package mcpsvc
 
 import (
-	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -138,13 +137,13 @@ func BoundResult(envelope *ipc.McpResultEnvelope, action model.McpAction, target
 	if len(envelope.Items.Procedures) > 0 {
 		for i := len(envelope.Items.Procedures) - 1; i >= 0; i-- {
 			cardBudget := budget
-			if targetBytes == 0 && !isTrackedProcedureCard(envelope.Items.Procedures[i]) {
+			if targetBytes == 0 && !ipc.IsTrackedProcedureCard(envelope.Items.Procedures[i]) {
 				cardBudget = hardBytes
 			}
 			if envelopeBytes(envelope) <= cardBudget {
 				continue
 			}
-			if targetBytes == 0 && isTrackedProcedureCard(envelope.Items.Procedures[i]) {
+			if targetBytes == 0 && ipc.IsTrackedProcedureCard(envelope.Items.Procedures[i]) {
 				// Zero budget immediately drops tracked cards in Stage 7 rather than keeping a compacted tracked card.
 				continue
 			}
@@ -202,7 +201,7 @@ func ExtractProcedureDeliveryAck(action model.McpAction, envelope *ipc.McpResult
 	revs := make([]model.RevisionID, 0, len(envelope.Items.Procedures))
 	seen := make(map[model.RevisionID]struct{}, len(envelope.Items.Procedures))
 	for _, card := range envelope.Items.Procedures {
-		if !isTrackedProcedureCard(card) || card.ObjectRevisionRef == nil {
+		if !ipc.IsTrackedProcedureCard(card) || card.ObjectRevisionRef == nil {
 			continue
 		}
 		rev, err := model.ParseRevisionID(*card.ObjectRevisionRef)
@@ -409,25 +408,12 @@ func procedureCardRef(card ipc.McpItem) string {
 	return ""
 }
 
-func isTrackedProcedureCard(card ipc.McpItem) bool {
-	if card.Text == nil || *card.Text == "" {
-		return false
-	}
-	var probe struct {
-		UsageTracked bool `json:"usage_tracked"`
-	}
-	if err := json.Unmarshal([]byte(*card.Text), &probe); err != nil {
-		return false
-	}
-	return probe.UsageTracked
-}
-
 func selectProcedureToDrop(cards []ipc.McpItem, curBytes, budget, hardBytes int, zeroBudget bool) int {
 	if zeroBudget {
 		// Under search_token_budget == 0, always drop tracked cards first;
 		// untracked cards are only dropped if envelope exceeds hardBytes.
 		for i := len(cards) - 1; i >= 0; i-- {
-			if isTrackedProcedureCard(cards[i]) {
+			if ipc.IsTrackedProcedureCard(cards[i]) {
 				return i
 			}
 		}

@@ -309,7 +309,7 @@ func (a *McpBindingAuthority) IssueWithReport(issue BindingIssue, report *Observ
 		SessionID: issue.SessionID,
 		TurnID:    issue.TurnID,
 		ToolUseID: issue.ToolUseID,
-		AgentID:   cloneStrPtr(issue.AgentID),
+		AgentID:   clonePtr(issue.AgentID),
 	}
 	if err := anchor.Validate(); err != nil {
 		return BindingGrant{}, ErrScopeUnresolved
@@ -354,7 +354,7 @@ func (a *McpBindingAuthority) IssueWithReport(issue BindingIssue, report *Observ
 	expiresAt := now.Add(ClaimTTL)
 	a.claims[token] = mcpClaim{
 		anchor:     anchor,
-		boundCwd:   cloneStrPtr(issue.BoundCwd),
+		boundCwd:   clonePtr(issue.BoundCwd),
 		workspace:  pubWS,
 		authTag:    authTag,
 		expiresAt:  expiresAt,
@@ -414,12 +414,12 @@ func (a *McpBindingAuthority) Resolve(call codex.CanonicalBindingCall) (Resolved
 			SessionID: claim.anchor.SessionID,
 			TurnID:    claim.anchor.TurnID,
 			ToolUseID: claim.anchor.ToolUseID,
-			AgentID:   cloneStrPtr(claim.anchor.AgentID),
+			AgentID:   clonePtr(claim.anchor.AgentID),
 		}
 		return ResolvedScope{
 			Workspace:  claim.workspace,
 			Anchor:     &anchorCopy,
-			BoundCwd:   cloneStrPtr(claim.boundCwd),
+			BoundCwd:   clonePtr(claim.boundCwd),
 			Mechanism:  ScopeExactClaim,
 			HostReport: cloneHostReport(claim.hostReport),
 		}, nil
@@ -629,12 +629,4 @@ func (a *McpBindingAuthority) nextTokenLocked() uint64 {
 		a.nextInventoryToken = 1
 	}
 	return a.nextInventoryToken
-}
-
-func cloneStrPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
 }

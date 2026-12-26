@@ -4,7 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
+	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -16,6 +16,7 @@ import (
 	"evertrace/internal/recall"
 	"evertrace/internal/repo"
 	"evertrace/internal/search"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -49,6 +50,7 @@ type liveReadAuthorizer struct {
 	store     *store.Store
 	authority *repo.ReadAuthority
 	clock     func() time.Time
+	base      search.DefaultReadAuthorizer
 
 	mu             sync.Mutex
 	pendingRevokes map[model.RepositoryID]struct{}
@@ -68,12 +70,17 @@ func newLiveReadAuthorizer(st *store.Store, authority *repo.ReadAuthority, clock
 	if clock == nil {
 		clock = time.Now
 	}
-	return &liveReadAuthorizer{
+	a := &liveReadAuthorizer{
 		store:          st,
 		authority:      authority,
 		clock:          clock,
 		pendingRevokes: make(map[model.RepositoryID]struct{}),
 	}
+	a.base = search.DefaultReadAuthorizer{
+		LiveTrustEval: authority.EvaluateTrust,
+		OnUntrusted:   a.recordPendingRevoke,
+	}
+	return a
 }
 
 func (a *liveReadAuthorizer) recordPendingRevoke(rid model.RepositoryID) {
@@ -93,51 +100,14 @@ func (a *liveReadAuthorizer) FlushPendingRevocations(ctx context.Context) error 
 		a.mu.Unlock()
 		return nil
 	}
-	ids := make([]model.RepositoryID, 0, len(a.pendingRevokes))
-	for rid := range a.pendingRevokes {
-		ids = append(ids, rid)
-	}
+	ids := slices.Sorted(maps.Keys(a.pendingRevokes))
 	clear(a.pendingRevokes)
 	a.mu.Unlock()
 
-	slices.Sort(ids)
 	nowUS := a.clock().UnixMicro()
 	return a.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		for _, rid := range ids {
-			purged, err := isRepoPurgedSQL(tx.Conn(), rid.String())
-			if err != nil {
-				return err
-			}
-			if purged {
-				continue
-			}
-			row, err := tx.GetRepository(rid.String())
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					continue
-				}
-				return err
-			}
-			if row.TrustRevoked {
-				continue
-			}
-			prevRev := row.RepositoryRevision
-			row.TrustRevoked = true
-			row.PredecessorRevision = &prevRev
-			row.RepositoryRevision = prevRev + 1
-			row.RecordedAtUS = nowUS
-			row.UpdatedSeq = 0
-			if row.PayloadJSON != "" {
-				var parsed map[string]any
-				if json.Unmarshal([]byte(row.PayloadJSON), &parsed) == nil {
-					parsed["trust_revoked"] = true
-					parsed["repository_revision"] = row.RepositoryRevision
-					if updatedJSON, err := json.Marshal(parsed); err == nil {
-						row.PayloadJSON = string(updatedJSON)
-					}
-				}
-			}
-			if err := tx.UpsertRepository(*row); err != nil {
+			if _, err := tx.MarkRepositoryTrustRevoked(rid.String(), nowUS); err != nil {
 				return err
 			}
 		}
@@ -174,64 +144,7 @@ func (a *liveReadAuthorizer) BlockedRepositories(
 	rx *store.ReadTx,
 	repoIDs []model.RepositoryID,
 ) (map[model.RepositoryID]struct{}, error) {
-	blocked := make(map[model.RepositoryID]struct{})
-	if len(repoIDs) == 0 {
-		return blocked, nil
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil, search.ErrDeadlineExhausted
-	}
-	if rx == nil {
-		return nil, search.ErrStore
-	}
-
-	seen := make(map[model.RepositoryID]struct{}, len(repoIDs))
-	for _, rid := range repoIDs {
-		if ctx != nil && ctx.Err() != nil {
-			return nil, search.ErrDeadlineExhausted
-		}
-		if _, dup := seen[rid]; dup {
-			continue
-		}
-		seen[rid] = struct{}{}
-
-		purged, err := isRepoPurgedSQL(rx.Conn(), rid.String())
-		if err != nil {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, search.ErrDeadlineExhausted
-			}
-			return nil, err
-		}
-		if purged {
-			blocked[rid] = struct{}{}
-			continue
-		}
-
-		repoRow, err := rx.GetRepository(rid.String())
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				blocked[rid] = struct{}{}
-				continue
-			}
-			if ctx != nil && ctx.Err() != nil {
-				return nil, search.ErrDeadlineExhausted
-			}
-			return nil, err
-		}
-		if repoRow.UserDisabled || repoRow.TrustRevoked {
-			blocked[rid] = struct{}{}
-			continue
-		}
-
-		trust := a.authority.EvaluateTrust(ctx, repoRow.CurrentPath)
-		if trust != model.TrustTrusted {
-			blocked[rid] = struct{}{}
-			if trust == model.TrustUntrusted {
-				a.recordPendingRevoke(rid)
-			}
-		}
-	}
-	return blocked, nil
+	return a.base.BlockedRepositories(ctx, rx, repoIDs)
 }
 
 // AuthorizeCandidates implements search.ReadAuthorizer.
@@ -241,63 +154,7 @@ func (a *liveReadAuthorizer) AuthorizeCandidates(
 	repoCtx *model.RepositoryID,
 	candidates []search.SearchCandidate,
 ) ([]search.SearchCandidate, map[string]struct{}, error) {
-	if len(candidates) == 0 {
-		return []search.SearchCandidate{}, map[string]struct{}{}, nil
-	}
-	if ctx != nil && ctx.Err() != nil {
-		return nil, nil, search.ErrDeadlineExhausted
-	}
-
-	closures, err := search.ResolveCandidateClosures(ctx, rx, candidates)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	repoSet := make(map[model.RepositoryID]struct{}, len(candidates)+1)
-	if repoCtx != nil {
-		repoSet[*repoCtx] = struct{}{}
-	}
-	for _, cl := range closures {
-		for rid := range cl.AllRepos {
-			repoSet[rid] = struct{}{}
-		}
-	}
-	blockedRepos, err := a.BlockedRepositories(ctx, rx, sortedLiveRepoIDs(repoSet))
-	if err != nil {
-		return nil, nil, err
-	}
-
-	suppressedHashes := map[string]struct{}{}
-	if rx != nil {
-		if snap, sErr := search.LoadCurrentSuppression(rx); sErr == nil && snap.Available {
-			suppressedHashes = snap.RefHashes
-		}
-	}
-
-	authorized := make([]search.SearchCandidate, 0, len(candidates))
-	blockedIDs := make(map[string]struct{})
-
-	for i, c := range candidates {
-		if ctx != nil && ctx.Err() != nil {
-			return nil, nil, search.ErrDeadlineExhausted
-		}
-		if !search.ClosureAllowed(closures[i], repoCtx, blockedRepos) {
-			blockedIDs[c.CandidateID] = struct{}{}
-			continue
-		}
-		if c.SuppressionRefHash != "" {
-			if _, sup := suppressedHashes[c.SuppressionRefHash]; sup {
-				blockedIDs[c.CandidateID] = struct{}{}
-				continue
-			}
-		}
-		if rx != nil && isObjectDeletedSQL(rx.Conn(), c.ObjectKind, c.SourceRef) {
-			blockedIDs[c.CandidateID] = struct{}{}
-			continue
-		}
-		authorized = append(authorized, c)
-	}
-	return authorized, blockedIDs, nil
+	return a.base.AuthorizeCandidates(ctx, rx, repoCtx, candidates)
 }
 
 // AuthorizeObject implements search.ReadAuthorizer.
@@ -308,34 +165,7 @@ func (a *liveReadAuthorizer) AuthorizeObject(
 	objectKind, objectID, revisionID string,
 	docRepoID *string,
 ) (bool, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return false, search.ErrDeadlineExhausted
-	}
-	closure, err := search.ResolveObjectClosure(ctx, rx, objectKind, objectID, revisionID, docRepoID)
-	if err != nil {
-		return false, err
-	}
-	if closure.InvalidRepo {
-		return false, nil
-	}
-	repoSet := make(map[model.RepositoryID]struct{}, len(closure.AllRepos)+1)
-	if repoCtx != nil {
-		repoSet[*repoCtx] = struct{}{}
-	}
-	for rid := range closure.AllRepos {
-		repoSet[rid] = struct{}{}
-	}
-	blocked, err := a.BlockedRepositories(ctx, rx, sortedLiveRepoIDs(repoSet))
-	if err != nil {
-		return false, err
-	}
-	if !search.ClosureAllowed(closure, repoCtx, blocked) {
-		return false, nil
-	}
-	if rx != nil && isObjectDeletedSQL(rx.Conn(), objectKind, objectID) {
-		return false, nil
-	}
-	return true, nil
+	return a.base.AuthorizeObject(ctx, rx, repoCtx, objectKind, objectID, revisionID, docRepoID)
 }
 
 // CanAccessRepository implements governance.ReviewAccessChecker for callers
@@ -429,23 +259,11 @@ func (a *liveReadAuthorizer) CanAccessScopeInTx(ctx context.Context, r store.Rea
 	if len(closure.AllRepos) == 0 {
 		return true, nil
 	}
-	blocked, err := a.BlockedRepositories(ctx, rx, sortedLiveRepoIDs(closure.AllRepos))
+	blocked, err := a.BlockedRepositories(ctx, rx, slices.Sorted(maps.Keys(closure.AllRepos)))
 	if err != nil {
 		return false, err
 	}
 	return len(blocked) == 0, nil
-}
-
-func sortedLiveRepoIDs(m map[model.RepositoryID]struct{}) []model.RepositoryID {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]model.RepositoryID, 0, len(m))
-	for rid := range m {
-		out = append(out, rid)
-	}
-	slices.Sort(out)
-	return out
 }
 
 func storeReadTxFromReader(r store.Reader) *store.ReadTx {
@@ -458,40 +276,6 @@ func storeReadTxFromReader(r store.Reader) *store.ReadTx {
 		}
 	}
 	return nil
-}
-
-func isRepoPurgedSQL(conn *sqlite3.Conn, repoID string) (bool, error) {
-	stmt, _, err := conn.Prepare(`SELECT 1 FROM scope_purges WHERE repository_id = ? LIMIT 1`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, repoID)
-	if stmt.Step() {
-		return true, nil
-	}
-	return false, stmt.Err()
-}
-
-func isObjectDeletedSQL(conn *sqlite3.Conn, objectKind, objectID string) bool {
-	if objectID == "" {
-		return false
-	}
-	targetKind := objectKind
-	switch objectKind {
-	case "atom_revision":
-		targetKind = "atom"
-	case "procedure_revision":
-		targetKind = "procedure"
-	}
-	stmt, _, err := conn.Prepare(`SELECT 1 FROM object_deletions WHERE target_kind = ? AND target_id = ? LIMIT 1`)
-	if err != nil {
-		return false
-	}
-	defer stmt.Close()
-	stmt.BindText(1, targetKind)
-	stmt.BindText(2, objectID)
-	return stmt.Step()
 }
 
 // ============================================================================
@@ -523,6 +307,45 @@ func (p *procedureRouterAdapter) BridgeFromDigests(
 	if authRevs != nil && len(authRevs) == 0 {
 		return nil, nil
 	}
+
+	// Fast path: caller (search.Service) already ran scope, vitality/deletion/suppression
+	// exclusions, and ReadAuthorizer.AuthorizeObject to construct authRevs. Fetch only the
+	// authorized revisions in 64-item chunks without re-scanning procedures or re-authorizing.
+	if authRevs != nil {
+		const bridgeBatchSize = 64
+		revIDs := slices.Sorted(maps.Keys(authRevs))
+		cands := make([]procedure.BridgeCandidate, 0, len(revIDs))
+		for start := 0; start < len(revIDs); start += bridgeBatchSize {
+			chunk := revIDs[start:min(start+bridgeBatchSize, len(revIDs))]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			q := `SELECT revision_id, publication_state, payload_json FROM procedures ` +
+				`WHERE revision_id IN (` + sqliteutil.Placeholders(len(chunk)) + `)`
+			if err := sqliteutil.ForEach(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
+				pub := model.ProcedurePublicationState(stmt.ColumnText(1))
+				var rev model.ProcedureRevision
+				if json.Unmarshal([]byte(stmt.ColumnText(2)), &rev) != nil {
+					return nil
+				}
+				cands = append(cands, procedure.BridgeCandidate{
+					Revision:    rev,
+					Publication: pub,
+				})
+				return nil
+			}, args...); err != nil {
+				return nil, err
+			}
+		}
+		if len(cands) == 0 {
+			return nil, nil
+		}
+		return procedure.BridgeFromDigests(cands, authRevs, digestRefs, limit), nil
+	}
+
+	// Direct-caller guarded scan when authRevs == nil: enforce all 4 exclusion predicates
+	// and live ReadAuthorizer.AuthorizeObject.
 	pubClause := `p.publication_state = 'active_stable'`
 	if p.includeProbationary {
 		pubClause = `p.publication_state IN ('active_stable', 'active_probationary')`
@@ -552,10 +375,6 @@ func (p *procedureRouterAdapter) BridgeFromDigests(
 			  AND sd.suppression_ref_hash IS NOT NULL
 			  AND EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sd.suppression_ref_hash)
 		  )`
-	stmt, _, err := rx.Conn().Prepare(q)
-	if err != nil {
-		return nil, err
-	}
 	type rawProc struct {
 		revID  string
 		procID string
@@ -565,36 +384,22 @@ func (p *procedureRouterAdapter) BridgeFromDigests(
 		rev    model.ProcedureRevision
 	}
 	var rows []rawProc
-	for stmt.Step() {
-		revID := stmt.ColumnText(0)
-		if authRevs != nil {
-			if _, ok := authRevs[revID]; !ok {
-				continue
-			}
-		}
-		procID := stmt.ColumnText(1)
-		var repoPtr, wtPtr *string
-		if stmt.ColumnType(2) != sqlite3.NULL {
-			s := stmt.ColumnText(2)
-			repoPtr = &s
-		}
-		if stmt.ColumnType(3) != sqlite3.NULL {
-			s := stmt.ColumnText(3)
-			wtPtr = &s
-		}
-		pub := model.ProcedurePublicationState(stmt.ColumnText(4))
+	if err := sqliteutil.ForEach(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
 		var rev model.ProcedureRevision
-		if jErr := json.Unmarshal([]byte(stmt.ColumnText(5)), &rev); jErr != nil {
-			continue
+		if json.Unmarshal([]byte(stmt.ColumnText(5)), &rev) != nil {
+			return nil
 		}
 		rows = append(rows, rawProc{
-			revID: revID, procID: procID, repoID: repoPtr, wtID: wtPtr, pub: pub, rev: rev,
+			revID:  stmt.ColumnText(0),
+			procID: stmt.ColumnText(1),
+			repoID: sqliteutil.ScanNullText(stmt, 2),
+			wtID:   sqliteutil.ScanNullText(stmt, 3),
+			pub:    model.ProcedurePublicationState(stmt.ColumnText(4)),
+			rev:    rev,
 		})
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return nil, stepErr
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	if len(rows) == 0 {
 		return nil, nil
@@ -887,16 +692,20 @@ func checkpointToConstraintState(cp procedure.WorkCheckpointRecord, att *procedu
 }
 
 // ============================================================================
-// RecallNeedValidator Adapter (search.RecallNeedValidator -> internal/recall)
+// Recall Service Adapter (search.RecallNeedValidator + search.RecallLedgerWriter)
 // ============================================================================
 
-type recallValidatorAdapter struct {
+type recallServiceAdapter struct {
 	sourceReadable recall.SourceReadabilityChecker
+	blockedChecker recall.BlockedRepoChecker
 }
 
-var _ search.RecallNeedValidator = (*recallValidatorAdapter)(nil)
+var (
+	_ search.RecallNeedValidator = (*recallServiceAdapter)(nil)
+	_ search.RecallLedgerWriter  = (*recallServiceAdapter)(nil)
+)
 
-func (v *recallValidatorAdapter) RevalidateForDelivery(
+func (v *recallServiceAdapter) RevalidateForDelivery(
 	ctx context.Context,
 	r *store.ReadTx,
 	need model.RecallNeed,
@@ -906,7 +715,7 @@ func (v *recallValidatorAdapter) RevalidateForDelivery(
 	if checker == nil {
 		checker = recall.DefaultSourceReadabilityChecker{}
 	}
-	val, err := recall.RevalidateNeedForDelivery(ctx, r, need, checker, nowUS)
+	val, err := recall.RevalidateNeedForDeliveryWithChecker(ctx, r, need, checker, v.blockedChecker, nowUS)
 	if err != nil {
 		return search.RecallValidationOutcome{}, err
 	}
@@ -920,6 +729,81 @@ func (v *recallValidatorAdapter) RevalidateForDelivery(
 		}, nil
 	default:
 		return search.RecallValidationOutcome{Kind: search.RecallUnavailable}, nil
+	}
+}
+
+func (v *recallServiceAdapter) RecordAgentResponse(
+	ctx context.Context,
+	st *store.Store,
+	needID model.RecallNeedID,
+	resp model.RecallAgentResponse,
+	requestID string,
+	nowUS int64,
+	checkScopeBlocked func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed) (bool, error),
+	revalidate func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed, nowUS int64) (search.RecallValidationOutcome, error),
+) (model.RecallNeed, search.RecallAgentResponseOutcome, error) {
+	updated, out, err := recall.RecordAgentResponse(
+		ctx, st, needID, resp, requestID, nowUS,
+		recall.LedgerTransitionOpts{
+			ScopeBlocked: checkScopeBlocked,
+			Revalidate:   wrapRecallRevalidate(revalidate),
+		},
+	)
+	return updated, mapRecallAgentResponseOutcome(out), err
+}
+
+func (v *recallServiceAdapter) TransitionNeedTerminal(
+	ctx context.Context,
+	st *store.Store,
+	needID model.RecallNeedID,
+	terminalState model.RecallObligationState,
+	nowUS int64,
+	revalidate func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed, nowUS int64) (search.RecallValidationOutcome, error),
+) error {
+	return recall.TransitionNeedTerminal(
+		ctx, st, needID, terminalState, nowUS, wrapRecallRevalidate(revalidate),
+	)
+}
+
+func wrapRecallRevalidate(
+	fn func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed, nowUS int64) (search.RecallValidationOutcome, error),
+) func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed, nowUS int64) (recall.NeedValidity, error) {
+	if fn == nil {
+		return nil
+	}
+	return func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed, nowUS int64) (recall.NeedValidity, error) {
+		out, err := fn(ctx, rx, live, nowUS)
+		if err != nil {
+			return recall.NeedValidity{}, err
+		}
+		switch out.Kind {
+		case search.RecallValid:
+			return recall.NeedValidity{Kind: recall.ValidityValid}, nil
+		case search.RecallTerminal:
+			return recall.NeedValidity{
+				Kind:          recall.ValidityTerminal,
+				TerminalState: out.TerminalState,
+			}, nil
+		default:
+			return recall.NeedValidity{Kind: recall.ValidityUnavailable}, nil
+		}
+	}
+}
+
+func mapRecallAgentResponseOutcome(out recall.AgentResponseOutcome) search.RecallAgentResponseOutcome {
+	switch out {
+	case recall.ResponseCommitted:
+		return search.RecallUpdateCommitted
+	case recall.ResponseAlreadyReturned:
+		return search.RecallUpdateAlreadyReturned
+	case recall.ResponseNotClaimable:
+		return search.RecallUpdateNotClaimable
+	case recall.ResponseUnavailable:
+		return search.RecallUpdateUnavailable
+	case recall.ResponseRepoRestricted:
+		return search.RecallUpdateRepoRestricted
+	default:
+		return search.RecallUpdateNotClaimable
 	}
 }
 

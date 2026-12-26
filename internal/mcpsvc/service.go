@@ -130,12 +130,6 @@ func NewActionService(sc ServiceConfig) (*McpActionService, error) {
 	}, nil
 }
 
-// Bindings returns the underlying McpBindingAuthority.
-func (s *McpActionService) Bindings() *McpBindingAuthority { return s.bindings }
-
-// CueService returns the wired recall.CueService (may be nil if not configured).
-func (s *McpActionService) CueService() recall.CueService { return s.cueSvc }
-
 // UpdateConfig hot-swaps the active configuration snapshot used for subsequent calls.
 func (s *McpActionService) UpdateConfig(cfg config.Config, configHash [32]byte) {
 	s.cfgMu.Lock()
@@ -364,10 +358,8 @@ func (s *McpActionService) buildLiveAuthorizer(binding ResolvedScope, cfg config
 		auth = repo.NewUnavailableAuthority()
 	}
 	if len(cfg.SessionImport.IncludePaths) > 0 || len(cfg.SessionImport.ExcludePaths) > 0 {
-		auth = auth.WithPolicy(&repo.SessionImportPolicy{
-			IncludePaths: slices.Clone(cfg.SessionImport.IncludePaths),
-			ExcludePaths: slices.Clone(cfg.SessionImport.ExcludePaths),
-		})
+		policy := cfg.SessionImport
+		auth = auth.WithConfigPolicy(&policy)
 	}
 	return newLiveReadAuthorizer(s.store, auth, s.clock)
 }
@@ -380,14 +372,9 @@ func (s *McpActionService) buildSearchService(cfg config.Config, liveAuth *liveR
 		vitOverlay = va
 		vitRecorder = va
 	}
-	procSvc := s.procSvc
-	if procSvc == nil {
-		procSvc = procedure.NewService(
-			s.store,
-			procedure.WithClock(func() int64 { return s.clock().UnixMicro() }),
-			procedure.WithIncludeProbationary(cfg.Procedure.IncludeProbationary),
-			procedure.WithStableMinOutcomeSupported(cfg.Procedure.StableMinOutcomeSupported),
-		)
+	recallAdapter := &recallServiceAdapter{
+		sourceReadable: s.sourceReadable,
+		blockedChecker: liveAuth,
 	}
 	return &search.Service{
 		Store:            s.store,
@@ -401,17 +388,16 @@ func (s *McpActionService) buildSearchService(cfg config.Config, liveAuth *liveR
 		VitalityRecorder: vitRecorder,
 		ProcedureRouter: &procedureRouterAdapter{
 			store:               s.store,
-			procSvc:             procSvc,
+			procSvc:             s.procSvc,
 			auth:                liveAuth,
 			includeProbationary: cfg.Procedure.IncludeProbationary,
-			fallbackWorktreeID:  cloneWorktreeIDPtr(fallbackWtID),
+			fallbackWorktreeID:  clonePtr(fallbackWtID),
 			clock:               s.clock,
 		},
-		RecallValidator: &recallValidatorAdapter{
-			sourceReadable: s.sourceReadable,
-		},
-		Authorizer: liveAuth,
-		Clock:      serviceClock{fn: s.clock},
+		RecallValidator: recallAdapter,
+		RecallLedger:    recallAdapter,
+		Authorizer:      liveAuth,
+		Clock:           serviceClock{fn: s.clock},
 	}
 }
 
@@ -505,32 +491,7 @@ func (s *McpActionService) handleAdd(
 	liveAuth *liveReadAuthorizer,
 ) (*McpCallOutcome, error) {
 	// Commit a2f9b523: allow repo-scoped add without an active task (TaskID==nil && RepositoryID!=nil).
-	reviewSvc := s.buildReviewService(cfg, cfgHash, liveAuth)
-	var sessionID, turnID, toolUseID string
-	if binding.Anchor != nil {
-		sessionID = binding.Anchor.SessionID
-		turnID = binding.Anchor.TurnID
-		toolUseID = binding.Anchor.ToolUseID
-	}
-	outcome, err := reviewSvc.MCPAdd(ctx, governance.MCPAddRequest{
-		RequestID:    reqID,
-		TaskID:       anchor.TaskID,
-		RepositoryID: anchor.RepositoryID,
-		WorktreeID:   anchor.WorktreeID,
-		ScopeLabel:   scopeLabel,
-		SessionID:    sessionID,
-		TurnID:       turnID,
-		ToolUseID:    toolUseID,
-		ExactClaim:   binding.Mechanism == ScopeExactClaim,
-		Input:        req.Input,
-		Refs:         req.Refs,
-	})
-	_ = liveAuth.FlushPendingRevocations(ctx)
-	if err != nil {
-		return nil, err
-	}
-	env := mapGovernanceOutcomeToEnvelope(reqID, outcome)
-	return s.finalizeOutcome(model.McpActionAdd, env, AddOrganizeTargetBytes), nil
+	return s.runMCPAdd(ctx, reqID, binding, &anchor, scopeLabel, req, cfg, cfgHash, liveAuth)
 }
 
 func (s *McpActionService) handleWorkAnnotation(
@@ -556,44 +517,44 @@ func (s *McpActionService) handleWorkAnnotation(
 			return nil, err
 		}
 		if !trusted {
-			return s.finalizeOutcome(model.McpActionAdd, untrustedEnvelopeForAction(reqID, model.McpActionAdd, req.Input, ScopeLabel(binding.Workspace, anchor)), AddOrganizeTargetBytes), nil
+			env := untrustedEnvelopeForAction(reqID, model.McpActionAdd, req.Input, ScopeLabel(binding.Workspace, anchor))
+			return s.finalizeOutcome(model.McpActionAdd, env, AddOrganizeTargetBytes), nil
 		}
 	}
+	return s.runMCPAdd(ctx, reqID, binding, anchor, "explicit_work_evidence", req, cfg, cfgHash, liveAuth)
+}
 
-	var (
-		taskID     *model.TaskID
-		repoID     *model.RepositoryID
-		wtID       *model.WorktreeID
-		scopeLabel = "explicit_work_evidence"
-		sessionID  string
-		turnID     string
-		toolUseID  string
-	)
+func (s *McpActionService) runMCPAdd(
+	ctx context.Context,
+	reqID model.RequestID,
+	binding ResolvedScope,
+	anchor *McpQueryAnchor,
+	scopeLabel string,
+	req McpRequest,
+	cfg config.Config,
+	cfgHash [32]byte,
+	liveAuth *liveReadAuthorizer,
+) (*McpCallOutcome, error) {
+	addReq := governance.MCPAddRequest{
+		RequestID:  reqID,
+		ScopeLabel: scopeLabel,
+		ExactClaim: binding.Mechanism == ScopeExactClaim,
+		Input:      req.Input,
+		Refs:       req.Refs,
+	}
 	if anchor != nil {
-		taskID = anchor.TaskID
-		repoID = anchor.RepositoryID
-		wtID = anchor.WorktreeID
+		addReq.TaskID = anchor.TaskID
+		addReq.RepositoryID = anchor.RepositoryID
+		addReq.WorktreeID = anchor.WorktreeID
 	}
 	if binding.Anchor != nil {
-		sessionID = binding.Anchor.SessionID
-		turnID = binding.Anchor.TurnID
-		toolUseID = binding.Anchor.ToolUseID
+		addReq.SessionID = binding.Anchor.SessionID
+		addReq.TurnID = binding.Anchor.TurnID
+		addReq.ToolUseID = binding.Anchor.ToolUseID
 	}
 
 	reviewSvc := s.buildReviewService(cfg, cfgHash, liveAuth)
-	outcome, err := reviewSvc.MCPAdd(ctx, governance.MCPAddRequest{
-		RequestID:    reqID,
-		TaskID:       taskID,
-		RepositoryID: repoID,
-		WorktreeID:   wtID,
-		ScopeLabel:   scopeLabel,
-		SessionID:    sessionID,
-		TurnID:       turnID,
-		ToolUseID:    toolUseID,
-		ExactClaim:   binding.Mechanism == ScopeExactClaim,
-		Input:        req.Input,
-		Refs:         req.Refs,
-	})
+	outcome, err := reviewSvc.MCPAdd(ctx, addReq)
 	_ = liveAuth.FlushPendingRevocations(ctx)
 	if err != nil {
 		return nil, err

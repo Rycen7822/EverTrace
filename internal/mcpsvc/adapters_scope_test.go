@@ -360,12 +360,14 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 
 	// 3. Direct procedureRouterAdapter.BridgeFromDigests checks:
 	//    - non-nil empty authRevs fails closed;
+	//    - non-nil non-empty authRevs uses the chunked fast path without re-calling AuthorizeObject;
 	//    - nil authRevs still excludes dormant, deleted, suppressed, and cross-repo procedures.
 	liveAuth := newLiveReadAuthorizer(env.st, env.svc.readAuthority, env.clk.Now)
+	countingAuth := &countingBridgeAuthorizer{inner: liveAuth}
 	adapter := &procedureRouterAdapter{
 		store:               env.st,
 		procSvc:             procSvc,
-		auth:                liveAuth,
+		auth:                countingAuth,
 		includeProbationary: true,
 		fallbackWorktreeID:  &env.wtA,
 		clock:               env.clk.Now,
@@ -376,6 +378,13 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 		if err != nil || len(gotEmpty) != 0 {
 			t.Fatalf("empty authRevs must fail closed, got %v err=%v", gotEmpty, err)
 		}
+		gotFast, err := adapter.BridgeFromDigests(ctx, rx, map[string]struct{}{revActive.String(): {}}, refs, 4)
+		if err != nil || len(gotFast) != 1 || gotFast[0] != revActive.String() {
+			t.Fatalf("non-empty authRevs fast path = %v err=%v, want [%s]", gotFast, err, revActive)
+		}
+		if countingAuth.objCalls != 0 {
+			t.Fatalf("non-empty authRevs must skip duplicate AuthorizeObject, got %d calls", countingAuth.objCalls)
+		}
 		gotNil, err := adapter.BridgeFromDigests(ctx, rx, nil, refs, 4)
 		if err != nil || len(gotNil) != 0 {
 			t.Fatalf("nil authRevs must still filter dormant/deleted/suppressed/cross-repo, got %v err=%v",
@@ -385,6 +394,31 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 	}); err != nil {
 		t.Fatalf("WithReadTx direct adapter check: %v", err)
 	}
+}
+
+type countingBridgeAuthorizer struct {
+	inner    search.ReadAuthorizer
+	objCalls int
+}
+
+func (c *countingBridgeAuthorizer) BlockedRepositories(
+	ctx context.Context, r *store.ReadTx, repoIDs []model.RepositoryID,
+) (map[model.RepositoryID]struct{}, error) {
+	return c.inner.BlockedRepositories(ctx, r, repoIDs)
+}
+
+func (c *countingBridgeAuthorizer) AuthorizeCandidates(
+	ctx context.Context, r *store.ReadTx, repoCtx *model.RepositoryID, candidates []search.SearchCandidate,
+) ([]search.SearchCandidate, map[string]struct{}, error) {
+	return c.inner.AuthorizeCandidates(ctx, r, repoCtx, candidates)
+}
+
+func (c *countingBridgeAuthorizer) AuthorizeObject(
+	ctx context.Context, r *store.ReadTx, repoCtx *model.RepositoryID,
+	objectKind, objectID, revisionID string, docRepoID *string,
+) (bool, error) {
+	c.objCalls++
+	return c.inner.AuthorizeObject(ctx, r, repoCtx, objectKind, objectID, revisionID, docRepoID)
 }
 
 // TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure verifies R2-BUG-054 (#993)

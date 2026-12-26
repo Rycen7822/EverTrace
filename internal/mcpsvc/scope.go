@@ -8,6 +8,7 @@ import (
 	"evertrace/internal/model"
 	"evertrace/internal/search"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 // McpQueryAnchor is the resolved execution/workspace scope anchor derived from
@@ -46,12 +47,12 @@ func (a McpQueryAnchor) ToSearchAnchor() search.QueryAnchor {
 	return search.QueryAnchor{
 		Strength:          strength,
 		SessionID:         a.SessionID,
-		ExecutionLaneID:   cloneExecLanePtr(a.ExecutionLaneID),
-		TaskID:            cloneTaskIDPtr(a.TaskID),
-		WorkstreamID:      cloneWorkstreamIDPtr(a.WorkstreamID),
-		EpisodeRevisionID: cloneRevIDPtr(a.EpisodeRevisionID),
-		RepositoryID:      cloneRepoIDPtr(a.RepositoryID),
-		WorktreeID:        cloneWorktreeIDPtr(a.WorktreeID),
+		ExecutionLaneID:   clonePtr(a.ExecutionLaneID),
+		TaskID:            clonePtr(a.TaskID),
+		WorkstreamID:      clonePtr(a.WorkstreamID),
+		EpisodeRevisionID: clonePtr(a.EpisodeRevisionID),
+		RepositoryID:      clonePtr(a.RepositoryID),
+		WorktreeID:        clonePtr(a.WorktreeID),
 	}
 }
 
@@ -149,8 +150,8 @@ func selectWorkspaceShard(rx *store.ReadTx, active *McpQueryAnchor, ws codex.Pub
 		return nil, err
 	}
 	out := *active
-	out.RepositoryID = cloneRepoIDPtr(shard.RepositoryID)
-	out.WorktreeID = cloneWorktreeIDPtr(shard.WorktreeID)
+	out.RepositoryID = clonePtr(shard.RepositoryID)
+	out.WorktreeID = clonePtr(shard.WorktreeID)
 	return &out, nil
 }
 
@@ -251,8 +252,8 @@ func resolveExactAnchor(rx *store.ReadTx, anchor codex.BindingAnchor, mechanism 
 		ep.WorkstreamID != ws.WorkstreamID ||
 		!slices.Contains(ep.ExecutionLaneIDs, lane.ExecutionLaneID) ||
 		!slices.Contains(ep.SessionIDs, anchor.SessionID) ||
-		!equalRepoIDPtr(ep.RepositoryInstanceID, ws.RepositoryID) ||
-		!equalWorktreeIDPtr(ep.WorktreeInstanceID, ws.WorktreeID) {
+		!equalPtr(ep.RepositoryInstanceID, ws.RepositoryID) ||
+		!equalPtr(ep.WorktreeInstanceID, ws.WorktreeID) {
 		return nil, nil
 	}
 
@@ -287,8 +288,8 @@ func resolveExactAnchor(rx *store.ReadTx, anchor codex.BindingAnchor, mechanism 
 		WorkstreamID:      &wsID,
 		EpisodeID:         &epID,
 		EpisodeRevisionID: &epRev,
-		RepositoryID:      cloneRepoIDPtr(ws.RepositoryID),
-		WorktreeID:        cloneWorktreeIDPtr(ws.WorktreeID),
+		RepositoryID:      clonePtr(ws.RepositoryID),
+		WorktreeID:        clonePtr(ws.WorktreeID),
 		CwdOnly:           false,
 	}, nil
 }
@@ -466,11 +467,11 @@ func findUniqueActiveWorkstream(rx *store.ReadTx, laneID model.ExecutionLaneID) 
 		if wp.TaskID == "" {
 			wp.TaskID = model.TaskID(stmt.ColumnText(1))
 		}
-		if wp.RepositoryID == nil && stmt.ColumnType(2) != 5 {
+		if wp.RepositoryID == nil && stmt.ColumnType(2) != sqlite3.NULL {
 			id := model.RepositoryID(stmt.ColumnText(2))
 			wp.RepositoryID = &id
 		}
-		if wp.WorktreeID == nil && stmt.ColumnType(3) != 5 {
+		if wp.WorktreeID == nil && stmt.ColumnType(3) != sqlite3.NULL {
 			id := model.WorktreeID(stmt.ColumnText(3))
 			wp.WorktreeID = &id
 		}
@@ -556,61 +557,14 @@ func findActiveWorktree(rx *store.ReadTx, wtID model.WorktreeID) (*store.Worktre
 	return wt, true, nil
 }
 
-func equalRepoIDPtr(a, b *model.RepositoryID) bool {
+func equalPtr[T comparable](a, b *T) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
 	return *a == *b
 }
 
-func equalWorktreeIDPtr(a, b *model.WorktreeID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func cloneExecLanePtr(p *model.ExecutionLaneID) *model.ExecutionLaneID {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneTaskIDPtr(p *model.TaskID) *model.TaskID {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneWorkstreamIDPtr(p *model.WorkstreamID) *model.WorkstreamID {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneRevIDPtr(p *model.RevisionID) *model.RevisionID {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneRepoIDPtr(p *model.RepositoryID) *model.RepositoryID {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneWorktreeIDPtr(p *model.WorktreeID) *model.WorktreeID {
+func clonePtr[T any](p *T) *T {
 	if p == nil {
 		return nil
 	}
