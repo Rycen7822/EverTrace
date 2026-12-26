@@ -20,7 +20,6 @@ import (
 	"evertrace/internal/pipeline/segment"
 	"evertrace/internal/pipeline/synthesis"
 	"evertrace/internal/procedure"
-	"evertrace/internal/recall"
 	"evertrace/internal/store"
 )
 
@@ -217,7 +216,6 @@ type Options struct {
 	Importer   importer.SessionImporter
 	Inventory  importer.InventoryScanner
 	Procedure  *procedure.Service
-	Recall     *recall.Worker
 	CAS        segment.CASReader
 
 	// Access / Backpressure / Maintenance / Artifact hooks

@@ -553,11 +553,9 @@ func ExecuteJob(
 	cfg config.Config,
 	job store.Job,
 	effectiveConfigHash [32]byte,
-	maxWallTime time.Duration,
 	nowUS int64,
 	admitCheck AdmissionCheckFunc,
 ) (ExecuteOutcome, error) {
-	_ = maxWallTime
 	if st == nil || job.State != "leased" || job.Kind != JobKind || job.ConfigHash != effectiveConfigHash {
 		return ExecuteOutcome{}, ErrInvalidInput
 	}

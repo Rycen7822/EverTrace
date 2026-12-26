@@ -637,7 +637,7 @@ func TestAccessGate_NullRepoEpisodeBlockedSourcesWorktreeSessionsTaskClosure(t *
 				}); err != nil {
 					t.Fatal(err)
 				}
-				_, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, 5*time.Minute, nowUS, nil)
+				_, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil)
 				if !errors.Is(err, synthesis.ErrBaseConflict) {
 					t.Fatalf("ExecuteJob err = %v, want ErrBaseConflict", err)
 				}
@@ -696,7 +696,7 @@ func TestAccessGate_TrivialMicroEpisodeBlockedRepoAndWriteTxTOCTOU(t *testing.T)
 				t.Fatal(err)
 			}
 
-			_, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, 5*time.Minute, nowUS, nil)
+			_, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil)
 			if !errors.Is(err, synthesis.ErrBaseConflict) {
 				t.Fatalf("ExecuteJob blocked micro-episode err = %v, want ErrBaseConflict", err)
 			}
@@ -752,7 +752,7 @@ func TestAccessGate_TrivialMicroEpisodeBlockedRepoAndWriteTxTOCTOU(t *testing.T)
 			}
 
 			_, err = synthesis.ExecuteJob(
-				ctx, st, client, nil, nil, cfg, leased, cfgHash, 5*time.Minute, nowUS, admitMutate,
+				ctx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, admitMutate,
 			)
 			if !errors.Is(err, synthesis.ErrBaseConflict) {
 				t.Fatalf("commitTrivialMicroEpisode TOCTOU err = %v, want ErrBaseConflict", err)
@@ -826,7 +826,7 @@ func TestAccessGate_RetryFailedJobsExcludesBlockedReposAndSuppressedObs(t *testi
 				}
 
 				failOut, err := synthesis.ExecuteJob(
-					ctx, st, client, nil, nil, cfg, leased, cfgHash, 5*time.Minute, nowUS, nil,
+					ctx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil,
 				)
 				if err != nil || failOut.Job.State != "failed" || failOut.Job.BackoffUntilUS == nil {
 					t.Fatalf("expected failed job with backoff, got out=%+v err=%v", failOut, err)
@@ -938,7 +938,7 @@ func TestAccessGate_MidFlightBlockAbortsPhaseCCommitTx(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			_, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, 5*time.Minute, nowUS, nil)
+			_, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil)
 			if !errors.Is(err, synthesis.ErrBaseConflict) {
 				t.Fatalf("mid-HTTP %s err = %v, want ErrBaseConflict", bk, err)
 			}
@@ -982,7 +982,7 @@ func TestAccessGate_MidFlightBlockAbortsPhaseCCommitTx(t *testing.T) {
 			}
 
 			_, err = synthesis.ExecuteJob(
-				ctx, st, client, nil, nil, cfg, leased, cfgHash, 5*time.Minute, nowUS, admitMutateAfterHTTP,
+				ctx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, admitMutateAfterHTTP,
 			)
 			if !errors.Is(err, synthesis.ErrBaseConflict) {
 				t.Fatalf("Phase C WriteTx TOCTOU %s err = %v, want ErrBaseConflict", bk, err)
@@ -1113,7 +1113,7 @@ func TestAccessGate_SuppressionHashesAndObjectDeletionsBlockAllPaths(t *testing.
 			}); err != nil {
 				t.Fatal(err)
 			}
-			_, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, 5*time.Minute, nowUS, nil)
+			_, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil)
 			if !errors.Is(err, synthesis.ErrBaseConflict) {
 				t.Fatalf("ExecuteJob for %s err = %v, want ErrBaseConflict", mode, err)
 			}

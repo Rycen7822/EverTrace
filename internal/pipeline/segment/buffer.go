@@ -690,24 +690,6 @@ func AnyObservationSuppressedInDB(conn *sqlite3.Conn, obsIDs []model.SourceObser
 	return false, nil
 }
 
-// IsRepositoryBlockedInDB reports whether repoID is purged, user_disabled, or trust_revoked.
-func IsRepositoryBlockedInDB(conn *sqlite3.Conn, repoID string) (bool, error) {
-	if repoID == "" {
-		return true, nil
-	}
-	n, err := sqliteutil.QuerySingleInt64(conn, `
-		SELECT EXISTS (SELECT 1 FROM scope_purges WHERE repository_id = ?)
-		    OR EXISTS (
-		         SELECT 1 FROM repositories
-		         WHERE repository_id = ? AND (user_disabled = 1 OR trust_revoked = 1)
-		       )
-	`, repoID, repoID)
-	if err != nil {
-		return false, fmt.Errorf("%w: query repository block: %v", ErrStore, err)
-	}
-	return n != 0, nil
-}
-
 func listDistinctReceiptSessions(conn *sqlite3.Conn) ([]string, error) {
 	sessions, err := sqliteutil.QueryAll(conn, `
 		SELECT DISTINCT source_session_ref

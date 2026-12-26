@@ -747,7 +747,7 @@ func TestReconcileGuardsTimeNormativeAnchorDeferredWakeAndCorroboration(t *testi
 		if err := deferredProp.Seal(); err != nil {
 			return err
 		}
-		row, err := extract.StoreProposalFromModel(deferredProp, 5_000)
+		row, err := store.ProposalRowFromModel(deferredProp, nil, true, 5_000)
 		if err != nil {
 			return err
 		}
@@ -1152,7 +1152,7 @@ func TestIntraBatchDedupRejectionSuppressionAndDeletionAdmission(t *testing.T) {
 		if err := rej.Seal(); err != nil {
 			return err
 		}
-		row, err := extract.StoreProposalFromModel(rej, 11_000)
+		row, err := store.ProposalRowFromModel(rej, nil, true, 11_000)
 		if err != nil {
 			return err
 		}
@@ -1339,7 +1339,7 @@ func TestExecuteLegacyV1AndPendingSkipCorroboration(t *testing.T) {
 		if err := pendingProp.Seal(); err != nil {
 			return err
 		}
-		row, err := extract.StoreProposalFromModel(pendingProp, 5_000)
+		row, err := store.ProposalRowFromModel(pendingProp, nil, true, 5_000)
 		if err != nil {
 			return err
 		}

@@ -538,7 +538,7 @@ func (e *ProposalEmitter) SubmitProposal(
 			if err := existing.ValidateSuccessor(next); err != nil {
 				return false, nil
 			}
-			row, err := StoreProposalFromModelWithScope(next, baseScope, e.OccurredAtUS)
+			row, err := store.ProposalRowFromModel(next, baseScope, true, e.OccurredAtUS)
 			if err != nil {
 				return false, err
 			}
@@ -549,7 +549,7 @@ func (e *ProposalEmitter) SubmitProposal(
 		}
 	}
 
-	row, err := StoreProposalFromModelWithScope(candidate, baseScope, e.OccurredAtUS)
+	row, err := store.ProposalRowFromModel(candidate, baseScope, true, e.OccurredAtUS)
 	if err != nil {
 		return false, err
 	}
@@ -609,7 +609,7 @@ func (e *ProposalEmitter) EmitPendingSuccessor(
 		}
 	}
 
-	row, err := StoreProposalFromModel(next, e.OccurredAtUS)
+	row, err := store.ProposalRowFromModel(next, nil, true, e.OccurredAtUS)
 	if err != nil {
 		return nil, err
 	}
@@ -720,17 +720,6 @@ func payloadEvidenceRefsPtr(p *model.ProposalPayload) *codec.NonNilSlice[string]
 		}
 	}
 	return nil
-}
-
-// StoreProposalFromModel converts a validated model.RevisionProposal into a store.Proposal row.
-func StoreProposalFromModel(p model.RevisionProposal, occurredAtUS int64) (store.Proposal, error) {
-	return store.ProposalRowFromModel(p, nil, true, occurredAtUS)
-}
-
-// StoreProposalFromModelWithScope converts a validated model.RevisionProposal into a store.Proposal row,
-// using fallbackScope for payload variants (such as Deprecate) that do not embed a Draft.
-func StoreProposalFromModelWithScope(p model.RevisionProposal, fallbackScope *model.Scope, occurredAtUS int64) (store.Proposal, error) {
-	return store.ProposalRowFromModel(p, fallbackScope, true, occurredAtUS)
 }
 
 // LoadCurrentProposal fetches the current revision of proposalID from proposals.

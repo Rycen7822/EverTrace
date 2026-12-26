@@ -1,13 +1,8 @@
 package ipc
 
 import (
-	"bytes"
 	"encoding/json"
-	"encoding/json/jsontext"
-	"errors"
 	"fmt"
-	"io"
-	"unicode/utf8"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
@@ -246,7 +241,7 @@ func marshalExternalPtr[T any](kind string, ptr *T) ([]byte, error) {
 	if ptr == nil {
 		return nil, ErrFrameSerialization
 	}
-	return marshalExternalVariant(kind, *ptr)
+	return codec.MarshalExternalVariant(kind, *ptr)
 }
 
 func marshalAdjacentPtr[T any](kind string, ptr *T) ([]byte, error) {
@@ -266,79 +261,4 @@ func unmarshalStrictPtr[T any](body json.RawMessage) (*T, error) {
 
 func validWireRef(v string) bool {
 	return len(v) > 0 && len(v) <= 512 && !hasControlChars(v)
-}
-
-func marshalExternalVariant(key string, payload any) ([]byte, error) {
-	raw, err := codec.MarshalCanonical(payload)
-	if err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	enc := jsontext.NewEncoder(&buf, jsontext.EscapeForHTML(false), jsontext.EscapeForJS(false))
-	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteToken(jsontext.String(key)); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteValue(raw); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteToken(jsontext.EndObject); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
-}
-
-func unmarshalExternalEnum(data []byte) (variant string, body json.RawMessage, isUnit bool, err error) {
-	if !utf8.Valid(data) {
-		return "", nil, false, codec.ErrInvalidUTF8
-	}
-	dec := jsontext.NewDecoder(
-		bytes.NewReader(data),
-		jsontext.AllowDuplicateNames(false),
-		jsontext.AllowInvalidUTF8(false),
-	)
-	tok, err := dec.ReadToken()
-	if err != nil {
-		return "", nil, false, err
-	}
-	switch tok.Kind() {
-	case '"':
-		variant = tok.String()
-		if extra, err := dec.ReadToken(); err == nil {
-			return "", nil, false, fmt.Errorf("%w: unexpected %v", codec.ErrTrailingData, extra.Kind())
-		} else if !errors.Is(err, io.EOF) {
-			return "", nil, false, err
-		}
-		return variant, nil, true, nil
-	case '{':
-		if dec.PeekKind() == '}' {
-			return "", nil, false, fmt.Errorf("%w: empty enum object", codec.ErrMissingDiscriminator)
-		}
-		keyTok, err := dec.ReadToken()
-		if err != nil {
-			return "", nil, false, err
-		}
-		key := keyTok.String()
-		valRaw, err := dec.ReadValue()
-		if err != nil {
-			return "", nil, false, err
-		}
-		valCopy := append(json.RawMessage(nil), valRaw...)
-		if dec.PeekKind() != '}' {
-			return "", nil, false, fmt.Errorf("%w: external enum must have exactly one key", codec.ErrUnknownField)
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return "", nil, false, err
-		}
-		if extra, err := dec.ReadToken(); err == nil {
-			return "", nil, false, fmt.Errorf("%w: unexpected %v", codec.ErrTrailingData, extra.Kind())
-		} else if !errors.Is(err, io.EOF) {
-			return "", nil, false, err
-		}
-		return key, valCopy, false, nil
-	default:
-		return "", nil, false, fmt.Errorf("%w: expected string or object enum", ErrFrameInvalidJSON)
-	}
 }

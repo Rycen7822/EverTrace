@@ -932,7 +932,7 @@ func TestPlanIncompatibleJobsEvictionRestartBackoffZeroTasksAndSurfaceOnlySynthe
 	if err := h.st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(surfJob) }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := synthesis.ExecuteJob(ctx, h.st, surfClient, nil, nil, cfgSurf, surfJob, effSurf.Hash(), 30*time.Second, h.clk.NowUS(), nil); err != nil {
+	if _, err := synthesis.ExecuteJob(ctx, h.st, surfClient, nil, nil, cfgSurf, surfJob, effSurf.Hash(), h.clk.NowUS(), nil); err != nil {
 		t.Fatalf("synthesis.ExecuteJob: %v", err)
 	}
 

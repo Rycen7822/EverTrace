@@ -210,7 +210,7 @@ func (c Command) MarshalJSON() ([]byte, error) {
 }
 
 func (c *Command) UnmarshalJSON(data []byte) error {
-	variant, body, isUnit, err := unmarshalExternalEnum(data)
+	variant, body, isUnit, err := codec.UnmarshalExternalEnum(data)
 	if err != nil {
 		return err
 	}
@@ -344,7 +344,7 @@ func (r Response) MarshalJSON() ([]byte, error) {
 }
 
 func (r *Response) UnmarshalJSON(data []byte) error {
-	variant, body, isUnit, err := unmarshalExternalEnum(data)
+	variant, body, isUnit, err := codec.UnmarshalExternalEnum(data)
 	if err != nil {
 		return err
 	}

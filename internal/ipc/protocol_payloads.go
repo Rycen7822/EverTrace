@@ -736,7 +736,7 @@ func (r SessionImportAdminResponse) MarshalJSON() ([]byte, error) {
 }
 
 func (r *SessionImportAdminResponse) UnmarshalJSON(data []byte) error {
-	variant, body, isUnit, err := unmarshalExternalEnum(data)
+	variant, body, isUnit, err := codec.UnmarshalExternalEnum(data)
 	if err != nil {
 		return err
 	}

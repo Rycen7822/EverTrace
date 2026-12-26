@@ -874,7 +874,7 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 		if err := deferredProp.Seal(); err != nil {
 			return err
 		}
-		row, err := extract.StoreProposalFromModel(deferredProp, 15_000)
+		row, err := store.ProposalRowFromModel(deferredProp, nil, true, 15_000)
 		if err != nil {
 			return err
 		}
@@ -990,7 +990,7 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 		if err := propA.Seal(); err != nil {
 			return err
 		}
-		rowA, _ := extract.StoreProposalFromModel(propA, 2_000)
+		rowA, _ := store.ProposalRowFromModel(propA, nil, true, 2_000)
 
 		propB = model.RevisionProposal{
 			ProposalID:         model.NewRevisionProposalID(),
@@ -1009,7 +1009,7 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 		if err := propB.Seal(); err != nil {
 			return err
 		}
-		rowB, _ := extract.StoreProposalFromModel(propB, 2_000)
+		rowB, _ := store.ProposalRowFromModel(propB, nil, true, 2_000)
 		if err := tx.UpsertProposal(rowB); err != nil {
 			return err
 		}
@@ -1183,7 +1183,7 @@ func TestDistillHybridEmbeddingClusterSkipPendingAndUpdateActive(t *testing.T) {
 		if err := pendingProp.Seal(); err != nil {
 			return err
 		}
-		row, err := extract.StoreProposalFromModel(pendingProp, 4_000)
+		row, err := store.ProposalRowFromModel(pendingProp, nil, true, 4_000)
 		if err != nil {
 			return err
 		}

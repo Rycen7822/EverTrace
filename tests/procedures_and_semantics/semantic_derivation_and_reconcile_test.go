@@ -400,7 +400,7 @@ func TestSynthesisSeparableCandidateFailureAndExtractReconcileGuards(t *testing.
 		t.Fatalf("seed synthJob: %v", err)
 	}
 
-	synthOut, err := synthesis.ExecuteJob(ctx, h.st, synthClient, h.quota, nil, cfg, synthJob, effCfg.Hash(), 30*time.Second, h.clk.NowUS(), nil)
+	synthOut, err := synthesis.ExecuteJob(ctx, h.st, synthClient, h.quota, nil, cfg, synthJob, effCfg.Hash(), h.clk.NowUS(), nil)
 	if err != nil {
 		t.Fatalf("synthesis.ExecuteJob: %v", err)
 	}

@@ -112,7 +112,7 @@ func seedScheduledDreamFixtureJob(
 		if err := prop.Seal(); err != nil {
 			return err
 		}
-		row, err := extract.StoreProposalFromModel(prop, oldUS)
+		row, err := store.ProposalRowFromModel(prop, nil, true, oldUS)
 		if err != nil {
 			return err
 		}

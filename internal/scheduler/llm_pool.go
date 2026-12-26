@@ -278,7 +278,6 @@ func (s *Scheduler) runParallelSynthesisJob(
 			cfg,
 			job,
 			cfgHash,
-			maxWallTime,
 			nowUS,
 			s.synthesisAdmission,
 		)

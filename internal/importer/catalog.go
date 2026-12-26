@@ -132,12 +132,6 @@ func NewCatalogService(deps *Dependencies) *CatalogService {
 	}
 }
 
-// Close is retained as a no-op until Wave 3 removes external callers;
-// AGY summary pooling now lives exclusively on the injected *agy.Adapter.
-func (c *CatalogService) Close() error {
-	return nil
-}
-
 // PendingFreshCount returns the number of live (non-expired) pending fresh sessions.
 func (c *CatalogService) PendingFreshCount() int {
 	c.pendingMu.Lock()

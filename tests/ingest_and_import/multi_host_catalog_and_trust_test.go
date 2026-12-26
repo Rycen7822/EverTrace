@@ -121,7 +121,6 @@ func newImportHarness(t *testing.T) *importHarness {
 	}
 
 	h.catalog = importer.NewCatalogService(h.deps)
-	t.Cleanup(func() { _ = h.catalog.Close() })
 	h.worker = importer.NewImportWorker(h.deps)
 	h.admin = importer.NewAdmin(h.deps)
 	h.inventory = importer.NewInventoryService(h.deps)

@@ -451,7 +451,6 @@ func TestConcurrentAdminQueueImportRefreshAndObserveSourceDeduplicatesRepository
 		// CatalogService.Refresh, and CatalogService.ObserveSource ALL enter discoverWorkspace
 		// simultaneously against an empty repositories table!
 		observeCatalog := NewCatalogService(h.deps)
-		t.Cleanup(func() { _ = observeCatalog.Close() })
 
 		var arrived atomic.Int32
 		allArrived := make(chan struct{})

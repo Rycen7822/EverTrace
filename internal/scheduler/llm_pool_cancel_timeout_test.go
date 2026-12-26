@@ -617,7 +617,7 @@ func seedDreamFixtureJob(t *testing.T, st *store.Store, svc *dream.Service, cfg 
 		if err := prop.Seal(); err != nil {
 			return err
 		}
-		row, err := extract.StoreProposalFromModel(prop, nowUS-15_000_000)
+		row, err := store.ProposalRowFromModel(prop, nil, true, nowUS-15_000_000)
 		if err != nil {
 			return err
 		}

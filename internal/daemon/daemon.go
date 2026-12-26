@@ -483,7 +483,6 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		Importer:           d.importWorker,
 		Inventory:          d.inventorySvc,
 		Procedure:          d.procedureSvc,
-		Recall:             d.recallWorker,
 		MaintenanceBarrier: d.barrier,
 		MaintenanceHooks: scheduler.MaintenanceHooks{
 			PauseRecall:             d.pauseRecallForMaintenance,
@@ -733,9 +732,6 @@ func (d *Daemon) cleanupResources() {
 		}
 		if d.ipcServer != nil {
 			_ = d.ipcServer.Close()
-		}
-		if d.catalogSvc != nil {
-			_ = d.catalogSvc.Close()
 		}
 		if d.codexAdapter != nil {
 			_ = d.codexAdapter.Close()

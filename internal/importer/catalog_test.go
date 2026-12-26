@@ -151,7 +151,6 @@ func newTestHarness(t *testing.T) *testHarness {
 	}
 
 	h.catalog = NewCatalogService(h.deps)
-	t.Cleanup(func() { _ = h.catalog.Close() })
 	h.worker = NewImportWorker(h.deps)
 	h.admin = NewAdmin(h.deps)
 	h.inventory = NewInventoryService(h.deps)

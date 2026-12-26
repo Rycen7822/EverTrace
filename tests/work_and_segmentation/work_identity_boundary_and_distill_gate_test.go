@@ -308,7 +308,6 @@ func TestSourceStartBoundaryCatalogResolutionAndWorkIdentityRelationalInvariants
 		HomeDir: env.HomeDir,
 	}
 	cat := importer.NewCatalogService(deps)
-	t.Cleanup(func() { _ = cat.Close() })
 
 	// Refresh resolves source_start_boundary workspace kinds across all 3 Codex sessions!
 	if _, err := cat.Refresh(ctx); err != nil {

@@ -140,7 +140,7 @@ func TestSingleHopV2SynthesisMicroSkipAgentOnlyCap59AndEvidenceGrounding(t *test
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(microJob) }); err != nil {
 		t.Fatal(err)
 	}
-	microOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, microJob, cfgHash, time.Minute, nowUS, nil)
+	microOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, microJob, cfgHash, nowUS, nil)
 	if err != nil {
 		t.Fatalf("ExecuteJob micro: %v", err)
 	}
@@ -202,7 +202,7 @@ func TestSingleHopV2SynthesisMicroSkipAgentOnlyCap59AndEvidenceGrounding(t *test
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(aoJob) }); err != nil {
 		t.Fatal(err)
 	}
-	aoOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, aoJob, cfgHash, time.Minute, nowUS, nil)
+	aoOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, aoJob, cfgHash, nowUS, nil)
 	if err != nil {
 		t.Fatalf("ExecuteJob agent-only: %v", err)
 	}
@@ -436,7 +436,7 @@ func TestEndToEndSegmentThenSynthesizeWithPriorContext(t *testing.T) {
 		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(j) }); err != nil {
 			t.Fatal(err)
 		}
-		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, j, cfgHash, time.Minute, nowUS+int64(i+1)*1000, nil)
+		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, j, cfgHash, nowUS+int64(i+1)*1000, nil)
 		if err != nil || out.Digest == nil {
 			t.Fatalf("synthesis.ExecuteJob[%d]: out=%+v err=%v", i, out, err)
 		}

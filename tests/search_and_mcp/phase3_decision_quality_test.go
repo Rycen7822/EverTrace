@@ -483,7 +483,6 @@ func TestPhase3EndToEndCodingAndAutoresearchSixDecisionQualityCriteria(t *testin
 		HomeDir: env.HomeDir,
 	}
 	catalogSvc := importer.NewCatalogService(impDeps)
-	t.Cleanup(func() { _ = catalogSvc.Close() })
 	importWorker := importer.NewImportWorker(impDeps)
 	importAdmin := importer.NewAdmin(impDeps)
 
