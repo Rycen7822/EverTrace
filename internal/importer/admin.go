@@ -309,12 +309,9 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 	)
 	if err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		sess, err = loadSessionByKey(rx.Conn(), sourceKey)
+		sess, err = rx.GetSession(sourceKey, true)
 		if err != nil {
 			return err
-		}
-		if sess == nil {
-			return store.ErrNotFound
 		}
 		wm, err = loadWatermarkForSession(rx.Conn(), *sess)
 		if err != nil {
@@ -378,7 +375,8 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 		if d.Untrusted {
 			if d.RevokeRepoID != nil {
 				_ = a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-					return markRepoTrustRevokedTx(tx, *d.RevokeRepoID, a.deps.nowUS())
+					_, err := tx.MarkRepositoryTrustRevoked(*d.RevokeRepoID, a.deps.nowUS())
+					return err
 				})
 			}
 			return false, ErrUnavailable
@@ -618,18 +616,14 @@ type adminAuditPayload struct {
 }
 
 func auditRequestExistsTx(tx *store.Tx, requestID string) (bool, error) {
-	stmt, _, err := tx.Conn().Prepare(
-		`SELECT 1 FROM governance_audit_events WHERE request_id = ? LIMIT 1`,
-	)
+	_, err := tx.GetGovernanceAuditByRequestID(requestID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, requestID)
-	if stmt.Step() {
-		return true, nil
-	}
-	return false, stmt.Err()
+	return true, nil
 }
 
 func adminAuditTargetID(keys []string) string {
@@ -644,41 +638,23 @@ func (a *Admin) lookupPersistedResult(
 	action, requestID string,
 	keys []string,
 ) (AdminBatchResult, bool, error) {
-	var (
-		found      bool
-		act        string
-		targetKind string
-		targetID   string
-		payload    string
-	)
+	var ev *store.GovernanceAuditEvent
 	err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`
-			SELECT action, target_kind, target_id, payload_json
-			FROM governance_audit_events
-			WHERE request_id = ?
-		`)
-		if err != nil {
-			return err
+		var rerr error
+		ev, rerr = rx.GetGovernanceAuditByRequestID(requestID)
+		if errors.Is(rerr, store.ErrNotFound) {
+			return nil
 		}
-		defer stmt.Close()
-		stmt.BindText(1, requestID)
-		if stmt.Step() {
-			found = true
-			act = stmt.ColumnText(0)
-			targetKind = stmt.ColumnText(1)
-			targetID = stmt.ColumnText(2)
-			payload = stmt.ColumnText(3)
-		}
-		return stmt.Err()
+		return rerr
 	})
-	if err != nil || !found {
+	if err != nil || ev == nil {
 		return AdminBatchResult{}, false, err
 	}
-	if act != action || targetKind != "session" || targetID != adminAuditTargetID(keys) {
+	if ev.Action != action || ev.TargetKind != "session" || ev.TargetID != adminAuditTargetID(keys) {
 		return AdminBatchResult{}, false, ErrConflict
 	}
 	var doc adminAuditPayload
-	if err := json.Unmarshal([]byte(payload), &doc); err != nil {
+	if err := json.Unmarshal([]byte(ev.PayloadJSON), &doc); err != nil {
 		return AdminBatchResult{}, false, ErrCorrupt
 	}
 	if !slices.Equal(doc.SourceKeys, keys) {

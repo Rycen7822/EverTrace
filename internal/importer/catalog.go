@@ -297,7 +297,7 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 	)
 	if err := c.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		oldSess, err = loadSessionByKey(rx.Conn(), sourceKey)
+		oldSess, err = getSessionOpt(rx, sourceKey)
 		if err != nil {
 			return err
 		}
@@ -435,7 +435,8 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 			if disc.RevokeRepoID != nil {
 				nowUS := c.deps.nowUS()
 				if err := c.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-					return markRepoTrustRevokedTx(tx, *disc.RevokeRepoID, nowUS)
+					_, err := tx.MarkRepositoryTrustRevoked(*disc.RevokeRepoID, nowUS)
+					return err
 				}); err == nil {
 					markRepoTrustRevokedInView(view, *disc.RevokeRepoID, nowUS)
 				}
@@ -1024,7 +1025,7 @@ func (c *CatalogService) Refresh(ctx context.Context) (RefreshStats, error) {
 	watermarks := make(map[string]*store.SourceWatermark)
 	var view *repo.RepositoryCurrentView
 	if err := c.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		list, err := listAllSessions(rx.Conn())
+		list, err := rx.ListAllSessions()
 		if err != nil {
 			return err
 		}
@@ -1531,7 +1532,7 @@ func (c *CatalogService) applyCatalogUpdate(
 		txErr := c.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
 			localDisc := disc
 			if localDisc.Untrusted && localDisc.RevokeRepoID != nil {
-				if err := markRepoTrustRevokedTx(tx, *localDisc.RevokeRepoID, nowUS); err != nil {
+				if _, err := tx.MarkRepositoryTrustRevoked(*localDisc.RevokeRepoID, nowUS); err != nil {
 					return err
 				}
 			}
@@ -1797,7 +1798,7 @@ func (c *CatalogService) RefreshActive(ctx context.Context) (RefreshStats, error
 	watermarks := make(map[string]*store.SourceWatermark)
 	if err := c.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		allSessions, err = listAllSessions(rx.Conn())
+		allSessions, err = rx.ListAllSessions()
 		if err != nil {
 			return err
 		}
@@ -2348,6 +2349,11 @@ func markRepoTrustRevokedInView(view *repo.RepositoryCurrentView, repoID string,
 	inst, ok := view.Repositories[id]
 	if !ok {
 		return
+	}
+	if inst.CapabilityState == nil || !inst.CapabilityState.TrustRevoked {
+		prev := inst.RepositoryRevision
+		inst.PredecessorRevision = &prev
+		inst.RepositoryRevision = prev + 1
 	}
 	var capState repo.RepositoryCapabilityState
 	if inst.CapabilityState != nil {

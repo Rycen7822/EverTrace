@@ -13,6 +13,7 @@ import (
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/repo"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 )
 
@@ -119,7 +120,7 @@ func assertSingleCanonicalRepoAndResolvable(t *testing.T, ctx context.Context, s
 			wts = append(wts, wtRow{
 				wtID:   wStmt.ColumnText(0),
 				repoID: wStmt.ColumnText(1),
-				snapID: colNullText(wStmt, 2),
+				snapID: sqliteutil.ScanNullText(wStmt, 2),
 			})
 		}
 		wErr := wStmt.Err()
@@ -135,7 +136,7 @@ func assertSingleCanonicalRepoAndResolvable(t *testing.T, ctx context.Context, s
 		}
 		canonicalWTID = wts[0].wtID
 
-		sessions, err := listAllSessions(rx.Conn())
+		sessions, err := rx.ListAllSessions()
 		if err != nil {
 			return err
 		}

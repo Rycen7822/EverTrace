@@ -74,7 +74,7 @@ func (w *ImportWorker) HasRunnableJob(ctx context.Context) (bool, error) {
 	var queued []store.Job
 	if err := w.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		queued, err = listQueuedSessionImportJobs(rx.Conn(), w.deps.nowUS(), 128)
+		queued, err = rx.ListQueuedJobsByKind(JobKindSessionImport, w.deps.nowUS(), 128)
 		return err
 	}); err != nil {
 		return false, err
@@ -114,7 +114,7 @@ func (w *ImportWorker) eofSessionChangedOnDiskLocked(ctx context.Context, source
 	var sess *store.Session
 	_ = w.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		sess, err = loadSessionByKey(rx.Conn(), sourceKey)
+		sess, err = getSessionOpt(rx, sourceKey)
 		return err
 	})
 	if sess == nil {
@@ -161,7 +161,7 @@ func (w *ImportWorker) ProcessQueuedOnce(ctx context.Context, limit int) (int, e
 	var queued []store.Job
 	if err := w.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		queued, err = listQueuedSessionImportJobs(rx.Conn(), w.deps.nowUS(), 256)
+		queued, err = rx.ListQueuedJobsByKind(JobKindSessionImport, w.deps.nowUS(), 256)
 		return err
 	}); err != nil {
 		return 0, err
@@ -271,7 +271,7 @@ func (w *ImportWorker) processOneJob(
 	)
 	if err := w.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		sess, err = loadSessionByKey(rx.Conn(), sourceKey)
+		sess, err = getSessionOpt(rx, sourceKey)
 		if err != nil || sess == nil {
 			return err
 		}

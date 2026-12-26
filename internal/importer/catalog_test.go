@@ -1165,7 +1165,7 @@ func TestCatalogRefreshSameUnseenGitRepoDeduplicatesRepositoryAndQueueImportSucc
 		}
 		_ = wStmt.Close()
 
-		sessions, err := listAllSessions(rx.Conn())
+		sessions, err := rx.ListAllSessions()
 		if err != nil {
 			return err
 		}

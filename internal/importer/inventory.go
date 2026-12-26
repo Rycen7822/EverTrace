@@ -423,7 +423,7 @@ func (s *InventoryService) IsSnapshotCurrent(ctx context.Context, snapshotID str
 	)
 	err := s.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		inv, err = loadCapabilityInventoryByJobID(rx.Conn(), snapshotID)
+		inv, err = rx.GetCapabilityInventory(snapshotID)
 		if err != nil {
 			return err
 		}

@@ -3,6 +3,7 @@ package importer
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"time"
 
@@ -172,8 +173,11 @@ func LoadPiForkPrefixState(
 		parentWM   *store.SourceWatermark
 	)
 	_ = deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		ps, err := loadSessionByPath(rx.Conn(), piAdapter.SourceFormat(), parentRel)
-		if err != nil || ps == nil {
+		ps, err := rx.GetSessionByPath(piAdapter.SourceFormat(), parentRel)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil
+			}
 			return err
 		}
 		parentSess = ps

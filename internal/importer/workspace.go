@@ -614,54 +614,6 @@ func liveViewGainedFSState(
 	return hasLiveFSRepo, gainedNewRepo, gainedNewHead
 }
 
-func repoMatchesEvidenceContinuity(view *repo.RepositoryCurrentView, repoID model.RepositoryID, ev *repo.GitProbeEvidence) bool {
-	if view == nil || ev == nil {
-		return false
-	}
-	knownHeads := make(map[string]struct{})
-	for _, snap := range view.Snapshots {
-		if snap.HeadOid == nil {
-			continue
-		}
-		if wt, ok := view.Worktrees[snap.WorktreeInstanceID]; ok && wt.RepositoryInstanceID == repoID {
-			knownHeads[*snap.HeadOid] = struct{}{}
-		}
-	}
-	if ev.HeadOid != nil {
-		if _, ok := knownHeads[ev.HeadOid.String()]; ok {
-			return true
-		}
-		for _, oid := range ev.HeadAncestors {
-			if _, ok := knownHeads[oid.String()]; ok {
-				return true
-			}
-		}
-		for _, oid := range ev.HeadDescendants {
-			if _, ok := knownHeads[oid.String()]; ok {
-				return true
-			}
-		}
-		for _, tip := range ev.RefTips {
-			if _, ok := knownHeads[tip.Oid.String()]; ok {
-				return true
-			}
-		}
-		return false
-	}
-	if len(ev.RefTips) > 0 || len(knownHeads) > 0 {
-		return false
-	}
-	for _, wt := range view.Worktrees {
-		if wt.RepositoryInstanceID != repoID || wt.CurrentSnapshotID == nil {
-			continue
-		}
-		if snap, ok := view.Snapshots[*wt.CurrentSnapshotID]; ok && snap.HeadOid == nil {
-			return true
-		}
-	}
-	return false
-}
-
 func extractDiscoveryIDs(
 	res repo.RepositoryResolution,
 	view *repo.RepositoryCurrentView,
@@ -690,7 +642,7 @@ func extractDiscoveryIDs(
 		default:
 			if len(matches) > 1 {
 				for _, r := range matches {
-					if repoMatchesEvidenceContinuity(view, r.RepositoryID, ev) {
+					if view.MatchesEvidenceContinuity(r.RepositoryID, ev) {
 						repoID = r.RepositoryID.String()
 						break
 					}

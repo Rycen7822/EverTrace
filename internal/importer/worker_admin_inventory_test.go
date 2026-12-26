@@ -13,6 +13,7 @@ import (
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/model"
+	"evertrace/internal/repo"
 	"evertrace/internal/security"
 	"evertrace/internal/store"
 )
@@ -668,7 +669,7 @@ func TestInventoryScannerRedactionBeforeParseAndGitDevInoProof(t *testing.T) {
 
 	// Verify persisted SQLite capability_inventories payload contains zero raw secret!
 	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		inv, err := loadCapabilityInventoryByJobID(rx.Conn(), scanRes.SnapshotID)
+		inv, err := rx.GetCapabilityInventory(scanRes.SnapshotID)
 		if err != nil {
 			return err
 		}
@@ -909,6 +910,114 @@ func TestFmtInventoryErrMapsBudgetAcrossAdapters(t *testing.T) {
 		if got := fmtInventoryErr(tc.err); !errors.Is(got, tc.want) {
 			t.Errorf("%s: fmtInventoryErr(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestStoreGateAdapterMarkTrustRevokedAndUnbornContinuity(t *testing.T) {
+	h := newTestHarness(t)
+	ctx := context.Background()
+
+	repoID := model.NewRepositoryID()
+	initialPayload, err := json.Marshal(repo.RepositoryInstance{
+		RepositoryID:       repoID,
+		RepositoryRevision: 1,
+		ObjectFormat:       repo.ObjectFormatSHA1,
+		CurrentPath:        "/tmp/gate-repo",
+		RecordedAtUs:       h.now.UnixMicro(),
+	})
+	if err != nil {
+		t.Fatalf("marshal repo: %v", err)
+	}
+	if err := h.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertRepository(store.Repository{
+			RepositoryID:       repoID.String(),
+			RepositoryRevision: 1,
+			ObjectFormat:       "sha1",
+			CommonDirDev:       7,
+			CommonDirIno:       99,
+			CurrentPath:        "/tmp/gate-repo",
+			RecordedAtUS:       h.now.UnixMicro(),
+			UpdatedSeq:         tx.Seq(),
+			PayloadJSON:        string(initialPayload),
+		})
+	}); err != nil {
+		t.Fatalf("UpsertRepository: %v", err)
+	}
+
+	gate := storeGateAdapter{store: h.store}
+	revokedAt := h.now.Add(time.Minute).UnixMicro()
+	if err := gate.MarkTrustRevoked(ctx, repoID, revokedAt); err != nil {
+		t.Fatalf("MarkTrustRevoked: %v", err)
+	}
+
+	states, err := gate.LoadRepositoryGateState(ctx, []model.RepositoryID{repoID})
+	if err != nil {
+		t.Fatalf("LoadRepositoryGateState: %v", err)
+	}
+	st, ok := states[repoID]
+	if !ok {
+		t.Fatalf("expected gate state for %s", repoID)
+	}
+	if st.Repository.RepositoryRevision != 2 ||
+		st.Repository.PredecessorRevision == nil || *st.Repository.PredecessorRevision != 1 ||
+		st.Repository.CapabilityState == nil || !st.Repository.CapabilityState.TrustRevoked {
+		t.Fatalf("expected rev=2 pred=1 trust_revoked=true, got %+v", st.Repository)
+	}
+
+	// Verify S08: extractDiscoveryIDs matches an existing unborn repo advancing to its first commit.
+	fs := repo.FilesystemIdentity{Device: 11, Inode: 22}
+	otherRepoID := model.NewRepositoryID()
+	unbornRepoID := model.NewRepositoryID()
+	otherWTID := model.NewWorktreeID()
+	unbornWTID := model.NewWorktreeID()
+	otherSnapID := model.NewWorktreeSnapshotID()
+	unbornSnapID := model.NewWorktreeSnapshotID()
+	oldHead := "1111111111111111111111111111111111111111"
+	firstCommit, err := repo.ParseGitOid("2222222222222222222222222222222222222222")
+	if err != nil {
+		t.Fatalf("ParseGitOid: %v", err)
+	}
+	view := repo.NewRepositoryCurrentView()
+	view.Repositories[otherRepoID] = repo.RepositoryInstance{
+		RepositoryID:        otherRepoID,
+		RepositoryRevision:  1,
+		CommonDirFilesystem: &fs,
+		CurrentPath:         "/tmp/unborn-ws",
+	}
+	view.Repositories[unbornRepoID] = repo.RepositoryInstance{
+		RepositoryID:        unbornRepoID,
+		RepositoryRevision:  1,
+		CommonDirFilesystem: &fs,
+		CurrentPath:         "/tmp/unborn-ws",
+	}
+	view.Worktrees[otherWTID] = repo.WorktreeInstance{
+		WorktreeInstanceID:   otherWTID,
+		RepositoryInstanceID: otherRepoID,
+		CurrentSnapshotID:    &otherSnapID,
+		Lifecycle:            repo.LifecycleActive,
+	}
+	view.Worktrees[unbornWTID] = repo.WorktreeInstance{
+		WorktreeInstanceID:   unbornWTID,
+		RepositoryInstanceID: unbornRepoID,
+		CurrentSnapshotID:    &unbornSnapID,
+		Lifecycle:            repo.LifecycleActive,
+	}
+	view.Snapshots[otherSnapID] = repo.WorktreeSnapshot{
+		WorktreeSnapshotID: otherSnapID,
+		WorktreeInstanceID: otherWTID,
+		HeadOid:            &oldHead,
+	}
+	view.Snapshots[unbornSnapID] = repo.WorktreeSnapshot{
+		WorktreeSnapshotID: unbornSnapID,
+		WorktreeInstanceID: unbornWTID,
+		HeadOid:            nil,
+	}
+
+	loc := &repo.WorkspaceGitLocation{WorktreePath: "/tmp/unborn-ws", CommonDirFilesystem: fs}
+	ev := &repo.GitProbeEvidence{HeadOid: &firstCommit}
+	gotRepo, _, _ := extractDiscoveryIDs(repo.RepositoryResolution{}, view, loc, ev)
+	if gotRepo != unbornRepoID.String() {
+		t.Fatalf("expected unborn repo %s on first commit, got %q", unbornRepoID, gotRepo)
 	}
 }
 

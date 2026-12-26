@@ -12,120 +12,24 @@ import (
 	"evertrace/internal/ingest"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 
 	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
 )
 
-// listAllSessions reads all sessions (including source_missing = 1) ordered by source_key ASC.
-func listAllSessions(conn *sqlite3.Conn) ([]store.Session, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT source_key, session_id, source_instance_id, revision, source_path, source_format,
-		       source_revision, source_fingerprint, host, model_profile, title,
-		       is_subagent, source_missing, metadata_state, body_state, access_decision,
-		       workspace_resolution_kind, workspace_hint, resolved_repository_id, resolved_worktree_id,
-		       prospective_repository_id, prospective_worktree_id, prospective_origin_closed,
-		       file_size, file_mtime_us, started_at_us, ended_at_us, updated_at_us, updated_seq, metadata_json
-		FROM sessions
-		ORDER BY source_key ASC
-	`)
+// getSessionOpt loads a session by source_key (including source_missing=1),
+// returning (nil, nil) when absent.
+func getSessionOpt(rx *store.ReadTx, sourceKey string) (*store.Session, error) {
+	sess, err := rx.GetSession(sourceKey, true)
 	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	out := make([]store.Session, 0)
-	for stmt.Step() {
-		out = append(out, scanSessionRow(stmt))
-	}
-	return out, stmt.Err()
-}
-
-func scanSessionRow(stmt *sqlite3.Stmt) store.Session {
-	return store.Session{
-		SourceKey:               stmt.ColumnText(0),
-		SessionID:               stmt.ColumnText(1),
-		SourceInstanceID:        colNullText(stmt, 2),
-		Revision:                stmt.ColumnInt64(3),
-		SourcePath:              stmt.ColumnText(4),
-		SourceFormat:            stmt.ColumnText(5),
-		SourceRevision:          stmt.ColumnText(6),
-		SourceFingerprint:       stmt.ColumnText(7),
-		Host:                    colNullText(stmt, 8),
-		ModelProfile:            colNullText(stmt, 9),
-		Title:                   colNullText(stmt, 10),
-		IsSubagent:              stmt.ColumnInt64(11) != 0,
-		SourceMissing:           stmt.ColumnInt64(12) != 0,
-		MetadataState:           stmt.ColumnText(13),
-		BodyState:               stmt.ColumnText(14),
-		AccessDecision:          colNullText(stmt, 15),
-		WorkspaceResolutionKind: stmt.ColumnText(16),
-		WorkspaceHint:           colNullText(stmt, 17),
-		ResolvedRepositoryID:    colNullText(stmt, 18),
-		ResolvedWorktreeID:      colNullText(stmt, 19),
-		ProspectiveRepositoryID: colNullText(stmt, 20),
-		ProspectiveWorktreeID:   colNullText(stmt, 21),
-		ProspectiveOriginClosed: colNullBool(stmt, 22),
-		FileSize:                stmt.ColumnInt64(23),
-		FileMtimeUS:             stmt.ColumnInt64(24),
-		StartedAtUS:             colNullInt64(stmt, 25),
-		EndedAtUS:               colNullInt64(stmt, 26),
-		UpdatedAtUS:             stmt.ColumnInt64(27),
-		UpdatedSeq:              stmt.ColumnInt64(28),
-		MetadataJSON:            stmt.ColumnText(29),
-	}
-}
-
-func loadSessionByKey(conn *sqlite3.Conn, sourceKey string) (*store.Session, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT source_key, session_id, source_instance_id, revision, source_path, source_format,
-		       source_revision, source_fingerprint, host, model_profile, title,
-		       is_subagent, source_missing, metadata_state, body_state, access_decision,
-		       workspace_resolution_kind, workspace_hint, resolved_repository_id, resolved_worktree_id,
-		       prospective_repository_id, prospective_worktree_id, prospective_origin_closed,
-		       file_size, file_mtime_us, started_at_us, ended_at_us, updated_at_us, updated_seq, metadata_json
-		FROM sessions WHERE source_key = ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, sourceKey)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, nil
 		}
-		return nil, nil
-	}
-	s := scanSessionRow(stmt)
-	return &s, nil
-}
-
-func loadSessionByPath(conn *sqlite3.Conn, sourceFormat, sourcePath string) (*store.Session, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT source_key, session_id, source_instance_id, revision, source_path, source_format,
-		       source_revision, source_fingerprint, host, model_profile, title,
-		       is_subagent, source_missing, metadata_state, body_state, access_decision,
-		       workspace_resolution_kind, workspace_hint, resolved_repository_id, resolved_worktree_id,
-		       prospective_repository_id, prospective_worktree_id, prospective_origin_closed,
-		       file_size, file_mtime_us, started_at_us, ended_at_us, updated_at_us, updated_seq, metadata_json
-		FROM sessions WHERE source_format = ? AND source_path = ?
-		LIMIT 1
-	`)
-	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, sourceFormat)
-	stmt.BindText(2, sourcePath)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, nil
-	}
-	s := scanSessionRow(stmt)
-	return &s, nil
+	return sess, nil
 }
 
 func loadPreviousWatermarkRevision(conn *sqlite3.Conn, sourceInstanceID, currentRev string) (*string, error) {
@@ -254,59 +158,44 @@ func failActiveSessionImportJobs(tx *store.Tx, sourceKey, reason string) (int, e
 	return int(tx.Conn().Changes()), nil
 }
 
-// listQueuedSessionImportJobs returns queued session_import_v1 jobs ordered by
-// (priority ASC, COALESCE(backoff_until_us, 0) ASC, updated_seq ASC, job_id ASC).
-func listQueuedSessionImportJobs(conn *sqlite3.Conn, nowUS int64, limit int) ([]store.Job, error) {
-	if limit <= 0 {
-		limit = 64
+func repoInstanceFromStoreRow(r store.Repository) repo.RepositoryInstance {
+	var inst repo.RepositoryInstance
+	if r.PayloadJSON != "" && json.Unmarshal([]byte(r.PayloadJSON), &inst) == nil && inst.RepositoryID != "" {
+		inst.RepositoryRevision = uint32(max(r.RepositoryRevision, 1))
+		if r.PredecessorRevision != nil {
+			p := uint32(*r.PredecessorRevision)
+			inst.PredecessorRevision = &p
+		}
+		inst.UserDisabled = r.UserDisabled
+		if r.TrustRevoked {
+			if inst.CapabilityState == nil {
+				inst.CapabilityState = &repo.RepositoryCapabilityState{}
+			}
+			inst.CapabilityState.TrustRevoked = true
+		}
+		return inst
 	}
-	stmt, _, err := conn.Prepare(`
-		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
-		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
-		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
-		FROM jobs
-		WHERE kind = ? AND state = 'queued' AND (backoff_until_us IS NULL OR backoff_until_us <= ?)
-		ORDER BY priority ASC, COALESCE(backoff_until_us, 0) ASC, updated_seq ASC, job_id ASC
-		LIMIT ?
-	`)
-	if err != nil {
-		return nil, err
+	fs := repo.FilesystemIdentity{
+		Device: uint64(r.CommonDirDev),
+		Inode:  uint64(r.CommonDirIno),
 	}
-	defer stmt.Close()
-	stmt.BindText(1, JobKindSessionImport)
-	stmt.BindInt64(2, nowUS)
-	stmt.BindInt64(3, int64(limit))
-	out := make([]store.Job, 0)
-	for stmt.Step() {
-		out = append(out, scanJobRow(stmt))
+	inst = repo.RepositoryInstance{
+		RepositoryID:        model.RepositoryID(r.RepositoryID),
+		RepositoryRevision:  uint32(max(r.RepositoryRevision, 1)),
+		ObjectFormat:        repo.GitObjectFormat(r.ObjectFormat),
+		CommonDirFilesystem: &fs,
+		CurrentPath:         r.CurrentPath,
+		UserDisabled:        r.UserDisabled,
+		RecordedAtUs:        r.RecordedAtUS,
 	}
-	return out, stmt.Err()
-}
-
-func scanJobRow(stmt *sqlite3.Stmt) store.Job {
-	var j store.Job
-	j.JobID = stmt.ColumnText(0)
-	j.IdempotencyKey = stmt.ColumnText(1)
-	j.Kind = stmt.ColumnText(2)
-	j.TargetRevision = stmt.ColumnText(3)
-	j.TargetWatermark = stmt.ColumnInt64(4)
-	j.TargetGeneration = stmt.ColumnInt64(5)
-	j.AlgorithmRevision = stmt.ColumnText(6)
-	j.ModelID = colNullText(stmt, 7)
-	j.Priority = stmt.ColumnInt64(8)
-	j.State = stmt.ColumnText(9)
-	j.Attempt = stmt.ColumnInt64(10)
-	j.LeaseUntilUS = colNullInt64(stmt, 11)
-	j.BackoffUntilUS = colNullInt64(stmt, 12)
-	blob := stmt.ColumnRawBlob(13)
-	if len(blob) == 32 {
-		copy(j.ConfigHash[:], blob)
+	if r.PredecessorRevision != nil {
+		p := uint32(*r.PredecessorRevision)
+		inst.PredecessorRevision = &p
 	}
-	j.BudgetJSON = stmt.ColumnText(14)
-	j.TerminalJSON = colNullText(stmt, 15)
-	j.OccurredAtUS = stmt.ColumnInt64(16)
-	j.UpdatedSeq = stmt.ColumnInt64(17)
-	return j
+	if r.TrustRevoked {
+		inst.CapabilityState = &repo.RepositoryCapabilityState{TrustRevoked: true}
+	}
+	return inst
 }
 
 // loadRepositoryCurrentView reconstructs the repo.RepositoryCurrentView from SQLite.
@@ -324,35 +213,20 @@ func loadRepositoryCurrentView(conn *sqlite3.Conn) (*repo.RepositoryCurrentView,
 		return nil, err
 	}
 	for rStmt.Step() {
-		var inst repo.RepositoryInstance
-		payload := rStmt.ColumnText(11)
-		if payload != "" && json.Unmarshal([]byte(payload), &inst) == nil && inst.RepositoryID != "" {
-			inst.UserDisabled = rStmt.ColumnInt64(8) != 0
-			if rStmt.ColumnInt64(9) != 0 {
-				if inst.CapabilityState == nil {
-					inst.CapabilityState = &repo.RepositoryCapabilityState{}
-				}
-				inst.CapabilityState.TrustRevoked = true
-			}
-		} else {
-			rid := model.RepositoryID(rStmt.ColumnText(0))
-			fs := repo.FilesystemIdentity{
-				Device: uint64(rStmt.ColumnInt64(5)),
-				Inode:  uint64(rStmt.ColumnInt64(6)),
-			}
-			inst = repo.RepositoryInstance{
-				RepositoryID:        rid,
-				RepositoryRevision:  uint32(rStmt.ColumnInt64(1)),
-				ObjectFormat:        repo.GitObjectFormat(rStmt.ColumnText(4)),
-				CommonDirFilesystem: &fs,
-				CurrentPath:         rStmt.ColumnText(7),
-				UserDisabled:        rStmt.ColumnInt64(8) != 0,
-				RecordedAtUs:        rStmt.ColumnInt64(10),
-			}
-			if rStmt.ColumnInt64(9) != 0 {
-				inst.CapabilityState = &repo.RepositoryCapabilityState{TrustRevoked: true}
-			}
-		}
+		inst := repoInstanceFromStoreRow(store.Repository{
+			RepositoryID:        rStmt.ColumnText(0),
+			RepositoryRevision:  rStmt.ColumnInt64(1),
+			PredecessorRevision: sqliteutil.ScanNullInt64(rStmt, 2),
+			DerivedFrom:         sqliteutil.ScanNullText(rStmt, 3),
+			ObjectFormat:        rStmt.ColumnText(4),
+			CommonDirDev:        rStmt.ColumnInt64(5),
+			CommonDirIno:        rStmt.ColumnInt64(6),
+			CurrentPath:         rStmt.ColumnText(7),
+			UserDisabled:        rStmt.ColumnInt64(8) != 0,
+			TrustRevoked:        rStmt.ColumnInt64(9) != 0,
+			RecordedAtUS:        rStmt.ColumnInt64(10),
+			PayloadJSON:         rStmt.ColumnText(11),
+		})
 		view.Repositories[inst.RepositoryID] = inst
 	}
 	rErr := rStmt.Err()
@@ -383,10 +257,10 @@ func loadRepositoryCurrentView(conn *sqlite3.Conn) (*repo.RepositoryCurrentView,
 			RepositoryInstanceID: model.RepositoryID(wStmt.ColumnText(2)),
 			Kind:                 repo.WorktreeKind(wStmt.ColumnText(3)),
 			Lifecycle:            repo.WorktreeLifecycle(wStmt.ColumnText(4)),
-			CurrentPath:          colNullText(wStmt, 5),
+			CurrentPath:          sqliteutil.ScanNullText(wStmt, 5),
 			RecordedAtUs:         wStmt.ColumnInt64(7),
 		}
-		if sid := colNullText(wStmt, 6); sid != nil {
+		if sid := sqliteutil.ScanNullText(wStmt, 6); sid != nil {
 			s := model.WorktreeSnapshotID(*sid)
 			wt.CurrentSnapshotID = &s
 		}
@@ -416,8 +290,8 @@ func loadRepositoryCurrentView(conn *sqlite3.Conn) (*repo.RepositoryCurrentView,
 		snap = repo.WorktreeSnapshot{
 			WorktreeSnapshotID: sid,
 			WorktreeInstanceID: model.WorktreeID(sStmt.ColumnText(1)),
-			BranchRef:          colNullText(sStmt, 2),
-			HeadOid:            colNullText(sStmt, 3),
+			BranchRef:          sqliteutil.ScanNullText(sStmt, 2),
+			HeadOid:            sqliteutil.ScanNullText(sStmt, 3),
 			CaptureStatus:      repo.SnapshotCaptureStatus(sStmt.ColumnText(4)),
 			CapturedAtUs:       sStmt.ColumnInt64(5),
 		}
@@ -582,11 +456,6 @@ func persistDiscoveryResolutionTx(tx *store.Tx, disc *workspaceDiscoveryResult) 
 	return liveView, nil
 }
 
-func persistRepositoryResolution(tx *store.Tx, res repo.RepositoryResolution) error {
-	_, _, err := persistRepositoryResolutionMapped(tx, res)
-	return err
-}
-
 func lookupLiveRepositoryByFS(conn *sqlite3.Conn, dev, ino int64, objFmt string) (string, error) {
 	stmt, _, err := conn.Prepare(`
 		SELECT r.repository_id
@@ -634,7 +503,7 @@ func lookupLiveActiveWorktree(conn *sqlite3.Conn, repoID string, wt repo.Worktre
 		if lifecycle.IsTerminal() {
 			continue
 		}
-		curPath := derefStr(colNullText(stmt, 2))
+		curPath := derefStr(sqliteutil.ScanNullText(stmt, 2))
 		payload := stmt.ColumnText(3)
 		if wantAdmin != "" && payload != "" {
 			var existing repo.WorktreeInstance
@@ -843,118 +712,55 @@ func persistRepositoryResolutionMapped(
 	return repoRemap, wtRemap, nil
 }
 
-// loadCapabilityInventoryByJobID loads one capability_inventories row by job_id.
-func loadCapabilityInventoryByJobID(conn *sqlite3.Conn, jobID string) (*store.CapabilityInventory, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT job_id, repository_id, worktree_id, cwd, repository_revision,
-		       snapshot_cas_ref, recorded_at_us, updated_seq, payload_json
-		FROM capability_inventories
-		WHERE job_id = ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, jobID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	inv := store.CapabilityInventory{
-		JobID:              stmt.ColumnText(0),
-		RepositoryID:       stmt.ColumnText(1),
-		WorktreeID:         stmt.ColumnText(2),
-		Cwd:                stmt.ColumnText(3),
-		RepositoryRevision: stmt.ColumnInt64(4),
-		SnapshotCasRef:     stmt.ColumnText(5),
-		RecordedAtUS:       stmt.ColumnInt64(6),
-		UpdatedSeq:         stmt.ColumnInt64(7),
-		PayloadJSON:        stmt.ColumnText(8),
-	}
-	return &inv, nil
-}
-
 // storeGateAdapter implements repo.RepositoryGateStore directly over *store.Store.
 type storeGateAdapter struct {
 	store *store.Store
 }
 
-func (a storeGateAdapter) LoadRepositoryGateState(ctx context.Context, ids []model.RepositoryID) (map[model.RepositoryID]repo.RepositoryGateState, error) {
+func (a storeGateAdapter) LoadRepositoryGateState(
+	ctx context.Context,
+	ids []model.RepositoryID,
+) (map[model.RepositoryID]repo.RepositoryGateState, error) {
 	out := make(map[model.RepositoryID]repo.RepositoryGateState, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rawIDs := make([]string, len(ids))
+	for i, id := range ids {
+		rawIDs[i] = id.String()
+	}
 	err := a.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		return loadRepositoryGateStateConn(rx.Conn(), ids, out)
+		states, err := rx.GetRepositoryGateStates(rawIDs)
+		if err != nil {
+			return err
+		}
+		for _, id := range ids {
+			st, ok := states[id.String()]
+			if !ok {
+				continue
+			}
+			if st.Repository != nil {
+				out[id] = repo.RepositoryGateState{
+					Repository: repoInstanceFromStoreRow(*st.Repository),
+					Purged:     st.Purged,
+				}
+			} else if st.Purged {
+				out[id] = repo.RepositoryGateState{
+					Repository: repo.RepositoryInstance{RepositoryID: id},
+					Purged:     true,
+				}
+			}
+		}
+		return nil
 	})
 	return out, err
 }
 
 func (a storeGateAdapter) MarkTrustRevoked(ctx context.Context, repoID model.RepositoryID, recordedAtUs int64) error {
 	return a.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		return markRepoTrustRevokedTx(tx, repoID.String(), recordedAtUs)
+		_, err := tx.MarkRepositoryTrustRevoked(repoID.String(), recordedAtUs)
+		return err
 	})
-}
-
-func loadRepositoryGateStateConn(conn *sqlite3.Conn, ids []model.RepositoryID, out map[model.RepositoryID]repo.RepositoryGateState) error {
-	view, err := loadRepositoryCurrentView(conn)
-	if err != nil {
-		return err
-	}
-	for _, id := range ids {
-		purged, err := isRepoPurgedConn(conn, id.String())
-		if err != nil {
-			return err
-		}
-		if r, ok := view.Repositories[id]; ok {
-			out[id] = repo.RepositoryGateState{Repository: r, Purged: purged}
-		} else if purged {
-			out[id] = repo.RepositoryGateState{
-				Repository: repo.RepositoryInstance{RepositoryID: id},
-				Purged:     true,
-			}
-		}
-	}
-	return nil
-}
-
-func markRepoTrustRevokedTx(tx *store.Tx, repoID string, recordedAtUS int64) error {
-	cur, err := tx.GetRepository(repoID)
-	if err != nil {
-		if err == store.ErrNotFound {
-			return nil
-		}
-		return err
-	}
-	if cur.TrustRevoked {
-		return nil
-	}
-	cur.TrustRevoked = true
-	if recordedAtUS > 0 {
-		cur.RecordedAtUS = recordedAtUS
-	}
-	var inst repo.RepositoryInstance
-	if cur.PayloadJSON != "" && json.Unmarshal([]byte(cur.PayloadJSON), &inst) == nil && inst.RepositoryID != "" {
-		if inst.CapabilityState == nil {
-			inst.CapabilityState = &repo.RepositoryCapabilityState{}
-		}
-		inst.CapabilityState.TrustRevoked = true
-		if b, err := json.Marshal(inst); err == nil {
-			cur.PayloadJSON = string(b)
-		}
-	}
-	cur.UpdatedSeq = tx.Seq()
-	return tx.UpsertRepository(*cur)
-}
-
-func isRepoPurgedConn(conn *sqlite3.Conn, repoID string) (bool, error) {
-	stmt, _, err := conn.Prepare(`SELECT 1 FROM scope_purges WHERE repository_id = ? LIMIT 1`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, repoID)
-	ok := stmt.Step()
-	return ok, stmt.Err()
 }
 
 func durableWatermarkEnd(wm *store.SourceWatermark, meta SessionMetadataBlob) int64 {
@@ -997,14 +803,7 @@ func loadWatermarkForSession(conn *sqlite3.Conn, sess store.Session) (*store.Sou
 // getLiveSessionTx fetches the current sessions row (including source_missing=1)
 // inside an active write transaction, returning (nil, nil) when absent.
 func getLiveSessionTx(tx *store.Tx, sourceKey string) (*store.Session, error) {
-	sess, err := tx.GetSession(sourceKey, true)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	return sess, nil
+	return getSessionOpt(tx.ReadTx, sourceKey)
 }
 
 // getLiveJobTx fetches the current jobs row by job_id inside a write transaction,
@@ -1269,28 +1068,4 @@ func checkLiveSessionRepoBlockTx(tx *store.Tx, live store.Session, liveMeta Sess
 		}
 	}
 	return purged, blocked, nil
-}
-
-func colNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnText(col)
-	return &v
-}
-
-func colNullInt64(stmt *sqlite3.Stmt, col int) *int64 {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnInt64(col)
-	return &v
-}
-
-func colNullBool(stmt *sqlite3.Stmt, col int) *bool {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnInt64(col) != 0
-	return &v
 }

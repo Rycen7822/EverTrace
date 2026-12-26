@@ -148,14 +148,14 @@ func TestDependenciesLiveConfigHotReloadAndIsolation(t *testing.T) {
 	}
 	var sessState string
 	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		s, err := loadSessionByKey(rx.Conn(), obsAllow.SourceKey)
+		s, err := rx.GetSession(obsAllow.SourceKey, true)
 		if err != nil {
 			return err
 		}
 		sessState = s.BodyState
 		return nil
 	}); err != nil {
-		t.Fatalf("loadSessionByKey: %v", err)
+		t.Fatalf("GetSession: %v", err)
 	}
 	if sessState != BodyStateBlockedUntrusted {
 		t.Fatalf("worker imported newly excluded session: body_state=%s, want %s", sessState, BodyStateBlockedUntrusted)
