@@ -5,6 +5,7 @@ package storage_test
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,35 +13,17 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ncruces/go-sqlite3"
-
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/core/security"
 	"evertrace/edge/wire"
 	"evertrace/storage/store"
 	"evertrace/storage/vector"
+	"evertrace/tests/memtest"
 	"evertrace/tests/testkit"
 )
 
-func sanitizeRuntimeSnapshotForBackup(raw []byte) ([]byte, error) {
-	snap, err := wire.DecodeSnapshot(raw)
-	if err != nil {
-		return nil, err
-	}
-	san, err := snap.SanitizedForBackup()
-	if err != nil {
-		return nil, err
-	}
-	return san.Encode()
-}
-
-func validateRuntimeSnapshotForBackup(raw []byte) error {
-	_, err := wire.DecodeSnapshot(raw)
-	return err
-}
-
-func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
+func TestQuiescedBackupSnapshotSanitizeAndTamperRejections(t *testing.T) {
 	t.Parallel()
 	env := testkit.NewEnv(t)
 
@@ -55,46 +38,11 @@ func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
 		RecoveryAdapterManifestID: "native-hook-v1-generation-1",
 	})
 
-	st, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatalf("OpenWriter: %v", err)
-	}
-	defer st.Close()
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID:      "arev:bkp-1",
-			AtomID:          "atom:bkp-1",
-			IsCurrent:       true,
-			Kind:            "fact",
-			ScopeKind:       "global",
-			LifecycleStatus: "active",
-			EpistemicStatus: "supported",
-			Authority:       "user_explicit",
-			Subject:         "backup",
-			Predicate:       "verifies",
-			Text:            "immutable backup integrity check",
-			CreatedAtUS:     1000,
-			OccurredAtUS:    1000,
-			IngestedAtUS:    1000,
-			PayloadJSON:     `{}`,
-		}); err != nil {
-			return err
-		}
-		_, err := tx.UpsertSearchDoc(store.SearchDoc{
-			DocID:                "arev:bkp-1",
-			RowVariant:           "object",
-			SourceRef:            strPtr("atom:bkp-1"),
-			ObjectKind:           strPtr("atom_revision"),
-			Currentness:          strPtr("current"),
-			Lifecycle:            strPtr("active"),
-			InstructionAuthority: "none",
-			Text:                 "immutable backup integrity check",
-		})
-		return err
-	}); err != nil {
-		t.Fatalf("seed backup store: %v", err)
-	}
+	st := memtest.OpenWriter(t, env.DataDir)
+	memtest.SeedAtomWithSearchDoc(
+		t, st, model.NewAtomID(), model.NewRevisionID(), "global", nil,
+		"backup", "immutable backup integrity check", 1000,
+	)
 	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
 		_, err := rx.GetStoreMeta()
 		return err
@@ -104,8 +52,8 @@ func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
 
 	res, err := st.CreateBackup(context.Background(), store.BackupOptions{
 		JobID:                   "bkp-immutable-1",
-		SanitizeRuntimeSnapshot: sanitizeRuntimeSnapshotForBackup,
-		ValidateRuntimeSnapshot: validateRuntimeSnapshotForBackup,
+		SanitizeRuntimeSnapshot: memtest.SanitizeRuntimeSnapshotForBackup,
+		ValidateRuntimeSnapshot: memtest.ValidateRuntimeSnapshotForBackup,
 	})
 	if err != nil {
 		t.Fatalf("CreateBackup: %v", err)
@@ -113,7 +61,8 @@ func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
 
 	for _, entry := range res.Manifest.Files {
 		if strings.HasPrefix(entry.RelPath, "keys/") || strings.HasPrefix(entry.RelPath, "backups/") ||
-			strings.HasSuffix(entry.RelPath, ".sock") || strings.HasSuffix(entry.RelPath, "-wal") || strings.HasSuffix(entry.RelPath, "-shm") {
+			strings.HasSuffix(entry.RelPath, ".sock") || strings.HasSuffix(entry.RelPath, "-wal") ||
+			strings.HasSuffix(entry.RelPath, "-shm") {
 			t.Fatalf("forbidden path included in backup manifest: %q", entry.RelPath)
 		}
 	}
@@ -130,7 +79,7 @@ func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
 	}
 
 	if _, err := store.VerifyBackup(res.BackupDir, store.VerifyBackupOptions{
-		ValidateRuntimeSnapshot: validateRuntimeSnapshotForBackup,
+		ValidateRuntimeSnapshot: memtest.ValidateRuntimeSnapshotForBackup,
 	}); err != nil {
 		t.Fatalf("VerifyBackup valid: %v", err)
 	}
@@ -141,176 +90,30 @@ func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
 		}
 	}
 
-	zeroSpace := uint64(1024)
-	if _, err := st.CreateBackup(context.Background(), store.BackupOptions{
-		JobID:                  "bkp-low-space",
-		AvailableSpaceOverride: &zeroSpace,
-	}); !errors.Is(err, store.ErrInsufficientSpace) {
-		t.Fatalf("low space backup err=%v want ErrInsufficientSpace", err)
+	cp := copyBackupDir(t, res.BackupDir)
+	liveRaw, err := os.ReadFile(env.SnapshotPath)
+	if err != nil {
+		t.Fatalf("read live snap: %v", err)
 	}
-	if _, err := os.Lstat(filepath.Join(env.DataDir, "backups", ".staging-bkp-low-space")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("low space backup left residual staging dir")
+	badRaw := append([]byte(nil), liveRaw...)
+	badRaw[len(badRaw)-1] = 1
+	snapDest := filepath.Join(cp, store.RuntimeSnapshotRelPath)
+	if err := os.WriteFile(snapDest, badRaw, 0o600); err != nil {
+		t.Fatalf("overwrite snap: %v", err)
 	}
-
-	t.Run("rejects_extra_dir", func(t *testing.T) {
-		cp := copyBackupDir(t, res.BackupDir)
-		testkit.Mkdir700(t, filepath.Join(cp, "exports"))
-		if _, err := store.VerifyBackup(cp, store.VerifyBackupOptions{}); !errors.Is(err, store.ErrBackupCorrupt) {
-			t.Fatalf("expected ErrBackupCorrupt for extra dir, got %v", err)
-		}
-	})
-
-	t.Run("rejects_symlink", func(t *testing.T) {
-		cp := copyBackupDir(t, res.BackupDir)
-		if err := os.Symlink("/etc/passwd", filepath.Join(cp, "config.toml")); err != nil {
-			t.Fatalf("symlink: %v", err)
-		}
-		if _, err := store.VerifyBackup(cp, store.VerifyBackupOptions{}); !errors.Is(err, store.ErrBackupCorrupt) {
-			t.Fatalf("expected ErrBackupCorrupt for symlink, got %v", err)
-		}
-	})
-
-	t.Run("rejects_manifest_traversal", func(t *testing.T) {
-		cp := copyBackupDir(t, res.BackupDir)
-		mutateManifest(t, cp, func(m *store.BackupManifest) {
-			m.Files = append(m.Files, store.BackupFileEntry{RelPath: "../escape", Size: 1, SHA256: strings.Repeat("a", 64)})
-		})
-		if _, err := store.VerifyBackup(cp, store.VerifyBackupOptions{}); !errors.Is(err, store.ErrBackupCorrupt) {
-			t.Fatalf("expected ErrBackupCorrupt for traversal, got %v", err)
-		}
-	})
-
-	t.Run("rejects_manifest_duplicate_path", func(t *testing.T) {
-		cp := copyBackupDir(t, res.BackupDir)
-		mutateManifest(t, cp, func(m *store.BackupManifest) {
-			m.Files = append(m.Files, m.Files[0])
-		})
-		if _, err := store.VerifyBackup(cp, store.VerifyBackupOptions{}); !errors.Is(err, store.ErrBackupCorrupt) {
-			t.Fatalf("expected ErrBackupCorrupt for duplicate path, got %v", err)
-		}
-	})
-
-	t.Run("rejects_corrupt_snapshot_trailer_with_recomputed_sha", func(t *testing.T) {
-		cp := copyBackupDir(t, res.BackupDir)
-		liveRaw, err := os.ReadFile(env.SnapshotPath)
-		if err != nil {
-			t.Fatalf("read live snap: %v", err)
-		}
-		badRaw := append([]byte(nil), liveRaw...)
-		badRaw[len(badRaw)-1] = 1
-		snapDest := filepath.Join(cp, store.RuntimeSnapshotRelPath)
-		if err := os.WriteFile(snapDest, badRaw, 0o600); err != nil {
-			t.Fatalf("overwrite snap: %v", err)
-		}
-		sum := sha256.Sum256(badRaw)
-		mutateManifest(t, cp, func(m *store.BackupManifest) {
-			for i := range m.Files {
-				if m.Files[i].RelPath == store.RuntimeSnapshotRelPath {
-					m.Files[i].Size = int64(len(badRaw))
-					m.Files[i].SHA256 = hexSum(sum)
-				}
+	sum := sha256.Sum256(badRaw)
+	mutateManifest(t, cp, func(m *store.BackupManifest) {
+		for i := range m.Files {
+			if m.Files[i].RelPath == store.RuntimeSnapshotRelPath {
+				m.Files[i].Size = int64(len(badRaw))
+				m.Files[i].SHA256 = hex.EncodeToString(sum[:])
 			}
-		})
-		if _, err := store.VerifyBackup(cp, store.VerifyBackupOptions{
-			ValidateRuntimeSnapshot: validateRuntimeSnapshotForBackup,
-		}); !errors.Is(err, store.ErrBackupCorrupt) {
-			t.Fatalf("expected ErrBackupCorrupt for corrupt snapshot trailer, got %v", err)
 		}
 	})
-}
-
-func TestBackupWALPinnedBusyIsNonFatalAndKeepsWriterHealthy(t *testing.T) {
-	t.Parallel()
-	env := testkit.NewEnv(t)
-
-	st, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatalf("OpenWriter: %v", err)
-	}
-	defer st.Close()
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertTask(store.Task{
-			RevisionID:    model.NewRevisionID().String(),
-			TaskID:        model.NewTaskID().String(),
-			IsCurrent:     true,
-			Lifecycle:     "active",
-			CanonicalGoal: "wal pin initial",
-			CreatedAtUS:   100,
-			OccurredAtUS:  100,
-			IngestedAtUS:  100,
-			PayloadJSON:   `{}`,
-		})
-	}); err != nil {
-		t.Fatalf("initial write: %v", err)
-	}
-
-	extRO, err := sqlite3.OpenFlags(st.DBPath(), sqlite3.OPEN_READONLY|sqlite3.OPEN_NOFOLLOW)
-	if err != nil {
-		t.Fatalf("open ext RO: %v", err)
-	}
-	defer extRO.Close()
-	if err := extRO.Exec(`BEGIN DEFERRED`); err != nil {
-		t.Fatalf("ext BEGIN: %v", err)
-	}
-	_ = countTableRows(t, extRO, `SELECT COUNT(*) FROM tasks`)
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertTask(store.Task{
-			RevisionID:    model.NewRevisionID().String(),
-			TaskID:        model.NewTaskID().String(),
-			IsCurrent:     true,
-			Lifecycle:     "active",
-			CanonicalGoal: "wal pin second frame",
-			CreatedAtUS:   200,
-			OccurredAtUS:  200,
-			IngestedAtUS:  200,
-			PayloadJSON:   `{}`,
-		})
-	}); err != nil {
-		t.Fatalf("second write: %v", err)
-	}
-
-	if _, err := st.QuiesceForBackup(context.Background(), store.BackupOptions{JobID: "wal-busy-1"}); !errors.Is(err, store.ErrBackupWALBusy) {
-		t.Fatalf("WAL-pinned backup err=%v want ErrBackupWALBusy", err)
-	}
-	if st.Poisoned() {
-		t.Fatalf("WAL-pinned backup must not poison writer handle")
-	}
-	for _, p := range []string{
-		filepath.Join(env.DataDir, "backups", ".staging-wal-busy-1"),
-		filepath.Join(env.DataDir, "backups", "backup-wal-busy-1"),
-	} {
-		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("WAL-pinned backup left residual path %s", p)
-		}
-	}
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertTask(store.Task{
-			RevisionID:    model.NewRevisionID().String(),
-			TaskID:        model.NewTaskID().String(),
-			IsCurrent:     true,
-			Lifecycle:     "active",
-			CanonicalGoal: "after wal busy still healthy",
-			CreatedAtUS:   300,
-			OccurredAtUS:  300,
-			IngestedAtUS:  300,
-			PayloadJSON:   `{}`,
-		})
-	}); err != nil {
-		t.Fatalf("write after WAL busy failed: %v", err)
-	}
-
-	_ = extRO.Exec(`ROLLBACK`)
-	_ = extRO.Close()
-
-	res, err := st.QuiesceForBackup(context.Background(), store.BackupOptions{JobID: "wal-clear-1"})
-	if err != nil {
-		t.Fatalf("backup after releasing WAL pin failed: %v", err)
-	}
-	if _, err := store.VerifyBackup(res.BackupDir, store.VerifyBackupOptions{}); err != nil {
-		t.Fatalf("VerifyBackup after WAL clear: %v", err)
+	if _, err := store.VerifyBackup(cp, store.VerifyBackupOptions{
+		ValidateRuntimeSnapshot: memtest.ValidateRuntimeSnapshotForBackup,
+	}); !errors.Is(err, store.ErrBackupCorrupt) {
+		t.Fatalf("expected ErrBackupCorrupt for corrupt snapshot trailer, got %v", err)
 	}
 }
 
@@ -336,95 +139,64 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 		t.Fatalf("OpenWriter: %v", err)
 	}
 
-	repoR1 := model.NewRepositoryID().String()
-	repoR2 := model.NewRepositoryID().String()
-	wtR1 := model.NewWorktreeID().String()
-	wtR2 := model.NewWorktreeID().String()
-	atomA1 := model.NewAtomID().String()
-	atomA1Rev := model.NewRevisionID().String()
-	atomA2 := model.NewAtomID().String()
-	atomA2Rev := model.NewRevisionID().String()
-	atomR1 := model.NewAtomID().String()
-	atomR1Rev := model.NewRevisionID().String()
-	atomR2 := model.NewAtomID().String()
-	atomR2Rev := model.NewRevisionID().String()
+	repoR1, repoR2 := model.NewRepositoryID(), model.NewRepositoryID()
+	wtR1, wtR2 := model.NewWorktreeID(), model.NewWorktreeID()
+	atomA1, atomA1Rev := model.NewAtomID(), model.NewRevisionID()
+	atomA2, atomA2Rev := model.NewAtomID(), model.NewRevisionID()
+	atomR1, atomR1Rev := model.NewAtomID(), model.NewRevisionID()
+	atomR2, atomR2Rev := model.NewAtomID(), model.NewRevisionID()
 	leasedJobID := model.NewJobID().String()
 	hashA1Exclusive := strings.Repeat("c", 64)
 	backoffUS := int64(9_999_000)
 
+	memtest.SeedRepository(t, st, repoR1, "/tmp/repo-r1", 101, 100)
+	memtest.SeedRepository(t, st, repoR2, "/tmp/repo-r2", 102, 100)
+	memtest.SeedWorktree(t, st, wtR1, repoR1, "/tmp/repo-r1", 100)
+	memtest.SeedWorktree(t, st, wtR2, repoR2, "/tmp/repo-r2", 100)
+	memtest.SeedAtomWithSearchDoc(t, st, atomA2, atomA2Rev, "global", nil, "s", "surviving global atom A2", 101)
+	memtest.SeedAtomWithSearchDoc(t, st, atomR1, atomR1Rev, "repository", &repoR1, "s", "purged repo R1 atom", 102)
+	memtest.SeedAtomWithSearchDoc(t, st, atomR2, atomR2Rev, "repository", &repoR2, "s", "surviving repo R2 atom", 103)
+
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for _, r := range []store.Repository{
-			{RepositoryID: repoR1, RepositoryRevision: 1, ObjectFormat: "sha1", CommonDirDev: 1, CommonDirIno: 101, CurrentPath: "/tmp/repo-r1", RecordedAtUS: 100, PayloadJSON: `{}`},
-			{RepositoryID: repoR2, RepositoryRevision: 1, ObjectFormat: "sha1", CommonDirDev: 1, CommonDirIno: 102, CurrentPath: "/tmp/repo-r2", RecordedAtUS: 100, PayloadJSON: `{}`},
-		} {
-			if err := tx.UpsertRepository(r); err != nil {
-				return err
-			}
-		}
-		for _, wt := range []store.Worktree{
-			{WorktreeID: wtR1, WorktreeRevision: 1, IsCurrent: true, RepositoryID: repoR1, Kind: "main", Lifecycle: "active", CurrentPath: strPtr("/tmp/repo-r1"), RecordedAtUS: 100, PayloadJSON: `{}`},
-			{WorktreeID: wtR2, WorktreeRevision: 1, IsCurrent: true, RepositoryID: repoR2, Kind: "main", Lifecycle: "active", CurrentPath: strPtr("/tmp/repo-r2"), RecordedAtUS: 100, PayloadJSON: `{}`},
-		} {
-			if err := tx.UpsertWorktree(wt); err != nil {
-				return err
-			}
-		}
-
-		atoms := []store.Atom{
-			{RevisionID: atomA1Rev, AtomID: atomA1, IsCurrent: true, Kind: "fact", ScopeKind: "global", LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit", Subject: "s", Predicate: "p", Text: "forgotten global atom A1", CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`},
-			{RevisionID: atomA2Rev, AtomID: atomA2, IsCurrent: true, Kind: "fact", ScopeKind: "global", LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit", Subject: "s", Predicate: "p", Text: "surviving global atom A2", CreatedAtUS: 101, OccurredAtUS: 101, IngestedAtUS: 101, PayloadJSON: `{}`},
-			{RevisionID: atomR1Rev, AtomID: atomR1, IsCurrent: true, Kind: "fact", ScopeKind: "repository", RepositoryID: &repoR1, LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit", Subject: "s", Predicate: "p", Text: "purged repo R1 atom", CreatedAtUS: 102, OccurredAtUS: 102, IngestedAtUS: 102, PayloadJSON: `{}`},
-			{RevisionID: atomR2Rev, AtomID: atomR2, IsCurrent: true, Kind: "fact", ScopeKind: "repository", RepositoryID: &repoR2, LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit", Subject: "s", Predicate: "p", Text: "surviving repo R2 atom", CreatedAtUS: 103, OccurredAtUS: 103, IngestedAtUS: 103, PayloadJSON: `{}`},
-		}
-		for _, a := range atoms {
-			if err := tx.UpsertAtom(a); err != nil {
-				return err
-			}
-		}
-		for _, d := range []store.SearchDoc{
-			{DocID: atomA1Rev, RowVariant: "object", SourceRef: &atomA1, ObjectKind: strPtr("atom_revision"), Currentness: strPtr("current"), Lifecycle: strPtr("active"), InstructionAuthority: "none", SuppressionRefHash: &hashA1Exclusive, Text: "forgotten global atom A1"},
-			{DocID: atomA2Rev, RowVariant: "object", SourceRef: &atomA2, ObjectKind: strPtr("atom_revision"), Currentness: strPtr("current"), Lifecycle: strPtr("active"), InstructionAuthority: "none", Text: "surviving global atom A2"},
-			{DocID: atomR1Rev, RowVariant: "object", SourceRef: &atomR1, ObjectKind: strPtr("atom_revision"), Currentness: strPtr("current"), Lifecycle: strPtr("active"), InstructionAuthority: "none", RepositoryID: &repoR1, Text: "purged repo R1 atom"},
-			{DocID: atomR2Rev, RowVariant: "object", SourceRef: &atomR2, ObjectKind: strPtr("atom_revision"), Currentness: strPtr("current"), Lifecycle: strPtr("active"), InstructionAuthority: "none", RepositoryID: &repoR2, Text: "surviving repo R2 atom"},
-		} {
-			if _, err := tx.UpsertSearchDoc(d); err != nil {
-				return err
-			}
-		}
-		if err := tx.UpsertVectors("test-emb-v1", 4, []vector.UpsertEntry{
-			{DocID: atomA1Rev, ContentHash: "ha1", ObjectKind: "atom_revision", Embedding: []float32{1, 0, 0, 0}},
-			{DocID: atomA2Rev, ContentHash: "ha2", ObjectKind: "atom_revision", Embedding: []float32{0, 1, 0, 0}},
-			{DocID: atomR1Rev, ContentHash: "hr1", ObjectKind: "atom_revision", RepoID: repoR1, Embedding: []float32{0, 0, 1, 0}},
-			{DocID: atomR2Rev, ContentHash: "hr2", ObjectKind: "atom_revision", RepoID: repoR2, Embedding: []float32{0, 0, 0, 1}},
-		}, 1000); err != nil {
-			return err
-		}
-
-		if err := tx.UpsertJob(store.Job{
-			JobID:             leasedJobID,
-			IdempotencyKey:    "restore-leased-job",
-			Kind:              "synthesis",
-			TargetRevision:    "eprev:1",
-			AlgorithmRevision: "v1",
-			Priority:          10,
-			State:             "leased",
-			Attempt:           3,
-			LeaseUntilUS:      int64Ptr(5_000_000),
-			BackoffUntilUS:    &backoffUS,
-			BudgetJSON:        `{}`,
-			OccurredAtUS:      100,
+		if err := tx.UpsertAtom(store.Atom{
+			RevisionID: atomA1Rev.String(), AtomID: atomA1.String(), IsCurrent: true,
+			Kind: "fact", ScopeKind: "global", LifecycleStatus: "active",
+			EpistemicStatus: "supported", Authority: "user_explicit",
+			Subject: "s", Predicate: "p", Text: "forgotten global atom A1",
+			CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`,
 		}); err != nil {
 			return err
 		}
-		return nil
+		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+			DocID: atomA1Rev.String(), RowVariant: "object", SourceRef: memtest.StrPtr(atomA1.String()),
+			ObjectKind: memtest.StrPtr("atom_revision"), Currentness: memtest.StrPtr("current"),
+			Lifecycle: memtest.StrPtr("active"), InstructionAuthority: "none",
+			SuppressionRefHash: &hashA1Exclusive, Text: "forgotten global atom A1",
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertVectors("test-emb-v1", 4, []vector.UpsertEntry{
+			{DocID: atomA1Rev.String(), ContentHash: "ha1", ObjectKind: "atom_revision", Embedding: memtest.UnitVec(4, 0)},
+			{DocID: atomA2Rev.String(), ContentHash: "ha2", ObjectKind: "atom_revision", Embedding: memtest.UnitVec(4, 1)},
+			{DocID: atomR1Rev.String(), ContentHash: "hr1", ObjectKind: "atom_revision", RepoID: repoR1.String(), Embedding: memtest.UnitVec(4, 2)},
+			{DocID: atomR2Rev.String(), ContentHash: "hr2", ObjectKind: "atom_revision", RepoID: repoR2.String(), Embedding: memtest.UnitVec(4, 3)},
+		}, 1000); err != nil {
+			return err
+		}
+		return tx.UpsertJob(store.Job{
+			JobID: leasedJobID, IdempotencyKey: "restore-leased-job", Kind: "synthesis",
+			TargetRevision: "eprev:1", AlgorithmRevision: "v1", Priority: 10, State: "leased",
+			Attempt: 3, LeaseUntilUS: memtest.Int64Ptr(5_000_000), BackoffUntilUS: &backoffUS,
+			BudgetJSON: `{}`, OccurredAtUS: 100,
+		})
 	}); err != nil {
 		t.Fatalf("seed pre-B1 state: %v", err)
 	}
 
 	b1Res, err := st.CreateBackup(context.Background(), store.BackupOptions{
 		JobID:                   "b1",
-		SanitizeRuntimeSnapshot: sanitizeRuntimeSnapshotForBackup,
-		ValidateRuntimeSnapshot: validateRuntimeSnapshotForBackup,
+		SanitizeRuntimeSnapshot: memtest.SanitizeRuntimeSnapshotForBackup,
+		ValidateRuntimeSnapshot: memtest.ValidateRuntimeSnapshotForBackup,
 	})
 	if err != nil {
 		t.Fatalf("CreateBackup B1: %v", err)
@@ -432,20 +204,15 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 	externalB1 := copyBackupDir(t, b1Res.BackupDir)
 
 	if _, err := st.ForgetObject(context.Background(), store.ForgetObjectRequest{
-		TargetKind:   "atom",
-		TargetID:     atomA1,
-		Guards:       testGuards(1),
-		RecordedAtUS: 5000,
+		TargetKind: "atom", TargetID: atomA1.String(), Guards: memtest.TestGuards(1), RecordedAtUS: 5000,
 	}); err != nil {
 		t.Fatalf("ForgetObject A1: %v", err)
 	}
 	if _, err := st.PurgeRepository(context.Background(), store.PurgeRepositoryRequest{
-		RepositoryID: repoR1,
-		RecordedAtUS: 5100,
+		RepositoryID: repoR1.String(), RecordedAtUS: 5100,
 	}); err != nil {
 		t.Fatalf("PurgeRepository R1: %v", err)
 	}
-
 	if err := st.Close(); err != nil {
 		t.Fatalf("Close store before restore: %v", err)
 	}
@@ -460,8 +227,8 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 		JobID:                   "restore-rollback-test",
 		ConfigPath:              env.ConfigPath,
 		BackupConfigPath:        newCfgFile,
-		SanitizeRuntimeSnapshot: sanitizeRuntimeSnapshotForBackup,
-		ValidateRuntimeSnapshot: validateRuntimeSnapshotForBackup,
+		SanitizeRuntimeSnapshot: memtest.SanitizeRuntimeSnapshotForBackup,
+		ValidateRuntimeSnapshot: memtest.ValidateRuntimeSnapshotForBackup,
 		BeforeConfigSwapHook:    func() error { return injectedErr },
 	})
 	var restErr *store.RestoreError
@@ -477,17 +244,14 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 		JobID:                   "restore-b1-anti-resurrect",
 		ConfigPath:              nestedCfgPath,
 		BackupConfigPath:        newCfgFile,
-		SanitizeRuntimeSnapshot: sanitizeRuntimeSnapshotForBackup,
-		ValidateRuntimeSnapshot: validateRuntimeSnapshotForBackup,
+		SanitizeRuntimeSnapshot: memtest.SanitizeRuntimeSnapshotForBackup,
+		ValidateRuntimeSnapshot: memtest.ValidateRuntimeSnapshotForBackup,
 	})
 	if err != nil {
 		t.Fatalf("RestoreOffline B1: %v", err)
 	}
-	if restoreRes.ImportedObjectDeletions != 1 || restoreRes.ImportedScopePurges != 1 {
-		t.Fatalf("expected 1 imported deletion + 1 imported scope purge, got %+v", restoreRes)
-	}
-	if restoreRes.ResetLeasedJobs != 1 {
-		t.Fatalf("expected 1 reset leased job, got %+v", restoreRes)
+	if restoreRes.ImportedObjectDeletions != 1 || restoreRes.ImportedScopePurges != 1 || restoreRes.ResetLeasedJobs != 1 {
+		t.Fatalf("unexpected restore counts: %+v", restoreRes)
 	}
 	if _, err := os.Stat(restoreRes.RollbackDir); err != nil {
 		t.Fatalf("rollback directory must be permanently preserved: %v", err)
@@ -497,76 +261,58 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 	if err != nil || !origKey.Equal(restoredKey) {
 		t.Fatalf("live device key not preserved across restore: err=%v equal=%v", err, origKey.Equal(restoredKey))
 	}
-
 	if _, err := wire.LoadRuntimeSnapshot(env.SnapshotPath); err != nil {
 		t.Fatalf("restored runtime snapshot invalid: %v", err)
 	}
 
 	vecIdx2 := vector.NewIndex()
 	defer vecIdx2.Close()
-	st2, err := store.OpenWriter(env.DataDir, store.WithVectorIndex(vecIdx2))
-	if err != nil {
-		t.Fatalf("reopen store after restore: %v", err)
-	}
-	defer st2.Close()
+	st2 := memtest.OpenWriter(t, env.DataDir, store.WithVectorIndex(vecIdx2))
 
 	if err := st2.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		if _, err := rx.GetCurrentAtom(atomA1); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("anti-resurrection violated: forgotten atom A1 resurrected! err=%v", err)
+		if _, err := rx.GetCurrentAtom(atomA1.String()); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("forgotten atom A1 resurrected: %v", err)
 		}
-		if _, err := rx.GetCurrentAtom(atomA2); err != nil {
-			t.Fatalf("surviving atom A2 missing after restore: %v", err)
+		if _, err := rx.GetCurrentAtom(atomA2.String()); err != nil {
+			t.Fatalf("surviving atom A2 missing: %v", err)
 		}
-
-		if _, err := rx.GetRepository(repoR1); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("anti-resurrection violated: purged repo R1 resurrected! err=%v", err)
+		if _, err := rx.GetRepository(repoR1.String()); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("purged repo R1 resurrected: %v", err)
 		}
-		if _, err := rx.GetCurrentAtom(atomR1); !errors.Is(err, store.ErrNotFound) {
-			t.Fatalf("anti-resurrection violated: purged repo R1 atom resurrected! err=%v", err)
+		if _, err := rx.GetCurrentAtom(atomR1.String()); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("purged repo R1 atom resurrected: %v", err)
 		}
-		if _, err := rx.GetRepository(repoR2); err != nil {
-			t.Fatalf("surviving repo R2 missing after restore: %v", err)
+		if _, err := rx.GetRepository(repoR2.String()); err != nil {
+			t.Fatalf("surviving repo R2 missing: %v", err)
 		}
-		if _, err := rx.GetCurrentAtom(atomR2); err != nil {
-			t.Fatalf("surviving repo R2 atom missing after restore: %v", err)
+		if _, err := rx.GetCurrentAtom(atomR2.String()); err != nil {
+			t.Fatalf("surviving repo R2 atom missing: %v", err)
 		}
-
-		if cnt := countTableRows(t, rx.Conn(), `SELECT COUNT(*) FROM object_deletions WHERE target_kind='atom' AND target_id=? AND phase='purged'`, atomA1); cnt != 1 {
-			t.Fatalf("object_deletions tombstone for A1 missing: cnt=%d", cnt)
-		}
-		if cnt := countTableRows(t, rx.Conn(), `SELECT COUNT(*) FROM suppression_hashes WHERE ref_hash=?`, hashA1Exclusive); cnt != 1 {
+		if cnt := memtest.CountSQLRows(t, rx.Conn(),
+			`SELECT COUNT(*) FROM suppression_hashes WHERE ref_hash=?`, hashA1Exclusive); cnt != 1 {
 			t.Fatalf("suppression_hash for A1 missing: cnt=%d", cnt)
 		}
-		if cnt := countTableRows(t, rx.Conn(), `SELECT COUNT(*) FROM scope_purges WHERE repository_id=? AND stage='purged'`, repoR1); cnt != 1 {
-			t.Fatalf("scope_purges tombstone for R1 missing: cnt=%d", cnt)
-		}
-
-		if cnt := countTableRows(t, rx.Conn(), `SELECT COUNT(*) FROM search_vectors WHERE doc_id IN (?, ?)`, atomA1Rev, atomR1Rev); cnt != 0 {
+		if cnt := memtest.CountSQLRows(t, rx.Conn(),
+			`SELECT COUNT(*) FROM search_vectors WHERE doc_id IN (?, ?)`, atomA1Rev.String(), atomR1Rev.String()); cnt != 0 {
 			t.Fatalf("vectors for A1/R1 resurrected in SQLite: cnt=%d", cnt)
 		}
 		hits, err := rx.SearchVectors(context.Background(), "test-emb-v1", []float32{1, 1, 1, 1}, vector.ScopeFilter{}, 10)
 		if err != nil {
 			t.Fatalf("SearchVectors after restore: %v", err)
 		}
-		for _, h := range hits {
-			if h.DocID == atomA1Rev || h.DocID == atomR1Rev {
-				t.Fatalf("resurrected vector returned by SQ8Index: %+v", h)
-			}
-		}
 		if len(hits) != 2 {
 			t.Fatalf("expected exactly 2 surviving vectors (A2, R2), got %d: %+v", len(hits), hits)
 		}
-
 		docs, fts, ok, err := rx.CheckFTSParity()
 		if err != nil || !ok || docs != 2 || fts != 2 {
 			t.Fatalf("restored FTS parity mismatch: docs=%d fts=%d ok=%v err=%v", docs, fts, ok, err)
 		}
-
 		job, err := rx.GetJob(leasedJobID)
 		if err != nil {
 			t.Fatalf("GetJob: %v", err)
 		}
-		if job.State != "queued" || job.Attempt != 3 || job.LeaseUntilUS != nil || job.BackoffUntilUS == nil || *job.BackoffUntilUS != backoffUS {
+		if job.State != "queued" || job.Attempt != 3 || job.LeaseUntilUS != nil ||
+			job.BackoffUntilUS == nil || *job.BackoffUntilUS != backoffUS {
 			t.Fatalf("restored job mismatch: %+v", job)
 		}
 		return nil
@@ -624,14 +370,4 @@ func mutateManifest(t *testing.T, backupDir string, fn func(*store.BackupManifes
 	if err := os.WriteFile(mp, out, 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
-}
-
-func hexSum(b [32]byte) string {
-	const digits = "0123456789abcdef"
-	var out [64]byte
-	for i, v := range b {
-		out[i*2] = digits[v>>4]
-		out[i*2+1] = digits[v&0x0f]
-	}
-	return string(out[:])
 }

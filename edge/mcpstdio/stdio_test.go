@@ -28,10 +28,9 @@ import (
 )
 
 const (
-	testWS      = "repo:019c0000-0000-7000-8000-000000000001"
-	testRev1    = "019c0000-0000-7000-8000-000000000001"
-	testRev2    = "019c0000-0000-7000-8000-000000000002"
-	testProcRef = "procedure:019c0000-0000-7000-8000-0000000000aa"
+	testWS   = "repo:019c0000-0000-7000-8000-000000000001"
+	testRev1 = "019c0000-0000-7000-8000-000000000001"
+	testRev2 = "019c0000-0000-7000-8000-000000000002"
 )
 
 var (
@@ -73,15 +72,10 @@ func compiledMCPBinary(t *testing.T) string {
 	return mcpBinPath
 }
 
-type mcpHarness struct {
-	root   string
-	data   string
-	config string
-}
+type mcpHarness struct{ root, data, config string }
 
 func newMCPHarness(t *testing.T) *mcpHarness {
 	t.Helper()
-
 	root, err := os.MkdirTemp("/tmp", "et-m-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -94,18 +88,17 @@ func newMCPHarness(t *testing.T) *mcpHarness {
 
 	data := filepath.Join(root, "data")
 	cfg := filepath.Join(root, "config.toml")
-	tomlSrc := fmt.Sprintf("config_version = 1\n[runtime]\ndata_dir = %q\n", data)
-	if err := os.WriteFile(cfg, []byte(tomlSrc), 0o600); err != nil {
+	if err := os.WriteFile(cfg, []byte(fmt.Sprintf("config_version = 1\n[runtime]\ndata_dir = %q\n", data)), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	return &mcpHarness{root: root, data: data, config: cfg}
 }
 
-func (h *mcpHarness) startUDS(t *testing.T, buildID string, handler ipc.CommandHandler) *ipc.LocalServer {
+func (h *mcpHarness) startUDS(t *testing.T, buildID string, handler ipc.CommandHandler) func() {
 	t.Helper()
 	srv, err := ipc.BindServer(h.data, ipc.DefaultServerOptions(buildID))
 	if err != nil {
-		t.Fatalf("BindServer: %v", err)
+		t.Fatalf("BindServer(%s): %v", buildID, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -113,25 +106,36 @@ func (h *mcpHarness) startUDS(t *testing.T, buildID string, handler ipc.CommandH
 		_ = srv.Serve(ctx, handler)
 		close(done)
 	}()
-	t.Cleanup(func() {
-		cancel()
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Errorf("UDS server did not shut down in time")
-		}
+	var once sync.Once
+	stop := func() {
+		once.Do(func() {
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(3 * time.Second):
+				t.Errorf("UDS server %s did not shut down in time", buildID)
+			}
+		})
+	}
+	t.Cleanup(stop)
+	return stop
+}
+
+func (h *mcpHarness) newServer() *mcpstdio.Server {
+	return mcpstdio.NewServer(mcpstdio.Options{
+		SocketPath:   filepath.Join(h.data, ipc.SocketRelPath),
+		ClientCwd:    h.root,
+		BuildVersion: buildinfo.Version,
+		FrameTimeout: 2 * time.Second,
 	})
-	return srv
 }
 
 func (h *mcpHarness) runBinaryStdio(t *testing.T, payload string) []any {
 	t.Helper()
-	bin := compiledMCPBinary(t)
-	cmd := exec.Command(bin, "--config", h.config, "--mcp")
+	cmd := exec.Command(compiledMCPBinary(t), "--config", h.config, "--mcp")
 	cmd.Stdin = strings.NewReader(payload)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("evertrace-mcp failed: %v\nstderr=%s", err, stderr.String())
 	}
@@ -141,20 +145,20 @@ func (h *mcpHarness) runBinaryStdio(t *testing.T, payload string) []any {
 	return parseJSONLines(t, stdout.String())
 }
 
-func (h *mcpHarness) runInProcStdio(t *testing.T, payload string) []any {
+func (h *mcpHarness) runInProcStdioRaw(t *testing.T, payload string) []byte {
 	t.Helper()
-	srv := mcpstdio.NewServer(mcpstdio.Options{
-		SocketPath:   filepath.Join(h.data, ipc.SocketRelPath),
-		ClientCwd:    h.root,
-		BuildVersion: buildinfo.Version,
-		FrameTimeout: 2 * time.Second,
-	})
+	srv := h.newServer()
 	defer srv.Close()
 	var stdout bytes.Buffer
 	if err := srv.Serve(context.Background(), strings.NewReader(payload), &stdout); err != nil {
 		t.Fatalf("Server.Serve: %v", err)
 	}
-	return parseJSONLines(t, stdout.String())
+	return stdout.Bytes()
+}
+
+func (h *mcpHarness) runInProcStdio(t *testing.T, payload string) []any {
+	t.Helper()
+	return parseJSONLines(t, string(h.runInProcStdioRaw(t, payload)))
 }
 
 func parseJSONLines(t *testing.T, text string) []any {
@@ -186,41 +190,38 @@ func formatLines(items ...any) string {
 	return b.String()
 }
 
-func jsonrpcInit(version, client string) map[string]any {
-	return map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "initialize",
-		"params": map[string]any{
-			"protocolVersion": version,
-			"clientInfo":      map[string]any{"name": client, "version": "1"},
-			"capabilities":    map[string]any{},
-		},
+func jsonrpcReq(id any, method string, params any) map[string]any {
+	m := map[string]any{"jsonrpc": "2.0", "method": method}
+	if id != nil {
+		m["id"] = id
 	}
+	if params != nil {
+		m["params"] = params
+	}
+	return m
 }
 
-func jsonrpcInitialized() map[string]any {
-	return map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}
+func jsonrpcInit(version, client string) map[string]any {
+	return jsonrpcReq(1, "initialize", map[string]any{
+		"protocolVersion": version,
+		"clientInfo":      map[string]any{"name": client, "version": "1"},
+		"capabilities":    map[string]any{},
+	})
+}
+
+func jsonrpcInitialized() map[string]any { return jsonrpcReq(nil, "notifications/initialized", nil) }
+
+func jsonrpcToolCallArgs(id int, name string, args any) map[string]any {
+	return jsonrpcReq(id, "tools/call", map[string]any{"name": name, "arguments": args})
 }
 
 func jsonrpcToolCall(id int, action, input string, refs []string) map[string]any {
 	if refs == nil {
 		refs = []string{}
 	}
-	return map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name": "evertrace",
-			"arguments": map[string]any{
-				"action":    action,
-				"workspace": testWS,
-				"input":     input,
-				"refs":      refs,
-			},
-		},
-	}
+	return jsonrpcToolCallArgs(id, "evertrace", map[string]any{
+		"action": action, "workspace": testWS, "input": input, "refs": refs,
+	})
 }
 
 func revForInput(input string) string {
@@ -230,34 +231,21 @@ func revForInput(input string) string {
 	return testRev1
 }
 
-func procedureItemWithTracking(objectRef *string, rev, text string, usageTracked bool) ipc.McpItem {
-	deferApp := "defer"
-	authNone := "none"
+func procedureItem(rev, text string) ipc.McpItem {
+	deferApp, authNone := "defer", "none"
 	payload, err := json.Marshal(struct {
 		Title        string `json:"title"`
 		UsageTracked bool   `json:"usage_tracked"`
-	}{
-		Title:        text,
-		UsageTracked: usageTracked,
-	})
+	}{Title: text, UsageTracked: true})
 	if err != nil {
 		panic(err)
 	}
 	body := string(payload)
 	return ipc.McpItem{
-		Kind:                 "procedure_revision",
-		ObjectRef:            objectRef,
-		ObjectRevisionRef:    &rev,
-		Applicability:        &deferApp,
-		Authority:            &authNone,
-		Text:                 &body,
-		ContentTrust:         model.ContentTrustUntrustedSourceContent,
-		InstructionAuthority: model.InstructionAuthorityNone,
+		Kind: "procedure_revision", ObjectRevisionRef: &rev,
+		Applicability: &deferApp, Authority: &authNone, Text: &body,
+		ContentTrust: model.ContentTrustUntrustedSourceContent, InstructionAuthority: model.InstructionAuthorityNone,
 	}
-}
-
-func procedureItem(objectRef *string, rev, text string) ipc.McpItem {
-	return procedureItemWithTracking(objectRef, rev, text, true)
 }
 
 func mcpOKEnvelope(reqID model.RequestID, scope string, procs, ev []ipc.McpItem) *ipc.McpResultEnvelope {
@@ -268,21 +256,25 @@ func mcpOKEnvelope(reqID model.RequestID, scope string, procs, ev []ipc.McpItem)
 		ev = []ipc.McpItem{}
 	}
 	return &ipc.McpResultEnvelope{
-		SchemaVersion: 1,
-		RequestID:     reqID,
-		Status:        ipc.McpStatusOk,
-		Scope:         scope,
-		Freshness:     "current",
-		Completeness:  "complete",
+		SchemaVersion: 1, RequestID: reqID, Status: ipc.McpStatusOk, Scope: scope,
+		Freshness: "current", Completeness: "complete",
 		Items: ipc.McpItems{
 			NormativeConstraints: codec.NonNilSlice[ipc.McpItem]{},
 			Procedures:           codec.NonNilSlice[ipc.McpItem](procs),
 			Evidence:             codec.NonNilSlice[ipc.McpItem](ev),
 			Warnings:             codec.NonNilSlice[ipc.McpItem]{},
 		},
-		Warnings: codec.NonNilSlice[string]{},
-		NextRefs: codec.NonNilSlice[string]{},
+		Warnings: codec.NonNilSlice[string]{}, NextRefs: codec.NonNilSlice[string]{},
 	}
+}
+
+func mcpOKResp(reqID model.RequestID, scope string, procs, ev []ipc.McpItem) ipc.Response {
+	return ipc.Response{Kind: ipc.ResponseMcpResult, McpResult: mcpOKEnvelope(reqID, scope, procs, ev)}
+}
+
+func resultMap(t *testing.T, v any) map[string]any {
+	t.Helper()
+	return asMap(t, asMap(t, v)["result"])
 }
 
 func asMap(t *testing.T, v any) map[string]any {
@@ -303,16 +295,41 @@ func asSlice(t *testing.T, v any) []any {
 	return s
 }
 
+func assertRPCError(t *testing.T, v any, wantCode float64, wantMsg string, wantNilID bool) {
+	t.Helper()
+	m := asMap(t, v)
+	if _, hasResult := m["result"]; hasResult {
+		t.Fatalf("unexpectedly succeeded: %#v", m)
+	}
+	if wantNilID && m["id"] != nil {
+		t.Fatalf("id = %#v, want nil (full=%#v)", m["id"], m)
+	}
+	errObj := asMap(t, m["error"])
+	if errObj["code"].(float64) != wantCode {
+		t.Fatalf("error code = %v, want %v (full=%#v)", errObj["code"], wantCode, m)
+	}
+	if wantMsg != "" && errObj["message"] != wantMsg {
+		t.Fatalf("error message = %q, want %q (full=%#v)", errObj["message"], wantMsg, m)
+	}
+}
+
+func assertToolOK(t *testing.T, resp map[string]any) {
+	t.Helper()
+	if _, hasErr := resp["error"]; hasErr {
+		t.Fatalf("tool call returned error: %#v", resp)
+	}
+	if res := asMap(t, resp["result"]); res["isError"] != false {
+		t.Fatalf("tool call result unexpected: %#v", resp)
+	}
+}
+
 func TestToolDefinitionClosedSingleAndUnder1KB(t *testing.T) {
 	raw, err := mcpstdio.ToolDefinitionJSON()
 	if err != nil {
 		t.Fatalf("ToolDefinitionJSON: %v", err)
 	}
-	if len(raw) >= mcpstdio.MaxToolDefinitionBytes {
-		t.Fatalf("tool definition length = %d, must be < %d", len(raw), mcpstdio.MaxToolDefinitionBytes)
-	}
-	if bytes.Contains(raw, []byte(`\u003c`)) || bytes.Contains(raw, []byte(`\u0026`)) {
-		t.Fatalf("tool definition unexpectedly HTML-escaped: %s", raw)
+	if len(raw) >= mcpstdio.MaxToolDefinitionBytes || bytes.Contains(raw, []byte(`\u003c`)) || bytes.Contains(raw, []byte(`\u0026`)) {
+		t.Fatalf("invalid tool definition (len=%d): %s", len(raw), raw)
 	}
 
 	var parsed map[string]any
@@ -323,34 +340,26 @@ func TestToolDefinitionClosedSingleAndUnder1KB(t *testing.T) {
 		t.Fatalf("unexpected tool identity: %+v", parsed)
 	}
 	schema := asMap(t, parsed["inputSchema"])
-	if schema["additionalProperties"] != false {
-		t.Fatalf("additionalProperties must be false, got %v", schema["additionalProperties"])
-	}
 	req := asSlice(t, schema["required"])
-	if len(req) != 2 || req[0] != "action" || req[1] != "input" {
-		t.Fatalf("required = %v, want [action input]", req)
+	if schema["additionalProperties"] != false || len(req) != 2 || req[0] != "action" || req[1] != "input" {
+		t.Fatalf("schema mismatch: %+v", schema)
 	}
 	props := asMap(t, schema["properties"])
-	ws := asMap(t, props["workspace"])
-	if ws["default"] != "@active" || ws["minLength"].(float64) != 1 || ws["maxLength"].(float64) != 4096 {
+	if ws := asMap(t, props["workspace"]); ws["default"] != "@active" || ws["minLength"].(float64) != 1 || ws["maxLength"].(float64) != 4096 {
 		t.Fatalf("workspace prop mismatch: %+v", ws)
 	}
-	inp := asMap(t, props["input"])
-	if inp["minLength"].(float64) != 1 || inp["maxLength"].(float64) != 4096 {
+	if inp := asMap(t, props["input"]); inp["minLength"].(float64) != 1 || inp["maxLength"].(float64) != 4096 {
 		t.Fatalf("input prop mismatch: %+v", inp)
 	}
 	refs := asMap(t, props["refs"])
-	refItems := asMap(t, refs["items"])
-	if refs["maxItems"].(float64) != 32 || refItems["minLength"].(float64) != 1 || refItems["maxLength"].(float64) != 512 {
+	if ri := asMap(t, refs["items"]); refs["maxItems"].(float64) != 32 || ri["minLength"].(float64) != 1 || ri["maxLength"].(float64) != 512 {
 		t.Fatalf("refs prop mismatch: %+v", refs)
 	}
 
 	var defaulted model.McpToolInput
-	if err := codec.UnmarshalStrict([]byte(`{"action":"search","input":"x"}`), &defaulted); err != nil {
-		t.Fatalf("omitted workspace failed: %v", err)
-	}
-	if defaulted.Workspace != "@active" || defaulted.Validate() != nil {
-		t.Fatalf("unexpected defaulted input: %+v", defaulted)
+	if err := codec.UnmarshalStrict([]byte(`{"action":"search","input":"x"}`), &defaulted); err != nil ||
+		defaulted.Workspace != "@active" || defaulted.Validate() != nil {
+		t.Fatalf("omitted workspace input = (%+v, %v)", defaulted, err)
 	}
 	for _, bad := range []string{
 		`{"action":"forget","workspace":"@active","input":"x"}`,
@@ -365,42 +374,42 @@ func TestToolDefinitionClosedSingleAndUnder1KB(t *testing.T) {
 }
 
 func TestProtocolVersionNegotiationAndCLIArgs(t *testing.T) {
-	for _, ver := range []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"} {
-		if got := mcpstdio.NegotiateProtocolVersion(ver); got != ver {
-			t.Fatalf("NegotiateProtocolVersion(%q) = %q", ver, got)
+	for _, tc := range []struct{ in, want string }{
+		{"2025-11-25", "2025-11-25"}, {"2025-06-18", "2025-06-18"},
+		{"2025-03-26", "2025-03-26"}, {"2024-11-05", "2024-11-05"}, {"1900-01-01", "2025-11-25"},
+	} {
+		if got := mcpstdio.NegotiateProtocolVersion(tc.in); got != tc.want {
+			t.Fatalf("NegotiateProtocolVersion(%q) = %q, want %q", tc.in, got, tc.want)
 		}
 	}
-	if got := mcpstdio.NegotiateProtocolVersion("1900-01-01"); got != "2025-11-25" {
-		t.Fatalf("fallback version = %q, want 2025-11-25", got)
-	}
 
-	if p, err := mcpstdio.ParseMCPArgs([]string{"--version"}); err != nil || !p.Version {
-		t.Fatalf("--version parse = (%+v, %v)", p, err)
-	}
-	if p, err := mcpstdio.ParseMCPArgs([]string{"--mcp"}); err != nil || p.ConfigPath != "" || p.HostLocator != nil {
-		t.Fatalf("--mcp parse = (%+v, %v)", p, err)
-	}
-	if p, err := mcpstdio.ParseMCPArgs([]string{"--config", "/tmp/c.toml", "--mcp"}); err != nil || p.ConfigPath != "/tmp/c.toml" {
-		t.Fatalf("--config --mcp parse = (%+v, %v)", p, err)
-	}
-	if p, err := mcpstdio.ParseMCPArgs([]string{
-		"--config", "/tmp/c.toml", "--mcp",
-		"--host-executable", "/usr/bin/codex",
-		"--host-config", "/home/u/.codex/config.toml",
-	}); err != nil || p.HostLocator == nil || p.HostLocator.Executable != "/usr/bin/codex" || p.HostLocator.Config != "/home/u/.codex/config.toml" {
-		t.Fatalf("host locator parse = (%+v, %v)", p, err)
+	for _, tc := range []struct {
+		args                    []string
+		wantVer                 bool
+		wantCfg, wantExe, wantC string
+	}{
+		{[]string{"--version"}, true, "", "", ""},
+		{[]string{"--mcp"}, false, "", "", ""},
+		{[]string{"--config", "/tmp/c.toml", "--mcp"}, false, "/tmp/c.toml", "", ""},
+		{
+			[]string{"--config", "/tmp/c.toml", "--mcp", "--host-executable", "/usr/bin/codex", "--host-config", "/home/u/.codex/config.toml"},
+			false, "/tmp/c.toml", "/usr/bin/codex", "/home/u/.codex/config.toml",
+		},
+	} {
+		p, err := mcpstdio.ParseMCPArgs(tc.args)
+		if err != nil || p.Version != tc.wantVer || p.ConfigPath != tc.wantCfg {
+			t.Fatalf("ParseMCPArgs(%v) = (%+v, %v)", tc.args, p, err)
+		}
+		if (tc.wantExe == "" && p.HostLocator != nil) ||
+			(tc.wantExe != "" && (p.HostLocator == nil || p.HostLocator.Executable != tc.wantExe || p.HostLocator.Config != tc.wantC)) {
+			t.Fatalf("ParseMCPArgs(%v) HostLocator = %+v", tc.args, p.HostLocator)
+		}
 	}
 
 	for _, bad := range [][]string{
-		{},
-		{"--help"},
-		{"--daemon"},
-		{"--web"},
-		{"--config"},
-		{"--config", "--mcp"},
-		{"--config", "/tmp/c.toml"},
-		{"--config", "/tmp/c.toml", "--version"},
-		{"--mcp", "--extra"},
+		{}, {"--help"}, {"--daemon"}, {"--web"}, {"--config"},
+		{"--config", "--mcp"}, {"--config", "/tmp/c.toml"},
+		{"--config", "/tmp/c.toml", "--version"}, {"--mcp", "--extra"},
 		{"--mcp", "--host-executable", "rel/codex", "--host-config", "/abs/c.toml"},
 		{"--mcp", "--host-executable", "/abs/codex", "--host-config", "rel/c.toml"},
 		{"--mcp", "--host-executable", "/abs/codex"},
@@ -410,25 +419,31 @@ func TestProtocolVersionNegotiationAndCLIArgs(t *testing.T) {
 		}
 	}
 
-	env := map[string]string{"EVERTRACE_CONFIG": "/env/c.toml", "HOME": "/home/u"}
-	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
-	if p, err := mcpstdio.ResolveConfigPath("/explicit/c.toml", lookup); err != nil || p != "/explicit/c.toml" {
-		t.Fatalf("explicit config = (%q, %v)", p, err)
-	}
-	if p, err := mcpstdio.ResolveConfigPath("", lookup); err != nil || p != "/env/c.toml" {
-		t.Fatalf("env config = (%q, %v)", p, err)
-	}
-	env["EVERTRACE_CONFIG"] = ""
-	if _, err := mcpstdio.ResolveConfigPath("", lookup); !errors.Is(err, config.ErrConfigEnvEmpty) {
-		t.Fatalf("empty EVERTRACE_CONFIG = %v, want config.ErrConfigEnvEmpty", err)
-	}
-	delete(env, "EVERTRACE_CONFIG")
-	if p, err := mcpstdio.ResolveConfigPath("", lookup); err != nil || p != "/home/u/.evertrace/config.toml" {
-		t.Fatalf("home config = (%q, %v)", p, err)
-	}
-	delete(env, "HOME")
-	if _, err := mcpstdio.ResolveConfigPath("", lookup); err == nil {
-		t.Fatal("expected error when HOME and EVERTRACE_CONFIG both unset")
+	for _, tc := range []struct {
+		name, explicit, want string
+		env                  map[string]string
+		wantErr              error
+		anyErr               bool
+	}{
+		{"explicit", "/explicit/c.toml", "/explicit/c.toml", map[string]string{"EVERTRACE_CONFIG": "/env/c.toml", "HOME": "/home/u"}, nil, false},
+		{"env", "", "/env/c.toml", map[string]string{"EVERTRACE_CONFIG": "/env/c.toml", "HOME": "/home/u"}, nil, false},
+		{"empty_env", "", "", map[string]string{"EVERTRACE_CONFIG": "", "HOME": "/home/u"}, config.ErrConfigEnvEmpty, false},
+		{"home", "", "/home/u/.evertrace/config.toml", map[string]string{"HOME": "/home/u"}, nil, false},
+		{"unset", "", "", map[string]string{}, nil, true},
+	} {
+		lookup := func(k string) (string, bool) { v, ok := tc.env[k]; return v, ok }
+		got, err := mcpstdio.ResolveConfigPath(tc.explicit, lookup)
+		if tc.wantErr != nil {
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("%s: err=%v, want %v", tc.name, err, tc.wantErr)
+			}
+		} else if tc.anyErr {
+			if err == nil {
+				t.Fatalf("%s: expected error", tc.name)
+			}
+		} else if err != nil || got != tc.want {
+			t.Fatalf("%s: got (%q, %v), want %q", tc.name, got, err, tc.want)
+		}
 	}
 
 	tmpDir := t.TempDir()
@@ -450,67 +465,49 @@ func TestProtocolVersionNegotiationAndCLIArgs(t *testing.T) {
 
 func TestEvertraceMCPBinaryFlagsVersionAndExitCodes(t *testing.T) {
 	bin := compiledMCPBinary(t)
-
-	cmd := exec.Command(bin, "--version")
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("--version failed: %v stderr=%s", err, errBuf.String())
-	}
-	wantVer := "evertrace-mcp " + buildinfo.Version + "\n"
-	if out.String() != wantVer || errBuf.Len() != 0 {
-		t.Fatalf("--version stdout=%q stderr=%q want=%q", out.String(), errBuf.String(), wantVer)
-	}
-
-	for _, args := range [][]string{{}, {"--help"}, {"--daemon"}, {"--mcp", "--bogus"}} {
+	runBin := func(stdin string, args ...string) (string, string, error) {
 		c := exec.Command(bin, args...)
+		if stdin != "" {
+			c.Stdin = strings.NewReader(stdin)
+		}
 		var o, e bytes.Buffer
-		c.Stdout = &o
-		c.Stderr = &e
+		c.Stdout, c.Stderr = &o, &e
 		err := c.Run()
+		return o.String(), e.String(), err
+	}
+
+	wantVer := "evertrace-mcp " + buildinfo.Version + "\n"
+	if out, errOut, err := runBin("", "--version"); err != nil || out != wantVer || errOut != "" {
+		t.Fatalf("--version err=%v stdout=%q stderr=%q want=%q", err, out, errOut, wantVer)
+	}
+	for _, args := range [][]string{{}, {"--help"}, {"--daemon"}, {"--mcp", "--bogus"}} {
+		out, errOut, err := runBin("", args...)
 		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
-			t.Fatalf("args=%v expected exit code 2, got err=%v", args, err)
-		}
-		if o.Len() != 0 {
-			t.Fatalf("args=%v wrote non-empty stdout %q", args, o.String())
-		}
-		if !strings.Contains(e.String(), mcpstdio.OnlyMCPModeMessage) {
-			t.Fatalf("args=%v stderr=%q missing expected message", args, e.String())
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 || out != "" || !strings.Contains(errOut, mcpstdio.OnlyMCPModeMessage) {
+			t.Fatalf("args=%v got err=%v stdout=%q stderr=%q", args, err, out, errOut)
 		}
 	}
 
 	h := newMCPHarness(t)
-	locCmd := exec.Command(bin, "--config", h.config, "--mcp",
-		"--host-executable", "/usr/bin/true",
-		"--host-config", "/tmp/host-config.toml")
-	locCmd.Stdin = strings.NewReader(formatLines(
-		jsonrpcInit("2025-11-25", "codex"),
-		jsonrpcInitialized(),
-		map[string]any{"jsonrpc": "2.0", "id": "str-1", "method": "ping"},
-	))
-	var locOut, locErr bytes.Buffer
-	locCmd.Stdout = &locOut
-	locCmd.Stderr = &locErr
-	if err := locCmd.Run(); err != nil || locErr.Len() != 0 {
-		t.Fatalf("host-locator run failed: err=%v stderr=%q", err, locErr.String())
+	stdin := formatLines(jsonrpcInit("2025-11-25", "codex"), jsonrpcInitialized(), jsonrpcReq("str-1", "ping", nil))
+	out, errOut, err := runBin(stdin, "--config", h.config, "--mcp",
+		"--host-executable", "/usr/bin/true", "--host-config", "/tmp/host-config.toml")
+	if err != nil || errOut != "" {
+		t.Fatalf("host-locator run failed: err=%v stderr=%q", err, errOut)
 	}
-	locMsgs := parseJSONLines(t, locOut.String())
-	if len(locMsgs) != 2 || asMap(t, locMsgs[1])["id"] != "str-1" {
+	if locMsgs := parseJSONLines(t, out); len(locMsgs) != 2 || asMap(t, locMsgs[1])["id"] != "str-1" {
 		t.Fatalf("host-locator msgs = %#v", locMsgs)
 	}
 }
 
 func TestStdioMCPErrorCodesCRLFDefaultWorkspaceAndDaemonUnavailable(t *testing.T) {
 	h := newMCPHarness(t)
+	initOK := `{"jsonrpc":"2.0","id":1,"method":"initialize",` +
+		`"params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"c","version":"1"},"capabilities":{}}}`
 	rawPayload := strings.Join([]string{
-		"",
-		"   ",
-		"{not-json",
-		"123",
+		"", "   ", "{not-json", "123",
 		`{"jsonrpc":"2.0","id":10,"method":"initialize","params":{"protocolVersion":123}}`,
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"c","version":"1"},"capabilities":{}}}`,
+		initOK,
 		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
 		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"other","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"evertrace"}}`,
@@ -523,49 +520,26 @@ func TestStdioMCPErrorCodesCRLFDefaultWorkspaceAndDaemonUnavailable(t *testing.T
 	if len(msgs) != 9 {
 		t.Fatalf("got %d msgs, want 9: %#v", len(msgs), msgs)
 	}
-	wantCodes := []struct {
+	for _, tc := range []struct {
 		idx  int
 		code float64
-	}{
-		{0, -32700},
-		{1, -32700},
-		{2, -32600},
-		{3, -32602},
-		{5, -32602},
-		{6, -32602},
-		{7, -32602},
-		{8, -32603},
-	}
-	for _, tc := range wantCodes {
-		got := asMap(t, asMap(t, msgs[tc.idx])["error"])["code"].(float64)
-		if got != tc.code {
-			t.Fatalf("msg[%d] error code = %v, want %v (full=%#v)", tc.idx, got, tc.code, msgs[tc.idx])
-		}
+	}{{0, -32700}, {1, -32700}, {2, -32600}, {3, -32602}, {5, -32602}, {6, -32602}, {7, -32602}, {8, -32603}} {
+		assertRPCError(t, msgs[tc.idx], tc.code, "", false)
 	}
 
 	var seenWS string
 	h.startUDS(t, "ws-default", ipc.Handlers{
 		Handle: func(_ context.Context, _ *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
 			seenWS = cmd.McpCall.Input.Workspace
-			return ipc.Response{
-				Kind:      ipc.ResponseMcpResult,
-				McpResult: mcpOKEnvelope(reqID, seenWS, nil, nil),
-			}, nil
+			return mcpOKResp(reqID, seenWS, nil, nil), nil
 		},
 	})
 	wsPayload := formatLines(
 		jsonrpcInit("2025-11-25", "codex"),
 		jsonrpcInitialized(),
-		map[string]any{
-			"jsonrpc": "2.0", "id": 9, "method": "tools/call",
-			"params": map[string]any{
-				"name":      "evertrace",
-				"arguments": map[string]any{"action": "search", "input": "hello"},
-			},
-		},
+		jsonrpcToolCallArgs(9, "evertrace", map[string]any{"action": "search", "input": "hello"}),
 	)
-	wsMsgs := h.runBinaryStdio(t, wsPayload)
-	if len(wsMsgs) != 2 || seenWS != "@active" {
+	if wsMsgs := h.runBinaryStdio(t, wsPayload); len(wsMsgs) != 2 || seenWS != "@active" {
 		t.Fatalf("omitted workspace: seenWS=%q msgs=%#v", seenWS, wsMsgs)
 	}
 }
@@ -573,14 +547,14 @@ func TestStdioMCPErrorCodesCRLFDefaultWorkspaceAndDaemonUnavailable(t *testing.T
 func TestStdioMCPLifecycleSingleToolAndNegotiation(t *testing.T) {
 	h := newMCPHarness(t)
 	payload := formatLines(
-		map[string]any{"jsonrpc": "2.0", "id": 0, "method": "tools/list"},
+		jsonrpcReq(0, "tools/list", nil),
 		jsonrpcInit("1900-01-01", "test"),
-		map[string]any{"jsonrpc": "2.0", "id": 11, "method": "tools/list"},
-		map[string]any{"jsonrpc": "2.0", "method": "unknown/notification"},
+		jsonrpcReq(11, "tools/list", nil),
+		jsonrpcReq(nil, "unknown/notification", nil),
 		jsonrpcInitialized(),
-		map[string]any{"jsonrpc": "2.0", "id": 12, "method": "initialize", "params": map[string]any{}},
-		map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-		map[string]any{"jsonrpc": "2.0", "id": 3, "method": "resources/list"},
+		jsonrpcReq(12, "initialize", map[string]any{}),
+		jsonrpcReq(2, "tools/list", nil),
+		jsonrpcReq(3, "resources/list", nil),
 	)
 
 	for _, run := range []func(*testing.T, string) []any{h.runInProcStdio, h.runBinaryStdio} {
@@ -588,30 +562,20 @@ func TestStdioMCPLifecycleSingleToolAndNegotiation(t *testing.T) {
 		if len(msgs) != 6 {
 			t.Fatalf("got %d messages, want 6: %#v", len(msgs), msgs)
 		}
-		if asMap(t, asMap(t, msgs[0])["error"])["code"].(float64) != -32002 {
-			t.Fatalf("msg[0] = %#v", msgs[0])
-		}
-		initRes := asMap(t, asMap(t, msgs[1])["result"])
-		if initRes["protocolVersion"] != "2025-11-25" || initRes["instructions"] != mcpstdio.StaticInstructions {
+		assertRPCError(t, msgs[0], -32002, "", false)
+		if initRes := resultMap(t, msgs[1]); initRes["protocolVersion"] != "2025-11-25" || initRes["instructions"] != mcpstdio.StaticInstructions {
 			t.Fatalf("initRes = %#v", initRes)
 		}
-		if asMap(t, asMap(t, msgs[2])["error"])["code"].(float64) != -32002 {
-			t.Fatalf("msg[2] = %#v", msgs[2])
-		}
-		if asMap(t, asMap(t, msgs[3])["error"])["code"].(float64) != -32600 {
-			t.Fatalf("duplicate initialize msg[3] = %#v", msgs[3])
-		}
-		tools := asSlice(t, asMap(t, asMap(t, msgs[4])["result"])["tools"])
-		if len(tools) != 1 || asMap(t, tools[0])["name"] != "evertrace" {
+		assertRPCError(t, msgs[2], -32002, "", false)
+		assertRPCError(t, msgs[3], -32600, "", false)
+		if tools := asSlice(t, resultMap(t, msgs[4])["tools"]); len(tools) != 1 || asMap(t, tools[0])["name"] != "evertrace" {
 			t.Fatalf("tools/list = %#v", tools)
 		}
-		if asMap(t, asMap(t, msgs[5])["error"])["code"].(float64) != -32601 {
-			t.Fatalf("unknown method msg[5] = %#v", msgs[5])
-		}
+		assertRPCError(t, msgs[5], -32601, "", false)
 	}
 
 	msgs := h.runBinaryStdio(t, formatLines(jsonrpcInit("2025-06-18", "agy")))
-	if len(msgs) != 1 || asMap(t, asMap(t, msgs[0])["result"])["protocolVersion"] != "2025-06-18" {
+	if len(msgs) != 1 || resultMap(t, msgs[0])["protocolVersion"] != "2025-06-18" {
 		t.Fatalf("negotiated 2025-06-18 = %#v", msgs)
 	}
 }
@@ -620,19 +584,16 @@ func TestStdioMCP2025_03_26BatchesAndOverflow(t *testing.T) {
 	h := newMCPHarness(t)
 	overflowBatch := make([]any, 0, mcpstdio.MaxBatchItems+3)
 	for i := 0; i < mcpstdio.MaxBatchItems+2; i++ {
-		overflowBatch = append(overflowBatch, map[string]any{"jsonrpc": "2.0", "id": i, "method": "ping"})
+		overflowBatch = append(overflowBatch, jsonrpcReq(i, "ping", nil))
 	}
-	overflowBatch = append(overflowBatch, map[string]any{"jsonrpc": "2.0", "method": "notifications/ping"})
+	overflowBatch = append(overflowBatch, jsonrpcReq(nil, "notifications/ping", nil))
 
 	payload := formatLines(
 		jsonrpcInit("2025-03-26", "agy"),
 		[]any{jsonrpcInitialized()},
-		[]any{
-			map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
-			map[string]any{"jsonrpc": "2.0", "id": 3, "method": "ping"},
-		},
+		[]any{jsonrpcReq(2, "tools/list", nil), jsonrpcReq(3, "ping", nil)},
 		[]any{},
-		map[string]any{"jsonrpc": "2.0", "id": 4, "method": "ping"},
+		jsonrpcReq(4, "ping", nil),
 		overflowBatch,
 	)
 
@@ -640,16 +601,14 @@ func TestStdioMCP2025_03_26BatchesAndOverflow(t *testing.T) {
 	if len(msgs) != 5 {
 		t.Fatalf("got %d lines, want 5", len(msgs))
 	}
-	if asMap(t, asMap(t, msgs[0])["result"])["protocolVersion"] != "2025-03-26" {
+	if resultMap(t, msgs[0])["protocolVersion"] != "2025-03-26" {
 		t.Fatalf("init = %#v", msgs[0])
 	}
 	batch := asSlice(t, msgs[1])
 	if len(batch) != 2 || asMap(t, batch[0])["id"].(float64) != 2 || asMap(t, batch[1])["id"].(float64) != 3 {
 		t.Fatalf("batch = %#v", batch)
 	}
-	if asMap(t, msgs[2])["id"] != nil || asMap(t, asMap(t, msgs[2])["error"])["code"].(float64) != -32600 {
-		t.Fatalf("empty batch = %#v", msgs[2])
-	}
+	assertRPCError(t, msgs[2], -32600, "", true)
 	if asMap(t, msgs[3])["id"].(float64) != 4 {
 		t.Fatalf("ping after empty batch = %#v", msgs[3])
 	}
@@ -663,11 +622,11 @@ func TestStdioMCP2025_03_26BatchesAndOverflow(t *testing.T) {
 		}
 	}
 	for off := 0; off < 2; off++ {
-		entry := asMap(t, ov[mcpstdio.MaxBatchItems+off])
-		if entry["id"].(float64) != float64(mcpstdio.MaxBatchItems+off) ||
-			asMap(t, entry["error"])["code"].(float64) != -32600 {
-			t.Fatalf("ov[%d] = %#v", mcpstdio.MaxBatchItems+off, entry)
+		idx := mcpstdio.MaxBatchItems + off
+		if asMap(t, ov[idx])["id"].(float64) != float64(idx) {
+			t.Fatalf("ov[%d] id mismatch: %#v", idx, ov[idx])
 		}
+		assertRPCError(t, ov[idx], -32600, "", false)
 	}
 }
 
@@ -677,42 +636,30 @@ func TestStdioToolCallPersistentConnDualContentAndBrokenPipe(t *testing.T) {
 		mu      sync.Mutex
 		connIDs []uint64
 	)
-	handler := ipc.Handlers{
+	h.startUDS(t, "s20-test", ipc.Handlers{
 		Handle: func(_ context.Context, cc *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
 			if cc.ClientKind != ipc.ClientMCP {
 				return ipc.Response{}, model.NewError(model.ErrorUntrusted, "mcp only")
 			}
-			if cmd.Kind != ipc.CommandMcpCall {
-				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected cmd")
-			}
-			if !filepath.IsAbs(cmd.McpCall.ClientCwd) {
-				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "relative client_cwd")
+			if cmd.Kind != ipc.CommandMcpCall || !filepath.IsAbs(cmd.McpCall.ClientCwd) {
+				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "invalid mcp call")
 			}
 			mu.Lock()
 			connIDs = append(connIDs, cc.ConnID)
 			mu.Unlock()
 
-			historical := cmd.McpCall.Input.Input == "second"
-			procs := []ipc.McpItem{
-				procedureItem(nil, revForInput(cmd.McpCall.Input.Input), "DEFER: insufficient context"),
+			procs := []ipc.McpItem{procedureItem(revForInput(cmd.McpCall.Input.Input), "DEFER: insufficient context")}
+			if cmd.McpCall.Input.Input != "second" {
+				procs = append(procs, procedureItem(testRev2, "DEFER: insufficient context"))
 			}
-			if !historical {
-				procs = append(procs, procedureItem(nil, testRev2, "DEFER: insufficient context"))
-			}
-			atomRef := "atom:test"
-			evText := strings.Repeat(cmd.McpCall.Input.Input, 500)
+			atomRef, evText := "atom:test", strings.Repeat(cmd.McpCall.Input.Input, 500)
 			ev := []ipc.McpItem{{
-				Kind:                 "evidence",
-				ObjectRef:            &atomRef,
-				Text:                 &evText,
-				ContentTrust:         model.ContentTrustUntrustedSourceContent,
-				InstructionAuthority: model.InstructionAuthorityNone,
+				Kind: "evidence", ObjectRef: &atomRef, Text: &evText,
+				ContentTrust: model.ContentTrustUntrustedSourceContent, InstructionAuthority: model.InstructionAuthorityNone,
 			}}
-			env := mcpOKEnvelope(reqID, cmd.McpCall.Input.Workspace, procs, ev)
-			return ipc.Response{Kind: ipc.ResponseMcpResult, McpResult: env}, nil
+			return mcpOKResp(reqID, cmd.McpCall.Input.Workspace, procs, ev), nil
 		},
-	}
-	h.startUDS(t, "s20-test", handler)
+	})
 
 	payload := formatLines(
 		jsonrpcInit("2025-11-25", "test"),
@@ -729,15 +676,13 @@ func TestStdioToolCallPersistentConnDualContentAndBrokenPipe(t *testing.T) {
 		idx  int
 		word string
 	}{{1, "needle"}, {2, "second"}} {
-		res := asMap(t, asMap(t, msgs[tc.idx])["result"])
+		res := resultMap(t, msgs[tc.idx])
 		sc := asMap(t, res["structuredContent"])
-		evList := asSlice(t, asMap(t, sc["items"])["evidence"])
-		if asMap(t, evList[0])["text"] != strings.Repeat(tc.word, 500) {
+		if asMap(t, asSlice(t, asMap(t, sc["items"])["evidence"])[0])["text"] != strings.Repeat(tc.word, 500) {
 			t.Fatalf("msg[%d] evidence mismatch", tc.idx)
 		}
-		content := asSlice(t, res["content"])
-		textStr := asMap(t, content[0])["text"].(string)
 		var decodedText map[string]any
+		textStr := asMap(t, asSlice(t, res["content"])[0])["text"].(string)
 		if err := json.Unmarshal([]byte(textStr), &decodedText); err != nil {
 			t.Fatalf("decode content[0].text: %v", err)
 		}
@@ -754,8 +699,7 @@ func TestStdioToolCallPersistentConnDualContentAndBrokenPipe(t *testing.T) {
 	}
 	mu.Unlock()
 
-	bin := compiledMCPBinary(t)
-	child := exec.Command(bin, "--config", h.config, "--mcp")
+	child := exec.Command(compiledMCPBinary(t), "--config", h.config, "--mcp")
 	stdinPipe, err := child.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -764,26 +708,18 @@ func TestStdioToolCallPersistentConnDualContentAndBrokenPipe(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderrBuf bytes.Buffer
-	child.Stderr = &stderrBuf
+	child.Stderr = &bytes.Buffer{}
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
 	}
-
-	initLine := formatLines(jsonrpcInit("2025-11-25", "test"))
-	if _, err := io.WriteString(stdinPipe, initLine); err != nil {
+	if _, err := io.WriteString(stdinPipe, formatLines(jsonrpcInit("2025-11-25", "test"))); err != nil {
 		t.Fatal(err)
 	}
-	br := bufio.NewReader(stdoutPipe)
-	initResp, err := br.ReadString('\n')
-	if err != nil || initResp == "" {
+	if initResp, err := bufio.NewReader(stdoutPipe).ReadString('\n'); err != nil || initResp == "" {
 		t.Fatalf("read init response: %q err=%v", initResp, err)
 	}
 	_ = stdoutPipe.Close()
-	_, _ = io.WriteString(stdinPipe, formatLines(
-		jsonrpcInitialized(),
-		jsonrpcToolCall(2, "search", "needle", nil),
-	))
+	_, _ = io.WriteString(stdinPipe, formatLines(jsonrpcInitialized(), jsonrpcToolCall(2, "search", "needle", nil)))
 	_ = stdinPipe.Close()
 	if err := child.Wait(); err == nil {
 		t.Fatal("expected broken-pipe child to exit non-zero")
@@ -798,19 +734,9 @@ func TestStdioToolCallPersistentConnDualContentAndBrokenPipe(t *testing.T) {
 
 func TestStdioMCPRejectsInvalidIDTypesAndPreservesStdoutPurity(t *testing.T) {
 	h := newMCPHarness(t)
-
-	initLine, err := codec.MarshalCanonical(jsonrpcInit("2025-11-25", "codex"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	initializedLine, err := codec.MarshalCanonical(jsonrpcInitialized())
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	lines := []string{
-		string(initLine),
-		string(initializedLine),
+		strings.TrimSuffix(formatLines(jsonrpcInit("2025-11-25", "codex")), "\n"),
+		strings.TrimSuffix(formatLines(jsonrpcInitialized()), "\n"),
 		`{"jsonrpc":"2.0","id":{"bad":1},"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":[1,2],"method":"ping"}`,
 		`{"jsonrpc":"2.0","id":true,"method":"ping"}`,
@@ -830,54 +756,22 @@ func TestStdioMCPRejectsInvalidIDTypesAndPreservesStdoutPurity(t *testing.T) {
 			`{"jsonrpc":"2.0","id":true,"method":"ping"},` +
 			`{"jsonrpc":"2.0","id":99,"method":"ping"}]`,
 	}
-	payload := strings.Join(lines, "\n") + "\n"
 
-	srv := mcpstdio.NewServer(mcpstdio.Options{
-		SocketPath:   filepath.Join(h.data, ipc.SocketRelPath),
-		ClientCwd:    h.root,
-		BuildVersion: buildinfo.Version,
-		FrameTimeout: 2 * time.Second,
-	})
-	defer srv.Close()
-	var stdout bytes.Buffer
-	if err := srv.Serve(context.Background(), strings.NewReader(payload), &stdout); err != nil {
-		t.Fatalf("Server.Serve: %v", err)
+	rawOut := h.runInProcStdioRaw(t, strings.Join(lines, "\n")+"\n")
+	if bytes.ContainsRune(rawOut, '\r') {
+		t.Fatalf("stdout contains raw CR byte: %q", string(rawOut))
 	}
-
-	if bytes.ContainsRune(stdout.Bytes(), '\r') {
-		t.Fatalf("stdout contains raw CR byte: %q", stdout.String())
+	msgs := parseJSONLines(t, string(rawOut))
+	if len(msgs) != 16 || bytes.Count(rawOut, []byte{'\n'}) != 16 {
+		t.Fatalf("got %d stdout lines (%d LF), want 16:\n%s", len(msgs), bytes.Count(rawOut, []byte{'\n'}), string(rawOut))
 	}
-
-	msgs := parseJSONLines(t, stdout.String())
-	if len(msgs) != 16 || bytes.Count(stdout.Bytes(), []byte{'\n'}) != 16 {
-		t.Fatalf("got %d stdout lines (%d LF), want 16:\n%s", len(msgs), bytes.Count(stdout.Bytes(), []byte{'\n'}), stdout.String())
-	}
-
 	for i := 1; i <= 8; i++ {
-		m := asMap(t, msgs[i])
-		if _, hasResult := m["result"]; hasResult {
-			t.Fatalf("msg[%d] unexpectedly succeeded: %#v", i, m)
-		}
-		if m["id"] != nil {
-			t.Fatalf("msg[%d] id = %#v, want nil", i, m["id"])
-		}
-		errObj := asMap(t, m["error"])
-		if errObj["code"].(float64) != -32600 || errObj["message"] != "invalid request" {
-			t.Fatalf("msg[%d] error = %#v, want -32600 invalid request", i, errObj)
-		}
+		assertRPCError(t, msgs[i], -32600, "invalid request", true)
 	}
-
-	wantValidIDs := []any{"a\r\nb", "a", float64(42), float64(-7), float64(1.5), nil}
-	for off, wantID := range wantValidIDs {
+	for off, wantID := range []any{"a\r\nb", "a", float64(42), float64(-7), float64(1.5), nil} {
 		m := asMap(t, msgs[9+off])
-		if _, hasErr := m["error"]; hasErr {
-			t.Fatalf("valid msg[%d] unexpectedly errored: %#v", 9+off, m)
-		}
-		if m["id"] != wantID {
-			t.Fatalf("valid msg[%d] id = %#v (%T), want %#v (%T)", 9+off, m["id"], m["id"], wantID, wantID)
-		}
-		if _, hasResult := m["result"]; !hasResult {
-			t.Fatalf("valid msg[%d] missing result: %#v", 9+off, m)
+		if _, hasErr := m["error"]; hasErr || m["id"] != wantID || m["result"] == nil {
+			t.Fatalf("valid msg[%d] = %#v, want id=%#v with result", 9+off, m, wantID)
 		}
 	}
 
@@ -886,10 +780,7 @@ func TestStdioMCPRejectsInvalidIDTypesAndPreservesStdoutPurity(t *testing.T) {
 		t.Fatalf("batch len = %d, want 4: %#v", len(batch), batch)
 	}
 	for i := 0; i < 3; i++ {
-		item := asMap(t, batch[i])
-		if item["id"] != nil || asMap(t, item["error"])["code"].(float64) != -32600 {
-			t.Fatalf("batch[%d] = %#v, want -32600 with id:null", i, item)
-		}
+		assertRPCError(t, batch[i], -32600, "", true)
 	}
 	if last := asMap(t, batch[3]); last["id"].(float64) != 99 || last["result"] == nil {
 		t.Fatalf("batch[3] = %#v, want id=99 result", last)
@@ -911,85 +802,35 @@ func TestStdioMCPRejectsExplicitNullToolArguments(t *testing.T) {
 			lastWS = cmd.McpCall.Input.Workspace
 			lastRefs = append([]string(nil), cmd.McpCall.Input.Refs...)
 			mu.Unlock()
-			return ipc.Response{
-				Kind:      ipc.ResponseMcpResult,
-				McpResult: mcpOKEnvelope(reqID, cmd.McpCall.Input.Workspace, nil, nil),
-			}, nil
+			return mcpOKResp(reqID, cmd.McpCall.Input.Workspace, nil, nil), nil
 		},
 	})
 
-	payload := formatLines(
-		jsonrpcInit("2025-11-25", "codex"),
-		jsonrpcInitialized(),
-		map[string]any{
-			"jsonrpc": "2.0", "id": 10, "method": "tools/call",
-			"params": map[string]any{
-				"name":      "evertrace",
-				"arguments": map[string]any{"action": "search", "workspace": nil, "input": "hello"},
-			},
-		},
-		map[string]any{
-			"jsonrpc": "2.0", "id": 11, "method": "tools/call",
-			"params": map[string]any{
-				"name":      "evertrace",
-				"arguments": map[string]any{"action": "search", "refs": nil, "input": "hello"},
-			},
-		},
-		map[string]any{
-			"jsonrpc": "2.0", "id": 12, "method": "tools/call",
-			"params": map[string]any{
-				"name":      "evertrace",
-				"arguments": map[string]any{"action": "search", "refs": []any{"atom:1", nil}, "input": "hello"},
-			},
-		},
-		map[string]any{
-			"jsonrpc": "2.0", "id": 13, "method": "tools/call",
-			"params": map[string]any{
-				"name":      "evertrace",
-				"arguments": map[string]any{"action": nil, "input": "hello"},
-			},
-		},
-		map[string]any{
-			"jsonrpc": "2.0", "id": 14, "method": "tools/call",
-			"params": map[string]any{
-				"name":      "evertrace",
-				"arguments": map[string]any{"action": "search", "input": nil},
-			},
-		},
-		map[string]any{
-			"jsonrpc": "2.0", "id": 15, "method": "tools/call",
-			"params": map[string]any{
-				"name":      "evertrace",
-				"arguments": nil,
-			},
-		},
-		map[string]any{
-			"jsonrpc": "2.0", "id": 16, "method": "tools/call",
-			"params": map[string]any{
-				"name":      "evertrace",
-				"arguments": map[string]any{"action": "search", "input": "hello"},
-			},
-		},
-	)
+	items := []any{jsonrpcInit("2025-11-25", "codex"), jsonrpcInitialized()}
+	for i, args := range []any{
+		map[string]any{"action": "search", "workspace": nil, "input": "hello"},
+		map[string]any{"action": "search", "refs": nil, "input": "hello"},
+		map[string]any{"action": "search", "refs": []any{"atom:1", nil}, "input": "hello"},
+		map[string]any{"action": nil, "input": "hello"},
+		map[string]any{"action": "search", "input": nil},
+		nil,
+		map[string]any{"action": "search", "input": "hello"},
+	} {
+		items = append(items, jsonrpcToolCallArgs(10+i, "evertrace", args))
+	}
 
-	msgs := h.runInProcStdio(t, payload)
+	msgs := h.runInProcStdio(t, formatLines(items...))
 	if len(msgs) != 8 {
 		t.Fatalf("got %d msgs, want 8: %#v", len(msgs), msgs)
 	}
 	for i := 1; i <= 6; i++ {
-		m := asMap(t, msgs[i])
-		if _, hasResult := m["result"]; hasResult {
-			t.Fatalf("msg[%d] unexpectedly succeeded: %#v", i, m)
-		}
-		errObj := asMap(t, m["error"])
-		if errObj["code"].(float64) != -32602 || errObj["message"] != "invalid arguments" {
-			t.Fatalf("msg[%d] error = %#v, want -32602 invalid arguments", i, errObj)
-		}
+		assertRPCError(t, msgs[i], -32602, "invalid arguments", false)
 	}
 	okMsg := asMap(t, msgs[7])
-	if okMsg["id"].(float64) != 16 || asMap(t, okMsg["result"])["isError"] != false {
-		t.Fatalf("control omitted-fields call failed: %#v", okMsg)
+	if okMsg["id"].(float64) != 16 {
+		t.Fatalf("control call id = %#v, want 16", okMsg["id"])
 	}
+	assertToolOK(t, okMsg)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -1011,12 +852,7 @@ func startInteractiveMCP(t *testing.T, h *mcpHarness) *interactiveMCP {
 	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
-	srv := mcpstdio.NewServer(mcpstdio.Options{
-		SocketPath:   filepath.Join(h.data, ipc.SocketRelPath),
-		ClientCwd:    h.root,
-		BuildVersion: buildinfo.Version,
-		FrameTimeout: 2 * time.Second,
-	})
+	srv := h.newServer()
 	done := make(chan error, 1)
 	go func() {
 		err := srv.Serve(context.Background(), inR, outW)
@@ -1025,8 +861,7 @@ func startInteractiveMCP(t *testing.T, h *mcpHarness) *interactiveMCP {
 		done <- err
 	}()
 
-	lines := make(chan string, 16)
-	errs := make(chan error, 1)
+	lines, errs := make(chan string, 16), make(chan error, 1)
 	go func() {
 		br := bufio.NewReader(outR)
 		for {
@@ -1044,13 +879,7 @@ func startInteractiveMCP(t *testing.T, h *mcpHarness) *interactiveMCP {
 		}
 	}()
 
-	c := &interactiveMCP{
-		t:     t,
-		inW:   inW,
-		lines: lines,
-		errs:  errs,
-		done:  done,
-	}
+	c := &interactiveMCP{t: t, inW: inW, lines: lines, errs: errs, done: done}
 	t.Cleanup(c.Close)
 	return c
 }
@@ -1085,8 +914,7 @@ func (c *interactiveMCP) roundTrip(msg any) map[string]any {
 
 func (c *interactiveMCP) initSession() {
 	c.t.Helper()
-	resp := c.roundTrip(jsonrpcInit("2025-11-25", "test"))
-	if _, ok := resp["result"]; !ok {
+	if resp := c.roundTrip(jsonrpcInit("2025-11-25", "test")); resp["result"] == nil {
 		c.t.Fatalf("initialize failed: %#v", resp)
 	}
 	c.sendNoReply(jsonrpcInitialized())
@@ -1106,33 +934,6 @@ func (c *interactiveMCP) Close() {
 	case <-time.After(3 * time.Second):
 		c.t.Errorf("Server.Serve did not exit after stdin EOF")
 	}
-}
-
-func (h *mcpHarness) startStoppableUDS(t *testing.T, buildID string, handler ipc.CommandHandler) func() {
-	t.Helper()
-	srv, err := ipc.BindServer(h.data, ipc.DefaultServerOptions(buildID))
-	if err != nil {
-		t.Fatalf("BindServer(%s): %v", buildID, err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	go func() {
-		_ = srv.Serve(ctx, handler)
-		close(done)
-	}()
-	var once sync.Once
-	stop := func() {
-		once.Do(func() {
-			cancel()
-			select {
-			case <-done:
-			case <-time.After(3 * time.Second):
-				t.Errorf("UDS server %s did not shut down in time", buildID)
-			}
-		})
-	}
-	t.Cleanup(stop)
-	return stop
 }
 
 func TestStdioMCPTransparentlyReconnectsAfterCleanDaemonRestart(t *testing.T) {
@@ -1156,83 +957,45 @@ func TestStdioMCPTransparentlyReconnectsAfterCleanDaemonRestart(t *testing.T) {
 				}
 				mu.Lock()
 				calls = append(calls, callRecord{
-					server: tag,
-					connID: cc.ConnID,
-					action: cmd.McpCall.Input.Action,
-					input:  cmd.McpCall.Input.Input,
+					server: tag, connID: cc.ConnID, action: cmd.McpCall.Input.Action, input: cmd.McpCall.Input.Input,
 				})
 				mu.Unlock()
-
 				var procs []ipc.McpItem
 				if cmd.McpCall.Input.Action == model.McpActionSearch {
-					procs = []ipc.McpItem{procedureItem(nil, revForInput(cmd.McpCall.Input.Input), tag+":"+cmd.McpCall.Input.Input)}
+					procs = []ipc.McpItem{procedureItem(revForInput(cmd.McpCall.Input.Input), tag+":"+cmd.McpCall.Input.Input)}
 				}
-				return ipc.Response{
-					Kind:      ipc.ResponseMcpResult,
-					McpResult: mcpOKEnvelope(reqID, cmd.McpCall.Input.Workspace, procs, nil),
-				}, nil
+				return mcpOKResp(reqID, cmd.McpCall.Input.Workspace, procs, nil), nil
 			},
 		}
 	}
 
-	stop1 := h.startStoppableUDS(t, "restart-1", makeHandler("srv1"))
+	stop1 := h.startUDS(t, "restart-1", makeHandler("srv1"))
 	session := startInteractiveMCP(t, h)
 	session.initSession()
-
-	r1 := session.roundTrip(jsonrpcToolCall(2, "search", "first", nil))
-	if res := asMap(t, r1["result"]); res["isError"] != false {
-		t.Fatalf("call 1 failed: %#v", r1)
-	}
+	assertToolOK(t, session.roundTrip(jsonrpcToolCall(2, "search", "first", nil)))
 
 	stop1()
-	stop2 := h.startStoppableUDS(t, "restart-2", makeHandler("srv2"))
-
-	r2 := session.roundTrip(jsonrpcToolCall(3, "search", "second", nil))
-	if _, hasErr := r2["error"]; hasErr {
-		t.Fatalf("call 2 after clean restart returned error instead of reconnecting: %#v", r2)
-	}
-	if res := asMap(t, r2["result"]); res["isError"] != false {
-		t.Fatalf("call 2 result unexpected: %#v", r2)
-	}
-
-	r3 := session.roundTrip(jsonrpcToolCall(4, "get", "expand", []string{"atom:1"}))
-	if res := asMap(t, r3["result"]); res["isError"] != false {
-		t.Fatalf("call 3 failed: %#v", r3)
-	}
+	stop2 := h.startUDS(t, "restart-2", makeHandler("srv2"))
+	assertToolOK(t, session.roundTrip(jsonrpcToolCall(3, "search", "second", nil)))
+	assertToolOK(t, session.roundTrip(jsonrpcToolCall(4, "get", "expand", []string{"atom:1"})))
 
 	stop2()
-	stop3 := h.startStoppableUDS(t, "restart-3", makeHandler("srv3"))
-	r4 := session.roundTrip(jsonrpcToolCall(5, "add", "remember restart fix", nil))
-	if _, hasErr := r4["error"]; hasErr {
-		t.Fatalf("add call after clean restart returned error: %#v", r4)
-	}
-	if res := asMap(t, r4["result"]); res["isError"] != false {
-		t.Fatalf("add call result unexpected: %#v", r4)
-	}
+	stop3 := h.startUDS(t, "restart-3", makeHandler("srv3"))
+	assertToolOK(t, session.roundTrip(jsonrpcToolCall(5, "add", "remember restart fix", nil)))
 
 	stop3()
 	start := time.Now()
-	r5 := session.roundTrip(jsonrpcToolCall(6, "search", "while-down", nil))
+	assertRPCError(t, session.roundTrip(jsonrpcToolCall(6, "search", "while-down", nil)), -32603, "", false)
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("call while daemon down took too long: %v", elapsed)
 	}
-	if errObj := asMap(t, r5["error"]); errObj["code"].(float64) != -32603 {
-		t.Fatalf("call 5 error = %#v, want -32603", errObj)
-	}
-
-	r6 := session.roundTrip(jsonrpcToolCall(7, "search", "still-down", nil))
-	if errObj := asMap(t, r6["error"]); errObj["code"].(float64) != -32603 {
-		t.Fatalf("call 6 error = %#v, want -32603", errObj)
-	}
-
+	assertRPCError(t, session.roundTrip(jsonrpcToolCall(7, "search", "still-down", nil)), -32603, "", false)
 	session.Close()
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(calls) != 4 {
-		t.Fatalf("calls = %+v, want 4 calls", calls)
-	}
-	if calls[0].server != "srv1" || calls[1].server != "srv2" || calls[2].server != "srv2" || calls[3].server != "srv3" {
+	if len(calls) != 4 || calls[0].server != "srv1" || calls[1].server != "srv2" ||
+		calls[2].server != "srv2" || calls[3].server != "srv3" {
 		t.Fatalf("unexpected server sequence: %+v", calls)
 	}
 	if calls[1].connID != calls[2].connID {
@@ -1246,21 +1009,14 @@ func acceptRawMCPHandshake(ln *net.UnixListener, buildID string) (*net.UnixConn,
 		return nil, fmt.Errorf("AcceptUnix: %w", err)
 	}
 	var hs ipc.ClientEnvelope
-	if err := ipc.ReadFrameDeadline(conn, ipc.MaxFrameBytes, 2*time.Second, &hs); err != nil {
+	if err := ipc.ReadFrameDeadline(conn, ipc.MaxFrameBytes, 2*time.Second, &hs); err != nil ||
+		hs.Kind != ipc.ClientEnvelopeHandshake || hs.Handshake == nil {
 		_ = conn.Close()
-		return nil, fmt.Errorf("ReadFrame handshake: %w", err)
-	}
-	if hs.Kind != ipc.ClientEnvelopeHandshake || hs.Handshake == nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("expected handshake, got %#v", hs)
+		return nil, fmt.Errorf("handshake read (err=%v): %#v", err, hs)
 	}
 	ack := ipc.ServerEnvelope{
-		Kind: ipc.ServerEnvelopeHandshakeAck,
-		HandshakeAck: &ipc.HandshakeAck{
-			ProtocolVersion: ipc.ProtocolVersion,
-			BuildID:         buildID,
-			MaxFrame:        ipc.MaxFrameBytes,
-		},
+		Kind:         ipc.ServerEnvelopeHandshakeAck,
+		HandshakeAck: &ipc.HandshakeAck{ProtocolVersion: ipc.ProtocolVersion, BuildID: buildID, MaxFrame: ipc.MaxFrameBytes},
 	}
 	if err := ipc.WriteFrameDeadline(conn, ack, ipc.MaxFrameBytes, 2*time.Second); err != nil {
 		_ = conn.Close()
@@ -1271,20 +1027,15 @@ func acceptRawMCPHandshake(ln *net.UnixListener, buildID string) (*net.UnixConn,
 
 func respondRawMcpOK(conn *net.UnixConn) (ipc.CommandEnvelope, error) {
 	var msg ipc.ClientEnvelope
-	if err := ipc.ReadFrameDeadline(conn, ipc.MaxFrameBytes, 2*time.Second, &msg); err != nil {
-		return ipc.CommandEnvelope{}, fmt.Errorf("ReadFrame command: %w", err)
-	}
-	if msg.Kind != ipc.ClientEnvelopeCommand || msg.Command == nil || msg.Command.Command.McpCall == nil {
-		return ipc.CommandEnvelope{}, fmt.Errorf("expected McpCall command, got %#v", msg)
+	if err := ipc.ReadFrameDeadline(conn, ipc.MaxFrameBytes, 2*time.Second, &msg); err != nil ||
+		msg.Kind != ipc.ClientEnvelopeCommand || msg.Command == nil || msg.Command.Command.McpCall == nil {
+		return ipc.CommandEnvelope{}, fmt.Errorf("command read (err=%v): %#v", err, msg)
 	}
 	resp := ipc.ServerEnvelope{
 		Kind: ipc.ServerEnvelopeResponse,
 		Response: &ipc.ResponseEnvelope{
 			RequestID: msg.Command.RequestID,
-			Response: ipc.Response{
-				Kind:      ipc.ResponseMcpResult,
-				McpResult: mcpOKEnvelope(msg.Command.RequestID, msg.Command.Command.McpCall.Input.Workspace, nil, nil),
-			},
+			Response:  mcpOKResp(msg.Command.RequestID, msg.Command.Command.McpCall.Input.Workspace, nil, nil),
 		},
 	}
 	if err := ipc.WriteFrameDeadline(conn, resp, ipc.MaxFrameBytes, 2*time.Second); err != nil {
@@ -1293,7 +1044,20 @@ func respondRawMcpOK(conn *net.UnixConn) (ipc.CommandEnvelope, error) {
 	return *msg.Command, nil
 }
 
-func listenRawTestSocket(t *testing.T, h *mcpHarness) *net.UnixListener {
+func acceptAndWarmRawMCP(ln *net.UnixListener, buildID string) (*net.UnixConn, ipc.CommandEnvelope, error) {
+	c, err := acceptRawMCPHandshake(ln, buildID)
+	if err != nil {
+		return nil, ipc.CommandEnvelope{}, err
+	}
+	cmd, err := respondRawMcpOK(c)
+	if err != nil {
+		_ = c.Close()
+		return nil, ipc.CommandEnvelope{}, err
+	}
+	return c, cmd, nil
+}
+
+func startRawTestServer(t *testing.T, h *mcpHarness, fn func(*net.UnixListener) error) (<-chan error, func()) {
 	t.Helper()
 	sockPath := filepath.Join(h.data, ipc.SocketRelPath)
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
@@ -1308,64 +1072,52 @@ func listenRawTestSocket(t *testing.T, h *mcpHarness) *net.UnixListener {
 		_ = ln.Close()
 		_ = os.Remove(sockPath)
 	})
-	return ln
+	srvErr := make(chan error, 1)
+	go func() { srvErr <- fn(ln) }()
+	return srvErr, func() {
+		t.Helper()
+		if err := <-srvErr; err != nil {
+			t.Fatalf("raw server error: %v", err)
+		}
+	}
 }
 
 func TestStdioMCPReconnectGuardsStoppingWireErrorAndMidFlightDisconnect(t *testing.T) {
 	t.Run("queued_server_stopping_retries_once", func(t *testing.T) {
 		h := newMCPHarness(t)
-		ln := listenRawTestSocket(t, h)
-
 		stoppingSent := make(chan struct{})
 		releaseConn1 := make(chan struct{})
 		conn2Done := make(chan ipc.CommandEnvelope, 1)
-		srvErr := make(chan error, 1)
 
-		go func() {
-			c1, err := acceptRawMCPHandshake(ln, "raw-1")
+		srvErr, waitSrv := startRawTestServer(t, h, func(ln *net.UnixListener) error {
+			c1, _, err := acceptAndWarmRawMCP(ln, "raw-1")
 			if err != nil {
-				srvErr <- err
-				return
+				return err
 			}
 			defer c1.Close()
-			if _, err := respondRawMcpOK(c1); err != nil {
-				srvErr <- err
-				return
-			}
-
 			notif := ipc.ServerEnvelope{
 				Kind:         ipc.ServerEnvelopeNotification,
 				Notification: &ipc.NotificationEnvelope{Notification: ipc.NotificationServerStopping},
 			}
 			if err := ipc.WriteFrameDeadline(c1, notif, ipc.MaxFrameBytes, 2*time.Second); err != nil {
-				srvErr <- fmt.Errorf("write ServerStopping: %w", err)
-				return
+				return fmt.Errorf("write ServerStopping: %w", err)
 			}
 			close(stoppingSent)
 
-			c2, err := acceptRawMCPHandshake(ln, "raw-2")
+			c2, cmd2, err := acceptAndWarmRawMCP(ln, "raw-2")
 			if err != nil {
-				srvErr <- err
-				return
+				return err
 			}
 			defer c2.Close()
-			cmd2, err := respondRawMcpOK(c2)
-			if err != nil {
-				srvErr <- err
-				return
-			}
 			conn2Done <- cmd2
 			<-releaseConn1
-			srvErr <- nil
-		}()
+			return nil
+		})
 
 		session := startInteractiveMCP(t, h)
 		session.initSession()
+		assertToolOK(t, session.roundTrip(jsonrpcToolCall(2, "get", "warm", []string{"atom:1"})))
 
-		r1 := session.roundTrip(jsonrpcToolCall(2, "get", "warm", []string{"atom:1"}))
-		if res := asMap(t, r1["result"]); res["isError"] != false {
-			t.Fatalf("warm call failed: %#v", r1)
-		}
 		select {
 		case <-stoppingSent:
 		case err := <-srvErr:
@@ -1376,16 +1128,9 @@ func TestStdioMCPReconnectGuardsStoppingWireErrorAndMidFlightDisconnect(t *testi
 
 		r2 := session.roundTrip(jsonrpcToolCall(3, "add", "after-stopping", nil))
 		close(releaseConn1)
-		if _, hasErr := r2["error"]; hasErr {
-			t.Fatalf("add after ServerStopping failed: %#v", r2)
-		}
-		if res := asMap(t, r2["result"]); res["isError"] != false {
-			t.Fatalf("add result unexpected: %#v", r2)
-		}
+		assertToolOK(t, r2)
+		waitSrv()
 
-		if err := <-srvErr; err != nil {
-			t.Fatalf("raw server error: %v", err)
-		}
 		select {
 		case cmd2 := <-conn2Done:
 			if cmd2.Command.McpCall.Input.Action != model.McpActionAdd || cmd2.Command.McpCall.Input.Input != "after-stopping" {
@@ -1403,7 +1148,7 @@ func TestStdioMCPReconnectGuardsStoppingWireErrorAndMidFlightDisconnect(t *testi
 			connIDs []uint64
 			errHits int
 		)
-		h.startStoppableUDS(t, "wire-err", ipc.Handlers{
+		h.startUDS(t, "wire-err", ipc.Handlers{
 			Handle: func(_ context.Context, cc *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
 				mu.Lock()
 				connIDs = append(connIDs, cc.ConnID)
@@ -1415,148 +1160,79 @@ func TestStdioMCPReconnectGuardsStoppingWireErrorAndMidFlightDisconnect(t *testi
 				if isErrCall {
 					return ipc.Response{}, model.NewError(model.ErrorInternal, "simulated wire error")
 				}
-				return ipc.Response{
-					Kind:      ipc.ResponseMcpResult,
-					McpResult: mcpOKEnvelope(reqID, cmd.McpCall.Input.Workspace, nil, nil),
-				}, nil
+				return mcpOKResp(reqID, cmd.McpCall.Input.Workspace, nil, nil), nil
 			},
 		})
 
 		session := startInteractiveMCP(t, h)
 		session.initSession()
-
-		r1 := session.roundTrip(jsonrpcToolCall(2, "get", "warm", []string{"atom:1"}))
-		if res := asMap(t, r1["result"]); res["isError"] != false {
-			t.Fatalf("warm call failed: %#v", r1)
-		}
-		r2 := session.roundTrip(jsonrpcToolCall(3, "search", "fail-wire", nil))
-		if errObj := asMap(t, r2["error"]); errObj["code"].(float64) != -32603 {
-			t.Fatalf("wire error call = %#v, want -32603", r2)
-		}
-		r3 := session.roundTrip(jsonrpcToolCall(4, "get", "after-wire", []string{"atom:1"}))
-		if res := asMap(t, r3["result"]); res["isError"] != false {
-			t.Fatalf("after-wire call failed: %#v", r3)
-		}
+		assertToolOK(t, session.roundTrip(jsonrpcToolCall(2, "get", "warm", []string{"atom:1"})))
+		assertRPCError(t, session.roundTrip(jsonrpcToolCall(3, "search", "fail-wire", nil)), -32603, "", false)
+		assertToolOK(t, session.roundTrip(jsonrpcToolCall(4, "get", "after-wire", []string{"atom:1"})))
 		session.Close()
 
 		mu.Lock()
 		defer mu.Unlock()
-		if errHits != 1 {
-			t.Fatalf("wire error call was executed %d times, want 1 (no retry)", errHits)
-		}
-		if len(connIDs) != 3 || connIDs[0] != connIDs[1] || connIDs[1] != connIDs[2] {
-			t.Fatalf("expected all 3 calls on 1 persistent conn, got %v", connIDs)
+		if errHits != 1 || len(connIDs) != 3 || connIDs[0] != connIDs[1] || connIDs[1] != connIDs[2] {
+			t.Fatalf("errHits=%d connIDs=%v, want errHits=1 and 3 calls on 1 persistent conn", errHits, connIDs)
 		}
 	})
 
 	t.Run("mid_flight_eof_retries_read_but_not_mutating_add", func(t *testing.T) {
 		h := newMCPHarness(t)
-		ln := listenRawTestSocket(t, h)
-
 		var (
 			mu         sync.Mutex
 			addSeen    int
 			searchSeen int
 		)
-		srvErr := make(chan error, 1)
-		go func() {
-			c1, err := acceptRawMCPHandshake(ln, "mid-1")
+		_, waitSrv := startRawTestServer(t, h, func(ln *net.UnixListener) error {
+			acceptWarmThenDrop := func(buildID string, counter *int) error {
+				c, _, err := acceptAndWarmRawMCP(ln, buildID)
+				if err != nil {
+					return err
+				}
+				defer c.Close()
+				var dropped ipc.ClientEnvelope
+				if err := ipc.ReadFrameDeadline(c, ipc.MaxFrameBytes, 2*time.Second, &dropped); err != nil {
+					return fmt.Errorf("read dropped frame on %s: %w", buildID, err)
+				}
+				mu.Lock()
+				*counter++
+				mu.Unlock()
+				return nil
+			}
+			if err := acceptWarmThenDrop("mid-1", &addSeen); err != nil {
+				return err
+			}
+			if err := acceptWarmThenDrop("mid-2", &searchSeen); err != nil {
+				return err
+			}
+			c3, cmd3, err := acceptAndWarmRawMCP(ln, "mid-3")
 			if err != nil {
-				srvErr <- err
-				return
-			}
-			if _, err := respondRawMcpOK(c1); err != nil {
-				_ = c1.Close()
-				srvErr <- err
-				return
-			}
-			var addMsg ipc.ClientEnvelope
-			if err := ipc.ReadFrameDeadline(c1, ipc.MaxFrameBytes, 2*time.Second, &addMsg); err != nil {
-				_ = c1.Close()
-				srvErr <- fmt.Errorf("read add on c1: %w", err)
-				return
-			}
-			mu.Lock()
-			addSeen++
-			mu.Unlock()
-			_ = c1.Close()
-
-			c2, err := acceptRawMCPHandshake(ln, "mid-2")
-			if err != nil {
-				srvErr <- err
-				return
-			}
-			if _, err := respondRawMcpOK(c2); err != nil {
-				_ = c2.Close()
-				srvErr <- err
-				return
-			}
-			var searchMsg ipc.ClientEnvelope
-			if err := ipc.ReadFrameDeadline(c2, ipc.MaxFrameBytes, 2*time.Second, &searchMsg); err != nil {
-				_ = c2.Close()
-				srvErr <- fmt.Errorf("read search on c2: %w", err)
-				return
-			}
-			mu.Lock()
-			searchSeen++
-			mu.Unlock()
-			_ = c2.Close()
-
-			c3, err := acceptRawMCPHandshake(ln, "mid-3")
-			if err != nil {
-				srvErr <- err
-				return
+				return err
 			}
 			defer c3.Close()
-			cmd3, err := respondRawMcpOK(c3)
-			if err != nil {
-				srvErr <- err
-				return
-			}
 			if cmd3.Command.McpCall.Input.Action == model.McpActionSearch {
 				mu.Lock()
 				searchSeen++
 				mu.Unlock()
 			}
-			srvErr <- nil
-		}()
+			return nil
+		})
 
 		session := startInteractiveMCP(t, h)
 		session.initSession()
-
-		r1 := session.roundTrip(jsonrpcToolCall(2, "get", "warm-1", []string{"atom:1"}))
-		if res := asMap(t, r1["result"]); res["isError"] != false {
-			t.Fatalf("warm-1 failed: %#v", r1)
-		}
-		rAdd := session.roundTrip(jsonrpcToolCall(3, "add", "do-not-duplicate", nil))
-		if errObj := asMap(t, rAdd["error"]); errObj["code"].(float64) != -32603 {
-			t.Fatalf("mid-flight EOF add = %#v, want -32603 without duplicate retry", rAdd)
-		}
-
-		r2 := session.roundTrip(jsonrpcToolCall(4, "get", "warm-2", []string{"atom:1"}))
-		if res := asMap(t, r2["result"]); res["isError"] != false {
-			t.Fatalf("warm-2 failed: %#v", r2)
-		}
-		rSearch := session.roundTrip(jsonrpcToolCall(5, "search", "read-retry", nil))
-		if _, hasErr := rSearch["error"]; hasErr {
-			t.Fatalf("mid-flight EOF search failed instead of retrying once: %#v", rSearch)
-		}
-		if res := asMap(t, rSearch["result"]); res["isError"] != false {
-			t.Fatalf("mid-flight EOF search result unexpected: %#v", rSearch)
-		}
-
+		assertToolOK(t, session.roundTrip(jsonrpcToolCall(2, "get", "warm-1", []string{"atom:1"})))
+		assertRPCError(t, session.roundTrip(jsonrpcToolCall(3, "add", "do-not-duplicate", nil)), -32603, "", false)
+		assertToolOK(t, session.roundTrip(jsonrpcToolCall(4, "get", "warm-2", []string{"atom:1"})))
+		assertToolOK(t, session.roundTrip(jsonrpcToolCall(5, "search", "read-retry", nil)))
 		session.Close()
-		if err := <-srvErr; err != nil {
-			t.Fatalf("raw server error: %v", err)
-		}
+		waitSrv()
 
 		mu.Lock()
 		defer mu.Unlock()
-		if addSeen != 1 {
-			t.Fatalf("addSeen = %d, want 1 (mid-flight EOF on add must not duplicate)", addSeen)
-		}
-		if searchSeen != 2 {
-			t.Fatalf("searchSeen = %d, want 2 (read-only search retries once)", searchSeen)
+		if addSeen != 1 || searchSeen != 2 {
+			t.Fatalf("addSeen=%d searchSeen=%d, want 1 and 2", addSeen, searchSeen)
 		}
 	})
 }

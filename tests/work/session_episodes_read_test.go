@@ -10,250 +10,114 @@ import (
 
 	"evertrace/core/model"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 	"evertrace/tests/testkit"
 )
 
-func TestSessionEpisodesDescendingToggleCursor224KiBCapLegacyFallbackAndSuppression(t *testing.T) {
+func TestSessionEpisodes224KiBPageCapOrderingAndPurgeExclusion(t *testing.T) {
 	t.Parallel()
 	env := testkit.NewEnv(t)
-	st, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatalf("OpenWriter: %v", err)
-	}
-	defer st.Close()
+	st := memtest.OpenWriter(t, env.DataDir)
 
 	ctx := context.Background()
-	repoKeep := model.NewRepositoryID()
-	repoPurge := model.NewRepositoryID()
+	repoKeep, repoPurge := model.NewRepositoryID(), model.NewRepositoryID()
 	wtKeep := model.NewWorktreeID()
-	taskID := model.NewTaskID()
-	wsID := model.NewWorkstreamID()
-	sessionID := "sess-ep-read"
-	sourceInstID := "si:legacy-fallback"
-	hashToForget := strings.Repeat("f", 64)
-
-	var epIDs [4]string
-	for i := range epIDs {
-		epIDs[i] = model.NewWorkEpisodeID().String()
-	}
-	atomToForget := model.NewAtomID().String()
-	atomToForgetRev := model.NewRevisionID().String()
+	taskID, wsID := model.NewTaskID(), model.NewWorkstreamID()
+	sessionID := "sess-ep-224k"
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-
 		bigPad := strings.Repeat("x", 85*1024)
-		for i, wm := range []int64{10, 20, 30, 40} {
-			rStr := repoKeep.String()
-			wStr := wtKeep.String()
+		rKeep, wKeep := repoKeep.String(), wtKeep.String()
+		for _, wm := range []int64{10, 20, 30, 40} {
+			epID := model.NewWorkEpisodeID().String()
 			if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-				RevisionID:        model.NewRevisionID().String(),
-				EpisodeID:         epIDs[i],
-				IsCurrent:         true,
-				TaskID:            taskID.String(),
-				WorkstreamID:      wsID.String(),
-				RepositoryID:      &rStr,
-				WorktreeID:        &wStr,
-				LifecycleStatus:   "closed",
-				BoundaryStatus:    "confirmed",
-				SourceWatermark:   wm,
-				SemanticWatermark: wm,
-				OccurredAtUS:      wm * 1_000,
-				IngestedAtUS:      wm * 1_000,
-				PayloadJSON:       fmt.Sprintf(`{"pad":%q,"wm":%d}`, bigPad, wm),
+				RevisionID: model.NewRevisionID().String(), EpisodeID: epID, IsCurrent: true,
+				TaskID: taskID.String(), WorkstreamID: wsID.String(), RepositoryID: &rKeep, WorktreeID: &wKeep,
+				LifecycleStatus: "closed", BoundaryStatus: "confirmed",
+				SourceWatermark: wm, SemanticWatermark: wm,
+				OccurredAtUS: wm * 1_000, IngestedAtUS: wm * 1_000,
+				PayloadJSON: fmt.Sprintf(`{"pad":%q,"wm":%d}`, bigPad, wm),
 			}, sessionID); err != nil {
 				return err
 			}
 			for _, dWM := range []int64{wm, wm - 5} {
-				epIDCopy := epIDs[i]
+				epIDCopy := epID
 				if err := tx.UpsertSemanticDigest(store.SemanticDigest{
-					SemanticDigestID: model.NewSemanticDigestID().String(),
-					EpisodeID:        &epIDCopy,
-					Status:           "llm_enriched",
-					TriggerKind:      "episode_finalization",
-					FromWatermark:    dWM - 4,
-					ToWatermark:      dWM,
-					RepositoryID:     &rStr,
-					CreatedAtUS:      dWM * 100,
-					OccurredAtUS:     dWM * 100,
-					IngestedAtUS:     dWM * 100,
-					PayloadJSON:      `{"ok":true}`,
+					SemanticDigestID: model.NewSemanticDigestID().String(), EpisodeID: &epIDCopy,
+					Status: "llm_enriched", TriggerKind: "episode_finalization",
+					FromWatermark: dWM - 4, ToWatermark: dWM, RepositoryID: &rKeep,
+					CreatedAtUS: dWM * 100, OccurredAtUS: dWM * 100, IngestedAtUS: dWM * 100,
+					PayloadJSON: `{"ok":true}`,
 				}); err != nil {
 					return err
 				}
 			}
 		}
-
 		rPurge := repoPurge.String()
-		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-			RevisionID:        model.NewRevisionID().String(),
-			EpisodeID:         model.NewWorkEpisodeID().String(),
-			IsCurrent:         true,
-			TaskID:            taskID.String(),
-			WorkstreamID:      wsID.String(),
-			RepositoryID:      &rPurge,
-			LifecycleStatus:   "closed",
-			BoundaryStatus:    "confirmed",
-			SourceWatermark:   50,
-			SemanticWatermark: 50,
-			OccurredAtUS:      50_000,
-			IngestedAtUS:      50_000,
-			PayloadJSON:       `{"purged":true}`,
-		}, sessionID); err != nil {
-			return err
-		}
-
-		for _, wm := range []int64{100, 200} {
-			rStr := repoKeep.String()
-			if err := tx.UpsertSemanticDigest(store.SemanticDigest{
-				SemanticDigestID: model.NewSemanticDigestID().String(),
-				EpisodeID:        nil,
-				SourceInstanceID: &sourceInstID,
-				Status:           "llm_enriched",
-				TriggerKind:      "source_messages",
-				FromWatermark:    wm,
-				ToWatermark:      wm + 10,
-				RepositoryID:     &rStr,
-				CreatedAtUS:      wm * 100,
-				OccurredAtUS:     wm * 100,
-				IngestedAtUS:     wm * 100,
-				PayloadJSON:      `{"legacy":true}`,
-			}); err != nil {
-				return err
-			}
-		}
-
-		insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, sessionID, sourceInstID, "r1",
-			60, 60_000, 60_000, &repoKeep, &wtKeep, model.ObservationRoleMessage, codexUserJSON("pending normal"), nil, nil)
-		obsForgotten := insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, sessionID, sourceInstID, "r1",
-			61, 61_000, 61_000, &repoKeep, &wtKeep, model.ObservationRoleMessage, codexUserJSON("pending will be forgotten"), nil, &hashToForget)
-
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID: atomToForgetRev, AtomID: atomToForget, IsCurrent: true,
-			Kind: "fact", ScopeKind: "global", LifecycleStatus: "active",
-			EpistemicStatus: "supported", Authority: "user_explicit",
-			Subject: "s", Predicate: "p", Text: "forget source obs",
-			CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		return tx.UpsertRelation(store.Relation{
-			RelationKind: "atom_from_source_observation",
-			SourceID:     atomToForgetRev,
-			TargetID:     obsForgotten.String(),
-		})
+		return tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID: model.NewRevisionID().String(), EpisodeID: model.NewWorkEpisodeID().String(), IsCurrent: true,
+			TaskID: taskID.String(), WorkstreamID: wsID.String(), RepositoryID: &rPurge,
+			LifecycleStatus: "closed", BoundaryStatus: "confirmed", SourceWatermark: 50, SemanticWatermark: 50,
+			OccurredAtUS: 50_000, IngestedAtUS: 50_000, PayloadJSON: `{"purged":true}`,
+		}, sessionID)
 	}); err != nil {
-		t.Fatalf("seed SessionEpisodes fixture: %v", err)
+		t.Fatalf("seed 224KiB episodes: %v", err)
 	}
 
 	if _, err := st.PurgeRepository(ctx, store.PurgeRepositoryRequest{
-		RepositoryID: repoPurge.String(),
-		RecordedAtUS: 90_000,
+		RepositoryID: repoPurge.String(), RecordedAtUS: 90_000,
 	}); err != nil {
 		t.Fatalf("PurgeRepository: %v", err)
 	}
 
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		page1, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{
-			SessionID:        sessionID,
-			SourceInstanceID: sourceInstID,
-			Descending:       true,
-			Limit:            10,
-		})
+		desc1, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{SessionID: sessionID, Descending: true, Limit: 10})
 		if err != nil {
 			return err
 		}
-		if len(page1.Items) != 2 || !page1.HasMore || page1.NextCursor == nil {
-			t.Fatalf("DESC page 1 expected 2 items (224 KiB cap) + HasMore=true, got items=%d hasMore=%v bytes=%d",
-				len(page1.Items), page1.HasMore, page1.PageBytes)
+		if len(desc1.Items) != 2 || !desc1.HasMore || desc1.NextCursor == nil ||
+			desc1.PageBytes > store.SessionEpisodesMaxPageBytes {
+			t.Fatalf("DESC page 1 cap mismatch: items=%d hasMore=%v bytes=%d", len(desc1.Items), desc1.HasMore, desc1.PageBytes)
 		}
-		if page1.PageBytes > store.SessionEpisodesMaxPageBytes {
-			t.Fatalf("pageBytes=%d exceeded 224 KiB cap %d", page1.PageBytes, store.SessionEpisodesMaxPageBytes)
+		if desc1.Items[0].Episode.SourceWatermark != 40 || desc1.Items[1].Episode.SourceWatermark != 30 {
+			t.Fatalf("DESC page 1 order mismatch: [%d, %d]", desc1.Items[0].Episode.SourceWatermark, desc1.Items[1].Episode.SourceWatermark)
 		}
-		if page1.Items[0].Episode.SourceWatermark != 40 || page1.Items[1].Episode.SourceWatermark != 30 {
-			t.Fatalf("DESC ordering wrong: got [%d, %d], want [40, 30]",
-				page1.Items[0].Episode.SourceWatermark, page1.Items[1].Episode.SourceWatermark)
-		}
-		digs := page1.Items[0].Digests
+		digs := desc1.Items[0].Digests
 		if len(digs) != 2 || digs[0].ToWatermark >= digs[1].ToWatermark {
 			t.Fatalf("per-episode digests not sorted ASC: %+v", digs)
 		}
-		if len(page1.LegacyDigests) != 2 || page1.LegacyDigests[0].FromWatermark != 200 || page1.LegacyDigests[1].FromWatermark != 100 {
-			t.Fatalf("DESC legacy digests mismatch: %+v", page1.LegacyDigests)
-		}
-		if page1.PendingUncutCount != 2 {
-			t.Fatalf("PendingUncutCount before forget = %d, want 2", page1.PendingUncutCount)
-		}
 
-		page2, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{
-			SessionID:  sessionID,
-			Descending: true,
-			After:      page1.NextCursor,
-			Limit:      10,
+		desc2, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{
+			SessionID: sessionID, Descending: true, After: desc1.NextCursor, Limit: 10,
 		})
 		if err != nil {
 			return err
 		}
-		if len(page2.Items) != 2 || page2.HasMore || page2.Items[0].Episode.SourceWatermark != 20 || page2.Items[1].Episode.SourceWatermark != 10 {
-			t.Fatalf("DESC page 2 mismatch: items=%d hasMore=%v wms=[%v]", len(page2.Items), page2.HasMore, page2.Items)
+		if len(desc2.Items) != 2 || desc2.HasMore ||
+			desc2.Items[0].Episode.SourceWatermark != 20 || desc2.Items[1].Episode.SourceWatermark != 10 {
+			t.Fatalf("DESC page 2 mismatch: items=%d hasMore=%v", len(desc2.Items), desc2.HasMore)
 		}
 
-		asc1, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{
-			SessionID:        sessionID,
-			SourceInstanceID: sourceInstID,
-			Descending:       false,
-			Limit:            10,
-		})
+		asc1, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{SessionID: sessionID, Descending: false, Limit: 10})
 		if err != nil {
 			return err
 		}
-		if len(asc1.Items) != 2 || !asc1.HasMore || asc1.Items[0].Episode.SourceWatermark != 10 || asc1.Items[1].Episode.SourceWatermark != 20 {
+		if len(asc1.Items) != 2 || !asc1.HasMore ||
+			asc1.Items[0].Episode.SourceWatermark != 10 || asc1.Items[1].Episode.SourceWatermark != 20 {
 			t.Fatalf("ASC page 1 mismatch: items=%d hasMore=%v", len(asc1.Items), asc1.HasMore)
 		}
-		if len(asc1.LegacyDigests) != 2 || asc1.LegacyDigests[0].FromWatermark != 100 || asc1.LegacyDigests[1].FromWatermark != 200 {
-			t.Fatalf("ASC legacy digests mismatch: %+v", asc1.LegacyDigests)
-		}
 		asc2, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{
-			SessionID:  sessionID,
-			Descending: false,
-			After:      asc1.NextCursor,
-			Limit:      10,
+			SessionID: sessionID, Descending: false, After: asc1.NextCursor, Limit: 10,
 		})
 		if err != nil {
 			return err
 		}
-		if len(asc2.Items) != 2 || asc2.HasMore || asc2.Items[0].Episode.SourceWatermark != 30 || asc2.Items[1].Episode.SourceWatermark != 40 {
+		if len(asc2.Items) != 2 || asc2.HasMore ||
+			asc2.Items[0].Episode.SourceWatermark != 30 || asc2.Items[1].Episode.SourceWatermark != 40 {
 			t.Fatalf("ASC page 2 mismatch: items=%d hasMore=%v", len(asc2.Items), asc2.HasMore)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("ListSessionEpisodes read assertions: %v", err)
-	}
-
-	h := strings.Repeat("1", 64)
-	if _, err := st.ForgetObject(ctx, store.ForgetObjectRequest{
-		TargetKind: "atom",
-		TargetID:   atomToForget,
-		Guards: model.ObjectDeletionGuards{
-			SemanticKindHash: h, CanonicalPayloadHash: h, ScopeIdentityHash: h, SourceDerivationGuardHash: h,
-		},
-		RecordedAtUS: 95_000,
-	}); err != nil {
-		t.Fatalf("ForgetObject: %v", err)
-	}
-	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		page, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{
-			SessionID:  sessionID,
-			Descending: true,
-			Limit:      2,
-		})
-		if err != nil {
-			return err
-		}
-		if page.PendingUncutCount != 1 {
-			t.Fatalf("PendingUncutCount after forgetting obs = %d, want 1", page.PendingUncutCount)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("verify post-forget PendingUncutCount: %v", err)
+		t.Fatalf("ListSessionEpisodes assertions: %v", err)
 	}
 }

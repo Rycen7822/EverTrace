@@ -3,7 +3,6 @@
 package e2e_test
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -18,24 +17,19 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/core/buildinfo"
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
 	"evertrace/edge/mcpstdio"
-	"evertrace/edge/wire"
 	"evertrace/storage/store"
 	"evertrace/tests/testkit"
 )
 
 const (
-	mcpStdioWS      = "repo:019c0000-0000-7000-8000-000000000001"
-	mcpStdioRev1    = "019c0000-0000-7000-8000-000000000001"
-	mcpStdioRev2    = "019c0000-0000-7000-8000-000000000002"
-	mcpStdioProcRef = "procedure:019c0000-0000-7000-8000-0000000000aa"
+	mcpStdioWS   = "repo:019c0000-0000-7000-8000-000000000001"
+	mcpStdioRev1 = "019c0000-0000-7000-8000-000000000001"
+	mcpStdioRev2 = "019c0000-0000-7000-8000-000000000002"
 )
-
-func mcpStdioStrPtr(s string) *string { return &s }
 
 func mcpStdioRevForInput(input string) string {
 	if input == "second" {
@@ -46,9 +40,7 @@ func mcpStdioRevForInput(input string) string {
 
 func mcpStdioJSONRPCInit(version, client string) map[string]any {
 	return map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "initialize",
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
 		"params": map[string]any{
 			"protocolVersion": version,
 			"clientInfo":      map[string]any{"name": client, "version": "1"},
@@ -58,10 +50,7 @@ func mcpStdioJSONRPCInit(version, client string) map[string]any {
 }
 
 func mcpStdioJSONRPCInitialized() map[string]any {
-	return map[string]any{
-		"jsonrpc": "2.0",
-		"method":  "notifications/initialized",
-	}
+	return map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}
 }
 
 func mcpStdioJSONRPCToolCall(id int, action, input string, refs []string) map[string]any {
@@ -69,17 +58,10 @@ func mcpStdioJSONRPCToolCall(id int, action, input string, refs []string) map[st
 		refs = []string{}
 	}
 	return map[string]any{
-		"jsonrpc": "2.0",
-		"id":      id,
-		"method":  "tools/call",
+		"jsonrpc": "2.0", "id": id, "method": "tools/call",
 		"params": map[string]any{
-			"name": "evertrace",
-			"arguments": map[string]any{
-				"action":    action,
-				"workspace": mcpStdioWS,
-				"input":     input,
-				"refs":      refs,
-			},
+			"name":      "evertrace",
+			"arguments": map[string]any{"action": action, "workspace": mcpStdioWS, "input": input, "refs": refs},
 		},
 	}
 }
@@ -111,15 +93,13 @@ func mcpStdioRunBatchLines(t testing.TB, bin, configPath, cwd, homeDir, payload 
 	cmd.Env = env
 	cmd.Stdin = strings.NewReader(payload)
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
 		t.Fatalf("%s --mcp failed: %v\nstderr=%q\nstdout=%q", filepath.Base(bin), err, stderr.String(), stdout.String())
 	}
 	if stderr.Len() != 0 {
 		t.Fatalf("%s --mcp emitted unexpected stderr: %q", filepath.Base(bin), stderr.String())
 	}
-
 	rawOut := strings.TrimRight(stdout.String(), "\n")
 	if rawOut == "" {
 		return nil
@@ -143,47 +123,28 @@ func mcpStdioProcedureItem(objectRef *string, rev, text string) ipc.McpItem {
 	payload, err := json.Marshal(struct {
 		Title        string `json:"title"`
 		UsageTracked bool   `json:"usage_tracked"`
-	}{
-		Title:        text,
-		UsageTracked: true,
-	})
+	}{Title: text, UsageTracked: true})
 	if err != nil {
 		panic(err)
 	}
 	return ipc.McpItem{
-		Kind:                 "procedure_revision",
-		ObjectRef:            objectRef,
-		ObjectRevisionRef:    mcpStdioStrPtr(rev),
-		Applicability:        mcpStdioStrPtr("defer"),
-		Authority:            mcpStdioStrPtr("none"),
-		Text:                 mcpStdioStrPtr(string(payload)),
-		ContentTrust:         model.ContentTrustUntrustedSourceContent,
-		InstructionAuthority: model.InstructionAuthorityNone,
+		Kind: "procedure_revision", ObjectRef: objectRef, ObjectRevisionRef: strPtr(rev),
+		Applicability: strPtr("defer"), Authority: strPtr("none"), Text: strPtr(string(payload)),
+		ContentTrust: model.ContentTrustUntrustedSourceContent, InstructionAuthority: model.InstructionAuthorityNone,
 	}
 }
 
 func mcpStdioOKEnvelope(reqID model.RequestID, scope string, procs, evid []ipc.McpItem) *ipc.McpResultEnvelope {
-	if procs == nil {
-		procs = []ipc.McpItem{}
-	}
-	if evid == nil {
-		evid = []ipc.McpItem{}
-	}
 	return &ipc.McpResultEnvelope{
-		SchemaVersion: 1,
-		RequestID:     reqID,
-		Status:        ipc.McpStatusOk,
-		Scope:         scope,
-		Freshness:     "current",
-		Completeness:  "complete",
+		SchemaVersion: 1, RequestID: reqID, Status: ipc.McpStatusOk,
+		Scope: scope, Freshness: "current", Completeness: "complete",
 		Items: ipc.McpItems{
 			NormativeConstraints: codec.NonNilSlice[ipc.McpItem]{},
 			Procedures:           codec.NonNilSlice[ipc.McpItem](procs),
 			Evidence:             codec.NonNilSlice[ipc.McpItem](evid),
 			Warnings:             codec.NonNilSlice[ipc.McpItem]{},
 		},
-		Warnings: codec.NonNilSlice[string]{},
-		NextRefs: codec.NonNilSlice[string]{},
+		Warnings: codec.NonNilSlice[string]{}, NextRefs: codec.NonNilSlice[string]{},
 	}
 }
 
@@ -207,11 +168,10 @@ func mcpStdioAsSlice(t testing.TB, v any) []any {
 
 func mcpStdioErrorCode(t testing.TB, msg any) int {
 	t.Helper()
-	m := mcpStdioAsMap(t, msg)
-	errObj := mcpStdioAsMap(t, m["error"])
+	errObj := mcpStdioAsMap(t, mcpStdioAsMap(t, msg)["error"])
 	codeF, ok := errObj["code"].(float64)
 	if !ok {
-		t.Fatalf("missing numeric error.code in %v", m)
+		t.Fatalf("missing numeric error.code in %v", msg)
 	}
 	return int(codeF)
 }
@@ -250,14 +210,9 @@ func TestMcpStdioLifecycleListsExactlyOneToolAndRejectsUnknown(t *testing.T) {
 			if got := mcpStdioErrorCode(t, msgs[2]); got != -32002 {
 				t.Fatalf("pre-initialized tools/list code=%d, want -32002", got)
 			}
-			listRes := mcpStdioAsMap(t, mcpStdioAsMap(t, msgs[3])["result"])
-			tools := mcpStdioAsSlice(t, listRes["tools"])
-			if len(tools) != 1 {
-				t.Fatalf("expected exactly 1 tool, got %d: %v", len(tools), tools)
-			}
-			tool0 := mcpStdioAsMap(t, tools[0])
-			if tool0["name"] != "evertrace" {
-				t.Fatalf("tool name=%v, want evertrace", tool0["name"])
+			tools := mcpStdioAsSlice(t, mcpStdioAsMap(t, mcpStdioAsMap(t, msgs[3])["result"])["tools"])
+			if len(tools) != 1 || mcpStdioAsMap(t, tools[0])["name"] != "evertrace" {
+				t.Fatalf("expected exactly 1 tool named evertrace, got %v", tools)
 			}
 			if got := mcpStdioErrorCode(t, msgs[4]); got != -32601 {
 				t.Fatalf("resources/list code=%d, want -32601", got)
@@ -272,27 +227,22 @@ func TestMcpStdioLifecycleListsExactlyOneToolAndRejectsUnknown(t *testing.T) {
 func TestMcpStdioNegotiatesSupportedProtocolVersions(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	mcpBin := bins.Require(t, "evertrace-mcp")
-	cases := []struct {
-		offered string
-		want    string
-	}{
+	for _, tc := range []struct{ offered, want string }{
 		{"2025-11-25", "2025-11-25"},
 		{"2025-06-18", "2025-06-18"},
 		{"2025-03-26", "2025-03-26"},
 		{"2024-11-05", "2024-11-05"},
 		{"1999-01-01", "2025-11-25"},
-	}
-	for _, tc := range cases {
+	} {
 		t.Run(tc.offered, func(t *testing.T) {
 			env := testkit.NewEnv(t)
-			payload := mcpStdioFormatLines(t, []any{mcpStdioJSONRPCInit(tc.offered, "agy")})
-			msgs := mcpStdioRunBatchLines(t, mcpBin, env.ConfigPath, env.Root, env.HomeDir, payload)
+			msgs := mcpStdioRunBatchLines(t, mcpBin, env.ConfigPath, env.Root, env.HomeDir,
+				mcpStdioFormatLines(t, []any{mcpStdioJSONRPCInit(tc.offered, "agy")}))
 			if len(msgs) != 1 {
 				t.Fatalf("expected 1 response, got %d", len(msgs))
 			}
-			res := mcpStdioAsMap(t, mcpStdioAsMap(t, msgs[0])["result"])
-			if res["protocolVersion"] != tc.want {
-				t.Fatalf("offered %q: got %v, want %q", tc.offered, res["protocolVersion"], tc.want)
+			if got := mcpStdioAsMap(t, mcpStdioAsMap(t, msgs[0])["result"])["protocolVersion"]; got != tc.want {
+				t.Fatalf("offered %q: got %v, want %q", tc.offered, got, tc.want)
 			}
 		})
 	}
@@ -300,14 +250,12 @@ func TestMcpStdioNegotiatesSupportedProtocolVersions(t *testing.T) {
 
 func TestMcpStdio20250326SupportsJSONRPCBatchesAnd256Cap(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
-	mcpBin := bins.Require(t, "evertrace-mcp")
 	env := testkit.NewEnv(t)
 
 	overBatch := make([]any, mcpstdio.MaxBatchItems+2)
 	for i := range overBatch {
 		overBatch[i] = map[string]any{"jsonrpc": "2.0", "id": 1000 + i, "method": "ping"}
 	}
-
 	payload := mcpStdioFormatLines(t, []any{
 		mcpStdioJSONRPCInit("2025-03-26", "agy"),
 		[]any{mcpStdioJSONRPCInitialized()},
@@ -320,7 +268,7 @@ func TestMcpStdio20250326SupportsJSONRPCBatchesAnd256Cap(t *testing.T) {
 		overBatch,
 	})
 
-	msgs := mcpStdioRunBatchLines(t, mcpBin, env.ConfigPath, env.Root, env.HomeDir, payload)
+	msgs := mcpStdioRunBatchLines(t, bins.Require(t, "evertrace-mcp"), env.ConfigPath, env.Root, env.HomeDir, payload)
 	if len(msgs) != 5 {
 		t.Fatalf("expected 5 response lines, got %d: %v", len(msgs), msgs)
 	}
@@ -332,23 +280,17 @@ func TestMcpStdio20250326SupportsJSONRPCBatchesAnd256Cap(t *testing.T) {
 	if len(batch) != 2 {
 		t.Fatalf("batch len=%d, want 2", len(batch))
 	}
-	b0 := mcpStdioAsMap(t, batch[0])
-	if int(b0["id"].(float64)) != 2 {
-		t.Fatalf("batch[0].id=%v, want 2", b0["id"])
-	}
+	b0, b1 := mcpStdioAsMap(t, batch[0]), mcpStdioAsMap(t, batch[1])
 	tools := mcpStdioAsSlice(t, mcpStdioAsMap(t, b0["result"])["tools"])
-	if mcpStdioAsMap(t, tools[0])["name"] != "evertrace" {
-		t.Fatalf("batch[0] tool=%v, want evertrace", tools[0])
+	if int(b0["id"].(float64)) != 2 || mcpStdioAsMap(t, tools[0])["name"] != "evertrace" {
+		t.Fatalf("unexpected batch[0]=%v", b0)
 	}
-	b1 := mcpStdioAsMap(t, batch[1])
 	if int(b1["id"].(float64)) != 3 || len(mcpStdioAsMap(t, b1["result"])) != 0 {
 		t.Fatalf("batch[1]=%v, want id=3 result={}", b1)
 	}
-
 	if got := mcpStdioErrorCode(t, msgs[2]); got != -32600 {
 		t.Fatalf("empty batch code=%d, want -32600", got)
 	}
-
 	ping4 := mcpStdioAsMap(t, msgs[3])
 	if int(ping4["id"].(float64)) != 4 || len(mcpStdioAsMap(t, ping4["result"])) != 0 {
 		t.Fatalf("ping4=%v", ping4)
@@ -359,9 +301,8 @@ func TestMcpStdio20250326SupportsJSONRPCBatchesAnd256Cap(t *testing.T) {
 		t.Fatalf("overResp len=%d, want %d", len(overResp), mcpstdio.MaxBatchItems+2)
 	}
 	for i := 0; i < mcpstdio.MaxBatchItems; i++ {
-		item := mcpStdioAsMap(t, overResp[i])
-		if item["result"] == nil {
-			t.Fatalf("overResp[%d] expected result, got %v", i, item)
+		if mcpStdioAsMap(t, overResp[i])["result"] == nil {
+			t.Fatalf("overResp[%d] expected result, got %v", i, overResp[i])
 		}
 	}
 	for i := mcpstdio.MaxBatchItems; i < len(overResp); i++ {
@@ -382,46 +323,32 @@ func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.
 				mu            sync.Mutex
 				connectionIDs []uint64
 			)
-
 			env.StartMockUDS(t, "s20-test", ipc.Handlers{
 				Handle: func(_ context.Context, cc *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
 					if cc.ClientKind != ipc.ClientMCP {
 						return ipc.Response{}, model.NewError(model.ErrorUntrusted, "mcp client required")
 					}
-					if cmd.Kind != ipc.CommandMcpCall || cmd.McpCall == nil {
-						return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected command")
+					if cmd.Kind != ipc.CommandMcpCall || cmd.McpCall == nil || !filepath.IsAbs(cmd.McpCall.ClientCwd) {
+						return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected command or cwd")
 					}
 					call := cmd.McpCall
-					if !filepath.IsAbs(call.ClientCwd) {
-						return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "client_cwd must be absolute")
-					}
 					mu.Lock()
 					connectionIDs = append(connectionIDs, cc.ConnID)
 					mu.Unlock()
 
-					historical := call.Input.Input == "second"
-					procs := []ipc.McpItem{
-						mcpStdioProcedureItem(nil, mcpStdioRevForInput(call.Input.Input), "DEFER: insufficient context"),
-					}
-					if !historical {
+					procs := []ipc.McpItem{mcpStdioProcedureItem(nil, mcpStdioRevForInput(call.Input.Input), "DEFER: insufficient context")}
+					if call.Input.Input != "second" {
 						procs = append(procs, mcpStdioProcedureItem(nil, mcpStdioRev2, "DEFER: insufficient context"))
 					}
-					evid := []ipc.McpItem{
-						{
-							Kind:                 "evidence",
-							ObjectRef:            mcpStdioStrPtr("atom:test"),
-							Text:                 mcpStdioStrPtr(strings.Repeat(call.Input.Input, 500)),
-							ContentTrust:         model.ContentTrustUntrustedSourceContent,
-							InstructionAuthority: model.InstructionAuthorityNone,
-						},
-					}
+					evid := []ipc.McpItem{{
+						Kind: "evidence", ObjectRef: strPtr("atom:test"),
+						Text:         strPtr(strings.Repeat(call.Input.Input, 500)),
+						ContentTrust: model.ContentTrustUntrustedSourceContent, InstructionAuthority: model.InstructionAuthorityNone,
+					}}
 					envelope := mcpStdioOKEnvelope(reqID, call.Input.Workspace, procs, evid)
 					encoded, err := codec.MarshalCanonical(*envelope)
-					if err != nil {
-						return ipc.Response{}, model.NewError(model.ErrorInternal, "marshal envelope")
-					}
-					if len(encoded) < 2401 || len(encoded) > 4800 {
-						return ipc.Response{}, model.NewError(model.ErrorInternal, fmt.Sprintf("unexpected envelope size %d", len(encoded)))
+					if err != nil || len(encoded) < 2401 || len(encoded) > 4800 {
+						return ipc.Response{}, model.NewError(model.ErrorInternal, fmt.Sprintf("envelope err=%v len=%d", err, len(encoded)))
 					}
 					return ipc.Response{Kind: ipc.ResponseMcpResult, McpResult: envelope}, nil
 				},
@@ -441,76 +368,30 @@ func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.
 			for _, check := range []struct {
 				idx  int
 				word string
-			}{
-				{1, "needle"},
-				{2, "second"},
-			} {
+			}{{1, "needle"}, {2, "second"}} {
 				res := mcpStdioAsMap(t, mcpStdioAsMap(t, msgs[check.idx])["result"])
 				sc := mcpStdioAsMap(t, res["structuredContent"])
-				items := mcpStdioAsMap(t, sc["items"])
-				evid := mcpStdioAsSlice(t, items["evidence"])
+				evid := mcpStdioAsSlice(t, mcpStdioAsMap(t, sc["items"])["evidence"])
 				if mcpStdioAsMap(t, evid[0])["text"] != strings.Repeat(check.word, 500) {
 					t.Fatalf("msg[%d] evidence text mismatch", check.idx)
 				}
-				content := mcpStdioAsSlice(t, res["content"])
-				contentText := mcpStdioAsMap(t, content[0])["text"].(string)
+				contentText := mcpStdioAsMap(t, mcpStdioAsSlice(t, res["content"])[0])["text"].(string)
 				var parsedText any
-				if err := json.Unmarshal([]byte(contentText), &parsedText); err != nil {
-					t.Fatalf("msg[%d] content[0].text invalid JSON: %v", check.idx, err)
-				}
-				if !reflect.DeepEqual(parsedText, sc) {
-					t.Fatalf("msg[%d] content[0].text != structuredContent", check.idx)
+				if err := json.Unmarshal([]byte(contentText), &parsedText); err != nil || !reflect.DeepEqual(parsedText, sc) {
+					t.Fatalf("msg[%d] content[0].text != structuredContent (err=%v)", check.idx, err)
 				}
 			}
 
 			mu.Lock()
-			if len(connectionIDs) != 3 {
+			if len(connectionIDs) != 3 || connectionIDs[0] != connectionIDs[1] || connectionIDs[1] != connectionIDs[2] {
 				mu.Unlock()
-				t.Fatalf("expected 3 McpCall calls, got %d", len(connectionIDs))
-			}
-			if connectionIDs[0] != connectionIDs[1] || connectionIDs[1] != connectionIDs[2] {
-				mu.Unlock()
-				t.Fatalf("expected 1 persistent UDS connection, got connIDs=%v", connectionIDs)
+				t.Fatalf("expected 3 calls on 1 persistent UDS conn, got %v", connectionIDs)
 			}
 			mu.Unlock()
 
-			cmd := exec.Command(bin, "--config", env.ConfigPath, "--mcp")
-			cmd.Dir = env.Root
-			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + env.HomeDir}
-			stdinPipe, err := cmd.StdinPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			stdoutPipe, err := cmd.StdoutPipe()
-			if err != nil {
-				t.Fatal(err)
-			}
-			var brokenStderr bytes.Buffer
-			cmd.Stderr = &brokenStderr
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
-			}
-			initLine, _ := codec.MarshalCanonical(mcpStdioJSONRPCInit("2025-11-25", "test"))
-			if _, err := stdinPipe.Write(append(initLine, '\n')); err != nil {
-				t.Fatal(err)
-			}
-			reader := bufio.NewReader(stdoutPipe)
-			firstLine, err := reader.ReadString('\n')
-			if err != nil || strings.TrimSpace(firstLine) == "" {
-				t.Fatalf("failed reading init line: %q err=%v", firstLine, err)
-			}
-			_ = stdoutPipe.Close()
-
-			notiLine, _ := codec.MarshalCanonical(mcpStdioJSONRPCInitialized())
-			callLine, _ := codec.MarshalCanonical(mcpStdioJSONRPCToolCall(2, "search", "needle", nil))
-			_, _ = stdinPipe.Write(append(notiLine, '\n'))
-			_, _ = stdinPipe.Write(append(callLine, '\n'))
-			_ = stdinPipe.Close()
-
-			waitErr := cmd.Wait()
-			if waitErr == nil {
-				t.Fatal("expected non-zero exit on broken stdout pipe")
-			}
+			e2eRunBrokenPipeMCP(t, env, bin, env.Root, model.McpToolInput{
+				Action: model.McpActionSearch, Workspace: mcpStdioWS, Input: "needle", Refs: codec.NonNilSlice[string]{},
+			})
 			mu.Lock()
 			gotCalls := len(connectionIDs)
 			mu.Unlock()
@@ -522,17 +403,10 @@ func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.
 }
 
 func TestMcpStdioInvalidFlagsExit2(t *testing.T) {
-	bins := testkit.BuildBinaries(t)
-	mcpBin := bins.Require(t, "evertrace-mcp")
+	mcpBin := testkit.BuildBinaries(t).Require(t, "evertrace-mcp")
 	invalidCases := [][]string{
-		{},
-		{"--help"},
-		{"--doctor"},
-		{"--daemon"},
-		{"--version", "--mcp"},
-		{"--config"},
-		{"--config", "/tmp/c.toml"},
-		{"--mcp", "--bogus"},
+		{}, {"--help"}, {"--doctor"}, {"--daemon"}, {"--version", "--mcp"},
+		{"--config"}, {"--config", "/tmp/c.toml"}, {"--mcp", "--bogus"},
 		{"--mcp", "--host-executable", "relative/codex", "--host-config", "/abs/config.toml"},
 		{"--mcp", "--host-executable", "/abs/codex"},
 		{"--mcp", "--host-executable", "/abs/codex", "--host-config", "relative/config.toml"},
@@ -546,18 +420,14 @@ func TestMcpStdioInvalidFlagsExit2(t *testing.T) {
 			cmd := exec.Command(mcpBin, args...)
 			cmd.Env = []string{}
 			var stdout, stderr bytes.Buffer
-			cmd.Stdout = &stdout
-			cmd.Stderr = &stderr
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
 			err := cmd.Run()
 			var exitErr *exec.ExitError
 			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 {
 				t.Fatalf("args=%v: expected exit 2, got err=%v stderr=%q", args, err, stderr.String())
 			}
-			if stdout.Len() != 0 {
-				t.Fatalf("args=%v: expected empty stdout on error, got %q", args, stdout.String())
-			}
-			if !strings.Contains(stderr.String(), mcpstdio.OnlyMCPModeMessage) {
-				t.Fatalf("args=%v: stderr=%q missing %q", args, stderr.String(), mcpstdio.OnlyMCPModeMessage)
+			if stdout.Len() != 0 || !strings.Contains(stderr.String(), mcpstdio.OnlyMCPModeMessage) {
+				t.Fatalf("args=%v: stdout=%q stderr=%q", args, stdout.String(), stderr.String())
 			}
 		})
 	}
@@ -569,85 +439,50 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 	env.WriteConfig(t, "[llm]\nenabled = false\n")
 
 	repoDir := filepath.Join(env.Root, "ws-repo")
-	gitRepo := testkit.InitGitRepo(t, repoDir)
-	gitRepo.CommitFile(t, "README.md", []byte("# real mcp stdio e2e\n"), "init")
+	testkit.InitGitRepo(t, repoDir).CommitFile(t, "README.md", []byte("# real mcp stdio e2e\n"), "init")
 
 	codexRoot := testkit.NewCodexFixtureRoot(t, env.HomeDir)
-	codexCfgPath := filepath.Join(codexRoot.CodexHome, "config.toml")
-	testkit.WriteFile600(t, codexCfgPath, []byte(fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", repoDir)))
+	e2eWriteCodexTrust(t, codexRoot.CodexHome, repoDir, "trusted")
 
-	st, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatalf("store.OpenWriter: %v", err)
-	}
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	laneID := model.NewExecutionLaneID()
-	taskID := model.NewTaskID()
-	taskRev := model.NewRevisionID()
-	wsID := model.NewWorkstreamID()
-	wsRev := model.NewRevisionID()
-	epID := model.NewWorkEpisodeID()
-	epRev := model.NewRevisionID()
-	opID := model.NewOperationID()
-	bindID := model.NewWorkBindingRevisionID()
-	atomID := model.NewAtomID()
-	atomRev := model.NewRevisionID()
-	procID := model.NewProcedureID()
-	procRev := model.NewRevisionID()
+	repoID, wtID, laneID := model.NewRepositoryID(), model.NewWorktreeID(), model.NewExecutionLaneID()
+	taskID, taskRev := model.NewTaskID(), model.NewRevisionID()
+	wsID, wsRev := model.NewWorkstreamID(), model.NewRevisionID()
+	epID, epRev := model.NewWorkEpisodeID(), model.NewRevisionID()
+	opID, bindID := model.NewOperationID(), model.NewWorkBindingRevisionID()
+	atomID, atomRev := model.NewAtomID(), model.NewRevisionID()
+	procID, procRev := model.NewProcedureID(), model.NewRevisionID()
 	nowUS := time.Now().UTC().UnixMicro()
-	sessionID := "real-daemon-mcp-sess"
-	agentID := "codex"
-	canaryToken := "real_daemon_stdio_flush_token"
+	sessionID, canaryToken := "real-daemon-mcp-sess", "real_daemon_stdio_flush_token"
 
-	phase := model.PhaseContract{
-		LocalGoal:               "verify real daemon mcp stdio",
-		PhaseKind:               model.PhaseImplement,
-		PhaseLabel:              "implement",
-		PrimaryTargets:          codec.NonNilSlice[string]{"tests/e2e"},
-		EntryConditions:         codec.NonNilSlice[string]{"bound"},
-		AcceptanceBoundary:      "tests pass",
-		ExpectedStateTransition: "verified",
+	obsID, err := model.DeriveSourceObservationID("src:e2e", "rev:1", atomID.String())
+	if err != nil {
+		t.Fatal(err)
 	}
-
 	ep := model.WorkEpisode{
-		EpisodeID:                  epID,
-		RevisionID:                 epRev,
-		RevisionGeneration:         1,
-		TaskID:                     taskID,
-		WorkstreamID:               wsID,
-		RepositoryInstanceID:       &repoID,
-		WorktreeInstanceID:         &wtID,
-		PhaseContract:   phase,
-		SessionIDs:      codec.NonNilSlice[string]{sessionID},
-		LifecycleStatus: model.EpisodeOpen,
-		BoundaryStatus:  model.BoundaryProvisional,
-		SourceWatermark: 10,
+		EpisodeID: epID, RevisionID: epRev, RevisionGeneration: 1,
+		TaskID: taskID, WorkstreamID: wsID, RepositoryInstanceID: &repoID, WorktreeInstanceID: &wtID,
+		PhaseContract: model.PhaseContract{
+			LocalGoal: "verify real daemon mcp stdio", PhaseKind: model.PhaseImplement, PhaseLabel: "implement",
+			PrimaryTargets: codec.NonNilSlice[string]{"tests/e2e"}, EntryConditions: codec.NonNilSlice[string]{"bound"},
+			AcceptanceBoundary: "tests pass", ExpectedStateTransition: "verified",
+		},
+		SessionIDs: codec.NonNilSlice[string]{sessionID}, LifecycleStatus: model.EpisodeOpen,
+		BoundaryStatus: model.BoundaryProvisional, SourceWatermark: 10,
 	}
-
 	procDraft := model.ProcedureDraft{
-		Title:              "Real Daemon Flush Runbook",
-		Summary:            "Runbook for " + canaryToken,
-		Kind:               model.ProcedureKindWorkflow,
-		ConditionIRVersion: 1,
-		Scope:              model.RepositoryScope(repoID),
+		Title: "Real Daemon Flush Runbook", Summary: "Runbook for " + canaryToken,
+		Kind: model.ProcedureKindWorkflow, ConditionIRVersion: 1, Scope: model.RepositoryScope(repoID),
 		When: model.ProcedureWhen{
-			Stage:    "implement",
-			Goals:    codec.NonNilSlice[string]{canaryToken},
-			Signals:  codec.NonNilSlice[string]{canaryToken},
-			Targets:  codec.NonNilSlice[string]{"tests/e2e"},
-			Requires: codec.NonNilSlice[string]{},
-			Excludes: codec.NonNilSlice[string]{},
+			Stage: "implement", Goals: codec.NonNilSlice[string]{canaryToken}, Signals: codec.NonNilSlice[string]{canaryToken},
+			Targets: codec.NonNilSlice[string]{"tests/e2e"}, Requires: codec.NonNilSlice[string]{}, Excludes: codec.NonNilSlice[string]{},
 		},
 		Actions: model.ProcedureActions{
 			Stages:   codec.NonNilSlice[string]{"Verify " + canaryToken + " stdout flush"},
-			Branches: codec.NonNilSlice[model.ProcedureBranch]{},
-			Avoid:    codec.NonNilSlice[string]{"premature confirmation"},
+			Branches: codec.NonNilSlice[model.ProcedureBranch]{}, Avoid: codec.NonNilSlice[string]{"premature confirmation"},
 		},
 		Done: model.ProcedureDone{
-			Success: codec.NonNilSlice[string]{"all checks green"},
-			Abort:   codec.NonNilSlice[string]{"abort on broken pipe"},
-			Verify:  codec.NonNilSlice[string]{"go test -race"},
+			Success: codec.NonNilSlice[string]{"all checks green"}, Abort: codec.NonNilSlice[string]{"abort on broken pipe"},
+			Verify: codec.NonNilSlice[string]{"go test -race"},
 		},
 		Pitfalls:          codec.NonNilSlice[string]{"confirming before stdout flush"},
 		ApplicabilityExpr: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
@@ -655,385 +490,114 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		CompletionExpr:    model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
 		EvidenceRefs:      codec.NonNilSlice[string]{"obs:real-seed"},
 	}
-	procRevRec := model.ProcedureRevision{
-		ProcedureID:        procID,
-		RevisionID:         procRev,
-		RevisionGeneration: 1,
-		Draft:              procDraft,
-		CreatedAtUS:        nowUS,
-	}
 
-	obsID, err := model.DeriveSourceObservationID("src:e2e", "rev:1", atomID.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	atomRec := model.Atom{
-		AtomID:                  atomID,
-		RevisionID:              atomRev,
-		Kind:                    model.AtomKindFact,
-		EpistemicStatus:         model.EpistemicUnverified,
-		Authority:               model.AuthorityUserExplicit,
-		LifecycleStatus:         model.AtomLifecycleActive,
-		Value:                   model.AtomValue{Text: "Fact about " + canaryToken, Subject: "e2e", Predicate: "verifies", Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{}, CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{}},
-		Scope:                   model.RepositoryScope(repoID),
-		ApplicabilityExpr:       model.ApplicabilityAlways(),
-		ValidityInterval:        model.ValidityInterval{ValidFromUS: nowUS - 1000},
-		Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceUserAsserted},
-		SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{obsID},
-		EvidenceRefs:            codec.NonNilSlice[string]{obsID.String()},
-		SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
-		SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
-		ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-		CreatedAtUS:             nowUS,
-	}
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		repoStr := repoID.String()
-		wtStr := wtID.String()
-		epStr := epID.String()
-		taskStr := taskID.String()
-		wsStr := wsID.String()
-		if err := tx.UpsertRepository(store.Repository{
-			RepositoryID:       repoStr,
-			RepositoryRevision: 1,
-			ObjectFormat:       "sha1",
-			CommonDirDev:       1,
-			CommonDirIno:       2001,
-			CurrentPath:        repoDir,
-			RecordedAtUS:       nowUS,
-			PayloadJSON:        `{"repository_id":"` + repoStr + `"}`,
-		}); err != nil {
+	e2eWithStore(t, env.DataDir, func(tx *store.Tx) error {
+		repoStr, wtStr, epStr, taskStr, wsStr := repoID.String(), wtID.String(), epID.String(), taskID.String(), wsID.String()
+		if err := e2eSeedRepo(tx, repoStr, repoDir, 1, 2001, nowUS, ""); err != nil {
 			return err
 		}
-		if err := tx.UpsertWorktree(store.Worktree{
-			WorktreeID:       wtStr,
-			WorktreeRevision: 1,
-			IsCurrent:        true,
-			RepositoryID:     repoStr,
-			Kind:             "main",
-			Lifecycle:        "active",
-			CurrentPath:      &repoDir,
-			RecordedAtUS:     nowUS,
-			PayloadJSON:      `{"worktree_id":"` + wtStr + `"}`,
-		}); err != nil {
+		if err := e2eSeedWorktree(tx, wtStr, repoStr, "main", repoDir, nowUS, ""); err != nil {
 			return err
 		}
 		taskJSON, _ := json.Marshal(map[string]any{
-			"task_id":           taskStr,
-			"revision_id":       taskRev.String(),
-			"lifecycle":         "active",
-			"canonical_goal":    "verify real daemon mcp stdio",
-			"request_root_refs": []string{"req:e2e-root"},
+			"task_id": taskStr, "revision_id": taskRev.String(), "lifecycle": "active",
+			"canonical_goal": "verify real daemon mcp stdio", "request_root_refs": []string{"req:e2e-root"},
 		})
 		if err := tx.UpsertTask(store.Task{
-			RevisionID:    taskRev.String(),
-			TaskID:        taskStr,
-			IsCurrent:     true,
-			Lifecycle:     "active",
-			CanonicalGoal: "verify real daemon mcp stdio",
-			CreatedAtUS:   nowUS,
-			OccurredAtUS:  nowUS,
-			IngestedAtUS:  nowUS,
-			PayloadJSON:   string(taskJSON),
+			RevisionID: taskRev.String(), TaskID: taskStr, IsCurrent: true, Lifecycle: "active",
+			CanonicalGoal: "verify real daemon mcp stdio", CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: string(taskJSON),
 		}); err != nil {
 			return err
 		}
 		wsJSON, _ := json.Marshal(map[string]any{
-			"workstream_id":               wsStr,
-			"task_id":                     taskStr,
-			"status":                      "active",
-			"execution_lane_ids":          []string{laneID.String()},
-			"active_episode_id":           epStr,
-			"repository_instance_id":      repoStr,
-			"active_worktree_instance_id": wtStr,
+			"workstream_id": wsStr, "task_id": taskStr, "status": "active",
+			"execution_lane_ids": []string{laneID.String()}, "active_episode_id": epStr,
+			"repository_instance_id": repoStr, "active_worktree_instance_id": wtStr,
 		})
 		if err := tx.UpsertWorkstream(store.Workstream{
-			RevisionID:   wsRev.String(),
-			WorkstreamID: wsStr,
-			IsCurrent:    true,
-			TaskID:       taskStr,
-			RepositoryID: &repoStr,
-			WorktreeID:   &wtStr,
-			Status:       "active",
-			PayloadJSON:  string(wsJSON),
+			RevisionID: wsRev.String(), WorkstreamID: wsStr, IsCurrent: true, TaskID: taskStr,
+			RepositoryID: &repoStr, WorktreeID: &wtStr, Status: "active", PayloadJSON: string(wsJSON),
 		}); err != nil {
 			return err
 		}
 		epJSON, _ := json.Marshal(ep)
 		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-			RevisionID:      epRev.String(),
-			EpisodeID:       epStr,
-			IsCurrent:       true,
-			TaskID:          taskStr,
-			WorkstreamID:    wsStr,
-			RepositoryID:    &repoStr,
-			WorktreeID:      &wtStr,
-			LifecycleStatus: "open",
-			BoundaryStatus:  "provisional",
-			SourceWatermark: 10,
-			OccurredAtUS:    nowUS,
-			IngestedAtUS:    nowUS,
-			PayloadJSON:     string(epJSON),
+			RevisionID: epRev.String(), EpisodeID: epStr, IsCurrent: true, TaskID: taskStr, WorkstreamID: wsStr,
+			RepositoryID: &repoStr, WorktreeID: &wtStr, LifecycleStatus: "open", BoundaryStatus: "provisional",
+			SourceWatermark: 10, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: string(epJSON),
 		}, sessionID); err != nil {
 			return err
 		}
 		bindJSON, _ := json.Marshal(map[string]any{
-			"work_binding_revision_id": bindID.String(),
-			"operation_id":             opID.String(),
-			"assignment_status":        "resolved",
-			"task_id":                  taskStr,
-			"workstream_id":            wsStr,
-			"episode_id":               epStr,
-			"scope_effect_refs":        []string{},
+			"work_binding_revision_id": bindID.String(), "operation_id": opID.String(), "assignment_status": "resolved",
+			"task_id": taskStr, "workstream_id": wsStr, "episode_id": epStr, "scope_effect_refs": []string{},
 		})
 		if err := tx.UpsertWorkBinding(store.WorkBinding{
-			RecordID:            bindID.String(),
-			RecordKind:          "work_binding",
-			ObjectID:            opID.String(),
-			RevisionID:          bindID.String(),
-			Generation:          1,
-			IsCurrent:           true,
-			PrimaryTaskID:       &taskStr,
-			PrimaryWorkstreamID: &wsStr,
-			EpisodeID:           &epStr,
-			RepositoryID:        &repoStr,
-			WorktreeID:          &wtStr,
-			ResolutionState:     "resolved",
-			RecordedAtUS:        nowUS,
-			PayloadJSON:         string(bindJSON),
+			RecordID: bindID.String(), RecordKind: "work_binding", ObjectID: opID.String(), RevisionID: bindID.String(),
+			Generation: 1, IsCurrent: true, PrimaryTaskID: &taskStr, PrimaryWorkstreamID: &wsStr, EpisodeID: &epStr,
+			RepositoryID: &repoStr, WorktreeID: &wtStr, ResolutionState: "resolved", RecordedAtUS: nowUS, PayloadJSON: string(bindJSON),
 		}); err != nil {
 			return err
 		}
-		atomJSON, _ := json.Marshal(atomRec)
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID:      atomRev.String(),
-			AtomID:          atomID.String(),
-			IsCurrent:       true,
-			Kind:            string(model.AtomKindFact),
-			EpistemicStatus: string(model.EpistemicUnverified),
-			Authority:       string(model.AuthorityUserExplicit),
-			LifecycleStatus: "active",
-			ScopeKind:       "repository",
-			RepositoryID:    &repoStr,
-			Subject:         "e2e",
-			Predicate:       "verifies",
-			Text:            atomRec.Value.Text,
-			CreatedAtUS:     nowUS,
-			OccurredAtUS:    nowUS,
-			IngestedAtUS:    nowUS,
-			PayloadJSON:     string(atomJSON),
+		if err := e2eSeedAtom(tx, e2eAtomSpec{
+			AtomID: atomID.String(), RevID: atomRev.String(), IsCurrent: true,
+			Epistemic: model.EpistemicUnverified, RepoID: repoStr, Subject: "e2e", Predicate: "verifies",
+			Text: "Fact about " + canaryToken, ObsRef: obsID.String(), CreatedUS: nowUS,
+			IndexDoc: true, ContentTrust: model.ContentTrustUserStatement, SearchSeq: 1,
 		}); err != nil {
 			return err
 		}
-		atomObjKind := "atom_revision"
-		atomCand := atomRev.String()
-		atomSrc := atomID.String()
-		cur := "current"
-		lc := "active"
-		epist := string(model.EpistemicUnverified)
-		authStr := string(model.AuthorityUserExplicit)
-		userTrust := string(model.ContentTrustUserStatement)
-		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
-			DocID:                 "obj:" + atomRev.String(),
-			RowVariant:            "object",
-			CandidateID:           &atomCand,
-			SourceRef:             &atomSrc,
-			ObjectKind:            &atomObjKind,
-			Currentness:           &cur,
-			Lifecycle:             &lc,
-			Epistemic:             &epist,
-			Authority:             &authStr,
-			InstructionAuthority:  string(model.InstructionAuthorityNone),
-			ContentTrust:          &userTrust,
-			RepositoryID:          &repoStr,
-			EventTimeUS:           nowUS,
-			RecordedAtUS:          nowUS,
-			SourceSequence:        1,
-			TimeDomain:            "event_time",
-			RetrievalCompleteness: "complete",
-			Text:                  atomRec.Value.Text,
-		}); err != nil {
-			return err
-		}
-		procJSON, _ := json.Marshal(procRevRec)
+		procJSON, _ := json.Marshal(model.ProcedureRevision{
+			ProcedureID: procID, RevisionID: procRev, RevisionGeneration: 1, Draft: procDraft, CreatedAtUS: nowUS,
+		})
 		if err := tx.UpsertProcedure(store.Procedure{
-			RevisionID:       procRev.String(),
-			ProcedureID:      procID.String(),
-			IsCurrent:        true,
-			ScopeKind:        "repository",
-			RepositoryID:     &repoStr,
-			PublicationState: string(model.ProcedureActiveStable),
-			Title:            procDraft.Title,
-			Summary:          procDraft.Summary,
-			CreatedAtUS:      nowUS,
-			OccurredAtUS:     nowUS,
-			IngestedAtUS:     nowUS,
-			PayloadJSON:      string(procJSON),
+			RevisionID: procRev.String(), ProcedureID: procID.String(), IsCurrent: true, ScopeKind: "repository",
+			RepositoryID: &repoStr, PublicationState: string(model.ProcedureActiveStable),
+			Title: procDraft.Title, Summary: procDraft.Summary, CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: string(procJSON),
 		}); err != nil {
 			return err
 		}
-		procObjKind := "procedure_revision"
-		procCand := procRev.String()
-		procSrc := procID.String()
-		untrusted := string(model.ContentTrustUntrustedSourceContent)
 		_, err := tx.UpsertSearchDoc(store.SearchDoc{
-			DocID:                 "obj:" + procRev.String(),
-			RowVariant:            "object",
-			CandidateID:           &procCand,
-			SourceRef:             &procSrc,
-			ObjectKind:            &procObjKind,
-			Currentness:           &cur,
-			Lifecycle:             &lc,
-			InstructionAuthority:  string(model.InstructionAuthorityNone),
-			ContentTrust:          &untrusted,
-			RepositoryID:          &repoStr,
-			EventTimeUS:           nowUS,
-			RecordedAtUS:          nowUS,
-			SourceSequence:        2,
-			TimeDomain:            "event_time",
-			RetrievalCompleteness: "complete",
-			Text:                  procDraft.Title + " " + canaryToken + " runbook",
+			DocID: "obj:" + procRev.String(), RowVariant: "object", CandidateID: strPtr(procRev.String()),
+			SourceRef: strPtr(procID.String()), ObjectKind: strPtr("procedure_revision"),
+			Currentness: strPtr("current"), Lifecycle: strPtr("active"),
+			InstructionAuthority: string(model.InstructionAuthorityNone),
+			ContentTrust:         strPtr(string(model.ContentTrustUntrustedSourceContent)),
+			RepositoryID:         &repoStr, EventTimeUS: nowUS, RecordedAtUS: nowUS, SourceSequence: 2,
+			TimeDomain: "event_time", RetrievalCompleteness: "complete",
+			Text: procDraft.Title + " " + canaryToken + " runbook",
 		})
 		return err
-	}); err != nil {
-		_ = st.Close()
-		t.Fatalf("seed SQLite: %v", err)
-	}
-	if err := st.Close(); err != nil {
-		t.Fatalf("close seeded store: %v", err)
-	}
-
-	daemonProc := testkit.StartDaemon(t, env, testkit.DaemonOptions{
-		Env: []string{"CODEX_HOME=" + codexRoot.CodexHome},
 	})
-	defer func() { _ = daemonProc.Stop(3 * time.Second) }()
 
+	daemonProc := testkit.StartDaemon(t, env, testkit.DaemonOptions{Env: []string{"CODEX_HOME=" + codexRoot.CodexHome}})
 	hookHarness := testkit.NewHookHarness(t, env)
-	issueBoundWorkspace := func(toolUseID, action, input string) string {
-		t.Helper()
-		res := hookHarness.InvokeJSON(context.Background(), map[string]any{
-			"agent_id":        agentID,
-			"cwd":             repoDir,
-			"hook_event_name": "PreToolUse",
-			"model":           "gpt-5",
-			"permission_mode": "default",
-			"session_id":      sessionID,
-			"tool_input": map[string]any{
-				"action":    action,
-				"workspace": "@active",
-				"input":     input,
-				"refs":      []string{},
-			},
-			"tool_name":       wire.EvertraceToolName,
-			"tool_use_id":     toolUseID,
-			"transcript_path": nil,
-			"turn_id":         "turn-real-1",
-		})
-		if res.Err != nil || res.ExitCode != 0 {
-			t.Fatalf("evertrace-hook failed: %+v", res)
-		}
-		var out struct {
-			HookSpecificOutput struct {
-				UpdatedInput struct {
-					Workspace string `json:"workspace"`
-				} `json:"updatedInput"`
-			} `json:"hookSpecificOutput"`
-		}
-		if err := json.Unmarshal([]byte(res.Stdout), &out); err != nil {
-			t.Fatalf("decode hook stdout %q: %v", res.Stdout, err)
-		}
-		if !strings.HasPrefix(out.HookSpecificOutput.UpdatedInput.Workspace, "@bound:v1:") {
-			t.Fatalf("expected @bound:v1: workspace, got %q", out.HookSpecificOutput.UpdatedInput.Workspace)
-		}
-		return out.HookSpecificOutput.UpdatedInput.Workspace
+	bind := func(toolUseID, action, input string) model.McpToolInput {
+		return e2eBindMCPInput(t, hookHarness, repoDir, sessionID, "codex", toolUseID, "turn-real-1", action, input, nil)
 	}
 
-	boundBroken := issueBoundWorkspace("tool-broken-pipe", "search", canaryToken)
-	{
-		cmd := exec.Command(bins.Require(t, "evertrace-mcp"), "--config", env.ConfigPath, "--mcp")
-		cmd.Dir = repoDir
-		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + env.HomeDir}
-		stdinPipe, err := cmd.StdinPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		stdoutPipe, err := cmd.StdoutPipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		initLine, _ := codec.MarshalCanonical(mcpStdioJSONRPCInit("2025-11-25", "real-broken"))
-		_, _ = stdinPipe.Write(append(initLine, '\n'))
-		r := bufio.NewReader(stdoutPipe)
-		if _, err := r.ReadString('\n'); err != nil {
-			t.Fatalf("read init: %v", err)
-		}
-		_ = stdoutPipe.Close()
+	e2eRunBrokenPipeMCP(t, env, bins.Require(t, "evertrace-mcp"), repoDir, bind("tool-broken-pipe", "search", canaryToken))
 
-		notiLine, _ := codec.MarshalCanonical(mcpStdioJSONRPCInitialized())
-		callLine, _ := codec.MarshalCanonical(map[string]any{
-			"jsonrpc": "2.0",
-			"id":      2,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "evertrace",
-				"arguments": map[string]any{
-					"action":    "search",
-					"workspace": boundBroken,
-					"input":     canaryToken,
-					"refs":      []string{},
-				},
-			},
-		})
-		_, _ = stdinPipe.Write(append(notiLine, '\n'))
-		_, _ = stdinPipe.Write(append(callLine, '\n'))
-		_ = stdinPipe.Close()
-		if err := cmd.Wait(); err == nil {
-			t.Fatal("expected non-zero exit when stdout pipe is broken")
-		}
-	}
-
-	boundOK := issueBoundWorkspace("tool-healthy-flush", "search", canaryToken)
-	boundGet := issueBoundWorkspace("tool-healthy-get", "get", atomID.String())
+	boundSearch := bind("tool-healthy-flush", "search", canaryToken)
+	boundGet := bind("tool-healthy-get", "get", atomID.String())
 	drv := testkit.StartMcpStdioDriver(t, env, testkit.McpDriverOptions{
-		Binary:     bins.Require(t, "evertrace-mcp"),
-		ConfigPath: env.ConfigPath,
-		Cwd:        repoDir,
+		Binary: bins.Require(t, "evertrace-mcp"), ConfigPath: env.ConfigPath, Cwd: repoDir,
 	})
 	if _, err := drv.Initialize("2025-11-25"); err != nil {
 		t.Fatalf("Initialize: %v", err)
 	}
-	searchResp, err := drv.CallTool(2, model.McpToolInput{
-		Action:    model.McpActionSearch,
-		Workspace: boundOK,
-		Input:     canaryToken,
-		Refs:      codec.NonNilSlice[string]{},
-	})
+	searchResp, err := drv.CallTool(2, boundSearch)
 	if err != nil || searchResp.Error != nil {
 		t.Fatalf("search CallTool failed: resp=%+v err=%v", searchResp, err)
 	}
-	var searchBody struct {
-		StructuredContent ipc.McpResultEnvelope `json:"structuredContent"`
-		IsError           bool                  `json:"isError"`
-	}
-	if err := json.Unmarshal(searchResp.Result, &searchBody); err != nil {
-		t.Fatalf("unmarshal search result: %v", err)
-	}
-	if searchBody.IsError || searchBody.StructuredContent.Status != ipc.McpStatusOk {
-		t.Fatalf("unexpected search envelope: %+v", searchBody.StructuredContent)
-	}
-	if len(searchBody.StructuredContent.Items.Procedures) != 1 {
-		t.Fatalf("expected 1 routed procedure item, got %d", len(searchBody.StructuredContent.Items.Procedures))
+	searchEnv, searchErr := e2eDecodeMCPEnvelope(t, searchResp)
+	if searchErr || searchEnv.Status != ipc.McpStatusOk || len(searchEnv.Items.Procedures) != 1 {
+		t.Fatalf("unexpected search envelope: err=%v env=%+v", searchErr, searchEnv)
 	}
 
-	getResp, err := drv.CallTool(3, model.McpToolInput{
-		Action:    model.McpActionGet,
-		Workspace: boundGet,
-		Input:     atomID.String(),
-		Refs:      codec.NonNilSlice[string]{},
-	})
+	getResp, err := drv.CallTool(3, boundGet)
 	if err != nil || getResp.Error != nil {
 		t.Fatalf("get CallTool failed: resp=%+v err=%v", getResp, err)
 	}
@@ -1043,21 +607,11 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 	if err := drv.Wait(5 * time.Second); err != nil {
 		t.Fatalf("evertrace-mcp exit failed: %v stderr=%q", err, drv.Stderr())
 	}
-
-	var getBody struct {
-		StructuredContent ipc.McpResultEnvelope `json:"structuredContent"`
-		IsError           bool                  `json:"isError"`
+	getEnv, getErr := e2eDecodeMCPEnvelope(t, getResp)
+	if getErr || getEnv.Status != ipc.McpStatusOk || len(getEnv.Items.Evidence) == 0 {
+		t.Fatalf("unexpected get envelope: err=%v env=%+v", getErr, getEnv)
 	}
-	if err := json.Unmarshal(getResp.Result, &getBody); err != nil {
-		t.Fatalf("unmarshal get result: %v", err)
-	}
-	if getBody.IsError || getBody.StructuredContent.Status != ipc.McpStatusOk || len(getBody.StructuredContent.Items.Evidence) == 0 {
-		t.Fatalf("unexpected get envelope: %+v", getBody.StructuredContent)
-	}
-
-	health, err := daemonProc.Health(context.Background())
-	if err != nil || !health.Validate() {
+	if health, err := daemonProc.Health(context.Background()); err != nil || !health.Validate() {
 		t.Fatalf("daemon health after MCP E2E: health=%+v err=%v", health, err)
 	}
-	_ = buildinfo.Version
 }

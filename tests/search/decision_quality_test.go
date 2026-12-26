@@ -28,24 +28,11 @@ import (
 	"evertrace/memory/llm"
 	"evertrace/storage/store"
 	"evertrace/storage/vector"
+	"evertrace/tests/memtest"
 	"evertrace/tests/testkit"
 )
 
 const oomTailMarker = "CUDA_OOM_TAIL_MARKER_BATCH128_SCORELESS"
-
-func writeCodexRolloutJSONL(t *testing.T, path string, lines []map[string]any) {
-	t.Helper()
-	var b strings.Builder
-	for _, line := range lines {
-		raw, err := json.Marshal(line)
-		if err != nil {
-			t.Fatalf("marshal rollout line: %v", err)
-		}
-		b.Write(raw)
-		b.WriteByte('\n')
-	}
-	testkit.WriteFile600(t, path, []byte(b.String()))
-}
 
 func codexMsgLine(ts, role, text string) map[string]any {
 	contentType := "input_text"
@@ -89,7 +76,7 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 	sessionsRoot := filepath.Join(codexDir, "sessions")
 	datedDir := filepath.Join(sessionsRoot, "2026", "09", "11")
 	testkit.Mkdir700(t, datedDir)
-	writeCodexTrustConfig(t, codexDir, map[string]string{
+	memtest.WriteCodexTrustConfig(t, codexDir, map[string]string{
 		workspaceDir: "trusted",
 	})
 
@@ -106,7 +93,7 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 		t.Fatalf("expected >6 KiB OOM log, got %d", len(longOOMLog))
 	}
 
-	writeCodexRolloutJSONL(t, filepath.Join(datedDir, "rollout-2026-09-11T00-00-00-"+sessionA+".jsonl"), []map[string]any{
+	memtest.WriteCodexRolloutJSONL(t, filepath.Join(datedDir, "rollout-2026-09-11T00-00-00-"+sessionA+".jsonl"), []map[string]any{
 		{
 			"timestamp": "2026-09-11T00:00:00Z",
 			"type":      "session_meta",
@@ -115,15 +102,18 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 		codexMsgLine("2026-09-11T00:00:01Z", "user", "Reproduce mutex deadlock in crates/store/src/lock.rs and test a lock-free queue."),
 		codexMsgLine("2026-09-11T00:00:02Z", "assistant", "Tried lock-free queue in crates/store/src/lock.rs; cargo test lock_race failed, reverted."),
 		codexMsgLine("2026-09-11T00:00:03Z", "user", "Switch to canonical lock ordering (lock_a before lock_b) and draft scripts/bench_helper.py."),
-		codexMsgLine("2026-09-11T00:00:04Z", "assistant", "Canonical lock ordering passed cargo test lock_order (verified-passing). scripts/bench_helper.py written-untested."),
+		codexMsgLine("2026-09-11T00:00:04Z", "assistant",
+			"Canonical lock ordering passed cargo test lock_order (verified-passing). scripts/bench_helper.py written-untested."),
 		codexMsgLine("2026-09-11T00:00:05Z", "user", "Run autoresearch exp1: lr=1e-3 on eval_v1 and batch_size=128 throughput test."),
 		codexToolOutputLine("2026-09-11T00:00:06Z", longOOMLog),
-		codexMsgLine("2026-09-11T00:00:07Z", "assistant", "lr=1e-3 degraded val_bpb from 1.210 to 1.265 on eval_v1; batch_size=128 crashed with scoreless OOM.\n"+longOOMLog),
+		codexMsgLine("2026-09-11T00:00:07Z", "assistant",
+			"lr=1e-3 degraded val_bpb from 1.210 to 1.265 on eval_v1; batch_size=128 crashed with scoreless OOM.\n"+longOOMLog),
 		codexMsgLine("2026-09-11T00:00:08Z", "user", "Try lr=3e-4 cosine warmup on eval_v1 and compare against eval_v2 run (1.120)."),
-		codexMsgLine("2026-09-11T00:00:09Z", "assistant", "lr=3e-4 cosine warmup improved eval_v1 val_bpb 1.210 -> 1.178. eval_v2 changed dataset/eval protocol so not directly comparable."),
+		codexMsgLine("2026-09-11T00:00:09Z", "assistant",
+			"lr=3e-4 cosine warmup improved eval_v1 val_bpb 1.210 -> 1.178. eval_v2 changed dataset/eval protocol so not directly comparable."),
 	})
 
-	writeCodexRolloutJSONL(t, filepath.Join(datedDir, "rollout-2026-09-11T00-00-00-"+sessionB+".jsonl"), []map[string]any{
+	memtest.WriteCodexRolloutJSONL(t, filepath.Join(datedDir, "rollout-2026-09-11T00-00-00-"+sessionB+".jsonl"), []map[string]any{
 		{
 			"timestamp": "2026-09-11T00:00:00Z",
 			"type":      "session_meta",
@@ -133,11 +123,14 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 		codexMsgLine("2026-09-11T00:00:02Z", "assistant", "Ready to query EverTrace memory for prior episodes."),
 	})
 
-	writeCodexRolloutJSONL(t, filepath.Join(datedDir, "rollout-2026-09-11T00-20-00-"+sessionRevoked+".jsonl"), []map[string]any{
+	memtest.WriteCodexRolloutJSONL(t, filepath.Join(datedDir, "rollout-2026-09-11T00-20-00-"+sessionRevoked+".jsonl"), []map[string]any{
 		{
 			"timestamp": "2026-09-11T00:20:00Z",
 			"type":      "session_meta",
-			"payload":   map[string]any{"id": sessionRevoked, "session_id": sessionRevoked, "cwd": workspaceDir, "git": map[string]any{"commit_hash": headSHA}},
+			"payload": map[string]any{
+				"id": sessionRevoked, "session_id": sessionRevoked,
+				"cwd": workspaceDir, "git": map[string]any{"commit_hash": headSHA},
+			},
 		},
 		codexMsgLine("2026-09-11T00:20:01Z", "user", "FORBIDDEN_UNAPPROVED_SESSION CUDA out of memory canonical lock ordering"),
 	})
@@ -209,10 +202,22 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 					}
 					respObj := map[string]any{
 						"segments": []map[string]any{
-							{"end_msg_idx": c1End, "phase_label": "lock-free-reverted", "phase_kind": "analyze", "local_goal": "Test lock-free queue for mutex deadlock"},
-							{"end_msg_idx": c2End, "phase_label": "canonical-lock-order", "phase_kind": "implement", "local_goal": "Implement canonical lock ordering and bench_helper.py"},
-							{"end_msg_idx": c3End, "phase_label": "autoresearch-exp1-oom", "phase_kind": "execute", "local_goal": "Run exp1 lr=1e-3 and batch_size=128 throughput test"},
-							{"end_msg_idx": n, "phase_label": "autoresearch-exp2-eval", "phase_kind": "verify", "local_goal": "Compare lr=3e-4 eval_v1 against eval_v2"},
+							{
+								"end_msg_idx": c1End, "phase_label": "lock-free-reverted",
+								"phase_kind": "analyze", "local_goal": "Test lock-free queue for mutex deadlock",
+							},
+							{
+								"end_msg_idx": c2End, "phase_label": "canonical-lock-order",
+								"phase_kind": "implement", "local_goal": "Implement canonical lock ordering and bench_helper.py",
+							},
+							{
+								"end_msg_idx": c3End, "phase_label": "autoresearch-exp1-oom",
+								"phase_kind": "execute", "local_goal": "Run exp1 lr=1e-3 and batch_size=128 throughput test",
+							},
+							{
+								"end_msg_idx": n, "phase_label": "autoresearch-exp2-eval",
+								"phase_kind": "verify", "local_goal": "Compare lr=3e-4 eval_v1 against eval_v2",
+							},
 						},
 						"tail_start_msg_idx": n,
 					}
@@ -221,7 +226,10 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 				}
 				respObj := map[string]any{
 					"segments": []map[string]any{
-						{"end_msg_idx": max(n, uint32(1)), "phase_label": "session-b-check", "phase_kind": "analyze", "local_goal": "Check prior GPU memory and lock history"},
+						{
+							"end_msg_idx": max(n, uint32(1)), "phase_label": "session-b-check",
+							"phase_kind": "analyze", "local_goal": "Check prior GPU memory and lock history",
+						},
 					},
 					"tail_start_msg_idx": max(n, uint32(1)),
 				}
@@ -255,53 +263,76 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 					"has_user_correction": false,
 					"progress_delta":      []any{},
 					"decision_delta":      []any{},
-					"failed_routes":       []map[string]any{{"label": "lock_free_queue", "value": "lock-free queue reverted after cargo test lock_race failed", "evidence_indices": []int{0}}},
-					"resolved_items":      []any{},
-					"open_loops":          []any{},
-					"outcome_delta":       []map[string]any{{"label": "reverted", "value": "reverted lock-free queue", "evidence_indices": []int{0}}},
-					"omissions":           []any{},
-					"completeness":        "complete",
-					"outcome_score":       45,
-					"atoms":               []any{},
+					"failed_routes": []map[string]any{{
+						"label":            "lock_free_queue",
+						"value":            "lock-free queue reverted after cargo test lock_race failed",
+						"evidence_indices": []int{0},
+					}},
+					"resolved_items": []any{},
+					"open_loops":     []any{},
+					"outcome_delta":  []map[string]any{{"label": "reverted", "value": "reverted lock-free queue", "evidence_indices": []int{0}}},
+					"omissions":      []any{},
+					"completeness":   "complete",
+					"outcome_score":  45,
+					"atoms":          []any{},
 				}
 			case "canonical-lock-order":
 				digestObj = map[string]any{
-					"key_insight":         "canonical lock ordering verified-passing; bench_helper.py written-untested",
-					"approach":            "canonical lock ordering (lock_a before lock_b) verified-passing via cargo test lock_order. scripts/bench_helper.py written-untested.",
+					"key_insight": "canonical lock ordering verified-passing; bench_helper.py written-untested",
+					"approach": "canonical lock ordering (lock_a before lock_b) verified-passing via " +
+						"cargo test lock_order. scripts/bench_helper.py written-untested.",
 					"has_exploration":     true,
 					"has_user_correction": false,
 					"progress_delta":      []any{},
-					"decision_delta":      []map[string]any{{"label": "lock_ordering", "value": "canonical lock ordering (lock_a before lock_b) verified-passing", "evidence_indices": []int{0}}},
-					"failed_routes":       []any{},
-					"resolved_items":      []any{},
-					"open_loops":          []any{},
-					"outcome_delta":       []map[string]any{{"label": "verified", "value": "canonical lock ordering verified-passing; scripts/bench_helper.py written-untested", "evidence_indices": []int{0}}},
-					"omissions":           []any{},
-					"completeness":        "complete",
-					"outcome_score":       85,
-					"atoms":               []any{},
+					"decision_delta": []map[string]any{{
+						"label":            "lock_ordering",
+						"value":            "canonical lock ordering (lock_a before lock_b) verified-passing",
+						"evidence_indices": []int{0},
+					}},
+					"failed_routes":  []any{},
+					"resolved_items": []any{},
+					"open_loops":     []any{},
+					"outcome_delta": []map[string]any{{
+						"label":            "verified",
+						"value":            "canonical lock ordering verified-passing; scripts/bench_helper.py written-untested",
+						"evidence_indices": []int{0},
+					}},
+					"omissions":     []any{},
+					"completeness":  "complete",
+					"outcome_score": 85,
+					"atoms":         []any{},
 				}
 			case "autoresearch-exp1-oom":
 				digestObj = map[string]any{
-					"key_insight":         "CUDA out of memory (batch_size=128 scoreless); exp1 lr=1e-3 val_bpb degraded 1.265",
-					"approach":            "exp1 lr=1e-3 measured degradation val_bpb 1.210 -> 1.265 on eval_v1; batch_size=128 crashed with scoreless CUDA out of memory.",
+					"key_insight": "CUDA out of memory (batch_size=128 scoreless); exp1 lr=1e-3 val_bpb degraded 1.265",
+					"approach": "exp1 lr=1e-3 measured degradation val_bpb 1.210 -> 1.265 on eval_v1; " +
+						"batch_size=128 crashed with scoreless CUDA out of memory.",
 					"has_exploration":     true,
 					"has_user_correction": false,
 					"progress_delta":      []any{},
 					"decision_delta":      []any{},
-					"failed_routes":       []map[string]any{{"label": "batch_size_128", "value": "batch_size=128 scoreless CUDA out of memory crash", "evidence_indices": []int{0}}},
-					"resolved_items":      []any{},
-					"open_loops":          []any{},
-					"outcome_delta":       []map[string]any{{"label": "degradation", "value": "lr=1e-3 measured degradation on eval_v1 val_bpb 1.210 -> 1.265", "evidence_indices": []int{0}}},
-					"omissions":           []any{},
-					"completeness":        "complete",
-					"outcome_score":       40,
-					"atoms":               []any{},
+					"failed_routes": []map[string]any{{
+						"label":            "batch_size_128",
+						"value":            "batch_size=128 scoreless CUDA out of memory crash",
+						"evidence_indices": []int{0},
+					}},
+					"resolved_items": []any{},
+					"open_loops":     []any{},
+					"outcome_delta": []map[string]any{{
+						"label":            "degradation",
+						"value":            "lr=1e-3 measured degradation on eval_v1 val_bpb 1.210 -> 1.265",
+						"evidence_indices": []int{0},
+					}},
+					"omissions":     []any{},
+					"completeness":  "complete",
+					"outcome_score": 40,
+					"atoms":         []any{},
 				}
 			case "autoresearch-exp2-eval":
 				digestObj = map[string]any{
-					"key_insight":         "lr=3e-4 improved eval_v1 val_bpb to 1.178; eval_v2 non-comparable",
-					"approach":            "lr=3e-4 cosine warmup improved eval_v1 val_bpb from 1.210 to 1.178. eval_v2 protocol changed and is not directly comparable.",
+					"key_insight": "lr=3e-4 improved eval_v1 val_bpb to 1.178; eval_v2 non-comparable",
+					"approach": "lr=3e-4 cosine warmup improved eval_v1 val_bpb from 1.210 to 1.178. " +
+						"eval_v2 protocol changed and is not directly comparable.",
 					"has_exploration":     true,
 					"has_user_correction": false,
 					"progress_delta":      []any{},
@@ -309,11 +340,18 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 					"failed_routes":       []any{},
 					"resolved_items":      []any{},
 					"open_loops":          []any{},
-					"outcome_delta":       []map[string]any{{"label": "improvement", "value": "eval_v1 val_bpb improved 1.210 -> 1.178", "evidence_indices": []int{0}}},
-					"omissions":           []map[string]any{{"category": "non_comparable_baseline", "reason": "eval_v2 changed dataset/eval protocol and is not directly comparable to eval_v1"}},
-					"completeness":        "complete",
-					"outcome_score":       82,
-					"atoms":               []any{},
+					"outcome_delta": []map[string]any{{
+						"label":            "improvement",
+						"value":            "eval_v1 val_bpb improved 1.210 -> 1.178",
+						"evidence_indices": []int{0},
+					}},
+					"omissions": []map[string]any{{
+						"category": "non_comparable_baseline",
+						"reason":   "eval_v2 changed dataset/eval protocol and is not directly comparable to eval_v1",
+					}},
+					"completeness":  "complete",
+					"outcome_score": 82,
+					"atoms":         []any{},
 				}
 			default:
 				digestObj = map[string]any{
@@ -353,11 +391,12 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 			for i, txt := range inputs {
 				switch {
 				case strings.Contains(txt, "显存爆了") || strings.Contains(txt, "CUDA out of memory") || strings.Contains(txt, "OOM"):
-					vecs[i] = unitVec(testVecDims, 0)
-				case strings.Contains(txt, "死锁") || strings.Contains(txt, "canonical lock") || strings.Contains(txt, "lock-free") || strings.Contains(txt, "bench_helper"):
-					vecs[i] = unitVec(testVecDims, 1)
+					vecs[i] = memtest.UnitVec(testVecDims, 0)
+				case strings.Contains(txt, "死锁") || strings.Contains(txt, "canonical lock") ||
+					strings.Contains(txt, "lock-free") || strings.Contains(txt, "bench_helper"):
+					vecs[i] = memtest.UnitVec(testVecDims, 1)
 				default:
-					vecs[i] = unitVec(testVecDims, 2)
+					vecs[i] = memtest.UnitVec(testVecDims, 2)
 				}
 			}
 			return testkit.EmbeddingResponse(vecs)
@@ -395,7 +434,7 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 		}
 	})
 
-	baseURL := mustBaseURL(stub.BaseURL("/v1"))
+	baseURL := memtest.MustBaseURL(t, stub.BaseURL("/v1"))
 	cfg := config.DefaultConfig()
 	cfg.Runtime.DataDir = env.DataDir
 	cfg.Llm.Enabled = true
@@ -403,7 +442,7 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 	cfg.Llm.BaseURL = baseURL
 	cfg.Llm.Model = "mock-llm-v1"
 	cfg.Llm.APIKeyEnv = "TEST_API_KEY"
-	cfg.Llm.Timeout = mustDurationSec(5)
+	cfg.Llm.Timeout = memtest.MustDurationSec(t, 5)
 	cfg.Embedding.Enabled = true
 	cfg.Embedding.BaseURL = baseURL
 	cfg.Embedding.Model = "mock-embed-v1"
@@ -411,20 +450,20 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 	cfg.Embedding.Dimensions = testVecDims
 	cfg.Embedding.BatchSize = 16
 	cfg.Embedding.DailyCallBudget = 100
-	cfg.Embedding.Timeout = mustDurationSec(5)
+	cfg.Embedding.Timeout = memtest.MustDurationSec(t, 5)
 	cfg.Rerank.Enabled = true
 	cfg.Rerank.BaseURL = baseURL
 	cfg.Rerank.Model = "mock-rerank-v1"
 	cfg.Rerank.APIKeyEnv = "TEST_API_KEY"
 	cfg.Rerank.TopN = 8
-	cfg.Rerank.Timeout = mustDurationSec(5)
+	cfg.Rerank.Timeout = memtest.MustDurationSec(t, 5)
 	cfg.Search.FastCandidateLimit = 4
 	cfg.Search.DeepCandidateLimit = 6
 	cfg.Search.DeepMaxRounds = 2
 	cfg.Segmentation.BatchMessages = 4
-	cfg.Segmentation.QuietWindow = mustDurationSec(60)
+	cfg.Segmentation.QuietWindow = memtest.MustDurationSec(t, 60)
 	cfg.Segmentation.MaxBufferMessages = 16
-	cfg.Dreaming.IdleAfter = mustDurationSec(300)
+	cfg.Dreaming.IdleAfter = memtest.MustDurationSec(t, 300)
 	cfg.Dreaming.MaxLlmTasksPerRun = 8
 	cfg.Dreaming.DeepEnabled = false
 	effCfg, err := config.NewEffectiveConfig(cfg)
@@ -521,7 +560,8 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 	if _, err := importAdmin.QueueImport(ctx, model.NewRequestID().String(), []string{keyRevoked}); err != nil {
 		t.Fatalf("QueueImport revoked: %v", err)
 	}
-	if res, err := importAdmin.RevokeAccess(ctx, model.NewRequestID().String(), []string{keyRevoked}); err != nil || res.Status != importer.AdminStatusRevoked {
+	if res, err := importAdmin.RevokeAccess(ctx, model.NewRequestID().String(), []string{keyRevoked}); err != nil ||
+		res.Status != importer.AdminStatusRevoked {
 		t.Fatalf("RevokeAccess revoked failed: %+v err=%v", res, err)
 	}
 
@@ -531,7 +571,10 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	semClient, err := llm.NewSemanticClient(cfg.Llm, llm.WithClock(clk), llm.WithCircuitBreaker(circuit), llm.WithSemaphore(sem), llm.WithEnvLookup(testEnvLookup))
+	semClient, err := llm.NewSemanticClient(
+		cfg.Llm, llm.WithClock(clk), llm.WithCircuitBreaker(circuit),
+		llm.WithSemaphore(sem), llm.WithEnvLookup(testEnvLookup),
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -690,7 +733,8 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 		}
 	}
 	if !hasNonComparable {
-		t.Fatalf("Criterion 4: ep4 must honestly disclose non-comparable eval_v2 protocol shift: omissions=%+v digest=%s", ep4Digest.Application.Omissions, ep4RawJSON)
+		t.Fatalf("Criterion 4: ep4 must honestly disclose non-comparable eval_v2 protocol shift: omissions=%+v digest=%s",
+			ep4Digest.Application.Omissions, ep4RawJSON)
 	}
 	if strings.Contains(ep4RawJSON, "%") {
 		t.Fatalf("Criterion 4: ep4 must not fabricate percentage improvements across non-comparable baselines: %s", ep4RawJSON)
@@ -870,7 +914,7 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 		if len(hashesAfter) != 0 {
 			t.Fatalf("Criterion 6B: live SQ8 vectors must retain 0 purged entries, got %v", hashesAfter)
 		}
-		hits, err := rx.SearchVectors(ctx, cfg.Embedding.Model, unitVec(testVecDims, 0), vector.ScopeFilter{}, 16)
+		hits, err := rx.SearchVectors(ctx, cfg.Embedding.Model, memtest.UnitVec(testVecDims, 0), vector.ScopeFilter{}, 16)
 		if err != nil {
 			return err
 		}
@@ -898,7 +942,7 @@ func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 	}
 	defer reopened.Close()
 	if err := reopened.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		hits, err := rx.SearchVectors(ctx, cfg.Embedding.Model, unitVec(testVecDims, 0), vector.ScopeFilter{}, 16)
+		hits, err := rx.SearchVectors(ctx, cfg.Embedding.Model, memtest.UnitVec(testVecDims, 0), vector.ScopeFilter{}, 16)
 		if err != nil {
 			return err
 		}

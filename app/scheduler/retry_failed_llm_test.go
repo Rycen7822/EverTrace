@@ -5,134 +5,16 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
-	"evertrace/memory/pipeline/distill"
 	"evertrace/memory/pipeline/dream"
-	"evertrace/memory/pipeline/extract"
 	"evertrace/storage/store"
 )
-
-func seedScheduledDreamFixtureJob(
-	t *testing.T,
-	st *store.Store,
-	svc *dream.Service,
-	cfg config.Config,
-	cfgHash [32]byte,
-	nowUS int64,
-) store.Job {
-	t.Helper()
-	repo := model.NewRepositoryID()
-	wt := model.NewWorktreeID()
-	obs := newTestObsID("dream-sched-obs-1")
-	repoStr := repo.String()
-	wtStr := wt.String()
-	oldUS := nowUS - int64(2*time.Hour/time.Microsecond)
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		if err := tx.UpsertRepository(store.Repository{
-			RepositoryID:       repoStr,
-			RepositoryRevision: 1,
-			ObjectFormat:       "sha1",
-			CommonDirDev:       1,
-			CommonDirIno:       1,
-			CurrentPath:        "/workspace/dream-sched-repo",
-			RecordedAtUS:       oldUS,
-			PayloadJSON:        `{}`,
-		}); err != nil {
-			return err
-		}
-		surf := "Observation grounding scheduled deep dream retry test"
-		if err := tx.UpsertSourceRecord(store.SourceRecord{
-			SourceObservationID:  obs.String(),
-			SourceReceiptID:      model.SourceReceiptIDFromDigest(sha256.Sum256([]byte(obs.String()))).String(),
-			SourceInstanceID:     "src-dream-sched",
-			SourceRevision:       "r1",
-			SourceRecordIdentity: "rec-dream-sched-1",
-			SourceSessionRef:     "sess-dream-sched",
-			SourceKind:           string(model.EvidenceSourceCodexSessionJSONL),
-			ObservationRole:      string(model.ObservationRoleOther),
-			ArchiveMode:          "exact",
-			SourceSequence:       1,
-			EventTimeUS:          oldUS,
-			RecordedAtUS:         oldUS,
-			RepositoryID:         &repoStr,
-			WorktreeID:           &wtStr,
-			SurfaceText:          &surf,
-			ReceiptJSON:          `{"source_role":"tool","content_trust":"observed"}`,
-			ObservationJSON:      `{"text":"Observation grounding scheduled deep dream retry test"}`,
-		}); err != nil {
-			return err
-		}
-
-		draft := model.AtomDraft{
-			Kind:            model.AtomKindClaim,
-			EpistemicStatus: model.EpistemicUnverified,
-			Value: model.AtomValue{
-				Subject:              "dream_retry",
-				Predicate:            "requires",
-				Text:                 "Retry failed transient scheduled deep_dream_v1 jobs after backoff.",
-				Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
-				CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-			},
-			Scope:                   model.RepositoryScope(repo),
-			ApplicabilityExpr:       model.ApplicabilityAlways(),
-			ValidityInterval:        model.ValidityInterval{ValidFromUS: oldUS},
-			Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceLlmDerived},
-			SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{obs},
-			EvidenceRefs:            codec.NonNilSlice[string]{obs.String()},
-			SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
-			SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
-			ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-		}
-		prop := model.RevisionProposal{
-			ProposalID:         model.NewRevisionProposalID(),
-			ProposalRevisionID: model.NewRevisionID(),
-			TargetKind:         model.ProposalTargetAtom,
-			Operation:          model.ProposalOpCreate,
-			Payload: model.ProposalPayload{
-				Kind: model.ProposalTargetAtom,
-				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
-			},
-			EvidenceRefs:     codec.NonNilSlice[string]{obs.String()},
-			SourceCohortRefs: codec.NonNilSlice[string]{obs.String()},
-			Eligibility:      model.EligibilityManualRequired,
-			Status:           model.ProposalStatusPending,
-			WaitingOn:        codec.NonNilSlice[model.ProposalWaitingOn]{},
-			CreatedBy:        model.ProposalCreatedByAgent,
-			CreatedAtUS:      oldUS,
-		}
-		if err := prop.Seal(); err != nil {
-			return err
-		}
-		row, err := store.ProposalRowFromModel(prop, nil, true, oldUS)
-		if err != nil {
-			return err
-		}
-		return tx.UpsertProposal(row)
-	}); err != nil {
-		t.Fatalf("seed scheduled dream fixture: %v", err)
-	}
-
-	jobs, err := svc.PlanScheduled(context.Background(), cfg, cfgHash, nowUS, 4)
-	if err != nil || len(jobs) != 1 {
-		t.Fatalf("dream.PlanScheduled: len=%d err=%v", len(jobs), err)
-	}
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		jobs[0].UpdatedSeq = tx.Seq()
-		return tx.UpsertJob(jobs[0])
-	}); err != nil {
-		t.Fatal(err)
-	}
-	return jobs[0]
-}
 
 func writeChatCompletionJSON(w http.ResponseWriter, content string) {
 	w.Header().Set("Content-Type", "application/json")
@@ -191,12 +73,11 @@ func TestRunOnce_RetriesFailedTransientNonSynthesisLLMJobs(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var hits atomic.Int32
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if hits.Add(1) == 1 {
 					if tc.failByDrop {
 						if hj, ok := w.(http.Hijacker); ok {
-							conn, _, err := hj.Hijack()
-							if err == nil {
+							if conn, _, err := hj.Hijack(); err == nil {
 								_ = conn.Close()
 								return
 							}
@@ -207,78 +88,19 @@ func TestRunOnce_RetriesFailedTransientNonSynthesisLLMJobs(t *testing.T) {
 					return
 				}
 				writeChatCompletionJSON(w, tc.okJSON)
-			}))
-			defer srv.Close()
-
-			clk := newFakeClock(time.Date(2026, 12, 26, 6, 0, 0, 0, time.UTC))
-			st := openTestStore(t, clk)
-
-			cfg := makeTestEffectiveConfig(t, srv.URL+"/v1", 2).Config()
-			cfg.Dreaming.DeepEnabled = tc.deepEnabled
-			cfg.Dreaming.DeepMinDelta = 1
-			cfg.Dreaming.MaxLlmTasksPerRun = tc.maxTasksPerRun
-			cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
-			effCfg, err := config.NewEffectiveConfig(cfg)
-			if err != nil {
-				t.Fatalf("NewEffectiveConfig: %v", err)
-			}
-			cfgHash := effCfg.Hash()
-
-			cb := llm.NewCircuitBreaker(clk)
-			sem := llm.NewDynamicSemaphore(2)
-			client, err := llm.NewSemanticClient(
-				cfg.Llm,
-				llm.WithClock(clk),
-				llm.WithCircuitBreaker(cb),
-				llm.WithSemaphore(sem),
-				llm.WithEnvLookup(func(k string) (string, bool) {
-					if k == cfg.Llm.APIKeyEnv {
-						return "test-secret", true
-					}
-					return "", false
-				}),
-			)
-			if err != nil {
-				t.Fatalf("NewSemanticClient: %v", err)
-			}
-
-			extSvc := extract.NewService(st, client, nil, clk)
-			distSvc := distill.NewService(st, client, nil, clk)
-			dreamSvc := dream.NewService(st, client, dream.Options{Clock: clk})
-
-			var job store.Job
-			switch tc.kind {
-			case JobKindAssetExtraction:
-				job = seedExtractFixtureJob(t, st, extSvc, cfg, cfgHash, clk.NowUS())
-			case JobKindProcedureDistillation:
-				job = seedDistillFixtureJob(t, st, distSvc, cfg, cfgHash, clk.NowUS())
-			case JobKindDeepDream:
-				if tc.manualDream {
-					job = seedDreamFixtureJob(t, st, dreamSvc, cfg, cfgHash, clk.NowUS())
-				} else {
-					job = seedScheduledDreamFixtureJob(t, st, dreamSvc, cfg, cfgHash, clk.NowUS())
-				}
-			}
-
-			sched, err := New(Options{
-				Store:          st,
-				Config:         effCfg,
-				Clock:          clk,
-				LLMClient:      client,
-				CircuitBreaker: cb,
-				Semaphore:      sem,
-				Extract:        extSvc,
-				Distill:        distSvc,
-				Dream:          dreamSvc,
 			})
-			if err != nil {
-				t.Fatalf("New scheduler: %v", err)
-			}
 
-			if _, err := sched.RunOnce(context.Background()); err != nil {
+			h := newLLMPoolHarness(t, time.Date(2026, 12, 26, 6, 0, 0, 0, time.UTC), handler, func(cfg *config.Config) {
+				cfg.Dreaming.DeepEnabled = tc.deepEnabled
+				cfg.Dreaming.DeepMinDelta = 1
+				cfg.Dreaming.MaxLlmTasksPerRun = tc.maxTasksPerRun
+			})
+			job := h.seedJob(tc.kind, "retry", tc.manualDream)
+
+			if _, err := h.sched.RunOnce(context.Background()); err != nil {
 				t.Fatalf("Tick 1 RunOnce: %v", err)
 			}
-			afterFail := mustGetJob(t, st, job.JobID)
+			afterFail := mustGetJob(t, h.st, job.JobID)
 			if afterFail.State != "failed" {
 				t.Fatalf("expected state=failed after transient failure, got %q", afterFail.State)
 			}
@@ -286,8 +108,8 @@ func TestRunOnce_RetriesFailedTransientNonSynthesisLLMJobs(t *testing.T) {
 			if !ok || audit.Reason != "source_unavailable" {
 				t.Fatalf("expected failed/source_unavailable, got raw=%v audit=%+v", afterFail.TerminalJSON, audit)
 			}
-			if afterFail.BackoffUntilUS == nil || *afterFail.BackoffUntilUS <= clk.NowUS() {
-				t.Fatalf("expected future backoff_until_us, got %v (now=%d)", afterFail.BackoffUntilUS, clk.NowUS())
+			if afterFail.BackoffUntilUS == nil || *afterFail.BackoffUntilUS <= h.clk.NowUS() {
+				t.Fatalf("expected future backoff_until_us, got %v (now=%d)", afterFail.BackoffUntilUS, h.clk.NowUS())
 			}
 			if afterFail.Attempt != 2 {
 				t.Fatalf("expected attempt=2 after first failed claim, got %d", afterFail.Attempt)
@@ -296,7 +118,7 @@ func TestRunOnce_RetriesFailedTransientNonSynthesisLLMJobs(t *testing.T) {
 				t.Fatalf("expected 1 HTTP hit on Tick 1, got %d", gotHits)
 			}
 
-			wakeAt, err := sched.ComputeNextWakeAt(context.Background(), false)
+			wakeAt, err := h.sched.ComputeNextWakeAt(context.Background(), false)
 			if err != nil {
 				t.Fatalf("ComputeNextWakeAt: %v", err)
 			}
@@ -305,19 +127,19 @@ func TestRunOnce_RetriesFailedTransientNonSynthesisLLMJobs(t *testing.T) {
 				t.Fatalf("ComputeNextWakeAt = %v, want ~%v (backoff_until_us)", wakeAt.UTC(), wantWake)
 			}
 
-			clk.Advance(time.Second)
-			if _, err := sched.RunOnce(context.Background()); err != nil {
+			h.clk.Advance(time.Second)
+			if _, err := h.sched.RunOnce(context.Background()); err != nil {
 				t.Fatalf("Pre-backoff RunOnce: %v", err)
 			}
-			if still := mustGetJob(t, st, job.JobID); still.State != "failed" || hits.Load() != 1 {
+			if still := mustGetJob(t, h.st, job.JobID); still.State != "failed" || hits.Load() != 1 {
 				t.Fatalf("job retried before backoff expiry: state=%q hits=%d", still.State, hits.Load())
 			}
 
-			clk.Advance(10 * time.Minute)
-			if _, err := sched.RunOnce(context.Background()); err != nil {
+			h.clk.Advance(10 * time.Minute)
+			if _, err := h.sched.RunOnce(context.Background()); err != nil {
 				t.Fatalf("Retry RunOnce: %v", err)
 			}
-			afterRetry := mustGetJob(t, st, job.JobID)
+			afterRetry := mustGetJob(t, h.st, job.JobID)
 			if afterRetry.State != "succeeded" {
 				t.Fatalf("R2-BUG-046 REGRESSION (%s): expected state=succeeded after retry, got state=%q term=%v",
 					tc.kind, afterRetry.State, afterRetry.TerminalJSON)
@@ -339,22 +161,18 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 	clk := newFakeClock(time.Date(2026, 12, 26, 7, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
 
-	effCfg := makeTestEffectiveConfig(t, "http://127.0.0.1:9999/v1", 2)
-	cfg := effCfg.Config()
+	cfg := makeTestEffectiveConfig(t, "http://127.0.0.1:9999/v1", 2).Config()
 	cfg.Dreaming.DeepEnabled = false
 	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
-	var err error
-	effCfg, err = config.NewEffectiveConfig(cfg)
+	effCfg, err := config.NewEffectiveConfig(cfg)
 	if err != nil {
 		t.Fatalf("NewEffectiveConfig: %v", err)
 	}
 	cfgHash := effCfg.Hash()
 	otherHash := sha256.Sum256([]byte("other-config"))
-	modelID := cfg.Llm.Model
-	otherModel := "other-model"
+	modelID, otherModel := cfg.Llm.Model, "other-model"
 	nowUS := clk.NowUS()
-	pastBackoff := nowUS - 1_000_000
-	futureBackoff := nowUS + 15_000_000
+	pastBackoff, futureBackoff := nowUS-1_000_000, nowUS+15_000_000
 
 	termTransient := store.EncodeTerminalAudit("failed", "source_unavailable", nil)
 	termUnsupported := store.EncodeTerminalAudit("failed", "unsupported", nil)
@@ -366,6 +184,25 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 		j.BackoffUntilUS = backoff
 		j.TerminalJSON = &term
 		return j
+	}
+	makeSucceeded := func(kind, idem, target string, gen int64) store.Job {
+		j := makeQueuedJob(kind, idem, target, 2, 2, gen, cfgHash, &modelID, `{"max_wall_time_ms":60000}`)
+		j.State = "succeeded"
+		return j
+	}
+	upsertBatch := func(dst *store.Store, jobs ...store.Job) {
+		t.Helper()
+		if err := dst.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			for _, j := range jobs {
+				j.UpdatedSeq = tx.Seq()
+				if err := tx.UpsertJob(j); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("seed jobs: %v", err)
+		}
 	}
 
 	repoBusy := model.NewRepositoryID().String()
@@ -387,27 +224,15 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 	staleHash := makeFailed(JobKindAssetExtraction, "ext:stale-hash", "rev:4", 1, 2, otherHash, &modelID, &pastBackoff, termTransient)
 	wrongModel := makeFailed(JobKindAssetExtraction, "ext:wrong-model", "rev:5", 1, 2, cfgHash, &otherModel, &pastBackoff, termTransient)
 	supOld := makeFailed(JobKindAssetExtraction, "ext:sup", "rev:6", 1, 2, cfgHash, &modelID, &pastBackoff, termTransient)
-	supNew := makeQueuedJob(JobKindAssetExtraction, "ext:sup", "rev:6b", 2, 2, 2, cfgHash, &modelID, `{"max_wall_time_ms":60000}`)
-	supNew.State = "succeeded"
+	supNew := makeSucceeded(JobKindAssetExtraction, "ext:sup", "rev:6b", 2)
 	distBusyActive := makeQueuedJob(JobKindProcedureDistillation, "dist:busy:new", repoBusy, 2, 2, 1, cfgHash, &modelID, `{"max_wall_time_ms":60000}`)
 	distBusyFailed := makeFailed(JobKindProcedureDistillation, "dist:busy:old", repoBusy, 1, 2, cfgHash, &modelID, &pastBackoff, termTransient)
 
-	all := []store.Job{
+	upsertBatch(st,
 		segOK, extOK, distOK, dreamManOK,
 		dreamSchedDisabled, exhausted, unsupported, staleHash, wrongModel,
 		supOld, supNew, distBusyActive, distBusyFailed,
-	}
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for _, j := range all {
-			j.UpdatedSeq = tx.Seq()
-			if err := tx.UpsertJob(j); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("seed guard jobs: %v", err)
-	}
+	)
 	prevSeqExt := mustGetJob(t, st, extOK.JobID).UpdatedSeq
 
 	n, err := retryFailedNonSynthesisLLMJobs(context.Background(), st, cfg, cfgHash, nowUS, PerLaneLimit)
@@ -433,45 +258,29 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 		staleHash.JobID, wrongModel.JobID, supOld.JobID, distBusyFailed.JobID,
 	} {
 		got := mustGetJob(t, st, id)
-		if got.State != "failed" || got.Attempt != mustInitialAttempt(id, exhausted.JobID) {
+		wantAttempt := int64(2)
+		if id == exhausted.JobID {
+			wantAttempt = MaxLLMAttempts
+		}
+		if got.State != "failed" || got.Attempt != wantAttempt {
 			t.Fatalf("ineligible job %s must remain failed, got state=%q attempt=%d", id, got.State, got.Attempt)
 		}
 	}
 
 	stWake := openTestStore(t, clk)
 	cb := llm.NewCircuitBreaker(clk)
-	sched, err := New(Options{
-		Store:          stWake,
-		Config:         effCfg,
-		Clock:          clk,
-		CircuitBreaker: cb,
-	})
+	sched, err := New(Options{Store: stWake, Config: effCfg, Clock: clk, CircuitBreaker: cb})
 	if err != nil {
 		t.Fatalf("New scheduler: %v", err)
 	}
 
-	ineligibleFuture := []store.Job{
+	upsertBatch(stWake,
 		makeFailed(JobKindDeepDream, "dd:sched:fut", repoSched, 1, 2, cfgHash, &modelID, &futureBackoff, termTransient),
 		makeFailed(JobKindAssetExtraction, "ext:exh:fut", "rev:f1", 1, MaxLLMAttempts, cfgHash, &modelID, &futureBackoff, termTransient),
 		makeFailed(JobKindAssetExtraction, "ext:unsup:fut", "rev:f2", 1, 2, cfgHash, &modelID, &futureBackoff, termUnsupported),
 		makeFailed(JobKindAssetExtraction, "ext:sup:fut", "rev:f3", 1, 2, cfgHash, &modelID, &futureBackoff, termTransient),
-		func() store.Job {
-			j := makeQueuedJob(JobKindAssetExtraction, "ext:sup:fut", "rev:f3b", 2, 2, 2, cfgHash, &modelID, `{"max_wall_time_ms":60000}`)
-			j.State = "succeeded"
-			return j
-		}(),
-	}
-	if err := stWake.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for _, j := range ineligibleFuture {
-			j.UpdatedSeq = tx.Seq()
-			if err := tx.UpsertJob(j); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("seed ineligible future jobs: %v", err)
-	}
+		makeSucceeded(JobKindAssetExtraction, "ext:sup:fut", "rev:f3b", 2),
+	)
 
 	wakeNone, err := sched.ComputeNextWakeAt(context.Background(), false)
 	if err != nil {
@@ -481,13 +290,9 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 		t.Fatalf("ineligible failed jobs triggered spurious early wake: %v", wakeNone.Sub(clk.Now()))
 	}
 
-	eligibleFuture := makeFailed(JobKindAssetExtraction, "ext:ok:fut", "rev:f4", 1, 2, cfgHash, &modelID, &futureBackoff, termTransient)
-	if err := stWake.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		eligibleFuture.UpdatedSeq = tx.Seq()
-		return tx.UpsertJob(eligibleFuture)
-	}); err != nil {
-		t.Fatalf("seed eligible future job: %v", err)
-	}
+	upsertBatch(stWake,
+		makeFailed(JobKindAssetExtraction, "ext:ok:fut", "rev:f4", 1, 2, cfgHash, &modelID, &futureBackoff, termTransient),
+	)
 
 	wakeEligible, err := sched.ComputeNextWakeAt(context.Background(), false)
 	if err != nil {
@@ -506,11 +311,4 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 	if d := wakeCooldown.Sub(clk.Now()); d < 59*time.Second {
 		t.Fatalf("expected circuit cooldown (>=59s) to suppress 15s failed LLM backoff, got %v", d)
 	}
-}
-
-func mustInitialAttempt(id, exhaustedID string) int64 {
-	if id == exhaustedID {
-		return MaxLLMAttempts
-	}
-	return 2
 }

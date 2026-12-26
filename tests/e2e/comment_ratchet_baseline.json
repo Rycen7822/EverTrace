@@ -9,7 +9,6 @@
   "app/governance/view.go": 1,
   "app/mcp/binding.go": 5,
   "app/mcp/scope.go": 1,
-  "app/mcp/service_test.go": 1,
   "app/ops/export.go": 7,
   "app/ops/maintenance.go": 2,
   "app/ops/search.go": 2,
@@ -103,7 +102,6 @@
   "storage/vector/quantize.go": 2,
   "storage/vector/store.go": 2,
   "tests/e2e/packaging_ops_test.go": 3,
-  "tests/smoke/smoke_test.go": 1,
   "tests/testkit/env.go": 2,
   "tests/testkit/fixtures.go": 1,
   "tests/testkit/git.go": 1

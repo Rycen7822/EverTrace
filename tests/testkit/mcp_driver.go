@@ -54,7 +54,7 @@ type McpStdioDriver struct {
 
 	stdin      io.WriteCloser
 	stdoutPipe io.ReadCloser
-	stderrBuf  *lockedBuffer
+	stderrBuf  *LockedBuffer
 
 	linesCh   chan stdoutLineEvent
 	waitDone  chan struct{}
@@ -110,7 +110,7 @@ func StartMcpStdioDriver(t testing.TB, env *TestEnv, opts McpDriverOptions) *Mcp
 		_ = stdinPipe.Close()
 		t.Fatalf("testkit.StartMcpStdioDriver stdout pipe: %v", err)
 	}
-	stderrBuf := &lockedBuffer{}
+	stderrBuf := &LockedBuffer{}
 	cmd.Stderr = stderrBuf
 
 	if startErr := cmd.Start(); startErr != nil {

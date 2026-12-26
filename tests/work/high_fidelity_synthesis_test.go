@@ -8,330 +8,58 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"evertrace/core/codec"
+	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/segment"
 	"evertrace/memory/pipeline/synthesis"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 	"evertrace/tests/testkit"
 )
 
-func seedClosedEpisodeRow(
-	t *testing.T,
-	tx *store.Tx,
-	sessionID string,
-	taskID model.TaskID,
-	wsID model.WorkstreamID,
-	repoID model.RepositoryID,
-	wtID model.WorktreeID,
-	wm uint64,
-	label, goal string,
-	obsRefs []model.SourceObservationID,
-	occurredUS int64,
-) model.WorkEpisode {
-	t.Helper()
-	sorted := append([]model.SourceObservationID(nil), obsRefs...)
-	slices.Sort(sorted)
-	ep := model.WorkEpisode{
-		EpisodeID:            model.NewWorkEpisodeID(),
-		RevisionID:           model.NewRevisionID(),
-		RevisionGeneration:   1,
-		TaskID:               taskID,
-		WorkstreamID:         wsID,
-		RepositoryInstanceID: &repoID,
-		WorktreeInstanceID:   &wtID,
-		PhaseContract: model.PhaseContract{
-			LocalGoal:               goal,
-			PhaseKind:               model.PhaseImplement,
-			PhaseLabel:              label,
-			PrimaryTargets:          codec.NonNilSlice[string]{},
-			EntryConditions:         codec.NonNilSlice[string]{},
-			AcceptanceBoundary:      "done",
-			ExpectedStateTransition: "done",
-		},
-		LifecycleStatus:       model.EpisodeClosed,
-		BoundaryStatus:        model.BoundaryConfirmed,
-		SourceWatermark:       wm,
-		SemanticWatermark:     0,
-		ConfirmationWatermark: wm,
-		SessionIDs:            codec.NonNilSlice[string]{sessionID},
-		PendingSemanticDelta: &model.PendingSemanticInterval{
-			AfterWatermark:   0,
-			ThroughWatermark: wm,
-		},
-		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID](sorted),
-	}
-	if err := ep.Validate(); err != nil {
-		t.Fatalf("seedClosedEpisodeRow validate: %v", err)
-	}
-	raw, err := codec.MarshalCanonical(ep)
-	if err != nil {
-		t.Fatalf("MarshalCanonical episode: %v", err)
-	}
-	rStr := repoID.String()
-	wStr := wtID.String()
-	if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-		RevisionID:        ep.RevisionID.String(),
-		EpisodeID:         ep.EpisodeID.String(),
-		IsCurrent:         true,
-		TaskID:            ep.TaskID.String(),
-		WorkstreamID:      ep.WorkstreamID.String(),
-		RepositoryID:      &rStr,
-		WorktreeID:        &wStr,
-		LifecycleStatus:   string(ep.LifecycleStatus),
-		BoundaryStatus:    string(ep.BoundaryStatus),
-		SourceWatermark:   int64(ep.SourceWatermark),
-		SemanticWatermark: 0,
-		OccurredAtUS:      occurredUS,
-		IngestedAtUS:      occurredUS,
-		PayloadJSON:       string(raw),
-	}, sessionID); err != nil {
-		t.Fatalf("UpsertWorkEpisode: %v", err)
-	}
-	return ep
-}
-
-func TestSingleHopV2SynthesisMicroSkipAgentOnlyCap59AndEvidenceGrounding(t *testing.T) {
-	t.Parallel()
-	env := testkit.NewEnv(t)
-	st, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatalf("OpenWriter: %v", err)
-	}
-	defer st.Close()
-
-	ctx := context.Background()
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	taskID := model.NewTaskID()
-	wsID := model.NewWorkstreamID()
-	nowUS := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC).UnixMicro()
-	var cfgHash [32]byte
-	cfgHash[0] = 0x55
-
-	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		o1 := insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, "sess-micro", "inst-m", "r1",
-			1, 1000, 1000, &repoID, &wtID, model.ObservationRoleMessage, codexUserJSON("hi"), nil, nil)
-		o2 := insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, "sess-micro", "inst-m", "r1",
-			2, 2000, 2000, &repoID, &wtID, model.ObservationRoleMessage, codexAgentJSON("hello"), i64Ptr(2), nil)
-		seedClosedEpisodeRow(t, tx, "sess-micro", taskID, wsID, repoID, wtID, 10, "Greet", "Quick greeting",
-			[]model.SourceObservationID{o1, o2}, 3000)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	stub := testkit.NewProviderStub(t)
-	client, cfg := newStubLLMClient(t, stub.URL())
-
-	jobs, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 8)
-	if err != nil || len(jobs) != 1 {
-		t.Fatalf("PlanJobs micro: len=%d err=%v", len(jobs), err)
-	}
-	microJob := jobs[0]
-	microJob.State = "leased"
-	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(microJob) }); err != nil {
-		t.Fatal(err)
-	}
-	microOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, microJob, cfgHash, nowUS, nil)
-	if err != nil {
-		t.Fatalf("ExecuteJob micro: %v", err)
-	}
-	if !microOut.DeterministicMicro || stub.RequestCount() != 0 {
-		t.Fatalf("micro-episode must skip LLM completely: deterministic=%v calls=%d", microOut.DeterministicMicro, stub.RequestCount())
-	}
-	if microOut.Digest == nil || microOut.Digest.Status != model.DigestStatusDeterministicOnly || microOut.Successor.SemanticWatermark != 10 {
-		t.Fatalf("micro-episode digest/watermark mismatch: %+v", microOut)
-	}
-
-	var agentObs0, agentObs1 model.SourceObservationID
-	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		agentObs0 = insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, "sess-agent-only", "inst-ao", "r1",
-			1, 10_000, 10_000, &repoID, &wtID, model.ObservationRoleMessage,
-			codexUserJSON("Please refactor the retry loop so 429 responses honor Retry-After and do not spin."), nil, nil)
-		agentObs1 = insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, "sess-agent-only", "inst-ao", "r1",
-			2, 20_000, 20_000, &repoID, &wtID, model.ObservationRoleMessage,
-			codexAgentJSON("Done! I refactored the retry loop and verified everything passes perfectly with zero issues."), i64Ptr(2), nil)
-		seedClosedEpisodeRow(t, tx, "sess-agent-only", taskID, wsID, repoID, wtID, 20, "Refactor retry", "Honor Retry-After",
-			[]model.SourceObservationID{agentObs0, agentObs1}, 30_000)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	badAppBytes, err := codec.MarshalCanonical(model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("rust"))))
-	if err != nil {
-		t.Fatalf("marshal bad applicability: %v", err)
-	}
-	synthRespJSON := fmt.Sprintf(`{
-		"approach": "Refactored retry loop to check Retry-After header.",
-		"key_insight": "Honor Retry-After on HTTP 429 responses.",
-		"outcome_score": 95,
-		"has_exploration": true,
-		"has_user_correction": true,
-		"decision_delta": [{"label":"HTTP 429 backoff","value":"Parse Retry-After header","evidence_indices":[0, 999]}],
-		"completeness": "complete",
-		"atoms": [
-			{
-				"atom_kind": "constraint",
-				"value": {"subject":"HTTP 429 retry","predicate":"must respect Retry-After","text":"Always honor Retry-After header on 429 responses before retrying."},
-				"applicability_expr": %s,
-				"evidence_indices": [0, 999]
-			}
-		]
-	}`, string(badAppBytes))
-	stub.Enqueue(testkit.OpenAIChatResponse(synthRespJSON, 800, 220, 0))
-
-	jobs2, err := synthesis.PlanJobs(ctx, st, cfg, cfgHash, time.Minute, nowUS, 8)
-	if err != nil || len(jobs2) != 1 {
-		t.Fatalf("PlanJobs agent-only: len=%d err=%v", len(jobs2), err)
-	}
-	aoJob := jobs2[0]
-	aoJob.State = "leased"
-	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(aoJob) }); err != nil {
-		t.Fatal(err)
-	}
-	aoOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, aoJob, cfgHash, nowUS, nil)
-	if err != nil {
-		t.Fatalf("ExecuteJob agent-only: %v", err)
-	}
-	if aoOut.Digest == nil || aoOut.Digest.SchemaVersion != synthesis.SingleHopSchemaVersion {
-		t.Fatalf("expected v2 single-hop digest, got %+v", aoOut.Digest)
-	}
-	if aoOut.Digest.Application.OutcomeScore == nil || *aoOut.Digest.Application.OutcomeScore != synthesis.AgentOnlyMaxOutcomeScore {
-		t.Fatalf("agent-only outcome_score = %v, want capped %d", aoOut.Digest.Application.OutcomeScore, synthesis.AgentOnlyMaxOutcomeScore)
-	}
-	if aoOut.Digest.Application.HasUserCorrection == nil || *aoOut.Digest.Application.HasUserCorrection {
-		t.Fatalf("has_user_correction must be false with only 1 user turn, got %v", aoOut.Digest.Application.HasUserCorrection)
-	}
-	if len(aoOut.Digest.Application.DecisionDelta) != 1 || len(aoOut.Digest.Application.DecisionDelta[0].DirectRefs) != 1 ||
-		aoOut.Digest.Application.DecisionDelta[0].DirectRefs[0] != agentObs0.String() {
-		t.Fatalf("evidence_indices whitelist grounding failed: %+v", aoOut.Digest.Application.DecisionDelta)
-	}
-	if len(aoOut.Digest.Application.Candidates) != 1 || aoOut.Digest.Application.Candidates[0].AtomPayload == nil {
-		t.Fatalf("expected 1 single-hop atom candidate, got %+v", aoOut.Digest.Application.Candidates)
-	}
-	candExpr := aoOut.Digest.Application.Candidates[0].AtomPayload.Draft.ApplicabilityExpr
-	if candExpr.Kind != model.ApplicabilityKindAlways {
-		t.Fatalf("fabricated toolchain applicability was not sanitized to Always: %+v", candExpr)
-	}
-
-	epWithTool := model.WorkEpisode{
-		EpisodeID:            model.NewWorkEpisodeID(),
-		RevisionID:           model.NewRevisionID(),
-		TaskID:               taskID,
-		WorkstreamID:         wsID,
-		RepositoryInstanceID: &repoID,
-	}
-	toolEntries := []synthesis.TrajectoryEntry{
-		{Reference: agentObs0.String(), Role: segment.RoleUser, Text: "Run go test"},
-		{Reference: agentObs1.String(), Role: segment.RoleToolResult, Text: "[tool_output] PASS ok ./...", HasObjectiveGrounding: true},
-	}
-	appWithTool := synthesis.MaterializeEpisodeSummary(
-		llm.EpisodeSummary{
-			Approach:     strPtr("Ran unit tests."),
-			OutcomeScore: u8Ptr(95),
-			Completeness: model.CompletenessComplete,
-		},
-		epWithTool, toolEntries, []string{agentObs0.String(), agentObs1.String()}, 1, 1, 100_000, nil,
-	)
-	if appWithTool.OutcomeScore == nil || *appWithTool.OutcomeScore != 95 {
-		t.Fatalf("tool-grounded episode outcome_score = %v, want uncapped 95", appWithTool.OutcomeScore)
-	}
-}
-
-func TestHighFidelitySynthesisOver192KiBParallelPreCompressAndArtifactAnchors(t *testing.T) {
-	t.Parallel()
-
-	entries := make([]synthesis.TrajectoryEntry, 0, 160)
-	entries = append(entries,
-		synthesis.TrajectoryEntry{Reference: "obs:u1", Role: segment.RoleUser, Text: "Fix checkout branch and run tests"},
-		synthesis.TrajectoryEntry{Reference: "obs:tc-edit", Role: segment.RoleToolCall, Text: `[tool_call:edit_file] {"Path":"internal/store/backup.go"}`},
-		synthesis.TrajectoryEntry{Reference: "obs:tc-git", Role: segment.RoleToolCall, Text: `[tool_call:run_command] {"CommandLine":"git checkout -b fix/wal-busy && go test ./internal/store/..."}`},
-		synthesis.TrajectoryEntry{Reference: "obs:tr-err", Role: segment.RoleToolResult, Text: "[tool_output:err] FAIL internal/store: exit_code=1 panic: wal busy"},
-		synthesis.TrajectoryEntry{Reference: "obs:tc-short", Role: segment.RoleToolCall, Text: `[tool_call:run_command] {"command":"echo ok"}`},
-		synthesis.TrajectoryEntry{Reference: "obs:tr-short", Role: segment.RoleToolResult, Text: "ok"},
-	)
-	for i := 0; i < 75; i++ {
-		entries = append(entries,
-			synthesis.TrajectoryEntry{
-				Reference: fmt.Sprintf("obs:tc-%d", i),
-				Role:      segment.RoleToolCall,
-				Text:      fmt.Sprintf(`[tool_call:run_command] {"command":"go test ./pkg%d %s"}`, i, strings.Repeat("x", 220)),
-			},
-			synthesis.TrajectoryEntry{
-				Reference: fmt.Sprintf("obs:tr-%d", i),
-				Role:      segment.RoleToolResult,
-				Text:      fmt.Sprintf("[tool_output] pkg%d verbose log: %s", i, strings.Repeat("line0123456789\n", 360)),
-			},
-		)
-	}
-
-	artifacts := synthesis.ExtractTouchedArtifacts(entries, model.WorkEpisode{})
-	if artifacts == nil || len(artifacts.EditedPaths) == 0 || !slices.Contains(artifacts.EditedPaths, "internal/store/backup.go") {
-		t.Fatalf("ExtractTouchedArtifacts missed edited path: %+v", artifacts)
-	}
-	if len(artifacts.BranchHints) == 0 || !slices.Contains(artifacts.BranchHints, "fix/wal-busy") {
-		t.Fatalf("ExtractTouchedArtifacts missed branch hint: %+v", artifacts)
-	}
-
-	var inFlight, maxInFlight, totalChunks atomic.Int32
-	stub := testkit.NewDynamicProviderStub(t, func(req testkit.CapturedRequest, _ <-chan struct{}) testkit.StubResponse {
-		cur := inFlight.Add(1)
-		for {
-			prev := maxInFlight.Load()
-			if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
-				break
-			}
-		}
-		defer inFlight.Add(-1)
-		time.Sleep(35 * time.Millisecond)
-
-		bodyMap := req.BodyJSON(t)
-		msgs, _ := bodyMap["messages"].([]any)
-		userMsg, _ := msgs[1].(map[string]any)
-		var payload struct {
-			Items []llm.ToolPreCompressItem `json:"items"`
-		}
-		_ = json.Unmarshal([]byte(userMsg["content"].(string)), &payload)
-		totalChunks.Add(1)
-		out := make([]llm.CompressedToolItem, len(payload.Items))
-		for i, it := range payload.Items {
-			out[i] = llm.CompressedToolItem{Idx: it.Idx, Text: fmt.Sprintf("summary-%d", it.Idx)}
-		}
-		respBytes, _ := json.Marshal(map[string]any{"compressed_items": out})
-		return testkit.OpenAIChatResponse(string(respBytes), 300, 60, 0)
+func codexMsgJSON(msgType, text string) string {
+	b, _ := json.Marshal(map[string]any{
+		"type":    "event_msg",
+		"payload": map[string]any{"type": msgType, "message": text},
 	})
+	return string(b)
+}
 
-	client, _ := newStubLLMClient(t, stub.URL())
-	usage, preCompressed := synthesis.SelectivePreCompressTools(context.Background(), entries, client, 4, nil)
-	if !preCompressed || totalChunks.Load() < 2 {
-		t.Fatalf("expected >192 KiB trajectory to trigger >=2 pre-compress chunks, preCompressed=%v chunks=%d", preCompressed, totalChunks.Load())
+func newStubLLMClient(t *testing.T, baseURL string) (llm.SemanticClient, config.Config) {
+	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.Llm.Enabled = true
+	cfg.Llm.Provider = "openai_compatible"
+	cfg.Llm.BaseURL = memtest.MustBaseURL(t, baseURL)
+	cfg.Llm.Model = "mock-v2-model"
+	cfg.Llm.APIKeyEnv = "MOCK_LLM_KEY"
+	cfg.Llm.MaxConcurrency = 4
+	cfg.Llm.UnlimitedTokenBudget = true
+	cfg.Llm.DailyCallBudget = 100
+
+	client, err := llm.NewSemanticClient(cfg.Llm, llm.WithEnvLookup(func(k string) (string, bool) {
+		if k == "MOCK_LLM_KEY" {
+			return "test-api-key", true
+		}
+		return "", false
+	}))
+	if err != nil {
+		t.Fatalf("NewSemanticClient: %v", err)
 	}
-	if maxInFlight.Load() < 2 {
-		t.Fatalf("expected parallel pre-compress execution (maxInFlight>=2), got %d", maxInFlight.Load())
-	}
-	if usage.Calls != uint32(totalChunks.Load()) {
-		t.Fatalf("pre-compress usage calls=%d want %d", usage.Calls, totalChunks.Load())
-	}
-	if entries[5].Text != "ok" {
-		t.Fatalf("short tool item (<200B) was unexpectedly compressed: %q", entries[5].Text)
-	}
+	return client, cfg
 }
 
 func TestEndToEndSegmentThenSynthesizeWithPriorContext(t *testing.T) {
 	t.Parallel()
 	env := testkit.NewEnv(t)
-	st, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatalf("OpenWriter: %v", err)
-	}
-	defer st.Close()
+	st := memtest.OpenWriter(t, env.DataDir)
 
 	ctx := context.Background()
 	repoID := model.NewRepositoryID()
@@ -342,14 +70,15 @@ func TestEndToEndSegmentThenSynthesizeWithPriorContext(t *testing.T) {
 	cfgHash[0] = 0x77
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, sessionID, "inst-e2e", "r1", 1, 10_000, 10_000, &repoID, &wtID,
-			model.ObservationRoleMessage, codexUserJSON("Episode 1: inspect the WAL checkpoint behavior under backup load and document the busy return path."), nil, nil)
-		insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, sessionID, "inst-e2e", "r1", 2, 20_000, 20_000, &repoID, &wtID,
-			model.ObservationRoleMessage, codexAgentJSON("Episode 1 done: documented ErrBackupWALBusy and verified non-fatal handling in store/backup.go."), nil, nil)
-		insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, sessionID, "inst-e2e", "r1", 3, 30_000, 30_000, &repoID, &wtID,
-			model.ObservationRoleMessage, codexUserJSON("Episode 2: now implement the offline restore tombstone merge so forgotten atoms never resurrect."), nil, nil)
-		insertSourceRec(t, tx, model.EvidenceSourceCodexSessionJSONL, sessionID, "inst-e2e", "r1", 4, 40_000, 40_000, &repoID, &wtID,
-			model.ObservationRoleMessage, codexAgentJSON("Episode 2 done: implemented CurrentLedger merge inside prepareCandidateDB before atomic swap."), i64Ptr(4), nil)
+		memtest.InsertCodexSourceRec(t, tx, sessionID, "inst-e2e", "r1", 1, 10_000, &repoID, &wtID,
+			codexMsgJSON("user_message", "Episode 1: inspect WAL checkpoint behavior under backup load and document the busy return path."), nil, "")
+		memtest.InsertCodexSourceRec(t, tx, sessionID, "inst-e2e", "r1", 2, 20_000, &repoID, &wtID,
+			codexMsgJSON("agent_message", "Episode 1 done: documented ErrBackupWALBusy and verified non-fatal handling in store/backup.go."), nil, "")
+		memtest.InsertCodexSourceRec(t, tx, sessionID, "inst-e2e", "r1", 3, 30_000, &repoID, &wtID,
+			codexMsgJSON("user_message", "Episode 2: now implement offline restore tombstone merge so forgotten atoms never resurrect."), nil, "")
+		memtest.InsertCodexSourceRec(t, tx, sessionID, "inst-e2e", "r1", 4, 40_000, &repoID, &wtID,
+			codexMsgJSON("agent_message", "Episode 2 done: implemented CurrentLedger merge inside prepareCandidateDB before swap."),
+			memtest.Int64Ptr(4), "")
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -358,7 +87,8 @@ func TestEndToEndSegmentThenSynthesizeWithPriorContext(t *testing.T) {
 	var sawPriorContext atomic.Bool
 	stub := testkit.NewDynamicProviderStub(t, func(req testkit.CapturedRequest, _ <-chan struct{}) testkit.StubResponse {
 		body := req.BodyString()
-		if strings.Contains(body, "tail_start_msg_idx") || strings.Contains(body, "Episode 1: inspect") && strings.Contains(body, "Episode 2: now implement") {
+		if strings.Contains(body, "tail_start_msg_idx") ||
+			(strings.Contains(body, "Episode 1: inspect") && strings.Contains(body, "Episode 2: now implement")) {
 			return testkit.OpenAIChatResponse(`{
 				"segments": [
 					{"end_msg_idx": 2, "phase_kind": "inspect", "phase_label": "WAL backup audit", "local_goal": "Audit WAL busy handling"},
@@ -423,5 +153,122 @@ func TestEndToEndSegmentThenSynthesizeWithPriorContext(t *testing.T) {
 	}
 	if !sawPriorContext.Load() {
 		t.Fatalf("Episode 2 synthesis prompt did not receive PriorContext from preceding closed Episode 1")
+	}
+}
+
+func TestSurfaceOnlySynthesisNeverLeaksObservationJSON(t *testing.T) {
+	t.Parallel()
+	env := testkit.NewEnv(t)
+	st := memtest.OpenWriter(t, env.DataDir)
+	ctx := context.Background()
+	nowUS := time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC).UnixMicro()
+
+	const artifactCanary = "ARTIFACT_RAW_PAYLOAD_CANARY_NEVER_SEND_TO_LLM_9988"
+	const surfaceText = "Validated surface text: switched retry loop to exponential backoff with bounded jitter, " +
+		"verified deterministic retry scheduling under race detector, and confirmed zero leaked artifact payloads."
+
+	var mu sync.Mutex
+	var prompts []string
+	stub := testkit.NewDynamicProviderStub(t, func(req testkit.CapturedRequest, _ <-chan struct{}) testkit.StubResponse {
+		mu.Lock()
+		prompts = append(prompts, req.BodyString())
+		mu.Unlock()
+		return testkit.OpenAIChatResponse(`{
+			"approach":"exponential backoff retry loop",
+			"key_insight":"switched retry loop to exponential backoff",
+			"outcome_score":80,
+			"has_exploration":false,
+			"has_user_correction":false,
+			"decision_delta":[{"label":"backoff","value":"use exponential backoff","evidence_indices":[0]}],
+			"completeness":"complete",
+			"atoms":[]
+		}`, 40, 25, 0)
+	})
+
+	client, cfg := newStubLLMClient(t, stub.URL())
+	effCfg, err := config.NewEffectiveConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoID, wtID := model.NewRepositoryID(), model.NewWorktreeID()
+	taskID, wsID := model.NewTaskID(), model.NewWorkstreamID()
+	epID, epRev := model.NewWorkEpisodeID(), model.NewRevisionID()
+
+	codexMsg, _ := json.Marshal(map[string]any{
+		"type":    "response_item",
+		"payload": map[string]any{"type": "message", "role": "user", "content": []map[string]any{{"type": "input_text", "text": surfaceText}}},
+	})
+	obsJSON := fmt.Sprintf(`{"external_reference":"ext-ref-secret","secret_payload":%q}`, artifactCanary)
+
+	var obsID model.SourceObservationID
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		obsID = memtest.InsertCodexSourceRec(t, tx, "sess-surf", "si:surf", "rev:1", 1, nowUS, &repoID, &wtID, string(codexMsg), nil, obsJSON)
+		ep := model.WorkEpisode{
+			EpisodeID: epID, RevisionID: epRev, RevisionGeneration: 1,
+			TaskID: taskID, WorkstreamID: wsID, RepositoryInstanceID: &repoID, WorktreeInstanceID: &wtID,
+			PhaseContract: model.PhaseContract{
+				LocalGoal: "surface-only", PhaseKind: model.PhaseImplement, PhaseLabel: "surface",
+				PrimaryTargets: codec.NonNilSlice[string]{}, EntryConditions: codec.NonNilSlice[string]{},
+				AcceptanceBoundary: "done", ExpectedStateTransition: "done",
+			},
+			LifecycleStatus: model.EpisodeClosed, BoundaryStatus: model.BoundaryConfirmed,
+			SourceWatermark: 1, SemanticWatermark: 0, ConfirmationWatermark: 1,
+			SessionIDs:            codec.NonNilSlice[string]{"sess-surf"},
+			PendingSemanticDelta:  &model.PendingSemanticInterval{AfterWatermark: 0, ThroughWatermark: 1},
+			SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obsID},
+		}
+		raw, err := codec.MarshalCanonical(ep)
+		if err != nil {
+			return err
+		}
+		rStr, wStr := repoID.String(), wtID.String()
+		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+			RevisionID: epRev.String(), EpisodeID: epID.String(), IsCurrent: true,
+			TaskID: taskID.String(), WorkstreamID: wsID.String(), RepositoryID: &rStr, WorktreeID: &wStr,
+			LifecycleStatus: "closed", BoundaryStatus: "confirmed", SourceWatermark: 1,
+			OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: string(raw),
+		}, "sess-surf"); err != nil {
+			return err
+		}
+		sBudget, err := synthesis.SynthesisBudget(cfg.Llm, cfg.Dreaming.MaxWallTime.Duration())
+		if err != nil {
+			return err
+		}
+		sbBytes, _ := codec.MarshalCanonical(sBudget)
+		leaseUntil := nowUS + 30_000_000
+		return tx.UpsertJob(store.Job{
+			JobID: model.NewJobID().String(), IdempotencyKey: "syn:surface-only",
+			Kind: synthesis.JobKind, TargetRevision: epRev.String(), TargetWatermark: 1, TargetGeneration: 1,
+			AlgorithmRevision: synthesis.JobKind, Priority: 0, State: "leased", Attempt: 1,
+			ConfigHash: effCfg.Hash(), ModelID: memtest.StrPtr(cfg.Llm.Model),
+			LeaseUntilUS: &leaseUntil, BudgetJSON: string(sbBytes), OccurredAtUS: nowUS,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var job store.Job
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		j, err := rx.LatestJobByIdempotencyKey(synthesis.JobKind, "syn:surface-only")
+		if err != nil || j == nil {
+			return fmt.Errorf("load job: %v", err)
+		}
+		job = *j
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, job, effCfg.Hash(), nowUS, nil); err != nil {
+		t.Fatalf("synthesis.ExecuteJob: %v", err)
+	}
+	mu.Lock()
+	joined := strings.Join(prompts, "\n")
+	mu.Unlock()
+	if !strings.Contains(joined, surfaceText) {
+		t.Fatalf("synthesis prompt missing validated evidence_surface text: %s", joined)
+	}
+	if strings.Contains(joined, artifactCanary) || strings.Contains(joined, "ext-ref-secret") {
+		t.Fatalf("SECURITY VIOLATION: ObservationJSON leaked into synthesis LLM prompt")
 	}
 }

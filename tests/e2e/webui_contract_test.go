@@ -20,7 +20,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -33,47 +32,26 @@ import (
 	"evertrace/memory/forgetting"
 	"evertrace/storage/store"
 	"evertrace/tests/testkit"
-
-	"github.com/google/uuid"
 )
 
 type webuiSeed struct {
 	RepoAlphaID      string
-	RepoAlphaPath    string
-	WTAlphaID        string
-	TaskAlphaID      string
-	WSAlphaID        string
 	RepoBetaID       string
-	RepoBetaPath     string
 	WTBetaOldID      string
 	WTBetaNewID      string
-	TaskBetaID       string
-	WSBetaID         string
 	RepoPurgeID      string
-	RepoPurgePath    string
-	WTPurgeID        string
 	InvJobOldID      string
 	InvJobNewID      string
 	CodexSessionID   string
 	CodexInstID      string
 	CodexSrcRev      string
 	CodexObsID       string
-	PiSessionID      string
 	PiInstID         string
 	PiSrcRev         string
-	PiObsID          string
-	AgySessionID     string
 	AgyInstID        string
 	AgySrcRev        string
-	AgyObsID         string
-	SubagentInstID   string
 	ImportSessionID  string
-	ImportInstID     string
-	Ep1ID, Ep1Rev    string
-	Ep2ID, Ep2Rev    string
 	Ep3ID, Ep3Rev    string
-	Digest1ID        string
-	Digest2ID        string
 	Digest3ID        string
 	AtomOlderRecID   string
 	AtomOlderRecRev1 string
@@ -82,29 +60,15 @@ type webuiSeed struct {
 	AtomNewerRecRev  string
 	AtomNewerLongTxt string
 	AtomDormantID    string
-	AtomDormantRev   string
-	AtomGlobalID     string
-	AtomGlobalRev    string
 	AtomCorrectID    string
 	AtomCorrectRev   string
-	AtomCoreID       string
-	AtomCoreRev      string
 	CoreMemID        string
 	CoreMemRev       string
 	ProcAID          string
 	ProcARev         string
-	ProcBID          string
-	ProcBRev         string
-	ProcSuspendID    string
 	ProcSuspendRev   string
-	NegEvReviewID    string
-	NegEvReviewRev   string
-	NegEvRevisionID  string
-	NegEvRevisionRev string
 	PropExplicitID   string
 	PropExplicitRev  string
-	PropLlmID        string
-	PropLlmRev       string
 	PropEditAtomID   string
 	PropEditAtomRev  string
 	PropEditProcID   string
@@ -116,97 +80,33 @@ type webuiSeed struct {
 	PropRejectID     string
 	PropRejectRev    string
 	PropAutoAccID    string
-	PropAutoAccRev   string
-	PropHistRejID    string
-	PropHistRejRev   string
 	JobPrimaryOldID  string
 	JobPrimaryNewID  string
 	JobBackupID      string
-	JobFailedHistID  string
 	JobNorm1ID       string
 	JobNorm2ID       string
 }
 
+func webuiID(prefix, tail string) string {
+	const base = "019d0000-0000-7000-8000-00000000"
+	if prefix == "" {
+		return base + tail
+	}
+	return prefix + ":" + base + tail
+}
+
 type webuiLeaseProcess struct {
-	cmd      *exec.Cmd
+	*testkit.ManagedProcess
 	urlStr   string
 	hostPort string
 	port     uint16
-
-	stdout *webuiLockedBuf
-	stderr *webuiLockedBuf
-
-	waitDone chan struct{}
-	waitMu   sync.Mutex
-	waitErr  error
-	stopOnce sync.Once
-}
-
-type webuiLockedBuf struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
-}
-
-func (b *webuiLockedBuf) Write(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.Write(p)
-}
-
-func (b *webuiLockedBuf) String() string {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.buf.String()
-}
-
-func (w *webuiLeaseProcess) Signal(sig syscall.Signal) error {
-	if w == nil || w.cmd == nil || w.cmd.Process == nil {
-		return nil
-	}
-	return w.cmd.Process.Signal(sig)
-}
-
-func (w *webuiLeaseProcess) Wait() error {
-	<-w.waitDone
-	w.waitMu.Lock()
-	defer w.waitMu.Unlock()
-	return w.waitErr
-}
-
-func (w *webuiLeaseProcess) Stop(timeout time.Duration) error {
-	if w == nil {
-		return nil
-	}
-	if timeout <= 0 {
-		timeout = 3 * time.Second
-	}
-	var err error
-	w.stopOnce.Do(func() {
-		select {
-		case <-w.waitDone:
-			err = w.Wait()
-			return
-		default:
-		}
-		_ = w.Signal(syscall.SIGTERM)
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case <-w.waitDone:
-			err = w.Wait()
-		case <-timer.C:
-			_ = w.Signal(syscall.SIGKILL)
-			<-w.waitDone
-			err = fmt.Errorf("evertrace --web did not exit within %s: %w", timeout, w.Wait())
-		}
-	})
-	return err
+	stdout   *testkit.LockedBuffer
+	stderr   *testkit.LockedBuffer
 }
 
 func webuiStartWebLease(t testing.TB, bins *testkit.Binaries, env *testkit.TestEnv, explicitPort *uint16) *webuiLeaseProcess {
 	t.Helper()
 	bin := bins.Require(t, "evertrace")
-
 	args := []string{"--config", env.ConfigPath, "--web"}
 	if explicitPort != nil {
 		args = append(args, "--port", strconv.Itoa(int(*explicitPort)))
@@ -218,20 +118,15 @@ func webuiStartWebLease(t testing.TB, bins *testkit.Binaries, env *testkit.TestE
 	if err != nil {
 		t.Fatalf("evertrace --web stdout pipe: %v", err)
 	}
-	stderr := &webuiLockedBuf{}
-	stdoutBuf := &webuiLockedBuf{}
-	cmd.Stderr = stderr
+	stdoutBuf := &testkit.LockedBuffer{}
+	stderrBuf := &testkit.LockedBuffer{}
+	cmd.Stderr = stderrBuf
 
-	if err := cmd.Start(); err != nil {
+	mp, err := testkit.StartManagedProcess(cmd, "evertrace --web")
+	if err != nil {
 		t.Fatalf("start evertrace --web %v: %v", args, err)
 	}
-
-	wp := &webuiLeaseProcess{
-		cmd:      cmd,
-		stdout:   stdoutBuf,
-		stderr:   stderr,
-		waitDone: make(chan struct{}),
-	}
+	wp := &webuiLeaseProcess{ManagedProcess: mp, stdout: stdoutBuf, stderr: stderrBuf}
 
 	urlCh := make(chan string, 1)
 	go func() {
@@ -239,22 +134,13 @@ func webuiStartWebLease(t testing.TB, bins *testkit.Binaries, env *testkit.TestE
 		for sc.Scan() {
 			line := sc.Text()
 			_, _ = stdoutBuf.Write([]byte(line + "\n"))
-			trimmed := strings.TrimSpace(line)
-			if strings.HasPrefix(trimmed, "http://127.0.0.1:") {
+			if trimmed := strings.TrimSpace(line); strings.HasPrefix(trimmed, "http://127.0.0.1:") {
 				select {
 				case urlCh <- trimmed:
 				default:
 				}
 			}
 		}
-	}()
-
-	go func() {
-		waitErr := cmd.Wait()
-		wp.waitMu.Lock()
-		wp.waitErr = waitErr
-		wp.waitMu.Unlock()
-		close(wp.waitDone)
 	}()
 
 	t.Cleanup(func() {
@@ -279,26 +165,22 @@ func webuiStartWebLease(t testing.TB, bins *testkit.Binaries, env *testkit.TestE
 		if err != nil || p64 == 0 {
 			t.Fatalf("invalid WebUI port %q: %v", portStr, err)
 		}
-		wp.urlStr = u
-		wp.hostPort = parsed.Host
-		wp.port = uint16(p64)
+		wp.urlStr, wp.hostPort, wp.port = u, parsed.Host, uint16(p64)
 		return wp
-	case <-wp.waitDone:
-		t.Fatalf("evertrace --web exited before publishing URL (err=%v)\nstdout:\n%s\nstderr:\n%s",
+	case <-wp.WaitDone:
+		t.Fatalf("evertrace --web exited before URL (err=%v)\nstdout:\n%s\nstderr:\n%s",
 			wp.Wait(), wp.stdout.String(), wp.stderr.String())
-		return nil
 	case <-time.After(10 * time.Second):
 		_ = wp.Stop(2 * time.Second)
 		t.Fatalf("timed out waiting for evertrace --web URL\nstdout:\n%s\nstderr:\n%s",
 			wp.stdout.String(), wp.stderr.String())
-		return nil
 	}
+	return nil
 }
 
 func webuiChildEnv(homeDir string) []string {
-	base := os.Environ()
-	out := make([]string, 0, len(base)+1)
-	for _, kv := range base {
+	out := make([]string, 0, len(os.Environ())+1)
+	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "HOME=") || strings.HasPrefix(kv, "EVERTRACE_CONFIG=") ||
 			strings.HasPrefix(kv, "CODEX_HOME=") || strings.HasPrefix(kv, "PI_CODING_AGENT_DIR=") ||
 			strings.HasPrefix(kv, "EVERTRACE_AGY_HOME=") {
@@ -306,8 +188,7 @@ func webuiChildEnv(homeDir string) []string {
 		}
 		out = append(out, kv)
 	}
-	out = append(out, "HOME="+homeDir)
-	return out
+	return append(out, "HOME="+homeDir)
 }
 
 type webuiHTTPClient struct {
@@ -326,9 +207,7 @@ func webuiNewHTTPClient(t testing.TB, wp *webuiLeaseProcess) *webuiHTTPClient {
 	if err != nil {
 		t.Fatalf("cookiejar.New: %v", err)
 	}
-	tr := &http.Transport{
-		DisableKeepAlives: false,
-	}
+	tr := &http.Transport{}
 	t.Cleanup(tr.CloseIdleConnections)
 	return &webuiHTTPClient{
 		t:        t,
@@ -342,9 +221,7 @@ func webuiNewHTTPClient(t testing.TB, wp *webuiLeaseProcess) *webuiHTTPClient {
 
 func (c *webuiHTTPClient) login() {
 	c.t.Helper()
-	resp, body := c.doRaw(http.MethodGet, "/api/session", map[string]string{
-		"X-EverTrace-Web": "1",
-	}, nil)
+	resp, body := c.doRaw(http.MethodGet, "/api/session", map[string]string{"X-EverTrace-Web": "1"}, nil)
 	if resp.StatusCode != http.StatusOK {
 		c.t.Fatalf("GET /api/session failed: status=%d body=%s", resp.StatusCode, string(body))
 	}
@@ -398,9 +275,7 @@ func (c *webuiHTTPClient) doRaw(method, path string, headers map[string]string, 
 
 func (c *webuiHTTPClient) getAPI(path string) (int, map[string]any, *http.Response, []byte) {
 	c.t.Helper()
-	resp, raw := c.doRaw(http.MethodGet, path, map[string]string{
-		"X-EverTrace-Web": "1",
-	}, nil)
+	resp, raw := c.doRaw(http.MethodGet, path, map[string]string{"X-EverTrace-Web": "1"}, nil)
 	var decoded map[string]any
 	if len(raw) > 0 {
 		_ = json.Unmarshal(raw, &decoded)
@@ -437,6 +312,37 @@ func (c *webuiHTTPClient) mustPostOK(path string, payload any) map[string]any {
 	return m
 }
 
+func (c *webuiHTTPClient) mustApplied(path string, payload map[string]any) map[string]any {
+	c.t.Helper()
+	if _, has := payload["request_id"]; !has {
+		payload["request_id"] = testkit.NewLowerUUIDv7(c.t)
+	}
+	res := c.mustPostOK(path, payload)
+	if res["status"] != "applied" {
+		c.t.Fatalf("POST %s expected applied, got %#v", path, res)
+	}
+	return res
+}
+
+func (c *webuiHTTPClient) listFrontier() string {
+	c.t.Helper()
+	return c.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
+}
+
+func (c *webuiHTTPClient) proposalDetail(propID, propRev, frontier string) (html, digest, detFrontier string) {
+	c.t.Helper()
+	if frontier == "" {
+		frontier = c.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})["frontier"].(string)
+	}
+	det := c.mustPostOK("/api/read", map[string]any{
+		"kind": "detail", "reference": propID, "revision": propRev,
+		"frontier": frontier, "surface": "inbox", "object_kind": "revision_proposal_revision",
+	})
+	html = det["html"].(string)
+	webuiAssertNoTemplateLeak(c.t, "read:detail:proposal", html)
+	return html, webuiExtractAttr(c.t, html, "data-review-digest"), webuiExtractAttr(c.t, html, "data-frontier")
+}
+
 func webuiAssertSecurityHeaders(t testing.TB, h http.Header, label string) {
 	t.Helper()
 	if got := h.Get("Content-Security-Policy"); got != web.CSP {
@@ -453,26 +359,23 @@ func webuiAssertSecurityHeaders(t testing.TB, h http.Header, label string) {
 	}
 }
 
+var webuiInlineHandlerRe = regexp.MustCompile(`(?i)<[^>]*\son[a-z]+\s*=`)
+
 func webuiAssertNoTemplateLeak(t testing.TB, label, htmlStr string) {
 	t.Helper()
 	if strings.Contains(htmlStr, "<no value>") {
 		t.Errorf("%s rendered <no value>:\n%s", label, htmlStr)
 	}
-	if regexp.MustCompile(`(?i)<[^>]*\son[a-z]+\s*=`).MatchString(htmlStr) {
+	if webuiInlineHandlerRe.MatchString(htmlStr) {
 		t.Errorf("%s contains inline on*= handler", label)
 	}
 }
 
 func webuiAssertDecimalString(t testing.TB, m map[string]any, key, label string) {
 	t.Helper()
-	v, ok := m[key]
-	if !ok {
-		t.Errorf("%s missing %q", label, key)
-		return
-	}
-	s, ok := v.(string)
+	s, ok := m[key].(string)
 	if !ok || s == "" {
-		t.Errorf("%s.%s must be decimal string, got %T (%#v)", label, key, v, v)
+		t.Errorf("%s.%s must be decimal string, got %T (%#v)", label, key, m[key], m[key])
 		return
 	}
 	if _, err := strconv.ParseInt(s, 10, 64); err != nil {
@@ -482,38 +385,29 @@ func webuiAssertDecimalString(t testing.TB, m map[string]any, key, label string)
 	}
 }
 
-func webuiNewUUIDv7(t testing.TB) string {
+func webuiExtractAttr(t testing.TB, htmlStr, attrName string) string {
 	t.Helper()
-	u, err := uuid.NewV7()
-	if err != nil {
-		t.Fatalf("uuid.NewV7: %v", err)
+	re := regexp.MustCompile(regexp.QuoteMeta(attrName) + `="([^"]+)"`)
+	m := re.FindStringSubmatch(htmlStr)
+	if len(m) < 2 {
+		t.Fatalf("attribute %q not found in HTML snippet:\n%s", attrName, htmlStr[:min(len(htmlStr), 1200)])
 	}
-	return u.String()
+	return m[1]
 }
 
-func webuiStrPtr(s string) *string { return &s }
-
-func webuiRevPtr(s string) *model.RevisionID {
-	r := model.RevisionID(s)
-	return &r
-}
-
-func webuiSampleProcDraft(repoID, title, summary string, evRefs []string) model.ProcedureDraft {
-	if len(evRefs) == 0 {
-		evRefs = []string{"obs:" + strings.Repeat("1", 64)}
+func webuiSampleProcDraft(repoID, title, summary, evRef string) model.ProcedureDraft {
+	if evRef == "" {
+		evRef = "obs:" + strings.Repeat("1", 64)
 	}
 	return model.ProcedureDraft{
-		Title:   title,
-		Summary: summary,
-		Kind:    model.ProcedureKindWorkflow,
-		Scope:   model.RepositoryScope(model.RepositoryID(repoID)),
+		Title: title, Summary: summary, Kind: model.ProcedureKindWorkflow,
+		Scope: model.RepositoryScope(model.RepositoryID(repoID)),
 		When: model.ProcedureWhen{
 			Stage:    "verify",
 			Goals:    codec.NonNilSlice[string]{"验证 WebUI 端到端行为"},
 			Targets:  codec.NonNilSlice[string]{"go test"},
 			Signals:  codec.NonNilSlice[string]{"exit code != 0"},
-			Requires: codec.NonNilSlice[string]{},
-			Excludes: codec.NonNilSlice[string]{},
+			Requires: codec.NonNilSlice[string]{}, Excludes: codec.NonNilSlice[string]{},
 		},
 		ConditionIRVersion: 1,
 		ApplicabilityExpr:  model.ConstraintEq("phase_kind", model.TextValue("verify")),
@@ -530,158 +424,200 @@ func webuiSampleProcDraft(repoID, title, summary string, evRefs []string) model.
 			Verify:  codec.NonNilSlice[string]{"exit code == 0"},
 		},
 		Pitfalls:            codec.NonNilSlice[string]{"避免端口冲突"},
-		EvidenceRefs:        codec.NonNilSlice[string](evRefs),
+		EvidenceRefs:        codec.NonNilSlice[string]{evRef},
 		SupportRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
 	}
 }
 
-func webuiSampleAtomModel(atomID, revID, subject, predicate, text string, scope model.Scope, obsRef string, createdUS int64) model.Atom {
-	obj := "evertrace"
-	return model.Atom{
-		AtomID:                  model.AtomID(atomID),
-		RevisionID:              model.RevisionID(revID),
-		Kind:                    model.AtomKindFact,
-		EpistemicStatus:         model.EpistemicSupported,
-		LifecycleStatus:         model.AtomLifecycleActive,
-		Authority:               model.AuthorityUserExplicit,
-		Scope:                   scope,
-		ConditionIRVersion:      1,
-		ApplicabilityExpr:       model.ApplicabilityAlways(),
-		ValidityInterval:        model.ValidityInterval{ValidFromUS: createdUS},
-		Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceUserAsserted},
-		SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{model.SourceObservationID(obsRef)},
-		EvidenceRefs:            codec.NonNilSlice[string]{obsRef},
-		SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
-		SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
-		ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-		CreatedAtUS:             createdUS,
+type webuiAtomPropSpec struct {
+	id, rev, subj, text string
+	prov                model.AtomProvenance
+	status              model.ProposalStatus
+	elig                model.ProposalEligibility
+	createdBy           model.ProposalCreatedBy
+	reason              *string
+	acc                 *model.ProposalAcceptance
+}
+
+func webuiSeedAtomProposal(tx *store.Tx, repoID, obsID, digestID string, baseUS int64, sp webuiAtomPropSpec) error {
+	draft := model.AtomDraft{
+		Kind:                  model.AtomKindConstraint,
+		EpistemicStatus:       model.EpistemicNotApplicable,
+		Scope:                 model.RepositoryScope(model.RepositoryID(repoID)),
+		ApplicabilityExpr:     model.ApplicabilityAlways(),
+		ValidityInterval:      model.ValidityInterval{ValidFromUS: baseUS},
+		Provenance:            codec.NonNilSlice[model.AtomProvenance]{sp.prov},
+		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{model.SourceObservationID(obsID)},
+		EvidenceRefs:          codec.NonNilSlice[string]{obsID},
 		Value: model.AtomValue{
-			Subject:              subject,
-			Predicate:            predicate,
-			Object:               &obj,
-			Text:                 text,
+			Subject: sp.subj, Predicate: "requires", Text: sp.text,
 			Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
 			CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
 		},
 	}
+	p := model.RevisionProposal{
+		ProposalID:         model.RevisionProposalID(sp.id),
+		ProposalRevisionID: model.RevisionID(sp.rev),
+		Operation:          model.ProposalOpCreate,
+		TargetKind:         model.ProposalTargetAtom,
+		Status:             sp.status,
+		Eligibility:        sp.elig,
+		CreatedAtUS:        baseUS,
+		EvidenceRefs:       codec.NonNilSlice[string]{digestID},
+		SourceCohortRefs:   codec.NonNilSlice[string]{obsID},
+		ReviewReason:       sp.reason,
+		Acceptance:         sp.acc,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
+		},
+	}
+	p.SourceCohortHash, _ = p.RecomputeSourceCohortHash()
+	p.Fingerprint, _ = p.RecomputeFingerprint()
+	rawP, _ := codec.MarshalCanonical(p)
+	var accAuth *string
+	if sp.acc != nil {
+		accAuth = strPtr(string(sp.acc.AuthorityBasis.Kind))
+	}
+	return tx.UpsertProposal(store.Proposal{
+		ProposalRevisionID: sp.rev, ProposalID: sp.id, IsCurrent: true,
+		TargetKind: "atom", Operation: "create", Status: string(sp.status),
+		CreatedBy: string(sp.createdBy), AcceptanceAuthority: accAuth, ReviewReason: sp.reason,
+		ScopeKind: strPtr("repository"), RepositoryID: strPtr(repoID),
+		CreatedAtUS: baseUS, OccurredAtUS: baseUS, IngestedAtUS: baseUS, PayloadJSON: string(rawP),
+	})
+}
+
+func webuiSeedProcProposal(
+	tx *store.Tx, repoID, obsID, propID, propRev string,
+	op model.ProposalOperation, targetID, baseRev string, mergedRevs []model.RevisionID,
+	evRefs []string, reason *string, draft model.ProcedureDraft, baseUS int64,
+) error {
+	p := model.RevisionProposal{
+		ProposalID:         model.RevisionProposalID(propID),
+		ProposalRevisionID: model.RevisionID(propRev),
+		Operation:          op,
+		TargetKind:         model.ProposalTargetProcedure,
+		Status:             model.ProposalStatusPending,
+		Eligibility:        model.EligibilityManualRequired,
+		CreatedAtUS:        baseUS,
+		EvidenceRefs:       codec.NonNilSlice[string](evRefs),
+		SourceCohortRefs:   codec.NonNilSlice[string]{obsID},
+		ReviewReason:       reason,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{
+				Operation: op, Draft: &draft, MergedRevisionRefs: codec.NonNilSlice[model.RevisionID](mergedRevs),
+			},
+		},
+	}
+	var targetPtr, basePtr *string
+	if targetID != "" {
+		tID := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: model.ProcedureID(targetID)}
+		p.TargetID = &tID
+		targetPtr = strPtr(targetID)
+	}
+	if baseRev != "" {
+		p.BaseRevisionID = revPtr(baseRev)
+		basePtr = strPtr(baseRev)
+	}
+	p.SourceCohortHash, _ = p.RecomputeSourceCohortHash()
+	p.Fingerprint, _ = p.RecomputeFingerprint()
+	rawP, _ := codec.MarshalCanonical(p)
+	return tx.UpsertProposal(store.Proposal{
+		ProposalRevisionID: propRev, ProposalID: propID, IsCurrent: true,
+		TargetKind: "procedure", TargetID: targetPtr, BaseRevisionID: basePtr,
+		Operation: string(op), Status: "pending", CreatedBy: "system", ReviewReason: reason,
+		ScopeKind: strPtr("repository"), RepositoryID: strPtr(repoID),
+		CreatedAtUS: baseUS, OccurredAtUS: baseUS, IngestedAtUS: baseUS, PayloadJSON: string(rawP),
+	})
 }
 
 func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 	t.Helper()
-	ctx := context.Background()
+	alphaDir := testkit.InitGitRepo(t, filepath.Join(env.Root, "repos", "demo-alpha")).Dir
+	betaDir := testkit.InitGitRepo(t, filepath.Join(env.Root, "repos", "demo-beta")).Dir
+	purgeDir := testkit.InitGitRepo(t, filepath.Join(env.Root, "repos", "demo-purge")).Dir
 
-	alphaRepo := testkit.InitGitRepo(t, filepath.Join(env.Root, "repos", "demo-alpha"))
-	betaRepo := testkit.InitGitRepo(t, filepath.Join(env.Root, "repos", "demo-beta"))
-	purgeRepo := testkit.InitGitRepo(t, filepath.Join(env.Root, "repos", "demo-purge"))
-
-	piRoot := testkit.NewPiFixtureRoot(t, env.HomeDir)
-	piRoot.WriteTrustJSON(t, map[string]*bool{
-		alphaRepo.Dir: testkit.BoolPtr(true),
-		betaRepo.Dir:  testkit.BoolPtr(true),
-		purgeRepo.Dir: testkit.BoolPtr(true),
+	testkit.NewPiFixtureRoot(t, env.HomeDir).WriteTrustJSON(t, map[string]*bool{
+		alphaDir: testkit.BoolPtr(true), betaDir: testkit.BoolPtr(true), purgeDir: testkit.BoolPtr(true),
 	})
-
-	codexRoot := testkit.NewCodexFixtureRoot(t, env.HomeDir)
-	importRollout := codexRoot.WriteRollout(t, testkit.CodexRolloutSpec{
-		ThreadID:  "019d0000-0000-7000-8000-000000009901",
+	importRollout := testkit.NewCodexFixtureRoot(t, env.HomeDir).WriteRollout(t, testkit.CodexRolloutSpec{
+		ThreadID:  webuiID("", "9901"),
 		Timestamp: time.Date(2026, 10, 18, 12, 0, 0, 0, time.UTC),
-		Cwd:       alphaRepo.Dir,
+		Cwd:       alphaDir,
 		Records: []testkit.CodexRecord{
 			testkit.CodexUserMessage(time.Date(2026, 10, 18, 12, 0, 1, 0, time.UTC), "Queue import smoke check"),
 		},
 	})
 
+	wtAlpha, wtPurge := webuiID("wt", "0011"), webuiID("wt", "0006")
+	taskAlpha, taskBeta := webuiID("task", "0012"), webuiID("task", "0023")
+	wsAlpha, wsBeta := webuiID("ws", "0013"), webuiID("ws", "0024")
+	piObsID, agyObsID := "obs:"+strings.Repeat("2", 64), "obs:"+strings.Repeat("3", 64)
+	digest1ID, digest2ID := webuiID("sdig", "0121"), webuiID("sdig", "0122")
+	atomCoreID, atomCoreRev := webuiID("atom", "0206"), webuiID("", "0217")
+	atomDormRev := webuiID("", "0214")
+	atomGlobalID, atomGlobalRev := webuiID("atom", "0204"), webuiID("", "0215")
+	procBID, procBRev := webuiID("proc", "0302"), webuiID("", "0312")
+	procSuspendID := webuiID("proc", "0303")
+	propLlmID, propLlmRev := webuiID("proposal", "0402"), webuiID("", "0412")
+	propAutoAccRev := webuiID("", "0418")
+	propHistRejID, propHistRejRev := webuiID("proposal", "0409"), webuiID("", "0419")
+	jobFailedHistID := webuiID("", "0504")
+
 	seed := &webuiSeed{
-		RepoAlphaID:      "repo:019d0000-0000-7000-8000-000000000010",
-		RepoAlphaPath:    alphaRepo.Dir,
-		WTAlphaID:        "wt:019d0000-0000-7000-8000-000000000011",
-		TaskAlphaID:      "task:019d0000-0000-7000-8000-000000000012",
-		WSAlphaID:        "ws:019d0000-0000-7000-8000-000000000013",
-		RepoBetaID:       "repo:019d0000-0000-7000-8000-000000000020",
-		RepoBetaPath:     betaRepo.Dir,
-		WTBetaOldID:      "wt:019d0000-0000-7000-8000-000000000021",
-		WTBetaNewID:      "wt:019d0000-0000-7000-8000-000000000022",
-		TaskBetaID:       "task:019d0000-0000-7000-8000-000000000023",
-		WSBetaID:         "ws:019d0000-0000-7000-8000-000000000024",
-		RepoPurgeID:      "repo:019d0000-0000-7000-8000-000000000005",
-		RepoPurgePath:    purgeRepo.Dir,
-		WTPurgeID:        "wt:019d0000-0000-7000-8000-000000000006",
-		InvJobOldID:      "019d0000-0000-7000-8000-000000000081",
-		InvJobNewID:      "019d0000-0000-7000-8000-000000000082",
+		RepoAlphaID:      webuiID("repo", "0010"),
+		RepoBetaID:       webuiID("repo", "0020"),
+		WTBetaOldID:      webuiID("wt", "0021"),
+		WTBetaNewID:      webuiID("wt", "0022"),
+		RepoPurgeID:      webuiID("repo", "0005"),
+		InvJobOldID:      webuiID("", "0081"),
+		InvJobNewID:      webuiID("", "0082"),
 		CodexSessionID:   "sess-codex-01",
 		CodexInstID:      "session-rollout:sess-codex-01:c1",
 		CodexSrcRev:      strings.Repeat("a", 64),
 		CodexObsID:       "obs:" + strings.Repeat("1", 64),
-		PiSessionID:      "sess-pi-01",
 		PiInstID:         "pi-session:sess-pi-01:p1",
 		PiSrcRev:         strings.Repeat("b", 64),
-		PiObsID:          "obs:" + strings.Repeat("2", 64),
-		AgySessionID:     "sess-agy-01",
 		AgyInstID:        "agy-transcript:sess-agy-01:g1",
 		AgySrcRev:        strings.Repeat("c", 64),
-		AgyObsID:         "obs:" + strings.Repeat("3", 64),
-		SubagentInstID:   "session-rollout:sess-sub-01:s1",
 		ImportSessionID:  importRollout.ThreadID,
-		ImportInstID:     "session-rollout:" + importRollout.ThreadID + ":imp1",
-		Ep1ID:            "ep:019d0000-0000-7000-8000-000000000101",
-		Ep1Rev:           "019d0000-0000-7000-8000-000000000111",
-		Ep2ID:            "ep:019d0000-0000-7000-8000-000000000102",
-		Ep2Rev:           "019d0000-0000-7000-8000-000000000112",
-		Ep3ID:            "ep:019d0000-0000-7000-8000-000000000103",
-		Ep3Rev:           "019d0000-0000-7000-8000-000000000113",
-		Digest1ID:        "sdig:019d0000-0000-7000-8000-000000000121",
-		Digest2ID:        "sdig:019d0000-0000-7000-8000-000000000122",
-		Digest3ID:        "sdig:019d0000-0000-7000-8000-000000000123",
-		AtomOlderRecID:   "atom:019d0000-0000-7000-8000-000000000201",
-		AtomOlderRecRev1: "019d0000-0000-7000-8000-000000000211",
-		AtomOlderRecRev2: "019d0000-0000-7000-8000-000000000212",
-		AtomNewerRecID:   "atom:019d0000-0000-7000-8000-000000000202",
-		AtomNewerRecRev:  "019d0000-0000-7000-8000-000000000213",
+		Ep3ID:            webuiID("ep", "0103"),
+		Ep3Rev:           webuiID("", "0113"),
+		Digest3ID:        webuiID("sdig", "0123"),
+		AtomOlderRecID:   webuiID("atom", "0201"),
+		AtomOlderRecRev1: webuiID("", "0211"),
+		AtomOlderRecRev2: webuiID("", "0212"),
+		AtomNewerRecID:   webuiID("atom", "0202"),
+		AtomNewerRecRev:  webuiID("", "0213"),
 		AtomNewerLongTxt: strings.Repeat("中文回环验证分块内容测试。", 350),
-		AtomDormantID:    "atom:019d0000-0000-7000-8000-000000000203",
-		AtomDormantRev:   "019d0000-0000-7000-8000-000000000214",
-		AtomGlobalID:     "atom:019d0000-0000-7000-8000-000000000204",
-		AtomGlobalRev:    "019d0000-0000-7000-8000-000000000215",
-		AtomCorrectID:    "atom:019d0000-0000-7000-8000-000000000205",
-		AtomCorrectRev:   "019d0000-0000-7000-8000-000000000216",
-		AtomCoreID:       "atom:019d0000-0000-7000-8000-000000000206",
-		AtomCoreRev:      "019d0000-0000-7000-8000-000000000217",
-		CoreMemID:        "coremem:019d0000-0000-7000-8000-000000000250",
-		CoreMemRev:       "019d0000-0000-7000-8000-000000000251",
-		ProcAID:          "proc:019d0000-0000-7000-8000-000000000301",
-		ProcARev:         "019d0000-0000-7000-8000-000000000311",
-		ProcBID:          "proc:019d0000-0000-7000-8000-000000000302",
-		ProcBRev:         "019d0000-0000-7000-8000-000000000312",
-		ProcSuspendID:    "proc:019d0000-0000-7000-8000-000000000303",
-		ProcSuspendRev:   "019d0000-0000-7000-8000-000000000313",
-		NegEvReviewID:    "pneg:019d0000-0000-7000-8000-000000000351",
-		NegEvReviewRev:   "019d0000-0000-7000-8000-000000000361",
-		NegEvRevisionID:  "pneg:019d0000-0000-7000-8000-000000000352",
-		NegEvRevisionRev: "019d0000-0000-7000-8000-000000000362",
-		PropExplicitID:   "proposal:019d0000-0000-7000-8000-000000000401",
-		PropExplicitRev:  "019d0000-0000-7000-8000-000000000411",
-		PropLlmID:        "proposal:019d0000-0000-7000-8000-000000000402",
-		PropLlmRev:       "019d0000-0000-7000-8000-000000000412",
-		PropEditAtomID:   "proposal:019d0000-0000-7000-8000-000000000403",
-		PropEditAtomRev:  "019d0000-0000-7000-8000-000000000413",
-		PropEditProcID:   "proposal:019d0000-0000-7000-8000-000000000404",
-		PropEditProcRev:  "019d0000-0000-7000-8000-000000000414",
-		PropMergeProcID:  "proposal:019d0000-0000-7000-8000-000000000405",
-		PropMergeProcRev: "019d0000-0000-7000-8000-000000000415",
-		PropDeferID:      "proposal:019d0000-0000-7000-8000-000000000406",
-		PropDeferRev:     "019d0000-0000-7000-8000-000000000416",
-		PropRejectID:     "proposal:019d0000-0000-7000-8000-000000000407",
-		PropRejectRev:    "019d0000-0000-7000-8000-000000000417",
-		PropAutoAccID:    "proposal:019d0000-0000-7000-8000-000000000408",
-		PropAutoAccRev:   "019d0000-0000-7000-8000-000000000418",
-		PropHistRejID:    "proposal:019d0000-0000-7000-8000-000000000409",
-		PropHistRejRev:   "019d0000-0000-7000-8000-000000000419",
-		JobPrimaryOldID:  "019d0000-0000-7000-8000-000000000501",
-		JobPrimaryNewID:  "019d0000-0000-7000-8000-000000000505",
-		JobBackupID:      "019d0000-0000-7000-8000-000000000503",
-		JobFailedHistID:  "019d0000-0000-7000-8000-000000000504",
-		JobNorm1ID:       "019d0000-0000-7000-8000-000000000502",
-		JobNorm2ID:       "019d0000-0000-7000-8000-000000000506",
+		AtomDormantID:    webuiID("atom", "0203"),
+		AtomCorrectID:    webuiID("atom", "0205"),
+		AtomCorrectRev:   webuiID("", "0216"),
+		CoreMemID:        webuiID("coremem", "0250"),
+		CoreMemRev:       webuiID("", "0251"),
+		ProcAID:          webuiID("proc", "0301"),
+		ProcARev:         webuiID("", "0311"),
+		ProcSuspendRev:   webuiID("", "0313"),
+		PropExplicitID:   webuiID("proposal", "0401"),
+		PropExplicitRev:  webuiID("", "0411"),
+		PropEditAtomID:   webuiID("proposal", "0403"),
+		PropEditAtomRev:  webuiID("", "0413"),
+		PropEditProcID:   webuiID("proposal", "0404"),
+		PropEditProcRev:  webuiID("", "0414"),
+		PropMergeProcID:  webuiID("proposal", "0405"),
+		PropMergeProcRev: webuiID("", "0415"),
+		PropDeferID:      webuiID("proposal", "0406"),
+		PropDeferRev:     webuiID("", "0416"),
+		PropRejectID:     webuiID("proposal", "0407"),
+		PropRejectRev:    webuiID("", "0417"),
+		PropAutoAccID:    webuiID("proposal", "0408"),
+		JobPrimaryOldID:  webuiID("", "0501"),
+		JobPrimaryNewID:  webuiID("", "0505"),
+		JobBackupID:      webuiID("", "0503"),
+		JobNorm1ID:       webuiID("", "0502"),
+		JobNorm2ID:       webuiID("", "0506"),
 	}
 
 	st, err := store.OpenWriter(env.DataDir)
@@ -694,169 +630,132 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 		}
 	}()
 
+	ctx := context.Background()
 	baseUS := int64(1_760_000_000_000_000)
+	tAgy, tPi, tCodex := baseUS+100_000_000, baseUS+200_000_000, baseUS+300_000_000
+	tSub, tImp := baseUS+350_000_000, baseUS+50_000_000
+	objET := strPtr("evertrace")
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		for _, r := range []store.Repository{
-			{
-				RepositoryID: seed.RepoPurgeID, RepositoryRevision: 1, ObjectFormat: "sha1",
-				CommonDirDev: 1, CommonDirIno: 100, CurrentPath: seed.RepoPurgePath,
-				RecordedAtUS: baseUS, PayloadJSON: `{"label":"demo-purge"}`,
-			},
-			{
-				RepositoryID: seed.RepoAlphaID, RepositoryRevision: 1, ObjectFormat: "sha1",
-				CommonDirDev: 1, CommonDirIno: 101, CurrentPath: seed.RepoAlphaPath,
-				RecordedAtUS: baseUS + 1000, PayloadJSON: `{"label":"demo-alpha"}`,
-			},
-			{
-				RepositoryID: seed.RepoBetaID, RepositoryRevision: 1, ObjectFormat: "sha1",
-				CommonDirDev: 1, CommonDirIno: 102, CurrentPath: seed.RepoBetaPath,
-				RecordedAtUS: baseUS + 2000, PayloadJSON: `{"label":"demo-beta"}`,
-			},
+		for _, r := range []struct {
+			id, path, label string
+			ino, dt         int64
+		}{
+			{seed.RepoPurgeID, purgeDir, "demo-purge", 100, 0},
+			{seed.RepoAlphaID, alphaDir, "demo-alpha", 101, 1000},
+			{seed.RepoBetaID, betaDir, "demo-beta", 102, 2000},
 		} {
-			if err := tx.UpsertRepository(r); err != nil {
-				return fmt.Errorf("upsert repo %s: %w", r.RepositoryID, err)
+			if err := e2eSeedRepo(tx, r.id, r.path, 1, r.ino, baseUS+r.dt, `{"label":"`+r.label+`"}`); err != nil {
+				return err
+			}
+		}
+		for _, w := range []struct {
+			id, repo, kind, path string
+			dt                   int64
+		}{
+			{wtPurge, seed.RepoPurgeID, "main", purgeDir, 0},
+			{wtAlpha, seed.RepoAlphaID, "main", alphaDir, 1000},
+			{seed.WTBetaOldID, seed.RepoBetaID, "main", betaDir, 2000},
+			{seed.WTBetaNewID, seed.RepoBetaID, "linked", betaDir, 3000},
+		} {
+			if err := e2eSeedWorktree(tx, w.id, w.repo, w.kind, w.path, baseUS+w.dt, `{}`); err != nil {
+				return err
+			}
+		}
+		for _, inv := range []struct {
+			id, casChar string
+			dt          int64
+		}{
+			{seed.InvJobOldID, "7", 10_000},
+			{seed.InvJobNewID, "8", 50_000},
+		} {
+			if err := tx.UpsertCapabilityInventory(store.CapabilityInventory{
+				JobID: inv.id, RepositoryID: seed.RepoAlphaID, WorktreeID: wtAlpha,
+				Cwd: alphaDir, RepositoryRevision: 1, SnapshotCasRef: strings.Repeat(inv.casChar, 64),
+				RecordedAtUS: baseUS + inv.dt, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		for _, tk := range []struct {
+			id, goal string
+			dt       int64
+		}{
+			{taskAlpha, "Alpha WebUI E2E Verification", 0},
+			{taskBeta, "Beta Sorting Verification", 1000},
+		} {
+			ts := baseUS + tk.dt
+			if err := tx.UpsertTask(store.Task{
+				RevisionID: testkit.NewLowerUUIDv7(t), TaskID: tk.id, IsCurrent: true,
+				Lifecycle: "active", CanonicalGoal: tk.goal,
+				CreatedAtUS: ts, OccurredAtUS: ts, IngestedAtUS: ts, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
+		}
+		for _, ws := range []struct{ id, task, repo, wt string }{
+			{wsAlpha, taskAlpha, seed.RepoAlphaID, wtAlpha},
+			{wsBeta, taskBeta, seed.RepoBetaID, seed.WTBetaNewID},
+		} {
+			if err := tx.UpsertWorkstream(store.Workstream{
+				RevisionID: testkit.NewLowerUUIDv7(t), WorkstreamID: ws.id, IsCurrent: true,
+				TaskID: ws.task, RepositoryID: strPtr(ws.repo), WorktreeID: strPtr(ws.wt),
+				Status: "active", PayloadJSON: `{}`,
+			}); err != nil {
+				return err
 			}
 		}
 
-		for _, wt := range []store.Worktree{
+		for _, s := range []struct {
+			inst, sid, path, format, rev, host, title, bodyState string
+			wt                                                   *string
+			sub                                                  bool
+			size, ts                                             int64
+		}{
 			{
-				WorktreeID: seed.WTPurgeID, WorktreeRevision: 1, IsCurrent: true,
-				RepositoryID: seed.RepoPurgeID, Kind: "main", Lifecycle: "active",
-				CurrentPath: webuiStrPtr(seed.RepoPurgePath), RecordedAtUS: baseUS, PayloadJSON: `{}`,
+				seed.AgyInstID, "sess-agy-01",
+				filepath.Join(env.HomeDir, ".gemini", "antigravity", "brain", "sess-agy-01", "transcript.jsonl"),
+				"agy_transcript_jsonl_v1", seed.AgySrcRev, "agy", "AGY Planner Session", "imported",
+				strPtr(wtAlpha), false, 4096, tAgy,
 			},
 			{
-				WorktreeID: seed.WTAlphaID, WorktreeRevision: 1, IsCurrent: true,
-				RepositoryID: seed.RepoAlphaID, Kind: "main", Lifecycle: "active",
-				CurrentPath: webuiStrPtr(seed.RepoAlphaPath), RecordedAtUS: baseUS + 1000, PayloadJSON: `{}`,
+				seed.PiInstID, "sess-pi-01",
+				filepath.Join(env.HomeDir, ".pi", "agent", "sessions", "sess-pi-01.jsonl"),
+				"pi_session_jsonl_v1", seed.PiSrcRev, "pi", "Pi Debugging Session", "imported",
+				strPtr(wtAlpha), false, 3072, tPi,
 			},
 			{
-				WorktreeID: seed.WTBetaOldID, WorktreeRevision: 1, IsCurrent: true,
-				RepositoryID: seed.RepoBetaID, Kind: "main", Lifecycle: "active",
-				CurrentPath: webuiStrPtr(seed.RepoBetaPath), RecordedAtUS: baseUS + 2000, PayloadJSON: `{}`,
+				seed.CodexInstID, seed.CodexSessionID,
+				filepath.Join(env.HomeDir, ".codex", "sessions", "sess-codex-01.jsonl"),
+				"codex_rollout_jsonl_v1", seed.CodexSrcRev, "codex", "Codex Main Architecture Session", "imported",
+				strPtr(wtAlpha), false, 8192, tCodex,
 			},
 			{
-				WorktreeID: seed.WTBetaNewID, WorktreeRevision: 1, IsCurrent: true,
-				RepositoryID: seed.RepoBetaID, Kind: "linked", Lifecycle: "active",
-				CurrentPath: webuiStrPtr(seed.RepoBetaPath), RecordedAtUS: baseUS + 3000, PayloadJSON: `{}`,
-			},
-		} {
-			if err := tx.UpsertWorktree(wt); err != nil {
-				return fmt.Errorf("upsert wt %s: %w", wt.WorktreeID, err)
-			}
-		}
-
-		for _, inv := range []store.CapabilityInventory{
-			{
-				JobID: seed.InvJobOldID, RepositoryID: seed.RepoAlphaID, WorktreeID: seed.WTAlphaID,
-				Cwd: seed.RepoAlphaPath, RepositoryRevision: 1, SnapshotCasRef: strings.Repeat("7", 64),
-				RecordedAtUS: baseUS + 10_000, PayloadJSON: `{}`,
+				"session-rollout:sess-sub-01:s1", "sess-sub-01",
+				filepath.Join(env.HomeDir, ".codex", "sessions", "sess-sub-01.jsonl"),
+				"codex_rollout_jsonl_v1", strings.Repeat("d", 64), "codex", "Hidden Subagent Session", "imported",
+				nil, true, 1024, tSub,
 			},
 			{
-				JobID: seed.InvJobNewID, RepositoryID: seed.RepoAlphaID, WorktreeID: seed.WTAlphaID,
-				Cwd: seed.RepoAlphaPath, RepositoryRevision: 1, SnapshotCasRef: strings.Repeat("8", 64),
-				RecordedAtUS: baseUS + 50_000, PayloadJSON: `{}`,
+				"session-rollout:" + importRollout.ThreadID + ":imp1", importRollout.ThreadID,
+				importRollout.AbsPath, "codex_rollout_jsonl_v1", strings.Repeat("e", 64),
+				"codex", "Pending Import Session", "not_imported",
+				strPtr(wtAlpha), false, 512, tImp,
 			},
 		} {
-			if err := tx.UpsertCapabilityInventory(inv); err != nil {
-				return fmt.Errorf("upsert inventory %s: %w", inv.JobID, err)
-			}
-		}
-
-		for _, tk := range []store.Task{
-			{
-				RevisionID: webuiNewUUIDv7(t), TaskID: seed.TaskAlphaID, IsCurrent: true,
-				Lifecycle: "active", CanonicalGoal: "Alpha WebUI E2E Verification",
-				CreatedAtUS: baseUS, OccurredAtUS: baseUS, IngestedAtUS: baseUS, PayloadJSON: `{}`,
-			},
-			{
-				RevisionID: webuiNewUUIDv7(t), TaskID: seed.TaskBetaID, IsCurrent: true,
-				Lifecycle: "active", CanonicalGoal: "Beta Sorting Verification",
-				CreatedAtUS: baseUS + 1000, OccurredAtUS: baseUS + 1000, IngestedAtUS: baseUS + 1000, PayloadJSON: `{}`,
-			},
-		} {
-			if err := tx.UpsertTask(tk); err != nil {
-				return fmt.Errorf("upsert task %s: %w", tk.TaskID, err)
-			}
-		}
-
-		for _, ws := range []store.Workstream{
-			{
-				RevisionID: webuiNewUUIDv7(t), WorkstreamID: seed.WSAlphaID, IsCurrent: true,
-				TaskID: seed.TaskAlphaID, RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-				WorktreeID: webuiStrPtr(seed.WTAlphaID), Status: "active", PayloadJSON: `{}`,
-			},
-			{
-				RevisionID: webuiNewUUIDv7(t), WorkstreamID: seed.WSBetaID, IsCurrent: true,
-				TaskID: seed.TaskBetaID, RepositoryID: webuiStrPtr(seed.RepoBetaID),
-				WorktreeID: webuiStrPtr(seed.WTBetaNewID), Status: "active", PayloadJSON: `{}`,
-			},
-		} {
-			if err := tx.UpsertWorkstream(ws); err != nil {
-				return fmt.Errorf("upsert ws %s: %w", ws.WorkstreamID, err)
-			}
-		}
-
-		tAgy := baseUS + 100_000_000
-		tPi := baseUS + 200_000_000
-		tCodex := baseUS + 300_000_000
-		tSub := baseUS + 350_000_000
-		tImp := baseUS + 50_000_000
-
-		for _, sess := range []store.Session{
-			{
-				SourceKey: seed.AgyInstID, SessionID: seed.AgySessionID, SourceInstanceID: webuiStrPtr(seed.AgyInstID),
-				Revision: 1, SourcePath: filepath.Join(env.HomeDir, ".gemini", "antigravity", "brain", seed.AgySessionID, "transcript.jsonl"),
-				SourceFormat: "agy_transcript_jsonl_v1", SourceRevision: seed.AgySrcRev, SourceFingerprint: seed.AgySrcRev,
-				Host: webuiStrPtr("agy"), Title: webuiStrPtr("AGY Planner Session"),
-				MetadataState: "indexed", BodyState: "imported",
-				WorkspaceResolutionKind: "repository", WorkspaceHint: webuiStrPtr(seed.RepoAlphaPath),
-				ResolvedRepositoryID: webuiStrPtr(seed.RepoAlphaID), ResolvedWorktreeID: webuiStrPtr(seed.WTAlphaID),
-				FileSize: 4096, FileMtimeUS: tAgy, StartedAtUS: &tAgy, EndedAtUS: &tAgy, UpdatedAtUS: tAgy, MetadataJSON: `{}`,
-			},
-			{
-				SourceKey: seed.PiInstID, SessionID: seed.PiSessionID, SourceInstanceID: webuiStrPtr(seed.PiInstID),
-				Revision: 1, SourcePath: filepath.Join(env.HomeDir, ".pi", "agent", "sessions", "sess-pi-01.jsonl"),
-				SourceFormat: "pi_session_jsonl_v1", SourceRevision: seed.PiSrcRev, SourceFingerprint: seed.PiSrcRev,
-				Host: webuiStrPtr("pi"), Title: webuiStrPtr("Pi Debugging Session"),
-				MetadataState: "indexed", BodyState: "imported",
-				WorkspaceResolutionKind: "repository", WorkspaceHint: webuiStrPtr(seed.RepoAlphaPath),
-				ResolvedRepositoryID: webuiStrPtr(seed.RepoAlphaID), ResolvedWorktreeID: webuiStrPtr(seed.WTAlphaID),
-				FileSize: 3072, FileMtimeUS: tPi, StartedAtUS: &tPi, EndedAtUS: &tPi, UpdatedAtUS: tPi, MetadataJSON: `{}`,
-			},
-			{
-				SourceKey: seed.CodexInstID, SessionID: seed.CodexSessionID, SourceInstanceID: webuiStrPtr(seed.CodexInstID),
-				Revision: 1, SourcePath: filepath.Join(env.HomeDir, ".codex", "sessions", "sess-codex-01.jsonl"),
-				SourceFormat: "codex_rollout_jsonl_v1", SourceRevision: seed.CodexSrcRev, SourceFingerprint: seed.CodexSrcRev,
-				Host: webuiStrPtr("codex"), Title: webuiStrPtr("Codex Main Architecture Session"),
-				MetadataState: "indexed", BodyState: "imported",
-				WorkspaceResolutionKind: "repository", WorkspaceHint: webuiStrPtr(seed.RepoAlphaPath),
-				ResolvedRepositoryID: webuiStrPtr(seed.RepoAlphaID), ResolvedWorktreeID: webuiStrPtr(seed.WTAlphaID),
-				FileSize: 8192, FileMtimeUS: tCodex, StartedAtUS: &tCodex, EndedAtUS: &tCodex, UpdatedAtUS: tCodex, MetadataJSON: `{}`,
-			},
-			{
-				SourceKey: seed.SubagentInstID, SessionID: "sess-sub-01", SourceInstanceID: webuiStrPtr(seed.SubagentInstID),
-				Revision: 1, SourcePath: filepath.Join(env.HomeDir, ".codex", "sessions", "sess-sub-01.jsonl"),
-				SourceFormat: "codex_rollout_jsonl_v1", SourceRevision: strings.Repeat("d", 64), SourceFingerprint: strings.Repeat("d", 64),
-				Host: webuiStrPtr("codex"), Title: webuiStrPtr("Hidden Subagent Session"), IsSubagent: true,
-				MetadataState: "indexed", BodyState: "imported",
-				WorkspaceResolutionKind: "repository", WorkspaceHint: webuiStrPtr(seed.RepoAlphaPath),
-				ResolvedRepositoryID: webuiStrPtr(seed.RepoAlphaID),
-				FileSize:             1024, FileMtimeUS: tSub, StartedAtUS: &tSub, EndedAtUS: &tSub, UpdatedAtUS: tSub, MetadataJSON: `{}`,
-			},
-			{
-				SourceKey: seed.ImportInstID, SessionID: seed.ImportSessionID, SourceInstanceID: webuiStrPtr(seed.ImportInstID),
-				Revision: 1, SourcePath: importRollout.AbsPath,
-				SourceFormat: "codex_rollout_jsonl_v1", SourceRevision: strings.Repeat("e", 64), SourceFingerprint: strings.Repeat("e", 64),
-				Host: webuiStrPtr("codex"), Title: webuiStrPtr("Pending Import Session"),
-				MetadataState: "indexed", BodyState: "not_imported",
-				WorkspaceResolutionKind: "repository", WorkspaceHint: webuiStrPtr(seed.RepoAlphaPath),
-				ResolvedRepositoryID: webuiStrPtr(seed.RepoAlphaID), ResolvedWorktreeID: webuiStrPtr(seed.WTAlphaID),
-				FileSize: 512, FileMtimeUS: tImp, StartedAtUS: &tImp, EndedAtUS: &tImp, UpdatedAtUS: tImp, MetadataJSON: `{}`,
-			},
-		} {
-			if err := tx.UpsertSession(sess); err != nil {
-				return fmt.Errorf("upsert session %s: %w", sess.SessionID, err)
+			ts := s.ts
+			if err := tx.UpsertSession(store.Session{
+				SourceKey: s.inst, SessionID: s.sid, SourceInstanceID: strPtr(s.inst),
+				Revision: 1, SourcePath: s.path, SourceFormat: s.format,
+				SourceRevision: s.rev, SourceFingerprint: s.rev,
+				Host: strPtr(s.host), Title: strPtr(s.title), IsSubagent: s.sub,
+				MetadataState: "indexed", BodyState: s.bodyState,
+				WorkspaceResolutionKind: "repository", WorkspaceHint: strPtr(alphaDir),
+				ResolvedRepositoryID: strPtr(seed.RepoAlphaID), ResolvedWorktreeID: s.wt,
+				FileSize: s.size, FileMtimeUS: ts, StartedAtUS: &ts, EndedAtUS: &ts, UpdatedAtUS: ts,
+				MetadataJSON: `{}`,
+			}); err != nil {
+				return err
 			}
 		}
 
@@ -870,210 +769,148 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			}
 		}
 
-		codexUserMsg := `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Codex 原文对话：检查回环端口 18473 行为"}]}}`
-		codexAssistMsg := `{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"已确认 127.0.0.1:18473 按需监听与立即释放。"}]}}`
-		piUserMsg := `{"type":"message","timestamp":"2026-10-18T12:00:00Z","message":{"role":"user","content":[{"type":"text","text":"Pi 宿主会话：检查 UTF-8 截断与工具折叠"}]}}`
-		agyUserMsg := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-10-18T11:00:00Z","content":"<ADDITIONAL_METADATA>secret_meta_strip</ADDITIONAL_METADATA><USER_REQUEST>AGY 宿主对话保留字面量 <ADDITIONAL_METADATA> 检查</USER_REQUEST>"}`
+		codexUserMsg := `{"type":"response_item","payload":{"type":"message","role":"user",` +
+			`"content":[{"type":"input_text","text":"Codex 原文对话：检查回环端口 18473 行为"}]}}`
+		codexAssistMsg := `{"type":"response_item","payload":{"type":"message","role":"assistant",` +
+			`"content":[{"type":"output_text","text":"已确认 127.0.0.1:18473 按需监听与立即释放。"}]}}`
+		piUserMsg := `{"type":"message","timestamp":"2026-10-18T12:00:00Z",` +
+			`"message":{"role":"user","content":[{"type":"text","text":"Pi 宿主会话：检查 UTF-8 截断与工具折叠"}]}}`
+		agyUserMsg := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-10-18T11:00:00Z",` +
+			`"content":"<ADDITIONAL_METADATA>secret_meta_strip</ADDITIONAL_METADATA>` +
+			`<USER_REQUEST>AGY 宿主对话保留字面量 <ADDITIONAL_METADATA> 检查</USER_REQUEST>"}`
 
-		for _, rec := range []store.SourceRecord{
-			{
-				SourceObservationID: seed.CodexObsID, SourceReceiptID: "src:" + strings.Repeat("1", 64),
-				SourceInstanceID: seed.CodexInstID, SourceRevision: seed.CodexSrcRev, SourceRecordIdentity: "codex-1",
-				SourceSessionRef: seed.CodexSessionID, SourceKind: "codex_rollout_jsonl_v1", ObservationRole: "user_utterance",
-				ArchiveMode: "exact", SourceSequence: 10, ProtectedLength: int64(len(codexUserMsg)), OriginalLength: int64(len(codexUserMsg)),
-				EventTimeUS: tCodex, RecordedAtUS: tCodex, SurfaceText: &codexUserMsg,
-				RepositoryID: webuiStrPtr(seed.RepoAlphaID), WorktreeID: webuiStrPtr(seed.WTAlphaID),
-				ReceiptJSON: `{}`, ObservationJSON: `{"source_role":"user","content_trust":"observed","completeness":"complete"}`,
-			},
-			{
-				SourceObservationID: "obs:" + strings.Repeat("4", 64), SourceReceiptID: "src:" + strings.Repeat("4", 64),
-				SourceInstanceID: seed.CodexInstID, SourceRevision: seed.CodexSrcRev, SourceRecordIdentity: "codex-2",
-				SourceSessionRef: seed.CodexSessionID, SourceKind: "codex_rollout_jsonl_v1", ObservationRole: "assistant_utterance",
-				ArchiveMode: "exact", SourceSequence: 31, ProtectedLength: int64(len(codexAssistMsg)), OriginalLength: int64(len(codexAssistMsg)),
-				EventTimeUS: tCodex + 5000, RecordedAtUS: tCodex + 5000, SurfaceText: &codexAssistMsg,
-				RepositoryID: webuiStrPtr(seed.RepoAlphaID), WorktreeID: webuiStrPtr(seed.WTAlphaID),
-				ReceiptJSON: `{}`, ObservationJSON: `{"source_role":"assistant","content_trust":"observed","completeness":"complete"}`,
-			},
-			{
-				SourceObservationID: seed.PiObsID, SourceReceiptID: "src:" + strings.Repeat("2", 64),
-				SourceInstanceID: seed.PiInstID, SourceRevision: seed.PiSrcRev, SourceRecordIdentity: "pi-1",
-				SourceSessionRef: seed.PiSessionID, SourceKind: "pi_session_jsonl_v1", ObservationRole: "user_utterance",
-				ArchiveMode: "exact", SourceSequence: 1, ProtectedLength: int64(len(piUserMsg)), OriginalLength: int64(len(piUserMsg)),
-				EventTimeUS: tPi, RecordedAtUS: tPi, SurfaceText: &piUserMsg,
-				RepositoryID: webuiStrPtr(seed.RepoAlphaID), WorktreeID: webuiStrPtr(seed.WTAlphaID),
-				ReceiptJSON: `{}`, ObservationJSON: `{"source_role":"user","content_trust":"observed","completeness":"complete"}`,
-			},
-			{
-				SourceObservationID: seed.AgyObsID, SourceReceiptID: "src:" + strings.Repeat("3", 64),
-				SourceInstanceID: seed.AgyInstID, SourceRevision: seed.AgySrcRev, SourceRecordIdentity: "agy-1",
-				SourceSessionRef: seed.AgySessionID, SourceKind: "agy_transcript_jsonl_v1", ObservationRole: "user_utterance",
-				ArchiveMode: "exact", SourceSequence: 1, ProtectedLength: int64(len(agyUserMsg)), OriginalLength: int64(len(agyUserMsg)),
-				EventTimeUS: tAgy, RecordedAtUS: tAgy, SurfaceText: &agyUserMsg,
-				RepositoryID: webuiStrPtr(seed.RepoAlphaID), WorktreeID: webuiStrPtr(seed.WTAlphaID),
-				ReceiptJSON: `{}`, ObservationJSON: `{"source_role":"user","content_trust":"observed","completeness":"complete"}`,
-			},
-		} {
-			if err := tx.UpsertSourceRecord(rec); err != nil {
-				return fmt.Errorf("upsert source record %s: %w", rec.SourceObservationID, err)
-			}
-		}
-
-		epSpecs := []struct {
-			id, rev, digestID, label, goal, insight string
-			wm                                      int64
-			score                                   uint8
-			openLoops                               []string
+		for _, sr := range []struct {
+			obs, recKey, inst, rev, recID, sid, kind, role, srcRole, txt string
+			seq, ts                                                      int64
 		}{
-			{seed.Ep1ID, seed.Ep1Rev, seed.Digest1ID, "Episode-10-Init", "Initial setup", "Insight 10", 10, 72, nil},
-			{seed.Ep2ID, seed.Ep2Rev, seed.Digest2ID, "Episode-20-WebUI", "Build WebUI routes", "Insight 20", 20, 85, []string{"Verify anti-flicker poll stability"}},
-			{seed.Ep3ID, seed.Ep3Rev, seed.Digest3ID, "Episode-30-Final", "Verify E2E contracts", "Insight 30", 30, 94, nil},
-		}
-		for _, es := range epSpecs {
-			ep := model.WorkEpisode{
-				EpisodeID:       model.WorkEpisodeID(es.id),
-				RevisionID:      model.RevisionID(es.rev),
-				TaskID:          model.TaskID(seed.TaskAlphaID),
-				WorkstreamID:    model.WorkstreamID(seed.WSAlphaID),
-				LifecycleStatus: model.EpisodeClosed,
-				BoundaryStatus:  model.BoundaryConfirmed,
-				SourceWatermark: uint64(es.wm),
-				PhaseContract: model.PhaseContract{
-					PhaseKind:  model.PhaseImplement,
-					PhaseLabel: es.label,
-					LocalGoal:  es.goal,
-				},
-				OpenLoops:             codec.NonNilSlice[string](es.openLoops),
-				SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{model.SourceObservationID(seed.CodexObsID)},
-			}
-			rawEp, _ := codec.MarshalCanonical(ep)
-			ts := tCodex + es.wm*1000
-			if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-				RevisionID: es.rev, EpisodeID: es.id, IsCurrent: true,
-				TaskID: seed.TaskAlphaID, WorkstreamID: seed.WSAlphaID,
-				RepositoryID: webuiStrPtr(seed.RepoAlphaID), WorktreeID: webuiStrPtr(seed.WTAlphaID),
-				LifecycleStatus: "closed", BoundaryStatus: "confirmed",
-				SourceWatermark: es.wm, SemanticWatermark: es.wm,
-				HasOpenLoops: len(es.openLoops) > 0, OpenLoopCount: int64(len(es.openLoops)),
-				StartedAtUS: &ts, EndedAtUS: &ts, OccurredAtUS: ts, IngestedAtUS: ts,
-				PayloadJSON: string(rawEp),
-			}, seed.CodexSessionID); err != nil {
-				return err
-			}
-
-			epIDObj := model.WorkEpisodeID(es.id)
-			epRevObj := model.RevisionID(es.rev)
-			ki := es.insight
-			ap := "1. Run vet\n2. Run race tests"
-			sc := es.score
-			dig := model.SemanticDigest{
-				SemanticDigestID:   model.SemanticDigestID(es.digestID),
-				EpisodeID:          &epIDObj,
-				EpisodeRevisionID:  &epRevObj,
-				Status:             model.DigestStatusLLMEnriched,
-				Trigger:            model.DigestTriggerEpisodeFinal,
-				FromWatermark:      uint64(es.wm - 5),
-				ToWatermark:        uint64(es.wm),
-				CreatedAtUS:        ts,
-				SelectedDirectRefs: codec.NonNilSlice[string]{seed.CodexObsID},
-				Application: model.SemanticDigestApplication{
-					Completeness:  model.CompletenessComplete,
-					KeyInsight:    &ki,
-					Approach:      &ap,
-					OutcomeScore:  &sc,
-					DecisionDelta: codec.NonNilSlice[model.SemanticStructuredDelta]{{Label: "port", Value: "18473", DirectRefs: codec.NonNilSlice[string]{seed.CodexObsID}}},
-				},
-			}
-			rawDig, _ := codec.MarshalCanonical(dig)
-			epIDCopy := es.id
-			if err := tx.UpsertSemanticDigest(store.SemanticDigest{
-				SemanticDigestID: es.digestID, EpisodeID: &epIDCopy,
-				SourceInstanceID: webuiStrPtr(seed.CodexInstID),
-				Status:           "llm_enriched", TriggerKind: "episode_final",
-				FromWatermark: es.wm - 5, ToWatermark: es.wm,
-				RepositoryID: webuiStrPtr(seed.RepoAlphaID), WorktreeID: webuiStrPtr(seed.WTAlphaID),
-				TaskID: webuiStrPtr(seed.TaskAlphaID), CreatedAtUS: ts, OccurredAtUS: ts, IngestedAtUS: ts,
-				PayloadJSON: string(rawDig),
+			{seed.CodexObsID, "1", seed.CodexInstID, seed.CodexSrcRev, "codex-1", seed.CodexSessionID,
+				"codex_rollout_jsonl_v1", "user_utterance", "user", codexUserMsg, 10, tCodex},
+			{"obs:" + strings.Repeat("4", 64), "4", seed.CodexInstID, seed.CodexSrcRev, "codex-2", seed.CodexSessionID,
+				"codex_rollout_jsonl_v1", "assistant_utterance", "assistant", codexAssistMsg, 31, tCodex + 5000},
+			{piObsID, "2", seed.PiInstID, seed.PiSrcRev, "pi-1", "sess-pi-01",
+				"pi_session_jsonl_v1", "user_utterance", "user", piUserMsg, 1, tPi},
+			{agyObsID, "3", seed.AgyInstID, seed.AgySrcRev, "agy-1", "sess-agy-01",
+				"agy_transcript_jsonl_v1", "user_utterance", "user", agyUserMsg, 1, tAgy},
+		} {
+			txt := sr.txt
+			obsJSON := fmt.Sprintf(`{"source_role":%q,"content_trust":"observed","completeness":"complete"}`, sr.srcRole)
+			if err := tx.UpsertSourceRecord(store.SourceRecord{
+				SourceObservationID: sr.obs, SourceReceiptID: "src:" + strings.Repeat(sr.recKey, 64),
+				SourceInstanceID: sr.inst, SourceRevision: sr.rev, SourceRecordIdentity: sr.recID,
+				SourceSessionRef: sr.sid, SourceKind: sr.kind, ObservationRole: sr.role,
+				ArchiveMode: "exact", SourceSequence: sr.seq,
+				ProtectedLength: int64(len(txt)), OriginalLength: int64(len(txt)),
+				EventTimeUS: sr.ts, RecordedAtUS: sr.ts, SurfaceText: &txt,
+				RepositoryID: strPtr(seed.RepoAlphaID), WorktreeID: strPtr(wtAlpha),
+				ReceiptJSON: `{}`, ObservationJSON: obsJSON,
 			}); err != nil {
 				return err
 			}
 		}
 
-		scopeAlpha := model.RepositoryScope(model.RepositoryID(seed.RepoAlphaID))
-		scopeGlobal := model.GlobalScope()
+		for _, es := range []struct {
+			id, rev, digestID, label, goal, insight string
+			wm                                      int64
+			score                                   uint8
+			openLoops                               []string
+		}{
+			{webuiID("ep", "0101"), webuiID("", "0111"), digest1ID, "Episode-10-Init", "Initial setup", "Insight 10", 10, 72, nil},
+			{webuiID("ep", "0102"), webuiID("", "0112"), digest2ID, "Episode-20-WebUI", "Build WebUI routes", "Insight 20", 20, 85,
+				[]string{"Verify anti-flicker poll stability"}},
+			{seed.Ep3ID, seed.Ep3Rev, seed.Digest3ID, "Episode-30-Final", "Verify E2E contracts", "Insight 30", 30, 94, nil},
+		} {
+			ep := model.WorkEpisode{
+				EpisodeID: model.WorkEpisodeID(es.id), RevisionID: model.RevisionID(es.rev),
+				TaskID: model.TaskID(taskAlpha), WorkstreamID: model.WorkstreamID(wsAlpha),
+				LifecycleStatus: model.EpisodeClosed, BoundaryStatus: model.BoundaryConfirmed,
+				SourceWatermark: uint64(es.wm),
+				PhaseContract:   model.PhaseContract{PhaseKind: model.PhaseImplement, PhaseLabel: es.label, LocalGoal: es.goal},
+				OpenLoops:       codec.NonNilSlice[string](es.openLoops),
+				SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{
+					model.SourceObservationID(seed.CodexObsID),
+				},
+			}
+			rawEp, _ := codec.MarshalCanonical(ep)
+			ts := tCodex + es.wm*1000
+			if err := tx.UpsertWorkEpisode(store.WorkEpisode{
+				RevisionID: es.rev, EpisodeID: es.id, IsCurrent: true,
+				TaskID: taskAlpha, WorkstreamID: wsAlpha,
+				RepositoryID: strPtr(seed.RepoAlphaID), WorktreeID: strPtr(wtAlpha),
+				LifecycleStatus: "closed", BoundaryStatus: "confirmed",
+				SourceWatermark: es.wm, SemanticWatermark: es.wm,
+				HasOpenLoops: len(es.openLoops) > 0, OpenLoopCount: int64(len(es.openLoops)),
+				StartedAtUS: &ts, EndedAtUS: &ts, OccurredAtUS: ts, IngestedAtUS: ts, PayloadJSON: string(rawEp),
+			}, seed.CodexSessionID); err != nil {
+				return err
+			}
 
-		aOld1 := webuiSampleAtomModel(seed.AtomOlderRecID, seed.AtomOlderRecRev1, "AtomOlderRecorded", "uses", "Initial older revision text", scopeAlpha, seed.CodexObsID, baseUS+500_000_000)
-		rawOld1, _ := codec.MarshalCanonical(aOld1)
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID: seed.AtomOlderRecRev1, AtomID: seed.AtomOlderRecID, IsCurrent: false,
-			Kind: "fact", ScopeKind: "repository", RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			LifecycleStatus: "superseded", EpistemicStatus: "supported", Authority: "user_explicit",
-			Subject: aOld1.Value.Subject, Predicate: aOld1.Value.Predicate, Text: aOld1.Value.Text,
-			CreatedAtUS: baseUS + 500_000_000, OccurredAtUS: baseUS + 500_000_000, IngestedAtUS: baseUS + 1000,
-			PayloadJSON: string(rawOld1),
-		}); err != nil {
-			return err
+			epIDObj, epRevObj := model.WorkEpisodeID(es.id), model.RevisionID(es.rev)
+			ki, ap, sc := es.insight, "1. Run vet\n2. Run race tests", es.score
+			dig := model.SemanticDigest{
+				SemanticDigestID: model.SemanticDigestID(es.digestID),
+				EpisodeID:        &epIDObj, EpisodeRevisionID: &epRevObj,
+				Status: model.DigestStatusLLMEnriched, Trigger: model.DigestTriggerEpisodeFinal,
+				FromWatermark: uint64(es.wm - 5), ToWatermark: uint64(es.wm), CreatedAtUS: ts,
+				SelectedDirectRefs: codec.NonNilSlice[string]{seed.CodexObsID},
+				Application: model.SemanticDigestApplication{
+					Completeness: model.CompletenessComplete, KeyInsight: &ki, Approach: &ap, OutcomeScore: &sc,
+					DecisionDelta: codec.NonNilSlice[model.SemanticStructuredDelta]{
+						{Label: "port", Value: "18473", DirectRefs: codec.NonNilSlice[string]{seed.CodexObsID}},
+					},
+				},
+			}
+			rawDig, _ := codec.MarshalCanonical(dig)
+			if err := tx.UpsertSemanticDigest(store.SemanticDigest{
+				SemanticDigestID: es.digestID, EpisodeID: strPtr(es.id), SourceInstanceID: strPtr(seed.CodexInstID),
+				Status: "llm_enriched", TriggerKind: "episode_final",
+				FromWatermark: es.wm - 5, ToWatermark: es.wm,
+				RepositoryID: strPtr(seed.RepoAlphaID), WorktreeID: strPtr(wtAlpha),
+				TaskID: strPtr(taskAlpha), CreatedAtUS: ts, OccurredAtUS: ts, IngestedAtUS: ts, PayloadJSON: string(rawDig),
+			}); err != nil {
+				return err
+			}
 		}
 
-		aCore := webuiSampleAtomModel(seed.AtomCoreID, seed.AtomCoreRev, "DedicatedCoreRuleAtom", "enforces", "Strict loopback binding core rule", scopeAlpha, seed.CodexObsID, baseUS+250_000_000)
-		rawCore, _ := codec.MarshalCanonical(aCore)
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID: seed.AtomCoreRev, AtomID: seed.AtomCoreID, IsCurrent: true,
-			Kind: "constraint", ScopeKind: "repository", RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			LifecycleStatus: "active", EpistemicStatus: "not_applicable", Authority: "user_explicit",
-			Subject: aCore.Value.Subject, Predicate: aCore.Value.Predicate, Text: aCore.Value.Text,
-			CreatedAtUS: baseUS + 250_000_000, OccurredAtUS: baseUS + 250_000_000, IngestedAtUS: baseUS + 2500,
-			PayloadJSON: string(rawCore),
-		}); err != nil {
-			return err
+		for _, asp := range []e2eAtomSpec{
+			{
+				AtomID: seed.AtomOlderRecID, RevID: seed.AtomOlderRecRev1, IsCurrent: false,
+				Lifecycle: model.AtomLifecycleSuperseded, RepoID: seed.RepoAlphaID,
+				Subject: "AtomOlderRecorded", Predicate: "uses", Object: objET, Text: "Initial older revision text",
+				ObsRef: seed.CodexObsID, CreatedUS: baseUS + 500_000_000, IngestedUS: baseUS + 1000,
+			},
+			{
+				AtomID: atomCoreID, RevID: atomCoreRev, IsCurrent: true,
+				Kind: model.AtomKindConstraint, Epistemic: model.EpistemicNotApplicable, RepoID: seed.RepoAlphaID,
+				Subject: "DedicatedCoreRuleAtom", Predicate: "enforces", Object: objET, Text: "Strict loopback binding core rule",
+				ObsRef: seed.CodexObsID, CreatedUS: baseUS + 250_000_000, IngestedUS: baseUS + 2500,
+			},
+			{
+				AtomID: seed.AtomDormantID, RevID: atomDormRev, IsCurrent: true, RepoID: seed.RepoAlphaID,
+				Subject: "AtomDormantItem", Predicate: "tracks", Object: objET, Text: "Dormant memory awaiting manual wake",
+				ObsRef: seed.CodexObsID, CreatedUS: baseUS + 50_000_000, IngestedUS: baseUS + 4000,
+			},
+			{
+				AtomID: atomGlobalID, RevID: atomGlobalRev, IsCurrent: true,
+				Kind: model.AtomKindConstraint, Epistemic: model.EpistemicNotApplicable,
+				Subject: "GlobalPreference", Predicate: "prefers", Object: objET, Text: "Light color scheme with zero dark media query",
+				ObsRef: seed.CodexObsID, CreatedUS: baseUS + 60_000_000, IngestedUS: baseUS + 5000,
+			},
+			{
+				AtomID: seed.AtomCorrectID, RevID: seed.AtomCorrectRev, IsCurrent: true, RepoID: seed.RepoAlphaID,
+				Subject: "CorrectionTarget", Predicate: "expects", Object: objET, Text: "Before correction text",
+				ObsRef: seed.CodexObsID, CreatedUS: baseUS + 70_000_000, IngestedUS: baseUS + 6000,
+			},
+		} {
+			if err := e2eSeedAtom(tx, asp); err != nil {
+				return err
+			}
 		}
 
-		aDorm := webuiSampleAtomModel(seed.AtomDormantID, seed.AtomDormantRev, "AtomDormantItem", "tracks", "Dormant memory awaiting manual wake", scopeAlpha, seed.CodexObsID, baseUS+50_000_000)
-		rawDorm, _ := codec.MarshalCanonical(aDorm)
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID: seed.AtomDormantRev, AtomID: seed.AtomDormantID, IsCurrent: true,
-			Kind: "fact", ScopeKind: "repository", RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-			Subject: aDorm.Value.Subject, Predicate: aDorm.Value.Predicate, Text: aDorm.Value.Text,
-			CreatedAtUS: baseUS + 50_000_000, OccurredAtUS: baseUS + 50_000_000, IngestedAtUS: baseUS + 4000,
-			PayloadJSON: string(rawDorm),
-		}); err != nil {
-			return err
-		}
 		dormReason := forgetting.ReasonIdleExpired
 		if err := tx.UpsertMemoryVitality(store.MemoryVitality{
-			ObjectKind:        forgetting.ObjectKindAtom,
-			ObjectID:          seed.AtomDormantID,
-			State:             forgetting.StateDormant,
-			DormantAtUS:       &baseUS,
-			DormantReason:     &dormReason,
-			FadeMultiplierBPS: 5000,
-			UpdatedAtUS:       baseUS,
-		}); err != nil {
-			return err
-		}
-
-		aGlob := webuiSampleAtomModel(seed.AtomGlobalID, seed.AtomGlobalRev, "GlobalPreference", "prefers", "Light color scheme with zero dark media query", scopeGlobal, seed.CodexObsID, baseUS+60_000_000)
-		rawGlob, _ := codec.MarshalCanonical(aGlob)
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID: seed.AtomGlobalRev, AtomID: seed.AtomGlobalID, IsCurrent: true,
-			Kind: "constraint", ScopeKind: "global",
-			LifecycleStatus: "active", EpistemicStatus: "not_applicable", Authority: "user_explicit",
-			Subject: aGlob.Value.Subject, Predicate: aGlob.Value.Predicate, Text: aGlob.Value.Text,
-			CreatedAtUS: baseUS + 60_000_000, OccurredAtUS: baseUS + 60_000_000, IngestedAtUS: baseUS + 5000,
-			PayloadJSON: string(rawGlob),
-		}); err != nil {
-			return err
-		}
-
-		aCorr := webuiSampleAtomModel(seed.AtomCorrectID, seed.AtomCorrectRev, "CorrectionTarget", "expects", "Before correction text", scopeAlpha, seed.CodexObsID, baseUS+70_000_000)
-		rawCorr, _ := codec.MarshalCanonical(aCorr)
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID: seed.AtomCorrectRev, AtomID: seed.AtomCorrectID, IsCurrent: true,
-			Kind: "fact", ScopeKind: "repository", RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-			Subject: aCorr.Value.Subject, Predicate: aCorr.Value.Predicate, Text: aCorr.Value.Text,
-			CreatedAtUS: baseUS + 70_000_000, OccurredAtUS: baseUS + 70_000_000, IngestedAtUS: baseUS + 6000,
-			PayloadJSON: string(rawCorr),
+			ObjectKind: forgetting.ObjectKindAtom, ObjectID: seed.AtomDormantID,
+			State: forgetting.StateDormant, DormantAtUS: &baseUS, DormantReason: &dormReason,
+			FadeMultiplierBPS: 5000, UpdatedAtUS: baseUS,
 		}); err != nil {
 			return err
 		}
@@ -1081,57 +918,36 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 		cm := governance.ReviewCoreMembership{
 			CoreMembershipID:       model.CoreMembershipID(seed.CoreMemID),
 			MembershipRevisionID:   model.RevisionID(seed.CoreMemRev),
-			AtomRevisionID:         model.RevisionID(seed.AtomCoreRev),
+			AtomRevisionID:         model.RevisionID(atomCoreRev),
 			ScopeIdentity:          model.RepositoryCoreScope(model.RepositoryID(seed.RepoAlphaID)),
-			SupportContractRef:     model.RevisionID("019d0000-0000-7000-8000-000000000299"),
-			CreatedByAcceptanceRef: model.RevisionID("019d0000-0000-7000-8000-000000000298"),
+			SupportContractRef:     model.RevisionID(webuiID("", "0299")),
+			CreatedByAcceptanceRef: model.RevisionID(webuiID("", "0298")),
 			Active:                 true,
 		}
 		rawCM, _ := codec.MarshalCanonical(cm)
 		if err := tx.UpsertCoreMembership(store.CoreMembership{
 			MembershipRevisionID: seed.CoreMemRev, CoreMembershipID: seed.CoreMemID, IsCurrent: true,
-			ScopeKind: "repository", RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			AtomRevisionID: seed.AtomCoreRev, SupportContractRef: cm.SupportContractRef.String(),
+			ScopeKind: "repository", RepositoryID: strPtr(seed.RepoAlphaID),
+			AtomRevisionID: atomCoreRev, SupportContractRef: cm.SupportContractRef.String(),
 			Active: true, OccurredAtUS: baseUS + 250_000_000, IngestedAtUS: baseUS + 7000, PayloadJSON: string(rawCM),
 		}); err != nil {
 			return err
 		}
 
-		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
-			DocID: "doc:" + seed.AtomOlderRecRev2, RowVariant: "object",
-			CandidateID: webuiStrPtr(seed.AtomOlderRecRev2), SourceRef: webuiStrPtr(seed.AtomOlderRecID),
-			ObjectKind: webuiStrPtr("atom_revision"), Currentness: webuiStrPtr("current"),
-			Lifecycle: webuiStrPtr("active"), Epistemic: webuiStrPtr("supported"),
-			Authority: webuiStrPtr("user_explicit"), InstructionAuthority: "none",
-			ContentTrust: webuiStrPtr("observed"), CaptureCompleteness: webuiStrPtr("complete"),
-			RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			EventTimeUS:  baseUS + 500_000_000, RecordedAtUS: baseUS + 2000,
-			TimeDomain: "event_time", RetrievalCompleteness: "complete",
-			Text: "AtomOlderRecorded Higher event time atom with unique_search_token_alpha",
-		}); err != nil {
-			return err
-		}
-
-		for _, ps := range []struct {
-			id, rev, title, summary string
-		}{
+		for _, ps := range []struct{ id, rev, title, summary string }{
 			{seed.ProcAID, seed.ProcARev, "Procedure Alpha Build", "Standard build routine A"},
-			{seed.ProcBID, seed.ProcBRev, "Procedure Beta Build", "Standard build routine B"},
-			{seed.ProcSuspendID, seed.ProcSuspendRev, "Procedure Suspend Target", "Procedure slated for suspension"},
+			{procBID, procBRev, "Procedure Beta Build", "Standard build routine B"},
+			{procSuspendID, seed.ProcSuspendRev, "Procedure Suspend Target", "Procedure slated for suspension"},
 		} {
-			draft := webuiSampleProcDraft(seed.RepoAlphaID, ps.title, ps.summary, []string{seed.CodexObsID})
 			pr := model.ProcedureRevision{
-				ProcedureID:        model.ProcedureID(ps.id),
-				RevisionID:         model.RevisionID(ps.rev),
-				RevisionGeneration: 1,
-				Draft:              draft,
-				SourceWatermark:    10,
-				CreatedAtUS:        baseUS + 8000,
+				ProcedureID: model.ProcedureID(ps.id), RevisionID: model.RevisionID(ps.rev),
+				RevisionGeneration: 1, Draft: webuiSampleProcDraft(seed.RepoAlphaID, ps.title, ps.summary, seed.CodexObsID),
+				SourceWatermark: 10, CreatedAtUS: baseUS + 8000,
 			}
 			rawPr, _ := codec.MarshalCanonical(pr)
 			if err := tx.UpsertProcedure(store.Procedure{
 				RevisionID: ps.rev, ProcedureID: ps.id, IsCurrent: true,
-				ScopeKind: "repository", RepositoryID: webuiStrPtr(seed.RepoAlphaID),
+				ScopeKind: "repository", RepositoryID: strPtr(seed.RepoAlphaID),
 				PublicationState: "active_stable", Title: ps.title, Summary: ps.summary,
 				CreatedAtUS: baseUS + 8000, OccurredAtUS: baseUS + 8000, IngestedAtUS: baseUS + 8000,
 				PayloadJSON: string(rawPr),
@@ -1140,338 +956,118 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			}
 		}
 
-		seedAtomProposal := func(propID, propRev, subj, text string, prov model.AtomProvenance, status model.ProposalStatus, elig model.ProposalEligibility, createdBy model.ProposalCreatedBy, reason *string, acc *model.ProposalAcceptance, updatedSeq int64) error {
-			draft := model.AtomDraft{
-				Kind:              model.AtomKindConstraint,
-				EpistemicStatus:   model.EpistemicNotApplicable,
-				Scope:             scopeAlpha,
-				ApplicabilityExpr: model.ApplicabilityAlways(),
-				ValidityInterval:  model.ValidityInterval{ValidFromUS: baseUS},
-				Provenance:        codec.NonNilSlice[model.AtomProvenance]{prov},
-				SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{
-					model.SourceObservationID(seed.CodexObsID),
-				},
-				EvidenceRefs: codec.NonNilSlice[string]{seed.CodexObsID},
-				Value: model.AtomValue{
-					Subject:              subj,
-					Predicate:            "requires",
-					Text:                 text,
-					Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
-					CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-				},
-			}
-			p := model.RevisionProposal{
-				ProposalID:         model.RevisionProposalID(propID),
-				ProposalRevisionID: model.RevisionID(propRev),
-				Operation:          model.ProposalOpCreate,
-				TargetKind:         model.ProposalTargetAtom,
-				Status:             status,
-				Eligibility:        elig,
-				CreatedAtUS:        baseUS,
-				EvidenceRefs:       codec.NonNilSlice[string]{seed.Digest2ID},
-				SourceCohortRefs:   codec.NonNilSlice[string]{seed.CodexObsID},
-				ReviewReason:       reason,
-				Acceptance:         acc,
-				Payload: model.ProposalPayload{
-					Kind: model.ProposalTargetAtom,
-					Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
-				},
-			}
-			p.SourceCohortHash, _ = p.RecomputeSourceCohortHash()
-			p.Fingerprint, _ = p.RecomputeFingerprint()
-			rawP, _ := codec.MarshalCanonical(p)
-			var accAuth *string
-			if acc != nil {
-				s := string(acc.AuthorityBasis.Kind)
-				accAuth = &s
-			}
-			return tx.UpsertProposal(store.Proposal{
-				ProposalRevisionID: propRev, ProposalID: propID, IsCurrent: true,
-				TargetKind: "atom", Operation: "create", Status: string(status),
-				CreatedBy: string(createdBy), AcceptanceAuthority: accAuth, ReviewReason: reason,
-				ScopeKind: webuiStrPtr("repository"), RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-				CreatedAtUS: baseUS, OccurredAtUS: baseUS, IngestedAtUS: baseUS,
-				PayloadJSON: string(rawP),
-			})
-		}
-
-		if err := seedAtomProposal(
-			seed.PropExplicitID, seed.PropExplicitRev,
-			"PinnedExplicitAddSubject", "Agent explicitly added durable constraint",
-			model.ProvenanceAgentClaimed, model.ProposalStatusPending, model.EligibilityManualRequired,
-			model.ProposalCreatedByAgent, nil, nil, 0,
-		); err != nil {
-			return err
-		}
-		if err := seedAtomProposal(
-			seed.PropEditAtomID, seed.PropEditAtomRev,
-			"EditAtomSubject", "Editable atom draft before review edit",
-			model.ProvenanceLlmDerived, model.ProposalStatusPending, model.EligibilityManualRequired,
-			model.ProposalCreatedBySystem, nil, nil, 0,
-		); err != nil {
-			return err
-		}
-		if err := seedAtomProposal(
-			seed.PropDeferID, seed.PropDeferRev,
-			"DeferAtomSubject", "Proposal to defer via manual_review",
-			model.ProvenanceLlmDerived, model.ProposalStatusPending, model.EligibilityManualRequired,
-			model.ProposalCreatedBySystem, nil, nil, 0,
-		); err != nil {
-			return err
-		}
-		if err := seedAtomProposal(
-			seed.PropRejectID, seed.PropRejectRev,
-			"RejectAtomSubject", "Proposal to reject cleanly",
-			model.ProvenanceLlmDerived, model.ProposalStatusPending, model.EligibilityManualRequired,
-			model.ProposalCreatedBySystem, nil, nil, 0,
-		); err != nil {
-			return err
-		}
-
 		ddMerged := "deep_dream_merged"
-		if err := seedAtomProposal(
-			seed.PropAutoAccID, seed.PropAutoAccRev,
-			"AutoAcceptedSubject", "Automatically accepted descriptive fact",
-			model.ProvenanceLlmDerived, model.ProposalStatusAccepted, model.EligibilityAutoEligible,
-			model.ProposalCreatedBySystem, &ddMerged,
-			&model.ProposalAcceptance{
-				ReviewerIdentity:           "deep_dream_v1:" + seed.JobPrimaryNewID,
-				AcceptanceEventRef:         seed.JobPrimaryNewID,
-				ReviewedProposalRevisionID: model.RevisionID(seed.PropAutoAccRev),
-				AcceptedTarget: model.AcceptedProposalTarget{
-					Kind:           model.AcceptedTargetAtom,
-					AtomID:         model.AtomID(seed.AtomOlderRecID),
-					AtomRevisionID: model.RevisionID(seed.AtomOlderRecRev2),
-				},
-				AuthorityBasis: model.ProposalAcceptanceAuthority{
-					Kind:              model.AcceptanceAuthorityDeepDreamDescriptive,
-					JobID:             model.JobID(seed.JobPrimaryNewID),
-					CorroboratingRefs: codec.NonNilSlice[string]{seed.Digest1ID, seed.Digest2ID},
-				},
-				AcceptedAtUS: baseUS,
-			}, 0,
-		); err != nil {
-			return err
+		autoAcc := &model.ProposalAcceptance{
+			ReviewerIdentity:           "deep_dream_v1:" + seed.JobPrimaryNewID,
+			AcceptanceEventRef:         seed.JobPrimaryNewID,
+			ReviewedProposalRevisionID: model.RevisionID(propAutoAccRev),
+			AcceptedTarget: model.AcceptedProposalTarget{
+				Kind: model.AcceptedTargetAtom, AtomID: model.AtomID(seed.AtomOlderRecID),
+				AtomRevisionID: model.RevisionID(seed.AtomOlderRecRev2),
+			},
+			AuthorityBasis: model.ProposalAcceptanceAuthority{
+				Kind:              model.AcceptanceAuthorityDeepDreamDescriptive,
+				JobID:             model.JobID(seed.JobPrimaryNewID),
+				CorroboratingRefs: codec.NonNilSlice[string]{digest1ID, digest2ID},
+			},
+			AcceptedAtUS: baseUS,
 		}
-
-		if err := seedAtomProposal(
-			seed.PropHistRejID, seed.PropHistRejRev,
-			"HistoricalRejectedSubject", "Previously rejected draft",
-			model.ProvenanceLlmDerived, model.ProposalStatusRejected, model.EligibilityManualRequired,
-			model.ProposalCreatedBySystem, nil, nil, 0,
-		); err != nil {
-			return err
-		}
-
-		procEditDraft := webuiSampleProcDraft(seed.RepoAlphaID, "Editable Procedure Draft", "Summary before edit", []string{seed.CodexObsID})
-		procEditProp := model.RevisionProposal{
-			ProposalID:         model.RevisionProposalID(seed.PropEditProcID),
-			ProposalRevisionID: model.RevisionID(seed.PropEditProcRev),
-			Operation:          model.ProposalOpCreate,
-			TargetKind:         model.ProposalTargetProcedure,
-			Status:             model.ProposalStatusPending,
-			Eligibility:        model.EligibilityManualRequired,
-			CreatedAtUS:        baseUS,
-			EvidenceRefs:       codec.NonNilSlice[string]{seed.Digest2ID},
-			SourceCohortRefs:   codec.NonNilSlice[string]{seed.CodexObsID},
-			Payload: model.ProposalPayload{
-				Kind:      model.ProposalTargetProcedure,
-				Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &procEditDraft},
-			},
-		}
-		procEditProp.SourceCohortHash, _ = procEditProp.RecomputeSourceCohortHash()
-		procEditProp.Fingerprint, _ = procEditProp.RecomputeFingerprint()
-		rawProcEdit, _ := codec.MarshalCanonical(procEditProp)
-		if err := tx.UpsertProposal(store.Proposal{
-			ProposalRevisionID: seed.PropEditProcRev, ProposalID: seed.PropEditProcID, IsCurrent: true,
-			TargetKind: "procedure", Operation: "create", Status: "pending", CreatedBy: "system",
-			ScopeKind: webuiStrPtr("repository"), RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			CreatedAtUS: baseUS, OccurredAtUS: baseUS, IngestedAtUS: baseUS, PayloadJSON: string(rawProcEdit),
-		}); err != nil {
-			return err
-		}
-
-		mergedDraft := webuiSampleProcDraft(seed.RepoAlphaID, "Merged Unified Build Procedure", "Unified build steps A+B", []string{seed.CodexObsID})
-		mergeTarget := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: model.ProcedureID(seed.ProcAID)}
-		mergeReason := "deep_dream_v1:merged duplicate build procedures"
-		procMergeProp := model.RevisionProposal{
-			ProposalID:         model.RevisionProposalID(seed.PropMergeProcID),
-			ProposalRevisionID: model.RevisionID(seed.PropMergeProcRev),
-			TargetID:           &mergeTarget,
-			BaseRevisionID:     webuiRevPtr(seed.ProcARev),
-			Operation:          model.ProposalOpMerge,
-			TargetKind:         model.ProposalTargetProcedure,
-			Status:             model.ProposalStatusPending,
-			Eligibility:        model.EligibilityManualRequired,
-			CreatedAtUS:        baseUS,
-			EvidenceRefs:       codec.NonNilSlice[string]{seed.Digest1ID, seed.Digest2ID},
-			SourceCohortRefs:   codec.NonNilSlice[string]{seed.CodexObsID},
-			ReviewReason:       &mergeReason,
-			Payload: model.ProposalPayload{
-				Kind: model.ProposalTargetProcedure,
-				Procedure: &model.ProcedureProposalPayload{
-					Operation:          model.ProposalOpMerge,
-					Draft:              &mergedDraft,
-					MergedRevisionRefs: codec.NonNilSlice[model.RevisionID]{model.RevisionID(seed.ProcARev), model.RevisionID(seed.ProcBRev)},
-				},
-			},
-		}
-		procMergeProp.SourceCohortHash, _ = procMergeProp.RecomputeSourceCohortHash()
-		procMergeProp.Fingerprint, _ = procMergeProp.RecomputeFingerprint()
-		rawProcMerge, _ := codec.MarshalCanonical(procMergeProp)
-		if err := tx.UpsertProposal(store.Proposal{
-			ProposalRevisionID: seed.PropMergeProcRev, ProposalID: seed.PropMergeProcID, IsCurrent: true,
-			TargetKind: "procedure", TargetID: webuiStrPtr(seed.ProcAID), BaseRevisionID: webuiStrPtr(seed.ProcARev),
-			Operation: "merge", Status: "pending", CreatedBy: "system", ReviewReason: &mergeReason,
-			ScopeKind: webuiStrPtr("repository"), RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			CreatedAtUS: baseUS, OccurredAtUS: baseUS, IngestedAtUS: baseUS, PayloadJSON: string(rawProcMerge),
-		}); err != nil {
-			return err
-		}
-
-		backupTerm := `{"reason":"completed","result_ref":"backup:e2e-01","result":{"kind":"backup","frontier":12,"file_count":3,"total_bytes":4096,"required_space_bytes":4096,"available_space_bytes_at_preflight":1048576,"verify_job":false}}`
-		failedTerm := `{"reason":"provider_unavailable"}`
-		okTerm := `{"reason":"completed"}`
-
-		for _, j := range []store.Job{
-			{
-				JobID: seed.JobPrimaryOldID, IdempotencyKey: "job:import:old", Kind: "session_import_v1",
-				TargetRevision: seed.CodexSrcRev, TargetWatermark: 10, TargetGeneration: 1,
-				AlgorithmRevision: "1", State: "succeeded", Attempt: 1, TerminalJSON: &okTerm,
-				OccurredAtUS: baseUS + 1000,
-			},
-			{
-				JobID: seed.JobNorm1ID, IdempotencyKey: "job:norm:1", Kind: "physical_normalization",
-				TargetRevision: seed.CodexSrcRev, TargetWatermark: 11, TargetGeneration: 1,
-				AlgorithmRevision: "1", State: "succeeded", Attempt: 1, TerminalJSON: &okTerm,
-				OccurredAtUS: baseUS + 2000,
-			},
-			{
-				JobID: seed.JobBackupID, IdempotencyKey: "job:backup:1", Kind: "create_backup",
-				TargetRevision: seed.RepoAlphaID, TargetWatermark: 12, TargetGeneration: 1,
-				AlgorithmRevision: "1", State: "succeeded", Attempt: 1, TerminalJSON: &backupTerm,
-				OccurredAtUS: baseUS + 3000,
-			},
-			{
-				JobID: seed.JobFailedHistID, IdempotencyKey: "job:failed:hist", Kind: "validation_v1",
-				TargetRevision: seed.PropLlmRev, TargetWatermark: 13, TargetGeneration: 1,
-				AlgorithmRevision: "1", State: "failed", Attempt: 2, TerminalJSON: &failedTerm,
-				OccurredAtUS: baseUS + 4000,
-			},
-			{
-				JobID: seed.JobPrimaryNewID, IdempotencyKey: "job:dream:new", Kind: "deep_dream_v1",
-				TargetRevision: seed.RepoAlphaID, TargetWatermark: 14, TargetGeneration: 1,
-				AlgorithmRevision: "1", State: "succeeded", Attempt: 1, TerminalJSON: &okTerm,
-				OccurredAtUS: baseUS + 5000,
-			},
-			{
-				JobID: seed.JobNorm2ID, IdempotencyKey: "job:norm:2", Kind: "physical_normalization",
-				TargetRevision: seed.PiSrcRev, TargetWatermark: 15, TargetGeneration: 1,
-				AlgorithmRevision: "1", State: "succeeded", Attempt: 1, TerminalJSON: &okTerm,
-				OccurredAtUS: baseUS + 6000,
-			},
+		for _, ap := range []webuiAtomPropSpec{
+			{seed.PropExplicitID, seed.PropExplicitRev, "PinnedExplicitAddSubject", "Agent explicitly added durable constraint",
+				model.ProvenanceAgentClaimed, model.ProposalStatusPending, model.EligibilityManualRequired, model.ProposalCreatedByAgent, nil, nil},
+			{seed.PropEditAtomID, seed.PropEditAtomRev, "EditAtomSubject", "Editable atom draft before review edit",
+				model.ProvenanceLlmDerived, model.ProposalStatusPending, model.EligibilityManualRequired, model.ProposalCreatedBySystem, nil, nil},
+			{seed.PropDeferID, seed.PropDeferRev, "DeferAtomSubject", "Proposal to defer via manual_review",
+				model.ProvenanceLlmDerived, model.ProposalStatusPending, model.EligibilityManualRequired, model.ProposalCreatedBySystem, nil, nil},
+			{seed.PropRejectID, seed.PropRejectRev, "RejectAtomSubject", "Proposal to reject cleanly",
+				model.ProvenanceLlmDerived, model.ProposalStatusPending, model.EligibilityManualRequired, model.ProposalCreatedBySystem, nil, nil},
+			{seed.PropAutoAccID, propAutoAccRev, "AutoAcceptedSubject", "Automatically accepted descriptive fact",
+				model.ProvenanceLlmDerived, model.ProposalStatusAccepted, model.EligibilityAutoEligible,
+				model.ProposalCreatedBySystem, &ddMerged, autoAcc},
+			{propHistRejID, propHistRejRev, "HistoricalRejectedSubject", "Previously rejected draft",
+				model.ProvenanceLlmDerived, model.ProposalStatusRejected, model.EligibilityManualRequired, model.ProposalCreatedBySystem, nil, nil},
 		} {
-			if err := tx.UpsertJob(j); err != nil {
-				return fmt.Errorf("upsert job %s: %w", j.JobID, err)
+			if err := webuiSeedAtomProposal(tx, seed.RepoAlphaID, seed.CodexObsID, digest2ID, baseUS, ap); err != nil {
+				return err
 			}
 		}
 
+		if err := webuiSeedProcProposal(tx, seed.RepoAlphaID, seed.CodexObsID, seed.PropEditProcID, seed.PropEditProcRev,
+			model.ProposalOpCreate, "", "", nil, []string{digest2ID}, nil,
+			webuiSampleProcDraft(seed.RepoAlphaID, "Editable Procedure Draft", "Summary before edit", seed.CodexObsID), baseUS); err != nil {
+			return err
+		}
+		mergeReason := "deep_dream_v1:merged duplicate build procedures"
+		if err := webuiSeedProcProposal(tx, seed.RepoAlphaID, seed.CodexObsID, seed.PropMergeProcID, seed.PropMergeProcRev,
+			model.ProposalOpMerge, seed.ProcAID, seed.ProcARev,
+			[]model.RevisionID{model.RevisionID(seed.ProcARev), model.RevisionID(procBRev)},
+			[]string{digest1ID, digest2ID}, &mergeReason,
+			webuiSampleProcDraft(seed.RepoAlphaID, "Merged Unified Build Procedure", "Unified build steps A+B", seed.CodexObsID), baseUS); err != nil {
+			return err
+		}
+
+		backupTerm := `{"reason":"completed","result_ref":"backup:e2e-01","result":{"kind":"backup","frontier":12,` +
+			`"file_count":3,"total_bytes":4096,"required_space_bytes":4096,` +
+			`"available_space_bytes_at_preflight":1048576,"verify_job":false}}`
+		failedTerm, okTerm := `{"reason":"provider_unavailable"}`, `{"reason":"completed"}`
+		for _, j := range []struct {
+			id, key, kind, targetRev, state, term string
+			wm, attempt, dt                       int64
+		}{
+			{seed.JobPrimaryOldID, "job:import:old", "session_import_v1", seed.CodexSrcRev, "succeeded", okTerm, 10, 1, 1000},
+			{seed.JobNorm1ID, "job:norm:1", "physical_normalization", seed.CodexSrcRev, "succeeded", okTerm, 11, 1, 2000},
+			{seed.JobBackupID, "job:backup:1", "create_backup", seed.RepoAlphaID, "succeeded", backupTerm, 12, 1, 3000},
+			{jobFailedHistID, "job:failed:hist", "validation_v1", propLlmRev, "failed", failedTerm, 13, 2, 4000},
+			{seed.JobPrimaryNewID, "job:dream:new", "deep_dream_v1", seed.RepoAlphaID, "succeeded", okTerm, 14, 1, 5000},
+			{seed.JobNorm2ID, "job:norm:2", "physical_normalization", seed.PiSrcRev, "succeeded", okTerm, 15, 1, 6000},
+		} {
+			term := j.term
+			if err := tx.UpsertJob(store.Job{
+				JobID: j.id, IdempotencyKey: j.key, Kind: j.kind, TargetRevision: j.targetRev,
+				TargetWatermark: j.wm, TargetGeneration: 1, AlgorithmRevision: "1",
+				State: j.state, Attempt: j.attempt, TerminalJSON: &term, OccurredAtUS: baseUS + j.dt,
+			}); err != nil {
+				return err
+			}
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("webuiSeedRichStore tx1: %v", err)
 	}
 
-	scopeAlpha := model.RepositoryScope(model.RepositoryID(seed.RepoAlphaID))
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		aOld2 := webuiSampleAtomModel(seed.AtomOlderRecID, seed.AtomOlderRecRev2, "AtomOlderRecorded", "uses", "Higher event time atom with unique_search_token_alpha", scopeAlpha, seed.CodexObsID, baseUS+500_000_000)
-		rawOld2, _ := codec.MarshalCanonical(aOld2)
-		return tx.UpsertAtom(store.Atom{
-			RevisionID: seed.AtomOlderRecRev2, AtomID: seed.AtomOlderRecID, IsCurrent: true,
-			ParentRevisionID: webuiStrPtr(seed.AtomOlderRecRev1),
-			Kind:             "fact", ScopeKind: "repository", RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-			Subject: aOld2.Value.Subject, Predicate: aOld2.Value.Predicate, Text: aOld2.Value.Text,
-			CreatedAtUS: baseUS + 500_000_000, OccurredAtUS: baseUS + 500_000_000, IngestedAtUS: baseUS + 2000,
-			PayloadJSON: string(rawOld2),
+		return e2eSeedAtom(tx, e2eAtomSpec{
+			AtomID: seed.AtomOlderRecID, RevID: seed.AtomOlderRecRev2, ParentRevID: seed.AtomOlderRecRev1,
+			IsCurrent: true, RepoID: seed.RepoAlphaID, Subject: "AtomOlderRecorded", Predicate: "uses", Object: objET,
+			Text: "Higher event time atom with unique_search_token_alpha", ObsRef: seed.CodexObsID,
+			CreatedUS: baseUS + 500_000_000, IngestedUS: baseUS + 2000, IndexDoc: true,
+			SearchText: "AtomOlderRecorded Higher event time atom with unique_search_token_alpha",
 		})
 	}); err != nil {
-		t.Fatalf("webuiSeedRichStore tx2 (AtomOlderRecRev2): %v", err)
+		t.Fatalf("webuiSeedRichStore tx2: %v", err)
 	}
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		aNew := webuiSampleAtomModel(seed.AtomNewerRecID, seed.AtomNewerRecRev, "AtomNewerRecorded", "stores", seed.AtomNewerLongTxt, scopeAlpha, seed.PiObsID, baseUS+100_000_000)
-		rawNew, _ := codec.MarshalCanonical(aNew)
-		return tx.UpsertAtom(store.Atom{
-			RevisionID: seed.AtomNewerRecRev, AtomID: seed.AtomNewerRecID, IsCurrent: true,
-			Kind: "fact", ScopeKind: "repository", RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-			Subject: aNew.Value.Subject, Predicate: aNew.Value.Predicate, Text: aNew.Value.Text,
-			CreatedAtUS: baseUS + 100_000_000, OccurredAtUS: baseUS + 100_000_000, IngestedAtUS: baseUS + 3000,
-			PayloadJSON: string(rawNew),
+		return e2eSeedAtom(tx, e2eAtomSpec{
+			AtomID: seed.AtomNewerRecID, RevID: seed.AtomNewerRecRev, IsCurrent: true,
+			RepoID: seed.RepoAlphaID, Subject: "AtomNewerRecorded", Predicate: "stores", Object: objET,
+			Text: seed.AtomNewerLongTxt, ObsRef: piObsID,
+			CreatedUS: baseUS + 100_000_000, IngestedUS: baseUS + 3000,
 		})
 	}); err != nil {
-		t.Fatalf("webuiSeedRichStore tx3 (AtomNewerRec): %v", err)
+		t.Fatalf("webuiSeedRichStore tx3: %v", err)
 	}
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		draft := model.AtomDraft{
-			Kind:              model.AtomKindConstraint,
-			EpistemicStatus:   model.EpistemicNotApplicable,
-			Scope:             scopeAlpha,
-			ApplicabilityExpr: model.ApplicabilityAlways(),
-			ValidityInterval:  model.ValidityInterval{ValidFromUS: baseUS},
-			Provenance:        codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceLlmDerived},
-			SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{
-				model.SourceObservationID(seed.CodexObsID),
-			},
-			EvidenceRefs: codec.NonNilSlice[string]{seed.CodexObsID},
-			Value: model.AtomValue{
-				Subject:              "NewerLlmDerivedSubject",
-				Predicate:            "requires",
-				Text:                 "LLM derived constraint recorded later",
-				Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
-				CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-			},
-		}
-		p := model.RevisionProposal{
-			ProposalID:         model.RevisionProposalID(seed.PropLlmID),
-			ProposalRevisionID: model.RevisionID(seed.PropLlmRev),
-			Operation:          model.ProposalOpCreate,
-			TargetKind:         model.ProposalTargetAtom,
-			Status:             model.ProposalStatusPending,
-			Eligibility:        model.EligibilityManualRequired,
-			CreatedAtUS:        baseUS,
-			EvidenceRefs:       codec.NonNilSlice[string]{seed.Digest2ID},
-			SourceCohortRefs:   codec.NonNilSlice[string]{seed.CodexObsID},
-			Payload: model.ProposalPayload{
-				Kind: model.ProposalTargetAtom,
-				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
-			},
-		}
-		p.SourceCohortHash, _ = p.RecomputeSourceCohortHash()
-		p.Fingerprint, _ = p.RecomputeFingerprint()
-		rawP, _ := codec.MarshalCanonical(p)
-		return tx.UpsertProposal(store.Proposal{
-			ProposalRevisionID: seed.PropLlmRev, ProposalID: seed.PropLlmID, IsCurrent: true,
-			TargetKind: "atom", Operation: "create", Status: "pending", CreatedBy: "system",
-			ScopeKind: webuiStrPtr("repository"), RepositoryID: webuiStrPtr(seed.RepoAlphaID),
-			CreatedAtUS: baseUS, OccurredAtUS: baseUS, IngestedAtUS: baseUS,
-			PayloadJSON: string(rawP),
+		return webuiSeedAtomProposal(tx, seed.RepoAlphaID, seed.CodexObsID, digest2ID, baseUS, webuiAtomPropSpec{
+			id: propLlmID, rev: propLlmRev, subj: "NewerLlmDerivedSubject", text: "LLM derived constraint recorded later",
+			prov: model.ProvenanceLlmDerived, status: model.ProposalStatusPending,
+			elig: model.EligibilityManualRequired, createdBy: model.ProposalCreatedBySystem,
 		})
 	}); err != nil {
-		t.Fatalf("webuiSeedRichStore tx4 (PropLlm): %v", err)
+		t.Fatalf("webuiSeedRichStore tx4: %v", err)
 	}
 	return seed
-}
-
-func webuiExtractAttr(t testing.TB, htmlStr, attrName string) string {
-	t.Helper()
-	re := regexp.MustCompile(regexp.QuoteMeta(attrName) + `="([^"]+)"`)
-	m := re.FindStringSubmatch(htmlStr)
-	if len(m) < 2 {
-		t.Fatalf("attribute %q not found in HTML snippet:\n%s", attrName, htmlStr[:min(len(htmlStr), 1200)])
-	}
-	return m[1]
 }
 
 func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
@@ -1479,16 +1075,10 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	env := testkit.NewEnv(t)
 	seed := webuiSeedRichStore(t, env)
 
-	dp := testkit.StartDaemon(t, env, testkit.DaemonOptions{
-		Binary:     bins.Require(t, "evertraced"),
-		BrowseOnly: true,
-	})
-	_ = dp
-
+	testkit.StartDaemon(t, env, testkit.DaemonOptions{Binary: bins.Require(t, "evertraced"), BrowseOnly: true})
 	ephemeralPort := uint16(0)
 	wp := webuiStartWebLease(t, bins, env, &ephemeralPort)
 	cli := webuiNewHTTPClient(t, wp)
-
 	repoRoot, err := testkit.RepoRoot()
 	if err != nil {
 		t.Fatalf("RepoRoot: %v", err)
@@ -1504,30 +1094,20 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	if !strings.Contains(indexHTML, `<meta name="color-scheme" content="light" />`) {
 		t.Fatalf("GET / missing exact light color-scheme meta tag")
 	}
-	for _, routeAttr := range []string{
-		`data-route="overview"`,
-		`data-route="memories"`,
-		`data-route="sources"`,
-		`data-route="review"`,
-		`data-route="system"`,
-	} {
-		if !strings.Contains(indexHTML, routeAttr) {
-			t.Errorf("GET / missing sidebar route %s", routeAttr)
+	for _, route := range []string{"overview", "memories", "sources", "review", "system"} {
+		if !strings.Contains(indexHTML, `data-route="`+route+`"`) {
+			t.Errorf("GET / missing sidebar route %s", route)
 		}
 	}
 
-	for _, asset := range []struct {
-		urlPath string
-		relFile string
-		wantCT  string
-	}{
+	for _, asset := range []struct{ urlPath, relFile, wantCT string }{
 		{"/app.js", "app/web/static/app.js", "text/javascript"},
 		{"/styles.css", "app/web/static/styles.css", "text/css"},
 		{"/favicon.svg", "app/web/static/favicon.svg", "image/svg+xml"},
 	} {
 		wantBytes, err := os.ReadFile(filepath.Join(repoRoot, asset.relFile))
 		if err != nil {
-			t.Fatalf("read reference static asset %s: %v", asset.relFile, err)
+			t.Fatalf("read %s: %v", asset.relFile, err)
 		}
 		r, gotBytes := cli.doRaw(http.MethodGet, asset.urlPath, nil, nil)
 		if r.StatusCode != http.StatusOK {
@@ -1538,102 +1118,85 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 			t.Errorf("GET %s Content-Type=%q want prefix %q", asset.urlPath, r.Header.Get("Content-Type"), asset.wantCT)
 		}
 		if !bytes.Equal(gotBytes, wantBytes) {
-			t.Fatalf("GET %s bytes differ from embedded verbatim asset %s (got %d vs want %d)",
-				asset.urlPath, asset.relFile, len(gotBytes), len(wantBytes))
+			t.Fatalf("GET %s bytes differ from %s", asset.urlPath, asset.relFile)
 		}
 		if asset.urlPath == "/styles.css" && strings.Contains(string(gotBytes), "prefers-color-scheme") {
 			t.Errorf("styles.css must NOT contain @media (prefers-color-scheme: dark)")
 		}
 	}
 
-	{
-		r, _ := cli.doRaw(http.MethodGet, "/api/session", nil, nil)
-		if r.StatusCode != http.StatusForbidden {
-			t.Errorf("missing X-EverTrace-Web expected 403, got %d", r.StatusCode)
+	for _, sc := range []struct {
+		name    string
+		method  string
+		path    string
+		headers map[string]string
+		want    int
+		checkH  bool
+	}{
+		{"missing_web_header", http.MethodGet, "/api/session", nil, http.StatusForbidden, true},
+		{"unauth_status", http.MethodGet, "/api/status", map[string]string{"X-EverTrace-Web": "1"}, http.StatusUnauthorized, false},
+		{"wrong_origin", http.MethodGet, "/api/session", map[string]string{"X-EverTrace-Web": "1", "Origin": "http://evil.example"},
+			http.StatusForbidden, false},
+	} {
+		r, _ := cli.doRaw(sc.method, sc.path, sc.headers, nil)
+		if r.StatusCode != sc.want {
+			t.Errorf("%s expected %d, got %d", sc.name, sc.want, r.StatusCode)
 		}
-		webuiAssertSecurityHeaders(t, r.Header, "403 missing web header")
-
-		r, _ = cli.doRaw(http.MethodGet, "/api/status", map[string]string{"X-EverTrace-Web": "1"}, nil)
-		if r.StatusCode != http.StatusUnauthorized {
-			t.Errorf("unauthenticated /api/status expected 401, got %d", r.StatusCode)
+		if sc.checkH {
+			webuiAssertSecurityHeaders(t, r.Header, sc.name)
 		}
-
-		r, _ = cli.doRaw(http.MethodGet, "/api/session", map[string]string{
-			"X-EverTrace-Web": "1",
-			"Origin":          "http://evil.example",
-		}, nil)
-		if r.StatusCode != http.StatusForbidden {
-			t.Errorf("wrong Origin expected 403, got %d", r.StatusCode)
+	}
+	badHostReq, _ := http.NewRequest(http.MethodGet, cli.baseURL+"/api/session", nil)
+	badHostReq.Host = "evil.local:" + strconv.Itoa(int(wp.port))
+	badHostReq.Header.Set("X-EverTrace-Web", "1")
+	if resp, err := cli.client.Do(badHostReq); err != nil {
+		t.Fatalf("bad host request: %v", err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("wrong Host expected 403, got %d", resp.StatusCode)
 		}
-
-		badHostReq, _ := http.NewRequest(http.MethodGet, cli.baseURL+"/api/session", nil)
-		badHostReq.Host = "evil.local:" + strconv.Itoa(int(wp.port))
-		badHostReq.Header.Set("X-EverTrace-Web", "1")
-		badHostResp, err := cli.client.Do(badHostReq)
-		if err != nil {
-			t.Fatalf("bad host request error: %v", err)
-		}
-		_ = badHostResp.Body.Close()
-		if badHostResp.StatusCode != http.StatusForbidden {
-			t.Errorf("wrong Host expected 403, got %d", badHostResp.StatusCode)
-		}
-
-		dupReq, _ := http.NewRequest(http.MethodGet, cli.baseURL+"/api/session", nil)
-		dupReq.Header.Add("X-EverTrace-Web", "1")
-		dupReq.Header.Add("X-EverTrace-Web", "1")
-		dupResp, err := cli.client.Do(dupReq)
-		if err != nil {
-			t.Fatalf("dup header request error: %v", err)
-		}
-		_ = dupResp.Body.Close()
-		if dupResp.StatusCode != http.StatusBadRequest {
-			t.Errorf("duplicate sensitive header expected 400, got %d", dupResp.StatusCode)
+	}
+	dupReq, _ := http.NewRequest(http.MethodGet, cli.baseURL+"/api/session", nil)
+	dupReq.Header.Add("X-EverTrace-Web", "1")
+	dupReq.Header.Add("X-EverTrace-Web", "1")
+	if resp, err := cli.client.Do(dupReq); err != nil {
+		t.Fatalf("dup header request: %v", err)
+	} else {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("duplicate sensitive header expected 400, got %d", resp.StatusCode)
 		}
 	}
 
 	cli.login()
 
-	{
-		r, _ := cli.doRaw(http.MethodDelete, "/api/status", map[string]string{"X-EverTrace-Web": "1"}, nil)
-		if r.StatusCode != http.StatusMethodNotAllowed {
-			t.Errorf("DELETE /api/status expected 405, got %d", r.StatusCode)
-		}
-		r, _ = cli.doRaw(http.MethodGet, "/api/read", map[string]string{"X-EverTrace-Web": "1"}, nil)
-		if r.StatusCode != http.StatusMethodNotAllowed {
-			t.Errorf("GET /api/read expected 405, got %d", r.StatusCode)
-		}
-		r, _ = cli.doRaw(http.MethodPost, "/api/read", map[string]string{
-			"Origin":           cli.origin,
-			"Content-Type":     "application/json",
-			"X-EverTrace-Web":  "1",
+	bigNonEdit := fmt.Sprintf(`{"kind":"list","pad":%q}`, strings.Repeat("x", 9000))
+	for _, sc := range []struct {
+		name, method, path string
+		headers            map[string]string
+		body               []byte
+		want               int
+	}{
+		{"delete_status", http.MethodDelete, "/api/status", map[string]string{"X-EverTrace-Web": "1"}, nil, http.StatusMethodNotAllowed},
+		{"get_read", http.MethodGet, "/api/read", map[string]string{"X-EverTrace-Web": "1"}, nil, http.StatusMethodNotAllowed},
+		{"wrong_csrf", http.MethodPost, "/api/read", map[string]string{
+			"Origin": cli.origin, "Content-Type": "application/json", "X-EverTrace-Web": "1",
 			"X-EverTrace-CSRF": strings.Repeat("0", 64),
-		}, []byte(`{"kind":"list"}`))
-		if r.StatusCode != http.StatusForbidden {
-			t.Errorf("wrong CSRF expected 403, got %d", r.StatusCode)
+		}, []byte(`{"kind":"list"}`), http.StatusForbidden},
+		{"wrong_ct", http.MethodPost, "/api/read", map[string]string{
+			"Origin": cli.origin, "Content-Type": "text/plain", "X-EverTrace-Web": "1", "X-EverTrace-CSRF": cli.csrf,
+		}, []byte(`{"kind":"list"}`), http.StatusForbidden},
+		{"oversized_read", http.MethodPost, "/api/read", map[string]string{
+			"Origin": cli.origin, "Content-Type": "application/json", "X-EverTrace-Web": "1", "X-EverTrace-CSRF": cli.csrf,
+		}, []byte(bigNonEdit), http.StatusRequestEntityTooLarge},
+	} {
+		if r, _ := cli.doRaw(sc.method, sc.path, sc.headers, sc.body); r.StatusCode != sc.want {
+			t.Errorf("%s expected %d, got %d", sc.name, sc.want, r.StatusCode)
 		}
-		r, _ = cli.doRaw(http.MethodPost, "/api/read", map[string]string{
-			"Origin":           cli.origin,
-			"Content-Type":     "text/plain",
-			"X-EverTrace-Web":  "1",
-			"X-EverTrace-CSRF": cli.csrf,
-		}, []byte(`{"kind":"list"}`))
-		if r.StatusCode != http.StatusForbidden {
-			t.Errorf("wrong Content-Type expected 403, got %d", r.StatusCode)
-		}
-		bigNonEdit := fmt.Sprintf(`{"kind":"list","pad":%q}`, strings.Repeat("x", 9000))
-		r, _ = cli.doRaw(http.MethodPost, "/api/read", map[string]string{
-			"Origin":           cli.origin,
-			"Content-Type":     "application/json",
-			"X-EverTrace-Web":  "1",
-			"X-EverTrace-CSRF": cli.csrf,
-		}, []byte(bigNonEdit))
-		if r.StatusCode != http.StatusRequestEntityTooLarge {
-			t.Errorf("oversized >8KiB non-edit /api/read expected 413, got %d", r.StatusCode)
-		}
-		cBadLogout, _, _, _ := cli.postJSON("/api/logout", map[string]any{"extra": 1})
-		if cBadLogout != http.StatusBadRequest {
-			t.Errorf("non-empty /api/logout expected 400, got %d", cBadLogout)
-		}
+	}
+	if code, _, _, _ := cli.postJSON("/api/logout", map[string]any{"extra": 1}); code != http.StatusBadRequest {
+		t.Errorf("non-empty /api/logout expected 400, got %d", code)
 	}
 
 	stCode, stResp, stHTTP, _ := cli.getAPI("/api/status")
@@ -1644,9 +1207,9 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 
 	listResp := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})
 	webuiAssertNoTemplateLeak(t, "read:list", listResp["html"].(string))
-	webuiAssertDecimalString(t, listResp, "frontier", "read:list")
-	webuiAssertDecimalString(t, listResp, "total_count", "read:list")
-	webuiAssertDecimalString(t, listResp, "matching_count", "read:list")
+	for _, k := range []string{"frontier", "total_count", "matching_count"} {
+		webuiAssertDecimalString(t, listResp, k, "read:list")
+	}
 	frontier := listResp["frontier"].(string)
 
 	ovResp := cli.mustPostOK("/api/read", map[string]any{"kind": "overview", "query": map[string]any{}})
@@ -1659,9 +1222,7 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("read:jobs missing physical_normalization fold")
 	}
 
-	jobResp := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "job", "job_id": seed.JobBackupID, "frontier": frontier,
-	})
+	jobResp := cli.mustPostOK("/api/read", map[string]any{"kind": "job", "job_id": seed.JobBackupID, "frontier": frontier})
 	webuiAssertNoTemplateLeak(t, "read:job", jobResp["html"].(string))
 	if !strings.Contains(jobResp["html"].(string), "4.0 KB") {
 		t.Errorf("read:job missing backup result summary")
@@ -1679,54 +1240,35 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	}
 
 	archRevs := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "source_archive",
-		"query": map[string]any{
-			"kind": "revisions", "source_instance_id": seed.CodexInstID,
-		},
+		"kind": "source_archive", "query": map[string]any{"kind": "revisions", "source_instance_id": seed.CodexInstID},
 	})
 	webuiAssertNoTemplateLeak(t, "read:source_archive:revisions", archRevs["html"].(string))
-	archRecs := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "source_archive",
-		"query": map[string]any{
-			"kind": "records", "source_instance_id": seed.CodexInstID,
-			"source_revision": seed.CodexSrcRev, "from_sequence": "1", "until_sequence": "50",
-		},
-	})
-	webuiAssertNoTemplateLeak(t, "read:source_archive:records:codex", archRecs["html"].(string))
-	if !strings.Contains(archRecs["html"].(string), "18473") {
-		t.Errorf("read:source_archive:records missing Codex transcript preview")
-	}
-	archPi := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "source_archive",
-		"query": map[string]any{
-			"kind": "records", "source_instance_id": seed.PiInstID, "source_revision": seed.PiSrcRev,
-		},
-	})
-	webuiAssertNoTemplateLeak(t, "read:source_archive:records:pi", archPi["html"].(string))
-	if !strings.Contains(archPi["html"].(string), "UTF-8") {
-		t.Errorf("read:source_archive:records missing Pi transcript preview")
-	}
-	archAgy := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "source_archive",
-		"query": map[string]any{
-			"kind": "records", "source_instance_id": seed.AgyInstID, "source_revision": seed.AgySrcRev,
-		},
-	})
-	archAgyHTML := archAgy["html"].(string)
-	webuiAssertNoTemplateLeak(t, "read:source_archive:records:agy", archAgyHTML)
-	if strings.Contains(archAgyHTML, "secret_meta_strip") {
-		t.Errorf("AGY source_archive leaked stripped <ADDITIONAL_METADATA> content")
-	}
-	if !strings.Contains(archAgyHTML, "AGY 宿主对话保留字面量") {
-		t.Errorf("AGY source_archive missing USER_REQUEST content")
+	for _, arc := range []struct {
+		label string
+		query map[string]any
+		want  string
+		avoid string
+	}{
+		{"codex", map[string]any{"kind": "records", "source_instance_id": seed.CodexInstID,
+			"source_revision": seed.CodexSrcRev, "from_sequence": "1", "until_sequence": "50"}, "18473", ""},
+		{"pi", map[string]any{"kind": "records", "source_instance_id": seed.PiInstID,
+			"source_revision": seed.PiSrcRev}, "UTF-8", ""},
+		{"agy", map[string]any{"kind": "records", "source_instance_id": seed.AgyInstID,
+			"source_revision": seed.AgySrcRev}, "AGY 宿主对话保留字面量", "secret_meta_strip"},
+	} {
+		h := cli.mustPostOK("/api/read", map[string]any{"kind": "source_archive", "query": arc.query})["html"].(string)
+		webuiAssertNoTemplateLeak(t, "read:source_archive:records:"+arc.label, h)
+		if !strings.Contains(h, arc.want) {
+			t.Errorf("source_archive:%s missing %q", arc.label, arc.want)
+		}
+		if arc.avoid != "" && strings.Contains(h, arc.avoid) {
+			t.Errorf("source_archive:%s leaked %q", arc.label, arc.avoid)
+		}
 	}
 
 	catResp := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "source_catalog",
-		"query": map[string]any{
-			"selection":          map[string]any{"kind": "all"},
-			"source_instance_id": seed.CodexInstID,
-		},
+		"kind":  "source_catalog",
+		"query": map[string]any{"selection": map[string]any{"kind": "all"}, "source_instance_id": seed.CodexInstID},
 	})
 	webuiAssertNoTemplateLeak(t, "read:source_catalog", catResp["html"].(string))
 	webuiAssertNoTemplateLeak(t, "read:source_catalog_detail", catResp["detail_html"].(string))
@@ -1763,19 +1305,14 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("read:content UTF-8 reassembled chunks mismatch")
 	}
 
-	srcsResp := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "sources", "reference": seed.AtomOlderRecID, "revision": seed.AtomOlderRecRev2, "frontier": frontier,
-	})
-	webuiAssertNoTemplateLeak(t, "read:sources", srcsResp["html"].(string))
+	for _, kind := range []string{"sources", "revisions"} {
+		r := cli.mustPostOK("/api/read", map[string]any{
+			"kind": kind, "reference": seed.AtomOlderRecID, "revision": seed.AtomOlderRecRev2, "frontier": frontier,
+		})
+		webuiAssertNoTemplateLeak(t, "read:"+kind, r["html"].(string))
+	}
 
-	revsResp := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "revisions", "reference": seed.AtomOlderRecID, "revision": seed.AtomOlderRecRev2, "frontier": frontier,
-	})
-	webuiAssertNoTemplateLeak(t, "read:revisions", revsResp["html"].(string))
-
-	for _, dt := range []struct {
-		ref, rev, kind, want string
-	}{
+	for _, dt := range []struct{ ref, rev, kind, want string }{
 		{seed.AtomOlderRecID, seed.AtomOlderRecRev2, "atom_revision", "AtomOlderRecorded"},
 		{seed.ProcAID, seed.ProcARev, "procedure_revision", "Procedure Alpha Build"},
 		{seed.CoreMemID, seed.CoreMemRev, "core_membership", "layer-tag-l3"},
@@ -1783,95 +1320,62 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		{seed.Digest3ID, seed.Digest3ID, "semantic_digest", "Insight 30"},
 		{seed.CodexObsID, seed.CodexObsID, "source_observation", "layer-tag-l0"},
 	} {
-		dRes := cli.mustPostOK("/api/read", map[string]any{
+		dHTML := cli.mustPostOK("/api/read", map[string]any{
 			"kind": "detail", "reference": dt.ref, "revision": dt.rev,
 			"frontier": frontier, "surface": "explorer", "object_kind": dt.kind,
-		})
-		dHTML := dRes["html"].(string)
+		})["html"].(string)
 		webuiAssertNoTemplateLeak(t, "read:detail:"+dt.kind, dHTML)
 		if !strings.Contains(dHTML, dt.want) {
 			t.Errorf("read:detail:%s missing %q", dt.kind, dt.want)
 		}
 	}
-	propDetail := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "detail", "reference": seed.PropExplicitID, "revision": seed.PropExplicitRev,
-		"frontier": frontier, "surface": "inbox", "object_kind": "revision_proposal_revision",
-	})
-	webuiAssertNoTemplateLeak(t, "read:detail:proposal", propDetail["html"].(string))
-	explicitDigest := webuiExtractAttr(t, propDetail["html"].(string), "data-review-digest")
-	explicitFrontier := webuiExtractAttr(t, propDetail["html"].(string), "data-frontier")
 
-	confOK := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "proposal_confirmation", "proposal_id": seed.PropExplicitID,
-		"revision": seed.PropExplicitRev, "frontier": explicitFrontier, "review_digest": explicitDigest,
-	})
-	if confOK["confirmation"] != "matches" {
-		t.Fatalf("read:proposal_confirmation expected matches, got %#v", confOK)
-	}
-	confBad := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "proposal_confirmation", "proposal_id": seed.PropExplicitID,
-		"revision": seed.PropExplicitRev, "frontier": explicitFrontier, "review_digest": strings.Repeat("a", 64),
-	})
-	if confBad["confirmation"] != "conflict" {
-		t.Fatalf("read:proposal_confirmation bad digest expected conflict, got %#v", confBad)
+	_, explicitDigest, explicitFrontier := cli.proposalDetail(seed.PropExplicitID, seed.PropExplicitRev, frontier)
+	for _, cf := range []struct{ digest, want string }{{explicitDigest, "matches"}, {strings.Repeat("a", 64), "conflict"}} {
+		got := cli.mustPostOK("/api/read", map[string]any{
+			"kind": "proposal_confirmation", "proposal_id": seed.PropExplicitID,
+			"revision": seed.PropExplicitRev, "frontier": explicitFrontier, "review_digest": cf.digest,
+		})
+		if got["confirmation"] != cf.want {
+			t.Fatalf("read:proposal_confirmation expected %s, got %#v", cf.want, got)
+		}
 	}
 
 	createForm := cli.mustPostOK("/api/read", map[string]any{
-		"kind":     "proposal_creation_form",
-		"scope":    map[string]any{"kind": "repository", "repository_instance_id": seed.RepoAlphaID},
-		"frontier": frontier,
+		"kind": "proposal_creation_form", "frontier": frontier,
+		"scope": map[string]any{"kind": "repository", "repository_instance_id": seed.RepoAlphaID},
 	})
 	webuiAssertNoTemplateLeak(t, "read:proposal_creation_form", createForm["html"].(string))
 	if !strings.Contains(createForm["html"].(string), "procedure_seed") {
 		t.Errorf("read:proposal_creation_form missing procedure_seed option")
 	}
 
-	editAtomDet := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "detail", "reference": seed.PropEditAtomID, "revision": seed.PropEditAtomRev,
-		"frontier": frontier, "surface": "inbox", "object_kind": "revision_proposal_revision",
-	})
-	editAtomDigest := webuiExtractAttr(t, editAtomDet["html"].(string), "data-review-digest")
-	editAtomFrontier := webuiExtractAttr(t, editAtomDet["html"].(string), "data-frontier")
+	_, editAtomDigest, editAtomFrontier := cli.proposalDetail(seed.PropEditAtomID, seed.PropEditAtomRev, frontier)
 	atomEditPayload := map[string]any{
-		"text":      "Edited atom constraint over real loopback HTTP",
-		"subject":   "EditAtomSubject",
-		"predicate": "requires",
-		"object":    "loopback",
+		"text":    "Edited atom constraint over real loopback HTTP",
+		"subject": "EditAtomSubject", "predicate": "requires", "object": "loopback",
 	}
 	atomEditPrev := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "proposal_atom_edit", "proposal_id": seed.PropEditAtomID,
-		"revision": seed.PropEditAtomRev, "frontier": editAtomFrontier,
-		"review_digest": editAtomDigest, "atom_edit": atomEditPayload,
+		"kind": "proposal_atom_edit", "proposal_id": seed.PropEditAtomID, "revision": seed.PropEditAtomRev,
+		"frontier": editAtomFrontier, "review_digest": editAtomDigest, "atom_edit": atomEditPayload,
 	})
 	webuiAssertNoTemplateLeak(t, "read:proposal_atom_edit", atomEditPrev["html"].(string))
 	editedAtomDigest := webuiExtractAttr(t, atomEditPrev["html"].(string), "data-review-digest")
 	editedAtomFrontier := webuiExtractAttr(t, atomEditPrev["html"].(string), "data-frontier")
 
-	editProcDet := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "detail", "reference": seed.PropEditProcID, "revision": seed.PropEditProcRev,
-		"frontier": frontier, "surface": "inbox", "object_kind": "revision_proposal_revision",
-	})
-	editProcDigest := webuiExtractAttr(t, editProcDet["html"].(string), "data-review-digest")
-	editProcFrontier := webuiExtractAttr(t, editProcDet["html"].(string), "data-frontier")
-	procEditPayload := map[string]any{
-		"title":   "Edited Procedure Over HTTP",
-		"summary": "Edited summary verified over TCP",
-		"stages":  []string{"Run go vet", "Run go test -race"},
-		"done": map[string]any{
-			"success": []string{"Tests pass"},
-			"abort":   []string{"Build broken"},
-			"verify":  []string{"Exit 0"},
-		},
-	}
+	_, editProcDigest, editProcFrontier := cli.proposalDetail(seed.PropEditProcID, seed.PropEditProcRev, frontier)
 	procEditPrev := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "proposal_procedure_edit", "proposal_id": seed.PropEditProcID,
-		"revision": seed.PropEditProcRev, "frontier": editProcFrontier,
-		"review_digest": editProcDigest, "procedure_edit": procEditPayload,
+		"kind": "proposal_procedure_edit", "proposal_id": seed.PropEditProcID, "revision": seed.PropEditProcRev,
+		"frontier": editProcFrontier, "review_digest": editProcDigest,
+		"procedure_edit": map[string]any{
+			"title": "Edited Procedure Over HTTP", "summary": "Edited summary verified over TCP",
+			"stages": []string{"Run go vet", "Run go test -race"},
+			"done":   map[string]any{"success": []string{"Tests pass"}, "abort": []string{"Build broken"}, "verify": []string{"Exit 0"}},
+		},
 	})
 	webuiAssertNoTemplateLeak(t, "read:proposal_procedure_edit", procEditPrev["html"].(string))
 
-	sysDiag := cli.mustPostOK("/api/read", map[string]any{"kind": "system_diagnostics"})
-	sysDiagHTML := sysDiag["html"].(string)
+	sysDiagHTML := cli.mustPostOK("/api/read", map[string]any{"kind": "system_diagnostics"})["html"].(string)
 	webuiAssertNoTemplateLeak(t, "read:system_diagnostics", sysDiagHTML)
 	initialFileHash := webuiExtractAttr(t, sysDiagHTML, "data-file-hash")
 	rawCfgBytes, err := os.ReadFile(env.ConfigPath)
@@ -1881,13 +1385,11 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	initialCfgSource := string(rawCfgBytes)
 
 	fpResp := cli.mustPostOK("/api/read", map[string]any{
-		"kind":   "forget_preview",
-		"target": map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
+		"kind": "forget_preview", "target": map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
 	})
 	if fpResp["status"] != "available" || fpResp["core_membership_atom_retained"] != true {
 		t.Fatalf("read:forget_preview unexpected: %#v", fpResp)
 	}
-
 	ppResp := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "purge_preview", "repository_id": seed.RepoPurgeID, "repository_revision": 1,
 	})
@@ -1896,244 +1398,116 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	}
 
 	srResp := cli.mustPostOK("/api/search", map[string]any{
-		"text":      "unique_search_token_alpha",
+		"text": "unique_search_token_alpha", "after": nil,
 		"selection": map[string]any{"kind": "repository", "repository_id": seed.RepoAlphaID},
-		"after":     nil,
 		"filters":   map[string]any{"answer_shape": "source_snippet", "temporal_mode": "current"},
 	})
 	webuiAssertNoTemplateLeak(t, "POST /api/search", srResp["html"].(string))
 
-	accPlain := cli.mustPostOK("/api/proposal-accept", map[string]any{
-		"request_id": webuiNewUUIDv7(t), "proposal_id": seed.PropExplicitID,
-		"revision": seed.PropExplicitRev, "frontier": explicitFrontier, "review_digest": explicitDigest,
+	cli.mustApplied("/api/proposal-accept", map[string]any{
+		"proposal_id": seed.PropExplicitID, "revision": seed.PropExplicitRev,
+		"frontier": explicitFrontier, "review_digest": explicitDigest,
 	})
-	if accPlain["status"] != "applied" {
-		t.Fatalf("plain proposal-accept failed: %#v", accPlain)
-	}
-
-	accEdit := cli.mustPostOK("/api/proposal-accept", map[string]any{
-		"request_id": webuiNewUUIDv7(t), "proposal_id": seed.PropEditAtomID,
-		"revision": seed.PropEditAtomRev, "frontier": editedAtomFrontier,
-		"review_digest": editedAtomDigest, "atom_edit": atomEditPayload,
+	cli.mustApplied("/api/proposal-accept", map[string]any{
+		"proposal_id": seed.PropEditAtomID, "revision": seed.PropEditAtomRev,
+		"frontier": editedAtomFrontier, "review_digest": editedAtomDigest, "atom_edit": atomEditPayload,
 	})
-	if accEdit["status"] != "applied" {
-		t.Fatalf("edit proposal-accept failed: %#v", accEdit)
-	}
-
-	freshMergeFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})["frontier"].(string)
-	mergeDet := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "detail", "reference": seed.PropMergeProcID, "revision": seed.PropMergeProcRev,
-		"frontier": freshMergeFrontier, "surface": "inbox", "object_kind": "revision_proposal_revision",
+	_, mergeDigest, mergeFrontier := cli.proposalDetail(seed.PropMergeProcID, seed.PropMergeProcRev, "")
+	cli.mustApplied("/api/proposal-accept", map[string]any{
+		"proposal_id": seed.PropMergeProcID, "revision": seed.PropMergeProcRev,
+		"frontier": mergeFrontier, "review_digest": mergeDigest,
 	})
-	mergeDigest := webuiExtractAttr(t, mergeDet["html"].(string), "data-review-digest")
-	mergeFrontier := webuiExtractAttr(t, mergeDet["html"].(string), "data-frontier")
-	accMerge := cli.mustPostOK("/api/proposal-accept", map[string]any{
-		"request_id": webuiNewUUIDv7(t), "proposal_id": seed.PropMergeProcID,
-		"revision": seed.PropMergeProcRev, "frontier": mergeFrontier, "review_digest": mergeDigest,
+	_, deferDigest, deferFrontier := cli.proposalDetail(seed.PropDeferID, seed.PropDeferRev, "")
+	cli.mustApplied("/api/proposal-disposition", map[string]any{
+		"proposal_id": seed.PropDeferID, "revision": seed.PropDeferRev,
+		"frontier": deferFrontier, "review_digest": deferDigest,
+		"decision": map[string]any{"kind": "defer", "waiting_on": "manual_review"},
 	})
-	if accMerge["status"] != "applied" {
-		t.Fatalf("merge proposal-accept failed: %#v", accMerge)
-	}
-
-	freshDeferFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})["frontier"].(string)
-	deferDet := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "detail", "reference": seed.PropDeferID, "revision": seed.PropDeferRev,
-		"frontier": freshDeferFrontier, "surface": "inbox", "object_kind": "revision_proposal_revision",
+	_, rejDigest, rejFrontier := cli.proposalDetail(seed.PropRejectID, seed.PropRejectRev, "")
+	cli.mustApplied("/api/proposal-disposition", map[string]any{
+		"proposal_id": seed.PropRejectID, "revision": seed.PropRejectRev,
+		"frontier": rejFrontier, "review_digest": rejDigest, "decision": map[string]any{"kind": "reject"},
 	})
-	deferRes := cli.mustPostOK("/api/proposal-disposition", map[string]any{
-		"request_id":    webuiNewUUIDv7(t),
-		"proposal_id":   seed.PropDeferID,
-		"revision":      seed.PropDeferRev,
-		"frontier":      webuiExtractAttr(t, deferDet["html"].(string), "data-frontier"),
-		"review_digest": webuiExtractAttr(t, deferDet["html"].(string), "data-review-digest"),
-		"decision":      map[string]any{"kind": "defer", "waiting_on": "manual_review"},
-	})
-	if deferRes["status"] != "applied" {
-		t.Fatalf("proposal defer failed: %#v", deferRes)
-	}
-
-	freshRejFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})["frontier"].(string)
-	rejDet := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "detail", "reference": seed.PropRejectID, "revision": seed.PropRejectRev,
-		"frontier": freshRejFrontier, "surface": "inbox", "object_kind": "revision_proposal_revision",
-	})
-	rejRes := cli.mustPostOK("/api/proposal-disposition", map[string]any{
-		"request_id":    webuiNewUUIDv7(t),
-		"proposal_id":   seed.PropRejectID,
-		"revision":      seed.PropRejectRev,
-		"frontier":      webuiExtractAttr(t, rejDet["html"].(string), "data-frontier"),
-		"review_digest": webuiExtractAttr(t, rejDet["html"].(string), "data-review-digest"),
-		"decision":      map[string]any{"kind": "reject"},
-	})
-	if rejRes["status"] != "applied" {
-		t.Fatalf("proposal reject failed: %#v", rejRes)
-	}
-
-	curFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
-	suspRes := cli.mustPostOK("/api/procedure-suspend", map[string]any{
-		"request_id": webuiNewUUIDv7(t),
-		"revision":   seed.ProcSuspendRev,
-		"frontier":   curFrontier,
-	})
-	if suspRes["status"] != "applied" {
-		t.Fatalf("procedure-suspend failed: %#v", suspRes)
-	}
-
-	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
-	corrRes := cli.mustPostOK("/api/proposal-correction", map[string]any{
-		"request_id":       webuiNewUUIDv7(t),
-		"frontier":         curFrontier,
-		"atom_id":          seed.AtomCorrectID,
-		"base_revision_id": seed.AtomCorrectRev,
+	cli.mustApplied("/api/procedure-suspend", map[string]any{"revision": seed.ProcSuspendRev, "frontier": cli.listFrontier()})
+	cli.mustApplied("/api/proposal-correction", map[string]any{
+		"frontier": cli.listFrontier(), "atom_id": seed.AtomCorrectID, "base_revision_id": seed.AtomCorrectRev,
 		"content": map[string]any{
-			"text":      "Corrected atom content via WebUI E2E",
-			"subject":   "CorrectionTarget",
-			"predicate": "expects",
-			"object":    "evertrace",
+			"text": "Corrected atom content via WebUI E2E", "subject": "CorrectionTarget",
+			"predicate": "expects", "object": "evertrace",
 		},
 	})
-	if corrRes["status"] != "applied" {
-		t.Fatalf("proposal-correction failed: %#v", corrRes)
-	}
 
-	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
-	createAtomRes := cli.mustPostOK("/api/proposal-creation", map[string]any{
-		"request_id": webuiNewUUIDv7(t),
-		"frontier":   curFrontier,
-		"scope":      map[string]any{"kind": "repository", "repository_instance_id": seed.RepoAlphaID},
-		"kind":       "constraint",
+	curFrontier := cli.listFrontier()
+	cli.mustApplied("/api/proposal-creation", map[string]any{
+		"frontier": curFrontier, "kind": "constraint",
+		"scope":   map[string]any{"kind": "repository", "repository_instance_id": seed.RepoAlphaID},
+		"content": map[string]any{"text": "Always verify E2E contracts under -race", "subject": "ci_gate", "predicate": "enforces", "object": "race"},
+	})
+	cli.mustApplied("/api/proposal-creation", map[string]any{
+		"frontier": curFrontier, "kind": "procedure_seed",
+		"scope": map[string]any{"kind": "repository", "repository_instance_id": seed.RepoAlphaID},
 		"content": map[string]any{
-			"text":      "Always verify E2E contracts under -race",
-			"subject":   "ci_gate",
-			"predicate": "enforces",
-			"object":    "race",
+			"kind": "workflow", "title": "E2E Seeded Procedure",
+			"description": "Created from WebUI modal", "excludes": []string{"prod_mutation"},
 		},
 	})
-	if createAtomRes["status"] != "applied" {
-		t.Fatalf("proposal-creation (constraint) failed: %#v", createAtomRes)
-	}
-	createSeedRes := cli.mustPostOK("/api/proposal-creation", map[string]any{
-		"request_id": webuiNewUUIDv7(t),
-		"frontier":   curFrontier,
-		"scope":      map[string]any{"kind": "repository", "repository_instance_id": seed.RepoAlphaID},
-		"kind":       "procedure_seed",
-		"content": map[string]any{
-			"kind":        "workflow",
-			"title":       "E2E Seeded Procedure",
-			"description": "Created from WebUI modal",
-			"excludes":    []string{"prod_mutation"},
-		},
-	})
-	if createSeedRes["status"] != "applied" {
-		t.Fatalf("proposal-creation (procedure_seed) failed: %#v", createSeedRes)
+
+	for _, action := range []string{"queue_import", "revoke_access"} {
+		res := cli.mustPostOK("/api/session-import-admin", map[string]any{
+			"request_id": testkit.NewLowerUUIDv7(t), "session_id": seed.ImportSessionID, "action": action,
+		})
+		if res["status"] == nil || res["status"] == "" {
+			t.Fatalf("session-import-admin %s unexpected: %#v", action, res)
+		}
 	}
 
-	impQueueRes := cli.mustPostOK("/api/session-import-admin", map[string]any{
-		"request_id": webuiNewUUIDv7(t),
-		"session_id": seed.ImportSessionID,
-		"action":     "queue_import",
+	cli.mustApplied("/api/repository-access", map[string]any{
+		"frontier": cli.listFrontier(), "repository_id": seed.RepoBetaID, "repository_revision": 1, "action": "disable",
 	})
-	if impQueueRes["status"] == nil || impQueueRes["status"] == "" {
-		t.Fatalf("session-import-admin queue_import unexpected: %#v", impQueueRes)
-	}
-	impRevokeRes := cli.mustPostOK("/api/session-import-admin", map[string]any{
-		"request_id": webuiNewUUIDv7(t),
-		"session_id": seed.ImportSessionID,
-		"action":     "revoke_access",
+	cli.mustApplied("/api/repository-access", map[string]any{
+		"frontier": cli.listFrontier(), "repository_id": seed.RepoBetaID, "repository_revision": 2,
+		"action": "enable", "worktree_id": seed.WTBetaNewID,
 	})
-	if impRevokeRes["status"] == nil || impRevokeRes["status"] == "" {
-		t.Fatalf("session-import-admin revoke_access unexpected: %#v", impRevokeRes)
-	}
-
-	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
-	repoDis := cli.mustPostOK("/api/repository-access", map[string]any{
-		"request_id":          webuiNewUUIDv7(t),
-		"frontier":            curFrontier,
-		"repository_id":       seed.RepoBetaID,
-		"repository_revision": 1,
-		"action":              "disable",
-	})
-	if repoDis["status"] != "applied" {
-		t.Fatalf("repository-access disable failed: %#v", repoDis)
-	}
-	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
-	repoEn := cli.mustPostOK("/api/repository-access", map[string]any{
-		"request_id":          webuiNewUUIDv7(t),
-		"frontier":            curFrontier,
-		"repository_id":       seed.RepoBetaID,
-		"repository_revision": 2,
-		"action":              "enable",
-		"worktree_id":         seed.WTBetaNewID,
-	})
-	if repoEn["status"] != "applied" {
-		t.Fatalf("repository-access enable failed: %#v", repoEn)
-	}
 
 	fpFresh := cli.mustPostOK("/api/read", map[string]any{
-		"kind":   "forget_preview",
-		"target": map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
+		"kind": "forget_preview", "target": map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
 	})
 	fpPrev := fpFresh["preview"].(map[string]any)
-	forgetRes := cli.mustPostOK("/api/forget-object", map[string]any{
-		"request_id":                   webuiNewUUIDv7(t),
-		"frontier":                     fpFresh["frontier"],
-		"target":                       map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
-		"expected_revision_ids":        fpPrev["exact_revision_ids"],
+	cli.mustApplied("/api/forget-object", map[string]any{
+		"frontier": fpFresh["frontier"], "expected_revision_ids": fpPrev["exact_revision_ids"],
 		"expected_deletion_generation": fpPrev["deletion_generation"],
+		"target":                       map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
 	})
-	if forgetRes["status"] != "applied" {
-		t.Fatalf("forget-object failed: %#v", forgetRes)
-	}
 
-	cWakeBad, _, _, _ := cli.postJSON("/api/wake-memory", map[string]any{
-		"request_id": webuiNewUUIDv7(t),
-		"frontier":   fpFresh["frontier"],
-		"target":     map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
-	})
-	if cWakeBad != http.StatusBadRequest {
-		t.Errorf("wake-memory on core_membership expected 400, got %d", cWakeBad)
+	if code, _, _, _ := cli.postJSON("/api/wake-memory", map[string]any{
+		"request_id": testkit.NewLowerUUIDv7(t), "frontier": fpFresh["frontier"],
+		"target": map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
+	}); code != http.StatusBadRequest {
+		t.Errorf("wake-memory on core_membership expected 400, got %d", code)
 	}
-	wakeRes := cli.mustPostOK("/api/wake-memory", map[string]any{
-		"request_id": webuiNewUUIDv7(t),
-		"frontier":   fpFresh["frontier"],
-		"target":     map[string]any{"kind": "atom", "atom_id": seed.AtomDormantID},
+	cli.mustApplied("/api/wake-memory", map[string]any{
+		"frontier": fpFresh["frontier"], "target": map[string]any{"kind": "atom", "atom_id": seed.AtomDormantID},
 	})
-	if wakeRes["status"] != "applied" {
-		t.Fatalf("wake-memory atom failed: %#v", wakeRes)
-	}
 
 	ppFresh := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "purge_preview", "repository_id": seed.RepoPurgeID, "repository_revision": 1,
 	})
 	ppPrev := ppFresh["preview"].(map[string]any)
-	cPurgeBad, _, _, _ := cli.postJSON("/api/purge-repository", map[string]any{
-		"request_id":                   webuiNewUUIDv7(t),
-		"frontier":                     ppFresh["frontier"],
-		"repository_id":                seed.RepoPurgeID,
-		"repository_confirmation":      "wrong",
-		"repository_revision":          1,
+	if code, _, _, _ := cli.postJSON("/api/purge-repository", map[string]any{
+		"request_id": testkit.NewLowerUUIDv7(t), "frontier": ppFresh["frontier"],
+		"repository_id": seed.RepoPurgeID, "repository_confirmation": "wrong",
+		"repository_revision": 1, "expected_deletion_generation": ppPrev["deletion_generation"],
+	}); code != http.StatusBadRequest {
+		t.Errorf("purge-repository mismatched confirmation expected 400, got %d", code)
+	}
+	cli.mustApplied("/api/purge-repository", map[string]any{
+		"frontier": ppFresh["frontier"], "repository_id": seed.RepoPurgeID,
+		"repository_confirmation": seed.RepoPurgeID, "repository_revision": 1,
 		"expected_deletion_generation": ppPrev["deletion_generation"],
 	})
-	if cPurgeBad != http.StatusBadRequest {
-		t.Errorf("purge-repository mismatched confirmation expected 400, got %d", cPurgeBad)
-	}
-	purgeRes := cli.mustPostOK("/api/purge-repository", map[string]any{
-		"request_id":                   webuiNewUUIDv7(t),
-		"frontier":                     ppFresh["frontier"],
-		"repository_id":                seed.RepoPurgeID,
-		"repository_confirmation":      seed.RepoPurgeID,
-		"repository_revision":          1,
-		"expected_deletion_generation": ppPrev["deletion_generation"],
-	})
-	if purgeRes["status"] != "applied" {
-		t.Fatalf("purge-repository failed: %#v", purgeRes)
-	}
 
-	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	maintRes := cli.mustPostOK("/api/maintenance-job", map[string]any{
-		"request_id": webuiNewUUIDv7(t),
-		"frontier":   curFrontier,
-		"job_kind":   "collect_garbage",
+		"request_id": testkit.NewLowerUUIDv7(t), "frontier": cli.listFrontier(), "job_kind": "collect_garbage",
 	})
 	if maintRes["status"] != "queued" && maintRes["status"] != "applied" {
 		t.Fatalf("maintenance-job collect_garbage unexpected: %#v", maintRes)
@@ -2148,32 +1522,20 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	if preGood["valid"] != true || preGood["authoritative"] != false {
 		t.Fatalf("config-precheck valid TOML unexpected: %#v", preGood)
 	}
-
-	cStaleCfg, staleCfgResp, _, _ := cli.postJSON("/api/config-write", map[string]any{
-		"request_id":         webuiNewUUIDv7(t),
-		"source":             updatedCfgSrc,
-		"expected_file_hash": strings.Repeat("0", 64),
-	})
-	if cStaleCfg != http.StatusConflict || staleCfgResp["error"] != "conflict" {
-		t.Fatalf("config-write stale hash expected 409 conflict, got %d %#v", cStaleCfg, staleCfgResp)
+	if code, resp, _, _ := cli.postJSON("/api/config-write", map[string]any{
+		"request_id": testkit.NewLowerUUIDv7(t), "source": updatedCfgSrc, "expected_file_hash": strings.Repeat("0", 64),
+	}); code != http.StatusConflict || resp["error"] != "conflict" {
+		t.Fatalf("config-write stale hash expected 409 conflict, got %d %#v", code, resp)
 	}
 	cfgWriteRes := cli.mustPostOK("/api/config-write", map[string]any{
-		"request_id":         webuiNewUUIDv7(t),
-		"source":             updatedCfgSrc,
-		"expected_file_hash": initialFileHash,
+		"request_id": testkit.NewLowerUUIDv7(t), "source": updatedCfgSrc, "expected_file_hash": initialFileHash,
 	})
-	if cfgWriteRes["outcome"] != "applied" {
-		t.Fatalf("config-write optimistic edit expected applied, got %#v", cfgWriteRes)
+	if cfgWriteRes["outcome"] != "applied" || cfgWriteRes["file_hash"] == initialFileHash {
+		t.Fatalf("config-write unexpected: %#v", cfgWriteRes)
 	}
-	if cfgWriteRes["file_hash"] == initialFileHash {
-		t.Errorf("expected config-write to return new file_hash")
-	}
-
-	cfgReloadRes := cli.mustPostOK("/api/config-reload", map[string]any{
-		"request_id": webuiNewUUIDv7(t),
-	})
-	if cfgReloadRes["outcome"] != "prepared" && cfgReloadRes["outcome"] != "applied" {
-		t.Fatalf("config-reload unexpected: %#v", cfgReloadRes)
+	cfgReload := cli.mustPostOK("/api/config-reload", map[string]any{"request_id": testkit.NewLowerUUIDv7(t)})
+	if cfgReload["outcome"] != "prepared" && cfgReload["outcome"] != "applied" {
+		t.Fatalf("config-reload unexpected: %#v", cfgReload)
 	}
 
 	expResp := cli.mustPostOK("/api/export", map[string]any{
@@ -2193,16 +1555,11 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	if exportID == "" || len(expFiles) < 2 {
 		t.Fatalf("expected export_id and >=2 files, got %#v", expResp)
 	}
-	f0 := expFiles[0].(map[string]any)["file_name"].(string)
-	f1 := expFiles[1].(map[string]any)["file_name"].(string)
+	f0, f1 := expFiles[0].(map[string]any)["file_name"].(string), expFiles[1].(map[string]any)["file_name"].(string)
 	if f0 != "01-object.md" || f1 != "02-object.md" {
 		t.Errorf("export files not sorted lexicographically: %q, %q", f0, f1)
 	}
-
-	dlCode, _, dlHTTP, dlBytes := cli.postJSON("/api/export-download", map[string]any{
-		"export_id": exportID,
-		"file_name": f0,
-	})
+	dlCode, _, dlHTTP, dlBytes := cli.postJSON("/api/export-download", map[string]any{"export_id": exportID, "file_name": f0})
 	if dlCode != http.StatusOK {
 		t.Fatalf("POST /api/export-download expected 200, got %d: %s", dlCode, string(dlBytes))
 	}
@@ -2214,88 +1571,71 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("downloaded export content missing expected atom body")
 	}
 	missCode, missErr, _, _ := cli.postJSON("/api/export-download", map[string]any{
-		"export_id": exportID,
-		"file_name": "64-object.md",
+		"export_id": exportID, "file_name": "64-object.md",
 	})
 	if missCode != http.StatusNotFound || missErr["error"] != "not_found" {
 		t.Errorf("missing export file expected 404 not_found, got %d %#v", missCode, missErr)
 	}
 
-	badHostCode, _, _, _ := cli.postJSON("/api/host-check", map[string]any{"host_id": "invalid_host"})
-	if badHostCode != http.StatusBadRequest {
-		t.Errorf("invalid host_id expected 400, got %d", badHostCode)
+	if code, _, _, _ := cli.postJSON("/api/host-check", map[string]any{"host_id": "invalid_host"}); code != http.StatusBadRequest {
+		t.Errorf("invalid host_id expected 400, got %d", code)
 	}
 	hostCheckRes := cli.mustPostOK("/api/host-check", map[string]any{"host_id": "codex_installed"})
 	if hostCheckRes["host_id"] != "codex_installed" || hostCheckRes["paid_provider_authorized"] != false {
 		t.Fatalf("host-check unexpected: %#v", hostCheckRes)
 	}
-
-	badDDCode, _, _, _ := cli.postJSON("/api/trigger-deep-dream", map[string]any{"repository_id": "repo:bad"})
-	if badDDCode != http.StatusBadRequest {
-		t.Errorf("invalid trigger-deep-dream repo expected 400, got %d", badDDCode)
+	if code, _, _, _ := cli.postJSON("/api/trigger-deep-dream", map[string]any{"repository_id": "repo:bad"}); code != http.StatusBadRequest {
+		t.Errorf("invalid trigger-deep-dream repo expected 400, got %d", code)
 	}
 	ddRes := cli.mustPostOK("/api/trigger-deep-dream", map[string]any{"repository_id": seed.RepoAlphaID})
 	if ddRes["status"] != "llm_unavailable" && ddRes["status"] != "queued" && ddRes["status"] != "already_active" {
 		t.Fatalf("trigger-deep-dream unexpected status: %#v", ddRes)
 	}
-
-	logoutRes := cli.mustPostOK("/api/logout", map[string]any{})
-	if logoutRes["closed"] != true {
-		t.Fatalf("POST /api/logout expected closed=true, got %#v", logoutRes)
+	if r := cli.mustPostOK("/api/logout", map[string]any{}); r["closed"] != true {
+		t.Fatalf("POST /api/logout expected closed=true, got %#v", r)
 	}
-	afterLogoutCode, _, _, _ := cli.getAPI("/api/status")
-	if afterLogoutCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 after logout, got %d", afterLogoutCode)
+	if code, _, _, _ := cli.getAPI("/api/status"); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after logout, got %d", code)
 	}
 }
 
 func TestWebUILiveAll6Plus3SortingAntiFlickerAndDeepDreamQueue(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	env := testkit.NewEnv(t)
-
-	env.WriteConfig(t, `
-[llm]
-enabled = true
-base_url = "http://127.0.0.1:1/v1"
-model = "test-model"
-api_key_env = "EVERTRACE_TEST_LLM_KEY"
-`)
+	env.WriteConfig(t, "[llm]\nenabled = true\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"test-model\"\napi_key_env = \"EVERTRACE_TEST_LLM_KEY\"\n")
 	seed := webuiSeedRichStore(t, env)
 
-	dp := testkit.StartDaemon(t, env, testkit.DaemonOptions{
+	testkit.StartDaemon(t, env, testkit.DaemonOptions{
 		Binary:     bins.Require(t, "evertraced"),
 		BrowseOnly: true,
 		Env:        []string{"EVERTRACE_TEST_LLM_KEY=sk-test-dummy-not-called"},
 	})
-	_ = dp
-
 	ephemeralPort := uint16(0)
-	wp := webuiStartWebLease(t, bins, env, &ephemeralPort)
-	cli := webuiNewHTTPClient(t, wp)
+	cli := webuiNewHTTPClient(t, webuiStartWebLease(t, bins, env, &ephemeralPort))
 	cli.login()
 
 	assertOrder := func(label, htmlStr, first, second string) {
 		t.Helper()
-		i1 := strings.Index(htmlStr, first)
-		i2 := strings.Index(htmlStr, second)
+		i1, i2 := strings.Index(htmlStr, first), strings.Index(htmlStr, second)
 		if i1 < 0 || i2 < 0 || i1 >= i2 {
 			t.Errorf("%s: expected %q before %q (idx1=%d idx2=%d)", label, first, second, i1, i2)
 		}
 	}
-	memRecNew := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["html"].(string)
-	assertOrder("Sort #1 (memories recorded_newest)", memRecNew, "AtomNewerRecorded", "AtomOlderRecorded")
-	memRecOld := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "list", "query": map[string]any{"order": "recorded_oldest"},
-	})["html"].(string)
-	assertOrder("Sort #1 (memories recorded_oldest)", memRecOld, "AtomOlderRecorded", "AtomNewerRecorded")
-	memEvNew := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "list", "query": map[string]any{"order": "event_newest"},
-	})["html"].(string)
-	assertOrder("Sort #1 (memories event_newest)", memEvNew, "AtomOlderRecorded", "AtomNewerRecorded")
-	memEvOld := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "list", "query": map[string]any{"order": "event_oldest"},
-	})["html"].(string)
-	assertOrder("Sort #1 (memories event_oldest)", memEvOld, "AtomNewerRecorded", "AtomOlderRecorded")
+
+	for _, sc := range []struct {
+		order, first, second string
+	}{
+		{"", "AtomNewerRecorded", "AtomOlderRecorded"},
+		{"recorded_oldest", "AtomOlderRecorded", "AtomNewerRecorded"},
+		{"event_newest", "AtomOlderRecorded", "AtomNewerRecorded"},
+		{"event_oldest", "AtomNewerRecorded", "AtomOlderRecorded"},
+	} {
+		req := map[string]any{"kind": "list"}
+		if sc.order != "" {
+			req["query"] = map[string]any{"order": sc.order}
+		}
+		assertOrder("Sort #1 (memories "+sc.order+")", cli.mustPostOK("/api/read", req)["html"].(string), sc.first, sc.second)
+	}
 
 	ov1 := cli.mustPostOK("/api/read", map[string]any{"kind": "overview", "query": map[string]any{}})
 	ov1HTML := ov1["html"].(string)
@@ -2309,100 +1649,64 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 		t.Errorf("expected observed_at_us to advance across 150ms sleep")
 	}
 	ovEv := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "overview",
-		"query": map[string]any{
-			"time_range": map[string]any{"basis": "event", "from_us": nil, "until_us": nil},
-		},
+		"kind":  "overview",
+		"query": map[string]any{"time_range": map[string]any{"basis": "event", "from_us": nil, "until_us": nil}},
 	})["html"].(string)
 	assertOrder("Sort #2 (overview event basis)", ovEv, "AtomOlderRecorded", "AtomNewerRecorded")
 
 	catDef := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "source_catalog", "query": map[string]any{"selection": map[string]any{"kind": "all"}},
 	})["html"].(string)
-	idxCodex := strings.Index(catDef, "Codex Main Architecture Session")
-	idxPi := strings.Index(catDef, "Pi Debugging Session")
-	idxAgy := strings.Index(catDef, "AGY Planner Session")
-	if idxCodex < 0 || idxPi < 0 || idxAgy < 0 {
-		t.Fatalf("Sort #3 (source_catalog): missing one of 3 hosts (codex=%d pi=%d agy=%d)", idxCodex, idxPi, idxAgy)
-	}
-	if !(idxCodex < idxPi && idxPi < idxAgy) {
-		t.Errorf("Sort #3 (source_catalog): expected time-descending Codex -> Pi -> AGY, got indices %d, %d, %d", idxCodex, idxPi, idxAgy)
-	}
+	assertOrder("Sort #3 (source_catalog Codex->Pi)", catDef, "Codex Main Architecture Session", "Pi Debugging Session")
+	assertOrder("Sort #3 (source_catalog Pi->AGY)", catDef, "Pi Debugging Session", "AGY Planner Session")
 	if strings.Contains(catDef, "Hidden Subagent Session") {
-		t.Errorf("Sort #3 (source_catalog): subagent must be hidden by default (include_subagents=false)")
+		t.Errorf("Sort #3: subagent must be hidden by default")
 	}
 	catWithSub := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "source_catalog", "query": map[string]any{"selection": map[string]any{"kind": "all"}, "include_subagents": true},
+		"kind":  "source_catalog",
+		"query": map[string]any{"selection": map[string]any{"kind": "all"}, "include_subagents": true},
 	})["html"].(string)
 	if !strings.Contains(catWithSub, "Hidden Subagent Session") {
-		t.Errorf("Sort #3 (source_catalog): subagent should appear when include_subagents=true")
+		t.Errorf("Sort #3: subagent should appear when include_subagents=true")
 	}
 
 	epDesc := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "session_episodes", "session_id": seed.CodexSessionID,
 		"source_instance_id": seed.CodexInstID, "limit": 12, "start_index": 3, "descending": true,
 	})["html"].(string)
-	if !(strings.Index(epDesc, "Episode-30-Final") < strings.Index(epDesc, "Episode-20-WebUI") &&
-		strings.Index(epDesc, "Episode-20-WebUI") < strings.Index(epDesc, "Episode-10-Init")) {
-		t.Errorf("Sort #4 (session_episodes desc): expected Ep30 -> Ep20 -> Ep10")
-	}
+	assertOrder("Sort #4 desc 30->20", epDesc, "Episode-30-Final", "Episode-20-WebUI")
+	assertOrder("Sort #4 desc 20->10", epDesc, "Episode-20-WebUI", "Episode-10-Init")
 	epAsc := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "session_episodes", "session_id": seed.CodexSessionID,
 		"source_instance_id": seed.CodexInstID, "limit": 12, "start_index": 1, "descending": false,
 	})["html"].(string)
-	if !(strings.Index(epAsc, "Episode-10-Init") < strings.Index(epAsc, "Episode-20-WebUI") &&
-		strings.Index(epAsc, "Episode-20-WebUI") < strings.Index(epAsc, "Episode-30-Final")) {
-		t.Errorf("Sort #4 (session_episodes asc): expected Ep10 -> Ep20 -> Ep30")
-	}
+	assertOrder("Sort #4 asc 10->20", epAsc, "Episode-10-Init", "Episode-20-WebUI")
+	assertOrder("Sort #4 asc 20->30", epAsc, "Episode-20-WebUI", "Episode-30-Final")
 
-	inboxPending := cli.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})
-	inHTML := inboxPending["html"].(string)
-	idxPin := strings.Index(inHTML, "PinnedExplicitAddSubject")
-	idxLlm := strings.Index(inHTML, "NewerLlmDerivedSubject")
-	if idxPin < 0 || idxLlm < 0 || idxPin >= idxLlm {
-		t.Errorf("Sort #5 (review inbox): expected explicit_add pinned before newer LLM proposal (pin=%d llm=%d)", idxPin, idxLlm)
-	}
+	inHTML := cli.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})["html"].(string)
+	assertOrder("Sort #5 (review inbox)", inHTML, "PinnedExplicitAddSubject", "NewerLlmDerivedSubject")
 	if !strings.Contains(inHTML, "主动添加") {
 		t.Errorf("Sort #5 (review inbox): missing 主动添加 badge")
 	}
 
 	jobsHTML := cli.mustPostOK("/api/read", map[string]any{"kind": "jobs"})["html"].(string)
-	idxJobNew := strings.Index(jobsHTML, seed.JobPrimaryNewID)
-	idxJobOld := strings.Index(jobsHTML, seed.JobPrimaryOldID)
-	idxFold := strings.Index(jobsHTML, `<details class="compact-meta">`)
-	idxNorm1 := strings.Index(jobsHTML, seed.JobNorm1ID)
-	idxNorm2 := strings.Index(jobsHTML, seed.JobNorm2ID)
-	if idxJobNew < 0 || idxJobOld < 0 || idxJobNew >= idxJobOld {
-		t.Errorf("Sort #6 (jobs): expected primary jobs DESC (new=%d old=%d)", idxJobNew, idxJobOld)
-	}
-	if idxFold < 0 || idxNorm1 <= idxFold || idxNorm2 <= idxFold || idxJobOld >= idxFold {
-		t.Errorf("Sort #6 (jobs): expected physical_normalization jobs folded inside <details> beneath primary jobs")
-	}
+	assertOrder("Sort #6 (jobs primary DESC)", jobsHTML, seed.JobPrimaryNewID, seed.JobPrimaryOldID)
+	assertOrder("Sort #6 (fold after primary)", jobsHTML, seed.JobPrimaryOldID, `<details class="compact-meta">`)
+	assertOrder("Sort #6 (norm1 inside fold)", jobsHTML, `<details class="compact-meta">`, seed.JobNorm1ID)
+	assertOrder("Sort #6 (norm2 inside fold)", jobsHTML, `<details class="compact-meta">`, seed.JobNorm2ID)
 
-	curFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	revsHTML := cli.mustPostOK("/api/read", map[string]any{
-		"kind": "revisions", "reference": seed.AtomOlderRecID, "revision": seed.AtomOlderRecRev2, "frontier": curFrontier,
+		"kind": "revisions", "reference": seed.AtomOlderRecID, "revision": seed.AtomOlderRecRev2, "frontier": cli.listFrontier(),
 	})["html"].(string)
-	if strings.Index(revsHTML, seed.AtomOlderRecRev2) >= strings.Index(revsHTML, seed.AtomOlderRecRev1) {
-		t.Errorf("Sort #7 (revisions): expected newer rev2 before older rev1")
-	}
+	assertOrder("Sort #7 (revisions)", revsHTML, seed.AtomOlderRecRev2, seed.AtomOlderRecRev1)
 
 	sysHTML := cli.mustPostOK("/api/read", map[string]any{"kind": "system_diagnostics"})["html"].(string)
-	if strings.Index(sysHTML, seed.RepoBetaID) >= strings.Index(sysHTML, seed.RepoAlphaID) {
-		t.Errorf("Sort #8 (repositories): expected repo_id DESC (RepoBeta before RepoAlpha)")
-	}
-	if strings.Index(sysHTML, seed.WTBetaNewID) >= strings.Index(sysHTML, seed.WTBetaOldID) {
-		t.Errorf("Sort #8 (worktrees): expected worktree_id DESC (WTBetaNew before WTBetaOld)")
-	}
-	if strings.Index(sysHTML, seed.InvJobNewID) >= strings.Index(sysHTML, seed.InvJobOldID) {
-		t.Errorf("Sort #8 (inventory refs): expected InvJobNewID before InvJobOldID")
-	}
+	assertOrder("Sort #8 (repositories)", sysHTML, seed.RepoBetaID, seed.RepoAlphaID)
+	assertOrder("Sort #8 (worktrees)", sysHTML, seed.WTBetaNewID, seed.WTBetaOldID)
+	assertOrder("Sort #8 (inventory refs)", sysHTML, seed.InvJobNewID, seed.InvJobOldID)
 
 	expResp := cli.mustPostOK("/api/export", map[string]any{
-		"selections": []map[string]any{
-			{"object_ref": seed.AtomOlderRecID},
-			{"object_ref": seed.AtomNewerRecID},
-		},
+		"selections": []map[string]any{{"object_ref": seed.AtomOlderRecID}, {"object_ref": seed.AtomNewerRecID}},
 	})
 	files := expResp["files"].([]any)
 	if len(files) < 2 || files[0].(map[string]any)["file_name"] != "01-object.md" || files[1].(map[string]any)["file_name"] != "02-object.md" {
@@ -2410,15 +1714,11 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 	}
 
 	ddQueued := cli.mustPostOK("/api/trigger-deep-dream", map[string]any{"repository_id": seed.RepoAlphaID})
-	if ddQueued["status"] != "queued" {
-		t.Fatalf("manual Deep Dream with llm.enabled=true expected queued, got %#v", ddQueued)
-	}
 	qJobs, _ := ddQueued["queued_job_ids"].([]any)
-	if len(qJobs) != 1 {
-		t.Fatalf("expected 1 queued deep_dream_v1 job, got %#v", qJobs)
+	if ddQueued["status"] != "queued" || len(qJobs) != 1 {
+		t.Fatalf("manual Deep Dream expected queued with 1 job, got %#v", ddQueued)
 	}
-	jobsAfterDD := cli.mustPostOK("/api/read", map[string]any{"kind": "jobs"})["html"].(string)
-	if !strings.Contains(jobsAfterDD, qJobs[0].(string)) {
+	if jobsAfterDD := cli.mustPostOK("/api/read", map[string]any{"kind": "jobs"})["html"].(string); !strings.Contains(jobsAfterDD, qJobs[0].(string)) {
 		t.Errorf("newly queued deep_dream_v1 job %v not visible in jobs list", qJobs[0])
 	}
 }
@@ -2432,109 +1732,80 @@ func TestWebUIDefaultPort18473AndImmediateTeardownOnSignal(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	env := testkit.NewEnv(t)
 	webuiSeedRichStore(t, env)
-
-	dp := testkit.StartDaemon(t, env, testkit.DaemonOptions{
-		Binary:     bins.Require(t, "evertraced"),
-		BrowseOnly: true,
-	})
+	dp := testkit.StartDaemon(t, env, testkit.DaemonOptions{Binary: bins.Require(t, "evertraced"), BrowseOnly: true})
 
 	if conn, err := net.DialTimeout("tcp", "127.0.0.1:18473", 250*time.Millisecond); err == nil {
 		_ = conn.Close()
 		t.Fatalf("evertraced must NOT listen on 127.0.0.1:18473 before evertrace --web acquires lease")
 	}
 
-	assertPortClosedWithin := func(addr string, limit time.Duration, label string) {
+	assertPortClosed := func(label string) {
 		t.Helper()
-		deadline := time.Now().Add(limit)
-		for time.Now().Before(deadline) {
-			conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+		ok := e2ePollUntil(2*time.Second, 30*time.Millisecond, func() bool {
+			conn, err := net.DialTimeout("tcp", "127.0.0.1:18473", 150*time.Millisecond)
 			if err != nil {
-				if errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(err.Error(), "connection refused") {
-					return
-				}
-			} else {
-				_ = conn.Close()
+				return errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(err.Error(), "connection refused")
 			}
-			time.Sleep(30 * time.Millisecond)
+			_ = conn.Close()
+			return false
+		})
+		if !ok {
+			t.Fatalf("%s: TCP listener on 127.0.0.1:18473 did NOT close within 2s", label)
 		}
-		t.Fatalf("%s: TCP listener on %s did NOT return connection refused within %s", label, addr, limit)
 	}
-
 	assertDaemonHealthy := func(label string) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		h, err := dp.Health(ctx)
-		if err != nil || h.Mode != ipc.HealthModeNormal {
+		if h, err := dp.Health(ctx); err != nil || h.Mode != ipc.HealthModeNormal {
 			t.Fatalf("%s: evertraced UDS health degraded after WebUI teardown: h=%+v err=%v", label, h, err)
 		}
 	}
 
-	wp1 := webuiStartWebLease(t, bins, env, nil)
-	if wp1.port != 18473 || wp1.urlStr != "http://127.0.0.1:18473/" {
-		t.Fatalf("default --web port mismatch: port=%d url=%q want 18473", wp1.port, wp1.urlStr)
-	}
-	cli1 := webuiNewHTTPClient(t, wp1)
-	cli1.login()
-	r1, b1 := cli1.doRaw(http.MethodGet, "/", nil, nil)
-	if r1.StatusCode != http.StatusOK || !strings.Contains(string(b1), `<meta name="color-scheme" content="light" />`) {
-		t.Fatalf("GET http://127.0.0.1:18473/ failed: status=%d", r1.StatusCode)
-	}
-
-	dupCmd := exec.Command(bins.Require(t, "evertrace"), "--config", env.ConfigPath, "--web", "--port", "0")
-	dupCmd.Env = webuiChildEnv(env.HomeDir)
-	dupOut, dupErr := dupCmd.CombinedOutput()
-	if dupErr == nil {
-		t.Fatalf("second concurrent --web unexpectedly succeeded: %s", string(dupOut))
-	}
-	var exitErr *exec.ExitError
-	if !errors.As(dupErr, &exitErr) || exitErr.ExitCode() != 2 {
-		t.Errorf("second concurrent --web expected exit code 2, got err=%v output=%s", dupErr, string(dupOut))
-	}
-
-	if err := wp1.Signal(syscall.SIGINT); err != nil {
-		t.Fatalf("SIGINT evertrace --web: %v", err)
-	}
-	select {
-	case <-wp1.waitDone:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("evertrace --web did not exit within 2s after SIGINT")
-	}
-	if err := wp1.Wait(); err != nil {
-		t.Errorf("evertrace --web SIGINT exit error: %v (stderr=%s)", err, wp1.stderr.String())
-	}
-	assertPortClosedWithin("127.0.0.1:18473", 2*time.Second, "after SIGINT")
-	assertDaemonHealthy("after SIGINT")
-
 	p18473 := uint16(18473)
-	wp2 := webuiStartWebLease(t, bins, env, &p18473)
-	cli2 := webuiNewHTTPClient(t, wp2)
-	cli2.login()
-	if err := wp2.Signal(syscall.SIGTERM); err != nil {
-		t.Fatalf("SIGTERM evertrace --web: %v", err)
+	for i, tc := range []struct {
+		name          string
+		port          *uint16
+		sig           syscall.Signal
+		checkExitZero bool
+	}{
+		{"SIGINT", nil, syscall.SIGINT, true},
+		{"SIGTERM", &p18473, syscall.SIGTERM, true},
+		{"SIGKILL", &p18473, syscall.SIGKILL, false},
+	} {
+		wp := webuiStartWebLease(t, bins, env, tc.port)
+		if wp.port != 18473 || wp.urlStr != "http://127.0.0.1:18473/" {
+			t.Fatalf("%s port mismatch: port=%d url=%q want 18473", tc.name, wp.port, wp.urlStr)
+		}
+		cli := webuiNewHTTPClient(t, wp)
+		cli.login()
+		if i == 0 {
+			r1, b1 := cli.doRaw(http.MethodGet, "/", nil, nil)
+			if r1.StatusCode != http.StatusOK || !strings.Contains(string(b1), `<meta name="color-scheme" content="light" />`) {
+				t.Fatalf("GET http://127.0.0.1:18473/ failed: status=%d", r1.StatusCode)
+			}
+			dupCmd := exec.Command(bins.Require(t, "evertrace"), "--config", env.ConfigPath, "--web", "--port", "0")
+			dupCmd.Env = webuiChildEnv(env.HomeDir)
+			dupOut, dupErr := dupCmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if dupErr == nil || !errors.As(dupErr, &exitErr) || exitErr.ExitCode() != 2 {
+				t.Errorf("second concurrent --web expected exit code 2, got err=%v output=%s", dupErr, string(dupOut))
+			}
+		}
+		if err := wp.Signal(tc.sig); err != nil {
+			t.Fatalf("%s evertrace --web: %v", tc.name, err)
+		}
+		select {
+		case <-wp.WaitDone:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("evertrace --web did not exit within 2s after %s", tc.name)
+		}
+		if tc.checkExitZero {
+			if err := wp.Wait(); err != nil {
+				t.Errorf("evertrace --web %s exit error: %v (stderr=%s)", tc.name, err, wp.stderr.String())
+			}
+		}
+		assertPortClosed("after " + tc.name)
+		assertDaemonHealthy("after " + tc.name)
 	}
-	select {
-	case <-wp2.waitDone:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("evertrace --web did not exit within 2s after SIGTERM")
-	}
-	if err := wp2.Wait(); err != nil {
-		t.Errorf("evertrace --web SIGTERM exit error: %v", err)
-	}
-	assertPortClosedWithin("127.0.0.1:18473", 2*time.Second, "after SIGTERM")
-	assertDaemonHealthy("after SIGTERM")
-
-	wp3 := webuiStartWebLease(t, bins, env, &p18473)
-	cli3 := webuiNewHTTPClient(t, wp3)
-	cli3.login()
-	if err := wp3.Signal(syscall.SIGKILL); err != nil {
-		t.Fatalf("SIGKILL evertrace --web: %v", err)
-	}
-	select {
-	case <-wp3.waitDone:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("evertrace --web did not exit within 2s after SIGKILL")
-	}
-	assertPortClosedWithin("127.0.0.1:18473", 2*time.Second, "after SIGKILL")
-	assertDaemonHealthy("after SIGKILL")
 }

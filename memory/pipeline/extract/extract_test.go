@@ -24,22 +24,16 @@ import (
 )
 
 type fakeSemanticClient struct {
+	llm.SemanticClient
 	mu              sync.Mutex
-	reconcileFn     func(ctx context.Context, in llm.AssetReconcileInput, maxOut uint64, admit llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error)
+	reconcileFn     func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error)
 	reconcileCalls  atomic.Int32
 	lastReconcileIn *llm.AssetReconcileInput
 }
 
-func (f *fakeSemanticClient) DetectSessionBoundaries(context.Context, llm.BoundaryInput, uint64, llm.AdmissionFunc) (llm.BoundaryDecision, llm.Usage, error) {
-	return llm.BoundaryDecision{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) CompressToolChunk(context.Context, []llm.ToolPreCompressItem, llm.AdmissionFunc) ([]llm.CompressedToolItem, llm.Usage, error) {
-	return nil, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) DeriveEpisodeSummary(context.Context, llm.EpisodeTrajectoryInput, llm.AdmissionFunc) (llm.EpisodeSummary, llm.Usage, error) {
-	return llm.EpisodeSummary{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) ReconcileAssets(ctx context.Context, in llm.AssetReconcileInput, maxOut uint64, admit llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+func (f *fakeSemanticClient) ReconcileAssets(
+	ctx context.Context, in llm.AssetReconcileInput, maxOut uint64, admit llm.AdmissionFunc,
+) (llm.AssetReconcileOutput, llm.Usage, error) {
 	f.reconcileCalls.Add(1)
 	f.mu.Lock()
 	inCopy := in
@@ -54,18 +48,6 @@ func (f *fakeSemanticClient) ReconcileAssets(ctx context.Context, in llm.AssetRe
 		return f.reconcileFn(ctx, in, maxOut, admit)
 	}
 	return llm.AssetReconcileOutput{}, llm.Usage{InputTokens: 80, OutputTokens: 30, Calls: 1, WallTimeUS: 900}, nil
-}
-func (f *fakeSemanticClient) DistillProcedures(context.Context, llm.ProcedureDistillInput, uint64, llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
-	return llm.ProcedureDistillOutput{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) CleanupDeepDream(context.Context, llm.DeepDreamCleanupInput, llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
-	return llm.DeepDreamCleanupOutput{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) InspectDeepDreamActive(context.Context, llm.DeepDreamActiveInput, llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
-	return llm.DeepDreamActiveOutput{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) EvaluateDeepSearch(context.Context, llm.DeepSearchRewriteInput, uint64, llm.AdmissionFunc) (llm.DeepSearchRewriteDecision, llm.Usage, error) {
-	return llm.DeepSearchRewriteDecision{}, llm.Usage{}, errors.New("unexpected call")
 }
 func (f *fakeSemanticClient) CooldownRemaining(string) time.Duration { return 0 }
 func (f *fakeSemanticClient) ResetCircuitForReload(...string)        {}
@@ -99,12 +81,22 @@ func openTestStore(t *testing.T, opts ...store.Option) *store.Store {
 	return st
 }
 
+func makeExtractCfg(embed bool, dim uint32) config.Config {
+	cfg := config.DefaultConfig()
+	cfg.Llm.Enabled = true
+	cfg.Llm.Model = "test-model"
+	if embed {
+		cfg.Embedding.Enabled = true
+		cfg.Embedding.Model = "embed-test"
+		cfg.Embedding.Dimensions = dim
+	}
+	return cfg
+}
+
 func leaseTestJob(t *testing.T, st *store.Store, job store.Job) store.Job {
 	t.Helper()
 	job.State = "leased"
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(job)
-	}); err != nil {
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(job) }); err != nil {
 		t.Fatalf("leaseTestJob(%s): %v", job.JobID, err)
 	}
 	return job
@@ -130,88 +122,62 @@ func boolPtr(b bool) *bool    { return &b }
 func strPtr(s string) *string { return &s }
 func u8Ptr(v uint8) *uint8    { return &v }
 
+func atomCandidate(d model.AtomDraft) model.SemanticCandidate {
+	return model.SemanticCandidate{
+		Kind:        model.CandidateKindAtomProposal,
+		AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d},
+	}
+}
+
 func makeClosedEpisode(repo *model.RepositoryID, digestIDs ...model.SemanticDigestID) model.WorkEpisode {
 	refs := make(codec.NonNilSlice[string], 0, len(digestIDs))
 	for _, id := range digestIDs {
 		refs = append(refs, id.String())
 	}
 	return model.WorkEpisode{
-		EpisodeID:            model.NewWorkEpisodeID(),
-		RevisionID:           model.NewRevisionID(),
-		RevisionGeneration:   1,
-		TaskID:               model.NewTaskID(),
-		WorkstreamID:         model.NewWorkstreamID(),
-		RepositoryInstanceID: repo,
+		EpisodeID: model.NewWorkEpisodeID(), RevisionID: model.NewRevisionID(), RevisionGeneration: 1,
+		TaskID: model.NewTaskID(), WorkstreamID: model.NewWorkstreamID(), RepositoryInstanceID: repo,
 		PhaseContract: model.PhaseContract{
-			LocalGoal:               "Resolve SQLite lock ordering deadlock",
-			PhaseKind:               model.PhaseVerify,
-			PhaseLabel:              "Fix lock ordering",
-			PrimaryTargets:          codec.NonNilSlice[string]{"internal/store/store.go"},
-			EntryConditions:         codec.NonNilSlice[string]{},
-			AcceptanceBoundary:      "tests pass",
+			LocalGoal: "Resolve SQLite lock ordering deadlock", PhaseKind: model.PhaseVerify,
+			PhaseLabel: "Fix lock ordering", PrimaryTargets: codec.NonNilSlice[string]{"internal/store/store.go"},
+			EntryConditions: codec.NonNilSlice[string]{}, AcceptanceBoundary: "tests pass",
 			ExpectedStateTransition: "deadlock resolved",
 		},
-		LifecycleStatus:       model.EpisodeClosed,
-		BoundaryStatus:        model.BoundaryConfirmed,
-		SourceWatermark:       10,
-		SemanticWatermark:     10,
-		ConfirmationWatermark: 10,
-		SessionIDs:            codec.NonNilSlice[string]{"sess-1"},
-		OpenLoops:             codec.NonNilSlice[string]{},
-		SemanticDigestRefs:    refs,
-		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{},
+		LifecycleStatus: model.EpisodeClosed, BoundaryStatus: model.BoundaryConfirmed,
+		SourceWatermark: 10, SemanticWatermark: 10, ConfirmationWatermark: 10,
+		SessionIDs: codec.NonNilSlice[string]{"sess-1"}, OpenLoops: codec.NonNilSlice[string]{},
+		SemanticDigestRefs: refs, SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{},
 	}
 }
 
 func makeDigest(
-	ep model.WorkEpisode,
-	schemaVersion uint32,
-	score *uint8,
-	hasExp, hasCorr *bool,
-	obsRefs []string,
-	cands []model.SemanticCandidate,
+	ep model.WorkEpisode, schemaVersion uint32, score *uint8, hasExp, hasCorr *bool,
+	obsRefs []string, cands []model.SemanticCandidate,
 ) model.SemanticDigest {
-	epID := ep.EpisodeID
-	epRev := ep.RevisionID
-	taskID := ep.TaskID
-	wm := ep.SourceWatermark
-	conf := ep.ConfirmationWatermark
+	epID, epRev, taskID := ep.EpisodeID, ep.RevisionID, ep.TaskID
+	wm, conf := ep.SourceWatermark, ep.ConfirmationWatermark
 	d := model.SemanticDigest{
-		SemanticDigestID:             model.NewSemanticDigestID(),
-		EpisodeID:                    &epID,
-		EpisodeRevisionID:            &epRev,
-		TaskID:                       &taskID,
-		RepositoryID:                 ep.RepositoryInstanceID,
-		WorktreeID:                   ep.WorktreeInstanceID,
-		FromWatermark:                0,
-		ToWatermark:                  wm,
-		EpisodeSourceWatermark:       &wm,
-		EpisodeConfirmationWatermark: &conf,
-		Trigger:                      model.DigestTriggerEpisodeFinal,
-		SelectedDirectRefs:           codec.NonNilSlice[string](obsRefs),
+		SemanticDigestID: model.NewSemanticDigestID(), EpisodeID: &epID, EpisodeRevisionID: &epRev,
+		TaskID: &taskID, RepositoryID: ep.RepositoryInstanceID, WorktreeID: ep.WorktreeInstanceID,
+		FromWatermark: 0, ToWatermark: wm, EpisodeSourceWatermark: &wm, EpisodeConfirmationWatermark: &conf,
+		Trigger: model.DigestTriggerEpisodeFinal, SelectedDirectRefs: codec.NonNilSlice[string](obsRefs),
 		Application: model.SemanticDigestApplication{
-			ProgressDelta:     codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			DecisionDelta:     codec.NonNilSlice[model.SemanticStructuredDelta]{{Label: "lock_order", Value: "Acquire fence before readerSem"}},
-			FailedRoutes:      codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			ResolvedItems:     codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			OpenLoops:         codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			OutcomeDelta:      codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			Omissions:         codec.NonNilSlice[model.SemanticOmission]{},
-			Candidates:        codec.NonNilSlice[model.SemanticCandidate](cands),
-			Completeness:      model.CompletenessComplete,
-			Approach:          strPtr("1. Enforced strict lock hierarchy fence -> writerMu -> readerSem."),
-			KeyInsight:        strPtr("Acquiring fence.RLock before readerSem eliminates backup deadlock."),
-			OutcomeScore:      score,
-			HasExploration:    hasExp,
-			HasUserCorrection: hasCorr,
+			ProgressDelta: codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			DecisionDelta: codec.NonNilSlice[model.SemanticStructuredDelta]{{Label: "lock_order", Value: "Acquire fence before readerSem"}},
+			FailedRoutes:  codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			ResolvedItems: codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			OpenLoops:     codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			OutcomeDelta:  codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			Omissions:     codec.NonNilSlice[model.SemanticOmission]{},
+			Candidates:    codec.NonNilSlice[model.SemanticCandidate](cands),
+			Completeness:  model.CompletenessComplete,
+			Approach:      strPtr("1. Enforced strict lock hierarchy fence -> writerMu -> readerSem."),
+			KeyInsight:    strPtr("Acquiring fence.RLock before readerSem eliminates backup deadlock."),
+			OutcomeScore:  score, HasExploration: hasExp, HasUserCorrection: hasCorr,
 		},
-		ModelID:             "test-model",
-		PromptHash:          [32]byte{1},
-		SchemaVersion:       schemaVersion,
-		AlgorithmRevision:   llm.JobKindSemanticSynthesis,
-		EffectiveConfigHash: [32]byte{2},
-		Status:              model.DigestStatusLLMEnriched,
-		CreatedAtUS:         1_796_469_600_000_000,
+		ModelID: "test-model", PromptHash: [32]byte{1}, SchemaVersion: schemaVersion,
+		AlgorithmRevision: llm.JobKindSemanticSynthesis, EffectiveConfigHash: [32]byte{2},
+		Status: model.DigestStatusLLMEnriched, CreatedAtUS: 1_796_469_600_000_000,
 	}
 	fp, err := d.RecomputeJobFingerprint()
 	if err != nil {
@@ -227,11 +193,12 @@ func makeAtomDraft(repo model.RepositoryID, kind model.AtomKind, subject, text s
 		ep = model.EpistemicNotApplicable
 	}
 	return model.AtomDraft{
-		Kind:                    kind,
-		EpistemicStatus:         ep,
-		Value:                   model.AtomValue{Subject: subject, Predicate: "requires", Text: text, Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{}, CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{}},
-		Scope:                   model.RepositoryScope(repo),
-		ApplicabilityExpr:       model.ApplicabilityAlways(),
+		Kind: kind, EpistemicStatus: ep,
+		Value: model.AtomValue{
+			Subject: subject, Predicate: "requires", Text: text,
+			Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{}, CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+		},
+		Scope: model.RepositoryScope(repo), ApplicabilityExpr: model.ApplicabilityAlways(),
 		ValidityInterval:        model.ValidityInterval{ValidFromUS: 2_000},
 		Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceLlmDerived},
 		SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{},
@@ -259,43 +226,30 @@ func seedEpisodeAndDigest(t *testing.T, tx *store.Tx, ep model.WorkEpisode, dige
 		repoStr = &s
 	}
 	if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-		RevisionID:        ep.RevisionID.String(),
-		EpisodeID:         ep.EpisodeID.String(),
-		IsCurrent:         true,
-		TaskID:            ep.TaskID.String(),
-		WorkstreamID:      ep.WorkstreamID.String(),
-		RepositoryID:      repoStr,
-		LifecycleStatus:   string(ep.LifecycleStatus),
-		BoundaryStatus:    string(ep.BoundaryStatus),
-		SourceWatermark:   int64(ep.SourceWatermark),
-		SemanticWatermark: int64(ep.SemanticWatermark),
-		OccurredAtUS:      digest.CreatedAtUS,
-		IngestedAtUS:      digest.CreatedAtUS,
-		PayloadJSON:       string(epJSON),
+		RevisionID: ep.RevisionID.String(), EpisodeID: ep.EpisodeID.String(), IsCurrent: true,
+		TaskID: ep.TaskID.String(), WorkstreamID: ep.WorkstreamID.String(), RepositoryID: repoStr,
+		LifecycleStatus: string(ep.LifecycleStatus), BoundaryStatus: string(ep.BoundaryStatus),
+		SourceWatermark: int64(ep.SourceWatermark), SemanticWatermark: int64(ep.SemanticWatermark),
+		OccurredAtUS: digest.CreatedAtUS, IngestedAtUS: digest.CreatedAtUS, PayloadJSON: string(epJSON),
 	}); err != nil {
 		t.Fatal(err)
 	}
-	epIDStr := ep.EpisodeID.String()
-	taskStr := ep.TaskID.String()
+	epIDStr, taskStr := ep.EpisodeID.String(), ep.TaskID.String()
 	if err := tx.UpsertSemanticDigest(store.SemanticDigest{
-		SemanticDigestID: digest.SemanticDigestID.String(),
-		EpisodeID:        &epIDStr,
-		Status:           string(digest.Status),
-		TriggerKind:      string(digest.Trigger),
-		FromWatermark:    int64(digest.FromWatermark),
-		ToWatermark:      int64(digest.ToWatermark),
-		RepositoryID:     repoStr,
-		TaskID:           &taskStr,
-		CreatedAtUS:      digest.CreatedAtUS,
-		OccurredAtUS:     digest.CreatedAtUS,
-		IngestedAtUS:     digest.CreatedAtUS,
-		PayloadJSON:      string(digJSON),
+		SemanticDigestID: digest.SemanticDigestID.String(), EpisodeID: &epIDStr,
+		Status: string(digest.Status), TriggerKind: string(digest.Trigger),
+		FromWatermark: int64(digest.FromWatermark), ToWatermark: int64(digest.ToWatermark),
+		RepositoryID: repoStr, TaskID: &taskStr, CreatedAtUS: digest.CreatedAtUS,
+		OccurredAtUS: digest.CreatedAtUS, IngestedAtUS: digest.CreatedAtUS, PayloadJSON: string(digJSON),
 	}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func seedSourceSurface(t *testing.T, tx *store.Tx, obsID model.SourceObservationID, recID model.SourceReceiptID, repoID model.RepositoryID, eventTimeUS int64, text string, suppHash *string) {
+func seedSourceSurface(
+	t *testing.T, tx *store.Tx, obsID model.SourceObservationID, recID model.SourceReceiptID,
+	repoID model.RepositoryID, eventTimeUS int64, text string, suppHash *string,
+) {
 	t.Helper()
 	span, err := model.DeriveEvidenceSpanHash(obsID, 1, text)
 	if err != nil {
@@ -303,57 +257,41 @@ func seedSourceSurface(t *testing.T, tx *store.Tx, obsID model.SourceObservation
 	}
 	spanHex := hex.EncodeToString(span[:])
 	surf := model.EvidenceSurface{
-		SourceObservationRef:    obsID,
-		CanonicalizationVersion: 1,
-		ProjectionGeneration:    1,
-		ContentTrust:            model.ContentTrustUserStatement,
-		InstructionAuthority:    model.InstructionAuthorityNone,
-		SourceSequence:          1,
-		CaptureCompleteness:     model.CaptureCompletenessComplete,
-		EventTimeUS:             eventTimeUS,
-		RecordedAtUS:            eventTimeUS,
-		SpanHash:                spanHex,
-		ProtectedText:           text,
+		SourceObservationRef: obsID, CanonicalizationVersion: 1, ProjectionGeneration: 1,
+		ContentTrust: model.ContentTrustUserStatement, InstructionAuthority: model.InstructionAuthorityNone,
+		SourceSequence: 1, CaptureCompleteness: model.CaptureCompletenessComplete,
+		EventTimeUS: eventTimeUS, RecordedAtUS: eventTimeUS, SpanHash: spanHex, ProtectedText: text,
 	}
 	surfBytes, err := codec.MarshalCanonical(surf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	surfJSON := string(surfBytes)
-	repoStr := repoID.String()
+	surfJSON, repoStr := string(surfBytes), repoID.String()
 	if err := tx.UpsertSourceRecord(store.SourceRecord{
-		SourceObservationID:  obsID.String(),
-		SourceReceiptID:      recID.String(),
-		SourceInstanceID:     "si-1",
-		SourceRevision:       "rev-1",
-		SourceRecordIdentity: obsID.String(),
-		SourceSessionRef:     "sess-1",
-		SourceKind:           "codex_session_jsonl",
-		ObservationRole:      "message",
-		ArchiveMode:          "external_indexed",
-		SourceSequence:       1,
-		CasRef:               "cas:0000000000000000000000000000000000000000000000000000000000000001",
-		ProtectedLength:      int64(len(text)),
-		OriginalLength:       int64(len(text)),
-		EventTimeUS:          eventTimeUS,
-		RecordedAtUS:         eventTimeUS,
-		RepositoryID:         &repoStr,
-		SurfaceText:          &text,
-		SurfaceSpanHash:      &spanHex,
-		SuppressionRefHash:   suppHash,
-		ReceiptJSON:          `{}`,
-		ObservationJSON:      `{}`,
-		SurfaceJSON:          &surfJSON,
+		SourceObservationID: obsID.String(), SourceReceiptID: recID.String(), SourceInstanceID: "si-1",
+		SourceRevision: "rev-1", SourceRecordIdentity: obsID.String(), SourceSessionRef: "sess-1",
+		SourceKind: "codex_session_jsonl", ObservationRole: "message", ArchiveMode: "external_indexed",
+		SourceSequence: 1, CasRef: "cas:0000000000000000000000000000000000000000000000000000000000000001",
+		ProtectedLength: int64(len(text)), OriginalLength: int64(len(text)),
+		EventTimeUS: eventTimeUS, RecordedAtUS: eventTimeUS, RepositoryID: &repoStr,
+		SurfaceText: &text, SurfaceSpanHash: &spanHex, SuppressionRefHash: suppHash,
+		ReceiptJSON: `{}`, ObservationJSON: `{}`, SurfaceJSON: &surfJSON,
 	}); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func seedActiveAtom(t *testing.T, tx *store.Tx, repoID model.RepositoryID, kind model.AtomKind, subject, text string, createdAtUS int64, obsRefs ...model.SourceObservationID) model.Atom {
+func seedActiveAtom(
+	t *testing.T, tx *store.Tx, repoID model.RepositoryID, kind model.AtomKind,
+	subject, text string, createdAtUS int64, obsRefs ...model.SourceObservationID,
+) model.Atom {
 	return seedActiveAtomWithPredicate(t, tx, repoID, kind, subject, "requires", text, createdAtUS, obsRefs...)
 }
 
-func seedActiveAtomWithPredicate(t *testing.T, tx *store.Tx, repoID model.RepositoryID, kind model.AtomKind, subject, predicate, text string, createdAtUS int64, obsRefs ...model.SourceObservationID) model.Atom {
+func seedActiveAtomWithPredicate(
+	t *testing.T, tx *store.Tx, repoID model.RepositoryID, kind model.AtomKind,
+	subject, predicate, text string, createdAtUS int64, obsRefs ...model.SourceObservationID,
+) model.Atom {
 	t.Helper()
 	epStatus := model.EpistemicUnverified
 	if kind.IsNormative() {
@@ -367,24 +305,20 @@ func seedActiveAtomWithPredicate(t *testing.T, tx *store.Tx, repoID model.Reposi
 		evRefs = codec.NonNilSlice[string]{makeObsID(0x99).String()}
 	}
 	atom := model.Atom{
-		AtomID:                  model.NewAtomID(),
-		RevisionID:              model.NewRevisionID(),
-		Kind:                    kind,
-		EpistemicStatus:         epStatus,
-		LifecycleStatus:         model.AtomLifecycleActive,
-		Authority:               model.AuthorityAgentInferred,
-		Value:                   model.AtomValue{Subject: subject, Predicate: predicate, Text: text, Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{}, CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{}},
-		Scope:                   model.RepositoryScope(repoID),
-		ConditionIRVersion:      1,
-		ApplicabilityExpr:       model.ApplicabilityAlways(),
-		ValidityInterval:        model.ValidityInterval{ValidFromUS: createdAtUS},
-		Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceLlmDerived},
-		SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID](obsRefs),
-		EvidenceRefs:            evRefs,
+		AtomID: model.NewAtomID(), RevisionID: model.NewRevisionID(), Kind: kind,
+		EpistemicStatus: epStatus, LifecycleStatus: model.AtomLifecycleActive,
+		Authority: model.AuthorityAgentInferred,
+		Value: model.AtomValue{
+			Subject: subject, Predicate: predicate, Text: text,
+			Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{}, CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+		},
+		Scope: model.RepositoryScope(repoID), ConditionIRVersion: 1,
+		ApplicabilityExpr: model.ApplicabilityAlways(), ValidityInterval: model.ValidityInterval{ValidFromUS: createdAtUS},
+		Provenance:            codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceLlmDerived},
+		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID](obsRefs), EvidenceRefs: evRefs,
 		SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
 		SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
-		ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-		CreatedAtUS:             createdAtUS,
+		ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{}, CreatedAtUS: createdAtUS,
 	}
 	if err := atom.Validate(); err != nil {
 		t.Fatalf("seedActiveAtom validate: %v", err)
@@ -395,33 +329,56 @@ func seedActiveAtomWithPredicate(t *testing.T, tx *store.Tx, repoID model.Reposi
 	}
 	repoStr := repoID.String()
 	if err := tx.UpsertAtom(store.Atom{
-		RevisionID:      atom.RevisionID.String(),
-		AtomID:          atom.AtomID.String(),
-		IsCurrent:       true,
-		Kind:            string(atom.Kind),
-		ScopeKind:       string(atom.Scope.Kind),
-		RepositoryID:    &repoStr,
-		LifecycleStatus: string(atom.LifecycleStatus),
-		EpistemicStatus: string(atom.EpistemicStatus),
-		Authority:       string(atom.Authority),
-		Subject:         atom.Value.Subject,
-		Predicate:       atom.Value.Predicate,
-		Text:            atom.Value.Text,
-		CreatedAtUS:     createdAtUS,
-		OccurredAtUS:    createdAtUS,
-		IngestedAtUS:    createdAtUS,
-		PayloadJSON:     string(payloadBytes),
+		RevisionID: atom.RevisionID.String(), AtomID: atom.AtomID.String(), IsCurrent: true,
+		Kind: string(atom.Kind), ScopeKind: string(atom.Scope.Kind), RepositoryID: &repoStr,
+		LifecycleStatus: string(atom.LifecycleStatus), EpistemicStatus: string(atom.EpistemicStatus),
+		Authority: string(atom.Authority), Subject: atom.Value.Subject, Predicate: atom.Value.Predicate,
+		Text: atom.Value.Text, CreatedAtUS: createdAtUS, OccurredAtUS: createdAtUS,
+		IngestedAtUS: createdAtUS, PayloadJSON: string(payloadBytes),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	return atom
 }
 
+func seedAtomProposal(
+	t *testing.T, tx *store.Tx, draft model.AtomDraft, status model.ProposalStatus,
+	waiting []model.ProposalWaitingOn, evRef, cohortRef string, createdAt, rowTime int64, reviewedAt *int64,
+) model.RevisionProposal {
+	t.Helper()
+	if waiting == nil {
+		waiting = []model.ProposalWaitingOn{}
+	}
+	prop := model.RevisionProposal{
+		ProposalID: model.NewRevisionProposalID(), ProposalRevisionID: model.NewRevisionID(),
+		TargetKind: model.ProposalTargetAtom, Operation: model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
+		},
+		EvidenceRefs: codec.NonNilSlice[string]{evRef}, SourceCohortRefs: codec.NonNilSlice[string]{cohortRef},
+		Eligibility: model.EligibilityManualRequired, Status: status,
+		WaitingOn: codec.NonNilSlice[model.ProposalWaitingOn](waiting),
+		CreatedBy: model.ProposalCreatedByAgent, CreatedAtUS: createdAt, ReviewedAtUS: reviewedAt,
+	}
+	if err := prop.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	row, err := store.ProposalRowFromModel(prop, nil, true, rowTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.UpsertProposal(row); err != nil {
+		t.Fatal(err)
+	}
+	return prop
+}
+
 func TestDecoupledEligibility24281f95AndV1Fallback(t *testing.T) {
 	repo := model.NewRepositoryID()
-	ep := makeClosedEpisode(&repo)
-	epNoRepo := makeClosedEpisode(nil)
-	obs := makeObsID(0x01).String()
+	ep, epNoRepo, obs := makeClosedEpisode(&repo), makeClosedEpisode(nil), makeObsID(0x01).String()
+	draft := makeAtomDraft(repo, model.AtomKindConstraint, "EverTrace SQLite sync",
+		"EverTrace store must preserve PRAGMA synchronous=FULL.", obs)
 
 	v2NoAtoms := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(88), boolPtr(true), boolPtr(false), []string{obs}, nil)
 	if extract.DigestEligibleForAtomReconcile(v2NoAtoms, ep) {
@@ -431,11 +388,8 @@ func TestDecoupledEligibility24281f95AndV1Fallback(t *testing.T) {
 		t.Fatal("24281f95 regression: v2 digest with 0 Atom candidates but has_exploration=true MUST pass DigestHasDistillationSignal")
 	}
 
-	draft := makeAtomDraft(repo, model.AtomKindConstraint, "EverTrace SQLite sync", "EverTrace store must preserve PRAGMA synchronous=FULL.", obs)
-	v2WithAtom := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(false), boolPtr(false), []string{obs}, []model.SemanticCandidate{{
-		Kind:        model.CandidateKindAtomProposal,
-		AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
-	}})
+	v2WithAtom := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(false), boolPtr(false),
+		[]string{obs}, []model.SemanticCandidate{atomCandidate(draft)})
 	if !extract.DigestEligibleForAtomReconcile(v2WithAtom, ep) {
 		t.Fatal("v2 digest with AtomProposal::Create must be eligible for atom reconcile")
 	}
@@ -443,10 +397,8 @@ func TestDecoupledEligibility24281f95AndV1Fallback(t *testing.T) {
 		t.Fatal("digest with has_exploration=false and has_user_correction=false must not pass distillation signal")
 	}
 
-	v2NoRepo := makeDigest(epNoRepo, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(true), boolPtr(false), []string{obs}, []model.SemanticCandidate{{
-		Kind:        model.CandidateKindAtomProposal,
-		AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
-	}})
+	v2NoRepo := makeDigest(epNoRepo, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(true), boolPtr(false),
+		[]string{obs}, []model.SemanticCandidate{atomCandidate(draft)})
 	if extract.DigestEligibleForAtomReconcile(v2NoRepo, epNoRepo) || extract.DigestHasDistillationSignal(v2NoRepo, epNoRepo) {
 		t.Fatal("episode without repository_id must be rejected")
 	}
@@ -458,32 +410,23 @@ func TestDecoupledEligibility24281f95AndV1Fallback(t *testing.T) {
 
 func TestNormalizeAtomAndClosedConstraintIRWhitelist(t *testing.T) {
 	val := model.AtomValue{
-		Text:      "line1\nline2\tvalue",
-		Subject:   "EverTrace\nStore",
-		Predicate: "requires",
-		Object:    strPtr("   "),
+		Text: "line1\nline2\tvalue", Subject: "EverTrace\nStore", Predicate: "requires", Object: strPtr("   "),
 		Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{
-			{Name: "zeta", Value: "2"},
-			{Name: "alpha", Value: "1"},
-			{Name: "alpha", Value: "1"},
-			{Name: "   ", Value: "empty"},
+			{Name: "zeta", Value: "2"}, {Name: "alpha", Value: "1"}, {Name: "alpha", Value: "1"}, {Name: "   ", Value: "empty"},
 		},
 	}
 	textguard.NormalizeAtomValue(&val)
 	if err := val.Validate(); err != nil {
 		t.Fatalf("normalized AtomValue invalid: %v", err)
 	}
-	if val.Object != nil {
-		t.Fatalf("whitespace object should become nil, got %q", *val.Object)
-	}
-	if len(val.Qualifiers) != 2 || val.Qualifiers[0].Name != "alpha" || val.Qualifiers[1].Name != "zeta" {
-		t.Fatalf("unexpected normalized qualifiers: %+v", val.Qualifiers)
+	if val.Object != nil || len(val.Qualifiers) != 2 || val.Qualifiers[0].Name != "alpha" || val.Qualifiers[1].Name != "zeta" {
+		t.Fatalf("unexpected normalized AtomValue: object=%v qualifiers=%+v", val.Object, val.Qualifiers)
 	}
 
 	validExpr := model.ConstraintIn(model.FieldPhaseKind,
 		model.TextValue("verify"), model.TextValue("diagnose"), model.TextValue("verify"))
-	kept := model.SanitizeLLMApplicability(model.ApplicabilityConstraint(validExpr))
-	if kept.Kind != model.ApplicabilityKindConstraint || len(kept.Constraint.Values) != 2 {
+	if kept := model.SanitizeLLMApplicability(model.ApplicabilityConstraint(validExpr)); kept.Kind != model.ApplicabilityKindConstraint ||
+		len(kept.Constraint.Values) != 2 {
 		t.Fatalf("expected valid closed phase_kind constraint to survive, got %+v", kept)
 	}
 
@@ -492,30 +435,30 @@ func TestNormalizeAtomAndClosedConstraintIRWhitelist(t *testing.T) {
 		model.ConstraintEq(model.FieldPhase, model.TextValue("custom_phase")),
 		model.ConstraintEq(model.FieldPhaseKind, model.TextValue("invented_phase")),
 	} {
-		got := model.SanitizeLLMApplicability(model.ApplicabilityConstraint(bad))
-		if got.Kind != model.ApplicabilityKindAlways {
+		if got := model.SanitizeLLMApplicability(model.ApplicabilityConstraint(bad)); got.Kind != model.ApplicabilityKindAlways {
 			t.Fatalf("expected fabricated constraint %+v to downgrade to Always, got %+v", bad, got)
 		}
 	}
 
 	procDraft := model.ProcedureDraft{
-		Scope:              model.RepositoryScope(model.NewRepositoryID()),
-		Title:              "Local\ndaemon deploy",
-		Summary:            "Use when deploying local evertraced.",
-		Kind:               model.ProcedureKindWorkflow,
-		When:               model.ProcedureWhen{Stage: "deliver", Goals: codec.NonNilSlice[string]{"deploy"}},
-		ConditionIRVersion: 1,
-		ApplicabilityExpr:  model.ConstraintEq(model.FieldPhase, model.TextValue("EverTrace")),
-		AvoidExpr:          model.ConstraintEq(model.ConstraintField("operation_kind"), model.TextValue("one-off")),
-		CompletionExpr:     model.ConstraintEq(model.FieldVerifierState, model.TextValue("passing")),
+		Scope: model.RepositoryScope(model.NewRepositoryID()), Title: "Local\ndaemon deploy",
+		Summary: "Use when deploying local evertraced.", Kind: model.ProcedureKindWorkflow,
+		When: model.ProcedureWhen{Stage: "deliver", Goals: codec.NonNilSlice[string]{"deploy"}}, ConditionIRVersion: 1,
+		ApplicabilityExpr: model.ConstraintEq(model.FieldPhase, model.TextValue("EverTrace")),
+		AvoidExpr:         model.ConstraintEq(model.ConstraintField("operation_kind"), model.TextValue("one-off")),
+		CompletionExpr:    model.ConstraintEq(model.FieldVerifierState, model.TextValue("passing")),
 		Actions: model.ProcedureActions{
 			Stages: codec.NonNilSlice[string]{"go build ./cmd/evertraced"},
 			Branches: codec.NonNilSlice[model.ProcedureBranch]{
-				{Label: "Failed", Condition: model.ConstraintEq(model.FieldVerifierState, model.TextValue("failed")), Stages: codec.NonNilSlice[string]{"inspect logs"}},
-				{Label: "BadField", Condition: model.ConstraintEq(model.FieldPhase, model.TextValue("binary")), Stages: codec.NonNilSlice[string]{"restart"}},
+				{Label: "Failed", Condition: model.ConstraintEq(model.FieldVerifierState, model.TextValue("failed")),
+					Stages: codec.NonNilSlice[string]{"inspect logs"}},
+				{Label: "BadField", Condition: model.ConstraintEq(model.FieldPhase, model.TextValue("binary")),
+					Stages: codec.NonNilSlice[string]{"restart"}},
 			},
 		},
-		Done:         model.ProcedureDone{Success: codec.NonNilSlice[string]{"healthy"}, Abort: codec.NonNilSlice[string]{"failed"}, Verify: codec.NonNilSlice[string]{"doctor"}},
+		Done: model.ProcedureDone{
+			Success: codec.NonNilSlice[string]{"healthy"}, Abort: codec.NonNilSlice[string]{"failed"}, Verify: codec.NonNilSlice[string]{"doctor"},
+		},
 		EvidenceRefs: codec.NonNilSlice[string]{makeObsID(1).String()},
 	}
 	textguard.NormalizeProcedureDraft(&procDraft)
@@ -543,35 +486,26 @@ func TestSelectSupportingRefsPriorityAndFallback(t *testing.T) {
 	digest := makeDigest(ep, 2, u8Ptr(85), boolPtr(true), boolPtr(false), obsList, nil)
 	digest.Application.DecisionDelta[0].DirectRefs = codec.NonNilSlice[string]{obsList[5], obsList[8]}
 
-	cited := extract.SelectSupportingRefs(digest, []string{obsList[12], "obs:invalid", obsList[2]})
-	if len(cited) != 2 || cited[0] != obsList[2] || cited[1] != obsList[12] {
+	if cited := extract.SelectSupportingRefs(digest, []string{obsList[12], "obs:invalid", obsList[2]}); len(cited) != 2 ||
+		cited[0] != obsList[2] || cited[1] != obsList[12] {
 		t.Fatalf("expected valid sorted cited refs, got %v", cited)
 	}
-
-	fromDelta := extract.SelectSupportingRefs(digest, nil)
-	if len(fromDelta) != 2 || fromDelta[0] != obsList[5] || fromDelta[1] != obsList[8] {
+	if fromDelta := extract.SelectSupportingRefs(digest, nil); len(fromDelta) != 2 ||
+		fromDelta[0] != obsList[5] || fromDelta[1] != obsList[8] {
 		t.Fatalf("expected delta refs fallback, got %v", fromDelta)
 	}
-
 	digest.Application.DecisionDelta[0].DirectRefs = nil
-	fallback := extract.SelectSupportingRefs(digest, nil)
-	if len(fallback) != extract.FallbackDirectRefs {
+	if fallback := extract.SelectSupportingRefs(digest, nil); len(fallback) != extract.FallbackDirectRefs {
 		t.Fatalf("expected fallback cap %d, got %d", extract.FallbackDirectRefs, len(fallback))
 	}
 }
 
 func TestLoadGroundedObsSnippetsScopeOrderCapAndSuppression(t *testing.T) {
 	st := openTestStore(t)
-	repoA := model.NewRepositoryID()
-	repoB := model.NewRepositoryID()
-	obs1 := makeObsID(0x11)
-	obs2 := makeObsID(0x22)
-	obs3 := makeObsID(0x33)
-	obsOtherRepo := makeObsID(0x44)
-	obsSuppressed := makeObsID(0x55)
-	rec1 := makeReceiptID(0x11)
-	suppHash := strings.Repeat("c", 64)
-	longText := strings.Repeat("anchor_token_", 40)
+	repoA, repoB := model.NewRepositoryID(), model.NewRepositoryID()
+	obs1, obs2, obs3 := makeObsID(0x11), makeObsID(0x22), makeObsID(0x33)
+	obsOtherRepo, obsSuppressed, rec1 := makeObsID(0x44), makeObsID(0x55), makeReceiptID(0x11)
+	suppHash, longText := strings.Repeat("c", 64), strings.Repeat("anchor_token_", 40)
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		seedSourceSurface(t, tx, obs1, rec1, repoA, 1000, longText, nil)
@@ -579,18 +513,10 @@ func TestLoadGroundedObsSnippetsScopeOrderCapAndSuppression(t *testing.T) {
 		seedSourceSurface(t, tx, obs3, makeReceiptID(0x33), repoA, 3000, "Third snippet should be capped", nil)
 		seedSourceSurface(t, tx, obsOtherRepo, makeReceiptID(0x44), repoB, 4000, "Other repo confidential text", nil)
 		seedSourceSurface(t, tx, obsSuppressed, makeReceiptID(0x55), repoA, 5000, "Forgotten suppressed snippet", &suppHash)
-
 		_, err := tx.ForgetObject(store.ForgetObjectRequest{
-			TargetKind:                    "atom",
-			TargetID:                      model.NewAtomID().String(),
-			CandidateSuppressionRefHashes: []string{suppHash},
-			RecordedAtUS:                  6000,
-			Guards: model.ObjectDeletionGuards{
-				SemanticKindHash:          strings.Repeat("1", 64),
-				CanonicalPayloadHash:      strings.Repeat("2", 64),
-				ScopeIdentityHash:         strings.Repeat("3", 64),
-				SourceDerivationGuardHash: strings.Repeat("4", 64),
-			},
+			TargetKind: "atom", TargetID: model.NewAtomID().String(),
+			CandidateSuppressionRefHashes: []string{suppHash}, RecordedAtUS: 6000,
+			Guards: testDeletionGuards("1"),
 		})
 		return err
 	}); err != nil {
@@ -599,18 +525,14 @@ func TestLoadGroundedObsSnippetsScopeOrderCapAndSuppression(t *testing.T) {
 
 	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
 		ordered := []string{obsSuppressed.String(), obsOtherRepo.String(), obs2.String(), rec1.String(), obs3.String()}
-		snips, err := extract.LoadGroundedObsSnippets(rx, ordered, repoA, extract.MaxCandidateEvidenceSnippets, extract.MaxCandidateSnippetBytes)
+		snips, err := extract.LoadGroundedObsSnippets(rx, ordered, repoA,
+			extract.MaxCandidateEvidenceSnippets, extract.MaxCandidateSnippetBytes)
 		if err != nil {
 			return err
 		}
-		if len(snips) != 2 {
-			t.Fatalf("expected 2 snippets (max cap), got %d: %+v", len(snips), snips)
-		}
-		if snips[0].ObsRef != obs2.String() || snips[0].Text != "Second user correction with newline" {
-			t.Fatalf("unexpected snippet[0]: %+v", snips[0])
-		}
-		if snips[1].ObsRef != obs1.String() || len(snips[1].Text) > extract.MaxCandidateSnippetBytes {
-			t.Fatalf("snippet[1] failed receipt resolve or 320B cap: len=%d %+v", len(snips[1].Text), snips[1])
+		if len(snips) != 2 || snips[0].ObsRef != obs2.String() || snips[0].Text != "Second user correction with newline" ||
+			snips[1].ObsRef != obs1.String() || len(snips[1].Text) > extract.MaxCandidateSnippetBytes {
+			t.Fatalf("unexpected grounded snippets: %+v", snips)
 		}
 		return nil
 	}); err != nil {
@@ -619,25 +541,18 @@ func TestLoadGroundedObsSnippetsScopeOrderCapAndSuppression(t *testing.T) {
 }
 
 func TestHybridRankingTop8AndZeroLexicalSemanticRecall(t *testing.T) {
-	repo := model.NewRepositoryID()
-	obs := makeObsID(0x01).String()
-
+	repo, obs := model.NewRepositoryID(), makeObsID(0x01).String()
 	makeCand := func(id, text string, createdAt int64) extract.CandidateEntry {
 		return extract.CandidateEntry{
-			CandidateID: id,
-			Source:      "active_atom",
-			AssetKind:   "atom",
-			Kind:        "fact",
-			Title:       id,
-			Text:        text,
-			CreatedAtUS: createdAt,
-			Features:    textguard.FeatureSet(text),
+			CandidateID: id, Source: "active_atom", AssetKind: "atom", Kind: "fact",
+			Title: id, Text: text, CreatedAtUS: createdAt, Features: textguard.FeatureSet(text),
 		}
 	}
 
 	pool := make([]extract.CandidateEntry, 0, 15)
 	for i := 0; i < 14; i++ {
-		pool = append(pool, makeCand(fmt.Sprintf("noise-%02d", i), fmt.Sprintf("unrelated hardware sensor calibration %d", i), int64(100+i)))
+		pool = append(pool, makeCand(fmt.Sprintf("noise-%02d", i),
+			fmt.Sprintf("unrelated hardware sensor calibration %d", i), int64(100+i)))
 	}
 	pool = append(pool, makeCand("cn-oom", "内存溢出导致工作进程被内核强行终止", 500))
 
@@ -648,66 +563,35 @@ func TestHybridRankingTop8AndZeroLexicalSemanticRecall(t *testing.T) {
 	if got := extract.RankCandidates(draft, pool, nil); len(got) != 0 {
 		t.Fatalf("expected 0 lexical candidates without semantic ranks, got %d", len(got))
 	}
-	hybrid := extract.RankCandidates(draft, pool, map[string]int{"cn-oom": 0})
-	if len(hybrid) != 1 || hybrid[0].CandidateID != "cn-oom" {
+	if hybrid := extract.RankCandidates(draft, pool, map[string]int{"cn-oom": 0}); len(hybrid) != 1 || hybrid[0].CandidateID != "cn-oom" {
 		t.Fatalf("expected hybrid ranker to recall zero-lexical cn-oom candidate, got %+v", hybrid)
 	}
 
 	matchPool := make([]extract.CandidateEntry, 0, 12)
 	for i := 0; i < 12; i++ {
-		matchPool = append(matchPool, makeCand(fmt.Sprintf("cand-%02d", i), "Out of memory kills worker process OOM crash", int64(1000+i)))
+		matchPool = append(matchPool, makeCand(fmt.Sprintf("cand-%02d", i),
+			"Out of memory kills worker process OOM crash", int64(1000+i)))
 	}
 	top := extract.RankCandidates(draft, matchPool, nil)
-	if len(top) != extract.MaxReconcileCandidates {
-		t.Fatalf("expected Top %d candidates, got %d", extract.MaxReconcileCandidates, len(top))
-	}
-	if top[0].CandidateID != "cand-11" || top[7].CandidateID != "cand-04" {
-		t.Fatalf("unexpected Top-8 tie-break ordering: first=%s last=%s", top[0].CandidateID, top[7].CandidateID)
+	if len(top) != extract.MaxReconcileCandidates || top[0].CandidateID != "cand-11" || top[7].CandidateID != "cand-04" {
+		t.Fatalf("unexpected Top-%d ranking: len=%d first=%s last=%s",
+			extract.MaxReconcileCandidates, len(top), top[0].CandidateID, top[len(top)-1].CandidateID)
 	}
 }
 
 func TestReconcileGuardsTimeNormativeAnchorDeferredWakeAndCorroboration(t *testing.T) {
-	st := openTestStore(t)
-	repo := model.NewRepositoryID()
-	obs1 := makeObsID(0x01)
-	obs2 := makeObsID(0x02)
-	obs3 := makeObsID(0x03)
-	digOld := model.NewSemanticDigestID()
-	digNew := model.NewSemanticDigestID()
+	st, repo := openTestStore(t), model.NewRepositoryID()
+	obs1, obs2, obs3 := makeObsID(0x01), makeObsID(0x02), makeObsID(0x03)
+	digOld, digNew := model.NewSemanticDigestID(), model.NewSemanticDigestID()
 
 	var deferredProp model.RevisionProposal
-	var activeFact model.Atom
-	var activeNorm model.Atom
+	var activeFact, activeNorm model.Atom
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		d := makeAtomDraft(repo, model.AtomKindDecision, "EverTrace negative sampling",
 			"EverTrace internal/pipeline/extract requires blind_review before admitting HTTP 429 rows", obs1.String())
 		revAt := int64(5_000)
-		deferredProp = model.RevisionProposal{
-			ProposalID:         model.NewRevisionProposalID(),
-			ProposalRevisionID: model.NewRevisionID(),
-			TargetKind:         model.ProposalTargetAtom,
-			Operation:          model.ProposalOpCreate,
-			Payload:            model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d}},
-			EvidenceRefs:       codec.NonNilSlice[string]{digOld.String()},
-			SourceCohortRefs:   codec.NonNilSlice[string]{obs1.String()},
-			Eligibility:        model.EligibilityManualRequired,
-			Status:             model.ProposalStatusDeferred,
-			WaitingOn:          codec.NonNilSlice[model.ProposalWaitingOn]{model.WaitingOnNewEvidence},
-			CreatedBy:          model.ProposalCreatedByAgent,
-			CreatedAtUS:        5_000,
-			ReviewedAtUS:       &revAt,
-		}
-		if err := deferredProp.Seal(); err != nil {
-			return err
-		}
-		row, err := store.ProposalRowFromModel(deferredProp, nil, true, 5_000)
-		if err != nil {
-			return err
-		}
-		if err := tx.UpsertProposal(row); err != nil {
-			return err
-		}
-
+		deferredProp = seedAtomProposal(t, tx, d, model.ProposalStatusDeferred,
+			[]model.ProposalWaitingOn{model.WaitingOnNewEvidence}, digOld.String(), obs1.String(), 5_000, 5_000, &revAt)
 		activeFact = seedActiveAtom(t, tx, repo, model.AtomKindFact, "EverTrace scheduler reload",
 			"Config reload in internal/scheduler/tick.go retires jobs on HTTP 429", 5_000, obs1)
 		activeNorm = seedActiveAtom(t, tx, repo, model.AtomKindConstraint, "EverTrace WAL sync",
@@ -735,58 +619,59 @@ func TestReconcileGuardsTimeNormativeAnchorDeferredWakeAndCorroboration(t *testi
 		return extract.RankedCandidate{}
 	}
 
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		da, _ := extract.LoadDeletionAdmission(tx, []string{obs2.String()})
-		em := extract.NewProposalEmitter(tx, da, 6_000, extract.Kind, []string{digNew.String()})
-		drafts := []extract.PreparedDraft{
-			{Draft: makeAtomDraft(repo, model.AtomKindDecision, "EverTrace negative sampling", "Updated rule in internal/pipeline/extract for HTTP 503", obs2.String()), SourceRefs: []string{obs2.String()}},
-			{Draft: makeAtomDraft(repo, model.AtomKindFact, "EverTrace scheduler reload", "Refuted old reload claim in internal/scheduler/tick.go", obs2.String()), SourceRefs: []string{obs2.String()}},
-		}
-		offered := [][]extract.RankedCandidate{
-			{findCand(deferredProp.ProposalID.String())},
-			{findCand(activeFact.AtomID.String())},
-		}
-		ops := []llm.AssetReconcileOp{
-			{DraftIdx: 0, Action: llm.ReconcileActionUpdate, TargetID: strPtr(deferredProp.ProposalID.String())},
-			{DraftIdx: 1, Action: llm.ReconcileActionDeprecate, TargetID: strPtr(activeFact.AtomID.String()), Reason: strPtr("obsolete")},
-		}
-		res, err := extract.ApplyReconcilePlan(em, drafts, offered, ops, false, 3_000)
-		if err != nil {
-			return err
-		}
-		if res.AppliedCount != 0 {
-			t.Fatalf("expected 0 mutations when episode_time_us < created_at_us, got %d", res.AppliedCount)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	blockedCases := []struct {
+		name    string
+		epTime  int64
+		drafts  []extract.PreparedDraft
+		offered [][]extract.RankedCandidate
+		ops     []llm.AssetReconcileOp
+	}{
+		{
+			name:   "older_episode_time_guard",
+			epTime: 3_000,
+			drafts: []extract.PreparedDraft{
+				{Draft: makeAtomDraft(repo, model.AtomKindDecision, "EverTrace negative sampling",
+					"Updated rule in internal/pipeline/extract for HTTP 503", obs2.String()), SourceRefs: []string{obs2.String()}},
+				{Draft: makeAtomDraft(repo, model.AtomKindFact, "EverTrace scheduler reload",
+					"Refuted old reload claim in internal/scheduler/tick.go", obs2.String()), SourceRefs: []string{obs2.String()}},
+			},
+			offered: [][]extract.RankedCandidate{{findCand(deferredProp.ProposalID.String())}, {findCand(activeFact.AtomID.String())}},
+			ops: []llm.AssetReconcileOp{
+				{DraftIdx: 0, Action: llm.ReconcileActionUpdate, TargetID: strPtr(deferredProp.ProposalID.String())},
+				{DraftIdx: 1, Action: llm.ReconcileActionDeprecate, TargetID: strPtr(activeFact.AtomID.String()), Reason: strPtr("obsolete")},
+			},
+		},
+		{
+			name:   "normative_downgrade_and_anchor_strip",
+			epTime: 6_000,
+			drafts: []extract.PreparedDraft{
+				{Draft: makeAtomDraft(repo, model.AtomKindFact, "EverTrace WAL sync",
+					"EverTrace internal/store/schema.go uses synchronous=2", obs2.String()), SourceRefs: []string{obs2.String()}},
+				{Draft: makeAtomDraft(repo, model.AtomKindDecision, "Review policy",
+					"Always review items carefully before training", obs2.String()), SourceRefs: []string{obs2.String()}},
+			},
+			offered: [][]extract.RankedCandidate{{findCand(activeNorm.AtomID.String())}, {findCand(deferredProp.ProposalID.String())}},
+			ops: []llm.AssetReconcileOp{
+				{DraftIdx: 0, Action: llm.ReconcileActionUpdate, TargetID: strPtr(activeNorm.AtomID.String())},
+				{DraftIdx: 1, Action: llm.ReconcileActionUpdate, TargetID: strPtr(deferredProp.ProposalID.String())},
+			},
+		},
 	}
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		da, _ := extract.LoadDeletionAdmission(tx, []string{obs2.String()})
-		em := extract.NewProposalEmitter(tx, da, 6_000, extract.Kind, []string{digNew.String()})
-		drafts := []extract.PreparedDraft{
-			{Draft: makeAtomDraft(repo, model.AtomKindFact, "EverTrace WAL sync", "EverTrace internal/store/schema.go uses synchronous=2", obs2.String()), SourceRefs: []string{obs2.String()}},
-			{Draft: makeAtomDraft(repo, model.AtomKindDecision, "Review policy", "Always review items carefully before training", obs2.String()), SourceRefs: []string{obs2.String()}},
+	for _, tc := range blockedCases {
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			da, _ := extract.LoadDeletionAdmission(tx, []string{obs2.String()})
+			em := extract.NewProposalEmitter(tx, da, 6_000, extract.Kind, []string{digNew.String()})
+			res, err := extract.ApplyReconcilePlan(em, tc.drafts, tc.offered, tc.ops, false, tc.epTime)
+			if err != nil {
+				return err
+			}
+			if res.AppliedCount != 0 {
+				t.Fatalf("%s: expected 0 mutations, got %d", tc.name, res.AppliedCount)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
-		offered := [][]extract.RankedCandidate{
-			{findCand(activeNorm.AtomID.String())},
-			{findCand(deferredProp.ProposalID.String())},
-		}
-		ops := []llm.AssetReconcileOp{
-			{DraftIdx: 0, Action: llm.ReconcileActionUpdate, TargetID: strPtr(activeNorm.AtomID.String())},
-			{DraftIdx: 1, Action: llm.ReconcileActionUpdate, TargetID: strPtr(deferredProp.ProposalID.String())},
-		}
-		res, err := extract.ApplyReconcilePlan(em, drafts, offered, ops, false, 6_000)
-		if err != nil {
-			return err
-		}
-		if res.AppliedCount != 0 {
-			t.Fatalf("expected normative downgrade & anchor-stripping updates to be blocked, got applied=%d", res.AppliedCount)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
@@ -794,11 +679,14 @@ func TestReconcileGuardsTimeNormativeAnchorDeferredWakeAndCorroboration(t *testi
 		em := extract.NewProposalEmitter(tx, da, 7_000, extract.Kind, []string{digNew.String()})
 		drafts := []extract.PreparedDraft{
 			{Draft: makeAtomDraft(repo, model.AtomKindDecision, "EverTrace negative sampling",
-				"EverTrace internal/pipeline/extract requires blind_review before admitting HTTP 503 rows", obs2.String()), SourceRefs: []string{obs2.String()}},
+				"EverTrace internal/pipeline/extract requires blind_review before admitting HTTP 503 rows", obs2.String()),
+				SourceRefs: []string{obs2.String()}},
 			{Draft: makeAtomDraft(repo, model.AtomKindFact, "EverTrace scheduler reload",
-				"Reload alone does not retire jobs in internal/scheduler/tick.go; restart required", obs3.String()), SourceRefs: []string{obs3.String()}},
+				"Reload alone does not retire jobs in internal/scheduler/tick.go; restart required", obs3.String()),
+				SourceRefs: []string{obs3.String()}},
 			{Draft: makeAtomDraft(repo, model.AtomKindConstraint, "EverTrace WAL sync duplicate",
-				"EverTrace internal/store/schema.go keeps PRAGMA synchronous=2", obs3.String()), SourceRefs: []string{obs3.String()}},
+				"EverTrace internal/store/schema.go keeps PRAGMA synchronous=2", obs3.String()),
+				SourceRefs: []string{obs3.String()}},
 		}
 		offered := [][]extract.RankedCandidate{
 			{findCand(deferredProp.ProposalID.String())},
@@ -808,45 +696,31 @@ func TestReconcileGuardsTimeNormativeAnchorDeferredWakeAndCorroboration(t *testi
 		ops := []llm.AssetReconcileOp{
 			{DraftIdx: 0, Action: llm.ReconcileActionUpdate, TargetID: strPtr(deferredProp.ProposalID.String()),
 				MergedValue: &llm.ProviderAtomValue{
-					Subject:   "EverTrace negative sampling",
-					Predicate: "requires",
-					Text:      "EverTrace internal/pipeline/extract requires blind_review before admitting HTTP 503 rows",
+					Subject: "EverTrace negative sampling", Predicate: "requires",
+					Text: "EverTrace internal/pipeline/extract requires blind_review before admitting HTTP 503 rows",
 				}},
-			{DraftIdx: 1, Action: llm.ReconcileActionDeprecate, TargetID: strPtr(activeFact.AtomID.String()), Reason: strPtr("Replaced by restart requirement")},
+			{DraftIdx: 1, Action: llm.ReconcileActionDeprecate, TargetID: strPtr(activeFact.AtomID.String()),
+				Reason: strPtr("Replaced by restart requirement")},
 			{DraftIdx: 2, Action: llm.ReconcileActionSkip, TargetID: strPtr(activeNorm.AtomID.String())},
 		}
 		res, err := extract.ApplyReconcilePlan(em, drafts, offered, ops, false, 7_000)
 		if err != nil {
 			return err
 		}
-		if res.AppliedCount != 2 {
-			t.Fatalf("expected 2 applied proposals (wake+update, deprecate), got %d", res.AppliedCount)
+		if res.AppliedCount != 2 || len(res.CorroboratedProposals) != 1 || res.CorroboratedProposals[0].ProposalID != deferredProp.ProposalID ||
+			len(res.CorroboratedAtoms) != 1 || res.CorroboratedAtoms[0] != activeNorm.AtomID {
+			t.Fatalf("unexpected reconcile result: %+v", res)
 		}
-		if len(res.CorroboratedProposals) != 1 || res.CorroboratedProposals[0].ProposalID != deferredProp.ProposalID {
-			t.Fatalf("expected deferred proposal corroboration, got %+v", res.CorroboratedProposals)
-		}
-		if len(res.CorroboratedAtoms) != 1 || res.CorroboratedAtoms[0] != activeNorm.AtomID {
-			t.Fatalf("expected activeNorm atom corroboration, got %+v", res.CorroboratedAtoms)
-		}
-
 		woken, err := extract.LoadCurrentProposal(tx, deferredProp.ProposalID)
 		if err != nil || woken == nil {
 			t.Fatalf("load woken proposal: %v", err)
 		}
-		if woken.Status != model.ProposalStatusPending || len(woken.WaitingOn) != 0 || woken.ReviewedAtUS != nil {
-			t.Fatalf("deferred proposal was not woken cleanly: status=%s waiting=%v reviewed=%v", woken.Status, woken.WaitingOn, woken.ReviewedAtUS)
-		}
-		if woken.Eligibility != model.EligibilityManualRequired {
-			t.Fatalf("expected ManualRequired, got %s", woken.Eligibility)
-		}
-		if woken.ParentProposalRevisionID == nil || *woken.ParentProposalRevisionID != deferredProp.ProposalRevisionID {
-			t.Fatalf("expected parent lineage preserved")
-		}
-		if len(woken.EvidenceRefs) != 2 || len(woken.SourceCohortRefs) != 2 {
-			t.Fatalf("expected merged evidence/cohort refs, got ev=%v cohort=%v", woken.EvidenceRefs, woken.SourceCohortRefs)
-		}
-		if !strings.Contains(woken.Payload.Atom.Draft.Value.Text, "HTTP 503") {
-			t.Fatalf("expected merged text to contain HTTP 503, got %q", woken.Payload.Atom.Draft.Value.Text)
+		if woken.Status != model.ProposalStatusPending || len(woken.WaitingOn) != 0 || woken.ReviewedAtUS != nil ||
+			woken.Eligibility != model.EligibilityManualRequired ||
+			woken.ParentProposalRevisionID == nil || *woken.ParentProposalRevisionID != deferredProp.ProposalRevisionID ||
+			len(woken.EvidenceRefs) != 2 || len(woken.SourceCohortRefs) != 2 ||
+			!strings.Contains(woken.Payload.Atom.Draft.Value.Text, "HTTP 503") {
+			t.Fatalf("unexpected woken proposal: %+v", woken)
 		}
 		return nil
 	}); err != nil {
@@ -859,82 +733,42 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 	defer vecIdx.Close()
 	st := openTestStore(t, store.WithVectorIndex(vecIdx))
 
-	repo := model.NewRepositoryID()
-	obs1 := makeObsID(0xA1)
-	obs2 := makeObsID(0xA2)
-	cfgHash := [32]byte{0x42}
-
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Embedding.Enabled = true
-	cfg.Embedding.Model = "embed-test"
-	cfg.Embedding.Dimensions = 64
+	repo, obs1, obs2 := model.NewRepositoryID(), makeObsID(0xA1), makeObsID(0xA2)
+	cfgHash, cfg := [32]byte{0x42}, makeExtractCfg(true, 64)
 
 	var cnAtom model.Atom
-	var ep model.WorkEpisode
-	var digest model.SemanticDigest
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		if err := tx.UpsertRepository(store.Repository{
-			RepositoryID:       repo.String(),
-			RepositoryRevision: 1,
-			ObjectFormat:       "sha1",
-			CommonDirDev:       1,
-			CommonDirIno:       1,
-			CurrentPath:        "/workspace/EverTrace",
-			RecordedAtUS:       1000,
-			PayloadJSON:        `{}`,
-		}); err != nil {
-			return err
-		}
+		seedRepoRow(t, tx, repo, 1, false, false)
 		seedSourceSurface(t, tx, obs1, makeReceiptID(0xA1), repo, 10_000, "Kernel OOM killer terminated evertrace worker at 4GiB RSS", nil)
 		seedSourceSurface(t, tx, obs2, makeReceiptID(0xA2), repo, 11_000, "Always enable busy_timeout=2000 on RO SQLite connections", nil)
 
 		for i := 0; i < 14; i++ {
-			seedActiveAtomWithPredicate(t, tx, repo, model.AtomKindFact, fmt.Sprintf("Sensor %d", i), "measures", fmt.Sprintf("Unrelated thermal sensor %d readout", i), 2_000, obs1)
+			seedActiveAtomWithPredicate(t, tx, repo, model.AtomKindFact, fmt.Sprintf("Sensor %d", i), "measures",
+				fmt.Sprintf("Unrelated thermal sensor %d readout", i), 2_000, obs1)
 		}
 		cnAtom = seedActiveAtomWithPredicate(t, tx, repo, model.AtomKindFact, "内存溢出", "导致", "工作进程内存溢出被内核终止", 2_500, obs1)
 
-		repoStr := repo.String()
-		srcRef := cnAtom.AtomID.String()
-		objKind := "atom_revision"
-		cur := "current"
-		lc := "active"
+		repoStr, srcRef, objKind, cur, lc := repo.String(), cnAtom.AtomID.String(), "atom_revision", "current", "active"
 		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
-			DocID:                cnAtom.RevisionID.String(),
-			RowVariant:           "object",
-			SourceRef:            &srcRef,
-			ObjectKind:           &objKind,
-			Currentness:          &cur,
-			Lifecycle:            &lc,
-			InstructionAuthority: "none",
-			RepositoryID:         &repoStr,
-			Text:                 cnAtom.Value.Text,
+			DocID: cnAtom.RevisionID.String(), RowVariant: "object", SourceRef: &srcRef, ObjectKind: &objKind,
+			Currentness: &cur, Lifecycle: &lc, InstructionAuthority: "none", RepositoryID: &repoStr, Text: cnAtom.Value.Text,
 		}); err != nil {
 			return err
 		}
 		vec64 := make([]float32, 64)
 		vec64[0] = 1.0
 		if err := tx.UpsertVectors("embed-test", 64, []vector.UpsertEntry{{
-			DocID:       cnAtom.RevisionID.String(),
-			ContentHash: "h-cn-oom",
-			ObjectKind:  "atom_revision",
-			RepoID:      repoStr,
-			Embedding:   vec64,
+			DocID: cnAtom.RevisionID.String(), ContentHash: "h-cn-oom", ObjectKind: "atom_revision", RepoID: repoStr, Embedding: vec64,
 		}}, 3_000); err != nil {
 			return err
 		}
 
 		d0 := makeAtomDraft(repo, model.AtomKindFact, "Worker OOM crash", "Out of memory kills worker process", obs1.String())
-		d1 := makeAtomDraft(repo, model.AtomKindConstraint, "EverTrace SQLite RO busy_timeout", "Read-only connections must set PRAGMA busy_timeout=2000", obs2.String())
-		ep = makeClosedEpisode(&repo)
-		digest = makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(92), boolPtr(true), boolPtr(false),
-			[]string{obs1.String(), obs2.String()},
-			[]model.SemanticCandidate{
-				{Kind: model.CandidateKindAtomProposal, AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d0}},
-				{Kind: model.CandidateKindAtomProposal, AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d1}},
-			},
-		)
+		d1 := makeAtomDraft(repo, model.AtomKindConstraint, "EverTrace SQLite RO busy_timeout",
+			"Read-only connections must set PRAGMA busy_timeout=2000", obs2.String())
+		ep := makeClosedEpisode(&repo)
+		digest := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(92), boolPtr(true), boolPtr(false),
+			[]string{obs1.String(), obs2.String()}, []model.SemanticCandidate{atomCandidate(d0), atomCandidate(d1)})
 		seedEpisodeAndDigest(t, tx, ep, digest)
 		return nil
 	}); err != nil {
@@ -942,8 +776,7 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 	}
 
 	embClient := &fakeEmbeddingClient{
-		model: "embed-test",
-		dim:   64,
+		model: "embed-test", dim: 64,
 		fn: func(_ context.Context, texts []string) ([][]float32, error) {
 			out := make([][]float32, len(texts))
 			for i := range texts {
@@ -970,7 +803,9 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 		t.Fatalf("expected job to be current: cur=%v err=%v", cur, err)
 	}
 
-	client.reconcileFn = func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+	client.reconcileFn = func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
+		llm.AssetReconcileOutput, llm.Usage, error,
+	) {
 		return llm.AssetReconcileOutput{}, llm.Usage{}, llm.ErrTransport
 	}
 	if _, err := svc.Execute(context.Background(), job, cfg, 20_000, nil); !errors.Is(err, extract.ErrBaseConflict) {
@@ -980,76 +815,59 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 		t.Fatalf("expected 1 reconcile group (vector-recalled cnAtom for draft 0), got %+v", client.lastReconcileIn)
 	}
 	grp0 := client.lastReconcileIn.Groups[0]
-	if grp0.Draft.DraftIdx != 0 || len(grp0.Candidates) != 1 || grp0.Candidates[0].CandidateID != cnAtom.AtomID.String() {
-		t.Fatalf("expected cnAtom recalled via SQ8 vector search, got %+v", grp0.Candidates)
-	}
-	if len(grp0.Candidates[0].EvidenceSnippets) != 1 || !strings.Contains(grp0.Candidates[0].EvidenceSnippets[0], "Kernel OOM killer") {
-		t.Fatalf("expected grounded 2x320B snippet on candidate, got %+v", grp0.Candidates[0].EvidenceSnippets)
+	if grp0.Draft.DraftIdx != 0 || len(grp0.Candidates) != 1 || grp0.Candidates[0].CandidateID != cnAtom.AtomID.String() ||
+		len(grp0.Candidates[0].EvidenceSnippets) != 1 || !strings.Contains(grp0.Candidates[0].EvidenceSnippets[0], "Kernel OOM killer") {
+		t.Fatalf("expected cnAtom recalled via SQ8 vector search with grounded snippet, got %+v", grp0.Candidates)
 	}
 	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences})
-		if err != nil {
-			return err
-		}
-		if len(items) != 0 {
-			t.Fatalf("expected 0 proposals written after retryable error, got %d", len(items))
+		if items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences}); err != nil || len(items) != 0 {
+			t.Fatalf("expected 0 proposals written after retryable error, got len=%d err=%v", len(items), err)
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	client.reconcileFn = func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+	client.reconcileFn = func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
+		llm.AssetReconcileOutput, llm.Usage, error,
+	) {
 		return llm.AssetReconcileOutput{}, llm.Usage{}, llm.ErrSchema
 	}
 	outcome, err := svc.Execute(context.Background(), leaseTestJob(t, st, job), cfg, 21_000, nil)
 	if err != nil {
 		t.Fatalf("Execute with schema fallback failed: %v", err)
 	}
-	if outcome.CreatedProposals != 1 {
-		t.Fatalf("expected 1 added proposal (draft[0] skipped at 0.55, draft[1] added), got %d", outcome.CreatedProposals)
+	if outcome.CreatedProposals != 1 || len(outcome.CorroboratedAtoms) != 1 || outcome.CorroboratedAtoms[0] != cnAtom.AtomID {
+		t.Fatalf("unexpected schema fallback outcome: %+v", outcome)
 	}
-	if len(outcome.CorroboratedAtoms) != 1 || outcome.CorroboratedAtoms[0] != cnAtom.AtomID {
-		t.Fatalf("expected cnAtom corroborated by 0.55 schema fallback skip, got %+v", outcome.CorroboratedAtoms)
-	}
-
 	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		savedJob, err := rx.GetJob(job.JobID)
-		if err != nil {
-			return err
-		}
-		if savedJob.State != "succeeded" {
-			t.Fatalf("expected job state=succeeded, got %s", savedJob.State)
+		if savedJob, err := rx.GetJob(job.JobID); err != nil || savedJob.State != "succeeded" {
+			t.Fatalf("expected job state=succeeded, got %+v err=%v", savedJob, err)
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	nextJobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 22_000)
-	if err != nil || len(nextJobs) != 0 {
+	if nextJobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 22_000); err != nil || len(nextJobs) != 0 {
 		t.Fatalf("expected 0 jobs after digest already covered, got %d err=%v", len(nextJobs), err)
 	}
 }
 
 func TestIntraBatchDedupRejectionSuppressionAndDeletionAdmission(t *testing.T) {
-	st := openTestStore(t)
-	repo := model.NewRepositoryID()
-	obs := makeObsID(0x77).String()
-	dig := model.NewSemanticDigestID()
+	st, repo := openTestStore(t), model.NewRepositoryID()
+	obs, dig := makeObsID(0x77).String(), model.NewSemanticDigestID()
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		da, _ := extract.LoadDeletionAdmission(tx, []string{obs})
 		em := extract.NewProposalEmitter(tx, da, 10_000, extract.Kind, []string{dig.String()})
 		drafts := []extract.PreparedDraft{
-			{Draft: makeAtomDraft(repo, model.AtomKindFact, "EverTrace SQLite lock", "Acquire fence RLock before readerSem permit", obs), SourceRefs: []string{obs}},
-			{Draft: makeAtomDraft(repo, model.AtomKindFact, "EverTrace SQLite lock", "Acquire fence RLock before readerSem permit always", obs), SourceRefs: []string{obs}},
+			{Draft: makeAtomDraft(repo, model.AtomKindFact, "EverTrace SQLite lock",
+				"Acquire fence RLock before readerSem permit", obs), SourceRefs: []string{obs}},
+			{Draft: makeAtomDraft(repo, model.AtomKindFact, "EverTrace SQLite lock",
+				"Acquire fence RLock before readerSem permit always", obs), SourceRefs: []string{obs}},
 		}
-		res, err := extract.ApplyReconcilePlan(em, drafts, nil, nil, false, 10_000)
-		if err != nil {
-			return err
-		}
-		if res.AppliedCount != 1 {
-			t.Fatalf("expected intra-batch >= 0.72 dedup to emit 1 proposal, got %d", res.AppliedCount)
+		if res, err := extract.ApplyReconcilePlan(em, drafts, nil, nil, false, 10_000); err != nil || res.AppliedCount != 1 {
+			t.Fatalf("expected intra-batch >= 0.72 dedup to emit 1 proposal, got res=%+v err=%v", res, err)
 		}
 		return nil
 	}); err != nil {
@@ -1059,47 +877,16 @@ func TestIntraBatchDedupRejectionSuppressionAndDeletionAdmission(t *testing.T) {
 	rejectedDraft := makeAtomDraft(repo, model.AtomKindFact, "Rejected rule", "Do not re-propose rejected finding in evertrace", obs)
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		revAt := int64(11_000)
-		rej := model.RevisionProposal{
-			ProposalID:         model.NewRevisionProposalID(),
-			ProposalRevisionID: model.NewRevisionID(),
-			TargetKind:         model.ProposalTargetAtom,
-			Operation:          model.ProposalOpCreate,
-			Payload:            model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &rejectedDraft}},
-			EvidenceRefs:       codec.NonNilSlice[string]{dig.String()},
-			SourceCohortRefs:   codec.NonNilSlice[string]{obs},
-			Eligibility:        model.EligibilityManualRequired,
-			Status:             model.ProposalStatusRejected,
-			WaitingOn:          codec.NonNilSlice[model.ProposalWaitingOn]{},
-			CreatedBy:          model.ProposalCreatedByAgent,
-			CreatedAtUS:        10_000,
-			ReviewedAtUS:       &revAt,
-		}
-		if err := rej.Seal(); err != nil {
-			return err
-		}
-		row, err := store.ProposalRowFromModel(rej, nil, true, 11_000)
-		if err != nil {
-			return err
-		}
-		if err := tx.UpsertProposal(row); err != nil {
-			return err
-		}
-
+		seedAtomProposal(t, tx, rejectedDraft, model.ProposalStatusRejected, nil, dig.String(), obs, 10_000, 11_000, &revAt)
 		da, _ := extract.LoadDeletionAdmission(tx, []string{obs})
 		em := extract.NewProposalEmitter(tx, da, 12_000, extract.Kind, []string{model.NewSemanticDigestID().String()})
 		ok, err := em.SubmitProposal(
-			[]string{model.NewSemanticDigestID().String()},
-			[]string{obs},
-			model.ProposalTargetAtom,
-			nil, nil,
-			model.ProposalOpCreate,
-			model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &rejectedDraft}},
+			[]string{model.NewSemanticDigestID().String()}, []string{obs}, model.ProposalTargetAtom, nil, nil, model.ProposalOpCreate,
+			model.ProposalPayload{Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &rejectedDraft}},
 		)
-		if err != nil {
-			return err
-		}
-		if ok {
-			t.Fatal("expected rejected suppression_key to block re-submission")
+		if err != nil || ok {
+			t.Fatalf("expected rejected suppression_key to block re-submission, ok=%v err=%v", ok, err)
 		}
 		return nil
 	}); err != nil {
@@ -1114,10 +901,7 @@ func TestIntraBatchDedupRejectionSuppressionAndDeletionAdmission(t *testing.T) {
 	}
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		if _, err := tx.ForgetObject(store.ForgetObjectRequest{
-			TargetKind:   "atom",
-			TargetID:     target.AtomID.String(),
-			Guards:       guards,
-			RecordedAtUS: 13_000,
+			TargetKind: "atom", TargetID: target.AtomID.String(), Guards: guards, RecordedAtUS: 13_000,
 		}); err != nil {
 			return err
 		}
@@ -1128,20 +912,21 @@ func TestIntraBatchDedupRejectionSuppressionAndDeletionAdmission(t *testing.T) {
 		em := extract.NewProposalEmitter(tx, da, 14_000, extract.Kind, []string{dig.String()})
 
 		okExact, err := em.SubmitProposal(
-			[]string{dig.String()}, []string{obs},
-			model.ProposalTargetAtom, nil, nil, model.ProposalOpCreate,
-			model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &forgottenDraft}},
+			[]string{dig.String()}, []string{obs}, model.ProposalTargetAtom, nil, nil, model.ProposalOpCreate,
+			model.ProposalPayload{Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &forgottenDraft}},
 		)
 		if err != nil || okExact {
 			t.Fatalf("expected FixedSuppression to block forgotten payload, ok=%v err=%v", okExact, err)
 		}
 
 		obsOther := makeObsID(0x88).String()
-		otherFailure := makeAtomDraft(repo, model.AtomKindFailure, "New timeout failure", "RPC deadline exceeded in internal/ipc/client.go", obsOther)
+		otherFailure := makeAtomDraft(repo, model.AtomKindFailure, "New timeout failure",
+			"RPC deadline exceeded in internal/ipc/client.go", obsOther)
 		okConflict, err := em.SubmitProposal(
-			[]string{dig.String()}, []string{obsOther},
-			model.ProposalTargetAtom, nil, nil, model.ProposalOpCreate,
-			model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &otherFailure}},
+			[]string{dig.String()}, []string{obsOther}, model.ProposalTargetAtom, nil, nil, model.ProposalOpCreate,
+			model.ProposalPayload{Kind: model.ProposalTargetAtom,
+				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &otherFailure}},
 		)
 		if err != nil || !okConflict {
 			t.Fatalf("expected HistoricalConflict proposal to be accepted as ManualRequired, ok=%v err=%v", okConflict, err)
@@ -1169,29 +954,16 @@ func TestIntraBatchDedupRejectionSuppressionAndDeletionAdmission(t *testing.T) {
 }
 
 func TestExecuteConcurrentRaceSafety(t *testing.T) {
-	st := openTestStore(t)
-	cfgHash := [32]byte{0x99}
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-
-	repo1 := model.NewRepositoryID()
-	repo2 := model.NewRepositoryID()
-	obs1 := makeObsID(0xB1).String()
-	obs2 := makeObsID(0xB2).String()
+	st, cfgHash, cfg := openTestStore(t), [32]byte{0x99}, makeExtractCfg(false, 0)
+	obs := []string{makeObsID(0xB1).String(), makeObsID(0xB2).String()}
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for idx, repo := range []model.RepositoryID{repo1, repo2} {
-			obs := obs1
-			if idx == 1 {
-				obs = obs2
-			}
-			d := makeAtomDraft(repo, model.AtomKindFact, fmt.Sprintf("Repo %d invariant", idx), fmt.Sprintf("Durable repo %d architecture invariant", idx), obs)
+		for idx, repo := range []model.RepositoryID{model.NewRepositoryID(), model.NewRepositoryID()} {
+			d := makeAtomDraft(repo, model.AtomKindFact, fmt.Sprintf("Repo %d invariant", idx),
+				fmt.Sprintf("Durable repo %d architecture invariant", idx), obs[idx])
 			ep := makeClosedEpisode(&repo)
-			dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(88), boolPtr(true), boolPtr(false), []string{obs}, []model.SemanticCandidate{{
-				Kind:        model.CandidateKindAtomProposal,
-				AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d},
-			}})
+			dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(88), boolPtr(true), boolPtr(false),
+				[]string{obs[idx]}, []model.SemanticCandidate{atomCandidate(d)})
 			seedEpisodeAndDigest(t, tx, ep, dig)
 		}
 		return nil
@@ -1199,8 +971,7 @@ func TestExecuteConcurrentRaceSafety(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	client := &fakeSemanticClient{}
-	svc := extract.NewService(st, client, nil, fixedClock(30_000))
+	svc := extract.NewService(st, &fakeSemanticClient{}, nil, fixedClock(30_000))
 	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 30_000)
 	if err != nil || len(jobs) != 2 {
 		t.Fatalf("expected 2 jobs across 2 repos, got %d err=%v", len(jobs), err)
@@ -1231,51 +1002,23 @@ func TestExecuteConcurrentRaceSafety(t *testing.T) {
 }
 
 func TestExecuteSingleHopPendingSkipCorroboration(t *testing.T) {
-	st := openTestStore(t)
-	repo := model.NewRepositoryID()
-	obs1 := makeObsID(0xC1).String()
-	obs2 := makeObsID(0xC2).String()
-	digOld := model.NewSemanticDigestID()
-	cfgHash := [32]byte{0xD1}
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
+	st, repo := openTestStore(t), model.NewRepositoryID()
+	obs1, obs2, digOld := makeObsID(0xC1).String(), makeObsID(0xC2).String(), model.NewSemanticDigestID()
+	cfgHash, cfg := [32]byte{0xD1}, makeExtractCfg(false, 0)
 
 	var pendingProp model.RevisionProposal
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		d := makeAtomDraft(repo, model.AtomKindFact, "WAL checkpoint interval", "SQLite WAL checkpoints every 1000 pages under go-sqlite3", obs1)
-		pendingProp = model.RevisionProposal{
-			ProposalID:         model.NewRevisionProposalID(),
-			ProposalRevisionID: model.NewRevisionID(),
-			TargetKind:         model.ProposalTargetAtom,
-			Operation:          model.ProposalOpCreate,
-			Payload:            model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d}},
-			EvidenceRefs:       codec.NonNilSlice[string]{digOld.String()},
-			SourceCohortRefs:   codec.NonNilSlice[string]{obs1},
-			Eligibility:        model.EligibilityManualRequired,
-			Status:             model.ProposalStatusPending,
-			WaitingOn:          codec.NonNilSlice[model.ProposalWaitingOn]{},
-			CreatedBy:          model.ProposalCreatedByAgent,
-			CreatedAtUS:        5_000,
-		}
-		if err := pendingProp.Seal(); err != nil {
-			return err
-		}
-		row, err := store.ProposalRowFromModel(pendingProp, nil, true, 5_000)
-		if err != nil {
-			return err
-		}
-		if err := tx.UpsertProposal(row); err != nil {
-			return err
-		}
+		d := makeAtomDraft(repo, model.AtomKindFact, "WAL checkpoint interval",
+			"SQLite WAL checkpoints every 1000 pages under go-sqlite3", obs1)
+		pendingProp = seedAtomProposal(t, tx, d, model.ProposalStatusPending, nil, digOld.String(), obs1, 5_000, 5_000, nil)
 
 		ep := makeClosedEpisode(&repo)
-		dDup := makeAtomDraft(repo, model.AtomKindFact, "WAL checkpoint interval", "SQLite WAL checkpoints every 1000 pages under go-sqlite3", obs2)
-		dNew := makeAtomDraft(repo, model.AtomKindConstraint, "go-sqlite3 busy timeout", "Set busy_timeout=5000 on SQLite write connections", obs2)
-		digV2 := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(85), boolPtr(true), boolPtr(false), []string{obs2}, []model.SemanticCandidate{
-			{Kind: model.CandidateKindAtomProposal, AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &dDup}},
-			{Kind: model.CandidateKindAtomProposal, AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &dNew}},
-		})
+		dDup := makeAtomDraft(repo, model.AtomKindFact, "WAL checkpoint interval",
+			"SQLite WAL checkpoints every 1000 pages under go-sqlite3", obs2)
+		dNew := makeAtomDraft(repo, model.AtomKindConstraint, "go-sqlite3 busy timeout",
+			"Set busy_timeout=5000 on SQLite write connections", obs2)
+		digV2 := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(85), boolPtr(true), boolPtr(false),
+			[]string{obs2}, []model.SemanticCandidate{atomCandidate(dDup), atomCandidate(dNew)})
 		seedEpisodeAndDigest(t, tx, ep, digV2)
 		return nil
 	}); err != nil {
@@ -1283,11 +1026,11 @@ func TestExecuteSingleHopPendingSkipCorroboration(t *testing.T) {
 	}
 
 	client := &fakeSemanticClient{
-		reconcileFn: func(_ context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+		reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
+			llm.AssetReconcileOutput, llm.Usage, error,
+		) {
 			return llm.AssetReconcileOutput{
-				Ops: []llm.AssetReconcileOp{
-					{DraftIdx: 1, Action: llm.ReconcileActionAdd},
-				},
+				Ops: []llm.AssetReconcileOp{{DraftIdx: 1, Action: llm.ReconcileActionAdd}},
 			}, llm.Usage{InputTokens: 90, OutputTokens: 30, Calls: 1, WallTimeUS: 600}, nil
 		},
 	}
@@ -1301,22 +1044,14 @@ func TestExecuteSingleHopPendingSkipCorroboration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Execute single-hop: %v", err)
 	}
-	if client.reconcileCalls.Load() != 1 {
-		t.Fatalf("expected 1 reconcile call on single-hop digest, got %d", client.reconcileCalls.Load())
-	}
-	if out.CreatedProposals != 2 {
-		t.Fatalf("expected 2 applied proposals (1 pending skip corroboration + 1 new Add), got %d", out.CreatedProposals)
-	}
-	if len(out.CorroboratedProposals) != 1 || out.CorroboratedProposals[0].ProposalID != pendingProp.ProposalID {
-		t.Fatalf("expected pendingProp corroborated by >=0.72 omitted-op auto-skip, got %+v", out.CorroboratedProposals)
+	if client.reconcileCalls.Load() != 1 || out.CreatedProposals != 2 ||
+		len(out.CorroboratedProposals) != 1 || out.CorroboratedProposals[0].ProposalID != pendingProp.ProposalID {
+		t.Fatalf("unexpected single-hop outcome: calls=%d out=%+v", client.reconcileCalls.Load(), out)
 	}
 	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
 		cur, err := extract.LoadCurrentProposal(rx, pendingProp.ProposalID)
-		if err != nil || cur == nil {
-			t.Fatalf("load corroborated pending proposal: %v", err)
-		}
-		if len(cur.EvidenceRefs) != 2 || cur.ReviewReason == nil || *cur.ReviewReason != extract.Kind {
-			t.Fatalf("expected merged evidence_refs=2 and review_reason=%s, got ev=%v reason=%v", extract.Kind, cur.EvidenceRefs, cur.ReviewReason)
+		if err != nil || cur == nil || len(cur.EvidenceRefs) != 2 || cur.ReviewReason == nil || *cur.ReviewReason != extract.Kind {
+			t.Fatalf("unexpected corroborated pending proposal: %+v err=%v", cur, err)
 		}
 		return nil
 	}); err != nil {
@@ -1325,57 +1060,46 @@ func TestExecuteSingleHopPendingSkipCorroboration(t *testing.T) {
 }
 
 func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
-	setupFixture := func(t *testing.T) (*store.Store, config.Config, [32]byte, store.Job) {
+	setupFixture := func(t *testing.T) (*store.Store, config.Config, store.Job) {
 		t.Helper()
-		st := openTestStore(t)
-		repo := model.NewRepositoryID()
-		obs2 := makeObsID(0xE2).String()
-		cfgHash := [32]byte{0xE9}
-		cfg := config.DefaultConfig()
-		cfg.Llm.Enabled = true
-		cfg.Llm.Model = "test-model"
-
+		st, repo, obs2 := openTestStore(t), model.NewRepositoryID(), makeObsID(0xE2).String()
+		cfgHash, cfg := [32]byte{0xE9}, makeExtractCfg(false, 0)
 		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 			seedActiveAtomWithPredicate(t, tx, repo, model.AtomKindFact, "retry policy", "requires",
 				"Use bounded exponential retry backoff on transient errors", 10_000, makeObsID(0xE1))
-
 			ep := makeClosedEpisode(&repo)
 			draft := makeAtomDraft(repo, model.AtomKindFact, "retry policy",
 				"Use bounded exponential retry backoff on transient errors in workers", obs2)
-			cands := []model.SemanticCandidate{{
-				Kind:        model.CandidateKindAtomProposal,
-				AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
-			}}
-			dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(88), boolPtr(true), boolPtr(false), []string{obs2}, cands)
+			dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(88), boolPtr(true), boolPtr(false),
+				[]string{obs2}, []model.SemanticCandidate{atomCandidate(draft)})
 			seedEpisodeAndDigest(t, tx, ep, dig)
 			return nil
 		}); err != nil {
 			t.Fatal(err)
 		}
-
-		svc := extract.NewService(st, &fakeSemanticClient{}, nil, fixedClock(20_000))
-		jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
+		jobs, err := extract.NewService(st, &fakeSemanticClient{}, nil, fixedClock(20_000)).PlanJobs(
+			context.Background(), cfg, cfgHash, time.Minute, 4, 20_000,
+		)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
 		}
-		return st, cfg, cfgHash, jobs[0]
+		return st, cfg, jobs[0]
 	}
 
 	t.Run("MidHTTPCancelAndDeadlineExceededNeverWrapIntoBaseConflict", func(t *testing.T) {
 		for _, wantErr := range []error{context.Canceled, context.DeadlineExceeded} {
-			st, cfg, _, job := setupFixture(t)
+			st, cfg, job := setupFixture(t)
 			callCtx, cancel := context.WithCancel(context.Background())
 			if errors.Is(wantErr, context.DeadlineExceeded) {
 				cancel()
-				var dCancel context.CancelFunc
-				callCtx, dCancel = context.WithDeadline(context.Background(), time.Now().Add(250*time.Millisecond))
-				defer dCancel()
-			} else {
-				defer cancel()
+				callCtx, cancel = context.WithDeadline(context.Background(), time.Now().Add(250*time.Millisecond))
 			}
+			defer cancel()
 
 			client := &fakeSemanticClient{
-				reconcileFn: func(ctx context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+				reconcileFn: func(ctx context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (
+					llm.AssetReconcileOutput, llm.Usage, error,
+				) {
 					if errors.Is(wantErr, context.Canceled) {
 						cancel()
 						return llm.AssetReconcileOutput{}, llm.Usage{}, context.Canceled
@@ -1384,72 +1108,62 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 					return llm.AssetReconcileOutput{}, llm.Usage{}, llm.ErrTimeout
 				},
 			}
-			svc := extract.NewService(st, client, nil, fixedClock(20_000))
-			_, err := svc.Execute(callCtx, job, cfg, 21_000, nil)
-			if !errors.Is(err, wantErr) {
-				t.Fatalf("expected %v, got %v", wantErr, err)
-			}
-			if errors.Is(err, extract.ErrBaseConflict) {
-				t.Fatalf("%v must NOT be wrapped into ErrBaseConflict: %v", wantErr, err)
+			_, err := extract.NewService(st, client, nil, fixedClock(20_000)).Execute(callCtx, job, cfg, 21_000, nil)
+			if !errors.Is(err, wantErr) || errors.Is(err, extract.ErrBaseConflict) {
+				t.Fatalf("expected raw %v without ErrBaseConflict, got %v", wantErr, err)
 			}
 		}
 	})
 
 	t.Run("PostHTTPAdmissionCancelReturnsContextCanceled", func(t *testing.T) {
-		st, cfg, _, job := setupFixture(t)
+		st, cfg, job := setupFixture(t)
 		callCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-
 		client := &fakeSemanticClient{
-			reconcileFn: func(_ context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+			reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
+				llm.AssetReconcileOutput, llm.Usage, error,
+			) {
 				cancel()
-				return llm.AssetReconcileOutput{Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}}}, llm.Usage{Calls: 1}, nil
+				return llm.AssetReconcileOutput{Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}}},
+					llm.Usage{Calls: 1}, nil
 			},
 		}
-		svc := extract.NewService(st, client, nil, fixedClock(20_000))
-		_, err := svc.Execute(callCtx, job, cfg, 21_000, func(ctx context.Context, _ []string) error { return ctx.Err() })
+		_, err := extract.NewService(st, client, nil, fixedClock(20_000)).Execute(
+			callCtx, job, cfg, 21_000, func(ctx context.Context, _ []string) error { return ctx.Err() },
+		)
 		if !errors.Is(err, context.Canceled) || errors.Is(err, extract.ErrBaseConflict) {
 			t.Fatalf("expected raw context.Canceled on post-HTTP admission, got %v", err)
 		}
 	})
 
 	t.Run("StaleAttemptCannotOverwriteReclaimedLiveJob", func(t *testing.T) {
-		st, cfg, _, baseJob := setupFixture(t)
-		workerA := baseJob
-		workerA.State = "leased"
-		workerA.Attempt = 2
-		leaseA := int64(60_000_000)
-		workerA.LeaseUntilUS = &leaseA
-
+		st, cfg, baseJob := setupFixture(t)
+		workerA, leaseA, leaseB := baseJob, int64(60_000_000), int64(120_000_000)
+		workerA.State, workerA.Attempt, workerA.LeaseUntilUS = "leased", 2, &leaseA
 		liveWorkerB := workerA
-		liveWorkerB.Attempt = 4
-		leaseB := int64(120_000_000)
-		liveWorkerB.LeaseUntilUS = &leaseB
+		liveWorkerB.Attempt, liveWorkerB.LeaseUntilUS = 4, &leaseB
 
-		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-			return tx.UpsertJob(workerA)
-		}); err != nil {
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(workerA) }); err != nil {
 			t.Fatal(err)
 		}
-
 		client := &fakeSemanticClient{
-			reconcileFn: func(_ context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
+			reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
+				llm.AssetReconcileOutput, llm.Usage, error,
+			) {
 				if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 					return tx.UpsertJob(liveWorkerB)
 				}); err != nil {
 					t.Errorf("seed liveWorkerB: %v", err)
 				}
-				return llm.AssetReconcileOutput{
-					Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}},
-				}, llm.Usage{InputTokens: 80, OutputTokens: 20, Calls: 1}, nil
+				return llm.AssetReconcileOutput{Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}}},
+					llm.Usage{InputTokens: 80, OutputTokens: 20, Calls: 1}, nil
 			},
 		}
-		svc := extract.NewService(st, client, nil, fixedClock(20_000))
-		_, err := svc.Execute(context.Background(), workerA, cfg, 21_000, nil)
-		if !errors.Is(err, extract.ErrBaseConflict) {
+		if _, err := extract.NewService(st, client, nil, fixedClock(20_000)).Execute(
+			context.Background(), workerA, cfg, 21_000, nil,
+		); !errors.Is(err, extract.ErrBaseConflict) {
 			t.Fatalf("expected ErrBaseConflict for stale worker A, got %v", err)
 		}
-
 		if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
 			got, err := rx.GetJob(workerA.JobID)
 			if err != nil {
@@ -1458,12 +1172,8 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 			if got.State != "leased" || got.Attempt != 4 || got.LeaseUntilUS == nil || *got.LeaseUntilUS != leaseB {
 				t.Fatalf("stale worker A clobbered live Worker B: state=%q attempt=%d lease=%v", got.State, got.Attempt, got.LeaseUntilUS)
 			}
-			items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences})
-			if err != nil {
-				return err
-			}
-			if len(items) != 0 {
-				t.Fatalf("stale worker A must commit 0 proposals, got %d", len(items))
+			if items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences}); err != nil || len(items) != 0 {
+				t.Fatalf("stale worker A must commit 0 proposals, got len=%d err=%v", len(items), err)
 			}
 			return nil
 		}); err != nil {

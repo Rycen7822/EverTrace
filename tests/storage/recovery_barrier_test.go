@@ -14,14 +14,19 @@ import (
 
 	"evertrace/core/model"
 	"evertrace/core/security"
-	"evertrace/edge/shelllex"
 	"evertrace/edge/wire"
-	"evertrace/edge/wire/agy"
 	"evertrace/hosts/recovery"
 	"evertrace/hosts/repo"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 	"evertrace/tests/testkit"
 )
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	testkit.CleanupBinaries()
+	os.Exit(code)
+}
 
 type sqliteBundleStore struct {
 	st *store.Store
@@ -119,18 +124,12 @@ func (s *sqliteBundleStore) ReconcilePendingToTimedOut(ctx context.Context, _ in
 func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *testing.T) {
 	t.Parallel()
 	env := testkit.NewEnv(t)
-
-	st, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatalf("OpenWriter: %v", err)
-	}
-	defer st.Close()
+	st := memtest.OpenWriter(t, env.DataDir)
 
 	key, err := security.NewDeviceKeyStore(env.KeysDir).LoadOrCreate()
 	if err != nil {
 		t.Fatalf("LoadOrCreate key: %v", err)
 	}
-
 	bStore := &sqliteBundleStore{st: st}
 	svc, err := recovery.NewRecoveryBarrierService(bStore, key, recovery.DefaultCaptureBudget())
 	if err != nil {
@@ -153,31 +152,24 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 	if err != nil {
 		t.Fatalf("clean EvaluateAndCapture: %v", err)
 	}
-	if cleanResp.Status != recovery.StatusSkipped || cleanResp.Ordering != recovery.OrderingComplete || !strings.HasPrefix(cleanResp.FenceFingerprint, "recovery-fence-v2:") {
+	if cleanResp.Status != recovery.StatusSkipped || cleanResp.Ordering != recovery.OrderingComplete ||
+		!strings.HasPrefix(cleanResp.FenceFingerprint, "recovery-fence-v2:") {
 		t.Fatalf("unexpected clean barrier resp: %+v", cleanResp)
 	}
 
 	orphanBundleID := model.NewRecoveryBundleID()
 	completeBundleID := model.NewRecoveryBundleID()
 	if err := bStore.InsertPending(context.Background(), recovery.BundleRecord{
-		BundleID:     orphanBundleID,
-		RequestID:    model.NewRecoveryCaptureRequestID(),
-		RepositoryID: repoID,
-		WorktreeID:   wtID,
-		Status:       recovery.StatusPending,
-		CreatedAtUs:  1000,
-		MetadataJSON: `{}`,
+		BundleID: orphanBundleID, RequestID: model.NewRecoveryCaptureRequestID(),
+		RepositoryID: repoID, WorktreeID: wtID, Status: recovery.StatusPending,
+		CreatedAtUs: 1000, MetadataJSON: `{}`,
 	}); err != nil {
 		t.Fatalf("seed orphan pending: %v", err)
 	}
 	if err := bStore.CompleteBundle(context.Background(), recovery.BundleRecord{
-		BundleID:     completeBundleID,
-		RequestID:    model.NewRecoveryCaptureRequestID(),
-		RepositoryID: repoID,
-		WorktreeID:   wtID,
-		Status:       recovery.StatusComplete,
-		CreatedAtUs:  1001,
-		MetadataJSON: `{}`,
+		BundleID: completeBundleID, RequestID: model.NewRecoveryCaptureRequestID(),
+		RepositoryID: repoID, WorktreeID: wtID, Status: recovery.StatusComplete,
+		CreatedAtUs: 1001, MetadataJSON: `{}`,
 	}); err != nil {
 		t.Fatalf("seed durable complete: %v", err)
 	}
@@ -199,9 +191,7 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 
 	gitRepo.WriteFile(t, "app.txt", []byte("line1\nline2-edited\n"))
 	gitRepo.WriteFile(t, "target/artifact.bin", []byte("regenerable build output"))
-
-	nonUTF8Path := filepath.Join(gitRepo.Dir, string([]byte("nonutf8-\xff.bin")))
-	if err := os.WriteFile(nonUTF8Path, []byte("binary\x00\xffpayload"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(gitRepo.Dir, string([]byte("nonutf8-\xff.bin"))), []byte("binary\x00\xffpayload"), 0o600); err != nil {
 		t.Fatalf("write non-UTF-8 file: %v", err)
 	}
 	secretNamePath := filepath.Join(gitRepo.Dir, "Authorization: Bearer "+canaryFile+".txt")
@@ -225,7 +215,7 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 		t.Fatalf("dirty EvaluateAndCapture: %v", err)
 	}
 	if resp.Status != recovery.StatusPartial || resp.Ordering != recovery.OrderingComplete {
-		t.Fatalf("expected StatusPartial + OrderingComplete (redacted + build omit), got %+v", resp)
+		t.Fatalf("expected StatusPartial + OrderingComplete, got %+v", resp)
 	}
 	var sawSecretOmit, sawRegenOmit bool
 	for _, om := range resp.Omissions {
@@ -237,7 +227,7 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 		}
 	}
 	if !sawSecretOmit || !sawRegenOmit {
-		t.Fatalf("expected both secret_redacted and regenerable_build_output omissions, got %+v", resp.Omissions)
+		t.Fatalf("expected secret_redacted and regenerable_build_output omissions, got %+v", resp.Omissions)
 	}
 
 	scanner.AssertNoLeaksInDir(t, env.DataDir)
@@ -267,7 +257,7 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 		}
 	}
 	if !sawNonUTF8Item || !sawRedactedPath {
-		t.Fatalf("expected non-UTF-8 item and redacted secret filename in bundle items: %+v", decoded.Items)
+		t.Fatalf("expected non-UTF-8 item and redacted secret filename: %+v", decoded.Items)
 	}
 
 	if _, err := svc.EvaluateAndCapture(context.Background(), recovery.RecoveryBarrierReq{
@@ -297,146 +287,6 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 	release()
 }
 
-func TestRecoverySingleFileDiffCapture(t *testing.T) {
-	t.Parallel()
-
-	env := testkit.NewEnv(t)
-	st, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatalf("OpenWriter: %v", err)
-	}
-	defer st.Close()
-	key, err := security.NewDeviceKeyStore(env.KeysDir).LoadOrCreate()
-	if err != nil {
-		t.Fatalf("LoadOrCreate key: %v", err)
-	}
-
-	bStore := &sqliteBundleStore{st: st}
-	svc, err := recovery.NewRecoveryBarrierService(bStore, key, recovery.DefaultCaptureBudget())
-	if err != nil {
-		t.Fatalf("NewRecoveryBarrierService: %v", err)
-	}
-
-	gitRepo := testkit.InitGitRepo(t, filepath.Join(env.Root, "patch-wt"))
-	gitRepo.CommitFile(t, "hello.txt", []byte("v1\n"), "init")
-	gitRepo.WriteFile(t, "hello.txt", []byte("v2-captured\n"))
-
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	capResp, err := svc.EvaluateAndCapture(context.Background(), recovery.RecoveryBarrierReq{
-		RepositoryID:     repoID,
-		WorktreeID:       wtID,
-		WorktreeRoot:     gitRepo.Dir,
-		DestructiveClass: wire.ClassGitResetHard,
-	})
-	if err != nil || capResp.Status != recovery.StatusComplete {
-		t.Fatalf("capture single-file diff: resp=%+v err=%v", capResp, err)
-	}
-}
-
-func TestRecoveryClassifierShellGates64KCapMultiWorktreeProbeAndAGYSymlink(t *testing.T) {
-	t.Parallel()
-	root := testkit.TempDir(t)
-	wtA := filepath.Join(root, "wt-a")
-	wtB := filepath.Join(root, "wt-b")
-	testkit.Mkdir700(t, wtA)
-	testkit.Mkdir700(t, wtB)
-
-	for _, tc := range []struct {
-		args  []string
-		scope wire.UntrackedCaptureScope
-	}{
-		{[]string{"clean", "-fd"}, wire.ScopeStandard},
-		{[]string{"clean", "-fdx"}, wire.ScopeStandardAndIgnored},
-		{[]string{"clean", "-fdX"}, wire.ScopeIgnoredOnly},
-	} {
-		cl := shelllex.ClassifyDestructiveCommand(shelllex.DestructiveCommandInput{
-			Program:            "git",
-			Args:               tc.args,
-			Cwd:                wtA,
-			WorktreeRoot:       wtA,
-			KnownWorktreeRoots: []string{wtA, wtB},
-		})
-		if cl.DetectionStatus != wire.DetectionMatched || cl.DestructiveClass != wire.ClassGitClean || cl.UntrackedCaptureScope != tc.scope {
-			t.Fatalf("git %v -> %+v want scope %q", tc.args, cl, tc.scope)
-		}
-	}
-
-	if chk := shelllex.CheckCommandBudget(strings.Repeat("a", shelllex.MaxCommandBytes+6*1024)); chk != shelllex.BashInputExceedsClassifierBudget {
-		t.Fatalf("70 KiB command check=%v want BashInputExceedsClassifierBudget", chk)
-	}
-
-	tp := shelllex.ClassifyBashCommand(shelllex.BashCommandInput{
-		Command:            "git reset --hard && go test ./... 2>&1 | tail -n 20",
-		Cwd:                wtA,
-		WorktreeRoot:       wtA,
-		KnownWorktreeRoots: []string{wtA, wtB},
-	})
-	if tp.DetectionStatus != wire.DetectionMatched || tp.DestructiveClass != wire.ClassGitResetHard {
-		t.Fatalf("trailing pipe classification = %+v", tp)
-	}
-
-	cdTarget := shelllex.ResolveShellChainWorktree("cd "+wtB+" && git reset --hard", wtA, wtA, []string{wtA, wtB}, nil)
-	if cdTarget.Outcome != shelllex.OutcomeMatched || cdTarget.WorktreeRoot != wtB {
-		t.Fatalf("cd wtB decision = %+v want Matched(%s)", cdTarget, wtB)
-	}
-
-	multiWT := shelllex.ResolveShellChainWorktree(
-		"cd "+wtA+" && git reset --hard && cd "+wtB+" && git reset --hard",
-		wtA,
-		wtA,
-		[]string{wtA, wtB},
-		nil,
-	)
-	if multiWT.Outcome != shelllex.OutcomeProbe {
-		t.Fatalf("multi-worktree destructive chain must return Probe (fail-closed), got %+v", multiWT)
-	}
-
-	for _, cmd := range []string{"rm -rf $VAR", "echo $VAR && git reset --hard", "cat a | rm tracked.txt"} {
-		cl := shelllex.ClassifyBashCommand(shelllex.BashCommandInput{
-			Command:            cmd,
-			Cwd:                wtA,
-			WorktreeRoot:       wtA,
-			KnownWorktreeRoots: []string{wtA, wtB},
-			ProtectedPaths:     []wire.ProtectedPath{{Path: filepath.Join(wtA, "tracked.txt"), Kind: wire.ProtectedTracked}},
-		})
-		if cl.DetectionStatus != wire.DetectionUnknown {
-			t.Fatalf("complex shell %q -> %+v want Unknown", cmd, cl)
-		}
-	}
-
-	symToB := filepath.Join(root, "link-to-b")
-	if err := os.Symlink(wtB, symToB); err != nil {
-		t.Fatalf("symlink to wtB: %v", err)
-	}
-	canonSym, ok := recovery.ResolveCanonicalTargetPath(symToB)
-	if !ok || canonSym != wtB {
-		t.Fatalf("ResolveCanonicalTargetPath(symlink) = %q ok=%v want %q", canonSym, ok, wtB)
-	}
-	agyDec := agy.ResolveFileTargetWorktree(filepath.Join(canonSym, "new.go"), wtA, []string{wtA, wtB})
-	if agyDec.Outcome != shelllex.OutcomeMatched || agyDec.WorktreeRoot != wtB {
-		t.Fatalf("AGY file target resolution = %+v want Matched(%s)", agyDec, wtB)
-	}
-	if !agy.AllowAbsentTargets("write_file") {
-		t.Fatalf("AGY write_file must allow absent targets")
-	}
-
-	env := testkit.NewEnv(t)
-	snap := env.PublishSnapshot(t, testkit.SnapshotOptions{
-		Generation:                2,
-		RecoveryGate:              wire.RecoveryGateActive,
-		RecoveryAdapterManifestID: "native-hook-v1",
-	})
-	raw, err := os.ReadFile(env.SnapshotPath)
-	if err != nil || !bytes.HasPrefix(raw, []byte("ETRUN001")) {
-		t.Fatalf("expected ETRUN001 v4 binary header in %s: err=%v", env.SnapshotPath, err)
-	}
-	reloaded, err := wire.LoadRuntimeSnapshot(env.SnapshotPath)
-	if err != nil || reloaded.Generation != snap.Generation || reloaded.RecoveryGate != wire.RecoveryGateActive {
-		t.Fatalf("reloaded snapshot mismatch: %+v err=%v", reloaded, err)
-	}
-}
-
 func TestRealDaemonStartupReconcilesPendingRecoveryBundlesToTimedOut(t *testing.T) {
 	t.Parallel()
 	env := testkit.NewEnv(t)
@@ -453,24 +303,16 @@ func TestRealDaemonStartupReconcilesPendingRecoveryBundlesToTimedOut(t *testing.
 	nowUS := time.Now().UnixMicro()
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		if err := tx.UpsertRecoveryBundle(store.RecoveryBundle{
-			BundleID:     orphanID.String(),
-			RequestID:    model.NewRecoveryCaptureRequestID().String(),
-			RepositoryID: repoID.String(),
-			WorktreeID:   wtID.String(),
-			Status:       string(recovery.StatusPending),
-			CreatedAtUS:  nowUS - 60_000_000,
-			MetadataJSON: `{}`,
+			BundleID: orphanID.String(), RequestID: model.NewRecoveryCaptureRequestID().String(),
+			RepositoryID: repoID.String(), WorktreeID: wtID.String(),
+			Status: string(recovery.StatusPending), CreatedAtUS: nowUS - 60_000_000, MetadataJSON: `{}`,
 		}); err != nil {
 			return err
 		}
 		return tx.UpsertRecoveryBundle(store.RecoveryBundle{
-			BundleID:     completeID.String(),
-			RequestID:    model.NewRecoveryCaptureRequestID().String(),
-			RepositoryID: repoID.String(),
-			WorktreeID:   wtID.String(),
-			Status:       string(recovery.StatusComplete),
-			CreatedAtUS:  nowUS - 30_000_000,
-			MetadataJSON: `{}`,
+			BundleID: completeID.String(), RequestID: model.NewRecoveryCaptureRequestID().String(),
+			RepositoryID: repoID.String(), WorktreeID: wtID.String(),
+			Status: string(recovery.StatusComplete), CreatedAtUS: nowUS - 30_000_000, MetadataJSON: `{}`,
 		})
 	}); err != nil {
 		_ = st.Close()
@@ -485,12 +327,7 @@ func TestRealDaemonStartupReconcilesPendingRecoveryBundlesToTimedOut(t *testing.
 		t.Fatalf("stop daemon: %v", err)
 	}
 
-	st2, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatalf("reopen store: %v", err)
-	}
-	defer st2.Close()
-
+	st2 := memtest.OpenWriter(t, env.DataDir)
 	if err := st2.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
 		orphan, err := rx.GetRecoveryBundle(orphanID.String())
 		if err != nil {

@@ -22,25 +22,16 @@ import (
 )
 
 type fakeSemanticClient struct {
+	llm.SemanticClient
 	mu           sync.Mutex
-	distillFn    func(ctx context.Context, in llm.ProcedureDistillInput, maxOut uint64, admit llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error)
+	distillFn    func(context.Context, llm.ProcedureDistillInput, uint64, llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error)
 	distillCalls atomic.Int32
 	lastInput    *llm.ProcedureDistillInput
 }
 
-func (f *fakeSemanticClient) DetectSessionBoundaries(context.Context, llm.BoundaryInput, uint64, llm.AdmissionFunc) (llm.BoundaryDecision, llm.Usage, error) {
-	return llm.BoundaryDecision{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) CompressToolChunk(context.Context, []llm.ToolPreCompressItem, llm.AdmissionFunc) ([]llm.CompressedToolItem, llm.Usage, error) {
-	return nil, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) DeriveEpisodeSummary(context.Context, llm.EpisodeTrajectoryInput, llm.AdmissionFunc) (llm.EpisodeSummary, llm.Usage, error) {
-	return llm.EpisodeSummary{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) ReconcileAssets(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (llm.AssetReconcileOutput, llm.Usage, error) {
-	return llm.AssetReconcileOutput{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) DistillProcedures(ctx context.Context, in llm.ProcedureDistillInput, maxOut uint64, admit llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+func (f *fakeSemanticClient) DistillProcedures(
+	ctx context.Context, in llm.ProcedureDistillInput, maxOut uint64, admit llm.AdmissionFunc,
+) (llm.ProcedureDistillOutput, llm.Usage, error) {
 	f.distillCalls.Add(1)
 	f.mu.Lock()
 	inCopy := in
@@ -55,15 +46,6 @@ func (f *fakeSemanticClient) DistillProcedures(ctx context.Context, in llm.Proce
 		return f.distillFn(ctx, in, maxOut, admit)
 	}
 	return llm.ProcedureDistillOutput{}, llm.Usage{InputTokens: 200, OutputTokens: 80, Calls: 1, WallTimeUS: 1500}, nil
-}
-func (f *fakeSemanticClient) CleanupDeepDream(context.Context, llm.DeepDreamCleanupInput, llm.AdmissionFunc) (llm.DeepDreamCleanupOutput, llm.Usage, error) {
-	return llm.DeepDreamCleanupOutput{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) InspectDeepDreamActive(context.Context, llm.DeepDreamActiveInput, llm.AdmissionFunc) (llm.DeepDreamActiveOutput, llm.Usage, error) {
-	return llm.DeepDreamActiveOutput{}, llm.Usage{}, errors.New("unexpected call")
-}
-func (f *fakeSemanticClient) EvaluateDeepSearch(context.Context, llm.DeepSearchRewriteInput, uint64, llm.AdmissionFunc) (llm.DeepSearchRewriteDecision, llm.Usage, error) {
-	return llm.DeepSearchRewriteDecision{}, llm.Usage{}, errors.New("unexpected call")
 }
 func (f *fakeSemanticClient) CooldownRemaining(string) time.Duration { return 0 }
 func (f *fakeSemanticClient) ResetCircuitForReload(...string)        {}
@@ -97,12 +79,23 @@ func openTestStore(t *testing.T) *store.Store {
 	return st
 }
 
+func makeDistillCfg(embed bool) config.Config {
+	cfg := config.DefaultConfig()
+	cfg.Llm.Enabled = true
+	cfg.Llm.Model = "test-model"
+	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
+	if embed {
+		cfg.Embedding.Enabled = true
+		cfg.Embedding.Model = "embed-test"
+		cfg.Embedding.Dimensions = 4
+	}
+	return cfg
+}
+
 func leaseTestJob(t *testing.T, st *store.Store, job store.Job) store.Job {
 	t.Helper()
 	job.State = "leased"
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(job)
-	}); err != nil {
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(job) }); err != nil {
 		t.Fatalf("leaseTestJob(%s): %v", job.JobID, err)
 	}
 	return job
@@ -110,15 +103,37 @@ func leaseTestJob(t *testing.T, st *store.Store, job store.Job) store.Job {
 
 func makeObsID(idx uint16) model.SourceObservationID {
 	var d [32]byte
-	d[30] = byte(idx >> 8)
-	d[31] = byte(idx & 0xff)
-	d[0] = 0xAA
+	d[0], d[30], d[31] = 0xAA, byte(idx>>8), byte(idx&0xff)
 	return model.SourceObservationIDFromDigest(d)
 }
 
 func strPtr(s string) *string { return &s }
 func boolPtr(b bool) *bool    { return &b }
-func u8Ptr(v uint8) *uint8    { return &v }
+
+func makeDistillAddFn(
+	title string, digIDs []model.SemanticDigestID, obsRefs []string, usage llm.Usage, before func(),
+) func(context.Context, llm.ProcedureDistillInput, uint64, llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+	digStrs := make([]string, len(digIDs))
+	for i, id := range digIDs {
+		digStrs[i] = id.String()
+	}
+	return func(context.Context, llm.ProcedureDistillInput, uint64, llm.AdmissionFunc) (
+		llm.ProcedureDistillOutput, llm.Usage, error,
+	) {
+		if before != nil {
+			before()
+		}
+		proc := sampleProcedureContent(title)
+		return llm.ProcedureDistillOutput{
+			Ops: []llm.ProcedureDistillationOp{{
+				Action:            llm.DistillActionAdd,
+				SupportingDigests: digStrs,
+				SupportingRefs:    obsRefs,
+				Procedure:         &proc,
+			}},
+		}, usage, nil
+	}
+}
 
 func sampleProcedureContent(title string) llm.ProviderProcedureContent {
 	return llm.ProviderProcedureContent{
@@ -155,13 +170,8 @@ func sampleProcedureContent(title string) llm.ProviderProcedureContent {
 }
 
 func seedSignalDigest(
-	t *testing.T,
-	st *store.Store,
-	repo model.RepositoryID,
-	score uint8,
-	label, insight, approach string,
-	obsRefs []string,
-	createdAtUS int64,
+	t *testing.T, st *store.Store, repo model.RepositoryID, score uint8,
+	label, insight, approach string, obsRefs []string, createdAtUS int64,
 ) (model.WorkEpisode, model.SemanticDigest) {
 	t.Helper()
 	sortedObs := slices.Clone(obsRefs)
@@ -177,64 +187,38 @@ func seedSignalDigest(
 		WorkstreamID:         model.NewWorkstreamID(),
 		RepositoryInstanceID: &repo,
 		PhaseContract: model.PhaseContract{
-			LocalGoal:               label,
-			PhaseKind:               model.PhaseVerify,
-			PhaseLabel:              label,
-			PrimaryTargets:          codec.NonNilSlice[string]{},
-			EntryConditions:         codec.NonNilSlice[string]{},
-			AcceptanceBoundary:      "verified",
-			ExpectedStateTransition: "done",
+			LocalGoal: label, PhaseKind: model.PhaseVerify, PhaseLabel: label,
+			PrimaryTargets: codec.NonNilSlice[string]{}, EntryConditions: codec.NonNilSlice[string]{},
+			AcceptanceBoundary: "verified", ExpectedStateTransition: "done",
 		},
-		LifecycleStatus:       model.EpisodeClosed,
-		BoundaryStatus:        model.BoundaryConfirmed,
-		SourceWatermark:       1,
-		SemanticWatermark:     1,
-		ConfirmationWatermark: 1,
-		SessionIDs:            codec.NonNilSlice[string]{"s1"},
-		OpenLoops:             codec.NonNilSlice[string]{},
+		LifecycleStatus: model.EpisodeClosed, BoundaryStatus: model.BoundaryConfirmed,
+		SourceWatermark: 1, SemanticWatermark: 1, ConfirmationWatermark: 1,
+		SessionIDs: codec.NonNilSlice[string]{"s1"}, OpenLoops: codec.NonNilSlice[string]{},
 		SemanticDigestRefs:    codec.NonNilSlice[string]{digID.String()},
 		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{},
 	}
 
-	epID := ep.EpisodeID
-	epRev := ep.RevisionID
-	taskID := ep.TaskID
-	wm := uint64(1)
+	epID, epRev, taskID, wm := ep.EpisodeID, ep.RevisionID, ep.TaskID, uint64(1)
 	digest := model.SemanticDigest{
-		SemanticDigestID:             digID,
-		EpisodeID:                    &epID,
-		EpisodeRevisionID:            &epRev,
-		TaskID:                       &taskID,
-		RepositoryID:                 &repo,
-		FromWatermark:                0,
-		ToWatermark:                  1,
-		EpisodeSourceWatermark:       &wm,
-		EpisodeConfirmationWatermark: &wm,
-		Trigger:                      model.DigestTriggerEpisodeFinal,
-		SelectedDirectRefs:           codec.NonNilSlice[string](sortedObs),
+		SemanticDigestID: digID, EpisodeID: &epID, EpisodeRevisionID: &epRev,
+		TaskID: &taskID, RepositoryID: &repo, FromWatermark: 0, ToWatermark: 1,
+		EpisodeSourceWatermark: &wm, EpisodeConfirmationWatermark: &wm,
+		Trigger: model.DigestTriggerEpisodeFinal, SelectedDirectRefs: codec.NonNilSlice[string](sortedObs),
 		Application: model.SemanticDigestApplication{
-			ProgressDelta:     codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			DecisionDelta:     codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			FailedRoutes:      codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			ResolvedItems:     codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			OpenLoops:         codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			OutcomeDelta:      codec.NonNilSlice[model.SemanticStructuredDelta]{},
-			Omissions:         codec.NonNilSlice[model.SemanticOmission]{},
-			Candidates:        codec.NonNilSlice[model.SemanticCandidate]{},
-			Completeness:      model.CompletenessComplete,
-			Approach:          &approach,
-			KeyInsight:        &insight,
-			OutcomeScore:      &score,
-			HasExploration:    boolPtr(true),
-			HasUserCorrection: boolPtr(false),
+			ProgressDelta: codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			DecisionDelta: codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			FailedRoutes:  codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			ResolvedItems: codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			OpenLoops:     codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			OutcomeDelta:  codec.NonNilSlice[model.SemanticStructuredDelta]{},
+			Omissions:     codec.NonNilSlice[model.SemanticOmission]{},
+			Candidates:    codec.NonNilSlice[model.SemanticCandidate]{},
+			Completeness:  model.CompletenessComplete, Approach: &approach, KeyInsight: &insight,
+			OutcomeScore: &score, HasExploration: boolPtr(true), HasUserCorrection: boolPtr(false),
 		},
-		ModelID:             "test-model",
-		PromptHash:          [32]byte{1},
-		SchemaVersion:       model.SingleHopSchemaVersion,
-		AlgorithmRevision:   llm.JobKindSemanticSynthesis,
-		EffectiveConfigHash: [32]byte{2},
-		Status:              model.DigestStatusLLMEnriched,
-		CreatedAtUS:         createdAtUS,
+		ModelID: "test-model", PromptHash: [32]byte{1}, SchemaVersion: model.SingleHopSchemaVersion,
+		AlgorithmRevision: llm.JobKindSemanticSynthesis, EffectiveConfigHash: [32]byte{2},
+		Status: model.DigestStatusLLMEnriched, CreatedAtUS: createdAtUS,
 	}
 	fp, err := digest.RecomputeJobFingerprint()
 	if err != nil {
@@ -245,39 +229,21 @@ func seedSignalDigest(
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		epBytes, _ := codec.MarshalCanonical(ep)
 		digBytes, _ := codec.MarshalCanonical(digest)
-		repoStr := repo.String()
-		taskStr := ep.TaskID.String()
-		epIDStr := ep.EpisodeID.String()
+		repoStr, taskStr, epIDStr := repo.String(), ep.TaskID.String(), ep.EpisodeID.String()
 		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-			RevisionID:        ep.RevisionID.String(),
-			EpisodeID:         epIDStr,
-			IsCurrent:         true,
-			TaskID:            taskStr,
-			WorkstreamID:      ep.WorkstreamID.String(),
-			RepositoryID:      &repoStr,
-			LifecycleStatus:   string(ep.LifecycleStatus),
-			BoundaryStatus:    string(ep.BoundaryStatus),
-			SourceWatermark:   1,
-			SemanticWatermark: 1,
-			OccurredAtUS:      createdAtUS,
-			IngestedAtUS:      createdAtUS,
-			PayloadJSON:       string(epBytes),
+			RevisionID: ep.RevisionID.String(), EpisodeID: epIDStr, IsCurrent: true,
+			TaskID: taskStr, WorkstreamID: ep.WorkstreamID.String(), RepositoryID: &repoStr,
+			LifecycleStatus: string(ep.LifecycleStatus), BoundaryStatus: string(ep.BoundaryStatus),
+			SourceWatermark: 1, SemanticWatermark: 1, OccurredAtUS: createdAtUS, IngestedAtUS: createdAtUS,
+			PayloadJSON: string(epBytes),
 		}); err != nil {
 			return err
 		}
 		return tx.UpsertSemanticDigest(store.SemanticDigest{
-			SemanticDigestID: digID.String(),
-			EpisodeID:        &epIDStr,
-			Status:           string(digest.Status),
-			TriggerKind:      string(digest.Trigger),
-			FromWatermark:    0,
-			ToWatermark:      1,
-			RepositoryID:     &repoStr,
-			TaskID:           &taskStr,
-			CreatedAtUS:      createdAtUS,
-			OccurredAtUS:     createdAtUS,
-			IngestedAtUS:     createdAtUS,
-			PayloadJSON:      string(digBytes),
+			SemanticDigestID: digID.String(), EpisodeID: &epIDStr, Status: string(digest.Status),
+			TriggerKind: string(digest.Trigger), FromWatermark: 0, ToWatermark: 1,
+			RepositoryID: &repoStr, TaskID: &taskStr, CreatedAtUS: createdAtUS,
+			OccurredAtUS: createdAtUS, IngestedAtUS: createdAtUS, PayloadJSON: string(digBytes),
 		})
 	}); err != nil {
 		t.Fatal(err)
@@ -285,19 +251,18 @@ func seedSignalDigest(
 	return ep, digest
 }
 
-func seedActiveProcedure(t *testing.T, tx *store.Tx, repo model.RepositoryID, title string, pubState model.ProcedurePublicationState, createdAtUS int64, obs string) model.ProcedureRevision {
+func seedActiveProcedure(
+	t *testing.T, tx *store.Tx, repo model.RepositoryID, title string,
+	pubState model.ProcedurePublicationState, createdAtUS int64, obs string,
+) model.ProcedureRevision {
 	t.Helper()
 	draft, ok := distill.BuildValidatedProcedureDraft(model.RepositoryScope(repo), sampleProcedureContent(title), []string{obs})
 	if !ok {
 		t.Fatal("failed to build valid procedure draft")
 	}
 	rev := model.ProcedureRevision{
-		ProcedureID:        model.NewProcedureID(),
-		RevisionID:         model.NewRevisionID(),
-		RevisionGeneration: 1,
-		Draft:              draft,
-		SourceWatermark:    1,
-		CreatedAtUS:        createdAtUS,
+		ProcedureID: model.NewProcedureID(), RevisionID: model.NewRevisionID(),
+		RevisionGeneration: 1, Draft: draft, SourceWatermark: 1, CreatedAtUS: createdAtUS,
 	}
 	if err := rev.Validate(); err != nil {
 		t.Fatal(err)
@@ -308,36 +273,65 @@ func seedActiveProcedure(t *testing.T, tx *store.Tx, repo model.RepositoryID, ti
 	}
 	repoStr := repo.String()
 	if err := tx.UpsertProcedure(store.Procedure{
-		RevisionID:       rev.RevisionID.String(),
-		ProcedureID:      rev.ProcedureID.String(),
-		IsCurrent:        true,
-		ScopeKind:        string(rev.Draft.Scope.Kind),
-		RepositoryID:     &repoStr,
-		PublicationState: string(pubState),
-		Title:            rev.Draft.Title,
-		Summary:          rev.Draft.Summary,
-		CreatedAtUS:      createdAtUS,
-		OccurredAtUS:     createdAtUS,
-		IngestedAtUS:     createdAtUS,
-		PayloadJSON:      string(payloadBytes),
+		RevisionID: rev.RevisionID.String(), ProcedureID: rev.ProcedureID.String(), IsCurrent: true,
+		ScopeKind: string(rev.Draft.Scope.Kind), RepositoryID: &repoStr, PublicationState: string(pubState),
+		Title: rev.Draft.Title, Summary: rev.Draft.Summary, CreatedAtUS: createdAtUS,
+		OccurredAtUS: createdAtUS, IngestedAtUS: createdAtUS, PayloadJSON: string(payloadBytes),
 	}); err != nil {
 		t.Fatal(err)
 	}
 	return rev
 }
 
+func seedProcedureProposal(
+	t *testing.T, tx *store.Tx, repo model.RepositoryID, title string,
+	op model.ProposalOperation, target *model.ProposalTargetID, baseRev *model.RevisionID,
+	status model.ProposalStatus, waiting []model.ProposalWaitingOn,
+	evRefs, cohort []string, createdAt int64, reviewedAt *int64,
+) model.RevisionProposal {
+	t.Helper()
+	draft, ok := distill.BuildValidatedProcedureDraft(model.RepositoryScope(repo), sampleProcedureContent(title), []string{cohort[0]})
+	if !ok {
+		t.Fatal("invalid procedure draft")
+	}
+	if waiting == nil {
+		waiting = []model.ProposalWaitingOn{}
+	}
+	prop := model.RevisionProposal{
+		ProposalID: model.NewRevisionProposalID(), ProposalRevisionID: model.NewRevisionID(),
+		TargetKind: model.ProposalTargetProcedure, TargetID: target, BaseRevisionID: baseRev, Operation: op,
+		Payload: model.ProposalPayload{
+			Kind:      model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{Operation: op, Draft: &draft},
+		},
+		EvidenceRefs: codec.NonNilSlice[string](evRefs), SourceCohortRefs: codec.NonNilSlice[string](cohort),
+		Eligibility: model.EligibilityManualRequired, Status: status,
+		WaitingOn: codec.NonNilSlice[model.ProposalWaitingOn](waiting),
+		CreatedBy: model.ProposalCreatedByAgent, CreatedAtUS: createdAt, ReviewedAtUS: reviewedAt,
+	}
+	if err := prop.Seal(); err != nil {
+		t.Fatal(err)
+	}
+	row, err := store.ProposalRowFromModel(prop, nil, true, createdAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.UpsertProposal(row); err != nil {
+		t.Fatal(err)
+	}
+	return prop
+}
+
 func TestDistillDecoupled24281f95ZeroAtomCandidates(t *testing.T) {
 	st := openTestStore(t)
-	repo := model.NewRepositoryID()
-	cfgHash := [32]byte{0x24}
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
+	repo, cfgHash, cfg := model.NewRepositoryID(), [32]byte{0x24}, makeDistillCfg(false)
 
-	_, d1 := seedSignalDigest(t, st, repo, 85, "SQLite WAL checkpoint tuning", "SQLite WAL checkpoint busy_timeout contention fix", "1. Tuned WAL checkpoint", []string{makeObsID(1).String()}, 10_000)
-	_, d2 := seedSignalDigest(t, st, repo, 88, "Debug SQLite WAL checkpoint stall", "SQLite WAL checkpoint busy_timeout contention in store", "1. Inspected WAL busy_timeout", []string{makeObsID(2).String()}, 11_000)
-	_, _ = seedSignalDigest(t, st, repo, 35, "Failed SQLite WAL checkpoint retry", "SQLite WAL checkpoint failed without busy_timeout", "1. Failed attempt", []string{makeObsID(3).String()}, 12_000)
+	_, d1 := seedSignalDigest(t, st, repo, 85, "SQLite WAL checkpoint tuning",
+		"SQLite WAL checkpoint busy_timeout contention fix", "1. Tuned WAL checkpoint", []string{makeObsID(1).String()}, 10_000)
+	_, d2 := seedSignalDigest(t, st, repo, 88, "Debug SQLite WAL checkpoint stall",
+		"SQLite WAL checkpoint busy_timeout contention in store", "1. Inspected WAL busy_timeout", []string{makeObsID(2).String()}, 11_000)
+	seedSignalDigest(t, st, repo, 35, "Failed SQLite WAL checkpoint retry",
+		"SQLite WAL checkpoint failed without busy_timeout", "1. Failed attempt", []string{makeObsID(3).String()}, 12_000)
 
 	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
 		extJobs, err := extract.PlanJobsTx(rx, cfg, cfgHash, time.Minute, 10, 20_000)
@@ -353,17 +347,12 @@ func TestDistillDecoupled24281f95ZeroAtomCandidates(t *testing.T) {
 	}
 
 	client := &fakeSemanticClient{
-		distillFn: func(_ context.Context, in llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
-			proc := sampleProcedureContent("SQLite WAL checkpoint recovery")
-			return llm.ProcedureDistillOutput{
-				Ops: []llm.ProcedureDistillationOp{{
-					Action:            llm.DistillActionAdd,
-					SupportingDigests: []string{d1.SemanticDigestID.String(), d2.SemanticDigestID.String()},
-					SupportingRefs:    []string{makeObsID(1).String(), makeObsID(2).String()},
-					Procedure:         &proc,
-				}},
-			}, llm.Usage{InputTokens: 300, OutputTokens: 120, Calls: 1, WallTimeUS: 2000}, nil
-		},
+		distillFn: makeDistillAddFn(
+			"SQLite WAL checkpoint recovery",
+			[]model.SemanticDigestID{d1.SemanticDigestID, d2.SemanticDigestID},
+			[]string{makeObsID(1).String(), makeObsID(2).String()},
+			llm.Usage{InputTokens: 300, OutputTokens: 120, Calls: 1, WallTimeUS: 2000}, nil,
+		),
 	}
 	svc := distill.NewService(st, client, nil, fixedClock(20_000))
 	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
@@ -382,25 +371,18 @@ func TestDistillDecoupled24281f95ZeroAtomCandidates(t *testing.T) {
 
 func TestPlanJobsWatermarkInitialIncrementalAndModes(t *testing.T) {
 	st := openTestStore(t)
-	repo := model.NewRepositoryID()
-	cfgHash := [32]byte{0x55}
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
-
+	repo, cfgHash, cfg := model.NewRepositoryID(), [32]byte{0x55}, makeDistillCfg(false)
 	client := &fakeSemanticClient{}
 	svc := distill.NewService(st, client, nil, fixedClock(50_000))
 
 	seedSignalDigest(t, st, repo, 80, "Deploy step A", "deploy insight A", "1. deploy A", []string{makeObsID(1).String()}, 10_000)
 	seedSignalDigest(t, st, repo, 85, "Deploy step B", "deploy insight B", "1. deploy B", []string{makeObsID(2).String()}, 11_000)
-	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
-	if err != nil || len(jobs) != 0 {
+	if jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000); err != nil || len(jobs) != 0 {
 		t.Fatalf("expected 0 jobs with only 2 initial digests, got %d err=%v", len(jobs), err)
 	}
 
 	seedSignalDigest(t, st, repo, 30, "Deploy step C fail", "deploy fail C", "1. failed C", []string{makeObsID(3).String()}, 12_000)
-	jobs, err = svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
+	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("expected 1 job with 3 digests (>=2 success), got %d err=%v", len(jobs), err)
 	}
@@ -417,9 +399,7 @@ func TestPlanJobsWatermarkInitialIncrementalAndModes(t *testing.T) {
 		t.Fatalf("Off mode must plan 0 jobs, got %d err=%v", len(j), err)
 	}
 
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(firstJob)
-	}); err != nil {
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(firstJob) }); err != nil {
 		t.Fatal(err)
 	}
 	if j, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 21_000); err != nil || len(j) != 0 {
@@ -437,8 +417,10 @@ func TestPlanJobsWatermarkInitialIncrementalAndModes(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, d4 := seedSignalDigest(t, st, repo, 85, "Safe Deploy Workflow check", "Rebuild signed release artifacts in staging_dir", "1. Build binary in /tmp/staging_dir", []string{makeObsID(4).String()}, 22_000)
-	_, d5 := seedSignalDigest(t, st, repo, 90, "Safe Deploy Workflow swap", "Swap verified binary atomically in staging_dir", "1. Swap verified binary", []string{makeObsID(5).String()}, 23_000)
+	_, d4 := seedSignalDigest(t, st, repo, 85, "Safe Deploy Workflow check",
+		"Rebuild signed release artifacts in staging_dir", "1. Build binary in /tmp/staging_dir", []string{makeObsID(4).String()}, 22_000)
+	_, d5 := seedSignalDigest(t, st, repo, 90, "Safe Deploy Workflow swap",
+		"Swap verified binary atomically in staging_dir", "1. Swap verified binary", []string{makeObsID(5).String()}, 23_000)
 
 	incJobs, err := svc.PlanJobs(context.Background(), cfgSeeded, cfgHash, time.Minute, 4, 25_000)
 	if err != nil || len(incJobs) != 1 {
@@ -448,17 +430,12 @@ func TestPlanJobsWatermarkInitialIncrementalAndModes(t *testing.T) {
 		t.Fatalf("expected watermark to advance: old=%d new=%d", firstJob.TargetWatermark, incJobs[0].TargetWatermark)
 	}
 
-	client.distillFn = func(_ context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
-		proc := sampleProcedureContent("Forbidden New Procedure Under SeededOnly")
-		return llm.ProcedureDistillOutput{
-			Ops: []llm.ProcedureDistillationOp{{
-				Action:            llm.DistillActionAdd,
-				SupportingDigests: []string{d4.SemanticDigestID.String(), d5.SemanticDigestID.String()},
-				SupportingRefs:    []string{makeObsID(4).String(), makeObsID(5).String()},
-				Procedure:         &proc,
-			}},
-		}, llm.Usage{Calls: 1}, nil
-	}
+	client.distillFn = makeDistillAddFn(
+		"Forbidden New Procedure Under SeededOnly",
+		[]model.SemanticDigestID{d4.SemanticDigestID, d5.SemanticDigestID},
+		[]string{makeObsID(4).String(), makeObsID(5).String()},
+		llm.Usage{Calls: 1}, nil,
+	)
 	out, err := svc.Execute(context.Background(), leaseTestJob(t, st, incJobs[0]), cfgSeeded, 26_000, nil)
 	if err != nil {
 		t.Fatalf("SeededOnly Execute: %v", err)
@@ -470,19 +447,19 @@ func TestPlanJobsWatermarkInitialIncrementalAndModes(t *testing.T) {
 
 func TestPreLLMTopicClusteringAndZeroLLMWatermarkAdvance(t *testing.T) {
 	st := openTestStore(t)
-	repo := model.NewRepositoryID()
-	cfgHash := [32]byte{0x77}
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
+	repo, cfgHash, cfg := model.NewRepositoryID(), [32]byte{0x77}, makeDistillCfg(false)
 
-	seedSignalDigest(t, st, repo, 85, "Fix SQLite WAL checkpoint contention", "busy_timeout tuning in evertrace-store", "1. Tuned WAL", []string{makeObsID(1).String()}, 10_000)
-	seedSignalDigest(t, st, repo, 88, "Update CSS dark theme header colors", "WebUI stylesheet button contrast spacing", "1. Edited CSS", []string{makeObsID(2).String()}, 11_000)
-	seedSignalDigest(t, st, repo, 90, "Configure systemd journal log rotation", "journald MaxFileSec vacuuming on Linux", "1. Configured journald", []string{makeObsID(3).String()}, 12_000)
+	seedSignalDigest(t, st, repo, 85, "Fix SQLite WAL checkpoint contention",
+		"busy_timeout tuning in evertrace-store", "1. Tuned WAL", []string{makeObsID(1).String()}, 10_000)
+	seedSignalDigest(t, st, repo, 88, "Update CSS dark theme header colors",
+		"WebUI stylesheet button contrast spacing", "1. Edited CSS", []string{makeObsID(2).String()}, 11_000)
+	seedSignalDigest(t, st, repo, 90, "Configure systemd journal log rotation",
+		"journald MaxFileSec vacuuming on Linux", "1. Configured journald", []string{makeObsID(3).String()}, 12_000)
 
 	client := &fakeSemanticClient{
-		distillFn: func(context.Context, llm.ProcedureDistillInput, uint64, llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+		distillFn: func(context.Context, llm.ProcedureDistillInput, uint64, llm.AdmissionFunc) (
+			llm.ProcedureDistillOutput, llm.Usage, error,
+		) {
 			t.Fatal("LLM MUST NOT be called when tasks are isolated!")
 			return llm.ProcedureDistillOutput{}, llm.Usage{}, nil
 		},
@@ -503,9 +480,7 @@ func TestPreLLMTopicClusteringAndZeroLLMWatermarkAdvance(t *testing.T) {
 	if out.ResultRef != fmt.Sprintf("%s:0", repo) {
 		t.Fatalf("expected result_ref=%s:0, got %s", repo, out.ResultRef)
 	}
-
-	nextJobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 32_000)
-	if err != nil || len(nextJobs) != 0 {
+	if nextJobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 32_000); err != nil || len(nextJobs) != 0 {
 		t.Fatalf("expected 0 jobs after 0-LLM watermark advance, got %d err=%v", len(nextJobs), err)
 	}
 
@@ -520,8 +495,7 @@ func TestPreLLMTopicClusteringAndZeroLLMWatermarkAdvance(t *testing.T) {
 	if len(entries) != 3 {
 		t.Fatalf("expected 3 repo digests, got %d", len(entries))
 	}
-	vecSame := []float32{1, 0, 0, 0}
-	vecDiff := []float32{0, 1, 0, 0}
+	vecSame, vecDiff := []float32{1, 0, 0, 0}, []float32{0, 1, 0, 0}
 	digestVecs := map[string][]float32{
 		entries[0].DigestID.String(): vecSame,
 		entries[1].DigestID.String(): vecSame,
@@ -535,12 +509,7 @@ func TestPreLLMTopicClusteringAndZeroLLMWatermarkAdvance(t *testing.T) {
 
 func TestUsageTelemetryInjectionIntoPrompt(t *testing.T) {
 	st := openTestStore(t)
-	repo := model.NewRepositoryID()
-	cfgHash := [32]byte{0x88}
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
+	repo, cfgHash, cfg := model.NewRepositoryID(), [32]byte{0x88}, makeDistillCfg(false)
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		seedActiveProcedure(t, tx, repo, "Signed Artifact Staging Deploy", model.ProcedureActiveProbationary, 5_000, makeObsID(1).String())
@@ -549,8 +518,10 @@ func TestUsageTelemetryInjectionIntoPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	seedSignalDigest(t, st, repo, 80, "Signed Artifact Staging Deploy fix", "Rebuild signed release artifacts in staging_dir", "1. Build binary in /tmp/staging_dir", []string{makeObsID(10).String()}, 10_000)
-	seedSignalDigest(t, st, repo, 85, "Signed Artifact Staging Deploy verify", "Swap verified binary atomically in staging_dir", "1. Run invariant assertions", []string{makeObsID(11).String()}, 11_000)
+	seedSignalDigest(t, st, repo, 80, "Signed Artifact Staging Deploy fix",
+		"Rebuild signed release artifacts in staging_dir", "1. Build binary in /tmp/staging_dir", []string{makeObsID(10).String()}, 10_000)
+	seedSignalDigest(t, st, repo, 85, "Signed Artifact Staging Deploy verify",
+		"Swap verified binary atomically in staging_dir", "1. Run invariant assertions", []string{makeObsID(11).String()}, 11_000)
 
 	client := &fakeSemanticClient{}
 	svc := distill.NewService(st, client, nil, fixedClock(20_000))
@@ -565,18 +536,14 @@ func TestUsageTelemetryInjectionIntoPrompt(t *testing.T) {
 		t.Fatalf("expected 1 existing procedure in prompt, got %+v", client.lastInput)
 	}
 	u := client.lastInput.ExistingProcedures[0].Usage
-	if u == nil {
-		t.Fatal("expected ProcedureUsageFeedback injected into LLM prompt")
-	}
-	if u.PublicationState == nil || *u.PublicationState != "active_probationary" {
-		t.Fatalf("unexpected usage telemetry injected: %+v", *u)
+	if u == nil || u.PublicationState == nil || *u.PublicationState != "active_probationary" {
+		t.Fatalf("unexpected usage telemetry injected: %+v", u)
 	}
 }
 
 func TestAll11ProcedurePatchOpsAndListCaps(t *testing.T) {
 	repo := model.NewRepositoryID()
-	obs1 := makeObsID(1).String()
-	obs2 := makeObsID(2).String()
+	obs1, obs2 := makeObsID(1).String(), makeObsID(2).String()
 	base, ok := distill.BuildValidatedProcedureDraft(model.RepositoryScope(repo), sampleProcedureContent("Atomic Deploy"), []string{obs1})
 	if !ok {
 		t.Fatal("failed to construct base procedure draft")
@@ -617,22 +584,17 @@ func TestAll11ProcedurePatchOpsAndListCaps(t *testing.T) {
 		!slices.Contains(patched.When.Excludes, "schema-only dry runs") {
 		t.Fatalf("one of add_when_* ops failed: %+v", patched.When)
 	}
-	if patched.Actions.Stages[0] != base.Actions.Stages[0] {
-		t.Fatalf("untouched stage[0] changed: got %q", patched.Actions.Stages[0])
+	if patched.Actions.Stages[0] != base.Actions.Stages[0] ||
+		patched.Actions.Stages[1] != "Run CGO_ENABLED=1 go test -race ./internal/store/..." ||
+		len(patched.Actions.Stages) != 4 || !strings.Contains(patched.Actions.Stages[3], "systemctl --user restart") {
+		t.Fatalf("stage patch ops failed: %+v", patched.Actions.Stages)
 	}
-	if patched.Actions.Stages[1] != "Run CGO_ENABLED=1 go test -race ./internal/store/..." {
-		t.Fatalf("replace_stage[1] failed: %q", patched.Actions.Stages[1])
+	if !slices.Contains(patched.Pitfalls, "Forgetting systemctl restart keeps stale binary active") ||
+		!slices.Contains(patched.Actions.Avoid, "Do not delete WAL files during upgrade") {
+		t.Fatalf("append_pitfall/append_avoid failed: pitfalls=%+v avoid=%+v", patched.Pitfalls, patched.Actions.Avoid)
 	}
-	if len(patched.Actions.Stages) != 4 || !strings.Contains(patched.Actions.Stages[3], "systemctl --user restart") {
-		t.Fatalf("append_stage failed: %+v", patched.Actions.Stages)
-	}
-	if !slices.Contains(patched.Pitfalls, "Forgetting systemctl restart keeps stale binary active") {
-		t.Fatalf("append_pitfall failed: %+v", patched.Pitfalls)
-	}
-	if !slices.Contains(patched.Actions.Avoid, "Do not delete WAL files during upgrade") {
-		t.Fatalf("append_avoid failed: %+v", patched.Actions.Avoid)
-	}
-	if len(patched.Actions.Branches) != 1 || patched.Actions.Branches[0].Label != "Doctor check fails" || len(patched.Actions.Branches[0].Stages) != 2 {
+	if len(patched.Actions.Branches) != 1 || patched.Actions.Branches[0].Label != "Doctor check fails" ||
+		len(patched.Actions.Branches[0].Stages) != 2 {
 		t.Fatalf("upsert_branch failed: %+v", patched.Actions.Branches)
 	}
 
@@ -643,7 +605,8 @@ func TestAll11ProcedurePatchOpsAndListCaps(t *testing.T) {
 			llm.ProcedurePatchOp{Op: llm.PatchOpAppendPitfall, Pitfall: fmt.Sprintf("Extra pitfall number %d", i)},
 			llm.ProcedurePatchOp{Op: llm.PatchOpAddWhenGoal, Value: fmt.Sprintf("extra goal %d", i)},
 			llm.ProcedurePatchOp{Op: llm.PatchOpAppendAvoid, Item: fmt.Sprintf("extra avoid %d", i)},
-			llm.ProcedurePatchOp{Op: llm.PatchOpUpsertBranch, Label: fmt.Sprintf("Branch %d", i), Stages: []string{"s1", "s2", "s3", "s4", "s5", "s6", "s7"}},
+			llm.ProcedurePatchOp{Op: llm.PatchOpUpsertBranch, Label: fmt.Sprintf("Branch %d", i),
+				Stages: []string{"s1", "s2", "s3", "s4", "s5", "s6", "s7"}},
 		)
 	}
 	capped, ok := distill.ApplyProcedurePatchOps(base, capOps, []string{obs1})
@@ -657,7 +620,9 @@ func TestAll11ProcedurePatchOpsAndListCaps(t *testing.T) {
 			len(capped.Actions.Avoid), len(capped.Actions.Branches), len(capped.Actions.Branches[0].Stages))
 	}
 
-	if _, ok := distill.ApplyProcedurePatchOps(base, []llm.ProcedurePatchOp{{Op: llm.PatchOpReplaceStage, Index: 99, Stage: "nope"}}, base.EvidenceRefs); ok {
+	if _, ok := distill.ApplyProcedurePatchOps(
+		base, []llm.ProcedurePatchOp{{Op: llm.PatchOpReplaceStage, Index: 99, Stage: "nope"}}, base.EvidenceRefs,
+	); ok {
 		t.Fatal("no-op out-of-range patch alone must return ok=false")
 	}
 }
@@ -672,34 +637,30 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 	epF1, dF1 := seedSignalDigest(t, st, repo, 30, "Staging fail C", "staging fail C", "1. fail C", []string{obs3}, 22_000)
 	epF2, dF2 := seedSignalDigest(t, st, repo, 25, "Staging fail D", "staging fail D", "1. fail D", []string{obs4}, 23_000)
 
-	e1 := distill.RepoDigestEntry{DigestID: d1.SemanticDigestID, Seq: 1, Episode: ep1, Digest: d1, IsFailureOnly: false}
-	e2 := distill.RepoDigestEntry{DigestID: d2.SemanticDigestID, Seq: 2, Episode: ep2, Digest: d2, IsFailureOnly: false}
+	e1 := distill.RepoDigestEntry{DigestID: d1.SemanticDigestID, Seq: 1, Episode: ep1, Digest: d1}
+	e2 := distill.RepoDigestEntry{DigestID: d2.SemanticDigestID, Seq: 2, Episode: ep2, Digest: d2}
 	ef1 := distill.RepoDigestEntry{DigestID: dF1.SemanticDigestID, Seq: 3, Episode: epF1, Digest: dF1, IsFailureOnly: true}
 	ef2 := distill.RepoDigestEntry{DigestID: dF2.SemanticDigestID, Seq: 4, Episode: epF2, Digest: dF2, IsFailureOnly: true}
 	digestMap := map[string]*distill.RepoDigestEntry{
-		d1.SemanticDigestID.String():  &e1,
-		d2.SemanticDigestID.String():  &e2,
-		dF1.SemanticDigestID.String(): &ef1,
-		dF2.SemanticDigestID.String(): &ef2,
+		d1.SemanticDigestID.String(): &e1, d2.SemanticDigestID.String(): &e2,
+		dF1.SemanticDigestID.String(): &ef1, dF2.SemanticDigestID.String(): &ef2,
 	}
 	newIDs := []string{d1.SemanticDigestID.String(), d2.SemanticDigestID.String()}
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		da, _ := extract.LoadDeletionAdmission(tx, []string{obs1, obs2, obs3, obs4})
 		em := extract.NewProposalEmitter(tx, da, 25_000, distill.Kind, nil)
-
-		pSingle := sampleProcedureContent("Single Digest SOP")
-		pFailOnly := sampleProcedureContent("Failure Only SOP")
+		pSingle, pFailOnly := sampleProcedureContent("Single Digest SOP"), sampleProcedureContent("Failure Only SOP")
 		badOps := []llm.ProcedureDistillationOp{
-			{Action: llm.DistillActionAdd, SupportingDigests: []string{d1.SemanticDigestID.String()}, SupportingRefs: []string{obs1}, Procedure: &pSingle},
-			{Action: llm.DistillActionAdd, SupportingDigests: []string{dF1.SemanticDigestID.String(), dF2.SemanticDigestID.String()}, SupportingRefs: []string{obs3, obs4}, Procedure: &pFailOnly},
+			{Action: llm.DistillActionAdd, SupportingDigests: []string{d1.SemanticDigestID.String()},
+				SupportingRefs: []string{obs1}, Procedure: &pSingle},
+			{Action: llm.DistillActionAdd, SupportingDigests: []string{dF1.SemanticDigestID.String(), dF2.SemanticDigestID.String()},
+				SupportingRefs: []string{obs3, obs4}, Procedure: &pFailOnly},
 		}
-		applied, _, err := distill.ApplyDistillationOps(em, repo, badOps, map[string]distill.ExistingProcedureEntry{}, digestMap, newIDs, 25_000)
-		if err != nil {
-			return err
-		}
-		if applied != 0 {
-			t.Fatalf("expected all 2 invalid Add ops blocked, got applied=%d", applied)
+		if applied, _, err := distill.ApplyDistillationOps(
+			em, repo, badOps, map[string]distill.ExistingProcedureEntry{}, digestMap, newIDs, 25_000,
+		); err != nil || applied != 0 {
+			t.Fatalf("expected all 2 invalid Add ops blocked, got applied=%d err=%v", applied, err)
 		}
 		return nil
 	}); err != nil {
@@ -708,34 +669,11 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 
 	var deferredProp model.RevisionProposal
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		baseDraft, ok := distill.BuildValidatedProcedureDraft(model.RepositoryScope(repo), sampleProcedureContent("Safe Staging Replacement"), []string{obs1})
-		if !ok {
-			t.Fatal("invalid base draft")
-		}
 		revAt := int64(15_000)
-		deferredProp = model.RevisionProposal{
-			ProposalID:         model.NewRevisionProposalID(),
-			ProposalRevisionID: model.NewRevisionID(),
-			TargetKind:         model.ProposalTargetProcedure,
-			Operation:          model.ProposalOpCreate,
-			Payload:            model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &baseDraft}},
-			EvidenceRefs:       codec.NonNilSlice[string]{d1.SemanticDigestID.String()},
-			SourceCohortRefs:   codec.NonNilSlice[string]{obs1},
-			Eligibility:        model.EligibilityManualRequired,
-			Status:             model.ProposalStatusDeferred,
-			WaitingOn:          codec.NonNilSlice[model.ProposalWaitingOn]{model.WaitingOnNewEvidence},
-			CreatedBy:          model.ProposalCreatedByAgent,
-			CreatedAtUS:        15_000,
-			ReviewedAtUS:       &revAt,
-		}
-		if err := deferredProp.Seal(); err != nil {
-			return err
-		}
-		row, err := store.ProposalRowFromModel(deferredProp, nil, true, 15_000)
-		if err != nil {
-			return err
-		}
-		return tx.UpsertProposal(row)
+		deferredProp = seedProcedureProposal(t, tx, repo, "Safe Staging Replacement", model.ProposalOpCreate, nil, nil,
+			model.ProposalStatusDeferred, []model.ProposalWaitingOn{model.WaitingOnNewEvidence},
+			[]string{d1.SemanticDigestID.String()}, []string{obs1}, 15_000, &revAt)
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -750,13 +688,13 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 		em := extract.NewProposalEmitter(tx, da, 26_000, distill.Kind, nil)
 
 		patchOp := llm.ProcedureDistillationOp{
-			Action:            llm.DistillActionUpdate,
-			TargetID:          strPtr(deferredProp.ProposalID.String()),
-			SupportingDigests: []string{d2.SemanticDigestID.String()},
-			SupportingRefs:    []string{obs2},
-			PatchOps:          []llm.ProcedurePatchOp{{Op: llm.PatchOpAppendPitfall, Pitfall: "New pitfall from digest 2"}},
+			Action: llm.DistillActionUpdate, TargetID: strPtr(deferredProp.ProposalID.String()),
+			SupportingDigests: []string{d2.SemanticDigestID.String()}, SupportingRefs: []string{obs2},
+			PatchOps: []llm.ProcedurePatchOp{{Op: llm.PatchOpAppendPitfall, Pitfall: "New pitfall from digest 2"}},
 		}
-		if applied, _, err := distill.ApplyDistillationOps(em, repo, []llm.ProcedureDistillationOp{patchOp}, existingMap, digestMap, newIDs, 10_000); err != nil || applied != 0 {
+		if applied, _, err := distill.ApplyDistillationOps(
+			em, repo, []llm.ProcedureDistillationOp{patchOp}, existingMap, digestMap, newIDs, 10_000,
+		); err != nil || applied != 0 {
 			t.Fatalf("expected older batch update blocked by time guard, applied=%d err=%v", applied, err)
 		}
 
@@ -767,17 +705,18 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 		collapsed.When.Targets = codec.NonNilSlice[string]{"app"}
 		collapsed.When.Requires = codec.NonNilSlice[string]{"shell"}
 		collapseOp := llm.ProcedureDistillationOp{
-			Action:            llm.DistillActionUpdate,
-			TargetID:          strPtr(deferredProp.ProposalID.String()),
-			SupportingDigests: []string{d2.SemanticDigestID.String()},
-			SupportingRefs:    []string{obs2},
-			Procedure:         &collapsed,
+			Action: llm.DistillActionUpdate, TargetID: strPtr(deferredProp.ProposalID.String()),
+			SupportingDigests: []string{d2.SemanticDigestID.String()}, SupportingRefs: []string{obs2}, Procedure: &collapsed,
 		}
-		if applied, _, err := distill.ApplyDistillationOps(em, repo, []llm.ProcedureDistillationOp{collapseOp}, existingMap, digestMap, newIDs, 26_000); err != nil || applied != 0 {
+		if applied, _, err := distill.ApplyDistillationOps(
+			em, repo, []llm.ProcedureDistillationOp{collapseOp}, existingMap, digestMap, newIDs, 26_000,
+		); err != nil || applied != 0 {
 			t.Fatalf("expected ProcedureRewriteCollapsesContent to block collapsed rewrite, applied=%d err=%v", applied, err)
 		}
 
-		applied, corrob, err := distill.ApplyDistillationOps(em, repo, []llm.ProcedureDistillationOp{patchOp}, existingMap, digestMap, newIDs, 26_000)
+		applied, corrob, err := distill.ApplyDistillationOps(
+			em, repo, []llm.ProcedureDistillationOp{patchOp}, existingMap, digestMap, newIDs, 26_000,
+		)
 		if err != nil || applied != 1 || len(corrob) != 1 {
 			t.Fatalf("expected valid patch update to wake deferred proposal, applied=%d corrob=%+v err=%v", applied, corrob, err)
 		}
@@ -791,116 +730,59 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 	}
 
 	st2 := openTestStore(t)
-	repo2 := model.NewRepositoryID()
-	cfgHash := [32]byte{0xEE}
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
-
+	repo2, cfgHash, cfg := model.NewRepositoryID(), [32]byte{0xEE}, makeDistillCfg(false)
 	var propA, propB model.RevisionProposal
-	var forgottenProcID model.ProcedureID
 	if err := st2.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		mkCohort := func(base uint16, n int) codec.NonNilSlice[string] {
-			refs := make(codec.NonNilSlice[string], n)
+		mkCohort := func(base uint16, n int) []string {
+			refs := make([]string, n)
 			for i := 0; i < n; i++ {
 				refs[i] = makeObsID(base + uint16(i)).String()
 			}
 			slices.Sort(refs)
 			return refs
 		}
-		cohortA := mkCohort(100, 150)
-		cohortB := mkCohort(500, 150)
-
+		cohortA, cohortB := mkCohort(100, 150), mkCohort(500, 150)
 		activeA := seedActiveProcedure(t, tx, repo2, "Staging Swap Pipeline Alpha", model.ProcedureActiveProbationary, 1_000, cohortA[0])
-		forgottenProcID = activeA.ProcedureID
-
-		draftA, _ := distill.BuildValidatedProcedureDraft(model.RepositoryScope(repo2), sampleProcedureContent("Staging Swap Pipeline Alpha"), []string{cohortA[0]})
-		draftB, _ := distill.BuildValidatedProcedureDraft(model.RepositoryScope(repo2), sampleProcedureContent("Staging Swap Pipeline Beta"), []string{cohortB[0]})
-
 		tidA := &model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: activeA.ProcedureID}
 		baseA := activeA.RevisionID
-		propA = model.RevisionProposal{
-			ProposalID:         model.NewRevisionProposalID(),
-			ProposalRevisionID: model.NewRevisionID(),
-			TargetKind:         model.ProposalTargetProcedure,
-			TargetID:           tidA,
-			BaseRevisionID:     &baseA,
-			Operation:          model.ProposalOpReplace,
-			Payload:            model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpReplace, Draft: &draftA}},
-			EvidenceRefs:       codec.NonNilSlice[string]{model.NewSemanticDigestID().String()},
-			SourceCohortRefs:   cohortA,
-			Eligibility:        model.EligibilityManualRequired,
-			Status:             model.ProposalStatusPending,
-			WaitingOn:          codec.NonNilSlice[model.ProposalWaitingOn]{},
-			CreatedBy:          model.ProposalCreatedByAgent,
-			CreatedAtUS:        2_000,
-		}
-		if err := propA.Seal(); err != nil {
-			return err
-		}
-		rowA, _ := store.ProposalRowFromModel(propA, nil, true, 2_000)
-
-		propB = model.RevisionProposal{
-			ProposalID:         model.NewRevisionProposalID(),
-			ProposalRevisionID: model.NewRevisionID(),
-			TargetKind:         model.ProposalTargetProcedure,
-			Operation:          model.ProposalOpCreate,
-			Payload:            model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &draftB}},
-			EvidenceRefs:       codec.NonNilSlice[string]{model.NewSemanticDigestID().String()},
-			SourceCohortRefs:   cohortB,
-			Eligibility:        model.EligibilityManualRequired,
-			Status:             model.ProposalStatusPending,
-			WaitingOn:          codec.NonNilSlice[model.ProposalWaitingOn]{},
-			CreatedBy:          model.ProposalCreatedByAgent,
-			CreatedAtUS:        2_000,
-		}
-		if err := propB.Seal(); err != nil {
-			return err
-		}
-		rowB, _ := store.ProposalRowFromModel(propB, nil, true, 2_000)
-		if err := tx.UpsertProposal(rowB); err != nil {
-			return err
-		}
-
+		propB = seedProcedureProposal(t, tx, repo2, "Staging Swap Pipeline Beta", model.ProposalOpCreate, nil, nil,
+			model.ProposalStatusPending, nil, []string{model.NewSemanticDigestID().String()}, cohortB, 2_000, nil)
 		if _, err := tx.ForgetObject(store.ForgetObjectRequest{
-			TargetKind:   "procedure",
-			TargetID:     forgottenProcID.String(),
-			RecordedAtUS: 2_500,
+			TargetKind: "procedure", TargetID: activeA.ProcedureID.String(), RecordedAtUS: 2_500,
 			Guards: model.ObjectDeletionGuards{
-				SemanticKindHash:          strings.Repeat("a", 64),
-				CanonicalPayloadHash:      strings.Repeat("b", 64),
-				ScopeIdentityHash:         strings.Repeat("c", 64),
-				SourceDerivationGuardHash: strings.Repeat("d", 64),
+				SemanticKindHash: strings.Repeat("a", 64), CanonicalPayloadHash: strings.Repeat("b", 64),
+				ScopeIdentityHash: strings.Repeat("c", 64), SourceDerivationGuardHash: strings.Repeat("d", 64),
 			},
 		}); err != nil {
 			return err
 		}
-		return tx.UpsertProposal(rowA)
+		propA = seedProcedureProposal(t, tx, repo2, "Staging Swap Pipeline Alpha", model.ProposalOpReplace, tidA, &baseA,
+			model.ProposalStatusPending, nil, []string{model.NewSemanticDigestID().String()}, cohortA, 2_000, nil)
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	_, nd1 := seedSignalDigest(t, st2, repo2, 85, "Staging Swap Pipeline Alpha Beta", "Rebuild signed release artifacts in staging_dir", "1. Build binary in /tmp/staging_dir", []string{makeObsID(900).String()}, 10_000)
-	_, nd2 := seedSignalDigest(t, st2, repo2, 90, "Staging Swap Pipeline Alpha Beta check", "Swap verified binary atomically in staging_dir", "1. Run invariant assertions", []string{makeObsID(901).String()}, 11_000)
+	_, nd1 := seedSignalDigest(t, st2, repo2, 85, "Staging Swap Pipeline Alpha Beta",
+		"Rebuild signed release artifacts in staging_dir", "1. Build binary in /tmp/staging_dir", []string{makeObsID(900).String()}, 10_000)
+	_, nd2 := seedSignalDigest(t, st2, repo2, 90, "Staging Swap Pipeline Alpha Beta check",
+		"Swap verified binary atomically in staging_dir", "1. Run invariant assertions", []string{makeObsID(901).String()}, 11_000)
 
 	client2 := &fakeSemanticClient{
-		distillFn: func(_ context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+		distillFn: func(context.Context, llm.ProcedureDistillInput, uint64, llm.AdmissionFunc) (
+			llm.ProcedureDistillOutput, llm.Usage, error,
+		) {
 			return llm.ProcedureDistillOutput{
 				Ops: []llm.ProcedureDistillationOp{
 					{
-						Action:            llm.DistillActionUpdate,
-						TargetID:          strPtr(propA.ProposalID.String()),
-						SupportingDigests: []string{nd1.SemanticDigestID.String()},
-						SupportingRefs:    []string{makeObsID(900).String()},
-						PatchOps:          []llm.ProcedurePatchOp{{Op: llm.PatchOpAppendPitfall, Pitfall: "Blocked forgotten target pitfall"}},
+						Action: llm.DistillActionUpdate, TargetID: strPtr(propA.ProposalID.String()),
+						SupportingDigests: []string{nd1.SemanticDigestID.String()}, SupportingRefs: []string{makeObsID(900).String()},
+						PatchOps: []llm.ProcedurePatchOp{{Op: llm.PatchOpAppendPitfall, Pitfall: "Blocked forgotten target pitfall"}},
 					},
 					{
-						Action:            llm.DistillActionUpdate,
-						TargetID:          strPtr(propB.ProposalID.String()),
-						SupportingDigests: []string{nd2.SemanticDigestID.String()},
-						SupportingRefs:    []string{makeObsID(901).String()},
-						PatchOps:          []llm.ProcedurePatchOp{{Op: llm.PatchOpAppendPitfall, Pitfall: "Allowed surviving target pitfall"}},
+						Action: llm.DistillActionUpdate, TargetID: strPtr(propB.ProposalID.String()),
+						SupportingDigests: []string{nd2.SemanticDigestID.String()}, SupportingRefs: []string{makeObsID(901).String()},
+						PatchOps: []llm.ProcedurePatchOp{{Op: llm.PatchOpAppendPitfall, Pitfall: "Allowed surviving target pitfall"}},
 					},
 				},
 			}, llm.Usage{InputTokens: 250, OutputTokens: 90, Calls: 1, WallTimeUS: 1000}, nil
@@ -923,28 +805,23 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 
 func TestDistillConcurrentRaceSafety(t *testing.T) {
 	st := openTestStore(t)
-	cfgHash := [32]byte{0xCC}
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
+	cfgHash, cfg := [32]byte{0xCC}, makeDistillCfg(false)
 
-	repo1 := model.NewRepositoryID()
-	repo2 := model.NewRepositoryID()
-	for rIdx, repo := range []model.RepositoryID{repo1, repo2} {
+	for rIdx, repo := range []model.RepositoryID{model.NewRepositoryID(), model.NewRepositoryID()} {
 		for i := 0; i < 3; i++ {
 			seedSignalDigest(t, st, repo, 85,
 				fmt.Sprintf("Repo%d SQLite WAL checkpoint %d", rIdx, i),
 				fmt.Sprintf("Repo%d SQLite WAL checkpoint contention busy_timeout", rIdx),
 				"1. Verified WAL checkpoint",
-				[]string{makeObsID(uint16(rIdx*100 + i + 1)).String()},
-				int64(10_000+i*1000),
+				[]string{makeObsID(uint16(rIdx*100 + i + 1)).String()}, int64(10_000+i*1000),
 			)
 		}
 	}
 
 	client := &fakeSemanticClient{
-		distillFn: func(_ context.Context, in llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+		distillFn: func(_ context.Context, in llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (
+			llm.ProcedureDistillOutput, llm.Usage, error,
+		) {
 			if len(in.NewDigests) < 2 {
 				return llm.ProcedureDistillOutput{}, llm.Usage{Calls: 1}, nil
 			}
@@ -992,48 +869,16 @@ func TestDistillConcurrentRaceSafety(t *testing.T) {
 
 func TestDistillHybridEmbeddingClusterSkipPendingAndUpdateActive(t *testing.T) {
 	st := openTestStore(t)
-	repo := model.NewRepositoryID()
-	cfgHash := [32]byte{0xD2}
-	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Embedding.Enabled = true
-	cfg.Embedding.Model = "embed-test"
-	cfg.Embedding.Dimensions = 4
-	cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
-
+	repo, cfgHash, cfg := model.NewRepositoryID(), [32]byte{0xD2}, makeDistillCfg(true)
 	obs1, obs2, obs3 := makeObsID(0xE1).String(), makeObsID(0xE2).String(), makeObsID(0xE3).String()
 
 	var activeProc model.ProcedureRevision
 	var pendingProp model.RevisionProposal
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		activeProc = seedActiveProcedure(t, tx, repo, "Staging Release Rollout", model.ProcedureActiveProbationary, 4_000, obs1)
-		pDraft, ok := distill.BuildValidatedProcedureDraft(model.RepositoryScope(repo), sampleProcedureContent("Backup Snapshot Verification"), []string{obs1})
-		if !ok {
-			t.Fatal("invalid pending procedure draft")
-		}
-		pendingProp = model.RevisionProposal{
-			ProposalID:         model.NewRevisionProposalID(),
-			ProposalRevisionID: model.NewRevisionID(),
-			TargetKind:         model.ProposalTargetProcedure,
-			Operation:          model.ProposalOpCreate,
-			Payload:            model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &pDraft}},
-			EvidenceRefs:       codec.NonNilSlice[string]{model.NewSemanticDigestID().String()},
-			SourceCohortRefs:   codec.NonNilSlice[string]{obs1},
-			Eligibility:        model.EligibilityManualRequired,
-			Status:             model.ProposalStatusPending,
-			WaitingOn:          codec.NonNilSlice[model.ProposalWaitingOn]{},
-			CreatedBy:          model.ProposalCreatedByAgent,
-			CreatedAtUS:        4_000,
-		}
-		if err := pendingProp.Seal(); err != nil {
-			return err
-		}
-		row, err := store.ProposalRowFromModel(pendingProp, nil, true, 4_000)
-		if err != nil {
-			return err
-		}
-		return tx.UpsertProposal(row)
+		pendingProp = seedProcedureProposal(t, tx, repo, "Backup Snapshot Verification", model.ProposalOpCreate, nil, nil,
+			model.ProposalStatusPending, nil, []string{model.NewSemanticDigestID().String()}, []string{obs1}, 4_000, nil)
+		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1042,8 +887,7 @@ func TestDistillHybridEmbeddingClusterSkipPendingAndUpdateActive(t *testing.T) {
 	_, d2 := seedSignalDigest(t, st, repo, 90, "备份快照一致性检查", "核对快照校验和再清理旧卷", "1. 校验快照摘要", []string{obs3}, 11_000)
 
 	embClient := &fakeEmbeddingClient{
-		model: "embed-test",
-		dim:   4,
+		model: "embed-test", dim: 4,
 		fn: func(_ context.Context, texts []string) ([][]float32, error) {
 			out := make([][]float32, len(texts))
 			for i, txt := range texts {
@@ -1061,19 +905,18 @@ func TestDistillHybridEmbeddingClusterSkipPendingAndUpdateActive(t *testing.T) {
 	}
 
 	client := &fakeSemanticClient{
-		distillFn: func(_ context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+		distillFn: func(context.Context, llm.ProcedureDistillInput, uint64, llm.AdmissionFunc) (
+			llm.ProcedureDistillOutput, llm.Usage, error,
+		) {
 			return llm.ProcedureDistillOutput{
 				Ops: []llm.ProcedureDistillationOp{
 					{
-						Action:            llm.DistillActionUpdate,
-						TargetID:          strPtr(activeProc.ProcedureID.String()),
-						SupportingDigests: []string{d1.SemanticDigestID.String()},
-						SupportingRefs:    []string{obs2},
-						PatchOps:          []llm.ProcedurePatchOp{{Op: llm.PatchOpAppendPitfall, Pitfall: "Verify checksum before flipping symlink"}},
+						Action: llm.DistillActionUpdate, TargetID: strPtr(activeProc.ProcedureID.String()),
+						SupportingDigests: []string{d1.SemanticDigestID.String()}, SupportingRefs: []string{obs2},
+						PatchOps: []llm.ProcedurePatchOp{{Op: llm.PatchOpAppendPitfall, Pitfall: "Verify checksum before flipping symlink"}},
 					},
 					{
-						Action:            llm.DistillActionSkip,
-						TargetID:          strPtr(pendingProp.ProposalID.String()),
+						Action: llm.DistillActionSkip, TargetID: strPtr(pendingProp.ProposalID.String()),
 						SupportingDigests: []string{d2.SemanticDigestID.String()},
 					},
 				},
@@ -1105,7 +948,6 @@ func TestDistillHybridEmbeddingClusterSkipPendingAndUpdateActive(t *testing.T) {
 		if len(curPending.EvidenceRefs) != 2 || !slices.Contains(curPending.EvidenceRefs, d2.SemanticDigestID.String()) {
 			t.Fatalf("expected Skip to append d2 to pendingProp evidence_refs, got %v", curPending.EvidenceRefs)
 		}
-
 		existing, err := distill.CollectExistingProcedures(rx, repo, false)
 		if err != nil {
 			return err
@@ -1136,29 +978,13 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 	setupFixture := func(t *testing.T) (*store.Store, config.Config, store.Job, []model.SemanticDigestID) {
 		t.Helper()
 		st := openTestStore(t)
-		repo := model.NewRepositoryID()
-		cfgHash := [32]byte{0xD7}
-		cfg := config.DefaultConfig()
-		cfg.Llm.Enabled = true
-		cfg.Llm.Model = "test-model"
-		cfg.Dreaming.ProcedureDistillationMode = config.ProcedureDistillationClusteredAuto
-
-		_, d1 := seedSignalDigest(
-			t, st, repo, 85, "Release build staging",
-			"Build release artifact in staging_dir with checksum", "1. Build in staging_dir",
-			[]string{makeObsID(1).String()}, 10_000,
-		)
-		_, d2 := seedSignalDigest(
-			t, st, repo, 88, "Release verify staging",
-			"Verify staging_dir checksum before atomic swap", "1. Verify checksum in staging_dir",
-			[]string{makeObsID(2).String()}, 11_000,
-		)
-		_, d3 := seedSignalDigest(
-			t, st, repo, 90, "Release swap staging",
-			"Swap verified staging_dir binary into place", "1. Swap staging_dir binary",
-			[]string{makeObsID(3).String()}, 12_000,
-		)
-
+		repo, cfgHash, cfg := model.NewRepositoryID(), [32]byte{0xD7}, makeDistillCfg(false)
+		_, d1 := seedSignalDigest(t, st, repo, 85, "Release build staging",
+			"Build release artifact in staging_dir with checksum", "1. Build in staging_dir", []string{makeObsID(1).String()}, 10_000)
+		_, d2 := seedSignalDigest(t, st, repo, 88, "Release verify staging",
+			"Verify staging_dir checksum before atomic swap", "1. Verify checksum in staging_dir", []string{makeObsID(2).String()}, 11_000)
+		_, d3 := seedSignalDigest(t, st, repo, 90, "Release swap staging",
+			"Swap verified staging_dir binary into place", "1. Swap staging_dir binary", []string{makeObsID(3).String()}, 12_000)
 		svc := distill.NewService(st, &fakeSemanticClient{}, nil, fixedClock(20_000))
 		jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
 		if err != nil || len(jobs) != 1 {
@@ -1173,15 +999,14 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 			callCtx, cancel := context.WithCancel(context.Background())
 			if errors.Is(wantErr, context.DeadlineExceeded) {
 				cancel()
-				var dCancel context.CancelFunc
-				callCtx, dCancel = context.WithDeadline(context.Background(), time.Now().Add(250*time.Millisecond))
-				defer dCancel()
-			} else {
-				defer cancel()
+				callCtx, cancel = context.WithDeadline(context.Background(), time.Now().Add(250*time.Millisecond))
 			}
+			defer cancel()
 
 			client := &fakeSemanticClient{
-				distillFn: func(ctx context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
+				distillFn: func(ctx context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (
+					llm.ProcedureDistillOutput, llm.Usage, error,
+				) {
 					if errors.Is(wantErr, context.Canceled) {
 						cancel()
 						return llm.ProcedureDistillOutput{}, llm.Usage{}, context.Canceled
@@ -1190,13 +1015,9 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 					return llm.ProcedureDistillOutput{}, llm.Usage{}, llm.ErrTimeout
 				},
 			}
-			svc := distill.NewService(st, client, nil, fixedClock(20_000))
-			_, err := svc.Execute(callCtx, job, cfg, 21_000, nil)
-			if !errors.Is(err, wantErr) {
-				t.Fatalf("expected %v, got %v", wantErr, err)
-			}
-			if errors.Is(err, distill.ErrBaseConflict) {
-				t.Fatalf("%v must NOT be wrapped into ErrBaseConflict: %v", wantErr, err)
+			_, err := distill.NewService(st, client, nil, fixedClock(20_000)).Execute(callCtx, job, cfg, 21_000, nil)
+			if !errors.Is(err, wantErr) || errors.Is(err, distill.ErrBaseConflict) {
+				t.Fatalf("expected raw %v without ErrBaseConflict, got %v", wantErr, err)
 			}
 		}
 	})
@@ -1205,23 +1026,13 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 		st, cfg, job, digs := setupFixture(t)
 		callCtx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-
 		client := &fakeSemanticClient{
-			distillFn: func(_ context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
-				cancel()
-				proc := sampleProcedureContent("Safe Staging Release")
-				return llm.ProcedureDistillOutput{
-					Ops: []llm.ProcedureDistillationOp{{
-						Action:            llm.DistillActionAdd,
-						SupportingDigests: []string{digs[0].String(), digs[1].String()},
-						SupportingRefs:    []string{makeObsID(1).String(), makeObsID(2).String()},
-						Procedure:         &proc,
-					}},
-				}, llm.Usage{Calls: 1}, nil
-			},
+			distillFn: makeDistillAddFn("Safe Staging Release", digs[:2],
+				[]string{makeObsID(1).String(), makeObsID(2).String()}, llm.Usage{Calls: 1}, cancel),
 		}
-		svc := distill.NewService(st, client, nil, fixedClock(20_000))
-		_, err := svc.Execute(callCtx, job, cfg, 21_000, func(ctx context.Context, _ []string) error { return ctx.Err() })
+		_, err := distill.NewService(st, client, nil, fixedClock(20_000)).Execute(
+			callCtx, job, cfg, 21_000, func(ctx context.Context, _ []string) error { return ctx.Err() },
+		)
 		if !errors.Is(err, context.Canceled) || errors.Is(err, distill.ErrBaseConflict) {
 			t.Fatalf("expected raw context.Canceled on post-HTTP admission, got %v", err)
 		}
@@ -1229,47 +1040,29 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 
 	t.Run("StaleAttemptCannotOverwriteReclaimedLiveJob", func(t *testing.T) {
 		st, cfg, baseJob, digs := setupFixture(t)
-		workerA := baseJob
-		workerA.State = "leased"
-		workerA.Attempt = 2
-		leaseA := int64(60_000_000)
-		workerA.LeaseUntilUS = &leaseA
-
+		workerA, leaseA, leaseB := baseJob, int64(60_000_000), int64(120_000_000)
+		workerA.State, workerA.Attempt, workerA.LeaseUntilUS = "leased", 2, &leaseA
 		liveWorkerB := workerA
-		liveWorkerB.Attempt = 4
-		leaseB := int64(120_000_000)
-		liveWorkerB.LeaseUntilUS = &leaseB
+		liveWorkerB.Attempt, liveWorkerB.LeaseUntilUS = 4, &leaseB
 
-		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-			return tx.UpsertJob(workerA)
-		}); err != nil {
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(workerA) }); err != nil {
 			t.Fatal(err)
 		}
-
 		client := &fakeSemanticClient{
-			distillFn: func(_ context.Context, _ llm.ProcedureDistillInput, _ uint64, _ llm.AdmissionFunc) (llm.ProcedureDistillOutput, llm.Usage, error) {
-				if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-					return tx.UpsertJob(liveWorkerB)
-				}); err != nil {
-					t.Errorf("seed liveWorkerB: %v", err)
-				}
-				proc := sampleProcedureContent("Safe Staging Release")
-				return llm.ProcedureDistillOutput{
-					Ops: []llm.ProcedureDistillationOp{{
-						Action:            llm.DistillActionAdd,
-						SupportingDigests: []string{digs[0].String(), digs[1].String()},
-						SupportingRefs:    []string{makeObsID(1).String(), makeObsID(2).String()},
-						Procedure:         &proc,
-					}},
-				}, llm.Usage{InputTokens: 200, OutputTokens: 80, Calls: 1}, nil
-			},
+			distillFn: makeDistillAddFn("Safe Staging Release", digs[:2],
+				[]string{makeObsID(1).String(), makeObsID(2).String()}, llm.Usage{InputTokens: 200, OutputTokens: 80, Calls: 1}, func() {
+					if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+						return tx.UpsertJob(liveWorkerB)
+					}); err != nil {
+						t.Errorf("seed liveWorkerB: %v", err)
+					}
+				}),
 		}
-		svc := distill.NewService(st, client, nil, fixedClock(20_000))
-		_, err := svc.Execute(context.Background(), workerA, cfg, 21_000, nil)
-		if !errors.Is(err, distill.ErrBaseConflict) {
+		if _, err := distill.NewService(st, client, nil, fixedClock(20_000)).Execute(
+			context.Background(), workerA, cfg, 21_000, nil,
+		); !errors.Is(err, distill.ErrBaseConflict) {
 			t.Fatalf("expected ErrBaseConflict for stale worker A, got %v", err)
 		}
-
 		if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
 			got, err := rx.GetJob(workerA.JobID)
 			if err != nil {
@@ -1278,12 +1071,8 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 			if got.State != "leased" || got.Attempt != 4 || got.LeaseUntilUS == nil || *got.LeaseUntilUS != leaseB {
 				t.Fatalf("stale worker A clobbered live Worker B: state=%q attempt=%d lease=%v", got.State, got.Attempt, got.LeaseUntilUS)
 			}
-			items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences})
-			if err != nil {
-				return err
-			}
-			if len(items) != 0 {
-				t.Fatalf("stale worker A must commit 0 proposals, got %d", len(items))
+			if items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences}); err != nil || len(items) != 0 {
+				t.Fatalf("stale worker A must commit 0 proposals, got len=%d err=%v", len(items), err)
 			}
 			return nil
 		}); err != nil {

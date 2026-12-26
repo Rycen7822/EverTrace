@@ -36,38 +36,108 @@ type DaemonOptions struct {
 }
 
 type DaemonProcess struct {
-	Cmd             *exec.Cmd
+	*ManagedProcess
 	SocketPath      string
 	ConfigPath      string
 	DataDir         string
 	BuildID         string
 	ShutdownTimeout time.Duration
 
-	stdout *lockedBuffer
-	stderr *lockedBuffer
-
-	waitDone chan struct{}
-	waitMu   sync.Mutex
-	waitErr  error
-
-	stopOnce sync.Once
+	stdout *LockedBuffer
+	stderr *LockedBuffer
 }
 
-type lockedBuffer struct {
+type LockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
 }
 
-func (b *lockedBuffer) Write(p []byte) (int, error) {
+func (b *LockedBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.Write(p)
 }
 
-func (b *lockedBuffer) String() string {
+func (b *LockedBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+type ManagedProcess struct {
+	Cmd      *exec.Cmd
+	Label    string
+	WaitDone chan struct{}
+	waitMu   sync.Mutex
+	waitErr  error
+	stopOnce sync.Once
+}
+
+func StartManagedProcess(cmd *exec.Cmd, label string) (*ManagedProcess, error) {
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	mp := &ManagedProcess{
+		Cmd:      cmd,
+		Label:    label,
+		WaitDone: make(chan struct{}),
+	}
+	go func() {
+		err := cmd.Wait()
+		mp.waitMu.Lock()
+		mp.waitErr = err
+		mp.waitMu.Unlock()
+		close(mp.WaitDone)
+	}()
+	return mp, nil
+}
+
+func (p *ManagedProcess) Wait() error {
+	<-p.WaitDone
+	p.waitMu.Lock()
+	defer p.waitMu.Unlock()
+	return p.waitErr
+}
+
+func (p *ManagedProcess) Signal(sig syscall.Signal) error {
+	if p == nil || p.Cmd == nil || p.Cmd.Process == nil {
+		return nil
+	}
+	return p.Cmd.Process.Signal(sig)
+}
+
+func (p *ManagedProcess) Stop(timeout time.Duration) error {
+	if p == nil {
+		return nil
+	}
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	label := p.Label
+	if label == "" {
+		label = "process"
+	}
+	var stopErr error
+	p.stopOnce.Do(func() {
+		select {
+		case <-p.WaitDone:
+			stopErr = p.Wait()
+			return
+		default:
+		}
+		_ = p.Signal(syscall.SIGTERM)
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-p.WaitDone:
+			stopErr = p.Wait()
+		case <-timer.C:
+			_ = p.Signal(syscall.SIGKILL)
+			<-p.WaitDone
+			stopErr = fmt.Errorf("%s did not exit within %s after SIGTERM (killed): %w", label, timeout, p.Wait())
+		}
+	})
+	return stopErr
 }
 
 func StartDaemon(t testing.TB, env *TestEnv, opts DaemonOptions) *DaemonProcess {
@@ -117,8 +187,8 @@ func StartDaemon(t testing.TB, env *TestEnv, opts DaemonOptions) *DaemonProcess 
 	}
 	args = append(args, opts.ExtraArgs...)
 
-	stdout := &lockedBuffer{}
-	stderr := &lockedBuffer{}
+	stdout := &LockedBuffer{}
+	stderr := &LockedBuffer{}
 
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = stdout
@@ -130,12 +200,13 @@ func StartDaemon(t testing.TB, env *TestEnv, opts DaemonOptions) *DaemonProcess 
 	childEnv = append(childEnv, opts.Env...)
 	cmd.Env = childEnv
 
-	if startErr := cmd.Start(); startErr != nil {
+	mp, startErr := StartManagedProcess(cmd, "daemon")
+	if startErr != nil {
 		t.Fatalf("testkit.StartDaemon: start %s %v: %v", bin, args, startErr)
 	}
 
 	dp := &DaemonProcess{
-		Cmd:             cmd,
+		ManagedProcess:  mp,
 		SocketPath:      sockPath,
 		ConfigPath:      cfgPath,
 		DataDir:         dataDir,
@@ -143,16 +214,7 @@ func StartDaemon(t testing.TB, env *TestEnv, opts DaemonOptions) *DaemonProcess 
 		ShutdownTimeout: shutdownTimeout,
 		stdout:          stdout,
 		stderr:          stderr,
-		waitDone:        make(chan struct{}),
 	}
-
-	go func() {
-		err := cmd.Wait()
-		dp.waitMu.Lock()
-		dp.waitErr = err
-		dp.waitMu.Unlock()
-		close(dp.waitDone)
-	}()
 
 	t.Cleanup(func() {
 		stopErr := dp.Stop(dp.ShutdownTimeout)
@@ -187,13 +249,6 @@ func (d *DaemonProcess) Logs() string {
 	return d.stdout.String() + "\n" + d.stderr.String()
 }
 
-func (d *DaemonProcess) Wait() error {
-	<-d.waitDone
-	d.waitMu.Lock()
-	defer d.waitMu.Unlock()
-	return d.waitErr
-}
-
 func (d *DaemonProcess) Dial(ctx context.Context, kind ipc.ClientKind) (*ipc.LocalClient, error) {
 	return ipc.Connect(ctx, d.SocketPath, d.BuildID, kind, 5*time.Second)
 }
@@ -225,7 +280,7 @@ func (d *DaemonProcess) WaitReady(ctx context.Context, expectMode ipc.HealthMode
 	var lastErr error
 	for {
 		select {
-		case <-d.waitDone:
+		case <-d.WaitDone:
 			return ipc.HealthResponse{}, fmt.Errorf("daemon exited before ready: %w", d.Wait())
 		case <-ctx.Done():
 			return ipc.HealthResponse{}, fmt.Errorf("timed out waiting for %s health on %s (last err: %v)",
@@ -255,7 +310,7 @@ func (d *DaemonProcess) WaitReady(ctx context.Context, expectMode ipc.HealthMode
 		}
 
 		select {
-		case <-d.waitDone:
+		case <-d.WaitDone:
 			return ipc.HealthResponse{}, fmt.Errorf("daemon exited before ready: %w", d.Wait())
 		case <-ctx.Done():
 			return ipc.HealthResponse{}, fmt.Errorf("timed out waiting for %s health on %s (last err: %v)",
@@ -280,43 +335,6 @@ func (d *DaemonProcess) TriggerConfigReload(ctx context.Context) (ipc.ConfigRelo
 		return ipc.ConfigReloadResponse{}, ipc.ErrUnexpectedMessage
 	}
 	return *resp.ConfigReload, nil
-}
-
-func (d *DaemonProcess) Signal(sig syscall.Signal) error {
-	if d == nil || d.Cmd == nil || d.Cmd.Process == nil {
-		return nil
-	}
-	return d.Cmd.Process.Signal(sig)
-}
-
-func (d *DaemonProcess) Stop(timeout time.Duration) error {
-	if d == nil {
-		return nil
-	}
-	if timeout <= 0 {
-		timeout = 5 * time.Second
-	}
-	var stopErr error
-	d.stopOnce.Do(func() {
-		select {
-		case <-d.waitDone:
-			stopErr = d.Wait()
-			return
-		default:
-		}
-		_ = d.Signal(syscall.SIGTERM)
-		timer := time.NewTimer(timeout)
-		defer timer.Stop()
-		select {
-		case <-d.waitDone:
-			stopErr = d.Wait()
-		case <-timer.C:
-			_ = d.Signal(syscall.SIGKILL)
-			<-d.waitDone
-			stopErr = fmt.Errorf("daemon did not exit within %s after SIGTERM (killed): %w", timeout, d.Wait())
-		}
-	})
-	return stopErr
 }
 
 func replaceOrAppendEnv(env []string, key, val string) []string {
