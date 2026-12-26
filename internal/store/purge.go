@@ -93,43 +93,11 @@ func (tx *Tx) ForgetObject(req ForgetObjectRequest) (*ForgetObjectResult, error)
 }
 
 func bumpObjectDeletionGeneration(conn *sqlite3.Conn) (int64, error) {
-	stmt, _, err := conn.Prepare(`
-		UPDATE store_meta
-		SET object_deletion_generation = object_deletion_generation + 1
-		WHERE id = 1
-		RETURNING object_deletion_generation
-	`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, err
-		}
-		return 0, ErrStoreCorrupt
-	}
-	return stmt.ColumnInt64(0), nil
+	return bumpStoreMetaCounter(conn, "object_deletion_generation")
 }
 
 func bumpScopePurgeGeneration(conn *sqlite3.Conn) (int64, error) {
-	stmt, _, err := conn.Prepare(`
-		UPDATE store_meta
-		SET scope_purge_generation = scope_purge_generation + 1
-		WHERE id = 1
-		RETURNING scope_purge_generation
-	`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, err
-		}
-		return 0, ErrStoreCorrupt
-	}
-	return stmt.ColumnInt64(0), nil
+	return bumpStoreMetaCounter(conn, "scope_purge_generation")
 }
 
 func applyObjectForgetInConn(
@@ -1693,20 +1661,14 @@ func (r *ReadTx) IsRepositoryPurged(repositoryID string) (bool, error) {
 }
 
 func listObjectDeletionsConn(conn *sqlite3.Conn) ([]ObjectDeletion, error) {
-	stmt, _, err := conn.Prepare(`
+	return queryAll(conn, `
 		SELECT target_kind, target_id, phase, deletion_generation, purge_job_id, purge_job_audit_ref,
 		       semantic_kind_hash, canonical_payload_hash, scope_identity_hash, source_derivation_guard_hash,
 		       exact_revision_ids_json, recorded_at_us, updated_seq, payload_json
 		FROM object_deletions
 		ORDER BY deletion_generation ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	out := make([]ObjectDeletion, 0)
-	for stmt.Step() {
-		out = append(out, ObjectDeletion{
+	`, func(stmt *sqlite3.Stmt) (ObjectDeletion, error) {
+		return ObjectDeletion{
 			TargetKind:                stmt.ColumnText(0),
 			TargetID:                  stmt.ColumnText(1),
 			Phase:                     stmt.ColumnText(2),
@@ -1721,26 +1683,19 @@ func listObjectDeletionsConn(conn *sqlite3.Conn) ([]ObjectDeletion, error) {
 			RecordedAtUS:              stmt.ColumnInt64(11),
 			UpdatedSeq:                stmt.ColumnInt64(12),
 			PayloadJSON:               stmt.ColumnText(13),
-		})
-	}
-	return out, stmt.Err()
+		}, nil
+	})
 }
 
 func listScopePurgesConn(conn *sqlite3.Conn) ([]ScopePurge, error) {
-	stmt, _, err := conn.Prepare(`
+	return queryAll(conn, `
 		SELECT repository_id, repository_revision, stage, confirmation_frontier,
 		       deletion_generation, next_ordinal, purge_job_id, terminal_audit_ref,
 		       recorded_at_us, updated_seq, payload_json
 		FROM scope_purges
 		ORDER BY deletion_generation ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	out := make([]ScopePurge, 0)
-	for stmt.Step() {
-		out = append(out, ScopePurge{
+	`, func(stmt *sqlite3.Stmt) (ScopePurge, error) {
+		return ScopePurge{
 			RepositoryID:         stmt.ColumnText(0),
 			RepositoryRevision:   stmt.ColumnInt64(1),
 			Stage:                stmt.ColumnText(2),
@@ -1752,26 +1707,19 @@ func listScopePurgesConn(conn *sqlite3.Conn) ([]ScopePurge, error) {
 			RecordedAtUS:         stmt.ColumnInt64(8),
 			UpdatedSeq:           stmt.ColumnInt64(9),
 			PayloadJSON:          stmt.ColumnText(10),
-		})
-	}
-	return out, stmt.Err()
+		}, nil
+	})
 }
 
 func listSuppressionHashesConn(conn *sqlite3.Conn) ([]SuppressionHash, error) {
-	stmt, _, err := conn.Prepare(`SELECT ref_hash, target_kind, target_id FROM suppression_hashes ORDER BY ref_hash ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	out := make([]SuppressionHash, 0)
-	for stmt.Step() {
-		out = append(out, SuppressionHash{
-			RefHash:    stmt.ColumnText(0),
-			TargetKind: stmt.ColumnText(1),
-			TargetID:   stmt.ColumnText(2),
+	return queryAll(conn, `SELECT ref_hash, target_kind, target_id FROM suppression_hashes ORDER BY ref_hash ASC`,
+		func(stmt *sqlite3.Stmt) (SuppressionHash, error) {
+			return SuppressionHash{
+				RefHash:    stmt.ColumnText(0),
+				TargetKind: stmt.ColumnText(1),
+				TargetID:   stmt.ColumnText(2),
+			}, nil
 		})
-	}
-	return out, stmt.Err()
 }
 
 func deleteSearchDocsConnWhere(conn *sqlite3.Conn, whereSQL string, args []any) (int, error) {

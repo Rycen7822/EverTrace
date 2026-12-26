@@ -346,19 +346,23 @@ func TestListSessionEpisodesSuppressesForgottenObservationsAndPagination(t *test
 			return fmt.Errorf("CountSessionEpisodes(sess-ep-hide)=%d, want 0", hideTotal)
 		}
 		// Direct helper calls must also omit suppressed digests.
-		epDigs, err := rx.listEpisodeDigests(epHideID)
+		supp, err := rx.loadSessionEpisodeSuppression()
+		if err != nil {
+			return err
+		}
+		epDigs, err := rx.listEpisodeDigestsWithSuppression(epHideID, supp)
 		if err != nil {
 			return err
 		}
 		if len(epDigs) != 0 {
-			return fmt.Errorf("listEpisodeDigests(epHideID) leaked %d digests", len(epDigs))
+			return fmt.Errorf("listEpisodeDigestsWithSuppression(epHideID) leaked %d digests", len(epDigs))
 		}
-		legDigs, err := rx.listLegacySourceDigests(srcInstHide, true)
+		legDigs, err := rx.listLegacySourceDigestsWithSuppression(srcInstHide, true, supp)
 		if err != nil {
 			return err
 		}
 		if len(legDigs) != 0 {
-			return fmt.Errorf("listLegacySourceDigests(srcInstHide) leaked %d digests", len(legDigs))
+			return fmt.Errorf("listLegacySourceDigestsWithSuppression(srcInstHide) leaked %d digests", len(legDigs))
 		}
 
 		// Mixed sibling session: CountSessionEpisodes == 2 (epMixKeep2 and epMixKeep1 ONLY).

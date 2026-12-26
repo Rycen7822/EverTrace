@@ -257,12 +257,6 @@ type WorkEpisode struct {
 	PayloadJSON       string
 }
 
-type EpisodeSession struct {
-	EpisodeID       string
-	SessionID       string
-	SourceWatermark int64
-}
-
 type WorkAttempt struct {
 	RevisionID           string
 	AttemptID            string
@@ -633,15 +627,6 @@ type ProposalAudit struct {
 	RecurrenceCount      int64
 	LastRecurredAtUS     int64
 	UpdatedAtUS          int64
-}
-
-type DeepDreamNegativePair struct {
-	PairKey     string
-	LeftID      string
-	LeftRev     string
-	RightID     string
-	RightRev    string
-	UpdatedAtUS int64
 }
 
 // ============================================================================

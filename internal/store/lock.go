@@ -160,13 +160,6 @@ func (l *SiblingWriterLock) DataDir() string { return l.dataDir }
 // LockPath returns the sibling `.writer.lock` path.
 func (l *SiblingWriterLock) LockPath() string { return l.lockPath }
 
-// OwnerPID returns the PID that acquired the lock.
-func (l *SiblingWriterLock) OwnerPID() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.ownerPID
-}
-
 // ValidateHeld verifies that the lock is still held by the acquiring PID and
 // that parent directory, lock file, and data_dir identities have not changed.
 func (l *SiblingWriterLock) ValidateHeld() error {

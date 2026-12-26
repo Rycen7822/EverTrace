@@ -16,39 +16,34 @@ import (
 // ============================================================================
 
 func (r *ReadTx) GetStoreMeta() (*StoreMeta, error) {
-	stmt, _, err := r.conn.Prepare(`
+	m, err := queryOne(r.conn, `
 		SELECT schema_version, store_uuid, seq_counter, object_deletion_generation,
 		       scope_purge_generation, last_vitality_sweep_at_us, config_version,
 		       effective_config_hash, vector_model, vector_dimension,
 		       config_current_json, config_attempt_json
 		FROM store_meta WHERE id = 1
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("store: prepare get store_meta: %w", err)
-	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
+	`, func(stmt *sqlite3.Stmt) (StoreMeta, error) {
+		var m StoreMeta
+		m.SchemaVersion = stmt.ColumnInt64(0)
+		m.StoreUUID = stmt.ColumnText(1)
+		m.SeqCounter = stmt.ColumnInt64(2)
+		m.ObjectDeletionGeneration = stmt.ColumnInt64(3)
+		m.ScopePurgeGeneration = stmt.ColumnInt64(4)
+		m.LastVitalitySweepAtUS = stmt.ColumnInt64(5)
+		m.ConfigVersion = stmt.ColumnInt64(6)
+		hashBlob := stmt.ColumnRawBlob(7)
+		if len(hashBlob) == 32 {
+			copy(m.EffectiveConfigHash[:], hashBlob)
 		}
-		return nil, ErrNotFound
+		m.VectorModel = stmt.ColumnText(8)
+		m.VectorDimension = stmt.ColumnInt64(9)
+		m.ConfigCurrentJSON = scanNullText(stmt, 10)
+		m.ConfigAttemptJSON = scanNullText(stmt, 11)
+		return m, nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	var m StoreMeta
-	m.SchemaVersion = stmt.ColumnInt64(0)
-	m.StoreUUID = stmt.ColumnText(1)
-	m.SeqCounter = stmt.ColumnInt64(2)
-	m.ObjectDeletionGeneration = stmt.ColumnInt64(3)
-	m.ScopePurgeGeneration = stmt.ColumnInt64(4)
-	m.LastVitalitySweepAtUS = stmt.ColumnInt64(5)
-	m.ConfigVersion = stmt.ColumnInt64(6)
-	hashBlob := stmt.ColumnRawBlob(7)
-	if len(hashBlob) == 32 {
-		copy(m.EffectiveConfigHash[:], hashBlob)
-	}
-	m.VectorModel = stmt.ColumnText(8)
-	m.VectorDimension = stmt.ColumnInt64(9)
-	m.ConfigCurrentJSON = scanNullText(stmt, 10)
-	m.ConfigAttemptJSON = scanNullText(stmt, 11)
 	return &m, nil
 }
 
@@ -104,25 +99,16 @@ func (tx *Tx) UpsertRepository(repo Repository) error {
 }
 
 func (r *ReadTx) GetRepository(repositoryID string) (*Repository, error) {
-	stmt, _, err := r.conn.Prepare(`
+	repo, err := queryOne(r.conn, `
 		SELECT repository_id, repository_revision, predecessor_revision, derived_from,
 		       object_format, common_dir_dev, common_dir_ino, current_path,
 		       user_disabled, trust_revoked, revalidated_inventory_id,
 		       recorded_at_us, updated_seq, payload_json
 		FROM repositories WHERE repository_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (Repository, error) { return scanRepository(stmt), nil }, repositoryID)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, repositoryID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	repo := scanRepository(stmt)
 	return &repo, nil
 }
 
@@ -159,35 +145,16 @@ func (r *ReadTx) ListRepositories(afterRepositoryID string, limit int) ([]Reposi
 		args = append(args, afterRepositoryID)
 	}
 	args = append(args, int64(limit+1))
-	stmt, _, err := r.conn.Prepare(`
+	return queryPage(r.conn, `
 		SELECT r.repository_id, r.repository_revision, r.predecessor_revision, r.derived_from,
 		       r.object_format, r.common_dir_dev, r.common_dir_ino, r.current_path,
 		       r.user_disabled, r.trust_revoked, r.revalidated_inventory_id,
 		       r.recorded_at_us, r.updated_seq, r.payload_json
 		FROM repositories r
-		WHERE ` + strings.Join(conds, ` AND `) + `
+		WHERE `+strings.Join(conds, ` AND `)+`
 		ORDER BY r.repository_id DESC
 		LIMIT ?
-	`)
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-	out := make([]Repository, 0)
-	for stmt.Step() {
-		out = append(out, scanRepository(stmt))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
-	}
-	return out, hasMore, nil
+	`, limit, func(stmt *sqlite3.Stmt) (Repository, error) { return scanRepository(stmt), nil }, args...)
 }
 
 func (tx *Tx) UpsertWorktree(wt Worktree) error {
@@ -227,24 +194,15 @@ func (tx *Tx) UpsertWorktree(wt Worktree) error {
 }
 
 func (r *ReadTx) GetCurrentWorktree(worktreeID string) (*Worktree, error) {
-	stmt, _, err := r.conn.Prepare(`
+	wt, err := queryOne(r.conn, `
 		SELECT worktree_id, worktree_revision, is_current, repository_id, kind, lifecycle,
 		       current_path, current_snapshot_id, recreated_from_worktree_id,
 		       recorded_at_us, updated_seq, payload_json
 		FROM worktrees WHERE worktree_id = ? AND is_current = 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (Worktree, error) { return scanWorktree(stmt), nil }, worktreeID)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, worktreeID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	wt := scanWorktree(stmt)
 	return &wt, nil
 }
 
@@ -282,34 +240,15 @@ func (r *ReadTx) ListWorktrees(repositoryID, afterWorktreeID string, limit int) 
 		args = append(args, afterWorktreeID)
 	}
 	args = append(args, int64(limit+1))
-	stmt, _, err := r.conn.Prepare(`
+	return queryPage(r.conn, `
 		SELECT w.worktree_id, w.worktree_revision, w.is_current, w.repository_id, w.kind, w.lifecycle,
 		       w.current_path, w.current_snapshot_id, w.recreated_from_worktree_id,
 		       w.recorded_at_us, w.updated_seq, w.payload_json
 		FROM worktrees w
-		WHERE ` + strings.Join(conds, ` AND `) + `
+		WHERE `+strings.Join(conds, ` AND `)+`
 		ORDER BY w.worktree_id DESC
 		LIMIT ?
-	`)
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-	out := make([]Worktree, 0)
-	for stmt.Step() {
-		out = append(out, scanWorktree(stmt))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
-	}
-	return out, hasMore, nil
+	`, limit, func(stmt *sqlite3.Stmt) (Worktree, error) { return scanWorktree(stmt), nil }, args...)
 }
 
 func (tx *Tx) UpsertWorktreeSnapshot(snap WorktreeSnapshot) error {
@@ -405,24 +344,15 @@ func (r *ReadTx) ListCapabilityInventories(repositoryID, worktreeID, cwd string,
 		args = append(args, cwd)
 	}
 	args = append(args, int64(limit))
-	stmt, _, err := r.conn.Prepare(`
+	return queryAll(r.conn, `
 		SELECT ci.job_id, ci.repository_id, ci.worktree_id, ci.cwd, ci.repository_revision,
 		       ci.snapshot_cas_ref, ci.recorded_at_us, ci.updated_seq, ci.payload_json
 		FROM capability_inventories ci
-		WHERE ` + strings.Join(conds, ` AND `) + `
+		WHERE `+strings.Join(conds, ` AND `)+`
 		ORDER BY ci.recorded_at_us DESC, ci.job_id DESC
 		LIMIT ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, err
-	}
-	out := make([]CapabilityInventory, 0)
-	for stmt.Step() {
-		out = append(out, CapabilityInventory{
+	`, func(stmt *sqlite3.Stmt) (CapabilityInventory, error) {
+		return CapabilityInventory{
 			JobID:              stmt.ColumnText(0),
 			RepositoryID:       stmt.ColumnText(1),
 			WorktreeID:         stmt.ColumnText(2),
@@ -432,9 +362,8 @@ func (r *ReadTx) ListCapabilityInventories(repositoryID, worktreeID, cwd string,
 			RecordedAtUS:       stmt.ColumnInt64(6),
 			UpdatedSeq:         stmt.ColumnInt64(7),
 			PayloadJSON:        stmt.ColumnText(8),
-		})
-	}
-	return out, stmt.Err()
+		}, nil
+	}, args...)
 }
 
 // ============================================================================
@@ -544,19 +473,12 @@ func (r *ReadTx) GetSession(sourceKey string, includeMissing bool) (*Session, er
 	if !includeMissing {
 		q += ` AND source_missing = 0`
 	}
-	stmt, _, err := r.conn.Prepare(q)
+	s, err := queryOne(r.conn, q, func(stmt *sqlite3.Stmt) (Session, error) {
+		return scanSession(stmt), nil
+	}, sourceKey)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, sourceKey)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	s := scanSession(stmt)
 	return &s, nil
 }
 
@@ -860,7 +782,7 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 	}
 	pageArgs = append(pageArgs, int64(limit+1))
 
-	stmt, _, err := r.conn.Prepare(`
+	items, hasMore, err := queryPage(r.conn, `
 		SELECT s.source_key, s.session_id, s.source_instance_id, s.revision, s.source_path, s.source_format,
 		       s.source_revision, s.source_fingerprint, s.host, s.model_profile, s.title,
 		       s.is_subagent, s.source_missing, s.metadata_state, s.body_state, s.access_decision,
@@ -868,27 +790,12 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 		       s.prospective_repository_id, s.prospective_worktree_id, s.prospective_origin_closed,
 		       s.file_size, s.file_mtime_us, s.started_at_us, s.ended_at_us, s.updated_at_us, s.updated_seq, s.metadata_json
 		FROM sessions s
-		WHERE ` + strings.Join(pageConds, ` AND `) + `
+		WHERE `+strings.Join(pageConds, ` AND `)+`
 		ORDER BY s.updated_at_us DESC, s.source_key ASC
 		LIMIT ?
-	`)
+	`, limit, func(stmt *sqlite3.Stmt) (Session, error) { return scanSession(stmt), nil }, pageArgs...)
 	if err != nil {
 		return nil, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, pageArgs); err != nil {
-		return nil, err
-	}
-	items := make([]Session, 0)
-	for stmt.Step() {
-		items = append(items, scanSession(stmt))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, err
-	}
-	hasMore := len(items) > limit
-	if hasMore {
-		items = items[:limit]
 	}
 	var nextCursor string
 	if hasMore && len(items) > 0 {
@@ -1015,51 +922,33 @@ func (r *ReadTx) ListSourceArchiveRevisions(
 	}
 	args = append(args, int64(limit+1))
 
-	stmt, _, err := r.conn.Prepare(`
+	return queryPage(r.conn, `
 		SELECT sw.source_instance_id, sw.source_revision, sw.previous_revision, sw.revision_mode,
 		       sw.admission_seq, sw.source_sequence, sw.confirmed_prefix_digest,
 		       sw.earlier_fence_byte, sw.earlier_through_byte, sw.earlier_prefix_digest, sw.updated_seq,
 		       CASE WHEN sw.source_revision = ? THEN 1 ELSE 0 END AS is_current
 		FROM source_watermarks sw
-		WHERE ` + strings.Join(conds, ` AND `) + `
+		WHERE `+strings.Join(conds, ` AND `)+`
 		ORDER BY is_current DESC, sw.admission_seq DESC, sw.source_sequence DESC, sw.source_revision DESC
 		LIMIT ?
-	`)
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-	out := make([]SourceArchiveRevisionItem, 0)
-	for stmt.Step() {
-		wm := SourceWatermark{
-			SourceInstanceID:      stmt.ColumnText(0),
-			SourceRevision:        stmt.ColumnText(1),
-			PreviousRevision:      scanNullText(stmt, 2),
-			RevisionMode:          stmt.ColumnText(3),
-			AdmissionSeq:          stmt.ColumnInt64(4),
-			SourceSequence:        stmt.ColumnInt64(5),
-			ConfirmedPrefixDigest: scanNullText(stmt, 6),
-			EarlierFenceByte:      scanNullInt64(stmt, 7),
-			EarlierThroughByte:    scanNullInt64(stmt, 8),
-			EarlierPrefixDigest:   scanNullText(stmt, 9),
-			UpdatedSeq:            stmt.ColumnInt64(10),
-		}
-		out = append(out, SourceArchiveRevisionItem{
-			Watermark: wm,
+	`, limit, func(stmt *sqlite3.Stmt) (SourceArchiveRevisionItem, error) {
+		return SourceArchiveRevisionItem{
+			Watermark: SourceWatermark{
+				SourceInstanceID:      stmt.ColumnText(0),
+				SourceRevision:        stmt.ColumnText(1),
+				PreviousRevision:      scanNullText(stmt, 2),
+				RevisionMode:          stmt.ColumnText(3),
+				AdmissionSeq:          stmt.ColumnInt64(4),
+				SourceSequence:        stmt.ColumnInt64(5),
+				ConfirmedPrefixDigest: scanNullText(stmt, 6),
+				EarlierFenceByte:      scanNullInt64(stmt, 7),
+				EarlierThroughByte:    scanNullInt64(stmt, 8),
+				EarlierPrefixDigest:   scanNullText(stmt, 9),
+				UpdatedSeq:            stmt.ColumnInt64(10),
+			},
 			IsCurrent: scanBool(stmt, 11),
-		})
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
-	}
-	return out, hasMore, nil
+		}, nil
+	}, args...)
 }
 
 func (tx *Tx) UpsertSourceRecord(rec SourceRecord) error {
@@ -1289,7 +1178,7 @@ func (r *ReadTx) ListSourceArchiveRecords(q SourceArchiveRecordsQuery) ([]Source
 	}
 	args = append(args, int64(limit+1))
 
-	stmt, _, err := r.conn.Prepare(`
+	return queryPage(r.conn, `
 		SELECT sr.source_observation_id, sr.source_receipt_id, sr.source_instance_id, sr.source_revision,
 		       sr.source_record_identity, sr.source_session_ref, sr.source_kind, sr.observation_role, sr.archive_mode,
 		       sr.source_sequence, sr.source_sequence_origin, sr.close_watermark, sr.byte_start, sr.byte_end,
@@ -1299,29 +1188,10 @@ func (r *ReadTx) ListSourceArchiveRecords(q SourceArchiveRecordsQuery) ([]Source
 		       sr.surface_text, sr.surface_span_hash, sr.suppression_ref_hash, sr.surface_seq,
 		       sr.updated_seq, sr.receipt_json, sr.observation_json, sr.surface_json
 		FROM source_records sr
-		WHERE ` + strings.Join(conds, ` AND `) + `
+		WHERE `+strings.Join(conds, ` AND `)+`
 		ORDER BY sr.source_sequence ASC, sr.source_receipt_id ASC
 		LIMIT ?
-	`)
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-	out := make([]SourceRecord, 0)
-	for stmt.Step() {
-		out = append(out, scanSourceRecord(stmt))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
-	}
-	return out, hasMore, nil
+	`, limit, func(stmt *sqlite3.Stmt) (SourceRecord, error) { return ScanSourceRecord(stmt), nil }, args...)
 }
 
 // PassiveSourceRecentItem represents one recent receipt or digest in Query #14.
@@ -1364,32 +1234,15 @@ func (r *ReadTx) ListPassiveSourceRecent(repositoryID string, limit int) ([]Pass
 	}
 	args = append(args, int64(limit+1))
 
-	stmt, _, err := r.conn.Prepare(q)
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-	out := make([]PassiveSourceRecentItem, 0)
-	for stmt.Step() {
-		out = append(out, PassiveSourceRecentItem{
+	return queryPage(r.conn, q, limit, func(stmt *sqlite3.Stmt) (PassiveSourceRecentItem, error) {
+		return PassiveSourceRecentItem{
 			Kind:         stmt.ColumnText(0),
 			ID:           stmt.ColumnText(1),
 			RepositoryID: scanNullText(stmt, 2),
 			UpdatedSeq:   stmt.ColumnInt64(3),
 			PayloadJSON:  stmt.ColumnText(4),
-		})
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, false, err
-	}
-	truncated := len(out) > limit
-	if truncated {
-		out = out[:limit]
-	}
-	return out, truncated, nil
+		}, nil
+	}, args...)
 }
 
 func (tx *Tx) UpsertCaptureLane(lane CaptureLane) error {

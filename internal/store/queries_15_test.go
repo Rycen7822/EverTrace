@@ -274,13 +274,14 @@ func TestAll15PaginatedListQueriesAndCRUD(t *testing.T) {
 		}
 
 		// #5 Overview Review & Work (has_open_loops=1 + last_run max by created_at_us).
-		revItems, err := rx.ListOverviewReview(OverviewReviewQuery{UseEventTime: true, Limit: 10})
-		if err != nil || len(revItems) == 0 || revItems[0].RowID != "work_episode:eprev-1" {
-			t.Fatalf("#5a ListOverviewReview event-time order mismatch: %+v err=%v", revItems, err)
+		revRes, err := rx.ListOverviewReviewPage(OverviewQuery{UseEventTime: true, Limit: 10})
+		if err != nil || len(revRes.Items) == 0 || revRes.Items[0].RowID != "work_episode:eprev-1" {
+			t.Fatalf("#5a ListOverviewReviewPage event-time order mismatch: %+v err=%v", revRes, err)
 		}
-		ow, err := rx.ListOverviewWork(false, 10)
-		if err != nil || ow.WorkCount != 2 || ow.OpenWorkCount != 1 || ow.LoopCount != 2 || len(ow.Items) != 1 || ow.Items[0].LastRun == nil || ow.Items[0].LastRun.DerivationRunID != "srun:2" {
-			t.Fatalf("#5b ListOverviewWork mismatch: %+v err=%v", ow, err)
+		ow, err := rx.ListOverviewWorkQuery(OverviewQuery{UseEventTime: false, Limit: 10})
+		if err != nil || ow.WorkCount != 2 || ow.OpenWorkCount != 1 || ow.LoopCount != 2 || len(ow.Items) != 1 ||
+			ow.Items[0].LastRun == nil || ow.Items[0].LastRun.DerivationRunID != "srun:2" {
+			t.Fatalf("#5b ListOverviewWorkQuery mismatch: %+v err=%v", ow, err)
 		}
 
 		// #6 References: updated_seq DESC, stable_key DESC + strict cursor reject.

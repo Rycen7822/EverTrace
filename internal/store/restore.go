@@ -1212,16 +1212,27 @@ func validatePrivateConfigStat(st *unix.Stat_t, euid uint32, displayPath string)
 	return nil
 }
 
-func openOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
+func wrapUnsafePathErr(msg string, cause error) error {
+	if cause != nil {
+		return fmt.Errorf("%w: %s: %w", ErrUnsafePath, msg, cause)
+	}
+	return fmt.Errorf("%w: %s", ErrUnsafePath, msg)
+}
+
+func openNoSymlinkPrivateDir(
+	dir string,
+	statCheck func(*unix.Stat_t, uint32, string) error,
+	wrapErr func(string, error) error,
+) (int, unix.Stat_t, error) {
 	parts, err := security.ValidateLexicalAbsolutePath(dir)
 	if err != nil || len(parts) == 0 {
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: invalid dir %q", ErrUnsafePath, dir)
+		return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("invalid dir %q", dir), nil)
 	}
 	curFD, err := restoreOpenatNoEINTR(
 		unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
 	)
 	if err != nil {
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: open root: %v", ErrUnsafePath, err)
+		return -1, unix.Stat_t{}, wrapErr("open root", err)
 	}
 	for _, comp := range parts {
 		nextFD, err := restoreOpenatNoEINTR(
@@ -1229,29 +1240,63 @@ func openOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
 		)
 		_ = unix.Close(curFD)
 		if err != nil {
-			return -1, unix.Stat_t{}, fmt.Errorf("%w: open ancestor %q: %w", ErrUnsafePath, comp, err)
+			return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("open ancestor %q", comp), err)
 		}
 		var st unix.Stat_t
 		if err := restoreFstatNoEINTR(nextFD, &st); err != nil {
 			_ = unix.Close(nextFD)
-			return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat ancestor %q: %v", ErrUnsafePath, comp, err)
+			return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("fstat ancestor %q", comp), err)
 		}
 		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 			_ = unix.Close(nextFD)
-			return -1, unix.Stat_t{}, fmt.Errorf("%w: ancestor %q is not a directory", ErrUnsafePath, comp)
+			return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("ancestor %q is not a directory", comp), nil)
 		}
 		curFD = nextFD
 	}
 	var st unix.Stat_t
 	if err := restoreFstatNoEINTR(curFD, &st); err != nil {
 		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat dir %q: %v", ErrUnsafePath, dir, err)
+		return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("fstat dir %q", dir), err)
 	}
-	if err := validateOwnedPrivateDirStat(&st, uint32(os.Geteuid()), dir); err != nil {
+	if err := statCheck(&st, uint32(os.Geteuid()), dir); err != nil {
 		_ = unix.Close(curFD)
 		return -1, unix.Stat_t{}, err
 	}
 	return curFD, st, nil
+}
+
+func revalidatePrivateDir(
+	dir string,
+	dirFD int,
+	expected security.FileIdentity,
+	euid uint32,
+	statCheck func(*unix.Stat_t, uint32, string) error,
+	openFn func(string) (int, unix.Stat_t, error),
+	wrapErr func(string, error) error,
+) error {
+	var heldSt unix.Stat_t
+	if err := restoreFstatNoEINTR(dirFD, &heldSt); err != nil {
+		return wrapErr("fstat pinned dir", err)
+	}
+	if err := statCheck(&heldSt, euid, dir); err != nil {
+		return err
+	}
+	if !security.FileIdentityFromStat(&heldSt).SameFile(expected) {
+		return wrapErr("pinned dir identity mismatch", nil)
+	}
+	checkFD, checkSt, err := openFn(dir)
+	if err != nil {
+		return err
+	}
+	_ = unix.Close(checkFD)
+	if !security.FileIdentityFromStat(&checkSt).SameFile(expected) {
+		return wrapErr("dir replaced during operation", nil)
+	}
+	return nil
+}
+
+func openOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
+	return openNoSymlinkPrivateDir(dir, validateOwnedPrivateDirStat, wrapUnsafePathErr)
 }
 
 // inspectOwnedPrivateParent walks dir from "/" using O_DIRECTORY|O_NOFOLLOW without
@@ -1431,25 +1476,10 @@ func revalidateOwnedPrivateParent(
 	expected security.FileIdentity,
 	euid uint32,
 ) error {
-	var heldSt unix.Stat_t
-	if err := restoreFstatNoEINTR(dirFD, &heldSt); err != nil {
-		return fmt.Errorf("%w: fstat pinned config parent: %v", ErrUnsafePath, err)
-	}
-	if err := validateOwnedPrivateDirStat(&heldSt, euid, parentPath); err != nil {
-		return err
-	}
-	if !security.FileIdentityFromStat(&heldSt).SameFile(expected) {
-		return fmt.Errorf("%w: pinned config parent identity mismatch", ErrUnsafePath)
-	}
-	checkFD, checkSt, err := openOwnedPrivateDir(parentPath)
-	if err != nil {
-		return err
-	}
-	_ = unix.Close(checkFD)
-	if !security.FileIdentityFromStat(&checkSt).SameFile(expected) {
-		return fmt.Errorf("%w: config parent directory replaced during restore", ErrUnsafePath)
-	}
-	return nil
+	return revalidatePrivateDir(
+		parentPath, dirFD, expected, euid,
+		validateOwnedPrivateDirStat, openOwnedPrivateDir, wrapUnsafePathErr,
+	)
 }
 
 func validateExistingConfigAt(dirFD int, name string, euid uint32, displayPath string) error {

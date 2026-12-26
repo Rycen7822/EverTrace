@@ -17,6 +17,9 @@ const (
 	dailyUsageMaxInputTokens  uint64 = 100_000
 	dailyUsageMaxOutputTokens uint64 = 8_192
 	dailyUsageKindSynthesis          = "semantic_synthesis_v1"
+
+	llmBudgetJobKindsSQL = `'semantic_synthesis_v1', 'session_episode_segmentation_v1', ` +
+		`'asset_extraction_v1', 'procedure_distillation_v1', 'deep_dream_v1'`
 )
 
 // UTCDayBoundsUS returns the inclusive start and exclusive end microsecond
@@ -85,10 +88,7 @@ func ReadDailyLLMUsage(
 		SELECT job_id, kind, state, budget_json, terminal_json, occurred_at_us
 		FROM jobs
 		WHERE model_id IS NOT NULL
-		  AND kind IN (
-		    'semantic_synthesis_v1', 'session_episode_segmentation_v1',
-		    'asset_extraction_v1', 'procedure_distillation_v1', 'deep_dream_v1'
-		  )
+		  AND kind IN (` + llmBudgetJobKindsSQL + `)
 		  AND (state = 'leased' OR (occurred_at_us >= ? AND occurred_at_us < ?))`,
 		func(stmt *sqlite3.Stmt) error {
 			jobID, kind, state, budgetJSON := stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2), stmt.ColumnText(3)

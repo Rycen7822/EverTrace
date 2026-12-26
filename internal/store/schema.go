@@ -2,6 +2,7 @@ package store
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -260,46 +261,36 @@ func validatePhysicalSchema(conn *sqlite3.Conn) error {
 }
 
 func countUserTables(conn *sqlite3.Conn) (int64, error) {
-	stmt, _, err := conn.Prepare(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+	n, err := querySingleInt64(conn, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return 0, nil
+		}
 		return 0, fmt.Errorf("store: count tables: %w", err)
 	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, fmt.Errorf("store: step count tables: %w", err)
-		}
-		return 0, nil
-	}
-	return stmt.ColumnInt64(0), nil
+	return n, nil
 }
 
 func queryPragmaInt64(conn *sqlite3.Conn, pragmaSQL string) (int64, error) {
-	stmt, _, err := conn.Prepare(pragmaSQL)
+	v, err := querySingleInt64(conn, pragmaSQL)
 	if err != nil {
-		return 0, fmt.Errorf("store: prepare %s: %w", pragmaSQL, err)
-	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, fmt.Errorf("store: step %s: %w", pragmaSQL, err)
+		if errors.Is(err, ErrNotFound) {
+			return 0, fmt.Errorf("%w: %s returned no rows", ErrStoreCorrupt, pragmaSQL)
 		}
-		return 0, fmt.Errorf("%w: %s returned no rows", ErrStoreCorrupt, pragmaSQL)
+		return 0, fmt.Errorf("store: %s: %w", pragmaSQL, err)
 	}
-	return stmt.ColumnInt64(0), nil
+	return v, nil
 }
 
 func queryPragmaText(conn *sqlite3.Conn, pragmaSQL string) (string, error) {
-	stmt, _, err := conn.Prepare(pragmaSQL)
+	v, err := queryOne(conn, pragmaSQL, func(stmt *sqlite3.Stmt) (string, error) {
+		return stmt.ColumnText(0), nil
+	})
 	if err != nil {
-		return "", fmt.Errorf("store: prepare %s: %w", pragmaSQL, err)
-	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return "", fmt.Errorf("store: step %s: %w", pragmaSQL, err)
+		if errors.Is(err, ErrNotFound) {
+			return "", fmt.Errorf("%w: %s returned no rows", ErrStoreCorrupt, pragmaSQL)
 		}
-		return "", fmt.Errorf("%w: %s returned no rows", ErrStoreCorrupt, pragmaSQL)
+		return "", fmt.Errorf("store: %s: %w", pragmaSQL, err)
 	}
-	return stmt.ColumnText(0), nil
+	return v, nil
 }

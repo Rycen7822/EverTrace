@@ -44,14 +44,14 @@ func TestFTS5Golden32Vectors(t *testing.T) {
 			if gotIndex != tc.IndexText {
 				t.Fatalf("NormalizeIndexText(%q):\n got: %q\nwant: %q", tc.Input, gotIndex, tc.IndexText)
 			}
-			gotQuery, ok := NormalizeQueryText(tc.Input)
+			gotQuery, ok := BuildMatchQuery(tc.Input)
 			if tc.MatchQuery == nil {
 				if ok || gotQuery != "" {
-					t.Fatalf("NormalizeQueryText(%q) = (%q, %v), want (\"\", false)", tc.Input, gotQuery, ok)
+					t.Fatalf("BuildMatchQuery(%q) = (%q, %v), want (\"\", false)", tc.Input, gotQuery, ok)
 				}
 			} else {
 				if !ok || gotQuery != *tc.MatchQuery {
-					t.Fatalf("NormalizeQueryText(%q):\n got: (%q, %v)\nwant: (%q, true)",
+					t.Fatalf("BuildMatchQuery(%q):\n got: (%q, %v)\nwant: (%q, true)",
 						tc.Input, gotQuery, ok, *tc.MatchQuery)
 				}
 			}

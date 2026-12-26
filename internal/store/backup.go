@@ -96,7 +96,7 @@ func (s *Store) CreateBackup(ctx context.Context, opts BackupOptions) (*BackupRe
 //     + FTS parity + SHA-256 tree), then atomically renames to backups/backup-<job_id>/
 //     and fsyncs backups/.
 //  6. Reopens writer connection and releases fence.
-func (s *Store) QuiesceForBackup(ctx context.Context, opts BackupOptions) (res *BackupResult, retErr error) {
+func (s *Store) QuiesceForBackup(ctx context.Context, opts BackupOptions) (*BackupResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -126,193 +126,182 @@ func (s *Store) QuiesceForBackup(ctx context.Context, opts BackupOptions) (res *
 		reserve = BackupSpaceReserveBytes
 	}
 
-	// Step 1: Acquire exclusive maintenance barrier.
-	s.fence.Lock()
-	defer s.fence.Unlock()
-	s.writerMu.Lock()
-	defer s.writerMu.Unlock()
+	// Step 1: Acquire exclusive maintenance barrier and run quiesced backup.
+	var res *BackupResult
+	if err := s.runWriterMaintenance(ctx, true, func(ctx context.Context) (fnErr error) {
+		s.quiesced.Store(true)
+		defer s.quiesced.Store(false)
 
-	if s.closed.Load() {
-		return nil, ErrStoreClosed
-	}
-	if s.poisoned.Load() || s.writer == nil {
-		return nil, ErrStoreCorrupt
-	}
-	if err := s.lock.ValidateHeld(); err != nil {
-		return nil, s.poisonWriterLocked(err)
-	}
-	if err := s.checkDataVersionLocked(); err != nil {
-		return nil, err
-	}
+		// Step 2: Drain and close ALL pooled RO connections so no internal RO
+		// snapshot can hold WAL pages open.
+		if err := s.closeAllIdleReaders(); err != nil {
+			return err
+		}
 
-	s.quiesced.Store(true)
-	defer s.quiesced.Store(false)
+		// Step 3: Attempt TRUNCATE checkpoint. If busy != 0, abort backup cleanly
+		// without closing writer so the daemon stays 100% healthy!
+		busy, err := checkpointWALTruncate(s.writer)
+		if err != nil {
+			return fmt.Errorf("store: backup wal_checkpoint: %w", err)
+		}
+		if busy != 0 {
+			return ErrBackupWALBusy
+		}
 
-	// Step 2: Drain and close ALL pooled RO connections so no internal RO
-	// snapshot can hold WAL pages open.
-	if err := s.closeAllIdleReaders(); err != nil {
-		return nil, err
-	}
+		// Capture authoritative store_meta before closing writer.
+		meta, err := (&ReadTx{ctx: ctx, conn: s.writer, store: s}).GetStoreMeta()
+		if err != nil {
+			return err
+		}
 
-	// Step 3: Attempt TRUNCATE checkpoint. If busy != 0, abort backup cleanly
-	// without closing writer so the daemon stays 100% healthy!
-	busy, err := checkpointWALTruncate(s.writer)
-	if err != nil {
-		return nil, fmt.Errorf("store: backup wal_checkpoint: %w", err)
-	}
-	if busy != 0 {
-		return nil, ErrBackupWALBusy
-	}
-
-	// Capture authoritative store_meta before closing writer.
-	meta, err := (&ReadTx{ctx: ctx, conn: s.writer, store: s}).GetStoreMeta()
-	if err != nil {
-		return nil, err
-	}
-
-	// Step 4: Close writer cleanly and ensure we ALWAYS reopen before returning.
-	if err := s.writer.Close(); err != nil {
+		// Step 4: Close writer cleanly and ensure we ALWAYS reopen before returning.
+		if err := s.writer.Close(); err != nil {
+			s.writer = nil
+			return s.poisonWriterLocked(fmt.Errorf("close writer for backup: %v", err))
+		}
 		s.writer = nil
-		return nil, s.poisonWriterLocked(fmt.Errorf("close writer for backup: %v", err))
-	}
-	s.writer = nil
 
-	defer func() {
-		if !s.closed.Load() && s.writer == nil {
-			if err := s.openWriterConnLocked(); err != nil {
-				pErr := s.poisonWriterLocked(fmt.Errorf("reopen writer after backup: %v", err))
-				res = nil
-				if retErr != nil {
-					retErr = fmt.Errorf("%w (during backup error: %v)", pErr, retErr)
-				} else {
-					retErr = pErr
+		defer func() {
+			if !s.closed.Load() && s.writer == nil {
+				if err := s.openWriterConnLocked(); err != nil {
+					pErr := s.poisonWriterLocked(fmt.Errorf("reopen writer after backup: %v", err))
+					res = nil
+					if fnErr != nil {
+						fnErr = fmt.Errorf("%w (during backup error: %v)", pErr, fnErr)
+					} else {
+						fnErr = pErr
+					}
 				}
 			}
-		}
-	}()
+		}()
 
-	// Verify -wal and -shm are absent or zero-length after clean quiesced close.
-	for _, suffix := range []string{"-wal", "-shm"} {
-		p := s.dbPath + suffix
-		var st unix.Stat_t
-		if err := unix.Lstat(p, &st); err == nil {
-			if st.Size > 0 {
-				return nil, ErrBackupWALBusy
+		// Verify -wal and -shm are absent or zero-length after clean quiesced close.
+		for _, suffix := range []string{"-wal", "-shm"} {
+			p := s.dbPath + suffix
+			var st unix.Stat_t
+			if err := unix.Lstat(p, &st); err == nil {
+				if st.Size > 0 {
+					return ErrBackupWALBusy
+				}
+			} else if !errors.Is(err, unix.ENOENT) {
+				return fmt.Errorf("%w: stat sidecar %s: %v", ErrUnsafePath, suffix, err)
 			}
-		} else if !errors.Is(err, unix.ENOENT) {
-			return nil, fmt.Errorf("%w: stat sidecar %s: %v", ErrUnsafePath, suffix, err)
 		}
-	}
 
-	// Scan data_dir for files to include, rejecting symlinks and capturing TOCTOU identities.
-	sourceFiles, totalBytes, err := scanBackupSources(s.dataDir)
-	if err != nil {
-		return nil, err
-	}
-
-	// Check available disk space >= totalBytes + reserve (65 MiB).
-	avail, err := availableDiskBytes(s.dataDir, opts.AvailableSpaceOverride)
-	if err != nil {
-		return nil, err
-	}
-	need := uint64(totalBytes) + uint64(reserve)
-	if avail < need {
-		return nil, fmt.Errorf("%w: available=%d required=%d", ErrInsufficientSpace, avail, need)
-	}
-
-	// Prepare backups/ (0700) and .staging-<job_id>/ (0700).
-	backupsDir := filepath.Join(s.dataDir, "backups")
-	if err := ensurePrivateDirPath(backupsDir); err != nil {
-		return nil, err
-	}
-	stagingDir := filepath.Join(backupsDir, ".staging-"+jobID)
-	finalDir := filepath.Join(backupsDir, "backup-"+jobID)
-	if _, err := os.Lstat(finalDir); err == nil {
-		return nil, fmt.Errorf("%w: backup %q already exists", ErrConflict, finalDir)
-	}
-	if err := os.Mkdir(stagingDir, 0o700); err != nil {
-		return nil, fmt.Errorf("store: mkdir staging: %w", err)
-	}
-	if err := os.Chmod(stagingDir, 0o700); err != nil {
-		_ = os.RemoveAll(stagingDir)
-		return nil, err
-	}
-	published := false
-	defer func() {
-		if !published {
-			_ = os.RemoveAll(stagingDir)
-		}
-	}()
-
-	manifestFiles := make([]BackupFileEntry, 0, len(sourceFiles))
-	for _, sf := range sourceFiles {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if opts.BeforeCopyFileHook != nil {
-			opts.BeforeCopyFileHook(sf.relPath)
-		}
-		entry, err := copyAndHashBackupFile(s.dataDir, stagingDir, sf, opts.SanitizeRuntimeSnapshot)
+		// Scan data_dir for files to include, rejecting symlinks and capturing TOCTOU identities.
+		sourceFiles, totalBytes, err := scanBackupSources(s.dataDir)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		manifestFiles = append(manifestFiles, entry)
-	}
-	sort.Slice(manifestFiles, func(i, j int) bool {
-		return manifestFiles[i].RelPath < manifestFiles[j].RelPath
-	})
 
-	createdAt := opts.NowUS
-	if createdAt == 0 {
-		createdAt = s.nowUS()
-	}
-	manifest := BackupManifest{
-		ManifestVersion:          BackupManifestVersion,
-		JobID:                    jobID,
-		CreatedAtUS:              createdAt,
-		StoreUUID:                meta.StoreUUID,
-		SeqCounter:               meta.SeqCounter,
-		ObjectDeletionGeneration: meta.ObjectDeletionGeneration,
-		ScopePurgeGeneration:     meta.ScopePurgeGeneration,
-		Files:                    manifestFiles,
-	}
-	manifestBytes, err := codec.MarshalCanonical(manifest)
-	if err != nil {
-		return nil, err
-	}
-	if len(manifestBytes) > BackupMaxManifestBytes {
-		return nil, fmt.Errorf("%w: manifest exceeds 64 MiB limit", ErrBackupCorrupt)
-	}
-	if err := writePrivateFileSynced(filepath.Join(stagingDir, BackupManifestFileName), manifestBytes); err != nil {
-		return nil, err
-	}
+		// Check available disk space >= totalBytes + reserve (65 MiB).
+		avail, err := availableDiskBytes(s.dataDir, opts.AvailableSpaceOverride)
+		if err != nil {
+			return err
+		}
+		need := uint64(totalBytes) + uint64(reserve)
+		if avail < need {
+			return fmt.Errorf("%w: available=%d required=%d", ErrInsufficientSpace, avail, need)
+		}
 
-	// Step 5: Verify staged backup end-to-end (incl. ?immutable=1 zero sidecars).
-	if _, err := VerifyBackup(stagingDir, VerifyBackupOptions{
-		ValidateRuntimeSnapshot: opts.ValidateRuntimeSnapshot,
+		// Prepare backups/ (0700) and .staging-<job_id>/ (0700).
+		backupsDir := filepath.Join(s.dataDir, "backups")
+		if err := ensurePrivateDirPath(backupsDir); err != nil {
+			return err
+		}
+		stagingDir := filepath.Join(backupsDir, ".staging-"+jobID)
+		finalDir := filepath.Join(backupsDir, "backup-"+jobID)
+		if _, err := os.Lstat(finalDir); err == nil {
+			return fmt.Errorf("%w: backup %q already exists", ErrConflict, finalDir)
+		}
+		if err := os.Mkdir(stagingDir, 0o700); err != nil {
+			return fmt.Errorf("store: mkdir staging: %w", err)
+		}
+		if err := os.Chmod(stagingDir, 0o700); err != nil {
+			_ = os.RemoveAll(stagingDir)
+			return err
+		}
+		published := false
+		defer func() {
+			if !published {
+				_ = os.RemoveAll(stagingDir)
+			}
+		}()
+
+		manifestFiles := make([]BackupFileEntry, 0, len(sourceFiles))
+		for _, sf := range sourceFiles {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if opts.BeforeCopyFileHook != nil {
+				opts.BeforeCopyFileHook(sf.relPath)
+			}
+			entry, err := copyAndHashBackupFile(s.dataDir, stagingDir, sf, opts.SanitizeRuntimeSnapshot)
+			if err != nil {
+				return err
+			}
+			manifestFiles = append(manifestFiles, entry)
+		}
+		sort.Slice(manifestFiles, func(i, j int) bool {
+			return manifestFiles[i].RelPath < manifestFiles[j].RelPath
+		})
+
+		createdAt := opts.NowUS
+		if createdAt == 0 {
+			createdAt = s.nowUS()
+		}
+		manifest := BackupManifest{
+			ManifestVersion:          BackupManifestVersion,
+			JobID:                    jobID,
+			CreatedAtUS:              createdAt,
+			StoreUUID:                meta.StoreUUID,
+			SeqCounter:               meta.SeqCounter,
+			ObjectDeletionGeneration: meta.ObjectDeletionGeneration,
+			ScopePurgeGeneration:     meta.ScopePurgeGeneration,
+			Files:                    manifestFiles,
+		}
+		manifestBytes, err := codec.MarshalCanonical(manifest)
+		if err != nil {
+			return err
+		}
+		if len(manifestBytes) > BackupMaxManifestBytes {
+			return fmt.Errorf("%w: manifest exceeds 64 MiB limit", ErrBackupCorrupt)
+		}
+		if err := writePrivateFileSynced(filepath.Join(stagingDir, BackupManifestFileName), manifestBytes); err != nil {
+			return err
+		}
+
+		// Step 5: Verify staged backup end-to-end (incl. ?immutable=1 zero sidecars).
+		if _, err := VerifyBackup(stagingDir, VerifyBackupOptions{
+			ValidateRuntimeSnapshot: opts.ValidateRuntimeSnapshot,
+		}); err != nil {
+			return err
+		}
+
+		// Atomic publish: rename .staging-<job_id> -> backup-<job_id> + fsync backups/.
+		if err := os.Rename(stagingDir, finalDir); err != nil {
+			return fmt.Errorf("store: publish backup: %w", err)
+		}
+		published = true
+		if err := fsyncDirPath(backupsDir); err != nil {
+			return err
+		}
+
+		// Reopen writer explicitly before returning so any reopen failure is surfaced immediately.
+		if err := s.openWriterConnLocked(); err != nil {
+			return s.poisonWriterLocked(fmt.Errorf("reopen writer after backup: %v", err))
+		}
+
+		res = &BackupResult{
+			JobID:     jobID,
+			BackupDir: finalDir,
+			Manifest:  manifest,
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
-
-	// Atomic publish: rename .staging-<job_id> -> backup-<job_id> + fsync backups/.
-	if err := os.Rename(stagingDir, finalDir); err != nil {
-		return nil, fmt.Errorf("store: publish backup: %w", err)
-	}
-	published = true
-	if err := fsyncDirPath(backupsDir); err != nil {
-		return nil, err
-	}
-
-	// Reopen writer explicitly before returning so any reopen failure is surfaced immediately.
-	if err := s.openWriterConnLocked(); err != nil {
-		return nil, s.poisonWriterLocked(fmt.Errorf("reopen writer after backup: %v", err))
-	}
-
-	return &BackupResult{
-		JobID:     jobID,
-		BackupDir: finalDir,
-		Manifest:  manifest,
-	}, nil
+	return res, nil
 }
 
 // VerifyBackupOptions configures VerifyBackup.
@@ -848,50 +837,15 @@ func validatePrivateBackupFileStat(st *unix.Stat_t, euid uint32, displayPath str
 	return nil
 }
 
+func wrapBackupRootErr(msg string, cause error) error {
+	if cause != nil {
+		return fmt.Errorf("%w (%w): %s: %w", ErrBackupCorrupt, ErrUnsafePath, msg, cause)
+	}
+	return fmt.Errorf("%w (%w): %s", ErrBackupCorrupt, ErrUnsafePath, msg)
+}
+
 func openPrivateBackupRoot(dir string) (int, unix.Stat_t, error) {
-	parts, err := security.ValidateLexicalAbsolutePath(dir)
-	if err != nil || len(parts) == 0 {
-		return -1, unix.Stat_t{}, fmt.Errorf("%w (%w): invalid backup dir %q", ErrBackupCorrupt, ErrUnsafePath, dir)
-	}
-	curFD, err := restoreOpenatNoEINTR(
-		unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
-	)
-	if err != nil {
-		return -1, unix.Stat_t{}, fmt.Errorf("%w (%w): open root: %v", ErrBackupCorrupt, ErrUnsafePath, err)
-	}
-	for _, comp := range parts {
-		nextFD, err := restoreOpenatNoEINTR(
-			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
-		)
-		_ = unix.Close(curFD)
-		if err != nil {
-			return -1, unix.Stat_t{}, fmt.Errorf(
-				"%w (%w): open backup ancestor %q: %w", ErrBackupCorrupt, ErrUnsafePath, comp, err,
-			)
-		}
-		var st unix.Stat_t
-		if err := restoreFstatNoEINTR(nextFD, &st); err != nil {
-			_ = unix.Close(nextFD)
-			return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat backup ancestor %q: %v", ErrBackupCorrupt, comp, err)
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-			_ = unix.Close(nextFD)
-			return -1, unix.Stat_t{}, fmt.Errorf(
-				"%w (%w): backup ancestor %q is not a directory", ErrBackupCorrupt, ErrUnsafePath, comp,
-			)
-		}
-		curFD = nextFD
-	}
-	var st unix.Stat_t
-	if err := restoreFstatNoEINTR(curFD, &st); err != nil {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat backup dir %q: %v", ErrBackupCorrupt, dir, err)
-	}
-	if err := validatePrivateBackupDirStat(&st, uint32(os.Geteuid()), dir); err != nil {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, err
-	}
-	return curFD, st, nil
+	return openNoSymlinkPrivateDir(dir, validatePrivateBackupDirStat, wrapBackupRootErr)
 }
 
 func revalidatePrivateBackupRoot(
@@ -900,25 +854,10 @@ func revalidatePrivateBackupRoot(
 	expected security.FileIdentity,
 	euid uint32,
 ) error {
-	var heldSt unix.Stat_t
-	if err := restoreFstatNoEINTR(rootFD, &heldSt); err != nil {
-		return fmt.Errorf("%w: fstat pinned backup root: %v", ErrBackupCorrupt, err)
-	}
-	if err := validatePrivateBackupDirStat(&heldSt, euid, dir); err != nil {
-		return err
-	}
-	if !security.FileIdentityFromStat(&heldSt).SameFile(expected) {
-		return fmt.Errorf("%w (%w): pinned backup root identity changed", ErrBackupCorrupt, ErrUnsafePath)
-	}
-	checkFD, checkSt, err := openPrivateBackupRoot(dir)
-	if err != nil {
-		return err
-	}
-	_ = unix.Close(checkFD)
-	if !security.FileIdentityFromStat(&checkSt).SameFile(expected) {
-		return fmt.Errorf("%w (%w): backup root replaced during verify", ErrBackupCorrupt, ErrUnsafePath)
-	}
-	return nil
+	return revalidatePrivateDir(
+		dir, rootFD, expected, euid,
+		validatePrivateBackupDirStat, openPrivateBackupRoot, wrapBackupRootErr,
+	)
 }
 
 func readPrivateBackupManifestAt(rootFD int, euid uint32) ([]byte, security.FileIdentity, error) {

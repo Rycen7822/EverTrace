@@ -46,34 +46,28 @@ func (tx *Tx) UpsertTask(t Task) error {
 		t.CreatedAtUS, t.OccurredAtUS, t.IngestedAtUS, seq, t.PayloadJSON)
 }
 
+// GetCurrentTask returns the current task row for taskID.
 func (r *ReadTx) GetCurrentTask(taskID string) (*Task, error) {
-	stmt, _, err := r.conn.Prepare(`
+	t, err := queryOne(r.conn, `
 		SELECT revision_id, task_id, is_current, lifecycle, canonical_goal,
 		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
 		FROM tasks WHERE task_id = ? AND is_current = 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (Task, error) {
+		return Task{
+			RevisionID:    stmt.ColumnText(0),
+			TaskID:        stmt.ColumnText(1),
+			IsCurrent:     scanBool(stmt, 2),
+			Lifecycle:     stmt.ColumnText(3),
+			CanonicalGoal: stmt.ColumnText(4),
+			CreatedAtUS:   stmt.ColumnInt64(5),
+			OccurredAtUS:  stmt.ColumnInt64(6),
+			IngestedAtUS:  stmt.ColumnInt64(7),
+			UpdatedSeq:    stmt.ColumnInt64(8),
+			PayloadJSON:   stmt.ColumnText(9),
+		}, nil
+	}, taskID)
 	if err != nil {
 		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, taskID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	t := Task{
-		RevisionID:    stmt.ColumnText(0),
-		TaskID:        stmt.ColumnText(1),
-		IsCurrent:     scanBool(stmt, 2),
-		Lifecycle:     stmt.ColumnText(3),
-		CanonicalGoal: stmt.ColumnText(4),
-		CreatedAtUS:   stmt.ColumnInt64(5),
-		OccurredAtUS:  stmt.ColumnInt64(6),
-		IngestedAtUS:  stmt.ColumnInt64(7),
-		UpdatedSeq:    stmt.ColumnInt64(8),
-		PayloadJSON:   stmt.ColumnText(9),
 	}
 	return &t, nil
 }
@@ -710,81 +704,57 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 	}, nil
 }
 
-func (r *ReadTx) listEpisodeDigests(episodeID string) ([]SemanticDigest, error) {
-	supp, err := r.loadSessionEpisodeSuppression()
-	if err != nil {
-		return nil, err
-	}
-	return r.listEpisodeDigestsWithSuppression(episodeID, supp)
-}
-
 func (r *ReadTx) listEpisodeDigestsWithSuppression(episodeID string, supp *sessionEpisodeSuppression) ([]SemanticDigest, error) {
-	stmt, _, err := r.conn.Prepare(`
+	out := make([]SemanticDigest, 0)
+	err := forEachRow(r.conn, `
 		SELECT semantic_digest_id, episode_id, source_instance_id, status, trigger_kind,
 		       from_watermark, to_watermark, repository_id, worktree_id, task_id,
 		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
 		FROM semantic_digests d
 		WHERE d.episode_id = ?
 		  AND d.status <> 'rejected_invalid'
-		  AND ` + repoReadableCond("d.repository_id") + `
-		  AND ` + worktreeReadableCond("d.worktree_id") + `
+		  AND `+repoReadableCond("d.repository_id")+`
+		  AND `+worktreeReadableCond("d.worktree_id")+`
 		ORDER BY d.from_watermark ASC, d.to_watermark ASC, d.semantic_digest_id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, episodeID)
-	out := make([]SemanticDigest, 0)
-	for stmt.Step() {
+	`, func(stmt *sqlite3.Stmt) error {
 		d := scanSemanticDigest(stmt)
-		if supp.isDigestSuppressed(d) {
-			continue
+		if !supp.isDigestSuppressed(d) {
+			out = append(out, d)
 		}
-		out = append(out, d)
-	}
-	return out, stmt.Err()
+		return nil
+	}, episodeID)
+	return out, err
 }
 
-func (r *ReadTx) listLegacySourceDigests(sourceInstanceID string, descending bool) ([]SemanticDigest, error) {
-	supp, err := r.loadSessionEpisodeSuppression()
-	if err != nil {
-		return nil, err
-	}
-	return r.listLegacySourceDigestsWithSuppression(sourceInstanceID, descending, supp)
-}
-
-func (r *ReadTx) listLegacySourceDigestsWithSuppression(sourceInstanceID string, descending bool, supp *sessionEpisodeSuppression) ([]SemanticDigest, error) {
+func (r *ReadTx) listLegacySourceDigestsWithSuppression(
+	sourceInstanceID string,
+	descending bool,
+	supp *sessionEpisodeSuppression,
+) ([]SemanticDigest, error) {
 	dir := `DESC`
 	if !descending {
 		dir = `ASC`
 	}
-	stmt, _, err := r.conn.Prepare(fmt.Sprintf(`
+	out := make([]SemanticDigest, 0)
+	err := forEachRow(r.conn, fmt.Sprintf(`
 		SELECT semantic_digest_id, episode_id, source_instance_id, status, trigger_kind,
 		       from_watermark, to_watermark, repository_id, worktree_id, task_id,
 		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
 		FROM semantic_digests d
 		WHERE d.source_instance_id = ? AND d.episode_id IS NULL
 		  AND d.status <> 'rejected_invalid'
-		  AND ` + repoReadableCond("d.repository_id") + `
-		  AND ` + worktreeReadableCond("d.worktree_id") + `
-		  AND ` + sourceInstanceReadableCond("d.source_instance_id") + `
+		  AND `+repoReadableCond("d.repository_id")+`
+		  AND `+worktreeReadableCond("d.worktree_id")+`
+		  AND `+sourceInstanceReadableCond("d.source_instance_id")+`
 		ORDER BY d.from_watermark %s, d.semantic_digest_id %s
-	`, dir, dir))
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, sourceInstanceID)
-	out := make([]SemanticDigest, 0)
-	for stmt.Step() {
+	`, dir, dir), func(stmt *sqlite3.Stmt) error {
 		d := scanSemanticDigest(stmt)
-		if supp.isDigestSuppressed(d) {
-			continue
+		if !supp.isDigestSuppressed(d) {
+			out = append(out, d)
 		}
-		out = append(out, d)
-	}
-	return out, stmt.Err()
+		return nil
+	}, sourceInstanceID)
+	return out, err
 }
 
 // ============================================================================
@@ -846,29 +816,20 @@ func (r *ReadTx) ListWorkCheckpointsByEpisode(episodeRevisionID string, limit in
 	if limit <= 0 {
 		limit = 256
 	}
-	stmt, _, err := r.conn.Prepare(`
+	return queryAll(r.conn, `
 		SELECT checkpoint_key, episode_revision_id, updated_seq, payload_json
 		FROM work_checkpoints
 		WHERE episode_revision_id = ?
 		ORDER BY updated_seq DESC, checkpoint_key DESC
 		LIMIT ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, episodeRevisionID)
-	stmt.BindInt64(2, int64(limit))
-	out := make([]WorkCheckpoint, 0)
-	for stmt.Step() {
-		out = append(out, WorkCheckpoint{
+	`, func(stmt *sqlite3.Stmt) (WorkCheckpoint, error) {
+		return WorkCheckpoint{
 			CheckpointKey:     stmt.ColumnText(0),
 			EpisodeRevisionID: stmt.ColumnText(1),
 			UpdatedSeq:        stmt.ColumnInt64(2),
 			PayloadJSON:       stmt.ColumnText(3),
-		})
-	}
-	return out, stmt.Err()
+		}, nil
+	}, episodeRevisionID, int64(limit))
 }
 
 func (tx *Tx) UpsertWorkArtifact(art WorkArtifact) error {
@@ -1007,44 +968,26 @@ func (tx *Tx) UpsertRecoveryBundle(b RecoveryBundle) error {
 }
 
 func (r *ReadTx) GetRecoveryBundle(bundleID string) (*RecoveryBundle, error) {
-	stmt, _, err := r.conn.Prepare(`
+	b, err := queryOne(r.conn, `
 		SELECT bundle_id, request_id, repository_id, worktree_id, status,
 		       fence_fingerprint, created_at_us, updated_seq, metadata_json, payload_zstd
 		FROM recovery_bundles WHERE bundle_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (RecoveryBundle, error) { return scanRecoveryBundle(stmt), nil }, bundleID)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, bundleID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	b := scanRecoveryBundle(stmt)
 	return &b, nil
 }
 
 func (r *ReadTx) GetRecoveryBundleByRequest(requestID string) (*RecoveryBundle, error) {
-	stmt, _, err := r.conn.Prepare(`
+	b, err := queryOne(r.conn, `
 		SELECT bundle_id, request_id, repository_id, worktree_id, status,
 		       fence_fingerprint, created_at_us, updated_seq, metadata_json, payload_zstd
 		FROM recovery_bundles WHERE request_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (RecoveryBundle, error) { return scanRecoveryBundle(stmt), nil }, requestID)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, requestID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	b := scanRecoveryBundle(stmt)
 	return &b, nil
 }
 

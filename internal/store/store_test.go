@@ -1258,3 +1258,6 @@ func TestStorePinnedReadLeaseFTS5IntegrityAndWALCheckpointRelease(t *testing.T) 
 		t.Fatalf("Compact after canceled AcquirePinnedReadLease: %v", err)
 	}
 }
+
+func strPtr(s string) *string { return &s }
+func int64Ptr(v int64) *int64 { return &v }

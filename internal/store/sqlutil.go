@@ -10,22 +10,25 @@ import (
 
 func placeholders(n int) string                      { return sqliteutil.Placeholders(n) }
 func bindNullText(s *sqlite3.Stmt, i int, v *string) { sqliteutil.BindNullText(s, i, v) }
-func bindNullInt64(s *sqlite3.Stmt, i int, v *int64) { sqliteutil.BindNullInt64(s, i, v) }
-func bindNullBlob(s *sqlite3.Stmt, i int, v []byte)  { sqliteutil.BindNullBlob(s, i, v) }
-func bindBool(s *sqlite3.Stmt, i int, v bool)        { sqliteutil.BindBool(s, i, v) }
-func bindNullBool(s *sqlite3.Stmt, i int, v *bool)   { sqliteutil.BindNullBool(s, i, v) }
 func scanNullText(s *sqlite3.Stmt, c int) *string    { return sqliteutil.ScanNullText(s, c) }
 func scanNullInt64(s *sqlite3.Stmt, c int) *int64    { return sqliteutil.ScanNullInt64(s, c) }
 func scanNullBool(s *sqlite3.Stmt, c int) *bool      { return sqliteutil.ScanNullBool(s, c) }
 func scanNullBlob(s *sqlite3.Stmt, c int) []byte     { return sqliteutil.ScanNullBlob(s, c) }
 func scanBool(s *sqlite3.Stmt, c int) bool           { return sqliteutil.ScanBool(s, c) }
 
+func mapSQLiteErr(err error) error {
+	if errors.Is(err, sqliteutil.ErrNotFound) {
+		return ErrNotFound
+	}
+	if errors.Is(err, sqliteutil.ErrUnsupportedArg) {
+		return fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	return err
+}
+
 func bindAnyArgs(stmt *sqlite3.Stmt, args []any) error {
 	if err := sqliteutil.BindArgs(stmt, args...); err != nil {
-		if errors.Is(err, sqliteutil.ErrUnsupportedArg) {
-			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
-		}
-		return err
+		return mapSQLiteErr(err)
 	}
 	return nil
 }
@@ -50,6 +53,44 @@ func execSQL(conn *sqlite3.Conn, q string, args ...any) error {
 			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
 		return fmt.Errorf("store: exec: %w", err)
+	}
+	return nil
+}
+
+func queryOne[T any](conn *sqlite3.Conn, q string, scan func(*sqlite3.Stmt) (T, error), args ...any) (T, error) {
+	v, err := sqliteutil.QueryOne(conn, q, scan, args...)
+	if err != nil {
+		var zero T
+		return zero, mapSQLiteErr(err)
+	}
+	return v, nil
+}
+
+func queryAll[T any](conn *sqlite3.Conn, q string, scan func(*sqlite3.Stmt) (T, error), args ...any) ([]T, error) {
+	out, err := sqliteutil.QueryAll(conn, q, scan, args...)
+	if err != nil {
+		return nil, mapSQLiteErr(err)
+	}
+	return out, nil
+}
+
+func queryPage[T any](
+	conn *sqlite3.Conn,
+	q string,
+	limit int,
+	scan func(*sqlite3.Stmt) (T, error),
+	args ...any,
+) ([]T, bool, error) {
+	out, hasMore, err := sqliteutil.QueryPage(conn, q, limit, scan, args...)
+	if err != nil {
+		return nil, false, mapSQLiteErr(err)
+	}
+	return out, hasMore, nil
+}
+
+func forEachRow(conn *sqlite3.Conn, q string, fn func(*sqlite3.Stmt) error, args ...any) error {
+	if err := sqliteutil.ForEach(conn, q, fn, args...); err != nil {
+		return mapSQLiteErr(err)
 	}
 	return nil
 }
@@ -86,7 +127,3 @@ func ScanSearchDoc(stmt *sqlite3.Stmt, off int) SearchDoc {
 }
 
 func scanSearchDoc(stmt *sqlite3.Stmt, off int) SearchDoc { return ScanSearchDoc(stmt, off) }
-
-func strPtr(s string) *string { return &s }
-func int64Ptr(v int64) *int64 { return &v }
-func boolPtr(v bool) *bool    { return &v }

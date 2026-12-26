@@ -13,7 +13,7 @@ import (
 )
 
 // MaxQueryTerms caps the number of deduplicated FTS5 MATCH clauses emitted by
-// NormalizeQueryText / BuildMatchQuery, matching Rust fts.rs:13.
+// BuildMatchQuery, matching Rust fts.rs:13.
 const MaxQueryTerms = 64
 
 // NormalizeIndexText deterministically pre-tokenizes text for SQLite FTS5
@@ -87,13 +87,6 @@ func NormalizeIndexText(input string) string {
 	pushWord()
 	pushCJK()
 	return out.String()
-}
-
-// NormalizeQueryText builds a safe SQLite FTS5 MATCH expression from a raw
-// lexical query, matching Rust crates/evertrace-store/src/fts.rs:78-95 byte-for-byte.
-// Returns ("", false) when the query contains no indexable terms.
-func NormalizeQueryText(query string) (string, bool) {
-	return BuildMatchQuery(query)
 }
 
 // BuildMatchQuery builds a safe SQLite FTS5 MATCH expression:
@@ -409,90 +402,19 @@ func (tx *Tx) DeleteSearchDocs(docIDs []string) error {
 	return nil
 }
 
-// DeleteSearchDocsWhere deletes all search_docs matching the SQL WHERE clause
-// (aliased or unaliased columns on search_docs), syncing search_fts first so
-// search_docs == search_fts_docsize parity is preserved and search_vectors
-// cascades cleanly.
-func (tx *Tx) deleteSearchDocsWhere(whereSQL string, bind func(stmt *sqlite3.Stmt)) (int, error) {
-	selSQL := `SELECT rowid, doc_id FROM search_docs WHERE ` + whereSQL
-	stmt, _, err := tx.conn.Prepare(selSQL)
-	if err != nil {
-		return 0, fmt.Errorf("store: prepare select search_docs for delete: %w", err)
-	}
-	if bind != nil {
-		bind(stmt)
-	}
-	type pair struct {
-		rowID int64
-		docID string
-	}
-	var toDelete []pair
-	for stmt.Step() {
-		toDelete = append(toDelete, pair{rowID: stmt.ColumnInt64(0), docID: stmt.ColumnText(1)})
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return 0, fmt.Errorf("store: step select search_docs for delete: %w", stepErr)
-	}
-	if len(toDelete) == 0 {
-		return 0, nil
-	}
-
-	ftsDel, _, err := tx.conn.Prepare(`DELETE FROM search_fts WHERE rowid = ?`)
-	if err != nil {
-		return 0, fmt.Errorf("store: prepare batch delete search_fts: %w", err)
-	}
-	defer ftsDel.Close()
-
-	docDel, _, err := tx.conn.Prepare(`DELETE FROM search_docs WHERE doc_id = ?`)
-	if err != nil {
-		return 0, fmt.Errorf("store: prepare batch delete search_docs: %w", err)
-	}
-	defer docDel.Close()
-
-	for _, p := range toDelete {
-		ftsDel.BindInt64(1, p.rowID)
-		if err := ftsDel.Exec(); err != nil {
-			return 0, fmt.Errorf("store: delete search_fts rowid=%d: %w", p.rowID, err)
-		}
-		if err := ftsDel.Reset(); err != nil {
-			return 0, err
-		}
-		docDel.BindText(1, p.docID)
-		if err := docDel.Exec(); err != nil {
-			return 0, fmt.Errorf("store: delete search_docs doc_id=%q: %w", p.docID, err)
-		}
-		if err := docDel.Reset(); err != nil {
-			return 0, err
-		}
-	}
-	tx.MarkVectorsDirty()
-	return len(toDelete), nil
-}
-
 // GetSearchDoc retrieves a single search_docs row by doc_id.
 func (r *ReadTx) GetSearchDoc(docID string) (*SearchDoc, error) {
-	stmt, _, err := r.conn.Prepare(`
+	doc, err := queryOne(r.conn, `
 		SELECT doc_id, row_variant, candidate_id, source_ref, source_kind, object_kind,
 		       currentness, lifecycle, epistemic, authority, instruction_authority,
 		       source_role, content_trust, capture_completeness, task_id, repository_id,
 		       worktree_id, event_time_us, recorded_at_us, source_sequence, time_domain,
 		       retrieval_completeness, suppression_ref_hash, text, updated_seq
 		FROM search_docs WHERE doc_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (SearchDoc, error) { return ScanSearchDoc(stmt, 0), nil }, docID)
 	if err != nil {
-		return nil, fmt.Errorf("store: prepare get search_doc: %w", err)
+		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, docID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	doc := scanSearchDoc(stmt, 0)
 	return &doc, nil
 }
 
@@ -702,195 +624,122 @@ func runFTSSearchQuery(conn *sqlite3.Conn, querySQL string, args []any) ([]FTSSe
 
 // Optimize merges FTS5 segments and runs SQLite PRAGMA optimize.
 func (s *Store) Optimize(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.closed.Load() {
-		return ErrStoreClosed
-	}
-	if s.poisoned.Load() {
-		return ErrStoreCorrupt
-	}
-	s.writerMu.Lock()
-	defer s.writerMu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.closed.Load() {
-		return ErrStoreClosed
-	}
-	if s.poisoned.Load() || s.writer == nil {
-		return ErrStoreCorrupt
-	}
-	if err := s.lock.ValidateHeld(); err != nil {
-		return s.poisonWriterLocked(err)
-	}
-	if err := s.checkDataVersionLocked(); err != nil {
-		return err
-	}
-	oldCtx := s.writer.SetInterrupt(ctx)
-	defer func() {
-		if s.writer != nil {
-			s.writer.SetInterrupt(oldCtx)
-		}
-	}()
-
-	execErr := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize;`)
-	// Clear interrupt before housekeeping/rollback so caller cancellation never poisons the store.
-	s.writer.SetInterrupt(context.Background())
-	s.writeEpoch.Add(1)
-	if execErr != nil {
-		if !s.writer.GetAutocommit() {
-			if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
-				return s.poisonWriterLocked(fmt.Errorf("rollback after optimize failed: %v (orig: %v)", rbErr, execErr))
+	return s.runWriterMaintenance(ctx, false, func(ctx context.Context) error {
+		oldCtx := s.writer.SetInterrupt(ctx)
+		defer func() {
+			if s.writer != nil {
+				s.writer.SetInterrupt(oldCtx)
 			}
+		}()
+
+		execErr := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize;`)
+		// Clear interrupt before housekeeping/rollback so caller cancellation never poisons the store.
+		s.writer.SetInterrupt(context.Background())
+		s.writeEpoch.Add(1)
+		if execErr != nil {
+			if !s.writer.GetAutocommit() {
+				if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+					return s.poisonWriterLocked(fmt.Errorf("rollback after optimize failed: %v (orig: %v)", rbErr, execErr))
+				}
+			}
+			if errors.Is(execErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
+				return fmt.Errorf("store: optimize: %w (%w)", ctx.Err(), execErr)
+			}
+			return fmt.Errorf("store: optimize: %w", execErr)
 		}
-		if errors.Is(execErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
-			return fmt.Errorf("store: optimize: %w (%w)", ctx.Err(), execErr)
-		}
-		return fmt.Errorf("store: optimize: %w", execErr)
-	}
-	return s.checkDataVersionLocked()
+		return s.checkDataVersionLocked()
+	})
 }
 
 // Compact acquires the exclusive write fence, closes all pooled RO connections,
 // optimizes FTS5, runs PRAGMA optimize + VACUUM + PRAGMA wal_checkpoint(TRUNCATE),
 // and validates data_version.
 func (s *Store) Compact(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.closed.Load() {
-		return ErrStoreClosed
-	}
-	if s.poisoned.Load() {
-		return ErrStoreCorrupt
-	}
-
-	s.fence.Lock()
-	defer s.fence.Unlock()
-	s.writerMu.Lock()
-	defer s.writerMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if s.closed.Load() {
-		return ErrStoreClosed
-	}
-	if s.poisoned.Load() || s.writer == nil {
-		return ErrStoreCorrupt
-	}
-	if err := s.lock.ValidateHeld(); err != nil {
-		return s.poisonWriterLocked(err)
-	}
-	if err := s.checkDataVersionLocked(); err != nil {
-		return err
-	}
-	if err := s.closeAllIdleReaders(); err != nil {
-		return err
-	}
-
-	oldCtx := s.writer.SetInterrupt(ctx)
-	defer func() {
-		if s.writer != nil {
-			s.writer.SetInterrupt(oldCtx)
-		}
-	}()
-
-	execErr := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize; VACUUM;`)
-	// Clear interrupt before housekeeping/rollback/data_version refresh so routine
-	// caller cancellation never aborts PRAGMA data_version and poisons the store.
-	s.writer.SetInterrupt(context.Background())
-	s.writeEpoch.Add(1)
-	if execErr != nil {
-		if !s.writer.GetAutocommit() {
-			if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
-				return s.poisonWriterLocked(fmt.Errorf("rollback after compact failed: %v (orig: %v)", rbErr, execErr))
-			}
-		}
-		if errors.Is(execErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
-			return fmt.Errorf("store: compact vacuum: %w (%w)", ctx.Err(), execErr)
-		}
-		return fmt.Errorf("store: compact vacuum: %w", execErr)
-	}
-	if s.vectorIndex != nil {
-		s.vectorIndex.Invalidate()
-	}
-	// After VACUUM, refresh our baseline data_version on the writer connection.
-	dv, err := queryPragmaInt64(s.writer, `PRAGMA data_version`)
-	if err != nil {
-		if isContextInterruptErr(err) {
+	return s.runWriterMaintenance(ctx, true, func(ctx context.Context) error {
+		if err := s.closeAllIdleReaders(); err != nil {
 			return err
 		}
-		return s.poisonWriterLocked(err)
-	}
-	s.dataVer = dv
 
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	s.writer.SetInterrupt(ctx)
-	busy, err := checkpointWALTruncate(s.writer)
-	s.writer.SetInterrupt(context.Background())
-	if err != nil {
-		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
-			return fmt.Errorf("store: compact checkpoint: %w (%w)", ctx.Err(), err)
+		oldCtx := s.writer.SetInterrupt(ctx)
+		defer func() {
+			if s.writer != nil {
+				s.writer.SetInterrupt(oldCtx)
+			}
+		}()
+
+		execErr := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize; VACUUM;`)
+		// Clear interrupt before housekeeping/rollback/data_version refresh so routine
+		// caller cancellation never aborts PRAGMA data_version and poisons the store.
+		s.writer.SetInterrupt(context.Background())
+		s.writeEpoch.Add(1)
+		if execErr != nil {
+			if !s.writer.GetAutocommit() {
+				if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
+					return s.poisonWriterLocked(fmt.Errorf("rollback after compact failed: %v (orig: %v)", rbErr, execErr))
+				}
+			}
+			if errors.Is(execErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
+				return fmt.Errorf("store: compact vacuum: %w (%w)", ctx.Err(), execErr)
+			}
+			return fmt.Errorf("store: compact vacuum: %w", execErr)
 		}
-		return fmt.Errorf("store: compact checkpoint: %w", err)
-	}
-	if busy != 0 {
-		return ErrBackupWALBusy
-	}
-	return nil
+		if s.vectorIndex != nil {
+			s.vectorIndex.Invalidate()
+		}
+		// After VACUUM, refresh our baseline data_version on the writer connection.
+		dv, err := queryPragmaInt64(s.writer, `PRAGMA data_version`)
+		if err != nil {
+			if isContextInterruptErr(err) {
+				return err
+			}
+			return s.poisonWriterLocked(err)
+		}
+		s.dataVer = dv
+
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		s.writer.SetInterrupt(ctx)
+		busy, err := checkpointWALTruncate(s.writer)
+		s.writer.SetInterrupt(context.Background())
+		if err != nil {
+			if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
+				return fmt.Errorf("store: compact checkpoint: %w (%w)", ctx.Err(), err)
+			}
+			return fmt.Errorf("store: compact checkpoint: %w", err)
+		}
+		if busy != 0 {
+			return ErrBackupWALBusy
+		}
+		return nil
+	})
 }
 
 func lookupSearchDocRowID(conn *sqlite3.Conn, docID string) (int64, bool, error) {
-	stmt, _, err := conn.Prepare(`SELECT rowid FROM search_docs WHERE doc_id = ?`)
+	rowID, err := querySingleInt64(conn, `SELECT rowid FROM search_docs WHERE doc_id = ?`, docID)
 	if err != nil {
-		return 0, false, fmt.Errorf("store: prepare lookup search_docs rowid: %w", err)
-	}
-	defer stmt.Close()
-	stmt.BindText(1, docID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, false, err
+		if errors.Is(err, ErrNotFound) {
+			return 0, false, nil
 		}
-		return 0, false, nil
+		return 0, false, err
 	}
-	return stmt.ColumnInt64(0), true, nil
+	return rowID, true, nil
 }
 
 func deleteSearchFTSByRowID(conn *sqlite3.Conn, rowID int64) error {
-	stmt, _, err := conn.Prepare(`DELETE FROM search_fts WHERE rowid = ?`)
-	if err != nil {
-		return fmt.Errorf("store: prepare delete search_fts: %w", err)
-	}
-	defer stmt.Close()
-	stmt.BindInt64(1, rowID)
-	if err := stmt.Exec(); err != nil {
+	if err := execSQL(conn, `DELETE FROM search_fts WHERE rowid = ?`, rowID); err != nil {
 		return fmt.Errorf("store: delete search_fts rowid=%d: %w", rowID, err)
 	}
 	return nil
 }
 
 func checkpointWALTruncate(conn *sqlite3.Conn) (busy int64, err error) {
-	stmt, _, err := conn.Prepare(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	busy, err = querySingleInt64(conn, `PRAGMA wal_checkpoint(TRUNCATE)`)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return 0, fmt.Errorf("%w: wal_checkpoint returned no rows", ErrStoreCorrupt)
+		}
 		return 0, err
 	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, err
-		}
-		return 0, fmt.Errorf("%w: wal_checkpoint returned no rows", ErrStoreCorrupt)
-	}
-	return stmt.ColumnInt64(0), nil
+	return busy, nil
 }

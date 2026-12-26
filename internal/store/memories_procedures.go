@@ -134,25 +134,16 @@ func (tx *Tx) UpsertAtom(a Atom) error {
 }
 
 func (r *ReadTx) GetCurrentAtom(atomID string) (*Atom, error) {
-	stmt, _, err := r.conn.Prepare(`
+	a, err := queryOne(r.conn, `
 		SELECT revision_id, atom_id, is_current, parent_revision_id, kind, scope_kind,
 		       repository_id, worktree_id, task_id, lifecycle_status, epistemic_status,
 		       authority, support_state, subject, predicate, text,
 		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
 		FROM atoms WHERE atom_id = ? AND is_current = 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (Atom, error) { return scanAtom(stmt), nil }, atomID)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, atomID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	a := scanAtom(stmt)
 	return &a, nil
 }
 
@@ -218,24 +209,15 @@ func (tx *Tx) UpsertProcedure(p Procedure) error {
 }
 
 func (r *ReadTx) GetCurrentProcedure(procedureID string) (*Procedure, error) {
-	stmt, _, err := r.conn.Prepare(`
+	p, err := queryOne(r.conn, `
 		SELECT revision_id, procedure_id, is_current, scope_kind, repository_id, worktree_id,
 		       publication_state, support_state, title, summary,
 		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
 		FROM procedures WHERE procedure_id = ? AND is_current = 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (Procedure, error) { return scanProcedure(stmt), nil }, procedureID)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, procedureID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	p := scanProcedure(stmt)
 	return &p, nil
 }
 
@@ -324,24 +306,15 @@ func (r *ReadTx) ListProcedureUsageRefs(procedureRevisionID, afterUsageRevisionI
 		args = append(args, afterUsageRevisionID)
 	}
 	args = append(args, int64(limit+1))
-	stmt, _, err := r.conn.Prepare(`
+	return queryPage(r.conn, `
 		SELECT usage_revision_id, procedure_usage_id, procedure_revision_id, is_current,
 		       task_id, workstream_id, repository_id, worktree_id, outcome_supported, updated_seq, payload_json
 		FROM procedure_usages
-		WHERE ` + strings.Join(conds, ` AND `) + `
+		WHERE `+strings.Join(conds, ` AND `)+`
 		ORDER BY usage_revision_id DESC
 		LIMIT ?
-	`)
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-	out := make([]ProcedureUsage, 0)
-	for stmt.Step() {
-		out = append(out, ProcedureUsage{
+	`, limit, func(stmt *sqlite3.Stmt) (ProcedureUsage, error) {
+		return ProcedureUsage{
 			UsageRevisionID:     stmt.ColumnText(0),
 			ProcedureUsageID:    stmt.ColumnText(1),
 			ProcedureRevisionID: stmt.ColumnText(2),
@@ -353,16 +326,8 @@ func (r *ReadTx) ListProcedureUsageRefs(procedureRevisionID, afterUsageRevisionI
 			OutcomeSupported:    stmt.ColumnText(8),
 			UpdatedSeq:          stmt.ColumnInt64(9),
 			PayloadJSON:         stmt.ColumnText(10),
-		})
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, false, err
-	}
-	hasMore := len(out) > limit
-	if hasMore {
-		out = out[:limit]
-	}
-	return out, hasMore, nil
+		}, nil
+	}, args...)
 }
 
 func (tx *Tx) UpsertProcedureNegativeEvidence(neg ProcedureNegativeEvidence) error {
@@ -598,31 +563,24 @@ func (tx *Tx) UpsertSupportContract(sc SupportContract) error {
 }
 
 func (r *ReadTx) GetSupportContract(revisionID string) (*SupportContract, error) {
-	stmt, _, err := r.conn.Prepare(`
+	sc, err := queryOne(r.conn, `
 		SELECT support_contract_revision_id, successor_ref, current_validation_id,
 		       dependency_generation, validation_state, updated_seq, contract_json, validation_json
 		FROM support_contracts WHERE support_contract_revision_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (SupportContract, error) {
+		return SupportContract{
+			SupportContractRevisionID: stmt.ColumnText(0),
+			SuccessorRef:              stmt.ColumnText(1),
+			CurrentValidationID:       scanNullText(stmt, 2),
+			DependencyGeneration:      stmt.ColumnInt64(3),
+			ValidationState:           scanNullText(stmt, 4),
+			UpdatedSeq:                stmt.ColumnInt64(5),
+			ContractJSON:              stmt.ColumnText(6),
+			ValidationJSON:            scanNullText(stmt, 7),
+		}, nil
+	}, revisionID)
 	if err != nil {
 		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, revisionID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	sc := SupportContract{
-		SupportContractRevisionID: stmt.ColumnText(0),
-		SuccessorRef:              stmt.ColumnText(1),
-		CurrentValidationID:       scanNullText(stmt, 2),
-		DependencyGeneration:      stmt.ColumnInt64(3),
-		ValidationState:           scanNullText(stmt, 4),
-		UpdatedSeq:                stmt.ColumnInt64(5),
-		ContractJSON:              stmt.ColumnText(6),
-		ValidationJSON:            scanNullText(stmt, 7),
 	}
 	return &sc, nil
 }
@@ -724,24 +682,14 @@ func (r *ReadTx) ListIncomingRelations(targetID, relationKind string, limit int)
 }
 
 func queryRelations(conn *sqlite3.Conn, q string, args []any) ([]Relation, error) {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, err
-	}
-	out := make([]Relation, 0)
-	for stmt.Step() {
-		out = append(out, Relation{
+	return queryAll(conn, q, func(stmt *sqlite3.Stmt) (Relation, error) {
+		return Relation{
 			RelationKind: stmt.ColumnText(0),
 			SourceID:     stmt.ColumnText(1),
 			TargetID:     stmt.ColumnText(2),
 			UpdatedSeq:   stmt.ColumnInt64(3),
-		})
-	}
-	return out, stmt.Err()
+		}, nil
+	}, args...)
 }
 
 // ============================================================================
@@ -1259,6 +1207,35 @@ func (r *ReadTx) isMemoryPayloadReadable(
 	return true, nil
 }
 
+func sliceAfterCursor[T any](
+	all []T,
+	hasCursor bool,
+	match func(T) bool,
+	limit int,
+	notFoundMsg string,
+) ([]T, bool, error) {
+	start := 0
+	if hasCursor {
+		found := false
+		for i, item := range all {
+			if match(item) {
+				start = i + 1
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, false, fmt.Errorf("%w: %s", ErrInvalidInput, notFoundMsg)
+		}
+	}
+	rem := all[start:]
+	hasMore := len(rem) > limit
+	if hasMore {
+		rem = rem[:limit]
+	}
+	return rem, hasMore, nil
+}
+
 // ListInbox (Query #2): ordered by (updated_seq DESC, row_id DESC), excluding
 // deleted targets, purged repos, non-actionable items, and superseded/resumed attempts.
 func (r *ReadTx) ListInbox(afterRowID string, limit int) ([]InboxItem, bool, error) {
@@ -1275,27 +1252,9 @@ func (r *ReadTx) ListInbox(afterRowID string, limit int) ([]InboxItem, bool, err
 		}
 		return all[i].RowID > all[j].RowID
 	})
-
-	start := 0
-	if afterRowID != "" {
-		found := false
-		for i, item := range all {
-			if item.RowID == afterRowID {
-				start = i + 1
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, false, fmt.Errorf("%w: inbox cursor %q not found", ErrInvalidInput, afterRowID)
-		}
-	}
-	rem := all[start:]
-	hasMore := len(rem) > limit
-	if hasMore {
-		rem = rem[:limit]
-	}
-	return rem, hasMore, nil
+	return sliceAfterCursor(all, afterRowID != "",
+		func(it InboxItem) bool { return it.RowID == afterRowID },
+		limit, fmt.Sprintf("inbox cursor %q not found", afterRowID))
 }
 
 func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
@@ -1559,26 +1518,9 @@ func (r *ReadTx) ListScopes(afterCursor string, limit int) ([]ScopeDirectoryItem
 		all = append(all, item)
 	}
 
-	start := 0
-	if afterCursor != "" {
-		found := false
-		for i, item := range all {
-			if item.CursorKey == afterCursor {
-				start = i + 1
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, false, fmt.Errorf("%w: scope cursor %q not found", ErrInvalidInput, afterCursor)
-		}
-	}
-	rem := all[start:]
-	hasMore := len(rem) > limit
-	if hasMore {
-		rem = rem[:limit]
-	}
-	return rem, hasMore, nil
+	return sliceAfterCursor(all, afterCursor != "",
+		func(it ScopeDirectoryItem) bool { return it.CursorKey == afterCursor },
+		limit, fmt.Sprintf("scope cursor %q not found", afterCursor))
 }
 
 type MemoryBrowseOrder string
@@ -1860,31 +1802,16 @@ func (r *ReadTx) ListMemories(q MemoryBrowseQuery) ([]MemoryBrowseItem, bool, er
 		all = append(all, rw.item)
 	}
 
-	start := 0
-	if q.After != nil {
-		found := false
-		for i, item := range all {
-			if item.RowID == q.After.RowID &&
-				item.UpdatedSeq == q.After.SourceEventSeq &&
-				((q.Order != MemoryOrderEventNewest && q.Order != MemoryOrderEventOldest) || item.OccurredAtUS == q.After.EventTimeUS) {
-				start = i + 1
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, false, fmt.Errorf("%w: memory browse cursor not verified", ErrInvalidInput)
-		}
-	}
-	rem := all[start:]
-	hasMore := len(rem) > limit
-	if hasMore {
-		rem = rem[:limit]
-	}
-	return rem, hasMore, nil
+	return sliceAfterCursor(all, q.After != nil, func(item MemoryBrowseItem) bool {
+		return item.RowID == q.After.RowID &&
+			item.UpdatedSeq == q.After.SourceEventSeq &&
+			((q.Order != MemoryOrderEventNewest && q.Order != MemoryOrderEventOldest) ||
+				item.OccurredAtUS == q.After.EventTimeUS)
+	}, limit, "memory browse cursor not verified")
 }
 
-type OverviewReviewQuery struct {
+// OverviewQuery configures both ListOverviewReviewPage and ListOverviewWorkQuery.
+type OverviewQuery struct {
 	SelectionKind string // "" | "all" | "global" | "unassigned" | "repository" | "worktree" | "task"
 	RepositoryID  string
 	WorktreeID    string
@@ -1896,6 +1823,11 @@ type OverviewReviewQuery struct {
 	UntilTimeUS   *int64
 	Limit         int
 }
+
+type (
+	OverviewReviewQuery = OverviewQuery
+	OverviewWorkQuery   = OverviewQuery
+)
 
 type OverviewReviewResult struct {
 	Items      []InboxItem
@@ -2009,29 +1941,6 @@ func (r *ReadTx) ListOverviewReviewPage(q OverviewReviewQuery) (*OverviewReviewR
 		filtered = filtered[:limit]
 	}
 	return &OverviewReviewResult{Items: filtered, TotalCount: totalCount}, nil
-}
-
-// ListOverviewReview (Query #5a): event_clock DESC when UseEventTime is true,
-// else updated_seq DESC, row_id ASC.
-func (r *ReadTx) ListOverviewReview(q OverviewReviewQuery) ([]InboxItem, error) {
-	res, err := r.ListOverviewReviewPage(q)
-	if err != nil {
-		return nil, err
-	}
-	return res.Items, nil
-}
-
-type OverviewWorkQuery struct {
-	SelectionKind string // "" | "all" | "global" | "unassigned" | "repository" | "worktree" | "task"
-	RepositoryID  string
-	WorktreeID    string
-	TaskID        string
-	IncludeGlobal bool
-	UseEventTime  bool
-	TimeBasis     string // "" | "event" | "recorded"
-	FromTimeUS    *int64
-	UntilTimeUS   *int64
-	Limit         int
 }
 
 type OverviewWorkItem struct {
@@ -2180,44 +2089,33 @@ func (r *ReadTx) ListOverviewWorkQuery(q OverviewWorkQuery) (*OverviewWorkResult
 	}, nil
 }
 
-// ListOverviewWork (Query #5b): only current episodes with has_open_loops = 1,
-// ordered by event_clock DESC if UseEventTime else updated_seq DESC, revision_id ASC;
-// attaches last_run max by (created_at_us DESC, derivation_run_id DESC).
-func (r *ReadTx) ListOverviewWork(useEventTime bool, limit int) (*OverviewWorkResult, error) {
-	return r.ListOverviewWorkQuery(OverviewWorkQuery{
-		UseEventTime: useEventTime,
-		Limit:        limit,
-	})
-}
-
 func (r *ReadTx) getLatestDerivationRun(episodeID string) (*DerivationRun, error) {
-	stmt, _, err := r.conn.Prepare(`
+	run, err := queryOne(r.conn, `
 		SELECT derivation_run_id, episode_id, episode_revision_id, to_watermark, status,
 		       fingerprint, created_at_us, updated_seq, usage_json, payload_json
 		FROM derivation_runs
 		WHERE episode_id = ?
 		ORDER BY created_at_us DESC, derivation_run_id DESC
 		LIMIT 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (DerivationRun, error) {
+		return DerivationRun{
+			DerivationRunID:   stmt.ColumnText(0),
+			EpisodeID:         scanNullText(stmt, 1),
+			EpisodeRevisionID: scanNullText(stmt, 2),
+			ToWatermark:       stmt.ColumnInt64(3),
+			Status:            stmt.ColumnText(4),
+			Fingerprint:       scanNullBlob(stmt, 5),
+			CreatedAtUS:       stmt.ColumnInt64(6),
+			UpdatedSeq:        stmt.ColumnInt64(7),
+			UsageJSON:         stmt.ColumnText(8),
+			PayloadJSON:       stmt.ColumnText(9),
+		}, nil
+	}, episodeID)
 	if err != nil {
+		if err == ErrNotFound {
+			return nil, nil
+		}
 		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, episodeID)
-	if !stmt.Step() {
-		return nil, stmt.Err()
-	}
-	run := DerivationRun{
-		DerivationRunID:   stmt.ColumnText(0),
-		EpisodeID:         scanNullText(stmt, 1),
-		EpisodeRevisionID: scanNullText(stmt, 2),
-		ToWatermark:       stmt.ColumnInt64(3),
-		Status:            stmt.ColumnText(4),
-		Fingerprint:       scanNullBlob(stmt, 5),
-		CreatedAtUS:       stmt.ColumnInt64(6),
-		UpdatedSeq:        stmt.ColumnInt64(7),
-		UsageJSON:         stmt.ColumnText(8),
-		PayloadJSON:       stmt.ColumnText(9),
 	}
 	return &run, nil
 }
@@ -2268,45 +2166,21 @@ func (r *ReadTx) ListReferences(afterStableKey string, limit int) ([]ReferenceIt
 		)
 		ORDER BY updated_seq DESC, stable_key DESC
 	`
-	stmt, _, err := r.conn.Prepare(q)
-	if err != nil {
-		return nil, false, err
-	}
-	defer stmt.Close()
-	all := make([]ReferenceItem, 0)
-	for stmt.Step() {
-		all = append(all, ReferenceItem{
+	all, err := queryAll(r.conn, q, func(stmt *sqlite3.Stmt) (ReferenceItem, error) {
+		return ReferenceItem{
 			StableKey:   stmt.ColumnText(0),
 			Kind:        stmt.ColumnText(1),
 			RevisionID:  stmt.ColumnText(2),
 			UpdatedSeq:  stmt.ColumnInt64(3),
 			PayloadJSON: stmt.ColumnText(4),
-		})
-	}
-	if err := stmt.Err(); err != nil {
+		}, nil
+	})
+	if err != nil {
 		return nil, false, err
 	}
-
-	start := 0
-	if afterStableKey != "" {
-		found := false
-		for i, item := range all {
-			if item.StableKey == afterStableKey {
-				start = i + 1
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, false, fmt.Errorf("%w: reference cursor %q not found", ErrInvalidInput, afterStableKey)
-		}
-	}
-	rem := all[start:]
-	hasMore := len(rem) > limit
-	if hasMore {
-		rem = rem[:limit]
-	}
-	return rem, hasMore, nil
+	return sliceAfterCursor(all, afterStableKey != "",
+		func(it ReferenceItem) bool { return it.StableKey == afterStableKey },
+		limit, fmt.Sprintf("reference cursor %q not found", afterStableKey))
 }
 
 type RevisionCursor struct {
@@ -2455,24 +2329,7 @@ func (r *ReadTx) ListRevisions(kind, objectID string, after *RevisionCursor, lim
 		return nil, false, err
 	}
 
-	start := 0
-	if after != nil {
-		found := false
-		for i, item := range all {
-			if item.UpdatedSeq == after.UpdatedSeq && item.RevisionID == after.RevisionID {
-				start = i + 1
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, false, fmt.Errorf("%w: revision cursor not found", ErrInvalidInput)
-		}
-	}
-	rem := all[start:]
-	hasMore := len(rem) > limit
-	if hasMore {
-		rem = rem[:limit]
-	}
-	return rem, hasMore, nil
+	return sliceAfterCursor(all, after != nil, func(item RevisionItem) bool {
+		return item.UpdatedSeq == after.UpdatedSeq && item.RevisionID == after.RevisionID
+	}, limit, "revision cursor not found")
 }

@@ -78,42 +78,35 @@ func (tx *Tx) UpsertRecallNeed(n RecallNeed) error {
 }
 
 func (r *ReadTx) GetRecallNeed(recallNeedID string) (*RecallNeed, error) {
-	stmt, _, err := r.conn.Prepare(`
+	n, err := queryOne(r.conn, `
 		SELECT recall_need_id, revision_id, session_id, execution_lane_id, task_id,
 		       workstream_id, episode_revision_id, repository_id, worktree_id,
 		       obligation_state, delivery_state, agent_response,
 		       active_presentation_attempt_id, active_retrieval_request_id,
 		       updated_seq, payload_json
 		FROM recall_needs WHERE recall_need_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (RecallNeed, error) {
+		return RecallNeed{
+			RecallNeedID:                stmt.ColumnText(0),
+			RevisionID:                  stmt.ColumnText(1),
+			SessionID:                   stmt.ColumnText(2),
+			ExecutionLaneID:             stmt.ColumnText(3),
+			TaskID:                      stmt.ColumnText(4),
+			WorkstreamID:                stmt.ColumnText(5),
+			EpisodeRevisionID:           stmt.ColumnText(6),
+			RepositoryID:                scanNullText(stmt, 7),
+			WorktreeID:                  scanNullText(stmt, 8),
+			ObligationState:             stmt.ColumnText(9),
+			DeliveryState:               stmt.ColumnText(10),
+			AgentResponse:               stmt.ColumnText(11),
+			ActivePresentationAttemptID: scanNullText(stmt, 12),
+			ActiveRetrievalRequestID:    scanNullText(stmt, 13),
+			UpdatedSeq:                  stmt.ColumnInt64(14),
+			PayloadJSON:                 stmt.ColumnText(15),
+		}, nil
+	}, recallNeedID)
 	if err != nil {
 		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, recallNeedID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	n := RecallNeed{
-		RecallNeedID:                stmt.ColumnText(0),
-		RevisionID:                  stmt.ColumnText(1),
-		SessionID:                   stmt.ColumnText(2),
-		ExecutionLaneID:             stmt.ColumnText(3),
-		TaskID:                      stmt.ColumnText(4),
-		WorkstreamID:                stmt.ColumnText(5),
-		EpisodeRevisionID:           stmt.ColumnText(6),
-		RepositoryID:                scanNullText(stmt, 7),
-		WorktreeID:                  scanNullText(stmt, 8),
-		ObligationState:             stmt.ColumnText(9),
-		DeliveryState:               stmt.ColumnText(10),
-		AgentResponse:               stmt.ColumnText(11),
-		ActivePresentationAttemptID: scanNullText(stmt, 12),
-		ActiveRetrievalRequestID:    scanNullText(stmt, 13),
-		UpdatedSeq:                  stmt.ColumnInt64(14),
-		PayloadJSON:                 stmt.ColumnText(15),
 	}
 	return &n, nil
 }
@@ -185,25 +178,15 @@ func (tx *Tx) UpsertMemoryVitality(v MemoryVitality) error {
 }
 
 func (r *ReadTx) GetMemoryVitality(objectKind, objectID string) (*MemoryVitality, error) {
-	stmt, _, err := r.conn.Prepare(`
+	v, err := queryOne(r.conn, `
 		SELECT object_kind, object_id, state, last_strong_use_at_us, strong_use_count,
 		       last_weak_hit_at_us, weak_streak, last_corroborated_at_us, manual_wake_at_us,
 		       dormant_at_us, dormant_reason, fade_multiplier_bps, updated_at_us
 		FROM memory_vitality WHERE object_kind = ? AND object_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (MemoryVitality, error) { return ScanMemoryVitality(stmt), nil }, objectKind, objectID)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, objectKind)
-	stmt.BindText(2, objectID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	v := ScanMemoryVitality(stmt)
 	return &v, nil
 }
 
@@ -346,23 +329,14 @@ func (tx *Tx) RecordProposalAudit(proposalID, proposalRevisionID string, deltaIg
 }
 
 func (r *ReadTx) GetProposalAudit(proposalID string) (*ProposalAudit, error) {
-	stmt, _, err := r.conn.Prepare(`
+	pa, err := queryOne(r.conn, `
 		SELECT proposal_id, proposal_revision_id, deep_dream_ignore_count,
 		       recurrence_count, last_recurred_at_us, updated_at_us
 		FROM proposal_audits WHERE proposal_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (ProposalAudit, error) { return ScanProposalAudit(stmt), nil }, proposalID)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, proposalID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	pa := ScanProposalAudit(stmt)
 	return &pa, nil
 }
 
@@ -491,24 +465,15 @@ func (tx *Tx) UpsertJob(j Job) error {
 }
 
 func (r *ReadTx) GetJob(jobID string) (*Job, error) {
-	stmt, _, err := r.conn.Prepare(`
+	j, err := queryOne(r.conn, `
 		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
 		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
 		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
 		FROM jobs WHERE job_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (Job, error) { return ScanJob(stmt), nil }, jobID)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, jobID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	j := scanJob(stmt)
 	return &j, nil
 }
 
@@ -643,7 +608,7 @@ func scanJob(stmt *sqlite3.Stmt) Job { return ScanJob(stmt) }
 // LatestJobByIdempotencyKey uses idx_jobs_idem_gen (kind, idempotency_key, target_generation DESC)
 // because jobs.idempotency_key is intentionally non-unique across generations & replacements.
 func (r *ReadTx) LatestJobByIdempotencyKey(kind, idempotencyKey string) (*Job, error) {
-	stmt, _, err := r.conn.Prepare(`
+	j, err := queryOne(r.conn, `
 		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
 		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
 		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
@@ -651,20 +616,10 @@ func (r *ReadTx) LatestJobByIdempotencyKey(kind, idempotencyKey string) (*Job, e
 		WHERE kind = ? AND idempotency_key = ?
 		ORDER BY target_generation DESC, updated_seq DESC, job_id DESC
 		LIMIT 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (Job, error) { return ScanJob(stmt), nil }, kind, idempotencyKey)
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, kind)
-	stmt.BindText(2, idempotencyKey)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	j := scanJob(stmt)
 	return &j, nil
 }
 
@@ -790,26 +745,11 @@ func (r *ReadTx) ListJobs(afterJobID string, limit int, maxBytes int) ([]Job, bo
 	}
 	q += ` ORDER BY updated_seq DESC, job_id DESC LIMIT ?`
 
-	stmt, _, err := r.conn.Prepare(q)
+	raw, hasMore, err := queryPage(r.conn, q, limit, func(stmt *sqlite3.Stmt) (Job, error) {
+		return ScanJob(stmt), nil
+	}, args...)
 	if err != nil {
 		return nil, false, err
-	}
-	defer stmt.Close()
-	if err := bindAnyArgs(stmt, args); err != nil {
-		return nil, false, err
-	}
-
-	raw := make([]Job, 0)
-	for stmt.Step() {
-		raw = append(raw, scanJob(stmt))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, false, err
-	}
-
-	hasMore := len(raw) > limit
-	if hasMore {
-		raw = raw[:limit]
 	}
 
 	out := make([]Job, 0, len(raw))
@@ -832,28 +772,15 @@ func (r *ReadTx) ListJobs(afterJobID string, limit int, maxBytes int) ([]Job, bo
 // ListDailyBudgetJobs queries the 5 active LLM job kinds since dayStartUS using
 // idx_jobs_day_budget.
 func (r *ReadTx) ListDailyBudgetJobs(dayStartUS int64) ([]Job, error) {
-	stmt, _, err := r.conn.Prepare(`
+	return queryAll(r.conn, `
 		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
 		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
 		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
 		FROM jobs
-		WHERE kind IN (
-			'semantic_synthesis_v1', 'session_episode_segmentation_v1',
-			'asset_extraction_v1', 'procedure_distillation_v1', 'deep_dream_v1'
-		)
+		WHERE kind IN (`+llmBudgetJobKindsSQL+`)
 		  AND occurred_at_us >= ?
 		ORDER BY occurred_at_us DESC, job_id DESC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindInt64(1, dayStartUS)
-	out := make([]Job, 0)
-	for stmt.Step() {
-		out = append(out, scanJob(stmt))
-	}
-	return out, stmt.Err()
+	`, func(stmt *sqlite3.Stmt) (Job, error) { return ScanJob(stmt), nil }, dayStartUS)
 }
 
 // ============================================================================
