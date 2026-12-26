@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strings"
 
 	"evertrace/internal/canonical"
 	"evertrace/internal/model"
@@ -701,7 +702,7 @@ func loadScopedNormativeAtoms(rx *store.ReadTx, rctx ResolverContext, limit int)
 		  AND lifecycle_status = 'active'
 		  AND epistemic_status = 'not_applicable'
 		  AND authority IN ('user_explicit', 'project_policy')
-		  AND (` + joinStrings(scopeOr, ` OR `) + `)
+		  AND (` + strings.Join(scopeOr, ` OR `) + `)
 		ORDER BY revision_id ASC
 		LIMIT ?
 	`)
@@ -862,22 +863,4 @@ func decodeAtomPayload(row store.Atom) (model.Atom, bool) {
 		},
 		CreatedAtUS: row.CreatedAtUS,
 	}, true
-}
-
-func joinStrings(ss []string, sep string) string {
-	if len(ss) == 0 {
-		return ""
-	}
-	total := len(sep) * (len(ss) - 1)
-	for _, s := range ss {
-		total += len(s)
-	}
-	buf := make([]byte, 0, total)
-	for i, s := range ss {
-		if i > 0 {
-			buf = append(buf, sep...)
-		}
-		buf = append(buf, s...)
-	}
-	return string(buf)
 }

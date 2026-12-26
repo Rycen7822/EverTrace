@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -34,6 +33,7 @@ type Service struct {
 	VitalityRecorder VitalityRecorder
 	ProcedureRouter  ProcedureRouter
 	RecallValidator  RecallNeedValidator
+	RecallLedger     RecallLedgerWriter
 	Authorizer       ReadAuthorizer
 	Clock            Clock
 }
@@ -963,6 +963,75 @@ func setEngineVitalityOverlay(engine *ProductionSearch, snap VitalityOverlaySnap
 	}
 }
 
+// exclusionChecker centralizes dormancy, tombstone (object_deletions), and
+// suppression (RAM + DB suppression_hashes) filtering across candidate,
+// procedure, bridge, and Get read paths.
+type exclusionChecker struct {
+	vitality          VitalityOverlaySnapshot
+	suppression       SuppressionSnapshot
+	deletedProcIDs    map[string]struct{}
+	suppressedProcIDs map[string]struct{}
+}
+
+func (ec exclusionChecker) isDormantOrSuppressedRef(ref string) bool {
+	if ref == "" {
+		return false
+	}
+	if _, dormant := ec.vitality.DormantIDs[ref]; dormant {
+		return true
+	}
+	if _, sup := ec.suppression.RefHashes[ref]; sup {
+		return true
+	}
+	return false
+}
+
+func (ec exclusionChecker) isCandidateExcluded(rx *store.ReadTx, c SearchCandidate) bool {
+	if ec.isDormantOrSuppressedRef(c.SourceRef) ||
+		ec.isDormantOrSuppressedRef(c.CandidateID) ||
+		ec.isDormantOrSuppressedRef(c.DocID) {
+		return true
+	}
+	if c.SuppressionRefHash != "" {
+		if _, sup := ec.suppression.RefHashes[c.SuppressionRefHash]; sup {
+			return true
+		}
+	}
+	if rx != nil {
+		if isObjectDeleted(rx, c.ObjectKind, c.SourceRef) ||
+			isObjectSuppressedInDB(rx.Conn(), c.ObjectKind, c.SourceRef, c.CandidateID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (ec exclusionChecker) isProcedureExcluded(rx *store.ReadTx, procID, revID string, checkDB bool) bool {
+	if ec.isDormantOrSuppressedRef(procID) || ec.isDormantOrSuppressedRef(revID) ||
+		hasInSet(ec.deletedProcIDs, procID) || hasInSet(ec.deletedProcIDs, revID) ||
+		hasInSet(ec.suppressedProcIDs, procID) || hasInSet(ec.suppressedProcIDs, revID) {
+		return true
+	}
+	if checkDB && rx != nil {
+		if (procID != "" && isObjectDeleted(rx, "procedure", procID)) ||
+			(revID != "" && isObjectDeleted(rx, "procedure", revID)) ||
+			isObjectSuppressedInDB(rx.Conn(), "procedure", procID, revID) {
+			return true
+		}
+	}
+	return false
+}
+
+func (ec exclusionChecker) isHashSuppressed(rx *store.ReadTx, hash *string) bool {
+	if hash == nil || *hash == "" {
+		return false
+	}
+	if _, sup := ec.suppression.RefHashes[*hash]; sup {
+		return true
+	}
+	return rx != nil && isSuppressionHashPresent(rx.Conn(), *hash)
+}
+
 func filterLiveCandidates(
 	rx *store.ReadTx,
 	cands []SearchCandidate,
@@ -972,27 +1041,11 @@ func filterLiveCandidates(
 	if len(cands) == 0 {
 		return cands
 	}
-	var conn *sqlite3.Conn
-	if rx != nil {
-		conn = rx.Conn()
-	}
+	ex := exclusionChecker{vitality: vitalitySnap, suppression: suppression}
 	kept := make([]SearchCandidate, 0, len(cands))
 	for _, c := range cands {
-		if isDormantOrSuppressedRef(c.SourceRef, vitalitySnap, suppression) ||
-			isDormantOrSuppressedRef(c.CandidateID, vitalitySnap, suppression) ||
-			isDormantOrSuppressedRef(c.DocID, vitalitySnap, suppression) {
+		if ex.isCandidateExcluded(rx, c) {
 			continue
-		}
-		if c.SuppressionRefHash != "" {
-			if _, sup := suppression.RefHashes[c.SuppressionRefHash]; sup {
-				continue
-			}
-		}
-		if conn != nil {
-			if isObjectDeleted(rx, c.ObjectKind, c.SourceRef) ||
-				isObjectSuppressedInDB(conn, c.ObjectKind, c.SourceRef, c.CandidateID) {
-				continue
-			}
 		}
 		kept = append(kept, c)
 	}
@@ -1192,9 +1245,8 @@ func (s *Service) routeOrMatchProcedures(
 	defer cancel()
 
 	var (
-		procScope         procScopeContext
-		deletedProcIDs    map[string]struct{}
-		suppressedProcIDs map[string]struct{}
+		procScope procScopeContext
+		ex        exclusionChecker
 	)
 	rxErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
 		// Refresh live DB vitality, suppression, and procedure deletions after Phase 5
@@ -1213,8 +1265,12 @@ func (s *Service) routeOrMatchProcedures(
 		}
 		vitalitySnap = freshVit
 		suppression = freshSupp
-		deletedProcIDs = delIDs
-		suppressedProcIDs = supIDs
+		ex = exclusionChecker{
+			vitality:          freshVit,
+			suppression:       freshSupp,
+			deletedProcIDs:    delIDs,
+			suppressedProcIDs: supIDs,
+		}
 
 		sc, scErr := resolveProcScopeContext(callCtx, rx, anchor, scopedRepo, scopeBoundary)
 		if scErr != nil {
@@ -1226,20 +1282,13 @@ func (s *Service) routeOrMatchProcedures(
 		// procedure_revision candidates BEFORE bridging or calling RouteTracked/MatchUntracked.
 		for revID := range procRevSet {
 			knownProcID := procRevToID[revID]
-			if isDormantOrSuppressedRef(revID, vitalitySnap, suppression) ||
-				isDormantOrSuppressedRef(knownProcID, vitalitySnap, suppression) ||
-				hasInSet(deletedProcIDs, revID) || hasInSet(deletedProcIDs, knownProcID) ||
-				hasInSet(suppressedProcIDs, revID) || hasInSet(suppressedProcIDs, knownProcID) {
+			if ex.isProcedureExcluded(rx, knownProcID, revID, false) {
 				delete(procRevSet, revID)
 				continue
 			}
 			pRow, lookupErr := rx.GetProcedureByRef(revID)
 			if lookupErr == nil {
-				if !pRow.IsCurrent ||
-					isDormantOrSuppressedRef(pRow.ProcedureID, vitalitySnap, suppression) ||
-					hasInSet(deletedProcIDs, pRow.ProcedureID) ||
-					hasInSet(suppressedProcIDs, pRow.ProcedureID) ||
-					isObjectSuppressedInDB(rx.Conn(), "procedure", pRow.ProcedureID, revID) {
+				if !pRow.IsCurrent || ex.isProcedureExcluded(rx, pRow.ProcedureID, revID, true) {
 					delete(procRevSet, revID)
 					continue
 				}
@@ -1303,10 +1352,7 @@ func (s *Service) routeOrMatchProcedures(
 				} else if !errors.Is(lookupErr, store.ErrNotFound) {
 					continue
 				}
-				if isDormantOrSuppressedRef(revID, vitalitySnap, suppression) ||
-					hasInSet(deletedProcIDs, revID) || hasInSet(suppressedProcIDs, revID) ||
-					isObjectDeleted(rx, "procedure", revID) ||
-					isObjectSuppressedInDB(rx.Conn(), "procedure", "", revID) {
+				if ex.isProcedureExcluded(rx, "", revID, true) {
 					continue
 				}
 				procRevSet[revID] = struct{}{}
@@ -1348,10 +1394,7 @@ func (s *Service) routeOrMatchProcedures(
 			pidStr := item.ProcedureID.String()
 			revStr := item.RevisionID.String()
 			if _, ok := procRevSet[revStr]; !ok ||
-				isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
-				isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) ||
-				hasInSet(deletedProcIDs, pidStr) || hasInSet(deletedProcIDs, revStr) ||
-				hasInSet(suppressedProcIDs, pidStr) || hasInSet(suppressedProcIDs, revStr) ||
+				ex.isProcedureExcluded(nil, pidStr, revStr, false) ||
 				!procedureDraftMatchesScope(item.Draft, procScope) {
 				delete(omitted, revStr)
 				continue
@@ -1421,10 +1464,7 @@ func (s *Service) routeOrMatchProcedures(
 		pidStr := rev.ProcedureID.String()
 		revStr := rev.RevisionID.String()
 		if _, ok := procRevSet[revStr]; !ok ||
-			isDormantOrSuppressedRef(pidStr, vitalitySnap, suppression) ||
-			isDormantOrSuppressedRef(revStr, vitalitySnap, suppression) ||
-			hasInSet(deletedProcIDs, pidStr) || hasInSet(deletedProcIDs, revStr) ||
-			hasInSet(suppressedProcIDs, pidStr) || hasInSet(suppressedProcIDs, revStr) ||
+			ex.isProcedureExcluded(nil, pidStr, revStr, false) ||
 			!procedureDraftMatchesScope(&rev.Draft, procScope) {
 			delete(omitted, revStr)
 			continue
@@ -1497,10 +1537,8 @@ func resolveProcScopeContext(
 		w := scopeBoundary.WorktreeID
 		sc.effWt = &w
 		if sc.effRepo == nil && rx != nil {
-			if wt, err := rx.GetCurrentWorktree(w.String()); err == nil {
-				if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
-					sc.effRepo = &rid
-				}
+			if rid, _, _, _, ok, _ := resolveWorktreeOwner(ctx, rx, w, false, false, false); ok {
+				sc.effRepo = &rid
 			}
 		}
 	case ScopeBoundaryTask:
@@ -1698,23 +1736,6 @@ func procedureDraftMatchesScope(draft *model.ProcedureDraft, sc procScopeContext
 	}
 }
 
-func isDormantOrSuppressedRef(
-	ref string,
-	vitalitySnap VitalityOverlaySnapshot,
-	suppression SuppressionSnapshot,
-) bool {
-	if ref == "" {
-		return false
-	}
-	if _, dormant := vitalitySnap.DormantIDs[ref]; dormant {
-		return true
-	}
-	if _, sup := suppression.RefHashes[ref]; sup {
-		return true
-	}
-	return false
-}
-
 func loadAuthorizedBridgeProcedureRevs(
 	ctx context.Context,
 	rx *store.ReadTx,
@@ -1789,9 +1810,9 @@ func loadAuthorizedBridgeProcedureRevs(
 		return nil, stepErr
 	}
 
+	ex := exclusionChecker{vitality: vitalitySnap, suppression: suppression}
 	for _, r := range rows {
-		if isDormantOrSuppressedRef(r.procID, vitalitySnap, suppression) ||
-			isDormantOrSuppressedRef(r.revID, vitalitySnap, suppression) {
+		if ex.isProcedureExcluded(nil, r.procID, r.revID, false) {
 			continue
 		}
 		effectiveRepo, okRepo := resolveProcedureRowEffectiveRepo(rx, r.repoID, r.wtID)
@@ -1814,531 +1835,17 @@ func loadAuthorizedBridgeProcedureRevs(
 	return allowed, nil
 }
 
-// SearchDue executes `@due` active recall lookup with two-phase ledger state
-// transition (`Claimed` -> `Returned` / `Unknown`) and supplemental retrieval
-// while NEVER leaking unreviewed supplemental omitted_refs into next_refs.
-func (s *Service) SearchDue(ctx context.Context, req DueRequest) (*SearchResult, error) {
-	if s.Store == nil {
-		return nil, ErrStore
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	wsSpec, _ := ParseWorkspaceSpec(req.Workspace)
-	anchor := applyWorkspaceToAnchor(req.Anchor, wsSpec)
-	scopeLabel := formatScopeLabel(wsSpec, anchor)
-
-	if (anchor.Strength != BindingExactClaim && anchor.Strength != BindingConnectionScoped) ||
-		anchor.SessionID == "" || anchor.ExecutionLaneID == nil || anchor.EpisodeRevisionID == nil {
-		return emptySearchResult(req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessUnknown, "scope_unresolved"), nil
-	}
-
-	auth := s.authorizer()
-	nowUS := s.clock().NowUS()
-
-	var (
-		frontier    int64
-		repoBlocked bool
-		matching    []model.RecallNeed
-		validation  = RecallValidationOutcome{Kind: RecallValid}
-	)
-	err := s.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		meta, mErr := rx.GetStoreMeta()
-		if mErr != nil {
-			return mErr
-		}
-		frontier = meta.SeqCounter
-
-		blk, bErr := checkDueScopeBlocked(ctx, rx, auth, &anchor, nil)
-		if bErr != nil {
-			return bErr
-		}
-		if blk {
-			repoBlocked = true
-			return nil
-		}
-
-		stmt, _, pErr := rx.Conn().Prepare(`
-			SELECT payload_json
-			FROM recall_needs
-			WHERE session_id = ?
-			  AND execution_lane_id = ?
-			  AND episode_revision_id = ?
-			  AND obligation_state = 'active'
-			ORDER BY updated_seq DESC, recall_need_id ASC
-		`)
-		if pErr != nil {
-			return pErr
-		}
-		defer stmt.Close()
-		stmt.BindText(1, anchor.SessionID)
-		stmt.BindText(2, anchor.ExecutionLaneID.String())
-		stmt.BindText(3, anchor.EpisodeRevisionID.String())
-
-		for stmt.Step() {
-			var need model.RecallNeed
-			if jErr := json.Unmarshal([]byte(stmt.ColumnText(0)), &need); jErr != nil {
-				continue
-			}
-			if need.ObligationState != model.RecallObligationActive {
-				continue
-			}
-			if need.ObligationExpiresAtUS != nil && *need.ObligationExpiresAtUS <= nowUS {
-				continue
-			}
-			isNotRetrieved := need.AgentResponse == model.RecallResponseNotRetrieved
-			isIdempotentRetry := req.RequestID != "" && need.ActiveRetrievalRequestID != nil &&
-				*need.ActiveRetrievalRequestID == req.RequestID &&
-				(need.AgentResponse == model.RecallResponseRetrievalClaimed || need.AgentResponse == model.RecallResponseRetrievalReturned)
-			if isNotRetrieved || isIdempotentRetry {
-				matching = append(matching, need)
-				if len(matching) >= 3 {
-					break
-				}
-			}
-		}
-		if sErr := stmt.Err(); sErr != nil {
-			return sErr
-		}
-		if len(matching) > 0 {
-			blk, bErr := checkDueScopeBlocked(ctx, rx, auth, &anchor, matching)
-			if bErr != nil {
-				return bErr
-			}
-			if blk {
-				repoBlocked = true
-				return nil
-			}
-		}
-		if len(matching) == 1 && s.RecallValidator != nil {
-			vOut, vErr := s.RecallValidator.RevalidateForDelivery(ctx, rx, matching[0], nowUS)
-			if vErr != nil {
-				return vErr
-			}
-			validation = vOut
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if repoBlocked {
-		return emptySearchResult(req.RequestID, StatusNoMatch, scopeLabel, CompletenessComplete, "repository_read_restricted"), nil
-	}
-	if len(matching) == 0 {
-		return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
-	}
-	if len(matching) > 1 {
-		return emptySearchResult(req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessComplete, "ambiguous_recall_need"), nil
-	}
-
-	need := matching[0]
-	switch validation.Kind {
-	case RecallUnavailable:
-		return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete, "recall_need_not_current"), nil
-	case RecallTerminal:
-		_ = s.transitionRecallNeedTerminal(ctx, need.RecallNeedID, validation.TerminalState, nowUS)
-		return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
-	}
-
-	claimReqID := req.RequestID
-	if claimReqID == "" {
-		claimReqID = model.NewRequestID().String()
-	}
-
-	// Phase 1 ledger commit: Claimed (unless already Returned for idempotent replay).
-	alreadyReturned := req.RequestID != "" && need.ActiveRetrievalRequestID != nil &&
-		*need.ActiveRetrievalRequestID == claimReqID &&
-		need.AgentResponse == model.RecallResponseRetrievalReturned
-	if !alreadyReturned {
-		liveNeed, outcome, err := s.updateRecallAgentResponse(
-			ctx, anchor, need.RecallNeedID, model.RecallResponseRetrievalClaimed, claimReqID, nowUS,
-		)
-		if err != nil {
-			return nil, err
-		}
-		switch outcome {
-		case recallUpdateRepoRestricted:
-			return emptySearchResult(
-				req.RequestID, StatusNoMatch, scopeLabel, CompletenessComplete, "repository_read_restricted",
-			), nil
-		case recallUpdateNotClaimable:
-			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
-		case recallUpdateUnavailable:
-			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete, "recall_need_not_current"), nil
-		case recallUpdateAlreadyReturned:
-			need = liveNeed
-			alreadyReturned = true
-		case recallUpdateCommitted:
-			need = liveNeed
-		}
-	}
-
-	// Build recall_brief + supplemental search (limit=2, tokens=600, 250ms, hops=0, procedures=empty).
-	planBytes, err := json.Marshal(need.RecallPlan)
-	if err != nil {
-		if !alreadyReturned {
-			_, _, _ = s.updateRecallAgentResponse(
-				ctx, anchor, need.RecallNeedID, model.RecallResponseRetrievalUnknown, claimReqID, nowUS,
-			)
-		}
-		return nil, err
-	}
-	firstSrc := ""
-	if len(need.SourceRevisionIDs) > 0 {
-		firstSrc = need.SourceRevisionIDs[0].String()
-	}
-	items := []ServiceItem{
-		{
-			Partition:            PartitionEvidence,
-			Kind:                 "recall_brief",
-			ObjectRef:            need.RecallNeedID.String(),
-			ObjectRevisionRef:    need.RevisionID.String(),
-			SourceRevisionRef:    firstSrc,
-			Scope:                scopeLabel,
-			Applicability:        "revalidated_current",
-			Authority:            "derived_runtime_ledger",
-			ContentTrust:         model.ContentTrustObserved,
-			CaptureCompleteness:  "complete",
-			InstructionAuthority: model.InstructionAuthorityNone,
-			Text:                 RedactOutputText(string(planBytes), s.DeviceKey),
-		},
-	}
-
-	exactIDs := make([]string, len(need.SourceRevisionIDs))
-	for i, id := range need.SourceRevisionIDs {
-		exactIDs[i] = id.String()
-	}
-	suppQuery := strings.Join(exactIDs, " ")
-	var warnings []string
-	completeness := CompletenessComplete
-
-	if suppQuery != "" {
-		suppEngine := NewProductionSearch()
-		suppEngine.Clock = s.clock()
-		suppEngine.ProcedureRevisions = map[string]struct{}{}
-		suppCtx, cancelSupp := context.WithTimeout(ctx, 250*time.Millisecond)
-		suppErr := s.Store.WithReadTx(suppCtx, func(rx *store.ReadTx) error {
-			supp, sErr := LoadCurrentSuppression(rx)
-			if sErr != nil {
-				completeness = CompletenessPartial
-				warnings = append(warnings, "recall_supplement_unavailable")
-				return nil
-			}
-			f := DefaultQueryFacetSet()
-			f.ExactIdentifiers = exactIDs
-			f.QuantityConstraints = []QuantityConstraint{{Kind: QuantityResultLimit, Limit: 2}}
-			found, fErr := suppEngine.Search(suppCtx, rx, SearchContext{
-				Anchor:         anchor,
-				Intent:         IntentFailureRecovery,
-				RawQuery:       suppQuery,
-				ProtectedQuery: suppQuery,
-				QueryFacets:    f,
-				TaskID:         anchor.TaskID,
-				RepositoryID:   anchor.RepositoryID,
-				WorktreeID:     anchor.WorktreeID,
-				Suppression:    supp,
-				Budget: RetrievalBudget{
-					CandidatesRemaining: 2,
-					TokensRemaining:     600,
-					LatencyUSRemaining:  250_000,
-					HopsRemaining:       0,
-				},
-			})
-			if fErr != nil {
-				completeness = CompletenessPartial
-				warnings = append(warnings, "recall_supplement_unavailable")
-				return nil
-			}
-			cands := found.Candidates
-			if len(cands) > 2 {
-				cands = cands[:2]
-			}
-			authCands, _, aErr := auth.AuthorizeCandidates(suppCtx, rx, anchor.RepositoryID, cands)
-			if aErr != nil {
-				completeness = CompletenessPartial
-				return nil
-			}
-			for _, c := range authCands {
-				items = append(items, candidateToServiceItem(c, scopeLabel, s.DeviceKey))
-			}
-			// Security invariant: NEVER copy unreviewed found.OmittedRefs into next_refs!
-			if len(found.DegradedReasons) > 0 || len(found.OmittedRefs) > 0 || len(authCands) < len(cands) {
-				completeness = CompletenessPartial
-			}
-			warnings = append(warnings, sortedSetKeys(found.DegradedReasons)...)
-			return nil
-		})
-		suppCtxErr := suppCtx.Err()
-		cancelSupp()
-		if suppErr != nil || (ctx.Err() == nil && errors.Is(suppCtxErr, context.DeadlineExceeded)) {
-			completeness = CompletenessPartial
-			if !slices.Contains(warnings, "recall_supplement_unavailable") {
-				warnings = append(warnings, "recall_supplement_unavailable")
-			}
-		}
-	}
-
-	// Phase 2 ledger commit: Returned.
-	if !alreadyReturned {
-		liveNeed, outcome, err := s.updateRecallAgentResponse(
-			ctx, anchor, need.RecallNeedID, model.RecallResponseRetrievalReturned, claimReqID, nowUS,
-		)
-		if err != nil {
-			return nil, err
-		}
-		switch outcome {
-		case recallUpdateRepoRestricted:
-			return emptySearchResult(
-				req.RequestID, StatusNoMatch, scopeLabel, CompletenessComplete, "repository_read_restricted",
-			), nil
-		case recallUpdateNotClaimable:
-			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete), nil
-		case recallUpdateUnavailable:
-			return emptySearchResult(req.RequestID, StatusNoRecallNeeded, scopeLabel, CompletenessComplete, "recall_need_not_current"), nil
-		case recallUpdateCommitted, recallUpdateAlreadyReturned:
-			need = liveNeed
-			items[0].ObjectRevisionRef = need.RevisionID.String()
-		}
-	}
-
-	nextRefs := append([]string(nil), need.RecallPlan.SupportingEvidenceRefs...)
-	sort.Strings(nextRefs)
-	nextRefs = dedupSorted(nextRefs)
-	status := StatusOk
-	if completeness != CompletenessComplete {
-		status = StatusPartial
-	}
-	if warnings == nil {
-		warnings = []string{}
-	}
-	return &SearchResult{
-		RequestID:    req.RequestID,
-		Status:       status,
-		Scope:        scopeLabel,
-		Freshness:    "current",
-		Completeness: completeness,
-		Items:        items,
-		Warnings:     warnings,
-		Truncated:    len(nextRefs) > 0,
-		NextRefs:     nextRefs,
-		Frontier:     frontier,
-	}, nil
+type scopeResolveMode struct {
+	strictWorktree    bool
+	mapDeadlineToFlag bool
 }
 
-// Get retrieves full redacted detail for a ref (or `history:<file>` code edit
-// chain), expanding the ±1 grounded provenance window (<= 4 × 800B, next_refs <= 8)
-// for atom_revision and semantic_digest, truncating payloads > 8192B, and
-// recording strong vitality use.
-func (s *Service) Get(ctx context.Context, req GetRequest) (*GetResult, error) {
-	if s.Store == nil {
-		return nil, ErrStore
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	wsSpec, err := ParseWorkspaceSpec(req.Workspace)
-	if err != nil {
-		return emptyGetResult(req.RequestID, StatusInvalidInput, req.Workspace, CompletenessUnknown, "invalid_workspace"), nil
-	}
-	anchor := applyWorkspaceToAnchor(req.Anchor, wsSpec)
-	scopeLabel := formatScopeLabel(wsSpec, anchor)
-
-	// Reject unresolved passive non-@active scopes fail-closed.
-	if wsSpec.Kind != WorkspaceActive && anchor.RepositoryID == nil && anchor.WorktreeID == nil {
-		return emptyGetResult(
-			req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessUnknown, "scope_unresolved",
-		), nil
-	}
-
-	if fileQuery, isHistory := ParseHistoryQuery(req.Input); isHistory {
-		return s.getCodeEvolutionChain(ctx, req.RequestID, anchor, scopeLabel, fileQuery)
-	}
-
-	identifier := strings.TrimSpace(req.Input)
-	if identifier == "" {
-		return emptyGetResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_identifier"), nil
-	}
-
-	auth := s.authorizer()
-	nowUS := s.clock().NowUS()
-
-	var (
-		obj             *resolvedObject
-		scopeUnresolved bool
-		notFound        bool
-		restricted      bool
-		forgottenSrc    bool
-		windowItems     []ServiceItem
-		overflowRefs    []string
-	)
-	err = s.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var sErr error
-		scopeUnresolved, restricted, sErr = resolveGetScope(ctx, rx, &anchor, auth)
-		if sErr != nil || scopeUnresolved || restricted {
-			return sErr
-		}
-		var rErr error
-		obj, rErr = resolveGetObject(rx, identifier)
-		if rErr != nil {
-			if errors.Is(rErr, store.ErrNotFound) {
-				notFound = true
-				return nil
-			}
-			return rErr
-		}
-		if obj.repoID == nil && obj.wtID != nil && *obj.wtID != "" {
-			wtRepos, wtInv, wErr := resolveWorktreeRepoIDs(ctx, rx, []string{*obj.wtID})
-			if wErr != nil {
-				return wErr
-			}
-			if wtInv[*obj.wtID] {
-				restricted = true
-				return nil
-			}
-			rids := wtRepos[*obj.wtID]
-			if len(rids) == 0 {
-				if anchor.RepositoryID != nil {
-					restricted = true
-					return nil
-				}
-			} else if len(rids) == 1 {
-				r := rids[0].String()
-				obj.repoID = &r
-			}
-		}
-		if anchor.RepositoryID != nil {
-			if obj.repoID != nil && *obj.repoID != "" {
-				objRepoID, pErr := model.ParseRepositoryID(*obj.repoID)
-				if pErr != nil || objRepoID != *anchor.RepositoryID {
-					restricted = true
-					return nil
-				}
-			} else if obj.taskID != nil && *obj.taskID != "" {
-				if tid, pErr := model.ParseTaskID(*obj.taskID); pErr == nil {
-					taskRepos, _, tInv, tErr := resolveTaskScopeOwnership(ctx, rx, tid)
-					if tErr != nil {
-						return tErr
-					}
-					if tInv {
-						restricted = true
-						return nil
-					}
-					if len(taskRepos) > 0 {
-						if _, ok := taskRepos[*anchor.RepositoryID]; !ok {
-							restricted = true
-							return nil
-						}
-					}
-				}
-			}
-		}
-		allowed, aErr := auth.AuthorizeObject(ctx, rx, anchor.RepositoryID, obj.kind, obj.objectRef, obj.revisionRef, obj.repoID)
-		if aErr != nil {
-			return aErr
-		}
-		if !allowed {
-			restricted = true
-			return nil
-		}
-		if obj.suppressionH != nil && isSuppressionHashPresent(rx.Conn(), *obj.suppressionH) {
-			forgottenSrc = true
-		}
-
-		// Expand ±1 grounded evidence window for atom_revision and semantic_digest.
-		if !forgottenSrc && (obj.kind == "atom_revision" || obj.kind == "semantic_digest") {
-			var anchorObs []model.SourceObservationID
-			var extraRefs []string
-			if obj.atomObj != nil {
-				anchorObs, extraRefs = extractAnchorObsFromAtom(*obj.atomObj)
-			} else if obj.digestObj != nil {
-				anchorObs, extraRefs = extractAnchorObsFromDigest(*obj.digestObj)
-			}
-			repoForWindow := anchor.RepositoryID
-			if repoForWindow == nil && obj.repoID != nil {
-				if rid, pErr := model.ParseRepositoryID(*obj.repoID); pErr == nil {
-					repoForWindow = &rid
-				}
-			}
-			wItems, oRefs, wErr := expandGroundedEvidenceWindow(ctx, rx, repoForWindow, scopeLabel, anchorObs, extraRefs, auth, s.DeviceKey)
-			if wErr != nil {
-				return wErr
-			}
-			windowItems = wItems
-			overflowRefs = oRefs
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-	if scopeUnresolved {
-		return emptyGetResult(
-			req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessUnknown, "scope_unresolved",
-		), nil
-	}
-	if restricted {
-		return emptyGetResult(req.RequestID, StatusNotFound, scopeLabel, CompletenessComplete, "source_read_restricted"), nil
-	}
-	if notFound {
-		return emptyGetResult(req.RequestID, StatusNotFound, scopeLabel, CompletenessComplete), nil
-	}
-
-	cleanPayload := RedactOutputText(obj.payloadText, s.DeviceKey)
-	payloadOmitted := false
-	if len(cleanPayload) > GetPayloadMaxBytes {
-		cleanPayload = ""
-		payloadOmitted = true
-	}
-
-	warnings := make([]string, 0, 2)
-	if payloadOmitted {
-		warnings = append(warnings, "payload_available_by_local_object_ref")
-	}
-	if forgottenSrc {
-		warnings = append(warnings, "source_retained_object_forgotten")
-	}
-
-	// Strong vitality feedback (wakes dormant atoms/procedures unless source was forgotten).
-	if !forgottenSrc && s.VitalityRecorder != nil && obj.objectRef != "" {
-		switch obj.kind {
-		case "atom_revision":
-			_ = s.VitalityRecorder.RecordStrongUse(ctx, "atom", obj.objectRef, true, nowUS)
-		case "procedure_revision":
-			_ = s.VitalityRecorder.RecordStrongUse(ctx, "procedure", obj.objectRef, true, nowUS)
-		}
-	}
-
-	items := make([]ServiceItem, 0, 1+len(windowItems))
-	items = append(items, ServiceItem{
-		Partition:            obj.partition,
-		Kind:                 obj.kind,
-		ObjectRef:            obj.objectRef,
-		ObjectRevisionRef:    obj.revisionRef,
-		SourceRevisionRef:    obj.sourceRevRef,
-		Scope:                scopeLabel,
-		Authority:            obj.authority,
-		ContentTrust:         obj.contentTrust,
-		CaptureCompleteness:  obj.completeness,
-		InstructionAuthority: model.InstructionAuthorityNone,
-		Text:                 cleanPayload,
-	})
-	items = append(items, windowItems...)
-
-	if overflowRefs == nil {
-		overflowRefs = []string{}
-	}
-	return &GetResult{
-		RequestID:    req.RequestID,
-		Status:       StatusOk,
-		Scope:        scopeLabel,
-		Freshness:    "current",
-		Completeness: CompletenessComplete,
-		Items:        items,
-		Warnings:     warnings,
-		Truncated:    payloadOmitted,
-		NextRefs:     overflowRefs,
-	}, nil
+type normalizedScopeResult struct {
+	scopedRepo      *model.RepositoryID
+	anchorTaskRepos map[model.RepositoryID]struct{}
+	scopeUnresolved bool
+	repoBlocked     bool
+	authTimedOut    bool
 }
 
 type searchScopeCheck struct {
@@ -2347,6 +1854,161 @@ type searchScopeCheck struct {
 	scopeRejected   bool
 	repoBlocked     bool
 	authTimedOut    bool
+}
+
+func resolveWorktreeOwner(
+	ctx context.Context,
+	rx *store.ReadTx,
+	wtID model.WorktreeID,
+	strictActive bool,
+	allowHistoryFallback bool,
+	mapDeadlineToFlag bool,
+) (repoID model.RepositoryID, unresolved, blocked, timedOut, found bool, err error) {
+	wtStr := wtID.String()
+	wt, wErr := rx.GetCurrentWorktree(wtStr)
+	if wErr != nil {
+		if !errors.Is(wErr, store.ErrNotFound) {
+			return "", false, false, false, false, wErr
+		}
+		if strictActive || !allowHistoryFallback {
+			return "", strictActive, false, false, false, nil
+		}
+		wtRepos, wtInv, rErr := resolveWorktreeRepoIDs(ctx, rx, []string{wtStr})
+		if rErr != nil {
+			if mapDeadlineToFlag && errors.Is(rErr, ErrDeadlineExhausted) {
+				return "", false, false, true, false, nil
+			}
+			return "", false, false, false, false, rErr
+		}
+		if wtInv[wtStr] {
+			return "", false, true, false, false, nil
+		}
+		if len(wtRepos[wtStr]) == 1 {
+			return wtRepos[wtStr][0], false, false, false, true, nil
+		}
+		return "", false, false, false, false, nil
+	}
+	if strictActive && wt.Lifecycle != "" && wt.Lifecycle != "active" {
+		return "", true, false, false, false, nil
+	}
+	if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
+		return rid, false, false, false, true, nil
+	}
+	if strictActive {
+		return "", true, false, false, false, nil
+	}
+	if wt.RepositoryID != "" {
+		return "", false, true, false, false, nil
+	}
+	return "", false, false, false, false, nil
+}
+
+func checkReposBlocked(
+	ctx context.Context,
+	rx *store.ReadTx,
+	auth ReadAuthorizer,
+	repoIDs []model.RepositoryID,
+	mapDeadlineToFlag bool,
+) (blocked, timedOut bool, err error) {
+	if len(repoIDs) == 0 || auth == nil {
+		return false, false, nil
+	}
+	blk, bErr := auth.BlockedRepositories(ctx, rx, repoIDs)
+	if bErr != nil {
+		if mapDeadlineToFlag && errors.Is(bErr, ErrDeadlineExhausted) {
+			return false, true, nil
+		}
+		return false, false, bErr
+	}
+	return len(blk) > 0, false, nil
+}
+
+// resolveNormalizedScope is the shared base anchor normalization and durable/live
+// repository read-gate checker used by Search and Get while preserving their
+// distinct worktree-strictness and deadline-error policies via mode.
+func resolveNormalizedScope(
+	ctx context.Context,
+	rx *store.ReadTx,
+	anchor *QueryAnchor,
+	auth ReadAuthorizer,
+	mode scopeResolveMode,
+) (normalizedScopeResult, error) {
+	if anchor.RepositoryID == nil && anchor.WorktreeID != nil {
+		rid, unres, blk, timedOut, found, wErr := resolveWorktreeOwner(
+			ctx, rx, *anchor.WorktreeID, mode.strictWorktree, !mode.strictWorktree, mode.mapDeadlineToFlag,
+		)
+		if wErr != nil {
+			return normalizedScopeResult{}, wErr
+		}
+		if unres || blk || timedOut {
+			return normalizedScopeResult{
+				scopeUnresolved: unres,
+				repoBlocked:     blk,
+				authTimedOut:    timedOut,
+			}, nil
+		}
+		if found {
+			anchor.RepositoryID = &rid
+		}
+	}
+
+	// Gate the bound workspace's owning repository FIRST so a disabled/revoked/purged
+	// workspace can NEVER bypass StatusUntrusted via `; filter scope=repo:<trusted>`.
+	if anchor.RepositoryID != nil {
+		blk, timedOut, bErr := checkReposBlocked(
+			ctx, rx, auth, []model.RepositoryID{*anchor.RepositoryID}, mode.mapDeadlineToFlag,
+		)
+		if bErr != nil {
+			return normalizedScopeResult{}, bErr
+		}
+		if timedOut {
+			return normalizedScopeResult{authTimedOut: true}, nil
+		}
+		if blk {
+			return normalizedScopeResult{repoBlocked: true}, nil
+		}
+	}
+
+	res := normalizedScopeResult{scopedRepo: anchor.RepositoryID}
+
+	// Resolve controlling repositories for anchor.TaskID (even when anchor.RepositoryID == nil)
+	// across worktrees, workstreams, work_episodes, work_attempts, work_bindings, and tasks.
+	if anchor.TaskID != nil {
+		tRepos, _, tInv, tErr := resolveTaskScopeOwnership(ctx, rx, *anchor.TaskID)
+		if tErr != nil {
+			if mode.mapDeadlineToFlag && errors.Is(tErr, ErrDeadlineExhausted) {
+				return normalizedScopeResult{authTimedOut: true}, nil
+			}
+			return normalizedScopeResult{}, tErr
+		}
+		if tInv {
+			return normalizedScopeResult{repoBlocked: true}, nil
+		}
+		res.anchorTaskRepos = tRepos
+		if len(tRepos) > 0 {
+			repoList := sortedRepoIDKeys(tRepos)
+			blk, timedOut, bErr := checkReposBlocked(ctx, rx, auth, repoList, mode.mapDeadlineToFlag)
+			if bErr != nil {
+				return normalizedScopeResult{}, bErr
+			}
+			if timedOut {
+				return normalizedScopeResult{authTimedOut: true}, nil
+			}
+			if blk {
+				return normalizedScopeResult{repoBlocked: true}, nil
+			}
+			if anchor.RepositoryID != nil {
+				if _, ok := tRepos[*anchor.RepositoryID]; !ok {
+					return normalizedScopeResult{repoBlocked: true}, nil
+				}
+			} else if len(repoList) == 1 {
+				r := repoList[0]
+				res.scopedRepo = &r
+			}
+		}
+	}
+
+	return res, nil
 }
 
 // resolveAndValidateSearchScope resolves any worktree-bound workspace to its owning
@@ -2361,113 +2023,22 @@ func resolveAndValidateSearchScope(
 	filterScope *ScopeBoundary,
 	auth ReadAuthorizer,
 ) (searchScopeCheck, error) {
-	if anchor.RepositoryID == nil && anchor.WorktreeID != nil {
-		wtStr := anchor.WorktreeID.String()
-		wt, wErr := rx.GetCurrentWorktree(wtStr)
-		if wErr != nil {
-			if errors.Is(wErr, store.ErrNotFound) {
-				if wsSpec.Kind == WorkspaceWorktree {
-					return searchScopeCheck{scopeUnresolved: true}, nil
-				}
-				wtRepos, wtInv, rErr := resolveWorktreeRepoIDs(ctx, rx, []string{wtStr})
-				if rErr != nil {
-					if errors.Is(rErr, ErrDeadlineExhausted) {
-						return searchScopeCheck{authTimedOut: true}, nil
-					}
-					return searchScopeCheck{}, rErr
-				}
-				if wtInv[wtStr] {
-					return searchScopeCheck{repoBlocked: true}, nil
-				}
-				if len(wtRepos[wtStr]) == 1 {
-					r := wtRepos[wtStr][0]
-					anchor.RepositoryID = &r
-				}
-			} else {
-				return searchScopeCheck{}, wErr
-			}
-		} else {
-			if wsSpec.Kind == WorkspaceWorktree && wt.Lifecycle != "" && wt.Lifecycle != "active" {
-				return searchScopeCheck{scopeUnresolved: true}, nil
-			}
-			if rid, pErr := model.ParseRepositoryID(wt.RepositoryID); pErr == nil {
-				anchor.RepositoryID = &rid
-			} else if wsSpec.Kind == WorkspaceWorktree {
-				return searchScopeCheck{scopeUnresolved: true}, nil
-			} else if wt.RepositoryID != "" {
-				return searchScopeCheck{repoBlocked: true}, nil
-			}
-		}
+	base, err := resolveNormalizedScope(ctx, rx, anchor, auth, scopeResolveMode{
+		strictWorktree:    wsSpec.Kind == WorkspaceWorktree,
+		mapDeadlineToFlag: true,
+	})
+	if err != nil {
+		return searchScopeCheck{}, err
 	}
-
-	checkBlocked := func(repoIDs []model.RepositoryID) (blocked bool, timedOut bool, err error) {
-		if len(repoIDs) == 0 || auth == nil {
-			return false, false, nil
-		}
-		blk, bErr := auth.BlockedRepositories(ctx, rx, repoIDs)
-		if bErr != nil {
-			if errors.Is(bErr, ErrDeadlineExhausted) {
-				return false, true, nil
-			}
-			return false, false, bErr
-		}
-		return len(blk) > 0, false, nil
+	if base.scopeUnresolved || base.repoBlocked || base.authTimedOut {
+		return searchScopeCheck{
+			scopeUnresolved: base.scopeUnresolved,
+			repoBlocked:     base.repoBlocked,
+			authTimedOut:    base.authTimedOut,
+		}, nil
 	}
-
-	// Gate the bound workspace's owning repository FIRST so a disabled/revoked/purged
-	// workspace can NEVER bypass StatusUntrusted via `; filter scope=repo:<trusted>`.
-	if anchor.RepositoryID != nil {
-		blk, timedOut, bErr := checkBlocked([]model.RepositoryID{*anchor.RepositoryID})
-		if bErr != nil {
-			return searchScopeCheck{}, bErr
-		}
-		if timedOut {
-			return searchScopeCheck{authTimedOut: true}, nil
-		}
-		if blk {
-			return searchScopeCheck{repoBlocked: true}, nil
-		}
-	}
-
-	scopedRepo := anchor.RepositoryID
-
-	// Resolve controlling repositories for anchor.TaskID (even when anchor.RepositoryID == nil)
-	// across worktrees, workstreams, work_episodes, work_attempts, work_bindings, and tasks.
-	var anchorTaskRepos map[model.RepositoryID]struct{}
-	if anchor.TaskID != nil {
-		tRepos, _, tInv, tErr := resolveTaskScopeOwnership(ctx, rx, *anchor.TaskID)
-		if tErr != nil {
-			if errors.Is(tErr, ErrDeadlineExhausted) {
-				return searchScopeCheck{authTimedOut: true}, nil
-			}
-			return searchScopeCheck{}, tErr
-		}
-		if tInv {
-			return searchScopeCheck{repoBlocked: true}, nil
-		}
-		anchorTaskRepos = tRepos
-		if len(anchorTaskRepos) > 0 {
-			repoList := sortedRepoIDKeys(anchorTaskRepos)
-			blk, timedOut, bErr := checkBlocked(repoList)
-			if bErr != nil {
-				return searchScopeCheck{}, bErr
-			}
-			if timedOut {
-				return searchScopeCheck{authTimedOut: true}, nil
-			}
-			if blk {
-				return searchScopeCheck{repoBlocked: true}, nil
-			}
-			if anchor.RepositoryID != nil {
-				if _, ok := anchorTaskRepos[*anchor.RepositoryID]; !ok {
-					return searchScopeCheck{repoBlocked: true}, nil
-				}
-			} else if len(repoList) == 1 {
-				r := repoList[0]
-				scopedRepo = &r
-			}
-		}
-	}
+	scopedRepo := base.scopedRepo
+	anchorTaskRepos := base.anchorTaskRepos
 
 	if filterScope == nil {
 		return searchScopeCheck{scopedRepo: scopedRepo}, nil
@@ -2488,7 +2059,7 @@ func resolveAndValidateSearchScope(
 			return searchScopeCheck{scopeRejected: true}, nil
 		}
 		if anchor.RepositoryID == nil {
-			blk, timedOut, bErr := checkBlocked([]model.RepositoryID{fRepo})
+			blk, timedOut, bErr := checkReposBlocked(ctx, rx, auth, []model.RepositoryID{fRepo}, true)
 			if bErr != nil {
 				return searchScopeCheck{}, bErr
 			}
@@ -2532,7 +2103,7 @@ func resolveAndValidateSearchScope(
 			}
 		}
 		if anchor.RepositoryID == nil {
-			blk, timedOut, bErr := checkBlocked([]model.RepositoryID{wtRepoID})
+			blk, timedOut, bErr := checkReposBlocked(ctx, rx, auth, []model.RepositoryID{wtRepoID}, true)
 			if bErr != nil {
 				return searchScopeCheck{}, bErr
 			}
@@ -2574,7 +2145,7 @@ func resolveAndValidateSearchScope(
 		}
 		if len(taskRepos) > 0 {
 			repoList := sortedRepoIDKeys(taskRepos)
-			blk, timedOut, bErr := checkBlocked(repoList)
+			blk, timedOut, bErr := checkReposBlocked(ctx, rx, auth, repoList, true)
 			if bErr != nil {
 				return searchScopeCheck{}, bErr
 			}
@@ -2617,533 +2188,6 @@ func resolveTaskScopeOwnership(
 		wts = make(map[model.WorktreeID]struct{})
 	}
 	return repos, wts, cl.InvalidRepo, nil
-}
-
-// resolveGetScope resolves a worktree-only anchor to its owning repository and
-// enforces BlockedRepositories (disabled / trust-revoked / purged) read gates
-// across anchor.RepositoryID, anchor.WorktreeID, and anchor.TaskID closure.
-func resolveGetScope(
-	ctx context.Context,
-	rx *store.ReadTx,
-	anchor *QueryAnchor,
-	auth ReadAuthorizer,
-) (scopeUnresolved bool, restricted bool, err error) {
-	if anchor.RepositoryID == nil && anchor.WorktreeID != nil {
-		wt, wErr := rx.GetCurrentWorktree(anchor.WorktreeID.String())
-		if wErr != nil {
-			if errors.Is(wErr, store.ErrNotFound) {
-				return true, false, nil
-			}
-			return false, false, wErr
-		}
-		if wt.Lifecycle != "" && wt.Lifecycle != "active" {
-			return true, false, nil
-		}
-		rid, pErr := model.ParseRepositoryID(wt.RepositoryID)
-		if pErr != nil {
-			return true, false, nil
-		}
-		anchor.RepositoryID = &rid
-	}
-	checkRepos := make(map[model.RepositoryID]struct{})
-	if anchor.RepositoryID != nil {
-		checkRepos[*anchor.RepositoryID] = struct{}{}
-	}
-	if anchor.TaskID != nil {
-		tRepos, _, tInv, tErr := resolveTaskScopeOwnership(ctx, rx, *anchor.TaskID)
-		if tErr != nil {
-			return false, false, tErr
-		}
-		if tInv {
-			return false, true, nil
-		}
-		if anchor.RepositoryID != nil && len(tRepos) > 0 {
-			if _, ok := tRepos[*anchor.RepositoryID]; !ok {
-				return false, true, nil
-			}
-		}
-		for rid := range tRepos {
-			checkRepos[rid] = struct{}{}
-		}
-	}
-	if len(checkRepos) > 0 && auth != nil {
-		blocked, bErr := auth.BlockedRepositories(ctx, rx, sortedRepoIDKeys(checkRepos))
-		if bErr != nil {
-			return false, false, bErr
-		}
-		if len(blocked) > 0 {
-			return false, true, nil
-		}
-	}
-	return false, false, nil
-}
-
-func (s *Service) getCodeEvolutionChain(
-	ctx context.Context,
-	requestID string,
-	anchor QueryAnchor,
-	scopeLabel string,
-	fileQuery string,
-) (*GetResult, error) {
-	if len(fileQuery) == 0 || len(fileQuery) > 256 {
-		return emptyGetResult(requestID, StatusInvalidInput, scopeLabel, CompletenessComplete, "invalid_history_query"), nil
-	}
-	auth := s.authorizer()
-	var (
-		scopeUnresolved bool
-		restricted      bool
-		steps           []CodeEvolutionStep
-	)
-	err := s.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var sErr error
-		scopeUnresolved, restricted, sErr = resolveGetScope(ctx, rx, &anchor, auth)
-		if sErr != nil || scopeUnresolved || restricted {
-			return sErr
-		}
-		var cErr error
-		steps, cErr = collectCodeEvolutionChain(
-			ctx, rx, anchor.RepositoryID, fileQuery, auth, s.DeviceKey, CodeEvolutionMaxSteps,
-		)
-		return cErr
-	})
-	if err != nil {
-		return nil, err
-	}
-	if scopeUnresolved {
-		return emptyGetResult(
-			requestID, StatusScopeUnresolved, scopeLabel, CompletenessUnknown, "scope_unresolved",
-		), nil
-	}
-	if restricted {
-		return emptyGetResult(
-			requestID, StatusNotFound, scopeLabel, CompletenessComplete, "source_read_restricted",
-		), nil
-	}
-	if len(steps) == 0 {
-		return emptyGetResult(requestID, StatusNoMatch, scopeLabel, CompletenessComplete), nil
-	}
-
-	nextRefs := make([]string, 0, min(len(steps), CodeEvolutionMaxNextRefs))
-	for i := len(steps) - 1; i >= 0 && len(nextRefs) < CodeEvolutionMaxNextRefs; i-- {
-		nextRefs = append(nextRefs, steps[i].ObsRef)
-	}
-	payloadBytes, err := json.Marshal(map[string]any{
-		"file_query": fileQuery,
-		"step_count": len(steps),
-		"steps":      steps,
-	})
-	if err != nil {
-		return nil, err
-	}
-	firstSrc := ""
-	if len(nextRefs) > 0 {
-		firstSrc = nextRefs[0]
-	}
-	return &GetResult{
-		RequestID:    requestID,
-		Status:       StatusOk,
-		Scope:        scopeLabel,
-		Freshness:    "current",
-		Completeness: CompletenessComplete,
-		Items: []ServiceItem{
-			{
-				Partition:            PartitionEvidence,
-				Kind:                 "code_evolution_chain",
-				ObjectRef:            "history:" + fileQuery,
-				SourceRevisionRef:    firstSrc,
-				Scope:                scopeLabel,
-				ContentTrust:         model.ContentTrustObserved,
-				CaptureCompleteness:  "complete",
-				InstructionAuthority: model.InstructionAuthorityNone,
-				Text:                 string(payloadBytes),
-			},
-		},
-		Warnings:  []string{},
-		Truncated: false,
-		NextRefs:  nextRefs,
-	}, nil
-}
-
-// --- Recall Ledger Write Helpers ---
-
-type recallResponseUpdateOutcome uint8
-
-const (
-	recallUpdateCommitted recallResponseUpdateOutcome = iota
-	recallUpdateAlreadyReturned
-	recallUpdateNotClaimable
-	recallUpdateUnavailable
-	recallUpdateRepoRestricted
-)
-
-// checkDueScopeBlocked resolves controlling repositories via ResolveScopeClosure
-// across BOTH anchor (RepositoryID, WorktreeID, TaskID, WorkstreamID,
-// EpisodeRevisionID) AND every matched RecallNeed (RepositoryID, WorktreeID,
-// TaskID, WorkstreamID, EpisodeRevisionID), returning true if any controlling
-// repository is invalid, disabled, trust-revoked, or purged.
-func checkDueScopeBlocked(
-	ctx context.Context,
-	rx *store.ReadTx,
-	auth ReadAuthorizer,
-	anchor *QueryAnchor,
-	needs []model.RecallNeed,
-) (bool, error) {
-	var repoStrs, wtStrs, taskStrs []string
-	var conn *sqlite3.Conn
-	if rx != nil {
-		conn = rx.Conn()
-	}
-	appendHints := func(kind, objID, revID string) error {
-		if conn == nil || (objID == "" && revID == "") {
-			return nil
-		}
-		rH, wH, tH, err := lookupObjectScopeHints(ctx, conn, kind, objID, revID)
-		if err != nil {
-			return err
-		}
-		repoStrs = append(repoStrs, rH...)
-		wtStrs = append(wtStrs, wH...)
-		taskStrs = append(taskStrs, tH...)
-		return nil
-	}
-
-	if anchor != nil {
-		if anchor.RepositoryID != nil {
-			repoStrs = append(repoStrs, anchor.RepositoryID.String())
-		}
-		if anchor.WorktreeID != nil {
-			wtStrs = append(wtStrs, anchor.WorktreeID.String())
-		}
-		if anchor.TaskID != nil {
-			taskStrs = append(taskStrs, anchor.TaskID.String())
-		}
-		if anchor.EpisodeRevisionID != nil {
-			if err := appendHints("work_episode", "", anchor.EpisodeRevisionID.String()); err != nil {
-				return false, err
-			}
-		}
-		if anchor.WorkstreamID != nil {
-			if err := appendHints("workstream", anchor.WorkstreamID.String(), ""); err != nil {
-				return false, err
-			}
-		}
-	}
-
-	for i := range needs {
-		need := &needs[i]
-		if need.RepositoryID != nil {
-			repoStrs = append(repoStrs, need.RepositoryID.String())
-		}
-		if need.WorktreeID != nil {
-			wtStrs = append(wtStrs, need.WorktreeID.String())
-		}
-		if need.TaskID != "" {
-			taskStrs = append(taskStrs, need.TaskID.String())
-		}
-		if need.EpisodeRevisionID != "" {
-			if err := appendHints("work_episode", "", need.EpisodeRevisionID.String()); err != nil {
-				return false, err
-			}
-		}
-		if need.WorkstreamID != "" {
-			if err := appendHints("workstream", need.WorkstreamID.String(), ""); err != nil {
-				return false, err
-			}
-		}
-	}
-
-	cl, err := ResolveScopeClosure(ctx, rx, repoStrs, wtStrs, taskStrs)
-	if err != nil {
-		return false, err
-	}
-	if cl.InvalidRepo {
-		return true, nil
-	}
-	if len(cl.AllRepos) == 0 || auth == nil {
-		return false, nil
-	}
-	blocked, err := auth.BlockedRepositories(ctx, rx, sortedRepoIDKeys(cl.AllRepos))
-	if err != nil {
-		return false, err
-	}
-	return len(blocked) > 0, nil
-}
-
-func retireRecallNeedTx(
-	tx *store.Tx,
-	row *store.RecallNeed,
-	live model.RecallNeed,
-	terminalState model.RecallObligationState,
-	nowUS int64,
-) error {
-	if terminalState == "" || terminalState == model.RecallObligationActive {
-		return ErrInvalidQuery
-	}
-	if row.ObligationState != string(model.RecallObligationActive) || live.ObligationState != model.RecallObligationActive {
-		return nil
-	}
-	parent := live.RevisionID
-	live.ParentRevisionID = &parent
-	live.RevisionID = model.NewRevisionID()
-	live.ObligationState = terminalState
-	if err := live.Seal(); err != nil {
-		return err
-	}
-	payload, err := json.Marshal(live)
-	if err != nil {
-		return err
-	}
-	updatedRow := *row
-	updatedRow.RevisionID = live.RevisionID.String()
-	updatedRow.ObligationState = string(terminalState)
-	updatedRow.UpdatedSeq = 0
-	updatedRow.PayloadJSON = string(payload)
-	if err := tx.UpsertRecallNeed(updatedRow); err != nil {
-		return err
-	}
-	reason := string(terminalState)
-	_, err = tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
-		RecallNeedID:     live.RecallNeedID.String(),
-		EventKind:        "need_recorded",
-		RetirementReason: &reason,
-		OccurredAtUS:     nowUS,
-		PayloadJSON:      string(payload),
-	})
-	return err
-}
-
-func (s *Service) updateRecallAgentResponse(
-	ctx context.Context,
-	anchor QueryAnchor,
-	needID model.RecallNeedID,
-	resp model.RecallAgentResponse,
-	requestID string,
-	nowUS int64,
-) (model.RecallNeed, recallResponseUpdateOutcome, error) {
-	var (
-		updated model.RecallNeed
-		outcome = recallUpdateCommitted
-	)
-	err := s.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		row, err := tx.GetRecallNeed(needID.String())
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				outcome = recallUpdateNotClaimable
-				return nil
-			}
-			return err
-		}
-		var live model.RecallNeed
-		if err := json.Unmarshal([]byte(row.PayloadJSON), &live); err != nil {
-			return ErrCorrupt
-		}
-		// Never resurrect or mutate a non-active need.
-		if row.ObligationState != string(model.RecallObligationActive) || live.ObligationState != model.RecallObligationActive {
-			outcome = recallUpdateNotClaimable
-			return nil
-		}
-
-		rowMatchesReq := row.ActiveRetrievalRequestID != nil && *row.ActiveRetrievalRequestID == requestID
-		liveMatchesReq := live.ActiveRetrievalRequestID != nil && *live.ActiveRetrievalRequestID == requestID
-		ownedByReq := rowMatchesReq && liveMatchesReq
-
-		switch resp {
-		case model.RecallResponseRetrievalClaimed:
-			blk, bErr := checkDueScopeBlocked(ctx, tx.ReadTx, s.authorizer(), &anchor, []model.RecallNeed{live})
-			if bErr != nil {
-				return bErr
-			}
-			if blk {
-				outcome = recallUpdateRepoRestricted
-				return nil
-			}
-			if live.ObligationExpiresAtUS != nil && *live.ObligationExpiresAtUS <= nowUS {
-				if err := retireRecallNeedTx(tx, row, live, model.RecallObligationExpired, nowUS); err != nil {
-					return err
-				}
-				outcome = recallUpdateNotClaimable
-				return nil
-			}
-			if s.RecallValidator != nil {
-				vOut, vErr := s.RecallValidator.RevalidateForDelivery(ctx, tx.ReadTx, live, nowUS)
-				if vErr != nil {
-					return vErr
-				}
-				switch vOut.Kind {
-				case RecallUnavailable:
-					outcome = recallUpdateUnavailable
-					return nil
-				case RecallTerminal:
-					if err := retireRecallNeedTx(tx, row, live, vOut.TerminalState, nowUS); err != nil {
-						return err
-					}
-					outcome = recallUpdateNotClaimable
-					return nil
-				}
-			}
-			if ownedByReq &&
-				row.AgentResponse == string(model.RecallResponseRetrievalReturned) &&
-				live.AgentResponse == model.RecallResponseRetrievalReturned {
-				// Concurrent idempotent retry already completed Phase 2; never downgrade back to Claimed.
-				updated = live
-				outcome = recallUpdateAlreadyReturned
-				return nil
-			}
-			if ownedByReq &&
-				row.AgentResponse == string(model.RecallResponseRetrievalClaimed) &&
-				live.AgentResponse == model.RecallResponseRetrievalClaimed {
-				// Idempotent retry already holds Claimed for this exact request_id.
-				updated = live
-				outcome = recallUpdateCommitted
-				return nil
-			}
-			if row.AgentResponse != string(model.RecallResponseNotRetrieved) ||
-				live.AgentResponse != model.RecallResponseNotRetrieved ||
-				row.ActiveRetrievalRequestID != nil ||
-				live.ActiveRetrievalRequestID != nil {
-				outcome = recallUpdateNotClaimable
-				return nil
-			}
-
-		case model.RecallResponseRetrievalReturned:
-			if !ownedByReq {
-				outcome = recallUpdateNotClaimable
-				return nil
-			}
-			blk, bErr := checkDueScopeBlocked(ctx, tx.ReadTx, s.authorizer(), &anchor, []model.RecallNeed{live})
-			if bErr != nil {
-				return bErr
-			}
-			if blk {
-				outcome = recallUpdateRepoRestricted
-				return nil
-			}
-			if row.AgentResponse == string(model.RecallResponseRetrievalReturned) &&
-				live.AgentResponse == model.RecallResponseRetrievalReturned {
-				// Idempotent replay already committed Returned for this request_id.
-				updated = live
-				outcome = recallUpdateAlreadyReturned
-				return nil
-			}
-			if row.AgentResponse != string(model.RecallResponseRetrievalClaimed) ||
-				live.AgentResponse != model.RecallResponseRetrievalClaimed {
-				outcome = recallUpdateNotClaimable
-				return nil
-			}
-			if live.ObligationExpiresAtUS != nil && *live.ObligationExpiresAtUS <= nowUS {
-				if err := retireRecallNeedTx(tx, row, live, model.RecallObligationExpired, nowUS); err != nil {
-					return err
-				}
-				outcome = recallUpdateNotClaimable
-				return nil
-			}
-			if s.RecallValidator != nil {
-				vOut, vErr := s.RecallValidator.RevalidateForDelivery(ctx, tx.ReadTx, live, nowUS)
-				if vErr != nil {
-					return vErr
-				}
-				switch vOut.Kind {
-				case RecallUnavailable:
-					outcome = recallUpdateUnavailable
-					return nil
-				case RecallTerminal:
-					if err := retireRecallNeedTx(tx, row, live, vOut.TerminalState, nowUS); err != nil {
-						return err
-					}
-					outcome = recallUpdateNotClaimable
-					return nil
-				}
-			}
-
-		case model.RecallResponseRetrievalUnknown:
-			if !ownedByReq ||
-				row.AgentResponse != string(model.RecallResponseRetrievalClaimed) ||
-				live.AgentResponse != model.RecallResponseRetrievalClaimed {
-				outcome = recallUpdateNotClaimable
-				return nil
-			}
-
-		default:
-			return ErrInvalidQuery
-		}
-
-		// Mutate only retrieval response fields on the fresh live row so concurrent
-		// DeliveryState, ActivePresentationAttemptID, and RevisionID updates are preserved.
-		reqCopy := requestID
-		live.AgentResponse = resp
-		live.ActiveRetrievalRequestID = &reqCopy
-		payload, err := json.Marshal(live)
-		if err != nil {
-			return err
-		}
-		updatedRow := *row
-		updatedRow.AgentResponse = string(resp)
-		updatedRow.ActiveRetrievalRequestID = &reqCopy
-		updatedRow.UpdatedSeq = 0
-		updatedRow.PayloadJSON = string(payload)
-		if err := tx.UpsertRecallNeed(updatedRow); err != nil {
-			return err
-		}
-		evPayload, err := json.Marshal(map[string]any{
-			"request_id":     requestID,
-			"recall_need_id": live.RecallNeedID.String(),
-			"agent_response": string(resp),
-		})
-		if err != nil {
-			return err
-		}
-		if _, err := tx.AppendRecallLedgerEvent(store.RecallLedgerEvent{
-			RecallNeedID: live.RecallNeedID.String(),
-			EventKind:    "retrieval_outcome",
-			OccurredAtUS: nowUS,
-			PayloadJSON:  string(evPayload),
-		}); err != nil {
-			return err
-		}
-		updated = live
-		outcome = recallUpdateCommitted
-		return nil
-	})
-	return updated, outcome, err
-}
-
-func (s *Service) transitionRecallNeedTerminal(
-	ctx context.Context,
-	needID model.RecallNeedID,
-	terminalState model.RecallObligationState,
-	nowUS int64,
-) error {
-	if terminalState == "" || terminalState == model.RecallObligationActive {
-		return ErrInvalidQuery
-	}
-	return s.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		row, err := tx.GetRecallNeed(needID.String())
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil
-			}
-			return err
-		}
-		var live model.RecallNeed
-		if err := json.Unmarshal([]byte(row.PayloadJSON), &live); err != nil {
-			return ErrCorrupt
-		}
-		if row.ObligationState != string(model.RecallObligationActive) || live.ObligationState != model.RecallObligationActive {
-			return nil
-		}
-		targetState := terminalState
-		if s.RecallValidator != nil {
-			vOut, vErr := s.RecallValidator.RevalidateForDelivery(ctx, tx.ReadTx, live, nowUS)
-			if vErr != nil {
-				return vErr
-			}
-			if vOut.Kind != RecallTerminal {
-				return nil
-			}
-			targetState = vOut.TerminalState
-		}
-		return retireRecallNeedTx(tx, row, live, targetState, nowUS)
-	})
 }
 
 // --- Result Assembly & Helpers ---
@@ -3426,24 +2470,6 @@ func emptySearchResult(requestID string, status ServiceStatus, scope string, com
 		w = []string{}
 	}
 	return &SearchResult{
-		RequestID:    requestID,
-		Status:       status,
-		Scope:        scope,
-		Freshness:    "current",
-		Completeness: comp,
-		Items:        []ServiceItem{},
-		Warnings:     w,
-		Truncated:    false,
-		NextRefs:     []string{},
-	}
-}
-
-func emptyGetResult(requestID string, status ServiceStatus, scope string, comp RetrievalCompleteness, warnings ...string) *GetResult {
-	w := append([]string(nil), warnings...)
-	if w == nil {
-		w = []string{}
-	}
-	return &GetResult{
 		RequestID:    requestID,
 		Status:       status,
 		Scope:        scope,

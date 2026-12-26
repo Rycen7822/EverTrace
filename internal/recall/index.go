@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"evertrace/internal/hostwire"
+	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
@@ -399,26 +400,8 @@ func ToHostwireCue(c model.RecallCueSnapshot) hostwire.RecallCueSnapshot {
 
 // FromHostwireCue converts and validates a hostwire.RecallCueSnapshot into model.RecallCueSnapshot.
 func FromHostwireCue(c hostwire.RecallCueSnapshot) (model.RecallCueSnapshot, error) {
-	laneID, err := model.ParseExecutionLaneID(c.ExecutionLaneID)
+	out, err := ipc.FromHostwireCue(c)
 	if err != nil {
-		return model.RecallCueSnapshot{}, ErrInvalidInput
-	}
-	attID, err := model.ParsePresentationAttemptID(c.PresentationAttemptID)
-	if err != nil {
-		return model.RecallCueSnapshot{}, ErrInvalidInput
-	}
-	out := model.RecallCueSnapshot{
-		SessionID:             c.SessionID,
-		ExecutionLaneID:       laneID,
-		HostLaneKey:           c.HostLaneKey,
-		AdapterManifestID:     c.AdapterManifestID,
-		RuntimeGeneration:     c.RuntimeGeneration,
-		RecallNeedHash:        [32]byte(c.RecallNeedHash),
-		PresentationAttemptID: attID,
-		ExpiresAtUS:           c.ExpiresAtUs,
-		Checksum:              [32]byte(c.Checksum),
-	}
-	if err := out.Validate(); err != nil {
 		return model.RecallCueSnapshot{}, ErrInvalidInput
 	}
 	return out, nil

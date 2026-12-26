@@ -895,3 +895,74 @@ func TestSearchDueConcurrentDeliveryStateNeverClobbered(t *testing.T) {
 		t.Fatalf("final live RecallNeed failed Validate(): %v", err)
 	}
 }
+
+type delegatingValidatorLedger struct {
+	hookRecallValidator
+	responses []model.RecallAgentResponse
+	terminals []model.RecallObligationState
+}
+
+func (d *delegatingValidatorLedger) RecordAgentResponse(
+	_ context.Context,
+	_ *store.Store,
+	_ model.RecallNeedID,
+	resp model.RecallAgentResponse,
+	_ string,
+	_ int64,
+	_ func(context.Context, *store.ReadTx, model.RecallNeed) (bool, error),
+	_ func(context.Context, *store.ReadTx, model.RecallNeed, int64) (RecallValidationOutcome, error),
+) (model.RecallNeed, RecallAgentResponseOutcome, error) {
+	d.responses = append(d.responses, resp)
+	return model.RecallNeed{
+		RecallNeedID: model.NewRecallNeedID(),
+		RevisionID:   model.NewRevisionID(),
+		RecallPlan:   model.RecallPlan{},
+	}, RecallUpdateCommitted, nil
+}
+
+func (d *delegatingValidatorLedger) TransitionNeedTerminal(
+	_ context.Context,
+	_ *store.Store,
+	_ model.RecallNeedID,
+	terminalState model.RecallObligationState,
+	_ int64,
+	_ func(context.Context, *store.ReadTx, model.RecallNeed, int64) (RecallValidationOutcome, error),
+) error {
+	d.terminals = append(d.terminals, terminalState)
+	return nil
+}
+
+func TestSearchDueDelegatesToRecallLedgerWriterViaValidator(t *testing.T) {
+	f := seedDueTOCTOUFixture(t)
+	ctx := context.Background()
+	vl := &delegatingValidatorLedger{
+		hookRecallValidator: hookRecallValidator{
+			fn: func(context.Context, *store.ReadTx, model.RecallNeed, int64) (RecallValidationOutcome, error) {
+				return RecallValidationOutcome{Kind: RecallValid}, nil
+			},
+		},
+	}
+	svc := &Service{
+		Store:           f.st,
+		Clock:           fixedTestClock{nowUS: f.nowUS},
+		RecallValidator: vl,
+	}
+	res, err := svc.SearchDue(ctx, DueRequest{
+		RequestID: model.NewRequestID().String(),
+		Workspace: "@active",
+		Anchor:    f.anchor(),
+	})
+	if err != nil {
+		t.Fatalf("SearchDue: %v", err)
+	}
+	if res.Status != StatusOk && res.Status != StatusPartial {
+		t.Fatalf("status = %q, want ok/partial", res.Status)
+	}
+	want := []model.RecallAgentResponse{
+		model.RecallResponseRetrievalClaimed,
+		model.RecallResponseRetrievalReturned,
+	}
+	if len(vl.responses) != 2 || vl.responses[0] != want[0] || vl.responses[1] != want[1] {
+		t.Fatalf("delegated responses = %v, want %v", vl.responses, want)
+	}
+}

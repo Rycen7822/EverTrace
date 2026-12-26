@@ -617,37 +617,6 @@ func QueryByDocIDs(rx *store.ReadTx, docIDs []string, filter HardFilter, limit i
 	return querySearchDocs(rx.Conn(), q, args)
 }
 
-// QueryScopedNormativeRows fetches active task/worktree normative atom_revision
-// rows (`epistemic='not_applicable' AND authority IN ('user_explicit','project_policy')`).
-func QueryScopedNormativeRows(rx *store.ReadTx, taskID, worktreeID string, limit int) ([]store.SearchDoc, error) {
-	if rx == nil || limit <= 0 || (taskID == "" && worktreeID == "") {
-		return nil, nil
-	}
-	var scopeOr []string
-	var args []any
-	if taskID != "" {
-		scopeOr = append(scopeOr, `s.task_id = ?`)
-		args = append(args, taskID)
-	}
-	if worktreeID != "" {
-		scopeOr = append(scopeOr, `s.worktree_id = ?`)
-		args = append(args, worktreeID)
-	}
-	args = append(args, int64(limit))
-	q := `SELECT ` + searchDocSelectCols + `
-		FROM search_docs s
-		WHERE s.row_variant = 'object'
-		  AND s.object_kind = 'atom_revision'
-		  AND s.currentness = 'current'
-		  AND s.lifecycle = 'active'
-		  AND s.epistemic = 'not_applicable'
-		  AND s.authority IN ('user_explicit', 'project_policy')
-		  AND (` + strings.Join(scopeOr, ` OR `) + `)
-		ORDER BY s.doc_id ASC
-		LIMIT ?`
-	return querySearchDocs(rx.Conn(), q, args)
-}
-
 // QueryAtomObservationEdges fetches outgoing atom_from_source_observation edges
 // for Episode/Atom joint boost corroboration (capped at perAtomLimit per atom).
 func QueryAtomObservationEdges(rx *store.ReadTx, atomCandidateIDs []string, perAtomLimit int) (map[string]map[string]struct{}, error) {

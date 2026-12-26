@@ -93,23 +93,6 @@ func EvidenceSourceRole(boundary SourceBoundary) (model.SourceRole, string, bool
 	}
 }
 
-// UnresolvedNegation reports fail-closed negative polarity without explicit exclusions.
-func UnresolvedNegation(facets QueryFacetSet) (string, bool) {
-	if facets.Polarity == PolarityNegative && len(facets.ExplicitExclusions) == 0 {
-		return "negative_without_exact_exclusion", true
-	}
-	return "", false
-}
-
-// HasSearchFilter reports whether input declares an explicit filter clause.
-func HasSearchFilter(input string) bool {
-	if strings.Contains(input, filterSeparator) || strings.HasSuffix(strings.TrimRight(input, " \t\r\n"), filterSuffix) {
-		return true
-	}
-	_, _, ok := splitShorthandFilter(input)
-	return ok
-}
-
 // isKnownFilterKey reports whether key is one of the 6 closed DSL filter keys.
 func isKnownFilterKey(key string) bool {
 	switch key {

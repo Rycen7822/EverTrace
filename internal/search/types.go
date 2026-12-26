@@ -50,10 +50,7 @@ const (
 var (
 	ErrInvalidQuery      = errors.New("search: invalid query")
 	ErrStore             = errors.New("search: store error")
-	ErrUnsupported       = errors.New("search: unsupported mode")
 	ErrCorrupt           = errors.New("search: corrupt search state")
-	ErrUntrusted         = errors.New("search: untrusted or restricted source")
-	ErrScopeUnresolved   = errors.New("search: scope unresolved")
 	ErrDeadlineExhausted = errors.New("search: deadline exhausted")
 )
 
@@ -783,6 +780,42 @@ type RecallValidationOutcome struct {
 // RecallNeedValidator is the narrow seam into internal/recall for @due delivery.
 type RecallNeedValidator interface {
 	RevalidateForDelivery(ctx context.Context, r *store.ReadTx, need model.RecallNeed, nowUS int64) (RecallValidationOutcome, error)
+}
+
+// RecallAgentResponseOutcome reports the result of a @due recall ledger mutation.
+type RecallAgentResponseOutcome uint8
+
+const (
+	RecallUpdateCommitted RecallAgentResponseOutcome = iota
+	RecallUpdateAlreadyReturned
+	RecallUpdateNotClaimable
+	RecallUpdateUnavailable
+	RecallUpdateRepoRestricted
+)
+
+// RecallLedgerWriter is the optional seam implemented by internal/recall adapters
+// (wired via Service.RecallLedger or type-asserted on Service.RecallValidator) so
+// recall owns recall_needs/recall_ledger_events mutations while keeping
+// internal/search acyclic.
+type RecallLedgerWriter interface {
+	RecordAgentResponse(
+		ctx context.Context,
+		st *store.Store,
+		needID model.RecallNeedID,
+		resp model.RecallAgentResponse,
+		requestID string,
+		nowUS int64,
+		checkScopeBlocked func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed) (bool, error),
+		revalidate func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed, nowUS int64) (RecallValidationOutcome, error),
+	) (model.RecallNeed, RecallAgentResponseOutcome, error)
+	TransitionNeedTerminal(
+		ctx context.Context,
+		st *store.Store,
+		needID model.RecallNeedID,
+		terminalState model.RecallObligationState,
+		nowUS int64,
+		revalidate func(ctx context.Context, rx *store.ReadTx, live model.RecallNeed, nowUS int64) (RecallValidationOutcome, error),
+	) error
 }
 
 // ReadAuthorizer validates repository & source read policies prior to external

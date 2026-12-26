@@ -604,3 +604,94 @@ func TestRevalidateNeedForDeliveryWithCheckerAndAliasClosure(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRecallLedgerRecordAgentResponseAndTerminal(t *testing.T) {
+	f := newRecallFixture(t)
+	ctx := context.Background()
+	cp := f.makeCheckpoint(1, model.VerifierPassed, model.CheckpointCompact, []string{"ledger loop"})
+	seedNullEpisodeRepoContext(t, f, cp, nullEpisodeContextOpts{
+		taskPayloadJSON: `{"scope_memberships":[{"repository_instance_id":"` + f.repoID.String() + `"}]}`,
+	})
+	if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertRepository(store.Repository{
+			RepositoryID: f.repoID.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
+			CurrentPath: "/tmp/" + f.repoID.String(), RecordedAtUS: f.nowUS, PayloadJSON: `{}`,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt := makeRuntimeSnapshot(t, f.dataDir, 102, f.manifest, hostwire.RecallCueGateActive)
+	w, err := recall.NewWorker(recall.WorkerConfig{
+		Store: f.st, DataDir: f.dataDir, Runtime: rt, Clock: func() int64 { return f.nowUS },
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	if err := w.ProcessBatch(ctx, true); err != nil {
+		t.Fatalf("ProcessBatch: %v", err)
+	}
+
+	var activeNeed model.RecallNeed
+	if err := f.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		ctxs, err := recall.LoadCurrentContexts(rx, 8)
+		if err != nil || len(ctxs) != 1 || len(ctxs[0].Needs) != 1 {
+			t.Fatalf("expected 1 active need, err=%v", err)
+		}
+		activeNeed = ctxs[0].Needs[0]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqID := model.NewRequestID().String()
+	// 1. Blocked scope denies Claimed.
+	_, outBlk, err := recall.RecordAgentResponse(
+		ctx, f.st, activeNeed.RecallNeedID, model.RecallResponseRetrievalClaimed, reqID, f.nowUS+5,
+		recall.LedgerTransitionOpts{
+			ScopeBlocked: func(context.Context, *store.ReadTx, model.RecallNeed) (bool, error) { return true, nil },
+		},
+	)
+	if err != nil || outBlk != recall.ResponseRepoRestricted {
+		t.Fatalf("blocked claim = (%v, %v), want ResponseRepoRestricted", outBlk, err)
+	}
+	// 2. Valid Claimed -> idempotent Claimed -> Returned -> idempotent AlreadyReturned.
+	_, outC1, err := recall.RecordAgentResponse(
+		ctx, f.st, activeNeed.RecallNeedID, model.RecallResponseRetrievalClaimed, reqID, f.nowUS+6,
+		recall.LedgerTransitionOpts{},
+	)
+	if err != nil || outC1 != recall.ResponseCommitted {
+		t.Fatalf("claim = (%v, %v), want ResponseCommitted", outC1, err)
+	}
+	_, outR1, err := recall.RecordAgentResponse(
+		ctx, f.st, activeNeed.RecallNeedID, model.RecallResponseRetrievalReturned, reqID, f.nowUS+7,
+		recall.LedgerTransitionOpts{},
+	)
+	if err != nil || outR1 != recall.ResponseCommitted {
+		t.Fatalf("return = (%v, %v), want ResponseCommitted", outR1, err)
+	}
+	_, outR2, err := recall.RecordAgentResponse(
+		ctx, f.st, activeNeed.RecallNeedID, model.RecallResponseRetrievalClaimed, reqID, f.nowUS+8,
+		recall.LedgerTransitionOpts{},
+	)
+	if err != nil || outR2 != recall.ResponseAlreadyReturned {
+		t.Fatalf("idempotent replay = (%v, %v), want ResponseAlreadyReturned", outR2, err)
+	}
+	// 3. TransitionNeedTerminal retires the active need atomically.
+	if err := recall.TransitionNeedTerminal(
+		ctx, f.st, activeNeed.RecallNeedID, model.RecallObligationSuperseded, f.nowUS+9, nil,
+	); err != nil {
+		t.Fatalf("TransitionNeedTerminal: %v", err)
+	}
+	if err := f.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		row, err := rx.GetRecallNeed(activeNeed.RecallNeedID.String())
+		if err != nil {
+			return err
+		}
+		if row.ObligationState != string(model.RecallObligationSuperseded) {
+			t.Fatalf("ObligationState = %q, want superseded", row.ObligationState)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
