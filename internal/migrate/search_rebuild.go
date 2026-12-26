@@ -162,27 +162,17 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 	// 1. Atoms
 	for _, a := range in.atoms {
 		fields := extractAtomSearchFields(a)
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:atom:atom_revision:" + a.RevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(a.RevisionID),
-			SourceRef:             strPtr(a.AtomID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("atom_revision"),
-			Currentness:           strPtr(currentnessStr(a.IsCurrent)),
-			Lifecycle:             strPtr(normalizedSearchLifecycle(a.LifecycleStatus)),
-			Epistemic:             strPtr(a.EpistemicStatus),
-			Authority:             strPtr(a.Authority),
-			InstructionAuthority:  "none",
-			TaskID:                a.TaskID,
-			RepositoryID:          a.RepositoryID,
-			WorktreeID:            a.WorktreeID,
-			EventTimeUS:           a.CreatedAtUS,
-			TimeDomain:            timeDomainFromEvent(a.CreatedAtUS),
-			RetrievalCompleteness: "complete",
-			Text:                  boundedSearchText(a.AtomID, fields),
-			UpdatedSeq:            a.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:atom:atom_revision:"+a.RevisionID,
+			a.RevisionID, a.AtomID, "atom_revision",
+			a.IsCurrent, normalizedSearchLifecycle(a.LifecycleStatus),
+			a.CreatedAtUS, boundedSearchText(a.AtomID, fields), a.UpdatedSeq,
+		)
+		doc.Epistemic = strPtr(a.EpistemicStatus)
+		doc.Authority = strPtr(a.Authority)
+		doc.TaskID = a.TaskID
+		doc.RepositoryID = a.RepositoryID
+		doc.WorktreeID = a.WorktreeID
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index atom %s: %w", a.RevisionID, err)
 		}
@@ -191,24 +181,14 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 	// 2. Procedures
 	for _, p := range in.procedures {
 		fields := extractProcedureSearchFields(p)
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:procedure:" + p.ProcedureID + ":" + p.RevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(p.RevisionID),
-			SourceRef:             strPtr(p.ProcedureID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("procedure_revision"),
-			Currentness:           strPtr(currentnessStr(p.IsCurrent)),
-			Lifecycle:             strPtr(normalizedSearchLifecycle(p.PublicationState)),
-			InstructionAuthority:  "none",
-			RepositoryID:          p.RepositoryID,
-			WorktreeID:            p.WorktreeID,
-			EventTimeUS:           p.CreatedAtUS,
-			TimeDomain:            timeDomainFromEvent(p.CreatedAtUS),
-			RetrievalCompleteness: "complete",
-			Text:                  boundedSearchText(p.ProcedureID, fields),
-			UpdatedSeq:            p.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:procedure:"+p.ProcedureID+":"+p.RevisionID,
+			p.RevisionID, p.ProcedureID, "procedure_revision",
+			p.IsCurrent, normalizedSearchLifecycle(p.PublicationState),
+			p.CreatedAtUS, boundedSearchText(p.ProcedureID, fields), p.UpdatedSeq,
+		)
+		doc.RepositoryID = p.RepositoryID
+		doc.WorktreeID = p.WorktreeID
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index procedure %s: %w", p.RevisionID, err)
 		}
@@ -216,34 +196,25 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 
 	// 3. Procedure Proposals (matching derive.rs:647-670)
 	for _, pr := range in.proposals {
-		if pr.Converted == nil || pr.Converted.Proposal.Payload.Kind != model.ProposalTargetProcedure || pr.Converted.Proposal.Payload.Procedure == nil {
+		if pr.Converted == nil || pr.Converted.Proposal.Payload.Kind != model.ProposalTargetProcedure ||
+			pr.Converted.Proposal.Payload.Procedure == nil {
 			continue
 		}
 		fields := extractProcedureProposalSearchFields(pr.Converted.Proposal.Payload.Procedure)
 		if len(fields) == 0 {
 			continue
 		}
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:revision_proposal:revision_proposal_revision:" + pr.Row.ProposalRevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(pr.Row.ProposalRevisionID),
-			SourceRef:             strPtr(pr.Row.ProposalID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("revision_proposal_revision"),
-			Currentness:           strPtr(currentnessStr(pr.Row.IsCurrent)),
-			Lifecycle:             strPtr(normalizedSearchLifecycle(pr.Row.Status)),
-			Epistemic:             strPtr("unverified"),
-			Authority:             strPtr("agent_inferred"),
-			InstructionAuthority:  "none",
-			RepositoryID:          pr.Row.RepositoryID,
-			WorktreeID:            pr.Row.WorktreeID,
-			TaskID:                pr.Row.TaskID,
-			EventTimeUS:           pr.Row.CreatedAtUS,
-			TimeDomain:            timeDomainFromEvent(pr.Row.CreatedAtUS),
-			RetrievalCompleteness: "complete",
-			Text:                  boundedSearchText(pr.Row.ProposalID, fields),
-			UpdatedSeq:            pr.Row.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:revision_proposal:revision_proposal_revision:"+pr.Row.ProposalRevisionID,
+			pr.Row.ProposalRevisionID, pr.Row.ProposalID, "revision_proposal_revision",
+			pr.Row.IsCurrent, normalizedSearchLifecycle(pr.Row.Status),
+			pr.Row.CreatedAtUS, boundedSearchText(pr.Row.ProposalID, fields), pr.Row.UpdatedSeq,
+		)
+		doc.Epistemic = strPtr("unverified")
+		doc.Authority = strPtr("agent_inferred")
+		doc.RepositoryID = pr.Row.RepositoryID
+		doc.WorktreeID = pr.Row.WorktreeID
+		doc.TaskID = pr.Row.TaskID
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index proposal %s: %w", pr.Row.ProposalRevisionID, err)
 		}
@@ -255,25 +226,17 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 			continue
 		}
 		fields := buildClosedEpisodeSearchFields(ep, digestsByID)
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:work:work_episode:" + ep.Row.RevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(ep.Row.RevisionID),
-			SourceRef:             strPtr(ep.Row.EpisodeID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("work_episode"),
-			Currentness:           strPtr(currentnessStr(ep.Row.IsCurrent)),
-			Lifecycle:             strPtr("terminal"),
-			InstructionAuthority:  "none",
-			TaskID:                strPtr(ep.Row.TaskID),
-			RepositoryID:          ep.Row.RepositoryID,
-			WorktreeID:            ep.Row.WorktreeID,
-			SourceSequence:        ep.Row.SourceWatermark,
-			TimeDomain:            "source_sequence",
-			RetrievalCompleteness: "complete",
-			Text:                  boundedSearchText(ep.Row.EpisodeID, fields),
-			UpdatedSeq:            ep.Row.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:work:work_episode:"+ep.Row.RevisionID,
+			ep.Row.RevisionID, ep.Row.EpisodeID, "work_episode",
+			ep.Row.IsCurrent, "terminal",
+			0, boundedSearchText(ep.Row.EpisodeID, fields), ep.Row.UpdatedSeq,
+		)
+		doc.TaskID = strPtr(ep.Row.TaskID)
+		doc.RepositoryID = ep.Row.RepositoryID
+		doc.WorktreeID = ep.Row.WorktreeID
+		doc.SourceSequence = ep.Row.SourceWatermark
+		doc.TimeDomain = "source_sequence"
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index work_episode %s: %w", ep.Row.RevisionID, err)
 		}
@@ -285,27 +248,17 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 			continue
 		}
 		fields := buildDigestSearchFields(d)
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:work:semantic_digest:" + d.Row.SemanticDigestID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(d.Row.SemanticDigestID),
-			SourceRef:             strPtr(d.Row.SemanticDigestID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("semantic_digest"),
-			Currentness:           strPtr("current"),
-			Lifecycle:             strPtr("active"),
-			Epistemic:             strPtr("derived"),
-			Authority:             strPtr("agent_inferred"),
-			InstructionAuthority:  "none",
-			TaskID:                d.Row.TaskID,
-			RepositoryID:          d.Row.RepositoryID,
-			WorktreeID:            d.Row.WorktreeID,
-			EventTimeUS:           d.Row.CreatedAtUS,
-			TimeDomain:            timeDomainFromEvent(d.Row.CreatedAtUS),
-			RetrievalCompleteness: "complete",
-			Text:                  boundedSearchText(d.Row.SemanticDigestID, fields),
-			UpdatedSeq:            d.Row.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:work:semantic_digest:"+d.Row.SemanticDigestID,
+			d.Row.SemanticDigestID, d.Row.SemanticDigestID, "semantic_digest",
+			true, "active",
+			d.Row.CreatedAtUS, boundedSearchText(d.Row.SemanticDigestID, fields), d.Row.UpdatedSeq,
+		)
+		doc.Epistemic = strPtr("derived")
+		doc.Authority = strPtr("agent_inferred")
+		doc.TaskID = d.Row.TaskID
+		doc.RepositoryID = d.Row.RepositoryID
+		doc.WorktreeID = d.Row.WorktreeID
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index semantic_digest %s: %w", d.Row.SemanticDigestID, err)
 		}
@@ -313,23 +266,13 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 
 	// 6. Tasks & Workstreams
 	for _, tk := range in.tasks {
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:work:task:" + tk.RevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(tk.RevisionID),
-			SourceRef:             strPtr(tk.TaskID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("task"),
-			Currentness:           strPtr(currentnessStr(tk.IsCurrent)),
-			Lifecycle:             strPtr(normalizedSearchLifecycle(tk.Lifecycle)),
-			InstructionAuthority:  "none",
-			TaskID:                strPtr(tk.TaskID),
-			EventTimeUS:           tk.CreatedAtUS,
-			TimeDomain:            timeDomainFromEvent(tk.CreatedAtUS),
-			RetrievalCompleteness: "complete",
-			Text:                  boundedSearchText(tk.TaskID, []string{tk.CanonicalGoal}),
-			UpdatedSeq:            tk.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:work:task:"+tk.RevisionID,
+			tk.RevisionID, tk.TaskID, "task",
+			tk.IsCurrent, normalizedSearchLifecycle(tk.Lifecycle),
+			tk.CreatedAtUS, boundedSearchText(tk.TaskID, []string{tk.CanonicalGoal}), tk.UpdatedSeq,
+		)
+		doc.TaskID = strPtr(tk.TaskID)
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index task %s: %w", tk.RevisionID, err)
 		}
@@ -337,24 +280,15 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 
 	for _, ws := range in.workstreams {
 		fields := extractWorkstreamSearchFields(ws.PayloadJSON)
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:work:workstream:" + ws.RevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(ws.RevisionID),
-			SourceRef:             strPtr(ws.WorkstreamID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("workstream"),
-			Currentness:           strPtr(currentnessStr(ws.IsCurrent)),
-			Lifecycle:             strPtr(normalizedSearchLifecycle(ws.Status)),
-			InstructionAuthority:  "none",
-			TaskID:                strPtr(ws.TaskID),
-			RepositoryID:          ws.RepositoryID,
-			WorktreeID:            ws.WorktreeID,
-			TimeDomain:            "none",
-			RetrievalCompleteness: "complete",
-			Text:                  boundedSearchText(ws.WorkstreamID, fields),
-			UpdatedSeq:            ws.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:work:workstream:"+ws.RevisionID,
+			ws.RevisionID, ws.WorkstreamID, "workstream",
+			ws.IsCurrent, normalizedSearchLifecycle(ws.Status),
+			0, boundedSearchText(ws.WorkstreamID, fields), ws.UpdatedSeq,
+		)
+		doc.TaskID = strPtr(ws.TaskID)
+		doc.RepositoryID = ws.RepositoryID
+		doc.WorktreeID = ws.WorktreeID
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index workstream %s: %w", ws.RevisionID, err)
 		}
@@ -363,24 +297,15 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 	// 7. Work Attempts, Artifacts (SAFE fields only — never external_reference!), Results, Core Memberships, Support Contracts
 	for _, att := range in.attempts {
 		fields := extractAttemptSearchFields(att.PayloadJSON)
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:work:attempt:" + att.RevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(att.RevisionID),
-			SourceRef:             strPtr(att.AttemptID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("attempt"),
-			Currentness:           strPtr(currentnessStr(att.IsCurrent)),
-			Lifecycle:             strPtr(normalizedSearchLifecycle(att.LifecycleStatus)),
-			InstructionAuthority:  "none",
-			TaskID:                strPtr(att.TaskID),
-			RepositoryID:          att.RepositoryID,
-			WorktreeID:            att.WorktreeID,
-			TimeDomain:            "none",
-			RetrievalCompleteness: "complete",
-			Text:                  boundedSearchText(att.AttemptID, fields),
-			UpdatedSeq:            att.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:work:attempt:"+att.RevisionID,
+			att.RevisionID, att.AttemptID, "attempt",
+			att.IsCurrent, normalizedSearchLifecycle(att.LifecycleStatus),
+			0, boundedSearchText(att.AttemptID, fields), att.UpdatedSeq,
+		)
+		doc.TaskID = strPtr(att.TaskID)
+		doc.RepositoryID = att.RepositoryID
+		doc.WorktreeID = att.WorktreeID
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index attempt %s: %w", att.RevisionID, err)
 		}
@@ -389,47 +314,27 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 	for _, art := range in.artifacts {
 		// Security invariant (Trap T-33): NEVER index WorkArtifact.external_reference.
 		fields := extractSafeArtifactSearchFields(art.PayloadJSON)
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:work:work_artifact:" + art.RevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(art.RevisionID),
-			SourceRef:             strPtr(art.WorkArtifactID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("work_artifact"),
-			Currentness:           strPtr(currentnessStr(art.IsCurrent)),
-			Lifecycle:             strPtr("active"),
-			InstructionAuthority:  "none",
-			TaskID:                art.TaskID,
-			RepositoryID:          art.RepositoryID,
-			WorktreeID:            art.WorktreeID,
-			EventTimeUS:           art.CreatedAtUS,
-			TimeDomain:            timeDomainFromEvent(art.CreatedAtUS),
-			RetrievalCompleteness: "complete",
-			Text:                  boundedSearchText(art.WorkArtifactID, fields),
-			UpdatedSeq:            art.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:work:work_artifact:"+art.RevisionID,
+			art.RevisionID, art.WorkArtifactID, "work_artifact",
+			art.IsCurrent, "active",
+			art.CreatedAtUS, boundedSearchText(art.WorkArtifactID, fields), art.UpdatedSeq,
+		)
+		doc.TaskID = art.TaskID
+		doc.RepositoryID = art.RepositoryID
+		doc.WorktreeID = art.WorktreeID
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index work_artifact %s: %w", art.RevisionID, err)
 		}
 	}
 
 	for _, res := range in.results {
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:work:result_evidence:" + res.RevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(res.RevisionID),
-			SourceRef:             strPtr(res.ResultEvidenceID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("result_evidence"),
-			Currentness:           strPtr(currentnessStr(res.IsCurrent)),
-			Lifecycle:             strPtr("active"),
-			InstructionAuthority:  "none",
-			EventTimeUS:           res.CreatedAtUS,
-			TimeDomain:            timeDomainFromEvent(res.CreatedAtUS),
-			RetrievalCompleteness: "complete",
-			Text:                  res.ResultEvidenceID,
-			UpdatedSeq:            res.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:work:result_evidence:"+res.RevisionID,
+			res.RevisionID, res.ResultEvidenceID, "result_evidence",
+			res.IsCurrent, "active",
+			res.CreatedAtUS, res.ResultEvidenceID, res.UpdatedSeq,
+		)
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index result_evidence %s: %w", res.RevisionID, err)
 		}
@@ -440,43 +345,25 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 		if cm.Active {
 			lc = "active"
 		}
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:atom:core_membership:" + cm.MembershipRevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(cm.MembershipRevisionID),
-			SourceRef:             strPtr(cm.CoreMembershipID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("core_membership"),
-			Currentness:           strPtr(currentnessStr(cm.IsCurrent)),
-			Lifecycle:             strPtr(normalizedSearchLifecycle(lc)),
-			InstructionAuthority:  "none",
-			RepositoryID:          cm.RepositoryID,
-			TimeDomain:            "none",
-			RetrievalCompleteness: "complete",
-			Text:                  cm.CoreMembershipID,
-			UpdatedSeq:            cm.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:atom:core_membership:"+cm.MembershipRevisionID,
+			cm.MembershipRevisionID, cm.CoreMembershipID, "core_membership",
+			cm.IsCurrent, normalizedSearchLifecycle(lc),
+			0, cm.CoreMembershipID, cm.UpdatedSeq,
+		)
+		doc.RepositoryID = cm.RepositoryID
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index core_membership %s: %w", cm.MembershipRevisionID, err)
 		}
 	}
 
 	for _, sc := range in.supportContracts {
-		doc := store.SearchDoc{
-			DocID:                 "search:object:object:atom:global_support_contract:" + sc.SupportContractRevisionID,
-			RowVariant:            "object",
-			CandidateID:           strPtr(sc.SupportContractRevisionID),
-			SourceRef:             strPtr(sc.SupportContractRevisionID),
-			SourceKind:            strPtr("object_projection"),
-			ObjectKind:            strPtr("global_support_contract"),
-			Currentness:           strPtr("current"),
-			Lifecycle:             strPtr("active"),
-			InstructionAuthority:  "none",
-			TimeDomain:            "none",
-			RetrievalCompleteness: "complete",
-			Text:                  sc.SupportContractRevisionID,
-			UpdatedSeq:            sc.UpdatedSeq,
-		}
+		doc := newObjectSearchDoc(
+			"search:object:object:atom:global_support_contract:"+sc.SupportContractRevisionID,
+			sc.SupportContractRevisionID, sc.SupportContractRevisionID, "global_support_contract",
+			true, "active",
+			0, sc.SupportContractRevisionID, sc.UpdatedSeq,
+		)
 		if _, err := tx.UpsertSearchDoc(doc); err != nil {
 			return fmt.Errorf("migrate: index support_contract %s: %w", sc.SupportContractRevisionID, err)
 		}
@@ -535,6 +422,32 @@ func rebuildSearchIndex(tx *store.Tx, in *searchRebuildInputs) error {
 		return fmt.Errorf("migrate: optimize search_fts: %w", err)
 	}
 	return nil
+}
+
+func newObjectSearchDoc(
+	docID, candidateID, sourceRef, objectKind string,
+	isCurrent bool,
+	lifecycle string,
+	eventTimeUS int64,
+	text string,
+	updatedSeq int64,
+) store.SearchDoc {
+	return store.SearchDoc{
+		DocID:                 docID,
+		RowVariant:            "object",
+		CandidateID:           strPtr(candidateID),
+		SourceRef:             strPtr(sourceRef),
+		SourceKind:            strPtr("object_projection"),
+		ObjectKind:            strPtr(objectKind),
+		Currentness:           strPtr(currentnessStr(isCurrent)),
+		Lifecycle:             strPtr(lifecycle),
+		InstructionAuthority:  "none",
+		EventTimeUS:           eventTimeUS,
+		TimeDomain:            timeDomainFromEvent(eventTimeUS),
+		RetrievalCompleteness: "complete",
+		Text:                  text,
+		UpdatedSeq:            updatedSeq,
+	}
 }
 
 func currentnessStr(isCurrent bool) string {

@@ -672,7 +672,7 @@ func scanLegacyJournal(
 		}
 
 		if replayEvent {
-			if err := applyJournalEventToFallback(evType, row, data, lookupExisting); err != nil {
+			if err := applyJournalEventToFallback(row, data, lookupExisting); err != nil {
 				return nil, err
 			}
 		} else {
@@ -702,8 +702,138 @@ func isHotTimestampEvent(evType string) bool {
 	}
 }
 
+type fallbackRowRule struct {
+	keyField      string
+	altKeyField   string
+	rowPrefix     string
+	objectKind    string
+	objectIDField string
+	setCurrentRev bool
+}
+
+var fallbackRowRules = map[string]fallbackRowRule{
+	"repository_instance_recorded": {
+		keyField: "repository_id", rowPrefix: "object:work:repository:",
+		objectKind: "repository", objectIDField: "repository_id",
+	},
+	"worktree_instance_recorded": {
+		keyField: "worktree_instance_id", rowPrefix: "object:work:worktree:",
+		objectKind: "worktree", objectIDField: "worktree_instance_id",
+	},
+	"worktree_snapshot_recorded": {
+		keyField: "worktree_snapshot_id", rowPrefix: "object:work:worktree_snapshot:",
+		objectKind: "worktree_snapshot", objectIDField: "worktree_snapshot_id",
+	},
+	"worktree_transition_recorded": {
+		keyField: "worktree_transition_id", rowPrefix: "object:work:worktree_transition:",
+		objectKind: "worktree_transition", objectIDField: "worktree_transition_id",
+	},
+	"capability_inventory_recorded": {
+		keyField: "job_id", rowPrefix: "object:evidence:capability_inventory:",
+		objectKind: "capability_inventory", objectIDField: "job_id",
+	},
+	"task_recorded": {
+		keyField: "task_id", rowPrefix: "object:work:task:",
+		objectKind: "task", objectIDField: "task_id",
+	},
+	"workstream_recorded": {
+		keyField: "workstream_id", rowPrefix: "object:work:workstream:",
+		objectKind: "workstream", objectIDField: "workstream_id",
+	},
+	"execution_lane_recorded": {
+		keyField: "execution_lane_id", rowPrefix: "object:work:execution_lane:",
+		objectKind: "execution_lane", objectIDField: "execution_lane_id",
+	},
+	"capture_receipt_recorded": {
+		keyField: "execution_lane_id", rowPrefix: "object:evidence:capture_receipt:",
+		objectKind: "capture_receipt", objectIDField: "execution_lane_id",
+	},
+	"capture_gap_marker_recorded": {
+		keyField: "marker_id", rowPrefix: "object:evidence:capture_gap_marker:",
+		objectKind: "capture_gap_marker", objectIDField: "marker_id",
+	},
+	"attempt_recorded": {
+		keyField: "revision_id", rowPrefix: "object:work:attempt:",
+		objectKind: "attempt", objectIDField: "attempt_id", setCurrentRev: true,
+	},
+	"result_evidence_recorded": {
+		keyField: "revision_id", rowPrefix: "object:work:result_evidence:",
+		objectKind: "result_evidence", objectIDField: "result_evidence_id", setCurrentRev: true,
+	},
+	"work_episode_recorded": {
+		keyField: "revision_id", rowPrefix: "object:work:work_episode:",
+		objectKind: "work_episode", objectIDField: "episode_id",
+	},
+	"work_checkpoint_recorded": {
+		keyField: "episode_revision_id", rowPrefix: "object:work:work_checkpoint:",
+		objectKind: "work_checkpoint",
+	},
+	"scenario_recorded": {
+		keyField: "revision_id", altKeyField: "scenario_id",
+		rowPrefix: "object:work:scenario:", objectKind: "scenario",
+	},
+	"atom_recorded": {
+		keyField: "revision_id", rowPrefix: "object:atom:atom_revision:",
+		objectKind: "atom_revision", objectIDField: "atom_id",
+	},
+	"procedure_usage_recorded": {
+		keyField: "usage_revision_id", rowPrefix: "object:procedure_usage:",
+		objectKind: "procedure_usage_revision",
+	},
+	"procedure_negative_evidence_recorded": {
+		keyField: "negative_evidence_id", rowPrefix: "object:procedure_negative:",
+		objectKind: "procedure_negative_evidence",
+	},
+	"procedure_negative_review_recorded": {
+		keyField: "review_event_id", altKeyField: "review_id",
+		rowPrefix: "object:procedure_negative_review:", objectKind: "procedure_negative_review",
+	},
+	"revision_proposal_recorded": {
+		keyField: "proposal_revision_id", rowPrefix: "object:revision_proposal:revision_proposal_revision:",
+		objectKind: "revision_proposal_revision", objectIDField: "proposal_id",
+	},
+	"core_membership_recorded": {
+		keyField: "membership_revision_id", rowPrefix: "object:atom:core_membership:",
+		objectKind: "core_membership", objectIDField: "core_membership_id",
+	},
+	"global_support_contract_recorded": {
+		keyField: "support_contract_revision_id", rowPrefix: "object:atom:global_support_contract:",
+		objectKind: "global_support_contract",
+	},
+	"global_support_validation_recorded": {
+		keyField: "validation_revision_id", rowPrefix: "object:atom:global_support_validation:",
+		objectKind: "global_support_validation",
+	},
+	"semantic_digest_recorded": {
+		keyField: "semantic_digest_id", rowPrefix: "object:work:semantic_digest:",
+		objectKind: "semantic_digest",
+	},
+	"semantic_derivation_run_recorded": {
+		keyField: "derivation_run_id", rowPrefix: "object:work:semantic_derivation_run:",
+		objectKind: "semantic_derivation_run",
+	},
+	"source_receipt_recorded": {
+		keyField: "source_receipt_id", rowPrefix: "object:evidence:source_receipt:",
+		objectKind: "source_receipt",
+	},
+	"source_observation_recorded": {
+		keyField: "source_observation_id", rowPrefix: "object:evidence:source_observation:",
+		objectKind: "source_observation",
+	},
+	"evidence_surface_recorded": {
+		keyField: "source_observation_revision_ref", rowPrefix: "projection:evidence_surface:",
+		objectKind: "evidence_surface",
+	},
+	"job_state": {
+		keyField: "job_id", rowPrefix: "runtime:job:",
+	},
+	"recall_need": {
+		keyField: "recall_need_id", rowPrefix: "runtime:recall_need:",
+		objectKind: "recall_need",
+	},
+}
+
 func applyJournalEventToFallback(
-	evType string,
 	row legacyObjectRow,
 	data *journalScanData,
 	lookupExisting func(string) (*legacyObjectRow, error),
@@ -717,6 +847,26 @@ func applyJournalEventToFallback(
 	str := func(k string) string {
 		s, _ := m[k].(string)
 		return s
+	}
+	if rule, ok := fallbackRowRules[kind]; ok {
+		id := str(rule.keyField)
+		if id == "" && rule.altKeyField != "" {
+			id = str(rule.altKeyField)
+		}
+		if id != "" {
+			row.RowID = rule.rowPrefix + id
+			if rule.objectKind != "" {
+				row.ObjectKind = rule.objectKind
+			}
+			if rule.objectIDField != "" {
+				row.ObjectID = str(rule.objectIDField)
+			}
+			if rule.setCurrentRev {
+				row.CurrentRevID = id
+			}
+			data.fallbackRows[row.RowID] = row
+		}
+		return nil
 	}
 	switch kind {
 	case "object_deletion_ledger_recorded":
@@ -736,126 +886,10 @@ func applyJournalEventToFallback(
 				data.fallbackRows[row.RowID] = row
 			}
 		}
-	case "repository_instance_recorded":
-		if id := str("repository_id"); id != "" {
-			row.RowID = "object:work:repository:" + id
-			row.ObjectKind = "repository"
-			row.ObjectID = id
-			data.fallbackRows[row.RowID] = row
-		}
-	case "worktree_instance_recorded":
-		if id := str("worktree_instance_id"); id != "" {
-			row.RowID = "object:work:worktree:" + id
-			row.ObjectKind = "worktree"
-			row.ObjectID = id
-			data.fallbackRows[row.RowID] = row
-		}
-	case "worktree_snapshot_recorded":
-		if id := str("worktree_snapshot_id"); id != "" {
-			row.RowID = "object:work:worktree_snapshot:" + id
-			row.ObjectKind = "worktree_snapshot"
-			row.ObjectID = id
-			data.fallbackRows[row.RowID] = row
-		}
-	case "worktree_transition_recorded":
-		if id := str("worktree_transition_id"); id != "" {
-			row.RowID = "object:work:worktree_transition:" + id
-			row.ObjectKind = "worktree_transition"
-			row.ObjectID = id
-			data.fallbackRows[row.RowID] = row
-		}
-	case "capability_inventory_recorded":
-		if id := str("job_id"); id != "" {
-			row.RowID = "object:evidence:capability_inventory:" + id
-			row.ObjectKind = "capability_inventory"
-			row.ObjectID = id
-			data.fallbackRows[row.RowID] = row
-		}
-	case "task_recorded":
-		if id := str("task_id"); id != "" {
-			row.RowID = "object:work:task:" + id
-			row.ObjectKind = "task"
-			row.ObjectID = id
-			data.fallbackRows[row.RowID] = row
-		}
-	case "workstream_recorded":
-		if id := str("workstream_id"); id != "" {
-			row.RowID = "object:work:workstream:" + id
-			row.ObjectKind = "workstream"
-			row.ObjectID = id
-			data.fallbackRows[row.RowID] = row
-		}
-	case "execution_lane_recorded":
-		if id := str("execution_lane_id"); id != "" {
-			row.RowID = "object:work:execution_lane:" + id
-			row.ObjectKind = "execution_lane"
-			row.ObjectID = id
-			data.fallbackRows[row.RowID] = row
-		}
-	case "capture_receipt_recorded":
-		if laneID := str("execution_lane_id"); laneID != "" {
-			row.RowID = "object:evidence:capture_receipt:" + laneID
-			row.ObjectKind = "capture_receipt"
-			row.ObjectID = laneID
-			data.fallbackRows[row.RowID] = row
-		}
-	case "capture_gap_marker_recorded":
-		if id := str("marker_id"); id != "" {
-			row.RowID = "object:evidence:capture_gap_marker:" + id
-			row.ObjectKind = "capture_gap_marker"
-			row.ObjectID = id
-			data.fallbackRows[row.RowID] = row
-		}
-	case "attempt_recorded":
-		if revID := str("revision_id"); revID != "" {
-			row.RowID = "object:work:attempt:" + revID
-			row.ObjectKind = "attempt"
-			row.ObjectID = str("attempt_id")
-			row.CurrentRevID = revID
-			data.fallbackRows[row.RowID] = row
-		}
 	case "work_artifact_recorded":
 		applyWorkArtifactToFallback(m, row, data)
-	case "result_evidence_recorded":
-		if revID := str("revision_id"); revID != "" {
-			row.RowID = "object:work:result_evidence:" + revID
-			row.ObjectKind = "result_evidence"
-			row.ObjectID = str("result_evidence_id")
-			row.CurrentRevID = revID
-			data.fallbackRows[row.RowID] = row
-		}
 	case "work_binding_recorded":
 		applyWorkBindingToFallback(m, row, data)
-	case "work_episode_recorded":
-		if id := str("revision_id"); id != "" {
-			row.RowID = "object:work:work_episode:" + id
-			row.ObjectKind = "work_episode"
-			row.ObjectID = str("episode_id")
-			data.fallbackRows[row.RowID] = row
-		}
-	case "work_checkpoint_recorded":
-		if epRev := str("episode_revision_id"); epRev != "" {
-			row.RowID = "object:work:work_checkpoint:" + epRev
-			row.ObjectKind = "work_checkpoint"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "scenario_recorded":
-		id := str("revision_id")
-		if id == "" {
-			id = str("scenario_id")
-		}
-		if id != "" {
-			row.RowID = "object:work:scenario:" + id
-			row.ObjectKind = "scenario"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "atom_recorded":
-		if revID := str("revision_id"); revID != "" {
-			row.RowID = "object:atom:atom_revision:" + revID
-			row.ObjectKind = "atom_revision"
-			row.ObjectID = str("atom_id")
-			data.fallbackRows[row.RowID] = row
-		}
 	case "procedure_revision_recorded":
 		if pid, revID := str("procedure_id"), str("revision_id"); pid != "" && revID != "" {
 			row.RowID = "object:procedure:" + pid + ":" + revID
@@ -872,92 +906,9 @@ func applyJournalEventToFallback(
 		if procRev, toState := str("procedure_revision_id"), str("to_state"); procRev != "" && toState != "" {
 			data.fallbackProcStates[procRev] = toState
 		}
-	case "procedure_usage_recorded":
-		if id := str("usage_revision_id"); id != "" {
-			row.RowID = "object:procedure_usage:" + id
-			row.ObjectKind = "procedure_usage_revision"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "procedure_negative_evidence_recorded":
-		if id := str("negative_evidence_id"); id != "" {
-			row.RowID = "object:procedure_negative:" + id
-			row.ObjectKind = "procedure_negative_evidence"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "procedure_negative_review_recorded":
-		id := str("review_event_id")
-		if id == "" {
-			id = str("review_id")
-		}
-		if id != "" {
-			row.RowID = "object:procedure_negative_review:" + id
-			row.ObjectKind = "procedure_negative_review"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "revision_proposal_recorded":
-		if revID := str("proposal_revision_id"); revID != "" {
-			row.RowID = "object:revision_proposal:revision_proposal_revision:" + revID
-			row.ObjectKind = "revision_proposal_revision"
-			row.ObjectID = str("proposal_id")
-			data.fallbackRows[row.RowID] = row
-		}
-	case "core_membership_recorded":
-		if revID := str("membership_revision_id"); revID != "" {
-			row.RowID = "object:atom:core_membership:" + revID
-			row.ObjectKind = "core_membership"
-			row.ObjectID = str("core_membership_id")
-			data.fallbackRows[row.RowID] = row
-		}
-	case "global_support_contract_recorded":
-		if revID := str("support_contract_revision_id"); revID != "" {
-			row.RowID = "object:atom:global_support_contract:" + revID
-			row.ObjectKind = "global_support_contract"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "global_support_validation_recorded":
-		if revID := str("validation_revision_id"); revID != "" {
-			row.RowID = "object:atom:global_support_validation:" + revID
-			row.ObjectKind = "global_support_validation"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "semantic_digest_recorded":
-		if id := str("semantic_digest_id"); id != "" {
-			row.RowID = "object:work:semantic_digest:" + id
-			row.ObjectKind = "semantic_digest"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "semantic_derivation_run_recorded":
-		if id := str("derivation_run_id"); id != "" {
-			row.RowID = "object:work:semantic_derivation_run:" + id
-			row.ObjectKind = "semantic_derivation_run"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "source_receipt_recorded":
-		if id := str("source_receipt_id"); id != "" {
-			row.RowID = "object:evidence:source_receipt:" + id
-			row.ObjectKind = "source_receipt"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "source_observation_recorded":
-		if id := str("source_observation_id"); id != "" {
-			row.RowID = "object:evidence:source_observation:" + id
-			row.ObjectKind = "source_observation"
-			data.fallbackRows[row.RowID] = row
-		}
-	case "evidence_surface_recorded":
-		if id := str("source_observation_revision_ref"); id != "" {
-			row.RowID = "projection:evidence_surface:" + id
-			row.ObjectKind = "evidence_surface"
-			data.fallbackRows[row.RowID] = row
-		}
 	case "source_ingest_watermark":
 		if sid, srev := str("source_instance_id"), str("source_revision"); sid != "" && srev != "" {
 			row.RowID = "runtime:watermark:source:" + sid + ":" + srev
-			data.fallbackRows[row.RowID] = row
-		}
-	case "job_state":
-		if id := str("job_id"); id != "" {
-			row.RowID = "runtime:job:" + id
 			data.fallbackRows[row.RowID] = row
 		}
 	case "config_audit":
@@ -981,12 +932,6 @@ func applyJournalEventToFallback(
 		if err := applyRecallLedgerEventToFallback(val, row, data, lookupExisting); err != nil {
 			return err
 		}
-	case "recall_need":
-		if id := str("recall_need_id"); id != "" {
-			row.RowID = "runtime:recall_need:" + id
-			row.ObjectKind = "recall_need"
-			data.fallbackRows[row.RowID] = row
-		}
 	case "recall_trigger", "recall_trigger_index":
 		id := str("contract_id")
 		if id == "" {
@@ -1003,7 +948,6 @@ func applyJournalEventToFallback(
 			data.fallbackRows[row.RowID] = row
 		}
 	}
-	_ = evType
 	return nil
 }
 
@@ -1477,59 +1421,64 @@ func (m *migrator) queryPrefixRows(prefix string) ([]legacyObjectRow, error) {
 	return out, nil
 }
 
+const legacyObjectRowSelectCols = `
+	row_id, object_kind, object_id, current_revision_id,
+	lifecycle, epistemic, authority, publication_state, support_state,
+	repository_id, worktree_id, task_id, workstream_id, session_id,
+	source_event_seq, typeof(payload_json), payload_json
+`
+
+func scanLegacyObjectRow(stmt *sqlite3.Stmt, dec *LegacyPayloadDecoder) (legacyObjectRow, error) {
+	rowID := stmt.ColumnText(0)
+	seq, err := DecodeSeqBlob(stmt.ColumnRawBlob(14))
+	if err != nil {
+		return legacyObjectRow{}, fmt.Errorf("migrate: decode seq for %q: %w", rowID, err)
+	}
+	rawType := stmt.ColumnText(15)
+	decoded, err := dec.Decode(rawType, readPayloadColumnBytes(stmt, rawType, 16))
+	if err != nil {
+		return legacyObjectRow{}, fmt.Errorf("migrate: decode payload for %q: %w", rowID, err)
+	}
+	return legacyObjectRow{
+		RowID:            rowID,
+		ObjectKind:       stmt.ColumnText(1),
+		ObjectID:         stmt.ColumnText(2),
+		CurrentRevID:     stmt.ColumnText(3),
+		Lifecycle:        stmt.ColumnText(4),
+		Epistemic:        stmt.ColumnText(5),
+		Authority:        stmt.ColumnText(6),
+		PublicationState: stmt.ColumnText(7),
+		SupportState:     sqliteutil.ScanNullText(stmt, 8),
+		RepositoryID:     sqliteutil.ScanNullText(stmt, 9),
+		WorktreeID:       sqliteutil.ScanNullText(stmt, 10),
+		TaskID:           sqliteutil.ScanNullText(stmt, 11),
+		WorkstreamID:     sqliteutil.ScanNullText(stmt, 12),
+		SessionID:        sqliteutil.ScanNullText(stmt, 13),
+		PayloadJSON:      decoded,
+		Seq:              seq,
+	}, nil
+}
+
 func (m *migrator) queryPrefixObjectRows(prefix string) ([]legacyObjectRow, error) {
 	upper := prefixUpperBound(prefix)
-	stmt, _, err := m.src.Prepare(`
-		SELECT row_id, object_kind, object_id, current_revision_id,
-		       lifecycle, epistemic, authority, publication_state, support_state,
-		       repository_id, worktree_id, task_id, workstream_id, session_id,
-		       source_event_seq, typeof(payload_json), payload_json
+	var out []legacyObjectRow
+	err := sqliteutil.ForEach(m.src, `SELECT `+legacyObjectRowSelectCols+`
 		FROM object_rows
 		WHERE row_id >= ? AND row_id < ?
 		ORDER BY row_id ASC
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("migrate: prepare object_rows prefix %q: %w", prefix, err)
-	}
-	defer stmt.Close()
-	stmt.BindText(1, prefix)
-	stmt.BindText(2, upper)
-
-	var out []legacyObjectRow
-	for stmt.Step() {
+	`, func(stmt *sqlite3.Stmt) error {
 		if err := m.ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
-		seq, err := DecodeSeqBlob(stmt.ColumnRawBlob(14))
+		row, err := scanLegacyObjectRow(stmt, m.dec)
 		if err != nil {
-			return nil, fmt.Errorf("migrate: decode seq for %q: %w", stmt.ColumnText(0), err)
+			return err
 		}
-		rawType := stmt.ColumnText(15)
-		decoded, err := m.dec.Decode(rawType, readPayloadColumnBytes(stmt, rawType, 16))
-		if err != nil {
-			return nil, fmt.Errorf("migrate: decode payload for %q: %w", stmt.ColumnText(0), err)
-		}
-		out = append(out, legacyObjectRow{
-			RowID:            stmt.ColumnText(0),
-			ObjectKind:       stmt.ColumnText(1),
-			ObjectID:         stmt.ColumnText(2),
-			CurrentRevID:     stmt.ColumnText(3),
-			Lifecycle:        stmt.ColumnText(4),
-			Epistemic:        stmt.ColumnText(5),
-			Authority:        stmt.ColumnText(6),
-			PublicationState: stmt.ColumnText(7),
-			SupportState:     sqliteutil.ScanNullText(stmt, 8),
-			RepositoryID:     sqliteutil.ScanNullText(stmt, 9),
-			WorktreeID:       sqliteutil.ScanNullText(stmt, 10),
-			TaskID:           sqliteutil.ScanNullText(stmt, 11),
-			WorkstreamID:     sqliteutil.ScanNullText(stmt, 12),
-			SessionID:        sqliteutil.ScanNullText(stmt, 13),
-			PayloadJSON:      decoded,
-			Seq:              seq,
-		})
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, fmt.Errorf("migrate: step object_rows prefix %q: %w", prefix, err)
+		out = append(out, row)
+		return nil
+	}, prefix, upper)
+	if err != nil {
+		return nil, fmt.Errorf("migrate: query object_rows prefix %q: %w", prefix, err)
 	}
 	return out, nil
 }
@@ -1560,49 +1509,19 @@ func loadLegacyObjectRowExact(
 	dec *LegacyPayloadDecoder,
 	rowID string,
 ) (*legacyObjectRow, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT row_id, object_kind, object_id, current_revision_id,
-		       lifecycle, epistemic, authority, publication_state, support_state,
-		       repository_id, worktree_id, task_id, workstream_id, session_id,
-		       source_event_seq, typeof(payload_json), payload_json
+	row, err := sqliteutil.QueryOne(conn, `SELECT `+legacyObjectRowSelectCols+`
 		FROM object_rows
 		WHERE row_id = ?
-	`)
+	`, func(stmt *sqlite3.Stmt) (legacyObjectRow, error) {
+		return scanLegacyObjectRow(stmt, dec)
+	}, rowID)
+	if errors.Is(err, sqliteutil.ErrNotFound) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, rowID)
-	if !stmt.Step() {
-		return nil, stmt.Err()
-	}
-	seq, err := DecodeSeqBlob(stmt.ColumnRawBlob(14))
-	if err != nil {
-		return nil, err
-	}
-	rawType := stmt.ColumnText(15)
-	decoded, err := dec.Decode(rawType, readPayloadColumnBytes(stmt, rawType, 16))
-	if err != nil {
-		return nil, err
-	}
-	return &legacyObjectRow{
-		RowID:            stmt.ColumnText(0),
-		ObjectKind:       stmt.ColumnText(1),
-		ObjectID:         stmt.ColumnText(2),
-		CurrentRevID:     stmt.ColumnText(3),
-		Lifecycle:        stmt.ColumnText(4),
-		Epistemic:        stmt.ColumnText(5),
-		Authority:        stmt.ColumnText(6),
-		PublicationState: stmt.ColumnText(7),
-		SupportState:     sqliteutil.ScanNullText(stmt, 8),
-		RepositoryID:     sqliteutil.ScanNullText(stmt, 9),
-		WorktreeID:       sqliteutil.ScanNullText(stmt, 10),
-		TaskID:           sqliteutil.ScanNullText(stmt, 11),
-		WorkstreamID:     sqliteutil.ScanNullText(stmt, 12),
-		SessionID:        sqliteutil.ScanNullText(stmt, 13),
-		PayloadJSON:      decoded,
-		Seq:              seq,
-	}, nil
+	return &row, nil
 }
 
 func (m *migrator) countPrefixRows(prefix string) (int, error) {
@@ -1979,11 +1898,7 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 	if err != nil {
 		return err
 	}
-	type wtRec struct {
-		wt  store.Worktree
-		seq int64
-	}
-	wtByIDRev := make(map[string]wtRec)
+	wtByIDRev := make(map[string]store.Worktree)
 	addWT := func(r legacyObjectRow) error {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var wt struct {
@@ -2011,21 +1926,18 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 		}
 		m.worktreeRepoMap[wt.WorktreeID] = wt.RepositoryID
 		key := fmt.Sprintf("%s@%d", wt.WorktreeID, wt.WorktreeRevision)
-		wtByIDRev[key] = wtRec{
-			wt: store.Worktree{
-				WorktreeID:              wt.WorktreeID,
-				WorktreeRevision:        wt.WorktreeRevision,
-				RepositoryID:            wt.RepositoryID,
-				Kind:                    wt.Kind,
-				Lifecycle:               wt.Lifecycle,
-				CurrentPath:             wt.CurrentPath,
-				CurrentSnapshotID:       wt.CurrentSnapshot,
-				RecreatedFromWorktreeID: wt.RecreatedFrom,
-				RecordedAtUS:            wt.RecordedAtUS,
-				UpdatedSeq:              r.Seq,
-				PayloadJSON:             string(rawVal),
-			},
-			seq: r.Seq,
+		wtByIDRev[key] = store.Worktree{
+			WorktreeID:              wt.WorktreeID,
+			WorktreeRevision:        wt.WorktreeRevision,
+			RepositoryID:            wt.RepositoryID,
+			Kind:                    wt.Kind,
+			Lifecycle:               wt.Lifecycle,
+			CurrentPath:             wt.CurrentPath,
+			CurrentSnapshotID:       wt.CurrentSnapshot,
+			RecreatedFromWorktreeID: wt.RecreatedFrom,
+			RecordedAtUS:            wt.RecordedAtUS,
+			UpdatedSeq:              r.Seq,
+			PayloadJSON:             string(rawVal),
 		}
 		return nil
 	}
@@ -2039,24 +1951,20 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			return err
 		}
 	}
-	wtList := make([]wtRec, 0, len(wtByIDRev))
-	for _, rec := range wtByIDRev {
-		wtList = append(wtList, rec)
+	wtList := make([]store.Worktree, 0, len(wtByIDRev))
+	for _, wt := range wtByIDRev {
+		wtList = append(wtList, wt)
 	}
-	sort.Slice(wtList, func(i, j int) bool {
-		if wtList[i].wt.WorktreeID != wtList[j].wt.WorktreeID {
-			return wtList[i].wt.WorktreeID < wtList[j].wt.WorktreeID
+	sortAndMarkCurrent(wtList, func(w *store.Worktree) (string, int64, string) {
+		return w.WorktreeID, w.WorktreeRevision, ""
+	}, func(w *store.Worktree, cur bool) { w.IsCurrent = cur })
+	for _, wt := range wtList {
+		if err := m.tx.UpsertWorktree(wt); err != nil {
+			return fmt.Errorf("migrate: upsert worktree %s: %w", wt.WorktreeID, err)
 		}
-		return wtList[i].wt.WorktreeRevision < wtList[j].wt.WorktreeRevision
-	})
-	for i, rec := range wtList {
-		rec.wt.IsCurrent = i == len(wtList)-1 || wtList[i+1].wt.WorktreeID != rec.wt.WorktreeID
-		if err := m.tx.UpsertWorktree(rec.wt); err != nil {
-			return fmt.Errorf("migrate: upsert worktree %s: %w", rec.wt.WorktreeID, err)
-		}
-		m.liveEntityIDs[fmt.Sprintf("%s@%d", rec.wt.WorktreeID, rec.wt.WorktreeRevision)] = true
-		if rec.wt.IsCurrent {
-			m.liveEntityIDs[rec.wt.WorktreeID] = true
+		m.liveEntityIDs[fmt.Sprintf("%s@%d", wt.WorktreeID, wt.WorktreeRevision)] = true
+		if wt.IsCurrent {
+			m.liveEntityIDs[wt.WorktreeID] = true
 			m.report.Counts.Worktrees++
 		}
 	}
@@ -2115,10 +2023,7 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 	if err != nil {
 		return err
 	}
-	type trRec struct {
-		tr store.WorktreeTransition
-	}
-	trByKey := make(map[string]trRec)
+	trByKey := make(map[string]store.WorktreeTransition)
 	addTR := func(r legacyObjectRow) error {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
 		var tr struct {
@@ -2148,21 +2053,19 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			return nil
 		}
 		key := fmt.Sprintf("%s@%d", tr.ID, tr.Revision)
-		trByKey[key] = trRec{
-			tr: store.WorktreeTransition{
-				WorktreeTransitionID: tr.ID,
-				TransitionRevision:   tr.Revision,
-				FromWorktreeID:       tr.FromWorktreeID,
-				ToWorktreeID:         tr.ToWorktreeID,
-				FromSnapshotID:       tr.FromSnapshotID,
-				ToSnapshotID:         tr.ToSnapshotID,
-				Kind:                 tr.Kind,
-				LineageAssessment:    tr.LineageAssessment,
-				SourceWatermark:      tr.SourceWatermark,
-				Actionable:           tr.Actionable,
-				UpdatedSeq:           r.Seq,
-				PayloadJSON:          string(rawVal),
-			},
+		trByKey[key] = store.WorktreeTransition{
+			WorktreeTransitionID: tr.ID,
+			TransitionRevision:   tr.Revision,
+			FromWorktreeID:       tr.FromWorktreeID,
+			ToWorktreeID:         tr.ToWorktreeID,
+			FromSnapshotID:       tr.FromSnapshotID,
+			ToSnapshotID:         tr.ToSnapshotID,
+			Kind:                 tr.Kind,
+			LineageAssessment:    tr.LineageAssessment,
+			SourceWatermark:      tr.SourceWatermark,
+			Actionable:           tr.Actionable,
+			UpdatedSeq:           r.Seq,
+			PayloadJSON:          string(rawVal),
 		}
 		return nil
 	}
@@ -2176,24 +2079,20 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 			return err
 		}
 	}
-	trList := make([]trRec, 0, len(trByKey))
-	for _, rec := range trByKey {
-		trList = append(trList, rec)
+	trList := make([]store.WorktreeTransition, 0, len(trByKey))
+	for _, tr := range trByKey {
+		trList = append(trList, tr)
 	}
-	sort.Slice(trList, func(i, j int) bool {
-		if trList[i].tr.WorktreeTransitionID != trList[j].tr.WorktreeTransitionID {
-			return trList[i].tr.WorktreeTransitionID < trList[j].tr.WorktreeTransitionID
+	sortAndMarkCurrent(trList, func(t *store.WorktreeTransition) (string, int64, string) {
+		return t.WorktreeTransitionID, t.TransitionRevision, ""
+	}, func(t *store.WorktreeTransition, cur bool) { t.IsCurrent = cur })
+	for _, tr := range trList {
+		if err := m.tx.UpsertWorktreeTransition(tr); err != nil {
+			return fmt.Errorf("migrate: upsert worktree_transition %s: %w", tr.WorktreeTransitionID, err)
 		}
-		return trList[i].tr.TransitionRevision < trList[j].tr.TransitionRevision
-	})
-	for i, rec := range trList {
-		rec.tr.IsCurrent = i == len(trList)-1 || trList[i+1].tr.WorktreeTransitionID != rec.tr.WorktreeTransitionID
-		if err := m.tx.UpsertWorktreeTransition(rec.tr); err != nil {
-			return fmt.Errorf("migrate: upsert worktree_transition %s: %w", rec.tr.WorktreeTransitionID, err)
-		}
-		m.liveEntityIDs[fmt.Sprintf("%s@%d", rec.tr.WorktreeTransitionID, rec.tr.TransitionRevision)] = true
-		if rec.tr.IsCurrent {
-			m.liveEntityIDs[rec.tr.WorktreeTransitionID] = true
+		m.liveEntityIDs[fmt.Sprintf("%s@%d", tr.WorktreeTransitionID, tr.TransitionRevision)] = true
+		if tr.IsCurrent {
+			m.liveEntityIDs[tr.WorktreeTransitionID] = true
 			m.report.Counts.WorktreeTransitions++
 		}
 	}
@@ -2527,17 +2426,10 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 	for _, tk := range taskByRev {
 		taskList = append(taskList, tk)
 	}
-	sort.Slice(taskList, func(i, j int) bool {
-		if taskList[i].TaskID != taskList[j].TaskID {
-			return taskList[i].TaskID < taskList[j].TaskID
-		}
-		if taskList[i].UpdatedSeq != taskList[j].UpdatedSeq {
-			return taskList[i].UpdatedSeq < taskList[j].UpdatedSeq
-		}
-		return taskList[i].RevisionID < taskList[j].RevisionID
-	})
-	for i, tk := range taskList {
-		tk.IsCurrent = i == len(taskList)-1 || taskList[i+1].TaskID != tk.TaskID
+	sortAndMarkCurrent(taskList, func(t *store.Task) (string, int64, string) {
+		return t.TaskID, t.UpdatedSeq, t.RevisionID
+	}, func(t *store.Task, cur bool) { t.IsCurrent = cur })
+	for _, tk := range taskList {
 		if err := m.tx.UpsertTask(tk); err != nil {
 			return fmt.Errorf("migrate: upsert task %s: %w", tk.RevisionID, err)
 		}
@@ -2553,17 +2445,10 @@ func (m *migrator) migrateWorkspaceAndCatalog() error {
 	for _, ws := range wsByRev {
 		wsList = append(wsList, ws)
 	}
-	sort.Slice(wsList, func(i, j int) bool {
-		if wsList[i].WorkstreamID != wsList[j].WorkstreamID {
-			return wsList[i].WorkstreamID < wsList[j].WorkstreamID
-		}
-		if wsList[i].UpdatedSeq != wsList[j].UpdatedSeq {
-			return wsList[i].UpdatedSeq < wsList[j].UpdatedSeq
-		}
-		return wsList[i].RevisionID < wsList[j].RevisionID
-	})
-	for i, ws := range wsList {
-		ws.IsCurrent = i == len(wsList)-1 || wsList[i+1].WorkstreamID != ws.WorkstreamID
+	sortAndMarkCurrent(wsList, func(w *store.Workstream) (string, int64, string) {
+		return w.WorkstreamID, w.UpdatedSeq, w.RevisionID
+	}, func(w *store.Workstream, cur bool) { w.IsCurrent = cur })
+	for _, ws := range wsList {
 		if err := m.tx.UpsertWorkstream(ws); err != nil {
 			return fmt.Errorf("migrate: upsert workstream %s: %w", ws.RevisionID, err)
 		}
@@ -2827,10 +2712,7 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 	if err != nil {
 		return err
 	}
-	type atomParsed struct {
-		row store.Atom
-	}
-	var parsedAtoms []atomParsed
+	var parsedAtoms []store.Atom
 	purgedAtomCandidates := make(map[string]bool)
 	for _, r := range atomRows {
 		rawVal := unwrapValueOrRaw(r.PayloadJSON)
@@ -2900,40 +2782,33 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			UpdatedSeq:       r.Seq,
 			PayloadJSON:      string(rawVal),
 		}
-		parsedAtoms = append(parsedAtoms, atomParsed{row: rec})
+		parsedAtoms = append(parsedAtoms, rec)
 	}
-	sort.Slice(parsedAtoms, func(i, j int) bool {
-		if parsedAtoms[i].row.AtomID != parsedAtoms[j].row.AtomID {
-			return parsedAtoms[i].row.AtomID < parsedAtoms[j].row.AtomID
+	sortAndMarkCurrent(parsedAtoms, func(a *store.Atom) (string, int64, string) {
+		return a.AtomID, a.UpdatedSeq, a.RevisionID
+	}, func(a *store.Atom, cur bool) { a.IsCurrent = cur })
+	for _, a := range parsedAtoms {
+		if err := m.tx.UpsertAtom(a); err != nil {
+			return fmt.Errorf("migrate: upsert atom %s: %w", a.RevisionID, err)
 		}
-		if parsedAtoms[i].row.UpdatedSeq != parsedAtoms[j].row.UpdatedSeq {
-			return parsedAtoms[i].row.UpdatedSeq < parsedAtoms[j].row.UpdatedSeq
-		}
-		return parsedAtoms[i].row.RevisionID < parsedAtoms[j].row.RevisionID
-	})
-	for i, pa := range parsedAtoms {
-		pa.row.IsCurrent = i == len(parsedAtoms)-1 || parsedAtoms[i+1].row.AtomID != pa.row.AtomID
-		if err := m.tx.UpsertAtom(pa.row); err != nil {
-			return fmt.Errorf("migrate: upsert atom %s: %w", pa.row.RevisionID, err)
-		}
-		m.searchInputs.atoms = append(m.searchInputs.atoms, pa.row)
-		m.liveEntityIDs[pa.row.RevisionID] = true
+		m.searchInputs.atoms = append(m.searchInputs.atoms, a)
+		m.liveEntityIDs[a.RevisionID] = true
 		m.report.Counts.AtomsTotal++
-		if pa.row.IsCurrent {
-			m.liveAtoms[pa.row.AtomID] = true
-			m.liveEntityIDs[pa.row.AtomID] = true
+		if a.IsCurrent {
+			m.liveAtoms[a.AtomID] = true
+			m.liveEntityIDs[a.AtomID] = true
 			m.report.Counts.AtomsCurrent++
-			if pa.row.LifecycleStatus == "active" {
+			if a.LifecycleStatus == "active" {
 				m.report.Counts.AtomsActive++
-				m.report.Counts.AtomKinds[pa.row.Kind]++
+				m.report.Counts.AtomKinds[a.Kind]++
 				if m.useJournalFallback {
-					m.fallbackCurrentAtoms = append(m.fallbackCurrentAtoms, pa.row)
+					m.fallbackCurrentAtoms = append(m.fallbackCurrentAtoms, a)
 				}
 			} else {
-				m.nonCurrentAtomRevs[pa.row.RevisionID] = true
+				m.nonCurrentAtomRevs[a.RevisionID] = true
 			}
 		} else {
-			m.nonCurrentAtomRevs[pa.row.RevisionID] = true
+			m.nonCurrentAtomRevs[a.RevisionID] = true
 		}
 	}
 	for aid := range purgedAtomCandidates {
@@ -3202,17 +3077,10 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			PayloadJSON:         string(rawVal),
 		})
 	}
-	sort.Slice(parsedPU, func(i, j int) bool {
-		if parsedPU[i].ProcedureUsageID != parsedPU[j].ProcedureUsageID {
-			return parsedPU[i].ProcedureUsageID < parsedPU[j].ProcedureUsageID
-		}
-		if parsedPU[i].UpdatedSeq != parsedPU[j].UpdatedSeq {
-			return parsedPU[i].UpdatedSeq < parsedPU[j].UpdatedSeq
-		}
-		return parsedPU[i].UsageRevisionID < parsedPU[j].UsageRevisionID
-	})
-	for i, u := range parsedPU {
-		u.IsCurrent = i == len(parsedPU)-1 || parsedPU[i+1].ProcedureUsageID != u.ProcedureUsageID
+	sortAndMarkCurrent(parsedPU, func(u *store.ProcedureUsage) (string, int64, string) {
+		return u.ProcedureUsageID, u.UpdatedSeq, u.UsageRevisionID
+	}, func(u *store.ProcedureUsage, cur bool) { u.IsCurrent = cur })
+	for _, u := range parsedPU {
 		if err := m.tx.UpsertProcedureUsage(u); err != nil {
 			return fmt.Errorf("migrate: upsert procedure_usage %s: %w", u.UsageRevisionID, err)
 		}
@@ -3378,17 +3246,10 @@ func (m *migrator) migrateMemoriesAndProcedures() error {
 			PayloadJSON:          string(rawVal),
 		})
 	}
-	sort.Slice(parsedCM, func(i, j int) bool {
-		if parsedCM[i].CoreMembershipID != parsedCM[j].CoreMembershipID {
-			return parsedCM[i].CoreMembershipID < parsedCM[j].CoreMembershipID
-		}
-		if parsedCM[i].UpdatedSeq != parsedCM[j].UpdatedSeq {
-			return parsedCM[i].UpdatedSeq < parsedCM[j].UpdatedSeq
-		}
-		return parsedCM[i].MembershipRevisionID < parsedCM[j].MembershipRevisionID
-	})
-	for i, cm := range parsedCM {
-		cm.IsCurrent = i == len(parsedCM)-1 || parsedCM[i+1].CoreMembershipID != cm.CoreMembershipID
+	sortAndMarkCurrent(parsedCM, func(c *store.CoreMembership) (string, int64, string) {
+		return c.CoreMembershipID, c.UpdatedSeq, c.MembershipRevisionID
+	}, func(c *store.CoreMembership, cur bool) { c.IsCurrent = cur })
+	for _, cm := range parsedCM {
 		if err := m.tx.UpsertCoreMembership(cm); err != nil {
 			return fmt.Errorf("migrate: upsert core_membership %s: %w", cm.MembershipRevisionID, err)
 		}
@@ -3584,17 +3445,10 @@ func (m *migrator) migrateWorkAuxTables() error {
 			PayloadJSON:          string(rawVal),
 		})
 	}
-	sort.Slice(parsedAtt, func(i, j int) bool {
-		if parsedAtt[i].AttemptID != parsedAtt[j].AttemptID {
-			return parsedAtt[i].AttemptID < parsedAtt[j].AttemptID
-		}
-		if parsedAtt[i].UpdatedSeq != parsedAtt[j].UpdatedSeq {
-			return parsedAtt[i].UpdatedSeq < parsedAtt[j].UpdatedSeq
-		}
-		return parsedAtt[i].RevisionID < parsedAtt[j].RevisionID
-	})
-	for i, a := range parsedAtt {
-		a.IsCurrent = i == len(parsedAtt)-1 || parsedAtt[i+1].AttemptID != a.AttemptID
+	sortAndMarkCurrent(parsedAtt, func(a *store.WorkAttempt) (string, int64, string) {
+		return a.AttemptID, a.UpdatedSeq, a.RevisionID
+	}, func(a *store.WorkAttempt, cur bool) { a.IsCurrent = cur })
+	for _, a := range parsedAtt {
 		if err := m.tx.UpsertWorkAttempt(a); err != nil {
 			return fmt.Errorf("migrate: upsert work_attempt %s: %w", a.RevisionID, err)
 		}
@@ -3661,17 +3515,10 @@ func (m *migrator) migrateWorkAuxTables() error {
 			PayloadJSON:    string(rawVal),
 		})
 	}
-	sort.Slice(parsedArt, func(i, j int) bool {
-		if parsedArt[i].WorkArtifactID != parsedArt[j].WorkArtifactID {
-			return parsedArt[i].WorkArtifactID < parsedArt[j].WorkArtifactID
-		}
-		if parsedArt[i].UpdatedSeq != parsedArt[j].UpdatedSeq {
-			return parsedArt[i].UpdatedSeq < parsedArt[j].UpdatedSeq
-		}
-		return parsedArt[i].RevisionID < parsedArt[j].RevisionID
-	})
-	for i, art := range parsedArt {
-		art.IsCurrent = i == len(parsedArt)-1 || parsedArt[i+1].WorkArtifactID != art.WorkArtifactID
+	sortAndMarkCurrent(parsedArt, func(a *store.WorkArtifact) (string, int64, string) {
+		return a.WorkArtifactID, a.UpdatedSeq, a.RevisionID
+	}, func(a *store.WorkArtifact, cur bool) { a.IsCurrent = cur })
+	for _, art := range parsedArt {
 		if err := m.tx.UpsertWorkArtifact(art); err != nil {
 			return fmt.Errorf("migrate: upsert work_artifact %s: %w", art.RevisionID, err)
 		}
@@ -3716,17 +3563,10 @@ func (m *migrator) migrateWorkAuxTables() error {
 			PayloadJSON:      string(rawVal),
 		})
 	}
-	sort.Slice(parsedRes, func(i, j int) bool {
-		if parsedRes[i].ResultEvidenceID != parsedRes[j].ResultEvidenceID {
-			return parsedRes[i].ResultEvidenceID < parsedRes[j].ResultEvidenceID
-		}
-		if parsedRes[i].UpdatedSeq != parsedRes[j].UpdatedSeq {
-			return parsedRes[i].UpdatedSeq < parsedRes[j].UpdatedSeq
-		}
-		return parsedRes[i].RevisionID < parsedRes[j].RevisionID
-	})
-	for i, res := range parsedRes {
-		res.IsCurrent = i == len(parsedRes)-1 || parsedRes[i+1].ResultEvidenceID != res.ResultEvidenceID
+	sortAndMarkCurrent(parsedRes, func(r *store.ResultEvidence) (string, int64, string) {
+		return r.ResultEvidenceID, r.UpdatedSeq, r.RevisionID
+	}, func(r *store.ResultEvidence, cur bool) { r.IsCurrent = cur })
+	for _, res := range parsedRes {
 		if err := m.tx.UpsertResultEvidence(res); err != nil {
 			return fmt.Errorf("migrate: upsert result_evidence %s: %w", res.RevisionID, err)
 		}
@@ -3942,19 +3782,12 @@ func (m *migrator) migrateProposals() error {
 		parsed = append(parsed, convertedProposalRow{Row: row, Converted: conv})
 	}
 
-	sort.Slice(parsed, func(i, j int) bool {
-		if parsed[i].Row.ProposalID != parsed[j].Row.ProposalID {
-			return parsed[i].Row.ProposalID < parsed[j].Row.ProposalID
-		}
-		if parsed[i].Row.UpdatedSeq != parsed[j].Row.UpdatedSeq {
-			return parsed[i].Row.UpdatedSeq < parsed[j].Row.UpdatedSeq
-		}
-		return parsed[i].Row.ProposalRevisionID < parsed[j].Row.ProposalRevisionID
-	})
+	sortAndMarkCurrent(parsed, func(p *convertedProposalRow) (string, int64, string) {
+		return p.Row.ProposalID, p.Row.UpdatedSeq, p.Row.ProposalRevisionID
+	}, func(p *convertedProposalRow, cur bool) { p.Row.IsCurrent = cur })
 
 	for i := range parsed {
 		pr := &parsed[i]
-		pr.Row.IsCurrent = i == len(parsed)-1 || parsed[i+1].Row.ProposalID != pr.Row.ProposalID
 		if err := m.tx.UpsertProposal(pr.Row); err != nil {
 			return fmt.Errorf("migrate: upsert proposal %s: %w", pr.Row.ProposalRevisionID, err)
 		}
@@ -4097,17 +3930,10 @@ func (m *migrator) migrateEpisodesDigestsAndGraph() error {
 			sessionIDs: ep.SessionIDs,
 		})
 	}
-	sort.Slice(parsedEps, func(i, j int) bool {
-		if parsedEps[i].info.Row.EpisodeID != parsedEps[j].info.Row.EpisodeID {
-			return parsedEps[i].info.Row.EpisodeID < parsedEps[j].info.Row.EpisodeID
-		}
-		if parsedEps[i].info.Row.UpdatedSeq != parsedEps[j].info.Row.UpdatedSeq {
-			return parsedEps[i].info.Row.UpdatedSeq < parsedEps[j].info.Row.UpdatedSeq
-		}
-		return parsedEps[i].info.Row.RevisionID < parsedEps[j].info.Row.RevisionID
-	})
-	for i, entry := range parsedEps {
-		entry.info.Row.IsCurrent = i == len(parsedEps)-1 || parsedEps[i+1].info.Row.EpisodeID != entry.info.Row.EpisodeID
+	sortAndMarkCurrent(parsedEps, func(e *epEntry) (string, int64, string) {
+		return e.info.Row.EpisodeID, e.info.Row.UpdatedSeq, e.info.Row.RevisionID
+	}, func(e *epEntry, cur bool) { e.info.Row.IsCurrent = cur })
+	for _, entry := range parsedEps {
 		var sessArgs []string
 		if entry.info.Row.IsCurrent {
 			sessArgs = entry.sessionIDs
@@ -4739,17 +4565,7 @@ func (m *migrator) migrateSourceRecords() error {
 			return err
 		}
 		for i := range recRows {
-			recRow := &recRows[i]
-			obsID := extractReceiptObservationID(recRow.PayloadJSON)
-			if obsID == "" {
-				continue
-			}
-			obsRow, _ := m.queryExactRow("object:evidence:source_observation:" + obsID)
-			if obsRow == nil {
-				continue
-			}
-			surfRow, _ := m.queryExactRow("projection:evidence_surface:" + obsID)
-			if err := m.insertMigratedSourceRecord(recRow, obsRow, surfRow); err != nil {
+			if err := m.migrateReceiptRow(&recRows[i]); err != nil {
 				return err
 			}
 		}
@@ -4830,22 +4646,7 @@ func (m *migrator) migrateSourceRecords() error {
 					recRow = &cp
 				}
 			}
-			obsID := extractReceiptObservationID(recRow.PayloadJSON)
-			if obsID == "" {
-				continue
-			}
-			obsRow, err := m.queryExactRow("object:evidence:source_observation:" + obsID)
-			if err != nil {
-				return err
-			}
-			if obsRow == nil {
-				continue
-			}
-			surfRow, err := m.queryExactRow("projection:evidence_surface:" + obsID)
-			if err != nil {
-				return err
-			}
-			if err := m.insertMigratedSourceRecord(recRow, obsRow, surfRow); err != nil {
+			if err := m.migrateReceiptRow(recRow); err != nil {
 				return err
 			}
 		}
@@ -4864,28 +4665,28 @@ func (m *migrator) migrateSourceRecords() error {
 		}
 		sort.Slice(extra, func(i, j int) bool { return extra[i].RowID < extra[j].RowID })
 		for i := range extra {
-			recRow := &extra[i]
-			obsID := extractReceiptObservationID(recRow.PayloadJSON)
-			if obsID == "" {
-				continue
-			}
-			obsRow, err := m.queryExactRow("object:evidence:source_observation:" + obsID)
-			if err != nil {
-				return err
-			}
-			if obsRow == nil {
-				continue
-			}
-			surfRow, err := m.queryExactRow("projection:evidence_surface:" + obsID)
-			if err != nil {
-				return err
-			}
-			if err := m.insertMigratedSourceRecord(recRow, obsRow, surfRow); err != nil {
+			if err := m.migrateReceiptRow(&extra[i]); err != nil {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+func (m *migrator) migrateReceiptRow(recRow *legacyObjectRow) error {
+	obsID := extractReceiptObservationID(recRow.PayloadJSON)
+	if obsID == "" {
+		return nil
+	}
+	obsRow, err := m.queryExactRow("object:evidence:source_observation:" + obsID)
+	if err != nil || obsRow == nil {
+		return err
+	}
+	surfRow, err := m.queryExactRow("projection:evidence_surface:" + obsID)
+	if err != nil {
+		return err
+	}
+	return m.insertMigratedSourceRecord(recRow, obsRow, surfRow)
 }
 
 func extractReceiptObservationID(payloadJSON []byte) string {
@@ -5272,6 +5073,35 @@ func isProcedureTerminalState(state string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// sortAndMarkCurrent sorts revision records by (entityID ASC, orderKey ASC, revID ASC)
+// and marks the last revision for each entityID as current.
+func sortAndMarkCurrent[T any](
+	items []T,
+	key func(*T) (entityID string, orderKey int64, revID string),
+	setCurrent func(*T, bool),
+) {
+	sort.Slice(items, func(i, j int) bool {
+		ea, oa, ra := key(&items[i])
+		eb, ob, rb := key(&items[j])
+		if ea != eb {
+			return ea < eb
+		}
+		if oa != ob {
+			return oa < ob
+		}
+		return ra < rb
+	})
+	for i := range items {
+		curID, _, _ := key(&items[i])
+		isCur := i == len(items)-1
+		if !isCur {
+			nextID, _, _ := key(&items[i+1])
+			isCur = nextID != curID
+		}
+		setCurrent(&items[i], isCur)
 	}
 }
 
