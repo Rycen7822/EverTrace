@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 
-	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
 	"github.com/google/uuid"
@@ -667,12 +666,6 @@ func bumpRestoreScopePurgeGeneration(conn *sqlite3.Conn) (int64, error) {
 
 const quiescedBackupCreateJobKind = "quiesced_backup_create_v1"
 
-type restoreJobTerminalAudit struct {
-	Outcome   string  `json:"outcome"`
-	Reason    string  `json:"reason"`
-	ResultRef *string `json:"result_ref,omitempty"`
-}
-
 // finalizeSelfBackupJob transitions the backup's own leased
 // quiesced_backup_create_v1 job to terminal succeeded before other leased jobs
 // are reset to queued. QuiesceForBackup snapshots store/evertrace.sqlite while
@@ -683,14 +676,7 @@ func finalizeSelfBackupJob(conn *sqlite3.Conn, seq, nowUS int64, manifest *Backu
 		return nil
 	}
 	backupJobID := manifest.JobID
-	termBytes, err := codec.MarshalCanonical(restoreJobTerminalAudit{
-		Outcome:   "succeeded",
-		Reason:    "completed",
-		ResultRef: &backupJobID,
-	})
-	if err != nil {
-		return err
-	}
+	termJSON := EncodeTerminalAudit("succeeded", "completed", &backupJobID)
 	completedAtUS := nowUS
 	if manifest.CreatedAtUS > 0 {
 		completedAtUS = manifest.CreatedAtUS
@@ -706,7 +692,7 @@ func finalizeSelfBackupJob(conn *sqlite3.Conn, seq, nowUS int64, manifest *Backu
 		WHERE kind = ?
 		  AND state = 'leased'
 		  AND (job_id = ? OR target_revision = ?)
-	`, string(termBytes), completedAtUS, seq, quiescedBackupCreateJobKind, backupJobID, backupJobID)
+	`, termJSON, completedAtUS, seq, quiescedBackupCreateJobKind, backupJobID, backupJobID)
 }
 
 type restorePresentationAttemptEvent struct {

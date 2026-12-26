@@ -2,9 +2,13 @@ package store
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
+	"evertrace/internal/codec"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/vector"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -199,11 +203,12 @@ func (r *ReadTx) GetMemoryVitality(objectKind, objectID string) (*MemoryVitality
 		}
 		return nil, ErrNotFound
 	}
-	v := scanMemoryVitality(stmt)
+	v := ScanMemoryVitality(stmt)
 	return &v, nil
 }
 
-func scanMemoryVitality(stmt *sqlite3.Stmt) MemoryVitality {
+// ScanMemoryVitality scans the 13 standard columns of a memory_vitality row.
+func ScanMemoryVitality(stmt *sqlite3.Stmt) MemoryVitality {
 	return MemoryVitality{
 		ObjectKind:           stmt.ColumnText(0),
 		ObjectID:             stmt.ColumnText(1),
@@ -357,14 +362,20 @@ func (r *ReadTx) GetProposalAudit(proposalID string) (*ProposalAudit, error) {
 		}
 		return nil, ErrNotFound
 	}
-	return &ProposalAudit{
+	pa := ScanProposalAudit(stmt)
+	return &pa, nil
+}
+
+// ScanProposalAudit scans the 6 standard columns of a proposal_audits row.
+func ScanProposalAudit(stmt *sqlite3.Stmt) ProposalAudit {
+	return ProposalAudit{
 		ProposalID:           stmt.ColumnText(0),
 		ProposalRevisionID:   stmt.ColumnText(1),
 		DeepDreamIgnoreCount: stmt.ColumnInt64(2),
 		RecurrenceCount:      stmt.ColumnInt64(3),
 		LastRecurredAtUS:     stmt.ColumnInt64(4),
 		UpdatedAtUS:          stmt.ColumnInt64(5),
-	}, nil
+	}
 }
 
 // CanonicalNegativePairKey returns symmetric key `v1:<scope_kind>:<min(a,b)>:<max(a,b)>`.
@@ -501,7 +512,107 @@ func (r *ReadTx) GetJob(jobID string) (*Job, error) {
 	return &j, nil
 }
 
-func scanJob(stmt *sqlite3.Stmt) Job {
+// JobTerminalAudit is the canonical JSON payload stored in jobs.terminal_json.
+type JobTerminalAudit struct {
+	Outcome   string  `json:"outcome"`
+	Reason    string  `json:"reason"`
+	ResultRef *string `json:"result_ref,omitempty"`
+}
+
+// EncodeTerminalAudit canonically encodes a JobTerminalAudit JSON string.
+func EncodeTerminalAudit(outcome, reason string, resultRef *string) string {
+	audit := JobTerminalAudit{
+		Outcome:   outcome,
+		Reason:    reason,
+		ResultRef: resultRef,
+	}
+	raw, err := codec.MarshalCanonical(audit)
+	if err != nil {
+		b, _ := json.Marshal(audit)
+		return string(b)
+	}
+	return string(raw)
+}
+
+// DecodeTerminalAudit decodes jobs.terminal_json when non-empty and valid JSON.
+func DecodeTerminalAudit(raw *string) (JobTerminalAudit, bool) {
+	if raw == nil || *raw == "" {
+		return JobTerminalAudit{}, false
+	}
+	var audit JobTerminalAudit
+	if err := json.Unmarshal([]byte(*raw), &audit); err != nil {
+		return JobTerminalAudit{}, false
+	}
+	return audit, true
+}
+
+// MakeTerminalJob returns a copy of job transitioned to a terminal state
+// (clearing lease_until_us, resetting updated_seq=0, setting backoff_until_us,
+// and canonically encoding terminal_json).
+func MakeTerminalJob(
+	job Job,
+	state, outcome, reason string,
+	resultRef *string,
+	backoffUntilUS *int64,
+) Job {
+	out := job
+	out.State = state
+	out.LeaseUntilUS = nil
+	out.BackoffUntilUS = backoffUntilUS
+	out.UpdatedSeq = 0
+	term := EncodeTerminalAudit(outcome, reason, resultRef)
+	out.TerminalJSON = &term
+	return out
+}
+
+// JobLeaseMatches verifies inside tx that job still holds its live lease in
+// SQLite (state=="leased", matching attempt when job.Attempt>0, and matching
+// lease_until_us when job.LeaseUntilUS!=nil). When the jobs row does not exist
+// (ErrNotFound), it returns (allowMissing, nil): pipeline direct unit tests pass
+// allowMissing=true while scheduler fencing passes allowMissing=false.
+func (tx *Tx) JobLeaseMatches(job Job, allowMissing bool) (bool, error) {
+	live, err := tx.GetJob(job.JobID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return allowMissing, nil
+		}
+		return false, err
+	}
+	if live.State != "leased" {
+		return false, nil
+	}
+	if job.Attempt > 0 && live.Attempt != job.Attempt {
+		return false, nil
+	}
+	if job.LeaseUntilUS != nil &&
+		(live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
+		return false, nil
+	}
+	return true, nil
+}
+
+// ListJobsByStates returns all jobs whose state is in states, ordered by
+// (priority ASC, COALESCE(backoff_until_us, 0) ASC, updated_seq ASC, job_id ASC).
+func (r *ReadTx) ListJobsByStates(states ...string) ([]Job, error) {
+	unique := dedupSortedNonEmpty(states)
+	if len(unique) == 0 {
+		return []Job{}, nil
+	}
+	q := `
+		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
+		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
+		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
+		FROM jobs
+		WHERE state IN (` + placeholders(len(unique)) + `)
+		ORDER BY priority ASC, COALESCE(backoff_until_us, 0) ASC, updated_seq ASC, job_id ASC
+	`
+	return sqliteutil.QueryAll(r.conn, q, func(stmt *sqlite3.Stmt) (Job, error) {
+		return ScanJob(stmt), nil
+	}, stringsToAnyArgs(unique)...)
+}
+
+// ScanJob scans the 18 standard columns of a jobs row.
+func ScanJob(stmt *sqlite3.Stmt) Job {
 	var j Job
 	j.JobID = stmt.ColumnText(0)
 	j.IdempotencyKey = stmt.ColumnText(1)
@@ -526,6 +637,8 @@ func scanJob(stmt *sqlite3.Stmt) Job {
 	j.UpdatedSeq = stmt.ColumnInt64(17)
 	return j
 }
+
+func scanJob(stmt *sqlite3.Stmt) Job { return ScanJob(stmt) }
 
 // LatestJobByIdempotencyKey uses idx_jobs_idem_gen (kind, idempotency_key, target_generation DESC)
 // because jobs.idempotency_key is intentionally non-unique across generations & replacements.

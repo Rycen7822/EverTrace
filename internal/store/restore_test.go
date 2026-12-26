@@ -195,7 +195,7 @@ func TestRestoreOfflineFinalizesSelfBackupJobAndRequeuesOthers(t *testing.T) {
 		if selfJob.TerminalJSON == nil {
 			t.Fatalf("self backup job terminal_json is nil, want completed audit JSON")
 		}
-		var audit restoreJobTerminalAudit
+		var audit JobTerminalAudit
 		if err := json.Unmarshal([]byte(*selfJob.TerminalJSON), &audit); err != nil {
 			t.Fatalf("unmarshal self backup terminal_json %q: %v", *selfJob.TerminalJSON, err)
 		}
@@ -325,7 +325,7 @@ func TestRestoreOfflineFinalizesSelfBackupJobMatchedByTargetRevision(t *testing.
 		if got.State != "succeeded" || got.LeaseUntilUS != nil || got.OccurredAtUS != backupCreated || got.TerminalJSON == nil {
 			t.Fatalf("expected finalized self backup job, got %+v", got)
 		}
-		var audit restoreJobTerminalAudit
+		var audit JobTerminalAudit
 		if err := json.Unmarshal([]byte(*got.TerminalJSON), &audit); err != nil {
 			t.Fatalf("unmarshal terminal_json: %v", err)
 		}

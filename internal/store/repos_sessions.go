@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"evertrace/internal/sqliteutil"
 	"github.com/ncruces/go-sqlite3"
 )
 
@@ -1131,7 +1132,18 @@ func (tx *Tx) UpsertSourceRecord(rec SourceRecord) error {
 		seq, rec.ReceiptJSON, rec.ObservationJSON, rec.SurfaceJSON)
 }
 
-func scanSourceRecord(stmt *sqlite3.Stmt) SourceRecord {
+const sourceRecordSelectCols = `
+	source_observation_id, source_receipt_id, source_instance_id, source_revision,
+	source_record_identity, source_session_ref, source_kind, observation_role, archive_mode,
+	source_sequence, source_sequence_origin, close_watermark, byte_start, byte_end,
+	cas_ref, protected_length, original_length, event_time_us, recorded_at_us,
+	repository_id, worktree_id, task_id,
+	has_unsupported_class, has_lifecycle, is_weak_session_import,
+	surface_text, surface_span_hash, suppression_ref_hash, surface_seq,
+	updated_seq, receipt_json, observation_json, surface_json`
+
+// ScanSourceRecord scans the 33 standard columns of a source_records row.
+func ScanSourceRecord(stmt *sqlite3.Stmt) SourceRecord {
 	return SourceRecord{
 		SourceObservationID:  stmt.ColumnText(0),
 		SourceReceiptID:      stmt.ColumnText(1),
@@ -1167,6 +1179,45 @@ func scanSourceRecord(stmt *sqlite3.Stmt) SourceRecord {
 		ObservationJSON:      stmt.ColumnText(31),
 		SurfaceJSON:          scanNullText(stmt, 32),
 	}
+}
+
+func scanSourceRecord(stmt *sqlite3.Stmt) SourceRecord { return ScanSourceRecord(stmt) }
+
+// ListSourceRecordsBySession returns all source_records for sessionID ordered
+// by (updated_seq ASC, source_observation_id ASC).
+func (r *ReadTx) ListSourceRecordsBySession(sessionID string) ([]SourceRecord, error) {
+	if sessionID == "" {
+		return []SourceRecord{}, nil
+	}
+	q := `SELECT ` + sourceRecordSelectCols + `
+		FROM source_records
+		WHERE source_session_ref = ?
+		ORDER BY updated_seq ASC, source_observation_id ASC`
+	return sqliteutil.QueryAll(r.conn, q, func(stmt *sqlite3.Stmt) (SourceRecord, error) {
+		return ScanSourceRecord(stmt), nil
+	}, sessionID)
+}
+
+// ListSourceRecordsByObsIDs fetches source_records matching obsIDs in 64-item chunks.
+func (r *ReadTx) ListSourceRecordsByObsIDs(obsIDs []string) ([]SourceRecord, error) {
+	unique := dedupSortedNonEmpty(obsIDs)
+	if len(unique) == 0 {
+		return []SourceRecord{}, nil
+	}
+	out := make([]SourceRecord, 0, len(unique))
+	for start := 0; start < len(unique); start += scopeBatchSize {
+		chunk := unique[start:min(start+scopeBatchSize, len(unique))]
+		q := `SELECT ` + sourceRecordSelectCols + `
+			FROM source_records
+			WHERE source_observation_id IN (` + placeholders(len(chunk)) + `)`
+		if err := sqliteutil.ForEach(r.conn, q, func(stmt *sqlite3.Stmt) error {
+			out = append(out, ScanSourceRecord(stmt))
+			return nil
+		}, stringsToAnyArgs(chunk)...); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 type SourceArchiveRecordCursor struct {

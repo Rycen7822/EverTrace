@@ -54,7 +54,8 @@ func execSQL(conn *sqlite3.Conn, q string, args ...any) error {
 	return nil
 }
 
-func scanSearchDoc(stmt *sqlite3.Stmt, off int) SearchDoc {
+// ScanSearchDoc scans the 25 standard columns of a search_docs row starting at off.
+func ScanSearchDoc(stmt *sqlite3.Stmt, off int) SearchDoc {
 	return SearchDoc{
 		DocID:                 stmt.ColumnText(off + 0),
 		RowVariant:            stmt.ColumnText(off + 1),
@@ -83,6 +84,8 @@ func scanSearchDoc(stmt *sqlite3.Stmt, off int) SearchDoc {
 		UpdatedSeq:            stmt.ColumnInt64(off + 24),
 	}
 }
+
+func scanSearchDoc(stmt *sqlite3.Stmt, off int) SearchDoc { return ScanSearchDoc(stmt, off) }
 
 func strPtr(s string) *string { return &s }
 func int64Ptr(v int64) *int64 { return &v }

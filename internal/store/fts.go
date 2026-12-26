@@ -621,39 +621,51 @@ func (r *ReadTx) SearchFTS(req FTSSearchRequest) ([]FTSSearchHit, error) {
 	}
 
 	whereClause := strings.Join(conds, ` AND `)
-	selectCols := `
-		s.doc_id, s.row_variant, s.candidate_id, s.source_ref, s.source_kind, s.object_kind,
-		s.currentness, s.lifecycle, s.epistemic, s.authority, s.instruction_authority,
-		s.source_role, s.content_trust, s.capture_completeness, s.task_id, s.repository_id,
-		s.worktree_id, s.event_time_us, s.recorded_at_us, s.source_sequence, s.time_domain,
-		s.retrieval_completeness, s.suppression_ref_hash, s.text, s.updated_seq
-	`
+	return QueryFTSWithTieBreak(r, whereClause, args, req.Limit)
+}
+
+const ftsSelectCols = `
+	s.doc_id, s.row_variant, s.candidate_id, s.source_ref, s.source_kind, s.object_kind,
+	s.currentness, s.lifecycle, s.epistemic, s.authority, s.instruction_authority,
+	s.source_role, s.content_trust, s.capture_completeness, s.task_id, s.repository_id,
+	s.worktree_id, s.event_time_us, s.recorded_at_us, s.source_sequence, s.time_domain,
+	s.retrieval_completeness, s.suppression_ref_hash, s.text, s.updated_seq
+`
+
+// QueryFTSWithTieBreak executes an FTS5 search over search_fts JOIN search_docs s
+// using whereClause (which must include `search_fts MATCH ?`) and args, running
+// the fast `ORDER BY search_fts.rank ASC LIMIT N+1` path with deterministic
+// `ORDER BY bm25(search_fts) ASC, s.doc_id ASC` fallback on boundary ties and
+// rejecting non-finite BM25 scores with ErrStoreCorrupt.
+func QueryFTSWithTieBreak(r Reader, whereClause string, args []any, limit int) ([]FTSSearchHit, error) {
+	if r == nil || r.Conn() == nil || limit <= 0 || whereClause == "" {
+		return []FTSSearchHit{}, nil
+	}
+	conn := r.Conn()
 
 	// Fast path: ORDER BY search_fts.rank ASC LIMIT N+1.
-	fastSQL := `SELECT ` + selectCols + `, -search_fts.rank AS _score FROM search_fts JOIN search_docs s ON s.rowid = search_fts.rowid WHERE ` +
+	fastSQL := `SELECT ` + ftsSelectCols + `, -search_fts.rank AS _score ` +
+		`FROM search_fts JOIN search_docs s ON s.rowid = search_fts.rowid WHERE ` +
 		whereClause + ` ORDER BY search_fts.rank ASC LIMIT ?`
-	fastArgs := append(append([]any(nil), args...), int64(req.Limit+1))
+	fastArgs := append(append([]any(nil), args...), int64(limit+1))
 
-	rows, err := runFTSSearchQuery(r.conn, fastSQL, fastArgs)
+	rows, err := runFTSSearchQuery(conn, fastSQL, fastArgs)
 	if err != nil {
 		return nil, err
 	}
 
 	// Deterministic boundary tie-break fallback: if row[limit-1].Score == row[limit].Score,
 	// re-query with ORDER BY bm25(search_fts) ASC, s.doc_id ASC LIMIT N.
-	if len(rows) > req.Limit && rows[req.Limit-1].Score == rows[req.Limit].Score {
-		tieSQL := `SELECT ` + selectCols + `, -bm25(search_fts) AS _score FROM search_fts JOIN search_docs s ON s.rowid = search_fts.rowid WHERE ` +
+	if len(rows) > limit && rows[limit-1].Score == rows[limit].Score {
+		tieSQL := `SELECT ` + ftsSelectCols + `, -bm25(search_fts) AS _score ` +
+			`FROM search_fts JOIN search_docs s ON s.rowid = search_fts.rowid WHERE ` +
 			whereClause + ` ORDER BY bm25(search_fts) ASC, s.doc_id ASC LIMIT ?`
-		tieArgs := append(append([]any(nil), args...), int64(req.Limit))
-		rows, err = runFTSSearchQuery(r.conn, tieSQL, tieArgs)
-		if err != nil {
-			return nil, err
-		}
-		return rows, nil
+		tieArgs := append(append([]any(nil), args...), int64(limit))
+		return runFTSSearchQuery(conn, tieSQL, tieArgs)
 	}
 
-	if len(rows) > req.Limit {
-		rows = rows[:req.Limit]
+	if len(rows) > limit {
+		rows = rows[:limit]
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].Score != rows[j].Score {
@@ -675,7 +687,7 @@ func runFTSSearchQuery(conn *sqlite3.Conn, querySQL string, args []any) ([]FTSSe
 	}
 	hits := make([]FTSSearchHit, 0)
 	for stmt.Step() {
-		doc := scanSearchDoc(stmt, 0)
+		doc := ScanSearchDoc(stmt, 0)
 		score := stmt.ColumnFloat(25)
 		if math.IsNaN(score) || math.IsInf(score, 0) {
 			return nil, fmt.Errorf("%w: non-finite bm25 score for %q", ErrStoreCorrupt, doc.DocID)
