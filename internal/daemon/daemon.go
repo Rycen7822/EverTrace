@@ -377,6 +377,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		governance.WithReviewDeviceKey(d.deviceKey),
 		governance.WithReviewConfigHash(initialCfg.Hash()),
 		governance.WithReviewGlobalPromotion(cfg.GlobalPromotion),
+		governance.WithReviewVitalitySyncHook(d.forgetting.SyncVitalityOverlay),
 	)
 
 	d.bundleStore = &sqliteBundleStore{store: d.store}
@@ -402,13 +403,14 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	d.cfgMgr = cfgMgr
 
 	opsSvc, err := governance.NewOpsService(d.store, governance.OpsServiceOptions{
-		Config:          initialCfg,
-		ConfigManager:   d.cfgMgr,
-		ReadAuthority:   d.readAuthority,
-		SchedulerPaused: opts.BrowseOnly || opts.Maintenance,
-		RegisteredHosts: d.hostCanary.RegisteredHosts(),
-		RerankFunc:      governanceRerankFunc(d.rerankClient),
-		Clock:           clkFn,
+		Config:           initialCfg,
+		ConfigManager:    d.cfgMgr,
+		ReadAuthority:    d.readAuthority,
+		SchedulerPaused:  opts.BrowseOnly || opts.Maintenance,
+		RegisteredHosts:  d.hostCanary.RegisteredHosts(),
+		RerankFunc:       governanceRerankFunc(d.rerankClient),
+		VitalitySyncHook: d.forgetting.SyncVitalityOverlay,
+		Clock:            clkFn,
 	})
 	if err != nil {
 		return nil, formatStartupErr("init governance ops service", err)

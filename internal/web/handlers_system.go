@@ -1064,10 +1064,6 @@ func (s *Server) handleWakeMemory(ctx context.Context, payload map[string]any) (
 		if err != nil {
 			return nil, err
 		}
-		// Sync in-memory forgetting overlay if present.
-		if s.forgetting != nil && res != nil && res.Status == ipc.HumanActionApplied {
-			_ = s.forgetting.WakeManual(ctx, string(target.Kind), target.ObjectRef(), s.now().UnixMicro())
-		}
 		return mergeActionResult(reqID, res), nil
 	})
 }

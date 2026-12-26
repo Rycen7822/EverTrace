@@ -131,6 +131,19 @@ func NewServer(opts Options) (*Server, error) {
 		configReload:          opts.ConfigReload,
 	}
 	s.setPortLocked(port)
+	if s.forgetting != nil {
+		syncVitality := func(v store.MemoryVitality) {
+			if s.forgetting != nil {
+				s.forgetting.SyncVitalityOverlay(v)
+			}
+		}
+		if s.ops != nil {
+			s.ops.SetVitalitySyncHook(syncVitality)
+		}
+		if s.review != nil {
+			s.review.SetVitalitySyncHook(syncVitality)
+		}
+	}
 	return s, nil
 }
 
