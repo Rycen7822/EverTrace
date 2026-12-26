@@ -957,7 +957,7 @@ func acceptPendingProposal(t *testing.T, env *revTestEnv, propRef string) {
 	}
 }
 
-func TestMCPOrganizeS04SecretRedaction(t *testing.T) {
+func TestMCPOrganizeSecretRedaction(t *testing.T) {
 	env := newRevTestEnv(t)
 	ctx := context.Background()
 	obs := revTestObs(0xc1)

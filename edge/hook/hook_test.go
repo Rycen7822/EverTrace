@@ -2335,7 +2335,7 @@ func TestPiFileMutationTargetPathAndMalformedPathFailClosed(t *testing.T) {
 	}
 }
 
-func TestR3Bug022ShellTargetHintAndLiveHookBarrier(t *testing.T) {
+func TestShellTargetHintAndLiveHookBarrier(t *testing.T) {
 	for _, tc := range []struct{ cmd, cwd string }{
 		{"FOO=1 env -C /admitted-repo git reset --hard", "/tmp"},
 		{"FOO=1 sudo -D /admitted-repo git reset --hard", "/tmp"},

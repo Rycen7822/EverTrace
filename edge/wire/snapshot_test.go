@@ -405,7 +405,7 @@ func TestSnapshotPublishAndLoadSecurity(t *testing.T) {
 	}
 }
 
-func TestETRUN001v4ByteExactRustGoldenVectors(t *testing.T) {
+func TestETRUN001v4ByteExactGoldenVectors(t *testing.T) {
 	vectors := []struct {
 		name           string
 		hexBytes       string

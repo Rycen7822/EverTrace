@@ -103,7 +103,7 @@ cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
 - `memory/`：记忆推导、动态演化与检索层（`llm`、`pipeline/{segment,synthesis,extract,distill,dream,textguard}`、`forgetting`、`procedure`、`recall`、`search`）；
 - `app/`：应用服务、调度、内嵌 WebUI、Daemon 与 CLI（`governance`、`ops`、`mcp`、`scheduler`、`web`、`daemon`、`cli`）；
 - `tests/`：共享测试夹具（`testkit`）与烟雾、端到端、Fuzz、集成、压测套件；
-- `config/` 提供完整配置示例；`packaging/` 包含受管接入模板；`fixtures/` 是测试输入与黄金差分向量；`docs/` 是公开的使用与开发指南。
+- `config/` 提供完整配置示例；`packaging/` 包含受管接入模板；`fixtures/` 是测试输入与黄金测试向量；`docs/` 是公开的使用与开发指南。
 
 `docs/baseline/` 下的本地设计归档、`.work/` 下的编排记录以及 agent 指令和状态文件有意被 Git 忽略。使用公开指南不依赖这些文件；不要强制添加私有笔记、模型凭据或运行数据。
 

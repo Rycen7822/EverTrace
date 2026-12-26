@@ -564,7 +564,7 @@ func TestComplexShellAndUnknownRMTargetExtractionAndWorktreeResolution(t *testin
 	}
 }
 
-func TestR3Bug022NestedChdirWrappersAndEnvPrefixes(t *testing.T) {
+func TestNestedChdirWrappersAndEnvPrefixes(t *testing.T) {
 	admittedOnly := []string{"/admitted-repo"}
 	twoRepos := []string{"/repoA", "/repoB"}
 
@@ -648,7 +648,7 @@ func TestR3Bug022NestedChdirWrappersAndEnvPrefixes(t *testing.T) {
 	}
 }
 
-func TestR3Bug022TrailingComplexSegmentsAndBenignControls(t *testing.T) {
+func TestTrailingComplexSegmentsAndBenignControls(t *testing.T) {
 	admittedOnly := []string{"/admitted-repo"}
 	twoRepos := []string{"/repoA", "/repoB"}
 
@@ -768,7 +768,7 @@ func TestR3Bug022TrailingComplexSegmentsAndBenignControls(t *testing.T) {
 	}
 }
 
-func TestR4Bug001AncestorDirectoryDeleteMoveAndGlobTargets(t *testing.T) {
+func TestAncestorDirectoryDeleteMoveAndGlobTargets(t *testing.T) {
 	singleWork := []string{"/work/admitted-repo"}
 	twoWork := []string{"/work/repoA", "/work/repoB"}
 
@@ -854,7 +854,7 @@ func TestR4Bug001AncestorDirectoryDeleteMoveAndGlobTargets(t *testing.T) {
 	}
 }
 
-func TestR4Bug002PlainSegmentCommandMutatorsAndBenignControls(t *testing.T) {
+func TestPlainSegmentCommandMutatorsAndBenignControls(t *testing.T) {
 	admittedOnly := []string{"/admitted-repo"}
 	twoRepos := []string{"/repoA", "/repoB"}
 

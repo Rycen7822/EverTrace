@@ -151,7 +151,7 @@ func TestParseSessionHeaderV1ToV3AndRejections(t *testing.T) {
 	}
 }
 
-func TestBindingDecisionD3SameDirForkVsCrossDirSubagent(t *testing.T) {
+func TestBindingSameDirForkVsCrossDirSubagent(t *testing.T) {
 	parent := "/home/tester/.pi/agent/sessions/--home-tester-proj--/2026-12-10T00-00-00-000Z_parent.jsonl"
 
 	if !pi.ParentSessionIsSubagent(

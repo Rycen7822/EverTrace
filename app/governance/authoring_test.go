@@ -296,7 +296,7 @@ func TestCreateProcedureSeedAuthoring(t *testing.T) {
 	}
 }
 
-func TestAuthoringS04SecretRedaction(t *testing.T) {
+func TestAuthoringSecretRedaction(t *testing.T) {
 	env := newRevTestEnv(t)
 	ctx := context.Background()
 

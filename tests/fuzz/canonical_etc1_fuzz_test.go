@@ -53,8 +53,8 @@ func FuzzCanonicalETC1(f *testing.F) {
 	for _, raw := range udsRaw {
 		f.Add("uds.vector", uint32(1), raw, raw, "-170141183460469231731687303715884105728")
 	}
-	for _, s := range loadS04Inputs(f) {
-		f.Add("s04.case", uint32(2), []byte(s), []byte(s), "0")
+	for _, s := range loadDetectorCaseInputs(f) {
+		f.Add("detector.case", uint32(2), []byte(s), []byte(s), "0")
 	}
 
 	bs40k := repeatBackslashes(40000)

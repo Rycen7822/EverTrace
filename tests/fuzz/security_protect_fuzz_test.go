@@ -47,7 +47,7 @@ func FuzzSecurityProtect(f *testing.F) {
 		_ = confined.Close()
 	})
 
-	for _, s := range loadS04Inputs(f) {
+	for _, s := range loadDetectorCaseInputs(f) {
 		f.Add([]byte(s), "allowed.txt", 16)
 	}
 	protectInputs, titleInputs, _ := loadProtectGoldenInputs(f)

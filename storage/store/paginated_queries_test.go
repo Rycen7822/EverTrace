@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-func TestAll15PaginatedListQueriesAndCRUD(t *testing.T) {
+func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 	s := openTestStore(t)
 
 	var cfgHash1, cfgHash2 [32]byte

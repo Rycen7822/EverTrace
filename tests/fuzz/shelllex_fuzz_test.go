@@ -12,7 +12,7 @@ import (
 )
 
 func FuzzHostwireShelllex(f *testing.F) {
-	for _, s := range loadS04Inputs(f) {
+	for _, s := range loadDetectorCaseInputs(f) {
 		f.Add(s, "/repo", "/repo")
 	}
 	_, _, ftsInputs := loadProtectGoldenInputs(f)

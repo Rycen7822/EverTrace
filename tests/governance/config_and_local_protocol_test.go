@@ -70,7 +70,7 @@ func TestDomainIDsETC1CanonicalConfigBoundsAndExampleRoundTrip(t *testing.T) {
 		t.Fatalf("example hash %s != default hash %s", parsedEx.HashHex(), config.DefaultEffectiveConfig().HashHex())
 	}
 
-	etcRaw, err := os.ReadFile(filepath.Join(root, "fixtures", "parity", "etc1_canonical_vectors.json"))
+	etcRaw, err := os.ReadFile(filepath.Join(root, "fixtures", "golden", "etc1_canonical_vectors.json"))
 	if err != nil {
 		t.Fatalf("read etc1_canonical_vectors.json: %v", err)
 	}
@@ -271,7 +271,7 @@ func TestLocalUDSProtocolFramingClientKindAuthMatrixIdleVsPartialAndInodeUnlink(
 	if err != nil {
 		t.Fatal(err)
 	}
-	goldenRaw, err := os.ReadFile(filepath.Join(root, "fixtures", "parity", "uds_wire_golden.json"))
+	goldenRaw, err := os.ReadFile(filepath.Join(root, "fixtures", "golden", "uds_wire_golden.json"))
 	if err != nil {
 		t.Fatal(err)
 	}

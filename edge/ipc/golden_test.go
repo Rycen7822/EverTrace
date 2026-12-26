@@ -35,7 +35,7 @@ type goldenVector struct {
 }
 
 func TestUDSWireGoldenVectorsByteExact(t *testing.T) {
-	fixturePath := filepath.Join("..", "..", "fixtures", "parity", "uds_wire_golden.json")
+	fixturePath := filepath.Join("..", "..", "fixtures", "golden", "uds_wire_golden.json")
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatalf("read golden fixture: %v", err)

@@ -23,7 +23,7 @@ type goldenFTS5File struct {
 }
 
 func TestFTS5Golden32Vectors(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "fixtures", "parity", "fts5_cjk_and_protect_golden.json"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "fixtures", "golden", "fts5_cjk_and_protect_golden.json"))
 	if err != nil {
 		t.Fatalf("read golden fixture: %v", err)
 	}

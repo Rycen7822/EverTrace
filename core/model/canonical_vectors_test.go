@@ -10,15 +10,15 @@ import (
 	"evertrace/core/codec"
 )
 
-func findModelParityVectorsPath() string {
-	if env := os.Getenv("EVERTRACE_PARITY_VECTORS"); env != "" {
+func findModelGoldenVectorsPath() string {
+	if env := os.Getenv("EVERTRACE_GOLDEN_VECTORS"); env != "" {
 		if _, err := os.Stat(env); err == nil {
 			return env
 		}
 	}
 	for _, p := range []string{
-		filepath.Join("..", "..", "fixtures", "parity", "etc1_canonical_vectors.json"),
-		filepath.Join("fixtures", "parity", "etc1_canonical_vectors.json"),
+		filepath.Join("..", "..", "fixtures", "golden", "etc1_canonical_vectors.json"),
+		filepath.Join("fixtures", "golden", "etc1_canonical_vectors.json"),
 	} {
 		if _, err := os.Stat(p); err == nil {
 			return p
@@ -27,10 +27,10 @@ func findModelParityVectorsPath() string {
 	return ""
 }
 
-func TestModelDomainHashParity(t *testing.T) {
-	path := findModelParityVectorsPath()
+func TestModelDomainHashGoldenVectors(t *testing.T) {
+	path := findModelGoldenVectorsPath()
 	if path == "" {
-		t.Skip("fixtures/parity/etc1_canonical_vectors.json not present in workspace")
+		t.Skip("fixtures/golden/etc1_canonical_vectors.json not present in workspace")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {

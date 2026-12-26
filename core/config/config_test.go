@@ -66,7 +66,7 @@ func parsedExampleWithMany(t *testing.T, replacements [][2]string) (*EffectiveCo
 }
 
 func TestETC1EffectiveConfigGoldenVectors(t *testing.T) {
-	raw, err := os.ReadFile(filepath.Join("..", "..", "fixtures", "parity", "etc1_canonical_vectors.json"))
+	raw, err := os.ReadFile(filepath.Join("..", "..", "fixtures", "golden", "etc1_canonical_vectors.json"))
 	if err != nil {
 		t.Fatalf("read etc1_canonical_vectors.json: %v", err)
 	}

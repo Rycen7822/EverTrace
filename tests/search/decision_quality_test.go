@@ -77,13 +77,13 @@ func codexToolOutputLine(ts, output string) map[string]any {
 	}
 }
 
-func TestPhase3EndToEndCodingAndAutoresearchSixDecisionQualityCriteria(t *testing.T) {
+func TestEndToEndCodingAndAutoresearchDecisionQualityCriteria(t *testing.T) {
 	env := testkit.NewEnv(t)
 	ctx := context.Background()
 
 	workspaceDir := filepath.Join(env.Root, "repo")
 	gitRepo := testkit.InitGitRepo(t, workspaceDir)
-	headSHA := gitRepo.CommitFile(t, "README.md", []byte("phase3 repo\n"), "initial")
+	headSHA := gitRepo.CommitFile(t, "README.md", []byte("decision quality repo\n"), "initial")
 
 	codexDir := filepath.Join(env.Root, "codex")
 	sessionsRoot := filepath.Join(codexDir, "sessions")

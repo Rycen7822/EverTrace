@@ -514,7 +514,7 @@ func TestForgetting4Classes7ExemptionsAndLlmDisabled(t *testing.T) {
 	}
 
 	if _, err := os.Stat(filepath.Join(dataDir, "runtime", "vitality.sqlite")); !os.IsNotExist(err) {
-		t.Fatalf("unexpected vitality.sqlite sidecar created (violates Decision D8!): err=%v", err)
+		t.Fatalf("unexpected vitality.sqlite sidecar created: err=%v", err)
 	}
 
 	verifyProp := func(propID, wantStatus, wantReason string) {

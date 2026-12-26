@@ -39,19 +39,19 @@ func mustTestDeviceKey(t testing.TB) (*security.DeviceKey, string) {
 	return key, hex.EncodeToString(raw[:])
 }
 
-type s04Case struct {
+type detectorCase struct {
 	Name     string `json:"name"`
 	Input    string `json:"input"`
 	Redacted bool   `json:"redacted"`
 }
 
-func loadS04Inputs(t testing.TB) []string {
+func loadDetectorCaseInputs(t testing.TB) []string {
 	t.Helper()
-	raw := readFixtureOptional(t, "capture", "s04", "detector_cases.json")
+	raw := readFixtureOptional(t, "security", "detector_cases.json")
 	if len(raw) == 0 {
 		return nil
 	}
-	var cases []s04Case
+	var cases []detectorCase
 	if err := json.Unmarshal(raw, &cases); err != nil {
 		t.Fatalf("parse detector_cases.json: %v", err)
 	}
@@ -73,7 +73,7 @@ type udsGoldenFile struct {
 
 func loadUDSGoldenVectors(t testing.TB) (framed [][]byte, rawJSON [][]byte) {
 	t.Helper()
-	raw := readFixtureOptional(t, "parity", "uds_wire_golden.json")
+	raw := readFixtureOptional(t, "golden", "uds_wire_golden.json")
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -99,7 +99,7 @@ type protectAndFTSGoldenFile struct {
 		} `json:"cases"`
 	} `json:"fts5"`
 	Protect struct {
-		S04Cases []struct {
+		DetectorCases []struct {
 			InputHex string `json:"input_hex"`
 		} `json:"detector_cases_from_s04_fixture"`
 		ExtendedCases []struct {
@@ -116,7 +116,7 @@ type protectAndFTSGoldenFile struct {
 
 func loadProtectGoldenInputs(t testing.TB) (protectInputs [][]byte, titleInputs []string, ftsInputs []string) {
 	t.Helper()
-	raw := readFixtureOptional(t, "parity", "fts5_cjk_and_protect_golden.json")
+	raw := readFixtureOptional(t, "golden", "fts5_cjk_and_protect_golden.json")
 	if len(raw) == 0 {
 		return nil, nil, nil
 	}
@@ -129,7 +129,7 @@ func loadProtectGoldenInputs(t testing.TB) (protectInputs [][]byte, titleInputs 
 			protectInputs = append(protectInputs, b)
 		}
 	}
-	for _, tc := range fx.Protect.S04Cases {
+	for _, tc := range fx.Protect.DetectorCases {
 		appendHex(tc.InputHex)
 	}
 	for _, tc := range fx.Protect.ExtendedCases {
@@ -163,7 +163,7 @@ type etc1VectorsFile struct {
 
 func loadETC1Seeds(t testing.TB) (tags []string, versions []uint32, payloads [][]byte, jsonValues [][]byte) {
 	t.Helper()
-	raw := readFixtureOptional(t, "parity", "etc1_canonical_vectors.json")
+	raw := readFixtureOptional(t, "golden", "etc1_canonical_vectors.json")
 	if len(raw) == 0 {
 		return nil, nil, nil, nil
 	}
@@ -197,7 +197,7 @@ type piExtensionFile struct {
 
 func loadPiSnapshotJSONSeeds(t testing.TB) [][]byte {
 	t.Helper()
-	raw := readFixtureOptional(t, "parity", "pi_extension_contract_vectors.json")
+	raw := readFixtureOptional(t, "golden", "pi_extension_contract_vectors.json")
 	if len(raw) == 0 {
 		return nil
 	}

@@ -194,7 +194,7 @@ func pkgOpsQueryJobState(t testing.TB, dbPath, jobID string) (state string, term
 	return state, termReason, resultRef, true
 }
 
-func TestPackaging01CLIHelpSucceedsWithoutConfigOrDaemonAndListsCommands(t *testing.T) {
+func TestPackagingCLIHelpSucceedsWithoutConfigOrDaemonAndListsCommands(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	cliBin := bins.Require(t, "evertrace")
 	root := testkit.TempDir(t)
@@ -252,7 +252,7 @@ func TestPackaging01CLIHelpSucceedsWithoutConfigOrDaemonAndListsCommands(t *test
 	}
 }
 
-func TestPackaging02DefaultConfigUsesHomeDotEvertraceAndPreservesOverrides(t *testing.T) {
+func TestPackagingDefaultConfigUsesHomeDotEvertraceAndPreservesOverrides(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	cfgDir := filepath.Join(fx.env.HomeDir, ".evertrace")
 	testkit.Mkdir700(t, cfgDir)
@@ -293,7 +293,7 @@ func TestPackaging02DefaultConfigUsesHomeDotEvertraceAndPreservesOverrides(t *te
 	}
 }
 
-func TestPackaging03CLIBackupQueuesRealDaemonJobsAndReportsCompletionSeparately(t *testing.T) {
+func TestPackagingCLIBackupQueuesRealDaemonJobsAndReportsCompletionSeparately(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	absentRoot := filepath.Join(fx.env.Root, "offline-absent")
 	offlineCfg := filepath.Join(fx.env.Root, "offline.toml")
@@ -398,7 +398,7 @@ func TestPackaging03CLIBackupQueuesRealDaemonJobsAndReportsCompletionSeparately(
 	}
 }
 
-func TestPackaging04ProtectedExportCLIAndSystemPublishCompleteContent(t *testing.T) {
+func TestPackagingProtectedExportCLIAndSystemPublishCompleteContent(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\npreview_bytes = 256\ninline_payload_bytes = 1024\n")
 
@@ -578,7 +578,7 @@ func TestPackaging04ProtectedExportCLIAndSystemPublishCompleteContent(t *testing
 	}
 }
 
-func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testing.T) {
+func TestPackagingStrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	def := config.DefaultEffectiveConfig()
 	baseCfg := def.Config()
@@ -684,7 +684,7 @@ func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testin
 	}
 }
 
-func TestPackaging06StrictReloadConfigTransportAndDynamicLogCallsite(t *testing.T) {
+func TestPackagingStrictReloadConfigTransportAndDynamicLogCallsite(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	def := config.DefaultEffectiveConfig()
 	baseCfg := def.Config()
@@ -764,7 +764,7 @@ func TestPackaging06StrictReloadConfigTransportAndDynamicLogCallsite(t *testing.
 	}
 }
 
-func TestPackaging07McpOutputBudgetsConsumedByRunningDaemon(t *testing.T) {
+func TestPackagingMcpOutputBudgetsConsumedByRunningDaemon(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	repoDir := filepath.Join(fx.env.Root, "budget-repo")
 	testkit.InitGitRepo(t, repoDir).CommitFile(t, "main.go", []byte("package main\n"), "init")
@@ -997,7 +997,7 @@ func TestPackaging07McpOutputBudgetsConsumedByRunningDaemon(t *testing.T) {
 	}
 }
 
-func TestPackaging08DaemonRoutesRootAndChildSessionSourceLocators(t *testing.T) {
+func TestPackagingDaemonRoutesRootAndChildSessionSourceLocators(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 
@@ -1103,7 +1103,7 @@ func TestPackaging08DaemonRoutesRootAndChildSessionSourceLocators(t *testing.T) 
 	}
 }
 
-func TestPackaging09OrdinaryDaemonKeepsExplorerAndDoctorReadableWithUnownedSpoolFaults(t *testing.T) {
+func TestPackagingOrdinaryDaemonKeepsExplorerAndDoctorReadableWithUnownedSpoolFaults(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 
@@ -1197,7 +1197,7 @@ func TestPackaging09OrdinaryDaemonKeepsExplorerAndDoctorReadableWithUnownedSpool
 	}
 }
 
-func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSIGTERM(t *testing.T) {
+func TestPackagingOrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSIGTERM(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\npreview_bytes = 256\ninline_payload_bytes = 1024\n")
 
@@ -1368,7 +1368,7 @@ func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSI
 	}
 }
 
-func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLeak(t *testing.T) {
+func TestPackagingSubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLeak(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\ninline_payload_bytes = 131072\n")
 
@@ -1479,7 +1479,7 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	})
 }
 
-func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T) {
+func TestPackagingSubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 
@@ -1784,7 +1784,7 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 	scanner.AssertNoLeaksInDir(t, fx.env.DataDir)
 }
 
-func TestPackaging13InstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *testing.T) {
+func TestPackagingInstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 
@@ -1864,7 +1864,7 @@ func TestPackaging13InstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *tes
 	}
 }
 
-func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) {
+func TestPackagingOwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.writeFakeSystemctl(t, "exit 0")
 
@@ -1999,7 +1999,7 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 	}
 }
 
-func TestPackaging15DoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *testing.T) {
+func TestPackagingDoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 
@@ -2126,7 +2126,7 @@ func TestPackaging15DoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *
 	}
 }
 
-func TestPackaging16FailedOwnedServiceUninstallsWithoutRestartOnRollback(t *testing.T) {
+func TestPackagingFailedOwnedServiceUninstallsWithoutRestartOnRollback(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.writeFakeSystemctl(t, "exit 0")
 
@@ -2174,7 +2174,7 @@ func TestPackaging16FailedOwnedServiceUninstallsWithoutRestartOnRollback(t *test
 	}
 }
 
-func TestPackaging17ServiceFailureRollsBackNeverOverwritesConcurrentUserEdit(t *testing.T) {
+func TestPackagingServiceFailureRollsBackNeverOverwritesConcurrentUserEdit(t *testing.T) {
 	for _, concurrent := range []bool{false, true} {
 		fx := newPkgOpsFixture(t)
 		codexCfg := filepath.Join(fx.codexHome, "config.toml")
@@ -2225,7 +2225,7 @@ func TestPackaging17ServiceFailureRollsBackNeverOverwritesConcurrentUserEdit(t *
 	}
 }
 
-func TestPackaging18UnsupportedHostAndBoundedServiceProbeNeverPublishWiring(t *testing.T) {
+func TestPackagingUnsupportedHostAndBoundedServiceProbeNeverPublishWiring(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	testkit.WriteStubHookScript(t, filepath.Dir(fx.hostCodexExe), filepath.Base(fx.hostCodexExe), "#!/bin/sh\necho unsupported\n")
 	codexCfg := filepath.Join(fx.codexHome, "config.toml")
@@ -2254,7 +2254,7 @@ func TestPackaging18UnsupportedHostAndBoundedServiceProbeNeverPublishWiring(t *t
 	}
 }
 
-func TestPackaging19MultiHostCodexPiAgyInstallUninstallCoexistenceAndCanaries(t *testing.T) {
+func TestPackagingMultiHostCodexPiAgyInstallUninstallCoexistenceAndCanaries(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 	fx.writeFakeSystemctl(t, "exit 0")
@@ -2377,7 +2377,7 @@ func TestPackaging19MultiHostCodexPiAgyInstallUninstallCoexistenceAndCanaries(t 
 	}
 }
 
-func TestPackaging20PiFlatSessionDirAndFreshFirstTurnWorkOnFreshDaemonViaRealHook(t *testing.T) {
+func TestPackagingPiFlatSessionDirAndFreshFirstTurnWorkOnFreshDaemonViaRealHook(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 	fx.writeFakeSystemctl(t, "exit 0")

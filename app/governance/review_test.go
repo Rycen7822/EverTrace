@@ -3209,11 +3209,11 @@ func TestNegativeEvidenceReviewAndRevisionScopeACLRedactionAndIdempotency(t *tes
 			return err
 		}
 		if strings.Contains(payloadJSON, rawSecret) {
-			t.Fatalf("S04 leak: raw secret persisted verbatim in proposals.payload_json: %s", payloadJSON)
+			t.Fatalf("secret leak: raw secret persisted verbatim in proposals.payload_json: %s", payloadJSON)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("inspect proposal payload for S04 redaction: %v", err)
+		t.Fatalf("inspect proposal payload for secret redaction: %v", err)
 	}
 
 	replaySame, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{

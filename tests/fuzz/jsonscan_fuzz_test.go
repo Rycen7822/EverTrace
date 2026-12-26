@@ -19,7 +19,7 @@ func FuzzHostwireJsonscan(f *testing.F) {
 		f.Add(raw, "kind", 256)
 		f.Add(raw, "body", 64)
 	}
-	for _, s := range loadS04Inputs(f) {
+	for _, s := range loadDetectorCaseInputs(f) {
 		f.Add([]byte(s), "api_key", 128)
 	}
 	protectInputs, _, _ := loadProtectGoldenInputs(f)

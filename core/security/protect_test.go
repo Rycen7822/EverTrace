@@ -17,24 +17,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type s04DetectorCase struct {
+type detectorCase struct {
 	Name     string `json:"name"`
 	Input    string `json:"input"`
 	Redacted bool   `json:"redacted"`
 }
 
-func TestS04DetectorCasesFixture(t *testing.T) {
-	fixturePath := filepath.Join("..", "..", "fixtures", "capture", "s04", "detector_cases.json")
+func TestDetectorCasesFixture(t *testing.T) {
+	fixturePath := filepath.Join("..", "..", "fixtures", "security", "detector_cases.json")
 	raw, err := os.ReadFile(fixturePath)
 	if err != nil {
-		t.Fatalf("read s04 fixture %s: %v", fixturePath, err)
+		t.Fatalf("read detector fixture %s: %v", fixturePath, err)
 	}
-	var cases []s04DetectorCase
+	var cases []detectorCase
 	if err := json.Unmarshal(raw, &cases); err != nil {
-		t.Fatalf("unmarshal s04 fixture: %v", err)
+		t.Fatalf("unmarshal detector fixture: %v", err)
 	}
 	if len(cases) == 0 {
-		t.Fatalf("s04 fixture has no cases")
+		t.Fatalf("detector fixture has no cases")
 	}
 
 	var keyBytes [DeviceKeyLength]byte
@@ -128,7 +128,7 @@ type goldenProtectFixture struct {
 				TagHex    string `json:"tag_hex"`
 			} `json:"mcp_call_auth_tag"`
 		} `json:"device_key_tokens"`
-		S04Cases         []goldenProtectCase `json:"detector_cases_from_s04_fixture"`
+		DetectorCases    []goldenProtectCase `json:"detector_cases_from_s04_fixture"`
 		ExtendedCases    []goldenProtectCase `json:"extended_protect_cases"`
 		NonUTF8Cases     []goldenProtectCase `json:"non_utf8_protect_cases"`
 		TitleCases       []goldenTitleCase   `json:"sanitize_metadata_title_cases"`
@@ -137,11 +137,11 @@ type goldenProtectFixture struct {
 	} `json:"protect"`
 }
 
-func TestRustGoldenProtectVectorsIfPresent(t *testing.T) {
-	foundPath := filepath.Join("..", "..", "fixtures", "parity", "fts5_cjk_and_protect_golden.json")
+func TestGoldenProtectVectors(t *testing.T) {
+	foundPath := filepath.Join("..", "..", "fixtures", "golden", "fts5_cjk_and_protect_golden.json")
 	raw, err := os.ReadFile(foundPath)
 	if err != nil {
-		t.Skip("rust golden parity fixture not present in worktree")
+		t.Skip("golden protect fixture not present in worktree")
 	}
 
 	var fx goldenProtectFixture
@@ -175,7 +175,7 @@ func TestRustGoldenProtectVectorsIfPresent(t *testing.T) {
 		t.Fatalf("VerifyMCPCallAuthTag returned false for valid tag")
 	}
 
-	allProtect := append(append([]goldenProtectCase{}, fx.Protect.S04Cases...), fx.Protect.ExtendedCases...)
+	allProtect := append(append([]goldenProtectCase{}, fx.Protect.DetectorCases...), fx.Protect.ExtendedCases...)
 	allProtect = append(allProtect, fx.Protect.NonUTF8Cases...)
 	for _, tc := range allProtect {
 		t.Run("protect/"+tc.Name, func(t *testing.T) {

@@ -434,7 +434,7 @@ func TestNegativePairs_UnifiedSQLite_RevisionInvalidation_AndCap4096(t *testing.
 
 	_ = filepath.WalkDir(h.dataDir, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr == nil && !d.IsDir() && d.Name() == "vitality.sqlite" {
-			t.Errorf("Decision D8 violated: found forbidden sidecar file %s", p)
+			t.Errorf("found forbidden sidecar file %s", p)
 		}
 		return nil
 	})

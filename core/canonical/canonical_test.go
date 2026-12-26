@@ -228,8 +228,8 @@ func findParityVectorsPath() string {
 		}
 	}
 	candidates := []string{
-		filepath.Join("..", "..", "fixtures", "parity", "etc1_canonical_vectors.json"),
-		filepath.Join("fixtures", "parity", "etc1_canonical_vectors.json"),
+		filepath.Join("..", "..", "fixtures", "golden", "etc1_canonical_vectors.json"),
+		filepath.Join("fixtures", "golden", "etc1_canonical_vectors.json"),
 	}
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
@@ -239,10 +239,10 @@ func findParityVectorsPath() string {
 	return ""
 }
 
-func TestParityVectorsIfPresent(t *testing.T) {
+func TestCanonicalGoldenVectors(t *testing.T) {
 	path := findParityVectorsPath()
 	if path == "" {
-		t.Skip("fixtures/parity/etc1_canonical_vectors.json not present in workspace")
+		t.Skip("fixtures/golden/etc1_canonical_vectors.json not present in workspace")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {

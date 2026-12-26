@@ -127,7 +127,7 @@ Use a non-sensitive test project first. Do not treat recovery bundles as your on
 - `memory/` — LLM client, 5-stage derivation pipeline, forgetting, procedures, recall, and hybrid search (`llm`, `pipeline/{segment,synthesis,extract,distill,dream,textguard}`, `forgetting`, `procedure`, `recall`, `search`).
 - `app/` — application services, daemon, embedded WebUI, and CLI (`governance`, `ops`, `mcp`, `scheduler`, `web`, `daemon`, `cli`).
 - `tests/` — shared `testkit` harness plus smoke, e2e, fuzz, integration, and stress suites.
-- `config/` — full configuration example; `packaging/` — managed integration templates; `fixtures/` — test inputs & golden parity vectors; `docs/` — public user and contributor guides.
+- `config/` — full configuration example; `packaging/` — managed integration templates; `fixtures/` — test inputs & golden test vectors; `docs/` — public user and contributor guides.
 
 Local design archives under `docs/baseline/`, orchestration records under `.work/`, and agent instruction/state files are intentionally ignored. Do not force-add private notes, model credentials or runtime data.
 
