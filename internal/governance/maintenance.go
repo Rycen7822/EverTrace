@@ -1857,126 +1857,6 @@ func (s maintScopeInfo) isLocalToRepo(repoStr string, repoWorktrees, repoTasks m
 	}
 }
 
-type maintScopeJSON struct {
-	Kind         string `json:"kind"`
-	RepositoryID string `json:"repository_instance_id"`
-	WorktreeID   string `json:"worktree_instance_id"`
-	TaskID       string `json:"task_id"`
-}
-
-func (s maintScopeJSON) toScopeInfo() maintScopeInfo {
-	return maintScopeInfo{
-		kind:   s.Kind,
-		repoID: s.RepositoryID,
-		wtID:   s.WorktreeID,
-		taskID: s.TaskID,
-	}
-}
-
-type maintCoreScopeJSON struct {
-	Kind string `json:"kind"`
-	ID   string `json:"id"`
-}
-
-func (s maintCoreScopeJSON) toScopeInfo() maintScopeInfo {
-	return maintScopeInfo{
-		kind:   s.Kind,
-		repoID: s.ID,
-	}
-}
-
-type maintAtomPayloadRefs struct {
-	ParentRevisionID *string `json:"parent_revision_id"`
-	Value            struct {
-		CriticalRevisionRefs []string `json:"critical_revision_refs"`
-	} `json:"value"`
-	SourceObservationRefs   []string `json:"source_observation_refs"`
-	EvidenceRefs            []string `json:"evidence_refs"`
-	SupersedesRevisionRefs  []string `json:"supersedes_revision_refs"`
-	SupportsRevisionRefs    []string `json:"supports_revision_refs"`
-	ContradictsRevisionRefs []string `json:"contradicts_revision_refs"`
-}
-
-type maintProcPayloadRefs struct {
-	ParentRevisionID *string `json:"parent_revision_id"`
-	Draft            struct {
-		EvidenceRefs        []string `json:"evidence_refs"`
-		SupportRevisionRefs []string `json:"support_revision_refs"`
-	} `json:"draft"`
-	EvidenceRefs        []string `json:"evidence_refs"`
-	SupportRevisionRefs []string `json:"support_revision_refs"`
-}
-
-type maintCorePayloadRefs struct {
-	AtomRevisionID                 string   `json:"atom_revision_id"`
-	SupportContractRef             string   `json:"support_contract_ref"`
-	AuthorizationRevisionRefs      []string `json:"authorization_revision_refs"`
-	SupersedesMembershipRevisionID *string  `json:"supersedes_membership_revision_id"`
-	CreatedByAcceptanceRef         string   `json:"created_by_acceptance_ref"`
-}
-
-type maintSupportContractPayloadRefs struct {
-	SuccessorRef              string   `json:"successor_revision_or_membership_ref"`
-	SupportRevisionRefs       []string `json:"support_revision_refs"`
-	AuthorizationRevisionRefs []string `json:"authorization_revision_refs"`
-	DependencyRefs            []string `json:"dependency_refs"`
-}
-
-type maintProposalJSON struct {
-	TargetID *struct {
-		Kind string `json:"kind"`
-		ID   string `json:"id"`
-	} `json:"target_id"`
-	BaseRevisionID   *string  `json:"base_revision_id"`
-	EvidenceRefs     []string `json:"evidence_refs"`
-	SourceCohortRefs []string `json:"source_cohort_refs"`
-	Payload          struct {
-		Kind  string          `json:"kind"`
-		Value json.RawMessage `json:"value"`
-	} `json:"payload"`
-}
-
-type maintAtomDraftJSON struct {
-	Scope maintScopeJSON `json:"scope"`
-	Value struct {
-		CriticalRevisionRefs []string `json:"critical_revision_refs"`
-	} `json:"value"`
-	SourceObservationRefs   []string `json:"source_observation_refs"`
-	EvidenceRefs            []string `json:"evidence_refs"`
-	SupersedesRevisionRefs  []string `json:"supersedes_revision_refs"`
-	SupportsRevisionRefs    []string `json:"supports_revision_refs"`
-	ContradictsRevisionRefs []string `json:"contradicts_revision_refs"`
-}
-
-type maintAtomProposalValueJSON struct {
-	Operation          string               `json:"operation"`
-	Draft              *maintAtomDraftJSON  `json:"draft"`
-	MergedRevisionRefs []string             `json:"merged_revision_refs"`
-	Drafts             []maintAtomDraftJSON `json:"drafts"`
-}
-
-type maintProcDraftJSON struct {
-	Scope               maintScopeJSON `json:"scope"`
-	EvidenceRefs        []string       `json:"evidence_refs"`
-	SupportRevisionRefs []string       `json:"support_revision_refs"`
-}
-
-type maintProcProposalValueJSON struct {
-	Operation          string              `json:"operation"`
-	Draft              *maintProcDraftJSON `json:"draft"`
-	MergedRevisionRefs []string            `json:"merged_revision_refs"`
-}
-
-type maintCoreProposalValueJSON struct {
-	Action                    string             `json:"action"`
-	AtomRevisionID            string             `json:"atom_revision_id"`
-	CurrentAtomRevisionID     string             `json:"current_atom_revision_id"`
-	ReplacementAtomRevisionID string             `json:"replacement_atom_revision_id"`
-	LeftAtomRevisionID        string             `json:"left_atom_revision_id"`
-	RightAtomRevisionID       string             `json:"right_atom_revision_id"`
-	ScopeIdentity             maintCoreScopeJSON `json:"scope_identity"`
-}
-
 type maintRepoClosure struct {
 	repoWorktrees   map[string]struct{}
 	repoTasks       map[string]struct{}
@@ -2444,7 +2324,7 @@ func maintCountRepoDerivedGlobalDeps(
 		}
 		addDep(ent, parentRev)
 
-		var parsed maintAtomPayloadRefs
+		var parsed govAtomPayloadJSON
 		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
 			if parsed.ParentRevisionID != nil {
 				addDep(ent, *parsed.ParentRevisionID)
@@ -2486,7 +2366,7 @@ func maintCountRepoDerivedGlobalDeps(
 			addSeed(ent)
 		}
 
-		var parsed maintProcPayloadRefs
+		var parsed govProcedurePayloadJSON
 		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
 			if parsed.ParentRevisionID != nil {
 				addDep(ent, *parsed.ParentRevisionID)
@@ -2529,7 +2409,7 @@ func maintCountRepoDerivedGlobalDeps(
 		addDep(ent, atomRevID)
 		addDep(ent, scRef)
 
-		var parsed maintCorePayloadRefs
+		var parsed govCoreMembershipPayloadJSON
 		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
 			addDep(ent, parsed.AtomRevisionID)
 			addDep(ent, parsed.SupportContractRef)
@@ -2554,12 +2434,12 @@ func maintCountRepoDerivedGlobalDeps(
 		succRef := stmt.ColumnText(1)
 		raw := stmt.ColumnText(2)
 
-		var parsed maintSupportContractPayloadRefs
+		var parsed govSupportContractPayloadJSON
 		if raw != "" {
 			_ = json.Unmarshal([]byte(raw), &parsed)
 		}
 		if succRef == "" {
-			succRef = parsed.SuccessorRef
+			succRef = parsed.SuccessorRevisionOrMembershipRef
 		}
 
 		var targetEnt maintClosureEntity
@@ -2690,11 +2570,11 @@ func maintCountRepoDerivedGlobalDeps(
 		}
 		raw := stmt.ColumnText(10)
 
-		var parsed maintProposalJSON
+		var parsed govProposalPayloadJSON
 		hasParsed := raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil
 		if hasParsed {
-			if targetID == "" && parsed.TargetID != nil {
-				targetID = parsed.TargetID.ID
+			if targetID == "" {
+				targetID = parsed.targetIDString()
 			}
 			if baseRevID == "" && parsed.BaseRevisionID != nil {
 				baseRevID = *parsed.BaseRevisionID
@@ -2719,16 +2599,16 @@ func maintCountRepoDerivedGlobalDeps(
 			}
 			switch pKind {
 			case "atom":
-				var val maintAtomProposalValueJSON
+				var val govAtomProposalJSON
 				if json.Unmarshal(parsed.Payload.Value, &val) == nil {
 					if !refsClosure && hasAnyClosureRef(val.MergedRevisionRefs) {
 						refsClosure = true
 					}
-					checkAtomDraft := func(d *maintAtomDraftJSON) {
+					checkAtomDraft := func(d *govAtomDraftJSON) {
 						if d == nil {
 							return
 						}
-						sc := d.Scope.toScopeInfo()
+						sc := d.Scope.toMaintScopeInfo()
 						if sc.kind != "" {
 							resolvedScope = true
 							if sc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
@@ -2768,13 +2648,13 @@ func maintCountRepoDerivedGlobalDeps(
 				}
 
 			case "procedure":
-				var val maintProcProposalValueJSON
+				var val govProcedureProposalJSON
 				if json.Unmarshal(parsed.Payload.Value, &val) == nil {
 					if !refsClosure && hasAnyClosureRef(val.MergedRevisionRefs) {
 						refsClosure = true
 					}
 					if val.Draft != nil {
-						sc := val.Draft.Scope.toScopeInfo()
+						sc := val.Draft.Scope.toMaintScopeInfo()
 						if sc.kind != "" {
 							resolvedScope = true
 							if sc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
@@ -2805,9 +2685,9 @@ func maintCountRepoDerivedGlobalDeps(
 				}
 
 			case "core_membership":
-				var val maintCoreProposalValueJSON
+				var val govCoreMembershipPropJSON
 				if json.Unmarshal(parsed.Payload.Value, &val) == nil {
-					sc := val.ScopeIdentity.toScopeInfo()
+					sc := val.ScopeIdentity.toMaintScopeInfo()
 					if sc.kind != "" {
 						resolvedScope = true
 						if sc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
@@ -2874,29 +2754,7 @@ func maintListActiveInventoryJobs(conn *sqlite3.Conn, repoID string) ([]store.Jo
 		WHERE kind = ? AND state IN ('queued', 'leased') AND substr(target_revision, 1, ?) = ?
 		ORDER BY updated_seq DESC, job_id DESC
 	`, func(stmt *sqlite3.Stmt) (store.Job, error) {
-		j := store.Job{
-			JobID:             stmt.ColumnText(0),
-			IdempotencyKey:    stmt.ColumnText(1),
-			Kind:              stmt.ColumnText(2),
-			TargetRevision:    stmt.ColumnText(3),
-			TargetWatermark:   stmt.ColumnInt64(4),
-			TargetGeneration:  stmt.ColumnInt64(5),
-			AlgorithmRevision: stmt.ColumnText(6),
-			ModelID:           govNullText(stmt, 7),
-			Priority:          stmt.ColumnInt64(8),
-			State:             stmt.ColumnText(9),
-			Attempt:           stmt.ColumnInt64(10),
-			LeaseUntilUS:      govNullInt64(stmt, 11),
-			BackoffUntilUS:    govNullInt64(stmt, 12),
-			BudgetJSON:        stmt.ColumnText(14),
-			TerminalJSON:      govNullText(stmt, 15),
-			OccurredAtUS:      stmt.ColumnInt64(16),
-			UpdatedSeq:        stmt.ColumnInt64(17),
-		}
-		if blob := stmt.ColumnRawBlob(13); len(blob) == 32 {
-			copy(j.ConfigHash[:], blob)
-		}
-		return j, nil
+		return store.ScanJob(stmt), nil
 	}, opsJobKindCapabilityInventory, len(repoID)+1, repoID+"@")
 }
 

@@ -10,166 +10,61 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
 )
 
-// --- Generic SQLite Query / Bind / Scan Helpers ---
+// --- Generic SQLite Query / Bind / Scan Helpers (backed by internal/sqliteutil) ---
 
-func opsBindArgs(stmt *sqlite3.Stmt, args []any) error {
-	for i, arg := range args {
-		idx := i + 1
-		switch v := arg.(type) {
-		case nil:
-			stmt.BindNull(idx)
-		case string:
-			stmt.BindText(idx, v)
-		case *string:
-			if v == nil {
-				stmt.BindNull(idx)
-			} else {
-				stmt.BindText(idx, *v)
-			}
-		case int:
-			stmt.BindInt64(idx, int64(v))
-		case int64:
-			stmt.BindInt64(idx, v)
-		case uint64:
-			stmt.BindInt64(idx, int64(v))
-		case bool:
-			if v {
-				stmt.BindInt64(idx, 1)
-			} else {
-				stmt.BindInt64(idx, 0)
-			}
-		case []byte:
-			stmt.BindBlob(idx, v)
-		default:
-			return fmt.Errorf("governance: unsupported SQL bind type %T", arg)
-		}
-	}
-	return nil
-}
-
-func opsPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(n*2 - 1)
-	for i := 0; i < n; i++ {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		b.WriteByte('?')
-	}
-	return b.String()
-}
+func opsPlaceholders(n int) string { return sqliteutil.Placeholders(n) }
 
 func opsExecSQL(conn *sqlite3.Conn, query string, args ...any) error {
-	stmt, _, err := conn.Prepare(query)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	if err := opsBindArgs(stmt, args); err != nil {
-		return err
-	}
-	return stmt.Exec()
+	return sqliteutil.Exec(conn, query, args...)
 }
 
 func govForEachRow(conn *sqlite3.Conn, query string, fn func(*sqlite3.Stmt) error, args ...any) error {
-	stmt, _, err := conn.Prepare(query)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	if err := opsBindArgs(stmt, args); err != nil {
-		return err
-	}
-	for stmt.Step() {
-		if err := fn(stmt); err != nil {
-			return err
-		}
-	}
-	return stmt.Err()
+	return sqliteutil.ForEach(conn, query, fn, args...)
 }
 
 func govQueryRow[T any](conn *sqlite3.Conn, query string, scan func(*sqlite3.Stmt) (T, error), args ...any) (T, error) {
-	var zero T
-	stmt, _, err := conn.Prepare(query)
-	if err != nil {
-		return zero, err
-	}
-	defer stmt.Close()
-	if err := opsBindArgs(stmt, args); err != nil {
-		return zero, err
-	}
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return zero, err
-		}
+	v, err := sqliteutil.QueryOne(conn, query, scan, args...)
+	if errors.Is(err, sqliteutil.ErrNotFound) {
+		var zero T
 		return zero, store.ErrNotFound
 	}
-	return scan(stmt)
+	return v, err
 }
 
 func govQueryAll[T any](conn *sqlite3.Conn, query string, scan func(*sqlite3.Stmt) (T, error), args ...any) ([]T, error) {
-	out := make([]T, 0)
-	err := govForEachRow(conn, query, func(stmt *sqlite3.Stmt) error {
-		v, err := scan(stmt)
-		if err != nil {
-			return err
-		}
-		out = append(out, v)
-		return nil
-	}, args...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	return sqliteutil.QueryAll(conn, query, scan, args...)
 }
 
 func govExists(conn *sqlite3.Conn, query string, args ...any) (bool, error) {
-	_, err := govQueryRow(conn, query, func(*sqlite3.Stmt) (struct{}, error) { return struct{}{}, nil }, args...)
-	if err == store.ErrNotFound {
+	_, err := sqliteutil.QueryOne(conn, query, func(*sqlite3.Stmt) (struct{}, error) { return struct{}{}, nil }, args...)
+	if errors.Is(err, sqliteutil.ErrNotFound) {
 		return false, nil
 	}
 	return err == nil, err
 }
 
 func opsQuerySingleInt64(conn *sqlite3.Conn, query string, args ...any) (int64, error) {
-	v, err := govQueryRow(conn, query, func(stmt *sqlite3.Stmt) (int64, error) {
-		return stmt.ColumnInt64(0), nil
-	}, args...)
-	if err == store.ErrNotFound {
+	v, err := sqliteutil.QuerySingleInt64(conn, query, args...)
+	if errors.Is(err, sqliteutil.ErrNotFound) {
 		return 0, nil
 	}
 	return v, err
 }
 
 func opsQueryStrings(conn *sqlite3.Conn, query string, args ...any) ([]string, error) {
-	return govQueryAll(conn, query, func(stmt *sqlite3.Stmt) (string, error) {
+	return sqliteutil.QueryAll(conn, query, func(stmt *sqlite3.Stmt) (string, error) {
 		return stmt.ColumnText(0), nil
 	}, args...)
 }
 
-func govNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnText(col)
-	return &v
-}
-
-func govNullInt64(stmt *sqlite3.Stmt, col int) *int64 {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnInt64(col)
-	return &v
-}
+func govNullText(stmt *sqlite3.Stmt, col int) *string  { return sqliteutil.ScanNullText(stmt, col) }
+func govNullInt64(stmt *sqlite3.Stmt, col int) *int64 { return sqliteutil.ScanNullInt64(stmt, col) }
 
 func govDecodeStrict[T any](raw, label string) (T, error) {
 	var out T
@@ -353,30 +248,37 @@ func revHasFailedJob(r store.Reader) (bool, error) {
 	return govExists(r.Conn(), `SELECT 1 FROM jobs WHERE state = 'failed' LIMIT 1`)
 }
 
-func revFindAuditByRequestID(r store.Reader, requestID string) (*store.GovernanceAuditEvent, error) {
-	ev, err := govQueryRow(r.Conn(), `
-		SELECT audit_id, request_id, actor, action, target_kind, target_id,
-		       review_digest, occurred_at_us, updated_seq, payload_json
-		FROM governance_audit_events
-		WHERE request_id = ?
-	`, func(stmt *sqlite3.Stmt) (store.GovernanceAuditEvent, error) {
-		return store.GovernanceAuditEvent{
-			AuditID:      stmt.ColumnText(0),
-			RequestID:    stmt.ColumnText(1),
-			Actor:        stmt.ColumnText(2),
-			Action:       stmt.ColumnText(3),
-			TargetKind:   stmt.ColumnText(4),
-			TargetID:     stmt.ColumnText(5),
-			ReviewDigest: govNullText(stmt, 6),
-			OccurredAtUS: stmt.ColumnInt64(7),
-			UpdatedSeq:   stmt.ColumnInt64(8),
-			PayloadJSON:  stmt.ColumnText(9),
-		}, nil
-	}, requestID)
-	if err != nil {
-		return nil, err
+type govStoreGetter interface {
+	GetAtomByRef(revOrID string) (*store.Atom, error)
+	GetCurrentAtom(atomID string) (*store.Atom, error)
+	GetProcedureByRef(revOrID string) (*store.Procedure, error)
+	GetCurrentProcedure(procedureID string) (*store.Procedure, error)
+	GetProposalByRef(revOrID string) (*store.Proposal, error)
+	GetCoreMembershipByRef(revOrID string) (*store.CoreMembership, error)
+	GetCurrentWorktree(worktreeID string) (*store.Worktree, error)
+	GetCurrentTask(taskID string) (*store.Task, error)
+	GetGovernanceAuditByRequestID(requestID string) (*store.GovernanceAuditEvent, error)
+}
+
+var (
+	_ govStoreGetter = (*store.ReadTx)(nil)
+	_ govStoreGetter = (*store.Tx)(nil)
+)
+
+func govStoreReader(r store.Reader) (govStoreGetter, bool) {
+	if r == nil {
+		return nil, false
 	}
-	return &ev, nil
+	g, ok := r.(govStoreGetter)
+	return g, ok
+}
+
+func revFindAuditByRequestID(r store.Reader, requestID string) (*store.GovernanceAuditEvent, error) {
+	g, ok := govStoreReader(r)
+	if !ok {
+		return nil, store.ErrNotFound
+	}
+	return g.GetGovernanceAuditByRequestID(requestID)
 }
 
 func govInsertAuditEvent(

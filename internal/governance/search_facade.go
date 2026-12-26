@@ -610,7 +610,7 @@ func (s *OpsService) sfFilterAuthorizedCandidates(
 					continue
 				}
 			}
-			meta, err := sfInspectCandidateInStore(conn, cand, tombstones)
+			meta, err := sfInspectCandidateInStore(rx, cand, tombstones)
 			if err != nil {
 				return err
 			}
@@ -739,7 +739,7 @@ type sfCandidateAuthInfo struct {
 // and collects its direct repo, worktree, and task scope refs for batched
 // store.ResolveWorktreeReposBatch / store.ResolveTaskScopeClosures resolution.
 func sfInspectCandidateInStore(
-	conn *sqlite3.Conn,
+	rx *store.ReadTx,
 	cand HumanSearchCandidate,
 	tombstones *govTombstoneSets,
 ) (sfCandidateAuthInfo, error) {
@@ -749,7 +749,7 @@ func sfInspectCandidateInStore(
 	if cand.RowVariant == SearchVariantEvidenceSurface {
 		var ok bool
 		var err error
-		obj, ok, err = expQuerySourceRecord(conn, cand.SourceRef)
+		obj, ok, err = expQuerySourceRecord(rx, cand.SourceRef)
 		if err != nil {
 			return out, err
 		}
@@ -762,9 +762,9 @@ func sfInspectCandidateInStore(
 			targetRef = cand.SourceRef
 		}
 		var err error
-		obj, err = expLookupAnyObject(conn, targetRef)
+		obj, err = expLookupAnyObject(rx, targetRef)
 		if err != nil && cand.SourceRef != "" && cand.SourceRef != targetRef {
-			obj, err = expLookupAnyObject(conn, cand.SourceRef)
+			obj, err = expLookupAnyObject(rx, cand.SourceRef)
 		}
 		if err != nil {
 			return out, nil
@@ -784,7 +784,7 @@ func sfInspectCandidateInStore(
 		}
 	}
 	if cand.RowVariant != SearchVariantEvidenceSurface {
-		suppHits, err := opsQueryStrings(conn, `
+		suppHits, err := opsQueryStrings(rx.Conn(), `
 			SELECT DISTINCT sr.suppression_ref_hash
 			FROM relations rel
 			JOIN source_records sr ON sr.source_observation_id = rel.target_id

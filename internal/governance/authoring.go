@@ -4,13 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"slices"
 	"strings"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
-	"github.com/ncruces/go-sqlite3"
 )
 
 // HumanCreationKind is the Web authoring atom kind ("constraint" or "claim").
@@ -146,34 +146,38 @@ func (s *ReviewService) revCheckCreationScopeTx(ctx context.Context, r store.Rea
 		if err != nil || !ok {
 			return ok, reason, err
 		}
-		type wtRow struct{ repoID, lifecycle string }
-		wt, err := govQueryRow(r.Conn(), `SELECT repository_id, lifecycle FROM worktrees WHERE worktree_id = ? AND is_current = 1`, func(stmt *sqlite3.Stmt) (wtRow, error) {
-			return wtRow{repoID: stmt.ColumnText(0), lifecycle: stmt.ColumnText(1)}, nil
-		}, scope.WorktreeID.String())
-		if err == store.ErrNotFound {
+		g, hasGetter := govStoreReader(r)
+		if !hasGetter {
+			return false, "worktree_not_found", nil
+		}
+		wt, err := g.GetCurrentWorktree(scope.WorktreeID.String())
+		if errors.Is(err, store.ErrNotFound) {
 			return false, "worktree_not_found", nil
 		}
 		if err != nil {
 			return false, "", err
 		}
-		if wt.repoID != scope.RepositoryID.String() {
+		if wt.RepositoryID != scope.RepositoryID.String() {
 			return false, "worktree_repository_mismatch", nil
 		}
-		if wt.lifecycle == "removed" || wt.lifecycle == "pruned" {
+		if wt.Lifecycle == "removed" || wt.Lifecycle == "pruned" {
 			return false, "worktree_inactive", nil
 		}
 		return true, "", nil
 	case model.ScopeTask:
-		lc, err := govQueryRow(r.Conn(), `SELECT lifecycle FROM tasks WHERE task_id = ? AND is_current = 1`, func(stmt *sqlite3.Stmt) (string, error) {
-			return stmt.ColumnText(0), nil
-		}, scope.TaskID.String())
-		if err == store.ErrNotFound {
+		g, hasGetter := govStoreReader(r)
+		if !hasGetter {
+			return false, "task_not_found", nil
+		}
+		task, err := g.GetCurrentTask(scope.TaskID.String())
+		if errors.Is(err, store.ErrNotFound) {
 			return false, "task_not_found", nil
 		}
 		if err != nil {
 			return false, "", err
 		}
-		if lc == "completed" || lc == "abandoned" || lc == "merged" || lc == "closed" {
+		if task.Lifecycle == "completed" || task.Lifecycle == "abandoned" ||
+			task.Lifecycle == "merged" || task.Lifecycle == "closed" {
 			return false, "task_terminal", nil
 		}
 		ok, err := s.revCanAccessScope(ctx, r, scope)
