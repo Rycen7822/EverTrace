@@ -580,6 +580,7 @@ func (s *OpsService) sfFilterAuthorizedCandidates(
 
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		conn := rx.Conn()
+		var allWts, allTasks []string
 		for i, cand := range candidates {
 			if allowedStateRevs != nil {
 				if _, ok := allowedStateRevs[cand.CandidateID]; !ok {
@@ -614,7 +615,67 @@ func (s *OpsService) sfFilterAuthorizedCandidates(
 				return err
 			}
 			metas[i] = meta
-			for _, rid := range meta.repoIDs {
+			if meta.found {
+				allWts = append(allWts, meta.wtIDs...)
+				allTasks = append(allTasks, meta.taskIDs...)
+			}
+		}
+
+		wtReposByID, err := rx.ResolveWorktreeReposBatch(ctx, allWts)
+		if err != nil {
+			return err
+		}
+		taskClosures, err := rx.ResolveTaskScopeClosures(ctx, allTasks)
+		if err != nil {
+			return err
+		}
+		hasPurged := len(tombstones.purgedRepos) > 0
+
+		for i := range metas {
+			if !metas[i].found {
+				continue
+			}
+			repoStrSet := make(map[string]struct{}, len(metas[i].rawRepos))
+			for _, rs := range metas[i].rawRepos {
+				repoStrSet[rs] = struct{}{}
+			}
+			for _, wt := range metas[i].wtIDs {
+				for _, wr := range wtReposByID[wt] {
+					repoStrSet[wr] = struct{}{}
+				}
+			}
+			unresolvedBlocked := false
+			for _, tid := range metas[i].taskIDs {
+				cl := taskClosures[tid]
+				if hasPurged && len(cl.StrictUnresolvedWorktrees) > 0 {
+					unresolvedBlocked = true
+					break
+				}
+				for _, tr := range cl.Repos {
+					repoStrSet[tr] = struct{}{}
+				}
+			}
+			if unresolvedBlocked {
+				metas[i].found = false
+				continue
+			}
+			repoIDs := make([]model.RepositoryID, 0, len(repoStrSet))
+			parseFailed := false
+			for rs := range repoStrSet {
+				rid, parseErr := model.ParseRepositoryID(rs)
+				if parseErr != nil {
+					parseFailed = true
+					break
+				}
+				repoIDs = append(repoIDs, rid)
+			}
+			if parseFailed {
+				metas[i].found = false
+				continue
+			}
+			slices.Sort(repoIDs)
+			metas[i].repoIDs = repoIDs
+			for _, rid := range repoIDs {
 				repoSet[rid] = struct{}{}
 			}
 		}
@@ -667,26 +728,22 @@ type sfCandidateAuthInfo struct {
 	found      bool
 	deleted    bool
 	suppressed bool
+	rawRepos   []string
+	wtIDs      []string
+	taskIDs    []string
 	repoIDs    []model.RepositoryID
 }
 
 // sfInspectCandidateInStore verifies the candidate exists in the authoritative
-// store tables (fail-closed) and extracts its controlling repository IDs while
-// checking object_deletions and suppression_hashes.
+// store tables (fail-closed), checks object_deletions and suppression_hashes,
+// and collects its direct repo, worktree, and task scope refs for batched
+// store.ResolveWorktreeReposBatch / store.ResolveTaskScopeClosures resolution.
 func sfInspectCandidateInStore(
 	conn *sqlite3.Conn,
 	cand HumanSearchCandidate,
 	tombstones *govTombstoneSets,
 ) (sfCandidateAuthInfo, error) {
 	var out sfCandidateAuthInfo
-
-	repoStrSet := make(map[string]struct{})
-	addRepo := func(r *string) {
-		if r != nil && *r != "" {
-			repoStrSet[*r] = struct{}{}
-		}
-	}
-	addRepo(cand.RepositoryID)
 
 	var obj expObject
 	if cand.RowVariant == SearchVariantEvidenceSurface {
@@ -747,76 +804,17 @@ func sfInspectCandidateInStore(
 	}
 
 	out.found = true
-	addRepo(obj.RepositoryID)
-	wtSeen := make(map[string]struct{}, 2)
-	for _, wt := range []*string{obj.WorktreeID, cand.WorktreeID} {
-		if wt == nil || *wt == "" {
-			continue
-		}
-		if _, dup := wtSeen[*wt]; dup {
-			continue
-		}
-		wtSeen[*wt] = struct{}{}
-		wtRepos, err := opsQueryStrings(conn, `SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`, *wt)
-		if err != nil {
-			return out, err
-		}
-		for _, wr := range wtRepos {
-			repoStrSet[wr] = struct{}{}
+	appendOpt := func(dst *[]string, v *string) {
+		if v != nil && *v != "" {
+			*dst = append(*dst, *v)
 		}
 	}
-	taskSeen := make(map[string]struct{}, 2)
-	for _, tid := range []*string{obj.TaskID, cand.TaskID} {
-		if tid == nil || *tid == "" {
-			continue
-		}
-		if _, dup := taskSeen[*tid]; dup {
-			continue
-		}
-		taskSeen[*tid] = struct{}{}
-		tRepos, err := opsQueryStrings(conn, `
-			SELECT DISTINCT repository_id FROM workstreams WHERE task_id = ? AND repository_id IS NOT NULL
-			UNION
-			SELECT DISTINCT repository_id FROM work_episodes WHERE task_id = ? AND repository_id IS NOT NULL
-			UNION
-			SELECT DISTINCT repository_id FROM work_attempts WHERE task_id = ? AND repository_id IS NOT NULL
-			UNION
-			SELECT DISTINCT repository_id FROM work_bindings WHERE primary_task_id = ? AND repository_id IS NOT NULL
-		`, *tid, *tid, *tid, *tid)
-		if err != nil {
-			return out, err
-		}
-		for _, tr := range tRepos {
-			repoStrSet[tr] = struct{}{}
-		}
-		taskPayloads, err := opsQueryStrings(conn, `SELECT payload_json FROM tasks WHERE task_id = ?`, *tid)
-		if err != nil {
-			return out, err
-		}
-		for _, raw := range taskPayloads {
-			var tp struct {
-				ScopeMemberships []struct {
-					RepositoryInstanceID *string `json:"repository_instance_id"`
-				} `json:"scope_memberships"`
-			}
-			if json.Unmarshal([]byte(raw), &tp) == nil {
-				for _, sm := range tp.ScopeMemberships {
-					addRepo(sm.RepositoryInstanceID)
-				}
-			}
-		}
-	}
-
-	out.repoIDs = make([]model.RepositoryID, 0, len(repoStrSet))
-	for rs := range repoStrSet {
-		rid, parseErr := model.ParseRepositoryID(rs)
-		if parseErr != nil {
-			out.found = false
-			return out, nil
-		}
-		out.repoIDs = append(out.repoIDs, rid)
-	}
-	slices.Sort(out.repoIDs)
+	appendOpt(&out.rawRepos, cand.RepositoryID)
+	appendOpt(&out.rawRepos, obj.RepositoryID)
+	appendOpt(&out.wtIDs, obj.WorktreeID)
+	appendOpt(&out.wtIDs, cand.WorktreeID)
+	appendOpt(&out.taskIDs, obj.TaskID)
+	appendOpt(&out.taskIDs, cand.TaskID)
 	return out, nil
 }
 

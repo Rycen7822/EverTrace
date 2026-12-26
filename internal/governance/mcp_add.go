@@ -1334,14 +1334,11 @@ func (s *ReviewService) revCanAccessRepoWorktreeTx(
 				return ok, err
 			}
 		}
-		wtRepos, err := opsQueryStrings(
-			r.Conn(),
-			`SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`,
-			wid.String(),
-		)
+		wtReposByID, err := store.ResolveWorktreeReposBatch(ctx, r, []string{wid.String()})
 		if err != nil {
 			return false, err
 		}
+		wtRepos := wtReposByID[wid.String()]
 		if resolvedRepo == nil && len(wtRepos) == 0 {
 			return false, nil
 		}
@@ -1377,68 +1374,71 @@ func (s *ReviewService) revCanAccessWorkTaskTx(
 		return ok, err
 	}
 
+	closures, err := store.ResolveTaskScopeClosures(ctx, r, []string{task.TaskID})
+	if err != nil {
+		return false, err
+	}
+	cl := closures[task.TaskID]
+	if len(cl.StrictUnresolvedWorktrees) > 0 {
+		return false, nil
+	}
+	for _, rs := range cl.Repos {
+		rid, parseErr := model.ParseRepositoryID(rs)
+		if parseErr != nil {
+			return false, nil
+		}
+		if ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(rid)); err != nil || !ok {
+			return ok, err
+		}
+	}
+	if len(cl.Worktrees) > 0 {
+		wtReposByID, err := store.ResolveWorktreeReposBatch(ctx, r, cl.Worktrees)
+		if err != nil {
+			return false, err
+		}
+		for _, ws := range cl.Worktrees {
+			wid, parseErr := model.ParseWorktreeID(ws)
+			if parseErr != nil {
+				return false, nil
+			}
+			wtRepos := wtReposByID[ws]
+			if len(wtRepos) == 0 {
+				wtScope := model.Scope{Kind: model.ScopeWorktree, WorktreeID: wid}
+				if ok, err := s.revCanAccessScope(ctx, r, wtScope); err != nil || !ok {
+					return ok, err
+				}
+				continue
+			}
+			for _, rs := range wtRepos {
+				rid, parseErr := model.ParseRepositoryID(rs)
+				if parseErr != nil {
+					return false, nil
+				}
+				if ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(rid)); err != nil || !ok {
+					return ok, err
+				}
+				if ok, err := s.revCanAccessScope(ctx, r, model.WorktreeScope(rid, wid)); err != nil || !ok {
+					return ok, err
+				}
+			}
+		}
+	}
+
+	// Unique check beyond store.ResolveTaskScopeClosures: validate request_root_refs.
 	type repoWtPair struct {
 		repoID *string
 		wtID   *string
 	}
-	pairs, err := govQueryAll(r.Conn(), `
-		SELECT repository_id, worktree_id FROM workstreams WHERE task_id = ?
-		UNION
-		SELECT repository_id, worktree_id FROM work_episodes WHERE task_id = ?
-		UNION
-		SELECT repository_id, worktree_id FROM work_attempts WHERE task_id = ?
-		UNION
-		SELECT repository_id, worktree_id FROM work_bindings WHERE primary_task_id = ?
-	`, func(stmt *sqlite3.Stmt) (repoWtPair, error) {
-		return repoWtPair{
-			repoID: govNullText(stmt, 0),
-			wtID:   govNullText(stmt, 1),
-		}, nil
-	}, task.TaskID, task.TaskID, task.TaskID, task.TaskID)
-	if err != nil {
-		return false, err
-	}
-	for _, p := range pairs {
-		if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, p.repoID, p.wtID); err != nil || !ok {
-			return ok, err
-		}
-	}
-
 	taskPayloads, err := opsQueryStrings(r.Conn(), `SELECT payload_json FROM tasks WHERE task_id = ?`, task.TaskID)
 	if err != nil {
 		return false, err
 	}
 	for _, raw := range taskPayloads {
 		var tp struct {
-			ScopeMemberships []struct {
-				RepositoryInstanceID *string  `json:"repository_instance_id"`
-				RepositoryID         *string  `json:"repository_id"`
-				WorktreeInstanceID   *string  `json:"worktree_instance_id"`
-				WorktreeID           *string  `json:"worktree_id"`
-				WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
-			} `json:"scope_memberships"`
 			RequestRootRefs []string `json:"request_root_refs"`
 		}
 		if json.Unmarshal([]byte(raw), &tp) != nil {
 			continue
-		}
-		for _, sm := range tp.ScopeMemberships {
-			repoID := sm.RepositoryInstanceID
-			if repoID == nil || *repoID == "" {
-				repoID = sm.RepositoryID
-			}
-			if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, repoID, sm.WorktreeInstanceID); err != nil || !ok {
-				return ok, err
-			}
-			if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, repoID, sm.WorktreeID); err != nil || !ok {
-				return ok, err
-			}
-			for _, wt := range sm.WorktreeInstanceIDs {
-				wtCopy := wt
-				if ok, err := s.revCanAccessRepoWorktreeTx(ctx, r, repoID, &wtCopy); err != nil || !ok {
-					return ok, err
-				}
-			}
 		}
 		for _, ref := range tp.RequestRootRefs {
 			row, rErr := govQueryRow(r.Conn(), `

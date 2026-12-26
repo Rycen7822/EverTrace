@@ -131,6 +131,23 @@ func (s *OpsService) SetConfig(cfg *config.EffectiveConfig) {
 	s.mu.Unlock()
 }
 
+// SetConfigManager binds or replaces the live config.Manager so ConfigStatus
+// and activeConfig observe hot-reloaded configs and pending restart hashes
+// without reconstructing OpsService. Calls mgr.Admit() before acquiring s.mu
+// to preserve the cfgMgr.admission -> OpsService.mu lock order.
+func (s *OpsService) SetConfigManager(mgr *config.Manager) {
+	var admitted *config.EffectiveConfig
+	if mgr != nil {
+		admitted = mgr.Admit()
+	}
+	s.mu.Lock()
+	s.cfgMgr = mgr
+	if admitted != nil {
+		s.cfg = admitted
+	}
+	s.mu.Unlock()
+}
+
 // SetRuntimeSnapshot updates the active ETRUN001 runtime snapshot metadata.
 func (s *OpsService) SetRuntimeSnapshot(snap *hostwire.RuntimeSnapshot) {
 	s.mu.Lock()
@@ -377,17 +394,30 @@ type opsStoreGateAdapter struct {
 	clock func() time.Time
 }
 
-func (a *opsStoreGateAdapter) LoadRepositoryGateState(ctx context.Context, ids []model.RepositoryID) (map[model.RepositoryID]repo.RepositoryGateState, error) {
+func (a *opsStoreGateAdapter) LoadRepositoryGateState(
+	ctx context.Context,
+	ids []model.RepositoryID,
+) (map[model.RepositoryID]repo.RepositoryGateState, error) {
 	out := make(map[model.RepositoryID]repo.RepositoryGateState, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rawIDs := make([]string, len(ids))
+	for i, id := range ids {
+		rawIDs[i] = id.String()
+	}
 	err := a.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		states, err := rx.GetRepositoryGateStates(rawIDs)
+		if err != nil {
+			return err
+		}
 		for _, id := range ids {
-			purged, err := rx.IsRepositoryPurged(id.String())
-			if err != nil {
-				return err
+			st, ok := states[id.String()]
+			if !ok {
+				continue
 			}
-			r, err := rx.GetRepository(id.String())
-			if errors.Is(err, store.ErrNotFound) {
-				if purged {
+			if st.Repository == nil {
+				if st.Purged {
 					out[id] = repo.RepositoryGateState{
 						Repository: repo.RepositoryInstance{RepositoryID: id},
 						Purged:     true,
@@ -395,9 +425,7 @@ func (a *opsStoreGateAdapter) LoadRepositoryGateState(ctx context.Context, ids [
 				}
 				continue
 			}
-			if err != nil {
-				return err
-			}
+			r := st.Repository
 			inst := repo.RepositoryInstance{
 				RepositoryID:       id,
 				RepositoryRevision: uint32(max(r.RepositoryRevision, 1)),
@@ -422,7 +450,7 @@ func (a *opsStoreGateAdapter) LoadRepositoryGateState(ctx context.Context, ids [
 			}
 			out[id] = repo.RepositoryGateState{
 				Repository: inst,
-				Purged:     purged,
+				Purged:     st.Purged,
 			}
 		}
 		return nil
@@ -435,27 +463,8 @@ func (a *opsStoreGateAdapter) MarkTrustRevoked(ctx context.Context, repoID model
 		recordedAtUs = a.clock().UnixMicro()
 	}
 	return a.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		purged, err := tx.IsRepositoryPurged(repoID.String())
-		if err != nil || purged {
-			return err
-		}
-		r, err := tx.GetRepository(repoID.String())
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if r.TrustRevoked {
-			return nil
-		}
-		prev := r.RepositoryRevision
-		r.PredecessorRevision = &prev
-		r.RepositoryRevision = prev + 1
-		r.TrustRevoked = true
-		r.RecordedAtUS = recordedAtUs
-		r.UpdatedSeq = tx.Seq()
-		return tx.UpsertRepository(*r)
+		_, err := tx.MarkRepositoryTrustRevoked(repoID.String(), recordedAtUs)
+		return err
 	})
 }
 

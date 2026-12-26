@@ -2681,11 +2681,11 @@ func (c *revTestStrictTxAccessChecker) CanAccessRepositoryInTx(_ context.Context
 		c.onInTx(r)
 	}
 	// Query directly on the caller's already-open transaction connection (ZERO nested WithReadTx).
-	purged, err := revIsRepoPurged(r, repoID)
+	states, err := store.GetRepositoryGateStates(r, []string{repoID.String()})
 	if err != nil {
 		return false, err
 	}
-	return !purged, nil
+	return !states[repoID.String()].Purged, nil
 }
 
 func (c *revTestStrictTxAccessChecker) CanAccessScopeInTx(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {

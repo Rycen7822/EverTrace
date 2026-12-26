@@ -345,28 +345,8 @@ func revGetFrontier(r store.Reader) (uint64, error) {
 	return uint64(v), nil
 }
 
-func revIsRepoPurged(r store.Reader, repoID model.RepositoryID) (bool, error) {
-	return govExists(r.Conn(), `SELECT 1 FROM scope_purges WHERE repository_id = ? LIMIT 1`, repoID.String())
-}
-
-func revGetRepoFlags(r store.Reader, repoID model.RepositoryID) (userDisabled, trustRevoked, found bool, err error) {
-	type flags struct {
-		disabled, revoked bool
-	}
-	f, err := govQueryRow(r.Conn(), `SELECT user_disabled, trust_revoked FROM repositories WHERE repository_id = ?`, func(stmt *sqlite3.Stmt) (flags, error) {
-		return flags{disabled: stmt.ColumnInt64(0) != 0, revoked: stmt.ColumnInt64(1) != 0}, nil
-	}, repoID.String())
-	if err == store.ErrNotFound {
-		return false, false, false, nil
-	}
-	if err != nil {
-		return false, false, false, err
-	}
-	return f.disabled, f.revoked, true, nil
-}
-
 func revIsObjectDeleted(r store.Reader, targetKind, targetID string) (bool, error) {
-	return govExists(r.Conn(), `SELECT 1 FROM object_deletions WHERE target_kind = ? AND target_id = ? LIMIT 1`, targetKind, targetID)
+	return store.IsObjectDeleted(r, targetKind, targetID)
 }
 
 func revHasFailedJob(r store.Reader) (bool, error) {

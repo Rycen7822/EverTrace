@@ -119,21 +119,18 @@ func (s *ReviewService) revCheckCreationScopeTx(ctx context.Context, r store.Rea
 	case model.ScopeGlobal:
 		return false, "global_scope_not_directly_authorable", nil
 	case model.ScopeRepository:
-		purged, err := revIsRepoPurged(r, scope.RepositoryID)
+		states, err := store.GetRepositoryGateStates(r, []string{scope.RepositoryID.String()})
 		if err != nil {
 			return false, "", err
 		}
-		if purged {
+		st, found := states[scope.RepositoryID.String()]
+		if st.Purged {
 			return false, "repository_purged", nil
 		}
-		userDisabled, trustRevoked, found, err := revGetRepoFlags(r, scope.RepositoryID)
-		if err != nil {
-			return false, "", err
-		}
-		if !found {
+		if !found || st.Repository == nil {
 			return false, "repository_not_found", nil
 		}
-		if userDisabled || trustRevoked {
+		if st.Repository.UserDisabled || st.Repository.TrustRevoked {
 			return false, "repository_access_denied", nil
 		}
 		ok, err := s.revCanAccessScope(ctx, r, scope)

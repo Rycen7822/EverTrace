@@ -1118,153 +1118,6 @@ func expContractSupportRefs(conn *sqlite3.Conn, successorRev string) ([]string, 
 	return refs, nil
 }
 
-type expTaskClosure struct {
-	repos         []string
-	unresolvedWts []string
-	strictWts     []string
-}
-
-func expTaskRepositoryClosure(conn *sqlite3.Conn, taskID string) (expTaskClosure, error) {
-	repoSet := make(map[string]struct{})
-	wtAll := make(map[string]struct{})
-	wtNoDirectRepo := make(map[string]struct{})
-
-	addRepo := func(s string) bool {
-		if s == "" {
-			return false
-		}
-		repoSet[s] = struct{}{}
-		return true
-	}
-	addRepoPtr := func(p *string) bool {
-		if p == nil {
-			return false
-		}
-		return addRepo(*p)
-	}
-	addWt := func(s string, hasDirectRepo bool) {
-		if s == "" {
-			return
-		}
-		wtAll[s] = struct{}{}
-		if !hasDirectRepo {
-			wtNoDirectRepo[s] = struct{}{}
-		}
-	}
-	addWtPtr := func(p *string, hasDirectRepo bool) {
-		if p != nil {
-			addWt(*p, hasDirectRepo)
-		}
-	}
-
-	// Sources 1-4: workstreams, work_episodes, work_attempts, work_bindings.
-	err := govForEachRow(conn, `
-		SELECT repository_id, worktree_id FROM workstreams WHERE task_id = ?
-		UNION ALL
-		SELECT repository_id, worktree_id FROM work_episodes WHERE task_id = ?
-		UNION ALL
-		SELECT repository_id, worktree_id FROM work_attempts WHERE task_id = ?
-		UNION ALL
-		SELECT repository_id, worktree_id FROM work_bindings WHERE primary_task_id = ?
-	`, func(stmt *sqlite3.Stmt) error {
-		hasRepo := addRepoPtr(govNullText(stmt, 0))
-		addWtPtr(govNullText(stmt, 1), hasRepo)
-		return nil
-	}, taskID, taskID, taskID, taskID)
-	if err != nil {
-		return expTaskClosure{}, err
-	}
-
-	// Sources 5-6: tasks.payload_json (scope_memberships + direct repo/worktree fields).
-	taskPayloads, err := opsQueryStrings(conn,
-		`SELECT payload_json FROM tasks WHERE task_id = ?`, taskID)
-	if err != nil {
-		return expTaskClosure{}, err
-	}
-	for _, raw := range taskPayloads {
-		var p expTaskPayloadJSON
-		if json.Unmarshal([]byte(raw), &p) != nil {
-			continue
-		}
-		directRepo := addRepoPtr(p.RepositoryInstanceID)
-		if addRepoPtr(p.RepositoryID) {
-			directRepo = true
-		}
-		if p.Scope != nil {
-			if addRepo(p.Scope.RepositoryInstanceID) {
-				directRepo = true
-			}
-			if addRepo(p.Scope.RepositoryID) {
-				directRepo = true
-			}
-		}
-		addWtPtr(p.WorktreeInstanceID, directRepo)
-		addWtPtr(p.WorktreeID, directRepo)
-		for _, w := range p.WorktreeInstanceIDs {
-			addWt(w, directRepo)
-		}
-		for _, w := range p.WorktreeIDs {
-			addWt(w, directRepo)
-		}
-		if p.Scope != nil {
-			addWt(p.Scope.WorktreeInstanceID, directRepo)
-			addWt(p.Scope.WorktreeID, directRepo)
-		}
-		for _, sm := range p.ScopeMemberships {
-			smRepo := addRepoPtr(sm.RepositoryInstanceID)
-			if addRepoPtr(sm.RepositoryID) {
-				smRepo = true
-			}
-			addWtPtr(sm.WorktreeInstanceID, smRepo)
-			addWtPtr(sm.WorktreeID, smRepo)
-			for _, w := range sm.WorktreeInstanceIDs {
-				addWt(w, smRepo)
-			}
-			for _, w := range sm.WorktreeIDs {
-				addWt(w, smRepo)
-			}
-		}
-	}
-
-	// Source 6 (transitive): resolve every collected worktree_id -> worktrees.repository_id.
-	var out expTaskClosure
-	if len(wtAll) > 0 {
-		wtList := make([]string, 0, len(wtAll))
-		for w := range wtAll {
-			wtList = append(wtList, w)
-		}
-		sort.Strings(wtList)
-		for _, wtID := range wtList {
-			wtRepos, qErr := opsQueryStrings(conn,
-				`SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`, wtID)
-			if qErr != nil {
-				return expTaskClosure{}, qErr
-			}
-			resolved := false
-			for _, r := range wtRepos {
-				if addRepo(r) {
-					resolved = true
-				}
-			}
-			if !resolved {
-				out.unresolvedWts = append(out.unresolvedWts, wtID)
-				if _, strict := wtNoDirectRepo[wtID]; strict {
-					out.strictWts = append(out.strictWts, wtID)
-				}
-			}
-		}
-	}
-
-	if len(repoSet) > 0 {
-		out.repos = make([]string, 0, len(repoSet))
-		for r := range repoSet {
-			out.repos = append(out.repos, r)
-		}
-		sort.Strings(out.repos)
-	}
-	return out, nil
-}
-
 func expIsProcedureSupportRepair(
 	conn *sqlite3.Conn,
 	obj expObject,
@@ -1363,23 +1216,24 @@ func expDirectDependencies(
 		if taskID == "" {
 			return nil
 		}
-		cl, err := expTaskRepositoryClosure(conn, taskID)
+		closures, err := rx.ResolveTaskScopeClosures(rx.Context(), []string{taskID})
 		if err != nil {
 			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
-		for _, r := range cl.repos {
+		cl := closures[taskID]
+		for _, r := range cl.Repos {
 			addRepo(r)
 		}
-		for _, wt := range cl.strictWts {
+		for _, wt := range cl.StrictUnresolvedWorktrees {
 			add(wt, true)
 		}
 		if hasPurgedRepos {
-			for _, wt := range cl.unresolvedWts {
+			for _, wt := range cl.UnresolvedWorktrees {
 				add(wt, true)
 			}
 		}
 		if obj.Kind != "task" || taskID != obj.ObjectID {
-			add(taskID, hasPurgedRepos && len(cl.repos) == 0)
+			add(taskID, hasPurgedRepos && len(cl.Repos) == 0)
 		}
 		return nil
 	}
@@ -1470,12 +1324,11 @@ func expDirectDependencies(
 
 	// Column-level scope & structural references.
 	if obj.WorktreeID != nil && *obj.WorktreeID != "" {
-		wtRepos, err := opsQueryStrings(conn,
-			`SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`, *obj.WorktreeID)
+		wtMap, err := rx.ResolveWorktreeReposBatch(rx.Context(), []string{*obj.WorktreeID})
 		if err != nil {
 			return nil, expFailure{kind: expFailIO, msg: err.Error()}
 		}
-		for _, wr := range wtRepos {
+		for _, wr := range wtMap[*obj.WorktreeID] {
 			addRepo(wr)
 		}
 		if obj.Kind != "worktree" {

@@ -2,6 +2,7 @@ package governance
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -420,4 +421,80 @@ func TestOpsServiceReadStateAndConcurrency(t *testing.T) {
 func TestOpsServiceRequiresNonNilStore(t *testing.T) {
 	_, err := NewOpsService(nil, OpsServiceOptions{})
 	opsAssertDomainErr(t, err, model.ErrorInvalidInput)
+}
+
+func TestOpsStoreGateAdapterMarkTrustRevokedSyncsPayloadAndSetConfigManager(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	repoID := opsMustRepoID(t)
+	opsSeedRepo(t, env.store, repoID, "/workspace/revoke-payload", 1, false, false, nowUS)
+
+	adapter := &opsStoreGateAdapter{store: env.store, clock: env.svc.clock}
+	if err := adapter.MarkTrustRevoked(ctx, repoID, nowUS+500); err != nil {
+		t.Fatalf("MarkTrustRevoked: %v", err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		row, err := rx.GetRepository(repoID.String())
+		if err != nil {
+			return err
+		}
+		if !row.TrustRevoked || row.RepositoryRevision != 2 ||
+			row.PredecessorRevision == nil || *row.PredecessorRevision != 1 {
+			t.Fatalf("unexpected repo row after revocation: %+v", row)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(row.PayloadJSON), &payload); err != nil {
+			t.Fatalf("unmarshal PayloadJSON: %v", err)
+		}
+		if revoked, _ := payload["trust_revoked"].(bool); !revoked {
+			t.Fatalf("expected PayloadJSON.trust_revoked=true, got %s", row.PayloadJSON)
+		}
+		if rev, _ := payload["repository_revision"].(float64); int64(rev) != 2 {
+			t.Fatalf("expected PayloadJSON.repository_revision=2, got %s", row.PayloadJSON)
+		}
+		cs, _ := payload["capability_state"].(map[string]any)
+		if csRevoked, _ := cs["trust_revoked"].(bool); !csRevoked {
+			t.Fatalf("expected PayloadJSON.capability_state.trust_revoked=true, got %s", row.PayloadJSON)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify trust revocation payload: %v", err)
+	}
+
+	// Verify SetConfigManager dynamically binds config.Manager without reconstructing OpsService.
+	cfgDir := filepath.Join(t.TempDir(), "cfg")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir cfgDir: %v", err)
+	}
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	initTOML := "config_version = 1\n[runtime]\ndata_dir = \"" + env.dataDir + "\"\n"
+	if err := os.WriteFile(cfgPath, []byte(initTOML), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	eff, err := config.ParseTOML(initTOML)
+	if err != nil {
+		t.Fatalf("ParseTOML: %v", err)
+	}
+	mgr, err := config.NewManager(cfgPath, eff, config.ManagerHooks{})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	if err := mgr.Initialize(ctx, nil); err != nil {
+		t.Fatalf("mgr.Initialize: %v", err)
+	}
+	env.svc.SetConfigManager(mgr)
+
+	nextDir := filepath.Join(t.TempDir(), "data-next")
+	if err := os.WriteFile(cfgPath, []byte("config_version = 1\n[runtime]\ndata_dir = \""+nextDir+"\"\n"), 0o600); err != nil {
+		t.Fatalf("rewrite config.toml: %v", err)
+	}
+	if _, err := mgr.Reload(ctx, config.ReloadSourceWeb); err != nil {
+		t.Fatalf("mgr.Reload: %v", err)
+	}
+	_, pending, restart := env.svc.ConfigStatus()
+	if !restart || pending == nil {
+		t.Fatalf("expected ConfigStatus to reflect pending restart after SetConfigManager, got pending=%v restart=%v", pending, restart)
+	}
 }

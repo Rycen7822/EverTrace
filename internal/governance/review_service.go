@@ -298,24 +298,13 @@ func revResolveWorktreeRepos(r store.Reader, wtID string) ([]model.RepositoryID,
 	if r == nil || wtID == "" {
 		return nil, nil
 	}
-	raw, err := opsQueryStrings(r.Conn(), `
-		SELECT repository_id FROM worktrees
-		WHERE worktree_id = ?
-		ORDER BY is_current DESC, repository_id ASC
-	`, wtID)
+	byWt, err := store.ResolveWorktreeReposBatch(r.Context(), r, []string{wtID})
 	if err != nil {
 		return nil, err
 	}
-	seen := make(map[string]struct{}, len(raw))
+	raw := byWt[wtID]
 	out := make([]model.RepositoryID, 0, len(raw))
 	for _, rs := range raw {
-		if rs == "" {
-			continue
-		}
-		if _, dup := seen[rs]; dup {
-			continue
-		}
-		seen[rs] = struct{}{}
 		out = append(out, model.RepositoryID(rs))
 	}
 	return out, nil
@@ -328,18 +317,11 @@ func (s *ReviewService) revCanAccessRepoOnly(
 		return true, nil
 	}
 	if r != nil {
-		purged, err := revIsRepoPurged(r, repoID)
+		blocked, err := store.IsRepositoryBlocked(r, repoID.String())
 		if err != nil {
 			return false, err
 		}
-		if purged {
-			return false, nil
-		}
-		userDisabled, trustRevoked, repoFound, err := revGetRepoFlags(r, repoID)
-		if err != nil {
-			return false, err
-		}
-		if repoFound && (userDisabled || trustRevoked) {
+		if blocked {
 			return false, nil
 		}
 	}
@@ -369,13 +351,22 @@ func (s *ReviewService) revCanAccessTaskClosure(ctx context.Context, r store.Rea
 	if taskID == "" || r == nil {
 		return true, nil
 	}
-	ok, err := store.IsTaskReadable(r, taskID)
-	if err != nil || !ok {
-		return ok, err
-	}
 	repos, err := store.ResolveTaskControllingRepos(r, taskID)
 	if err != nil {
 		return false, err
+	}
+	if len(repos) == 0 {
+		return true, nil
+	}
+	blocked, err := store.BlockedRepositories(r, repos)
+	if err != nil {
+		return false, err
+	}
+	if len(blocked) > 0 {
+		return false, nil
+	}
+	if s.access == nil {
+		return true, nil
 	}
 	for _, rid := range repos {
 		if rid == "" {

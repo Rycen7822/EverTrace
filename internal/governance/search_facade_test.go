@@ -584,3 +584,142 @@ func TestSearchFacadeBlocksEvidenceSurfaceTaskAndWorktreeBlockedRepos(t *testing
 			page.Result.Completeness, page.Result.DegradedReasons)
 	}
 }
+
+func TestSearchFacadeBlocksWorktreeOnlyTaskClosure(t *testing.T) {
+	env := newOpsTestEnv(t)
+	ctx := context.Background()
+	nowUS := env.nowUS()
+
+	repoOK := opsMustRepoID(t)
+	repoDis := opsMustRepoID(t)
+	repoRev := opsMustRepoID(t)
+	repoPur := opsMustRepoID(t)
+	opsSeedRepo(t, env.store, repoOK, "/workspace/wt-ok", 1, false, false, nowUS)
+	opsSeedRepo(t, env.store, repoDis, "/workspace/wt-dis", 1, true, false, nowUS)
+	opsSeedRepo(t, env.store, repoRev, "/workspace/wt-rev", 1, false, true, nowUS)
+	opsSeedRepo(t, env.store, repoPur, "/workspace/wt-pur", 1, false, false, nowUS)
+
+	wtOK := opsMustWorktreeID(t)
+	wtDis := opsMustWorktreeID(t)
+	wtRev := opsMustWorktreeID(t)
+	wtPur := opsMustWorktreeID(t)
+	opsSeedWorktree(t, env.store, wtOK, repoOK, "active", "/workspace/wt-ok", 1, nowUS)
+	opsSeedWorktree(t, env.store, wtDis, repoDis, "active", "/workspace/wt-dis", 1, nowUS)
+	opsSeedWorktree(t, env.store, wtRev, repoRev, "active", "/workspace/wt-rev", 1, nowUS)
+	opsSeedWorktree(t, env.store, wtPur, repoPur, "active", "/workspace/wt-pur", 1, nowUS)
+
+	pPrev, err := env.svc.PurgePreview(ctx, repoPur, 1)
+	if err != nil {
+		t.Fatalf("PurgePreview: %v", err)
+	}
+	if _, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
+		RepositoryID:               repoPur,
+		RepositoryConfirmation:     repoPur.String(),
+		ExpectedRepositoryRevision: 1,
+		ExpectedDeletionGeneration: pPrev.Preview.DeletionGeneration,
+		ExpectedFrontier:           pPrev.Frontier,
+		RequestID:                  opsMustRequestID(t),
+	}); err != nil {
+		t.Fatalf("PurgeRepository: %v", err)
+	}
+
+	taskOK := "task:" + opsMustUUIDv7(t)
+	taskDisWS := "task:" + opsMustUUIDv7(t)
+	taskRevPayload := "task:" + opsMustUUIDv7(t)
+	taskPurUnresolved := "task:" + opsMustUUIDv7(t)
+
+	seedTaskAtom := func(tx *store.Tx, tid, subj, text string) (store.Atom, error) {
+		a := store.Atom{
+			RevisionID: opsMustRevisionID(t).String(), AtomID: opsMustAtomID(t).String(),
+			IsCurrent: true, Kind: "fact", ScopeKind: "task", TaskID: &tid,
+			LifecycleStatus: "active", EpistemicStatus: "confirmed", Authority: "user_explicit",
+			Subject: subj, Predicate: "states", Text: text,
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+			PayloadJSON: `{"subject":"` + subj + `"}`,
+		}
+		if err := tx.UpsertAtom(a); err != nil {
+			return a, err
+		}
+		_, err := tx.UpsertSearchDoc(store.SearchDoc{
+			DocID: a.RevisionID, RowVariant: "object",
+			CandidateID: opsPtr(a.RevisionID), SourceRef: opsPtr(a.AtomID),
+			ObjectKind: opsPtr("atom"), Currentness: opsPtr("current"),
+			Lifecycle: opsPtr("active"), Epistemic: opsPtr("confirmed"),
+			Authority: opsPtr("user_explicit"), InstructionAuthority: "user_explicit",
+			TaskID: &tid, EventTimeUS: nowUS, RecordedAtUS: nowUS,
+			TimeDomain: "event_time", RetrievalCompleteness: "complete",
+			Text: subj + " " + text,
+		})
+		return a, err
+	}
+
+	var aOK store.Atom
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		// 1. taskOK -> worktree-only workstream pointing to active repoOK.
+		wtOKStr := wtOK.String()
+		if err := tx.UpsertWorkstream(store.Workstream{
+			RevisionID: opsMustUUIDv7(t), WorkstreamID: "ws:" + opsMustUUIDv7(t),
+			IsCurrent: true, TaskID: taskOK, WorktreeID: &wtOKStr,
+			Status: "active", PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		// 2. taskDisWS -> worktree-only workstream (repository_id NULL) pointing to disabled repoDis.
+		wtDisStr := wtDis.String()
+		if err := tx.UpsertWorkstream(store.Workstream{
+			RevisionID: opsMustUUIDv7(t), WorkstreamID: "ws:" + opsMustUUIDv7(t),
+			IsCurrent: true, TaskID: taskDisWS, WorktreeID: &wtDisStr,
+			Status: "active", PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		// 3. taskRevPayload -> tasks.payload_json scope_memberships with ONLY worktree_instance_ids -> repoRev.
+		if err := tx.UpsertTask(store.Task{
+			RevisionID: opsMustUUIDv7(t), TaskID: taskRevPayload, IsCurrent: true,
+			CanonicalGoal: "rev-wt-task", Lifecycle: "active", OccurredAtUS: nowUS,
+			PayloadJSON: `{"scope_memberships":[{"worktree_instance_ids":[` + `"` + wtRev.String() + `"` + `]}]}`,
+		}); err != nil {
+			return err
+		}
+		// 4. taskPurUnresolved -> worktree-only ref to purged wtPur (deleted from worktrees by purge).
+		if err := tx.UpsertTask(store.Task{
+			RevisionID: opsMustUUIDv7(t), TaskID: taskPurUnresolved, IsCurrent: true,
+			CanonicalGoal: "pur-wt-task", Lifecycle: "active", OccurredAtUS: nowUS,
+			PayloadJSON: `{"scope_memberships":[{"worktree_ids":[` + `"` + wtPur.String() + `"` + `]}]}`,
+		}); err != nil {
+			return err
+		}
+
+		var err error
+		if aOK, err = seedTaskAtom(tx, taskOK, "ok", "wt_closure_canary allowed"); err != nil {
+			return err
+		}
+		if _, err = seedTaskAtom(tx, taskDisWS, "dis", "wt_closure_canary disabled_ws_wt"); err != nil {
+			return err
+		}
+		if _, err = seedTaskAtom(tx, taskRevPayload, "rev", "wt_closure_canary revoked_payload_wt"); err != nil {
+			return err
+		}
+		_, err = seedTaskAtom(tx, taskPurUnresolved, "pur", "wt_closure_canary purged_unresolved_wt")
+		return err
+	}); err != nil {
+		t.Fatalf("seed worktree-only task closure fixtures: %v", err)
+	}
+
+	page, err := env.svc.Search(ctx, HumanSearchRequest{
+		Text:      "wt_closure_canary",
+		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+		Limit:     10,
+	})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if len(page.Result.Candidates) != 1 || page.Result.Candidates[0].CandidateID != aOK.RevisionID {
+		t.Fatalf("expected ONLY aOK (%s), got %+v", aOK.RevisionID, page.Result.Candidates)
+	}
+	if page.Result.Completeness != RetrievalPartial ||
+		!strings.Contains(strings.Join(page.Result.DegradedReasons, ","), "source_read_restricted") {
+		t.Fatalf("expected partial + source_read_restricted, got comp=%s reasons=%v",
+			page.Result.Completeness, page.Result.DegradedReasons)
+	}
+}
