@@ -1713,28 +1713,22 @@ func (m *migrator) migrateTombstones() error {
 			return err
 		}
 
-		if err := sqliteutil.Exec(m.tx.Conn(), `
-			INSERT INTO object_deletions (
-				target_kind, target_id, phase, deletion_generation, purge_job_id, purge_job_audit_ref,
-				semantic_kind_hash, canonical_payload_hash, scope_identity_hash, source_derivation_guard_hash,
-				exact_revision_ids_json, recorded_at_us, updated_seq, payload_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(target_kind, target_id) DO UPDATE SET
-				phase                        = excluded.phase,
-				deletion_generation          = excluded.deletion_generation,
-				purge_job_id                 = excluded.purge_job_id,
-				purge_job_audit_ref          = excluded.purge_job_audit_ref,
-				semantic_kind_hash           = excluded.semantic_kind_hash,
-				canonical_payload_hash       = excluded.canonical_payload_hash,
-				scope_identity_hash          = excluded.scope_identity_hash,
-				source_derivation_guard_hash = excluded.source_derivation_guard_hash,
-				exact_revision_ids_json      = excluded.exact_revision_ids_json,
-				recorded_at_us               = excluded.recorded_at_us,
-				updated_seq                  = excluded.updated_seq,
-				payload_json                 = excluded.payload_json
-		`, targetKind, targetID, string(ev.Phase), gen, ev.PurgeJobID.String(), ev.PurgeJobAuditRef,
-			ev.SemanticKindHash, ev.CanonicalPayloadHash, ev.ScopeIdentityHash, ev.SourceDerivationGuardHash,
-			string(exactRevsJSON), ev.RecordedAtUS, r.Seq, string(canonPayload)); err != nil {
+		if err := m.tx.UpsertObjectDeletion(store.ObjectDeletion{
+			TargetKind:                targetKind,
+			TargetID:                  targetID,
+			Phase:                     string(ev.Phase),
+			DeletionGeneration:        gen,
+			PurgeJobID:                ev.PurgeJobID.String(),
+			PurgeJobAuditRef:          ev.PurgeJobAuditRef,
+			SemanticKindHash:          ev.SemanticKindHash,
+			CanonicalPayloadHash:      ev.CanonicalPayloadHash,
+			ScopeIdentityHash:         ev.ScopeIdentityHash,
+			SourceDerivationGuardHash: ev.SourceDerivationGuardHash,
+			ExactRevisionIDsJSON:      string(exactRevsJSON),
+			RecordedAtUS:              ev.RecordedAtUS,
+			UpdatedSeq:                r.Seq,
+			PayloadJSON:               string(canonPayload),
+		}); err != nil {
 			return fmt.Errorf("migrate: insert object_deletion %s/%s: %w", targetKind, targetID, err)
 		}
 
@@ -1746,11 +1740,11 @@ func (m *migrator) migrateTombstones() error {
 		m.report.Counts.ObjectDeletions++
 
 		for _, h := range ev.DefaultRetrievalSuppressionRefHashes {
-			if err := sqliteutil.Exec(m.tx.Conn(), `
-				INSERT INTO suppression_hashes (ref_hash, target_kind, target_id)
-				VALUES (?, ?, ?)
-				ON CONFLICT(ref_hash) DO NOTHING
-			`, h, targetKind, targetID); err != nil {
+			if err := m.tx.UpsertSuppressionHash(store.SuppressionHash{
+				RefHash:    h,
+				TargetKind: targetKind,
+				TargetID:   targetID,
+			}); err != nil {
 				return fmt.Errorf("migrate: insert suppression_hash %s: %w", h, err)
 			}
 			if !m.suppressedHashes[h] {
@@ -1791,26 +1785,19 @@ func (m *migrator) migrateTombstones() error {
 		if sp.DeletionGeneration > m.maxScopePurgeGen {
 			m.maxScopePurgeGen = sp.DeletionGeneration
 		}
-		if err := sqliteutil.Exec(m.tx.Conn(), `
-			INSERT INTO scope_purges (
-				repository_id, repository_revision, stage, confirmation_frontier,
-				deletion_generation, next_ordinal, purge_job_id, terminal_audit_ref,
-				recorded_at_us, updated_seq, payload_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(repository_id) DO UPDATE SET
-				repository_revision   = excluded.repository_revision,
-				stage                 = excluded.stage,
-				confirmation_frontier = excluded.confirmation_frontier,
-				deletion_generation   = excluded.deletion_generation,
-				next_ordinal          = excluded.next_ordinal,
-				purge_job_id          = excluded.purge_job_id,
-				terminal_audit_ref    = excluded.terminal_audit_ref,
-				recorded_at_us        = excluded.recorded_at_us,
-				updated_seq           = excluded.updated_seq,
-				payload_json          = excluded.payload_json
-		`, sp.Target.RepositoryID, sp.Target.RepositoryRevision, sp.Stage, sp.ConfirmationFrontier,
-			sp.DeletionGeneration, sp.NextOrdinal, sp.PurgeJobID, sp.TerminalAuditRef,
-			sp.RecordedAtUS, r.Seq, string(rawVal)); err != nil {
+		if err := m.tx.UpsertScopePurge(store.ScopePurge{
+			RepositoryID:         sp.Target.RepositoryID,
+			RepositoryRevision:   sp.Target.RepositoryRevision,
+			Stage:                sp.Stage,
+			ConfirmationFrontier: sp.ConfirmationFrontier,
+			DeletionGeneration:   sp.DeletionGeneration,
+			NextOrdinal:          sp.NextOrdinal,
+			PurgeJobID:           sp.PurgeJobID,
+			TerminalAuditRef:     sp.TerminalAuditRef,
+			RecordedAtUS:         sp.RecordedAtUS,
+			UpdatedSeq:           r.Seq,
+			PayloadJSON:          string(rawVal),
+		}); err != nil {
 			return fmt.Errorf("migrate: insert scope_purge %s: %w", sp.Target.RepositoryID, err)
 		}
 		m.purgedRepos[sp.Target.RepositoryID] = true
@@ -4846,18 +4833,15 @@ func (m *migrator) countSkippedDormant() error {
 }
 
 func (m *migrator) finalizeStoreMeta(legacyFrontier int64) error {
-	return sqliteutil.Exec(m.tx.Conn(), `
-		UPDATE store_meta
-		SET seq_counter                = ?,
-		    object_deletion_generation = ?,
-		    scope_purge_generation     = ?,
-		    config_version             = ?,
-		    effective_config_hash      = ?,
-		    config_current_json        = ?,
-		    config_attempt_json        = ?
-		WHERE id = 1
-	`, legacyFrontier, m.maxObjDeletionGen, m.maxScopePurgeGen,
-		m.configVersion, m.effectiveCfgHash[:], m.configCurrentJSON, m.configAttemptJSON)
+	return m.tx.SetMigrationMeta(store.MigrationMeta{
+		SeqCounter:               legacyFrontier,
+		ObjectDeletionGeneration: m.maxObjDeletionGen,
+		ScopePurgeGeneration:     m.maxScopePurgeGen,
+		ConfigVersion:            m.configVersion,
+		EffectiveConfigHash:      m.effectiveCfgHash,
+		ConfigCurrentJSON:        m.configCurrentJSON,
+		ConfigAttemptJSON:        m.configAttemptJSON,
+	})
 }
 
 // ============================================================================

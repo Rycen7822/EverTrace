@@ -130,16 +130,12 @@ func migrateVitality(
 
 func readVitalityMeta(conn *sqlite3.Conn) (map[string]string, error) {
 	out := make(map[string]string)
-	stmt, _, err := conn.Prepare(`SELECT key, value FROM vitality_meta`)
-	if err != nil {
-		return nil, fmt.Errorf("migrate: prepare vitality_meta: %w", err)
-	}
-	defer stmt.Close()
-	for stmt.Step() {
+	err := sqliteutil.ForEach(conn, `SELECT key, value FROM vitality_meta`, func(stmt *sqlite3.Stmt) error {
 		out[stmt.ColumnText(0)] = stmt.ColumnText(1)
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, fmt.Errorf("migrate: step vitality_meta: %w", err)
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("migrate: read vitality_meta: %w", err)
 	}
 	return out, nil
 }
@@ -150,31 +146,25 @@ func migrateMemoryVitalityRows(
 	tx *store.Tx,
 	report *MigrationReport,
 ) error {
-	stmt, _, err := src.Prepare(`
+	return sqliteutil.ForEach(src, `
 		SELECT object_kind, object_id, state, last_strong_use_at_us, strong_use_count,
 		       last_weak_hit_at_us, weak_streak, last_corroborated_at_us, manual_wake_at_us,
 		       dormant_at_us, dormant_reason, fade_multiplier_bps, updated_at_us
 		FROM memory_vitality
-	`)
-	if err != nil {
-		return fmt.Errorf("migrate: prepare memory_vitality: %w", err)
-	}
-	defer stmt.Close()
-
-	for stmt.Step() {
+	`, func(stmt *sqlite3.Stmt) error {
 		kind := stmt.ColumnText(0)
 		objID := stmt.ColumnText(1)
 		switch kind {
 		case "atom":
 			if !liveAtoms[objID] {
-				continue
+				return nil
 			}
 		case "procedure":
 			if !liveProcedures[objID] {
-				continue
+				return nil
 			}
 		default:
-			continue
+			return nil
 		}
 
 		v := store.MemoryVitality{
@@ -202,8 +192,8 @@ func migrateMemoryVitalityRows(
 			return fmt.Errorf("migrate: upsert memory_vitality %s/%s: %w", kind, objID, err)
 		}
 		report.Counts.MemoryVitality++
-	}
-	return stmt.Err()
+		return nil
+	})
 }
 
 func migrateProposalAuditRows(
@@ -231,49 +221,24 @@ func migrateProposalAuditRows(
 		FROM proposal_audit_counts
 	`, recCol, lastRecCol)
 
-	stmt, _, err := src.Prepare(q)
-	if err != nil {
-		return fmt.Errorf("migrate: prepare proposal_audit_counts: %w", err)
-	}
-	defer stmt.Close()
-
-	ins, _, err := tx.Conn().Prepare(`
-		INSERT INTO proposal_audits (
-			proposal_id, proposal_revision_id, deep_dream_ignore_count,
-			recurrence_count, last_recurred_at_us, updated_at_us
-		) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(proposal_id) DO UPDATE SET
-			proposal_revision_id    = excluded.proposal_revision_id,
-			deep_dream_ignore_count = excluded.deep_dream_ignore_count,
-			recurrence_count        = excluded.recurrence_count,
-			last_recurred_at_us     = excluded.last_recurred_at_us,
-			updated_at_us           = excluded.updated_at_us
-	`)
-	if err != nil {
-		return fmt.Errorf("migrate: prepare insert proposal_audits: %w", err)
-	}
-	defer ins.Close()
-
-	for stmt.Step() {
+	return sqliteutil.ForEach(src, q, func(stmt *sqlite3.Stmt) error {
 		pid := stmt.ColumnText(0)
 		if !liveProposals[pid] {
-			continue
+			return nil
 		}
-		ins.BindText(1, pid)
-		ins.BindText(2, stmt.ColumnText(1))
-		ins.BindInt64(3, stmt.ColumnInt64(2))
-		ins.BindInt64(4, stmt.ColumnInt64(3))
-		ins.BindInt64(5, stmt.ColumnInt64(4))
-		ins.BindInt64(6, stmt.ColumnInt64(5))
-		if err := ins.Exec(); err != nil {
+		if err := tx.UpsertProposalAuditRaw(store.ProposalAudit{
+			ProposalID:           pid,
+			ProposalRevisionID:   stmt.ColumnText(1),
+			DeepDreamIgnoreCount: stmt.ColumnInt64(2),
+			RecurrenceCount:      stmt.ColumnInt64(3),
+			LastRecurredAtUS:     stmt.ColumnInt64(4),
+			UpdatedAtUS:          stmt.ColumnInt64(5),
+		}); err != nil {
 			return fmt.Errorf("migrate: insert proposal_audit %s: %w", pid, err)
 		}
-		if err := ins.Reset(); err != nil {
-			return err
-		}
 		report.Counts.ProposalAudits++
-	}
-	return stmt.Err()
+		return nil
+	})
 }
 
 func migrateNegativePairRows(
@@ -291,19 +256,6 @@ func migrateNegativePairRows(
 		return fmt.Errorf("migrate: prepare deep_dream_negative_pairs: %w", err)
 	}
 	defer stmt.Close()
-
-	ins, _, err := tx.Conn().Prepare(`
-		INSERT INTO deep_dream_negative_pairs (pair_key, left_id, left_rev, right_id, right_rev, updated_at_us)
-		VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(pair_key) DO UPDATE SET
-			left_rev      = excluded.left_rev,
-			right_rev     = excluded.right_rev,
-			updated_at_us = excluded.updated_at_us
-	`)
-	if err != nil {
-		return fmt.Errorf("migrate: prepare insert deep_dream_negative_pairs: %w", err)
-	}
-	defer ins.Close()
 
 	isLive := func(id string) bool {
 		return liveAtoms[id] || liveProcedures[id]
@@ -323,17 +275,8 @@ func migrateNegativePairRows(
 		if !isLive(leftID) || !isLive(rightID) {
 			continue
 		}
-		ins.BindText(1, pairKey)
-		ins.BindText(2, leftID)
-		ins.BindText(3, leftRev)
-		ins.BindText(4, rightID)
-		ins.BindText(5, rightRev)
-		ins.BindInt64(6, updatedAt)
-		if err := ins.Exec(); err != nil {
+		if err := tx.UpsertNegativePairRaw(pairKey, leftID, leftRev, rightID, rightRev, updatedAt); err != nil {
 			return fmt.Errorf("migrate: insert negative pair %s: %w", pairKey, err)
-		}
-		if err := ins.Reset(); err != nil {
-			return err
 		}
 		migrated++
 		report.Counts.DeepDreamNegativePairs++
@@ -342,24 +285,20 @@ func migrateNegativePairRows(
 }
 
 func sqliteTableExists(conn *sqlite3.Conn, tableName string) bool {
-	stmt, _, err := conn.Prepare(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1`)
-	if err != nil {
-		return false
-	}
-	defer stmt.Close()
-	stmt.BindText(1, tableName)
-	return stmt.Step()
+	_, err := sqliteutil.QuerySingleInt64(
+		conn, `SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1`, tableName,
+	)
+	return err == nil
 }
 
 func sqliteTableColumns(conn *sqlite3.Conn, tableName string) (map[string]bool, error) {
 	cols := make(map[string]bool)
-	stmt, _, err := conn.Prepare(`PRAGMA table_info(` + tableName + `)`)
+	err := sqliteutil.ForEach(conn, `PRAGMA table_info(`+tableName+`)`, func(stmt *sqlite3.Stmt) error {
+		cols[stmt.ColumnText(1)] = true
+		return nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("migrate: pragma table_info(%s): %w", tableName, err)
 	}
-	defer stmt.Close()
-	for stmt.Step() {
-		cols[stmt.ColumnText(1)] = true
-	}
-	return cols, stmt.Err()
+	return cols, nil
 }
