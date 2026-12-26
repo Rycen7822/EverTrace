@@ -1,7 +1,6 @@
 package migrate
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 
@@ -9,36 +8,12 @@ import (
 	"evertrace/internal/model"
 )
 
-// ProposalSuppressionKey computes the Go v2 anti-reproposal suppression key for a
-// RevisionProposal using Go v2 pure structural ETC1 Fingerprint & SourceCohortHash.
-func ProposalSuppressionKey(p model.RevisionProposal) (SuppressionKey, error) {
-	ch, err := p.RecomputeSourceCohortHash()
-	if err != nil {
-		return SuppressionKey{}, fmt.Errorf("migrate: recompute proposal source_cohort_hash: %w", err)
-	}
-	p.SourceCohortHash = ch
-	fp, err := p.RecomputeFingerprint()
-	if err != nil {
-		return SuppressionKey{}, fmt.Errorf("migrate: recompute proposal fingerprint: %w", err)
-	}
-	var baseCopy *model.RevisionID
-	if p.BaseRevisionID != nil {
-		v := *p.BaseRevisionID
-		baseCopy = &v
-	}
-	return SuppressionKey{
-		Fingerprint:      fp,
-		SourceCohortHash: ch,
-		BaseRevisionID:   baseCopy,
-	}, nil
-}
-
 // convertedProposal holds a legacy Rust RevisionProposal converted into Go v2 canonical
 // JSON with Go v2 structural ETC1 Fingerprint & SuppressionKey recomputed.
 type convertedProposal struct {
 	Proposal            model.RevisionProposal
 	CanonicalJSON       string
-	SuppressionKey      SuppressionKey
+	SuppressionKey      model.ProposalSuppressionKey
 	AcceptanceAuthority *string
 	ScopeKind           *string
 	RepositoryID        *string
@@ -63,30 +38,13 @@ func convertLegacyProposal(rawValue json.RawMessage) (*convertedProposal, error)
 	}
 
 	// Recompute Go v2 structural ETC1 hashes (replacing Rust toml::to_string fingerprint).
-	ch, err := p.RecomputeSourceCohortHash()
-	if err != nil {
-		return nil, fmt.Errorf("migrate: recompute proposal %s source_cohort_hash: %w", p.ProposalRevisionID, err)
+	if err := p.Seal(); err != nil {
+		return nil, fmt.Errorf("migrate: seal proposal %s: %w", p.ProposalRevisionID, err)
 	}
-	p.SourceCohortHash = ch
-	fp, err := p.RecomputeFingerprint()
-	if err != nil {
-		return nil, fmt.Errorf("migrate: recompute proposal %s fingerprint: %w", p.ProposalRevisionID, err)
-	}
-	p.Fingerprint = fp
 	if p.Acceptance != nil {
-		p.Acceptance.ReviewedFingerprint = fp
+		p.Acceptance.ReviewedFingerprint = p.Fingerprint
 	}
-
-	var baseCopy *model.RevisionID
-	if p.BaseRevisionID != nil {
-		v := *p.BaseRevisionID
-		baseCopy = &v
-	}
-	suppKey := SuppressionKey{
-		Fingerprint:      fp,
-		SourceCohortHash: ch,
-		BaseRevisionID:   baseCopy,
-	}
+	suppKey := p.SuppressionKey()
 
 	canonicalBytes, err := codec.MarshalCanonical(p)
 	if err != nil {
@@ -164,10 +122,8 @@ func extractProposalScope(p *model.RevisionProposal, out *convertedProposal) {
 //   - WebAcceptanceIntent: drops optional Rust-only `procedure_coverage` field if present
 //   - Ensures non-nil arrays for waiting_on/evidence_refs/source_cohort_refs
 func normalizeLegacyProposalJSON(raw json.RawMessage) ([]byte, error) {
-	var obj map[string]any
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&obj); err != nil {
+	obj, err := unmarshalJSONMapPreserveNumbers(raw)
+	if err != nil {
 		return nil, fmt.Errorf("migrate: parse legacy proposal json: %w", err)
 	}
 	// Normalize ProcedureScope inside payload.value.draft.scope

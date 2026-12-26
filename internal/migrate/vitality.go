@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 
 	"github.com/ncruces/go-sqlite3"
@@ -186,8 +187,8 @@ func migrateMemoryVitalityRows(
 			WeakStreak:           stmt.ColumnInt64(6),
 			LastCorroboratedAtUS: stmt.ColumnInt64(7),
 			ManualWakeAtUS:       stmt.ColumnInt64(8),
-			DormantAtUS:          colNullInt64(stmt, 9),
-			DormantReason:        colNullText(stmt, 10),
+			DormantAtUS:          sqliteutil.ScanNullInt64(stmt, 9),
+			DormantReason:        sqliteutil.ScanNullText(stmt, 10),
 			FadeMultiplierBPS:    stmt.ColumnInt64(11),
 			UpdatedAtUS:          stmt.ColumnInt64(12),
 		}

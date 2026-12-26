@@ -12,6 +12,7 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 
 	"github.com/ncruces/go-sqlite3"
@@ -331,7 +332,7 @@ func (b *legacyDBBuilder) addRelation(kind, srcID, tgtID string, seq uint64) {
 	rowID := fmt.Sprintf("edge:%d:%s%d:%s%d:%s", len(kind), kind, len(srcID), srcID, len(tgtID), tgtID)
 	sb := EncodeSeqBlob(seq)
 	gen := EncodeSeqBlob(1)
-	if err := execSQL(b.conn, `
+	if err := sqliteutil.Exec(b.conn, `
 		INSERT INTO relation_rows (row_id, relation_kind, source_id, target_id, source_event_seq, projection_generation)
 		VALUES (?, ?, ?, ?, ?, ?)
 	`, rowID, kind, srcID, tgtID, sb[:], gen[:]); err != nil {
@@ -343,13 +344,18 @@ func (b *legacyDBBuilder) sealMeta(frontier uint64) {
 	b.t.Helper()
 	fb := EncodeSeqBlob(frontier)
 	if b.userVer == 4 {
-		if err := execSQL(b.conn, `INSERT OR REPLACE INTO store_meta (id, frontier, schema_version) VALUES (1, ?, 4)`, fb[:]); err != nil {
+		err := sqliteutil.Exec(
+			b.conn,
+			`INSERT OR REPLACE INTO store_meta (id, frontier, schema_version) VALUES (1, ?, 4)`,
+			fb[:],
+		)
+		if err != nil {
 			b.t.Fatal(err)
 		}
 		return
 	}
 	var zero32 [32]byte
-	if err := execSQL(b.conn, `
+	if err := sqliteutil.Exec(b.conn, `
 		INSERT OR REPLACE INTO store_meta (id, frontier, schema_version, projection_digest, last_event_hash)
 		VALUES (1, ?, ?, ?, ?)
 	`, fb[:], b.userVer, zero32[:], zero32[:]); err != nil {
@@ -460,7 +466,7 @@ func createVitalityDB(t *testing.T, dataDir, identity string, frontier, sweepUS 
 		"last_seen_frontier": fmt.Sprintf("%d", frontier),
 		"last_sweep_at_us":   fmt.Sprintf("%d", sweepUS),
 	} {
-		if err := execSQL(conn, `INSERT INTO vitality_meta (key, value) VALUES (?, ?)`, k, v); err != nil {
+		if err := sqliteutil.Exec(conn, `INSERT INTO vitality_meta (key, value) VALUES (?, ?)`, k, v); err != nil {
 			_ = conn.Close()
 			t.Fatal(err)
 		}
@@ -925,10 +931,11 @@ func TestMigrateV1RawDictDecodeAndRejectedSuppressionParity(t *testing.T) {
 		CreatedAtUS:      4000,
 		ReviewedAtUS:     &rejTime,
 	}
-	expectedRejAtomKey, err := ProposalSuppressionKey(rejAtomProp)
-	if err != nil {
+	sealedRejAtom := rejAtomProp
+	if err := sealedRejAtom.Seal(); err != nil {
 		t.Fatal(err)
 	}
+	expectedRejAtomKey := sealedRejAtom.SuppressionKey()
 	seqRejAtom := b.nextSeq()
 	b.addObjectRow(legacyObjInsert{
 		RowID: "object:revision_proposal:revision_proposal_revision:" + rejAtomPropRev.String(), RowClass: "object",
@@ -1281,15 +1288,50 @@ func TestMigrateV1RawDictDecodeAndRejectedSuppressionParity(t *testing.T) {
 	// Seed vitality.sqlite matching source DB (dev, ino) & frontier.
 	createVitalityDB(t, b.dataDir, fmt.Sprintf("%d:%d", dev, ino), int64(finalFrontier), 888888, false, func(conn *sqlite3.Conn) {
 		// Live atom vitality + deleted atom vitality (filtered out!) + live proc dormant vitality
-		_ = execSQL(conn, `INSERT INTO memory_vitality (object_kind, object_id, state, strong_use_count, fade_multiplier_bps, updated_at_us) VALUES ('atom', ?, 'active', 3, 10000, 7000)`, atomLive.String())
-		_ = execSQL(conn, `INSERT INTO memory_vitality (object_kind, object_id, state, strong_use_count, fade_multiplier_bps, updated_at_us) VALUES ('atom', ?, 'active', 1, 10000, 7001)`, atomDeleted.String())
-		_ = execSQL(conn, `INSERT INTO memory_vitality (object_kind, object_id, state, dormant_at_us, dormant_reason, fade_multiplier_bps, updated_at_us) VALUES ('procedure', ?, 'dormant', 7002, 'idle_expired', 2500, 7002)`, procLive.String())
+		_ = sqliteutil.Exec(
+			conn,
+			`INSERT INTO memory_vitality (object_kind, object_id, state, strong_use_count, fade_multiplier_bps, updated_at_us)`+
+				` VALUES ('atom', ?, 'active', 3, 10000, 7000)`,
+			atomLive.String(),
+		)
+		_ = sqliteutil.Exec(
+			conn,
+			`INSERT INTO memory_vitality (object_kind, object_id, state, strong_use_count, fade_multiplier_bps, updated_at_us)`+
+				` VALUES ('atom', ?, 'active', 1, 10000, 7001)`,
+			atomDeleted.String(),
+		)
+		_ = sqliteutil.Exec(
+			conn,
+			`INSERT INTO memory_vitality (object_kind, object_id, state, dormant_at_us, dormant_reason, fade_multiplier_bps, updated_at_us)`+
+				` VALUES ('procedure', ?, 'dormant', 7002, 'idle_expired', 2500, 7002)`,
+			procLive.String(),
+		)
 		// Proposal audits: 1 live pending proposal + 1 deleted proposal (filtered out!)
-		_ = execSQL(conn, `INSERT INTO proposal_audit_counts (proposal_id, proposal_revision_id, deep_dream_ignore_count, recurrence_count, last_recurred_at_us, updated_at_us) VALUES (?, ?, 2, 5, 7100, 7200)`, pendAtomPropID.String(), pendAtomPropRev.String())
-		_ = execSQL(conn, `INSERT INTO proposal_audit_counts (proposal_id, proposal_revision_id, deep_dream_ignore_count, recurrence_count, last_recurred_at_us, updated_at_us) VALUES (?, ?, 1, 1, 7100, 7200)`, delPropID.String(), delPropRev.String())
+		_ = sqliteutil.Exec(
+			conn,
+			`INSERT INTO proposal_audit_counts (proposal_id, proposal_revision_id, deep_dream_ignore_count, recurrence_count,`+
+				` last_recurred_at_us, updated_at_us) VALUES (?, ?, 2, 5, 7100, 7200)`,
+			pendAtomPropID.String(), pendAtomPropRev.String(),
+		)
+		_ = sqliteutil.Exec(
+			conn,
+			`INSERT INTO proposal_audit_counts (proposal_id, proposal_revision_id, deep_dream_ignore_count, recurrence_count,`+
+				` last_recurred_at_us, updated_at_us) VALUES (?, ?, 1, 1, 7100, 7200)`,
+			delPropID.String(), delPropRev.String(),
+		)
 		// Negative pairs: 1 live-live + 1 live-deleted (filtered out!)
-		_ = execSQL(conn, `INSERT INTO deep_dream_negative_pairs (pair_key, left_id, left_rev, right_id, right_rev, updated_at_us) VALUES ('v1:repo:live', ?, ?, ?, ?, 7300)`, atomLive.String(), atomLiveRevCur.String(), procLive.String(), procLiveRev.String())
-		_ = execSQL(conn, `INSERT INTO deep_dream_negative_pairs (pair_key, left_id, left_rev, right_id, right_rev, updated_at_us) VALUES ('v1:repo:dead', ?, ?, ?, ?, 7301)`, atomLive.String(), atomLiveRevCur.String(), atomDeleted.String(), atomDeletedRev.String())
+		_ = sqliteutil.Exec(
+			conn,
+			`INSERT INTO deep_dream_negative_pairs (pair_key, left_id, left_rev, right_id, right_rev, updated_at_us)`+
+				` VALUES ('v1:repo:live', ?, ?, ?, ?, 7300)`,
+			atomLive.String(), atomLiveRevCur.String(), procLive.String(), procLiveRev.String(),
+		)
+		_ = sqliteutil.Exec(
+			conn,
+			`INSERT INTO deep_dream_negative_pairs (pair_key, left_id, left_rev, right_id, right_rev, updated_at_us)`+
+				` VALUES ('v1:repo:dead', ?, ?, ?, ?, 7301)`,
+			atomLive.String(), atomLiveRevCur.String(), atomDeleted.String(), atomDeletedRev.String(),
+		)
 	})
 
 	// Capture source SHA-256 before any migration runs.
@@ -1487,9 +1529,9 @@ func TestMigrateV1RawDictDecodeAndRejectedSuppressionParity(t *testing.T) {
 				migratedRejAtom.Fingerprint, migratedRejAtom.SourceCohortHash,
 				expectedRejAtomKey.Fingerprint, expectedRejAtomKey.SourceCohortHash)
 		}
-		gotKey, err := ProposalSuppressionKey(migratedRejAtom)
-		if err != nil || gotKey.String() != expectedRejAtomKey.String() {
-			t.Fatalf("rejected atom proposal suppression_key mismatch: got=%s want=%s err=%v", gotKey.String(), expectedRejAtomKey.String(), err)
+		gotKey := migratedRejAtom.SuppressionKey()
+		if gotKey != expectedRejAtomKey || gotKey.String() != expectedRejAtomKey.String() {
+			t.Fatalf("rejected atom proposal suppression_key mismatch: got=%s want=%s", gotKey.String(), expectedRejAtomKey.String())
 		}
 
 		// Also verify rejected procedure proposal has valid Go v2 structural ETC1 fingerprint (recomputed from [0x88;32]).
@@ -1700,7 +1742,12 @@ func TestMigrateSyntheticV4LegacyAndStreamingRawEvidence(t *testing.T) {
 
 	// Create old v1 vitality.sqlite MISSING recurrence_count & last_recurred_at_us columns!
 	createVitalityDB(t, b.dataDir, fmt.Sprintf("%d:%d", dev, ino), int64(frontier), 12345, true, func(conn *sqlite3.Conn) {
-		_ = execSQL(conn, `INSERT INTO proposal_audit_counts (proposal_id, proposal_revision_id, deep_dream_ignore_count, updated_at_us) VALUES (?, ?, 3, 5555)`, propID.String(), propRev.String())
+		_ = sqliteutil.Exec(
+			conn,
+			`INSERT INTO proposal_audit_counts (proposal_id, proposal_revision_id, deep_dream_ignore_count, updated_at_us)`+
+				` VALUES (?, ?, 3, 5555)`,
+			propID.String(), propRev.String(),
+		)
 	})
 
 	targetDir := filepath.Join(filepath.Dir(b.dataDir), "v2-from-v4")
@@ -1791,7 +1838,12 @@ func TestMigrateForceVitalityWALAndJournalFallback(t *testing.T) {
 
 	// Wrong identity "999999:999999" in vitality_meta.
 	createVitalityDB(t, b.dataDir, "999999:999999", int64(seq), 100, false, func(conn *sqlite3.Conn) {
-		_ = execSQL(conn, `INSERT INTO memory_vitality (object_kind, object_id, state, fade_multiplier_bps, updated_at_us) VALUES ('atom', ?, 'fading', 5000, 200)`, atomID.String())
+		_ = sqliteutil.Exec(
+			conn,
+			`INSERT INTO memory_vitality (object_kind, object_id, state, fade_multiplier_bps, updated_at_us)`+
+				` VALUES ('atom', ?, 'fading', 5000, 200)`,
+			atomID.String(),
+		)
 	})
 
 	rSkip, err := Migrate(context.Background(), MigrateOptions{SourceDataDir: b.dataDir, DryRun: true, ForceVitality: false})

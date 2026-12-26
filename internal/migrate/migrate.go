@@ -16,6 +16,7 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 
 	"github.com/google/uuid"
@@ -102,7 +103,7 @@ func Migrate(ctx context.Context, opts MigrateOptions) (*MigrationReport, error)
 	if err != nil {
 		return nil, err
 	}
-	objRowCount, err := querySingleInt64(srcRO.conn, `SELECT COUNT(*) FROM object_rows`)
+	objRowCount, err := sqliteutil.QuerySingleInt64(srcRO.conn, `SELECT COUNT(*) FROM object_rows`)
 	if err != nil {
 		return nil, fmt.Errorf("migrate: count legacy object_rows: %w", err)
 	}
@@ -326,7 +327,7 @@ func Migrate(ctx context.Context, opts MigrateOptions) (*MigrationReport, error)
 			return nil, fmt.Errorf("migrate: atomic rename %q -> %q: %w", stageDir, targetDir, err)
 		}
 		stagedRenamed = true
-		if err := fsyncDir(filepath.Dir(targetDir)); err != nil {
+		if err := security.FsyncDir(filepath.Dir(targetDir)); err != nil {
 			return nil, fmt.Errorf("migrate: fsync target parent dir: %w", err)
 		}
 	}
@@ -525,7 +526,6 @@ type journalScanData struct {
 	historicalWTTrans  []legacyObjectRow
 	fallbackRows       map[string]legacyObjectRow // populated only when useJournalFallback == true
 	fallbackProcStates map[string]string          // procedure_revision_id -> latest to_state in fallback replay
-	fallbackRelations  []store.Relation
 }
 
 type supportValidationInfo struct {
@@ -643,11 +643,11 @@ func scanLegacyJournal(
 		}
 
 		row := legacyObjectRow{
-			RepositoryID: colNullText(stmt, 4),
-			WorktreeID:   colNullText(stmt, 5),
-			TaskID:       colNullText(stmt, 6),
-			WorkstreamID: colNullText(stmt, 7),
-			SessionID:    colNullText(stmt, 8),
+			RepositoryID: sqliteutil.ScanNullText(stmt, 4),
+			WorktreeID:   sqliteutil.ScanNullText(stmt, 5),
+			TaskID:       sqliteutil.ScanNullText(stmt, 6),
+			WorkstreamID: sqliteutil.ScanNullText(stmt, 7),
+			SessionID:    sqliteutil.ScanNullText(stmt, 8),
 			PayloadJSON:  decoded,
 			Seq:          seq,
 		}
@@ -1518,12 +1518,12 @@ func (m *migrator) queryPrefixObjectRows(prefix string) ([]legacyObjectRow, erro
 			Epistemic:        stmt.ColumnText(5),
 			Authority:        stmt.ColumnText(6),
 			PublicationState: stmt.ColumnText(7),
-			SupportState:     colNullText(stmt, 8),
-			RepositoryID:     colNullText(stmt, 9),
-			WorktreeID:       colNullText(stmt, 10),
-			TaskID:           colNullText(stmt, 11),
-			WorkstreamID:     colNullText(stmt, 12),
-			SessionID:        colNullText(stmt, 13),
+			SupportState:     sqliteutil.ScanNullText(stmt, 8),
+			RepositoryID:     sqliteutil.ScanNullText(stmt, 9),
+			WorktreeID:       sqliteutil.ScanNullText(stmt, 10),
+			TaskID:           sqliteutil.ScanNullText(stmt, 11),
+			WorkstreamID:     sqliteutil.ScanNullText(stmt, 12),
+			SessionID:        sqliteutil.ScanNullText(stmt, 13),
 			PayloadJSON:      decoded,
 			Seq:              seq,
 		})
@@ -1594,12 +1594,12 @@ func loadLegacyObjectRowExact(
 		Epistemic:        stmt.ColumnText(5),
 		Authority:        stmt.ColumnText(6),
 		PublicationState: stmt.ColumnText(7),
-		SupportState:     colNullText(stmt, 8),
-		RepositoryID:     colNullText(stmt, 9),
-		WorktreeID:       colNullText(stmt, 10),
-		TaskID:           colNullText(stmt, 11),
-		WorkstreamID:     colNullText(stmt, 12),
-		SessionID:        colNullText(stmt, 13),
+		SupportState:     sqliteutil.ScanNullText(stmt, 8),
+		RepositoryID:     sqliteutil.ScanNullText(stmt, 9),
+		WorktreeID:       sqliteutil.ScanNullText(stmt, 10),
+		TaskID:           sqliteutil.ScanNullText(stmt, 11),
+		WorkstreamID:     sqliteutil.ScanNullText(stmt, 12),
+		SessionID:        sqliteutil.ScanNullText(stmt, 13),
 		PayloadJSON:      decoded,
 		Seq:              seq,
 	}, nil
@@ -1616,7 +1616,7 @@ func (m *migrator) countPrefixRows(prefix string) (int, error) {
 		return n, nil
 	}
 	upper := prefixUpperBound(prefix)
-	n, err := querySingleInt64(
+	n, err := sqliteutil.QuerySingleInt64(
 		m.src,
 		`SELECT COUNT(*) FROM object_rows WHERE row_id >= ? AND row_id < ?`,
 		prefix, upper,
@@ -1628,7 +1628,7 @@ func (m *migrator) countPrefixRows(prefix string) (int, error) {
 		if !strings.HasPrefix(rowID, prefix) {
 			continue
 		}
-		exists, qErr := querySingleInt64(
+		exists, qErr := sqliteutil.QuerySingleInt64(
 			m.src, `SELECT EXISTS(SELECT 1 FROM object_rows WHERE row_id = ?)`, rowID,
 		)
 		if qErr != nil {
@@ -1794,7 +1794,7 @@ func (m *migrator) migrateTombstones() error {
 			return err
 		}
 
-		if err := execSQL(m.tx.Conn(), `
+		if err := sqliteutil.Exec(m.tx.Conn(), `
 			INSERT INTO object_deletions (
 				target_kind, target_id, phase, deletion_generation, purge_job_id, purge_job_audit_ref,
 				semantic_kind_hash, canonical_payload_hash, scope_identity_hash, source_derivation_guard_hash,
@@ -1827,7 +1827,7 @@ func (m *migrator) migrateTombstones() error {
 		m.report.Counts.ObjectDeletions++
 
 		for _, h := range ev.DefaultRetrievalSuppressionRefHashes {
-			if err := execSQL(m.tx.Conn(), `
+			if err := sqliteutil.Exec(m.tx.Conn(), `
 				INSERT INTO suppression_hashes (ref_hash, target_kind, target_id)
 				VALUES (?, ?, ?)
 				ON CONFLICT(ref_hash) DO NOTHING
@@ -1872,7 +1872,7 @@ func (m *migrator) migrateTombstones() error {
 		if sp.DeletionGeneration > m.maxScopePurgeGen {
 			m.maxScopePurgeGen = sp.DeletionGeneration
 		}
-		if err := execSQL(m.tx.Conn(), `
+		if err := sqliteutil.Exec(m.tx.Conn(), `
 			INSERT INTO scope_purges (
 				repository_id, repository_revision, stage, confirmation_frontier,
 				deletion_generation, next_ordinal, purge_job_id, terminal_audit_ref,
@@ -4803,10 +4803,10 @@ func (m *migrator) migrateSourceRecords() error {
 			}
 			batch = append(batch, legacyObjectRow{
 				RowID:        stmt.ColumnText(0),
-				RepositoryID: colNullText(stmt, 1),
-				WorktreeID:   colNullText(stmt, 2),
-				TaskID:       colNullText(stmt, 3),
-				SessionID:    colNullText(stmt, 4),
+				RepositoryID: sqliteutil.ScanNullText(stmt, 1),
+				WorktreeID:   sqliteutil.ScanNullText(stmt, 2),
+				TaskID:       sqliteutil.ScanNullText(stmt, 3),
+				SessionID:    sqliteutil.ScanNullText(stmt, 4),
 				PayloadJSON:  decoded,
 				Seq:          seq,
 			})
@@ -5045,7 +5045,7 @@ func (m *migrator) countSkippedDormant() error {
 }
 
 func (m *migrator) finalizeStoreMeta(legacyFrontier int64) error {
-	return execSQL(m.tx.Conn(), `
+	return sqliteutil.Exec(m.tx.Conn(), `
 		UPDATE store_meta
 		SET seq_counter                = ?,
 		    object_deletion_generation = ?,
@@ -5169,10 +5169,8 @@ func (m *migrator) compileFallbackRecallTriggers(seenSrcRev map[string]bool) err
 }
 
 func normalizeLegacyProcedureJSON(raw json.RawMessage) ([]byte, error) {
-	var obj map[string]any
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&obj); err != nil {
+	obj, err := unmarshalJSONMapPreserveNumbers(raw)
+	if err != nil {
 		return nil, err
 	}
 	if draftMap, ok := obj["draft"].(map[string]any); ok {
@@ -5251,116 +5249,12 @@ func parse32ByteHash(raw json.RawMessage) [32]byte {
 	}
 	var hexStr string
 	if err := json.Unmarshal(raw, &hexStr); err == nil && len(hexStr) == 64 {
-		for i := 0; i < 32; i++ {
-			hi := fromHexNibble(hexStr[2*i])
-			lo := fromHexNibble(hexStr[2*i+1])
-			if hi < 0 || lo < 0 {
-				return out
-			}
-			arr[i] = byte((hi << 4) | lo)
+		if decoded, err := hex.DecodeString(hexStr); err == nil && len(decoded) == 32 {
+			copy(out[:], decoded)
+			return out
 		}
-		return arr
 	}
 	return out
-}
-
-func fromHexNibble(c byte) int {
-	switch {
-	case c >= '0' && c <= '9':
-		return int(c - '0')
-	case c >= 'a' && c <= 'f':
-		return int(c-'a') + 10
-	case c >= 'A' && c <= 'F':
-		return int(c-'A') + 10
-	default:
-		return -1
-	}
-}
-
-func querySingleInt64(conn *sqlite3.Conn, q string, args ...any) (int64, error) {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	if err := bindArgs(stmt, args); err != nil {
-		return 0, err
-	}
-	if !stmt.Step() {
-		return 0, stmt.Err()
-	}
-	return stmt.ColumnInt64(0), nil
-}
-
-func execSQL(conn *sqlite3.Conn, q string, args ...any) error {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	if err := bindArgs(stmt, args); err != nil {
-		return err
-	}
-	return stmt.Exec()
-}
-
-func bindArgs(stmt *sqlite3.Stmt, args []any) error {
-	for i, a := range args {
-		idx := i + 1
-		switch v := a.(type) {
-		case nil:
-			stmt.BindNull(idx)
-		case string:
-			stmt.BindText(idx, v)
-		case *string:
-			if v == nil {
-				stmt.BindNull(idx)
-			} else {
-				stmt.BindText(idx, *v)
-			}
-		case int:
-			stmt.BindInt64(idx, int64(v))
-		case int64:
-			stmt.BindInt64(idx, v)
-		case *int64:
-			if v == nil {
-				stmt.BindNull(idx)
-			} else {
-				stmt.BindInt64(idx, *v)
-			}
-		case bool:
-			if v {
-				stmt.BindInt64(idx, 1)
-			} else {
-				stmt.BindInt64(idx, 0)
-			}
-		case []byte:
-			if v == nil {
-				stmt.BindNull(idx)
-			} else {
-				stmt.BindBlob(idx, v)
-			}
-		default:
-			return fmt.Errorf("migrate: unsupported bind arg type %T", a)
-		}
-	}
-	return nil
-}
-
-func colNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	s := stmt.ColumnText(col)
-	return &s
-}
-
-func colNullInt64(stmt *sqlite3.Stmt, col int) *int64 {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnInt64(col)
-	return &v
 }
 
 func strPtr(s string) *string { return &s }

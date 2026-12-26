@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"evertrace/internal/security"
+	"evertrace/internal/sqliteutil"
 
 	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
@@ -36,7 +37,7 @@ func acquireOptionalSourceLock(sourceDataDir string) (*legacySourceLock, error) 
 	lockName := filepath.Base(sourceDataDir) + ".writer.lock"
 	lockPath := filepath.Join(parent, lockName)
 
-	fd, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := security.OpenNoEINTR(lockPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return &legacySourceLock{fd: -1}, nil
@@ -47,7 +48,7 @@ func acquireOptionalSourceLock(sourceDataDir string) (*legacySourceLock, error) 
 		return nil, fmt.Errorf("migrate: open source lock %q: %w", lockPath, err)
 	}
 	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
+	if err := security.FstatNoEINTR(fd, &st); err != nil {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("%w: fstat source lock: %v", ErrUnsafePath, err)
 	}
@@ -108,30 +109,17 @@ func validateNoSymlinkPath(path string, expectDir bool) (unix.Stat_t, error) {
 	if err != nil || len(parts) == 0 {
 		return unix.Stat_t{}, fmt.Errorf("%w: invalid absolute path %q", ErrUnsafePath, path)
 	}
-	curFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	parentFD, _, err := security.OpenNoSymlinkDir(filepath.Dir(path))
 	if err != nil {
-		return unix.Stat_t{}, fmt.Errorf("%w: open /: %v", ErrUnsafePath, err)
-	}
-	defer func() {
-		if curFD >= 0 {
-			_ = unix.Close(curFD)
+		if errors.Is(err, unix.ENOENT) {
+			return unix.Stat_t{}, os.ErrNotExist
 		}
-	}()
-	for _, comp := range parts[:len(parts)-1] {
-		nextFD, err := unix.Openat(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		_ = unix.Close(curFD)
-		curFD = -1
-		if err != nil {
-			if errors.Is(err, unix.ENOENT) {
-				return unix.Stat_t{}, os.ErrNotExist
-			}
-			return unix.Stat_t{}, fmt.Errorf("%w: ancestor %q: %v", ErrUnsafePath, comp, err)
-		}
-		curFD = nextFD
+		return unix.Stat_t{}, fmt.Errorf("%w: ancestor of %q: %v", ErrUnsafePath, path, err)
 	}
+	defer unix.Close(parentFD)
 
 	var st unix.Stat_t
-	if err := unix.Fstatat(curFD, parts[len(parts)-1], &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := security.FstatatNoEINTR(parentFD, parts[len(parts)-1], &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return unix.Stat_t{}, os.ErrNotExist
 		}
@@ -153,7 +141,7 @@ func hashRegularFileNoFollow(path string) (string, unix.Stat_t, error) {
 	if err != nil {
 		return "", unix.Stat_t{}, err
 	}
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := security.OpenNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return "", unix.Stat_t{}, fmt.Errorf("%w: open %q: %v", ErrUnsafePath, path, err)
 	}
@@ -161,7 +149,7 @@ func hashRegularFileNoFollow(path string) (string, unix.Stat_t, error) {
 	defer f.Close()
 
 	var fdSt unix.Stat_t
-	if err := unix.Fstat(fd, &fdSt); err != nil {
+	if err := security.FstatNoEINTR(fd, &fdSt); err != nil {
 		return "", unix.Stat_t{}, err
 	}
 	if fdSt.Dev != st.Dev || fdSt.Ino != st.Ino || fdSt.Mode&unix.S_IFMT != unix.S_IFREG {
@@ -273,36 +261,24 @@ func immutableReadOnlyURI(path string) string {
 }
 
 func validateLegacyHeader(conn *sqlite3.Conn) (appID int64, userVer int64, err error) {
-	appID, err = queryPragmaInt64(conn, `PRAGMA application_id`)
+	appID, err = sqliteutil.QuerySingleInt64(conn, `PRAGMA application_id`)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, fmt.Errorf("migrate: query PRAGMA application_id: %w", err)
 	}
 	if appID != LegacyApplicationID {
 		return appID, 0, fmt.Errorf("%w: application_id=0x%08x want 0x%08x (EVSJ)", ErrUnsupportedSchema, appID, LegacyApplicationID)
 	}
-	userVer, err = queryPragmaInt64(conn, `PRAGMA user_version`)
+	userVer, err = sqliteutil.QuerySingleInt64(conn, `PRAGMA user_version`)
 	if err != nil {
-		return appID, 0, err
+		return appID, 0, fmt.Errorf("migrate: query PRAGMA user_version: %w", err)
 	}
 	if userVer < minLegacyUserVer || userVer > maxLegacyUserVer {
-		return appID, userVer, fmt.Errorf("%w: user_version=%d supported range [%d..%d]", ErrUnsupportedSchema, userVer, minLegacyUserVer, maxLegacyUserVer)
+		return appID, userVer, fmt.Errorf(
+			"%w: user_version=%d supported range [%d..%d]",
+			ErrUnsupportedSchema, userVer, minLegacyUserVer, maxLegacyUserVer,
+		)
 	}
 	return appID, userVer, nil
-}
-
-func queryPragmaInt64(conn *sqlite3.Conn, sqlText string) (int64, error) {
-	stmt, _, err := conn.Prepare(sqlText)
-	if err != nil {
-		return 0, fmt.Errorf("migrate: prepare %s: %w", sqlText, err)
-	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return 0, fmt.Errorf("migrate: step %s: %w", sqlText, err)
-		}
-		return 0, fmt.Errorf("migrate: %s returned no rows", sqlText)
-	}
-	return stmt.ColumnInt64(0), nil
 }
 
 func copyFilePrivate(srcPath, dstPath string, mode uint32) error {
@@ -310,7 +286,7 @@ func copyFilePrivate(srcPath, dstPath string, mode uint32) error {
 	if err != nil {
 		return err
 	}
-	srcFD, err := unix.Open(srcPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	srcFD, err := security.OpenNoEINTR(srcPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("%w: open src %q: %v", ErrUnsafePath, srcPath, err)
 	}
@@ -318,7 +294,7 @@ func copyFilePrivate(srcPath, dstPath string, mode uint32) error {
 	defer srcFile.Close()
 
 	var fdSt unix.Stat_t
-	if err := unix.Fstat(srcFD, &fdSt); err != nil {
+	if err := security.FstatNoEINTR(srcFD, &fdSt); err != nil {
 		return err
 	}
 	if fdSt.Dev != st.Dev || fdSt.Ino != st.Ino || fdSt.Mode&unix.S_IFMT != unix.S_IFREG {
@@ -330,7 +306,7 @@ func copyFilePrivate(srcPath, dstPath string, mode uint32) error {
 		return err
 	}
 
-	dstFD, err := unix.Open(dstPath, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
+	dstFD, err := security.OpenNoEINTR(dstPath, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, mode)
 	if err != nil {
 		return fmt.Errorf("migrate: create %q: %w", dstPath, err)
 	}
@@ -340,7 +316,7 @@ func copyFilePrivate(srcPath, dstPath string, mode uint32) error {
 		_ = os.Remove(dstPath)
 		return fmt.Errorf("migrate: copy to %q: %w", dstPath, err)
 	}
-	if err := unix.Fchmod(dstFD, mode); err != nil {
+	if err := security.FchmodNoEINTR(dstFD, mode); err != nil {
 		_ = dstFile.Close()
 		_ = os.Remove(dstPath)
 		return fmt.Errorf("migrate: chmod %q: %w", dstPath, err)
@@ -396,16 +372,7 @@ func writeFileAtomicPrivate(path string, data []byte, mode uint32) error {
 		return err
 	}
 	ok = true
-	return fsyncDir(dir)
-}
-
-func fsyncDir(dir string) error {
-	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(fd)
-	return unix.Fsync(fd)
+	return security.FsyncDir(dir)
 }
 
 func copyNonDBAssets(sourceDir, stageDir string) ([]string, error) {

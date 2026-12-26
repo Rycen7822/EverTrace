@@ -1,11 +1,5 @@
 package migrate
 
-import (
-	"encoding/hex"
-
-	"evertrace/internal/model"
-)
-
 // MigrateOptions configures a read-only Rust v4-v8 -> Go v2 migration.
 type MigrateOptions struct {
 	// SourceDataDir is the legacy EverTrace data directory (containing store/evertrace.sqlite).
@@ -26,24 +20,6 @@ type MigrateOptions struct {
 	ForceVitality bool
 	// ReportJSONPath optionally writes the canonical JSON MigrationReport (mode 0600).
 	ReportJSONPath string
-}
-
-// SuppressionKey is the Go v2 anti-reproposal suppression key for rejected proposals,
-// matching Rust's RevisionProposal::suppression_key() = (fingerprint, source_cohort_hash, base_revision_id)
-// with Go v2 pure structural ETC1 Fingerprint.
-type SuppressionKey struct {
-	Fingerprint      [32]byte          `json:"fingerprint"`
-	SourceCohortHash [32]byte          `json:"source_cohort_hash"`
-	BaseRevisionID   *model.RevisionID `json:"base_revision_id"`
-}
-
-// String returns a deterministic canonical string encoding of SuppressionKey.
-func (k SuppressionKey) String() string {
-	base := "none"
-	if k.BaseRevisionID != nil {
-		base = k.BaseRevisionID.String()
-	}
-	return "v2:" + hex.EncodeToString(k.Fingerprint[:]) + ":" + hex.EncodeToString(k.SourceCohortHash[:]) + ":" + base
 }
 
 // MigrationCounts captures exact entity, skipped-item, and parity counts for reporting & assertions.

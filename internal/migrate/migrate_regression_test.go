@@ -9,6 +9,7 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 )
 
@@ -488,7 +489,7 @@ func TestMigrateAllPurgedChildEventsAndRelationPrefixes(t *testing.T) {
 			"procedures", "procedure_state_events", "procedure_usages",
 			"procedure_negative_evidence", "recall_needs", "recall_ledger_events",
 		} {
-			n, err := querySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM `+tbl)
+			n, err := sqliteutil.QuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM `+tbl)
 			if err != nil {
 				return err
 			}
@@ -1017,11 +1018,11 @@ func TestMigrateTiedSeqRevisionsSingleCurrentParity(t *testing.T) {
 			{"work_bindings", "record_id", wbHi},
 		}
 		for _, tc := range tableChecks {
-			curCnt, err := querySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM `+tc.table+` WHERE is_current = 1`)
+			curCnt, err := sqliteutil.QuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM `+tc.table+` WHERE is_current = 1`)
 			if err != nil {
 				return err
 			}
-			histCnt, err := querySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM `+tc.table+` WHERE is_current = 0`)
+			histCnt, err := sqliteutil.QuerySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM `+tc.table+` WHERE is_current = 0`)
 			if err != nil {
 				return err
 			}
@@ -1060,12 +1061,12 @@ func TestMigrateTiedSeqRevisionsSingleCurrentParity(t *testing.T) {
 			{"core_membership", cmHi},
 		}
 		for _, sc := range searchChecks {
-			curCnt, err := querySingleInt64(rx.Conn(),
+			curCnt, err := sqliteutil.QuerySingleInt64(rx.Conn(),
 				`SELECT COUNT(*) FROM search_docs WHERE object_kind = ? AND currentness = 'current'`, sc.objectKind)
 			if err != nil {
 				return err
 			}
-			histCnt, err := querySingleInt64(rx.Conn(),
+			histCnt, err := sqliteutil.QuerySingleInt64(rx.Conn(),
 				`SELECT COUNT(*) FROM search_docs WHERE object_kind = ? AND currentness = 'historical'`, sc.objectKind)
 			if err != nil {
 				return err
@@ -2684,7 +2685,7 @@ func runPurgedRepoTaskClosureCase(t *testing.T, includeRaw bool) {
 				t.Fatalf("prepare %q: %v", q, err)
 			}
 			defer stmt.Close()
-			if err := bindArgs(stmt, args); err != nil {
+			if err := sqliteutil.BindArgs(stmt, args...); err != nil {
 				t.Fatalf("bind %q: %v", q, err)
 			}
 			if !stmt.Step() {
