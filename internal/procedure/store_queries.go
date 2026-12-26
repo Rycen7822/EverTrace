@@ -1,21 +1,17 @@
 package procedure
 
 import (
+	"cmp"
 	"encoding/json"
 	"slices"
 
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
 
-func scanNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnText(col)
-	return &v
-}
+const procQueryBatchSize = 64
 
 func scanProcRow(stmt *sqlite3.Stmt) store.Procedure {
 	return store.Procedure{
@@ -23,10 +19,10 @@ func scanProcRow(stmt *sqlite3.Stmt) store.Procedure {
 		ProcedureID:      stmt.ColumnText(1),
 		IsCurrent:        stmt.ColumnInt64(2) != 0,
 		ScopeKind:        stmt.ColumnText(3),
-		RepositoryID:     scanNullText(stmt, 4),
-		WorktreeID:       scanNullText(stmt, 5),
+		RepositoryID:     sqliteutil.ScanNullText(stmt, 4),
+		WorktreeID:       sqliteutil.ScanNullText(stmt, 5),
 		PublicationState: stmt.ColumnText(6),
-		SupportState:     scanNullText(stmt, 7),
+		SupportState:     sqliteutil.ScanNullText(stmt, 7),
 		Title:            stmt.ColumnText(8),
 		Summary:          stmt.ColumnText(9),
 		CreatedAtUS:      stmt.ColumnInt64(10),
@@ -35,6 +31,64 @@ func scanProcRow(stmt *sqlite3.Stmt) store.Procedure {
 		UpdatedSeq:       stmt.ColumnInt64(13),
 		PayloadJSON:      stmt.ColumnText(14),
 	}
+}
+
+func loadCheckpointsForEpisodes(r *store.ReadTx, epRevs map[string]struct{}) ([]CheckpointWithSeq, error) {
+	if len(epRevs) == 0 {
+		return nil, nil
+	}
+	revIDs := make([]string, 0, len(epRevs))
+	for id := range epRevs {
+		if id != "" {
+			revIDs = append(revIDs, id)
+		}
+	}
+	if len(revIDs) == 0 {
+		return nil, nil
+	}
+	slices.Sort(revIDs)
+
+	type rawCP struct {
+		cp  WorkCheckpointRecord
+		seq uint64
+		key string
+	}
+	var rows []rawCP
+	for start := 0; start < len(revIDs); start += procQueryBatchSize {
+		chunk := revIDs[start:min(start+procQueryBatchSize, len(revIDs))]
+		q := `SELECT updated_seq, checkpoint_key, payload_json FROM work_checkpoints ` +
+			`WHERE episode_revision_id IN (` + sqliteutil.Placeholders(len(chunk)) + `) ` +
+			`ORDER BY updated_seq ASC, checkpoint_key ASC`
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if err := sqliteutil.ForEach(r.Conn(), q, func(stmt *sqlite3.Stmt) error {
+			seq := uint64(stmt.ColumnInt64(0))
+			key := stmt.ColumnText(1)
+			var cp WorkCheckpointRecord
+			if err := json.Unmarshal([]byte(stmt.ColumnText(2)), &cp); err != nil {
+				return ErrStoreCorrupt
+			}
+			rows = append(rows, rawCP{cp: cp, seq: seq, key: key})
+			return nil
+		}, args...); err != nil {
+			return nil, err
+		}
+	}
+	if len(revIDs) > procQueryBatchSize {
+		slices.SortFunc(rows, func(a, b rawCP) int {
+			if c := cmp.Compare(a.seq, b.seq); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.key, b.key)
+		})
+	}
+	out := make([]CheckpointWithSeq, len(rows))
+	for i, row := range rows {
+		out[i] = CheckpointWithSeq{Checkpoint: row.cp, Seq: row.seq}
+	}
+	return out, nil
 }
 
 func loadActiveQuarantines(r *store.ReadTx) (map[model.RevisionID][]model.ProcedureLocalContext, error) {
@@ -415,14 +469,14 @@ func scanNegativeRow(stmt *sqlite3.Stmt) store.ProcedureNegativeEvidence {
 		NegativeEvidenceID:  stmt.ColumnText(0),
 		ProcedureRevisionID: stmt.ColumnText(1),
 		TaskID:              stmt.ColumnText(2),
-		RepositoryID:        scanNullText(stmt, 3),
-		WorktreeID:          scanNullText(stmt, 4),
+		RepositoryID:        sqliteutil.ScanNullText(stmt, 3),
+		WorktreeID:          sqliteutil.ScanNullText(stmt, 4),
 		Level:               stmt.ColumnText(5),
 		ReviewStatus:        stmt.ColumnText(6),
-		LatestReviewID:      scanNullText(stmt, 7),
+		LatestReviewID:      sqliteutil.ScanNullText(stmt, 7),
 		UpdatedSeq:          stmt.ColumnInt64(8),
 		PayloadJSON:         stmt.ColumnText(9),
-		LatestReviewJSON:    scanNullText(stmt, 10),
+		LatestReviewJSON:    sqliteutil.ScanNullText(stmt, 10),
 	}
 }
 
@@ -528,28 +582,7 @@ func hasBindingField(state model.ConstraintState, field model.ConstraintField) b
 	return false
 }
 
-func equalTaskPtr(a, b *model.TaskID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalWorkstreamPtr(a, b *model.WorkstreamID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalAttemptPtr(a, b *model.AttemptID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalEpisodePtr(a, b *model.WorkEpisodeID) bool {
+func equalPtr[T comparable](a, b *T) bool {
 	if a == nil || b == nil {
 		return a == b
 	}

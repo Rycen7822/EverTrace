@@ -32,7 +32,7 @@ func (c CompiledRelativeContext) QuarantineRelevant(
 	if c.Phase != nil && prior.Phase != c.Phase.ToUsagePhase() {
 		return false
 	}
-	if c.FailureSignatureKnown && !equalStringPtr(prior.FailureSignature, c.FailureSignature) {
+	if c.FailureSignatureKnown && !equalPtr(prior.FailureSignature, c.FailureSignature) {
 		return false
 	}
 	return true
@@ -41,13 +41,6 @@ func (c CompiledRelativeContext) QuarantineRelevant(
 // LocalContextCompatible checks exact equality of two ProcedureLocalContexts.
 func LocalContextCompatible(a, b model.ProcedureLocalContext) bool {
 	return a.Equal(b)
-}
-
-func equalStringPtr(a, b *string) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 // Route evaluates up to MaxCandidates tracked procedure candidates against Kleene
@@ -63,23 +56,11 @@ func Route(
 	siblingExploration bool,
 	explicitReuse bool,
 ) RouteResult {
-	if ctx.Intent == IntentHistoryLookup {
-		return RouteResult{Status: StatusHistoryLookupBypass}
-	}
-	if len(candidates) > MaxCandidates {
-		return emptyRouteResult()
-	}
-	mode := GuidanceNormal
-	if !explicitReuse && (unresolvedCompeting || siblingExploration) {
-		mode = GuidanceGuardrailOnly
-	}
-	routed := make([]RoutedProcedure, 0, len(candidates))
-	for _, cand := range candidates {
-		if item, ok := EvaluateCandidate(ctx, cand, current, previous, scenarioFresh, mode); ok {
-			routed = append(routed, item)
-		}
-	}
-	return SelectRouteResult(routed)
+	return RouteWithQuarantines(
+		ctx, candidates, current, previous,
+		scenarioFresh, unresolvedCompeting, siblingExploration, explicitReuse,
+		nil, nil,
+	)
 }
 
 // RouteWithQuarantines runs tracked routing while applying localized quarantine

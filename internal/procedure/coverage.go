@@ -113,18 +113,6 @@ func (v VerifiedCoverage) ApplyIncrementalBoundary(cand *model.SemanticCandidate
 	return true
 }
 
-// PermitsAutoFull checks that verified coverage permits auto_eligible_full acceptance.
-func (v VerifiedCoverage) PermitsAutoFull(frontier uint64, draft model.ProcedureDraft, sourceRefs []string) bool {
-	return v.Frontier == frontier &&
-		v.Draft.Equal(draft) &&
-		slices.Equal(v.SourceRefs, sourceRefs) &&
-		len(v.Summary.InventoryRefs) > 0 &&
-		len(v.Summary.Omissions) == 0 &&
-		len(v.Summary.EquivalentAssets) == 0 &&
-		v.IncrementalTarget == nil &&
-		!v.Summary.LikelyRedundant
-}
-
 func equalStageAlignment(a, b *model.ProcedureStageAlignment) bool {
 	if a == nil || b == nil {
 		return a == b

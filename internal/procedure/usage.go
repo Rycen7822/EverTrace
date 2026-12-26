@@ -13,7 +13,9 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 // InputObsTiming carries the sequence and receipt recorded timestamp for an
@@ -250,8 +252,8 @@ func ValidatePhysicalUsage(
 			return false, adoptedAttempt, nil
 		}
 		if _, inOps := opSet[eff.OperationID]; !inOps ||
-			!equalRepoPtr(usage.LocalContext.RepositoryID, eff.RepositoryID) ||
-			!equalWorktreePtr(usage.LocalContext.WorktreeID, eff.WorktreeID) {
+			!equalPtr(usage.LocalContext.RepositoryID, eff.RepositoryID) ||
+			!equalPtr(usage.LocalContext.WorktreeID, eff.WorktreeID) {
 			return false, adoptedAttempt, nil
 		}
 		b, ok := resolveUsageBinding(pctx, usage, eff.OperationID)
@@ -299,10 +301,10 @@ func resolveUsageBinding(
 
 		if len(refs) > 0 {
 			if binding.AssignmentStatus != "resolved" ||
-				!equalTaskPtr(binding.PrimaryBinding.TaskID, cur.PrimaryBinding.TaskID) ||
-				!equalWorkstreamPtr(binding.PrimaryBinding.WorkstreamID, cur.PrimaryBinding.WorkstreamID) ||
-				!equalAttemptPtr(binding.PrimaryBinding.AttemptID, cur.PrimaryBinding.AttemptID) ||
-				!equalEpisodePtr(binding.PrimaryBinding.EpisodeID, cur.PrimaryBinding.EpisodeID) {
+				!equalPtr(binding.PrimaryBinding.TaskID, cur.PrimaryBinding.TaskID) ||
+				!equalPtr(binding.PrimaryBinding.WorkstreamID, cur.PrimaryBinding.WorkstreamID) ||
+				!equalPtr(binding.PrimaryBinding.AttemptID, cur.PrimaryBinding.AttemptID) ||
+				!equalPtr(binding.PrimaryBinding.EpisodeID, cur.PrimaryBinding.EpisodeID) {
 				return WorkBindingRecord{}, false
 			}
 		}
@@ -1540,6 +1542,9 @@ func (s *Service) UsageFeedbackForRevision(ctx context.Context, revID model.Revi
 }
 
 // SearchableProcedureRevisions returns current active procedure revision IDs.
+//
+// Deprecated: test-only helper retained through Wave 2 for
+// tests/procedures_and_semantics; retire in Wave 3.
 func (s *Service) SearchableProcedureRevisions(ctx context.Context, includeProbationary bool) (map[string]struct{}, error) {
 	if s.store == nil {
 		return nil, ErrInvalidInput
@@ -1550,15 +1555,10 @@ func (s *Service) SearchableProcedureRevisions(ctx context.Context, includeProba
 		if includeProbationary {
 			q = `SELECT revision_id FROM procedures WHERE is_current = 1 AND publication_state IN ('active_stable', 'active_probationary')`
 		}
-		stmt, _, err := rx.Conn().Prepare(q)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for stmt.Step() {
+		return sqliteutil.ForEach(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
 			out[stmt.ColumnText(0)] = struct{}{}
-		}
-		return stmt.Err()
+			return nil
+		})
 	})
 	return out, err
 }
@@ -1710,20 +1710,157 @@ func findProcedureSearchDocIDs(r *store.ReadTx, revID string) ([]string, error) 
 	return ids, stmt.Err()
 }
 
-func buildProcedureSearchDoc(proc store.Procedure, cur, lifecycle string, seq int64) store.SearchDoc {
+// BuildProcedureSearchDoc builds the canonical search_docs object-projection
+// row for a model.ProcedureRevision at the given publication state and currentness.
+func BuildProcedureSearchDoc(
+	rev model.ProcedureRevision,
+	pubState model.ProcedurePublicationState,
+	isCurrent bool,
+	occurredAtUS int64,
+	seq int64,
+) store.SearchDoc {
+	revID := rev.RevisionID.String()
+	procID := rev.ProcedureID.String()
+	objKind := "procedure_revision"
+	cur := procedureSearchCurrentness(isCurrent)
+	lifecycle := procedureSearchLifecycle(pubState)
+	var repoID, wtID *string
+	if rev.Draft.Scope.RepositoryID != "" {
+		v := rev.Draft.Scope.RepositoryID.String()
+		repoID = &v
+	}
+	if rev.Draft.Scope.WorktreeID != "" {
+		v := rev.Draft.Scope.WorktreeID.String()
+		wtID = &v
+	}
+	ts := rev.CreatedAtUS
+	if occurredAtUS > 0 {
+		ts = occurredAtUS
+	}
+	parts := []string{rev.Draft.Title, rev.Draft.Summary}
+	parts = append(parts, rev.Draft.Actions.Stages...)
+	parts = append(parts, rev.Draft.When.Goals...)
+	return store.SearchDoc{
+		DocID:                 revID,
+		RowVariant:            "object",
+		CandidateID:           &revID,
+		SourceRef:             &procID,
+		ObjectKind:            &objKind,
+		Currentness:           &cur,
+		Lifecycle:             &lifecycle,
+		InstructionAuthority:  string(model.InstructionAuthorityNone),
+		RepositoryID:          repoID,
+		WorktreeID:            wtID,
+		EventTimeUS:           ts,
+		RecordedAtUS:          ts,
+		TimeDomain:            "recorded",
+		RetrievalCompleteness: "complete",
+		Text:                  strings.Join(parts, "\n"),
+		UpdatedSeq:            seq,
+	}
+}
+
+// SyncProcedureSearchDocTx atomically projects rev into search_docs (marking any
+// parent revision search_docs historical when isCurrent is true, and preserving
+// existing metadata columns and legacy `search:object:` text on existing rows).
+// Shared by both internal/procedure and internal/governance.
+func SyncProcedureSearchDocTx(
+	tx *store.Tx,
+	rev model.ProcedureRevision,
+	pubState model.ProcedurePublicationState,
+	isCurrent bool,
+	occurredAtUS int64,
+) error {
+	if tx == nil {
+		return ErrInvalidInput
+	}
+	if isCurrent && rev.ParentRevisionID != nil {
+		parentIDs, err := findProcedureSearchDocIDs(tx.ReadTx, rev.ParentRevisionID.String())
+		if err != nil {
+			return err
+		}
+		for _, docID := range parentIDs {
+			prevDoc, err := tx.GetSearchDoc(docID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					continue
+				}
+				return err
+			}
+			hist := "historical"
+			prevDoc.Currentness = &hist
+			prevDoc.UpdatedSeq = tx.Seq()
+			if _, err := tx.UpsertSearchDoc(*prevDoc); err != nil {
+				return err
+			}
+		}
+	}
+	doc := BuildProcedureSearchDoc(rev, pubState, isCurrent, occurredAtUS, tx.Seq())
+	return upsertProcedureSearchDocTx(tx, doc)
+}
+
+func upsertProcedureSearchDocTx(tx *store.Tx, doc store.SearchDoc) error {
+	docIDs, err := findProcedureSearchDocIDs(tx.ReadTx, doc.DocID)
+	if err != nil {
+		return err
+	}
+	if len(docIDs) == 0 {
+		_, err := tx.UpsertSearchDoc(doc)
+		return err
+	}
+	for _, existingID := range docIDs {
+		existing, err := tx.GetSearchDoc(existingID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		updated := doc
+		updated.DocID = existing.DocID
+		if updated.SourceKind == nil {
+			updated.SourceKind = existing.SourceKind
+		}
+		if updated.SuppressionRefHash == nil {
+			updated.SuppressionRefHash = existing.SuppressionRefHash
+		}
+		if updated.SourceRole == nil {
+			updated.SourceRole = existing.SourceRole
+		}
+		if updated.ContentTrust == nil {
+			updated.ContentTrust = existing.ContentTrust
+		}
+		if updated.CaptureCompleteness == nil {
+			updated.CaptureCompleteness = existing.CaptureCompleteness
+		}
+		if updated.SourceSequence == 0 {
+			updated.SourceSequence = existing.SourceSequence
+		}
+		if existing.Text != "" && strings.HasPrefix(existing.DocID, "search:object:") {
+			updated.Text = existing.Text
+		}
+		updated.UpdatedSeq = tx.Seq()
+		if _, err := tx.UpsertSearchDoc(updated); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func syncProcedureSearchDocTx(tx *store.Tx, proc store.Procedure) error {
+	var pr model.ProcedureRevision
+	if err := json.Unmarshal([]byte(proc.PayloadJSON), &pr); err == nil && pr.RevisionID.String() == proc.RevisionID {
+		doc := BuildProcedureSearchDoc(
+			pr, model.ProcedurePublicationState(proc.PublicationState), proc.IsCurrent, proc.CreatedAtUS, tx.Seq(),
+		)
+		return upsertProcedureSearchDocTx(tx, doc)
+	}
+	cur := procedureSearchCurrentness(proc.IsCurrent)
+	lifecycle := procedureSearchLifecycle(model.ProcedurePublicationState(proc.PublicationState))
 	revID := proc.RevisionID
 	procID := proc.ProcedureID
 	objKind := "procedure_revision"
-	parts := []string{proc.Title, proc.Summary}
-	var pr model.ProcedureRevision
-	if err := json.Unmarshal([]byte(proc.PayloadJSON), &pr); err == nil {
-		if pr.Draft.Title != "" || pr.Draft.Summary != "" {
-			parts = []string{pr.Draft.Title, pr.Draft.Summary}
-		}
-		parts = append(parts, pr.Draft.Actions.Stages...)
-		parts = append(parts, pr.Draft.When.Goals...)
-	}
-	return store.SearchDoc{
+	doc := store.SearchDoc{
 		DocID:                 revID,
 		RowVariant:            "object",
 		CandidateID:           &revID,
@@ -1738,40 +1875,10 @@ func buildProcedureSearchDoc(proc store.Procedure, cur, lifecycle string, seq in
 		RecordedAtUS:          proc.CreatedAtUS,
 		TimeDomain:            "recorded",
 		RetrievalCompleteness: "complete",
-		Text:                  strings.Join(parts, "\n"),
-		UpdatedSeq:            seq,
+		Text:                  strings.Join([]string{proc.Title, proc.Summary}, "\n"),
+		UpdatedSeq:            tx.Seq(),
 	}
-}
-
-func syncProcedureSearchDocTx(tx *store.Tx, proc store.Procedure) error {
-	cur := procedureSearchCurrentness(proc.IsCurrent)
-	lifecycle := procedureSearchLifecycle(model.ProcedurePublicationState(proc.PublicationState))
-	docIDs, err := findProcedureSearchDocIDs(tx.ReadTx, proc.RevisionID)
-	if err != nil {
-		return err
-	}
-	if len(docIDs) == 0 {
-		_, err := tx.UpsertSearchDoc(buildProcedureSearchDoc(proc, cur, lifecycle, tx.Seq()))
-		return err
-	}
-	for _, docID := range docIDs {
-		doc, err := tx.GetSearchDoc(docID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			return err
-		}
-		c := cur
-		l := lifecycle
-		doc.Currentness = &c
-		doc.Lifecycle = &l
-		doc.UpdatedSeq = tx.Seq()
-		if _, err := tx.UpsertSearchDoc(*doc); err != nil {
-			return err
-		}
-	}
-	return nil
+	return upsertProcedureSearchDocTx(tx, doc)
 }
 
 func loadEpisodeByRevision(r *store.ReadTx, revID string) (model.WorkEpisode, bool, error) {
@@ -1796,48 +1903,46 @@ func loadCurrentProceduresByRevIDs(r *store.ReadTx, revIDs []string) (map[string
 	if len(revIDs) == 0 {
 		return out, nil
 	}
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT revision_id, procedure_id, is_current, scope_kind, repository_id, worktree_id,
-		       publication_state, support_state, title, summary,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM procedures WHERE is_current = 1
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	wanted := make(map[string]struct{}, len(revIDs))
+	unique := make([]string, 0, len(revIDs))
+	seen := make(map[string]struct{}, len(revIDs))
 	for _, id := range revIDs {
-		wanted[id] = struct{}{}
-	}
-	for stmt.Step() {
-		revID := stmt.ColumnText(0)
-		if _, ok := wanted[revID]; !ok {
+		if id == "" {
 			continue
 		}
-		out[revID] = scanProcRow(stmt)
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			unique = append(unique, id)
+		}
 	}
-	return out, stmt.Err()
+	for start := 0; start < len(unique); start += procQueryBatchSize {
+		chunk := unique[start:min(start+procQueryBatchSize, len(unique))]
+		q := `SELECT revision_id, procedure_id, is_current, scope_kind, repository_id, worktree_id,
+		             publication_state, support_state, title, summary,
+		             created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
+		      FROM procedures
+		      WHERE is_current = 1 AND revision_id IN (` + sqliteutil.Placeholders(len(chunk)) + `)`
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if err := sqliteutil.ForEach(r.Conn(), q, func(stmt *sqlite3.Stmt) error {
+			row := scanProcRow(stmt)
+			out[row.RevisionID] = row
+			return nil
+		}, args...); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
 func loadProcedureByRevision(r *store.ReadTx, revID string) (*store.Procedure, error) {
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT revision_id, procedure_id, is_current, scope_kind, repository_id, worktree_id,
-		       publication_state, support_state, title, summary,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM procedures WHERE revision_id = ?
-	`)
+	row, err := r.GetProcedureByRef(revID)
 	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrNotFound
+		}
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, revID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, ErrNotFound
-	}
-	row := scanProcRow(stmt)
-	return &row, nil
+	return row, nil
 }

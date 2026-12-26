@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"evertrace/internal/codec"
@@ -518,12 +517,6 @@ type ProcedurePresentation struct {
 	Done          *model.ProcedureDone    `json:"done,omitempty"`
 }
 
-// FormatPromptTimestamp formats microseconds since Unix epoch as "YYYY-MM-DD HH:MM UTC (Weekday)".
-func FormatPromptTimestamp(us int64) string {
-	t := time.UnixMicro(us).UTC()
-	return t.Format("2006-01-02 15:04 UTC (Monday)")
-}
-
 func buildPresentationWhen(w model.ProcedureWhen) *PresentationWhen {
 	pw := &PresentationWhen{
 		Stage: w.Stage,
@@ -558,6 +551,9 @@ func nonNilStrings(in []string) []string {
 }
 
 // FormatTrackedPresentation formats a tracked RoutedProcedure into the MCP procedure card payload.
+//
+// Deprecated: test-only duplicate retained through Wave 2 for tests/procedures_and_semantics;
+// production callers use search.FormatProcedurePresentation. Retire in Wave 3.
 func FormatTrackedPresentation(rev *model.ProcedureRevision, item RoutedProcedure) ProcedurePresentation {
 	apply := item.Decision == DecisionApply
 	guardrail := item.Mode == GuidanceGuardrailOnly
@@ -579,7 +575,7 @@ func FormatTrackedPresentation(rev *model.ProcedureRevision, item RoutedProcedur
 		p.Description = rev.Draft.Summary
 		p.Kind = rev.Draft.Kind
 		if rev.CreatedAtUS > 0 {
-			p.UpdatedAt = FormatPromptTimestamp(rev.CreatedAtUS)
+			p.UpdatedAt = time.UnixMicro(rev.CreatedAtUS).UTC().Format("2006-01-02 15:04 UTC (Monday)")
 		}
 		p.When = buildPresentationWhen(rev.Draft.When)
 	}
@@ -598,6 +594,9 @@ func FormatTrackedPresentation(rev *model.ProcedureRevision, item RoutedProcedur
 
 // FormatUntrackedPresentation formats an untracked skill delivery card per commit 05cdbcfe:
 // decision="APPLY", reason="scope_matched_untracked", guardrail_only=false, usage_tracked=false.
+//
+// Deprecated: test-only duplicate retained through Wave 2 for tests/procedures_and_semantics;
+// production callers use search.FormatDraftProcedurePresentation. Retire in Wave 3.
 func FormatUntrackedPresentation(rev model.ProcedureRevision) ProcedurePresentation {
 	actions := rev.Draft.Actions
 	done := rev.Draft.Done
@@ -617,7 +616,7 @@ func FormatUntrackedPresentation(rev model.ProcedureRevision) ProcedurePresentat
 		Done:          &done,
 	}
 	if rev.CreatedAtUS > 0 {
-		p.UpdatedAt = FormatPromptTimestamp(rev.CreatedAtUS)
+		p.UpdatedAt = time.UnixMicro(rev.CreatedAtUS).UTC().Format("2006-01-02 15:04 UTC (Monday)")
 	}
 	return p
 }
@@ -674,12 +673,8 @@ func cardUsageTracked(card ipc.McpItem) bool {
 // BoundTrackedProcedures enforces search_token_budget on an MCP search envelope's procedures
 // partition and returns ONLY the surviving tracked procedure revision IDs eligible for McpReturned.
 //
-// Critical contract (05cdbcfe + procedure_usage_harm.rs):
-//   - Tracked cards (`usage_tracked: true`) obey `search_token_budget * 4` (capped at SearchHardBytes):
-//     when `search_token_budget == 0`, tracked cards are stripped into `next_refs`, `truncated=true`,
-//     and NOT returned for McpReturned confirmation.
-//   - Untracked skill cards (`usage_tracked: false`) are independent of the `search_token_budget=0`
-//     tracking cap and never enter McpReturned confirmation.
+// Deprecated: test-only duplicate retained through Wave 2 for tests/procedures_and_semantics;
+// production callers use mcpsvc.BoundResult + mcpsvc.ExtractProcedureDeliveryAck. Retire in Wave 3.
 func BoundTrackedProcedures(env *ipc.McpResultEnvelope, searchTokenBudget uint32) []model.RevisionID {
 	if env == nil {
 		return nil
@@ -783,30 +778,6 @@ func cardRef(card ipc.McpItem) string {
 	return ""
 }
 
-// ReferencedFields collects all ConstraintFields referenced recursively by expr.
-func ReferencedFields(expr model.ConstraintExpr) map[model.ConstraintField]struct{} {
-	out := make(map[model.ConstraintField]struct{})
-	collectReferencedFields(expr, out)
-	return out
-}
-
-func collectReferencedFields(expr model.ConstraintExpr, out map[model.ConstraintField]struct{}) {
-	switch expr.Op {
-	case model.OpAll, model.OpAny:
-		for _, term := range expr.Terms {
-			collectReferencedFields(term, out)
-		}
-	case model.OpNot:
-		if expr.Term != nil {
-			collectReferencedFields(*expr.Term, out)
-		}
-	case model.OpEq, model.OpIn, model.OpExists, model.OpChanged, model.OpTransitioned:
-		if expr.Field.Valid() {
-			out[expr.Field] = struct{}{}
-		}
-	}
-}
-
 func mergeSortedUnique[T ~string](dst *codec.NonNilSlice[T], extra []T) {
 	if len(extra) == 0 {
 		if *dst == nil {
@@ -819,19 +790,4 @@ func mergeSortedUnique[T ~string](dst *codec.NonNilSlice[T], extra []T) {
 	slices.Sort(combined)
 	combined = slices.Compact(combined)
 	*dst = codec.NonNilSlice[T](combined)
-}
-
-func parseNullableString(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
-}
-
-func strPtr(s string) *string {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	v := s
-	return &v
 }

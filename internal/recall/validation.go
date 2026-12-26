@@ -238,8 +238,8 @@ func ValidateNeedAgainstCurrent(
 		need.TaskID != anchor.TaskID ||
 		need.WorkstreamID != anchor.WorkstreamID ||
 		need.EpisodeRevisionID != anchor.EpisodeRevisionID ||
-		!equalRepoPtr(need.RepositoryID, anchor.RepositoryID) ||
-		!equalWtPtr(need.WorktreeID, anchor.WorktreeID) ||
+		!equalPtr(need.RepositoryID, anchor.RepositoryID) ||
+		!equalPtr(need.WorktreeID, anchor.WorktreeID) ||
 		need.SourceWatermark != checkpoint.SourceWatermark ||
 		need.BoundaryEventRef != checkpoint.StableKey() ||
 		!triggerStateEqual(need.TriggerState, currentTriggerState) {
@@ -1343,35 +1343,7 @@ func sortedUniqueStrings(in []string) codec.NonNilSlice[string] {
 	return codec.NonNilSlice[string](cp)
 }
 
-func equalRepoPtr(a, b *model.RepositoryID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalWtPtr(a, b *model.WorktreeID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalSnapPtr(a, b *model.WorktreeSnapshotID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalBindPtr(a, b *model.WorkBindingRevisionID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalRevPtr(a, b *model.RevisionID) bool {
+func equalPtr[T comparable](a, b *T) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
@@ -1382,16 +1354,16 @@ func triggerStateEqual(a, b model.RecallTriggerState) bool {
 	return a.PhaseKind == b.PhaseKind &&
 		a.VerifierState == b.VerifierState &&
 		slices.Equal(a.AttemptIDs, b.AttemptIDs) &&
-		equalSnapPtr(a.WorktreeSnapshotID, b.WorktreeSnapshotID) &&
-		equalBindPtr(a.BindingRevisionID, b.BindingRevisionID) &&
+		equalPtr(a.WorktreeSnapshotID, b.WorktreeSnapshotID) &&
+		equalPtr(a.BindingRevisionID, b.BindingRevisionID) &&
 		slices.Equal(a.ScopeEffectRefs, b.ScopeEffectRefs)
 }
 
 func recallPlanEqual(a, b model.RecallPlan) bool {
 	return a.Reason == b.Reason &&
 		slices.Equal(a.NormativeConstraintRefs, b.NormativeConstraintRefs) &&
-		equalRevPtr(a.RelevantEpisodeRevision, b.RelevantEpisodeRevision) &&
-		equalRevPtr(a.ApplicableProcedureRevision, b.ApplicableProcedureRevision) &&
+		equalPtr(a.RelevantEpisodeRevision, b.RelevantEpisodeRevision) &&
+		equalPtr(a.ApplicableProcedureRevision, b.ApplicableProcedureRevision) &&
 		slices.Equal(a.OpenLoops, b.OpenLoops) &&
 		slices.Equal(a.StaleDeliveredObjects, b.StaleDeliveredObjects) &&
 		slices.Equal(a.SupportingEvidenceRefs, b.SupportingEvidenceRefs)

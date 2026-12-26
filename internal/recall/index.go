@@ -2,7 +2,6 @@ package recall
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -341,45 +340,20 @@ func buildFieldEntries(entries []TriggerEntry) map[model.ConstraintField][]int {
 	res := make(map[model.ConstraintField][]int)
 	for i, e := range entries {
 		fieldSet := make(map[model.ConstraintField]struct{})
-		collectFields(e.Contract.MatchExpr, fieldSet)
-		collectFields(e.Contract.SuppressExpr, fieldSet)
-		collectFields(e.Contract.ResolveExpr, fieldSet)
+		for _, expr := range []model.ConstraintExpr{
+			e.Contract.MatchExpr,
+			e.Contract.SuppressExpr,
+			e.Contract.ResolveExpr,
+		} {
+			for _, f := range expr.ReferencedFields() {
+				fieldSet[f] = struct{}{}
+			}
+		}
 		for f := range fieldSet {
 			res[f] = append(res[f], i)
 		}
 	}
 	return res
-}
-
-// ReferencedFields returns the deduplicated sorted fields referenced by expr.
-func ReferencedFields(expr model.ConstraintExpr) []model.ConstraintField {
-	set := make(map[model.ConstraintField]struct{})
-	collectFields(expr, set)
-	out := make([]model.ConstraintField, 0, len(set))
-	for f := range set {
-		out = append(out, f)
-	}
-	slices.SortFunc(out, func(a, b model.ConstraintField) int {
-		return cmp.Compare(string(a), string(b))
-	})
-	return out
-}
-
-func collectFields(expr model.ConstraintExpr, out map[model.ConstraintField]struct{}) {
-	switch expr.Op {
-	case model.OpAll, model.OpAny:
-		for _, t := range expr.Terms {
-			collectFields(t, out)
-		}
-	case model.OpNot:
-		if expr.Term != nil {
-			collectFields(*expr.Term, out)
-		}
-	case model.OpEq, model.OpIn, model.OpExists, model.OpChanged, model.OpTransitioned:
-		if expr.Field.Valid() {
-			out[expr.Field] = struct{}{}
-		}
-	}
 }
 
 // ToHostwireCue converts a model.RecallCueSnapshot to hostwire.RecallCueSnapshot

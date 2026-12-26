@@ -227,15 +227,15 @@ func (s *Service) RecordNegative(ctx context.Context, req RecordNegativeRequest)
 		}
 
 		// Localizability check: resolved correlation AND applicability_expr ONLY references {Phase, FailureSignature}.
-		fields := ReferencedFields(procRev.Draft.ApplicabilityExpr)
+		fields := procRev.Draft.ApplicabilityExpr.ReferencedFields()
 		fieldsLocalizable := true
-		for f := range fields {
+		for _, f := range fields {
 			if f != model.FieldPhase && f != model.FieldFailureSignature {
 				fieldsLocalizable = false
 				break
 			}
 		}
-		_, refsSig := fields[model.FieldFailureSignature]
+		refsSig := slices.Contains(fields, model.FieldFailureSignature)
 		localizable := usage.CorrelationState == model.ProcCorrelationResolved &&
 			fieldsLocalizable &&
 			(!refsSig || usage.LocalContext.FailureSignature != nil)

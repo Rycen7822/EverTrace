@@ -104,8 +104,8 @@ func CompileStageTrace(
 		e := ep.Episode
 		if e.TaskID != target.TaskID ||
 			e.WorkstreamID != target.WorkstreamID ||
-			!equalRepoPtr(e.RepositoryInstanceID, target.RepositoryInstanceID) ||
-			!equalWorktreePtr(e.WorktreeInstanceID, target.WorktreeInstanceID) ||
+			!equalPtr(e.RepositoryInstanceID, target.RepositoryInstanceID) ||
+			!equalPtr(e.WorktreeInstanceID, target.WorktreeInstanceID) ||
 			e.SourceWatermark > target.SourceWatermark {
 			continue
 		}
@@ -200,7 +200,7 @@ func CompileStageTrace(
 					a.TaskID == item.episode.TaskID &&
 					a.WorkstreamID == item.episode.WorkstreamID &&
 					a.EpisodeID != nil && *a.EpisodeID == item.episode.EpisodeID &&
-					equalRepoPtr(a.RepositoryID, item.episode.RepositoryInstanceID) &&
+					equalPtr(a.RepositoryID, item.episode.RepositoryInstanceID) &&
 					(item.episode.WorktreeInstanceID != nil && slices.Contains(a.WorktreeIDs, *item.episode.WorktreeInstanceID)) {
 					cp := candidate
 					resolvedAtt = &cp
@@ -698,10 +698,7 @@ func (t *StageTrace) entry(step model.ProcedureStepAlignment, from int) (int, bo
 //   - an already-true OR arm cannot be falsely renewed by an irrelevant fresh verifier
 func (t *StageTrace) completed(step model.ProcedureStepAlignment, entry, from int) (int, bool) {
 	seenNotComplete := false
-	refsVerifier := false
-	if _, ok := ReferencedFields(step.Completed)[model.FieldVerifierState]; ok {
-		refsVerifier = true
-	}
+	refsVerifier := slices.Contains(step.Completed.ReferencedFields(), model.FieldVerifierState)
 
 	for idx := entry; idx < len(t.Frames); idx++ {
 		prev := t.prevState(idx)
@@ -762,61 +759,16 @@ func stripField(state model.ConstraintState, field model.ConstraintField) model.
 
 func sortConstraintState(bindings []model.ConstraintBinding) model.ConstraintState {
 	cp := slices.Clone(bindings)
-	slices.SortFunc(cp, func(a, b model.ConstraintBinding) int {
-		return cmp.Compare(fieldOrderIndex(a.Field), fieldOrderIndex(b.Field))
-	})
-	return model.ConstraintState{Bindings: cp}
-}
-
-func fieldOrderIndex(f model.ConstraintField) int {
-	switch f {
-	case model.FieldAgentKind:
-		return 0
-	case model.FieldTaskKind:
-		return 1
-	case model.FieldProjectFamily:
-		return 2
-	case model.FieldToolchain:
-		return 3
-	case model.FieldOperationKind:
-		return 4
-	case model.FieldPhaseKind:
-		return 5
-	case model.FieldArtifactKind:
-		return 6
-	case model.FieldEnvironmentProfile:
-		return 7
-	case model.FieldRevisionActive:
-		return 8
-	case model.FieldVerifierState:
-		return 9
-	case model.FieldPhase:
-		return 10
-	case model.FieldFailureSignature:
-		return 11
-	case model.FieldWorktreeLineage:
-		return 12
-	case model.FieldArtifactVersion:
-		return 13
-	case model.FieldExperimentState:
-		return 14
-	default:
+	order := func(f model.ConstraintField) int {
+		if idx := f.OrderIndex(); idx >= 0 {
+			return idx
+		}
 		return 99
 	}
-}
-
-func equalRepoPtr(a, b *model.RepositoryID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func equalWorktreePtr(a, b *model.WorktreeID) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
+	slices.SortFunc(cp, func(a, b model.ConstraintBinding) int {
+		return cmp.Compare(order(a.Field), order(b.Field))
+	})
+	return model.ConstraintState{Bindings: cp}
 }
 
 // --- SQLite loaders for StageTrace ---
@@ -843,36 +795,6 @@ func loadEpisodesForTaskStream(r *store.ReadTx, taskID, workstreamID string) ([]
 			return nil, ErrStoreCorrupt
 		}
 		out = append(out, EpisodeWithSeq{Episode: ep, Seq: seq})
-	}
-	return out, stmt.Err()
-}
-
-func loadCheckpointsForEpisodes(r *store.ReadTx, epRevs map[string]struct{}) ([]CheckpointWithSeq, error) {
-	if len(epRevs) == 0 {
-		return nil, nil
-	}
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT episode_revision_id, updated_seq, payload_json
-		FROM work_checkpoints
-		ORDER BY updated_seq ASC, checkpoint_key ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	var out []CheckpointWithSeq
-	for stmt.Step() {
-		epRev := stmt.ColumnText(0)
-		if _, ok := epRevs[epRev]; !ok {
-			continue
-		}
-		seq := uint64(stmt.ColumnInt64(1))
-		raw := stmt.ColumnText(2)
-		var cp WorkCheckpointRecord
-		if err := json.Unmarshal([]byte(raw), &cp); err != nil {
-			return nil, ErrStoreCorrupt
-		}
-		out = append(out, CheckpointWithSeq{Checkpoint: cp, Seq: seq})
 	}
 	return out, stmt.Err()
 }

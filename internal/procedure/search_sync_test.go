@@ -908,3 +908,53 @@ func TestAdvanceUsageRejectsUnreturnedAndEnforcesPersistedBoundary(t *testing.T)
 			advOK.Usage.Stage, advOK.Usage.OutcomeSupported)
 	}
 }
+
+func TestSyncProcedureSearchDocTxParentAndLegacyPreservation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+
+	parentRev := makeRev(model.RepositoryScope(f.repoID), "v1 title", f.nowUS)
+	childRev := parentRev
+	childRev.RevisionID = model.NewRevisionID()
+	pID := parentRev.RevisionID
+	childRev.ParentRevisionID = &pID
+	childRev.RevisionGeneration = 2
+	childRev.Draft.Title = "v2 title"
+
+	legacyDocID := "search:object:" + parentRev.RevisionID.String()
+	f.seedProcedureWithSearchDoc(parentRev, model.ProcedureActiveProbationary, true, legacyDocID, "current", "active")
+
+	if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		// Sync child current revision: marks parent search_doc historical and inserts child doc.
+		if err := procedure.SyncProcedureSearchDocTx(tx, childRev, model.ProcedureActiveStable, true, f.nowUS+50); err != nil {
+			return err
+		}
+		// Sync parent with suspended state while keeping legacy search:object: doc ID and text intact.
+		return procedure.SyncProcedureSearchDocTx(tx, parentRev, model.ProcedureSuspended, false, f.nowUS+60)
+	}); err != nil {
+		t.Fatalf("SyncProcedureSearchDocTx: %v", err)
+	}
+
+	if err := f.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		pDoc, err := rx.GetSearchDoc(legacyDocID)
+		if err != nil {
+			return err
+		}
+		if pDoc.Currentness == nil || *pDoc.Currentness != "historical" ||
+			pDoc.Lifecycle == nil || *pDoc.Lifecycle != "terminal" {
+			t.Fatalf("parent doc state = (%v, %v), want (historical, terminal)", pDoc.Currentness, pDoc.Lifecycle)
+		}
+		cDoc, err := rx.GetSearchDoc(childRev.RevisionID.String())
+		if err != nil {
+			return err
+		}
+		if cDoc.Currentness == nil || *cDoc.Currentness != "current" ||
+			cDoc.Lifecycle == nil || *cDoc.Lifecycle != "active" ||
+			!strings.Contains(cDoc.Text, "v2 title") {
+			t.Fatalf("child doc mismatch: %+v", cDoc)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
