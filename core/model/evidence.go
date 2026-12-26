@@ -350,7 +350,7 @@ func (e EvidenceSurface) Validate() error {
 		e.EventTimeUS < 0 || e.RecordedAtUS < 0 ||
 		e.CanonicalizationVersion == 0 || e.ProjectionGeneration == 0 ||
 		len(e.ProtectedText) == 0 || len(e.ProtectedText) > MaxEvidenceSurfaceBytes ||
-		!isLowerHex64(e.SpanHash) {
+		!codec.IsLowerHex(e.SpanHash, 64) {
 		return NewError(ErrorInvalidInput, "invalid evidence surface")
 	}
 	expected, err := DeriveEvidenceSpanHash(e.SourceObservationRef, e.CanonicalizationVersion, e.ProtectedText)

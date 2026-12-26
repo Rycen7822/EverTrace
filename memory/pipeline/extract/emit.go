@@ -9,6 +9,7 @@ import (
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
@@ -22,6 +23,147 @@ const (
 	AdmissionHistoricalConflict
 )
 
+type DeletionGuardSpec struct {
+	TargetKind                string
+	SemanticKindHash          string
+	CanonicalPayloadHash      string
+	ScopeIdentityHash         string
+	SourceDerivationGuardHash string
+}
+
+func MatchDeletionGuards(
+	family string,
+	guards model.ObjectDeletionGuards,
+	extraSourceGuardHash string,
+	deletions []DeletionGuardSpec,
+	extraFixed func(idx int) bool,
+) AdmissionDecision {
+	hasConflict := false
+	for i, del := range deletions {
+		if del.TargetKind != family {
+			continue
+		}
+		if guards.SemanticKindHash != del.SemanticKindHash ||
+			guards.ScopeIdentityHash != del.ScopeIdentityHash {
+			continue
+		}
+		if guards.CanonicalPayloadHash == del.CanonicalPayloadHash ||
+			guards.SourceDerivationGuardHash == del.SourceDerivationGuardHash ||
+			(extraSourceGuardHash != "" && extraSourceGuardHash == del.SourceDerivationGuardHash) ||
+			(extraFixed != nil && extraFixed(i)) {
+			return AdmissionFixedSuppression
+		}
+		hasConflict = true
+	}
+	if hasConflict {
+		return AdmissionHistoricalConflict
+	}
+	return AdmissionClear
+}
+
+func MatchesObjectDeletionGuards(
+	family string,
+	guards model.ObjectDeletionGuards,
+	hasCohort bool,
+	deletions []DeletionGuardSpec,
+) bool {
+	for _, del := range deletions {
+		if del.TargetKind != family {
+			continue
+		}
+		if guards.SemanticKindHash != del.SemanticKindHash ||
+			guards.ScopeIdentityHash != del.ScopeIdentityHash {
+			continue
+		}
+		if guards.CanonicalPayloadHash == del.CanonicalPayloadHash {
+			return true
+		}
+		if hasCohort && guards.SourceDerivationGuardHash == del.SourceDerivationGuardHash {
+			return true
+		}
+	}
+	return false
+}
+
+func ProposalHasDeletedRevisionRef(proposal model.RevisionProposal, isDeleted func(model.RevisionID) bool) bool {
+	if proposal.Payload.Kind == model.ProposalTargetAtom && proposal.Payload.Atom != nil {
+		pl := proposal.Payload.Atom
+		for _, rev := range pl.MergedRevisionRefs {
+			if isDeleted(rev) {
+				return true
+			}
+		}
+		if pl.Draft != nil {
+			for _, rev := range slices.Concat(
+				pl.Draft.SupersedesRevisionRefs,
+				pl.Draft.SupportsRevisionRefs,
+				pl.Draft.ContradictsRevisionRefs,
+				pl.Draft.Value.CriticalRevisionRefs,
+			) {
+				if isDeleted(rev) {
+					return true
+				}
+			}
+		}
+	}
+	if proposal.Payload.Kind == model.ProposalTargetProcedure && proposal.Payload.Procedure != nil {
+		pl := proposal.Payload.Procedure
+		for _, rev := range pl.MergedRevisionRefs {
+			if isDeleted(rev) {
+				return true
+			}
+		}
+		if pl.Draft != nil {
+			for _, rev := range pl.Draft.SupportRevisionRefs {
+				if isDeleted(rev) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func BuildValidatedProcedureDraft(
+	scope model.Scope,
+	content llm.ProviderProcedureContent,
+	evidenceRefs []string,
+	supportRevisionRefs []model.RevisionID,
+) (model.ProcedureDraft, bool) {
+	if content.StageAlignment != nil {
+		return model.ProcedureDraft{}, false
+	}
+	supportRevs := codec.NonNilSlice[model.RevisionID]{}
+	if len(supportRevisionRefs) > 0 {
+		supportRevs = codec.NonNilSlice[model.RevisionID](slices.Clone(supportRevisionRefs))
+	}
+	draft := model.ProcedureDraft{
+		Scope:               scope,
+		Title:               content.Title,
+		Summary:             content.Summary,
+		Kind:                content.ProcedureKind,
+		When:                content.When,
+		ConditionIRVersion:  1,
+		ApplicabilityExpr:   content.ApplicabilityExpr,
+		AvoidExpr:           content.AvoidExpr,
+		CompletionExpr:      content.CompletionExpr,
+		StageAlignment:      nil,
+		Actions:             content.Actions,
+		Done:                content.Done,
+		Pitfalls:            codec.NonNilSlice[string](slices.Clone(content.Pitfalls)),
+		EvidenceRefs:        codec.NonNilSlice[string](SortedUniqueStrings(evidenceRefs)),
+		SupportRevisionRefs: supportRevs,
+	}
+	textguard.NormalizeProcedureDraft(&draft)
+	if !textguard.ValidateProcedureContentQuality(draft) {
+		return model.ProcedureDraft{}, false
+	}
+	if err := draft.Validate(); err != nil {
+		return model.ProcedureDraft{}, false
+	}
+	return draft, true
+}
+
 type deletionRecord struct {
 	row            store.ObjectDeletion
 	exactRevisions map[string]struct{}
@@ -30,6 +172,7 @@ type deletionRecord struct {
 
 type DeletionAdmission struct {
 	deletions         []deletionRecord
+	guardSpecs        []DeletionGuardSpec
 	globalSuppHashes  map[string]struct{}
 	obsSuppHash       map[string]string
 	receiptToObs      map[string]string
@@ -111,6 +254,13 @@ func LoadDeletionAdmission(r store.Reader, candidateRefs []string) (*DeletionAdm
 			exactRevisions: exactRevs,
 			suppHashes:     suppHashes,
 		})
+		da.guardSpecs = append(da.guardSpecs, DeletionGuardSpec{
+			TargetKind:                rec.TargetKind,
+			SemanticKindHash:          rec.SemanticKindHash,
+			CanonicalPayloadHash:      rec.CanonicalPayloadHash,
+			ScopeIdentityHash:         rec.ScopeIdentityHash,
+			SourceDerivationGuardHash: rec.SourceDerivationGuardHash,
+		})
 		return nil
 	}); err != nil {
 		return nil, err
@@ -150,10 +300,10 @@ func LoadDeletionAdmission(r store.Reader, candidateRefs []string) (*DeletionAdm
 			recIDs = append(recIDs, ref)
 		}
 	}
-	if err := da.loadSourceRecordHashes(r, "source_observation_id", sortedUniqueStrings(obsIDs)); err != nil {
+	if err := da.loadSourceRecordHashes(r, "source_observation_id", SortedUniqueStrings(obsIDs)); err != nil {
 		return nil, err
 	}
-	if err := da.loadSourceRecordHashes(r, "source_receipt_id", sortedUniqueStrings(recIDs)); err != nil {
+	if err := da.loadSourceRecordHashes(r, "source_receipt_id", SortedUniqueStrings(recIDs)); err != nil {
 		return nil, err
 	}
 	return da, nil
@@ -173,7 +323,7 @@ func (da *DeletionAdmission) loadSourceRecordHashes(r store.Reader, col string, 
 				}
 				return nil
 			},
-			stringsToAny(chunk)...,
+			StringsToAny(chunk)...,
 		); err != nil {
 			return err
 		}
@@ -248,44 +398,18 @@ func (da *DeletionAdmission) ClassifyProposal(proposal model.RevisionProposal, b
 		return AdmissionClear, nil
 	}
 
-	var familyDeletions []deletionRecord
-	for _, rec := range da.deletions {
-		if rec.row.TargetKind == family {
-			familyDeletions = append(familyDeletions, rec)
-		}
-	}
-	if len(familyDeletions) == 0 {
-		return AdmissionClear, nil
-	}
-
 	cohortHashes, allHaveHash := da.cohortSuppressionHashes(proposal.SourceCohortRefs)
-
-	hasConflict := false
-	for _, del := range familyDeletions {
-		if guards.SemanticKindHash != del.row.SemanticKindHash ||
-			guards.ScopeIdentityHash != del.row.ScopeIdentityHash {
-			continue
+	return MatchDeletionGuards(family, guards, "", da.guardSpecs, func(idx int) bool {
+		if !allHaveHash || len(cohortHashes) == 0 {
+			return false
 		}
-		exactPayload := guards.CanonicalPayloadHash == del.row.CanonicalPayloadHash
-		sameSourceGuard := guards.SourceDerivationGuardHash == del.row.SourceDerivationGuardHash
-		stableSuppressed := allHaveHash && len(cohortHashes) > 0
-		if stableSuppressed {
-			for _, h := range cohortHashes {
-				if _, ok := del.suppHashes[h]; !ok {
-					stableSuppressed = false
-					break
-				}
+		for _, h := range cohortHashes {
+			if _, ok := da.deletions[idx].suppHashes[h]; !ok {
+				return false
 			}
 		}
-		if exactPayload || sameSourceGuard || stableSuppressed {
-			return AdmissionFixedSuppression, nil
-		}
-		hasConflict = true
-	}
-	if hasConflict {
-		return AdmissionHistoricalConflict, nil
-	}
-	return AdmissionClear, nil
+		return true
+	}), nil
 }
 
 func (da *DeletionAdmission) cohortSuppressionHashes(refs []string) ([]string, bool) {
@@ -392,8 +516,8 @@ func (e *ProposalEmitter) SubmitProposal(
 	operation model.ProposalOperation,
 	payload model.ProposalPayload,
 ) (bool, error) {
-	evRefs := sortedUniqueStrings(evidenceDigests)
-	cohortRefs := sortedUniqueStrings(sourceRefs)
+	evRefs := SortedUniqueStrings(evidenceDigests)
+	cohortRefs := SortedUniqueStrings(sourceRefs)
 
 	var baseAtom *model.Atom
 	var baseScope *model.Scope
@@ -688,7 +812,10 @@ func payloadEvidenceRefsPtr(p *model.ProposalPayload) *codec.NonNilSlice[string]
 			return &p.Atom.Draft.EvidenceRefs
 		}
 	case model.ProposalTargetProcedure:
-		if p.Procedure != nil && (p.Procedure.Operation == model.ProposalOpCreate || p.Procedure.Operation == model.ProposalOpReplace || p.Procedure.Operation == model.ProposalOpMerge) && p.Procedure.Draft != nil {
+		if p.Procedure != nil && p.Procedure.Draft != nil &&
+			(p.Procedure.Operation == model.ProposalOpCreate ||
+				p.Procedure.Operation == model.ProposalOpReplace ||
+				p.Procedure.Operation == model.ProposalOpMerge) {
 			return &p.Procedure.Draft.EvidenceRefs
 		}
 	}

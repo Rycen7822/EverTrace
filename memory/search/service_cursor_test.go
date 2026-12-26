@@ -24,14 +24,6 @@ type realForgettingVitality struct {
 	eng *forgetting.Engine
 }
 
-func (v *realForgettingVitality) OverlaySnapshot() search.VitalityOverlaySnapshot {
-	snap := v.eng.OverlaySnapshot()
-	return search.VitalityOverlaySnapshot{
-		DormantIDs: snap.DormantIDs,
-		FadeBps:    snap.FadeBps,
-	}
-}
-
 func (v *realForgettingVitality) RecordWeakHits(ctx context.Context, kind string, ids []string, nowUS int64) error {
 	return v.eng.RecordWeakHits(ctx, kind, ids, nowUS)
 }
@@ -198,7 +190,6 @@ func TestSearchPaginationStaysValidWithRealForgettingRecordWeakHits(t *testing.T
 		Store:            st,
 		Config:           &cfg,
 		DeviceKey:        key,
-		Vitality:         vit,
 		VitalityRecorder: vit,
 	}
 
@@ -616,7 +607,6 @@ func TestSearchPhase8CursorGuardsConcurrentContentWrite(t *testing.T) {
 		Store:            st,
 		Config:           &cfg,
 		RerankClient:     rrClient,
-		Vitality:         vit,
 		VitalityRecorder: vit,
 	}
 
@@ -771,7 +761,6 @@ func TestSearchPhase8CursorGuardsConcurrentForgetDisableAndDormant(t *testing.T)
 				Store:            st,
 				Config:           &cfg,
 				RerankClient:     rrClient,
-				Vitality:         vit,
 				VitalityRecorder: vit,
 			}
 
@@ -950,7 +939,6 @@ func TestSearchPhase8CursorAdvancesOnSelfWritesRecordWeakHits(t *testing.T) {
 	svc := &search.Service{
 		Store:            st,
 		Config:           &cfg,
-		Vitality:         vit,
 		VitalityRecorder: vit,
 		ProcedureRouter:  router,
 	}

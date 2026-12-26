@@ -58,7 +58,7 @@ type RepoDigestEntry struct {
 
 func (e RepoDigestEntry) ToPromptDigest() llm.ProcedureDistillationDigest {
 	app := e.Digest.Application
-	refs := sortedUniqueStrings(e.Digest.SelectedDirectRefs)
+	refs := extract.SortedUniqueStrings(e.Digest.SelectedDirectRefs)
 	if len(refs) > extract.MaxProposalSourceRefs {
 		refs = refs[:extract.MaxProposalSourceRefs]
 	}

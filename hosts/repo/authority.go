@@ -3,11 +3,10 @@ package repo
 import (
 	"context"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"evertrace/core/config"
 	"evertrace/core/model"
+	"evertrace/hosts/adapter"
 )
 
 type AuthoritySourceKind uint8
@@ -69,51 +68,8 @@ func NewObservedAuthority(obs ObservedTrustRoots) *ReadAuthority {
 }
 
 func NewRetainedAuthorityWithEnv(lookupEnv func(string) (string, bool)) *ReadAuthority {
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
-	}
-	get := func(k string) string {
-		v, _ := lookupEnv(k)
-		return v
-	}
-	home := get("HOME")
-
-	codex := get("CODEX_HOME")
-	if codex == "" && home != "" {
-		codex = filepath.Join(home, ".codex")
-	}
-	if norm, ok := normalizeLexicalAbsolute(codex); ok {
-		codex = norm
-	} else {
-		codex = ""
-	}
-
-	pi := get("PI_CODING_AGENT_DIR")
-	switch {
-	case pi == "" && home != "":
-		pi = filepath.Join(home, ".pi", "agent")
-	case pi == "~" && home != "":
-		pi = home
-	case strings.HasPrefix(pi, "~/") && home != "":
-		pi = filepath.Join(home, pi[2:])
-	}
-	if norm, ok := normalizeLexicalAbsolute(pi); ok {
-		pi = norm
-	} else {
-		pi = ""
-	}
-
-	agyBase := get("EVERTRACE_AGY_HOME")
-	if agyBase == "" && home != "" {
-		agyBase = filepath.Join(home, ".gemini")
-	}
-	agy := ""
-	if agyBase != "" {
-		if norm, ok := normalizeLexicalAbsolute(filepath.Join(agyBase, "config")); ok {
-			agy = norm
-		}
-	}
-	return NewCurrentConfigAuthority(codex, pi, agy)
+	homes := adapter.ResolveHostHomes(lookupEnv)
+	return NewCurrentConfigAuthority(homes.CodexHome, homes.PiAgentDir, homes.GeminiConfigDir)
 }
 
 func (a *ReadAuthority) WithConfigPolicy(policy *config.SessionImportConfig) *ReadAuthority {

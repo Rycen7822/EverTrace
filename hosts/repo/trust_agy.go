@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -20,7 +19,8 @@ import (
 	"golang.org/x/sys/unix"
 
 	"evertrace/core/model"
-	"evertrace/core/security"
+	"evertrace/edge/wire"
+	"evertrace/hosts/adapter"
 )
 
 const maxAgyProjectFiles = 512
@@ -65,7 +65,7 @@ func DecodeFileURI(raw string) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return normalizeLexicalAbsolute(decoded)
+	return wire.NormalizeLexicalAbsolute(decoded)
 }
 
 func hasUnsafeURIEscapes(rawPath string) bool {
@@ -198,7 +198,7 @@ func parseAgySettingsJSON(raw []byte) ([]string, error) {
 	}
 	var roots []string
 	for _, text := range items {
-		if norm, ok := normalizeLexicalAbsolute(text); ok {
+		if norm, ok := wire.NormalizeLexicalAbsolute(text); ok {
 			roots = append(roots, norm)
 		} else if norm, ok := DecodeFileURI(text); ok {
 			roots = append(roots, norm)
@@ -468,61 +468,11 @@ func ReadAgyRepositoryTrustAt(ctx context.Context, adapterRoot, repoPath string)
 }
 
 func readSafeOptionalBoundedOwnerFile(path string, euid uint32, maxBytes int64) ([]byte, bool, error) {
-	fd, err := security.OpenNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	data, _, exists, err := adapter.ReadRegularNoFollowAt(unix.AT_FDCWD, path, maxBytes, []uint32{euid}, nil, true)
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, false, nil
-		}
-		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-			return nil, false, ErrTrustUnsafePath
-		}
-		return nil, false, ErrTrustIO
+		return nil, false, mapTrustSafeReadErr(err, true)
 	}
-	defer unix.Close(fd)
-
-	var before unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &before); err != nil {
-		return nil, false, ErrTrustIO
-	}
-	if !isSafeOwnedStat(&before, unix.S_IFREG, euid) {
-		return nil, false, ErrTrustUnsafePath
-	}
-	if before.Size < 0 || before.Size > maxBytes {
-		return nil, false, ErrTrustOversize
-	}
-	data, err := readAllFD(fd, maxBytes+1)
-	if err != nil {
-		if int64(len(data)) > maxBytes {
-			return nil, false, ErrTrustOversize
-		}
-		return nil, false, ErrTrustIO
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, false, ErrTrustOversize
-	}
-	if int64(len(data)) != before.Size {
-		return nil, false, ErrTrustIO
-	}
-	var afterFD, afterPath unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &afterFD); err != nil {
-		return nil, false, ErrTrustIO
-	}
-	if err := security.LstatNoEINTR(path, &afterPath); err != nil {
-		return nil, false, ErrTrustIO
-	}
-	if !isSafeOwnedStat(&afterPath, unix.S_IFREG, euid) ||
-		!sameStatSnapshot(&before, &afterFD) || !sameStatSnapshot(&before, &afterPath) {
-		return nil, false, ErrTrustUnsafePath
-	}
-	return data, true, nil
-}
-
-func sameStatSnapshot(a, b *unix.Stat_t) bool {
-	return a.Dev == b.Dev &&
-		a.Ino == b.Ino &&
-		a.Size == b.Size &&
-		a.Mtim == b.Mtim &&
-		a.Ctim == b.Ctim
+	return data, exists, nil
 }
 
 func makeAgyDirStamp(st *unix.Stat_t) agyDirStamp {

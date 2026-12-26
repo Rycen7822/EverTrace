@@ -9,7 +9,6 @@ import (
 	"math"
 	"sort"
 	"strings"
-	"time"
 
 	"evertrace/core/codec"
 	"evertrace/core/model"
@@ -17,21 +16,6 @@ import (
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
 )
-
-type sfFuncClock struct {
-	fn func() time.Time
-}
-
-func (c sfFuncClock) Now() time.Time {
-	if c.fn == nil {
-		return time.Now()
-	}
-	return c.fn()
-}
-
-func (c sfFuncClock) NowUS() int64 {
-	return c.Now().UnixMicro()
-}
 
 type sfHybridSearchBackend struct {
 	retriever *search.HumanRetriever
@@ -804,7 +788,7 @@ func sfEncodeCursor(frontier uint64, offset uint32, bindingHash [32]byte) string
 }
 
 func sfValidCursorSyntax(tok string) bool {
-	return govIsLowerHex(tok, sfCursorRawBytes*2)
+	return codec.IsLowerHex(tok, sfCursorRawBytes*2)
 }
 
 func sfDecodeCursor(tok string) (frontier uint64, offset uint32, prefix [16]byte, ok bool) {

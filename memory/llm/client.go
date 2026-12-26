@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
@@ -590,26 +589,26 @@ func encodeCompactJSON(v any) (string, error) {
 	return string(bytes.TrimSuffix(b, []byte{'\n'})), nil
 }
 
-func extractResponseContent(proto wireProtocol, body []byte) (string, uint64, uint64, error) {
-	if err := validateStrictJSON(body); err != nil {
-		return "", 0, 0, ErrSchema
-	}
-	if firstNonSpace(body) != '{' {
-		return "", 0, 0, ErrSchema
-	}
-	rootEntries, err := decodeStrictObjectEntries(body)
-	if err != nil {
-		return "", 0, 0, ErrSchema
-	}
+type wireTextBlock struct {
+	Type *string `json:"type"`
+	Text *string `json:"text"`
+}
 
-	var content string
+func extractResponseContent(proto wireProtocol, body []byte) (string, uint64, uint64, error) {
+	var (
+		content         string
+		inputTokens     uint64
+		rawOutputTokens uint64
+		reasoningTokens uint64
+		err             error
+	)
 	switch proto {
 	case wireChatCompletions:
-		content, err = extractChatCompletionsContent(rootEntries)
+		content, inputTokens, rawOutputTokens, reasoningTokens, err = extractChatCompletions(body)
 	case wireResponses:
-		content, err = extractResponsesContent(rootEntries)
+		content, inputTokens, rawOutputTokens, reasoningTokens, err = extractResponses(body)
 	case wireMessages:
-		content, err = extractAnthropicContent(rootEntries)
+		content, inputTokens, rawOutputTokens, err = extractAnthropic(body)
 	default:
 		return "", 0, 0, ErrSchema
 	}
@@ -622,59 +621,6 @@ func extractResponseContent(proto wireProtocol, body []byte) (string, uint64, ui
 	if content == "" {
 		return "", 0, 0, ErrSchema
 	}
-
-	usageRaw, ok := lookupEntry(rootEntries, "usage")
-	if !ok || firstNonSpace(usageRaw) != '{' {
-		return "", 0, 0, ErrSchema
-	}
-	usageEntries, err := decodeStrictObjectEntries(usageRaw)
-	if err != nil {
-		return "", 0, 0, ErrSchema
-	}
-
-	inputKey, outputKey := "input_tokens", "output_tokens"
-	if proto == wireChatCompletions {
-		inputKey, outputKey = "prompt_tokens", "completion_tokens"
-	}
-	inputRaw, ok := lookupEntry(usageEntries, inputKey)
-	if !ok {
-		return "", 0, 0, ErrSchema
-	}
-	inputTokens, err := parseExactUint64(inputRaw)
-	if err != nil {
-		return "", 0, 0, ErrSchema
-	}
-	outputRaw, ok := lookupEntry(usageEntries, outputKey)
-	if !ok {
-		return "", 0, 0, ErrSchema
-	}
-	rawOutputTokens, err := parseExactUint64(outputRaw)
-	if err != nil {
-		return "", 0, 0, ErrSchema
-	}
-
-	var reasoningTokens uint64
-	switch proto {
-	case wireChatCompletions:
-		reasoningTokens = lookupNestedUint64(usageEntries, "completion_tokens_details", "reasoning_tokens")
-	case wireResponses:
-		reasoningTokens = lookupNestedUint64(usageEntries, "output_tokens_details", "reasoning_tokens")
-	case wireMessages:
-		// Anthropic reports cached input tokens separately; checked-add into billable input tokens.
-		for _, cacheKey := range []string{"cache_creation_input_tokens", "cache_read_input_tokens"} {
-			if raw, exists := lookupEntry(usageEntries, cacheKey); exists {
-				extra, err := parseExactUint64(raw)
-				if err != nil {
-					return "", 0, 0, ErrSchema
-				}
-				if math.MaxUint64-inputTokens < extra {
-					return "", 0, 0, ErrSchema
-				}
-				inputTokens += extra
-			}
-		}
-	}
-
 	// OpenAI completion_tokens/output_tokens include reasoning_tokens; subtract them to bill visible output.
 	outputTokens := rawOutputTokens
 	if reasoningTokens > 0 && reasoningTokens < rawOutputTokens {
@@ -683,181 +629,159 @@ func extractResponseContent(proto wireProtocol, body []byte) (string, uint64, ui
 	return content, inputTokens, outputTokens, nil
 }
 
-func extractChatCompletionsContent(root []objEntry) (string, error) {
-	choicesRaw, ok := lookupEntry(root, "choices")
-	if !ok || firstNonSpace(choicesRaw) != '[' {
-		return "", ErrSchema
+func extractChatCompletions(body []byte) (string, uint64, uint64, uint64, error) {
+	var resp struct {
+		Choices *[]*struct {
+			FinishReason *string `json:"finish_reason"`
+			Message      *struct {
+				Content   *string           `json:"content"`
+				Refusal   *string           `json:"refusal"`
+				ToolCalls *[]jsontext.Value `json:"tool_calls"`
+			} `json:"message"`
+		} `json:"choices"`
+		Usage *struct {
+			PromptTokens            *uint64        `json:"prompt_tokens"`
+			CompletionTokens        *uint64        `json:"completion_tokens"`
+			CompletionTokensDetails jsontext.Value `json:"completion_tokens_details"`
+		} `json:"usage"`
 	}
-	choices, err := decodeArrayElements(choicesRaw)
-	if err != nil || len(choices) != 1 || firstNonSpace(choices[0]) != '{' {
-		return "", ErrSchema
+	if err := unmarshalWireStrict(body, &resp); err != nil {
+		return "", 0, 0, 0, ErrSchema
 	}
-	choiceEntries, err := decodeStrictObjectEntries(choices[0])
-	if err != nil {
-		return "", ErrSchema
+	if resp.Choices == nil || len(*resp.Choices) != 1 || (*resp.Choices)[0] == nil {
+		return "", 0, 0, 0, ErrSchema
 	}
-	if frRaw, hasFR := lookupEntry(choiceEntries, "finish_reason"); hasFR && !bytes.Equal(bytes.TrimSpace(frRaw), []byte("null")) {
-		fr, err := parseStrictString(frRaw)
-		if err != nil || fr != "stop" {
-			return "", ErrSchema
-		}
+	choice := (*resp.Choices)[0]
+	if choice.FinishReason != nil && *choice.FinishReason != "stop" {
+		return "", 0, 0, 0, ErrSchema
 	}
-	msgRaw, ok := lookupEntry(choiceEntries, "message")
-	if !ok || firstNonSpace(msgRaw) != '{' {
-		return "", ErrSchema
+	msg := choice.Message
+	if msg == nil || msg.Content == nil {
+		return "", 0, 0, 0, ErrSchema
 	}
-	msgEntries, err := decodeStrictObjectEntries(msgRaw)
-	if err != nil {
-		return "", ErrSchema
+	if msg.Refusal != nil && *msg.Refusal != "" {
+		return "", 0, 0, 0, ErrSchema
 	}
-	if refusalRaw, hasRef := lookupEntry(msgEntries, "refusal"); hasRef && !bytes.Equal(bytes.TrimSpace(refusalRaw), []byte("null")) {
-		refStr, err := parseStrictString(refusalRaw)
-		if err != nil || refStr != "" {
-			return "", ErrSchema
-		}
+	if msg.ToolCalls != nil && len(*msg.ToolCalls) > 0 {
+		return "", 0, 0, 0, ErrSchema
 	}
-	if tcRaw, hasTC := lookupEntry(msgEntries, "tool_calls"); hasTC && !bytes.Equal(bytes.TrimSpace(tcRaw), []byte("null")) {
-		tcs, err := decodeArrayElements(tcRaw)
-		if err != nil || len(tcs) > 0 {
-			return "", ErrSchema
-		}
+	if resp.Usage == nil || resp.Usage.PromptTokens == nil || resp.Usage.CompletionTokens == nil {
+		return "", 0, 0, 0, ErrSchema
 	}
-	contentRaw, ok := lookupEntry(msgEntries, "content")
-	if !ok {
-		return "", ErrSchema
-	}
-	content, err := parseStrictString(contentRaw)
-	if err != nil {
-		return "", ErrSchema
-	}
-	return content, nil
+	return *msg.Content, *resp.Usage.PromptTokens, *resp.Usage.CompletionTokens,
+		nestedReasoningTokens(resp.Usage.CompletionTokensDetails), nil
 }
 
-func extractResponsesContent(root []objEntry) (string, error) {
-	statusRaw, ok := lookupEntry(root, "status")
-	if !ok {
-		return "", ErrSchema
+func extractResponses(body []byte) (string, uint64, uint64, uint64, error) {
+	var resp struct {
+		Status *string        `json:"status"`
+		Error  jsontext.Value `json:"error"`
+		Output *[]*struct {
+			Type    *string           `json:"type"`
+			Role    *string           `json:"role"`
+			Status  *string           `json:"status"`
+			Content *[]*wireTextBlock `json:"content"`
+		} `json:"output"`
+		Usage *struct {
+			InputTokens         *uint64        `json:"input_tokens"`
+			OutputTokens        *uint64        `json:"output_tokens"`
+			OutputTokensDetails jsontext.Value `json:"output_tokens_details"`
+		} `json:"usage"`
 	}
-	status, err := parseStrictString(statusRaw)
-	if err != nil || status != "completed" {
-		return "", ErrSchema
+	if err := unmarshalWireStrict(body, &resp); err != nil {
+		return "", 0, 0, 0, ErrSchema
 	}
-	if errRaw, hasErr := lookupEntry(root, "error"); hasErr && !bytes.Equal(bytes.TrimSpace(errRaw), []byte("null")) {
-		return "", ErrSchema
+	if resp.Status == nil || *resp.Status != "completed" || resp.Output == nil {
+		return "", 0, 0, 0, ErrSchema
 	}
-	outputRaw, ok := lookupEntry(root, "output")
-	if !ok || firstNonSpace(outputRaw) != '[' {
-		return "", ErrSchema
-	}
-	items, err := decodeArrayElements(outputRaw)
-	if err != nil {
-		return "", ErrSchema
+	if len(resp.Error) > 0 && !bytes.Equal(bytes.TrimSpace(resp.Error), []byte("null")) {
+		return "", 0, 0, 0, ErrSchema
 	}
 	var sb strings.Builder
-	for _, itemRaw := range items {
-		if firstNonSpace(itemRaw) != '{' {
-			return "", ErrSchema
+	for _, item := range *resp.Output {
+		if item == nil || item.Type == nil {
+			return "", 0, 0, 0, ErrSchema
 		}
-		itemEntries, err := decodeStrictObjectEntries(itemRaw)
-		if err != nil {
-			return "", ErrSchema
-		}
-		typRaw, ok := lookupEntry(itemEntries, "type")
-		if !ok {
-			return "", ErrSchema
-		}
-		typ, err := parseStrictString(typRaw)
-		if err != nil {
-			return "", ErrSchema
-		}
-		switch typ {
+		switch *item.Type {
 		case "reasoning":
 			continue
 		case "message":
-			roleRaw, okRole := lookupEntry(itemEntries, "role")
-			stRaw, okSt := lookupEntry(itemEntries, "status")
-			if !okRole || !okSt {
-				return "", ErrSchema
+			if item.Role == nil || *item.Role != "assistant" ||
+				item.Status == nil || *item.Status != "completed" ||
+				item.Content == nil {
+				return "", 0, 0, 0, ErrSchema
 			}
-			role, err1 := parseStrictString(roleRaw)
-			st, err2 := parseStrictString(stRaw)
-			if err1 != nil || err2 != nil || role != "assistant" || st != "completed" {
-				return "", ErrSchema
-			}
-			blocksRaw, ok := lookupEntry(itemEntries, "content")
-			if !ok {
-				return "", ErrSchema
-			}
-			if err := appendTextBlocks(&sb, blocksRaw, "output_text", nil); err != nil {
-				return "", err
+			if err := appendWireTextBlocks(&sb, *item.Content, "output_text", nil); err != nil {
+				return "", 0, 0, 0, err
 			}
 		default:
-			return "", ErrSchema
+			return "", 0, 0, 0, ErrSchema
 		}
 	}
-	return sb.String(), nil
+	if resp.Usage == nil || resp.Usage.InputTokens == nil || resp.Usage.OutputTokens == nil {
+		return "", 0, 0, 0, ErrSchema
+	}
+	return sb.String(), *resp.Usage.InputTokens, *resp.Usage.OutputTokens,
+		nestedReasoningTokens(resp.Usage.OutputTokensDetails), nil
 }
 
-func extractAnthropicContent(root []objEntry) (string, error) {
-	typRaw, ok1 := lookupEntry(root, "type")
-	roleRaw, ok2 := lookupEntry(root, "role")
-	stopRaw, ok3 := lookupEntry(root, "stop_reason")
-	if !ok1 || !ok2 || !ok3 {
-		return "", ErrSchema
+func extractAnthropic(body []byte) (string, uint64, uint64, error) {
+	var resp struct {
+		Type        *string           `json:"type"`
+		Role        *string           `json:"role"`
+		StopReason  *string           `json:"stop_reason"`
+		StopDetails jsontext.Value    `json:"stop_details"`
+		Content     *[]*wireTextBlock `json:"content"`
+		Usage       *struct {
+			InputTokens              *uint64 `json:"input_tokens"`
+			OutputTokens             *uint64 `json:"output_tokens"`
+			CacheCreationInputTokens *uint64 `json:"cache_creation_input_tokens"`
+			CacheReadInputTokens     *uint64 `json:"cache_read_input_tokens"`
+		} `json:"usage"`
 	}
-	typ, err1 := parseStrictString(typRaw)
-	role, err2 := parseStrictString(roleRaw)
-	stopReason, err3 := parseStrictString(stopRaw)
-	if err1 != nil || err2 != nil || err3 != nil ||
-		typ != "message" || role != "assistant" || stopReason != "end_turn" {
-		return "", ErrSchema
+	if err := unmarshalWireStrict(body, &resp); err != nil {
+		return "", 0, 0, ErrSchema
 	}
-	if sdRaw, hasSD := lookupEntry(root, "stop_details"); hasSD && firstNonSpace(sdRaw) == '{' {
-		sdEntries, err := decodeStrictObjectEntries(sdRaw)
-		if err != nil {
-			return "", ErrSchema
+	if resp.Type == nil || *resp.Type != "message" ||
+		resp.Role == nil || *resp.Role != "assistant" ||
+		resp.StopReason == nil || *resp.StopReason != "end_turn" ||
+		resp.Content == nil {
+		return "", 0, 0, ErrSchema
+	}
+	if len(resp.StopDetails) > 0 {
+		var sd struct {
+			Type *string `json:"type"`
 		}
-		if sdTypeRaw, ok := lookupEntry(sdEntries, "type"); ok {
-			if sdType, err := parseStrictString(sdTypeRaw); err == nil && sdType == "refusal" {
-				return "", ErrSchema
-			}
+		if unmarshalWireStrict(resp.StopDetails, &sd) == nil && sd.Type != nil && *sd.Type == "refusal" {
+			return "", 0, 0, ErrSchema
 		}
-	}
-	blocksRaw, ok := lookupEntry(root, "content")
-	if !ok {
-		return "", ErrSchema
 	}
 	var sb strings.Builder
-	if err := appendTextBlocks(&sb, blocksRaw, "text", []string{"thinking", "redacted_thinking"}); err != nil {
-		return "", err
+	if err := appendWireTextBlocks(&sb, *resp.Content, "text", []string{"thinking", "redacted_thinking"}); err != nil {
+		return "", 0, 0, err
 	}
-	return sb.String(), nil
+	if resp.Usage == nil || resp.Usage.InputTokens == nil || resp.Usage.OutputTokens == nil {
+		return "", 0, 0, ErrSchema
+	}
+	inputTokens := *resp.Usage.InputTokens
+	// Anthropic reports cached input tokens separately; checked-add into billable input tokens.
+	for _, extra := range []*uint64{resp.Usage.CacheCreationInputTokens, resp.Usage.CacheReadInputTokens} {
+		if extra != nil {
+			if math.MaxUint64-inputTokens < *extra {
+				return "", 0, 0, ErrSchema
+			}
+			inputTokens += *extra
+		}
+	}
+	return sb.String(), inputTokens, *resp.Usage.OutputTokens, nil
 }
 
-func appendTextBlocks(sb *strings.Builder, blocksRaw []byte, expectedType string, skipTypes []string) error {
-	if firstNonSpace(blocksRaw) != '[' {
-		return ErrSchema
-	}
-	blocks, err := decodeArrayElements(blocksRaw)
-	if err != nil {
-		return ErrSchema
-	}
-	for _, blockRaw := range blocks {
-		if firstNonSpace(blockRaw) != '{' {
+func appendWireTextBlocks(sb *strings.Builder, blocks []*wireTextBlock, expectedType string, skipTypes []string) error {
+	for _, blk := range blocks {
+		if blk == nil || blk.Type == nil {
 			return ErrSchema
 		}
-		entries, err := decodeStrictObjectEntries(blockRaw)
-		if err != nil {
-			return ErrSchema
-		}
-		typRaw, ok := lookupEntry(entries, "type")
-		if !ok {
-			return ErrSchema
-		}
-		typ, err := parseStrictString(typRaw)
-		if err != nil {
-			return ErrSchema
-		}
+		typ := *blk.Type
 		skip := false
 		for _, s := range skipTypes {
 			if typ == s {
@@ -868,77 +792,28 @@ func appendTextBlocks(sb *strings.Builder, blocksRaw []byte, expectedType string
 		if skip {
 			continue
 		}
-		if typ != expectedType {
+		if typ != expectedType || blk.Text == nil {
 			return ErrSchema
 		}
-		textRaw, ok := lookupEntry(entries, "text")
-		if !ok {
-			return ErrSchema
-		}
-		part, err := parseStrictString(textRaw)
-		if err != nil {
-			return ErrSchema
-		}
-		if sb.Len()+len(part) > ProviderResponseMaxBytes {
+		if sb.Len()+len(*blk.Text) > ProviderResponseMaxBytes {
 			return ErrResponseOversize
 		}
-		sb.WriteString(part)
+		sb.WriteString(*blk.Text)
 	}
 	return nil
 }
 
-func lookupEntry(entries []objEntry, key string) ([]byte, bool) {
-	for i := range entries {
-		if entries[i].key == key {
-			return entries[i].val, true
-		}
-	}
-	return nil, false
-}
-
-func parseStrictString(raw []byte) (string, error) {
-	var s string
-	if err := codec.UnmarshalStrict(raw, &s); err != nil {
-		return "", ErrSchema
-	}
-	return s, nil
-}
-
-func parseExactUint64(raw []byte) (uint64, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return 0, ErrSchema
-	}
-	for _, b := range trimmed {
-		if b < '0' || b > '9' {
-			return 0, ErrSchema
-		}
-	}
-	v, err := strconv.ParseUint(string(trimmed), 10, 64)
-	if err != nil {
-		return 0, ErrSchema
-	}
-	return v, nil
-}
-
-func lookupNestedUint64(entries []objEntry, parentKey, childKey string) uint64 {
-	parentRaw, ok := lookupEntry(entries, parentKey)
-	if !ok || firstNonSpace(parentRaw) != '{' {
+func nestedReasoningTokens(raw jsontext.Value) uint64 {
+	if len(raw) == 0 {
 		return 0
 	}
-	parentEntries, err := decodeStrictObjectEntries(parentRaw)
-	if err != nil {
-		return 0
+	var details struct {
+		ReasoningTokens *uint64 `json:"reasoning_tokens"`
 	}
-	childRaw, ok := lookupEntry(parentEntries, childKey)
-	if !ok {
-		return 0
+	if unmarshalWireStrict(raw, &details) == nil && details.ReasoningTokens != nil {
+		return *details.ReasoningTokens
 	}
-	v, err := parseExactUint64(childRaw)
-	if err != nil {
-		return 0
-	}
-	return v
+	return 0
 }
 
 func minU64(a, b uint64) uint64 {

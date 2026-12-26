@@ -699,53 +699,19 @@ func openNoSymlinkParentDir(parentPath string) (int, unix.Stat_t, error) {
 }
 
 func readExactAt(parentFD int, name string, expected security.FileIdentity) ([]byte, error) {
-	fd, err := security.OpenatNoEINTR(parentFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	buf, _, exists, err := ReadRegularNoFollowAt(parentFD, name, expected.Size, nil, &expected, true)
 	if err != nil {
-		if errors.Is(err, unix.ELOOP) {
+		switch {
+		case errors.Is(err, ErrSafeInvalidType):
 			return nil, ErrInstallInvalidType
-		}
-		return nil, ErrInstallIO
-	}
-	defer unix.Close(fd)
-
-	var opened unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &opened); err != nil {
-		return nil, ErrInstallIO
-	}
-	if opened.Mode&unix.S_IFMT != unix.S_IFREG || !security.FileIdentityFromStat(&opened).SameStamp(expected) {
-		return nil, ErrInstallConcurrentEdit
-	}
-
-	limit := expected.Size
-	buf := make([]byte, 0, int(limit))
-	var chunk [8192]byte
-	for {
-		n, err := security.ReadNoEINTR(fd, chunk[:])
-		if err != nil {
+		case errors.Is(err, ErrSafeChanged), errors.Is(err, ErrSafeOversize):
+			return nil, ErrInstallConcurrentEdit
+		default:
 			return nil, ErrInstallIO
 		}
-		if n == 0 {
-			break
-		}
-		if int64(len(buf)+n) > limit {
-			return nil, ErrInstallConcurrentEdit
-		}
-		buf = append(buf, chunk[:n]...)
 	}
-	if int64(len(buf)) != limit {
-		return nil, ErrInstallConcurrentEdit
-	}
-
-	var after, entry unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &after); err != nil {
+	if !exists {
 		return nil, ErrInstallIO
-	}
-	if err := security.FstatatNoEINTR(parentFD, name, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return nil, ErrInstallIO
-	}
-	if !security.FileIdentityFromStat(&after).SameStamp(expected) ||
-		!security.FileIdentityFromStat(&entry).SameStamp(expected) {
-		return nil, ErrInstallConcurrentEdit
 	}
 	return buf, nil
 }

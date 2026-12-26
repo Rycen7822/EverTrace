@@ -1,7 +1,6 @@
 package procedure
 
 import (
-	"errors"
 	"strings"
 
 	"evertrace/core/model"
@@ -22,27 +21,6 @@ func procedureSearchLifecycle(pubState model.ProcedurePublicationState) string {
 	default:
 		return "active"
 	}
-}
-
-func findProcedureSearchDocIDs(r *store.ReadTx, revID string) ([]string, error) {
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT doc_id
-		FROM search_docs
-		WHERE doc_id = ?
-		   OR (object_kind = 'procedure_revision' AND candidate_id = ?)
-		ORDER BY doc_id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, revID)
-	stmt.BindText(2, revID)
-	var ids []string
-	for stmt.Step() {
-		ids = append(ids, stmt.ColumnText(0))
-	}
-	return ids, stmt.Err()
 }
 
 func BuildProcedureSearchDoc(
@@ -104,71 +82,10 @@ func SyncProcedureSearchDocTx(
 		return ErrInvalidInput
 	}
 	if isCurrent && rev.ParentRevisionID != nil {
-		parentIDs, err := findProcedureSearchDocIDs(tx.ReadTx, rev.ParentRevisionID.String())
-		if err != nil {
+		if err := tx.MarkParentSearchDocsHistorical(rev.ParentRevisionID.String()); err != nil {
 			return err
-		}
-		for _, docID := range parentIDs {
-			prevDoc, err := tx.GetSearchDoc(docID)
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					continue
-				}
-				return err
-			}
-			hist := "historical"
-			prevDoc.Currentness = &hist
-			prevDoc.UpdatedSeq = tx.Seq()
-			if _, err := tx.UpsertSearchDoc(*prevDoc); err != nil {
-				return err
-			}
 		}
 	}
 	doc := BuildProcedureSearchDoc(rev, pubState, isCurrent, occurredAtUS, tx.Seq())
-	return upsertProcedureSearchDocTx(tx, doc)
-}
-
-func upsertProcedureSearchDocTx(tx *store.Tx, doc store.SearchDoc) error {
-	docIDs, err := findProcedureSearchDocIDs(tx.ReadTx, doc.DocID)
-	if err != nil {
-		return err
-	}
-	if len(docIDs) == 0 {
-		_, err := tx.UpsertSearchDoc(doc)
-		return err
-	}
-	for _, existingID := range docIDs {
-		existing, err := tx.GetSearchDoc(existingID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			return err
-		}
-		updated := doc
-		updated.DocID = existing.DocID
-		if updated.SourceKind == nil {
-			updated.SourceKind = existing.SourceKind
-		}
-		if updated.SuppressionRefHash == nil {
-			updated.SuppressionRefHash = existing.SuppressionRefHash
-		}
-		if updated.SourceRole == nil {
-			updated.SourceRole = existing.SourceRole
-		}
-		if updated.ContentTrust == nil {
-			updated.ContentTrust = existing.ContentTrust
-		}
-		if updated.CaptureCompleteness == nil {
-			updated.CaptureCompleteness = existing.CaptureCompleteness
-		}
-		if updated.SourceSequence == 0 {
-			updated.SourceSequence = existing.SourceSequence
-		}
-		updated.UpdatedSeq = tx.Seq()
-		if _, err := tx.UpsertSearchDoc(updated); err != nil {
-			return err
-		}
-	}
-	return nil
+	return tx.UpsertRevisionSearchDoc(doc)
 }

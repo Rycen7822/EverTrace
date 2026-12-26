@@ -164,7 +164,8 @@ func (tx *Tx) UpsertCoreMembership(cm CoreMembership) error {
 		seq = tx.seq
 	}
 	if cm.IsCurrent {
-		if err := execSQL(tx.conn, `UPDATE core_memberships SET is_current = 0 WHERE core_membership_id = ? AND membership_revision_id <> ? AND is_current = 1`,
+		if err := execSQL(tx.conn,
+			`UPDATE core_memberships SET is_current = 0 WHERE core_membership_id = ? AND membership_revision_id <> ? AND is_current = 1`,
 			cm.CoreMembershipID, cm.MembershipRevisionID); err != nil {
 			return err
 		}
@@ -388,37 +389,26 @@ func (tx *Tx) DeleteRelation(kind, sourceID, targetID string) error {
 }
 
 func (r *ReadTx) ListOutgoingRelations(sourceID, relationKind string, limit int) ([]Relation, error) {
-	if limit <= 0 {
-		limit = 64
-	}
-	q := `SELECT relation_kind, source_id, target_id, updated_seq FROM relations WHERE source_id = ?`
-	args := []any{sourceID}
-	if relationKind != "" {
-		q += ` AND relation_kind = ?`
-		args = append(args, relationKind)
-	}
-	q += ` ORDER BY relation_kind ASC, target_id ASC LIMIT ?`
-	args = append(args, int64(limit))
-	return queryRelations(r.conn, q, args)
+	return r.listRelationsBy("source_id", "target_id", sourceID, relationKind, limit)
 }
 
 func (r *ReadTx) ListIncomingRelations(targetID, relationKind string, limit int) ([]Relation, error) {
+	return r.listRelationsBy("target_id", "source_id", targetID, relationKind, limit)
+}
+
+func (r *ReadTx) listRelationsBy(filterCol, orderCol, id, relationKind string, limit int) ([]Relation, error) {
 	if limit <= 0 {
 		limit = 64
 	}
-	q := `SELECT relation_kind, source_id, target_id, updated_seq FROM relations WHERE target_id = ?`
-	args := []any{targetID}
+	q := `SELECT relation_kind, source_id, target_id, updated_seq FROM relations WHERE ` + filterCol + ` = ?`
+	args := []any{id}
 	if relationKind != "" {
 		q += ` AND relation_kind = ?`
 		args = append(args, relationKind)
 	}
-	q += ` ORDER BY relation_kind ASC, source_id ASC LIMIT ?`
+	q += ` ORDER BY relation_kind ASC, ` + orderCol + ` ASC LIMIT ?`
 	args = append(args, int64(limit))
-	return queryRelations(r.conn, q, args)
-}
-
-func queryRelations(conn *sqlite3.Conn, q string, args []any) ([]Relation, error) {
-	return queryAll(conn, q, func(stmt *sqlite3.Stmt) (Relation, error) {
+	return queryAll(r.conn, q, func(stmt *sqlite3.Stmt) (Relation, error) {
 		return Relation{
 			RelationKind: stmt.ColumnText(0),
 			SourceID:     stmt.ColumnText(1),

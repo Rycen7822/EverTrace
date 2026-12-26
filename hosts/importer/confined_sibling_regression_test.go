@@ -67,9 +67,6 @@ func mutateSiblingAndBumpDirTime(t *testing.T, dir, prefix string, step int) {
 func TestImportWorkerAndObserveSourceSurviveSiblingTranscriptCreation(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
-	h.deps.AgyRootCheck = func(context.Context, string, string) AgyRootCheckOutcome {
-		return AgyCheckRoot
-	}
 
 	ws := filepath.Join(h.homeDir, "plain-sibling-ws")
 	if err := os.MkdirAll(ws, 0o700); err != nil {
@@ -156,14 +153,19 @@ func TestImportWorkerAndObserveSourceSurviveSiblingTranscriptCreation(t *testing
 		`{"type":"USER_INPUT","step_index":0,"created_at":"2026-06-01T10:00:00Z","content":"agy untouched"}`,
 	)
 	var agyHookCalls atomic.Int32
-	h.deps.Adapters[adapter.HostAgy] = &readHeaderHookAdapter{
-		HostAdapter: h.agyAd,
-		onClassifyRecord: func(_ []byte) {
-			if agyHookCalls.Add(1) == 1 {
-				fullPath := filepath.Join(agyLogsDir, "transcript_full.jsonl")
-				_ = os.WriteFile(fullPath, []byte(`{"full":true}`+"\n"), 0o600)
-				mutateSiblingAndBumpDirTime(t, agyLogsDir, "agy-imp", 5)
-			}
+	h.deps.Adapters[adapter.HostAgy] = &rootVerifierAdapter{
+		HostAdapter: &readHeaderHookAdapter{
+			HostAdapter: h.agyAd,
+			onClassifyRecord: func(_ []byte) {
+				if agyHookCalls.Add(1) == 1 {
+					fullPath := filepath.Join(agyLogsDir, "transcript_full.jsonl")
+					_ = os.WriteFile(fullPath, []byte(`{"full":true}`+"\n"), 0o600)
+					mutateSiblingAndBumpDirTime(t, agyLogsDir, "agy-imp", 5)
+				}
+			},
+		},
+		verify: func(context.Context, string, string) adapter.RootSessionCheckOutcome {
+			return adapter.RootSessionRoot
 		},
 	}
 

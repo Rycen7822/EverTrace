@@ -383,15 +383,12 @@ func prepareCandidateDB(
 	}
 
 	if ledger != nil {
+		suppByTarget := make(map[string][]string, len(ledger.SuppressionHashes))
+		for _, sh := range ledger.SuppressionHashes {
+			key := sh.TargetKind + "\x00" + sh.TargetID
+			suppByTarget[key] = append(suppByTarget[key], sh.RefHash)
+		}
 		for _, od := range ledger.ObjectDeletions {
-			var exactRevs []string
-			_ = json.Unmarshal([]byte(od.ExactRevisionIDsJSON), &exactRevs)
-			var candHashes []string
-			for _, sh := range ledger.SuppressionHashes {
-				if sh.TargetKind == od.TargetKind && sh.TargetID == od.TargetID {
-					candHashes = append(candHashes, sh.RefHash)
-				}
-			}
 			delGen := od.DeletionGeneration
 			conflictCnt, err := querySingleInt64(conn, `
 				SELECT COUNT(*) FROM object_deletions
@@ -401,37 +398,13 @@ func prepareCandidateDB(
 				return 0, 0, 0, err
 			}
 			if conflictCnt > 0 {
-				delGen, err = bumpRestoreObjectDeletionGeneration(conn)
+				delGen, err = bumpRestoreGeneration(conn, "object_deletion_generation", "object_deletions")
 				if err != nil {
 					return 0, 0, 0, err
 				}
 			}
-			_, err = applyObjectForgetInConn(
-				conn, seq, delGen, od.PurgeJobID,
-				od.RecordedAtUS, od.PayloadJSON, ForgetObjectRequest{
-					TargetKind: od.TargetKind,
-					TargetID:   od.TargetID,
-					PurgeJobID: od.PurgeJobID,
-					Guards: model.ObjectDeletionGuards{
-						SemanticKindHash:          od.SemanticKindHash,
-						CanonicalPayloadHash:      od.CanonicalPayloadHash,
-						ScopeIdentityHash:         od.ScopeIdentityHash,
-						SourceDerivationGuardHash: od.SourceDerivationGuardHash,
-					},
-					ExactRevisionIDs:              exactRevs,
-					CandidateSuppressionRefHashes: candHashes,
-					RecordedAtUS:                  od.RecordedAtUS,
-					PayloadJSON:                   od.PayloadJSON,
-				},
-			)
-			if err != nil {
-				return 0, 0, 0, err
-			}
-			if err := execSQL(conn, `
-				UPDATE store_meta
-				SET object_deletion_generation = MAX(object_deletion_generation, ?)
-				WHERE id = 1
-			`, delGen); err != nil {
+			candHashes := suppByTarget[od.TargetKind+"\x00"+od.TargetID]
+			if err := replayObjectDeletionInConn(conn, seq, delGen, od, candHashes); err != nil {
 				return 0, 0, 0, err
 			}
 			importedDels++
@@ -456,23 +429,12 @@ func prepareCandidateDB(
 				return 0, 0, 0, err
 			}
 			if conflictCnt > 0 {
-				purgeGen, err = bumpRestoreScopePurgeGeneration(conn)
+				purgeGen, err = bumpRestoreGeneration(conn, "scope_purge_generation", "scope_purges")
 				if err != nil {
 					return 0, 0, 0, err
 				}
 			}
-			_, err = applyRepositoryPurgeInConn(
-				conn, seq, purgeGen, sp.RepositoryRevision,
-				sp.PurgeJobID, sp.RecordedAtUS, sp.PayloadJSON, sp.RepositoryID,
-			)
-			if err != nil {
-				return 0, 0, 0, err
-			}
-			if err := execSQL(conn, `
-				UPDATE store_meta
-				SET scope_purge_generation = MAX(scope_purge_generation, ?)
-				WHERE id = 1
-			`, purgeGen); err != nil {
+			if err := replayScopePurgeInConn(conn, seq, purgeGen, sp); err != nil {
 				return 0, 0, 0, err
 			}
 			importedPurges++
@@ -485,32 +447,7 @@ func prepareCandidateDB(
 	}
 	for _, od := range pendingODs {
 		if od.Phase == "pending" {
-			var exactRevs []string
-			_ = json.Unmarshal([]byte(od.ExactRevisionIDsJSON), &exactRevs)
-			if _, err := applyObjectForgetInConn(
-				conn, seq, od.DeletionGeneration, od.PurgeJobID,
-				od.RecordedAtUS, od.PayloadJSON, ForgetObjectRequest{
-					TargetKind: od.TargetKind,
-					TargetID:   od.TargetID,
-					PurgeJobID: od.PurgeJobID,
-					Guards: model.ObjectDeletionGuards{
-						SemanticKindHash:          od.SemanticKindHash,
-						CanonicalPayloadHash:      od.CanonicalPayloadHash,
-						ScopeIdentityHash:         od.ScopeIdentityHash,
-						SourceDerivationGuardHash: od.SourceDerivationGuardHash,
-					},
-					ExactRevisionIDs: exactRevs,
-					RecordedAtUS:     od.RecordedAtUS,
-					PayloadJSON:      od.PayloadJSON,
-				},
-			); err != nil {
-				return 0, 0, 0, err
-			}
-			if err := execSQL(conn, `
-				UPDATE store_meta
-				SET object_deletion_generation = MAX(object_deletion_generation, ?)
-				WHERE id = 1
-			`, od.DeletionGeneration); err != nil {
+			if err := replayObjectDeletionInConn(conn, seq, od.DeletionGeneration, od, nil); err != nil {
 				return 0, 0, 0, err
 			}
 		}
@@ -522,17 +459,7 @@ func prepareCandidateDB(
 	}
 	for _, sp := range pendingSPs {
 		if sp.Stage != "purged" {
-			if _, err := applyRepositoryPurgeInConn(
-				conn, seq, sp.DeletionGeneration, sp.RepositoryRevision,
-				sp.PurgeJobID, sp.RecordedAtUS, sp.PayloadJSON, sp.RepositoryID,
-			); err != nil {
-				return 0, 0, 0, err
-			}
-			if err := execSQL(conn, `
-				UPDATE store_meta
-				SET scope_purge_generation = MAX(scope_purge_generation, ?)
-				WHERE id = 1
-			`, sp.DeletionGeneration); err != nil {
+			if err := replayScopePurgeInConn(conn, seq, sp.DeletionGeneration, sp); err != nil {
 				return 0, 0, 0, err
 			}
 		}
@@ -569,32 +496,56 @@ func prepareCandidateDB(
 	return importedDels, importedPurges, resetJobs, nil
 }
 
-func bumpRestoreObjectDeletionGeneration(conn *sqlite3.Conn) (int64, error) {
-	if err := execSQL(conn, `
-		UPDATE store_meta
-		SET object_deletion_generation = MAX(
-			object_deletion_generation,
-			COALESCE((SELECT MAX(deletion_generation) FROM object_deletions), 0)
-		)
-		WHERE id = 1
-	`); err != nil {
-		return 0, err
+func replayObjectDeletionInConn(
+	conn *sqlite3.Conn, seq, delGen int64, od ObjectDeletion, candHashes []string,
+) error {
+	var exactRevs []string
+	_ = json.Unmarshal([]byte(od.ExactRevisionIDsJSON), &exactRevs)
+	if _, err := applyObjectForgetInConn(
+		conn, seq, delGen, od.PurgeJobID, od.RecordedAtUS, od.PayloadJSON, ForgetObjectRequest{
+			TargetKind: od.TargetKind,
+			TargetID:   od.TargetID,
+			PurgeJobID: od.PurgeJobID,
+			Guards: model.ObjectDeletionGuards{
+				SemanticKindHash:          od.SemanticKindHash,
+				CanonicalPayloadHash:      od.CanonicalPayloadHash,
+				ScopeIdentityHash:         od.ScopeIdentityHash,
+				SourceDerivationGuardHash: od.SourceDerivationGuardHash,
+			},
+			ExactRevisionIDs:              exactRevs,
+			CandidateSuppressionRefHashes: candHashes,
+			RecordedAtUS:                  od.RecordedAtUS,
+			PayloadJSON:                   od.PayloadJSON,
+		},
+	); err != nil {
+		return err
 	}
-	return bumpObjectDeletionGeneration(conn)
+	return execSQL(conn,
+		`UPDATE store_meta SET object_deletion_generation = MAX(object_deletion_generation, ?) WHERE id = 1`,
+		delGen)
 }
 
-func bumpRestoreScopePurgeGeneration(conn *sqlite3.Conn) (int64, error) {
+func replayScopePurgeInConn(conn *sqlite3.Conn, seq, purgeGen int64, sp ScopePurge) error {
+	if _, err := applyRepositoryPurgeInConn(
+		conn, seq, purgeGen, sp.RepositoryRevision,
+		sp.PurgeJobID, sp.RecordedAtUS, sp.PayloadJSON, sp.RepositoryID,
+	); err != nil {
+		return err
+	}
+	return execSQL(conn,
+		`UPDATE store_meta SET scope_purge_generation = MAX(scope_purge_generation, ?) WHERE id = 1`,
+		purgeGen)
+}
+
+func bumpRestoreGeneration(conn *sqlite3.Conn, metaCol, table string) (int64, error) {
 	if err := execSQL(conn, `
 		UPDATE store_meta
-		SET scope_purge_generation = MAX(
-			scope_purge_generation,
-			COALESCE((SELECT MAX(deletion_generation) FROM scope_purges), 0)
-		)
+		SET `+metaCol+` = MAX(`+metaCol+`, COALESCE((SELECT MAX(deletion_generation) FROM `+table+`), 0))
 		WHERE id = 1
 	`); err != nil {
 		return 0, err
 	}
-	return bumpScopePurgeGeneration(conn)
+	return bumpStoreMetaCounter(conn, metaCol)
 }
 
 const quiescedBackupCreateJobKind = "quiesced_backup_create_v1"

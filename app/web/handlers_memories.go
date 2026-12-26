@@ -636,15 +636,11 @@ func (s *Server) queryRawMemories(
 ) (rawItems []store.MemoryBrowseItem, scopeAvailable bool, err error) {
 	scopeAvailable = true
 	if q.Selection.Kind == "repository" {
-		purged, pErr := rx.IsRepositoryPurged(q.Selection.RepositoryID)
-		if pErr != nil {
-			return nil, false, pErr
+		st, stErr := rx.LoadRepositoryGateState(q.Selection.RepositoryID)
+		if stErr != nil {
+			return nil, false, stErr
 		}
-		if purged {
-			return nil, false, nil
-		}
-		r, rErr := rx.GetRepository(q.Selection.RepositoryID)
-		if rErr != nil || r == nil || r.UserDisabled || r.TrustRevoked {
+		if st.Blocked() {
 			return nil, false, nil
 		}
 	} else if q.Selection.Kind == "worktree" {
@@ -652,15 +648,11 @@ func (s *Server) queryRawMemories(
 		if wtErr != nil || wt == nil {
 			return nil, false, nil
 		}
-		purged, pErr := rx.IsRepositoryPurged(wt.RepositoryID)
-		if pErr != nil {
-			return nil, false, pErr
+		st, stErr := rx.LoadRepositoryGateState(wt.RepositoryID)
+		if stErr != nil {
+			return nil, false, stErr
 		}
-		if purged {
-			return nil, false, nil
-		}
-		r, rErr := rx.GetRepository(wt.RepositoryID)
-		if rErr != nil || r == nil || r.UserDisabled || r.TrustRevoked {
+		if st.Blocked() {
 			return nil, false, nil
 		}
 	} else if q.Selection.Kind == "task" {

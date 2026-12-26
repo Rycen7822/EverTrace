@@ -144,16 +144,6 @@ type CatalogRoot struct {
 	ExpectedIno uint64
 }
 
-type AgyRootCheckOutcome uint8
-
-const (
-	AgyCheckRoot AgyRootCheckOutcome = iota + 1
-	AgyCheckChild
-	AgyCheckReadError
-)
-
-type AgyRootChecker func(ctx context.Context, brainRoot, sessionID string) AgyRootCheckOutcome
-
 type ProspectiveOrigin struct {
 	SnapshotRef *string `json:"snapshot_ref,omitempty"`
 	ObservedEnd int64   `json:"observed_end"`
@@ -275,7 +265,6 @@ type Dependencies struct {
 	ConfigHash    [32]byte
 	Adapters      map[adapter.HostKind]adapter.HostAdapter
 	RootsProvider func() []CatalogRoot
-	AgyRootCheck  AgyRootChecker
 	Clock         func() time.Time
 	HomeDir       string
 

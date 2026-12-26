@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
@@ -98,25 +99,6 @@ func sortedRepoIDKeys(m map[model.RepositoryID]struct{}) []model.RepositoryID {
 	return out
 }
 
-func dedupNonEmpty(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if s == "" {
-			continue
-		}
-		if _, dup := seen[s]; dup {
-			continue
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
-	}
-	return out
-}
-
 func addToStrSet(dst map[string]struct{}, val string) {
 	if val != "" {
 		dst[val] = struct{}{}
@@ -153,7 +135,7 @@ func resolveWorktreeRepoIDs(
 ) (map[string][]model.RepositoryID, map[string]bool, error) {
 	reposByWt := make(map[string][]model.RepositoryID)
 	invalidWt := make(map[string]bool)
-	unique := dedupNonEmpty(wtIDs)
+	unique := codec.DedupSortedStrings(wtIDs)
 	if rx == nil || len(unique) == 0 {
 		return reposByWt, invalidWt, nil
 	}
@@ -180,7 +162,7 @@ func ResolveTaskScopeClosure(
 	taskIDs []string,
 ) (map[string]ScopeClosure, error) {
 	out := make(map[string]ScopeClosure)
-	unique := dedupNonEmpty(taskIDs)
+	unique := codec.DedupSortedStrings(taskIDs)
 	if len(unique) == 0 {
 		return out, nil
 	}
@@ -226,9 +208,9 @@ func ResolveScopeClosure(
 	if ctx != nil && ctx.Err() != nil {
 		return cl, ErrDeadlineExhausted
 	}
-	cleanRepos := dedupNonEmpty(repoStrs)
-	cleanWts := dedupNonEmpty(wtStrs)
-	cleanTasks := dedupNonEmpty(taskStrs)
+	cleanRepos := codec.DedupSortedStrings(repoStrs)
+	cleanWts := codec.DedupSortedStrings(wtStrs)
+	cleanTasks := codec.DedupSortedStrings(taskStrs)
 
 	for _, rStr := range cleanRepos {
 		rid, pErr := model.ParseRepositoryID(rStr)

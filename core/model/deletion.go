@@ -225,8 +225,8 @@ func (e ObjectDeletionLedgerEvent) Validate() error {
 	}
 	if e.SchemaVersion != ObjectDeletionLedgerSchemaVersion ||
 		len(e.ExactRevisionIDs) == 0 || len(e.ExactRevisionIDs) > MaxDeletedRevisions || !strictlySortedStrings(e.ExactRevisionIDs) ||
-		!isLowerHex64(e.SemanticKindHash) || !isLowerHex64(e.CanonicalPayloadHash) ||
-		!isLowerHex64(e.ScopeIdentityHash) || !isLowerHex64(e.SourceDerivationGuardHash) ||
+		!codec.IsLowerHex(e.SemanticKindHash, 64) || !codec.IsLowerHex(e.CanonicalPayloadHash, 64) ||
+		!codec.IsLowerHex(e.ScopeIdentityHash, 64) || !codec.IsLowerHex(e.SourceDerivationGuardHash, 64) ||
 		len(e.DefaultRetrievalSuppressionRefHashes) > MaxSuppressionRefs ||
 		!strictlySortedStrings(e.DefaultRetrievalSuppressionRefHashes) ||
 		e.DeletionGeneration == 0 || e.RecordedAtUS < 0 {
@@ -238,7 +238,7 @@ func (e ObjectDeletionLedgerEvent) Validate() error {
 		}
 	}
 	for _, h := range e.DefaultRetrievalSuppressionRefHashes {
-		if !isLowerHex64(h) {
+		if !codec.IsLowerHex(h, 64) {
 			return NewError(ErrorInvalidInput, "invalid suppression hash")
 		}
 	}

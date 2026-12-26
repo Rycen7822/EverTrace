@@ -281,7 +281,10 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 
 	if oldSess != nil && !oldSess.SourceMissing && oldSess.SourceFingerprint == cand.Fingerprint {
 		oldMeta := decodeSessionMetadata(oldSess.MetadataJSON)
-		if oldMeta.ProspectiveOrigin == nil && (oldSess.IsSubagent || oldSess.BodyState == BodyStateBlockedUntrusted || (oldSess.AccessDecision != nil && *oldSess.AccessDecision == AccessDecisionRevoked)) {
+		isShortCircuitable := oldSess.IsSubagent ||
+			oldSess.BodyState == BodyStateBlockedUntrusted ||
+			(oldSess.AccessDecision != nil && *oldSess.AccessDecision == AccessDecisionRevoked)
+		if oldMeta.ProspectiveOrigin == nil && isShortCircuitable {
 			return ObserveSourceResult{
 				Status:          ObserveShortCircuit,
 				SourceKey:       sourceKey,
@@ -459,199 +462,82 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 		}
 
 		nowUS := c.deps.nowUS()
-		var (
-			finalSess     store.Session
-			queued        bool
-			becamePassive bool
-		)
-		txErr := c.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-			localDisc := disc
-			liveView, err := persistDiscoveryResolutionTx(tx, &localDisc)
-			if err != nil {
-				return err
-			}
-
-			live, err := getLiveSessionTx(tx, sourceKey)
-			if err != nil {
-				return err
-			}
-
-			meta, liveMeta, err := mergeLiveSessionMeta(cand, loc.RootDir, oldMeta, live, localDisc, liveView, view)
-			if err != nil {
-				return err
-			}
-
-			wsKind := localDisc.Kind
-			repoID := localDisc.RepositoryID
-			wtID := localDisc.WorktreeID
-
-			if localDisc.Untrusted || wsKind == WorkspaceResolutionUnavailable || wsKind == WorkspaceResolutionAmbiguous {
-				passiveState := BodyStateBlockedScopeUnresolved
-				passiveReason := "scope_unresolved"
-				if localDisc.Untrusted {
-					passiveState = BodyStateBlockedUntrusted
-					passiveReason = "untrusted"
-				}
-				var sess store.Session
-				if live == nil {
-					sess = buildSessionRow(cand, nil, wsKind, repoID, wtID, meta, false)
-					sess.BodyState = passiveState
-					meta.BodyStateReason = passiveReason
-				} else {
-					meta.ProspectiveOrigin = cloneProspectiveOrigin(liveMeta.ProspectiveOrigin)
-					sess, _ = reconcileExistingSession(live, oldSess, cand, wsKind, repoID, wtID, &meta, true)
-					if isSessionRevoked(*live) {
-						meta.BodyStateReason = liveMeta.BodyStateReason
-						freezeRevokedSession(&sess, *live, &meta, "revoked")
+		becamePassive := false
+		rmwRes, txErr := c.runSessionWriteRMW(ctx, sessionRMWParams{
+			sourceKey:        sourceKey,
+			cand:             cand,
+			oldSess:          oldSess,
+			oldMeta:          oldMeta,
+			rootDir:          loc.RootDir,
+			view:             view,
+			disc:             &disc,
+			persistDiscovery: true,
+			preserveNonRepo:  true,
+			revokedFallback:  "revoked",
+			nowUS:            nowUS,
+		}, func(st *sessionRMWState) (bool, error) {
+			wsKind := st.disc.Kind
+			if st.disc.Untrusted || wsKind == WorkspaceResolutionUnavailable || wsKind == WorkspaceResolutionAmbiguous {
+				becamePassive = true
+				if !st.revoked {
+					if st.disc.Untrusted {
+						st.sess.BodyState = BodyStateBlockedUntrusted
+						st.meta.BodyStateReason = "untrusted"
 					} else {
-						sess.BodyState = passiveState
-						meta.BodyStateReason = passiveReason
+						st.sess.BodyState = BodyStateBlockedScopeUnresolved
+						st.meta.BodyStateReason = "scope_unresolved"
 					}
 				}
-				sess.MetadataJSON = encodeSessionMetadata(meta)
-				sess.UpdatedSeq = tx.Seq()
-				if err := tx.UpsertSession(sess); err != nil {
-					return err
-				}
-				becamePassive = true
-				queued = false
-				finalSess = sess
-				return nil
+				return false, nil
 			}
-
-			if live == nil {
-				for _, rid := range meta.RepositoryReadRestrictions {
-					if purged, err := tx.IsRepositoryPurged(rid); err != nil {
-						return err
-					} else if purged {
-						return ErrUnavailable
-					}
-				}
-				meta.ProspectiveOrigin = &ProspectiveOrigin{
-					SnapshotRef: cloneStringPtr(localDisc.SnapshotID),
+			if st.revoked {
+				becamePassive = true
+				return false, nil
+			}
+			if err := checkRepoRestrictionsNotPurgedTx(st.tx, st.meta.RepositoryReadRestrictions); err != nil {
+				return false, err
+			}
+			if st.meta.ProspectiveOrigin == nil {
+				st.meta.ProspectiveOrigin = &ProspectiveOrigin{
+					SnapshotRef: cloneStringPtr(st.disc.SnapshotID),
 					ObservedEnd: 0,
 					RecordStart: int64Ptr(0),
 					Closed:      false,
 				}
-				sess := buildSessionRow(cand, nil, wsKind, repoID, wtID, meta, false)
-				sess.ProspectiveRepositoryID = cloneStringPtr(localDisc.RepositoryID)
-				sess.ProspectiveWorktreeID = cloneStringPtr(localDisc.WorktreeID)
-				sess.ProspectiveOriginClosed = boolPtr(false)
-				shouldQueue := hasComplete
-				if shouldQueue {
-					sess.BodyState = BodyStateQueued
-					meta.BodyStateReason = "auto_track_observed"
-				} else {
-					sess.BodyState = BodyStateNotImported
-					meta.BodyStateReason = "auto_track_awaiting_newline"
+				st.sess.ProspectiveRepositoryID = cloneStringPtr(st.disc.RepositoryID)
+				st.sess.ProspectiveWorktreeID = cloneStringPtr(st.disc.WorktreeID)
+			}
+			st.sess.ProspectiveOriginClosed = boolPtr(st.meta.ProspectiveOrigin.Closed)
+
+			if st.live == nil {
+				if hasComplete {
+					st.sess.BodyState = BodyStateQueued
+					st.meta.BodyStateReason = "auto_track_observed"
+					return true, nil
 				}
-				sess.MetadataJSON = encodeSessionMetadata(meta)
-				sess.UpdatedSeq = tx.Seq()
-				if err := tx.UpsertSession(sess); err != nil {
-					return err
-				}
-				if shouldQueue {
-					q, err := enqueueSessionImportJob(
-						tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, c.deps.liveConfigHash(), nowUS,
-					)
-					if err != nil {
-						return err
-					}
-					queued = q
-				}
-				finalSess = sess
-				return nil
+				st.sess.BodyState = BodyStateNotImported
+				st.meta.BodyStateReason = "auto_track_awaiting_newline"
+				return false, nil
 			}
 
-			if isSessionRevoked(*live) {
-				meta.ProspectiveOrigin = cloneProspectiveOrigin(liveMeta.ProspectiveOrigin)
-				meta.BodyStateReason = liveMeta.BodyStateReason
-				sess, _ := reconcileExistingSession(live, oldSess, cand, wsKind, repoID, wtID, &meta, true)
-				freezeRevokedSession(&sess, *live, &meta, "revoked")
-				sess.MetadataJSON = encodeSessionMetadata(meta)
-				sess.UpdatedSeq = tx.Seq()
-				if err := tx.UpsertSession(sess); err != nil {
-					return err
-				}
-				becamePassive = true
-				queued = false
-				finalSess = sess
-				return nil
+			if st.revRotated {
+				st.sess.BodyState = BodyStateSourceReplaced
+				st.meta.BodyStateReason = "source_revision_rotated"
+				return false, nil
 			}
-
-			for _, rid := range meta.RepositoryReadRestrictions {
-				if purged, err := tx.IsRepositoryPurged(rid); err != nil {
-					return err
-				} else if purged {
-					return ErrUnavailable
-				}
+			if st.live.WorkspaceResolutionKind == WorkspaceResolutionAmbiguous && st.meta.ProspectiveOrigin.Closed {
+				st.sess.WorkspaceResolutionKind = WorkspaceResolutionAmbiguous
+				st.sess.ResolvedRepositoryID = nil
+				st.sess.ResolvedWorktreeID = nil
+				return false, nil
 			}
-
-			if liveMeta.ProspectiveOrigin != nil {
-				meta.ProspectiveOrigin = cloneProspectiveOrigin(liveMeta.ProspectiveOrigin)
-			} else {
-				meta.ProspectiveOrigin = &ProspectiveOrigin{
-					SnapshotRef: cloneStringPtr(localDisc.SnapshotID),
-					ObservedEnd: 0,
-					RecordStart: int64Ptr(0),
-					Closed:      false,
-				}
+			if st.sess.IsSubagent ||
+				st.live.BodyState == BodyStateSourceReplaced ||
+				(st.meta.ProspectiveOrigin.Closed && !isSessionApproved(st.sess)) ||
+				!hasComplete {
+				return false, nil
 			}
-
-			sess, rec := reconcileExistingSession(live, oldSess, cand, wsKind, repoID, wtID, &meta, true)
-			if liveMeta.ProspectiveOrigin == nil {
-				sess.ProspectiveRepositoryID = cloneStringPtr(localDisc.RepositoryID)
-				sess.ProspectiveWorktreeID = cloneStringPtr(localDisc.WorktreeID)
-			}
-			if meta.ProspectiveOrigin != nil {
-				sess.ProspectiveOriginClosed = boolPtr(meta.ProspectiveOrigin.Closed)
-			}
-
-			meta.BodyStateReason = liveMeta.BodyStateReason
-			shouldQueue := hasComplete
-			if rec.revRotated && live.BodyState != BodyStateNotImported {
-				sess.BodyState = BodyStateSourceReplaced
-				meta.BodyStateReason = "source_revision_rotated"
-				shouldQueue = false
-			} else if live.WorkspaceResolutionKind == WorkspaceResolutionAmbiguous &&
-				meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.Closed {
-				sess.WorkspaceResolutionKind = WorkspaceResolutionAmbiguous
-				sess.ResolvedRepositoryID = nil
-				sess.ResolvedWorktreeID = nil
-				shouldQueue = false
-			} else if sess.IsSubagent || live.BodyState == BodyStateSourceReplaced {
-				shouldQueue = false
-			} else if meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.Closed && !isSessionApproved(sess) {
-				shouldQueue = false
-			} else if shouldQueue {
-				liveWM, err := loadWatermarkForSession(tx.Conn(), sess)
-				if err != nil {
-					return err
-				}
-				if isDurablyImportedThrough(meta, liveWM, recheckID.Size) {
-					shouldQueue = false
-				} else if live.BodyState != BodyStateImporting {
-					sess.BodyState = BodyStateQueued
-					meta.BodyStateReason = "auto_track_observed"
-				}
-			}
-
-			sess.MetadataJSON = encodeSessionMetadata(meta)
-			sess.UpdatedSeq = tx.Seq()
-			if err := tx.UpsertSession(sess); err != nil {
-				return err
-			}
-			if shouldQueue {
-				q, err := enqueueSessionImportJob(
-					tx, sess.SourceKey, sess.SourceRevision, sess.FileSize, c.deps.liveConfigHash(), nowUS,
-				)
-				if err != nil {
-					return err
-				}
-				queued = q
-			}
-			finalSess = sess
-			return nil
+			return checkShouldQueueGrowthTx(st.tx, &st.sess, *st.live, &st.meta, recheckID.Size, "auto_track_observed")
 		})
 		if txErr != nil {
 			return txErr
@@ -659,19 +545,19 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 		if becamePassive {
 			result = ObserveSourceResult{
 				Status:          ObservePassive,
-				SourceKey:       finalSess.SourceKey,
+				SourceKey:       rmwRes.sess.SourceKey,
 				ObservedPassive: true,
-				WorkspaceKind:   finalSess.WorkspaceResolutionKind,
-				BodyState:       finalSess.BodyState,
+				WorkspaceKind:   rmwRes.sess.WorkspaceResolutionKind,
+				BodyState:       rmwRes.sess.BodyState,
 			}
 			return nil
 		}
 		result = ObserveSourceResult{
 			Status:        ObserveTracked,
-			SourceKey:     finalSess.SourceKey,
-			Queued:        queued,
-			WorkspaceKind: finalSess.WorkspaceResolutionKind,
-			BodyState:     finalSess.BodyState,
+			SourceKey:     rmwRes.sess.SourceKey,
+			Queued:        rmwRes.queued,
+			WorkspaceKind: rmwRes.sess.WorkspaceResolutionKind,
+			BodyState:     rmwRes.sess.BodyState,
 		}
 		return nil
 	})
@@ -691,34 +577,21 @@ func (c *CatalogService) ensureAGYRootSession(
 		deadline = d
 	}
 
-	checkFn := c.deps.AgyRootCheck
-	if checkFn == nil {
-		verifier, ok := hostAdapter.(adapter.RootSessionVerifier)
-		if !ok {
-			return ErrUnavailable
-		}
-		checkFn = func(ctx context.Context, br, sid string) AgyRootCheckOutcome {
-			switch verifier.VerifyRootSession(ctx, br, sid) {
-			case adapter.RootSessionRoot:
-				return AgyCheckRoot
-			case adapter.RootSessionChild:
-				return AgyCheckChild
-			default:
-				return AgyCheckReadError
-			}
-		}
+	verifier, ok := hostAdapter.(adapter.RootSessionVerifier)
+	if !ok {
+		return ErrUnavailable
 	}
 
 	for {
 		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			return ErrUnavailable
 		}
-		switch checkFn(ctx, brainRoot, sessionID) {
-		case AgyCheckRoot:
+		switch verifier.VerifyRootSession(ctx, brainRoot, sessionID) {
+		case adapter.RootSessionRoot:
 			return nil
-		case AgyCheckChild:
+		case adapter.RootSessionChild:
 			return ErrStaleFrontier
-		case AgyCheckReadError:
+		case adapter.RootSessionReadError:
 			rem := time.Until(deadline)
 			if rem <= 0 {
 				return ErrUnavailable
@@ -776,16 +649,6 @@ func (c *CatalogService) persistPassiveSession(
 		m := decodeSessionMetadata(oldSess.MetadataJSON)
 		oldMeta = &m
 	}
-	baseMeta := SessionMetadataBlob{
-		ParserVersion:    SessionMetadataParserVersion,
-		RootDir:          rootDir,
-		GitCommitHash:    cand.GitCommitHash,
-		GitBranch:        cand.GitBranch,
-		GitRepositoryURL: cand.GitRepositoryURL,
-		ParentSession:    cand.ParentSession,
-		HasParentSession: cand.HasParentSession,
-		BodyStateReason:  reason,
-	}
 	wsKind := WorkspaceResolutionUnavailable
 	var repoID, wtID *string
 	var loc *repo.WorkspaceGitLocation
@@ -799,6 +662,7 @@ func (c *CatalogService) persistPassiveSession(
 		repoID = oldSess.ResolvedRepositoryID
 		wtID = oldSess.ResolvedWorktreeID
 	}
+	var baseMeta SessionMetadataBlob
 	_ = RetainReadRestrictions(&baseMeta, oldMeta, cand.WorkspaceHint, repoID, view, loc)
 
 	sourceKey := cand.SourceInstanceID
@@ -806,54 +670,39 @@ func (c *CatalogService) persistPassiveSession(
 		sourceKey = cand.SessionID
 	}
 
-	finalBodyState := bodyState
-	err := c.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		live, err := getLiveSessionTx(tx, sourceKey)
-		if err != nil {
-			return err
+	res, err := c.runSessionWriteRMW(ctx, sessionRMWParams{
+		sourceKey:         sourceKey,
+		cand:              cand,
+		oldSess:           oldSess,
+		oldMeta:           oldMeta,
+		rootDir:           rootDir,
+		fallbackKind:      wsKind,
+		fallbackRepoID:    repoID,
+		fallbackWTID:      wtID,
+		inheritLiveScope:  disc == nil,
+		preserveNonRepo:   disc != nil,
+		extraRestrictions: baseMeta.RepositoryReadRestrictions,
+		revokedFallback:   "revoked",
+	}, func(st *sessionRMWState) (bool, error) {
+		if st.live == nil {
+			st.sess.BodyState = bodyState
+			st.meta.BodyStateReason = reason
+			return false, nil
 		}
-
-		meta := baseMeta
-		meta.RepositoryReadRestrictions = append([]string(nil), baseMeta.RepositoryReadRestrictions...)
-		curKind := wsKind
-		curRepoID := repoID
-		curWTID := wtID
-
-		if live == nil {
-			sess := buildSessionRow(cand, nil, curKind, curRepoID, curWTID, meta, false)
-			sess.BodyState = bodyState
-			sess.MetadataJSON = encodeSessionMetadata(meta)
-			sess.UpdatedSeq = tx.Seq()
-			finalBodyState = sess.BodyState
-			return tx.UpsertSession(sess)
+		if st.revoked {
+			return false, nil
 		}
-
-		liveMeta := decodeSessionMetadata(live.MetadataJSON)
-		meta.ProspectiveOrigin = cloneProspectiveOrigin(liveMeta.ProspectiveOrigin)
-		meta.RepositoryReadRestrictions = mergeRepositoryReadRestrictions(meta.RepositoryReadRestrictions, liveMeta.RepositoryReadRestrictions)
-		if disc == nil {
-			curKind = live.WorkspaceResolutionKind
-			curRepoID = live.ResolvedRepositoryID
-			curWTID = live.ResolvedWorktreeID
+		if bodyState == BodyStateNotImported && st.live.BodyState != BodyStateNotImported {
+			st.sess.BodyState = st.live.BodyState
+			st.meta.BodyStateReason = st.liveMeta.BodyStateReason
+			return false, nil
 		}
-
-		sess, _ := reconcileExistingSession(live, oldSess, cand, curKind, curRepoID, curWTID, &meta, disc != nil)
-
-		if isSessionRevoked(*live) {
-			meta.BodyStateReason = liveMeta.BodyStateReason
-			freezeRevokedSession(&sess, *live, &meta, "revoked")
-		} else if bodyState == BodyStateNotImported && live.BodyState != BodyStateNotImported {
-			sess.BodyState = live.BodyState
-			meta.BodyStateReason = liveMeta.BodyStateReason
-		} else {
-			sess.BodyState = bodyState
-			meta.BodyStateReason = reason
-		}
-
-		sess.MetadataJSON = encodeSessionMetadata(meta)
-		sess.UpdatedSeq = tx.Seq()
-		finalBodyState = sess.BodyState
-		return tx.UpsertSession(sess)
+		st.sess.BodyState = bodyState
+		st.meta.BodyStateReason = reason
+		return false, nil
 	})
-	return finalBodyState, err
+	if err != nil {
+		return bodyState, err
+	}
+	return res.sess.BodyState, nil
 }

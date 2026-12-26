@@ -28,6 +28,18 @@ import (
 	"github.com/ncruces/go-sqlite3"
 )
 
+type rootVerifierAdapter struct {
+	adapter.HostAdapter
+	verify func(ctx context.Context, brainRoot, sessionID string) adapter.RootSessionCheckOutcome
+}
+
+func (a *rootVerifierAdapter) VerifyRootSession(
+	ctx context.Context,
+	brainRoot, sessionID string,
+) adapter.RootSessionCheckOutcome {
+	return a.verify(ctx, brainRoot, sessionID)
+}
+
 type testHarness struct {
 	baseDir    string
 	homeDir    string
@@ -687,14 +699,17 @@ func TestCrossAdapterSubagentSuppression(t *testing.T) {
 	agyChildID := "60000000-0000-4000-8000-000000000001"
 	agyChildPath := writeAgyTranscript(t, h.agyRoot, agyChildID)
 	var childAttempts atomic.Int32
-	h.deps.AgyRootCheck = func(_ context.Context, _, sid string) AgyRootCheckOutcome {
-		if sid == agyChildID {
-			if childAttempts.Add(1) < 3 {
-				return AgyCheckReadError
+	h.deps.Adapters[adapter.HostAgy] = &rootVerifierAdapter{
+		HostAdapter: h.agyAd,
+		verify: func(_ context.Context, _, sid string) adapter.RootSessionCheckOutcome {
+			if sid == agyChildID {
+				if childAttempts.Add(1) < 3 {
+					return adapter.RootSessionReadError
+				}
+				return adapter.RootSessionChild
 			}
-			return AgyCheckChild
-		}
-		return AgyCheckRoot
+			return adapter.RootSessionRoot
+		},
 	}
 	resAgyChild, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
 		HostKind:       adapter.HostAgy,
@@ -712,11 +727,14 @@ func TestCrossAdapterSubagentSuppression(t *testing.T) {
 	agyRootID := "60000000-0000-4000-8000-000000000002"
 	agyRootPath := writeAgyTranscript(t, h.agyRoot, agyRootID)
 	var rootAttempts atomic.Int32
-	h.deps.AgyRootCheck = func(_ context.Context, _, sid string) AgyRootCheckOutcome {
-		if sid == agyRootID && rootAttempts.Add(1) < 2 {
-			return AgyCheckReadError
-		}
-		return AgyCheckRoot
+	h.deps.Adapters[adapter.HostAgy] = &rootVerifierAdapter{
+		HostAdapter: h.agyAd,
+		verify: func(_ context.Context, _, sid string) adapter.RootSessionCheckOutcome {
+			if sid == agyRootID && rootAttempts.Add(1) < 2 {
+				return adapter.RootSessionReadError
+			}
+			return adapter.RootSessionRoot
+		},
 	}
 	resAgyRoot, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
 		HostKind:       adapter.HostAgy,
@@ -972,7 +990,10 @@ func TestGitRepoAutoTrackAndBlockedUntrustedRecovery(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if s.BodyState == BodyStateBlockedUntrusted || s.WorkspaceResolutionKind != WorkspaceResolutionRepository || s.ResolvedRepositoryID == nil || s.ResolvedWorktreeID == nil {
+		if s.BodyState == BodyStateBlockedUntrusted ||
+			s.WorkspaceResolutionKind != WorkspaceResolutionRepository ||
+			s.ResolvedRepositoryID == nil ||
+			s.ResolvedWorktreeID == nil {
 			t.Fatalf("expected recovered Repository session, got body=%s kind=%s repo=%v wt=%v",
 				s.BodyState, s.WorkspaceResolutionKind, s.ResolvedRepositoryID, s.ResolvedWorktreeID)
 		}
@@ -1277,7 +1298,9 @@ func TestPiInventoryScanQuantumDiscoversTrustedSubdirSkillsAndShortCircuitsUntru
 	if foundSkill.Scope != "cwd" || foundSkill.AuthoredName != "deploy" {
 		t.Fatalf("unexpected Pi skill signature fields: %+v", foundSkill)
 	}
-	if strings.Contains(foundSkill.AuthoredDescription, secret) || !strings.Contains(foundSkill.AuthoredDescription, "[REDACTED]") || foundSkill.RedactedSpans == 0 {
+	if strings.Contains(foundSkill.AuthoredDescription, secret) ||
+		!strings.Contains(foundSkill.AuthoredDescription, "[REDACTED]") ||
+		foundSkill.RedactedSpans == 0 {
 		t.Fatalf("expected secret redacted before frontmatter parse, got %+v", foundSkill)
 	}
 	if !foundPrompt || !foundExt {

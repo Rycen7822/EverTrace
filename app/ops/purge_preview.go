@@ -2,7 +2,6 @@ package ops
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -71,9 +70,12 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 	frontier := opsUint64(meta.SeqCounter)
 	repoStr := repoID.String()
 
-	if gen, err := govQueryRow(rx.Conn(), `SELECT deletion_generation FROM scope_purges WHERE repository_id = ?`, func(stmt *sqlite3.Stmt) (uint64, error) {
-		return opsUint64(stmt.ColumnInt64(0)), nil
-	}, repoStr); err == nil {
+	if gen, err := govQueryRow(
+		rx.Conn(),
+		`SELECT deletion_generation FROM scope_purges WHERE repository_id = ?`,
+		func(stmt *sqlite3.Stmt) (uint64, error) { return opsUint64(stmt.ColumnInt64(0)), nil },
+		repoStr,
+	); err == nil {
 		revRef := fmt.Sprintf("repository-purge-generation-%d", gen)
 		return &PurgePreviewResult{
 			Frontier:           frontier,
@@ -284,34 +286,91 @@ type maintClosureEntity struct {
 	id   string
 }
 
-type maintScopeInfo struct {
-	kind   string
-	repoID string
-	wtID   string
-	taskID string
+type maintGlobalDepGraph struct {
+	repoStr         string
+	repoWorktrees   map[string]struct{}
+	repoTasks       map[string]struct{}
+	repoRefSet      map[string]struct{}
+	entityIDs       map[maintClosureEntity][]string
+	revToEntity     map[string]maintClosureEntity
+	scTargetEntity  map[string]maintClosureEntity
+	directEntities  map[maintClosureEntity]struct{}
+	reverseDeps     map[string][]maintClosureEntity
+	atomScopeByRev  map[string]maintScopeInfo
+	procScopeByRev  map[string]maintScopeInfo
+	coreScopeByRev  map[string]maintScopeInfo
+	extraRelTargets map[string][]string
+	seeds           []maintClosureEntity
+	seedSet         map[maintClosureEntity]struct{}
 }
 
-func (s maintScopeInfo) isLocalToRepo(repoStr string, repoWorktrees, repoTasks map[string]struct{}) bool {
-	switch s.kind {
-	case "repository":
-		return s.repoID == repoStr
-	case "worktree":
-		if s.repoID == repoStr {
-			return true
-		}
-		_, ok := repoWorktrees[s.wtID]
-		return s.wtID != "" && ok
-	case "task":
-		_, ok := repoTasks[s.taskID]
-		return s.taskID != "" && ok
-	default:
-		return false
+func newMaintGlobalDepGraph(
+	repoStr string,
+	repoWorktrees, repoTasks, repoRefSet map[string]struct{},
+) *maintGlobalDepGraph {
+	return &maintGlobalDepGraph{
+		repoStr:         repoStr,
+		repoWorktrees:   repoWorktrees,
+		repoTasks:       repoTasks,
+		repoRefSet:      repoRefSet,
+		entityIDs:       make(map[maintClosureEntity][]string),
+		revToEntity:     make(map[string]maintClosureEntity),
+		scTargetEntity:  make(map[string]maintClosureEntity),
+		directEntities:  make(map[maintClosureEntity]struct{}),
+		reverseDeps:     make(map[string][]maintClosureEntity),
+		atomScopeByRev:  make(map[string]maintScopeInfo),
+		procScopeByRev:  make(map[string]maintScopeInfo),
+		coreScopeByRev:  make(map[string]maintScopeInfo),
+		extraRelTargets: make(map[string][]string),
+		seedSet:         make(map[maintClosureEntity]struct{}),
 	}
 }
 
-func maintCountRepoDerivedGlobalDeps(
-	conn *sqlite3.Conn, repoStr string, repoWorktrees, repoTasks map[string]struct{},
-) (uint32, error) {
+func (g *maintGlobalDepGraph) addSeed(ent maintClosureEntity) {
+	if _, ok := g.seedSet[ent]; !ok {
+		g.seedSet[ent] = struct{}{}
+		g.seeds = append(g.seeds, ent)
+	}
+}
+
+func (g *maintGlobalDepGraph) addDep(ent maintClosureEntity, dep string) {
+	if dep == "" {
+		return
+	}
+	if _, ok := g.repoRefSet[dep]; ok {
+		g.addSeed(ent)
+		return
+	}
+	g.reverseDeps[dep] = append(g.reverseDeps[dep], ent)
+}
+
+func (g *maintGlobalDepGraph) addPayloadRefs(ent maintClosureEntity, extracted opsPayloadRefs) {
+	for _, r := range extracted.refs {
+		g.addDep(ent, r.ref)
+	}
+}
+
+func (g *maintGlobalDepGraph) registerEntity(
+	ent maintClosureEntity,
+	revID, objID string,
+	scope maintScopeInfo,
+	scopeByRev map[string]maintScopeInfo,
+) {
+	g.entityIDs[ent] = append(g.entityIDs[ent], revID, objID)
+	g.revToEntity[revID] = ent
+	g.revToEntity[objID] = ent
+	scopeByRev[revID] = scope
+	if scope.isLocalToRepo(g.repoStr, g.repoWorktrees, g.repoTasks) {
+		g.directEntities[ent] = struct{}{}
+		g.addSeed(ent)
+	}
+}
+
+func maintCollectRepoRefSeeds(
+	conn *sqlite3.Conn,
+	repoStr string,
+	repoWorktrees, repoTasks map[string]struct{},
+) (map[string]struct{}, error) {
 	repoRefSet := make(map[string]struct{})
 	addRepoRef := func(ref string) {
 		if ref != "" {
@@ -349,7 +408,7 @@ func maintCountRepoDerivedGlobalDeps(
 		}
 		return nil
 	}); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if err := govForEachRow(conn, `
 		SELECT source_observation_id, source_receipt_id
@@ -364,7 +423,7 @@ func maintCountRepoDerivedGlobalDeps(
 		addRepoRef(stmt.ColumnText(1))
 		return nil
 	}, repoStr, repoStr); err != nil {
-		return 0, err
+		return nil, err
 	}
 
 	repoEpisodes := make(map[string]struct{})
@@ -381,7 +440,7 @@ func maintCountRepoDerivedGlobalDeps(
 		}
 		return nil
 	}); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if err := govForEachRow(conn, `
 		SELECT episode_id, revision_id
@@ -394,7 +453,7 @@ func maintCountRepoDerivedGlobalDeps(
 		addRepoRef(stmt.ColumnText(1))
 		return nil
 	}, repoStr); err != nil {
-		return 0, err
+		return nil, err
 	}
 
 	if err := govForEachRow(conn, `
@@ -409,93 +468,41 @@ func maintCountRepoDerivedGlobalDeps(
 		}
 		return nil
 	}); err != nil {
-		return 0, err
+		return nil, err
 	}
 
 	if err := govForEachRow(conn, `SELECT job_id FROM capability_inventories WHERE repository_id = ?`, func(stmt *sqlite3.Stmt) error {
 		addRepoRef(stmt.ColumnText(0))
 		return nil
 	}, repoStr); err != nil {
-		return 0, err
+		return nil, err
 	}
 
-	entityIDs := make(map[maintClosureEntity][]string)
-	revToEntity := make(map[string]maintClosureEntity)
-	scTargetEntity := make(map[string]maintClosureEntity)
-	directEntities := make(map[maintClosureEntity]struct{})
-	reverseDeps := make(map[string][]maintClosureEntity)
-	atomScopeByRev := make(map[string]maintScopeInfo)
-	procScopeByRev := make(map[string]maintScopeInfo)
-	coreScopeByRev := make(map[string]maintScopeInfo)
-	extraRelTargets := make(map[string][]string)
+	return repoRefSet, nil
+}
 
-	var seeds []maintClosureEntity
-	seedSet := make(map[maintClosureEntity]struct{})
-	addSeed := func(ent maintClosureEntity) {
-		if _, ok := seedSet[ent]; !ok {
-			seedSet[ent] = struct{}{}
-			seeds = append(seeds, ent)
-		}
-	}
-	addDep := func(ent maintClosureEntity, dep string) {
-		if dep == "" {
-			return
-		}
-		if _, ok := repoRefSet[dep]; ok {
-			addSeed(ent)
-			return
-		}
-		reverseDeps[dep] = append(reverseDeps[dep], ent)
-	}
-	addDeps := func(ent maintClosureEntity, deps []string) {
-		for _, dep := range deps {
-			addDep(ent, dep)
-		}
-	}
-
+func (g *maintGlobalDepGraph) loadEntities(conn *sqlite3.Conn) error {
 	if err := govForEachRow(conn, `
 		SELECT revision_id, atom_id, COALESCE(parent_revision_id, ''), scope_kind,
 		       COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, ''),
 		       payload_json
 		FROM atoms
 	`, func(stmt *sqlite3.Stmt) error {
-		revID := stmt.ColumnText(0)
-		atomID := stmt.ColumnText(1)
-		parentRev := stmt.ColumnText(2)
+		revID, atomID, parentRev := stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2)
 		scope := maintScopeInfo{
-			kind:   stmt.ColumnText(3),
-			repoID: stmt.ColumnText(4),
-			wtID:   stmt.ColumnText(5),
-			taskID: stmt.ColumnText(6),
+			kind: stmt.ColumnText(3), repoID: stmt.ColumnText(4),
+			wtID: stmt.ColumnText(5), taskID: stmt.ColumnText(6),
 		}
-		raw := stmt.ColumnText(7)
-
 		ent := maintClosureEntity{kind: maintEntityAtom, id: atomID}
-		entityIDs[ent] = append(entityIDs[ent], revID, atomID)
-		revToEntity[revID] = ent
-		revToEntity[atomID] = ent
-		atomScopeByRev[revID] = scope
-		if scope.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
-			directEntities[ent] = struct{}{}
-			addSeed(ent)
-		}
-		addDep(ent, parentRev)
-
-		var parsed govAtomPayloadJSON
-		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
-			if parsed.ParentRevisionID != nil {
-				addDep(ent, *parsed.ParentRevisionID)
-			}
-			addDeps(ent, parsed.Value.CriticalRevisionRefs)
-			addDeps(ent, parsed.SourceObservationRefs)
-			addDeps(ent, parsed.EvidenceRefs)
-			addDeps(ent, parsed.SupersedesRevisionRefs)
-			addDeps(ent, parsed.SupportsRevisionRefs)
-			addDeps(ent, parsed.ContradictsRevisionRefs)
+		g.registerEntity(ent, revID, atomID, scope, g.atomScopeByRev)
+		g.addDep(ent, parentRev)
+		if extracted, ok := opsExtractPayloadRefs("atom", "", stmt.ColumnText(7), false); ok {
+			g.addDep(ent, extracted.parentRevID)
+			g.addPayloadRefs(ent, extracted)
 		}
 		return nil
 	}); err != nil {
-		return 0, err
+		return err
 	}
 
 	if err := govForEachRow(conn, `
@@ -503,38 +510,17 @@ func maintCountRepoDerivedGlobalDeps(
 		       COALESCE(repository_id, ''), COALESCE(worktree_id, ''), payload_json
 		FROM procedures
 	`, func(stmt *sqlite3.Stmt) error {
-		revID := stmt.ColumnText(0)
-		procID := stmt.ColumnText(1)
-		scope := maintScopeInfo{
-			kind:   stmt.ColumnText(2),
-			repoID: stmt.ColumnText(3),
-			wtID:   stmt.ColumnText(4),
-		}
-		raw := stmt.ColumnText(5)
-
+		revID, procID := stmt.ColumnText(0), stmt.ColumnText(1)
+		scope := maintScopeInfo{kind: stmt.ColumnText(2), repoID: stmt.ColumnText(3), wtID: stmt.ColumnText(4)}
 		ent := maintClosureEntity{kind: maintEntityProcedure, id: procID}
-		entityIDs[ent] = append(entityIDs[ent], revID, procID)
-		revToEntity[revID] = ent
-		revToEntity[procID] = ent
-		procScopeByRev[revID] = scope
-		if scope.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
-			directEntities[ent] = struct{}{}
-			addSeed(ent)
-		}
-
-		var parsed govProcedurePayloadJSON
-		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
-			if parsed.ParentRevisionID != nil {
-				addDep(ent, *parsed.ParentRevisionID)
-			}
-			addDeps(ent, parsed.Draft.EvidenceRefs)
-			addDeps(ent, parsed.Draft.SupportRevisionRefs)
-			addDeps(ent, parsed.EvidenceRefs)
-			addDeps(ent, parsed.SupportRevisionRefs)
+		g.registerEntity(ent, revID, procID, scope, g.procScopeByRev)
+		if extracted, ok := opsExtractPayloadRefs("procedure", "", stmt.ColumnText(5), false); ok {
+			g.addDep(ent, extracted.parentRevID)
+			g.addPayloadRefs(ent, extracted)
 		}
 		return nil
 	}); err != nil {
-		return 0, err
+		return err
 	}
 
 	if err := govForEachRow(conn, `
@@ -542,77 +528,42 @@ func maintCountRepoDerivedGlobalDeps(
 		       COALESCE(repository_id, ''), atom_revision_id, support_contract_ref, payload_json
 		FROM core_memberships
 	`, func(stmt *sqlite3.Stmt) error {
-		revID := stmt.ColumnText(0)
-		coreID := stmt.ColumnText(1)
-		scope := maintScopeInfo{
-			kind:   stmt.ColumnText(2),
-			repoID: stmt.ColumnText(3),
-		}
-		atomRevID := stmt.ColumnText(4)
-		scRef := stmt.ColumnText(5)
-		raw := stmt.ColumnText(6)
-
+		revID, coreID := stmt.ColumnText(0), stmt.ColumnText(1)
+		scope := maintScopeInfo{kind: stmt.ColumnText(2), repoID: stmt.ColumnText(3)}
 		ent := maintClosureEntity{kind: maintEntityCoreMembership, id: coreID}
-		entityIDs[ent] = append(entityIDs[ent], revID, coreID)
-		revToEntity[revID] = ent
-		revToEntity[coreID] = ent
-		coreScopeByRev[revID] = scope
-		if scope.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
-			directEntities[ent] = struct{}{}
-			addSeed(ent)
-		}
-		addDep(ent, atomRevID)
-		addDep(ent, scRef)
-
-		var parsed govCoreMembershipPayloadJSON
-		if raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil {
-			addDep(ent, parsed.AtomRevisionID)
-			addDep(ent, parsed.SupportContractRef)
-			addDeps(ent, parsed.AuthorizationRevisionRefs)
-			if parsed.SupersedesMembershipRevisionID != nil {
-				addDep(ent, *parsed.SupersedesMembershipRevisionID)
-			}
-			addDep(ent, parsed.CreatedByAcceptanceRef)
+		g.registerEntity(ent, revID, coreID, scope, g.coreScopeByRev)
+		g.addDep(ent, stmt.ColumnText(4))
+		g.addDep(ent, stmt.ColumnText(5))
+		if extracted, ok := opsExtractPayloadRefs("core_membership", "", stmt.ColumnText(6), false); ok {
+			g.addPayloadRefs(ent, extracted)
 		}
 		return nil
 	}); err != nil {
-		return 0, err
+		return err
 	}
 
 	if err := govForEachRow(conn, `
 		SELECT support_contract_revision_id, successor_ref, contract_json
 		FROM support_contracts
 	`, func(stmt *sqlite3.Stmt) error {
-		scID := stmt.ColumnText(0)
-		succRef := stmt.ColumnText(1)
-		raw := stmt.ColumnText(2)
-
-		var parsed govSupportContractPayloadJSON
-		if raw != "" {
-			_ = json.Unmarshal([]byte(raw), &parsed)
-		}
+		scID, succRef := stmt.ColumnText(0), stmt.ColumnText(1)
+		extracted, _ := opsExtractPayloadRefs("support_contract", "", stmt.ColumnText(2), false)
 		if succRef == "" {
-			succRef = parsed.SuccessorRevisionOrMembershipRef
+			succRef = extracted.successorRef
 		}
-
-		var targetEnt maintClosureEntity
-		if owner, ok := revToEntity[succRef]; ok {
-			targetEnt = owner
-		} else {
+		targetEnt, ok := g.revToEntity[succRef]
+		if !ok {
 			targetEnt = maintClosureEntity{kind: maintEntitySupportContract, id: scID}
 		}
-		scTargetEntity[scID] = targetEnt
-		entityIDs[targetEnt] = append(entityIDs[targetEnt], scID)
-
-		addDeps(targetEnt, parsed.SupportRevisionRefs)
-		addDeps(targetEnt, parsed.AuthorizationRevisionRefs)
-		addDeps(targetEnt, parsed.DependencyRefs)
+		g.scTargetEntity[scID] = targetEnt
+		g.entityIDs[targetEnt] = append(g.entityIDs[targetEnt], scID)
+		g.addPayloadRefs(targetEnt, extracted)
 		return nil
 	}); err != nil {
-		return 0, err
+		return err
 	}
 
-	if err := govForEachRow(conn, `
+	return govForEachRow(conn, `
 		SELECT relation_kind, source_id, target_id
 		FROM relations
 		WHERE relation_kind IN (
@@ -627,29 +578,28 @@ func maintCountRepoDerivedGlobalDeps(
 			'support_contract_depends_on'
 		)
 	`, func(stmt *sqlite3.Stmt) error {
-		srcID := stmt.ColumnText(1)
-		dstID := stmt.ColumnText(2)
+		srcID, dstID := stmt.ColumnText(1), stmt.ColumnText(2)
 		if srcID == "" || dstID == "" {
 			return nil
 		}
-		if ent, ok := revToEntity[srcID]; ok {
-			addDep(ent, dstID)
-		} else if ent, ok := scTargetEntity[srcID]; ok {
-			addDep(ent, dstID)
+		if ent, ok := g.revToEntity[srcID]; ok {
+			g.addDep(ent, dstID)
+		} else if ent, ok := g.scTargetEntity[srcID]; ok {
+			g.addDep(ent, dstID)
 		} else {
-			extraRelTargets[srcID] = append(extraRelTargets[srcID], dstID)
+			g.extraRelTargets[srcID] = append(g.extraRelTargets[srcID], dstID)
 		}
 		return nil
-	}); err != nil {
-		return 0, err
-	}
+	})
+}
 
-	closureIDs := make(map[string]struct{}, len(repoRefSet)+len(seeds)*2)
-	for ref := range repoRefSet {
+func (g *maintGlobalDepGraph) propagateClosure() (map[string]struct{}, uint32) {
+	closureIDs := make(map[string]struct{}, len(g.repoRefSet)+len(g.seeds)*2)
+	for ref := range g.repoRefSet {
 		closureIDs[ref] = struct{}{}
 	}
-	visited := make(map[maintClosureEntity]struct{}, len(seeds))
-	queue := append([]maintClosureEntity(nil), seeds...)
+	visited := make(map[maintClosureEntity]struct{}, len(g.seeds))
+	queue := append([]maintClosureEntity(nil), g.seeds...)
 	for len(queue) > 0 {
 		ent := queue[0]
 		queue = queue[1:]
@@ -657,13 +607,13 @@ func maintCountRepoDerivedGlobalDeps(
 			continue
 		}
 		visited[ent] = struct{}{}
-		for _, id := range entityIDs[ent] {
+		for _, id := range g.entityIDs[ent] {
 			if id == "" {
 				continue
 			}
 			if _, exists := closureIDs[id]; !exists {
 				closureIDs[id] = struct{}{}
-				for _, dependent := range reverseDeps[id] {
+				for _, dependent := range g.reverseDeps[id] {
 					if _, depSeen := visited[dependent]; !depSeen {
 						queue = append(queue, dependent)
 					}
@@ -671,14 +621,19 @@ func maintCountRepoDerivedGlobalDeps(
 			}
 		}
 	}
-
 	var depCount uint32
 	for ent := range visited {
-		if _, isDirect := directEntities[ent]; !isDirect {
+		if _, isDirect := g.directEntities[ent]; !isDirect {
 			depCount++
 		}
 	}
+	return closureIDs, depCount
+}
 
+func (g *maintGlobalDepGraph) countBlockingProposals(
+	conn *sqlite3.Conn,
+	closureIDs map[string]struct{},
+) (uint32, error) {
 	hasClosureRef := func(ref string) bool {
 		if ref == "" {
 			return false
@@ -696,7 +651,7 @@ func maintCountRepoDerivedGlobalDeps(
 	}
 
 	blockingProposals := make(map[string]struct{})
-	if err := govForEachRow(conn, `
+	err := govForEachRow(conn, `
 		SELECT proposal_id, proposal_revision_id, target_kind,
 		       COALESCE(target_id, ''), COALESCE(base_revision_id, ''),
 		       operation, COALESCE(scope_kind, ''), COALESCE(repository_id, ''),
@@ -711,145 +666,68 @@ func maintCountRepoDerivedGlobalDeps(
 		targetID := stmt.ColumnText(3)
 		baseRevID := stmt.ColumnText(4)
 		sqlScope := maintScopeInfo{
-			kind:   stmt.ColumnText(6),
-			repoID: stmt.ColumnText(7),
-			wtID:   stmt.ColumnText(8),
-			taskID: stmt.ColumnText(9),
+			kind: stmt.ColumnText(6), repoID: stmt.ColumnText(7),
+			wtID: stmt.ColumnText(8), taskID: stmt.ColumnText(9),
 		}
-		raw := stmt.ColumnText(10)
 
-		var parsed govProposalPayloadJSON
-		hasParsed := raw != "" && json.Unmarshal([]byte(raw), &parsed) == nil
+		extracted, hasParsed := opsExtractPayloadRefs("proposal", targetKind, stmt.ColumnText(10), false)
 		if hasParsed {
 			if targetID == "" {
-				targetID = parsed.targetIDString()
+				targetID = extracted.proposalTargetID
 			}
-			if baseRevID == "" && parsed.BaseRevisionID != nil {
-				baseRevID = *parsed.BaseRevisionID
+			if baseRevID == "" {
+				baseRevID = extracted.proposalBaseRev
 			}
 		}
 
 		refsClosure := hasClosureRef(targetID) ||
 			hasClosureRef(baseRevID) ||
-			hasAnyClosureRef(extraRelTargets[propRevID]) ||
-			hasAnyClosureRef(extraRelTargets[propID])
-		if hasParsed && !refsClosure {
-			refsClosure = hasAnyClosureRef(parsed.EvidenceRefs) || hasAnyClosureRef(parsed.SourceCohortRefs)
-		}
-
+			hasAnyClosureRef(g.extraRelTargets[propRevID]) ||
+			hasAnyClosureRef(g.extraRelTargets[propID])
 		targetsOutside := false
 		resolvedScope := false
 
-		if hasParsed && len(parsed.Payload.Value) > 0 {
-			pKind := parsed.Payload.Kind
-			if pKind == "" {
-				pKind = targetKind
+		if hasParsed {
+			for _, r := range extracted.refs {
+				if hasClosureRef(r.ref) {
+					refsClosure = true
+					break
+				}
 			}
-			switch pKind {
+			for _, sc := range extracted.scopes {
+				if sc.maintScope.kind != "" {
+					resolvedScope = true
+					if sc.maintScope.isLocalToRepo(g.repoStr, g.repoWorktrees, g.repoTasks) {
+						refsClosure = true
+					} else {
+						targetsOutside = true
+					}
+				}
+			}
+
+			var revScopeMap map[string]maintScopeInfo
+			switch extracted.proposalSubKind {
 			case "atom":
-				var val govAtomProposalJSON
-				if json.Unmarshal(parsed.Payload.Value, &val) == nil {
-					if !refsClosure && hasAnyClosureRef(val.MergedRevisionRefs) {
-						refsClosure = true
-					}
-					checkAtomDraft := func(d *govAtomDraftJSON) {
-						if d == nil {
-							return
-						}
-						sc := d.Scope.toMaintScopeInfo()
-						if sc.kind != "" {
-							resolvedScope = true
-							if sc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
-								refsClosure = true
-							} else {
-								targetsOutside = true
-							}
-						}
-						if !refsClosure && (hasAnyClosureRef(d.SourceObservationRefs) ||
-							hasAnyClosureRef(d.EvidenceRefs) ||
-							hasAnyClosureRef(d.SupersedesRevisionRefs) ||
-							hasAnyClosureRef(d.SupportsRevisionRefs) ||
-							hasAnyClosureRef(d.ContradictsRevisionRefs) ||
-							hasAnyClosureRef(d.Value.CriticalRevisionRefs)) {
-							refsClosure = true
-						}
-					}
-					checkAtomDraft(val.Draft)
-					for i := range val.Drafts {
-						checkAtomDraft(&val.Drafts[i])
-					}
-					if !targetsOutside {
-						for _, mref := range val.MergedRevisionRefs {
-							if msc, ok := atomScopeByRev[mref]; ok && !msc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
-								targetsOutside = true
-								resolvedScope = true
-								break
-							}
-						}
-					}
-					if !resolvedScope && baseRevID != "" {
-						if bsc, ok := atomScopeByRev[baseRevID]; ok {
-							resolvedScope = true
-							targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
-						}
-					}
-				}
-
+				revScopeMap = g.atomScopeByRev
 			case "procedure":
-				var val govProcedureProposalJSON
-				if json.Unmarshal(parsed.Payload.Value, &val) == nil {
-					if !refsClosure && hasAnyClosureRef(val.MergedRevisionRefs) {
-						refsClosure = true
-					}
-					if val.Draft != nil {
-						sc := val.Draft.Scope.toMaintScopeInfo()
-						if sc.kind != "" {
+				revScopeMap = g.procScopeByRev
+			}
+			if revScopeMap != nil {
+				if !targetsOutside {
+					for _, mref := range extracted.mergedRevRefs {
+						if msc, ok := revScopeMap[mref]; ok && !msc.isLocalToRepo(g.repoStr, g.repoWorktrees, g.repoTasks) {
+							targetsOutside = true
 							resolvedScope = true
-							if sc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
-								refsClosure = true
-							} else {
-								targetsOutside = true
-							}
-						}
-						if !refsClosure && (hasAnyClosureRef(val.Draft.EvidenceRefs) ||
-							hasAnyClosureRef(val.Draft.SupportRevisionRefs)) {
-							refsClosure = true
-						}
-					} else if baseRevID != "" {
-						if bsc, ok := procScopeByRev[baseRevID]; ok {
-							resolvedScope = true
-							targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
-						}
-					}
-					if !targetsOutside {
-						for _, mref := range val.MergedRevisionRefs {
-							if msc, ok := procScopeByRev[mref]; ok && !msc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
-								targetsOutside = true
-								resolvedScope = true
-								break
-							}
+							break
 						}
 					}
 				}
-
-			case "core_membership":
-				var val govCoreMembershipPropJSON
-				if json.Unmarshal(parsed.Payload.Value, &val) == nil {
-					sc := val.ScopeIdentity.toMaintScopeInfo()
-					if sc.kind != "" {
+				checkBase := (!resolvedScope && extracted.proposalSubKind == "atom") ||
+					(!extracted.proposalHasDraft && extracted.proposalSubKind == "procedure")
+				if checkBase && baseRevID != "" {
+					if bsc, ok := revScopeMap[baseRevID]; ok {
 						resolvedScope = true
-						if sc.isLocalToRepo(repoStr, repoWorktrees, repoTasks) {
-							refsClosure = true
-						} else {
-							targetsOutside = true
-						}
-					}
-					if !refsClosure && (hasClosureRef(val.AtomRevisionID) ||
-						hasClosureRef(val.CurrentAtomRevisionID) ||
-						hasClosureRef(val.ReplacementAtomRevisionID) ||
-						hasClosureRef(val.LeftAtomRevisionID) ||
-						hasClosureRef(val.RightAtomRevisionID)) {
-						refsClosure = true
+						targetsOutside = !bsc.isLocalToRepo(g.repoStr, g.repoWorktrees, g.repoTasks)
 					}
 				}
 			}
@@ -857,14 +735,13 @@ func maintCountRepoDerivedGlobalDeps(
 
 		if !resolvedScope {
 			if sqlScope.kind != "" {
-				targetsOutside = !sqlScope.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
+				targetsOutside = !sqlScope.isLocalToRepo(g.repoStr, g.repoWorktrees, g.repoTasks)
 			} else if baseRevID != "" {
-				if bsc, ok := atomScopeByRev[baseRevID]; ok {
-					targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
-				} else if bsc, ok := procScopeByRev[baseRevID]; ok {
-					targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
-				} else if bsc, ok := coreScopeByRev[baseRevID]; ok {
-					targetsOutside = !bsc.isLocalToRepo(repoStr, repoWorktrees, repoTasks)
+				for _, m := range []map[string]maintScopeInfo{g.atomScopeByRev, g.procScopeByRev, g.coreScopeByRev} {
+					if bsc, ok := m[baseRevID]; ok {
+						targetsOutside = !bsc.isLocalToRepo(g.repoStr, g.repoWorktrees, g.repoTasks)
+						break
+					}
 				}
 			}
 		}
@@ -873,11 +750,30 @@ func maintCountRepoDerivedGlobalDeps(
 			blockingProposals[propID] = struct{}{}
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		return 0, err
 	}
+	return uint32(len(blockingProposals)), nil
+}
 
-	return depCount + uint32(len(blockingProposals)), nil
+func maintCountRepoDerivedGlobalDeps(
+	conn *sqlite3.Conn, repoStr string, repoWorktrees, repoTasks map[string]struct{},
+) (uint32, error) {
+	repoRefSet, err := maintCollectRepoRefSeeds(conn, repoStr, repoWorktrees, repoTasks)
+	if err != nil {
+		return 0, err
+	}
+	g := newMaintGlobalDepGraph(repoStr, repoWorktrees, repoTasks, repoRefSet)
+	if err := g.loadEntities(conn); err != nil {
+		return 0, err
+	}
+	closureIDs, depCount := g.propagateClosure()
+	blockingCnt, err := g.countBlockingProposals(conn, closureIDs)
+	if err != nil {
+		return 0, err
+	}
+	return depCount + blockingCnt, nil
 }
 
 func maintCASBlobSize(dataDir, casRef string) (uint64, bool) {

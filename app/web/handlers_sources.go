@@ -412,11 +412,11 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 			}
 			return nil
 		}
-		totalCount, err = rx.CountReadableRevisions(lineageKind, objectID)
-		if err != nil {
-			return err
-		}
-		revs, hasMore, err := rx.ListRevisions(lineageKind, objectID, revAfter, limit)
+		var (
+			revs    []store.RevisionItem
+			hasMore bool
+		)
+		revs, totalCount, hasMore, err = rx.ListRevisionsWithTotal(ctx, lineageKind, objectID, revAfter, limit)
 		if err != nil {
 			return err
 		}

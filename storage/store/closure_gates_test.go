@@ -356,8 +356,181 @@ func TestReadGatesInspectSourceRefsAndMarkTrustRevoked(t *testing.T) {
 		if err != nil || scMissRelaxed.Blocked || !strings.EqualFold(scMissRelaxed.MissingRefs[0], obsMissing) {
 			t.Fatalf("expected non-blocked missing obs when FailOnMissingObs=false, got %+v err=%v", scMissRelaxed, err)
 		}
+
+		stActive, err := LoadRepositoryGateState(rx, repoActive)
+		if err != nil || stActive.Blocked() || stActive.Repository == nil {
+			t.Fatalf("LoadRepositoryGateState(active) = (%+v,%v), want non-blocked", stActive, err)
+		}
+		stDis, err := rx.LoadRepositoryGateState(repoDis)
+		if err != nil || !stDis.Blocked() || stDis.Purged {
+			t.Fatalf("LoadRepositoryGateState(disabled) = (%+v,%v), want blocked non-purged", stDis, err)
+		}
+		stPurged, err := LoadRepositoryGateState(rx, repoPurged)
+		if err != nil || !stPurged.Blocked() || !stPurged.Purged {
+			t.Fatalf("LoadRepositoryGateState(purged) = (%+v,%v), want purged blocked", stPurged, err)
+		}
+		stMissing, err := LoadRepositoryGateState(rx, repoMissing)
+		if err != nil || !stMissing.Blocked() || stMissing.Repository != nil {
+			t.Fatalf("LoadRepositoryGateState(missing) = (%+v,%v), want missing blocked", stMissing, err)
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("read tx: %v", err)
+	}
+}
+
+func TestResolveSourceRefsClosureAndRevisionSearchHelpers(t *testing.T) {
+	t.Parallel()
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	repoOK := model.NewRepositoryID().String()
+	repoBlk := model.NewRepositoryID().String()
+	wtOK := model.NewWorktreeID().String()
+	wtBlk := model.NewWorktreeID().String()
+	atomOK := model.NewAtomID().String()
+	atomDel := model.NewAtomID().String()
+	revParent := model.NewRevisionID().String()
+	revChild := model.NewRevisionID().String()
+	revDel := model.NewRevisionID().String()
+	propID := model.NewRevisionProposalID().String()
+	propRev := model.NewRevisionID().String()
+
+	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
+		if err := tx.UpsertRepository(Repository{
+			RepositoryID: repoOK, RepositoryRevision: 1, ObjectFormat: "sha1",
+			CommonDirDev: 1, CommonDirIno: 1, CurrentPath: "/ok", RecordedAtUS: 100, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertRepository(Repository{
+			RepositoryID: repoBlk, RepositoryRevision: 1, ObjectFormat: "sha1",
+			CommonDirDev: 1, CommonDirIno: 2, CurrentPath: "/blk", UserDisabled: true,
+			RecordedAtUS: 100, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorktree(Worktree{
+			WorktreeID: wtOK, WorktreeRevision: 1, IsCurrent: true,
+			RepositoryID: repoOK, Kind: "main", Lifecycle: "active", RecordedAtUS: 100, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorktree(Worktree{
+			WorktreeID: wtBlk, WorktreeRevision: 1, IsCurrent: true,
+			RepositoryID: repoBlk, Kind: "main", Lifecycle: "active", RecordedAtUS: 100, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		for _, a := range []Atom{
+			{
+				RevisionID: revParent, AtomID: atomOK, IsCurrent: false, Kind: "fact",
+				ScopeKind: "repository", RepositoryID: &repoOK, WorktreeID: &wtOK,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "v1", CreatedAtUS: 100, OccurredAtUS: 100,
+				IngestedAtUS: 100, PayloadJSON: `{}`,
+			},
+			{
+				RevisionID: revChild, AtomID: atomOK, IsCurrent: true, ParentRevisionID: &revParent,
+				Kind: "fact", ScopeKind: "repository", RepositoryID: &repoOK, WorktreeID: &wtOK,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "v2", CreatedAtUS: 200, OccurredAtUS: 200,
+				IngestedAtUS: 200, PayloadJSON: `{}`,
+			},
+			{
+				RevisionID: revDel, AtomID: atomDel, IsCurrent: true, Kind: "fact",
+				ScopeKind: "repository", RepositoryID: &repoOK,
+				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+				Subject: "s", Predicate: "p", Text: "del", CreatedAtUS: 150, OccurredAtUS: 150,
+				IngestedAtUS: 150, PayloadJSON: `{}`,
+			},
+		} {
+			if err := tx.UpsertAtom(a); err != nil {
+				return err
+			}
+		}
+		if err := tx.UpsertProposal(Proposal{
+			ProposalRevisionID: propRev, ProposalID: propID, IsCurrent: true,
+			TargetKind: "atom", TargetID: &atomOK, BaseRevisionID: &revChild,
+			Operation: "revise", Status: "pending", CreatedBy: "test",
+			WorktreeID: &wtBlk, CreatedAtUS: 210, OccurredAtUS: 210, IngestedAtUS: 210, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		cur := "current"
+		srcKind := "object_projection"
+		suppHash := "hash-keep"
+		if _, err := tx.UpsertSearchDoc(SearchDoc{
+			DocID: revParent, RowVariant: "object", CandidateID: &revParent, SourceRef: &atomOK,
+			SourceKind: &srcKind, Currentness: &cur, SuppressionRefHash: &suppHash,
+			InstructionAuthority: "none", SourceSequence: 42, Text: "parent doc",
+		}); err != nil {
+			return err
+		}
+		if err := tx.MarkParentSearchDocsHistorical(revParent); err != nil {
+			return err
+		}
+		if err := tx.UpsertRevisionSearchDoc(SearchDoc{
+			DocID: revParent, RowVariant: "object", CandidateID: &revParent, SourceRef: &atomOK,
+			Currentness: &cur, InstructionAuthority: "none", Text: "parent doc updated",
+		}); err != nil {
+			return err
+		}
+		if err := tx.MarkParentSearchDocsHistorical(revParent); err != nil {
+			return err
+		}
+		_, err := tx.ForgetObject(ForgetObjectRequest{
+			TargetKind: "atom", TargetID: atomDel, ExactRevisionIDs: []string{revDel},
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed write tx: %v", err)
+	}
+
+	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+		doc, err := rx.GetSearchDoc(revParent)
+		if err != nil {
+			return err
+		}
+		if doc.Currentness == nil || *doc.Currentness != "historical" {
+			t.Fatalf("expected historical currentness, got %v", doc.Currentness)
+		}
+		if doc.SourceKind == nil || *doc.SourceKind != "object_projection" ||
+			doc.SuppressionRefHash == nil || *doc.SuppressionRefHash != "hash-keep" ||
+			doc.SourceSequence != 42 {
+			t.Fatalf("UpsertRevisionSearchDoc lost preserved metadata: %+v", doc)
+		}
+
+		items, total, hasMore, err := rx.ListRevisionsWithTotal(ctx, "atom", atomOK, nil, 1)
+		if err != nil {
+			return err
+		}
+		if total != 2 || len(items) != 1 || !hasMore {
+			t.Fatalf("ListRevisionsWithTotal page1 = (len=%d total=%d hasMore=%v), want (1,2,true)",
+				len(items), total, hasMore)
+		}
+		page2, total2, hasMore2, err := rx.ListRevisionsWithTotal(ctx, "atom", atomOK, &RevisionCursor{
+			UpdatedSeq: items[0].UpdatedSeq, RevisionID: items[0].RevisionID,
+		}, 1)
+		if err != nil || total2 != 2 || len(page2) != 1 || hasMore2 {
+			t.Fatalf("ListRevisionsWithTotal page2 = (len=%d total=%d hasMore=%v err=%v), want (1,2,false,nil)",
+				len(page2), total2, hasMore2, err)
+		}
+
+		clOK, err := rx.ResolveSourceRefsClosure(ctx, []string{atomOK})
+		if err != nil || clOK.Blocked || !slices.Equal(clOK.Repos, []string{repoOK}) {
+			t.Fatalf("ResolveSourceRefsClosure(atomOK) = (%+v,%v), want clean repoOK", clOK, err)
+		}
+		clDel, err := ResolveSourceRefsClosure(ctx, rx, []string{revDel})
+		if err != nil || !clDel.ObjectDeleted || !clDel.Blocked {
+			t.Fatalf("ResolveSourceRefsClosure(revDel) = (%+v,%v), want ObjectDeleted+Blocked", clDel, err)
+		}
+		clProp, err := ResolveSourceRefsClosure(ctx, rx, []string{propID})
+		if err != nil || !clProp.RepoBlocked || !clProp.Blocked {
+			t.Fatalf("ResolveSourceRefsClosure(propID) = (%+v,%v), want RepoBlocked+Blocked", clProp, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify read tx: %v", err)
 	}
 }

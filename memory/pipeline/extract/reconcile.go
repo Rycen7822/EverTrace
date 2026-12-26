@@ -178,7 +178,7 @@ func SelectSupportingRefs(digest model.SemanticDigest, cited []string) []string 
 				out = append(out, r)
 			}
 		}
-		out = sortedUniqueStrings(out)
+		out = SortedUniqueStrings(out)
 		if len(out) > capN {
 			out = out[:capN]
 		}
@@ -204,17 +204,26 @@ func SelectSupportingRefs(digest model.SemanticDigest, cited []string) []string 
 func MergeBoundedRefs(existing, added []string, capN int) []string {
 	merged := make(map[string]struct{}, len(existing)+len(added))
 	for _, r := range existing {
+		if r == "" {
+			continue
+		}
 		merged[r] = struct{}{}
 	}
 	for _, r := range added {
 		if len(merged) >= capN {
 			break
 		}
+		if r == "" {
+			continue
+		}
 		merged[r] = struct{}{}
 	}
 	out := slices.Sorted(maps.Keys(merged))
 	if out == nil {
 		return []string{}
+	}
+	if len(out) > capN {
+		out = out[:capN]
 	}
 	return out
 }

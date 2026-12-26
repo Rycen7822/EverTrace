@@ -154,7 +154,7 @@ func BoolValue(b bool) ConstraintValue {
 func (v ConstraintValue) Validate() error {
 	switch v.Kind {
 	case ConstraintValueText:
-		if len(v.Text) == 0 || len(v.Text) > MaxConstraintValueBytes || hasControlChars(v.Text) {
+		if len(v.Text) == 0 || len(v.Text) > MaxConstraintValueBytes || codec.HasControlRune(v.Text) {
 			return NewError(ErrorInvalidInput, "invalid constraint text value")
 		}
 		return nil

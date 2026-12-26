@@ -7,10 +7,11 @@ import (
 	toml "github.com/pelletier/go-toml/v2"
 
 	"evertrace/core/model"
+	"evertrace/edge/wire"
 )
 
 func ParseCodexRepositoryTrust(configBytes []byte, canonicalRepoPath string) (model.TrustState, error) {
-	if _, ok := normalizeLexicalAbsolute(canonicalRepoPath); !ok {
+	if _, ok := wire.NormalizeLexicalAbsolute(canonicalRepoPath); !ok {
 		return model.TrustUnknown, ErrTrustUnsafePath
 	}
 	if !utf8.Valid(configBytes) {

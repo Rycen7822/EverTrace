@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"sort"
 	"strings"
 
 	"evertrace/core/codec"
@@ -29,6 +28,10 @@ type RepositoryGateState struct {
 	Purged     bool
 }
 
+func (s RepositoryGateState) Blocked() bool {
+	return s.Purged || s.Repository == nil || s.Repository.UserDisabled || s.Repository.TrustRevoked
+}
+
 type SourceRefsScopeOpts struct {
 	FailOnMissingObs       bool
 	SkipSessionCheck       bool
@@ -50,44 +53,20 @@ type SourceRefsScope struct {
 	Blocked           bool
 }
 
-func dedupSortedNonEmpty(in []string) []string {
-	if len(in) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if s == "" {
-			continue
-		}
-		if _, dup := seen[s]; dup {
-			continue
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func sortedMapKeys(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func stringsToAnyArgs(ss []string) []any {
-	args := make([]any, len(ss))
-	for i, s := range ss {
-		args[i] = s
-	}
-	return args
+type SourceRefClosure struct {
+	ObservationIDs    []string
+	SuppressionHashes []string
+	Repos             []string
+	Worktrees         []string
+	Tasks             []string
+	SourceInstanceIDs []string
+	SessionIDs        []string
+	MissingRefs       []string
+	Suppressed        bool
+	SessionBlocked    bool
+	ObjectDeleted     bool
+	RepoBlocked       bool
+	Blocked           bool
 }
 
 func bindReaderCtx(ctx context.Context, r Reader) (func(), error) {
@@ -112,7 +91,7 @@ func ResolveWorktreeReposBatch(
 	worktreeIDs []string,
 ) (map[string][]string, error) {
 	out := make(map[string][]string)
-	unique := dedupSortedNonEmpty(worktreeIDs)
+	unique := uniqueStrings(worktreeIDs)
 	if len(unique) == 0 {
 		return out, nil
 	}
@@ -148,12 +127,12 @@ func ResolveWorktreeReposBatch(
 			}
 			sets[wtID][repoID] = struct{}{}
 			return nil
-		}, stringsToAnyArgs(chunk)...); err != nil {
+		}, stringsToAny(chunk)...); err != nil {
 			return nil, err
 		}
 	}
 	for wtID, rset := range sets {
-		out[wtID] = sortedMapKeys(rset)
+		out[wtID] = sortedKeys(rset)
 	}
 	return out, nil
 }
@@ -174,7 +153,7 @@ func ResolveTaskScopeClosures(
 	taskIDs []string,
 ) (map[string]TaskScopeClosure, error) {
 	out := make(map[string]TaskScopeClosure)
-	unique := dedupSortedNonEmpty(taskIDs)
+	unique := uniqueStrings(taskIDs)
 	if len(unique) == 0 {
 		return out, nil
 	}
@@ -288,21 +267,21 @@ func ResolveTaskScopeClosures(
 				}
 			}
 			return nil
-		}, stringsToAnyArgs(chunk)...); err != nil {
+		}, stringsToAny(chunk)...); err != nil {
 			return nil, err
 		}
 	}
 
 	var reposByWt map[string][]string
 	if len(allWts) > 0 {
-		reposByWt, err = ResolveWorktreeReposBatch(ctx, r, sortedMapKeys(allWts))
+		reposByWt, err = ResolveWorktreeReposBatch(ctx, r, sortedKeys(allWts))
 		if err != nil {
 			return nil, err
 		}
 	}
 
 	for tid, acc := range accs {
-		wts := sortedMapKeys(acc.wts)
+		wts := sortedKeys(acc.wts)
 		var unresolved, strictUnresolved []string
 		for _, wid := range wts {
 			wtRepos := reposByWt[wid]
@@ -318,7 +297,7 @@ func ResolveTaskScopeClosures(
 			}
 		}
 		out[tid] = TaskScopeClosure{
-			Repos:                     sortedMapKeys(acc.repos),
+			Repos:                     sortedKeys(acc.repos),
 			Worktrees:                 wts,
 			UnresolvedWorktrees:       unresolved,
 			StrictUnresolvedWorktrees: strictUnresolved,
@@ -356,7 +335,7 @@ func IsRepositoryBlocked(r Reader, repoID string) (bool, error) {
 
 func BlockedRepositories(r Reader, repoIDs []string) (map[string]struct{}, error) {
 	out := make(map[string]struct{})
-	unique := dedupSortedNonEmpty(repoIDs)
+	unique := uniqueStrings(repoIDs)
 	if r == nil || r.Conn() == nil || len(unique) == 0 {
 		return out, nil
 	}
@@ -391,7 +370,7 @@ func (r *ReadTx) BlockedRepositories(repoIDs []string) (map[string]struct{}, err
 }
 
 func AnyRepositoryBlocked(r Reader, repoIDs []string) (bool, error) {
-	unique := dedupSortedNonEmpty(repoIDs)
+	unique := uniqueStrings(repoIDs)
 	if r == nil || r.Conn() == nil || len(unique) == 0 {
 		return false, nil
 	}
@@ -423,7 +402,7 @@ func AnyRepositoryBlocked(r Reader, repoIDs []string) (bool, error) {
 
 func GetRepositoryGateStates(r Reader, repoIDs []string) (map[string]RepositoryGateState, error) {
 	out := make(map[string]RepositoryGateState)
-	unique := dedupSortedNonEmpty(repoIDs)
+	unique := uniqueStrings(repoIDs)
 	if r == nil || r.Conn() == nil || len(unique) == 0 {
 		return out, nil
 	}
@@ -431,7 +410,7 @@ func GetRepositoryGateStates(r Reader, repoIDs []string) (map[string]RepositoryG
 	for start := 0; start < len(unique); start += scopeBatchSize {
 		chunk := unique[start:min(start+scopeBatchSize, len(unique))]
 		ph := placeholders(len(chunk))
-		args := stringsToAnyArgs(chunk)
+		args := stringsToAny(chunk)
 
 		qRepo := `
 			SELECT repository_id, repository_revision, predecessor_revision, derived_from,
@@ -466,6 +445,21 @@ func GetRepositoryGateStates(r Reader, repoIDs []string) (map[string]RepositoryG
 
 func (r *ReadTx) GetRepositoryGateStates(repoIDs []string) (map[string]RepositoryGateState, error) {
 	return GetRepositoryGateStates(r, repoIDs)
+}
+
+func LoadRepositoryGateState(r Reader, repoID string) (RepositoryGateState, error) {
+	if r == nil || r.Conn() == nil || repoID == "" {
+		return RepositoryGateState{}, nil
+	}
+	states, err := GetRepositoryGateStates(r, []string{repoID})
+	if err != nil {
+		return RepositoryGateState{}, err
+	}
+	return states[repoID], nil
+}
+
+func (r *ReadTx) LoadRepositoryGateState(repoID string) (RepositoryGateState, error) {
+	return LoadRepositoryGateState(r, repoID)
 }
 
 func IsSessionBlocked(bodyState, accessDecision string) bool {
@@ -523,7 +517,7 @@ func InspectSourceRefsScope(
 			lookupSet[ref] = struct{}{}
 		}
 	}
-	lookups := sortedMapKeys(lookupSet)
+	lookups := sortedKeys(lookupSet)
 
 	obsSet := make(map[string]struct{})
 	matchedRefs := make(map[string]struct{}, len(lookups))
@@ -591,12 +585,12 @@ func InspectSourceRefsScope(
 		}
 	}
 
-	supHashes := sortedMapKeys(supHashSet)
+	supHashes := sortedKeys(supHashSet)
 	for start := 0; start < len(supHashes); start += scopeBatchSize {
 		chunk := supHashes[start:min(start+scopeBatchSize, len(supHashes))]
 		q := `SELECT EXISTS (SELECT 1 FROM suppression_hashes WHERE ref_hash IN (` +
 			placeholders(len(chunk)) + `))`
-		n, err := querySingleInt64(conn, q, stringsToAnyArgs(chunk)...)
+		n, err := querySingleInt64(conn, q, stringsToAny(chunk)...)
 		if err != nil {
 			return nil, err
 		}
@@ -644,15 +638,15 @@ func InspectSourceRefsScope(
 						}
 					}
 					return nil
-				}, stringsToAnyArgs(chunk)...); err != nil {
+				}, stringsToAny(chunk)...); err != nil {
 					return err
 				}
 			}
 			return nil
 		}
 
-		instIDs := sortedMapKeys(instSet)
-		sessIDs := sortedMapKeys(sessSet)
+		instIDs := sortedKeys(instSet)
+		sessIDs := sortedKeys(sessSet)
 		if len(instIDs) > 0 {
 			if err := querySessionsByCol("source_key", instIDs); err != nil {
 				return nil, err
@@ -668,16 +662,357 @@ func InspectSourceRefsScope(
 		}
 	}
 
-	res.ObservationIDs = sortedMapKeys(obsSet)
+	res.ObservationIDs = sortedKeys(obsSet)
 	res.SuppressionHashes = supHashes
-	res.Repos = sortedMapKeys(repoSet)
-	res.Worktrees = sortedMapKeys(wtSet)
-	res.Tasks = sortedMapKeys(taskSet)
-	res.SourceInstanceIDs = sortedMapKeys(instSet)
-	res.SessionIDs = sortedMapKeys(sessSet)
+	res.Repos = sortedKeys(repoSet)
+	res.Worktrees = sortedKeys(wtSet)
+	res.Tasks = sortedKeys(taskSet)
+	res.SourceInstanceIDs = sortedKeys(instSet)
+	res.SessionIDs = sortedKeys(sessSet)
 	res.Blocked = res.Suppressed || res.SessionBlocked ||
 		(opts.FailOnMissingObs && len(res.MissingRefs) > 0)
 	return res, nil
+}
+
+func isParsableRef[T any](ref string, parse func(string) (T, error)) bool {
+	_, err := parse(ref)
+	return err == nil
+}
+
+func ResolveSourceRefsClosure(
+	ctx context.Context,
+	r Reader,
+	refs []string,
+) (SourceRefClosure, error) {
+	var res SourceRefClosure
+	if len(refs) == 0 {
+		return res, nil
+	}
+	restore, err := bindReaderCtx(ctx, r)
+	if err != nil {
+		return res, err
+	}
+	defer restore()
+	if r == nil || r.Conn() == nil {
+		return res, nil
+	}
+	conn := r.Conn()
+
+	var (
+		sourceRefs []string
+		atomIDs    []string
+		procIDs    []string
+		coreIDs    []string
+		propIDs    []string
+		digestIDs  []string
+		revSet     = make(map[string]struct{})
+		repoSet    = make(map[string]struct{})
+		wtSet      = make(map[string]struct{})
+		taskSet    = make(map[string]struct{})
+	)
+	for _, ref := range refs {
+		if ref == "" {
+			continue
+		}
+		if ev, parseErr := model.ParseEvidenceCandidateRef(ref); parseErr == nil {
+			sourceRefs = append(sourceRefs, ev.ObservationID.String())
+			continue
+		}
+		switch {
+		case isParsableRef(ref, model.ParseSourceObservationID), isParsableRef(ref, model.ParseSourceReceiptID):
+			sourceRefs = append(sourceRefs, ref)
+		case isParsableRef(ref, model.ParseAtomID):
+			atomIDs = append(atomIDs, ref)
+		case isParsableRef(ref, model.ParseProcedureID):
+			procIDs = append(procIDs, ref)
+		case isParsableRef(ref, model.ParseCoreMembershipID):
+			coreIDs = append(coreIDs, ref)
+		case isParsableRef(ref, model.ParseRevisionProposalID):
+			propIDs = append(propIDs, ref)
+		case isParsableRef(ref, model.ParseSemanticDigestID):
+			digestIDs = append(digestIDs, ref)
+		case isParsableRef(ref, model.ParseRepositoryID):
+			repoSet[ref] = struct{}{}
+		case isParsableRef(ref, model.ParseWorktreeID):
+			wtSet[ref] = struct{}{}
+		case isParsableRef(ref, model.ParseTaskID):
+			taskSet[ref] = struct{}{}
+		case isParsableRef(ref, model.ParseRevisionID):
+			revSet[ref] = struct{}{}
+		}
+	}
+
+	if len(sourceRefs) > 0 {
+		srcScope, err := InspectSourceRefsScope(r, sourceRefs, SourceRefsScopeOpts{})
+		if err != nil {
+			return res, err
+		}
+		res.ObservationIDs = srcScope.ObservationIDs
+		res.SuppressionHashes = srcScope.SuppressionHashes
+		res.SourceInstanceIDs = srcScope.SourceInstanceIDs
+		res.SessionIDs = srcScope.SessionIDs
+		res.MissingRefs = srcScope.MissingRefs
+		res.Suppressed = srcScope.Suppressed
+		res.SessionBlocked = srcScope.SessionBlocked
+		for _, id := range srcScope.Repos {
+			repoSet[id] = struct{}{}
+		}
+		for _, id := range srcScope.Worktrees {
+			wtSet[id] = struct{}{}
+		}
+		for _, id := range srcScope.Tasks {
+			taskSet[id] = struct{}{}
+		}
+	}
+
+	propIDs = uniqueStrings(propIDs)
+	if len(propIDs) > 0 {
+		if err := forEachChunk(propIDs, scopeBatchSize, func(chunk []string) error {
+			q := `SELECT target_kind, target_id, base_revision_id, repository_id, worktree_id, task_id ` +
+				`FROM proposals WHERE proposal_id IN (` + placeholders(len(chunk)) + `)`
+			return sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
+				kind := stmt.ColumnText(0)
+				if tid := scanNullText(stmt, 1); tid != nil && *tid != "" {
+					switch kind {
+					case "atom":
+						atomIDs = append(atomIDs, *tid)
+					case "procedure":
+						procIDs = append(procIDs, *tid)
+					case "core_membership":
+						coreIDs = append(coreIDs, *tid)
+					}
+				}
+				if base := scanNullText(stmt, 2); base != nil && *base != "" {
+					revSet[*base] = struct{}{}
+				}
+				if rp := scanNullText(stmt, 3); rp != nil && *rp != "" {
+					repoSet[*rp] = struct{}{}
+				}
+				if wt := scanNullText(stmt, 4); wt != nil && *wt != "" {
+					wtSet[*wt] = struct{}{}
+				}
+				if tk := scanNullText(stmt, 5); tk != nil && *tk != "" {
+					taskSet[*tk] = struct{}{}
+				}
+				return nil
+			}, stringsToAny(chunk)...)
+		}); err != nil {
+			return res, err
+		}
+	}
+
+	atomIDs = uniqueStrings(atomIDs)
+	procIDs = uniqueStrings(procIDs)
+	coreIDs = uniqueStrings(coreIDs)
+	digestIDs = uniqueStrings(digestIDs)
+
+	for _, chk := range []struct {
+		kind string
+		ids  []string
+	}{
+		{"atom", atomIDs},
+		{"procedure", procIDs},
+		{"core_membership", coreIDs},
+	} {
+		if len(chk.ids) == 0 || res.ObjectDeleted {
+			continue
+		}
+		del, err := anyObjectDeletedBatch(conn, chk.kind, chk.ids)
+		if err != nil {
+			return res, err
+		}
+		if del {
+			res.ObjectDeleted = true
+		}
+	}
+
+	if err := collectScopedTableRefs(conn, "atoms", "atom_id", atomIDs, true, repoSet, wtSet, taskSet); err != nil {
+		return res, err
+	}
+	if err := collectScopedTableRefs(conn, "procedures", "procedure_id", procIDs, false, repoSet, wtSet, nil); err != nil {
+		return res, err
+	}
+	if err := collectCoreMembershipRefs(conn, "core_membership_id", coreIDs, revSet, repoSet); err != nil {
+		return res, err
+	}
+	if err := collectScopedTableRefs(
+		conn, "semantic_digests", "semantic_digest_id", digestIDs, true, repoSet, wtSet, taskSet,
+	); err != nil {
+		return res, err
+	}
+
+	if len(revSet) > 0 {
+		revList := sortedKeys(revSet)
+		if err := collectCoreMembershipRefs(conn, "membership_revision_id", revList, revSet, repoSet); err != nil {
+			return res, err
+		}
+		if !res.ObjectDeleted {
+			del, err := anyExactRevisionDeleted(conn, revSet)
+			if err != nil {
+				return res, err
+			}
+			if del {
+				res.ObjectDeleted = true
+			}
+		}
+		revList = sortedKeys(revSet)
+		if err := collectScopedTableRefs(conn, "atoms", "revision_id", revList, true, repoSet, wtSet, taskSet); err != nil {
+			return res, err
+		}
+		if err := collectScopedTableRefs(conn, "procedures", "revision_id", revList, false, repoSet, wtSet, nil); err != nil {
+			return res, err
+		}
+	}
+
+	if len(taskSet) > 0 {
+		closures, err := ResolveTaskScopeClosures(ctx, r, sortedKeys(taskSet))
+		if err != nil {
+			return res, err
+		}
+		for _, cl := range closures {
+			for _, id := range cl.Repos {
+				repoSet[id] = struct{}{}
+			}
+			for _, id := range cl.Worktrees {
+				wtSet[id] = struct{}{}
+			}
+		}
+	}
+	if len(wtSet) > 0 {
+		wtRepos, err := ResolveWorktreeReposBatch(ctx, r, sortedKeys(wtSet))
+		if err != nil {
+			return res, err
+		}
+		for _, repos := range wtRepos {
+			for _, id := range repos {
+				repoSet[id] = struct{}{}
+			}
+		}
+	}
+
+	res.Repos = sortedKeys(repoSet)
+	res.Worktrees = sortedKeys(wtSet)
+	res.Tasks = sortedKeys(taskSet)
+	if len(res.Repos) > 0 {
+		repoBlocked, err := AnyRepositoryBlocked(r, res.Repos)
+		if err != nil {
+			return res, err
+		}
+		res.RepoBlocked = repoBlocked
+	}
+	res.Blocked = res.Suppressed || res.SessionBlocked || res.ObjectDeleted || res.RepoBlocked
+	return res, nil
+}
+
+func (r *ReadTx) ResolveSourceRefsClosure(ctx context.Context, refs []string) (SourceRefClosure, error) {
+	if ctx == nil {
+		ctx = r.ctx
+	}
+	return ResolveSourceRefsClosure(ctx, r, refs)
+}
+
+func anyObjectDeletedBatch(conn *sqlite3.Conn, kind string, ids []string) (bool, error) {
+	found := false
+	err := forEachChunk(ids, scopeBatchSize, func(chunk []string) error {
+		if found {
+			return nil
+		}
+		args := append([]any{kind}, stringsToAny(chunk)...)
+		q := `SELECT EXISTS (SELECT 1 FROM object_deletions WHERE target_kind = ? AND target_id IN (` +
+			placeholders(len(chunk)) + `))`
+		n, err := querySingleInt64(conn, q, args...)
+		if err != nil {
+			return err
+		}
+		if n != 0 {
+			found = true
+		}
+		return nil
+	})
+	return found, err
+}
+
+func anyExactRevisionDeleted(conn *sqlite3.Conn, revSet map[string]struct{}) (bool, error) {
+	if len(revSet) == 0 {
+		return false, nil
+	}
+	deleted := false
+	err := sqlite.ForEach(conn, `SELECT exact_revision_ids_json FROM object_deletions`, func(stmt *sqlite3.Stmt) error {
+		if deleted {
+			return nil
+		}
+		var revs []string
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &revs) == nil {
+			for _, rv := range revs {
+				if _, ok := revSet[rv]; ok {
+					deleted = true
+					return nil
+				}
+			}
+		}
+		return nil
+	})
+	return deleted, err
+}
+
+func collectScopedTableRefs(
+	conn *sqlite3.Conn,
+	table, idCol string,
+	ids []string,
+	hasTask bool,
+	repoSet, wtSet, taskSet map[string]struct{},
+) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	selectCols := `repository_id, worktree_id`
+	whereNonNull := `repository_id IS NOT NULL OR worktree_id IS NOT NULL`
+	if hasTask {
+		selectCols += `, task_id`
+		whereNonNull += ` OR task_id IS NOT NULL`
+	}
+	return forEachChunk(ids, scopeBatchSize, func(chunk []string) error {
+		q := `SELECT ` + selectCols + ` FROM ` + table +
+			` WHERE ` + idCol + ` IN (` + placeholders(len(chunk)) + `) AND (` + whereNonNull + `)`
+		return sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
+			if rp := scanNullText(stmt, 0); rp != nil && *rp != "" {
+				repoSet[*rp] = struct{}{}
+			}
+			if wt := scanNullText(stmt, 1); wt != nil && *wt != "" {
+				wtSet[*wt] = struct{}{}
+			}
+			if hasTask && taskSet != nil {
+				if tk := scanNullText(stmt, 2); tk != nil && *tk != "" {
+					taskSet[*tk] = struct{}{}
+				}
+			}
+			return nil
+		}, stringsToAny(chunk)...)
+	})
+}
+
+func collectCoreMembershipRefs(
+	conn *sqlite3.Conn,
+	idCol string,
+	ids []string,
+	revSet, repoSet map[string]struct{},
+) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	return forEachChunk(ids, scopeBatchSize, func(chunk []string) error {
+		q := `SELECT repository_id, atom_revision_id FROM core_memberships ` +
+			`WHERE ` + idCol + ` IN (` + placeholders(len(chunk)) + `)`
+		return sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
+			if rp := scanNullText(stmt, 0); rp != nil && *rp != "" {
+				repoSet[*rp] = struct{}{}
+			}
+			if rev := stmt.ColumnText(1); rev != "" {
+				revSet[rev] = struct{}{}
+			}
+			return nil
+		}, stringsToAny(chunk)...)
+	})
 }
 
 func (tx *Tx) MarkRepositoryTrustRevoked(repoID string, recordedAtUS int64) (bool, error) {

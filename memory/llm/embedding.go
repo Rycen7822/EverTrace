@@ -151,54 +151,32 @@ func (c *HTTPEmbeddingClient) EmbedBatch(ctx context.Context, texts []string) ([
 }
 
 func parseEmbeddingResponse(body []byte, expectedCount, expectedDims int) ([][]float32, error) {
-	if err := validateStrictJSON(body); err != nil {
+	var resp struct {
+		Data *[]*struct {
+			Index     *uint64          `json:"index"`
+			Embedding *[]finiteFloat32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := unmarshalWireStrict(body, &resp); err != nil {
 		return nil, ErrSchema
 	}
-	if firstNonSpace(body) != '{' {
-		return nil, ErrSchema
-	}
-	rootEntries, err := decodeStrictObjectEntries(body)
-	if err != nil {
-		return nil, ErrSchema
-	}
-	dataRaw, ok := lookupEntry(rootEntries, "data")
-	if !ok || firstNonSpace(dataRaw) != '[' {
-		return nil, ErrSchema
-	}
-	items, err := decodeArrayElements(dataRaw)
-	if err != nil || len(items) != expectedCount {
+	if resp.Data == nil || len(*resp.Data) != expectedCount {
 		return nil, ErrSchema
 	}
 
 	ordered := make([][]float32, expectedCount)
 	seen := make([]bool, expectedCount)
-	for _, itemRaw := range items {
-		if firstNonSpace(itemRaw) != '{' {
+	for _, item := range *resp.Data {
+		if item == nil || item.Index == nil || *item.Index >= uint64(expectedCount) {
 			return nil, ErrSchema
 		}
-		entries, err := decodeStrictObjectEntries(itemRaw)
-		if err != nil {
+		idx := int(*item.Index)
+		if seen[idx] || item.Embedding == nil || len(*item.Embedding) != expectedDims {
 			return nil, ErrSchema
 		}
-		idxRaw, ok := lookupEntry(entries, "index")
-		if !ok {
-			return nil, ErrSchema
-		}
-		idx64, err := parseExactUint64(idxRaw)
-		if err != nil || idx64 >= uint64(expectedCount) {
-			return nil, ErrSchema
-		}
-		idx := int(idx64)
-		if seen[idx] {
-			return nil, ErrSchema
-		}
-		embRaw, ok := lookupEntry(entries, "embedding")
-		if !ok || firstNonSpace(embRaw) != '[' {
-			return nil, ErrSchema
-		}
-		nums, err := parseFiniteFloat32Array(embRaw, expectedDims)
-		if err != nil {
-			return nil, err
+		nums := make([]float32, expectedDims)
+		for i, v := range *item.Embedding {
+			nums[i] = float32(v)
 		}
 		seen[idx] = true
 		ordered[idx] = nums
@@ -209,22 +187,6 @@ func parseEmbeddingResponse(body []byte, expectedCount, expectedDims int) ([][]f
 		}
 	}
 	return ordered, nil
-}
-
-func parseFiniteFloat32Array(raw []byte, expectedDims int) ([]float32, error) {
-	elems, err := decodeArrayElements(raw)
-	if err != nil || len(elems) != expectedDims {
-		return nil, ErrSchema
-	}
-	out := make([]float32, expectedDims)
-	for i, elem := range elems {
-		f32, err := parseFiniteFloat32(elem)
-		if err != nil {
-			return nil, ErrSchema
-		}
-		out[i] = f32
-	}
-	return out, nil
 }
 
 func postBoundedJSON(

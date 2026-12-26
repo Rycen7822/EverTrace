@@ -11,6 +11,7 @@ import (
 
 	"evertrace/core/model"
 	"evertrace/core/security"
+	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/store"
 )
 
@@ -62,76 +63,22 @@ func StripInjectedTransportWrappers(raw string) string {
 	return strings.TrimSpace(out)
 }
 
-func FloorCharBoundary(s string, idx int) int {
-	if idx >= len(s) {
-		return len(s)
-	}
-	if idx <= 0 {
-		return 0
-	}
-	for idx > 0 && !utf8.RuneStart(s[idx]) {
-		idx--
-	}
-	return idx
-}
-
-func CeilCharBoundary(s string, idx int) int {
-	if idx <= 0 {
-		return 0
-	}
-	if idx >= len(s) {
-		return len(s)
-	}
-	for idx < len(s) && !utf8.RuneStart(s[idx]) {
-		idx++
-	}
-	return idx
-}
-
-func SanitizeSingleLine(input string) string {
-	hasCtrl := false
-	for _, r := range input {
-		if unicode.IsControl(r) {
-			hasCtrl = true
-			break
-		}
-	}
-	if !hasCtrl {
-		return strings.TrimSpace(input)
-	}
-	var out strings.Builder
-	out.Grow(len(input))
-	inControl := false
-	for _, r := range input {
-		if unicode.IsControl(r) {
-			if !inControl {
-				out.WriteByte(' ')
-				inControl = true
-			}
-		} else {
-			out.WriteRune(r)
-			inControl = false
-		}
-	}
-	return strings.TrimSpace(out.String())
-}
-
 func BoundedProtectedTextWithLimit(protectedText string, maxBytes int) (string, bool) {
 	const omittedMarker = " ... [omitted middle] ... "
 
-	clean := SanitizeSingleLine(protectedText)
+	clean := textguard.CleanSingleLine(protectedText)
 	if len(clean) <= maxBytes {
 		return clean, false
 	}
 	if maxBytes <= len(omittedMarker)+2 {
-		end := FloorCharBoundary(clean, maxBytes)
+		end := textguard.FloorCharBoundary(clean, maxBytes)
 		return strings.TrimRightFunc(clean[:end], unicode.IsSpace), true
 	}
 	contentBudget := maxBytes - len(omittedMarker)
 	headBudget := contentBudget / 2
 	tailBudget := contentBudget - headBudget
-	headEnd := FloorCharBoundary(clean, headBudget)
-	tailStart := CeilCharBoundary(clean, len(clean)-tailBudget)
+	headEnd := textguard.FloorCharBoundary(clean, headBudget)
+	tailStart := textguard.CeilCharBoundary(clean, len(clean)-tailBudget)
 	head := strings.TrimRightFunc(clean[:headEnd], unicode.IsSpace)
 	tail := strings.TrimLeftFunc(clean[tailStart:], unicode.IsSpace)
 	var out strings.Builder

@@ -255,6 +255,259 @@ func diffProcedureDrafts(before, after model.ProcedureDraft) []ProposalChangeRow
 	return diffLabeledVals(procedureReviewFields(before), procedureReviewFields(after))
 }
 
+type proposalReviewScopes struct {
+	draftScope   *model.Scope
+	srcDigests   []SourceDigestPillView
+	scopeDisplay string
+	splitScopes  []string
+	baseAtomDisp string
+	baseProcDisp string
+	coreAncDisp  string
+	coreLDisp    string
+	coreRDisp    string
+}
+
+type proposalTargetReviewParts struct {
+	baseComp       *ProposalBaseComparisonView
+	atomEdit       *AtomEditFormView
+	procEdit       *ProcedureEditFormView
+	baseContent    *SemanticContentView
+	coreAnchor     *SemanticContentView
+	coreAnchorAuth string
+	corePair       []CoreReviewPairSideView
+}
+
+func (s *Server) resolveProposalReviewScopes(
+	ctx context.Context,
+	p *model.RevisionProposal,
+	view *governance.ProposalReviewView,
+) proposalReviewScopes {
+	var sc proposalReviewScopes
+	if p.Payload.Kind == model.ProposalTargetAtom && p.Payload.Atom != nil && p.Payload.Atom.Draft != nil {
+		s := p.Payload.Atom.Draft.Scope
+		sc.draftScope = &s
+	} else if p.Payload.Kind == model.ProposalTargetProcedure && p.Payload.Procedure != nil && p.Payload.Procedure.Draft != nil {
+		s := p.Payload.Procedure.Draft.Scope
+		sc.draftScope = &s
+	} else if view.BaseAtom != nil {
+		s := view.BaseAtom.Scope
+		sc.draftScope = &s
+	} else if view.BaseProcedure != nil {
+		s := view.BaseProcedure.Draft.Scope
+		sc.draftScope = &s
+	}
+
+	_ = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		sc.srcDigests = enrichSourceDigestsTx(rx, p.EvidenceRefs)
+		if sc.draftScope != nil {
+			sc.scopeDisplay = resolveScopeDisplayTx(rx, *sc.draftScope)
+		}
+		if p.TargetKind == model.ProposalTargetAtom && p.Payload.Atom != nil {
+			for _, sd := range p.Payload.Atom.Drafts {
+				sc.splitScopes = append(sc.splitScopes, resolveScopeDisplayTx(rx, sd.Scope))
+			}
+		}
+		if view.BaseAtom != nil {
+			sc.baseAtomDisp = resolveScopeDisplayTx(rx, view.BaseAtom.Scope)
+		}
+		if view.BaseProcedure != nil {
+			sc.baseProcDisp = resolveScopeDisplayTx(rx, view.BaseProcedure.Draft.Scope)
+		}
+		if view.CoreAnchor != nil {
+			sc.coreAncDisp = resolveScopeDisplayTx(rx, view.CoreAnchor.Scope)
+		}
+		if view.CoreConflictPair != nil {
+			sc.coreLDisp = resolveScopeDisplayTx(rx, view.CoreConflictPair.Left.Scope)
+			sc.coreRDisp = resolveScopeDisplayTx(rx, view.CoreConflictPair.Right.Scope)
+		}
+		return nil
+	})
+	return sc
+}
+
+func buildAtomProposalReview(
+	p *model.RevisionProposal,
+	view *governance.ProposalReviewView,
+	scopes proposalReviewScopes,
+	openTechDetails bool,
+	body *ProposalReviewBodyView,
+) proposalTargetReviewParts {
+	var parts proposalTargetReviewParts
+	if ap := p.Payload.Atom; ap != nil {
+		body.Reason = ap.Reason
+		body.MergedRevisionRefs = revIDsToStrings(ap.MergedRevisionRefs)
+		if ap.Draft != nil {
+			body.SupportRepairRefs = revIDsToStrings(ap.Draft.SupportsRevisionRefs)
+			body.AtomDraft = &SemanticContentView{
+				Kind:                "atom_draft",
+				HideProposalHeading: true,
+				OpenTechDetails:     openTechDetails,
+				SourceDigests:       scopes.srcDigests,
+				Atom:                buildAtomDraftContentView(*ap.Draft, scopes.scopeDisplay),
+			}
+			if view.BaseAtom != nil && view.Reauthorization == nil {
+				parts.baseComp = &ProposalBaseComparisonView{
+					State:   "ready",
+					Changes: diffAtomBaseToDraft(*view.BaseAtom, *ap.Draft),
+				}
+			}
+			if view.WebEditAvailable {
+				objStr := ""
+				if ap.Draft.Value.Object != nil {
+					objStr = *ap.Draft.Value.Object
+				}
+				parts.atomEdit = &AtomEditFormView{
+					Text:      ap.Draft.Value.Text,
+					Subject:   ap.Draft.Value.Subject,
+					Predicate: ap.Draft.Value.Predicate,
+					Object:    objStr,
+				}
+			}
+		}
+		for i, sd := range ap.Drafts {
+			body.AtomSplitDrafts = append(body.AtomSplitDrafts, SemanticContentView{
+				Kind:                "atom_draft",
+				HideProposalHeading: true,
+				Atom:                buildAtomDraftContentView(sd, scopes.splitScopes[i]),
+			})
+		}
+	}
+	if view.BaseAtom != nil {
+		parts.baseContent = &SemanticContentView{
+			Kind: "atom",
+			Atom: buildAtomContentView(*view.BaseAtom, scopes.baseAtomDisp),
+		}
+	}
+	return parts
+}
+
+func buildProcedureProposalReview(
+	p *model.RevisionProposal,
+	view *governance.ProposalReviewView,
+	scopes proposalReviewScopes,
+	baseRevStr, usageAfter string,
+	body *ProposalReviewBodyView,
+) proposalTargetReviewParts {
+	var parts proposalTargetReviewParts
+	if pp := p.Payload.Procedure; pp != nil {
+		body.Reason = pp.Reason
+		body.MergedRevisionRefs = revIDsToStrings(pp.MergedRevisionRefs)
+		if pp.Draft != nil {
+			body.SupportRepairRefs = revIDsToStrings(pp.Draft.SupportRevisionRefs)
+			body.ProcedureDraft = &SemanticContentView{
+				Kind:                "procedure_draft",
+				HideProposalHeading: true,
+				SourceDigests:       scopes.srcDigests,
+				Procedure:           buildProcedureDraftContentView(*pp.Draft, scopes.scopeDisplay),
+			}
+			body.Coverage = ProcedureCoverageView{
+				Available:               true,
+				IncrementalBaseRevision: baseRevStr,
+			}
+			if view.BaseProcedure != nil && view.Reauthorization == nil {
+				parts.baseComp = &ProposalBaseComparisonView{
+					State:   "ready",
+					Changes: diffProcedureDrafts(view.BaseProcedure.Draft, *pp.Draft),
+				}
+			}
+			if baseRevStr != "" {
+				body.BaseUsage = ProcedureUsagePageView{
+					Title:      "精确基准的使用台账",
+					Review:     true,
+					Loaded:     true,
+					Continuing: usageAfter != "",
+					Frontier:   strconv.FormatUint(view.Frontier, 10),
+				}
+			}
+			if view.WebEditAvailable {
+				parts.procEdit = &ProcedureEditFormView{
+					Title:       pp.Draft.Title,
+					Summary:     pp.Draft.Summary,
+					Aligned:     pp.Draft.StageAlignment != nil,
+					Stages:      append([]string(nil), pp.Draft.Actions.Stages...),
+					DoneSuccess: append([]string(nil), pp.Draft.Done.Success...),
+					DoneAbort:   append([]string(nil), pp.Draft.Done.Abort...),
+					DoneVerify:  append([]string(nil), pp.Draft.Done.Verify...),
+				}
+			}
+		}
+	}
+	if view.BaseProcedure != nil {
+		parts.baseContent = &SemanticContentView{
+			Kind:      "procedure",
+			Procedure: buildProcedureDraftContentView(view.BaseProcedure.Draft, scopes.baseProcDisp),
+		}
+	}
+	return parts
+}
+
+func buildCoreProposalReview(
+	p *model.RevisionProposal,
+	view *governance.ProposalReviewView,
+	scopes proposalReviewScopes,
+	body *ProposalReviewBodyView,
+) proposalTargetReviewParts {
+	var parts proposalTargetReviewParts
+	cm := p.Payload.CoreMembership
+	if cm == nil {
+		return parts
+	}
+	body.CoreChange = &CoreMembershipProposalChangeView{
+		ScopeKind:                 string(cm.ScopeIdentity.Kind),
+		ScopeID:                   cm.ScopeIdentity.RepositoryID.String(),
+		Action:                    string(cm.Action),
+		AtomRevisionID:            cm.AtomRevisionID.String(),
+		Reason:                    cm.Reason,
+		CurrentAtomRevisionID:     cm.CurrentAtomRevisionID.String(),
+		ReplacementAtomRevisionID: cm.ReplacementAtomRevisionID.String(),
+		LeftAtomRevisionID:        cm.LeftAtomRevisionID.String(),
+		RightAtomRevisionID:       cm.RightAtomRevisionID.String(),
+	}
+	if view.CoreAnchor != nil {
+		parts.coreAnchorAuth = string(view.CoreAnchor.Authority)
+		parts.coreAnchor = &SemanticContentView{
+			Kind: "atom",
+			Atom: buildAtomContentView(*view.CoreAnchor, scopes.coreAncDisp),
+		}
+	}
+	if view.CoreConflictPair != nil {
+		leftLabel, rightLabel := "左侧 Atom", "右侧 Atom"
+		if cm.Action == model.CoreActionReplace {
+			leftLabel, rightLabel = "原成员绑定的 Atom", "拟加入的 Atom"
+		}
+		leftAcc, rightAcc := "", ""
+		if uap := view.CoreConflictPair.Left.UserAuthorizationProvenance; uap != nil && uap.AcceptanceEventRef != nil {
+			leftAcc = *uap.AcceptanceEventRef
+		}
+		if uap := view.CoreConflictPair.Right.UserAuthorizationProvenance; uap != nil && uap.AcceptanceEventRef != nil {
+			rightAcc = *uap.AcceptanceEventRef
+		}
+		parts.corePair = []CoreReviewPairSideView{
+			{
+				Label: leftLabel, SideLabel: "左侧",
+				RevisionID:                 view.CoreConflictPair.Left.RevisionID.String(),
+				Authority:                  string(view.CoreConflictPair.Left.Authority),
+				AcceptedProposalRevisionID: leftAcc,
+				Content: SemanticContentView{
+					Kind: "atom",
+					Atom: buildAtomContentView(view.CoreConflictPair.Left, scopes.coreLDisp),
+				},
+			},
+			{
+				Label: rightLabel, SideLabel: "右侧",
+				RevisionID:                 view.CoreConflictPair.Right.RevisionID.String(),
+				Authority:                  string(view.CoreConflictPair.Right.Authority),
+				AcceptedProposalRevisionID: rightAcc,
+				Content: SemanticContentView{
+					Kind: "atom",
+					Atom: buildAtomContentView(view.CoreConflictPair.Right, scopes.coreRDisp),
+				},
+			},
+		}
+	}
+	return parts
+}
+
 func (s *Server) buildProposalReviewData(
 	ctx context.Context,
 	view *governance.ProposalReviewView,
@@ -272,11 +525,10 @@ func (s *Server) buildProposalReviewData(
 		}
 	}
 
-	targetIDStr := ""
+	targetIDStr, baseRevStr := "", ""
 	if p.TargetID != nil {
 		targetIDStr = p.TargetID.String()
 	}
-	baseRevStr := ""
 	if p.BaseRevisionID != nil {
 		baseRevStr = p.BaseRevisionID.String()
 	}
@@ -298,8 +550,6 @@ func (s *Server) buildProposalReviewData(
 	if p.ReviewReason != nil {
 		reviewReasonRaw = *p.ReviewReason
 	}
-	reviewReasonLabel := FormatReviewReason(reviewReasonRaw)
-	headerDeepDream := strings.HasPrefix(reviewReasonRaw, "deep_dream")
 	ddBadge := "深度整理"
 	if reviewReasonRaw == "deep_dream_merged" {
 		ddBadge = "深度整理已合并"
@@ -313,66 +563,9 @@ func (s *Server) buildProposalReviewData(
 		baseKind = "procedure_revision"
 	}
 
-	var (
-		srcDigests   []SourceDigestPillView
-		scopeDisplay string
-		splitScopes  []string
-		baseAtomDisp string
-		baseProcDisp string
-		coreAncDisp  string
-		coreLDisp    string
-		coreRDisp    string
-	)
-	var draftScope *model.Scope
-	if p.Payload.Kind == model.ProposalTargetAtom && p.Payload.Atom != nil && p.Payload.Atom.Draft != nil {
-		sc := p.Payload.Atom.Draft.Scope
-		draftScope = &sc
-	} else if p.Payload.Kind == model.ProposalTargetProcedure && p.Payload.Procedure != nil && p.Payload.Procedure.Draft != nil {
-		sc := p.Payload.Procedure.Draft.Scope
-		draftScope = &sc
-	} else if view.BaseAtom != nil {
-		sc := view.BaseAtom.Scope
-		draftScope = &sc
-	} else if view.BaseProcedure != nil {
-		sc := view.BaseProcedure.Draft.Scope
-		draftScope = &sc
-	}
-	_ = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		srcDigests = enrichSourceDigestsTx(rx, p.EvidenceRefs)
-		if draftScope != nil {
-			scopeDisplay = resolveScopeDisplayTx(rx, *draftScope)
-		}
-		if p.TargetKind == model.ProposalTargetAtom && p.Payload.Atom != nil {
-			for _, sd := range p.Payload.Atom.Drafts {
-				splitScopes = append(splitScopes, resolveScopeDisplayTx(rx, sd.Scope))
-			}
-		}
-		if view.BaseAtom != nil {
-			baseAtomDisp = resolveScopeDisplayTx(rx, view.BaseAtom.Scope)
-		}
-		if view.BaseProcedure != nil {
-			baseProcDisp = resolveScopeDisplayTx(rx, view.BaseProcedure.Draft.Scope)
-		}
-		if view.CoreAnchor != nil {
-			coreAncDisp = resolveScopeDisplayTx(rx, view.CoreAnchor.Scope)
-		}
-		if view.CoreConflictPair != nil {
-			coreLDisp = resolveScopeDisplayTx(rx, view.CoreConflictPair.Left.Scope)
-			coreRDisp = resolveScopeDisplayTx(rx, view.CoreConflictPair.Right.Scope)
-		}
-		return nil
-	})
-
-	globalCreation := false
-	openTechDetails := false
-	if draftScope != nil {
-		if draftScope.Kind == model.ScopeGlobal {
-			openTechDetails = true
-			if p.Operation == model.ProposalOpCreate && p.TargetKind == model.ProposalTargetAtom {
-				globalCreation = true
-			}
-		}
-	}
+	scopes := s.resolveProposalReviewScopes(ctx, p, view)
+	openTechDetails := scopes.draftScope != nil && scopes.draftScope.Kind == model.ScopeGlobal
+	globalCreation := openTechDetails && p.Operation == model.ProposalOpCreate && p.TargetKind == model.ProposalTargetAtom
 
 	isExplicitAdd := p.Payload.Kind == model.ProposalTargetAtom &&
 		p.Payload.Atom != nil && p.Payload.Atom.Draft != nil &&
@@ -399,7 +592,6 @@ func (s *Server) buildProposalReviewData(
 	for i, w := range p.WaitingOn {
 		waiting[i] = string(w)
 	}
-
 	primaryEv := ""
 	if len(p.EvidenceRefs) > 0 {
 		primaryEv = p.EvidenceRefs[0]
@@ -424,183 +616,21 @@ func (s *Server) buildProposalReviewData(
 		}
 	}
 
-	var (
-		baseComp       *ProposalBaseComparisonView
-		atomEdit       *AtomEditFormView
-		procEdit       *ProcedureEditFormView
-		baseContent    *SemanticContentView
-		coreAnchor     *SemanticContentView
-		coreAnchorAuth string
-		corePair       []CoreReviewPairSideView
-	)
-
+	var parts proposalTargetReviewParts
 	switch p.Payload.Kind {
 	case model.ProposalTargetAtom:
-		ap := p.Payload.Atom
-		if ap != nil {
-			body.Reason = ap.Reason
-			body.MergedRevisionRefs = revIDsToStrings(ap.MergedRevisionRefs)
-			if ap.Draft != nil {
-				body.SupportRepairRefs = revIDsToStrings(ap.Draft.SupportsRevisionRefs)
-				body.AtomDraft = &SemanticContentView{
-					Kind:                "atom_draft",
-					HideProposalHeading: true,
-					OpenTechDetails:     openTechDetails,
-					SourceDigests:       srcDigests,
-					Atom:                buildAtomDraftContentView(*ap.Draft, scopeDisplay),
-				}
-				if view.BaseAtom != nil && view.Reauthorization == nil {
-					baseComp = &ProposalBaseComparisonView{
-						State:   "ready",
-						Changes: diffAtomBaseToDraft(*view.BaseAtom, *ap.Draft),
-					}
-				}
-				if view.WebEditAvailable {
-					objStr := ""
-					if ap.Draft.Value.Object != nil {
-						objStr = *ap.Draft.Value.Object
-					}
-					atomEdit = &AtomEditFormView{
-						Text:      ap.Draft.Value.Text,
-						Subject:   ap.Draft.Value.Subject,
-						Predicate: ap.Draft.Value.Predicate,
-						Object:    objStr,
-					}
-				}
-			}
-			for i, sd := range ap.Drafts {
-				body.AtomSplitDrafts = append(body.AtomSplitDrafts, SemanticContentView{
-					Kind:                "atom_draft",
-					HideProposalHeading: true,
-					Atom:                buildAtomDraftContentView(sd, splitScopes[i]),
-				})
-			}
-		}
-		if view.BaseAtom != nil {
-			baseContent = &SemanticContentView{
-				Kind: "atom",
-				Atom: buildAtomContentView(*view.BaseAtom, baseAtomDisp),
-			}
-		}
-
+		parts = buildAtomProposalReview(p, view, scopes, openTechDetails, body)
 	case model.ProposalTargetProcedure:
-		pp := p.Payload.Procedure
-		if pp != nil {
-			body.Reason = pp.Reason
-			body.MergedRevisionRefs = revIDsToStrings(pp.MergedRevisionRefs)
-			if pp.Draft != nil {
-				body.SupportRepairRefs = revIDsToStrings(pp.Draft.SupportRevisionRefs)
-				body.ProcedureDraft = &SemanticContentView{
-					Kind:                "procedure_draft",
-					HideProposalHeading: true,
-					SourceDigests:       srcDigests,
-					Procedure:           buildProcedureDraftContentView(*pp.Draft, scopeDisplay),
-				}
-				body.Coverage = ProcedureCoverageView{
-					Available:               true,
-					IncrementalBaseRevision: baseRevStr,
-				}
-				if view.BaseProcedure != nil && view.Reauthorization == nil {
-					baseComp = &ProposalBaseComparisonView{
-						State:   "ready",
-						Changes: diffProcedureDrafts(view.BaseProcedure.Draft, *pp.Draft),
-					}
-				}
-				if baseRevStr != "" {
-					body.BaseUsage = ProcedureUsagePageView{
-						Title:      "精确基准的使用台账",
-						Review:     true,
-						Loaded:     true,
-						Continuing: usageAfter != "",
-						Frontier:   strconv.FormatUint(view.Frontier, 10),
-					}
-				}
-				if view.WebEditAvailable {
-					procEdit = &ProcedureEditFormView{
-						Title:       pp.Draft.Title,
-						Summary:     pp.Draft.Summary,
-						Aligned:     pp.Draft.StageAlignment != nil,
-						Stages:      append([]string(nil), pp.Draft.Actions.Stages...),
-						DoneSuccess: append([]string(nil), pp.Draft.Done.Success...),
-						DoneAbort:   append([]string(nil), pp.Draft.Done.Abort...),
-						DoneVerify:  append([]string(nil), pp.Draft.Done.Verify...),
-					}
-				}
-			}
-		}
-		if view.BaseProcedure != nil {
-			baseContent = &SemanticContentView{
-				Kind:      "procedure",
-				Procedure: buildProcedureDraftContentView(view.BaseProcedure.Draft, baseProcDisp),
-			}
-		}
-
+		parts = buildProcedureProposalReview(p, view, scopes, baseRevStr, usageAfter, body)
 	case model.ProposalTargetCoreMembership:
-		cm := p.Payload.CoreMembership
-		if cm != nil {
-			scopeID := cm.ScopeIdentity.RepositoryID.String()
-			body.CoreChange = &CoreMembershipProposalChangeView{
-				ScopeKind:                 string(cm.ScopeIdentity.Kind),
-				ScopeID:                   scopeID,
-				Action:                    string(cm.Action),
-				AtomRevisionID:            cm.AtomRevisionID.String(),
-				Reason:                    cm.Reason,
-				CurrentAtomRevisionID:     cm.CurrentAtomRevisionID.String(),
-				ReplacementAtomRevisionID: cm.ReplacementAtomRevisionID.String(),
-				LeftAtomRevisionID:        cm.LeftAtomRevisionID.String(),
-				RightAtomRevisionID:       cm.RightAtomRevisionID.String(),
-			}
-			if view.CoreAnchor != nil {
-				coreAnchorAuth = string(view.CoreAnchor.Authority)
-				coreAnchor = &SemanticContentView{
-					Kind: "atom",
-					Atom: buildAtomContentView(*view.CoreAnchor, coreAncDisp),
-				}
-			}
-			if view.CoreConflictPair != nil {
-				leftLabel, rightLabel := "左侧 Atom", "右侧 Atom"
-				if cm.Action == model.CoreActionReplace {
-					leftLabel, rightLabel = "原成员绑定的 Atom", "拟加入的 Atom"
-				}
-				leftAcc, rightAcc := "", ""
-				if p := view.CoreConflictPair.Left.UserAuthorizationProvenance; p != nil && p.AcceptanceEventRef != nil {
-					leftAcc = *p.AcceptanceEventRef
-				}
-				if p := view.CoreConflictPair.Right.UserAuthorizationProvenance; p != nil && p.AcceptanceEventRef != nil {
-					rightAcc = *p.AcceptanceEventRef
-				}
-				corePair = []CoreReviewPairSideView{
-					{
-						Label: leftLabel, SideLabel: "左侧",
-						RevisionID:                 view.CoreConflictPair.Left.RevisionID.String(),
-						Authority:                  string(view.CoreConflictPair.Left.Authority),
-						AcceptedProposalRevisionID: leftAcc,
-						Content: SemanticContentView{
-							Kind: "atom",
-							Atom: buildAtomContentView(view.CoreConflictPair.Left, coreLDisp),
-						},
-					},
-					{
-						Label: rightLabel, SideLabel: "右侧",
-						RevisionID:                 view.CoreConflictPair.Right.RevisionID.String(),
-						Authority:                  string(view.CoreConflictPair.Right.Authority),
-						AcceptedProposalRevisionID: rightAcc,
-						Content: SemanticContentView{
-							Kind: "atom",
-							Atom: buildAtomContentView(view.CoreConflictPair.Right, coreRDisp),
-						},
-					},
-				}
-			}
-		}
+		parts = buildCoreProposalReview(p, view, scopes, body)
 	}
 
 	acceptAction, acceptLabel, isCoreResolve := resolveProposalAcceptButton(p, view, globalCreation)
-	acceptReqID := ""
+	acceptReqID, dispReqID := "", ""
 	if view.WebAcceptAvailable {
 		acceptReqID = newUUIDv7String()
 	}
-	dispReqID := ""
 	if view.WebDispositionAvailable {
 		dispReqID = newUUIDv7String()
 	}
@@ -610,29 +640,29 @@ func (s *Server) buildProposalReviewData(
 		Layer:                 MemoryLayer("revision_proposal_revision", string(p.TargetKind)),
 		Frontier:              strconv.FormatUint(view.Frontier, 10),
 		IsExplicitAdd:         isExplicitAdd,
-		HeaderDeepDream:       headerDeepDream,
+		HeaderDeepDream:       strings.HasPrefix(reviewReasonRaw, "deep_dream"),
 		DeepDreamBadgeLabel:   ddBadge,
-		ReviewReasonLabel:     reviewReasonLabel,
+		ReviewReasonLabel:     FormatReviewReason(reviewReasonRaw),
 		BaseKind:              baseKind,
 		CanLinkBaseRevision:   baseRevStr != "" && baseKind != "" && view.Reauthorization == nil,
 		Review:                body,
 		ProposalState:         "ready",
-		BaseComparison:        baseComp,
+		BaseComparison:        parts.baseComp,
 		GlobalCreation:        globalCreation,
 		SupportRepair:         view.WebSupportRepair,
 		ProcedureRepair:       view.WebSupportRepair && p.TargetKind == model.ProposalTargetProcedure,
-		CoreAnchor:            coreAnchor,
-		CoreAnchorAuthority:   coreAnchorAuth,
-		CoreReviewPair:        corePair,
+		CoreAnchor:            parts.coreAnchor,
+		CoreAnchorAuthority:   parts.coreAnchorAuth,
+		CoreReviewPair:        parts.corePair,
 		ConfirmationDigest:    view.ConfirmationDigest,
 		AcceptanceRequestID:   acceptReqID,
 		DispositionRequestID:  dispReqID,
 		IsCoreResolveConflict: isCoreResolve,
 		AcceptAction:          acceptAction,
 		AcceptButtonLabel:     acceptLabel,
-		AtomEdit:              atomEdit,
-		ProcedureEdit:         procEdit,
-		BaseContent:           baseContent,
+		AtomEdit:              parts.atomEdit,
+		ProcedureEdit:         parts.procEdit,
+		BaseContent:           parts.baseContent,
 		OpenBaseDetails:       view.WebSupportRepair || (acceptReqID != "" && p.Operation == model.ProposalOpDeprecate),
 	}
 }

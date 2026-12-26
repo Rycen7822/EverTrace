@@ -275,35 +275,8 @@ func applyObjectForgetInConn(
 	}
 
 	ownedSuccessors := uniqueStrings(concatSlices(allTargetIDs, delCoreIDs, delCoreRevIDs))
-	var delOwnedContractIDs []string
-	if err := forEachChunk(ownedSuccessors, 256, func(chunk []string) error {
-		rows, err := queryStringColumn(conn, `
-			SELECT support_contract_revision_id FROM support_contracts
-			WHERE successor_ref IN (`+placeholders(len(chunk))+`)
-		`, stringsToAny(chunk)...)
-		if err != nil {
-			return err
-		}
-		delOwnedContractIDs = append(delOwnedContractIDs, rows...)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	if err := forEachChunk(delCoreSCRefs, 256, func(chunk []string) error {
-		rows, err := queryStringColumn(conn, `
-			SELECT support_contract_revision_id FROM support_contracts
-			WHERE support_contract_revision_id IN (`+placeholders(len(chunk))+`)
-		`, stringsToAny(chunk)...)
-		if err != nil {
-			return err
-		}
-		delOwnedContractIDs = append(delOwnedContractIDs, rows...)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	delOwnedContractIDs = uniqueStrings(delOwnedContractIDs)
-	if err := deleteByIn(conn, "support_contracts", "support_contract_revision_id", delOwnedContractIDs); err != nil {
+	delOwnedContractIDs, err := deleteOwnedSupportContracts(conn, ownedSuccessors, delCoreSCRefs)
+	if err != nil {
 		return nil, err
 	}
 
@@ -329,29 +302,12 @@ func applyObjectForgetInConn(
 		delOwnedContractIDs,
 	))
 
-	if err := forEachChunk(allDeletedForgetIDs, 256, func(chunk []string) error {
-		ph := placeholders(len(chunk))
-		rArgs := append(stringsToAny(chunk), stringsToAny(chunk)...)
-		return execSQL(conn, `DELETE FROM relations WHERE source_id IN (`+ph+`) OR target_id IN (`+ph+`)`, rArgs...)
-	}); err != nil {
+	if err := deleteRelationsByIDs(conn, allDeletedForgetIDs); err != nil {
 		return nil, err
 	}
 
-	deletedDocs := 0
-	if err := forEachChunk(allDeletedForgetIDs, 100, func(chunk []string) error {
-		ph := placeholders(len(chunk))
-		cArgs := stringsToAny(chunk)
-		sdArgs := make([]any, 0, len(cArgs)*3)
-		sdArgs = append(sdArgs, cArgs...)
-		sdArgs = append(sdArgs, cArgs...)
-		sdArgs = append(sdArgs, cArgs...)
-		n, err := deleteSearchDocsConnWhere(conn,
-			`source_ref IN (`+ph+`) OR doc_id IN (`+ph+`) OR candidate_id IN (`+ph+`)`,
-			sdArgs,
-		)
-		deletedDocs += n
-		return err
-	}); err != nil {
+	deletedDocs, err := deleteSearchDocsByIDs(conn, allDeletedForgetIDs)
+	if err != nil {
 		return nil, err
 	}
 
@@ -497,7 +453,7 @@ func applyForgetDownstreamCascades(
 	stmt2.Close()
 
 	depSuccessors := make(map[string]struct{})
-	for _, contractID := range sortedKeysMap(contractSet) {
+	for _, contractID := range sortedKeys(contractSet) {
 		succ := contractSet[contractID]
 		if err := execSQL(conn, `
 			UPDATE support_contracts

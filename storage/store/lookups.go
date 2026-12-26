@@ -237,33 +237,18 @@ func (r *ReadTx) ResolveSessionSourceKeys(idOrKey string) ([]string, error) {
 }
 
 func (r *ReadTx) ListAllSessions() ([]Session, error) {
-	return sqlite.QueryAll(r.conn, `
-		SELECT source_key, session_id, source_instance_id, revision, source_path, source_format,
-		       source_revision, source_fingerprint, host, model_profile, title,
-		       is_subagent, source_missing, metadata_state, body_state, access_decision,
-		       workspace_resolution_kind, workspace_hint, resolved_repository_id, resolved_worktree_id,
-		       prospective_repository_id, prospective_worktree_id, prospective_origin_closed,
-		       file_size, file_mtime_us, started_at_us, ended_at_us, updated_at_us, updated_seq, metadata_json
-		FROM sessions
-		ORDER BY source_key ASC
-	`, func(stmt *sqlite3.Stmt) (Session, error) { return scanSession(stmt), nil })
+	return sqlite.QueryAll(r.conn, `SELECT `+sessionSelectCols+` FROM sessions ORDER BY source_key ASC`,
+		func(stmt *sqlite3.Stmt) (Session, error) { return scanSession(stmt), nil })
 }
 
 func (r *ReadTx) GetSessionByPath(sourceFormat, sourcePath string) (*Session, error) {
 	if sourceFormat == "" || sourcePath == "" {
 		return nil, ErrNotFound
 	}
-	s, err := queryOne(r.conn, `
-		SELECT source_key, session_id, source_instance_id, revision, source_path, source_format,
-		       source_revision, source_fingerprint, host, model_profile, title,
-		       is_subagent, source_missing, metadata_state, body_state, access_decision,
-		       workspace_resolution_kind, workspace_hint, resolved_repository_id, resolved_worktree_id,
-		       prospective_repository_id, prospective_worktree_id, prospective_origin_closed,
-		       file_size, file_mtime_us, started_at_us, ended_at_us, updated_at_us, updated_seq, metadata_json
-		FROM sessions
-		WHERE source_format = ? AND source_path = ?
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (Session, error) { return scanSession(stmt), nil }, sourceFormat, sourcePath)
+	s, err := queryOne(r.conn,
+		`SELECT `+sessionSelectCols+` FROM sessions WHERE source_format = ? AND source_path = ? LIMIT 1`,
+		func(stmt *sqlite3.Stmt) (Session, error) { return scanSession(stmt), nil },
+		sourceFormat, sourcePath)
 	if err != nil {
 		return nil, err
 	}
@@ -280,17 +265,7 @@ func (r *ReadTx) GetCapabilityInventory(jobID string) (*CapabilityInventory, err
 		FROM capability_inventories
 		WHERE job_id = ?
 	`, func(stmt *sqlite3.Stmt) (CapabilityInventory, error) {
-		return CapabilityInventory{
-			JobID:              stmt.ColumnText(0),
-			RepositoryID:       stmt.ColumnText(1),
-			WorktreeID:         stmt.ColumnText(2),
-			Cwd:                stmt.ColumnText(3),
-			RepositoryRevision: stmt.ColumnInt64(4),
-			SnapshotCasRef:     stmt.ColumnText(5),
-			RecordedAtUS:       stmt.ColumnInt64(6),
-			UpdatedSeq:         stmt.ColumnInt64(7),
-			PayloadJSON:        stmt.ColumnText(8),
-		}, nil
+		return scanCapabilityInventory(stmt), nil
 	}, jobID)
 	if err != nil {
 		return nil, err

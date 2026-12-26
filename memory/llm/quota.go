@@ -186,10 +186,10 @@ func DailyWallTimeBudgetUS(cfg config.LlmConfig) uint64 {
 
 func AddUsage(a, b Usage) Usage {
 	return Usage{
-		InputTokens:  satAddU64(a.InputTokens, b.InputTokens),
-		OutputTokens: satAddU64(a.OutputTokens, b.OutputTokens),
+		InputTokens:  codec.SatAddU64(a.InputTokens, b.InputTokens),
+		OutputTokens: codec.SatAddU64(a.OutputTokens, b.OutputTokens),
 		Calls:        satAddU32(a.Calls, b.Calls),
-		WallTimeUS:   satAddU64(a.WallTimeUS, b.WallTimeUS),
+		WallTimeUS:   codec.SatAddU64(a.WallTimeUS, b.WallTimeUS),
 	}
 }
 
@@ -231,7 +231,7 @@ func QuotaHasPreCallCapacity(cfg config.LlmConfig, current Usage, estimatedInput
 	if cfg.UnlimitedTokenBudget {
 		return true
 	}
-	return satAddU64(current.InputTokens, estimatedInput) <= cfg.DailyInputTokenBudget &&
+	return codec.SatAddU64(current.InputTokens, estimatedInput) <= cfg.DailyInputTokenBudget &&
 		current.OutputTokens < cfg.DailyOutputTokenBudget
 }
 
@@ -649,13 +649,6 @@ func (r *DeepSearchReservation) settle(actual Usage) error {
 	l.reserved = SubUsage(l.reserved, r.reserved)
 	l.committed = AddUsage(l.committed, actual)
 	return l.persistLocked()
-}
-
-func satAddU64(a, b uint64) uint64 {
-	if math.MaxUint64-a < b {
-		return math.MaxUint64
-	}
-	return a + b
 }
 
 func satSubU64(a, b uint64) uint64 {

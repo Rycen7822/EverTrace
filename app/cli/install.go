@@ -821,10 +821,10 @@ func runInstall(
 		fmt.Fprintf(
 			d.stdout,
 			"host_canary_simulated_local_smoke=%s; live Antigravity delivery requires a new session; independent capability gates unchanged\n",
-			formatCanaryStatus(canary.Status),
+			formatPascalEnum(canary.Status),
 		)
 	} else {
-		fmt.Fprintf(d.stdout, "host_canary=%s; independent capability gates unchanged\n", formatCanaryStatus(canary.Status))
+		fmt.Fprintf(d.stdout, "host_canary=%s; independent capability gates unchanged\n", formatPascalEnum(canary.Status))
 	}
 	return nil
 }

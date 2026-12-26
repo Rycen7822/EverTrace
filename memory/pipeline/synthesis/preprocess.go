@@ -18,6 +18,7 @@ import (
 	"evertrace/core/model"
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/segment"
+	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 )
@@ -148,17 +149,17 @@ func ParseToolCallNameAndTarget(text string) (name string, target string, ok boo
 			if raw, exists := obj[key]; exists {
 				var s string
 				if json.Unmarshal(raw, &s) == nil {
-					return name, SanitizeSingleLineText(s, ReadOnlyActionTargetBytes), true
+					return name, textguard.SanitizeSingleLine(s, ReadOnlyActionTargetBytes), true
 				}
 			}
 		}
 	}
-	return name, SanitizeSingleLineText(args, ReadOnlyActionTargetBytes), true
+	return name, textguard.SanitizeSingleLine(args, ReadOnlyActionTargetBytes), true
 }
 
 func IsErrorToolResult(text string) bool {
 	limit := min(512, len(text))
-	head := text[:segment.FloorCharBoundary(text, limit)]
+	head := text[:textguard.FloorCharBoundary(text, limit)]
 	lower := strings.ToLower(head)
 	if strings.HasPrefix(head, "[tool_output:err") || strings.Contains(lower, ":err]") {
 		return true
@@ -181,7 +182,7 @@ func ExtractTouchedArtifacts(entries []TrajectoryEntry, ep model.WorkEpisode) *l
 	seenCmds := make(map[string]struct{})
 
 	for _, target := range ep.PhaseContract.PrimaryTargets {
-		clean := SanitizeSingleLineText(target, ReadOnlyActionTargetBytes)
+		clean := textguard.SanitizeSingleLine(target, ReadOnlyActionTargetBytes)
 		if clean != "" && len(editedPaths) < 24 {
 			editedPaths[clean] = struct{}{}
 		}
@@ -215,7 +216,7 @@ func ExtractTouchedArtifacts(entries []TrajectoryEntry, ep model.WorkEpisode) *l
 					after := strings.TrimLeftFunc(target[pos+len(kw):], unicode.IsSpace)
 					fields := strings.Fields(after)
 					if len(fields) > 0 && !strings.HasPrefix(fields[0], "-") && len(branchHints) < 4 {
-						if cleanBranch := SanitizeSingleLineText(fields[0], 80); cleanBranch != "" {
+						if cleanBranch := textguard.SanitizeSingleLine(fields[0], 80); cleanBranch != "" {
 							branchHints[cleanBranch] = struct{}{}
 						}
 					}
@@ -406,7 +407,7 @@ func BoundedMultilineHeadTail(raw string, maxBytes int, headRatio float64) (stri
 		return clean, false
 	}
 	if maxBytes <= len(omitted)+4 {
-		end := segment.FloorCharBoundary(clean, maxBytes)
+		end := textguard.FloorCharBoundary(clean, maxBytes)
 		return strings.TrimRightFunc(clean[:end], unicode.IsSpace), true
 	}
 	ratio := headRatio
@@ -418,8 +419,8 @@ func BoundedMultilineHeadTail(raw string, maxBytes int, headRatio float64) (stri
 	budget := maxBytes - len(omitted)
 	headBudget := int(math.Round(float64(budget) * ratio))
 	tailBudget := max(budget-headBudget, 0)
-	headEnd := segment.FloorCharBoundary(clean, min(headBudget, len(clean)))
-	tailStart := segment.CeilCharBoundary(clean, max(len(clean)-tailBudget, 0))
+	headEnd := textguard.FloorCharBoundary(clean, min(headBudget, len(clean)))
+	tailStart := textguard.CeilCharBoundary(clean, max(len(clean)-tailBudget, 0))
 	head := strings.TrimRightFunc(clean[:headEnd], unicode.IsSpace)
 	tail := strings.TrimLeftFunc(clean[tailStart:], unicode.IsSpace)
 	var out strings.Builder
@@ -459,13 +460,8 @@ func SanitizeMultiline(raw string, maxBytes int) string {
 	if len(clean) <= maxBytes {
 		return clean
 	}
-	end := segment.FloorCharBoundary(clean, maxBytes)
+	end := textguard.FloorCharBoundary(clean, maxBytes)
 	return strings.TrimRightFunc(clean[:end], unicode.IsSpace)
-}
-
-func SanitizeSingleLineText(raw string, maxBytes int) string {
-	clean, _ := segment.BoundedProtectedTextWithLimit(raw, maxBytes)
-	return clean
 }
 
 func collectToolGroups(entries []TrajectoryEntry) [][]int {
@@ -745,7 +741,7 @@ func CollectPriorContext(
 
 	var prevLabel *string
 	if strings.TrimSpace(best.PhaseContract.PhaseLabel) != "" {
-		s := SanitizeSingleLineText(best.PhaseContract.PhaseLabel, 256)
+		s := textguard.SanitizeSingleLine(best.PhaseContract.PhaseLabel, 256)
 		if s != "" {
 			prevLabel = &s
 		}
@@ -755,7 +751,7 @@ func CollectPriorContext(
 	var prevOpenLoops []string
 	if prevDigest != nil {
 		if prevDigest.Application.KeyInsight != nil {
-			s := SanitizeSingleLineText(*prevDigest.Application.KeyInsight, 512)
+			s := textguard.SanitizeSingleLine(*prevDigest.Application.KeyInsight, 512)
 			if s != "" {
 				prevInsight = &s
 			}
@@ -764,7 +760,7 @@ func CollectPriorContext(
 			if i >= 4 {
 				break
 			}
-			s := SanitizeSingleLineText(o.Label+": "+o.Value, 320)
+			s := textguard.SanitizeSingleLine(o.Label+": "+o.Value, 320)
 			if s != "" {
 				prevOpenLoops = append(prevOpenLoops, s)
 			}

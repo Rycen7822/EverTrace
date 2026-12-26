@@ -3,7 +3,6 @@ package search
 import (
 	"context"
 	"errors"
-	"slices"
 
 	"evertrace/core/codec"
 	"evertrace/core/model"
@@ -227,14 +226,7 @@ func searchCursorBindingHash(
 	intent SearchIntent,
 	pageSize int,
 ) ([32]byte, error) {
-	canonRefs := make([]string, 0, len(refs))
-	for _, r := range refs {
-		if r != "" {
-			canonRefs = append(canonRefs, r)
-		}
-	}
-	slices.Sort(canonRefs)
-	canonRefs = dedupSorted(canonRefs)
+	canonRefs := codec.DedupSortedStrings(refs)
 
 	payload := struct {
 		Scope    string                `json:"scope"`
@@ -308,17 +300,4 @@ func clampInt(v, lo, hi int) int {
 		return hi
 	}
 	return v
-}
-
-func dedupSorted(in []string) []string {
-	if len(in) <= 1 {
-		return in
-	}
-	out := in[:1]
-	for i := 1; i < len(in); i++ {
-		if in[i] != in[i-1] {
-			out = append(out, in[i])
-		}
-	}
-	return out
 }

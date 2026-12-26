@@ -24,15 +24,8 @@ import (
 
 type staticVitality struct {
 	mu       sync.Mutex
-	snap     VitalityOverlaySnapshot
 	weakHits []string
 	strong   []string
-}
-
-func (v *staticVitality) OverlaySnapshot() VitalityOverlaySnapshot {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.snap
 }
 
 func (v *staticVitality) RecordWeakHits(_ context.Context, kind string, ids []string, _ int64) error {
@@ -558,6 +551,15 @@ func TestZeroHitOnlyDormantFallbackAndVitalityRecording(t *testing.T) {
 			if _, err := tx.UpsertSearchDoc(d); err != nil {
 				return err
 			}
+			if err := tx.UpsertMemoryVitality(store.MemoryVitality{
+				ObjectKind:        "atom",
+				ObjectID:          atomID,
+				State:             "dormant",
+				FadeMultiplierBPS: 10_000,
+				UpdatedAtUS:       1_000,
+			}); err != nil {
+				return err
+			}
 		}
 		ev := store.SearchDoc{
 			DocID:                 "ev:1",
@@ -580,13 +582,12 @@ func TestZeroHitOnlyDormantFallbackAndVitalityRecording(t *testing.T) {
 		t.Fatalf("seed dormant: %v", err)
 	}
 
-	vit := &staticVitality{snap: VitalityOverlaySnapshot{DormantIDs: dormantIDs}}
+	vit := &staticVitality{}
 	cfg := config.DefaultConfig()
 	cfg.Search.FastCandidateLimit = 10
 	svc := &Service{
 		Store:            st,
 		Config:           &cfg,
-		Vitality:         vit,
 		VitalityRecorder: vit,
 	}
 
@@ -612,7 +613,7 @@ func TestZeroHitOnlyDormantFallbackAndVitalityRecording(t *testing.T) {
 	if len(vit.weakHits) != 0 {
 		t.Fatalf("dormant fallback must NOT record weak hits: %v", vit.weakHits)
 	}
-	if (&VitalitySearchOverlay{Mode: VitalityOnlyDormant, Overlay: vit.snap}).Allows(store.SearchDoc{
+	if (&VitalitySearchOverlay{Mode: VitalityOnlyDormant, Overlay: VitalityOverlaySnapshot{DormantIDs: dormantIDs}}).Allows(store.SearchDoc{
 		DocID:      "ev:match",
 		RowVariant: SearchEvidenceSurface,
 		Text:       "dormant memory item",

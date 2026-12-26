@@ -109,94 +109,49 @@ func isProposalReadableTx(rx *store.ReadTx, row *store.Proposal, p *model.Revisi
 	return true, nil
 }
 
-func lookupAtomByRef(rx *store.ReadTx, revOrID string) (*store.Atom, *model.Atom, error) {
-	row, err := rx.GetAtomByRef(revOrID)
+func lookupModel[Model, Row any](
+	ref string,
+	get func(string) (*Row, error),
+	payload func(*Row) string,
+) (*Row, *Model, error) {
+	row, err := get(ref)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return nil, nil, nil
 		}
 		return nil, nil, err
 	}
-	var a model.Atom
-	if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &a); err != nil {
+	var m Model
+	if err := codec.UnmarshalStrict([]byte(payload(row)), &m); err != nil {
 		return nil, nil, err
 	}
-	return row, &a, nil
+	return row, &m, nil
 }
 
-func lookupProcedureByRef(rx *store.ReadTx, revOrID string) (*store.Procedure, *model.ProcedureRevision, error) {
-	row, err := rx.GetProcedureByRef(revOrID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil, nil
-		}
-		return nil, nil, err
-	}
-	var pr model.ProcedureRevision
-	if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &pr); err != nil {
-		return nil, nil, err
-	}
-	return row, &pr, nil
+func lookupAtomByRef(rx *store.ReadTx, ref string) (*store.Atom, *model.Atom, error) {
+	return lookupModel[model.Atom](ref, rx.GetAtomByRef, func(r *store.Atom) string { return r.PayloadJSON })
 }
 
-func lookupWorkEpisodeByRef(rx *store.ReadTx, revOrID string) (*store.WorkEpisode, *model.WorkEpisode, error) {
-	row, err := rx.GetWorkEpisodeByRef(revOrID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil, nil
-		}
-		return nil, nil, err
-	}
-	var ep model.WorkEpisode
-	if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &ep); err != nil {
-		return nil, nil, err
-	}
-	return row, &ep, nil
+func lookupProcedureByRef(rx *store.ReadTx, ref string) (*store.Procedure, *model.ProcedureRevision, error) {
+	return lookupModel[model.ProcedureRevision](ref, rx.GetProcedureByRef, func(r *store.Procedure) string { return r.PayloadJSON })
 }
 
-func lookupDigestByID(rx *store.ReadTx, digestID string) (*store.SemanticDigest, *model.SemanticDigest, error) {
-	row, err := rx.GetSemanticDigestByID(digestID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil, nil
-		}
-		return nil, nil, err
-	}
-	var d model.SemanticDigest
-	if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &d); err != nil {
-		return nil, nil, err
-	}
-	return row, &d, nil
+func lookupWorkEpisodeByRef(rx *store.ReadTx, ref string) (*store.WorkEpisode, *model.WorkEpisode, error) {
+	return lookupModel[model.WorkEpisode](ref, rx.GetWorkEpisodeByRef, func(r *store.WorkEpisode) string { return r.PayloadJSON })
 }
 
-func lookupProposalByRef(rx *store.ReadTx, revOrID string) (*store.Proposal, *model.RevisionProposal, error) {
-	row, err := rx.GetProposalByRef(revOrID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil, nil
-		}
-		return nil, nil, err
-	}
-	var p model.RevisionProposal
-	if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &p); err != nil {
-		return nil, nil, err
-	}
-	return row, &p, nil
+func lookupDigestByID(rx *store.ReadTx, id string) (*store.SemanticDigest, *model.SemanticDigest, error) {
+	return lookupModel[model.SemanticDigest](id, rx.GetSemanticDigestByID, func(r *store.SemanticDigest) string { return r.PayloadJSON })
 }
 
-func lookupCoreMembershipByRef(rx *store.ReadTx, revOrID string) (*store.CoreMembership, *governance.ReviewCoreMembership, error) {
-	row, err := rx.GetCoreMembershipByRef(revOrID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil, nil
-		}
-		return nil, nil, err
-	}
-	var cm governance.ReviewCoreMembership
-	if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &cm); err != nil {
-		return nil, nil, err
-	}
-	return row, &cm, nil
+func lookupProposalByRef(rx *store.ReadTx, ref string) (*store.Proposal, *model.RevisionProposal, error) {
+	return lookupModel[model.RevisionProposal](ref, rx.GetProposalByRef, func(r *store.Proposal) string { return r.PayloadJSON })
+}
+
+func lookupCoreMembershipByRef(rx *store.ReadTx, ref string) (*store.CoreMembership, *governance.ReviewCoreMembership, error) {
+	return lookupModel[governance.ReviewCoreMembership](
+		ref, rx.GetCoreMembershipByRef, func(r *store.CoreMembership) string { return r.PayloadJSON },
+	)
 }
 
 func lookupSourceRecord(rx *store.ReadTx, ref, rev string) (*store.SourceRecord, error) {

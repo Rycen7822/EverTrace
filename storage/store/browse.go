@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -178,7 +179,7 @@ func (r *ReadTx) ListWorktreeLinkedTaskIDs(worktreeID string) ([]string, error) 
 	if tErr != nil {
 		return nil, tErr
 	}
-	return sortedMapKeys(taskSet), nil
+	return sortedKeys(taskSet), nil
 }
 
 func ResolveTaskControllingRepos(r Reader, taskID string) ([]string, error) {
@@ -1251,13 +1252,17 @@ func (r *ReadTx) ListOverviewWorkQuery(q OverviewWorkQuery) (*OverviewWorkResult
 		}
 	}
 
+	epIDs := make([]string, 0, len(openEps))
+	for _, ep := range openEps {
+		epIDs = append(epIDs, ep.EpisodeID)
+	}
+	runsByEp, err := r.getLatestDerivationRuns(epIDs)
+	if err != nil {
+		return nil, err
+	}
 	items := make([]OverviewWorkItem, 0, len(openEps))
 	for _, ep := range openEps {
-		lastRun, err := r.getLatestDerivationRun(ep.EpisodeID)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, OverviewWorkItem{Episode: ep, LastRun: lastRun})
+		items = append(items, OverviewWorkItem{Episode: ep, LastRun: runsByEp[ep.EpisodeID]})
 	}
 	return &OverviewWorkResult{
 		Items:         items,
@@ -1267,35 +1272,49 @@ func (r *ReadTx) ListOverviewWorkQuery(q OverviewWorkQuery) (*OverviewWorkResult
 	}, nil
 }
 
-func (r *ReadTx) getLatestDerivationRun(episodeID string) (*DerivationRun, error) {
-	run, err := queryOne(r.conn, `
-		SELECT derivation_run_id, episode_id, episode_revision_id, to_watermark, status,
-		       fingerprint, created_at_us, updated_seq, usage_json, payload_json
-		FROM derivation_runs
-		WHERE episode_id = ?
-		ORDER BY created_at_us DESC, derivation_run_id DESC
-		LIMIT 1
-	`, func(stmt *sqlite3.Stmt) (DerivationRun, error) {
-		return DerivationRun{
-			DerivationRunID:   stmt.ColumnText(0),
-			EpisodeID:         scanNullText(stmt, 1),
-			EpisodeRevisionID: scanNullText(stmt, 2),
-			ToWatermark:       stmt.ColumnInt64(3),
-			Status:            stmt.ColumnText(4),
-			Fingerprint:       scanNullBlob(stmt, 5),
-			CreatedAtUS:       stmt.ColumnInt64(6),
-			UpdatedSeq:        stmt.ColumnInt64(7),
-			UsageJSON:         stmt.ColumnText(8),
-			PayloadJSON:       stmt.ColumnText(9),
-		}, nil
-	}, episodeID)
-	if err != nil {
-		if err == ErrNotFound {
-			return nil, nil
-		}
-		return nil, err
+func (r *ReadTx) getLatestDerivationRuns(episodeIDs []string) (map[string]*DerivationRun, error) {
+	unique := uniqueStrings(episodeIDs)
+	out := make(map[string]*DerivationRun, len(unique))
+	if len(unique) == 0 {
+		return out, nil
 	}
-	return &run, nil
+	err := forEachChunk(unique, scopeBatchSize, func(chunk []string) error {
+		q := `
+			SELECT derivation_run_id, episode_id, episode_revision_id, to_watermark, status,
+			       fingerprint, created_at_us, updated_seq, usage_json, payload_json
+			FROM (
+				SELECT derivation_run_id, episode_id, episode_revision_id, to_watermark, status,
+				       fingerprint, created_at_us, updated_seq, usage_json, payload_json,
+				       ROW_NUMBER() OVER (
+				           PARTITION BY episode_id
+				           ORDER BY created_at_us DESC, derivation_run_id DESC
+				       ) AS rn
+				FROM derivation_runs
+				WHERE episode_id IN (` + placeholders(len(chunk)) + `)
+			)
+			WHERE rn = 1
+		`
+		return forEachRow(r.conn, q, func(stmt *sqlite3.Stmt) error {
+			run := DerivationRun{
+				DerivationRunID:   stmt.ColumnText(0),
+				EpisodeID:         scanNullText(stmt, 1),
+				EpisodeRevisionID: scanNullText(stmt, 2),
+				ToWatermark:       stmt.ColumnInt64(3),
+				Status:            stmt.ColumnText(4),
+				Fingerprint:       scanNullBlob(stmt, 5),
+				CreatedAtUS:       stmt.ColumnInt64(6),
+				UpdatedSeq:        stmt.ColumnInt64(7),
+				UsageJSON:         stmt.ColumnText(8),
+				PayloadJSON:       stmt.ColumnText(9),
+			}
+			if run.EpisodeID != nil {
+				cp := run
+				out[*run.EpisodeID] = &cp
+			}
+			return nil
+		}, stringsToAny(chunk)...)
+	})
+	return out, err
 }
 
 type RevisionCursor struct {
@@ -1421,24 +1440,43 @@ func (r *ReadTx) collectReadableRevisions(kind, objectID string) ([]RevisionItem
 	return all, nil
 }
 
-func (r *ReadTx) CountReadableRevisions(kind, objectID string) (int64, error) {
-	all, err := r.collectReadableRevisions(kind, objectID)
-	if err != nil {
-		return 0, err
+func (r *ReadTx) ListRevisionsWithTotal(
+	ctx context.Context,
+	kind, objectID string,
+	after *RevisionCursor,
+	limit int,
+) ([]RevisionItem, int64, bool, error) {
+	if ctx == nil {
+		ctx = r.ctx
 	}
-	return int64(len(all)), nil
-}
+	restore, err := bindReaderCtx(ctx, r)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer restore()
 
-func (r *ReadTx) ListRevisions(kind, objectID string, after *RevisionCursor, limit int) ([]RevisionItem, bool, error) {
 	if limit <= 0 {
 		limit = 64
 	}
 	all, err := r.collectReadableRevisions(kind, objectID)
 	if err != nil {
-		return nil, false, err
+		return nil, 0, false, err
 	}
-
-	return sliceAfterCursor(all, after != nil, func(item RevisionItem) bool {
+	items, hasMore, err := sliceAfterCursor(all, after != nil, func(item RevisionItem) bool {
 		return item.UpdatedSeq == after.UpdatedSeq && item.RevisionID == after.RevisionID
 	}, limit, "revision cursor not found")
+	if err != nil {
+		return nil, 0, false, err
+	}
+	return items, int64(len(all)), hasMore, nil
+}
+
+func (r *ReadTx) CountReadableRevisions(kind, objectID string) (int64, error) {
+	_, total, _, err := r.ListRevisionsWithTotal(r.ctx, kind, objectID, nil, 1)
+	return total, err
+}
+
+func (r *ReadTx) ListRevisions(kind, objectID string, after *RevisionCursor, limit int) ([]RevisionItem, bool, error) {
+	items, _, hasMore, err := r.ListRevisionsWithTotal(r.ctx, kind, objectID, after, limit)
+	return items, hasMore, err
 }

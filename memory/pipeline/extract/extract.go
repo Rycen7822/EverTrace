@@ -148,17 +148,24 @@ func ParseDigestID(job store.Job) (model.SemanticDigestID, bool) {
 }
 
 func CheckRefsChunked(ctx context.Context, refs []string, admit RefsAdmissionFunc) error {
+	return CheckRefsChunkedWithSize(ctx, refs, AdmissionChunkSize, admit)
+}
+
+func CheckRefsChunkedWithSize(ctx context.Context, refs []string, chunkSize int, admit RefsAdmissionFunc) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if admit == nil || len(refs) == 0 {
 		return nil
 	}
-	for start := 0; start < len(refs); start += AdmissionChunkSize {
+	if chunkSize <= 0 {
+		chunkSize = AdmissionChunkSize
+	}
+	for start := 0; start < len(refs); start += chunkSize {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		end := min(start+AdmissionChunkSize, len(refs))
+		end := min(start+chunkSize, len(refs))
 		chunk := slices.Clone(refs[start:end])
 		if err := admit(ctx, chunk); err != nil {
 			return err
@@ -204,7 +211,7 @@ func EpisodeEventTimeUS(r store.Reader, digest model.SemanticDigest, occurredAtU
 	found := false
 	for start := 0; start < len(obsIDs); start += 64 {
 		chunk := obsIDs[start:min(start+64, len(obsIDs))]
-		args := stringsToAny(chunk)
+		args := StringsToAny(chunk)
 		val, err := sqlite.QueryOne(r.Conn(),
 			`SELECT MAX(event_time_us) FROM source_records WHERE source_observation_id IN (`+sqlite.Placeholders(len(chunk))+`)`,
 			func(stmt *sqlite3.Stmt) (*int64, error) { return sqlite.ScanNullInt64(stmt, 0), nil },
@@ -297,7 +304,7 @@ func PlanJobsTx(
 	if err != nil {
 		return nil, err
 	}
-	covered, err := loadCoveredJobKeys(r, Kind, effectiveConfigHash)
+	covered, err := LoadCoveredJobKeys(r, Kind, effectiveConfigHash)
 	if err != nil {
 		return nil, err
 	}
@@ -336,23 +343,10 @@ func PlanJobsTx(
 			if wm == 0 {
 				wm = 1
 			}
-			mCopy := modelID
-			planned = append(planned, store.Job{
-				JobID:             model.NewJobID().String(),
-				IdempotencyKey:    key,
-				Kind:              Kind,
-				TargetRevision:    ep.RevisionID.String(),
-				TargetWatermark:   int64(wm),
-				TargetGeneration:  int64(ep.RevisionGeneration),
-				AlgorithmRevision: Kind,
-				ModelID:           &mCopy,
-				Priority:          Priority,
-				State:             "queued",
-				Attempt:           1,
-				ConfigHash:        effectiveConfigHash,
-				BudgetJSON:        budgetJSON,
-				OccurredAtUS:      nowUS,
-			})
+			planned = append(planned, NewQueuedJob(
+				key, Kind, ep.RevisionID.String(), int64(wm), int64(ep.RevisionGeneration),
+				Priority, modelID, effectiveConfigHash, budgetJSON, nowUS,
+			))
 			if len(planned) >= limit {
 				return planned, nil
 			}
@@ -455,13 +449,7 @@ func (s *Service) Execute(
 
 		semanticRankMaps, err := s.semanticCandidateRanks(ctx, cfg.Embedding, repoID, preparedDrafts, pool, checkAll)
 		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return Outcome{Usage: totalUsage}, err
-			}
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return Outcome{Usage: totalUsage}, ctxErr
-			}
-			return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
+			return Outcome{Usage: totalUsage}, ClassifyGateError(ctx, err)
 		}
 		if err := ctx.Err(); err != nil {
 			return Outcome{Usage: totalUsage}, err
@@ -490,13 +478,7 @@ func (s *Service) Execute(
 				return CheckAccess(callCtx, s.store, reconcileAccess, admit)
 			}
 			if err := checkReconcile(ctx); err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return Outcome{Usage: totalUsage}, err
-				}
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return Outcome{Usage: totalUsage}, ctxErr
-				}
-				return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
+				return Outcome{Usage: totalUsage}, ClassifyGateError(ctx, err)
 			}
 			recMaxOut := min(maxOut, ReconcileMaxOutputTokens)
 			recOut, recUsage, err := s.client.ReconcileAssets(ctx, llm.AssetReconcileInput{
@@ -513,7 +495,7 @@ func (s *Service) Execute(
 				if !errors.Is(err, llm.ErrSchema) {
 					slog.Warn("asset reconcile failed with retryable error; aborting write to prevent duplicates",
 						"digest", digestID, "error", err)
-					return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
+					return Outcome{Usage: totalUsage}, WrapBaseConflict(err)
 				}
 				reconcileFailed = true
 				slog.Warn("asset reconcile returned invalid schema; using conservative fallback",
@@ -529,13 +511,7 @@ func (s *Service) Execute(
 		return Outcome{Usage: totalUsage}, err
 	}
 	if err := checkAll(ctx); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return Outcome{Usage: totalUsage}, err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return Outcome{Usage: totalUsage}, ctxErr
-		}
-		return Outcome{Usage: totalUsage}, wrapBaseConflict(err)
+		return Outcome{Usage: totalUsage}, ClassifyGateError(ctx, err)
 	}
 
 	var (
@@ -544,29 +520,7 @@ func (s *Service) Execute(
 		corroboratedProposals []CorroboratedProposal
 		resultRef             string
 	)
-	if err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := tx.JobLeaseMatches(job)
-		if err != nil {
-			return err
-		}
-		if !leaseOK {
-			return ErrBaseConflict
-		}
-		stillCurrent, err := IsCurrentTx(tx, job)
-		if err != nil {
-			return err
-		}
-		if !stillCurrent {
-			return ErrBaseConflict
-		}
-		blocked, err := AccessBlockedInDB(tx, baseAccess)
-		if err != nil {
-			return err
-		}
-		if blocked {
-			return ErrBaseConflict
-		}
-
+	if err := CommitGuardedJob(ctx, s.store, job, IsCurrentTx, baseAccess, occurredAtUS, func(tx *store.Tx) (string, error) {
 		if len(preparedDrafts) > 0 {
 			candRefSet := make(map[string]struct{})
 			for _, d := range preparedDrafts {
@@ -577,12 +531,12 @@ func (s *Service) Execute(
 			candRefs := slices.Sorted(maps.Keys(candRefSet))
 			delAdmission, err := LoadDeletionAdmission(tx, candRefs)
 			if err != nil {
-				return err
+				return "", err
 			}
 			emitter := NewProposalEmitter(tx, delAdmission, occurredAtUS, Kind, []string{digestID.String()})
 			planRes, err := ApplyReconcilePlan(emitter, preparedDrafts, offered, reconcileOps, reconcileFailed, episodeTimeUS)
 			if err != nil {
-				return err
+				return "", err
 			}
 			createdProposals = planRes.AppliedCount
 			corroboratedAtoms = planRes.CorroboratedAtoms
@@ -590,9 +544,7 @@ func (s *Service) Execute(
 		}
 
 		resultRef = fmt.Sprintf("%s:%d", digestID, createdProposals)
-		terminal := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
-		terminal.OccurredAtUS = occurredAtUS
-		return tx.UpsertJob(terminal)
+		return resultRef, nil
 	}); err != nil {
 		return Outcome{Usage: totalUsage}, err
 	}
@@ -616,16 +568,99 @@ func extendAccessWithCandidates(base AccessCheckInput, offered [][]RankedCandida
 	return AccessCheckInput{
 		RepoIDs:     base.RepoIDs,
 		WorktreeIDs: base.WorktreeIDs,
-		DBRefs:      sortedUniqueStrings(refs),
+		DBRefs:      SortedUniqueStrings(refs),
 		AdmitRefs:   base.AdmitRefs,
 	}
 }
 
-func wrapBaseConflict(err error) error {
+func WrapBaseConflict(err error) error {
 	if errors.Is(err, ErrBaseConflict) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrBaseConflict, err)
+}
+
+func ClassifyGateError(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return WrapBaseConflict(err)
+}
+
+func UpsertSucceededJob(tx *store.Tx, job store.Job, occurredAtUS int64, resultRef string) error {
+	terminal := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
+	terminal.OccurredAtUS = occurredAtUS
+	terminal.UpdatedSeq = tx.Seq()
+	return tx.UpsertJob(terminal)
+}
+
+func CommitGuardedJob(
+	ctx context.Context,
+	st *store.Store,
+	job store.Job,
+	isCurrent func(store.Reader, store.Job) (bool, error),
+	access AccessCheckInput,
+	occurredAtUS int64,
+	body func(*store.Tx) (string, error),
+) error {
+	return st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		leaseOK, err := tx.JobLeaseMatches(job)
+		if err != nil {
+			return err
+		}
+		if !leaseOK {
+			return ErrBaseConflict
+		}
+		stillCurrent, err := isCurrent(tx, job)
+		if err != nil {
+			return err
+		}
+		if !stillCurrent {
+			return ErrBaseConflict
+		}
+		blocked, err := AccessBlockedInDB(tx, access)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			return ErrBaseConflict
+		}
+		resultRef, err := body(tx)
+		if err != nil {
+			return err
+		}
+		return UpsertSucceededJob(tx, job, occurredAtUS, resultRef)
+	})
+}
+
+func NewQueuedJob(
+	idempotencyKey, kind, targetRevision string,
+	targetWatermark, targetGeneration, priority int64,
+	modelID string,
+	cfgHash [32]byte,
+	budgetJSON string,
+	nowUS int64,
+) store.Job {
+	mCopy := modelID
+	return store.Job{
+		JobID:             model.NewJobID().String(),
+		IdempotencyKey:    idempotencyKey,
+		Kind:              kind,
+		TargetRevision:    targetRevision,
+		TargetWatermark:   targetWatermark,
+		TargetGeneration:  targetGeneration,
+		AlgorithmRevision: kind,
+		ModelID:           &mCopy,
+		Priority:          priority,
+		State:             "queued",
+		Attempt:           1,
+		ConfigHash:        cfgHash,
+		BudgetJSON:        budgetJSON,
+		OccurredAtUS:      nowUS,
+	}
 }
 
 func (s *Service) semanticCandidateRanks(
@@ -850,7 +885,7 @@ func loadSemanticDigestsMap(r store.Reader) (map[model.SemanticDigestID]model.Se
 	return out, nil
 }
 
-func loadCoveredJobKeys(r store.Reader, kind string, cfgHash [32]byte) (map[string]struct{}, error) {
+func LoadCoveredJobKeys(r store.Reader, kind string, cfgHash [32]byte) (map[string]struct{}, error) {
 	out := make(map[string]struct{})
 	err := sqlite.ForEach(r.Conn(),
 		`SELECT idempotency_key FROM jobs WHERE kind = ? AND config_hash = ?`,
@@ -892,16 +927,11 @@ func loadJSONRows[T any](r store.Reader, query string, args ...any) ([]T, error)
 	return out, err
 }
 
-func sortedUniqueStrings(in []string) []string {
-	if len(in) == 0 {
-		return []string{}
-	}
-	out := slices.Clone(in)
-	slices.Sort(out)
-	return slices.Compact(out)
+func SortedUniqueStrings(in []string) []string {
+	return codec.DedupSortedStrings(in)
 }
 
-func stringsToAny(in []string) []any {
+func StringsToAny(in []string) []any {
 	out := make([]any, len(in))
 	for i, s := range in {
 		out[i] = s

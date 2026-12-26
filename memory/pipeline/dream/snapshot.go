@@ -2,6 +2,7 @@ package dream
 
 import (
 	"evertrace/core/model"
+	"evertrace/memory/pipeline/extract"
 	"evertrace/storage/store"
 )
 
@@ -70,6 +71,7 @@ type repoSnapshot struct {
 	SourceByObs          map[string]sourceRecordInfo
 	SourceByReceipt      map[string]string
 	Deletions            []objectDeletionRow
+	DeletionSpecs        []extract.DeletionGuardSpec
 	DeletedExactRevs     map[model.RevisionID]struct{}
 	DeletedTargets       map[string]struct{}
 	SuppressionHashes    map[string]struct{}

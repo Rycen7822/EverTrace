@@ -9,7 +9,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -451,24 +450,9 @@ func (*Adapter) PlanInventory(
 		return plan, ErrInventoryParse
 	}
 
-	b := planBudgetState{
-		maxItems: 4096,
-		maxBytes: 2 * 1024 * 1024,
-	}
-	if budget != nil {
-		if budget.MaxItems > 0 {
-			b.maxItems = budget.MaxItems
-		}
-		if budget.MaxBytes > 0 {
-			b.maxBytes = budget.MaxBytes
-		}
-		b.deadline = budget.Deadline
-	}
-	if !b.deadline.IsZero() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithDeadline(ctx, b.deadline)
-		defer cancel()
-	}
+	b := adapter.NewPlanBudgetTracker(budget, 4096, 2*1024*1024, ErrInventoryBudget)
+	ctx, cancel := b.WithDeadline(ctx)
+	defer cancel()
 
 	configRoot, err := security.OpenExternalSource(req.HostConfigDir)
 	if err != nil {
@@ -482,8 +466,11 @@ func (*Adapter) PlanInventory(
 		return plan, nil
 	}
 	if cfgID != nil {
-		if !b.consumeItem() || !b.consumeBytes(cfgID.Size) {
-			return plan, ErrInventoryBudget
+		if err := b.ConsumeItem(ctx); err != nil {
+			return plan, err
+		}
+		if err := b.ConsumeBytes(cfgID.Size); err != nil {
+			return plan, err
 		}
 		cfgBytes, _, err := configRoot.ReadFileBounded(ctx, "config.toml", MaxTrustConfigBytes, security.LimitSingleFile)
 		if err != nil {
@@ -521,8 +508,8 @@ func (*Adapter) PlanInventory(
 	foundBoundary := false
 	for _, dir := range ancestors {
 		for _, marker := range sel.RootMarkers {
-			if !b.consumeItem() {
-				return plan, ErrInventoryBudget
+			if err := b.ConsumeItem(ctx); err != nil {
+				return plan, err
 			}
 			markerPath := filepath.Join(dir, marker)
 			plan.MarkerProofs = append(plan.MarkerProofs, adapter.MarkerProofSpec{
@@ -556,9 +543,13 @@ func (*Adapter) PlanInventory(
 		if dirRoot, err := security.OpenExternalSource(dir); err == nil {
 			if id, err := dirRoot.ProbeRegularFile(ctx, ".codex/config.toml"); err == nil && id != nil {
 				hasRepoCodexCfg = true
-				if !b.consumeItem() || !b.consumeBytes(id.Size) {
+				if err := b.ConsumeItem(ctx); err != nil {
 					_ = dirRoot.Close()
-					return plan, ErrInventoryBudget
+					return plan, err
+				}
+				if err := b.ConsumeBytes(id.Size); err != nil {
+					_ = dirRoot.Close()
+					return plan, err
 				}
 				raw, _, err := dirRoot.ReadFileBounded(ctx, ".codex/config.toml", MaxTrustConfigBytes, security.LimitSingleFile)
 				if err != nil {
@@ -622,36 +613,11 @@ func (*Adapter) PlanInventory(
 	return plan, nil
 }
 
-type planBudgetState struct {
-	maxItems int
-	maxBytes int64
-	deadline time.Time
-}
-
-func (b *planBudgetState) consumeItem() bool {
-	if !b.deadline.IsZero() && time.Now().After(b.deadline) {
-		return false
-	}
-	if b.maxItems <= 0 {
-		return false
-	}
-	b.maxItems--
-	return true
-}
-
-func (b *planBudgetState) consumeBytes(n int64) bool {
-	if n < 0 || n > b.maxBytes {
-		return false
-	}
-	b.maxBytes -= n
-	return true
-}
-
 func planCachedPlugin(
 	ctx context.Context,
 	hostConfigDir, pluginID string,
 	sel *FiniteSourceSelection,
-	b *planBudgetState,
+	b *adapter.PlanBudgetTracker,
 	plan *adapter.FiniteAssetPlan,
 ) (bool, error) {
 	name, marketplace, ok := strings.Cut(pluginID, "@")
@@ -676,14 +642,14 @@ func planCachedPlugin(
 	} else if !errors.Is(err, unix.ENOENT) {
 		return false, nil
 	} else {
-		entries, err := vRoot.ListDirectory(ctx, "", b.maxItems)
+		entries, err := vRoot.ListDirectory(ctx, "", b.RemainingItems())
 		if err != nil {
 			return false, nil
 		}
 		var verDirs []string
 		for _, e := range entries {
-			if !b.consumeItem() {
-				return false, ErrInventoryBudget
+			if err := b.ConsumeItem(ctx); err != nil {
+				return false, err
 			}
 			if e.Type == security.EntryDirectory && safeVersionDir(e.Name) {
 				verDirs = append(verDirs, e.Name)
@@ -703,8 +669,11 @@ func planCachedPlugin(
 	defer pRoot.Close()
 
 	if apID, err := pRoot.ProbeRegularFile(ctx, "plugin.json"); err == nil && apID != nil {
-		if !b.consumeItem() || !b.consumeBytes(apID.Size) {
-			return false, ErrInventoryBudget
+		if err := b.ConsumeItem(ctx); err != nil {
+			return false, err
+		}
+		if err := b.ConsumeBytes(apID.Size); err != nil {
+			return false, err
 		}
 		apBytes, _, err := pRoot.ReadFileBounded(ctx, "plugin.json", MaxTrustConfigBytes, security.LimitSingleFile)
 		if err != nil {
@@ -722,8 +691,11 @@ func planCachedPlugin(
 	if err != nil || manID == nil {
 		return false, nil
 	}
-	if !b.consumeItem() || !b.consumeBytes(manID.Size) {
-		return false, ErrInventoryBudget
+	if err := b.ConsumeItem(ctx); err != nil {
+		return false, err
+	}
+	if err := b.ConsumeBytes(manID.Size); err != nil {
+		return false, err
 	}
 	manBytes, _, err := pRoot.ReadFileBounded(ctx, ".codex-plugin/plugin.json", MaxTrustConfigBytes, security.LimitSingleFile)
 	if err != nil {
@@ -769,7 +741,7 @@ func collectSkillAssets(
 	ctx context.Context,
 	skillRoot, scope string,
 	sel *FiniteSourceSelection,
-	b *planBudgetState,
+	b *adapter.PlanBudgetTracker,
 	plan *adapter.FiniteAssetPlan,
 ) error {
 	var st unix.Stat_t
@@ -788,46 +760,37 @@ func collectSkillAssets(
 	}
 	defer root.Close()
 
-	var walk func(rel string, depth int) error
-	walk = func(rel string, depth int) error {
-		entries, err := root.ListDirectory(ctx, rel, b.maxItems)
-		if err != nil {
-			return err
-		}
-		for _, e := range entries {
-			if !b.consumeItem() {
+	return adapter.WalkConfinedDir(ctx, root, b, adapter.ConfinedWalkOptions{
+		PageSize: 256,
+		OnListErr: func(err error) error {
+			if errors.Is(err, security.ErrDeadline) || errors.Is(err, security.ErrLimitExceeded) {
 				return ErrInventoryBudget
 			}
-			childRel := e.Name
-			if rel != "" {
-				childRel = rel + "/" + e.Name
+			return err
+		},
+	}, func(childRel string, depth int, e security.DirectoryEntry) (bool, error) {
+		switch e.Type {
+		case security.EntryDirectory:
+			if depth >= MaxSkillDepth {
+				return false, ErrInventoryBudget
 			}
-			switch e.Type {
-			case security.EntryDirectory:
-				if depth >= MaxSkillDepth {
-					return ErrInventoryBudget
-				}
-				if err := walk(childRel, depth+1); err != nil {
-					return err
-				}
-			case security.EntryFile:
-				if e.Name == "SKILL.md" {
-					absPath := filepath.Join(skillRoot, filepath.FromSlash(childRel))
-					fallback := filepath.Base(filepath.Dir(absPath))
-					if sel.SkillEnabled(absPath, fallback) {
-						plan.Assets = append(plan.Assets, adapter.PlannedAsset{
-							Kind:    adapter.AssetKindSkill,
-							RootDir: skillRoot,
-							RelPath: childRel,
-							Scope:   scope,
-						})
-					}
+			return true, nil
+		case security.EntryFile:
+			if e.Name == "SKILL.md" {
+				absPath := filepath.Join(skillRoot, filepath.FromSlash(childRel))
+				fallback := filepath.Base(filepath.Dir(absPath))
+				if sel.SkillEnabled(absPath, fallback) {
+					plan.Assets = append(plan.Assets, adapter.PlannedAsset{
+						Kind:    adapter.AssetKindSkill,
+						RootDir: skillRoot,
+						RelPath: childRel,
+						Scope:   scope,
+					})
 				}
 			}
 		}
-		return nil
-	}
-	return walk("", 0)
+		return false, nil
+	})
 }
 
 func collectAncestors(cwd, worktreeRoot string) []string {

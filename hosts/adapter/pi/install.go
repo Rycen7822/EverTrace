@@ -691,22 +691,19 @@ func stringSliceField(obj map[string]any, key string) ([]string, bool) {
 }
 
 func decodeJSONObject(data []byte) (map[string]any, error) {
-	if !utf8.Valid(data) {
+	fields, err := jsonscan.DecodeExactJSONObject(data)
+	if err != nil {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	var root any
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if err := dec.Decode(&root); err != nil {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	var trailing any
-	if dec.Decode(&trailing) == nil {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	obj, ok := root.(map[string]any)
-	if !ok {
-		return nil, adapter.ErrInstallInvalidType
+	obj := make(map[string]any, len(fields))
+	for k, raw := range fields {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			return nil, adapter.ErrInstallInvalidType
+		}
+		obj[k] = v
 	}
 	return obj, nil
 }

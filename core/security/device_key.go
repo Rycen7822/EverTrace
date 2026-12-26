@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"evertrace/core/canonical"
 	"golang.org/x/sys/unix"
 )
 
@@ -96,8 +97,7 @@ func (k *DeviceKey) Equal(other *DeviceKey) bool {
 }
 
 func (k *DeviceKey) HMAC(domain string, msg []byte) [32]byte {
-	encoded := etc1EncodeBytes(domain, 1, msg)
-	return hmacSHA256Raw(k.bytes[:], encoded)
+	return k.hmacValue(domain, 1, canonical.Bytes(msg))
 }
 
 func (k *DeviceKey) Verify(domain string, msg, mac []byte) bool {
@@ -108,8 +108,12 @@ func (k *DeviceKey) Verify(domain string, msg, mac []byte) bool {
 	return hmac.Equal(expected[:], mac)
 }
 
-func (k *DeviceKey) hmacEncoded(encoded []byte) [32]byte {
-	return hmacSHA256Raw(k.bytes[:], encoded)
+func (k *DeviceKey) hmacValue(domain string, version uint32, val canonical.Value) [32]byte {
+	mac, err := canonical.HMACSHA256(k.bytes[:], domain, version, val)
+	if err != nil {
+		panic(err)
+	}
+	return mac
 }
 
 func RecoveryPathToken(input []byte, key *DeviceKey) [32]byte {

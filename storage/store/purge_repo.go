@@ -574,35 +574,8 @@ func applyRepositoryPurgeInConn(
 	ownedContractSuccessors := uniqueStrings(concatSlices(
 		fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs, fullyDeletedCoreMemIDs, coreMemRevIDs,
 	))
-	var ownedContractIDs []string
-	if err := forEachChunk(ownedContractSuccessors, 256, func(chunk []string) error {
-		rows, err := queryStringColumn(conn, `
-			SELECT support_contract_revision_id FROM support_contracts
-			WHERE successor_ref IN (`+placeholders(len(chunk))+`)
-		`, stringsToAny(chunk)...)
-		if err != nil {
-			return err
-		}
-		ownedContractIDs = append(ownedContractIDs, rows...)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	if err := forEachChunk(coreMemSCRefs, 256, func(chunk []string) error {
-		rows, err := queryStringColumn(conn, `
-			SELECT support_contract_revision_id FROM support_contracts
-			WHERE support_contract_revision_id IN (`+placeholders(len(chunk))+`)
-		`, stringsToAny(chunk)...)
-		if err != nil {
-			return err
-		}
-		ownedContractIDs = append(ownedContractIDs, rows...)
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	ownedContractIDs = uniqueStrings(ownedContractIDs)
-	if err := deleteByIn(conn, "support_contracts", "support_contract_revision_id", ownedContractIDs); err != nil {
+	ownedContractIDs, err := deleteOwnedSupportContracts(conn, ownedContractSuccessors, coreMemSCRefs)
+	if err != nil {
 		return nil, err
 	}
 
@@ -650,17 +623,19 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 
-	if err := forEachChunk(fullyDeletedAtomIDs, 256, func(chunk []string) error {
-		q := `DELETE FROM memory_vitality WHERE object_kind = 'atom' AND object_id IN (` + placeholders(len(chunk)) + `)`
-		return execSQL(conn, q, stringsToAny(chunk)...)
-	}); err != nil {
-		return nil, err
-	}
-	if err := forEachChunk(fullyDeletedProcIDs, 256, func(chunk []string) error {
-		q := `DELETE FROM memory_vitality WHERE object_kind = 'procedure' AND object_id IN (` + placeholders(len(chunk)) + `)`
-		return execSQL(conn, q, stringsToAny(chunk)...)
-	}); err != nil {
-		return nil, err
+	for _, mv := range []struct {
+		kind string
+		ids  []string
+	}{
+		{"atom", fullyDeletedAtomIDs},
+		{"procedure", fullyDeletedProcIDs},
+	} {
+		if err := forEachChunk(mv.ids, 256, func(chunk []string) error {
+			q := `DELETE FROM memory_vitality WHERE object_kind = ? AND object_id IN (` + placeholders(len(chunk)) + `)`
+			return execSQL(conn, q, append([]any{mv.kind}, stringsToAny(chunk)...)...)
+		}); err != nil {
+			return nil, err
+		}
 	}
 	negPairIDs := uniqueStrings(concatSlices(fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs))
 	if err := forEachChunk(negPairIDs, 64, func(chunk []string) error {
@@ -692,11 +667,7 @@ func applyRepositoryPurgeInConn(
 		fullyDeletedAtomIDs, atomRevIDs, fullyDeletedProcIDs, procRevIDs,
 		fullyDeletedPropIDs, propRevIDs, fullyDeletedCoreMemIDs, coreMemRevIDs, ownedContractIDs,
 	))
-	if err := forEachChunk(allClosedIDs, 256, func(chunk []string) error {
-		ph := placeholders(len(chunk))
-		cArgs := append(stringsToAny(chunk), stringsToAny(chunk)...)
-		return execSQL(conn, `DELETE FROM relations WHERE source_id IN (`+ph+`) OR target_id IN (`+ph+`)`, cArgs...)
-	}); err != nil {
+	if err := deleteRelationsByIDs(conn, allClosedIDs); err != nil {
 		return nil, err
 	}
 
@@ -725,19 +696,11 @@ func applyRepositoryPurgeInConn(
 		surfDocIDs = append(surfDocIDs, "surf:"+obsID)
 	}
 	searchClosedIDs := uniqueStrings(concatSlices(allClosedIDs, surfDocIDs))
-	if err := forEachChunk(searchClosedIDs, 100, func(chunk []string) error {
-		ph := placeholders(len(chunk))
-		cArgs := stringsToAny(chunk)
-		args := make([]any, 0, len(cArgs)*3)
-		args = append(args, cArgs...)
-		args = append(args, cArgs...)
-		args = append(args, cArgs...)
-		n, err := deleteSearchDocsConnWhere(conn, `doc_id IN (`+ph+`) OR candidate_id IN (`+ph+`) OR source_ref IN (`+ph+`)`, args)
-		deletedDocs += n
-		return err
-	}); err != nil {
+	nDocs, err := deleteSearchDocsByIDs(conn, searchClosedIDs)
+	if err != nil {
 		return nil, err
 	}
+	deletedDocs += nDocs
 
 	revokedJSON := fmt.Sprintf(`{"reason":"revoked","repository_id":%q}`, repoID)
 	revokedCount := 0

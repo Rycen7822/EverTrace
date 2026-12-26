@@ -254,29 +254,12 @@ func (c *dynamicRerankClient) TopN() uint8 {
 	return 0
 }
 
-type daemonVitalityOverlay struct {
-	overlay *forgetting.VitalityOverlay
-}
-
-var _ search.VitalityOverlay = (*daemonVitalityOverlay)(nil)
-
-func (v *daemonVitalityOverlay) OverlaySnapshot() search.VitalityOverlaySnapshot {
-	if v == nil || v.overlay == nil {
-		return search.VitalityOverlaySnapshot{}
-	}
-	snap := v.overlay.Snapshot()
-	return search.VitalityOverlaySnapshot{
-		DormantIDs: snap.DormantIDs,
-		FadeBps:    snap.FadeBps,
-	}
-}
-
 func governanceRerankFunc(
 	rc *dynamicRerankClient,
 	cfgMgr *config.Manager,
 	clkFn func() time.Time,
 ) ops.RerankFunc {
-	clk := funcClock{fn: clkFn}
+	clk := llm.FuncClock(clkFn)
 	return func(
 		ctx context.Context,
 		protectedQuery string,
@@ -474,19 +457,4 @@ func storeBundleToRecovery(b *store.RecoveryBundle) (recovery.BundleRecord, erro
 		MetadataJSON:     b.MetadataJSON,
 		PayloadZstd:      b.PayloadZstd,
 	}, nil
-}
-
-type funcClock struct {
-	fn func() time.Time
-}
-
-func (c funcClock) Now() time.Time {
-	if c.fn == nil {
-		return time.Now()
-	}
-	return c.fn()
-}
-
-func (c funcClock) NowUS() int64 {
-	return c.Now().UnixMicro()
 }

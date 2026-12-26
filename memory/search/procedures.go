@@ -39,7 +39,7 @@ func (s *Service) routeOrMatchProcedures(
 		ex        exclusionChecker
 	)
 	rxErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
-		freshVit, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality)
+		freshVit, vErr := LoadVitalityOverlayFromDB(rx)
 		if vErr != nil {
 			return vErr
 		}

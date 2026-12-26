@@ -3,9 +3,7 @@ package search
 import (
 	"context"
 	"errors"
-	"strings"
 	"time"
-	"unicode/utf8"
 
 	"evertrace/core/config"
 	"evertrace/core/model"
@@ -682,10 +680,6 @@ type VitalityOverlaySnapshot struct {
 	FadeBps    map[string]uint16
 }
 
-type VitalityOverlay interface {
-	OverlaySnapshot() VitalityOverlaySnapshot
-}
-
 type VitalityRecorder interface {
 	RecordWeakHits(ctx context.Context, kind string, ids []string, nowUS int64) error
 	RecordStrongUse(ctx context.Context, kind, id string, wakeDormant bool, nowUS int64) error
@@ -709,8 +703,13 @@ type ProcedureRouter interface {
 // ErrDeadlineExhausted on deadline expiry rather than reporting rows as blocked.
 type ReadAuthorizer interface {
 	BlockedRepositories(ctx context.Context, r *store.ReadTx, repoIDs []model.RepositoryID) (map[model.RepositoryID]struct{}, error)
-	AuthorizeCandidates(ctx context.Context, r *store.ReadTx, repoCtx *model.RepositoryID, candidates []SearchCandidate) (authorized []SearchCandidate, blockedIDs map[string]struct{}, err error)
-	AuthorizeObject(ctx context.Context, r *store.ReadTx, repoCtx *model.RepositoryID, objectKind, objectID, revisionID string, docRepoID *string) (bool, error)
+	AuthorizeCandidates(
+		ctx context.Context, r *store.ReadTx, repoCtx *model.RepositoryID, candidates []SearchCandidate,
+	) (authorized []SearchCandidate, blockedIDs map[string]struct{}, err error)
+	AuthorizeObject(
+		ctx context.Context, r *store.ReadTx, repoCtx *model.RepositoryID,
+		objectKind, objectID, revisionID string, docRepoID *string,
+	) (bool, error)
 }
 
 func estimateTokens(text string) uint32 {
@@ -726,27 +725,4 @@ func estimateTokensLen(n int) uint32 {
 		return 1
 	}
 	return uint32(v)
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 {
-		return ""
-	}
-	if len(s) <= maxBytes {
-		return s
-	}
-	end := maxBytes
-	for end > 0 && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[:end]
-}
-
-func truncateUTF8Snippet(s string, maxBytes int) string {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) <= maxBytes {
-		return trimmed
-	}
-	prefix := strings.TrimRight(truncateUTF8Bytes(trimmed, maxBytes), " \t\r\n")
-	return prefix + "..."
 }

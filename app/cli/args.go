@@ -779,90 +779,37 @@ func absPath(p string) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
-func formatReloadOutcome(o ipc.ConfigReloadOutcome) string {
-	switch o {
-	case ipc.ConfigReloadPrepared:
-		return "Prepared"
-	case ipc.ConfigReloadApplied:
-		return "Applied"
-	case ipc.ConfigReloadRejected:
-		return "Rejected"
-	case ipc.ConfigReloadRestartRequired:
-		return "RestartRequired"
-	default:
-		return string(o)
-	}
+type validEnum interface {
+	~string
+	Valid() bool
 }
 
-func formatHealthMode(m ipc.HealthMode) string {
-	switch m {
-	case ipc.HealthModeNormal:
-		return "Normal"
-	case ipc.HealthModeMaintenance:
-		return "Maintenance"
-	default:
-		return string(m)
+func formatPascalEnum[T validEnum](v T) string {
+	s := string(v)
+	if !v.Valid() {
+		return s
 	}
+	var b strings.Builder
+	b.Grow(len(s))
+	upper := true
+	for i := 0; i < len(s); i++ {
+		if s[i] == '_' {
+			upper = true
+			continue
+		}
+		if upper && s[i] >= 'a' && s[i] <= 'z' {
+			b.WriteByte(s[i] - 'a' + 'A')
+		} else {
+			b.WriteByte(s[i])
+		}
+		upper = false
+	}
+	return b.String()
 }
 
-func formatCanaryStatus(s ipc.HostCanaryStatus) string {
-	switch s {
-	case ipc.HostCanaryNotRun:
-		return "NotRun"
-	case ipc.HostCanaryRunning:
-		return "Running"
-	case ipc.HostCanaryUnavailable:
-		return "Unavailable"
-	case ipc.HostCanaryBudgetExceeded:
-		return "BudgetExceeded"
-	case ipc.HostCanaryEvidenceMissing:
-		return "EvidenceMissing"
-	case ipc.HostCanaryTimedOut:
-		return "TimedOut"
-	case ipc.HostCanaryIdentityChanged:
-		return "IdentityChanged"
-	case ipc.HostCanaryInterrupted:
-		return "Interrupted"
-	case ipc.HostCanaryObserved:
-		return "Observed"
-	default:
-		return string(s)
-	}
-}
-
-func formatDiagState(s ipc.HumanDiagnosticState) string {
-	switch s {
-	case ipc.HumanDiagChecked:
-		return "Checked"
-	case ipc.HumanDiagUnavailable:
-		return "Unavailable"
-	case ipc.HumanDiagInconsistent:
-		return "Inconsistent"
-	case ipc.HumanDiagNotChecked:
-		return "NotChecked"
-	case ipc.HumanDiagNotRun:
-		return "NotRun"
-	case ipc.HumanDiagDisabled:
-		return "Disabled"
-	case ipc.HumanDiagExhausted:
-		return "Exhausted"
-	case ipc.HumanDiagHistorical:
-		return "Historical"
-	default:
-		return string(s)
-	}
-}
-
-func formatOptBool(v *bool) string {
+func formatOpt[T any](v *T) string {
 	if v == nil {
 		return "None"
 	}
-	return fmt.Sprintf("Some(%t)", *v)
-}
-
-func formatOptUint64(v *uint64) string {
-	if v == nil {
-		return "None"
-	}
-	return fmt.Sprintf("Some(%d)", *v)
+	return fmt.Sprintf("Some(%v)", *v)
 }

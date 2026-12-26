@@ -13,6 +13,8 @@ import (
 
 	"evertrace/core/model"
 	"evertrace/core/security"
+	"evertrace/edge/wire"
+	"evertrace/hosts/adapter"
 )
 
 const maxHostTrustJSONBytes = 1024 * 1024
@@ -45,7 +47,7 @@ func prepareTrustJSONBytes(raw []byte, maxBytes int) ([]byte, error) {
 }
 
 func walkPathAncestors(cwd string, visit func(cur string) bool) error {
-	norm, ok := normalizeLexicalAbsolute(cwd)
+	norm, ok := wire.NormalizeLexicalAbsolute(cwd)
 	if !ok {
 		return ErrTrustUnsafePath
 	}
@@ -108,7 +110,7 @@ func checkSafeOptionalStat(path string, wantType uint32, euid uint32) (unix.Stat
 }
 
 func checkSafeOptionalDirBoundary(dir string, euid uint32) (unix.Stat_t, bool, error) {
-	if _, ok := normalizeLexicalAbsolute(dir); !ok {
+	if _, ok := wire.NormalizeLexicalAbsolute(dir); !ok {
 		return unix.Stat_t{}, false, ErrTrustUnsafePath
 	}
 	if !ancestorsAreRealDirs(dir, true) {
@@ -117,8 +119,24 @@ func checkSafeOptionalDirBoundary(dir string, euid uint32) (unix.Stat_t, bool, e
 	return checkSafeOptionalStat(dir, unix.S_IFDIR, euid)
 }
 
+func mapTrustSafeReadErr(err error, changedAsUnsafe bool) error {
+	switch {
+	case errors.Is(err, adapter.ErrSafeOversize):
+		return ErrTrustOversize
+	case errors.Is(err, adapter.ErrSafeInvalidType), errors.Is(err, adapter.ErrSafeInvalidPerms):
+		return ErrTrustUnsafePath
+	case errors.Is(err, adapter.ErrSafeChanged):
+		if changedAsUnsafe {
+			return ErrTrustUnsafePath
+		}
+		return ErrTrustIO
+	default:
+		return ErrTrustIO
+	}
+}
+
 func ReadSafeOptionalOwnedFile(dir, fileName string, maxBytes int64) ([]byte, security.FileIdentity, bool, error) {
-	normDir, ok := normalizeLexicalAbsolute(dir)
+	normDir, ok := wire.NormalizeLexicalAbsolute(dir)
 	if !ok {
 		return nil, security.FileIdentity{}, false, ErrTrustUnsafePath
 	}
@@ -163,55 +181,15 @@ func ReadSafeOptionalOwnedFile(dir, fileName string, maxBytes int64) ([]byte, se
 	if preSt.Size < 0 || preSt.Size > maxBytes {
 		return nil, security.FileIdentity{}, false, ErrTrustOversize
 	}
-
-	fd, err := security.OpenatNoEINTR(dirFD, fileName, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	preID := security.FileIdentityFromStat(&preSt)
+	buf, id, exists, err := adapter.ReadRegularNoFollowAt(dirFD, fileName, maxBytes, []uint32{uid}, &preID, false)
 	if err != nil {
-		if errors.Is(err, unix.ELOOP) {
-			return nil, security.FileIdentity{}, false, ErrTrustUnsafePath
-		}
+		return nil, security.FileIdentity{}, false, mapTrustSafeReadErr(err, false)
+	}
+	if !exists {
 		return nil, security.FileIdentity{}, false, ErrTrustIO
 	}
-	defer unix.Close(fd)
-
-	var openSt unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &openSt); err != nil {
-		return nil, security.FileIdentity{}, false, ErrTrustIO
-	}
-	if !isSafeOwnedStat(&openSt, unix.S_IFREG, uid) {
-		return nil, security.FileIdentity{}, false, ErrTrustUnsafePath
-	}
-	if openSt.Size < 0 || openSt.Size > maxBytes {
-		return nil, security.FileIdentity{}, false, ErrTrustOversize
-	}
-	beforeID := security.FileIdentityFromStat(&openSt)
-	if !beforeID.SameStamp(security.FileIdentityFromStat(&preSt)) {
-		return nil, security.FileIdentity{}, false, ErrTrustIO
-	}
-
-	buf := make([]byte, 0, int(beforeID.Size))
-	var chunk [8192]byte
-	for {
-		n, readErr := security.ReadNoEINTR(fd, chunk[:])
-		if readErr != nil {
-			return nil, security.FileIdentity{}, false, ErrTrustIO
-		}
-		if n == 0 {
-			break
-		}
-		if int64(len(buf)+n) > maxBytes {
-			return nil, security.FileIdentity{}, false, ErrTrustOversize
-		}
-		buf = append(buf, chunk[:n]...)
-	}
-
-	var afterSt unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &afterSt); err != nil {
-		return nil, security.FileIdentity{}, false, ErrTrustIO
-	}
-	if !security.FileIdentityFromStat(&afterSt).SameStamp(beforeID) || int64(len(buf)) != beforeID.Size {
-		return nil, security.FileIdentity{}, false, ErrTrustIO
-	}
-	return buf, beforeID, true, nil
+	return buf, id, true, nil
 }
 
 func forEachSafeProjectJSON(ctx context.Context, projectsPath string, maxFiles int, fn func(name, fullPath string) error) error {

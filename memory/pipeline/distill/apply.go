@@ -86,7 +86,7 @@ func ApplyProcedurePatchOps(
 			}
 		}
 	}
-	next.EvidenceRefs = codec.NonNilSlice[string](sortedUniqueStrings(evidenceRefs))
+	next.EvidenceRefs = codec.NonNilSlice[string](extract.SortedUniqueStrings(evidenceRefs))
 	textguard.NormalizeProcedureDraft(&next)
 	if next.Equal(base) || !textguard.ValidateProcedureContentQuality(next) {
 		return model.ProcedureDraft{}, false
@@ -102,34 +102,7 @@ func BuildValidatedProcedureDraft(
 	content llm.ProviderProcedureContent,
 	evidenceRefs []string,
 ) (model.ProcedureDraft, bool) {
-	if content.StageAlignment != nil {
-		return model.ProcedureDraft{}, false
-	}
-	draft := model.ProcedureDraft{
-		Scope:               scope,
-		Title:               content.Title,
-		Summary:             content.Summary,
-		Kind:                content.ProcedureKind,
-		When:                content.When,
-		ConditionIRVersion:  1,
-		ApplicabilityExpr:   content.ApplicabilityExpr,
-		AvoidExpr:           content.AvoidExpr,
-		CompletionExpr:      content.CompletionExpr,
-		StageAlignment:      nil,
-		Actions:             content.Actions,
-		Done:                content.Done,
-		Pitfalls:            codec.NonNilSlice[string](slices.Clone(content.Pitfalls)),
-		EvidenceRefs:        codec.NonNilSlice[string](sortedUniqueStrings(evidenceRefs)),
-		SupportRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-	}
-	textguard.NormalizeProcedureDraft(&draft)
-	if !textguard.ValidateProcedureContentQuality(draft) {
-		return model.ProcedureDraft{}, false
-	}
-	if err := draft.Validate(); err != nil {
-		return model.ProcedureDraft{}, false
-	}
-	return draft, true
+	return extract.BuildValidatedProcedureDraft(scope, content, evidenceRefs, nil)
 }
 
 func PairTopicSimilarity(
@@ -416,14 +389,14 @@ func SelectOpSourceRefs(
 			chosen = append(chosen, r)
 		}
 	}
-	chosen = sortedUniqueStrings(chosen)
+	chosen = extract.SortedUniqueStrings(chosen)
 	if len(chosen) > extract.MaxProposalSourceRefs {
 		chosen = chosen[:extract.MaxProposalSourceRefs]
 	}
 	if len(chosen) > 0 {
 		return chosen
 	}
-	fallback = sortedUniqueStrings(fallback)
+	fallback = extract.SortedUniqueStrings(fallback)
 	if len(fallback) > extract.MaxProposalSourceRefs {
 		fallback = fallback[:extract.MaxProposalSourceRefs]
 	}
@@ -443,7 +416,7 @@ func CollectOpCandidateRefs(
 			cited = append(cited, id)
 		}
 	}
-	cited = sortedUniqueStrings(cited)
+	cited = extract.SortedUniqueStrings(cited)
 	if len(cited) == 0 && op.Action != llm.DistillActionAdd {
 		cited = slices.Clone(newDigestIDs)
 	}
@@ -506,7 +479,7 @@ func ApplyDistillationOpsWithTargets(
 				citedDigests = append(citedDigests, id)
 			}
 		}
-		citedDigests = sortedUniqueStrings(citedDigests)
+		citedDigests = extract.SortedUniqueStrings(citedDigests)
 
 		switch op.Action {
 		case llm.DistillActionSkip:

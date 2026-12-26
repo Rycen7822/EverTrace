@@ -110,25 +110,13 @@ func (s *Service) Execute(
 		return extract.CheckAccess(callCtx, s.store, preEmbedAccess, admit)
 	}
 	if err := checkPreEmbed(ctx); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return Outcome{}, err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return Outcome{}, ctxErr
-		}
-		return Outcome{}, wrapBaseConflict(err)
+		return Outcome{}, extract.ClassifyGateError(ctx, err)
 	}
 	digestVecs, existingVecs, err := s.embedDistillationTexts(
 		ctx, cfg.Embedding, rawNewBatch, history, allExisting, checkPreEmbed,
 	)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return Outcome{}, err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return Outcome{}, ctxErr
-		}
-		return Outcome{}, wrapBaseConflict(err)
+		return Outcome{}, extract.ClassifyGateError(ctx, err)
 	}
 	if err := ctx.Err(); err != nil {
 		return Outcome{}, err
@@ -136,7 +124,9 @@ func (s *Service) Execute(
 	cluster := SelectFocusedCluster(rawNewBatch, history, allExisting, mode, digestVecs, existingVecs)
 	if cluster == nil {
 		resultRef := fmt.Sprintf("%s:0", repoID)
-		if err := s.commitTerminalJob(ctx, job, preEmbedAccess, occurredAtUS, resultRef); err != nil {
+		if err := extract.CommitGuardedJob(ctx, s.store, job, IsCurrentTx, preEmbedAccess, occurredAtUS, func(*store.Tx) (string, error) {
+			return resultRef, nil
+		}); err != nil {
 			return Outcome{}, err
 		}
 		return Outcome{
@@ -203,13 +193,7 @@ func (s *Service) Execute(
 	maxOut := llm.BudgetMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
 
 	if err := checkAll(ctx); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return Outcome{}, err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return Outcome{}, ctxErr
-		}
-		return Outcome{}, wrapBaseConflict(err)
+		return Outcome{}, extract.ClassifyGateError(ctx, err)
 	}
 	distillOut, usage, err := s.client.DistillProcedures(ctx, input, maxOut, checkAll)
 	if err != nil {
@@ -223,20 +207,14 @@ func (s *Service) Execute(
 		if errors.Is(err, llm.ErrSchema) {
 			return Outcome{Usage: usage}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 		}
-		return Outcome{Usage: usage}, wrapBaseConflict(err)
+		return Outcome{Usage: usage}, extract.WrapBaseConflict(err)
 	}
 
 	if err := ctx.Err(); err != nil {
 		return Outcome{Usage: usage}, err
 	}
 	if err := checkAll(ctx); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return Outcome{Usage: usage}, err
-		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return Outcome{Usage: usage}, ctxErr
-		}
-		return Outcome{Usage: usage}, wrapBaseConflict(err)
+		return Outcome{Usage: usage}, extract.ClassifyGateError(ctx, err)
 	}
 
 	ops := distillOut.Ops
@@ -249,29 +227,7 @@ func (s *Service) Execute(
 		corroborated []extract.CorroboratedProposal
 		resultRef    string
 	)
-	if err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := tx.JobLeaseMatches(job)
-		if err != nil {
-			return err
-		}
-		if !leaseOK {
-			return ErrBaseConflict
-		}
-		stillCurrent, err := IsCurrentTx(tx, job)
-		if err != nil {
-			return err
-		}
-		if !stillCurrent {
-			return ErrBaseConflict
-		}
-		blocked, err := extract.AccessBlockedInDB(tx, promptAccess)
-		if err != nil {
-			return err
-		}
-		if blocked {
-			return ErrBaseConflict
-		}
-
+	if err := extract.CommitGuardedJob(ctx, s.store, job, IsCurrentTx, promptAccess, occurredAtUS, func(tx *store.Tx) (string, error) {
 		if len(ops) > 0 && mode != config.ProcedureDistillationOff {
 			filteredOps := make([]llm.ProcedureDistillationOp, 0, len(ops))
 			for _, op := range ops {
@@ -284,7 +240,7 @@ func (s *Service) Execute(
 			if len(filteredOps) > 0 {
 				freshExisting, err := CollectExistingProcedures(tx, repoID, false)
 				if err != nil {
-					return err
+					return "", err
 				}
 				existingMap := make(map[string]ExistingProcedureEntry, len(freshExisting))
 				for _, e := range freshExisting {
@@ -313,14 +269,14 @@ func (s *Service) Execute(
 				if len(candRefs) > 0 && len(candRefs) <= MaxDomainRefs {
 					delAdmission, err := extract.LoadDeletionAdmission(tx, candRefs)
 					if err != nil {
-						return err
+						return "", err
 					}
 					emitter := extract.NewProposalEmitter(tx, delAdmission, occurredAtUS, Kind, nil)
 					applied, corroborated, err = ApplyDistillationOps(
 						emitter, repoID, filteredOps, existingMap, digestMap, newDigestIDs, latestEpisodeTimeUS,
 					)
 					if err != nil {
-						return err
+						return "", err
 					}
 				} else if len(candRefs) > MaxDomainRefs {
 					usedTargets := make(map[string]struct{})
@@ -331,7 +287,7 @@ func (s *Service) Execute(
 						}
 						delAdmission, err := extract.LoadDeletionAdmission(tx, opRefs)
 						if err != nil {
-							return err
+							return "", err
 						}
 						emitter := extract.NewProposalEmitter(tx, delAdmission, occurredAtUS, Kind, nil)
 						opApplied, err := ApplyDistillationOpsWithTargets(
@@ -340,7 +296,7 @@ func (s *Service) Execute(
 							usedTargets, &corroborated,
 						)
 						if err != nil {
-							return err
+							return "", err
 						}
 						applied += opApplied
 					}
@@ -349,7 +305,7 @@ func (s *Service) Execute(
 		}
 
 		resultRef = fmt.Sprintf("%s:%d", repoID, applied)
-		return upsertSucceededJob(tx, job, occurredAtUS, resultRef)
+		return resultRef, nil
 	}); err != nil {
 		return Outcome{Usage: usage}, err
 	}
@@ -361,39 +317,6 @@ func (s *Service) Execute(
 		CorroboratedProposals: corroborated,
 		ResultRef:             resultRef,
 	}, nil
-}
-
-func (s *Service) commitTerminalJob(
-	ctx context.Context,
-	job store.Job,
-	access extract.AccessCheckInput,
-	occurredAtUS int64,
-	resultRef string,
-) error {
-	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := tx.JobLeaseMatches(job)
-		if err != nil {
-			return err
-		}
-		if !leaseOK {
-			return ErrBaseConflict
-		}
-		stillCurrent, err := IsCurrentTx(tx, job)
-		if err != nil {
-			return err
-		}
-		if !stillCurrent {
-			return ErrBaseConflict
-		}
-		blocked, err := extract.AccessBlockedInDB(tx, access)
-		if err != nil {
-			return err
-		}
-		if blocked {
-			return ErrBaseConflict
-		}
-		return upsertSucceededJob(tx, job, occurredAtUS, resultRef)
-	})
 }
 
 func historyTail(history []RepoDigestEntry) []RepoDigestEntry {
@@ -457,22 +380,9 @@ func buildClusterAccessInput(
 	return extract.AccessCheckInput{
 		RepoIDs:     repos,
 		WorktreeIDs: wts,
-		DBRefs:      sortedUniqueStrings(dbRefs),
-		AdmitRefs:   sortedUniqueStrings(admitRefs),
+		DBRefs:      extract.SortedUniqueStrings(dbRefs),
+		AdmitRefs:   extract.SortedUniqueStrings(admitRefs),
 	}
-}
-
-func wrapBaseConflict(err error) error {
-	if errors.Is(err, ErrBaseConflict) {
-		return err
-	}
-	return fmt.Errorf("%w: %w", ErrBaseConflict, err)
-}
-
-func upsertSucceededJob(tx *store.Tx, job store.Job, occurredAtUS int64, resultRef string) error {
-	terminal := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
-	terminal.OccurredAtUS = occurredAtUS
-	return tx.UpsertJob(terminal)
 }
 
 func (s *Service) embedDistillationTexts(
@@ -543,13 +453,4 @@ func (s *Service) embedDistillationTexts(
 		}
 	}
 	return digestVecs, existingVecs, nil
-}
-
-func sortedUniqueStrings(in []string) []string {
-	if len(in) == 0 {
-		return []string{}
-	}
-	out := slices.Clone(in)
-	slices.Sort(out)
-	return slices.Compact(out)
 }

@@ -60,12 +60,14 @@ func (s *ReviewService) revCheckAuditReplay(
 	return res, true, nil
 }
 
+type revReviewCommitFn = func(tx *store.Tx, curProp model.RevisionProposal) (*ReviewActionResult, error)
+
 func (s *ReviewService) revRunProposalReviewTx(
 	ctx context.Context,
 	reqID model.RequestID,
 	query ProposalReviewQuery,
 	matchReplay func(store.GovernanceAuditEvent) (*ReviewActionResult, bool),
-	prepare func(view *ProposalReviewView, readFrontier uint64) (*ReviewActionResult, func(tx *store.Tx, curProp model.RevisionProposal) (*ReviewActionResult, error), error),
+	prepare func(view *ProposalReviewView, readFrontier uint64) (*ReviewActionResult, revReviewCommitFn, error),
 ) (*ReviewActionResult, error) {
 	if err := reqID.Validate(); err != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid request_id")
@@ -166,7 +168,7 @@ func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalRe
 	return s.revRunProposalReviewTx(ctx, req.RequestID,
 		query,
 		func(ev store.GovernanceAuditEvent) (*ReviewActionResult, bool) { return revMatchAcceptReplay(ev, req) },
-		func(view *ProposalReviewView, readFrontier uint64) (*ReviewActionResult, func(*store.Tx, model.RevisionProposal) (*ReviewActionResult, error), error) {
+		func(view *ProposalReviewView, readFrontier uint64) (*ReviewActionResult, revReviewCommitFn, error) {
 			if view.Missing || view.AccessDenied || view.Proposal == nil {
 				return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_acceptance_unavailable_for_proposal"}, nil, nil
 			}
@@ -224,7 +226,10 @@ func (s *ReviewService) AcceptProposal(ctx context.Context, req AcceptProposalRe
 			}
 
 			return nil, func(tx *store.Tx, curProp model.RevisionProposal) (*ReviewActionResult, error) {
-				return s.revExecuteAcceptTx(ctx, tx, curProp, req, digestFrontier, reviewDigestHex, reviewDigestBytes, editedAtom, editedProc, view.Reauthorization)
+				return s.revExecuteAcceptTx(
+					ctx, tx, curProp, req, digestFrontier, reviewDigestHex, reviewDigestBytes,
+					editedAtom, editedProc, view.Reauthorization,
+				)
 			}, nil
 		},
 	)
@@ -269,6 +274,100 @@ func revWebProcEditEqual(a, b model.WebProcedureEdit) bool {
 		slices.Equal(a.Stages, b.Stages) && a.Done.Equal(b.Done)
 }
 
+type revAcceptState struct {
+	tx                *store.Tx
+	targetProposal    model.RevisionProposal
+	req               AcceptProposalReq
+	auditID           string
+	obsID             model.SourceObservationID
+	msgHash           [32]byte
+	acceptedRevID     model.RevisionID
+	nowUS             int64
+	intent            *model.WebAcceptanceIntent
+	editedOrigSup     *model.RevisionProposal
+	editedNewProp     *model.RevisionProposal
+	changedTargets    map[model.RevisionID]model.ProposalTargetID
+	supersededProcs   map[model.RevisionID]struct{}
+	supportSeeds      map[model.RevisionID]struct{}
+	excludeSuccessors map[string]struct{}
+}
+
+type revAcceptOutcome struct {
+	acceptedTarget  model.AcceptedProposalTarget
+	materializedRef string
+	ceilingScope    model.Scope
+	conflict        *ReviewActionResult
+}
+
+func (st *revAcceptState) writeEditProposals() error {
+	if st.editedOrigSup != nil {
+		if err := revUpsertProposalModel(st.tx, *st.editedOrigSup, true, st.nowUS); err != nil {
+			return err
+		}
+	}
+	if st.editedNewProp != nil {
+		if err := revUpsertProposalModel(st.tx, *st.editedNewProp, true, st.nowUS); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func revBuildEditProposals(
+	original model.RevisionProposal,
+	editedAtom *model.AtomDraft,
+	editedProc *model.ProcedureDraft,
+	nowUS int64,
+) (model.RevisionProposal, model.RevisionProposal, error) {
+	sup, err := revStatusSuccessor(original, model.ProposalStatusSuperseded, nil, opsPtr("human_edit_superseded"), nowUS)
+	if err != nil {
+		return model.RevisionProposal{}, model.RevisionProposal{}, err
+	}
+
+	var editedPayload model.ProposalPayload
+	if editedAtom != nil {
+		editedPayload = model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{
+				Operation: original.Operation,
+				Draft:     editedAtom,
+			},
+		}
+	} else {
+		editedPayload = model.ProposalPayload{
+			Kind: model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{
+				Operation: original.Operation,
+				Draft:     editedProc,
+			},
+		}
+	}
+
+	editedProp := model.RevisionProposal{
+		ProposalID:         model.NewRevisionProposalID(),
+		ProposalRevisionID: model.NewRevisionID(),
+		TargetKind:         original.TargetKind,
+		TargetID:           original.TargetID,
+		BaseRevisionID:     original.BaseRevisionID,
+		Operation:          original.Operation,
+		Payload:            editedPayload,
+		EvidenceRefs:       original.EvidenceRefs,
+		SourceCohortRefs:   original.SourceCohortRefs,
+		Eligibility:        model.EligibilityManualRequired,
+		Status:             model.ProposalStatusPending,
+		WaitingOn:          codec.NonNilSlice[model.ProposalWaitingOn]{},
+		CreatedBy:          model.ProposalCreatedByUser,
+		CreatedAtUS:        nowUS,
+	}
+	if err := editedProp.Seal(); err != nil {
+		return model.RevisionProposal{}, model.RevisionProposal{}, err
+	}
+	if err := editedProp.Validate(); err != nil {
+		return model.RevisionProposal{}, model.RevisionProposal{}, err
+	}
+	return sup, editedProp, nil
+}
+
 func (s *ReviewService) revExecuteAcceptTx(
 	ctx context.Context,
 	tx *store.Tx,
@@ -303,9 +402,7 @@ func (s *ReviewService) revExecuteAcceptTx(
 	}
 
 	targetProposal := original
-	handledProposals := map[model.RevisionProposalID]struct{}{
-		original.ProposalID: {},
-	}
+	handledProposals := map[model.RevisionProposalID]struct{}{original.ProposalID: {}}
 	actionName := "accept"
 	if original.Operation == model.ProposalOpMerge {
 		actionName = "merge"
@@ -313,54 +410,11 @@ func (s *ReviewService) revExecuteAcceptTx(
 		actionName = "core_accept"
 	}
 
-	var editedOrigSup *model.RevisionProposal
-	var editedNewProp *model.RevisionProposal
+	var editedOrigSup, editedNewProp *model.RevisionProposal
 	if editedAtom != nil || editedProc != nil {
 		actionName = "edit_accept"
-		sup, err := revStatusSuccessor(original, model.ProposalStatusSuperseded, nil, opsPtr("human_edit_superseded"), nowUS)
+		sup, editedProp, err := revBuildEditProposals(original, editedAtom, editedProc, nowUS)
 		if err != nil {
-			return nil, err
-		}
-
-		var editedPayload model.ProposalPayload
-		if editedAtom != nil {
-			editedPayload = model.ProposalPayload{
-				Kind: model.ProposalTargetAtom,
-				Atom: &model.AtomProposalPayload{
-					Operation: original.Operation,
-					Draft:     editedAtom,
-				},
-			}
-		} else {
-			editedPayload = model.ProposalPayload{
-				Kind: model.ProposalTargetProcedure,
-				Procedure: &model.ProcedureProposalPayload{
-					Operation: original.Operation,
-					Draft:     editedProc,
-				},
-			}
-		}
-
-		editedProp := model.RevisionProposal{
-			ProposalID:         model.NewRevisionProposalID(),
-			ProposalRevisionID: model.NewRevisionID(),
-			TargetKind:         original.TargetKind,
-			TargetID:           original.TargetID,
-			BaseRevisionID:     original.BaseRevisionID,
-			Operation:          original.Operation,
-			Payload:            editedPayload,
-			EvidenceRefs:       original.EvidenceRefs,
-			SourceCohortRefs:   original.SourceCohortRefs,
-			Eligibility:        model.EligibilityManualRequired,
-			Status:             model.ProposalStatusPending,
-			WaitingOn:          codec.NonNilSlice[model.ProposalWaitingOn]{},
-			CreatedBy:          model.ProposalCreatedByUser,
-			CreatedAtUS:        nowUS,
-		}
-		if err := editedProp.Seal(); err != nil {
-			return nil, err
-		}
-		if err := editedProp.Validate(); err != nil {
 			return nil, err
 		}
 		editedOrigSup = &sup
@@ -369,378 +423,45 @@ func (s *ReviewService) revExecuteAcceptTx(
 		handledProposals[editedProp.ProposalID] = struct{}{}
 	}
 
-	writeEditProposals := func() error {
-		if editedOrigSup != nil {
-			if err := revUpsertProposalModel(tx, *editedOrigSup, true, nowUS); err != nil {
-				return err
-			}
-		}
-		if editedNewProp != nil {
-			if err := revUpsertProposalModel(tx, *editedNewProp, true, nowUS); err != nil {
-				return err
-			}
-		}
-		return nil
+	st := &revAcceptState{
+		tx:             tx,
+		targetProposal: targetProposal,
+		req:            req,
+		auditID:        auditID,
+		obsID:          obsID,
+		msgHash:        msgHash,
+		acceptedRevID:  model.NewRevisionID(),
+		nowUS:          nowUS,
+		intent: &model.WebAcceptanceIntent{
+			ReviewedFrontier: digestFrontier,
+			ReviewDigest:     reviewDigestBytes,
+			AtomEdit:         req.AtomEdit,
+			ProcedureEdit:    req.ProcedureEdit,
+			Reauthorization:  reauthRef,
+			KeepCoreAtom:     req.KeepCoreAtom,
+		},
+		editedOrigSup:     editedOrigSup,
+		editedNewProp:     editedNewProp,
+		changedTargets:    make(map[model.RevisionID]model.ProposalTargetID),
+		supersededProcs:   make(map[model.RevisionID]struct{}),
+		supportSeeds:      make(map[model.RevisionID]struct{}),
+		excludeSuccessors: make(map[string]struct{}),
 	}
 
-	changedTargets := make(map[model.RevisionID]model.ProposalTargetID)
-	supersededProcs := make(map[model.RevisionID]struct{})
-	supportSeeds := make(map[model.RevisionID]struct{})
-	excludeSuccessors := make(map[string]struct{})
-
-	acceptedRevID := model.NewRevisionID()
-	var acceptedTarget model.AcceptedProposalTarget
-	var materializedRef string
-	var ceilingScope model.Scope
-
-	intent := &model.WebAcceptanceIntent{
-		ReviewedFrontier: digestFrontier,
-		ReviewDigest:     reviewDigestBytes,
-		AtomEdit:         req.AtomEdit,
-		ProcedureEdit:    req.ProcedureEdit,
-		Reauthorization:  reauthRef,
-		KeepCoreAtom:     req.KeepCoreAtom,
-	}
-
+	var outcome revAcceptOutcome
 	switch targetProposal.Payload.Kind {
 	case model.ProposalTargetAtom:
-		pl := targetProposal.Payload.Atom
-		var baseAtom *model.Atom
-		if targetProposal.TargetID != nil && targetProposal.BaseRevisionID != nil {
-			a, _, err := revGetCurrentAtom(tx, targetProposal.TargetID.AtomID)
-			if err != nil || a.RevisionID != *targetProposal.BaseRevisionID {
-				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-			}
-			baseAtom = a
-		}
-
-		var atom model.Atom
-		var supMergedAtoms []model.Atom
-		if pl.Operation == model.ProposalOpDeprecate {
-			if baseAtom == nil || baseAtom.LifecycleStatus != model.AtomLifecycleActive {
-				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-			}
-			ceilingScope = baseAtom.Scope
-			depScope := baseAtom.Scope
-			intent.DeprecatedAtomScope = &depScope
-			atom, err = revAtomDeprecationSuccessor(*baseAtom, model.NewRevisionID(), targetProposal.ProposalID, acceptedRevID, nowUS)
-			if err != nil {
-				return nil, err
-			}
-			changedTargets[baseAtom.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: baseAtom.AtomID}
-			supportSeeds[baseAtom.RevisionID] = struct{}{}
-			excludeSuccessors[baseAtom.RevisionID.String()] = struct{}{}
-		} else {
-			if pl.Operation == model.ProposalOpMerge {
-				mergedAtoms, err := ValidateAtomMergeTx(tx, targetProposal)
-				if err != nil {
-					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-				}
-				for _, ma := range mergedAtoms {
-					if ma.AtomID == baseAtom.AtomID {
-						continue
-					}
-					supAt := nowUS
-					if supAt < ma.CreatedAtUS {
-						supAt = ma.CreatedAtUS
-					}
-					parent := ma.RevisionID
-					supAtom := ma
-					supAtom.RevisionID = model.NewRevisionID()
-					supAtom.ParentRevisionID = &parent
-					supAtom.LifecycleStatus = model.AtomLifecycleSuperseded
-					supAtom.AcceptedProposalID = &targetProposal.ProposalID
-					supAtom.AcceptedProposalRevisionID = &acceptedRevID
-					supAtom.CreatedAtUS = supAt
-					if err := ma.ValidateSuccessor(supAtom); err != nil {
-						return nil, err
-					}
-					supMergedAtoms = append(supMergedAtoms, supAtom)
-					changedTargets[ma.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: ma.AtomID}
-					supportSeeds[ma.RevisionID] = struct{}{}
-				}
-			}
-
-			draft := *pl.Draft
-			draft.EvidenceRefs = revNormalizeStrings(append(slices.Clone(draft.EvidenceRefs), targetProposal.EvidenceRefs...))
-			draft.SourceObservationRefs = revNormalizeObservations(append(slices.Clone(draft.SourceObservationRefs), obsID))
-			if baseAtom != nil {
-				draft.SourceObservationRefs = revNormalizeObservations(append(slices.Clone(draft.SourceObservationRefs), baseAtom.SourceObservationRefs...))
-				draft.EvidenceRefs = revNormalizeStrings(append(slices.Clone(draft.EvidenceRefs), baseAtom.EvidenceRefs...))
-				draft.ContradictsRevisionRefs = revNormalizeRevisions(append(slices.Clone(draft.ContradictsRevisionRefs), baseAtom.ContradictsRevisionRefs...))
-				if baseAtom.Scope.Kind != model.ScopeGlobal {
-					draft.SupportsRevisionRefs = revNormalizeRevisions(append(slices.Clone(draft.SupportsRevisionRefs), baseAtom.SupportsRevisionRefs...))
-				}
-			}
-			ceilingScope = draft.Scope
-			valHash, err := draft.Value.ExactHash()
-			if err != nil {
-				return nil, err
-			}
-			atomID := model.NewAtomID()
-			var parentRev *model.RevisionID
-			if baseAtom != nil {
-				atomID = baseAtom.AtomID
-				p := baseAtom.RevisionID
-				parentRev = &p
-			}
-			accRef := auditID
-			atomCreated := nowUS
-			if baseAtom != nil && atomCreated < baseAtom.CreatedAtUS {
-				atomCreated = baseAtom.CreatedAtUS
-			}
-			atom = model.Atom{
-				AtomID:                  atomID,
-				RevisionID:              model.NewRevisionID(),
-				ParentRevisionID:        parentRev,
-				Kind:                    draft.Kind,
-				EpistemicStatus:         draft.EpistemicStatus,
-				LifecycleStatus:         model.AtomLifecycleActive,
-				Authority:               model.AuthorityUserExplicit,
-				Value:                   draft.Value,
-				Scope:                   draft.Scope,
-				ConditionIRVersion:      1,
-				ApplicabilityExpr:       draft.ApplicabilityExpr,
-				FutureCueLifecycleExprs: draft.FutureCueLifecycleExprs,
-				ValidityInterval:        draft.ValidityInterval,
-				Provenance:              revNormalizeProvenance(draft.Provenance),
-				UserAuthorizationProvenance: &model.UserAuthorizationProvenance{
-					Mode:                     model.UserAuthWebAcceptance,
-					UserSourceObservationRef: obsID,
-					SourceMessageHash:        msgHash,
-					ExactValueHash:           valHash,
-					AuthorizedScopeCeiling:   ceilingScope,
-					AcceptanceEventRef:       &accRef,
-				},
-				SourceObservationRefs:      draft.SourceObservationRefs,
-				EvidenceRefs:               draft.EvidenceRefs,
-				SupersedesRevisionRefs:     draft.SupersedesRevisionRefs,
-				SupportsRevisionRefs:       draft.SupportsRevisionRefs,
-				ContradictsRevisionRefs:    draft.ContradictsRevisionRefs,
-				AcceptedProposalID:         &targetProposal.ProposalID,
-				AcceptedProposalRevisionID: &acceptedRevID,
-				CreatedAtUS:                atomCreated,
-			}
-			if baseAtom != nil {
-				if err := baseAtom.ValidateSuccessor(atom); err != nil {
-					return nil, err
-				}
-				changedTargets[baseAtom.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: baseAtom.AtomID}
-				supportSeeds[baseAtom.RevisionID] = struct{}{}
-			} else {
-				if err := atom.Validate(); err != nil {
-					return nil, err
-				}
-			}
-		}
-
-		var atomSupState *string
-		if atom.Scope.Kind == model.ScopeGlobal && atom.LifecycleStatus == model.AtomLifecycleActive {
-			supOK, err := s.revGlobalAtomSupportsCurrent(ctx, tx, atom.SupportsRevisionRefs, nowUS)
-			if err != nil {
-				return nil, err
-			}
-			if !supOK {
-				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "global_support_unavailable"}, nil
-			}
-			valid := string(SupportStateValid)
-			atomSupState = &valid
-		}
-		if err := writeEditProposals(); err != nil {
-			return nil, err
-		}
-		for _, supAtom := range supMergedAtoms {
-			if err := revUpsertAtomModel(tx, supAtom, nil); err != nil {
-				return nil, err
-			}
-		}
-		if err := revUpsertAtomModel(tx, atom, atomSupState); err != nil {
-			return nil, err
-		}
-		if atom.Scope.Kind == model.ScopeGlobal && atom.LifecycleStatus == model.AtomLifecycleActive {
-			appBytes, _ := codec.MarshalCanonical(atom.ApplicabilityExpr)
-			if _, _, err := revCreateSupportContractTx(
-				tx,
-				atom.RevisionID.String(),
-				atom.SupportsRevisionRefs,
-				acceptedRevID,
-				string(appBytes),
-				ReviewSupportThreshold{MinimumSurvivingSupport: 1, RequireAuthorization: true},
-				nowUS,
-			); err != nil {
-				return nil, err
-			}
-		}
-
-		structHash, err := revAtomSemanticStructureHash(atom)
-		if err != nil {
-			return nil, err
-		}
-		acceptedTarget = model.AcceptedProposalTarget{
-			Kind:           model.AcceptedTargetAtom,
-			AtomID:         atom.AtomID,
-			AtomRevisionID: atom.RevisionID,
-			StructureHash:  structHash,
-		}
-		materializedRef = atom.RevisionID.String()
-
+		outcome, err = s.acceptAtomTx(ctx, st)
 	case model.ProposalTargetProcedure:
-		pl := targetProposal.Payload.Procedure
-		var baseProc *revProcedureWithState
-		if targetProposal.TargetID != nil && targetProposal.BaseRevisionID != nil {
-			cur, err := revGetCurrentProcedure(tx, targetProposal.TargetID.ProcedureID)
-			if err != nil || cur.Revision.RevisionID != *targetProposal.BaseRevisionID {
-				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-			}
-			baseProc = cur
-		}
-
-		switch pl.Operation {
-		case model.ProposalOpDeprecate:
-			if baseProc == nil {
-				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-			}
-			validPub := baseProc.PublicationState == model.ProcedureActiveProbationary ||
-				baseProc.PublicationState == model.ProcedureActiveStable ||
-				baseProc.PublicationState == model.ProcedureReviewHold ||
-				baseProc.PublicationState == model.ProcedureSuspended
-			if !validPub {
-				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-			}
-			ceilingScope = baseProc.Revision.Draft.Scope
-			depScope := ceilingScope
-			intent.DeprecatedProcedureScope = &depScope
-
-			if err := writeEditProposals(); err != nil {
-				return nil, err
-			}
-			fromS := baseProc.PublicationState
-			evRefs := append(slices.Clone(targetProposal.EvidenceRefs), acceptedRevID.String(), obsID.String())
-			if _, err := revTransitionProcedureTx(tx, baseProc.Revision, &fromS, model.ProcedureSuperseded, model.ProcReasonManual, nil, baseProc.SupportState, evRefs, nowUS); err != nil {
-				return nil, err
-			}
-			supersededProcs[baseProc.Revision.RevisionID] = struct{}{}
-			acceptedTarget = model.AcceptedProposalTarget{
-				Kind:                model.AcceptedTargetProcedure,
-				ProcedureID:         baseProc.Revision.ProcedureID,
-				ProcedureRevisionID: baseProc.Revision.RevisionID,
-			}
-			materializedRef = baseProc.Revision.RevisionID.String()
-
-		default:
-			var toSupersede []revProcedureWithState
-			if pl.Operation == model.ProposalOpMerge {
-				mergedProcs, err := ValidateProcedureMergeTx(tx, targetProposal)
-				if err != nil {
-					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
-				}
-				toSupersede = mergedProcs
-			} else if baseProc != nil {
-				toSupersede = []revProcedureWithState{*baseProc}
-			}
-
-			draft := *pl.Draft
-			ceilingScope = draft.Scope
-			procID := model.NewProcedureID()
-			var parentRev *model.RevisionID
-			gen := uint32(1)
-			createdAt := nowUS
-			if baseProc != nil {
-				procID = baseProc.Revision.ProcedureID
-				p := baseProc.Revision.RevisionID
-				parentRev = &p
-				gen = baseProc.Revision.RevisionGeneration + 1
-				if createdAt < baseProc.Revision.CreatedAtUS {
-					createdAt = baseProc.Revision.CreatedAtUS
-				}
-			}
-			newRev := model.ProcedureRevision{
-				ProcedureID:        procID,
-				RevisionID:         model.NewRevisionID(),
-				ParentRevisionID:   parentRev,
-				RevisionGeneration: gen,
-				Draft:              draft,
-				SourceWatermark:    uint64(tx.Seq()),
-				CreatedAtUS:        createdAt,
-			}
-			if baseProc != nil {
-				if err := baseProc.Revision.ValidateSuccessor(newRev); err != nil {
-					return nil, err
-				}
-				changedTargets[baseProc.Revision.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: procID}
-			} else {
-				if err := newRev.Validate(); err != nil {
-					return nil, err
-				}
-			}
-
-			var supState *string
-			if newRev.Draft.Scope.Kind == model.ScopeGlobal {
-				supOK, err := s.revGlobalAtomSupportsCurrent(ctx, tx, newRev.Draft.SupportRevisionRefs, nowUS)
-				if err != nil {
-					return nil, err
-				}
-				if !supOK {
-					return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "global_support_unavailable"}, nil
-				}
-				v := string(SupportStateValid)
-				supState = &v
-			}
-
-			if err := writeEditProposals(); err != nil {
-				return nil, err
-			}
-			replaceRefs := []string{acceptedRevID.String(), obsID.String()}
-			for _, sp := range toSupersede {
-				fromS := sp.PublicationState
-				if _, err := revTransitionProcedureTx(
-					tx, sp.Revision, &fromS, model.ProcedureSuperseded,
-					model.ProcReasonReplaced, nil, sp.SupportState, replaceRefs, nowUS,
-				); err != nil {
-					return nil, err
-				}
-				supersededProcs[sp.Revision.RevisionID] = struct{}{}
-			}
-			if _, err := revTransitionProcedureTx(tx, newRev, nil, model.ProcedureActiveProbationary, model.ProcReasonAccepted, nil, supState, replaceRefs, createdAt); err != nil {
-				return nil, err
-			}
-			if newRev.Draft.Scope.Kind == model.ScopeGlobal {
-				appBytes, _ := codec.MarshalCanonical(newRev.Draft.ApplicabilityExpr)
-				if _, _, err := revCreateSupportContractTx(
-					tx,
-					newRev.RevisionID.String(),
-					newRev.Draft.SupportRevisionRefs,
-					acceptedRevID,
-					string(appBytes),
-					ReviewSupportThreshold{MinimumSurvivingSupport: 1, RequireAuthorization: true},
-					nowUS,
-				); err != nil {
-					return nil, err
-				}
-			}
-			acceptedTarget = model.AcceptedProposalTarget{
-				Kind:                model.AcceptedTargetProcedure,
-				ProcedureID:         newRev.ProcedureID,
-				ProcedureRevisionID: newRev.RevisionID,
-			}
-			materializedRef = newRev.RevisionID.String()
-		}
-
+		outcome, err = s.acceptProcedureTx(ctx, st)
 	case model.ProposalTargetCoreMembership:
-		pl := targetProposal.Payload.CoreMembership
-		ceilingScope = pl.ScopeIdentity.AsScope()
-		var coreErr error
-		acceptedTarget, materializedRef, coreErr = s.revExecuteCoreAcceptTx(
-			ctx, tx, targetProposal, *pl, req, acceptedRevID, obsID, nowUS,
-			changedTargets, supportSeeds, excludeSuccessors,
-		)
-		if coreErr != nil {
-			var domErr *model.DomainError
-			if errors.As(coreErr, &domErr) && domErr.Code == model.ErrorConflict {
-				return &ReviewActionResult{Status: ReviewStatusConflict, Reason: domErr.Message}, nil
-			}
-			return nil, coreErr
-		}
+		outcome, err = s.acceptCoreTx(ctx, st)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if outcome.conflict != nil {
+		return outcome.conflict, nil
 	}
 
 	audit := ProposalAcceptanceAudit{
@@ -749,11 +470,11 @@ func (s *ReviewService) revExecuteAcceptTx(
 		AuthorityBasis: model.ProposalAcceptanceAuthority{
 			Kind:                     model.AcceptanceAuthorityWebAcceptance,
 			UserSourceObservationRef: obsID,
-			AuthorizedScopeCeiling:   &ceilingScope,
-			Intent:                   intent,
+			AuthorizedScopeCeiling:   &outcome.ceilingScope,
+			Intent:                   st.intent,
 		},
 	}
-	validating, accepted, err := BuildAcceptedProposalTransition(targetProposal, acceptedRevID, acceptedTarget, audit, nowUS)
+	validating, accepted, err := BuildAcceptedProposalTransition(targetProposal, st.acceptedRevID, outcome.acceptedTarget, audit, nowUS)
 	if err != nil {
 		return nil, err
 	}
@@ -766,11 +487,10 @@ func (s *ReviewService) revExecuteAcceptTx(
 		return nil, err
 	}
 
-	if _, err := CascadeSupersedeProposalsTx(tx, changedTargets, supersededProcs, handledProposals, nowUS); err != nil {
+	if _, err := CascadeSupersedeProposalsTx(tx, st.changedTargets, st.supersededProcs, handledProposals, nowUS); err != nil {
 		return nil, err
 	}
-
-	if _, _, err := revFanoutSupportPendingTx(tx, supportSeeds, excludeSuccessors, nowUS); err != nil {
+	if _, _, err := revFanoutSupportPendingTx(tx, st.supportSeeds, st.excludeSuccessors, nowUS); err != nil {
 		return nil, err
 	}
 
@@ -784,9 +504,12 @@ func (s *ReviewService) revExecuteAcceptTx(
 		Reauthorize:        req.Reauthorize,
 		KeepCoreAtom:       req.KeepCoreAtom,
 		AcceptedRevRef:     accepted.ProposalRevisionID.String(),
-		MaterializedRef:    materializedRef,
+		MaterializedRef:    outcome.materializedRef,
 	}
-	if _, err := tx.InsertGovernanceAuditPayload(auditID, req.RequestID.String(), "web_user", actionName, string(original.TargetKind), original.ProposalID.String(), &reviewDigestHex, nowUS, auditPayload); err != nil {
+	if _, err := tx.InsertGovernanceAuditPayload(
+		auditID, req.RequestID.String(), "web_user", actionName,
+		string(original.TargetKind), original.ProposalID.String(), &reviewDigestHex, nowUS, auditPayload,
+	); err != nil {
 		return nil, err
 	}
 
@@ -794,6 +517,369 @@ func (s *ReviewService) revExecuteAcceptTx(
 		Status:             ReviewStatusApplied,
 		CurrentRevisionRef: accepted.ProposalRevisionID.String(),
 		AuditEventRef:      auditID,
+	}, nil
+}
+
+func (s *ReviewService) acceptAtomTx(ctx context.Context, st *revAcceptState) (revAcceptOutcome, error) {
+	tx := st.tx
+	prop := st.targetProposal
+	pl := prop.Payload.Atom
+
+	var baseAtom *model.Atom
+	if prop.TargetID != nil && prop.BaseRevisionID != nil {
+		a, _, err := revGetCurrentAtom(tx, prop.TargetID.AtomID)
+		if err != nil || a.RevisionID != *prop.BaseRevisionID {
+			return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}, nil
+		}
+		baseAtom = a
+	}
+
+	var (
+		atom           model.Atom
+		supMergedAtoms []model.Atom
+		ceilingScope   model.Scope
+		err            error
+	)
+	if pl.Operation == model.ProposalOpDeprecate {
+		if baseAtom == nil || baseAtom.LifecycleStatus != model.AtomLifecycleActive {
+			return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}, nil
+		}
+		ceilingScope = baseAtom.Scope
+		depScope := baseAtom.Scope
+		st.intent.DeprecatedAtomScope = &depScope
+		atom, err = revAtomDeprecationSuccessor(*baseAtom, model.NewRevisionID(), prop.ProposalID, st.acceptedRevID, st.nowUS)
+		if err != nil {
+			return revAcceptOutcome{}, err
+		}
+		st.changedTargets[baseAtom.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: baseAtom.AtomID}
+		st.supportSeeds[baseAtom.RevisionID] = struct{}{}
+		st.excludeSuccessors[baseAtom.RevisionID.String()] = struct{}{}
+	} else {
+		if pl.Operation == model.ProposalOpMerge {
+			mergedAtoms, err := ValidateAtomMergeTx(tx, prop)
+			if err != nil {
+				return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}, nil
+			}
+			for _, ma := range mergedAtoms {
+				if ma.AtomID == baseAtom.AtomID {
+					continue
+				}
+				supAt := max(st.nowUS, ma.CreatedAtUS)
+				parent := ma.RevisionID
+				supAtom := ma
+				supAtom.RevisionID = model.NewRevisionID()
+				supAtom.ParentRevisionID = &parent
+				supAtom.LifecycleStatus = model.AtomLifecycleSuperseded
+				supAtom.AcceptedProposalID = &prop.ProposalID
+				supAtom.AcceptedProposalRevisionID = &st.acceptedRevID
+				supAtom.CreatedAtUS = supAt
+				if err := ma.ValidateSuccessor(supAtom); err != nil {
+					return revAcceptOutcome{}, err
+				}
+				supMergedAtoms = append(supMergedAtoms, supAtom)
+				st.changedTargets[ma.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: ma.AtomID}
+				st.supportSeeds[ma.RevisionID] = struct{}{}
+			}
+		}
+
+		draft := *pl.Draft
+		draft.EvidenceRefs = revNormalizeStrings(append(slices.Clone(draft.EvidenceRefs), prop.EvidenceRefs...))
+		draft.SourceObservationRefs = revNormalizeObservations(append(slices.Clone(draft.SourceObservationRefs), st.obsID))
+		if baseAtom != nil {
+			draft.SourceObservationRefs = revNormalizeObservations(
+				append(slices.Clone(draft.SourceObservationRefs), baseAtom.SourceObservationRefs...),
+			)
+			draft.EvidenceRefs = revNormalizeStrings(append(slices.Clone(draft.EvidenceRefs), baseAtom.EvidenceRefs...))
+			draft.ContradictsRevisionRefs = revNormalizeRevisions(
+				append(slices.Clone(draft.ContradictsRevisionRefs), baseAtom.ContradictsRevisionRefs...),
+			)
+			if baseAtom.Scope.Kind != model.ScopeGlobal {
+				draft.SupportsRevisionRefs = revNormalizeRevisions(
+					append(slices.Clone(draft.SupportsRevisionRefs), baseAtom.SupportsRevisionRefs...),
+				)
+			}
+		}
+		ceilingScope = draft.Scope
+		valHash, err := draft.Value.ExactHash()
+		if err != nil {
+			return revAcceptOutcome{}, err
+		}
+		atomID := model.NewAtomID()
+		var parentRev *model.RevisionID
+		atomCreated := st.nowUS
+		if baseAtom != nil {
+			atomID = baseAtom.AtomID
+			p := baseAtom.RevisionID
+			parentRev = &p
+			atomCreated = max(atomCreated, baseAtom.CreatedAtUS)
+		}
+		accRef := st.auditID
+		atom = model.Atom{
+			AtomID:                  atomID,
+			RevisionID:              model.NewRevisionID(),
+			ParentRevisionID:        parentRev,
+			Kind:                    draft.Kind,
+			EpistemicStatus:         draft.EpistemicStatus,
+			LifecycleStatus:         model.AtomLifecycleActive,
+			Authority:               model.AuthorityUserExplicit,
+			Value:                   draft.Value,
+			Scope:                   draft.Scope,
+			ConditionIRVersion:      1,
+			ApplicabilityExpr:       draft.ApplicabilityExpr,
+			FutureCueLifecycleExprs: draft.FutureCueLifecycleExprs,
+			ValidityInterval:        draft.ValidityInterval,
+			Provenance:              revNormalizeProvenance(draft.Provenance),
+			UserAuthorizationProvenance: &model.UserAuthorizationProvenance{
+				Mode:                     model.UserAuthWebAcceptance,
+				UserSourceObservationRef: st.obsID,
+				SourceMessageHash:        st.msgHash,
+				ExactValueHash:           valHash,
+				AuthorizedScopeCeiling:   ceilingScope,
+				AcceptanceEventRef:       &accRef,
+			},
+			SourceObservationRefs:      draft.SourceObservationRefs,
+			EvidenceRefs:               draft.EvidenceRefs,
+			SupersedesRevisionRefs:     draft.SupersedesRevisionRefs,
+			SupportsRevisionRefs:       draft.SupportsRevisionRefs,
+			ContradictsRevisionRefs:    draft.ContradictsRevisionRefs,
+			AcceptedProposalID:         &prop.ProposalID,
+			AcceptedProposalRevisionID: &st.acceptedRevID,
+			CreatedAtUS:                atomCreated,
+		}
+		if baseAtom != nil {
+			if err := baseAtom.ValidateSuccessor(atom); err != nil {
+				return revAcceptOutcome{}, err
+			}
+			st.changedTargets[baseAtom.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: baseAtom.AtomID}
+			st.supportSeeds[baseAtom.RevisionID] = struct{}{}
+		} else if err := atom.Validate(); err != nil {
+			return revAcceptOutcome{}, err
+		}
+	}
+
+	var atomSupState *string
+	if atom.Scope.Kind == model.ScopeGlobal && atom.LifecycleStatus == model.AtomLifecycleActive {
+		supOK, err := s.revGlobalAtomSupportsCurrent(ctx, tx, atom.SupportsRevisionRefs, st.nowUS)
+		if err != nil {
+			return revAcceptOutcome{}, err
+		}
+		if !supOK {
+			return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "global_support_unavailable"}}, nil
+		}
+		valid := string(SupportStateValid)
+		atomSupState = &valid
+	}
+	if err := st.writeEditProposals(); err != nil {
+		return revAcceptOutcome{}, err
+	}
+	for _, supAtom := range supMergedAtoms {
+		if err := revUpsertAtomModel(tx, supAtom, nil); err != nil {
+			return revAcceptOutcome{}, err
+		}
+	}
+	if err := revUpsertAtomModel(tx, atom, atomSupState); err != nil {
+		return revAcceptOutcome{}, err
+	}
+	if atom.Scope.Kind == model.ScopeGlobal && atom.LifecycleStatus == model.AtomLifecycleActive {
+		appBytes, _ := codec.MarshalCanonical(atom.ApplicabilityExpr)
+		if _, _, err := revCreateSupportContractTx(
+			tx,
+			atom.RevisionID.String(),
+			atom.SupportsRevisionRefs,
+			st.acceptedRevID,
+			string(appBytes),
+			ReviewSupportThreshold{MinimumSurvivingSupport: 1, RequireAuthorization: true},
+			st.nowUS,
+		); err != nil {
+			return revAcceptOutcome{}, err
+		}
+	}
+
+	structHash, err := revAtomSemanticStructureHash(atom)
+	if err != nil {
+		return revAcceptOutcome{}, err
+	}
+	return revAcceptOutcome{
+		acceptedTarget: model.AcceptedProposalTarget{
+			Kind:           model.AcceptedTargetAtom,
+			AtomID:         atom.AtomID,
+			AtomRevisionID: atom.RevisionID,
+			StructureHash:  structHash,
+		},
+		materializedRef: atom.RevisionID.String(),
+		ceilingScope:    ceilingScope,
+	}, nil
+}
+
+func (s *ReviewService) acceptProcedureTx(ctx context.Context, st *revAcceptState) (revAcceptOutcome, error) {
+	tx := st.tx
+	prop := st.targetProposal
+	pl := prop.Payload.Procedure
+
+	var baseProc *revProcedureWithState
+	if prop.TargetID != nil && prop.BaseRevisionID != nil {
+		cur, err := revGetCurrentProcedure(tx, prop.TargetID.ProcedureID)
+		if err != nil || cur.Revision.RevisionID != *prop.BaseRevisionID {
+			return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}, nil
+		}
+		baseProc = cur
+	}
+
+	if pl.Operation == model.ProposalOpDeprecate {
+		if baseProc == nil {
+			return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}, nil
+		}
+		validPub := baseProc.PublicationState == model.ProcedureActiveProbationary ||
+			baseProc.PublicationState == model.ProcedureActiveStable ||
+			baseProc.PublicationState == model.ProcedureReviewHold ||
+			baseProc.PublicationState == model.ProcedureSuspended
+		if !validPub {
+			return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}, nil
+		}
+		ceilingScope := baseProc.Revision.Draft.Scope
+		depScope := ceilingScope
+		st.intent.DeprecatedProcedureScope = &depScope
+
+		if err := st.writeEditProposals(); err != nil {
+			return revAcceptOutcome{}, err
+		}
+		fromS := baseProc.PublicationState
+		evRefs := append(slices.Clone(prop.EvidenceRefs), st.acceptedRevID.String(), st.obsID.String())
+		if _, err := revTransitionProcedureTx(
+			tx, baseProc.Revision, &fromS, model.ProcedureSuperseded,
+			model.ProcReasonManual, nil, baseProc.SupportState, evRefs, st.nowUS,
+		); err != nil {
+			return revAcceptOutcome{}, err
+		}
+		st.supersededProcs[baseProc.Revision.RevisionID] = struct{}{}
+		return revAcceptOutcome{
+			acceptedTarget: model.AcceptedProposalTarget{
+				Kind:                model.AcceptedTargetProcedure,
+				ProcedureID:         baseProc.Revision.ProcedureID,
+				ProcedureRevisionID: baseProc.Revision.RevisionID,
+			},
+			materializedRef: baseProc.Revision.RevisionID.String(),
+			ceilingScope:    ceilingScope,
+		}, nil
+	}
+
+	var toSupersede []revProcedureWithState
+	if pl.Operation == model.ProposalOpMerge {
+		mergedProcs, err := ValidateProcedureMergeTx(tx, prop)
+		if err != nil {
+			return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}, nil
+		}
+		toSupersede = mergedProcs
+	} else if baseProc != nil {
+		toSupersede = []revProcedureWithState{*baseProc}
+	}
+
+	draft := *pl.Draft
+	ceilingScope := draft.Scope
+	procID := model.NewProcedureID()
+	var parentRev *model.RevisionID
+	gen := uint32(1)
+	createdAt := st.nowUS
+	if baseProc != nil {
+		procID = baseProc.Revision.ProcedureID
+		p := baseProc.Revision.RevisionID
+		parentRev = &p
+		gen = baseProc.Revision.RevisionGeneration + 1
+		createdAt = max(createdAt, baseProc.Revision.CreatedAtUS)
+	}
+	newRev := model.ProcedureRevision{
+		ProcedureID:        procID,
+		RevisionID:         model.NewRevisionID(),
+		ParentRevisionID:   parentRev,
+		RevisionGeneration: gen,
+		Draft:              draft,
+		SourceWatermark:    uint64(tx.Seq()),
+		CreatedAtUS:        createdAt,
+	}
+	if baseProc != nil {
+		if err := baseProc.Revision.ValidateSuccessor(newRev); err != nil {
+			return revAcceptOutcome{}, err
+		}
+		st.changedTargets[baseProc.Revision.RevisionID] = model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: procID}
+	} else if err := newRev.Validate(); err != nil {
+		return revAcceptOutcome{}, err
+	}
+
+	var supState *string
+	if newRev.Draft.Scope.Kind == model.ScopeGlobal {
+		supOK, err := s.revGlobalAtomSupportsCurrent(ctx, tx, newRev.Draft.SupportRevisionRefs, st.nowUS)
+		if err != nil {
+			return revAcceptOutcome{}, err
+		}
+		if !supOK {
+			return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "global_support_unavailable"}}, nil
+		}
+		v := string(SupportStateValid)
+		supState = &v
+	}
+
+	if err := st.writeEditProposals(); err != nil {
+		return revAcceptOutcome{}, err
+	}
+	replaceRefs := []string{st.acceptedRevID.String(), st.obsID.String()}
+	for _, sp := range toSupersede {
+		fromS := sp.PublicationState
+		if _, err := revTransitionProcedureTx(
+			tx, sp.Revision, &fromS, model.ProcedureSuperseded,
+			model.ProcReasonReplaced, nil, sp.SupportState, replaceRefs, st.nowUS,
+		); err != nil {
+			return revAcceptOutcome{}, err
+		}
+		st.supersededProcs[sp.Revision.RevisionID] = struct{}{}
+	}
+	if _, err := revTransitionProcedureTx(
+		tx, newRev, nil, model.ProcedureActiveProbationary,
+		model.ProcReasonAccepted, nil, supState, replaceRefs, createdAt,
+	); err != nil {
+		return revAcceptOutcome{}, err
+	}
+	if newRev.Draft.Scope.Kind == model.ScopeGlobal {
+		appBytes, _ := codec.MarshalCanonical(newRev.Draft.ApplicabilityExpr)
+		if _, _, err := revCreateSupportContractTx(
+			tx,
+			newRev.RevisionID.String(),
+			newRev.Draft.SupportRevisionRefs,
+			st.acceptedRevID,
+			string(appBytes),
+			ReviewSupportThreshold{MinimumSurvivingSupport: 1, RequireAuthorization: true},
+			st.nowUS,
+		); err != nil {
+			return revAcceptOutcome{}, err
+		}
+	}
+	return revAcceptOutcome{
+		acceptedTarget: model.AcceptedProposalTarget{
+			Kind:                model.AcceptedTargetProcedure,
+			ProcedureID:         newRev.ProcedureID,
+			ProcedureRevisionID: newRev.RevisionID,
+		},
+		materializedRef: newRev.RevisionID.String(),
+		ceilingScope:    ceilingScope,
+	}, nil
+}
+
+func (s *ReviewService) acceptCoreTx(ctx context.Context, st *revAcceptState) (revAcceptOutcome, error) {
+	pl := st.targetProposal.Payload.CoreMembership
+	target, matRef, err := s.revExecuteCoreAcceptTx(
+		ctx, st.tx, st.targetProposal, *pl, st.req, st.acceptedRevID, st.obsID, st.nowUS,
+		st.changedTargets, st.supportSeeds, st.excludeSuccessors,
+	)
+	if err != nil {
+		var domErr *model.DomainError
+		if errors.As(err, &domErr) && domErr.Code == model.ErrorConflict {
+			return revAcceptOutcome{conflict: &ReviewActionResult{Status: ReviewStatusConflict, Reason: domErr.Message}}, nil
+		}
+		return revAcceptOutcome{}, err
+	}
+	return revAcceptOutcome{
+		acceptedTarget:  target,
+		materializedRef: matRef,
+		ceilingScope:    pl.ScopeIdentity.AsScope(),
 	}, nil
 }
 

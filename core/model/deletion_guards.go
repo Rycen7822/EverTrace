@@ -1,26 +1,11 @@
 package model
 
 import (
-	"slices"
-
 	"evertrace/core/codec"
 )
 
 func NormalizeDeletionGuardRefs(refs []string) []string {
-	if len(refs) == 0 {
-		return []string{}
-	}
-	out := make([]string, 0, len(refs))
-	for _, ref := range refs {
-		if ref != "" {
-			out = append(out, ref)
-		}
-	}
-	if len(out) == 0 {
-		return []string{}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	return codec.DedupSortedStrings(refs)
 }
 
 func DeriveAtomDeletionGuards(

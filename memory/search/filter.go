@@ -659,63 +659,6 @@ func LoadVitalityOverlayFromDB(rx *store.ReadTx) (VitalityOverlaySnapshot, error
 	return snap, stmt.Err()
 }
 
-func loadEffectiveVitalityOverlay(
-	rx *store.ReadTx,
-	overlay VitalityOverlay,
-) (VitalityOverlaySnapshot, error) {
-	if overlay == nil {
-		return LoadVitalityOverlayFromDB(rx)
-	}
-	memSnap := overlay.OverlaySnapshot()
-	snap := VitalityOverlaySnapshot{
-		DormantIDs: make(map[string]struct{}, len(memSnap.DormantIDs)),
-		FadeBps:    make(map[string]uint16, len(memSnap.FadeBps)),
-	}
-	for id := range memSnap.DormantIDs {
-		snap.DormantIDs[id] = struct{}{}
-	}
-	for id, bps := range memSnap.FadeBps {
-		snap.FadeBps[id] = bps
-	}
-	if rx == nil {
-		return snap, nil
-	}
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT object_id, state, fade_multiplier_bps
-		FROM memory_vitality
-	`)
-	if err != nil {
-		return VitalityOverlaySnapshot{}, err
-	}
-	defer stmt.Close()
-	for stmt.Step() {
-		id := stmt.ColumnText(0)
-		state := stmt.ColumnText(1)
-		bps := stmt.ColumnInt64(2)
-		switch state {
-		case "dormant":
-			snap.DormantIDs[id] = struct{}{}
-			delete(snap.FadeBps, id)
-		case "fading":
-			delete(snap.DormantIDs, id)
-			if bps < 0 {
-				bps = 0
-			}
-			if bps > 10_000 {
-				bps = 10_000
-			}
-			snap.FadeBps[id] = uint16(bps)
-		default:
-			delete(snap.DormantIDs, id)
-			delete(snap.FadeBps, id)
-		}
-	}
-	if err := stmt.Err(); err != nil {
-		return VitalityOverlaySnapshot{}, err
-	}
-	return snap, nil
-}
-
 func querySearchDocs(conn *sqlite3.Conn, q string, args []any) ([]store.SearchDoc, error) {
 	docs, err := sqlite.QueryAll(conn, q, func(stmt *sqlite3.Stmt) (store.SearchDoc, error) {
 		return store.ScanSearchDoc(stmt, 0), nil

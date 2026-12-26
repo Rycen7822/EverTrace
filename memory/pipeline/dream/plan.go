@@ -2,7 +2,6 @@ package dream
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"slices"
 	"sort"
@@ -14,6 +13,7 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/extract"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 )
@@ -84,6 +84,9 @@ func collectAllRepoActivity(
 	blockedDB := make(map[model.RepositoryID]struct{})
 
 	record := func(repoID model.RepositoryID, seq int64) {
+		if seq <= 0 {
+			seq = 1
+		}
 		act := activity[repoID]
 		if act == nil {
 			act = &repoActivity{}
@@ -92,221 +95,101 @@ func collectAllRepoActivity(
 		act.record(seq)
 	}
 
-	pStmt, _, err := conn.Prepare(`SELECT repository_id FROM scope_purges`)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for pStmt.Step() {
-		if rid, err := model.ParseRepositoryID(pStmt.ColumnText(0)); err == nil {
+	if err := sqlite.ForEach(conn, `SELECT repository_id FROM scope_purges`, func(stmt *sqlite3.Stmt) error {
+		if rid, err := model.ParseRepositoryID(stmt.ColumnText(0)); err == nil {
 			blockedDB[rid] = struct{}{}
 		}
-	}
-	if err := pStmt.Err(); err != nil {
-		pStmt.Close()
+		return nil
+	}); err != nil {
 		return nil, nil, nil, err
 	}
-	pStmt.Close()
 
-	rStmt, _, err := conn.Prepare(`SELECT repository_id, user_disabled, trust_revoked FROM repositories`)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for rStmt.Step() {
-		rid, err := model.ParseRepositoryID(rStmt.ColumnText(0))
+	if err := sqlite.ForEach(conn, `SELECT repository_id, user_disabled, trust_revoked FROM repositories`, func(stmt *sqlite3.Stmt) error {
+		rid, err := model.ParseRepositoryID(stmt.ColumnText(0))
 		if err != nil {
-			continue
+			return nil
 		}
 		known[rid] = struct{}{}
-		if rStmt.ColumnInt64(1) != 0 || rStmt.ColumnInt64(2) != 0 {
+		if stmt.ColumnInt64(1) != 0 || stmt.ColumnInt64(2) != 0 {
 			blockedDB[rid] = struct{}{}
 		}
-	}
-	if err := rStmt.Err(); err != nil {
-		rStmt.Close()
+		return nil
+	}); err != nil {
 		return nil, nil, nil, err
 	}
-	rStmt.Close()
 
-	srStmt, _, err := conn.Prepare(`SELECT DISTINCT repository_id FROM source_records WHERE repository_id IS NOT NULL`)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for srStmt.Step() {
-		if rid, err := model.ParseRepositoryID(srStmt.ColumnText(0)); err == nil {
+	if err := sqlite.ForEach(conn, `SELECT DISTINCT repository_id FROM source_records WHERE repository_id IS NOT NULL`, func(stmt *sqlite3.Stmt) error {
+		if rid, err := model.ParseRepositoryID(stmt.ColumnText(0)); err == nil {
 			known[rid] = struct{}{}
 		}
-	}
-	if err := srStmt.Err(); err != nil {
-		srStmt.Close()
+		return nil
+	}); err != nil {
 		return nil, nil, nil, err
 	}
-	srStmt.Close()
 
-	atomScopeByRev := make(map[model.RevisionID]model.Scope)
-	aStmt, _, err := conn.Prepare(`SELECT revision_id, is_current, lifecycle_status, updated_seq, payload_json FROM atoms`)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for aStmt.Step() {
-		isCur := aStmt.ColumnInt64(1) != 0
-		life := aStmt.ColumnText(2)
-		seq := aStmt.ColumnInt64(3)
-		var a model.Atom
-		if json.Unmarshal([]byte(aStmt.ColumnText(4)), &a) != nil {
-			continue
-		}
-		atomScopeByRev[a.RevisionID] = a.Scope
-		if isCur && life == string(model.AtomLifecycleActive) {
-			if rid, _, ok := scopeRepoAndWorktree(a.Scope); ok {
-				if seq <= 0 {
-					seq = 1
-				}
-				record(rid, seq)
+	recordSeqRows := func(query string, args ...any) error {
+		return sqlite.ForEach(conn, query, func(stmt *sqlite3.Stmt) error {
+			rawRepo := sqlite.ScanNullText(stmt, 0)
+			if rawRepo == nil || *rawRepo == "" {
+				return nil
 			}
-		}
-	}
-	if err := aStmt.Err(); err != nil {
-		aStmt.Close()
-		return nil, nil, nil, err
-	}
-	aStmt.Close()
-
-	procScopeByRev := make(map[model.RevisionID]model.Scope)
-	type procRec struct {
-		rev model.ProcedureRevision
-		pub model.ProcedurePublicationState
-		seq int64
-	}
-	latestProcs := make(map[model.ProcedureID]procRec)
-	prStmt, _, err := conn.Prepare(`SELECT is_current, publication_state, updated_seq, payload_json FROM procedures`)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for prStmt.Step() {
-		isCur := prStmt.ColumnInt64(0) != 0
-		pub := model.ProcedurePublicationState(prStmt.ColumnText(1))
-		seq := prStmt.ColumnInt64(2)
-		var rev model.ProcedureRevision
-		if json.Unmarshal([]byte(prStmt.ColumnText(3)), &rev) != nil {
-			continue
-		}
-		procScopeByRev[rev.RevisionID] = rev.Draft.Scope
-		if !isCur {
-			continue
-		}
-		if _, _, ok := scopeRepoAndWorktree(rev.Draft.Scope); !ok {
-			continue
-		}
-		prev, exists := latestProcs[rev.ProcedureID]
-		if !exists || rev.RevisionGeneration > prev.rev.RevisionGeneration {
-			latestProcs[rev.ProcedureID] = procRec{rev: rev, pub: pub, seq: seq}
-		}
-	}
-	if err := prStmt.Err(); err != nil {
-		prStmt.Close()
-		return nil, nil, nil, err
-	}
-	prStmt.Close()
-
-	for _, pr := range latestProcs {
-		if pr.pub != model.ProcedureActiveProbationary && pr.pub != model.ProcedureActiveStable {
-			continue
-		}
-		rid, _, ok := scopeRepoAndWorktree(pr.rev.Draft.Scope)
-		if !ok {
-			continue
-		}
-		seq := pr.seq
-		if seq <= 0 {
-			seq = 1
-		}
-		record(rid, seq)
-	}
-
-	propStmt, _, err := conn.Prepare(`
-		SELECT updated_seq, payload_json
-		FROM proposals
-		WHERE is_current = 1 AND created_by = 'agent' AND status IN ('pending', 'validating')
-	`)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	for propStmt.Step() {
-		seq := propStmt.ColumnInt64(0)
-		var p model.RevisionProposal
-		if json.Unmarshal([]byte(propStmt.ColumnText(1)), &p) != nil {
-			continue
-		}
-		if !p.Status.IsOpen() || p.CreatedBy != model.ProposalCreatedByAgent {
-			continue
-		}
-		var sc model.Scope
-		var hasScope bool
-		switch p.Payload.Kind {
-		case model.ProposalTargetAtom:
-			if p.Payload.Atom != nil && p.Payload.Atom.Draft != nil {
-				sc, hasScope = p.Payload.Atom.Draft.Scope, true
-			} else if p.BaseRevisionID != nil {
-				sc, hasScope = atomScopeByRev[*p.BaseRevisionID]
+			if rid, err := model.ParseRepositoryID(*rawRepo); err == nil {
+				record(rid, stmt.ColumnInt64(1))
 			}
-		case model.ProposalTargetProcedure:
-			if p.Payload.Procedure != nil && p.Payload.Procedure.Draft != nil {
-				sc, hasScope = p.Payload.Procedure.Draft.Scope, true
-			} else if p.BaseRevisionID != nil {
-				sc, hasScope = procScopeByRev[*p.BaseRevisionID]
-			}
-		}
-		if !hasScope {
-			continue
-		}
-		if rid, _, ok := scopeRepoAndWorktree(sc); ok {
-			if seq <= 0 {
-				seq = 1
-			}
-			record(rid, seq)
-		}
+			return nil
+		}, args...)
 	}
-	if err := propStmt.Err(); err != nil {
-		propStmt.Close()
+
+	if err := recordSeqRows(`
+		SELECT repository_id, updated_seq
+		FROM atoms
+		WHERE is_current = 1
+		  AND lifecycle_status = 'active'
+		  AND scope_kind IN ('repository', 'worktree')
+		  AND repository_id IS NOT NULL
+	`); err != nil {
 		return nil, nil, nil, err
 	}
-	propStmt.Close()
 
-	dStmt, _, err := conn.Prepare(`
+	if err := recordSeqRows(`
+		SELECT repository_id, updated_seq
+		FROM procedures
+		WHERE is_current = 1
+		  AND publication_state IN ('active_probationary', 'active_stable')
+		  AND scope_kind IN ('repository', 'worktree')
+		  AND repository_id IS NOT NULL
+	`); err != nil {
+		return nil, nil, nil, err
+	}
+
+	if err := recordSeqRows(`
+		SELECT
+			CASE
+				WHEN p.repository_id IS NOT NULL AND (p.scope_kind IS NULL OR p.scope_kind IN ('repository', 'worktree')) THEN p.repository_id
+				WHEN p.target_kind = 'atom' AND a.scope_kind IN ('repository', 'worktree') THEN a.repository_id
+				WHEN p.target_kind = 'procedure' AND pr.scope_kind IN ('repository', 'worktree') THEN pr.repository_id
+			END AS repo_id,
+			p.updated_seq
+		FROM proposals p
+		LEFT JOIN atoms a ON p.repository_id IS NULL AND p.target_kind = 'atom' AND a.revision_id = p.base_revision_id
+		LEFT JOIN procedures pr ON p.repository_id IS NULL AND p.target_kind = 'procedure' AND pr.revision_id = p.base_revision_id
+		WHERE p.is_current = 1
+		  AND p.created_by = 'agent'
+		  AND p.status IN ('pending', 'validating')
+		  AND p.target_kind IN ('atom', 'procedure')
+	`); err != nil {
+		return nil, nil, nil, err
+	}
+
+	if err := recordSeqRows(`
 		SELECT repository_id, updated_seq
 		FROM semantic_digests
 		WHERE repository_id IS NOT NULL AND status <> ?
-	`)
-	if err != nil {
+	`, string(model.DigestStatusRejectedInvalid)); err != nil {
 		return nil, nil, nil, err
 	}
-	dStmt.BindText(1, string(model.DigestStatusRejectedInvalid))
-	for dStmt.Step() {
-		if rid, err := model.ParseRepositoryID(dStmt.ColumnText(0)); err == nil {
-			seq := dStmt.ColumnInt64(1)
-			if seq <= 0 {
-				seq = 1
-			}
-			record(rid, seq)
-		}
-	}
-	if err := dStmt.Err(); err != nil {
-		dStmt.Close()
-		return nil, nil, nil, err
-	}
-	dStmt.Close()
 
 	return activity, known, blockedDB, nil
-}
-
-func loadCoveredDeepDreamKeys(conn *sqlite3.Conn, cfgHash [32]byte) (map[string]struct{}, error) {
-	covered := make(map[string]struct{})
-	err := sqlite.ForEach(conn, `SELECT idempotency_key FROM jobs WHERE kind = ? AND config_hash = ?`,
-		func(stmt *sqlite3.Stmt) error {
-			covered[stmt.ColumnText(0)] = struct{}{}
-			return nil
-		}, Kind, cfgHash[:])
-	return covered, err
 }
 
 func buildQueuedJob(
@@ -323,23 +206,9 @@ func buildQueuedJob(
 	if err != nil {
 		return store.Job{}, err
 	}
-	mid := modelID
-	return store.Job{
-		JobID:             model.NewJobID().String(),
-		IdempotencyKey:    idempotencyKey,
-		Kind:              Kind,
-		TargetRevision:    repoID.String(),
-		TargetWatermark:   targetWatermark,
-		TargetGeneration:  1,
-		AlgorithmRevision: Kind,
-		ModelID:           &mid,
-		Priority:          priority,
-		State:             "queued",
-		Attempt:           1,
-		ConfigHash:        cfgHash,
-		BudgetJSON:        string(budgetBytes),
-		OccurredAtUS:      nowUS,
-	}, nil
+	return extract.NewQueuedJob(
+		idempotencyKey, Kind, repoID.String(), targetWatermark, 1, priority, modelID, cfgHash, string(budgetBytes), nowUS,
+	), nil
 }
 
 func (s *Service) PlanScheduled(
@@ -376,7 +245,7 @@ func (s *Service) PlanScheduled(
 		if len(activity) == 0 {
 			return nil
 		}
-		covered, loadErr = loadCoveredDeepDreamKeys(rx.Conn(), cfgHash)
+		covered, loadErr = extract.LoadCoveredJobKeys(rx, Kind, cfgHash)
 		if loadErr != nil {
 			return loadErr
 		}

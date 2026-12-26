@@ -2,13 +2,17 @@ package security
 
 import (
 	"bytes"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
-	"unicode/utf16"
 	"unicode/utf8"
+
+	"evertrace/core/canonical"
 )
 
 const (
@@ -20,7 +24,6 @@ const (
 	MaxEvidenceSurfaceBytes        = 16384
 
 	minSecretValueBytes = 8
-	maxJSONScanDepth    = 1024
 )
 
 var (
@@ -144,8 +147,7 @@ func Protect(raw []byte, key *DeviceKey) ProtectResult {
 	if key != nil {
 		keyGen = key.Generation()
 		if len(spans) > 0 {
-			encoded := etc1EncodeProtectedSecret(raw, spans)
-			mac := key.hmacEncoded(encoded)
+			mac := key.hmacValue(DomainProtectedSecret, RedactionRevision, protectedSecretValue(raw, spans))
 			digest = mac[:]
 		}
 	}
@@ -428,7 +430,7 @@ func detectJSONCandidates(input []byte) ([]candidate, bool) {
 				for valStart < len(input) && isASCIIWhitespace(input[valStart]) {
 					valStart++
 				}
-				valEnd, valOK := scanJSONValue(input, valStart, 0)
+				valEnd, valOK := scanJSONValueEnd(input, valStart)
 				if !valOK {
 					return nil, false
 				}
@@ -549,12 +551,8 @@ func mapJSONOffsets(raw []byte, candidates []candidate, offset int) bool {
 				var rawWidth, decWidth int
 				b := raw[cursor]
 				if b == '\\' {
-					r, rawW, ok := scanJSONEscape(raw[cursor:])
-					if !ok {
-						return false
-					}
-					decW := utf8.RuneLen(r)
-					if decW < 0 {
+					rawW, decW, ok := jsonEscapeWidths(raw[cursor:])
+					if !ok || decW < 0 {
 						return false
 					}
 					rawWidth, decWidth = rawW, decW
@@ -780,307 +778,89 @@ func applyRedactions(input []byte, candidates []candidate) []byte {
 	return out
 }
 
+func protectedSecretValue(raw []byte, spans []RedactionSpan) canonical.Value {
+	seq := make([]canonical.Value, len(spans))
+	for i, sp := range spans {
+		seq[i] = canonical.Map(
+			canonical.Entry("bytes", canonical.Bytes(raw[sp.Start:sp.End])),
+			canonical.Entry("end", canonical.Uint64(uint64(sp.End))),
+			canonical.Entry("kind", canonical.String(string(sp.Kind))),
+			canonical.Entry("start", canonical.Uint64(uint64(sp.Start))),
+		)
+	}
+	return canonical.Map(
+		canonical.Entry("raw_length", canonical.Uint64(uint64(len(raw)))),
+		canonical.Entry("spans", canonical.Seq(seq...)),
+	)
+}
+
 func isValidStrictJSON(input []byte) bool {
-	if !utf8.Valid(input) {
-		return false
-	}
-	pos := skipJSONWS(input, 0)
-	end, ok := scanJSONValue(input, pos, 0)
-	if !ok {
-		return false
-	}
-	end = skipJSONWS(input, end)
-	return end == len(input)
+	return jsontext.Value(input).IsValid(jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(false))
 }
 
-func skipJSONWS(input []byte, pos int) int {
-	for pos < len(input) {
-		switch input[pos] {
-		case ' ', '\t', '\n', '\r':
-			pos++
-		default:
-			return pos
-		}
-	}
-	return pos
-}
-
-func scanJSONValue(input []byte, pos int, depth int) (int, bool) {
-	if depth > maxJSONScanDepth || pos >= len(input) {
+func scanJSONValueEnd(input []byte, start int) (int, bool) {
+	if start < 0 || start >= len(input) {
 		return 0, false
 	}
-	switch input[pos] {
-	case '{':
-		return scanJSONObject(input, pos, depth+1)
-	case '[':
-		return scanJSONArray(input, pos, depth+1)
-	case '"':
-		return scanJSONString(input, pos)
-	case 't':
-		if bytes.HasPrefix(input[pos:], []byte("true")) {
-			return pos + 4, true
-		}
-		return 0, false
-	case 'f':
-		if bytes.HasPrefix(input[pos:], []byte("false")) {
-			return pos + 5, true
-		}
-		return 0, false
-	case 'n':
-		if bytes.HasPrefix(input[pos:], []byte("null")) {
-			return pos + 4, true
-		}
-		return 0, false
-	default:
-		if input[pos] == '-' || (input[pos] >= '0' && input[pos] <= '9') {
-			return scanJSONNumber(input, pos)
-		}
+	dec := jsontext.NewDecoder(
+		bytes.NewReader(input[start:]),
+		jsontext.AllowDuplicateNames(true),
+		jsontext.AllowInvalidUTF8(false),
+	)
+	if err := dec.SkipValue(); err != nil {
 		return 0, false
 	}
-}
-
-func scanJSONObject(input []byte, pos int, depth int) (int, bool) {
-	pos = skipJSONWS(input, pos+1)
-	if pos < len(input) && input[pos] == '}' {
-		return pos + 1, true
-	}
-	for {
-		if pos >= len(input) || input[pos] != '"' {
-			return 0, false
-		}
-		var ok bool
-		pos, ok = scanJSONString(input, pos)
-		if !ok {
-			return 0, false
-		}
-		pos = skipJSONWS(input, pos)
-		if pos >= len(input) || input[pos] != ':' {
-			return 0, false
-		}
-		pos = skipJSONWS(input, pos+1)
-		pos, ok = scanJSONValue(input, pos, depth)
-		if !ok {
-			return 0, false
-		}
-		pos = skipJSONWS(input, pos)
-		if pos >= len(input) {
-			return 0, false
-		}
-		if input[pos] == '}' {
-			return pos + 1, true
-		}
-		if input[pos] != ',' {
-			return 0, false
-		}
-		pos = skipJSONWS(input, pos+1)
-	}
-}
-
-func scanJSONArray(input []byte, pos int, depth int) (int, bool) {
-	pos = skipJSONWS(input, pos+1)
-	if pos < len(input) && input[pos] == ']' {
-		return pos + 1, true
-	}
-	for {
-		var ok bool
-		pos, ok = scanJSONValue(input, pos, depth)
-		if !ok {
-			return 0, false
-		}
-		pos = skipJSONWS(input, pos)
-		if pos >= len(input) {
-			return 0, false
-		}
-		if input[pos] == ']' {
-			return pos + 1, true
-		}
-		if input[pos] != ',' {
-			return 0, false
-		}
-		pos = skipJSONWS(input, pos+1)
-	}
-}
-
-func scanJSONString(input []byte, pos int) (int, bool) {
-	if pos >= len(input) || input[pos] != '"' {
-		return 0, false
-	}
-	pos++
-	for pos < len(input) {
-		b := input[pos]
-		if b == '"' {
-			return pos + 1, true
-		}
-		if b < 0x20 {
-			return 0, false
-		}
-		if b == '\\' {
-			_, w, ok := scanJSONEscape(input[pos:])
-			if !ok {
-				return 0, false
-			}
-			pos += w
-			continue
-		}
-		if b < 0x80 {
-			pos++
-		} else {
-			r, w := utf8.DecodeRune(input[pos:])
-			if r == utf8.RuneError && w == 1 {
-				return 0, false
-			}
-			pos += w
-		}
-	}
-	return 0, false
-}
-
-func scanJSONNumber(input []byte, pos int) (int, bool) {
-	if pos < len(input) && input[pos] == '-' {
-		pos++
-	}
-	if pos >= len(input) {
-		return 0, false
-	}
-	if input[pos] == '0' {
-		pos++
-	} else if input[pos] >= '1' && input[pos] <= '9' {
-		pos++
-		for pos < len(input) && input[pos] >= '0' && input[pos] <= '9' {
-			pos++
-		}
-	} else {
-		return 0, false
-	}
-	if pos < len(input) && input[pos] == '.' {
-		pos++
-		if pos >= len(input) || input[pos] < '0' || input[pos] > '9' {
-			return 0, false
-		}
-		for pos < len(input) && input[pos] >= '0' && input[pos] <= '9' {
-			pos++
-		}
-	}
-	if pos < len(input) && (input[pos] == 'e' || input[pos] == 'E') {
-		pos++
-		if pos < len(input) && (input[pos] == '+' || input[pos] == '-') {
-			pos++
-		}
-		if pos >= len(input) || input[pos] < '0' || input[pos] > '9' {
-			return 0, false
-		}
-		for pos < len(input) && input[pos] >= '0' && input[pos] <= '9' {
-			pos++
-		}
-	}
-	return pos, true
+	return start + int(dec.InputOffset()), true
 }
 
 func decodeJSONString(rawWithQuotes []byte) (string, bool) {
 	if len(rawWithQuotes) < 2 || rawWithQuotes[0] != '"' || rawWithQuotes[len(rawWithQuotes)-1] != '"' {
 		return "", false
 	}
-	inner := rawWithQuotes[1 : len(rawWithQuotes)-1]
-	var out strings.Builder
-	out.Grow(len(inner))
-	for i := 0; i < len(inner); {
-		b := inner[i]
-		if b < 0x20 || b == '"' {
-			return "", false
-		}
-		if b == '\\' {
-			r, w, ok := scanJSONEscape(inner[i:])
-			if !ok {
-				return "", false
-			}
-			out.WriteRune(r)
-			i += w
-			continue
-		}
-		if b < 0x80 {
-			out.WriteByte(b)
-			i++
-		} else {
-			r, w := utf8.DecodeRune(inner[i:])
-			if r == utf8.RuneError && w == 1 {
-				return "", false
-			}
-			out.WriteRune(r)
-			i += w
-		}
+	dec := jsontext.NewDecoder(bytes.NewReader(rawWithQuotes), jsontext.AllowInvalidUTF8(false))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '"' {
+		return "", false
 	}
-	return out.String(), true
+	s := tok.String()
+	if _, err := dec.ReadToken(); err != io.EOF {
+		return "", false
+	}
+	return s, true
 }
 
-func scanJSONEscape(b []byte) (rune, int, bool) {
+func jsonEscapeWidths(b []byte) (rawW, decW int, ok bool) {
 	if len(b) < 2 || b[0] != '\\' {
 		return 0, 0, false
 	}
 	switch b[1] {
-	case '"':
-		return '"', 2, true
-	case '\\':
-		return '\\', 2, true
-	case '/':
-		return '/', 2, true
-	case 'b':
-		return '\b', 2, true
-	case 'f':
-		return '\f', 2, true
-	case 'n':
-		return '\n', 2, true
-	case 'r':
-		return '\r', 2, true
-	case 't':
-		return '\t', 2, true
+	case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
+		return 2, 1, true
 	case 'u':
 		if len(b) < 6 {
 			return 0, 0, false
 		}
-		unit, ok := parseHex4(b[2:6])
-		if !ok {
+		u, err := strconv.ParseUint(string(b[2:6]), 16, 16)
+		if err != nil {
 			return 0, 0, false
 		}
-		if unit >= 0xD800 && unit <= 0xDBFF {
+		if u >= 0xD800 && u <= 0xDBFF {
 			if len(b) < 12 || b[6] != '\\' || b[7] != 'u' {
 				return 0, 0, false
 			}
-			low, ok := parseHex4(b[8:12])
-			if !ok || low < 0xDC00 || low > 0xDFFF {
+			low, err := strconv.ParseUint(string(b[8:12]), 16, 16)
+			if err != nil || low < 0xDC00 || low > 0xDFFF {
 				return 0, 0, false
 			}
-			return utf16.DecodeRune(rune(unit), rune(low)), 12, true
+			return 12, 4, true
 		}
-		if unit >= 0xDC00 && unit <= 0xDFFF {
+		if u >= 0xDC00 && u <= 0xDFFF {
 			return 0, 0, false
 		}
-		return rune(unit), 6, true
+		return 6, utf8.RuneLen(rune(u)), true
 	default:
 		return 0, 0, false
 	}
-}
-
-func parseHex4(b []byte) (uint16, bool) {
-	if len(b) != 4 {
-		return 0, false
-	}
-	var v uint16
-	for i := range 4 {
-		c := b[i]
-		var d uint16
-		switch {
-		case c >= '0' && c <= '9':
-			d = uint16(c - '0')
-		case c >= 'a' && c <= 'f':
-			d = uint16(c-'a') + 10
-		case c >= 'A' && c <= 'F':
-			d = uint16(c-'A') + 10
-		default:
-			return 0, false
-		}
-		v = (v << 4) | d
-	}
-	return v, true
 }
 
 func isASCIIWhitespace(b byte) bool {

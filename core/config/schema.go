@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"evertrace/core/codec"
 	"evertrace/core/security"
 
 	toml "github.com/pelletier/go-toml/v2"
@@ -817,13 +818,13 @@ func ResolveDataDir(raw string) (string, error) {
 }
 
 func ResolveDataDirWithEnv(raw, home string, lookupEnv func(string) (string, bool)) (string, error) {
-	if raw == "" || hasControlRune(raw) {
+	if raw == "" || codec.HasControlRune(raw) {
 		return "", ErrUnresolvedDataDir
 	}
 	var expanded string
 	switch {
 	case raw == "~" || strings.HasPrefix(raw, "~/"):
-		if home == "" || !filepath.IsAbs(home) || hasControlRune(home) {
+		if home == "" || !filepath.IsAbs(home) || codec.HasControlRune(home) {
 			return "", ErrUnresolvedDataDir
 		}
 		if raw == "~" {
@@ -867,7 +868,7 @@ func ResolveDataDirWithEnv(raw, home string, lookupEnv func(string) (string, boo
 	default:
 		expanded = raw
 	}
-	if !filepath.IsAbs(expanded) || hasControlRune(expanded) {
+	if !filepath.IsAbs(expanded) || codec.HasControlRune(expanded) {
 		return "", ErrUnresolvedDataDir
 	}
 	return expanded, nil
@@ -878,7 +879,7 @@ func appendEnvPath(name, suffix string, lookupEnv func(string) (string, bool)) (
 		return "", ErrUnresolvedDataDir
 	}
 	base, ok := lookupEnv(name)
-	if !ok || base == "" || !filepath.IsAbs(base) || hasControlRune(base) {
+	if !ok || base == "" || !filepath.IsAbs(base) || codec.HasControlRune(base) {
 		return "", ErrUnresolvedDataDir
 	}
 	trimmed := strings.TrimLeft(suffix, "/")

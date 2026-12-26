@@ -11,6 +11,7 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/security"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/textguard"
 )
 
 // EmbedSearchQuery reserves LocalFallbackReserve before deadline and returns nil on any
@@ -91,7 +92,7 @@ func RewriteDeepQueries(
 		snippets = append(snippets, llm.DeepSearchSnippet{
 			CandidateID: cand.CandidateID,
 			ObjectKind:  objKind,
-			Text:        truncateUTF8Bytes(cand.Text, llm.DeepSearchSnippetMaxBytes),
+			Text:        textguard.TruncateUTF8(cand.Text, llm.DeepSearchSnippetMaxBytes),
 		})
 	}
 	input := llm.DeepSearchRewriteInput{

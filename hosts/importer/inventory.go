@@ -910,24 +910,28 @@ func (s *InventoryService) resolveInventoryHost(
 	}
 
 	fallbackConfigDirs := make(map[adapter.HostKind]string, 3)
+	var homes adapter.HostHomeRoots
 	if homeDir != "" {
-		fallbackConfigDirs[adapter.HostCodex] = filepath.Join(homeDir, ".codex")
-		fallbackConfigDirs[adapter.HostPi] = filepath.Join(homeDir, ".pi", "agent")
-		fallbackConfigDirs[adapter.HostAgy] = filepath.Join(homeDir, ".gemini", "config")
+		homes = adapter.ResolveHostHomes(func(k string) (string, bool) {
+			if k == "HOME" {
+				return homeDir, true
+			}
+			return "", false
+		})
 	} else {
-		homes := adapter.ResolveHostHomes(os.LookupEnv)
-		if homes.CodexHome != "" {
-			fallbackConfigDirs[adapter.HostCodex] = homes.CodexHome
-		}
-		if homes.PiAgentDir != "" {
-			fallbackConfigDirs[adapter.HostPi] = homes.PiAgentDir
-		}
-		if homes.GeminiConfigDir != "" {
-			fallbackConfigDirs[adapter.HostAgy] = homes.GeminiConfigDir
-		}
+		homes = adapter.ResolveHostHomes(os.LookupEnv)
 		if homes.HomeDir != "" {
 			homeDir = homes.HomeDir
 		}
+	}
+	if homes.CodexHome != "" {
+		fallbackConfigDirs[adapter.HostCodex] = homes.CodexHome
+	}
+	if homes.PiAgentDir != "" {
+		fallbackConfigDirs[adapter.HostPi] = homes.PiAgentDir
+	}
+	if homes.GeminiConfigDir != "" {
+		fallbackConfigDirs[adapter.HostAgy] = homes.GeminiConfigDir
 	}
 
 	configDirFor := func(kind adapter.HostKind) string {

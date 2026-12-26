@@ -3,13 +3,20 @@ package store
 import (
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 
 	"evertrace/storage/sqlite"
 	"github.com/ncruces/go-sqlite3"
 )
+
+const sessionSelectCols = `
+	source_key, session_id, source_instance_id, revision, source_path, source_format,
+	source_revision, source_fingerprint, host, model_profile, title,
+	is_subagent, source_missing, metadata_state, body_state, access_decision,
+	workspace_resolution_kind, workspace_hint, resolved_repository_id, resolved_worktree_id,
+	prospective_repository_id, prospective_worktree_id, prospective_origin_closed,
+	file_size, file_mtime_us, started_at_us, ended_at_us, updated_at_us, updated_seq, metadata_json`
 
 func ComputeSessionUpdatedAtUS(startedAtUS, endedAtUS *int64, fileMtimeUS int64) int64 {
 	var hasMax bool
@@ -100,15 +107,7 @@ func (tx *Tx) UpsertSession(s Session) error {
 }
 
 func (r *ReadTx) GetSession(sourceKey string, includeMissing bool) (*Session, error) {
-	q := `
-		SELECT source_key, session_id, source_instance_id, revision, source_path, source_format,
-		       source_revision, source_fingerprint, host, model_profile, title,
-		       is_subagent, source_missing, metadata_state, body_state, access_decision,
-		       workspace_resolution_kind, workspace_hint, resolved_repository_id, resolved_worktree_id,
-		       prospective_repository_id, prospective_worktree_id, prospective_origin_closed,
-		       file_size, file_mtime_us, started_at_us, ended_at_us, updated_at_us, updated_seq, metadata_json
-		FROM sessions WHERE source_key = ?
-	`
+	q := `SELECT ` + sessionSelectCols + ` FROM sessions WHERE source_key = ?`
 	if !includeMissing {
 		q += ` AND source_missing = 0`
 	}
@@ -222,58 +221,29 @@ func (r *ReadTx) resolveTaskRequestRootSources(taskID string) (instIDs, sessIDs 
 		return nil, nil, tErr
 	}
 
-	refs := make([]string, 0, len(refSet))
-	for ref := range refSet {
-		refs = append(refs, ref)
-	}
-	sort.Strings(refs)
-
+	refs := sortedKeys(refSet)
 	instSet := make(map[string]struct{})
 	sessSet := make(map[string]struct{})
-	const batchSize = 64
-	for start := 0; start < len(refs); start += batchSize {
-		end := min(start+batchSize, len(refs))
-		batch := refs[start:end]
-		ph := strings.Repeat("?,", len(batch))
-		ph = ph[:len(ph)-1]
-		sStmt, _, err := r.conn.Prepare(`
+	if err := forEachChunk(refs, scopeBatchSize, func(batch []string) error {
+		ph := placeholders(len(batch))
+		args := append(stringsToAny(batch), stringsToAny(batch)...)
+		return forEachRow(r.conn, `
 			SELECT DISTINCT source_instance_id, source_session_ref
 			FROM source_records
-			WHERE source_observation_id IN (` + ph + `) OR source_receipt_id IN (` + ph + `)
-		`)
-		if err != nil {
-			return nil, nil, err
-		}
-		idx := 1
-		for range 2 {
-			for _, ref := range batch {
-				sStmt.BindText(idx, ref)
-				idx++
-			}
-		}
-		for sStmt.Step() {
-			if v := sStmt.ColumnText(0); v != "" {
+			WHERE source_observation_id IN (`+ph+`) OR source_receipt_id IN (`+ph+`)
+		`, func(stmt *sqlite3.Stmt) error {
+			if v := stmt.ColumnText(0); v != "" {
 				instSet[v] = struct{}{}
 			}
-			if v := sStmt.ColumnText(1); v != "" {
+			if v := stmt.ColumnText(1); v != "" {
 				sessSet[v] = struct{}{}
 			}
-		}
-		sErr := sStmt.Err()
-		sStmt.Close()
-		if sErr != nil {
-			return nil, nil, sErr
-		}
+			return nil
+		}, args...)
+	}); err != nil {
+		return nil, nil, err
 	}
-	for id := range instSet {
-		instIDs = append(instIDs, id)
-	}
-	for id := range sessSet {
-		sessIDs = append(sessIDs, id)
-	}
-	sort.Strings(instIDs)
-	sort.Strings(sessIDs)
-	return instIDs, sessIDs, nil
+	return sortedKeys(instSet), sortedKeys(sessSet), nil
 }
 
 // ListSourceCatalog hides subagents unless IncludeSubagents is set or SessionID/SourceInstanceID is exact;
@@ -361,20 +331,12 @@ func (r *ReadTx) ListSourceCatalog(q SourceCatalogQuery) (*SourceCatalogPage, er
 			return nil, rErr
 		}
 		if len(reqInsts) > 0 {
-			ph := strings.Repeat("?,", len(reqInsts))
-			ph = ph[:len(ph)-1]
-			taskConds = append(taskConds, `COALESCE(s.source_instance_id, s.source_key) IN (`+ph+`)`)
-			for _, id := range reqInsts {
-				args = append(args, id)
-			}
+			taskConds = append(taskConds, `COALESCE(s.source_instance_id, s.source_key) IN (`+placeholders(len(reqInsts))+`)`)
+			args = append(args, stringsToAny(reqInsts)...)
 		}
 		if len(reqSesses) > 0 {
-			ph := strings.Repeat("?,", len(reqSesses))
-			ph = ph[:len(ph)-1]
-			taskConds = append(taskConds, `s.session_id IN (`+ph+`)`)
-			for _, id := range reqSesses {
-				args = append(args, id)
-			}
+			taskConds = append(taskConds, `s.session_id IN (`+placeholders(len(reqSesses))+`)`)
+			args = append(args, stringsToAny(reqSesses)...)
 		}
 		conds = append(conds, `(`+strings.Join(taskConds, ` OR `)+`)`)
 	}
@@ -707,7 +669,7 @@ func (r *ReadTx) ListSourceRecordsBySession(sessionID string) ([]SourceRecord, e
 }
 
 func (r *ReadTx) ListSourceRecordsByObsIDs(obsIDs []string) ([]SourceRecord, error) {
-	unique := dedupSortedNonEmpty(obsIDs)
+	unique := uniqueStrings(obsIDs)
 	if len(unique) == 0 {
 		return []SourceRecord{}, nil
 	}
@@ -720,7 +682,7 @@ func (r *ReadTx) ListSourceRecordsByObsIDs(obsIDs []string) ([]SourceRecord, err
 		if err := sqlite.ForEach(r.conn, q, func(stmt *sqlite3.Stmt) error {
 			out = append(out, ScanSourceRecord(stmt))
 			return nil
-		}, stringsToAnyArgs(chunk)...); err != nil {
+		}, stringsToAny(chunk)...); err != nil {
 			return nil, err
 		}
 	}

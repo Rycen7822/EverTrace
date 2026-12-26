@@ -337,7 +337,7 @@ func probeCodexPayload(raw []byte) (kind string, completed *adapter.ClassifiedRe
 }
 
 func classifyCompletedItem(eventOK bool, itemRaw []byte) adapter.ClassifiedRecord {
-	fields, err := decodeExactObject(itemRaw)
+	fields, err := jsonscan.DecodeUniqueJSONObject(itemRaw)
 	if err != nil {
 		return classifiedUnsupported(adapter.UnsupportedUnknownRecordType)
 	}
@@ -464,7 +464,7 @@ func validateCompletedContentArray(raw json.RawMessage, expectedType string, all
 	}
 	nonEmpty := false
 	for _, item := range items {
-		fields, err := decodeExactObject(item)
+		fields, err := jsonscan.DecodeUniqueJSONObject(item)
 		if err != nil {
 			return false, false
 		}
@@ -507,7 +507,7 @@ func validateTextElements(raw json.RawMessage) bool {
 		return false
 	}
 	for _, item := range items {
-		fields, err := decodeExactObject(item)
+		fields, err := jsonscan.DecodeUniqueJSONObject(item)
 		if err != nil {
 			return false
 		}
@@ -515,7 +515,7 @@ func validateTextElements(raw json.RawMessage) bool {
 		for k, v := range fields {
 			switch k {
 			case "byte_range":
-				br, err := decodeExactObject(v)
+				br, err := jsonscan.DecodeUniqueJSONObject(v)
 				if err != nil || len(br) != 2 {
 					return false
 				}
@@ -539,7 +539,7 @@ func validateTextElements(raw json.RawMessage) bool {
 }
 
 func validateMemoryCitation(raw json.RawMessage) bool {
-	fields, err := decodeExactObject(raw)
+	fields, err := jsonscan.DecodeUniqueJSONObject(raw)
 	if err != nil || len(fields) != 2 {
 		return false
 	}
@@ -553,7 +553,7 @@ func validateMemoryCitation(raw json.RawMessage) bool {
 		return false
 	}
 	for _, e := range entries {
-		ef, err := decodeExactObject(e)
+		ef, err := jsonscan.DecodeUniqueJSONObject(e)
 		if err != nil || len(ef) != 4 {
 			return false
 		}
@@ -585,7 +585,7 @@ func validateMessageQuestions(raw json.RawMessage) bool {
 		return false
 	}
 	for _, item := range items {
-		fields, err := decodeExactObject(item)
+		fields, err := jsonscan.DecodeUniqueJSONObject(item)
 		if err != nil {
 			return false
 		}
@@ -693,7 +693,7 @@ func validateCompletedCommandExecution(fields map[string]json.RawMessage) bool {
 }
 
 func validateRustDuration(raw json.RawMessage) bool {
-	fields, err := decodeExactObject(raw)
+	fields, err := jsonscan.DecodeUniqueJSONObject(raw)
 	if err != nil || len(fields) != 2 {
 		return false
 	}
@@ -702,14 +702,6 @@ func validateRustDuration(raw json.RawMessage) bool {
 	}
 	nanos, ok := parseStrictUint64(fields["nanos"])
 	return ok && nanos < 1_000_000_000
-}
-
-func decodeExactObject(data []byte) (map[string]json.RawMessage, error) {
-	fields, err := jsonscan.DecodeUniqueJSONObject(data)
-	if err != nil {
-		return nil, ErrUnsupportedRecord
-	}
-	return fields, nil
 }
 
 func decodeJSONArray(raw json.RawMessage) ([]json.RawMessage, bool) {

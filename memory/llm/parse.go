@@ -2,8 +2,9 @@ package llm
 
 import (
 	"bytes"
-	"encoding/json"
+	jsonv1 "encoding/json"
 	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +18,58 @@ import (
 	"evertrace/core/codec"
 	"evertrace/core/model"
 )
+
+var wireUnmarshalOpts = jsonv2.JoinOptions(
+	jsonv1.DefaultOptionsV1(),
+	jsonv2.RejectUnknownMembers(false),
+	jsonv2.MatchCaseInsensitiveNames(false),
+	jsonv1.MatchCaseSensitiveDelimiter(false),
+	jsonv1.ReportErrorsWithLegacySemantics(false),
+	jsontext.AllowDuplicateNames(false),
+	jsontext.AllowInvalidUTF8(false),
+)
+
+var wireSyntaxOpts = jsonv2.JoinOptions(
+	jsontext.AllowDuplicateNames(false),
+	jsontext.AllowInvalidUTF8(false),
+)
+
+func unmarshalWireStrict(data []byte, dst any) error {
+	if !utf8.Valid(data) {
+		return ErrSchema
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ErrSchema
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), wireSyntaxOpts)
+	if err := jsonv2.UnmarshalDecode(dec, dst, wireUnmarshalOpts); err != nil {
+		return ErrSchema
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return ErrSchema
+	}
+	return nil
+}
+
+func unmarshalWireArray[T any](data []byte) ([]T, error) {
+	if !utf8.Valid(data) {
+		return nil, ErrSchema
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, ErrSchema
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), wireSyntaxOpts)
+	var items []T
+	if err := jsonv2.UnmarshalDecode(dec, &items, wireUnmarshalOpts); err != nil {
+		return nil, ErrSchema
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return nil, ErrSchema
+	}
+	return items, nil
+}
 
 func StripJSONCodeFence(raw string) string {
 	trimmed := strings.TrimSpace(raw)
@@ -35,21 +88,18 @@ func StripJSONCodeFence(raw string) string {
 // leaving multi-key objects intact so strict decoding rejects injected sibling fields.
 func UnwrapJSONRoot(content string) ([]byte, error) {
 	stripped := []byte(StripJSONCodeFence(content))
-	if !utf8.Valid(stripped) {
+	var root jsontext.Value
+	if err := codec.UnmarshalStrict(stripped, &root); err != nil {
 		return nil, ErrSchema
 	}
-	if err := validateStrictJSON(stripped); err != nil {
-		return nil, err
-	}
-	if firstNonSpace(stripped) != '{' {
+	if root.Kind() != '{' {
 		return stripped, nil
 	}
-	entries, err := decodeStrictObjectEntries(stripped)
-	if err != nil {
-		return nil, err
+	var env struct {
+		Response jsontext.Value `json:"response"`
 	}
-	if len(entries) == 1 && entries[0].key == "response" && firstNonSpace(entries[0].val) == '{' {
-		return entries[0].val, nil
+	if err := codec.UnmarshalStrict(stripped, &env); err == nil && len(env.Response) > 0 && env.Response.Kind() == '{' {
+		return env.Response, nil
 	}
 	return stripped, nil
 }
@@ -78,11 +128,8 @@ func (s *FlexSlice[T]) UnmarshalJSON(data []byte) error {
 		*s = FlexSlice[T](items)
 		return nil
 	case '{':
-		entries, err := decodeStrictObjectEntries(trimmed)
-		if err != nil {
-			return err
-		}
-		if len(entries) == 0 {
+		var empty struct{}
+		if err := codec.UnmarshalStrict(trimmed, &empty); err == nil {
 			*s = make([]T, 0)
 			return nil
 		}
@@ -191,7 +238,7 @@ func NormalizeOutcomeScore(raw []byte) (*uint8, error) {
 		if trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9') {
 			return nil, fmt.Errorf("%w: expected number or string for outcome_score", ErrSchema)
 		}
-		var num json.Number
+		var num jsonv1.Number
 		if err := codec.UnmarshalStrict(trimmed, &num); err != nil {
 			return nil, err
 		}
@@ -269,118 +316,41 @@ func (s *defaultOnNullSlice[T]) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-var (
-	defaultConstraintTrueJSON  = []byte(`{"op":"eq","field":"revision_active","value":{"kind":"boolean","value":true}}`)
-	defaultConstraintFalseJSON = []byte(`{"op":"eq","field":"revision_active","value":{"kind":"boolean","value":false}}`)
-)
-
-func defaultConstraintJSON(activeMatch bool) []byte {
-	if activeMatch {
-		return defaultConstraintTrueJSON
-	}
-	return defaultConstraintFalseJSON
-}
-
-// UnwrapProcedureJSONConstraints strips tagged {"kind":"constraint"|"always"} wrappers LLMs sometimes emit.
-func UnwrapProcedureJSONConstraints(raw []byte) ([]byte, error) {
-	if firstNonSpace(raw) != '{' {
-		return raw, nil
-	}
-	entries, err := decodeStrictObjectEntries(raw)
-	if err != nil {
-		return nil, err
-	}
-	fields := []struct {
-		name        string
-		activeMatch bool
-	}{
-		{"applicability_expr", true},
-		{"avoid_expr", false},
-		{"completion_expr", false},
-	}
-	for _, f := range fields {
-		idx := findEntry(entries, f.name)
-		if idx < 0 {
-			entries = append(entries, objEntry{key: f.name, val: defaultConstraintJSON(f.activeMatch)})
-		} else {
-			unwrapped, err := unwrapOrDefaultConstraintExpr(entries[idx].val, f.activeMatch)
-			if err != nil {
-				return nil, err
-			}
-			entries[idx].val = unwrapped
-		}
-	}
-	if actIdx := findEntry(entries, "actions"); actIdx >= 0 && firstNonSpace(entries[actIdx].val) == '{' {
-		actEntries, err := decodeStrictObjectEntries(entries[actIdx].val)
-		if err != nil {
-			return nil, err
-		}
-		if brIdx := findEntry(actEntries, "branches"); brIdx >= 0 && firstNonSpace(actEntries[brIdx].val) == '[' {
-			brItems, err := decodeArrayElements(actEntries[brIdx].val)
-			if err != nil {
-				return nil, err
-			}
-			for i, brRaw := range brItems {
-				if firstNonSpace(brRaw) != '{' {
-					continue
-				}
-				bEntries, err := decodeStrictObjectEntries(brRaw)
-				if err != nil {
-					return nil, err
-				}
-				if cIdx := findEntry(bEntries, "condition"); cIdx < 0 {
-					bEntries = append(bEntries, objEntry{key: "condition", val: defaultConstraintJSON(true)})
-				} else {
-					unwrapped, err := unwrapOrDefaultConstraintExpr(bEntries[cIdx].val, true)
-					if err != nil {
-						return nil, err
-					}
-					bEntries[cIdx].val = unwrapped
-				}
-				brItems[i] = encodeObjectEntries(bEntries)
-			}
-			actEntries[brIdx].val = encodeArrayElements(brItems)
-			entries[actIdx].val = encodeObjectEntries(actEntries)
-		}
-	}
-	return encodeObjectEntries(entries), nil
-}
-
-func unwrapOrDefaultConstraintExpr(raw []byte, activeMatch bool) ([]byte, error) {
+func decodeLenientConstraintExpr(raw jsontext.Value, activeMatch bool) (model.ConstraintExpr, error) {
 	cur := bytes.TrimSpace(raw)
-	if len(cur) > 0 && cur[0] == '{' {
-		entries, err := decodeStrictObjectEntries(cur)
-		if err != nil {
-			return nil, err
-		}
-		kindIdx := findEntry(entries, "kind")
-		if kindIdx >= 0 {
-			var kindStr string
-			if codec.UnmarshalStrict(entries[kindIdx].val, &kindStr) == nil {
-				if kindStr == "constraint" {
-					if exprIdx := findEntry(entries, "expr"); exprIdx >= 0 {
-						cur = bytes.TrimSpace(entries[exprIdx].val)
-					}
-				}
-			}
-		}
-	}
 	if len(cur) == 0 || bytes.Equal(cur, []byte("null")) {
-		return defaultConstraintJSON(activeMatch), nil
+		return model.DefaultProcedureConstraintExpr(activeMatch), nil
 	}
 	if cur[0] == '{' {
-		entries, err := decodeStrictObjectEntries(cur)
-		if err != nil {
-			return nil, err
+		var wrapper struct {
+			Kind string         `json:"kind"`
+			Expr jsontext.Value `json:"expr"`
 		}
-		if kindIdx := findEntry(entries, "kind"); kindIdx >= 0 {
-			var kindStr string
-			if codec.UnmarshalStrict(entries[kindIdx].val, &kindStr) == nil && kindStr == "always" {
-				return defaultConstraintJSON(activeMatch), nil
+		if err := codec.UnmarshalStrict(cur, &wrapper); err == nil {
+			switch wrapper.Kind {
+			case "always":
+				if len(wrapper.Expr) == 0 {
+					return model.DefaultProcedureConstraintExpr(activeMatch), nil
+				}
+			case "constraint":
+				cur = bytes.TrimSpace(wrapper.Expr)
+				if len(cur) == 0 || bytes.Equal(cur, []byte("null")) {
+					return model.DefaultProcedureConstraintExpr(activeMatch), nil
+				}
+				var innerAlways struct {
+					Kind string `json:"kind"`
+				}
+				if err := codec.UnmarshalStrict(cur, &innerAlways); err == nil && innerAlways.Kind == "always" {
+					return model.DefaultProcedureConstraintExpr(activeMatch), nil
+				}
 			}
 		}
 	}
-	return cur, nil
+	var expr model.ConstraintExpr
+	if err := codec.UnmarshalStrict(cur, &expr); err != nil {
+		return model.ConstraintExpr{}, err
+	}
+	return expr, nil
 }
 
 func ParseEpisodeSummaryOutput(content string) (EpisodeSummary, error) {
@@ -388,44 +358,19 @@ func ParseEpisodeSummaryOutput(content string) (EpisodeSummary, error) {
 	if err != nil {
 		return EpisodeSummary{}, ErrSchema
 	}
-	if firstNonSpace(rootBytes) != '{' {
-		return EpisodeSummary{}, ErrSchema
-	}
-	entries, err := decodeStrictObjectEntries(rootBytes)
-	if err != nil {
-		return EpisodeSummary{}, ErrSchema
-	}
-
-	var atomsRaw []byte
-	filtered := make([]objEntry, 0, len(entries))
-	for _, e := range entries {
-		if e.key == "atoms" {
-			atomsRaw = e.val
-		} else {
-			filtered = append(filtered, e)
-		}
-	}
-
-	var atoms []ProviderExtractedAtom
-	if len(atomsRaw) == 0 {
-		atoms = []ProviderExtractedAtom{}
-	} else {
-		atoms, err = parseLenientArrayItems[ProviderExtractedAtom](atomsRaw, "episode_summary_atom", "")
-		if err != nil {
-			return EpisodeSummary{}, err
-		}
-		if len(atoms) > 2 {
-			atoms = atoms[:2]
-		}
-	}
-
-	var summary EpisodeSummary
-	if err := codec.UnmarshalStrict(encodeObjectEntries(filtered), &summary); err != nil {
+	var raw rawEpisodeSummary
+	if err := codec.UnmarshalStrict(rootBytes, &raw); err != nil {
 		slog.Warn("provider episode_summary failed schema validation", "error", err, "content_len", len(content))
 		return EpisodeSummary{}, ErrSchema
 	}
-	summary.Atoms = atoms
-	return summary, nil
+	atoms, err := parseLenientArrayItems[ProviderExtractedAtom](raw.Atoms, "episode_summary_atom")
+	if err != nil {
+		return EpisodeSummary{}, err
+	}
+	if len(atoms) > 2 {
+		atoms = atoms[:2]
+	}
+	return raw.toEpisodeSummary(atoms), nil
 }
 
 func ParseAssetReconcileOutput(content string) (AssetReconcileOutput, error) {
@@ -442,12 +387,10 @@ func ParseAssetReconcileOutput(content string) (AssetReconcileOutput, error) {
 }
 
 func ParseProcedureDistillationOutput(content string) (ProcedureDistillOutput, error) {
-	ops, err := parseLenientEnvelope[ProcedureDistillationOp](
+	ops, err := parseLenientOpsEnvelope[ProcedureDistillationOp](
 		content,
 		"procedure_distillation",
-		"ops",
 		"procedure_distillation_op",
-		"procedure",
 	)
 	if err != nil {
 		return ProcedureDistillOutput{}, err
@@ -459,13 +402,18 @@ func ParseProcedureDistillationOutput(content string) (ProcedureDistillOutput, e
 }
 
 func ParseDeepDreamCleanupOutput(content string) (DeepDreamCleanupOutput, error) {
-	decisions, err := parseLenientEnvelope[DeepDreamCleanupDecision](
-		content,
-		"deep_dream_cleanup",
-		"decisions",
-		"deep_dream_cleanup_decision",
-		"refined_procedure",
-	)
+	rootBytes, err := UnwrapJSONRoot(content)
+	if err != nil {
+		slog.Warn("provider output failed JSON parsing", "kind", "deep_dream_cleanup", "error", err, "content_len", len(content))
+		return DeepDreamCleanupOutput{}, ErrSchema
+	}
+	var env struct {
+		Decisions jsontext.Value `json:"decisions"`
+	}
+	if err := codec.UnmarshalStrict(rootBytes, &env); err != nil {
+		return DeepDreamCleanupOutput{}, ErrSchema
+	}
+	decisions, err := parseLenientArrayItems[DeepDreamCleanupDecision](env.Decisions, "deep_dream_cleanup_decision")
 	if err != nil {
 		return DeepDreamCleanupOutput{}, err
 	}
@@ -473,12 +421,10 @@ func ParseDeepDreamCleanupOutput(content string) (DeepDreamCleanupOutput, error)
 }
 
 func ParseDeepDreamActiveInspectOutput(content string) (DeepDreamActiveOutput, error) {
-	ops, err := parseLenientEnvelope[DeepDreamActiveOp](
+	ops, err := parseLenientOpsEnvelope[DeepDreamActiveOp](
 		content,
 		"deep_dream_active_inspect",
-		"ops",
 		"deep_dream_active_op",
-		"refined_procedure",
 	)
 	if err != nil {
 		return DeepDreamActiveOutput{}, err
@@ -538,230 +484,54 @@ func ParseDeepSearchOutput(content string) (DeepSearchRewriteDecision, error) {
 	return decision, nil
 }
 
-func parseLenientEnvelope[T any](
-	content string,
-	rootLabel string,
-	key string,
-	itemLabel string,
-	procField string,
-) ([]T, error) {
+func parseLenientOpsEnvelope[T any](content, rootLabel, itemLabel string) ([]T, error) {
 	rootBytes, err := UnwrapJSONRoot(content)
 	if err != nil {
 		slog.Warn("provider output failed JSON parsing", "kind", rootLabel, "error", err, "content_len", len(content))
 		return nil, ErrSchema
 	}
-	if firstNonSpace(rootBytes) != '{' {
+	var env struct {
+		Ops jsontext.Value `json:"ops"`
+	}
+	if err := codec.UnmarshalStrict(rootBytes, &env); err != nil {
 		return nil, ErrSchema
 	}
-	entries, err := decodeStrictObjectEntries(rootBytes)
-	if err != nil {
-		return nil, ErrSchema
-	}
-	var arrRaw []byte
-	for _, e := range entries {
-		if e.key != key {
-			return nil, ErrSchema
-		}
-		arrRaw = e.val
-	}
-	if len(arrRaw) == 0 {
-		return []T{}, nil
-	}
-	return parseLenientArrayItems[T](arrRaw, itemLabel, procField)
+	return parseLenientArrayItems[T](env.Ops, itemLabel)
 }
 
-func parseLenientArrayItems[T any](raw []byte, itemLabel, procField string) ([]T, error) {
+func parseLenientArrayItems[T any](raw jsontext.Value, itemLabel string) ([]T, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
 		return []T{}, nil
 	}
-	var rawItems [][]byte
+	var rawItems []jsontext.Value
 	switch trimmed[0] {
 	case '[':
-		elems, err := decodeArrayElements(trimmed)
-		if err != nil {
+		if err := codec.UnmarshalStrict(trimmed, &rawItems); err != nil {
 			return nil, ErrSchema
 		}
-		rawItems = elems
 	case '{':
-		entries, err := decodeStrictObjectEntries(trimmed)
-		if err != nil {
-			return nil, ErrSchema
-		}
-		if len(entries) == 0 {
+		var empty struct{}
+		if err := codec.UnmarshalStrict(trimmed, &empty); err == nil {
 			return []T{}, nil
 		}
-		rawItems = [][]byte{trimmed}
+		var obj jsontext.Value
+		if err := codec.UnmarshalStrict(trimmed, &obj); err != nil {
+			return nil, ErrSchema
+		}
+		rawItems = []jsontext.Value{trimmed}
 	default:
 		return nil, ErrSchema
 	}
 
 	out := make([]T, 0, len(rawItems))
 	for _, itemRaw := range rawItems {
-		candidate := itemRaw
-		if procField != "" && firstNonSpace(candidate) == '{' {
-			rewritten, err := rewriteItemProcedureField(candidate, procField)
-			if err != nil {
-				slog.Warn("dropped malformed provider array item", "kind", itemLabel, "error", err)
-				continue
-			}
-			candidate = rewritten
-		}
 		var parsed T
-		if err := codec.UnmarshalStrict(candidate, &parsed); err != nil {
+		if err := codec.UnmarshalStrict(itemRaw, &parsed); err != nil {
 			slog.Warn("dropped malformed provider array item", "kind", itemLabel, "error", err)
 			continue
 		}
 		out = append(out, parsed)
 	}
 	return out, nil
-}
-
-func rewriteItemProcedureField(itemRaw []byte, procField string) ([]byte, error) {
-	entries, err := decodeStrictObjectEntries(itemRaw)
-	if err != nil {
-		return nil, err
-	}
-	idx := findEntry(entries, procField)
-	if idx < 0 || firstNonSpace(entries[idx].val) != '{' {
-		return itemRaw, nil
-	}
-	unwrapped, err := UnwrapProcedureJSONConstraints(entries[idx].val)
-	if err != nil {
-		return nil, err
-	}
-	entries[idx].val = unwrapped
-	return encodeObjectEntries(entries), nil
-}
-
-type objEntry struct {
-	key string
-	val []byte
-}
-
-func validateStrictJSON(data []byte) error {
-	dec := jsontext.NewDecoder(
-		bytes.NewReader(data),
-		jsontext.AllowDuplicateNames(false),
-		jsontext.AllowInvalidUTF8(false),
-	)
-	if _, err := dec.ReadValue(); err != nil {
-		return err
-	}
-	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return codec.ErrTrailingData
-	}
-	return nil
-}
-
-func decodeStrictObjectEntries(data []byte) ([]objEntry, error) {
-	dec := jsontext.NewDecoder(
-		bytes.NewReader(data),
-		jsontext.AllowDuplicateNames(false),
-		jsontext.AllowInvalidUTF8(false),
-	)
-	tok, err := dec.ReadToken()
-	if err != nil {
-		return nil, err
-	}
-	if tok.Kind() != '{' {
-		return nil, ErrSchema
-	}
-	var entries []objEntry
-	for dec.PeekKind() != '}' {
-		kTok, err := dec.ReadToken()
-		if err != nil {
-			return nil, err
-		}
-		key := kTok.String()
-		vRaw, err := dec.ReadValue()
-		if err != nil {
-			return nil, err
-		}
-		entries = append(entries, objEntry{
-			key: key,
-			val: append([]byte(nil), vRaw...),
-		})
-	}
-	if _, err := dec.ReadToken(); err != nil {
-		return nil, err
-	}
-	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return nil, codec.ErrTrailingData
-	}
-	return entries, nil
-}
-
-func decodeArrayElements(data []byte) ([][]byte, error) {
-	dec := jsontext.NewDecoder(
-		bytes.NewReader(data),
-		jsontext.AllowDuplicateNames(false),
-		jsontext.AllowInvalidUTF8(false),
-	)
-	tok, err := dec.ReadToken()
-	if err != nil {
-		return nil, err
-	}
-	if tok.Kind() != '[' {
-		return nil, ErrSchema
-	}
-	var elems [][]byte
-	for dec.PeekKind() != ']' {
-		vRaw, err := dec.ReadValue()
-		if err != nil {
-			return nil, err
-		}
-		elems = append(elems, append([]byte(nil), vRaw...))
-	}
-	if _, err := dec.ReadToken(); err != nil {
-		return nil, err
-	}
-	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return nil, codec.ErrTrailingData
-	}
-	return elems, nil
-}
-
-func findEntry(entries []objEntry, key string) int {
-	for i := range entries {
-		if entries[i].key == key {
-			return i
-		}
-	}
-	return -1
-}
-
-func encodeObjectEntries(entries []objEntry) []byte {
-	var buf bytes.Buffer
-	enc := jsontext.NewEncoder(&buf, jsontext.EscapeForHTML(false), jsontext.EscapeForJS(false))
-	_ = enc.WriteToken(jsontext.BeginObject)
-	for _, e := range entries {
-		_ = enc.WriteToken(jsontext.String(e.key))
-		_ = enc.WriteValue(e.val)
-	}
-	_ = enc.WriteToken(jsontext.EndObject)
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
-}
-
-func encodeArrayElements(elems [][]byte) []byte {
-	var buf bytes.Buffer
-	enc := jsontext.NewEncoder(&buf, jsontext.EscapeForHTML(false), jsontext.EscapeForJS(false))
-	_ = enc.WriteToken(jsontext.BeginArray)
-	for _, el := range elems {
-		_ = enc.WriteValue(el)
-	}
-	_ = enc.WriteToken(jsontext.EndArray)
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'})
-}
-
-func firstNonSpace(b []byte) byte {
-	for _, c := range b {
-		switch c {
-		case ' ', '\t', '\r', '\n':
-			continue
-		default:
-			return c
-		}
-	}
-	return 0
 }

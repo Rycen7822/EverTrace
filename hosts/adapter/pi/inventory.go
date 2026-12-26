@@ -9,11 +9,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
-	"unicode/utf8"
 
 	"evertrace/core/model"
 	"evertrace/core/security"
+	"evertrace/edge/jsonscan"
 	"evertrace/edge/wire"
 	"evertrace/hosts/adapter"
 	"evertrace/hosts/repo"
@@ -104,18 +103,13 @@ type SettingsLayer struct {
 func ParseSettingsLayer(data []byte, baseDir, home string) (SettingsLayer, error) {
 	normBase, okBase := wire.NormalizeLexicalAbsolute(baseDir)
 	normHome, okHome := wire.NormalizeLexicalAbsolute(home)
-	if !okBase || !okHome || !utf8.Valid(data) {
+	if !okBase || !okHome {
 		return SettingsLayer{}, ErrInventoryParse
 	}
 	data = bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 
-	var root map[string]json.RawMessage
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if err := dec.Decode(&root); err != nil || root == nil {
-		return SettingsLayer{}, ErrInventoryParse
-	}
-	var trailing any
-	if dec.Decode(&trailing) == nil {
+	root, err := jsonscan.DecodeExactJSONObject(data)
+	if err != nil {
 		return SettingsLayer{}, ErrInventoryParse
 	}
 
@@ -493,15 +487,13 @@ func PlanInventoryWithFlags(
 	if ctx.Err() != nil {
 		return adapter.FiniteAssetPlan{}, ctx.Err()
 	}
-	if budget != nil && !budget.Deadline.IsZero() && time.Now().After(budget.Deadline) {
-		return adapter.FiniteAssetPlan{}, ErrInventoryBudget
+	b := adapter.NewPlanBudgetTracker(budget, defaultMaxInventoryItems, 0, ErrInventoryBudget)
+	b.PreserveContextCancel = true
+	if err := b.CheckTime(ctx); err != nil {
+		return adapter.FiniteAssetPlan{}, err
 	}
-	walkCtx := ctx
-	if budget != nil && !budget.Deadline.IsZero() {
-		var cancel context.CancelFunc
-		walkCtx, cancel = context.WithDeadline(ctx, budget.Deadline)
-		defer cancel()
-	}
+	walkCtx, cancel := b.WithDeadline(ctx)
+	defer cancel()
 	if req.DynamicCLIFlag {
 		flags.SelectionsObserved = false
 	}
@@ -526,27 +518,11 @@ func PlanInventoryWithFlags(
 		return adapter.FiniteAssetPlan{}, ErrInventoryParse
 	}
 
-	maxBytes := int64(0)
-	if budget != nil && budget.MaxBytes > 0 {
-		maxBytes = budget.MaxBytes
-	}
-	var bytesRead int64
-	chargeBytes := func(n int) error {
-		if maxBytes <= 0 {
-			return nil
-		}
-		bytesRead += int64(n)
-		if bytesRead > maxBytes {
-			return ErrInventoryBudget
-		}
-		return nil
-	}
-
 	trustStore, trustID, trustBytes, err := repo.ReadPiTrustStore(normAgent)
 	if err != nil {
 		return adapter.FiniteAssetPlan{}, err
 	}
-	if err := chargeBytes(len(trustBytes)); err != nil {
+	if err := b.ConsumeBytes(int64(len(trustBytes))); err != nil {
 		return adapter.FiniteAssetPlan{}, err
 	}
 	trustEvidence, err := trustStore.Lookup(normCwd)
@@ -578,7 +554,7 @@ func PlanInventoryWithFlags(
 		return adapter.FiniteAssetPlan{}, err
 	}
 	if hasGlobal {
-		if err := chargeBytes(len(globalBytes)); err != nil {
+		if err := b.ConsumeBytes(int64(len(globalBytes))); err != nil {
 			return adapter.FiniteAssetPlan{}, err
 		}
 		parsed, err := ParseSettingsLayer(globalBytes, normAgent, normHome)
@@ -599,7 +575,7 @@ func PlanInventoryWithFlags(
 			return adapter.FiniteAssetPlan{}, err
 		}
 		if hasProj {
-			if err := chargeBytes(len(projBytes)); err != nil {
+			if err := b.ConsumeBytes(int64(len(projBytes))); err != nil {
 				return adapter.FiniteAssetPlan{}, err
 			}
 			parsed, err := ParseSettingsLayer(projBytes, piDir, normHome)
@@ -625,27 +601,6 @@ func PlanInventoryWithFlags(
 		MarkerProofs:       markers,
 	}
 
-	remainingItems := defaultMaxInventoryItems
-	if budget != nil && budget.MaxItems > 0 {
-		remainingItems = budget.MaxItems
-	}
-	consumeItem := func() error {
-		if ctx.Err() != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				return ErrInventoryBudget
-			}
-			return ctx.Err()
-		}
-		if budget != nil && !budget.Deadline.IsZero() && !time.Now().Before(budget.Deadline) {
-			return ErrInventoryBudget
-		}
-		if remainingItems <= 0 {
-			return ErrInventoryBudget
-		}
-		remainingItems--
-		return nil
-	}
-
 	type assetDedupKey struct {
 		scope   string
 		absPath string
@@ -666,7 +621,7 @@ func PlanInventoryWithFlags(
 	}
 
 	for _, instr := range detailed.InstructionFiles {
-		if err := consumeItem(); err != nil {
+		if err := b.ConsumeItem(ctx); err != nil {
 			return adapter.FiniteAssetPlan{}, err
 		}
 		kind := adapter.AssetKindContextDoc
@@ -701,8 +656,7 @@ func PlanInventoryWithFlags(
 			scope,
 			normAgent,
 			selection,
-			&remainingItems,
-			consumeItem,
+			&b,
 			appendUniqueAsset,
 		); err != nil {
 			return adapter.FiniteAssetPlan{}, err
@@ -719,8 +673,7 @@ func collectPiRootAssets(
 	scope string,
 	normAgent string,
 	selection SourceSelection,
-	remainingItems *int,
-	consumeItem func() error,
+	b *adapter.PlanBudgetTracker,
 	appendUniqueAsset func(adapter.PlannedAsset),
 ) error {
 	if r.ResourceKind == ResourceExtensions && IsManagedEvertraceExtension(r.Root, normAgent) {
@@ -765,7 +718,7 @@ func collectPiRootAssets(
 		if fileID == nil {
 			return nil
 		}
-		if err := consumeItem(); err != nil {
+		if err := b.ConsumeItem(parentCtx); err != nil {
 			return err
 		}
 		if !selection.AssetEnabled(r.Scope, r.ResourceKind, r.Root, r.SelectorBaseDir, normAgent) {
@@ -787,16 +740,16 @@ func collectPiRootAssets(
 		}
 		defer root.Close()
 
-		var walk func(rel string, depth int) error
-		walk = func(rel string, depth int) error {
-			include := func(name string) bool {
+		err = adapter.WalkConfinedDir(walkCtx, root, b, adapter.ConfinedWalkOptions{
+			PageSize: 256,
+			Include: func(parentRel, name string) bool {
 				if strings.HasPrefix(name, ".") || name == "node_modules" {
 					return false
 				}
 				if r.ResourceKind == ResourceExtensions {
 					childRel := name
-					if rel != "" {
-						childRel = rel + "/" + name
+					if parentRel != "" {
+						childRel = parentRel + "/" + name
 					}
 					absPath := filepath.Join(r.Root, filepath.FromSlash(childRel))
 					if IsManagedEvertraceExtension(absPath, normAgent) {
@@ -804,84 +757,57 @@ func collectPiRootAssets(
 					}
 				}
 				return true
-			}
-
-			windowLimit := *remainingItems
-			if windowLimit <= 0 {
-				windowLimit = 1
-			}
-			entries, hasMore, err := root.ListDirectoryWindow(walkCtx, rel, "", windowLimit, include)
-			if err != nil {
-				return mapWalkErr(err)
-			}
-
-			for _, e := range entries {
-				if err := consumeItem(); err != nil {
-					return err
+			},
+			OnListErr: mapWalkErr,
+		}, func(childRel string, depth int, e security.DirectoryEntry) (bool, error) {
+			absPath := filepath.Join(r.Root, filepath.FromSlash(childRel))
+			switch e.Type {
+			case security.EntryUnsupported:
+				return false, ErrInventoryParse
+			case security.EntryDirectory:
+				switch r.ResourceKind {
+				case ResourceSkills:
+					if depth >= maxSkillDepth {
+						return false, ErrInventoryBudget
+					}
+					return true, nil
+				case ResourceExtensions:
+					if depth == 0 {
+						return true, nil
+					}
+				case ResourcePrompts:
 				}
-				childRel := e.Name
-				if rel != "" {
-					childRel = rel + "/" + e.Name
+			case security.EntryFile:
+				matched := false
+				switch r.ResourceKind {
+				case ResourceSkills:
+					matched = e.Name == "SKILL.md" || (depth == 0 && strings.HasSuffix(e.Name, ".md"))
+				case ResourcePrompts:
+					matched = depth == 0 && strings.HasSuffix(e.Name, ".md")
+				case ResourceExtensions:
+					if depth == 0 {
+						matched = strings.HasSuffix(e.Name, ".ts") || strings.HasSuffix(e.Name, ".js")
+					} else if depth == 1 {
+						matched = e.Name == "index.ts" || e.Name == "index.js"
+					}
 				}
-				absPath := filepath.Join(r.Root, filepath.FromSlash(childRel))
-
-				switch e.Type {
-				case security.EntryUnsupported:
-					return ErrInventoryParse
-				case security.EntryDirectory:
-					switch r.ResourceKind {
-					case ResourceSkills:
-						if depth >= maxSkillDepth {
-							return ErrInventoryBudget
-						}
-						if err := walk(childRel, depth+1); err != nil {
-							return err
-						}
-					case ResourceExtensions:
-						if depth == 0 {
-							if err := walk(childRel, 1); err != nil {
-								return err
-							}
-						}
-					case ResourcePrompts:
-						// Pi prompts only scan depth-0 regular .md files.
-					}
-				case security.EntryFile:
-					matched := false
-					switch r.ResourceKind {
-					case ResourceSkills:
-						matched = e.Name == "SKILL.md" || (depth == 0 && strings.HasSuffix(e.Name, ".md"))
-					case ResourcePrompts:
-						matched = depth == 0 && strings.HasSuffix(e.Name, ".md")
-					case ResourceExtensions:
-						if depth == 0 {
-							matched = strings.HasSuffix(e.Name, ".ts") || strings.HasSuffix(e.Name, ".js")
-						} else if depth == 1 {
-							matched = e.Name == "index.ts" || e.Name == "index.js"
-						}
-					}
-					if !matched {
-						continue
-					}
-					if !selection.AssetEnabled(r.Scope, r.ResourceKind, absPath, r.SelectorBaseDir, normAgent) {
-						continue
-					}
-					appendUniqueAsset(adapter.PlannedAsset{
-						Kind:     r.AssetKind,
-						RootDir:  r.Root,
-						RelPath:  childRel,
-						Scope:    scope,
-						Optional: false,
-					})
+				if !matched {
+					return false, nil
 				}
+				if !selection.AssetEnabled(r.Scope, r.ResourceKind, absPath, r.SelectorBaseDir, normAgent) {
+					return false, nil
+				}
+				appendUniqueAsset(adapter.PlannedAsset{
+					Kind:     r.AssetKind,
+					RootDir:  r.Root,
+					RelPath:  childRel,
+					Scope:    scope,
+					Optional: false,
+				})
 			}
-			if hasMore {
-				return ErrInventoryBudget
-			}
-			return nil
-		}
-
-		if err := walk("", 0); err != nil {
+			return false, nil
+		})
+		if err != nil {
 			return err
 		}
 		if err := root.Revalidate(); err != nil {

@@ -165,7 +165,6 @@ func TestSearchPhase1To3CursorFrontierTOCTOU(t *testing.T) {
 		Store:            st,
 		Config:           &cfg,
 		EmbeddingClient:  embedClient,
-		Vitality:         vit,
 		VitalityRecorder: vit,
 	}
 
@@ -365,7 +364,6 @@ func TestSearchPhase8WatermarkGuardsTasksAndBindings(t *testing.T) {
 				Store:            st,
 				Config:           &cfg,
 				RerankClient:     rrClient,
-				Vitality:         vit,
 				VitalityRecorder: vit,
 			}
 
@@ -414,151 +412,142 @@ func TestSearchPhase8WatermarkGuardsTasksAndBindings(t *testing.T) {
 }
 
 func TestSearchPhase1To3DormancyAndSuppressionTOCTOU(t *testing.T) {
-	for _, withInMemOverlay := range []bool{true, false} {
-		name := "db_only_vitality"
-		if withInMemOverlay {
-			name = "stale_in_memory_vitality_overlay"
+	t.Run("db_vitality", func(t *testing.T) {
+		ctx := context.Background()
+		st, err := store.Open(filepath.Join(t.TempDir(), "evertrace.sqlite"))
+		if err != nil {
+			t.Fatalf("store.Open: %v", err)
 		}
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			st, err := store.Open(filepath.Join(t.TempDir(), "evertrace.sqlite"))
-			if err != nil {
-				t.Fatalf("store.Open: %v", err)
-			}
-			t.Cleanup(func() { _ = st.Close() })
+		t.Cleanup(func() { _ = st.Close() })
 
-			repoStr := model.NewRepositoryID().String()
-			var keepAtomID, dormantAtomID, suppressAtomID, suppressRevID string
-			if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-				if err := tx.UpsertRepository(store.Repository{
-					RepositoryID:       repoStr,
-					RepositoryRevision: 1,
-					ObjectFormat:       "sha1",
-					CurrentPath:        "/tmp/" + repoStr,
-					RecordedAtUS:       1_000,
-					PayloadJSON:        `{}`,
+		repoStr := model.NewRepositoryID().String()
+		var keepAtomID, dormantAtomID, suppressAtomID, suppressRevID string
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       repoStr,
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CurrentPath:        "/tmp/" + repoStr,
+				RecordedAtUS:       1_000,
+				PayloadJSON:        `{}`,
+			}); err != nil {
+				return err
+			}
+			keepAtomID, _ = seedCursorTestAtom(
+				t, tx, repoStr, "p13-keep", "r3_dormant_toctou_canary active keep", 10_000,
+			)
+			dormantAtomID, _ = seedCursorTestAtom(
+				t, tx, repoStr, "p13-dormant", "r3_dormant_toctou_canary turns dormant", 10_001,
+			)
+			suppressAtomID, suppressRevID = seedCursorTestAtom(
+				t, tx, repoStr, "p13-suppress", "r3_dormant_toctou_canary turns suppressed", 10_002,
+			)
+			return nil
+		}); err != nil {
+			t.Fatalf("seed fixture: %v", err)
+		}
+
+		eng, err := forgetting.New(st)
+		if err != nil {
+			t.Fatalf("forgetting.New: %v", err)
+		}
+		vit := &realForgettingVitality{eng: eng}
+
+		var mutatedOnce atomic.Bool
+		embedClient := &hookEmbeddingClient{
+			modelName: "test-embed",
+			dims:      4,
+			onEmbed: func(callCtx context.Context) error {
+				if !mutatedOnce.CompareAndSwap(false, true) {
+					return nil
+				}
+				dormAt := int64(20_000)
+				reason := "idle_expired"
+				if err := st.WithWriteTx(callCtx, func(tx *store.Tx) error {
+					return tx.UpsertMemoryVitality(store.MemoryVitality{
+						ObjectKind:        "atom",
+						ObjectID:          dormantAtomID,
+						State:             "dormant",
+						DormantAtUS:       &dormAt,
+						DormantReason:     &reason,
+						FadeMultiplierBPS: 10_000,
+						UpdatedAtUS:       20_000,
+					})
 				}); err != nil {
 					return err
 				}
-				keepAtomID, _ = seedCursorTestAtom(
-					t, tx, repoStr, "p13-keep", "r3_dormant_toctou_canary active keep", 10_000,
+				guards, gErr := model.DeriveObjectDeletionGuards(
+					model.ObjectDeletionTarget{
+						Kind:   model.ProposalTargetAtom,
+						AtomID: model.AtomID(suppressAtomID),
+					},
+					"claim",
+					[]string{"r3_dormant_toctou_canary turns suppressed"},
+					repoStr,
+					nil,
 				)
-				dormantAtomID, _ = seedCursorTestAtom(
-					t, tx, repoStr, "p13-dormant", "r3_dormant_toctou_canary turns dormant", 10_001,
-				)
-				suppressAtomID, suppressRevID = seedCursorTestAtom(
-					t, tx, repoStr, "p13-suppress", "r3_dormant_toctou_canary turns suppressed", 10_002,
-				)
-				return nil
-			}); err != nil {
-				t.Fatalf("seed fixture: %v", err)
-			}
-
-			eng, err := forgetting.New(st)
-			if err != nil {
-				t.Fatalf("forgetting.New: %v", err)
-			}
-			vit := &realForgettingVitality{eng: eng}
-
-			var mutatedOnce atomic.Bool
-			embedClient := &hookEmbeddingClient{
-				modelName: "test-embed",
-				dims:      4,
-				onEmbed: func(callCtx context.Context) error {
-					if !mutatedOnce.CompareAndSwap(false, true) {
-						return nil
-					}
-					dormAt := int64(20_000)
-					reason := "idle_expired"
-					if err := st.WithWriteTx(callCtx, func(tx *store.Tx) error {
-						return tx.UpsertMemoryVitality(store.MemoryVitality{
-							ObjectKind:        "atom",
-							ObjectID:          dormantAtomID,
-							State:             "dormant",
-							DormantAtUS:       &dormAt,
-							DormantReason:     &reason,
-							FadeMultiplierBPS: 10_000,
-							UpdatedAtUS:       20_000,
-						})
-					}); err != nil {
-						return err
-					}
-					guards, gErr := model.DeriveObjectDeletionGuards(
-						model.ObjectDeletionTarget{
-							Kind:   model.ProposalTargetAtom,
-							AtomID: model.AtomID(suppressAtomID),
-						},
-						"claim",
-						[]string{"r3_dormant_toctou_canary turns suppressed"},
-						repoStr,
-						nil,
-					)
-					if gErr != nil {
-						return gErr
-					}
-					_, fErr := st.ForgetObject(callCtx, store.ForgetObjectRequest{
-						TargetKind:       "atom",
-						TargetID:         suppressAtomID,
-						Guards:           guards,
-						ExactRevisionIDs: []string{suppressRevID},
-						RecordedAtUS:     20_000,
-					})
-					return fErr
-				},
-			}
-
-			cfg := config.DefaultConfig()
-			cfg.Search.FastCandidateLimit = 10
-			cfg.Embedding = newEnabledEmbedConfig(t)
-
-			svc := &search.Service{
-				Store:            st,
-				Config:           &cfg,
-				EmbeddingClient:  embedClient,
-				VitalityRecorder: vit,
-			}
-			if withInMemOverlay {
-				svc.Vitality = vit
-			}
-
-			res, err := svc.Search(ctx, search.SearchRequest{
-				RequestID: model.NewRequestID().String(),
-				Workspace: repoStr,
-				Input:     "r3_dormant_toctou_canary",
-			})
-			if err != nil {
-				t.Fatalf("Search err: %v", err)
-			}
-			if !mutatedOnce.Load() {
-				t.Fatalf("expected Phase 2 embed hook to run")
-			}
-			if res.Status != search.StatusOk || len(res.Items) != 1 || res.Items[0].ObjectRef != keepAtomID {
-				t.Fatalf("expected only keepAtomID (%s), got status=%s items=%+v warnings=%v",
-					keepAtomID, res.Status, res.Items, res.Warnings)
-			}
-			for _, it := range res.Items {
-				if it.ObjectRef == dormantAtomID {
-					t.Fatalf("dormant atom leaked into normal search results: %+v", it)
-				}
-				if it.ObjectRef == suppressAtomID {
-					t.Fatalf("suppressed atom leaked into normal search results: %+v", it)
-				}
-			}
-
-			if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-				mv, gErr := rx.GetMemoryVitality("atom", dormantAtomID)
 				if gErr != nil {
 					return gErr
 				}
-				if mv.State != "dormant" || mv.WeakStreak != 0 || mv.LastWeakHitAtUS != 0 {
-					t.Fatalf("dormant atom received weak hit or mutated: %+v", mv)
-				}
-				return nil
-			}); err != nil {
-				t.Fatalf("verify memory_vitality: %v", err)
-			}
+				_, fErr := st.ForgetObject(callCtx, store.ForgetObjectRequest{
+					TargetKind:       "atom",
+					TargetID:         suppressAtomID,
+					Guards:           guards,
+					ExactRevisionIDs: []string{suppressRevID},
+					RecordedAtUS:     20_000,
+				})
+				return fErr
+			},
+		}
+
+		cfg := config.DefaultConfig()
+		cfg.Search.FastCandidateLimit = 10
+		cfg.Embedding = newEnabledEmbedConfig(t)
+
+		svc := &search.Service{
+			Store:            st,
+			Config:           &cfg,
+			EmbeddingClient:  embedClient,
+			VitalityRecorder: vit,
+		}
+
+		res, err := svc.Search(ctx, search.SearchRequest{
+			RequestID: model.NewRequestID().String(),
+			Workspace: repoStr,
+			Input:     "r3_dormant_toctou_canary",
 		})
-	}
+		if err != nil {
+			t.Fatalf("Search err: %v", err)
+		}
+		if !mutatedOnce.Load() {
+			t.Fatalf("expected Phase 2 embed hook to run")
+		}
+		if res.Status != search.StatusOk || len(res.Items) != 1 || res.Items[0].ObjectRef != keepAtomID {
+			t.Fatalf("expected only keepAtomID (%s), got status=%s items=%+v warnings=%v",
+				keepAtomID, res.Status, res.Items, res.Warnings)
+		}
+		for _, it := range res.Items {
+			if it.ObjectRef == dormantAtomID {
+				t.Fatalf("dormant atom leaked into normal search results: %+v", it)
+			}
+			if it.ObjectRef == suppressAtomID {
+				t.Fatalf("suppressed atom leaked into normal search results: %+v", it)
+			}
+		}
+
+		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			mv, gErr := rx.GetMemoryVitality("atom", dormantAtomID)
+			if gErr != nil {
+				return gErr
+			}
+			if mv.State != "dormant" || mv.WeakStreak != 0 || mv.LastWeakHitAtUS != 0 {
+				t.Fatalf("dormant atom received weak hit or mutated: %+v", mv)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("verify memory_vitality: %v", err)
+		}
+	})
 }
 
 func TestSearchPhase4DeepRound2DormantAndSuppressedTOCTOU(t *testing.T) {
@@ -661,7 +650,6 @@ func TestSearchPhase4DeepRound2DormantAndSuppressedTOCTOU(t *testing.T) {
 		Store:            st,
 		Config:           &cfg,
 		SemanticClient:   semClient,
-		Vitality:         vit,
 		VitalityRecorder: vit,
 	}
 
@@ -757,7 +745,6 @@ func TestSearchPhase4DeepRound2StaleCursorFrontierTOCTOU(t *testing.T) {
 		Store:            st,
 		Config:           &cfg,
 		SemanticClient:   semClient,
-		Vitality:         vit,
 		VitalityRecorder: vit,
 	}
 
@@ -894,7 +881,6 @@ func TestSearchPhase6PostRerankDormantProcedureTOCTOU(t *testing.T) {
 		Store:            st,
 		Config:           &cfg,
 		RerankClient:     rrClient,
-		Vitality:         vit,
 		VitalityRecorder: vit,
 		ProcedureRouter:  router,
 	}

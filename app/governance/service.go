@@ -660,8 +660,10 @@ func revUpsertAtomModel(tx *store.Tx, a model.Atom, supportState *string) error 
 }
 
 func revSyncAtomSearchDoc(tx *store.Tx, a model.Atom) error {
-	if err := revMarkParentSearchDocHistorical(tx, a.ParentRevisionID); err != nil {
-		return err
+	if a.ParentRevisionID != nil {
+		if err := tx.MarkParentSearchDocsHistorical(a.ParentRevisionID.String()); err != nil {
+			return err
+		}
 	}
 	_, repoID, wtID, taskID := revScopeColumns(&a.Scope)
 	lifecycle := "active"
@@ -677,7 +679,7 @@ func revSyncAtomSearchDoc(tx *store.Tx, a model.Atom) error {
 	if a.Value.Object != nil && *a.Value.Object != "" {
 		text += " " + *a.Value.Object
 	}
-	return revUpsertRevisionSearchDoc(tx, store.SearchDoc{
+	return tx.UpsertRevisionSearchDoc(store.SearchDoc{
 		DocID:                 a.RevisionID.String(),
 		RowVariant:            "object",
 		CandidateID:           opsPtr(a.RevisionID.String()),

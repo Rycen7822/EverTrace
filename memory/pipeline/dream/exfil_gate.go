@@ -4,14 +4,15 @@ import (
 	"slices"
 
 	"evertrace/core/model"
+	"evertrace/memory/pipeline/extract"
 )
 
-type deletionAdmissionKind uint8
+type deletionAdmissionKind = extract.AdmissionDecision
 
 const (
-	deletionClear deletionAdmissionKind = iota
-	deletionHistoricalConflict
-	deletionFixedSuppression
+	deletionClear              = extract.AdmissionClear
+	deletionFixedSuppression   = extract.AdmissionFixedSuppression
+	deletionHistoricalConflict = extract.AdmissionHistoricalConflict
 )
 
 func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposal) deletionAdmissionKind {
@@ -29,71 +30,21 @@ func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposa
 			return deletionFixedSuppression
 		}
 	}
-	if proposal.Payload.Kind == model.ProposalTargetAtom && proposal.Payload.Atom != nil {
-		pl := proposal.Payload.Atom
-		for _, rev := range pl.MergedRevisionRefs {
-			if _, del := snap.DeletedExactRevs[rev]; del {
-				return deletionFixedSuppression
-			}
-		}
-		if pl.Draft != nil {
-			relRevs := slices.Concat(
-				pl.Draft.SupersedesRevisionRefs,
-				pl.Draft.SupportsRevisionRefs,
-				pl.Draft.ContradictsRevisionRefs,
-				pl.Draft.Value.CriticalRevisionRefs,
-			)
-			for _, rev := range relRevs {
-				if _, del := snap.DeletedExactRevs[rev]; del {
-					return deletionFixedSuppression
-				}
-			}
-		}
-	}
-	if proposal.Payload.Kind == model.ProposalTargetProcedure && proposal.Payload.Procedure != nil {
-		pl := proposal.Payload.Procedure
-		for _, rev := range pl.MergedRevisionRefs {
-			if _, del := snap.DeletedExactRevs[rev]; del {
-				return deletionFixedSuppression
-			}
-		}
-		if pl.Draft != nil {
-			for _, rev := range pl.Draft.SupportRevisionRefs {
-				if _, del := snap.DeletedExactRevs[rev]; del {
-					return deletionFixedSuppression
-				}
-			}
-		}
+	if extract.ProposalHasDeletedRevisionRef(proposal, func(rev model.RevisionID) bool {
+		_, del := snap.DeletedExactRevs[rev]
+		return del
+	}) {
+		return deletionFixedSuppression
 	}
 
-	checkRefSuppressed := func(ref string) bool {
-		if obsID, ok := snap.ResolveDirectObsRef(ref); ok {
-			if snap.IsObsSuppressed(obsID) {
-				return true
-			}
+	for _, ref := range proposalAllCitedRefs(proposal) {
+		if obsID, ok := snap.ResolveDirectObsRef(ref); ok && snap.IsObsSuppressed(obsID) {
+			return deletionFixedSuppression
 		}
 		if rev, err := model.ParseRevisionID(ref); err == nil {
 			if _, del := snap.DeletedExactRevs[rev]; del {
-				return true
+				return deletionFixedSuppression
 			}
-		}
-		return false
-	}
-	allSourceRefs := make([]string, 0, len(proposal.SourceCohortRefs)+len(proposal.EvidenceRefs))
-	allSourceRefs = append(allSourceRefs, proposal.SourceCohortRefs...)
-	allSourceRefs = append(allSourceRefs, proposal.EvidenceRefs...)
-	if proposal.Payload.Kind == model.ProposalTargetAtom && proposal.Payload.Atom != nil && proposal.Payload.Atom.Draft != nil {
-		for _, obs := range proposal.Payload.Atom.Draft.SourceObservationRefs {
-			allSourceRefs = append(allSourceRefs, obs.String())
-		}
-		allSourceRefs = append(allSourceRefs, proposal.Payload.Atom.Draft.EvidenceRefs...)
-	}
-	if proposal.Payload.Kind == model.ProposalTargetProcedure && proposal.Payload.Procedure != nil && proposal.Payload.Procedure.Draft != nil {
-		allSourceRefs = append(allSourceRefs, proposal.Payload.Procedure.Draft.EvidenceRefs...)
-	}
-	for _, ref := range allSourceRefs {
-		if checkRefSuppressed(ref) {
-			return deletionFixedSuppression
 		}
 	}
 
@@ -123,25 +74,7 @@ func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposa
 		}
 	}
 
-	hasConflict := false
-	for _, del := range snap.Deletions {
-		if del.TargetKind != family {
-			continue
-		}
-		if guards.SemanticKindHash != del.SemanticKindHash || guards.ScopeIdentityHash != del.ScopeIdentityHash {
-			continue
-		}
-		if guards.CanonicalPayloadHash == del.CanonicalPayloadHash ||
-			guards.SourceDerivationGuardHash == del.SourceDerivationGuardHash ||
-			(draftSourceGuardHash != "" && draftSourceGuardHash == del.SourceDerivationGuardHash) {
-			return deletionFixedSuppression
-		}
-		hasConflict = true
-	}
-	if hasConflict {
-		return deletionHistoricalConflict
-	}
-	return deletionClear
+	return extract.MatchDeletionGuards(family, guards, draftSourceGuardHash, snap.DeletionSpecs, nil)
 }
 
 func proposalAllCitedRefs(p model.RevisionProposal) []string {
@@ -211,21 +144,7 @@ func atomMatchesObjectDeletionGuards(snap *repoSnapshot, a model.Atom) bool {
 	if err != nil {
 		return false
 	}
-	for _, del := range snap.Deletions {
-		if del.TargetKind != "atom" {
-			continue
-		}
-		if guards.SemanticKindHash != del.SemanticKindHash || guards.ScopeIdentityHash != del.ScopeIdentityHash {
-			continue
-		}
-		if guards.CanonicalPayloadHash == del.CanonicalPayloadHash {
-			return true
-		}
-		if len(cohort) > 0 && guards.SourceDerivationGuardHash == del.SourceDerivationGuardHash {
-			return true
-		}
-	}
-	return false
+	return extract.MatchesObjectDeletionGuards("atom", guards, len(cohort) > 0, snap.DeletionSpecs)
 }
 
 func procMatchesObjectDeletionGuards(snap *repoSnapshot, pr model.ProcedureRevision) bool {
@@ -233,21 +152,7 @@ func procMatchesObjectDeletionGuards(snap *repoSnapshot, pr model.ProcedureRevis
 	if err != nil {
 		return false
 	}
-	for _, del := range snap.Deletions {
-		if del.TargetKind != "procedure" {
-			continue
-		}
-		if guards.SemanticKindHash != del.SemanticKindHash || guards.ScopeIdentityHash != del.ScopeIdentityHash {
-			continue
-		}
-		if guards.CanonicalPayloadHash == del.CanonicalPayloadHash {
-			return true
-		}
-		if len(pr.Draft.EvidenceRefs) > 0 && guards.SourceDerivationGuardHash == del.SourceDerivationGuardHash {
-			return true
-		}
-	}
-	return false
+	return extract.MatchesObjectDeletionGuards("procedure", guards, len(pr.Draft.EvidenceRefs) > 0, snap.DeletionSpecs)
 }
 
 func isProposalExfilBlocked(snap *repoSnapshot, p model.RevisionProposal) bool {

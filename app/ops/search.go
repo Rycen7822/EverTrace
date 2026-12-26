@@ -234,21 +234,19 @@ type SearchBackend interface {
 type HybridSearchBackendOptions struct {
 	ConfigProvider  func() config.Config
 	EmbeddingClient llm.EmbeddingClient
-	Vitality        search.VitalityOverlay
 	Clock           func() time.Time
 }
 
 func NewHybridSearchBackend(st *store.Store, opts HybridSearchBackendOptions) SearchBackend {
 	var clk search.Clock
 	if opts.Clock != nil {
-		clk = sfFuncClock{fn: opts.Clock}
+		clk = llm.FuncClock(opts.Clock)
 	}
 	return &sfHybridSearchBackend{
 		retriever: search.NewHumanRetriever(search.HumanSearchOptions{
 			Store:           st,
 			ConfigProvider:  opts.ConfigProvider,
 			EmbeddingClient: opts.EmbeddingClient,
-			Vitality:        opts.Vitality,
 			Clock:           clk,
 		}),
 	}

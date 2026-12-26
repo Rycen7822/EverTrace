@@ -78,13 +78,18 @@ func (d *Daemon) HealthStatus(_ context.Context) (mode string, configHash string
 	return string(h.Mode), h.EffectiveConfigHash, nil
 }
 
-func (d *Daemon) ConfigRead(ctx context.Context) (*ipc.ConfigDocumentResponse, error) {
+func withDispatch[T any](d *Daemon, fn func() (T, error)) (T, error) {
 	release, err := d.enterDispatch()
 	if err != nil {
-		return nil, err
+		var zero T
+		return zero, err
 	}
 	defer release()
-	return d.configRead(ctx)
+	return fn()
+}
+
+func (d *Daemon) ConfigRead(ctx context.Context) (*ipc.ConfigDocumentResponse, error) {
+	return withDispatch(d, func() (*ipc.ConfigDocumentResponse, error) { return d.configRead(ctx) })
 }
 
 func (d *Daemon) configRead(ctx context.Context) (*ipc.ConfigDocumentResponse, error) {
@@ -102,22 +107,15 @@ func (d *Daemon) configRead(ctx context.Context) (*ipc.ConfigDocumentResponse, e
 }
 
 func (d *Daemon) ConfigWriteOptimistic(
-	ctx context.Context,
-	requestID, source, expectedFileHash string,
-	reloadSource config.ReloadSource,
+	ctx context.Context, requestID, source, expectedFileHash string, reloadSource config.ReloadSource,
 ) (*ipc.ConfigReloadResponse, error) {
-	release, err := d.enterDispatch()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return d.configWriteOptimistic(ctx, requestID, source, expectedFileHash, reloadSource)
+	return withDispatch(d, func() (*ipc.ConfigReloadResponse, error) {
+		return d.configWriteOptimistic(ctx, requestID, source, expectedFileHash, reloadSource)
+	})
 }
 
 func (d *Daemon) configWriteOptimistic(
-	ctx context.Context,
-	requestID, source, expectedFileHash string,
-	reloadSource config.ReloadSource,
+	ctx context.Context, requestID, source, expectedFileHash string, reloadSource config.ReloadSource,
 ) (*ipc.ConfigReloadResponse, error) {
 	res, err := d.cfgMgr.WriteOptimisticWithSource(ctx, source, expectedFileHash, reloadSource, requestID)
 	if err != nil {
@@ -127,22 +125,13 @@ func (d *Daemon) configWriteOptimistic(
 }
 
 func (d *Daemon) ConfigReload(
-	ctx context.Context,
-	requestID string,
-	reloadSource config.ReloadSource,
+	ctx context.Context, requestID string, reloadSource config.ReloadSource,
 ) (*ipc.ConfigReloadResponse, error) {
-	release, err := d.enterDispatch()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return d.configReload(ctx, requestID, reloadSource)
+	return withDispatch(d, func() (*ipc.ConfigReloadResponse, error) { return d.configReload(ctx, requestID, reloadSource) })
 }
 
 func (d *Daemon) configReload(
-	ctx context.Context,
-	requestID string,
-	reloadSource config.ReloadSource,
+	ctx context.Context, requestID string, reloadSource config.ReloadSource,
 ) (*ipc.ConfigReloadResponse, error) {
 	res, err := d.cfgMgr.ReloadWithRequestID(ctx, reloadSource, requestID)
 	if err != nil {
@@ -165,24 +154,11 @@ func (d *Daemon) finishConfigReload(res config.ReloadResult) *ipc.ConfigReloadRe
 	return mapReloadResult(res)
 }
 
-func (d *Daemon) RunRegisteredHostCanary(
-	ctx context.Context,
-	hostID string,
-	hostConfig *string,
-) (*ipc.HostCanaryDiagnostic, error) {
-	release, err := d.enterDispatch()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return d.runRegisteredHostCanary(ctx, hostID, hostConfig)
+func (d *Daemon) RunRegisteredHostCanary(ctx context.Context, hostID string, hostConfig *string) (*ipc.HostCanaryDiagnostic, error) {
+	return withDispatch(d, func() (*ipc.HostCanaryDiagnostic, error) { return d.runRegisteredHostCanary(ctx, hostID, hostConfig) })
 }
 
-func (d *Daemon) runRegisteredHostCanary(
-	ctx context.Context,
-	hostID string,
-	hostConfig *string,
-) (*ipc.HostCanaryDiagnostic, error) {
+func (d *Daemon) runRegisteredHostCanary(ctx context.Context, hostID string, hostConfig *string) (*ipc.HostCanaryDiagnostic, error) {
 	diag, err := d.hostCanary.RunRegistered(ctx, hostID, hostConfig)
 	if err != nil {
 		return nil, mapSubsystemErr(err)
@@ -191,47 +167,22 @@ func (d *Daemon) runRegisteredHostCanary(
 	return &diag, nil
 }
 
-func (d *Daemon) QueueSessionImport(
-	ctx context.Context,
-	requestID, sessionID string,
-) (*ipc.SessionImportAdminResponse, error) {
-	release, err := d.enterDispatch()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return d.handleSessionImportAdmin(ctx, requestID, ipc.SessionImportAdminCommand{
-		SessionID: sessionID,
-		Action:    ipc.SessionImportQueueImport,
+func (d *Daemon) QueueSessionImport(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error) {
+	cmd := ipc.SessionImportAdminCommand{SessionID: sessionID, Action: ipc.SessionImportQueueImport}
+	return withDispatch(d, func() (*ipc.SessionImportAdminResponse, error) {
+		return d.handleSessionImportAdmin(ctx, requestID, cmd)
 	})
 }
 
-func (d *Daemon) RevokeSessionAccess(
-	ctx context.Context,
-	requestID, sessionID string,
-) (*ipc.SessionImportAdminResponse, error) {
-	release, err := d.enterDispatch()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return d.handleSessionImportAdmin(ctx, requestID, ipc.SessionImportAdminCommand{
-		SessionID: sessionID,
-		Action:    ipc.SessionImportRevokeAccess,
+func (d *Daemon) RevokeSessionAccess(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error) {
+	cmd := ipc.SessionImportAdminCommand{SessionID: sessionID, Action: ipc.SessionImportRevokeAccess}
+	return withDispatch(d, func() (*ipc.SessionImportAdminResponse, error) {
+		return d.handleSessionImportAdmin(ctx, requestID, cmd)
 	})
 }
 
-func (d *Daemon) TriggerDeepDream(
-	ctx context.Context,
-	reqID model.RequestID,
-	repoID *model.RepositoryID,
-) (*ipc.DeepDreamTriggerResponse, error) {
-	release, err := d.enterDispatch()
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	return d.triggerDeepDream(ctx, reqID, repoID)
+func (d *Daemon) TriggerDeepDream(ctx context.Context, reqID model.RequestID, repoID *model.RepositoryID) (*ipc.DeepDreamTriggerResponse, error) {
+	return withDispatch(d, func() (*ipc.DeepDreamTriggerResponse, error) { return d.triggerDeepDream(ctx, reqID, repoID) })
 }
 
 func (d *Daemon) triggerDeepDream(
@@ -453,17 +404,13 @@ func (d *Daemon) OnWebLease(
 	if !req.Validate() {
 		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorInvalidInput, "invalid web_lease request")
 	}
-	doneDispatch, err := d.enterDispatch()
-	if err != nil {
-		return ipc.WebLeaseReadyResponse{}, err
-	}
-	defer doneDispatch()
-
-	activeHash := d.cfgMgr.Admit().HashHex()
-	if req.ConfigHash != activeHash {
-		return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorConflict, "web_lease config_hash mismatch")
-	}
-	return d.webLeases.Acquire(ctx, req.Port, release)
+	return withDispatch(d, func() (ipc.WebLeaseReadyResponse, error) {
+		activeHash := d.cfgMgr.Admit().HashHex()
+		if req.ConfigHash != activeHash {
+			return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorConflict, "web_lease config_hash mismatch")
+		}
+		return d.webLeases.Acquire(ctx, req.Port, release)
+	})
 }
 
 func (d *Daemon) enterDispatch() (func(), error) {

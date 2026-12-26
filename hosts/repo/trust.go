@@ -2,19 +2,17 @@ package repo
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
-	"unicode"
-	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/core/security"
+	"evertrace/edge/wire"
+	"evertrace/hosts/adapter"
 )
 
 const (
@@ -30,31 +28,6 @@ func allowsWorkspacePolicyWithHome(cfg *config.SessionImportConfig, workspace, h
 		return cfg.AllowsOptionalWorkspacePathWithHome(nil, home)
 	}
 	return cfg.AllowsWorkspacePathWithHome(workspace, home)
-}
-
-func normalizeLexicalAbsolute(raw string) (string, bool) {
-	if raw == "" || len(raw) > maxLocatorBytes || raw[0] != '/' || !utf8.ValidString(raw) {
-		return "", false
-	}
-	for _, r := range raw {
-		if unicode.IsControl(r) {
-			return "", false
-		}
-	}
-	var parts []string
-	for _, seg := range strings.Split(raw, "/") {
-		switch seg {
-		case "":
-		case ".", "..":
-			return "", false
-		default:
-			parts = append(parts, seg)
-		}
-	}
-	if len(parts) == 0 {
-		return "/", true
-	}
-	return "/" + strings.Join(parts, "/"), true
 }
 
 func CombineTrust(left, right model.TrustEvidence) model.TrustEvidence {
@@ -193,33 +166,8 @@ func ResetTrustCaches() {
 }
 
 func ancestorsAreRealDirs(path string, allowMissing bool) bool {
-	if !strings.HasPrefix(path, "/") {
-		return false
-	}
-	cur := filepath.Clean(path)
-	for {
-		var st unix.Stat_t
-		err := security.LstatNoEINTR(cur, &st)
-		if err != nil {
-			if allowMissing && errors.Is(err, unix.ENOENT) {
-				parent := filepath.Dir(cur)
-				if parent == cur {
-					return true
-				}
-				cur = parent
-				continue
-			}
-			return false
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-			return false
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return true
-		}
-		cur = parent
-	}
+	ok, err := adapter.AncestorsAreRealDirs(path, allowMissing)
+	return err == nil && ok
 }
 
 func readConfinedOwnerFile(ctx context.Context, adapterRoot, fileName string) (cachedTrustFile, bool) {
@@ -227,7 +175,7 @@ func readConfinedOwnerFile(ctx context.Context, adapterRoot, fileName string) (c
 		return cachedTrustFile{}, false
 	}
 	key := trustFileCacheKey{root: adapterRoot, name: fileName}
-	if _, ok := normalizeLexicalAbsolute(adapterRoot); !ok || !ancestorsAreRealDirs(adapterRoot, false) {
+	if _, ok := wire.NormalizeLexicalAbsolute(adapterRoot); !ok || !ancestorsAreRealDirs(adapterRoot, false) {
 		globalTrustFileCache.Evict(key)
 		return cachedTrustFile{}, false
 	}

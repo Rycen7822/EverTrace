@@ -304,6 +304,68 @@ func filterAbsentIDs(conn *sqlite3.Conn, table, col string, ids []string) ([]str
 	return out, nil
 }
 
+func deleteOwnedSupportContracts(conn *sqlite3.Conn, successors, explicitRefs []string) ([]string, error) {
+	var contractIDs []string
+	if err := forEachChunk(successors, 256, func(chunk []string) error {
+		rows, err := queryStringColumn(conn, `
+			SELECT support_contract_revision_id FROM support_contracts
+			WHERE successor_ref IN (`+placeholders(len(chunk))+`)
+		`, stringsToAny(chunk)...)
+		if err != nil {
+			return err
+		}
+		contractIDs = append(contractIDs, rows...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := forEachChunk(explicitRefs, 256, func(chunk []string) error {
+		rows, err := queryStringColumn(conn, `
+			SELECT support_contract_revision_id FROM support_contracts
+			WHERE support_contract_revision_id IN (`+placeholders(len(chunk))+`)
+		`, stringsToAny(chunk)...)
+		if err != nil {
+			return err
+		}
+		contractIDs = append(contractIDs, rows...)
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	contractIDs = uniqueStrings(contractIDs)
+	if err := deleteByIn(conn, "support_contracts", "support_contract_revision_id", contractIDs); err != nil {
+		return nil, err
+	}
+	return contractIDs, nil
+}
+
+func deleteRelationsByIDs(conn *sqlite3.Conn, ids []string) error {
+	return forEachChunk(ids, 256, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		args := append(stringsToAny(chunk), stringsToAny(chunk)...)
+		return execSQL(conn, `DELETE FROM relations WHERE source_id IN (`+ph+`) OR target_id IN (`+ph+`)`, args...)
+	})
+}
+
+func deleteSearchDocsByIDs(conn *sqlite3.Conn, ids []string) (int, error) {
+	deleted := 0
+	err := forEachChunk(ids, 100, func(chunk []string) error {
+		ph := placeholders(len(chunk))
+		cArgs := stringsToAny(chunk)
+		args := make([]any, 0, len(cArgs)*3)
+		args = append(args, cArgs...)
+		args = append(args, cArgs...)
+		args = append(args, cArgs...)
+		n, err := deleteSearchDocsConnWhere(conn,
+			`doc_id IN (`+ph+`) OR candidate_id IN (`+ph+`) OR source_ref IN (`+ph+`)`,
+			args,
+		)
+		deleted += n
+		return err
+	})
+	return deleted, err
+}
+
 func stringsToAny(xs []string) []any {
 	out := make([]any, len(xs))
 	for i, s := range xs {
@@ -312,16 +374,7 @@ func stringsToAny(xs []string) []any {
 	return out
 }
 
-func sortedKeys(m map[string]struct{}) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func sortedKeysMap[V any](m map[string]V) []string {
+func sortedKeys[V any](m map[string]V) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {
 		out = append(out, k)
@@ -576,68 +629,81 @@ func CollectRepoTaskClosure(rx *ReadTx, repoStr string) (*RepoTaskClosure, error
 		return true
 	}
 
-	for tid := range repoTasks {
-		repos, err := rx.ResolveTaskControllingRepos(tid)
+	taskList := sortedKeys(repoTasks)
+	if len(taskList) > 0 {
+		closures, err := ResolveTaskScopeClosures(rx.Context(), rx, taskList)
 		if err != nil {
 			return nil, err
 		}
-		matched := false
-		for _, rid := range repos {
-			if checkOtherRepo(tid, rid) {
-				matched = true
-				break
-			}
-		}
-		if matched {
-			continue
-		}
-		stmt, _, err := conn.Prepare(`
-			SELECT DISTINCT COALESCE(s.resolved_repository_id, ''),
-			                COALESCE(s.prospective_repository_id, ''),
-			                COALESCE(s.resolved_worktree_id, ''),
-			                COALESCE(s.prospective_worktree_id, '')
-			FROM work_episodes e
-			JOIN episode_sessions es ON es.episode_id = e.episode_id
-			JOIN sessions s ON s.session_id = es.session_id
-			WHERE e.task_id = ?
-		`)
-		if err != nil {
-			return nil, err
-		}
-		stmt.BindText(1, tid)
-		var wtCheck []string
-		for stmt.Step() {
-			if checkOtherRepo(tid, stmt.ColumnText(0)) || checkOtherRepo(tid, stmt.ColumnText(1)) {
-				matched = true
-				break
-			}
-			for _, col := range []int{2, 3} {
-				if w := stmt.ColumnText(col); w != "" {
-					wtCheck = append(wtCheck, w)
-				}
-			}
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, stepErr
-		}
-		if matched || len(wtCheck) == 0 {
-			continue
-		}
-		wtRepos, err := ResolveWorktreeReposBatch(rx.Context(), rx, wtCheck)
-		if err != nil {
-			return nil, err
-		}
-		for _, w := range wtCheck {
-			for _, r := range wtRepos[w] {
-				if checkOtherRepo(tid, r) {
+		remaining := make([]string, 0, len(taskList))
+		for _, tid := range taskList {
+			matched := false
+			for _, rid := range closures[tid].Repos {
+				if checkOtherRepo(tid, rid) {
 					matched = true
 					break
 				}
 			}
-			if matched {
-				break
+			if !matched {
+				remaining = append(remaining, tid)
+			}
+		}
+
+		wtByTask := make(map[string][]string)
+		allCheckWts := make(map[string]struct{})
+		if err := forEachChunk(remaining, scopeBatchSize, func(chunk []string) error {
+			q := `
+				SELECT DISTINCT e.task_id,
+				                COALESCE(s.resolved_repository_id, ''),
+				                COALESCE(s.prospective_repository_id, ''),
+				                COALESCE(s.resolved_worktree_id, ''),
+				                COALESCE(s.prospective_worktree_id, '')
+				FROM work_episodes e
+				JOIN episode_sessions es ON es.episode_id = e.episode_id
+				JOIN sessions s ON s.session_id = es.session_id
+				WHERE e.task_id IN (` + placeholders(len(chunk)) + `)
+			`
+			return forEachRow(conn, q, func(stmt *sqlite3.Stmt) error {
+				tid := stmt.ColumnText(0)
+				if _, already := crossScopeTasks[tid]; already {
+					return nil
+				}
+				if checkOtherRepo(tid, stmt.ColumnText(1)) || checkOtherRepo(tid, stmt.ColumnText(2)) {
+					return nil
+				}
+				for _, col := range []int{3, 4} {
+					if w := stmt.ColumnText(col); w != "" {
+						wtByTask[tid] = append(wtByTask[tid], w)
+						allCheckWts[w] = struct{}{}
+					}
+				}
+				return nil
+			}, stringsToAny(chunk)...)
+		}); err != nil {
+			return nil, err
+		}
+
+		if len(allCheckWts) > 0 {
+			wtRepos, err := ResolveWorktreeReposBatch(rx.Context(), rx, sortedKeys(allCheckWts))
+			if err != nil {
+				return nil, err
+			}
+			for tid, wts := range wtByTask {
+				if _, already := crossScopeTasks[tid]; already {
+					continue
+				}
+				for _, w := range wts {
+					matched := false
+					for _, r := range wtRepos[w] {
+						if checkOtherRepo(tid, r) {
+							matched = true
+							break
+						}
+					}
+					if matched {
+						break
+					}
+				}
 			}
 		}
 	}

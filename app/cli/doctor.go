@@ -43,7 +43,7 @@ func printCanary(stdout io.Writer, result ipc.HostCanaryDiagnostic, simulatedHin
 			"host_canary=%s mode=simulated_local_smoke simulated_delivery_observed=%t "+
 				"mcp_claim_consumed=%t capture_receipt_observed=%t "+
 				"live_host_delivery=unobserved; start a new Antigravity session to verify live delivery\n",
-			formatCanaryStatus(result.Status),
+			formatPascalEnum(result.Status),
 			result.NativeDeliveryObserved,
 			result.McpClaimConsumed,
 			result.CaptureReceiptObserved,
@@ -53,7 +53,7 @@ func printCanary(stdout io.Writer, result ipc.HostCanaryDiagnostic, simulatedHin
 	fmt.Fprintf(
 		stdout,
 		"host_canary=%s native_delivery_observed=%t mcp_claim_consumed=%t capture_receipt_observed=%t\n",
-		formatCanaryStatus(result.Status),
+		formatPascalEnum(result.Status),
 		result.NativeDeliveryObserved,
 		result.McpClaimConsumed,
 		result.CaptureReceiptObserved,
@@ -86,7 +86,7 @@ func printDaemonHealth(stdout io.Writer, health ipc.HealthResponse) {
 		stdout,
 		"protocol_version=%d mode=%s config_version=%d config_hash=%s algorithm_revision=%d\n",
 		health.ProtocolVersion,
-		formatHealthMode(health.Mode),
+		formatPascalEnum(health.Mode),
 		health.ConfigVersion,
 		health.EffectiveConfigHash,
 		health.AlgorithmRevision,
@@ -224,9 +224,9 @@ func runDoctor(ctx context.Context, cfgPath string, refresh *RefreshHostSpec, d 
 			d.stdout,
 			"%s: schema=%s version=%s checkpoint=%s\n",
 			tableNames[i],
-			formatOptBool(tbl.SchemaMatches),
-			formatOptUint64(tbl.Version),
-			formatOptUint64(tbl.Checkpoint),
+			formatOpt(tbl.SchemaMatches),
+			formatOpt(tbl.Version),
+			formatOpt(tbl.Checkpoint),
 		)
 	}
 	for _, chk := range diag.Checks {
@@ -242,15 +242,16 @@ func runDoctor(ctx context.Context, cfgPath string, refresh *RefreshHostSpec, d 
 			d.stdout,
 			"%s=%s recorded=%s limit=%s remaining=%s\n",
 			chk.Name,
-			formatDiagState(chk.State),
-			formatOptUint64(chk.Count),
-			formatOptUint64(chk.Limit),
-			formatOptUint64(rem),
+			formatPascalEnum(chk.State),
+			formatOpt(chk.Count),
+			formatOpt(chk.Limit),
+			formatOpt(rem),
 		)
 	}
 	fmt.Fprintln(
 		d.stdout,
-		"metadata is not content integrity; failed jobs/backup counts are historical, not current global failure; daily usage is recorded usage, not next-request eligibility",
+		"metadata is not content integrity; failed jobs/backup counts are historical, not current global failure; "+
+			"daily usage is recorded usage, not next-request eligibility",
 	)
 	return nil
 }

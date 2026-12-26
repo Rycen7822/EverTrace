@@ -13,6 +13,7 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/extract"
 	"evertrace/storage/store"
 )
 
@@ -344,10 +345,7 @@ func (s *Service) ExecuteWithOptions(
 		}
 
 		resultRef := fmt.Sprintf("%s:%d:%d", repoID, commitAtUS, applied)
-		terminalJob := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
-		terminalJob.OccurredAtUS = commitAtUS
-		terminalJob.UpdatedSeq = tx.Seq()
-		if err := tx.UpsertJob(terminalJob); err != nil {
+		if err := extract.UpsertSucceededJob(tx, job, commitAtUS, resultRef); err != nil {
 			return err
 		}
 
@@ -523,16 +521,7 @@ func (s *Service) checkRefsAdmissionChunked(ctx context.Context, repoID model.Re
 	if s.admission == nil || len(resolvedObs) == 0 {
 		return nil
 	}
-	for start := 0; start < len(resolvedObs); start += MaxDomainRefs {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		end := min(start+MaxDomainRefs, len(resolvedObs))
-		if err := s.admission(ctx, resolvedObs[start:end]); err != nil {
-			return err
-		}
-	}
-	return nil
+	return extract.CheckRefsChunkedWithSize(ctx, resolvedObs, MaxDomainRefs, extract.RefsAdmissionFunc(s.admission))
 }
 
 func checkRefsAdmissionInReader(r store.Reader, repoID model.RepositoryID, obsRefs []string) ([]string, error) {

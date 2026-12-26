@@ -390,28 +390,32 @@ func TestServiceSearchDigestBridgeSkipsDormantAndSkipsWeakHits(t *testing.T) {
 		if _, err := tx.UpsertSearchDoc(sdDoc); err != nil {
 			return err
 		}
-		return tx.UpsertProcedure(store.Procedure{
+		if err := tx.UpsertProcedure(store.Procedure{
 			RevisionID: revDormant.String(), ProcedureID: procDormant.String(), IsCurrent: true,
 			ScopeKind: "repository", RepositoryID: &rStr, PublicationState: "active_stable",
 			Title: draft.Title, Summary: draft.Summary,
 			CreatedAtUS: 1_000, OccurredAtUS: 1_000, IngestedAtUS: 1_000, PayloadJSON: string(procJSON),
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertMemoryVitality(store.MemoryVitality{
+			ObjectKind:        "procedure",
+			ObjectID:          procDormant.String(),
+			State:             "dormant",
+			FadeMultiplierBPS: 10_000,
+			UpdatedAtUS:       1_000,
 		})
 	}); err != nil {
 		t.Fatalf("seed dormant bridge fixture: %v", err)
 	}
 
-	vit := &staticVitality{
-		snap: VitalityOverlaySnapshot{
-			DormantIDs: map[string]struct{}{procDormant.String(): {}},
-		},
-	}
+	vit := &staticVitality{}
 	router := &stubProcedureRouter{
 		bridged:   []string{revDormant.String()},
 		untracked: []model.ProcedureRevision{revObj},
 	}
 	svc := &Service{
 		Store:            st,
-		Vitality:         vit,
 		VitalityRecorder: vit,
 		ProcedureRouter:  router,
 	}

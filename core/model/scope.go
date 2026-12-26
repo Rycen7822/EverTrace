@@ -290,15 +290,6 @@ func (c *CoreScopeIdentity) UnmarshalJSON(data []byte) error {
 	}
 }
 
-func hasControlChars(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
-}
-
 func hasControlCharsExceptNewline(s string) bool {
 	for _, r := range s {
 		if unicode.IsControl(r) && r != '\n' {
@@ -324,11 +315,11 @@ func validIdentifier(s string, maxBytes int) bool {
 }
 
 func validBoundedText(s string, maxBytes int) bool {
-	return len(s) > 0 && len(s) <= maxBytes && !hasControlChars(s)
+	return len(s) > 0 && len(s) <= maxBytes && !codec.HasControlRune(s)
 }
 
 func validTrimmedText(s string, maxBytes int) bool {
-	return strings.TrimSpace(s) != "" && len(s) <= maxBytes && !hasControlChars(s)
+	return strings.TrimSpace(s) != "" && len(s) <= maxBytes && !codec.HasControlRune(s)
 }
 
 func validMultilineText(s string, maxBytes int) bool {

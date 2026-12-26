@@ -10,6 +10,7 @@ import (
 	"evertrace/core/model"
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/segment"
+	"evertrace/memory/pipeline/textguard"
 )
 
 func HasExternalOutcomeSignal(entries []TrajectoryEntry) bool {
@@ -65,39 +66,6 @@ func ResolveIndicesToObsRefs(
 	return out
 }
 
-func NormalizeAtomValue(v *model.AtomValue) {
-	v.Text = SanitizeSingleLineText(v.Text, model.MaxAtomValueTextBytes)
-	v.Subject = SanitizeSingleLineText(v.Subject, model.MaxAtomShortTextBytes)
-	v.Predicate = SanitizeSingleLineText(v.Predicate, model.MaxAtomShortTextBytes)
-	if v.Object != nil {
-		clean := SanitizeSingleLineText(*v.Object, model.MaxAtomShortTextBytes)
-		if clean == "" {
-			v.Object = nil
-		} else {
-			v.Object = &clean
-		}
-	}
-	quals := make(codec.NonNilSlice[model.SemanticQualifier], 0, len(v.Qualifiers))
-	for _, q := range v.Qualifiers {
-		name := SanitizeSingleLineText(q.Name, model.MaxAtomShortTextBytes)
-		val := SanitizeSingleLineText(q.Value, model.MaxAtomShortTextBytes)
-		if name != "" && val != "" {
-			quals = append(quals, model.SemanticQualifier{Name: name, Value: val})
-		}
-	}
-	slices.SortFunc(quals, func(a, b model.SemanticQualifier) int {
-		return a.Compare(b)
-	})
-	quals = slices.Compact(quals)
-	if len(quals) > model.MaxAtomQualifiers {
-		quals = quals[:model.MaxAtomQualifiers]
-	}
-	v.Qualifiers = quals
-	if v.CriticalRevisionRefs == nil {
-		v.CriticalRevisionRefs = codec.NonNilSlice[model.RevisionID]{}
-	}
-}
-
 func BuildExtractedAtomDraft(
 	atom llm.ProviderExtractedAtom,
 	scope model.Scope,
@@ -105,7 +73,7 @@ func BuildExtractedAtomDraft(
 	occurredAtUS int64,
 ) (model.AtomDraft, bool) {
 	value := atom.Value.ToModelAtomValue()
-	NormalizeAtomValue(&value)
+	textguard.NormalizeAtomValue(&value)
 	applicability := model.SanitizeLLMApplicability(atom.ApplicabilityExpr)
 
 	epistemic := model.EpistemicUnverified
@@ -214,7 +182,7 @@ func convertDeltas(
 		if len(out) >= MaxDeltaItems {
 			break
 		}
-		label := SanitizeSingleLineText(item.Label, MaxTextBytes)
+		label := textguard.SanitizeSingleLine(item.Label, MaxTextBytes)
 		value := SanitizeMultiline(item.Value, MaxDeltaValueBytes)
 		if label == "" || value == "" {
 			continue
@@ -280,8 +248,8 @@ func MaterializeEpisodeSummary(
 		if len(omissions) >= MaxDeltaItems {
 			break
 		}
-		cat := SanitizeSingleLineText(om.Category, MaxTextBytes)
-		reason := SanitizeSingleLineText(om.Reason, MaxTextBytes)
+		cat := textguard.SanitizeSingleLine(om.Category, MaxTextBytes)
+		reason := textguard.SanitizeSingleLine(om.Reason, MaxTextBytes)
 		if cat == "" || reason == "" {
 			continue
 		}

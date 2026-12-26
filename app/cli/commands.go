@@ -481,7 +481,7 @@ func runConfigReload(ctx context.Context, cfgPath, explicitSocket string, d *res
 	fmt.Fprintf(
 		d.stdout,
 		"reload=%s active=%s pending=%s\n",
-		formatReloadOutcome(result.Outcome),
+		formatPascalEnum(result.Outcome),
 		hex.EncodeToString(result.ActiveHash[:]),
 		pending,
 	)

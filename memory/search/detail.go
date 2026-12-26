@@ -10,6 +10,7 @@ import (
 	"evertrace/core/model"
 	"evertrace/core/security"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
@@ -469,7 +470,7 @@ func collectCodeEvolutionChain(
 			OccurredAt: llm.FormatPromptTimestamp(r.eventTimeUS),
 			WorktreeID: r.worktreeID,
 			ObsRef:     r.obsRef,
-			Snippet:    truncateUTF8Snippet(clean, CodeEvolutionSnippetBytes),
+			Snippet:    textguard.TruncateUTF8Snippet(clean, CodeEvolutionSnippetBytes),
 		}
 	}
 	return steps, nil
@@ -742,7 +743,7 @@ func expandGroundedEvidenceWindow(
 		}
 		if len(items) < GetMaxEvidenceItems {
 			clean := RedactOutputText(rec.surfaceText, key)
-			snippet := truncateUTF8Snippet(clean, GetEvidenceSnippetBytes)
+			snippet := textguard.TruncateUTF8Snippet(clean, GetEvidenceSnippetBytes)
 			if snippet != "" {
 				items = append(items, ServiceItem{
 					Partition:            PartitionEvidence,

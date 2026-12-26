@@ -2,14 +2,10 @@ package extract
 
 import (
 	"context"
-	"encoding/json"
-	"maps"
 	"slices"
 
 	"evertrace/core/model"
-	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
-	"github.com/ncruces/go-sqlite3"
 )
 
 type AccessCheckInput struct {
@@ -52,7 +48,7 @@ func CollectDigestSourceRefs(ep model.WorkEpisode, d model.SemanticDigest) []str
 			refs = appendProcedurePayloadRefs(refs, cand.ProcedurePayload)
 		}
 	}
-	return sortedUniqueStrings(refs)
+	return SortedUniqueStrings(refs)
 }
 
 func appendAtomDraftRefs(dst []string, draft *model.AtomDraft) []string {
@@ -130,7 +126,7 @@ func CollectAtomRefs(atom model.Atom) []string {
 	for _, rev := range atom.ContradictsRevisionRefs {
 		refs = append(refs, rev.String())
 	}
-	return sortedUniqueStrings(refs)
+	return SortedUniqueStrings(refs)
 }
 
 func CollectProcedureRefs(proc model.ProcedureRevision) []string {
@@ -140,7 +136,7 @@ func CollectProcedureRefs(proc model.ProcedureRevision) []string {
 		refs = append(refs, proc.Draft.Scope.WorktreeID.String())
 	}
 	refs = appendProcedureDraftRefs(refs, &proc.Draft)
-	return sortedUniqueStrings(refs)
+	return SortedUniqueStrings(refs)
 }
 
 func CollectProposalRefs(prop model.RevisionProposal) []string {
@@ -165,7 +161,7 @@ func CollectProposalRefs(prop model.RevisionProposal) []string {
 			refs = append(refs, prop.Payload.Procedure.Draft.Scope.WorktreeID.String())
 		}
 	}
-	return sortedUniqueStrings(refs)
+	return SortedUniqueStrings(refs)
 }
 
 func CollectCandidateRefs(entry CandidateEntry) []string {
@@ -247,19 +243,25 @@ func AccessBlockedInDB(r store.Reader, in AccessCheckInput) (bool, error) {
 			return blocked, err
 		}
 	}
-	return refsBlockedInDBChecked(r, checkedRepos, in.DBRefs)
+	cl, err := store.ResolveSourceRefsClosure(r.Context(), r, in.DBRefs)
+	if err != nil {
+		return false, err
+	}
+	return cl.Blocked, nil
 }
 
 func RefsBlockedInDB(r store.Reader, repoID *model.RepositoryID, refs []string) (bool, error) {
-	checkedRepos := make(map[string]struct{}, 2)
 	if repoID != nil {
 		blocked, err := IsRepositoryBlocked(r, *repoID)
 		if err != nil || blocked {
 			return blocked, err
 		}
-		checkedRepos[repoID.String()] = struct{}{}
 	}
-	return refsBlockedInDBChecked(r, checkedRepos, refs)
+	cl, err := store.ResolveSourceRefsClosure(r.Context(), r, refs)
+	if err != nil {
+		return false, err
+	}
+	return cl.Blocked, nil
 }
 
 func CheckAccess(
@@ -283,298 +285,4 @@ func CheckAccess(
 		return ErrBaseConflict
 	}
 	return CheckRefsChunked(ctx, in.AdmitRefs, admit)
-}
-
-func isValidID[T any](ref string, parse func(string) (T, error)) bool {
-	_, err := parse(ref)
-	return err == nil
-}
-
-func refsBlockedInDBChecked(
-	r store.Reader,
-	checkedRepos map[string]struct{},
-	refs []string,
-) (bool, error) {
-	if len(refs) == 0 {
-		return false, nil
-	}
-
-	var (
-		sourceRefs []string
-		atomIDs    []string
-		procIDs    []string
-		coreIDs    []string
-		propIDs    []string
-		digestIDs  []string
-		revSet     = make(map[string]struct{})
-		wtSet      = make(map[string]struct{})
-		repoSet    = make(map[string]struct{})
-		taskSet    = make(map[string]struct{})
-	)
-
-	for _, ref := range refs {
-		if ref == "" {
-			continue
-		}
-		switch {
-		case isValidID(ref, model.ParseSourceObservationID), isValidID(ref, model.ParseSourceReceiptID):
-			sourceRefs = append(sourceRefs, ref)
-		case isValidID(ref, model.ParseAtomID):
-			atomIDs = append(atomIDs, ref)
-		case isValidID(ref, model.ParseProcedureID):
-			procIDs = append(procIDs, ref)
-		case isValidID(ref, model.ParseCoreMembershipID):
-			coreIDs = append(coreIDs, ref)
-		case isValidID(ref, model.ParseRevisionProposalID):
-			propIDs = append(propIDs, ref)
-		case isValidID(ref, model.ParseSemanticDigestID):
-			digestIDs = append(digestIDs, ref)
-		case isValidID(ref, model.ParseRepositoryID):
-			repoSet[ref] = struct{}{}
-		case isValidID(ref, model.ParseWorktreeID):
-			wtSet[ref] = struct{}{}
-		case isValidID(ref, model.ParseRevisionID):
-			revSet[ref] = struct{}{}
-		}
-	}
-
-	if len(sourceRefs) > 0 {
-		srcScope, err := store.InspectSourceRefsScope(r, sourceRefs, store.SourceRefsScopeOpts{})
-		if err != nil {
-			return false, err
-		}
-		if srcScope.Blocked {
-			return true, nil
-		}
-		for _, rk := range srcScope.Repos {
-			repoSet[rk] = struct{}{}
-		}
-		for _, wk := range srcScope.Worktrees {
-			wtSet[wk] = struct{}{}
-		}
-		for _, tk := range srcScope.Tasks {
-			taskSet[tk] = struct{}{}
-		}
-	}
-
-	if len(propIDs) > 0 {
-		propIDs = sortedUniqueStrings(propIDs)
-		if err := collectProposalTargetsInDB(
-			r, propIDs, &atomIDs, &procIDs, &coreIDs, revSet, repoSet, wtSet,
-		); err != nil {
-			return false, err
-		}
-	}
-
-	checkDeleted := func(kind string, ids []string) (bool, error) {
-		for _, id := range ids {
-			del, err := store.IsObjectDeleted(r, kind, id)
-			if err != nil || del {
-				return del, err
-			}
-		}
-		return false, nil
-	}
-	if len(atomIDs) > 0 {
-		atomIDs = sortedUniqueStrings(atomIDs)
-		if del, err := checkDeleted("atom", atomIDs); err != nil || del {
-			return del, err
-		}
-		if err := collectTableScopesInDB(r, "atoms", "atom_id", atomIDs, repoSet, wtSet); err != nil {
-			return false, err
-		}
-	}
-	if len(procIDs) > 0 {
-		procIDs = sortedUniqueStrings(procIDs)
-		if del, err := checkDeleted("procedure", procIDs); err != nil || del {
-			return del, err
-		}
-		if err := collectTableScopesInDB(r, "procedures", "procedure_id", procIDs, repoSet, wtSet); err != nil {
-			return false, err
-		}
-	}
-	if len(coreIDs) > 0 {
-		coreIDs = sortedUniqueStrings(coreIDs)
-		if del, err := checkDeleted("core_membership", coreIDs); err != nil || del {
-			return del, err
-		}
-		if err := collectCoreMembershipScopesInDB(r, coreIDs, revSet, repoSet); err != nil {
-			return false, err
-		}
-	}
-	if len(digestIDs) > 0 {
-		digestIDs = sortedUniqueStrings(digestIDs)
-		if err := collectTableScopesInDB(
-			r, "semantic_digests", "semantic_digest_id", digestIDs, repoSet, wtSet,
-		); err != nil {
-			return false, err
-		}
-	}
-
-	if len(revSet) > 0 {
-		del, err := anyRevisionDeletedInDB(r, revSet)
-		if err != nil || del {
-			return del, err
-		}
-		revList := slices.Sorted(maps.Keys(revSet))
-		if err := collectTableScopesInDB(r, "atoms", "revision_id", revList, repoSet, wtSet); err != nil {
-			return false, err
-		}
-		if err := collectTableScopesInDB(r, "procedures", "revision_id", revList, repoSet, wtSet); err != nil {
-			return false, err
-		}
-	}
-
-	if len(taskSet) > 0 {
-		closures, err := store.ResolveTaskScopeClosures(r.Context(), r, slices.Sorted(maps.Keys(taskSet)))
-		if err != nil {
-			return false, err
-		}
-		for _, cl := range closures {
-			for _, rk := range cl.Repos {
-				repoSet[rk] = struct{}{}
-			}
-			for _, wk := range cl.Worktrees {
-				wtSet[wk] = struct{}{}
-			}
-		}
-	}
-	if len(wtSet) > 0 {
-		wtRepos, err := store.ResolveWorktreeReposBatch(r.Context(), r, slices.Sorted(maps.Keys(wtSet)))
-		if err != nil {
-			return false, err
-		}
-		for _, repos := range wtRepos {
-			for _, rk := range repos {
-				repoSet[rk] = struct{}{}
-			}
-		}
-	}
-	var unchecked []string
-	for _, repoKey := range slices.Sorted(maps.Keys(repoSet)) {
-		if _, done := checkedRepos[repoKey]; !done {
-			checkedRepos[repoKey] = struct{}{}
-			unchecked = append(unchecked, repoKey)
-		}
-	}
-	if len(unchecked) > 0 {
-		return store.AnyRepositoryBlocked(r, unchecked)
-	}
-	return false, nil
-}
-
-func collectProposalTargetsInDB(
-	r store.Reader,
-	propIDs []string,
-	atomIDs, procIDs, coreIDs *[]string,
-	revSet, repoSet, wtSet map[string]struct{},
-) error {
-	for start := 0; start < len(propIDs); start += AdmissionChunkSize {
-		chunk := propIDs[start:min(start+AdmissionChunkSize, len(propIDs))]
-		q := `SELECT target_kind, target_id, base_revision_id, repository_id, worktree_id ` +
-			`FROM proposals WHERE proposal_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
-		if err := sqlite.ForEach(r.Conn(), q, func(stmt *sqlite3.Stmt) error {
-			kind := stmt.ColumnText(0)
-			if tid := sqlite.ScanNullText(stmt, 1); tid != nil && *tid != "" {
-				switch kind {
-				case "atom":
-					*atomIDs = append(*atomIDs, *tid)
-				case "procedure":
-					*procIDs = append(*procIDs, *tid)
-				case "core_membership":
-					*coreIDs = append(*coreIDs, *tid)
-				}
-			}
-			if base := sqlite.ScanNullText(stmt, 2); base != nil && *base != "" {
-				revSet[*base] = struct{}{}
-			}
-			if rp := sqlite.ScanNullText(stmt, 3); rp != nil && *rp != "" {
-				repoSet[*rp] = struct{}{}
-			}
-			if wt := sqlite.ScanNullText(stmt, 4); wt != nil && *wt != "" {
-				wtSet[*wt] = struct{}{}
-			}
-			return nil
-		}, stringsToAny(chunk)...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func collectCoreMembershipScopesInDB(
-	r store.Reader,
-	coreIDs []string,
-	revSet, repoSet map[string]struct{},
-) error {
-	for start := 0; start < len(coreIDs); start += AdmissionChunkSize {
-		chunk := coreIDs[start:min(start+AdmissionChunkSize, len(coreIDs))]
-		q := `SELECT repository_id, atom_revision_id FROM core_memberships ` +
-			`WHERE core_membership_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
-		if err := sqlite.ForEach(r.Conn(), q, func(stmt *sqlite3.Stmt) error {
-			if rp := sqlite.ScanNullText(stmt, 0); rp != nil && *rp != "" {
-				repoSet[*rp] = struct{}{}
-			}
-			if rev := stmt.ColumnText(1); rev != "" {
-				revSet[rev] = struct{}{}
-			}
-			return nil
-		}, stringsToAny(chunk)...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func collectTableScopesInDB(
-	r store.Reader,
-	table string,
-	idCol string,
-	ids []string,
-	repoSet map[string]struct{},
-	wtSet map[string]struct{},
-) error {
-	for start := 0; start < len(ids); start += AdmissionChunkSize {
-		chunk := ids[start:min(start+AdmissionChunkSize, len(ids))]
-		q := `SELECT repository_id, worktree_id FROM ` + table +
-			` WHERE ` + idCol + ` IN (` + sqlite.Placeholders(len(chunk)) + `) ` +
-			`AND (repository_id IS NOT NULL OR worktree_id IS NOT NULL)`
-		if err := sqlite.ForEach(r.Conn(), q, func(stmt *sqlite3.Stmt) error {
-			if rp := sqlite.ScanNullText(stmt, 0); rp != nil && *rp != "" {
-				repoSet[*rp] = struct{}{}
-			}
-			if wt := sqlite.ScanNullText(stmt, 1); wt != nil && *wt != "" {
-				wtSet[*wt] = struct{}{}
-			}
-			return nil
-		}, stringsToAny(chunk)...); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func anyRevisionDeletedInDB(r store.Reader, revSet map[string]struct{}) (bool, error) {
-	if len(revSet) == 0 {
-		return false, nil
-	}
-	deleted := false
-	err := sqlite.ForEach(r.Conn(), `SELECT exact_revision_ids_json FROM object_deletions`,
-		func(stmt *sqlite3.Stmt) error {
-			if deleted {
-				return nil
-			}
-			var revs []string
-			if json.Unmarshal([]byte(stmt.ColumnText(0)), &revs) == nil {
-				for _, rv := range revs {
-					if _, ok := revSet[rv]; ok {
-						deleted = true
-						return nil
-					}
-				}
-			}
-			return nil
-		},
-	)
-	return deleted, err
 }

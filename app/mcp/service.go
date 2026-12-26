@@ -294,12 +294,9 @@ func (s *Service) buildLiveAuthorizer(binding ResolvedScope, cfg config.Config) 
 }
 
 func (s *Service) buildSearchService(cfg config.Config, liveAuth *liveReadAuthorizer, fallbackWtID *model.WorktreeID) *search.Service {
-	var vitOverlay search.VitalityOverlay
 	var vitRecorder search.VitalityRecorder
 	if s.vitality != nil {
-		va := &vitalityAdapter{engine: s.vitality}
-		vitOverlay = va
-		vitRecorder = va
+		vitRecorder = &vitalityAdapter{engine: s.vitality}
 	}
 	return &search.Service{
 		Store:            s.store,
@@ -309,14 +306,13 @@ func (s *Service) buildSearchService(cfg config.Config, liveAuth *liveReadAuthor
 		EmbeddingClient:  s.embeddingClient,
 		RerankClient:     s.rerankClient,
 		QuotaLedger:      s.quotaLedger,
-		Vitality:         vitOverlay,
 		VitalityRecorder: vitRecorder,
 		ProcedureRouter: &procedureRouterAdapter{
 			procSvc:            s.procSvc,
 			fallbackWorktreeID: clonePtr(fallbackWtID),
 		},
 		Authorizer: liveAuth,
-		Clock:      serviceClock{fn: s.clock},
+		Clock:      llm.FuncClock(s.clock),
 	}
 }
 

@@ -248,20 +248,17 @@ func (s *Service) SetRepositoryAccess(ctx context.Context, req RepoAccessRequest
 		"inventory_ref":     req.InventoryRef,
 		"expected_frontier": req.ExpectedFrontier,
 	}, func(tx *store.Tx, nowUS int64, _ string) (string, error) {
-		purged, err := tx.IsRepositoryPurged(req.RepositoryID.String())
+		gate, err := store.LoadRepositoryGateState(tx, req.RepositoryID.String())
 		if err != nil {
 			return "", err
 		}
-		if purged {
+		if gate.Purged {
 			return "", &opsNoopRollback{outcome: maintUnavailable("repository_purged")}
 		}
-		repoRow, err := tx.GetRepository(req.RepositoryID.String())
-		if errors.Is(err, store.ErrNotFound) {
+		if gate.Repository == nil {
 			return "", &opsNoopRollback{outcome: maintUnavailable("repository_missing")}
 		}
-		if err != nil {
-			return "", err
-		}
+		repoRow := gate.Repository
 
 		priorFrontier := opsUint64(tx.Seq() - 1)
 		currentRevRef := fmt.Sprintf("%s@%d", repoRow.RepositoryID, repoRow.RepositoryRevision)

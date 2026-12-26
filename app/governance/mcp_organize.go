@@ -966,7 +966,7 @@ func revBuildOrganizePayload(
 		return model.ProposalPayload{}, false
 	}
 	reason = revProtectString(reason, key)
-	if reason == "" || len(reason) > 4096 || govHasControlRune(reason) {
+	if reason == "" || len(reason) > 4096 || codec.HasControlRune(reason) {
 		return model.ProposalPayload{}, false
 	}
 

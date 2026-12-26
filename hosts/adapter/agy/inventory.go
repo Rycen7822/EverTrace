@@ -10,7 +10,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -109,9 +108,8 @@ func (a *Adapter) PlanInventory(
 		configDir = filepath.Join(gemini, "config")
 	}
 
-	hasItemCap := budget != nil && budget.MaxItems > 0
-	hasByteCap := budget != nil && budget.MaxBytes > 0
-	detailed, err := BuildFiniteAssetPlan(ctx, configDir, req.WorktreeRoot, req.Cwd, budget)
+	b := adapter.NewPlanBudgetTracker(budget, 8192, 32*1024*1024, ErrPlanBudget)
+	detailed, err := buildFiniteAssetPlan(ctx, configDir, req.WorktreeRoot, req.Cwd, &b)
 	if err != nil {
 		return adapter.FiniteAssetPlan{}, err
 	}
@@ -119,18 +117,11 @@ func (a *Adapter) PlanInventory(
 		detailed.SelectionsObserved = false
 	}
 
-	b := initPlanBudget(budget)
-	if hasItemCap {
-		b.remainingItems = budget.MaxItems
-	}
-	if hasByteCap {
-		b.remainingBytes = budget.MaxBytes
-	}
 	plan, err := projectToAdapterPlan(ctx, detailed, req.WorktreeRoot, &b)
 	if err != nil {
 		return adapter.FiniteAssetPlan{}, err
 	}
-	writeBackPlanBudget(budget, b)
+	b.WriteBack(budget)
 	return plan, nil
 }
 
@@ -139,42 +130,13 @@ func BuildFiniteAssetPlan(
 	configDir, worktreeRoot, cwd string,
 	budget *adapter.PlanBudget,
 ) (DetailedAssetPlan, error) {
-	b := initPlanBudget(budget)
+	b := adapter.NewPlanBudgetTracker(budget, 8192, 32*1024*1024, ErrPlanBudget)
 	detailed, err := buildFiniteAssetPlan(ctx, configDir, worktreeRoot, cwd, &b)
 	if err != nil {
 		return DetailedAssetPlan{}, err
 	}
-	writeBackPlanBudget(budget, b)
+	b.WriteBack(budget)
 	return detailed, nil
-}
-
-func initPlanBudget(budget *adapter.PlanBudget) planBudgetState {
-	b := planBudgetState{
-		remainingItems: 8192,
-		remainingBytes: 32 * 1024 * 1024,
-	}
-	if budget != nil {
-		if budget.MaxItems > 0 {
-			b.remainingItems = budget.MaxItems
-		}
-		if budget.MaxBytes > 0 {
-			b.remainingBytes = budget.MaxBytes
-		}
-		b.deadline = budget.Deadline
-	}
-	return b
-}
-
-func writeBackPlanBudget(budget *adapter.PlanBudget, b planBudgetState) {
-	if budget == nil {
-		return
-	}
-	if budget.MaxItems > 0 {
-		budget.MaxItems = b.remainingItems
-	}
-	if budget.MaxBytes > 0 {
-		budget.MaxBytes = b.remainingBytes
-	}
 }
 
 type assetDedupKey struct {
@@ -202,7 +164,7 @@ func projectToAdapterPlan(
 	ctx context.Context,
 	d DetailedAssetPlan,
 	worktreeRoot string,
-	b *planBudgetState,
+	b *adapter.PlanBudgetTracker,
 ) (adapter.FiniteAssetPlan, error) {
 	plan := adapter.FiniteAssetPlan{
 		HostKind:           adapter.HostAgy,
@@ -251,18 +213,11 @@ func projectToAdapterPlan(
 	}
 
 	allowedUIDs := []uint32{currentUID()}
-	walkCtx := ctx
-	if walkCtx == nil {
-		walkCtx = context.Background()
-	}
-	var cancel context.CancelFunc
-	if !b.deadline.IsZero() {
-		walkCtx, cancel = context.WithDeadline(walkCtx, b.deadline)
-		defer cancel()
-	}
+	walkCtx, cancel := b.WithDeadline(ctx)
+	defer cancel()
 
 	for _, r := range d.Roots {
-		if err := b.checkTime(walkCtx); err != nil {
+		if err := b.CheckTime(walkCtx); err != nil {
 			return adapter.FiniteAssetPlan{}, err
 		}
 		if isExcludedPluginPath(r.Root, d.ExcludedPluginDirs) {
@@ -309,7 +264,7 @@ func walkRootAssets(
 	root *security.ConfinedRoot,
 	r AssetRootDescriptor,
 	d DetailedAssetPlan,
-	b *planBudgetState,
+	b *adapter.PlanBudgetTracker,
 	plan *adapter.FiniteAssetPlan,
 	addAsset func(adapter.PlannedAsset),
 ) error {
@@ -334,166 +289,98 @@ func walkRootAssets(
 		return toAdapterScope(scope)
 	}
 
-	include := func(name string) bool { return !IsSkippedScanEntryName(name) }
-	type walkFrame struct {
-		rel   string
-		depth int
-	}
-	stack := []walkFrame{{rel: "", depth: 0}}
-
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-
-		var childDirs []string
-		after := ""
-		for {
-			if err := b.checkTime(ctx); err != nil {
-				return err
+	return adapter.WalkConfinedDir(ctx, root, b, adapter.ConfinedWalkOptions{
+		PageSize: 256,
+		Include:  func(_, name string) bool { return !IsSkippedScanEntryName(name) },
+		OnListErr: func(err error) error {
+			if errors.Is(err, security.ErrDeadline) {
+				return ErrPlanBudget
 			}
-			winLimit := min(256, max(1, b.remainingItems))
-			entries, hasMore, err := root.ListDirectoryWindow(ctx, cur.rel, after, winLimit, include)
-			if err != nil {
-				if errors.Is(err, security.ErrDeadline) {
-					return ErrPlanBudget
+			plan.SelectionsObserved = false
+			return nil
+		},
+	}, func(childRel string, depth int, e security.DirectoryEntry) (bool, error) {
+		childAbs := filepath.Join(r.Root, childRel)
+		if isExcludedPluginPath(childAbs, d.ExcludedPluginDirs) {
+			return false, nil
+		}
+		if !utf8.ValidString(e.Name) || e.Type == security.EntryUnsupported {
+			plan.SelectionsObserved = false
+			return false, nil
+		}
+		switch r.ResourceKind {
+		case ResourceRules:
+			switch e.Type {
+			case security.EntryFile:
+				if err := b.ConsumeBytes(e.Identity.Size); err != nil {
+					return false, err
+				}
+				addAsset(adapter.PlannedAsset{
+					Kind:     adapter.AssetKindRule,
+					RootDir:  r.Root,
+					RelPath:  childRel,
+					Scope:    effectiveScope(filepath.Dir(childAbs)),
+					Optional: false,
+				})
+			case security.EntryDirectory:
+				if depth >= maxSkillSubtreeDepth {
+					return false, ErrPlanBudget
+				}
+				return true, nil
+			}
+		case ResourceSkills:
+			if e.Type != security.EntryDirectory {
+				return false, nil
+			}
+			if err := b.ConsumeItem(ctx); err != nil {
+				return false, err
+			}
+			skillRel := childRel + "/SKILL.md"
+			id, pErr := root.ProbeRegularFile(ctx, skillRel)
+			if pErr != nil {
+				if errors.Is(pErr, security.ErrDeadline) {
+					return false, ErrPlanBudget
 				}
 				plan.SelectionsObserved = false
-				return nil
+				return false, nil
 			}
-			for _, e := range entries {
-				if err := b.consumeItem(ctx); err != nil {
-					return err
+			if id != nil {
+				if err := b.ConsumeBytes(id.Size); err != nil {
+					return false, err
 				}
-				childRel := e.Name
-				if cur.rel != "" {
-					childRel = cur.rel + "/" + e.Name
-				}
-				childAbs := filepath.Join(r.Root, childRel)
-				if isExcludedPluginPath(childAbs, d.ExcludedPluginDirs) {
-					continue
-				}
-				if !utf8.ValidString(e.Name) || e.Type == security.EntryUnsupported {
-					plan.SelectionsObserved = false
-					continue
-				}
-				switch r.ResourceKind {
-				case ResourceRules:
-					switch e.Type {
-					case security.EntryFile:
-						if err := b.consumeBytes(e.Identity.Size); err != nil {
-							return err
-						}
-						addAsset(adapter.PlannedAsset{
-							Kind:     adapter.AssetKindRule,
-							RootDir:  r.Root,
-							RelPath:  childRel,
-							Scope:    effectiveScope(filepath.Dir(childAbs)),
-							Optional: false,
-						})
-					case security.EntryDirectory:
-						if cur.depth >= maxSkillSubtreeDepth {
-							return ErrPlanBudget
-						}
-						childDirs = append(childDirs, childRel)
-					}
-				case ResourceSkills:
-					if e.Type != security.EntryDirectory {
-						continue
-					}
-					if err := b.consumeItem(ctx); err != nil {
-						return err
-					}
-					skillRel := childRel + "/SKILL.md"
-					id, pErr := root.ProbeRegularFile(ctx, skillRel)
-					if pErr != nil {
-						if errors.Is(pErr, security.ErrDeadline) {
-							return ErrPlanBudget
-						}
-						plan.SelectionsObserved = false
-						continue
-					}
-					if id != nil {
-						if err := b.consumeBytes(id.Size); err != nil {
-							return err
-						}
-						addAsset(adapter.PlannedAsset{
-							Kind:     adapter.AssetKindSkill,
-							RootDir:  r.Root,
-							RelPath:  skillRel,
-							Scope:    effectiveScope(childAbs),
-							Optional: false,
-						})
-					}
-				case ResourceManifestSkills:
-					switch e.Type {
-					case security.EntryFile:
-						if e.Name != "SKILL.md" {
-							continue
-						}
-						if err := b.consumeBytes(e.Identity.Size); err != nil {
-							return err
-						}
-						addAsset(adapter.PlannedAsset{
-							Kind:     adapter.AssetKindSkill,
-							RootDir:  r.Root,
-							RelPath:  childRel,
-							Scope:    effectiveScope(filepath.Dir(childAbs)),
-							Optional: false,
-						})
-					case security.EntryDirectory:
-						if cur.depth >= maxSkillSubtreeDepth {
-							return ErrPlanBudget
-						}
-						childDirs = append(childDirs, childRel)
-					}
-				}
+				addAsset(adapter.PlannedAsset{
+					Kind:     adapter.AssetKindSkill,
+					RootDir:  r.Root,
+					RelPath:  skillRel,
+					Scope:    effectiveScope(childAbs),
+					Optional: false,
+				})
 			}
-			if !hasMore || len(entries) == 0 {
-				break
+		case ResourceManifestSkills:
+			switch e.Type {
+			case security.EntryFile:
+				if e.Name != "SKILL.md" {
+					return false, nil
+				}
+				if err := b.ConsumeBytes(e.Identity.Size); err != nil {
+					return false, err
+				}
+				addAsset(adapter.PlannedAsset{
+					Kind:     adapter.AssetKindSkill,
+					RootDir:  r.Root,
+					RelPath:  childRel,
+					Scope:    effectiveScope(filepath.Dir(childAbs)),
+					Optional: false,
+				})
+			case security.EntryDirectory:
+				if depth >= maxSkillSubtreeDepth {
+					return false, ErrPlanBudget
+				}
+				return true, nil
 			}
-			after = entries[len(entries)-1].Name
 		}
-
-		for i := len(childDirs) - 1; i >= 0; i-- {
-			stack = append(stack, walkFrame{rel: childDirs[i], depth: cur.depth + 1})
-		}
-	}
-	return nil
-}
-
-type planBudgetState struct {
-	remainingItems int
-	remainingBytes int64
-	deadline       time.Time
-}
-
-func (b *planBudgetState) checkTime(ctx context.Context) error {
-	if ctx != nil && ctx.Err() != nil {
-		return ErrPlanBudget
-	}
-	if !b.deadline.IsZero() && !time.Now().Before(b.deadline) {
-		return ErrPlanBudget
-	}
-	return nil
-}
-
-func (b *planBudgetState) consumeItem(ctx context.Context) error {
-	if err := b.checkTime(ctx); err != nil {
-		return err
-	}
-	if b.remainingItems <= 0 {
-		return ErrPlanBudget
-	}
-	b.remainingItems--
-	return nil
-}
-
-func (b *planBudgetState) consumeBytes(n int64) error {
-	if n > b.remainingBytes {
-		return ErrPlanBudget
-	}
-	b.remainingBytes -= n
-	return nil
+		return false, nil
+	})
 }
 
 type globalPluginConfig struct {
@@ -702,15 +589,15 @@ type agyPlanBuilder struct {
 	allowedUIDs []uint32
 	globalCfg   globalPluginConfig
 	plan        DetailedAssetPlan
-	budget      *planBudgetState
+	budget      *adapter.PlanBudgetTracker
 }
 
 func buildFiniteAssetPlan(
 	ctx context.Context,
 	configDir, worktreeRoot, cwd string,
-	budget *planBudgetState,
+	budget *adapter.PlanBudgetTracker,
 ) (DetailedAssetPlan, error) {
-	if err := budget.checkTime(ctx); err != nil {
+	if err := budget.CheckTime(ctx); err != nil {
 		return DetailedAssetPlan{}, err
 	}
 	cfgNorm, ok1 := wire.NormalizeLexicalAbsolute(configDir)
@@ -813,7 +700,7 @@ func buildFiniteAssetPlan(
 	}
 
 	for _, dir := range ancestorDirs {
-		if err := b.budget.checkTime(b.ctx); err != nil {
+		if err := b.budget.CheckTime(b.ctx); err != nil {
 			return DetailedAssetPlan{}, err
 		}
 		if _, err := safeCheckDir(dir, b.allowedUIDs); err != nil {
@@ -824,7 +711,7 @@ func buildFiniteAssetPlan(
 			b.pushInstruction("repository", "", filepath.Join(dir, fn))
 		}
 		for _, dotName := range agyWorkspaceAgentDirs {
-			if err := b.budget.checkTime(b.ctx); err != nil {
+			if err := b.budget.CheckTime(b.ctx); err != nil {
 				return DetailedAssetPlan{}, err
 			}
 			dotDir := filepath.Join(dir, dotName)
@@ -956,13 +843,13 @@ func (b *agyPlanBuilder) probeAndRecordDir(dir string) *security.FileIdentity {
 }
 
 func (b *agyPlanBuilder) inspectOptionalFile(path string) ([]byte, error) {
-	if err := b.budget.consumeItem(b.ctx); err != nil {
+	if err := b.budget.ConsumeItem(b.ctx); err != nil {
 		return nil, err
 	}
-	limit := min(maxManifestBytes, b.budget.remainingBytes)
+	limit := min(maxManifestBytes, b.budget.RemainingBytes())
 	raw, id, exists, err := readSafeOptionalBoundedFile(path, b.allowedUIDs, limit)
 	if err != nil {
-		if errors.Is(err, errSafeOversize) && b.budget.remainingBytes < maxManifestBytes {
+		if errors.Is(err, errSafeOversize) && b.budget.RemainingBytes() < maxManifestBytes {
 			st, stErr := lstatNoFollow(path)
 			if stErr == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size <= maxManifestBytes {
 				return nil, ErrPlanBudget
@@ -975,7 +862,7 @@ func (b *agyPlanBuilder) inspectOptionalFile(path string) ([]byte, error) {
 		b.recordInspectedFile(path, nil)
 		return nil, nil
 	}
-	if err := b.budget.consumeBytes(int64(len(raw))); err != nil {
+	if err := b.budget.ConsumeBytes(int64(len(raw))); err != nil {
 		return nil, err
 	}
 	b.recordInspectedFile(path, &id)
@@ -1035,7 +922,7 @@ func (b *agyPlanBuilder) classifyPluginDirBoundary(dir string, isPluginsChild bo
 }
 
 func (b *agyPlanBuilder) discoverPluginsDir(pluginsDir string) error {
-	if err := b.budget.consumeItem(b.ctx); err != nil {
+	if err := b.budget.ConsumeItem(b.ctx); err != nil {
 		return err
 	}
 	if b.probeAndRecordDir(pluginsDir) == nil {
@@ -1053,7 +940,7 @@ func (b *agyPlanBuilder) discoverPluginsDir(pluginsDir string) error {
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	for _, entry := range entries {
-		if err := b.budget.consumeItem(b.ctx); err != nil {
+		if err := b.budget.ConsumeItem(b.ctx); err != nil {
 			return err
 		}
 		name := entry.Name()
@@ -1154,7 +1041,7 @@ func (b *agyPlanBuilder) inspectPathManifest(
 		b.plan.SelectionsObserved = false
 	}
 	for _, candidate := range sel.paths {
-		if err := b.budget.checkTime(b.ctx); err != nil {
+		if err := b.budget.CheckTime(b.ctx); err != nil {
 			return err
 		}
 		mayBeFile := allowSkillFile && filepath.Base(candidate) == "SKILL.md"
@@ -1175,7 +1062,7 @@ func (b *agyPlanBuilder) inspectPathManifest(
 }
 
 func (b *agyPlanBuilder) inspectManifestSkillSubtreePlugins(root string) error {
-	if err := b.budget.consumeItem(b.ctx); err != nil {
+	if err := b.budget.ConsumeItem(b.ctx); err != nil {
 		return err
 	}
 	type frame struct {
@@ -1218,7 +1105,7 @@ func (b *agyPlanBuilder) inspectManifestSkillSubtreePlugins(root string) error {
 		}
 		var children []string
 		for _, entry := range entries {
-			if err := b.budget.consumeItem(b.ctx); err != nil {
+			if err := b.budget.ConsumeItem(b.ctx); err != nil {
 				return err
 			}
 			name := entry.Name()

@@ -2346,11 +2346,11 @@ func (c *revTestStrictTxAccessChecker) CanAccessRepositoryInTx(_ context.Context
 	if c.onInTx != nil {
 		c.onInTx(r)
 	}
-	states, err := store.GetRepositoryGateStates(r, []string{repoID.String()})
+	st, err := store.LoadRepositoryGateState(r, repoID.String())
 	if err != nil {
 		return false, err
 	}
-	return !states[repoID.String()].Purged, nil
+	return !st.Purged, nil
 }
 
 func (c *revTestStrictTxAccessChecker) CanAccessScopeInTx(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {

@@ -713,7 +713,7 @@ func diagReadBackupSummary(dataDir, jobID string) *diagBackupSummary {
 		if f.Size < 0 {
 			return nil
 		}
-		totalBytes = govSaturatingAddU64(totalBytes, uint64(f.Size))
+		totalBytes = codec.SatAddU64(totalBytes, uint64(f.Size))
 	}
 	return &diagBackupSummary{
 		frontier:   opsUint64(manifest.SeqCounter),

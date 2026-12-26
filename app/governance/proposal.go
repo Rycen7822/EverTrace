@@ -258,7 +258,7 @@ func (s *ReviewService) ReviseProposalStatusTx(tx *store.Tx, req ReviseProposalS
 		return nil, false, model.NewError(model.ErrorConflict, "automated dream or mechanical forgetting cannot modify user-created proposals")
 	}
 
-	waiting := govSortUnique(req.WaitingOn, false)
+	waiting := govSortUnique(req.WaitingOn)
 	if cur.Status == req.NextStatus &&
 		slices.Equal(cur.WaitingOn, waiting) &&
 		govOptEqual(cur.ReviewReason, req.ReviewReason) {
@@ -540,7 +540,7 @@ func revStatusSuccessor(
 	next.ProposalRevisionID = model.NewRevisionID()
 	next.ParentProposalRevisionID = &parent
 	next.Status = nextStatus
-	next.WaitingOn = govSortUnique(waitingOn, false)
+	next.WaitingOn = govSortUnique(waitingOn)
 	next.ReviewReason = reason
 	next.Acceptance = nil
 	next.CreatedAtUS = atUS

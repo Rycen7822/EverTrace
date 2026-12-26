@@ -2,9 +2,8 @@ package ops
 
 import (
 	"errors"
-	"math"
-	"unicode"
 
+	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
@@ -78,37 +77,8 @@ func opsNewUUIDv7() (string, error) {
 	return u.String(), nil
 }
 
-func govHasControlRune(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
-}
-
 func opsValidWireRef(s string) bool {
-	return len(s) > 0 && len(s) <= opsMaxWireRefBytes && !govHasControlRune(s)
-}
-
-func govIsLowerHex(s string, exactLen int) bool {
-	if len(s) != exactLen {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
-func govSaturatingAddU64(a, b uint64) uint64 {
-	if a > math.MaxUint64-b {
-		return math.MaxUint64
-	}
-	return a + b
+	return len(s) > 0 && len(s) <= opsMaxWireRefBytes && !codec.HasControlRune(s)
 }
 
 type govTombstoneSets struct {

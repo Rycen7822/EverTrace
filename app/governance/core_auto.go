@@ -76,7 +76,7 @@ func revSyncCoreMembershipSearchDoc(
 	if cand.Value.Object != nil && *cand.Value.Object != "" {
 		text += " " + *cand.Value.Object
 	}
-	return revUpsertRevisionSearchDoc(tx, store.SearchDoc{
+	return tx.UpsertRevisionSearchDoc(store.SearchDoc{
 		DocID:                 memberRevID.String(),
 		RowVariant:            "object",
 		CandidateID:           opsPtr(memberRevID.String()),

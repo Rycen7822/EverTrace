@@ -4,8 +4,9 @@ import (
 	"errors"
 	"os"
 	"strings"
-	"unicode"
 	"unicode/utf8"
+
+	"evertrace/core/codec"
 )
 
 var (
@@ -318,22 +319,13 @@ func validateSessionImportPaths(values []string, field string) error {
 		validPrefix := strings.HasPrefix(value, "/") || value == "~" || strings.HasPrefix(value, "~/")
 		if value == "" ||
 			len(value) > 4096 ||
-			hasControlRune(value) ||
+			codec.HasControlRune(value) ||
 			!validPrefix ||
 			hasParentDirSegment(value) {
 			return fieldError(ErrInvalidField, field)
 		}
 	}
 	return nil
-}
-
-func hasControlRune(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
 }
 
 func hasParentDirSegment(p string) bool {
@@ -384,7 +376,7 @@ func (c SessionImportConfig) AllowsOptionalWorkspacePathWithHome(workspace *stri
 }
 
 func normalizePolicyPath(value, home string) ([]string, bool) {
-	if value == "" || !utf8.ValidString(value) || hasControlRune(value) {
+	if value == "" || !utf8.ValidString(value) || codec.HasControlRune(value) {
 		return nil, false
 	}
 	var expanded string
@@ -404,7 +396,7 @@ func normalizePolicyPath(value, home string) ([]string, bool) {
 	default:
 		return nil, false
 	}
-	if !strings.HasPrefix(expanded, "/") || hasControlRune(expanded) {
+	if !strings.HasPrefix(expanded, "/") || codec.HasControlRune(expanded) {
 		return nil, false
 	}
 	var segs []string

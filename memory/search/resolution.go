@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"evertrace/core/canonical"
+	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
@@ -37,7 +38,7 @@ func EncodeSearchCursor(frontier uint64, offset uint32, bindingHash [32]byte) st
 }
 
 func DecodeSearchCursor(token string) (frontier uint64, offset uint32, binding [16]byte, ok bool) {
-	if len(token) != searchCursorHexLen || !isLowerHexString(token) {
+	if !codec.IsLowerHex(token, searchCursorHexLen) {
 		return 0, 0, [16]byte{}, false
 	}
 	raw, err := hex.DecodeString(token)
@@ -48,19 +49,6 @@ func DecodeSearchCursor(token string) (frontier uint64, offset uint32, binding [
 	offset = binary.BigEndian.Uint32(raw[8:12])
 	copy(binding[:], raw[12:28])
 	return frontier, offset, binding, true
-}
-
-func isLowerHexString(s string) bool {
-	if len(s)%2 != 0 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
 }
 
 type ResolverContext struct {

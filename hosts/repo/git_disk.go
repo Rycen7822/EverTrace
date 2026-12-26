@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +16,7 @@ import (
 
 	"evertrace/core/canonical"
 	"evertrace/core/security"
+	"evertrace/hosts/adapter"
 )
 
 const (
@@ -1190,7 +1190,7 @@ func commitMarkerState(
 	if opened.Size <= 0 || opened.Size > limit {
 		return GitOpOther, true
 	}
-	data, err := readAllFD(fd, limit+1)
+	data, err := adapter.ReadFDAllBounded(fd, limit, int(opened.Size))
 	if err != nil || int64(len(data)) != opened.Size || !utf8.Valid(data) {
 		return GitOpOther, true
 	}
@@ -1246,24 +1246,6 @@ func readRegularNoFollowBounded(path string, maxBytes int64) ([]byte, *ProbeUnav
 		return nil, &ProbeUnavailableError{Reason: mapErrno(pathErr.Err)}
 	}
 	return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-}
-
-func readAllFD(fd int, limit int64) ([]byte, error) {
-	var out []byte
-	buf := make([]byte, 4096)
-	for {
-		n, err := security.ReadNoEINTR(fd, buf)
-		if err != nil {
-			return nil, err
-		}
-		if n == 0 {
-			return out, nil
-		}
-		out = append(out, buf[:n]...)
-		if int64(len(out)) > limit {
-			return out, io.ErrShortBuffer
-		}
-	}
 }
 
 func mapFSError(err error) ProbeUnavailableReason {

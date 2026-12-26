@@ -20,7 +20,6 @@ type HumanSearchOptions struct {
 	Store           *store.Store
 	ConfigProvider  func() config.Config
 	EmbeddingClient llm.EmbeddingClient
-	Vitality        VitalityOverlay
 	Clock           Clock
 }
 
@@ -40,7 +39,6 @@ type HumanRetriever struct {
 	store          *store.Store
 	configProvider func() config.Config
 	embedding      llm.EmbeddingClient
-	vitality       VitalityOverlay
 	clock          Clock
 }
 
@@ -49,7 +47,6 @@ func NewHumanRetriever(opts HumanSearchOptions) *HumanRetriever {
 		store:          opts.Store,
 		configProvider: opts.ConfigProvider,
 		embedding:      opts.EmbeddingClient,
-		vitality:       opts.Vitality,
 		clock:          opts.Clock,
 	}
 }
@@ -187,7 +184,7 @@ func (r *HumanRetriever) Retrieve(ctx context.Context, in HumanSearchInput) (*En
 			}
 		}
 
-		vSnap, vErr := loadEffectiveVitalityOverlay(rx, r.vitality)
+		vSnap, vErr := LoadVitalityOverlayFromDB(rx)
 		if vErr != nil {
 			return vErr
 		}

@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"unicode/utf8"
 
 	"evertrace/core/security"
 	"evertrace/edge/jsonscan"
@@ -204,33 +203,27 @@ func safeCheckFile(path string, allowedUIDs []uint32) (security.FileIdentity, er
 	return security.FileIdentityFromStat(&st), nil
 }
 
+func mapAdapterSafeErr(err error) error {
+	switch {
+	case errors.Is(err, adapter.ErrSafeNotFound):
+		return errSafeNotFound
+	case errors.Is(err, adapter.ErrSafeInvalidType), errors.Is(err, adapter.ErrSafeChanged):
+		return errSafeInvalidType
+	case errors.Is(err, adapter.ErrSafeInvalidPerms):
+		return errSafeInvalidPerms
+	case errors.Is(err, adapter.ErrSafeOversize):
+		return errSafeOversize
+	default:
+		return errSafeIO
+	}
+}
+
 func ancestorsAreRealDirs(path string, allowMissing bool) (bool, error) {
-	if path == "" || path[0] != '/' {
-		return false, nil
+	ok, err := adapter.AncestorsAreRealDirs(path, allowMissing)
+	if err != nil {
+		return false, mapAdapterSafeErr(err)
 	}
-	cur := path
-	for {
-		st, err := lstatNoFollow(cur)
-		if err == nil {
-			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-				return false, nil
-			}
-		} else if errors.Is(err, errSafeNotFound) {
-			if !allowMissing {
-				return false, errSafeNotFound
-			}
-		} else {
-			return false, err
-		}
-		if cur == "/" {
-			return true, nil
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return true, nil
-		}
-		cur = parent
-	}
+	return ok, nil
 }
 
 func checkSafeOptionalDirBoundary(dir string, allowedUIDs []uint32) (*security.FileIdentity, error) {
@@ -256,71 +249,14 @@ func checkSafeOptionalDirBoundary(dir string, allowedUIDs []uint32) (*security.F
 }
 
 func readSafeOptionalBoundedFile(path string, allowedUIDs []uint32, maxBytes int64) ([]byte, security.FileIdentity, bool, error) {
-	if maxBytes < 0 {
-		return nil, security.FileIdentity{}, false, errSafeOversize
-	}
-	fd, err := security.OpenNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	buf, id, exists, err := adapter.ReadRegularNoFollowAt(unix.AT_FDCWD, path, maxBytes, allowedUIDs, nil, true)
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil, security.FileIdentity{}, false, nil
-		}
-		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-			return nil, security.FileIdentity{}, false, errSafeInvalidType
-		}
-		return nil, security.FileIdentity{}, false, errSafeIO
+		return nil, security.FileIdentity{}, false, mapAdapterSafeErr(err)
 	}
-	defer unix.Close(fd)
-
-	var beforeSt unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &beforeSt); err != nil {
-		return nil, security.FileIdentity{}, false, errSafeIO
-	}
-	if err := validateSafeFileStat(&beforeSt, allowedUIDs); err != nil {
-		return nil, security.FileIdentity{}, false, err
-	}
-	beforeID := security.FileIdentityFromStat(&beforeSt)
-	if beforeID.Size < 0 || beforeID.Size > maxBytes {
-		return nil, security.FileIdentity{}, false, errSafeOversize
-	}
-
-	capHint := min(int(beforeID.Size), 1<<20)
-	buf := make([]byte, 0, capHint)
-	var chunk [8192]byte
-	for {
-		n, err := security.ReadNoEINTR(fd, chunk[:])
-		if err != nil {
-			return nil, security.FileIdentity{}, false, errSafeIO
-		}
-		if n == 0 {
-			break
-		}
-		if int64(len(buf)+n) > maxBytes {
-			return nil, security.FileIdentity{}, false, errSafeOversize
-		}
-		buf = append(buf, chunk[:n]...)
-	}
-	if int64(len(buf)) != beforeID.Size {
-		return nil, security.FileIdentity{}, false, errSafeInvalidType
-	}
-
-	var afterSt unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &afterSt); err != nil {
-		return nil, security.FileIdentity{}, false, errSafeIO
-	}
-	afterPathID, err := safeCheckFile(path, allowedUIDs)
-	if err != nil {
-		return nil, security.FileIdentity{}, false, err
-	}
-	if !security.FileIdentityFromStat(&afterSt).SameStamp(beforeID) || !afterPathID.SameStamp(beforeID) {
-		return nil, security.FileIdentity{}, false, errSafeInvalidType
-	}
-	return buf, beforeID, true, nil
+	return buf, id, exists, nil
 }
 
 func parseJSONObjectBytes(raw []byte) (map[string]json.RawMessage, bool) {
-	if !utf8.Valid(raw) {
-		return nil, false
-	}
 	obj, err := jsonscan.DecodeExactJSONObject(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}))
 	return obj, err == nil
 }

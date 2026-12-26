@@ -1,7 +1,6 @@
 package synthesis
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 
@@ -234,22 +233,7 @@ func markEpisodePredecessorSearchDocsHistorical(tx *store.Tx, prevRevID, episode
 	if err != nil {
 		return err
 	}
-	for _, docID := range docIDs {
-		prevDoc, err := tx.GetSearchDoc(docID)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				continue
-			}
-			return err
-		}
-		hist := "historical"
-		prevDoc.Currentness = &hist
-		prevDoc.UpdatedSeq = tx.Seq()
-		if _, err := tx.UpsertSearchDoc(*prevDoc); err != nil {
-			return err
-		}
-	}
-	return nil
+	return tx.MarkSearchDocsHistorical(docIDs)
 }
 
 func appendDigestSearchLines(parts []string, d model.SemanticDigest) []string {

@@ -9,6 +9,7 @@ import (
 
 	"evertrace/core/model"
 	"evertrace/core/security"
+	"evertrace/edge/wire"
 )
 
 type PiTrustDecision uint8
@@ -72,7 +73,7 @@ func ParsePiTrustStore(raw []byte) (*PiTrustStore, error) {
 		default:
 			return nil, ErrTrustInvalidFormat
 		}
-		normKey, ok := normalizeLexicalAbsolute(rawKey)
+		normKey, ok := wire.NormalizeLexicalAbsolute(rawKey)
 		if !ok {
 			return nil, ErrTrustInvalidFormat
 		}
@@ -95,7 +96,7 @@ func ParsePiTrustStore(raw []byte) (*PiTrustStore, error) {
 }
 
 func ReadPiTrustStore(agentDir string) (*PiTrustStore, *security.FileIdentity, []byte, error) {
-	norm, ok := normalizeLexicalAbsolute(agentDir)
+	norm, ok := wire.NormalizeLexicalAbsolute(agentDir)
 	if !ok {
 		return nil, nil, nil, ErrTrustUnsafePath
 	}

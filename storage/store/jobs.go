@@ -134,7 +134,7 @@ func (tx *Tx) JobLeaseMatches(job Job) (bool, error) {
 }
 
 func (r *ReadTx) ListJobsByStates(states ...string) ([]Job, error) {
-	unique := dedupSortedNonEmpty(states)
+	unique := uniqueStrings(states)
 	if len(unique) == 0 {
 		return []Job{}, nil
 	}
@@ -148,7 +148,7 @@ func (r *ReadTx) ListJobsByStates(states ...string) ([]Job, error) {
 	`
 	return sqlite.QueryAll(r.conn, q, func(stmt *sqlite3.Stmt) (Job, error) {
 		return ScanJob(stmt), nil
-	}, stringsToAnyArgs(unique)...)
+	}, stringsToAny(unique)...)
 }
 
 func ScanJob(stmt *sqlite3.Stmt) Job {

@@ -168,6 +168,32 @@ func LexicalSimilarity(left, right map[string]struct{}) float64 {
 	return 0.5*(interF/unionF) + 0.5*(interF/minF)
 }
 
+func FloorCharBoundary(s string, idx int) int {
+	if idx >= len(s) {
+		return len(s)
+	}
+	if idx <= 0 {
+		return 0
+	}
+	for idx > 0 && !utf8.RuneStart(s[idx]) {
+		idx--
+	}
+	return idx
+}
+
+func CeilCharBoundary(s string, idx int) int {
+	if idx <= 0 {
+		return 0
+	}
+	if idx >= len(s) {
+		return len(s)
+	}
+	for idx < len(s) && !utf8.RuneStart(s[idx]) {
+		idx++
+	}
+	return idx
+}
+
 func TruncateUTF8(s string, maxBytes int) string {
 	if maxBytes <= 0 || s == "" {
 		return ""
@@ -175,15 +201,20 @@ func TruncateUTF8(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
 	}
-	end := maxBytes
-	for end > 0 && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[:end]
+	return s[:FloorCharBoundary(s, maxBytes)]
 }
 
-func SanitizeSingleLine(raw string, maxBytes int) string {
-	if maxBytes <= 0 || raw == "" {
+func TruncateUTF8Snippet(s string, maxBytes int) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= maxBytes {
+		return trimmed
+	}
+	prefix := strings.TrimRight(TruncateUTF8(trimmed, maxBytes), " \t\r\n")
+	return prefix + "..."
+}
+
+func CleanSingleLine(raw string) string {
+	if raw == "" {
 		return ""
 	}
 	var b strings.Builder
@@ -195,7 +226,14 @@ func SanitizeSingleLine(raw string, maxBytes int) string {
 			b.WriteRune(r)
 		}
 	}
-	compact := strings.Join(strings.Fields(b.String()), " ")
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func SanitizeSingleLine(raw string, maxBytes int) string {
+	if maxBytes <= 0 || raw == "" {
+		return ""
+	}
+	compact := CleanSingleLine(raw)
 	if len(compact) <= maxBytes {
 		return compact
 	}

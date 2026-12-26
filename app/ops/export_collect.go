@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
-	"strings"
 
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
@@ -355,19 +354,6 @@ func (s *Service) expCheckAccess(ctx context.Context, snap *expSnapshot) error {
 	return nil
 }
 
-func expIsStrictEntityRef(ref string) bool {
-	for _, prefix := range []string{
-		"obs:", "src:", "ep:", "ws:", "repo:", "wt:",
-		"atom:", "proc:", "proposal:", "coremem:", "sdig:", "att:", "art:",
-	} {
-		if strings.HasPrefix(ref, prefix) {
-			return true
-		}
-	}
-	_, err := model.ParseRevisionID(ref)
-	return err == nil
-}
-
 func expContractSupportRefs(conn *sqlite3.Conn, successorRev string) ([]string, error) {
 	rawContracts, err := opsQueryStrings(conn,
 		`SELECT contract_json FROM support_contracts WHERE successor_ref = ?`, successorRev)
@@ -473,11 +459,6 @@ func expDirectDependencies(
 			extraRepos[repoID] = struct{}{}
 		}
 	}
-	addRepoPtr := func(repoID *string) {
-		if repoID != nil {
-			addRepo(*repoID)
-		}
-	}
 	addTask := func(taskID string) error {
 		if taskID == "" {
 			return nil
@@ -502,79 +483,6 @@ func expDirectDependencies(
 			add(taskID, hasPurgedRepos && len(cl.Repos) == 0)
 		}
 		return nil
-	}
-	addScope := func(sc govScopeJSON) error {
-		addRepo(sc.RepositoryInstanceID)
-		addRepo(sc.RepositoryID)
-		if sc.WorktreeInstanceID != "" {
-			add(sc.WorktreeInstanceID, true)
-		}
-		if sc.WorktreeID != "" {
-			add(sc.WorktreeID, true)
-		}
-		return addTask(sc.TaskID)
-	}
-	addCoreScope := func(sc govCoreScopeJSON) {
-		if sc.Kind == "repository" && sc.ID != "" {
-			addRepo(sc.ID)
-		}
-		addRepo(sc.RepositoryInstanceID)
-		addRepo(sc.RepositoryID)
-	}
-	addAtomDraft := func(d *govAtomDraftJSON) error {
-		if d == nil {
-			return nil
-		}
-		if err := addScope(d.Scope); err != nil {
-			return err
-		}
-		addAll(d.Value.CriticalRevisionRefs, true)
-		addAll(d.SourceObservationRefs, false)
-		addAll(d.EvidenceRefs, false)
-		addAll(d.SupportsRevisionRefs, true)
-		addAll(d.SupersedesRevisionRefs, false)
-		addAll(d.ContradictsRevisionRefs, false)
-		return nil
-	}
-	addAtomProposal := func(ap *govAtomProposalJSON) error {
-		if ap == nil {
-			return nil
-		}
-		if err := addAtomDraft(ap.Draft); err != nil {
-			return err
-		}
-		addAll(ap.MergedRevisionRefs, true)
-		for i := range ap.Drafts {
-			if err := addAtomDraft(&ap.Drafts[i]); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	addProcProposal := func(pp *govProcedureProposalJSON) error {
-		if pp == nil {
-			return nil
-		}
-		if pp.Draft != nil {
-			if err := addScope(pp.Draft.Scope); err != nil {
-				return err
-			}
-			addAll(pp.Draft.EvidenceRefs, false)
-			addAll(pp.Draft.SupportRevisionRefs, true)
-		}
-		addAll(pp.MergedRevisionRefs, true)
-		return nil
-	}
-	addCoreProposal := func(cp *govCoreMembershipPropJSON) {
-		if cp == nil {
-			return
-		}
-		add(cp.AtomRevisionID, true)
-		add(cp.CurrentAtomRevisionID, true)
-		add(cp.ReplacementAtomRevisionID, true)
-		add(cp.LeftAtomRevisionID, true)
-		add(cp.RightAtomRevisionID, true)
-		addCoreScope(cp.ScopeIdentity)
 	}
 
 	for _, srcID := range []string{obj.RevisionID, obj.ObjectID} {
@@ -621,58 +529,54 @@ func expDirectDependencies(
 		}
 	}
 
-	raw := []byte(obj.PayloadJSON)
-	switch obj.Kind {
-	case "atom":
-		var p govAtomPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			if err := addAtomDraft(&p.govAtomDraftJSON); err != nil {
-				return nil, err
+	if err := expCollectKindSQLDeps(conn, obj, add, addPtr, addRepo); err != nil {
+		return nil, err
+	}
+
+	extracted, ok := opsExtractPayloadRefs(obj.Kind, "", obj.PayloadJSON, hasPurgedRepos)
+	if ok {
+		for _, sc := range extracted.scopes {
+			for _, r := range sc.repos {
+				addRepo(r)
 			}
-			if p.UserAuthorizationProvenance != nil {
-				add(p.UserAuthorizationProvenance.UserSourceObservationRef, false)
+			for _, wt := range sc.worktrees {
+				add(wt, true)
 			}
-			if p.PolicyAuthorityProvenance != nil {
-				if err := addScope(p.PolicyAuthorityProvenance.HostResolvedScope); err != nil {
+			for _, t := range sc.tasks {
+				if err := addTask(t); err != nil {
 					return nil, err
 				}
 			}
 		}
-		if obj.RepositoryID == nil && len(p.SupportsRevisionRefs) == 0 {
+		for _, r := range extracted.refs {
+			add(r.ref, r.strict)
+		}
+		for _, r := range extracted.exportOnlyRefs {
+			add(r.ref, r.strict)
+		}
+	}
+
+	switch obj.Kind {
+	case "atom":
+		if obj.RepositoryID == nil && len(extracted.childSupportRefs) == 0 {
 			scRefs, err := expContractSupportRefs(conn, obj.RevisionID)
 			if err != nil {
 				return nil, err
 			}
 			addAll(scRefs, true)
 		}
-
 	case "procedure":
-		var p govProcedurePayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			if err := addScope(p.Scope); err != nil {
-				return nil, err
-			}
-			if err := addScope(p.Draft.Scope); err != nil {
-				return nil, err
-			}
-			addAll(p.Draft.EvidenceRefs, false)
-			addAll(p.Draft.SupportRevisionRefs, true)
-			addAll(p.EvidenceRefs, false)
-			addAll(p.SupportRevisionRefs, true)
-			childSup := p.Draft.SupportRevisionRefs
-			if len(childSup) == 0 {
-				childSup = p.SupportRevisionRefs
-			}
-			if p.ParentRevisionID != nil && *p.ParentRevisionID != "" {
-				repaired, err := expIsProcedureSupportRepair(conn, obj, *p.ParentRevisionID, childSup)
+		if ok {
+			if extracted.parentRevID != "" {
+				repaired, err := expIsProcedureSupportRepair(conn, obj, extracted.parentRevID, extracted.childSupportRefs)
 				if err != nil {
 					return nil, err
 				}
 				if !repaired {
-					add(*p.ParentRevisionID, true)
+					add(extracted.parentRevID, true)
 				}
 			}
-			if obj.RepositoryID == nil && len(childSup) == 0 {
+			if obj.RepositoryID == nil && len(extracted.childSupportRefs) == 0 {
 				scRefs, err := expContractSupportRefs(conn, obj.RevisionID)
 				if err != nil {
 					return nil, err
@@ -680,7 +584,19 @@ func expDirectDependencies(
 				addAll(scRefs, true)
 			}
 		}
+	}
 
+	return out, nil
+}
+
+func expCollectKindSQLDeps(
+	conn *sqlite3.Conn,
+	obj expObject,
+	add func(string, bool),
+	addPtr func(*string, bool),
+	addRepo func(string),
+) error {
+	switch obj.Kind {
 	case "proposal":
 		type propCols struct {
 			targetID *string
@@ -694,56 +610,7 @@ func expDirectDependencies(
 			addPtr(cols.targetID, true)
 			addPtr(cols.baseRev, true)
 		} else if !errors.Is(err, store.ErrNotFound) {
-			return nil, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-		var p govProposalPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			add(p.targetIDString(), true)
-			addPtr(p.BaseRevisionID, true)
-			addAll(p.EvidenceRefs, false)
-			addAll(p.SourceCohortRefs, false)
-			if p.Acceptance != nil {
-				ab := p.Acceptance.AuthorityBasis
-				add(ab.UserSourceObservationRef, false)
-				add(ab.AtomAcceptanceRevisionID, true)
-				add(ab.SupportValidationRevID, false)
-				addAll(ab.CorroboratingRefs, false)
-				at := p.Acceptance.AcceptedTarget
-				for _, r := range []string{
-					at.AtomID, at.AtomRevisionID, at.CoreMembershipID,
-					at.MembershipRevisionID, at.ProcedureID, at.ProcedureRevisionID,
-				} {
-					add(r, false)
-				}
-			}
-			switch p.Payload.Kind {
-			case "atom":
-				var ap govAtomProposalJSON
-				if len(p.Payload.Value) > 0 && json.Unmarshal(p.Payload.Value, &ap) == nil {
-					if err := addAtomProposal(&ap); err != nil {
-						return nil, err
-					}
-				}
-			case "procedure":
-				var pp govProcedureProposalJSON
-				if len(p.Payload.Value) > 0 && json.Unmarshal(p.Payload.Value, &pp) == nil {
-					if err := addProcProposal(&pp); err != nil {
-						return nil, err
-					}
-				}
-			case "core_membership":
-				var cp govCoreMembershipPropJSON
-				if len(p.Payload.Value) > 0 && json.Unmarshal(p.Payload.Value, &cp) == nil {
-					addCoreProposal(&cp)
-				}
-			}
-			if err := addAtomProposal(p.Payload.Atom); err != nil {
-				return nil, err
-			}
-			if err := addProcProposal(p.Payload.Procedure); err != nil {
-				return nil, err
-			}
-			addCoreProposal(p.Payload.CoreMembership)
+			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
 
 	case "core_membership":
@@ -759,26 +626,7 @@ func expDirectDependencies(
 			add(cols.atomRev, true)
 			add(cols.scRef, true)
 		} else if !errors.Is(err, store.ErrNotFound) {
-			return nil, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-		var p govCoreMembershipPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			add(p.AtomRevisionID, true)
-			add(p.SupportContractRef, true)
-			addAll(p.AuthorizationRevisionRefs, false)
-			addPtr(p.SupersedesMembershipRevisionID, false)
-			add(p.CreatedByAcceptanceRef, false)
-			addCoreScope(p.ScopeIdentity)
-		}
-
-	case "support_contract":
-		var p govSupportContractPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			add(p.SuccessorRevisionOrMembershipRef, false)
-			addAll(p.SupportRevisionRefs, true)
-			addAll(p.AuthorizationRevisionRefs, false)
-			add(p.PromotionProposalRevisionID, false)
-			addAll(p.DependencyRefs, false)
+			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
 
 	case "semantic_digest":
@@ -801,110 +649,14 @@ func expDirectDependencies(
 					WHERE source_instance_id = ? AND prospective_repository_id IS NOT NULL
 				`, *cols.srcInstID, *cols.srcInstID)
 				if qErr != nil {
-					return nil, expFailure{kind: expFailIO, msg: qErr.Error()}
+					return expFailure{kind: expFailIO, msg: qErr.Error()}
 				}
 				for _, sr := range sessRepos {
 					addRepo(sr)
 				}
 			}
 		} else if !errors.Is(err, store.ErrNotFound) {
-			return nil, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-		var p govSemanticDigestPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			addPtr(p.EpisodeID, true)
-			addPtr(p.EpisodeRevisionID, true)
-			addRepoPtr(p.RepositoryID)
-			addPtr(p.WorktreeID, true)
-			if p.TaskID != nil {
-				if err := addTask(*p.TaskID); err != nil {
-					return nil, err
-				}
-			}
-			if p.SourceTarget != nil {
-				addRepo(p.SourceTarget.RepositoryID)
-				add(p.SourceTarget.WorktreeID, true)
-			}
-			addDigestRefs := func(refs []string) {
-				for _, r := range refs {
-					add(r, expIsStrictEntityRef(r))
-				}
-			}
-			addDigestRefs(p.SelectedDirectRefs)
-			addDigestRefs(p.SourceRecordRefs)
-			addDigestRefs(p.SourceObservationRefs)
-			for _, list := range [][]govDigestDeltaJSON{
-				p.Application.ProgressDelta, p.Application.DecisionDelta, p.Application.FailedRoutes,
-				p.Application.ResolvedItems, p.Application.OpenLoops, p.Application.OutcomeDelta,
-				p.Application.Omissions,
-			} {
-				for _, d := range list {
-					addDigestRefs(d.DirectRefs)
-				}
-			}
-			for i := range p.Application.Candidates {
-				c := &p.Application.Candidates[i]
-				addPtr(c.TargetAtomID, true)
-				addPtr(c.TargetProcID, true)
-				addPtr(c.BaseRevisionID, true)
-				if err := addAtomProposal(c.AtomPayload); err != nil {
-					return nil, err
-				}
-				if err := addProcProposal(c.ProcedurePayload); err != nil {
-					return nil, err
-				}
-			}
-		}
-
-	case "work_episode":
-		var p govWorkEpisodePayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			add(p.WorkstreamID, true)
-			if err := addTask(p.TaskID); err != nil {
-				return nil, err
-			}
-			addRepoPtr(p.RepositoryInstanceID)
-			addRepoPtr(p.RepositoryID)
-			addPtr(p.WorktreeInstanceID, true)
-			addPtr(p.WorktreeID, true)
-			addPtr(p.EntryWorktreeSnapshotID, false)
-			addPtr(p.ExitWorktreeSnapshotID, false)
-			for _, list := range [][]string{
-				p.AttemptIDs, p.FailedAttemptIDs, p.InterruptedAttemptIDs,
-				p.ReturnedButUnselectedAttemptID, p.SelectedAttemptIDs,
-				p.FailureRefs, p.VerificationRefs, p.CaptureReceiptRevisionIDs,
-				p.OperationBurstRefs, p.WorkArtifactRefs, p.PhaseContract.EntryConditions,
-			} {
-				addAll(list, false)
-			}
-			addAll(p.SemanticDigestRefs, hasPurgedRepos)
-			addAll(p.SourceObservationRefs, hasPurgedRepos)
-			if p.BoundaryCandidate != nil {
-				addAll(p.BoundaryCandidate.EvidenceRefs, hasPurgedRepos)
-			}
-		}
-
-	case "task":
-		var p govTaskPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			addAll(p.RequestRootRefs, false)
-			addAll(p.EvidenceRefs, false)
-			addAll(p.SourceObservationRefs, false)
-		}
-
-	case "workstream":
-		var p govWorkstreamPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			if err := addTask(p.TaskID); err != nil {
-				return nil, err
-			}
-			addRepoPtr(p.RepositoryInstanceID)
-			addRepoPtr(p.RepositoryID)
-			addPtr(p.WorktreeInstanceID, true)
-			addPtr(p.WorktreeID, true)
-			addPtr(p.ParentWorkstreamID, true)
-			addAll(p.DependencyWorkstreamIDs, true)
-			addAll(p.WorktreeLineageRefs, false)
+			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
 
 	case "work_binding":
@@ -915,21 +667,7 @@ func expDirectDependencies(
 			}, obj.RevisionID); err == nil {
 			addPtr(epID, false)
 		} else if !errors.Is(err, store.ErrNotFound) {
-			return nil, expFailure{kind: expFailIO, msg: err.Error()}
-		}
-		var p govWorkArtifactPayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			if p.TaskID != nil {
-				if err := addTask(*p.TaskID); err != nil {
-					return nil, err
-				}
-			}
-			addRepoPtr(p.RepositoryInstanceID)
-			addRepoPtr(p.RepositoryID)
-			addPtr(p.WorktreeInstanceID, true)
-			addPtr(p.WorktreeID, true)
-			addAll(p.SourceObservationRefs, false)
-			addAll(p.EvidenceRefs, false)
+			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
 
 	case "source_observation", "source_receipt":
@@ -943,38 +681,14 @@ func expDirectDependencies(
 			`, obj.SourceRec.SourceInstanceID, obj.SourceRec.SourceSessionRef,
 				obj.SourceRec.SourceInstanceID, obj.SourceRec.SourceSessionRef)
 			if err != nil {
-				return nil, expFailure{kind: expFailIO, msg: err.Error()}
+				return expFailure{kind: expFailIO, msg: err.Error()}
 			}
 			for _, sr := range sessRepos {
 				addRepo(sr)
 			}
 		}
-		var p govSourcePayloadJSON
-		if json.Unmarshal(raw, &p) == nil {
-			add(p.SourceObservationID, false)
-			add(p.SourceReceiptRef, false)
-			addRepoPtr(p.RepositoryInstanceID)
-			addRepoPtr(p.RepositoryID)
-			addPtr(p.WorktreeInstanceID, true)
-			addPtr(p.WorktreeID, true)
-			if p.TaskID != nil {
-				if err := addTask(*p.TaskID); err != nil {
-					return nil, err
-				}
-			}
-		}
-
-	case "worktree":
-		var p struct {
-			RepositoryInstanceID *string `json:"repository_instance_id"`
-			RepositoryID         *string `json:"repository_id"`
-		}
-		if json.Unmarshal(raw, &p) == nil {
-			addRepoPtr(p.RepositoryInstanceID)
-			addRepoPtr(p.RepositoryID)
-		}
 	}
-	return out, nil
+	return nil
 }
 
 func expLookupCurrentObject(rx *store.ReadTx, ref string) (expObject, error) {

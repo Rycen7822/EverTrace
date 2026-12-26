@@ -44,16 +44,17 @@ func (e TrustEvidence) Validate() error {
 		return NewError(ErrorInvalidInput, "invalid trust state")
 	}
 	if e.CanonicalRepositoryPath != "" {
-		if len(e.CanonicalRepositoryPath) > 4096 || hasControlChars(e.CanonicalRepositoryPath) || !strings.HasPrefix(e.CanonicalRepositoryPath, "/") {
+		if len(e.CanonicalRepositoryPath) > 4096 || codec.HasControlRune(e.CanonicalRepositoryPath) ||
+			!strings.HasPrefix(e.CanonicalRepositoryPath, "/") {
 			return NewError(ErrorInvalidInput, "invalid canonical repository path")
 		}
 	}
-	if e.ContentDigest != "" && !isLowerHex64(e.ContentDigest) {
+	if e.ContentDigest != "" && !codec.IsLowerHex(e.ContentDigest, 64) {
 		return NewError(ErrorInvalidInput, "invalid trust content digest")
 	}
 	seen := make(map[string]struct{}, len(e.EvidenceRefs))
 	for _, ref := range e.EvidenceRefs {
-		if ref == "" || len(ref) > 512 || hasControlChars(ref) {
+		if ref == "" || len(ref) > 512 || codec.HasControlRune(ref) {
 			return NewError(ErrorInvalidInput, "invalid trust evidence ref")
 		}
 		if _, dup := seen[ref]; dup {

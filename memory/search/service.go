@@ -23,7 +23,6 @@ type Service struct {
 	EmbeddingClient  llm.EmbeddingClient
 	RerankClient     llm.RerankClient
 	QuotaLedger      llm.QuotaLedger
-	Vitality         VitalityOverlay
 	VitalityRecorder VitalityRecorder
 	ProcedureRouter  ProcedureRouter
 	Authorizer       ReadAuthorizer
@@ -278,7 +277,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		}
 		suppression = supp
 
-		vSnap, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality)
+		vSnap, vErr := LoadVitalityOverlayFromDB(rx)
 		if vErr != nil {
 			return vErr
 		}
@@ -417,7 +416,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		suppression = p3Supp
 		searchCtx.Suppression = p3Supp
 
-		p3Vitality, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality)
+		p3Vitality, vErr := LoadVitalityOverlayFromDB(rx)
 		if vErr != nil {
 			return vErr
 		}
@@ -565,7 +564,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		if clk.Now().Before(deadline) {
 			p6Ctx, cancelP6 := contextWithClockDeadline(ctx, deadline, clk)
 			_ = s.Store.WithReadTx(p6Ctx, func(rx *store.ReadTx) error {
-				if vSnap, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality); vErr == nil {
+				if vSnap, vErr := LoadVitalityOverlayFromDB(rx); vErr == nil {
 					vitalitySnap = vSnap
 				}
 				if supp, sErr := LoadCurrentSuppression(rx); sErr == nil {
@@ -727,7 +726,7 @@ func (s *Service) expandDeepRound2(
 				if sErr != nil {
 					return sErr
 				}
-				r2Vit, vErr := loadEffectiveVitalityOverlay(rx, s.Vitality)
+				r2Vit, vErr := LoadVitalityOverlayFromDB(rx)
 				if vErr != nil {
 					return vErr
 				}
@@ -807,7 +806,7 @@ func (s *Service) expandDeepRound2(
 			r2Ctx.Suppression = r2Supp
 
 			var vErr error
-			r2Vit, vErr = loadEffectiveVitalityOverlay(rx, s.Vitality)
+			r2Vit, vErr = LoadVitalityOverlayFromDB(rx)
 			if vErr != nil {
 				return vErr
 			}

@@ -1,8 +1,6 @@
 package store
 
 import (
-	"errors"
-
 	"evertrace/storage/sqlite"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -10,27 +8,8 @@ import (
 // IsRepositoryReadable returns (true, nil) for unregistered repoIDs absent from both repositories and scope_purges.
 // Callers enforcing scope existence must check GetRepository/IsRepositoryPurged explicitly.
 func (r *ReadTx) IsRepositoryReadable(repoID string) (bool, error) {
-	if repoID == "" {
-		return true, nil
-	}
-	purged, err := r.IsRepositoryPurged(repoID)
-	if err != nil {
-		return false, err
-	}
-	if purged {
-		return false, nil
-	}
-	repo, err := r.GetRepository(repoID)
-	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			return true, nil
-		}
-		return false, err
-	}
-	if repo.UserDisabled || repo.TrustRevoked {
-		return false, nil
-	}
-	return true, nil
+	blocked, err := IsRepositoryBlocked(r, repoID)
+	return !blocked, err
 }
 
 func (r *ReadTx) IsScopeReadable(repoID, worktreeID, taskID string) (bool, error) {

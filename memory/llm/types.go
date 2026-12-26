@@ -1,9 +1,9 @@
 package llm
 
 import (
+	"encoding/json/jsontext"
 	"fmt"
 	"strings"
-	"unicode"
 
 	"evertrace/core/codec"
 	"evertrace/core/model"
@@ -79,34 +79,69 @@ func (p *ProviderProcedureContent) UnmarshalJSON(data []byte) error {
 		Summary           *string                        `json:"summary"`
 		ProcedureKind     *model.ProcedureKind           `json:"procedure_kind"`
 		When              *model.ProcedureWhen           `json:"when"`
-		ApplicabilityExpr *model.ConstraintExpr          `json:"applicability_expr"`
-		AvoidExpr         *model.ConstraintExpr          `json:"avoid_expr"`
-		CompletionExpr    *model.ConstraintExpr          `json:"completion_expr"`
+		ApplicabilityExpr jsontext.Value                 `json:"applicability_expr"`
+		AvoidExpr         jsontext.Value                 `json:"avoid_expr"`
+		CompletionExpr    jsontext.Value                 `json:"completion_expr"`
 		StageAlignment    *model.ProcedureStageAlignment `json:"stage_alignment"`
-		Actions           *model.ProcedureActions        `json:"actions"`
-		Done              *model.ProcedureDone           `json:"done"`
-		Pitfalls          defaultOnNullSlice[string]     `json:"pitfalls"`
+		Actions           *struct {
+			Stages   codec.NonNilSlice[string] `json:"stages"`
+			Branches []struct {
+				Label     string                    `json:"label"`
+				Condition jsontext.Value            `json:"condition"`
+				Stages    codec.NonNilSlice[string] `json:"stages"`
+			} `json:"branches"`
+			Avoid codec.NonNilSlice[string] `json:"avoid"`
+		} `json:"actions"`
+		Done     *model.ProcedureDone       `json:"done"`
+		Pitfalls defaultOnNullSlice[string] `json:"pitfalls"`
 	}
 	if err := codec.UnmarshalStrict(data, &raw); err != nil {
 		return err
 	}
 	if raw.Title == nil || raw.Summary == nil || raw.ProcedureKind == nil || !raw.ProcedureKind.Valid() ||
-		raw.When == nil || raw.ApplicabilityExpr == nil || raw.AvoidExpr == nil ||
-		raw.CompletionExpr == nil || raw.Actions == nil || raw.Done == nil {
+		raw.When == nil || raw.Actions == nil || raw.Done == nil {
 		return fmt.Errorf("%w: incomplete procedure_content", ErrSchema)
+	}
+	appExpr, err := decodeLenientConstraintExpr(raw.ApplicabilityExpr, true)
+	if err != nil {
+		return err
+	}
+	avoidExpr, err := decodeLenientConstraintExpr(raw.AvoidExpr, false)
+	if err != nil {
+		return err
+	}
+	compExpr, err := decodeLenientConstraintExpr(raw.CompletionExpr, false)
+	if err != nil {
+		return err
+	}
+	branches := make(codec.NonNilSlice[model.ProcedureBranch], len(raw.Actions.Branches))
+	for i, br := range raw.Actions.Branches {
+		cond, err := decodeLenientConstraintExpr(br.Condition, true)
+		if err != nil {
+			return err
+		}
+		branches[i] = model.ProcedureBranch{
+			Label:     br.Label,
+			Condition: cond,
+			Stages:    br.Stages,
+		}
 	}
 	*p = ProviderProcedureContent{
 		Title:             *raw.Title,
 		Summary:           *raw.Summary,
 		ProcedureKind:     *raw.ProcedureKind,
 		When:              *raw.When,
-		ApplicabilityExpr: *raw.ApplicabilityExpr,
-		AvoidExpr:         *raw.AvoidExpr,
-		CompletionExpr:    *raw.CompletionExpr,
+		ApplicabilityExpr: appExpr,
+		AvoidExpr:         avoidExpr,
+		CompletionExpr:    compExpr,
 		StageAlignment:    raw.StageAlignment,
-		Actions:           *raw.Actions,
-		Done:              *raw.Done,
-		Pitfalls:          nonNilSlice([]string(raw.Pitfalls)),
+		Actions: model.ProcedureActions{
+			Stages:   raw.Actions.Stages,
+			Branches: branches,
+			Avoid:    raw.Actions.Avoid,
+		},
+		Done:     *raw.Done,
+		Pitfalls: nonNilSlice([]string(raw.Pitfalls)),
 	}
 	return nil
 }
@@ -194,10 +229,10 @@ func (d BoundaryDecision) Validate(msgCount uint32, isFinal bool) error {
 			!seg.PhaseKind.Valid() ||
 			strings.TrimSpace(seg.PhaseLabel) == "" ||
 			len(seg.PhaseLabel) > 4096 ||
-			hasControlChars(seg.PhaseLabel) ||
+			codec.HasControlRune(seg.PhaseLabel) ||
 			strings.TrimSpace(seg.LocalGoal) == "" ||
 			len(seg.LocalGoal) > 4096 ||
-			hasControlChars(seg.LocalGoal) {
+			codec.HasControlRune(seg.LocalGoal) {
 			return ErrSchema
 		}
 		prevEnd = seg.EndMsgIdx
@@ -376,31 +411,29 @@ type EpisodeSummary struct {
 	Atoms             []ProviderExtractedAtom    `json:"atoms"`
 }
 
-func (s *EpisodeSummary) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Approach          *string                                   `json:"approach"`
-		KeyInsight        *string                                   `json:"key_insight"`
-		OutcomeScore      normalizedOutcomeScore                    `json:"outcome_score"`
-		HasExploration    defaultOnNullBool                         `json:"has_exploration"`
-		HasUserCorrection defaultOnNullBool                         `json:"has_user_correction"`
-		ProgressDelta     FlexSlice[ProviderSummaryDelta]           `json:"progress_delta"`
-		DecisionDelta     FlexSlice[ProviderSummaryDelta]           `json:"decision_delta"`
-		FailedRoutes      FlexSlice[ProviderSummaryDelta]           `json:"failed_routes"`
-		ResolvedItems     FlexSlice[ProviderSummaryDelta]           `json:"resolved_items"`
-		OpenLoops         FlexSlice[ProviderSummaryDelta]           `json:"open_loops"`
-		OutcomeDelta      FlexSlice[ProviderSummaryDelta]           `json:"outcome_delta"`
-		Omissions         FlexSlice[ProviderSummaryOmission]        `json:"omissions"`
-		Completeness      *normalizedCompleteness                   `json:"completeness"`
-		Atoms             defaultOnNullSlice[ProviderExtractedAtom] `json:"atoms"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
-		return err
-	}
+type rawEpisodeSummary struct {
+	Approach          *string                            `json:"approach"`
+	KeyInsight        *string                            `json:"key_insight"`
+	OutcomeScore      normalizedOutcomeScore             `json:"outcome_score"`
+	HasExploration    defaultOnNullBool                  `json:"has_exploration"`
+	HasUserCorrection defaultOnNullBool                  `json:"has_user_correction"`
+	ProgressDelta     FlexSlice[ProviderSummaryDelta]    `json:"progress_delta"`
+	DecisionDelta     FlexSlice[ProviderSummaryDelta]    `json:"decision_delta"`
+	FailedRoutes      FlexSlice[ProviderSummaryDelta]    `json:"failed_routes"`
+	ResolvedItems     FlexSlice[ProviderSummaryDelta]    `json:"resolved_items"`
+	OpenLoops         FlexSlice[ProviderSummaryDelta]    `json:"open_loops"`
+	OutcomeDelta      FlexSlice[ProviderSummaryDelta]    `json:"outcome_delta"`
+	Omissions         FlexSlice[ProviderSummaryOmission] `json:"omissions"`
+	Completeness      *normalizedCompleteness            `json:"completeness"`
+	Atoms             jsontext.Value                     `json:"atoms"`
+}
+
+func (raw rawEpisodeSummary) toEpisodeSummary(atoms []ProviderExtractedAtom) EpisodeSummary {
 	comp := model.CompletenessUnknown
 	if raw.Completeness != nil {
 		comp = model.SemanticCompleteness(*raw.Completeness)
 	}
-	*s = EpisodeSummary{
+	return EpisodeSummary{
 		Approach:          raw.Approach,
 		KeyInsight:        raw.KeyInsight,
 		OutcomeScore:      raw.OutcomeScore.value,
@@ -414,8 +447,22 @@ func (s *EpisodeSummary) UnmarshalJSON(data []byte) error {
 		OutcomeDelta:      nonNilSlice([]ProviderSummaryDelta(raw.OutcomeDelta)),
 		Omissions:         nonNilSlice([]ProviderSummaryOmission(raw.Omissions)),
 		Completeness:      comp,
-		Atoms:             nonNilSlice([]ProviderExtractedAtom(raw.Atoms)),
+		Atoms:             nonNilSlice(atoms),
 	}
+}
+
+func (s *EpisodeSummary) UnmarshalJSON(data []byte) error {
+	var raw rawEpisodeSummary
+	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+		return err
+	}
+	var atoms defaultOnNullSlice[ProviderExtractedAtom]
+	if len(raw.Atoms) > 0 {
+		if err := codec.UnmarshalStrict(raw.Atoms, &atoms); err != nil {
+			return err
+		}
+	}
+	*s = raw.toEpisodeSummary([]ProviderExtractedAtom(atoms))
 	return nil
 }
 
@@ -1021,20 +1068,11 @@ func (d DeepSearchRewriteDecision) Validate() error {
 	}
 	for _, q := range d.RewrittenQueries {
 		trimmed := strings.TrimSpace(q)
-		if trimmed == "" || len(trimmed) > DeepSearchRewriteMaxBytes || hasControlChars(trimmed) {
+		if trimmed == "" || len(trimmed) > DeepSearchRewriteMaxBytes || codec.HasControlRune(trimmed) {
 			return ErrSchema
 		}
 	}
 	return nil
-}
-
-func hasControlChars(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
 }
 
 func nonNilSlice[T any](s []T) []T {

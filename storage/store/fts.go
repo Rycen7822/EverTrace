@@ -15,69 +15,7 @@ import (
 const MaxQueryTerms = 64
 
 func NormalizeIndexText(input string) string {
-	var out strings.Builder
-	out.Grow(len(input) + len(input)/2)
-
-	var word strings.Builder
-	word.Grow(32)
-	var cjk []rune
-
-	pushWord := func() {
-		trimmed := strings.TrimSpace(word.String())
-		if trimmed != "" {
-			if out.Len() > 0 {
-				out.WriteByte(' ')
-			}
-			out.WriteString(trimmed)
-		}
-		word.Reset()
-	}
-
-	pushCJK := func() {
-		if len(cjk) == 0 {
-			return
-		}
-		if len(cjk) == 1 {
-			if out.Len() > 0 {
-				out.WriteByte(' ')
-			}
-			out.WriteRune(cjk[0])
-		} else {
-			for i := 0; i+1 < len(cjk); i++ {
-				if out.Len() > 0 {
-					out.WriteByte(' ')
-				}
-				out.WriteRune(cjk[i])
-				out.WriteRune(cjk[i+1])
-			}
-			for _, r := range cjk {
-				if out.Len() > 0 {
-					out.WriteByte(' ')
-				}
-				out.WriteRune(r)
-			}
-		}
-		cjk = cjk[:0]
-	}
-
-	for _, r := range input {
-		if isCJK(r) {
-			pushWord()
-			cjk = append(cjk, r)
-			continue
-		}
-		pushCJK()
-		for _, folded := range foldRune(r) {
-			if isAlphanumeric(folded) {
-				word.WriteRune(folded)
-			} else {
-				pushWord()
-			}
-		}
-	}
-	pushWord()
-	pushCJK()
-	return out.String()
+	return strings.Join(collectQueryTerms(input, true, false), " ")
 }
 
 func BuildMatchQuery(query string) (string, bool) {
@@ -140,19 +78,18 @@ func collectQueryTerms(input string, includeCJKUnigrams, groupUnderscores bool) 
 			continue
 		}
 		flushCJK()
-		for _, folded := range foldRune(r) {
-			if isAlphanumeric(folded) {
-				word.WriteRune(folded)
-			} else if groupUnderscores && folded == '_' {
-				if word.Len() > 0 {
-					s := word.String()
-					if s[len(s)-1] != ' ' {
-						word.WriteByte(' ')
-					}
+		folded := foldRune(r)
+		if isAlphanumeric(folded) {
+			word.WriteRune(folded)
+		} else if groupUnderscores && folded == '_' {
+			if word.Len() > 0 {
+				s := word.String()
+				if s[len(s)-1] != ' ' {
+					word.WriteByte(' ')
 				}
-			} else {
-				flushWord()
 			}
+		} else {
+			flushWord()
 		}
 	}
 	flushWord()
@@ -173,51 +110,49 @@ func isAlphanumeric(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsNumber(r) || unicode.Is(unicode.Other_Alphabetic, r)
 }
 
-func foldRune(r rune) []rune {
-	var folded rune
+func foldRune(r rune) rune {
 	switch {
 	case (r >= 'À' && r <= 'Å') || (r >= 'à' && r <= 'å') || (r >= 'Ā' && r <= 'ą'):
-		folded = 'a'
+		return 'a'
 	case r == 'Ç' || r == 'ç' || (r >= 'Ć' && r <= 'č'):
-		folded = 'c'
+		return 'c'
 	case r == 'Ď' || r == 'ď' || r == 'Đ' || r == 'đ':
-		folded = 'd'
+		return 'd'
 	case (r >= 'È' && r <= 'Ë') || (r >= 'è' && r <= 'ë') || (r >= 'Ē' && r <= 'ě'):
-		folded = 'e'
+		return 'e'
 	case r >= 'Ĝ' && r <= 'ģ':
-		folded = 'g'
+		return 'g'
 	case r >= 'Ĥ' && r <= 'ħ':
-		folded = 'h'
+		return 'h'
 	case (r >= 'Ì' && r <= 'Ï') || (r >= 'ì' && r <= 'ï') || (r >= 'Ĩ' && r <= 'ı'):
-		folded = 'i'
+		return 'i'
 	case r == 'Ĵ' || r == 'ĵ':
-		folded = 'j'
+		return 'j'
 	case r == 'Ķ' || r == 'ķ':
-		folded = 'k'
+		return 'k'
 	case r >= 'Ĺ' && r <= 'ł':
-		folded = 'l'
+		return 'l'
 	case r == 'Ñ' || r == 'ñ' || (r >= 'Ń' && r <= 'ň'):
-		folded = 'n'
+		return 'n'
 	case (r >= 'Ò' && r <= 'Ö') || r == 'Ø' || (r >= 'ò' && r <= 'ö') || r == 'ø' || (r >= 'Ō' && r <= 'ő'):
-		folded = 'o'
+		return 'o'
 	case r >= 'Ŕ' && r <= 'ř':
-		folded = 'r'
+		return 'r'
 	case r >= 'Ś' && r <= 'š':
-		folded = 's'
+		return 's'
 	case r >= 'Ţ' && r <= 'ŧ':
-		folded = 't'
+		return 't'
 	case (r >= 'Ù' && r <= 'Ü') || (r >= 'ù' && r <= 'ü') || (r >= 'Ũ' && r <= 'ų'):
-		folded = 'u'
+		return 'u'
 	case r == 'Ŵ' || r == 'ŵ':
-		folded = 'w'
+		return 'w'
 	case r == 'Ý' || r == 'ý' || r == 'ÿ' || (r >= 'Ŷ' && r <= 'Ÿ'):
-		folded = 'y'
+		return 'y'
 	case r >= 'Ź' && r <= 'ž':
-		folded = 'z'
+		return 'z'
 	default:
-		folded = unicode.ToLower(r)
+		return unicode.ToLower(r)
 	}
-	return []rune{folded}
 }
 
 func (tx *Tx) UpsertSearchDoc(doc SearchDoc) (int64, error) {
@@ -337,6 +272,100 @@ func (tx *Tx) UpsertSearchDoc(doc SearchDoc) (int64, error) {
 		return 0, fmt.Errorf("store: insert search_fts: %w", ftsErr)
 	}
 	return rowID, nil
+}
+
+func (tx *Tx) MarkSearchDocsHistorical(docIDs []string) error {
+	for _, docID := range docIDs {
+		prevDoc, err := tx.GetSearchDoc(docID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		hist := "historical"
+		prevDoc.Currentness = &hist
+		prevDoc.UpdatedSeq = tx.seq
+		if _, err := tx.UpsertSearchDoc(*prevDoc); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (tx *Tx) MarkParentSearchDocsHistorical(parentRevID string) error {
+	if parentRevID == "" {
+		return nil
+	}
+	docIDs, err := findSearchDocIDsByRevision(tx.conn, parentRevID)
+	if err != nil {
+		return err
+	}
+	return tx.MarkSearchDocsHistorical(docIDs)
+}
+
+func (tx *Tx) UpsertRevisionSearchDoc(doc SearchDoc) error {
+	revID := doc.DocID
+	if revID == "" && doc.CandidateID != nil {
+		revID = *doc.CandidateID
+	}
+	docIDs, err := findSearchDocIDsByRevision(tx.conn, revID)
+	if err != nil {
+		return err
+	}
+	if len(docIDs) == 0 {
+		if doc.UpdatedSeq == 0 {
+			doc.UpdatedSeq = tx.seq
+		}
+		_, err := tx.UpsertSearchDoc(doc)
+		return err
+	}
+	for _, existingID := range docIDs {
+		existing, err := tx.GetSearchDoc(existingID)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return err
+		}
+		updated := doc
+		updated.DocID = existing.DocID
+		if updated.SourceKind == nil {
+			updated.SourceKind = existing.SourceKind
+		}
+		if updated.SuppressionRefHash == nil {
+			updated.SuppressionRefHash = existing.SuppressionRefHash
+		}
+		if updated.SourceRole == nil {
+			updated.SourceRole = existing.SourceRole
+		}
+		if updated.ContentTrust == nil {
+			updated.ContentTrust = existing.ContentTrust
+		}
+		if updated.CaptureCompleteness == nil {
+			updated.CaptureCompleteness = existing.CaptureCompleteness
+		}
+		if updated.SourceSequence == 0 {
+			updated.SourceSequence = existing.SourceSequence
+		}
+		updated.UpdatedSeq = tx.seq
+		if _, err := tx.UpsertSearchDoc(updated); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func findSearchDocIDsByRevision(conn *sqlite3.Conn, revID string) ([]string, error) {
+	if revID == "" {
+		return nil, nil
+	}
+	return queryStringColumn(conn, `
+		SELECT doc_id
+		FROM search_docs
+		WHERE doc_id = ? OR candidate_id = ?
+		ORDER BY doc_id ASC
+	`, revID, revID)
 }
 
 func (tx *Tx) DeleteSearchDoc(docID string) error {
@@ -476,7 +505,8 @@ func (r *ReadTx) SearchFTS(req FTSSearchRequest) ([]FTSSearchHit, error) {
 	}
 
 	if req.ExcludeSuppressedDB {
-		conds = append(conds, `(s.suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = s.suppression_ref_hash))`)
+		conds = append(conds, `(s.suppression_ref_hash IS NULL OR NOT EXISTS (`+
+			`SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = s.suppression_ref_hash))`)
 	}
 	if len(req.SuppressedRefHashes) > 0 {
 		conds = append(conds, `(s.suppression_ref_hash IS NULL OR s.suppression_ref_hash NOT IN (`+placeholders(len(req.SuppressedRefHashes))+`))`)

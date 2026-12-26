@@ -7,6 +7,7 @@ import (
 
 	"evertrace/core/config"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/textguard"
 )
 
 // RerankAuthorizedCandidates requires pre-authorized redacted candidates, preserves exact-ID
@@ -60,7 +61,7 @@ func RerankAuthorizedCandidates(
 
 	docs := make([]string, topK)
 	for i := 0; i < topK; i++ {
-		docs[i] = truncateUTF8Bytes(nonExact[i].Text, RerankDocMaxBytes)
+		docs[i] = textguard.TruncateUTF8(nonExact[i].Text, RerankDocMaxBytes)
 	}
 
 	budget := rerankBudget

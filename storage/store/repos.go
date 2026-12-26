@@ -262,7 +262,8 @@ func (tx *Tx) UpsertWorktreeTransition(tr WorktreeTransition) error {
 		seq = tx.seq
 	}
 	if tr.IsCurrent {
-		if err := execSQL(tx.conn, `UPDATE worktree_transitions SET is_current = 0 WHERE worktree_transition_id = ? AND transition_revision <> ? AND is_current = 1`,
+		if err := execSQL(tx.conn,
+			`UPDATE worktree_transitions SET is_current = 0 WHERE worktree_transition_id = ? AND transition_revision <> ? AND is_current = 1`,
 			tr.WorktreeTransitionID, tr.TransitionRevision); err != nil {
 			return err
 		}
@@ -307,6 +308,20 @@ func (tx *Tx) UpsertCapabilityInventory(inv CapabilityInventory) error {
 		inv.SnapshotCasRef, inv.RecordedAtUS, seq, inv.PayloadJSON)
 }
 
+func scanCapabilityInventory(stmt *sqlite3.Stmt) CapabilityInventory {
+	return CapabilityInventory{
+		JobID:              stmt.ColumnText(0),
+		RepositoryID:       stmt.ColumnText(1),
+		WorktreeID:         stmt.ColumnText(2),
+		Cwd:                stmt.ColumnText(3),
+		RepositoryRevision: stmt.ColumnInt64(4),
+		SnapshotCasRef:     stmt.ColumnText(5),
+		RecordedAtUS:       stmt.ColumnInt64(6),
+		UpdatedSeq:         stmt.ColumnInt64(7),
+		PayloadJSON:        stmt.ColumnText(8),
+	}
+}
+
 func (r *ReadTx) ListCapabilityInventories(repositoryID, worktreeID, cwd string, limit int) ([]CapabilityInventory, error) {
 	if limit <= 0 {
 		limit = 8
@@ -334,16 +349,6 @@ func (r *ReadTx) ListCapabilityInventories(repositoryID, worktreeID, cwd string,
 		ORDER BY ci.recorded_at_us DESC, ci.job_id DESC
 		LIMIT ?
 	`, func(stmt *sqlite3.Stmt) (CapabilityInventory, error) {
-		return CapabilityInventory{
-			JobID:              stmt.ColumnText(0),
-			RepositoryID:       stmt.ColumnText(1),
-			WorktreeID:         stmt.ColumnText(2),
-			Cwd:                stmt.ColumnText(3),
-			RepositoryRevision: stmt.ColumnInt64(4),
-			SnapshotCasRef:     stmt.ColumnText(5),
-			RecordedAtUS:       stmt.ColumnInt64(6),
-			UpdatedSeq:         stmt.ColumnInt64(7),
-			PayloadJSON:        stmt.ColumnText(8),
-		}, nil
+		return scanCapabilityInventory(stmt), nil
 	}, args...)
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"evertrace/core/model"
+	"evertrace/memory/pipeline/extract"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
@@ -49,7 +50,7 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 
 	repoKey := repoID.String()
 
-	if err := loadBlockedScopesAndSessionsInto(conn, snap); err != nil {
+	if err := loadBlockedScopesAndSessionsInto(r, snap); err != nil {
 		return nil, err
 	}
 	snap.RepoDisplayName = store.RepositoryDisplayName(r, repoKey)
@@ -108,16 +109,19 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 	return snap, nil
 }
 
-func loadBlockedScopesAndSessionsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
+func loadBlockedScopesAndSessionsInto(r store.Reader, snap *repoSnapshot) error {
+	conn := r.Conn()
+	gate, err := store.LoadRepositoryGateState(r, snap.RepoID.String())
+	if err != nil {
+		return err
+	}
+	snap.RepoKnown = gate.Repository != nil
+	snap.RepoBlocked = gate.Purged ||
+		(gate.Repository != nil && (gate.Repository.UserDisabled || gate.Repository.TrustRevoked))
+
 	if err := sqlite.ForEach(conn, `SELECT repository_id FROM scope_purges`, func(stmt *sqlite3.Stmt) error {
-		raw := stmt.ColumnText(0)
-		if rid, parseErr := model.ParseRepositoryID(raw); parseErr == nil {
+		if rid, parseErr := model.ParseRepositoryID(stmt.ColumnText(0)); parseErr == nil {
 			snap.BlockedRepos[rid] = struct{}{}
-			if rid == snap.RepoID {
-				snap.RepoBlocked = true
-			}
-		} else if raw == snap.RepoID.String() {
-			snap.RepoBlocked = true
 		}
 		return nil
 	}); err != nil {
@@ -125,25 +129,13 @@ func loadBlockedScopesAndSessionsInto(conn *sqlite3.Conn, snap *repoSnapshot) er
 	}
 
 	if err := sqlite.ForEach(conn, `
-		SELECT repository_id, user_disabled, trust_revoked
-		FROM repositories
-		WHERE repository_id = ? OR user_disabled = 1 OR trust_revoked = 1
+		SELECT repository_id FROM repositories WHERE user_disabled = 1 OR trust_revoked = 1
 	`, func(stmt *sqlite3.Stmt) error {
-		rid, parseErr := model.ParseRepositoryID(stmt.ColumnText(0))
-		if parseErr != nil {
-			return nil
-		}
-		if rid == snap.RepoID {
-			snap.RepoKnown = true
-		}
-		if stmt.ColumnInt64(1) != 0 || stmt.ColumnInt64(2) != 0 {
+		if rid, parseErr := model.ParseRepositoryID(stmt.ColumnText(0)); parseErr == nil {
 			snap.BlockedRepos[rid] = struct{}{}
-			if rid == snap.RepoID {
-				snap.RepoBlocked = true
-			}
 		}
 		return nil
-	}, snap.RepoID.String()); err != nil {
+	}); err != nil {
 		return err
 	}
 
@@ -155,7 +147,7 @@ func loadBlockedScopesAndSessionsInto(conn *sqlite3.Conn, snap *repoSnapshot) er
 		slices.Sort(blockedRepoKeys)
 		for start := 0; start < len(blockedRepoKeys); start += 64 {
 			chunk := blockedRepoKeys[start:min(start+64, len(blockedRepoKeys))]
-			args := stringsToAny(chunk)
+			args := extract.StringsToAny(chunk)
 			q := `SELECT worktree_id FROM worktrees WHERE repository_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
 			if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 				if wtID := stmt.ColumnText(0); wtID != "" {
@@ -259,14 +251,6 @@ func nullTextVal(stmt *sqlite3.Stmt, col int) string {
 		return *v
 	}
 	return ""
-}
-
-func stringsToAny(ss []string) []any {
-	args := make([]any, len(ss))
-	for i, s := range ss {
-		args[i] = s
-	}
-	return args
 }
 
 func parseSucceededAtUS(job store.Job) *int64 {
@@ -381,7 +365,7 @@ func loadProposalsInto(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) e
 			chunk := missing[start:min(start+64, len(missing))]
 			q := `SELECT is_current, updated_seq, payload_json FROM proposals ` +
 				`WHERE proposal_revision_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
-			if err := sqlite.ForEach(conn, q, recordProposalRow, stringsToAny(chunk)...); err != nil {
+			if err := sqlite.ForEach(conn, q, recordProposalRow, extract.StringsToAny(chunk)...); err != nil {
 				return err
 			}
 		}
@@ -461,7 +445,7 @@ func loadAtomsInto(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) error
 			chunk := revs[start:min(start+64, len(revs))]
 			q := `SELECT is_current, updated_seq, payload_json FROM atoms ` +
 				`WHERE revision_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
-			if err := sqlite.ForEach(conn, q, recordAtomRow, stringsToAny(chunk)...); err != nil {
+			if err := sqlite.ForEach(conn, q, recordAtomRow, extract.StringsToAny(chunk)...); err != nil {
 				return err
 			}
 		}
@@ -472,7 +456,7 @@ func loadAtomsInto(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) error
 			chunk := ids[start:min(start+64, len(ids))]
 			q := `SELECT is_current, updated_seq, payload_json FROM atoms ` +
 				`WHERE is_current = 1 AND atom_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
-			if err := sqlite.ForEach(conn, q, recordAtomRow, stringsToAny(chunk)...); err != nil {
+			if err := sqlite.ForEach(conn, q, recordAtomRow, extract.StringsToAny(chunk)...); err != nil {
 				return err
 			}
 		}
@@ -559,7 +543,7 @@ func loadProceduresInto(r store.Reader, repoKey string, snap *repoSnapshot) erro
 			chunk := revs[start:min(start+64, len(revs))]
 			q := `SELECT is_current, repository_id, publication_state, updated_seq, payload_json ` +
 				`FROM procedures WHERE revision_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
-			if err := sqlite.ForEach(conn, q, recordProcRow, stringsToAny(chunk)...); err != nil {
+			if err := sqlite.ForEach(conn, q, recordProcRow, extract.StringsToAny(chunk)...); err != nil {
 				return err
 			}
 		}
@@ -768,6 +752,13 @@ func loadDeletionsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
 			DeletionGeneration:        stmt.ColumnInt64(8),
 		}
 		snap.Deletions = append(snap.Deletions, row)
+		snap.DeletionSpecs = append(snap.DeletionSpecs, extract.DeletionGuardSpec{
+			TargetKind:                kind,
+			SemanticKindHash:          row.SemanticKindHash,
+			CanonicalPayloadHash:      row.CanonicalPayloadHash,
+			ScopeIdentityHash:         row.ScopeIdentityHash,
+			SourceDerivationGuardHash: row.SourceDerivationGuardHash,
+		})
 		snap.DeletedTargets[kind+":"+tid] = struct{}{}
 	}
 	if err := stmt.Err(); err != nil {

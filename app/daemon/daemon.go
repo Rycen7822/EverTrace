@@ -101,11 +101,11 @@ type Daemon struct {
 	dreamSvc     *dream.Service
 	reviewSvc    *governance.ReviewService
 	opsSvc       *ops.Service
-	bundleStore *sqliteBundleStore
-	recoverySvc *recovery.RecoveryBarrierService
-	mcpSvc      *mcp.Service
-	barrier     *scheduler.MaintenanceBarrier
-	scheduler   *scheduler.Scheduler
+	bundleStore  *sqliteBundleStore
+	recoverySvc  *recovery.RecoveryBarrierService
+	mcpSvc       *mcp.Service
+	barrier      *scheduler.MaintenanceBarrier
+	scheduler    *scheduler.Scheduler
 
 	ipcServer *ipc.LocalServer
 	webLeases *WebLeaseController
@@ -154,7 +154,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	if clkFn == nil {
 		clkFn = time.Now
 	}
-	clk := funcClock{fn: clkFn}
+	clk := llm.FuncClock(clkFn)
 	buildVer := opts.BuildVersion
 	if buildVer == "" {
 		buildVer = buildinfo.Version
@@ -232,8 +232,40 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		}
 	}()
 
+	prevHash, err := d.initStorage(ctx, opts, clkFn)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.initLLM(initialCfg.Config(), clk); err != nil {
+		return nil, err
+	}
+	if err := d.initServices(ctx, opts, initialCfg, prevHash, clk, clkFn); err != nil {
+		return nil, err
+	}
+	if err := d.initScheduler(ctx, opts, initialCfg, clk); err != nil {
+		return nil, err
+	}
+
+	srvOpts := ipc.DefaultServerOptions(buildVer)
+	srvOpts.ShutdownGrace = shutdownGrace
+	ipcSrv, err := ipc.BindServer(dataDir, srvOpts)
+	if err != nil {
+		return nil, formatStartupErr("bind ipc server", err)
+	}
+	d.ipcServer = ipcSrv
+
+	starter := opts.WebLeaseStarter
+	if opts.WebLeaseFactory != nil {
+		starter = opts.WebLeaseFactory(d)
+	}
+	d.webLeases = NewWebLeaseController(starter)
+
+	return d, nil
+}
+
+func (d *Daemon) initStorage(ctx context.Context, opts Options, clkFn func() time.Time) (*[32]byte, error) {
 	d.vecIdx = vector.NewIndex(vector.WithClock(clkFn))
-	st, err := store.OpenWriter(dataDir, store.WithVectorIndex(d.vecIdx), store.WithClock(clkFn))
+	st, err := store.OpenWriter(d.dataDir, store.WithVectorIndex(d.vecIdx), store.WithClock(clkFn))
 	if err != nil {
 		return nil, formatStartupErr("open store", err)
 	}
@@ -245,7 +277,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		}
 	}
 
-	devKey, err := security.NewDeviceKeyStore(filepath.Join(dataDir, "keys")).LoadOrCreate()
+	devKey, err := security.NewDeviceKeyStore(filepath.Join(d.dataDir, "keys")).LoadOrCreate()
 	if err != nil {
 		return nil, formatStartupErr("load device key", err)
 	}
@@ -256,18 +288,32 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		return nil, formatStartupErr("read store metadata", err)
 	}
 	d.initRuntimeSnapshotDefaults(opts)
+	return prevHash, nil
+}
 
-	cfg := initialCfg.Config()
+func (d *Daemon) initLLM(cfg config.Config, clk llm.FuncClock) error {
 	d.circuit = llm.NewCircuitBreaker(clk)
 	d.sem = llm.NewDynamicSemaphore(cfg.Llm.MaxConcurrency)
-	quotaLedger, err := llm.NewQuotaLedger(dataDir)
+	quotaLedger, err := llm.NewQuotaLedger(d.dataDir)
 	if err != nil {
-		return nil, formatStartupErr("open llm quota ledger", err)
+		return formatStartupErr("open llm quota ledger", err)
 	}
 	d.quota = quotaLedger
-	d.semanticClient = newDynamicSemanticClient(cfg.Llm, d.circuit, d.sem, clk, lookupEnv)
-	d.embeddingClient = newDynamicEmbeddingClient(cfg.Embedding, lookupEnv)
-	d.rerankClient = newDynamicRerankClient(cfg.Rerank, lookupEnv)
+	d.semanticClient = newDynamicSemanticClient(cfg.Llm, d.circuit, d.sem, clk, d.lookupEnv)
+	d.embeddingClient = newDynamicEmbeddingClient(cfg.Embedding, d.lookupEnv)
+	d.rerankClient = newDynamicRerankClient(cfg.Rerank, d.lookupEnv)
+	return nil
+}
+
+func (d *Daemon) initServices(
+	ctx context.Context,
+	opts Options,
+	initialCfg *config.EffectiveConfig,
+	prevHash *[32]byte,
+	clk llm.FuncClock,
+	clkFn func() time.Time,
+) error {
+	cfg := initialCfg.Config()
 
 	d.codexAdapter = codex.New()
 	d.piAdapter = pi.New()
@@ -279,14 +325,14 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	}
 	bindings, err := mcp.NewBindingAuthority(d.deviceKey, mcp.WithBindingClock(clkFn))
 	if err != nil {
-		return nil, formatStartupErr("init mcp binding authority", err)
+		return formatStartupErr("init mcp binding authority", err)
 	}
 	d.bindings = bindings
-	d.hostCanary = newHostCanaryService(dataDir, cfgPath, lookupEnv, d.adapters, d.bindings)
+	d.hostCanary = newHostCanaryService(d.dataDir, d.configPath, d.lookupEnv, d.adapters, d.bindings)
 	d.readAuthority = d.hostCanary.BuildReadAuthority()
 	d.ingestSvc = ingest.NewService(d.store, d.deviceKey, ingest.WithClock(clkFn))
 
-	homeDir, _ := lookupEnv("HOME")
+	homeDir, _ := d.lookupEnv("HOME")
 	d.importerDeps = &importer.Dependencies{
 		Store:         d.store,
 		DeviceKey:     d.deviceKey,
@@ -307,7 +353,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 
 	forg, err := forgetting.New(d.store, forgetting.WithClock(clkFn))
 	if err != nil {
-		return nil, formatStartupErr("init forgetting engine", err)
+		return formatStartupErr("init forgetting engine", err)
 	}
 	d.forgetting = forg
 
@@ -336,11 +382,11 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	d.bundleStore = &sqliteBundleStore{store: d.store}
 	recSvc, err := recovery.NewRecoveryBarrierService(d.bundleStore, d.deviceKey, recovery.ClampRecoveryLimits(cfg.Recovery))
 	if err != nil {
-		return nil, formatStartupErr("init recovery barrier service", err)
+		return formatStartupErr("init recovery barrier service", err)
 	}
 	d.recoverySvc = recSvc
 
-	cfgMgr, err := config.NewManager(cfgPath, initialCfg, config.ManagerHooks{
+	cfgMgr, err := config.NewManager(d.configPath, initialCfg, config.ManagerHooks{
 		ReplayAudit:     d.replayConfigAudit,
 		Prepare:         d.prepareConfigReload,
 		PublishRuntime:  d.publishRuntimeSnapshotForConfig,
@@ -349,7 +395,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		CommitAudit:     d.commitConfigAudit,
 	})
 	if err != nil {
-		return nil, formatStartupErr("init config manager", err)
+		return formatStartupErr("init config manager", err)
 	}
 	d.cfgMgr = cfgMgr
 
@@ -364,7 +410,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		Clock:            clkFn,
 	})
 	if err != nil {
-		return nil, formatStartupErr("init governance ops service", err)
+		return formatStartupErr("init governance ops service", err)
 	}
 	opsSvc.SetSearchBackend(ops.NewHybridSearchBackend(d.store, ops.HybridSearchBackendOptions{
 		ConfigProvider: func() config.Config {
@@ -376,13 +422,12 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 			return initialCfg.Config()
 		},
 		EmbeddingClient: d.embeddingClient,
-		Vitality:        &daemonVitalityOverlay{overlay: d.forgetting.Overlay()},
 		Clock:           clkFn,
 	}))
 	d.opsSvc = opsSvc
 
 	if err := d.cfgMgr.Initialize(ctx, prevHash); err != nil {
-		return nil, formatStartupErr("initialize config manager", err)
+		return formatStartupErr("initialize config manager", err)
 	}
 
 	mcpSvc, err := mcp.NewService(mcp.ServiceConfig{
@@ -401,10 +446,18 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		Clock:           clkFn,
 	})
 	if err != nil {
-		return nil, formatStartupErr("init mcp action service", err)
+		return formatStartupErr("init mcp action service", err)
 	}
 	d.mcpSvc = mcpSvc
+	return nil
+}
 
+func (d *Daemon) initScheduler(
+	ctx context.Context,
+	opts Options,
+	initialCfg *config.EffectiveConfig,
+	clk llm.FuncClock,
+) error {
 	d.barrier = scheduler.NewMaintenanceBarrier()
 	sched, err := scheduler.New(scheduler.Options{
 		Store:              d.store,
@@ -442,34 +495,19 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		Paused: opts.BrowseOnly || opts.Maintenance,
 	})
 	if err != nil {
-		return nil, formatStartupErr("init scheduler", err)
+		return formatStartupErr("init scheduler", err)
 	}
 	d.scheduler = sched
 
 	if _, err := d.recoverySvc.ReconcilePendingOnStartup(ctx); err != nil {
-		return nil, formatStartupErr("reconcile pending recovery bundles", err)
+		return formatStartupErr("reconcile pending recovery bundles", err)
 	}
 	if !opts.Maintenance {
 		if err := d.reconcilePendingSupportContracts(ctx); err != nil {
 			d.logger.Warn("startup support contract reconciliation warning", "err", err)
 		}
 	}
-
-	srvOpts := ipc.DefaultServerOptions(buildVer)
-	srvOpts.ShutdownGrace = shutdownGrace
-	ipcSrv, err := ipc.BindServer(dataDir, srvOpts)
-	if err != nil {
-		return nil, formatStartupErr("bind ipc server", err)
-	}
-	d.ipcServer = ipcSrv
-
-	starter := opts.WebLeaseStarter
-	if opts.WebLeaseFactory != nil {
-		starter = opts.WebLeaseFactory(d)
-	}
-	d.webLeases = NewWebLeaseController(starter)
-
-	return d, nil
+	return nil
 }
 
 func (d *Daemon) Serve(ctx context.Context) error {
@@ -747,7 +785,7 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 	if d.logLevel != nil {
 		d.logLevel.Set(mapConfigLogLevel(cfg.Runtime.LogLevel))
 	}
-	clk := funcClock{fn: d.clock}
+	clk := llm.FuncClock(d.clock)
 	if d.semanticClient != nil {
 		d.semanticClient.Reconfigure(cfg.Llm, clk, d.lookupEnv)
 	} else if d.sem != nil && cfg.Llm.MaxConcurrency > 0 {

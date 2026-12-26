@@ -264,7 +264,6 @@ func TestZeroHitOnlyDormantFallbackAndStrongGetWake(t *testing.T) {
 		Store:            h.st,
 		Config:           &cfg,
 		DeviceKey:        h.key,
-		Vitality:         &testVitalityAdapter{eng: h.forg},
 		VitalityRecorder: &testVitalityAdapter{eng: h.forg},
 		Authorizer:       &search.DefaultReadAuthorizer{LiveTrustEval: h.auth.EvaluateTrust},
 		Clock:            h.clk,
@@ -451,14 +450,6 @@ func TestSearchBudgetDeadlineExhaustionIsVisibleAndIrreversible(t *testing.T) {
 
 type testVitalityAdapter struct {
 	eng *forgetting.Engine
-}
-
-func (a *testVitalityAdapter) OverlaySnapshot() search.VitalityOverlaySnapshot {
-	snap := a.eng.OverlaySnapshot()
-	return search.VitalityOverlaySnapshot{
-		DormantIDs: snap.DormantIDs,
-		FadeBps:    snap.FadeBps,
-	}
 }
 
 func (a *testVitalityAdapter) RecordWeakHits(ctx context.Context, objectKind string, objectIDs []string, nowUS int64) error {

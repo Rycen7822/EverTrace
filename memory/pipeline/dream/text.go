@@ -7,6 +7,7 @@ import (
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/textguard"
 )
 
@@ -76,49 +77,11 @@ func digestFeatureSet(d model.SemanticDigest) map[string]struct{} {
 }
 
 func mergeBoundedRefs(existing, added []string, capLen int) codec.NonNilSlice[string] {
-	seen := make(map[string]struct{}, len(existing)+len(added))
-	for _, r := range existing {
-		if r == "" {
-			continue
-		}
-		seen[r] = struct{}{}
-	}
-	for _, r := range added {
-		if len(seen) >= capLen {
-			break
-		}
-		if r == "" {
-			continue
-		}
-		seen[r] = struct{}{}
-	}
-	out := make(codec.NonNilSlice[string], 0, len(seen))
-	for r := range seen {
-		out = append(out, r)
-	}
-	slices.Sort(out)
-	if len(out) > capLen {
-		out = out[:capLen]
-	}
-	return out
+	return codec.NonNilSlice[string](extract.MergeBoundedRefs(existing, added, capLen))
 }
 
 func sortedUniqueStrings(vals []string) codec.NonNilSlice[string] {
-	if len(vals) == 0 {
-		return codec.NonNilSlice[string]{}
-	}
-	cp := make([]string, 0, len(vals))
-	for _, v := range vals {
-		if v != "" {
-			cp = append(cp, v)
-		}
-	}
-	slices.Sort(cp)
-	cp = slices.Compact(cp)
-	if cp == nil {
-		return codec.NonNilSlice[string]{}
-	}
-	return codec.NonNilSlice[string](cp)
+	return codec.NonNilSlice[string](extract.SortedUniqueStrings(vals))
 }
 
 func sortedUniqueRevisions(revs []model.RevisionID) codec.NonNilSlice[model.RevisionID] {
@@ -131,7 +94,11 @@ func sortedUniqueRevisions(revs []model.RevisionID) codec.NonNilSlice[model.Revi
 	return codec.NonNilSlice[model.RevisionID](cp)
 }
 
-func buildRefinedAtomDraft(base model.AtomDraft, refined llm.DeepDreamRefinedAtom, mergedEvidenceRefs codec.NonNilSlice[string]) (model.AtomDraft, bool) {
+func buildRefinedAtomDraft(
+	base model.AtomDraft,
+	refined llm.DeepDreamRefinedAtom,
+	mergedEvidenceRefs codec.NonNilSlice[string],
+) (model.AtomDraft, bool) {
 	if base.Kind.IsNormative() && !refined.AtomKind.IsNormative() {
 		return model.AtomDraft{}, false
 	}
@@ -162,37 +129,12 @@ func buildRefinedAtomDraft(base model.AtomDraft, refined llm.DeepDreamRefinedAto
 	return draft, true
 }
 
-func buildRefinedProcedureDraft(base model.ProcedureDraft, refined llm.ProviderProcedureContent, mergedEvidenceRefs codec.NonNilSlice[string]) (model.ProcedureDraft, bool) {
-	if refined.StageAlignment != nil {
-		return model.ProcedureDraft{}, false
-	}
-	pitfalls := make(codec.NonNilSlice[string], len(refined.Pitfalls))
-	copy(pitfalls, refined.Pitfalls)
-	draft := model.ProcedureDraft{
-		Scope:               base.Scope,
-		Title:               refined.Title,
-		Summary:             refined.Summary,
-		Kind:                refined.ProcedureKind,
-		When:                refined.When,
-		ConditionIRVersion:  1,
-		ApplicabilityExpr:   refined.ApplicabilityExpr,
-		AvoidExpr:           refined.AvoidExpr,
-		CompletionExpr:      refined.CompletionExpr,
-		StageAlignment:      nil,
-		Actions:             refined.Actions,
-		Done:                refined.Done,
-		Pitfalls:            pitfalls,
-		EvidenceRefs:        mergedEvidenceRefs,
-		SupportRevisionRefs: slices.Clone(base.SupportRevisionRefs),
-	}
-	textguard.NormalizeProcedureDraft(&draft)
-	if !textguard.ValidateProcedureContentQuality(draft) {
-		return model.ProcedureDraft{}, false
-	}
-	if err := draft.Validate(); err != nil {
-		return model.ProcedureDraft{}, false
-	}
-	return draft, true
+func buildRefinedProcedureDraft(
+	base model.ProcedureDraft,
+	refined llm.ProviderProcedureContent,
+	mergedEvidenceRefs codec.NonNilSlice[string],
+) (model.ProcedureDraft, bool) {
+	return extract.BuildValidatedProcedureDraft(base.Scope, refined, mergedEvidenceRefs, base.SupportRevisionRefs)
 }
 
 func procedureContentFromDraft(d model.ProcedureDraft) llm.ProviderProcedureContent {

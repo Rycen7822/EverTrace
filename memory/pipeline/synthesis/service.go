@@ -112,7 +112,7 @@ func ExecuteJob(
 	estimatedInput := uint64((serializedLen + 3) / 4)
 	quotaBlocked := cfg.Llm.EpisodeEnrichment == config.EpisodeEnrichmentOff ||
 		state.episodeSuccesses >= int(cfg.Llm.MaxEpisodeEnrichments) ||
-		!llm.QuotaHasPreCallCapacity(cfg.Llm, state.dailyUsage, satAddU64(estimatedInput, preUsage.InputTokens))
+		!llm.QuotaHasPreCallCapacity(cfg.Llm, state.dailyUsage, codec.SatAddU64(estimatedInput, preUsage.InputTokens))
 	if quotaBlocked {
 		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
 			promptHash, fingerprint, model.DerivationBudgetExhausted, preUsage, nowUS)
@@ -137,8 +137,8 @@ func ExecuteJob(
 		}
 		status, mainCall := classifyProviderError(llmErr)
 		failUsage := llm.Usage{
-			InputTokens:  satAddU64(preUsage.InputTokens, mainUsage.InputTokens),
-			OutputTokens: satAddU64(preUsage.OutputTokens, mainUsage.OutputTokens),
+			InputTokens:  codec.SatAddU64(preUsage.InputTokens, mainUsage.InputTokens),
+			OutputTokens: codec.SatAddU64(preUsage.OutputTokens, mainUsage.OutputTokens),
 			Calls:        satAddU32(preUsage.Calls, mainCall),
 			WallTimeUS:   elapsedUS,
 		}
@@ -369,13 +369,13 @@ func combineSynthesisUsage(preUsage, mainUsage llm.Usage, elapsedUS uint64) llm.
 	if totalCalls > model.MaxDerivationCalls {
 		totalCalls = model.MaxDerivationCalls
 	}
-	totalWallUS := satAddU64(preUsage.WallTimeUS, mainUsage.WallTimeUS)
+	totalWallUS := codec.SatAddU64(preUsage.WallTimeUS, mainUsage.WallTimeUS)
 	if totalWallUS == 0 {
 		totalWallUS = elapsedUS
 	}
 	return llm.Usage{
-		InputTokens:  satAddU64(preUsage.InputTokens, mainUsage.InputTokens),
-		OutputTokens: satAddU64(preUsage.OutputTokens, mainUsage.OutputTokens),
+		InputTokens:  codec.SatAddU64(preUsage.InputTokens, mainUsage.InputTokens),
+		OutputTokens: codec.SatAddU64(preUsage.OutputTokens, mainUsage.OutputTokens),
 		Calls:        totalCalls,
 		WallTimeUS:   totalWallUS,
 	}

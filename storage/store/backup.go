@@ -448,11 +448,8 @@ func VerifyBackup(backupDir string, opts VerifyBackupOptions) (*BackupManifest, 
 	if err := validatePrivateBackupDirStat(&storeSt, euid, storeSubdirName); err != nil {
 		return nil, err
 	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		var sideSt unix.Stat_t
-		if err := security.FstatatNoEINTR(storeFD, dbFileName+suffix, &sideSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
-			return nil, fmt.Errorf("%w: backup contains sidecar %s%s", ErrBackupCorrupt, dbFileName, suffix)
-		}
+	if err := ensureNoBackupSidecarsAt(storeFD, "backup contains sidecar"); err != nil {
+		return nil, err
 	}
 
 	dbAbs := filepath.Join(backupDir, storeSubdirName, dbFileName)
@@ -470,30 +467,43 @@ func VerifyBackup(backupDir string, opts VerifyBackupOptions) (*BackupManifest, 
 		return nil, fmt.Errorf("%w: close immutable backup sqlite: %v", ErrBackupCorrupt, closeErr)
 	}
 
-	for _, suffix := range []string{"-wal", "-shm"} {
-		var sideSt unix.Stat_t
-		if err := security.FstatatNoEINTR(storeFD, dbFileName+suffix, &sideSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
-			return nil, fmt.Errorf("%w: immutable verify created sidecar %s%s", ErrBackupCorrupt, dbFileName, suffix)
-		}
+	if err := ensureNoBackupSidecarsAt(storeFD, "immutable verify created sidecar"); err != nil {
+		return nil, err
 	}
 	if err := revalidatePrivateBackupRoot(backupDir, rootFD, rootID, euid); err != nil {
 		return nil, err
 	}
-	var mAfterSt unix.Stat_t
-	if err := security.FstatatNoEINTR(rootFD, BackupManifestFileName, &mAfterSt, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
-		validatePrivateBackupFileStat(&mAfterSt, euid, BackupManifestFileName) != nil ||
-		!security.FileIdentityFromStat(&mAfterSt).SameStamp(manifestID) {
-		return nil, fmt.Errorf("%w (%w): manifest.json changed during verify", ErrBackupCorrupt, ErrUnsafePath)
+	if err := verifyBackupFileUnchangedAt(rootFD, BackupManifestFileName, BackupManifestFileName, manifestID, euid); err != nil {
+		return nil, err
 	}
 	if hasDBFileID {
-		var dbAfterSt unix.Stat_t
-		if err := security.FstatatNoEINTR(storeFD, dbFileName, &dbAfterSt, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
-			validatePrivateBackupFileStat(&dbAfterSt, euid, dbRel) != nil ||
-			!security.FileIdentityFromStat(&dbAfterSt).SameStamp(dbFileID) {
-			return nil, fmt.Errorf("%w (%w): backup db changed during verify", ErrBackupCorrupt, ErrUnsafePath)
+		if err := verifyBackupFileUnchangedAt(storeFD, dbFileName, dbRel, dbFileID, euid); err != nil {
+			return nil, err
 		}
 	}
 	return &manifest, nil
+}
+
+func ensureNoBackupSidecarsAt(storeFD int, label string) error {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		var sideSt unix.Stat_t
+		if err := security.FstatatNoEINTR(storeFD, dbFileName+suffix, &sideSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("%w: %s %s%s", ErrBackupCorrupt, label, dbFileName, suffix)
+		}
+	}
+	return nil
+}
+
+func verifyBackupFileUnchangedAt(
+	dirFD int, name, rel string, expected security.FileIdentity, euid uint32,
+) error {
+	var afterSt unix.Stat_t
+	if err := security.FstatatNoEINTR(dirFD, name, &afterSt, unix.AT_SYMLINK_NOFOLLOW); err != nil ||
+		validatePrivateBackupFileStat(&afterSt, euid, rel) != nil ||
+		!security.FileIdentityFromStat(&afterSt).SameStamp(expected) {
+		return fmt.Errorf("%w (%w): %s changed during verify", ErrBackupCorrupt, ErrUnsafePath, rel)
+	}
+	return nil
 }
 
 func verifyImmutableBackupDB(conn *sqlite3.Conn, manifest *BackupManifest) error {

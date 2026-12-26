@@ -16,7 +16,6 @@ import (
 	"evertrace/memory/pipeline/extract"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
-	"github.com/ncruces/go-sqlite3"
 )
 
 func JobBudget(cfg config.LlmConfig, maxWallTime time.Duration) (llm.JobBudget, error) {
@@ -58,16 +57,6 @@ func repoHasActiveJob(r store.Reader, repoKey string, cfgHash [32]byte) (bool, e
 	return n != 0, err
 }
 
-func loadCoveredDistillKeys(r store.Reader, cfgHash [32]byte) (map[string]struct{}, error) {
-	out := make(map[string]struct{})
-	err := sqlite.ForEach(r.Conn(), `SELECT idempotency_key FROM jobs WHERE kind = ? AND config_hash = ?`,
-		func(stmt *sqlite3.Stmt) error {
-			out[stmt.ColumnText(0)] = struct{}{}
-			return nil
-		}, Kind, cfgHash[:])
-	return out, err
-}
-
 func PlanJobsTx(
 	r store.Reader,
 	cfg config.Config,
@@ -97,7 +86,7 @@ func PlanJobsTx(
 	if len(byRepo) == 0 {
 		return nil, nil
 	}
-	covered, err := loadCoveredDistillKeys(r, effectiveConfigHash)
+	covered, err := extract.LoadCoveredJobKeys(r, Kind, effectiveConfigHash)
 	if err != nil {
 		return nil, err
 	}
@@ -175,23 +164,9 @@ func PlanJobsTx(
 			continue
 		}
 		covered[key] = struct{}{}
-		mCopy := modelID
-		planned = append(planned, store.Job{
-			JobID:             model.NewJobID().String(),
-			IdempotencyKey:    key,
-			Kind:              Kind,
-			TargetRevision:    repoKey,
-			TargetWatermark:   int64(batchWM),
-			TargetGeneration:  1,
-			AlgorithmRevision: Kind,
-			ModelID:           &mCopy,
-			Priority:          Priority,
-			State:             "queued",
-			Attempt:           1,
-			ConfigHash:        effectiveConfigHash,
-			BudgetJSON:        budgetJSON,
-			OccurredAtUS:      nowUS,
-		})
+		planned = append(planned, extract.NewQueuedJob(
+			key, Kind, repoKey, int64(batchWM), 1, Priority, modelID, effectiveConfigHash, budgetJSON, nowUS,
+		))
 		if len(planned) >= limit {
 			break
 		}

@@ -16,21 +16,6 @@ import (
 	"evertrace/storage/store"
 )
 
-type serviceClock struct {
-	fn func() time.Time
-}
-
-func (c serviceClock) Now() time.Time {
-	if c.fn != nil {
-		return c.fn()
-	}
-	return time.Now()
-}
-
-func (c serviceClock) NowUS() int64 {
-	return c.Now().UnixMicro()
-}
-
 type liveReadAuthorizer struct {
 	store     *store.Store
 	authority *repo.ReadAuthority
@@ -268,21 +253,7 @@ type vitalityAdapter struct {
 	engine *forgetting.Engine
 }
 
-var (
-	_ search.VitalityOverlay  = (*vitalityAdapter)(nil)
-	_ search.VitalityRecorder = (*vitalityAdapter)(nil)
-)
-
-func (v *vitalityAdapter) OverlaySnapshot() search.VitalityOverlaySnapshot {
-	if v == nil || v.engine == nil {
-		return search.VitalityOverlaySnapshot{}
-	}
-	snap := v.engine.OverlaySnapshot()
-	return search.VitalityOverlaySnapshot{
-		DormantIDs: snap.DormantIDs,
-		FadeBps:    snap.FadeBps,
-	}
-}
+var _ search.VitalityRecorder = (*vitalityAdapter)(nil)
 
 func (v *vitalityAdapter) RecordWeakHits(ctx context.Context, kind string, ids []string, nowUS int64) error {
 	if v == nil || v.engine == nil {

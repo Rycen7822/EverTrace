@@ -541,13 +541,6 @@ func isHighSignalEpisode(ep model.WorkEpisode) bool {
 	}
 }
 
-func satAddU64(a, b uint64) uint64 {
-	if math.MaxUint64-a < b {
-		return math.MaxUint64
-	}
-	return a + b
-}
-
 func satAddU32(a, b uint32) uint32 {
 	if math.MaxUint32-a < b {
 		return math.MaxUint32

@@ -620,12 +620,21 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 		return nil, err
 	}
 
+	epIDs := make([]string, 0, len(candidates))
+	for _, ep := range candidates {
+		epIDs = append(epIDs, ep.EpisodeID)
+	}
+	digestsByEp, err := r.listEpisodeDigestsBatchWithSuppression(epIDs, supp)
+	if err != nil {
+		return nil, err
+	}
+
 	items := make([]SessionEpisodeCard, 0, len(candidates))
 	pageBytes := 0
 	for i, ep := range candidates {
-		digests, err := r.listEpisodeDigestsWithSuppression(ep.EpisodeID, supp)
-		if err != nil {
-			return nil, err
+		digests := digestsByEp[ep.EpisodeID]
+		if digests == nil {
+			digests = make([]SemanticDigest, 0)
 		}
 		cardBytes := len(ep.PayloadJSON) + len(ep.EpisodeID) + len(ep.RevisionID) + 128
 		for _, d := range digests {
@@ -686,26 +695,48 @@ func (r *ReadTx) ListSessionEpisodes(q SessionEpisodesQuery) (*SessionEpisodesPa
 	}, nil
 }
 
-func (r *ReadTx) listEpisodeDigestsWithSuppression(episodeID string, supp *sessionEpisodeSuppression) ([]SemanticDigest, error) {
-	out := make([]SemanticDigest, 0)
-	err := forEachRow(r.conn, `
-		SELECT semantic_digest_id, episode_id, source_instance_id, status, trigger_kind,
-		       from_watermark, to_watermark, repository_id, worktree_id, task_id,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM semantic_digests d
-		WHERE d.episode_id = ?
-		  AND d.status <> 'rejected_invalid'
-		  AND `+repoReadableCond("d.repository_id")+`
-		  AND `+worktreeReadableCond("d.worktree_id")+`
-		ORDER BY d.from_watermark ASC, d.to_watermark ASC, d.semantic_digest_id ASC
-	`, func(stmt *sqlite3.Stmt) error {
-		d := scanSemanticDigest(stmt)
-		if !supp.isDigestSuppressed(d) {
-			out = append(out, d)
-		}
-		return nil
-	}, episodeID)
+func (r *ReadTx) listEpisodeDigestsBatchWithSuppression(
+	episodeIDs []string,
+	supp *sessionEpisodeSuppression,
+) (map[string][]SemanticDigest, error) {
+	unique := uniqueStrings(episodeIDs)
+	out := make(map[string][]SemanticDigest, len(unique))
+	if len(unique) == 0 {
+		return out, nil
+	}
+	err := forEachChunk(unique, scopeBatchSize, func(chunk []string) error {
+		q := `
+			SELECT semantic_digest_id, episode_id, source_instance_id, status, trigger_kind,
+			       from_watermark, to_watermark, repository_id, worktree_id, task_id,
+			       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
+			FROM semantic_digests d
+			WHERE d.episode_id IN (` + placeholders(len(chunk)) + `)
+			  AND d.status <> 'rejected_invalid'
+			  AND ` + repoReadableCond("d.repository_id") + `
+			  AND ` + worktreeReadableCond("d.worktree_id") + `
+			ORDER BY d.episode_id ASC, d.from_watermark ASC, d.to_watermark ASC, d.semantic_digest_id ASC
+		`
+		return forEachRow(r.conn, q, func(stmt *sqlite3.Stmt) error {
+			d := scanSemanticDigest(stmt)
+			if d.EpisodeID != nil && !supp.isDigestSuppressed(d) {
+				out[*d.EpisodeID] = append(out[*d.EpisodeID], d)
+			}
+			return nil
+		}, stringsToAny(chunk)...)
+	})
 	return out, err
+}
+
+func (r *ReadTx) listEpisodeDigestsWithSuppression(episodeID string, supp *sessionEpisodeSuppression) ([]SemanticDigest, error) {
+	byEp, err := r.listEpisodeDigestsBatchWithSuppression([]string{episodeID}, supp)
+	if err != nil {
+		return nil, err
+	}
+	out := byEp[episodeID]
+	if out == nil {
+		return make([]SemanticDigest, 0), nil
+	}
+	return out, nil
 }
 
 func (r *ReadTx) listLegacySourceDigestsWithSuppression(

@@ -118,68 +118,64 @@ func (c *HTTPRerankClient) Rerank(ctx context.Context, query string, docs []stri
 	return parseRerankResponse(body, len(docs), effectiveTopN)
 }
 
-func parseRerankResponse(body []byte, docCount, topN int) ([]RerankScore, error) {
-	if err := validateStrictJSON(body); err != nil {
-		return nil, ErrSchema
-	}
-	if firstNonSpace(body) != '{' {
-		return nil, ErrSchema
-	}
-	rootEntries, err := decodeStrictObjectEntries(body)
-	if err != nil {
-		return nil, ErrSchema
-	}
+type finiteFloat32 float32
 
-	listRaw, ok := lookupEntry(rootEntries, "results")
-	if !ok {
-		listRaw, ok = lookupEntry(rootEntries, "data")
+func (f *finiteFloat32) UnmarshalJSON(raw []byte) error {
+	v, err := parseFiniteFloat32(raw)
+	if err != nil {
+		return err
 	}
-	if !ok || firstNonSpace(listRaw) != '[' {
+	*f = finiteFloat32(v)
+	return nil
+}
+
+func parseRerankResponse(body []byte, docCount, topN int) ([]RerankScore, error) {
+	var resp struct {
+		Results jsontext.Value `json:"results"`
+		Data    jsontext.Value `json:"data"`
+	}
+	if err := unmarshalWireStrict(body, &resp); err != nil {
 		return nil, ErrSchema
 	}
-	items, err := decodeArrayElements(listRaw)
+	listRaw := resp.Results
+	if len(listRaw) == 0 {
+		listRaw = resp.Data
+	}
+	if len(listRaw) == 0 {
+		return nil, ErrSchema
+	}
+	type rerankWireItem struct {
+		Index          *uint64        `json:"index"`
+		RelevanceScore *finiteFloat32 `json:"relevance_score"`
+		Score          *finiteFloat32 `json:"score"`
+	}
+	items, err := unmarshalWireArray[*rerankWireItem](listRaw)
 	if err != nil {
 		return nil, ErrSchema
 	}
 
 	seen := make(map[int]struct{}, len(items))
 	scores := make([]RerankScore, 0, len(items))
-	for _, itemRaw := range items {
-		if firstNonSpace(itemRaw) != '{' {
+	for _, item := range items {
+		if item == nil || item.Index == nil || *item.Index >= uint64(docCount) {
 			return nil, ErrSchema
 		}
-		entries, err := decodeStrictObjectEntries(itemRaw)
-		if err != nil {
-			return nil, ErrSchema
-		}
-		idxRaw, ok := lookupEntry(entries, "index")
-		if !ok {
-			return nil, ErrSchema
-		}
-		idx64, err := parseExactUint64(idxRaw)
-		if err != nil || idx64 >= uint64(docCount) {
-			return nil, ErrSchema
-		}
-		idx := int(idx64)
+		idx := int(*item.Index)
 		if _, dup := seen[idx]; dup {
 			return nil, ErrSchema
 		}
 		seen[idx] = struct{}{}
 
-		scoreRaw, ok := lookupEntry(entries, "relevance_score")
-		if !ok {
-			scoreRaw, ok = lookupEntry(entries, "score")
+		scorePtr := item.RelevanceScore
+		if scorePtr == nil {
+			scorePtr = item.Score
 		}
-		if !ok {
+		if scorePtr == nil {
 			return nil, ErrSchema
-		}
-		f32, err := parseFiniteFloat32(scoreRaw)
-		if err != nil {
-			return nil, err
 		}
 		scores = append(scores, RerankScore{
 			Index:          idx,
-			RelevanceScore: f32,
+			RelevanceScore: float32(*scorePtr),
 		})
 	}
 
