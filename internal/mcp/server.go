@@ -808,30 +808,12 @@ func writeErrorResponse(out *bytes.Buffer, id json.RawMessage, code int, message
 	if err != nil {
 		msgBytes = []byte(`"internal error"`)
 	}
+	var numBuf [24]byte
 	out.WriteString(`{"jsonrpc":"2.0","id":`)
 	writeCanonicalID(out, id)
 	out.WriteString(`,"error":{"code":`)
-	writeInt(out, code)
+	out.Write(strconv.AppendInt(numBuf[:0], int64(code), 10))
 	out.WriteString(`,"message":`)
 	out.Write(msgBytes)
 	out.WriteString(`}}`)
-}
-
-func writeInt(out *bytes.Buffer, v int) {
-	if v < 0 {
-		out.WriteByte('-')
-		v = -v
-	}
-	var digits [20]byte
-	i := len(digits)
-	if v == 0 {
-		out.WriteByte('0')
-		return
-	}
-	for v > 0 {
-		i--
-		digits[i] = byte('0' + v%10)
-		v /= 10
-	}
-	out.Write(digits[i:])
 }
