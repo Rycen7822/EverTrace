@@ -2,7 +2,6 @@ package web
 
 import (
 	"bytes"
-	"container/list"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -13,7 +12,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"evertrace/internal/config"
@@ -23,11 +21,6 @@ import (
 	"evertrace/internal/model"
 	"evertrace/internal/store"
 	"github.com/google/uuid"
-)
-
-const (
-	fieldsCacheMax = 512
-	fieldsCacheTTL = 30 * time.Second
 )
 
 // Options configures the embedded in-daemon WebUI HTTP server.
@@ -81,21 +74,9 @@ type Server struct {
 	cookie       string
 	httpSrv      *http.Server
 	listener     net.Listener
-	configHash   string
 
 	sessionMu sync.Mutex
 	session   *webSession
-
-	cacheEpoch atomic.Uint64
-	cacheMu    sync.Mutex
-	cacheMap   map[string]*list.Element
-	cacheLRU   *list.List
-}
-
-type fieldsCacheEntry struct {
-	key      string
-	storedAt time.Time
-	value    any
 }
 
 // NewServer constructs an embedded WebUI server backed directly by Store,
@@ -131,7 +112,6 @@ func NewServer(opts Options) (*Server, error) {
 	if port == 0 {
 		port = DefaultPort
 	}
-	activeHash, _, _ := ops.ConfigStatus()
 	s := &Server{
 		store:                 opts.Store,
 		cfgMgr:                opts.ConfigManager,
@@ -149,9 +129,6 @@ func NewServer(opts Options) (*Server, error) {
 		configRead:            opts.ConfigRead,
 		configWriteOptimistic: opts.ConfigWriteOptimistic,
 		configReload:          opts.ConfigReload,
-		configHash:            activeHash,
-		cacheMap:              make(map[string]*list.Element),
-		cacheLRU:              list.New(),
 	}
 	s.setPortLocked(port)
 	return s, nil
@@ -282,7 +259,7 @@ func (s *Server) Serve(port uint16) error {
 }
 
 // Shutdown gracefully stops the HTTP server, destroys the in-memory session,
-// clears caches, and closes the TCP listener (used for WebLease EOF teardown).
+// and closes the TCP listener (used for WebLease EOF teardown).
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	srv := s.httpSrv
@@ -300,74 +277,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return ln.Close()
 	}
 	return nil
-}
-
-// --- Fields Cache (512 entries, 30s TTL, epoch-invalidated) ---
-
-func (s *Server) clearFieldsCache() {
-	s.cacheEpoch.Add(1)
-	s.cacheMu.Lock()
-	s.cacheMap = make(map[string]*list.Element)
-	s.cacheLRU = list.New()
-	s.cacheMu.Unlock()
-}
-
-func (s *Server) bumpCacheEpoch(newConfigHash string) {
-	s.mu.Lock()
-	if newConfigHash != "" {
-		s.configHash = newConfigHash
-	}
-	s.mu.Unlock()
-	s.clearFieldsCache()
-}
-
-func (s *Server) cacheKey(prefix, ref string, id ipc.ReadDataIdentity) string {
-	s.mu.RLock()
-	cfgHash := s.configHash
-	s.mu.RUnlock()
-	return fmt.Sprintf("%d|%s|%d:%d:%d|%s|%s",
-		s.cacheEpoch.Load(), cfgHash, id.DatabaseDevice, id.DatabaseInode, id.Incarnation, prefix, ref)
-}
-
-func (s *Server) getCached(key string) (any, bool) {
-	now := s.now()
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	el, ok := s.cacheMap[key]
-	if !ok {
-		return nil, false
-	}
-	entry := el.Value.(*fieldsCacheEntry)
-	if now.Sub(entry.storedAt) >= fieldsCacheTTL {
-		s.cacheLRU.Remove(el)
-		delete(s.cacheMap, key)
-		return nil, false
-	}
-	s.cacheLRU.MoveToFront(el)
-	return entry.value, true
-}
-
-func (s *Server) putCached(key string, val any) {
-	now := s.now()
-	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
-	if el, ok := s.cacheMap[key]; ok {
-		entry := el.Value.(*fieldsCacheEntry)
-		entry.storedAt = now
-		entry.value = val
-		s.cacheLRU.MoveToFront(el)
-		return
-	}
-	el := s.cacheLRU.PushFront(&fieldsCacheEntry{key: key, storedAt: now, value: val})
-	s.cacheMap[key] = el
-	if s.cacheLRU.Len() > fieldsCacheMax {
-		tail := s.cacheLRU.Back()
-		if tail != nil {
-			old := tail.Value.(*fieldsCacheEntry)
-			delete(s.cacheMap, old.key)
-			s.cacheLRU.Remove(tail)
-		}
-	}
 }
 
 // --- Rendering & HTTP Response Helpers ---

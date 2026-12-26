@@ -20,19 +20,15 @@ func (s *Server) handleReadInbox(ctx context.Context, payload map[string]any) (a
 	if !hasOnlyKeys(payload, "kind", "after", "expected_frontier", "view") {
 		return nil, errInvalidInput()
 	}
-	expectedFrontier, err := parseFrontier(payload["expected_frontier"], true, false)
+	expectedFrontier, afterStr, _, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
 	if err != nil {
 		return nil, err
-	}
-	afterRaw := payload["after"]
-	if !validRef(afterRaw, true) {
-		return nil, parseErrInvalidRead()
 	}
 	view := "pending"
 	if rawView, exists := payload["view"]; exists && rawView != nil {
 		v, ok := rawView.(string)
 		if !ok || (v != "pending" && v != "automatic") {
-			return nil, parseErrInvalidRead()
+			return nil, errInvalidInput()
 		}
 		view = v
 	}
@@ -41,7 +37,6 @@ func (s *Server) handleReadInbox(ctx context.Context, payload map[string]any) (a
 	if automatic {
 		surface = "explorer"
 	}
-	afterStr, _ := afterRaw.(string)
 
 	page, err := s.review.ReadInbox(ctx, governance.InboxQuery{
 		Automatic:          automatic,

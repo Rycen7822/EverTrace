@@ -15,7 +15,6 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/governance"
-	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
 )
@@ -806,36 +805,12 @@ func TestSessionEpisodesTrueTotalCountAcrossPages(t *testing.T) {
 	}
 }
 
-func TestExportMidStreamSessionAbortAndFieldsCacheEpochInvalidation(t *testing.T) {
+func TestExportMidStreamSessionAbort(t *testing.T) {
 	env := newTestEnv(t, nil)
 	cookie, csrf := env.login()
 	ctx := context.Background()
 
-	// 1. Fields cache LRU + epoch invalidation + logout clear!
-	di := ipc.ReadDataIdentity{}
-	key1 := env.srv.cacheKey("atom:1", "rev:1", di)
-	env.srv.putCached(key1, map[string]string{"v": "hello"})
-	if got, ok := env.srv.getCached(key1); !ok || got.(map[string]string)["v"] != "hello" {
-		t.Fatalf("expected cache hit before epoch bump")
-	}
-	env.srv.bumpCacheEpoch("new-config-hash")
-	if _, ok := env.srv.getCached(key1); ok {
-		t.Fatalf("expected cache miss after bumpCacheEpoch")
-	}
-	key2 := env.srv.cacheKey("atom:1", "rev:1", di)
-	env.srv.putCached(key2, "val2")
-	if _, ok := env.srv.getCached(key2); !ok {
-		t.Fatalf("expected hit under new epoch")
-	}
-	mustPostOK(t, env, cookie, csrf, "/api/logout", map[string]any{})
-	if _, ok := env.srv.getCached(key2); ok {
-		t.Fatalf("expected cache miss after logout")
-	}
-
-	// Re-establish session.
-	cookie, csrf = env.login()
-
-	// 2. Multi-chunk (>64 KiB) export file: verify chunk-0 preflight + per-chunk session check!
+	// Multi-chunk (>64 KiB) export file: verify chunk-0 preflight + per-chunk session check!
 	expID := "export-019d0000-0000-7000-8000-000000000801"
 	expDir := filepath.Join(env.dir, "data", "exports", expID)
 	if err := os.MkdirAll(expDir, 0o700); err != nil {

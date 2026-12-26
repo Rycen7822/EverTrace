@@ -369,21 +369,13 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 	if !hasOnlyKeys(payload, "kind", "query", "after", "expected_frontier", "limit") {
 		return nil, errInvalidInput()
 	}
-	expectedFrontier, err := parseFrontier(payload["expected_frontier"], true, false)
+	expectedFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
 	if err != nil {
 		return nil, err
 	}
-	afterRaw := payload["after"]
-	if !validRef(afterRaw, true) {
-		return nil, parseErrInvalidRead()
-	}
-	limit := 32
-	if rawLim, exists := payload["limit"]; exists && rawLim != nil {
-		n, err := parseExactInt(rawLim)
-		if err != nil || n < 1 || n > 64 {
-			return nil, errInvalidInput()
-		}
-		limit = int(n)
+	limit, err := parseOptionalLimit(payload, 32, 64)
+	if err != nil {
+		return nil, err
 	}
 	q, err := normalizeSourceQueryInput(payload["query"])
 	if err != nil {
@@ -397,15 +389,16 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 	}
 
 	afterPos := ""
-	if afterStr, ok := afterRaw.(string); ok {
+	if hasAfter {
 		cur, cErr := parseSourceCatalogCursor(afterStr, q)
 		if cErr != nil {
 			return nil, cErr
 		}
-		if expectedFrontier != nil && cur.Frontier != *expectedFrontier {
-			return nil, errInvalidInput()
+		conflict, cErr := checkCursorState(state, cur.DataIdentity, cur.Frontier, cursorFrontierAtMost, expectedFrontier)
+		if cErr != nil {
+			return nil, cErr
 		}
-		if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
+		if conflict {
 			return map[string]any{"conflict": true}, nil
 		}
 		afterPos = cur.Position
@@ -539,15 +532,13 @@ func (s *Server) handleReadSourceCatalog(ctx context.Context, payload map[string
 		}
 
 		if page.HasMore && page.NextCursor != "" {
-			if b, mErr := json.Marshal(sourceCatalogWireCursor{
+			nextCursor = marshalCursorJSON(sourceCatalogWireCursor{
 				Algorithm:    "scoped_source_metadata_v1",
 				Query:        q.toCursorQuery(),
 				Frontier:     frontier,
 				DataIdentity: state.DataIdentity,
 				Position:     page.NextCursor,
-			}); mErr == nil {
-				nextCursor = string(b)
-			}
+			})
 		}
 
 		if selectedEntry != nil {
@@ -851,39 +842,31 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 	) {
 		return nil, errInvalidInput()
 	}
-	expectedFrontier, err := parseFrontier(payload["expected_frontier"], true, false)
+	expectedFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
 	if err != nil {
 		return nil, err
 	}
 	sessionID, ok := payload["session_id"].(string)
 	if !ok || !validBoundedText(sessionID, 512) {
-		return nil, parseErrInvalidRead()
+		return nil, errInvalidInput()
 	}
 	var sourceInstanceID *string
 	if rawInst, exists := payload["source_instance_id"]; exists && rawInst != nil {
 		if !validBoundedText(rawInst, 1024) {
-			return nil, parseErrInvalidRead()
+			return nil, errInvalidInput()
 		}
 		s := rawInst.(string)
 		sourceInstanceID = &s
 	}
-	afterRaw := payload["after"]
-	if !validRef(afterRaw, true) {
-		return nil, parseErrInvalidRead()
-	}
-	limit := 12
-	if rawLim, exists := payload["limit"]; exists && rawLim != nil {
-		n, err := parseExactInt(rawLim)
-		if err != nil || n < 1 || n > 32 {
-			return nil, parseErrInvalidRead()
-		}
-		limit = int(n)
+	limit, err := parseOptionalLimit(payload, 12, 32)
+	if err != nil {
+		return nil, err
 	}
 	startIndex := 1
 	if rawStart, exists := payload["start_index"]; exists && rawStart != nil {
 		n, err := parseExactInt(rawStart)
 		if err != nil || n < 1 || n > 1_000_000 {
-			return nil, parseErrInvalidRead()
+			return nil, errInvalidInput()
 		}
 		startIndex = int(n)
 	}
@@ -891,7 +874,7 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 	if rawDesc, exists := payload["descending"]; exists && rawDesc != nil {
 		b, ok := rawDesc.(bool)
 		if !ok {
-			return nil, parseErrInvalidRead()
+			return nil, errInvalidInput()
 		}
 		descending = b
 	}
@@ -902,7 +885,7 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 	}
 
 	var afterCursor *store.SessionEpisodeCursor
-	if afterStr, ok := afterRaw.(string); ok {
+	if hasAfter {
 		var cur sessionEpisodeWireCursor
 		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
 			cur.Algorithm != "session_episodes_v1" ||
@@ -912,14 +895,15 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 			(cur.SourceInstanceID != nil && *cur.SourceInstanceID != *sourceInstanceID) {
 			return nil, errInvalidInput()
 		}
-		if expectedFrontier != nil && cur.Frontier != *expectedFrontier {
-			return nil, errInvalidInput()
-		}
 		pos, ok := decodeSessionEpisodePosition(cur.Position)
 		if !ok {
 			return nil, errInvalidInput()
 		}
-		if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
+		conflict, cErr := checkCursorState(state, cur.DataIdentity, cur.Frontier, cursorFrontierAtMost, expectedFrontier)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if conflict {
 			return map[string]any{"conflict": true}, nil
 		}
 		afterCursor = pos
@@ -1000,7 +984,7 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 
 	var nextCursor any
 	if epPage.HasMore && epPage.NextCursor != nil {
-		wire := sessionEpisodeWireCursor{
+		nextCursor = marshalCursorJSON(sessionEpisodeWireCursor{
 			Algorithm:        "session_episodes_v1",
 			SessionID:        sessionID,
 			SourceInstanceID: sourceInstanceID,
@@ -1008,10 +992,7 @@ func (s *Server) handleReadSessionEpisodes(ctx context.Context, payload map[stri
 			DataIdentity:     state.DataIdentity,
 			Position:         encodeSessionEpisodePosition(epPage.NextCursor),
 			Descending:       descending,
-		}
-		if b, mErr := json.Marshal(wire); mErr == nil {
-			nextCursor = string(b)
-		}
+		})
 	}
 	itemCount := len(itemsVM.Episodes)
 	if itemCount == 0 {
@@ -1103,21 +1084,13 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 	if !hasOnlyKeys(payload, "kind", "query", "after", "expected_frontier", "limit") {
 		return nil, errInvalidInput()
 	}
-	expectedFrontier, err := parseFrontier(payload["expected_frontier"], true, false)
+	expectedFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
 	if err != nil {
 		return nil, err
 	}
-	afterRaw := payload["after"]
-	if !validRef(afterRaw, true) {
-		return nil, parseErrInvalidRead()
-	}
-	limit := 32
-	if rawLim, exists := payload["limit"]; exists && rawLim != nil {
-		n, err := parseExactInt(rawLim)
-		if err != nil || n < 1 || n > 32 {
-			return nil, errInvalidInput()
-		}
-		limit = int(n)
+	limit, err := parseOptionalLimit(payload, 32, 32)
+	if err != nil {
+		return nil, err
 	}
 	qm, ok := payload["query"].(map[string]any)
 	if !ok {
@@ -1174,16 +1147,13 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 
 	var revAfter *store.SourceArchiveRevisionCursor
 	var recAfter *store.SourceArchiveRecordCursor
-	if afterStr, ok := afterRaw.(string); ok {
+	if hasAfter {
 		var cur sourceArchiveWireCursor
 		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
 			cur.Algorithm != "source_archive_metadata_v1" ||
 			cur.QueryKind != qKind ||
 			cur.SourceInstanceID != srcInstID ||
 			len(cur.Position) == 0 {
-			return nil, errInvalidInput()
-		}
-		if expectedFrontier != nil && cur.Frontier != *expectedFrontier {
 			return nil, errInvalidInput()
 		}
 		if qKind == "revisions" {
@@ -1193,9 +1163,6 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 			var pos sourceArchiveRevisionCursorPos
 			if err := codec.UnmarshalStrict(cur.Position, &pos); err != nil || pos.SourceRevision == "" {
 				return nil, errInvalidInput()
-			}
-			if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
-				return map[string]any{"conflict": true}, nil
 			}
 			revAfter = &store.SourceArchiveRevisionCursor{
 				IsCurrent:      pos.IsCurrent,
@@ -1213,13 +1180,17 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 			if err := codec.UnmarshalStrict(cur.Position, &pos); err != nil || pos.SourceReceiptID == "" {
 				return nil, errInvalidInput()
 			}
-			if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
-				return map[string]any{"conflict": true}, nil
-			}
 			recAfter = &store.SourceArchiveRecordCursor{
 				SourceSequence:  pos.SourceSequence,
 				SourceReceiptID: pos.SourceReceiptID,
 			}
+		}
+		conflict, cErr := checkCursorState(state, cur.DataIdentity, cur.Frontier, cursorFrontierAtMost, expectedFrontier)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if conflict {
+			return map[string]any{"conflict": true}, nil
 		}
 	}
 	if expectedFrontier != nil && state.Frontier < *expectedFrontier {
@@ -1280,15 +1251,14 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 					SourceSequence: last.Watermark.SourceSequence,
 					SourceRevision: last.Watermark.SourceRevision,
 				}); mErr == nil {
-					if b, mErr := json.Marshal(sourceArchiveWireCursor{
+					if s, ok := marshalCursorJSON(sourceArchiveWireCursor{
 						Algorithm:        "source_archive_metadata_v1",
 						QueryKind:        "revisions",
 						SourceInstanceID: srcInstID,
 						Frontier:         frontier,
 						DataIdentity:     state.DataIdentity,
 						Position:         posRaw,
-					}); mErr == nil {
-						s := string(b)
+					}).(string); ok {
 						nextCur = s
 						vm.NextCursor = s
 					}
@@ -1375,7 +1345,7 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 				SourceSequence:  last.SourceSequence,
 				SourceReceiptID: last.SourceReceiptID,
 			}); mErr == nil {
-				if b, mErr := json.Marshal(sourceArchiveWireCursor{
+				if s, ok := marshalCursorJSON(sourceArchiveWireCursor{
 					Algorithm:        "source_archive_metadata_v1",
 					QueryKind:        "records",
 					SourceInstanceID: srcInstID,
@@ -1385,8 +1355,7 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 					Frontier:         frontier,
 					DataIdentity:     state.DataIdentity,
 					Position:         posRaw,
-				}); mErr == nil {
-					s := string(b)
+				}).(string); ok {
 					nextCur = s
 					vm.NextCursor = s
 				}
@@ -1469,12 +1438,12 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 	if !hasExactKeys(payload, "kind", "reference", "frontier", "revision", "representation", "after") {
 		return nil, errInvalidInput()
 	}
-	reqFrontier, err := parseFrontier(payload["frontier"], false, false)
+	reqFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "frontier", false)
 	if err != nil {
 		return nil, err
 	}
-	if !validRef(payload["reference"], false) || !validRef(payload["revision"], false) || !validRef(payload["after"], true) {
-		return nil, parseErrInvalidRead()
+	if !validRef(payload["reference"], false) || !validRef(payload["revision"], false) {
+		return nil, errInvalidInput()
 	}
 	ref := payload["reference"].(string)
 	rev := payload["revision"].(string)
@@ -1490,7 +1459,7 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 
 	offset := 0
 	backwards := false
-	if afterStr, ok := payload["after"].(string); ok {
+	if hasAfter {
 		var c contentCursor
 		if err := codec.UnmarshalStrict([]byte(afterStr), &c); err != nil ||
 			c.Algorithm != "exact_utf8_v1" ||
@@ -1498,7 +1467,11 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 			c.Offset < 0 || (c.Backwards && c.Offset == 0) {
 			return nil, errInvalidInput()
 		}
-		if c.DataIdentity != state.DataIdentity {
+		conflict, cErr := checkCursorState(state, c.DataIdentity, 0, cursorFrontierAny, nil)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if conflict {
 			return map[string]any{"conflict": true}, nil
 		}
 		offset = c.Offset
@@ -1668,22 +1641,18 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 	if !hasOnlyKeys(payload, "kind", "reference", "frontier", "revision", "after", "limit") {
 		return nil, errInvalidInput()
 	}
-	reqFrontier, err := parseFrontier(payload["frontier"], false, false)
+	reqFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "frontier", false)
 	if err != nil {
 		return nil, err
 	}
-	if !validRef(payload["reference"], false) || !validRef(payload["revision"], false) || !validRef(payload["after"], true) {
-		return nil, parseErrInvalidRead()
+	if !validRef(payload["reference"], false) || !validRef(payload["revision"], false) {
+		return nil, errInvalidInput()
 	}
 	ref := payload["reference"].(string)
 	rev := payload["revision"].(string)
-	limit := 32
-	if rawLim, exists := payload["limit"]; exists && rawLim != nil {
-		n, err := parseExactInt(rawLim)
-		if err != nil || n < 1 || n > 32 {
-			return nil, errInvalidInput()
-		}
-		limit = int(n)
+	limit, err := parseOptionalLimit(payload, 32, 32)
+	if err != nil {
+		return nil, err
 	}
 
 	state, err := s.readCurrentState(ctx)
@@ -1692,7 +1661,7 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 	}
 
 	afterKey := ""
-	if afterStr, ok := payload["after"].(string); ok {
+	if hasAfter {
 		var cur sourceLinksWireCursor
 		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
 			cur.Algorithm != "source_revision_reference_metadata_v23" ||
@@ -1701,7 +1670,11 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 			cur.Position == "" {
 			return nil, errInvalidInput()
 		}
-		if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
+		conflict, cErr := checkCursorState(state, cur.DataIdentity, cur.Frontier, cursorFrontierAtMost, nil)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if conflict {
 			return map[string]any{"conflict": true}, nil
 		}
 		afterKey = cur.Position
@@ -1901,16 +1874,14 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 	if len(items) > limit {
 		items = items[:limit]
 		last := items[len(items)-1]
-		if b, mErr := json.Marshal(sourceLinksWireCursor{
+		nextCur = marshalCursorJSON(sourceLinksWireCursor{
 			Algorithm:    "source_revision_reference_metadata_v23",
 			Reference:    ref,
 			Revision:     rev,
 			Frontier:     frontier,
 			DataIdentity: state.DataIdentity,
 			Position:     last.StableKey,
-		}); mErr == nil {
-			nextCur = string(b)
-		}
+		})
 	}
 
 	htmlStr, err := s.renderTemplate("sources.html", SourcesData{
@@ -1988,22 +1959,18 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 	if !hasOnlyKeys(payload, "kind", "reference", "frontier", "revision", "after", "limit") {
 		return nil, errInvalidInput()
 	}
-	reqFrontier, err := parseFrontier(payload["frontier"], false, false)
+	reqFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "frontier", false)
 	if err != nil {
 		return nil, err
 	}
-	if !validRef(payload["reference"], false) || !validRef(payload["revision"], false) || !validRef(payload["after"], true) {
-		return nil, parseErrInvalidRead()
+	if !validRef(payload["reference"], false) || !validRef(payload["revision"], false) {
+		return nil, errInvalidInput()
 	}
 	ref := payload["reference"].(string)
 	rev := payload["revision"].(string)
-	limit := 32
-	if rawLim, exists := payload["limit"]; exists && rawLim != nil {
-		n, err := parseExactInt(rawLim)
-		if err != nil || n < 1 || n > 64 {
-			return nil, errInvalidInput()
-		}
-		limit = int(n)
+	limit, err := parseOptionalLimit(payload, 32, 64)
+	if err != nil {
+		return nil, err
 	}
 
 	state, err := s.readCurrentState(ctx)
@@ -2012,7 +1979,7 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 	}
 
 	var revAfter *store.RevisionCursor
-	if afterStr, ok := payload["after"].(string); ok {
+	if hasAfter {
 		var cur revisionWireCursor
 		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
 			cur.Algorithm != "revision_metadata_v1" ||
@@ -2021,7 +1988,11 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 			cur.Position.RevisionID == "" {
 			return nil, errInvalidInput()
 		}
-		if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
+		conflict, cErr := checkCursorState(state, cur.DataIdentity, cur.Frontier, cursorFrontierAtMost, nil)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if conflict {
 			return map[string]any{"conflict": true}, nil
 		}
 		revAfter = &store.RevisionCursor{
@@ -2119,9 +2090,7 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 			nextWire.DataIdentity = state.DataIdentity
 			nextWire.Position.UpdatedSeq = last.UpdatedSeq
 			nextWire.Position.RevisionID = last.RevisionID
-			if b, mErr := json.Marshal(nextWire); mErr == nil {
-				nextCur = string(b)
-			}
+			nextCur = marshalCursorJSON(nextWire)
 		}
 		return nil
 	}); err != nil {

@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"encoding/json"
 	"path"
 	"slices"
 	"sort"
@@ -821,13 +820,9 @@ func (s *Server) handleReadList(ctx context.Context, payload map[string]any) (an
 	if !hasOnlyKeys(payload, "kind", "query", "after", "expected_frontier") {
 		return nil, errInvalidInput()
 	}
-	expectedFrontier, err := parseFrontier(payload["expected_frontier"], true, false)
+	expectedFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
 	if err != nil {
 		return nil, err
-	}
-	afterRaw := payload["after"]
-	if !validRef(afterRaw, true) {
-		return nil, parseErrInvalidRead()
 	}
 	q, err := normalizeMemoryQuery(payload["query"])
 	if err != nil {
@@ -835,12 +830,9 @@ func (s *Server) handleReadList(ctx context.Context, payload map[string]any) (an
 	}
 
 	var cursor *memoryListCursor
-	if afterStr, ok := afterRaw.(string); ok {
+	if hasAfter {
 		var c memoryListCursor
 		if err := codec.UnmarshalStrict([]byte(afterStr), &c); err != nil || c.After.RowID == "" {
-			return nil, errInvalidInput()
-		}
-		if expectedFrontier != nil && *expectedFrontier != c.Frontier {
 			return nil, errInvalidInput()
 		}
 		cursor = &c
@@ -850,8 +842,14 @@ func (s *Server) handleReadList(ctx context.Context, payload map[string]any) (an
 	if err != nil {
 		return nil, err
 	}
-	if cursor != nil && (cursor.DataIdentity != state.DataIdentity || cursor.Frontier != state.Frontier) {
-		return map[string]any{"conflict": true}, nil
+	if cursor != nil {
+		conflict, cErr := checkCursorState(state, cursor.DataIdentity, cursor.Frontier, cursorFrontierExact, expectedFrontier)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if conflict {
+			return map[string]any{"conflict": true}, nil
+		}
 	}
 	if expectedFrontier != nil && *expectedFrontier > state.Frontier {
 		return map[string]any{"conflict": true}, nil
@@ -963,9 +961,7 @@ func (s *Server) handleReadList(ctx context.Context, payload map[string]any) (an
 		nc.After.RowID = last.item.RowID
 		nc.After.SourceEventSeq = last.item.UpdatedSeq
 		nc.After.EventTimeUS = last.eventTimeUS
-		if b, mErr := json.Marshal(nc); mErr == nil {
-			nextCursor = string(b)
-		}
+		nextCursor = marshalCursorJSON(nc)
 	}
 
 	return map[string]any{
@@ -1370,21 +1366,13 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 	if !hasOnlyKeys(payload, "kind", "query", "after", "expected_frontier", "limit") {
 		return nil, errInvalidInput()
 	}
-	expectedFrontier, err := parseFrontier(payload["expected_frontier"], true, false)
+	expectedFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
 	if err != nil {
 		return nil, err
 	}
-	afterRaw := payload["after"]
-	if !validRef(afterRaw, true) {
-		return nil, parseErrInvalidRead()
-	}
-	limit := 32
-	if rawLim, exists := payload["limit"]; exists && rawLim != nil {
-		n, err := parseExactInt(rawLim)
-		if err != nil || n < 1 || n > 64 {
-			return nil, errInvalidInput()
-		}
-		limit = int(n)
+	limit, err := parseOptionalLimit(payload, 32, 64)
+	if err != nil {
+		return nil, err
 	}
 
 	var parent *normalizedScope
@@ -1416,11 +1404,11 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 	}
 
 	afterCursor := ""
-	if s, ok := afterRaw.(string); ok {
-		if !strings.HasPrefix(s, "object:work:") {
+	if hasAfter {
+		if !strings.HasPrefix(afterStr, "object:work:") {
 			return nil, errInvalidInput()
 		}
-		afterCursor = s
+		afterCursor = afterStr
 	}
 
 	var (

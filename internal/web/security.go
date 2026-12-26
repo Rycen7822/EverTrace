@@ -254,7 +254,6 @@ func (s *Server) authenticate(r *http.Request, touch bool) *webSession {
 	}
 	if s.sessionExpiredLocked(s.session, now) {
 		s.session = nil
-		s.clearFieldsCache()
 		return nil
 	}
 	if !ok || subtle.ConstantTimeCompare([]byte(cookieVal), []byte(s.session.token)) != 1 {
@@ -281,7 +280,6 @@ func (s *Server) sessionStillActive(r *http.Request, expected *webSession) bool 
 	}
 	if s.sessionExpiredLocked(s.session, now) {
 		s.session = nil
-		s.clearFieldsCache()
 		return false
 	}
 	return ok && subtle.ConstantTimeCompare([]byte(cookieVal), []byte(s.session.token)) == 1
@@ -293,9 +291,6 @@ func (s *Server) getOrCreateSession(r *http.Request) (*webSession, error) {
 	defer s.sessionMu.Unlock()
 
 	if s.session == nil || s.sessionExpiredLocked(s.session, now) {
-		if s.session != nil {
-			s.clearFieldsCache()
-		}
 		tok, err := randomHex32()
 		if err != nil {
 			return nil, err
@@ -320,7 +315,6 @@ func (s *Server) destroySession() {
 	s.sessionMu.Lock()
 	s.session = nil
 	s.sessionMu.Unlock()
-	s.clearFieldsCache()
 }
 
 // --- Strict JSON Body Parsing (No Duplicate Keys, Exact Numbers, Size Capped) ---

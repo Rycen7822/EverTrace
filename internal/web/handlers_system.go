@@ -623,30 +623,27 @@ func (s *Server) handleReadJobs(ctx context.Context, payload map[string]any) (an
 	if !hasOnlyKeys(payload, "kind", "after", "expected_frontier") {
 		return nil, errInvalidInput()
 	}
-	expectedFrontier, err := parseFrontier(payload["expected_frontier"], true, false)
+	expectedFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
 	if err != nil {
 		return nil, err
-	}
-	afterRaw := payload["after"]
-	if !validRef(afterRaw, true) {
-		return nil, parseErrInvalidRead()
 	}
 
 	var state *ipc.ObjectReadState
 	afterJobID := ""
-	if afterStr, ok := afterRaw.(string); ok {
+	if hasAfter {
 		var cur jobsWireCursor
 		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil || cur.After == "" {
-			return nil, errInvalidInput()
-		}
-		if expectedFrontier != nil && *expectedFrontier != cur.Frontier {
 			return nil, errInvalidInput()
 		}
 		state, err = s.readCurrentState(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if cur.DataIdentity != state.DataIdentity || cur.Frontier > state.Frontier {
+		conflict, cErr := checkCursorState(state, cur.DataIdentity, cur.Frontier, cursorFrontierAtMost, expectedFrontier)
+		if cErr != nil {
+			return nil, cErr
+		}
+		if conflict {
 			return map[string]any{"conflict": true}, nil
 		}
 		afterJobID = cur.After
@@ -699,13 +696,11 @@ func (s *Server) handleReadJobs(ctx context.Context, payload map[string]any) (an
 			state, _ = s.readCurrentState(ctx)
 		}
 		if state != nil {
-			if b, mErr := json.Marshal(jobsWireCursor{
+			nextCur = marshalCursorJSON(jobsWireCursor{
 				Frontier:     page.Frontier,
 				DataIdentity: state.DataIdentity,
 				After:        *page.NextCursor,
-			}); mErr == nil {
-				nextCur = string(b)
-			}
+			})
 		}
 	}
 
@@ -1234,9 +1229,6 @@ func (s *Server) handleConfigWrite(ctx context.Context, payload map[string]any) 
 		return mapUncertainWriteError(model.NewError(model.ErrorInternal, "config manager not wired"), reqID)
 	}
 
-	if outcome == "applied" || outcome == "restart_required" {
-		s.bumpCacheEpoch(activeHash)
-	}
 	doc := s.readConfigDocument(ctx)
 	fileHash, docSrc := "", ""
 	if doc != nil {
@@ -1288,9 +1280,6 @@ func (s *Server) handleConfigReload(ctx context.Context, payload map[string]any)
 		return mapUncertainWriteError(model.NewError(model.ErrorInternal, "config manager not wired"), reqID)
 	}
 
-	if outcome == "applied" || outcome == "restart_required" {
-		s.bumpCacheEpoch(activeHash)
-	}
 	doc := s.readConfigDocument(ctx)
 	fileHash, docSrc := "", ""
 	if doc != nil {

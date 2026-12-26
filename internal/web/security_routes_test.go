@@ -616,18 +616,14 @@ func TestSecurityGuardsAndSessionLifecycle(t *testing.T) {
 		t.Errorf("oversized /api/read list expected 413, got %d", codeBig)
 	}
 
-	// /api/logout rejects non-empty body (400), succeeds with empty {}, invalidates session & cache.
+	// /api/logout rejects non-empty body (400), succeeds with empty {}, and invalidates session.
 	codeBadLogout, _, _ := env.postJSON(cookie, csrf, "/api/logout", map[string]any{"extra": 1})
 	if codeBadLogout != http.StatusBadRequest {
 		t.Errorf("non-empty /api/logout expected 400, got %d", codeBadLogout)
 	}
-	epochBefore := env.srv.cacheEpoch.Load()
 	codeLogout, respLogout, recLogout := env.postJSON(cookie, csrf, "/api/logout", map[string]any{})
 	if codeLogout != http.StatusOK || respLogout["closed"] != true {
 		t.Fatalf("/api/logout expected 200 closed=true, got %d %v", codeLogout, respLogout)
-	}
-	if env.srv.cacheEpoch.Load() <= epochBefore {
-		t.Errorf("expected cacheEpoch to advance on logout")
 	}
 	if delCookies := recLogout.Result().Cookies(); len(delCookies) != 1 || delCookies[0].MaxAge >= 0 {
 		t.Errorf("expected MaxAge<0 cookie deletion on logout, got %+v", delCookies)
