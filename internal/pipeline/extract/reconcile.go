@@ -250,6 +250,52 @@ func LoadGroundedObsSnippets(
 	if err != nil || blocked {
 		return nil, err
 	}
+	suppHashes, err := loadAllSuppressionHashes(r)
+	if err != nil {
+		return nil, err
+	}
+	return loadGroundedObsSnippetsWithHashes(r, orderedRefs, repoID, maxItems, maxBytes, suppHashes)
+}
+
+func loadAllSuppressionHashes(r store.Reader) (map[string]struct{}, error) {
+	hashes := make(map[string]struct{})
+	if err := sqliteutil.ForEach(r.Conn(), `SELECT ref_hash FROM suppression_hashes`, func(stmt *sqlite3.Stmt) error {
+		if h := stmt.ColumnText(0); h != "" {
+			hashes[h] = struct{}{}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if err := sqliteutil.ForEach(r.Conn(), `SELECT payload_json FROM object_deletions`, func(stmt *sqlite3.Stmt) error {
+		var lp struct {
+			DefaultRetrievalSuppressionRefHashes []string `json:"default_retrieval_suppression_ref_hashes"`
+		}
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &lp) == nil {
+			for _, h := range lp.DefaultRetrievalSuppressionRefHashes {
+				if h != "" {
+					hashes[h] = struct{}{}
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return hashes, nil
+}
+
+func loadGroundedObsSnippetsWithHashes(
+	r store.Reader,
+	orderedRefs []string,
+	repoID model.RepositoryID,
+	maxItems int,
+	maxBytes int,
+	suppHashes map[string]struct{},
+) ([]GroundedSnippet, error) {
+	if len(orderedRefs) == 0 || maxItems <= 0 || maxBytes <= 0 {
+		return nil, nil
+	}
 
 	// Preserve caller priority order while resolving src: -> obs: and deduplicating.
 	resolved := make([]string, 0, len(orderedRefs))
@@ -272,14 +318,9 @@ func LoadGroundedObsSnippets(
 		return nil, nil
 	}
 
-	suppressed, err := loadSuppressedObsSet(r, resolved)
-	if err != nil {
-		return nil, err
-	}
-
 	out := make([]GroundedSnippet, 0, maxItems)
 	stmt, _, err := r.Conn().Prepare(`
-		SELECT repository_id, surface_text, surface_span_hash, surface_json
+		SELECT repository_id, surface_text, surface_span_hash, surface_json, suppression_ref_hash
 		FROM source_records
 		WHERE source_observation_id = ?
 	`)
@@ -292,9 +333,6 @@ func LoadGroundedObsSnippets(
 	for _, obsRef := range resolved {
 		if len(out) >= maxItems {
 			break
-		}
-		if _, isSupp := suppressed[obsRef]; isSupp {
-			continue
 		}
 		obsID, err := model.ParseSourceObservationID(obsRef)
 		if err != nil {
@@ -309,6 +347,11 @@ func LoadGroundedObsSnippets(
 				return nil, err
 			}
 			continue
+		}
+		if sh := sqliteutil.ScanNullText(stmt, 4); sh != nil && *sh != "" {
+			if _, isSupp := suppHashes[*sh]; isSupp {
+				continue
+			}
 		}
 		if repoCol := sqliteutil.ScanNullText(stmt, 0); repoCol == nil || *repoCol != wantRepo {
 			continue
@@ -363,33 +406,15 @@ func resolveDirectObsRef(r store.Reader, raw string) (string, bool, error) {
 	return obsID, true, nil
 }
 
-func loadSuppressedObsSet(r store.Reader, obsRefs []string) (map[string]struct{}, error) {
-	suppressed := make(map[string]struct{})
-	if len(obsRefs) == 0 {
-		return suppressed, nil
-	}
-	sorted := sortedUniqueStrings(obsRefs)
-	for start := 0; start < len(sorted); start += MaxDomainRefs {
-		end := min(start+MaxDomainRefs, len(sorted))
-		chunk := sorted[start:end]
-		admission, err := LoadDeletionAdmission(r, chunk)
-		if err != nil {
-			for _, ref := range chunk {
-				suppressed[ref] = struct{}{}
-			}
-			continue
-		}
-		for _, ref := range chunk {
-			if admission.SourceRefsSuppressed([]string{ref}) {
-				suppressed[ref] = struct{}{}
-			}
-		}
-	}
-	return suppressed, nil
-}
-
-func candidateSnippets(r store.Reader, refs []string, repoID model.RepositoryID) []string {
-	loaded, err := LoadGroundedObsSnippets(r, refs, repoID, MaxCandidateEvidenceSnippets, MaxCandidateSnippetBytes)
+func candidateSnippetsWithHashes(
+	r store.Reader,
+	refs []string,
+	repoID model.RepositoryID,
+	suppHashes map[string]struct{},
+) []string {
+	loaded, err := loadGroundedObsSnippetsWithHashes(
+		r, refs, repoID, MaxCandidateEvidenceSnippets, MaxCandidateSnippetBytes, suppHashes,
+	)
 	if err != nil || len(loaded) == 0 {
 		return nil
 	}
@@ -405,6 +430,10 @@ func candidateSnippets(r store.Reader, refs []string, repoID model.RepositoryID)
 func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]CandidateEntry, error) {
 	blocked, err := IsRepositoryBlocked(r, repoID)
 	if err != nil || blocked {
+		return nil, err
+	}
+	suppHashes, err := loadAllSuppressionHashes(r)
+	if err != nil {
 		return nil, err
 	}
 	out := make([]CandidateEntry, 0)
@@ -459,7 +488,7 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 			Text:             atom.Value.Text,
 			CreatedAtUS:      atom.CreatedAtUS,
 			Features:         textguard.FeatureSet(textguard.AtomSearchText(atom.Value)),
-			EvidenceSnippets: candidateSnippets(r, refs, repoID),
+			EvidenceSnippets: candidateSnippetsWithHashes(r, refs, repoID, suppHashes),
 			Target: CandidateTarget{
 				Kind: CandidateTargetActiveAtom,
 				Atom: &atomCopy,
@@ -528,7 +557,7 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 			Text:             draft.Value.Text,
 			CreatedAtUS:      prop.CreatedAtUS,
 			Features:         textguard.FeatureSet(textguard.AtomSearchText(draft.Value)),
-			EvidenceSnippets: candidateSnippets(r, refs, repoID),
+			EvidenceSnippets: candidateSnippetsWithHashes(r, refs, repoID, suppHashes),
 			Target: CandidateTarget{
 				Kind:     CandidateTargetPendingProposal,
 				Proposal: &propCopy,

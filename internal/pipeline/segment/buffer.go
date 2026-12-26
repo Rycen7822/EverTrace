@@ -468,7 +468,7 @@ func DeriveSessionBuffer(
 		return nil, nil
 	}
 
-	blocked, err := IsRepositoryBlockedInDB(r.Conn(), repoID.String())
+	blocked, err := store.IsRepositoryBlocked(r, repoID.String())
 	if err != nil {
 		return nil, err
 	}

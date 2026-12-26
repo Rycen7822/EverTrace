@@ -14,6 +14,7 @@ import (
 	"evertrace/internal/config"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 )
 
@@ -320,21 +321,13 @@ func collectAllRepoActivity(
 }
 
 func loadCoveredDeepDreamKeys(conn *sqlite3.Conn, cfgHash [32]byte) (map[string]struct{}, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT idempotency_key FROM jobs
-		WHERE kind = ? AND config_hash = ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, Kind)
-	stmt.BindBlob(2, cfgHash[:])
 	covered := make(map[string]struct{})
-	for stmt.Step() {
-		covered[stmt.ColumnText(0)] = struct{}{}
-	}
-	return covered, stmt.Err()
+	err := sqliteutil.ForEach(conn, `SELECT idempotency_key FROM jobs WHERE kind = ? AND config_hash = ?`,
+		func(stmt *sqlite3.Stmt) error {
+			covered[stmt.ColumnText(0)] = struct{}{}
+			return nil
+		}, Kind, cfgHash[:])
+	return covered, err
 }
 
 func buildQueuedJob(
@@ -679,8 +672,38 @@ func (s *Service) TriggerManual(
 	return outcome, nil
 }
 
+func repoExistsOrHasActivity(conn *sqlite3.Conn, repoKey string) (bool, error) {
+	n, err := sqliteutil.QuerySingleInt64(conn, `
+		SELECT EXISTS (SELECT 1 FROM repositories WHERE repository_id = ?)
+		    OR EXISTS (SELECT 1 FROM source_records WHERE repository_id = ?)
+		    OR EXISTS (SELECT 1 FROM atoms WHERE is_current = 1 AND lifecycle_status = 'active' AND repository_id = ?)
+		    OR EXISTS (SELECT 1 FROM procedures WHERE is_current = 1 AND repository_id = ?
+		               AND publication_state IN ('active_probationary', 'active_stable'))
+		    OR EXISTS (SELECT 1 FROM proposals WHERE is_current = 1 AND created_by = 'agent'
+		               AND status IN ('pending', 'validating') AND repository_id = ?)
+		    OR EXISTS (SELECT 1 FROM semantic_digests WHERE repository_id = ? AND status <> ?)
+	`, repoKey, repoKey, repoKey, repoKey, repoKey, repoKey, string(model.DigestStatusRejectedInvalid))
+	if err != nil || n != 0 {
+		return n != 0, err
+	}
+	// Fallback for legacy/Deprecate open agent proposals with repository_id IS NULL
+	// whose base_revision_id resolves to an atom or procedure in repoKey.
+	n, err = sqliteutil.QuerySingleInt64(conn, `
+		SELECT EXISTS (
+			SELECT 1 FROM proposals p
+			LEFT JOIN atoms a ON a.revision_id = p.base_revision_id
+			LEFT JOIN procedures pr ON pr.revision_id = p.base_revision_id
+			WHERE p.is_current = 1
+			  AND p.created_by = 'agent'
+			  AND p.status IN ('pending', 'validating')
+			  AND p.repository_id IS NULL
+			  AND (a.repository_id = ? OR pr.repository_id = ?)
+		)
+	`, repoKey, repoKey)
+	return n != 0, err
+}
+
 func isCurrentInReader(r store.Reader, job store.Job) (bool, error) {
-	conn := r.Conn()
 	if job.Kind != Kind || job.AlgorithmRevision != Kind {
 		return false, nil
 	}
@@ -688,29 +711,19 @@ func isCurrentInReader(r store.Reader, job store.Job) (bool, error) {
 	if err != nil {
 		return false, nil
 	}
-	purged, err := repoIsPurged(conn, repoID.String())
-	if err != nil {
+	repoKey := repoID.String()
+	blocked, err := store.IsRepositoryBlocked(r, repoKey)
+	if err != nil || blocked {
 		return false, err
 	}
-	if purged {
-		return false, nil
-	}
-	activity, known, blockedDB, err := collectAllRepoActivity(r)
-	if err != nil {
+	exists, err := repoExistsOrHasActivity(r.Conn(), repoKey)
+	if err != nil || !exists {
 		return false, err
-	}
-	if _, isBlocked := blockedDB[repoID]; isBlocked {
-		return false, nil
-	}
-	_, isKnown := known[repoID]
-	_, hasAct := activity[repoID]
-	if !isKnown && !hasAct {
-		return false, nil
 	}
 	if IsManualJob(job) {
 		return true, nil
 	}
-	lastRunSeq, _, err := repoLastSucceededRun(conn, job.TargetRevision)
+	lastRunSeq, _, err := repoLastSucceededRun(r.Conn(), job.TargetRevision)
 	if err != nil {
 		return false, err
 	}

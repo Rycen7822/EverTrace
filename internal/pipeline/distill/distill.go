@@ -201,13 +201,33 @@ func ProcedureFeatures(draft model.ProcedureDraft) map[string]struct{} {
 
 // CollectRepoDigests groups all distillation-signal digests by repository,
 // strictly using extract.DigestHasDistillationSignal (Commit 24281f95 decoupling!).
-func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntry, error) {
+// Optional repoIDs restrict the SQL queries to those repositories.
+func CollectRepoDigests(r store.Reader, repoIDs ...model.RepositoryID) (map[model.RepositoryID][]RepoDigestEntry, error) {
+	var repoFilterArgs []any
+	var epRepoClause, digRepoClause string
+	if len(repoIDs) > 0 {
+		seen := make(map[string]struct{}, len(repoIDs))
+		for _, rid := range repoIDs {
+			if s := rid.String(); s != "" {
+				if _, dup := seen[s]; !dup {
+					seen[s] = struct{}{}
+					repoFilterArgs = append(repoFilterArgs, s)
+				}
+			}
+		}
+		if len(repoFilterArgs) > 0 {
+			ph := sqliteutil.Placeholders(len(repoFilterArgs))
+			epRepoClause = ` AND e.repository_id IN (` + ph + `)`
+			digRepoClause = ` AND (d.repository_id IS NULL OR d.repository_id IN (` + ph + `))`
+		}
+	}
+
 	var episodes []model.WorkEpisode
 	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT e.payload_json
 		FROM work_episodes e
 		WHERE e.is_current = 1
-		  AND e.repository_id IS NOT NULL
+		  AND e.repository_id IS NOT NULL`+epRepoClause+`
 		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id)
 		  AND NOT EXISTS (
 		    SELECT 1 FROM repositories r
@@ -233,7 +253,7 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 			episodes = append(episodes, ep)
 		}
 		return nil
-	}); err != nil {
+	}, repoFilterArgs...); err != nil {
 		return nil, err
 	}
 
@@ -245,7 +265,8 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT d.updated_seq, d.payload_json
 		FROM semantic_digests d
-		WHERE d.repository_id IS NULL
+		WHERE d.status = 'llm_enriched'`+digRepoClause+`
+		  AND (d.repository_id IS NULL
 		   OR (
 		     NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
 		     AND NOT EXISTS (
@@ -253,7 +274,7 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 		       WHERE r.repository_id = d.repository_id
 		         AND (r.user_disabled = 1 OR r.trust_revoked = 1)
 		     )
-		   )
+		   ))
 	`, func(stmt *sqlite3.Stmt) error {
 		seq := uint64(max(stmt.ColumnInt64(0), 0))
 		var d model.SemanticDigest
@@ -261,7 +282,7 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 			digests[d.SemanticDigestID] = digestWithSeq{digest: d, seq: seq}
 		}
 		return nil
-	}); err != nil {
+	}, repoFilterArgs...); err != nil {
 		return nil, err
 	}
 
@@ -715,7 +736,7 @@ func selectBatchAndHistory(r store.Reader, job store.Job) (model.RepositoryID, [
 	if blocked {
 		return "", nil, nil, false, nil
 	}
-	byRepo, err := CollectRepoDigests(r)
+	byRepo, err := CollectRepoDigests(r, repoID)
 	if err != nil {
 		return "", nil, nil, false, err
 	}

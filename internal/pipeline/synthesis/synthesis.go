@@ -340,7 +340,7 @@ func PlanJobs(
 			return fmt.Errorf("%w: query pending episodes: %v", ErrStore, err)
 		}
 		for _, ep := range candidates {
-			blocked, err := episodeAccessBlockedInDB(rx.Conn(), ep)
+			blocked, err := episodeAccessBlockedInDB(rx, ep)
 			if err != nil {
 				return err
 			}
@@ -502,7 +502,7 @@ func RetryFailedJobs(
 
 	var retries []store.Job
 	for _, c := range candidates {
-		blocked, err := episodeAccessBlockedInDB(r.Conn(), c.ep)
+		blocked, err := episodeAccessBlockedInDB(r, c.ep)
 		if err != nil {
 			return nil, err
 		}
@@ -595,7 +595,7 @@ func ExecuteJob(
 			staleEpisode = true
 			return nil
 		}
-		blocked, err := episodeAccessBlockedInDB(rx.Conn(), ep)
+		blocked, err := episodeAccessBlockedInDB(rx, ep)
 		if err != nil {
 			return err
 		}
@@ -678,7 +678,7 @@ func ExecuteJob(
 				leaseLost = true
 				return nil
 			}
-			blocked, err := episodeAccessBlockedInDB(tx.Conn(), episode)
+			blocked, err := episodeAccessBlockedInDB(tx, episode)
 			if err != nil {
 				return err
 			}
@@ -711,7 +711,7 @@ func ExecuteJob(
 				leaseLost = true
 				return nil
 			}
-			blocked, err := episodeAccessBlockedInDB(tx.Conn(), episode)
+			blocked, err := episodeAccessBlockedInDB(tx, episode)
 			if err != nil {
 				return err
 			}
@@ -752,7 +752,7 @@ func ExecuteJob(
 				denied = true
 				return nil
 			}
-			b, err := episodeAccessBlockedInDB(rx.Conn(), liveEp)
+			b, err := episodeAccessBlockedInDB(rx, liveEp)
 			if err != nil || b {
 				denied = b
 				return err
@@ -950,7 +950,7 @@ func ExecuteJob(
 			conflictOnCommit = true
 			return nil
 		}
-		blocked, err := episodeAccessBlockedInDB(tx.Conn(), liveEp)
+		blocked, err := episodeAccessBlockedInDB(tx, liveEp)
 		if err != nil {
 			return err
 		}
@@ -1114,7 +1114,7 @@ func commitTrivialMicroEpisode(
 			conflictOnCommit = true
 			return nil
 		}
-		blocked, err := episodeAccessBlockedInDB(tx.Conn(), liveEp)
+		blocked, err := episodeAccessBlockedInDB(tx, liveEp)
 		if err != nil {
 			return err
 		}
@@ -1195,7 +1195,7 @@ func auditProviderErrorDirect(
 			leaseLost = true
 			return nil
 		}
-		blocked, err := episodeAccessBlockedInDB(tx.Conn(), ep)
+		blocked, err := episodeAccessBlockedInDB(tx, ep)
 		if err != nil {
 			return err
 		}
@@ -1636,19 +1636,19 @@ func buildEpisodeSearchText(ep model.WorkEpisode, d model.SemanticDigest) string
 //
 // and fails closed (returns true) whenever ANY controlling repository is
 // user_disabled = 1, trust_revoked = 1, or present in scope_purges, ANY linked
-// session has access_decision = 'revoked', OR ANY referenced observation (or
-// episode) is suppressed in suppression_hashes or object_deletions.
-func episodeAccessBlockedInDB(conn *sqlite3.Conn, ep model.WorkEpisode) (bool, error) {
-	if conn == nil {
+// session is blocked/revoked, OR ANY referenced observation (or episode) is
+// suppressed in suppression_hashes or object_deletions.
+func episodeAccessBlockedInDB(r store.Reader, ep model.WorkEpisode) (bool, error) {
+	if r == nil || r.Conn() == nil {
 		return true, ErrInvalidInput
 	}
+	conn := r.Conn()
 
 	repoSet := make(map[string]struct{}, 4)
 	wtSet := make(map[string]struct{}, 4)
 	taskSet := make(map[string]struct{}, 2)
 	wsSet := make(map[string]struct{}, 2)
 	sessionSet := make(map[string]struct{}, len(ep.SessionIDs)+2)
-	sourceInstSet := make(map[string]struct{}, 4)
 	obsRefSet := make(map[string]struct{}, len(ep.SourceObservationRefs)*2)
 	suppHashSet := make(map[string]struct{}, len(ep.SourceObservationRefs)*2)
 
@@ -1665,9 +1665,7 @@ func episodeAccessBlockedInDB(conn *sqlite3.Conn, ep model.WorkEpisode) (bool, e
 		wsSet[ep.WorkstreamID.String()] = struct{}{}
 	}
 	for _, sid := range ep.SessionIDs {
-		if sid != "" {
-			sessionSet[sid] = struct{}{}
-		}
+		addNonEmpty(sessionSet, sid)
 	}
 
 	epIDStr := ep.EpisodeID.String()
@@ -1692,37 +1690,101 @@ func episodeAccessBlockedInDB(conn *sqlite3.Conn, ep model.WorkEpisode) (bool, e
 	}
 	slices.Sort(obsIDs)
 	obsIDs = slices.Compact(obsIDs)
+
+	initialSess := slices.Sorted(maps.Keys(sessionSet))
+	srcScope, err := store.InspectSourceRefsScope(r, obsIDs, store.SourceRefsScopeOpts{
+		ExtraSessionIDs:        initialSess,
+		ExtraSourceInstanceIDs: initialSess,
+	})
+	if err != nil {
+		return true, fmt.Errorf("%w: inspect source refs scope: %v", ErrStore, err)
+	}
+	if srcScope.Blocked {
+		return true, nil
+	}
+	for _, id := range srcScope.Repos {
+		addNonEmpty(repoSet, id)
+	}
+	for _, id := range srcScope.Worktrees {
+		addNonEmpty(wtSet, id)
+	}
+	for _, id := range srcScope.Tasks {
+		addNonEmpty(taskSet, id)
+	}
+	for _, h := range srcScope.SuppressionHashes {
+		addNonEmpty(suppHashSet, h)
+	}
+	// Also check source_key match for newly discovered source_session_ref values.
+	instSeen := make(map[string]struct{}, len(srcScope.SourceInstanceIDs))
+	for _, id := range srcScope.SourceInstanceIDs {
+		instSeen[id] = struct{}{}
+	}
+	var extraSessKeys []string
+	for _, sid := range srcScope.SessionIDs {
+		if _, seen := instSeen[sid]; !seen {
+			extraSessKeys = append(extraSessKeys, sid)
+		}
+	}
+	if len(extraSessKeys) > 0 {
+		extraScope, err := store.InspectSourceRefsScope(r, nil, store.SourceRefsScopeOpts{
+			ExtraSourceInstanceIDs: extraSessKeys,
+		})
+		if err != nil {
+			return true, fmt.Errorf("%w: inspect extra session keys: %v", ErrStore, err)
+		}
+		if extraScope.Blocked {
+			return true, nil
+		}
+		for _, id := range extraScope.Repos {
+			addNonEmpty(repoSet, id)
+		}
+		for _, id := range extraScope.Worktrees {
+			addNonEmpty(wtSet, id)
+		}
+	}
+
 	if len(obsIDs) > 0 {
-		if err := collectSourceRecordScope(
-			conn, obsIDs, repoSet, wtSet, taskSet, sessionSet, sourceInstSet, obsRefSet, suppHashSet,
-		); err != nil {
+		if err := collectReceiptAndSearchDocSuppression(conn, obsIDs, obsRefSet, suppHashSet); err != nil {
 			return true, err
 		}
 	}
 
-	sessionRevoked, err := collectSessionsScope(
-		conn, slices.Sorted(maps.Keys(sessionSet)), slices.Sorted(maps.Keys(sourceInstSet)), repoSet, wtSet,
-	)
-	if err != nil {
-		return true, err
+	taskIDs := slices.Sorted(maps.Keys(taskSet))
+	if len(taskIDs) > 0 {
+		closures, err := store.ResolveTaskScopeClosures(r.Context(), r, taskIDs)
+		if err != nil {
+			return true, fmt.Errorf("%w: resolve task scope closures: %v", ErrStore, err)
+		}
+		for _, cl := range closures {
+			for _, id := range cl.Repos {
+				addNonEmpty(repoSet, id)
+			}
+			for _, id := range cl.Worktrees {
+				addNonEmpty(wtSet, id)
+			}
+		}
 	}
-	if sessionRevoked {
-		return true, nil
-	}
-
-	if err := collectTaskClosureScope(
-		conn, epIDStr, slices.Sorted(maps.Keys(taskSet)), slices.Sorted(maps.Keys(wsSet)), repoSet, wtSet,
+	if err := collectWorkstreamAndEpisodeClosure(
+		conn, epIDStr, taskIDs, slices.Sorted(maps.Keys(wsSet)), repoSet, wtSet,
 	); err != nil {
 		return true, err
 	}
 
-	if err := resolveWorktreesRepos(conn, slices.Sorted(maps.Keys(wtSet)), repoSet); err != nil {
-		return true, err
+	if len(wtSet) > 0 {
+		wtRepos, err := store.ResolveWorktreeReposBatch(r.Context(), r, slices.Sorted(maps.Keys(wtSet)))
+		if err != nil {
+			return true, fmt.Errorf("%w: resolve worktrees repos: %v", ErrStore, err)
+		}
+		for _, repos := range wtRepos {
+			for _, id := range repos {
+				addNonEmpty(repoSet, id)
+			}
+		}
 	}
 
-	repoBlocked, err := anyRepositoryBlockedInDB(conn, slices.Sorted(maps.Keys(repoSet)))
+	repoBlocked, err := store.AnyRepositoryBlocked(r, slices.Sorted(maps.Keys(repoSet)))
 	if err != nil {
-		return true, err
+		return true, fmt.Errorf("%w: check repositories blocked: %v", ErrStore, err)
 	}
 	if repoBlocked {
 		return true, nil
@@ -1736,79 +1798,58 @@ func collectEpisodeRowScope(
 	epIDStr, revIDStr string,
 	repoSet, wtSet, taskSet, wsSet, sessionSet map[string]struct{},
 ) error {
-	stmt, _, err := conn.Prepare(`
+	if err := sqliteutil.ForEach(conn, `
 		SELECT repository_id, worktree_id, task_id, workstream_id
 		FROM work_episodes
 		WHERE episode_id = ? OR revision_id = ?
-	`)
-	if err != nil {
-		return fmt.Errorf("%w: prepare episode scope lookup: %v", ErrStore, err)
+	`, func(stmt *sqlite3.Stmt) error {
+		if v := sqliteutil.ScanNullText(stmt, 0); v != nil {
+			addNonEmpty(repoSet, *v)
+		}
+		if v := sqliteutil.ScanNullText(stmt, 1); v != nil {
+			addNonEmpty(wtSet, *v)
+		}
+		if v := sqliteutil.ScanNullText(stmt, 2); v != nil {
+			addNonEmpty(taskSet, *v)
+		}
+		if v := sqliteutil.ScanNullText(stmt, 3); v != nil {
+			addNonEmpty(wsSet, *v)
+		}
+		return nil
+	}, epIDStr, revIDStr); err != nil {
+		return fmt.Errorf("%w: query episode scope: %v", ErrStore, err)
 	}
-	stmt.BindText(1, epIDStr)
-	stmt.BindText(2, revIDStr)
-	for stmt.Step() {
-		addNullCol(stmt, 0, repoSet)
-		addNullCol(stmt, 1, wtSet)
-		addNullCol(stmt, 2, taskSet)
-		addNullCol(stmt, 3, wsSet)
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return fmt.Errorf("%w: scan episode scope lookup: %v", ErrStore, stepErr)
-	}
-
 	if epIDStr == "" {
 		return nil
 	}
-	sStmt, _, err := conn.Prepare(`SELECT session_id FROM episode_sessions WHERE episode_id = ?`)
-	if err != nil {
-		return fmt.Errorf("%w: prepare episode_sessions lookup: %v", ErrStore, err)
-	}
-	sStmt.BindText(1, epIDStr)
-	for sStmt.Step() {
-		addNonEmpty(sessionSet, sStmt.ColumnText(0))
-	}
-	sErr := sStmt.Err()
-	sStmt.Close()
-	if sErr != nil {
-		return fmt.Errorf("%w: scan episode_sessions lookup: %v", ErrStore, sErr)
+	if err := sqliteutil.ForEach(conn, `SELECT session_id FROM episode_sessions WHERE episode_id = ?`,
+		func(stmt *sqlite3.Stmt) error {
+			addNonEmpty(sessionSet, stmt.ColumnText(0))
+			return nil
+		}, epIDStr); err != nil {
+		return fmt.Errorf("%w: query episode_sessions: %v", ErrStore, err)
 	}
 	return nil
 }
 
-func collectSourceRecordScope(
+func collectReceiptAndSearchDocSuppression(
 	conn *sqlite3.Conn,
 	obsIDs []string,
-	repoSet, wtSet, taskSet, sessionSet, sourceInstSet, obsRefSet, suppHashSet map[string]struct{},
+	obsRefSet, suppHashSet map[string]struct{},
 ) error {
 	for start := 0; start < len(obsIDs); start += AdmissionChunkSize {
 		chunk := obsIDs[start:min(start+AdmissionChunkSize, len(obsIDs))]
-		stmt, _, err := conn.Prepare(`
-			SELECT source_receipt_id, source_instance_id, source_session_ref,
-			       repository_id, worktree_id, task_id, suppression_ref_hash
-			FROM source_records
-			WHERE source_observation_id IN (` + sqliteutil.Placeholders(len(chunk)) + `)
-		`)
-		if err != nil {
-			return fmt.Errorf("%w: prepare source_records scope: %v", ErrStore, err)
-		}
+		args := make([]any, len(chunk))
 		for i, id := range chunk {
-			stmt.BindText(i+1, id)
+			args[i] = id
 		}
-		for stmt.Step() {
+		q := `SELECT source_receipt_id FROM source_records WHERE source_observation_id IN (` +
+			sqliteutil.Placeholders(len(chunk)) + `)`
+		if err := sqliteutil.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 			addNonEmpty(obsRefSet, stmt.ColumnText(0))
-			addNonEmpty(sourceInstSet, stmt.ColumnText(1))
-			addNonEmpty(sessionSet, stmt.ColumnText(2))
-			addNullCol(stmt, 3, repoSet)
-			addNullCol(stmt, 4, wtSet)
-			addNullCol(stmt, 5, taskSet)
-			addNullCol(stmt, 6, suppHashSet)
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return fmt.Errorf("%w: scan source_records scope: %v", ErrStore, stepErr)
+			return nil
+		}, args...); err != nil {
+			return fmt.Errorf("%w: query source_records receipts: %v", ErrStore, err)
 		}
 	}
 
@@ -1816,100 +1857,26 @@ func collectSourceRecordScope(
 	for start := 0; start < len(refs); start += AdmissionChunkSize {
 		chunk := refs[start:min(start+AdmissionChunkSize, len(refs))]
 		ph := sqliteutil.Placeholders(len(chunk))
-		stmt, _, err := conn.Prepare(`
-			SELECT DISTINCT suppression_ref_hash
-			FROM search_docs
-			WHERE suppression_ref_hash IS NOT NULL
-			  AND (doc_id IN (` + ph + `) OR source_ref IN (` + ph + `) OR candidate_id IN (` + ph + `))
-		`)
-		if err != nil {
-			return fmt.Errorf("%w: prepare search_docs suppression lookup: %v", ErrStore, err)
-		}
-		idx := 1
+		args := make([]any, 0, len(chunk)*3)
 		for range 3 {
 			for _, id := range chunk {
-				stmt.BindText(idx, id)
-				idx++
+				args = append(args, id)
 			}
 		}
-		for stmt.Step() {
+		q := `SELECT DISTINCT suppression_ref_hash FROM search_docs
+			WHERE suppression_ref_hash IS NOT NULL
+			  AND (doc_id IN (` + ph + `) OR source_ref IN (` + ph + `) OR candidate_id IN (` + ph + `))`
+		if err := sqliteutil.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
 			addNonEmpty(suppHashSet, stmt.ColumnText(0))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return fmt.Errorf("%w: scan search_docs suppression lookup: %v", ErrStore, stepErr)
+			return nil
+		}, args...); err != nil {
+			return fmt.Errorf("%w: query search_docs suppression: %v", ErrStore, err)
 		}
 	}
 	return nil
 }
 
-func collectSessionsScope(
-	conn *sqlite3.Conn,
-	sessionIDs, sourceInstIDs []string,
-	repoSet, wtSet map[string]struct{},
-) (bool, error) {
-	querySessions := func(col string, vals []string) (bool, error) {
-		for start := 0; start < len(vals); start += AdmissionChunkSize {
-			chunk := vals[start:min(start+AdmissionChunkSize, len(vals))]
-			ph := sqliteutil.Placeholders(len(chunk))
-			stmt, _, err := conn.Prepare(`
-				SELECT resolved_repository_id, resolved_worktree_id,
-				       prospective_repository_id, prospective_worktree_id,
-				       access_decision, metadata_json
-				FROM sessions
-				WHERE ` + col + ` IN (` + ph + `) OR source_key IN (` + ph + `)
-			`)
-			if err != nil {
-				return false, fmt.Errorf("%w: prepare sessions scope: %v", ErrStore, err)
-			}
-			idx := 1
-			for range 2 {
-				for _, v := range chunk {
-					stmt.BindText(idx, v)
-					idx++
-				}
-			}
-			revoked := false
-			for stmt.Step() {
-				if stmt.ColumnType(4) != sqlite3.NULL && stmt.ColumnText(4) == "revoked" {
-					revoked = true
-					break
-				}
-				addNullCol(stmt, 0, repoSet)
-				addNullCol(stmt, 1, wtSet)
-				addNullCol(stmt, 2, repoSet)
-				addNullCol(stmt, 3, wtSet)
-				if raw := stmt.ColumnText(5); raw != "" {
-					var meta struct {
-						RepositoryReadRestrictions []string `json:"repository_read_restrictions"`
-					}
-					if json.Unmarshal([]byte(raw), &meta) == nil {
-						for _, r := range meta.RepositoryReadRestrictions {
-							addNonEmpty(repoSet, r)
-						}
-					}
-				}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return false, fmt.Errorf("%w: scan sessions scope: %v", ErrStore, stepErr)
-			}
-			if revoked {
-				return true, nil
-			}
-		}
-		return false, nil
-	}
-
-	if revoked, err := querySessions("session_id", sessionIDs); err != nil || revoked {
-		return revoked, err
-	}
-	return querySessions("source_instance_id", sourceInstIDs)
-}
-
-func collectTaskClosureScope(
+func collectWorkstreamAndEpisodeClosure(
 	conn *sqlite3.Conn,
 	epIDStr string,
 	taskIDs, wsIDs []string,
@@ -1917,115 +1884,56 @@ func collectTaskClosureScope(
 ) error {
 	for start := 0; start < len(taskIDs); start += AdmissionChunkSize {
 		chunk := taskIDs[start:min(start+AdmissionChunkSize, len(taskIDs))]
-		ph := sqliteutil.Placeholders(len(chunk))
-
-		stmt, _, err := conn.Prepare(`
-			SELECT repository_id, worktree_id FROM workstreams WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT repository_id, worktree_id FROM work_episodes WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT repository_id, worktree_id FROM work_attempts WHERE task_id IN (` + ph + `)
-			UNION
-			SELECT repository_id, worktree_id FROM work_bindings WHERE primary_task_id IN (` + ph + `)
-		`)
-		if err != nil {
-			return fmt.Errorf("%w: prepare task closure scope: %v", ErrStore, err)
-		}
-		idx := 1
-		for range 4 {
-			for _, id := range chunk {
-				stmt.BindText(idx, id)
-				idx++
-			}
-		}
-		for stmt.Step() {
-			addNullCol(stmt, 0, repoSet)
-			addNullCol(stmt, 1, wtSet)
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return fmt.Errorf("%w: scan task closure scope: %v", ErrStore, stepErr)
-		}
-
-		wsStmt, _, err := conn.Prepare(`SELECT payload_json FROM workstreams WHERE task_id IN (` + ph + `)`)
-		if err != nil {
-			return fmt.Errorf("%w: prepare workstreams payload scope: %v", ErrStore, err)
-		}
+		args := make([]any, len(chunk))
 		for i, id := range chunk {
-			wsStmt.BindText(i+1, id)
+			args[i] = id
 		}
-		for wsStmt.Step() {
-			extractWorkstreamPayloadScope(wsStmt.ColumnText(0), repoSet, wtSet)
-		}
-		wsErr := wsStmt.Err()
-		wsStmt.Close()
-		if wsErr != nil {
-			return fmt.Errorf("%w: scan workstreams payload scope: %v", ErrStore, wsErr)
-		}
-
-		tStmt, _, err := conn.Prepare(`SELECT payload_json FROM tasks WHERE task_id IN (` + ph + `)`)
-		if err != nil {
-			return fmt.Errorf("%w: prepare tasks scope_memberships: %v", ErrStore, err)
-		}
-		for i, id := range chunk {
-			tStmt.BindText(i+1, id)
-		}
-		for tStmt.Step() {
-			extractTaskPayloadScope(tStmt.ColumnText(0), repoSet, wtSet)
-		}
-		tErr := tStmt.Err()
-		tStmt.Close()
-		if tErr != nil {
-			return fmt.Errorf("%w: scan tasks scope_memberships: %v", ErrStore, tErr)
+		q := `SELECT payload_json FROM workstreams WHERE task_id IN (` + sqliteutil.Placeholders(len(chunk)) + `)`
+		if err := sqliteutil.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
+			extractWorkstreamPayloadScope(stmt.ColumnText(0), repoSet, wtSet)
+			return nil
+		}, args...); err != nil {
+			return fmt.Errorf("%w: query workstreams payload scope: %v", ErrStore, err)
 		}
 	}
 
 	for start := 0; start < len(wsIDs); start += AdmissionChunkSize {
 		chunk := wsIDs[start:min(start+AdmissionChunkSize, len(wsIDs))]
-		ph := sqliteutil.Placeholders(len(chunk))
-		stmt, _, err := conn.Prepare(`
-			SELECT repository_id, worktree_id, payload_json
-			FROM workstreams
-			WHERE workstream_id IN (` + ph + `)
-		`)
-		if err != nil {
-			return fmt.Errorf("%w: prepare workstream_id scope: %v", ErrStore, err)
-		}
+		args := make([]any, len(chunk))
 		for i, id := range chunk {
-			stmt.BindText(i+1, id)
+			args[i] = id
 		}
-		for stmt.Step() {
-			addNullCol(stmt, 0, repoSet)
-			addNullCol(stmt, 1, wtSet)
+		q := `SELECT repository_id, worktree_id, payload_json FROM workstreams WHERE workstream_id IN (` +
+			sqliteutil.Placeholders(len(chunk)) + `)`
+		if err := sqliteutil.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
+			if v := sqliteutil.ScanNullText(stmt, 0); v != nil {
+				addNonEmpty(repoSet, *v)
+			}
+			if v := sqliteutil.ScanNullText(stmt, 1); v != nil {
+				addNonEmpty(wtSet, *v)
+			}
 			extractWorkstreamPayloadScope(stmt.ColumnText(2), repoSet, wtSet)
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return fmt.Errorf("%w: scan workstream_id scope: %v", ErrStore, stepErr)
+			return nil
+		}, args...); err != nil {
+			return fmt.Errorf("%w: query workstream_id scope: %v", ErrStore, err)
 		}
 	}
 
 	if epIDStr != "" {
-		stmt, _, err := conn.Prepare(`
+		if err := sqliteutil.ForEach(conn, `
 			SELECT repository_id, worktree_id FROM work_attempts WHERE episode_id = ?
 			UNION
 			SELECT repository_id, worktree_id FROM work_bindings WHERE episode_id = ?
-		`)
-		if err != nil {
-			return fmt.Errorf("%w: prepare episode work closure: %v", ErrStore, err)
-		}
-		stmt.BindText(1, epIDStr)
-		stmt.BindText(2, epIDStr)
-		for stmt.Step() {
-			addNullCol(stmt, 0, repoSet)
-			addNullCol(stmt, 1, wtSet)
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return fmt.Errorf("%w: scan episode work closure: %v", ErrStore, stepErr)
+		`, func(stmt *sqlite3.Stmt) error {
+			if v := sqliteutil.ScanNullText(stmt, 0); v != nil {
+				addNonEmpty(repoSet, *v)
+			}
+			if v := sqliteutil.ScanNullText(stmt, 1); v != nil {
+				addNonEmpty(wtSet, *v)
+			}
+			return nil
+		}, epIDStr, epIDStr); err != nil {
+			return fmt.Errorf("%w: query episode work closure: %v", ErrStore, err)
 		}
 	}
 	return nil
@@ -2054,116 +1962,6 @@ func extractWorkstreamPayloadScope(raw string, repoSet, wtSet map[string]struct{
 	}
 }
 
-func extractTaskPayloadScope(raw string, repoSet, wtSet map[string]struct{}) {
-	if raw == "" {
-		return
-	}
-	var tp struct {
-		ScopeMemberships []struct {
-			RepositoryInstanceID *string  `json:"repository_instance_id"`
-			RepositoryID         *string  `json:"repository_id"`
-			WorktreeInstanceIDs  []string `json:"worktree_instance_ids"`
-			WorktreeID           *string  `json:"worktree_id"`
-			WorktreeInstanceID   *string  `json:"worktree_instance_id"`
-		} `json:"scope_memberships"`
-	}
-	if json.Unmarshal([]byte(raw), &tp) != nil {
-		return
-	}
-	for _, sm := range tp.ScopeMemberships {
-		if sm.RepositoryInstanceID != nil {
-			addNonEmpty(repoSet, *sm.RepositoryInstanceID)
-		}
-		if sm.RepositoryID != nil {
-			addNonEmpty(repoSet, *sm.RepositoryID)
-		}
-		for _, w := range sm.WorktreeInstanceIDs {
-			addNonEmpty(wtSet, w)
-		}
-		if sm.WorktreeID != nil {
-			addNonEmpty(wtSet, *sm.WorktreeID)
-		}
-		if sm.WorktreeInstanceID != nil {
-			addNonEmpty(wtSet, *sm.WorktreeInstanceID)
-		}
-	}
-}
-
-func resolveWorktreesRepos(conn *sqlite3.Conn, wtIDs []string, repoSet map[string]struct{}) error {
-	for start := 0; start < len(wtIDs); start += AdmissionChunkSize {
-		chunk := wtIDs[start:min(start+AdmissionChunkSize, len(wtIDs))]
-		stmt, _, err := conn.Prepare(`
-			SELECT DISTINCT repository_id
-			FROM worktrees
-			WHERE worktree_id IN (` + sqliteutil.Placeholders(len(chunk)) + `)
-		`)
-		if err != nil {
-			return fmt.Errorf("%w: prepare worktrees repo lookup: %v", ErrStore, err)
-		}
-		for i, id := range chunk {
-			stmt.BindText(i+1, id)
-		}
-		for stmt.Step() {
-			addNonEmpty(repoSet, stmt.ColumnText(0))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return fmt.Errorf("%w: scan worktrees repo lookup: %v", ErrStore, stepErr)
-		}
-	}
-	return nil
-}
-
-func anyRepositoryBlockedInDB(conn *sqlite3.Conn, repoIDs []string) (bool, error) {
-	for start := 0; start < len(repoIDs); start += AdmissionChunkSize {
-		chunk := repoIDs[start:min(start+AdmissionChunkSize, len(repoIDs))]
-		ph := sqliteutil.Placeholders(len(chunk))
-
-		pStmt, _, err := conn.Prepare(`
-			SELECT 1 FROM scope_purges WHERE repository_id IN (` + ph + `) LIMIT 1
-		`)
-		if err != nil {
-			return true, fmt.Errorf("%w: prepare scope_purges check: %v", ErrStore, err)
-		}
-		for i, id := range chunk {
-			pStmt.BindText(i+1, id)
-		}
-		purged := pStmt.Step()
-		pErr := pStmt.Err()
-		pStmt.Close()
-		if pErr != nil {
-			return true, fmt.Errorf("%w: scan scope_purges check: %v", ErrStore, pErr)
-		}
-		if purged {
-			return true, nil
-		}
-
-		rStmt, _, err := conn.Prepare(`
-			SELECT 1 FROM repositories
-			WHERE repository_id IN (` + ph + `)
-			  AND (user_disabled = 1 OR trust_revoked = 1)
-			LIMIT 1
-		`)
-		if err != nil {
-			return true, fmt.Errorf("%w: prepare repositories block check: %v", ErrStore, err)
-		}
-		for i, id := range chunk {
-			rStmt.BindText(i+1, id)
-		}
-		blocked := rStmt.Step()
-		rErr := rStmt.Err()
-		rStmt.Close()
-		if rErr != nil {
-			return true, fmt.Errorf("%w: scan repositories block check: %v", ErrStore, rErr)
-		}
-		if blocked {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func anyObservationOrEpisodeSuppressedInDB(
 	conn *sqlite3.Conn,
 	epIDStr, revIDStr string,
@@ -2181,102 +1979,72 @@ func anyObservationOrEpisodeSuppressedInDB(
 	addNonEmpty(obsAndEpSet, epIDStr)
 	addNonEmpty(obsAndEpSet, revIDStr)
 
-	allSuppKeys := slices.Sorted(maps.Keys(allSuppSet))
-	for start := 0; start < len(allSuppKeys); start += AdmissionChunkSize {
-		chunk := allSuppKeys[start:min(start+AdmissionChunkSize, len(allSuppKeys))]
-		stmt, _, err := conn.Prepare(`
-			SELECT 1 FROM suppression_hashes WHERE ref_hash IN (` + sqliteutil.Placeholders(len(chunk)) + `) LIMIT 1
-		`)
-		if err != nil {
-			return true, fmt.Errorf("%w: prepare suppression_hashes ref check: %v", ErrStore, err)
+	checkHashCol := func(col string, keys []string) (bool, error) {
+		for start := 0; start < len(keys); start += AdmissionChunkSize {
+			chunk := keys[start:min(start+AdmissionChunkSize, len(keys))]
+			args := make([]any, len(chunk))
+			for i, k := range chunk {
+				args[i] = k
+			}
+			q := `SELECT EXISTS (SELECT 1 FROM suppression_hashes WHERE ` + col +
+				` IN (` + sqliteutil.Placeholders(len(chunk)) + `))`
+			n, err := sqliteutil.QuerySingleInt64(conn, q, args...)
+			if err != nil {
+				return true, fmt.Errorf("%w: query suppression_hashes %s: %v", ErrStore, col, err)
+			}
+			if n != 0 {
+				return true, nil
+			}
 		}
-		for i, k := range chunk {
-			stmt.BindText(i+1, k)
-		}
-		hit := stmt.Step()
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return true, fmt.Errorf("%w: scan suppression_hashes ref check: %v", ErrStore, stepErr)
-		}
-		if hit {
-			return true, nil
-		}
+		return false, nil
 	}
-
-	obsAndEpKeys := slices.Sorted(maps.Keys(obsAndEpSet))
-	for start := 0; start < len(obsAndEpKeys); start += AdmissionChunkSize {
-		chunk := obsAndEpKeys[start:min(start+AdmissionChunkSize, len(obsAndEpKeys))]
-		stmt, _, err := conn.Prepare(`
-			SELECT 1 FROM suppression_hashes WHERE target_id IN (` + sqliteutil.Placeholders(len(chunk)) + `) LIMIT 1
-		`)
-		if err != nil {
-			return true, fmt.Errorf("%w: prepare suppression_hashes target check: %v", ErrStore, err)
-		}
-		for i, k := range chunk {
-			stmt.BindText(i+1, k)
-		}
-		hit := stmt.Step()
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return true, fmt.Errorf("%w: scan suppression_hashes target check: %v", ErrStore, stepErr)
-		}
-		if hit {
-			return true, nil
-		}
+	if hit, err := checkHashCol("ref_hash", slices.Sorted(maps.Keys(allSuppSet))); err != nil || hit {
+		return hit, err
+	}
+	if hit, err := checkHashCol("target_id", slices.Sorted(maps.Keys(obsAndEpSet))); err != nil || hit {
+		return hit, err
 	}
 
 	if len(allSuppSet) == 0 && len(obsAndEpSet) == 0 {
 		return false, nil
 	}
-	odStmt, _, err := conn.Prepare(`
-		SELECT target_id, exact_revision_ids_json, payload_json FROM object_deletions
-	`)
-	if err != nil {
-		return true, fmt.Errorf("%w: prepare object_deletions check: %v", ErrStore, err)
-	}
 	suppressed := false
-	for odStmt.Step() {
-		if _, hit := obsAndEpSet[odStmt.ColumnText(0)]; hit {
-			suppressed = true
-			break
-		}
-		if rawRevs := odStmt.ColumnText(1); rawRevs != "" {
-			var revs []string
-			if json.Unmarshal([]byte(rawRevs), &revs) == nil {
-				for _, rv := range revs {
-					if _, hit := obsAndEpSet[rv]; hit {
-						suppressed = true
-						break
+	if err := sqliteutil.ForEach(conn, `SELECT target_id, exact_revision_ids_json, payload_json FROM object_deletions`,
+		func(stmt *sqlite3.Stmt) error {
+			if suppressed {
+				return nil
+			}
+			if _, hit := obsAndEpSet[stmt.ColumnText(0)]; hit {
+				suppressed = true
+				return nil
+			}
+			if rawRevs := stmt.ColumnText(1); rawRevs != "" {
+				var revs []string
+				if json.Unmarshal([]byte(rawRevs), &revs) == nil {
+					for _, rv := range revs {
+						if _, hit := obsAndEpSet[rv]; hit {
+							suppressed = true
+							return nil
+						}
 					}
 				}
 			}
-			if suppressed {
-				break
-			}
-		}
-		if rawPayload := odStmt.ColumnText(2); rawPayload != "" {
-			var lp struct {
-				DefaultRetrievalSuppressionRefHashes []string `json:"default_retrieval_suppression_ref_hashes"`
-			}
-			if json.Unmarshal([]byte(rawPayload), &lp) == nil {
-				for _, h := range lp.DefaultRetrievalSuppressionRefHashes {
-					if _, hit := allSuppSet[h]; hit {
-						suppressed = true
-						break
+			if rawPayload := stmt.ColumnText(2); rawPayload != "" {
+				var lp struct {
+					DefaultRetrievalSuppressionRefHashes []string `json:"default_retrieval_suppression_ref_hashes"`
+				}
+				if json.Unmarshal([]byte(rawPayload), &lp) == nil {
+					for _, h := range lp.DefaultRetrievalSuppressionRefHashes {
+						if _, hit := allSuppSet[h]; hit {
+							suppressed = true
+							return nil
+						}
 					}
 				}
 			}
-			if suppressed {
-				break
-			}
-		}
-	}
-	odErr := odStmt.Err()
-	odStmt.Close()
-	if odErr != nil {
-		return true, fmt.Errorf("%w: scan object_deletions check: %v", ErrStore, odErr)
+			return nil
+		}); err != nil {
+		return true, fmt.Errorf("%w: query object_deletions: %v", ErrStore, err)
 	}
 	return suppressed, nil
 }
@@ -2289,12 +2057,6 @@ func obsSuppressionRefHash(obsID string) string {
 func addNonEmpty(dst map[string]struct{}, val string) {
 	if val != "" {
 		dst[val] = struct{}{}
-	}
-}
-
-func addNullCol(stmt *sqlite3.Stmt, col int, dst map[string]struct{}) {
-	if stmt.ColumnType(col) != sqlite3.NULL {
-		addNonEmpty(dst, stmt.ColumnText(col))
 	}
 }
 

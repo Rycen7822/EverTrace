@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
-
-	"github.com/ncruces/go-sqlite3"
+	"strings"
 
 	"evertrace/internal/config"
 	"evertrace/internal/llm"
@@ -562,30 +562,12 @@ func (s *Service) checkRefsAdmissionChunked(ctx context.Context, repoID model.Re
 	return nil
 }
 
-func repoIsBlockedInConn(conn *sqlite3.Conn, repoKey string) (bool, error) {
-	if repoKey == "" {
-		return true, nil
-	}
-	purged, err := repoIsPurged(conn, repoKey)
-	if err != nil || purged {
-		return purged, err
-	}
-	stmt, _, err := conn.Prepare(`SELECT user_disabled, trust_revoked FROM repositories WHERE repository_id = ?`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, repoKey)
-	if !stmt.Step() {
-		return false, stmt.Err()
-	}
-	return stmt.ColumnInt64(0) != 0 || stmt.ColumnInt64(1) != 0, nil
-}
-
 func checkRefsAdmissionInReader(r store.Reader, repoID model.RepositoryID, obsRefs []string) ([]string, error) {
-	conn := r.Conn()
 	targetKey := repoID.String()
-	blocked, err := repoIsBlockedInConn(conn, targetKey)
+	if targetKey == "" {
+		return nil, ErrBaseConflict
+	}
+	blocked, err := store.IsRepositoryBlocked(r, targetKey)
 	if err != nil {
 		return nil, err
 	}
@@ -596,108 +578,111 @@ func checkRefsAdmissionInReader(r store.Reader, repoID model.RepositoryID, obsRe
 		return nil, nil
 	}
 
-	resolvedSet := make(map[string]struct{}, len(obsRefs))
-	repoSet := make(map[string]struct{})
-	wtSet := make(map[string]struct{})
-	taskSet := make(map[string]struct{})
-	instSet := make(map[string]struct{})
-	sessSet := make(map[string]struct{})
+	// Fail closed on any ref that is not a valid obs:/src:/ev: reference.
+	for _, rawRef := range obsRefs {
+		if _, parseErr := model.ParseEvidenceCandidateRef(rawRef); parseErr == nil {
+			continue
+		}
+		if strings.HasPrefix(rawRef, "obs:") || strings.HasPrefix(rawRef, "src:") {
+			continue
+		}
+		return nil, ErrBaseConflict
+	}
 
-	stmt, _, err := conn.Prepare(`
-		SELECT sr.source_observation_id,
-		       sr.source_instance_id,
-		       sr.source_session_ref,
-		       sr.repository_id,
-		       sr.worktree_id,
-		       sr.task_id,
-		       CASE WHEN sr.suppression_ref_hash IS NOT NULL AND EXISTS (
-		           SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sr.suppression_ref_hash
-		       ) THEN 1 ELSE 0 END
-		FROM source_records sr
-		WHERE sr.source_observation_id = ? OR sr.source_receipt_id = ?
-		LIMIT 1
-	`)
+	scope, err := store.InspectSourceRefsScope(r, obsRefs, store.SourceRefsScopeOpts{
+		FailOnMissingObs: true,
+	})
 	if err != nil {
 		return nil, err
 	}
-	for _, rawRef := range obsRefs {
-		lookup := rawRef
-		if ev, parseErr := model.ParseEvidenceCandidateRef(rawRef); parseErr == nil {
-			lookup = ev.ObservationID.String()
-		}
-		stmt.BindText(1, lookup)
-		stmt.BindText(2, lookup)
-		if !stmt.Step() {
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return nil, stepErr
-			}
+	if scope.Blocked {
+		return nil, ErrBaseConflict
+	}
+
+	repoSet := make(map[string]struct{}, len(scope.Repos)+2)
+	wtSet := make(map[string]struct{}, len(scope.Worktrees)+2)
+	for _, rk := range scope.Repos {
+		if _, parseErr := model.ParseRepositoryID(rk); parseErr != nil {
 			return nil, ErrBaseConflict
 		}
-		obsID := stmt.ColumnText(0)
-		instID := stmt.ColumnText(1)
-		sessRef := stmt.ColumnText(2)
-		var srRepo, srWt, srTask string
-		if stmt.ColumnType(3) != sqlite3.NULL {
-			srRepo = stmt.ColumnText(3)
+		repoSet[rk] = struct{}{}
+	}
+	for _, wk := range scope.Worktrees {
+		wtSet[wk] = struct{}{}
+	}
+
+	// Also check source_key match for discovered source_session_ref values not in SourceInstanceIDs.
+	instSeen := make(map[string]struct{}, len(scope.SourceInstanceIDs))
+	for _, id := range scope.SourceInstanceIDs {
+		instSeen[id] = struct{}{}
+	}
+	var extraSessKeys []string
+	for _, sid := range scope.SessionIDs {
+		if _, seen := instSeen[sid]; !seen {
+			extraSessKeys = append(extraSessKeys, sid)
 		}
-		if stmt.ColumnType(4) != sqlite3.NULL {
-			srWt = stmt.ColumnText(4)
-		}
-		if stmt.ColumnType(5) != sqlite3.NULL {
-			srTask = stmt.ColumnText(5)
-		}
-		suppressed := stmt.ColumnInt64(6) != 0
-		if err := stmt.Reset(); err != nil {
-			stmt.Close()
+	}
+	if len(extraSessKeys) > 0 {
+		extraScope, err := store.InspectSourceRefsScope(r, nil, store.SourceRefsScopeOpts{
+			ExtraSourceInstanceIDs: extraSessKeys,
+		})
+		if err != nil {
 			return nil, err
 		}
-		if suppressed {
-			stmt.Close()
+		if extraScope.Blocked {
 			return nil, ErrBaseConflict
 		}
-		resolvedSet[obsID] = struct{}{}
-		if instID != "" {
-			instSet[instID] = struct{}{}
-		}
-		if sessRef != "" {
-			sessSet[sessRef] = struct{}{}
-		}
-		if srRepo != "" {
-			if _, parseErr := model.ParseRepositoryID(srRepo); parseErr != nil {
-				stmt.Close()
+		for _, rk := range extraScope.Repos {
+			if _, parseErr := model.ParseRepositoryID(rk); parseErr != nil {
 				return nil, ErrBaseConflict
 			}
-			repoSet[srRepo] = struct{}{}
+			repoSet[rk] = struct{}{}
 		}
-		if srWt != "" {
-			wtSet[srWt] = struct{}{}
+		for _, wk := range extraScope.Worktrees {
+			wtSet[wk] = struct{}{}
 		}
-		if srTask != "" {
-			taskSet[srTask] = struct{}{}
-		}
-	}
-	stmt.Close()
-
-	if err := checkAdmissionSessionsInConn(conn, instSet, sessSet, repoSet, wtSet); err != nil {
-		return nil, err
-	}
-	if err := collectAdmissionWorkstreamScopes(conn, taskSet, repoSet, wtSet); err != nil {
-		return nil, err
-	}
-	if err := collectAdmissionWorktreeRepos(conn, wtSet, repoSet); err != nil {
-		return nil, err
 	}
 
-	for rKey := range repoSet {
-		if rKey == targetKey {
+	// Resolve full 6-table task closure (workstreams, work_episodes, work_attempts,
+	// work_bindings, tasks.payload_json, worktrees).
+	if len(scope.Tasks) > 0 {
+		closures, err := store.ResolveTaskScopeClosures(r.Context(), r, scope.Tasks)
+		if err != nil {
+			return nil, err
+		}
+		for _, cl := range closures {
+			for _, rk := range cl.Repos {
+				repoSet[rk] = struct{}{}
+			}
+			for _, wk := range cl.Worktrees {
+				wtSet[wk] = struct{}{}
+			}
+		}
+	}
+	if len(wtSet) > 0 {
+		wtRepos, err := store.ResolveWorktreeReposBatch(r.Context(), r, slices.Sorted(maps.Keys(wtSet)))
+		if err != nil {
+			return nil, err
+		}
+		for _, repos := range wtRepos {
+			for _, rk := range repos {
+				repoSet[rk] = struct{}{}
+			}
+		}
+	}
+
+	var secondaryRepos []string
+	for _, rk := range slices.Sorted(maps.Keys(repoSet)) {
+		if rk == targetKey {
 			continue
 		}
-		if _, parseErr := model.ParseRepositoryID(rKey); parseErr != nil {
+		if _, parseErr := model.ParseRepositoryID(rk); parseErr != nil {
 			return nil, ErrBaseConflict
 		}
-		secBlocked, err := repoIsBlockedInConn(conn, rKey)
+		secondaryRepos = append(secondaryRepos, rk)
+	}
+	if len(secondaryRepos) > 0 {
+		secBlocked, err := store.AnyRepositoryBlocked(r, secondaryRepos)
 		if err != nil {
 			return nil, err
 		}
@@ -705,135 +690,7 @@ func checkRefsAdmissionInReader(r store.Reader, repoID model.RepositoryID, obsRe
 			return nil, ErrBaseConflict
 		}
 	}
-
-	resolved := make([]string, 0, len(resolvedSet))
-	for obsID := range resolvedSet {
-		resolved = append(resolved, obsID)
-	}
-	slices.Sort(resolved)
-	return resolved, nil
-}
-
-func checkAdmissionSessionsInConn(
-	conn *sqlite3.Conn,
-	instSet, sessSet, repoSet, wtSet map[string]struct{},
-) error {
-	queryByCol := func(col string, keys map[string]struct{}) error {
-		if len(keys) == 0 {
-			return nil
-		}
-		q := `SELECT body_state, access_decision, resolved_repository_id, resolved_worktree_id, ` +
-			`prospective_repository_id, prospective_worktree_id FROM sessions WHERE ` + col + ` = ?`
-		stmt, _, err := conn.Prepare(q)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		for k := range keys {
-			stmt.BindText(1, k)
-			for stmt.Step() {
-				bodyState := stmt.ColumnText(0)
-				var accDec string
-				if stmt.ColumnType(1) != sqlite3.NULL {
-					accDec = stmt.ColumnText(1)
-				}
-				if isDreamSessionBlocked(bodyState, accDec) {
-					return ErrBaseConflict
-				}
-				for _, idx := range []int{2, 4} {
-					if stmt.ColumnType(idx) != sqlite3.NULL {
-						if rKey := stmt.ColumnText(idx); rKey != "" {
-							repoSet[rKey] = struct{}{}
-						}
-					}
-				}
-				for _, idx := range []int{3, 5} {
-					if stmt.ColumnType(idx) != sqlite3.NULL {
-						if wKey := stmt.ColumnText(idx); wKey != "" {
-							wtSet[wKey] = struct{}{}
-						}
-					}
-				}
-			}
-			if stepErr := stmt.Err(); stepErr != nil {
-				return stepErr
-			}
-			if err := stmt.Reset(); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	if err := queryByCol("source_key", instSet); err != nil {
-		return err
-	}
-	if err := queryByCol("source_instance_id", instSet); err != nil {
-		return err
-	}
-	if err := queryByCol("session_id", sessSet); err != nil {
-		return err
-	}
-	return queryByCol("source_key", sessSet)
-}
-
-func collectAdmissionWorkstreamScopes(conn *sqlite3.Conn, taskSet, repoSet, wtSet map[string]struct{}) error {
-	if len(taskSet) == 0 {
-		return nil
-	}
-	stmt, _, err := conn.Prepare(`SELECT repository_id, worktree_id FROM workstreams WHERE task_id = ?`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for taskID := range taskSet {
-		stmt.BindText(1, taskID)
-		for stmt.Step() {
-			if stmt.ColumnType(0) != sqlite3.NULL {
-				if rKey := stmt.ColumnText(0); rKey != "" {
-					repoSet[rKey] = struct{}{}
-				}
-			}
-			if stmt.ColumnType(1) != sqlite3.NULL {
-				if wKey := stmt.ColumnText(1); wKey != "" {
-					wtSet[wKey] = struct{}{}
-				}
-			}
-		}
-		if stepErr := stmt.Err(); stepErr != nil {
-			return stepErr
-		}
-		if err := stmt.Reset(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func collectAdmissionWorktreeRepos(conn *sqlite3.Conn, wtSet, repoSet map[string]struct{}) error {
-	if len(wtSet) == 0 {
-		return nil
-	}
-	stmt, _, err := conn.Prepare(`SELECT repository_id FROM worktrees WHERE worktree_id = ?`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for wtID := range wtSet {
-		stmt.BindText(1, wtID)
-		for stmt.Step() {
-			if rKey := stmt.ColumnText(0); rKey != "" {
-				repoSet[rKey] = struct{}{}
-			}
-		}
-		if stepErr := stmt.Err(); stepErr != nil {
-			return stepErr
-		}
-		if err := stmt.Reset(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return scope.ObservationIDs, nil
 }
 
 func classifyProviderCallErr(repoID model.RepositoryID, stage string, err error) error {

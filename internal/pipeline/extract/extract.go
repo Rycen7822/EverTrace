@@ -1014,7 +1014,8 @@ func loadSemanticDigestsMap(r store.Reader) (map[model.SemanticDigestID]model.Se
 	rows, err := loadJSONRows[model.SemanticDigest](r, `
 		SELECT d.payload_json
 		FROM semantic_digests d
-		WHERE d.repository_id IS NULL
+		WHERE d.status = 'llm_enriched'
+		  AND (d.repository_id IS NULL
 		   OR (
 		     NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
 		     AND NOT EXISTS (
@@ -1022,7 +1023,7 @@ func loadSemanticDigestsMap(r store.Reader) (map[model.SemanticDigestID]model.Se
 		       WHERE r.repository_id = d.repository_id
 		         AND (r.user_disabled = 1 OR r.trust_revoked = 1)
 		     )
-		   )
+		   ))
 	`)
 	if err != nil {
 		return nil, err

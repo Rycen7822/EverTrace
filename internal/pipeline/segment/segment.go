@@ -767,7 +767,7 @@ func ExecuteJob(
 		}
 		var blocked bool
 		err := st.WithReadTx(admitCtx, func(rx *store.ReadTx) error {
-			b, err := IsRepositoryBlockedInDB(rx.Conn(), buf.RepositoryID.String())
+			b, err := store.IsRepositoryBlocked(rx, buf.RepositoryID.String())
 			if err != nil || b {
 				blocked = b
 				return err
@@ -882,7 +882,7 @@ func ExecuteJob(
 			writeStale = true
 			return nil
 		}
-		blocked, err := IsRepositoryBlockedInDB(tx.Conn(), buf.RepositoryID.String())
+		blocked, err := store.IsRepositoryBlocked(tx, buf.RepositoryID.String())
 		if err != nil {
 			return err
 		}
