@@ -32,8 +32,6 @@ const (
 
 	MaxBatchItems = 256
 
-	MaxPendingReturns = ipc.MaxPendingMcpReturns
-
 	MaxToolDefinitionBytes = 1_000
 
 	OnlyMCPModeMessage = "evertrace-mcp only accepts evertrace --mcp (no other CLI mode)"

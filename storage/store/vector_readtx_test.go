@@ -60,7 +60,7 @@ func TestStoreWithReadTxHydratesAndCachesSQ8Arena(t *testing.T) {
 	}
 
 	st := vecIdx.Stats()
-	if !st.Loaded || st.DocCount != 2 || st.ArenaBytes <= 0 || st.Model != "embed-v1" || st.Dimension != 4 {
+	if !st.Loaded || st.DocCount != 2 || st.ArenaBytes <= 0 || st.Model != "embed-v1" || st.Dimension != 4 || st.Loads != 1 {
 		t.Fatalf("ReadTx.SearchVectors failed to hydrate SQ8Index arena: %+v", st)
 	}
 
@@ -107,8 +107,8 @@ func TestStoreWithReadTxHydratesAndCachesSQ8Arena(t *testing.T) {
 	for err := range errCh {
 		t.Fatalf("concurrent WithReadTx search error: %v", err)
 	}
-	if st := vecIdx.Stats(); !st.Loaded || st.DocCount != 2 {
-		t.Fatalf("expected hydrated arena after concurrent reads, got %+v", st)
+	if st := vecIdx.Stats(); !st.Loaded || st.DocCount != 2 || st.Loads != 1 {
+		t.Fatalf("expected reused hydrated arena with exactly 1 load after sequential+concurrent reads, got %+v", st)
 	}
 }
 
@@ -308,7 +308,7 @@ func TestStoreOldPinnedReadTxRacingWithWriteTxNeverClobbersArena(t *testing.T) {
 
 	<-pinnedB
 	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
-		return vecIdx.DeleteTx(ctx, tx.Conn(), []string{"doc:del2"})
+		return tx.DeleteSearchDoc("doc:del2")
 	}); err != nil {
 		close(resumeB)
 		t.Fatalf("Case B WriteTx delete: %v", err)

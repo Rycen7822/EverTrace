@@ -13,11 +13,6 @@ const (
 	ObjectDeletionLedgerSchemaVersion uint16 = 1
 	MaxDeletedRevisions                      = 256
 	MaxSuppressionRefs                       = 512
-
-	FutureCueFieldRegistryVersion uint32 = 1
-	FutureCueCompilerVersion      uint32 = 1
-	MaxRecallRefs                        = 32
-	MaxRecallText                        = 512
 )
 
 type ObjectDeletionTarget struct {

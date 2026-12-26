@@ -320,7 +320,7 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
 			"[session_import]\nauto_track_active = true\nopt_in_only = false\n"+
 			"max_body_import_mib_per_run = 64\nexclude_paths = [%q]\n\n"+
-			"[procedure]\ninclude_probationary = false\nstable_min_outcome_supported = 5\n\n"+
+			"[procedure]\ninclude_probationary = false\n\n"+
 			"[global_promotion]\natom = \"full_auto\"\nprocedure = \"manual\"\ncore_membership = \"full_auto\"\n",
 		env.dataDir, wsA,
 	)
@@ -365,7 +365,7 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
 			"[session_import]\nauto_track_active = false\nopt_in_only = true\n"+
 			"max_body_import_mib_per_run = 192\nexclude_paths = [%q]\n\n"+
-			"[procedure]\ninclude_probationary = true\nstable_min_outcome_supported = 7\n\n"+
+			"[procedure]\ninclude_probationary = true\n\n"+
 			"[global_promotion]\natom = \"manual\"\nprocedure = \"full_auto\"\ncore_membership = \"semi_auto\"\n",
 		env.dataDir, wsB,
 	)

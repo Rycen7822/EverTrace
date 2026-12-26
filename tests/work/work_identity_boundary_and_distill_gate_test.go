@@ -87,7 +87,6 @@ func TestDecoupledDigestHasDistillationSignal24281f95VsAtomReconcile(t *testing.
 				ConfirmationWatermark: uint64(i * 10),
 				SessionIDs:            codec.NonNilSlice[string]{"sess-24281f95"},
 				SemanticDigestRefs:    codec.NonNilSlice[string]{digID.String()},
-				CaptureSummary:        model.DefaultCaptureSummary(),
 				SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obsID},
 			}
 

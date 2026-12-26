@@ -136,9 +136,6 @@ type SnapshotOptions struct {
 	RecoveryGate               wire.RecoveryGateMode
 	RecoveryAdapterManifestID  string
 	RecoveryPreflightTimeoutMs uint32
-	RecallCueGate              wire.RecallCueGateMode
-	RecallCueAdapterManifestID string
-	RecallCues                 []wire.RecallCueSnapshot
 	ConfigHashByte             byte
 }
 
@@ -155,10 +152,6 @@ func (e *TestEnv) PublishSnapshot(t testing.TB, opts SnapshotOptions) *wire.Runt
 	recManifest := opts.RecoveryAdapterManifestID
 	if opts.RecoveryGate == wire.RecoveryGateActive && recManifest == "" {
 		recManifest = "native-hook-v1-generation-1"
-	}
-	cueManifest := opts.RecallCueAdapterManifestID
-	if opts.RecallCueGate == wire.RecallCueGateActive && cueManifest == "" {
-		cueManifest = "native-hook-v1-generation-1"
 	}
 	hashByte := opts.ConfigHashByte
 	if hashByte == 0 {
@@ -179,23 +172,18 @@ func (e *TestEnv) PublishSnapshot(t testing.TB, opts SnapshotOptions) *wire.Runt
 			EmergencySlots:     2,
 		},
 		wire.RecoverySnapshotSettings{
-			Gate:                       opts.RecoveryGate,
-			PreflightTimeoutMs:         timeoutMs,
-			EffectiveConfigHash:        cfgHash,
-			AdapterManifestID:          recManifest,
-			ClassifierRevision:         1,
-			MaxBundleBytes:             4 << 20,
-			MaxUntrackedFileBytes:      1 << 20,
-			MaxUntrackedTotalBytes:     2 << 20,
-			RecallCueGate:              opts.RecallCueGate,
-			RecallCueAdapterManifestID: cueManifest,
+			Gate:                   opts.RecoveryGate,
+			PreflightTimeoutMs:     timeoutMs,
+			EffectiveConfigHash:    cfgHash,
+			AdapterManifestID:      recManifest,
+			ClassifierRevision:     1,
+			MaxBundleBytes:         4 << 20,
+			MaxUntrackedFileBytes:  1 << 20,
+			MaxUntrackedTotalBytes: 2 << 20,
 		},
 	)
 	if err != nil {
 		t.Fatalf("testkit.PublishSnapshot: ForDataDir: %v", err)
-	}
-	if len(opts.RecallCues) > 0 {
-		snap.RecallCues = append([]wire.RecallCueSnapshot(nil), opts.RecallCues...)
 	}
 	if err := snap.Publish(e.SnapshotPath); err != nil {
 		t.Fatalf("testkit.PublishSnapshot: Publish(%s): %v", e.SnapshotPath, err)

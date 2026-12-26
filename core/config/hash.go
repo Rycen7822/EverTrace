@@ -174,7 +174,6 @@ func canonicalValue(cfg *ConfigFile) (canonical.Value, error) {
 		)),
 		canonical.Entry("procedure", canonical.Map(
 			canonical.Entry("include_probationary", canonical.Bool(cfg.Procedure.IncludeProbationary)),
-			canonical.Entry("stable_min_outcome_supported", canonical.Uint64(uint64(cfg.Procedure.StableMinOutcomeSupported))),
 		)),
 		canonical.Entry("global_promotion", canonical.Map(
 			canonical.Entry("atom", canonical.String(string(cfg.GlobalPromotion.Atom))),

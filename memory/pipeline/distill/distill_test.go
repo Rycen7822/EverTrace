@@ -185,37 +185,15 @@ func seedSignalDigest(
 			AcceptanceBoundary:      "verified",
 			ExpectedStateTransition: "done",
 		},
-		LifecycleStatus:                model.EpisodeClosed,
-		BoundaryStatus:                 model.BoundaryConfirmed,
-		SourceWatermark:                1,
-		SemanticWatermark:              1,
-		ConfirmationWatermark:          1,
-		CaptureWatermark:               1,
-		SessionIDs:                     codec.NonNilSlice[string]{"s1"},
-		ExecutionLaneIDs:               codec.NonNilSlice[model.ExecutionLaneID]{},
-		AttemptIDs:                     codec.NonNilSlice[model.AttemptID]{},
-		CompetingAttemptGroupIDs:       codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-		OperationBurstRefs:             codec.NonNilSlice[model.OperationBurstID]{},
-		WorktreeTransitionRefs:         codec.NonNilSlice[model.WorktreeTransitionID]{},
-		FailedAttemptIDs:               codec.NonNilSlice[model.AttemptID]{},
-		InterruptedAttemptIDs:          codec.NonNilSlice[model.AttemptID]{},
-		ReturnedButUnselectedAttemptID: codec.NonNilSlice[model.AttemptID]{},
-		SelectedAttemptIDs:             codec.NonNilSlice[model.AttemptID]{},
-		FailureRefs:                    codec.NonNilSlice[string]{},
-		InterruptionRefs:               codec.NonNilSlice[string]{},
-		CompletedOutcomeRefs:           codec.NonNilSlice[string]{},
-		SelectedOutcomeRefs:            codec.NonNilSlice[string]{},
-		VerificationRefs:               codec.NonNilSlice[string]{},
-		OpenLoops:                      codec.NonNilSlice[string]{},
-		CheckpointRefs:                 codec.NonNilSlice[string]{},
-		CaptureReceiptRevisionIDs:      codec.NonNilSlice[model.CaptureReceiptID]{},
-		CaptureGapRefs:                 codec.NonNilSlice[string]{},
-		CaptureOutageRefs:              codec.NonNilSlice[model.CaptureOutageIntervalID]{},
-		CaptureSummary:                 model.DefaultCaptureSummary(),
-		SegmentationCorrectionRefs:     codec.NonNilSlice[model.RevisionID]{},
-		WorkArtifactRefs:               codec.NonNilSlice[model.WorkArtifactID]{},
-		SemanticDigestRefs:             codec.NonNilSlice[string]{digID.String()},
-		SourceObservationRefs:          codec.NonNilSlice[model.SourceObservationID]{},
+		LifecycleStatus:       model.EpisodeClosed,
+		BoundaryStatus:        model.BoundaryConfirmed,
+		SourceWatermark:       1,
+		SemanticWatermark:     1,
+		ConfirmationWatermark: 1,
+		SessionIDs:            codec.NonNilSlice[string]{"s1"},
+		OpenLoops:             codec.NonNilSlice[string]{},
+		SemanticDigestRefs:    codec.NonNilSlice[string]{digID.String()},
+		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{},
 	}
 
 	epID := ep.EpisodeID
@@ -712,21 +690,16 @@ func TestDistillAddUpdateSkipGuardsCollapseAndPerOp256Refs(t *testing.T) {
 
 		pSingle := sampleProcedureContent("Single Digest SOP")
 		pFailOnly := sampleProcedureContent("Failure Only SOP")
-		pWithAlign := sampleProcedureContent("With Stage Alignment")
-		pWithAlign.StageAlignment = &model.ProcedureStageAlignment{
-			Main: codec.NonNilSlice[model.ProcedureStepAlignment]{},
-		}
 		badOps := []llm.ProcedureDistillationOp{
 			{Action: llm.DistillActionAdd, SupportingDigests: []string{d1.SemanticDigestID.String()}, SupportingRefs: []string{obs1}, Procedure: &pSingle},
 			{Action: llm.DistillActionAdd, SupportingDigests: []string{dF1.SemanticDigestID.String(), dF2.SemanticDigestID.String()}, SupportingRefs: []string{obs3, obs4}, Procedure: &pFailOnly},
-			{Action: llm.DistillActionAdd, SupportingDigests: []string{d1.SemanticDigestID.String(), d2.SemanticDigestID.String()}, SupportingRefs: []string{obs1, obs2}, Procedure: &pWithAlign},
 		}
 		applied, _, err := distill.ApplyDistillationOps(em, repo, badOps, map[string]distill.ExistingProcedureEntry{}, digestMap, newIDs, 25_000)
 		if err != nil {
 			return err
 		}
 		if applied != 0 {
-			t.Fatalf("expected all 3 invalid Add ops blocked, got applied=%d", applied)
+			t.Fatalf("expected all 2 invalid Add ops blocked, got applied=%d", applied)
 		}
 		return nil
 	}); err != nil {

@@ -61,10 +61,6 @@ func Validate(cfg *ConfigFile) error {
 		return err
 	}
 
-	if err := rangeU64(uint64(cfg.Procedure.StableMinOutcomeSupported), 3, 256, "procedure.stable_min_outcome_supported"); err != nil {
-		return err
-	}
-
 	if !cfg.GlobalPromotion.Atom.Valid() {
 		return fieldError(ErrInvalidField, "global_promotion.atom")
 	}

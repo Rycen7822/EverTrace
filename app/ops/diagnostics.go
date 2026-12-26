@@ -449,7 +449,7 @@ func (s *Service) collectDiagStoreStats(ctx context.Context, observedAtUS int64,
 
 func diagCountObjectRows(rx *store.ReadTx) (uint64, error) {
 	tables := []string{
-		"repositories", "worktrees", "worktree_snapshots", "worktree_transitions",
+		"repositories", "worktrees", "worktree_snapshots",
 		"capability_inventories", "sessions", "source_records", "tasks",
 		"workstreams", "work_episodes", "work_bindings", "recovery_bundles",
 		"semantic_digests", "derivation_runs", "atoms", "procedures",

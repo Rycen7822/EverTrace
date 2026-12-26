@@ -265,13 +265,6 @@ func applyRepositoryPurgeInConn(
 	if err := deleteByIn(conn, "worktree_snapshots", "worktree_id", worktreeIDs); err != nil {
 		return nil, err
 	}
-	if err := forEachChunk(worktreeIDs, 128, func(chunk []string) error {
-		ph := placeholders(len(chunk))
-		wArgs := append(stringsToAny(chunk), stringsToAny(chunk)...)
-		return execSQL(conn, `DELETE FROM worktree_transitions WHERE from_worktree_id IN (`+ph+`) OR to_worktree_id IN (`+ph+`)`, wArgs...)
-	}); err != nil {
-		return nil, err
-	}
 
 	if err := deleteByIn(conn, "sessions", "source_key", sessionKeys); err != nil {
 		return nil, err

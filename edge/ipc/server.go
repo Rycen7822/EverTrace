@@ -4,7 +4,6 @@ package ipc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
 	"path/filepath"
@@ -22,11 +21,6 @@ type PeerCredentials struct {
 	GID uint32
 }
 
-type PendingMcpReturn struct {
-	RequestID   model.RequestID
-	RevisionIDs []model.RevisionID
-}
-
 type ConnContext struct {
 	ConnID      uint64
 	ClientKind  ClientKind
@@ -34,19 +28,16 @@ type ConnContext struct {
 	MaxFrame    uint32
 	PeerCred    *PeerCredentials
 	VerifiedWeb bool
-	McpReturned *PendingMcpReturn
 }
 
 type CommandHandler interface {
 	HandleCommand(ctx context.Context, cc *ConnContext, reqID model.RequestID, cmd Command) (Response, error)
-	OnMcpReturned(ctx context.Context, cc *ConnContext, reqID model.RequestID, originalReqID model.RequestID, revs []model.RevisionID) error
 	OnWebLease(ctx context.Context, cc *ConnContext, req WebLeaseCommand, release <-chan struct{}) (WebLeaseReadyResponse, error)
 }
 
 type Handlers struct {
-	Handle    func(ctx context.Context, cc *ConnContext, reqID model.RequestID, cmd Command) (Response, error)
-	McpReturn func(ctx context.Context, cc *ConnContext, reqID model.RequestID, originalReqID model.RequestID, revs []model.RevisionID) error
-	WebLease  func(ctx context.Context, cc *ConnContext, req WebLeaseCommand, release <-chan struct{}) (WebLeaseReadyResponse, error)
+	Handle   func(ctx context.Context, cc *ConnContext, reqID model.RequestID, cmd Command) (Response, error)
+	WebLease func(ctx context.Context, cc *ConnContext, req WebLeaseCommand, release <-chan struct{}) (WebLeaseReadyResponse, error)
 }
 
 func (h Handlers) HandleCommand(ctx context.Context, cc *ConnContext, reqID model.RequestID, cmd Command) (Response, error) {
@@ -54,13 +45,6 @@ func (h Handlers) HandleCommand(ctx context.Context, cc *ConnContext, reqID mode
 		return Response{}, model.NewError(model.ErrorInternal, "command handler not configured")
 	}
 	return h.Handle(ctx, cc, reqID, cmd)
-}
-
-func (h Handlers) OnMcpReturned(ctx context.Context, cc *ConnContext, reqID model.RequestID, originalReqID model.RequestID, revs []model.RevisionID) error {
-	if h.McpReturn == nil {
-		return nil
-	}
-	return h.McpReturn(ctx, cc, reqID, originalReqID, revs)
 }
 
 func (h Handlers) OnWebLease(ctx context.Context, cc *ConnContext, req WebLeaseCommand, release <-chan struct{}) (WebLeaseReadyResponse, error) {
@@ -330,8 +314,6 @@ func (s *LocalServer) handleConnection(
 		VerifiedWeb: verifiedWeb,
 	}
 
-	var pendingMcp []PendingMcpReturn
-
 	for {
 		var msg ClientEnvelope
 		var readErr error
@@ -379,48 +361,6 @@ func (s *LocalServer) handleConnection(
 			return
 		}
 
-		if cmd.Kind == CommandMcpReturned {
-			origID := cmd.McpReturned.RequestID
-			idx := findPendingMcpReturn(pendingMcp, origID)
-			if cc.ClientKind != ClientMCP || idx < 0 {
-				if err := s.sendWireError(conn, model.ErrorUntrusted, &reqID, int(negotiatedMax)); err != nil {
-					return
-				}
-				continue
-			}
-			entry := pendingMcp[idx]
-			pendingMcp = append(pendingMcp[:idx], pendingMcp[idx+1:]...)
-			cc.McpReturned = &entry
-
-			if err := handler.OnMcpReturned(shutdownCtx, &cc, reqID, entry.RequestID, entry.RevisionIDs); err != nil {
-				code, ok := ErrorCodeOf(err)
-				if !ok {
-					code = model.ErrorInternal
-				}
-				if wErr := s.sendWireError(conn, code, &reqID, int(negotiatedMax)); wErr != nil {
-					return
-				}
-				continue
-			}
-			respEnv := ServerEnvelope{
-				Kind: ServerEnvelopeResponse,
-				Response: &ResponseEnvelope{
-					RequestID: reqID,
-					Response:  Response{Kind: ResponseMcpReturned},
-				},
-			}
-			if err := WriteFrameDeadline(conn, respEnv, int(negotiatedMax), s.options.FrameTimeout); err != nil {
-				return
-			}
-			continue
-		}
-
-		if cmd.Kind != CommandMcpCall {
-			pendingMcp = pendingMcp[:0]
-		}
-
-		isMcpSearch := cmd.Kind == CommandMcpCall && cmd.McpCall.Input.Action == model.McpActionSearch
-
 		var (
 			resp       Response
 			handlerErr error
@@ -449,11 +389,6 @@ func (s *LocalServer) handleConnection(
 			continue
 		}
 
-		var queuedReturn *PendingMcpReturn
-		if isMcpSearch {
-			queuedReturn = ExtractPendingMcpReturn(reqID, resp)
-		}
-
 		respEnv := ServerEnvelope{
 			Kind: ServerEnvelopeResponse,
 			Response: &ResponseEnvelope{
@@ -469,12 +404,6 @@ func (s *LocalServer) handleConnection(
 		}
 		if err := WriteFrameDeadline(conn, respEnv, int(negotiatedMax), s.options.FrameTimeout); err != nil {
 			return
-		}
-		if queuedReturn != nil {
-			if len(pendingMcp) >= MaxPendingMcpReturns {
-				pendingMcp = append(pendingMcp[:0], pendingMcp[1:]...)
-			}
-			pendingMcp = append(pendingMcp, *queuedReturn)
 		}
 	}
 }
@@ -700,59 +629,4 @@ func (s *LocalServer) sendServerStopping(conn *net.UnixConn, maxFrame int) error
 		},
 	}
 	return WriteFrameDeadline(conn, env, maxFrame, s.options.FrameTimeout)
-}
-
-func findPendingMcpReturn(queue []PendingMcpReturn, reqID model.RequestID) int {
-	for i := range queue {
-		if queue[i].RequestID == reqID {
-			return i
-		}
-	}
-	return -1
-}
-
-func IsTrackedProcedureCard(card McpItem) bool {
-	if card.Text == nil || *card.Text == "" {
-		return false
-	}
-	var probe struct {
-		UsageTracked bool `json:"usage_tracked"`
-	}
-	if err := json.Unmarshal([]byte(*card.Text), &probe); err != nil {
-		return false
-	}
-	return probe.UsageTracked
-}
-
-func ExtractPendingMcpReturn(reqID model.RequestID, resp Response) *PendingMcpReturn {
-	if resp.Kind != ResponseMcpResult || resp.McpResult == nil {
-		return nil
-	}
-	env := resp.McpResult
-	if env.RequestID != reqID || len(env.Items.Procedures) == 0 || len(env.Items.Procedures) > 2 {
-		return nil
-	}
-	revs := make([]model.RevisionID, 0, len(env.Items.Procedures))
-	seen := make(map[model.RevisionID]struct{}, len(env.Items.Procedures))
-	for _, proc := range env.Items.Procedures {
-		if !IsTrackedProcedureCard(proc) || proc.ObjectRevisionRef == nil {
-			continue
-		}
-		rev, err := model.ParseRevisionID(*proc.ObjectRevisionRef)
-		if err != nil {
-			continue
-		}
-		if _, dup := seen[rev]; dup {
-			continue
-		}
-		seen[rev] = struct{}{}
-		revs = append(revs, rev)
-	}
-	if len(revs) == 0 || len(revs) > 2 {
-		return nil
-	}
-	return &PendingMcpReturn{
-		RequestID:   reqID,
-		RevisionIDs: revs,
-	}
 }

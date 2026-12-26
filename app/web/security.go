@@ -504,11 +504,6 @@ func validBoundedText(v any, maxBytes int) bool {
 	return true
 }
 
-func validUsageCursor(v any) bool {
-	s, ok := v.(string)
-	return ok && len(s) == 128 && isLowerHex(s)
-}
-
 func parseFrontier(v any, optional, positive bool) (*uint64, error) {
 	if v == nil {
 		if optional {

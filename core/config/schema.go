@@ -73,8 +73,7 @@ type DreamingConfig struct {
 }
 
 type ProcedureConfig struct {
-	IncludeProbationary       bool   `toml:"include_probationary"`
-	StableMinOutcomeSupported uint32 `toml:"stable_min_outcome_supported"`
+	IncludeProbationary bool `toml:"include_probationary"`
 }
 
 type GlobalPromotionConfig struct {
@@ -591,8 +590,7 @@ func DefaultConfig() ConfigFile {
 			ForgettingWeakRefreshMaxStreak:       3,
 		},
 		Procedure: ProcedureConfig{
-			IncludeProbationary:       true,
-			StableMinOutcomeSupported: 3,
+			IncludeProbationary: true,
 		},
 		GlobalPromotion: GlobalPromotionConfig{
 			Atom:           PromotionSemiAuto,

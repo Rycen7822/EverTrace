@@ -372,26 +372,15 @@ func TestMcpStdio20250326SupportsJSONRPCBatchesAnd256Cap(t *testing.T) {
 }
 
 func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.T) {
-	badWire := fmt.Sprintf(`{"kind":"mcp_returned","body":{"request_id":%q,"revisions":[]}}`, model.NewRequestID().String())
-	var badCmd ipc.Command
-	if err := codec.UnmarshalStrict([]byte(badWire), &badCmd); err == nil {
-		t.Fatal("wire protocol unexpectedly accepted client-supplied revisions inside mcp_returned")
-	}
-
 	bins := testkit.BuildBinaries(t)
 	for _, target := range []string{"evertrace", "evertrace-mcp"} {
 		t.Run(target, func(t *testing.T) {
 			bin := bins.Require(t, target)
 			env := testkit.NewEnv(t)
 
-			type confirmEntry struct {
-				connID uint64
-				reqID  model.RequestID
-			}
 			var (
 				mu            sync.Mutex
 				connectionIDs []uint64
-				confirmations []confirmEntry
 			)
 
 			env.StartMockUDS(t, "s20-test", ipc.Handlers{
@@ -435,27 +424,6 @@ func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.
 						return ipc.Response{}, model.NewError(model.ErrorInternal, fmt.Sprintf("unexpected envelope size %d", len(encoded)))
 					}
 					return ipc.Response{Kind: ipc.ResponseMcpResult, McpResult: envelope}, nil
-				},
-				McpReturn: func(_ context.Context, cc *ipc.ConnContext, _ model.RequestID, origReqID model.RequestID, revs []model.RevisionID) error {
-					if cc.McpReturned == nil || cc.McpReturned.RequestID != origReqID {
-						return model.NewError(model.ErrorInternal, "missing server-owned mcp_returned association")
-					}
-					if len(revs) < 1 || len(revs) > 2 {
-						return model.NewError(model.ErrorInternal, "unexpected revisions count")
-					}
-					allRev2 := true
-					for _, r := range revs {
-						if r.String() != mcpStdioRev2 {
-							allRev2 = false
-						}
-					}
-					if allRev2 {
-						return nil
-					}
-					mu.Lock()
-					confirmations = append(confirmations, confirmEntry{connID: cc.ConnID, reqID: origReqID})
-					mu.Unlock()
-					return nil
 				},
 			})
 
@@ -504,10 +472,6 @@ func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.
 				mu.Unlock()
 				t.Fatalf("expected 1 persistent UDS connection, got connIDs=%v", connectionIDs)
 			}
-			if len(confirmations) != 1 || confirmations[0].connID != connectionIDs[0] {
-				mu.Unlock()
-				t.Fatalf("expected 1 confirmation on conn %d, got %+v", connectionIDs[0], confirmations)
-			}
 			mu.Unlock()
 
 			cmd := exec.Command(bin, "--config", env.ConfigPath, "--mcp")
@@ -549,373 +513,11 @@ func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.
 			}
 			mu.Lock()
 			gotCalls := len(connectionIDs)
-			gotConfirms := len(confirmations)
 			mu.Unlock()
 			if gotCalls != 4 {
 				t.Fatalf("expected broken-pipe call to reach UDS (total 4), got %d", gotCalls)
 			}
-			if gotConfirms != 1 {
-				t.Fatalf("broken stdout pipe MUST NOT advance McpReturned (want 1, got %d)", gotConfirms)
-			}
-
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			first, err := ipc.Connect(ctx, env.SocketPath, "s25-return", ipc.ClientMCP, 2*time.Second)
-			if err != nil {
-				t.Fatalf("connect first: %v", err)
-			}
-			defer first.Close()
-			sentID := model.NewRequestID()
-			if _, err := first.Call(ctx, sentID, ipc.Command{
-				Kind: ipc.CommandMcpCall,
-				McpCall: &ipc.McpCallCommand{
-					Input: model.McpToolInput{
-						Action:    model.McpActionSearch,
-						Workspace: mcpStdioWS,
-						Input:     "needle",
-						Refs:      codec.NonNilSlice[string]{},
-					},
-					ClientCwd: env.Root,
-				},
-			}); err != nil {
-				t.Fatalf("first McpCall: %v", err)
-			}
-
-			other, err := ipc.Connect(ctx, env.SocketPath, "s25-return", ipc.ClientMCP, 2*time.Second)
-			if err != nil {
-				t.Fatalf("connect other: %v", err)
-			}
-			defer other.Close()
-
-			if _, err := other.Call(ctx, model.NewRequestID(), ipc.Command{
-				Kind:        ipc.CommandMcpReturned,
-				McpReturned: &ipc.McpReturnedCommand{RequestID: sentID},
-			}); err == nil {
-				t.Fatal("cross-connection McpReturned must be rejected")
-			}
-			if _, err := first.Call(ctx, model.NewRequestID(), ipc.Command{
-				Kind:        ipc.CommandMcpReturned,
-				McpReturned: &ipc.McpReturnedCommand{RequestID: model.NewRequestID()},
-			}); err == nil {
-				t.Fatal("unknown request_id McpReturned must be rejected")
-			}
-			mu.Lock()
-			if len(confirmations) != 1 {
-				mu.Unlock()
-				t.Fatalf("rejected McpReturned altered confirmations: %d", len(confirmations))
-			}
-			mu.Unlock()
-
-			resp, err := first.Call(ctx, model.NewRequestID(), ipc.Command{
-				Kind:        ipc.CommandMcpReturned,
-				McpReturned: &ipc.McpReturnedCommand{RequestID: sentID},
-			})
-			if err != nil || resp.Kind != ipc.ResponseMcpReturned {
-				t.Fatalf("valid McpReturned failed: resp=%+v err=%v", resp, err)
-			}
-			if _, err := first.Call(ctx, model.NewRequestID(), ipc.Command{
-				Kind:        ipc.CommandMcpReturned,
-				McpReturned: &ipc.McpReturnedCommand{RequestID: sentID},
-			}); err == nil {
-				t.Fatal("duplicate McpReturned must be rejected")
-			}
-			mu.Lock()
-			if len(confirmations) != 2 {
-				mu.Unlock()
-				t.Fatalf("expected 2 total confirmations, got %d", len(confirmations))
-			}
-			mu.Unlock()
 		})
-	}
-}
-
-type mcpStdioBatchConfirm struct {
-	connID uint64
-	rev    string
-}
-
-func mcpStdioRunBatchConfirmCase(t *testing.T, label string, objectRef *string, batch []any) []mcpStdioBatchConfirm {
-	t.Helper()
-	bins := testkit.BuildBinaries(t)
-	mcpBin := bins.Require(t, "evertrace-mcp")
-	env := testkit.NewEnv(t)
-
-	var (
-		mu       sync.Mutex
-		confirms []mcpStdioBatchConfirm
-	)
-	env.StartMockUDS(t, label, ipc.Handlers{
-		Handle: func(_ context.Context, _ *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
-			if cmd.Kind != ipc.CommandMcpCall || cmd.McpCall == nil {
-				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected command")
-			}
-			call := cmd.McpCall
-			var procs []ipc.McpItem
-			if call.Input.Action == model.McpActionSearch {
-				procs = []ipc.McpItem{
-					mcpStdioProcedureItem(objectRef, mcpStdioRevForInput(call.Input.Input), call.Input.Input),
-				}
-			}
-			return ipc.Response{
-				Kind:      ipc.ResponseMcpResult,
-				McpResult: mcpStdioOKEnvelope(reqID, call.Input.Workspace, procs, nil),
-			}, nil
-		},
-		McpReturn: func(_ context.Context, cc *ipc.ConnContext, _ model.RequestID, origReqID model.RequestID, revs []model.RevisionID) error {
-			if cc.McpReturned == nil || cc.McpReturned.RequestID != origReqID || len(revs) == 0 {
-				return model.NewError(model.ErrorInternal, "pending batch return missing")
-			}
-			mu.Lock()
-			confirms = append(confirms, mcpStdioBatchConfirm{connID: cc.ConnID, rev: revs[0].String()})
-			mu.Unlock()
-			return nil
-		},
-	})
-
-	payload := mcpStdioFormatLines(t, []any{
-		mcpStdioJSONRPCInit("2025-03-26", "agy"),
-		mcpStdioJSONRPCInitialized(),
-		batch,
-	})
-	msgs := mcpStdioRunBatchLines(t, mcpBin, env.ConfigPath, env.Root, env.HomeDir, payload)
-	if len(msgs) != 2 {
-		t.Fatalf("expected 2 lines, got %d", len(msgs))
-	}
-	if arr := mcpStdioAsSlice(t, msgs[1]); len(arr) != len(batch) {
-		t.Fatalf("batch resp len=%d, want %d", len(arr), len(batch))
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	return append([]mcpStdioBatchConfirm(nil), confirms...)
-}
-
-func TestMcpStdioBatchConfirmsEveryProcedureBearingSearch(t *testing.T) {
-	confirmed := mcpStdioRunBatchConfirmCase(t, "batch-ack", nil, []any{
-		mcpStdioJSONRPCToolCall(2, "search", "first", nil),
-		mcpStdioJSONRPCToolCall(3, "get", "atom:a", []string{"atom:a"}),
-		mcpStdioJSONRPCToolCall(4, "search", "second", nil),
-	})
-	if len(confirmed) != 2 || confirmed[0].rev != mcpStdioRev1 || confirmed[1].rev != mcpStdioRev2 {
-		t.Fatalf("confirmed=%+v, want [%s, %s]", confirmed, mcpStdioRev1, mcpStdioRev2)
-	}
-}
-
-func TestMcpStdioBatchConfirmsDuplicateProcedureWithDifferentRevisions(t *testing.T) {
-	confirmed := mcpStdioRunBatchConfirmCase(t, "batch-revs", mcpStdioStrPtr(mcpStdioProcRef), []any{
-		mcpStdioJSONRPCToolCall(2, "search", "first", nil),
-		mcpStdioJSONRPCToolCall(3, "search", "second", nil),
-	})
-	if len(confirmed) != 2 {
-		t.Fatalf("confirmed len=%d, want 2: %+v", len(confirmed), confirmed)
-	}
-	if confirmed[0].connID != confirmed[1].connID || confirmed[0].rev != mcpStdioRev1 || confirmed[1].rev != mcpStdioRev2 {
-		t.Fatalf("confirmed=%+v, want same conn and [%s, %s]", confirmed, mcpStdioRev1, mcpStdioRev2)
-	}
-}
-
-func TestMcpStdioBatchAllowsMoreThan64NonSearchCallsAndBoundsSearches(t *testing.T) {
-	bins := testkit.BuildBinaries(t)
-	mcpBin := bins.Require(t, "evertrace-mcp")
-	env := testkit.NewEnv(t)
-
-	var (
-		mu          sync.Mutex
-		searchCalls int
-		getCalls    int
-		confirmCnt  int
-	)
-	env.StartMockUDS(t, "batch-bound", ipc.Handlers{
-		Handle: func(_ context.Context, _ *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
-			if cmd.Kind != ipc.CommandMcpCall || cmd.McpCall == nil {
-				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected command")
-			}
-			call := cmd.McpCall
-			var procs []ipc.McpItem
-			mu.Lock()
-			if call.Input.Action == model.McpActionSearch {
-				searchCalls++
-				procs = []ipc.McpItem{mcpStdioProcedureItem(nil, mcpStdioRev1, call.Input.Input)}
-			} else {
-				getCalls++
-			}
-			mu.Unlock()
-			return ipc.Response{
-				Kind:      ipc.ResponseMcpResult,
-				McpResult: mcpStdioOKEnvelope(reqID, call.Input.Workspace, procs, nil),
-			}, nil
-		},
-		McpReturn: func(_ context.Context, cc *ipc.ConnContext, _ model.RequestID, origReqID model.RequestID, _ []model.RevisionID) error {
-			if cc.McpReturned == nil || cc.McpReturned.RequestID != origReqID {
-				return model.NewError(model.ErrorInternal, "pending search return missing")
-			}
-			mu.Lock()
-			confirmCnt++
-			mu.Unlock()
-			return nil
-		},
-	})
-
-	maxPend := ipc.MaxPendingMcpReturns
-	nonSearchBatch := make([]any, maxPend+5)
-	for i := 0; i < maxPend+5; i++ {
-		if i%2 == 0 {
-			nonSearchBatch[i] = map[string]any{"jsonrpc": "2.0", "id": 100 + i, "method": "ping"}
-		} else {
-			nonSearchBatch[i] = mcpStdioJSONRPCToolCall(100+i, "get", "item", []string{"atom:a"})
-		}
-	}
-
-	searchBatch := make([]any, 0, maxPend+3)
-	for i := 0; i < maxPend+2; i++ {
-		searchBatch = append(searchBatch, mcpStdioJSONRPCToolCall(200+i, "search", fmt.Sprintf("q-%d", i), nil))
-	}
-	searchBatch = append(searchBatch, mcpStdioJSONRPCToolCall(200+maxPend+2, "get", "tail", []string{"atom:a"}))
-
-	payload := mcpStdioFormatLines(t, []any{
-		mcpStdioJSONRPCInit("2025-03-26", "agy"),
-		mcpStdioJSONRPCInitialized(),
-		[]any{},
-		nonSearchBatch,
-		searchBatch,
-	})
-	msgs := mcpStdioRunBatchLines(t, mcpBin, env.ConfigPath, env.Root, env.HomeDir, payload)
-	if len(msgs) != 4 {
-		t.Fatalf("expected 4 lines, got %d", len(msgs))
-	}
-	if mcpStdioAsMap(t, msgs[1])["id"] != nil || mcpStdioErrorCode(t, msgs[1]) != -32600 {
-		t.Fatalf("empty batch resp=%v", msgs[1])
-	}
-
-	nsResp := mcpStdioAsSlice(t, msgs[2])
-	if len(nsResp) != maxPend+5 {
-		t.Fatalf("non-search batch len=%d, want %d", len(nsResp), maxPend+5)
-	}
-	for i, elem := range nsResp {
-		m := mcpStdioAsMap(t, elem)
-		if int(m["id"].(float64)) != 100+i || m["result"] == nil {
-			t.Fatalf("non-search[%d]=%v", i, m)
-		}
-	}
-
-	sResp := mcpStdioAsSlice(t, msgs[3])
-	if len(sResp) != maxPend+3 {
-		t.Fatalf("search batch len=%d, want %d", len(sResp), maxPend+3)
-	}
-	for i := 0; i < maxPend; i++ {
-		m := mcpStdioAsMap(t, sResp[i])
-		if int(m["id"].(float64)) != 200+i || mcpStdioAsMap(t, m["result"])["isError"] != false {
-			t.Fatalf("search[%d]=%v", i, m)
-		}
-	}
-	for off := 0; off < 2; off++ {
-		m := mcpStdioAsMap(t, sResp[maxPend+off])
-		if int(m["id"].(float64)) != 200+maxPend+off || mcpStdioErrorCode(t, m) != -32600 {
-			t.Fatalf("excess search[%d]=%v", off, m)
-		}
-	}
-	tail := mcpStdioAsMap(t, sResp[maxPend+2])
-	if int(tail["id"].(float64)) != 200+maxPend+2 || mcpStdioAsMap(t, tail["result"])["isError"] != false {
-		t.Fatalf("tail get=%v", tail)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if searchCalls != maxPend {
-		t.Fatalf("searchCalls=%d, want %d", searchCalls, maxPend)
-	}
-	if wantGets := (maxPend+5)/2 + 1; getCalls != wantGets {
-		t.Fatalf("getCalls=%d, want %d", getCalls, wantGets)
-	}
-	if confirmCnt != maxPend {
-		t.Fatalf("confirmCnt=%d, want %d", confirmCnt, maxPend)
-	}
-}
-
-func TestMcpStdioBatchWireErrorOnReturnKeepsConnectionAndConfirmsNext(t *testing.T) {
-	bins := testkit.BuildBinaries(t)
-	mcpBin := bins.Require(t, "evertrace-mcp")
-	env := testkit.NewEnv(t)
-
-	var (
-		mu             sync.Mutex
-		callConns      []uint64
-		returnAttempts []mcpStdioBatchConfirm
-		confirms       []mcpStdioBatchConfirm
-	)
-	env.StartMockUDS(t, "batch-wire", ipc.Handlers{
-		Handle: func(_ context.Context, cc *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
-			if cmd.Kind != ipc.CommandMcpCall || cmd.McpCall == nil {
-				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected command")
-			}
-			call := cmd.McpCall
-			mu.Lock()
-			callConns = append(callConns, cc.ConnID)
-			mu.Unlock()
-			rev := mcpStdioRevForInput(call.Input.Input)
-			procs := []ipc.McpItem{mcpStdioProcedureItem(mcpStdioStrPtr(mcpStdioProcRef), rev, call.Input.Input)}
-			return ipc.Response{
-				Kind:      ipc.ResponseMcpResult,
-				McpResult: mcpStdioOKEnvelope(reqID, call.Input.Workspace, procs, nil),
-			}, nil
-		},
-		McpReturn: func(_ context.Context, cc *ipc.ConnContext, _ model.RequestID, origReqID model.RequestID, revs []model.RevisionID) error {
-			if cc.McpReturned == nil || cc.McpReturned.RequestID != origReqID || len(revs) == 0 {
-				return model.NewError(model.ErrorInternal, "pending batch return missing")
-			}
-			rev := revs[0].String()
-			mu.Lock()
-			returnAttempts = append(returnAttempts, mcpStdioBatchConfirm{connID: cc.ConnID, rev: rev})
-			if rev == mcpStdioRev1 {
-				mu.Unlock()
-				return model.NewError(model.ErrorInternal, "injected return wire error")
-			}
-			confirms = append(confirms, mcpStdioBatchConfirm{connID: cc.ConnID, rev: rev})
-			mu.Unlock()
-			return nil
-		},
-	})
-
-	payload := mcpStdioFormatLines(t, []any{
-		mcpStdioJSONRPCInit("2025-03-26", "agy"),
-		mcpStdioJSONRPCInitialized(),
-		[]any{
-			mcpStdioJSONRPCToolCall(2, "search", "first", nil),
-			mcpStdioJSONRPCToolCall(3, "search", "second", nil),
-		},
-		mcpStdioJSONRPCToolCall(4, "search", "second", nil),
-	})
-	msgs := mcpStdioRunBatchLines(t, mcpBin, env.ConfigPath, env.Root, env.HomeDir, payload)
-	if len(msgs) != 3 {
-		t.Fatalf("expected 3 lines, got %d", len(msgs))
-	}
-	if len(mcpStdioAsSlice(t, msgs[1])) != 2 {
-		t.Fatalf("batch resp len != 2: %v", msgs[1])
-	}
-	msg2 := mcpStdioAsMap(t, msgs[2])
-	if int(msg2["id"].(float64)) != 4 || mcpStdioAsMap(t, msg2["result"])["isError"] != false {
-		t.Fatalf("follow-up msg2=%v", msg2)
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	if len(callConns) != 3 || callConns[0] != callConns[1] || callConns[1] != callConns[2] {
-		t.Fatalf("expected all 3 calls on 1 persistent conn, got %v", callConns)
-	}
-	connID := callConns[0]
-	wantAttempts := []mcpStdioBatchConfirm{
-		{connID: connID, rev: mcpStdioRev1},
-		{connID: connID, rev: mcpStdioRev2},
-		{connID: connID, rev: mcpStdioRev2},
-	}
-	if !reflect.DeepEqual(returnAttempts, wantAttempts) {
-		t.Fatalf("returnAttempts=%+v, want %+v", returnAttempts, wantAttempts)
-	}
-	wantConfirms := []mcpStdioBatchConfirm{
-		{connID: connID, rev: mcpStdioRev2},
-		{connID: connID, rev: mcpStdioRev2},
-	}
-	if !reflect.DeepEqual(confirms, wantConfirms) {
-		t.Fatalf("confirms=%+v, want %+v", confirms, wantConfirms)
 	}
 }
 
@@ -1016,16 +618,11 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		WorkstreamID:               wsID,
 		RepositoryInstanceID:       &repoID,
 		WorktreeInstanceID:         &wtID,
-		PhaseContract:              phase,
-		SessionIDs:                 codec.NonNilSlice[string]{sessionID},
-		ExecutionLaneIDs:           codec.NonNilSlice[model.ExecutionLaneID]{laneID},
-		LifecycleStatus:            model.EpisodeOpen,
-		BoundaryStatus:             model.BoundaryProvisional,
-		SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
-		CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-		CheckpointRefs:             codec.NonNilSlice[string]{},
-		SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
-		SourceWatermark:            10,
+		PhaseContract:   phase,
+		SessionIDs:      codec.NonNilSlice[string]{sessionID},
+		LifecycleStatus: model.EpisodeOpen,
+		BoundaryStatus:  model.BoundaryProvisional,
+		SourceWatermark: 10,
 	}
 
 	procDraft := model.ProcedureDraft{
@@ -1056,17 +653,7 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		ApplicabilityExpr: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
 		AvoidExpr:         model.ConstraintNot(model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true))),
 		CompletionExpr:    model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
-		StageAlignment: &model.ProcedureStageAlignment{
-			Main: []model.ProcedureStepAlignment{
-				{
-					Entry:     model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseImplement))),
-					Progress:  model.ConstraintEq(model.FieldPhase, model.TextValue("implement")),
-					Completed: model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
-				},
-			},
-			Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
-		},
-		EvidenceRefs: codec.NonNilSlice[string]{"obs:real-seed"},
+		EvidenceRefs:      codec.NonNilSlice[string]{"obs:real-seed"},
 	}
 	procRevRec := model.ProcedureRevision{
 		ProcedureID:        procID,

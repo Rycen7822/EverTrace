@@ -13,8 +13,6 @@ const (
 	ErrorConflict            ErrorCode = "conflict"
 	ErrorNotFound            ErrorCode = "not_found"
 	ErrorUntrusted           ErrorCode = "untrusted"
-	ErrorDegradedIndex       ErrorCode = "degraded_index"
-	ErrorPendingImport       ErrorCode = "pending_import"
 	ErrorResourceExhausted   ErrorCode = "resource_exhausted"
 	ErrorProtocolMismatch    ErrorCode = "protocol_mismatch"
 	ErrorMaintenanceMode     ErrorCode = "maintenance_mode"
@@ -23,14 +21,12 @@ const (
 	ErrorInternal            ErrorCode = "internal"
 )
 
-var AllErrorCodes = [13]ErrorCode{
+var AllErrorCodes = [11]ErrorCode{
 	ErrorInvalidInput,
 	ErrorScopeUnresolved,
 	ErrorConflict,
 	ErrorNotFound,
 	ErrorUntrusted,
-	ErrorDegradedIndex,
-	ErrorPendingImport,
 	ErrorResourceExhausted,
 	ErrorProtocolMismatch,
 	ErrorMaintenanceMode,
@@ -50,8 +46,6 @@ func (c ErrorCode) Valid() bool {
 		ErrorConflict,
 		ErrorNotFound,
 		ErrorUntrusted,
-		ErrorDegradedIndex,
-		ErrorPendingImport,
 		ErrorResourceExhausted,
 		ErrorProtocolMismatch,
 		ErrorMaintenanceMode,

@@ -174,7 +174,7 @@ func TestDeepDreamProcedureDeprecateWithoutDraftAndMergeReview(t *testing.T) {
 		WebEditAvailable:            false,
 		IsProcedureDeprecateNoDraft: true,
 	}
-	depVM := env.srv.buildProposalReviewData(context.Background(), depView, "")
+	depVM := env.srv.buildProposalReviewData(context.Background(), depView)
 	depHTML, err := env.srv.renderTemplate("proposal_review.html", depVM)
 	if err != nil {
 		t.Fatalf("render deprecate proposal_review.html: %v", err)
@@ -236,7 +236,7 @@ func TestDeepDreamProcedureDeprecateWithoutDraftAndMergeReview(t *testing.T) {
 		WebDispositionAvailable: true,
 		WebEditAvailable:        true,
 	}
-	mergeVM := env.srv.buildProposalReviewData(context.Background(), mergeView, "")
+	mergeVM := env.srv.buildProposalReviewData(context.Background(), mergeView)
 	mergeHTML, err := env.srv.renderTemplate("proposal_review.html", mergeVM)
 	if err != nil {
 		t.Fatalf("render merge proposal_review.html: %v", err)
@@ -248,7 +248,6 @@ func TestDeepDreamProcedureDeprecateWithoutDraftAndMergeReview(t *testing.T) {
 		`data-kind="procedure_revision"`,
 		"合并后排障流程",
 		"原生能力覆盖",
-		"data-procedure-usage",
 		"确认合并并接受",
 		`data-proposal-accept="merge"`,
 		"深度整理：merged duplicate workflows",
@@ -410,7 +409,7 @@ func TestDeepDreamJobLabelsProposalHistoryAtomReviewAndSeedCreation(t *testing.T
 		PlainAcceptEligible:     true,
 		WebAcceptAvailable:      true,
 		WebDispositionAvailable: true,
-	}, "")
+	})
 	atomHTML, err := env.srv.renderTemplate("proposal_review.html", atomVM)
 	if err != nil {
 		t.Fatalf("render atom review: %v", err)

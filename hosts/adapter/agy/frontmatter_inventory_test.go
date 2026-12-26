@@ -86,118 +86,42 @@ func TestParseSkillFrontmatterYAML12Boundaries(t *testing.T) {
 		[]byte("---\ndescription: .NaN\n---\n"),
 		[]byte("---\nname: false\ndescription: ok\n---\n"),
 		[]byte("---\ndescription: |2\n one space\n---\n"),
-		[]byte("---\ndescription: ok\nmetadata:\n  notes: |2\n   three spaces\n---\n"),
 		[]byte("---\ndescription: |0\n  zero indicator\n---\n"),
-		[]byte("---\ndescription: valid skill\nmetadata: [unterminated\n---\n"),
-		[]byte("---\ndescription: valid skill\nmetadata: \"unclosed\n---\n"),
-		[]byte("---\ndescription: valid skill\nmetadata:\n  broken line\n---\n"),
 		[]byte("---\ndescription: &anchor ok\n---\n"),
 		[]byte("---\ndescription: !tag ok\n---\n"),
 		[]byte("---\ndescription: ok\ndescription: dup\n---\n"),
+		[]byte("---\ndescription: ok\x00nul\n---\n"),
+		[]byte("---\ndescription: ok\x1besc\n---\n"),
+		[]byte("---\ndescription: \"ok\\u0000nul\"\n---\n"),
+		[]byte("---\ndescription: \xff\xfe\n---\n"),
+		[]byte("---\ndescription: 'unclosed\n---\n"),
+		[]byte("---\ndescription: \"unclosed\n---\n"),
+		[]byte("---\ndescription: ok\nnot-a-key-line\n---\n"),
 	} {
 		if _, _, err := ParseSkillFrontmatter(bad, "fb"); !errors.Is(err, ErrInventoryUnsupported) {
 			t.Fatalf("expected ErrInventoryUnsupported for %q, got %v", bad, err)
 		}
 	}
 
-	for _, validFlow := range []string{
+	for _, blockStyle := range []string{"|", ">", "|-", ">-", "|+", ">+", "|2-", ">+2"} {
+		doc := fmt.Sprintf("---\nname: blk\ndescription: %s\n  line one\n  line two\n---\n", blockStyle)
+		n, d, err := ParseSkillFrontmatter([]byte(doc), "fb")
+		if err != nil || n != "blk" || d != "line one line two" {
+			t.Fatalf("block style %q failed: name=%q desc=%q err=%v", blockStyle, n, d, err)
+		}
+	}
+
+	for _, validAux := range []string{
 		"---\ndescription: ok\nmetadata:\n  hosts: [codex, pi, hermes-agent]\n---\n",
 		"---\ndescription: ok\nmetadata: [don't, can't]\n---\n",
 		"---\ndescription: ok\nmetadata: [don\"t, foo \"bar\"]\n---\n",
 		"---\ndescription: ok\nmetadata: [https://example.com, v1:2]\n---\n",
-		"---\ndescription: ok\nmetadata: [one,]\n---\n",
-		"---\ndescription: ok\nmetadata: {a: 1, b: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: 1,}\n---\n",
-		"---\ndescription: ok\nmetadata: [a: 1, b: 2]\n---\n",
-		"---\ndescription: ok\nmetadata: {\"a\":1,\"b\":2}\n---\n",
-		"---\ndescription: ok\nmetadata: ['a, b', \"c\\\"d\"]\n---\n",
 		"---\ndescription: ok\nmetadata: {a: [1, 2], b: {c: 3}}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: ?foo}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: why? yes}\n---\n",
+		"---\nmetadata:\n  name: ignored-nested\n  description: ignored-nested\n  tags:\n  - a\n  - b\nname: top-name\ndescription: top-desc\n---\n",
+		"---\ntags:\n- name: ignored-seq-item\n  description: ignored-seq-desc\n- beta\ndescription: real-desc\n---\n",
 	} {
-		if _, _, err := ParseSkillFrontmatter([]byte(validFlow), "fb"); err != nil {
-			t.Fatalf("expected valid flow for %q, got %v", validFlow, err)
-		}
-	}
-
-	for _, badFlow := range []string{
-		"---\ndescription: ok\nmetadata: [one, , two]\n---\n",
-		"---\ndescription: ok\nmetadata: [, one]\n---\n",
-		"---\ndescription: ok\nmetadata: [\"a\" b]\n---\n",
-		"---\ndescription: ok\nmetadata: [\"a\" \"b\"]\n---\n",
-		"---\ndescription: ok\nmetadata: [[1] [2]]\n---\n",
-		"---\ndescription: ok\nmetadata: {a: 1, , b: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {, a: 1}\n---\n",
-		"---\ndescription: ok\nmetadata: [: 1]\n---\n",
-		"---\ndescription: ok\nmetadata: {: 1}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: 1 b: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: \"b\" c}\n---\n",
-		"---\ndescription: ok\nmetadata: [don't, 'unclosed]\n---\n",
-		"---\ndescription: ok\nmetadata: [a, b]\n  unexpected: x\n---\n",
-		"---\ndescription: ok\nmetadata: [1, # hi\n  2]\n---\n",
-		"---\ndescription: ok\nmetadata: [1\n  2]\n---\n",
-		"---\ndescription: ok\nmetadata: {? one\n  two\n  : three}\n---\n",
-		"---\ndescription: ok\nmetadata: {? one, a: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {?}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: ? b}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: ?}\n---\n",
-		"---\ndescription: ok\nmetadata: {one\n  two: three}\n---\n",
-	} {
-		if _, _, err := ParseSkillFrontmatter([]byte(badFlow), "fb"); !errors.Is(err, ErrInventoryUnsupported) {
-			t.Fatalf("expected ErrInventoryUnsupported for flow %q, got %v", badFlow, err)
-		}
-	}
-}
-
-func TestParseSkillFrontmatterFlowDuplicateKeys(t *testing.T) {
-	for _, dup := range []string{
-		"---\ndescription: ok\nmetadata: {a: 1, a: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {a : 1, a: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"a\": 1, \"a\": 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {'a': 1, 'a': 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"a\": 1, a: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {'a': 1, a: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"a\": 1, 'a': 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"a\":1,\"a\":2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"\\u0061\": 1, a: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"\\uD83D\\uDE00\": 1, \"😀\": 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {'it''s': 1, \"it's\": 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {'it''s': 1, it's: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"\": 1, \"\": 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"\": 1, '': 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {a, a}\n---\n",
-		"---\ndescription: ok\nmetadata: {a, a: 1}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: 1, a}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"a\", a}\n---\n",
-		"---\ndescription: ok\nmetadata: {a:, a: 1}\n---\n",
-		"---\ndescription: ok\nmetadata: {outer: {k: 1, k: 2}}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: 1, b: {c: {d: 1, \"d\": 2}}}\n---\n",
-		"---\ndescription: ok\nmetadata: [{a: 1, a: 2}]\n---\n",
-		"---\ndescription: ok\nmetadata: [{ok: 1}, {dup: 1, 'dup': 2}]\n---\n",
-		"---\ndescription: ok\nmetadata: [outer: {k: 1, k: 2}]\n---\n",
-		"---\ndescription: ok\nmetadata: {[1, 2]: a, [1, 2]: b}\n---\n",
-		"---\ndescription: ok\nmetadata: {{k: 1}: a}\n---\n",
-		"---\ndescription: ok\nmetadata: [[1]: a]\n---\n",
-	} {
-		if _, _, err := ParseSkillFrontmatter([]byte(dup), "fb"); !errors.Is(err, ErrInventoryUnsupported) {
-			t.Fatalf("expected ErrInventoryUnsupported for %q, got %v", dup, err)
-		}
-	}
-
-	for _, valid := range []string{
-		"---\ndescription: ok\nmetadata: {a: 1, b: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"a\": 1, 'b': 2, c: 3}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: 1, A: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"\": 1, a: 2}\n---\n",
-		"---\ndescription: ok\nmetadata: {a, b}\n---\n",
-		"---\ndescription: ok\nmetadata: {a: {a: 1}, b: {a: 2}}\n---\n",
-		"---\ndescription: ok\nmetadata: [{a: 1}, {a: 2}]\n---\n",
-		"---\ndescription: ok\nmetadata: [a, a, \"a\", 'a']\n---\n",
-		"---\ndescription: ok\nmetadata: [a: 1, a: 2]\n---\n",
-		"---\ndescription: ok\nmetadata: {a: 1, b: 1}\n---\n",
-	} {
-		if _, _, err := ParseSkillFrontmatter([]byte(valid), "fb"); err != nil {
-			t.Fatalf("expected valid flow for %q, got %v", valid, err)
+		if _, _, err := ParseSkillFrontmatter([]byte(validAux), "fb"); err != nil {
+			t.Fatalf("expected valid auxiliary frontmatter for %q, got %v", validAux, err)
 		}
 	}
 }
@@ -213,10 +137,6 @@ func TestParseSkillFrontmatterDoubleQuotedSurrogates(t *testing.T) {
 		"---\ndescription: \"bmp \\uD800\\u0041\"\n---\n",
 		"---\ndescription: \"ok \\uD83D\\uDE00 bad \\uD800\"\n---\n",
 		"---\ndescription: \"lower \\ud800\"\n---\n",
-		"---\ndescription: ok\nmetadata:\n  note: \"bad \\uD800\"\n---\n",
-		"---\ndescription: ok\nmetadata: {k: \"bad \\uD800\"}\n---\n",
-		"---\ndescription: ok\nmetadata: {\"bad \\uDC00\": 1}\n---\n",
-		"---\ndescription: ok\nmetadata: [\"bad \\uDFFF\"]\n---\n",
 	} {
 		if _, _, err := ParseSkillFrontmatter([]byte(bad), "fb"); !errors.Is(err, ErrInventoryUnsupported) {
 			t.Fatalf("expected ErrInventoryUnsupported for %q, got %v", bad, err)
@@ -306,7 +226,11 @@ func TestInventoryFiniteAssetPlanExclusionsFailClosedAndBudget(t *testing.T) {
 	write600(t, filepath.Join(sub, "shared", "enabled_p", "plugin.json"), []byte(`{}`))
 
 	write600(t, filepath.Join(repo, ".agents", "skills.json"), []byte(`{"entries":[{"path":"shared-skills"}]}`))
-	write600(t, filepath.Join(sub, "_agent", "skills.json"), []byte(`{"entries":[{"path":"direct-skill/SKILL.md"},{"path":"shared"},{"path":"outer/inner/skills/review/SKILL.md"}]}`))
+	write600(
+		t,
+		filepath.Join(sub, "_agent", "skills.json"),
+		[]byte(`{"entries":[{"path":"direct-skill/SKILL.md"},{"path":"shared"},{"path":"outer/inner/skills/review/SKILL.md"}]}`),
+	)
 
 	plan, err := BuildFiniteAssetPlan(context.Background(), cfg, repo, sub, nil)
 	if err != nil {

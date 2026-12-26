@@ -190,7 +190,6 @@ func atomDraftReviewFields(d model.AtomDraft) []labeledVal {
 		{"范围", d.Scope},
 		{"适用条件", d.ApplicabilityExpr},
 		{"有效期", d.ValidityInterval},
-		{"未来提示生命周期条件", d.FutureCueLifecycleExprs},
 		{"记录的来源属性", []model.AtomProvenance(d.Provenance)},
 		{"来源观察", obsIDsToStrings(d.SourceObservationRefs)},
 		{"证据引用", []string(d.EvidenceRefs)},
@@ -214,7 +213,6 @@ func procedureReviewFields(d model.ProcedureDraft) []labeledVal {
 		{"步骤", []string(d.Actions.Stages)},
 		{"分支", d.Actions.Branches},
 		{"应避免的做法", []string(d.Actions.Avoid)},
-		{"步骤对齐", d.StageAlignment},
 		{"完成标准", []string(d.Done.Success)},
 		{"中止条件", []string(d.Done.Abort)},
 		{"验证方式", []string(d.Done.Verify)},
@@ -385,7 +383,7 @@ func buildProcedureProposalReview(
 	p *model.RevisionProposal,
 	view *governance.ProposalReviewView,
 	scopes proposalReviewScopes,
-	baseRevStr, usageAfter string,
+	baseRevStr string,
 	body *ProposalReviewBodyView,
 ) proposalTargetReviewParts {
 	var parts proposalTargetReviewParts
@@ -410,20 +408,10 @@ func buildProcedureProposalReview(
 					Changes: diffProcedureDrafts(view.BaseProcedure.Draft, *pp.Draft),
 				}
 			}
-			if baseRevStr != "" {
-				body.BaseUsage = ProcedureUsagePageView{
-					Title:      "精确基准的使用台账",
-					Review:     true,
-					Loaded:     true,
-					Continuing: usageAfter != "",
-					Frontier:   strconv.FormatUint(view.Frontier, 10),
-				}
-			}
 			if view.WebEditAvailable {
 				parts.procEdit = &ProcedureEditFormView{
 					Title:       pp.Draft.Title,
 					Summary:     pp.Draft.Summary,
-					Aligned:     pp.Draft.StageAlignment != nil,
 					Stages:      append([]string(nil), pp.Draft.Actions.Stages...),
 					DoneSuccess: append([]string(nil), pp.Draft.Done.Success...),
 					DoneAbort:   append([]string(nil), pp.Draft.Done.Abort...),
@@ -511,7 +499,6 @@ func buildCoreProposalReview(
 func (s *Server) buildProposalReviewData(
 	ctx context.Context,
 	view *governance.ProposalReviewView,
-	usageAfter string,
 ) *ProposalReviewData {
 	p := view.Proposal
 	if p == nil {
@@ -621,7 +608,7 @@ func (s *Server) buildProposalReviewData(
 	case model.ProposalTargetAtom:
 		parts = buildAtomProposalReview(p, view, scopes, openTechDetails, body)
 	case model.ProposalTargetProcedure:
-		parts = buildProcedureProposalReview(p, view, scopes, baseRevStr, usageAfter, body)
+		parts = buildProcedureProposalReview(p, view, scopes, baseRevStr, body)
 	case model.ProposalTargetCoreMembership:
 		parts = buildCoreProposalReview(p, view, scopes, body)
 	}
@@ -709,7 +696,6 @@ func (s *Server) handleReadProposalReviewDetail(
 	ctx context.Context,
 	proposalRef, revRef string,
 	reqFrontier uint64,
-	usageAfter string,
 ) (any, error) {
 	if !validPrefixedID(proposalRef, "proposal:") || !validUUID7(revRef) {
 		return nil, errInvalidInput()
@@ -731,11 +717,11 @@ func (s *Server) handleReadProposalReviewDetail(
 	if err != nil {
 		return nil, err
 	}
-	if view.Conflict || (usageAfter != "" && view.Frontier != reqFrontier) {
+	if view.Conflict {
 		return map[string]any{"conflict": true}, nil
 	}
 
-	prData := s.buildProposalReviewData(ctx, view, usageAfter)
+	prData := s.buildProposalReviewData(ctx, view)
 	obsVM := ObservationDetailData{
 		Item: &ObservationDetailItemView{
 			Category:   "proposal",

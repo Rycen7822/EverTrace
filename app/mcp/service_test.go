@@ -206,7 +206,6 @@ func (e *svcTestEnv) seedActiveWorkChain(
 	sessionID, agentID string,
 	repoID *model.RepositoryID,
 	wtID *model.WorktreeID,
-	cpReason model.CheckpointReason,
 	contCand bool,
 	openLoops []string,
 ) activeWorkChain {
@@ -232,29 +231,23 @@ func (e *svcTestEnv) seedActiveWorkChain(
 		ExpectedStateTransition: "verified",
 	}
 
-	_ = cpReason
 	_ = contCand
 	_ = openLoops
 
 	ep := model.WorkEpisode{
-		EpisodeID:                  epID,
-		RevisionID:                 epRev,
-		RevisionGeneration:         1,
-		TaskID:                     taskID,
-		WorkstreamID:               wsID,
-		RepositoryInstanceID:       repoID,
-		WorktreeInstanceID:         wtID,
-		PhaseContract:              phase,
-		SessionIDs:                 codec.NonNilSlice[string]{sessionID},
-		ExecutionLaneIDs:           codec.NonNilSlice[model.ExecutionLaneID]{laneID},
-		LifecycleStatus:            model.EpisodeOpen,
-		BoundaryStatus:             model.BoundaryProvisional,
-		SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
-		CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-		CheckpointRefs:             codec.NonNilSlice[string]{},
-		SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
-		SourceWatermark:            10,
-		ConfirmationWatermark:      0,
+		EpisodeID:             epID,
+		RevisionID:            epRev,
+		RevisionGeneration:    1,
+		TaskID:                taskID,
+		WorkstreamID:          wsID,
+		RepositoryInstanceID:  repoID,
+		WorktreeInstanceID:    wtID,
+		PhaseContract:         phase,
+		SessionIDs:            codec.NonNilSlice[string]{sessionID},
+		LifecycleStatus:       model.EpisodeOpen,
+		BoundaryStatus:        model.BoundaryProvisional,
+		SourceWatermark:       10,
+		ConfirmationWatermark: 0,
 	}
 
 	wsPayloadMap := map[string]any{
@@ -470,25 +463,11 @@ func (e *svcTestEnv) seedSearchDocAtom(repoID model.RepositoryID, text string, a
 	return atomID, revID
 }
 
-func (e *svcTestEnv) seedProcedure(repoID model.RepositoryID, title, queryKeyword string, withAlignment bool) (model.ProcedureID, model.RevisionID) {
+func (e *svcTestEnv) seedProcedure(repoID model.RepositoryID, title, queryKeyword string, _ bool) (model.ProcedureID, model.RevisionID) {
 	e.t.Helper()
 	procID := model.NewProcedureID()
 	revID := model.NewRevisionID()
 	nowUS := e.clk.Now().UnixMicro()
-
-	var stageAlign *model.ProcedureStageAlignment
-	if withAlignment {
-		stageAlign = &model.ProcedureStageAlignment{
-			Main: []model.ProcedureStepAlignment{
-				{
-					Entry:     model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseImplement))),
-					Progress:  model.ConstraintEq(model.FieldPhase, model.TextValue("implement")),
-					Completed: model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
-				},
-			},
-			Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
-		}
-	}
 
 	draft := model.ProcedureDraft{
 		Title:              title,
@@ -518,7 +497,6 @@ func (e *svcTestEnv) seedProcedure(repoID model.RepositoryID, title, queryKeywor
 		ApplicabilityExpr: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
 		AvoidExpr:         model.ConstraintNot(model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true))),
 		CompletionExpr:    model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
-		StageAlignment:    stageAlign,
 		EvidenceRefs:      codec.NonNilSlice[string]{"obs:proc-seed"},
 	}
 	rev := model.ProcedureRevision{
@@ -770,7 +748,7 @@ func TestSearchProcedureCardBudgetAndUntrackedDelivery(t *testing.T) {
 	env := newSvcTestEnv(t)
 	ctx := context.Background()
 
-	env.seedActiveWorkChain("sess-proc", "codex", &env.repoA, &env.wtA, model.CheckpointManual, false, nil)
+	env.seedActiveWorkChain("sess-proc", "codex", &env.repoA, &env.wtA, false, nil)
 	_, procRevID := env.seedProcedure(env.repoA, "Deploy Go v2 Runbook", "deploy_runbook_canary", true)
 
 	grant, err := env.svc.HandleIssueMcpBinding(ipc.McpBindingIssueCommand{
@@ -807,13 +785,6 @@ func TestSearchProcedureCardBudgetAndUntrackedDelivery(t *testing.T) {
 	}
 	if cardBody["usage_tracked"] != false || cardBody["reason"] != "scope_matched_untracked" {
 		t.Fatalf("unexpected procedure card JSON: %+v", cardBody)
-	}
-
-	if err := env.svc.HandleMcpReturned(ctx, searchReqID, model.NewRequestID(), []model.RevisionID{procRevID}); err != nil {
-		t.Fatalf("HandleMcpReturned valid args: %v", err)
-	}
-	if err := env.svc.HandleMcpReturned(ctx, "", model.NewRequestID(), []model.RevisionID{procRevID}); err == nil {
-		t.Fatalf("expected error on empty originalRequestID")
 	}
 
 	_, procZeroRevID := env.seedProcedure(env.repoA, "Tight Budget Runbook", "zero_budget_canary", true)
@@ -1350,29 +1321,24 @@ func TestObservedHostReportPolicyNormativePartitionAndStrictEnvelope(t *testing.
 		t.Fatalf("expected untrusted under SessionImport.ExcludePaths, got %+v", resExcl.Envelope)
 	}
 
-	chain := env.seedActiveWorkChain("sess-closed-ep", "codex", &env.repoA, &env.wtA, model.CheckpointManual, false, nil)
+	chain := env.seedActiveWorkChain("sess-closed-ep", "codex", &env.repoA, &env.wtA, false, nil)
 	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		closedRev := model.NewRevisionID()
 		pred := chain.epRevID
 		closedEp := model.WorkEpisode{
-			EpisodeID:                  chain.epID,
-			RevisionID:                 closedRev,
-			PredecessorRevisionID:      &pred,
-			RevisionGeneration:         2,
-			TaskID:                     chain.taskID,
-			WorkstreamID:               chain.wsID,
-			RepositoryInstanceID:       &env.repoA,
-			WorktreeInstanceID:         &env.wtA,
-			SessionIDs:                 codec.NonNilSlice[string]{chain.sessionID},
-			ExecutionLaneIDs:           codec.NonNilSlice[model.ExecutionLaneID]{chain.laneID},
-			LifecycleStatus:            model.EpisodeClosed,
-			BoundaryStatus:             model.BoundaryConfirmed,
-			SourceWatermark:            10,
-			ConfirmationWatermark:      10,
-			SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
-			CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-			CheckpointRefs:             codec.NonNilSlice[string]{},
-			SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
+			EpisodeID:             chain.epID,
+			RevisionID:            closedRev,
+			PredecessorRevisionID: &pred,
+			RevisionGeneration:    2,
+			TaskID:                chain.taskID,
+			WorkstreamID:          chain.wsID,
+			RepositoryInstanceID:  &env.repoA,
+			WorktreeInstanceID:    &env.wtA,
+			SessionIDs:            codec.NonNilSlice[string]{chain.sessionID},
+			LifecycleStatus:       model.EpisodeClosed,
+			BoundaryStatus:        model.BoundaryConfirmed,
+			SourceWatermark:       10,
+			ConfirmationWatermark: 10,
 		}
 		b, _ := json.Marshal(closedEp)
 		repoStr := env.repoA.String()
@@ -1416,7 +1382,7 @@ func TestEndToEndStdioFlushAndBrokenPipe(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	chain := env.seedActiveWorkChain("sess-e2e-ret", "codex", &env.repoA, &env.wtA, model.CheckpointManual, false, nil)
+	chain := env.seedActiveWorkChain("sess-e2e-ret", "codex", &env.repoA, &env.wtA, false, nil)
 	_, procRevID := env.seedProcedure(env.repoA, "E2E Stdio Flush Runbook", "e2e_stdio_flush_canary", true)
 
 	// Short /tmp socket dir to stay well under Linux UNIX_PATH_MAX = 108.
@@ -1433,10 +1399,6 @@ func TestEndToEndStdioFlushAndBrokenPipe(t *testing.T) {
 	}
 	defer udsSrv.Close()
 
-	var (
-		ackMu    sync.Mutex
-		ackCount int
-	)
 	srvDone := make(chan error, 1)
 	go func() {
 		srvDone <- udsSrv.Serve(ctx, ipc.Handlers{
@@ -1449,15 +1411,6 @@ func TestEndToEndStdioFlushAndBrokenPipe(t *testing.T) {
 					return ipc.Response{}, err
 				}
 				return ipc.Response{Kind: ipc.ResponseMcpResult, McpResult: outcome.Envelope}, nil
-			},
-			McpReturn: func(hctx context.Context, _ *ipc.ConnContext, reqID model.RequestID, origReqID model.RequestID, revs []model.RevisionID) error {
-				if err := env.svc.HandleMcpReturned(hctx, origReqID, reqID, revs); err != nil {
-					return err
-				}
-				ackMu.Lock()
-				ackCount++
-				ackMu.Unlock()
-				return nil
 			},
 		})
 	}()
@@ -1496,11 +1449,6 @@ func TestEndToEndStdioFlushAndBrokenPipe(t *testing.T) {
 	if errBroken == nil {
 		t.Fatal("expected broken stdout error on second response line")
 	}
-	ackMu.Lock()
-	if ackCount != 0 {
-		t.Fatalf("broken stdout sent %d McpReturned acks, want 0", ackCount)
-	}
-	ackMu.Unlock()
 
 	grantOK, err := env.svc.HandleIssueMcpBinding(ipc.McpBindingIssueCommand{
 		SessionID:                chain.sessionID,

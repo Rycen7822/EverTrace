@@ -85,9 +85,6 @@
         {{template "semantic_content.html" $rev.ProcedureDraft}}
       {{- end}}
       {{template "procedure_coverage" $rev.Coverage}}
-      {{- if $summary.BaseRevisionID}}
-        {{template "procedure_usage_page" $rev.BaseUsage}}
-      {{- end}}
     {{- else if eq $rev.PayloadKind "core_membership"}}
       {{- $cm := $rev.CoreChange}}
       <h4>拟议 Core 范围</h4><p>{{$cm.ScopeKind}} {{$cm.ScopeID}}</p>
@@ -222,8 +219,7 @@
           <p class="muted">先核对编辑稿与覆盖度，范围、触发条件、分支与注意事项保持不变；多条列表每行一项，不留空行。</p>
           <label>标题 <input name="title" required value="{{$pe.Title}}"></label>
           <label>适用场景（Description） <textarea name="summary" rows="4" required>{{$pe.Summary}}</textarea></label>
-          {{- if $pe.Aligned}}<p class="muted">已有编译对齐条件的步骤在此只读。</p>{{end}}
-          <label>步骤 <textarea name="stages" rows="6" required{{if $pe.Aligned}} readonly{{end}}>{{join $pe.Stages "\n"}}</textarea></label>
+          <label>步骤 <textarea name="stages" rows="6" required>{{join $pe.Stages "\n"}}</textarea></label>
           <label>完成标准 <textarea name="success" rows="5" required>{{join $pe.DoneSuccess "\n"}}</textarea></label>
           <label>中止条件 <textarea name="abort" rows="5" required>{{join $pe.DoneAbort "\n"}}</textarea></label>
           <label>验证方式 <textarea name="verify" rows="5" required>{{join $pe.DoneVerify "\n"}}</textarea></label>

@@ -63,7 +63,6 @@ var expectedRegularTables = []string{
 	"work_episodes",
 	"workstreams",
 	"worktree_snapshots",
-	"worktree_transitions",
 	"worktrees",
 }
 

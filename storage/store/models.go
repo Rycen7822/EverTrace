@@ -59,22 +59,6 @@ type WorktreeSnapshot struct {
 	PayloadJSON        string
 }
 
-type WorktreeTransition struct {
-	WorktreeTransitionID string
-	TransitionRevision   int64
-	IsCurrent            bool
-	FromWorktreeID       string
-	ToWorktreeID         string
-	FromSnapshotID       *string
-	ToSnapshotID         *string
-	Kind                 string
-	LineageAssessment    string
-	SourceWatermark      int64
-	Actionable           bool
-	UpdatedSeq           int64
-	PayloadJSON          string
-}
-
 type CapabilityInventory struct {
 	JobID              string
 	RepositoryID       string

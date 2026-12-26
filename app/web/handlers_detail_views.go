@@ -351,7 +351,6 @@ func atomAsDraft(a model.Atom) model.AtomDraft {
 		Value:                   a.Value,
 		Scope:                   a.Scope,
 		ApplicabilityExpr:       a.ApplicabilityExpr,
-		FutureCueLifecycleExprs: a.FutureCueLifecycleExprs,
 		ValidityInterval:        a.ValidityInterval,
 		Provenance:              a.Provenance,
 		SourceObservationRefs:   a.SourceObservationRefs,
@@ -367,8 +366,6 @@ func buildAtomContentView(a model.Atom, scopeDisplay string) *AtomContentView {
 	v.ConditionIRVersion = int(a.ConditionIRVersion)
 	v.HasUserAuthorizationProvenance = a.UserAuthorizationProvenance != nil
 	v.UserAuthorizationProvenance = a.UserAuthorizationProvenance
-	v.HasPolicyAuthorityProvenance = a.PolicyAuthorityProvenance != nil
-	v.PolicyAuthorityProvenance = a.PolicyAuthorityProvenance
 	return v
 }
 
@@ -399,11 +396,9 @@ func buildAtomDraftContentView(d model.AtomDraft, scopeDisplay string) *AtomCont
 		Object:                     objStr,
 		CriticalRevisionRefs:       revIDsToStrings(d.Value.CriticalRevisionRefs),
 		Scope:                      d.Scope,
-		ConditionIRVersion:         1,
-		ApplicabilityExpr:          d.ApplicabilityExpr,
-		HasFutureCueLifecycleExprs: d.FutureCueLifecycleExprs != nil,
-		FutureCueLifecycleExprs:    d.FutureCueLifecycleExprs,
-		SourceObservationRefs:      obsIDsToStrings(d.SourceObservationRefs),
+		ConditionIRVersion:      1,
+		ApplicabilityExpr:       d.ApplicabilityExpr,
+		SourceObservationRefs:   obsIDsToStrings(d.SourceObservationRefs),
 		SupersedesRevisionRefs:     revIDsToStrings(d.SupersedesRevisionRefs),
 		SupportsRevisionRefs:       revIDsToStrings(d.SupportsRevisionRefs),
 		ContradictsRevisionRefs:    revIDsToStrings(d.ContradictsRevisionRefs),
@@ -448,8 +443,6 @@ func buildProcedureDraftContentView(d model.ProcedureDraft, scopeDisplay string)
 		ApplicabilityExpr:   d.ApplicabilityExpr,
 		AvoidExpr:           d.AvoidExpr,
 		CompletionExpr:      d.CompletionExpr,
-		HasStageAlignment:   d.StageAlignment != nil,
-		StageAlignment:      d.StageAlignment,
 		SupportRevisionRefs: revIDsToStrings(d.SupportRevisionRefs),
 	}
 }

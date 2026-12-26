@@ -183,22 +183,22 @@ func TestBoundResultCompactsProcedureCardBeforeDroppingAndAckExtraction(t *testi
 		t.Fatalf("expected procedure revision ref in next_refs, got %v", env.NextRefs)
 	}
 
-	trackedRev := model.NewRevisionID()
-	untrackedRev := model.NewRevisionID()
+	revA := model.NewRevisionID()
+	revB := model.NewRevisionID()
 	envZero := testEnvelope(ipc.McpStatusOk, "repo:demo", "current", "complete")
 	envZero.Items.Procedures = append(envZero.Items.Procedures,
-		makeLargeProcedureCard(t, "proc:tracked", trackedRev, true, "Tracked Deploy"),
-		makeLargeProcedureCard(t, "proc:untracked", untrackedRev, false, "Untracked Skill"),
+		makeLargeProcedureCard(t, "proc:a", revA, false, "Skill A"),
+		makeLargeProcedureCard(t, "proc:b", revB, false, "Skill B"),
 	)
 	PresentResult(envZero, model.McpActionSearch, 0)
 	if EnvelopeBytes(envZero) > SearchHardBytes {
 		t.Fatalf("zero-budget envelope exceeded hard cap: %d", EnvelopeBytes(envZero))
 	}
-	if len(envZero.Items.Procedures) != 1 || *envZero.Items.Procedures[0].ObjectRevisionRef != untrackedRev.String() {
-		t.Fatalf("expected only untracked skill card to survive budget=0, got %+v", envZero.Items.Procedures)
+	if len(envZero.Items.Procedures) != 2 {
+		t.Fatalf("expected compacted procedure cards to survive budget=0 under hard cap, got %+v", envZero.Items.Procedures)
 	}
-	if !slices.Contains(envZero.NextRefs, trackedRev.String()) {
-		t.Fatalf("expected dropped tracked card ref in next_refs, got %v", envZero.NextRefs)
+	if !slices.Contains(envZero.NextRefs, revA.String()) && !slices.Contains(envZero.NextRefs, revB.String()) {
+		t.Fatalf("expected compacted card ref in next_refs, got %v", envZero.NextRefs)
 	}
 }
 

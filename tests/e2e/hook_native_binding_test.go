@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,7 +60,6 @@ func TestHookNativeStableLauncherPreToolUseUDSIssueAndExactRewrite(t *testing.T)
 		Generation:                 1,
 		RecoveryGate:               wire.RecoveryGateDisabled,
 		RecoveryPreflightTimeoutMs: 250,
-		RecallCueGate:              wire.RecallCueGateDisabled,
 	})
 	if limits, err := snap.SpoolLimits(); err != nil ||
 		limits.HighWatermarkBytes != 256*1024 ||
@@ -155,29 +153,10 @@ func TestHookNativePiHooksBindNestedCodemodeSkipRecallCueAndNotifyWithoutSpool(t
 		sessionID,
 	)))
 
-	var needHash wire.Digest32
-	for i := range needHash {
-		needHash[i] = 8
-	}
-	cue := wire.RecallCueSnapshot{
-		SessionID:             sessionID,
-		ExecutionLaneID:       model.NewExecutionLaneID().String(),
-		HostLaneKey:           "lane:pi",
-		AdapterManifestID:     "native-hook-v1-generation-1",
-		RuntimeGeneration:     1,
-		RecallNeedHash:        needHash,
-		PresentationAttemptID: model.NewPresentationAttemptID().String(),
-		ExpiresAtUs:           math.MaxInt64,
-	}
-	cue.Seal()
-
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
 		Generation:                 1,
 		RecoveryGate:               wire.RecoveryGateDisabled,
 		RecoveryPreflightTimeoutMs: 250,
-		RecallCueGate:              wire.RecallCueGateActive,
-		RecallCueAdapterManifestID: "native-hook-v1-generation-1",
-		RecallCues:                 []wire.RecallCueSnapshot{cue},
 	})
 
 	var (
@@ -311,7 +290,6 @@ func TestHookNativePiBashRecoveryBarrierAllowsCompleteBlocksFailClosedAndSkipsCo
 		RecoveryGate:               wire.RecoveryGateActive,
 		RecoveryAdapterManifestID:  "native-hook-v1-generation-1",
 		RecoveryPreflightTimeoutMs: 1_000,
-		RecallCueGate:              wire.RecallCueGateDisabled,
 		ConfigHashByte:             2,
 	})
 
@@ -501,8 +479,7 @@ func TestHookNativePiExtensionNodeJSRespectsSnapshotTimeoutFailClosedAndBudgets(
 			RecoveryGate:               gate,
 			RecoveryAdapterManifestID:  manifest,
 			RecoveryPreflightTimeoutMs: timeoutMs,
-			RecallCueGate:              wire.RecallCueGateDisabled,
-			ConfigHashByte:             3,
+				ConfigHashByte:             3,
 		})
 	}
 	publishGate(wire.RecoveryGateActive, 500)
@@ -829,8 +806,7 @@ func TestHookNativePiExtensionDeniesEvertraceMCPOnPermissionDecisionDenyAndOvers
 			RecoveryGate:               tc.gate,
 			RecoveryAdapterManifestID:  tc.manifest,
 			RecoveryPreflightTimeoutMs: 500,
-			RecallCueGate:              wire.RecallCueGateDisabled,
-		})
+			})
 		res := realRunner.RunToolCall(t, ctxSpec, wire.EvertraceToolName, "tc-mcp-"+tc.name, map[string]any{
 			"action":    "search",
 			"workspace": "@active",
@@ -981,7 +957,6 @@ func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *tes
 		RecoveryGate:               wire.RecoveryGateActive,
 		RecoveryAdapterManifestID:  "pi_local_v1",
 		RecoveryPreflightTimeoutMs: 5000,
-		RecallCueGate:              wire.RecallCueGateDisabled,
 	})
 
 	piRoot := testkit.NewPiFixtureRoot(t, env.HomeDir)
@@ -1137,7 +1112,6 @@ func TestHookNativePiExtensionPendingFreshForkAndRetryOnHookFailure(t *testing.T
 		Generation:                 1,
 		RecoveryGate:               wire.RecoveryGateDisabled,
 		RecoveryPreflightTimeoutMs: 500,
-		RecallCueGate:              wire.RecallCueGateDisabled,
 	})
 
 	type loggedHookEvent struct {

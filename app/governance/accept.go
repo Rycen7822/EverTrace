@@ -624,10 +624,9 @@ func (s *ReviewService) acceptAtomTx(ctx context.Context, st *revAcceptState) (r
 			Authority:               model.AuthorityUserExplicit,
 			Value:                   draft.Value,
 			Scope:                   draft.Scope,
-			ConditionIRVersion:      1,
-			ApplicabilityExpr:       draft.ApplicabilityExpr,
-			FutureCueLifecycleExprs: draft.FutureCueLifecycleExprs,
-			ValidityInterval:        draft.ValidityInterval,
+			ConditionIRVersion: 1,
+			ApplicabilityExpr:  draft.ApplicabilityExpr,
+			ValidityInterval:   draft.ValidityInterval,
 			Provenance:              revNormalizeProvenance(draft.Provenance),
 			UserAuthorizationProvenance: &model.UserAuthorizationProvenance{
 				Mode:                     model.UserAuthWebAcceptance,

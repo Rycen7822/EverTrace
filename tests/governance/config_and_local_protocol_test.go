@@ -73,12 +73,6 @@ func TestDomainIDsETC1CanonicalConfigBoundsAndExampleRoundTrip(t *testing.T) {
 	if _, err := config.ParseTOML("config_version = 1\nunknown_field = 1\n"); err == nil {
 		t.Fatal("unknown TOML field must be rejected")
 	}
-	if _, err := config.ParseTOML("config_version = 1\n[procedure]\nstable_min_outcome_supported = 2\n"); err == nil {
-		t.Fatal("stable_min_outcome_supported=2 must be rejected (min 3)")
-	}
-	if _, err := config.ParseTOML("config_version = 1\n[procedure]\nstable_min_outcome_supported = 257\n"); err == nil {
-		t.Fatal("stable_min_outcome_supported=257 must be rejected (max 256)")
-	}
 	u32Eff, err := config.ParseTOML("config_version = 1\n[llm]\ndaily_call_budget = 4294967295\n[embedding]\ndaily_call_budget = 4294967295\n")
 	if err != nil || u32Eff.Config().Llm.DailyCallBudget != math.MaxUint32 || u32Eff.Config().Embedding.DailyCallBudget != math.MaxUint32 {
 		t.Fatalf("uint32::MAX daily_call_budget must parse cleanly: eff=%+v err=%v", u32Eff, err)

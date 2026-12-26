@@ -87,12 +87,6 @@ func TestExactSlotsRelationsTemporalCountAndEntityDSL(t *testing.T) {
 	rev2 := model.NewRevisionID()
 	taskID := model.NewTaskID()
 	wsID := model.NewWorkstreamID()
-	epID := model.NewWorkEpisodeID()
-	opID := model.NewOperationID()
-	wttID := model.NewWorktreeTransitionID()
-	puseID := model.NewProcedureUsageID()
-	pnegID := model.NewProcedureNegativeEvidenceID()
-	resID := model.NewResultEvidenceID()
 	obs1 := model.SourceObservationIDFromDigest([32]byte{0x11})
 	obs2 := model.SourceObservationIDFromDigest([32]byte{0x22})
 
@@ -133,14 +127,6 @@ func TestExactSlotsRelationsTemporalCountAndEntityDSL(t *testing.T) {
 	}{
 		{"trace task workstreams", []string{taskID.String()}, []string{TaskWorkstreamRelation}},
 		{"trace workstream episode", []string{wsID.String()}, []string{WorkstreamEpisodeRelation}},
-		{"trace episode attempt", []string{epID.String()}, []string{EpisodeAttemptRelation}},
-		{"trace workstream attempt", []string{wsID.String()}, []string{WorkstreamEpisodeRelation, EpisodeAttemptRelation}},
-		{"trace worktree transition snapshots", []string{wttID.String()}, []string{TransitionFromSnapshotRel, TransitionToSnapshotRel}},
-		{"trace operation effects", []string{opID.String() + "@2"}, []string{OperationEffectRelation}},
-		{"trace operation binding", []string{opID.String()}, []string{OperationEffectRelation, BindingEffectRelation}},
-		{"trace procedure usage", []string{rev1.String(), puseID.String()}, []string{ProcedureUsageRelation}},
-		{"trace procedure usage", []string{rev1.String(), puseID.String(), pnegID.String()}, []string{ProcedureUsageRelation, UsageNegativeEvidenceRel}},
-		{"trace procedure usage", []string{rev1.String(), puseID.String(), resID.String()}, []string{ProcedureUsageRelation, UsageOutcomeRelation}},
 	}
 	for _, tc := range workCases {
 		rel, err := ParseWorkRelation(tc.input, tc.targets)

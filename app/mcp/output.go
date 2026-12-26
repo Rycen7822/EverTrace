@@ -99,16 +99,13 @@ func BoundResult(envelope *ipc.McpResultEnvelope, action model.McpAction, target
 		envelope.Truncated = true
 	}
 
+	procBudget := budget
+	if targetBytes == 0 {
+		procBudget = hardBytes
+	}
 	if len(envelope.Items.Procedures) > 0 {
 		for i := len(envelope.Items.Procedures) - 1; i >= 0; i-- {
-			cardBudget := budget
-			if targetBytes == 0 && !ipc.IsTrackedProcedureCard(envelope.Items.Procedures[i]) {
-				cardBudget = hardBytes
-			}
-			if envelopeBytes(envelope) <= cardBudget {
-				continue
-			}
-			if targetBytes == 0 && ipc.IsTrackedProcedureCard(envelope.Items.Procedures[i]) {
+			if envelopeBytes(envelope) <= procBudget {
 				continue
 			}
 			if procedure.CompactProcedureCard(&envelope.Items.Procedures[i]) {
@@ -120,7 +117,7 @@ func BoundResult(envelope *ipc.McpResultEnvelope, action model.McpAction, target
 
 	for len(envelope.Items.Procedures) > 0 {
 		curBytes := envelopeBytes(envelope)
-		dropIdx := selectProcedureToDrop(envelope.Items.Procedures, curBytes, budget, hardBytes, targetBytes == 0)
+		dropIdx := selectProcedureToDrop(envelope.Items.Procedures, curBytes, procBudget)
 		if dropIdx < 0 {
 			break
 		}
@@ -334,18 +331,7 @@ func procedureCardRef(card ipc.McpItem) string {
 	return ""
 }
 
-func selectProcedureToDrop(cards []ipc.McpItem, curBytes, budget, hardBytes int, zeroBudget bool) int {
-	if zeroBudget {
-		for i := len(cards) - 1; i >= 0; i-- {
-			if ipc.IsTrackedProcedureCard(cards[i]) {
-				return i
-			}
-		}
-		if curBytes <= hardBytes {
-			return -1
-		}
-		budget = hardBytes
-	}
+func selectProcedureToDrop(cards []ipc.McpItem, curBytes, budget int) int {
 	if curBytes <= budget {
 		return -1
 	}

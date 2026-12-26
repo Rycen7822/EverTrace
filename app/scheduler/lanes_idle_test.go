@@ -348,7 +348,6 @@ func seedClosedEpisode(t *testing.T, st *store.Store, repoID model.RepositoryID,
 		ConfirmationWatermark: 1,
 		SemanticWatermark:     0,
 		PendingSemanticDelta:  &delta,
-		PendingDeltaStats:     model.PendingDeltaStats{HighValueSignalCount: 1},
 		PhaseContract: model.PhaseContract{
 			LocalGoal:               "Wire scheduler tests",
 			PhaseKind:               model.PhaseImplement,
@@ -360,10 +359,6 @@ func seedClosedEpisode(t *testing.T, st *store.Store, repoID model.RepositoryID,
 		},
 		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obsID},
 		OpenLoops:             codec.NonNilSlice[string]{},
-		CompletedOutcomeRefs:  codec.NonNilSlice[string]{},
-		SelectedOutcomeRefs:   codec.NonNilSlice[string]{},
-		FailureRefs:           codec.NonNilSlice[string]{},
-		VerificationRefs:      codec.NonNilSlice[string]{},
 		SemanticDigestRefs:    codec.NonNilSlice[string]{},
 	}
 

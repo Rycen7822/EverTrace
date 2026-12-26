@@ -20,39 +20,17 @@ const (
 type ConstraintField string
 
 const (
-	FieldAgentKind          ConstraintField = "agent_kind"
-	FieldTaskKind           ConstraintField = "task_kind"
-	FieldProjectFamily      ConstraintField = "project_family"
-	FieldToolchain          ConstraintField = "toolchain"
-	FieldOperationKind      ConstraintField = "operation_kind"
-	FieldPhaseKind          ConstraintField = "phase_kind"
-	FieldArtifactKind       ConstraintField = "artifact_kind"
-	FieldEnvironmentProfile ConstraintField = "environment_profile"
-	FieldRevisionActive     ConstraintField = "revision_active"
-	FieldVerifierState      ConstraintField = "verifier_state"
-	FieldPhase              ConstraintField = "phase"
-	FieldFailureSignature   ConstraintField = "failure_signature"
-	FieldWorktreeLineage    ConstraintField = "worktree_lineage"
-	FieldArtifactVersion    ConstraintField = "artifact_version"
-	FieldExperimentState    ConstraintField = "experiment_state"
+	FieldPhaseKind      ConstraintField = "phase_kind"
+	FieldRevisionActive ConstraintField = "revision_active"
+	FieldVerifierState  ConstraintField = "verifier_state"
+	FieldPhase          ConstraintField = "phase"
 )
 
 var constraintFieldOrder = [...]ConstraintField{
-	FieldAgentKind,
-	FieldTaskKind,
-	FieldProjectFamily,
-	FieldToolchain,
-	FieldOperationKind,
 	FieldPhaseKind,
-	FieldArtifactKind,
-	FieldEnvironmentProfile,
 	FieldRevisionActive,
 	FieldVerifierState,
 	FieldPhase,
-	FieldFailureSignature,
-	FieldWorktreeLineage,
-	FieldArtifactVersion,
-	FieldExperimentState,
 }
 
 func ConstraintFieldOrder() []ConstraintField {
@@ -67,36 +45,14 @@ func (f ConstraintField) OrderIndex() int {
 
 func (f ConstraintField) order() int {
 	switch f {
-	case FieldAgentKind:
-		return 0
-	case FieldTaskKind:
-		return 1
-	case FieldProjectFamily:
-		return 2
-	case FieldToolchain:
-		return 3
-	case FieldOperationKind:
-		return 4
 	case FieldPhaseKind:
-		return 5
-	case FieldArtifactKind:
-		return 6
-	case FieldEnvironmentProfile:
-		return 7
+		return 0
 	case FieldRevisionActive:
-		return 8
+		return 1
 	case FieldVerifierState:
-		return 9
+		return 2
 	case FieldPhase:
-		return 10
-	case FieldFailureSignature:
-		return 11
-	case FieldWorktreeLineage:
-		return 12
-	case FieldArtifactVersion:
-		return 13
-	case FieldExperimentState:
-		return 14
+		return 3
 	default:
 		return -1
 	}
@@ -114,13 +70,7 @@ func (f *ConstraintField) UnmarshalText(b []byte) error {
 }
 
 func (f ConstraintField) SupportsTransition() bool {
-	switch f {
-	case FieldPhaseKind, FieldRevisionActive, FieldVerifierState,
-		FieldPhase, FieldWorktreeLineage, FieldArtifactVersion, FieldExperimentState:
-		return true
-	default:
-		return false
-	}
+	return f.Valid()
 }
 
 func (f ConstraintField) Accepts(v ConstraintValue) bool {

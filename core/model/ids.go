@@ -167,10 +167,8 @@ type (
 	CaptureReceiptID            string
 	CaptureOutageIntervalID     string
 	OperationID                 string
-	WorkBindingRevisionID       string
-	ProcedureUsageID            string
-	ProcedureNegativeEvidenceID string
-	SemanticDigestID            string
+	WorkBindingRevisionID    string
+	SemanticDigestID         string
 	SemanticDerivationRunID     string
 	RepositoryID                string
 	WorktreeID                  string
@@ -185,7 +183,6 @@ type (
 	OperationBurstID            string
 	AttemptID                   string
 	CompetingAttemptGroupID     string
-	ResultEvidenceID            string
 	AtomID                      string
 	ProcedureID                 string
 	RevisionProposalID          string
@@ -196,7 +193,6 @@ type (
 
 type (
 	SourceObservationID string
-	HostOccurrenceID    string
 	SourceReceiptID     string
 	CasID               string
 )
@@ -242,28 +238,6 @@ func (id WorkBindingRevisionID) Validate() error               { return validID(
 func (id WorkBindingRevisionID) String() string                { return string(id) }
 func (id WorkBindingRevisionID) MarshalText() ([]byte, error)  { return marshalID(id, "wb") }
 func (id *WorkBindingRevisionID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "wb") }
-
-func NewProcedureUsageID() ProcedureUsageID { return newID[ProcedureUsageID]("puse") }
-func ParseProcedureUsageID(s string) (ProcedureUsageID, error) {
-	return parseID[ProcedureUsageID](s, "puse")
-}
-func (id ProcedureUsageID) Validate() error               { return validID(id, "puse") }
-func (id ProcedureUsageID) String() string                { return string(id) }
-func (id ProcedureUsageID) MarshalText() ([]byte, error)  { return marshalID(id, "puse") }
-func (id *ProcedureUsageID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "puse") }
-
-func NewProcedureNegativeEvidenceID() ProcedureNegativeEvidenceID {
-	return newID[ProcedureNegativeEvidenceID]("pneg")
-}
-func ParseProcedureNegativeEvidenceID(s string) (ProcedureNegativeEvidenceID, error) {
-	return parseID[ProcedureNegativeEvidenceID](s, "pneg")
-}
-func (id ProcedureNegativeEvidenceID) Validate() error              { return validID(id, "pneg") }
-func (id ProcedureNegativeEvidenceID) String() string               { return string(id) }
-func (id ProcedureNegativeEvidenceID) MarshalText() ([]byte, error) { return marshalID(id, "pneg") }
-func (id *ProcedureNegativeEvidenceID) UnmarshalText(b []byte) error {
-	return unmarshalID(id, b, "pneg")
-}
 
 func NewSemanticDigestID() SemanticDigestID { return newID[SemanticDigestID]("sdig") }
 func ParseSemanticDigestID(s string) (SemanticDigestID, error) {
@@ -405,15 +379,6 @@ func (id CompetingAttemptGroupID) String() string                { return string
 func (id CompetingAttemptGroupID) MarshalText() ([]byte, error)  { return marshalID(id, "cmp") }
 func (id *CompetingAttemptGroupID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "cmp") }
 
-func NewResultEvidenceID() ResultEvidenceID { return newID[ResultEvidenceID]("result") }
-func ParseResultEvidenceID(s string) (ResultEvidenceID, error) {
-	return parseID[ResultEvidenceID](s, "result")
-}
-func (id ResultEvidenceID) Validate() error               { return validID(id, "result") }
-func (id ResultEvidenceID) String() string                { return string(id) }
-func (id ResultEvidenceID) MarshalText() ([]byte, error)  { return marshalID(id, "result") }
-func (id *ResultEvidenceID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "result") }
-
 func NewAtomID() AtomID                    { return newID[AtomID]("atom") }
 func ParseAtomID(s string) (AtomID, error) { return parseID[AtomID](s, "atom") }
 func (id AtomID) Validate() error          { return validID(id, "atom") }
@@ -478,17 +443,6 @@ func (id SourceObservationID) String() string                { return string(id)
 func (id SourceObservationID) MarshalText() ([]byte, error)  { return marshalDig(id, "obs") }
 func (id *SourceObservationID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "obs") }
 
-func HostOccurrenceIDFromDigest(d [32]byte) HostOccurrenceID {
-	return fromDig[HostOccurrenceID]("occ", d)
-}
-func ParseHostOccurrenceID(s string) (HostOccurrenceID, error) {
-	return parseDig[HostOccurrenceID](s, "occ")
-}
-func (id HostOccurrenceID) Validate() error               { return validDig(id, "occ") }
-func (id HostOccurrenceID) String() string                { return string(id) }
-func (id HostOccurrenceID) MarshalText() ([]byte, error)  { return marshalDig(id, "occ") }
-func (id *HostOccurrenceID) UnmarshalText(b []byte) error { return unmarshalDig(id, b, "occ") }
-
 func SourceReceiptIDFromDigest(d [32]byte) SourceReceiptID { return fromDig[SourceReceiptID]("src", d) }
 func ParseSourceReceiptID(s string) (SourceReceiptID, error) {
 	return parseDig[SourceReceiptID](s, "src")
@@ -545,14 +499,14 @@ const (
 )
 
 var publicIDFamilies = map[string]publicIDKind{
-	"obs": publicIDDigest, "occ": publicIDDigest, "src": publicIDDigest,
+	"obs": publicIDDigest, "src": publicIDDigest,
 	"wiki": publicIDDigest, "core": publicIDDigest, "scenario": publicIDDigest, "cas": publicIDDigest,
 	"cap": publicIDUUIDv7, "outage": publicIDUUIDv7, "op": publicIDUUIDv7, "se": publicIDUUIDv7,
 	"wb": publicIDUUIDv7, "repo": publicIDUUIDv7, "wt": publicIDUUIDv7, "wts": publicIDUUIDv7,
 	"wtt": publicIDUUIDv7, "int": publicIDUUIDv7, "recreq": publicIDUUIDv7, "rec": publicIDUUIDv7,
 	"recapp": publicIDUUIDv7, "task": publicIDUUIDv7, "ws": publicIDUUIDv7, "lane": publicIDUUIDv7,
 	"ep": publicIDUUIDv7, "burst": publicIDUUIDv7, "att": publicIDUUIDv7, "cmp": publicIDUUIDv7,
-	"result": publicIDUUIDv7, "atom": publicIDUUIDv7, "proc": publicIDUUIDv7, "proposal": publicIDUUIDv7,
+	"atom": publicIDUUIDv7, "proc": publicIDUUIDv7, "proposal": publicIDUUIDv7,
 	"coremem": publicIDUUIDv7, "sdig": publicIDUUIDv7, "srun": publicIDUUIDv7, "art": publicIDUUIDv7,
 	"dup": publicIDUUIDv7,
 }
@@ -575,41 +529,6 @@ func ParseAnyPublicID(s string) (AnyPublicID, error) {
 		return AnyPublicID{}, err
 	}
 	return AnyPublicID{Family: family, Value: s}, nil
-}
-
-func ParseNumberedRevision[T ~string](value string, parseID func(string) (T, error)) (T, uint32, error) {
-	var zero T
-	idx := strings.LastIndexByte(value, '@')
-	if idx < 0 {
-		return zero, 0, ErrInvalidComposite
-	}
-	idPart := value[:idx]
-	revPart := value[idx+1:]
-	id, err := parseID(idPart)
-	if err != nil {
-		return zero, 0, err
-	}
-	rev64, err := strconv.ParseUint(revPart, 10, 32)
-	if err != nil || rev64 == 0 {
-		return zero, 0, ErrInvalidComposite
-	}
-	rev := uint32(rev64)
-	if fmt.Sprintf("%s@%d", string(id), rev) != value {
-		return zero, 0, ErrInvalidComposite
-	}
-	return id, rev, nil
-}
-
-func FormatNumberedRevision[T ~string](id T, rev uint32) string {
-	return fmt.Sprintf("%s@%d", string(id), rev)
-}
-
-func ParseOperationRevision(s string) (OperationID, uint32, error) {
-	return ParseNumberedRevision(s, ParseOperationID)
-}
-
-func ParseTransitionRevision(s string) (WorktreeTransitionID, uint32, error) {
-	return ParseNumberedRevision(s, ParseWorktreeTransitionID)
 }
 
 type EvidenceCandidateRef struct {
@@ -656,19 +575,7 @@ func ValidObjectReference(value string) bool {
 	if _, err := ParseAnyPublicID(value); err == nil {
 		return true
 	}
-	if _, err := ParseProcedureUsageID(value); err == nil {
-		return true
-	}
-	if _, err := ParseProcedureNegativeEvidenceID(value); err == nil {
-		return true
-	}
 	if _, err := ParseRevisionID(value); err == nil {
-		return true
-	}
-	if _, _, err := ParseOperationRevision(value); err == nil {
-		return true
-	}
-	if _, _, err := ParseTransitionRevision(value); err == nil {
 		return true
 	}
 	return false

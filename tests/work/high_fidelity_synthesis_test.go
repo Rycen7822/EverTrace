@@ -64,7 +64,6 @@ func seedClosedEpisodeRow(
 			AfterWatermark:   0,
 			ThroughWatermark: wm,
 		},
-		CaptureSummary:        model.DefaultCaptureSummary(),
 		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID](sorted),
 	}
 	if err := ep.Validate(); err != nil {
@@ -165,7 +164,7 @@ func TestSingleHopV2SynthesisMicroSkipAgentOnlyCap59AndEvidenceGrounding(t *test
 		t.Fatal(err)
 	}
 
-	badAppBytes, err := codec.MarshalCanonical(model.ApplicabilityConstraint(model.ConstraintEq(model.FieldToolchain, model.TextValue("rust"))))
+	badAppBytes, err := codec.MarshalCanonical(model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("rust"))))
 	if err != nil {
 		t.Fatalf("marshal bad applicability: %v", err)
 	}

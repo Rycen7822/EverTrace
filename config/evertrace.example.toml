@@ -13,7 +13,6 @@ max_wall_time = "10m"
 
 [procedure]
 include_probationary = true
-stable_min_outcome_supported = 3
 
 [global_promotion]
 atom = "semi_auto"

@@ -148,7 +148,6 @@ func procedureContentFromDraft(d model.ProcedureDraft) llm.ProviderProcedureCont
 		ApplicabilityExpr: d.ApplicabilityExpr,
 		AvoidExpr:         d.AvoidExpr,
 		CompletionExpr:    d.CompletionExpr,
-		StageAlignment:    d.StageAlignment,
 		Actions:           d.Actions,
 		Done:              d.Done,
 		Pitfalls:          pitfalls,

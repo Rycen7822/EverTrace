@@ -604,9 +604,6 @@ func revApplyProcedureEdit(prop model.RevisionProposal, edit model.WebProcedureE
 		return nil, model.NewError(model.ErrorInvalidInput, "proposal does not support procedure editing")
 	}
 	orig := *prop.Payload.Procedure.Draft
-	if orig.StageAlignment != nil && !slices.Equal(edit.Stages, orig.Actions.Stages) {
-		return nil, model.NewError(model.ErrorInvalidInput, "cannot modify stages when stage_alignment is set")
-	}
 	edited := orig
 	edited.Title = edit.Title
 	edited.Summary = edit.Summary

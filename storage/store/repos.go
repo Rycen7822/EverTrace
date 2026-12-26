@@ -256,38 +256,6 @@ func (tx *Tx) UpsertWorktreeSnapshot(snap WorktreeSnapshot) error {
 		snap.CaptureStatus, snap.RecordedAtUS, seq, snap.PayloadJSON)
 }
 
-func (tx *Tx) UpsertWorktreeTransition(tr WorktreeTransition) error {
-	seq := tr.UpdatedSeq
-	if seq == 0 {
-		seq = tx.seq
-	}
-	if tr.IsCurrent {
-		if err := execSQL(tx.conn,
-			`UPDATE worktree_transitions SET is_current = 0 WHERE worktree_transition_id = ? AND transition_revision <> ? AND is_current = 1`,
-			tr.WorktreeTransitionID, tr.TransitionRevision); err != nil {
-			return err
-		}
-	}
-	return execSQL(tx.conn, `
-		INSERT INTO worktree_transitions (
-			worktree_transition_id, transition_revision, is_current,
-			from_worktree_id, to_worktree_id, from_snapshot_id, to_snapshot_id,
-			kind, lineage_assessment, source_watermark, actionable, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(worktree_transition_id, transition_revision) DO UPDATE SET
-			is_current         = excluded.is_current,
-			from_snapshot_id   = excluded.from_snapshot_id,
-			to_snapshot_id     = excluded.to_snapshot_id,
-			lineage_assessment = excluded.lineage_assessment,
-			source_watermark   = excluded.source_watermark,
-			actionable         = excluded.actionable,
-			updated_seq        = excluded.updated_seq,
-			payload_json       = excluded.payload_json
-	`, tr.WorktreeTransitionID, tr.TransitionRevision, tr.IsCurrent,
-		tr.FromWorktreeID, tr.ToWorktreeID, tr.FromSnapshotID, tr.ToSnapshotID,
-		tr.Kind, tr.LineageAssessment, tr.SourceWatermark, tr.Actionable, seq, tr.PayloadJSON)
-}
-
 func (tx *Tx) UpsertCapabilityInventory(inv CapabilityInventory) error {
 	seq := inv.UpdatedSeq
 	if seq == 0 {

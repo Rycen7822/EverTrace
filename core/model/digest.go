@@ -10,7 +10,6 @@ type SemanticDigestTrigger string
 const (
 	DigestTriggerBudgetBackstop SemanticDigestTrigger = "budget_backstop"
 	DigestTriggerEpisodeFinal   SemanticDigestTrigger = "episode_finalization"
-	DigestTriggerSourceMessages SemanticDigestTrigger = "source_messages"
 )
 
 type SemanticDigestStatus string
@@ -28,24 +27,6 @@ const (
 	CompletenessPartial  SemanticCompleteness = "partial"
 	CompletenessUnknown  SemanticCompleteness = "unknown"
 )
-
-type SemanticSourceTarget struct {
-	SourceInstanceID string       `json:"source_instance_id"`
-	SourceRevision   string       `json:"source_revision"`
-	RepositoryID     RepositoryID `json:"repository_id"`
-	WorktreeID       WorktreeID   `json:"worktree_id"`
-}
-
-func (t SemanticSourceTarget) Validate() error {
-	if !validBoundedText(t.SourceInstanceID, MaxSourceIdentityBytes) ||
-		!validBoundedText(t.SourceRevision, MaxSourceIdentityBytes) {
-		return NewError(ErrorInvalidInput, "invalid semantic source target")
-	}
-	if err := t.RepositoryID.Validate(); err != nil {
-		return err
-	}
-	return t.WorktreeID.Validate()
-}
 
 type SemanticStructuredDelta struct {
 	Label      string                    `json:"label"`
@@ -80,55 +61,33 @@ func (o SemanticOmission) Validate() error {
 type SemanticCandidateKind string
 
 const (
-	CandidateKindScenarioPatch     SemanticCandidateKind = "scenario_patch"
-	CandidateKindAtomProposal      SemanticCandidateKind = "atom_proposal"
-	CandidateKindProcedureProposal SemanticCandidateKind = "procedure_proposal"
+	CandidateKindAtomProposal SemanticCandidateKind = "atom_proposal"
 )
 
 type SemanticCandidate struct {
-	Kind             SemanticCandidateKind     `json:"kind"`
-	TargetAtomID     *AtomID                   `json:"target_atom_id,omitempty"`
-	TargetProcID     *ProcedureID              `json:"target_procedure_id,omitempty"`
-	BaseRevisionID   *RevisionID               `json:"base_revision_id,omitempty"`
-	AtomPayload      *AtomProposalPayload      `json:"atom_payload,omitempty"`
-	ProcedurePayload *ProcedureProposalPayload `json:"procedure_payload,omitempty"`
+	Kind           SemanticCandidateKind `json:"kind"`
+	TargetAtomID   *AtomID               `json:"target_atom_id,omitempty"`
+	BaseRevisionID *RevisionID           `json:"base_revision_id,omitempty"`
+	AtomPayload    *AtomProposalPayload  `json:"atom_payload,omitempty"`
 }
 
 func (c SemanticCandidate) Validate() error {
-	switch c.Kind {
-	case CandidateKindAtomProposal:
-		if c.AtomPayload == nil {
-			return NewError(ErrorInvalidInput, "atom_proposal candidate requires payload")
-		}
-		if err := c.AtomPayload.Validate(); err != nil {
-			return err
-		}
-		if c.AtomPayload.Operation == ProposalOpCreate && (c.TargetAtomID != nil || c.BaseRevisionID != nil) {
-			return NewError(ErrorInvalidInput, "create atom candidate must not set target or base")
-		}
-		if c.AtomPayload.Operation != ProposalOpCreate && (c.TargetAtomID == nil || c.BaseRevisionID == nil) {
-			return NewError(ErrorInvalidInput, "non-create atom candidate requires target and base")
-		}
-		return nil
-	case CandidateKindProcedureProposal:
-		if c.ProcedurePayload == nil {
-			return NewError(ErrorInvalidInput, "procedure_proposal candidate requires payload")
-		}
-		if err := c.ProcedurePayload.Validate(); err != nil {
-			return err
-		}
-		if c.ProcedurePayload.Operation == ProposalOpCreate && (c.TargetProcID != nil || c.BaseRevisionID != nil) {
-			return NewError(ErrorInvalidInput, "create procedure candidate must not set target or base")
-		}
-		if c.ProcedurePayload.Operation != ProposalOpCreate && (c.TargetProcID == nil || c.BaseRevisionID == nil) {
-			return NewError(ErrorInvalidInput, "non-create procedure candidate requires target and base")
-		}
-		return nil
-	case CandidateKindScenarioPatch:
-		return nil
-	default:
+	if c.Kind != CandidateKindAtomProposal {
 		return NewError(ErrorInvalidInput, "unknown semantic candidate kind")
 	}
+	if c.AtomPayload == nil {
+		return NewError(ErrorInvalidInput, "atom_proposal candidate requires payload")
+	}
+	if err := c.AtomPayload.Validate(); err != nil {
+		return err
+	}
+	if c.AtomPayload.Operation == ProposalOpCreate && (c.TargetAtomID != nil || c.BaseRevisionID != nil) {
+		return NewError(ErrorInvalidInput, "create atom candidate must not set target or base")
+	}
+	if c.AtomPayload.Operation != ProposalOpCreate && (c.TargetAtomID == nil || c.BaseRevisionID == nil) {
+		return NewError(ErrorInvalidInput, "non-create atom candidate requires target and base")
+	}
+	return nil
 }
 
 type SemanticDigestApplication struct {
@@ -209,14 +168,9 @@ type SemanticDigest struct {
 	JobFingerprint               [32]byte                  `json:"job_fingerprint"`
 	Status                       SemanticDigestStatus      `json:"status"`
 	CreatedAtUS                  int64                     `json:"created_at_us"`
-	SourceTarget                 *SemanticSourceTarget     `json:"source_target,omitempty"`
 }
 
 func (d SemanticDigest) RecomputeJobFingerprint() ([32]byte, error) {
-	if d.SourceTarget != nil {
-		return SourceJobFingerprint(*d.SourceTarget, d.FromWatermark, d.ToWatermark, d.SelectedDirectRefs,
-			d.ModelID, d.PromptHash, d.SchemaVersion, d.AlgorithmRevision, d.EffectiveConfigHash)
-	}
 	if d.EpisodeID == nil || d.EpisodeRevisionID == nil {
 		return [32]byte{}, NewError(ErrorInvalidInput, "episode digest requires episode_id and episode_revision_id")
 	}
@@ -231,24 +185,10 @@ func (d SemanticDigest) Validate() error {
 	if err := d.Application.Validate(); err != nil {
 		return err
 	}
-	if d.SourceTarget != nil {
-		if err := d.SourceTarget.Validate(); err != nil {
-			return err
-		}
-		if d.EpisodeID != nil || d.EpisodeRevisionID != nil || d.TaskID != nil ||
-			d.EpisodeSourceWatermark != nil || d.EpisodeConfirmationWatermark != nil ||
-			d.RepositoryID == nil || *d.RepositoryID != d.SourceTarget.RepositoryID ||
-			d.WorktreeID == nil || *d.WorktreeID != d.SourceTarget.WorktreeID ||
-			d.Trigger != DigestTriggerSourceMessages || len(d.Application.Candidates) != 0 {
-			return NewError(ErrorInvalidInput, "invalid source semantic digest")
-		}
-	} else {
-		if d.EpisodeID == nil || d.EpisodeRevisionID == nil || d.TaskID == nil ||
-			d.EpisodeSourceWatermark == nil || *d.EpisodeSourceWatermark != d.ToWatermark ||
-			d.EpisodeConfirmationWatermark == nil || *d.EpisodeConfirmationWatermark > d.ToWatermark ||
-			d.Trigger == DigestTriggerSourceMessages {
-			return NewError(ErrorInvalidInput, "invalid episode semantic digest")
-		}
+	if d.EpisodeID == nil || d.EpisodeRevisionID == nil || d.TaskID == nil ||
+		d.EpisodeSourceWatermark == nil || *d.EpisodeSourceWatermark != d.ToWatermark ||
+		d.EpisodeConfirmationWatermark == nil || *d.EpisodeConfirmationWatermark > d.ToWatermark {
+		return NewError(ErrorInvalidInput, "invalid episode semantic digest")
 	}
 	if d.FromWatermark >= d.ToWatermark ||
 		(d.WorktreeID != nil && d.RepositoryID == nil) ||
@@ -314,35 +254,6 @@ func JobFingerprint(
 	))
 }
 
-func SourceJobFingerprint(
-	source SemanticSourceTarget,
-	afterSeq, throughSeq uint64,
-	selectedDirectRefs []string,
-	modelID string,
-	promptHash [32]byte,
-	schemaVersion uint32,
-	algorithmRevision string,
-	effectiveConfigHash [32]byte,
-) ([32]byte, error) {
-	if err := source.Validate(); err != nil {
-		return [32]byte{}, err
-	}
-	return canonical.SHA256("evertrace.semantic_derivation.source_job", 1, canonical.Seq(
-		canonical.String(source.SourceInstanceID),
-		canonical.String(source.SourceRevision),
-		canonical.String(source.RepositoryID.String()),
-		canonical.String(source.WorktreeID.String()),
-		canonical.Uint64(afterSeq),
-		canonical.Uint64(throughSeq),
-		canonicalStringSeq(selectedDirectRefs),
-		canonical.String(modelID),
-		canonical.Bytes(promptHash[:]),
-		canonical.Uint64(uint64(schemaVersion)),
-		canonical.String(algorithmRevision),
-		canonical.Bytes(effectiveConfigHash[:]),
-	))
-}
-
 type DerivationRunStatus string
 
 const (
@@ -381,14 +292,9 @@ type SemanticDerivationRun struct {
 	AlgorithmRevision   string                    `json:"algorithm_revision"`
 	EffectiveConfigHash [32]byte                  `json:"effective_config_hash"`
 	CreatedAtUS         int64                     `json:"created_at_us"`
-	SourceTarget        *SemanticSourceTarget     `json:"source_target,omitempty"`
 }
 
 func (r SemanticDerivationRun) RecomputeJobFingerprint() ([32]byte, error) {
-	if r.SourceTarget != nil {
-		return SourceJobFingerprint(*r.SourceTarget, r.FromWatermark, r.ToWatermark, r.SelectedDirectRefs,
-			r.ModelID, r.PromptHash, r.SchemaVersion, r.AlgorithmRevision, r.EffectiveConfigHash)
-	}
 	if r.EpisodeID == nil || r.EpisodeRevisionID == nil {
 		return [32]byte{}, NewError(ErrorInvalidInput, "episode derivation run requires episode_id and episode_revision_id")
 	}
@@ -400,14 +306,7 @@ func (r SemanticDerivationRun) Validate() error {
 	if err := r.DerivationRunID.Validate(); err != nil {
 		return err
 	}
-	if r.SourceTarget != nil {
-		if r.EpisodeID != nil || r.EpisodeRevisionID != nil {
-			return NewError(ErrorInvalidInput, "source derivation run must not set episode IDs")
-		}
-		if err := r.SourceTarget.Validate(); err != nil {
-			return err
-		}
-	} else if r.EpisodeID == nil || r.EpisodeRevisionID == nil {
+	if r.EpisodeID == nil || r.EpisodeRevisionID == nil {
 		return NewError(ErrorInvalidInput, "episode derivation run requires episode IDs")
 	}
 	if r.FromWatermark >= r.ToWatermark ||

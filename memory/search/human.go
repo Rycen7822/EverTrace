@@ -96,9 +96,6 @@ func (r *HumanRetriever) Retrieve(ctx context.Context, in HumanSearchInput) (*En
 	if facets.LifecycleBoundary == "" {
 		facets.LifecycleBoundary = LifecycleAny
 	}
-	if len(facets.RelationRequirements) > 0 {
-		facets.RelationRequirements = normalizeHumanRelationRequirements(facets.RelationRequirements)
-	}
 	if facets.ScopeBoundary == nil {
 		switch {
 		case in.TaskID != nil:
@@ -232,28 +229,4 @@ func (r *HumanRetriever) Retrieve(ctx context.Context, in HumanSearchInput) (*En
 		return nil, err
 	}
 	return engRes, nil
-}
-
-func normalizeHumanRelationRequirements(reqs []string) []string {
-	seen := make(map[string]struct{}, len(reqs)*2)
-	out := make([]string, 0, len(reqs)*2)
-	add := func(k string) {
-		if k == "" {
-			return
-		}
-		if _, dup := seen[k]; !dup {
-			seen[k] = struct{}{}
-			out = append(out, k)
-		}
-	}
-	for _, r := range reqs {
-		add(r)
-		switch r {
-		case "procedure_to_usage":
-			add(ProcedureUsageRelation)
-		case "usage_to_verified_result":
-			add(UsageOutcomeRelation)
-		}
-	}
-	return out
 }

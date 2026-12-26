@@ -49,15 +49,6 @@ func (k AtomKind) IsDescriptive() bool {
 	}
 }
 
-func (k AtomKind) SupportsObjectiveEvidence() bool {
-	switch k {
-	case AtomKindFact, AtomKindFailure, AtomKindOutcome, AtomKindResult, AtomKindClaim, AtomKindCitation:
-		return true
-	default:
-		return false
-	}
-}
-
 func (k AtomKind) IsValidAgentInferredDescriptiveEpistemic(ep EpistemicStatus) bool {
 	return k.IsDescriptive() && (ep == EpistemicUnverified || (k == AtomKindAnnotation && ep == EpistemicNotApplicable))
 }
@@ -96,16 +87,14 @@ func (s AtomLifecycleStatus) Valid() bool {
 type AtomAuthority string
 
 const (
-	AuthorityUserExplicit      AtomAuthority = "user_explicit"
-	AuthorityProjectPolicy     AtomAuthority = "project_policy"
-	AuthorityObjectiveEvidence AtomAuthority = "objective_evidence"
-	AuthorityAgentInferred     AtomAuthority = "agent_inferred"
-	AuthorityImportedClaim     AtomAuthority = "imported_claim"
+	AuthorityUserExplicit  AtomAuthority = "user_explicit"
+	AuthorityProjectPolicy AtomAuthority = "project_policy"
+	AuthorityAgentInferred AtomAuthority = "agent_inferred"
 )
 
 func (a AtomAuthority) Valid() bool {
 	switch a {
-	case AuthorityUserExplicit, AuthorityProjectPolicy, AuthorityObjectiveEvidence, AuthorityAgentInferred, AuthorityImportedClaim:
+	case AuthorityUserExplicit, AuthorityProjectPolicy, AuthorityAgentInferred:
 		return true
 	default:
 		return false
@@ -144,9 +133,7 @@ func (p AtomProvenance) Valid() bool { return p.order() >= 0 }
 type UserAuthorizationMode string
 
 const (
-	UserAuthStatement               UserAuthorizationMode = "user_statement"
-	UserAuthCurrentTaskExactMessage UserAuthorizationMode = "current_task_exact_message"
-	UserAuthWebAcceptance           UserAuthorizationMode = "web_acceptance"
+	UserAuthWebAcceptance UserAuthorizationMode = "web_acceptance"
 )
 
 type SemanticQualifier struct {
@@ -312,51 +299,12 @@ type UserAuthorizationProvenance struct {
 	AcceptanceEventRef       *string               `json:"acceptance_event_ref"`
 }
 
-type PolicyAuthorityProvenance struct {
-	PolicySourceKind        string   `json:"policy_source_kind"`
-	PolicySourceRevisionRef string   `json:"policy_source_revision_ref"`
-	PolicyContentHash       [32]byte `json:"policy_content_hash"`
-	HostResolvedScope       Scope    `json:"host_resolved_scope"`
-	AdapterManifestID       string   `json:"adapter_manifest_id"`
-}
-
-type FutureCueLifecycleExprs struct {
-	SuppressExpr ConstraintExpr `json:"suppress_expr"`
-	ResolveExpr  ConstraintExpr `json:"resolve_expr"`
-}
-
-func (f FutureCueLifecycleExprs) Equal(other FutureCueLifecycleExprs) bool {
-	return f.SuppressExpr.Equal(other.SuppressExpr) && f.ResolveExpr.Equal(other.ResolveExpr)
-}
-
-func (f FutureCueLifecycleExprs) Clone() FutureCueLifecycleExprs {
-	return FutureCueLifecycleExprs{
-		SuppressExpr: f.SuppressExpr.Clone(),
-		ResolveExpr:  f.ResolveExpr.Clone(),
-	}
-}
-
-func (f FutureCueLifecycleExprs) Validate() error {
-	if err := f.SuppressExpr.Validate(); err != nil {
-		return err
-	}
-	return f.ResolveExpr.Validate()
-}
-
-func (f FutureCueLifecycleExprs) CanonicalValue() canonical.Value {
-	return canonical.Map(
-		canonical.Entry("suppress_expr", f.SuppressExpr.CanonicalValue()),
-		canonical.Entry("resolve_expr", f.ResolveExpr.CanonicalValue()),
-	)
-}
-
 type AtomDraft struct {
 	Kind                    AtomKind                               `json:"kind"`
 	EpistemicStatus         EpistemicStatus                        `json:"epistemic_status"`
 	Value                   AtomValue                              `json:"value"`
 	Scope                   Scope                                  `json:"scope"`
 	ApplicabilityExpr       ApplicabilityExpr                      `json:"applicability_expr"`
-	FutureCueLifecycleExprs *FutureCueLifecycleExprs               `json:"future_cue_lifecycle_exprs,omitempty"`
 	ValidityInterval        ValidityInterval                       `json:"validity_interval"`
 	Provenance              codec.NonNilSlice[AtomProvenance]      `json:"provenance"`
 	SourceObservationRefs   codec.NonNilSlice[SourceObservationID] `json:"source_observation_refs"`
@@ -373,12 +321,6 @@ func (d AtomDraft) Equal(other AtomDraft) bool {
 		!d.ValidityInterval.Equal(other.ValidityInterval) {
 		return false
 	}
-	if (d.FutureCueLifecycleExprs == nil) != (other.FutureCueLifecycleExprs == nil) {
-		return false
-	}
-	if d.FutureCueLifecycleExprs != nil && !d.FutureCueLifecycleExprs.Equal(*other.FutureCueLifecycleExprs) {
-		return false
-	}
 	return slices.Equal(d.Provenance, other.Provenance) &&
 		slices.Equal(d.SourceObservationRefs, other.SourceObservationRefs) &&
 		slices.Equal(d.EvidenceRefs, other.EvidenceRefs) &&
@@ -391,10 +333,6 @@ func (d AtomDraft) Clone() AtomDraft {
 	out := d
 	out.Value = d.Value.Clone()
 	out.ApplicabilityExpr = d.ApplicabilityExpr.Clone()
-	if d.FutureCueLifecycleExprs != nil {
-		fc := d.FutureCueLifecycleExprs.Clone()
-		out.FutureCueLifecycleExprs = &fc
-	}
 	out.ValidityInterval.ValidUntilUS = clonePtr(d.ValidityInterval.ValidUntilUS)
 	out.Provenance = cloneNonNilSlice(d.Provenance)
 	out.SourceObservationRefs = cloneNonNilSlice(d.SourceObservationRefs)
@@ -433,14 +371,6 @@ func (d AtomDraft) ValidateUnprivileged() error {
 	if err := d.ApplicabilityExpr.Validate(); err != nil {
 		return err
 	}
-	if d.FutureCueLifecycleExprs != nil {
-		if !d.Kind.IsNormative() {
-			return NewError(ErrorInvalidInput, "future_cue_lifecycle_exprs allowed only for normative atoms")
-		}
-		if err := d.FutureCueLifecycleExprs.Validate(); err != nil {
-			return err
-		}
-	}
 	if err := d.ValidityInterval.Validate(); err != nil {
 		return err
 	}
@@ -454,17 +384,12 @@ func (d AtomDraft) ValidateUnprivileged() error {
 }
 
 func (d AtomDraft) CanonicalValue() canonical.Value {
-	lifecycleVal := canonical.Null()
-	if d.FutureCueLifecycleExprs != nil {
-		lifecycleVal = d.FutureCueLifecycleExprs.CanonicalValue()
-	}
 	return canonical.Map(
 		canonical.Entry("kind", canonical.String(string(d.Kind))),
 		canonical.Entry("epistemic_status", canonical.String(string(d.EpistemicStatus))),
 		canonical.Entry("value", d.Value.CanonicalValue()),
 		canonical.Entry("scope", d.Scope.CanonicalValue()),
 		canonical.Entry("applicability_expr", d.ApplicabilityExpr.CanonicalValue()),
-		canonical.Entry("future_cue_lifecycle_exprs", lifecycleVal),
 		canonical.Entry("validity_interval", d.ValidityInterval.CanonicalValue()),
 		canonical.Entry("provenance", canonicalStringSeq(d.Provenance)),
 		canonical.Entry("source_observation_refs", canonicalStringSeq(d.SourceObservationRefs)),
@@ -494,11 +419,9 @@ type Atom struct {
 	Scope                       Scope                                  `json:"scope"`
 	ConditionIRVersion          uint32                                 `json:"condition_ir_version"`
 	ApplicabilityExpr           ApplicabilityExpr                      `json:"applicability_expr"`
-	FutureCueLifecycleExprs     *FutureCueLifecycleExprs               `json:"future_cue_lifecycle_exprs,omitempty"`
 	ValidityInterval            ValidityInterval                       `json:"validity_interval"`
 	Provenance                  codec.NonNilSlice[AtomProvenance]      `json:"provenance"`
 	UserAuthorizationProvenance *UserAuthorizationProvenance           `json:"user_authorization_provenance"`
-	PolicyAuthorityProvenance   *PolicyAuthorityProvenance             `json:"policy_authority_provenance"`
 	SourceObservationRefs       codec.NonNilSlice[SourceObservationID] `json:"source_observation_refs"`
 	EvidenceRefs                codec.NonNilSlice[string]              `json:"evidence_refs"`
 	SupersedesRevisionRefs      codec.NonNilSlice[RevisionID]          `json:"supersedes_revision_refs"`
@@ -565,7 +488,6 @@ func (a Atom) Draft() AtomDraft {
 		Value:                   a.Value,
 		Scope:                   a.Scope,
 		ApplicabilityExpr:       a.ApplicabilityExpr,
-		FutureCueLifecycleExprs: a.FutureCueLifecycleExprs,
 		ValidityInterval:        a.ValidityInterval,
 		Provenance:              a.Provenance,
 		SourceObservationRefs:   a.SourceObservationRefs,
@@ -599,14 +521,6 @@ func (a Atom) Validate() error {
 	}
 	if err := a.ApplicabilityExpr.Validate(); err != nil {
 		return err
-	}
-	if a.FutureCueLifecycleExprs != nil {
-		if !a.Kind.IsNormative() {
-			return NewError(ErrorInvalidInput, "future_cue_lifecycle_exprs requires normative atom")
-		}
-		if err := a.FutureCueLifecycleExprs.Validate(); err != nil {
-			return err
-		}
 	}
 	if err := a.ValidityInterval.Validate(); err != nil {
 		return err
@@ -642,8 +556,8 @@ func (a Atom) Validate() error {
 	if err := validateUnprivilegedAtomAxes(a.Kind, a.EpistemicStatus, a.Provenance, a.EvidenceRefs); err != nil {
 		return err
 	}
-	if a.EpistemicStatus == EpistemicSupported && (a.Authority == AuthorityAgentInferred || a.Authority == AuthorityImportedClaim) {
-		return NewError(ErrorInvalidInput, "agent_inferred and imported_claim atoms cannot be supported")
+	if a.EpistemicStatus == EpistemicSupported && a.Authority == AuthorityAgentInferred {
+		return NewError(ErrorInvalidInput, "agent_inferred atoms cannot be supported")
 	}
 	return a.validateAuthority()
 }
@@ -653,8 +567,8 @@ func (a Atom) validateAuthority() error {
 	switch a.Authority {
 	case AuthorityUserExplicit:
 		user := a.UserAuthorizationProvenance
-		if user == nil || a.PolicyAuthorityProvenance != nil {
-			return NewError(ErrorInvalidInput, "user_explicit requires user_authorization_provenance only")
+		if user == nil {
+			return NewError(ErrorInvalidInput, "user_explicit requires user_authorization_provenance")
 		}
 		if err := user.UserSourceObservationRef.Validate(); err != nil {
 			return err
@@ -673,56 +587,21 @@ func (a Atom) validateAuthority() error {
 			user.ExactValueHash == zeroHash {
 			return NewError(ErrorInvalidInput, "user authorization provenance mismatch")
 		}
-		switch user.Mode {
-		case UserAuthStatement:
-			if !a.Kind.IsDescriptive() || a.EpistemicStatus != EpistemicUnverified || user.AcceptanceEventRef != nil {
-				return NewError(ErrorInvalidInput, "invalid user_statement atom")
-			}
-		case UserAuthCurrentTaskExactMessage:
-			if !a.Kind.IsNormative() ||
-				a.Scope.Kind != ScopeTask ||
-				user.AuthorizedScopeCeiling != a.Scope ||
-				a.ApplicabilityExpr.Kind != ApplicabilityKindAlways ||
-				a.ValidityInterval.ValidUntilUS == nil ||
-				user.AcceptanceEventRef != nil {
-				return NewError(ErrorInvalidInput, "invalid current_task_exact_message atom")
-			}
-		case UserAuthWebAcceptance:
-			if user.AuthorizedScopeCeiling != a.Scope ||
-				(!a.Scope.IsLocal() && len(a.SupportsRevisionRefs) == 0) ||
-				user.AcceptanceEventRef == nil || !validIdentifier(*user.AcceptanceEventRef, MaxAtomShortTextBytes) ||
-				a.AcceptedProposalRevisionID == nil {
-				return NewError(ErrorInvalidInput, "invalid web_acceptance atom")
-			}
-		default:
-			return NewError(ErrorInvalidInput, "unknown user authorization mode")
+		if user.Mode != UserAuthWebAcceptance ||
+			user.AuthorizedScopeCeiling != a.Scope ||
+			(!a.Scope.IsLocal() && len(a.SupportsRevisionRefs) == 0) ||
+			user.AcceptanceEventRef == nil || !validIdentifier(*user.AcceptanceEventRef, MaxAtomShortTextBytes) ||
+			a.AcceptedProposalRevisionID == nil {
+			return NewError(ErrorInvalidInput, "invalid web_acceptance atom")
 		}
 	case AuthorityProjectPolicy:
-		pol := a.PolicyAuthorityProvenance
-		if pol == nil || a.UserAuthorizationProvenance != nil {
-			return NewError(ErrorInvalidInput, "project_policy requires policy_authority_provenance only")
-		}
-		if !a.Kind.IsNormative() ||
-			(a.Scope.Kind != ScopeWorktree && a.Scope.Kind != ScopeRepository) ||
-			(pol.HostResolvedScope.Kind != ScopeWorktree && pol.HostResolvedScope.Kind != ScopeRepository) ||
-			pol.HostResolvedScope.Validate() != nil ||
-			!pol.HostResolvedScope.Contains(a.Scope) ||
-			!validIdentifier(pol.PolicySourceKind, MaxAtomShortTextBytes) ||
-			!validIdentifier(pol.PolicySourceRevisionRef, MaxAtomShortTextBytes) ||
-			!validIdentifier(pol.AdapterManifestID, MaxAtomShortTextBytes) ||
-			pol.PolicyContentHash == zeroHash {
+		if a.UserAuthorizationProvenance != nil ||
+			!a.Kind.IsNormative() ||
+			(a.Scope.Kind != ScopeWorktree && a.Scope.Kind != ScopeRepository) {
 			return NewError(ErrorInvalidInput, "invalid project_policy atom")
 		}
-	case AuthorityObjectiveEvidence:
-		if a.UserAuthorizationProvenance != nil || a.PolicyAuthorityProvenance != nil ||
-			!a.Kind.SupportsObjectiveEvidence() ||
-			a.EpistemicStatus != EpistemicSupported ||
-			len(a.EvidenceRefs) == 0 ||
-			!hasObservedProvenance(a.Provenance) {
-			return NewError(ErrorInvalidInput, "invalid objective_evidence atom")
-		}
-	case AuthorityAgentInferred, AuthorityImportedClaim:
-		if a.UserAuthorizationProvenance != nil || a.PolicyAuthorityProvenance != nil {
+	case AuthorityAgentInferred:
+		if a.UserAuthorizationProvenance != nil {
 			return NewError(ErrorInvalidInput, "unprivileged atom must not carry authorization provenance")
 		}
 	}
@@ -743,10 +622,8 @@ func (a Atom) ValidateSuccessor(next Atom) error {
 	}
 	authoritySame := a.Authority == next.Authority
 	acceptedAuthorityChange := next.AcceptedProposalRevisionID != nil &&
-		(next.Authority == AuthorityObjectiveEvidence ||
-			(next.Authority == AuthorityUserExplicit && next.UserAuthorizationProvenance != nil &&
-				(next.UserAuthorizationProvenance.Mode == UserAuthCurrentTaskExactMessage ||
-					next.UserAuthorizationProvenance.Mode == UserAuthWebAcceptance)))
+		next.Authority == AuthorityUserExplicit && next.UserAuthorizationProvenance != nil &&
+		next.UserAuthorizationProvenance.Mode == UserAuthWebAcceptance
 
 	supportReplacedGlobal := a.Scope.Kind == ScopeGlobal && next.Scope.Kind == ScopeGlobal &&
 		next.LifecycleStatus == AtomLifecycleActive && len(next.SupportsRevisionRefs) > 0 &&

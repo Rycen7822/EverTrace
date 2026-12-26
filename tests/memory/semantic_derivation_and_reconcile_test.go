@@ -282,7 +282,6 @@ func TestSynthesisSeparableCandidateFailureAndExtractReconcileGuards(t *testing.
 			ThroughWatermark: 2,
 		},
 		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obsUser.ObsID, obsTool.ObsID},
-		CaptureSummary:        model.DefaultCaptureSummary(),
 	}
 	epJSON, _ := json.Marshal(ep)
 	if err := h.st.WithWriteTx(ctx, func(tx *store.Tx) error {
@@ -598,7 +597,6 @@ func TestDecoupledDistillationSignalAndSurgicalProcedurePatches(t *testing.T) {
 		[]string{"image manifest verified"},
 		[]string{obs1.ObsID.String()},
 	)
-	existingDraft.StageAlignment = nil
 	existingProc := h.seedActiveProcedure(
 		existingDraft,
 		model.ProcedureActiveStable,

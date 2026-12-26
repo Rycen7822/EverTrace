@@ -753,7 +753,6 @@ func (d *Daemon) publishRuntimeSnapshotForConfig(_ context.Context, cfg *config.
 			MaxBundleBytes:         uint64(budget.MaxBundleBytes),
 			MaxUntrackedFileBytes:  uint64(budget.MaxUntrackedFileBytes),
 			MaxUntrackedTotalBytes: uint64(budget.MaxUntrackedTotalBytes),
-			RecallCueGate:          wire.RecallCueGateDisabled,
 		},
 	)
 	if err != nil {

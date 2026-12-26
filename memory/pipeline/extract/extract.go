@@ -63,7 +63,6 @@ type Outcome struct {
 
 func DigestBaseEligible(digest model.SemanticDigest, episode model.WorkEpisode) bool {
 	return digest.Status == model.DigestStatusLLMEnriched &&
-		digest.SourceTarget == nil &&
 		episode.LifecycleStatus == model.EpisodeClosed &&
 		episode.RepositoryInstanceID != nil &&
 		len(digest.SelectedDirectRefs) > 0

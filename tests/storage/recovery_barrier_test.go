@@ -423,11 +423,9 @@ func TestRecoveryClassifierShellGates64KCapMultiWorktreeProbeAndAGYSymlink(t *te
 
 	env := testkit.NewEnv(t)
 	snap := env.PublishSnapshot(t, testkit.SnapshotOptions{
-		Generation:                 2,
-		RecoveryGate:               wire.RecoveryGateActive,
-		RecoveryAdapterManifestID:  "native-hook-v1",
-		RecallCueGate:              wire.RecallCueGateActive,
-		RecallCueAdapterManifestID: "native-hook-v1",
+		Generation:                2,
+		RecoveryGate:              wire.RecoveryGateActive,
+		RecoveryAdapterManifestID: "native-hook-v1",
 	})
 	raw, err := os.ReadFile(env.SnapshotPath)
 	if err != nil || !bytes.HasPrefix(raw, []byte("ETRUN001")) {

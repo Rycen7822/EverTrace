@@ -491,8 +491,12 @@ func (s *Store) WithWriteTx(ctx context.Context, fn func(tx *Tx) error) error {
 			return err
 		}
 
-		if tx.invalidateVectors && s.vectorIndex != nil {
-			s.vectorIndex.Invalidate()
+		if s.vectorIndex != nil {
+			if tx.invalidateVectors {
+				s.vectorIndex.InvalidateSeq(tx.seq)
+			} else {
+				s.vectorIndex.ObserveSeq(tx.seq)
+			}
 		}
 		return nil
 	})

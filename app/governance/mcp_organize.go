@@ -842,24 +842,11 @@ func revProtectAtomDraft(d *model.AtomDraft, key *security.DeviceKey) {
 	if d.ApplicabilityExpr.Kind == model.ApplicabilityKindConstraint {
 		revProtectConstraintExpr(d.ApplicabilityExpr.Constraint, key)
 	}
-	if d.FutureCueLifecycleExprs != nil {
-		revProtectConstraintExpr(&d.FutureCueLifecycleExprs.SuppressExpr, key)
-		revProtectConstraintExpr(&d.FutureCueLifecycleExprs.ResolveExpr, key)
-	}
 	wasSorted := revStrictlySorted(d.EvidenceRefs)
 	if revProtectStringsInPlace(d.EvidenceRefs, key) && wasSorted {
 		slices.Sort(d.EvidenceRefs)
 		d.EvidenceRefs = slices.Compact(d.EvidenceRefs)
 	}
-}
-
-func revProtectStepAlignment(st *model.ProcedureStepAlignment, key *security.DeviceKey) {
-	if st == nil {
-		return
-	}
-	revProtectConstraintExpr(&st.Entry, key)
-	revProtectConstraintExpr(&st.Progress, key)
-	revProtectConstraintExpr(&st.Completed, key)
 }
 
 func revProtectProcedureDraft(d *model.ProcedureDraft, key *security.DeviceKey) {
@@ -877,16 +864,6 @@ func revProtectProcedureDraft(d *model.ProcedureDraft, key *security.DeviceKey) 
 	revProtectConstraintExpr(&d.ApplicabilityExpr, key)
 	revProtectConstraintExpr(&d.AvoidExpr, key)
 	revProtectConstraintExpr(&d.CompletionExpr, key)
-	if d.StageAlignment != nil {
-		for i := range d.StageAlignment.Main {
-			revProtectStepAlignment(&d.StageAlignment.Main[i], key)
-		}
-		for i := range d.StageAlignment.Branches {
-			for j := range d.StageAlignment.Branches[i].Steps {
-				revProtectStepAlignment(&d.StageAlignment.Branches[i].Steps[j], key)
-			}
-		}
-	}
 	revProtectStringsInPlace(d.Actions.Stages, key)
 	for i := range d.Actions.Branches {
 		d.Actions.Branches[i].Label = revProtectString(d.Actions.Branches[i].Label, key)

@@ -355,7 +355,7 @@ func seedAtom(t *testing.T, st *store.Store, a model.Atom, seqOffset int64) {
 
 func TestStaticAssetsUnchangedSHA256AndNoInlineHandlers(t *testing.T) {
 	expected := map[string]string{
-		"/app.js":      "6cfc437a51a1d6fb3fb85e64906bd102d6da1b631749b16000a34e0304cc705e",
+		"/app.js":      "87251ed1d94301b9b084180e24db99bf13cc75b678335cc1272e0352c055adbd",
 		"/styles.css":  "c71e8c4d6beffa30e6c53db66c3d2f486857e823d2e22b2e06cdcb53040c373b",
 		"/favicon.svg": "5ae88fc70a38a4d7a218192b12eead65abcbf9513ec178643b4c4a67881dfebe",
 	}

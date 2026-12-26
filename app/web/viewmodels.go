@@ -152,7 +152,6 @@ type DetailData struct {
 	ProposalHistory          *ProposalHistoryData
 	Semantic                 *SemanticContentView
 	AtomCorrection           *AtomCorrectionView
-	ProcedureUsage           *ProcedureUsagePageView
 	Evidence                 *EvidenceDetailView
 	SourceContext            *SourceContextView
 	SourceState              string
@@ -330,8 +329,6 @@ type AtomContentView struct {
 	Scope                          any
 	ConditionIRVersion             int
 	ApplicabilityExpr              any
-	HasFutureCueLifecycleExprs     bool
-	FutureCueLifecycleExprs        any
 	SourceObservationRefs          []string
 	SupersedesRevisionRefs         []string
 	SupportsRevisionRefs           []string
@@ -339,8 +336,6 @@ type AtomContentView struct {
 	Provenance                     any
 	HasUserAuthorizationProvenance bool
 	UserAuthorizationProvenance    any
-	HasPolicyAuthorityProvenance   bool
-	PolicyAuthorityProvenance      any
 }
 
 type ProcedureBranchView struct {
@@ -374,8 +369,6 @@ type ProcedureContentView struct {
 	ApplicabilityExpr   any
 	AvoidExpr           any
 	CompletionExpr      any
-	HasStageAlignment   bool
-	StageAlignment      any
 	SupportRevisionRefs []string
 }
 
@@ -674,7 +667,6 @@ type ProposalReviewBodyView struct {
 	AtomDraft              *SemanticContentView
 	ProcedureDraft         *SemanticContentView
 	Coverage               ProcedureCoverageView
-	BaseUsage              ProcedureUsagePageView
 	CoreChange             *CoreMembershipProposalChangeView
 	FallbackSummary        string
 	SourceRefTotal         int
@@ -729,7 +721,6 @@ type AtomEditFormView struct {
 type ProcedureEditFormView struct {
 	Title       string
 	Summary     string
-	Aligned     bool
 	Stages      []string
 	DoneSuccess []string
 	DoneAbort   []string
@@ -843,18 +834,6 @@ type ProposalEditData struct {
 	Changes          []ProposalChangeRow
 	CandidateContent SemanticContentView
 	Coverage         ProcedureCoverageView
-}
-
-type ProcedureUsagePageView struct {
-	Title               string
-	Review              bool
-	Loaded              bool
-	Continuing          bool
-	Frontier            string
-	ShowProbationBanner bool
-	PublicationState    string
-	SupportState        string
-	PublicationNote     string
 }
 
 type SearchResultsData struct {

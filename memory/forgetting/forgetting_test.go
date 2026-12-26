@@ -1197,7 +1197,7 @@ func TestPruningExemptionTransitionsAndNegativePairs(t *testing.T) {
 			ProcedureRevisionID: proc.RevisionID,
 			FromState:           &from,
 			ToState:             string(model.ProcedureActiveStable),
-			Reason:              string(model.ProcReasonObjectiveSuccesses),
+			Reason:              string(model.ProcReasonManual),
 			IsCurrent:           true,
 			CreatedAtUS:         t0 + 21*dayUS,
 			PayloadJSON:         `{}`,

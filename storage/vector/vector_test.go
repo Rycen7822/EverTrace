@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"sort"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -151,6 +150,19 @@ func insertSearchDocs(t *testing.T, conn *sqlite3.Conn, docIDs ...string) {
 	}
 }
 
+func bumpSeq(t *testing.T, conn *sqlite3.Conn) int64 {
+	t.Helper()
+	stmt, _, err := conn.Prepare(`UPDATE store_meta SET seq_counter = seq_counter + 1 WHERE id = 1 RETURNING seq_counter`)
+	if err != nil {
+		t.Fatalf("prepare bumpSeq: %v", err)
+	}
+	defer stmt.Close()
+	if !stmt.Step() {
+		t.Fatalf("step bumpSeq: %v", stmt.Err())
+	}
+	return stmt.ColumnInt64(0)
+}
+
 func TestQuantizeValidationAndAccuracy(t *testing.T) {
 	t.Parallel()
 
@@ -273,7 +285,7 @@ func TestSQ8IndexLazyZeroIdleRAMAndIdleEviction(t *testing.T) {
 		t.Fatalf("upsert: %v", err)
 	}
 	if st := idx.Stats(); st.Loaded || st.ArenaBytes != 0 {
-		t.Fatalf("UpsertTx must not hydrate unloaded arena (0 B idle RAM), got %+v", st)
+		t.Fatalf("UpsertTx must not hydrate unloaded arena, got %+v", st)
 	}
 
 	hashes, err := idx.ExistingHashes(ctx, conn, "embed-v1", 4, []string{"doc:a", "doc:b", "doc:missing"})
@@ -297,10 +309,6 @@ func TestSQ8IndexLazyZeroIdleRAMAndIdleEviction(t *testing.T) {
 	st := idx.Stats()
 	if !st.Loaded || st.DocCount != 2 || st.ArenaBytes <= 0 || st.Model != "embed-v1" || st.Dimension != 4 {
 		t.Fatalf("expected loaded stats, got %+v", st)
-	}
-
-	if got := idx.IdleTimeout(); got != DefaultIdleEvictTimeout {
-		t.Fatalf("default IdleTimeout()=%v, want %v", got, DefaultIdleEvictTimeout)
 	}
 
 	clockMu.Lock()
@@ -327,36 +335,6 @@ func TestSQ8IndexLazyZeroIdleRAMAndIdleEviction(t *testing.T) {
 	}
 	if !idx.Stats().Loaded {
 		t.Fatalf("expected rehydrated arena")
-	}
-
-	customIdx := NewIndex(
-		WithIdleTimeout(5*time.Minute),
-		WithClock(func() time.Time {
-			clockMu.Lock()
-			defer clockMu.Unlock()
-			return curTime
-		}),
-	)
-	defer customIdx.Close()
-	if got := customIdx.IdleTimeout(); got != 5*time.Minute {
-		t.Fatalf("custom IdleTimeout()=%v, want 5m", got)
-	}
-	if _, err := customIdx.Search(ctx, conn, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 1); err != nil {
-		t.Fatalf("custom hydrate: %v", err)
-	}
-	clockMu.Lock()
-	curTime = curTime.Add(4*time.Minute + 59*time.Second)
-	clockMu.Unlock()
-	customIdx.EvictIdle(0)
-	if !customIdx.Stats().Loaded {
-		t.Fatalf("custom WithIdleTimeout arena evicted prematurely before 5m")
-	}
-	clockMu.Lock()
-	curTime = curTime.Add(time.Second)
-	clockMu.Unlock()
-	customIdx.EvictIdle(0)
-	if st := customIdx.Stats(); st.Loaded || st.ArenaBytes != 0 {
-		t.Fatalf("expected custom WithIdleTimeout arena evicted at 5m, got %+v", st)
 	}
 
 	if err := idx.Close(); err != nil {
@@ -555,7 +533,7 @@ func TestSQ8IndexScopePreFilterNonSaturationAndGlobalAtoms(t *testing.T) {
 
 func TestSQ8IndexDeterministicTieBreak(t *testing.T) {
 	conn := openTestDB(t, ":memory:")
-	idx := NewIndex(WithMaxWorkers(4))
+	idx := NewIndex()
 	defer idx.Close()
 	ctx := context.Background()
 
@@ -592,65 +570,73 @@ func TestSQ8IndexDeterministicTieBreak(t *testing.T) {
 	}
 }
 
-func TestSQ8IndexOnDeleteCascadeAndExplicitDelete(t *testing.T) {
+func TestSQ8IndexOnDeleteCascadeAndGenerationBump(t *testing.T) {
 	writer, reader, _ := openWALPair(t)
 	idx := NewIndex()
 	defer idx.Close()
 	ctx := context.Background()
 
-	insertSearchDocs(t, writer, "doc:1", "doc:2", "doc:3", "doc:4")
+	insertSearchDocs(t, writer, "doc:1", "doc:2", "doc:3")
 	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
 		{DocID: "doc:1", ContentHash: "h1", ObjectKind: "atom_revision", RepoID: "repo:1", Embedding: []float32{1, 0, 0, 0}},
 		{DocID: "doc:2", ContentHash: "h2", ObjectKind: "atom_revision", RepoID: "repo:1", Embedding: []float32{0.9, 0.1, 0, 0}},
 		{DocID: "doc:3", ContentHash: "h3", ObjectKind: "atom_revision", RepoID: "repo:1", Embedding: []float32{0.8, 0.2, 0, 0}},
-		{DocID: "doc:4", ContentHash: "h4", ObjectKind: "atom_revision", RepoID: "repo:1", Embedding: []float32{0.7, 0.3, 0, 0}},
 	}, 10); err != nil {
 		t.Fatalf("upsert: %v", err)
 	}
 
 	hits, err := idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
-	if err != nil || len(hits) != 4 || hits[0].DocID != "doc:1" {
+	if err != nil || len(hits) != 3 || hits[0].DocID != "doc:1" {
 		t.Fatalf("initial search got %+v err=%v", hits, err)
 	}
 
-	if err := writer.Exec(`DELETE FROM search_docs WHERE doc_id = 'doc:1'`); err != nil {
-		t.Fatalf("delete search_docs: %v", err)
+	if err := writer.Exec(`
+		BEGIN IMMEDIATE;
+		DELETE FROM search_docs WHERE doc_id = 'doc:1';
+		UPDATE store_meta SET object_deletion_generation = object_deletion_generation + 1 WHERE id = 1;
+		COMMIT;
+	`); err != nil {
+		t.Fatalf("object delete cascade: %v", err)
 	}
-
-	hashes, err := idx.ExistingHashes(ctx, reader, "embed-v1", 4, []string{"doc:1", "doc:2", "doc:3", "doc:4"})
+	hashes, err := idx.ExistingHashes(ctx, reader, "embed-v1", 4, []string{"doc:1", "doc:2", "doc:3"})
 	if err != nil {
 		t.Fatalf("ExistingHashes after cascade: %v", err)
 	}
-	if _, exists := hashes["doc:1"]; exists || len(hashes) != 3 {
+	if _, exists := hashes["doc:1"]; exists || len(hashes) != 2 {
 		t.Fatalf("expected doc:1 cascaded out of search_vectors, got %v", hashes)
 	}
-
 	hits, err = idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
-	if err != nil || len(hits) != 3 || hits[0].DocID != "doc:2" {
-		t.Fatalf("post-cascade reader search got %+v err=%v", hits, err)
+	if err != nil || len(hits) != 2 || hits[0].DocID != "doc:2" {
+		t.Fatalf("post-deletion-gen search got %+v err=%v", hits, err)
 	}
 
-	if err := writer.Exec(`DELETE FROM search_docs WHERE doc_id = 'doc:2'`); err != nil {
-		t.Fatalf("delete doc:2: %v", err)
-	}
-	hits, err = idx.Search(ctx, writer, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
-	if err != nil || len(hits) != 2 || hits[0].DocID != "doc:3" {
-		t.Fatalf("post-cascade writer search got %+v err=%v", hits, err)
-	}
-
-	if err := idx.DeleteTx(ctx, writer, []string{"doc:3", "doc:missing"}); err != nil {
-		t.Fatalf("DeleteTx: %v", err)
+	if err := writer.Exec(`
+		BEGIN IMMEDIATE;
+		DELETE FROM search_docs WHERE doc_id = 'doc:2';
+		UPDATE store_meta SET scope_purge_generation = scope_purge_generation + 1 WHERE id = 1;
+		COMMIT;
+	`); err != nil {
+		t.Fatalf("scope purge cascade: %v", err)
 	}
 	hits, err = idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
-	if err != nil || len(hits) != 1 || hits[0].DocID != "doc:4" {
-		t.Fatalf("post-DeleteTx search got %+v err=%v", hits, err)
+	if err != nil || len(hits) != 1 || hits[0].DocID != "doc:3" {
+		t.Fatalf("post-purge-gen search got %+v err=%v", hits, err)
 	}
 
-	if err := idx.DeleteTx(ctx, writer, []string{"doc:4"}); err != nil {
-		t.Fatalf("DeleteTx last: %v", err)
+	if err := writer.Exec(`
+		BEGIN IMMEDIATE;
+		DELETE FROM search_docs WHERE doc_id = 'doc:3';
+		UPDATE store_meta SET seq_counter = seq_counter + 1 WHERE id = 1;
+		COMMIT;
+	`); err != nil {
+		t.Fatalf("delete last doc: %v", err)
+	}
+	hits, err = idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("empty search after last delete got %+v err=%v", hits, err)
 	}
 	if st := idx.Stats(); st.Loaded || st.ArenaBytes != 0 {
-		t.Fatalf("expected 0 B after deleting last vector, got %+v", st)
+		t.Fatalf("expected 0 B after last vector removed, got %+v", st)
 	}
 }
 
@@ -676,6 +662,7 @@ func TestSQ8IndexTransactionRollbackIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin immediate: %v", err)
 	}
+	bumpSeq(t, writer)
 	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
 		{DocID: "doc:rolledback", ContentHash: "h2", ObjectKind: "atom_revision", RepoID: "repo:1", Embedding: []float32{1, 0, 0, 0}},
 	}, 20); err != nil {
@@ -710,6 +697,7 @@ func TestSQ8IndexTransactionRollbackIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin tx2: %v", err)
 	}
+	seq := bumpSeq(t, writer)
 	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
 		{DocID: "doc:committed", ContentHash: "h1-updated", ObjectKind: "atom_revision", RepoID: "repo:1", Embedding: []float32{1, 0, 0, 0}},
 	}, 10); err != nil {
@@ -724,6 +712,8 @@ func TestSQ8IndexTransactionRollbackIsolation(t *testing.T) {
 	if err := tx2.Commit(); err != nil {
 		t.Fatalf("commit tx2: %v", err)
 	}
+	idx.InvalidateSeq(seq)
+
 	after, err := idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 4)
 	if err != nil || len(after) != 1 || after[0].Score < 0.99 {
 		t.Fatalf("after tx2 commit expected score ~1.0, got %+v err=%v", after, err)
@@ -760,7 +750,7 @@ func TestSQ8IndexRecallAt10VsFloat32Exact(t *testing.T) {
 			}
 
 			unitDocs := make([][]float32, numDocs)
-			a := newArena(fmt.Sprintf("embed-%d", dim), dim, numDocs, 0, 0)
+			a := newArena(arenaKey{model: fmt.Sprintf("embed-%d", dim), dim: uint32(dim)}, numDocs)
 			qBuf := make([]int8, dim)
 			for i := range numDocs {
 				topic := topics[i%numTopics]
@@ -877,7 +867,7 @@ func TestSQ8IndexMemoryBudget100k1024d(t *testing.T) {
 	var before runtime.MemStats
 	runtime.ReadMemStats(&before)
 
-	a := newArena("embed-1024", dim, numDocs, 0, 0)
+	a := newArena(arenaKey{model: "embed-1024", dim: dim}, numDocs)
 	row := make([]byte, dim)
 	for i := range dim {
 		row[i] = byte(int8((i % 255) - 127))
@@ -920,136 +910,6 @@ func TestSQ8IndexMemoryBudget100k1024d(t *testing.T) {
 	}
 }
 
-func TestSQ8IndexConcurrentSearchAndUpsertRace(t *testing.T) {
-	writer, _, dbPath := openWALPair(t)
-	baseTime := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
-	var tick atomic.Int64
-	idx := NewIndex(
-		WithMaxWorkers(4),
-		WithIdleTimeout(time.Second),
-		WithClock(func() time.Time { return baseTime.Add(time.Duration(tick.Add(1)) * time.Second) }),
-	)
-	defer idx.Close()
-	ctx := context.Background()
-
-	const initDocs = 128
-	const extraDocs = 64
-	const dim = 32
-
-	allIDs := make([]string, initDocs+extraDocs)
-	for i := range allIDs {
-		allIDs[i] = fmt.Sprintf("doc:%04d", i)
-	}
-	insertSearchDocs(t, writer, allIDs...)
-
-	rng := rand.New(rand.NewPCG(100, 200))
-	makeVec := func() []float32 {
-		v := make([]float32, dim)
-		for i := range v {
-			v[i] = float32(rng.NormFloat64())
-		}
-		return v
-	}
-
-	initEntries := make([]UpsertEntry, initDocs)
-	for i := range initDocs {
-		initEntries[i] = UpsertEntry{
-			DocID:       allIDs[i],
-			ContentHash: fmt.Sprintf("h%d", i),
-			ObjectKind:  "atom_revision",
-			RepoID:      fmt.Sprintf("repo:%d", i%4),
-			Embedding:   makeVec(),
-		}
-	}
-	if err := idx.UpsertTx(ctx, writer, "embed-race", dim, initEntries, 1); err != nil {
-		t.Fatalf("initial upsert: %v", err)
-	}
-
-	readers := make([]*sqlite3.Conn, 4)
-	for i := range readers {
-		r, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READONLY|sqlite3.OPEN_NOFOLLOW)
-		if err != nil {
-			t.Fatalf("open reader[%d]: %v", i, err)
-		}
-		if err := r.Exec(`PRAGMA query_only = ON; PRAGMA busy_timeout = 2000;`); err != nil {
-			_ = r.Close()
-			t.Fatalf("reader[%d] pragmas: %v", i, err)
-		}
-		readers[i] = r
-		t.Cleanup(func() { _ = r.Close() })
-	}
-
-	var stop atomic.Bool
-	var wg sync.WaitGroup
-	errCh := make(chan error, 8)
-
-	for rIdx, rConn := range readers {
-		wg.Add(1)
-		go func(id int, c *sqlite3.Conn) {
-			defer wg.Done()
-			localRng := rand.New(rand.NewPCG(uint64(id+1), 999))
-			q := make([]float32, dim)
-			for i := 0; !stop.Load() || i < 10; i++ {
-				for d := range q {
-					q[d] = float32(localRng.NormFloat64())
-				}
-				hits, err := idx.Search(ctx, c, "embed-race", q, ScopeFilter{
-					RepoID:             fmt.Sprintf("repo:%d", i%4),
-					IncludeGlobalAtoms: true,
-				}, 5)
-				if err != nil {
-					errCh <- fmt.Errorf("reader[%d] iter %d: %w", id, i, err)
-					return
-				}
-				for j := 1; j < len(hits); j++ {
-					if hits[j-1].Score < hits[j].Score ||
-						(hits[j-1].Score == hits[j].Score && hits[j-1].DocID >= hits[j].DocID) {
-						errCh <- fmt.Errorf("reader[%d] non-deterministic order: %+v", id, hits)
-						return
-					}
-				}
-				if i%17 == 0 {
-					_ = idx.Stats()
-				}
-			}
-		}(rIdx, rConn)
-	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		defer stop.Store(true)
-		for i := range extraDocs {
-			entry := UpsertEntry{
-				DocID:       allIDs[initDocs+i],
-				ContentHash: fmt.Sprintf("hx%d", i),
-				ObjectKind:  "atom_revision",
-				RepoID:      fmt.Sprintf("repo:%d", i%4),
-				Embedding:   makeVec(),
-			}
-			if err := idx.UpsertTx(ctx, writer, "embed-race", dim, []UpsertEntry{entry}, int64(100+i)); err != nil {
-				errCh <- fmt.Errorf("writer upsert[%d]: %w", i, err)
-				return
-			}
-			if i%10 == 5 {
-				if err := idx.DeleteTx(ctx, writer, []string{allIDs[i]}); err != nil {
-					errCh <- fmt.Errorf("writer delete[%d]: %w", i, err)
-					return
-				}
-			}
-			if i == extraDocs/2 {
-				idx.EvictIdle(0)
-			}
-		}
-	}()
-
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
-	}
-}
-
 func TestSQ8IndexContextCancellation(t *testing.T) {
 	conn := openTestDB(t, ":memory:")
 	idx := NewIndex()
@@ -1083,9 +943,6 @@ func TestSQ8IndexBatchChunkingDuplicateUpsertAndEdgeErrors(t *testing.T) {
 	}
 	if err := idx.UpsertTx(ctx, conn, "m", 0, nil, 1); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput on zero dim, got %v", err)
-	}
-	if err := idx.DeleteTx(ctx, nil, []string{"doc:1"}); !errors.Is(err, ErrNilConn) {
-		t.Fatalf("expected ErrNilConn on DeleteTx, got %v", err)
 	}
 	if _, err := idx.ExistingHashes(ctx, nil, "m", 4, []string{"doc:1"}); !errors.Is(err, ErrNilConn) {
 		t.Fatalf("expected ErrNilConn on ExistingHashes, got %v", err)
@@ -1137,65 +994,11 @@ func TestSQ8IndexBatchChunkingDuplicateUpsertAndEdgeErrors(t *testing.T) {
 		t.Fatalf("duplicate last-wins search got %+v err=%v", hits, err)
 	}
 
-	if err := idx.DeleteTx(ctx, conn, docIDs[:300]); err != nil {
-		t.Fatalf("chunked DeleteTx: %v", err)
-	}
-	if st := idx.Stats(); !st.Loaded || st.DocCount != 20 {
-		t.Fatalf("expected 20 remaining docs in arena, got %+v", st)
-	}
-	hits, err = idx.Search(ctx, conn, "embed-batch", []float32{1, 0, 0, 0}, ScopeFilter{}, 50)
-	if err != nil || len(hits) != 20 {
-		t.Fatalf("post chunked delete expected 20 hits, got len=%d err=%v", len(hits), err)
-	}
-
 	if err := conn.Exec(`UPDATE search_vectors SET scale_f32 = 0.0 WHERE doc_id = 'doc:0319'`); err != nil {
 		t.Fatalf("corrupt scale_f32: %v", err)
-	}
-	if _, _, err := scanVectorDigest(conn, "embed-batch", 4); !errors.Is(err, ErrCorruptVector) {
-		t.Fatalf("expected scanVectorDigest ErrCorruptVector on non-positive scale_f32, got %v", err)
 	}
 	idx.Invalidate()
 	if _, err := idx.Search(ctx, conn, "embed-batch", []float32{1, 0, 0, 0}, ScopeFilter{}, 5); !errors.Is(err, ErrCorruptVector) {
 		t.Fatalf("expected ErrCorruptVector on non-positive scale_f32, got %v", err)
-	}
-}
-
-func TestSQ8IndexGenerationBumpAndConnSyncPruning(t *testing.T) {
-	writer, reader, dbPath := openWALPair(t)
-	idx := NewIndex()
-	defer idx.Close()
-	ctx := context.Background()
-
-	insertSearchDocs(t, writer, "doc:a", "doc:b")
-	if err := idx.UpsertTx(ctx, writer, "embed-v1", 4, []UpsertEntry{
-		{DocID: "doc:a", ContentHash: "ha", ObjectKind: "atom_revision", RepoID: "repo:1", Embedding: []float32{1, 0, 0, 0}},
-		{DocID: "doc:b", ContentHash: "hb", ObjectKind: "atom_revision", RepoID: "repo:1", Embedding: []float32{0, 1, 0, 0}},
-	}, 10); err != nil {
-		t.Fatalf("upsert: %v", err)
-	}
-
-	for i := range 24 {
-		c, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READONLY|sqlite3.OPEN_NOFOLLOW)
-		if err != nil {
-			t.Fatalf("open short-lived reader %d: %v", i, err)
-		}
-		hits, err := idx.Search(ctx, c, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 2)
-		_ = c.Close()
-		if err != nil || len(hits) != 2 || hits[0].DocID != "doc:a" {
-			t.Fatalf("short-lived reader %d got %+v err=%v", i, hits, err)
-		}
-	}
-
-	if err := writer.Exec(`
-		BEGIN IMMEDIATE;
-		DELETE FROM search_docs WHERE doc_id = 'doc:a';
-		UPDATE store_meta SET object_deletion_generation = object_deletion_generation + 1 WHERE id = 1;
-		COMMIT;
-	`); err != nil {
-		t.Fatalf("simulate forget: %v", err)
-	}
-	hits, err := idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 2)
-	if err != nil || len(hits) != 1 || hits[0].DocID != "doc:b" {
-		t.Fatalf("post-forget search expected [doc:b], got %+v err=%v", hits, err)
 	}
 }

@@ -209,9 +209,6 @@ func opsExtractPayloadRefs(kind, fallbackProposalKind, raw string, hasPurgedRepo
 		if p.UserAuthorizationProvenance != nil {
 			appendOpsRefs(&out.exportOnlyRefs, false, p.UserAuthorizationProvenance.UserSourceObservationRef)
 		}
-		if p.PolicyAuthorityProvenance != nil {
-			out.scopes = append(out.scopes, opsExtractScopeRefs(p.PolicyAuthorityProvenance.HostResolvedScope))
-		}
 		return out, true
 
 	case "procedure":
@@ -317,9 +314,6 @@ func opsExtractPayloadRefs(kind, fallbackProposalKind, raw string, hasPurgedRepo
 		out.addRefPtr(p.EpisodeID, true)
 		out.addRefPtr(p.EpisodeRevisionID, true)
 		out.addScopeFields(nil, p.RepositoryID, nil, p.WorktreeID, p.TaskID)
-		if p.SourceTarget != nil {
-			out.addScopeFields(nil, &p.SourceTarget.RepositoryID, nil, &p.SourceTarget.WorktreeID, nil)
-		}
 		addDigestRefs := func(refs []string) {
 			for _, r := range refs {
 				appendOpsRefs(&out.refs, opsIsStrictEntityRef(r), r)
@@ -340,10 +334,8 @@ func opsExtractPayloadRefs(kind, fallbackProposalKind, raw string, hasPurgedRepo
 		for i := range p.Application.Candidates {
 			c := &p.Application.Candidates[i]
 			out.addRefPtr(c.TargetAtomID, true)
-			out.addRefPtr(c.TargetProcID, true)
 			out.addRefPtr(c.BaseRevisionID, true)
 			out.addAtomProposal(c.AtomPayload)
-			out.addProcProposal(c.ProcedurePayload)
 		}
 		return out, true
 
@@ -354,16 +346,7 @@ func opsExtractPayloadRefs(kind, fallbackProposalKind, raw string, hasPurgedRepo
 		}
 		appendOpsRefs(&out.refs, true, p.WorkstreamID)
 		out.addScopeFields(p.RepositoryInstanceID, p.RepositoryID, p.WorktreeInstanceID, p.WorktreeID, &p.TaskID)
-		out.addRefPtr(p.EntryWorktreeSnapshotID, false)
-		out.addRefPtr(p.ExitWorktreeSnapshotID, false)
-		for _, list := range [][]string{
-			p.AttemptIDs, p.FailedAttemptIDs, p.InterruptedAttemptIDs,
-			p.ReturnedButUnselectedAttemptID, p.SelectedAttemptIDs,
-			p.FailureRefs, p.VerificationRefs, p.CaptureReceiptRevisionIDs,
-			p.OperationBurstRefs, p.WorkArtifactRefs, p.PhaseContract.EntryConditions,
-		} {
-			appendOpsRefs(&out.refs, false, list...)
-		}
+		appendOpsRefs(&out.refs, false, p.PhaseContract.EntryConditions...)
 		appendOpsRefs(&out.refs, hasPurgedRepos, p.SemanticDigestRefs...)
 		appendOpsRefs(&out.refs, hasPurgedRepos, p.SourceObservationRefs...)
 		if p.BoundaryCandidate != nil {
@@ -491,9 +474,6 @@ type govAtomPayloadJSON struct {
 	UserAuthorizationProvenance *struct {
 		UserSourceObservationRef string `json:"user_source_observation_ref"`
 	} `json:"user_authorization_provenance"`
-	PolicyAuthorityProvenance *struct {
-		HostResolvedScope govScopeJSON `json:"host_resolved_scope"`
-	} `json:"policy_authority_provenance"`
 }
 
 type govProcedureDraftJSON struct {
@@ -602,11 +582,9 @@ type govDigestDeltaJSON struct {
 }
 
 type govDigestCandidateJSON struct {
-	TargetAtomID     *string                   `json:"target_atom_id"`
-	TargetProcID     *string                   `json:"target_procedure_id"`
-	BaseRevisionID   *string                   `json:"base_revision_id"`
-	AtomPayload      *govAtomProposalJSON      `json:"atom_payload"`
-	ProcedurePayload *govProcedureProposalJSON `json:"procedure_payload"`
+	TargetAtomID   *string              `json:"target_atom_id"`
+	BaseRevisionID *string              `json:"base_revision_id"`
+	AtomPayload    *govAtomProposalJSON `json:"atom_payload"`
 }
 
 type govSemanticDigestPayloadJSON struct {
@@ -618,11 +596,7 @@ type govSemanticDigestPayloadJSON struct {
 	SelectedDirectRefs    []string `json:"selected_direct_refs"`
 	SourceRecordRefs      []string `json:"source_record_refs"`
 	SourceObservationRefs []string `json:"source_observation_refs"`
-	SourceTarget          *struct {
-		RepositoryID string `json:"repository_id"`
-		WorktreeID   string `json:"worktree_id"`
-	} `json:"source_target"`
-	Application struct {
+	Application           struct {
 		ProgressDelta []govDigestDeltaJSON     `json:"progress_delta"`
 		DecisionDelta []govDigestDeltaJSON     `json:"decision_delta"`
 		FailedRoutes  []govDigestDeltaJSON     `json:"failed_routes"`
@@ -635,27 +609,15 @@ type govSemanticDigestPayloadJSON struct {
 }
 
 type govWorkEpisodePayloadJSON struct {
-	TaskID                         string   `json:"task_id"`
-	WorkstreamID                   string   `json:"workstream_id"`
-	RepositoryInstanceID           *string  `json:"repository_instance_id"`
-	RepositoryID                   *string  `json:"repository_id"`
-	WorktreeInstanceID             *string  `json:"worktree_instance_id"`
-	WorktreeID                     *string  `json:"worktree_id"`
-	EntryWorktreeSnapshotID        *string  `json:"entry_worktree_snapshot_id"`
-	ExitWorktreeSnapshotID         *string  `json:"exit_worktree_snapshot_id"`
-	AttemptIDs                     []string `json:"attempt_ids"`
-	FailedAttemptIDs               []string `json:"failed_attempt_ids"`
-	InterruptedAttemptIDs          []string `json:"interrupted_attempt_ids"`
-	ReturnedButUnselectedAttemptID []string `json:"returned_but_unselected_attempt_ids"`
-	SelectedAttemptIDs             []string `json:"selected_attempt_ids"`
-	FailureRefs                    []string `json:"failure_refs"`
-	VerificationRefs               []string `json:"verification_refs"`
-	CaptureReceiptRevisionIDs      []string `json:"capture_receipt_revision_ids"`
-	OperationBurstRefs             []string `json:"operation_burst_refs"`
-	WorkArtifactRefs               []string `json:"work_artifact_refs"`
-	SemanticDigestRefs             []string `json:"semantic_digest_refs"`
-	SourceObservationRefs          []string `json:"source_observation_refs"`
-	PhaseContract                  struct {
+	TaskID                string   `json:"task_id"`
+	WorkstreamID          string   `json:"workstream_id"`
+	RepositoryInstanceID  *string  `json:"repository_instance_id"`
+	RepositoryID          *string  `json:"repository_id"`
+	WorktreeInstanceID    *string  `json:"worktree_instance_id"`
+	WorktreeID            *string  `json:"worktree_id"`
+	SemanticDigestRefs    []string `json:"semantic_digest_refs"`
+	SourceObservationRefs []string `json:"source_observation_refs"`
+	PhaseContract         struct {
 		EntryConditions []string `json:"entry_conditions"`
 	} `json:"phase_contract"`
 	BoundaryCandidate *struct {

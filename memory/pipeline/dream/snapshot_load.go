@@ -657,9 +657,6 @@ func collectSnapshotCitedSourceRefs(snap *repoSnapshot) []string {
 				}
 				addRefs(cand.AtomPayload.Draft.EvidenceRefs)
 			}
-			if cand.ProcedurePayload != nil && cand.ProcedurePayload.Draft != nil {
-				addRefs(cand.ProcedurePayload.Draft.EvidenceRefs)
-			}
 		}
 	}
 	return slices.Sorted(maps.Keys(refSet))

@@ -64,46 +64,6 @@ func (k EvidenceSourceKind) HookIdentityDomain() string {
 	}
 }
 
-type CanonicalEventFamily string
-
-const (
-	EventFamilyRead            CanonicalEventFamily = "read"
-	EventFamilySearch          CanonicalEventFamily = "search"
-	EventFamilyMutate          CanonicalEventFamily = "mutate"
-	EventFamilyVerify          CanonicalEventFamily = "verify"
-	EventFamilyBuild           CanonicalEventFamily = "build"
-	EventFamilyLaunch          CanonicalEventFamily = "launch"
-	EventFamilyObserve         CanonicalEventFamily = "observe"
-	EventFamilyIntegrate       CanonicalEventFamily = "integrate"
-	EventFamilyOtherExecutable CanonicalEventFamily = "other_executable"
-	EventFamilyMessage         CanonicalEventFamily = "message"
-	EventFamilyLifecycle       CanonicalEventFamily = "lifecycle"
-)
-
-func (f CanonicalEventFamily) Valid() bool {
-	switch f {
-	case EventFamilyRead, EventFamilySearch, EventFamilyMutate, EventFamilyVerify,
-		EventFamilyBuild, EventFamilyLaunch, EventFamilyObserve, EventFamilyIntegrate,
-		EventFamilyOtherExecutable, EventFamilyMessage, EventFamilyLifecycle:
-		return true
-	default:
-		return false
-	}
-}
-
-type CorrelationStrength string
-
-const (
-	CorrelationExact       CorrelationStrength = "exact"
-	CorrelationAmbiguous   CorrelationStrength = "ambiguous"
-	CorrelationConflicted  CorrelationStrength = "conflicted"
-	CorrelationUnavailable CorrelationStrength = "unavailable"
-)
-
-func (s CorrelationStrength) Valid() bool {
-	return s == CorrelationExact || s == CorrelationAmbiguous || s == CorrelationConflicted || s == CorrelationUnavailable
-}
-
 type ContentTrust string
 
 const (
@@ -191,28 +151,6 @@ func (p *ProtectedPresentation) UnmarshalJSON(data []byte) error {
 	}
 }
 
-type HostOccurrenceExactKey struct {
-	OccurrenceSchemaVersion  uint32               `json:"occurrence_schema_version"`
-	HostInstanceID           string               `json:"host_instance_id"`
-	HostTraceLineageID       string               `json:"host_trace_lineage_id"`
-	HostLaneKey              string               `json:"host_lane_key"`
-	CanonicalEventFamily     CanonicalEventFamily `json:"canonical_event_family"`
-	NativeRequestID          string               `json:"native_request_id"`
-	PhysicalExecutionOrdinal uint32               `json:"physical_execution_ordinal"`
-}
-
-func (k HostOccurrenceExactKey) Validate() error {
-	if k.OccurrenceSchemaVersion == 0 || k.PhysicalExecutionOrdinal == 0 || !k.CanonicalEventFamily.Valid() {
-		return NewError(ErrorInvalidInput, "invalid host occurrence exact key")
-	}
-	for _, s := range []string{k.HostInstanceID, k.HostTraceLineageID, k.HostLaneKey, k.NativeRequestID} {
-		if !validBoundedText(s, MaxSourceIdentityBytes) {
-			return NewError(ErrorInvalidInput, "invalid host occurrence exact key field")
-		}
-	}
-	return nil
-}
-
 func deriveSourceIdentityDigest(schemaTag, instanceID, revision, recordIdentity string) ([32]byte, error) {
 	if !validBoundedText(instanceID, MaxSourceIdentityBytes) ||
 		!validBoundedText(revision, MaxSourceIdentityBytes) ||
@@ -240,41 +178,6 @@ func DeriveSourceReceiptID(instanceID, revision, recordIdentity string) (SourceR
 		return "", err
 	}
 	return SourceReceiptIDFromDigest(d), nil
-}
-
-func DeriveHostOccurrenceIDExact(key HostOccurrenceExactKey) (HostOccurrenceID, error) {
-	if err := key.Validate(); err != nil {
-		return "", err
-	}
-	d, err := canonical.SHA256("host_occurrence_exact_key", key.OccurrenceSchemaVersion, canonical.Seq(
-		canonical.String(key.HostInstanceID),
-		canonical.String(key.HostTraceLineageID),
-		canonical.String(key.HostLaneKey),
-		canonical.String(string(key.CanonicalEventFamily)),
-		canonical.String(key.NativeRequestID),
-		canonical.Uint64(uint64(key.PhysicalExecutionOrdinal)),
-	))
-	if err != nil {
-		return "", err
-	}
-	return HostOccurrenceIDFromDigest(d), nil
-}
-
-func DeriveHostOccurrenceIDNonExact(obsID SourceObservationID, strength CorrelationStrength) (HostOccurrenceID, error) {
-	if err := obsID.Validate(); err != nil {
-		return "", err
-	}
-	if !strength.Valid() || strength == CorrelationExact {
-		return "", NewError(ErrorInvalidInput, "nonexact occurrence requires non-exact correlation strength")
-	}
-	d, err := canonical.SHA256("host_occurrence_nonexact", 1, canonical.Seq(
-		canonical.String(obsID.String()),
-		canonical.String(string(strength)),
-	))
-	if err != nil {
-		return "", err
-	}
-	return HostOccurrenceIDFromDigest(d), nil
 }
 
 func DeriveEvidenceSpanHash(obsID SourceObservationID, canonicalizationVersion uint32, protectedText string) ([32]byte, error) {

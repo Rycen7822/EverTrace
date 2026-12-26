@@ -332,11 +332,6 @@ func TestAll12SectionBoundariesAndCrossFieldRelations(t *testing.T) {
 		{"forgetting_weak_streak max", "config_version = 1\n[dreaming]\nforgetting_weak_refresh_max_streak = 32\n", true},
 		{"forgetting_weak_streak max+1", "config_version = 1\n[dreaming]\nforgetting_weak_refresh_max_streak = 33\n", false},
 
-		{"procedure stable_min min-1", "config_version = 1\n[procedure]\nstable_min_outcome_supported = 2\n", false},
-		{"procedure stable_min min", "config_version = 1\n[procedure]\nstable_min_outcome_supported = 3\n", true},
-		{"procedure stable_min max", "config_version = 1\n[procedure]\nstable_min_outcome_supported = 256\n", true},
-		{"procedure stable_min max+1", "config_version = 1\n[procedure]\nstable_min_outcome_supported = 257\n", false},
-
 		{"promotion valid", "config_version = 1\n[global_promotion]\natom = \"full_auto\"\nprocedure = \"manual\"\ncore_membership = \"semi_auto\"\n", true},
 		{"promotion invalid", "config_version = 1\n[global_promotion]\natom = \"automatic\"\n", false},
 

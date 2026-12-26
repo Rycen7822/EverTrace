@@ -3,18 +3,14 @@ package wire
 import (
 	"bytes"
 	"encoding/binary"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
-	"strings"
 	"unicode/utf8"
 
-	"evertrace/core/canonical"
-	"evertrace/edge/jsonscan"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,8 +25,6 @@ const (
 
 	maxPreflightTimeoutMs uint32 = 120_000
 	maxManifestIDBytes           = 256
-	maxRecallCues                = 32
-	maxRecallTextBytes           = 512
 	maxEmergencySlots     uint16 = 64
 )
 
@@ -54,24 +48,6 @@ func (m RecoveryGateMode) String() string {
 	case RecoveryGateDisabled:
 		return "disabled"
 	case RecoveryGateActive:
-		return "active"
-	default:
-		return fmt.Sprintf("unknown(%d)", uint8(m))
-	}
-}
-
-type RecallCueGateMode uint8
-
-const (
-	RecallCueGateDisabled RecallCueGateMode = 0
-	RecallCueGateActive   RecallCueGateMode = 1
-)
-
-func (m RecallCueGateMode) String() string {
-	switch m {
-	case RecallCueGateDisabled:
-		return "disabled"
-	case RecallCueGateActive:
 		return "active"
 	default:
 		return fmt.Sprintf("unknown(%d)", uint8(m))
@@ -108,129 +84,14 @@ func (l SpoolLimits) Validate() error {
 }
 
 type RecoverySnapshotSettings struct {
-	Gate                       RecoveryGateMode
-	PreflightTimeoutMs         uint32
-	EffectiveConfigHash        [32]byte
-	AdapterManifestID          string
-	ClassifierRevision         uint32
-	MaxBundleBytes             uint64
-	MaxUntrackedFileBytes      uint64
-	MaxUntrackedTotalBytes     uint64
-	RecallCueGate              RecallCueGateMode
-	RecallCueAdapterManifestID string
-}
-
-// Digest32 marshals as a 32-element JSON integer array (0..255) for ETRUN001 v4 recall cues.
-type Digest32 [32]byte
-
-func (d Digest32) MarshalJSON() ([]byte, error) {
-	var b bytes.Buffer
-	b.Grow(128)
-	b.WriteByte('[')
-	for i, v := range d {
-		if i > 0 {
-			b.WriteByte(',')
-		}
-		fmt.Fprintf(&b, "%d", v)
-	}
-	b.WriteByte(']')
-	return b.Bytes(), nil
-}
-
-func (d *Digest32) UnmarshalJSON(data []byte) error {
-	var elems []int
-	dec := json.NewDecoder(bytes.NewReader(data))
-	if err := dec.Decode(&elems); err != nil {
-		return err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return ErrSnapshotInvalid
-	}
-	if len(elems) != 32 {
-		return ErrSnapshotInvalid
-	}
-	for i, v := range elems {
-		if v < 0 || v > 255 {
-			return ErrSnapshotInvalid
-		}
-		d[i] = byte(v)
-	}
-	return nil
-}
-
-type RecallCueSnapshot struct {
-	SessionID             string   `json:"session_id"`
-	ExecutionLaneID       string   `json:"execution_lane_id"`
-	HostLaneKey           string   `json:"host_lane_key"`
-	AdapterManifestID     string   `json:"adapter_manifest_id"`
-	RuntimeGeneration     uint64   `json:"runtime_generation"`
-	RecallNeedHash        Digest32 `json:"recall_need_hash"`
-	PresentationAttemptID string   `json:"presentation_attempt_id"`
-	ExpiresAtUs           int64    `json:"expires_at_us"`
-	Checksum              Digest32 `json:"checksum"`
-}
-
-func (c *RecallCueSnapshot) Seal() {
-	c.Checksum = c.ComputeChecksum()
-}
-
-func (c RecallCueSnapshot) ComputeChecksum() Digest32 {
-	sum, _ := canonical.SHA256(
-		"recall_cue_snapshot_v2",
-		2,
-		canonical.Seq(
-			canonical.String(c.SessionID),
-			canonical.String(c.ExecutionLaneID),
-			canonical.String(c.HostLaneKey),
-			canonical.String(c.AdapterManifestID),
-			canonical.Uint64(c.RuntimeGeneration),
-			canonical.Bytes(c.RecallNeedHash[:]),
-			canonical.String(c.PresentationAttemptID),
-			canonical.Int64(c.ExpiresAtUs),
-		),
-	)
-	return Digest32(sum)
-}
-
-func (c RecallCueSnapshot) Validate() bool {
-	if !ValidBoundedText(c.SessionID, maxRecallTextBytes) ||
-		!ValidPrefixedUUIDv7(c.ExecutionLaneID, "lane") ||
-		!ValidBoundedText(c.HostLaneKey, maxRecallTextBytes) ||
-		!ValidBoundedText(c.AdapterManifestID, maxRecallTextBytes) ||
-		c.RuntimeGeneration == 0 ||
-		!ValidPrefixedUUIDv7(c.PresentationAttemptID, "present") ||
-		c.ExpiresAtUs <= 0 {
-		return false
-	}
-	return c.ComputeChecksum() == c.Checksum
-}
-
-func decodeRecallCueStrict(raw []byte) (RecallCueSnapshot, error) {
-	fields, err := jsonscan.DecodeUniqueJSONObject(raw)
-	if err != nil || len(fields) != 9 {
-		return RecallCueSnapshot{}, ErrSnapshotInvalid
-	}
-	var cue RecallCueSnapshot
-	for _, spec := range []struct {
-		key string
-		dst any
-	}{
-		{"session_id", &cue.SessionID},
-		{"execution_lane_id", &cue.ExecutionLaneID},
-		{"host_lane_key", &cue.HostLaneKey},
-		{"adapter_manifest_id", &cue.AdapterManifestID},
-		{"runtime_generation", &cue.RuntimeGeneration},
-		{"recall_need_hash", &cue.RecallNeedHash},
-		{"presentation_attempt_id", &cue.PresentationAttemptID},
-		{"expires_at_us", &cue.ExpiresAtUs},
-		{"checksum", &cue.Checksum},
-	} {
-		if err := unmarshalStrictJSON(fields[spec.key], spec.dst); err != nil {
-			return RecallCueSnapshot{}, ErrSnapshotInvalid
-		}
-	}
-	return cue, nil
+	Gate                   RecoveryGateMode
+	PreflightTimeoutMs     uint32
+	EffectiveConfigHash    [32]byte
+	AdapterManifestID      string
+	ClassifierRevision     uint32
+	MaxBundleBytes         uint64
+	MaxUntrackedFileBytes  uint64
+	MaxUntrackedTotalBytes uint64
 }
 
 type RuntimeSnapshot struct {
@@ -252,9 +113,6 @@ type RuntimeSnapshot struct {
 	RecoveryMaxBundleBytes         uint64
 	RecoveryMaxUntrackedFileBytes  uint64
 	RecoveryMaxUntrackedTotalBytes uint64
-	RecallCueGate                  RecallCueGateMode
-	RecallCueAdapterManifestID     string
-	RecallCues                     []RecallCueSnapshot
 }
 
 func SnapshotPath(dataDir string) string {
@@ -290,9 +148,6 @@ func ForDataDir(
 		RecoveryMaxBundleBytes:         recovery.MaxBundleBytes,
 		RecoveryMaxUntrackedFileBytes:  recovery.MaxUntrackedFileBytes,
 		RecoveryMaxUntrackedTotalBytes: recovery.MaxUntrackedTotalBytes,
-		RecallCueGate:                  recovery.RecallCueGate,
-		RecallCueAdapterManifestID:     recovery.RecallCueAdapterManifestID,
-		RecallCues:                     nil,
 	}
 	if err := snap.Validate(); err != nil {
 		return nil, err
@@ -338,10 +193,6 @@ func (s *RuntimeSnapshot) SanitizedForBackup() (*RuntimeSnapshot, error) {
 		return nil, err
 	}
 	cp := *s
-	cp.RecallCues = nil
-	if err := cp.Validate(); err != nil {
-		return nil, err
-	}
 	return &cp, nil
 }
 
@@ -393,28 +244,6 @@ func (s *RuntimeSnapshot) Validate() error {
 	if s.RecoveryAdapterManifestID != "" && !ValidBoundedText(s.RecoveryAdapterManifestID, maxManifestIDBytes) {
 		return ErrSnapshotInvalid
 	}
-	if s.RecallCueGate != RecallCueGateDisabled && s.RecallCueGate != RecallCueGateActive {
-		return ErrSnapshotInvalid
-	}
-	if (s.RecallCueGate == RecallCueGateActive) != (s.RecallCueAdapterManifestID != "") {
-		return ErrSnapshotInvalid
-	}
-	if s.RecallCueAdapterManifestID != "" && !ValidBoundedText(s.RecallCueAdapterManifestID, maxManifestIDBytes) {
-		return ErrSnapshotInvalid
-	}
-	if len(s.RecallCues) > maxRecallCues {
-		return ErrSnapshotInvalid
-	}
-	for i, cue := range s.RecallCues {
-		if !cue.Validate() ||
-			cue.RuntimeGeneration != s.Generation ||
-			cue.AdapterManifestID != s.RecallCueAdapterManifestID {
-			return ErrSnapshotInvalid
-		}
-		if i > 0 && compareRecallCueOrder(s.RecallCues[i-1], cue) >= 0 {
-			return ErrSnapshotInvalid
-		}
-	}
 	if _, err := s.SpoolLimits(); err != nil {
 		return ErrSnapshotInvalid
 	}
@@ -422,16 +251,6 @@ func (s *RuntimeSnapshot) Validate() error {
 		return ErrSnapshotInvalid
 	}
 	return nil
-}
-
-func compareRecallCueOrder(a, b RecallCueSnapshot) int {
-	if c := strings.Compare(a.SessionID, b.SessionID); c != 0 {
-		return c
-	}
-	if c := strings.Compare(a.ExecutionLaneID, b.ExecutionLaneID); c != 0 {
-		return c
-	}
-	return strings.Compare(a.PresentationAttemptID, b.PresentationAttemptID)
 }
 
 func (s *RuntimeSnapshot) Encode() ([]byte, error) {
@@ -465,22 +284,8 @@ func (s *RuntimeSnapshot) Encode() ([]byte, error) {
 	writeU64BE(&buf, s.RecoveryMaxBundleBytes)
 	writeU64BE(&buf, s.RecoveryMaxUntrackedFileBytes)
 	writeU64BE(&buf, s.RecoveryMaxUntrackedTotalBytes)
-	buf.WriteByte(byte(s.RecallCueGate))
-	if err := writeLenPrefixedStr(&buf, s.RecallCueAdapterManifestID); err != nil {
-		return nil, err
-	}
-	if len(s.RecallCues) > math.MaxUint16 {
-		return nil, ErrSnapshotInvalid
-	}
-	writeU16BE(&buf, uint16(len(s.RecallCues)))
-	for _, cue := range s.RecallCues {
-		encoded, err := jsonscan.MarshalCompactNoEscape(cue)
-		if err != nil || len(encoded) > math.MaxUint32 {
-			return nil, ErrSnapshotInvalid
-		}
-		writeU32BE(&buf, uint32(len(encoded)))
-		buf.Write(encoded)
-	}
+	var zeroTrailer [5]byte
+	buf.Write(zeroTrailer[:])
 	return buf.Bytes(), nil
 }
 
@@ -557,44 +362,13 @@ func DecodeSnapshot(data []byte) (*RuntimeSnapshot, error) {
 	if s.RecoveryMaxUntrackedTotalBytes, err = cur.u64(); err != nil {
 		return nil, err
 	}
-	cueGateByte, err := cur.take(1)
+	trailer, err := cur.take(5)
 	if err != nil {
 		return nil, err
 	}
-	switch cueGateByte[0] {
-	case byte(RecallCueGateDisabled):
-		s.RecallCueGate = RecallCueGateDisabled
-	case byte(RecallCueGateActive):
-		s.RecallCueGate = RecallCueGateActive
-	default:
-		return nil, ErrSnapshotInvalid
-	}
-	if s.RecallCueAdapterManifestID, err = cur.str(); err != nil {
-		return nil, err
-	}
-	cueCount, err := cur.u16()
-	if err != nil {
-		return nil, err
-	}
-	if int(cueCount) > maxRecallCues {
-		return nil, ErrSnapshotInvalid
-	}
-	if cueCount > 0 {
-		s.RecallCues = make([]RecallCueSnapshot, 0, cueCount)
-		for i := 0; i < int(cueCount); i++ {
-			cueLen, err := cur.u32()
-			if err != nil {
-				return nil, err
-			}
-			rawCue, err := cur.take(int(cueLen))
-			if err != nil {
-				return nil, err
-			}
-			cue, err := decodeRecallCueStrict(rawCue)
-			if err != nil {
-				return nil, err
-			}
-			s.RecallCues = append(s.RecallCues, cue)
+	for _, b := range trailer {
+		if b != 0 {
+			return nil, ErrSnapshotInvalid
 		}
 	}
 	if len(cur.rem) != 0 {
@@ -833,21 +607,5 @@ func writeLenPrefixedStr(buf *bytes.Buffer, s string) error {
 	}
 	writeU16BE(buf, uint16(len(s)))
 	buf.WriteString(s)
-	return nil
-}
-
-func unmarshalStrictJSON(raw json.RawMessage, dst any) error {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return ErrSnapshotInvalid
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return ErrSnapshotInvalid
-	}
 	return nil
 }

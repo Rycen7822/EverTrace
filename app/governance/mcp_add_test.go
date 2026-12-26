@@ -972,7 +972,6 @@ func TestMCPOrganizeSecretRedaction(t *testing.T) {
 		cQualPair     = "S04_ORG_QUAL_PAIR_55667788"
 		cAppA         = "S04_ORG_APP_A_66778899"
 		cAppB         = "S04_ORG_APP_B_77889900"
-		cCue          = "S04_ORG_CUE_BEARER_88990011"
 		cSmuggle      = "S04_ORG_SMUGGLE_CRED_99001122"
 		cCreateReason = "S04_ORG_CREATE_REASON_10101010"
 		cRefCanary    = "S04_ORG_REF_CANARY_20202020"
@@ -984,7 +983,6 @@ func TestMCPOrganizeSecretRedaction(t *testing.T) {
 		cProcSummary  = "S04_ORG_PROC_SUMM_80808080"
 		cProcWhen     = "S04_ORG_PROC_WHEN_90909090"
 		cProcExpr     = "S04_ORG_PROC_EXPR_11112222"
-		cProcAlign    = "S04_ORG_PROC_ALIGN_22223333"
 		cProcStage    = "S04_ORG_PROC_STAGE_33334444"
 		cProcBranch   = "S04_ORG_PROC_BRANCH_44445555"
 		cProcAvoid    = "S04_ORG_PROC_AVOID_55556666"
@@ -997,10 +995,10 @@ func TestMCPOrganizeSecretRedaction(t *testing.T) {
 	)
 	canaries := []string{
 		cAtomText, cAtomPEM, cAtomSubj, cAtomPred, cAtomObj,
-		cQualVal, cQualPair, cAppA, cAppB, cCue, cSmuggle,
+		cQualVal, cQualPair, cAppA, cAppB, cSmuggle,
 		cCreateReason, cRefCanary, cEvRefFail, cReplText,
 		cSplitA, cSplitB, cProcTitle, cProcSummary, cProcWhen,
-		cProcExpr, cProcAlign, cProcStage, cProcBranch, cProcAvoid,
+		cProcExpr, cProcStage, cProcBranch, cProcAvoid,
 		cProcDone, cProcPitfall, cProcEvRef, cDepAtom, cDepProc, cDepCore,
 	}
 
@@ -1023,17 +1021,10 @@ func TestMCPOrganizeSecretRedaction(t *testing.T) {
 		{Name: "note", Value: "secret_key=" + cQualVal},
 	}
 	createDraft.ApplicabilityExpr = model.ApplicabilityConstraint(model.ConstraintIn(
-		model.FieldFailureSignature,
+		model.FieldPhase,
 		model.TextValue("api_key="+cAppA),
 		model.TextValue("api_key="+cAppB),
 	))
-	createDraft.FutureCueLifecycleExprs = &model.FutureCueLifecycleExprs{
-		SuppressExpr: model.ConstraintEq(
-			model.FieldFailureSignature,
-			model.TextValue("Authorization: Bearer "+cCue),
-		),
-		ResolveExpr: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
-	}
 	createInput, err := codec.MarshalCanonical(MCPOrganizeInput{
 		V:      1,
 		Op:     "create",
@@ -1208,40 +1199,19 @@ func TestMCPOrganizeSecretRedaction(t *testing.T) {
 		Requires: codec.NonNilSlice[string]{"req secret_key=" + cProcWhen},
 		Excludes: codec.NonNilSlice[string]{"excl apikey=" + cProcWhen},
 	}
-	procDraft.ApplicabilityExpr = model.ConstraintEq(model.FieldFailureSignature, model.TextValue("api_key="+cProcExpr))
-	procDraft.AvoidExpr = model.ConstraintEq(model.FieldEnvironmentProfile, model.TextValue("token="+cProcExpr))
-	procDraft.CompletionExpr = model.ConstraintEq(model.FieldToolchain, model.TextValue("password="+cProcExpr))
+	procDraft.ApplicabilityExpr = model.ConstraintEq(model.FieldPhase, model.TextValue("api_key="+cProcExpr))
+	procDraft.AvoidExpr = model.ConstraintEq(model.FieldPhaseKind, model.TextValue("token="+cProcExpr))
+	procDraft.CompletionExpr = model.ConstraintEq(model.FieldVerifierState, model.TextValue("password="+cProcExpr))
 	procDraft.Actions = model.ProcedureActions{
 		Stages: codec.NonNilSlice[string]{"run api_key=" + cProcStage},
 		Branches: codec.NonNilSlice[model.ProcedureBranch]{
 			{
 				Label:     "branch Authorization: Bearer " + cProcBranch,
-				Condition: model.ConstraintEq(model.FieldFailureSignature, model.TextValue("token="+cProcBranch)),
+				Condition: model.ConstraintEq(model.FieldPhase, model.TextValue("token="+cProcBranch)),
 				Stages:    codec.NonNilSlice[string]{"branch step password=" + cProcBranch},
 			},
 		},
 		Avoid: codec.NonNilSlice[string]{"avoid secret_key=" + cProcAvoid},
-	}
-	procDraft.StageAlignment = &model.ProcedureStageAlignment{
-		Main: codec.NonNilSlice[model.ProcedureStepAlignment]{
-			{
-				Entry:     model.ConstraintEq(model.FieldFailureSignature, model.TextValue("api_key="+cProcAlign)),
-				Progress:  model.ConstraintEq(model.FieldToolchain, model.TextValue("token="+cProcAlign)),
-				Completed: model.ConstraintEq(model.FieldEnvironmentProfile, model.TextValue("password="+cProcAlign)),
-			},
-		},
-		Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{
-			{
-				AtMainStep: 0,
-				Steps: codec.NonNilSlice[model.ProcedureStepAlignment]{
-					{
-						Entry:     model.ConstraintEq(model.FieldFailureSignature, model.TextValue("credential="+cProcAlign)),
-						Progress:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
-						Completed: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
-					},
-				},
-			},
-		},
 	}
 	procDraft.Done = model.ProcedureDone{
 		Success: codec.NonNilSlice[string]{"ok api_key=" + cProcDone},

@@ -618,7 +618,7 @@ func TestAllObjectDetailsArchiveSourcesRevisionsScopesSearchAndForget(t *testing
 			"time_domain":       "event_time",
 			"from_us":           "1000",
 			"until_us":          strconv.FormatInt(nowUS+10_000_000, 10),
-			"context":           "phase_kind=verify\ntoolchain=go",
+			"context":           "phase_kind=verify\nverifier_state=passed",
 			"exact_identifiers": atomID,
 			"literals":          "race",
 		},

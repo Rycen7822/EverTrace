@@ -742,7 +742,6 @@ func EnsureRuntimeSnapshot(dataRoot string, eff *config.EffectiveConfig) error {
 			MaxBundleBytes:         uint64(budget.MaxBundleBytes),
 			MaxUntrackedFileBytes:  uint64(budget.MaxUntrackedFileBytes),
 			MaxUntrackedTotalBytes: uint64(budget.MaxUntrackedTotalBytes),
-			RecallCueGate:          wire.RecallCueGateDisabled,
 		},
 	)
 	if err != nil {

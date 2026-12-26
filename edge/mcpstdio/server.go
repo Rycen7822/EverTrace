@@ -105,15 +105,11 @@ func RunStdio(ctx context.Context, explicitConfig string) error {
 	return srv.Serve(ctx, os.Stdin, os.Stdout)
 }
 
-// Serve serves line-delimited JSON-RPC 2.0 on in/out, transmitting McpReturned
-// over the same UDS socket only after out.Flush() succeeds.
+// Serve serves line-delimited JSON-RPC 2.0 on in/out.
 func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 	reader := bufio.NewReaderSize(in, 64*1024)
 	writer := bufio.NewWriterSize(out, 64*1024)
-	var (
-		outBuf   bytes.Buffer
-		returned []model.RequestID
-	)
+	var outBuf bytes.Buffer
 	outBuf.Grow(4096)
 
 	for {
@@ -140,8 +136,7 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 		trimmed := trimLineEnding(line)
 		if len(trimmed) > 0 {
 			outBuf.Reset()
-			returned = returned[:0]
-			s.dispatchLine(ctx, trimmed, &returned, &outBuf)
+			s.dispatchLine(ctx, trimmed, &outBuf)
 			if outBuf.Len() > 0 {
 				if _, wErr := writer.Write(outBuf.Bytes()); wErr != nil {
 					return wErr
@@ -149,7 +144,6 @@ func (s *Server) Serve(ctx context.Context, in io.Reader, out io.Writer) error {
 				if fErr := writer.Flush(); fErr != nil {
 					return fErr
 				}
-				s.ackMcpReturns(ctx, returned)
 			}
 		}
 
@@ -197,34 +191,10 @@ func trimLineEnding(line []byte) []byte {
 	return line
 }
 
-func (s *Server) ackMcpReturns(ctx context.Context, returned []model.RequestID) {
-	for _, reqID := range returned {
-		if s.client == nil {
-			break
-		}
-		resp, err := s.client.Call(ctx, model.NewRequestID(), ipc.Command{
-			Kind:        ipc.CommandMcpReturned,
-			McpReturned: &ipc.McpReturnedCommand{RequestID: reqID},
-		})
-		if err == nil && resp.Kind == ipc.ResponseMcpReturned {
-			continue
-		}
-		if isWireError(err) {
-			continue
-		}
-		_ = s.client.Close()
-		s.client = nil
-		break
-	}
-}
-
-func (s *Server) dropClient(returned *[]model.RequestID) {
+func (s *Server) dropClient() {
 	if s.client != nil {
 		_ = s.client.Close()
 		s.client = nil
-	}
-	if returned != nil {
-		*returned = (*returned)[:0]
 	}
 }
 
@@ -281,7 +251,7 @@ func isReadDisconnectError(err error) bool {
 		errors.Is(err, net.ErrClosed)
 }
 
-func (s *Server) dispatchLine(ctx context.Context, line []byte, returned *[]model.RequestID, out *bytes.Buffer) {
+func (s *Server) dispatchLine(ctx context.Context, line []byte, out *bytes.Buffer) {
 	kind, raw, ok := parseSingleJSONValue(line)
 	if !ok {
 		writeErrorResponse(out, rawNullID, -32700, "parse error")
@@ -289,17 +259,17 @@ func (s *Server) dispatchLine(ctx context.Context, line []byte, returned *[]mode
 		return
 	}
 	if kind == '[' {
-		s.dispatchBatch(ctx, raw, returned, out)
+		s.dispatchBatch(ctx, raw, out)
 		return
 	}
 	before := out.Len()
-	s.dispatchSingle(ctx, kind, raw, returned, out)
+	s.dispatchSingle(ctx, kind, raw, out)
 	if out.Len() > before {
 		out.WriteByte('\n')
 	}
 }
 
-func (s *Server) dispatchBatch(ctx context.Context, rawArray []byte, returned *[]model.RequestID, out *bytes.Buffer) {
+func (s *Server) dispatchBatch(ctx context.Context, rawArray []byte, out *bytes.Buffer) {
 	items, ok := splitJSONArray(rawArray)
 	if !ok {
 		writeErrorResponse(out, rawNullID, -32700, "parse error")
@@ -321,7 +291,7 @@ func (s *Server) dispatchBatch(ctx context.Context, rawArray []byte, returned *[
 		if idx >= MaxBatchItems {
 			s.writeBatchOverflowError(item, &itemBuf)
 		} else {
-			s.dispatchSingle(ctx, firstJSONKind(item), item, returned, &itemBuf)
+			s.dispatchSingle(ctx, firstJSONKind(item), item, &itemBuf)
 		}
 		if itemBuf.Len() == 0 {
 			continue
@@ -355,7 +325,6 @@ func (s *Server) dispatchSingle(
 	ctx context.Context,
 	kind jsontext.Kind,
 	raw json.RawMessage,
-	returned *[]model.RequestID,
 	out *bytes.Buffer,
 ) {
 	fields, id, hasID, method, ok := parseJSONRPCObject(kind, raw)
@@ -395,7 +364,7 @@ func (s *Server) dispatchSingle(
 		res.WriteString(`]}`)
 		writeSuccessRaw(out, id, res.Bytes())
 	case "tools/call":
-		s.handleToolsCall(ctx, id, fields["params"], returned, out)
+		s.handleToolsCall(ctx, id, fields["params"], out)
 	default:
 		writeErrorResponse(out, id, -32601, "method not found")
 	}
@@ -470,7 +439,6 @@ func (s *Server) handleToolsCall(
 	ctx context.Context,
 	id json.RawMessage,
 	rawParams json.RawMessage,
-	returned *[]model.RequestID,
 	out *bytes.Buffer,
 ) {
 	if len(rawParams) == 0 || firstJSONKind(rawParams) != '{' {
@@ -502,12 +470,6 @@ func (s *Server) handleToolsCall(
 		return
 	}
 
-	isSearch := input.Action == model.McpActionSearch
-	if isSearch && len(*returned) >= MaxPendingReturns {
-		writeErrorResponse(out, id, -32600, "pending mcp return limit exceeded")
-		return
-	}
-
 	reused := s.client != nil
 	if s.client == nil {
 		conn, err := ipc.Connect(ctx, s.socketPath, s.buildVersion, ipc.ClientMCP, s.frameTimeout)
@@ -529,7 +491,7 @@ func (s *Server) handleToolsCall(
 	reqID := model.NewRequestID()
 	resp, err := s.client.Call(ctx, reqID, cmd)
 	if err != nil && reused && ctx.Err() == nil && shouldRetryStaleConn(input.Action, err) {
-		s.dropClient(returned)
+		s.dropClient()
 		conn, connErr := ipc.Connect(ctx, s.socketPath, s.buildVersion, ipc.ClientMCP, s.frameTimeout)
 		if connErr != nil {
 			writeErrorResponse(out, id, -32603, "daemon unavailable")
@@ -541,13 +503,13 @@ func (s *Server) handleToolsCall(
 	}
 	if err != nil {
 		if !isWireError(err) {
-			s.dropClient(returned)
+			s.dropClient()
 		}
 		writeErrorResponse(out, id, -32603, "daemon request failed")
 		return
 	}
 	if resp.Kind != ipc.ResponseMcpResult || resp.McpResult == nil {
-		s.dropClient(returned)
+		s.dropClient()
 		writeErrorResponse(out, id, -32603, "unexpected daemon response")
 		return
 	}
@@ -561,10 +523,6 @@ func (s *Server) handleToolsCall(
 	if err != nil {
 		writeErrorResponse(out, id, -32603, "failed to encode tool result")
 		return
-	}
-
-	if isSearch && ipc.ExtractPendingMcpReturn(reqID, resp) != nil {
-		*returned = append(*returned, reqID)
 	}
 
 	out.WriteString(`{"jsonrpc":"2.0","id":`)

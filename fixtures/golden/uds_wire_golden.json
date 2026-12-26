@@ -5,8 +5,6 @@
     "conflict",
     "not_found",
     "untrusted",
-    "degraded_index",
-    "pending_import",
     "resource_exhausted",
     "protocol_mismatch",
     "maintenance_mode",
@@ -149,24 +147,6 @@
     {
       "direction": "server_to_client",
       "envelope_type": "ServerEnvelope",
-      "framed_hex": "000000657b226b696e64223a226572726f72222c22626f6479223a7b22636f6465223a2264656772616465645f696e646578222c22726571756573745f6964223a2230313936303030302d303030302d373030302d383030302d303030303030303030313939227d7d",
-      "name": "wire_error_degraded_index_with_request_id",
-      "payload_len": 101,
-      "raw_json": "{\"kind\":\"error\",\"body\":{\"code\":\"degraded_index\",\"request_id\":\"01960000-0000-7000-8000-000000000199\"}}",
-      "variant": "wire_error.degraded_index"
-    },
-    {
-      "direction": "server_to_client",
-      "envelope_type": "ServerEnvelope",
-      "framed_hex": "000000657b226b696e64223a226572726f72222c22626f6479223a7b22636f6465223a2270656e64696e675f696d706f7274222c22726571756573745f6964223a2230313936303030302d303030302d373030302d383030302d303030303030303030313939227d7d",
-      "name": "wire_error_pending_import_with_request_id",
-      "payload_len": 101,
-      "raw_json": "{\"kind\":\"error\",\"body\":{\"code\":\"pending_import\",\"request_id\":\"01960000-0000-7000-8000-000000000199\"}}",
-      "variant": "wire_error.pending_import"
-    },
-    {
-      "direction": "server_to_client",
-      "envelope_type": "ServerEnvelope",
       "framed_hex": "000000697b226b696e64223a226572726f72222c22626f6479223a7b22636f6465223a227265736f757263655f657868617573746564222c22726571756573745f6964223a2230313936303030302d303030302d373030302d383030302d303030303030303030313939227d7d",
       "name": "wire_error_resource_exhausted_with_request_id",
       "payload_len": 105,
@@ -271,24 +251,6 @@
       "payload_len": 799,
       "raw_json": "{\"kind\":\"response\",\"body\":{\"request_id\":\"01960000-0000-7000-8000-000000000102\",\"response\":{\"mcp_result\":{\"schema_version\":1,\"request_id\":\"01960000-0000-7000-8000-000000000102\",\"status\":\"ok\",\"scope\":\"repo:01960000-0000-7000-8000-0000000000aa\",\"freshness\":\"current\",\"completeness\":\"complete\",\"items\":{\"normative_constraints\":[{\"kind\":\"constraint\",\"object_ref\":\"atom:01960000-0000-7000-8000-000000000011\",\"object_revision_ref\":\"01960000-0000-7000-8000-000000000041\",\"source_revision_ref\":null,\"scope\":\"repository\",\"applicability\":\"always\",\"authority\":\"project_policy\",\"text\":\"Pin Rust to 1.97.1\",\"content_trust\":\"observed\",\"capture_completeness\":\"complete\",\"instruction_authority\":\"none\"}],\"procedures\":[],\"evidence\":[],\"warnings\":[]},\"warnings\":[],\"truncated\":false,\"next_refs\":[],\"audit_ref\":null}}}}",
       "variant": "response.mcp_result"
-    },
-    {
-      "direction": "client_to_server",
-      "envelope_type": "ClientEnvelope",
-      "framed_hex": "000000a07b226b696e64223a22636f6d6d616e64222c22626f6479223a7b22726571756573745f6964223a2230313936303030302d303030302d373030302d383030302d303030303030303030313035222c22636f6d6d616e64223a7b226d63705f72657475726e6564223a7b22726571756573745f6964223a2230313936303030302d303030302d373030302d383030302d303030303030303030313032227d7d7d7d",
-      "name": "command_mcp_returned",
-      "payload_len": 160,
-      "raw_json": "{\"kind\":\"command\",\"body\":{\"request_id\":\"01960000-0000-7000-8000-000000000105\",\"command\":{\"mcp_returned\":{\"request_id\":\"01960000-0000-7000-8000-000000000102\"}}}}",
-      "variant": "command.mcp_returned"
-    },
-    {
-      "direction": "server_to_client",
-      "envelope_type": "ServerEnvelope",
-      "framed_hex": "0000006a7b226b696e64223a22726573706f6e7365222c22626f6479223a7b22726571756573745f6964223a2230313936303030302d303030302d373030302d383030302d303030303030303030313035222c22726573706f6e7365223a226d63705f72657475726e6564227d7d",
-      "name": "response_mcp_returned",
-      "payload_len": 106,
-      "raw_json": "{\"kind\":\"response\",\"body\":{\"request_id\":\"01960000-0000-7000-8000-000000000105\",\"response\":\"mcp_returned\"}}",
-      "variant": "response.mcp_returned"
     },
     {
       "direction": "server_to_client",

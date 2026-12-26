@@ -67,9 +67,6 @@ func (d *Daemon) RuntimeSnapshot() *wire.RuntimeSnapshot {
 		return nil
 	}
 	cp := *d.currentSnap
-	if len(d.currentSnap.RecallCues) > 0 {
-		cp.RecallCues = append([]wire.RecallCueSnapshot(nil), d.currentSnap.RecallCues...)
-	}
 	return &cp
 }
 
@@ -368,28 +365,6 @@ func (d *Daemon) HandleCommand(
 	default:
 		return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unsupported command")
 	}
-}
-
-func (d *Daemon) OnMcpReturned(
-	ctx context.Context,
-	cc *ipc.ConnContext,
-	reqID model.RequestID,
-	originalReqID model.RequestID,
-	revs []model.RevisionID,
-) error {
-	if cc == nil || cc.ClientKind != ipc.ClientMCP {
-		return model.NewError(model.ErrorUntrusted, "mcp_returned requires mcp client")
-	}
-	release, err := d.enterDispatch()
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	if err := d.mcpSvc.HandleMcpReturned(ctx, originalReqID, reqID, revs); err != nil {
-		return mapSubsystemErr(err)
-	}
-	return nil
 }
 
 func (d *Daemon) OnWebLease(

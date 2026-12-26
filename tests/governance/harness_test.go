@@ -360,7 +360,6 @@ func seedClosedEpisodeWithPendingDelta(
 		SourceWatermark:       1,
 		ConfirmationWatermark: 1,
 		SemanticWatermark:     0,
-		PendingDeltaStats:     model.PendingDeltaStats{HighValueSignalCount: 1},
 		PhaseContract: model.PhaseContract{
 			PhaseKind:               model.PhaseImplement,
 			PhaseLabel:              "impl-phase",
@@ -374,13 +373,8 @@ func seedClosedEpisodeWithPendingDelta(
 			AfterWatermark:   0,
 			ThroughWatermark: 1,
 		},
-		CaptureSummary:        model.DefaultCaptureSummary(),
 		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obsID},
 		OpenLoops:             codec.NonNilSlice[string]{},
-		CompletedOutcomeRefs:  codec.NonNilSlice[string]{},
-		SelectedOutcomeRefs:   codec.NonNilSlice[string]{},
-		FailureRefs:           codec.NonNilSlice[string]{},
-		VerificationRefs:      codec.NonNilSlice[string]{},
 		SemanticDigestRefs:    codec.NonNilSlice[string]{},
 	}
 	raw, err := codec.MarshalCanonical(ep)

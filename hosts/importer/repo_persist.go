@@ -509,7 +509,7 @@ func persistRepositoryResolutionMapped(
 	tx *store.Tx,
 	res repo.RepositoryResolution,
 ) (map[model.RepositoryID]model.RepositoryID, map[model.WorktreeID]model.WorktreeID, error) {
-	if len(res.Repositories) == 0 && len(res.Worktrees) == 0 && len(res.Snapshots) == 0 && len(res.Transitions) == 0 {
+	if len(res.Repositories) == 0 && len(res.Worktrees) == 0 && len(res.Snapshots) == 0 {
 		return nil, nil, nil
 	}
 
@@ -649,44 +649,6 @@ func persistRepositoryResolutionMapped(
 			RecordedAtUS:       snap.CapturedAtUs,
 			UpdatedSeq:         tx.Seq(),
 			PayloadJSON:        string(payloadBytes),
-		}); err != nil {
-			return nil, nil, err
-		}
-	}
-	for _, tr := range res.Transitions {
-		if _, deduped := wtRemap[tr.ToWorktreeInstanceID]; deduped {
-			continue
-		}
-		if mappedFrom, ok := wtRemap[tr.FromWorktreeInstanceID]; ok {
-			tr.FromWorktreeInstanceID = mappedFrom
-		}
-		payloadBytes, err := json.Marshal(tr)
-		if err != nil {
-			return nil, nil, err
-		}
-		var fromSnap, toSnap *string
-		if tr.FromSnapshotID != nil {
-			s := tr.FromSnapshotID.String()
-			fromSnap = &s
-		}
-		if tr.ToSnapshotID != nil {
-			s := tr.ToSnapshotID.String()
-			toSnap = &s
-		}
-		if err := tx.UpsertWorktreeTransition(store.WorktreeTransition{
-			WorktreeTransitionID: tr.WorktreeTransitionID.String(),
-			TransitionRevision:   int64(tr.TransitionRevision),
-			IsCurrent:            true,
-			FromWorktreeID:       tr.FromWorktreeInstanceID.String(),
-			ToWorktreeID:         tr.ToWorktreeInstanceID.String(),
-			FromSnapshotID:       fromSnap,
-			ToSnapshotID:         toSnap,
-			Kind:                 string(tr.Kind),
-			LineageAssessment:    string(tr.LineageAssessment),
-			SourceWatermark:      int64(tr.SourceWatermark),
-			Actionable:           false,
-			UpdatedSeq:           tx.Seq(),
-			PayloadJSON:          string(payloadBytes),
 		}); err != nil {
 			return nil, nil, err
 		}

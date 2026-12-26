@@ -21,6 +21,20 @@ const (
 	parallelCancelCheckMask = 4095
 )
 
+type arenaKey struct {
+	model         string
+	dim           uint32
+	seqCounter    int64
+	objDelGen     int64
+	scopePurgeGen int64
+}
+
+func (k arenaKey) olderThan(other arenaKey) bool {
+	return k.seqCounter < other.seqCounter ||
+		k.objDelGen < other.objDelGen ||
+		k.scopePurgeGen < other.scopePurgeGen
+}
+
 type interner struct {
 	toID map[string]uint32
 	vals []string
@@ -198,16 +212,8 @@ func (cf *compiledFilter) matches(kind, repo, wt, task uint32) bool {
 }
 
 type arena struct {
-	model          string
-	dim            int
-	seqCounter     int64
-	objDelGen      int64
-	scopePurgeGen  int64
-	mutEpoch       uint64
-	txEpoch        uint64
-	txConfirmed    uint64
-	mutatedInPlace bool
-	digest         vectorDigest
+	key arenaKey
+	dim int
 
 	data    []int8
 	scales  []float32
@@ -215,9 +221,7 @@ type arena struct {
 	repoIDs []uint32
 	wtIDs   []uint32
 	taskIDs []uint32
-
 	docIDs  []string
-	posByID map[string]uint32
 
 	kinds interner
 	repos interner
@@ -225,27 +229,25 @@ type arena struct {
 	tasks interner
 }
 
-func newArena(model string, dim int, capacity int, objDelGen, scopePurgeGen int64) *arena {
+func newArena(key arenaKey, capacity int) *arena {
 	if capacity < 0 {
 		capacity = 0
 	}
+	dim := int(key.dim)
 	return &arena{
-		model:         model,
-		dim:           dim,
-		objDelGen:     objDelGen,
-		scopePurgeGen: scopePurgeGen,
-		data:          make([]int8, 0, capacity*dim),
-		scales:        make([]float32, 0, capacity),
-		kindIDs:       make([]uint32, 0, capacity),
-		repoIDs:       make([]uint32, 0, capacity),
-		wtIDs:         make([]uint32, 0, capacity),
-		taskIDs:       make([]uint32, 0, capacity),
-		docIDs:        make([]string, 0, capacity),
-		posByID:       make(map[string]uint32, capacity),
-		kinds:         newInterner(),
-		repos:         newInterner(),
-		wts:           newInterner(),
-		tasks:         newInterner(),
+		key:     key,
+		dim:     dim,
+		data:    make([]int8, 0, capacity*dim),
+		scales:  make([]float32, 0, capacity),
+		kindIDs: make([]uint32, 0, capacity),
+		repoIDs: make([]uint32, 0, capacity),
+		wtIDs:   make([]uint32, 0, capacity),
+		taskIDs: make([]uint32, 0, capacity),
+		docIDs:  make([]string, 0, capacity),
+		kinds:   newInterner(),
+		repos:   newInterner(),
+		wts:     newInterner(),
+		tasks:   newInterner(),
 	}
 }
 
@@ -253,20 +255,7 @@ func (a *arena) count() int {
 	return len(a.docIDs)
 }
 
-func (a *arena) matchesSnapshot(snap arenaSnapshot) bool {
-	return !a.mutatedInPlace &&
-		snap.slab != nil &&
-		a.model == snap.meta.model &&
-		uint32(a.dim) == snap.meta.dim &&
-		a.seqCounter == snap.meta.seqCounter &&
-		a.objDelGen == snap.meta.objDelGen &&
-		a.scopePurgeGen == snap.meta.scopePurgeGen &&
-		a.count() == snap.slab.count() &&
-		a.digest == snap.digest
-}
-
 func (a *arena) appendRaw(docID, objectKind, repoID, wtID, taskID string, scale float32, rawVec []byte) {
-	idx := uint32(len(a.docIDs))
 	offset := len(a.data)
 	need := offset + a.dim
 	if need > cap(a.data) {
@@ -288,65 +277,6 @@ func (a *arena) appendRaw(docID, objectKind, repoID, wtID, taskID string, scale 
 	a.wtIDs = append(a.wtIDs, a.wts.intern(wtID))
 	a.taskIDs = append(a.taskIDs, a.tasks.intern(taskID))
 	a.docIDs = append(a.docIDs, docID)
-	a.posByID[docID] = idx
-}
-
-func (a *arena) upsertInPlace(docID, objectKind, repoID, wtID, taskID string, scale float32, q []int8) {
-	kindID := a.kinds.intern(objectKind)
-	repoIDNum := a.repos.intern(repoID)
-	wtIDNum := a.wts.intern(wtID)
-	taskIDNum := a.tasks.intern(taskID)
-
-	if idx, ok := a.posByID[docID]; ok {
-		i := int(idx)
-		copy(a.data[i*a.dim:(i+1)*a.dim], q)
-		a.scales[i] = scale
-		a.kindIDs[i] = kindID
-		a.repoIDs[i] = repoIDNum
-		a.wtIDs[i] = wtIDNum
-		a.taskIDs[i] = taskIDNum
-		return
-	}
-
-	idx := uint32(len(a.docIDs))
-	a.data = append(a.data, q...)
-	a.scales = append(a.scales, scale)
-	a.kindIDs = append(a.kindIDs, kindID)
-	a.repoIDs = append(a.repoIDs, repoIDNum)
-	a.wtIDs = append(a.wtIDs, wtIDNum)
-	a.taskIDs = append(a.taskIDs, taskIDNum)
-	a.docIDs = append(a.docIDs, docID)
-	a.posByID[docID] = idx
-}
-
-func (a *arena) deleteInPlace(docID string) bool {
-	idx, ok := a.posByID[docID]
-	if !ok {
-		return false
-	}
-	last := len(a.docIDs) - 1
-	i := int(idx)
-	if i != last {
-		copy(a.data[i*a.dim:(i+1)*a.dim], a.data[last*a.dim:(last+1)*a.dim])
-		a.scales[i] = a.scales[last]
-		a.kindIDs[i] = a.kindIDs[last]
-		a.repoIDs[i] = a.repoIDs[last]
-		a.wtIDs[i] = a.wtIDs[last]
-		a.taskIDs[i] = a.taskIDs[last]
-		moved := a.docIDs[last]
-		a.docIDs[i] = moved
-		a.posByID[moved] = idx
-	}
-	a.docIDs[last] = ""
-	a.docIDs = a.docIDs[:last]
-	a.data = a.data[:last*a.dim]
-	a.scales = a.scales[:last]
-	a.kindIDs = a.kindIDs[:last]
-	a.repoIDs = a.repoIDs[:last]
-	a.wtIDs = a.wtIDs[:last]
-	a.taskIDs = a.taskIDs[:last]
-	delete(a.posByID, docID)
-	return true
 }
 
 func (a *arena) arenaBytes() int64 {
@@ -361,7 +291,6 @@ func (a *arena) arenaBytes() int64 {
 	for _, id := range a.docIDs {
 		total += int64(len(id))
 	}
-	total += int64(len(a.posByID)) * 36
 	total += a.kinds.memBytes() + a.repos.memBytes() + a.wts.memBytes() + a.tasks.memBytes()
 	return total
 }

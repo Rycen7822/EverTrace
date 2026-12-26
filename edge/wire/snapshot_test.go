@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -40,37 +39,20 @@ func makeSnapshot(t *testing.T, dataDir string, gate wire.RecoveryGateMode, mani
 			EmergencySlots:     2,
 		},
 		wire.RecoverySnapshotSettings{
-			Gate:                       gate,
-			PreflightTimeoutMs:         timeoutMs,
-			EffectiveConfigHash:        testHash(7),
-			AdapterManifestID:          manifest,
-			ClassifierRevision:         1,
-			MaxBundleBytes:             4096,
-			MaxUntrackedFileBytes:      1024,
-			MaxUntrackedTotalBytes:     2048,
-			RecallCueGate:              wire.RecallCueGateActive,
-			RecallCueAdapterManifestID: "adapter:s22",
+			Gate:                   gate,
+			PreflightTimeoutMs:     timeoutMs,
+			EffectiveConfigHash:    testHash(7),
+			AdapterManifestID:      manifest,
+			ClassifierRevision:     1,
+			MaxBundleBytes:         4096,
+			MaxUntrackedFileBytes:  1024,
+			MaxUntrackedTotalBytes: 2048,
 		},
 	)
 	if err != nil {
 		t.Fatalf("ForDataDir failed: %v", err)
 	}
 	return snap
-}
-
-func makeCue(sessionID, laneUUID, attemptUUID string) wire.RecallCueSnapshot {
-	cue := wire.RecallCueSnapshot{
-		SessionID:             sessionID,
-		ExecutionLaneID:       "lane:" + laneUUID,
-		HostLaneKey:           "lane:" + sessionID,
-		AdapterManifestID:     "adapter:s22",
-		RuntimeGeneration:     7,
-		RecallNeedHash:        wire.Digest32(testHash(8)),
-		PresentationAttemptID: "present:" + attemptUUID,
-		ExpiresAtUs:           math.MaxInt64,
-	}
-	cue.Seal()
-	return cue
 }
 
 func mirrorPiTSReadRecoveryPolicy(buf []byte) (active bool, timeoutMs uint32) {
@@ -257,11 +239,8 @@ func TestETRUN001v4ExactWireLayoutAndPiExtensionCrossCheck(t *testing.T) {
 	}
 }
 
-func TestSnapshotRoundTripRecallCuesAndSanitizedForBackup(t *testing.T) {
+func TestSnapshotRoundTripAndSanitizedForBackup(t *testing.T) {
 	snap := makeSnapshot(t, "/tmp/evertrace-runtime-snapshot-test", wire.RecoveryGateDisabled, "", 100)
-	cueA := makeCue("a", "019d0000-0000-7000-8000-000000000001", "019d0000-0000-7000-8000-000000000011")
-	cueB := makeCue("b", "019d0000-0000-7000-8000-000000000002", "019d0000-0000-7000-8000-000000000012")
-	snap.RecallCues = []wire.RecallCueSnapshot{cueA, cueB}
 
 	if err := snap.Validate(); err != nil {
 		t.Fatalf("Validate failed: %v", err)
@@ -282,34 +261,21 @@ func TestSnapshotRoundTripRecallCuesAndSanitizedForBackup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SanitizedForBackup failed: %v", err)
 	}
-	if len(sanitized.RecallCues) != 0 {
-		t.Fatalf("sanitized recall_cues = %d, want 0", len(sanitized.RecallCues))
-	}
-	if len(snap.RecallCues) != 2 {
-		t.Fatalf("original snapshot recall_cues mutated: len=%d", len(snap.RecallCues))
-	}
-
-	snap.RecallCues = []wire.RecallCueSnapshot{cueB, cueA}
-	if !errors.Is(snap.Validate(), wire.ErrSnapshotInvalid) {
-		t.Fatalf("expected ErrSnapshotInvalid for unsorted recall cues")
-	}
-
-	many := make([]wire.RecallCueSnapshot, 33)
-	for i := range many {
-		many[i] = makeCue(
-			fmt.Sprintf("s%02d", i),
-			fmt.Sprintf("019d0000-0000-7000-8000-%012d", i+1),
-			fmt.Sprintf("019d0000-0000-7000-8000-%012d", i+101),
-		)
-	}
-	snap.RecallCues = many
-	if !errors.Is(snap.Validate(), wire.ErrSnapshotInvalid) {
-		t.Fatalf("expected ErrSnapshotInvalid for 33 recall cues")
+	if !reflect.DeepEqual(sanitized, snap) {
+		t.Fatalf("sanitized mismatch:\ngot  %+v\nwant %+v", sanitized, snap)
 	}
 
 	withTrailing := append(append([]byte(nil), encoded...), 0x00)
 	if _, err := wire.DecodeSnapshot(withTrailing); !errors.Is(err, wire.ErrSnapshotInvalid) {
 		t.Fatalf("expected ErrSnapshotInvalid for trailing byte, got %v", err)
+	}
+
+	for idx := len(encoded) - 5; idx < len(encoded); idx++ {
+		badTrailer := append([]byte(nil), encoded...)
+		badTrailer[idx] = 1
+		if _, err := wire.DecodeSnapshot(badTrailer); !errors.Is(err, wire.ErrSnapshotInvalid) {
+			t.Fatalf("expected ErrSnapshotInvalid for non-zero trailer byte[%d], got %v", idx, err)
+		}
 	}
 
 	badGate := append([]byte(nil), encoded...)
@@ -321,12 +287,6 @@ func TestSnapshotRoundTripRecallCuesAndSanitizedForBackup(t *testing.T) {
 	badGate[off] = 1
 	if _, err := wire.DecodeSnapshot(badGate); !errors.Is(err, wire.ErrSnapshotInvalid) {
 		t.Fatalf("expected ErrSnapshotInvalid for gate byte 1, got %v", err)
-	}
-
-	badCue := cueA
-	badCue.Checksum[0] ^= 0xff
-	if badCue.Validate() {
-		t.Fatalf("expected tampered cue checksum to fail validation")
 	}
 
 	defLimits := wire.DefaultSpoolLimits()
@@ -347,7 +307,6 @@ func TestSnapshotRoundTripRecallCuesAndSanitizedForBackup(t *testing.T) {
 			MaxBundleBytes:         4096,
 			MaxUntrackedFileBytes:  1024,
 			MaxUntrackedTotalBytes: 2048,
-			RecallCueGate:          wire.RecallCueGateDisabled,
 		}); !errors.Is(err, wire.ErrSnapshotInvalid) {
 			t.Errorf("ForDataDir(%q) = %v, want ErrSnapshotInvalid", badDir, err)
 		}
@@ -407,13 +366,11 @@ func TestSnapshotPublishAndLoadSecurity(t *testing.T) {
 
 func TestETRUN001v4ByteExactGoldenVectors(t *testing.T) {
 	vectors := []struct {
-		name           string
-		hexBytes       string
-		wantSHA256     string
-		wantActive     bool
-		wantTimeoutMs  uint32
-		wantCueCount   int
-		wantSanitizedB int
+		name          string
+		hexBytes      string
+		wantSHA256    string
+		wantActive    bool
+		wantTimeoutMs uint32
 	}{
 		{
 			name:          "clean_empty",
@@ -421,48 +378,35 @@ func TestETRUN001v4ByteExactGoldenVectors(t *testing.T) {
 			wantSHA256:    "6c9f690ed0de53517dae3ba3b028d5f1c7b2331257b54bf44758646ab4dcd205",
 			wantActive:    false,
 			wantTimeoutMs: 10000,
-			wantCueCount:  0,
 		},
 		{
-			name:           "active_recovery_barrier_and_recall_cues",
-			hexBytes:       "455452554e3030310004000000000000002a00232f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f6b65797300222f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f63617300242f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f73706f6f6c000000000400000000000000030000000000004000089818b1f71b9f76673d297c8d2f9682d9fbf7074eb31d8d2a176e0bf41a8c276302001670692d7265636f766572792d616461707465722d76310000000200392f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f72756e74696d652f657665727472616365642d76312e736f636b00003a9800000000100000000000000001000000000000000800000001001870692d726563616c6c2d6375652d616461707465722d76310002000002247b2273657373696f6e5f6964223a22736573732d616c7068612d3031222c22657865637574696f6e5f6c616e655f6964223a226c616e653a30313936303030302d303030302d373030302d383030302d303030303030303030323031222c22686f73745f6c616e655f6b6579223a226c616e653a6d61696e222c22616461707465725f6d616e69666573745f6964223a2270692d726563616c6c2d6375652d616461707465722d7631222c2272756e74696d655f67656e65726174696f6e223a34322c22726563616c6c5f6e6565645f68617368223a5b33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33345d2c2270726573656e746174696f6e5f617474656d70745f6964223a2270726573656e743a30313936303030302d303030302d373030302d383030302d303030303030303030333031222c22657870697265735f61745f7573223a313739383030303030303030303030302c22636865636b73756d223a5b3232322c3134332c3234322c3138372c3235332c39382c3132352c3133352c3230352c3135322c3131382c38372c3232362c3231312c3139382c3131362c3131352c302c3135392c3231312c3132312c32372c3133382c3235322c3233382c38352c312c39382c3139352c3233302c322c3231355d7d0000021f7b2273657373696f6e5f6964223a22736573732d626574612d3032222c22657865637574696f6e5f6c616e655f6964223a226c616e653a30313936303030302d303030302d373030302d383030302d303030303030303030323032222c22686f73745f6c616e655f6b6579223a226c616e653a776f726b65722de4b8ade69687222c22616461707465725f6d616e69666573745f6964223a2270692d726563616c6c2d6375652d616461707465722d7631222c2272756e74696d655f67656e65726174696f6e223a34322c22726563616c6c5f6e6565645f68617368223a5b35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35315d2c2270726573656e746174696f6e5f617474656d70745f6964223a2270726573656e743a30313936303030302d303030302d373030302d383030302d303030303030303030333032222c22657870697265735f61745f7573223a313739383030303036303030303030302c22636865636b73756d223a5b35322c37342c3134312c302c3234352c3231312c3230372c31362c3135362c3135372c32352c37382c37302c32322c38322c31302c3135392c382c36372c3133352c3132392c392c312c35392c3130322c3233372c3234362c35322c34372c38382c33302c31315d7d",
-			wantSHA256:     "e3a98006edc97388b3d02abc2aa7005203cfed8e2410b3f766be0fb1cde4f606",
-			wantActive:     true,
-			wantTimeoutMs:  15000,
-			wantCueCount:   2,
-			wantSanitizedB: 328,
-		},
-		{
-			name:          "sanitized_for_backup",
-			hexBytes:      "455452554e3030310004000000000000002a00232f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f6b65797300222f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f63617300242f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f73706f6f6c000000000400000000000000030000000000004000089818b1f71b9f76673d297c8d2f9682d9fbf7074eb31d8d2a176e0bf41a8c276302001670692d7265636f766572792d616461707465722d76310000000200392f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f72756e74696d652f657665727472616365642d76312e736f636b00003a9800000000100000000000000001000000000000000800000001001870692d726563616c6c2d6375652d616461707465722d76310000",
+			name: "active_recovery_barrier",
+			hexBytes: "455452554e3030310004000000000000002a00232f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f6b65797300222f766172" +
+				"2f6c69622f6576657274726163652d676f6c64656e2f646174612f63617300242f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f73" +
+				"706f6f6c000000000400000000000000030000000000004000089818b1f71b9f76673d297c8d2f9682d9fbf7074eb31d8d2a176e0bf41a8c276302001670692d" +
+				"7265636f766572792d616461707465722d76310000000200392f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f72756e74696d652f" +
+				"657665727472616365642d76312e736f636b00003a980000000010000000000000000100000000000000080000000000000000",
+			wantSHA256:    "9688193dced91c2b070ed92c211b06ce360e38f35a8504ebe7f3048a3459cf2b",
 			wantActive:    true,
 			wantTimeoutMs: 15000,
-			wantCueCount:  0,
 		},
 	}
 
-	var sanitizedGolden []byte
 	for _, tc := range vectors {
 		raw, err := hex.DecodeString(tc.hexBytes)
 		if err != nil {
 			t.Fatalf("%s: bad hex: %v", tc.name, err)
 		}
-		if tc.name == "sanitized_for_backup" {
-			sanitizedGolden = raw
-		}
 		snap, err := wire.DecodeSnapshot(raw)
 		if err != nil {
 			t.Fatalf("%s: DecodeSnapshot failed: %v", tc.name, err)
-		}
-		if len(snap.RecallCues) != tc.wantCueCount {
-			t.Fatalf("%s: cue count = %d, want %d", tc.name, len(snap.RecallCues), tc.wantCueCount)
 		}
 		reencoded, err := snap.Encode()
 		if err != nil {
 			t.Fatalf("%s: re-Encode failed: %v", tc.name, err)
 		}
 		if !bytes.Equal(reencoded, raw) {
-			t.Fatalf("%s: Go Encode() differs from Rust golden bytes!\ngot  len=%d\nwant len=%d", tc.name, len(reencoded), len(raw))
+			t.Fatalf("%s: Go Encode() differs from golden bytes!\ngot  len=%d\nwant len=%d", tc.name, len(reencoded), len(raw))
 		}
 		if tc.wantSHA256 != "" {
 			sum := sha256.Sum256(reencoded)
@@ -474,46 +418,16 @@ func TestETRUN001v4ByteExactGoldenVectors(t *testing.T) {
 		if active != tc.wantActive || timeout != tc.wantTimeoutMs {
 			t.Fatalf("%s: TS mirror = (%v, %d), want (%v, %d)", tc.name, active, timeout, tc.wantActive, tc.wantTimeoutMs)
 		}
-		if tc.wantSanitizedB > 0 {
-			san, err := snap.SanitizedForBackup()
-			if err != nil {
-				t.Fatalf("%s: SanitizedForBackup failed: %v", tc.name, err)
-			}
-			sanBytes, err := san.Encode()
-			if err != nil {
-				t.Fatalf("%s: sanitized Encode failed: %v", tc.name, err)
-			}
-			if len(sanBytes) != tc.wantSanitizedB {
-				t.Fatalf("%s: sanitized len = %d, want %d", tc.name, len(sanBytes), tc.wantSanitizedB)
-			}
-			_ = sanitizedGolden
+		sanBytesDirect, err := wire.SanitizeSnapshotBytes(raw)
+		if err != nil {
+			t.Fatalf("%s: SanitizeSnapshotBytes failed: %v", tc.name, err)
 		}
-	}
-	activeRaw, _ := hex.DecodeString(vectors[1].hexBytes)
-	activeSnap, err := wire.DecodeSnapshot(activeRaw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sanSnap, err := activeSnap.SanitizedForBackup()
-	if err != nil {
-		t.Fatal(err)
-	}
-	sanBytes, err := sanSnap.Encode()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(sanBytes, sanitizedGolden) {
-		t.Fatalf("SanitizedForBackup bytes differ from Rust golden vector")
-	}
-	sanBytesDirect, err := wire.SanitizeSnapshotBytes(activeRaw)
-	if err != nil {
-		t.Fatalf("SanitizeSnapshotBytes failed: %v", err)
-	}
-	if !bytes.Equal(sanBytesDirect, sanitizedGolden) {
-		t.Fatalf("SanitizeSnapshotBytes differs from Rust golden vector")
-	}
-	if err := wire.ValidateSnapshotBytes(sanBytesDirect); err != nil {
-		t.Fatalf("ValidateSnapshotBytes failed: %v", err)
+		if !bytes.Equal(sanBytesDirect, raw) {
+			t.Fatalf("%s: SanitizeSnapshotBytes modified clean snapshot", tc.name)
+		}
+		if err := wire.ValidateSnapshotBytes(sanBytesDirect); err != nil {
+			t.Fatalf("%s: ValidateSnapshotBytes failed: %v", tc.name, err)
+		}
 	}
 	if err := wire.ValidateSnapshotBytes([]byte("bad")); !errors.Is(err, wire.ErrSnapshotInvalid) {
 		t.Fatalf("ValidateSnapshotBytes(bad) = %v, want ErrSnapshotInvalid", err)

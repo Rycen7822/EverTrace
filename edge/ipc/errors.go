@@ -26,8 +26,6 @@ const (
 
 	ShutdownGrace = 2 * time.Second
 
-	MaxPendingMcpReturns = 64
-
 	MaxRecoveryBarrierTargetPaths = 256
 
 	SocketFilename = "evertraced-v1.sock"

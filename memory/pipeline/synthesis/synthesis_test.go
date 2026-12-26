@@ -221,7 +221,6 @@ func seedClosedEpisode(
 			AfterWatermark:   0,
 			ThroughWatermark: wm,
 		},
-		CaptureSummary:        model.DefaultCaptureSummary(),
 		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID](sorted),
 	}
 	if err := ep.Validate(); err != nil {
@@ -687,7 +686,7 @@ func TestAgentOnlyOutcomeScoreCap59AndEvidenceIndicesGrounding(t *testing.T) {
 	obsExcluded, _ := deriveObs(t, "inst-1", "r1", "excluded")
 
 	highScore := uint8(95)
-	badConstraint := model.ApplicabilityConstraint(model.ConstraintEq(model.FieldToolchain, model.TextValue("rust")))
+	badConstraint := model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("rust")))
 	goodConstraint := model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhaseKind, model.TextValue("verify")))
 
 	summary := llm.EpisodeSummary{

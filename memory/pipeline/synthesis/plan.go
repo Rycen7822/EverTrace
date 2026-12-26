@@ -24,22 +24,8 @@ func SynthesisTrigger(ep model.WorkEpisode) (model.SemanticDigestTrigger, bool) 
 	if ep.PendingSemanticDelta == nil {
 		return "", false
 	}
-	if ep.LifecycleStatus == model.EpisodeClosed {
-		valuable := ep.PendingDeltaStats.HighValueSignalCount != 0 ||
-			len(ep.FailureRefs) > 0 ||
-			len(ep.CompletedOutcomeRefs) > 0 ||
-			len(ep.SelectedOutcomeRefs) > 0 ||
-			len(ep.VerificationRefs) > 0 ||
-			len(ep.OpenLoops) > 0 ||
-			len(ep.SourceObservationRefs) > 0
-		if valuable {
-			return model.DigestTriggerEpisodeFinal, true
-		}
-		return "", false
-	}
-	if ep.LifecycleStatus == model.EpisodeOpen &&
-		(ep.PendingDeltaStats.SelectedTokenCount >= 1024 || ep.PendingDeltaStats.MeaningfulBurstCount >= 4) {
-		return model.DigestTriggerBudgetBackstop, true
+	if ep.LifecycleStatus == model.EpisodeClosed && (len(ep.OpenLoops) > 0 || len(ep.SourceObservationRefs) > 0) {
+		return model.DigestTriggerEpisodeFinal, true
 	}
 	return "", false
 }

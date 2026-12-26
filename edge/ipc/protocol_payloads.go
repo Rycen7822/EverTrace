@@ -308,10 +308,6 @@ func (c McpCallCommand) String() string {
 	return fmt.Sprintf("McpCallCommand{action=%s private_fields=[redacted]}", c.Input.Action)
 }
 
-type McpReturnedCommand struct {
-	RequestID model.RequestID `json:"request_id"`
-}
-
 type McpStatus string
 
 const (

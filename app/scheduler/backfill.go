@@ -1060,11 +1060,6 @@ func inspectBackfillDocProvenance(
 			var dp struct {
 				EpisodeID          *string  `json:"episode_id"`
 				SelectedDirectRefs []string `json:"selected_direct_refs"`
-				SourceTarget       *struct {
-					SourceInstanceID string `json:"source_instance_id"`
-					RepositoryID     string `json:"repository_id"`
-					WorktreeID       string `json:"worktree_id"`
-				} `json:"source_target"`
 			}
 			if json.Unmarshal([]byte(row.payloadJSON), &dp) == nil {
 				if dp.EpisodeID != nil && *dp.EpisodeID != "" {
@@ -1072,11 +1067,6 @@ func inspectBackfillDocProvenance(
 				}
 				for _, ref := range dp.SelectedDirectRefs {
 					addObsRef(ref)
-				}
-				if dp.SourceTarget != nil {
-					addStr(srcInstSet, dp.SourceTarget.SourceInstanceID)
-					addStr(repoSet, dp.SourceTarget.RepositoryID)
-					addStr(wtSet, dp.SourceTarget.WorktreeID)
 				}
 			}
 		}

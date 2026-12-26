@@ -49,23 +49,6 @@ func TestModelDomainHashGoldenVectors(t *testing.T) {
 				ProtectedText           string              `json:"protected_text"`
 				DigestHex               string              `json:"digest_hex"`
 			} `json:"evidence_surface_span"`
-			HostOccurrenceExact []struct {
-				Name                     string               `json:"name"`
-				SchemaVersion            uint32               `json:"schema_version"`
-				HostInstanceID           string               `json:"host_instance_id"`
-				HostTraceLineageID       string               `json:"host_trace_lineage_id"`
-				HostLaneKey              string               `json:"host_lane_key"`
-				CanonicalEventFamily     CanonicalEventFamily `json:"canonical_event_family"`
-				NativeRequestID          string               `json:"native_request_id"`
-				PhysicalExecutionOrdinal uint32               `json:"physical_execution_ordinal"`
-				ID                       HostOccurrenceID     `json:"id"`
-			} `json:"host_occurrence_id_exact"`
-			HostOccurrenceNonExact []struct {
-				Name                string              `json:"name"`
-				SourceObservationID SourceObservationID `json:"source_observation_id"`
-				CorrelationStrength CorrelationStrength `json:"correlation_strength"`
-				ID                  HostOccurrenceID    `json:"id"`
-			} `json:"host_occurrence_id_nonexact"`
 			ObjectDeletionGuards []struct {
 				Name                 string               `json:"name"`
 				Target               ObjectDeletionTarget `json:"target"`
@@ -117,38 +100,6 @@ func TestModelDomainHashGoldenVectors(t *testing.T) {
 			}
 			if got := hex.EncodeToString(h[:]); got != tc.DigestHex {
 				t.Fatalf("got %s, want %s", got, tc.DigestHex)
-			}
-		})
-	}
-
-	for _, tc := range doc.DomainHashes.HostOccurrenceExact {
-		t.Run("host_occurrence_exact/"+tc.Name, func(t *testing.T) {
-			got, err := DeriveHostOccurrenceIDExact(HostOccurrenceExactKey{
-				OccurrenceSchemaVersion:  tc.SchemaVersion,
-				HostInstanceID:           tc.HostInstanceID,
-				HostTraceLineageID:       tc.HostTraceLineageID,
-				HostLaneKey:              tc.HostLaneKey,
-				CanonicalEventFamily:     tc.CanonicalEventFamily,
-				NativeRequestID:          tc.NativeRequestID,
-				PhysicalExecutionOrdinal: tc.PhysicalExecutionOrdinal,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != tc.ID {
-				t.Fatalf("got %s, want %s", got, tc.ID)
-			}
-		})
-	}
-
-	for _, tc := range doc.DomainHashes.HostOccurrenceNonExact {
-		t.Run("host_occurrence_nonexact/"+tc.Name, func(t *testing.T) {
-			got, err := DeriveHostOccurrenceIDNonExact(tc.SourceObservationID, tc.CorrelationStrength)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got != tc.ID {
-				t.Fatalf("got %s, want %s", got, tc.ID)
 			}
 		})
 	}

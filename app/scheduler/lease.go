@@ -1064,25 +1064,9 @@ func isAssetExtractionJobBlockedInReader(rx *store.ReadTx, job store.Job) (bool,
 			}
 			var dp struct {
 				SelectedDirectRefs []string `json:"selected_direct_refs"`
-				SourceTarget       *struct {
-					SourceInstanceID string `json:"source_instance_id"`
-					RepositoryID     string `json:"repository_id"`
-					WorktreeID       string `json:"worktree_id"`
-				} `json:"source_target"`
 			}
 			if json.Unmarshal([]byte(dr.payload), &dp) == nil {
 				extraRefs = append(extraRefs, dp.SelectedDirectRefs...)
-				if dp.SourceTarget != nil {
-					if dp.SourceTarget.RepositoryID != "" {
-						extraRepos = append(extraRepos, dp.SourceTarget.RepositoryID)
-					}
-					if dp.SourceTarget.WorktreeID != "" {
-						extraWts = append(extraWts, dp.SourceTarget.WorktreeID)
-					}
-					if dp.SourceTarget.SourceInstanceID != "" {
-						extraInsts = append(extraInsts, dp.SourceTarget.SourceInstanceID)
-					}
-				}
 			}
 		}
 	}

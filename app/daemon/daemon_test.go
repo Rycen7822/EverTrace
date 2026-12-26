@@ -432,17 +432,12 @@ func TestDaemonMcpBindingCallReturned(t *testing.T) {
 		WorkstreamID:               wsID,
 		RepositoryInstanceID:       &repoID,
 		WorktreeInstanceID:         &wtID,
-		PhaseContract:              phase,
-		SessionIDs:                 codec.NonNilSlice[string]{"sess-1"},
-		ExecutionLaneIDs:           codec.NonNilSlice[model.ExecutionLaneID]{laneID},
-		LifecycleStatus:            model.EpisodeOpen,
-		BoundaryStatus:             model.BoundaryProvisional,
-		SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
-		CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-		CheckpointRefs:             codec.NonNilSlice[string]{},
-		SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
-		SourceWatermark:            10,
-		ConfirmationWatermark:      0,
+		PhaseContract:         phase,
+		SessionIDs:            codec.NonNilSlice[string]{"sess-1"},
+		LifecycleStatus:       model.EpisodeOpen,
+		BoundaryStatus:        model.BoundaryProvisional,
+		SourceWatermark:       10,
+		ConfirmationWatermark: 0,
 	}
 	procObj := model.ProcedureRevision{
 		ProcedureID:        procID,
@@ -456,19 +451,9 @@ func TestDaemonMcpBindingCallReturned(t *testing.T) {
 			Summary:            "Always run zebrafish smoke verification before rollout.",
 			Kind:               model.ProcedureKindWorkflow,
 			ConditionIRVersion: 1,
-			ApplicabilityExpr:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
-			AvoidExpr:          model.ConstraintExists(model.FieldFailureSignature),
-			CompletionExpr:     model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
-			StageAlignment: &model.ProcedureStageAlignment{
-				Main: []model.ProcedureStepAlignment{
-					{
-						Entry:     model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseImplement))),
-						Progress:  model.ConstraintEq(model.FieldPhase, model.TextValue("implement")),
-						Completed: model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
-					},
-				},
-				Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
-			},
+			ApplicabilityExpr: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+			AvoidExpr:         model.ConstraintExists(model.FieldPhase),
+			CompletionExpr:    model.ConstraintEq(model.FieldVerifierState, model.TextValue(string(model.VerifierPassed))),
 			When: model.ProcedureWhen{
 				Goals:    codec.NonNilSlice[string]{"zebrafish"},
 				Targets:  codec.NonNilSlice[string]{"zebrafish"},
@@ -716,13 +701,6 @@ func TestDaemonMcpBindingCallReturned(t *testing.T) {
 		*searchResp.McpResult.Items.Procedures[0].ObjectRevisionRef != procRevID.String() {
 		t.Fatalf("expected 1 procedure card for %s in search result, got %+v", procRevID, searchResp.McpResult)
 	}
-
-	if _, err := mcpClient.Call(context.Background(), model.NewRequestID(), ipc.Command{
-		Kind:        ipc.CommandMcpReturned,
-		McpReturned: &ipc.McpReturnedCommand{RequestID: searchReqID},
-	}); err == nil {
-		t.Fatalf("expected untrusted error for McpReturned without pending tracked delivery")
-	}
 }
 
 func TestDaemonObserveSessionSourceAndImportAdmin(t *testing.T) {
@@ -950,23 +928,9 @@ func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T
 
 	snapCopy := *d.RuntimeSnapshot()
 	snap := &snapCopy
-	snap.RecallCueGate = wire.RecallCueGateActive
-	snap.RecallCueAdapterManifestID = "manifest-sanitizer-test"
-	cue := wire.RecallCueSnapshot{
-		SessionID:             "sess-san",
-		ExecutionLaneID:       model.NewExecutionLaneID().String(),
-		HostLaneKey:           "codex:main",
-		AdapterManifestID:     "manifest-sanitizer-test",
-		RuntimeGeneration:     snap.Generation,
-		RecallNeedHash:        wire.Digest32(sha256.Sum256([]byte("san"))),
-		PresentationAttemptID: model.NewPresentationAttemptID().String(),
-		ExpiresAtUs:           time.Now().Add(time.Minute).UnixMicro(),
-	}
-	cue.Checksum = cue.ComputeChecksum()
-	snap.RecallCues = []wire.RecallCueSnapshot{cue}
 	rawSnap, err := snap.Encode()
 	if err != nil {
-		t.Fatalf("encode snap with cue: %v", err)
+		t.Fatalf("encode snap: %v", err)
 	}
 	sanitizedBytes, err := wire.SanitizeSnapshotBytes(rawSnap)
 	if err != nil {
@@ -975,12 +939,16 @@ func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T
 	if err := wire.ValidateSnapshotBytes(sanitizedBytes); err != nil {
 		t.Fatalf("wire.ValidateSnapshotBytes: %v", err)
 	}
-	decodedSan, err := wire.DecodeSnapshot(sanitizedBytes)
-	if err != nil || len(decodedSan.RecallCues) != 0 {
-		t.Fatalf("expected RecallCues stripped in backup snapshot, got len=%d err=%v", len(decodedSan.RecallCues), err)
+	if _, err := wire.DecodeSnapshot(sanitizedBytes); err != nil {
+		t.Fatalf("decode sanitized snapshot: %v", err)
+	}
+	tamperedSnap := append([]byte(nil), rawSnap...)
+	tamperedSnap[len(tamperedSnap)-1] = 1
+	if err := wire.ValidateSnapshotBytes(tamperedSnap); err == nil {
+		t.Fatal("expected ValidateSnapshotBytes to reject non-zero trailer byte")
 	}
 	if err := snap.Publish(wire.SnapshotPath(d.DataDir())); err != nil {
-		t.Fatalf("publish live snap with cue: %v", err)
+		t.Fatalf("publish live snap: %v", err)
 	}
 
 	cli, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientCLI, 5*time.Second)
@@ -1105,12 +1073,8 @@ func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T
 	if jobState != "succeeded" {
 		t.Fatalf("expected quiesced backup job to succeed, got state=%q", jobState)
 	}
-	backedSnap, err := wire.LoadRuntimeSnapshot(filepath.Join(backupDir, store.RuntimeSnapshotRelPath))
-	if err != nil {
+	if _, err := wire.LoadRuntimeSnapshot(filepath.Join(backupDir, store.RuntimeSnapshotRelPath)); err != nil {
 		t.Fatalf("load backed-up runtime snapshot: %v", err)
-	}
-	if len(backedSnap.RecallCues) != 0 {
-		t.Fatalf("expected backed-up runtime snapshot to have 0 recall cues (sanitized), got %d", len(backedSnap.RecallCues))
 	}
 }
 
@@ -2528,7 +2492,6 @@ func TestDaemonHotReloadRecoveryBudget(t *testing.T) {
 		wantTimeoutMs uint32,
 		wantBundleMiB, wantFileMiB, wantTotalMiB uint64,
 		wantHash [32]byte,
-		wantCueCount int,
 	) {
 		t.Helper()
 		diskSnap, err := wire.LoadRuntimeSnapshot(wire.SnapshotPath(env.dataDir))
@@ -2563,9 +2526,6 @@ func TestDaemonHotReloadRecoveryBudget(t *testing.T) {
 			if s.EffectiveConfigHash != wantHash {
 				t.Fatalf("%s (%s): EffectiveConfigHash mismatch", label, name)
 			}
-			if len(s.RecallCues) != wantCueCount {
-				t.Fatalf("%s (%s): len(RecallCues) = %d, want %d", label, name, len(s.RecallCues), wantCueCount)
-			}
 		}
 
 		gotBudget := d.recoverySvc.Budget()
@@ -2595,12 +2555,12 @@ func TestDaemonHotReloadRecoveryBudget(t *testing.T) {
 		t.Fatalf("ConfigReload (file>total): resp=%+v err=%v", reloadResp, err)
 	}
 	hotHash := d.ConfigManager().Admit().Hash()
-	assertSnapAndBudget("after file>total hot-reload", 3_000, 64, 16, 16, hotHash, 0)
+	assertSnapAndBudget("after file>total hot-reload", 3_000, 64, 16, 16, hotHash)
 
 	if err := d.recoverySvc.SetBudget(recovery.CaptureBudget{}); !errors.Is(err, recovery.ErrInvalidInput) {
 		t.Fatalf("SetBudget(zero) err = %v, want ErrInvalidInput", err)
 	}
-	assertSnapAndBudget("after rejected SetBudget", 3_000, 64, 16, 16, hotHash, 0)
+	assertSnapAndBudget("after rejected SetBudget", 3_000, 64, 16, 16, hotHash)
 
 	cfgNormal := fmt.Sprintf(
 		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
@@ -2616,7 +2576,7 @@ func TestDaemonHotReloadRecoveryBudget(t *testing.T) {
 		t.Fatalf("ConfigReload (normal): resp=%+v err=%v", reloadResp2, err)
 	}
 	hotHash2 := d.ConfigManager().Admit().Hash()
-	assertSnapAndBudget("after normal hot-reload", 5_000, 128, 8, 64, hotHash2, 0)
+	assertSnapAndBudget("after normal hot-reload", 5_000, 128, 8, 64, hotHash2)
 
 	var wg sync.WaitGroup
 	errCh := make(chan error, 2)

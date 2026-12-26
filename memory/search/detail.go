@@ -1183,10 +1183,6 @@ func trustForAuthority(auth string) model.ContentTrust {
 	switch auth {
 	case "user_explicit", "project_policy":
 		return model.ContentTrustUserStatement
-	case "objective_evidence":
-		return model.ContentTrustObserved
-	case "imported_claim":
-		return model.ContentTrustImportedClaim
 	default:
 		return model.ContentTrustAgentClaim
 	}

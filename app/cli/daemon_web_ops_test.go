@@ -712,7 +712,6 @@ func TestOfflineUpgradeCompactAndRestore(t *testing.T) {
 		MaxBundleBytes:         256 << 20,
 		MaxUntrackedFileBytes:  16 << 20,
 		MaxUntrackedTotalBytes: 128 << 20,
-		RecallCueGate:          wire.RecallCueGateDisabled,
 	})
 	if err != nil {
 		_ = st.Close()

@@ -537,19 +537,6 @@ func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
 			  ))
 
 			UNION ALL
-			SELECT 'worktree_transition:' || wt.worktree_transition_id || ':' || wt.transition_revision AS row_id,
-			       'worktree_transition' AS item_kind, wt.worktree_transition_id AS object_id,
-			       'worktree' AS scope_kind,
-			       COALESCE(wt_to.repository_id, wt_from.repository_id) AS repository_id,
-			       wt.to_worktree_id AS worktree_id, NULL AS task_id,
-			       wt.updated_seq, 0 AS occurred_at_us, 0 AS ingested_at_us, wt.payload_json
-			FROM worktree_transitions wt
-			LEFT JOIN worktrees wt_to ON wt_to.worktree_id = wt.to_worktree_id AND wt_to.is_current = 1
-			LEFT JOIN worktrees wt_from ON wt_from.worktree_id = wt.from_worktree_id AND wt_from.is_current = 1
-			WHERE wt.is_current = 1 AND wt.actionable = 1
-			  AND ` + repoReadableCond("COALESCE(wt_to.repository_id, wt_from.repository_id)") + `
-
-			UNION ALL
 			SELECT 'work_episode:' || ep.revision_id AS row_id, 'work_episode' AS item_kind,
 			       ep.episode_id AS object_id,
 			       CASE

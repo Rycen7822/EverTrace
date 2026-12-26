@@ -47,8 +47,8 @@ func TestUDSWireGoldenVectorsByteExact(t *testing.T) {
 	if fix.ProtocolVersion != ProtocolVersion || fix.MaxFrameSize != MaxFrameBytes {
 		t.Fatalf("protocol constants mismatch: got v=%d max=%d", fix.ProtocolVersion, fix.MaxFrameSize)
 	}
-	if len(fix.Vectors) != 31 {
-		t.Fatalf("expected 31 golden vectors, got %d", len(fix.Vectors))
+	if len(fix.Vectors) != 27 {
+		t.Fatalf("expected 27 golden vectors, got %d", len(fix.Vectors))
 	}
 
 	if len(fix.ErrorCodesAll) != len(model.AllErrorCodes) {
@@ -158,7 +158,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 		{Kind: CommandMcpCall, McpCall: &McpCallCommand{
 			Input: model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}}, ClientCwd: boundCwd,
 		}},
-		{Kind: CommandMcpReturned, McpReturned: &McpReturnedCommand{RequestID: reqID}},
 		{Kind: CommandSessionImportAdmin, SessionImportAdmin: &SessionImportAdminCommand{SessionID: "s1", Action: SessionImportQueueImport}},
 		{Kind: CommandHumanGovernance, HumanGovernance: &HumanGovernanceRequest{Operation: HumanGovernanceRead, Read: &HumanReadRequest{Kind: HumanReadState}}},
 		{Kind: CommandHumanGovernance, HumanGovernance: &HumanGovernanceRequest{Operation: HumanGovernanceRead, Read: &HumanReadRequest{Kind: HumanReadDiagnostics}}},
@@ -231,7 +230,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 			Items:    McpItems{NormativeConstraints: codec.NonNilSlice[McpItem]{}, Procedures: codec.NonNilSlice[McpItem]{}, Evidence: codec.NonNilSlice[McpItem]{}, Warnings: codec.NonNilSlice[McpItem]{}},
 			Warnings: codec.NonNilSlice[string]{}, NextRefs: codec.NonNilSlice[string]{},
 		}},
-		{Kind: ResponseMcpReturned},
 		{Kind: ResponseSessionImportAdmin, SessionImportAdmin: &SessionImportAdminResponse{Status: SessionImportQueued}},
 		{Kind: ResponseSessionImportAdmin, SessionImportAdmin: &SessionImportAdminResponse{Status: SessionImportPartial, Partial: &SessionImportAdminPartial{Changed: 1, Unavailable: 2, Remaining: 3}}},
 		{Kind: ResponseHumanGovernance, HumanGovernance: &HumanGovernanceResponse{Kind: HumanGovRespState, State: &ObjectReadState{Frontier: 42, DataIdentity: ReadDataIdentity{1, 2, 3}, EffectiveConfigHash: hex64}}},

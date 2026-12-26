@@ -62,12 +62,6 @@ func (v CheckpointVerifierState) Valid() bool {
 	return v == VerifierUnverified || v == VerifierPassed || v == VerifierFailed || v == VerifierInconclusive
 }
 
-type CheckpointReason string
-
-const (
-	CheckpointManual CheckpointReason = "manual"
-)
-
 type PhaseContract struct {
 	LocalGoal               string                    `json:"local_goal"`
 	PhaseKind               PhaseKind                 `json:"phase_kind"`
@@ -124,12 +118,6 @@ const (
 	BoundaryConfirmed   BoundaryStatus = "confirmed"
 )
 
-type PendingDeltaStats struct {
-	SelectedTokenCount   uint32 `json:"selected_token_count"`
-	MeaningfulBurstCount uint32 `json:"meaningful_burst_count"`
-	HighValueSignalCount uint32 `json:"high_value_signal_count"`
-}
-
 type PendingSemanticInterval struct {
 	AfterWatermark   uint64 `json:"after_watermark"`
 	ThroughWatermark uint64 `json:"through_watermark"`
@@ -142,94 +130,26 @@ func (p PendingSemanticInterval) Validate() error {
 	return nil
 }
 
-type CoverageLevel string
-
-const (
-	CoverageFull    CoverageLevel = "full"
-	CoveragePartial CoverageLevel = "partial"
-	CoverageOpaque  CoverageLevel = "opaque"
-)
-
-type CaptureSummary struct {
-	MinimumCoverageLevel    CoverageLevel             `json:"minimum_coverage_level"`
-	SourceCoverageStates    codec.NonNilSlice[string] `json:"source_coverage_states"`
-	PairingIntegrityStates  codec.NonNilSlice[string] `json:"pairing_integrity_states"`
-	PayloadIntegrityStates  codec.NonNilSlice[string] `json:"payload_integrity_states"`
-	OrderingIntegrityStates codec.NonNilSlice[string] `json:"ordering_integrity_states"`
-	ReasoningVisibility     codec.NonNilSlice[string] `json:"reasoning_visibility"`
-}
-
-func DefaultCaptureSummary() CaptureSummary {
-	return CaptureSummary{
-		MinimumCoverageLevel:    CoverageOpaque,
-		SourceCoverageStates:    codec.NonNilSlice[string]{"unavailable"},
-		PairingIntegrityStates:  codec.NonNilSlice[string]{"unavailable"},
-		PayloadIntegrityStates:  codec.NonNilSlice[string]{"unavailable"},
-		OrderingIntegrityStates: codec.NonNilSlice[string]{"unavailable"},
-		ReasoningVisibility:     codec.NonNilSlice[string]{},
-	}
-}
-
-func (c CaptureSummary) Validate() error {
-	for _, list := range [][]string{
-		c.SourceCoverageStates, c.PairingIntegrityStates,
-		c.PayloadIntegrityStates, c.OrderingIntegrityStates,
-	} {
-		if len(list) == 0 || len(list) > MaxEpisodeRefs || !strictlySortedStrings(list) {
-			return NewError(ErrorInvalidInput, "invalid capture summary states")
-		}
-	}
-	if len(c.ReasoningVisibility) > MaxEpisodeRefs || !strictlySortedStrings(c.ReasoningVisibility) {
-		return NewError(ErrorInvalidInput, "invalid capture summary reasoning_visibility")
-	}
-	return nil
-}
-
 type WorkEpisode struct {
-	EpisodeID                      WorkEpisodeID                              `json:"episode_id"`
-	RevisionID                     RevisionID                                 `json:"revision_id"`
-	PredecessorRevisionID          *RevisionID                                `json:"predecessor_revision_id"`
-	RevisionGeneration             uint64                                     `json:"revision_generation"`
-	TaskID                         TaskID                                     `json:"task_id"`
-	WorkstreamID                   WorkstreamID                               `json:"workstream_id"`
-	RepositoryInstanceID           *RepositoryID                              `json:"repository_instance_id"`
-	WorktreeInstanceID             *WorktreeID                                `json:"worktree_instance_id"`
-	PhaseContract                  PhaseContract                              `json:"phase_contract"`
-	LifecycleStatus                EpisodeLifecycle                           `json:"lifecycle_status"`
-	BoundaryStatus                 BoundaryStatus                             `json:"boundary_status"`
-	SourceWatermark                uint64                                     `json:"source_watermark"`
-	SemanticWatermark              uint64                                     `json:"semantic_watermark"`
-	ConfirmationWatermark          uint64                                     `json:"confirmation_watermark"`
-	CaptureWatermark               uint64                                     `json:"capture_watermark"`
-	EntryWorktreeSnapshotID        *WorktreeSnapshotID                        `json:"entry_worktree_snapshot_id"`
-	ExitWorktreeSnapshotID         *WorktreeSnapshotID                        `json:"exit_worktree_snapshot_id"`
-	SessionIDs                     codec.NonNilSlice[string]                  `json:"session_ids"`
-	ExecutionLaneIDs               codec.NonNilSlice[ExecutionLaneID]         `json:"execution_lane_ids"`
-	AttemptIDs                     codec.NonNilSlice[AttemptID]               `json:"attempt_ids"`
-	CompetingAttemptGroupIDs       codec.NonNilSlice[CompetingAttemptGroupID] `json:"competing_attempt_group_ids"`
-	OperationBurstRefs             codec.NonNilSlice[OperationBurstID]        `json:"operation_burst_refs"`
-	WorktreeTransitionRefs         codec.NonNilSlice[WorktreeTransitionID]    `json:"worktree_transition_refs"`
-	FailedAttemptIDs               codec.NonNilSlice[AttemptID]               `json:"failed_attempt_ids"`
-	InterruptedAttemptIDs          codec.NonNilSlice[AttemptID]               `json:"interrupted_attempt_ids"`
-	ReturnedButUnselectedAttemptID codec.NonNilSlice[AttemptID]               `json:"returned_but_unselected_attempt_ids"`
-	SelectedAttemptIDs             codec.NonNilSlice[AttemptID]               `json:"selected_attempt_ids"`
-	FailureRefs                    codec.NonNilSlice[string]                  `json:"failure_refs"`
-	InterruptionRefs               codec.NonNilSlice[string]                  `json:"interruption_refs"`
-	CompletedOutcomeRefs           codec.NonNilSlice[string]                  `json:"completed_outcome_refs"`
-	SelectedOutcomeRefs            codec.NonNilSlice[string]                  `json:"selected_outcome_refs"`
-	VerificationRefs               codec.NonNilSlice[string]                  `json:"verification_refs"`
-	OpenLoops                      codec.NonNilSlice[string]                  `json:"open_loops"`
-	CheckpointRefs                 codec.NonNilSlice[string]                  `json:"checkpoint_refs"`
-	CaptureReceiptRevisionIDs      codec.NonNilSlice[CaptureReceiptID]        `json:"capture_receipt_revision_ids"`
-	CaptureGapRefs                 codec.NonNilSlice[string]                  `json:"capture_gap_refs"`
-	CaptureOutageRefs              codec.NonNilSlice[CaptureOutageIntervalID] `json:"capture_outage_refs"`
-	PendingDeltaStats              PendingDeltaStats                          `json:"pending_delta_stats"`
-	PendingSemanticDelta           *PendingSemanticInterval                   `json:"pending_semantic_delta"`
-	CaptureSummary                 CaptureSummary                             `json:"capture_summary"`
-	SegmentationCorrectionRefs     codec.NonNilSlice[RevisionID]              `json:"segmentation_correction_refs"`
-	WorkArtifactRefs               codec.NonNilSlice[WorkArtifactID]          `json:"work_artifact_refs"`
-	SemanticDigestRefs             codec.NonNilSlice[string]                  `json:"semantic_digest_refs"`
-	SourceObservationRefs          codec.NonNilSlice[SourceObservationID]     `json:"source_observation_refs,omitempty"`
+	EpisodeID             WorkEpisodeID                          `json:"episode_id"`
+	RevisionID            RevisionID                             `json:"revision_id"`
+	PredecessorRevisionID *RevisionID                            `json:"predecessor_revision_id"`
+	RevisionGeneration    uint64                                 `json:"revision_generation"`
+	TaskID                TaskID                                 `json:"task_id"`
+	WorkstreamID          WorkstreamID                           `json:"workstream_id"`
+	RepositoryInstanceID  *RepositoryID                          `json:"repository_instance_id"`
+	WorktreeInstanceID    *WorktreeID                            `json:"worktree_instance_id"`
+	PhaseContract         PhaseContract                          `json:"phase_contract"`
+	LifecycleStatus       EpisodeLifecycle                       `json:"lifecycle_status"`
+	BoundaryStatus        BoundaryStatus                         `json:"boundary_status"`
+	SourceWatermark       uint64                                 `json:"source_watermark"`
+	SemanticWatermark     uint64                                 `json:"semantic_watermark"`
+	ConfirmationWatermark uint64                                 `json:"confirmation_watermark"`
+	SessionIDs            codec.NonNilSlice[string]              `json:"session_ids"`
+	OpenLoops             codec.NonNilSlice[string]              `json:"open_loops"`
+	PendingSemanticDelta  *PendingSemanticInterval               `json:"pending_semantic_delta"`
+	SemanticDigestRefs    codec.NonNilSlice[string]              `json:"semantic_digest_refs"`
+	SourceObservationRefs codec.NonNilSlice[SourceObservationID] `json:"source_observation_refs,omitempty"`
 }
 
 func (e WorkEpisode) Validate() error {
@@ -248,14 +168,10 @@ func (e WorkEpisode) Validate() error {
 	if err := e.PhaseContract.Validate(); err != nil {
 		return err
 	}
-	if err := e.CaptureSummary.Validate(); err != nil {
-		return err
-	}
 	if e.RevisionGeneration == 0 || e.SourceWatermark == 0 ||
 		(e.RevisionGeneration == 1) != (e.PredecessorRevisionID == nil) ||
 		e.SemanticWatermark > e.SourceWatermark ||
-		e.ConfirmationWatermark > e.SourceWatermark ||
-		e.CaptureWatermark > e.SourceWatermark {
+		e.ConfirmationWatermark > e.SourceWatermark {
 		return NewError(ErrorInvalidInput, "invalid episode watermarks or revision generation")
 	}
 	if e.PendingSemanticDelta != nil {
@@ -269,9 +185,6 @@ func (e WorkEpisode) Validate() error {
 	} else if e.SemanticWatermark != e.SourceWatermark {
 		return NewError(ErrorInvalidInput, "missing pending_semantic_delta when semantic_watermark < source_watermark")
 	}
-	if len(e.WorkArtifactRefs) != 0 {
-		return NewError(ErrorInvalidInput, "episode work_artifact_refs must be empty")
-	}
 	if len(e.SourceObservationRefs) > MaxSourceObservationRefs || !strictlySortedStrings(e.SourceObservationRefs) {
 		return NewError(ErrorInvalidInput, "episode source_observation_refs exceeds 2048 or is not strictly sorted unique")
 	}
@@ -280,13 +193,7 @@ func (e WorkEpisode) Validate() error {
 			return err
 		}
 	}
-	if !strictlySortedStrings(e.OperationBurstRefs) || !strictlySortedStrings(e.CheckpointRefs) {
-		return NewError(ErrorInvalidInput, "episode burst/checkpoint refs must be strictly sorted unique")
-	}
-	for _, list := range [][]string{
-		e.SessionIDs, e.FailureRefs, e.InterruptionRefs, e.CompletedOutcomeRefs,
-		e.SelectedOutcomeRefs, e.VerificationRefs, e.OpenLoops, e.SemanticDigestRefs, e.CaptureGapRefs,
-	} {
+	for _, list := range [][]string{e.SessionIDs, e.OpenLoops, e.SemanticDigestRefs} {
 		if len(list) > MaxEpisodeRefs || !strictlySortedStrings(list) {
 			return NewError(ErrorInvalidInput, "episode string ref list exceeds 64 or is not strictly sorted unique")
 		}
@@ -296,8 +203,8 @@ func (e WorkEpisode) Validate() error {
 			}
 		}
 	}
-	if e.LifecycleStatus == EpisodeOpen && (e.BoundaryStatus == BoundaryConfirmed || e.ExitWorktreeSnapshotID != nil) {
-		return NewError(ErrorInvalidInput, "open episode cannot have confirmed boundary or exit snapshot")
+	if e.LifecycleStatus == EpisodeOpen && e.BoundaryStatus == BoundaryConfirmed {
+		return NewError(ErrorInvalidInput, "open episode cannot have confirmed boundary")
 	}
 	if e.LifecycleStatus != EpisodeOpen && e.BoundaryStatus != BoundaryConfirmed {
 		return NewError(ErrorInvalidInput, "closed/superseded episode requires confirmed boundary")

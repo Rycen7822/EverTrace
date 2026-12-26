@@ -526,11 +526,10 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
     : {
         kind: "detail",
         reference: item.surface === "inbox" && item.kind === "revision_proposal_revision" ? item.object : item.key,
-        frontier: item.usagePage?.after ? item.usagePage.frontier : frontier,
+        frontier,
         revision: item.revision || null,
         surface: item.surface || "explorer",
         object_kind: item.kind,
-        ...(item.usagePage ? { usage_after: item.usagePage.after } : {}),
       };
   const result = await api("read", request, controller.signal);
   if (state.controller !== controller || document.hidden) return;
@@ -548,7 +547,6 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
       navigationControls();
     }
     $("detail-ref").textContent = "";
-    if (item.usagePage) state.selected = { ...state.selected, usagePage: null };
     return;
   }
   const detailSig = JSON.stringify([result.html, result.source_preview ?? null, result.semantic_text ?? null]);
@@ -590,26 +588,6 @@ async function detail(item, frontier, controller, scroll = 0, preserveDraft = fa
     state.renderedSelectionKey = state.selected?.key || item.key;
   }
   markSelectedItem();
-}
-async function showProcedureUsagePage(button) {
-  const item = state.selected, panel = button.closest("[data-procedure-usage]");
-  if (!state.active || document.hidden || !item?.revision || !panel) return;
-  const usagePage = { after: button.dataset.cursor || null, frontier: button.dataset.frontier || null };
-  cancel();
-  const controller = new AbortController();
-  state.controller = controller;
-  state.selected = { ...item, usagePage };
-  panel.textContent = "正在复核使用台账…";
-  try {
-    await detail(state.selected, state.frontier, controller, $("detail-body").scrollTop);
-    if (state.controller === controller && !document.hidden) {
-      $("detail-body").querySelector("[data-procedure-usage]")?.focus({ preventScroll: true });
-    }
-  } catch {
-    if (state.controller === controller && !controller.signal.aborted) panel.textContent = "无法读取使用台账；请重新选择记录。";
-  } finally {
-    if (state.controller === controller) state.controller = null;
-  }
 }
 function checkProposal(button, signal) {
   const { proposalId, revision, frontier, reviewDigest } = button.dataset;
@@ -729,8 +707,6 @@ const proposalOperations = {
   acceptance: ["接受提案", reviewCoordinates], disposition: ["延期 / 拒绝", [...reviewCoordinates, "decision"]],
   creation: ["提交新建提案", ["scope"]], correction: ["提交修正提案", ["atom_id", "base_revision_id"]],
   "procedure-suspend": ["停用方法", ["revision", "frontier"]],
-  "negative-revision": ["请求修订", ["negative_evidence_id", "review_revision", "frontier"]],
-  "negative-review": ["负面证据复核", ["negative_evidence_id", "review_revision", "frontier", "decision"]],
 };
 function proposalOperation(receipt) {
   if (receipt.operation) return receipt.operation;
@@ -738,8 +714,7 @@ function proposalOperation(receipt) {
   return receipt.authoring || (receipt.input.decision ? "disposition" : "acceptance");
 }
 function proposalActionPath(operation) {
-  if (["procedure-suspend", "negative-revision", "negative-review"].includes(operation))
-    return operation;
+  if (operation === "procedure-suspend") return operation;
   return `proposal-${operation === "acceptance" ? "accept" : operation}`;
 }
 function acceptanceResultText({ status, input, result, reauthorize }, operation) {
@@ -748,11 +723,6 @@ function acceptanceResultText({ status, input, result, reauthorize }, operation)
     disposition: input.decision?.kind === "defer" ? "已延期。" : "已拒绝。",
     creation: "已提交新建提案；请前往审核。", correction: "已提交修正提案；请前往审核。",
     "procedure-suspend": "已停用此方法修订。正文、支持合同与历史不变。",
-    "negative-revision": "已提交待审修订提案。方法与负面证据未改。",
-    "negative-review": ({
-      resolve_as_ineffective: "已确认这次使用未达到预期效果。", dismiss_attribution: "已驳回归因。",
-      confirm_harm: "已确认伤害并停用该方法修订。",
-    })[input.decision],
   };
   return ({
     pending: "正在提交审核操作…", applied: applied[operation], no_delta: "此请求已处理；没有再次写入。",
@@ -952,26 +922,6 @@ async function submitProcedureSuspend(button) {
   if (!ok || !state.active || document.hidden || state.selected?.kind !== "procedure_revision" || state.selected.revision !== revision
       || ["pending", "unknown"].includes(state.acceptance?.status)) return;
   sendProposalAction({ procedureSuspend: true, input: { request_id: requestId, revision, frontier } });
-}
-async function reviewNegative(button) {
-  const { negativeEvidenceId, reviewRevision, frontier, requestId, negativeDecision: decision } = button.dataset;
-  const selectedKind = state.selected?.kind;
-  const allowed = selectedKind === "procedure_revision"
-    || (selectedKind === "procedure_negative_evidence" && state.selected.object === negativeEvidenceId);
-  if (!state.active || document.hidden || !allowed || ["pending", "unknown"].includes(state.acceptance?.status)) return;
-  const prompts = {
-    resolve_as_ineffective: ["确认复核结论", "确认这次使用未达到预期效果并保留原记录？", "确认提交", "primary"],
-    dismiss_attribution: ["驳回归因", "驳回这条归因并保留原观察？", "确认驳回", "primary"],
-    confirm_harm: ["确认伤害并停用", "确认伤害并停用该方法修订？", "确认停用", "danger"],
-    request_revision: ["提交修订提案", "为这条负面证据提交修订提案？不会直接改变方法或复核状态。", "确认提交", "primary"],
-  };
-  if (!Object.hasOwn(prompts, decision)) return;
-  const [title, message, confirmLabel, tone] = prompts[decision];
-  if (!(await confirmAction({ title, message, confirmLabel, tone }))) return;
-  if (!state.active || document.hidden || ["pending", "unknown"].includes(state.acceptance?.status)) return;
-  const input = { request_id: requestId, negative_evidence_id: negativeEvidenceId, review_revision: reviewRevision, frontier };
-  if (decision !== "request_revision") input.decision = decision;
-  sendProposalAction({ operation: decision === "request_revision" ? "negative-revision" : "negative-review", input });
 }
 function atomCreationScope() {
   const { kind, task_id, repository_id } = state.query.selection;
@@ -1191,7 +1141,6 @@ function followRecord(item, restore = null) {
       kind: current.kind,
       surface: current.surface,
       direct: current.direct,
-      usagePage: current.usagePage ? { ...current.usagePage } : null,
     },
     scroll: $("detail-body").scrollTop,
     content: state.content
@@ -2900,8 +2849,6 @@ $("detail-body").oninput = (event) => {
   const button = editor.querySelector(`[data-${kind}-edit-preview]`);
   if (button.disabled || !editor.hasAttribute("data-proposal-draft")) cancel();
   editor.dataset.proposalDraft = "";
-  // Draft polling checks the proposal, not each Usage endpoint; do not retain that separately gated page.
-  editor.closest("[data-proposal-review]")?.querySelector("[data-procedure-usage]")?.remove();
   button.disabled = false;
   editor.querySelector(`[data-${kind}-edit-content]`).replaceChildren();
   editor.querySelector(`[data-${kind}-edit-status]`).textContent = "";
@@ -2913,8 +2860,8 @@ $("detail-body").onclick = (event) => {
     [data-session-episodes-first], [data-session-episodes-prev], [data-session-episodes-next], [data-content-open],
     [data-content-nav], [data-revisions-open], [data-revisions-next], [data-detail-open],
     [data-revision-key], [data-sources-open], [data-sources-next], [data-link-key], [data-proposal-confirm], [data-proposal-accept],
-    [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview], [data-procedure-usage-page],
-    [data-nav-back], [data-submit-atom-correction], [data-submit-procedure-suspend], [data-negative-decision],
+    [data-proposal-disposition], [data-atom-edit-preview], [data-procedure-edit-preview],
+    [data-nav-back], [data-submit-atom-correction], [data-submit-procedure-suspend],
     [data-export-add], [data-forget-preview], [data-forget-confirm], [data-wake-memory], [data-copy-text],
     [data-session-import]`,
   );
@@ -3009,10 +2956,6 @@ $("detail-body").onclick = (event) => {
       kind: button.dataset.kind,
       path: [parent],
     });
-    return;
-  }
-  if (button.hasAttribute("data-procedure-usage-page")) {
-    void showProcedureUsagePage(button);
     return;
   }
   if (button.hasAttribute("data-proposal-confirm")) confirmProposal(button);
@@ -3138,7 +3081,6 @@ $("detail-body").onclick = (event) => {
     });
     return;
   }
-  if (button.hasAttribute("data-negative-decision")) reviewNegative(button);
   if (button.matches("[data-proposal-accept], [data-proposal-disposition]")) actOnProposal(button);
   else if (button.hasAttribute("data-sources-open")) openSources();
   else if (button.hasAttribute("data-sources-next")) {

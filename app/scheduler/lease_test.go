@@ -179,10 +179,8 @@ func seedLeaseTestEpisodeAndDigest(
 		SourceWatermark:       1,
 		SemanticWatermark:     semWM,
 		ConfirmationWatermark: 1,
-		CaptureWatermark:      1,
 		SessionIDs:            codec.NonNilSlice[string]{"sess-lease-1"},
 		PendingSemanticDelta:  pendingDelta,
-		CaptureSummary:        model.DefaultCaptureSummary(),
 		SemanticDigestRefs:    codec.NonNilSlice[string]{digID.String()},
 		SourceObservationRefs: obsRefs,
 	}

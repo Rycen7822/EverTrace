@@ -24,13 +24,10 @@ type PurgePreviewDetails struct {
 	AffectedSessionCount                   uint32                   `json:"affected_session_count"`
 	AffectedEvidenceReceiptCaptureCount    uint32                   `json:"affected_evidence_receipt_capture_count"`
 	AffectedWorkCount                      uint32                   `json:"affected_work_count"`
-	AffectedAtomCount                      uint32                   `json:"affected_atom_count"`
-	AffectedProcedureCount                 uint32                   `json:"affected_procedure_count"`
-	AffectedResultEvidenceCount            uint32                   `json:"affected_result_evidence_count"`
-	AffectedArtifactCount                  uint32                   `json:"affected_artifact_count"`
-	AffectedRecoveryCount                  uint32                   `json:"affected_recovery_count"`
-	AffectedRecallDerivedCount             uint32                   `json:"affected_recall_derived_count"`
-	RelationshipOnlyCount                  uint32                   `json:"relationship_only_count"`
+	AffectedAtomCount                  uint32                   `json:"affected_atom_count"`
+	AffectedProcedureCount             uint32                   `json:"affected_procedure_count"`
+	AffectedRecoveryCount              uint32                   `json:"affected_recovery_count"`
+	RelationshipOnlyCount              uint32                   `json:"relationship_only_count"`
 	EstimatedReclaimableBytes              *uint64                  `json:"estimated_reclaimable_bytes"`
 	Blockers                               []RepositoryPurgeBlocker `json:"blockers"`
 	DownstreamSupportRevalidationCount     uint32                   `json:"downstream_support_revalidation_count"`
@@ -253,10 +250,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		AffectedWorkCount:                      wsCnt + epCnt,
 		AffectedAtomCount:                      atomCnt,
 		AffectedProcedureCount:                 procCnt,
-		AffectedResultEvidenceCount:            0,
-		AffectedArtifactCount:                  0,
 		AffectedRecoveryCount:                  recCnt,
-		AffectedRecallDerivedCount:             0,
 		RelationshipOnlyCount:                  relCnt,
 		EstimatedReclaimableBytes:              estBytes,
 		Blockers:                               blockers,

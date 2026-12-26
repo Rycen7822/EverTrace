@@ -41,23 +41,23 @@ func TestEmbeddedPromptsMatchManifestSHA256AndETC1Hashes(t *testing.T) {
 		{
 			name:        "procedure_distillation.txt",
 			content:     PromptProcedureDistillation,
-			wantBytes:   6863,
-			wantRawHex:  "606914c8d035e498377b5d5d69f4ffa63fd7152ee08edda46dc809ccb8f5b088",
-			wantETC1Hex: "da4c18433ee2bfe05f863d54568bc91625a9706cfc84755d7b2beba143b25264",
+			wantBytes:   6667,
+			wantRawHex:  "19cc52fda6d90fe5b7f92d0b4a4d73ac4dd500f159e870c9d5395e220844f166",
+			wantETC1Hex: "c586f7b2d81ad6edf15ecb33ecd1739a8b11ff2507b60452231113f09abaa4c6",
 		},
 		{
 			name:        "deep_dream_cleanup.txt",
 			content:     PromptDeepDreamCleanup,
-			wantBytes:   5960,
-			wantRawHex:  "9043aab6170c1b9c0cb2768e703d3846c795c934de79fcc304298f1036baecdc",
-			wantETC1Hex: "d6330c583a49c5e16e3066e8963975ad5c7e58a45002d3e0e7079d93686e96f1",
+			wantBytes:   5743,
+			wantRawHex:  "166f4d421a63f7e45af07a4f5cc1e106dc73956b505727404aba754af9806af7",
+			wantETC1Hex: "a14be4881a3795da82321a8cae82dbdd2d0ef65301eb24ca79e83a00b2aab5f3",
 		},
 		{
 			name:        "deep_dream_active_inspect.txt",
 			content:     PromptDeepDreamActiveInspect,
-			wantBytes:   4640,
-			wantRawHex:  "4e4617fb9b51b72ab1a76374e6742780229908a344edcc69fbe8e401751a3500",
-			wantETC1Hex: "9d8a69a5c9b6315151643c37c0116ec4b799ff3dffee198aff8cd1d5efb0bdff",
+			wantBytes:   4423,
+			wantRawHex:  "3947d1d85a2accd99c817dd9170ca787379fba00a41af3d9d4b094cf6e2eb4fa",
+			wantETC1Hex: "8d431def2dbd30d4cf0a8b8498169ea77acafcf87dd84523e6a310598642c438",
 		},
 		{
 			name:        "deep_search.txt",
@@ -96,8 +96,8 @@ func TestEmbeddedPromptsMatchManifestSHA256AndETC1Hashes(t *testing.T) {
 			t.Errorf("%s: ETC1 hash=%s, want %s", tc.name, got, tc.wantETC1Hex)
 		}
 	}
-	if totalBytes != 29228 {
-		t.Errorf("total embedded prompt bytes=%d, want 29228", totalBytes)
+	if totalBytes != 28598 {
+		t.Errorf("total embedded prompt bytes=%d, want 28598", totalBytes)
 	}
 
 	epHash := EpisodeSummaryPromptHash()

@@ -90,9 +90,8 @@ func BuildExtractedAtomDraft(
 		Kind:                    atom.AtomKind,
 		EpistemicStatus:         epistemic,
 		Value:                   value,
-		Scope:                   scope,
-		ApplicabilityExpr:       applicability,
-		FutureCueLifecycleExprs: nil,
+		Scope:             scope,
+		ApplicabilityExpr: applicability,
 		ValidityInterval: model.ValidityInterval{
 			ValidFromUS:  occurredAtUS,
 			ValidUntilUS: nil,

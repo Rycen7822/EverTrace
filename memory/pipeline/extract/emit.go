@@ -130,9 +130,6 @@ func BuildValidatedProcedureDraft(
 	evidenceRefs []string,
 	supportRevisionRefs []model.RevisionID,
 ) (model.ProcedureDraft, bool) {
-	if content.StageAlignment != nil {
-		return model.ProcedureDraft{}, false
-	}
 	supportRevs := codec.NonNilSlice[model.RevisionID]{}
 	if len(supportRevisionRefs) > 0 {
 		supportRevs = codec.NonNilSlice[model.RevisionID](slices.Clone(supportRevisionRefs))
@@ -147,7 +144,6 @@ func BuildValidatedProcedureDraft(
 		ApplicabilityExpr:   content.ApplicabilityExpr,
 		AvoidExpr:           content.AvoidExpr,
 		CompletionExpr:      content.CompletionExpr,
-		StageAlignment:      nil,
 		Actions:             content.Actions,
 		Done:                content.Done,
 		Pitfalls:            codec.NonNilSlice[string](slices.Clone(content.Pitfalls)),

@@ -16,21 +16,10 @@ const (
 )
 
 var searchContextFieldHints = []KeyLabel{
-	{Key: "task_kind", Label: "任务类型"},
 	{Key: "phase_kind", Label: "工作阶段"},
-	{Key: "toolchain", Label: "工具链"},
-	{Key: "project_family", Label: "项目类型"},
-	{Key: "agent_kind", Label: "代理类型"},
-	{Key: "operation_kind", Label: "操作类型"},
-	{Key: "artifact_kind", Label: "产物类型"},
-	{Key: "environment_profile", Label: "运行环境"},
-	{Key: "verifier_state", Label: "验证状态"},
-	{Key: "failure_signature", Label: "失败特征"},
-	{Key: "experiment_state", Label: "实验状态"},
 	{Key: "revision_active", Label: "是否当前有效"},
+	{Key: "verifier_state", Label: "验证状态"},
 	{Key: "phase", Label: "阶段名"},
-	{Key: "worktree_lineage", Label: "分支谱系"},
-	{Key: "artifact_version", Label: "产物版本"},
 }
 
 var searchContextFieldsOrder = model.ConstraintFieldOrder()
@@ -211,16 +200,12 @@ var searchFormData = SearchFormData{
 			Values: []KeyLabel{
 				{Key: "user_explicit", Label: "用户明确授权"},
 				{Key: "project_policy", Label: "项目策略"},
-				{Key: "objective_evidence", Label: "客观证据"},
 				{Key: "agent_inferred", Label: "模型归纳"},
-				{Key: "imported_claim", Label: "导入声明"},
 			},
 		},
 		"relation": {
 			Key: "relation", Title: "关联关系", BlankLabel: "不限",
 			Values: []KeyLabel{
-				{Key: "procedure_to_usage,usage_to_verified_result", Label: "方法的使用与验证结果"},
-				{Key: "procedure_to_usage,usage_to_negative_evidence", Label: "方法的使用与负面反馈"},
 				{Key: "atom_supports", Label: "支持关系"},
 				{Key: "atom_contradicts", Label: "冲突关系"},
 				{Key: "atom_supersedes", Label: "替代关系"},

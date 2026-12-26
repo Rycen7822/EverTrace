@@ -91,7 +91,6 @@ func buildTestSnapshot(
 	gen uint64,
 	manifest string,
 	recGate wire.RecoveryGateMode,
-	cueGate wire.RecallCueGateMode,
 	timeoutMs uint32,
 ) *wire.RuntimeSnapshot {
 	t.Helper()
@@ -101,10 +100,6 @@ func buildTestSnapshot(
 	recManifest := ""
 	if recGate == wire.RecoveryGateActive {
 		recManifest = manifest
-	}
-	cueManifest := ""
-	if cueGate == wire.RecallCueGateActive {
-		cueManifest = manifest
 	}
 	var cfgHash [32]byte
 	for i := range cfgHash {
@@ -120,41 +115,20 @@ func buildTestSnapshot(
 			EmergencySlots:     2,
 		},
 		wire.RecoverySnapshotSettings{
-			Gate:                       recGate,
-			PreflightTimeoutMs:         timeoutMs,
-			EffectiveConfigHash:        cfgHash,
-			AdapterManifestID:          recManifest,
-			ClassifierRevision:         1,
-			MaxBundleBytes:             4 << 20,
-			MaxUntrackedFileBytes:      1 << 20,
-			MaxUntrackedTotalBytes:     2 << 20,
-			RecallCueGate:              cueGate,
-			RecallCueAdapterManifestID: cueManifest,
+			Gate:                   recGate,
+			PreflightTimeoutMs:     timeoutMs,
+			EffectiveConfigHash:    cfgHash,
+			AdapterManifestID:      recManifest,
+			ClassifierRevision:     1,
+			MaxBundleBytes:         4 << 20,
+			MaxUntrackedFileBytes:  1 << 20,
+			MaxUntrackedTotalBytes: 2 << 20,
 		},
 	)
 	if err != nil {
 		t.Fatalf("ForDataDir: %v", err)
 	}
 	return snap
-}
-
-func makeTestRecallCue(sessionID, laneKey, manifest string, gen uint64, hashByte byte, expiresUS int64) wire.RecallCueSnapshot {
-	var needHash wire.Digest32
-	for i := range needHash {
-		needHash[i] = hashByte
-	}
-	cue := wire.RecallCueSnapshot{
-		SessionID:             sessionID,
-		ExecutionLaneID:       model.NewExecutionLaneID().String(),
-		HostLaneKey:           laneKey,
-		AdapterManifestID:     manifest,
-		RuntimeGeneration:     gen,
-		RecallNeedHash:        needHash,
-		PresentationAttemptID: model.NewPresentationAttemptID().String(),
-		ExpiresAtUs:           expiresUS,
-	}
-	cue.Seal()
-	return cue
 }
 
 func startMockHookDaemon(t *testing.T, dataDir string, handler ipc.CommandHandler) *ipc.LocalServer {
@@ -257,7 +231,7 @@ func TestHookVersionAndSilentInvalidArgs(t *testing.T) {
 
 func TestProbeRouteAndAdversarialDispatch(t *testing.T) {
 	dataDir := shortTempDir(t)
-	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, wire.RecallCueGateDisabled, 500)
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, 500)
 
 	run := func(raw []byte, oversized bool) (error, string) {
 		var buf bytes.Buffer
@@ -354,7 +328,7 @@ func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 		},
 	})
 
-	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, wire.RecallCueGateDisabled, 500)
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, 500)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatalf("Publish snapshot: %v", err)
@@ -455,7 +429,7 @@ func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 	if err := os.Mkdir(offlineData, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	offlineSnap := buildTestSnapshot(t, offlineData, 1, testManifestID, wire.RecoveryGateDisabled, wire.RecallCueGateDisabled, 500)
+	offlineSnap := buildTestSnapshot(t, offlineData, 1, testManifestID, wire.RecoveryGateDisabled, 500)
 	offlineSnapPath := wire.SnapshotPath(offlineData)
 	if err := offlineSnap.Publish(offlineSnapPath); err != nil {
 		t.Fatal(err)
@@ -526,7 +500,7 @@ func TestPiActiveRecoveryBarrierFailClosedAndNotAdmitted(t *testing.T) {
 		},
 	})
 
-	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, wire.RecallCueGateDisabled, 1_000)
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, 1_000)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatal(err)
@@ -652,7 +626,7 @@ func TestPiActiveRecoveryBarrierFailClosedAndNotAdmitted(t *testing.T) {
 			return ipc.Response{}, model.NewError(model.ErrorInternal, "slow")
 		},
 	})
-	slowSnap := buildTestSnapshot(t, slowData, 1, testManifestID, wire.RecoveryGateActive, wire.RecallCueGateDisabled, 120)
+	slowSnap := buildTestSnapshot(t, slowData, 1, testManifestID, wire.RecoveryGateActive, 120)
 	slowSnapPath := wire.SnapshotPath(slowData)
 	if err := slowSnap.Publish(slowSnapPath); err != nil {
 		t.Fatal(err)
@@ -748,7 +722,7 @@ func TestAgyHooksBindingRecoveryRecallCueAndStop(t *testing.T) {
 		},
 	})
 
-	snap := buildTestSnapshot(t, dataDir, 7, "native-hook-v1-generation-7", wire.RecoveryGateActive, wire.RecallCueGateDisabled, 1_000)
+	snap := buildTestSnapshot(t, dataDir, 7, "native-hook-v1-generation-7", wire.RecoveryGateActive, 1_000)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatalf("Publish AGY snapshot: %v", err)
@@ -887,7 +861,7 @@ func TestAgyHooksBindingRecoveryRecallCueAndStop(t *testing.T) {
 	if err := os.Mkdir(offData, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	offSnap := buildTestSnapshot(t, offData, 7, "native-hook-v1-generation-7", wire.RecoveryGateDisabled, wire.RecallCueGateDisabled, 500)
+	offSnap := buildTestSnapshot(t, offData, 7, "native-hook-v1-generation-7", wire.RecoveryGateDisabled, 500)
 	offPath := wire.SnapshotPath(offData)
 	if err := offSnap.Publish(offPath); err != nil {
 		t.Fatal(err)
@@ -939,8 +913,8 @@ func TestRealNodeJSPiExtensionWithCompiledGoHookBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	activeSnap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, wire.RecallCueGateDisabled, 1_000)
-	disabledSnap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, wire.RecallCueGateDisabled, 1_000)
+	activeSnap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, 1_000)
+	disabledSnap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, 1_000)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := activeSnap.Publish(snapPath); err != nil {
 		t.Fatalf("Publish active snapshot: %v", err)
@@ -1182,7 +1156,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 		},
 	})
 
-	disabledSnap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, wire.RecallCueGateDisabled, 500)
+	disabledSnap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, 500)
 	disabledSnapPath := wire.SnapshotPath(dataDir)
 	if err := disabledSnap.Publish(disabledSnapPath); err != nil {
 		t.Fatal(err)
@@ -1192,7 +1166,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 	if err := os.Mkdir(activeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	activeSnap := buildTestSnapshot(t, activeDir, 1, testManifestID, wire.RecoveryGateActive, wire.RecallCueGateDisabled, 500)
+	activeSnap := buildTestSnapshot(t, activeDir, 1, testManifestID, wire.RecoveryGateActive, 500)
 	activeSnapPath := wire.SnapshotPath(activeDir)
 	if err := activeSnap.Publish(activeSnapPath); err != nil {
 		t.Fatal(err)
@@ -1421,7 +1395,7 @@ func TestRecoveryBarrierLocatorTargetPathExtraction(t *testing.T) {
 		},
 	})
 
-	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, wire.RecallCueGateDisabled, 1_000)
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, 1_000)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatal(err)
@@ -1573,12 +1547,12 @@ func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
 		}
 	}
 
-	activeSnap := buildTestSnapshot(t, activeDir, 1, testManifestID, wire.RecoveryGateActive, wire.RecallCueGateDisabled, 500)
+	activeSnap := buildTestSnapshot(t, activeDir, 1, testManifestID, wire.RecoveryGateActive, 500)
 	activeSnapPath := wire.SnapshotPath(activeDir)
 	if err := activeSnap.Publish(activeSnapPath); err != nil {
 		t.Fatal(err)
 	}
-	disabledSnap := buildTestSnapshot(t, disabledDir, 1, testManifestID, wire.RecoveryGateDisabled, wire.RecallCueGateDisabled, 500)
+	disabledSnap := buildTestSnapshot(t, disabledDir, 1, testManifestID, wire.RecoveryGateDisabled, 500)
 	disabledSnapPath := wire.SnapshotPath(disabledDir)
 	if err := disabledSnap.Publish(disabledSnapPath); err != nil {
 		t.Fatal(err)
@@ -1759,7 +1733,7 @@ func TestPiSessionStartForkSetsFreshCwd(t *testing.T) {
 		},
 	})
 
-	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, wire.RecallCueGateDisabled, 500)
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, 500)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatal(err)
@@ -1895,7 +1869,7 @@ func TestShellTargetHintComplexChainsAndUnknownCwd(t *testing.T) {
 			}, nil
 		},
 	})
-	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, wire.RecallCueGateDisabled, 1_000)
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, 1_000)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatal(err)
@@ -1981,7 +1955,7 @@ func TestPiFileMutationTargetPathAndMalformedPathFailClosed(t *testing.T) {
 		},
 	})
 
-	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, wire.RecallCueGateDisabled, 1_000)
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, 1_000)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatal(err)
@@ -2189,7 +2163,7 @@ func TestShellTargetHintAndLiveHookBarrier(t *testing.T) {
 		},
 	})
 
-	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, wire.RecallCueGateDisabled, 1_000)
+	snap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, 1_000)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatal(err)

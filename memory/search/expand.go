@@ -9,29 +9,17 @@ import (
 )
 
 var KeptRelations = []string{
-	"procedure_usage_to_revision",
 	"task_contains_workstream",
 	"workstream_parent",
 	"workstream_dependency",
 	"episode_to_task",
 	"episode_to_workstream",
-	"episode_to_attempt",
-	"attempt_to_task",
-	"attempt_to_workstream",
-	"attempt_to_episode",
-	"binding_to_primary_task",
-	"binding_to_primary_workstream",
-	"binding_to_scope_effect",
-	"operation_to_binding_revision",
-	"operation_to_scope_effect",
 	"atom_supersedes",
 	"atom_supports",
 	"atom_contradicts",
 	"atom_from_source_observation",
 	"core_membership_to_atom_revision",
 	"support_contract_supports_revision",
-	"artifact_produced_by_operation",
-	"result_to_raw_artifact",
 }
 
 var keptRelationSet = func() map[string]struct{} {

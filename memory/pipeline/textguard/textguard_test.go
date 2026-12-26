@@ -146,8 +146,8 @@ func TestProcedureRewriteCollapseGuard(t *testing.T) {
 				Excludes: codec.NonNilSlice[string]{"debug runs"},
 			},
 			ConditionIRVersion: 1,
-			ApplicabilityExpr:  model.ConstraintExists(model.FieldToolchain),
-			AvoidExpr:          model.ConstraintExists(model.FieldFailureSignature),
+			ApplicabilityExpr:  model.ConstraintExists(model.FieldPhaseKind),
+			AvoidExpr:          model.ConstraintExists(model.FieldPhase),
 			CompletionExpr:     model.ConstraintExists(model.FieldVerifierState),
 			Actions: model.ProcedureActions{
 				Stages: codec.NonNilSlice[string](stages),
@@ -253,12 +253,12 @@ func TestLexicalFeaturesSanitizationAndNormalization(t *testing.T) {
 		Actions: model.ProcedureActions{
 			Stages: codec.NonNilSlice[string]{"step 1", "   "},
 			Branches: codec.NonNilSlice[model.ProcedureBranch]{
-				{Label: "br1", Condition: model.ConstraintExists(model.FieldToolchain), Stages: codec.NonNilSlice[string]{"run"}},
+				{Label: "br1", Condition: model.ConstraintExists(model.FieldPhase), Stages: codec.NonNilSlice[string]{"run"}},
 				{Label: "empty", Stages: codec.NonNilSlice[string]{"   "}},
 			},
 		},
 		Pitfalls:          codec.NonNilSlice[string]{"pit 1"},
-		ApplicabilityExpr: model.ConstraintExists(model.FieldToolchain),
+		ApplicabilityExpr: model.ConstraintExists(model.FieldPhase),
 	}
 	NormalizeProcedureDraft(&pd)
 	if pd.Title != "title 1" || pd.Summary != "sum mary" || len(pd.Actions.Stages) != 1 || len(pd.Actions.Branches) != 1 {

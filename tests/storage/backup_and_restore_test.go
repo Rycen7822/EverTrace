@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/ncruces/go-sqlite3"
 
@@ -37,14 +36,8 @@ func sanitizeRuntimeSnapshotForBackup(raw []byte) ([]byte, error) {
 }
 
 func validateRuntimeSnapshotForBackup(raw []byte) error {
-	snap, err := wire.DecodeSnapshot(raw)
-	if err != nil {
-		return err
-	}
-	if len(snap.RecallCues) > 0 {
-		return errors.New("backup runtime snapshot must not contain live recall_cues")
-	}
-	return nil
+	_, err := wire.DecodeSnapshot(raw)
+	return err
 }
 
 func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
@@ -56,24 +49,10 @@ func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
 		t.Fatalf("LoadOrCreate device key: %v", err)
 	}
 
-	cue := wire.RecallCueSnapshot{
-		SessionID:             "sess-backup-1",
-		ExecutionLaneID:       model.NewExecutionLaneID().String(),
-		HostLaneKey:           "codex:main",
-		AdapterManifestID:     "native-hook-v1-generation-1",
-		RuntimeGeneration:     1,
-		RecallNeedHash:        wire.Digest32(sha256.Sum256([]byte("need-backup-1"))),
-		PresentationAttemptID: model.NewPresentationAttemptID().String(),
-		ExpiresAtUs:           time.Now().Add(10 * time.Minute).UnixMicro(),
-	}
-	cue.Seal()
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
-		Generation:                 1,
-		RecoveryGate:               wire.RecoveryGateActive,
-		RecoveryAdapterManifestID:  "native-hook-v1-generation-1",
-		RecallCueGate:              wire.RecallCueGateActive,
-		RecallCueAdapterManifestID: "native-hook-v1-generation-1",
-		RecallCues:                 []wire.RecallCueSnapshot{cue},
+		Generation:                1,
+		RecoveryGate:              wire.RecoveryGateActive,
+		RecoveryAdapterManifestID: "native-hook-v1-generation-1",
 	})
 
 	st, err := store.OpenWriter(env.DataDir)
@@ -139,17 +118,15 @@ func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
 		}
 	}
 
-	liveSnap, err := wire.LoadRuntimeSnapshot(env.SnapshotPath)
-	if err != nil || len(liveSnap.RecallCues) != 1 {
-		t.Fatalf("live runtime snapshot lost recall_cues: len=%d err=%v", len(liveSnap.RecallCues), err)
+	if _, err := wire.LoadRuntimeSnapshot(env.SnapshotPath); err != nil {
+		t.Fatalf("live runtime snapshot invalid: %v", err)
 	}
 	bkpSnapRaw, err := os.ReadFile(filepath.Join(res.BackupDir, store.RuntimeSnapshotRelPath))
 	if err != nil {
 		t.Fatalf("read backup runtime snapshot: %v", err)
 	}
-	bkpSnap, err := wire.DecodeSnapshot(bkpSnapRaw)
-	if err != nil || len(bkpSnap.RecallCues) != 0 {
-		t.Fatalf("backup runtime snapshot must strip recall_cues: len=%d err=%v", len(bkpSnap.RecallCues), err)
+	if _, err := wire.DecodeSnapshot(bkpSnapRaw); err != nil {
+		t.Fatalf("backup runtime snapshot invalid: %v", err)
 	}
 
 	if _, err := store.VerifyBackup(res.BackupDir, store.VerifyBackupOptions{
@@ -213,21 +190,23 @@ func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects_nonempty_recall_cues_with_recomputed_sha", func(t *testing.T) {
+	t.Run("rejects_corrupt_snapshot_trailer_with_recomputed_sha", func(t *testing.T) {
 		cp := copyBackupDir(t, res.BackupDir)
 		liveRaw, err := os.ReadFile(env.SnapshotPath)
 		if err != nil {
 			t.Fatalf("read live snap: %v", err)
 		}
+		badRaw := append([]byte(nil), liveRaw...)
+		badRaw[len(badRaw)-1] = 1
 		snapDest := filepath.Join(cp, store.RuntimeSnapshotRelPath)
-		if err := os.WriteFile(snapDest, liveRaw, 0o600); err != nil {
+		if err := os.WriteFile(snapDest, badRaw, 0o600); err != nil {
 			t.Fatalf("overwrite snap: %v", err)
 		}
-		sum := sha256.Sum256(liveRaw)
+		sum := sha256.Sum256(badRaw)
 		mutateManifest(t, cp, func(m *store.BackupManifest) {
 			for i := range m.Files {
 				if m.Files[i].RelPath == store.RuntimeSnapshotRelPath {
-					m.Files[i].Size = int64(len(liveRaw))
+					m.Files[i].Size = int64(len(badRaw))
 					m.Files[i].SHA256 = hexSum(sum)
 				}
 			}
@@ -235,7 +214,7 @@ func TestQuiescedBackupImmutableVerifyAndTamperRejections(t *testing.T) {
 		if _, err := store.VerifyBackup(cp, store.VerifyBackupOptions{
 			ValidateRuntimeSnapshot: validateRuntimeSnapshotForBackup,
 		}); !errors.Is(err, store.ErrBackupCorrupt) {
-			t.Fatalf("expected ErrBackupCorrupt for non-empty recall_cues, got %v", err)
+			t.Fatalf("expected ErrBackupCorrupt for corrupt snapshot trailer, got %v", err)
 		}
 	})
 }
@@ -345,24 +324,10 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 		t.Fatalf("LoadOrCreate key: %v", err)
 	}
 
-	cue := wire.RecallCueSnapshot{
-		SessionID:             "sess-restore-cue",
-		ExecutionLaneID:       model.NewExecutionLaneID().String(),
-		HostLaneKey:           "codex:main",
-		AdapterManifestID:     "native-hook-v1-generation-1",
-		RuntimeGeneration:     1,
-		RecallNeedHash:        wire.Digest32(sha256.Sum256([]byte("need-restore-1"))),
-		PresentationAttemptID: model.NewPresentationAttemptID().String(),
-		ExpiresAtUs:           time.Now().Add(10 * time.Minute).UnixMicro(),
-	}
-	cue.Seal()
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
-		Generation:                 1,
-		RecoveryGate:               wire.RecoveryGateActive,
-		RecoveryAdapterManifestID:  "native-hook-v1-generation-1",
-		RecallCueGate:              wire.RecallCueGateActive,
-		RecallCueAdapterManifestID: "native-hook-v1-generation-1",
-		RecallCues:                 []wire.RecallCueSnapshot{cue},
+		Generation:                1,
+		RecoveryGate:              wire.RecoveryGateActive,
+		RecoveryAdapterManifestID: "native-hook-v1-generation-1",
 	})
 
 	vecIdx := vector.NewIndex()
@@ -533,9 +498,8 @@ func TestOfflineRestoreAntiResurrectionJobAndRecallResetAndRollback(t *testing.T
 		t.Fatalf("live device key not preserved across restore: err=%v equal=%v", err, origKey.Equal(restoredKey))
 	}
 
-	restoredSnap, err := wire.LoadRuntimeSnapshot(env.SnapshotPath)
-	if err != nil || len(restoredSnap.RecallCues) != 0 {
-		t.Fatalf("restored runtime snapshot must have 0 recall_cues: len=%d err=%v", len(restoredSnap.RecallCues), err)
+	if _, err := wire.LoadRuntimeSnapshot(env.SnapshotPath); err != nil {
+		t.Fatalf("restored runtime snapshot invalid: %v", err)
 	}
 
 	vecIdx2 := vector.NewIndex()

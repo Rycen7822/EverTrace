@@ -58,7 +58,7 @@ Supported host events / permitted session records
 
 ## 持久化与身份 / Persistence and identity
 
-`evertrace.sqlite`（定义于 [schema.sql](../storage/store/schema.sql)）是唯一权威存储，由单 writer 维护 34 张常规表、1 张 `search_fts` FTS5 虚表与 81 个二级索引，统一涵盖对象修订、关系、来源索引、检索投影、SQ8 向量、活力记录、恢复包与治理审计。客户端统一经 daemon 访问，无需外部数据库服务。
+`evertrace.sqlite`（定义于 [schema.sql](../storage/store/schema.sql)）是唯一权威存储，由单 writer 维护 33 张常规表、1 张 `search_fts` FTS5 虚表与 66 个二级索引，统一涵盖对象修订、关系、来源索引、检索投影、SQ8 向量、活力记录、恢复包与治理审计。客户端统一经 daemon 访问，无需外部数据库服务。
 
 Task、Workstream、Atom 等使用 UUIDv7，来源记录按各自的来源身份规则生成 ID。状态通过不可变 revision 推进并保留历史。
 

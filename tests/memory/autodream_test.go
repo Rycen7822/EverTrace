@@ -479,8 +479,8 @@ func TestAutoDreamStage2ProcedureMergeAndMissingSpecificsProtection(t *testing.T
 					Summary:           "Run migration and check database.",
 					ProcedureKind:     model.ProcedureKindWorkflow,
 					When:              model.ProcedureWhen{Goals: []string{"database migration"}, Targets: []string{"repo"}, Signals: []string{"migration"}, Stage: "implement", Requires: []string{}, Excludes: []string{}},
-					ApplicabilityExpr: model.ConstraintExists(model.FieldTaskKind),
-					AvoidExpr:         model.ConstraintExists(model.FieldFailureSignature),
+					ApplicabilityExpr: model.ConstraintExists(model.FieldPhaseKind),
+					AvoidExpr:         model.ConstraintExists(model.FieldPhase),
 					CompletionExpr:    model.ConstraintExists(model.FieldVerifierState),
 					Actions:           model.ProcedureActions{Stages: []string{"run migration"}, Branches: []model.ProcedureBranch{}, Avoid: []string{}},
 					Done:              model.ProcedureDone{Success: []string{"done"}, Abort: []string{"abort"}, Verify: []string{"verify"}},
@@ -515,8 +515,8 @@ func TestAutoDreamStage2ProcedureMergeAndMissingSpecificsProtection(t *testing.T
 					Summary:           "Runs migrate_v2.sh --dry-run --timeout=300 and verifies with sqlite3_check.sh --strict",
 					ProcedureKind:     model.ProcedureKindWorkflow,
 					When:              model.ProcedureWhen{Goals: []string{"database migration dry run", "database migration schema verify"}, Targets: []string{"repo"}, Signals: []string{"database migration"}, Stage: "implement", Requires: []string{}, Excludes: []string{}},
-					ApplicabilityExpr: model.ConstraintExists(model.FieldTaskKind),
-					AvoidExpr:         model.ConstraintExists(model.FieldFailureSignature),
+					ApplicabilityExpr: model.ConstraintExists(model.FieldPhaseKind),
+					AvoidExpr:         model.ConstraintExists(model.FieldPhase),
 					CompletionExpr:    model.ConstraintExists(model.FieldVerifierState),
 					Actions: model.ProcedureActions{
 						Stages: []string{

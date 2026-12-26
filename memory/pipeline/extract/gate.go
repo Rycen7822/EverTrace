@@ -44,9 +44,6 @@ func CollectDigestSourceRefs(ep model.WorkEpisode, d model.SemanticDigest) []str
 		if cand.AtomPayload != nil {
 			refs = appendAtomPayloadRefs(refs, cand.AtomPayload)
 		}
-		if cand.ProcedurePayload != nil {
-			refs = appendProcedurePayloadRefs(refs, cand.ProcedurePayload)
-		}
 	}
 	return SortedUniqueStrings(refs)
 }

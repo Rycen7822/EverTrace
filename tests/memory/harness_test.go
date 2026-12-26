@@ -251,7 +251,6 @@ func (h *psHarness) seedRichDigest(
 		SourceWatermark:    1,
 		SemanticWatermark:  1,
 		SemanticDigestRefs: codec.NonNilSlice[string]{digestID.String()},
-		CaptureSummary:     model.DefaultCaptureSummary(),
 	}
 	epJSON, err := json.Marshal(ep)
 	if err != nil {
@@ -393,14 +392,6 @@ func makeProcedureDraft(
 	title, summary string,
 	goals, stages, verify, evidenceRefs []string,
 ) model.ProcedureDraft {
-	mainSteps := make(codec.NonNilSlice[model.ProcedureStepAlignment], len(stages))
-	for i := range stages {
-		mainSteps[i] = model.ProcedureStepAlignment{
-			Entry:     model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseImplement))),
-			Progress:  model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseImplement))),
-			Completed: model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseVerify))),
-		}
-	}
 	return model.ProcedureDraft{
 		Kind:               model.ProcedureKindWorkflow,
 		Scope:              scope,
@@ -418,10 +409,6 @@ func makeProcedureDraft(
 		ApplicabilityExpr: model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseImplement))),
 		AvoidExpr:         model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseDeliver))),
 		CompletionExpr:    model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseVerify))),
-		StageAlignment: &model.ProcedureStageAlignment{
-			Main:     mainSteps,
-			Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
-		},
 		Actions: model.ProcedureActions{
 			Stages:   codec.NonNilSlice[string](stages),
 			Branches: codec.NonNilSlice[model.ProcedureBranch]{},
@@ -554,7 +541,7 @@ func (h *psHarness) seedProcedureRevision(rev model.ProcedureRevision, pub model
 		ev.Reason = model.ProcReasonManual
 		if pub == model.ProcedureReviewHold {
 			ev.ResumeState = &from
-			ev.Reason = model.ProcReasonSuspectedHarm
+			ev.Reason = model.ProcReasonSupportPending
 		}
 	}
 	evJSON, _ := json.Marshal(ev)

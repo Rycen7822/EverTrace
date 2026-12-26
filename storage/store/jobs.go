@@ -331,7 +331,11 @@ func (tx *Tx) UpsertVectors(model string, dim uint32, entries []vector.UpsertEnt
 	if idx == nil {
 		idx = vector.NewIndex()
 	}
-	return idx.UpsertTx(tx.ctx, tx.conn, model, dim, entries, nowUS)
+	if err := idx.UpsertTx(tx.ctx, tx.conn, model, dim, entries, nowUS); err != nil {
+		return err
+	}
+	tx.MarkVectorsDirty()
+	return nil
 }
 
 func (r *ReadTx) ExistingVectorHashes(model string, dim uint32, docIDs []string) (map[string]string, error) {

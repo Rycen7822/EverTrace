@@ -219,11 +219,9 @@ func TestPiExtensionPreservesMalformedPathKeysForFailClosedCheck(t *testing.T) {
 			EffectiveConfigHash:        [32]byte{1},
 			AdapterManifestID:          pi.LocalManifestID,
 			ClassifierRevision:         1,
-			MaxBundleBytes:             4096,
-			MaxUntrackedFileBytes:      1024,
-			MaxUntrackedTotalBytes:     2048,
-			RecallCueGate:              wire.RecallCueGateDisabled,
-			RecallCueAdapterManifestID: "",
+			MaxBundleBytes:         4096,
+			MaxUntrackedFileBytes:  1024,
+			MaxUntrackedTotalBytes: 2048,
 		},
 	)
 	if err != nil {

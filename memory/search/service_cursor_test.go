@@ -1044,3 +1044,138 @@ func TestSearchPhase8CursorAdvancesOnSelfWritesRecordWeakHits(t *testing.T) {
 		t.Fatalf("expected invalid_search_cursor on route-only concurrent page 2, got %+v", pExt2)
 	}
 }
+
+type hookVitalityRecorder struct {
+	inner     search.VitalityRecorder
+	onWeakHit func(ctx context.Context) error
+}
+
+func (h *hookVitalityRecorder) RecordWeakHits(
+	ctx context.Context, kind string, ids []string, nowUS int64,
+) error {
+	if h.onWeakHit != nil {
+		if err := h.onWeakHit(ctx); err != nil {
+			return err
+		}
+	}
+	if h.inner != nil {
+		return h.inner.RecordWeakHits(ctx, kind, ids, nowUS)
+	}
+	return nil
+}
+
+func (h *hookVitalityRecorder) RecordStrongUse(
+	ctx context.Context, kind, id string, wakeDormant bool, nowUS int64,
+) error {
+	if h.inner != nil {
+		return h.inner.RecordStrongUse(ctx, kind, id, wakeDormant, nowUS)
+	}
+	return nil
+}
+
+func TestSearchPhase8CursorGuardsConcurrentWriteDuringWeakHits(t *testing.T) {
+	cases := []struct {
+		name      string
+		withInner bool
+	}{
+		{name: "real_weak_hit_plus_external", withInner: true},
+		{name: "noop_weak_hit_plus_external", withInner: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, err := store.Open(filepath.Join(t.TempDir(), "evertrace.sqlite"))
+			if err != nil {
+				t.Fatalf("store.Open: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+
+			repoStr := model.NewRepositoryID().String()
+			if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+				if err := tx.UpsertRepository(store.Repository{
+					RepositoryID:       repoStr,
+					RepositoryRevision: 1,
+					ObjectFormat:       "sha1",
+					CurrentPath:        "/tmp/" + repoStr,
+					RecordedAtUS:       1_000,
+					PayloadJSON:        `{}`,
+				}); err != nil {
+					return err
+				}
+				seedCursorTestAtom(t, tx, repoStr, "wh-1", "r3_weakhit_race_canary alpha", 10_000)
+				seedCursorTestAtom(t, tx, repoStr, "wh-2", "r3_weakhit_race_canary beta", 10_001)
+				return nil
+			}); err != nil {
+				t.Fatalf("seed fixture: %v", err)
+			}
+
+			var inner search.VitalityRecorder
+			if tc.withInner {
+				eng, err := forgetting.New(st)
+				if err != nil {
+					t.Fatalf("forgetting.New: %v", err)
+				}
+				inner = &realForgettingVitality{eng: eng}
+			}
+
+			var injected atomic.Bool
+			vit := &hookVitalityRecorder{
+				inner: inner,
+				onWeakHit: func(callCtx context.Context) error {
+					if !injected.CompareAndSwap(false, true) {
+						return nil
+					}
+					return st.WithWriteTx(callCtx, func(tx *store.Tx) error {
+						seedCursorTestAtom(
+							t, tx, repoStr, "wh-race",
+							"r3_weakhit_race_canary r3_weakhit_race_canary injected",
+							20_000,
+						)
+						return nil
+					})
+				},
+			}
+
+			cfg := config.DefaultConfig()
+			cfg.Search.FastCandidateLimit = 10
+			svc := &search.Service{
+				Store:            st,
+				Config:           &cfg,
+				VitalityRecorder: vit,
+			}
+
+			seqBefore := readMetaSeq(t, st)
+			p1, err := svc.Search(ctx, search.SearchRequest{
+				RequestID: model.NewRequestID().String(),
+				Workspace: repoStr,
+				Input:     "r3_weakhit_race_canary",
+				PageSize:  1,
+			})
+			if err != nil {
+				t.Fatalf("page 1 err: %v", err)
+			}
+			if !injected.Load() {
+				t.Fatalf("expected weak hit hook to run")
+			}
+			if p1.Frontier != seqBefore {
+				t.Fatalf("page 1 frontier=%d, want pre-write %d (post=%d)",
+					p1.Frontier, seqBefore, readMetaSeq(t, st))
+			}
+
+			p2, err := svc.Search(ctx, search.SearchRequest{
+				RequestID: model.NewRequestID().String(),
+				Workspace: repoStr,
+				Input:     "r3_weakhit_race_canary",
+				PageSize:  1,
+				Cursor:    p1.NextCursor,
+			})
+			if err != nil {
+				t.Fatalf("page 2 err: %v", err)
+			}
+			if p2.Status != search.StatusInvalidInput || len(p2.Items) != 0 ||
+				!slices.Contains(p2.Warnings, "invalid_search_cursor") {
+				t.Fatalf("expected invalid_search_cursor on page 2, got %+v", p2)
+			}
+		})
+	}
+}

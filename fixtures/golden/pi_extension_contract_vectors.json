@@ -1,7 +1,5 @@
 {
   "gate_wire_bytes": {
-    "recall_cue_gate_active": 1,
-    "recall_cue_gate_disabled": 0,
     "recovery_gate_active": 2,
     "recovery_gate_disabled": 0
   },
@@ -126,19 +124,9 @@
         "offset": 245
       },
       {
-        "field": "recall_cue_gate",
-        "length": 1,
+        "field": "reserved_zero_trailer",
+        "length": 5,
         "offset": 253
-      },
-      {
-        "field": "recall_cue_adapter_manifest_id_len",
-        "length": 2,
-        "offset": 254
-      },
-      {
-        "field": "recall_cue_count",
-        "length": 2,
-        "offset": 256
       }
     ],
     "generation": 103,
@@ -150,10 +138,6 @@
       "active": false,
       "timeout_ms": 10000
     },
-    "recall_cue_adapter_manifest_id": null,
-    "recall_cue_count": 0,
-    "recall_cue_gate": "disabled",
-    "recall_cue_gate_byte": 0,
     "recovery_adapter_manifest_id": null,
     "recovery_classifier_revision": 1,
     "recovery_gate": "disabled",
@@ -163,15 +147,15 @@
     "recovery_max_untracked_total_bytes": 134217728,
     "recovery_preflight_timeout_ms": 10000,
     "redacted_paths": {
-      "cas_dir": "<HOME>/.evertrace/data/cas",
-      "device_key_dir": "<HOME>/.evertrace/data/keys",
-      "recovery_socket_path": "<HOME>/.evertrace/data/runtime/evertraced-v1.sock",
-      "spool_dir": "<HOME>/.evertrace/data/spool"
+      "cas_dir": "\u003cHOME\u003e/.evertrace/data/cas",
+      "device_key_dir": "\u003cHOME\u003e/.evertrace/data/keys",
+      "recovery_socket_path": "\u003cHOME\u003e/.evertrace/data/runtime/evertraced-v1.sock",
+      "spool_dir": "\u003cHOME\u003e/.evertrace/data/spool"
     },
-    "redaction_note": "Home directory prefix redacted as <HOME>; raw bytes omitted to avoid recording local user path.",
+    "redaction_note": "Home directory prefix redacted as \u003cHOME\u003e; raw bytes omitted to avoid recording local user path.",
     "rust_from_bytes_valid": true,
     "snapshot_version": 4,
-    "source_path_redacted": "<HOME>/.evertrace/data/runtime/hook-runtime-v1.json"
+    "source_path_redacted": "\u003cHOME\u003e/.evertrace/data/runtime/hook-runtime-v1.json"
   },
   "runtime_snapshot_magic": "ETRUN001",
   "runtime_snapshot_version": 4,
@@ -299,19 +283,9 @@
           "offset": 269
         },
         {
-          "field": "recall_cue_gate",
-          "length": 1,
+          "field": "reserved_zero_trailer",
+          "length": 5,
           "offset": 277
-        },
-        {
-          "field": "recall_cue_adapter_manifest_id_len",
-          "length": 2,
-          "offset": 278
-        },
-        {
-          "field": "recall_cue_count",
-          "length": 2,
-          "offset": 280
         }
       ],
       "name": "clean_empty",
@@ -362,9 +336,6 @@
         "main_high_watermark_bytes": 67108864,
         "main_low_watermark_bytes": 50331648,
         "max_main_files": 64,
-        "recall_cue_adapter_manifest_id": null,
-        "recall_cue_gate": "disabled",
-        "recall_cues": [],
         "recovery_adapter_manifest_id": null,
         "recovery_classifier_revision": 1,
         "recovery_gate": "disabled",
@@ -378,10 +349,10 @@
       }
     },
     {
-      "byte_len": 1427,
+      "byte_len": 304,
       "effective_config_hash_hex": "9818b1f71b9f76673d297c8d2f9682d9fbf7074eb31d8d2a176e0bf41a8c2763",
-      "encoded_base64": "RVRSVU4wMDEABAAAAAAAAAAqACMvdmFyL2xpYi9ldmVydHJhY2UtZ29sZGVuL2RhdGEva2V5cwAiL3Zhci9saWIvZXZlcnRyYWNlLWdvbGRlbi9kYXRhL2NhcwAkL3Zhci9saWIvZXZlcnRyYWNlLWdvbGRlbi9kYXRhL3Nwb29sAAAAAAQAAAAAAAAAAwAAAAAAAEAACJgYsfcbn3ZnPSl8jS+Wgtn79wdOsx2NKhduC/QajCdjAgAWcGktcmVjb3ZlcnktYWRhcHRlci12MQAAAAIAOS92YXIvbGliL2V2ZXJ0cmFjZS1nb2xkZW4vZGF0YS9ydW50aW1lL2V2ZXJ0cmFjZWQtdjEuc29jawAAOpgAAAAAEAAAAAAAAAABAAAAAAAAAAgAAAABABhwaS1yZWNhbGwtY3VlLWFkYXB0ZXItdjEAAgAAAiR7InNlc3Npb25faWQiOiJzZXNzLWFscGhhLTAxIiwiZXhlY3V0aW9uX2xhbmVfaWQiOiJsYW5lOjAxOTYwMDAwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDIwMSIsImhvc3RfbGFuZV9rZXkiOiJsYW5lOm1haW4iLCJhZGFwdGVyX21hbmlmZXN0X2lkIjoicGktcmVjYWxsLWN1ZS1hZGFwdGVyLXYxIiwicnVudGltZV9nZW5lcmF0aW9uIjo0MiwicmVjYWxsX25lZWRfaGFzaCI6WzM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0LDM0XSwicHJlc2VudGF0aW9uX2F0dGVtcHRfaWQiOiJwcmVzZW50OjAxOTYwMDAwLTAwMDAtNzAwMC04MDAwLTAwMDAwMDAwMDMwMSIsImV4cGlyZXNfYXRfdXMiOjE3OTgwMDAwMDAwMDAwMDAsImNoZWNrc3VtIjpbMjIyLDE0MywyNDIsMTg3LDI1Myw5OCwxMjUsMTM1LDIwNSwxNTIsMTE4LDg3LDIyNiwyMTEsMTk4LDExNiwxMTUsMCwxNTksMjExLDEyMSwyNywxMzgsMjUyLDIzOCw4NSwxLDk4LDE5NSwyMzAsMiwyMTVdfQAAAh97InNlc3Npb25faWQiOiJzZXNzLWJldGEtMDIiLCJleGVjdXRpb25fbGFuZV9pZCI6ImxhbmU6MDE5NjAwMDAtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMjAyIiwiaG9zdF9sYW5lX2tleSI6ImxhbmU6d29ya2VyLeS4reaWhyIsImFkYXB0ZXJfbWFuaWZlc3RfaWQiOiJwaS1yZWNhbGwtY3VlLWFkYXB0ZXItdjEiLCJydW50aW1lX2dlbmVyYXRpb24iOjQyLCJyZWNhbGxfbmVlZF9oYXNoIjpbNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTEsNTFdLCJwcmVzZW50YXRpb25fYXR0ZW1wdF9pZCI6InByZXNlbnQ6MDE5NjAwMDAtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMzAyIiwiZXhwaXJlc19hdF91cyI6MTc5ODAwMDA2MDAwMDAwMCwiY2hlY2tzdW0iOls1Miw3NCwxNDEsMCwyNDUsMjExLDIwNywxNiwxNTYsMTU3LDI1LDc4LDcwLDIyLDgyLDEwLDE1OSw4LDY3LDEzNSwxMjksOSwxLDU5LDEwMiwyMzcsMjQ2LDUyLDQ3LDg4LDMwLDExXX0=",
-      "encoded_hex": "455452554e3030310004000000000000002a00232f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f6b65797300222f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f63617300242f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f73706f6f6c000000000400000000000000030000000000004000089818b1f71b9f76673d297c8d2f9682d9fbf7074eb31d8d2a176e0bf41a8c276302001670692d7265636f766572792d616461707465722d76310000000200392f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f72756e74696d652f657665727472616365642d76312e736f636b00003a9800000000100000000000000001000000000000000800000001001870692d726563616c6c2d6375652d616461707465722d76310002000002247b2273657373696f6e5f6964223a22736573732d616c7068612d3031222c22657865637574696f6e5f6c616e655f6964223a226c616e653a30313936303030302d303030302d373030302d383030302d303030303030303030323031222c22686f73745f6c616e655f6b6579223a226c616e653a6d61696e222c22616461707465725f6d616e69666573745f6964223a2270692d726563616c6c2d6375652d616461707465722d7631222c2272756e74696d655f67656e65726174696f6e223a34322c22726563616c6c5f6e6565645f68617368223a5b33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33342c33345d2c2270726573656e746174696f6e5f617474656d70745f6964223a2270726573656e743a30313936303030302d303030302d373030302d383030302d303030303030303030333031222c22657870697265735f61745f7573223a313739383030303030303030303030302c22636865636b73756d223a5b3232322c3134332c3234322c3138372c3235332c39382c3132352c3133352c3230352c3135322c3131382c38372c3232362c3231312c3139382c3131362c3131352c302c3135392c3231312c3132312c32372c3133382c3235322c3233382c38352c312c39382c3139352c3233302c322c3231355d7d0000021f7b2273657373696f6e5f6964223a22736573732d626574612d3032222c22657865637574696f6e5f6c616e655f6964223a226c616e653a30313936303030302d303030302d373030302d383030302d303030303030303030323032222c22686f73745f6c616e655f6b6579223a226c616e653a776f726b65722de4b8ade69687222c22616461707465725f6d616e69666573745f6964223a2270692d726563616c6c2d6375652d616461707465722d7631222c2272756e74696d655f67656e65726174696f6e223a34322c22726563616c6c5f6e6565645f68617368223a5b35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35312c35315d2c2270726573656e746174696f6e5f617474656d70745f6964223a2270726573656e743a30313936303030302d303030302d373030302d383030302d303030303030303030333032222c22657870697265735f61745f7573223a313739383030303036303030303030302c22636865636b73756d223a5b35322c37342c3134312c302c3234352c3231312c3230372c31362c3135362c3135372c32352c37382c37302c32322c38322c31302c3135392c382c36372c3133352c3132392c392c312c35392c3130322c3233372c3234362c35322c34372c38382c33302c31315d7d",
+      "encoded_base64": "RVRSVU4wMDEABAAAAAAAAAAqACMvdmFyL2xpYi9ldmVydHJhY2UtZ29sZGVuL2RhdGEva2V5cwAiL3Zhci9saWIvZXZlcnRyYWNlLWdvbGRlbi9kYXRhL2NhcwAkL3Zhci9saWIvZXZlcnRyYWNlLWdvbGRlbi9kYXRhL3Nwb29sAAAAAAQAAAAAAAAAAwAAAAAAAEAACJgYsfcbn3ZnPSl8jS+Wgtn79wdOsx2NKhduC/QajCdjAgAWcGktcmVjb3ZlcnktYWRhcHRlci12MQAAAAIAOS92YXIvbGliL2V2ZXJ0cmFjZS1nb2xkZW4vZGF0YS9ydW50aW1lL2V2ZXJ0cmFjZWQtdjEuc29jawAAOpgAAAAAEAAAAAAAAAABAAAAAAAAAAgAAAAAAAAAAA==",
+      "encoded_hex": "455452554e3030310004000000000000002a00232f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f6b65797300222f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f63617300242f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f73706f6f6c000000000400000000000000030000000000004000089818b1f71b9f76673d297c8d2f9682d9fbf7074eb31d8d2a176e0bf41a8c276302001670692d7265636f766572792d616461707465722d76310000000200392f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f72756e74696d652f657665727472616365642d76312e736f636b00003a980000000010000000000000000100000000000000080000000000000000",
       "field_offsets": [
         {
           "field": "magic",
@@ -504,52 +475,17 @@
           "offset": 291
         },
         {
-          "field": "recall_cue_gate",
-          "length": 1,
+          "field": "reserved_zero_trailer",
+          "length": 5,
           "offset": 299
-        },
-        {
-          "field": "recall_cue_adapter_manifest_id_len",
-          "length": 2,
-          "offset": 300
-        },
-        {
-          "field": "recall_cue_adapter_manifest_id",
-          "length": 24,
-          "offset": 302
-        },
-        {
-          "field": "recall_cue_count",
-          "length": 2,
-          "offset": 326
-        },
-        {
-          "field": "recall_cues[0]_len",
-          "length": 4,
-          "offset": 328
-        },
-        {
-          "field": "recall_cues[0]_json",
-          "length": 548,
-          "offset": 332
-        },
-        {
-          "field": "recall_cues[1]_len",
-          "length": 4,
-          "offset": 880
-        },
-        {
-          "field": "recall_cues[1]_json",
-          "length": 543,
-          "offset": 884
         }
       ],
-      "name": "active_recovery_barrier_and_recall_cues",
+      "name": "active_recovery_barrier",
       "pi_extension_read_recovery_policy": {
         "active": true,
         "timeout_ms": 15000
       },
-      "sha256_hex": "e3a98006edc97388b3d02abc2aa7005203cfed8e2410b3f766be0fb1cde4f606",
+      "sha256_hex": "9688193dced91c2b070ed92c211b06ce360e38f35a8504ebe7f3048a3459cf2b",
       "snapshot": {
         "cas_dir": "/var/lib/evertrace-golden/data/cas",
         "device_key_dir": "/var/lib/evertrace-golden/data/keys",
@@ -592,374 +528,6 @@
         "main_high_watermark_bytes": 67108864,
         "main_low_watermark_bytes": 50331648,
         "max_main_files": 64,
-        "recall_cue_adapter_manifest_id": "pi-recall-cue-adapter-v1",
-        "recall_cue_gate": "active",
-        "recall_cues": [
-          {
-            "adapter_manifest_id": "pi-recall-cue-adapter-v1",
-            "checksum": [
-              222,
-              143,
-              242,
-              187,
-              253,
-              98,
-              125,
-              135,
-              205,
-              152,
-              118,
-              87,
-              226,
-              211,
-              198,
-              116,
-              115,
-              0,
-              159,
-              211,
-              121,
-              27,
-              138,
-              252,
-              238,
-              85,
-              1,
-              98,
-              195,
-              230,
-              2,
-              215
-            ],
-            "execution_lane_id": "lane:01960000-0000-7000-8000-000000000201",
-            "expires_at_us": 1798000000000000,
-            "host_lane_key": "lane:main",
-            "presentation_attempt_id": "present:01960000-0000-7000-8000-000000000301",
-            "recall_need_hash": [
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34,
-              34
-            ],
-            "runtime_generation": 42,
-            "session_id": "sess-alpha-01"
-          },
-          {
-            "adapter_manifest_id": "pi-recall-cue-adapter-v1",
-            "checksum": [
-              52,
-              74,
-              141,
-              0,
-              245,
-              211,
-              207,
-              16,
-              156,
-              157,
-              25,
-              78,
-              70,
-              22,
-              82,
-              10,
-              159,
-              8,
-              67,
-              135,
-              129,
-              9,
-              1,
-              59,
-              102,
-              237,
-              246,
-              52,
-              47,
-              88,
-              30,
-              11
-            ],
-            "execution_lane_id": "lane:01960000-0000-7000-8000-000000000202",
-            "expires_at_us": 1798000060000000,
-            "host_lane_key": "lane:worker-中文",
-            "presentation_attempt_id": "present:01960000-0000-7000-8000-000000000302",
-            "recall_need_hash": [
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51,
-              51
-            ],
-            "runtime_generation": 42,
-            "session_id": "sess-beta-02"
-          }
-        ],
-        "recovery_adapter_manifest_id": "pi-recovery-adapter-v1",
-        "recovery_classifier_revision": 2,
-        "recovery_gate": "active",
-        "recovery_max_bundle_bytes": 268435456,
-        "recovery_max_untracked_file_bytes": 16777216,
-        "recovery_max_untracked_total_bytes": 134217728,
-        "recovery_preflight_timeout_ms": 15000,
-        "recovery_socket_path": "/var/lib/evertrace-golden/data/runtime/evertraced-v1.sock",
-        "snapshot_version": 4,
-        "spool_dir": "/var/lib/evertrace-golden/data/spool"
-      }
-    },
-    {
-      "byte_len": 328,
-      "effective_config_hash_hex": "9818b1f71b9f76673d297c8d2f9682d9fbf7074eb31d8d2a176e0bf41a8c2763",
-      "encoded_base64": "RVRSVU4wMDEABAAAAAAAAAAqACMvdmFyL2xpYi9ldmVydHJhY2UtZ29sZGVuL2RhdGEva2V5cwAiL3Zhci9saWIvZXZlcnRyYWNlLWdvbGRlbi9kYXRhL2NhcwAkL3Zhci9saWIvZXZlcnRyYWNlLWdvbGRlbi9kYXRhL3Nwb29sAAAAAAQAAAAAAAAAAwAAAAAAAEAACJgYsfcbn3ZnPSl8jS+Wgtn79wdOsx2NKhduC/QajCdjAgAWcGktcmVjb3ZlcnktYWRhcHRlci12MQAAAAIAOS92YXIvbGliL2V2ZXJ0cmFjZS1nb2xkZW4vZGF0YS9ydW50aW1lL2V2ZXJ0cmFjZWQtdjEuc29jawAAOpgAAAAAEAAAAAAAAAABAAAAAAAAAAgAAAABABhwaS1yZWNhbGwtY3VlLWFkYXB0ZXItdjEAAA==",
-      "encoded_hex": "455452554e3030310004000000000000002a00232f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f6b65797300222f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f63617300242f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f73706f6f6c000000000400000000000000030000000000004000089818b1f71b9f76673d297c8d2f9682d9fbf7074eb31d8d2a176e0bf41a8c276302001670692d7265636f766572792d616461707465722d76310000000200392f7661722f6c69622f6576657274726163652d676f6c64656e2f646174612f72756e74696d652f657665727472616365642d76312e736f636b00003a9800000000100000000000000001000000000000000800000001001870692d726563616c6c2d6375652d616461707465722d76310000",
-      "field_offsets": [
-        {
-          "field": "magic",
-          "length": 8,
-          "offset": 0
-        },
-        {
-          "field": "snapshot_version",
-          "length": 2,
-          "offset": 8
-        },
-        {
-          "field": "generation",
-          "length": 8,
-          "offset": 10
-        },
-        {
-          "field": "device_key_dir_len",
-          "length": 2,
-          "offset": 18
-        },
-        {
-          "field": "device_key_dir",
-          "length": 35,
-          "offset": 20
-        },
-        {
-          "field": "cas_dir_len",
-          "length": 2,
-          "offset": 55
-        },
-        {
-          "field": "cas_dir",
-          "length": 34,
-          "offset": 57
-        },
-        {
-          "field": "spool_dir_len",
-          "length": 2,
-          "offset": 91
-        },
-        {
-          "field": "spool_dir",
-          "length": 36,
-          "offset": 93
-        },
-        {
-          "field": "main_high_watermark_bytes",
-          "length": 8,
-          "offset": 129
-        },
-        {
-          "field": "main_low_watermark_bytes",
-          "length": 8,
-          "offset": 137
-        },
-        {
-          "field": "max_main_files",
-          "length": 4,
-          "offset": 145
-        },
-        {
-          "field": "emergency_slots",
-          "length": 2,
-          "offset": 149
-        },
-        {
-          "field": "effective_config_hash",
-          "length": 32,
-          "offset": 151
-        },
-        {
-          "field": "recovery_gate",
-          "length": 1,
-          "offset": 183
-        },
-        {
-          "field": "recovery_adapter_manifest_id_len",
-          "length": 2,
-          "offset": 184
-        },
-        {
-          "field": "recovery_adapter_manifest_id",
-          "length": 22,
-          "offset": 186
-        },
-        {
-          "field": "recovery_classifier_revision",
-          "length": 4,
-          "offset": 208
-        },
-        {
-          "field": "recovery_socket_path_len",
-          "length": 2,
-          "offset": 212
-        },
-        {
-          "field": "recovery_socket_path",
-          "length": 57,
-          "offset": 214
-        },
-        {
-          "field": "recovery_preflight_timeout_ms",
-          "length": 4,
-          "offset": 271
-        },
-        {
-          "field": "recovery_max_bundle_bytes",
-          "length": 8,
-          "offset": 275
-        },
-        {
-          "field": "recovery_max_untracked_file_bytes",
-          "length": 8,
-          "offset": 283
-        },
-        {
-          "field": "recovery_max_untracked_total_bytes",
-          "length": 8,
-          "offset": 291
-        },
-        {
-          "field": "recall_cue_gate",
-          "length": 1,
-          "offset": 299
-        },
-        {
-          "field": "recall_cue_adapter_manifest_id_len",
-          "length": 2,
-          "offset": 300
-        },
-        {
-          "field": "recall_cue_adapter_manifest_id",
-          "length": 24,
-          "offset": 302
-        },
-        {
-          "field": "recall_cue_count",
-          "length": 2,
-          "offset": 326
-        }
-      ],
-      "name": "sanitized_for_backup",
-      "pi_extension_read_recovery_policy": {
-        "active": true,
-        "timeout_ms": 15000
-      },
-      "sha256_hex": "d5a27f09f9de95cc42ca7a340715fcdf5b4309738a99674893f2778a6b906e31",
-      "snapshot": {
-        "cas_dir": "/var/lib/evertrace-golden/data/cas",
-        "device_key_dir": "/var/lib/evertrace-golden/data/keys",
-        "effective_config_hash": [
-          152,
-          24,
-          177,
-          247,
-          27,
-          159,
-          118,
-          103,
-          61,
-          41,
-          124,
-          141,
-          47,
-          150,
-          130,
-          217,
-          251,
-          247,
-          7,
-          78,
-          179,
-          29,
-          141,
-          42,
-          23,
-          110,
-          11,
-          244,
-          26,
-          140,
-          39,
-          99
-        ],
-        "emergency_slots": 8,
-        "generation": 42,
-        "main_high_watermark_bytes": 67108864,
-        "main_low_watermark_bytes": 50331648,
-        "max_main_files": 64,
-        "recall_cue_adapter_manifest_id": "pi-recall-cue-adapter-v1",
-        "recall_cue_gate": "active",
-        "recall_cues": [],
         "recovery_adapter_manifest_id": "pi-recovery-adapter-v1",
         "recovery_classifier_revision": 2,
         "recovery_gate": "active",

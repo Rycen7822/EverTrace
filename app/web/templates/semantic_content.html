@@ -99,9 +99,6 @@
     <h3>已存范围</h3><pre>{{pretty $a.Scope}}</pre>
     <h3>原生适用条件{{if eq $.Kind "atom"}}（IR v{{$a.ConditionIRVersion}}）{{end}}</h3>
     <pre>{{pretty $a.ApplicabilityExpr}}</pre>
-    {{- if $a.HasFutureCueLifecycleExprs}}
-    <h3>未来提示生命周期条件</h3><pre>{{pretty $a.FutureCueLifecycleExprs}}</pre>
-    {{- end}}
   </details>
   <details class="compact-meta"{{if .OpenTechDetails}} open{{end}}>
     <summary>来源、支持与冲突</summary>
@@ -120,9 +117,6 @@
     <h3>记录的 provenance</h3><pre>{{pretty $a.Provenance}}</pre>
     {{- if $a.HasUserAuthorizationProvenance}}
     <h3>用户授权来源</h3><pre>{{pretty $a.UserAuthorizationProvenance}}</pre>
-    {{- end}}
-    {{- if $a.HasPolicyAuthorityProvenance}}
-    <h3>策略权威来源</h3><pre>{{pretty $a.PolicyAuthorityProvenance}}</pre>
     {{- end}}
   </details>
 {{- else if or (eq .Kind "procedure") (eq .Kind "procedure_draft")}}
@@ -188,9 +182,6 @@
     <h3>适用条件（IR v{{$p.ConditionIRVersion}}）</h3><pre>{{pretty $p.ApplicabilityExpr}}</pre>
     <h3>避免条件</h3><pre>{{pretty $p.AvoidExpr}}</pre>
     <h3>完成条件</h3><pre>{{pretty $p.CompletionExpr}}</pre>
-    {{- if $p.HasStageAlignment}}
-    <h3>步骤对齐条件</h3><pre>{{pretty $p.StageAlignment}}</pre>
-    {{- end}}
     {{- if $p.SupportRevisionRefs}}{{template "text_list" (dict "Title" "支持修订" "Entries" $p.SupportRevisionRefs)}}{{end}}
   </details>
 {{- else if eq .Kind "work_episode"}}

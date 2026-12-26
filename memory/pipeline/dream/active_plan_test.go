@@ -645,8 +645,8 @@ func TestStage2_ActiveProcedureMerge_AndCollapseGuard(t *testing.T) {
 						Requires: []string{},
 						Excludes: []string{},
 					},
-					ApplicabilityExpr: model.ConstraintExists(model.FieldTaskKind),
-					AvoidExpr:         model.ConstraintExists(model.FieldFailureSignature),
+					ApplicabilityExpr: model.ConstraintExists(model.FieldPhaseKind),
+					AvoidExpr:         model.ConstraintExists(model.FieldPhase),
 					CompletionExpr:    model.ConstraintExists(model.FieldVerifierState),
 					Actions: model.ProcedureActions{
 						Stages:   []string{"run migration"},
@@ -696,8 +696,8 @@ func TestStage2_ActiveProcedureMerge_AndCollapseGuard(t *testing.T) {
 						Requires: []string{},
 						Excludes: []string{},
 					},
-					ApplicabilityExpr: model.ConstraintExists(model.FieldTaskKind),
-					AvoidExpr:         model.ConstraintExists(model.FieldFailureSignature),
+					ApplicabilityExpr: model.ConstraintExists(model.FieldPhaseKind),
+					AvoidExpr:         model.ConstraintExists(model.FieldPhase),
 					CompletionExpr:    model.ConstraintExists(model.FieldVerifierState),
 					Actions: model.ProcedureActions{
 						Stages: []string{

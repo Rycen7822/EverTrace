@@ -150,29 +150,6 @@ func (s *Service) HandleIssueMcpBinding(
 	}, nil
 }
 
-func (s *Service) HandleMcpReturned(
-	_ context.Context,
-	originalReqID model.RequestID,
-	ackReqID model.RequestID,
-	returnedRevs []model.RevisionID,
-) error {
-	if err := originalReqID.Validate(); err != nil {
-		return ErrInvalidInput
-	}
-	if err := ackReqID.Validate(); err != nil {
-		return ErrInvalidInput
-	}
-	if len(returnedRevs) == 0 || len(returnedRevs) > 2 {
-		return ErrInvalidInput
-	}
-	for _, rev := range returnedRevs {
-		if err := rev.Validate(); err != nil {
-			return ErrInvalidInput
-		}
-	}
-	return nil
-}
-
 func (s *Service) HandleMcpCall(
 	ctx context.Context,
 	connectionID string,

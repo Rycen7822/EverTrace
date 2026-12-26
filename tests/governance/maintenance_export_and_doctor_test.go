@@ -204,18 +204,7 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 		t.Fatal(err)
 	}
 
-	cue := wire.RecallCueSnapshot{
-		SessionID:             "s-bak",
-		ExecutionLaneID:       model.NewExecutionLaneID().String(),
-		HostLaneKey:           "host-lane-1",
-		AdapterManifestID:     "codex-manifest-v1",
-		RuntimeGeneration:     2,
-		RecallNeedHash:        wire.Digest32{1, 2, 3, 4},
-		PresentationAttemptID: model.NewPresentationAttemptID().String(),
-		ExpiresAtUs:           h.clk.NowUS() + 60_000_000,
-	}
-	cue.Seal()
-	liveCueSnap := &wire.RuntimeSnapshot{
+	liveSnap := &wire.RuntimeSnapshot{
 		SnapshotVersion:                wire.RuntimeSnapshotVersion,
 		Generation:                     2,
 		DeviceKeyDir:                   h.env.KeysDir,
@@ -233,13 +222,10 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 		RecoveryMaxBundleBytes:         64 << 20,
 		RecoveryMaxUntrackedFileBytes:  4 << 20,
 		RecoveryMaxUntrackedTotalBytes: 16 << 20,
-		RecallCueGate:                  wire.RecallCueGateActive,
-		RecallCueAdapterManifestID:     "codex-manifest-v1",
-		RecallCues:                     []wire.RecallCueSnapshot{cue},
 	}
-	liveSnapBytes, err := liveCueSnap.Encode()
+	liveSnapBytes, err := liveSnap.Encode()
 	if err != nil {
-		t.Fatalf("liveCueSnap.Encode: %v", err)
+		t.Fatalf("liveSnap.Encode: %v", err)
 	}
 	snapPath := filepath.Join(h.env.DataDir, store.RuntimeSnapshotRelPath)
 	testkit.WriteFile600(t, snapPath, liveSnapBytes)
@@ -288,16 +274,7 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 		}
 		return san.Encode()
 	}
-	validateSnap := func(raw []byte) error {
-		s, err := wire.DecodeSnapshot(raw)
-		if err != nil {
-			return err
-		}
-		if len(s.RecallCues) != 0 {
-			return errors.New("backup snapshot contains non-empty recall_cues")
-		}
-		return nil
-	}
+	validateSnap := wire.ValidateSnapshotBytes
 	bkRes, err := h.st.QuiesceForBackup(ctx, store.BackupOptions{
 		JobID:                   "clean-gov-b1",
 		NowUS:                   h.clk.NowUS(),
@@ -319,7 +296,7 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 		t.Fatal(err)
 	}
 	if err := validateSnap(bakSnapRaw); err != nil {
-		t.Fatalf("backup snapshot still had recall_cues: %v", err)
+		t.Fatalf("backup snapshot invalid: %v", err)
 	}
 	for _, forbidden := range []string{
 		filepath.Join(bkRes.BackupDir, "keys"),
@@ -352,9 +329,11 @@ func TestMaintenanceBarrierQuiescedBackupVerifyTamperWALBusyOfflineRestoreAndDir
 	}
 
 	tamperSnapPath := filepath.Join(tamperDir, store.RuntimeSnapshotRelPath)
-	_ = os.WriteFile(tamperSnapPath, liveSnapBytes, 0o600)
+	badSnapBytes := append([]byte(nil), liveSnapBytes...)
+	badSnapBytes[len(badSnapBytes)-1] = 1
+	_ = os.WriteFile(tamperSnapPath, badSnapBytes, 0o600)
 	if _, err := store.VerifyBackup(tamperDir, store.VerifyBackupOptions{ValidateRuntimeSnapshot: validateSnap}); !errors.Is(err, store.ErrBackupCorrupt) {
-		t.Fatalf("VerifyBackup must reject non-empty recall_cues/hash mismatch, got %v", err)
+		t.Fatalf("VerifyBackup must reject tampered snapshot/hash mismatch, got %v", err)
 	}
 	_ = os.WriteFile(tamperSnapPath, bakSnapRaw, 0o600)
 

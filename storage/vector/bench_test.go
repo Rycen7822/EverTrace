@@ -10,7 +10,7 @@ import (
 func buildBenchArena(b *testing.B, numDocs, dim int, scopedFraction float64) (*arena, []int8, float32) {
 	b.Helper()
 	rng := rand.New(rand.NewPCG(20260401, uint64(dim)))
-	a := newArena(fmt.Sprintf("bench-%d", dim), dim, numDocs, 0, 0)
+	a := newArena(arenaKey{model: fmt.Sprintf("bench-%d", dim), dim: uint32(dim)}, numDocs)
 
 	rawRow := make([]byte, dim)
 	for i := range numDocs {

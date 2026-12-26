@@ -31,7 +31,6 @@ CREATE TABLE repositories (
   updated_seq               INTEGER NOT NULL,
   payload_json              TEXT NOT NULL
 );
-CREATE INDEX idx_repositories_seq ON repositories (updated_seq DESC, repository_id DESC);
 CREATE INDEX idx_repositories_fs  ON repositories (common_dir_dev, common_dir_ino);
 
 CREATE TABLE worktrees (
@@ -53,8 +52,6 @@ CREATE UNIQUE INDEX idx_worktrees_current
   ON worktrees (worktree_id) WHERE is_current = 1;
 CREATE INDEX idx_worktrees_repo_current
   ON worktrees (repository_id, updated_seq DESC, worktree_id DESC) WHERE is_current = 1;
-CREATE INDEX idx_worktrees_seq_current
-  ON worktrees (updated_seq DESC, worktree_id DESC) WHERE is_current = 1;
 
 CREATE TABLE worktree_snapshots (
   worktree_snapshot_id TEXT PRIMARY KEY,
@@ -67,30 +64,6 @@ CREATE TABLE worktree_snapshots (
   updated_seq          INTEGER NOT NULL,
   payload_json         TEXT NOT NULL
 );
-CREATE INDEX idx_worktree_snapshots_wt   ON worktree_snapshots (worktree_id, updated_seq DESC);
-CREATE INDEX idx_worktree_snapshots_repo ON worktree_snapshots (repository_id);
-
-CREATE TABLE worktree_transitions (
-  worktree_transition_id TEXT NOT NULL,
-  transition_revision    INTEGER NOT NULL,
-  is_current             INTEGER NOT NULL DEFAULT 1 CHECK (is_current IN (0, 1)),
-  from_worktree_id       TEXT NOT NULL,
-  to_worktree_id         TEXT NOT NULL,
-  from_snapshot_id       TEXT,
-  to_snapshot_id         TEXT,
-  kind                   TEXT NOT NULL,
-  lineage_assessment     TEXT NOT NULL,
-  source_watermark       INTEGER NOT NULL,
-  actionable             INTEGER NOT NULL DEFAULT 0 CHECK (actionable IN (0, 1)),
-  updated_seq            INTEGER NOT NULL,
-  payload_json           TEXT NOT NULL,
-  PRIMARY KEY (worktree_transition_id, transition_revision)
-);
-CREATE UNIQUE INDEX idx_worktree_transitions_current
-  ON worktree_transitions (worktree_transition_id) WHERE is_current = 1;
-CREATE INDEX idx_worktree_transitions_actionable
-  ON worktree_transitions (updated_seq DESC, worktree_transition_id DESC)
-  WHERE is_current = 1 AND actionable = 1;
 
 CREATE TABLE capability_inventories (
   job_id              TEXT PRIMARY KEY,
@@ -209,8 +182,6 @@ CREATE INDEX idx_source_records_seq
   ON source_records (updated_seq);
 CREATE INDEX idx_source_records_suppression
   ON source_records (suppression_ref_hash) WHERE suppression_ref_hash IS NOT NULL;
-CREATE INDEX idx_source_records_cas
-  ON source_records (cas_ref) WHERE archive_mode <> 'external_indexed';
 
 CREATE TABLE tasks (
   revision_id      TEXT PRIMARY KEY,
@@ -225,7 +196,6 @@ CREATE TABLE tasks (
   payload_json     TEXT NOT NULL
 );
 CREATE UNIQUE INDEX idx_tasks_current ON tasks (task_id) WHERE is_current = 1;
-CREATE INDEX idx_tasks_seq_current    ON tasks (updated_seq DESC, task_id DESC) WHERE is_current = 1;
 
 CREATE TABLE workstreams (
   revision_id       TEXT PRIMARY KEY,
@@ -240,7 +210,6 @@ CREATE TABLE workstreams (
 );
 CREATE UNIQUE INDEX idx_workstreams_current ON workstreams (workstream_id) WHERE is_current = 1;
 CREATE INDEX idx_workstreams_task           ON workstreams (task_id) WHERE is_current = 1;
-CREATE INDEX idx_workstreams_repo           ON workstreams (repository_id) WHERE is_current = 1 AND repository_id IS NOT NULL;
 
 CREATE TABLE work_episodes (
   revision_id         TEXT PRIMARY KEY,
@@ -266,8 +235,6 @@ CREATE TABLE work_episodes (
 );
 CREATE UNIQUE INDEX idx_episodes_current ON work_episodes (episode_id) WHERE is_current = 1;
 CREATE INDEX idx_episodes_repo_current   ON work_episodes (repository_id, updated_seq DESC) WHERE is_current = 1;
-CREATE INDEX idx_episodes_open_loops     ON work_episodes (updated_seq DESC, revision_id ASC)
-  WHERE is_current = 1 AND has_open_loops = 1;
 
 CREATE TABLE episode_sessions (
   episode_id       TEXT NOT NULL,
@@ -296,8 +263,6 @@ CREATE TABLE work_bindings (
 );
 CREATE UNIQUE INDEX idx_work_bindings_current
   ON work_bindings (record_kind, object_id) WHERE is_current = 1;
-CREATE INDEX idx_work_bindings_task
-  ON work_bindings (primary_task_id, updated_seq DESC) WHERE is_current = 1 AND primary_task_id IS NOT NULL;
 CREATE INDEX idx_work_bindings_episode
   ON work_bindings (episode_id, updated_seq DESC) WHERE episode_id IS NOT NULL;
 CREATE INDEX idx_work_bindings_repo
@@ -315,7 +280,6 @@ CREATE TABLE recovery_bundles (
   metadata_json     TEXT NOT NULL,
   payload_zstd      BLOB
 );
-CREATE INDEX idx_recovery_bundles_wt      ON recovery_bundles (worktree_id, updated_seq DESC);
 CREATE INDEX idx_recovery_bundles_repo    ON recovery_bundles (repository_id);
 CREATE INDEX idx_recovery_bundles_pending ON recovery_bundles (created_at_us ASC) WHERE status = 'pending';
 
@@ -385,8 +349,6 @@ CREATE INDEX idx_atoms_history        ON atoms (atom_id, updated_seq DESC, revis
 CREATE INDEX idx_atoms_browse_seq     ON atoms (updated_seq DESC, revision_id ASC) WHERE is_current = 1;
 CREATE INDEX idx_atoms_browse_event   ON atoms (occurred_at_us DESC, updated_seq DESC, revision_id ASC) WHERE is_current = 1;
 CREATE INDEX idx_atoms_scope_repo     ON atoms (repository_id, updated_seq DESC) WHERE is_current = 1 AND repository_id IS NOT NULL;
-CREATE INDEX idx_atoms_normative      ON atoms (subject, authority, lifecycle_status)
-  WHERE is_current = 1 AND lifecycle_status = 'active' AND authority IN ('user_explicit', 'project_policy');
 
 CREATE TABLE procedures (
   revision_id       TEXT PRIMARY KEY,
@@ -498,7 +460,6 @@ CREATE TABLE governance_audit_events (
   updated_seq    INTEGER NOT NULL,
   payload_json   TEXT NOT NULL
 );
-CREATE INDEX idx_gov_audit_target ON governance_audit_events (target_kind, target_id, updated_seq DESC);
 
 CREATE TABLE relations (
   relation_kind TEXT NOT NULL,
@@ -559,8 +520,6 @@ CREATE TABLE search_vectors (
   vec_sq8       BLOB NOT NULL CHECK (length(vec_sq8) = dimension),
   updated_at_us INTEGER NOT NULL
 );
-CREATE INDEX idx_search_vectors_repo
-  ON search_vectors (repository_id, model, dimension);
 CREATE INDEX idx_search_vectors_model_scope
   ON search_vectors (model, dimension, object_kind, repository_id, worktree_id, task_id);
 

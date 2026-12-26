@@ -78,6 +78,52 @@ func NormalSearchDeadlineBudget(cfg config.Config, declaredMode *config.SearchMo
 	return d
 }
 
+type searchExec struct {
+	req                   SearchRequest
+	wsSpec                WorkspaceSpec
+	anchor                QueryAnchor
+	scopeLabel            string
+	parsed                *ParsedDSL
+	cfg                   config.Config
+	clk                   Clock
+	nowUS                 int64
+	deadline              time.Time
+	filters               ExplicitSearchFilters
+	effectiveMode         config.SearchMode
+	finalLimit            int
+	retrievalPoolLimit    int
+	retrievalTokenBudget  uint32
+	scopeBoundary         *ScopeBoundary
+	intent                SearchIntent
+	hops                  uint8
+	prepared              *PreparedQuery
+	phase1Seq             int64
+	scopedRepo            *model.RepositoryID
+	suppression           SuppressionSnapshot
+	vitalitySnap          VitalityOverlaySnapshot
+	activeRules           map[string]struct{}
+	inheritedGlobal       map[string]struct{}
+	cursorBinding         [32]byte
+	hasCursor             bool
+	cursorFrontier        int64
+	pageOffset            int
+	queryEmbedding        []float32
+	searchCtx             SearchContext
+	engine                *ProductionSearch
+	found                 *EngineResult
+	authorized            []SearchCandidate
+	blockedCandidates     map[string]struct{}
+	phase3Watermark       searchWatermark
+	phase3WatermarkOK     bool
+	items                 []ServiceItem
+	classificationOmitted map[string]struct{}
+	dormantFallback       bool
+}
+
+func (e *searchExec) empty(status ServiceStatus, comp RetrievalCompleteness, warning string) *SearchResult {
+	return emptySearchResult(e.req.RequestID, status, e.scopeLabel, comp, warning)
+}
+
 func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult, error) {
 	if s.Store == nil {
 		return nil, ErrStore
@@ -86,52 +132,94 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		ctx = context.Background()
 	}
 
-	wsSpec, err := ParseWorkspaceSpec(req.Workspace)
-	if err != nil {
-		return emptySearchResult(req.RequestID, StatusInvalidInput, req.Workspace, CompletenessUnknown, "invalid_workspace"), nil
+	exec := &searchExec{req: req, blockedCandidates: make(map[string]struct{})}
+	if early := s.prepareSearchRequest(exec); early != nil {
+		return early, nil
 	}
-	anchor := applyWorkspaceToAnchor(req.Anchor, wsSpec)
-	scopeLabel := formatScopeLabel(wsSpec, anchor)
+	if early, err := s.loadSearchScopeAndCursor(ctx, exec); err != nil || early != nil {
+		return early, err
+	}
+	if early, err := s.runFastRecallPhase(ctx, exec); err != nil || early != nil {
+		return early, err
+	}
+	if early := s.runRerankAndProcedurePhase(ctx, exec); early != nil {
+		return early, nil
+	}
+	return s.finalizeSearchCursorAndResponse(ctx, exec), nil
+}
 
-	if wsSpec.Kind != WorkspaceActive && anchor.RepositoryID == nil && anchor.WorktreeID == nil {
-		return emptySearchResult(req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessUnknown, "scope_unresolved"), nil
+func (s *Service) prepareSearchRequest(e *searchExec) *SearchResult {
+	wsSpec, err := ParseWorkspaceSpec(e.req.Workspace)
+	if err != nil {
+		return emptySearchResult(e.req.RequestID, StatusInvalidInput, e.req.Workspace, CompletenessUnknown, "invalid_workspace")
+	}
+	e.wsSpec = wsSpec
+	e.anchor = applyWorkspaceToAnchor(e.req.Anchor, wsSpec)
+	e.scopeLabel = formatScopeLabel(wsSpec, e.anchor)
+
+	if wsSpec.Kind != WorkspaceActive && e.anchor.RepositoryID == nil && e.anchor.WorktreeID == nil {
+		return e.empty(StatusScopeUnresolved, CompletenessUnknown, "scope_unresolved")
 	}
 
-	parsed, err := ParseQueryDSL(req.Input, req.Refs)
+	parsed, err := ParseQueryDSL(e.req.Input, e.req.Refs)
 	if err != nil {
-		return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_filter"), nil
+		return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_filter")
 	}
 	if parsed.IsHistory {
-		return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "use_get_for_history"), nil
+		return e.empty(StatusInvalidInput, CompletenessUnknown, "use_get_for_history")
 	}
-
-	cfg := s.effectiveConfig(req.Config)
-	clk := s.clock()
-	now := clk.Now()
-	nowUS := clk.NowUS()
+	e.parsed = parsed
+	e.cfg = s.effectiveConfig(e.req.Config)
+	e.clk = s.clock()
+	now := e.clk.Now()
+	e.nowUS = e.clk.NowUS()
 
 	var declaredMode *config.SearchMode
 	if parsed.Filters != nil {
 		declaredMode = parsed.Filters.Mode
 	}
-	budgetDur := NormalSearchDeadlineBudget(cfg, declaredMode)
-	if req.DeadlineOverride > 0 {
-		budgetDur = req.DeadlineOverride
+	budgetDur := NormalSearchDeadlineBudget(e.cfg, declaredMode)
+	if e.req.DeadlineOverride > 0 {
+		budgetDur = e.req.DeadlineOverride
 	}
-	deadline := now.Add(budgetDur)
-	if !clk.Now().Before(deadline) {
-		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+	e.deadline = now.Add(budgetDur)
+	if !e.clk.Now().Before(e.deadline) {
+		return e.empty(StatusPartial, CompletenessPartial, "search_deadline_exhausted")
 	}
 
-	filters := ExplicitSearchFilters{}
 	if parsed.Filters != nil {
-		filters = *parsed.Filters
+		e.filters = *parsed.Filters
 	}
-	effectiveMode := cfg.Search.DefaultMode
-	if filters.Mode != nil {
-		effectiveMode = *filters.Mode
+	e.effectiveMode = e.cfg.Search.DefaultMode
+	if e.filters.Mode != nil {
+		e.effectiveMode = *e.filters.Mode
+	}
+	e.finalLimit, e.retrievalPoolLimit, e.retrievalTokenBudget = computeSearchLimits(e.cfg, e.effectiveMode)
+	e.scopeBoundary = resolveDefaultScopeBoundary(e.filters.Scope, e.anchor)
+	e.scopedRepo = e.anchor.RepositoryID
+	facets := buildSearchFacets(e.req.Refs, parsed, e.filters, e.scopeBoundary, e.retrievalPoolLimit)
+
+	e.intent = e.req.Intent
+	if e.intent == "" {
+		e.intent = IntentStageAssistance
+	}
+	e.hops = 1
+	if parsed.WorkRelation != nil {
+		e.hops = 2
 	}
 
+	if !VerifyProtectedFilters(e.req.Input, parsed.Filters, s.DeviceKey) {
+		return e.empty(StatusPartial, CompletenessUnknown, "protected_facet_unverifiable")
+	}
+	prepared, err := PrepareProtectedQuery(parsed.QueryText, facets, s.DeviceKey)
+	if err != nil {
+		return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_query")
+	}
+	e.prepared = prepared
+	return nil
+}
+
+func computeSearchLimits(cfg config.Config, effectiveMode config.SearchMode) (int, int, uint32) {
 	finalLimit := clampInt(int(cfg.Search.FastCandidateLimit), 1, 10)
 	baseTokenBudget := uint32(1_200)
 	if effectiveMode == config.SearchModeDeep {
@@ -140,43 +228,43 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	}
 	retrievalPoolLimit := finalLimit
 	if cfg.Rerank.Enabled {
-		topN := int(cfg.Rerank.TopN)
-		if topN > retrievalPoolLimit {
-			retrievalPoolLimit = topN
-		}
-		if retrievalPoolLimit > 32 {
-			retrievalPoolLimit = 32
-		}
+		retrievalPoolLimit = min(max(retrievalPoolLimit, int(cfg.Rerank.TopN)), 32)
 	}
-	retrievalTokenBudget := uint32((uint64(baseTokenBudget)*uint64(retrievalPoolLimit) + uint64(finalLimit) - 1) / uint64(finalLimit))
-	if retrievalTokenBudget > 8_192 {
-		retrievalTokenBudget = 8_192
+	scaled := (uint64(baseTokenBudget)*uint64(retrievalPoolLimit) + uint64(finalLimit) - 1) / uint64(finalLimit)
+	return finalLimit, retrievalPoolLimit, min(uint32(scaled), 8_192)
+}
+
+func resolveDefaultScopeBoundary(explicit *ScopeBoundary, anchor QueryAnchor) *ScopeBoundary {
+	if explicit != nil || anchor.TaskID != nil {
+		return explicit
 	}
-
-	scopeBoundary := filters.Scope
-	if scopeBoundary == nil {
-		if anchor.TaskID == nil {
-			if anchor.WorktreeID != nil {
-				sb := ScopeBoundary{Kind: ScopeBoundaryWorktree, WorktreeID: *anchor.WorktreeID}
-				scopeBoundary = &sb
-			} else if anchor.RepositoryID != nil {
-				sb := ScopeBoundary{Kind: ScopeBoundaryRepository, RepositoryID: *anchor.RepositoryID}
-				scopeBoundary = &sb
-			}
-		}
+	if anchor.WorktreeID != nil {
+		sb := ScopeBoundary{Kind: ScopeBoundaryWorktree, WorktreeID: *anchor.WorktreeID}
+		return &sb
 	}
+	if anchor.RepositoryID != nil {
+		sb := ScopeBoundary{Kind: ScopeBoundaryRepository, RepositoryID: *anchor.RepositoryID}
+		return &sb
+	}
+	return nil
+}
 
-	scopedRepo := anchor.RepositoryID
-
+func buildSearchFacets(
+	refs []string,
+	parsed *ParsedDSL,
+	filters ExplicitSearchFilters,
+	scopeBoundary *ScopeBoundary,
+	retrievalPoolLimit int,
+) QueryFacetSet {
 	var relReqs []string
 	if parsed.AtomRelKind != "" {
 		relReqs = append(relReqs, parsed.AtomRelKind)
 	} else if parsed.WorkRelation != nil {
 		relReqs = append(relReqs, parsed.WorkRelation.Kinds()...)
 	}
-	exactIDs := make([]string, 0, len(req.Refs)+len(parsed.ExactSlots))
+	exactIDs := make([]string, 0, len(refs)+len(parsed.ExactSlots))
 	seenExact := make(map[string]struct{})
-	for _, list := range [][]string{req.Refs, parsed.ExactSlots} {
+	for _, list := range [][]string{refs, parsed.ExactSlots} {
 		for _, id := range list {
 			if id == "" {
 				continue
@@ -193,7 +281,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	if filters.Statement != nil {
 		facets.StatementRole = *filters.Statement
 	}
-	facets.TargetAnchors = append([]string(nil), req.Refs...)
+	facets.TargetAnchors = append([]string(nil), refs...)
 	facets.ExactIdentifiers = exactIDs
 	facets.RelationRequirements = relReqs
 	facets.ScopeBoundary = scopeBoundary
@@ -216,90 +304,63 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			Unit: *parsed.CountUnit,
 		})
 	}
+	return facets
+}
 
-	intent := req.Intent
-	if intent == "" {
-		intent = IntentStageAssistance
-	}
-	hops := uint8(1)
-	if parsed.WorkRelation != nil {
-		hops = 2
-	}
-
-	if !VerifyProtectedFilters(req.Input, parsed.Filters, s.DeviceKey) {
-		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessUnknown, "protected_facet_unverifiable"), nil
-	}
-	prepared, err := PrepareProtectedQuery(parsed.QueryText, facets, s.DeviceKey)
-	if err != nil {
-		return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_query"), nil
-	}
-
+func (s *Service) loadSearchScopeAndCursor(ctx context.Context, e *searchExec) (*SearchResult, error) {
 	auth := s.authorizer()
+	var scopeCheck searchScopeCheck
 
-	var (
-		frontier        int64
-		suppression     SuppressionSnapshot
-		vitalitySnap    VitalityOverlaySnapshot
-		activeRules     map[string]struct{}
-		inheritedGlobal map[string]struct{}
-		scopeCheck      searchScopeCheck
-		phase1Overlay   searchOverlayWatermark
-	)
-	readCtx, cancelRead := contextWithClockDeadline(ctx, deadline, clk)
-	err = s.Store.WithReadTx(readCtx, func(rx *store.ReadTx) error {
+	readCtx, cancelRead := contextWithClockDeadline(ctx, e.deadline, e.clk)
+	err := s.Store.WithReadTx(readCtx, func(rx *store.ReadTx) error {
 		meta, mErr := rx.GetStoreMeta()
 		if mErr != nil {
 			return mErr
 		}
-		frontier = meta.SeqCounter
+		e.phase1Seq = meta.SeqCounter
 
-		sc, scErr := resolveAndValidateSearchScope(
-			readCtx, rx, wsSpec, &anchor, filters.Scope, auth,
-		)
+		sc, scErr := resolveAndValidateSearchScope(readCtx, rx, e.wsSpec, &e.anchor, e.filters.Scope, auth)
 		if scErr != nil {
 			return scErr
 		}
 		scopeCheck = sc
-		scopedRepo = sc.scopedRepo
+		e.scopedRepo = sc.scopedRepo
 		if sc.authTimedOut || sc.scopeUnresolved || sc.repoBlocked || sc.scopeRejected {
 			return nil
 		}
-
-		ov, ovErr := readSearchOverlayWatermark(rx)
-		if ovErr != nil {
-			return ovErr
-		}
-		phase1Overlay = ov
 
 		supp, sErr := LoadCurrentSuppression(rx)
 		if sErr != nil {
 			return sErr
 		}
-		suppression = supp
+		e.suppression = supp
 
 		vSnap, vErr := LoadVitalityOverlayFromDB(rx)
 		if vErr != nil {
 			return vErr
 		}
-		vitalitySnap = vSnap
+		e.vitalitySnap = vSnap
 
-		if !filters.HasNarrowingFilters() && len(req.Refs) == 0 && !model.ValidTargetReference(strings.TrimSpace(parsed.QueryText)) {
-			activeWS := wsSpec.Kind == WorkspaceActive
-			rctx := CurrentRuleContext(rx, anchor, activeWS, prepared.Facets.TemporalMode, len(prepared.Facets.TemporalQualifiers) > 0, nowUS)
+		if !e.filters.HasNarrowingFilters() && len(e.req.Refs) == 0 &&
+			!model.ValidTargetReference(strings.TrimSpace(e.parsed.QueryText)) {
+			rctx := CurrentRuleContext(
+				rx, e.anchor, e.wsSpec.Kind == WorkspaceActive,
+				e.prepared.Facets.TemporalMode, len(e.prepared.Facets.TemporalQualifiers) > 0, e.nowUS,
+			)
 			ruleBudget := RetrievalBudget{
-				CandidatesRemaining: uint32(retrievalPoolLimit),
-				TokensRemaining:     retrievalTokenBudget,
+				CandidatesRemaining: uint32(e.retrievalPoolLimit),
+				TokensRemaining:     e.retrievalTokenBudget,
 				HopsRemaining:       1,
 			}
 			semRes := ScopedRuleSemantics(readCtx, rx, rctx, &ruleBudget, auth)
 			if refs := semRes.ActiveReferences(); len(refs) > 0 {
-				activeRules = make(map[string]struct{}, len(refs))
+				e.activeRules = make(map[string]struct{}, len(refs))
 				for _, r := range refs {
-					activeRules[r] = struct{}{}
+					e.activeRules[r] = struct{}{}
 				}
 			}
 			if len(semRes.InheritedGlobalConstraints) > 0 {
-				inheritedGlobal = semRes.InheritedGlobalConstraints
+				e.inheritedGlobal = semRes.InheritedGlobalConstraints
 			}
 		}
 		return nil
@@ -308,150 +369,139 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	cancelRead()
 	if err != nil {
 		if isSearchDeadlineErr(ctx, readCtxErr, err) {
-			return emptySearchResult(
-				req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted",
-			), nil
+			return e.empty(StatusPartial, CompletenessPartial, "search_deadline_exhausted"), nil
 		}
 		return nil, err
 	}
-	if scopeCheck.authTimedOut {
-		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
-	}
-	if scopeCheck.scopeUnresolved {
-		return emptySearchResult(req.RequestID, StatusScopeUnresolved, scopeLabel, CompletenessUnknown, "scope_unresolved"), nil
-	}
-	if scopeCheck.repoBlocked {
-		return emptySearchResult(req.RequestID, StatusUntrusted, scopeLabel, CompletenessUnknown, "repository_read_restricted"), nil
-	}
-	if scopeCheck.scopeRejected {
-		return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_filter"), nil
+	if early := scopeCheckEarlyResult(e, scopeCheck); early != nil {
+		return early, nil
 	}
 
 	cursorBinding, bErr := searchCursorBindingHash(
-		scopeLabel, prepared.Text, filters, prepared.Facets, req.Refs, intent, req.PageSize,
+		e.scopeLabel, e.prepared.Text, e.filters, e.prepared.Facets, e.req.Refs, e.intent, e.req.PageSize,
 	)
 	if bErr != nil {
-		return emptySearchResult(
-			req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_cursor",
-		), nil
+		return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_cursor"), nil
 	}
-	pageOffset := 0
-	var (
-		hasCursor      bool
-		cursorFrontier int64
-	)
-	if req.Cursor != "" {
-		cFrontier, cOffset, cBind, ok := DecodeSearchCursor(req.Cursor)
-		if !ok || int64(cFrontier) != frontier || cBind != [16]byte(cursorBinding[:16]) {
-			return emptySearchResult(req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_cursor"), nil
+	e.cursorBinding = cursorBinding
+	if e.req.Cursor != "" {
+		cFrontier, cOffset, cBind, ok := DecodeSearchCursor(e.req.Cursor)
+		if !ok || int64(cFrontier) != e.phase1Seq || cBind != [16]byte(cursorBinding[:16]) {
+			return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_cursor"), nil
 		}
-		hasCursor = true
-		cursorFrontier = int64(cFrontier)
-		pageOffset = int(cOffset)
+		e.hasCursor = true
+		e.cursorFrontier = int64(cFrontier)
+		e.pageOffset = int(cOffset)
 	}
+	return nil, nil
+}
 
-	queryEmbedding := EmbedSearchQuery(ctx, s.EmbeddingClient, cfg.Embedding, prepared.Text, deadline, clk)
-	remAfterEmbed := deadline.Sub(clk.Now())
+func scopeCheckEarlyResult(e *searchExec, sc searchScopeCheck) *SearchResult {
+	switch {
+	case sc.authTimedOut:
+		return e.empty(StatusPartial, CompletenessPartial, "search_deadline_exhausted")
+	case sc.scopeUnresolved:
+		return e.empty(StatusScopeUnresolved, CompletenessUnknown, "scope_unresolved")
+	case sc.repoBlocked:
+		return e.empty(StatusUntrusted, CompletenessUnknown, "repository_read_restricted")
+	case sc.scopeRejected:
+		return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_filter")
+	default:
+		return nil
+	}
+}
+
+func isCursorStaleTx(rx *store.ReadTx, e *searchExec) (bool, error) {
+	if !e.hasCursor {
+		return false, nil
+	}
+	meta, err := rx.GetStoreMeta()
+	if err != nil {
+		return false, err
+	}
+	return meta.SeqCounter != e.cursorFrontier, nil
+}
+
+func (s *Service) runFastRecallPhase(ctx context.Context, e *searchExec) (*SearchResult, error) {
+	e.queryEmbedding = EmbedSearchQuery(ctx, s.EmbeddingClient, e.cfg.Embedding, e.prepared.Text, e.deadline, e.clk)
+	remAfterEmbed := e.deadline.Sub(e.clk.Now())
 	if remAfterEmbed <= 0 {
-		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+		return e.empty(StatusPartial, CompletenessPartial, "search_deadline_exhausted"), nil
 	}
 
-	searchCtx := SearchContext{
-		Anchor:          anchor,
-		Intent:          intent,
-		RawQuery:        parsed.QueryText,
-		ProtectedQuery:  prepared.Text,
-		ProtectedFacets: prepared.ProtectedFacets,
-		QueryFacets:     prepared.Facets,
-		TaskID:          anchor.TaskID,
-		RepositoryID:    anchor.RepositoryID,
-		WorktreeID:      anchor.WorktreeID,
-		Suppression:     suppression,
+	e.searchCtx = SearchContext{
+		Anchor:          e.anchor,
+		Intent:          e.intent,
+		RawQuery:        e.parsed.QueryText,
+		ProtectedQuery:  e.prepared.Text,
+		ProtectedFacets: e.prepared.ProtectedFacets,
+		QueryFacets:     e.prepared.Facets,
+		TaskID:          e.anchor.TaskID,
+		RepositoryID:    e.anchor.RepositoryID,
+		WorktreeID:      e.anchor.WorktreeID,
+		Suppression:     e.suppression,
 		Budget: RetrievalBudget{
-			CandidatesRemaining: uint32(retrievalPoolLimit),
-			TokensRemaining:     retrievalTokenBudget,
+			CandidatesRemaining: uint32(e.retrievalPoolLimit),
+			TokensRemaining:     e.retrievalTokenBudget,
 			LatencyUSRemaining:  max(uint64(remAfterEmbed/time.Microsecond), 1),
-			HopsRemaining:       hops,
+			HopsRemaining:       e.hops,
 		},
 	}
 
-	engine := NewProductionSearch()
-	engine.Clock = clk
-	engine.IncludeRawSources = true
-	engine.ActiveRuleRevisions = activeRules
-	engine.InheritedGlobalConstraints = inheritedGlobal
-	if len(vitalitySnap.DormantIDs) > 0 || len(vitalitySnap.FadeBps) > 0 {
-		engine.Vitality = &VitalitySearchOverlay{
-			Mode:    VitalityExcludeDormant,
-			Overlay: vitalitySnap,
-		}
-	}
+	e.engine = NewProductionSearch()
+	e.engine.Clock = e.clk
+	e.engine.IncludeRawSources = true
+	e.engine.ActiveRuleRevisions = e.activeRules
+	e.engine.InheritedGlobalConstraints = e.inheritedGlobal
+	setEngineVitalityOverlay(e.engine, e.vitalitySnap)
 
+	auth := s.authorizer()
 	var (
-		found              *EngineResult
-		authorized         []SearchCandidate
-		blockedCandidates  = make(map[string]struct{})
 		round1AuthTimedOut bool
 		cursorStale        bool
-		phase3Watermark    searchContentWatermark
-		phase3WatermarkOK  bool
 	)
-	r1Ctx, cancelR1 := contextWithClockDeadline(ctx, deadline, clk)
-	err = s.Store.WithReadTx(r1Ctx, func(rx *store.ReadTx) error {
-		if hasCursor {
-			p3Meta, mErr := rx.GetStoreMeta()
-			if mErr != nil {
-				return mErr
-			}
-			if p3Meta.SeqCounter != cursorFrontier {
-				cursorStale = true
-				return nil
-			}
+	r1Ctx, cancelR1 := contextWithClockDeadline(ctx, e.deadline, e.clk)
+	err := s.Store.WithReadTx(r1Ctx, func(rx *store.ReadTx) error {
+		if stale, mErr := isCursorStaleTx(rx, e); mErr != nil || stale {
+			cursorStale = stale
+			return mErr
 		}
-
 		p3Supp, suppErr := LoadCurrentSuppression(rx)
 		if suppErr != nil {
 			return suppErr
 		}
-		suppression = p3Supp
-		searchCtx.Suppression = p3Supp
+		e.suppression = p3Supp
+		e.searchCtx.Suppression = p3Supp
 
 		p3Vitality, vErr := LoadVitalityOverlayFromDB(rx)
 		if vErr != nil {
 			return vErr
 		}
-		vitalitySnap = p3Vitality
-		if len(vitalitySnap.DormantIDs) > 0 || len(vitalitySnap.FadeBps) > 0 {
-			engine.Vitality = &VitalitySearchOverlay{
-				Mode:    VitalityExcludeDormant,
-				Overlay: vitalitySnap,
-			}
-		} else {
-			engine.Vitality = nil
-		}
+		e.vitalitySnap = p3Vitality
+		setEngineVitalityOverlay(e.engine, e.vitalitySnap)
 
 		var sErr error
-		found, sErr = engine.SearchWithEmbedding(r1Ctx, rx, searchCtx, cfg.Embedding.Model, queryEmbedding)
+		e.found, sErr = e.engine.SearchWithEmbedding(r1Ctx, rx, e.searchCtx, e.cfg.Embedding.Model, e.queryEmbedding)
 		if sErr != nil {
 			return sErr
 		}
-		if hasCursor && found.Completeness != CompletenessUnknown &&
-			found.ProjectionFrontier != cursorFrontier {
+		if e.hasCursor && e.found.Completeness != CompletenessUnknown &&
+			e.found.ProjectionFrontier != e.cursorFrontier {
 			cursorStale = true
 			return nil
 		}
-		if found.Completeness != CompletenessUnknown {
-			_, wm, wmErr := readStoreMetaFrontierAndWatermark(rx)
+		if s.VitalityRecorder != nil && e.found.Completeness != CompletenessUnknown {
+			wm, wmErr := readSearchWatermark(rx)
 			if wmErr != nil {
 				return wmErr
 			}
-			phase3Watermark = wm
-			phase3WatermarkOK = true
+			e.phase3Watermark = wm
+			e.phase3WatermarkOK = true
 		}
-		if len(found.Candidates) == 0 {
+		if len(e.found.Candidates) == 0 {
 			return nil
 		}
-		authCands, blocked, aErr := auth.AuthorizeCandidates(r1Ctx, rx, scopedRepo, found.Candidates)
+		authCands, blocked, aErr := auth.AuthorizeCandidates(r1Ctx, rx, e.scopedRepo, e.found.Candidates)
 		if aErr != nil {
 			if errors.Is(aErr, ErrDeadlineExhausted) {
 				round1AuthTimedOut = true
@@ -459,9 +509,9 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 			}
 			return aErr
 		}
-		authorized = authCands
+		e.authorized = authCands
 		for id := range blocked {
-			blockedCandidates[id] = struct{}{}
+			e.blockedCandidates[id] = struct{}{}
 		}
 		return nil
 	})
@@ -469,63 +519,46 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	cancelR1()
 	if err != nil {
 		if isSearchDeadlineErr(ctx, r1CtxErr, err) {
-			return emptySearchResult(
-				req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted",
-			), nil
+			return e.empty(StatusPartial, CompletenessPartial, "search_deadline_exhausted"), nil
 		}
 		return nil, err
 	}
 	if cursorStale {
-		return emptySearchResult(
-			req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_cursor",
-		), nil
+		return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_cursor"), nil
 	}
 	if round1AuthTimedOut {
-		return emptySearchResult(req.RequestID, StatusPartial, scopeLabel, CompletenessPartial, "search_deadline_exhausted"), nil
+		return e.empty(StatusPartial, CompletenessPartial, "search_deadline_exhausted"), nil
 	}
+	return nil, nil
+}
 
-	deepAllowed := effectiveMode == config.SearchModeDeep && found.Completeness != CompletenessUnknown
-	if deepAllowed && s.SemanticClient != nil && cfg.Llm.Enabled && cfg.Search.DeepMaxRounds >= 2 {
-		var r2CursorStale bool
-		authorized, vitalitySnap, suppression, r2CursorStale = s.expandDeepRound2(
-			ctx,
-			engine,
-			searchCtx,
-			cfg,
-			scopedRepo,
-			deadline,
-			authorized,
-			found,
-			blockedCandidates,
-			hasCursor,
-			cursorFrontier,
-			vitalitySnap,
-			suppression,
-		)
-		if r2CursorStale {
-			return emptySearchResult(
-				req.RequestID, StatusInvalidInput, scopeLabel, CompletenessUnknown, "invalid_search_cursor",
-			), nil
+func (s *Service) runRerankAndProcedurePhase(ctx context.Context, e *searchExec) *SearchResult {
+	deepAllowed := e.effectiveMode == config.SearchModeDeep && e.found.Completeness != CompletenessUnknown
+	if deepAllowed && s.SemanticClient != nil && e.cfg.Llm.Enabled && e.cfg.Search.DeepMaxRounds >= 2 {
+		if s.expandDeepRound2(ctx, e) {
+			return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_cursor")
 		}
-		searchCtx.Suppression = suppression
+		e.searchCtx.Suppression = e.suppression
 	}
 
-	if len(authorized) >= 2 && cfg.Rerank.Enabled && s.RerankClient != nil {
-		authorized = RerankAuthorizedCandidates(ctx, s.RerankClient, cfg.Rerank, searchCtx.ProtectedQuery, authorized, deadline, clk)
+	if len(e.authorized) >= 2 && e.cfg.Rerank.Enabled && s.RerankClient != nil {
+		e.authorized = RerankAuthorizedCandidates(
+			ctx, s.RerankClient, e.cfg.Rerank, e.searchCtx.ProtectedQuery, e.authorized, e.deadline, e.clk,
+		)
 	}
-	authorized = TrimAuthorizedBucketed(authorized, finalLimit, found.OmittedRefs)
-	for _, c := range authorized {
-		delete(found.OmittedRefs, c.CandidateID)
+	e.authorized = TrimAuthorizedBucketed(e.authorized, e.finalLimit, e.found.OmittedRefs)
+	for _, c := range e.authorized {
+		delete(e.found.OmittedRefs, c.CandidateID)
 	}
-	found.Candidates = authorized
+	e.found.Candidates = e.authorized
 
-	items := make([]ServiceItem, 0, len(found.Candidates))
+	e.items = make([]ServiceItem, 0, len(e.found.Candidates))
 	procRevSet := make(map[string]struct{})
 	procRevToID := make(map[string]string)
 	digestBridgeRefs := make(map[string]struct{})
-	classificationOmitted := make(map[string]struct{})
+	e.classificationOmitted = make(map[string]struct{})
 
-	for _, cand := range found.Candidates {
+	for _, cand := range e.found.Candidates {
 		if cand.ObjectKind == "procedure_revision" {
 			procRevSet[cand.CandidateID] = struct{}{}
 			if cand.SourceRef != "" {
@@ -539,188 +572,127 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 				digestBridgeRefs[cand.SourceRef] = struct{}{}
 			}
 		}
-		items = append(items, candidateToServiceItem(cand, scopeLabel, s.DeviceKey))
+		e.items = append(e.items, candidateToServiceItem(cand, e.scopeLabel, s.DeviceKey))
 	}
 
-	if (len(procRevSet) > 0 || len(digestBridgeRefs) > 0) && s.ProcedureRouter != nil && clk.Now().Before(deadline) {
+	if (len(procRevSet) > 0 || len(digestBridgeRefs) > 0) &&
+		s.ProcedureRouter != nil && e.clk.Now().Before(e.deadline) {
 		procItems, omittedProcs, freshVit, freshSupp := s.routeOrMatchProcedures(
-			ctx, deadline, frontier, anchor, scopedRepo, scopeBoundary, intent,
-			scopeLabel, cfg, procRevSet, procRevToID, digestBridgeRefs, vitalitySnap, suppression, auth,
+			ctx, e.deadline, e.phase1Seq, e.anchor, e.scopedRepo, e.scopeBoundary, e.intent,
+			e.scopeLabel, e.cfg, procRevSet, procRevToID, digestBridgeRefs,
+			e.vitalitySnap, e.suppression, s.authorizer(),
 		)
-		vitalitySnap = freshVit
-		suppression = freshSupp
-		searchCtx.Suppression = freshSupp
-		items = append(items, procItems...)
+		e.vitalitySnap = freshVit
+		e.suppression = freshSupp
+		e.searchCtx.Suppression = freshSupp
+		e.items = append(e.items, procItems...)
 		for id := range omittedProcs {
-			classificationOmitted[id] = struct{}{}
+			e.classificationOmitted[id] = struct{}{}
 		}
 	} else if len(procRevSet) > 0 && s.ProcedureRouter == nil {
-		var liveProcCandidates []SearchCandidate
-		for _, cand := range found.Candidates {
-			if cand.ObjectKind == "procedure_revision" {
-				liveProcCandidates = append(liveProcCandidates, cand)
-			}
-		}
-		if clk.Now().Before(deadline) {
-			p6Ctx, cancelP6 := contextWithClockDeadline(ctx, deadline, clk)
-			_ = s.Store.WithReadTx(p6Ctx, func(rx *store.ReadTx) error {
-				if vSnap, vErr := LoadVitalityOverlayFromDB(rx); vErr == nil {
-					vitalitySnap = vSnap
-				}
-				if supp, sErr := LoadCurrentSuppression(rx); sErr == nil {
-					suppression = supp
-					searchCtx.Suppression = supp
-				}
-				liveProcCandidates = filterLiveCandidates(rx, liveProcCandidates, vitalitySnap, suppression)
-				return nil
-			})
-			cancelP6()
-		}
-		for _, cand := range liveProcCandidates {
-			items = append(items, candidateToServiceItem(cand, scopeLabel, s.DeviceKey))
-		}
+		e.items = append(e.items, s.collectLiveProcedureItems(ctx, e)...)
 	}
 
-	if len(blockedCandidates) > 0 {
-		found.DegradedReasons["source_read_restricted"] = struct{}{}
-		kept := found.Candidates[:0]
-		for _, c := range found.Candidates {
-			if _, blk := blockedCandidates[c.CandidateID]; !blk {
+	if len(e.blockedCandidates) > 0 {
+		e.found.DegradedReasons["source_read_restricted"] = struct{}{}
+		kept := e.found.Candidates[:0]
+		for _, c := range e.found.Candidates {
+			if _, blk := e.blockedCandidates[c.CandidateID]; !blk {
 				kept = append(kept, c)
 			}
 		}
-		found.Candidates = kept
+		e.found.Candidates = kept
 	}
 
-	dormantFallback := false
-	if len(items) == 0 && len(vitalitySnap.DormantIDs) > 0 && clk.Now().Before(deadline) {
-		fbItems, fbCands := s.runDormantFallback(ctx, engine, searchCtx, cfg, scopedRepo, scopeLabel, vitalitySnap, queryEmbedding, finalLimit, deadline)
-		if len(fbItems) > 0 {
-			items = fbItems
-			found.Candidates = fbCands
-			dormantFallback = true
+	if len(e.items) == 0 && len(e.vitalitySnap.DormantIDs) > 0 && e.clk.Now().Before(e.deadline) {
+		s.runDormantFallback(ctx, e)
+	}
+	return nil
+}
+
+func (s *Service) collectLiveProcedureItems(ctx context.Context, e *searchExec) []ServiceItem {
+	var liveProcCandidates []SearchCandidate
+	for _, cand := range e.found.Candidates {
+		if cand.ObjectKind == "procedure_revision" {
+			liveProcCandidates = append(liveProcCandidates, cand)
 		}
+	}
+	if e.clk.Now().Before(e.deadline) {
+		p6Ctx, cancelP6 := contextWithClockDeadline(ctx, e.deadline, e.clk)
+		_ = s.Store.WithReadTx(p6Ctx, func(rx *store.ReadTx) error {
+			if vSnap, vErr := LoadVitalityOverlayFromDB(rx); vErr == nil {
+				e.vitalitySnap = vSnap
+			}
+			if supp, sErr := LoadCurrentSuppression(rx); sErr == nil {
+				e.suppression = supp
+				e.searchCtx.Suppression = supp
+			}
+			liveProcCandidates = filterLiveCandidates(rx, liveProcCandidates, e.vitalitySnap, e.suppression)
+			return nil
+		})
+		cancelP6()
+	}
+	items := make([]ServiceItem, 0, len(liveProcCandidates))
+	for _, cand := range liveProcCandidates {
+		items = append(items, candidateToServiceItem(cand, e.scopeLabel, s.DeviceKey))
+	}
+	return items
+}
+
+func (s *Service) finalizeSearchCursorAndResponse(ctx context.Context, e *searchExec) *SearchResult {
+	frontier := max(e.phase1Seq, e.found.ProjectionFrontier)
+	if !e.dormantFallback && s.VitalityRecorder != nil && len(e.items) > 0 {
+		frontier = s.recordWeakHitsAndAdvanceFrontier(ctx, e, frontier)
 	}
 
-	weakHitsWritten := false
-	if !dormantFallback && s.VitalityRecorder != nil && len(items) > 0 {
-		var atomIDs, procIDs []string
-		limit := min(len(items), 3)
-		for i := 0; i < limit; i++ {
-			it := items[i]
-			if it.ObjectRef == "" {
-				continue
-			}
-			if _, dormant := vitalitySnap.DormantIDs[it.ObjectRef]; dormant {
-				continue
-			}
-			switch it.Kind {
-			case "atom_revision":
-				atomIDs = append(atomIDs, it.ObjectRef)
-			case "procedure_revision":
-				procIDs = append(procIDs, it.ObjectRef)
-			}
-		}
-		if len(atomIDs) > 0 {
-			if wErr := s.VitalityRecorder.RecordWeakHits(ctx, "atom", atomIDs, nowUS); wErr == nil {
-				weakHitsWritten = true
-			}
-		}
-		if len(procIDs) > 0 {
-			if wErr := s.VitalityRecorder.RecordWeakHits(ctx, "procedure", procIDs, nowUS); wErr == nil {
-				weakHitsWritten = true
-			}
-		}
-	}
-
-	if found.ProjectionFrontier > frontier {
-		frontier = found.ProjectionFrontier
-	}
-	if weakHitsWritten && phase3WatermarkOK &&
-		phase3Watermark.overlay == phase1Overlay {
-		latest, phase8Watermark, mErr := s.readStoreMetaFrontierAndWatermark(ctx)
-		if mErr == nil && latest > frontier && phase8Watermark == phase3Watermark {
-			frontier = latest
-		}
-	}
-
+	items := e.items
 	var nextCursor string
-	if pageOffset > 0 || req.PageSize > 0 {
-		if pageOffset >= len(items) {
+	if e.pageOffset > 0 || e.req.PageSize > 0 {
+		if e.pageOffset >= len(items) {
 			items = []ServiceItem{}
 		} else {
-			items = items[pageOffset:]
-			if req.PageSize > 0 && len(items) > req.PageSize {
-				items = items[:req.PageSize]
-				nextCursor = EncodeSearchCursor(uint64(frontier), uint32(pageOffset+req.PageSize), cursorBinding)
+			items = items[e.pageOffset:]
+			if e.req.PageSize > 0 && len(items) > e.req.PageSize {
+				items = items[:e.req.PageSize]
+				nextCursor = EncodeSearchCursor(uint64(frontier), uint32(e.pageOffset+e.req.PageSize), e.cursorBinding)
 			}
 		}
 	}
 
-	cwdOnly := anchor.Strength == BindingCwdOnly
 	res := buildSearchResult(
-		req.RequestID, scopeLabel, frontier, cwdOnly, dormantFallback,
-		found, items, classificationOmitted, blockedCandidates,
+		e.req.RequestID, e.scopeLabel, frontier, e.anchor.Strength == BindingCwdOnly, e.dormantFallback,
+		e.found, items, e.classificationOmitted, e.blockedCandidates,
 	)
 	res.NextCursor = nextCursor
 	if nextCursor != "" {
 		res.Truncated = true
 	}
-	return res, nil
+	return res
 }
 
-func (s *Service) expandDeepRound2(
-	ctx context.Context,
-	engine *ProductionSearch,
-	baseCtx SearchContext,
-	cfg config.Config,
-	scopedRepo *model.RepositoryID,
-	deadline time.Time,
-	authorizedR1 []SearchCandidate,
-	found *EngineResult,
-	blockedCandidates map[string]struct{},
-	hasCursor bool,
-	cursorFrontier int64,
-	vitalitySnap VitalityOverlaySnapshot,
-	suppression SuppressionSnapshot,
-) ([]SearchCandidate, VitalityOverlaySnapshot, SuppressionSnapshot, bool) {
-	clk := s.clock()
+func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) bool {
 	var usageSrc llm.DailyUsageSource
 	if s.QuotaLedger != nil && s.Store != nil {
 		usageSrc = llm.DailyUsageFunc(s.Store.ReadDailyLLMUsage)
 	}
 
 	rewrittenQueries := RewriteDeepQueries(
-		ctx,
-		s.SemanticClient,
-		s.QuotaLedger,
-		usageSrc,
-		cfg.Llm,
-		cfg.Search,
-		baseCtx.ProtectedQuery,
-		authorizedR1,
-		deadline,
-		clk,
+		ctx, s.SemanticClient, s.QuotaLedger, usageSrc,
+		e.cfg.Llm, e.cfg.Search, e.searchCtx.ProtectedQuery, e.authorized, e.deadline, e.clk,
 	)
 	if len(rewrittenQueries) == 0 {
-		if clk.Now().Before(deadline) {
+		if e.clk.Now().Before(e.deadline) {
 			var (
-				nextVit     = vitalitySnap
-				nextSupp    = suppression
-				nextR1      = authorizedR1
+				nextVit     = e.vitalitySnap
+				nextSupp    = e.suppression
+				nextR1      = e.authorized
 				cursorStale bool
 			)
-			callCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
+			callCtx, cancel := contextWithClockDeadline(ctx, e.deadline, e.clk)
 			rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
-				if hasCursor {
-					r2Meta, mErr := rx.GetStoreMeta()
-					if mErr != nil {
-						return mErr
-					}
-					if r2Meta.SeqCounter != cursorFrontier {
-						cursorStale = true
-						return nil
-					}
+				if stale, mErr := isCursorStaleTx(rx, e); mErr != nil || stale {
+					cursorStale = stale
+					return mErr
 				}
 				r2Supp, sErr := LoadCurrentSuppression(rx)
 				if sErr != nil {
@@ -730,28 +702,27 @@ func (s *Service) expandDeepRound2(
 				if vErr != nil {
 					return vErr
 				}
-				nextSupp = r2Supp
-				nextVit = r2Vit
-				nextR1 = filterLiveCandidates(rx, authorizedR1, r2Vit, r2Supp)
+				nextSupp, nextVit = r2Supp, r2Vit
+				nextR1 = filterLiveCandidates(rx, e.authorized, r2Vit, r2Supp)
 				return nil
 			})
 			cancel()
 			if cursorStale {
-				return nil, vitalitySnap, suppression, true
+				return true
 			}
 			if rErr == nil {
-				dropRemovedOmittedRefs(authorizedR1, nextR1, found.OmittedRefs)
-				authorizedR1 = nextR1
-				vitalitySnap = nextVit
-				suppression = nextSupp
-				setEngineVitalityOverlay(engine, vitalitySnap)
+				dropRemovedOmittedRefs(e.authorized, nextR1, e.found.OmittedRefs)
+				e.authorized = nextR1
+				e.vitalitySnap = nextVit
+				e.suppression = nextSupp
+				setEngineVitalityOverlay(e.engine, e.vitalitySnap)
 			}
 		}
-		return authorizedR1, vitalitySnap, suppression, false
+		return false
 	}
 
-	r1IDs := make(map[string]struct{}, len(authorizedR1))
-	for _, c := range authorizedR1 {
+	r1IDs := make(map[string]struct{}, len(e.authorized))
+	for _, c := range e.authorized {
 		r1IDs[c.CandidateID] = struct{}{}
 	}
 
@@ -759,16 +730,16 @@ func (s *Service) expandDeepRound2(
 	var round2Batches [][]SearchCandidate
 
 	for _, rewritten := range rewrittenQueries {
-		remaining := deadline.Sub(clk.Now())
+		remaining := e.deadline.Sub(e.clk.Now())
 		if remaining <= LocalFallbackReserve {
 			break
 		}
-		r2Ctx, ok := PrepareRound2Context(baseCtx, rewritten, s.DeviceKey, uint64(remaining/time.Microsecond))
+		r2Ctx, ok := PrepareRound2Context(e.searchCtx, rewritten, s.DeviceKey, uint64(remaining/time.Microsecond))
 		if !ok {
 			continue
 		}
-		r2Emb := EmbedSearchQuery(ctx, s.EmbeddingClient, cfg.Embedding, r2Ctx.ProtectedQuery, deadline, clk)
-		remAfter := deadline.Sub(clk.Now())
+		r2Emb := EmbedSearchQuery(ctx, s.EmbeddingClient, e.cfg.Embedding, r2Ctx.ProtectedQuery, e.deadline, e.clk)
+		remAfter := e.deadline.Sub(e.clk.Now())
 		if remAfter <= 0 {
 			break
 		}
@@ -785,17 +756,11 @@ func (s *Service) expandDeepRound2(
 			timed       bool
 			cursorStale bool
 		)
-		callCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
+		callCtx, cancel := contextWithClockDeadline(ctx, e.deadline, e.clk)
 		rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
-			if hasCursor {
-				r2Meta, mErr := rx.GetStoreMeta()
-				if mErr != nil {
-					return mErr
-				}
-				if r2Meta.SeqCounter != cursorFrontier {
-					cursorStale = true
-					return nil
-				}
+			if stale, mErr := isCursorStaleTx(rx, e); mErr != nil || stale {
+				cursorStale = stale
+				return mErr
 			}
 
 			var sErr error
@@ -810,10 +775,10 @@ func (s *Service) expandDeepRound2(
 			if vErr != nil {
 				return vErr
 			}
-			r2Engine := engine.Clone()
+			r2Engine := e.engine.Clone()
 			setEngineVitalityOverlay(r2Engine, r2Vit)
 
-			nextR1 = filterLiveCandidates(rx, authorizedR1, r2Vit, r2Supp)
+			nextR1 = filterLiveCandidates(rx, e.authorized, r2Vit, r2Supp)
 			if len(round2Batches) > 0 {
 				nextBatches = make([][]SearchCandidate, 0, len(round2Batches))
 				for _, b := range round2Batches {
@@ -824,19 +789,19 @@ func (s *Service) expandDeepRound2(
 			}
 
 			var err error
-			r2Found, err = r2Engine.SearchWithEmbedding(callCtx, rx, *r2Ctx, cfg.Embedding.Model, r2Emb)
+			r2Found, err = r2Engine.SearchWithEmbedding(callCtx, rx, *r2Ctx, e.cfg.Embedding.Model, r2Emb)
 			if err != nil {
 				return err
 			}
-			if hasCursor && r2Found.Completeness != CompletenessUnknown &&
-				r2Found.ProjectionFrontier != cursorFrontier {
+			if e.hasCursor && r2Found.Completeness != CompletenessUnknown &&
+				r2Found.ProjectionFrontier != e.cursorFrontier {
 				cursorStale = true
 				return nil
 			}
 			if r2Found.Completeness == CompletenessUnknown || len(r2Found.Candidates) == 0 {
 				return nil
 			}
-			a, blk, aErr := auth.AuthorizeCandidates(callCtx, rx, scopedRepo, r2Found.Candidates)
+			a, blk, aErr := auth.AuthorizeCandidates(callCtx, rx, e.scopedRepo, r2Found.Candidates)
 			if aErr != nil {
 				if errors.Is(aErr, ErrDeadlineExhausted) {
 					timed = true
@@ -844,45 +809,44 @@ func (s *Service) expandDeepRound2(
 				}
 				return aErr
 			}
-			r2Auth = a
-			r2Blk = blk
+			r2Auth, r2Blk = a, blk
 			return nil
 		})
 		cancel()
 
 		if cursorStale {
-			return nil, vitalitySnap, suppression, true
+			return true
 		}
-		if rErr != nil || timed || !clk.Now().Before(deadline) {
+		if rErr != nil || timed || !e.clk.Now().Before(e.deadline) {
 			break
 		}
 
-		dropRemovedOmittedRefs(authorizedR1, nextR1, found.OmittedRefs)
-		authorizedR1 = nextR1
+		dropRemovedOmittedRefs(e.authorized, nextR1, e.found.OmittedRefs)
+		e.authorized = nextR1
 		round2Batches = nextBatches
-		vitalitySnap = r2Vit
-		suppression = r2Supp
-		baseCtx.Suppression = r2Supp
-		setEngineVitalityOverlay(engine, vitalitySnap)
+		e.vitalitySnap = r2Vit
+		e.suppression = r2Supp
+		e.searchCtx.Suppression = r2Supp
+		setEngineVitalityOverlay(e.engine, e.vitalitySnap)
 
 		if r2Found == nil || r2Found.Completeness == CompletenessUnknown {
 			continue
 		}
 		for id := range r2Blk {
 			if _, inR1 := r1IDs[id]; !inR1 {
-				blockedCandidates[id] = struct{}{}
+				e.blockedCandidates[id] = struct{}{}
 			}
 		}
 		for id := range r2Found.OmittedRefs {
-			found.OmittedRefs[id] = struct{}{}
+			e.found.OmittedRefs[id] = struct{}{}
 		}
 		if len(r2Auth) > 0 {
 			if r2Found.Completeness == CompletenessConflicted {
-				found.Completeness = CompletenessConflicted
+				e.found.Completeness = CompletenessConflicted
 			}
 			for _, c := range r2Auth {
 				if c.Conflicted {
-					found.Completeness = CompletenessConflicted
+					e.found.Completeness = CompletenessConflicted
 					break
 				}
 			}
@@ -890,10 +854,10 @@ func (s *Service) expandDeepRound2(
 		}
 	}
 
-	if len(round2Batches) == 0 {
-		return authorizedR1, vitalitySnap, suppression, false
+	if len(round2Batches) > 0 {
+		e.authorized = FuseRoundCandidates(e.authorized, round2Batches)
 	}
-	return FuseRoundCandidates(authorizedR1, round2Batches), vitalitySnap, suppression, false
+	return false
 }
 
 func setEngineVitalityOverlay(engine *ProductionSearch, snap VitalityOverlaySnapshot) {
@@ -1105,42 +1069,30 @@ func loadDeletedAndSuppressedProcIDs(conn *sqlite3.Conn) (map[string]struct{}, m
 	return deleted, suppressed, nil
 }
 
-func (s *Service) runDormantFallback(
-	ctx context.Context,
-	baseEngine *ProductionSearch,
-	baseCtx SearchContext,
-	cfg config.Config,
-	scopedRepo *model.RepositoryID,
-	scopeLabel string,
-	vitalitySnap VitalityOverlaySnapshot,
-	queryEmbedding []float32,
-	finalLimit int,
-	deadline time.Time,
-) ([]ServiceItem, []SearchCandidate) {
-	clk := s.clock()
-	rem := deadline.Sub(clk.Now())
+func (s *Service) runDormantFallback(ctx context.Context, e *searchExec) {
+	rem := e.deadline.Sub(e.clk.Now())
 	if rem <= 0 {
-		return nil, nil
+		return
 	}
-	fbCtx := baseCtx.Clone()
+	fbCtx := e.searchCtx.Clone()
 	fbCtx.Budget.LatencyUSRemaining = max(uint64(rem/time.Microsecond), 1)
 
-	fbEngine := baseEngine.Clone()
+	fbEngine := e.engine.Clone()
 	fbEngine.IncludeRawSources = false
 	fbEngine.Vitality = &VitalitySearchOverlay{
 		Mode:    VitalityOnlyDormant,
-		Overlay: vitalitySnap,
+		Overlay: e.vitalitySnap,
 	}
 
 	auth := s.authorizer()
 	var fbAuth []SearchCandidate
-	callCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
+	callCtx, cancel := contextWithClockDeadline(ctx, e.deadline, e.clk)
 	_ = s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
-		fbFound, err := fbEngine.SearchWithEmbedding(callCtx, rx, fbCtx, cfg.Embedding.Model, queryEmbedding)
+		fbFound, err := fbEngine.SearchWithEmbedding(callCtx, rx, fbCtx, e.cfg.Embedding.Model, e.queryEmbedding)
 		if err != nil || len(fbFound.Candidates) == 0 {
 			return err
 		}
-		a, _, aErr := auth.AuthorizeCandidates(callCtx, rx, scopedRepo, fbFound.Candidates)
+		a, _, aErr := auth.AuthorizeCandidates(callCtx, rx, e.scopedRepo, fbFound.Candidates)
 		if aErr != nil {
 			return aErr
 		}
@@ -1150,17 +1102,19 @@ func (s *Service) runDormantFallback(
 	cancel()
 
 	if len(fbAuth) == 0 {
-		return nil, nil
+		return
 	}
-	keep := min(finalLimit, DormantFallbackMaxItems)
+	keep := min(e.finalLimit, DormantFallbackMaxItems)
 	if len(fbAuth) > keep {
 		fbAuth = fbAuth[:keep]
 	}
 	items := make([]ServiceItem, 0, len(fbAuth))
 	for _, cand := range fbAuth {
-		it := candidateToServiceItem(cand, scopeLabel, s.DeviceKey)
+		it := candidateToServiceItem(cand, e.scopeLabel, s.DeviceKey)
 		it.Applicability = "dormant_fallback"
 		items = append(items, it)
 	}
-	return items, fbAuth
+	e.items = items
+	e.found.Candidates = fbAuth
+	e.dormantFallback = true
 }

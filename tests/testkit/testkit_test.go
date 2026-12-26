@@ -829,7 +829,6 @@ func TestMcpStdioDriverSingleAndBrokenPipe(t *testing.T) {
 
 	env := testkit.NewEnv(t)
 	rev1 := "019c0000-0000-7000-8000-000000000001"
-	var returnedCount atomic.Int32
 	var searchCalls atomic.Int32
 
 	env.StartMockUDS(t, buildinfo.Version, ipc.Handlers{
@@ -867,13 +866,6 @@ func TestMcpStdioDriverSingleAndBrokenPipe(t *testing.T) {
 				},
 			}, nil
 		},
-		McpReturn: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, _ model.RequestID, revs []model.RevisionID) error {
-			if len(revs) != 1 || revs[0].String() != rev1 {
-				return model.NewError(model.ErrorInvalidInput, "unexpected revs")
-			}
-			returnedCount.Add(1)
-			return nil
-		},
 	})
 
 	drv := testkit.StartMcpStdioDriver(t, env, testkit.McpDriverOptions{})
@@ -908,11 +900,7 @@ func TestMcpStdioDriverSingleAndBrokenPipe(t *testing.T) {
 	if drv.Stderr() != "" {
 		t.Fatalf("expected empty stderr on clean MCP run, got %q", drv.Stderr())
 	}
-	if returnedCount.Load() != 1 {
-		t.Fatalf("expected 1 post-stdout McpReturned confirmation, got %d", returnedCount.Load())
-	}
 
-	beforeReturns := returnedCount.Load()
 	beforeSearches := searchCalls.Load()
 
 	drvBroken := testkit.StartMcpStdioDriver(t, env, testkit.McpDriverOptions{})
@@ -931,9 +919,6 @@ func TestMcpStdioDriverSingleAndBrokenPipe(t *testing.T) {
 	}
 	if searchCalls.Load() <= beforeSearches {
 		t.Fatal("expected daemon search handler to have executed before stdout EPIPE")
-	}
-	if returnedCount.Load() != beforeReturns {
-		t.Fatalf("broken stdout pipe MUST emit 0 McpReturned, got %d new returns", returnedCount.Load()-beforeReturns)
 	}
 }
 

@@ -17,14 +17,6 @@ const (
 
 	TaskWorkstreamRelation       = "task_contains_workstream"
 	WorkstreamEpisodeRelation    = "episode_to_workstream"
-	EpisodeAttemptRelation       = "episode_to_attempt"
-	OperationEffectRelation      = "operation_to_scope_effect"
-	BindingEffectRelation        = "binding_to_scope_effect"
-	TransitionFromSnapshotRel    = "transition_from_snapshot"
-	TransitionToSnapshotRel      = "transition_to_snapshot"
-	ProcedureUsageRelation       = "procedure_usage_to_revision"
-	UsageNegativeEvidenceRel     = "usage_to_negative_evidence"
-	UsageOutcomeRelation         = "usage_to_outcome"
 	AtomContradictsRelation      = "atom_contradicts"
 	AtomSupportsRelation         = "atom_supports"
 	AtomFromSourceObservationRel = "atom_from_source_observation"
@@ -297,25 +289,10 @@ type WorkRelationKind uint8
 const (
 	WorkRelTaskWorkstream WorkRelationKind = iota + 1
 	WorkRelWorkstreamEpisode
-	WorkRelEpisodeAttempt
-	WorkRelWorkstreamAttempt
-	WorkRelTransition
-	WorkRelOperationEffects
-	WorkRelOperationBinding
-	WorkRelProcedureUsage
-)
-
-type ProcedureUsageEvidenceKind uint8
-
-const (
-	ProcUsageEvidenceNone ProcedureUsageEvidenceKind = iota
-	ProcUsageEvidenceNegative
-	ProcUsageEvidenceOutcome
 )
 
 type WorkRelation struct {
-	Kind         WorkRelationKind
-	EvidenceKind ProcedureUsageEvidenceKind
+	Kind WorkRelationKind
 }
 
 func (w WorkRelation) Kinds() []string {
@@ -324,25 +301,6 @@ func (w WorkRelation) Kinds() []string {
 		return []string{TaskWorkstreamRelation}
 	case WorkRelWorkstreamEpisode:
 		return []string{WorkstreamEpisodeRelation}
-	case WorkRelEpisodeAttempt:
-		return []string{EpisodeAttemptRelation}
-	case WorkRelWorkstreamAttempt:
-		return []string{WorkstreamEpisodeRelation, EpisodeAttemptRelation}
-	case WorkRelTransition:
-		return []string{TransitionFromSnapshotRel, TransitionToSnapshotRel}
-	case WorkRelOperationEffects:
-		return []string{OperationEffectRelation}
-	case WorkRelOperationBinding:
-		return []string{OperationEffectRelation, BindingEffectRelation}
-	case WorkRelProcedureUsage:
-		switch w.EvidenceKind {
-		case ProcUsageEvidenceNegative:
-			return []string{ProcedureUsageRelation, UsageNegativeEvidenceRel}
-		case ProcUsageEvidenceOutcome:
-			return []string{ProcedureUsageRelation, UsageOutcomeRelation}
-		default:
-			return []string{ProcedureUsageRelation}
-		}
 	default:
 		return nil
 	}
@@ -352,31 +310,6 @@ func ParseWorkRelation(input string, targets []string) (*WorkRelation, error) {
 	phrase := strings.TrimRightFunc(strings.TrimSuffix(strings.TrimSpace(input), "?"), unicode.IsSpace)
 
 	switch {
-	case strings.EqualFold(phrase, "trace worktree transition snapshots"):
-		if len(targets) != 1 {
-			return nil, ErrInvalidQuery
-		}
-		_, _, errRev := model.ParseTransitionRevision(targets[0])
-		_, errID := model.ParseWorktreeTransitionID(targets[0])
-		if errRev != nil && errID != nil {
-			return nil, ErrInvalidQuery
-		}
-		return &WorkRelation{Kind: WorkRelTransition}, nil
-
-	case strings.EqualFold(phrase, "trace operation effects"):
-		if len(targets) != 1 {
-			return nil, ErrInvalidQuery
-		}
-		_, _, errRev := model.ParseOperationRevision(targets[0])
-		_, errID := model.ParseOperationID(targets[0])
-		if errRev != nil && errID != nil {
-			return nil, ErrInvalidQuery
-		}
-		return &WorkRelation{Kind: WorkRelOperationEffects}, nil
-
-	case strings.EqualFold(phrase, "trace procedure usage"):
-		return parseProcedureUsageRelation(targets)
-
 	case strings.EqualFold(phrase, "trace task workstreams"):
 		if len(targets) != 1 {
 			return nil, ErrInvalidQuery
@@ -395,79 +328,9 @@ func ParseWorkRelation(input string, targets []string) (*WorkRelation, error) {
 		}
 		return &WorkRelation{Kind: WorkRelWorkstreamEpisode}, nil
 
-	case strings.EqualFold(phrase, "trace episode attempt"):
-		if len(targets) != 1 {
-			return nil, ErrInvalidQuery
-		}
-		if _, err := model.ParseWorkEpisodeID(targets[0]); err != nil {
-			return nil, ErrInvalidQuery
-		}
-		return &WorkRelation{Kind: WorkRelEpisodeAttempt}, nil
-
-	case strings.EqualFold(phrase, "trace workstream attempt"):
-		if len(targets) != 1 {
-			return nil, ErrInvalidQuery
-		}
-		if _, err := model.ParseWorkstreamID(targets[0]); err != nil {
-			return nil, ErrInvalidQuery
-		}
-		return &WorkRelation{Kind: WorkRelWorkstreamAttempt}, nil
-
-	case strings.EqualFold(phrase, "trace operation binding"):
-		if len(targets) != 1 {
-			return nil, ErrInvalidQuery
-		}
-		if _, err := model.ParseOperationID(targets[0]); err != nil {
-			return nil, ErrInvalidQuery
-		}
-		return &WorkRelation{Kind: WorkRelOperationBinding}, nil
-
 	default:
 		return nil, nil
 	}
-}
-
-func parseProcedureUsageRelation(targets []string) (*WorkRelation, error) {
-	var proc, usage string
-	var evKind ProcedureUsageEvidenceKind
-	var evIsRev bool
-	var hasEvidence bool
-
-	switch len(targets) {
-	case 2:
-		proc, usage = targets[0], targets[1]
-	case 3:
-		proc, usage = targets[0], targets[1]
-		hasEvidence = true
-		ev := targets[2]
-		if _, err := model.ParseProcedureNegativeEvidenceID(ev); err == nil {
-			evKind = ProcUsageEvidenceNegative
-			evIsRev = false
-		} else if _, err := model.ParseResultEvidenceID(ev); err == nil {
-			evKind = ProcUsageEvidenceOutcome
-			evIsRev = false
-		} else if _, err := model.ParseRevisionID(ev); err == nil {
-			evKind = ProcUsageEvidenceOutcome
-			evIsRev = true
-		} else {
-			return nil, ErrInvalidQuery
-		}
-	default:
-		return nil, ErrInvalidQuery
-	}
-
-	if _, err := model.ParseProcedureUsageID(usage); err != nil {
-		if hasEvidence && !evIsRev {
-			return nil, ErrInvalidQuery
-		}
-		if _, err := model.ParseRevisionID(usage); err != nil {
-			return nil, ErrInvalidQuery
-		}
-	}
-	if _, err := model.ParseRevisionID(proc); err != nil {
-		return nil, ErrInvalidQuery
-	}
-	return &WorkRelation{Kind: WorkRelProcedureUsage, EvidenceKind: evKind}, nil
 }
 
 func SourceTargetObservation(ref string) (model.SourceObservationID, bool) {

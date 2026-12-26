@@ -239,7 +239,6 @@ func seedNullableClosedEpisode(
 			AfterWatermark:   0,
 			ThroughWatermark: wm,
 		},
-		CaptureSummary:        model.DefaultCaptureSummary(),
 		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID](sorted),
 	}
 	if err := ep.Validate(); err != nil {

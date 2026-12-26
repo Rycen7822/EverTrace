@@ -14,7 +14,7 @@ import (
 )
 
 func (s *Server) handleReadDetail(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasOnlyKeys(payload, "kind", "reference", "frontier", "revision", "surface", "object_kind", "usage_after") {
+	if !hasOnlyKeys(payload, "kind", "reference", "frontier", "revision", "surface", "object_kind") {
 		return nil, errInvalidInput()
 	}
 	for _, reqKey := range []string{"kind", "reference", "frontier", "revision", "surface", "object_kind"} {
@@ -40,37 +40,19 @@ func (s *Server) handleReadDetail(ctx context.Context, payload map[string]any) (
 	ref := payload["reference"].(string)
 	rev, _ := payload["revision"].(string)
 
-	var usageAfter string
-	if rawUA, hasUA := payload["usage_after"]; hasUA {
-		if (surface != "inbox" || objKind != "revision_proposal_revision") &&
-			(surface != "explorer" || objKind != "procedure_revision") {
-			return nil, errInvalidInput()
-		}
-		if !validUUID7(rev) {
-			return nil, errInvalidInput()
-		}
-		if rawUA != nil {
-			sUA, ok := rawUA.(string)
-			if !ok || (!validUsageCursor(sUA) && !validUUID7(sUA)) {
-				return nil, errInvalidInput()
-			}
-			usageAfter = sUA
-		}
-	}
-
 	if objKind == "job" || strings.HasPrefix(ref, "runtime:job:") {
 		return nil, errInvalidInput()
 	}
 
 	if surface == "inbox" && objKind == "revision_proposal_revision" {
-		return s.handleReadProposalReviewDetail(ctx, ref, rev, *reqFrontier, usageAfter)
+		return s.handleReadProposalReviewDetail(ctx, ref, rev, *reqFrontier)
 	}
 
 	if objKind == "source_receipt" || objKind == "source_observation" {
 		return s.handleReadSourceDetail(ctx, ref, rev, objKind, surface, *reqFrontier)
 	}
 
-	return s.handleReadObjectDetail(ctx, ref, rev, objKind, surface, *reqFrontier, usageAfter)
+	return s.handleReadObjectDetail(ctx, ref, rev, objKind, surface, *reqFrontier)
 }
 
 func (s *Server) handleReadSourceDetail(
@@ -275,7 +257,6 @@ func (s *Server) handleReadObjectDetail(
 	ctx context.Context,
 	ref, rev, objKind, surface string,
 	reqFrontier uint64,
-	usageAfter string,
 ) (any, error) {
 	if !isOpenableKind(objKind) {
 		return nil, errInvalidInput()
@@ -301,7 +282,7 @@ func (s *Server) handleReadObjectDetail(
 		case "atom_revision":
 			res, err = s.readAtomDetailTx(rx, target, objKind, surface, frontier)
 		case "procedure_revision":
-			res, err = s.readProcedureDetailTx(rx, target, objKind, surface, frontier, usageAfter)
+			res, err = s.readProcedureDetailTx(rx, target, objKind, surface, frontier)
 		case "core_membership":
 			res, err = readCoreMembershipDetailTx(rx, target, objKind, surface)
 		case "work_episode":
@@ -424,7 +405,6 @@ func (s *Server) readProcedureDetailTx(
 	rx *store.ReadTx,
 	target, objKind, surface string,
 	frontier uint64,
-	usageAfter string,
 ) (objectDetailResult, error) {
 	row, pr, err := lookupProcedureByRef(rx, target)
 	if err != nil || pr == nil {
@@ -483,16 +463,6 @@ func (s *Server) readProcedureDetailTx(
 				Kind:          "procedure",
 				SourceDigests: enrichSourceDigestsTx(rx, pr.Draft.EvidenceRefs),
 				Procedure:     buildProcedureDraftContentView(pr.Draft, resolveScopeDisplayTx(rx, pr.Draft.Scope)),
-			},
-			ProcedureUsage: &ProcedureUsagePageView{
-				Title:               "方法生命周期与证据",
-				Review:              false,
-				Loaded:              true,
-				Continuing:          usageAfter != "",
-				Frontier:            strconv.FormatUint(frontier, 10),
-				ShowProbationBanner: pubState != "" || suppState != "",
-				PublicationState:    pubState,
-				SupportState:        suppState,
 			},
 			ShowDetailContentButtons: true,
 			ShowRevisionsButton:      true,

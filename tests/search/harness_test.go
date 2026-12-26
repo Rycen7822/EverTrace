@@ -411,8 +411,6 @@ func (h *searchHarness) seedActiveWorkChain(
 	sessionID, agentID string,
 	repoID *model.RepositoryID,
 	wtID *model.WorktreeID,
-	_ model.CheckpointReason,
-	_ bool,
 	openLoops []string,
 ) activeWorkFixture {
 	h.t.Helper()
@@ -444,17 +442,12 @@ func (h *searchHarness) seedActiveWorkChain(
 		WorkstreamID:               wsID,
 		RepositoryInstanceID:       repoID,
 		WorktreeInstanceID:         wtID,
-		PhaseContract:              phase,
-		SessionIDs:                 codec.NonNilSlice[string]{sessionID},
-		ExecutionLaneIDs:           codec.NonNilSlice[model.ExecutionLaneID]{laneID},
-		LifecycleStatus:            model.EpisodeOpen,
-		BoundaryStatus:             model.BoundaryProvisional,
-		SelectedAttemptIDs:         codec.NonNilSlice[model.AttemptID]{},
-		CompetingAttemptGroupIDs:   codec.NonNilSlice[model.CompetingAttemptGroupID]{},
-		CheckpointRefs:             codec.NonNilSlice[string]{},
-		SegmentationCorrectionRefs: codec.NonNilSlice[model.RevisionID]{},
-		SourceWatermark:            10,
-		ConfirmationWatermark:      0,
+		PhaseContract:         phase,
+		SessionIDs:            codec.NonNilSlice[string]{sessionID},
+		LifecycleStatus:       model.EpisodeOpen,
+		BoundaryStatus:        model.BoundaryProvisional,
+		SourceWatermark:       10,
+		ConfirmationWatermark: 0,
 	}
 
 	wsMap := map[string]any{
@@ -824,10 +817,6 @@ type funcCommandHandler struct {
 
 func (f funcCommandHandler) HandleCommand(ctx context.Context, cc *ipc.ConnContext, reqID model.RequestID, cmd ipc.Command) (ipc.Response, error) {
 	return f.fn(ctx, cc, reqID, cmd)
-}
-
-func (f funcCommandHandler) OnMcpReturned(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, _ model.RequestID, _ []model.RevisionID) error {
-	return nil
 }
 
 func (f funcCommandHandler) OnWebLease(_ context.Context, _ *ipc.ConnContext, _ ipc.WebLeaseCommand, _ <-chan struct{}) (ipc.WebLeaseReadyResponse, error) {

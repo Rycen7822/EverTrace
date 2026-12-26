@@ -490,7 +490,7 @@ func TestPreviewAndEditAndAccept(t *testing.T) {
 	obs := revTestObs(0x63)
 
 	draft := env.atomDraft(model.AtomKindConstraint, env.wtScope(), "build", "requires", "Run tests.", obs)
-	draft.ApplicabilityExpr = model.ApplicabilityConstraint(model.ConstraintEq(model.FieldToolchain, model.TextValue("go")))
+	draft.ApplicabilityExpr = model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("go")))
 	sub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
 		TargetKind:       model.ProposalTargetAtom,
 		Operation:        model.ProposalOpCreate,
@@ -562,42 +562,6 @@ func TestPreviewAndEditAndAccept(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatal(err)
-	}
-
-	procDraft := env.procDraft(env.repoScope(), "Aligned Proc", "Has stage alignment", nil, obs.String())
-	stepAlign := model.ProcedureStepAlignment{
-		Entry:     model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
-		Progress:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
-		Completed: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
-	}
-	procDraft.StageAlignment = &model.ProcedureStageAlignment{
-		Main:     codec.NonNilSlice[model.ProcedureStepAlignment]{stepAlign, stepAlign},
-		Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
-	}
-	pSub, err := env.svc.SubmitProposal(ctx, SubmitProposalRequest{
-		TargetKind:       model.ProposalTargetProcedure,
-		Operation:        model.ProposalOpCreate,
-		Payload:          model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &procDraft}},
-		EvidenceRefs:     []string{obs.String()},
-		SourceCohortRefs: []string{obs.String()},
-		Eligibility:      model.EligibilityManualRequired,
-		CreatedBy:        model.ProposalCreatedByAgent,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, badStageErr := env.svc.PreviewProcedureEdit(ctx, ProcedureEditPreviewReq{
-		ProposalID:         pSub.Proposal.ProposalID,
-		ExpectedRevisionID: pSub.Proposal.ProposalRevisionID,
-		Edit: model.WebProcedureEdit{
-			Title:   "Aligned Proc Edited",
-			Summary: procDraft.Summary,
-			Stages:  []string{"Changed stage!"},
-			Done:    procDraft.Done,
-		},
-	})
-	if badStageErr == nil {
-		t.Fatalf("expected error when editing stages with stage_alignment set")
 	}
 }
 
@@ -2654,7 +2618,7 @@ func TestGlobalPromotionProposalsAndReconcileEnforceSupportScopeAndHold(t *testi
 		fromProb := model.ProcedureActiveProbationary
 		if _, err := revTransitionProcedureTx(
 			tx, expProc.Revision, &fromProb, model.ProcedureActiveStable,
-			model.ProcReasonObjectiveSuccesses, nil, expProc.SupportState,
+			model.ProcReasonManual, nil, expProc.SupportState,
 			[]string{obs.String()}, env.clock.Add(10),
 		); err != nil {
 			return err

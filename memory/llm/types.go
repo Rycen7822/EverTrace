@@ -60,29 +60,27 @@ func (v *ProviderAtomValue) UnmarshalJSON(data []byte) error {
 }
 
 type ProviderProcedureContent struct {
-	Title             string                         `json:"title"`
-	Summary           string                         `json:"summary"`
-	ProcedureKind     model.ProcedureKind            `json:"procedure_kind"`
-	When              model.ProcedureWhen            `json:"when"`
-	ApplicabilityExpr model.ConstraintExpr           `json:"applicability_expr"`
-	AvoidExpr         model.ConstraintExpr           `json:"avoid_expr"`
-	CompletionExpr    model.ConstraintExpr           `json:"completion_expr"`
-	StageAlignment    *model.ProcedureStageAlignment `json:"stage_alignment,omitempty"`
-	Actions           model.ProcedureActions         `json:"actions"`
-	Done              model.ProcedureDone            `json:"done"`
-	Pitfalls          []string                       `json:"pitfalls"`
+	Title             string                 `json:"title"`
+	Summary           string                 `json:"summary"`
+	ProcedureKind     model.ProcedureKind    `json:"procedure_kind"`
+	When              model.ProcedureWhen    `json:"when"`
+	ApplicabilityExpr model.ConstraintExpr   `json:"applicability_expr"`
+	AvoidExpr         model.ConstraintExpr   `json:"avoid_expr"`
+	CompletionExpr    model.ConstraintExpr   `json:"completion_expr"`
+	Actions           model.ProcedureActions `json:"actions"`
+	Done              model.ProcedureDone    `json:"done"`
+	Pitfalls          []string               `json:"pitfalls"`
 }
 
 func (p *ProviderProcedureContent) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Title             *string                        `json:"title"`
-		Summary           *string                        `json:"summary"`
-		ProcedureKind     *model.ProcedureKind           `json:"procedure_kind"`
-		When              *model.ProcedureWhen           `json:"when"`
-		ApplicabilityExpr jsontext.Value                 `json:"applicability_expr"`
-		AvoidExpr         jsontext.Value                 `json:"avoid_expr"`
-		CompletionExpr    jsontext.Value                 `json:"completion_expr"`
-		StageAlignment    *model.ProcedureStageAlignment `json:"stage_alignment"`
+		Title             *string              `json:"title"`
+		Summary           *string              `json:"summary"`
+		ProcedureKind     *model.ProcedureKind `json:"procedure_kind"`
+		When              *model.ProcedureWhen `json:"when"`
+		ApplicabilityExpr jsontext.Value       `json:"applicability_expr"`
+		AvoidExpr         jsontext.Value       `json:"avoid_expr"`
+		CompletionExpr    jsontext.Value       `json:"completion_expr"`
 		Actions           *struct {
 			Stages   codec.NonNilSlice[string] `json:"stages"`
 			Branches []struct {
@@ -134,7 +132,6 @@ func (p *ProviderProcedureContent) UnmarshalJSON(data []byte) error {
 		ApplicabilityExpr: appExpr,
 		AvoidExpr:         avoidExpr,
 		CompletionExpr:    compExpr,
-		StageAlignment:    raw.StageAlignment,
 		Actions: model.ProcedureActions{
 			Stages:   raw.Actions.Stages,
 			Branches: branches,

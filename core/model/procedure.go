@@ -96,55 +96,6 @@ func (d ProcedureDone) Equal(other ProcedureDone) bool {
 		slices.Equal(d.Verify, other.Verify)
 }
 
-type ProcedureStepAlignment struct {
-	Entry     ConstraintExpr `json:"entry"`
-	Progress  ConstraintExpr `json:"progress"`
-	Completed ConstraintExpr `json:"completed"`
-}
-
-func (s ProcedureStepAlignment) Equal(other ProcedureStepAlignment) bool {
-	return s.Entry.Equal(other.Entry) && s.Progress.Equal(other.Progress) && s.Completed.Equal(other.Completed)
-}
-
-type ProcedureBranchAlignment struct {
-	AtMainStep int                                       `json:"at_main_step"`
-	Steps      codec.NonNilSlice[ProcedureStepAlignment] `json:"steps"`
-}
-
-func (b ProcedureBranchAlignment) Equal(other ProcedureBranchAlignment) bool {
-	if b.AtMainStep != other.AtMainStep || len(b.Steps) != len(other.Steps) {
-		return false
-	}
-	for i := range b.Steps {
-		if !b.Steps[i].Equal(other.Steps[i]) {
-			return false
-		}
-	}
-	return true
-}
-
-type ProcedureStageAlignment struct {
-	Main     codec.NonNilSlice[ProcedureStepAlignment]   `json:"main"`
-	Branches codec.NonNilSlice[ProcedureBranchAlignment] `json:"branches"`
-}
-
-func (a ProcedureStageAlignment) Equal(other ProcedureStageAlignment) bool {
-	if len(a.Main) != len(other.Main) || len(a.Branches) != len(other.Branches) {
-		return false
-	}
-	for i := range a.Main {
-		if !a.Main[i].Equal(other.Main[i]) {
-			return false
-		}
-	}
-	for i := range a.Branches {
-		if !a.Branches[i].Equal(other.Branches[i]) {
-			return false
-		}
-	}
-	return true
-}
-
 type ProcedureDraft struct {
 	Scope               Scope                         `json:"scope"`
 	Title               string                        `json:"title"`
@@ -155,7 +106,6 @@ type ProcedureDraft struct {
 	ApplicabilityExpr   ConstraintExpr                `json:"applicability_expr"`
 	AvoidExpr           ConstraintExpr                `json:"avoid_expr"`
 	CompletionExpr      ConstraintExpr                `json:"completion_expr"`
-	StageAlignment      *ProcedureStageAlignment      `json:"stage_alignment,omitempty"`
 	Actions             ProcedureActions              `json:"actions"`
 	Done                ProcedureDone                 `json:"done"`
 	Pitfalls            codec.NonNilSlice[string]     `json:"pitfalls"`
@@ -164,20 +114,14 @@ type ProcedureDraft struct {
 }
 
 func (d ProcedureDraft) Equal(other ProcedureDraft) bool {
-	if d.Scope != other.Scope || d.Title != other.Title || d.Summary != other.Summary ||
-		d.Kind != other.Kind || d.ConditionIRVersion != other.ConditionIRVersion ||
-		!d.When.Equal(other.When) || !d.ApplicabilityExpr.Equal(other.ApplicabilityExpr) ||
-		!d.AvoidExpr.Equal(other.AvoidExpr) || !d.CompletionExpr.Equal(other.CompletionExpr) ||
-		!d.Actions.Equal(other.Actions) || !d.Done.Equal(other.Done) ||
-		!slices.Equal(d.Pitfalls, other.Pitfalls) ||
-		!slices.Equal(d.EvidenceRefs, other.EvidenceRefs) ||
-		!slices.Equal(d.SupportRevisionRefs, other.SupportRevisionRefs) {
-		return false
-	}
-	if (d.StageAlignment == nil) != (other.StageAlignment == nil) {
-		return false
-	}
-	return d.StageAlignment == nil || d.StageAlignment.Equal(*other.StageAlignment)
+	return d.Scope == other.Scope && d.Title == other.Title && d.Summary == other.Summary &&
+		d.Kind == other.Kind && d.ConditionIRVersion == other.ConditionIRVersion &&
+		d.When.Equal(other.When) && d.ApplicabilityExpr.Equal(other.ApplicabilityExpr) &&
+		d.AvoidExpr.Equal(other.AvoidExpr) && d.CompletionExpr.Equal(other.CompletionExpr) &&
+		d.Actions.Equal(other.Actions) && d.Done.Equal(other.Done) &&
+		slices.Equal(d.Pitfalls, other.Pitfalls) &&
+		slices.Equal(d.EvidenceRefs, other.EvidenceRefs) &&
+		slices.Equal(d.SupportRevisionRefs, other.SupportRevisionRefs)
 }
 
 func (d ProcedureDraft) Clone() ProcedureDraft {
@@ -193,34 +137,6 @@ func (d ProcedureDraft) Clone() ProcedureDraft {
 	out.ApplicabilityExpr = d.ApplicabilityExpr.Clone()
 	out.AvoidExpr = d.AvoidExpr.Clone()
 	out.CompletionExpr = d.CompletionExpr.Clone()
-	if d.StageAlignment != nil {
-		sa := ProcedureStageAlignment{
-			Main:     make(codec.NonNilSlice[ProcedureStepAlignment], len(d.StageAlignment.Main)),
-			Branches: make(codec.NonNilSlice[ProcedureBranchAlignment], len(d.StageAlignment.Branches)),
-		}
-		for i, st := range d.StageAlignment.Main {
-			sa.Main[i] = ProcedureStepAlignment{
-				Entry:     st.Entry.Clone(),
-				Progress:  st.Progress.Clone(),
-				Completed: st.Completed.Clone(),
-			}
-		}
-		for i, br := range d.StageAlignment.Branches {
-			steps := make(codec.NonNilSlice[ProcedureStepAlignment], len(br.Steps))
-			for j, st := range br.Steps {
-				steps[j] = ProcedureStepAlignment{
-					Entry:     st.Entry.Clone(),
-					Progress:  st.Progress.Clone(),
-					Completed: st.Completed.Clone(),
-				}
-			}
-			sa.Branches[i] = ProcedureBranchAlignment{
-				AtMainStep: br.AtMainStep,
-				Steps:      steps,
-			}
-		}
-		out.StageAlignment = &sa
-	}
 	branches := make(codec.NonNilSlice[ProcedureBranch], len(d.Actions.Branches))
 	for i, b := range d.Actions.Branches {
 		branches[i] = ProcedureBranch{
@@ -300,43 +216,6 @@ func (d ProcedureDraft) Validate() error {
 	if err := d.CompletionExpr.Validate(); err != nil {
 		return err
 	}
-	if d.StageAlignment != nil {
-		total := len(d.StageAlignment.Main)
-		if len(d.StageAlignment.Main) != len(d.Actions.Stages) || len(d.StageAlignment.Branches) != len(d.Actions.Branches) {
-			return NewError(ErrorInvalidInput, "stage_alignment cardinality mismatch")
-		}
-		for i, ba := range d.StageAlignment.Branches {
-			total += len(ba.Steps)
-			if ba.AtMainStep < 0 || ba.AtMainStep >= len(d.StageAlignment.Main) || len(ba.Steps) != len(d.Actions.Branches[i].Stages) {
-				return NewError(ErrorInvalidInput, "branch stage_alignment mismatch")
-			}
-			for _, st := range ba.Steps {
-				if err := st.Entry.Validate(); err != nil {
-					return err
-				}
-				if err := st.Progress.Validate(); err != nil {
-					return err
-				}
-				if err := st.Completed.Validate(); err != nil {
-					return err
-				}
-			}
-		}
-		if total > 64 {
-			return NewError(ErrorInvalidInput, "stage_alignment exceeds 64 steps")
-		}
-		for _, st := range d.StageAlignment.Main {
-			if err := st.Entry.Validate(); err != nil {
-				return err
-			}
-			if err := st.Progress.Validate(); err != nil {
-				return err
-			}
-			if err := st.Completed.Validate(); err != nil {
-				return err
-			}
-		}
-	}
 	return nil
 }
 
@@ -347,36 +226,6 @@ func (d ProcedureDraft) CanonicalValue() canonical.Value {
 			canonical.Entry("label", canonical.String(b.Label)),
 			canonical.Entry("condition", b.Condition.CanonicalValue()),
 			canonical.Entry("stages", canonicalStringSeq(b.Stages)),
-		)
-	}
-	alignVal := canonical.Null()
-	if d.StageAlignment != nil {
-		mainSteps := make([]canonical.Value, len(d.StageAlignment.Main))
-		for i, st := range d.StageAlignment.Main {
-			mainSteps[i] = canonical.Map(
-				canonical.Entry("entry", st.Entry.CanonicalValue()),
-				canonical.Entry("progress", st.Progress.CanonicalValue()),
-				canonical.Entry("completed", st.Completed.CanonicalValue()),
-			)
-		}
-		brAligns := make([]canonical.Value, len(d.StageAlignment.Branches))
-		for i, ba := range d.StageAlignment.Branches {
-			steps := make([]canonical.Value, len(ba.Steps))
-			for j, st := range ba.Steps {
-				steps[j] = canonical.Map(
-					canonical.Entry("entry", st.Entry.CanonicalValue()),
-					canonical.Entry("progress", st.Progress.CanonicalValue()),
-					canonical.Entry("completed", st.Completed.CanonicalValue()),
-				)
-			}
-			brAligns[i] = canonical.Map(
-				canonical.Entry("at_main_step", canonical.Int64(int64(ba.AtMainStep))),
-				canonical.Entry("steps", canonical.Seq(steps...)),
-			)
-		}
-		alignVal = canonical.Map(
-			canonical.Entry("main", canonical.Seq(mainSteps...)),
-			canonical.Entry("branches", canonical.Seq(brAligns...)),
 		)
 	}
 	return canonical.Map(
@@ -396,7 +245,6 @@ func (d ProcedureDraft) CanonicalValue() canonical.Value {
 		canonical.Entry("applicability_expr", d.ApplicabilityExpr.CanonicalValue()),
 		canonical.Entry("avoid_expr", d.AvoidExpr.CanonicalValue()),
 		canonical.Entry("completion_expr", d.CompletionExpr.CanonicalValue()),
-		canonical.Entry("stage_alignment", alignVal),
 		canonical.Entry("actions", canonical.Map(
 			canonical.Entry("stages", canonicalStringSeq(d.Actions.Stages)),
 			canonical.Entry("branches", canonical.Seq(branches...)),
@@ -484,26 +332,17 @@ func (s ProcedurePublicationState) Valid() bool {
 type ProcedureStateReason string
 
 const (
-	ProcReasonAccepted            ProcedureStateReason = "accepted"
-	ProcReasonSupportPending      ProcedureStateReason = "support_pending"
-	ProcReasonSupportRestored     ProcedureStateReason = "support_restored"
-	ProcReasonObjectiveSuccesses  ProcedureStateReason = "objective_successes"
-	ProcReasonIRConflict          ProcedureStateReason = "ir_conflict"
-	ProcReasonSuspectedHarm       ProcedureStateReason = "suspected_harm"
-	ProcReasonConfirmedHarm       ProcedureStateReason = "confirmed_harm"
-	ProcReasonEvidenceInvalidated ProcedureStateReason = "evidence_invalidated"
-	ProcReasonContractInvalidated ProcedureStateReason = "contract_invalidated"
-	ProcReasonManual              ProcedureStateReason = "manual"
-	ProcReasonReplaced            ProcedureStateReason = "replaced"
-	ProcReasonRollback            ProcedureStateReason = "rollback"
+	ProcReasonAccepted        ProcedureStateReason = "accepted"
+	ProcReasonSupportPending  ProcedureStateReason = "support_pending"
+	ProcReasonSupportRestored ProcedureStateReason = "support_restored"
+	ProcReasonManual          ProcedureStateReason = "manual"
+	ProcReasonReplaced        ProcedureStateReason = "replaced"
 )
 
 func (r ProcedureStateReason) Valid() bool {
 	switch r {
 	case ProcReasonAccepted, ProcReasonSupportPending, ProcReasonSupportRestored,
-		ProcReasonObjectiveSuccesses, ProcReasonIRConflict, ProcReasonSuspectedHarm,
-		ProcReasonConfirmedHarm, ProcReasonEvidenceInvalidated, ProcReasonContractInvalidated,
-		ProcReasonManual, ProcReasonReplaced, ProcReasonRollback:
+		ProcReasonManual, ProcReasonReplaced:
 		return true
 	default:
 		return false
@@ -562,14 +401,10 @@ func (e ProcedureStateEvent) transitionAllowed(from ProcedurePublicationState) b
 		allowed = e.ToState == ProcedureActiveProbationary || e.ToState == ProcedureRolledBack || e.ToState == ProcedureSuperseded
 	case ProcedureRolledBack:
 		allowed = e.ToState == ProcedureSuperseded
-	case ProcedureSuperseded:
-		allowed = e.ToState == ProcedureActiveProbationary
 	}
-	confirmsHarmAfterStop := from == ProcedureSuspended && e.ToState == ProcedureSuspended && e.Reason == ProcReasonConfirmedHarm
 	resumeOK := (e.ToState == ProcedureReviewHold && e.ResumeState != nil && *e.ResumeState == from) ||
 		(e.ToState != ProcedureReviewHold && e.ResumeState == nil)
-	rollbackOK := from != ProcedureSuperseded || e.ToState != ProcedureActiveProbationary || e.Reason == ProcReasonRollback
-	return (allowed || confirmsHarmAfterStop) && resumeOK && rollbackOK
+	return allowed && resumeOK
 }
 
 func validProcOrderedText(vals []string) bool {

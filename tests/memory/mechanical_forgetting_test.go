@@ -319,7 +319,6 @@ func TestForgetStrictlyBeatsWakeAndHidesForgottenObservationFromSessionEpisodes(
 		SemanticWatermark:     uint64(epWM),
 		SessionIDs:            codec.NonNilSlice[string]{sessionID},
 		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obsHide.ObsID},
-		CaptureSummary:        model.DefaultCaptureSummary(),
 	}
 	epJSON, _ := json.Marshal(ep)
 	obsUncut := h.seedObservation(h.repoID, sessionID, "Uncut secret observation", t0+2000, model.SourceRoleUser, model.ContentTrustObserved, supUncut)

@@ -90,7 +90,6 @@ func seedRichSynthesisEpisode(
 		ConfirmationWatermark: 10,
 		SemanticWatermark:     0,
 		PendingSemanticDelta:  &delta,
-		PendingDeltaStats:     model.PendingDeltaStats{HighValueSignalCount: 2},
 		PhaseContract: model.PhaseContract{
 			LocalGoal:               "Verify LLM pool cancel and timeout lease handling",
 			PhaseKind:               model.PhaseImplement,
@@ -102,10 +101,6 @@ func seedRichSynthesisEpisode(
 		},
 		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{o1, o2, o3},
 		OpenLoops:             codec.NonNilSlice[string]{},
-		CompletedOutcomeRefs:  codec.NonNilSlice[string]{},
-		SelectedOutcomeRefs:   codec.NonNilSlice[string]{},
-		FailureRefs:           codec.NonNilSlice[string]{},
-		VerificationRefs:      codec.NonNilSlice[string]{},
 		SemanticDigestRefs:    codec.NonNilSlice[string]{},
 	}
 
@@ -249,10 +244,6 @@ func seedExtractFixtureJob(t *testing.T, st *store.Store, svc *extract.Service, 
 			SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obs2},
 			SemanticDigestRefs:    codec.NonNilSlice[string]{digID.String()},
 			OpenLoops:             codec.NonNilSlice[string]{},
-			CompletedOutcomeRefs:  codec.NonNilSlice[string]{},
-			SelectedOutcomeRefs:   codec.NonNilSlice[string]{},
-			FailureRefs:           codec.NonNilSlice[string]{},
-			VerificationRefs:      codec.NonNilSlice[string]{},
 		}
 		rawEp, err := codec.MarshalCanonical(ep)
 		if err != nil {
@@ -426,10 +417,6 @@ func seedDistillFixtureJob(t *testing.T, st *store.Store, svc *distill.Service, 
 				SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obs},
 				SemanticDigestRefs:    codec.NonNilSlice[string]{digID.String()},
 				OpenLoops:             codec.NonNilSlice[string]{},
-				CompletedOutcomeRefs:  codec.NonNilSlice[string]{},
-				SelectedOutcomeRefs:   codec.NonNilSlice[string]{},
-				FailureRefs:           codec.NonNilSlice[string]{},
-				VerificationRefs:      codec.NonNilSlice[string]{},
 			}
 			rawEp, err := codec.MarshalCanonical(ep)
 			if err != nil {

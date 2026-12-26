@@ -19,7 +19,6 @@ const (
 	CommandIssueMcpBinding         CommandKind = "issue_mcp_binding"
 	CommandObserveSessionSource    CommandKind = "observe_session_source"
 	CommandMcpCall                 CommandKind = "mcp_call"
-	CommandMcpReturned             CommandKind = "mcp_returned"
 	CommandSessionImportAdmin      CommandKind = "session_import_admin"
 	CommandHumanGovernance         CommandKind = "human_governance"
 	CommandTriggerDeepDream        CommandKind = "trigger_deep_dream"
@@ -35,7 +34,6 @@ type Command struct {
 	IssueMcpBinding         *McpBindingIssueCommand
 	ObserveSessionSource    *ObserveSessionSourceCommand
 	McpCall                 *McpCallCommand
-	McpReturned             *McpReturnedCommand
 	SessionImportAdmin      *SessionImportAdminCommand
 	HumanGovernance         *HumanGovernanceRequest
 	TriggerDeepDream        *TriggerDeepDreamCommand
@@ -104,8 +102,7 @@ func (c Command) AllowedFor(kind ClientKind, verifiedWeb bool) bool {
 		CommandIssueMcpBinding,
 		CommandObserveSessionSource:
 		return kind == ClientHook
-	case CommandMcpCall,
-		CommandMcpReturned:
+	case CommandMcpCall:
 		return kind == ClientMCP
 	case CommandWebLease:
 		return kind == ClientWeb && verifiedWeb
@@ -132,8 +129,6 @@ func (c Command) Validate() bool {
 		return c.ObserveSessionSource != nil && c.ObserveSessionSource.Validate()
 	case CommandMcpCall:
 		return c.McpCall != nil && c.McpCall.Input.Validate() == nil
-	case CommandMcpReturned:
-		return c.McpReturned != nil && c.McpReturned.RequestID.Validate() == nil
 	case CommandSessionImportAdmin:
 		return c.SessionImportAdmin != nil && c.SessionImportAdmin.Action.Valid()
 	case CommandHumanGovernance:
@@ -171,8 +166,6 @@ func (c Command) MarshalJSON() ([]byte, error) {
 		return marshalExternalPtr(string(c.Kind), c.ObserveSessionSource)
 	case CommandMcpCall:
 		return marshalExternalPtr(string(c.Kind), c.McpCall)
-	case CommandMcpReturned:
-		return marshalExternalPtr(string(c.Kind), c.McpReturned)
 	case CommandSessionImportAdmin:
 		return marshalExternalPtr(string(c.Kind), c.SessionImportAdmin)
 	case CommandHumanGovernance:
@@ -216,11 +209,6 @@ func (c *Command) UnmarshalJSON(data []byte) error {
 		out.ObserveSessionSource, err = unmarshalStrictPtr[ObserveSessionSourceCommand](body)
 	case CommandMcpCall:
 		out.McpCall, err = unmarshalStrictPtr[McpCallCommand](body)
-	case CommandMcpReturned:
-		out.McpReturned, err = unmarshalStrictPtr[McpReturnedCommand](body)
-		if err == nil {
-			err = out.McpReturned.RequestID.Validate()
-		}
 	case CommandSessionImportAdmin:
 		out.SessionImportAdmin, err = unmarshalStrictPtr[SessionImportAdminCommand](body)
 	case CommandHumanGovernance:
@@ -250,7 +238,6 @@ const (
 	ResponseMcpBindingIssued      ResponseKind = "mcp_binding_issued"
 	ResponseSessionSourceObserved ResponseKind = "session_source_observed"
 	ResponseMcpResult             ResponseKind = "mcp_result"
-	ResponseMcpReturned           ResponseKind = "mcp_returned"
 	ResponseSessionImportAdmin    ResponseKind = "session_import_admin"
 	ResponseHumanGovernance       ResponseKind = "human_governance"
 	ResponseDeepDreamTriggered    ResponseKind = "deep_dream_triggered"
@@ -275,8 +262,6 @@ type Response struct {
 
 func (r Response) MarshalJSON() ([]byte, error) {
 	switch r.Kind {
-	case ResponseMcpReturned:
-		return codec.MarshalCanonical(string(ResponseMcpReturned))
 	case ResponseHealth:
 		return marshalExternalPtr(string(r.Kind), r.Health)
 	case ResponseConfigReload:
@@ -312,10 +297,6 @@ func (r *Response) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if isUnit {
-		if ResponseKind(variant) == ResponseMcpReturned {
-			*r = Response{Kind: ResponseMcpReturned}
-			return nil
-		}
 		return fmt.Errorf("%w: unit response=%q", codec.ErrUnknownDiscriminator, variant)
 	}
 	out := Response{Kind: ResponseKind(variant)}

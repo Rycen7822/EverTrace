@@ -237,13 +237,13 @@ func TestSearchFacadeDefaultFTS5CJKRecordStatesAndFrontierCursor(t *testing.T) {
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	appLinux := model.ApplicabilityConstraint(model.ConstraintEq(model.FieldToolchain, model.TextValue("go-linux")))
+	appLinux := model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("go-linux")))
 	payloadLinuxBytes, err := json.Marshal(map[string]any{"applicability_expr": appLinux})
 	if err != nil {
 		t.Fatalf("marshal appLinux: %v", err)
 	}
 
-	appMac := model.ApplicabilityConstraint(model.ConstraintEq(model.FieldToolchain, model.TextValue("swift-macos")))
+	appMac := model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("swift-macos")))
 	payloadMacBytes, err := json.Marshal(map[string]any{"applicability_expr": appMac})
 	if err != nil {
 		t.Fatalf("marshal appMac: %v", err)
@@ -309,7 +309,7 @@ func TestSearchFacadeDefaultFTS5CJKRecordStatesAndFrontierCursor(t *testing.T) {
 				ApplicabilityContext: &ApplicabilityContextInput{
 					Current: model.ConstraintState{
 						Bindings: []model.ConstraintBinding{
-							{Field: model.FieldToolchain, Value: model.TextValue("go-linux")},
+							{Field: model.FieldPhase, Value: model.TextValue("go-linux")},
 						},
 					},
 				},

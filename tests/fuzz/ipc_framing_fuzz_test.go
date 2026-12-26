@@ -177,8 +177,6 @@ func FuzzIPCFraming(f *testing.F) {
 			}
 			r := env.Response.Response
 			switch r.Kind {
-			case ipc.ResponseMcpReturned:
-				return true
 			case ipc.ResponseHealth:
 				return r.Health != nil && r.Health.Mode.Valid() && (r.Health.HostCanary == nil || r.Health.HostCanary.Status.Valid())
 			case ipc.ResponseConfigReload:

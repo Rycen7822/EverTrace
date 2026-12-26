@@ -225,7 +225,7 @@ func TestSessionEpisodesWebUISuppressesForgottenObservations(t *testing.T) {
 		legDig := model.SemanticDigest{
 			SemanticDigestID:   model.SemanticDigestID(legHideID),
 			Status:             model.DigestStatusLLMEnriched,
-			Trigger:            model.DigestTriggerSourceMessages,
+			Trigger:            model.DigestTriggerEpisodeFinal,
 			FromWatermark:      0,
 			ToWatermark:        2,
 			CreatedAtUS:        started + 5000,
