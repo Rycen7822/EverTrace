@@ -12,8 +12,6 @@ import (
 	"time"
 
 	"evertrace/internal/adapter/agy"
-	"evertrace/internal/adapter/codex"
-	"evertrace/internal/adapter/pi"
 	"evertrace/internal/config"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
@@ -293,19 +291,14 @@ func runDoctorHostRefresh(
 		return res, isAgy, err
 	}
 
-	if !hasHome || home == "" {
-		return ipc.HostCanaryDiagnostic{}, false, errors.New("Host home unavailable")
-	}
-	codexHome, _ := d.lookupEnv("CODEX_HOME")
-	piAgentDir, _ := d.lookupEnv("PI_CODING_AGENT_DIR")
-	homes, err := ResolveHostHomes(home, codexHome, piAgentDir, agyHome)
+	homes, err := resolveCLIHostHomes(d.lookupEnv, "Host home unavailable")
 	if err != nil {
 		return ipc.HostCanaryDiagnostic{}, false, err
 	}
 	target := resolveRefreshTarget(ctx, refresh.Host, refresh.Executable, dataDir, selectedConfig, homes)
 	isAgy := target == HostAgy
 	explainHostCheck(d.stderr, isAgy)
-	hostConfig, err := target.ConfigPath(homes)
+	hostConfig, err := hostConfigPath(target, homes)
 	if err != nil {
 		return ipc.HostCanaryDiagnostic{}, isAgy, err
 	}
@@ -338,38 +331,23 @@ func resolveRefreshTarget(
 }
 
 func targetMatchesInstalledExecutable(target HostTarget, executable, dataDir, configPath string, homes HostHomeRoots) bool {
-	hostCfg, err := target.ConfigPath(homes)
+	hostCfg, err := hostConfigPath(target, homes)
 	if err != nil {
 		return false
 	}
-	var installedExe string
-	switch target {
-	case HostCodex:
-		info, err := codex.InstalledWiringTargets(dataDir, configPath, hostCfg)
-		if err != nil || info.HostExecutable == "" {
-			return false
-		}
-		installedExe = info.HostExecutable
-	case HostPi:
-		info, err := pi.VerifyWiringDetailed(dataDir, configPath, hostCfg)
-		if err != nil || info.HostExecutable == "" {
-			return false
-		}
-		installedExe = info.HostExecutable
-	case HostAgy:
-		info, err := agy.InstalledWiringTargets(dataDir, configPath, hostCfg)
-		if err != nil || info.HostExecutable == "" {
-			return false
-		}
-		installedExe = info.HostExecutable
-	default:
+	adp := installAdapterFor(target)
+	if adp == nil {
 		return false
 	}
-	if installedExe == executable {
+	targets, err := adp.VerifyWiring(dataDir, configPath, hostCfg)
+	if err != nil || targets.HostExecutable == "" {
+		return false
+	}
+	if targets.HostExecutable == executable {
 		return true
 	}
 	if target == HostAgy {
-		return agy.IsManagedLanguageServerMatch(installedExe, executable, uint32(os.Geteuid()))
+		return agy.IsManagedLanguageServerMatch(targets.HostExecutable, executable, uint32(os.Geteuid()))
 	}
 	return false
 }

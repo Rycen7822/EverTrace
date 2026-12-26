@@ -249,7 +249,7 @@ func TestMultiHostCoexistenceAndSharedServicePreservation(t *testing.T) {
 	if _, err := InstallHostOffline(ctx, fx.env, HostPi, fx.piExe); err != nil {
 		t.Fatal(err)
 	}
-	piCfg, _ := HostPi.ConfigPath(fx.env.Homes)
+	piCfg, _ := hostConfigPath(HostPi, fx.env.Homes)
 	rawPi, err := os.ReadFile(piCfg)
 	if err != nil {
 		t.Fatal(err)
@@ -295,7 +295,7 @@ func TestMultiHostCoexistenceAndSharedServicePreservation(t *testing.T) {
 	if _, err := InstallHostOffline(ctx, fx.env, HostPi, fx.piExe); err != nil {
 		t.Fatal(err)
 	}
-	codexCfg, _ := HostCodex.ConfigPath(fx.env.Homes)
+	codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
 	if err := os.WriteFile(codexCfg, []byte("model = \"gpt-5\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -372,7 +372,7 @@ func TestFailedSystemdUnitRollbackNeverRestartsAndPreservesConcurrentEdit(t *tes
 		if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err != nil {
 			t.Fatalf("initial install: %v", err)
 		}
-		codexCfg, _ := HostCodex.ConfigPath(fx.env.Homes)
+		codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
 		installedCfg, err := os.ReadFile(codexCfg)
 		if err != nil {
 			t.Fatal(err)
@@ -426,7 +426,7 @@ func TestFailedSystemdUnitRollbackNeverRestartsAndPreservesConcurrentEdit(t *tes
 		for _, concurrent := range []bool{false, true} {
 			fx := makeInstallFixture(t)
 			fx.env.Systemctl = filepath.Join(fx.root, "bin", "systemctl")
-			codexCfg, _ := HostCodex.ConfigPath(fx.env.Homes)
+			codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
 			if err := os.WriteFile(codexCfg, []byte("# original\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -468,7 +468,7 @@ func TestFailedSystemdUnitRollbackNeverRestartsAndPreservesConcurrentEdit(t *tes
 		// Concurrent edit during `systemctl show` before write must abort without writing!
 		fx := makeInstallFixture(t)
 		fx.env.Systemctl = filepath.Join(fx.root, "bin", "systemctl")
-		codexCfg, _ := HostCodex.ConfigPath(fx.env.Homes)
+		codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
 		if err := os.WriteFile(codexCfg, []byte("# before\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -489,7 +489,7 @@ func TestFailedSystemdUnitRollbackNeverRestartsAndPreservesConcurrentEdit(t *tes
 	t.Run("unsupported_host_and_bounded_service_probe", func(t *testing.T) {
 		fx := makeInstallFixture(t)
 		writeExecScript(t, fx.codexExe, "#!/bin/sh\necho unsupported\n", 0o700)
-		codexCfg, _ := HostCodex.ConfigPath(fx.env.Homes)
+		codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
 		if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err == nil {
 			t.Fatal("expected unsupported host failure")
 		}
@@ -508,7 +508,7 @@ func TestFailedSystemdUnitRollbackNeverRestartsAndPreservesConcurrentEdit(t *tes
 		if time.Since(started) > 6*time.Second {
 			t.Fatalf("service probe did not enforce 3s bound: took %v", time.Since(started))
 		}
-		codexCfg2, _ := HostCodex.ConfigPath(fx2.env.Homes)
+		codexCfg2, _ := hostConfigPath(HostCodex, fx2.env.Homes)
 		if _, err := os.Lstat(codexCfg2); !os.IsNotExist(err) {
 			t.Fatal("hanging systemctl must not publish host_config")
 		}

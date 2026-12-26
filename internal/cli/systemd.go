@@ -7,8 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,7 +14,6 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	"evertrace/internal/adapter/codex"
 	"evertrace/internal/security"
 
 	"golang.org/x/sys/unix"
@@ -168,7 +165,7 @@ func ProbeUserService(ctx context.Context, systemctlPath, unitPath string, unitE
 		}
 		return false, nil, adapter.ErrInstallIO
 	}
-	if _, err := codex.PackageMetadata(systemctlPath); err != nil {
+	if _, err := adapter.ValidatePackageBinary(systemctlPath); err != nil {
 		return false, nil, err
 	}
 
@@ -223,81 +220,19 @@ func requireUserService(ctx context.Context, systemctlPath string, args ...strin
 }
 
 func runUserSystemctl(ctx context.Context, systemctlPath string, args ...string) (int, string, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	runCtx, cancel := context.WithTimeout(ctx, systemdCommandTimeout)
-	defer cancel()
-
 	fullArgs := append([]string{"--user"}, args...)
-	cmd := exec.CommandContext(runCtx, systemctlPath, fullArgs...)
-	cmd.Stdin = nil
-	cmd.Stderr = io.Discard
-	cmd.WaitDelay = 200 * time.Millisecond
-
-	stdoutPipe, err := cmd.StdoutPipe()
+	code, data, err := runBoundedStdoutCommand(ctx, systemctlPath, fullArgs, false, systemdCommandTimeout, systemdMaxOutputBytes)
 	if err != nil {
-		return -1, "", adapter.ErrInstallIO
-	}
-	if err := cmd.Start(); err != nil {
-		return -1, "", adapter.ErrInstallIO
-	}
-
-	type readRes struct {
-		data []byte
-		err  error
-	}
-	readDone := make(chan readRes, 1)
-	go func() {
-		data, rErr := io.ReadAll(io.LimitReader(stdoutPipe, systemdMaxOutputBytes+1))
-		readDone <- readRes{data: data, err: rErr}
-	}()
-
-	var res readRes
-	select {
-	case res = <-readDone:
-	case <-runCtx.Done():
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-		<-readDone
-		return -1, "", adapter.ErrInstallResourceExhausted
-	}
-
-	if len(res.data) > systemdMaxOutputBytes {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-		return -1, "", adapter.ErrInstallResourceExhausted
-	}
-	if res.err != nil {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-		if runCtx.Err() != nil {
+		switch {
+		case errors.Is(err, errBoundedCmdTimeout), errors.Is(err, errBoundedCmdOverflow):
 			return -1, "", adapter.ErrInstallResourceExhausted
+		case errors.Is(err, errBoundedCmdInvalidUTF8):
+			return -1, "", adapter.ErrInstallInvalidType
+		default:
+			return -1, "", adapter.ErrInstallIO
 		}
-		return -1, "", adapter.ErrInstallIO
 	}
-
-	waitErr := cmd.Wait()
-	if runCtx.Err() != nil {
-		return -1, "", adapter.ErrInstallResourceExhausted
-	}
-	if !utf8.Valid(res.data) {
-		return -1, "", adapter.ErrInstallInvalidType
-	}
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			return exitErr.ExitCode(), string(res.data), nil
-		}
-		return -1, "", adapter.ErrInstallIO
-	}
-	return 0, string(res.data), nil
+	return code, string(data), nil
 }
 
 // ManagedTransactionSpec configures ExecuteManagedTransaction.
@@ -349,7 +284,7 @@ func ExecuteManagedTransaction(
 		if !spec.Uninstall {
 			stage = "package assets"
 			for _, bin := range []string{spec.CLIPath, spec.MCPPath, spec.DaemonPath, spec.HookPath} {
-				if _, err := codex.PackageMetadata(bin); err != nil {
+				if _, err := adapter.ValidatePackageBinary(bin); err != nil {
 					return nil, err
 				}
 			}

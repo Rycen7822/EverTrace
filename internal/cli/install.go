@@ -17,63 +17,45 @@ import (
 	"evertrace/internal/adapter/pi"
 	"evertrace/internal/config"
 	"evertrace/internal/hostwire"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/ipc"
+	"evertrace/internal/recovery"
 	"evertrace/internal/store"
 
 	"golang.org/x/sys/unix"
 )
 
-// HostHomeRoots holds resolved per-host configuration directories.
-type HostHomeRoots struct {
-	CodexHome       string
-	PiAgentDir      string
-	GeminiConfigDir string
-	GeminiConfigErr error
+// HostHomeRoots aliases adapter.HostHomeRoots for per-host config directories.
+type HostHomeRoots = adapter.HostHomeRoots
+
+func resolveCLIHostHomes(lookupEnv func(string) (string, bool), missingHomeMsg string) (HostHomeRoots, error) {
+	home, ok := lookupEnv("HOME")
+	if !ok || home == "" {
+		return HostHomeRoots{}, errors.New(missingHomeMsg)
+	}
+	homes := adapter.ResolveHostHomes(lookupEnv)
+	if homes.CodexHomeErr != nil {
+		return HostHomeRoots{}, homes.CodexHomeErr
+	}
+	if homes.PiAgentDirErr != nil {
+		return HostHomeRoots{}, homes.PiAgentDirErr
+	}
+	return homes, nil
 }
 
-// ResolveHostHomes computes absolute Codex, Pi, and Antigravity home roots from
-// HOME and optional host environment overrides.
-func ResolveHostHomes(home, codexHomeEnv, piAgentDirEnv, agyHomeEnv string) (HostHomeRoots, error) {
-	if home == "" {
-		return HostHomeRoots{}, errors.New("HOME unavailable")
+func installAdapterFor(h adapter.HostKind) adapter.InstallAdapter {
+	switch h {
+	case adapter.HostCodex:
+		return codex.New()
+	case adapter.HostPi:
+		return pi.New()
+	case adapter.HostAgy:
+		return agy.New()
+	default:
+		return nil
 	}
-	var codexHome string
-	if codexHomeEnv != "" {
-		p, err := absPath(codexHomeEnv)
-		if err != nil {
-			return HostHomeRoots{}, err
-		}
-		codexHome = p
-	} else {
-		p, err := absPath(filepath.Join(home, ".codex"))
-		if err != nil {
-			return HostHomeRoots{}, err
-		}
-		codexHome = p
-	}
-
-	piAgentDir, err := pi.DefaultAgentDir(home, piAgentDirEnv)
-	if err != nil {
-		return HostHomeRoots{}, err
-	}
-
-	var geminiConfigDir string
-	geminiDir, geminiErr := agy.GeminiDirFromEnv(home, agyHomeEnv)
-	if geminiErr == nil {
-		geminiConfigDir = filepath.Join(geminiDir, "config")
-	}
-
-	return HostHomeRoots{
-		CodexHome:       codexHome,
-		PiAgentDir:      piAgentDir,
-		GeminiConfigDir: geminiConfigDir,
-		GeminiConfigErr: geminiErr,
-	}, nil
 }
 
-// ConfigPath returns the host's managed configuration file path.
-func (h HostTarget) ConfigPath(homes HostHomeRoots) (string, error) {
+func hostConfigPath(h adapter.HostKind, homes HostHomeRoots) (string, error) {
 	switch h {
 	case HostCodex:
 		return filepath.Join(homes.CodexHome, "config.toml"), nil
@@ -89,7 +71,7 @@ func (h HostTarget) ConfigPath(homes HostHomeRoots) (string, error) {
 	}
 }
 
-func (h HostTarget) hookInstallNote() string {
+func hookInstallNote(h adapter.HostKind) string {
 	switch h {
 	case HostCodex:
 		return "wired_unobserved; review /hooks trust"
@@ -102,7 +84,7 @@ func (h HostTarget) hookInstallNote() string {
 	}
 }
 
-func (h HostTarget) probeHost(ctx context.Context, executable string, homes HostHomeRoots) bool {
+func probeHost(ctx context.Context, h adapter.HostKind, executable string, homes HostHomeRoots) bool {
 	switch h {
 	case HostCodex:
 		_, err := codex.ProbeInstallHost(ctx, executable, homes.CodexHome)
@@ -133,7 +115,7 @@ func DetectHostTarget(ctx context.Context, executable string, homes HostHomeRoot
 	}
 	var matched []HostTarget
 	for _, candidate := range []HostTarget{HostCodex, HostPi, HostAgy} {
-		if candidate.probeHost(ctx, executable, homes) {
+		if probeHost(ctx, candidate, executable, homes) {
 			matched = append(matched, candidate)
 		}
 	}
@@ -207,17 +189,11 @@ func HostInstallEnvFromDeps(cfgPath string, d *resolvedDeps) (*HostInstallEnv, e
 		return nil, statErr
 	}
 
-	home, ok := d.lookupEnv("HOME")
-	if !ok || home == "" {
-		return nil, errors.New("HOME unavailable")
-	}
-	codexHome, _ := d.lookupEnv("CODEX_HOME")
-	piAgentDir, _ := d.lookupEnv("PI_CODING_AGENT_DIR")
-	agyHome, _ := d.lookupEnv("EVERTRACE_AGY_HOME")
-	homes, err := ResolveHostHomes(home, codexHome, piAgentDir, agyHome)
+	homes, err := resolveCLIHostHomes(d.lookupEnv, "HOME unavailable")
 	if err != nil {
 		return nil, err
 	}
+	home, _ := d.lookupEnv("HOME")
 
 	xdgCfg, hasXdg := d.lookupEnv("XDG_CONFIG_HOME")
 	configBase := filepath.Join(home, ".config")
@@ -414,7 +390,7 @@ func executeHostTransaction(
 		return nil, &ManagedInstallError{Stage: "unit ownership", Cause: adapter.ErrInstallInvalidType}
 	}
 
-	hostCfgPath, err := target.ConfigPath(env.Homes)
+	hostCfgPath, err := hostConfigPath(target, env.Homes)
 	if err != nil {
 		return nil, &ManagedInstallError{Stage: "host config", Cause: err}
 	}
@@ -627,22 +603,23 @@ func executeHostTransaction(
 // (invalid env, bad permissions, symlink, corrupt config — forcing callers to
 // preserve evertraced.service fail-closed).
 func hostUsesSharedService(target HostTarget, env *HostInstallEnv) (bool, error) {
-	cfgPath, err := target.ConfigPath(env.Homes)
+	cfgPath, err := hostConfigPath(target, env.Homes)
 	if err != nil {
 		return false, err
 	}
+	adp := installAdapterFor(target)
+	if adp == nil {
+		return false, adapter.ErrInstallInvalidType
+	}
+	if _, err := adp.VerifyWiring(env.DataRoot, env.Config, cfgPath); err == nil {
+		return true, nil
+	}
 	switch target {
 	case HostCodex:
-		if _, err := codex.InstalledWiringTargets(env.DataRoot, env.Config, cfgPath); err == nil {
-			return true, nil
-		}
 		return probeHostFileUnwiredOrUnknown(cfgPath, func(raw []byte) bool {
 			return strings.Contains(string(raw), codex.OwnedWiringBegin)
 		})
 	case HostPi:
-		if _, err := pi.VerifyWiringDetailed(env.DataRoot, env.Config, cfgPath); err == nil {
-			return true, nil
-		}
 		// Disabled Pi entry (`"enabled": false`) still counts as present!
 		if _, err := pi.InspectMCPExposure(cfgPath); err == nil {
 			return true, nil
@@ -651,9 +628,6 @@ func hostUsesSharedService(target HostTarget, env *HostInstallEnv) (bool, error)
 			return bytes.Contains(raw, []byte(`"evertrace"`))
 		})
 	case HostAgy:
-		if _, err := agy.InstalledWiringTargets(env.DataRoot, env.Config, cfgPath); err == nil {
-			return true, nil
-		}
 		if agy.HasServiceManagedWiring(env.DataRoot, env.Config, cfgPath) {
 			return true, nil
 		}
@@ -715,7 +689,7 @@ func hostHasRemovableWiring(target HostTarget, env *HostInstallEnv) bool {
 	if used, err := hostUsesSharedService(target, env); err == nil && used {
 		return true
 	}
-	cfgPath, err := target.ConfigPath(env.Homes)
+	cfgPath, err := hostConfigPath(target, env.Homes)
 	if err != nil {
 		return false
 	}
@@ -794,43 +768,23 @@ func EnsureRuntimeSnapshot(dataRoot string, eff *config.EffectiveConfig) error {
 		return adapter.ErrInstallIO
 	}
 
-	cfg := eff.Config()
-	timeoutMs := cfg.Recovery.CaptureTimeout.Seconds() * 1000
-	if timeoutMs == 0 {
-		timeoutMs = 10_000
-	}
-	if timeoutMs > 120_000 {
+	budget := recovery.ClampRecoveryLimits(eff.Config().Recovery)
+	timeoutMs := uint32(budget.Timeout.Milliseconds())
+	if timeoutMs == 0 || timeoutMs > 120_000 {
 		timeoutMs = 120_000
-	}
-	maxBundle := uint64(cfg.Recovery.MaxBundleMiB) << 20
-	maxUntrackedTotal := uint64(cfg.Recovery.MaxUntrackedTotalMiB) << 20
-	maxUntrackedFile := uint64(cfg.Recovery.MaxUntrackedFileMiB) << 20
-	if maxUntrackedTotal > maxBundle {
-		maxUntrackedTotal = maxBundle
-	}
-	// config.Validate explicitly allows max_untracked_file_mib > max_untracked_total_mib,
-	// and a single file can never exceed the total untracked cap. Match
-	// daemon.captureBudgetFromConfig clamping so valid configs stay installable.
-	if maxUntrackedFile > maxUntrackedTotal {
-		maxUntrackedFile = maxUntrackedTotal
 	}
 	snap, err := hostwire.ForDataDir(
 		lock.DataDir(),
 		1,
-		hostwire.SpoolLimits{
-			HighWatermarkBytes: 64 << 20,
-			LowWatermarkBytes:  16 << 20,
-			MaxMainFiles:       64,
-			EmergencySlots:     4,
-		},
+		hostwire.DefaultSpoolLimits(),
 		hostwire.RecoverySnapshotSettings{
 			Gate:                   hostwire.RecoveryGateDisabled,
-			PreflightTimeoutMs:     uint32(timeoutMs),
+			PreflightTimeoutMs:     timeoutMs,
 			EffectiveConfigHash:    eff.Hash(),
-			ClassifierRevision:     hwcodex.RecoveryClassifierRevision,
-			MaxBundleBytes:         maxBundle,
-			MaxUntrackedFileBytes:  maxUntrackedFile,
-			MaxUntrackedTotalBytes: maxUntrackedTotal,
+			ClassifierRevision:     recovery.RecoveryClassifierRevision,
+			MaxBundleBytes:         uint64(budget.MaxBundleBytes),
+			MaxUntrackedFileBytes:  uint64(budget.MaxUntrackedFileBytes),
+			MaxUntrackedTotalBytes: uint64(budget.MaxUntrackedTotalBytes),
 			RecallCueGate:          hostwire.RecallCueGateDisabled,
 		},
 	)
@@ -871,7 +825,7 @@ func runInstall(
 		d.stdout,
 		"install: host=%s hook=%s systemd_available=%t\n",
 		target,
-		target.hookInstallNote(),
+		hookInstallNote(target),
 		result.ServiceAvailable,
 	)
 	if !result.ServiceAvailable {
@@ -896,7 +850,7 @@ func runInstall(
 		fmt.Fprintln(d.stdout, "host_canary=not_run: daemon unavailable; installation preserved")
 		return nil
 	}
-	hostCfg, err := target.ConfigPath(envLayout.Homes)
+	hostCfg, err := hostConfigPath(target, envLayout.Homes)
 	if err != nil {
 		fmt.Fprintf(d.stdout, "host_canary=unavailable: %v; installation preserved\n", err)
 		return nil

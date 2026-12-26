@@ -18,6 +18,7 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 
+	"evertrace/internal/config"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
 )
@@ -114,6 +115,37 @@ func DefaultCaptureBudget() CaptureBudget {
 		MaxUntrackedFiles:      MaxUntrackedFiles,
 		Timeout:                DefaultCaptureTimeout,
 	}
+}
+
+// ClampRecoveryLimits converts a RecoveryConfig into a validated CaptureBudget,
+// falling back to DefaultCaptureBudget() for unset fields and clamping
+// MaxUntrackedTotalBytes <= MaxBundleBytes and MaxUntrackedFileBytes <= MaxUntrackedTotalBytes.
+func ClampRecoveryLimits(rc config.RecoveryConfig) CaptureBudget {
+	b := DefaultCaptureBudget()
+	if rc.CaptureTimeout.Duration() > 0 {
+		b.Timeout = rc.CaptureTimeout.Duration()
+	}
+	if rc.MaxBundleMiB > 0 {
+		b.MaxBundleBytes = int64(rc.MaxBundleMiB) << 20
+	}
+	if rc.MaxUntrackedFileMiB > 0 {
+		b.MaxUntrackedFileBytes = int64(rc.MaxUntrackedFileMiB) << 20
+	}
+	if rc.MaxUntrackedTotalMiB > 0 {
+		b.MaxUntrackedTotalBytes = int64(rc.MaxUntrackedTotalMiB) << 20
+	}
+	if b.MaxUntrackedTotalBytes > b.MaxBundleBytes {
+		b.MaxUntrackedTotalBytes = b.MaxBundleBytes
+	}
+	// config.Validate allows max_untracked_file_mib > max_untracked_total_mib,
+	// and a single file can never exceed the total untracked cap.
+	if b.MaxUntrackedFileBytes > b.MaxUntrackedTotalBytes {
+		b.MaxUntrackedFileBytes = b.MaxUntrackedTotalBytes
+	}
+	if err := b.Validate(); err != nil {
+		return DefaultCaptureBudget()
+	}
+	return b
 }
 
 func (b CaptureBudget) Validate() error {

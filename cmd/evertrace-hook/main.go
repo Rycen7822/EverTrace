@@ -15,7 +15,6 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"evertrace/internal/buildinfo"
@@ -242,16 +241,9 @@ func probeOversizedPayloadReader(
 	r io.Reader,
 	maxBytes int64,
 ) (agy.TopLevelEventProbe, codex.OversizedNativeFields, bool) {
-	const (
-		maxSmallFieldRaw = 128
-		maxIDFieldRaw    = 4096
-		maxPathFieldRaw  = 32768
-		invalidSentinel  = "\x00"
-	)
 	var (
-		agyProbe      agy.TopLevelEventProbe
-		native        codex.OversizedNativeFields
-		nativeInvalid bool
+		agyProbe    agy.TopLevelEventProbe
+		nativeProbe = codex.OversizedNativeProbe{ContinueOnInvalid: true}
 	)
 	outcome := jsonscan.ScanTopLevelObjectStream(
 		r,
@@ -263,204 +255,11 @@ func probeOversizedPayloadReader(
 			if step, consumed := agyProbe.ScanField(key, false, stream); consumed {
 				return step
 			}
-			switch key {
-			case "input_version":
-				native.HasInputVersion = true
-				return stream.SkipFieldValue()
-			case "host_kind":
-				c, ok := stream.PeekByte()
-				if !ok {
-					return jsonscan.StepStop
-				}
-				if c != '"' {
-					nativeInvalid = true
-					return stream.SkipFieldValue()
-				}
-				val, st := stream.ReadOptString(maxSmallFieldRaw)
-				switch st {
-				case jsonscan.StreamFieldTruncated:
-					return jsonscan.StepStop
-				case jsonscan.StreamFieldTooLong:
-					nativeInvalid = true
-					return jsonscan.StepContinue
-				case jsonscan.StreamFieldString:
-					hk := codex.NativeHostKind(val)
-					if !hk.Valid() {
-						nativeInvalid = true
-						return jsonscan.StepContinue
-					}
-					native.HostKind = hk
-					native.HasHostKind = true
-					return jsonscan.StepContinue
-				default:
-					return jsonscan.StepAbort
-				}
-			case "hook_event_name":
-				c, ok := stream.PeekByte()
-				if !ok {
-					return jsonscan.StepStop
-				}
-				if c != '"' {
-					nativeInvalid = true
-					return stream.SkipFieldValue()
-				}
-				val, st := stream.ReadOptString(maxSmallFieldRaw)
-				switch st {
-				case jsonscan.StreamFieldTruncated:
-					return jsonscan.StepStop
-				case jsonscan.StreamFieldTooLong:
-					nativeInvalid = true
-					return jsonscan.StepContinue
-				case jsonscan.StreamFieldString:
-					if val == string(codex.EventPreToolUse) {
-						native.SawPreToolUse = true
-					}
-					if native.HasHookEventName {
-						native.HookEventConflict = true
-					}
-					native.HookEventName = val
-					native.HasHookEventName = true
-					return jsonscan.StepContinue
-				default:
-					return jsonscan.StepAbort
-				}
-			case "session_id":
-				return scanOversizedReqString(stream, maxIDFieldRaw, &native.SessionID, &nativeInvalid)
-			case "transcript_path":
-				c, ok := stream.PeekByte()
-				if !ok {
-					return jsonscan.StepStop
-				}
-				if c != '"' && c != 'n' {
-					nativeInvalid = true
-					return stream.SkipFieldValue()
-				}
-				val, st := stream.ReadOptString(maxPathFieldRaw)
-				switch st {
-				case jsonscan.StreamFieldTruncated:
-					return jsonscan.StepStop
-				case jsonscan.StreamFieldNull:
-					native.TranscriptPath = nil
-					return jsonscan.StepContinue
-				case jsonscan.StreamFieldTooLong:
-					bad := invalidSentinel
-					native.TranscriptPath = &bad
-					return jsonscan.StepContinue
-				case jsonscan.StreamFieldString:
-					v := val
-					native.TranscriptPath = &v
-					return jsonscan.StepContinue
-				default:
-					return jsonscan.StepAbort
-				}
-			case "agent_id":
-				c, ok := stream.PeekByte()
-				if !ok {
-					return jsonscan.StepStop
-				}
-				if c != '"' && c != 'n' {
-					return stream.SkipFieldValue()
-				}
-				val, st := stream.ReadOptString(maxIDFieldRaw)
-				switch st {
-				case jsonscan.StreamFieldTruncated:
-					return jsonscan.StepStop
-				case jsonscan.StreamFieldNull:
-					native.AgentID = nil
-					return jsonscan.StepContinue
-				case jsonscan.StreamFieldTooLong:
-					bad := invalidSentinel
-					native.AgentID = &bad
-					return jsonscan.StepContinue
-				case jsonscan.StreamFieldString:
-					v := val
-					native.AgentID = &v
-					return jsonscan.StepContinue
-				default:
-					return jsonscan.StepAbort
-				}
-			case "cwd":
-				return scanOversizedReqString(stream, maxPathFieldRaw, &native.Cwd, &nativeInvalid)
-			case "tool_name":
-				c, ok := stream.PeekByte()
-				if !ok {
-					return jsonscan.StepStop
-				}
-				if c != '"' {
-					nativeInvalid = true
-					return stream.SkipFieldValue()
-				}
-				val, st := stream.ReadOptString(maxIDFieldRaw)
-				switch st {
-				case jsonscan.StreamFieldTruncated:
-					return jsonscan.StepStop
-				case jsonscan.StreamFieldTooLong:
-					if native.HasToolName {
-						native.ToolNameConflict = true
-					}
-					native.HasToolName = true
-					native.ToolName = ""
-					return jsonscan.StepContinue
-				case jsonscan.StreamFieldString:
-					if val == codex.EvertraceToolName {
-						native.SawEvertraceTool = true
-					}
-					if native.HasToolName {
-						native.ToolNameConflict = true
-					}
-					native.HasToolName = true
-					native.ToolName = val
-					return jsonscan.StepContinue
-				default:
-					return jsonscan.StepAbort
-				}
-			case "source":
-				return scanOversizedReqString(stream, maxSmallFieldRaw, &native.Source, &nativeInvalid)
-			case "tool_input":
-				native.HasToolInput = true
-				return stream.SkipFieldValue()
-			case "tool_response":
-				native.HasToolResponse = true
-				return stream.SkipFieldValue()
-			default:
-				return stream.SkipFieldValue()
-			}
+			return nativeProbe.ScanField(key, false, stream)
 		},
 	)
-	if outcome == jsonscan.ScanMalformed || nativeInvalid {
-		return agyProbe, codex.OversizedNativeFields{}, false
-	}
-	native.Truncated = outcome != jsonscan.ScanClosed
-	return agyProbe, native, true
-}
-
-func scanOversizedReqString(
-	stream *jsonscan.TopLevelStream,
-	maxRaw int,
-	dst *string,
-	nativeInvalid *bool,
-) jsonscan.FieldStep {
-	c, ok := stream.PeekByte()
-	if !ok {
-		return jsonscan.StepStop
-	}
-	if c != '"' {
-		*nativeInvalid = true
-		return stream.SkipFieldValue()
-	}
-	val, st := stream.ReadOptString(maxRaw)
-	switch st {
-	case jsonscan.StreamFieldTruncated:
-		return jsonscan.StepStop
-	case jsonscan.StreamFieldTooLong:
-		*dst = ""
-		return jsonscan.StepContinue
-	case jsonscan.StreamFieldString:
-		*dst = val
-		return jsonscan.StepContinue
-	default:
-		return jsonscan.StepAbort
-	}
+	fields, ok := nativeProbe.Fields(outcome)
+	return agyProbe, fields, ok
 }
 
 func dispatchOversizedNativeFields(
@@ -473,7 +272,7 @@ func dispatchOversizedNativeFields(
 	if fields.HasHostKind {
 		hostKind = fields.HostKind
 	}
-	sessionOK := validOversizedText(fields.SessionID, 512)
+	sessionOK := codex.ValidBoundedText(fields.SessionID, 512)
 
 	eventName := fields.HookEventName
 	if fields.HookEventConflict {
@@ -517,12 +316,12 @@ func dispatchOversizedNativeFields(
 		if !sessionOK {
 			return errors.New("missing oversized session_id")
 		}
-		if fields.TranscriptPath != nil && !validOversizedText(*fields.TranscriptPath, codex.MaxPathBytes) {
+		if fields.TranscriptPath != nil && !codex.ValidBoundedText(*fields.TranscriptPath, codex.MaxPathBytes) {
 			return errors.New("invalid oversized transcript_path")
 		}
 		var agentID *string
 		if eventName == "PostToolUse" || eventName == "UserPromptSubmit" {
-			if fields.AgentID != nil && !validOversizedText(*fields.AgentID, 512) {
+			if fields.AgentID != nil && !codex.ValidBoundedText(*fields.AgentID, 512) {
 				return errors.New("invalid oversized agent_id")
 			}
 			agentID = fields.AgentID
@@ -1111,32 +910,6 @@ func selectCodexRecallCue(
 	return matched, true
 }
 
-func toModelRecallCue(c hostwire.RecallCueSnapshot) (model.RecallCueSnapshot, error) {
-	laneID, err := model.ParseExecutionLaneID(c.ExecutionLaneID)
-	if err != nil {
-		return model.RecallCueSnapshot{}, err
-	}
-	attemptID, err := model.ParsePresentationAttemptID(c.PresentationAttemptID)
-	if err != nil {
-		return model.RecallCueSnapshot{}, err
-	}
-	m := model.RecallCueSnapshot{
-		SessionID:             c.SessionID,
-		ExecutionLaneID:       laneID,
-		HostLaneKey:           c.HostLaneKey,
-		AdapterManifestID:     c.AdapterManifestID,
-		RuntimeGeneration:     c.RuntimeGeneration,
-		RecallNeedHash:        [32]byte(c.RecallNeedHash),
-		PresentationAttemptID: attemptID,
-		ExpiresAtUS:           c.ExpiresAtUs,
-		Checksum:              [32]byte(c.Checksum),
-	}
-	if err := m.Validate(); err != nil {
-		return model.RecallCueSnapshot{}, err
-	}
-	return m, nil
-}
-
 func emitRecallBytes(out flushWriter, data []byte) ipc.PresentationAttemptState {
 	written := 0
 	for written < len(data) {
@@ -1227,7 +1000,7 @@ func dispatchCaptureInput(
 			input.AdapterManifestRef,
 			true,
 		); ok {
-			modelCue, err := toModelRecallCue(cue)
+			modelCue, err := ipc.FromHostwireCue(cue)
 			if err == nil {
 				remaining := recallCueTimeout - time.Since(started)
 				if remaining >= time.Millisecond {
@@ -1261,83 +1034,71 @@ func dispatchCapturePretoolRecovery(
 		return emitRecoveryBlock(hostKind, out, denyReasonInvalidTool)
 	}
 
+	var (
+		readOnly, isCmd, hasCwd bool
+		command, parsedCwd      string
+		truncReason             = denyReasonInvalidTool
+		cmdTruncReason          = denyReasonAgyCmdTrunc
+		cmdBudgetReason         = denyReasonAgyCmdBudget
+	)
 	if hostKind == codex.HostPi {
+		truncReason = denyReasonPiToolTrunc
+		cmdTruncReason = denyReasonPiBashTrunc
+		cmdBudgetReason = denyReasonPiBashBudget
 		parsed, ok := pi.ParsePretoolPayload(payload)
 		if !ok {
 			if extractPayloadToolName(obj, false) == "bash" {
-				return emitRecoveryBlock(codex.HostPi, out, denyReasonPiBashTrunc)
+				return emitRecoveryBlock(hostKind, out, denyReasonPiBashTrunc)
 			}
-			return emitRecoveryBlock(codex.HostPi, out, denyReasonInvalidTool)
+			return emitRecoveryBlock(hostKind, out, denyReasonInvalidTool)
 		}
-		if hasInvalidPayloadCwd(obj) {
-			return emitRecoveryBlock(codex.HostPi, out, denyReasonInvalidTool)
-		}
-		if parsed.Kind == pi.PretoolReadOnly {
-			return emitRecoveryAllow(codex.HostPi, out)
-		}
-		if payloadHasTruncatedToolInput(obj) {
-			reason := denyReasonPiToolTrunc
-			if parsed.Kind == pi.PretoolBash {
-				reason = denyReasonPiBashTrunc
+		readOnly = parsed.Kind == pi.PretoolReadOnly
+		isCmd = parsed.Kind == pi.PretoolBash
+		command, parsedCwd, hasCwd = parsed.Command, parsed.Cwd, parsed.HasCwd
+	} else {
+		parsed, ok := agy.ParsePretoolPayload(payload)
+		if !ok {
+			switch extractPayloadToolName(obj, true) {
+			case "run_command":
+				return emitRecoveryBlock(hostKind, out, denyReasonAgyCmdTrunc)
+			case "edit_file", "write_file":
+				return emitRecoveryBlock(hostKind, out, denyReasonAgyFileBad)
+			default:
+				return emitRecoveryBlock(hostKind, out, denyReasonInvalidTool)
 			}
-			return emitRecoveryBlock(codex.HostPi, out, reason)
 		}
-		if parsed.Kind == pi.PretoolBash && len(parsed.Command) > pi.MaxCommandBytes {
-			return emitRecoveryBlock(codex.HostPi, out, denyReasonPiBashBudget)
-		}
-		cwd, ok := resolveCapturePayloadCwd(obj, parsed.Cwd, parsed.HasCwd)
-		if !ok {
-			return emitRecoveryBlock(codex.HostPi, out, denyReasonInvalidTool)
-		}
-		if !recoveryCandidateMatches(codex.HostPi, snap, payload, cwd) {
-			return emitRecoveryAllow(codex.HostPi, out)
-		}
-		target, ok := extractRecoveryTargetHint(codex.HostPi, payload, cwd)
-		if !ok {
-			return emitRecoveryBlock(codex.HostPi, out, denyReasonInvalidTool)
-		}
-		return executeRecoveryBarrier(codex.HostPi, snap, target, started, out)
+		readOnly = parsed.Kind == agy.PretoolReadOnly
+		isCmd = parsed.Kind == agy.PretoolRunCommand
+		command, parsedCwd, hasCwd = parsed.Command, parsed.Cwd, parsed.HasCwd
 	}
 
-	parsed, ok := agy.ParsePretoolPayload(payload)
-	if !ok {
-		switch extractPayloadToolName(obj, true) {
-		case "run_command":
-			return emitRecoveryBlock(codex.HostAgy, out, denyReasonAgyCmdTrunc)
-		case "edit_file", "write_file":
-			return emitRecoveryBlock(codex.HostAgy, out, denyReasonAgyFileBad)
-		default:
-			return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
-		}
-	}
 	if hasInvalidPayloadCwd(obj) {
-		return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
+		return emitRecoveryBlock(hostKind, out, denyReasonInvalidTool)
 	}
-	if parsed.Kind == agy.PretoolReadOnly {
-		return emitRecoveryAllow(codex.HostAgy, out)
+	if readOnly {
+		return emitRecoveryAllow(hostKind, out)
 	}
 	if payloadHasTruncatedToolInput(obj) {
-		reason := denyReasonInvalidTool
-		if parsed.Kind == agy.PretoolRunCommand {
-			reason = denyReasonAgyCmdTrunc
+		if isCmd {
+			return emitRecoveryBlock(hostKind, out, cmdTruncReason)
 		}
-		return emitRecoveryBlock(codex.HostAgy, out, reason)
+		return emitRecoveryBlock(hostKind, out, truncReason)
 	}
-	if parsed.Kind == agy.PretoolRunCommand && len(parsed.Command) > pi.MaxCommandBytes {
-		return emitRecoveryBlock(codex.HostAgy, out, denyReasonAgyCmdBudget)
+	if isCmd && len(command) > pi.MaxCommandBytes {
+		return emitRecoveryBlock(hostKind, out, cmdBudgetReason)
 	}
-	cwd, ok := resolveCapturePayloadCwd(obj, parsed.Cwd, parsed.HasCwd)
+	cwd, ok := resolveCapturePayloadCwd(obj, parsedCwd, hasCwd)
 	if !ok {
-		return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
+		return emitRecoveryBlock(hostKind, out, denyReasonInvalidTool)
 	}
-	if !recoveryCandidateMatches(codex.HostAgy, snap, payload, cwd) {
-		return emitRecoveryAllow(codex.HostAgy, out)
+	if !recoveryCandidateMatches(hostKind, snap, payload, cwd) {
+		return emitRecoveryAllow(hostKind, out)
 	}
-	target, ok := extractRecoveryTargetHint(codex.HostAgy, payload, cwd)
+	target, ok := extractRecoveryTargetHint(hostKind, payload, cwd)
 	if !ok {
-		return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
+		return emitRecoveryBlock(hostKind, out, denyReasonInvalidTool)
 	}
-	return executeRecoveryBarrier(codex.HostAgy, snap, target, started, out)
+	return executeRecoveryBarrier(hostKind, snap, target, started, out)
 }
 
 func extractPayloadToolName(obj map[string]json.RawMessage, checkToolCall bool) string {
@@ -1395,16 +1156,4 @@ func payloadHasTruncatedToolInput(obj map[string]json.RawMessage) bool {
 		}
 	}
 	return false
-}
-
-func validOversizedText(value string, maxBytes int) bool {
-	if value == "" || len(value) > maxBytes || !utf8.ValidString(value) {
-		return false
-	}
-	for _, r := range value {
-		if unicode.IsControl(r) {
-			return false
-		}
-	}
-	return true
 }

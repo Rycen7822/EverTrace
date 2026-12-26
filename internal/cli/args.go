@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"evertrace/internal/adapter"
 	"evertrace/internal/config"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
@@ -51,34 +52,17 @@ const (
 	ModeMigrateV2
 )
 
-// HostTarget identifies a concrete installable host integration.
-type HostTarget string
+// HostTarget aliases adapter.HostKind for concrete installable host integrations.
+type HostTarget = adapter.HostKind
 
 const (
-	HostCodex HostTarget = "codex"
-	HostPi    HostTarget = "pi"
-	HostAgy   HostTarget = "agy"
+	HostCodex = adapter.HostCodex
+	HostPi    = adapter.HostPi
+	HostAgy   = adapter.HostAgy
 )
 
 // AllHostTargets lists all supported hosts in canonical inspection order.
-var AllHostTargets = [3]HostTarget{HostAgy, HostPi, HostCodex}
-
-// String returns the canonical CLI host name.
-func (h HostTarget) String() string { return string(h) }
-
-// RegisteredHostID returns the closed daemon host registry identifier.
-func (h HostTarget) RegisteredHostID() string {
-	switch h {
-	case HostCodex:
-		return "codex_installed"
-	case HostPi:
-		return "pi_installed"
-	case HostAgy:
-		return "agy_installed"
-	default:
-		return ""
-	}
-}
+var AllHostTargets = [3]adapter.HostKind{adapter.HostAgy, adapter.HostPi, adapter.HostCodex}
 
 // UninstallHostTarget identifies a host target for `--uninstall --host`.
 type UninstallHostTarget string

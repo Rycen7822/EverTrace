@@ -48,13 +48,6 @@ func (f *RecoveryMutationFence) TryAcquire(worktreeID model.WorktreeID) (func(),
 	}, nil
 }
 
-// BarrierService is the Layer 3 recovery barrier and supervised patch interface.
-type BarrierService interface {
-	EvaluateAndCapture(ctx context.Context, req RecoveryBarrierReq) (RecoveryBarrierResp, error)
-	ReconcilePendingOnStartup(ctx context.Context) (int, error)
-	ApplySupervisedPatch(ctx context.Context, req ApplyPatchReq) (ApplyPatchResult, error)
-}
-
 // RecoveryBarrierReq describes one pre-mutation capture request.
 type RecoveryBarrierReq struct {
 	RequestID          model.RecoveryCaptureRequestID

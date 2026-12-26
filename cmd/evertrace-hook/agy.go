@@ -106,7 +106,7 @@ func dispatchAgy(
 							if remaining < time.Millisecond {
 								break
 							}
-							modelCue, err := toModelRecallCue(cue)
+							modelCue, err := ipc.FromHostwireCue(cue)
 							if err != nil {
 								continue
 							}

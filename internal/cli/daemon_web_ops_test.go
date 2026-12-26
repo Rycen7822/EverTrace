@@ -742,21 +742,8 @@ func TestOfflineUpgradeCompactAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 	bRes, err := st.CreateBackup(context.Background(), store.BackupOptions{
-		SanitizeRuntimeSnapshot: func(raw []byte) ([]byte, error) {
-			s, err := hostwire.DecodeSnapshot(raw)
-			if err != nil {
-				return nil, err
-			}
-			san, err := s.SanitizedForBackup()
-			if err != nil {
-				return nil, err
-			}
-			return san.Encode()
-		},
-		ValidateRuntimeSnapshot: func(raw []byte) error {
-			_, err := hostwire.DecodeSnapshot(raw)
-			return err
-		},
+		SanitizeRuntimeSnapshot: hostwire.SanitizeSnapshotBytes,
+		ValidateRuntimeSnapshot: hostwire.ValidateSnapshotBytes,
 	})
 	if err != nil {
 		_ = st.Close()

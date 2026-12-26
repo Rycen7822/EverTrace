@@ -499,8 +499,6 @@ func TestSupervisedPatchApplyAndRedactedRefusal(t *testing.T) {
 }
 
 func TestBarrierFIFONoHangBudgetsAndZipBombGuard(t *testing.T) {
-	var _ BarrierService = (*RecoveryBarrierService)(nil)
-
 	repoDir, key := setupRecoveryRepo(t)
 	store := newMemBundleStore()
 	budget := DefaultCaptureBudget()

@@ -10,19 +10,23 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
-	"evertrace/internal/adapter/codex"
+	"evertrace/internal/adapter"
 	"evertrace/internal/buildinfo"
 	"evertrace/internal/codec"
+	"evertrace/internal/config"
+	"evertrace/internal/governance"
 	"evertrace/internal/hostwire"
 	"evertrace/internal/ipc"
 	"evertrace/internal/mcp"
 	"evertrace/internal/model"
+	"evertrace/internal/repo"
 	"evertrace/internal/store"
 
 	"golang.org/x/sys/unix"
@@ -47,34 +51,12 @@ type ExportRequest struct {
 // ExportRunner optionally overrides `--export` execution when wired via Deps.
 type ExportRunner func(ctx context.Context, req ExportRequest, stdout, stderr io.Writer) error
 
-// RestoreRequest supplies resolved offline restore inputs to an optional RestoreRunner.
-type RestoreRequest struct {
-	ConfigPath string
-	DataDir    string
-	BackupDir  string
-	HookBinary string
-	ConfigHash [32]byte
-}
-
-// RestoreRunner optionally overrides `--restore` execution.
-type RestoreRunner func(ctx context.Context, req RestoreRequest, stdout, stderr io.Writer) error
-
-// CompactRunner optionally overrides offline `--compact` execution.
-type CompactRunner func(ctx context.Context, dataDir string, stdout, stderr io.Writer) error
-
-// UpgradeRunner optionally overrides offline `--upgrade` execution.
-type UpgradeRunner func(ctx context.Context, dataDir string, stdout, stderr io.Writer) error
-
-// MCPRunner optionally overrides `--mcp` execution.
-type MCPRunner func(ctx context.Context, configPath string, locator *HostLocator, stdin io.Reader, stdout, stderr io.Writer) error
-
 // ExecFunc replaces the current process (or simulates exec in tests).
 // A nil error with non-zero exitCode propagates the child's exit code cleanly.
 type ExecFunc func(argv0 string, argv []string, envv []string) (int, error)
 
 // Deps injects external callbacks and OS boundaries into the CLI runner so
-// `internal/cli` compiles independently of Wave 2/4 packages and tests remain
-// completely hermetic.
+// tests remain completely hermetic.
 type Deps struct {
 	Stdin  io.Reader
 	Stdout io.Writer
@@ -93,10 +75,6 @@ type Deps struct {
 
 	MigrateRunner MigrateRunner
 	ExportRunner  ExportRunner
-	RestoreRunner RestoreRunner
-	CompactRunner CompactRunner
-	UpgradeRunner UpgradeRunner
-	MCPRunner     MCPRunner
 }
 
 type resolvedDeps struct {
@@ -115,10 +93,6 @@ type resolvedDeps struct {
 
 	migrateRunner MigrateRunner
 	exportRunner  ExportRunner
-	restoreRunner RestoreRunner
-	compactRunner CompactRunner
-	upgradeRunner UpgradeRunner
-	mcpRunner     MCPRunner
 }
 
 func resolveDeps(d Deps) *resolvedDeps {
@@ -137,10 +111,6 @@ func resolveDeps(d Deps) *resolvedDeps {
 		webConnectTimeout: d.WebConnectTimeout,
 		migrateRunner:     d.MigrateRunner,
 		exportRunner:      d.ExportRunner,
-		restoreRunner:     d.RestoreRunner,
-		compactRunner:     d.CompactRunner,
-		upgradeRunner:     d.UpgradeRunner,
-		mcpRunner:         d.MCPRunner,
 	}
 	if r.stdin == nil {
 		r.stdin = os.Stdin
@@ -193,17 +163,6 @@ func (e *exitCodeError) Error() string {
 }
 
 func (e *exitCodeError) Unwrap() error { return e.err }
-
-// Main runs the EverTrace CLI with default production dependencies and returns
-// the exact process exit code (0 on success, 1 on daemon child error, 2 on CLI
-// argument, config, probe, or operation failure).
-func Main(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return Run(context.Background(), args, Deps{
-		Stdin:  stdin,
-		Stdout: stdout,
-		Stderr: stderr,
-	})
-}
 
 // Run parses args and dispatches the selected CLI mode using deps.
 func Run(ctx context.Context, args []string, deps Deps) int {
@@ -282,45 +241,44 @@ func dispatch(ctx context.Context, a *Args, d *resolvedDeps) error {
 	}
 }
 
-// ProbeCompanionVersion validates that binaryPath is a regular non-symlink
-// executable with safe permissions (owner root/euid, mode&0o022 == 0,
-// mode&0o111 != 0) under non-symlink directories, then executes
-// `<binaryPath> --version` with a cleared environment, /dev/null stdin & stderr,
-// a 3-second hard timeout, and a 128-byte stdout cap, requiring exact match with
-// expectedLine after stripping trailing `\r`/`\n`.
-func ProbeCompanionVersion(ctx context.Context, binaryPath, expectedLine string) error {
-	return probeCompanionVersionWithTimeout(ctx, binaryPath, expectedLine, companionProbeTimeout)
-}
+var (
+	errBoundedCmdPipe        = errors.New("bounded stdout pipe unavailable")
+	errBoundedCmdStart       = errors.New("bounded command start failed")
+	errBoundedCmdTimeout     = errors.New("bounded command timed out")
+	errBoundedCmdOverflow    = errors.New("bounded command stdout overflow")
+	errBoundedCmdRead        = errors.New("bounded command stdout unreadable")
+	errBoundedCmdWait        = errors.New("bounded command wait failed")
+	errBoundedCmdInvalidUTF8 = errors.New("bounded command stdout not valid UTF-8")
+)
 
-func probeCompanionVersionWithTimeout(ctx context.Context, binaryPath, expectedLine string, timeout time.Duration) error {
-	probeFail := func(reason string) error {
-		return fmt.Errorf("package companion version check failed: %s", reason)
-	}
-	if _, err := codex.PackageMetadata(binaryPath); err != nil {
-		return probeFail("companion binary must be a regular non-symlink executable with safe permissions")
-	}
+func runBoundedStdoutCommand(
+	ctx context.Context,
+	exe string,
+	args []string,
+	clearEnv bool,
+	timeout time.Duration,
+	maxBytes int,
+) (int, []byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if timeout <= 0 {
-		timeout = companionProbeTimeout
-	}
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(probeCtx, binaryPath, "--version")
-	cmd.Env = []string{} // Strictly cleared environment (never inherits parent env).
-	cmd.Stdin = nil      // /dev/null
+	cmd := exec.CommandContext(runCtx, exe, args...)
+	if clearEnv {
+		cmd.Env = []string{} // Strictly cleared environment (never inherits parent env).
+	}
+	cmd.Stdin = nil
 	cmd.Stderr = io.Discard
-	// Ensure Wait kills child promptly on timeout without hanging on inherited pipes.
 	cmd.WaitDelay = 200 * time.Millisecond
 
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
-		return probeFail("no version output")
+		return -1, nil, fmt.Errorf("%w: %v", errBoundedCmdPipe, err)
 	}
 	if err := cmd.Start(); err != nil {
-		return probeFail(fmt.Sprintf("cannot execute (%v)", err))
+		return -1, nil, fmt.Errorf("%w: %v", errBoundedCmdStart, err)
 	}
 
 	type readRes struct {
@@ -329,51 +287,90 @@ func probeCompanionVersionWithTimeout(ctx context.Context, binaryPath, expectedL
 	}
 	readDone := make(chan readRes, 1)
 	go func() {
-		data, rErr := io.ReadAll(io.LimitReader(stdoutPipe, companionMaxStdoutBytes+1))
+		data, rErr := io.ReadAll(io.LimitReader(stdoutPipe, int64(maxBytes)+1))
 		readDone <- readRes{data: data, err: rErr}
 	}()
 
 	var res readRes
 	select {
 	case res = <-readDone:
-	case <-probeCtx.Done():
+	case <-runCtx.Done():
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		_ = cmd.Wait()
 		<-readDone
-		return probeFail("version probe exceeded 3 seconds")
+		return -1, nil, errBoundedCmdTimeout
 	}
 
-	if len(res.data) > companionMaxStdoutBytes {
+	if len(res.data) > maxBytes {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		_ = cmd.Wait()
-		return probeFail("version output exceeds 128 bytes")
+		return -1, nil, errBoundedCmdOverflow
 	}
 	if res.err != nil {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 		_ = cmd.Wait()
-		if probeCtx.Err() != nil {
-			return probeFail("version probe exceeded 3 seconds")
+		if runCtx.Err() != nil {
+			return -1, nil, errBoundedCmdTimeout
 		}
-		return probeFail("unreadable version output")
+		return -1, nil, fmt.Errorf("%w: %v", errBoundedCmdRead, res.err)
 	}
 
 	waitErr := cmd.Wait()
-	if probeCtx.Err() != nil {
-		return probeFail("version probe exceeded 3 seconds")
-	}
-	if waitErr != nil {
-		return probeFail("version probe failed")
+	if runCtx.Err() != nil {
+		return -1, nil, errBoundedCmdTimeout
 	}
 	if !utf8.Valid(res.data) {
-		return probeFail("version output is not UTF-8")
+		return -1, nil, errBoundedCmdInvalidUTF8
 	}
-	trimmed := strings.TrimRight(string(res.data), "\r\n")
+	if waitErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) {
+			return exitErr.ExitCode(), res.data, nil
+		}
+		return -1, nil, fmt.Errorf("%w: %v", errBoundedCmdWait, waitErr)
+	}
+	return 0, res.data, nil
+}
+
+func probeCompanionVersionWithTimeout(ctx context.Context, binaryPath, expectedLine string, timeout time.Duration) error {
+	probeFail := func(reason string) error {
+		return fmt.Errorf("package companion version check failed: %s", reason)
+	}
+	if _, err := adapter.ValidatePackageBinary(binaryPath); err != nil {
+		return probeFail("companion binary must be a regular non-symlink executable with safe permissions")
+	}
+	if timeout <= 0 {
+		timeout = companionProbeTimeout
+	}
+	code, data, err := runBoundedStdoutCommand(ctx, binaryPath, []string{"--version"}, true, timeout, companionMaxStdoutBytes)
+	if err != nil {
+		switch {
+		case errors.Is(err, errBoundedCmdPipe):
+			return probeFail("no version output")
+		case errors.Is(err, errBoundedCmdStart):
+			return probeFail(fmt.Sprintf("cannot execute (%v)", err))
+		case errors.Is(err, errBoundedCmdTimeout):
+			return probeFail("version probe exceeded 3 seconds")
+		case errors.Is(err, errBoundedCmdOverflow):
+			return probeFail("version output exceeds 128 bytes")
+		case errors.Is(err, errBoundedCmdRead):
+			return probeFail("unreadable version output")
+		case errors.Is(err, errBoundedCmdInvalidUTF8):
+			return probeFail("version output is not UTF-8")
+		default:
+			return probeFail("version probe failed")
+		}
+	}
+	if code != 0 {
+		return probeFail("version probe failed")
+	}
+	trimmed := strings.TrimRight(string(data), "\r\n")
 	if trimmed != expectedLine {
 		return probeFail(fmt.Sprintf("expected `%s`", expectedLine))
 	}
@@ -507,6 +504,26 @@ func runConfigReload(ctx context.Context, cfgPath, explicitSocket string, d *res
 	return nil
 }
 
+func resolveConfigAndDataDir(cfgPath string, d *resolvedDeps) (string, *config.EffectiveConfig, string, error) {
+	resolvedCfg, err := ResolveConfigPath(cfgPath, d.lookupEnv)
+	if err != nil {
+		return "", nil, "", err
+	}
+	absCfg, err := absPath(resolvedCfg)
+	if err != nil {
+		return "", nil, "", err
+	}
+	eff, _, err := LoadEffectiveConfig(absCfg, d.lookupEnv)
+	if err != nil {
+		return "", nil, "", err
+	}
+	dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
+	if err != nil {
+		return "", nil, "", err
+	}
+	return absCfg, eff, dataDir, nil
+}
+
 func daemonSocketFromConfig(cfgPath string, d *resolvedDeps) (string, string, error) {
 	eff, _, err := LoadEffectiveConfig(cfgPath, d.lookupEnv)
 	if err != nil {
@@ -517,6 +534,26 @@ func daemonSocketFromConfig(cfgPath string, d *resolvedDeps) (string, string, er
 		return "", "", err
 	}
 	return dataDir, filepath.Join(dataDir, ipc.SocketRelPath), nil
+}
+
+func readDaemonFrontier(ctx context.Context, client *ipc.LocalClient, unavailableMsg string) (uint64, error) {
+	stateResp, err := client.Call(ctx, model.NewRequestID(), ipc.Command{
+		Kind: ipc.CommandHumanGovernance,
+		HumanGovernance: &ipc.HumanGovernanceRequest{
+			Operation: ipc.HumanGovernanceRead,
+			Read:      &ipc.HumanReadRequest{Kind: ipc.HumanReadState},
+		},
+	})
+	if err != nil {
+		return 0, err
+	}
+	if stateResp.Kind != ipc.ResponseHumanGovernance ||
+		stateResp.HumanGovernance == nil ||
+		stateResp.HumanGovernance.Kind != ipc.HumanGovRespState ||
+		stateResp.HumanGovernance.State == nil {
+		return 0, errors.New(unavailableMsg)
+	}
+	return stateResp.HumanGovernance.State.Frontier, nil
 }
 
 func runBackup(ctx context.Context, cfgPath string, verifyJobID *model.JobID, d *resolvedDeps) error {
@@ -530,23 +567,10 @@ func runBackup(ctx context.Context, cfgPath string, verifyJobID *model.JobID, d 
 	}
 	defer client.Close()
 
-	stateResp, err := client.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandHumanGovernance,
-		HumanGovernance: &ipc.HumanGovernanceRequest{
-			Operation: ipc.HumanGovernanceRead,
-			Read:      &ipc.HumanReadRequest{Kind: ipc.HumanReadState},
-		},
-	})
+	frontier, err := readDaemonFrontier(ctx, client, "backup state unavailable; no job submitted")
 	if err != nil {
 		return err
 	}
-	if stateResp.Kind != ipc.ResponseHumanGovernance ||
-		stateResp.HumanGovernance == nil ||
-		stateResp.HumanGovernance.Kind != ipc.HumanGovRespState ||
-		stateResp.HumanGovernance.State == nil {
-		return errors.New("backup state unavailable; no job submitted")
-	}
-	frontier := stateResp.HumanGovernance.State.Frontier
 
 	action := &ipc.HumanActionRequest{Kind: ipc.HumanActionCreateBackup}
 	if verifyJobID != nil {
@@ -626,55 +650,85 @@ func runExport(ctx context.Context, cfgPath string, refs []string, d *resolvedDe
 		return errors.New("invalid export selection")
 	}
 
-	client, err := ipc.Connect(ctx, socketPath, d.buildVersion, ipc.ClientCLI, 35*time.Second)
+	// Online daemon path first: respects running single-writer daemon via UDS.
+	client, dialErr := ipc.Connect(ctx, socketPath, d.buildVersion, ipc.ClientCLI, 35*time.Second)
+	if dialErr == nil {
+		defer client.Close()
+		resp, err := client.Call(ctx, model.NewRequestID(), ipc.Command{
+			Kind:            ipc.CommandHumanGovernance,
+			HumanGovernance: req,
+		})
+		if err != nil {
+			return fmt.Errorf("export outcome unknown; inspect %s before retrying: %w", filepath.Join(dataDir, "exports"), err)
+		}
+		if resp.Kind != ipc.ResponseHumanGovernance ||
+			resp.HumanGovernance == nil ||
+			resp.HumanGovernance.Kind != ipc.HumanGovRespExport ||
+			resp.HumanGovernance.Export == nil {
+			return errors.New("export outcome unknown; inspect exports before retrying")
+		}
+		return writeExportResult(d.stdout, resp.HumanGovernance.Export)
+	}
+
+	// Offline fallback via internal/governance.OpsService ONLY when no daemon is
+	// listening on the socket AND a native SQLite store already exists at dataDir.
+	if !isDaemonUnavailableDialErr(dialErr) {
+		return dialErr
+	}
+	if _, statErr := os.Lstat(filepath.Join(dataDir, "store", "evertrace.sqlite")); statErr != nil {
+		return dialErr
+	}
+
+	eff, _, err := LoadEffectiveConfig(resolvedCfg, d.lookupEnv)
 	if err != nil {
 		return err
 	}
-	defer client.Close()
-
-	resp, err := client.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind:            ipc.CommandHumanGovernance,
-		HumanGovernance: req,
+	st, err := store.OpenWriter(dataDir)
+	if err != nil {
+		return err
+	}
+	svc, err := governance.NewOpsService(st, governance.OpsServiceOptions{
+		Config:        eff,
+		ReadAuthority: repo.NewRetainedAuthorityWithEnv(d.lookupEnv),
 	})
 	if err != nil {
-		return fmt.Errorf("export outcome unknown; inspect %s before retrying: %w", filepath.Join(dataDir, "exports"), err)
+		_ = st.Close()
+		return err
 	}
-	if resp.Kind != ipc.ResponseHumanGovernance ||
-		resp.HumanGovernance == nil ||
-		resp.HumanGovernance.Kind != ipc.HumanGovRespExport ||
-		resp.HumanGovernance.Export == nil {
-		return errors.New("export outcome unknown; inspect exports before retrying")
+
+	// CLI mode passes redactPath=false so result.Path retains the local export directory path.
+	res := svc.Export(ctx, []ipc.HumanExportSelection(sels), false)
+	closeErr := st.Close()
+	if err := writeExportResult(d.stdout, res); err != nil {
+		return err
 	}
-	raw, err := codec.MarshalCanonical(*resp.HumanGovernance.Export)
+	return closeErr
+}
+
+func writeExportResult(stdout io.Writer, res *ipc.HumanExportResult) error {
+	raw, err := codec.MarshalCanonical(*res)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(d.stdout, "%s\n", raw)
-	if resp.HumanGovernance.Export.Status == ipc.HumanExportPublished {
+	if _, err := fmt.Fprintf(stdout, "%s\n", raw); err != nil {
+		return err
+	}
+	if res.Status == ipc.HumanExportPublished {
 		return nil
 	}
 	return errors.New("export did not report durable publication; inspect the reported result before retrying")
 }
 
+func isDaemonUnavailableDialErr(err error) bool {
+	return errors.Is(err, os.ErrNotExist) ||
+		errors.Is(err, syscall.ENOENT) ||
+		errors.Is(err, syscall.ECONNREFUSED)
+}
+
 func runUpgrade(ctx context.Context, cfgPath string, d *resolvedDeps) error {
-	resolvedCfg, err := ResolveConfigPath(cfgPath, d.lookupEnv)
+	_, _, dataDir, err := resolveConfigAndDataDir(cfgPath, d)
 	if err != nil {
 		return err
-	}
-	absCfg, err := absPath(resolvedCfg)
-	if err != nil {
-		return err
-	}
-	eff, _, err := LoadEffectiveConfig(absCfg, d.lookupEnv)
-	if err != nil {
-		return err
-	}
-	dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
-	if err != nil {
-		return err
-	}
-	if d.upgradeRunner != nil {
-		return d.upgradeRunner(ctx, dataDir, d.stdout, d.stderr)
 	}
 
 	fmt.Fprintln(d.stdout, "scope=native_store")
@@ -719,24 +773,9 @@ func runUpgrade(ctx context.Context, cfgPath string, d *resolvedDeps) error {
 }
 
 func runCompact(ctx context.Context, cfgPath string, d *resolvedDeps) error {
-	resolvedCfg, err := ResolveConfigPath(cfgPath, d.lookupEnv)
+	_, _, dataDir, err := resolveConfigAndDataDir(cfgPath, d)
 	if err != nil {
 		return err
-	}
-	absCfg, err := absPath(resolvedCfg)
-	if err != nil {
-		return err
-	}
-	eff, _, err := LoadEffectiveConfig(absCfg, d.lookupEnv)
-	if err != nil {
-		return err
-	}
-	dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
-	if err != nil {
-		return err
-	}
-	if d.compactRunner != nil {
-		return d.compactRunner(ctx, dataDir, d.stdout, d.stderr)
 	}
 
 	dbPath := filepath.Join(dataDir, "store", "evertrace.sqlite")
@@ -767,11 +806,7 @@ func runCompact(ctx context.Context, cfgPath string, d *resolvedDeps) error {
 }
 
 func runRestore(ctx context.Context, cfgPath, backupPath string, d *resolvedDeps) error {
-	resolvedCfg, err := ResolveConfigPath(cfgPath, d.lookupEnv)
-	if err != nil {
-		return err
-	}
-	absCfg, err := absPath(resolvedCfg)
+	absCfg, _, dataDir, err := resolveConfigAndDataDir(cfgPath, d)
 	if err != nil {
 		return err
 	}
@@ -779,50 +814,20 @@ func runRestore(ctx context.Context, cfgPath, backupPath string, d *resolvedDeps
 	if err != nil {
 		return err
 	}
-	eff, _, err := LoadEffectiveConfig(absCfg, d.lookupEnv)
-	if err != nil {
-		return err
-	}
-	dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
-	if err != nil {
-		return err
-	}
 	hookPath, err := resolveSiblingBinary(d, "evertrace-hook")
 	if err != nil {
 		return fmt.Errorf("invalid installation directory: %w", err)
 	}
-	if _, err := codex.PackageMetadata(hookPath); err != nil {
+	if _, err := adapter.ValidatePackageBinary(hookPath); err != nil {
 		return fmt.Errorf("sibling evertrace-hook failed safety check: %w", err)
-	}
-	if d.restoreRunner != nil {
-		return d.restoreRunner(ctx, RestoreRequest{
-			ConfigPath: absCfg,
-			DataDir:    dataDir,
-			BackupDir:  absBackup,
-			HookBinary: hookPath,
-			ConfigHash: eff.Hash(),
-		}, d.stdout, d.stderr)
 	}
 
 	res, err := store.RestoreOffline(ctx, store.RestoreOfflineOptions{
-		DataDir:    dataDir,
-		BackupDir:  absBackup,
-		ConfigPath: absCfg,
-		SanitizeRuntimeSnapshot: func(raw []byte) ([]byte, error) {
-			snap, err := hostwire.DecodeSnapshot(raw)
-			if err != nil {
-				return nil, err
-			}
-			sanitized, err := snap.SanitizedForBackup()
-			if err != nil {
-				return nil, err
-			}
-			return sanitized.Encode()
-		},
-		ValidateRuntimeSnapshot: func(raw []byte) error {
-			_, err := hostwire.DecodeSnapshot(raw)
-			return err
-		},
+		DataDir:                 dataDir,
+		BackupDir:               absBackup,
+		ConfigPath:              absCfg,
+		SanitizeRuntimeSnapshot: hostwire.SanitizeSnapshotBytes,
+		ValidateRuntimeSnapshot: hostwire.ValidateSnapshotBytes,
 	})
 	if err != nil {
 		return err
@@ -831,10 +836,12 @@ func runRestore(ctx context.Context, cfgPath, backupPath string, d *resolvedDeps
 	return nil
 }
 
-func runMCP(ctx context.Context, cfgPath string, locator *HostLocator, d *resolvedDeps) error {
-	if d.mcpRunner != nil {
-		return d.mcpRunner(ctx, cfgPath, locator, d.stdin, d.stdout, d.stderr)
-	}
+func runMCP(ctx context.Context, cfgPath string, _ *HostLocator, d *resolvedDeps) error {
+	// Convert broken stdout pipe into EPIPE errors strictly inside --mcp
+	// (never leaking SIG_IGN across syscall.Exec in --daemon mode), so deferred
+	// UDS cleanup runs and McpReturned is never sent after a failed stdout flush.
+	signal.Ignore(syscall.SIGPIPE)
+
 	_, socketPath, err := daemonSocketFromConfig(cfgPath, d)
 	if err != nil {
 		return err
@@ -917,23 +924,10 @@ func runAdminRepository(ctx context.Context, cfgPath string, a *Args, d *resolve
 	}
 	defer client.Close()
 
-	stateResp, err := client.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandHumanGovernance,
-		HumanGovernance: &ipc.HumanGovernanceRequest{
-			Operation: ipc.HumanGovernanceRead,
-			Read:      &ipc.HumanReadRequest{Kind: ipc.HumanReadState},
-		},
-	})
+	frontier, err := readDaemonFrontier(ctx, client, "repository state unavailable")
 	if err != nil {
 		return err
 	}
-	if stateResp.Kind != ipc.ResponseHumanGovernance ||
-		stateResp.HumanGovernance == nil ||
-		stateResp.HumanGovernance.Kind != ipc.HumanGovRespState ||
-		stateResp.HumanGovernance.State == nil {
-		return errors.New("repository state unavailable")
-	}
-	frontier := stateResp.HumanGovernance.State.Frontier
 
 	actResp, err := client.Call(ctx, model.NewRequestID(), ipc.Command{
 		Kind: ipc.CommandHumanGovernance,

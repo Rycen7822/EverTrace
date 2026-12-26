@@ -4,30 +4,17 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log"
 	"log/slog"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strings"
-	"syscall"
-	"time"
 
 	"evertrace/internal/buildinfo"
 	"evertrace/internal/cli"
-	"evertrace/internal/codec"
-	"evertrace/internal/config"
-	"evertrace/internal/governance"
-	"evertrace/internal/ipc"
-	"evertrace/internal/mcp"
 	"evertrace/internal/migrate"
-	"evertrace/internal/model"
-	"evertrace/internal/repo"
-	"evertrace/internal/security"
-	"evertrace/internal/store"
 )
 
 func main() {
@@ -45,11 +32,9 @@ func run(ctx context.Context, args []string, deps cli.Deps) int {
 
 // newProductionDeps wires all real EverTrace v2 CLI dependencies:
 //   - MigrateRunner -> internal/migrate (read-only Rust v4-v8 -> Go v2)
-//   - ExportRunner  -> UDS daemon export with offline internal/governance.OpsService
-//     fallback retaining local result.Path in CLI mode
-//   - MCPRunner     -> internal/mcp stdio server with SIGPIPE->EPIPE safety
-//   - Built-in internal/cli modes -> all 3 host adapters (codex, pi, agy),
-//     store, config, ipc, hostwire, systemd, companion version probe, buildinfo.Version
+//   - Built-in internal/cli modes -> online+offline export, MCP stdio with
+//     SIGPIPE->EPIPE safety, all 3 host adapters (codex, pi, agy), store,
+//     config, ipc, hostwire, systemd, companion version probe, buildinfo.Version
 func newProductionDeps(stdin io.Reader, stdout, stderr io.Writer) cli.Deps {
 	return newProductionDepsWithEnv(stdin, stdout, stderr, buildinfo.Version, os.LookupEnv)
 }
@@ -75,26 +60,24 @@ func newProductionDepsWithEnv(
 		ExecutablePath: os.Executable,
 		BuildVersion:   buildVersion,
 		MigrateRunner:  runMigrateV2,
-		ExportRunner:   newExportRunner(buildVersion, lookupEnv),
-		MCPRunner:      newMCPRunner(buildVersion, lookupEnv),
 	}
 }
 
 func runMigrateV2(ctx context.Context, opts cli.MigrateOptions, stdout, stderr io.Writer) error {
-	sourceDir, err := absCleanPath(opts.SourceDir)
+	sourceDir, err := filepath.Abs(opts.SourceDir)
 	if err != nil {
 		return err
 	}
 	var targetDir string
 	if opts.TargetDir != "" {
-		targetDir, err = absCleanPath(opts.TargetDir)
+		targetDir, err = filepath.Abs(opts.TargetDir)
 		if err != nil {
 			return err
 		}
 	}
 	var reportJSONPath string
 	if opts.ReportJSONPath != "" {
-		reportJSONPath, err = absCleanPath(opts.ReportJSONPath)
+		reportJSONPath, err = filepath.Abs(opts.ReportJSONPath)
 		if err != nil {
 			return err
 		}
@@ -225,180 +208,4 @@ func printMigrationReport(stdout, stderr io.Writer, r *migrate.MigrationReport, 
 		fmt.Fprintf(stderr, "evertrace: warning: %s\n", w)
 	}
 	return nil
-}
-
-func newExportRunner(buildVersion string, lookupEnv func(string) (string, bool)) cli.ExportRunner {
-	return func(ctx context.Context, req cli.ExportRequest, stdout, _ io.Writer) error {
-		sels := make(codec.NonNilSlice[ipc.HumanExportSelection], len(req.Refs))
-		for i, ref := range req.Refs {
-			sels[i] = ipc.HumanExportSelection{ObjectRef: ref}
-		}
-		govReq := &ipc.HumanGovernanceRequest{
-			Operation:  ipc.HumanGovernanceExport,
-			Selections: sels,
-		}
-		if !govReq.Validate() {
-			return errors.New("invalid export selection")
-		}
-
-		// Online daemon path first: respects running single-writer daemon via UDS.
-		client, dialErr := ipc.Connect(ctx, req.SocketPath, buildVersion, ipc.ClientCLI, 35*time.Second)
-		if dialErr == nil {
-			defer client.Close()
-			resp, err := client.Call(ctx, model.NewRequestID(), ipc.Command{
-				Kind:            ipc.CommandHumanGovernance,
-				HumanGovernance: govReq,
-			})
-			if err != nil {
-				return fmt.Errorf("export outcome unknown; inspect %s before retrying: %w", filepath.Join(req.DataDir, "exports"), err)
-			}
-			if resp.Kind != ipc.ResponseHumanGovernance ||
-				resp.HumanGovernance == nil ||
-				resp.HumanGovernance.Kind != ipc.HumanGovRespExport ||
-				resp.HumanGovernance.Export == nil {
-				return errors.New("export outcome unknown; inspect exports before retrying")
-			}
-			return writeExportResult(stdout, resp.HumanGovernance.Export)
-		}
-
-		// Offline fallback via internal/governance.OpsService ONLY when no daemon is
-		// listening on the socket AND a native SQLite store already exists at DataDir.
-		if !isDaemonUnavailableDialErr(dialErr) {
-			return dialErr
-		}
-		dbPath := filepath.Join(req.DataDir, "store", "evertrace.sqlite")
-		if _, statErr := os.Lstat(dbPath); statErr != nil {
-			return dialErr
-		}
-
-		eff, _, err := cli.LoadEffectiveConfig(req.ConfigPath, lookupEnv)
-		if err != nil {
-			return err
-		}
-		st, err := store.OpenWriter(req.DataDir)
-		if err != nil {
-			return err
-		}
-		svc, err := governance.NewOpsService(st, governance.OpsServiceOptions{
-			Config:        eff,
-			ReadAuthority: retainedReadAuthority(lookupEnv),
-		})
-		if err != nil {
-			_ = st.Close()
-			return err
-		}
-
-		// CLI mode explicitly passes redactPath=false so result.Path retains the
-		// local published export directory path.
-		res := svc.Export(ctx, []ipc.HumanExportSelection(sels), false)
-		closeErr := st.Close()
-		if err := writeExportResult(stdout, res); err != nil {
-			return err
-		}
-		return closeErr
-	}
-}
-
-func writeExportResult(stdout io.Writer, res *ipc.HumanExportResult) error {
-	raw, err := codec.MarshalCanonical(*res)
-	if err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(stdout, "%s\n", raw); err != nil {
-		return err
-	}
-	if res.Status == ipc.HumanExportPublished {
-		return nil
-	}
-	return errors.New("export did not report durable publication; inspect the reported result before retrying")
-}
-
-func isDaemonUnavailableDialErr(err error) bool {
-	return errors.Is(err, os.ErrNotExist) ||
-		errors.Is(err, syscall.ENOENT) ||
-		errors.Is(err, syscall.ECONNREFUSED)
-}
-
-func retainedReadAuthority(lookupEnv func(string) (string, bool)) *repo.ReadAuthority {
-	if lookupEnv == nil {
-		return repo.NewRetainedAuthorityFromEnv()
-	}
-	get := func(k string) string {
-		v, _ := lookupEnv(k)
-		return v
-	}
-	validAbs := func(p string) string {
-		if p == "" {
-			return ""
-		}
-		if _, err := security.ValidateLexicalAbsolutePath(p); err != nil {
-			return ""
-		}
-		return p
-	}
-
-	home := get("HOME")
-	codexDir := get("CODEX_HOME")
-	if codexDir == "" && home != "" {
-		codexDir = filepath.Join(home, ".codex")
-	}
-	codexDir = validAbs(codexDir)
-
-	piDir := get("PI_CODING_AGENT_DIR")
-	if piDir == "" && home != "" {
-		piDir = filepath.Join(home, ".pi", "agent")
-	}
-	piDir = validAbs(piDir)
-
-	agyBase := get("EVERTRACE_AGY_HOME")
-	if agyBase == "" && home != "" {
-		agyBase = filepath.Join(home, ".gemini")
-	}
-	agyDir := ""
-	if agyBase != "" {
-		agyDir = validAbs(filepath.Join(agyBase, "config"))
-	}
-	return repo.NewCurrentConfigAuthority(codexDir, piDir, agyDir)
-}
-
-func newMCPRunner(buildVersion string, lookupEnv func(string) (string, bool)) cli.MCPRunner {
-	return func(ctx context.Context, configPath string, _ *cli.HostLocator, stdin io.Reader, stdout, _ io.Writer) error {
-		// Convert broken stdout pipe into EPIPE errors only for --mcp (never
-		// leaking SIG_IGN across syscall.Exec in --daemon mode), so deferred UDS
-		// cleanup runs and McpReturned is never sent after a failed stdout flush.
-		signal.Ignore(syscall.SIGPIPE)
-
-		eff, _, err := cli.LoadEffectiveConfig(configPath, lookupEnv)
-		if err != nil {
-			return err
-		}
-		home, _ := lookupEnv("HOME")
-		dataDir, err := config.ResolveDataDirWithEnv(eff.Config().Runtime.DataDir, home, lookupEnv)
-		if err != nil {
-			return err
-		}
-		cwd, err := os.Getwd()
-		if err != nil {
-			return err
-		}
-		srv := mcp.NewServer(mcp.Options{
-			SocketPath:   filepath.Join(dataDir, ipc.SocketRelPath),
-			ClientCwd:    cwd,
-			BuildVersion: buildVersion,
-			FrameTimeout: mcp.FrameTimeout,
-		})
-		defer srv.Close()
-		return srv.Serve(ctx, stdin, stdout)
-	}
-}
-
-func absCleanPath(p string) (string, error) {
-	if filepath.IsAbs(p) {
-		return filepath.Clean(p), nil
-	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Clean(abs), nil
 }
