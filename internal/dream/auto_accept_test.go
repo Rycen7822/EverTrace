@@ -451,9 +451,11 @@ func TestAutoAccept_10CaseNegativeMatrix(t *testing.T) {
 
 		doomedDraft := makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, rs, "doomed_component", "secret_flag", "Doomed component secret flag uses legacy bypass.", []model.SourceObservationID{oSup.ObsID}, []string{oSup.ObsID.String()})
 		doomedAtom := ht.seedActiveAtom(doomedDraft, model.AuthorityAgentInferred, ts+600)
-		guards, err := AtomDeletionGuards(doomedAtom.AtomID, doomedDraft, []string{oSup.ObsID.String()})
+		guards, err := model.DeriveAtomDeletionGuards(
+			doomedAtom.AtomID, doomedDraft.Kind, doomedDraft.Value, doomedDraft.Scope, []string{oSup.ObsID.String()},
+		)
 		if err != nil {
-			t.Fatalf("AtomDeletionGuards: %v", err)
+			t.Fatalf("DeriveAtomDeletionGuards: %v", err)
 		}
 		if _, err := ht.st.ForgetObject(context.Background(), store.ForgetObjectRequest{
 			TargetKind:                    "atom",
@@ -669,9 +671,11 @@ func TestSelectedDirectRefs_FullScanSuppressionPastIndex4(t *testing.T) {
 		[]model.SourceObservationID{oTail.ObsID}, []string{oTail.ObsID.String()},
 	)
 	doomedAtom := h.seedActiveAtom(doomedDraft, model.AuthorityAgentInferred, t0+450)
-	guards, err := AtomDeletionGuards(doomedAtom.AtomID, doomedDraft, []string{oTail.ObsID.String()})
+	guards, err := model.DeriveAtomDeletionGuards(
+		doomedAtom.AtomID, doomedDraft.Kind, doomedDraft.Value, doomedDraft.Scope, []string{oTail.ObsID.String()},
+	)
 	if err != nil {
-		t.Fatalf("AtomDeletionGuards: %v", err)
+		t.Fatalf("DeriveAtomDeletionGuards: %v", err)
 	}
 	if _, err := h.st.ForgetObject(context.Background(), store.ForgetObjectRequest{
 		TargetKind:                    "atom",

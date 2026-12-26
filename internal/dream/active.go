@@ -57,16 +57,15 @@ func procsOverlap(a model.ProcedureRevision, fa map[string]struct{}, b model.Pro
 		textguard.LexicalSimilarity(fa, fb) >= ActiveProcSimilarity
 }
 
-type activeAtomEntry struct {
-	atom  model.Atom
+type activeItemEntry[T any] struct {
+	item  T
 	seq   int64
 	feats map[string]struct{}
 }
 
-type activeProcEntry struct {
-	proc  model.ProcedureRevision
-	seq   int64
-	feats map[string]struct{}
+type activeDigestFeats struct {
+	digest model.SemanticDigest
+	feats  map[string]struct{}
 }
 
 type prioritizedActiveCluster struct {
@@ -74,16 +73,81 @@ type prioritizedActiveCluster struct {
 	cluster  activeCluster
 }
 
+func appendOverlappingClusters[T any](
+	clusters *[]prioritizedActiveCluster,
+	entries []activeItemEntry[T],
+	scopeKind string,
+	hasNewDigests bool,
+	snap *repoSnapshot,
+	overlap func(a, b activeItemEntry[T]) bool,
+	idRev func(T) (string, string),
+	buildCluster func([]T) activeCluster,
+) {
+	for _, idxs := range groupIndices(entries, func(a, b activeItemEntry[T]) bool {
+		if !overlap(a, b) {
+			return false
+		}
+		idA, revA := idRev(a.item)
+		idB, revB := idRev(b.item)
+		return !snap.IsNegativePair(scopeKind, idA, revA, idB, revB)
+	}) {
+		if len(idxs) < 2 {
+			continue
+		}
+		fresh := hasNewDigests
+		if !fresh {
+			for _, idx := range idxs {
+				if entries[idx].seq > snap.LastRunSeq {
+					fresh = true
+					break
+				}
+			}
+		}
+		if !fresh {
+			continue
+		}
+		capLen := min(len(idxs), MaxActiveClusterItems)
+		group := make([]T, capLen)
+		for i := 0; i < capLen; i++ {
+			group[i] = entries[idxs[i]].item
+		}
+		*clusters = append(*clusters, prioritizedActiveCluster{
+			priority: len(group),
+			cluster:  buildCluster(group),
+		})
+	}
+}
+
+func selectStaleActiveItems[T any, ID comparable](
+	entries []activeItemEntry[T],
+	already map[ID]struct{},
+	idOf func(T) ID,
+	newDigests []activeDigestFeats,
+) []T {
+	stale := make([]T, 0, MaxActiveClusterItems)
+	for _, entry := range entries {
+		if len(stale) >= MaxActiveClusterItems {
+			break
+		}
+		if _, skip := already[idOf(entry.item)]; skip {
+			continue
+		}
+		for _, d := range newDigests {
+			if textguard.LexicalSimilarity(entry.feats, d.feats) >= StaleDigestSimilarity {
+				stale = append(stale, entry.item)
+				break
+			}
+		}
+	}
+	return stale
+}
+
 func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiveCall {
 	if remainingBudget <= 0 || snap == nil {
 		return nil
 	}
 
-	type digestFeats struct {
-		digest model.SemanticDigest
-		feats  map[string]struct{}
-	}
-	newDigests := make([]digestFeats, 0)
+	newDigests := make([]activeDigestFeats, 0)
 	for _, entry := range snap.Digests {
 		if entry.Seq <= snap.LastRunSeq {
 			continue
@@ -91,14 +155,14 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 		if DigestHasSuppressedDirectRef(snap, entry.Digest) {
 			continue
 		}
-		newDigests = append(newDigests, digestFeats{
+		newDigests = append(newDigests, activeDigestFeats{
 			digest: entry.Digest,
 			feats:  digestFeatureSet(entry.Digest),
 		})
 	}
 	hasNewDigests := len(newDigests) > 0
 
-	activeAtoms := make([]activeAtomEntry, 0)
+	activeAtoms := make([]activeItemEntry[model.Atom], 0)
 	for _, atom := range snap.Atoms {
 		if atom.LifecycleStatus != model.AtomLifecycleActive {
 			continue
@@ -107,141 +171,65 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 		if !ok || aRepo != snap.RepoID {
 			continue
 		}
-		if isAtomExfilBlocked(snap, atom) {
+		if isAtomExfilBlocked(snap, atom) || snap.IsDormant(atom.AtomID.String()) {
 			continue
 		}
-		if snap.IsDormant(atom.AtomID.String()) {
+		if hasOpenAtomProposal(snap, atom) {
 			continue
 		}
-		hasOpen := false
-		for _, p := range snap.Proposals {
-			if proposalAlreadyOpenForAtom(p, atom) {
-				hasOpen = true
-				break
-			}
-		}
-		if hasOpen {
-			continue
-		}
-		activeAtoms = append(activeAtoms, activeAtomEntry{
-			atom:  atom,
+		activeAtoms = append(activeAtoms, activeItemEntry[model.Atom]{
+			item:  atom,
 			seq:   snap.AtomSeqs[atom.RevisionID],
 			feats: textguard.FeatureSet(textguard.AtomSearchText(atom.Value)),
 		})
 	}
 	sort.Slice(activeAtoms, func(i, j int) bool {
-		return activeAtoms[i].atom.AtomID < activeAtoms[j].atom.AtomID
+		return activeAtoms[i].item.AtomID < activeAtoms[j].item.AtomID
 	})
 
-	activeProcList := make([]activeProcEntry, 0)
+	activeProcList := make([]activeItemEntry[model.ProcedureRevision], 0)
 	for _, active := range snap.ActiveProcs {
-		if isProcExfilBlocked(snap, active.Revision) {
+		if isProcExfilBlocked(snap, active.Revision) || snap.IsDormant(active.Revision.ProcedureID.String()) {
 			continue
 		}
-		if snap.IsDormant(active.Revision.ProcedureID.String()) {
+		if hasOpenProcedureProposal(snap, active.Revision) {
 			continue
 		}
-		hasOpen := false
-		for _, p := range snap.Proposals {
-			if proposalAlreadyOpenForProcedure(p, active.Revision) {
-				hasOpen = true
-				break
-			}
-		}
-		if hasOpen {
-			continue
-		}
-		activeProcList = append(activeProcList, activeProcEntry{
-			proc:  active.Revision,
+		activeProcList = append(activeProcList, activeItemEntry[model.ProcedureRevision]{
+			item:  active.Revision,
 			seq:   active.Seq,
 			feats: textguard.FeatureSet(textguard.ProcedureSearchText(active.Revision.Draft)),
 		})
 	}
 	sort.Slice(activeProcList, func(i, j int) bool {
-		return activeProcList[i].proc.ProcedureID < activeProcList[j].proc.ProcedureID
+		return activeProcList[i].item.ProcedureID < activeProcList[j].item.ProcedureID
 	})
 
 	var clusters []prioritizedActiveCluster
 
 	// Overlapping active atoms.
-	for _, idxs := range groupIndices(activeAtoms, func(a, b activeAtomEntry) bool {
-		return atomsOverlap(a.atom, a.feats, b.atom, b.feats) &&
-			!snap.IsNegativePair(
-				"active_atom",
-				a.atom.AtomID.String(),
-				a.atom.RevisionID.String(),
-				b.atom.AtomID.String(),
-				b.atom.RevisionID.String(),
-			)
-	}) {
-		if len(idxs) < 2 {
-			continue
-		}
-		fresh := hasNewDigests
-		if !fresh {
-			for _, idx := range idxs {
-				if activeAtoms[idx].seq > snap.LastRunSeq {
-					fresh = true
-					break
-				}
-			}
-		}
-		if !fresh {
-			continue
-		}
-		capLen := min(len(idxs), MaxActiveClusterItems)
-		group := make([]model.Atom, capLen)
-		for i := 0; i < capLen; i++ {
-			group[i] = activeAtoms[idxs[i]].atom
-		}
-		clusters = append(clusters, prioritizedActiveCluster{
-			priority: len(group),
-			cluster: activeCluster{
-				TargetKind: model.ProposalTargetAtom,
-				Atoms:      group,
-			},
-		})
-	}
+	appendOverlappingClusters(
+		&clusters, activeAtoms, "active_atom", hasNewDigests, snap,
+		func(a, b activeItemEntry[model.Atom]) bool {
+			return atomsOverlap(a.item, a.feats, b.item, b.feats)
+		},
+		func(a model.Atom) (string, string) { return a.AtomID.String(), a.RevisionID.String() },
+		func(group []model.Atom) activeCluster {
+			return activeCluster{TargetKind: model.ProposalTargetAtom, Atoms: group}
+		},
+	)
 
 	// Overlapping active procedures.
-	for _, idxs := range groupIndices(activeProcList, func(a, b activeProcEntry) bool {
-		return procsOverlap(a.proc, a.feats, b.proc, b.feats) &&
-			!snap.IsNegativePair(
-				"active_procedure",
-				a.proc.ProcedureID.String(),
-				a.proc.RevisionID.String(),
-				b.proc.ProcedureID.String(),
-				b.proc.RevisionID.String(),
-			)
-	}) {
-		if len(idxs) < 2 {
-			continue
-		}
-		fresh := hasNewDigests
-		if !fresh {
-			for _, idx := range idxs {
-				if activeProcList[idx].seq > snap.LastRunSeq {
-					fresh = true
-					break
-				}
-			}
-		}
-		if !fresh {
-			continue
-		}
-		capLen := min(len(idxs), MaxActiveClusterItems)
-		group := make([]model.ProcedureRevision, capLen)
-		for i := 0; i < capLen; i++ {
-			group[i] = activeProcList[idxs[i]].proc
-		}
-		clusters = append(clusters, prioritizedActiveCluster{
-			priority: len(group),
-			cluster: activeCluster{
-				TargetKind: model.ProposalTargetProcedure,
-				Procedures: group,
-			},
-		})
-	}
+	appendOverlappingClusters(
+		&clusters, activeProcList, "active_procedure", hasNewDigests, snap,
+		func(a, b activeItemEntry[model.ProcedureRevision]) bool {
+			return procsOverlap(a.item, a.feats, b.item, b.feats)
+		},
+		func(p model.ProcedureRevision) (string, string) { return p.ProcedureID.String(), p.RevisionID.String() },
+		func(group []model.ProcedureRevision) activeCluster {
+			return activeCluster{TargetKind: model.ProposalTargetProcedure, Procedures: group}
+		},
+	)
 
 	// Unhealthy procedure priority (highest priority = MaxActiveClusterItems + 1).
 	clusteredProcs := make(map[model.ProcedureID]struct{})
@@ -255,16 +243,16 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 		if len(unhealthyProcs) >= MaxActiveClusterItems {
 			break
 		}
-		if _, already := clusteredProcs[entry.proc.ProcedureID]; already {
+		if _, already := clusteredProcs[entry.item.ProcedureID]; already {
 			continue
 		}
-		active, ok := snap.ActiveProcs[entry.proc.ProcedureID]
+		active, ok := snap.ActiveProcs[entry.item.ProcedureID]
 		if !ok || active.Usage == nil {
 			continue
 		}
 		if active.Usage.HasActiveNegativeSignal() && active.Usage.LatestNegativeSeq > snap.LastRunSeq {
-			unhealthyProcs = append(unhealthyProcs, entry.proc)
-			clusteredProcs[entry.proc.ProcedureID] = struct{}{}
+			unhealthyProcs = append(unhealthyProcs, entry.item)
+			clusteredProcs[entry.item.ProcedureID] = struct{}{}
 		}
 	}
 	if len(unhealthyProcs) > 0 {
@@ -279,22 +267,11 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 
 	// Stale procedures & stale atoms matching new digests.
 	if hasNewDigests {
-		staleProcs := make([]model.ProcedureRevision, 0, MaxActiveClusterItems)
-		for _, entry := range activeProcList {
-			if len(staleProcs) >= MaxActiveClusterItems {
-				break
-			}
-			if _, already := clusteredProcs[entry.proc.ProcedureID]; already {
-				continue
-			}
-			for _, d := range newDigests {
-				if textguard.LexicalSimilarity(entry.feats, d.feats) >= StaleDigestSimilarity {
-					staleProcs = append(staleProcs, entry.proc)
-					break
-				}
-			}
-		}
-		if len(staleProcs) > 0 {
+		if staleProcs := selectStaleActiveItems(
+			activeProcList, clusteredProcs,
+			func(p model.ProcedureRevision) model.ProcedureID { return p.ProcedureID },
+			newDigests,
+		); len(staleProcs) > 0 {
 			clusters = append(clusters, prioritizedActiveCluster{
 				priority: 1,
 				cluster: activeCluster{
@@ -310,22 +287,11 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 				clusteredAtoms[a.AtomID] = struct{}{}
 			}
 		}
-		staleAtoms := make([]model.Atom, 0, MaxActiveClusterItems)
-		for _, entry := range activeAtoms {
-			if len(staleAtoms) >= MaxActiveClusterItems {
-				break
-			}
-			if _, already := clusteredAtoms[entry.atom.AtomID]; already {
-				continue
-			}
-			for _, d := range newDigests {
-				if textguard.LexicalSimilarity(entry.feats, d.feats) >= StaleDigestSimilarity {
-					staleAtoms = append(staleAtoms, entry.atom)
-					break
-				}
-			}
-		}
-		if len(staleAtoms) > 0 {
+		if staleAtoms := selectStaleActiveItems(
+			activeAtoms, clusteredAtoms,
+			func(a model.Atom) model.AtomID { return a.AtomID },
+			newDigests,
+		); len(staleAtoms) > 0 {
 			clusters = append(clusters, prioritizedActiveCluster{
 				priority: 1,
 				cluster: activeCluster{
@@ -626,6 +592,385 @@ func (ctx *activeApplyCtx) emitActiveProposal(
 	return true
 }
 
+func hasOpenAtomProposal(snap *repoSnapshot, atom model.Atom) bool {
+	for _, p := range snap.Proposals {
+		if proposalAlreadyOpenForAtom(p, atom) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasOpenProcedureProposal(snap *repoSnapshot, proc model.ProcedureRevision) bool {
+	for _, p := range snap.Proposals {
+		if proposalAlreadyOpenForProcedure(p, proc) {
+			return true
+		}
+	}
+	return false
+}
+
+type activeTargetSpec[ID comparable, T any] struct {
+	targetKind       model.ProposalTargetKind
+	negPairScopeKind string
+	parseID          func(string) (ID, error)
+	idOf             func(T) ID
+	revOf            func(T) model.RevisionID
+	createdAtUS      func(T) int64
+	evidenceRefs     func(T) []string
+	targetID         func(ID) model.ProposalTargetID
+	lookupLive       func(*repoSnapshot, ID) (T, bool)
+	isEligibleLive   func(*repoSnapshot, T, T) bool
+	hasOpenProposal  func(*repoSnapshot, T) bool
+	mergeCompatible  func(live, other T) bool
+	buildReplace     func(live T, op llm.DeepDreamActiveOp, evidenceRefs, sourceRefs []string) (model.ProposalPayload, []string, bool)
+	buildMerge       func(
+		live T, inputs []T, op llm.DeepDreamActiveOp,
+		mergedRevRefs codec.NonNilSlice[model.RevisionID], mergedEv codec.NonNilSlice[string],
+	) (model.ProposalPayload, bool)
+	buildDeprecate func(reason string) model.ProposalPayload
+	features       func(T) map[string]struct{}
+	overlaps       func(a T, fa map[string]struct{}, b T, fb map[string]struct{}) bool
+	idRev          func(T) (string, string)
+}
+
+func applyActiveTargetOps[ID comparable, T any](
+	ctx *activeApplyCtx,
+	clusterItems []T,
+	ops []llm.DeepDreamActiveOp,
+	targeted map[ID]struct{},
+	negPairs *[]NegativePair,
+	spec activeTargetSpec[ID, T],
+) ([]dreamMutation, int) {
+	var mutations []dreamMutation
+	applied := 0
+	attemptedMerges := make(map[ID]struct{})
+	byID := make(map[ID]T, len(clusterItems))
+	for _, item := range clusterItems {
+		byID[spec.idOf(item)] = item
+	}
+
+	for _, op := range ops {
+		if op.Action == llm.DreamActiveNoOp {
+			continue
+		}
+		itemID, err := spec.parseID(op.TargetID)
+		if err != nil {
+			continue
+		}
+		if op.Action == llm.DreamActiveMerge {
+			attemptedMerges[itemID] = struct{}{}
+			for _, raw := range op.MergeTargetIDs {
+				if otherID, err := spec.parseID(raw); err == nil {
+					attemptedMerges[otherID] = struct{}{}
+				}
+			}
+		}
+		if _, already := targeted[itemID]; already {
+			continue
+		}
+		snapItem, inCluster := byID[itemID]
+		live, liveExists := spec.lookupLive(ctx.Snap, itemID)
+		if !inCluster || !liveExists || !spec.isEligibleLive(ctx.Snap, live, snapItem) || spec.hasOpenProposal(ctx.Snap, live) {
+			continue
+		}
+
+		evidenceRefs, sourceRefs, citedTimeUS, ok := selectOpEvidence(ctx, op, spec.evidenceRefs(live))
+		if !ok || len(evidenceRefs) == 0 || len(sourceRefs) == 0 {
+			continue
+		}
+		target := spec.targetID(itemID)
+
+		switch op.Action {
+		case llm.DreamActiveReplace:
+			if citedTimeUS == 0 || citedTimeUS < spec.createdAtUS(live) {
+				continue
+			}
+			pl, emitEv, ok := spec.buildReplace(live, op, evidenceRefs, sourceRefs)
+			if !ok {
+				continue
+			}
+			if pl.Validate(spec.targetKind) == nil &&
+				ctx.emitActiveProposal(&mutations, emitEv, sourceRefs, target, spec.revOf(live), pl) {
+				targeted[itemID] = struct{}{}
+				applied++
+			}
+
+		case llm.DreamActiveMerge:
+			inputs := []T{live}
+			seen := map[ID]struct{}{itemID: {}}
+			for _, raw := range op.MergeTargetIDs {
+				otherID, err := spec.parseID(raw)
+				if err != nil {
+					continue
+				}
+				if _, dup := seen[otherID]; dup {
+					continue
+				}
+				if _, used := targeted[otherID]; used {
+					continue
+				}
+				seen[otherID] = struct{}{}
+				snapOther, inC := byID[otherID]
+				liveOther, exists := spec.lookupLive(ctx.Snap, otherID)
+				if !inC || !exists ||
+					!spec.isEligibleLive(ctx.Snap, liveOther, snapOther) ||
+					!spec.mergeCompatible(live, liveOther) ||
+					spec.hasOpenProposal(ctx.Snap, liveOther) {
+					continue
+				}
+				inputs = append(inputs, liveOther)
+			}
+			if len(inputs) < 2 {
+				continue
+			}
+			revs := make([]model.RevisionID, len(inputs))
+			mergedEv := codec.NonNilSlice[string](slices.Clone(sourceRefs))
+			for i, item := range inputs {
+				revs[i] = spec.revOf(item)
+				mergedEv = mergeBoundedRefs(mergedEv, spec.evidenceRefs(item), MaxDomainRefs)
+			}
+			mergedRevRefs := sortedUniqueRevisions(revs)
+			pl, ok := spec.buildMerge(live, inputs, op, mergedRevRefs, mergedEv)
+			if !ok {
+				continue
+			}
+			combinedEv := mergeBoundedRefs(mergedEv, evidenceRefs, MaxDomainRefs)
+			if pl.Validate(spec.targetKind) == nil &&
+				ctx.emitActiveProposal(&mutations, combinedEv, sourceRefs, target, spec.revOf(live), pl) {
+				for _, item := range inputs {
+					targeted[spec.idOf(item)] = struct{}{}
+				}
+				applied++
+			}
+
+		case llm.DreamActiveDeprecate:
+			reason, ok := validatedDeprecateReason(op, citedTimeUS, spec.createdAtUS(live))
+			if !ok {
+				continue
+			}
+			pl := spec.buildDeprecate(reason)
+			if pl.Validate(spec.targetKind) == nil &&
+				ctx.emitActiveProposal(&mutations, evidenceRefs, sourceRefs, target, spec.revOf(live), pl) {
+				targeted[itemID] = struct{}{}
+				applied++
+			}
+		}
+	}
+
+	if len(clusterItems) >= 2 {
+		type untouchedItem struct {
+			item  T
+			feats map[string]struct{}
+		}
+		var untouched []untouchedItem
+		for _, item := range clusterItems {
+			id := spec.idOf(item)
+			if _, used := targeted[id]; used {
+				continue
+			}
+			if _, attempted := attemptedMerges[id]; attempted {
+				continue
+			}
+			if live, ok := spec.lookupLive(ctx.Snap, id); ok && spec.revOf(live) == spec.revOf(item) {
+				untouched = append(untouched, untouchedItem{
+					item:  item,
+					feats: spec.features(item),
+				})
+			}
+		}
+		pushNegativePairs(
+			negPairs,
+			spec.negPairScopeKind,
+			untouched,
+			func(a, b untouchedItem) bool { return spec.overlaps(a.item, a.feats, b.item, b.feats) },
+			func(a untouchedItem) (string, string) { return spec.idRev(a.item) },
+		)
+	}
+
+	return mutations, applied
+}
+
+var activeAtomSpec = activeTargetSpec[model.AtomID, model.Atom]{
+	targetKind:       model.ProposalTargetAtom,
+	negPairScopeKind: "active_atom",
+	parseID:          model.ParseAtomID,
+	idOf:             func(a model.Atom) model.AtomID { return a.AtomID },
+	revOf:            func(a model.Atom) model.RevisionID { return a.RevisionID },
+	createdAtUS:      func(a model.Atom) int64 { return a.CreatedAtUS },
+	evidenceRefs:     func(a model.Atom) []string { return a.EvidenceRefs },
+	targetID: func(id model.AtomID) model.ProposalTargetID {
+		return model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: id}
+	},
+	lookupLive: func(snap *repoSnapshot, id model.AtomID) (model.Atom, bool) {
+		a, ok := snap.Atoms[id]
+		return a, ok
+	},
+	isEligibleLive: func(snap *repoSnapshot, live, snapItem model.Atom) bool {
+		return live.RevisionID == snapItem.RevisionID &&
+			live.LifecycleStatus == model.AtomLifecycleActive &&
+			!isAtomExfilBlocked(snap, live)
+	},
+	hasOpenProposal: hasOpenAtomProposal,
+	mergeCompatible: func(live, other model.Atom) bool {
+		return other.Kind == live.Kind && other.Scope.Contains(live.Scope)
+	},
+	buildReplace: func(live model.Atom, op llm.DeepDreamActiveOp, evidenceRefs, sourceRefs []string) (model.ProposalPayload, []string, bool) {
+		if op.RefinedAtom == nil {
+			return model.ProposalPayload{}, nil, false
+		}
+		mergedEv := mergeBoundedRefs(live.EvidenceRefs, sourceRefs, MaxDomainRefs)
+		nextDraft, ok := buildRefinedAtomDraft(live.Draft(), *op.RefinedAtom, mergedEv)
+		if !ok || (nextDraft.Value.Equal(live.Value) && nextDraft.Kind == live.Kind) {
+			return model.ProposalPayload{}, nil, false
+		}
+		if textguard.AtomRefineStripsAllAnchors(live.Value, nextDraft.Value) {
+			slog.Warn("rejected anchor-stripping deep dream active atom replace",
+				"job_kind", Kind, "atom_id", live.AtomID.String())
+			return model.ProposalPayload{}, nil, false
+		}
+		return model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpReplace, Draft: &nextDraft},
+		}, evidenceRefs, true
+	},
+	buildMerge: func(
+		live model.Atom,
+		inputs []model.Atom,
+		op llm.DeepDreamActiveOp,
+		mergedRevRefs codec.NonNilSlice[model.RevisionID],
+		mergedEv codec.NonNilSlice[string],
+	) (model.ProposalPayload, bool) {
+		if op.RefinedAtom == nil {
+			return model.ProposalPayload{}, false
+		}
+		baseDraft := live.Draft()
+		baseDraft.SupersedesRevisionRefs = mergedRevRefs
+		nextDraft, ok := buildRefinedAtomDraft(baseDraft, *op.RefinedAtom, mergedEv)
+		if !ok || nextDraft.Kind != live.Kind {
+			return model.ProposalPayload{}, false
+		}
+		oldTexts := make([]string, len(inputs))
+		for i, a := range inputs {
+			oldTexts[i] = textguard.AtomFullText(a.Value)
+		}
+		if missing := textguard.MissingMergeSpecifics(oldTexts, textguard.AtomFullText(nextDraft.Value)); len(missing) > 0 {
+			slog.Warn("rejected lossy deep dream active atom merge",
+				"job_kind", Kind, "atom_id", live.AtomID.String(), "missing", missing[:min(len(missing), 6)])
+			return model.ProposalPayload{}, false
+		}
+		nextDraft.SupersedesRevisionRefs = mergedRevRefs
+		return model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{
+				Operation:          model.ProposalOpMerge,
+				Draft:              &nextDraft,
+				MergedRevisionRefs: mergedRevRefs,
+			},
+		}, true
+	},
+	buildDeprecate: func(reason string) model.ProposalPayload {
+		return model.ProposalPayload{
+			Kind: model.ProposalTargetAtom,
+			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpDeprecate, Reason: reason},
+		}
+	},
+	features: func(a model.Atom) map[string]struct{} { return textguard.FeatureSet(textguard.AtomSearchText(a.Value)) },
+	overlaps: atomsOverlap,
+	idRev:    func(a model.Atom) (string, string) { return a.AtomID.String(), a.RevisionID.String() },
+}
+
+var activeProcedureSpec = activeTargetSpec[model.ProcedureID, model.ProcedureRevision]{
+	targetKind:       model.ProposalTargetProcedure,
+	negPairScopeKind: "active_procedure",
+	parseID:          model.ParseProcedureID,
+	idOf:             func(p model.ProcedureRevision) model.ProcedureID { return p.ProcedureID },
+	revOf:            func(p model.ProcedureRevision) model.RevisionID { return p.RevisionID },
+	createdAtUS:      func(p model.ProcedureRevision) int64 { return p.CreatedAtUS },
+	evidenceRefs:     func(p model.ProcedureRevision) []string { return p.Draft.EvidenceRefs },
+	targetID: func(id model.ProcedureID) model.ProposalTargetID {
+		return model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: id}
+	},
+	lookupLive: func(snap *repoSnapshot, id model.ProcedureID) (model.ProcedureRevision, bool) {
+		entry, ok := snap.ActiveProcs[id]
+		return entry.Revision, ok
+	},
+	isEligibleLive: func(snap *repoSnapshot, live, snapItem model.ProcedureRevision) bool {
+		return live.RevisionID == snapItem.RevisionID && !isProcExfilBlocked(snap, live)
+	},
+	hasOpenProposal: hasOpenProcedureProposal,
+	mergeCompatible: func(live, other model.ProcedureRevision) bool {
+		return other.Draft.Kind == live.Draft.Kind && other.Draft.Scope.Contains(live.Draft.Scope)
+	},
+	buildReplace: func(
+		live model.ProcedureRevision,
+		op llm.DeepDreamActiveOp,
+		evidenceRefs, sourceRefs []string,
+	) (model.ProposalPayload, []string, bool) {
+		if op.RefinedProcedure == nil {
+			return model.ProposalPayload{}, nil, false
+		}
+		mergedEv := mergeBoundedRefs(live.Draft.EvidenceRefs, sourceRefs, MaxDomainRefs)
+		nextDraft, ok := buildRefinedProcedureDraft(live.Draft, *op.RefinedProcedure, mergedEv)
+		if !ok || nextDraft.Equal(live.Draft) {
+			return model.ProposalPayload{}, nil, false
+		}
+		if textguard.ProcedureRewriteCollapsesContent(live.Draft, nextDraft) {
+			slog.Warn("rejected collapsed deep dream active procedure replace",
+				"job_kind", Kind, "procedure_id", live.ProcedureID.String())
+			return model.ProposalPayload{}, nil, false
+		}
+		combinedEv := mergeBoundedRefs(mergedEv, evidenceRefs, MaxDomainRefs)
+		return model.ProposalPayload{
+			Kind:      model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpReplace, Draft: &nextDraft},
+		}, combinedEv, true
+	},
+	buildMerge: func(
+		live model.ProcedureRevision,
+		inputs []model.ProcedureRevision,
+		op llm.DeepDreamActiveOp,
+		mergedRevRefs codec.NonNilSlice[model.RevisionID],
+		mergedEv codec.NonNilSlice[string],
+	) (model.ProposalPayload, bool) {
+		if op.RefinedProcedure == nil {
+			return model.ProposalPayload{}, false
+		}
+		nextDraft, ok := buildRefinedProcedureDraft(live.Draft, *op.RefinedProcedure, mergedEv)
+		if !ok || nextDraft.Kind != live.Draft.Kind {
+			return model.ProposalPayload{}, false
+		}
+		oldTexts := make([]string, len(inputs))
+		for i, p := range inputs {
+			oldTexts[i] = textguard.ProcedureFullText(p.Draft)
+		}
+		if missing := textguard.MissingMergeSpecifics(oldTexts, textguard.ProcedureFullText(nextDraft)); len(missing) > 0 {
+			slog.Warn("rejected lossy deep dream active procedure merge",
+				"job_kind", Kind, "procedure_id", live.ProcedureID.String(), "missing", missing[:min(len(missing), 6)])
+			return model.ProposalPayload{}, false
+		}
+		return model.ProposalPayload{
+			Kind: model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{
+				Operation:          model.ProposalOpMerge,
+				Draft:              &nextDraft,
+				MergedRevisionRefs: mergedRevRefs,
+			},
+		}, true
+	},
+	buildDeprecate: func(reason string) model.ProposalPayload {
+		return model.ProposalPayload{
+			Kind:      model.ProposalTargetProcedure,
+			Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpDeprecate, Reason: reason},
+		}
+	},
+	features: func(p model.ProcedureRevision) map[string]struct{} {
+		return textguard.FeatureSet(textguard.ProcedureSearchText(p.Draft))
+	},
+	overlaps: procsOverlap,
+	idRev:    func(p model.ProcedureRevision) (string, string) { return p.ProcedureID.String(), p.RevisionID.String() },
+}
+
 func applyActiveOps(
 	ctx *activeApplyCtx,
 	cluster activeCluster,
@@ -638,492 +983,10 @@ func applyActiveOps(
 	}
 	switch cluster.TargetKind {
 	case model.ProposalTargetAtom:
-		return applyActiveAtomOps(ctx, cluster.Atoms, ops, run)
+		return applyActiveTargetOps(ctx, cluster.Atoms, ops, run.TargetedAtoms, &run.NegativePairs, activeAtomSpec)
 	case model.ProposalTargetProcedure:
-		return applyActiveProcedureOps(ctx, cluster.Procedures, ops, run)
+		return applyActiveTargetOps(ctx, cluster.Procedures, ops, run.TargetedProcs, &run.NegativePairs, activeProcedureSpec)
 	default:
 		return nil, 0
 	}
-}
-
-func applyActiveAtomOps(
-	ctx *activeApplyCtx,
-	clusterAtoms []model.Atom,
-	ops []llm.DeepDreamActiveOp,
-	run *activeRunState,
-) ([]dreamMutation, int) {
-	var mutations []dreamMutation
-	applied := 0
-	attemptedMerges := make(map[model.AtomID]struct{})
-	byID := make(map[model.AtomID]model.Atom, len(clusterAtoms))
-	for _, a := range clusterAtoms {
-		byID[a.AtomID] = a
-	}
-
-	for _, op := range ops {
-		if op.Action == llm.DreamActiveNoOp {
-			continue
-		}
-		atomID, err := model.ParseAtomID(op.TargetID)
-		if err != nil {
-			continue
-		}
-		if op.Action == llm.DreamActiveMerge {
-			attemptedMerges[atomID] = struct{}{}
-			for _, raw := range op.MergeTargetIDs {
-				if otherID, err := model.ParseAtomID(raw); err == nil {
-					attemptedMerges[otherID] = struct{}{}
-				}
-			}
-		}
-		if _, already := run.TargetedAtoms[atomID]; already {
-			continue
-		}
-		snapAtom, inCluster := byID[atomID]
-		live, liveExists := ctx.Snap.Atoms[atomID]
-		if !inCluster || !liveExists ||
-			live.RevisionID != snapAtom.RevisionID ||
-			live.LifecycleStatus != model.AtomLifecycleActive ||
-			isAtomExfilBlocked(ctx.Snap, live) {
-			continue
-		}
-		hasOpen := false
-		for _, p := range ctx.Snap.Proposals {
-			if proposalAlreadyOpenForAtom(p, live) {
-				hasOpen = true
-				break
-			}
-		}
-		if hasOpen {
-			continue
-		}
-
-		evidenceRefs, sourceRefs, citedTimeUS, ok := selectOpEvidence(ctx, op, live.EvidenceRefs)
-		if !ok || len(evidenceRefs) == 0 || len(sourceRefs) == 0 {
-			continue
-		}
-		target := model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: live.AtomID}
-
-		switch op.Action {
-		case llm.DreamActiveReplace:
-			// Time monotonicity guard!
-			if citedTimeUS == 0 || citedTimeUS < live.CreatedAtUS {
-				continue
-			}
-			if op.RefinedAtom == nil {
-				continue
-			}
-			baseDraft := live.Draft()
-			mergedEv := mergeBoundedRefs(live.EvidenceRefs, sourceRefs, MaxDomainRefs)
-			nextDraft, ok := buildRefinedAtomDraft(baseDraft, *op.RefinedAtom, mergedEv)
-			if !ok {
-				continue
-			}
-			if nextDraft.Value.Equal(live.Value) && nextDraft.Kind == live.Kind {
-				continue
-			}
-			if textguard.AtomRefineStripsAllAnchors(live.Value, nextDraft.Value) {
-				slog.Warn("rejected anchor-stripping deep dream active atom replace",
-					"job_kind", Kind,
-					"atom_id", live.AtomID.String(),
-				)
-				continue
-			}
-			pl := model.ProposalPayload{
-				Kind: model.ProposalTargetAtom,
-				Atom: &model.AtomProposalPayload{
-					Operation: model.ProposalOpReplace,
-					Draft:     &nextDraft,
-				},
-			}
-			if pl.Validate(model.ProposalTargetAtom) == nil &&
-				ctx.emitActiveProposal(&mutations, evidenceRefs, sourceRefs, target, live.RevisionID, pl) {
-				run.TargetedAtoms[atomID] = struct{}{}
-				applied++
-			}
-
-		case llm.DreamActiveMerge:
-			if op.RefinedAtom == nil {
-				continue
-			}
-			inputs := []model.Atom{live}
-			seen := map[model.AtomID]struct{}{live.AtomID: {}}
-			for _, raw := range op.MergeTargetIDs {
-				otherID, err := model.ParseAtomID(raw)
-				if err != nil {
-					continue
-				}
-				if _, dup := seen[otherID]; dup {
-					continue
-				}
-				if _, targeted := run.TargetedAtoms[otherID]; targeted {
-					continue
-				}
-				seen[otherID] = struct{}{}
-				snapOther, inC := byID[otherID]
-				liveOther, exists := ctx.Snap.Atoms[otherID]
-				if !inC || !exists ||
-					liveOther.RevisionID != snapOther.RevisionID ||
-					liveOther.LifecycleStatus != model.AtomLifecycleActive ||
-					liveOther.Kind != live.Kind ||
-					!liveOther.Scope.Contains(live.Scope) ||
-					isAtomExfilBlocked(ctx.Snap, liveOther) {
-					continue
-				}
-				otherOpen := false
-				for _, p := range ctx.Snap.Proposals {
-					if proposalAlreadyOpenForAtom(p, liveOther) {
-						otherOpen = true
-						break
-					}
-				}
-				if otherOpen {
-					continue
-				}
-				inputs = append(inputs, liveOther)
-			}
-			if len(inputs) < 2 {
-				continue
-			}
-			revs := make([]model.RevisionID, len(inputs))
-			mergedEv := codec.NonNilSlice[string](slices.Clone(sourceRefs))
-			for i, a := range inputs {
-				revs[i] = a.RevisionID
-				mergedEv = mergeBoundedRefs(mergedEv, a.EvidenceRefs, MaxDomainRefs)
-			}
-			mergedRevRefs := sortedUniqueRevisions(revs)
-			baseDraft := live.Draft()
-			baseDraft.SupersedesRevisionRefs = mergedRevRefs
-			nextDraft, ok := buildRefinedAtomDraft(baseDraft, *op.RefinedAtom, mergedEv)
-			if !ok || nextDraft.Kind != live.Kind {
-				continue
-			}
-			oldTexts := make([]string, len(inputs))
-			for i, a := range inputs {
-				oldTexts[i] = textguard.AtomFullText(a.Value)
-			}
-			newText := textguard.AtomFullText(nextDraft.Value)
-			missing := textguard.MissingMergeSpecifics(oldTexts, newText)
-			if len(missing) > 0 {
-				slog.Warn("rejected lossy deep dream active atom merge",
-					"job_kind", Kind,
-					"atom_id", live.AtomID.String(),
-					"missing", missing[:min(len(missing), 6)],
-				)
-				// Already recorded in attemptedMerges -> ZERO negative pair pollution!
-				continue
-			}
-			nextDraft.SupersedesRevisionRefs = mergedRevRefs
-			pl := model.ProposalPayload{
-				Kind: model.ProposalTargetAtom,
-				Atom: &model.AtomProposalPayload{
-					Operation:          model.ProposalOpMerge,
-					Draft:              &nextDraft,
-					MergedRevisionRefs: mergedRevRefs,
-				},
-			}
-			combinedEv := mergeBoundedRefs(mergedEv, evidenceRefs, MaxDomainRefs)
-			if pl.Validate(model.ProposalTargetAtom) == nil &&
-				ctx.emitActiveProposal(&mutations, combinedEv, sourceRefs, target, live.RevisionID, pl) {
-				for _, a := range inputs {
-					run.TargetedAtoms[a.AtomID] = struct{}{}
-				}
-				applied++
-			}
-
-		case llm.DreamActiveDeprecate:
-			reason, ok := validatedDeprecateReason(op, citedTimeUS, live.CreatedAtUS)
-			if !ok {
-				continue
-			}
-			pl := model.ProposalPayload{
-				Kind: model.ProposalTargetAtom,
-				Atom: &model.AtomProposalPayload{
-					Operation: model.ProposalOpDeprecate,
-					Reason:    reason,
-				},
-			}
-			if pl.Validate(model.ProposalTargetAtom) == nil &&
-				ctx.emitActiveProposal(&mutations, evidenceRefs, sourceRefs, target, live.RevisionID, pl) {
-				run.TargetedAtoms[atomID] = struct{}{}
-				applied++
-			}
-		}
-	}
-
-	if len(clusterAtoms) >= 2 {
-		type untouchedAtom struct {
-			atom  model.Atom
-			feats map[string]struct{}
-		}
-		var untouched []untouchedAtom
-		for _, a := range clusterAtoms {
-			if _, targeted := run.TargetedAtoms[a.AtomID]; targeted {
-				continue
-			}
-			if _, attempted := attemptedMerges[a.AtomID]; attempted {
-				continue
-			}
-			if live, ok := ctx.Snap.Atoms[a.AtomID]; ok && live.RevisionID == a.RevisionID {
-				untouched = append(untouched, untouchedAtom{
-					atom:  a,
-					feats: textguard.FeatureSet(textguard.AtomSearchText(a.Value)),
-				})
-			}
-		}
-		pushNegativePairs(
-			&run.NegativePairs,
-			"active_atom",
-			untouched,
-			func(a, b untouchedAtom) bool {
-				return atomsOverlap(a.atom, a.feats, b.atom, b.feats)
-			},
-			func(a untouchedAtom) (string, string) {
-				return a.atom.AtomID.String(), a.atom.RevisionID.String()
-			},
-		)
-	}
-
-	return mutations, applied
-}
-
-func applyActiveProcedureOps(
-	ctx *activeApplyCtx,
-	clusterProcs []model.ProcedureRevision,
-	ops []llm.DeepDreamActiveOp,
-	run *activeRunState,
-) ([]dreamMutation, int) {
-	var mutations []dreamMutation
-	applied := 0
-	attemptedMerges := make(map[model.ProcedureID]struct{})
-	byID := make(map[model.ProcedureID]model.ProcedureRevision, len(clusterProcs))
-	for _, p := range clusterProcs {
-		byID[p.ProcedureID] = p
-	}
-
-	for _, op := range ops {
-		if op.Action == llm.DreamActiveNoOp {
-			continue
-		}
-		procID, err := model.ParseProcedureID(op.TargetID)
-		if err != nil {
-			continue
-		}
-		if op.Action == llm.DreamActiveMerge {
-			attemptedMerges[procID] = struct{}{}
-			for _, raw := range op.MergeTargetIDs {
-				if otherID, err := model.ParseProcedureID(raw); err == nil {
-					attemptedMerges[otherID] = struct{}{}
-				}
-			}
-		}
-		if _, already := run.TargetedProcs[procID]; already {
-			continue
-		}
-		snapProc, inCluster := byID[procID]
-		liveEntry, liveExists := ctx.Snap.ActiveProcs[procID]
-		if !inCluster || !liveExists {
-			continue
-		}
-		live := liveEntry.Revision
-		if live.RevisionID != snapProc.RevisionID || isProcExfilBlocked(ctx.Snap, live) {
-			continue
-		}
-		hasOpen := false
-		for _, p := range ctx.Snap.Proposals {
-			if proposalAlreadyOpenForProcedure(p, live) {
-				hasOpen = true
-				break
-			}
-		}
-		if hasOpen {
-			continue
-		}
-
-		evidenceRefs, sourceRefs, citedTimeUS, ok := selectOpEvidence(ctx, op, live.Draft.EvidenceRefs)
-		if !ok || len(evidenceRefs) == 0 || len(sourceRefs) == 0 {
-			continue
-		}
-		target := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: live.ProcedureID}
-
-		switch op.Action {
-		case llm.DreamActiveReplace:
-			// Time monotonicity guard!
-			if citedTimeUS == 0 || citedTimeUS < live.CreatedAtUS {
-				continue
-			}
-			if op.RefinedProcedure == nil {
-				continue
-			}
-			mergedEv := mergeBoundedRefs(live.Draft.EvidenceRefs, sourceRefs, MaxDomainRefs)
-			nextDraft, ok := buildRefinedProcedureDraft(live.Draft, *op.RefinedProcedure, mergedEv)
-			if !ok {
-				continue
-			}
-			if nextDraft.Equal(live.Draft) {
-				continue
-			}
-			if textguard.ProcedureRewriteCollapsesContent(live.Draft, nextDraft) {
-				slog.Warn("rejected collapsed deep dream active procedure replace",
-					"job_kind", Kind,
-					"procedure_id", live.ProcedureID.String(),
-				)
-				continue
-			}
-			pl := model.ProposalPayload{
-				Kind: model.ProposalTargetProcedure,
-				Procedure: &model.ProcedureProposalPayload{
-					Operation: model.ProposalOpReplace,
-					Draft:     &nextDraft,
-				},
-			}
-			combinedEv := mergeBoundedRefs(mergedEv, evidenceRefs, MaxDomainRefs)
-			if pl.Validate(model.ProposalTargetProcedure) == nil &&
-				ctx.emitActiveProposal(&mutations, combinedEv, sourceRefs, target, live.RevisionID, pl) {
-				run.TargetedProcs[procID] = struct{}{}
-				applied++
-			}
-
-		case llm.DreamActiveMerge:
-			if op.RefinedProcedure == nil {
-				continue
-			}
-			inputs := []model.ProcedureRevision{live}
-			seen := map[model.ProcedureID]struct{}{live.ProcedureID: {}}
-			for _, raw := range op.MergeTargetIDs {
-				otherID, err := model.ParseProcedureID(raw)
-				if err != nil {
-					continue
-				}
-				if _, dup := seen[otherID]; dup {
-					continue
-				}
-				if _, targeted := run.TargetedProcs[otherID]; targeted {
-					continue
-				}
-				seen[otherID] = struct{}{}
-				snapOther, inC := byID[otherID]
-				liveOtherEntry, exists := ctx.Snap.ActiveProcs[otherID]
-				if !inC || !exists {
-					continue
-				}
-				liveOther := liveOtherEntry.Revision
-				if liveOther.RevisionID != snapOther.RevisionID ||
-					liveOther.Draft.Kind != live.Draft.Kind ||
-					!liveOther.Draft.Scope.Contains(live.Draft.Scope) ||
-					isProcExfilBlocked(ctx.Snap, liveOther) {
-					continue
-				}
-				otherOpen := false
-				for _, p := range ctx.Snap.Proposals {
-					if proposalAlreadyOpenForProcedure(p, liveOther) {
-						otherOpen = true
-						break
-					}
-				}
-				if otherOpen {
-					continue
-				}
-				inputs = append(inputs, liveOther)
-			}
-			if len(inputs) < 2 {
-				continue
-			}
-			revs := make([]model.RevisionID, len(inputs))
-			mergedEv := codec.NonNilSlice[string](slices.Clone(sourceRefs))
-			for i, p := range inputs {
-				revs[i] = p.RevisionID
-				mergedEv = mergeBoundedRefs(mergedEv, p.Draft.EvidenceRefs, MaxDomainRefs)
-			}
-			mergedRevRefs := sortedUniqueRevisions(revs)
-			nextDraft, ok := buildRefinedProcedureDraft(live.Draft, *op.RefinedProcedure, mergedEv)
-			if !ok || nextDraft.Kind != live.Draft.Kind {
-				continue
-			}
-			oldTexts := make([]string, len(inputs))
-			for i, p := range inputs {
-				oldTexts[i] = textguard.ProcedureFullText(p.Draft)
-			}
-			newText := textguard.ProcedureFullText(nextDraft)
-			missing := textguard.MissingMergeSpecifics(oldTexts, newText)
-			if len(missing) > 0 {
-				slog.Warn("rejected lossy deep dream active procedure merge",
-					"job_kind", Kind,
-					"procedure_id", live.ProcedureID.String(),
-					"missing", missing[:min(len(missing), 6)],
-				)
-				// Already recorded in attemptedMerges -> ZERO negative pair pollution!
-				continue
-			}
-			pl := model.ProposalPayload{
-				Kind: model.ProposalTargetProcedure,
-				Procedure: &model.ProcedureProposalPayload{
-					Operation:          model.ProposalOpMerge,
-					Draft:              &nextDraft,
-					MergedRevisionRefs: mergedRevRefs,
-				},
-			}
-			combinedEv := mergeBoundedRefs(mergedEv, evidenceRefs, MaxDomainRefs)
-			if pl.Validate(model.ProposalTargetProcedure) == nil &&
-				ctx.emitActiveProposal(&mutations, combinedEv, sourceRefs, target, live.RevisionID, pl) {
-				for _, p := range inputs {
-					run.TargetedProcs[p.ProcedureID] = struct{}{}
-				}
-				applied++
-			}
-
-		case llm.DreamActiveDeprecate:
-			reason, ok := validatedDeprecateReason(op, citedTimeUS, live.CreatedAtUS)
-			if !ok {
-				continue
-			}
-			pl := model.ProposalPayload{
-				Kind: model.ProposalTargetProcedure,
-				Procedure: &model.ProcedureProposalPayload{
-					Operation: model.ProposalOpDeprecate,
-					Reason:    reason,
-				},
-			}
-			if pl.Validate(model.ProposalTargetProcedure) == nil &&
-				ctx.emitActiveProposal(&mutations, evidenceRefs, sourceRefs, target, live.RevisionID, pl) {
-				run.TargetedProcs[procID] = struct{}{}
-				applied++
-			}
-		}
-	}
-
-	if len(clusterProcs) >= 2 {
-		type untouchedProc struct {
-			proc  model.ProcedureRevision
-			feats map[string]struct{}
-		}
-		var untouched []untouchedProc
-		for _, p := range clusterProcs {
-			if _, targeted := run.TargetedProcs[p.ProcedureID]; targeted {
-				continue
-			}
-			if _, attempted := attemptedMerges[p.ProcedureID]; attempted {
-				continue
-			}
-			if liveEntry, ok := ctx.Snap.ActiveProcs[p.ProcedureID]; ok && liveEntry.Revision.RevisionID == p.RevisionID {
-				untouched = append(untouched, untouchedProc{
-					proc:  p,
-					feats: textguard.FeatureSet(textguard.ProcedureSearchText(p.Draft)),
-				})
-			}
-		}
-		pushNegativePairs(
-			&run.NegativePairs,
-			"active_procedure",
-			untouched,
-			func(a, b untouchedProc) bool {
-				return procsOverlap(a.proc, a.feats, b.proc, b.feats)
-			},
-			func(a untouchedProc) (string, string) {
-				return a.proc.ProcedureID.String(), a.proc.RevisionID.String()
-			},
-		)
-	}
-
-	return mutations, applied
 }

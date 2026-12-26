@@ -233,7 +233,9 @@ func TestStage1_ExfilGate_ZeroHTTPCallsForBlockedProposals(t *testing.T) {
 					[]model.SourceObservationID{oClean.ObsID}, []string{oClean.ObsID.String()},
 				)
 				doomed := h.seedActiveAtom(doomedDraft, model.AuthorityAgentInferred, t0+100)
-				guards, err := AtomDeletionGuards(doomed.AtomID, doomedDraft, []string{oClean.ObsID.String()})
+				guards, err := model.DeriveAtomDeletionGuards(
+					doomed.AtomID, doomedDraft.Kind, doomedDraft.Value, doomedDraft.Scope, []string{oClean.ObsID.String()},
+				)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -271,7 +273,9 @@ func TestStage1_ExfilGate_ZeroHTTPCallsForBlockedProposals(t *testing.T) {
 					baseAtom, repDraft,
 					[]string{oClean.ObsID.String()}, []string{oClean.ObsID.String()}, t0+500,
 				)
-				guards, err := AtomDeletionGuards(baseAtom.AtomID, baseDraft, []string{oClean.ObsID.String()})
+				guards, err := model.DeriveAtomDeletionGuards(
+					baseAtom.AtomID, baseDraft.Kind, baseDraft.Value, baseDraft.Scope, []string{oClean.ObsID.String()},
+				)
 				if err != nil {
 					t.Fatal(err)
 				}

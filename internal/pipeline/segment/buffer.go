@@ -144,17 +144,15 @@ func SessionHWMs(
 	}
 
 	// 1. All non-superseded current work_episodes linked to sessionID.
-	liveEpisodeIDs := make(map[string]struct{})
 	if err := sqliteutil.ForEach(r.Conn(), `
-		SELECT e.episode_id, e.payload_json
+		SELECT e.payload_json
 		FROM episode_sessions es
 		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
 		WHERE es.session_id = ?
 		  AND e.lifecycle_status <> 'superseded'
 	`, func(stmt *sqlite3.Stmt) error {
-		liveEpisodeIDs[stmt.ColumnText(0)] = struct{}{}
 		var ep model.WorkEpisode
-		if json.Unmarshal([]byte(stmt.ColumnText(1)), &ep) == nil {
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &ep) == nil {
 			for _, obsID := range ep.SourceObservationRefs {
 				s := obsID.String()
 				committed[s] = struct{}{}
@@ -165,7 +163,6 @@ func SessionHWMs(
 	}, sessionID); err != nil {
 		return nil, nil, fmt.Errorf("%w: query episode_sessions: %v", ErrStore, err)
 	}
-	_ = liveEpisodeIDs
 
 	// 2. Also inspect resolved work_bindings -> operations whose episode is live.
 	var opIDs []string

@@ -557,27 +557,181 @@ func ExecuteJob(
 	nowUS int64,
 	admitCheck AdmissionCheckFunc,
 ) (ExecuteOutcome, error) {
+	_ = maxWallTime
 	if st == nil || job.State != "leased" || job.Kind != JobKind || job.ConfigHash != effectiveConfigHash {
 		return ExecuteOutcome{}, ErrInvalidInput
 	}
 
-	var (
-		episode          model.WorkEpisode
-		trigger          model.SemanticDigestTrigger
-		prepared         *PreparedEpisode
-		repositoryName   *string
-		priorContext     *llm.EpisodePriorContext
-		dailyUsage       llm.Usage
-		episodeSuccesses int
-		alreadySucceeded bool
-		staleEpisode     bool
+	promptHash := llm.EpisodeSummaryPromptHash()
+
+	// Step A: Short ReadTx to load episode, trajectory, prior context, and quota.
+	// Released completely BEFORE any outbound LLM HTTP traffic!
+	state, err := loadSynthesisState(ctx, st, ledger, cas, cfg, job, promptHash, nowUS)
+	if err != nil {
+		return ExecuteOutcome{}, err
+	}
+
+	// Empty trajectory -> terminal failed/unsupported without LLM calls.
+	if state.prepared == nil || len(state.prepared.Entries) == 0 || len(state.prepared.SelectedDirectRefs) == 0 {
+		term, err := commitSimpleTerminalJob(ctx, st, job, state.episode, "failed", "failed", "unsupported")
+		if err != nil {
+			return ExecuteOutcome{}, err
+		}
+		return ExecuteOutcome{Job: term, TerminalReason: "unsupported"}, nil
+	}
+
+	// Idempotent no-delta when identical fingerprint already succeeded.
+	if state.alreadySucceeded {
+		term, err := commitSimpleTerminalJob(ctx, st, job, state.episode, "succeeded", "succeeded", "completed")
+		if err != nil {
+			return ExecuteOutcome{}, err
+		}
+		return ExecuteOutcome{Job: term, NoDelta: true, TerminalReason: "completed"}, nil
+	}
+
+	episode := state.episode
+	prepared := state.prepared
+	fingerprint := state.fingerprint
+
+	// Build sorted unique all-episode obs refs for chunked admission checks.
+	allEpisodeRefs := make([]string, len(episode.SourceObservationRefs))
+	for i, id := range episode.SourceObservationRefs {
+		allEpisodeRefs[i] = id.String()
+	}
+	slices.Sort(allEpisodeRefs)
+	allEpisodeRefs = slices.Compact(allEpisodeRefs)
+
+	checkAdmission := makeEpisodeAdmissionChecker(st, episode.RevisionID.String(), allEpisodeRefs, admitCheck)
+
+	// Enforce full controlling-repo + suppression admission BEFORE micro-episode commit
+	// AND BEFORE any outbound LLM HTTP traffic (even when admitCheck == nil).
+	if err := ctx.Err(); err != nil {
+		return ExecuteOutcome{}, err
+	}
+	if err := checkAdmission(ctx); err != nil {
+		return ExecuteOutcome{}, mapAdmissionErr(ctx, err)
+	}
+
+	// Micro-episode deterministic skip: 0 LLM calls, 0 daily quota consumed!
+	if prepared.IsTrivialMicroEpisode() {
+		return commitTrivialMicroEpisode(ctx, st, cfg, job, prepared, promptHash, fingerprint, nowUS)
+	}
+
+	if client == nil {
+		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
+			promptHash, fingerprint, model.DerivationProviderUnavailable, llm.Usage{}, nowUS)
+	}
+
+	// =========================================================================
+	// EXACT 5-STEP HIGH-FIDELITY PREPROCESSING PIPELINE
+	// =========================================================================
+	// Step 1: Extract touched artifacts BEFORE compaction!
+	touchedArtifacts := ExtractTouchedArtifacts(prepared.Entries, prepared.Episode)
+	// Step 2: Compact 15 read-only tools preserving ALL error results verbatim!
+	_ = CompactLowSignalToolEntries(prepared.Entries)
+	// Step 3: 5-role head+tail trims!
+	truncatedRefs := ApplyRoleAwareTrim(prepared.Entries, 1.0)
+
+	started := time.Now()
+
+	// Step 4: > 192 KiB selective parallel LLM tool pre-compression!
+	maxPreCalls := 0
+	if cfg.Llm.DailyCallBudget > state.dailyUsage.Calls+1 {
+		rem := cfg.Llm.DailyCallBudget - (state.dailyUsage.Calls + 1)
+		maxPreCalls = int(min(uint64(rem), uint64(PreCompressMaxParallel)))
+	}
+	preUsage, preCompressed := SelectivePreCompressTools(ctx, prepared.Entries, client, maxPreCalls, checkAdmission)
+	if err := ctx.Err(); err != nil {
+		return ExecuteOutcome{}, err
+	}
+
+	// Step 5: <= 360 KiB proportional safety scaling (respecting per-role floors)!
+	trajectory, serializedLen, scaleTrimmed := BuildAndScaleTrajectory(
+		prepared.Episode,
+		prepared.Entries,
+		state.repositoryName,
+		state.priorContext,
+		touchedArtifacts,
 	)
 
-	promptHash := llm.EpisodeSummaryPromptHash()
-	var fingerprint [32]byte
+	estimatedInput := uint64((serializedLen + 3) / 4)
+	quotaBlocked := cfg.Llm.EpisodeEnrichment == config.EpisodeEnrichmentOff ||
+		state.episodeSuccesses >= int(cfg.Llm.MaxEpisodeEnrichments) ||
+		!llm.QuotaHasPreCallCapacity(cfg.Llm, state.dailyUsage, satAddU64(estimatedInput, preUsage.InputTokens))
+	if quotaBlocked {
+		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
+			promptHash, fingerprint, model.DerivationBudgetExhausted, preUsage, nowUS)
+	}
 
-	// Step A: Short ReadTx to load episode, collect trajectory, prior context, and quota.
-	// Released completely BEFORE any outbound LLM HTTP traffic!
+	// Outbound Stage 2b single-hop summary + Atom LLM call (with pre-HTTP admission!).
+	summaryOut, mainUsage, llmErr := client.DeriveEpisodeSummary(ctx, trajectory, checkAdmission)
+	elapsedUS := uint64(max(time.Since(started)/time.Microsecond, 1))
+
+	if err := ctx.Err(); err != nil {
+		return ExecuteOutcome{}, err
+	}
+	if errors.Is(llmErr, context.Canceled) || errors.Is(llmErr, context.DeadlineExceeded) {
+		return ExecuteOutcome{}, llmErr
+	}
+	if err := checkAdmission(ctx); err != nil {
+		return ExecuteOutcome{}, mapAdmissionErr(ctx, err)
+	}
+
+	if llmErr != nil {
+		if errors.Is(llmErr, ErrNotAdmitted) {
+			return ExecuteOutcome{}, ErrBaseConflict
+		}
+		status, mainCall := classifyProviderError(llmErr)
+		failUsage := llm.Usage{
+			InputTokens:  satAddU64(preUsage.InputTokens, mainUsage.InputTokens),
+			OutputTokens: satAddU64(preUsage.OutputTokens, mainUsage.OutputTokens),
+			Calls:        satAddU32(preUsage.Calls, mainCall),
+			WallTimeUS:   elapsedUS,
+		}
+		// Zero-snapshot failure audit: write directly without reloading full projection!
+		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
+			promptHash, fingerprint, status, failUsage, nowUS)
+	}
+
+	totalUsage := combineSynthesisUsage(preUsage, mainUsage, elapsedUS)
+	if !llm.QuotaAllowsAdditional(cfg.Llm, state.dailyUsage, totalUsage) {
+		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
+			promptHash, fingerprint, model.DerivationBudgetExhausted, totalUsage, nowUS)
+	}
+
+	inputOmission := buildInputBudgetOmission(truncatedRefs, preCompressed, scaleTrimmed)
+
+	// Step C: Atomic single-WriteTx commit verifying live episode currency.
+	return commitSynthesisResult(
+		ctx, st, cfg, job, state, promptHash, summaryOut, inputOmission, totalUsage, preCompressed, scaleTrimmed, nowUS,
+	)
+}
+
+type synthesisLoadState struct {
+	episode          model.WorkEpisode
+	trigger          model.SemanticDigestTrigger
+	prepared         *PreparedEpisode
+	repositoryName   *string
+	priorContext     *llm.EpisodePriorContext
+	dailyUsage       llm.Usage
+	episodeSuccesses int
+	fingerprint      [32]byte
+	alreadySucceeded bool
+}
+
+func loadSynthesisState(
+	ctx context.Context,
+	st *store.Store,
+	ledger llm.QuotaLedger,
+	cas segment.CASReader,
+	cfg config.Config,
+	job store.Job,
+	promptHash [32]byte,
+	nowUS int64,
+) (*synthesisLoadState, error) {
+	state := &synthesisLoadState{}
+	var staleEpisode bool
+
 	err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		ep, found, isCurrent, err := loadEpisodeByRevision(rx.Conn(), job.TargetRevision)
 		if err != nil {
@@ -603,148 +757,113 @@ func ExecuteJob(
 			staleEpisode = true
 			return nil
 		}
-		episode = ep
-		trigger = trig
+		state.episode = ep
+		state.trigger = trig
 
-		prepared, err = CollectEpisode(rx, cas, ep, trig)
+		state.prepared, err = CollectEpisode(rx, cas, ep, trig)
 		if err != nil {
 			return err
 		}
-		if len(prepared.Entries) == 0 || len(prepared.SelectedDirectRefs) == 0 {
+		if len(state.prepared.Entries) == 0 || len(state.prepared.SelectedDirectRefs) == 0 {
 			return nil
 		}
 
-		fingerprint, err = model.JobFingerprint(
-			ep.EpisodeID,
-			ep.RevisionID,
-			ep.SemanticWatermark,
-			ep.SourceWatermark,
-			prepared.SelectedDirectRefs,
-			cfg.Llm.Model,
-			promptHash,
-			SingleHopSchemaVersion,
-			job.AlgorithmRevision,
-			job.ConfigHash,
+		state.fingerprint, err = model.JobFingerprint(
+			ep.EpisodeID, ep.RevisionID, ep.SemanticWatermark, ep.SourceWatermark,
+			state.prepared.SelectedDirectRefs, cfg.Llm.Model, promptHash,
+			SingleHopSchemaVersion, job.AlgorithmRevision, job.ConfigHash,
 		)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
 
-		alreadySucceeded, err = hasSucceededRunOrDigest(rx.Conn(), ep.EpisodeID.String(), ep.SourceWatermark, fingerprint)
+		state.alreadySucceeded, err = hasSucceededRunOrDigest(rx.Conn(), ep.EpisodeID.String(), ep.SourceWatermark, state.fingerprint)
 		if err != nil {
 			return err
 		}
-		if alreadySucceeded || prepared.IsTrivialMicroEpisode() {
+		if state.alreadySucceeded || state.prepared.IsTrivialMicroEpisode() {
 			return nil
 		}
 
 		if ep.RepositoryInstanceID != nil {
-			repositoryName = store.RepositoryDisplayName(rx, ep.RepositoryInstanceID.String())
+			state.repositoryName = store.RepositoryDisplayName(rx, ep.RepositoryInstanceID.String())
 		}
-		priorContext = CollectPriorContext(rx, cas, ep)
+		state.priorContext = CollectPriorContext(rx, cas, ep)
 
 		persisted, _, err := rx.ReadDailyLLMUsage(ctx, nowUS, job.JobID)
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrStore, err)
 		}
-		dailyUsage = llm.UsageFromDerivationQuota(persisted)
+		state.dailyUsage = llm.UsageFromDerivationQuota(persisted)
 		if ledger != nil {
-			dailyUsage = llm.AddUsage(dailyUsage, ledger.InteractiveUsage(nowUS))
+			state.dailyUsage = llm.AddUsage(state.dailyUsage, ledger.InteractiveUsage(nowUS))
 		}
-		episodeSuccesses, err = countEpisodeSucceededRuns(rx.Conn(), ep.EpisodeID.String())
+		state.episodeSuccesses, err = countEpisodeSucceededRuns(rx.Conn(), ep.EpisodeID.String())
 		return err
 	})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ExecuteOutcome{}, ctxErr
+			return nil, ctxErr
 		}
-		return ExecuteOutcome{}, err
+		return nil, err
 	}
 	if staleEpisode {
-		return ExecuteOutcome{}, ErrBaseConflict
+		return nil, ErrBaseConflict
 	}
+	return state, nil
+}
 
-	// Empty trajectory -> terminal failed/unsupported without LLM calls.
-	if prepared == nil || len(prepared.Entries) == 0 || len(prepared.SelectedDirectRefs) == 0 {
-		ref := job.TargetRevision
-		term := store.MakeTerminalJob(job, "failed", "failed", "unsupported", &ref, nil)
-		var leaseLost bool
-		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-			ok, err := tx.JobLeaseMatches(job, true)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				leaseLost = true
-				return nil
-			}
-			blocked, err := episodeAccessBlockedInDB(tx, episode)
-			if err != nil {
-				return err
-			}
-			if blocked {
-				leaseLost = true
-				return nil
-			}
-			term.UpdatedSeq = tx.Seq()
-			return tx.UpsertJob(term)
-		}); err != nil {
-			return ExecuteOutcome{}, err
+func commitSimpleTerminalJob(
+	ctx context.Context,
+	st *store.Store,
+	job store.Job,
+	episode model.WorkEpisode,
+	state, outcome, reason string,
+) (store.Job, error) {
+	ref := job.TargetRevision
+	term := store.MakeTerminalJob(job, state, outcome, reason, &ref, nil)
+	var leaseLost bool
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		ok, err := tx.JobLeaseMatches(job, true)
+		if err != nil {
+			return err
 		}
-		if leaseLost {
-			return ExecuteOutcome{}, ErrBaseConflict
+		if !ok {
+			leaseLost = true
+			return nil
 		}
-		return ExecuteOutcome{Job: term, TerminalReason: "unsupported"}, nil
+		blocked, err := episodeAccessBlockedInDB(tx, episode)
+		if err != nil {
+			return err
+		}
+		if blocked {
+			leaseLost = true
+			return nil
+		}
+		term.UpdatedSeq = tx.Seq()
+		return tx.UpsertJob(term)
+	}); err != nil {
+		return store.Job{}, err
 	}
-
-	// Idempotent no-delta when identical fingerprint already succeeded.
-	if alreadySucceeded {
-		ref := job.TargetRevision
-		term := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &ref, nil)
-		var leaseLost bool
-		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-			ok, err := tx.JobLeaseMatches(job, true)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				leaseLost = true
-				return nil
-			}
-			blocked, err := episodeAccessBlockedInDB(tx, episode)
-			if err != nil {
-				return err
-			}
-			if blocked {
-				leaseLost = true
-				return nil
-			}
-			term.UpdatedSeq = tx.Seq()
-			return tx.UpsertJob(term)
-		}); err != nil {
-			return ExecuteOutcome{}, err
-		}
-		if leaseLost {
-			return ExecuteOutcome{}, ErrBaseConflict
-		}
-		return ExecuteOutcome{Job: term, NoDelta: true, TerminalReason: "completed"}, nil
+	if leaseLost {
+		return store.Job{}, ErrBaseConflict
 	}
+	return term, nil
+}
 
-	// Build sorted unique all-episode obs refs for chunked admission checks.
-	allEpisodeRefs := make([]string, len(episode.SourceObservationRefs))
-	for i, id := range episode.SourceObservationRefs {
-		allEpisodeRefs[i] = id.String()
-	}
-	slices.Sort(allEpisodeRefs)
-	allEpisodeRefs = slices.Compact(allEpisodeRefs)
-
-	checkAdmission := func(admitCtx context.Context) error {
+func makeEpisodeAdmissionChecker(
+	st *store.Store,
+	revID string,
+	allEpisodeRefs []string,
+	admitCheck AdmissionCheckFunc,
+) func(context.Context) error {
+	return func(admitCtx context.Context) error {
 		if err := admitCtx.Err(); err != nil {
 			return err
 		}
 		var denied bool
 		err := st.WithReadTx(admitCtx, func(rx *store.ReadTx) error {
-			liveEp, found, isCurrent, err := loadEpisodeByRevision(rx.Conn(), episode.RevisionID.String())
+			liveEp, found, isCurrent, err := loadEpisodeByRevision(rx.Conn(), revID)
 			if err != nil {
 				return err
 			}
@@ -781,110 +900,19 @@ func ExecuteJob(
 		}
 		return nil
 	}
+}
 
-	// Enforce full controlling-repo + suppression admission BEFORE micro-episode commit
-	// AND BEFORE any outbound LLM HTTP traffic (even when admitCheck == nil).
-	if err := ctx.Err(); err != nil {
-		return ExecuteOutcome{}, err
+func mapAdmissionErr(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
-	if err := checkAdmission(ctx); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ExecuteOutcome{}, ctxErr
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return ExecuteOutcome{}, err
-		}
-		return ExecuteOutcome{}, ErrBaseConflict
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
 	}
+	return ErrBaseConflict
+}
 
-	// Micro-episode deterministic skip: 0 LLM calls, 0 daily quota consumed!
-	if prepared.IsTrivialMicroEpisode() {
-		return commitTrivialMicroEpisode(ctx, st, cfg, job, prepared, promptHash, fingerprint, nowUS)
-	}
-
-	if client == nil {
-		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
-			promptHash, fingerprint, model.DerivationProviderUnavailable, llm.Usage{}, nowUS)
-	}
-
-	// =========================================================================
-	// EXACT 5-STEP HIGH-FIDELITY PREPROCESSING PIPELINE
-	// =========================================================================
-	// Step 1: Extract touched artifacts BEFORE compaction!
-	touchedArtifacts := ExtractTouchedArtifacts(prepared.Entries, prepared.Episode)
-	// Step 2: Compact 15 read-only tools preserving ALL error results verbatim!
-	_ = CompactLowSignalToolEntries(prepared.Entries)
-	// Step 3: 5-role head+tail trims!
-	truncatedRefs := ApplyRoleAwareTrim(prepared.Entries, 1.0)
-
-	started := time.Now()
-
-	// Step 4: > 192 KiB selective parallel LLM tool pre-compression!
-	maxPreCalls := 0
-	if cfg.Llm.DailyCallBudget > dailyUsage.Calls+1 {
-		rem := cfg.Llm.DailyCallBudget - (dailyUsage.Calls + 1)
-		maxPreCalls = int(min(uint64(rem), uint64(PreCompressMaxParallel)))
-	}
-	preUsage, preCompressed := SelectivePreCompressTools(ctx, prepared.Entries, client, maxPreCalls, checkAdmission)
-	if err := ctx.Err(); err != nil {
-		return ExecuteOutcome{}, err
-	}
-
-	// Step 5: <= 360 KiB proportional safety scaling (respecting per-role floors)!
-	trajectory, serializedLen, scaleTrimmed := BuildAndScaleTrajectory(
-		prepared.Episode,
-		prepared.Entries,
-		repositoryName,
-		priorContext,
-		touchedArtifacts,
-	)
-
-	estimatedInput := uint64((serializedLen + 3) / 4)
-	quotaBlocked := cfg.Llm.EpisodeEnrichment == config.EpisodeEnrichmentOff ||
-		episodeSuccesses >= int(cfg.Llm.MaxEpisodeEnrichments) ||
-		!llm.QuotaHasPreCallCapacity(cfg.Llm, dailyUsage, satAddU64(estimatedInput, preUsage.InputTokens))
-	if quotaBlocked {
-		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
-			promptHash, fingerprint, model.DerivationBudgetExhausted, preUsage, nowUS)
-	}
-
-	// Outbound Stage 2b single-hop summary + Atom LLM call (with pre-HTTP admission!).
-	summaryOut, mainUsage, llmErr := client.DeriveEpisodeSummary(ctx, trajectory, checkAdmission)
-	elapsedUS := uint64(max(time.Since(started)/time.Microsecond, 1))
-
-	if err := ctx.Err(); err != nil {
-		return ExecuteOutcome{}, err
-	}
-	if errors.Is(llmErr, context.Canceled) || errors.Is(llmErr, context.DeadlineExceeded) {
-		return ExecuteOutcome{}, llmErr
-	}
-
-	if err := checkAdmission(ctx); err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ExecuteOutcome{}, ctxErr
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return ExecuteOutcome{}, err
-		}
-		return ExecuteOutcome{}, ErrBaseConflict
-	}
-
-	if llmErr != nil {
-		if errors.Is(llmErr, ErrNotAdmitted) {
-			return ExecuteOutcome{}, ErrBaseConflict
-		}
-		status, mainCall := classifyProviderError(llmErr)
-		failUsage := llm.Usage{
-			InputTokens:  satAddU64(preUsage.InputTokens, mainUsage.InputTokens),
-			OutputTokens: satAddU64(preUsage.OutputTokens, mainUsage.OutputTokens),
-			Calls:        satAddU32(preUsage.Calls, mainCall),
-			WallTimeUS:   elapsedUS,
-		}
-		// Zero-snapshot failure audit: write directly without reloading full projection!
-		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
-			promptHash, fingerprint, status, failUsage, nowUS)
-	}
-
+func combineSynthesisUsage(preUsage, mainUsage llm.Usage, elapsedUS uint64) llm.Usage {
 	totalCalls := satAddU32(preUsage.Calls, max(mainUsage.Calls, 1))
 	if totalCalls > model.MaxDerivationCalls {
 		totalCalls = model.MaxDerivationCalls
@@ -893,37 +921,47 @@ func ExecuteJob(
 	if totalWallUS == 0 {
 		totalWallUS = elapsedUS
 	}
-	totalUsage := llm.Usage{
+	return llm.Usage{
 		InputTokens:  satAddU64(preUsage.InputTokens, mainUsage.InputTokens),
 		OutputTokens: satAddU64(preUsage.OutputTokens, mainUsage.OutputTokens),
 		Calls:        totalCalls,
 		WallTimeUS:   totalWallUS,
 	}
+}
 
-	if !llm.QuotaAllowsAdditional(cfg.Llm, dailyUsage, totalUsage) {
-		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
-			promptHash, fingerprint, model.DerivationBudgetExhausted, totalUsage, nowUS)
+func buildInputBudgetOmission(truncatedRefs []string, preCompressed, scaleTrimmed bool) *model.SemanticOmission {
+	if len(truncatedRefs) == 0 && !preCompressed && !scaleTrimmed {
+		return nil
 	}
-
-	var inputOmission *model.SemanticOmission
-	if len(truncatedRefs) > 0 || preCompressed || scaleTrimmed {
-		var reason string
-		switch {
-		case preCompressed && (len(truncatedRefs) > 0 || scaleTrimmed):
-			reason = "Large tool-call outputs were pre-compressed and oversized fields were head+tail trimmed within the provider budget."
-		case preCompressed:
-			reason = "Large tool-call outputs were selectively pre-compressed within the provider budget."
-		default:
-			reason = "Oversized protected fields were head+tail trimmed within the provider budget."
-		}
-		inputOmission = &model.SemanticOmission{
-			Category:   "episode_input_budget",
-			Reason:     reason,
-			DirectRefs: codec.NonNilSlice[string]{},
-		}
+	var reason string
+	switch {
+	case preCompressed && (len(truncatedRefs) > 0 || scaleTrimmed):
+		reason = "Large tool-call outputs were pre-compressed and oversized fields were head+tail trimmed within the provider budget."
+	case preCompressed:
+		reason = "Large tool-call outputs were selectively pre-compressed within the provider budget."
+	default:
+		reason = "Oversized protected fields were head+tail trimmed within the provider budget."
 	}
+	return &model.SemanticOmission{
+		Category:   "episode_input_budget",
+		Reason:     reason,
+		DirectRefs: codec.NonNilSlice[string]{},
+	}
+}
 
-	// Step C: Atomic single-WriteTx commit verifying live episode currency.
+func commitSynthesisResult(
+	ctx context.Context,
+	st *store.Store,
+	cfg config.Config,
+	job store.Job,
+	state *synthesisLoadState,
+	promptHash [32]byte,
+	summaryOut llm.EpisodeSummary,
+	inputOmission *model.SemanticOmission,
+	totalUsage llm.Usage,
+	preCompressed, scaleTrimmed bool,
+	nowUS int64,
+) (ExecuteOutcome, error) {
 	var (
 		committedDigest    model.SemanticDigest
 		committedRun       model.SemanticDerivationRun
@@ -933,7 +971,7 @@ func ExecuteJob(
 		conflictOnCommit   bool
 	)
 
-	err = st.WithWriteTx(ctx, func(tx *store.Tx) error {
+	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
@@ -942,7 +980,7 @@ func ExecuteJob(
 			conflictOnCommit = true
 			return nil
 		}
-		liveEp, found, isCurrent, err := loadEpisodeByRevision(tx.Conn(), episode.RevisionID.String())
+		liveEp, found, isCurrent, err := loadEpisodeByRevision(tx.Conn(), state.episode.RevisionID.String())
 		if err != nil {
 			return err
 		}
@@ -960,18 +998,12 @@ func ExecuteJob(
 		}
 
 		app := MaterializeEpisodeSummary(
-			summaryOut,
-			liveEp,
-			prepared.Entries,
-			prepared.SelectedDirectRefs,
-			prepared.UserMessageCount,
-			prepared.ToolCallRounds,
-			nowUS,
-			inputOmission,
+			summaryOut, liveEp, state.prepared.Entries, state.prepared.SelectedDirectRefs,
+			state.prepared.UserMessageCount, state.prepared.ToolCallRounds, nowUS, inputOmission,
 		)
-
-		digest := buildDigest(liveEp, trigger, prepared.SelectedDirectRefs, app,
-			model.DigestStatusLLMEnriched, cfg.Llm.Model, promptHash, job.AlgorithmRevision, job.ConfigHash, fingerprint, nowUS)
+		digest := buildDigest(liveEp, state.trigger, state.prepared.SelectedDirectRefs, app,
+			model.DigestStatusLLMEnriched, cfg.Llm.Model, promptHash,
+			job.AlgorithmRevision, job.ConfigHash, state.fingerprint, nowUS)
 		if err := digest.Validate(); err != nil {
 			slog.Warn("materialized episode digest failed domain validation",
 				"episode_id", liveEp.EpisodeID.String(), "error", err)
@@ -979,8 +1011,8 @@ func ExecuteJob(
 			return nil
 		}
 
-		run, err := buildDerivationRun(liveEp, prepared.SelectedDirectRefs, model.DerivationSucceeded, totalUsage,
-			cfg.Llm.Model, promptHash, job.AlgorithmRevision, job.ConfigHash, fingerprint, nowUS)
+		run, err := buildDerivationRun(liveEp, state.prepared.SelectedDirectRefs, model.DerivationSucceeded, totalUsage,
+			cfg.Llm.Model, promptHash, job.AlgorithmRevision, job.ConfigHash, state.fingerprint, nowUS)
 		if err != nil {
 			return err
 		}
@@ -1022,8 +1054,8 @@ func ExecuteJob(
 		return ExecuteOutcome{}, ErrBaseConflict
 	}
 	if schemaInvalid {
-		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
-			promptHash, fingerprint, model.DerivationSchemaRejected, totalUsage, nowUS)
+		return auditProviderErrorDirect(ctx, st, cfg, job, state.episode, state.prepared.SelectedDirectRefs,
+			promptHash, state.fingerprint, model.DerivationSchemaRejected, totalUsage, nowUS)
 	}
 
 	return ExecuteOutcome{
@@ -1574,9 +1606,7 @@ func markEpisodePredecessorSearchDocsHistorical(tx *store.Tx, prevRevID, episode
 	return nil
 }
 
-func buildDigestSearchText(d model.SemanticDigest) string {
-	var parts []string
-	parts = append(parts, d.SemanticDigestID.String())
+func appendDigestSearchLines(parts []string, d model.SemanticDigest) []string {
 	if d.Application.KeyInsight != nil && *d.Application.KeyInsight != "" {
 		parts = append(parts, *d.Application.KeyInsight)
 	}
@@ -1595,31 +1625,22 @@ func buildDigestSearchText(d model.SemanticDigest) string {
 	if d.Application.Approach != nil && *d.Application.Approach != "" {
 		parts = append(parts, *d.Application.Approach)
 	}
+	return parts
+}
+
+func buildDigestSearchText(d model.SemanticDigest) string {
+	parts := appendDigestSearchLines([]string{d.SemanticDigestID.String()}, d)
 	return strings.TrimSpace(strings.Join(parts, "\n"))
 }
 
 func buildEpisodeSearchText(ep model.WorkEpisode, d model.SemanticDigest) string {
-	var parts []string
-	parts = append(parts, ep.EpisodeID.String(), ep.PhaseContract.PhaseLabel, ep.PhaseContract.LocalGoal)
-	parts = append(parts, "digest:"+d.SemanticDigestID.String())
-	if d.Application.KeyInsight != nil && *d.Application.KeyInsight != "" {
-		parts = append(parts, *d.Application.KeyInsight)
+	parts := []string{
+		ep.EpisodeID.String(),
+		ep.PhaseContract.PhaseLabel,
+		ep.PhaseContract.LocalGoal,
+		"digest:" + d.SemanticDigestID.String(),
 	}
-	for _, list := range [][]model.SemanticStructuredDelta{
-		d.Application.DecisionDelta,
-		d.Application.FailedRoutes,
-		d.Application.OutcomeDelta,
-		d.Application.OpenLoops,
-		d.Application.ResolvedItems,
-		d.Application.ProgressDelta,
-	} {
-		for _, item := range list {
-			parts = append(parts, item.Label+": "+item.Value)
-		}
-	}
-	if d.Application.Approach != nil && *d.Application.Approach != "" {
-		parts = append(parts, *d.Application.Approach)
-	}
+	parts = appendDigestSearchLines(parts, d)
 	parts = append(parts, ep.OpenLoops...)
 	return strings.TrimSpace(strings.Join(parts, "\n"))
 }

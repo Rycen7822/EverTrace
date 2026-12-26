@@ -83,10 +83,12 @@ func TestDreamDeletionGuardsMatchForgetObjectAndReviewService(t *testing.T) {
 	)
 	atom := h.seedActiveAtom(atomDraft, model.AuthorityAgentInferred, ts)
 
-	// Verify AtomDeletionGuards == governance.ComputeAtomDeletionGuards == model.DeriveAtomDeletionGuards.
-	dreamAtomG, err := AtomDeletionGuards(atom.AtomID, atomDraft, []string{oOrig.String()})
+	// Verify model.DeriveAtomDeletionGuards == governance.ComputeAtomDeletionGuards.
+	dreamAtomG, err := model.DeriveAtomDeletionGuards(
+		atom.AtomID, atomDraft.Kind, atomDraft.Value, atomDraft.Scope, []string{oOrig.String()},
+	)
 	if err != nil {
-		t.Fatalf("AtomDeletionGuards: %v", err)
+		t.Fatalf("DeriveAtomDeletionGuards: %v", err)
 	}
 	govAtomG, err := governance.ComputeAtomDeletionGuards(atom.AtomID, atomDraft.Kind, atomDraft.Value, atomDraft.Scope, []string{oOrig.String()})
 	if err != nil {

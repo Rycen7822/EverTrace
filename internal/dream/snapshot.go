@@ -1283,12 +1283,6 @@ const (
 	deletionFixedSuppression
 )
 
-// AtomDeletionGuards computes content-free ObjectDeletionGuards using the shared
-// canonical model helper matching ForgetObject, ReviewService, and extract.
-func AtomDeletionGuards(atomID model.AtomID, draft model.AtomDraft, sourceCohortRefs []string) (model.ObjectDeletionGuards, error) {
-	return model.DeriveAtomDeletionGuards(atomID, draft.Kind, draft.Value, draft.Scope, sourceCohortRefs)
-}
-
 func classifyProposalDeletion(snap *repoSnapshot, proposal model.RevisionProposal) deletionAdmissionKind {
 	if snap == nil || !snap.HasDeletions() {
 		return deletionClear
