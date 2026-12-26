@@ -133,10 +133,7 @@ func (s *Service) HandleIssueMcpBinding(
 		ToolUseID:                cmd.ToolUseID,
 		AgentID:                  cmd.AgentID,
 		BoundCwd:                 cmd.BoundCwd,
-		Action:                   string(cmd.OriginalInput.Action),
 		Workspace:                cmd.OriginalInput.Workspace,
-		Input:                    cmd.OriginalInput.Input,
-		Refs:                     cmd.OriginalInput.Refs,
 		LauncherProtocolRevision: cmd.LauncherProtocolRevision,
 	}, report)
 	if err != nil {
@@ -190,7 +187,7 @@ func (s *Service) Handle(ctx context.Context, req Request) (*CallOutcome, error)
 		return s.finalizeOutcome(req.Action, emptyEnvelope(reqID, ipc.McpStatusInvalidInput, "unresolved", "unknown", "invalid_call"), AddOrganizeTargetBytes), nil
 	}
 
-	if err := s.bindings.PinClientCwd(req.ConnectionID, req.ClientCwd); err != nil {
+	if !wire.ValidLexicalAbsolutePath(req.ClientCwd) {
 		return s.finalizeOutcome(req.Action, scopeUnresolvedEnvelope(reqID), AddOrganizeTargetBytes), nil
 	}
 

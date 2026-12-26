@@ -266,12 +266,6 @@ type MCPActionOutcome struct {
 	AuditRef       string
 }
 
-type revMCPNoopRollback struct {
-	out *MCPActionOutcome
-}
-
-func (e *revMCPNoopRollback) Error() string { return "governance: mcp noop rollback" }
-
 func (s *ReviewService) revWithMCPActionTx(
 	ctx context.Context,
 	fn func(tx *store.Tx) (*MCPActionOutcome, error),
@@ -283,14 +277,14 @@ func (s *ReviewService) revWithMCPActionTx(
 			return err
 		}
 		if out == nil || (out.Status != "ok" && out.Status != "partial") {
-			return &revMCPNoopRollback{out: out}
+			return &noopRollback[*MCPActionOutcome]{val: out}
 		}
 		res = out
 		return nil
 	})
-	var noop *revMCPNoopRollback
+	var noop *noopRollback[*MCPActionOutcome]
 	if errors.As(err, &noop) {
-		return noop.out, nil
+		return noop.val, nil
 	}
 	if err != nil {
 		return nil, err
@@ -498,7 +492,7 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 			return unresolved(), nil
 		}
 
-		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err != nil && !errors.Is(err, store.ErrNotFound) {
+		if ev, err := tx.GetGovernanceAuditByRequestID(req.RequestID.String()); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
 		} else if ev != nil {
 			var saved revMCPAddAuditPayload
@@ -520,7 +514,7 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 				if rErr != nil {
 					return nil, rErr
 				}
-				return nil, &revMCPNoopRollback{out: replayed}
+				return nil, &noopRollback[*MCPActionOutcome]{val: replayed}
 			}
 			return revMCPErrorOutcome("conflict", scopeLabel, "idempotency_conflict"), nil
 		}
@@ -590,8 +584,8 @@ func (s *ReviewService) MCPAdd(ctx context.Context, req MCPAddRequest) (*MCPActi
 			ScopeLabel:        scopeLabel,
 			RequestDigest:     reqDigest,
 		}
-		auditID, _, err := revRecordAudit(
-			tx, req.RequestID.String(), "mcp_client", "mcp_add",
+		auditID, _, err := tx.RecordGovernanceAudit(
+			req.RequestID.String(), "mcp_client", "mcp_add",
 			"source_observation", targetID, nil, nowUS, auditPayload,
 		)
 		if err != nil {

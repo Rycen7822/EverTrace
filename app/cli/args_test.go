@@ -3,12 +3,12 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -20,322 +20,92 @@ import (
 )
 
 func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
-	jobID := model.NewJobID()
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	invID := model.NewJobID()
+	jobID, repoID, wtID, invID := model.NewJobID(), model.NewRepositoryID(), model.NewWorktreeID(), model.NewJobID()
+	hostPtr := func(h HostTarget) *HostTarget { return &h }
 
 	validCases := []struct {
-		name  string
-		argv  []string
-		check func(t *testing.T, got *Args)
+		name string
+		argv []string
+		want Args
 	}{
+		{"no_args_help", nil, Args{Mode: ModeHelp}},
+		{"help_with_config", []string{"--config", "/missing/config.toml", "--help"}, Args{ConfigPath: "/missing/config.toml", Mode: ModeHelp}},
+		{"version", []string{"--version"}, Args{Mode: ModeVersion}},
+		{"daemon_default", []string{"--daemon"}, Args{Mode: ModeDaemon}},
 		{
-			name: "no_args_help",
-			argv: nil,
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeHelp || got.ConfigPath != "" {
-					t.Fatalf("got %+v", got)
-				}
+			"daemon_maint",
+			[]string{"--config", "/etc/et.toml", "--daemon", "--maintenance"},
+			Args{ConfigPath: "/etc/et.toml", Mode: ModeDaemon, Maintenance: true},
+		},
+		{"config_check", []string{"--config-check"}, Args{Mode: ModeConfigCheck}},
+		{"config_show", []string{"--config-show"}, Args{Mode: ModeConfigShowEffective}},
+		{"config_show_eff", []string{"--config-show-effective"}, Args{Mode: ModeConfigShowEffective}},
+		{"config_reload", []string{"--config-reload"}, Args{Mode: ModeConfigReload}},
+		{"config_reload_sock", []string{"--config-reload", "--socket", "/tmp/et.sock"}, Args{Mode: ModeConfigReload, SocketPath: "/tmp/et.sock"}},
+		{"doctor", []string{"--doctor"}, Args{Mode: ModeDoctor}},
+		{"compact", []string{"--compact"}, Args{Mode: ModeCompact}},
+		{"install_auto", []string{"--install", "/bin/codex"}, Args{Mode: ModeInstall, InstallExecutable: "/bin/codex"}},
+		{
+			"install_host_first",
+			[]string{"--install", "--host", "pi", "/bin/pi"},
+			Args{Mode: ModeInstall, InstallHost: hostPtr(HostPi), InstallExecutable: "/bin/pi"},
+		},
+		{
+			"install_exe_first",
+			[]string{"--install", "/bin/agy", "--host", "agy"},
+			Args{Mode: ModeInstall, InstallHost: hostPtr(HostAgy), InstallExecutable: "/bin/agy"},
+		},
+		{"uninstall_default", []string{"--uninstall"}, Args{Mode: ModeUninstall, UninstallHost: UninstallCodex}},
+		{"uninstall_all", []string{"--uninstall", "--host", "all"}, Args{Mode: ModeUninstall, UninstallHost: UninstallAll}},
+		{"export_multi", []string{"--export", "atom:1", "proc:2"}, Args{Mode: ModeExport, ExportRefs: []string{"atom:1", "proc:2"}}},
+		{"backup_create", []string{"--backup", "create"}, Args{Mode: ModeBackupCreate}},
+		{"backup_verify", []string{"--backup", "verify", string(jobID)}, Args{Mode: ModeBackupVerify, BackupJobID: jobID}},
+		{"restore", []string{"--restore", "/tmp/backup-1"}, Args{Mode: ModeRestore, RestoreBackupPath: "/tmp/backup-1"}},
+		{"mcp_plain", []string{"--mcp"}, Args{Mode: ModeMCP}},
+		{"mcp_locator", []string{"--mcp", "--host-executable", "/usr/bin/codex", "--host-config", "/home/u/.codex/config.toml"}, Args{Mode: ModeMCP}},
+		{"web_default", []string{"--web"}, Args{Mode: ModeWeb, WebPort: 18473}},
+		{"web_zero", []string{"--web", "--port", "0"}, Args{Mode: ModeWeb, WebPort: 0}},
+		{"web_custom", []string{"--web", "--port", "4173"}, Args{Mode: ModeWeb, WebPort: 4173}},
+		{
+			"admin_sess_queue",
+			[]string{"--admin", "session", "queue", "sess_01-AB"},
+			Args{Mode: ModeAdminSession, AdminSessionAction: AdminSessionQueue, AdminSessionID: "sess_01-AB"},
+		},
+		{
+			"admin_sess_revoke",
+			[]string{"--admin", "session", "revoke", "sess_02"},
+			Args{Mode: ModeAdminSession, AdminSessionAction: AdminSessionRevoke, AdminSessionID: "sess_02"},
+		},
+		{
+			"admin_repo_disable",
+			[]string{"--admin", "repository", "disable", string(repoID), "4"},
+			Args{Mode: ModeAdminRepository, AdminRepoAction: ipc.RepositoryAccessDisable, AdminRepoID: repoID, AdminRepoExpected: 4},
+		},
+		{
+			"admin_repo_enable",
+			[]string{"--admin", "repository", "enable", string(repoID), "2", string(wtID)},
+			Args{
+				Mode: ModeAdminRepository, AdminRepoAction: ipc.RepositoryAccessEnable,
+				AdminRepoID: repoID, AdminRepoExpected: 2, AdminRepoWorktreeID: &wtID,
 			},
 		},
 		{
-			name: "help_with_missing_config",
-			argv: []string{"--config", "/missing/config.toml", "--help"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeHelp || got.ConfigPath != "/missing/config.toml" {
-					t.Fatalf("got %+v", got)
-				}
+			"admin_repo_rescan",
+			[]string{"--admin", "repository", "rescan", string(repoID), "7", string(wtID), string(invID)},
+			Args{
+				Mode: ModeAdminRepository, AdminRepoAction: ipc.RepositoryAccessRescan,
+				AdminRepoID: repoID, AdminRepoExpected: 7, AdminRepoWorktreeID: &wtID, AdminRepoInventory: &invID,
 			},
 		},
-		{
-			name: "version",
-			argv: []string{"--version"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeVersion {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "daemon_default",
-			argv: []string{"--daemon"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeDaemon || got.Maintenance {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "daemon_maintenance",
-			argv: []string{"--config", "/etc/et.toml", "--daemon", "--maintenance"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeDaemon || !got.Maintenance || got.ConfigPath != "/etc/et.toml" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "config_check",
-			argv: []string{"--config-check"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeConfigCheck {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "config_show",
-			argv: []string{"--config-show"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeConfigShowEffective {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "config_show_effective",
-			argv: []string{"--config-show-effective"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeConfigShowEffective {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "config_reload_default",
-			argv: []string{"--config-reload"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeConfigReload || got.SocketPath != "" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "config_reload_socket",
-			argv: []string{"--config-reload", "--socket", "/tmp/et.sock"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeConfigReload || got.SocketPath != "/tmp/et.sock" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "doctor_plain",
-			argv: []string{"--doctor"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeDoctor {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "compact",
-			argv: []string{"--compact"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeCompact {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "install_auto",
-			argv: []string{"--install", "/bin/codex"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeInstall || got.InstallHost != nil || got.InstallExecutable != "/bin/codex" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "install_host_first",
-			argv: []string{"--install", "--host", "pi", "/bin/pi"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeInstall || got.InstallHost == nil || *got.InstallHost != HostPi || got.InstallExecutable != "/bin/pi" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "install_exe_first_host_agy",
-			argv: []string{"--install", "/bin/agy", "--host", "agy"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeInstall || got.InstallHost == nil || *got.InstallHost != HostAgy || got.InstallExecutable != "/bin/agy" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "uninstall_default_codex",
-			argv: []string{"--uninstall"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeUninstall || got.UninstallHost != UninstallCodex {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "uninstall_all",
-			argv: []string{"--uninstall", "--host", "all"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeUninstall || got.UninstallHost != UninstallAll {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "export_multiple",
-			argv: []string{"--export", "atom:1", "proc:2"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeExport || len(got.ExportRefs) != 2 || got.ExportRefs[0] != "atom:1" || got.ExportRefs[1] != "proc:2" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "backup_create",
-			argv: []string{"--backup", "create"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeBackupCreate {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "backup_verify",
-			argv: []string{"--backup", "verify", string(jobID)},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeBackupVerify || got.BackupJobID != jobID {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "restore",
-			argv: []string{"--restore", "/tmp/backup-1"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeRestore || got.RestoreBackupPath != "/tmp/backup-1" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "mcp_plain",
-			argv: []string{"--mcp"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeMCP {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "mcp_locator",
-			argv: []string{"--mcp", "--host-executable", "/usr/bin/codex", "--host-config", "/home/u/.codex/config.toml"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeMCP {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "web_default_port",
-			argv: []string{"--web"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeWeb || got.WebPort != 18473 {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "web_ephemeral_port_zero",
-			argv: []string{"--web", "--port", "0"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeWeb || got.WebPort != 0 {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "web_custom_port",
-			argv: []string{"--web", "--port", "4173"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeWeb || got.WebPort != 4173 {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "admin_session_queue",
-			argv: []string{"--admin", "session", "queue", "sess_01-AB"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeAdminSession || got.AdminSessionAction != AdminSessionQueue || got.AdminSessionID != "sess_01-AB" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "admin_session_revoke",
-			argv: []string{"--admin", "session", "revoke", "sess_02"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeAdminSession || got.AdminSessionAction != AdminSessionRevoke || got.AdminSessionID != "sess_02" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "admin_repo_disable",
-			argv: []string{"--admin", "repository", "disable", string(repoID), "4"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeAdminRepository || got.AdminRepoAction != ipc.RepositoryAccessDisable || got.AdminRepoID != repoID || got.AdminRepoExpected != 4 || got.AdminRepoWorktreeID != nil || got.AdminRepoInventory != nil {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "admin_repo_enable",
-			argv: []string{"--admin", "repository", "enable", string(repoID), "2", string(wtID)},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeAdminRepository || got.AdminRepoAction != ipc.RepositoryAccessEnable || got.AdminRepoWorktreeID == nil || *got.AdminRepoWorktreeID != wtID || got.AdminRepoInventory != nil {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "admin_repo_rescan_with_inventory",
-			argv: []string{"--admin", "repository", "rescan", string(repoID), "7", string(wtID), string(invID)},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeAdminRepository || got.AdminRepoAction != ipc.RepositoryAccessRescan || got.AdminRepoInventory == nil || *got.AdminRepoInventory != invID {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "deep_dream_all",
-			argv: []string{"--deep-dream"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeDeepDream || got.DeepDreamRepoID != nil {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "deep_dream_repo",
-			argv: []string{"--deep-dream", "--repo", string(repoID)},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeDeepDream || got.DeepDreamRepoID == nil || *got.DeepDreamRepoID != repoID {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
+		{"deep_dream_all", []string{"--deep-dream"}, Args{Mode: ModeDeepDream}},
+		{"deep_dream_repo", []string{"--deep-dream", "--repo", string(repoID)}, Args{Mode: ModeDeepDream, DeepDreamRepoID: &repoID}},
 	}
-
 	for _, tc := range validCases {
 		t.Run("valid_"+tc.name, func(t *testing.T) {
 			got, err := ParseArgs(tc.argv)
-			if err != nil {
-				t.Fatalf("ParseArgs(%q) failed: %v", tc.argv, err)
+			if err != nil || !reflect.DeepEqual(*got, tc.want) {
+				t.Fatalf("ParseArgs(%q) = %+v, err=%v; want %+v", tc.argv, got, err, tc.want)
 			}
-			tc.check(t, got)
 		})
 	}
 
@@ -343,7 +113,6 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 	for i := 1; i < len(tooManyRefs); i++ {
 		tooManyRefs[i] = "ref"
 	}
-
 	invalidCases := []struct {
 		name string
 		argv []string
@@ -354,22 +123,22 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 		{"retired_tui_bare", []string{"tui"}},
 		{"retired_upgrade", []string{"--upgrade"}},
 		{"retired_upgrade_check", []string{"--upgrade", "--check", "/pkg"}},
-		{"retired_upgrade_live_host", []string{"--upgrade", "--live-host", "/host"}},
-		{"config_without_mode", []string{"--config", "/a.toml"}},
-		{"config_missing_path", []string{"--config"}},
-		{"config_flag_as_path", []string{"--config", "--help"}},
+		{"retired_upgrade_live", []string{"--upgrade", "--live-host", "/host"}},
+		{"config_only", []string{"--config", "/a.toml"}},
+		{"config_missing", []string{"--config"}},
+		{"config_flag_path", []string{"--config", "--help"}},
 		{"config_after_mode", []string{"--config-check", "--config", "/a.toml"}},
-		{"mutually_exclusive_modes", []string{"--help", "--version"}},
+		{"two_modes", []string{"--help", "--version"}},
 		{"help_extra", []string{"--help", "extra"}},
 		{"version_extra", []string{"--version", "extra"}},
-		{"daemon_unknown_flag", []string{"--daemon", "--browse-only"}},
+		{"daemon_unknown", []string{"--daemon", "--browse-only"}},
 		{"daemon_extra", []string{"--daemon", "--maintenance", "extra"}},
-		{"config_show_bare_effective", []string{"show", "--effective"}},
+		{"show_bare", []string{"show", "--effective"}},
 		{"config_show_extra", []string{"--config-show", "extra"}},
-		{"config_show_effective_extra", []string{"--config-show-effective", "extra"}},
-		{"config_reload_rel_socket", []string{"--config-reload", "--socket", "rel/sock"}},
-		{"config_reload_missing_socket", []string{"--config-reload", "--socket"}},
-		{"config_reload_unknown", []string{"--config-reload", "--bad"}},
+		{"config_show_eff_extra", []string{"--config-show-effective", "extra"}},
+		{"reload_rel_sock", []string{"--config-reload", "--socket", "rel/sock"}},
+		{"reload_missing_sock", []string{"--config-reload", "--socket"}},
+		{"reload_unknown", []string{"--config-reload", "--bad"}},
 		{"doctor_refresh_retired", []string{"--doctor", "--refresh-host", "--host", "agy"}},
 		{"doctor_host_extra", []string{"--doctor", "--host", "pi"}},
 		{"compact_extra", []string{"--compact", "extra"}},
@@ -384,54 +153,46 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 		{"uninstall_extra", []string{"--uninstall", "--host", "pi", "extra"}},
 		{"backup_empty", []string{"--backup"}},
 		{"backup_create_extra", []string{"--backup", "create", "extra"}},
-		{"backup_verify_missing_id", []string{"--backup", "verify"}},
+		{"backup_verify_missing", []string{"--backup", "verify"}},
 		{"backup_verify_bad_id", []string{"--backup", "verify", "not-a-uuid"}},
 		{"backup_verify_extra", []string{"--backup", "verify", string(jobID), "extra"}},
 		{"restore_missing", []string{"--restore"}},
-		{"restore_flag_as_path", []string{"--restore", "--force"}},
+		{"restore_flag_path", []string{"--restore", "--force"}},
 		{"restore_extra", []string{"--restore", "/a", "/b"}},
 		{"export_empty", []string{"--export"}},
 		{"export_flag_ref", []string{"--export", "--flag"}},
 		{"export_too_many", tooManyRefs},
-		{"export_invalid_utf8", []string{"--export", string([]byte{0xff})}},
-		{"mcp_partial_locator", []string{"--mcp", "--host-executable", "/bin/codex"}},
+		{"export_bad_utf8", []string{"--export", string([]byte{0xff})}},
+		{"mcp_partial", []string{"--mcp", "--host-executable", "/bin/codex"}},
 		{"mcp_rel_exe", []string{"--mcp", "--host-executable", "rel/codex", "--host-config", "/a/cfg"}},
 		{"mcp_rel_cfg", []string{"--mcp", "--host-executable", "/bin/codex", "--host-config", "rel/cfg"}},
 		{"mcp_wrong_order", []string{"--mcp", "--host-config", "/a/cfg", "--host-executable", "/bin/codex"}},
-		{"web_bad_port_str", []string{"--web", "--port", "invalid"}},
-		{"web_bad_port_neg", []string{"--web", "--port", "-1"}},
-		{"web_bad_port_plus", []string{"--web", "--port", "+80"}},
-		{"web_bad_port_overflow", []string{"--web", "--port", "65536"}},
+		{"web_bad_str", []string{"--web", "--port", "invalid"}},
+		{"web_neg", []string{"--web", "--port", "-1"}},
+		{"web_plus", []string{"--web", "--port", "+80"}},
+		{"web_overflow", []string{"--web", "--port", "65536"}},
 		{"web_missing_port", []string{"--web", "--port"}},
-		{"web_unknown_flag", []string{"--web", "--host", "127.0.0.1"}},
+		{"web_unknown", []string{"--web", "--host", "127.0.0.1"}},
 		{"admin_empty", []string{"--admin"}},
 		{"admin_bad_subject", []string{"--admin", "other"}},
-		{"admin_session_bad_action", []string{"--admin", "session", "delete", "s1"}},
-		{"admin_session_flag_id", []string{"--admin", "session", "queue", "--s1"}},
-		{"admin_session_bad_chars", []string{"--admin", "session", "queue", "bad/id"}},
-		{"admin_session_too_long", []string{"--admin", "session", "queue", strings.Repeat("a", 257)}},
+		{"admin_sess_bad_action", []string{"--admin", "session", "delete", "s1"}},
+		{"admin_sess_flag_id", []string{"--admin", "session", "queue", "--s1"}},
+		{"admin_sess_bad_chars", []string{"--admin", "session", "queue", "bad/id"}},
+		{"admin_sess_too_long", []string{"--admin", "session", "queue", strings.Repeat("a", 257)}},
 		{"admin_repo_zero_rev", []string{"--admin", "repository", "disable", string(repoID), "0"}},
-		{"admin_repo_disable_extra_wt", []string{"--admin", "repository", "disable", string(repoID), "1", string(wtID)}},
-		{"admin_repo_enable_missing_wt", []string{"--admin", "repository", "enable", string(repoID), "1"}},
+		{"admin_repo_disable_wt", []string{"--admin", "repository", "disable", string(repoID), "1", string(wtID)}},
+		{"admin_repo_enable_no_wt", []string{"--admin", "repository", "enable", string(repoID), "1"}},
 		{"admin_repo_bad_id", []string{"--admin", "repository", "disable", string(wtID), "1"}},
-		{"deep_dream_missing_repo", []string{"--deep-dream", "--repo"}},
+		{"deep_dream_no_repo", []string{"--deep-dream", "--repo"}},
 		{"deep_dream_bad_repo", []string{"--deep-dream", "--repo", string(wtID)}},
-		{"deep_dream_positional", []string{"--deep-dream", string(repoID)}},
+		{"deep_dream_pos", []string{"--deep-dream", string(repoID)}},
 		{"removed_migrate_v2", []string{"--migrate-v2", "--source", "/a"}},
 	}
-
 	for _, tc := range invalidCases {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
-			var stdout, stderr bytes.Buffer
-			code := Run(context.Background(), tc.argv, Deps{Stdout: &stdout, Stderr: &stderr})
-			if code != 2 {
-				t.Fatalf("Run(%q) exit code = %d, want 2 (stdout=%q stderr=%q)", tc.argv, code, stdout.String(), stderr.String())
-			}
-			if stdout.Len() != 0 {
-				t.Fatalf("Run(%q) wrote unexpected stdout: %q", tc.argv, stdout.String())
-			}
-			if !strings.HasPrefix(stderr.String(), "evertrace: ") {
-				t.Fatalf("Run(%q) stderr missing 'evertrace: ' prefix: %q", tc.argv, stderr.String())
+			code, out, errStr := runCLICmd(tc.argv, Deps{})
+			if code != 2 || out != "" || !strings.HasPrefix(errStr, "evertrace: ") {
+				t.Fatalf("Run(%q) code=%d out=%q err=%q", tc.argv, code, out, errStr)
 			}
 		})
 	}
@@ -440,55 +201,33 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 func TestUsageContainsAllModesAndExcludesTUI(t *testing.T) {
 	u := Usage()
 	for _, needle := range []string{
-		"--help",
-		"--version",
-		"--daemon [--maintenance]",
-		"--web [--port PORT]",
-		"127.0.0.1:18473",
-		"--doctor",
-		"--config-check",
-		"--config-show",
-		"--config-show-effective",
-		"--config-reload [--socket",
-		"--install HOST_EXECUTABLE",
-		"--uninstall",
-		"--compact",
-		"--backup create",
-		"--backup verify BACKUP_JOB_ID",
-		"--export OBJECT_REF",
-		"--restore BACKUP_PATH",
-		"--mcp [--host-executable",
-		"--host-config",
-		"--admin session",
-		"--admin repository",
-		"--deep-dream [--repo REPOSITORY_ID]",
+		"--help", "--version", "--daemon [--maintenance]", "--web [--port PORT]", "127.0.0.1:18473",
+		"--doctor", "--config-check", "--config-show", "--config-show-effective", "--config-reload [--socket",
+		"--install HOST_EXECUTABLE", "--uninstall", "--compact", "--backup create", "--backup verify BACKUP_JOB_ID",
+		"--export OBJECT_REF", "--restore BACKUP_PATH", "--mcp [--host-executable", "--host-config",
+		"--admin session", "--admin repository", "--deep-dream [--repo REPOSITORY_ID]",
 	} {
 		if !strings.Contains(u, needle) {
 			t.Errorf("Usage() missing %q", needle)
 		}
 	}
 	if strings.Contains(u, "--tui") {
-		t.Errorf("Usage() must not mention retired --tui")
+		t.Error("Usage() must not mention retired --tui")
 	}
-
 	for _, retired := range [][]string{{"--tui"}, {"tui"}} {
-		var stdout, stderr bytes.Buffer
-		code := Run(context.Background(), retired, Deps{Stdout: &stdout, Stderr: &stderr})
-		if code != 2 || !strings.Contains(stderr.String(), "--web") {
-			t.Fatalf("retired %v: code=%d stderr=%q", retired, code, stderr.String())
+		if code, _, errStr := runCLICmd(retired, Deps{}); code != 2 || !strings.Contains(errStr, "--web") {
+			t.Fatalf("retired %v: code=%d stderr=%q", retired, code, errStr)
 		}
 	}
 }
 
 func TestConfigPrecedenceIgnoresXDGAndSupportsLiveU32Max(t *testing.T) {
 	root := t.TempDir()
-	homeDir := filepath.Join(root, "home")
-	if err := os.MkdirAll(filepath.Join(homeDir, ".evertrace"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	xdgDir := filepath.Join(root, "xdg")
-	if err := os.MkdirAll(filepath.Join(xdgDir, "evertrace"), 0o700); err != nil {
-		t.Fatal(err)
+	homeDir, xdgDir := filepath.Join(root, "home"), filepath.Join(root, "xdg")
+	for _, d := range []string{filepath.Join(homeDir, ".evertrace"), filepath.Join(xdgDir, "evertrace")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(xdgDir, "evertrace", "config.toml"), []byte("invalid = ["), 0o600); err != nil {
 		t.Fatal(err)
@@ -505,85 +244,45 @@ func TestConfigPrecedenceIgnoresXDGAndSupportsLiveU32Max(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defaultCfgPath := filepath.Join(homeDir, ".evertrace", "config.toml")
-	if err := os.WriteFile(defaultCfgPath, []byte(validTOML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	explicitCfgPath := filepath.Join(root, "explicit.toml")
-	if err := os.WriteFile(explicitCfgPath, []byte(validTOML), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	makeLookup := func(m map[string]string) func(string) (string, bool) {
-		return func(k string) (string, bool) {
-			v, ok := m[k]
-			return v, ok
+	defaultCfg := filepath.Join(homeDir, ".evertrace", "config.toml")
+	explicitCfg := filepath.Join(root, "explicit.toml")
+	for _, p := range []string{defaultCfg, explicitCfg} {
+		if err := os.WriteFile(p, []byte(validTOML), 0o600); err != nil {
+			t.Fatal(err)
 		}
 	}
 
-	var out, errBuf bytes.Buffer
-	code := Run(context.Background(), []string{"--config-check"}, Deps{
-		Stdout:    &out,
-		Stderr:    &errBuf,
-		LookupEnv: makeLookup(map[string]string{"HOME": homeDir, "XDG_CONFIG_HOME": xdgDir}),
-	})
-	if code != 0 || strings.TrimSpace(out.String()) != "configuration is valid" {
-		t.Fatalf("default config-check failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	if code, out, errStr := runCLICmd([]string{"--config-check"}, Deps{
+		LookupEnv: mapLookupEnv(map[string]string{"HOME": homeDir, "XDG_CONFIG_HOME": xdgDir}),
+	}); code != 0 || strings.TrimSpace(out) != "configuration is valid" {
+		t.Fatalf("default config-check: code=%d out=%q err=%q", code, out, errStr)
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--config-check"}, Deps{
-		Stdout: &out,
-		Stderr: &errBuf,
-		LookupEnv: makeLookup(map[string]string{
-			"HOME":             homeDir,
-			"EVERTRACE_CONFIG": filepath.Join(root, "missing.toml"),
-		}),
-	})
-	if code != 2 {
-		t.Fatalf("EVERTRACE_CONFIG override to missing file got code=%d, want 2", code)
+	overrideLookup := mapLookupEnv(map[string]string{"HOME": homeDir, "EVERTRACE_CONFIG": filepath.Join(root, "missing.toml")})
+	if code, _, _ := runCLICmd([]string{"--config-check"}, Deps{LookupEnv: overrideLookup}); code != 2 {
+		t.Fatalf("EVERTRACE_CONFIG missing got code=%d, want 2", code)
 	}
-
 	for _, flag := range []string{"--config-show", "--config-show-effective"} {
-		out.Reset()
-		errBuf.Reset()
-		code = Run(context.Background(), []string{"--config", explicitCfgPath, flag}, Deps{
-			Stdout: &out,
-			Stderr: &errBuf,
-			LookupEnv: makeLookup(map[string]string{
-				"HOME":             homeDir,
-				"EVERTRACE_CONFIG": filepath.Join(root, "missing.toml"),
-			}),
-		})
-		if code != 0 {
-			t.Fatalf("%s failed: code=%d err=%q", flag, code, errBuf.String())
-		}
-		if !strings.Contains(out.String(), "daily_call_budget = 4294967295") {
-			t.Fatalf("%s missing u32::MAX daily_call_budget: %s", flag, out.String())
+		code, out, errStr := runCLICmd([]string{"--config", explicitCfg, flag}, Deps{LookupEnv: overrideLookup})
+		if code != 0 || !strings.Contains(out, "daily_call_budget = 4294967295") {
+			t.Fatalf("%s: code=%d err=%q out=%s", flag, code, errStr, out)
 		}
 	}
 }
 
 func TestExportDepsInjection(t *testing.T) {
-	var out, errBuf bytes.Buffer
 	root := t.TempDir()
 	cfgPath := writeTestConfig(t, root, filepath.Join(root, "data"))
-	var exportReq ExportRequest
-	code := Run(context.Background(), []string{"--config", cfgPath, "--export", "atom:1", "proc:2"}, Deps{
-		Stdout: &out,
-		Stderr: &errBuf,
+	var got ExportRequest
+	code, _, errStr := runCLICmd([]string{"--config", cfgPath, "--export", "atom:1", "proc:2"}, Deps{
 		ExportRunner: func(_ context.Context, req ExportRequest, stdout, _ io.Writer) error {
-			exportReq = req
+			got = req
 			_, _ = io.WriteString(stdout, `{"status":"published"}`+"\n")
 			return nil
 		},
 	})
-	if code != 0 {
-		t.Fatalf("wired export failed: code=%d err=%q", code, errBuf.String())
-	}
-	if len(exportReq.Refs) != 2 || exportReq.Refs[0] != "atom:1" || exportReq.DataDir != filepath.Join(root, "data") {
-		t.Fatalf("unexpected exportReq: %+v", exportReq)
+	if code != 0 || len(got.Refs) != 2 || got.Refs[0] != "atom:1" || got.DataDir != filepath.Join(root, "data") {
+		t.Fatalf("export injection: code=%d err=%q req=%+v", code, errStr, got)
 	}
 }
 
@@ -593,80 +292,72 @@ func TestLoadEffectiveConfigRejectsSymlinkOversizedAndFIFO(t *testing.T) {
 
 	symPath := filepath.Join(root, "sym.toml")
 	if err := os.Symlink(validPath, symPath); err != nil {
-		t.Fatalf("Symlink: %v", err)
+		t.Fatal(err)
 	}
-	if _, _, err := LoadEffectiveConfig(symPath, nil); !errors.Is(err, syscall.ELOOP) {
-		t.Fatalf("LoadEffectiveConfig(symlink) got %v, want ELOOP", err)
-	}
-
-	oversizedPath := filepath.Join(root, "oversized.toml")
-	prefix := []byte("config_version = 1\n# ")
-	oversized := make([]byte, config.MaxConfinedConfigBytes+1)
-	copy(oversized, prefix)
-	for i := len(prefix); i < len(oversized); i++ {
+	oversized := append([]byte("config_version = 1\n# "), make([]byte, config.MaxConfinedConfigBytes-20)...)
+	for i := 21; i < len(oversized); i++ {
 		oversized[i] = 'x'
 	}
-	if err := os.WriteFile(oversizedPath, oversized, 0o600); err != nil {
-		t.Fatalf("WriteFile oversized: %v", err)
-	}
-	if _, _, err := LoadEffectiveConfig(oversizedPath, nil); !errors.Is(err, config.ErrInvalidToml) {
-		t.Fatalf("LoadEffectiveConfig(oversized) got %v, want ErrInvalidToml", err)
-	}
-
+	oversizedPath := filepath.Join(root, "oversized.toml")
 	badUTF8Path := filepath.Join(root, "bad-utf8.toml")
-	if err := os.WriteFile(badUTF8Path, []byte("config_version = 1\n# \xff\xfe\n"), 0o600); err != nil {
-		t.Fatalf("WriteFile bad UTF-8: %v", err)
+	fifoPath := filepath.Join(root, "config.fifo")
+	if err := os.WriteFile(oversizedPath, oversized, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if _, _, err := LoadEffectiveConfig(badUTF8Path, nil); !errors.Is(err, config.ErrInvalidToml) {
-		t.Fatalf("LoadEffectiveConfig(bad-utf8) got %v, want ErrInvalidToml", err)
+	if err := os.WriteFile(badUTF8Path, []byte("config_version = 1\n# \xff\xfe\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatal(err)
 	}
 
-	fifoPath := filepath.Join(root, "config.fifo")
-	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
-		t.Fatalf("Mkfifo: %v", err)
+	for _, tc := range []struct {
+		path string
+		want error
+	}{
+		{symPath, syscall.ELOOP},
+		{oversizedPath, config.ErrInvalidToml},
+		{badUTF8Path, config.ErrInvalidToml},
+	} {
+		if _, _, err := LoadEffectiveConfig(tc.path, nil); !errors.Is(err, tc.want) {
+			t.Fatalf("LoadEffectiveConfig(%s) = %v, want %v", tc.path, err, tc.want)
+		}
 	}
+
 	for _, tc := range []struct {
 		name string
 		argv []string
+		fast bool
 	}{
-		{"symlink_config_check", []string{"--config", symPath, "--config-check"}},
-		{"symlink_config_show", []string{"--config", symPath, "--config-show-effective"}},
-		{"oversized_config_check", []string{"--config", oversizedPath, "--config-check"}},
-		{"oversized_config_show", []string{"--config", oversizedPath, "--config-show-effective"}},
-		{"bad_utf8_config_check", []string{"--config", badUTF8Path, "--config-check"}},
-		{"fifo_config_check", []string{"--config", fifoPath, "--config-check"}},
-		{"fifo_config_show", []string{"--config", fifoPath, "--config-show-effective"}},
-		{"fifo_doctor", []string{"--config", fifoPath, "--doctor"}},
+		{"symlink_check", []string{"--config", symPath, "--config-check"}, false},
+		{"symlink_show", []string{"--config", symPath, "--config-show-effective"}, false},
+		{"oversized_check", []string{"--config", oversizedPath, "--config-check"}, false},
+		{"oversized_show", []string{"--config", oversizedPath, "--config-show-effective"}, false},
+		{"bad_utf8_check", []string{"--config", badUTF8Path, "--config-check"}, false},
+		{"fifo_check", []string{"--config", fifoPath, "--config-check"}, true},
+		{"fifo_show", []string{"--config", fifoPath, "--config-show-effective"}, true},
+		{"fifo_doctor", []string{"--config", fifoPath, "--doctor"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			type runResult struct {
+			done := make(chan struct {
 				code    int
-				stdout  string
-				stderr  string
 				elapsed time.Duration
-			}
-			done := make(chan runResult, 1)
+			}, 1)
 			go func() {
-				var out, errBuf bytes.Buffer
 				start := time.Now()
-				code := Run(context.Background(), tc.argv, Deps{Stdout: &out, Stderr: &errBuf})
-				done <- runResult{
-					code:    code,
-					stdout:  out.String(),
-					stderr:  errBuf.String(),
-					elapsed: time.Since(start),
-				}
+				code, _, _ := runCLICmd(tc.argv, Deps{})
+				done <- struct {
+					code    int
+					elapsed time.Duration
+				}{code, time.Since(start)}
 			}()
 			select {
 			case res := <-done:
-				if res.code != 2 {
-					t.Fatalf("Run(%v) code=%d want 2 (stdout=%q stderr=%q)", tc.argv, res.code, res.stdout, res.stderr)
-				}
-				if strings.HasPrefix(tc.name, "fifo_") && res.elapsed >= 50*time.Millisecond {
-					t.Fatalf("Run(%v) took %v on FIFO, want <50ms", tc.argv, res.elapsed)
+				if res.code != 2 || (tc.fast && res.elapsed >= 50*time.Millisecond) {
+					t.Fatalf("Run(%v) code=%d elapsed=%v", tc.argv, res.code, res.elapsed)
 				}
 			case <-time.After(2 * time.Second):
-				t.Fatalf("Run(%v) hung on adversarial config path", tc.argv)
+				t.Fatalf("Run(%v) hung", tc.argv)
 			}
 		})
 	}
@@ -680,51 +371,22 @@ func TestResolveConfigPathEmptyEnvFailsClosedAcrossCLIAndDoctor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defaultCfg := writeTestConfig(t, defaultDir, filepath.Join(root, "data"))
-
-	lookup := func(k string) (string, bool) {
-		switch k {
-		case "HOME":
-			return homeDir, true
-		case "EVERTRACE_CONFIG":
-			return "", true
-		default:
-			return "", false
-		}
-	}
+	lookup := mapLookupEnv(map[string]string{"HOME": homeDir, "EVERTRACE_CONFIG": ""})
 
 	if _, err := ResolveConfigPath("", lookup); !errors.Is(err, config.ErrConfigEnvEmpty) {
-		t.Fatalf("ResolveConfigPath(empty EVERTRACE_CONFIG) got %v, want ErrConfigEnvEmpty", err)
+		t.Fatalf("ResolveConfigPath got %v, want ErrConfigEnvEmpty", err)
 	}
 	if _, _, err := LoadEffectiveConfig("", lookup); !errors.Is(err, config.ErrConfigEnvEmpty) {
-		t.Fatalf("LoadEffectiveConfig(empty EVERTRACE_CONFIG) got %v, want ErrConfigEnvEmpty", err)
+		t.Fatalf("LoadEffectiveConfig got %v, want ErrConfigEnvEmpty", err)
 	}
-
-	for _, argv := range [][]string{
-		{"--config-check"},
-		{"--config-show-effective"},
-		{"--doctor"},
-	} {
-		var out, errBuf bytes.Buffer
-		code := Run(context.Background(), argv, Deps{
-			Stdout:    &out,
-			Stderr:    &errBuf,
-			LookupEnv: lookup,
-		})
-		if code != 2 {
-			t.Fatalf("Run(%v) with EVERTRACE_CONFIG=\"\" code=%d want 2 (out=%q err=%q)", argv, code, out.String(), errBuf.String())
-		}
-		if !strings.Contains(errBuf.String(), config.ErrConfigEnvEmpty.Error()) {
-			t.Fatalf("Run(%v) stderr=%q, want %q", argv, errBuf.String(), config.ErrConfigEnvEmpty.Error())
+	for _, argv := range [][]string{{"--config-check"}, {"--config-show-effective"}, {"--doctor"}} {
+		code, _, errStr := runCLICmd(argv, Deps{LookupEnv: lookup})
+		if code != 2 || !strings.Contains(errStr, config.ErrConfigEnvEmpty.Error()) {
+			t.Fatalf("Run(%v) code=%d err=%q", argv, code, errStr)
 		}
 	}
-
-	var out, errBuf bytes.Buffer
-	code := Run(context.Background(), []string{"--config", defaultCfg, "--config-check"}, Deps{
-		Stdout:    &out,
-		Stderr:    &errBuf,
-		LookupEnv: lookup,
-	})
-	if code != 0 || strings.TrimSpace(out.String()) != "configuration is valid" {
-		t.Fatalf("explicit --config override failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	code, out, errStr := runCLICmd([]string{"--config", defaultCfg, "--config-check"}, Deps{LookupEnv: lookup})
+	if code != 0 || strings.TrimSpace(out) != "configuration is valid" {
+		t.Fatalf("explicit --config override: code=%d out=%q err=%q", code, out, errStr)
 	}
 }

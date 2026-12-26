@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"evertrace/core/model"
+	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
@@ -67,7 +68,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 	frontier := opsUint64(meta.SeqCounter)
 	repoStr := repoID.String()
 
-	if gen, err := govQueryRow(
+	if gen, err := sqlite.QueryOne(
 		rx.Conn(),
 		`SELECT deletion_generation FROM scope_purges WHERE repository_id = ?`,
 		func(stmt *sqlite3.Stmt) (uint64, error) { return opsUint64(stmt.ColumnInt64(0)), nil },
@@ -79,7 +80,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 			Status:             DeletionPreviewNoDelta,
 			CurrentRevisionRef: &revRef,
 		}, nil
-	} else if !errors.Is(err, store.ErrNotFound) {
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
 		return nil, err
 	}
 
@@ -134,7 +135,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 			targetIDSet[id] = struct{}{}
 		}
 	}
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT atom_id, revision_id, COALESCE(repository_id, ''),
 		       COALESCE(worktree_id, ''), COALESCE(task_id, '')
 		FROM atoms
@@ -155,7 +156,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 	}); err != nil {
 		return nil, err
 	}
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT procedure_id, revision_id, COALESCE(repository_id, ''), COALESCE(worktree_id, '')
 		FROM procedures
 	`, func(stmt *sqlite3.Stmt) error {
@@ -212,10 +213,12 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		estBytes = &reclaimBytes
 	}
 
-	contractCnt, procHoldCnt, err := maintCountDownstreamImpacts(conn, repoTargetIDs)
+	downstream, err := store.FindDownstreamSupportImpact(rx, repoTargetIDs)
 	if err != nil {
 		return nil, err
 	}
+	contractCnt := uint32(len(downstream.ContractIDs))
+	procHoldCnt := uint32(len(downstream.ProcedureIDs))
 
 	repoGlobalDepCnt, err := maintCountRepoDerivedGlobalDeps(
 		conn, repoStr, closure.Worktrees, closure.Tasks,
@@ -390,7 +393,7 @@ func maintCollectRepoRefSeeds(
 		return false
 	}
 
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT source_observation_id, source_receipt_id,
 		       COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, '')
 		FROM source_records
@@ -403,7 +406,7 @@ func maintCollectRepoRefSeeds(
 	}); err != nil {
 		return nil, err
 	}
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT source_observation_id, source_receipt_id
 		FROM source_records
 		WHERE source_instance_id IN (
@@ -420,7 +423,7 @@ func maintCollectRepoRefSeeds(
 	}
 
 	repoEpisodes := make(map[string]struct{})
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT episode_id, revision_id,
 		       COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, '')
 		FROM work_episodes
@@ -435,7 +438,7 @@ func maintCollectRepoRefSeeds(
 	}); err != nil {
 		return nil, err
 	}
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT episode_id, revision_id
 		FROM work_episodes
 		WHERE workstream_id IN (SELECT workstream_id FROM work_episodes WHERE repository_id = ? AND boundary_status = 'workstream')
@@ -449,7 +452,7 @@ func maintCollectRepoRefSeeds(
 		return nil, err
 	}
 
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT semantic_digest_id, COALESCE(episode_id, ''),
 		       COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, '')
 		FROM semantic_digests
@@ -468,7 +471,7 @@ func maintCollectRepoRefSeeds(
 }
 
 func (g *maintGlobalDepGraph) loadEntities(conn *sqlite3.Conn) error {
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT revision_id, atom_id, COALESCE(parent_revision_id, ''), scope_kind,
 		       COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, ''),
 		       payload_json
@@ -491,7 +494,7 @@ func (g *maintGlobalDepGraph) loadEntities(conn *sqlite3.Conn) error {
 		return err
 	}
 
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT revision_id, procedure_id, scope_kind,
 		       COALESCE(repository_id, ''), COALESCE(worktree_id, ''), payload_json
 		FROM procedures
@@ -509,7 +512,7 @@ func (g *maintGlobalDepGraph) loadEntities(conn *sqlite3.Conn) error {
 		return err
 	}
 
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT membership_revision_id, core_membership_id, scope_kind,
 		       COALESCE(repository_id, ''), atom_revision_id, support_contract_ref, payload_json
 		FROM core_memberships
@@ -528,7 +531,7 @@ func (g *maintGlobalDepGraph) loadEntities(conn *sqlite3.Conn) error {
 		return err
 	}
 
-	if err := govForEachRow(conn, `
+	if err := sqlite.ForEach(conn, `
 		SELECT support_contract_revision_id, successor_ref, contract_json
 		FROM support_contracts
 	`, func(stmt *sqlite3.Stmt) error {
@@ -549,7 +552,7 @@ func (g *maintGlobalDepGraph) loadEntities(conn *sqlite3.Conn) error {
 		return err
 	}
 
-	return govForEachRow(conn, `
+	return sqlite.ForEach(conn, `
 		SELECT relation_kind, source_id, target_id
 		FROM relations
 		WHERE relation_kind IN (
@@ -637,7 +640,7 @@ func (g *maintGlobalDepGraph) countBlockingProposals(
 	}
 
 	blockingProposals := make(map[string]struct{})
-	err := govForEachRow(conn, `
+	err := sqlite.ForEach(conn, `
 		SELECT proposal_id, proposal_revision_id, target_kind,
 		       COALESCE(target_id, ''), COALESCE(base_revision_id, ''),
 		       operation, COALESCE(scope_kind, ''), COALESCE(repository_id, ''),

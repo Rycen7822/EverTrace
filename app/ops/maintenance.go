@@ -221,7 +221,7 @@ func (s *Service) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ipc.H
 		"target_id":         targetID,
 		"expected_frontier": req.ExpectedFrontier,
 	}, func(tx *store.Tx, nowUS int64, _ string) (string, error) {
-		deleted, err := revIsObjectDeleted(tx, targetKind, targetID)
+		deleted, err := store.IsObjectDeleted(tx, targetKind, targetID)
 		if err != nil {
 			return "", err
 		}
@@ -279,11 +279,11 @@ func opsIsScopePurgedTx(tx *store.Tx, repoID, wtID, taskID *string) (bool, error
 		}
 	}
 	if wtID != nil && *wtID != "" {
-		wtRepos, err := revResolveWorktreeRepos(tx, *wtID)
+		wtMap, err := store.ResolveWorktreeReposBatch(tx.Context(), tx, []string{*wtID})
 		if err != nil {
 			return false, err
 		}
-		for _, rid := range wtRepos {
+		for _, rid := range wtMap[*wtID] {
 			purged, err := tx.IsRepositoryPurged(rid)
 			if err != nil || purged {
 				return purged, err
@@ -401,7 +401,7 @@ func (s *Service) opsRunAuditedTx(
 		if err != nil {
 			return err
 		}
-		auditID, _, err := revRecordAudit(tx, requestID.String(), actor, action, targetKind, targetID, &revRef, nowUS, reqPayloadJSON)
+		auditID, _, err := tx.RecordGovernanceAudit(requestID.String(), actor, action, targetKind, targetID, &revRef, nowUS, reqPayloadJSON)
 		if err != nil {
 			return err
 		}
@@ -429,10 +429,10 @@ func maintAuditPayload(v any) (string, error) {
 }
 
 func maintLookupAuditReplay(
-	r store.Reader,
+	tx *store.Tx,
 	requestID, action, targetKind, targetID, payloadJSON string,
 ) (*ipc.HumanActionResult, bool, error) {
-	ev, err := revFindAuditByRequestID(r, requestID)
+	ev, err := tx.GetGovernanceAuditByRequestID(requestID)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, false, nil
 	}

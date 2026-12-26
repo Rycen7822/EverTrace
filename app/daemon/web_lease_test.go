@@ -14,377 +14,229 @@ import (
 	"time"
 
 	"evertrace/core/model"
-	"evertrace/edge/ipc"
 )
+
+func waitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+func waitErr(t *testing.T, ch <-chan error, msg string) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal(msg)
+		return nil
+	}
+}
+
+func assertNotReady[T any](t *testing.T, ch <-chan T, msg string) {
+	t.Helper()
+	select {
+	case v := <-ch:
+		t.Fatalf("%s: got %v", msg, v)
+	default:
+	}
+}
 
 func TestWebLeaseControllerCloseWhileStartLeaseErrors(t *testing.T) {
 	t.Run("eaddrinuse", func(t *testing.T) {
-		enteredStart := make(chan struct{})
-		startCtxCanceled := make(chan struct{})
-		unblockStart := make(chan struct{})
-
+		entered, canceled, unblock := make(chan struct{}), make(chan struct{}), make(chan struct{})
 		ctrl := NewWebLeaseController(WebLeaseStarterFunc(func(ctx context.Context, _ uint16) (string, func(context.Context) error, error) {
-			close(enteredStart)
-			go func() {
-				<-ctx.Done()
-				close(startCtxCanceled)
-			}()
-			<-unblockStart
+			close(entered)
+			go func() { <-ctx.Done(); close(canceled) }()
+			<-unblock
 			return "", nil, syscall.EADDRINUSE
 		}))
-
-		release := make(chan struct{})
-		defer close(release)
+		rel := make(chan struct{})
+		defer close(rel)
 
 		acqErrCh := make(chan error, 1)
-		go func() {
-			_, err := ctrl.Acquire(context.Background(), 19401, release)
-			acqErrCh <- err
-		}()
-
-		<-enteredStart
+		go func() { _, err := ctrl.Acquire(context.Background(), 19401, rel); acqErrCh <- err }()
+		<-entered
 
 		closeErrCh := make(chan error, 1)
-		go func() {
-			closeErrCh <- ctrl.Close(2 * time.Second)
-		}()
+		go func() { closeErrCh <- ctrl.Close(2 * time.Second) }()
+		waitSignal(t, canceled, "Close did not cancel StartLease context")
+		assertNotReady(t, closeErrCh, "Close returned early while StartLease in flight")
 
-		select {
-		case <-startCtxCanceled:
-		case <-time.After(2 * time.Second):
-			t.Errorf("Close did not cancel in-flight StartLease context")
+		close(unblock)
+		assertIPCErrorCode(t, waitErr(t, acqErrCh, "Acquire hung"), model.ErrorConflict)
+		if err := waitErr(t, closeErrCh, "Close hung"); err != nil {
+			t.Fatalf("Close err = %v, want nil", err)
 		}
-
-		select {
-		case err := <-closeErrCh:
-			t.Errorf("Close returned early while StartLease was still in flight: err=%v", err)
-		default:
-		}
-
-		close(unblockStart)
-
-		select {
-		case err := <-acqErrCh:
-			if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorConflict {
-				t.Fatalf("Acquire err = %v, want ErrorConflict", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("Acquire did not return after unblocking StartLease")
-		}
-
-		select {
-		case err := <-closeErrCh:
-			if err != nil {
-				t.Fatalf("Close err = %v, want nil", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("Close did not return after StartLease errored")
-		}
-
 		if ctrl.Active() {
-			t.Fatalf("expected Active() == false after Close")
+			t.Fatal("expected Active() == false after Close")
 		}
 	})
 
 	t.Run("context_canceled_by_close", func(t *testing.T) {
-		enteredStart := make(chan struct{})
-
+		entered := make(chan struct{})
 		ctrl := NewWebLeaseController(WebLeaseStarterFunc(func(ctx context.Context, _ uint16) (string, func(context.Context) error, error) {
-			close(enteredStart)
+			close(entered)
 			<-ctx.Done()
 			return "", nil, ctx.Err()
 		}))
-
-		release := make(chan struct{})
-		defer close(release)
+		rel := make(chan struct{})
+		defer close(rel)
 
 		acqErrCh := make(chan error, 1)
-		go func() {
-			_, err := ctrl.Acquire(context.Background(), 19402, release)
-			acqErrCh <- err
-		}()
-
-		<-enteredStart
+		go func() { _, err := ctrl.Acquire(context.Background(), 19402, rel); acqErrCh <- err }()
+		<-entered
 
 		if err := ctrl.Close(2 * time.Second); err != nil {
 			t.Fatalf("Close err = %v, want nil", err)
 		}
-
-		select {
-		case err := <-acqErrCh:
-			if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorMaintenanceMode {
-				t.Fatalf("Acquire err = %v, want ErrorMaintenanceMode", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("Acquire did not return after Close canceled StartLease")
-		}
-
+		assertIPCErrorCode(t, waitErr(t, acqErrCh, "Acquire hung"), model.ErrorMaintenanceMode)
 		if ctrl.Active() {
-			t.Fatalf("expected Active() == false after Close")
+			t.Fatal("expected Active() == false after Close")
 		}
 	})
 
 	t.Run("invalid_bound_addr_during_close", func(t *testing.T) {
-		enteredStart := make(chan struct{})
-		startCtxCanceled := make(chan struct{})
-		unblockStart := make(chan struct{})
-		enteredShutdown := make(chan struct{})
-		unblockShutdown := make(chan struct{})
+		entered, canceled, unblock := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		shutEntered, shutUnblock := make(chan struct{}), make(chan struct{})
 		var shutdownCalls atomic.Int32
-
 		ctrl := NewWebLeaseController(WebLeaseStarterFunc(func(ctx context.Context, _ uint16) (string, func(context.Context) error, error) {
-			close(enteredStart)
-			go func() {
-				<-ctx.Done()
-				close(startCtxCanceled)
-			}()
-			<-unblockStart
+			close(entered)
+			go func() { <-ctx.Done(); close(canceled) }()
+			<-unblock
 			return "0.0.0.0:19403", func(shutCtx context.Context) error {
 				shutdownCalls.Add(1)
-				close(enteredShutdown)
-				<-unblockShutdown
+				close(shutEntered)
+				<-shutUnblock
 				return shutCtx.Err()
 			}, nil
 		}))
-
-		release := make(chan struct{})
-		defer close(release)
+		rel := make(chan struct{})
+		defer close(rel)
 
 		acqErrCh := make(chan error, 1)
-		go func() {
-			_, err := ctrl.Acquire(context.Background(), 19403, release)
-			acqErrCh <- err
-		}()
-
-		<-enteredStart
+		go func() { _, err := ctrl.Acquire(context.Background(), 19403, rel); acqErrCh <- err }()
+		<-entered
 
 		closeErrCh := make(chan error, 1)
-		go func() {
-			closeErrCh <- ctrl.Close(2 * time.Second)
-		}()
+		go func() { closeErrCh <- ctrl.Close(2 * time.Second) }()
+		waitSignal(t, canceled, "Close did not cancel StartLease")
+		close(unblock)
+		waitSignal(t, shutEntered, "shutdownFn not invoked for invalid addr during Close")
+		assertNotReady(t, closeErrCh, "Close returned before shutdownFn completed")
 
-		select {
-		case <-startCtxCanceled:
-		case <-time.After(2 * time.Second):
-			t.Errorf("Close did not cancel in-flight StartLease context")
-		}
-
-		close(unblockStart)
-
-		select {
-		case <-enteredShutdown:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("shutdownFn was not invoked for invalid addr during Close")
-		}
-
-		select {
-		case err := <-closeErrCh:
-			t.Fatalf("Close returned before shutdownFn completed: err=%v", err)
-		default:
-		}
-
-		close(unblockShutdown)
-
-		if err := <-closeErrCh; err != nil {
+		close(shutUnblock)
+		if err := waitErr(t, closeErrCh, "Close hung"); err != nil {
 			t.Fatalf("Close err = %v, want nil", err)
 		}
-		if err := <-acqErrCh; err == nil {
-			t.Fatalf("expected Acquire error, got nil")
+		if err := waitErr(t, acqErrCh, "Acquire hung"); err == nil {
+			t.Fatal("expected Acquire error, got nil")
 		}
-		if got := shutdownCalls.Load(); got != 1 {
-			t.Fatalf("shutdownCalls = %d, want 1", got)
-		}
-		if ctrl.Active() {
-			t.Fatalf("expected Active() == false after Close")
+		if shutdownCalls.Load() != 1 || ctrl.Active() {
+			t.Fatalf("shutdownCalls=%d active=%v, want 1/false", shutdownCalls.Load(), ctrl.Active())
 		}
 	})
 }
 
 func TestWebLeaseControllerCloseWhileStartLeaseSucceeds(t *testing.T) {
 	t.Run("waits_for_shutdown_and_prevents_leak", func(t *testing.T) {
-		enteredStart := make(chan struct{})
-		startCtxCanceled := make(chan struct{})
-		unblockStart := make(chan struct{})
-		enteredShutdown := make(chan struct{})
-		unblockShutdown := make(chan struct{})
-
+		entered, canceled, unblock := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		shutEntered, shutUnblock := make(chan struct{}), make(chan struct{})
 		var shutdownCalls atomic.Int32
 		shutSentinel := errors.New("shutdown flush warning")
 
 		ctrl := NewWebLeaseController(WebLeaseStarterFunc(func(ctx context.Context, _ uint16) (string, func(context.Context) error, error) {
-			close(enteredStart)
-			go func() {
-				<-ctx.Done()
-				close(startCtxCanceled)
-			}()
-			<-unblockStart
+			close(entered)
+			go func() { <-ctx.Done(); close(canceled) }()
+			<-unblock
 			return "127.0.0.1:19411", func(shutCtx context.Context) error {
 				shutdownCalls.Add(1)
 				if dl, ok := shutCtx.Deadline(); !ok || time.Until(dl) <= 0 {
 					return fmt.Errorf("expected positive shutdown deadline, ok=%v", ok)
 				}
-				close(enteredShutdown)
-				<-unblockShutdown
+				close(shutEntered)
+				<-shutUnblock
 				return shutSentinel
 			}, nil
 		}))
-
-		release := make(chan struct{})
-		defer close(release)
+		rel := make(chan struct{})
+		defer close(rel)
 
 		acqErrCh := make(chan error, 1)
-		go func() {
-			_, err := ctrl.Acquire(context.Background(), 19411, release)
-			acqErrCh <- err
-		}()
-
-		<-enteredStart
+		go func() { _, err := ctrl.Acquire(context.Background(), 19411, rel); acqErrCh <- err }()
+		<-entered
 
 		closeErrCh := make(chan error, 1)
-		go func() {
-			closeErrCh <- ctrl.Close(2 * time.Second)
-		}()
+		go func() { closeErrCh <- ctrl.Close(2 * time.Second) }()
+		waitSignal(t, canceled, "Close did not cancel StartLease")
+		assertNotReady(t, closeErrCh, "Close returned before StartLease finished")
 
-		select {
-		case <-startCtxCanceled:
-		case <-time.After(2 * time.Second):
-			t.Errorf("Close did not cancel in-flight StartLease context")
+		close(unblock)
+		waitSignal(t, shutEntered, "shutdownFn never called after StartLease succeeded during Close")
+		assertNotReady(t, closeErrCh, "Close returned before shutdownFn finished")
+
+		close(shutUnblock)
+		if err := waitErr(t, closeErrCh, "Close hung"); !errors.Is(err, shutSentinel) {
+			t.Fatalf("Close err = %v, want %v", err, shutSentinel)
 		}
-
-		select {
-		case err := <-closeErrCh:
-			t.Fatalf("Close returned before StartLease completed: err=%v", err)
-		default:
-		}
-
-		close(unblockStart)
-
-		select {
-		case <-enteredShutdown:
-		case <-time.After(2 * time.Second):
-			t.Fatalf("shutdownFn was NEVER called after StartLease succeeded during Close (HTTP server leak!)")
-		}
-
-		select {
-		case err := <-closeErrCh:
-			t.Fatalf("Close returned before shutdownFn finished: err=%v", err)
-		default:
-		}
-
-		close(unblockShutdown)
-
-		select {
-		case err := <-closeErrCh:
-			if !errors.Is(err, shutSentinel) {
-				t.Fatalf("Close err = %v, want %v", err, shutSentinel)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("Close did not return after shutdownFn finished")
-		}
-
-		select {
-		case err := <-acqErrCh:
-			if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorMaintenanceMode {
-				t.Fatalf("Acquire err = %v, want ErrorMaintenanceMode", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("Acquire did not return after teardown")
-		}
-
-		if got := shutdownCalls.Load(); got != 1 {
-			t.Fatalf("shutdownCalls = %d, want 1", got)
-		}
-		if ctrl.Active() {
-			t.Fatalf("expected Active() == false after Close")
+		assertIPCErrorCode(t, waitErr(t, acqErrCh, "Acquire hung"), model.ErrorMaintenanceMode)
+		if shutdownCalls.Load() != 1 || ctrl.Active() {
+			t.Fatalf("shutdownCalls=%d active=%v, want 1/false", shutdownCalls.Load(), ctrl.Active())
 		}
 	})
 
 	t.Run("close_timeout_bounded_and_late_start_still_shuts_down", func(t *testing.T) {
-		enteredStart := make(chan struct{})
-		unblockStart := make(chan struct{})
+		entered, unblock := make(chan struct{}), make(chan struct{})
 		shutdownDone := make(chan error, 1)
 		var shutdownCalls atomic.Int32
 
 		ctrl := NewWebLeaseController(WebLeaseStarterFunc(func(_ context.Context, _ uint16) (string, func(context.Context) error, error) {
-			close(enteredStart)
-			<-unblockStart
+			close(entered)
+			<-unblock
 			return "127.0.0.1:19412", func(shutCtx context.Context) error {
 				shutdownCalls.Add(1)
-				err := shutCtx.Err()
-				shutdownDone <- err
-				return err
+				shutdownDone <- shutCtx.Err()
+				return shutCtx.Err()
 			}, nil
 		}))
-
-		release := make(chan struct{})
-		defer close(release)
+		rel := make(chan struct{})
+		defer close(rel)
 
 		acqErrCh := make(chan error, 1)
-		go func() {
-			_, err := ctrl.Acquire(context.Background(), 19412, release)
-			acqErrCh <- err
-		}()
-
-		<-enteredStart
+		go func() { _, err := ctrl.Acquire(context.Background(), 19412, rel); acqErrCh <- err }()
+		<-entered
 
 		start := time.Now()
-		closeErr := ctrl.Close(50 * time.Millisecond)
-		elapsed := time.Since(start)
-		if !errors.Is(closeErr, context.DeadlineExceeded) {
-			t.Fatalf("Close err = %v, want context.DeadlineExceeded", closeErr)
+		if err := ctrl.Close(50 * time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Close err = %v, want context.DeadlineExceeded", err)
 		}
-		if elapsed > 1*time.Second {
-			t.Fatalf("Close took %v, expected bounded by ~50ms timeout", elapsed)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("Close took %v, expected bounded by ~50ms", elapsed)
 		}
 
-		close(unblockStart)
-
-		select {
-		case err := <-shutdownDone:
-			if err != nil {
-				t.Fatalf("late shutdownFn received expired context: %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("late shutdownFn was NEVER called after Close timed out")
+		close(unblock)
+		if err := waitErr(t, shutdownDone, "late shutdownFn never called"); err != nil {
+			t.Fatalf("late shutdownFn received expired context: %v", err)
 		}
-
-		select {
-		case err := <-acqErrCh:
-			if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorMaintenanceMode {
-				t.Fatalf("Acquire err = %v, want ErrorMaintenanceMode", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Fatalf("Acquire did not finish")
-		}
-
-		if got := shutdownCalls.Load(); got != 1 {
-			t.Fatalf("shutdownCalls = %d, want 1", got)
-		}
-		if ctrl.Active() {
-			t.Fatalf("expected Active() == false after late teardown")
+		assertIPCErrorCode(t, waitErr(t, acqErrCh, "Acquire hung"), model.ErrorMaintenanceMode)
+		if shutdownCalls.Load() != 1 || ctrl.Active() {
+			t.Fatalf("shutdownCalls=%d active=%v, want 1/false", shutdownCalls.Load(), ctrl.Active())
 		}
 	})
 }
 
 func TestWebLeaseControllerReleaseWhileStartLeaseSucceeds(t *testing.T) {
-	enteredStart := make(chan struct{})
-	startCtxCanceled := make(chan struct{})
-	unblockStart := make(chan struct{})
-
-	var (
-		startCalls    atomic.Int32
-		shutdownCalls atomic.Int32
-	)
-
+	entered, canceled, unblock := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var startCalls, shutdownCalls atomic.Int32
 	ctrl := NewWebLeaseController(WebLeaseStarterFunc(func(ctx context.Context, _ uint16) (string, func(context.Context) error, error) {
 		n := startCalls.Add(1)
 		if n == 1 {
-			close(enteredStart)
-			go func() {
-				<-ctx.Done()
-				close(startCtxCanceled)
-			}()
-			<-unblockStart
+			close(entered)
+			go func() { <-ctx.Done(); close(canceled) }()
+			<-unblock
 		}
 		return fmt.Sprintf("127.0.0.1:%d", 19420+int(n)), func(_ context.Context) error {
 			shutdownCalls.Add(1)
@@ -394,64 +246,33 @@ func TestWebLeaseControllerReleaseWhileStartLeaseSucceeds(t *testing.T) {
 
 	release1 := make(chan struct{})
 	acqErrCh := make(chan error, 1)
-	go func() {
-		_, err := ctrl.Acquire(context.Background(), 0, release1)
-		acqErrCh <- err
-	}()
+	go func() { _, err := ctrl.Acquire(context.Background(), 0, release1); acqErrCh <- err }()
 
-	<-enteredStart
+	<-entered
 	close(release1)
+	waitSignal(t, canceled, "closing release did not cancel StartLease")
+	close(unblock)
 
-	select {
-	case <-startCtxCanceled:
-	case <-time.After(2 * time.Second):
-		t.Fatalf("closing release did not cancel in-flight StartLease context")
+	if err := waitErr(t, acqErrCh, "Acquire hung"); err == nil {
+		t.Fatal("expected Acquire error when release closed during StartLease")
 	}
-
-	close(unblockStart)
-
-	select {
-	case err := <-acqErrCh:
-		if err == nil {
-			t.Fatalf("expected Acquire error when release closed during StartLease")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("Acquire did not return")
+	if shutdownCalls.Load() != 1 || ctrl.Active() {
+		t.Fatalf("shutdownCalls=%d active=%v, want 1/false", shutdownCalls.Load(), ctrl.Active())
 	}
 
-	if got := shutdownCalls.Load(); got != 1 {
-		t.Fatalf("shutdownCalls = %d, want 1", got)
+	ready, err := ctrl.Acquire(context.Background(), 0, make(chan struct{}))
+	if err != nil || ready.Port != 19422 {
+		t.Fatalf("second Acquire = (%+v, %v), want port 19422", ready, err)
 	}
-	if ctrl.Active() {
-		t.Fatalf("expected Active() == false after release teardown")
-	}
-
-	release2 := make(chan struct{})
-	ready, err := ctrl.Acquire(context.Background(), 0, release2)
-	if err != nil {
-		t.Fatalf("second Acquire failed: %v", err)
-	}
-	if ready.Port != 19422 {
-		t.Fatalf("second Acquire port = %d, want 19422", ready.Port)
-	}
-	if err := ctrl.Close(2 * time.Second); err != nil {
-		t.Fatalf("Close failed: %v", err)
-	}
-	if got := shutdownCalls.Load(); got != 2 {
-		t.Fatalf("shutdownCalls after second Close = %d, want 2", got)
+	if err := ctrl.Close(2 * time.Second); err != nil || shutdownCalls.Load() != 2 {
+		t.Fatalf("Close err=%v shutdownCalls=%d, want nil/2", err, shutdownCalls.Load())
 	}
 }
 
 func TestWebLeaseControllerConcurrentAcquireAndCloseStress(t *testing.T) {
-	const iterations = 150
-
-	for iter := 0; iter < iterations; iter++ {
-		var (
-			startedWithShutdown atomic.Int64
-			shutdownCount       atomic.Int64
-		)
-		mode := iter % 4
-		port := 19500 + (iter % 100)
+	for iter := range 150 {
+		var startedWithShutdown, shutdownCount atomic.Int64
+		mode, port := iter%4, 19500+(iter%100)
 
 		ctrl := NewWebLeaseController(WebLeaseStarterFunc(func(ctx context.Context, _ uint16) (string, func(context.Context) error, error) {
 			switch mode {
@@ -487,28 +308,20 @@ func TestWebLeaseControllerConcurrentAcquireAndCloseStress(t *testing.T) {
 
 		startGate := make(chan struct{})
 		var wg sync.WaitGroup
-
-		for g := 0; g < 5; g++ {
+		for g := range 5 {
 			rel := make(chan struct{})
-			closeRelEarly := (g+iter)%2 == 0
-			if closeRelEarly {
+			if (g+iter)%2 == 0 {
 				wg.Add(1)
-				go func(releaseCh chan struct{}) {
-					defer wg.Done()
-					<-startGate
-					runtime.Gosched()
-					close(releaseCh)
-				}(rel)
+				go func(ch chan struct{}) { defer wg.Done(); <-startGate; runtime.Gosched(); close(ch) }(rel)
 			}
 			wg.Add(1)
-			go func(releaseCh chan struct{}) {
+			go func(ch chan struct{}) {
 				defer wg.Done()
 				<-startGate
-				_, _ = ctrl.Acquire(context.Background(), uint16(port), releaseCh)
+				_, _ = ctrl.Acquire(context.Background(), uint16(port), ch)
 			}(rel)
 		}
-
-		for c := 0; c < 2; c++ {
+		for c := range 2 {
 			wg.Add(1)
 			go func(idx int) {
 				defer wg.Done()
@@ -521,23 +334,15 @@ func TestWebLeaseControllerConcurrentAcquireAndCloseStress(t *testing.T) {
 				}
 			}(c)
 		}
-
 		close(startGate)
 		wg.Wait()
 
-		if got, want := shutdownCount.Load(), startedWithShutdown.Load(); got != want {
-			t.Fatalf("iter %d (mode=%d): shutdownCount=%d != startedWithShutdown=%d (leak or double-shutdown!)", iter, mode, got, want)
+		if got, want := shutdownCount.Load(), startedWithShutdown.Load(); got != want || ctrl.Active() {
+			t.Fatalf("iter %d (mode=%d): shutdown=%d started=%d active=%v", iter, mode, got, want, ctrl.Active())
 		}
-		if ctrl.Active() {
-			t.Fatalf("iter %d: expected Active() == false after Close", iter)
-		}
-
 		before := startedWithShutdown.Load()
-		if _, err := ctrl.Acquire(context.Background(), uint16(port), make(chan struct{})); err == nil {
-			t.Fatalf("iter %d: expected post-Close Acquire to fail", iter)
-		} else if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorMaintenanceMode {
-			t.Fatalf("iter %d: post-Close Acquire err = %v, want ErrorMaintenanceMode", iter, err)
-		}
+		_, err := ctrl.Acquire(context.Background(), uint16(port), make(chan struct{}))
+		assertIPCErrorCode(t, err, model.ErrorMaintenanceMode)
 		if startedWithShutdown.Load() != before {
 			t.Fatalf("iter %d: post-Close Acquire invoked StartLease", iter)
 		}

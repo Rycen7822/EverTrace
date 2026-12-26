@@ -15,126 +15,96 @@ func TestCursorScanStringsValuesAndTopLevelObject(t *testing.T) {
 		t.Fatalf("expected '{', got %q", raw[pos])
 	}
 	pos++
-	jsonscan.SkipWS(raw, &pos)
-	keyA, ok := jsonscan.ScanJSONString(raw, &pos)
-	if !ok || keyA.Escaped || string(keyA.RawSlice(raw)) != "a" {
-		t.Fatalf("unexpected keyA: %+v ok=%v", keyA, ok)
+	nextStr := func() jsonscan.RawStr {
+		t.Helper()
+		jsonscan.SkipWS(raw, &pos)
+		sp, ok := jsonscan.ScanJSONString(raw, &pos)
+		if !ok {
+			t.Fatalf("ScanJSONString failed at %d", pos)
+		}
+		return sp
 	}
-	jsonscan.SkipWS(raw, &pos)
-	pos++
-	jsonscan.SkipWS(raw, &pos)
-	valA, ok := jsonscan.ScanJSONString(raw, &pos)
-	if !ok || valA.Escaped {
-		t.Fatalf("unexpected valA: %+v ok=%v", valA, ok)
+	skipSep := func() { jsonscan.SkipWS(raw, &pos); pos++ }
+
+	keyA := nextStr()
+	skipSep()
+	valA := nextStr()
+	if keyA.Escaped || string(keyA.RawSlice(raw)) != "a" || valA.Escaped {
+		t.Fatalf("unexpected keyA/valA: %+v %+v", keyA, valA)
 	}
-	sA, ok := jsonscan.DecodeString(raw, valA)
-	if !ok || sA != "plain" {
+	if sA, ok := jsonscan.DecodeString(raw, valA); !ok || sA != "plain" {
 		t.Fatalf("DecodeString valA = (%q, %v)", sA, ok)
 	}
-
-	jsonscan.SkipWS(raw, &pos)
-	pos++
-	jsonscan.SkipWS(raw, &pos)
-	if _, ok := jsonscan.ScanJSONString(raw, &pos); !ok {
-		t.Fatal("scan key b failed")
+	skipSep()
+	_ = nextStr()
+	skipSep()
+	valB := nextStr()
+	if !valB.Escaped {
+		t.Fatalf("expected escaped valB: %+v", valB)
 	}
-	jsonscan.SkipWS(raw, &pos)
-	pos++
-	jsonscan.SkipWS(raw, &pos)
-	valB, ok := jsonscan.ScanJSONString(raw, &pos)
-	if !ok || !valB.Escaped {
-		t.Fatalf("unexpected valB: %+v ok=%v", valB, ok)
-	}
-	sB, ok := jsonscan.DecodeString(raw, valB)
-	if !ok || sB != "esc\n\"x😀" {
-		t.Fatalf("DecodeString valB = (%q, %v), want surrogate pair decoded", sB, ok)
+	if sB, ok := jsonscan.DecodeString(raw, valB); !ok || sB != "esc\n\"x😀" {
+		t.Fatalf("DecodeString valB = (%q, %v)", sB, ok)
 	}
 	if _, ok := jsonscan.DecodeStringBounded(raw, valB, 4); ok {
 		t.Fatal("expected bounded decode to fail when exceeding maxBytes")
 	}
 
-	for _, bad := range [][]byte{
-		[]byte(`"\uD800"`),
-		[]byte(`"\uDC00"`),
-		[]byte(`"\uD800\u0041"`),
-		[]byte("\"a\x01b\""),
-		[]byte(`"\x20"`),
-	} {
+	for _, bad := range [][]byte{[]byte(`"\uD800"`), []byte(`"\uDC00"`), []byte(`"\uD800\u0041"`), []byte("\"a\x01b\""), []byte(`"\x20"`)} {
 		p := 0
-		span, ok := jsonscan.ScanJSONString(bad, &p)
-		if ok {
+		if span, ok := jsonscan.ScanJSONString(bad, &p); ok {
 			if _, decOK := jsonscan.DecodeString(bad, span); decOK {
 				t.Fatalf("expected invalid string %q to fail DecodeString", bad)
 			}
 		}
 	}
 
-	countKeys := func(in []byte) (jsonscan.ScanOutcome, int) {
+	for _, tc := range []struct {
+		in   string
+		want jsonscan.ScanOutcome
+		n    int
+	}{
+		{`{"a":1,"b":"x"}`, jsonscan.ScanClosed, 2},
+		{`{}`, jsonscan.ScanClosed, 0},
+		{`{"a":1,"b":"unterminated`, jsonscan.ScanStopped, 2},
+		{`{"a":1,`, jsonscan.ScanTruncated, 1},
+		{`{"a":1 "b":2}`, jsonscan.ScanMalformed, 1},
+		{`{"a":1,}`, jsonscan.ScanMalformed, 1},
+		{`{"a":1} extra`, jsonscan.ScanMalformed, 1},
+	} {
 		count := 0
-		outcome := jsonscan.ScanTopLevelObject(in, func(_ jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
+		got := jsonscan.ScanTopLevelObject([]byte(tc.in), func(_ jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
 			count++
 			return jsonscan.SkipFieldValue(b, p)
 		})
-		return outcome, count
-	}
-	if o, n := countKeys([]byte(`{"a":1,"b":"x"}`)); o != jsonscan.ScanClosed || n != 2 {
-		t.Fatalf("closed = (%v, %d)", o, n)
-	}
-	if o, n := countKeys([]byte(`{}`)); o != jsonscan.ScanClosed || n != 0 {
-		t.Fatalf("empty = (%v, %d)", o, n)
-	}
-	if o, n := countKeys([]byte(`{"a":1,"b":"unterminated`)); o != jsonscan.ScanStopped || n != 2 {
-		t.Fatalf("unterminated str = (%v, %d)", o, n)
-	}
-	if o, n := countKeys([]byte(`{"a":1,`)); o != jsonscan.ScanTruncated || n != 1 {
-		t.Fatalf("truncated comma = (%v, %d)", o, n)
-	}
-	if o, n := countKeys([]byte(`{"a":1 "b":2}`)); o != jsonscan.ScanMalformed || n != 1 {
-		t.Fatalf("missing comma = (%v, %d)", o, n)
-	}
-	if o, n := countKeys([]byte(`{"a":1,}`)); o != jsonscan.ScanMalformed || n != 1 {
-		t.Fatalf("trailing comma = (%v, %d)", o, n)
-	}
-	if o, n := countKeys([]byte(`{"a":1} extra`)); o != jsonscan.ScanMalformed || n != 1 {
-		t.Fatalf("trailing garbage = (%v, %d)", o, n)
+		if got != tc.want || count != tc.n {
+			t.Fatalf("ScanTopLevelObject(%q) = (%v, %d), want (%v, %d)", tc.in, got, count, tc.want, tc.n)
+		}
 	}
 }
 
 func TestExtractRootStringFieldAndLenientParsers(t *testing.T) {
-	raw := []byte(`{"skip":{"big":[1,2,3]},"created_at":"2026-12-08T09:00:00Z"}`)
-	if got, ok := jsonscan.ExtractRootStringField(raw, "created_at"); !ok || got != "2026-12-08T09:00:00Z" {
+	if got, ok := jsonscan.ExtractRootStringField([]byte(`{"skip":{"big":[1,2,3]},"created_at":"2026-12-08T09:00:00Z"}`), "created_at"); !ok || got != "2026-12-08T09:00:00Z" {
 		t.Fatalf("ExtractRootStringField = (%q, %v)", got, ok)
 	}
-	escaped := []byte(`{"type":"first","\u0074ype":"second"}`)
-	if got, ok := jsonscan.ExtractRootStringField(escaped, "type"); !ok || got != "second" {
-		t.Fatalf("escaped/duplicate key = (%q, %v), want second", got, ok)
+	if got, ok := jsonscan.ExtractRootStringField([]byte(`{"type":"first","\u0074ype":"second"}`), "type"); !ok || got != "second" {
+		t.Fatalf("escaped/duplicate key = (%q, %v)", got, ok)
 	}
-	if _, ok := jsonscan.ExtractRootStringField([]byte(`{"type":"first","type":123}`), "type"); ok {
-		t.Fatal("expected non-string duplicate override to clear string value")
-	}
-	for _, bad := range [][]byte{
-		[]byte(`{"created_at":"2026-12-08T09:00:00Z"} extra`),
-		[]byte("\xef\xbb\xbf" + `{"created_at":"2026-12-08T09:00:00Z"}`),
-		[]byte(`{"bad":[1,],"created_at":"2026-12-08T09:00:00Z"}`),
-		[]byte(`{"created_at":123}`),
-		[]byte(`{"created_at":"truncated`),
+	for _, tc := range []struct{ raw, key string }{
+		{`{"type":"first","type":123}`, "type"},
+		{`{"created_at":"2026-12-08T09:00:00Z"} extra`, "created_at"},
+		{"\xef\xbb\xbf" + `{"created_at":"2026-12-08T09:00:00Z"}`, "created_at"},
+		{`{"bad":[1,],"created_at":"2026-12-08T09:00:00Z"}`, "created_at"},
+		{`{"created_at":123}`, "created_at"},
+		{`{"created_at":"truncated`, "created_at"},
 	} {
-		if _, ok := jsonscan.ExtractRootStringField(bad, "created_at"); ok {
-			t.Fatalf("expected failure for %q", bad)
+		if _, ok := jsonscan.ExtractRootStringField([]byte(tc.raw), tc.key); ok {
+			t.Fatalf("expected failure for %q", tc.raw)
 		}
 	}
 
-	if !jsonscan.HasNonEmptyString([]byte(`"  ok  "`)) {
-		t.Fatal("expected HasNonEmptyString true")
-	}
-	if jsonscan.HasNonEmptyString([]byte(`"   \t\n"`)) || jsonscan.HasNonEmptyString([]byte(`123`)) {
-		t.Fatal("expected HasNonEmptyString false")
-	}
-	if !jsonscan.IsNonEmptyArray([]byte(`[1, 2]`)) {
-		t.Fatal("expected IsNonEmptyArray true")
-	}
-	if jsonscan.IsNonEmptyArray([]byte(`[]`)) || jsonscan.IsNonEmptyArray([]byte(`{}`)) {
-		t.Fatal("expected IsNonEmptyArray false")
+	if !jsonscan.HasNonEmptyString([]byte(`"  ok  "`)) || jsonscan.HasNonEmptyString([]byte(`"   \t\n"`)) || jsonscan.HasNonEmptyString([]byte(`123`)) ||
+		!jsonscan.IsNonEmptyArray([]byte(`[1, 2]`)) || jsonscan.IsNonEmptyArray([]byte(`[]`)) || jsonscan.IsNonEmptyArray([]byte(`{}`)) {
+		t.Fatal("HasNonEmptyString / IsNonEmptyArray check failed")
 	}
 	if v, ok := jsonscan.ParseLenientBool([]byte(`true`)); !ok || !v {
 		t.Fatalf("ParseLenientBool = (%v, %v)", v, ok)
@@ -158,7 +128,7 @@ func TestExactJSONObjectPrefixAndMarshalHelpers(t *testing.T) {
 	if fields, err := jsonscan.DecodeExactJSONObject(dup); err != nil {
 		t.Fatalf("DecodeExactJSONObject(dup) failed: %v", err)
 	} else if s, ok := jsonscan.DecodeJSONStringExact(fields["k"]); !ok || s != "second" {
-		t.Fatalf("DecodeJSONStringExact = (%q, %v), want second", s, ok)
+		t.Fatalf("DecodeJSONStringExact = (%q, %v)", s, ok)
 	}
 	if _, err := jsonscan.DecodeUniqueJSONObject(dup); err == nil {
 		t.Fatal("DecodeUniqueJSONObject must reject duplicate keys")
@@ -186,50 +156,36 @@ func TestExactJSONObjectPrefixAndMarshalHelpers(t *testing.T) {
 		t.Fatal("DecodeJSONStringSliceExact non-string element must fail")
 	}
 
-	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"ab中cd"`), 4); !ok || !trunc || s != "ab" {
-		t.Fatalf("DecodeStringPrefix unescaped UTF-8 = (%q, %v, %v), want (\"ab\", true, true)", s, trunc, ok)
-	}
-	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"a\nb\uD83D\uDE00z"`), 4); !ok || !trunc || s != "a\nb" {
-		t.Fatalf("DecodeStringPrefix escaped surrogate = (%q, %v, %v), want (\"a\\nb\", true, true)", s, trunc, ok)
-	}
-	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"ok"`), 10); !ok || trunc || s != "ok" {
-		t.Fatalf("DecodeStringPrefix full = (%q, %v, %v), want (\"ok\", false, true)", s, trunc, ok)
+	for _, tc := range []struct {
+		raw   string
+		cap   int
+		want  string
+		trunc bool
+	}{
+		{`"ab中cd"`, 4, "ab", true},
+		{`"a\nb\uD83D\uDE00z"`, 4, "a\nb", true},
+		{`"ok"`, 10, "ok", false},
+		{`""`, 0, "", false},
+		{`"abc"`, 0, "", true},
+		{`"\n\uD83D\uDE00"`, 0, "", true},
+	} {
+		if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(tc.raw), tc.cap); !ok || trunc != tc.trunc || s != tc.want {
+			t.Fatalf("DecodeStringPrefix(%s, %d) = (%q, %v, %v), want (%q, %v, true)", tc.raw, tc.cap, s, trunc, ok, tc.want, tc.trunc)
+		}
 	}
 
-	enc, err := jsonscan.MarshalCompactNoEscape(map[string]string{"expr": "a < b && c > d"})
-	if err != nil || string(enc) != `{"expr":"a < b && c > d"}` {
+	if enc, err := jsonscan.MarshalCompactNoEscape(map[string]string{"expr": "a < b && c > d"}); err != nil || string(enc) != `{"expr":"a < b && c > d"}` {
 		t.Fatalf("MarshalCompactNoEscape = (%q, %v)", enc, err)
 	}
 }
 
-func TestDecodeStringPrefixStrictValidation(t *testing.T) {
-	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`""`), 0); !ok || trunc || s != "" {
-		t.Fatalf(`DecodeStringPrefix("", 0) = (%q, %v, %v), want ("", false, true)`, s, trunc, ok)
-	}
-	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"abc"`), 0); !ok || !trunc || s != "" {
-		t.Fatalf(`DecodeStringPrefix("abc", 0) = (%q, %v, %v), want ("", true, true)`, s, trunc, ok)
-	}
-	if s, trunc, ok := jsonscan.DecodeStringPrefix([]byte(`"\n\uD83D\uDE00"`), 0); !ok || !trunc || s != "" {
-		t.Fatalf(`DecodeStringPrefix escaped zero-cap = (%q, %v, %v), want ("", true, true)`, s, trunc, ok)
-	}
-
-	invalidInputs := [][]byte{
-		[]byte("\"hello\xffworld\""),
-		[]byte("\"a\x00b\""),
-		[]byte("\"a\x1fb\""),
-		[]byte("\"a\nb\""),
-		[]byte(`"foo"bar"`),
-		[]byte(`"foo\n"bar"`),
-		[]byte(`"foo\"bar""`),
-		[]byte(`"foo\"`),
-		[]byte(`"\qinvalid"`),
-		[]byte(`"abc\qdef"`),
-		[]byte(`"\uD800"`),
-		[]byte(`"\uDC00"`),
-		[]byte(`"\uD800\u0041"`),
-		[]byte(`"ok" `),
-	}
-	for _, raw := range invalidInputs {
+func TestDecodeStringPrefixAndExactRejectInvalidInputs(t *testing.T) {
+	for _, raw := range [][]byte{
+		[]byte("\"hello\xffworld\""), []byte("\"a\x00b\""), []byte("\"a\x1fb\""), []byte("\"a\nb\""),
+		[]byte(`"foo"bar"`), []byte(`"foo\n"bar"`), []byte(`"foo\"bar""`), []byte(`"foo\"`),
+		[]byte(`"\qinvalid"`), []byte(`"abc\qdef"`), []byte(`"\uD800"`), []byte(`"\uDC00"`),
+		[]byte(`"\uD800\u0041"`), []byte(`"ok" `),
+	} {
 		for _, capBytes := range []int{0, 2, 16} {
 			if s, trunc, ok := jsonscan.DecodeStringPrefix(raw, capBytes); ok {
 				t.Errorf("DecodeStringPrefix(%q, %d) = (%q, %v, true), want ok=false", raw, capBytes, s, trunc)
@@ -239,103 +195,72 @@ func TestDecodeStringPrefixStrictValidation(t *testing.T) {
 	if _, _, ok := jsonscan.DecodeStringPrefix([]byte(`"ok"`), -1); ok {
 		t.Fatal("DecodeStringPrefix with negative maxDecoded must fail")
 	}
-}
 
-func TestDecodeExactRejectsInvalidUTF8(t *testing.T) {
 	for _, rawObj := range [][]byte{
-		[]byte("{\"k\":\"bad\xffbyte\"}"),
-		[]byte("{\"bad\xffkey\":\"v\"}"),
-		[]byte("{\"k\":\"ok\"}\xff"),
+		[]byte("{\"k\":\"bad\xffbyte\"}"), []byte("{\"bad\xffkey\":\"v\"}"), []byte("{\"k\":\"ok\"}\xff"),
 	} {
 		if _, err := jsonscan.DecodeExactJSONObject(rawObj); err == nil {
-			t.Errorf("DecodeExactJSONObject(%q) succeeded, want error", rawObj)
+			t.Errorf("DecodeExactJSONObject(%q) succeeded", rawObj)
 		}
 		if _, err := jsonscan.DecodeUniqueJSONObject(rawObj); err == nil {
-			t.Errorf("DecodeUniqueJSONObject(%q) succeeded, want error", rawObj)
+			t.Errorf("DecodeUniqueJSONObject(%q) succeeded", rawObj)
 		}
 	}
-
 	badStr := []byte("\"bad\xffbyte\"")
-	if s, ok := jsonscan.DecodeJSONStringExact(badStr); ok {
-		t.Fatalf("DecodeJSONStringExact(%q) = (%q, true), want false", badStr, s)
+	if _, ok := jsonscan.DecodeJSONStringExact(badStr); ok {
+		t.Fatal("DecodeJSONStringExact accepted invalid UTF-8")
 	}
-	if opt, ok := jsonscan.DecodeJSONOptStringExact(badStr); ok {
-		t.Fatalf("DecodeJSONOptStringExact(%q) = (%v, true), want false", badStr, opt)
+	if _, ok := jsonscan.DecodeJSONOptStringExact(badStr); ok {
+		t.Fatal("DecodeJSONOptStringExact accepted invalid UTF-8")
 	}
-	badSlice := []byte("[\"ok\",\"bad\xffbyte\"]")
-	if xs, ok := jsonscan.DecodeJSONStringSliceExact(badSlice); ok {
-		t.Fatalf("DecodeJSONStringSliceExact(%q) = (%#v, true), want false", badSlice, xs)
+	if _, ok := jsonscan.DecodeJSONStringSliceExact([]byte("[\"ok\",\"bad\xffbyte\"]")); ok {
+		t.Fatal("DecodeJSONStringSliceExact accepted invalid UTF-8")
 	}
-
-	validObj := []byte(`{"k":"ok中😀"}`)
-	fields, err := jsonscan.DecodeExactJSONObject(validObj)
+	fields, err := jsonscan.DecodeExactJSONObject([]byte(`{"k":"ok中😀"}`))
 	if err != nil {
-		t.Fatalf("DecodeExactJSONObject(valid) failed: %v", err)
+		t.Fatalf("DecodeExactJSONObject(valid): %v", err)
 	}
 	if s, ok := jsonscan.DecodeJSONStringExact(fields["k"]); !ok || s != "ok中😀" {
-		t.Fatalf("DecodeJSONStringExact(valid) = (%q, %v), want ok中😀", s, ok)
+		t.Fatalf("DecodeJSONStringExact(valid) = (%q, %v)", s, ok)
 	}
 }
 
 func TestSkipJSONValueBracketMatchingAndDepthBound(t *testing.T) {
-	for _, bad := range [][]byte{
-		[]byte(`[1,2}`),
-		[]byte(`{"a":1]`),
-		[]byte(`{[}]`),
-		[]byte(`[{"a":[1,2}}]`),
-	} {
-		pos := 0
-		if jsonscan.SkipJSONValue(bad, &pos) {
-			t.Errorf("SkipJSONValue(%q) succeeded, want false", bad)
-		}
-		if pos >= len(bad) {
-			t.Errorf("SkipJSONValue(%q) advanced pos=%d to EOF; want pos < %d for malformed mismatch", bad, pos, len(bad))
-		}
-	}
-
-	for _, malformedObj := range [][]byte{
-		[]byte(`{"x":[1,2},"hook_event_name":"PreToolUse"}`),
-		[]byte(`{"x":[1,2}`),
-		[]byte(`{"x":{[}]}`),
-	} {
-		outcome := jsonscan.ScanTopLevelObject(malformedObj, func(_ jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
+	skipAll := func(in []byte) jsonscan.ScanOutcome {
+		return jsonscan.ScanTopLevelObject(in, func(_ jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
 			return jsonscan.SkipFieldValue(b, p)
 		})
-		if outcome != jsonscan.ScanMalformed {
-			t.Errorf("ScanTopLevelObject(%q) = %v, want ScanMalformed", malformedObj, outcome)
+	}
+	for _, bad := range [][]byte{[]byte(`[1,2}`), []byte(`{"a":1]`), []byte(`{[}]`), []byte(`[{"a":[1,2}}]`)} {
+		pos := 0
+		if jsonscan.SkipJSONValue(bad, &pos) || pos >= len(bad) {
+			t.Errorf("SkipJSONValue(%q) bad result pos=%d/%d", bad, pos, len(bad))
+		}
+	}
+	for _, malformedObj := range [][]byte{[]byte(`{"x":[1,2},"hook_event_name":"PreToolUse"}`), []byte(`{"x":[1,2}`), []byte(`{"x":{[}]}`)} {
+		if got := skipAll(malformedObj); got != jsonscan.ScanMalformed {
+			t.Errorf("ScanTopLevelObject(%q) = %v, want ScanMalformed", malformedObj, got)
 		}
 	}
 
-	quotedBrackets := []byte(`{"a":"[not}mismatched]","b":[1,{"c":"{["}]}`)
-	pos := 0
-	if !jsonscan.SkipJSONValue(quotedBrackets, &pos) || pos != len(quotedBrackets) {
-		t.Fatalf("SkipJSONValue(quotedBrackets) = pos %d/%d, want full match", pos, len(quotedBrackets))
-	}
-
-	atLimit := []byte(strings.Repeat("[", jsonscan.MaxNestingDepth) + "1" + strings.Repeat("]", jsonscan.MaxNestingDepth))
-	pos = 0
-	if !jsonscan.SkipJSONValue(atLimit, &pos) || pos != len(atLimit) {
-		t.Fatalf("SkipJSONValue at MaxNestingDepth failed: pos=%d/%d", pos, len(atLimit))
+	for _, valid := range [][]byte{
+		[]byte(`{"a":"[not}mismatched]","b":[1,{"c":"{["}]}`),
+		[]byte(strings.Repeat("[", jsonscan.MaxNestingDepth) + "1" + strings.Repeat("]", jsonscan.MaxNestingDepth)),
+	} {
+		pos := 0
+		if !jsonscan.SkipJSONValue(valid, &pos) || pos != len(valid) {
+			t.Fatalf("SkipJSONValue(%d bytes) failed at pos=%d", len(valid), pos)
+		}
 	}
 	overLimit := []byte(strings.Repeat("[", jsonscan.MaxNestingDepth+1) + "1" + strings.Repeat("]", jsonscan.MaxNestingDepth+1))
-	pos = 0
-	if jsonscan.SkipJSONValue(overLimit, &pos) {
-		t.Fatal("SkipJSONValue over MaxNestingDepth must fail")
+	pos := 0
+	if jsonscan.SkipJSONValue(overLimit, &pos) || pos >= len(overLimit) {
+		t.Fatalf("SkipJSONValue over MaxNestingDepth bad result pos=%d/%d", pos, len(overLimit))
 	}
-	if pos >= len(overLimit) {
-		t.Fatalf("SkipJSONValue over MaxNestingDepth advanced to EOF (%d/%d)", pos, len(overLimit))
+	if got := skipAll(append(append([]byte(`{"x":`), overLimit...), '}')); got != jsonscan.ScanMalformed {
+		t.Fatalf("ScanTopLevelObject over MaxNestingDepth = %v, want ScanMalformed", got)
 	}
-	overObj := append(append([]byte(`{"x":`), overLimit...), '}')
-	if outcome := jsonscan.ScanTopLevelObject(overObj, func(_ jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
-		return jsonscan.SkipFieldValue(b, p)
-	}); outcome != jsonscan.ScanMalformed {
-		t.Fatalf("ScanTopLevelObject over MaxNestingDepth = %v, want ScanMalformed", outcome)
-	}
-
-	truncObj := []byte(`{"x":[1,2`)
-	if outcome := jsonscan.ScanTopLevelObject(truncObj, func(_ jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
-		return jsonscan.SkipFieldValue(b, p)
-	}); outcome != jsonscan.ScanStopped {
-		t.Fatalf("ScanTopLevelObject(truncated) = %v, want ScanStopped", outcome)
+	if got := skipAll([]byte(`{"x":[1,2`)); got != jsonscan.ScanStopped {
+		t.Fatalf("ScanTopLevelObject(truncated) = %v, want ScanStopped", got)
 	}
 }

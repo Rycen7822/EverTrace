@@ -7,71 +7,48 @@ import (
 
 	"evertrace/core/codec"
 	"evertrace/core/model"
-	"evertrace/edge/ipc"
 	"evertrace/storage/store"
 )
 
 const directRelationScanLimit = 4096
 
-type sourceLinksWireCursor struct {
-	Algorithm    string               `json:"algorithm"`
-	Reference    string               `json:"reference"`
-	Revision     string               `json:"revision"`
-	Frontier     uint64               `json:"frontier"`
-	DataIdentity ipc.ReadDataIdentity `json:"data_identity"`
-	Position     string               `json:"position"`
+type readSourcesReq struct {
+	Kind      string  `json:"kind"`
+	Reference string  `json:"reference"`
+	Revision  string  `json:"revision"`
+	After     *string `json:"after,omitempty"`
+	Limit     int     `json:"limit,omitempty"`
 }
 
-func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasOnlyKeys(payload, "kind", "reference", "frontier", "revision", "after", "limit") {
+type sourceLinkItem struct {
+	StableKey   string `json:"stable_key"`
+	RevisionRef string `json:"revision_ref"`
+	ObjectRef   string `json:"object_ref"`
+	ObjectKind  string `json:"object_kind"`
+	Openable    bool   `json:"openable"`
+}
+
+func (s *Server) handleReadSources(ctx context.Context, raw []byte) (any, error) {
+	req, err := decodeStrictStruct[readSourcesReq](raw)
+	if err != nil {
+		return nil, err
+	}
+	if !validRef(req.Reference) || !validRef(req.Revision) {
 		return nil, errInvalidInput()
 	}
-	reqFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "frontier", false)
+	limit, err := clampLimit(req.Limit, 32, 32)
 	if err != nil {
 		return nil, err
 	}
-	if !validRef(payload["reference"], false) || !validRef(payload["revision"], false) {
+	afterKey := derefStr(req.After)
+	if req.After != nil && !validRef(afterKey) {
 		return nil, errInvalidInput()
-	}
-	ref := payload["reference"].(string)
-	rev := payload["revision"].(string)
-	limit, err := parseOptionalLimit(payload, 32, 32)
-	if err != nil {
-		return nil, err
-	}
-
-	state, err := s.readCurrentState(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	afterKey := ""
-	if hasAfter {
-		var cur sourceLinksWireCursor
-		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
-			cur.Algorithm != "source_revision_reference_metadata_v23" ||
-			cur.Reference != ref ||
-			cur.Revision != rev ||
-			cur.Position == "" {
-			return nil, errInvalidInput()
-		}
-		conflict, cErr := checkCursorState(state, cur.DataIdentity, cur.Frontier, cursorFrontierAtMost, nil)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if conflict {
-			return map[string]any{"conflict": true}, nil
-		}
-		afterKey = cur.Position
-	}
-	if state.Frontier < *reqFrontier {
-		return map[string]any{"conflict": true}, nil
 	}
 
 	var (
 		frontier uint64
 		status   = "ready"
-		items    []SourceLinkItemView
+		items    []sourceLinkItem
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
@@ -79,12 +56,9 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 			return err
 		}
 		frontier = uint64(max(meta.SeqCounter, 0))
-		if frontier < *reqFrontier {
-			return store.ErrConflict
-		}
-		revRec, found, denied, aErr := checkSourceRootAccessTx(rx, ref, rev)
-		if aErr != nil {
-			return aErr
+		revRec, found, denied, err := checkSourceRootAccessTx(rx, req.Reference, req.Revision)
+		if err != nil {
+			return err
 		}
 		if denied {
 			status = "access_denied"
@@ -103,20 +77,15 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 				return
 			}
 			seen[targetRef] = struct{}{}
-			if ok, lErr := isLinkedTargetReadableTx(rx, targetRef); lErr != nil || !ok {
+			if ok, err := isLinkedTargetReadableTx(rx, targetRef); err != nil || !ok {
 				return
 			}
 			if objKind == "" {
 				objKind = inferKindFromRef(targetRef)
 			}
-			items = append(items, SourceLinkItemView{
-				StableKey:   targetRef,
-				RevisionRef: targetRef,
-				ObjectRef:   targetRef,
-				PrimaryRef:  targetRef,
-				ObjectKind:  objKind,
-				Openable:    isOpenableKind(objKind),
-				Layer:       MemoryLayer(objKind, ""),
+			items = append(items, sourceLinkItem{
+				StableKey: targetRef, RevisionRef: targetRef, ObjectRef: targetRef,
+				ObjectKind: objKind, Openable: isOpenableKind(objKind),
 			})
 		}
 
@@ -140,11 +109,10 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 					addLink(r.String(), "atom_revision")
 				}
 			case revRec.procedure != nil:
-				pr := revRec.procedure
-				for _, r := range pr.Draft.EvidenceRefs {
+				for _, r := range revRec.procedure.Draft.EvidenceRefs {
 					addLink(r, "")
 				}
-				for _, r := range pr.Draft.SupportRevisionRefs {
+				for _, r := range revRec.procedure.Draft.SupportRevisionRefs {
 					addLink(r.String(), "atom_revision")
 				}
 			case revRec.workEpisode != nil:
@@ -152,12 +120,11 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 					addLink(r.String(), "source_observation")
 				}
 			case revRec.digest != nil:
-				dig := revRec.digest
-				for _, r := range dig.SelectedDirectRefs {
+				for _, r := range revRec.digest.SelectedDirectRefs {
 					addLink(r, "")
 				}
-				if dig.EpisodeRevisionID != nil {
-					addLink(dig.EpisodeRevisionID.String(), "work_episode")
+				if revRec.digest.EpisodeRevisionID != nil {
+					addLink(revRec.digest.EpisodeRevisionID.String(), "work_episode")
 				}
 			case revRec.proposal != nil:
 				prop := revRec.proposal
@@ -168,34 +135,25 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 					addLink(r, "")
 				}
 				if prop.BaseRevisionID != nil {
-					baseKind := ""
-					switch prop.TargetKind {
-					case model.ProposalTargetAtom:
-						baseKind = "atom_revision"
-					case model.ProposalTargetProcedure:
-						baseKind = "procedure_revision"
-					case model.ProposalTargetCoreMembership:
-						baseKind = "core_membership"
-					}
-					addLink(prop.BaseRevisionID.String(), baseKind)
+					addLink(prop.BaseRevisionID.String(), baseKindForTarget(prop.TargetKind))
 				}
 			case revRec.coreMembership != nil:
 				addLink(revRec.coreMembership.AtomRevisionID.String(), "atom_revision")
 			}
 		}
 
-		if rels, err := rx.ListOutgoingRelations(rev, "", directRelationScanLimit); err == nil {
+		if rels, err := rx.ListOutgoingRelations(req.Revision, "", directRelationScanLimit); err == nil {
 			for _, rel := range rels {
 				addLink(rel.TargetID, "")
 			}
 		}
-		if rels, err := rx.ListIncomingRelations(rev, "", directRelationScanLimit); err == nil {
+		if rels, err := rx.ListIncomingRelations(req.Revision, "", directRelationScanLimit); err == nil {
 			for _, rel := range rels {
 				addLink(rel.SourceID, "")
 			}
 		}
-		if ref != rev {
-			if rels, err := rx.ListOutgoingRelations(ref, "", directRelationScanLimit); err == nil {
+		if req.Reference != req.Revision {
+			if rels, err := rx.ListOutgoingRelations(req.Reference, "", directRelationScanLimit); err == nil {
 				for _, rel := range rels {
 					addLink(rel.TargetID, "")
 				}
@@ -203,28 +161,13 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 		}
 		return nil
 	}); err != nil {
-		if err == store.ErrConflict {
-			return map[string]any{"conflict": true}, nil
-		}
 		return nil, err
 	}
 
 	if status != "ready" {
-		htmlStr, err := s.renderTemplate("sources.html", SourcesData{Status: status})
-		if err != nil {
-			return nil, err
-		}
 		return map[string]any{
-			"html":           htmlStr,
-			"frontier":       strconv.FormatUint(frontier, 10),
-			"next_cursor":    nil,
-			"status":         status,
-			"matching_count": nil,
-			"count_basis": map[string]any{
-				"unit":      "direct_reference_result",
-				"accuracy":  "unknown",
-				"time_kind": "current",
-			},
+			"status": status, "items": []sourceLinkItem{},
+			"frontier": strconv.FormatUint(frontier, 10), "next_cursor": nil, "matching_count": nil,
 		}, nil
 	}
 
@@ -242,41 +185,28 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 		}
 		items = items[foundIdx+1:]
 	}
-
-	var nextCur any
+	var nextCur *string
 	if len(items) > limit {
 		items = items[:limit]
-		last := items[len(items)-1]
-		nextCur = marshalCursorJSON(sourceLinksWireCursor{
-			Algorithm:    "source_revision_reference_metadata_v23",
-			Reference:    ref,
-			Revision:     rev,
-			Frontier:     frontier,
-			DataIdentity: state.DataIdentity,
-			Position:     last.StableKey,
-		})
-	}
-
-	htmlStr, err := s.renderTemplate("sources.html", SourcesData{
-		Status:        "ready",
-		MatchingCount: &totalCount,
-		Items:         items,
-	})
-	if err != nil {
-		return nil, err
+		c := items[len(items)-1].StableKey
+		nextCur = &c
 	}
 	return map[string]any{
-		"html":           htmlStr,
-		"frontier":       strconv.FormatUint(frontier, 10),
-		"next_cursor":    nextCur,
-		"status":         "ready",
+		"status": "ready", "items": items,
+		"frontier": strconv.FormatUint(frontier, 10), "next_cursor": nextCur,
 		"matching_count": strconv.FormatInt(totalCount, 10),
-		"count_basis": map[string]any{
-			"unit":      "direct_reference_result",
-			"accuracy":  "exact",
-			"time_kind": "current",
-		},
 	}, nil
+}
+
+func baseKindForTarget(tk model.ProposalTargetKind) string {
+	switch tk {
+	case model.ProposalTargetProcedure:
+		return "procedure_revision"
+	case model.ProposalTargetCoreMembership:
+		return "core_membership"
+	default:
+		return "atom_revision"
+	}
 }
 
 func inferKindFromRef(ref string) string {
@@ -287,8 +217,6 @@ func inferKindFromRef(ref string) string {
 		return "source_receipt"
 	case strings.HasPrefix(ref, "sdig:"):
 		return "semantic_digest"
-	case strings.HasPrefix(ref, "atom:"):
-		return "atom_revision"
 	case strings.HasPrefix(ref, "proc:"):
 		return "procedure_revision"
 	case strings.HasPrefix(ref, "coremem:"):
@@ -305,81 +233,58 @@ func inferKindFromRef(ref string) string {
 func isOpenableKind(kind string) bool {
 	switch kind {
 	case "atom_revision", "procedure_revision", "core_membership", "semantic_digest",
-		"revision_proposal_revision", "work_episode",
-		"source_receipt", "source_observation":
+		"revision_proposal_revision", "work_episode", "source_receipt", "source_observation":
 		return true
 	default:
 		return false
 	}
 }
 
-type revisionWireCursor struct {
-	Algorithm    string               `json:"algorithm"`
-	Reference    string               `json:"reference"`
-	Revision     string               `json:"revision"`
-	Frontier     uint64               `json:"frontier"`
-	DataIdentity ipc.ReadDataIdentity `json:"data_identity"`
-	Position     struct {
-		UpdatedSeq int64  `json:"updated_seq"`
-		RevisionID string `json:"revision_id"`
-	} `json:"position"`
+type revisionCursorPos struct {
+	UpdatedSeq int64  `json:"s"`
+	RevisionID string `json:"r"`
 }
 
-func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasOnlyKeys(payload, "kind", "reference", "frontier", "revision", "after", "limit") {
-		return nil, errInvalidInput()
-	}
-	reqFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "frontier", false)
-	if err != nil {
-		return nil, err
-	}
-	if !validRef(payload["reference"], false) || !validRef(payload["revision"], false) {
-		return nil, errInvalidInput()
-	}
-	ref := payload["reference"].(string)
-	rev := payload["revision"].(string)
-	limit, err := parseOptionalLimit(payload, 32, 64)
-	if err != nil {
-		return nil, err
-	}
+type revisionItem struct {
+	StableKey        string `json:"stable_key"`
+	RevisionRef      string `json:"revision_ref"`
+	ObjectKind       string `json:"object_kind"`
+	SourceEventSeq   uint64 `json:"source_event_seq"`
+	Lifecycle        string `json:"lifecycle,omitempty"`
+	Epistemic        string `json:"epistemic,omitempty"`
+	Authority        string `json:"authority,omitempty"`
+	PublicationState string `json:"publication_state,omitempty"`
+	SupportState     string `json:"support_state,omitempty"`
+}
 
-	state, err := s.readCurrentState(ctx)
+func (s *Server) handleReadRevisions(ctx context.Context, raw []byte) (any, error) {
+	req, err := decodeStrictStruct[readSourcesReq](raw)
+	if err != nil {
+		return nil, err
+	}
+	if !validRef(req.Reference) || !validRef(req.Revision) {
+		return nil, errInvalidInput()
+	}
+	limit, err := clampLimit(req.Limit, 32, 64)
 	if err != nil {
 		return nil, err
 	}
 
 	var revAfter *store.RevisionCursor
-	if hasAfter {
-		var cur revisionWireCursor
-		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
-			cur.Algorithm != "revision_metadata_v1" ||
-			cur.Reference != ref ||
-			cur.Revision != rev ||
-			cur.Position.RevisionID == "" {
+	if req.After != nil && *req.After != "" {
+		pos, err := decodeCursor[revisionCursorPos](*req.After)
+		if err != nil || pos.RevisionID == "" {
 			return nil, errInvalidInput()
 		}
-		conflict, cErr := checkCursorState(state, cur.DataIdentity, cur.Frontier, cursorFrontierAtMost, nil)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if conflict {
-			return map[string]any{"conflict": true}, nil
-		}
-		revAfter = &store.RevisionCursor{
-			UpdatedSeq: cur.Position.UpdatedSeq,
-			RevisionID: cur.Position.RevisionID,
-		}
-	}
-	if state.Frontier < *reqFrontier {
-		return map[string]any{"conflict": true}, nil
+		revAfter = &store.RevisionCursor{UpdatedSeq: pos.UpdatedSeq, RevisionID: pos.RevisionID}
 	}
 
-	lineageKind, objectID := resolveLineageTarget(ref)
+	lineageKind, objectID := resolveLineageTarget(req.Reference)
 	var (
 		frontier   uint64
 		status     = "ready"
-		items      []RevisionItemView
-		nextCur    any
+		items      []revisionItem
+		nextCur    *string
 		totalCount int64
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -388,12 +293,9 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 			return err
 		}
 		frontier = uint64(max(meta.SeqCounter, 0))
-		if frontier < *reqFrontier {
-			return store.ErrConflict
-		}
-		revRec, found, denied, aErr := checkRecordTargetAccessTx(rx, ref, rev)
-		if aErr != nil {
-			return aErr
+		revRec, found, denied, err := checkRecordTargetAccessTx(rx, req.Reference, req.Revision)
+		if err != nil {
+			return err
 		}
 		if denied {
 			status = "access_denied"
@@ -412,28 +314,21 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 			}
 			return nil
 		}
-		var (
-			revs    []store.RevisionItem
-			hasMore bool
-		)
-		revs, totalCount, hasMore, err = rx.ListRevisionsWithTotal(ctx, lineageKind, objectID, revAfter, limit)
+		revs, total, hasMore, err := rx.ListRevisionsWithTotal(ctx, lineageKind, objectID, revAfter, limit)
 		if err != nil {
 			return err
 		}
+		totalCount = total
 		for _, rv := range revs {
-			view := RevisionItemView{
-				StableKey:      rv.ObjectID,
-				RevisionRef:    rv.RevisionID,
-				ObjectKind:     storeKindToObjectKind(rv.Kind),
-				SourceEventSeq: uint64(max(rv.UpdatedSeq, 0)),
+			view := revisionItem{
+				StableKey: rv.ObjectID, RevisionRef: rv.RevisionID,
+				ObjectKind: storeKindToObjectKind(rv.Kind), SourceEventSeq: uint64(max(rv.UpdatedSeq, 0)),
 			}
 			switch rv.Kind {
 			case "atom":
 				var a model.Atom
 				if codec.UnmarshalStrict([]byte(rv.PayloadJSON), &a) == nil {
-					view.Lifecycle = string(a.LifecycleStatus)
-					view.Epistemic = string(a.EpistemicStatus)
-					view.Authority = string(a.Authority)
+					view.Lifecycle, view.Epistemic, view.Authority = string(a.LifecycleStatus), string(a.EpistemicStatus), string(a.Authority)
 				}
 			case "proposal":
 				var p model.RevisionProposal
@@ -443,56 +338,32 @@ func (s *Server) handleReadRevisions(ctx context.Context, payload map[string]any
 			case "procedure":
 				if cur, err := rx.GetCurrentProcedure(rv.ObjectID); err == nil && cur != nil && cur.RevisionID == rv.RevisionID {
 					view.PublicationState = cur.PublicationState
-					if cur.SupportState != nil {
-						view.SupportState = *cur.SupportState
-					}
+					view.SupportState = derefStr(cur.SupportState)
 				}
 			}
 			items = append(items, view)
 		}
 		if hasMore && len(revs) > 0 {
 			last := revs[len(revs)-1]
-			var nextWire revisionWireCursor
-			nextWire.Algorithm = "revision_metadata_v1"
-			nextWire.Reference = ref
-			nextWire.Revision = rev
-			nextWire.Frontier = frontier
-			nextWire.DataIdentity = state.DataIdentity
-			nextWire.Position.UpdatedSeq = last.UpdatedSeq
-			nextWire.Position.RevisionID = last.RevisionID
-			nextCur = marshalCursorJSON(nextWire)
+			c := encodeCursor(revisionCursorPos{UpdatedSeq: last.UpdatedSeq, RevisionID: last.RevisionID})
+			nextCur = &c
 		}
 		return nil
 	}); err != nil {
-		if err == store.ErrConflict {
-			return map[string]any{"conflict": true}, nil
-		}
 		return nil, err
 	}
 
-	htmlStr, err := s.renderTemplate("revisions.html", RevisionsData{
-		Status:         status,
-		MatchingCount:  totalCount,
-		SourceRevision: rev,
-		Items:          items,
-	})
-	if err != nil {
-		return nil, err
-	}
 	var matchingOut any
 	if status == "ready" {
 		matchingOut = strconv.FormatInt(totalCount, 10)
 	}
 	return map[string]any{
-		"html":           htmlStr,
-		"frontier":       strconv.FormatUint(frontier, 10),
-		"next_cursor":    nextCur,
-		"matching_count": matchingOut,
-		"state":          status,
+		"state": status, "source_revision": req.Revision, "items": items,
+		"frontier": strconv.FormatUint(frontier, 10), "next_cursor": nextCur, "matching_count": matchingOut,
 	}, nil
 }
 
-func checkRecordTargetAccessTx(rx *store.ReadTx, ref, rev string) (revRec *checkedRecord, found, denied bool, err error) {
+func checkRecordTargetAccessTx(rx *store.ReadTx, ref, rev string) (*checkedRecord, bool, bool, error) {
 	revRec, revDenied, err := checkRecordAccessTx(rx, rev)
 	if err != nil {
 		return nil, false, false, err
@@ -514,17 +385,17 @@ func checkRecordTargetAccessTx(rx *store.ReadTx, ref, rev string) (revRec *check
 	return revRec, revFound, false, nil
 }
 
-func checkSourceRootAccessTx(rx *store.ReadTx, ref, rev string) (revRec *checkedRecord, found, denied bool, err error) {
-	revRec, found, denied, err = checkRecordTargetAccessTx(rx, ref, rev)
+func checkSourceRootAccessTx(rx *store.ReadTx, ref, rev string) (*checkedRecord, bool, bool, error) {
+	revRec, found, denied, err := checkRecordTargetAccessTx(rx, ref, rev)
 	if err != nil || denied {
 		return revRec, found, denied, err
 	}
-	if rec, sErr := lookupSourceRecord(rx, ref, rev); sErr != nil {
-		return nil, false, false, sErr
+	if rec, err := lookupSourceRecord(rx, ref, rev); err != nil {
+		return nil, false, false, err
 	} else if rec != nil {
-		ok, aErr := rx.IsSourceRecordReadable(rec)
-		if aErr != nil {
-			return nil, false, false, aErr
+		ok, err := rx.IsSourceRecordReadable(rec)
+		if err != nil {
+			return nil, false, false, err
 		}
 		if !ok {
 			return nil, true, true, nil

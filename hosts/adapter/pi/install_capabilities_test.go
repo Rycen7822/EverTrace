@@ -21,35 +21,25 @@ func writeExec0700(t *testing.T, path string, script []byte) {
 	if err := os.WriteFile(path, script, 0o700); err != nil {
 		t.Fatalf("write exec %s: %v", path, err)
 	}
-	if err := os.Chmod(path, 0o700); err != nil {
-		t.Fatalf("chmod exec %s: %v", path, err)
-	}
+	_ = os.Chmod(path, 0o700)
 }
 
 func makeInstallFixture(t *testing.T) (string, adapter.ManagedInstallPaths) {
 	t.Helper()
 	root := makePrivateTempDir(t)
-	bin := filepath.Join(root, "bin")
-	agent := filepath.Join(root, "pi-agent")
+	bin, agent := filepath.Join(root, "bin"), filepath.Join(root, "pi-agent")
 	mkdirMode0700(t, bin)
 	mkdirMode0700(t, agent)
-
 	hostExe := filepath.Join(bin, "pi")
 	writeExec0700(t, hostExe, []byte("#!/bin/sh\necho '1.8.0'\n"))
 	for _, name := range []string{"evertrace", "evertrace-mcp", "evertrace-hook", "evertraced"} {
 		writeExec0700(t, filepath.Join(bin, name), []byte("#!/bin/sh\nexit 0\n"))
 	}
-
-	paths := adapter.ManagedInstallPaths{
-		DataRoot:       filepath.Join(root, "data"),
-		ConfigPath:     filepath.Join(root, "evertrace", "config.toml"),
-		HostExecutable: hostExe,
-		HostConfigDir:  agent,
-		HookBinary:     filepath.Join(bin, "evertrace-hook"),
-		McpBinary:      filepath.Join(bin, "evertrace-mcp"),
-		DaemonBinary:   filepath.Join(bin, "evertraced"),
+	return root, adapter.ManagedInstallPaths{
+		DataRoot: filepath.Join(root, "data"), ConfigPath: filepath.Join(root, "evertrace", "config.toml"),
+		HostExecutable: hostExe, HostConfigDir: agent,
+		HookBinary: filepath.Join(bin, "evertrace-hook"), McpBinary: filepath.Join(bin, "evertrace-mcp"), DaemonBinary: filepath.Join(bin, "evertraced"),
 	}
-	return root, paths
 }
 
 func TestCapabilitiesVersionAgentDirAndHostProbe(t *testing.T) {
@@ -63,15 +53,12 @@ func TestCapabilitiesVersionAgentDirAndHostProbe(t *testing.T) {
 			t.Errorf("expected invalid semver %q", bad)
 		}
 	}
-
-	if got, err := pi.DefaultAgentDir("/home/tester", ""); err != nil || got != "/home/tester/.pi/agent" {
-		t.Fatalf("default agent dir = (%q, %v)", got, err)
-	}
-	if got, err := pi.DefaultAgentDir("/home/tester", "~/custom/pi-agent/"); err != nil || got != "/home/tester/custom/pi-agent" {
-		t.Fatalf("tilde agent dir = (%q, %v)", got, err)
-	}
-	if got, err := pi.DefaultAgentDir("/home/tester", "/var/lib/pi-agent"); err != nil || got != "/var/lib/pi-agent" {
-		t.Fatalf("abs agent dir = (%q, %v)", got, err)
+	for _, tc := range []struct{ env, want string }{
+		{"", "/home/tester/.pi/agent"}, {"~/custom/pi-agent/", "/home/tester/custom/pi-agent"}, {"/var/lib/pi-agent", "/var/lib/pi-agent"},
+	} {
+		if got, err := pi.DefaultAgentDir("/home/tester", tc.env); err != nil || got != tc.want {
+			t.Fatalf("DefaultAgentDir(%q) = (%q, %v), want %q", tc.env, got, err, tc.want)
+		}
 	}
 	for _, bad := range []string{"relative/agent", "~/../escape"} {
 		if _, err := pi.DefaultAgentDir("/home/tester", bad); err == nil {
@@ -80,13 +67,9 @@ func TestCapabilitiesVersionAgentDirAndHostProbe(t *testing.T) {
 	}
 
 	tmp := makePrivateTempDir(t)
-	bin := filepath.Join(tmp, "bin")
-	realBin := filepath.Join(tmp, "agent", "bin")
-	agent := filepath.Join(tmp, "agent")
+	bin, realBin, agent := filepath.Join(tmp, "bin"), filepath.Join(tmp, "agent", "bin"), filepath.Join(tmp, "agent")
 	mkdirMode0700(t, bin)
 	mkdirMode0700(t, realBin)
-	mkdirMode0700(t, agent)
-
 	realPi := filepath.Join(realBin, "pi")
 	writeExec0700(t, realPi, []byte("#!/bin/sh\necho '1.8.0'\n"))
 	linkPi := filepath.Join(bin, "pi")
@@ -94,30 +77,20 @@ func TestCapabilitiesVersionAgentDirAndHostProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	a := pi.New()
-	ctx := context.Background()
+	a, ctx := pi.New(), context.Background()
 	for _, candidate := range []string{realPi, linkPi, bin + "/./pi"} {
-		probe, err := a.ProbeHost(ctx, candidate, agent)
-		if err != nil {
-			t.Fatalf("ProbeHost(%s): %v", candidate, err)
+		if probe, err := a.ProbeHost(ctx, candidate, agent); err != nil || probe.HostKind != adapter.HostPi || probe.Version != "1.8.0" || !probe.HooksSupported || !probe.HooksEnabled {
+			t.Fatalf("ProbeHost(%s) = (%+v, %v)", candidate, probe, err)
 		}
-		if probe.HostKind != adapter.HostPi || probe.Version != "1.8.0" || !probe.HooksSupported || !probe.HooksEnabled {
-			t.Fatalf("unexpected probe(%s): %+v", candidate, probe)
-		}
-	}
-	if _, err := a.ProbeHost(ctx, realPi+"/.", agent); !errors.Is(err, adapter.ErrInstallInvalidType) {
-		t.Fatalf("expected ErrInstallInvalidType for trailing /., got %v", err)
 	}
 
-	codexBin := filepath.Join(bin, "codex")
+	codexBin, npmBin := filepath.Join(bin, "codex"), filepath.Join(bin, "npm")
 	writeExec0700(t, codexBin, []byte("#!/bin/sh\necho 'codex-cli 0.154.0'\n"))
-	if _, err := a.ProbeHost(ctx, codexBin, agent); !errors.Is(err, adapter.ErrInstallInvalidType) {
-		t.Fatalf("expected codex rejection, got %v", err)
-	}
-	npmBin := filepath.Join(bin, "npm")
 	writeExec0700(t, npmBin, []byte("#!/bin/sh\necho '10.8.2'\n"))
-	if _, err := a.ProbeHost(ctx, npmBin, agent); !errors.Is(err, adapter.ErrInstallInvalidType) {
-		t.Fatalf("expected npm rejection, got %v", err)
+	for _, bad := range []string{realPi + "/.", codexBin, npmBin} {
+		if _, err := a.ProbeHost(ctx, bad, agent); !errors.Is(err, adapter.ErrInstallInvalidType) {
+			t.Fatalf("ProbeHost(%s) got %v, want ErrInstallInvalidType", bad, err)
+		}
 	}
 }
 
@@ -126,43 +99,22 @@ func TestProbeHostResolvesVerifiedSiblingJSRuntimeWithoutPATH(t *testing.T) {
 	nvmBin := filepath.Join(tmp, "nvm", "v22", "bin")
 	pkgDist := filepath.Join(tmp, "nvm", "v22", "lib", "node_modules", "@acme", "pi", "dist")
 	agent := filepath.Join(tmp, "agent")
-	for _, d := range []string{
-		filepath.Join(tmp, "nvm"),
-		filepath.Join(tmp, "nvm", "v22"),
-		nvmBin,
-		filepath.Join(tmp, "nvm", "v22", "lib"),
-		filepath.Join(tmp, "nvm", "v22", "lib", "node_modules"),
-		filepath.Join(tmp, "nvm", "v22", "lib", "node_modules", "@acme"),
-		filepath.Join(tmp, "nvm", "v22", "lib", "node_modules", "@acme", "pi"),
-		pkgDist,
-		agent,
-	} {
+	for _, d := range []string{filepath.Join(tmp, "nvm"), filepath.Join(tmp, "nvm", "v22"), nvmBin, filepath.Join(tmp, "nvm", "v22", "lib"), filepath.Join(tmp, "nvm", "v22", "lib", "node_modules"), filepath.Join(tmp, "nvm", "v22", "lib", "node_modules", "@acme"), filepath.Join(tmp, "nvm", "v22", "lib", "node_modules", "@acme", "pi"), pkgDist, agent} {
 		mkdirMode0700(t, d)
 	}
-
 	fakeNode := filepath.Join(nvmBin, "node")
 	writeExec0700(t, fakeNode, []byte("#!/bin/sh\nif [ \"$2\" = \"--version\" ]; then echo '1.9.2'; exit 0; fi\nexit 1\n"))
-
 	cliJS := filepath.Join(pkgDist, "cli.js")
 	writeExec0700(t, cliJS, []byte("#!/usr/bin/env -S node\nconsole.log('WRONG_PATH_NODE');\n"))
-
 	piLink := filepath.Join(nvmBin, "pi")
 	if err := os.Symlink(cliJS, piLink); err != nil {
 		t.Fatal(err)
 	}
-
-	runtimePath, ok := pi.ResolveVerifiedShebangRuntime(piLink, cliJS)
-	if !ok || runtimePath != fakeNode {
-		t.Fatalf("ResolveVerifiedShebangRuntime = (%q, %v), want %q", runtimePath, ok, fakeNode)
+	if rt, ok := pi.ResolveVerifiedShebangRuntime(piLink, cliJS); !ok || rt != fakeNode {
+		t.Fatalf("ResolveVerifiedShebangRuntime = (%q, %v), want %q", rt, ok, fakeNode)
 	}
-
-	a := pi.New()
-	probe, err := a.ProbeHost(context.Background(), piLink, agent)
-	if err != nil {
-		t.Fatalf("ProbeHost env node script: %v", err)
-	}
-	if probe.Version != "1.9.2" || probe.Capabilities["js_runtime"] != fakeNode {
-		t.Fatalf("unexpected probe: %+v", probe)
+	if probe, err := pi.New().ProbeHost(context.Background(), piLink, agent); err != nil || probe.Version != "1.9.2" || probe.Capabilities["js_runtime"] != fakeNode {
+		t.Fatalf("ProbeHost env node script = (%+v, %v)", probe, err)
 	}
 }
 
@@ -231,6 +183,19 @@ func applyPiInstallForTest(ctx context.Context, a *pi.Adapter, paths adapter.Man
 	return nil
 }
 
+func readJSONMap(t *testing.T, path string) map[string]any {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(b, &m); err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
 func TestNonDestructiveMCPInstallExposurePreservationAndUninstall(t *testing.T) {
 	_, paths := makeInstallFixture(t)
 	mcpPath := filepath.Join(paths.HostConfigDir, "mcp.json")
@@ -238,96 +203,66 @@ func TestNonDestructiveMCPInstallExposurePreservationAndUninstall(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	initial := map[string]any{
-		"$schema":            "https://pi.dev/schemas/mcp.schema.json",
-		"autoEnableCodemode": true,
-		"mcpServers": map[string]any{
-			"github": map[string]any{"url": "https://mcp.example.com/github"},
-		},
-	}
-	initBytes, _ := json.MarshalIndent(initial, "", "  ")
+	initBytes, _ := json.MarshalIndent(map[string]any{
+		"$schema": "https://pi.dev/schemas/mcp.schema.json", "autoEnableCodemode": true,
+		"mcpServers": map[string]any{"github": map[string]any{"url": "https://mcp.example.com/github"}},
+	}, "", "  ")
 	writeFile0600(t, mcpPath, append(initBytes, '\n'))
 
 	a := pi.New()
 	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); err != nil {
 		t.Fatalf("Install failed: %v", err)
 	}
-
 	for _, p := range []string{mcpPath, extPath} {
-		st, err := os.Stat(p)
-		if err != nil {
-			t.Fatalf("stat %s: %v", p, err)
-		}
-		if st.Mode().Perm() != 0o600 {
-			t.Fatalf("%s mode = %o, want 0600", p, st.Mode().Perm())
+		if st, err := os.Stat(p); err != nil || st.Mode().Perm() != 0o600 {
+			t.Fatalf("stat %s = (%v, %v), want 0600", p, st, err)
 		}
 	}
-
-	extBytes, err := os.ReadFile(extPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	extBytes, _ := os.ReadFile(extPath)
 	extMeta, err := hwpi.ParseManagedExtension(extBytes)
-	if err != nil {
-		t.Fatalf("ParseManagedExtension: %v", err)
-	}
 	wantSnap := filepath.Join(paths.DataRoot, wire.SnapshotRelPath)
-	if !strings.HasSuffix(wantSnap, "runtime/hook-runtime-v1.json") || extMeta.RuntimeSnapshot != wantSnap {
-		t.Fatalf("runtime snapshot = %q, want %q", extMeta.RuntimeSnapshot, wantSnap)
+	if err != nil || !strings.HasSuffix(wantSnap, "runtime/hook-runtime-v1.json") || extMeta.RuntimeSnapshot != wantSnap {
+		t.Fatalf("ParseManagedExtension = (%+v, %v)", extMeta, err)
 	}
 
-	var parsed map[string]any
 	rawMCP, _ := os.ReadFile(mcpPath)
-	if err := json.Unmarshal(rawMCP, &parsed); err != nil {
-		t.Fatal(err)
-	}
-	if parsed["$schema"] != "https://pi.dev/schemas/mcp.schema.json" || parsed["autoEnableCodemode"] != true {
-		t.Fatalf("top-level keys clobbered: %+v", parsed)
-	}
+	parsed := readJSONMap(t, mcpPath)
 	servers := parsed["mcpServers"].(map[string]any)
-	if servers["github"].(map[string]any)["url"] != "https://mcp.example.com/github" {
-		t.Fatalf("sibling server clobbered: %+v", servers)
-	}
 	et := servers["evertrace"].(map[string]any)
-	if et["exposure"] != "deferred" || et["description"] != pi.MCPServerDescription {
-		t.Fatalf("unexpected fresh evertrace entry: %+v", et)
+	if parsed["$schema"] != "https://pi.dev/schemas/mcp.schema.json" || parsed["autoEnableCodemode"] != true ||
+		servers["github"].(map[string]any)["url"] != "https://mcp.example.com/github" ||
+		et["exposure"] != "deferred" || et["description"] != pi.MCPServerDescription {
+		t.Fatalf("unexpected mcp.json: %+v", parsed)
 	}
-
-	details, err := pi.VerifyWiringDetailed(paths.DataRoot, paths.ConfigPath, mcpPath)
-	if err != nil {
-		t.Fatalf("VerifyWiringDetailed: %v", err)
-	}
-	if details.CLI != paths.McpBinary || details.Hook != paths.HookBinary || details.HostExecutable != paths.HostExecutable ||
+	if details, err := pi.VerifyWiringDetailed(paths.DataRoot, paths.ConfigPath, mcpPath); err != nil ||
+		details.CLI != paths.McpBinary || details.Hook != paths.HookBinary || details.HostExecutable != paths.HostExecutable ||
 		details.Exposure != pi.ExposureDeferred || len(details.WiringHash) != 64 || !details.Targets.Verified {
-		t.Fatalf("unexpected wiring details: %+v", details)
+		t.Fatalf("VerifyWiringDetailed = (%+v, %v)", details, err)
 	}
 
 	delete(et, "exposure")
-	updatedBytes, _ := json.MarshalIndent(parsed, "", "  ")
-	writeFile0600(t, mcpPath, append(updatedBytes, '\n'))
+	b, _ := json.MarshalIndent(parsed, "", "  ")
+	writeFile0600(t, mcpPath, append(b, '\n'))
 	if exp, err := pi.InspectMCPExposure(mcpPath); err != nil || exp != pi.ExposureCodemode {
-		t.Fatalf("missing exposure got (%v, %v), want ExposureCodemode", exp, err)
+		t.Fatalf("missing exposure = (%v, %v)", exp, err)
 	}
 	if _, err := a.VerifyWiring(paths.DataRoot, paths.ConfigPath, mcpPath); err != nil {
-		t.Fatalf("VerifyWiring with missing exposure (codemode default) failed: %v", err)
+		t.Fatalf("VerifyWiring codemode: %v", err)
 	}
 	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); err != nil {
-		t.Fatalf("reinstall with missing exposure failed: %v", err)
+		t.Fatalf("reinstall codemode: %v", err)
 	}
-	var afterCodemode map[string]any
-	rawAfter, _ := os.ReadFile(mcpPath)
-	_ = json.Unmarshal(rawAfter, &afterCodemode)
+	afterCodemode := readJSONMap(t, mcpPath)
 	afterET := afterCodemode["mcpServers"].(map[string]any)["evertrace"].(map[string]any)
 	if _, hasExp := afterET["exposure"]; hasExp {
-		t.Fatalf("reinstall must preserve absent exposure (codemode default), got %+v", afterET)
+		t.Fatalf("reinstall must preserve absent exposure, got %+v", afterET)
 	}
 
 	afterET["toolExposure"] = map[string]any{"*": "hidden", "evertrace": "direct"}
-	bToolExp, _ := json.MarshalIndent(afterCodemode, "", "  ")
-	writeFile0600(t, mcpPath, append(bToolExp, '\n'))
+	b, _ = json.MarshalIndent(afterCodemode, "", "  ")
+	writeFile0600(t, mcpPath, append(b, '\n'))
 	if exp, err := pi.InspectMCPExposure(mcpPath); err != nil || exp != pi.ExposureDirect {
-		t.Fatalf("toolExposure.evertrace got (%v, %v), want ExposureDirect", exp, err)
+		t.Fatalf("toolExposure.evertrace = (%v, %v), want ExposureDirect", exp, err)
 	}
 
 	for _, tc := range []struct {
@@ -340,25 +275,20 @@ func TestNonDestructiveMCPInstallExposurePreservationAndUninstall(t *testing.T) 
 	} {
 		var m map[string]any
 		_ = json.Unmarshal(rawMCP, &m)
-		entry := m["mcpServers"].(map[string]any)["evertrace"].(map[string]any)
-		entry[tc.field] = tc.val
-		b, _ := json.MarshalIndent(m, "", "  ")
-		writeFile0600(t, mcpPath, append(b, '\n'))
-
+		m["mcpServers"].(map[string]any)["evertrace"].(map[string]any)[tc.field] = tc.val
+		mb, _ := json.MarshalIndent(m, "", "  ")
+		writeFile0600(t, mcpPath, append(mb, '\n'))
 		if exp, err := pi.InspectMCPExposure(mcpPath); err != nil || exp != tc.want {
-			t.Fatalf("%s=%v: InspectMCPExposure got (%v, %v), want %v", tc.field, tc.val, exp, err, tc.want)
+			t.Fatalf("%s=%v: InspectMCPExposure = (%v, %v)", tc.field, tc.val, exp, err)
 		}
 		if _, err := a.VerifyWiring(paths.DataRoot, paths.ConfigPath, mcpPath); !errors.Is(err, adapter.ErrInstallInvalidType) {
-			t.Fatalf("%s=%v: VerifyWiring expected ErrInstallInvalidType, got %v", tc.field, tc.val, err)
+			t.Fatalf("%s=%v: VerifyWiring got %v, want ErrInstallInvalidType", tc.field, tc.val, err)
 		}
 		if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); err != nil {
 			t.Fatalf("%s=%v: reinstall failed: %v", tc.field, tc.val, err)
 		}
-		var preserved map[string]any
-		pb, _ := os.ReadFile(mcpPath)
-		_ = json.Unmarshal(pb, &preserved)
-		if preserved["mcpServers"].(map[string]any)["evertrace"].(map[string]any)[tc.field] != tc.val {
-			t.Fatalf("%s=%v was not preserved across reinstall", tc.field, tc.val)
+		if readJSONMap(t, mcpPath)["mcpServers"].(map[string]any)["evertrace"].(map[string]any)[tc.field] != tc.val {
+			t.Fatalf("%s=%v not preserved across reinstall", tc.field, tc.val)
 		}
 	}
 
@@ -369,24 +299,15 @@ func TestNonDestructiveMCPInstallExposurePreservationAndUninstall(t *testing.T) 
 	if err := applyPiInstallForTest(context.Background(), a, paths, true, nil); err != nil {
 		t.Fatalf("Uninstall failed: %v", err)
 	}
-	var afterUninstall map[string]any
-	rawPost, _ := os.ReadFile(mcpPath)
-	_ = json.Unmarshal(rawPost, &afterUninstall)
-	if afterUninstall["$schema"] != "https://pi.dev/schemas/mcp.schema.json" {
-		t.Fatalf("$schema lost on uninstall: %+v", afterUninstall)
-	}
+	afterUninstall := readJSONMap(t, mcpPath)
 	postServers := afterUninstall["mcpServers"].(map[string]any)
-	if _, stillHas := postServers["evertrace"]; stillHas {
-		t.Fatal("evertrace entry was not removed on uninstall")
-	}
-	if postServers["github"].(map[string]any)["url"] != "https://mcp.example.com/github" {
-		t.Fatal("sibling server lost on uninstall")
+	if afterUninstall["$schema"] != "https://pi.dev/schemas/mcp.schema.json" ||
+		postServers["evertrace"] != nil || postServers["github"].(map[string]any)["url"] != "https://mcp.example.com/github" ||
+		a.HasRemovableManagedWiring(paths.DataRoot, paths.ConfigPath, mcpPath) {
+		t.Fatalf("unexpected post-uninstall state: %+v", afterUninstall)
 	}
 	if _, err := os.Stat(extPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("managed extension still exists after uninstall: %v", err)
-	}
-	if a.HasRemovableManagedWiring(paths.DataRoot, paths.ConfigPath, mcpPath) {
-		t.Fatal("expected HasRemovableManagedWiring=false after uninstall")
 	}
 }
 
@@ -405,16 +326,15 @@ func TestInstallSymlinkRejectionUserExtensionProtectionAndRollback(t *testing.T)
 		t.Fatal(err)
 	}
 	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
-		t.Fatalf("expected ErrInstallInvalidType on symlink mcp.json, got %v", err)
+		t.Fatalf("symlink mcp.json got %v, want ErrInstallInvalidType", err)
 	}
 	_ = os.Remove(mcpPath)
 
 	writeFile0600(t, extPath, []byte("// user custom extension\nexport default function() {}\n"))
-	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
-		t.Fatalf("expected refusal to overwrite user extension, got %v", err)
-	}
-	if err := applyPiInstallForTest(context.Background(), a, paths, true, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
-		t.Fatalf("expected refusal to delete user extension, got %v", err)
+	for _, uninstall := range []bool{false, true} {
+		if err := applyPiInstallForTest(context.Background(), a, paths, uninstall, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
+			t.Fatalf("user extension (uninstall=%v) got %v, want ErrInstallInvalidType", uninstall, err)
+		}
 	}
 	if _, err := os.Stat(extPath); err != nil {
 		t.Fatalf("user extension disappeared: %v", err)
@@ -423,40 +343,30 @@ func TestInstallSymlinkRejectionUserExtensionProtectionAndRollback(t *testing.T)
 
 	original := []byte("{\n  \"mcpServers\": {\n    \"user\": {\"url\": \"https://u.test\"}\n  }\n}\n")
 	writeFile0600(t, mcpPath, original)
-
 	boom := errors.New("simulated systemd start failure")
-	err = applyPiInstallForTest(context.Background(), a, paths, false, func() error { return boom })
-	if !errors.Is(err, boom) {
-		t.Fatalf("expected wrapped boom error, got %v", err)
+	if err := applyPiInstallForTest(context.Background(), a, paths, false, func() error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("expected boom, got %v", err)
 	}
-	restored, err := os.ReadFile(mcpPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(restored) != string(original) {
-		t.Fatalf("rollback did not restore original mcp.json:\ngot:  %q\nwant: %q", restored, original)
+	if restored, err := os.ReadFile(mcpPath); err != nil || string(restored) != string(original) {
+		t.Fatalf("rollback mcp.json = (%q, %v)", restored, err)
 	}
 	if _, err := os.Stat(extPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("rollback did not remove newly created extension: %v", err)
+		t.Fatalf("rollback did not remove extension: %v", err)
 	}
 }
 
 func TestInstallNormalizesDotSegmentExecutableAndRemovableWithoutBinaries(t *testing.T) {
 	_, paths := makeInstallFixture(t)
 	canonicalExe := paths.HostExecutable
-	dotExe := filepath.Dir(canonicalExe) + "/./pi"
-	paths.HostExecutable = dotExe
-
+	paths.HostExecutable = filepath.Dir(canonicalExe) + "/./pi"
 	a := pi.New()
 	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); err != nil {
 		t.Fatalf("install with /./ executable failed: %v", err)
 	}
 	mcpPath := filepath.Join(paths.HostConfigDir, "mcp.json")
-	details, err := pi.VerifyWiringDetailed(paths.DataRoot, paths.ConfigPath, mcpPath)
-	if err != nil || details.HostExecutable != canonicalExe {
+	if details, err := pi.VerifyWiringDetailed(paths.DataRoot, paths.ConfigPath, mcpPath); err != nil || details.HostExecutable != canonicalExe {
 		t.Fatalf("VerifyWiringDetailed = (%+v, %v), want host %q", details, err, canonicalExe)
 	}
-
 	_ = os.Remove(paths.McpBinary)
 	_ = os.Remove(paths.HookBinary)
 	if !a.HasRemovableManagedWiring(paths.DataRoot, paths.ConfigPath, mcpPath) {

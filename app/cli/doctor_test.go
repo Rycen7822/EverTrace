@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -19,14 +18,14 @@ import (
 	"evertrace/edge/ipc"
 )
 
-func TestDoctorSideEffectFreeZeroSecretLeakAndRefreshHost(t *testing.T) {
-	const testVer = "2.1.0-doc"
-	root := shortTempDir(t)
-	homeDir := filepath.Join(root, "home")
-	codexHome := filepath.Join(homeDir, ".codex")
-	agyHome := filepath.Join(root, "custom-gemini")
-	dataDir := filepath.Join(root, "data")
-	for _, d := range []string{homeDir, codexHome, agyHome, dataDir, filepath.Join(dataDir, "store"), filepath.Join(dataDir, "spool"), filepath.Join(dataDir, "cas")} {
+func makeDoctorDirs(t *testing.T, root string, extra ...string) (homeDir, dataDir, cfgPath, cfgHash string) {
+	t.Helper()
+	homeDir, dataDir = filepath.Join(root, "home"), filepath.Join(root, "data")
+	dirs := append([]string{
+		homeDir, dataDir,
+		filepath.Join(dataDir, "store"), filepath.Join(dataDir, "spool"), filepath.Join(dataDir, "cas"),
+	}, extra...)
+	for _, d := range dirs {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -34,52 +33,44 @@ func TestDoctorSideEffectFreeZeroSecretLeakAndRefreshHost(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	cfgPath := writeTestConfig(t, root, dataDir)
+	cfgPath = writeTestConfig(t, root, dataDir)
 	eff, _, err := LoadEffectiveConfig(cfgPath, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return homeDir, dataDir, cfgPath, eff.HashHex()
+}
+
+func TestDoctorSideEffectFreeAndZeroSecretLeak(t *testing.T) {
+	const testVer = "2.1.0-doc"
+	root := shortTempDir(t)
+	codexHome, agyHome := filepath.Join(root, "home", ".codex"), filepath.Join(root, "custom-gemini")
+	homeDir, dataDir, cfgPath, cfgHash := makeDoctorDirs(t, root, codexHome, agyHome)
 
 	marker := filepath.Join(root, "host-probe-called")
-	hostExe := filepath.Join(root, "bin", "codex")
-	writeExecScript(t, hostExe, "#!/bin/sh\ntouch '"+marker+"'\necho unsupported\n", 0o700)
+	writeExecScript(t, filepath.Join(root, "bin", "codex"), "#!/bin/sh\ntouch '"+marker+"'\necho unsupported\n", 0o700)
 
-	boolTrue := true
-	v1 := uint64(1)
-	zero := uint64(0)
-	limit200 := uint64(200)
-
+	boolTrue, v1, zero, limit200 := true, uint64(1), uint64(0), uint64(200)
 	_, stopServer, _ := startMockIPCServer(t, dataDir, testVer, ipc.Handlers{
-		Handle: func(_ context.Context, cc *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
+		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
 			switch cmd.Kind {
 			case ipc.CommandHealth:
 				return ipc.Response{
 					Kind: ipc.ResponseHealth,
 					Health: &ipc.HealthResponse{
-						ProtocolVersion:     ipc.ProtocolVersion,
-						Mode:                ipc.HealthModeNormal,
-						ConfigVersion:       1,
-						EffectiveConfigHash: eff.HashHex(),
-						AlgorithmRevision:   1,
+						ProtocolVersion: ipc.ProtocolVersion, Mode: ipc.HealthModeNormal,
+						ConfigVersion: 1, EffectiveConfigHash: cfgHash, AlgorithmRevision: 1,
 					},
 				}, nil
 			case ipc.CommandHumanGovernance:
+				tbl := ipc.HumanTableDiagnostic{SchemaMatches: &boolTrue, Version: &v1, Checkpoint: &zero}
 				return ipc.Response{
 					Kind: ipc.ResponseHumanGovernance,
 					HumanGovernance: &ipc.HumanGovernanceResponse{
-						Kind:     ipc.HumanGovRespDiagnostics,
-						Frontier: 10,
+						Kind: ipc.HumanGovRespDiagnostics, Frontier: 10,
 						Diagnostics: &ipc.HumanDiagnostics{
-							ConfigVersion:     1,
-							AlgorithmRevision: 1,
-							ConfigHash:        eff.HashHex(),
-							ObservedAtUS:      1700000000000000,
-							Tables: codec.NonNilSlice[ipc.HumanTableDiagnostic]{
-								{SchemaMatches: &boolTrue, Version: &v1, Checkpoint: &zero},
-								{SchemaMatches: &boolTrue, Version: &v1, Checkpoint: &zero},
-								{SchemaMatches: &boolTrue, Version: &v1, Checkpoint: &zero},
-								{SchemaMatches: &boolTrue, Version: &v1, Checkpoint: &zero},
-							},
+							ConfigVersion: 1, AlgorithmRevision: 1, ConfigHash: cfgHash, ObservedAtUS: 1700000000000000,
+							Tables: codec.NonNilSlice[ipc.HumanTableDiagnostic]{tbl, tbl, tbl, tbl},
 							Checks: codec.NonNilSlice[ipc.HumanDiagnosticCheck]{
 								{Name: "fts_metadata", State: ipc.HumanDiagChecked},
 								{Name: "journal_content", State: ipc.HumanDiagNotChecked},
@@ -98,37 +89,21 @@ func TestDoctorSideEffectFreeZeroSecretLeakAndRefreshHost(t *testing.T) {
 		},
 	})
 
-	envMap := map[string]string{
-		"HOME":               homeDir,
-		"CODEX_HOME":         codexHome,
-		"EVERTRACE_AGY_HOME": agyHome,
-	}
-	lookupEnv := func(k string) (string, bool) {
-		v, ok := envMap[k]
-		return v, ok
-	}
-
-	var out, errBuf bytes.Buffer
-	code := Run(context.Background(), []string{"--config", cfgPath, "--doctor"}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
+	deps := Deps{
 		BuildVersion: testVer,
-		LookupEnv:    lookupEnv,
-	})
+		LookupEnv:    mapLookupEnv(map[string]string{"HOME": homeDir, "CODEX_HOME": codexHome, "EVERTRACE_AGY_HOME": agyHome}),
+	}
+	code, out, errStr := runCLICmd([]string{"--config", cfgPath, "--doctor"}, deps)
 	if code != 0 {
-		t.Fatalf("plain --doctor failed: code=%d err=%q out=%q", code, errBuf.String(), out.String())
+		t.Fatalf("plain --doctor failed: code=%d err=%q out=%q", code, errStr, out)
 	}
 	for _, needle := range []string{
-		"config=valid",
-		"registered_host=codex_installed label=Codex wiring_verified=true",
-		"journal: schema=Some(true)",
-		"fts_metadata=Checked",
-		"journal_content=NotChecked",
-		"acceptance_a_f=NotRun",
-		"llm_daily_calls=Disabled recorded=Some(0) limit=Some(200) remaining=Some(200)",
+		"config=valid", "registered_host=codex_installed label=Codex wiring_verified=true",
+		"journal: schema=Some(true)", "fts_metadata=Checked", "journal_content=NotChecked",
+		"acceptance_a_f=NotRun", "llm_daily_calls=Disabled recorded=Some(0) limit=Some(200) remaining=Some(200)",
 	} {
-		if !strings.Contains(out.String(), needle) {
-			t.Errorf("plain --doctor missing %q in:\n%s", needle, out.String())
+		if !strings.Contains(out, needle) {
+			t.Errorf("plain --doctor missing %q in:\n%s", needle, out)
 		}
 	}
 	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
@@ -141,29 +116,11 @@ func TestDoctorSideEffectFreeZeroSecretLeakAndRefreshHost(t *testing.T) {
 		if err := os.Chmod(p, 0o770); err != nil {
 			t.Fatal(err)
 		}
-		out.Reset()
-		errBuf.Reset()
-		code = Run(context.Background(), []string{"--config", cfgPath, "--doctor"}, Deps{
-			Stdout:       &out,
-			Stderr:       &errBuf,
-			BuildVersion: testVer,
-			LookupEnv:    lookupEnv,
-		})
-		if code != 2 {
-			t.Fatalf("--doctor with daemon down got code=%d want 2", code)
-		}
-		if !strings.Contains(out.String(), sub+"_metadata: expected_type=true private=false") {
-			t.Fatalf("expected private=false for %s, got:\n%s", sub, out.String())
-		}
-		if !strings.Contains(out.String(), "daemon=unavailable") {
-			t.Fatalf("expected daemon=unavailable, got:\n%s", out.String())
-		}
+		code, out, _ = runCLICmd([]string{"--config", cfgPath, "--doctor"}, deps)
 		st, err := os.Lstat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if st.Mode().Perm() != 0o770 {
-			t.Fatalf("--doctor modified %s permissions from 0770 to %#o!", sub, st.Mode().Perm())
+		if code != 2 || err != nil || st.Mode().Perm() != 0o770 ||
+			!strings.Contains(out, sub+"_metadata: expected_type=true private=false") || !strings.Contains(out, "daemon=unavailable") {
+			t.Fatalf("daemon-down --doctor (%s): code=%d perm=%#o out=%q", sub, code, st.Mode().Perm(), out)
 		}
 		_ = os.Chmod(p, 0o700)
 	}
@@ -172,43 +129,21 @@ func TestDoctorSideEffectFreeZeroSecretLeakAndRefreshHost(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(secretBody), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--config", cfgPath, "--doctor"}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
-		BuildVersion: testVer,
-		LookupEnv:    lookupEnv,
-	})
-	if code != 2 {
-		t.Fatalf("invalid config --doctor got code=%d want 2", code)
+	code, out, errStr = runCLICmd([]string{"--config", cfgPath, "--doctor"}, deps)
+	if code != 2 || !strings.Contains(out+errStr, "config=invalid_or_unreadable") || strings.Contains(out+errStr, "DOCTOR_SECRET_MARKER_XYZ") {
+		t.Fatalf("invalid config --doctor: code=%d out=%q err=%q", code, out, errStr)
 	}
-	combined := out.String() + errBuf.String()
-	if !strings.Contains(combined, "config=invalid_or_unreadable") {
-		t.Fatalf("missing config=invalid_or_unreadable in %q", combined)
-	}
-	if strings.Contains(combined, "DOCTOR_SECRET_MARKER_XYZ") {
-		t.Fatalf("SECRET LEAKED in --doctor output: %q", combined)
-	}
-	afterRaw, err := os.ReadFile(cfgPath)
-	if err != nil || string(afterRaw) != secretBody {
-		t.Fatalf("--doctor mutated invalid config file: got %q err=%v", string(afterRaw), err)
+	if afterRaw, err := os.ReadFile(cfgPath); err != nil || string(afterRaw) != secretBody {
+		t.Fatalf("--doctor mutated invalid config: %q err=%v", string(afterRaw), err)
 	}
 
 	symCfg := filepath.Join(root, "sym-config.toml")
 	if err := os.Symlink(cfgPath, symCfg); err != nil {
 		t.Fatal(err)
 	}
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--config", symCfg, "--doctor"}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
-		BuildVersion: testVer,
-		LookupEnv:    lookupEnv,
-	})
-	if code != 2 || !strings.Contains(out.String(), "config_metadata: expected_type=false") || strings.Contains(out.String()+errBuf.String(), "DOCTOR_SECRET_MARKER_XYZ") {
-		t.Fatalf("symlink config --doctor: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	code, out, errStr = runCLICmd([]string{"--config", symCfg, "--doctor"}, deps)
+	if code != 2 || !strings.Contains(out, "config_metadata: expected_type=false") || strings.Contains(out+errStr, "DOCTOR_SECRET_MARKER_XYZ") {
+		t.Fatalf("symlink config --doctor: code=%d out=%q err=%q", code, out, errStr)
 	}
 }
 
@@ -217,32 +152,12 @@ func TestDoctorMaintenanceModeReportsLiveHealthInsteadOfUnavailable(t *testing.T
 	ctx := context.Background()
 
 	liveRoot := shortTempDir(t)
-	liveHome := filepath.Join(liveRoot, "home")
-	liveData := filepath.Join(liveRoot, "data")
-	for _, dir := range []string{liveHome, liveData} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	liveCfg := writeTestConfig(t, liveRoot, liveData)
-	liveEff, _, err := LoadEffectiveConfig(liveCfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	liveLookup := func(k string) (string, bool) {
-		if k == "HOME" {
-			return liveHome, true
-		}
-		return "", false
-	}
+	liveHome, _, liveCfg, liveHash := makeDoctorDirs(t, liveRoot)
+	liveLookup := mapLookupEnv(map[string]string{"HOME": liveHome})
 
 	sigCh := make(chan os.Signal, 2)
 	dMaint, err := daemon.Open(ctx, daemon.Options{
-		ConfigPath:   liveCfg,
-		BuildVersion: testVer,
-		Maintenance:  true,
-		SignalCh:     sigCh,
-		LookupEnv:    liveLookup,
+		ConfigPath: liveCfg, BuildVersion: testVer, Maintenance: true, SignalCh: sigCh, LookupEnv: liveLookup,
 	})
 	if err != nil {
 		t.Fatalf("daemon.Open(--maintenance): %v", err)
@@ -257,7 +172,7 @@ func TestDoctorMaintenanceModeReportsLiveHealthInsteadOfUnavailable(t *testing.T
 		<-serveDone
 	})
 
-	var ready bool
+	ready := false
 	for dl := time.Now().Add(4 * time.Second); time.Now().Before(dl); {
 		if h, hErr := daemonHealthAnyMode(ctx, dMaint.SocketPath(), testVer); hErr == nil && h.Mode == ipc.HealthModeMaintenance {
 			ready = true
@@ -269,156 +184,71 @@ func TestDoctorMaintenanceModeReportsLiveHealthInsteadOfUnavailable(t *testing.T
 		t.Fatal("timed out waiting for live --maintenance daemon health")
 	}
 
-	var out, errBuf bytes.Buffer
-	code := Run(ctx, []string{"--config", liveCfg, "--doctor"}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
-		BuildVersion: testVer,
-		LookupEnv:    liveLookup,
-	})
-	if code != 0 || errBuf.Len() != 0 {
-		t.Fatalf("live --maintenance --doctor failed: code=%d stderr=%q stdout=%q", code, errBuf.String(), out.String())
+	code, out, errStr := runCLICmd([]string{"--config", liveCfg, "--doctor"}, Deps{BuildVersion: testVer, LookupEnv: liveLookup})
+	if code != 0 || errStr != "" {
+		t.Fatalf("live --maintenance --doctor: code=%d err=%q out=%q", code, errStr, out)
 	}
-	wantHealthLine := "protocol_version=1 mode=Maintenance config_version=1 config_hash=" + liveEff.HashHex() + " algorithm_revision=1"
-	for _, needle := range []string{
-		"config=valid",
-		wantHealthLine,
-		"current_diagnostics=deferred",
-		"maintenance mode",
-	} {
-		if !strings.Contains(out.String(), needle) {
-			t.Errorf("live --maintenance --doctor missing %q in:\n%s", needle, out.String())
+	wantHealth := "protocol_version=1 mode=Maintenance config_version=1 config_hash=" + liveHash + " algorithm_revision=1"
+	for _, needle := range []string{"config=valid", wantHealth, "current_diagnostics=deferred", "maintenance mode"} {
+		if !strings.Contains(out, needle) {
+			t.Errorf("live --maintenance missing %q in:\n%s", needle, out)
 		}
 	}
-	for _, forbidden := range []string{"daemon=unavailable", "protocol=unavailable"} {
-		if strings.Contains(out.String(), forbidden) {
-			t.Errorf("live --maintenance --doctor must NOT print %q in:\n%s", forbidden, out.String())
+	for _, bad := range []string{"daemon=unavailable", "protocol=unavailable"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("live --maintenance must not print %q", bad)
 		}
 	}
 
 	mockRoot := shortTempDir(t)
-	mockHome := filepath.Join(mockRoot, "home")
-	mockData := filepath.Join(mockRoot, "data")
-	for _, dir := range []string{
-		mockHome, mockData,
-		filepath.Join(mockData, "store"),
-		filepath.Join(mockData, "spool"),
-		filepath.Join(mockData, "cas"),
-	} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mockCfg := writeTestConfig(t, mockRoot, mockData)
-	mockEff, _, err := LoadEffectiveConfig(mockCfg, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mockLookup := func(k string) (string, bool) {
-		if k == "HOME" {
-			return mockHome, true
-		}
-		return "", false
-	}
-
-	var (
-		scenario atomic.Int32
-		healthN  atomic.Int32
-		govN     atomic.Int32
-	)
-	_, _, _ = startMockIPCServer(t, mockData, testVer, ipc.Handlers{
+	mockHome, mockData, mockCfg, mockHash := makeDoctorDirs(t, mockRoot)
+	var scenario, healthN, govN atomic.Int32
+	startMockIPCServer(t, mockData, testVer, ipc.Handlers{
 		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
-			switch cmd.Kind {
-			case ipc.CommandHealth:
-				n := healthN.Add(1)
-				switch scenario.Load() {
-				case 0:
-					return ipc.Response{
-						Kind: ipc.ResponseHealth,
-						Health: &ipc.HealthResponse{
-							ProtocolVersion:     ipc.ProtocolVersion,
-							Mode:                ipc.HealthModeMaintenance,
-							ConfigVersion:       1,
-							EffectiveConfigHash: mockEff.HashHex(),
-							AlgorithmRevision:   1,
-						},
-					}, nil
-				case 1:
-					mode := ipc.HealthModeNormal
-					if n > 1 {
-						mode = ipc.HealthModeMaintenance
-					}
-					return ipc.Response{
-						Kind: ipc.ResponseHealth,
-						Health: &ipc.HealthResponse{
-							ProtocolVersion:     ipc.ProtocolVersion,
-							Mode:                mode,
-							ConfigVersion:       1,
-							EffectiveConfigHash: mockEff.HashHex(),
-							AlgorithmRevision:   1,
-						},
-					}, nil
-				default:
-					return ipc.Response{
-						Kind: ipc.ResponseHealth,
-						Health: &ipc.HealthResponse{
-							ProtocolVersion:     ipc.ProtocolVersion,
-							Mode:                ipc.HealthModeMaintenance,
-							ConfigVersion:       1,
-							EffectiveConfigHash: "bad-hash",
-							AlgorithmRevision:   1,
-						},
-					}, nil
-				}
-			case ipc.CommandHumanGovernance:
+			if cmd.Kind == ipc.CommandHumanGovernance {
 				govN.Add(1)
 				return ipc.Response{}, model.NewError(model.ErrorMaintenanceMode, "quiesced backup active")
-			default:
-				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
 			}
+			n := healthN.Add(1)
+			mode, hash := ipc.HealthModeMaintenance, mockHash
+			switch scenario.Load() {
+			case 1:
+				if n == 1 {
+					mode = ipc.HealthModeNormal
+				}
+			case 2:
+				hash = "bad-hash"
+			}
+			return ipc.Response{
+				Kind: ipc.ResponseHealth,
+				Health: &ipc.HealthResponse{
+					ProtocolVersion: ipc.ProtocolVersion, Mode: mode,
+					ConfigVersion: 1, EffectiveConfigHash: hash, AlgorithmRevision: 1,
+				},
+			}, nil
 		},
 	})
 
-	out.Reset()
-	errBuf.Reset()
-	code = Run(ctx, []string{"--config", mockCfg, "--doctor"}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
-		BuildVersion: testVer,
-		LookupEnv:    mockLookup,
-	})
-	if code != 0 || govN.Load() != 0 {
-		t.Fatalf("direct maintenance: code=%d govN=%d stderr=%q stdout=%q", code, govN.Load(), errBuf.String(), out.String())
-	}
-	if !strings.Contains(out.String(), "mode=Maintenance") {
-		t.Fatalf("direct maintenance missing mode in:\n%s", out.String())
-	}
-
-	scenario.Store(1)
-	healthN.Store(0)
-	govN.Store(0)
-	out.Reset()
-	errBuf.Reset()
-	code = Run(ctx, []string{"--config", mockCfg, "--doctor"}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
-		BuildVersion: testVer,
-		LookupEnv:    mockLookup,
-	})
-	if code != 0 || govN.Load() != 1 || !strings.Contains(out.String(), "mode=Maintenance") || strings.Contains(out.String(), "daemon=unavailable") {
-		t.Fatalf("TOCTOU maintenance: code=%d govN=%d stderr=%q stdout=%q", code, govN.Load(), errBuf.String(), out.String())
-	}
-
-	scenario.Store(2)
-	out.Reset()
-	errBuf.Reset()
-	code = Run(ctx, []string{"--config", mockCfg, "--doctor"}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
-		BuildVersion: testVer,
-		LookupEnv:    mockLookup,
-	})
-	if code != 2 || !strings.Contains(out.String(), "daemon=unavailable") {
-		t.Fatalf("corrupt maintenance health: code=%d stderr=%q stdout=%q", code, errBuf.String(), out.String())
+	mockDeps := Deps{BuildVersion: testVer, LookupEnv: mapLookupEnv(map[string]string{"HOME": mockHome})}
+	for _, tc := range []struct {
+		name     string
+		scen     int32
+		wantCode int
+		wantGovN int32
+		wantOut  string
+		forbid   string
+	}{
+		{"direct_maintenance", 0, 0, 0, "mode=Maintenance", "daemon=unavailable"},
+		{"toctou_maintenance", 1, 0, 1, "mode=Maintenance", "daemon=unavailable"},
+		{"corrupt_maintenance", 2, 2, 0, "daemon=unavailable", ""},
+	} {
+		scenario.Store(tc.scen)
+		healthN.Store(0)
+		govN.Store(0)
+		code, out, errStr := runCLICmd([]string{"--config", mockCfg, "--doctor"}, mockDeps)
+		if code != tc.wantCode || govN.Load() != tc.wantGovN || !strings.Contains(out, tc.wantOut) ||
+			(tc.forbid != "" && strings.Contains(out, tc.forbid)) {
+			t.Fatalf("%s: code=%d govN=%d err=%q out=%q", tc.name, code, govN.Load(), errStr, out)
+		}
 	}
 }

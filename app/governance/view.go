@@ -2,21 +2,19 @@ package governance
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"slices"
 
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/storage/store"
-	"github.com/ncruces/go-sqlite3"
 )
 
 type ProposalReviewQuery struct {
 	ProposalID         model.RevisionProposalID
 	ExpectedRevisionID model.RevisionID
-	ExpectedFrontier   uint64 // 0 = use current frontier; >0 tolerates proposal_seq <= ExpectedFrontier <= current_frontier
-	ExpectedDigest     string
+	ExpectedFrontier   uint64 // Optional; ignored under 1-step revision-based review
+	ExpectedDigest     string // Optional; ignored under 1-step revision-based review
 }
 
 type CoreConflictPair struct {
@@ -39,81 +37,12 @@ type ProposalReviewView struct {
 	Reauthorization             *model.ObjectReauthorizationRef `json:"reauthorization,omitempty"`
 	ConfirmationDigest          string                          `json:"confirmation_digest,omitempty"`
 	PlainAcceptEligible         bool                            `json:"plain_accept_eligible"`
-	MergeAndAcceptEligible      bool                            `json:"merge_and_accept_eligible"`
 	CanKeepCoreAtom             bool                            `json:"can_keep_core_atom"`
 	WebAcceptAvailable          bool                            `json:"web_accept_available"`
 	WebEditAvailable            bool                            `json:"web_edit_available"`
 	WebDispositionAvailable     bool                            `json:"web_disposition_available"`
 	WebSupportRepair            bool                            `json:"web_support_repair"`
 	IsProcedureDeprecateNoDraft bool                            `json:"is_procedure_deprecate_no_draft"`
-}
-
-type AtomEditPreviewReq struct {
-	ProposalID         model.RevisionProposalID
-	ExpectedRevisionID model.RevisionID
-	ExpectedFrontier   uint64
-	Edit               model.WebAtomEdit
-}
-
-type ProcedureEditPreviewReq struct {
-	ProposalID         model.RevisionProposalID
-	ExpectedRevisionID model.RevisionID
-	ExpectedFrontier   uint64
-	Edit               model.WebProcedureEdit
-}
-
-type ProposalEditPreview struct {
-	Frontier             uint64                   `json:"frontier"`
-	ProposalID           model.RevisionProposalID `json:"proposal_id"`
-	ProposalRevisionID   model.RevisionID         `json:"proposal_revision_id"`
-	EditedAtomDraft      *model.AtomDraft         `json:"edited_atom_draft,omitempty"`
-	EditedProcedureDraft *model.ProcedureDraft    `json:"edited_procedure_draft,omitempty"`
-	ConfirmationDigest   string                   `json:"confirmation_digest"`
-}
-
-type ReviewDigestOptions struct {
-	ActionKind      string
-	EditedAtom      *model.AtomDraft
-	EditedProcedure *model.ProcedureDraft
-	Reauthorization *model.ObjectReauthorizationRef
-	DeprecatedScope *model.Scope
-}
-
-func ComputeReviewDigest(frontier uint64, prop model.RevisionProposal, opts ReviewDigestOptions) (string, [32]byte, error) {
-	if frontier == 0 {
-		return "", [32]byte{}, model.NewError(model.ErrorInvalidInput, "review frontier must be > 0")
-	}
-	kind := opts.ActionKind
-	if kind == "" {
-		kind = "review"
-	}
-	sum, err := codec.SHA256Canonical("web_proposal_review_digest_v2", 2, struct {
-		ActionKind         string                          `json:"action_kind"`
-		Frontier           uint64                          `json:"frontier"`
-		ProposalID         model.RevisionProposalID        `json:"proposal_id"`
-		ProposalRevisionID model.RevisionID                `json:"proposal_revision_id"`
-		Fingerprint        [32]byte                        `json:"fingerprint"`
-		BaseRevisionID     *model.RevisionID               `json:"base_revision_id"`
-		EditedAtom         *model.AtomDraft                `json:"edited_atom,omitempty"`
-		EditedProcedure    *model.ProcedureDraft           `json:"edited_procedure,omitempty"`
-		Reauthorization    *model.ObjectReauthorizationRef `json:"reauthorization,omitempty"`
-		DeprecatedScope    *model.Scope                    `json:"deprecated_scope,omitempty"`
-	}{
-		ActionKind:         kind,
-		Frontier:           frontier,
-		ProposalID:         prop.ProposalID,
-		ProposalRevisionID: prop.ProposalRevisionID,
-		Fingerprint:        prop.Fingerprint,
-		BaseRevisionID:     prop.BaseRevisionID,
-		EditedAtom:         opts.EditedAtom,
-		EditedProcedure:    opts.EditedProcedure,
-		Reauthorization:    opts.Reauthorization,
-		DeprecatedScope:    opts.DeprecatedScope,
-	})
-	if err != nil {
-		return "", [32]byte{}, err
-	}
-	return hex.EncodeToString(sum[:]), sum, nil
 }
 
 func (s *ReviewService) ReadProposalReview(ctx context.Context, q ProposalReviewQuery) (*ProposalReviewView, error) {
@@ -133,19 +62,26 @@ func (s *ReviewService) ReadProposalReview(ctx context.Context, q ProposalReview
 }
 
 func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader, q ProposalReviewQuery) (*ProposalReviewView, error) {
-	frontier, err := revGetFrontier(r)
+	frontier, err := store.GetFrontier(r)
 	if err != nil {
 		return nil, err
 	}
-	if q.ExpectedFrontier > 0 && frontier < q.ExpectedFrontier {
-		return &ProposalReviewView{Frontier: frontier, Conflict: true}, nil
+	g, ok := govStoreReader(r)
+	if !ok {
+		return &ProposalReviewView{Frontier: frontier, Missing: true}, nil
 	}
-
-	prop, propSeq, err := revGetCurrentProposal(r, q.ProposalID)
+	propRow, err := g.GetProposalByRef(q.ProposalID.String())
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return &ProposalReviewView{Frontier: frontier, Missing: true}, nil
 		}
+		return nil, err
+	}
+	if !propRow.IsCurrent || propRow.ProposalID != q.ProposalID.String() {
+		return &ProposalReviewView{Frontier: frontier, Missing: true}, nil
+	}
+	prop, err := govDecodeStrict[model.RevisionProposal](propRow.PayloadJSON, "proposal "+q.ProposalID.String())
+	if err != nil {
 		return nil, err
 	}
 	if !prop.Status.IsOpen() && prop.Status != model.ProposalStatusDeferred {
@@ -154,31 +90,8 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 	if prop.ProposalRevisionID != q.ExpectedRevisionID {
 		return &ProposalReviewView{Frontier: frontier, Conflict: true}, nil
 	}
-	if q.ExpectedFrontier > 0 && q.ExpectedFrontier < uint64(propSeq) {
-		return &ProposalReviewView{Frontier: frontier, Conflict: true}, nil
-	}
 
-	digestFrontier := revDigestFrontier(0, frontier)
-	if q.ExpectedDigest != "" {
-		digestFrontier = revDigestFrontier(q.ExpectedFrontier, frontier)
-	}
-
-	type propScopeCols struct{ repoID, wtID, taskID string }
-	pCols, colErr := govQueryRow(r.Conn(), `
-		SELECT COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, '')
-		FROM proposals
-		WHERE proposal_revision_id = ?
-	`, func(stmt *sqlite3.Stmt) (propScopeCols, error) {
-		return propScopeCols{
-			repoID: stmt.ColumnText(0),
-			wtID:   stmt.ColumnText(1),
-			taskID: stmt.ColumnText(2),
-		}, nil
-	}, prop.ProposalRevisionID.String())
-	if colErr != nil && !errors.Is(colErr, store.ErrNotFound) {
-		return nil, colErr
-	}
-	ok, err := s.revCanAccessInboxProposal(ctx, r, pCols.repoID, pCols.wtID, pCols.taskID, *prop)
+	ok, err = s.revCanAccessProposalRow(ctx, r, *propRow, prop)
 	if err != nil {
 		return nil, err
 	}
@@ -187,11 +100,11 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 	}
 
 	out := &ProposalReviewView{
-		Frontier: digestFrontier,
-		Proposal: prop,
+		Frontier: frontier,
+		Proposal: &prop,
 	}
 
-	adm, reauthRef, err := revClassifyDeletionAdmission(r, *prop)
+	adm, reauthRef, err := revClassifyDeletionAdmission(r, prop)
 	if err != nil {
 		return nil, err
 	}
@@ -206,54 +119,40 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			a, isCur, err := revGetAtomByRevision(r, *prop.BaseRevisionID)
 			if err != nil || !isCur || a.AtomID != prop.TargetID.AtomID {
 				baseCurrent = false
+			} else if ok, err := s.revCanAccessScope(ctx, r, a.Scope); err != nil {
+				return nil, err
+			} else if !ok {
+				baseCurrent = false
 			} else {
-				ok, err := s.revCanAccessScope(ctx, r, a.Scope)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					baseCurrent = false
-				} else {
-					out.BaseAtom = a
-				}
+				out.BaseAtom = a
 			}
 		case model.ProposalTargetProcedure:
 			pr, pub, isCur, err := revGetProcedureByRevision(r, *prop.BaseRevisionID)
 			if err != nil || !isCur || pr.ProcedureID != prop.TargetID.ProcedureID {
 				baseCurrent = false
+			} else if ok, err := s.revCanAccessScope(ctx, r, pr.Draft.Scope); err != nil {
+				return nil, err
+			} else if !ok {
+				baseCurrent = false
 			} else {
-				ok, err := s.revCanAccessScope(ctx, r, pr.Draft.Scope)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					baseCurrent = false
-				} else {
-					out.BaseProcedure = pr
-					out.BaseProcedureState = pub
-				}
+				out.BaseProcedure = pr
+				out.BaseProcedureState = pub
 			}
 		case model.ProposalTargetCoreMembership:
 			cm, isCur, err := revGetCoreMembershipByRevision(r, *prop.BaseRevisionID)
 			if err != nil || !isCur || cm.CoreMembershipID != prop.TargetID.CoreMembershipID || !cm.Active {
 				baseCurrent = false
+			} else if ok, err := s.revCanAccessScope(ctx, r, cm.ScopeIdentity.AsScope()); err != nil {
+				return nil, err
+			} else if !ok {
+				baseCurrent = false
 			} else {
-				ok, err := s.revCanAccessScope(ctx, r, cm.ScopeIdentity.AsScope())
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					baseCurrent = false
-				} else {
-					out.BaseCoreMembership = cm
-				}
+				out.BaseCoreMembership = cm
 			}
 		}
 	}
 
 	open := prop.Status.IsOpen() && prop.Eligibility != model.EligibilityAutoEligibleFull
-	var digestOpts ReviewDigestOptions
-	digestOpts.ActionKind = "review"
 	canAccept := false
 
 	switch prop.Payload.Kind {
@@ -268,7 +167,8 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 					return nil, err
 				}
 				canAccept = open && baseCurrent && supOK
-				if pl.Operation == model.ProposalOpReplace && out.BaseAtom != nil && !slices.Equal(out.BaseAtom.SupportsRevisionRefs, pl.Draft.SupportsRevisionRefs) {
+				if pl.Operation == model.ProposalOpReplace && out.BaseAtom != nil &&
+					!slices.Equal(out.BaseAtom.SupportsRevisionRefs, pl.Draft.SupportsRevisionRefs) {
 					out.WebSupportRepair = canAccept
 				}
 			} else {
@@ -277,35 +177,6 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 		case model.ProposalOpDeprecate:
 			out.PlainAcceptEligible = open && baseCurrent && out.BaseAtom != nil && out.BaseAtom.LifecycleStatus == model.AtomLifecycleActive
 			canAccept = out.PlainAcceptEligible
-			if out.BaseAtom != nil {
-				sc := out.BaseAtom.Scope
-				digestOpts.ActionKind = "deprecate_atom"
-				digestOpts.DeprecatedScope = &sc
-			}
-		case model.ProposalOpMerge:
-			atoms, mErr := ValidateAtomMergeTx(r, *prop)
-			mergeOK := open && baseCurrent && mErr == nil
-			if mergeOK {
-				for _, a := range atoms {
-					ok, err := s.revCanAccessScope(ctx, r, a.Scope)
-					if err != nil {
-						return nil, err
-					}
-					if !ok {
-						mergeOK = false
-						break
-					}
-				}
-			}
-			if mergeOK && pl.Draft != nil && pl.Draft.Scope.Kind == model.ScopeGlobal {
-				supOK, err := s.revGlobalAtomSupportsCurrent(ctx, r, pl.Draft.SupportsRevisionRefs, s.revNowUS())
-				if err != nil {
-					return nil, err
-				}
-				mergeOK = supOK
-			}
-			out.MergeAndAcceptEligible = mergeOK
-			canAccept = mergeOK
 		}
 
 	case model.ProposalTargetProcedure:
@@ -334,35 +205,6 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 				out.BaseProcedureState == model.ProcedureSuspended
 			out.PlainAcceptEligible = open && baseCurrent && out.BaseProcedure != nil && validPub
 			canAccept = out.PlainAcceptEligible
-			if out.BaseProcedure != nil {
-				sc := out.BaseProcedure.Draft.Scope
-				digestOpts.ActionKind = "deprecate_procedure"
-				digestOpts.DeprecatedScope = &sc
-			}
-		case model.ProposalOpMerge:
-			procs, mErr := ValidateProcedureMergeTx(r, *prop)
-			mergeOK := open && baseCurrent && mErr == nil
-			if mergeOK {
-				for _, pr := range procs {
-					ok, err := s.revCanAccessScope(ctx, r, pr.Revision.Draft.Scope)
-					if err != nil {
-						return nil, err
-					}
-					if !ok {
-						mergeOK = false
-						break
-					}
-				}
-			}
-			if mergeOK && pl.Draft != nil && pl.Draft.Scope.Kind == model.ScopeGlobal {
-				supOK, err := s.revGlobalAtomSupportsCurrent(ctx, r, pl.Draft.SupportRevisionRefs, s.revNowUS())
-				if err != nil {
-					return nil, err
-				}
-				mergeOK = supOK
-			}
-			out.MergeAndAcceptEligible = mergeOK
-			canAccept = mergeOK
 		}
 
 	case model.ProposalTargetCoreMembership:
@@ -386,11 +228,9 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 			if out.BaseCoreMembership != nil && out.BaseCoreMembership.AtomRevisionID == pl.AtomRevisionID {
 				a, isCur, err := revGetAtomByRevision(r, pl.AtomRevisionID)
 				if err == nil && isCur && CoreScopePermitsAtom(pl.ScopeIdentity, *a) && a.Authority == model.AuthorityUserExplicit {
-					ok, err := s.revCanAccessScope(ctx, r, a.Scope)
-					if err != nil {
+					if ok, err := s.revCanAccessScope(ctx, r, a.Scope); err != nil {
 						return nil, err
-					}
-					if ok {
+					} else if ok {
 						out.CoreAnchor = a
 						out.PlainAcceptEligible = open && baseCurrent
 						canAccept = out.PlainAcceptEligible
@@ -410,11 +250,9 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 				}
 				if err1 == nil && oldCur && newAtom != nil && !alreadyActive &&
 					CoreMatchesProtectedConflictPair(pl.ScopeIdentity, *oldAtom, *newAtom) {
-					ok, err := s.revCanAccessScope(ctx, r, oldAtom.Scope)
-					if err != nil {
+					if ok, err := s.revCanAccessScope(ctx, r, oldAtom.Scope); err != nil {
 						return nil, err
-					}
-					if ok {
+					} else if ok {
 						out.CoreAnchor = oldAtom
 						out.PlainAcceptEligible = open && baseCurrent
 						canAccept = out.PlainAcceptEligible
@@ -441,32 +279,18 @@ func (s *ReviewService) revInspectProposalTx(ctx context.Context, r store.Reader
 					} else {
 						out.CanKeepCoreAtom = open
 						canAccept = open
-						digestOpts.ActionKind = "resolve_core_conflict"
 					}
 				}
 			}
 		}
 	}
 
-	if out.Reauthorization != nil {
-		digestOpts.ActionKind = "reauthorize"
-		digestOpts.Reauthorization = out.Reauthorization
-		if adm == DeletionFixedSuppression {
-			canAccept = false
-		}
+	if adm == DeletionFixedSuppression {
+		canAccept = false
 	}
 
-	digest, _, err := ComputeReviewDigest(digestFrontier, *prop, digestOpts)
-	if err != nil {
-		return nil, err
-	}
-	if q.ExpectedDigest != "" && q.ExpectedDigest != digest {
-		return &ProposalReviewView{Frontier: frontier, Conflict: true}, nil
-	}
-
-	out.ConfirmationDigest = digest
 	out.WebAcceptAvailable = canAccept
-	out.WebEditAvailable = canAccept && out.Reauthorization == nil && revCanEditProposal(*prop) && !out.WebSupportRepair
+	out.WebEditAvailable = canAccept && out.Reauthorization == nil && revCanEditProposal(prop) && !out.WebSupportRepair
 	out.WebDispositionAvailable = open && baseCurrent
 	return out, nil
 }
@@ -482,10 +306,7 @@ func (s *ReviewService) revResolveCoreCandidate(
 		return nil, err
 	}
 	cand := CoreReviewableAtom(scope, revID, currentAtoms)
-	if cand == nil {
-		return nil, nil
-	}
-	if !cand.ValidityInterval.Contains(s.revNowUS()) {
+	if cand == nil || !cand.ValidityInterval.Contains(s.revNowUS()) {
 		return nil, nil
 	}
 	if cand.Scope.Kind == model.ScopeGlobal {
@@ -518,7 +339,7 @@ func (s *ReviewService) revGlobalAtomSupportsCurrent(
 		if !isCur || a.LifecycleStatus != model.AtomLifecycleActive {
 			return false, nil
 		}
-		del, err := revIsObjectDeleted(r, "atom", a.AtomID.String())
+		del, err := store.IsObjectDeleted(r, "atom", a.AtomID.String())
 		if err != nil {
 			return false, err
 		}
@@ -534,8 +355,7 @@ func (s *ReviewService) revGlobalAtomSupportsCurrent(
 				return false, nil
 			}
 		}
-		ok, err := s.revCanAccessScope(ctx, r, a.Scope)
-		if err != nil || !ok {
+		if ok, err := s.revCanAccessScope(ctx, r, a.Scope); err != nil || !ok {
 			return ok, err
 		}
 	}
@@ -592,7 +412,8 @@ func revApplyAtomEdit(prop model.RevisionProposal, edit model.WebAtomEdit) (*mod
 }
 
 func revApplyProcedureEdit(prop model.RevisionProposal, edit model.WebProcedureEdit) (*model.ProcedureDraft, error) {
-	if !revCanEditProposal(prop) || prop.Payload.Kind != model.ProposalTargetProcedure || prop.Payload.Procedure == nil || prop.Payload.Procedure.Draft == nil {
+	if !revCanEditProposal(prop) || prop.Payload.Kind != model.ProposalTargetProcedure ||
+		prop.Payload.Procedure == nil || prop.Payload.Procedure.Draft == nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "proposal does not support procedure editing")
 	}
 	orig := *prop.Payload.Procedure.Draft
@@ -612,79 +433,4 @@ func revApplyProcedureEdit(prop model.RevisionProposal, edit model.WebProcedureE
 		return nil, model.NewError(model.ErrorInvalidInput, "edited procedure content is unchanged")
 	}
 	return &edited, nil
-}
-
-func revDigestFrontier(requested, current uint64) uint64 {
-	f := current
-	if requested > 0 {
-		f = requested
-	}
-	if f == 0 {
-		return 1
-	}
-	return f
-}
-
-func (s *ReviewService) revPreviewProposalEdit(
-	ctx context.Context,
-	proposalID model.RevisionProposalID,
-	expectedRevID model.RevisionID,
-	expectedFrontier uint64,
-	apply func(prop model.RevisionProposal) (ReviewDigestOptions, *model.AtomDraft, *model.ProcedureDraft, error),
-) (*ProposalEditPreview, error) {
-	var preview *ProposalEditPreview
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		view, err := s.revInspectProposalTx(ctx, rx, ProposalReviewQuery{
-			ProposalID:         proposalID,
-			ExpectedRevisionID: expectedRevID,
-			ExpectedFrontier:   expectedFrontier,
-		})
-		if err != nil {
-			return err
-		}
-		if view.Conflict || view.Missing || view.AccessDenied || view.Proposal == nil || !view.WebEditAvailable {
-			return model.NewError(model.ErrorConflict, "proposal not editable at reviewed frontier")
-		}
-		opts, editedAtom, editedProc, err := apply(*view.Proposal)
-		if err != nil {
-			return err
-		}
-		digestFrontier := view.Frontier
-		digest, _, err := ComputeReviewDigest(digestFrontier, *view.Proposal, opts)
-		if err != nil {
-			return err
-		}
-		preview = &ProposalEditPreview{
-			Frontier:             digestFrontier,
-			ProposalID:           view.Proposal.ProposalID,
-			ProposalRevisionID:   view.Proposal.ProposalRevisionID,
-			EditedAtomDraft:      editedAtom,
-			EditedProcedureDraft: editedProc,
-			ConfirmationDigest:   digest,
-		}
-		return nil
-	})
-	return preview, err
-}
-
-func (s *ReviewService) PreviewAtomEdit(ctx context.Context, req AtomEditPreviewReq) (*ProposalEditPreview, error) {
-	return s.revPreviewProposalEdit(ctx, req.ProposalID, req.ExpectedRevisionID, req.ExpectedFrontier,
-		func(prop model.RevisionProposal) (ReviewDigestOptions, *model.AtomDraft, *model.ProcedureDraft, error) {
-			edited, err := revApplyAtomEdit(prop, req.Edit)
-			if err != nil {
-				return ReviewDigestOptions{}, nil, nil, err
-			}
-			return ReviewDigestOptions{ActionKind: "edit_atom", EditedAtom: edited}, edited, nil, nil
-		})
-}
-
-func (s *ReviewService) PreviewProcedureEdit(ctx context.Context, req ProcedureEditPreviewReq) (*ProposalEditPreview, error) {
-	return s.revPreviewProposalEdit(ctx, req.ProposalID, req.ExpectedRevisionID, req.ExpectedFrontier,
-		func(prop model.RevisionProposal) (ReviewDigestOptions, *model.AtomDraft, *model.ProcedureDraft, error) {
-			edited, err := revApplyProcedureEdit(prop, req.Edit)
-			if err != nil {
-				return ReviewDigestOptions{}, nil, nil, err
-			}
-			return ReviewDigestOptions{ActionKind: "edit_procedure", EditedProcedure: edited}, nil, edited, nil
-		})
 }

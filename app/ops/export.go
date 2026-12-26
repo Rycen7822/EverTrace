@@ -236,15 +236,11 @@ func (s *Service) exportInner(
 	}
 	defer stage.cleanupIfUnpublished()
 
-	s.mu.RLock()
-	casReader := s.casReader
-	s.mu.RUnlock()
-
 	for i, obj := range snap1.objects {
 		if err := ctx.Err(); err != nil {
 			return expFailure{kind: expFailLimit, msg: "export deadline expired"}
 		}
-		if err := expStageObject(ctx, stage, i+1, snap1.frontier, obj, casReader); err != nil {
+		if err := expStageObject(ctx, stage, i+1, snap1.frontier, obj); err != nil {
 			return err
 		}
 	}

@@ -37,8 +37,7 @@ func shortTempDir(t *testing.T) string {
 
 func startTestServer(t *testing.T, opts ServerOptions, handler CommandHandler) (*LocalServer, context.CancelFunc, func() error) {
 	t.Helper()
-	dataDir := shortTempDir(t)
-	srv, err := BindServer(dataDir, opts)
+	srv, err := BindServer(shortTempDir(t), opts)
 	if err != nil {
 		t.Fatalf("BindServer: %v", err)
 	}
@@ -66,11 +65,31 @@ func startTestServer(t *testing.T, opts ServerOptions, handler CommandHandler) (
 			return ErrTimeout
 		}
 	}
-	t.Cleanup(func() {
-		cancel()
-		_ = wait()
-	})
+	t.Cleanup(func() { cancel(); _ = wait() })
 	return srv, cancel, wait
+}
+
+func mustConnect(t *testing.T, sock, buildID string, kind ClientKind) *LocalClient {
+	t.Helper()
+	cli, err := Connect(context.Background(), sock, buildID, kind, time.Second)
+	if err != nil {
+		t.Fatalf("Connect(%s): %v", kind, err)
+	}
+	t.Cleanup(func() { _ = cli.Close() })
+	return cli
+}
+
+func rawDialSendRead(t *testing.T, sock string, send func(net.Conn)) (ServerEnvelope, error) {
+	t.Helper()
+	c, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatalf("raw dial: %v", err)
+	}
+	defer c.Close()
+	send(c)
+	var env ServerEnvelope
+	err = ReadFrameDeadline(c, MaxFrameBytes, time.Second, &env)
+	return env, err
 }
 
 func testHealthHandler() Handlers {
@@ -81,11 +100,8 @@ func testHealthHandler() Handlers {
 				return Response{
 					Kind: ResponseHealth,
 					Health: &HealthResponse{
-						ProtocolVersion:     ProtocolVersion,
-						Mode:                HealthModeNormal,
-						ConfigVersion:       1,
-						EffectiveConfigHash: hex64,
-						AlgorithmRevision:   1,
+						ProtocolVersion: ProtocolVersion, Mode: HealthModeNormal,
+						ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 1,
 					},
 				}, nil
 			}
@@ -104,32 +120,23 @@ func TestSocketPermissionsStaleCleanupAndTOCTOUClose(t *testing.T) {
 
 	for _, dir := range []string{dataDir, filepath.Join(dataDir, "runtime")} {
 		var st unix.Stat_t
-		if err := unix.Lstat(dir, &st); err != nil {
-			t.Fatalf("lstat %s: %v", dir, err)
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0o777 != 0o700 {
-			t.Fatalf("%s mode=%o, want 0700 dir", dir, st.Mode&0o777)
+		if err := unix.Lstat(dir, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Mode&0o777 != 0o700 {
+			t.Fatalf("%s mode=%o err=%v, want 0700 dir", dir, st.Mode&0o777, err)
 		}
 	}
 	var sockSt unix.Stat_t
-	if err := unix.Lstat(srv.SocketPath(), &sockSt); err != nil {
-		t.Fatalf("lstat sock: %v", err)
+	if err := unix.Lstat(srv.SocketPath(), &sockSt); err != nil || sockSt.Mode&unix.S_IFMT != unix.S_IFSOCK || sockSt.Mode&0o777 != 0o600 {
+		t.Fatalf("sock mode=%o err=%v, want 0600 sock", sockSt.Mode&0o777, err)
 	}
-	if sockSt.Mode&unix.S_IFMT != unix.S_IFSOCK || sockSt.Mode&0o777 != 0o600 {
-		t.Fatalf("sock mode=%o, want 0600 sock", sockSt.Mode&0o777)
-	}
-
 	if _, err := BindServer(dataDir, opts); !errors.Is(err, ErrAlreadyRunning) {
 		t.Fatalf("second BindServer = %v, want ErrAlreadyRunning", err)
 	}
 
 	_ = srv.listener.Close()
-
 	srv2, err := BindServer(dataDir, opts)
 	if err != nil {
 		t.Fatalf("BindServer over stale socket: %v", err)
 	}
-
 	origPath := srv2.SocketPath()
 	_ = srv2.listener.Close()
 	if err := os.Rename(origPath, origPath+".old"); err != nil {
@@ -141,24 +148,15 @@ func TestSocketPermissionsStaleCleanupAndTOCTOUClose(t *testing.T) {
 	}
 	defer srv3.Close()
 
-	var srv3St unix.Stat_t
-	if err := unix.Lstat(origPath, &srv3St); err != nil {
-		t.Fatalf("lstat srv3 sock: %v", err)
+	var srv3St, afterSt unix.Stat_t
+	if err := unix.Lstat(origPath, &srv3St); err != nil || srv3St.Ino == srv2.identity.Ino {
+		t.Fatalf("srv3 sock lstat = (ino=%d vs %d, err=%v)", srv3St.Ino, srv2.identity.Ino, err)
 	}
-	if srv3St.Ino == srv2.identity.Ino {
-		t.Fatalf("test setup error: srv3 reused srv2 inode %d", srv3St.Ino)
-	}
-
 	if err := srv2.Close(); err != nil {
 		t.Fatalf("srv2.Close: %v", err)
 	}
-
-	var afterSt unix.Stat_t
-	if err := unix.Lstat(origPath, &afterSt); err != nil {
-		t.Fatalf("srv2.Close deleted replaced socket! lstat err=%v", err)
-	}
-	if afterSt.Ino != srv3St.Ino || afterSt.Dev != srv3St.Dev {
-		t.Fatalf("socket identity unexpectedly changed")
+	if err := unix.Lstat(origPath, &afterSt); err != nil || afterSt.Ino != srv3St.Ino || afterSt.Dev != srv3St.Dev {
+		t.Fatalf("srv2.Close disrupted replaced socket: err=%v", err)
 	}
 
 	badDir := shortTempDir(t)
@@ -166,9 +164,7 @@ func TestSocketPermissionsStaleCleanupAndTOCTOUClose(t *testing.T) {
 	if err := os.Mkdir(badRuntime, 0o755); err != nil {
 		t.Fatalf("mkdir badRuntime: %v", err)
 	}
-	if err := os.Chmod(badRuntime, 0o755); err != nil {
-		t.Fatalf("chmod badRuntime: %v", err)
-	}
+	_ = os.Chmod(badRuntime, 0o755)
 	if _, err := BindServer(badDir, opts); !errors.Is(err, ErrInvalidRuntimeDirectory) {
 		t.Fatalf("permissive runtime dir = %v, want ErrInvalidRuntimeDirectory", err)
 	}
@@ -186,117 +182,80 @@ func TestHandshakeValidationPeerCredAndWebBuildID(t *testing.T) {
 		return origHandle(ctx, cc, reqID, cmd)
 	}
 
-	opts := DefaultServerOptions("ver-exact-1")
-	srv, _, _ := startTestServer(t, opts, h)
+	srv, _, _ := startTestServer(t, DefaultServerOptions("ver-exact-1"), h)
 
-	cli, err := Connect(context.Background(), srv.SocketPath(), "other-cli-build", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("CLI connect: %v", err)
-	}
-	health, err := cli.Health(context.Background())
-	if err != nil || !health.Validate() {
+	cli := mustConnect(t, srv.SocketPath(), "other-cli-build", ClientCLI)
+	if health, err := cli.Health(context.Background()); err != nil || !health.Validate() {
 		t.Fatalf("CLI Health: %+v err=%v", health, err)
 	}
-	_ = cli.Close()
-
-	cred := seenCred.Load()
-	if cred == nil || cred.PID != int32(os.Getpid()) || cred.UID != uint32(os.Geteuid()) {
+	if cred := seenCred.Load(); cred == nil || cred.PID != int32(os.Getpid()) || cred.UID != uint32(os.Geteuid()) {
 		t.Fatalf("unexpected SO_PEERCRED: %+v", cred)
 	}
 
-	rawConn, err := net.Dial("unix", srv.SocketPath())
-	if err != nil {
-		t.Fatalf("raw dial: %v", err)
-	}
-	defer rawConn.Close()
-	badWebHS := ClientEnvelope{
-		Kind: ClientEnvelopeHandshake,
-		Handshake: &Handshake{
-			ProtocolVersion: ProtocolVersion,
-			ClientKind:      ClientWeb,
-			BuildID:         "wrong-build-id",
-			MaxFrame:        MaxFrameBytes,
-		},
-	}
-	if err := WriteFrameDeadline(rawConn, badWebHS, MaxFrameBytes, time.Second); err != nil {
-		t.Fatalf("write bad web handshake: %v", err)
-	}
-	var reply ServerEnvelope
-	err = ReadFrameDeadline(rawConn, MaxFrameBytes, time.Second, &reply)
-	if !errors.Is(err, ErrFrameClosed) {
-		t.Fatalf("mismatched Web build_id expected silent EOF (ErrFrameClosed), got reply=%#v err=%v", reply, err)
-	}
-
-	webCli, err := Connect(context.Background(), srv.SocketPath(), "ver-exact-1", ClientWeb, time.Second)
-	if err != nil {
-		t.Fatalf("verified Web connect: %v", err)
-	}
+	webCli := mustConnect(t, srv.SocketPath(), "ver-exact-1", ClientWeb)
 	if _, err := webCli.Health(context.Background()); err != nil {
 		t.Fatalf("verified Web health: %v", err)
 	}
-	_ = webCli.Close()
 
-	rawConn2, err := net.Dial("unix", srv.SocketPath())
-	if err != nil {
-		t.Fatalf("dial rawConn2: %v", err)
-	}
-	defer rawConn2.Close()
-	_ = WriteFrameDeadline(rawConn2, ClientEnvelope{
-		Kind: ClientEnvelopeHandshake,
-		Handshake: &Handshake{
-			ProtocolVersion: 99,
-			ClientKind:      ClientCLI,
-			BuildID:         "v1",
-			MaxFrame:        MaxFrameBytes,
-		},
-	}, MaxFrameBytes, time.Second)
-	var errEnv ServerEnvelope
-	if err := ReadFrameDeadline(rawConn2, MaxFrameBytes, time.Second, &errEnv); err != nil {
-		t.Fatalf("read version mismatch err: %v", err)
-	}
-	if errEnv.Kind != ServerEnvelopeError || errEnv.Error == nil || errEnv.Error.Code != model.ErrorProtocolMismatch {
-		t.Fatalf("expected protocol_mismatch, got %#v", errEnv)
+	if reply, err := rawDialSendRead(t, srv.SocketPath(), func(c net.Conn) {
+		_ = WriteFrameDeadline(c, ClientEnvelope{
+			Kind:      ClientEnvelopeHandshake,
+			Handshake: &Handshake{ProtocolVersion: ProtocolVersion, ClientKind: ClientWeb, BuildID: "wrong-build-id", MaxFrame: MaxFrameBytes},
+		}, MaxFrameBytes, time.Second)
+	}); !errors.Is(err, ErrFrameClosed) {
+		t.Fatalf("mismatched Web build_id expected ErrFrameClosed, got reply=%#v err=%v", reply, err)
 	}
 
-	rawConn3, err := net.Dial("unix", srv.SocketPath())
-	if err != nil {
-		t.Fatalf("dial rawConn3: %v", err)
-	}
-	defer rawConn3.Close()
 	preID := model.NewRequestID()
-	_ = WriteFrameDeadline(rawConn3, ClientEnvelope{
-		Kind:    ClientEnvelopeCommand,
-		Command: &CommandEnvelope{RequestID: preID, Command: Command{Kind: CommandHealth}},
-	}, MaxFrameBytes, time.Second)
-	var preErr ServerEnvelope
-	if err := ReadFrameDeadline(rawConn3, MaxFrameBytes, time.Second, &preErr); err != nil {
-		t.Fatalf("read pre-handshake err: %v", err)
-	}
-	if preErr.Kind != ServerEnvelopeError || preErr.Error == nil ||
-		preErr.Error.Code != model.ErrorInvalidInput || preErr.Error.RequestID == nil || *preErr.Error.RequestID != preID {
-		t.Fatalf("expected invalid_input with reqID=%s, got %#v", preID, preErr)
-	}
-
-	rawConn4, err := net.Dial("unix", srv.SocketPath())
-	if err != nil {
-		t.Fatalf("dial rawConn4: %v", err)
-	}
-	defer rawConn4.Close()
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(MaxFrameBytes+1))
-	_, _ = rawConn4.Write(hdr[:])
-	var ovErr ServerEnvelope
-	if err := ReadFrameDeadline(rawConn4, MaxFrameBytes, time.Second, &ovErr); err != nil {
-		t.Fatalf("read oversize err: %v", err)
-	}
-	if ovErr.Kind != ServerEnvelopeError || ovErr.Error == nil || ovErr.Error.Code != model.ErrorResourceExhausted {
-		t.Fatalf("expected resource_exhausted, got %#v", ovErr)
+	for _, tc := range []struct {
+		name      string
+		send      func(net.Conn)
+		wantCode  model.ErrorCode
+		wantReqID *model.RequestID
+	}{
+		{
+			"version_mismatch",
+			func(c net.Conn) {
+				_ = WriteFrameDeadline(c, ClientEnvelope{
+					Kind:      ClientEnvelopeHandshake,
+					Handshake: &Handshake{ProtocolVersion: 99, ClientKind: ClientCLI, BuildID: "v1", MaxFrame: MaxFrameBytes},
+				}, MaxFrameBytes, time.Second)
+			},
+			model.ErrorProtocolMismatch, nil,
+		},
+		{
+			"pre_handshake_cmd",
+			func(c net.Conn) {
+				_ = WriteFrameDeadline(c, ClientEnvelope{
+					Kind:    ClientEnvelopeCommand,
+					Command: &CommandEnvelope{RequestID: preID, Command: Command{Kind: CommandHealth}},
+				}, MaxFrameBytes, time.Second)
+			},
+			model.ErrorInvalidInput, &preID,
+		},
+		{
+			"oversize_frame",
+			func(c net.Conn) {
+				var hdr [4]byte
+				binary.BigEndian.PutUint32(hdr[:], uint32(MaxFrameBytes+1))
+				_, _ = c.Write(hdr[:])
+			},
+			model.ErrorResourceExhausted, nil,
+		},
+	} {
+		env, err := rawDialSendRead(t, srv.SocketPath(), tc.send)
+		if err != nil || env.Kind != ServerEnvelopeError || env.Error == nil || env.Error.Code != tc.wantCode {
+			t.Fatalf("%s: got (%#v, %v), want error code %s", tc.name, env, err, tc.wantCode)
+		}
+		if tc.wantReqID != nil && (env.Error.RequestID == nil || *env.Error.RequestID != *tc.wantReqID) {
+			t.Fatalf("%s: reqID=%v, want %s", tc.name, env.Error.RequestID, *tc.wantReqID)
+		}
 	}
 }
 
 func TestClientKindAuthorizationMatrix(t *testing.T) {
 	hex64 := strings.Repeat("b", 64)
-	h := Handlers{
+	srv, _, _ := startTestServer(t, DefaultServerOptions("auth-v1"), Handlers{
 		Handle: func(_ context.Context, _ *ConnContext, _ model.RequestID, cmd Command) (Response, error) {
 			switch cmd.Kind {
 			case CommandHealth:
@@ -304,117 +263,61 @@ func TestClientKindAuthorizationMatrix(t *testing.T) {
 			case CommandConfigReload:
 				return Response{Kind: ResponseConfigReload, ConfigReload: &ConfigReloadResponse{Outcome: ConfigReloadApplied}}, nil
 			case CommandObserveSessionSource:
-				return Response{Kind: ResponseSessionSourceObserved, SessionSourceObserved: &SessionSourceObservedResponse{Changed: false}}, nil
+				return Response{Kind: ResponseSessionSourceObserved, SessionSourceObserved: &SessionSourceObservedResponse{}}, nil
 			default:
 				return Response{}, nil
 			}
 		},
-	}
+	})
 
-	srv, _, _ := startTestServer(t, DefaultServerOptions("auth-v1"), h)
-
-	hookCli, err := Connect(context.Background(), srv.SocketPath(), "auth-v1", ClientHook, time.Second)
-	if err != nil {
-		t.Fatalf("hook connect: %v", err)
-	}
-	defer hookCli.Close()
-	_, err = hookCli.Call(context.Background(), model.NewRequestID(), Command{Kind: CommandConfigReload})
-	if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
-		t.Fatalf("Hook->ConfigReload got %v, want untrusted", err)
-	}
-
-	cli, err := Connect(context.Background(), srv.SocketPath(), "auth-v1", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("cli connect: %v", err)
-	}
-	defer cli.Close()
-	_, err = cli.Call(context.Background(), model.NewRequestID(), Command{
-		Kind: CommandMcpCall,
-		McpCall: &McpCallCommand{
+	for _, tc := range []struct {
+		name string
+		kind ClientKind
+		cmd  Command
+	}{
+		{"Hook->ConfigReload", ClientHook, Command{Kind: CommandConfigReload}},
+		{"CLI->McpCall", ClientCLI, Command{Kind: CommandMcpCall, McpCall: &McpCallCommand{
 			Input: model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}}, ClientCwd: "/tmp",
-		},
-	})
-	if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
-		t.Fatalf("CLI->McpCall got %v, want untrusted", err)
-	}
-
-	_, err = cli.Call(context.Background(), model.NewRequestID(), Command{
-		Kind:     CommandWebLease,
-		WebLease: &WebLeaseCommand{Port: 0, ConfigHash: hex64},
-	})
-	if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
-		t.Fatalf("CLI->WebLease got %v, want untrusted", err)
-	}
-
-	webCli, err := Connect(context.Background(), srv.SocketPath(), "auth-v1", ClientWeb, time.Second)
-	if err != nil {
-		t.Fatalf("web connect: %v", err)
-	}
-	defer webCli.Close()
-	_, err = webCli.Call(context.Background(), model.NewRequestID(), Command{Kind: CommandConfigReload})
-	if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
-		t.Fatalf("Web->ConfigReload got %v, want untrusted", err)
-	}
-
-	mcpCli, err := Connect(context.Background(), srv.SocketPath(), "auth-v1", ClientMCP, time.Second)
-	if err != nil {
-		t.Fatalf("mcp connect: %v", err)
-	}
-	defer mcpCli.Close()
-	_, err = mcpCli.Call(context.Background(), model.NewRequestID(), Command{
-		Kind:                 CommandObserveSessionSource,
-		ObserveSessionSource: &ObserveSessionSourceCommand{SessionID: "s1", TranscriptPath: "/tmp/t.jsonl"},
-	})
-	if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
-		t.Fatalf("MCP->ObserveSessionSource got %v, want untrusted", err)
+		}}},
+		{"CLI->WebLease", ClientCLI, Command{Kind: CommandWebLease, WebLease: &WebLeaseCommand{Port: 0, ConfigHash: hex64}}},
+		{"Web->ConfigReload", ClientWeb, Command{Kind: CommandConfigReload}},
+		{"MCP->ObserveSessionSource", ClientMCP, Command{Kind: CommandObserveSessionSource, ObserveSessionSource: &ObserveSessionSourceCommand{SessionID: "s1", TranscriptPath: "/tmp/t.jsonl"}}},
+	} {
+		cli := mustConnect(t, srv.SocketPath(), "auth-v1", tc.kind)
+		_, err := cli.Call(context.Background(), model.NewRequestID(), tc.cmd)
+		if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
+			t.Fatalf("%s got %v, want untrusted", tc.name, err)
+		}
 	}
 }
 
 func TestIdleVsPartialFrameTimeout(t *testing.T) {
-	opts := ServerOptions{
-		BuildID:         "timeout-v1",
-		FrameTimeout:    150 * time.Millisecond,
-		WebReadTimeout:  2 * time.Second,
-		ConnectionLimit: 8,
-		ShutdownGrace:   time.Second,
-	}
-	srv, _, _ := startTestServer(t, opts, testHealthHandler())
+	srv, _, _ := startTestServer(t, ServerOptions{
+		BuildID: "timeout-v1", FrameTimeout: 150 * time.Millisecond, WebReadTimeout: 2 * time.Second,
+		ConnectionLimit: 8, ShutdownGrace: time.Second,
+	}, testHealthHandler())
 
-	cli, err := Connect(context.Background(), srv.SocketPath(), "timeout-v1", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	defer cli.Close()
+	cli := mustConnect(t, srv.SocketPath(), "timeout-v1", ClientCLI)
 	time.Sleep(300 * time.Millisecond)
 	if _, err := cli.Health(context.Background()); err != nil {
 		t.Fatalf("Health after idle failed: %v", err)
 	}
-
 	if _, err := cli.conn.Write([]byte{0x00}); err != nil {
 		t.Fatalf("write partial byte: %v", err)
 	}
 	var errEnv ServerEnvelope
-	if err := ReadFrameDeadline(cli.conn, MaxFrameBytes, time.Second, &errEnv); err != nil {
-		t.Fatalf("expected wire error on partial frame timeout, got %v", err)
-	}
-	if errEnv.Kind != ServerEnvelopeError || errEnv.Error == nil || errEnv.Error.Code != model.ErrorInvalidInput {
-		t.Fatalf("expected invalid_input on partial frame timeout, got %#v", errEnv)
+	if err := ReadFrameDeadline(cli.conn, MaxFrameBytes, time.Second, &errEnv); err != nil ||
+		errEnv.Kind != ServerEnvelopeError || errEnv.Error == nil || errEnv.Error.Code != model.ErrorInvalidInput {
+		t.Fatalf("partial frame timeout = (%#v, %v), want invalid_input", errEnv, err)
 	}
 }
 
 func TestReadCancellationVsDurableWriteSurvival(t *testing.T) {
-	hex64 := strings.Repeat("c", 64)
-	readStarted := make(chan struct{}, 2)
-	readCanceled := make(chan struct{}, 2)
-	durableStarted := make(chan struct{}, 1)
-	durableCompleted := make(chan struct{}, 1)
-
+	readStarted, readCanceled := make(chan struct{}, 2), make(chan struct{}, 2)
+	durableStarted, durableCompleted := make(chan struct{}, 1), make(chan struct{}, 1)
 	readCmd := Command{
-		Kind: CommandHumanGovernance,
-		HumanGovernance: &HumanGovernanceRequest{
-			Operation: HumanGovernanceRead,
-			Read:      &HumanReadRequest{Kind: HumanReadState},
-		},
+		Kind:            CommandHumanGovernance,
+		HumanGovernance: &HumanGovernanceRequest{Operation: HumanGovernanceRead, Read: &HumanReadRequest{Kind: HumanReadState}},
 	}
 	h := Handlers{
 		Handle: func(ctx context.Context, _ *ConnContext, _ model.RequestID, cmd Command) (Response, error) {
@@ -432,11 +335,8 @@ func TestReadCancellationVsDurableWriteSurvival(t *testing.T) {
 				}
 				durableCompleted <- struct{}{}
 				return Response{
-					Kind: ResponseDeepDreamTriggered,
-					DeepDreamTriggered: &DeepDreamTriggerResponse{
-						Status:       DeepDreamQueued,
-						QueuedJobIDs: codec.NonNilSlice[model.JobID]{model.NewJobID()},
-					},
+					Kind:               ResponseDeepDreamTriggered,
+					DeepDreamTriggered: &DeepDreamTriggerResponse{Status: DeepDreamQueued, QueuedJobIDs: codec.NonNilSlice[model.JobID]{model.NewJobID()}},
 				}, nil
 			default:
 				return Response{}, nil
@@ -444,23 +344,13 @@ func TestReadCancellationVsDurableWriteSurvival(t *testing.T) {
 		},
 	}
 
-	opts := ServerOptions{
-		BuildID:         "cancel-v1",
-		FrameTimeout:    time.Second,
-		WebReadTimeout:  250 * time.Millisecond,
-		ConnectionLimit: 8,
-		ShutdownGrace:   time.Second,
-	}
-	srv, _, _ := startTestServer(t, opts, h)
+	srv, _, _ := startTestServer(t, ServerOptions{
+		BuildID: "cancel-v1", FrameTimeout: time.Second, WebReadTimeout: 250 * time.Millisecond,
+		ConnectionLimit: 8, ShutdownGrace: time.Second,
+	}, h)
 
-	cli1, err := Connect(context.Background(), srv.SocketPath(), "cancel-v1", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("cli1 connect: %v", err)
-	}
-	_ = WriteFrameDeadline(cli1.conn, ClientEnvelope{
-		Kind:    ClientEnvelopeCommand,
-		Command: &CommandEnvelope{RequestID: model.NewRequestID(), Command: readCmd},
-	}, MaxFrameBytes, time.Second)
+	cli1 := mustConnect(t, srv.SocketPath(), "cancel-v1", ClientCLI)
+	_ = WriteFrameDeadline(cli1.conn, ClientEnvelope{Kind: ClientEnvelopeCommand, Command: &CommandEnvelope{RequestID: model.NewRequestID(), Command: readCmd}}, MaxFrameBytes, time.Second)
 	<-readStarted
 	_ = cli1.Close()
 	select {
@@ -469,49 +359,29 @@ func TestReadCancellationVsDurableWriteSurvival(t *testing.T) {
 		t.Fatal("read handler was NOT cancelled on peer EOF")
 	}
 
-	cli2, err := Connect(context.Background(), srv.SocketPath(), "cancel-v1", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("cli2 connect: %v", err)
-	}
-	defer cli2.Close()
-	req2 := model.NewRequestID()
-	_ = WriteFrameDeadline(cli2.conn, ClientEnvelope{
-		Kind:    ClientEnvelopeCommand,
-		Command: &CommandEnvelope{RequestID: req2, Command: readCmd},
-	}, MaxFrameBytes, time.Second)
+	cli2 := mustConnect(t, srv.SocketPath(), "cancel-v1", ClientCLI)
+	_ = WriteFrameDeadline(cli2.conn, ClientEnvelope{Kind: ClientEnvelopeCommand, Command: &CommandEnvelope{RequestID: model.NewRequestID(), Command: readCmd}}, MaxFrameBytes, time.Second)
 	<-readStarted
 	_, _ = cli2.conn.Write([]byte{'X'})
 	var pipeErr ServerEnvelope
-	if err := ReadFrameDeadline(cli2.conn, MaxFrameBytes, time.Second, &pipeErr); err != nil {
-		t.Fatalf("read pipeline error: %v", err)
-	}
-	if pipeErr.Kind != ServerEnvelopeError || pipeErr.Error == nil || pipeErr.Error.Code != model.ErrorInvalidInput {
-		t.Fatalf("expected invalid_input on pipelined byte, got %#v", pipeErr)
+	if err := ReadFrameDeadline(cli2.conn, MaxFrameBytes, time.Second, &pipeErr); err != nil ||
+		pipeErr.Kind != ServerEnvelopeError || pipeErr.Error == nil || pipeErr.Error.Code != model.ErrorInvalidInput {
+		t.Fatalf("pipelined byte = (%#v, %v), want invalid_input", pipeErr, err)
 	}
 	<-readCanceled
 
-	cli3, err := Connect(context.Background(), srv.SocketPath(), "cancel-v1", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("cli3 connect: %v", err)
-	}
-	defer cli3.Close()
-	_, err = cli3.Call(context.Background(), model.NewRequestID(), readCmd)
-	if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorResourceExhausted {
+	cli3 := mustConnect(t, srv.SocketPath(), "cancel-v1", ClientCLI)
+	if _, err := cli3.Call(context.Background(), model.NewRequestID(), readCmd); err == nil {
+		t.Fatal("expected WebReadTimeout error")
+	} else if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorResourceExhausted {
 		t.Fatalf("expected resource_exhausted on WebReadTimeout, got %v", err)
 	}
 	<-readCanceled
 
-	_ = hex64
-	cli4, err := Connect(context.Background(), srv.SocketPath(), "cancel-v1", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("cli4 connect: %v", err)
-	}
+	cli4 := mustConnect(t, srv.SocketPath(), "cancel-v1", ClientCLI)
 	_ = WriteFrameDeadline(cli4.conn, ClientEnvelope{
-		Kind: ClientEnvelopeCommand,
-		Command: &CommandEnvelope{
-			RequestID: model.NewRequestID(),
-			Command:   Command{Kind: CommandTriggerDeepDream, TriggerDeepDream: &TriggerDeepDreamCommand{}},
-		},
+		Kind:    ClientEnvelopeCommand,
+		Command: &CommandEnvelope{RequestID: model.NewRequestID(), Command: Command{Kind: CommandTriggerDeepDream, TriggerDeepDream: &TriggerDeepDreamCommand{}}},
 	}, MaxFrameBytes, time.Second)
 	<-durableStarted
 	_ = cli4.Close()
@@ -527,7 +397,7 @@ func TestWebLeaseReleaseOnEOFAndShutdown(t *testing.T) {
 	var leaseActive atomic.Bool
 	releasedCh := make(chan struct{}, 2)
 
-	h := Handlers{
+	srv, cancelSrv, srvDone := startTestServer(t, DefaultServerOptions("web-v1"), Handlers{
 		WebLease: func(_ context.Context, cc *ConnContext, req WebLeaseCommand, release <-chan struct{}) (WebLeaseReadyResponse, error) {
 			if !cc.VerifiedWeb {
 				return WebLeaseReadyResponse{}, model.NewError(model.ErrorUntrusted, "unverified web")
@@ -546,40 +416,20 @@ func TestWebLeaseReleaseOnEOFAndShutdown(t *testing.T) {
 			}
 			return WebLeaseReadyResponse{Port: port, URL: "http://127.0.0.1:18473/"}, nil
 		},
+	})
+
+	w1 := mustConnect(t, srv.SocketPath(), "web-v1", ClientWeb)
+	ready, done1, err := w1.HoldWebLease(context.Background(), 18473, hex64)
+	if err != nil || ready.Port != 18473 || ready.URL != "http://127.0.0.1:18473/" {
+		t.Fatalf("first HoldWebLease = (%+v, %v)", ready, err)
 	}
 
-	srv, cancelSrv, srvDone := startTestServer(t, DefaultServerOptions("web-v1"), h)
-
-	w1, done1, err := func() (*LocalClient, <-chan error, error) {
-		c, err := Connect(context.Background(), srv.SocketPath(), "web-v1", ClientWeb, time.Second)
-		if err != nil {
-			return nil, nil, err
-		}
-		ready, done, err := c.HoldWebLease(context.Background(), 18473, hex64)
-		if err != nil {
-			_ = c.Close()
-			return nil, nil, err
-		}
-		if ready.Port != 18473 || ready.URL != "http://127.0.0.1:18473/" {
-			_ = c.Close()
-			t.Fatalf("unexpected WebLeaseReady: %+v", ready)
-		}
-		return c, done, nil
-	}()
-	if err != nil {
-		t.Fatalf("first HoldWebLease: %v", err)
-	}
-
-	w2, err := Connect(context.Background(), srv.SocketPath(), "web-v1", ClientWeb, time.Second)
-	if err != nil {
-		t.Fatalf("w2 connect: %v", err)
-	}
+	w2 := mustConnect(t, srv.SocketPath(), "web-v1", ClientWeb)
 	if _, _, err := w2.HoldWebLease(context.Background(), 18474, hex64); err == nil {
 		t.Fatal("expected second concurrent WebLease to conflict")
 	} else if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorConflict {
 		t.Fatalf("expected conflict, got %v", err)
 	}
-	_ = w2.Close()
 
 	_ = w1.Close()
 	select {
@@ -589,11 +439,7 @@ func TestWebLeaseReleaseOnEOFAndShutdown(t *testing.T) {
 	}
 	<-done1
 
-	w3, err := Connect(context.Background(), srv.SocketPath(), "web-v1", ClientWeb, time.Second)
-	if err != nil {
-		t.Fatalf("w3 connect: %v", err)
-	}
-	defer w3.Close()
+	w3 := mustConnect(t, srv.SocketPath(), "web-v1", ClientWeb)
 	_, done3, err := w3.HoldWebLease(context.Background(), 0, hex64)
 	if err != nil {
 		t.Fatalf("w3 HoldWebLease: %v", err)
@@ -613,26 +459,17 @@ func TestWebLeaseReleaseOnEOFAndShutdown(t *testing.T) {
 }
 
 func TestGracefulServerStoppingNotification(t *testing.T) {
-	h := Handlers{
+	srv, cancelSrv, srvDone := startTestServer(t, DefaultServerOptions("stop-v1"), Handlers{
 		Handle: func(_ context.Context, _ *ConnContext, _ model.RequestID, _ Command) (Response, error) {
 			return Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
 		},
-	}
+	})
 
-	srv, cancelSrv, srvDone := startTestServer(t, DefaultServerOptions("stop-v1"), h)
-
-	idleCli, err := Connect(context.Background(), srv.SocketPath(), "stop-v1", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("idleCli connect: %v", err)
-	}
-	defer idleCli.Close()
-
-	notifCh := make(chan ServerEnvelope, 1)
-	errCh := make(chan error, 1)
+	idleCli := mustConnect(t, srv.SocketPath(), "stop-v1", ClientCLI)
+	notifCh, errCh := make(chan ServerEnvelope, 1), make(chan error, 1)
 	go func() {
 		var env ServerEnvelope
-		err := ReadFrameAfterIdle(context.Background(), idleCli.conn, idleCli.negotiatedMax, idleCli.frameTimeout, &env)
-		if err != nil {
+		if err := ReadFrameAfterIdle(context.Background(), idleCli.conn, idleCli.negotiatedMax, idleCli.frameTimeout, &env); err != nil {
 			errCh <- err
 			return
 		}
@@ -641,7 +478,6 @@ func TestGracefulServerStoppingNotification(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 	cancelSrv()
-
 	select {
 	case env := <-notifCh:
 		if env.Kind != ServerEnvelopeNotification || env.Notification == nil || env.Notification.Notification != NotificationServerStopping {
@@ -652,112 +488,67 @@ func TestGracefulServerStoppingNotification(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("did not receive ServerStopping notification")
 	}
-
 	if err := srvDone(); err != nil {
 		t.Fatalf("server exit err: %v", err)
 	}
 }
 
 func TestDuplicateHandshakeInvalidWireAndHookHelpers(t *testing.T) {
-	h := Handlers{
+	srv, _, _ := startTestServer(t, DefaultServerOptions("hook-v1"), Handlers{
 		Handle: func(_ context.Context, _ *ConnContext, _ model.RequestID, cmd Command) (Response, error) {
 			switch cmd.Kind {
 			case CommandIssueMcpBinding:
 				return Response{
-					Kind: ResponseMcpBindingIssued,
-					McpBindingIssued: &McpBindingIssuedResponse{
-						BoundWorkspace: "@bound:v1:" + model.NewRequestID().String(),
-						ExpiresAtUS:    time.Now().Add(5 * time.Second).UnixMicro(),
-					},
+					Kind:             ResponseMcpBindingIssued,
+					McpBindingIssued: &McpBindingIssuedResponse{BoundWorkspace: "@bound:v1:" + model.NewRequestID().String(), ExpiresAtUS: time.Now().Add(5 * time.Second).UnixMicro()},
 				}, nil
 			case CommandObserveSessionSource:
-				return Response{
-					Kind:                  ResponseSessionSourceObserved,
-					SessionSourceObserved: &SessionSourceObservedResponse{Changed: true},
-				}, nil
+				return Response{Kind: ResponseSessionSourceObserved, SessionSourceObserved: &SessionSourceObservedResponse{Changed: true}}, nil
 			default:
 				return Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
 			}
 		},
-	}
+	})
 
-	srv, _, _ := startTestServer(t, DefaultServerOptions("hook-v1"), h)
-
-	cli, err := Connect(context.Background(), srv.SocketPath(), "hook-v1", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("cli connect: %v", err)
-	}
-	defer cli.Close()
+	cli := mustConnect(t, srv.SocketPath(), "hook-v1", ClientCLI)
 	_ = WriteFrameDeadline(cli.conn, ClientEnvelope{
-		Kind: ClientEnvelopeHandshake,
-		Handshake: &Handshake{
-			ProtocolVersion: ProtocolVersion,
-			ClientKind:      ClientCLI,
-			BuildID:         "hook-v1",
-			MaxFrame:        MaxFrameBytes,
-		},
+		Kind:      ClientEnvelopeHandshake,
+		Handshake: &Handshake{ProtocolVersion: ProtocolVersion, ClientKind: ClientCLI, BuildID: "hook-v1", MaxFrame: MaxFrameBytes},
 	}, MaxFrameBytes, time.Second)
 	var dupErr ServerEnvelope
-	if err := ReadFrameDeadline(cli.conn, MaxFrameBytes, time.Second, &dupErr); err != nil {
-		t.Fatalf("read duplicate handshake err: %v", err)
-	}
-	if dupErr.Kind != ServerEnvelopeError || dupErr.Error == nil || dupErr.Error.Code != model.ErrorInvalidInput {
-		t.Fatalf("expected invalid_input on duplicate handshake, got %#v", dupErr)
+	if err := ReadFrameDeadline(cli.conn, MaxFrameBytes, time.Second, &dupErr); err != nil ||
+		dupErr.Kind != ServerEnvelopeError || dupErr.Error == nil || dupErr.Error.Code != model.ErrorInvalidInput {
+		t.Fatalf("duplicate handshake = (%#v, %v), want invalid_input", dupErr, err)
 	}
 
-	hook, err := Connect(context.Background(), srv.SocketPath(), "hook-v1", ClientHook, time.Second)
-	if err != nil {
-		t.Fatalf("hook connect: %v", err)
-	}
-	defer hook.Close()
-
+	hook := mustConnect(t, srv.SocketPath(), "hook-v1", ClientHook)
 	binding, err := hook.RequestMcpBinding(context.Background(), McpBindingIssueCommand{
-		SessionID:                "s1",
-		TurnID:                   "t1",
-		ToolUseID:                "u1",
-		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}},
-		LauncherProtocolRevision: 1,
+		SessionID: "s1", TurnID: "t1", ToolUseID: "u1", LauncherProtocolRevision: 1,
+		OriginalInput: model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}},
 	})
 	if err != nil || !strings.HasPrefix(binding.BoundWorkspace, "@bound:v1:") {
 		t.Fatalf("RequestMcpBinding: %+v err=%v", binding, err)
 	}
-
-	obs, err := hook.ObserveSessionSource(context.Background(), ObserveSessionSourceCommand{
-		SessionID:      "s1",
-		TranscriptPath: "/tmp/rollout.jsonl",
-	})
-	if err != nil || !obs.Changed {
+	if obs, err := hook.ObserveSessionSource(context.Background(), ObserveSessionSourceCommand{SessionID: "s1", TranscriptPath: "/tmp/rollout.jsonl"}); err != nil || !obs.Changed {
 		t.Fatalf("ObserveSessionSource: %+v err=%v", obs, err)
 	}
 }
 
 func TestConnectionLimitAndConcurrentClientsRace(t *testing.T) {
-	opts := ServerOptions{
-		BuildID:         "stress-v1",
-		FrameTimeout:    2 * time.Second,
-		WebReadTimeout:  2 * time.Second,
-		ConnectionLimit: 4,
-		ShutdownGrace:   time.Second,
-	}
-	srv, _, _ := startTestServer(t, opts, testHealthHandler())
+	srv, _, _ := startTestServer(t, ServerOptions{
+		BuildID: "stress-v1", FrameTimeout: 2 * time.Second, WebReadTimeout: 2 * time.Second,
+		ConnectionLimit: 4, ShutdownGrace: time.Second,
+	}, testHealthHandler())
 
+	kinds := []ClientKind{ClientCLI, ClientHook, ClientMCP, ClientWeb}
 	const workers = 16
 	var wg sync.WaitGroup
 	errCh := make(chan error, workers)
-	for i := 0; i < workers; i++ {
+	for i := range workers {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			kind := ClientCLI
-			switch idx % 4 {
-			case 1:
-				kind = ClientHook
-			case 2:
-				kind = ClientMCP
-			case 3:
-				kind = ClientWeb
-			}
-			cli, err := Connect(context.Background(), srv.SocketPath(), "stress-v1", kind, 2*time.Second)
+			cli, err := Connect(context.Background(), srv.SocketPath(), "stress-v1", kinds[idx%4], 2*time.Second)
 			if err != nil {
 				errCh <- err
 				return
@@ -777,34 +568,20 @@ func TestConnectionLimitAndConcurrentClientsRace(t *testing.T) {
 
 func TestHealthAnyModeAndValidateMaintenance(t *testing.T) {
 	hex64 := strings.Repeat("b", 64)
-	normal := HealthResponse{
-		ProtocolVersion:     ProtocolVersion,
-		Mode:                HealthModeNormal,
-		ConfigVersion:       1,
-		EffectiveConfigHash: hex64,
-		AlgorithmRevision:   1,
-	}
+	normal := HealthResponse{ProtocolVersion: ProtocolVersion, Mode: HealthModeNormal, ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 1}
 	maint := normal
 	maint.Mode = HealthModeMaintenance
-
-	if !normal.Validate() || !normal.ValidateAnyMode() {
-		t.Fatalf("normal health must pass Validate and ValidateAnyMode: %+v", normal)
-	}
-	if maint.Validate() {
-		t.Fatalf("maintenance health must not pass normal-only Validate(): %+v", maint)
-	}
-	if !maint.ValidateAnyMode() {
-		t.Fatalf("maintenance health must pass ValidateAnyMode(): %+v", maint)
+	if !normal.Validate() || !normal.ValidateAnyMode() || maint.Validate() || !maint.ValidateAnyMode() {
+		t.Fatalf("health mode validation invariant failed: normal=%+v maint=%+v", normal, maint)
 	}
 
-	badHealths := []HealthResponse{
+	for i, tc := range []HealthResponse{
 		{ProtocolVersion: ProtocolVersion, Mode: HealthMode("bogus"), ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 1},
 		{ProtocolVersion: 99, Mode: HealthModeMaintenance, ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 1},
 		{ProtocolVersion: ProtocolVersion, Mode: HealthModeMaintenance, ConfigVersion: 2, EffectiveConfigHash: hex64, AlgorithmRevision: 1},
 		{ProtocolVersion: ProtocolVersion, Mode: HealthModeMaintenance, ConfigVersion: 1, EffectiveConfigHash: "short", AlgorithmRevision: 1},
 		{ProtocolVersion: ProtocolVersion, Mode: HealthModeMaintenance, ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 0},
-	}
-	for i, tc := range badHealths {
+	} {
 		if tc.ValidateAnyMode() || tc.Validate() {
 			t.Fatalf("badHealths[%d] unexpectedly validated: %+v", i, tc)
 		}
@@ -822,23 +599,14 @@ func TestHealthAnyModeAndValidateMaintenance(t *testing.T) {
 		},
 	})
 
-	cli, err := Connect(context.Background(), srv.SocketPath(), "ver-maint-1", ClientCLI, time.Second)
-	if err != nil {
-		t.Fatalf("Connect: %v", err)
-	}
-	defer cli.Close()
-
+	cli := mustConnect(t, srv.SocketPath(), "ver-maint-1", ClientCLI)
 	if _, err := cli.Health(context.Background()); !errors.Is(err, ErrInvalidHealth) {
 		t.Fatalf("Health() during maintenance = %v, want ErrInvalidHealth", err)
 	}
-	got, err := cli.HealthAnyMode(context.Background())
-	if err != nil {
-		t.Fatalf("HealthAnyMode() during maintenance: %v", err)
+	if got, err := cli.HealthAnyMode(context.Background()); err != nil || got.Mode != HealthModeMaintenance ||
+		got.EffectiveConfigHash != hex64 || got.AlgorithmRevision != 1 {
+		t.Fatalf("HealthAnyMode() = (%+v, %v)", got, err)
 	}
-	if got.Mode != HealthModeMaintenance || got.EffectiveConfigHash != hex64 || got.AlgorithmRevision != 1 {
-		t.Fatalf("HealthAnyMode() = %+v, want maintenance/%s/1", got, hex64)
-	}
-
 	corrupt := maint
 	corrupt.EffectiveConfigHash = "not-hex64"
 	curHealth.Store(&corrupt)

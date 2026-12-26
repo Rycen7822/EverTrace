@@ -9,84 +9,55 @@ import (
 	"evertrace/core/model"
 )
 
+func assertFrameRoundTrip[T any](t *testing.T, label string, want T) {
+	t.Helper()
+	framed, err := EncodeFrame(want, MaxFrameBytes)
+	if err != nil {
+		t.Fatalf("%s EncodeFrame: %v", label, err)
+	}
+	var got T
+	if err := DecodeFrame(framed, MaxFrameBytes, &got); err != nil {
+		t.Fatalf("%s DecodeFrame: %v", label, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("%s round-trip mismatch:\ngot:  %#v\nwant: %#v", label, got, want)
+	}
+}
+
 func TestErrorCodesAndFlatWireFraming(t *testing.T) {
 	if len(model.AllErrorCodes) != 11 {
 		t.Fatalf("expected 11 error codes, got %d", len(model.AllErrorCodes))
 	}
-
-	hsEnv := ClientEnvelope{
-		Kind: ClientEnvelopeHandshake,
-		Handshake: &Handshake{
-			ProtocolVersion: ProtocolVersion,
-			ClientKind:      ClientCLI,
-			BuildID:         "test-build",
-			MaxFrame:        uint32(MaxFrameBytes),
-		},
-	}
-	framed, err := EncodeFrame(hsEnv, MaxFrameBytes)
-	if err != nil {
-		t.Fatalf("EncodeFrame handshake: %v", err)
-	}
-	var gotHS ClientEnvelope
-	if err := DecodeFrame(framed, MaxFrameBytes, &gotHS); err != nil {
-		t.Fatalf("DecodeFrame handshake: %v", err)
-	}
-	if !reflect.DeepEqual(gotHS, hsEnv) {
-		t.Fatalf("handshake round-trip mismatch:\ngot:  %#v\nwant: %#v", gotHS, hsEnv)
-	}
-
-	ackEnv := ServerEnvelope{
-		Kind: ServerEnvelopeHandshakeAck,
-		HandshakeAck: &HandshakeAck{
-			ProtocolVersion: ProtocolVersion,
-			BuildID:         "test-build",
-			MaxFrame:        uint32(MaxFrameBytes),
-		},
-	}
-	ackFramed, err := EncodeFrame(ackEnv, MaxFrameBytes)
-	if err != nil {
-		t.Fatalf("EncodeFrame ack: %v", err)
-	}
-	var gotAck ServerEnvelope
-	if err := DecodeFrame(ackFramed, MaxFrameBytes, &gotAck); err != nil {
-		t.Fatalf("DecodeFrame ack: %v", err)
-	}
-	if !reflect.DeepEqual(gotAck, ackEnv) {
-		t.Fatalf("ack round-trip mismatch:\ngot:  %#v\nwant: %#v", gotAck, ackEnv)
-	}
+	assertFrameRoundTrip(t, "handshake", ClientEnvelope{
+		Kind:      ClientEnvelopeHandshake,
+		Handshake: &Handshake{ProtocolVersion: ProtocolVersion, ClientKind: ClientCLI, BuildID: "test-build", MaxFrame: uint32(MaxFrameBytes)},
+	})
+	assertFrameRoundTrip(t, "ack", ServerEnvelope{
+		Kind:         ServerEnvelopeHandshakeAck,
+		HandshakeAck: &HandshakeAck{ProtocolVersion: ProtocolVersion, BuildID: "test-build", MaxFrame: uint32(MaxFrameBytes)},
+	})
 }
 
 func TestAllCommandsAndResponsesRoundTrip(t *testing.T) {
-	reqID := model.NewRequestID()
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	jobID := model.NewJobID()
+	reqID, repoID, wtID, jobID := model.NewRequestID(), model.NewRepositoryID(), model.NewWorktreeID(), model.NewJobID()
 	hex64 := strings.Repeat("a", 64)
-	boundCwd := "/workspace/repo"
-	agentID := "agent-1"
-	transcriptPath := "/home/user/.codex/sessions/2026/01/01/rollout.jsonl"
-	hasParent := false
-	pendingHash := [32]byte{1, 2, 3}
-	diagTrue := true
-	diagVer := uint64(1)
-	diagCount := uint64(5)
-	exportPath := "/home/user/.evertrace/exports/out"
-	revRef := "rev:1"
+	boundCwd, agentID, transcriptPath := "/workspace/repo", "agent-1", "/home/user/.codex/sessions/2026/01/01/rollout.jsonl"
+	hasParent, pendingHash := false, [32]byte{1, 2, 3}
+	diagTrue, diagVer, diagCount := true, uint64(1), uint64(5)
+	exportPath, revRef := "/home/user/.evertrace/exports/out", "rev:1"
+	searchIn := model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}}
 
-	commands := []Command{
+	for _, cmd := range []Command{
 		{Kind: CommandHealth},
 		{Kind: CommandConfigReload},
 		{Kind: CommandIssueMcpBinding, IssueMcpBinding: &McpBindingIssueCommand{
-			SessionID: "s1", TurnID: "t1", ToolUseID: "u1", AgentID: &agentID, TranscriptPath: &transcriptPath, BoundCwd: &boundCwd,
-			OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}},
-			LauncherProtocolRevision: 1,
+			SessionID: "s1", TurnID: "t1", ToolUseID: "u1", AgentID: &agentID, TranscriptPath: &transcriptPath,
+			BoundCwd: &boundCwd, OriginalInput: searchIn, LauncherProtocolRevision: 1,
 		}},
 		{Kind: CommandObserveSessionSource, ObserveSessionSource: &ObserveSessionSourceCommand{
 			SessionID: "s1", TranscriptPath: transcriptPath, AgentID: &agentID, FreshSessionCwd: &boundCwd, HasParentSession: &hasParent,
 		}},
-		{Kind: CommandMcpCall, McpCall: &McpCallCommand{
-			Input: model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}}, ClientCwd: boundCwd,
-		}},
+		{Kind: CommandMcpCall, McpCall: &McpCallCommand{Input: searchIn, ClientCwd: boundCwd}},
 		{Kind: CommandSessionImportAdmin, SessionImportAdmin: &SessionImportAdminCommand{SessionID: "s1", Action: SessionImportQueueImport}},
 		{Kind: CommandHumanGovernance, HumanGovernance: &HumanGovernanceRequest{Operation: HumanGovernanceRead, Read: &HumanReadRequest{Kind: HumanReadState}}},
 		{Kind: CommandHumanGovernance, HumanGovernance: &HumanGovernanceRequest{Operation: HumanGovernanceRead, Read: &HumanReadRequest{Kind: HumanReadDiagnostics}}},
@@ -99,55 +70,32 @@ func TestAllCommandsAndResponsesRoundTrip(t *testing.T) {
 		{Kind: CommandTriggerDeepDream, TriggerDeepDream: &TriggerDeepDreamCommand{RepositoryID: &repoID}},
 		{Kind: CommandTriggerDeepDream, TriggerDeepDream: &TriggerDeepDreamCommand{RepositoryID: nil}},
 		{Kind: CommandWebLease, WebLease: &WebLeaseCommand{Port: 18473, ConfigHash: hex64}},
-	}
-
-	for i, cmd := range commands {
+	} {
 		if !cmd.Validate() {
-			t.Fatalf("command[%d] (%s) failed Validate()", i, cmd.Kind)
+			t.Fatalf("command %s failed Validate()", cmd.Kind)
 		}
-		env := ClientEnvelope{
-			Kind:    ClientEnvelopeCommand,
-			Command: &CommandEnvelope{RequestID: reqID, Command: cmd},
-		}
-		framed, err := EncodeFrame(env, MaxFrameBytes)
-		if err != nil {
-			t.Fatalf("command[%d] (%s) EncodeFrame: %v", i, cmd.Kind, err)
-		}
-		var decoded ClientEnvelope
-		if err := DecodeFrame(framed, MaxFrameBytes, &decoded); err != nil {
-			t.Fatalf("command[%d] (%s) DecodeFrame: %v", i, cmd.Kind, err)
-		}
-		if !reflect.DeepEqual(decoded, env) {
-			t.Fatalf("command[%d] (%s) round-trip mismatch:\ngot:  %#v\nwant: %#v", i, cmd.Kind, decoded, env)
-		}
+		assertFrameRoundTrip(t, "cmd/"+string(cmd.Kind), ClientEnvelope{
+			Kind: ClientEnvelopeCommand, Command: &CommandEnvelope{RequestID: reqID, Command: cmd},
+		})
 	}
 
 	var omittedDream Command
-	if err := codec.UnmarshalStrict([]byte(`{"kind":"trigger_deep_dream","trigger_deep_dream":{}}`), &omittedDream); err != nil {
-		t.Fatalf("unmarshal omitted trigger_deep_dream: %v", err)
-	}
-	if omittedDream.Kind != CommandTriggerDeepDream || omittedDream.TriggerDeepDream == nil || omittedDream.TriggerDeepDream.RepositoryID != nil {
-		t.Fatalf("unexpected omitted trigger_deep_dream: %#v", omittedDream)
+	if err := codec.UnmarshalStrict([]byte(`{"kind":"trigger_deep_dream","trigger_deep_dream":{}}`), &omittedDream); err != nil ||
+		omittedDream.Kind != CommandTriggerDeepDream || omittedDream.TriggerDeepDream == nil || omittedDream.TriggerDeepDream.RepositoryID != nil {
+		t.Fatalf("omitted trigger_deep_dream = (%#v, %v)", omittedDream, err)
 	}
 
-	wlEnv := ClientEnvelope{
-		Kind: ClientEnvelopeCommand,
-		Command: &CommandEnvelope{
-			RequestID: reqID,
-			Command:   Command{Kind: CommandWebLease, WebLease: &WebLeaseCommand{Port: 18473, ConfigHash: hex64}},
-		},
-	}
-	wlJSON, err := codec.MarshalCanonical(wlEnv)
-	if err != nil {
-		t.Fatalf("marshal web_lease: %v", err)
-	}
-	wantWL := `{"kind":"command","command":{"request_id":"` + reqID.String() +
-		`","command":{"kind":"web_lease","web_lease":{"port":18473,"config_hash":"` + hex64 + `"}}}}`
-	if string(wlJSON) != wantWL {
-		t.Fatalf("web_lease JSON mismatch:\ngot:  %s\nwant: %s", wlJSON, wantWL)
+	wlJSON, err := codec.MarshalCanonical(ClientEnvelope{
+		Kind:    ClientEnvelopeCommand,
+		Command: &CommandEnvelope{RequestID: reqID, Command: Command{Kind: CommandWebLease, WebLease: &WebLeaseCommand{Port: 18473, ConfigHash: hex64}}},
+	})
+	wantWL := `{"kind":"command","command":{"request_id":"` + reqID.String() + `","command":{"kind":"web_lease","web_lease":{"port":18473,"config_hash":"` + hex64 + `"}}}}`
+	if err != nil || string(wlJSON) != wantWL {
+		t.Fatalf("web_lease JSON = (%s, %v), want %s", wlJSON, err, wantWL)
 	}
 
-	responses := []Response{
+	tbl := HumanTableDiagnostic{SchemaMatches: &diagTrue, Version: &diagVer, Checkpoint: &diagCount}
+	for _, resp := range []Response{
 		{Kind: ResponseHealth, Health: &HealthResponse{ProtocolVersion: 1, Mode: HealthModeNormal, ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 1}},
 		{Kind: ResponseConfigReload, ConfigReload: &ConfigReloadResponse{ActiveHash: [32]byte{4, 5}, PendingHash: &pendingHash, Outcome: ConfigReloadApplied}},
 		{Kind: ResponseMcpBindingIssued, McpBindingIssued: &McpBindingIssuedResponse{BoundWorkspace: "@bound:v1:" + reqID.String(), ExpiresAtUS: 123456}},
@@ -164,12 +112,7 @@ func TestAllCommandsAndResponsesRoundTrip(t *testing.T) {
 			Kind: HumanGovRespDiagnostics, Frontier: 42,
 			Diagnostics: &HumanDiagnostics{
 				ConfigVersion: 1, AlgorithmRevision: 1, ConfigHash: hex64, ObservedAtUS: 100,
-				Tables: codec.NonNilSlice[HumanTableDiagnostic]{
-					{SchemaMatches: &diagTrue, Version: &diagVer, Checkpoint: &diagCount},
-					{SchemaMatches: &diagTrue, Version: &diagVer, Checkpoint: &diagCount},
-					{SchemaMatches: &diagTrue, Version: &diagVer, Checkpoint: &diagCount},
-					{SchemaMatches: &diagTrue, Version: &diagVer, Checkpoint: &diagCount},
-				},
+				Tables: codec.NonNilSlice[HumanTableDiagnostic]{tbl, tbl, tbl, tbl},
 				Checks: codec.NonNilSlice[HumanDiagnosticCheck]{{Name: "jobs_queued", State: HumanDiagChecked, Count: &diagCount}},
 			},
 			RegisteredHosts: codec.NonNilSlice[RegisteredHostInfo]{{HostID: "codex_installed", Label: "Codex", WiringVerified: true}},
@@ -178,29 +121,15 @@ func TestAllCommandsAndResponsesRoundTrip(t *testing.T) {
 		{Kind: ResponseHumanGovernance, HumanGovernance: &HumanGovernanceResponse{Kind: HumanGovRespAction, Action: &HumanActionResult{Status: HumanActionApplied, CurrentRevisionRef: &revRef}}},
 		{Kind: ResponseDeepDreamTriggered, DeepDreamTriggered: &DeepDreamTriggerResponse{Status: DeepDreamQueued, QueuedJobIDs: codec.NonNilSlice[model.JobID]{jobID}, SkippedRepositories: 1}},
 		{Kind: ResponseWebLeaseReady, WebLeaseReady: &WebLeaseReadyResponse{Port: 18473, URL: "http://127.0.0.1:18473/"}},
-	}
-
-	for i, resp := range responses {
-		env := ServerEnvelope{
-			Kind:     ServerEnvelopeResponse,
-			Response: &ResponseEnvelope{RequestID: reqID, Response: resp},
-		}
-		framed, err := EncodeFrame(env, MaxFrameBytes)
-		if err != nil {
-			t.Fatalf("response[%d] (%s) EncodeFrame: %v", i, resp.Kind, err)
-		}
-		var decoded ServerEnvelope
-		if err := DecodeFrame(framed, MaxFrameBytes, &decoded); err != nil {
-			t.Fatalf("response[%d] (%s) DecodeFrame: %v", i, resp.Kind, err)
-		}
-		if !reflect.DeepEqual(decoded, env) {
-			t.Fatalf("response[%d] (%s) round-trip mismatch:\ngot:  %#v\nwant: %#v", i, resp.Kind, decoded, env)
-		}
+	} {
+		assertFrameRoundTrip(t, "resp/"+string(resp.Kind), ServerEnvelope{
+			Kind: ServerEnvelopeResponse, Response: &ResponseEnvelope{RequestID: reqID, Response: resp},
+		})
 	}
 }
 
 func TestRetiredWebRPCsAndStrictDecodingRejected(t *testing.T) {
-	retiredPayloads := []string{
+	for _, raw := range []string{
 		`{"operation":"read","request":{"kind":"web_competing_choices"}}`,
 		`{"operation":"read","request":{"kind":"web_mark_new_attempt_availability"}}`,
 		`{"operation":"read","request":{"kind":"web_support_action_eligibility"}}`,
@@ -213,22 +142,20 @@ func TestRetiredWebRPCsAndStrictDecodingRejected(t *testing.T) {
 		`{"operation":"act","expected_frontier":1,"action":{"kind":"web_resolve_competing"}}`,
 		`{"operation":"act","expected_frontier":1,"action":{"kind":"web_mark_new_attempt"}}`,
 		`{"operation":"act","expected_frontier":1,"action":{"kind":"web_accept"}}`,
-	}
-	for _, raw := range retiredPayloads {
+	} {
 		var hg HumanGovernanceRequest
 		if err := codec.UnmarshalStrict([]byte(raw), &hg); err == nil {
 			t.Fatalf("expected retired RPC %s to fail closed", raw)
 		}
 	}
 
-	badFrames := [][]byte{
+	for i, payload := range [][]byte{
 		[]byte(`{"kind":"handshake","handshake":{"protocol_version":1,"client_kind":"cli","build_id":"v1","max_frame":1024,"extra":true}}`),
 		[]byte(`{"kind":"handshake","handshake":{"protocol_version":1,"protocol_version":1,"client_kind":"cli","build_id":"v1","max_frame":1024}}`),
 		[]byte(`{"kind":"handshake","handshake":{"protocol_version":1,"client_kind":"cli","build_id":"` + "\xff" + `","max_frame":1024}}`),
 		[]byte(`{"kind":"handshake","handshake":{"protocol_version":1,"client_kind":"cli","build_id":"v1","max_frame":1024}} trailing`),
 		[]byte(`{"kind":"handshake"}`),
-	}
-	for i, payload := range badFrames {
+	} {
 		var env ClientEnvelope
 		if err := decodePayload(payload, &env); err == nil {
 			t.Fatalf("badFrame[%d] unexpectedly decoded: %#v", i, env)

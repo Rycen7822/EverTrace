@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"evertrace/core/config"
+	"evertrace/core/model"
 	"evertrace/edge/ipc"
 	"evertrace/edge/wire"
+	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 )
 
@@ -43,8 +45,8 @@ func TestDiagnosticsAll36ChecksAndTableCheckpoints(t *testing.T) {
 		SocketPath:      filepath.Join(env.dataDir, wire.SocketRelPath),
 	})
 
-	atomID := opsMustAtomID(t)
-	atomRev := opsMustRevisionID(t)
+	atomID := model.NewAtomID()
+	atomRev := model.NewRevisionID()
 	atom := opsSeedAtom(t, env.store, atomID, atomRev, "global", nil, "user_explicit", "diag-subject", "diag body text", "", env.nowUS())
 	opsSeedSearchDocForAtom(t, env.store, atom)
 
@@ -95,7 +97,7 @@ func TestDiagnosticsAll36ChecksAndTableCheckpoints(t *testing.T) {
 	}
 
 	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		return opsExecSQL(tx.Conn(), `DELETE FROM search_fts`)
+		return sqlite.Exec(tx.Conn(), `DELETE FROM search_fts`)
 	}); err != nil {
 		t.Fatalf("corrupt search_fts: %v", err)
 	}
@@ -114,62 +116,33 @@ func TestDiagnosticsBrowseOnlyPausedAndPhysicalNormalizationFold(t *testing.T) {
 	nowUS := env.nowUS()
 	cfgHash := env.svc.activeConfigHashBytes()
 
-	jobs := []store.Job{
-		{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-prim-1", Kind: "semantic_synthesis_v1",
-			TargetRevision: "ep:1", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
-			Priority: 0, State: "queued", Attempt: 1, ConfigHash: cfgHash, BudgetJSON: `{}`, OccurredAtUS: nowUS,
-		},
-		{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-prim-2", Kind: "deep_dream_v1",
-			TargetRevision: "scope:global", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
-			Priority: 4, State: "queued", Attempt: 1, ConfigHash: cfgHash, BudgetJSON: `{}`, OccurredAtUS: nowUS,
-		},
-		{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-norm-1", Kind: "physical_normalization",
-			TargetRevision: "src:1", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
-			Priority: 10, State: "queued", Attempt: 1, ConfigHash: cfgHash, BudgetJSON: `{}`, OccurredAtUS: nowUS,
-		},
-		{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-norm-2", Kind: "physical_normalization",
-			TargetRevision: "src:2", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
-			Priority: 10, State: "queued", Attempt: 1, ConfigHash: cfgHash, BudgetJSON: `{}`, OccurredAtUS: nowUS,
-		},
-		{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-norm-3", Kind: "physical_normalization",
-			TargetRevision: "src:3", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
-			Priority: 10, State: "queued", Attempt: 1, ConfigHash: cfgHash, BudgetJSON: `{}`, OccurredAtUS: nowUS,
-		},
-		{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-lease-live", Kind: "asset_extraction_v1",
-			TargetRevision: "ep:2", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
-			Priority: 2, State: "leased", Attempt: 1, LeaseUntilUS: opsPtr(nowUS + 60_000_000),
-			ConfigHash: cfgHash, BudgetJSON: `{}`, OccurredAtUS: nowUS,
-		},
-		{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-lease-exp", Kind: "asset_extraction_v1",
-			TargetRevision: "ep:3", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
-			Priority: 2, State: "leased", Attempt: 1, LeaseUntilUS: opsPtr(nowUS - 10_000_000),
-			ConfigHash: cfgHash, BudgetJSON: `{}`, OccurredAtUS: nowUS,
-		},
-		{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-fail-1", Kind: "procedure_distillation_v1",
-			TargetRevision: "ep:4", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
-			Priority: 4, State: "failed", Attempt: 2, ConfigHash: cfgHash, BudgetJSON: `{}`,
-			TerminalJSON: opsPtr(`{"outcome":"failed","error":"timeout"}`), OccurredAtUS: nowUS,
-		},
+	mkJob := func(idem, kind, target, state string, prio int64, lease *int64, term *string) store.Job {
+		return store.Job{
+			JobID: model.NewJobID().String(), IdempotencyKey: idem, Kind: kind, TargetRevision: target,
+			TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1", Priority: prio, State: state,
+			Attempt: 1, LeaseUntilUS: lease, ConfigHash: cfgHash, BudgetJSON: `{}`, TerminalJSON: term, OccurredAtUS: nowUS,
+		}
 	}
+	jobs := []store.Job{
+		mkJob("k-prim-1", "semantic_synthesis_v1", "ep:1", "queued", 0, nil, nil),
+		mkJob("k-prim-2", "deep_dream_v1", "scope:global", "queued", 4, nil, nil),
+		mkJob("k-norm-1", "physical_normalization", "src:1", "queued", 10, nil, nil),
+		mkJob("k-norm-2", "physical_normalization", "src:2", "queued", 10, nil, nil),
+		mkJob("k-norm-3", "physical_normalization", "src:3", "queued", 10, nil, nil),
+		mkJob("k-lease-live", "asset_extraction_v1", "ep:2", "leased", 2, opsPtr(nowUS+60_000_000), nil),
+		mkJob("k-lease-exp", "asset_extraction_v1", "ep:3", "leased", 2, opsPtr(nowUS-10_000_000), nil),
+		mkJob("k-fail-1", "procedure_distillation_v1", "ep:4", "failed", 4, nil, opsPtr(`{"outcome":"failed","error":"timeout"}`)),
+	}
+	jobs[7].Attempt = 2
 
-	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		for _, j := range jobs {
 			if err := tx.UpsertJob(j); err != nil {
 				return err
 			}
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("seed jobs: %v", err)
-	}
+	})
 
 	rep, err := env.svc.Diagnostics(ctx)
 	if err != nil {
@@ -293,7 +266,7 @@ func TestDiagnosticsDailyLLMUsageAndBudgets(t *testing.T) {
 			return err
 		}
 		if err := tx.UpsertJob(store.Job{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-dream-today", Kind: "deep_dream_v1",
+			JobID: model.NewJobID().String(), IdempotencyKey: "k-dream-today", Kind: "deep_dream_v1",
 			TargetRevision: "global", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
 			State: "succeeded", Attempt: 1, ConfigHash: cfgHash, BudgetJSON: `{}`,
 			TerminalJSON: opsPtr(`{"outcome":"completed","usage":{"calls":1,"input_tokens":300,"output_tokens":100,"wall_time_us":20000}}`),
@@ -302,7 +275,7 @@ func TestDiagnosticsDailyLLMUsageAndBudgets(t *testing.T) {
 			return err
 		}
 		if err := tx.UpsertJob(store.Job{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-synth-today", Kind: "semantic_synthesis_v1",
+			JobID: model.NewJobID().String(), IdempotencyKey: "k-synth-today", Kind: "semantic_synthesis_v1",
 			TargetRevision: "ep:1", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
 			State: "succeeded", Attempt: 1, ConfigHash: cfgHash, BudgetJSON: `{}`,
 			TerminalJSON: opsPtr(`{"outcome":"completed","usage":{"calls":10,"input_tokens":5000,"output_tokens":5000}}`),
@@ -328,7 +301,7 @@ func TestDiagnosticsDailyLLMUsageAndBudgets(t *testing.T) {
 
 	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		return tx.UpsertJob(store.Job{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-dream-2", Kind: "procedure_distillation_v1",
+			JobID: model.NewJobID().String(), IdempotencyKey: "k-dream-2", Kind: "procedure_distillation_v1",
 			TargetRevision: "ep:9", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
 			State: "succeeded", Attempt: 1, ConfigHash: cfgHash, BudgetJSON: `{}`,
 			TerminalJSON: opsPtr(`{"outcome":"completed","usage":{"calls":2,"input_tokens":600,"output_tokens":300}}`),
@@ -350,7 +323,7 @@ func TestDiagnosticsDailyLLMUsageAndBudgets(t *testing.T) {
 
 	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		return tx.UpsertJob(store.Job{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-dream-leased", Kind: "deep_dream_v1",
+			JobID: model.NewJobID().String(), IdempotencyKey: "k-dream-leased", Kind: "deep_dream_v1",
 			TargetRevision: "global", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
 			ModelID: opsPtr("test-model"), State: "leased", Attempt: 1, ConfigHash: cfgHash,
 			BudgetJSON:   `{"max_calls":9,"max_input_tokens":50000,"max_output_tokens":4096,"max_wall_time_ms":30000}`,
@@ -490,7 +463,7 @@ func TestDiagnosticsPendingRestartConfinedDirsAndBackupSample(t *testing.T) {
 		t.Fatalf("chmod cas 0755: %v", err)
 	}
 
-	bkJobID := opsMustJobID(t).String()
+	bkJobID := model.NewJobID().String()
 	bkRes, err := st.CreateBackup(ctx, store.BackupOptions{JobID: bkJobID})
 	if err != nil {
 		t.Fatalf("CreateBackup: %v", err)

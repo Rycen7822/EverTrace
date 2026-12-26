@@ -13,10 +13,7 @@ import (
 )
 
 const (
-	ClaimTTL = 5 * time.Second
-
-	ClientCwdTTL = 30 * time.Second
-
+	ClaimTTL        = 5 * time.Second
 	BindingCapacity = 256
 )
 
@@ -53,10 +50,7 @@ type BindingIssue struct {
 	ToolUseID                string
 	AgentID                  *string
 	BoundCwd                 *string
-	Action                   string
 	Workspace                string
-	Input                    string
-	Refs                     []string
 	LauncherProtocolRevision uint32
 }
 
@@ -68,18 +62,14 @@ type BindingGrant struct {
 type ObservedHostReport struct {
 	HostKind      string
 	ObservedRoots repo.ObservedTrustRoots
-	Home          string
-	ConfigRoot    string
 }
 
 func (r *ObservedHostReport) HasTrustRoots() bool {
 	if r == nil {
 		return false
 	}
-	return len(r.ObservedRoots.CodexConfigRoots) > 0 ||
-		len(r.ObservedRoots.PiConfigRoots) > 0 ||
-		len(r.ObservedRoots.VerifiedAgyConfigRoots) > 0 ||
-		len(r.ObservedRoots.BrainAgyConfigRoots) > 0
+	o := r.ObservedRoots
+	return len(o.CodexConfigRoots)+len(o.PiConfigRoots)+len(o.VerifiedAgyConfigRoots)+len(o.BrainAgyConfigRoots) > 0
 }
 
 func (r *ObservedHostReport) Authority() *repo.ReadAuthority {
@@ -93,14 +83,15 @@ func cloneHostReport(r *ObservedHostReport) *ObservedHostReport {
 	if r == nil {
 		return nil
 	}
-	cp := *r
-	cp.ObservedRoots = repo.ObservedTrustRoots{
-		CodexConfigRoots:       slices.Clone(r.ObservedRoots.CodexConfigRoots),
-		PiConfigRoots:          slices.Clone(r.ObservedRoots.PiConfigRoots),
-		VerifiedAgyConfigRoots: slices.Clone(r.ObservedRoots.VerifiedAgyConfigRoots),
-		BrainAgyConfigRoots:    slices.Clone(r.ObservedRoots.BrainAgyConfigRoots),
+	return &ObservedHostReport{
+		HostKind: r.HostKind,
+		ObservedRoots: repo.ObservedTrustRoots{
+			CodexConfigRoots:       slices.Clone(r.ObservedRoots.CodexConfigRoots),
+			PiConfigRoots:          slices.Clone(r.ObservedRoots.PiConfigRoots),
+			VerifiedAgyConfigRoots: slices.Clone(r.ObservedRoots.VerifiedAgyConfigRoots),
+			BrainAgyConfigRoots:    slices.Clone(r.ObservedRoots.BrainAgyConfigRoots),
+		},
 	}
-	return &cp
 }
 
 type ResolvedScope struct {
@@ -111,8 +102,7 @@ type ResolvedScope struct {
 	HostReport *ObservedHostReport
 }
 
-// EffectiveCwd returns BoundCwd only for ScopeExactClaim and clientCwd otherwise,
-// preventing cross-workspace leakage on shared AGY MCP connections.
+// EffectiveCwd returns BoundCwd only for ScopeExactClaim and clientCwd otherwise.
 func (s ResolvedScope) EffectiveCwd(clientCwd string) string {
 	if s.Mechanism == ScopeExactClaim && s.BoundCwd != nil && *s.BoundCwd != "" {
 		return *s.BoundCwd
@@ -134,35 +124,20 @@ type mcpClaim struct {
 	anchor     wire.BindingAnchor
 	boundCwd   *string
 	workspace  wire.PublicWorkspace
-	authTag    [32]byte
 	expiresAt  time.Time
 	hostReport *ObservedHostReport
 }
 
-type mcpPinnedCwd struct {
-	path      string
-	expiresAt time.Time
-}
-
+// BindingAuthority is a lightweight in-memory TTL map carrying hook session/cwd
+// context over the local 0600 UDS without HMAC signing or connection cwd pinning.
 type BindingAuthority struct {
-	deviceKey *security.DeviceKey
-	clock     func() time.Time
-
-	mu         sync.Mutex
-	claims     map[string]mcpClaim
-	clientCwds map[string]*mcpPinnedCwd
+	clock  func() time.Time
+	mu     sync.Mutex
+	claims map[string]mcpClaim
 }
 
-func NewBindingAuthority(deviceKey *security.DeviceKey, opts ...BindingOption) (*BindingAuthority, error) {
-	if deviceKey == nil {
-		return nil, ErrScopeUnresolved
-	}
-	a := &BindingAuthority{
-		deviceKey:  deviceKey,
-		clock:      time.Now,
-		claims:     make(map[string]mcpClaim),
-		clientCwds: make(map[string]*mcpPinnedCwd),
-	}
+func NewBindingAuthority(_ *security.DeviceKey, opts ...BindingOption) (*BindingAuthority, error) {
+	a := &BindingAuthority{clock: time.Now, claims: make(map[string]mcpClaim)}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(a)
@@ -176,48 +151,26 @@ func (a *BindingAuthority) Issue(issue BindingIssue) (BindingGrant, error) {
 }
 
 func (a *BindingAuthority) IssueWithReport(issue BindingIssue, report *ObservedHostReport) (BindingGrant, error) {
-	if a == nil || a.deviceKey == nil {
+	if a == nil {
 		return BindingGrant{}, ErrScopeUnresolved
 	}
 	anchor := wire.BindingAnchor{
-		SessionID: issue.SessionID,
-		TurnID:    issue.TurnID,
-		ToolUseID: issue.ToolUseID,
-		AgentID:   clonePtr(issue.AgentID),
+		SessionID: issue.SessionID, TurnID: issue.TurnID, ToolUseID: issue.ToolUseID, AgentID: clonePtr(issue.AgentID),
 	}
-	if err := anchor.Validate(); err != nil {
+	if err := anchor.Validate(); err != nil || issue.LauncherProtocolRevision != wire.BindingProtocolRevision {
 		return BindingGrant{}, ErrScopeUnresolved
 	}
 	if issue.BoundCwd != nil && !wire.ValidLexicalAbsolutePath(*issue.BoundCwd) {
 		return BindingGrant{}, ErrScopeUnresolved
 	}
-	if issue.LauncherProtocolRevision != wire.BindingProtocolRevision {
-		return BindingGrant{}, ErrScopeUnresolved
-	}
-
-	ws := issue.Workspace
-	if ws == "" {
-		ws = wire.DefaultWorkspace
-	}
-	orig := wire.CanonicalBindingCall{
-		Action:    issue.Action,
-		Workspace: ws,
-		Input:     issue.Input,
-		Refs:      slices.Clone(issue.Refs),
-	}
-	pubWS, err := wire.ParsePublicWorkspace(orig.Workspace)
+	ws := defaultStr(issue.Workspace, wire.DefaultWorkspace)
+	pubWS, err := wire.ParsePublicWorkspace(ws)
 	if err != nil {
 		return BindingGrant{}, ErrScopeUnresolved
 	}
-	canonicalBytes, err := orig.CanonicalBytes()
-	if err != nil {
-		return BindingGrant{}, ErrScopeUnresolved
-	}
-	authTag := security.MCPCallAuthTag(canonicalBytes, a.deviceKey)
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
-
 	now := a.clock()
 	a.cleanLocked(now)
 	if len(a.claims) >= BindingCapacity {
@@ -227,126 +180,55 @@ func (a *BindingAuthority) IssueWithReport(issue BindingIssue, report *ObservedH
 	token := model.NewRevisionID().String()
 	expiresAt := now.Add(ClaimTTL)
 	a.claims[token] = mcpClaim{
-		anchor:     anchor,
-		boundCwd:   clonePtr(issue.BoundCwd),
-		workspace:  pubWS,
-		authTag:    authTag,
-		expiresAt:  expiresAt,
-		hostReport: cloneHostReport(report),
+		anchor: anchor, boundCwd: clonePtr(issue.BoundCwd), workspace: pubWS,
+		expiresAt: expiresAt, hostReport: cloneHostReport(report),
 	}
-	return BindingGrant{
-		BoundWorkspace: wire.BoundWorkspacePrefix + token,
-		ExpiresAtUS:    expiresAt.UnixMicro(),
-	}, nil
+	return BindingGrant{BoundWorkspace: wire.BoundWorkspacePrefix + token, ExpiresAtUS: expiresAt.UnixMicro()}, nil
 }
 
-// Resolve consumes a @bound:v1 claim or parses a public workspace selector.
-// Any claim verification attempt deletes the token atomically, even on failure.
+// Resolve consumes a single-use @bound:v1 session token or parses a public workspace selector directly.
 func (a *BindingAuthority) Resolve(call wire.CanonicalBindingCall) (ResolvedScope, error) {
-	if a == nil || a.deviceKey == nil {
+	if a == nil {
 		return ResolvedScope{}, ErrScopeUnresolved
 	}
-	ws := call.Workspace
-	if ws == "" {
-		ws = wire.DefaultWorkspace
-	}
-	tw, err := wire.ParseTransportWorkspace(ws)
+	tw, err := wire.ParseTransportWorkspace(defaultStr(call.Workspace, wire.DefaultWorkspace))
 	if err != nil {
 		return ResolvedScope{}, ErrScopeUnresolved
 	}
-
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	now := a.clock()
-	a.cleanLocked(now)
-
-	switch tw.Kind {
-	case wire.TransportBoundClaim:
-		claim, ok := a.claims[tw.BoundToken]
-		delete(a.claims, tw.BoundToken)
-		if !ok || !claim.expiresAt.After(now) {
-			return ResolvedScope{}, ErrScopeUnresolved
-		}
-		orig := wire.CanonicalBindingCall{
-			Action:    call.Action,
-			Workspace: claim.workspace.Canonical(),
-			Input:     call.Input,
-			Refs:      call.Refs,
-		}
-		canonicalBytes, err := orig.CanonicalBytes()
-		if err != nil {
-			return ResolvedScope{}, ErrScopeUnresolved
-		}
-		if !security.VerifyMCPCallAuthTag(canonicalBytes, a.deviceKey, claim.authTag) {
-			return ResolvedScope{}, ErrScopeUnresolved
-		}
-		anchorCopy := wire.BindingAnchor{
-			SessionID: claim.anchor.SessionID,
-			TurnID:    claim.anchor.TurnID,
-			ToolUseID: claim.anchor.ToolUseID,
-			AgentID:   clonePtr(claim.anchor.AgentID),
-		}
-		return ResolvedScope{
-			Workspace:  claim.workspace,
-			Anchor:     &anchorCopy,
-			BoundCwd:   clonePtr(claim.boundCwd),
-			Mechanism:  ScopeExactClaim,
-			HostReport: cloneHostReport(claim.hostReport),
-		}, nil
-
-	case wire.TransportPublic:
+	if tw.Kind == wire.TransportPublic {
 		mech := ScopeExplicit
 		if tw.Public.Kind == wire.WorkspaceActive {
 			mech = ScopeCwdOnly
 		}
-		return ResolvedScope{
-			Workspace: tw.Public,
-			Mechanism: mech,
-		}, nil
-
-	default:
+		return ResolvedScope{Workspace: tw.Public, Mechanism: mech}, nil
+	}
+	if tw.Kind != wire.TransportBoundClaim {
 		return ResolvedScope{}, ErrScopeUnresolved
 	}
-}
 
-// PinClientCwd pins clientCwd to connectionID for ClientCwdTTL; a mismatched clientCwd on the same connection fails closed.
-func (a *BindingAuthority) PinClientCwd(connectionID, clientCwd string) error {
-	if a == nil || connectionID == "" || !wire.ValidLexicalAbsolutePath(clientCwd) {
-		return ErrScopeUnresolved
-	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
-
 	now := a.clock()
 	a.cleanLocked(now)
-
-	if pinned, ok := a.clientCwds[connectionID]; ok {
-		if pinned.path != clientCwd {
-			return ErrScopeUnresolved
-		}
-		pinned.expiresAt = now.Add(ClientCwdTTL)
-		return nil
+	claim, ok := a.claims[tw.BoundToken]
+	delete(a.claims, tw.BoundToken)
+	a.mu.Unlock()
+	if !ok || !claim.expiresAt.After(now) {
+		return ResolvedScope{}, ErrScopeUnresolved
 	}
-	if len(a.clientCwds) >= BindingCapacity {
-		return ErrScopeUnresolved
+	anchorCopy := wire.BindingAnchor{
+		SessionID: claim.anchor.SessionID, TurnID: claim.anchor.TurnID,
+		ToolUseID: claim.anchor.ToolUseID, AgentID: clonePtr(claim.anchor.AgentID),
 	}
-	a.clientCwds[connectionID] = &mcpPinnedCwd{
-		path:      clientCwd,
-		expiresAt: now.Add(ClientCwdTTL),
-	}
-	return nil
+	return ResolvedScope{
+		Workspace: claim.workspace, Anchor: &anchorCopy, BoundCwd: clonePtr(claim.boundCwd),
+		Mechanism: ScopeExactClaim, HostReport: cloneHostReport(claim.hostReport),
+	}, nil
 }
 
 func (a *BindingAuthority) cleanLocked(now time.Time) {
 	for token, claim := range a.claims {
 		if !claim.expiresAt.After(now) {
 			delete(a.claims, token)
-		}
-	}
-	for connID, pinned := range a.clientCwds {
-		if !pinned.expiresAt.After(now) {
-			delete(a.clientCwds, connID)
 		}
 	}
 }

@@ -9,13 +9,18 @@ import (
 	"sync"
 	"time"
 
+	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/core/security"
 	"evertrace/edge/ipc"
 	"evertrace/edge/wire"
 	"evertrace/hosts/repo"
+	"evertrace/memory/search"
+	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
+	"github.com/google/uuid"
+	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
 )
 
@@ -32,6 +37,8 @@ const (
 	opsJobKindCompact               = "store_compact_v1"
 )
 
+// ExportCASReader is a deprecated zero-implementation compatibility interface kept
+// only until app/web drops its unused casReader field.
 type ExportCASReader interface {
 	ReadProtectedSource(ctx context.Context, rec store.SourceRecord, maxBytes uint64) ([]byte, error)
 }
@@ -43,9 +50,8 @@ type Options struct {
 	ReadAuthority    *repo.ReadAuthority
 	SchedulerPaused  bool
 	RegisteredHosts  []ipc.RegisteredHostInfo
-	SearchBackend    SearchBackend
 	RerankFunc       RerankFunc
-	CASReader        ExportCASReader
+	CASReader        ExportCASReader // Deprecated: unused; kept for app/web/server.go compat.
 	VitalitySyncHook func(store.MemoryVitality)
 	Clock            func() time.Time
 }
@@ -61,10 +67,8 @@ type Service struct {
 	authority        *repo.ReadAuthority
 	schedulerPaused  bool
 	registeredHosts  []ipc.RegisteredHostInfo
-	searchBackend    SearchBackend
-	defaultSearch    SearchBackend
+	retriever        *search.HumanRetriever
 	rerankFunc       RerankFunc
-	casReader        ExportCASReader
 	vitalitySyncHook func(store.MemoryVitality)
 }
 
@@ -96,12 +100,10 @@ func NewService(st *store.Store, opts Options) (*Service, error) {
 		authority:        opts.ReadAuthority,
 		schedulerPaused:  opts.SchedulerPaused,
 		registeredHosts:  hosts,
-		searchBackend:    opts.SearchBackend,
 		rerankFunc:       opts.RerankFunc,
-		casReader:        opts.CASReader,
 		vitalitySyncHook: opts.VitalitySyncHook,
 	}
-	svc.defaultSearch = NewHybridSearchBackend(st, HybridSearchBackendOptions{
+	svc.retriever = NewHybridSearchBackend(st, HybridSearchBackendOptions{
 		ConfigProvider: func() config.Config { return svc.activeConfig().Config() },
 		Clock:          clk,
 	})
@@ -114,19 +116,6 @@ func (s *Service) SetConfig(cfg *config.EffectiveConfig) {
 	}
 	s.mu.Lock()
 	s.cfg = cfg
-	s.mu.Unlock()
-}
-
-func (s *Service) SetConfigManager(mgr *config.Manager) {
-	var admitted *config.EffectiveConfig
-	if mgr != nil {
-		admitted = mgr.Admit()
-	}
-	s.mu.Lock()
-	s.cfgMgr = mgr
-	if admitted != nil {
-		s.cfg = admitted
-	}
 	s.mu.Unlock()
 }
 
@@ -154,15 +143,9 @@ func (s *Service) SetReadAuthority(auth *repo.ReadAuthority) {
 	s.mu.Unlock()
 }
 
-func (s *Service) SetSearchBackend(backend SearchBackend) {
+func (s *Service) SetSearchBackend(retriever *search.HumanRetriever) {
 	s.mu.Lock()
-	s.searchBackend = backend
-	s.mu.Unlock()
-}
-
-func (s *Service) SetRerankFunc(fn RerankFunc) {
-	s.mu.Lock()
-	s.rerankFunc = fn
+	s.retriever = retriever
 	s.mu.Unlock()
 }
 
@@ -306,8 +289,7 @@ func (s *Service) assessBlockedRepositories(ctx context.Context, repoIDs []model
 		return blocked, nil
 	}
 	adapter := &opsStoreGateAdapter{store: s.store, clock: s.clock}
-	auth := s.effectiveAuthority()
-	if auth != nil {
+	if auth := s.effectiveAuthority(); auth != nil {
 		b, toRevoke, err := repo.AssessRepositoryReads(ctx, adapter, repoIDs, auth, nil)
 		if err != nil {
 			return nil, opsMapStoreErr(err)
@@ -319,20 +301,29 @@ func (s *Service) assessBlockedRepositories(ctx context.Context, repoIDs []model
 		}
 		return b, nil
 	}
-	states, err := adapter.LoadRepositoryGateState(ctx, repoIDs)
-	if err != nil {
-		return nil, opsMapStoreErr(err)
+	rawIDs := make([]string, len(repoIDs))
+	for i, id := range repoIDs {
+		rawIDs[i] = id.String()
 	}
 	pol := s.activeConfig().Config().SessionImport
-	for _, id := range repoIDs {
-		st, ok := states[id]
-		if !ok || !repo.RepositoryReadGate(st.Repository, st.Purged) {
-			blocked[id] = struct{}{}
-			continue
+	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		states, err := store.GetRepositoryGateStates(rx, rawIDs)
+		if err != nil {
+			return err
 		}
-		if st.Repository.CurrentPath != "" && !pol.AllowsOptionalWorkspacePath(&st.Repository.CurrentPath) {
-			blocked[id] = struct{}{}
+		for _, id := range repoIDs {
+			st := states[id.String()]
+			if st.Blocked() {
+				blocked[id] = struct{}{}
+				continue
+			}
+			if st.Repository.CurrentPath != "" && !pol.AllowsOptionalWorkspacePath(&st.Repository.CurrentPath) {
+				blocked[id] = struct{}{}
+			}
 		}
+		return nil
+	}); err != nil {
+		return nil, opsMapStoreErr(err)
 	}
 	return blocked, nil
 }
@@ -375,25 +366,17 @@ func (a *opsStoreGateAdapter) LoadRepositoryGateState(
 			}
 			r := st.Repository
 			inst := repo.RepositoryInstance{
-				RepositoryID:       id,
-				RepositoryRevision: uint32(max(r.RepositoryRevision, 1)),
-				CurrentPath:        r.CurrentPath,
-				UserDisabled:       r.UserDisabled,
-				RecordedAtUs:       r.RecordedAtUS,
-				CommonDirFilesystem: &repo.FilesystemIdentity{
-					Device: uint64(r.CommonDirDev),
-					Inode:  uint64(r.CommonDirIno),
-				},
+				RepositoryID:        id,
+				RepositoryRevision:  uint32(max(r.RepositoryRevision, 1)),
+				CurrentPath:         r.CurrentPath,
+				UserDisabled:        r.UserDisabled,
+				RecordedAtUs:        r.RecordedAtUS,
+				CommonDirFilesystem: &repo.FilesystemIdentity{Device: uint64(r.CommonDirDev), Inode: uint64(r.CommonDirIno)},
 			}
 			if r.TrustRevoked {
-				inst.CapabilityState = &repo.RepositoryCapabilityState{
-					TrustRevoked: true,
-				}
+				inst.CapabilityState = &repo.RepositoryCapabilityState{TrustRevoked: true}
 			}
-			out[id] = repo.RepositoryGateState{
-				Repository: inst,
-				Purged:     st.Purged,
-			}
+			out[id] = repo.RepositoryGateState{Repository: inst, Purged: st.Purged}
 		}
 		return nil
 	})
@@ -414,7 +397,7 @@ type opsNoopRollback struct {
 	outcome *ipc.HumanActionResult
 }
 
-func (e *opsNoopRollback) Error() string { return "governance: noop rollback" }
+func (e *opsNoopRollback) Error() string { return "ops: noop rollback" }
 
 func opsMapStoreErr(err error) error {
 	if err == nil {
@@ -461,4 +444,39 @@ func opsLoadDeviceKey(dataDir string) *security.DeviceKey {
 		return nil
 	}
 	return key
+}
+
+func opsQuerySingleInt64(conn *sqlite3.Conn, query string, args ...any) (int64, error) {
+	v, err := sqlite.QuerySingleInt64(conn, query, args...)
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return 0, nil
+	}
+	return v, err
+}
+
+func opsQueryStrings(conn *sqlite3.Conn, query string, args ...any) ([]string, error) {
+	return sqlite.QueryAll(conn, query, func(stmt *sqlite3.Stmt) (string, error) {
+		return stmt.ColumnText(0), nil
+	}, args...)
+}
+
+func opsPtr[T any](v T) *T { return &v }
+
+func opsUint64(v int64) uint64 {
+	if v < 0 {
+		return 0
+	}
+	return uint64(v)
+}
+
+func opsNewUUIDv7() (string, error) {
+	u, err := uuid.NewV7()
+	if err != nil {
+		return "", model.NewError(model.ErrorInternal, "uuid v7 generation failed")
+	}
+	return u.String(), nil
+}
+
+func opsValidWireRef(s string) bool {
+	return len(s) > 0 && len(s) <= opsMaxWireRefBytes && !codec.HasControlRune(s)
 }

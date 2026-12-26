@@ -18,20 +18,16 @@ func JobLane(kind string) (Lane, bool) {
 	switch kind {
 	case JobKindCoreAutomatic:
 		return LaneCritical, true
-
 	case JobKindSessionImport:
 		return LaneImport, true
-
 	case JobKindSemanticSynthesis,
 		JobKindDeepDream,
 		JobKindProcedureDistillation,
 		JobKindSessionSegmentation:
 		return LaneSynthesis, true
-
 	case JobKindQuiescedBackup,
 		JobKindQuiescedBackupVer:
 		return LaneMaintenance, true
-
 	default:
 		return 0, false
 	}
@@ -57,91 +53,69 @@ func SelectJobs(jobs []store.Job, nowUS int64) ([]ScheduledJob, error) {
 			continue
 		}
 		key := jobDedupKey{kind: job.Kind, idempotencyKey: job.IdempotencyKey}
-		if prev, exists := maxGen[key]; !exists || job.TargetGeneration > prev {
+		if prev, ok := maxGen[key]; !ok || job.TargetGeneration > prev {
 			maxGen[key] = job.TargetGeneration
 		}
 	}
 
 	active := make(map[jobDedupKey]store.Job, len(jobs))
 	for _, job := range jobs {
-		if job.State != "queued" {
-			continue
-		}
-		if !IsExecutableJobKind(job.Kind) {
+		if job.State != "queued" || !IsExecutableJobKind(job.Kind) {
 			continue
 		}
 		key := jobDedupKey{kind: job.Kind, idempotencyKey: job.IdempotencyKey}
-		if mg, exists := maxGen[key]; exists && job.TargetGeneration < mg {
+		if job.TargetGeneration < maxGen[key] {
 			continue
 		}
-		if IsSynthesisLLMJobKind(job.Kind) &&
-			job.BackoffUntilUS != nil && *job.BackoffUntilUS > nowUS {
+		if IsSynthesisLLMJobKind(job.Kind) && job.BackoffUntilUS != nil && *job.BackoffUntilUS > nowUS {
 			continue
 		}
 		if existing, exists := active[key]; exists {
 			if existing.TargetGeneration == job.TargetGeneration {
 				return nil, ErrStoreCorrupt
 			}
-			if existing.TargetGeneration > job.TargetGeneration {
-				continue
-			}
+			continue
 		}
 		active[key] = job
 	}
 
 	candidates := make([]ScheduledJob, 0, len(active))
 	for _, job := range active {
-		lane, ok := JobLane(job.Kind)
-		if !ok {
-			continue
+		if lane, ok := JobLane(job.Kind); ok {
+			candidates = append(candidates, ScheduledJob{Lane: lane, Job: job})
 		}
-		candidates = append(candidates, ScheduledJob{Lane: lane, Job: job})
 	}
 
-	slices.SortFunc(candidates, func(left, right ScheduledJob) int {
-		if c := cmp.Compare(left.Lane, right.Lane); c != 0 {
+	slices.SortFunc(candidates, func(a, b ScheduledJob) int {
+		if c := cmp.Compare(a.Lane, b.Lane); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(left.Job.Priority, right.Job.Priority); c != 0 {
+		if c := cmp.Compare(a.Job.Priority, b.Job.Priority); c != 0 {
 			return c
 		}
-		if left.Job.Kind == JobKindSemanticSynthesis && right.Job.Kind == JobKindSemanticSynthesis {
-			if c := cmp.Compare(right.Job.TargetWatermark, left.Job.TargetWatermark); c != 0 {
+		if a.Job.Kind == JobKindSemanticSynthesis && b.Job.Kind == JobKindSemanticSynthesis {
+			if c := cmp.Compare(b.Job.TargetWatermark, a.Job.TargetWatermark); c != 0 {
 				return c
 			}
 		}
-		if c := cmp.Compare(left.Job.IdempotencyKey, right.Job.IdempotencyKey); c != 0 {
+		if c := cmp.Compare(a.Job.IdempotencyKey, b.Job.IdempotencyKey); c != 0 {
 			return c
 		}
-		return cmp.Compare(left.Job.JobID, right.Job.JobID)
+		return cmp.Compare(a.Job.JobID, b.Job.JobID)
 	})
 
-	type synthBucket struct {
-		kind  string
-		queue []ScheduledJob
-	}
 	var (
-		laneCounts      [4]int
-		selected        = make([]ScheduledJob, 0, min(len(candidates), TotalLimit))
-		synthesisBucket = make([]synthBucket, 0, 5)
+		laneCounts [4]int
+		selected   = make([]ScheduledJob, 0, min(len(candidates), TotalLimit))
+		synthOrder = make([]string, 0, 5)
+		synthByKnd = make(map[string][]ScheduledJob, 5)
 	)
-
 	for _, cand := range candidates {
 		if cand.Lane == LaneSynthesis {
-			found := false
-			for i := range synthesisBucket {
-				if synthesisBucket[i].kind == cand.Job.Kind {
-					synthesisBucket[i].queue = append(synthesisBucket[i].queue, cand)
-					found = true
-					break
-				}
+			if _, ok := synthByKnd[cand.Job.Kind]; !ok {
+				synthOrder = append(synthOrder, cand.Job.Kind)
 			}
-			if !found {
-				synthesisBucket = append(synthesisBucket, synthBucket{
-					kind:  cand.Job.Kind,
-					queue: []ScheduledJob{cand},
-				})
-			}
+			synthByKnd[cand.Job.Kind] = append(synthByKnd[cand.Job.Kind], cand)
 			continue
 		}
 		if laneCounts[cand.Lane] >= PerLaneLimit {
@@ -154,37 +128,28 @@ func SelectJobs(jobs []store.Job, nowUS int64) ([]ScheduledJob, error) {
 		}
 	}
 
-	synthesisSelected := make([]ScheduledJob, 0, PerLaneLimit)
-	for len(synthesisSelected) < PerLaneLimit && len(selected)+len(synthesisSelected) < TotalLimit {
+	var serial, parallel []ScheduledJob
+	for len(serial)+len(parallel) < PerLaneLimit && len(selected)+len(serial)+len(parallel) < TotalLimit {
 		progressed := false
-		for i := range synthesisBucket {
-			if len(synthesisSelected) >= PerLaneLimit || len(selected)+len(synthesisSelected) >= TotalLimit {
-				break
-			}
-			if len(synthesisBucket[i].queue) == 0 {
+		for _, k := range synthOrder {
+			q := synthByKnd[k]
+			if len(q) == 0 || len(serial)+len(parallel) >= PerLaneLimit || len(selected)+len(serial)+len(parallel) >= TotalLimit {
 				continue
 			}
-			synthesisSelected = append(synthesisSelected, synthesisBucket[i].queue[0])
-			synthesisBucket[i].queue = synthesisBucket[i].queue[1:]
+			cand := q[0]
+			synthByKnd[k] = q[1:]
+			if IsParallelSynthesisJob(cand.Job) {
+				parallel = append(parallel, cand)
+			} else {
+				serial = append(serial, cand)
+			}
 			progressed = true
 		}
 		if !progressed {
 			break
 		}
 	}
-
-	serial := make([]ScheduledJob, 0, len(synthesisSelected))
-	parallel := make([]ScheduledJob, 0, len(synthesisSelected))
-	for _, cand := range synthesisSelected {
-		if IsParallelSynthesisJob(cand.Job) {
-			parallel = append(parallel, cand)
-		} else {
-			serial = append(serial, cand)
-		}
-	}
-	selected = append(selected, serial...)
-	selected = append(selected, parallel...)
-	return selected, nil
+	return append(append(selected, serial...), parallel...), nil
 }
 
 func FilterSynthesisForCooldown(selected []ScheduledJob, cooldownActive bool) []ScheduledJob {

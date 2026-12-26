@@ -8,6 +8,7 @@ import (
 
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
+	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -385,16 +386,16 @@ func expIsProcedureSupportRepair(
 		repoID      *string
 		payloadJSON string
 	}
-	pr, err := govQueryRow(conn,
+	pr, err := sqlite.QueryOne(conn,
 		`SELECT procedure_id, repository_id, payload_json FROM procedures WHERE revision_id = ?`,
 		func(stmt *sqlite3.Stmt) (parentRow, error) {
 			return parentRow{
 				procID:      stmt.ColumnText(0),
-				repoID:      govNullText(stmt, 1),
+				repoID:      sqlite.ScanNullText(stmt, 1),
 				payloadJSON: stmt.ColumnText(2),
 			}, nil
 		}, parentRev)
-	if errors.Is(err, store.ErrNotFound) {
+	if errors.Is(err, sqlite.ErrNotFound) {
 		return false, nil
 	}
 	if err != nil {
@@ -602,14 +603,14 @@ func expCollectKindSQLDeps(
 			targetID *string
 			baseRev  *string
 		}
-		if cols, err := govQueryRow(conn,
+		if cols, err := sqlite.QueryOne(conn,
 			`SELECT target_id, base_revision_id FROM proposals WHERE proposal_revision_id = ?`,
 			func(stmt *sqlite3.Stmt) (propCols, error) {
-				return propCols{targetID: govNullText(stmt, 0), baseRev: govNullText(stmt, 1)}, nil
+				return propCols{targetID: sqlite.ScanNullText(stmt, 0), baseRev: sqlite.ScanNullText(stmt, 1)}, nil
 			}, obj.RevisionID); err == nil {
 			addPtr(cols.targetID, true)
 			addPtr(cols.baseRev, true)
-		} else if !errors.Is(err, store.ErrNotFound) {
+		} else if !errors.Is(err, sqlite.ErrNotFound) {
 			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
 
@@ -618,14 +619,14 @@ func expCollectKindSQLDeps(
 			atomRev string
 			scRef   string
 		}
-		if cols, err := govQueryRow(conn,
+		if cols, err := sqlite.QueryOne(conn,
 			`SELECT atom_revision_id, support_contract_ref FROM core_memberships WHERE membership_revision_id = ?`,
 			func(stmt *sqlite3.Stmt) (cmCols, error) {
 				return cmCols{atomRev: stmt.ColumnText(0), scRef: stmt.ColumnText(1)}, nil
 			}, obj.RevisionID); err == nil {
 			add(cols.atomRev, true)
 			add(cols.scRef, true)
-		} else if !errors.Is(err, store.ErrNotFound) {
+		} else if !errors.Is(err, sqlite.ErrNotFound) {
 			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
 
@@ -634,10 +635,10 @@ func expCollectKindSQLDeps(
 			epID      *string
 			srcInstID *string
 		}
-		if cols, err := govQueryRow(conn,
+		if cols, err := sqlite.QueryOne(conn,
 			`SELECT episode_id, source_instance_id FROM semantic_digests WHERE semantic_digest_id = ?`,
 			func(stmt *sqlite3.Stmt) (digCols, error) {
-				return digCols{epID: govNullText(stmt, 0), srcInstID: govNullText(stmt, 1)}, nil
+				return digCols{epID: sqlite.ScanNullText(stmt, 0), srcInstID: sqlite.ScanNullText(stmt, 1)}, nil
 			}, obj.ObjectID); err == nil {
 			addPtr(cols.epID, true)
 			if obj.RepositoryID == nil && cols.srcInstID != nil && *cols.srcInstID != "" {
@@ -655,18 +656,18 @@ func expCollectKindSQLDeps(
 					addRepo(sr)
 				}
 			}
-		} else if !errors.Is(err, store.ErrNotFound) {
+		} else if !errors.Is(err, sqlite.ErrNotFound) {
 			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
 
 	case "work_binding":
-		if epID, err := govQueryRow(conn,
+		if epID, err := sqlite.QueryOne(conn,
 			`SELECT episode_id FROM work_bindings WHERE revision_id = ?`,
 			func(stmt *sqlite3.Stmt) (*string, error) {
-				return govNullText(stmt, 0), nil
+				return sqlite.ScanNullText(stmt, 0), nil
 			}, obj.RevisionID); err == nil {
 			addPtr(epID, false)
-		} else if !errors.Is(err, store.ErrNotFound) {
+		} else if !errors.Is(err, sqlite.ErrNotFound) {
 			return expFailure{kind: expFailIO, msg: err.Error()}
 		}
 
@@ -693,10 +694,6 @@ func expCollectKindSQLDeps(
 
 func expLookupCurrentObject(rx *store.ReadTx, ref string) (expObject, error) {
 	return expLookupObject(rx, ref, true)
-}
-
-func expLookupAnyObject(rx *store.ReadTx, ref string) (expObject, error) {
-	return expLookupObject(rx, ref, false)
 }
 
 func expLookupAnyObjectOptional(rx *store.ReadTx, ref string) (expObject, bool, error) {
@@ -884,15 +881,15 @@ func expQueryTableSpec(conn *sqlite3.Conn, spec expTableSpec, ref string, requir
 		Kind:         spec.kind,
 		ObjectID:     objID,
 		RevisionID:   stmt.ColumnText(1),
-		RepositoryID: govNullText(stmt, 3),
-		WorktreeID:   govNullText(stmt, 4),
-		TaskID:       govNullText(stmt, 5),
-		Lifecycle:    govNullText(stmt, 6),
-		Publication:  govNullText(stmt, 7),
-		Support:      govNullText(stmt, 8),
+		RepositoryID: sqlite.ScanNullText(stmt, 3),
+		WorktreeID:   sqlite.ScanNullText(stmt, 4),
+		TaskID:       sqlite.ScanNullText(stmt, 5),
+		Lifecycle:    sqlite.ScanNullText(stmt, 6),
+		Publication:  sqlite.ScanNullText(stmt, 7),
+		Support:      sqlite.ScanNullText(stmt, 8),
 		UpdatedSeq:   stmt.ColumnInt64(9),
 		PayloadJSON:  stmt.ColumnText(10),
-		WorkstreamID: govNullText(stmt, 11),
+		WorkstreamID: sqlite.ScanNullText(stmt, 11),
 	}
 	if spec.checkAmbiguous && stmt.Step() {
 		return expObject{}, false, expFailure{kind: expFailConflict, msg: "ambiguous " + spec.kind + " ref"}

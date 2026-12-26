@@ -16,6 +16,9 @@ import (
 
 func createWALTestDB(t *testing.T, dir string) (string, *sqlite3.Conn) {
 	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatalf("chmod dir: %v", err)
 	}
@@ -25,24 +28,19 @@ func createWALTestDB(t *testing.T, dir string) (string, *sqlite3.Conn) {
 		t.Fatalf("create db: %v", err)
 	}
 	_ = f.Close()
-
 	w, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
 	if err != nil {
 		t.Fatalf("open writer: %v", err)
 	}
-	if err := w.Exec(`
-		PRAGMA journal_mode = WAL;
-		PRAGMA synchronous = FULL;
+	t.Cleanup(func() { _ = w.Close() })
+	if err := w.Exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
 		CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT NOT NULL);
-		INSERT INTO items(id, val) VALUES (1, 'alpha');
-	`); err != nil {
-		w.Close()
+		INSERT INTO items(id, val) VALUES (1, 'alpha');`); err != nil {
 		t.Fatalf("seed db: %v", err)
 	}
 	for _, suffix := range []string{"-wal", "-shm"} {
-		p := dbPath + suffix
-		if _, err := os.Lstat(p); err == nil {
-			_ = os.Chmod(p, 0o600)
+		if _, err := os.Lstat(dbPath + suffix); err == nil {
+			_ = os.Chmod(dbPath+suffix, 0o600)
 		}
 	}
 	return dbPath, w
@@ -50,11 +48,7 @@ func createWALTestDB(t *testing.T, dir string) (string, *sqlite3.Conn) {
 
 func TestOpenReadOnlyAndCheckRegularPrivateDB(t *testing.T) {
 	dbDir := filepath.Join(t.TempDir(), "app")
-	if err := os.MkdirAll(dbDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	dbPath, writer := createWALTestDB(t, dbDir)
-	defer writer.Close()
+	dbPath, _ := createWALTestDB(t, dbDir)
 
 	if err := CheckRegularPrivateDB(filepath.Join(dbDir, "missing.sqlite")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected os.ErrNotExist, got %v", err)
@@ -68,15 +62,11 @@ func TestOpenReadOnlyAndCheckRegularPrivateDB(t *testing.T) {
 		t.Fatalf("OpenReadOnly: %v", err)
 	}
 	defer ro.Close()
-
-	val, err := QueryOne(ro, `SELECT val FROM items WHERE id = 1`, func(s *sqlite3.Stmt) (string, error) {
-		return s.ColumnText(0), nil
-	})
-	if err != nil || val != "alpha" {
+	if val, err := QueryOne(ro, `SELECT val FROM items WHERE id = 1`, func(s *sqlite3.Stmt) (string, error) { return s.ColumnText(0), nil }); err != nil || val != "alpha" {
 		t.Fatalf("QueryOne = (%q, %v), want alpha", val, err)
 	}
 	if err := ro.Exec(`INSERT INTO items(id, val) VALUES (2, 'bad')`); err == nil {
-		t.Fatalf("expected readonly connection to reject INSERT")
+		t.Fatal("expected readonly connection to reject INSERT")
 	}
 
 	linkDB := filepath.Join(dbDir, "link.sqlite")
@@ -103,21 +93,9 @@ func TestOpenReadOnlyAndCheckRegularPrivateDB(t *testing.T) {
 }
 
 func TestPooledROEpochPinningInterruptAndRace(t *testing.T) {
-	dbDir := filepath.Join(t.TempDir(), "app")
-	if err := os.MkdirAll(dbDir, 0o700); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	dbPath, writer := createWALTestDB(t, dbDir)
-	defer writer.Close()
-
+	dbPath, writer := createWALTestDB(t, filepath.Join(t.TempDir(), "app"))
 	var epoch atomic.Uint64
-	pool, err := NewPooledRO(dbPath, ROPoolConfig{
-		Capacity:      4,
-		BusyTimeoutMs: 200,
-		Epoch:         epoch.Load,
-		PinReadTx:     true,
-		SkipPathCheck: true,
-	})
+	pool, err := NewPooledRO(dbPath, ROPoolConfig{Capacity: 4, BusyTimeoutMs: 200, Epoch: epoch.Load, PinReadTx: true, SkipPathCheck: true})
 	if err != nil {
 		t.Fatalf("NewPooledRO: %v", err)
 	}
@@ -144,13 +122,10 @@ func TestPooledROEpochPinningInterruptAndRace(t *testing.T) {
 		t.Fatalf("post-write count=(%d, %v), want 2", n, err)
 	}
 
-	// Interrupted read discards connection cleanly without breaking subsequent reads.
 	cctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
 	defer cancel()
 	intErr := pool.WithConn(cctx, func(conn *sqlite3.Conn) error {
-		return ForEach(conn, `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT sum(x) FROM c`, func(*sqlite3.Stmt) error {
-			return nil
-		})
+		return ForEach(conn, `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c) SELECT sum(x) FROM c`, func(*sqlite3.Stmt) error { return nil })
 	})
 	if !errors.Is(intErr, context.DeadlineExceeded) && !errors.Is(intErr, sqlite3.INTERRUPT) {
 		t.Fatalf("expected deadline/interrupt, got %v", intErr)
@@ -166,8 +141,7 @@ func TestPooledROEpochPinningInterruptAndRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 20 {
-				n, err := queryCount()
-				if err != nil || n < 2 {
+				if n, err := queryCount(); err != nil || n < 2 {
 					errCh <- fmt.Errorf("concurrent count=(%d, %v)", n, err)
 					return
 				}
@@ -188,26 +162,17 @@ func TestMultiPoolLRUAndEvict(t *testing.T) {
 
 	var paths [3]string
 	for i := range 3 {
-		d := filepath.Join(base, fmt.Sprintf("db%d", i))
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		p, w := createWALTestDB(t, d)
-		defer w.Close()
-		paths[i] = p
+		paths[i], _ = createWALTestDB(t, filepath.Join(base, fmt.Sprintf("db%d", i)))
 	}
-
 	p0, err := mp.Get(paths[0])
 	if err != nil {
 		t.Fatalf("Get 0: %v", err)
 	}
-	if _, err := mp.Get(paths[1]); err != nil {
-		t.Fatalf("Get 1: %v", err)
+	for i := 1; i <= 2; i++ {
+		if _, err := mp.Get(paths[i]); err != nil {
+			t.Fatalf("Get %d: %v", i, err)
+		}
 	}
-	if _, err := mp.Get(paths[2]); err != nil {
-		t.Fatalf("Get 2: %v", err)
-	}
-	// p0 was evicted and closed.
 	if err := p0.WithConn(context.Background(), func(*sqlite3.Conn) error { return nil }); !errors.Is(err, ErrPoolClosed) {
 		t.Fatalf("expected ErrPoolClosed on evicted pool, got %v", err)
 	}

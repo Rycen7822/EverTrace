@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"evertrace/core/model"
 	"evertrace/core/security"
@@ -245,7 +243,6 @@ func expStageObject(
 	index int,
 	frontier uint64,
 	obj expObject,
-	casReader ExportCASReader,
 ) error {
 	var prettyBuf bytes.Buffer
 	if err := json.Indent(&prettyBuf, []byte(obj.PayloadJSON), "", "  "); err != nil {
@@ -273,29 +270,6 @@ func expStageObject(
 		doc.WriteByte('\n')
 	}
 
-	if obj.SourceRec != nil && casReader != nil {
-		rawBytes, err := casReader.ReadProtectedSource(ctx, *obj.SourceRec, ExportMaxOutputBytes-stage.bytes)
-		if err != nil {
-			return expFailure{kind: expFailCorrupt, msg: "protected source bytes unavailable"}
-		}
-		if len(rawBytes) > 0 {
-			if expIsPlainUTF8Text(rawBytes) {
-				doc.WriteString("\n## Complete protected source\n\n")
-				for _, line := range strings.Split(string(rawBytes), "\n") {
-					doc.WriteString("    ")
-					doc.WriteString(line)
-					doc.WriteByte('\n')
-				}
-			} else {
-				attachment := fmt.Sprintf("%02d-protected.bin", index)
-				fmt.Fprintf(&doc, "\nComplete protected source bytes: [%s](%s) (%d bytes).\n", attachment, attachment, len(rawBytes))
-				if err := stage.writeFile(ctx, attachment, rawBytes); err != nil {
-					return err
-				}
-			}
-		}
-	}
-
 	mdName := fmt.Sprintf("%02d-object.md", index)
 	return stage.writeFile(ctx, mdName, []byte(doc.String()))
 }
@@ -305,18 +279,6 @@ func expOptStr(s *string) string {
 		return "none"
 	}
 	return *s
-}
-
-func expIsPlainUTF8Text(b []byte) bool {
-	if !utf8.Valid(b) {
-		return false
-	}
-	for _, r := range string(b) {
-		if unicode.IsControl(r) && r != '\n' && r != '\t' && r != '\r' {
-			return false
-		}
-	}
-	return true
 }
 
 type expInspectedDir struct {

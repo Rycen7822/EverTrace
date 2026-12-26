@@ -1,12 +1,8 @@
 package web
 
-import (
-	"embed"
-	"html/template"
-	"io/fs"
-)
+import "embed"
 
-//go:embed static/* templates/*.html
+//go:embed static/* templates/index.html
 var embeddedFS embed.FS
 
 type staticAsset struct {
@@ -15,17 +11,10 @@ type staticAsset struct {
 }
 
 var staticAssets = map[string]staticAsset{
-	"/styles.css":  {embedPath: "static/styles.css", contentType: "text/css"},
-	"/app.js":      {embedPath: "static/app.js", contentType: "text/javascript"},
+	"/":            {embedPath: "templates/index.html", contentType: "text/html; charset=utf-8"},
+	"/styles.css":  {embedPath: "static/styles.css", contentType: "text/css; charset=utf-8"},
+	"/app.js":      {embedPath: "static/app.js", contentType: "text/javascript; charset=utf-8"},
 	"/favicon.svg": {embedPath: "static/favicon.svg", contentType: "image/svg+xml"},
-}
-
-func ParseTemplates() (*template.Template, error) {
-	return parseTemplatesFS(embeddedFS)
-}
-
-func parseTemplatesFS(fsys fs.FS) (*template.Template, error) {
-	return template.New("").Funcs(TemplateFuncs()).ParseFS(fsys, "templates/*.html")
 }
 
 func readStaticAsset(urlPath string) ([]byte, string, bool) {

@@ -1,41 +1,21 @@
 package governance
 
 import (
-	"errors"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
 
 	"evertrace/core/codec"
 	"evertrace/core/model"
-	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
-	"github.com/ncruces/go-sqlite3"
 )
 
-func govForEachRow(conn *sqlite3.Conn, query string, fn func(*sqlite3.Stmt) error, args ...any) error {
-	return sqlite.ForEach(conn, query, fn, args...)
-}
+type noopRollback[T any] struct{ val T }
 
-func govQueryRow[T any](conn *sqlite3.Conn, query string, scan func(*sqlite3.Stmt) (T, error), args ...any) (T, error) {
-	v, err := sqlite.QueryOne(conn, query, scan, args...)
-	if errors.Is(err, sqlite.ErrNotFound) {
-		var zero T
-		return zero, store.ErrNotFound
-	}
-	return v, err
-}
+func (e *noopRollback[T]) Error() string { return "governance: noop rollback" }
 
-func govQueryAll[T any](conn *sqlite3.Conn, query string, scan func(*sqlite3.Stmt) (T, error), args ...any) ([]T, error) {
-	return sqlite.QueryAll(conn, query, scan, args...)
-}
-
-func opsQueryStrings(conn *sqlite3.Conn, query string, args ...any) ([]string, error) {
-	return sqlite.QueryAll(conn, query, func(stmt *sqlite3.Stmt) (string, error) {
-		return stmt.ColumnText(0), nil
-	}, args...)
-}
-
-func govNullText(stmt *sqlite3.Stmt, col int) *string { return sqlite.ScanNullText(stmt, col) }
+func ptr[T any](v T) *T { return &v }
 
 func govDecodeStrict[T any](raw, label string) (T, error) {
 	var out T
@@ -44,8 +24,6 @@ func govDecodeStrict[T any](raw, label string) (T, error) {
 	}
 	return out, nil
 }
-
-func opsPtr[T any](v T) *T { return &v }
 
 func govOptEqual[T comparable](a, b *T) bool {
 	if (a == nil) != (b == nil) {
@@ -85,13 +63,14 @@ func revStrictlySorted[T ~string](vals []T) bool {
 	return true
 }
 
-func revGetFrontier(r store.Reader) (uint64, error) { return store.GetFrontier(r) }
-
-func revIsObjectDeleted(r store.Reader, targetKind, targetID string) (bool, error) {
-	return store.IsObjectDeleted(r, targetKind, targetID)
+func revAuthoringRequestDigest(v any) (string, error) {
+	raw, err := codec.MarshalCanonical(v)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
 }
-
-func revHasFailedJob(r store.Reader) (bool, error) { return store.HasFailedJob(r) }
 
 type govStoreGetter interface {
 	GetAtomByRef(revOrID string) (*store.Atom, error)
@@ -116,24 +95,6 @@ func govStoreReader(r store.Reader) (govStoreGetter, bool) {
 	}
 	g, ok := r.(govStoreGetter)
 	return g, ok
-}
-
-func revFindAuditByRequestID(r store.Reader, requestID string) (*store.GovernanceAuditEvent, error) {
-	g, ok := govStoreReader(r)
-	if !ok {
-		return nil, store.ErrNotFound
-	}
-	return g.GetGovernanceAuditByRequestID(requestID)
-}
-
-func revRecordAudit(
-	tx *store.Tx,
-	requestID, actor, action, targetKind, targetID string,
-	reviewDigest *string,
-	occurredAtUS int64,
-	payload any,
-) (string, bool, error) {
-	return tx.RecordGovernanceAudit(requestID, actor, action, targetKind, targetID, reviewDigest, occurredAtUS, payload)
 }
 
 func revTransitionProcedureTx(

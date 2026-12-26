@@ -26,6 +26,7 @@ import (
 	"evertrace/edge/wire"
 	"evertrace/hosts/repo"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 )
 
 type svcTestEnv struct {
@@ -76,33 +77,21 @@ func newSvcTestEnv(t *testing.T) *svcTestEnv {
 	t.Helper()
 	root := t.TempDir()
 	_ = os.Chmod(root, 0o700)
-	dataDir := filepath.Join(root, "data")
-	codexDir := filepath.Join(root, "codex")
-	repoAPath := filepath.Join(root, "repo-a")
-	repoBPath := filepath.Join(root, "repo-b")
+	dataDir, codexDir := filepath.Join(root, "data"), filepath.Join(root, "codex")
+	repoAPath, repoBPath := filepath.Join(root, "repo-a"), filepath.Join(root, "repo-b")
 	for _, d := range []string{dataDir, codexDir, repoAPath, repoBPath} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
 		_ = os.Chmod(d, 0o700)
 	}
+	writeCodexTrustConfig(t, codexDir, map[string]string{repoAPath: "trusted", repoBPath: "trusted"})
 
-	writeCodexTrustConfig(t, codexDir, map[string]string{
-		repoAPath: "trusted",
-		repoBPath: "trusted",
-	})
-
-	st, err := store.Open(dataDir)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-
+	st := memtest.OpenStore(t, dataDir)
 	key, err := security.NewDeviceKeyStore(filepath.Join(dataDir, "keys")).LoadOrCreate()
 	if err != nil {
 		t.Fatalf("LoadOrCreate key: %v", err)
 	}
-
 	clk := newFakeClock(time.Now().UTC())
 	bindings, err := NewBindingAuthority(key, WithBindingClock(clk.Now))
 	if err != nil {
@@ -111,57 +100,23 @@ func newSvcTestEnv(t *testing.T) *svcTestEnv {
 
 	repoA, wtA := model.NewRepositoryID(), model.NewWorktreeID()
 	repoB, wtB := model.NewRepositoryID(), model.NewWorktreeID()
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		nowUS := clk.Now().UnixMicro()
-		for _, item := range []struct {
-			rid  model.RepositoryID
-			wid  model.WorktreeID
-			path string
-			ino  int64
-		}{
-			{repoA, wtA, repoAPath, 1001},
-			{repoB, wtB, repoBPath, 1002},
-		} {
-			if err := tx.UpsertRepository(store.Repository{
-				RepositoryID: item.rid.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
-				CommonDirDev: 1, CommonDirIno: item.ino, CurrentPath: item.path,
-				RecordedAtUS: nowUS, PayloadJSON: `{"repository_id":"` + item.rid.String() + `"}`,
-			}); err != nil {
-				return err
-			}
-			p := item.path
-			if err := tx.UpsertWorktree(store.Worktree{
-				WorktreeID: item.wid.String(), WorktreeRevision: 1, IsCurrent: true,
-				RepositoryID: item.rid.String(), Kind: "main", Lifecycle: "active",
-				CurrentPath: &p, RecordedAtUS: nowUS, PayloadJSON: `{"worktree_id":"` + item.wid.String() + `"}`,
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("seed repos/worktrees: %v", err)
-	}
+	nowUS := clk.Now().UnixMicro()
+	memtest.SeedRepository(t, st, repoA, repoAPath, 1001, nowUS)
+	memtest.SeedWorktree(t, st, wtA, repoA, repoAPath, nowUS)
+	memtest.SeedRepository(t, st, repoB, repoBPath, 1002, nowUS)
+	memtest.SeedWorktree(t, st, wtB, repoB, repoBPath, nowUS)
 
 	cfg := config.DefaultConfig()
 	svc, err := NewService(ServiceConfig{
-		Store:         st,
-		Bindings:      bindings,
-		Config:        &cfg,
-		DeviceKey:     key,
-		ReadAuthority: repo.NewCurrentConfigAuthority(codexDir, "", ""),
-		Clock:         clk.Now,
+		Store: st, Bindings: bindings, Config: &cfg, DeviceKey: key,
+		ReadAuthority: repo.NewCurrentConfigAuthority(codexDir, "", ""), Clock: clk.Now,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
-
 	return &svcTestEnv{
-		t: t, dataDir: dataDir, codexDir: codexDir,
-		repoAPath: repoAPath, repoBPath: repoBPath,
-		repoA: repoA, wtA: wtA, repoB: repoB, wtB: wtB,
-		st: st, key: key, clk: clk, bindings: bindings, svc: svc,
+		t: t, dataDir: dataDir, codexDir: codexDir, repoAPath: repoAPath, repoBPath: repoBPath,
+		repoA: repoA, wtA: wtA, repoB: repoB, wtB: wtB, st: st, key: key, clk: clk, bindings: bindings, svc: svc,
 	}
 }
 
@@ -443,53 +398,6 @@ func (e *svcTestEnv) seedProcedure(repoID model.RepositoryID, title, queryKeywor
 	return procID, revID
 }
 
-func (e *svcTestEnv) lookupProposalID(propRevID model.RevisionID) model.RevisionProposalID {
-	e.t.Helper()
-	var propID model.RevisionProposalID
-	if err := e.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT proposal_id FROM proposals WHERE proposal_revision_id = ?`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		stmt.BindText(1, propRevID.String())
-		if !stmt.Step() {
-			return errors.New("proposal not found")
-		}
-		propID, err = model.ParseRevisionProposalID(stmt.ColumnText(0))
-		if err != nil {
-			return err
-		}
-		return stmt.Err()
-	}); err != nil {
-		e.t.Fatalf("lookupProposalID(%s): %v", propRevID, err)
-	}
-	return propID
-}
-
-func (e *svcTestEnv) acceptPendingProposal(reviewSvc *governance.ReviewService, currentRevRef string) {
-	e.t.Helper()
-	ctx := context.Background()
-	propRev, err := model.ParseRevisionID(currentRevRef)
-	if err != nil {
-		e.t.Fatal(err)
-	}
-	propID := e.lookupProposalID(propRev)
-	view, err := reviewSvc.ReadProposalReview(ctx, governance.ProposalReviewQuery{
-		ProposalID: propID, ExpectedRevisionID: propRev,
-	})
-	if err != nil || !view.WebAcceptAvailable {
-		e.t.Fatalf("read proposal %s: view=%+v err=%v", propID, view, err)
-	}
-	acc, err := reviewSvc.AcceptProposal(ctx, governance.AcceptProposalReq{
-		RequestID: model.NewRequestID(), ReviewedFrontier: view.Frontier,
-		ProposalID: propID, ExpectedRevisionID: propRev, ExpectedDigest: view.ConfirmationDigest,
-	})
-	if err != nil || acc.Status != governance.ReviewStatusApplied {
-		e.t.Fatalf("accept proposal %s: acc=%+v err=%v", propID, acc, err)
-	}
-}
-
 func (e *svcTestEnv) newReviewSetup() (*governance.ReviewService, *liveReadAuthorizer, config.Config, [32]byte) {
 	cfg, cfgHash := e.svc.configSnapshot()
 	liveAuth := e.svc.buildLiveAuthorizer(ResolvedScope{}, cfg)
@@ -578,19 +486,19 @@ func TestScopeResolutionExactChainAgyIsolationAndShardOverride(t *testing.T) {
 		}
 	}
 
-	for _, tc := range []struct {
-		name, query, cwd string
-	}{
-		{"bound_cwd_no_leak", "beta_exclusive_fact_token", pluginCwd},
-		{"client_cwd_drift_fail_closed", "alpha_exclusive_fact_token", env.repoAPath},
-	} {
-		got := env.mustHandle(Request{
-			ConnectionID: "agy-shared", Action: model.McpActionSearch,
-			Workspace: "@active", Input: tc.query, ClientCwd: tc.cwd,
-		})
-		if got.Status != ipc.McpStatusScopeUnresolved {
-			t.Fatalf("%s expected scope_unresolved, got %+v", tc.name, got)
-		}
+	// Prior BoundCwd must not leak onto subsequent @active calls on pluginCwd.
+	if got := env.mustHandle(Request{
+		ConnectionID: "agy-shared", Action: model.McpActionSearch,
+		Workspace: "@active", Input: "beta_exclusive_fact_token", ClientCwd: pluginCwd,
+	}); got.Status != ipc.McpStatusScopeUnresolved {
+		t.Fatalf("bound_cwd_no_leak expected scope_unresolved, got %+v", got)
+	}
+	// Direct per-call clientCwd works on the same connection over 0600 UDS without pinning.
+	if got := env.mustHandle(Request{
+		ConnectionID: "agy-shared", Action: model.McpActionSearch,
+		Workspace: "@active", Input: "alpha_exclusive_fact_token", ClientCwd: env.repoAPath,
+	}); got.Status != ipc.McpStatusOk || len(got.Items.Evidence) == 0 || got.Scope != env.wtA.String() {
+		t.Fatalf("direct per-call clientCwd on same connection failed: got %+v", got)
 	}
 
 	if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -1179,20 +1087,32 @@ func TestLiveReadAuthorizerNoNestedReadTxDeadlock(t *testing.T) {
 	ctx := context.Background()
 	reviewSvc, _, _, _ := env.newReviewSetup()
 
-	created, err := reviewSvc.CreateAtom(ctx, governance.CreateAtomReq{
-		RequestID: model.NewRequestID(), Scope: model.RepositoryScope(env.repoA), Kind: governance.HumanCreateConstraint,
-		Content: model.WebAtomEdit{
+	obsID := model.SourceObservationIDFromDigest([32]byte{1})
+	draft := model.AtomDraft{
+		Kind: model.AtomKindConstraint, EpistemicStatus: model.EpistemicNotApplicable,
+		Value: model.AtomValue{
 			Text: "Never open a nested WithReadTx inside revCanAccessScope.", Subject: "governance", Predicate: "requires",
+			Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{}, CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
 		},
+		Scope: model.RepositoryScope(env.repoA), ApplicabilityExpr: model.ApplicabilityAlways(),
+		ValidityInterval: model.ValidityInterval{ValidFromUS: 1_000_000},
+		Provenance:       codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceAgentClaimed},
+		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obsID},
+		EvidenceRefs:          codec.NonNilSlice[string]{obsID.String()},
+		SupersedesRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
+	}
+	sub, err := reviewSvc.SubmitProposal(ctx, governance.SubmitProposalRequest{
+		TargetKind: model.ProposalTargetAtom, Operation: model.ProposalOpCreate,
+		Payload: model.ProposalPayload{
+			Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
+		},
+		EvidenceRefs: []string{obsID.String()}, SourceCohortRefs: []string{obsID.String()},
+		Eligibility: model.EligibilityManualRequired, CreatedBy: model.ProposalCreatedByAgent,
 	})
-	if err != nil || created.Status != governance.ReviewStatusApplied {
-		t.Fatalf("CreateAtom failed: res=%+v err=%v", created, err)
+	if err != nil || sub.Proposal == nil {
+		t.Fatalf("SubmitProposal failed: sub=%+v err=%v", sub, err)
 	}
-	propRevID, err := model.ParseRevisionID(created.CurrentRevisionRef)
-	if err != nil {
-		t.Fatal(err)
-	}
-	propID := env.lookupProposalID(propRevID)
+	propID, propRevID := sub.Proposal.ProposalID, sub.Proposal.ProposalRevisionID
 
 	heldReady := make(chan struct{}, 3)
 	releaseHeld := make(chan struct{})
@@ -1290,25 +1210,35 @@ func (e *svcTestEnv) seedAcceptedAtomAndProcedure(reviewSvc *governance.ReviewSe
 	if err != nil || aRes.Status != governance.ReviewStatusApplied {
 		e.t.Fatalf("seed CreateAtom: res=%+v err=%v", aRes, err)
 	}
-	e.acceptPendingProposal(reviewSvc, aRes.CurrentRevisionRef)
 
-	var atomID model.AtomID
-	var atomRev model.RevisionID
-	if err := e.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT atom_id, revision_id FROM atoms WHERE is_current = 1 LIMIT 1`)
-		if err != nil {
-			return err
+	queryOne := func(q string, n int) []string {
+		e.t.Helper()
+		var out []string
+		if err := e.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(q)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			if !stmt.Step() {
+				return errors.New("row missing: " + q)
+			}
+			for i := range n {
+				out = append(out, stmt.ColumnText(i))
+			}
+			return stmt.Err()
+		}); err != nil {
+			e.t.Fatal(err)
 		}
-		defer stmt.Close()
-		if !stmt.Step() {
-			return errors.New("accepted atom missing")
-		}
-		if atomID, err = model.ParseAtomID(stmt.ColumnText(0)); err != nil {
-			return err
-		}
-		atomRev, err = model.ParseRevisionID(stmt.ColumnText(1))
-		return err
-	}); err != nil {
+		return out
+	}
+	aCols := queryOne(`SELECT atom_id, revision_id FROM atoms WHERE is_current = 1 LIMIT 1`, 2)
+	atomID, err := model.ParseAtomID(aCols[0])
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	atomRev, err := model.ParseRevisionID(aCols[1])
+	if err != nil {
 		e.t.Fatal(err)
 	}
 
@@ -1320,21 +1250,9 @@ func (e *svcTestEnv) seedAcceptedAtomAndProcedure(reviewSvc *governance.ReviewSe
 	if err != nil || pRes.Status != governance.ReviewStatusApplied {
 		e.t.Fatalf("seed CreateProcedureSeed: res=%+v err=%v", pRes, err)
 	}
-	e.acceptPendingProposal(reviewSvc, pRes.CurrentRevisionRef)
 
-	var procRev model.RevisionID
-	if err := e.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT revision_id FROM procedures WHERE is_current = 1 LIMIT 1`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		if !stmt.Step() {
-			return errors.New("accepted procedure missing")
-		}
-		procRev, err = model.ParseRevisionID(stmt.ColumnText(0))
-		return err
-	}); err != nil {
+	procRev, err := model.ParseRevisionID(queryOne(`SELECT revision_id FROM procedures WHERE is_current = 1 LIMIT 1`, 1)[0])
+	if err != nil {
 		e.t.Fatal(err)
 	}
 	return atomID, atomRev, procRev

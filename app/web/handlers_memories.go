@@ -11,32 +11,45 @@ import (
 	"evertrace/app/ops"
 	"evertrace/core/codec"
 	"evertrace/core/model"
-	"evertrace/edge/ipc"
 	"evertrace/memory/forgetting"
 	"evertrace/storage/store"
 )
 
-type normalizedScope struct {
+type scopeInput struct {
 	Kind         string `json:"kind"`
 	TaskID       string `json:"task_id,omitempty"`
 	RepositoryID string `json:"repository_id,omitempty"`
 	WorktreeID   string `json:"worktree_id,omitempty"`
 }
 
-func (n normalizedScope) toMap() map[string]any {
-	m := map[string]any{"kind": n.Kind}
+func (n scopeInput) validate(boundary bool) error {
 	switch n.Kind {
+	case "all", "global", "unassigned":
+		if boundary || n.TaskID != "" || n.RepositoryID != "" || n.WorktreeID != "" {
+			return errInvalidInput()
+		}
+		return nil
 	case "task":
-		m["task_id"] = n.TaskID
+		if !validPrefixedID(n.TaskID, "task:") || n.RepositoryID != "" || n.WorktreeID != "" {
+			return errInvalidInput()
+		}
+		return nil
 	case "repository":
-		m["repository_id"] = n.RepositoryID
+		if !validPrefixedID(n.RepositoryID, "repo:") || n.TaskID != "" || n.WorktreeID != "" {
+			return errInvalidInput()
+		}
+		return nil
 	case "worktree":
-		m["worktree_id"] = n.WorktreeID
+		if !validPrefixedID(n.WorktreeID, "wt:") || n.TaskID != "" || n.RepositoryID != "" {
+			return errInvalidInput()
+		}
+		return nil
+	default:
+		return errInvalidInput()
 	}
-	return m
 }
 
-func (n normalizedScope) toGovSelection() ops.MemoryScopeSelection {
+func (n scopeInput) toOpsSelection() ops.MemoryScopeSelection {
 	sel := ops.MemoryScopeSelection{Kind: ops.ScopeSelectionKind(n.Kind)}
 	switch n.Kind {
 	case "task":
@@ -52,88 +65,32 @@ func (n normalizedScope) toGovSelection() ops.MemoryScopeSelection {
 	return sel
 }
 
-func normalizeScopeInput(v any, boundary bool) (normalizedScope, error) {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return normalizedScope{}, errInvalidInput()
-	}
-	kind, ok := m["kind"].(string)
-	if !ok {
-		return normalizedScope{}, errInvalidInput()
-	}
-	if (kind == "all" || kind == "global" || kind == "unassigned") && !boundary && len(m) == 1 {
-		return normalizedScope{Kind: kind}, nil
-	}
-	switch kind {
-	case "task":
-		if !hasExactKeys(m, "kind", "task_id") || !validPrefixedID(m["task_id"], "task:") {
-			return normalizedScope{}, errInvalidInput()
-		}
-		return normalizedScope{Kind: kind, TaskID: m["task_id"].(string)}, nil
-	case "repository":
-		if !hasExactKeys(m, "kind", "repository_id") || !validPrefixedID(m["repository_id"], "repo:") {
-			return normalizedScope{}, errInvalidInput()
-		}
-		return normalizedScope{Kind: kind, RepositoryID: m["repository_id"].(string)}, nil
-	case "worktree":
-		if !hasExactKeys(m, "kind", "worktree_id") || !validPrefixedID(m["worktree_id"], "wt:") {
-			return normalizedScope{}, errInvalidInput()
-		}
-		return normalizedScope{Kind: kind, WorktreeID: m["worktree_id"].(string)}, nil
-	default:
-		return normalizedScope{}, errInvalidInput()
-	}
+type timeRangeInput struct {
+	Basis   string     `json:"basis"`
+	FromUS  *flexInt64 `json:"from_us"`
+	UntilUS *flexInt64 `json:"until_us"`
 }
 
-type normalizedTimeRange struct {
-	Basis   string
-	FromUS  *int64
-	UntilUS *int64
+type timeRangeOut struct {
+	Basis   string  `json:"basis"`
+	FromUS  *string `json:"from_us"`
+	UntilUS *string `json:"until_us"`
 }
 
-func (tr *normalizedTimeRange) present() any {
-	if tr == nil {
-		return nil
-	}
-	var fromStr, untilStr any
-	if tr.FromUS != nil {
-		fromStr = strconv.FormatInt(*tr.FromUS, 10)
-	}
-	if tr.UntilUS != nil {
-		untilStr = strconv.FormatInt(*tr.UntilUS, 10)
-	}
-	return map[string]any{
-		"basis":    tr.Basis,
-		"from_us":  fromStr,
-		"until_us": untilStr,
-	}
-}
-
-func normalizeTimeRangeInput(v any) (*normalizedTimeRange, error) {
-	if v == nil {
-		return nil, nil
-	}
-	m, ok := v.(map[string]any)
-	if !ok || !hasExactKeys(m, "basis", "from_us", "until_us") {
-		return nil, errInvalidInput()
-	}
-	basis, ok := m["basis"].(string)
-	if !ok || (basis != "event" && basis != "recorded") {
-		return nil, errInvalidInput()
-	}
-	fromUS, err := parseSignedMicros(m["from_us"])
-	if err != nil {
-		return nil, err
-	}
-	untilUS, err := parseSignedMicros(m["until_us"])
-	if err != nil {
-		return nil, err
-	}
-	return &normalizedTimeRange{Basis: basis, FromUS: fromUS, UntilUS: untilUS}, nil
+type memoryQueryInput struct {
+	Selection       *scopeInput     `json:"selection,omitempty"`
+	IncludeGlobal   bool            `json:"include_global,omitempty"`
+	Kind            string          `json:"kind,omitempty"`
+	Order           string          `json:"order,omitempty"`
+	EpistemicStatus *string         `json:"epistemic_status,omitempty"`
+	Authority       *string         `json:"authority,omitempty"`
+	AtomLifecycle   *string         `json:"atom_lifecycle,omitempty"`
+	Vitality        *string         `json:"vitality,omitempty"`
+	TimeRange       *timeRangeInput `json:"time_range,omitempty"`
 }
 
 type normalizedMemoryQuery struct {
-	Selection       normalizedScope
+	Selection       scopeInput
 	IncludeGlobal   bool
 	Kind            string
 	Order           string
@@ -141,12 +98,106 @@ type normalizedMemoryQuery struct {
 	Authority       *string
 	AtomLifecycle   *string
 	Vitality        *string
-	TimeRange       *normalizedTimeRange
+	TimeBasis       string
+	FromUS          *int64
+	UntilUS         *int64
 }
 
-func (q normalizedMemoryQuery) present() map[string]any {
+func normalizeMemoryQuery(in *memoryQueryInput) (normalizedMemoryQuery, error) {
+	out := normalizedMemoryQuery{
+		Selection: scopeInput{Kind: "all"},
+		Kind:      "all",
+		Order:     "recorded_newest",
+	}
+	if in == nil {
+		return out, nil
+	}
+	if in.Selection != nil {
+		if err := in.Selection.validate(false); err != nil {
+			return out, err
+		}
+		out.Selection = *in.Selection
+	}
+	out.IncludeGlobal = in.IncludeGlobal
+	if in.Kind != "" {
+		switch in.Kind {
+		case "all", "facts_and_constraints", "methods", "summaries", "references":
+			out.Kind = in.Kind
+		default:
+			return out, errInvalidInput()
+		}
+	}
+	if in.Order != "" {
+		switch in.Order {
+		case "recorded_newest", "recorded_oldest", "event_newest", "event_oldest":
+			out.Order = in.Order
+		default:
+			return out, errInvalidInput()
+		}
+	}
+	if in.EpistemicStatus != nil {
+		if !model.EpistemicStatus(*in.EpistemicStatus).Valid() {
+			return out, errInvalidInput()
+		}
+		out.EpistemicStatus = in.EpistemicStatus
+	}
+	if in.Authority != nil {
+		if !model.AtomAuthority(*in.Authority).Valid() {
+			return out, errInvalidInput()
+		}
+		out.Authority = in.Authority
+	}
+	if in.AtomLifecycle != nil {
+		if !model.AtomLifecycleStatus(*in.AtomLifecycle).Valid() {
+			return out, errInvalidInput()
+		}
+		out.AtomLifecycle = in.AtomLifecycle
+	}
+	if in.Vitality != nil {
+		switch *in.Vitality {
+		case "active", "fading", "dormant":
+			out.Vitality = in.Vitality
+		default:
+			return out, errInvalidInput()
+		}
+	}
+	if in.TimeRange != nil {
+		if in.TimeRange.Basis != "event" && in.TimeRange.Basis != "recorded" {
+			return out, errInvalidInput()
+		}
+		out.TimeBasis = in.TimeRange.Basis
+		if in.TimeRange.FromUS != nil {
+			v := int64(*in.TimeRange.FromUS)
+			out.FromUS = &v
+		}
+		if in.TimeRange.UntilUS != nil {
+			v := int64(*in.TimeRange.UntilUS)
+			out.UntilUS = &v
+		}
+	}
+	return out, nil
+}
+
+func (q normalizedMemoryQuery) hasPostEnrichFilters() bool {
+	return q.EpistemicStatus != nil || q.Authority != nil || q.AtomLifecycle != nil || q.Vitality != nil
+}
+
+func (q normalizedMemoryQuery) toJSON() map[string]any {
+	var tr any
+	if q.TimeBasis != "" {
+		var fromStr, untilStr *string
+		if q.FromUS != nil {
+			s := strconv.FormatInt(*q.FromUS, 10)
+			fromStr = &s
+		}
+		if q.UntilUS != nil {
+			s := strconv.FormatInt(*q.UntilUS, 10)
+			untilStr = &s
+		}
+		tr = timeRangeOut{Basis: q.TimeBasis, FromUS: fromStr, UntilUS: untilStr}
+	}
 	return map[string]any{
-		"selection":        q.Selection.toMap(),
+		"selection":        q.Selection,
 		"include_global":   q.IncludeGlobal,
 		"kind":             q.Kind,
 		"order":            q.Order,
@@ -154,133 +205,52 @@ func (q normalizedMemoryQuery) present() map[string]any {
 		"authority":        q.Authority,
 		"atom_lifecycle":   q.AtomLifecycle,
 		"vitality":         q.Vitality,
-		"time_range":       q.TimeRange.present(),
+		"time_range":       tr,
 	}
 }
 
-func normalizeMemoryQuery(v any) (normalizedMemoryQuery, error) {
-	out := normalizedMemoryQuery{
-		Selection: normalizedScope{Kind: "all"},
-		Kind:      "all",
-		Order:     "recorded_newest",
-	}
-	if v == nil {
-		return out, nil
-	}
-	m, ok := v.(map[string]any)
-	if !ok {
-		return out, errInvalidInput()
-	}
-	if !hasOnlyKeys(m,
-		"selection", "include_global", "kind", "order",
-		"epistemic_status", "authority", "atom_lifecycle", "vitality", "time_range",
-	) {
-		return out, errInvalidInput()
-	}
-	if rawSel, exists := m["selection"]; exists && rawSel != nil {
-		sel, err := normalizeScopeInput(rawSel, false)
-		if err != nil {
-			return out, err
-		}
-		out.Selection = sel
-	}
-	if rawIG, exists := m["include_global"]; exists && rawIG != nil {
-		b, ok := rawIG.(bool)
-		if !ok {
-			return out, errInvalidInput()
-		}
-		out.IncludeGlobal = b
-	}
-	if rawKind, exists := m["kind"]; exists && rawKind != nil {
-		k, ok := rawKind.(string)
-		if !ok {
-			return out, errInvalidInput()
-		}
-		switch k {
-		case "all", "facts_and_constraints", "methods", "summaries", "references":
-			out.Kind = k
-		default:
-			return out, errInvalidInput()
-		}
-	}
-	if rawOrder, exists := m["order"]; exists && rawOrder != nil {
-		o, ok := rawOrder.(string)
-		if !ok {
-			return out, errInvalidInput()
-		}
-		switch o {
-		case "recorded_newest", "recorded_oldest", "event_newest", "event_oldest":
-			out.Order = o
-		default:
-			return out, errInvalidInput()
-		}
-	}
-	if rawEp, exists := m["epistemic_status"]; exists && rawEp != nil {
-		s, ok := rawEp.(string)
-		if !ok || !model.EpistemicStatus(s).Valid() {
-			return out, errInvalidInput()
-		}
-		out.EpistemicStatus = &s
-	}
-	if rawAuth, exists := m["authority"]; exists && rawAuth != nil {
-		s, ok := rawAuth.(string)
-		if !ok || !model.AtomAuthority(s).Valid() {
-			return out, errInvalidInput()
-		}
-		out.Authority = &s
-	}
-	if rawLC, exists := m["atom_lifecycle"]; exists && rawLC != nil {
-		s, ok := rawLC.(string)
-		if !ok || !model.AtomLifecycleStatus(s).Valid() {
-			return out, errInvalidInput()
-		}
-		out.AtomLifecycle = &s
-	}
-	if rawVit, exists := m["vitality"]; exists && rawVit != nil {
-		s, ok := rawVit.(string)
-		if !ok || (s != "active" && s != "fading" && s != "dormant") {
-			return out, errInvalidInput()
-		}
-		out.Vitality = &s
-	}
-	if rawTR, exists := m["time_range"]; exists && rawTR != nil {
-		tr, err := normalizeTimeRangeInput(rawTR)
-		if err != nil {
-			return out, err
-		}
-		out.TimeRange = tr
-	}
-	return out, nil
+type listProposalSummary struct {
+	Status      string `json:"status"`
+	Operation   string `json:"operation"`
+	Eligibility string `json:"eligibility"`
+	TargetKind  string `json:"target_kind"`
 }
 
-type memoryCardRow struct {
-	item             store.MemoryBrowseItem
-	objectKind       string
-	vitalityState    string
-	vitalityReason   string
-	vitalityFadePct  int
-	epistemic        string
-	authority        string
-	lifecycle        string
-	publicationState string
-	preview          cardPreview
-	proposal         *ListProposalSummary
-	subtypeBadge     string
-	scopeRef         string
-	eventTimeUS      int64
+type memoryListItem struct {
+	StableKey        string               `json:"stable_key"`
+	RevisionRef      string               `json:"revision_ref"`
+	ObjectKind       string               `json:"object_kind"`
+	ObjectRef        string               `json:"object_ref"`
+	Muted            bool                 `json:"muted,omitempty"`
+	PillTone         string               `json:"pill_tone"`
+	ExplicitAdd      bool                 `json:"explicit_add,omitempty"`
+	SubtypeBadge     string               `json:"subtype_badge,omitempty"`
+	Proposal         *listProposalSummary `json:"proposal,omitempty"`
+	PublicationState string               `json:"publication_state,omitempty"`
+	Epistemic        string               `json:"epistemic,omitempty"`
+	Authority        string               `json:"authority,omitempty"`
+	Lifecycle        string               `json:"lifecycle,omitempty"`
+	VitalityState    string               `json:"vitality_state,omitempty"`
+	VitalityReason   string               `json:"vitality_reason,omitempty"`
+	VitalityFadePct  int                  `json:"vitality_fade_pct,omitempty"`
+	PreviewState     string               `json:"preview_state"`
+	Title            string               `json:"title,omitempty"`
+	Excerpt          string               `json:"excerpt,omitempty"`
+	ScopeRef         string               `json:"scope_ref,omitempty"`
+	OccurredAtUS     int64                `json:"occurred_at_us,omitempty"`
+	UpdatedSeq       int64                `json:"updated_seq,omitempty"`
+	CreatedLabel     string               `json:"created_label,omitempty"`
 }
 
 type cardPreview struct {
 	State       string
 	Title       string
 	Excerpt     string
-	Origin      string
-	Truncated   bool
 	Badge       string
 	ExplicitAdd bool
 }
 
-func makeCardPreview(title, excerpt, origin, badge string, truncated, explicitAdd bool) cardPreview {
+func makeCardPreview(title, excerpt, badge string, explicitAdd bool) cardPreview {
 	if title != "" {
 		clean := CleanPreviewText(title)
 		clean = strings.ReplaceAll(clean, "；", ", ")
@@ -290,38 +260,17 @@ func makeCardPreview(title, excerpt, origin, badge string, truncated, explicitAd
 	if excerpt != "" {
 		excerpt = CleanPreviewText(excerpt)
 	}
-	t, tCut := TruncateUTF8(title, 512)
-	e, eCut := TruncateUTF8(excerpt, 1024)
-	if origin == "" {
-		origin = "stored_value"
-	}
-	if t == "" && e == "" {
-		origin = "type_fallback"
-	}
-	return cardPreview{
-		State:       "ready",
-		Title:       t,
-		Excerpt:     e,
-		Origin:      origin,
-		Truncated:   truncated || tCut || eCut,
-		Badge:       badge,
-		ExplicitAdd: explicitAdd,
-	}
+	t, _ := TruncateUTF8(title, 512)
+	e, _ := TruncateUTF8(excerpt, 1024)
+	return cardPreview{State: "ready", Title: t, Excerpt: e, Badge: badge, ExplicitAdd: explicitAdd}
 }
 
-func (s *Server) lookupVitality(rx *store.ReadTx, objKind, objID string) (state string, reason string, fadePct int) {
-	if objKind != "atom" && objKind != "procedure" {
+func (s *Server) lookupVitality(rx *store.ReadTx, objKind, objID string) (state, reason string, fadePct int) {
+	if (objKind != "atom" && objKind != "procedure") || rx == nil {
 		return "", "", 0
 	}
-	if rx != nil {
-		mv, err := rx.GetMemoryVitality(objKind, objID)
-		if err == nil && mv != nil {
-			r := ""
-			if mv.DormantReason != nil {
-				r = *mv.DormantReason
-			}
-			return mv.State, r, int(forgetting.FadePenaltyPct(uint16(mv.FadeMultiplierBPS)))
-		}
+	if mv, err := rx.GetMemoryVitality(objKind, objID); err == nil && mv != nil {
+		return mv.State, derefStr(mv.DormantReason), int(forgetting.FadePenaltyPct(uint16(mv.FadeMultiplierBPS)))
 	}
 	return "", "", 0
 }
@@ -332,42 +281,34 @@ func storeKindToObjectKind(k string) string {
 		return "atom_revision"
 	case "procedure":
 		return "procedure_revision"
-	case "core_membership":
-		return "core_membership"
-	case "semantic_digest":
-		return "semantic_digest"
 	case "proposal":
 		return "revision_proposal_revision"
-	case "work_episode":
-		return "work_episode"
 	default:
 		return k
 	}
 }
 
-func pillForObjectKind(objectKind, targetKind string) (label, tone string) {
+func pillToneForKind(objectKind, targetKind string) string {
 	switch objectKind {
-	case "atom_revision":
-		return "记忆", "atom"
 	case "procedure_revision":
-		return "方法", "procedure"
+		return "procedure"
 	case "core_membership":
-		return "核心规则", "rule"
+		return "rule"
 	case "semantic_digest":
-		return "摘要", "digest"
+		return "digest"
 	case "work_episode":
-		return "工作片段", "episode"
+		return "episode"
 	case "revision_proposal_revision":
 		switch targetKind {
 		case "procedure":
-			return "方法提案", "procedure"
+			return "procedure"
 		case "core_membership":
-			return "规则提案", "rule"
+			return "rule"
 		default:
-			return "记忆提案", "atom"
+			return "atom"
 		}
 	default:
-		return TranslateEnum(objectKind), "atom"
+		return "atom"
 	}
 }
 
@@ -376,14 +317,10 @@ func scopeRefFromCols(scopeKind string, taskID, repoID, wtID *string) string {
 		return "global"
 	}
 	var parts []string
-	if taskID != nil && *taskID != "" {
-		parts = append(parts, *taskID)
-	}
-	if repoID != nil && *repoID != "" {
-		parts = append(parts, *repoID)
-	}
-	if wtID != nil && *wtID != "" {
-		parts = append(parts, *wtID)
+	for _, p := range []*string{taskID, repoID, wtID} {
+		if p != nil && *p != "" {
+			parts = append(parts, *p)
+		}
 	}
 	return strings.Join(parts, " · ")
 }
@@ -405,18 +342,9 @@ func buildPreviewForDigest(d model.SemanticDigest, epPhaseLabel, epLocalGoal str
 			break
 		}
 	}
-	origin := "type_fallback"
-	switch d.Status {
-	case model.DigestStatusDeterministicOnly:
-		origin = "digest_deterministic"
-	case model.DigestStatusLLMEnriched:
-		origin = "digest_llm_enriched"
-	case model.DigestStatusRejectedInvalid:
-		origin = "digest_rejected_generation"
-	}
 	title := epPhaseLabel
 	if title == "" && firstDelta != nil {
-		title = HumanDeltaLabel(firstDelta.Label)
+		title = strings.ReplaceAll(strings.TrimSpace(firstDelta.Label), "_", " ")
 	}
 	if title == "" {
 		title = "摘要"
@@ -428,8 +356,8 @@ func buildPreviewForDigest(d model.SemanticDigest, epPhaseLabel, epLocalGoal str
 		excerpt = firstDelta.Value
 	} else if app.Approach != nil {
 		for _, line := range strings.Split(*app.Approach, "\n") {
-			if trimmed := strings.TrimSpace(line); trimmed != "" {
-				excerpt = trimmed
+			if t := strings.TrimSpace(line); t != "" {
+				excerpt = t
 				break
 			}
 		}
@@ -437,104 +365,109 @@ func buildPreviewForDigest(d model.SemanticDigest, epPhaseLabel, epLocalGoal str
 	if excerpt == "" {
 		excerpt = epLocalGoal
 	}
-	return makeCardPreview(title, excerpt, origin, "", false, false)
+	return makeCardPreview(title, excerpt, "", false)
 }
 
 func buildPreviewForProposal(p model.RevisionProposal) cardPreview {
 	switch p.Payload.Kind {
 	case model.ProposalTargetAtom:
-		ap := p.Payload.Atom
-		if ap != nil && ap.Draft != nil {
-			explicitAdd := slices.Contains(ap.Draft.Provenance, model.ProvenanceAgentClaimed)
-			return makeCardPreview(ap.Draft.Value.Subject, ap.Draft.Value.Text, "stored_value", string(ap.Draft.Kind), false, explicitAdd)
+		if ap := p.Payload.Atom; ap != nil {
+			if ap.Draft != nil {
+				explicitAdd := slices.Contains(ap.Draft.Provenance, model.ProvenanceAgentClaimed)
+				return makeCardPreview(ap.Draft.Value.Subject, ap.Draft.Value.Text, string(ap.Draft.Kind), explicitAdd)
+			}
+			if ap.Operation == model.ProposalOpDeprecate {
+				return makeCardPreview("弃用提案", ap.Reason, "", false)
+			}
+			if ap.Operation == model.ProposalOpSplit {
+				return makeCardPreview("拆分提案", "", "", false)
+			}
 		}
-		if ap != nil && ap.Operation == model.ProposalOpDeprecate {
-			return makeCardPreview("弃用提案", ap.Reason, "stored_value", "", false, false)
-		}
-		title := "提案参考"
-		if ap != nil && ap.Operation == model.ProposalOpSplit {
-			title = "拆分提案"
-		}
-		return makeCardPreview(title, "", "type_fallback", "", false, false)
+		return makeCardPreview("提案参考", "", "", false)
 	case model.ProposalTargetProcedure:
-		pp := p.Payload.Procedure
-		if pp != nil && pp.Draft != nil {
-			return makeCardPreview(pp.Draft.Title, pp.Draft.Summary, "stored_value", string(pp.Draft.Kind), false, false)
+		if pp := p.Payload.Procedure; pp != nil {
+			if pp.Draft != nil {
+				return makeCardPreview(pp.Draft.Title, pp.Draft.Summary, string(pp.Draft.Kind), false)
+			}
+			if pp.Operation == model.ProposalOpDeprecate {
+				return makeCardPreview("弃用方法提案", pp.Reason, "", false)
+			}
 		}
-		if pp != nil && pp.Operation == model.ProposalOpDeprecate {
-			return makeCardPreview("弃用方法提案", pp.Reason, "stored_value", "", false, false)
-		}
-		return makeCardPreview("方法提案参考", "", "type_fallback", "", false, false)
+		return makeCardPreview("方法提案参考", "", "", false)
 	case model.ProposalTargetCoreMembership:
-		title := "规则冲突处理提案"
 		if p.Payload.CoreMembership != nil && p.Payload.CoreMembership.Action == model.CoreActionCreate {
-			title = "规则晋升提案"
+			return makeCardPreview("规则晋升提案", "", "", false)
 		}
-		return makeCardPreview(title, "", "type_fallback", "", false, false)
+		return makeCardPreview("规则冲突处理提案", "", "", false)
 	default:
-		return makeCardPreview("", "", "type_fallback", "", false, false)
+		return makeCardPreview("", "", "", false)
 	}
 }
 
-func (s *Server) enrichMemoryItem(rx *store.ReadTx, item store.MemoryBrowseItem) memoryCardRow {
+func (s *Server) enrichMemoryItem(rx *store.ReadTx, item store.MemoryBrowseItem) memoryListItem {
 	objKind := storeKindToObjectKind(item.Kind)
-	row := memoryCardRow{
-		item:        item,
-		objectKind:  objKind,
-		scopeRef:    scopeRefFromCols(item.ScopeKind, item.TaskID, item.RepositoryID, item.WorktreeID),
-		eventTimeUS: item.OccurredAtUS,
+	out := memoryListItem{
+		StableKey:    item.RowID,
+		RevisionRef:  item.RevisionID,
+		ObjectKind:   objKind,
+		ObjectRef:    item.ObjectID,
+		ScopeRef:     scopeRefFromCols(item.ScopeKind, item.TaskID, item.RepositoryID, item.WorktreeID),
+		OccurredAtUS: item.OccurredAtUS,
+		UpdatedSeq:   item.UpdatedSeq,
+		PreviewState: "missing",
 	}
+	if ts := FormatUUID7Time(item.RevisionID, false); ts != "" {
+		out.CreatedLabel = ts
+	} else if item.OccurredAtUS > 0 {
+		out.CreatedLabel = FormatLocalTimeUS(item.OccurredAtUS, false)
+	}
+	var targetKind string
 	switch item.Kind {
 	case "atom":
 		var a model.Atom
-		if err := codec.UnmarshalStrict([]byte(item.PayloadJSON), &a); err == nil {
-			row.epistemic = string(a.EpistemicStatus)
-			row.authority = string(a.Authority)
-			row.lifecycle = string(a.LifecycleStatus)
-			row.subtypeBadge = string(a.Kind)
-			row.preview = makeCardPreview(a.Value.Subject, a.Value.Text, "stored_value", string(a.Kind), false, false)
+		if codec.UnmarshalStrict([]byte(item.PayloadJSON), &a) == nil {
+			out.Epistemic = string(a.EpistemicStatus)
+			out.Authority = string(a.Authority)
+			out.Lifecycle = string(a.LifecycleStatus)
+			out.SubtypeBadge = string(a.Kind)
+			p := makeCardPreview(a.Value.Subject, a.Value.Text, string(a.Kind), false)
+			out.PreviewState, out.Title, out.Excerpt = p.State, p.Title, p.Excerpt
 			if a.Scope.Kind == model.ScopeGlobal {
-				row.scopeRef = "global"
+				out.ScopeRef = "global"
 			}
-		} else {
-			row.preview = cardPreview{State: "missing"}
 		}
-		row.vitalityState, row.vitalityReason, row.vitalityFadePct = s.lookupVitality(rx, "atom", item.ObjectID)
+		out.VitalityState, out.VitalityReason, out.VitalityFadePct = s.lookupVitality(rx, "atom", item.ObjectID)
 	case "procedure":
 		var pr model.ProcedureRevision
-		if err := codec.UnmarshalStrict([]byte(item.PayloadJSON), &pr); err == nil {
-			row.subtypeBadge = string(pr.Draft.Kind)
-			row.preview = makeCardPreview(pr.Draft.Title, pr.Draft.Summary, "stored_value", string(pr.Draft.Kind), false, false)
+		if codec.UnmarshalStrict([]byte(item.PayloadJSON), &pr) == nil {
+			out.SubtypeBadge = string(pr.Draft.Kind)
+			p := makeCardPreview(pr.Draft.Title, pr.Draft.Summary, string(pr.Draft.Kind), false)
+			out.PreviewState, out.Title, out.Excerpt = p.State, p.Title, p.Excerpt
 			if pr.Draft.Scope.Kind == model.ScopeGlobal {
-				row.scopeRef = "global"
+				out.ScopeRef = "global"
 			}
-		} else {
-			row.preview = cardPreview{State: "missing"}
 		}
 		if cur, err := rx.GetCurrentProcedure(item.ObjectID); err == nil && cur != nil {
-			row.publicationState = cur.PublicationState
+			out.PublicationState = cur.PublicationState
 		}
-		row.vitalityState, row.vitalityReason, row.vitalityFadePct = s.lookupVitality(rx, "procedure", item.ObjectID)
+		out.VitalityState, out.VitalityReason, out.VitalityFadePct = s.lookupVitality(rx, "procedure", item.ObjectID)
 	case "core_membership":
 		var cm governance.ReviewCoreMembership
-		if err := codec.UnmarshalStrict([]byte(item.PayloadJSON), &cm); err == nil {
+		if codec.UnmarshalStrict([]byte(item.PayloadJSON), &cm) == nil {
 			if cm.ScopeIdentity.Kind == model.ScopeGlobal {
-				row.scopeRef = "global"
+				out.ScopeRef = "global"
 			}
 			if _, atomObj, err := lookupAtomByRef(rx, cm.AtomRevisionID.String()); err == nil && atomObj != nil {
-				row.epistemic = string(atomObj.EpistemicStatus)
-				row.authority = string(atomObj.Authority)
-				row.lifecycle = string(atomObj.LifecycleStatus)
-				row.preview = makeCardPreview(atomObj.Value.Subject, atomObj.Value.Text, "stored_value", "", false, false)
-			} else {
-				row.preview = cardPreview{State: "missing"}
+				out.Epistemic = string(atomObj.EpistemicStatus)
+				out.Authority = string(atomObj.Authority)
+				out.Lifecycle = string(atomObj.LifecycleStatus)
+				p := makeCardPreview(atomObj.Value.Subject, atomObj.Value.Text, "", false)
+				out.PreviewState, out.Title, out.Excerpt = p.State, p.Title, p.Excerpt
 			}
-		} else {
-			row.preview = cardPreview{State: "missing"}
 		}
 	case "semantic_digest":
 		var d model.SemanticDigest
-		if err := codec.UnmarshalStrict([]byte(item.PayloadJSON), &d); err == nil {
+		if codec.UnmarshalStrict([]byte(item.PayloadJSON), &d) == nil {
 			epLabel, epGoal := "", ""
 			if d.EpisodeRevisionID != nil {
 				if _, ep, err := lookupWorkEpisodeByRef(rx, d.EpisodeRevisionID.String()); err == nil && ep != nil {
@@ -542,122 +475,54 @@ func (s *Server) enrichMemoryItem(rx *store.ReadTx, item store.MemoryBrowseItem)
 					epGoal = ep.PhaseContract.LocalGoal
 				}
 			}
-			row.preview = buildPreviewForDigest(d, epLabel, epGoal)
-		} else {
-			row.preview = cardPreview{State: "missing"}
+			p := buildPreviewForDigest(d, epLabel, epGoal)
+			out.PreviewState, out.Title, out.Excerpt = p.State, p.Title, p.Excerpt
 		}
 	case "proposal":
 		var p model.RevisionProposal
-		if err := codec.UnmarshalStrict([]byte(item.PayloadJSON), &p); err == nil {
-			row.preview = buildPreviewForProposal(p)
-			row.subtypeBadge = row.preview.Badge
-			row.proposal = &ListProposalSummary{
+		if codec.UnmarshalStrict([]byte(item.PayloadJSON), &p) == nil {
+			prev := buildPreviewForProposal(p)
+			out.PreviewState, out.Title, out.Excerpt = prev.State, prev.Title, prev.Excerpt
+			out.SubtypeBadge, out.ExplicitAdd = prev.Badge, prev.ExplicitAdd
+			targetKind = string(p.TargetKind)
+			out.Proposal = &listProposalSummary{
 				Status:      string(p.Status),
 				Operation:   string(p.Operation),
 				Eligibility: string(p.Eligibility),
-				TargetKind:  string(p.TargetKind),
+				TargetKind:  targetKind,
 			}
-		} else {
-			row.preview = cardPreview{State: "missing"}
 		}
 	}
-	return row
+	out.Muted = out.VitalityState == "dormant"
+	out.PillTone = pillToneForKind(objKind, targetKind)
+	return out
 }
 
-func (row memoryCardRow) toListItemView(reason *ReviewReasonView) ListItemView {
-	targetKind := ""
-	if row.proposal != nil {
-		targetKind = row.proposal.TargetKind
-	}
-	pillLabel, pillTone := pillForObjectKind(row.objectKind, targetKind)
-	vitTitle := row.vitalityReason
-	if vitTitle == "" {
-		vitTitle = row.vitalityState
-	}
-	var metaParts []string
-	if row.authority != "" && row.authority != "none" {
-		metaParts = append(metaParts, TranslateEnum(row.authority))
-	}
-	if ts := FormatUUID7Time(row.item.RevisionID, false); ts != "" {
-		metaParts = append(metaParts, ts)
-	} else if row.item.OccurredAtUS > 0 {
-		metaParts = append(metaParts, FormatLocalTimeUS(row.item.OccurredAtUS, false))
-	}
-	if row.scopeRef != "" {
-		metaParts = append(metaParts, row.scopeRef)
-	}
-	if row.item.UpdatedSeq > 0 {
-		metaParts = append(metaParts, "#"+strconv.FormatInt(row.item.UpdatedSeq, 10))
-	}
-	return ListItemView{
-		StableKey:        row.item.RowID,
-		RevisionRef:      row.item.RevisionID,
-		ObjectKind:       row.objectKind,
-		ObjectRef:        row.item.ObjectID,
-		Muted:            row.vitalityState == "dormant",
-		Layer:            MemoryLayer(row.objectKind, targetKind),
-		PillLabel:        pillLabel,
-		PillTone:         pillTone,
-		ExplicitAdd:      row.preview.ExplicitAdd,
-		SubtypeBadge:     row.subtypeBadge,
-		Proposal:         row.proposal,
-		PublicationState: row.publicationState,
-		Epistemic:        row.epistemic,
-		VitalityState:    row.vitalityState,
-		VitalityTitle:    vitTitle,
-		PreviewState:     row.preview.State,
-		PreviewTitle:     row.preview.Title,
-		PreviewExcerpt:   row.preview.Excerpt,
-		FallbackHeading:  TranslateEnum(row.objectKind) + " · " + ShortRef(row.item.ObjectID),
-		ReviewReason:     reason,
-		ScopeRef:         row.scopeRef,
-		MetaLine:         strings.Join(metaParts, " · "),
-	}
-}
-
-func (q normalizedMemoryQuery) hasPostEnrichFilters() bool {
-	return q.EpistemicStatus != nil || q.Authority != nil || q.AtomLifecycle != nil || q.Vitality != nil
-}
-
-func (s *Server) queryRawMemories(
-	rx *store.ReadTx,
-	q normalizedMemoryQuery,
-) (rawItems []store.MemoryBrowseItem, scopeAvailable bool, err error) {
-	scopeAvailable = true
-	if q.Selection.Kind == "repository" {
-		st, stErr := store.LoadRepositoryGateState(rx, q.Selection.RepositoryID)
-		if stErr != nil {
-			return nil, false, stErr
+func (s *Server) queryRawMemories(rx *store.ReadTx, q normalizedMemoryQuery) ([]store.MemoryBrowseItem, bool, error) {
+	switch q.Selection.Kind {
+	case "repository":
+		st, err := store.LoadRepositoryGateState(rx, q.Selection.RepositoryID)
+		if err != nil || st.Blocked() {
+			return nil, false, err
 		}
-		if st.Blocked() {
+	case "worktree":
+		wt, err := rx.GetCurrentWorktree(q.Selection.WorktreeID)
+		if err != nil || wt == nil {
 			return nil, false, nil
 		}
-	} else if q.Selection.Kind == "worktree" {
-		wt, wtErr := rx.GetCurrentWorktree(q.Selection.WorktreeID)
-		if wtErr != nil || wt == nil {
-			return nil, false, nil
+		st, err := store.LoadRepositoryGateState(rx, wt.RepositoryID)
+		if err != nil || st.Blocked() {
+			return nil, false, err
 		}
-		st, stErr := store.LoadRepositoryGateState(rx, wt.RepositoryID)
-		if stErr != nil {
-			return nil, false, stErr
-		}
-		if st.Blocked() {
-			return nil, false, nil
-		}
-	} else if q.Selection.Kind == "task" {
-		ok, tErr := rx.IsTaskReadable(q.Selection.TaskID)
-		if tErr != nil {
-			return nil, false, tErr
-		}
-		if !ok {
-			return nil, false, nil
+	case "task":
+		ok, err := rx.IsTaskReadable(q.Selection.TaskID)
+		if err != nil || !ok {
+			return nil, false, err
 		}
 	}
 
 	var filters []store.MemoryBrowseFilter
 	switch q.Kind {
-	case "all":
-		filters = []store.MemoryBrowseFilter{store.MemoryFilterAll}
 	case "facts_and_constraints":
 		filters = []store.MemoryBrowseFilter{store.MemoryFilterAtoms, store.MemoryFilterCore}
 	case "methods":
@@ -670,6 +535,7 @@ func (s *Server) queryRawMemories(
 		filters = []store.MemoryBrowseFilter{store.MemoryFilterAll}
 	}
 
+	var rawItems []store.MemoryBrowseItem
 	for _, f := range filters {
 		sq := store.MemoryBrowseQuery{
 			Order:         store.MemoryBrowseOrder(q.Order),
@@ -678,12 +544,10 @@ func (s *Server) queryRawMemories(
 			WorktreeID:    q.Selection.WorktreeID,
 			TaskID:        q.Selection.TaskID,
 			IncludeGlobal: q.IncludeGlobal,
+			TimeBasis:     q.TimeBasis,
+			FromTimeUS:    q.FromUS,
+			UntilTimeUS:   q.UntilUS,
 			Limit:         4096,
-		}
-		if q.TimeRange != nil {
-			sq.TimeBasis = q.TimeRange.Basis
-			sq.FromTimeUS = q.TimeRange.FromUS
-			sq.UntilTimeUS = q.TimeRange.UntilUS
 		}
 		items, _, err := rx.ListMemories(sq)
 		if err != nil {
@@ -705,58 +569,13 @@ func (s *Server) queryRawMemories(
 		rawItems = filtered
 	}
 
-	sortMemoryBrowseItems(rawItems, q.Order)
-	return rawItems, scopeAvailable, nil
-}
-
-func (s *Server) enrichMemoryItems(rx *store.ReadTx, rawItems []store.MemoryBrowseItem) []memoryCardRow {
-	rows := make([]memoryCardRow, 0, len(rawItems))
-	for _, it := range rawItems {
-		rows = append(rows, s.enrichMemoryItem(rx, it))
-	}
-	return rows
-}
-
-func (s *Server) filterEnrichedMemories(
-	rx *store.ReadTx,
-	rawItems []store.MemoryBrowseItem,
-	q normalizedMemoryQuery,
-) []memoryCardRow {
-	matched := make([]memoryCardRow, 0, len(rawItems))
-	for _, it := range rawItems {
-		row := s.enrichMemoryItem(rx, it)
-		if q.EpistemicStatus != nil && row.epistemic != *q.EpistemicStatus {
-			continue
-		}
-		if q.Authority != nil && row.authority != *q.Authority {
-			continue
-		}
-		if q.AtomLifecycle != nil && row.lifecycle != *q.AtomLifecycle {
-			continue
-		}
-		if q.Vitality != nil {
-			vit := row.vitalityState
-			if vit == "" && (it.Kind == "atom" || it.Kind == "procedure") {
-				vit = "active"
-			}
-			if vit != *q.Vitality {
-				continue
-			}
-		}
-		matched = append(matched, row)
-	}
-	return matched
-}
-
-func sortMemoryBrowseItems(items []store.MemoryBrowseItem, order string) {
-	sort.Slice(items, func(i, j int) bool {
-		a, b := items[i], items[j]
-		switch order {
+	sort.Slice(rawItems, func(i, j int) bool {
+		a, b := rawItems[i], rawItems[j]
+		switch q.Order {
 		case "recorded_oldest":
 			if a.UpdatedSeq != b.UpdatedSeq {
 				return a.UpdatedSeq < b.UpdatedSeq
 			}
-			return a.RowID < b.RowID
 		case "event_newest":
 			if a.OccurredAtUS != b.OccurredAtUS {
 				return a.OccurredAtUS > b.OccurredAtUS
@@ -764,7 +583,6 @@ func sortMemoryBrowseItems(items []store.MemoryBrowseItem, order string) {
 			if a.UpdatedSeq != b.UpdatedSeq {
 				return a.UpdatedSeq > b.UpdatedSeq
 			}
-			return a.RowID < b.RowID
 		case "event_oldest":
 			if a.OccurredAtUS != b.OccurredAtUS {
 				return a.OccurredAtUS < b.OccurredAtUS
@@ -772,74 +590,48 @@ func sortMemoryBrowseItems(items []store.MemoryBrowseItem, order string) {
 			if a.UpdatedSeq != b.UpdatedSeq {
 				return a.UpdatedSeq < b.UpdatedSeq
 			}
-			return a.RowID < b.RowID
 		default:
 			if a.UpdatedSeq != b.UpdatedSeq {
 				return a.UpdatedSeq > b.UpdatedSeq
 			}
-			return a.RowID < b.RowID
 		}
+		return a.RowID < b.RowID
 	})
+	return rawItems, true, nil
 }
 
-type memoryListCursor struct {
-	Frontier     uint64               `json:"frontier"`
-	DataIdentity ipc.ReadDataIdentity `json:"data_identity"`
-	After        struct {
-		RowID          string `json:"row_id"`
-		SourceEventSeq int64  `json:"source_event_seq"`
-		EventTimeUS    int64  `json:"event_time_us"`
-	} `json:"after"`
+type readListReq struct {
+	Kind  string            `json:"kind"`
+	Query *memoryQueryInput `json:"query,omitempty"`
+	After *string           `json:"after,omitempty"`
+	Limit int               `json:"limit,omitempty"`
 }
 
-func (s *Server) handleReadList(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasOnlyKeys(payload, "kind", "query", "after", "expected_frontier") {
+func (s *Server) handleReadList(ctx context.Context, raw []byte) (any, error) {
+	req, err := decodeStrictStruct[readListReq](raw)
+	if err != nil {
+		return nil, err
+	}
+	limit, err := clampLimit(req.Limit, 32, 64)
+	if err != nil {
+		return nil, err
+	}
+	q, err := normalizeMemoryQuery(req.Query)
+	if err != nil {
+		return nil, err
+	}
+	afterKey := derefStr(req.After)
+	if req.After != nil && !validRef(afterKey) {
 		return nil, errInvalidInput()
 	}
-	expectedFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
-	if err != nil {
-		return nil, err
-	}
-	q, err := normalizeMemoryQuery(payload["query"])
-	if err != nil {
-		return nil, err
-	}
 
-	var cursor *memoryListCursor
-	if hasAfter {
-		var c memoryListCursor
-		if err := codec.UnmarshalStrict([]byte(afterStr), &c); err != nil || c.After.RowID == "" {
-			return nil, errInvalidInput()
-		}
-		cursor = &c
-	}
-
-	state, err := s.readCurrentState(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if cursor != nil {
-		conflict, cErr := checkCursorState(state, cursor.DataIdentity, cursor.Frontier, cursorFrontierExact, expectedFrontier)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if conflict {
-			return map[string]any{"conflict": true}, nil
-		}
-	}
-	if expectedFrontier != nil && *expectedFrontier > state.Frontier {
-		return map[string]any{"conflict": true}, nil
-	}
-
-	const pageLimit = 32
 	var (
+		frontier       uint64
 		totalCount     int64
 		matchingCount  int64
-		rem            []memoryCardRow
-		hasMore        bool
-		cursorConflict bool
 		scopeAvailable bool
-		frontier       uint64
+		items          []memoryListItem
+		nextCursor     *string
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
@@ -856,101 +648,91 @@ func (s *Server) handleReadList(ctx context.Context, payload map[string]any) (an
 
 		if !q.hasPostEnrichFilters() {
 			matchingCount = totalCount
-			startIdx := 0
-			if cursor != nil {
+			start := 0
+			if afterKey != "" {
 				found := false
 				for i, it := range rawItems {
-					if it.RowID == cursor.After.RowID && it.UpdatedSeq == cursor.After.SourceEventSeq {
-						startIdx = i + 1
+					if it.RowID == afterKey {
+						start = i + 1
 						found = true
 						break
 					}
 				}
 				if !found {
-					cursorConflict = true
-					return nil
+					return errInvalidInput()
 				}
 			}
-			remRaw := rawItems[startIdx:]
-			hasMore = len(remRaw) > pageLimit
-			if hasMore {
-				remRaw = remRaw[:pageLimit]
+			rem := rawItems[start:]
+			if len(rem) > limit {
+				rem = rem[:limit]
+				c := rem[len(rem)-1].RowID
+				nextCursor = &c
 			}
-			rem = s.enrichMemoryItems(rx, remRaw)
+			items = make([]memoryListItem, 0, len(rem))
+			for _, it := range rem {
+				items = append(items, s.enrichMemoryItem(rx, it))
+			}
 			return nil
 		}
 
-		matched := s.filterEnrichedMemories(rx, rawItems, q)
+		matched := make([]memoryListItem, 0, len(rawItems))
+		for _, it := range rawItems {
+			row := s.enrichMemoryItem(rx, it)
+			if q.EpistemicStatus != nil && row.Epistemic != *q.EpistemicStatus {
+				continue
+			}
+			if q.Authority != nil && row.Authority != *q.Authority {
+				continue
+			}
+			if q.AtomLifecycle != nil && row.Lifecycle != *q.AtomLifecycle {
+				continue
+			}
+			if q.Vitality != nil {
+				vit := row.VitalityState
+				if vit == "" && (it.Kind == "atom" || it.Kind == "procedure") {
+					vit = "active"
+				}
+				if vit != *q.Vitality {
+					continue
+				}
+			}
+			matched = append(matched, row)
+		}
 		matchingCount = int64(len(matched))
-		startIdx := 0
-		if cursor != nil {
+		start := 0
+		if afterKey != "" {
 			found := false
 			for i, row := range matched {
-				if row.item.RowID == cursor.After.RowID && row.item.UpdatedSeq == cursor.After.SourceEventSeq {
-					startIdx = i + 1
+				if row.StableKey == afterKey {
+					start = i + 1
 					found = true
 					break
 				}
 			}
 			if !found {
-				cursorConflict = true
-				return nil
+				return errInvalidInput()
 			}
 		}
-		rem = matched[startIdx:]
-		hasMore = len(rem) > pageLimit
-		if hasMore {
-			rem = rem[:pageLimit]
+		rem := matched[start:]
+		if len(rem) > limit {
+			rem = rem[:limit]
+			c := rem[len(rem)-1].StableKey
+			nextCursor = &c
 		}
+		items = rem
 		return nil
 	}); err != nil {
 		return nil, err
 	}
-	if cursorConflict {
-		return map[string]any{"conflict": true}, nil
-	}
-
-	viewItems := make([]ListItemView, 0, len(rem))
-	for _, r := range rem {
-		viewItems = append(viewItems, r.toListItemView(nil))
-	}
-
-	emptyMsg := "当前范围暂无已沉淀的长期记忆（片段摘要请在「来源」或「最近」中查看，待确认提炼项会在「审核」中出现）。"
-	if !scopeAvailable {
-		emptyMsg = "所选范围不存在或当前不可用。"
-	} else if totalCount > 0 {
-		emptyMsg = "当前筛选条件下没有匹配记录，可尝试清空筛选条件。"
-	}
-
-	htmlStr, err := s.renderTemplate("list.html", ListData{
-		Items:        viewItems,
-		EmptyMessage: emptyMsg,
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	var nextCursor any
-	if hasMore && len(rem) > 0 {
-		last := rem[len(rem)-1]
-		nc := memoryListCursor{Frontier: frontier, DataIdentity: state.DataIdentity}
-		nc.After.RowID = last.item.RowID
-		nc.After.SourceEventSeq = last.item.UpdatedSeq
-		nc.After.EventTimeUS = last.eventTimeUS
-		nextCursor = marshalCursorJSON(nc)
-	}
 
 	return map[string]any{
-		"html":                   htmlStr,
-		"frontier":               strconv.FormatUint(frontier, 10),
-		"next_cursor":            nextCursor,
-		"count":                  len(viewItems),
-		"degraded":               false,
-		"query":                  q.present(),
-		"total_count":            strconv.FormatInt(totalCount, 10),
-		"matching_count":         strconv.FormatInt(matchingCount, 10),
-		"scope_available":        scopeAvailable,
-		"counts_complete":        true,
-		"unresolved_scope_count": "0",
+		"items":           items,
+		"frontier":        strconv.FormatUint(frontier, 10),
+		"next_cursor":     nextCursor,
+		"count":           len(items),
+		"query":           q.toJSON(),
+		"total_count":     strconv.FormatInt(totalCount, 10),
+		"matching_count":  strconv.FormatInt(matchingCount, 10),
+		"scope_available": scopeAvailable,
 	}, nil
 }

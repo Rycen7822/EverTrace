@@ -161,16 +161,7 @@ func (s *Scheduler) executeQuiescedBackupJob(ctx context.Context, job store.Job,
 		return Progress{Completed: 1}, nil
 	}
 	resultRef := res.JobID
-	_ = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		live, err := tx.GetJob(job.JobID)
-		if err != nil {
-			return nil
-		}
-		term := store.MakeTerminalJob(*live, "succeeded", "succeeded", "completed", &resultRef, nil)
-		term.OccurredAtUS = s.clock.NowUS()
-		term.UpdatedSeq = tx.Seq()
-		return tx.UpsertJob(term)
-	})
+	_ = s.finishJobWithRef(ctx, job, "succeeded", "completed", &resultRef, nil, s.clock.NowUS())
 	return Progress{Completed: 1}, nil
 }
 

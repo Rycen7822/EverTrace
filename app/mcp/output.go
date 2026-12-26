@@ -13,17 +13,12 @@ import (
 )
 
 const (
-	EnvelopeSchemaVersion uint32 = 1
-
-	SearchHardBytes = 4_800
-
-	GetHardBytes = 9_600
-
-	AddOrganizeTargetBytes = 2_400
-
-	NextRefLimit = 8
-
-	maxPreTrimNextRefs = 32
+	EnvelopeSchemaVersion  uint32 = 1
+	SearchHardBytes               = 4_800
+	GetHardBytes                  = 9_600
+	AddOrganizeTargetBytes        = 2_400
+	NextRefLimit                  = 8
+	maxPreTrimNextRefs            = 32
 )
 
 func PresentResult(envelope *ipc.McpResultEnvelope, action model.McpAction, targetBytes int) {
@@ -35,6 +30,8 @@ func PresentResult(envelope *ipc.McpResultEnvelope, action model.McpAction, targ
 	BoundResult(envelope, action, targetBytes)
 }
 
+// BoundResult packs envelope items and metadata into budget/hardBytes using
+// single-pass incremental byte tracking rather than O(N^2) full re-marshaling.
 func BoundResult(envelope *ipc.McpResultEnvelope, action model.McpAction, targetBytes int) {
 	if envelope == nil {
 		return
@@ -45,300 +42,297 @@ func BoundResult(envelope *ipc.McpResultEnvelope, action model.McpAction, target
 	if action == model.McpActionGet {
 		hardBytes = GetHardBytes
 	}
-	if targetBytes < 0 {
-		targetBytes = 0
-	}
+	targetBytes = max(targetBytes, 0)
 	budget := min(targetBytes, hardBytes)
+	procBudget := budget
+	if targetBytes == 0 {
+		procBudget = hardBytes
+	}
 
-	for envelopeBytes(envelope) > budget {
-		omitted := action == model.McpActionSearch && omitLowerSourceQuote(envelope)
-		if !omitted && !trimOneItem(envelope, action) {
+	cur := canonicalBytes(envelope)
+	if cur <= budget && len(envelope.NextRefs) <= NextRefLimit {
+		return
+	}
+
+	// Pass 1: for search, omit lower evidence_surface quotes first (preserving top quote).
+	if action == model.McpActionSearch && cur > budget {
+		ev, surfCount := envelope.Items.Evidence, 0
+		for _, it := range ev {
+			if it.Kind == "evidence_surface" {
+				surfCount++
+			}
+		}
+		for i := len(ev) - 1; i >= 0 && cur > budget && surfCount >= 2; i-- {
+			if ev[i].Kind != "evidence_surface" || ev[i].ObjectRevisionRef == nil || *ev[i].ObjectRevisionRef == "" {
+				continue
+			}
+			ref := *ev[i].ObjectRevisionRef
+			cur -= removedElemBytes(ev[i], len(ev))
+			ev = append(ev[:i], ev[i+1:]...)
+			surfCount--
+			cur += prependNextRef(envelope, ref, false)
+			markSearchOmitted(envelope)
+		}
+		envelope.Items.Evidence = ev
+	}
+
+	// Pass 2: trim/drop non-procedure partitions from lowest to highest priority.
+	for _, part := range []*codec.NonNilSlice[ipc.McpItem]{
+		&envelope.Items.Evidence, &envelope.Items.Warnings, &envelope.Items.NormativeConstraints,
+	} {
+		if cur <= budget {
 			break
 		}
-		if action == model.McpActionSearch {
-			markSearchOmitted(envelope)
-		} else {
-			envelope.Truncated = true
-		}
+		cur = trimPartition(envelope, part, action, cur, budget, action == model.McpActionSearch, true)
 	}
 
+	// Pass 3: cap NextRefs at 8 and aggregate metadata if still above hardBytes.
 	if len(envelope.NextRefs) > NextRefLimit {
-		omitted := len(envelope.NextRefs) - NextRefLimit
+		envelope.Warnings = append(envelope.Warnings, fmt.Sprintf("next_refs_omitted:%d", len(envelope.NextRefs)-NextRefLimit))
 		envelope.NextRefs = envelope.NextRefs[:NextRefLimit]
-		envelope.Warnings = append(envelope.Warnings, fmt.Sprintf("next_refs_omitted:%d", omitted))
 		envelope.Truncated = true
 	}
-
-	if len(envelope.Warnings) > 0 && envelopeBytes(envelope) > hardBytes {
-		omitted := len(envelope.Warnings)
-		envelope.Warnings = codec.NonNilSlice[string]{fmt.Sprintf("warnings_aggregated:%d", omitted)}
+	cur = canonicalBytes(envelope)
+	if cur > hardBytes && len(envelope.Warnings) > 0 {
+		envelope.Warnings = codec.NonNilSlice[string]{fmt.Sprintf("warnings_aggregated:%d", len(envelope.Warnings))}
 		envelope.Truncated = true
+		cur = canonicalBytes(envelope)
 	}
-
-	if envelopeBytes(envelope) > hardBytes {
+	if cur > hardBytes && len(envelope.NextRefs) > 1 {
 		omitted := 0
-		for envelopeBytes(envelope) > hardBytes && len(envelope.NextRefs) > 1 {
-			longestIdx := 0
+		for cur > hardBytes && len(envelope.NextRefs) > 1 {
+			longest := 0
 			for i := 1; i < len(envelope.NextRefs); i++ {
-				if len(envelope.NextRefs[i]) > len(envelope.NextRefs[longestIdx]) {
-					longestIdx = i
+				if len(envelope.NextRefs[i]) > len(envelope.NextRefs[longest]) {
+					longest = i
 				}
 			}
-			envelope.NextRefs = append(envelope.NextRefs[:longestIdx], envelope.NextRefs[longestIdx+1:]...)
+			cur -= removedElemBytes(envelope.NextRefs[longest], len(envelope.NextRefs))
+			envelope.NextRefs = append(envelope.NextRefs[:longest], envelope.NextRefs[longest+1:]...)
 			omitted++
 		}
 		if omitted > 0 {
 			envelope.Warnings = append(envelope.Warnings, fmt.Sprintf("next_refs_aggregated:%d", omitted))
 			envelope.Truncated = true
+			cur = canonicalBytes(envelope)
 		}
 	}
-
-	if envelopeBytes(envelope) > hardBytes && envelope.AuditRef != nil {
+	if cur > hardBytes && envelope.AuditRef != nil {
 		envelope.AuditRef = nil
 		envelope.Warnings = append(envelope.Warnings, "audit_ref_omitted")
 		envelope.Truncated = true
+		cur = canonicalBytes(envelope)
 	}
 
-	procBudget := budget
-	if targetBytes == 0 {
-		procBudget = hardBytes
-	}
-	if len(envelope.Items.Procedures) > 0 {
-		for i := len(envelope.Items.Procedures) - 1; i >= 0; i-- {
-			if envelopeBytes(envelope) <= procBudget {
-				continue
-			}
-			if procedure.CompactProcedureCard(&envelope.Items.Procedures[i]) {
-				prependNextRef(envelope, procedureCardRef(envelope.Items.Procedures[i]))
+	// Pass 4: compact procedure cards before dropping them against procBudget.
+	if procs := envelope.Items.Procedures; len(procs) > 0 && cur > procBudget {
+		for i := len(procs) - 1; i >= 0 && cur > procBudget; i-- {
+			oldSz := canonicalBytes(procs[i])
+			if procedure.CompactProcedureCard(&procs[i]) {
+				cur += canonicalBytes(procs[i]) - oldSz + prependNextRef(envelope, itemRef(procs[i], true), true)
 				markSearchOmitted(envelope)
 			}
 		}
-	}
-
-	for len(envelope.Items.Procedures) > 0 {
-		curBytes := envelopeBytes(envelope)
-		dropIdx := selectProcedureToDrop(envelope.Items.Procedures, curBytes, procBudget)
-		if dropIdx < 0 {
-			break
+		for i := len(procs) - 1; i >= 0 && cur > procBudget; i-- {
+			if canonicalBytes(procs[i]) > procBudget {
+				card := procs[i]
+				cur -= removedElemBytes(card, len(procs))
+				procs = append(procs[:i], procs[i+1:]...)
+				cur += prependNextRef(envelope, itemRef(card, true), true)
+				markSearchOmitted(envelope)
+			}
 		}
-		card := envelope.Items.Procedures[dropIdx]
-		envelope.Items.Procedures = append(envelope.Items.Procedures[:dropIdx], envelope.Items.Procedures[dropIdx+1:]...)
-		prependNextRef(envelope, procedureCardRef(card))
-		markSearchOmitted(envelope)
+		for len(procs) > 0 && cur > procBudget {
+			last := procs[len(procs)-1]
+			cur -= removedElemBytes(last, len(procs))
+			procs = procs[:len(procs)-1]
+			cur += prependNextRef(envelope, itemRef(last, true), true)
+			markSearchOmitted(envelope)
+		}
+		envelope.Items.Procedures = procs
 	}
 
-	if envelopeBytes(envelope) > hardBytes {
+	// Pass 5: final exact canonical-byte safety check & hard fallback.
+	if cur = canonicalBytes(envelope); cur > hardBytes {
 		envelope.Warnings = codec.NonNilSlice[string]{"output_hard_truncated"}
 		envelope.NextRefs = codec.NonNilSlice[string]{}
 		envelope.AuditRef = nil
 		envelope.Truncated = true
+		cur = canonicalBytes(envelope)
 	}
-
-	if envelopeBytes(envelope) > hardBytes {
+	if cur > hardBytes {
 		envelope.Scope = "scope_omitted"
 		envelope.Truncated = true
+		cur = canonicalBytes(envelope)
 	}
+	for _, part := range []*codec.NonNilSlice[ipc.McpItem]{
+		&envelope.Items.Evidence, &envelope.Items.Warnings, &envelope.Items.NormativeConstraints, &envelope.Items.Procedures,
+	} {
+		if cur <= hardBytes {
+			break
+		}
+		cur = trimPartition(envelope, part, action, cur, hardBytes, false, false)
+	}
+}
 
-	for envelopeBytes(envelope) > hardBytes && forceTrimAnyItem(envelope) {
-		envelope.Truncated = true
-		if action == model.McpActionSearch {
-			markSearchOmitted(envelope)
+func trimPartition(
+	env *ipc.McpResultEnvelope,
+	part *codec.NonNilSlice[ipc.McpItem],
+	action model.McpAction,
+	cur, limit int,
+	skipSurface, recordRefs bool,
+) int {
+	items := *part
+	for i := len(items) - 1; i >= 0 && cur > limit; i-- {
+		if skipSurface && items[i].Kind == "evidence_surface" {
+			continue
+		}
+		if items[i].Text != nil && len(*items[i].Text) > 0 {
+			if saved, ok := fitItemText(&items[i], canonicalBytes(items[i]), cur-limit); ok {
+				cur -= saved
+				if recordRefs && action == model.McpActionSearch {
+					cur += appendNextRef(&env.NextRefs, itemRef(items[i], true))
+				}
+				markTrimmed(env, action)
+				continue
+			}
+		}
+		removed := items[i]
+		cur -= removedElemBytes(removed, len(items))
+		items = append(items[:i], items[i+1:]...)
+		if recordRefs {
+			cur += appendNextRef(&env.NextRefs, itemRef(removed, action == model.McpActionSearch))
+		}
+		markTrimmed(env, action)
+	}
+	*part = items
+	return cur
+}
+
+func fitItemText(item *ipc.McpItem, oldSz, excess int) (int, bool) {
+	orig, empty := *item.Text, ""
+	item.Text = &empty
+	emptySz := canonicalBytes(*item)
+	if oldSz-emptySz < excess {
+		item.Text = &orig
+		return 0, false
+	}
+	lo, hi := 0, len(orig)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		for mid > 0 && !utf8.RuneStart(orig[mid]) {
+			mid--
+		}
+		if mid == lo {
+			break
+		}
+		cand := orig[:mid]
+		item.Text = &cand
+		if oldSz-canonicalBytes(*item) >= excess {
+			lo = mid
+		} else {
+			hi = mid - 1
 		}
 	}
+	trunc := orig[:lo]
+	item.Text = &trunc
+	if newSz := canonicalBytes(*item); oldSz-newSz >= excess {
+		return oldSz - newSz, true
+	}
+	item.Text = &empty
+	return oldSz - emptySz, true
 }
 
-func EnvelopeBytes(envelope *ipc.McpResultEnvelope) int {
-	return envelopeBytes(envelope)
-}
+func EnvelopeBytes(envelope *ipc.McpResultEnvelope) int { return canonicalBytes(envelope) }
 
-func envelopeBytes(envelope *ipc.McpResultEnvelope) int {
-	b, err := codec.MarshalCanonical(envelope)
+func canonicalBytes(v any) int {
+	b, err := codec.MarshalCanonical(v)
 	if err != nil {
 		return math.MaxInt
 	}
 	return len(b)
 }
 
+func removedElemBytes(elem any, sliceLen int) int {
+	if sliceLen > 1 {
+		return canonicalBytes(elem) + 1
+	}
+	return canonicalBytes(elem)
+}
+
 func normalizeEnvelopeSlices(env *ipc.McpResultEnvelope) {
-	if env.Items.NormativeConstraints == nil {
-		env.Items.NormativeConstraints = codec.NonNilSlice[ipc.McpItem]{}
-	}
-	if env.Items.Procedures == nil {
-		env.Items.Procedures = codec.NonNilSlice[ipc.McpItem]{}
-	}
-	if env.Items.Evidence == nil {
-		env.Items.Evidence = codec.NonNilSlice[ipc.McpItem]{}
-	}
-	if env.Items.Warnings == nil {
-		env.Items.Warnings = codec.NonNilSlice[ipc.McpItem]{}
-	}
-	if env.Warnings == nil {
-		env.Warnings = codec.NonNilSlice[string]{}
-	}
-	if env.NextRefs == nil {
-		env.NextRefs = codec.NonNilSlice[string]{}
-	}
-}
-
-func omitLowerSourceQuote(envelope *ipc.McpResultEnvelope) bool {
-	lastIdx := -1
-	count := 0
-	for i := len(envelope.Items.Evidence) - 1; i >= 0; i-- {
-		if envelope.Items.Evidence[i].Kind == "evidence_surface" {
-			if lastIdx < 0 {
-				lastIdx = i
-			}
-			count++
+	for _, p := range []*codec.NonNilSlice[ipc.McpItem]{
+		&env.Items.NormativeConstraints, &env.Items.Procedures, &env.Items.Evidence, &env.Items.Warnings,
+	} {
+		if *p == nil {
+			*p = codec.NonNilSlice[ipc.McpItem]{}
 		}
 	}
-	if lastIdx < 0 || count < 2 {
-		return false
-	}
-	item := envelope.Items.Evidence[lastIdx]
-	if item.ObjectRevisionRef == nil || *item.ObjectRevisionRef == "" {
-		return false
-	}
-	ref := *item.ObjectRevisionRef
-	envelope.Items.Evidence = append(envelope.Items.Evidence[:lastIdx], envelope.Items.Evidence[lastIdx+1:]...)
-	prependNextRefUncapped(envelope, ref)
-	return true
-}
-
-func trimOneItem(envelope *ipc.McpResultEnvelope, action model.McpAction) bool {
-	trimmable := func(item ipc.McpItem) bool {
-		return action != model.McpActionSearch || item.Kind != "evidence_surface"
-	}
-	partitions := []*codec.NonNilSlice[ipc.McpItem]{
-		&envelope.Items.Evidence,
-		&envelope.Items.Warnings,
-		&envelope.Items.NormativeConstraints,
-	}
-	for _, part := range partitions {
-		items := *part
-		for i := len(items) - 1; i >= 0; i-- {
-			if !trimmable(items[i]) {
-				continue
-			}
-			if items[i].Text != nil && len(*items[i].Text) > 0 {
-				truncated := halveUTF8(*items[i].Text)
-				items[i].Text = &truncated
-				if action == model.McpActionSearch {
-					noteTrimmedItem(&envelope.NextRefs, items[i], action)
-				}
-				return true
-			}
-		}
-		for i := len(items) - 1; i >= 0; i-- {
-			if !trimmable(items[i]) {
-				continue
-			}
-			removed := items[i]
-			*part = append(items[:i], items[i+1:]...)
-			noteTrimmedItem(&envelope.NextRefs, removed, action)
-			return true
+	for _, p := range []*codec.NonNilSlice[string]{&env.Warnings, &env.NextRefs} {
+		if *p == nil {
+			*p = codec.NonNilSlice[string]{}
 		}
 	}
-	return false
 }
 
-func forceTrimAnyItem(envelope *ipc.McpResultEnvelope) bool {
-	partitions := []*codec.NonNilSlice[ipc.McpItem]{
-		&envelope.Items.Evidence,
-		&envelope.Items.Warnings,
-		&envelope.Items.NormativeConstraints,
-		&envelope.Items.Procedures,
-	}
-	for _, part := range partitions {
-		items := *part
-		for i := len(items) - 1; i >= 0; i-- {
-			if items[i].Text != nil && len(*items[i].Text) > 0 {
-				truncated := halveUTF8(*items[i].Text)
-				items[i].Text = &truncated
-				return true
-			}
-		}
-		if len(items) > 0 {
-			*part = items[:len(items)-1]
-			return true
-		}
-	}
-	return false
-}
-
-func halveUTF8(s string) string {
-	keep := len(s) / 2
-	for keep > 0 && !utf8.RuneStart(s[keep]) {
-		keep--
-	}
-	return s[:keep]
-}
-
-func markSearchOmitted(envelope *ipc.McpResultEnvelope) {
-	envelope.Truncated = true
-	if envelope.Status == ipc.McpStatusOk {
-		envelope.Status = ipc.McpStatusPartial
-	}
-	if envelope.Completeness == "complete" {
-		envelope.Completeness = "partial"
-	}
-}
-
-func noteTrimmedItem(nextRefs *codec.NonNilSlice[string], item ipc.McpItem, action model.McpAction) {
-	var ref string
+func markTrimmed(env *ipc.McpResultEnvelope, action model.McpAction) {
 	if action == model.McpActionSearch {
-		if item.ObjectRevisionRef != nil && *item.ObjectRevisionRef != "" {
-			ref = *item.ObjectRevisionRef
-		} else if item.ObjectRef != nil {
-			ref = *item.ObjectRef
-		}
-	} else if item.ObjectRef != nil {
-		ref = *item.ObjectRef
-	}
-	if ref == "" || len(*nextRefs) >= maxPreTrimNextRefs || slices.Contains(*nextRefs, ref) {
+		markSearchOmitted(env)
 		return
 	}
-	*nextRefs = append(*nextRefs, ref)
+	env.Truncated = true
 }
 
-func prependNextRefUncapped(envelope *ipc.McpResultEnvelope, ref string) {
+func markSearchOmitted(env *ipc.McpResultEnvelope) {
+	env.Truncated = true
+	if env.Status == ipc.McpStatusOk {
+		env.Status = ipc.McpStatusPartial
+	}
+	if env.Completeness == "complete" {
+		env.Completeness = "partial"
+	}
+}
+
+func appendNextRef(refs *codec.NonNilSlice[string], ref string) int {
+	if ref == "" || len(*refs) >= maxPreTrimNextRefs || slices.Contains(*refs, ref) {
+		return 0
+	}
+	delta := canonicalBytes(ref)
+	if len(*refs) > 0 {
+		delta++
+	}
+	*refs = append(*refs, ref)
+	return delta
+}
+
+func prependNextRef(env *ipc.McpResultEnvelope, ref string, capped bool) int {
 	if ref == "" {
-		return
+		return 0
 	}
-	out := make(codec.NonNilSlice[string], 0, len(envelope.NextRefs)+1)
-	out = append(out, ref)
-	for _, existing := range envelope.NextRefs {
-		if existing != ref {
-			out = append(out, existing)
+	if idx := slices.Index(env.NextRefs, ref); idx >= 0 {
+		if idx > 0 {
+			env.NextRefs = append(codec.NonNilSlice[string]{ref}, append(env.NextRefs[:idx], env.NextRefs[idx+1:]...)...)
 		}
+		return 0
 	}
-	envelope.NextRefs = out
+	delta := canonicalBytes(ref)
+	if len(env.NextRefs) > 0 {
+		delta++
+	}
+	env.NextRefs = append(codec.NonNilSlice[string]{ref}, env.NextRefs...)
+	if capped && len(env.NextRefs) > NextRefLimit {
+		delta -= canonicalBytes(env.NextRefs[NextRefLimit]) + 1
+		env.NextRefs = env.NextRefs[:NextRefLimit]
+	}
+	return delta
 }
 
-func prependNextRef(envelope *ipc.McpResultEnvelope, ref string) {
-	prependNextRefUncapped(envelope, ref)
-	if len(envelope.NextRefs) > NextRefLimit {
-		envelope.NextRefs = envelope.NextRefs[:NextRefLimit]
+func itemRef(it ipc.McpItem, preferRevision bool) string {
+	if preferRevision && it.ObjectRevisionRef != nil && *it.ObjectRevisionRef != "" {
+		return *it.ObjectRevisionRef
 	}
-}
-
-func procedureCardRef(card ipc.McpItem) string {
-	if card.ObjectRevisionRef != nil && *card.ObjectRevisionRef != "" {
-		return *card.ObjectRevisionRef
-	}
-	if card.ObjectRef != nil {
-		return *card.ObjectRef
+	if it.ObjectRef != nil {
+		return *it.ObjectRef
 	}
 	return ""
-}
-
-func selectProcedureToDrop(cards []ipc.McpItem, curBytes, budget int) int {
-	if curBytes <= budget {
-		return -1
-	}
-	for i := len(cards) - 1; i >= 0; i-- {
-		if b, err := codec.MarshalCanonical(cards[i]); err == nil && len(b) > budget {
-			return i
-		}
-	}
-	return len(cards) - 1
 }

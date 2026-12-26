@@ -14,11 +14,10 @@ import (
 	"evertrace/core/model"
 	"evertrace/core/security"
 	"evertrace/memory/procedure"
+	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
 )
-
-const MaxFrontierRetries = 3
 
 type ReviewActionStatus string
 
@@ -194,8 +193,6 @@ type ReviewService struct {
 	liveCfg          atomic.Pointer[reviewLiveConfig]
 	access           ReviewAccessChecker
 	vitalitySyncHook atomic.Pointer[func(store.MemoryVitality)]
-
-	revBeforeCommitHook func(attempt int)
 }
 
 func NewReviewService(st *store.Store, opts ...ReviewOption) *ReviewService {
@@ -278,144 +275,83 @@ func (s *ReviewService) revNowUS() int64 {
 	return s.clock().UnixMicro()
 }
 
-func revResolveWorktreeRepos(r store.Reader, wtID string) ([]model.RepositoryID, error) {
-	if r == nil || wtID == "" {
-		return nil, nil
-	}
-	byWt, err := store.ResolveWorktreeReposBatch(r.Context(), r, []string{wtID})
-	if err != nil {
-		return nil, err
-	}
-	raw := byWt[wtID]
-	out := make([]model.RepositoryID, 0, len(raw))
-	for _, rs := range raw {
-		out = append(out, model.RepositoryID(rs))
-	}
-	return out, nil
-}
-
-func (s *ReviewService) revCanAccessRepoOnly(
-	ctx context.Context, r store.Reader, repoID model.RepositoryID, checkScope bool,
-) (bool, error) {
-	if repoID == "" {
-		return true, nil
-	}
-	if r != nil {
-		blocked, err := store.IsRepositoryBlocked(r, repoID.String())
-		if err != nil {
-			return false, err
-		}
-		if blocked {
-			return false, nil
-		}
-	}
-	if s.access != nil {
-		ok, err := s.access.CanAccessRepositoryInTx(ctx, r, repoID)
-		if err != nil || !ok {
-			return ok, err
-		}
-		if checkScope {
-			return s.access.CanAccessScopeInTx(ctx, r, model.RepositoryScope(repoID))
-		}
-	}
-	return true, nil
-}
-
-func (s *ReviewService) revCanAccessTaskClosure(ctx context.Context, r store.Reader, taskID string) (bool, error) {
-	if taskID == "" || r == nil {
-		return true, nil
-	}
-	repos, err := store.ResolveTaskControllingRepos(r, taskID)
-	if err != nil {
-		return false, err
-	}
-	if len(repos) == 0 {
-		return true, nil
-	}
-	blocked, err := store.BlockedRepositories(r, repos)
-	if err != nil {
-		return false, err
-	}
-	if len(blocked) > 0 {
-		return false, nil
+func (s *ReviewService) revCanAccessScope(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {
+	if ok, err := store.CheckScopeAccess(r, scope.RepositoryID.String(), scope.WorktreeID.String(), scope.TaskID.String()); err != nil || !ok {
+		return ok, err
 	}
 	if s.access == nil {
 		return true, nil
 	}
-	for _, rid := range repos {
-		if rid == "" {
-			continue
-		}
-		ok, err := s.revCanAccessRepoOnly(ctx, r, model.RepositoryID(rid), true)
-		if err != nil || !ok {
-			return ok, err
-		}
-	}
-	return true, nil
-}
-
-func (s *ReviewService) revCanAccessScope(ctx context.Context, r store.Reader, scope model.Scope) (bool, error) {
 	resolved := scope
 	if resolved.RepositoryID != "" {
-		ok, err := s.revCanAccessRepoOnly(ctx, r, resolved.RepositoryID, false)
-		if err != nil || !ok {
+		if ok, err := s.access.CanAccessRepositoryInTx(ctx, r, resolved.RepositoryID); err != nil || !ok {
 			return ok, err
 		}
 	}
 	if resolved.WorktreeID != "" && r != nil {
-		wtRepos, err := revResolveWorktreeRepos(r, resolved.WorktreeID.String())
+		byWt, err := store.ResolveWorktreeReposBatch(r.Context(), r, []string{resolved.WorktreeID.String()})
 		if err != nil {
 			return false, err
 		}
-		for _, rid := range wtRepos {
+		for _, rs := range byWt[resolved.WorktreeID.String()] {
+			rid := model.RepositoryID(rs)
 			if resolved.RepositoryID == "" {
 				resolved.RepositoryID = rid
 			}
 			if rid == scope.RepositoryID {
 				continue
 			}
-			ok, err := s.revCanAccessRepoOnly(ctx, r, rid, true)
-			if err != nil || !ok {
+			if ok, err := s.access.CanAccessRepositoryInTx(ctx, r, rid); err != nil || !ok {
+				return ok, err
+			}
+			if ok, err := s.access.CanAccessScopeInTx(ctx, r, model.RepositoryScope(rid)); err != nil || !ok {
 				return ok, err
 			}
 		}
 	}
-	if resolved.TaskID != "" {
-		ok, err := s.revCanAccessTaskClosure(ctx, r, resolved.TaskID.String())
-		if err != nil || !ok {
-			return ok, err
+	if resolved.TaskID != "" && r != nil {
+		repos, err := store.ResolveTaskControllingRepos(r, resolved.TaskID.String())
+		if err != nil {
+			return false, err
+		}
+		for _, rs := range repos {
+			if rs == "" {
+				continue
+			}
+			rid := model.RepositoryID(rs)
+			if ok, err := s.access.CanAccessRepositoryInTx(ctx, r, rid); err != nil || !ok {
+				return ok, err
+			}
+			if ok, err := s.access.CanAccessScopeInTx(ctx, r, model.RepositoryScope(rid)); err != nil || !ok {
+				return ok, err
+			}
 		}
 	}
-	if s.access != nil {
-		return s.access.CanAccessScopeInTx(ctx, r, resolved)
-	}
-	return true, nil
+	return s.access.CanAccessScopeInTx(ctx, r, resolved)
 }
 
 func (s *ReviewService) revCanAccessScopeRefs(
 	ctx context.Context, r store.Reader, repoID, wtID, taskID string,
 ) (bool, error) {
+	if ok, err := store.CheckScopeAccess(r, repoID, wtID, taskID); err != nil || !ok {
+		return ok, err
+	}
+	if s.access == nil {
+		return true, nil
+	}
 	if repoID != "" {
-		ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(model.RepositoryID(repoID)))
-		if err != nil || !ok {
+		if ok, err := s.revCanAccessScope(ctx, r, model.RepositoryScope(model.RepositoryID(repoID))); err != nil || !ok {
 			return ok, err
 		}
 	}
 	if wtID != "" {
-		wtScope := model.Scope{Kind: model.ScopeWorktree, WorktreeID: model.WorktreeID(wtID)}
-		if repoID != "" {
-			wtScope.RepositoryID = model.RepositoryID(repoID)
-		}
-		ok, err := s.revCanAccessScope(ctx, r, wtScope)
-		if err != nil || !ok {
+		wtScope := model.Scope{Kind: model.ScopeWorktree, WorktreeID: model.WorktreeID(wtID), RepositoryID: model.RepositoryID(repoID)}
+		if ok, err := s.revCanAccessScope(ctx, r, wtScope); err != nil || !ok {
 			return ok, err
 		}
 	}
 	if taskID != "" {
-		ok, err := s.revCanAccessScope(ctx, r, model.TaskScope(model.TaskID(taskID)))
-		if err != nil || !ok {
-			return ok, err
-		}
+		return s.revCanAccessScope(ctx, r, model.TaskScope(model.TaskID(taskID)))
 	}
 	return true, nil
 }
@@ -520,25 +456,6 @@ func revProposalScope(p model.RevisionProposal) *model.Scope {
 }
 
 func revUpsertProposalModel(tx *store.Tx, p model.RevisionProposal, isCurrent bool, occurredAtUS int64) error {
-	raw, err := codec.MarshalCanonical(p)
-	if err != nil {
-		return err
-	}
-	var targetID *string
-	if p.TargetID != nil {
-		s := p.TargetID.String()
-		targetID = &s
-	}
-	var baseRev *string
-	if p.BaseRevisionID != nil {
-		s := p.BaseRevisionID.String()
-		baseRev = &s
-	}
-	var accAuth *string
-	if p.Acceptance != nil {
-		s := string(p.Acceptance.AuthorityBasis.Kind)
-		accAuth = &s
-	}
 	sc := revProposalScope(p)
 	if sc == nil && p.BaseRevisionID != nil {
 		switch p.TargetKind {
@@ -554,31 +471,14 @@ func revUpsertProposalModel(tx *store.Tx, p model.RevisionProposal, isCurrent bo
 			}
 		}
 	}
-	scopeKind, repoID, wtID, taskID := revScopeColumns(sc)
 	if occurredAtUS == 0 {
 		occurredAtUS = p.CreatedAtUS
 	}
-	return tx.UpsertProposal(store.Proposal{
-		ProposalRevisionID:  p.ProposalRevisionID.String(),
-		ProposalID:          p.ProposalID.String(),
-		IsCurrent:           isCurrent,
-		TargetKind:          string(p.TargetKind),
-		TargetID:            targetID,
-		BaseRevisionID:      baseRev,
-		Operation:           string(p.Operation),
-		Status:              string(p.Status),
-		CreatedBy:           string(p.CreatedBy),
-		AcceptanceAuthority: accAuth,
-		ReviewReason:        p.ReviewReason,
-		ScopeKind:           scopeKind,
-		RepositoryID:        repoID,
-		WorktreeID:          wtID,
-		TaskID:              taskID,
-		CreatedAtUS:         p.CreatedAtUS,
-		OccurredAtUS:        occurredAtUS,
-		IngestedAtUS:        occurredAtUS,
-		PayloadJSON:         string(raw),
-	})
+	row, err := store.ProposalRowFromModel(p, sc, isCurrent, occurredAtUS)
+	if err != nil {
+		return err
+	}
+	return tx.UpsertProposal(row)
 }
 
 func revGetCurrentProposal(r store.Reader, id model.RevisionProposalID) (*model.RevisionProposal, int64, error) {
@@ -601,7 +501,7 @@ func revGetCurrentProposal(r store.Reader, id model.RevisionProposalID) (*model.
 }
 
 func revListCurrentProposals(r store.Reader) ([]model.RevisionProposal, error) {
-	return govQueryAll(r.Conn(), `
+	return sqlite.QueryAll(r.Conn(), `
 		SELECT payload_json FROM proposals
 		WHERE is_current = 1
 		ORDER BY updated_seq DESC, proposal_revision_id DESC
@@ -611,38 +511,12 @@ func revListCurrentProposals(r store.Reader) ([]model.RevisionProposal, error) {
 }
 
 func revUpsertAtomModel(tx *store.Tx, a model.Atom, supportState *string) error {
-	raw, err := codec.MarshalCanonical(a)
+	row, err := store.AtomRowFromModel(a, true, a.CreatedAtUS)
 	if err != nil {
 		return err
 	}
-	var parent *string
-	if a.ParentRevisionID != nil {
-		s := a.ParentRevisionID.String()
-		parent = &s
-	}
-	_, repoID, wtID, taskID := revScopeColumns(&a.Scope)
-	if err := tx.UpsertAtom(store.Atom{
-		RevisionID:       a.RevisionID.String(),
-		AtomID:           a.AtomID.String(),
-		IsCurrent:        true,
-		ParentRevisionID: parent,
-		Kind:             string(a.Kind),
-		ScopeKind:        string(a.Scope.Kind),
-		RepositoryID:     repoID,
-		WorktreeID:       wtID,
-		TaskID:           taskID,
-		LifecycleStatus:  string(a.LifecycleStatus),
-		EpistemicStatus:  string(a.EpistemicStatus),
-		Authority:        string(a.Authority),
-		SupportState:     supportState,
-		Subject:          a.Value.Subject,
-		Predicate:        a.Value.Predicate,
-		Text:             a.Value.Text,
-		CreatedAtUS:      a.CreatedAtUS,
-		OccurredAtUS:     a.CreatedAtUS,
-		IngestedAtUS:     a.CreatedAtUS,
-		PayloadJSON:      string(raw),
-	}); err != nil {
+	row.SupportState = supportState
+	if err := tx.UpsertAtom(row); err != nil {
 		return err
 	}
 	for _, obsID := range a.SourceObservationRefs {
@@ -663,40 +537,15 @@ func revSyncAtomSearchDoc(tx *store.Tx, a model.Atom) error {
 			return err
 		}
 	}
-	_, repoID, wtID, taskID := revScopeColumns(&a.Scope)
+	doc := store.AtomSearchDocFromModel(a, a.CreatedAtUS)
 	lifecycle := "active"
 	if a.LifecycleStatus != model.AtomLifecycleActive {
 		lifecycle = "terminal"
 	}
-	cur := "current"
-	objKind := "atom_revision"
-	ep := string(a.EpistemicStatus)
-	auth := string(a.Authority)
-	srcRef := a.AtomID.String()
-	text := strings.TrimSpace(a.Value.Subject + " " + a.Value.Predicate + " " + a.Value.Text)
-	if a.Value.Object != nil && *a.Value.Object != "" {
-		text += " " + *a.Value.Object
-	}
-	return tx.UpsertRevisionSearchDoc(store.SearchDoc{
-		DocID:                 a.RevisionID.String(),
-		RowVariant:            "object",
-		CandidateID:           opsPtr(a.RevisionID.String()),
-		SourceRef:             &srcRef,
-		ObjectKind:            &objKind,
-		Currentness:           &cur,
-		Lifecycle:             &lifecycle,
-		Epistemic:             &ep,
-		Authority:             &auth,
-		InstructionAuthority:  string(model.InstructionAuthorityNone),
-		TaskID:                taskID,
-		RepositoryID:          repoID,
-		WorktreeID:            wtID,
-		EventTimeUS:           a.CreatedAtUS,
-		RecordedAtUS:          a.CreatedAtUS,
-		TimeDomain:            "recorded",
-		RetrievalCompleteness: "complete",
-		Text:                  text,
-	})
+	doc.Lifecycle = &lifecycle
+	doc.TimeDomain = "recorded"
+	doc.Text = strings.TrimSpace(doc.Text)
+	return tx.UpsertRevisionSearchDoc(doc)
 }
 
 func revGetCurrentAtom(r store.Reader, id model.AtomID) (*model.Atom, *string, error) {
@@ -750,7 +599,7 @@ func revGetAtomSupportState(r store.Reader, revID model.RevisionID) (*string, er
 }
 
 func revListCurrentAtoms(r store.Reader) ([]model.Atom, error) {
-	return govQueryAll(r.Conn(), `
+	return sqlite.QueryAll(r.Conn(), `
 		SELECT a.payload_json FROM atoms a
 		WHERE a.is_current = 1
 		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'atom' AND od.target_id = a.atom_id)
@@ -928,7 +777,7 @@ func revGetCoreMembershipByRevision(r store.Reader, revID model.RevisionID) (*Re
 }
 
 func revListCurrentCoreMemberships(r store.Reader) ([]ReviewCoreMembership, error) {
-	return govQueryAll(r.Conn(), `
+	return sqlite.QueryAll(r.Conn(), `
 		SELECT payload_json FROM core_memberships WHERE is_current = 1
 		ORDER BY updated_seq DESC, membership_revision_id DESC
 	`, func(stmt *sqlite3.Stmt) (ReviewCoreMembership, error) {
@@ -989,7 +838,7 @@ func revUpsertSupportContractModel(tx *store.Tx, sc ReviewSupportContract, val R
 }
 
 func revListSupportContracts(r store.Reader) ([]revSupportContractRow, error) {
-	return govQueryAll(r.Conn(), `
+	return sqlite.QueryAll(r.Conn(), `
 		SELECT contract_json, validation_json, updated_seq
 		FROM support_contracts
 		ORDER BY updated_seq DESC, support_contract_revision_id ASC
@@ -999,7 +848,7 @@ func revListSupportContracts(r store.Reader) ([]revSupportContractRow, error) {
 			return revSupportContractRow{}, err
 		}
 		var val *ReviewSupportValidation
-		if rawVal := govNullText(stmt, 1); rawVal != nil {
+		if rawVal := sqlite.ScanNullText(stmt, 1); rawVal != nil {
 			v, err := govDecodeStrict[ReviewSupportValidation](*rawVal, "support validation")
 			if err != nil {
 				return revSupportContractRow{}, err
@@ -1188,7 +1037,7 @@ func (s *ReviewService) ReconcileSupportContract(ctx context.Context, contractRe
 				invalid = append(invalid, ref)
 				continue
 			}
-			del, err := revIsObjectDeleted(tx, "atom", atom.AtomID.String())
+			del, err := store.IsObjectDeleted(tx, "atom", atom.AtomID.String())
 			if err != nil {
 				return err
 			}

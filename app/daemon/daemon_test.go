@@ -189,23 +189,6 @@ func runGitCmd(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func initDirtyGitRepo(t *testing.T, dir, fileName, initial, modified string, extraFiles map[string]string) {
-	t.Helper()
-	runGitCmd(t, dir, "init", "-q")
-	target := filepath.Join(dir, fileName)
-	mustWriteFile(t, target, initial)
-	addArgs := []string{"add", fileName}
-	for rel, content := range extraFiles {
-		full := filepath.Join(dir, rel)
-		mustMkdirs(t, filepath.Dir(full))
-		mustWriteFile(t, full, content)
-		addArgs = append(addArgs, rel)
-	}
-	runGitCmd(t, dir, addArgs...)
-	runGitCmd(t, dir, "commit", "-q", "-m", "init")
-	mustWriteFile(t, target, modified)
-}
-
 type worktreeAdmission struct {
 	repoID model.RepositoryID
 	wtID   model.WorktreeID
@@ -231,26 +214,6 @@ func admitTestWorktreeTx(t *testing.T, tx *store.Tx, w worktreeAdmission, nowUS 
 		RepositoryID: w.repoID.String(), Kind: "main", Lifecycle: "active",
 		CurrentPath: &dir, RecordedAtUS: nowUS, PayloadJSON: `{}`,
 	})
-}
-
-func admitTestWorktrees(t *testing.T, dataDir string, items ...worktreeAdmission) {
-	t.Helper()
-	st, err := store.OpenWriter(dataDir)
-	if err != nil {
-		t.Fatalf("pre-open store: %v", err)
-	}
-	defer func() { _ = st.Close() }()
-	nowUS := time.Now().UnixMicro()
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for _, item := range items {
-			if err := admitTestWorktreeTx(t, tx, item, nowUS); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("admit worktrees: %v", err)
-	}
 }
 
 func dialTestIPC(t *testing.T, d *Daemon, kind ipc.ClientKind, timeout time.Duration) *ipc.LocalClient {

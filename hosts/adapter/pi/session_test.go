@@ -34,9 +34,7 @@ func writeFile0600(t *testing.T, path string, data []byte) {
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatalf("write %s: %v", path, err)
 	}
-	if err := os.Chmod(path, 0o600); err != nil {
-		t.Fatalf("chmod %s: %v", path, err)
-	}
+	_ = os.Chmod(path, 0o600)
 }
 
 func makePrivateTempDir(t *testing.T) string {
@@ -53,28 +51,28 @@ func makePrivateTempDir(t *testing.T) string {
 	return dir
 }
 
+func openExtRoot(t *testing.T, path string) *security.ConfinedRoot {
+	t.Helper()
+	root, err := security.OpenExternalSource(path)
+	if err != nil {
+		t.Fatalf("OpenExternalSource(%s): %v", path, err)
+	}
+	t.Cleanup(func() { root.Close() })
+	return root
+}
+
 func TestParseSessionPathAndCanonicalizeStandardAndFlat(t *testing.T) {
 	a := pi.New()
 	id := "019d0000-0000-7000-8000-0000000000a1"
 
-	stdPath := fmt.Sprintf("/home/u/.pi/agent/sessions/--home-u-proj--/2026-10-18T12-34-56-789Z_%s.jsonl", id)
-	loc, err := a.CanonicalizeTranscript(stdPath)
-	if err != nil {
-		t.Fatalf("CanonicalizeTranscript standard: %v", err)
-	}
-	wantRel := fmt.Sprintf("--home-u-proj--/2026-10-18T12-34-56-789Z_%s.jsonl", id)
-	if loc.RootDir != "/home/u/.pi/agent/sessions" || loc.RelPath != wantRel || loc.WitnessRelPath != wantRel || loc.SessionID != id {
-		t.Fatalf("unexpected standard locator: %+v", loc)
-	}
-
-	flatPath := fmt.Sprintf("/home/u/custom/pi-sessions/2026-10-18T12-34-56-789Z_%s.jsonl", id)
-	flatLoc, err := a.CanonicalizeTranscript(flatPath)
-	if err != nil {
-		t.Fatalf("CanonicalizeTranscript flat: %v", err)
-	}
-	wantFlatRel := fmt.Sprintf("2026-10-18T12-34-56-789Z_%s.jsonl", id)
-	if flatLoc.RootDir != "/home/u/custom/pi-sessions" || flatLoc.RelPath != wantFlatRel || flatLoc.SessionID != id {
-		t.Fatalf("unexpected flat locator: %+v", flatLoc)
+	for _, tc := range []struct{ abs, root, rel string }{
+		{"/home/u/.pi/agent/sessions/--home-u-proj--/2026-10-18T12-34-56-789Z_" + id + ".jsonl", "/home/u/.pi/agent/sessions", "--home-u-proj--/2026-10-18T12-34-56-789Z_" + id + ".jsonl"},
+		{"/home/u/custom/pi-sessions/2026-10-18T12-34-56-789Z_" + id + ".jsonl", "/home/u/custom/pi-sessions", "2026-10-18T12-34-56-789Z_" + id + ".jsonl"},
+	} {
+		loc, err := a.CanonicalizeTranscript(tc.abs)
+		if err != nil || loc.RootDir != tc.root || loc.RelPath != tc.rel || loc.WitnessRelPath != tc.rel || loc.SessionID != id {
+			t.Fatalf("CanonicalizeTranscript(%s) = (%+v, %v)", tc.abs, loc, err)
+		}
 	}
 
 	for _, good := range []string{
@@ -85,7 +83,6 @@ func TestParseSessionPathAndCanonicalizeStandardAndFlat(t *testing.T) {
 			t.Fatalf("expected valid path %s, got %v", good, err)
 		}
 	}
-
 	for _, bad := range []string{
 		"relative/sessions/--proj--/2026-10-18T12-34-56-789Z_a1.jsonl",
 		"/2026-10-18T12-34-56-789Z_a1.jsonl",
@@ -110,28 +107,20 @@ func TestParseSessionHeaderV1ToV3AndRejections(t *testing.T) {
 	name := fmt.Sprintf("2026-10-18T12-34-56-789Z_%s.jsonl", id)
 
 	v1Raw := fmt.Sprintf(`{"type":"session","id":%q,"timestamp":"2026-10-18T12:34:56.789Z","cwd":"/workspace/project"}`, id)
-	v1, err := pi.ParseSessionHeader(name, []byte(v1Raw))
-	if err != nil {
-		t.Fatalf("v1 header failed: %v", err)
+	if v1, err := pi.ParseSessionHeader(name, []byte(v1Raw)); err != nil || v1.Version != nil || v1.ParentSession != nil {
+		t.Fatalf("v1 header = (%+v, %v)", v1, err)
 	}
-	if v1.Version != nil || v1.ParentSession != nil {
-		t.Fatalf("unexpected v1 header: %+v", v1)
-	}
-
 	v2Raw := fmt.Sprintf(`{"type":"session","version":2,"id":%q,"timestamp":"2026-10-18T12:34:56.789Z","cwd":"/workspace/project"}`, id)
-	v2, err := pi.ParseSessionHeader(name, []byte(v2Raw))
-	if err != nil || v2.Version == nil || *v2.Version != 2 {
-		t.Fatalf("v2 header failed: %+v err=%v", v2, err)
+	if v2, err := pi.ParseSessionHeader(name, []byte(v2Raw)); err != nil || v2.Version == nil || *v2.Version != 2 {
+		t.Fatalf("v2 header = (%+v, %v)", v2, err)
 	}
-
 	v3Raw := fmt.Sprintf(`{"type":"session","version":3,"id":%q,"timestamp":"2026-10-18T12:34:56.789Z","cwd":"/workspace/project","parentSession":"/home/u/.pi/agent/sessions/--proj--/parent.jsonl","futureField":true}`, id)
-	v3, err := pi.ParseSessionHeader(name, []byte(v3Raw))
-	if err != nil || v3.Version == nil || *v3.Version != 3 ||
+	if v3, err := pi.ParseSessionHeader(name, []byte(v3Raw)); err != nil || v3.Version == nil || *v3.Version != 3 ||
 		v3.ParentSession == nil || *v3.ParentSession != "/home/u/.pi/agent/sessions/--proj--/parent.jsonl" {
-		t.Fatalf("v3 header failed: %+v err=%v", v3, err)
+		t.Fatalf("v3 header = (%+v, %v)", v3, err)
 	}
 
-	badHeaders := []struct {
+	for _, tc := range []struct {
 		label string
 		raw   []byte
 	}{
@@ -144,8 +133,7 @@ func TestParseSessionHeaderV1ToV3AndRejections(t *testing.T) {
 		{"empty_parent", []byte(fmt.Sprintf(`{"type":"session","version":3,"id":%q,"timestamp":"2026-10-18T12:34:56.789Z","cwd":"/workspace","parentSession":""}`, id))},
 		{"invalid_utf8", append([]byte(v1Raw[:10]), 0xff, 0xfe)},
 		{"oversize", bytes.Repeat([]byte(" "), pi.MaxRecordBytes+1)},
-	}
-	for _, tc := range badHeaders {
+	} {
 		if _, err := pi.ParseSessionHeader(name, tc.raw); err == nil {
 			t.Errorf("expected error for %s", tc.label)
 		}
@@ -154,105 +142,76 @@ func TestParseSessionHeaderV1ToV3AndRejections(t *testing.T) {
 
 func TestBindingSameDirForkVsCrossDirSubagent(t *testing.T) {
 	parent := "/home/tester/.pi/agent/sessions/--home-tester-proj--/2026-12-10T00-00-00-000Z_parent.jsonl"
-
-	if !pi.ParentSessionIsSubagent(
-		"/home/tester/.pi/agent/subagent/agents/pi_1/sessions",
-		"2026-12-10T01-00-00-000Z_child.jsonl",
-		parent,
-	) {
-		t.Fatal("cross-dir parentSession MUST be classified as subagent")
-	}
-
-	if pi.ParentSessionIsSubagent(
-		"/home/tester/.pi/agent/sessions",
-		"--home-tester-proj--/2026-12-10T01-00-00-000Z_fork.jsonl",
-		parent,
-	) {
-		t.Fatal("same-dir parentSession (/fork) MUST NOT be classified as subagent")
-	}
-
-	if !pi.ParentSessionIsSubagent(
-		"/home/tester/.pi/agent/sessions",
-		"--home-tester-other--/2026-12-10T01-00-00-000Z_child.jsonl",
-		parent,
-	) {
-		t.Fatal("different --encoded_cwd-- dir MUST be classified as subagent")
-	}
-
-	if pi.ParentSessionIsSubagent(
-		"/home/tester/.pi/agent/subagent/agents/pi_1/sessions",
-		"2026-12-10T01-00-00-000Z_standalone.jsonl",
-		"",
-	) {
-		t.Fatal("standalone session without parentSession must not be subagent")
+	for _, tc := range []struct {
+		root, rel, par string
+		want           bool
+	}{
+		{"/home/tester/.pi/agent/subagent/agents/pi_1/sessions", "2026-12-10T01-00-00-000Z_child.jsonl", parent, true},
+		{"/home/tester/.pi/agent/sessions", "--home-tester-proj--/2026-12-10T01-00-00-000Z_fork.jsonl", parent, false},
+		{"/home/tester/.pi/agent/sessions", "--home-tester-other--/2026-12-10T01-00-00-000Z_child.jsonl", parent, true},
+		{"/home/tester/.pi/agent/subagent/agents/pi_1/sessions", "2026-12-10T01-00-00-000Z_standalone.jsonl", "", false},
+	} {
+		if got := pi.ParentSessionIsSubagent(tc.root, tc.rel, tc.par); got != tc.want {
+			t.Fatalf("ParentSessionIsSubagent(%s, %s) = %v, want %v", tc.root, tc.rel, got, tc.want)
+		}
 	}
 
 	tmp := makePrivateTempDir(t)
 	sessionsRoot := filepath.Join(tmp, "sessions")
-	projDir := filepath.Join(sessionsRoot, "--proj--")
 	subagentRoot := filepath.Join(tmp, "subagent", "agents", "pi_1", "sessions")
-	mkdirMode0700(t, projDir)
-	mkdirMode0700(t, subagentRoot)
+	parentFile := filepath.Join(sessionsRoot, "--proj--", "2026-12-10T00-00-00-000Z_parent1.jsonl")
+	forkRel, childRel := "--proj--/2026-12-10T01-00-00-000Z_fork1.jsonl", "2026-12-10T01-00-00-000Z_child1.jsonl"
 
-	parentFile := filepath.Join(projDir, "2026-12-10T00-00-00-000Z_parent1.jsonl")
-	forkRel := "--proj--/2026-12-10T01-00-00-000Z_fork1.jsonl"
-	forkFile := filepath.Join(sessionsRoot, forkRel)
-	childRel := "2026-12-10T01-00-00-000Z_child1.jsonl"
-	childFile := filepath.Join(subagentRoot, childRel)
-
-	writeFile0600(t, parentFile, []byte(
-		`{"type":"session","version":3,"id":"parent1","timestamp":"2026-12-10T00:00:00.000Z","cwd":"/work/proj"}`+"\n",
-	))
-	writeFile0600(t, forkFile, []byte(fmt.Sprintf(
+	writeFile0600(t, parentFile, []byte(`{"type":"session","version":3,"id":"parent1","timestamp":"2026-12-10T00:00:00.000Z","cwd":"/work/proj"}`+"\n"))
+	writeFile0600(t, filepath.Join(sessionsRoot, forkRel), []byte(fmt.Sprintf(
 		`{"type":"session","version":3,"id":"fork1","timestamp":"2026-12-10T01:00:00.000Z","cwd":"/work/proj","parentSession":%q}`+"\n"+
-			`{"type":"message","id":"m1","message":{"role":"user","content":"Continue refactoring"}}`+"\n",
-		parentFile,
-	)))
-	writeFile0600(t, childFile, []byte(fmt.Sprintf(
+			`{"type":"message","id":"m1","message":{"role":"user","content":"Continue refactoring"}}`+"\n", parentFile)))
+	writeFile0600(t, filepath.Join(subagentRoot, childRel), []byte(fmt.Sprintf(
 		`{"type":"session","version":3,"id":"child1","timestamp":"2026-12-10T01:00:00.000Z","cwd":"/work/proj","parentSession":%q}`+"\n"+
-			`{"type":"message","id":"m1","message":{"role":"user","content":"Subagent task"}}`+"\n",
-		parentFile,
-	)))
+			`{"type":"message","id":"m1","message":{"role":"user","content":"Subagent task"}}`+"\n", parentFile)))
 
 	a := pi.New()
-	stdRoot, err := security.OpenExternalSource(sessionsRoot)
-	if err != nil {
-		t.Fatalf("OpenExternalSource sessionsRoot: %v", err)
-	}
-	defer stdRoot.Close()
-
+	stdRoot, subRoot := openExtRoot(t, sessionsRoot), openExtRoot(t, subagentRoot)
 	forkID, err := stdRoot.ProbeRegularFile(t.Context(), forkRel)
 	if err != nil || forkID == nil {
-		t.Fatalf("probe fork: %v %v", forkID, err)
+		t.Fatalf("probe fork: (%v, %v)", forkID, err)
 	}
-	forkCand, err := a.ReadHeader(stdRoot, sessionsRoot, forkRel, *forkID)
-	if err != nil {
-		t.Fatalf("ReadHeader fork: %v", err)
+	if cand, err := a.ReadHeader(stdRoot, sessionsRoot, forkRel, *forkID); err != nil || cand.IsSubagent || !cand.HasParentSession || cand.ParentSession != parentFile || cand.Title != "Continue refactoring" {
+		t.Fatalf("fork ReadHeader = (%+v, %v)", cand, err)
 	}
-	if forkCand.IsSubagent {
-		t.Fatalf("same-dir /fork got IsSubagent=true, want false: %+v", forkCand)
-	}
-	if !forkCand.HasParentSession || forkCand.ParentSession != parentFile || forkCand.Title != "Continue refactoring" {
-		t.Fatalf("unexpected fork candidate: %+v", forkCand)
-	}
-
-	subRoot, err := security.OpenExternalSource(subagentRoot)
-	if err != nil {
-		t.Fatalf("OpenExternalSource subagentRoot: %v", err)
-	}
-	defer subRoot.Close()
-
 	childID, err := subRoot.ProbeRegularFile(t.Context(), childRel)
 	if err != nil || childID == nil {
-		t.Fatalf("probe child: %v %v", childID, err)
+		t.Fatalf("probe child: (%v, %v)", childID, err)
 	}
-	childCand, err := a.ReadHeader(subRoot, subagentRoot, childRel, *childID)
-	if err != nil {
-		t.Fatalf("ReadHeader child: %v", err)
+	if cand, err := a.ReadHeader(subRoot, subagentRoot, childRel, *childID); err != nil || !cand.IsSubagent || !cand.HasParentSession {
+		t.Fatalf("child ReadHeader = (%+v, %v)", cand, err)
 	}
-	if !childCand.IsSubagent || !childCand.HasParentSession {
-		t.Fatalf("cross-dir subagent got IsSubagent=%v HasParentSession=%v, want true/true", childCand.IsSubagent, childCand.HasParentSession)
+}
+
+func walkAll(t *testing.T, a *pi.Adapter, root *security.ConfinedRoot, rootDir string, limit int) ([]string, bool) {
+	t.Helper()
+	var got []string
+	var sawUnavailable bool
+	cursor := ""
+	for range 30 {
+		page, err := a.WalkPage(root, rootDir, cursor, limit, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil {
+			t.Fatalf("WalkPage(limit=%d after=%q): %v", limit, cursor, err)
+		}
+		sawUnavailable = sawUnavailable || page.Unavailable
+		for _, e := range page.Entries {
+			got = append(got, e.RelPath)
+		}
+		if page.Exhausted {
+			return got, sawUnavailable
+		}
+		if page.NextCursor == "" || page.NextCursor == cursor {
+			t.Fatalf("limit=%d cursor failed to advance: prev=%q next=%q", limit, cursor, page.NextCursor)
+		}
+		cursor = page.NextCursor
 	}
+	t.Fatalf("WalkPage did not exhaust in 30 pages")
+	return nil, false
 }
 
 func TestWalkPageStandardAndFlatWithPaginationAndBlobsSkip(t *testing.T) {
@@ -262,68 +221,28 @@ func TestWalkPageStandardAndFlatWithPaginationAndBlobsSkip(t *testing.T) {
 	sessionsRoot := filepath.Join(tmp, "sessions")
 	mkdirMode0700(t, filepath.Join(sessionsRoot, "1234-blobs"))
 	mkdirMode0700(t, filepath.Join(sessionsRoot, "--alpha--", "abc-blobs"))
-	mkdirMode0700(t, filepath.Join(sessionsRoot, "--beta--"))
-
-	f1 := "--alpha--/2026-10-18T10-00-00-000Z_s1.jsonl"
-	f2 := "--alpha--/2026-10-18T11-00-00-000Z_s2.jsonl"
-	f3 := "--beta--/2026-10-18T12-00-00-000Z_s3.jsonl"
-	writeFile0600(t, filepath.Join(sessionsRoot, f1), []byte("{}\n"))
-	writeFile0600(t, filepath.Join(sessionsRoot, f2), []byte("{}\n"))
+	want := []string{
+		"--alpha--/2026-10-18T10-00-00-000Z_s1.jsonl",
+		"--alpha--/2026-10-18T11-00-00-000Z_s2.jsonl",
+		"--beta--/2026-10-18T12-00-00-000Z_s3.jsonl",
+	}
+	for _, rel := range want {
+		writeFile0600(t, filepath.Join(sessionsRoot, rel), []byte("{}\n"))
+	}
 	writeFile0600(t, filepath.Join(sessionsRoot, "--alpha--", "stray.txt"), []byte("ignore\n"))
-	writeFile0600(t, filepath.Join(sessionsRoot, f3), []byte("{}\n"))
 
-	root, err := security.OpenExternalSource(sessionsRoot)
-	if err != nil {
-		t.Fatalf("OpenExternalSource: %v", err)
-	}
-	defer root.Close()
-
-	var discovered []string
-	var sawUnavailable bool
-	cursor := ""
-	for {
-		page, err := a.WalkPage(root, sessionsRoot, cursor, 2, adapter.WalkBudget{MaxEntries: 100})
-		if err != nil {
-			t.Fatalf("WalkPage(after=%q): %v", cursor, err)
-		}
-		if page.Unavailable {
-			sawUnavailable = true
-		}
-		for _, e := range page.Entries {
-			discovered = append(discovered, e.RelPath)
-		}
-		if page.Exhausted {
-			break
-		}
-		cursor = page.NextCursor
-	}
-	if !sawUnavailable {
-		t.Fatal("expected Unavailable=true for stray.txt")
-	}
-	want := []string{f1, f2, f3}
-	if strings.Join(discovered, ",") != strings.Join(want, ",") {
-		t.Fatalf("standard walk got %v, want %v", discovered, want)
+	discovered, sawUnavailable := walkAll(t, a, openExtRoot(t, sessionsRoot), sessionsRoot, 2)
+	if !sawUnavailable || strings.Join(discovered, ",") != strings.Join(want, ",") {
+		t.Fatalf("standard walk got (%v, unavail=%v), want (%v, true)", discovered, sawUnavailable, want)
 	}
 
 	flatDir := filepath.Join(tmp, "flat-sessions")
-	mkdirMode0700(t, flatDir)
-	fl1 := "2026-10-18T10-00-00-000Z_flat1.jsonl"
-	fl2 := "2026-10-18T11-00-00-000Z_flat2.jsonl"
+	fl1, fl2 := "2026-10-18T10-00-00-000Z_flat1.jsonl", "2026-10-18T11-00-00-000Z_flat2.jsonl"
 	writeFile0600(t, filepath.Join(flatDir, fl1), []byte("{}\n"))
 	writeFile0600(t, filepath.Join(flatDir, fl2), []byte("{}\n"))
-
-	flatRoot, err := security.OpenExternalSource(flatDir)
-	if err != nil {
-		t.Fatalf("OpenExternalSource flat: %v", err)
-	}
-	defer flatRoot.Close()
-
-	page, err := a.WalkPage(flatRoot, flatDir, "", 10, adapter.WalkBudget{MaxEntries: 50})
-	if err != nil || !page.Exhausted || len(page.Entries) != 2 {
-		t.Fatalf("flat WalkPage got %+v err=%v", page, err)
-	}
-	if page.Entries[0].RelPath != fl1 || page.Entries[1].RelPath != fl2 {
-		t.Fatalf("flat WalkPage order = %+v", page.Entries)
+	page, err := a.WalkPage(openExtRoot(t, flatDir), flatDir, "", 10, adapter.WalkBudget{MaxEntries: 50})
+	if err != nil || !page.Exhausted || len(page.Entries) != 2 || page.Entries[0].RelPath != fl1 || page.Entries[1].RelPath != fl2 {
+		t.Fatalf("flat WalkPage got (%+v, %v)", page, err)
 	}
 }
 
@@ -331,193 +250,99 @@ func TestWalkPageSiblingEncodedCwdCursorPagination(t *testing.T) {
 	a := pi.New()
 
 	t.Run("trailing_slash_cursor_does_not_skip_dash_sibling", func(t *testing.T) {
-		tmp := makePrivateTempDir(t)
-		sessionsRoot := filepath.Join(tmp, "sessions")
-		f1 := "--ws--/2026-10-18T10-00-00-000Z_sib1.jsonl"
-		f2 := "--ws---/2026-10-18T10-00-00-000Z_sib2.jsonl"
+		sessionsRoot := filepath.Join(makePrivateTempDir(t), "sessions")
+		f1, f2 := "--ws--/2026-10-18T10-00-00-000Z_sib1.jsonl", "--ws---/2026-10-18T10-00-00-000Z_sib2.jsonl"
 		writeFile0600(t, filepath.Join(sessionsRoot, f1), []byte("{}\n"))
 		writeFile0600(t, filepath.Join(sessionsRoot, f2), []byte("{}\n"))
-
-		root, err := security.OpenExternalSource(sessionsRoot)
-		if err != nil {
-			t.Fatalf("OpenExternalSource: %v", err)
-		}
-		defer root.Close()
+		root := openExtRoot(t, sessionsRoot)
 
 		p1, err := a.WalkPage(root, sessionsRoot, "", 1, adapter.WalkBudget{MaxEntries: 100})
-		if err != nil {
-			t.Fatalf("page 1: %v", err)
+		if err != nil || p1.Exhausted || p1.NextCursor != "--ws--/" || len(p1.Entries) != 1 || p1.Entries[0].RelPath != f1 {
+			t.Fatalf("page 1: %+v err=%v", p1, err)
 		}
-		if p1.Exhausted || p1.NextCursor != "--ws--/" || len(p1.Entries) != 1 || p1.Entries[0].RelPath != f1 {
-			t.Fatalf("unexpected page 1: %+v", p1)
-		}
-
 		p2, err := a.WalkPage(root, sessionsRoot, p1.NextCursor, 1, adapter.WalkBudget{MaxEntries: 100})
-		if err != nil {
-			t.Fatalf("page 2: %v", err)
+		if err != nil || p2.Exhausted || p2.NextCursor != "--ws---/" || len(p2.Entries) != 1 || p2.Entries[0].RelPath != f2 {
+			t.Fatalf("page 2: %+v err=%v", p2, err)
 		}
-		if p2.Exhausted || p2.NextCursor != "--ws---/" || len(p2.Entries) != 1 || p2.Entries[0].RelPath != f2 {
-			t.Fatalf("unexpected page 2 (sibling --ws--- skipped?): %+v", p2)
-		}
-
-		p3, err := a.WalkPage(root, sessionsRoot, p2.NextCursor, 1, adapter.WalkBudget{MaxEntries: 100})
-		if err != nil {
-			t.Fatalf("page 3: %v", err)
-		}
-		if !p3.Exhausted || len(p3.Entries) != 0 {
-			t.Fatalf("unexpected page 3: %+v", p3)
+		if p3, err := a.WalkPage(root, sessionsRoot, p2.NextCursor, 1, adapter.WalkBudget{MaxEntries: 100}); err != nil || !p3.Exhausted || len(p3.Entries) != 0 {
+			t.Fatalf("page 3: %+v err=%v", p3, err)
 		}
 	})
 
 	t.Run("prefix_siblings_below_slash_and_mid_dir_cursors", func(t *testing.T) {
-		tmp := makePrivateTempDir(t)
-		sessionsRoot := filepath.Join(tmp, "sessions")
-
+		sessionsRoot := filepath.Join(makePrivateTempDir(t), "sessions")
 		want := []string{
-			"--ws--/2026-10-18T10-00-00-000Z_s1.jsonl",
-			"--ws--/2026-10-18T11-00-00-000Z_s2.jsonl",
-			"--ws-- sub--/2026-10-18T10-00-00-000Z_s3.jsonl",
-			"--ws---/2026-10-18T10-00-00-000Z_s4.jsonl",
-			"--ws---/2026-10-18T11-00-00-000Z_s5.jsonl",
-			"--ws--.sub--/2026-10-18T10-00-00-000Z_s6.jsonl",
-			"--ws--.sub--/2026-10-18T11-00-00-000Z_s7.jsonl",
-			"--ws--a--/2026-10-18T10-00-00-000Z_s8.jsonl",
+			"--ws--/2026-10-18T10-00-00-000Z_s1.jsonl", "--ws--/2026-10-18T11-00-00-000Z_s2.jsonl",
+			"--ws-- sub--/2026-10-18T10-00-00-000Z_s3.jsonl", "--ws---/2026-10-18T10-00-00-000Z_s4.jsonl",
+			"--ws---/2026-10-18T11-00-00-000Z_s5.jsonl", "--ws--.sub--/2026-10-18T10-00-00-000Z_s6.jsonl",
+			"--ws--.sub--/2026-10-18T11-00-00-000Z_s7.jsonl", "--ws--a--/2026-10-18T10-00-00-000Z_s8.jsonl",
 		}
 		for _, rel := range want {
 			writeFile0600(t, filepath.Join(sessionsRoot, rel), []byte("{}\n"))
 		}
-
-		root, err := security.OpenExternalSource(sessionsRoot)
-		if err != nil {
-			t.Fatalf("OpenExternalSource: %v", err)
-		}
-		defer root.Close()
-
+		root := openExtRoot(t, sessionsRoot)
 		for _, limit := range []int{1, 2, 3, 10} {
-			var got []string
-			cursor := ""
-			for pages := 0; pages < 20; pages++ {
-				page, err := a.WalkPage(root, sessionsRoot, cursor, limit, adapter.WalkBudget{MaxEntries: 100})
-				if err != nil {
-					t.Fatalf("limit=%d after=%q: %v", limit, cursor, err)
-				}
-				for _, e := range page.Entries {
-					got = append(got, e.RelPath)
-				}
-				if page.Exhausted {
-					break
-				}
-				if page.NextCursor == "" || page.NextCursor == cursor {
-					t.Fatalf("limit=%d cursor failed to advance: prev=%q next=%q", limit, cursor, page.NextCursor)
-				}
-				cursor = page.NextCursor
-			}
-			if strings.Join(got, ",") != strings.Join(want, ",") {
+			if got, _ := walkAll(t, a, root, sessionsRoot, limit); strings.Join(got, ",") != strings.Join(want, ",") {
 				t.Fatalf("limit=%d got %v, want %v", limit, got, want)
 			}
 		}
-
-		midPage, err := a.WalkPage(root, sessionsRoot, want[0], 10, adapter.WalkBudget{MaxEntries: 100})
-		if err != nil {
-			t.Fatalf("mid-dir cursor WalkPage: %v", err)
-		}
-		var midGot []string
-		for _, e := range midPage.Entries {
-			midGot = append(midGot, e.RelPath)
-		}
-		if !midPage.Exhausted || strings.Join(midGot, ",") != strings.Join(want[1:], ",") {
-			t.Fatalf("mid-dir cursor got (%v, exhausted=%v), want (%v, true)", midGot, midPage.Exhausted, want[1:])
-		}
-
-		dirPage, err := a.WalkPage(root, sessionsRoot, "--ws--/", 10, adapter.WalkBudget{MaxEntries: 100})
-		if err != nil {
-			t.Fatalf("dir cursor WalkPage: %v", err)
-		}
-		var dirGot []string
-		for _, e := range dirPage.Entries {
-			dirGot = append(dirGot, e.RelPath)
-		}
-		if !dirPage.Exhausted || strings.Join(dirGot, ",") != strings.Join(want[2:], ",") {
-			t.Fatalf("dir cursor got (%v, exhausted=%v), want (%v, true)", dirGot, dirPage.Exhausted, want[2:])
+		for _, tc := range []struct {
+			cursor string
+			want   []string
+		}{{want[0], want[1:]}, {"--ws--/", want[2:]}} {
+			page, err := a.WalkPage(root, sessionsRoot, tc.cursor, 10, adapter.WalkBudget{MaxEntries: 100})
+			var got []string
+			for _, e := range page.Entries {
+				got = append(got, e.RelPath)
+			}
+			if err != nil || !page.Exhausted || strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("cursor=%q got (%v, exhausted=%v, err=%v), want %v", tc.cursor, got, page.Exhausted, err, tc.want)
+			}
 		}
 	})
 
 	t.Run("file_cursor_before_trailing_blobs_continues_to_dash_sibling", func(t *testing.T) {
-		tmp := makePrivateTempDir(t)
-		sessionsRoot := filepath.Join(tmp, "sessions")
-		f1 := "--ws--/2026-10-18T10-00-00-000Z_s1.jsonl"
-		f2 := "--ws---/2026-10-18T10-00-00-000Z_s2.jsonl"
+		sessionsRoot := filepath.Join(makePrivateTempDir(t), "sessions")
+		f1, f2 := "--ws--/2026-10-18T10-00-00-000Z_s1.jsonl", "--ws---/2026-10-18T10-00-00-000Z_s2.jsonl"
 		writeFile0600(t, filepath.Join(sessionsRoot, f1), []byte("{}\n"))
 		mkdirMode0700(t, filepath.Join(sessionsRoot, "--ws--", "z-blobs"))
 		writeFile0600(t, filepath.Join(sessionsRoot, f2), []byte("{}\n"))
-
-		root, err := security.OpenExternalSource(sessionsRoot)
-		if err != nil {
-			t.Fatalf("OpenExternalSource: %v", err)
-		}
-		defer root.Close()
+		root := openExtRoot(t, sessionsRoot)
 
 		p1, err := a.WalkPage(root, sessionsRoot, "", 1, adapter.WalkBudget{MaxEntries: 100})
-		if err != nil {
-			t.Fatalf("page 1: %v", err)
+		if err != nil || p1.Exhausted || p1.NextCursor != f1 || len(p1.Entries) != 1 || p1.Entries[0].RelPath != f1 {
+			t.Fatalf("page 1: %+v err=%v", p1, err)
 		}
-		if p1.Exhausted || p1.NextCursor != f1 || len(p1.Entries) != 1 || p1.Entries[0].RelPath != f1 {
-			t.Fatalf("unexpected page 1: %+v", p1)
-		}
-
-		p2, err := a.WalkPage(root, sessionsRoot, p1.NextCursor, 1, adapter.WalkBudget{MaxEntries: 100})
-		if err != nil {
-			t.Fatalf("page 2: %v", err)
-		}
-		if p2.Exhausted || p2.NextCursor != "--ws---/" || len(p2.Entries) != 1 || p2.Entries[0].RelPath != f2 {
-			t.Fatalf("unexpected page 2: %+v", p2)
+		if p2, err := a.WalkPage(root, sessionsRoot, p1.NextCursor, 1, adapter.WalkBudget{MaxEntries: 100}); err != nil || p2.Exhausted || p2.NextCursor != "--ws---/" || len(p2.Entries) != 1 || p2.Entries[0].RelPath != f2 {
+			t.Fatalf("page 2: %+v err=%v", p2, err)
 		}
 	})
 
 	t.Run("top_level_file_below_slash_after_dir_cursor", func(t *testing.T) {
-		tmp := makePrivateTempDir(t)
-		sessionsRoot := filepath.Join(tmp, "sessions")
-		f1 := "--ws--/2026-10-18T10-00-00-000Z_s1.jsonl"
+		sessionsRoot := filepath.Join(makePrivateTempDir(t), "sessions")
 		flat := "2026-10-18T11-00-00-000Z_flat1.jsonl"
-		writeFile0600(t, filepath.Join(sessionsRoot, f1), []byte("{}\n"))
+		writeFile0600(t, filepath.Join(sessionsRoot, "--ws--/2026-10-18T10-00-00-000Z_s1.jsonl"), []byte("{}\n"))
 		writeFile0600(t, filepath.Join(sessionsRoot, "--ws---stray.txt"), []byte("noise\n"))
 		writeFile0600(t, filepath.Join(sessionsRoot, flat), []byte("{}\n"))
-
-		root, err := security.OpenExternalSource(sessionsRoot)
-		if err != nil {
-			t.Fatalf("OpenExternalSource: %v", err)
-		}
-		defer root.Close()
-
-		p2, err := a.WalkPage(root, sessionsRoot, "--ws--/", 10, adapter.WalkBudget{MaxEntries: 100})
-		if err != nil {
-			t.Fatalf("WalkPage after --ws--/: %v", err)
-		}
-		if !p2.Exhausted || !p2.Unavailable || len(p2.Entries) != 1 || p2.Entries[0].RelPath != flat {
-			t.Fatalf("expected Unavailable=true and flat entry %q, got %+v", flat, p2)
+		p2, err := a.WalkPage(openExtRoot(t, sessionsRoot), sessionsRoot, "--ws--/", 10, adapter.WalkBudget{MaxEntries: 100})
+		if err != nil || !p2.Exhausted || !p2.Unavailable || len(p2.Entries) != 1 || p2.Entries[0].RelPath != flat {
+			t.Fatalf("got (%+v, %v), want Unavailable + %q", p2, err, flat)
 		}
 	})
 }
 
 func TestExtractEntryIDAndRecordSourceTimestamp(t *testing.T) {
-	header := []byte(`{"type":"session","version":3,"id":"sess1","timestamp":"2026-10-18T12:34:56.789Z","cwd":"/work"}`)
-	if id, ok := pi.ExtractEntryID(header); ok || id != "" {
-		t.Fatalf("session header must not yield entry ID, got (%q, %v)", id, ok)
+	if id, ok := pi.ExtractEntryID([]byte(`{"type":"session","version":3,"id":"sess1","timestamp":"2026-10-18T12:34:56.789Z","cwd":"/work"}`)); ok || id != "" {
+		t.Fatalf("session header yielded (%q, %v)", id, ok)
 	}
 	if id, ok := pi.ExtractEntryID([]byte(`{"type":"message","id":"a1b2c3d4","parentId":null}`)); !ok || id != "a1b2c3d4" {
-		t.Fatalf("expected a1b2c3d4, got (%q, %v)", id, ok)
+		t.Fatalf("got (%q, %v)", id, ok)
 	}
 	if id, ok := pi.ExtractEntryID([]byte(`{"type":"message","id":"first","\u0069d":"second"}`)); !ok || id != "second" {
-		t.Fatalf("expected last-wins escaped key 'second', got (%q, %v)", id, ok)
+		t.Fatalf("escaped last-wins got (%q, %v)", id, ok)
 	}
-	for _, bad := range [][]byte{
-		[]byte(`{"type":"message","id":""}`),
-		[]byte(`{"type":"message","id":"bad\nid"}`),
-		[]byte(`{"type":"message","id":"` + strings.Repeat("x", 129) + `"}`),
-		[]byte(`{"id":"missing_type"}`),
-		[]byte(`not-json`),
-	} {
-		if id, ok := pi.ExtractEntryID(bad); ok {
+	for _, bad := range []string{`{"type":"message","id":""}`, `{"type":"message","id":"bad\nid"}`, `{"type":"message","id":"` + strings.Repeat("x", 129) + `"}`, `{"id":"missing_type"}`, `not-json`} {
+		if id, ok := pi.ExtractEntryID([]byte(bad)); ok {
 			t.Errorf("expected false for %s, got %q", bad, id)
 		}
 	}
@@ -525,111 +350,43 @@ func TestExtractEntryIDAndRecordSourceTimestamp(t *testing.T) {
 
 func TestClassifyRecordMatrixAndSurfaceSanitization(t *testing.T) {
 	a := pi.New()
-
-	cases := []struct {
-		name        string
-		line        string
-		wantRole    model.ObservationRole
-		wantSrc     model.SourceRole
-		wantSurf    bool
-		wantUnsup   bool
-		wantReason  adapter.UnsupportedRecordReason
-		wantGap     bool
-		wantEntryID string
+	for _, tc := range []struct {
+		name, line, entryID string
+		role                model.ObservationRole
+		src                 model.SourceRole
+		surf, unsup, gap    bool
+		reason              adapter.UnsupportedRecordReason
 	}{
-		{
-			name:     "session_header",
-			line:     `{"type":"session","id":"s1","timestamp":"2026-12-08T09:00:00Z","cwd":"/w"}`,
-			wantRole: model.ObservationRoleStateProbe, wantSrc: model.SourceRoleHost,
-		},
-		{
-			name:     "compaction",
-			line:     `{"type":"compaction","id":"c1"}`,
-			wantRole: model.ObservationRoleStateProbe, wantSrc: model.SourceRoleHost, wantEntryID: "c1",
-		},
-		{
-			name:     "branch_summary_nonempty",
-			line:     `{"type":"branch_summary","id":"b1","summary":"Merged auth fix"}`,
-			wantRole: model.ObservationRoleOther, wantSrc: model.SourceRoleHost, wantSurf: true, wantEntryID: "b1",
-		},
-		{
-			name:     "custom_message_empty",
-			line:     `{"type":"custom_message","id":"cm1","content":"   "}`,
-			wantRole: model.ObservationRoleOther, wantSrc: model.SourceRoleHost, wantSurf: false, wantEntryID: "cm1",
-		},
-		{
-			name:     "user_message",
-			line:     `{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"Fix bug"}]}}`,
-			wantRole: model.ObservationRoleMessage, wantSrc: model.SourceRoleUser, wantSurf: true, wantEntryID: "u1",
-		},
-		{
-			name:     "assistant_text_shuffled_keys",
-			line:     `{"message":{"content":[{"text":"Done!","type":"text"},{"type":"toolCall","name":"bash"}],"role":"assistant"},"id":"a1","type":"message"}`,
-			wantRole: model.ObservationRoleMessage, wantSrc: model.SourceRoleAssistant, wantSurf: true, wantEntryID: "a1",
-		},
-		{
-			name:     "assistant_toolcall_intent",
-			line:     `{"type":"message","id":"a2","message":{"role":"assistant","content":[{"type":"text","text":"  "},{"type":"toolCall","name":"bash"}]}}`,
-			wantRole: model.ObservationRoleIntent, wantSrc: model.SourceRoleAssistant, wantSurf: true, wantEntryID: "a2",
-		},
-		{
-			name:     "assistant_thinking_only",
-			line:     `{"type":"message","id":"a3","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}}`,
-			wantRole: model.ObservationRoleOther, wantSrc: model.SourceRoleAssistant, wantUnsup: true, wantReason: adapter.UnsupportedReasoning, wantEntryID: "a3",
-		},
-		{
-			name:     "tool_result",
-			line:     `{"type":"message","id":"t1","message":{"role":"toolResult","content":"ok"}}`,
-			wantRole: model.ObservationRoleResult, wantSrc: model.SourceRoleTool, wantSurf: true, wantEntryID: "t1",
-		},
-		{
-			name:     "bash_execution_included",
-			line:     `{"type":"message","id":"be1","message":{"role":"bashExecution","excludeFromContext":false}}`,
-			wantRole: model.ObservationRoleResult, wantSrc: model.SourceRoleTool, wantSurf: true, wantEntryID: "be1",
-		},
-		{
-			name:     "bash_execution_excluded",
-			line:     `{"type":"message","id":"be2","message":{"role":"bashExecution","excludeFromContext":true}}`,
-			wantRole: model.ObservationRoleResult, wantSrc: model.SourceRoleTool, wantSurf: false, wantEntryID: "be2",
-		},
-		{
-			name:     "unknown_type",
-			line:     `{"type":"future_record_v9","id":"f1"}`,
-			wantRole: model.ObservationRoleOther, wantSrc: model.SourceRoleImported, wantUnsup: true, wantReason: adapter.UnsupportedUnknownRecordType, wantEntryID: "f1",
-		},
-		{
-			name:     "corrupt_json_gap",
-			line:     `{"type":"message","broken":`,
-			wantRole: model.ObservationRoleOther, wantSrc: model.SourceRoleImported, wantUnsup: true, wantReason: adapter.UnsupportedCorruptJSON, wantGap: true,
-		},
-	}
-
-	for _, tc := range cases {
+		{"session_header", `{"type":"session","id":"s1","timestamp":"2026-12-08T09:00:00Z","cwd":"/w"}`, "", model.ObservationRoleStateProbe, model.SourceRoleHost, false, false, false, ""},
+		{"compaction", `{"type":"compaction","id":"c1"}`, "c1", model.ObservationRoleStateProbe, model.SourceRoleHost, false, false, false, ""},
+		{"branch_summary_nonempty", `{"type":"branch_summary","id":"b1","summary":"Merged auth fix"}`, "b1", model.ObservationRoleOther, model.SourceRoleHost, true, false, false, ""},
+		{"custom_message_empty", `{"type":"custom_message","id":"cm1","content":"   "}`, "cm1", model.ObservationRoleOther, model.SourceRoleHost, false, false, false, ""},
+		{"user_message", `{"type":"message","id":"u1","message":{"role":"user","content":[{"type":"text","text":"Fix bug"}]}}`, "u1", model.ObservationRoleMessage, model.SourceRoleUser, true, false, false, ""},
+		{"assistant_text_shuffled", `{"message":{"content":[{"text":"Done!","type":"text"},{"type":"toolCall","name":"bash"}],"role":"assistant"},"id":"a1","type":"message"}`, "a1", model.ObservationRoleMessage, model.SourceRoleAssistant, true, false, false, ""},
+		{"assistant_toolcall_intent", `{"type":"message","id":"a2","message":{"role":"assistant","content":[{"type":"text","text":"  "},{"type":"toolCall","name":"bash"}]}}`, "a2", model.ObservationRoleIntent, model.SourceRoleAssistant, true, false, false, ""},
+		{"assistant_thinking_only", `{"type":"message","id":"a3","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}}`, "a3", model.ObservationRoleOther, model.SourceRoleAssistant, false, true, false, adapter.UnsupportedReasoning},
+		{"tool_result", `{"type":"message","id":"t1","message":{"role":"toolResult","content":"ok"}}`, "t1", model.ObservationRoleResult, model.SourceRoleTool, true, false, false, ""},
+		{"bash_execution_included", `{"type":"message","id":"be1","message":{"role":"bashExecution","excludeFromContext":false}}`, "be1", model.ObservationRoleResult, model.SourceRoleTool, true, false, false, ""},
+		{"bash_execution_excluded", `{"type":"message","id":"be2","message":{"role":"bashExecution","excludeFromContext":true}}`, "be2", model.ObservationRoleResult, model.SourceRoleTool, false, false, false, ""},
+		{"unknown_type", `{"type":"future_record_v9","id":"f1"}`, "f1", model.ObservationRoleOther, model.SourceRoleImported, false, true, false, adapter.UnsupportedUnknownRecordType},
+		{"corrupt_json_gap", `{"type":"message","broken":`, "", model.ObservationRoleOther, model.SourceRoleImported, false, true, true, adapter.UnsupportedCorruptJSON},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := a.ClassifyRecord([]byte(tc.line))
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if got.Role != tc.wantRole || got.SourceRole != tc.wantSrc || got.SurfaceEligible != tc.wantSurf ||
-				got.Unsupported != tc.wantUnsup || got.UnsupportedReason != tc.wantReason ||
-				got.CorruptGap != tc.wantGap || got.EntryID != tc.wantEntryID {
-				t.Fatalf("got %+v, want role=%s src=%s surf=%v unsup=%v(%s) gap=%v id=%q",
-					got, tc.wantRole, tc.wantSrc, tc.wantSurf, tc.wantUnsup, tc.wantReason, tc.wantGap, tc.wantEntryID)
+			if err != nil || got.Role != tc.role || got.SourceRole != tc.src || got.SurfaceEligible != tc.surf ||
+				got.Unsupported != tc.unsup || got.UnsupportedReason != tc.reason || got.CorruptGap != tc.gap || got.EntryID != tc.entryID {
+				t.Fatalf("got (%+v, %v)", got, err)
 			}
 		})
 	}
 
 	if _, err := a.ClassifyRecord([]byte(`{"id":"no-type"}`)); !errors.Is(err, pi.ErrUnsupported) {
-		t.Fatalf("missing type got err=%v, want ErrUnsupported", err)
+		t.Fatalf("missing type got %v, want ErrUnsupported", err)
 	}
-
 	raw := []byte(`{"type":"message","message":{"role":"assistant","thinkingSignature":"sig","content":[{"type":"thinking","thinking":"secret"},{"data":"AAAA","type":"image","mimeType":"image/png"},{"type":"text","text":"visible"}]}}`)
-	surf, changed := a.SanitizeForSurface(raw, model.MaxEvidenceSurfaceBytes)
-	if !changed || surf == nil {
-		t.Fatalf("expected sanitized surface, got changed=%v surf=%q", changed, surf)
-	}
-	if bytes.Contains(surf, []byte("thinking")) || bytes.Contains(surf, []byte("AAAA")) || !bytes.Contains(surf, []byte("visible")) {
-		t.Fatalf("unexpected sanitized surface: %s", surf)
+	if surf, changed := a.SanitizeForSurface(raw, model.MaxEvidenceSurfaceBytes); !changed || surf == nil ||
+		bytes.Contains(surf, []byte("thinking")) || bytes.Contains(surf, []byte("AAAA")) || !bytes.Contains(surf, []byte("visible")) {
+		t.Fatalf("SanitizeForSurface = (%v, %s)", changed, surf)
 	}
 	big := []byte(fmt.Sprintf(`{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":%q}]}}`, strings.Repeat("x", 20*1024)))
 	if drop, _ := a.SanitizeForSurface(big, model.MaxEvidenceSurfaceBytes); drop != nil {
@@ -639,109 +396,64 @@ func TestClassifyRecordMatrixAndSurfaceSanitization(t *testing.T) {
 
 func TestBoundedTitleScanOn1GiBSparsePiJSONL(t *testing.T) {
 	chunk := strings.Join([]string{
-		`truncated-leading-fragment"}`,
-		`{"type":"model_change","id":"m1"}`,
+		`truncated-leading-fragment"}`, `{"type":"model_change","id":"m1"}`,
 		`{"type":"message","message":{"role":"assistant","content":"ignored"}}`,
 		`{"type":"message","message":{"role":"user","content":[{"type":"input_text","text":"First prompt"}]}}`,
-		`{"type":"session_info","name":"Renamed Session"}`,
-		`{"type":"truncated-tail`,
+		`{"type":"session_info","name":"Renamed Session"}`, `{"type":"truncated-tail`,
 	}, "\n")
-	infoName, userText := pi.ParseTitleFromJSONLChunk([]byte(chunk))
-	if infoName != "Renamed Session" || userText != "First prompt" {
+	if infoName, userText := pi.ParseTitleFromJSONLChunk([]byte(chunk)); infoName != "Renamed Session" || userText != "First prompt" {
 		t.Fatalf("chunk title got (%q, %q)", infoName, userText)
 	}
 
-	tmp := makePrivateTempDir(t)
-	sessionsRoot := filepath.Join(tmp, "sessions")
-	projDir := filepath.Join(sessionsRoot, "--huge-proj--")
-	mkdirMode0700(t, projDir)
-
+	sessionsRoot := filepath.Join(makePrivateTempDir(t), "sessions")
+	mkdirMode0700(t, filepath.Join(sessionsRoot, "--huge-proj--"))
 	rel := "--huge-proj--/2026-12-10T02-00-00-000Z_huge1gib.jsonl"
-	fullPath := filepath.Join(sessionsRoot, rel)
-
-	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(filepath.Join(sessionsRoot, rel), os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
-		t.Fatalf("create sparse file: %v", err)
+		t.Fatal(err)
 	}
-	header := `{"type":"session","version":3,"id":"huge1gib","timestamp":"2026-12-10T02:00:00.000Z","cwd":"/work/huge-proj"}` + "\n"
-	userLine := `{"type":"message","id":"u1","message":{"role":"user","content":"Initial user prompt"}}` + "\n"
-	if _, err := f.WriteString(header + userLine); err != nil {
-		_ = f.Close()
-		t.Fatalf("write head: %v", err)
-	}
+	_, _ = f.WriteString(`{"type":"session","version":3,"id":"huge1gib","timestamp":"2026-12-10T02:00:00.000Z","cwd":"/work/huge-proj"}` + "\n" +
+		`{"type":"message","id":"u1","message":{"role":"user","content":"Initial user prompt"}}` + "\n")
 	const oneGiB int64 = 1 << 30
-	tailLine := `{"type":"session_info","id":"si9","name":"Late Rename After 1 GiB api_key=SECRET12345678"}` + "\n"
 	if _, err := f.Seek(oneGiB, 0); err != nil {
 		_ = f.Close()
-		t.Fatalf("seek 1 GiB: %v", err)
+		t.Fatal(err)
 	}
-	if _, err := f.WriteString("\n" + tailLine); err != nil {
-		_ = f.Close()
-		t.Fatalf("write tail: %v", err)
-	}
+	_, _ = f.WriteString("\n" + `{"type":"session_info","id":"si9","name":"Late Rename After 1 GiB api_key=SECRET12345678"}` + "\n")
 	if err := f.Close(); err != nil {
-		t.Fatalf("close sparse file: %v", err)
+		t.Fatal(err)
 	}
 
-	root, err := security.OpenExternalSource(sessionsRoot)
-	if err != nil {
-		t.Fatalf("OpenExternalSource: %v", err)
-	}
-	defer root.Close()
-
+	root := openExtRoot(t, sessionsRoot)
 	id, err := root.ProbeRegularFile(t.Context(), rel)
-	if err != nil || id == nil {
-		t.Fatalf("ProbeRegularFile: %v %v", id, err)
-	}
-	if id.Size <= oneGiB {
-		t.Fatalf("expected > 1 GiB file size, got %d", id.Size)
+	if err != nil || id == nil || id.Size <= oneGiB {
+		t.Fatalf("ProbeRegularFile = (%+v, %v)", id, err)
 	}
 
 	var beforeMem, afterMem runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&beforeMem)
-
-	a := pi.New()
-	cand, err := a.ReadHeader(root, sessionsRoot, rel, *id)
-	if err != nil {
-		t.Fatalf("ReadHeader on 1 GiB sparse JSONL: %v", err)
-	}
-
+	cand, err := pi.New().ReadHeader(root, sessionsRoot, rel, *id)
 	runtime.ReadMemStats(&afterMem)
-	allocDelta := afterMem.TotalAlloc - beforeMem.TotalAlloc
-	if allocDelta > 8*1024*1024 {
-		t.Fatalf("ReadHeader allocated %d bytes on 1 GiB JSONL; must stay strictly bounded!", allocDelta)
-	}
-	wantTitle := "Late Rename After 1 GiB api_key=[REDACTED]"
-	if cand.Title != wantTitle {
-		t.Fatalf("1 GiB title = %q, want %q", cand.Title, wantTitle)
-	}
-	if cand.SessionID != "huge1gib" || cand.SourceInstanceID != "session-pi:huge1gib" || cand.IsSubagent {
-		t.Fatalf("unexpected candidate metadata: %+v", cand)
+	if err != nil || afterMem.TotalAlloc-beforeMem.TotalAlloc > 8*1024*1024 ||
+		cand.Title != "Late Rename After 1 GiB api_key=[REDACTED]" ||
+		cand.SessionID != "huge1gib" || cand.SourceInstanceID != "session-pi:huge1gib" || cand.IsSubagent {
+		t.Fatalf("1 GiB ReadHeader = (%+v, alloc=%d, err=%v)", cand, afterMem.TotalAlloc-beforeMem.TotalAlloc, err)
 	}
 }
 
 func TestConcurrentSessionOperationsRace(t *testing.T) {
-	tmp := makePrivateTempDir(t)
-	sessionsRoot := filepath.Join(tmp, "sessions")
-	mkdirMode0700(t, filepath.Join(sessionsRoot, "--race--"))
+	sessionsRoot := filepath.Join(makePrivateTempDir(t), "sessions")
 	rel := "--race--/2026-12-10T03-00-00-000Z_race1.jsonl"
 	writeFile0600(t, filepath.Join(sessionsRoot, rel), []byte(
 		`{"type":"session","version":3,"id":"race1","timestamp":"2026-12-10T03:00:00.000Z","cwd":"/work/race"}`+"\n"+
 			`{"type":"message","id":"m1","message":{"role":"user","content":"Concurrent test"}}`+"\n",
 	))
-
-	root, err := security.OpenExternalSource(sessionsRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-
+	root := openExtRoot(t, sessionsRoot)
 	id, err := root.ProbeRegularFile(t.Context(), rel)
 	if err != nil || id == nil {
 		t.Fatal(err)
 	}
-
 	a := pi.New()
 	sampleLine := []byte(`{"type":"message","id":"e42","timestamp":"2026-12-10T03:00:01.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hello"}]}}`)
 
@@ -751,13 +463,11 @@ func TestConcurrentSessionOperationsRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 25 {
-				cand, err := a.ReadHeader(root, sessionsRoot, rel, *id)
-				if err != nil || cand.Title != "Concurrent test" {
+				if cand, err := a.ReadHeader(root, sessionsRoot, rel, *id); err != nil || cand.Title != "Concurrent test" {
 					t.Errorf("ReadHeader concurrent: %+v %v", cand, err)
 					return
 				}
-				rec, err := a.ClassifyRecord(sampleLine)
-				if err != nil || rec.EntryID != "e42" || rec.Role != model.ObservationRoleMessage {
+				if rec, err := a.ClassifyRecord(sampleLine); err != nil || rec.EntryID != "e42" || rec.Role != model.ObservationRoleMessage {
 					t.Errorf("ClassifyRecord concurrent: %+v %v", rec, err)
 					return
 				}
@@ -777,9 +487,7 @@ func BenchmarkReadHeaderLargePiJSONL(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
-	if err := os.Chmod(dir, 0o700); err != nil {
-		b.Fatal(err)
-	}
+	_ = os.Chmod(dir, 0o700)
 	sessionsRoot := filepath.Join(dir, "sessions")
 	projDir := filepath.Join(sessionsRoot, "--bench--")
 	if err := os.MkdirAll(projDir, 0o700); err != nil {
@@ -789,13 +497,12 @@ func BenchmarkReadHeaderLargePiJSONL(b *testing.B) {
 	_ = os.Chmod(projDir, 0o700)
 
 	rel := "--bench--/2026-12-10T04-00-00-000Z_bench64m.jsonl"
-	fullPath := filepath.Join(sessionsRoot, rel)
-	f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	f, err := os.OpenFile(filepath.Join(sessionsRoot, rel), os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 	if err != nil {
 		b.Fatal(err)
 	}
-	_, _ = f.WriteString(`{"type":"session","version":3,"id":"bench64m","timestamp":"2026-12-10T04:00:00.000Z","cwd":"/work/bench"}` + "\n")
-	_, _ = f.WriteString(`{"type":"message","id":"m0","message":{"role":"user","content":"Benchmark prompt"}}` + "\n")
+	_, _ = f.WriteString(`{"type":"session","version":3,"id":"bench64m","timestamp":"2026-12-10T04:00:00.000Z","cwd":"/work/bench"}` + "\n" +
+		`{"type":"message","id":"m0","message":{"role":"user","content":"Benchmark prompt"}}` + "\n")
 	filler := `{"type":"message","id":"pad","message":{"role":"assistant","content":[{"type":"text","text":"` + strings.Repeat("a", 4000) + `"}]}}` + "\n"
 	for written := 0; written < 64*1024*1024; written += len(filler) {
 		if _, err := f.WriteString(filler); err != nil {
@@ -817,26 +524,19 @@ func BenchmarkReadHeaderLargePiJSONL(b *testing.B) {
 	if err != nil || id == nil {
 		b.Fatalf("probe: %v %v", id, err)
 	}
-
 	a := pi.New()
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		cand, err := a.ReadHeader(root, sessionsRoot, rel, *id)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if cand.Title != "Bench Final Title" {
-			b.Fatalf("unexpected title: %q", cand.Title)
+		if cand, err := a.ReadHeader(root, sessionsRoot, rel, *id); err != nil || cand.Title != "Bench Final Title" {
+			b.Fatalf("ReadHeader = (%+v, %v)", cand, err)
 		}
 	}
 }
 
 func BenchmarkClassifyAndExtractStreaming(b *testing.B) {
 	payload, _ := json.Marshal(map[string]any{
-		"type":      "message",
-		"id":        "entry-019d",
-		"timestamp": "2026-12-10T04:00:01.250Z",
+		"type": "message", "id": "entry-019d", "timestamp": "2026-12-10T04:00:01.250Z",
 		"message": map[string]any{
 			"role": "assistant",
 			"content": []map[string]any{
@@ -851,8 +551,7 @@ func BenchmarkClassifyAndExtractStreaming(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		rec, err := a.ClassifyRecord(payload)
-		if err != nil || rec.EntryID != "entry-019d" {
+		if rec, err := a.ClassifyRecord(payload); err != nil || rec.EntryID != "entry-019d" {
 			b.Fatalf("classify: %+v %v", rec, err)
 		}
 		if eid, ok := a.ExtractEntryID(payload); !ok || eid != "entry-019d" {

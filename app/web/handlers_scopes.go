@@ -2,44 +2,55 @@ package web
 
 import (
 	"context"
-	"path"
 	"strconv"
 	"strings"
 
-	"evertrace/core/model"
 	"evertrace/storage/store"
 )
 
-func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasOnlyKeys(payload, "kind", "query", "after", "expected_frontier", "limit") {
-		return nil, errInvalidInput()
-	}
-	expectedFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
+type readScopesReq struct {
+	Kind  string `json:"kind"`
+	Query *struct {
+		Parent *scopeInput `json:"parent,omitempty"`
+		Name   *string     `json:"name,omitempty"`
+	} `json:"query,omitempty"`
+	After *string `json:"after,omitempty"`
+	Limit int     `json:"limit,omitempty"`
+}
+
+type scopeItem struct {
+	Selection         scopeInput `json:"selection"`
+	Label             string     `json:"label"`
+	KindLabel         string     `json:"kind_label"`
+	Lifecycle         string     `json:"lifecycle"`
+	PathHint          string     `json:"path_hint,omitempty"`
+	TitleState        string     `json:"title_state"`
+	RestrictionLabels []string   `json:"restriction_labels,omitempty"`
+	HasChildren       bool       `json:"has_children"`
+}
+
+func (s *Server) handleReadScopes(ctx context.Context, raw []byte) (any, error) {
+	req, err := decodeStrictStruct[readScopesReq](raw)
 	if err != nil {
 		return nil, err
 	}
-	limit, err := parseOptionalLimit(payload, 32, 64)
+	limit, err := clampLimit(req.Limit, 32, 64)
 	if err != nil {
 		return nil, err
 	}
 
-	var parent *normalizedScope
+	var parent *scopeInput
 	nameFilter := ""
-	if rawQ, exists := payload["query"]; exists && rawQ != nil {
-		qm, ok := rawQ.(map[string]any)
-		if !ok || !hasOnlyKeys(qm, "parent", "name") {
-			return nil, errInvalidInput()
-		}
-		if rawP, exists := qm["parent"]; exists && rawP != nil {
-			p, err := normalizeScopeInput(rawP, true)
-			if err != nil {
+	if req.Query != nil {
+		if req.Query.Parent != nil {
+			if err := req.Query.Parent.validate(true); err != nil {
 				return nil, err
 			}
-			parent = &p
+			parent = req.Query.Parent
 		}
-		if rawN, exists := qm["name"]; exists && rawN != nil {
-			ns, ok := rawN.(string)
-			if !ok || len(ns) > 256 || ns != strings.TrimSpace(ns) {
+		if req.Query.Name != nil {
+			ns := *req.Query.Name
+			if len(ns) > 256 || ns != strings.TrimSpace(ns) {
 				return nil, errInvalidInput()
 			}
 			for _, r := range ns {
@@ -51,18 +62,15 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 		}
 	}
 
-	afterCursor := ""
-	if hasAfter {
-		if !strings.HasPrefix(afterStr, "object:work:") {
-			return nil, errInvalidInput()
-		}
-		afterCursor = afterStr
+	afterCursor := derefStr(req.After)
+	if afterCursor != "" && !strings.HasPrefix(afterCursor, "object:work:") {
+		return nil, errInvalidInput()
 	}
 
 	var (
 		frontier        uint64
-		items           []ScopeItemView
-		nextCur         any
+		items           []scopeItem
+		nextCur         *string
 		total           int64
 		parentAvailable = true
 		namesComplete   = true
@@ -73,9 +81,7 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 			return err
 		}
 		frontier = uint64(max(meta.SeqCounter, 0))
-		if expectedFrontier != nil && frontier < *expectedFrontier {
-			return store.ErrConflict
-		}
+
 		var rawItems []store.ScopeDirectoryItem
 		pageCur := ""
 		for range 16 {
@@ -93,15 +99,9 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 		if parent != nil {
 			foundParent := false
 			for _, it := range rawItems {
-				if parent.Kind == "repository" && it.Kind == "repository" && it.ID == parent.RepositoryID {
-					foundParent = true
-					break
-				}
-				if parent.Kind == "worktree" && it.Kind == "worktree" && it.ID == parent.WorktreeID {
-					foundParent = true
-					break
-				}
-				if parent.Kind == "task" && it.Kind == "task" && it.ID == parent.TaskID {
+				if (parent.Kind == "repository" && it.Kind == "repository" && it.ID == parent.RepositoryID) ||
+					(parent.Kind == "worktree" && it.Kind == "worktree" && it.ID == parent.WorktreeID) ||
+					(parent.Kind == "task" && it.Kind == "task" && it.ID == parent.TaskID) {
 					foundParent = true
 					break
 				}
@@ -117,14 +117,12 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 
 		linkedIDs := map[string]bool{}
 		if parent != nil && parent.Kind == "task" {
-			taskOK, tErr := rx.IsTaskReadable(parent.TaskID)
-			if tErr != nil {
-				return tErr
-			}
-			if taskOK {
-				repos, wts, lErr := rx.ResolveTaskScopeLinks(parent.TaskID)
-				if lErr != nil {
-					return lErr
+			if ok, err := rx.IsTaskReadable(parent.TaskID); err != nil {
+				return err
+			} else if ok {
+				repos, wts, err := rx.ResolveTaskScopeLinks(parent.TaskID)
+				if err != nil {
+					return err
 				}
 				for _, r := range repos {
 					if ok, rErr := rx.IsRepositoryReadable(r); rErr == nil && ok {
@@ -138,14 +136,12 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 				}
 			}
 		} else if parent != nil && parent.Kind == "worktree" {
-			wtOK, wErr := rx.IsScopeReadable("", parent.WorktreeID, "")
-			if wErr != nil {
-				return wErr
-			}
-			if wtOK {
-				taskIDs, lErr := rx.ListWorktreeLinkedTaskIDs(parent.WorktreeID)
-				if lErr != nil {
-					return lErr
+			if ok, err := rx.IsScopeReadable("", parent.WorktreeID, ""); err != nil {
+				return err
+			} else if ok {
+				taskIDs, err := rx.ListWorktreeLinkedTaskIDs(parent.WorktreeID)
+				if err != nil {
+					return err
 				}
 				for _, tid := range taskIDs {
 					if ok, tErr := rx.IsTaskReadable(tid); tErr == nil && ok {
@@ -155,34 +151,35 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 			}
 		}
 
-		type scopeEntry struct {
+		type entry struct {
 			cursorKey string
-			view      ScopeItemView
+			item      scopeItem
 		}
-		all := make([]scopeEntry, 0, len(rawItems))
+		all := make([]entry, 0, len(rawItems))
 		lowerFilter := strings.ToLower(nameFilter)
 		for _, it := range rawItems {
-			if parent == nil {
+			switch {
+			case parent == nil:
 				if it.Kind != "repository" && it.Kind != "task" {
 					continue
 				}
-			} else if parent.Kind == "repository" {
+			case parent.Kind == "repository":
 				if it.Kind != "worktree" || it.RepositoryID == nil || *it.RepositoryID != parent.RepositoryID {
 					continue
 				}
-			} else if parent.Kind == "task" {
+			case parent.Kind == "task":
 				if !linkedIDs[it.ID] {
 					continue
 				}
-			} else if parent.Kind == "worktree" {
+			case parent.Kind == "worktree":
 				if it.Kind != "task" || !linkedIDs[it.ID] {
 					continue
 				}
-			} else {
+			default:
 				continue
 			}
 
-			view, nameOK := buildScopeItemView(rx, it)
+			view, nameOK := buildScopeItem(rx, it)
 			if !nameOK {
 				namesComplete = false
 			}
@@ -199,7 +196,7 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 					continue
 				}
 			}
-			all = append(all, scopeEntry{cursorKey: it.CursorKey, view: view})
+			all = append(all, entry{cursorKey: it.CursorKey, item: view})
 		}
 		total = int64(len(all))
 
@@ -219,69 +216,39 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 		}
 		rem := all[start:]
 		if len(rem) > limit {
-			nextCur = rem[limit-1].cursorKey
+			c := rem[limit-1].cursorKey
+			nextCur = &c
 			rem = rem[:limit]
 		}
-		items = make([]ScopeItemView, 0, len(rem))
+		items = make([]scopeItem, 0, len(rem))
 		for _, sc := range rem {
-			items = append(items, sc.view)
+			items = append(items, sc.item)
 		}
 		return nil
 	}); err != nil {
-		if err == store.ErrConflict {
-			return map[string]any{"conflict": true}, nil
-		}
 		return nil, err
 	}
 
-	htmlStr, err := s.renderTemplate("scopes.html", ScopesData{Items: items})
-	if err != nil {
-		return nil, err
-	}
-	var parentOut any
-	if parent != nil {
-		parentOut = parent.toMap()
-	}
-	queryOut := map[string]any{"parent": parentOut, "name": nameFilter}
 	var matchingOut any
-	accuracy := "exact"
 	if nameFilter == "" || namesComplete {
 		matchingOut = strconv.FormatInt(total, 10)
-	} else {
-		accuracy = "unknown"
 	}
 	return map[string]any{
-		"html":             htmlStr,
-		"query":            queryOut,
+		"items":            items,
+		"query":            map[string]any{"parent": parent, "name": nameFilter},
 		"frontier":         strconv.FormatUint(frontier, 10),
 		"next_cursor":      nextCur,
 		"parent_available": parentAvailable,
 		"complete":         parentAvailable,
 		"names_complete":   namesComplete,
 		"matching_count":   matchingOut,
-		"count_basis": map[string]any{
-			"unit":      "scope_identity",
-			"parent":    parentOut,
-			"time_kind": "current",
-			"accuracy":  accuracy,
-		},
 	}, nil
 }
 
-func pathBasename(p string) (string, bool) {
-	base := path.Base(strings.TrimRight(p, "/"))
-	if base == "" || base == "." || base == "/" || base == ".." {
-		return "", false
-	}
-	return base, true
-}
-
-func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeItemView, bool) {
+func buildScopeItem(rx *store.ReadTx, it store.ScopeDirectoryItem) (scopeItem, bool) {
 	switch it.Kind {
 	case "repository":
-		sel := map[string]any{"kind": "repository", "repository_id": it.ID}
-		label := it.ID
-		pathHint := ""
+		label, pathHint := it.ID, ""
 		var restrictions []string
 		if repo, err := rx.GetRepository(it.ID); err == nil && repo != nil {
 			pathHint = repo.CurrentPath
@@ -295,8 +262,8 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeIte
 				restrictions = append(restrictions, "仓库信任已撤销")
 			}
 		}
-		return ScopeItemView{
-			Selection:         sel,
+		return scopeItem{
+			Selection:         scopeInput{Kind: "repository", RepositoryID: it.ID},
 			Label:             SlicePrefix(label, 160),
 			KindLabel:         "项目",
 			Lifecycle:         "active",
@@ -306,10 +273,7 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeIte
 			HasChildren:       it.HasChildren,
 		}, true
 	case "worktree":
-		sel := map[string]any{"kind": "worktree", "worktree_id": it.ID}
-		label := "工作树 " + it.ID
-		pathHint := ""
-		lifecycle := "active"
+		label, pathHint, lifecycle := "工作树 "+it.ID, "", "active"
 		var restrictions []string
 		if wt, err := rx.GetCurrentWorktree(it.ID); err == nil && wt != nil {
 			lifecycle = wt.Lifecycle
@@ -323,8 +287,8 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeIte
 				restrictions = append(restrictions, "工作树非活跃状态")
 			}
 		}
-		return ScopeItemView{
-			Selection:         sel,
+		return scopeItem{
+			Selection:         scopeInput{Kind: "worktree", WorktreeID: it.ID},
 			Label:             SlicePrefix(label, 160),
 			KindLabel:         "分支",
 			Lifecycle:         lifecycle,
@@ -334,11 +298,7 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeIte
 			HasChildren:       it.HasChildren,
 		}, true
 	default:
-		sel := map[string]any{"kind": "task", "task_id": it.ID}
-		label := "任务 " + ShortRef(it.ID)
-		lifecycle := "active"
-		titleState := "metadata"
-		nameComplete := true
+		label, lifecycle, titleState, nameComplete := "任务 "+ShortRef(it.ID), "active", "metadata", true
 		readable, rErr := rx.IsTaskReadable(it.ID)
 		task, tErr := rx.GetCurrentTask(it.ID)
 		if tErr == nil && task != nil {
@@ -351,48 +311,13 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeIte
 			label = strings.Join(strings.Fields(task.CanonicalGoal), " ")
 			titleState = "content_ready"
 		}
-		hasChildren := it.HasChildren
-		if !readable {
-			hasChildren = false
-		}
-		return ScopeItemView{
-			Selection:   sel,
+		return scopeItem{
+			Selection:   scopeInput{Kind: "task", TaskID: it.ID},
 			Label:       SlicePrefix(label, 160),
 			KindLabel:   "任务",
 			Lifecycle:   lifecycle,
 			TitleState:  titleState,
-			HasChildren: hasChildren,
+			HasChildren: it.HasChildren && readable,
 		}, nameComplete
-	}
-}
-
-func resolveScopeDisplayTx(rx *store.ReadTx, scope model.Scope) string {
-	switch scope.Kind {
-	case model.ScopeGlobal:
-		return "全局"
-	case model.ScopeTask:
-		if scope.TaskID != "" {
-			return "任务 " + ShortRef(scope.TaskID.String())
-		}
-		return "任务"
-	case model.ScopeRepository, model.ScopeWorktree:
-		prefix := "仓库"
-		if scope.Kind == model.ScopeWorktree {
-			prefix = "工作树"
-		}
-		repoID := scope.RepositoryID.String()
-		if repoID == "" {
-			return TranslateEnum(string(scope.Kind))
-		}
-		if rx != nil {
-			if r, err := rx.GetRepository(repoID); err == nil && r != nil && r.CurrentPath != "" {
-				if base, ok := pathBasename(r.CurrentPath); ok {
-					return prefix + "：" + base
-				}
-			}
-		}
-		return prefix + "：" + ShortRef(repoID)
-	default:
-		return TranslateEnum(string(scope.Kind))
 	}
 }

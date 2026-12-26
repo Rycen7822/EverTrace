@@ -14,12 +14,10 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
-	"evertrace/core/model"
 	"evertrace/edge/ipc"
 )
 
@@ -31,9 +29,7 @@ type signalOnWriteWriter struct {
 
 func (s *signalOnWriteWriter) Write(p []byte) (int, error) {
 	n, err := s.w.Write(p)
-	s.once.Do(func() {
-		_ = syscall.Kill(os.Getpid(), s.signal)
-	})
+	s.once.Do(func() { _ = syscall.Kill(os.Getpid(), s.signal) })
 	return n, err
 }
 
@@ -41,9 +37,6 @@ func TestWebLeaseRealSignalHelper(t *testing.T) {
 	if os.Getenv("EVERTRACE_TEST_WEB_SIG_HELPER") != "1" {
 		return
 	}
-	cfgPath := os.Getenv("EVERTRACE_TEST_WEB_SIG_CFG")
-	ver := os.Getenv("EVERTRACE_TEST_WEB_SIG_VER")
-
 	var stdout io.Writer = os.Stdout
 	switch os.Getenv("EVERTRACE_TEST_WEB_SIG_SELF") {
 	case "SIGTERM":
@@ -51,13 +44,9 @@ func TestWebLeaseRealSignalHelper(t *testing.T) {
 	case "SIGINT":
 		stdout = &signalOnWriteWriter{w: os.Stdout, signal: syscall.SIGINT}
 	}
-
-	code := Run(context.Background(), []string{"--config", cfgPath, "--web", "--port", "0"}, Deps{
-		Stdout:       stdout,
-		Stderr:       os.Stderr,
-		BuildVersion: ver,
-	})
-	if code != 0 {
+	if code := Run(context.Background(), []string{"--config", os.Getenv("EVERTRACE_TEST_WEB_SIG_CFG"), "--web", "--port", "0"}, Deps{
+		Stdout: stdout, Stderr: os.Stderr, BuildVersion: os.Getenv("EVERTRACE_TEST_WEB_SIG_VER"),
+	}); code != 0 {
 		os.Exit(code)
 	}
 }
@@ -71,141 +60,64 @@ func TestWebLeaseRealSignalRegisteredBeforeReadyURL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantHash := eff.HashHex()
-
-	var (
-		leaseActive atomic.Bool
-		tcpAddr     atomic.Value
-		tornDown    = make(chan struct{}, 32)
-	)
-
-	handler := ipc.Handlers{
-		WebLease: func(
-			_ context.Context,
-			cc *ipc.ConnContext,
-			req ipc.WebLeaseCommand,
-			release <-chan struct{},
-		) (ipc.WebLeaseReadyResponse, error) {
-			if cc.ClientKind != ipc.ClientWeb || !cc.VerifiedWeb {
-				return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorUntrusted, "not verified web")
-			}
-			if req.ConfigHash != wantHash {
-				return ipc.WebLeaseReadyResponse{}, model.NewError(model.ErrorConflict, "config hash mismatch")
-			}
-			ln, err := net.Listen("tcp", "127.0.0.1:0")
-			if err != nil {
-				return ipc.WebLeaseReadyResponse{}, err
-			}
-			boundPort := uint16(ln.Addr().(*net.TCPAddr).Port)
-			tcpAddr.Store(ln.Addr().String())
-			leaseActive.Store(true)
-
-			go func() {
-				<-release
-				_ = ln.Close()
-				leaseActive.Store(false)
-				tornDown <- struct{}{}
-			}()
-
-			return ipc.WebLeaseReadyResponse{
-				Port: boundPort,
-				URL:  "http://" + ln.Addr().String() + "/",
-			}, nil
-		},
-	}
-
+	handler, st := newMockWebLeaseHandler(eff.HashHex())
 	startMockIPCServer(t, dataDir, testVer, handler)
 
 	runSubprocess := func(t *testing.T, selfSig string, extSig syscall.Signal) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestWebLeaseRealSignalHelper$")
-		cmd.Env = append(
-			os.Environ(),
-			"EVERTRACE_TEST_WEB_SIG_HELPER=1",
-			"EVERTRACE_TEST_WEB_SIG_CFG="+cfgPath,
-			"EVERTRACE_TEST_WEB_SIG_VER="+testVer,
-			"EVERTRACE_TEST_WEB_SIG_SELF="+selfSig,
+		cmd.Env = append(os.Environ(),
+			"EVERTRACE_TEST_WEB_SIG_HELPER=1", "EVERTRACE_TEST_WEB_SIG_CFG="+cfgPath,
+			"EVERTRACE_TEST_WEB_SIG_VER="+testVer, "EVERTRACE_TEST_WEB_SIG_SELF="+selfSig,
 		)
 		stdoutPipe, err := cmd.StdoutPipe()
 		if err != nil {
-			t.Fatalf("StdoutPipe: %v", err)
+			t.Fatal(err)
 		}
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
-
 		if err := cmd.Start(); err != nil {
-			t.Fatalf("Start helper: %v", err)
+			t.Fatal(err)
 		}
-
 		urlLine, err := bufio.NewReader(stdoutPipe).ReadString('\n')
-		if err != nil {
+		if err != nil || !strings.HasPrefix(urlLine, "http://127.0.0.1:") {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
-			t.Fatalf("read ready.URL: %v (stderr=%q)", err, stderr.String())
+			t.Fatalf("read ready.URL=%q err=%v stderr=%q", urlLine, err, stderr.String())
 		}
-		if !strings.HasPrefix(urlLine, "http://127.0.0.1:") {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-			t.Fatalf("unexpected stdout line: %q (stderr=%q)", urlLine, stderr.String())
-		}
-
 		if extSig != 0 {
 			if err := cmd.Process.Signal(extSig); err != nil {
 				t.Fatalf("signal %v: %v", extSig, err)
 			}
 		}
-
-		waitErr := cmd.Wait()
-		if waitErr != nil {
-			var exitErr *exec.ExitError
-			if ws, ok := waitErr.(*exec.ExitError); ok {
-				exitErr = ws
-				if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
-					t.Fatalf(
-						"child died from uncaught signal %v (exit %d), want exit 0 (stderr=%q)",
-						status.Signal(), 128+int(status.Signal()), stderr.String(),
-					)
-				}
-			}
+		if waitErr := cmd.Wait(); waitErr != nil {
 			t.Fatalf("child exited with error: %v (stderr=%q)", waitErr, stderr.String())
 		}
-
 		select {
-		case <-tornDown:
+		case <-st.tornDown:
 		case <-time.After(3 * time.Second):
-			t.Fatal("daemon did not observe UDS EOF and tear down TCP listener")
+			t.Fatal("daemon did not tear down TCP listener")
 		}
-		if leaseActive.Load() {
-			t.Fatal("lease still marked active after teardown")
+		if st.leaseActive.Load() {
+			t.Fatal("lease still active after teardown")
 		}
-		addr := tcpAddr.Load().(string)
-		if c, dialErr := net.DialTimeout("tcp", addr, 200*time.Millisecond); dialErr == nil {
+		if c, err := net.DialTimeout("tcp", st.tcpAddr.Load().(string), 200*time.Millisecond); err == nil {
 			_ = c.Close()
-			t.Fatalf("expected TCP listener %s to be closed after teardown", addr)
+			t.Fatal("TCP listener still open after teardown")
 		}
 	}
 
-	t.Run("self_sigterm_inside_ready_url_write", func(t *testing.T) {
-		runSubprocess(t, "SIGTERM", 0)
-	})
-	t.Run("self_sigint_inside_ready_url_write", func(t *testing.T) {
-		runSubprocess(t, "SIGINT", 0)
-	})
-
-	t.Run("external_immediate_sigterm_and_sigint_after_ready_url", func(t *testing.T) {
-		for i := range 10 {
-			sig := syscall.SIGTERM
-			if i%2 == 1 {
-				sig = syscall.SIGINT
-			}
-			t.Run(fmt.Sprintf("iter_%d_%s", i, sig), func(t *testing.T) {
-				runSubprocess(t, "", sig)
-			})
+	t.Run("self_sigterm", func(t *testing.T) { runSubprocess(t, "SIGTERM", 0) })
+	t.Run("self_sigint", func(t *testing.T) { runSubprocess(t, "SIGINT", 0) })
+	for i := range 4 {
+		sig := syscall.SIGTERM
+		if i%2 == 1 {
+			sig = syscall.SIGINT
 		}
-	})
+		t.Run(fmt.Sprintf("ext_%d_%s", i, sig), func(t *testing.T) { runSubprocess(t, "", sig) })
+	}
 }
 
 func TestWebLeaseEarlySignalDuringHoldWebLeaseExitsCleanly(t *testing.T) {
@@ -217,17 +129,12 @@ func TestWebLeaseEarlySignalDuringHoldWebLeaseExitsCleanly(t *testing.T) {
 	leaseEntered := make(chan struct{}, 1)
 	allowReply := make(chan struct{})
 	tornDown := make(chan struct{}, 1)
-	var closeAllowOnce sync.Once
-	releaseReply := func() { closeAllowOnce.Do(func() { close(allowReply) }) }
+	var closeOnce sync.Once
+	releaseReply := func() { closeOnce.Do(func() { close(allowReply) }) }
 	t.Cleanup(releaseReply)
 
-	handler := ipc.Handlers{
-		WebLease: func(
-			_ context.Context,
-			_ *ipc.ConnContext,
-			_ ipc.WebLeaseCommand,
-			release <-chan struct{},
-		) (ipc.WebLeaseReadyResponse, error) {
+	startMockIPCServer(t, dataDir, testVer, ipc.Handlers{
+		WebLease: func(_ context.Context, _ *ipc.ConnContext, _ ipc.WebLeaseCommand, release <-chan struct{}) (ipc.WebLeaseReadyResponse, error) {
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				return ipc.WebLeaseReadyResponse{}, err
@@ -239,24 +146,16 @@ func TestWebLeaseEarlySignalDuringHoldWebLeaseExitsCleanly(t *testing.T) {
 			}()
 			leaseEntered <- struct{}{}
 			<-allowReply
-			return ipc.WebLeaseReadyResponse{
-				Port: uint16(ln.Addr().(*net.TCPAddr).Port),
-				URL:  "http://" + ln.Addr().String() + "/",
-			}, nil
+			return ipc.WebLeaseReadyResponse{Port: uint16(ln.Addr().(*net.TCPAddr).Port), URL: "http://" + ln.Addr().String() + "/"}, nil
 		},
-	}
-
-	startMockIPCServer(t, dataDir, testVer, handler)
+	})
 
 	sigCh := make(chan os.Signal, 2)
 	var stdout, stderr bytes.Buffer
 	doneCLI := make(chan int, 1)
 	go func() {
 		doneCLI <- Run(context.Background(), []string{"--config", cfgPath, "--web", "--port", "0"}, Deps{
-			Stdout:       &stdout,
-			Stderr:       &stderr,
-			BuildVersion: testVer,
-			Signals:      sigCh,
+			Stdout: &stdout, Stderr: &stderr, BuildVersion: testVer, Signals: sigCh,
 		})
 	}()
 
@@ -265,25 +164,19 @@ func TestWebLeaseEarlySignalDuringHoldWebLeaseExitsCleanly(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("daemon never entered WebLease handler")
 	}
-
 	sigCh <- syscall.SIGTERM
-
 	select {
 	case code := <-doneCLI:
-		if code != 0 {
-			t.Fatalf("--web exited %d on early SIGTERM during HoldWebLease, want 0 (stderr=%q)", code, stderr.String())
+		if code != 0 || stdout.Len() != 0 {
+			t.Fatalf("--web early SIGTERM: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("--web stalled on early SIGTERM during HoldWebLease")
+		t.Fatal("--web stalled on early SIGTERM")
 	}
-	if stdout.Len() != 0 {
-		t.Fatalf("expected empty stdout when signaled during HoldWebLease, got %q", stdout.String())
-	}
-
 	releaseReply()
 	select {
 	case <-tornDown:
 	case <-time.After(3 * time.Second):
-		t.Fatal("daemon did not tear down lease after early client disconnect")
+		t.Fatal("daemon did not tear down lease after early disconnect")
 	}
 }

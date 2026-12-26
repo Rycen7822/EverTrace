@@ -32,63 +32,38 @@ func makeSnapshot(t *testing.T, dataDir string) *wire.RuntimeSnapshot {
 
 func TestSnapshotRoundTripAndSanitizedForBackup(t *testing.T) {
 	snap := makeSnapshot(t, "/tmp/evertrace-runtime-snapshot-test")
-
 	if err := snap.Validate(); err != nil {
-		t.Fatalf("Validate failed: %v", err)
+		t.Fatalf("Validate: %v", err)
 	}
 	encoded, err := snap.Encode()
-	if err != nil {
-		t.Fatalf("Encode failed: %v", err)
-	}
-	if !json.Valid(encoded) {
-		t.Fatalf("encoded snapshot is not valid JSON: %s", encoded)
+	if err != nil || !json.Valid(encoded) {
+		t.Fatalf("Encode = (%s, %v)", encoded, err)
 	}
 	decoded, err := wire.DecodeSnapshot(encoded)
-	if err != nil {
-		t.Fatalf("DecodeSnapshot failed: %v", err)
+	if err != nil || !reflect.DeepEqual(decoded, snap) {
+		t.Fatalf("DecodeSnapshot = (%+v, %v)", decoded, err)
 	}
-	if !reflect.DeepEqual(decoded, snap) {
-		t.Fatalf("round-trip mismatch:\ngot  %+v\nwant %+v", decoded, snap)
-	}
-
-	dd, err := decoded.DataDir()
-	if err != nil || dd != "/tmp/evertrace-runtime-snapshot-test" {
+	if dd, err := decoded.DataDir(); err != nil || dd != "/tmp/evertrace-runtime-snapshot-test" {
 		t.Fatalf("DataDir = (%q, %v)", dd, err)
 	}
-
-	sanitized, err := snap.SanitizedForBackup()
-	if err != nil {
-		t.Fatalf("SanitizedForBackup failed: %v", err)
+	if sanitized, err := snap.SanitizedForBackup(); err != nil || !reflect.DeepEqual(sanitized, snap) {
+		t.Fatalf("SanitizedForBackup = (%+v, %v)", sanitized, err)
 	}
-	if !reflect.DeepEqual(sanitized, snap) {
-		t.Fatalf("sanitized mismatch:\ngot  %+v\nwant %+v", sanitized, snap)
-	}
-
-	sanBytes, err := wire.SanitizeSnapshotBytes(encoded)
-	if err != nil {
-		t.Fatalf("SanitizeSnapshotBytes failed: %v", err)
-	}
-	if !bytes.Equal(sanBytes, encoded) {
-		t.Fatalf("SanitizeSnapshotBytes modified clean snapshot")
-	}
-	if err := wire.ValidateSnapshotBytes(sanBytes); err != nil {
-		t.Fatalf("ValidateSnapshotBytes failed: %v", err)
+	if sanBytes, err := wire.SanitizeSnapshotBytes(encoded); err != nil || !bytes.Equal(sanBytes, encoded) || wire.ValidateSnapshotBytes(sanBytes) != nil {
+		t.Fatalf("Sanitize/ValidateSnapshotBytes failed: err=%v", err)
 	}
 	if err := wire.ValidateSnapshotBytes([]byte("bad")); !errors.Is(err, wire.ErrSnapshotInvalid) {
 		t.Fatalf("ValidateSnapshotBytes(bad) = %v, want ErrSnapshotInvalid", err)
 	}
 
-	withTrailing := append(append([]byte(nil), encoded...), []byte(" {}")...)
-	if _, err := wire.DecodeSnapshot(withTrailing); !errors.Is(err, wire.ErrSnapshotInvalid) {
-		t.Fatalf("expected ErrSnapshotInvalid for trailing JSON token, got %v", err)
+	for _, bad := range [][]byte{
+		append(append([]byte(nil), encoded...), []byte(" {}")...),
+		[]byte(`{"snapshot_version":5,"generation":1,"socket_path":"/tmp/d/runtime/evertraced-v1.sock","effective_config_hash":"` + strings.Repeat("07", 32) + `","extra":true}`),
+	} {
+		if _, err := wire.DecodeSnapshot(bad); !errors.Is(err, wire.ErrSnapshotInvalid) {
+			t.Fatalf("DecodeSnapshot(%s) = %v, want ErrSnapshotInvalid", bad, err)
+		}
 	}
-
-	unknownField := []byte(`{"snapshot_version":5,"generation":1,"socket_path":"/tmp/d/runtime/evertraced-v1.sock","effective_config_hash":"` +
-		strings.Repeat("07", 32) + `","extra":true}`)
-	if _, err := wire.DecodeSnapshot(unknownField); !errors.Is(err, wire.ErrSnapshotInvalid) {
-		t.Fatalf("expected ErrSnapshotInvalid for unknown field, got %v", err)
-	}
-
 	for _, badDir := range []string{"/tmp/bad\ndir", "/tmp/bad\rdir"} {
 		if _, err := wire.ForDataDir(badDir, 1, testHash(1)); !errors.Is(err, wire.ErrSnapshotInvalid) {
 			t.Errorf("ForDataDir(%q) = %v, want ErrSnapshotInvalid", badDir, err)
@@ -100,35 +75,20 @@ func TestSnapshotPublishAndLoadSecurity(t *testing.T) {
 	dataDir := t.TempDir()
 	snapPath := wire.SnapshotPath(dataDir)
 	if !strings.HasSuffix(snapPath, "/runtime/hook-runtime-v1.json") {
-		t.Fatalf("SnapshotPath = %q, must end with /runtime/hook-runtime-v1.json", snapPath)
+		t.Fatalf("SnapshotPath = %q", snapPath)
 	}
-
 	snap := makeSnapshot(t, dataDir)
 	if err := snap.Publish(snapPath); err != nil {
-		t.Fatalf("Publish failed: %v", err)
+		t.Fatalf("Publish: %v", err)
 	}
-
-	info, err := os.Lstat(snapPath)
-	if err != nil {
-		t.Fatalf("Lstat failed: %v", err)
+	if info, err := os.Lstat(snapPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("file stat = (%v, %v), want 0600", info, err)
 	}
-	if info.Mode().Perm() != 0o600 {
-		t.Fatalf("file mode = %04o, want 0600", info.Mode().Perm())
+	if dirInfo, err := os.Lstat(filepath.Dir(snapPath)); err != nil || dirInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("parent stat = (%v, %v), want 0700", dirInfo, err)
 	}
-	dirInfo, err := os.Lstat(filepath.Dir(snapPath))
-	if err != nil {
-		t.Fatalf("Lstat parent failed: %v", err)
-	}
-	if dirInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("parent dir mode = %04o, want 0700", dirInfo.Mode().Perm())
-	}
-
-	loaded, err := wire.LoadRuntimeSnapshot(snapPath)
-	if err != nil {
-		t.Fatalf("LoadRuntimeSnapshot failed: %v", err)
-	}
-	if !reflect.DeepEqual(loaded, snap) {
-		t.Fatalf("loaded mismatch: got %+v, want %+v", loaded, snap)
+	if loaded, err := wire.LoadRuntimeSnapshot(snapPath); err != nil || !reflect.DeepEqual(loaded, snap) {
+		t.Fatalf("LoadRuntimeSnapshot = (%+v, %v)", loaded, err)
 	}
 
 	linkPath := filepath.Join(filepath.Dir(snapPath), "link.json")
@@ -138,7 +98,6 @@ func TestSnapshotPublishAndLoadSecurity(t *testing.T) {
 	if _, err := wire.LoadRuntimeSnapshot(linkPath); !errors.Is(err, wire.ErrSnapshotInvalidType) {
 		t.Fatalf("symlink load err = %v, want ErrSnapshotInvalidType", err)
 	}
-
 	if err := os.Chmod(snapPath, 0o644); err != nil {
 		t.Fatal(err)
 	}

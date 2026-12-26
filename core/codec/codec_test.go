@@ -14,123 +14,61 @@ type sampleStruct struct {
 }
 
 func TestUnmarshalStrictRejectsAllFourGoJSONPitfalls(t *testing.T) {
-	t.Run("valid", func(t *testing.T) {
+	var valid sampleStruct
+	if err := UnmarshalStrict([]byte(`{"name":"ok","count":3}  `), &valid); err != nil || valid.Name != "ok" || valid.Count != 3 {
+		t.Fatalf("valid unmarshal = (%+v, %v)", valid, err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+		want error
+	}{
+		{"invalid_utf8_raw", []byte{'{', '"', 'n', 'a', 'm', 'e', '"', ':', '"', 0xff, '"', '}'}, ErrInvalidUTF8},
+		{"invalid_utf8_lone_surrogate", []byte(`{"name":"\uD800"}`), ErrInvalidUTF8},
+		{"unknown_field", []byte(`{"name":"ok","extra":1}`), ErrUnknownField},
+		{"case_insensitive_field", []byte(`{"Name":"ok","count":1}`), ErrUnknownField},
+		{"duplicate_key_top_level", []byte(`{"name":"a","name":"b"}`), ErrDuplicateKey},
+		{"trailing_json_object", []byte(`{"name":"a"}{"name":"b"}`), ErrTrailingData},
+		{"trailing_garbage", []byte(`{"name":"a"} junk`), ErrTrailingData},
+	} {
 		var dst sampleStruct
-		if err := UnmarshalStrict([]byte(`{"name":"ok","count":3}  `), &dst); err != nil {
-			t.Fatalf("unexpected error: %v", err)
+		if err := UnmarshalStrict(tc.raw, &dst); !errors.Is(err, tc.want) {
+			t.Fatalf("%s: got err=%v, want %v", tc.name, err, tc.want)
 		}
-		if dst.Name != "ok" || dst.Count != 3 {
-			t.Fatalf("got %+v", dst)
-		}
-	})
+	}
 
-	t.Run("invalid_utf8_raw", func(t *testing.T) {
-		var dst sampleStruct
-		err := UnmarshalStrict([]byte{'{', '"', 'n', 'a', 'm', 'e', '"', ':', '"', 0xff, '"', '}'}, &dst)
-		if !errors.Is(err, ErrInvalidUTF8) {
-			t.Fatalf("got err=%v, want ErrInvalidUTF8", err)
-		}
-	})
+	var nested struct {
+		Inner sampleStruct `json:"inner"`
+	}
+	if err := UnmarshalStrict([]byte(`{"inner":{"count":1,"count":2}}`), &nested); !errors.Is(err, ErrDuplicateKey) {
+		t.Fatalf("duplicate_key_nested: got %v, want ErrDuplicateKey", err)
+	}
 
-	t.Run("invalid_utf8_lone_surrogate", func(t *testing.T) {
-		var dst sampleStruct
-		err := UnmarshalStrict([]byte(`{"name":"\uD800"}`), &dst)
-		if !errors.Is(err, ErrInvalidUTF8) {
-			t.Fatalf("got err=%v, want ErrInvalidUTF8", err)
+	type holder struct {
+		Digest [4]byte `json:"digest"`
+	}
+	var ok holder
+	if err := UnmarshalStrict([]byte(`{"digest":[1,2,3,4]}`), &ok); err != nil || ok.Digest != [4]byte{1, 2, 3, 4} {
+		t.Fatalf("exact byte array = (%v, %v)", ok.Digest, err)
+	}
+	for _, bad := range []string{`{"digest":[1,2]}`, `{"digest":[1,2,3,4,5]}`} {
+		var h holder
+		if err := UnmarshalStrict([]byte(bad), &h); err == nil {
+			t.Fatalf("expected failure for %s", bad)
 		}
-	})
-
-	t.Run("unknown_field", func(t *testing.T) {
-		var dst sampleStruct
-		err := UnmarshalStrict([]byte(`{"name":"ok","extra":1}`), &dst)
-		if !errors.Is(err, ErrUnknownField) {
-			t.Fatalf("got err=%v, want ErrUnknownField", err)
-		}
-	})
-
-	t.Run("case_insensitive_field_rejected", func(t *testing.T) {
-		var dst sampleStruct
-		err := UnmarshalStrict([]byte(`{"Name":"ok","count":1}`), &dst)
-		if !errors.Is(err, ErrUnknownField) {
-			t.Fatalf("got err=%v, want ErrUnknownField", err)
-		}
-	})
-
-	t.Run("duplicate_key_top_level", func(t *testing.T) {
-		var dst sampleStruct
-		err := UnmarshalStrict([]byte(`{"name":"a","name":"b"}`), &dst)
-		if !errors.Is(err, ErrDuplicateKey) {
-			t.Fatalf("got err=%v, want ErrDuplicateKey", err)
-		}
-	})
-
-	t.Run("duplicate_key_nested", func(t *testing.T) {
-		type outer struct {
-			Inner sampleStruct `json:"inner"`
-		}
-		var dst outer
-		err := UnmarshalStrict([]byte(`{"inner":{"count":1,"count":2}}`), &dst)
-		if !errors.Is(err, ErrDuplicateKey) {
-			t.Fatalf("got err=%v, want ErrDuplicateKey", err)
-		}
-	})
-
-	t.Run("trailing_json_object", func(t *testing.T) {
-		var dst sampleStruct
-		err := UnmarshalStrict([]byte(`{"name":"a"}{"name":"b"}`), &dst)
-		if !errors.Is(err, ErrTrailingData) {
-			t.Fatalf("got err=%v, want ErrTrailingData", err)
-		}
-	})
-
-	t.Run("trailing_garbage", func(t *testing.T) {
-		var dst sampleStruct
-		err := UnmarshalStrict([]byte(`{"name":"a"} junk`), &dst)
-		if !errors.Is(err, ErrTrailingData) {
-			t.Fatalf("got err=%v, want ErrTrailingData", err)
-		}
-	})
-
-	t.Run("byte_array_exact_length", func(t *testing.T) {
-		type holder struct {
-			Digest [4]byte `json:"digest"`
-		}
-		var ok holder
-		if err := UnmarshalStrict([]byte(`{"digest":[1,2,3,4]}`), &ok); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if ok.Digest != [4]byte{1, 2, 3, 4} {
-			t.Fatalf("got %v", ok.Digest)
-		}
-		var short holder
-		if err := UnmarshalStrict([]byte(`{"digest":[1,2]}`), &short); err == nil {
-			t.Fatal("expected short array decode to fail")
-		}
-		var long holder
-		if err := UnmarshalStrict([]byte(`{"digest":[1,2,3,4,5]}`), &long); err == nil {
-			t.Fatal("expected long array decode to fail")
-		}
-	})
+	}
 }
 
 func TestMarshalCanonicalNoHTMLEscapeNoTrailingNewline(t *testing.T) {
 	v := struct {
 		Text   string  `json:"text"`
 		Digest [3]byte `json:"digest"`
-	}{
-		Text:   "a < b && c > d 中文",
-		Digest: [3]byte{1, 2, 255},
-	}
+	}{Text: "a < b && c > d 中文", Digest: [3]byte{1, 2, 255}}
 	got, err := MarshalCanonical(v)
-	if err != nil {
-		t.Fatalf("MarshalCanonical failed: %v", err)
-	}
 	want := `{"text":"a < b && c > d 中文","digest":[1,2,255]}`
-	if string(got) != want {
-		t.Fatalf("got %s, want %s", got, want)
-	}
-	if bytes.HasSuffix(got, []byte{'\n'}) {
-		t.Fatal("MarshalCanonical must not append trailing newline")
+	if err != nil || string(got) != want || bytes.HasSuffix(got, []byte{'\n'}) {
+		t.Fatalf("MarshalCanonical = (%q, %v), want %q", got, err, want)
 	}
 }
 
@@ -138,41 +76,25 @@ func TestOptThreeStates(t *testing.T) {
 	type patch struct {
 		Title Opt[string] `json:"title,omitzero"`
 	}
-
-	var omitted patch
-	if err := UnmarshalStrict([]byte(`{}`), &omitted); err != nil {
-		t.Fatalf("omitted: %v", err)
-	}
-	if omitted.Title.Set || omitted.Title.Valid {
-		t.Fatalf("omitted got %+v", omitted.Title)
-	}
-	b, err := MarshalCanonical(omitted)
-	if err != nil || string(b) != `{}` {
-		t.Fatalf("marshal omitted = %q, err=%v", b, err)
-	}
-
-	var explicitNull patch
-	if err := UnmarshalStrict([]byte(`{"title":null}`), &explicitNull); err != nil {
-		t.Fatalf("null: %v", err)
-	}
-	if !explicitNull.Title.Set || explicitNull.Title.Valid {
-		t.Fatalf("null got %+v", explicitNull.Title)
-	}
-	b, err = MarshalCanonical(explicitNull)
-	if err != nil || string(b) != `{"title":null}` {
-		t.Fatalf("marshal null = %q, err=%v", b, err)
-	}
-
-	var present patch
-	if err := UnmarshalStrict([]byte(`{"title":"hi <x>"}`), &present); err != nil {
-		t.Fatalf("present: %v", err)
-	}
-	if !present.Title.Set || !present.Title.Valid || present.Title.Value != "hi <x>" {
-		t.Fatalf("present got %+v", present.Title)
-	}
-	b, err = MarshalCanonical(present)
-	if err != nil || string(b) != `{"title":"hi <x>"}` {
-		t.Fatalf("marshal present = %q, err=%v", b, err)
+	for _, tc := range []struct {
+		raw      string
+		set, val bool
+		wantVal  string
+	}{
+		{`{}`, false, false, ""},
+		{`{"title":null}`, true, false, ""},
+		{`{"title":"hi <x>"}`, true, true, "hi <x>"},
+	} {
+		var p patch
+		if err := UnmarshalStrict([]byte(tc.raw), &p); err != nil {
+			t.Fatalf("%s unmarshal: %v", tc.raw, err)
+		}
+		if p.Title.Set != tc.set || p.Title.Valid != tc.val || p.Title.Value != tc.wantVal {
+			t.Fatalf("%s got %+v", tc.raw, p.Title)
+		}
+		if b, err := MarshalCanonical(p); err != nil || string(b) != tc.raw {
+			t.Fatalf("%s marshal = (%q, %v)", tc.raw, b, err)
+		}
 	}
 }
 
@@ -181,20 +103,12 @@ func TestNonNilSlice(t *testing.T) {
 		Items NonNilSlice[string] `json:"items"`
 	}
 	var zero box
-	b, err := MarshalCanonical(zero)
-	if err != nil {
-		t.Fatalf("marshal zero: %v", err)
+	if b, err := MarshalCanonical(zero); err != nil || string(b) != `{"items":[]}` {
+		t.Fatalf("marshal zero = (%q, %v)", b, err)
 	}
-	if string(b) != `{"items":[]}` {
-		t.Fatalf("got %s, want {\"items\":[]}", b)
-	}
-
 	var decoded box
-	if err := UnmarshalStrict([]byte(`{"items":[]}`), &decoded); err != nil {
-		t.Fatalf("unmarshal empty: %v", err)
-	}
-	if decoded.Items == nil || len(decoded.Items) != 0 {
-		t.Fatalf("expected non-nil empty slice, got %#v", decoded.Items)
+	if err := UnmarshalStrict([]byte(`{"items":[]}`), &decoded); err != nil || decoded.Items == nil || len(decoded.Items) != 0 {
+		t.Fatalf("unmarshal empty = (%#v, %v)", decoded.Items, err)
 	}
 }
 
@@ -202,19 +116,17 @@ func TestCanonicalHashing(t *testing.T) {
 	if _, err := SHA256Canonical("", 1, "x"); err == nil {
 		t.Fatal("empty schemaTag must fail")
 	}
-	env, err := MarshalCanonicalEnvelope("test.hash", 2, map[string]any{"b": 2, "a": 1})
-	if err != nil {
-		t.Fatalf("MarshalCanonicalEnvelope: %v", err)
-	}
+
+	obj := map[string]any{"b": 2, "a": 1}
+	env, err := MarshalCanonicalEnvelope("test.hash", 2, obj)
 	wantEnv := `{"schema_tag":"test.hash","schema_version":2,"value":{"a":1,"b":2}}`
-	if string(env) != wantEnv {
-		t.Fatalf("env = %s, want %s", env, wantEnv)
+	if err != nil || string(env) != wantEnv {
+		t.Fatalf("env = (%s, %v), want %s", env, err, wantEnv)
 	}
-	sum, err := SHA256Canonical("test.hash", 2, map[string]any{"b": 2, "a": 1})
-	if err != nil || sum != sha256.Sum256(env) {
+	if sum, err := SHA256Canonical("test.hash", 2, obj); err != nil || sum != sha256.Sum256(env) {
 		t.Fatalf("SHA256Canonical mismatch: err=%v", err)
 	}
-	mac, err := HMACCanonical([]byte("k"), "test.hash", 2, map[string]any{"b": 2, "a": 1})
+	mac, err := HMACCanonical([]byte("k"), "test.hash", 2, obj)
 	if err != nil {
 		t.Fatalf("HMACCanonical: %v", err)
 	}

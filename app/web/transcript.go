@@ -4,11 +4,20 @@ import (
 	"encoding/json"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"evertrace/core/model"
 	"evertrace/core/security"
 )
+
+type JSONLTurnView struct {
+	Role   string `json:"role"`
+	Label  string `json:"label"`
+	Text   string `json:"text"`
+	IsRaw  bool   `json:"is_raw,omitempty"`
+	IsMeta bool   `json:"is_meta,omitempty"`
+}
 
 var metaTypeLabels = map[string]string{
 	"session":               "会话开始",
@@ -30,73 +39,51 @@ var (
 	reJSONTruncField = regexp.MustCompile(`"(text|message|output|summary|command)"\s*:\s*"((?:\\.|[^"\\])*)`)
 )
 
-// UTF8Slice clamps [start:end] inward to valid UTF-8 rune boundaries
-// and returns the slice with its adjusted (start, end) byte offsets.
-func UTF8Slice(raw []byte, start, end int) ([]byte, int, int) {
-	if start < 0 {
-		start = 0
-	}
-	if end > len(raw) {
-		end = len(raw)
-	}
-	if start > end {
-		start = end
-	}
-	for start < end && raw[start]&0xC0 == 0x80 {
-		start++
-	}
-	for end > start && end < len(raw) && raw[end]&0xC0 == 0x80 {
-		end--
-	}
-	return raw[start:end], start, end
-}
-
-func compactToolArgs(args any, limit int) string {
-	if args == nil {
+func compactToolArgs(raw json.RawMessage, limit int) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
 		return ""
 	}
-	var text string
-	if s, ok := args.(string); ok {
-		text = strings.TrimSpace(s)
-	} else if b, err := json.Marshal(args); err == nil {
-		text = string(b)
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		trimmed = strings.TrimSpace(s)
 	}
-	runes := []rune(text)
+	runes := []rune(trimmed)
 	if len(runes) <= limit {
-		return text
+		return trimmed
 	}
 	return string(runes[:limit]) + "…"
 }
 
-func extractPiBlocks(content any) (texts []string, toolCalls []string) {
-	if s, ok := content.(string); ok {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			texts = append(texts, trimmed)
+func extractPiBlocks(raw json.RawMessage) (texts []string, toolCalls []string) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		if t := strings.TrimSpace(s); t != "" {
+			texts = append(texts, t)
 		}
 		return texts, nil
 	}
-	arr, ok := content.([]any)
-	if !ok {
+	var blocks []struct {
+		Type      string          `json:"type"`
+		Text      string          `json:"text"`
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
 		return nil, nil
 	}
-	for _, item := range arr {
-		block, ok := item.(map[string]any)
-		if !ok {
-			continue
-		}
-		btype, _ := block["type"].(string)
-		switch btype {
+	for _, b := range blocks {
+		switch b.Type {
 		case "text":
-			if t, ok := block["text"].(string); ok && strings.TrimSpace(t) != "" {
-				texts = append(texts, strings.TrimSpace(t))
+			if t := strings.TrimSpace(b.Text); t != "" {
+				texts = append(texts, t)
 			}
 		case "toolCall":
-			name, _ := block["name"].(string)
-			if name == "" {
-				name = "tool"
-			}
-			line := strings.TrimSpace("[调用工具 " + name + "] " + compactToolArgs(block["arguments"], 260))
-			toolCalls = append(toolCalls, line)
+			name := firstNonEmpty(b.Name, "tool")
+			toolCalls = append(toolCalls, strings.TrimSpace("[调用工具 "+name+"] "+compactToolArgs(b.Arguments, 260)))
 		}
 	}
 	return texts, toolCalls
@@ -123,11 +110,10 @@ func unescapeJSONFragment(raw string) string {
 		raw = raw[:len(raw)-1]
 	}
 	var out string
-	if err := json.Unmarshal([]byte(`"`+raw+`"`), &out); err == nil {
+	if json.Unmarshal([]byte(`"`+raw+`"`), &out) == nil {
 		return out
 	}
-	r := strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\"`, `"`, `\\`, `\`)
-	return r.Replace(raw)
+	return strings.NewReplacer(`\n`, "\n", `\t`, "\t", `\"`, `"`, `\\`, `\`).Replace(raw)
 }
 
 func firstTruncField(stripped, name string) string {
@@ -148,58 +134,52 @@ func scanTopLevelJSONPrefix(stripped string) (map[string]string, map[string]bool
 	if n == 0 || stripped[0] != '{' {
 		return strFields, present
 	}
-
-	readJSONString := func(start int) (string, int, bool) {
-		i := start + 1
-		escaped := false
+	readStr := func(start int) (string, int, bool) {
+		i, esc := start+1, false
 		for i < n {
-			ch := stripped[i]
-			if escaped {
-				escaped = false
-			} else if ch == '\\' {
-				escaped = true
-			} else if ch == '"' {
+			c := stripped[i]
+			if esc {
+				esc = false
+			} else if c == '\\' {
+				esc = true
+			} else if c == '"' {
 				return stripped[start+1 : i], i + 1, true
 			}
 			i++
 		}
 		return stripped[start+1:], n, false
 	}
-
-	i := 1
-	for i < n {
-		for i < n && (stripped[i] == ' ' || stripped[i] == '\t' || stripped[i] == '\r' || stripped[i] == '\n' || stripped[i] == ',') {
+	skipWS := func(i int, extra byte) int {
+		for i < n && (stripped[i] == ' ' || stripped[i] == '\t' || stripped[i] == '\r' || stripped[i] == '\n' || stripped[i] == extra) {
 			i++
 		}
-		if i >= n || stripped[i] == '}' || stripped[i] != '"' {
+		return i
+	}
+	for i := 1; i < n; {
+		i = skipWS(i, ',')
+		if i >= n || stripped[i] != '"' {
 			break
 		}
-		rawKey, nextI, closed := readJSONString(i)
+		rawKey, nextI, closed := readStr(i)
 		i = nextI
 		if !closed {
 			break
 		}
 		key := unescapeJSONFragment(rawKey)
-		for i < n && (stripped[i] == ' ' || stripped[i] == '\t' || stripped[i] == '\r' || stripped[i] == '\n') {
-			i++
-		}
+		i = skipWS(i, 0)
 		if i >= n || stripped[i] != ':' {
 			break
 		}
-		i++
-		for i < n && (stripped[i] == ' ' || stripped[i] == '\t' || stripped[i] == '\r' || stripped[i] == '\n') {
-			i++
-		}
+		i = skipWS(i+1, 0)
 		present[key] = true
 		if i >= n {
 			break
 		}
-		ch := stripped[i]
-		switch ch {
+		switch stripped[i] {
 		case '"':
-			rawVal, nextI, closed := readJSONString(i)
+			rawVal, nextI, closed := readStr(i)
 			i = nextI
-			if _, exists := strFields[key]; !exists {
+			if _, ok := strFields[key]; !ok {
 				strFields[key] = unescapeJSONFragment(rawVal)
 			}
 			if !closed {
@@ -207,11 +187,10 @@ func scanTopLevelJSONPrefix(stripped string) (map[string]string, map[string]bool
 			}
 		case '{', '[':
 			depth := 1
-			i++
-			for i < n && depth > 0 {
+			for i++; i < n && depth > 0; {
 				c := stripped[i]
 				if c == '"' {
-					_, nextI, closed := readJSONString(i)
+					_, nextI, closed := readStr(i)
 					i = nextI
 					if !closed {
 						return strFields, present
@@ -238,41 +217,39 @@ func scanTopLevelJSONPrefix(stripped string) (map[string]string, map[string]bool
 }
 
 func formatAGYTurn(
-	topType, rawContent, rawError, ts string,
+	topType, rawContent, rawError string,
 	sanitized bool,
-	rawToolCalls any,
+	rawToolCalls json.RawMessage,
 	hasToolCalls, hasThinking, truncated bool,
 ) *JSONLTurnView {
 	switch topType {
 	case "USER_INPUT":
-		var body string
-		if sanitized {
-			body = strings.TrimSpace(rawContent)
-		} else {
-			body = strings.TrimSpace(security.NormalizeAGYUserInput(rawContent))
+		body := rawContent
+		if !sanitized {
+			body = security.NormalizeAGYUserInput(rawContent)
 		}
+		body = strings.TrimSpace(body)
 		if body == "" {
 			if truncated {
-				return &JSONLTurnView{Role: "user", Label: "用户", Text: "（长消息预览截断，点击查看完整原文）", Timestamp: ts}
+				return &JSONLTurnView{Role: "user", Label: "用户", Text: "（长消息预览截断，点击查看完整原文）"}
 			}
-			return &JSONLTurnView{Role: "system", Label: "用户输入（仅元数据/附件）", Text: "仅包含上下文元数据或附件，无对话正文。", Timestamp: ts, IsMeta: true}
+			return &JSONLTurnView{Role: "system", Label: "用户输入（仅元数据/附件）", Text: "仅包含上下文元数据或附件，无对话正文。", IsMeta: true}
 		}
-		return &JSONLTurnView{Role: "user", Label: "用户", Text: body, Timestamp: ts}
+		return &JSONLTurnView{Role: "user", Label: "用户", Text: body}
 	case "PLANNER_RESPONSE":
 		content := strings.TrimSpace(rawContent)
 		errText := strings.TrimSpace(rawError)
 		var calls []string
-		if arr, ok := rawToolCalls.([]any); ok {
-			for _, item := range arr {
-				c, ok := item.(map[string]any)
-				if !ok {
-					continue
+		if len(rawToolCalls) > 0 {
+			var arr []struct {
+				Name string          `json:"name"`
+				Args json.RawMessage `json:"args"`
+			}
+			if json.Unmarshal(rawToolCalls, &arr) == nil {
+				for _, c := range arr {
+					name := firstNonEmpty(c.Name, "tool")
+					calls = append(calls, strings.TrimSpace("[调用工具 "+name+"] "+compactToolArgs(c.Args, 260)))
 				}
-				name, _ := c["name"].(string)
-				if name == "" {
-					name = "tool"
-				}
-				calls = append(calls, strings.TrimSpace("[调用工具 "+name+"] "+compactToolArgs(c["args"], 260)))
 			}
 		}
 		var parts []string
@@ -282,30 +259,27 @@ func formatAGYTurn(
 		parts = append(parts, calls...)
 		if len(parts) == 0 {
 			if truncated && hasToolCalls {
-				return &JSONLTurnView{Role: "tool", Label: "工具调用", Text: "（工具调用参数较长，点击查看完整原文）", Timestamp: ts}
+				return &JSONLTurnView{Role: "tool", Label: "工具调用", Text: "（工具调用参数较长，点击查看完整原文）"}
 			}
 			if errText != "" {
-				return &JSONLTurnView{Role: "assistant", Label: "助手 · 错误", Text: errText, Timestamp: ts}
+				return &JSONLTurnView{Role: "assistant", Label: "助手 · 错误", Text: errText}
 			}
 			if truncated && !hasThinking {
-				return &JSONLTurnView{Role: "assistant", Label: "助手", Text: "（助手回复较长，点击查看完整原文）", Timestamp: ts}
+				return &JSONLTurnView{Role: "assistant", Label: "助手", Text: "（助手回复较长，点击查看完整原文）"}
 			}
 			msg := "仅包含内部思考块，无对外回复或工具调用。"
 			if truncated {
 				msg = "（包含较长思考过程，点击查看完整回复）"
 			}
-			return &JSONLTurnView{Role: "system", Label: "助手思考（已过滤）", Text: msg, Timestamp: ts, IsMeta: true}
+			return &JSONLTurnView{Role: "system", Label: "助手思考（已过滤）", Text: msg, IsMeta: true}
 		}
 		if content == "" && len(calls) > 0 {
-			return &JSONLTurnView{Role: "tool", Label: "工具调用", Text: strings.Join(parts, "\n"), Timestamp: ts}
+			return &JSONLTurnView{Role: "tool", Label: "工具调用", Text: strings.Join(parts, "\n")}
 		}
-		return &JSONLTurnView{Role: "assistant", Label: "助手", Text: strings.Join(parts, "\n"), Timestamp: ts}
+		return &JSONLTurnView{Role: "assistant", Label: "助手", Text: strings.Join(parts, "\n")}
 	case "GENERIC":
 		errText := strings.TrimSpace(rawError)
-		body := stripAGYGenericTimestamps(rawContent)
-		if body == "" {
-			body = errText
-		}
+		body := firstNonEmpty(stripAGYGenericTimestamps(rawContent), errText)
 		if body == "" {
 			if truncated {
 				body = "（长工具输出预览截断）"
@@ -317,17 +291,11 @@ func formatAGYTurn(
 		if errText != "" {
 			label = "工具返回 · 失败"
 		}
-		return &JSONLTurnView{Role: "tool", Label: label, Text: body, Timestamp: ts}
+		return &JSONLTurnView{Role: "tool", Label: label, Text: body}
 	default:
 		if lbl, ok := agyMetaTypeLabels[topType]; ok {
-			body := strings.TrimSpace(rawContent)
-			if body == "" {
-				body = strings.TrimSpace(rawError)
-			}
-			if body == "" {
-				body = lbl
-			}
-			return &JSONLTurnView{Role: "system", Label: lbl, Text: body, Timestamp: ts, IsMeta: true}
+			body := firstNonEmpty(strings.TrimSpace(rawContent), strings.TrimSpace(rawError), lbl)
+			return &JSONLTurnView{Role: "system", Label: lbl, Text: body, IsMeta: true}
 		}
 		return nil
 	}
@@ -335,261 +303,226 @@ func formatAGYTurn(
 
 func parseTruncatedJSONL(stripped string, sanitized bool) *JSONLTurnView {
 	topFields, topPresent := scanTopLevelJSONPrefix(stripped)
-	agyTS := topFields["created_at"]
-	if agyTS == "" {
-		agyTS = topFields["timestamp"]
-	}
 	if turn := formatAGYTurn(
-		topFields["type"],
-		topFields["content"],
-		topFields["error"],
-		agyTS,
-		sanitized,
-		nil,
-		topPresent["tool_calls"],
-		topPresent["thinking"],
-		true,
+		topFields["type"], topFields["content"], topFields["error"],
+		sanitized, nil, topPresent["tool_calls"], topPresent["thinking"], true,
 	); turn != nil {
 		return turn
 	}
-
 	fields := make(map[string]string)
 	for _, m := range reJSONStrField.FindAllStringSubmatch(stripped, -1) {
 		if _, exists := fields[m[1]]; !exists {
 			fields[m[1]] = unescapeJSONFragment(m[2])
 		}
 	}
-	topType := topFields["type"]
-	if topType == "" {
-		topType = fields["type"]
-	}
-	ts := firstNonEmpty(topFields["timestamp"], topFields["created_at"], fields["timestamp"], fields["created_at"])
-
+	topType := firstNonEmpty(topFields["type"], fields["type"])
 	if topType == "custom" {
 		ctype := firstNonEmpty(fields["customType"], "custom")
 		summary := firstNonEmpty(fields["summary"], fields["cwd"], firstTruncField(stripped, "text"), ctype)
-		return &JSONLTurnView{Role: "system", Label: "扩展状态 · " + ctype, Text: summary, Timestamp: ts, IsMeta: true}
+		return &JSONLTurnView{Role: "system", Label: "扩展状态 · " + ctype, Text: summary, IsMeta: true}
 	}
 	if lbl, ok := metaTypeLabels[topType]; ok {
-		ctype := firstNonEmpty(fields["customType"], "custom")
-		summary := firstNonEmpty(fields["summary"], fields["cwd"], firstTruncField(stripped, "text"), ctype)
-		return &JSONLTurnView{Role: "system", Label: lbl, Text: summary, Timestamp: ts, IsMeta: true}
+		summary := firstNonEmpty(fields["summary"], fields["cwd"], firstTruncField(stripped, "text"), firstNonEmpty(fields["customType"], "custom"))
+		return &JSONLTurnView{Role: "system", Label: lbl, Text: summary, IsMeta: true}
 	}
-
-	role := fields["role"]
 	if topType != "message" {
 		return nil
 	}
-	switch role {
-	case "user", "assistant", "toolResult", "bashExecution", "system", "developer":
-	default:
-		return nil
-	}
+	role := fields["role"]
 	textVal := firstTruncField(stripped, "text")
 	switch role {
 	case "system", "developer":
-		return &JSONLTurnView{Role: "system", Label: "系统指令", Text: firstNonEmpty(textVal, "（系统上下文预览截断）"), Timestamp: ts, IsMeta: true}
+		return &JSONLTurnView{Role: "system", Label: "系统指令", Text: firstNonEmpty(textVal, "（系统上下文预览截断）"), IsMeta: true}
 	case "user":
-		return &JSONLTurnView{Role: "user", Label: "用户", Text: firstNonEmpty(textVal, "（长消息预览截断，点击查看完整原文）"), Timestamp: ts}
+		return &JSONLTurnView{Role: "user", Label: "用户", Text: firstNonEmpty(textVal, "（长消息预览截断，点击查看完整原文）")}
 	case "toolResult":
 		toolName := firstNonEmpty(fields["toolName"], "工具")
 		suffix := ""
 		if strings.Contains(stripped, `"isError":true`) || strings.Contains(stripped, `"isError": true`) {
 			suffix = " · 失败"
 		}
-		return &JSONLTurnView{Role: "tool", Label: "工具返回 · " + toolName + suffix, Text: firstNonEmpty(textVal, "（长工具输出预览截断，点击查看完整原文）"), Timestamp: ts}
+		return &JSONLTurnView{Role: "tool", Label: "工具返回 · " + toolName + suffix, Text: firstNonEmpty(textVal, "（长工具输出预览截断，点击查看完整原文）")}
 	case "bashExecution":
-		cmd := fields["command"]
-		out := firstTruncField(stripped, "output")
+		cmd, out := fields["command"], firstTruncField(stripped, "output")
 		body := out
 		if cmd != "" {
 			body = strings.TrimSpace("$ " + cmd + "\n" + out)
 		}
-		return &JSONLTurnView{Role: "tool", Label: "命令执行", Text: firstNonEmpty(body, "（命令输出较长，点击查看完整原文）"), Timestamp: ts}
-	default:
+		return &JSONLTurnView{Role: "tool", Label: "命令执行", Text: firstNonEmpty(body, "（命令输出较长，点击查看完整原文）")}
+	case "assistant":
 		if textVal == "" && strings.Contains(stripped, `"type":"toolCall"`) {
 			name := firstNonEmpty(fields["name"], "tool")
-			return &JSONLTurnView{Role: "tool", Label: "工具调用 · " + name, Text: "[调用工具 " + name + "]（参数较长，点击查看完整原文）", Timestamp: ts}
+			return &JSONLTurnView{Role: "tool", Label: "工具调用 · " + name, Text: "[调用工具 " + name + "]（参数较长，点击查看完整原文）"}
 		}
 		if textVal == "" && strings.Contains(stripped, `"type":"thinking"`) {
-			return &JSONLTurnView{Role: "assistant", Label: "助手", Text: "（包含较长思考过程，点击查看完整回复）", Timestamp: ts}
+			return &JSONLTurnView{Role: "assistant", Label: "助手", Text: "（包含较长思考过程，点击查看完整回复）"}
 		}
-		return &JSONLTurnView{Role: "assistant", Label: "助手", Text: firstNonEmpty(textVal, "（助手回复较长，点击查看完整原文）"), Timestamp: ts}
+		return &JSONLTurnView{Role: "assistant", Label: "助手", Text: firstNonEmpty(textVal, "（助手回复较长，点击查看完整原文）")}
+	default:
+		return nil
 	}
+}
+
+type jsonlEnvelope struct {
+	Type          string          `json:"type"`
+	CustomType    string          `json:"customType"`
+	Data          json.RawMessage `json:"data"`
+	Cwd           string          `json:"cwd"`
+	ID            string          `json:"id"`
+	Provider      string          `json:"provider"`
+	ModelID       string          `json:"modelId"`
+	ThinkingLevel string          `json:"thinkingLevel"`
+	Summary       string          `json:"summary"`
+	Content       json.RawMessage `json:"content"`
+	Error         string          `json:"error"`
+	ToolCalls     json.RawMessage `json:"tool_calls"`
+	Message       *struct {
+		Role     string          `json:"role"`
+		Content  json.RawMessage `json:"content"`
+		ToolName string          `json:"toolName"`
+		IsError  bool            `json:"isError"`
+		Command  string          `json:"command"`
+		Output   string          `json:"output"`
+		ExitCode *float64        `json:"exitCode"`
+	} `json:"message"`
+	Payload *struct {
+		Type      string          `json:"type"`
+		Message   string          `json:"message"`
+		Role      string          `json:"role"`
+		Content   json.RawMessage `json:"content"`
+		Name      string          `json:"name"`
+		Arguments string          `json:"arguments"`
+		Output    string          `json:"output"`
+		Cwd       string          `json:"cwd"`
+	} `json:"payload"`
 }
 
 func ParseHumanJSONL(text string, sanitized bool) JSONLTurnView {
 	stripped := strings.TrimSpace(text)
 	if stripped == "" {
-		return JSONLTurnView{Role: "raw", Label: "原文", Text: "", IsRaw: true}
+		return JSONLTurnView{Role: "raw", Label: "原文", IsRaw: true}
 	}
 	if !strings.HasPrefix(stripped, "{") {
 		return JSONLTurnView{Role: "raw", Label: "文本", Text: stripped}
 	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(stripped), &obj); err != nil {
+	var env jsonlEnvelope
+	if json.Unmarshal([]byte(stripped), &env) != nil {
 		if trunc := parseTruncatedJSONL(stripped, sanitized); trunc != nil {
 			return *trunc
 		}
 		return JSONLTurnView{Role: "raw", Label: "原始片段", Text: stripped, IsRaw: true}
 	}
-	ts, _ := obj["timestamp"].(string)
-	topType, _ := obj["type"].(string)
 
-	if topType == "message" {
-		if msg, ok := obj["message"].(map[string]any); ok {
-			role, _ := msg["role"].(string)
-			if role == "" {
-				role = "assistant"
+	if env.Type == "message" && env.Message != nil {
+		msg := env.Message
+		role := firstNonEmpty(msg.Role, "assistant")
+		switch role {
+		case "user":
+			texts, _ := extractPiBlocks(msg.Content)
+			return JSONLTurnView{Role: "user", Label: "用户", Text: firstNonEmpty(strings.Join(texts, "\n"), stripped), IsRaw: len(texts) == 0}
+		case "assistant":
+			texts, calls := extractPiBlocks(msg.Content)
+			parts := append(append([]string(nil), texts...), calls...)
+			if len(parts) == 0 {
+				return JSONLTurnView{Role: "system", Label: "助手思考（已过滤）", Text: "仅包含内部思考块，无对外回复或工具调用。", IsMeta: true}
 			}
-			switch role {
-			case "user":
-				texts, _ := extractPiBlocks(msg["content"])
-				body := strings.Join(texts, "\n")
-				return JSONLTurnView{Role: "user", Label: "用户", Text: firstNonEmpty(body, stripped), Timestamp: ts, IsRaw: len(texts) == 0}
-			case "assistant":
-				texts, toolCalls := extractPiBlocks(msg["content"])
-				parts := append(append([]string(nil), texts...), toolCalls...)
-				if len(parts) == 0 {
-					return JSONLTurnView{Role: "system", Label: "助手思考（已过滤）", Text: "仅包含内部思考块，无对外回复或工具调用。", Timestamp: ts, IsMeta: true}
-				}
-				if len(texts) == 0 && len(toolCalls) > 0 {
-					return JSONLTurnView{Role: "tool", Label: "工具调用", Text: strings.Join(parts, "\n"), Timestamp: ts}
-				}
-				return JSONLTurnView{Role: "assistant", Label: "助手", Text: strings.Join(parts, "\n"), Timestamp: ts}
-			case "toolResult":
-				texts, _ := extractPiBlocks(msg["content"])
-				toolName, _ := msg["toolName"].(string)
-				if toolName == "" {
-					toolName = "工具"
-				}
-				suffix := ""
-				if isErr, _ := msg["isError"].(bool); isErr {
-					suffix = " · 失败"
-				}
-				return JSONLTurnView{Role: "tool", Label: "工具返回 · " + toolName + suffix, Text: firstNonEmpty(strings.Join(texts, "\n"), "（无文本输出）"), Timestamp: ts}
-			case "bashExecution":
-				cmd, _ := msg["command"].(string)
-				out, _ := msg["output"].(string)
-				body := out
-				if cmd != "" {
-					body = strings.TrimSpace("$ " + cmd + "\n" + out)
-				}
-				label := "命令执行"
-				if codeVal, ok := msg["exitCode"]; ok && codeVal != nil {
-					if f, ok := codeVal.(float64); ok {
-						label = "命令执行（exit " + strings.TrimSuffix(strings.TrimSuffix(compactFloat(f), ".0"), ".") + "）"
-					}
-				}
-				return JSONLTurnView{Role: "tool", Label: label, Text: firstNonEmpty(body, stripped), Timestamp: ts, IsRaw: body == ""}
+			if len(texts) == 0 && len(calls) > 0 {
+				return JSONLTurnView{Role: "tool", Label: "工具调用", Text: strings.Join(parts, "\n")}
 			}
+			return JSONLTurnView{Role: "assistant", Label: "助手", Text: strings.Join(parts, "\n")}
+		case "toolResult":
+			texts, _ := extractPiBlocks(msg.Content)
+			label := "工具返回 · " + firstNonEmpty(msg.ToolName, "工具")
+			if msg.IsError {
+				label += " · 失败"
+			}
+			return JSONLTurnView{Role: "tool", Label: label, Text: firstNonEmpty(strings.Join(texts, "\n"), "（无文本输出）")}
+		case "bashExecution":
+			body := msg.Output
+			if msg.Command != "" {
+				body = strings.TrimSpace("$ " + msg.Command + "\n" + msg.Output)
+			}
+			label := "命令执行"
+			if msg.ExitCode != nil {
+				label = "命令执行（exit " + strconv.FormatFloat(*msg.ExitCode, 'f', -1, 64) + "）"
+			}
+			return JSONLTurnView{Role: "tool", Label: label, Text: firstNonEmpty(body, stripped), IsRaw: body == ""}
 		}
 	}
-	if topType == "custom" {
-		ctype, _ := obj["customType"].(string)
-		if ctype == "" {
-			ctype = "custom"
-		}
-		return JSONLTurnView{
-			Role:      "system",
-			Label:     "扩展状态 · " + ctype,
-			Text:      firstNonEmpty(compactToolArgs(obj["data"], 220), ctype),
-			Timestamp: ts,
-			IsMeta:    true,
-		}
+	if env.Type == "custom" {
+		ctype := firstNonEmpty(env.CustomType, "custom")
+		return JSONLTurnView{Role: "system", Label: "扩展状态 · " + ctype, Text: firstNonEmpty(compactToolArgs(env.Data, 220), ctype), IsMeta: true}
 	}
-	if lbl, ok := metaTypeLabels[topType]; ok {
+	if lbl, ok := metaTypeLabels[env.Type]; ok {
 		var info string
-		switch topType {
+		switch env.Type {
 		case "session":
-			cwd, _ := obj["cwd"].(string)
-			sid, _ := obj["id"].(string)
-			info = "工作目录：" + cwd
-			if sid != "" {
-				info += " · 会话 " + SlicePrefix(sid, 12)
+			info = "工作目录：" + env.Cwd
+			if env.ID != "" {
+				info += " · 会话 " + SlicePrefix(env.ID, 12)
 			}
 		case "model_change":
-			prov, _ := obj["provider"].(string)
-			mid, _ := obj["modelId"].(string)
-			info = "模型：" + strings.Trim(prov+"/"+mid, "/")
+			info = "模型：" + strings.Trim(env.Provider+"/"+env.ModelID, "/")
 		case "thinking_level_change":
-			lvl, _ := obj["thinkingLevel"].(string)
-			info = "思考深度：" + firstNonEmpty(lvl, "unknown")
+			info = "思考深度：" + firstNonEmpty(env.ThinkingLevel, "unknown")
 		case "custom_message":
-			texts, _ := extractPiBlocks(obj["content"])
+			texts, _ := extractPiBlocks(env.Content)
 			info = strings.Join(texts, "\n")
 		default:
-			sum, _ := obj["summary"].(string)
-			if sum == "" && topType == "compaction" {
-				sum = "上下文已压缩"
+			info = env.Summary
+			if info == "" && env.Type == "compaction" {
+				info = "上下文已压缩"
 			}
-			info = sum
 		}
-		return JSONLTurnView{Role: "system", Label: lbl, Text: firstNonEmpty(info, stripped), Timestamp: ts, IsRaw: info == "", IsMeta: true}
+		return JSONLTurnView{Role: "system", Label: lbl, Text: firstNonEmpty(info, stripped), IsRaw: info == "", IsMeta: true}
 	}
 
-	agyContent, _ := obj["content"].(string)
-	agyErr, _ := obj["error"].(string)
-	agyTS, _ := obj["created_at"].(string)
-	if agyTS == "" {
-		agyTS = ts
-	}
-	if turn := formatAGYTurn(topType, agyContent, agyErr, agyTS, sanitized, obj["tool_calls"], false, false, false); turn != nil {
+	var agyContent string
+	_ = json.Unmarshal(env.Content, &agyContent)
+	if turn := formatAGYTurn(env.Type, agyContent, env.Error, sanitized, env.ToolCalls, false, false, false); turn != nil {
 		return *turn
 	}
 
-	payload, _ := obj["payload"].(map[string]any)
-	ptype, _ := payload["type"].(string)
-	if ptype == "" {
-		ptype = topType
+	p := env.Payload
+	ptype := env.Type
+	if p != nil && p.Type != "" {
+		ptype = p.Type
 	}
-	switch ptype {
-	case "user_message":
-		msg, _ := payload["message"].(string)
-		return JSONLTurnView{Role: "user", Label: "用户", Text: msg, Timestamp: ts}
-	case "agent_message":
-		msg, _ := payload["message"].(string)
-		return JSONLTurnView{Role: "assistant", Label: "助手", Text: msg, Timestamp: ts}
-	case "message":
-		role, _ := payload["role"].(string)
-		if role == "" {
-			role = "assistant"
-		}
-		var parts []string
-		if arr, ok := payload["content"].([]any); ok {
-			for _, item := range arr {
-				if b, ok := item.(map[string]any); ok {
-					if t, ok := b["text"].(string); ok && t != "" {
-						parts = append(parts, t)
-					}
+	if p != nil {
+		switch ptype {
+		case "user_message":
+			return JSONLTurnView{Role: "user", Label: "用户", Text: p.Message}
+		case "agent_message":
+			return JSONLTurnView{Role: "assistant", Label: "助手", Text: p.Message}
+		case "message":
+			role := firstNonEmpty(p.Role, "assistant")
+			var blocks []struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(p.Content, &blocks)
+			var parts []string
+			for _, b := range blocks {
+				if b.Text != "" {
+					parts = append(parts, b.Text)
 				}
 			}
+			return JSONLTurnView{
+				Role: role, Label: role, Text: firstNonEmpty(strings.Join(parts, "\n"), stripped),
+				IsRaw: len(parts) == 0, IsMeta: role == "system" || role == "developer",
+			}
+		case "function_call":
+			return JSONLTurnView{Role: "tool", Label: "工具调用 · " + firstNonEmpty(p.Name, "tool"), Text: p.Arguments}
+		case "function_call_output":
+			return JSONLTurnView{Role: "tool", Label: "工具返回", Text: p.Output}
+		case "session_meta":
+			body := stripped
+			if p.Cwd != "" {
+				body = "工作目录：" + p.Cwd
+			}
+			return JSONLTurnView{Role: "system", Label: "会话元数据", Text: body, IsRaw: p.Cwd == "", IsMeta: true}
 		}
-		body := strings.Join(parts, "\n")
-		return JSONLTurnView{
-			Role: role, Label: TranslateEnum(role), Text: firstNonEmpty(body, stripped),
-			Timestamp: ts, IsRaw: len(parts) == 0, IsMeta: role == "system" || role == "developer",
-		}
-	case "function_call":
-		name, _ := payload["name"].(string)
-		if name == "" {
-			name = "tool"
-		}
-		args, _ := payload["arguments"].(string)
-		return JSONLTurnView{Role: "tool", Label: "工具调用 · " + name, Text: args, Timestamp: ts}
-	case "function_call_output":
-		out, _ := payload["output"].(string)
-		return JSONLTurnView{Role: "tool", Label: "工具返回", Text: out, Timestamp: ts}
-	case "session_meta":
-		cwd, _ := payload["cwd"].(string)
-		body := stripped
-		if cwd != "" {
-			body = "工作目录：" + cwd
-		}
-		return JSONLTurnView{Role: "system", Label: "会话元数据", Text: body, Timestamp: ts, IsRaw: cwd == "", IsMeta: true}
-	default:
-		return JSONLTurnView{Role: "raw", Label: firstNonEmpty(TranslateEnum(ptype), "原文"), Text: stripped, Timestamp: ts, IsRaw: true}
 	}
+	return JSONLTurnView{Role: "raw", Label: firstNonEmpty(ptype, "原文"), Text: stripped, IsRaw: true}
 }
 
 func ExtractInlineDirectory(text, sourceKind, presentation, sessionRef string, protectedBytes int64) string {
@@ -601,16 +534,15 @@ func ExtractInlineDirectory(text, sourceKind, presentation, sessionRef string, p
 	if presentation != "inline" || protectedBytes <= 0 || protectedBytes > 32768 || int64(len(text)) != protectedBytes {
 		return ""
 	}
-	val, err := decodeStrictJSONObject([]byte(text))
-	if err != nil {
+	var payload struct {
+		SessionID string `json:"session_id"`
+		Cwd       string `json:"cwd"`
+	}
+	if json.Unmarshal([]byte(text), &payload) != nil || payload.SessionID != sessionRef {
 		return ""
 	}
-	sid, _ := val["session_id"].(string)
-	if sid != sessionRef {
-		return ""
-	}
-	dir, ok := val["cwd"].(string)
-	if !ok || !strings.HasPrefix(dir, "/") || len(dir) > 4096 {
+	dir := payload.Cwd
+	if !strings.HasPrefix(dir, "/") || len(dir) > 4096 {
 		return ""
 	}
 	for _, r := range dir {
@@ -627,21 +559,4 @@ func ExtractInlineDirectory(text, sourceKind, presentation, sessionRef string, p
 		return ""
 	}
 	return dir
-}
-
-func firstNonEmpty(vals ...string) string {
-	for _, v := range vals {
-		if v != "" {
-			return v
-		}
-	}
-	return ""
-}
-
-func compactFloat(f float64) string {
-	b, err := json.Marshal(f)
-	if err != nil {
-		return ""
-	}
-	return string(b)
 }

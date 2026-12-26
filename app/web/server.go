@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html/template"
 	"net"
 	"net/http"
 	"strconv"
@@ -52,7 +51,7 @@ type Server struct {
 	forgetting *forgetting.Engine
 	casReader  ops.ExportCASReader
 	clock      func() time.Time
-	templates  *template.Template
+	mux        *http.ServeMux
 
 	healthStatus          func(ctx context.Context) (string, string, error)
 	triggerDeepDream      func(ctx context.Context, repoID *model.RepositoryID) (*ipc.DeepDreamTriggerResponse, error)
@@ -65,21 +64,13 @@ type Server struct {
 	mu           sync.RWMutex
 	port         uint16
 	allowedHosts map[string]bool
-	cookie       string
 	httpSrv      *http.Server
 	listener     net.Listener
-
-	sessionMu sync.Mutex
-	session   *webSession
 }
 
 func NewServer(opts Options) (*Server, error) {
 	if opts.Store == nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "web: store is required")
-	}
-	tmpls, err := ParseTemplates()
-	if err != nil {
-		return nil, fmt.Errorf("web: parse templates: %w", err)
 	}
 	clk := opts.Clock
 	if clk == nil {
@@ -91,6 +82,7 @@ func NewServer(opts Options) (*Server, error) {
 	}
 	opsSvc := opts.Ops
 	if opsSvc == nil {
+		var err error
 		opsSvc, err = ops.NewService(opts.Store, ops.Options{
 			ConfigManager: opts.ConfigManager,
 			CASReader:     opts.CASReader,
@@ -112,7 +104,6 @@ func NewServer(opts Options) (*Server, error) {
 		forgetting:            opts.Forgetting,
 		casReader:             opts.CASReader,
 		clock:                 clk,
-		templates:             tmpls,
 		healthStatus:          opts.HealthStatus,
 		triggerDeepDream:      opts.TriggerDeepDream,
 		queueSessionImport:    opts.QueueSessionImport,
@@ -122,6 +113,7 @@ func NewServer(opts Options) (*Server, error) {
 		configReload:          opts.ConfigReload,
 	}
 	s.setPortLocked(port)
+	s.mux = s.buildMux()
 	return s, nil
 }
 
@@ -132,12 +124,9 @@ func (s *Server) setPortLocked(port uint16) {
 		"127.0.0.1:" + pStr: true,
 		"localhost:" + pStr: true,
 	}
-	s.cookie = "evertrace_web_" + pStr
 }
 
-func (s *Server) now() time.Time {
-	return s.clock()
-}
+func (s *Server) now() time.Time { return s.clock() }
 
 func (s *Server) Port() uint16 {
 	s.mu.RLock()
@@ -146,17 +135,11 @@ func (s *Server) Port() uint16 {
 	return p
 }
 
-func (s *Server) Addr() string {
-	return fmt.Sprintf("127.0.0.1:%d", s.Port())
-}
+func (s *Server) Addr() string { return fmt.Sprintf("127.0.0.1:%d", s.Port()) }
 
-func (s *Server) URL() string {
-	return fmt.Sprintf("http://127.0.0.1:%d/", s.Port())
-}
+func (s *Server) URL() string { return fmt.Sprintf("http://127.0.0.1:%d/", s.Port()) }
 
-func (s *Server) Handler() http.Handler {
-	return s
-}
+func (s *Server) Handler() http.Handler { return s }
 
 func (s *Server) Start(port uint16) (string, error) {
 	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
@@ -170,59 +153,33 @@ func (s *Server) Start(port uint16) (string, error) {
 	return s.URL(), nil
 }
 
-func (s *Server) attachListener(ln net.Listener) (*http.Server, net.Listener, error) {
+func (s *Server) StartOnListener(ln net.Listener) error {
 	boundPort, err := validateLoopbackAddr(ln.Addr())
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	limited := newLimitedListener(ln, maxConcurrentConns)
 	httpSrv := &http.Server{
 		Handler:           s,
 		ReadHeaderTimeout: ordinaryTimeout,
 		ReadTimeout:       ordinaryTimeout,
 		WriteTimeout:      slowTimeout,
 		IdleTimeout:       15 * time.Second,
-		MaxHeaderBytes:    maxHeaderBytes,
 	}
 
 	s.mu.Lock()
 	if s.httpSrv != nil {
 		s.mu.Unlock()
-		return nil, nil, model.NewError(model.ErrorConflict, "web server already running")
+		return model.NewError(model.ErrorConflict, "web server already running")
 	}
 	s.setPortLocked(boundPort)
 	s.httpSrv = httpSrv
-	s.listener = limited
+	s.listener = ln
 	s.mu.Unlock()
-	return httpSrv, limited, nil
-}
 
-func (s *Server) StartOnListener(ln net.Listener) error {
-	httpSrv, limited, err := s.attachListener(ln)
-	if err != nil {
-		return err
-	}
 	go func() {
-		_ = httpSrv.Serve(limited)
+		_ = httpSrv.Serve(ln)
 	}()
 	return nil
-}
-
-func (s *Server) Serve(port uint16) error {
-	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
-	if err != nil {
-		return fmt.Errorf("web: listen 127.0.0.1:%d: %w", port, err)
-	}
-	httpSrv, limited, err := s.attachListener(ln)
-	if err != nil {
-		_ = ln.Close()
-		return err
-	}
-	err = httpSrv.Serve(limited)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
-	}
-	return err
 }
 
 func (s *Server) Shutdown(ctx context.Context) error {
@@ -233,8 +190,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.listener = nil
 	s.mu.Unlock()
 
-	s.destroySession()
-
 	if srv != nil {
 		return srv.Shutdown(ctx)
 	}
@@ -242,14 +197,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return ln.Close()
 	}
 	return nil
-}
-
-func (s *Server) renderTemplate(name string, data any) (string, error) {
-	var buf bytes.Buffer
-	if err := s.templates.ExecuteTemplate(&buf, name, data); err != nil {
-		return "", fmt.Errorf("web: execute template %s: %w", name, err)
-	}
-	return buf.String(), nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -269,11 +216,6 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, status int, code string) {
 	writeJSON(w, status, map[string]string{"error": code})
-}
-
-func writeStatusOnly(w http.ResponseWriter, status int) {
-	applySecurityHeaders(w.Header())
-	w.WriteHeader(status)
 }
 
 func mapDomainError(err error) (int, string) {

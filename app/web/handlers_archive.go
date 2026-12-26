@@ -5,8 +5,6 @@ import (
 	"encoding/json"
 	"strconv"
 
-	"evertrace/core/codec"
-	"evertrace/edge/ipc"
 	"evertrace/storage/store"
 )
 
@@ -31,101 +29,82 @@ func (s *Server) readSourceRecordText(ctx context.Context, rec store.SourceRecor
 	return ""
 }
 
-type sourceArchiveWireCursor struct {
-	Algorithm        string               `json:"algorithm"`
-	QueryKind        string               `json:"query_kind"`
-	SourceInstanceID string               `json:"source_instance_id"`
-	SourceRevision   string               `json:"source_revision,omitempty"`
-	FromSequence     *int64               `json:"from_sequence,omitempty"`
-	UntilSequence    *int64               `json:"until_sequence,omitempty"`
-	Frontier         uint64               `json:"frontier"`
-	DataIdentity     ipc.ReadDataIdentity `json:"data_identity"`
-	Position         json.RawMessage      `json:"position"`
-}
-
-type sourceArchiveRevisionCursorPos struct {
-	IsCurrent      bool   `json:"is_current"`
-	AdmissionSeq   int64  `json:"admission_seq"`
-	SourceSequence int64  `json:"source_sequence"`
-	SourceRevision string `json:"source_revision"`
-}
-
-type sourceArchiveRecordCursorPos struct {
-	SourceSequence  int64  `json:"source_sequence"`
-	SourceReceiptID string `json:"source_receipt_id"`
-}
-
-func equalInt64Ptr(a, b *int64) bool {
-	if a == nil || b == nil {
-		return a == b
+func sourceRoleFromRecord(rec store.SourceRecord) string {
+	var m struct {
+		SourceRole string `json:"source_role"`
 	}
-	return *a == *b
+	if json.Unmarshal([]byte(rec.ObservationJSON), &m) == nil && m.SourceRole != "" {
+		return m.SourceRole
+	}
+	return firstNonEmpty(rec.ObservationRole, "host")
 }
 
-func calcTotalPages(totalCount int64, limit int, hasMore bool) int {
-	totalPages := 1
-	if limit > 0 && totalCount > int64(limit) {
-		totalPages = int((totalCount + int64(limit) - 1) / int64(limit))
-	}
-	if hasMore && totalPages == 1 {
-		totalPages = 2
-	}
-	return totalPages
+type archiveRevisionCursor struct {
+	IsCurrent      bool   `json:"c"`
+	AdmissionSeq   int64  `json:"a"`
+	SourceSequence int64  `json:"s"`
+	SourceRevision string `json:"r"`
 }
 
-func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasOnlyKeys(payload, "kind", "query", "after", "expected_frontier", "limit") {
-		return nil, errInvalidInput()
-	}
-	expectedFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "expected_frontier", true)
+type archiveRecordCursor struct {
+	SourceSequence  int64  `json:"s"`
+	SourceReceiptID string `json:"i"`
+}
+
+type readSourceArchiveReq struct {
+	Kind  string `json:"kind"`
+	Query struct {
+		Kind             string      `json:"kind"`
+		SourceInstanceID string      `json:"source_instance_id"`
+		SourceRevision   string      `json:"source_revision,omitempty"`
+		FromSequence     *flexUint64 `json:"from_sequence,omitempty"`
+		UntilSequence    *flexUint64 `json:"until_sequence,omitempty"`
+	} `json:"query"`
+	After *string `json:"after,omitempty"`
+	Limit int     `json:"limit,omitempty"`
+}
+
+type archiveRecordRow struct {
+	StableKey                  string         `json:"stable_key"`
+	ObservationID              string         `json:"observation_id"`
+	Sequence                   uint64         `json:"sequence"`
+	SourceRole                 string         `json:"source_role"`
+	DisplayTimeUS              *int64         `json:"display_time_us,omitempty"`
+	DefaultRetrievalSuppressed bool           `json:"default_retrieval_suppressed,omitempty"`
+	Presentation               string         `json:"presentation"`
+	PreviewTruncated           bool           `json:"preview_truncated,omitempty"`
+	Parsed                     *JSONLTurnView `json:"parsed,omitempty"`
+}
+
+func (s *Server) handleReadSourceArchive(ctx context.Context, raw []byte) (any, error) {
+	req, err := decodeStrictStruct[readSourceArchiveReq](raw)
 	if err != nil {
 		return nil, err
 	}
-	limit, err := parseOptionalLimit(payload, 32, 32)
+	limit, err := clampLimit(req.Limit, 32, 32)
 	if err != nil {
 		return nil, err
 	}
-	qm, ok := payload["query"].(map[string]any)
-	if !ok {
-		return nil, errInvalidInput()
-	}
-	qKind, ok := qm["kind"].(string)
-	if !ok || (qKind != "revisions" && qKind != "records") {
-		return nil, errInvalidInput()
-	}
-	srcInstID, ok := qm["source_instance_id"].(string)
-	if !ok || !validBoundedText(srcInstID, 1024) {
+	q := req.Query
+	if (q.Kind != "revisions" && q.Kind != "records") || !validBoundedText(q.SourceInstanceID, 1024) {
 		return nil, errInvalidInput()
 	}
 
-	var srcRev string
 	var fromSeq, untilSeq *int64
-	if qKind == "revisions" {
-		if !hasOnlyKeys(qm, "kind", "source_instance_id") {
+	if q.Kind == "revisions" {
+		if q.SourceRevision != "" || q.FromSequence != nil || q.UntilSequence != nil {
 			return nil, errInvalidInput()
 		}
 	} else {
-		if !hasOnlyKeys(qm, "kind", "source_instance_id", "source_revision", "from_sequence", "until_sequence") {
+		if !validHex64(q.SourceRevision) {
 			return nil, errInvalidInput()
 		}
-		if !validHex64(qm["source_revision"]) {
-			return nil, errInvalidInput()
-		}
-		srcRev = qm["source_revision"].(string)
-		if rawFrom, exists := qm["from_sequence"]; exists && rawFrom != nil {
-			u, err := parseFrontier(rawFrom, false, false)
-			if err != nil {
-				return nil, err
-			}
-			v := int64(*u)
+		if q.FromSequence != nil {
+			v := int64(*q.FromSequence)
 			fromSeq = &v
 		}
-		if rawUntil, exists := qm["until_sequence"]; exists && rawUntil != nil {
-			u, err := parseFrontier(rawUntil, false, false)
-			if err != nil {
-				return nil, err
-			}
-			v := int64(*u)
+		if q.UntilSequence != nil {
+			v := int64(*q.UntilSequence)
 			untilSeq = &v
 		}
 		if fromSeq != nil && untilSeq != nil && *fromSeq >= *untilSeq {
@@ -133,140 +112,81 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 		}
 	}
 
-	state, err := s.readCurrentState(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	var revAfter *store.SourceArchiveRevisionCursor
 	var recAfter *store.SourceArchiveRecordCursor
-	if hasAfter {
-		var cur sourceArchiveWireCursor
-		if err := codec.UnmarshalStrict([]byte(afterStr), &cur); err != nil ||
-			cur.Algorithm != "source_archive_metadata_v1" ||
-			cur.QueryKind != qKind ||
-			cur.SourceInstanceID != srcInstID ||
-			len(cur.Position) == 0 {
-			return nil, errInvalidInput()
-		}
-		if qKind == "revisions" {
-			if cur.SourceRevision != "" || cur.FromSequence != nil || cur.UntilSequence != nil {
-				return nil, errInvalidInput()
-			}
-			var pos sourceArchiveRevisionCursorPos
-			if err := codec.UnmarshalStrict(cur.Position, &pos); err != nil || pos.SourceRevision == "" {
+	if req.After != nil && *req.After != "" {
+		if q.Kind == "revisions" {
+			pos, err := decodeCursor[archiveRevisionCursor](*req.After)
+			if err != nil || pos.SourceRevision == "" {
 				return nil, errInvalidInput()
 			}
 			revAfter = &store.SourceArchiveRevisionCursor{
-				IsCurrent:      pos.IsCurrent,
-				AdmissionSeq:   pos.AdmissionSeq,
-				SourceSequence: pos.SourceSequence,
-				SourceRevision: pos.SourceRevision,
+				IsCurrent: pos.IsCurrent, AdmissionSeq: pos.AdmissionSeq,
+				SourceSequence: pos.SourceSequence, SourceRevision: pos.SourceRevision,
 			}
 		} else {
-			if cur.SourceRevision != srcRev ||
-				!equalInt64Ptr(cur.FromSequence, fromSeq) ||
-				!equalInt64Ptr(cur.UntilSequence, untilSeq) {
-				return nil, errInvalidInput()
-			}
-			var pos sourceArchiveRecordCursorPos
-			if err := codec.UnmarshalStrict(cur.Position, &pos); err != nil || pos.SourceReceiptID == "" {
+			pos, err := decodeCursor[archiveRecordCursor](*req.After)
+			if err != nil || pos.SourceReceiptID == "" {
 				return nil, errInvalidInput()
 			}
 			recAfter = &store.SourceArchiveRecordCursor{
-				SourceSequence:  pos.SourceSequence,
-				SourceReceiptID: pos.SourceReceiptID,
+				SourceSequence: pos.SourceSequence, SourceReceiptID: pos.SourceReceiptID,
 			}
 		}
-		conflict, cErr := checkCursorState(state, cur.DataIdentity, cur.Frontier, cursorFrontierAtMost, expectedFrontier)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if conflict {
-			return map[string]any{"conflict": true}, nil
-		}
-	}
-	if expectedFrontier != nil && state.Frontier < *expectedFrontier {
-		return map[string]any{"conflict": true}, nil
 	}
 
 	var (
-		frontier uint64
-		vm       SourceArchiveData
-		nextCur  any
-		matchCnt int64
+		frontier   uint64
+		stateStr   = "ready"
+		revisions  []string
+		rows       []archiveRecordRow
+		metaCount  int
+		matchCount int64
+		totalPages = 1
+		nextCur    *string
 	)
-	vm.State = "ready"
-	vm.QueryKind = qKind
-	vm.SourceInstanceID = srcInstID
-	if fromSeq != nil {
-		vm.FromSequence = strconv.FormatInt(*fromSeq, 10)
-	}
-	if untilSeq != nil {
-		vm.UntilSequence = strconv.FormatInt(*untilSeq, 10)
-	}
-
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
 		if err != nil {
 			return err
 		}
 		frontier = uint64(max(meta.SeqCounter, 0))
-		allowed, aErr := rx.IsSourceInstanceReadable(srcInstID)
-		if aErr != nil {
-			return aErr
+		allowed, err := rx.IsSourceInstanceReadable(q.SourceInstanceID)
+		if err != nil {
+			return err
 		}
 		if !allowed {
-			vm.State = "access_denied"
-			vm.TotalPages = 1
+			stateStr = "access_denied"
 			return nil
 		}
-		if qKind == "revisions" {
-			totalRevs, err := rx.CountSourceArchiveRevisions(srcInstID)
+		if q.Kind == "revisions" {
+			totalRevs, err := rx.CountSourceArchiveRevisions(q.SourceInstanceID)
 			if err != nil {
 				return err
 			}
-			revs, hasMore, err := rx.ListSourceArchiveRevisions(srcInstID, "", revAfter, limit)
+			revs, hasMore, err := rx.ListSourceArchiveRevisions(q.SourceInstanceID, "", revAfter, limit)
 			if err != nil {
 				return err
 			}
 			for _, rv := range revs {
-				vm.Revisions = append(vm.Revisions, rv.Watermark.SourceRevision)
+				revisions = append(revisions, rv.Watermark.SourceRevision)
 			}
-			matchCnt = totalRevs
-			vm.MatchingCount = &matchCnt
-			vm.TotalPages = calcTotalPages(matchCnt, limit, hasMore)
+			matchCount = totalRevs
+			totalPages = calcTotalPages(matchCount, limit, hasMore)
 			if hasMore && len(revs) > 0 {
 				last := revs[len(revs)-1]
-				if posRaw, mErr := json.Marshal(sourceArchiveRevisionCursorPos{
-					IsCurrent:      last.IsCurrent,
-					AdmissionSeq:   last.Watermark.AdmissionSeq,
-					SourceSequence: last.Watermark.SourceSequence,
-					SourceRevision: last.Watermark.SourceRevision,
-				}); mErr == nil {
-					if s, ok := marshalCursorJSON(sourceArchiveWireCursor{
-						Algorithm:        "source_archive_metadata_v1",
-						QueryKind:        "revisions",
-						SourceInstanceID: srcInstID,
-						Frontier:         frontier,
-						DataIdentity:     state.DataIdentity,
-						Position:         posRaw,
-					}).(string); ok {
-						nextCur = s
-						vm.NextCursor = s
-					}
-				}
+				c := encodeCursor(archiveRevisionCursor{
+					IsCurrent: last.IsCurrent, AdmissionSeq: last.Watermark.AdmissionSeq,
+					SourceSequence: last.Watermark.SourceSequence, SourceRevision: last.Watermark.SourceRevision,
+				})
+				nextCur = &c
 			}
 			return nil
 		}
 
 		recQuery := store.SourceArchiveRecordsQuery{
-			SourceInstanceID: srcInstID,
-			SourceRevision:   srcRev,
-			FromSequence:     fromSeq,
-			UntilSequence:    untilSeq,
-			After:            recAfter,
-			Limit:            limit,
+			SourceInstanceID: q.SourceInstanceID, SourceRevision: q.SourceRevision,
+			FromSequence: fromSeq, UntilSequence: untilSeq, After: recAfter, Limit: limit,
 		}
 		totalRecs, err := rx.CountSourceArchiveRecords(recQuery)
 		if err != nil {
@@ -283,16 +203,14 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 			}
 		}
 		for _, rec := range recs {
-			recOK, aErr := rx.IsSourceRecordReadable(&rec)
-			if aErr != nil {
-				return aErr
-			}
-			if !recOK {
+			if ok, err := rx.IsSourceRecordReadable(&rec); err != nil {
+				return err
+			} else if !ok {
 				continue
 			}
 			text := s.readSourceRecordText(ctx, rec, archivePreviewBytes)
-			suppressed := rec.SuppressionRefHash != nil
-			if suppressed {
+			suppressed := false
+			if rec.SuppressionRefHash != nil {
 				_, suppressed = suppSet[*rec.SuppressionRefHash]
 			}
 			pres := "non_text"
@@ -305,7 +223,7 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 				p := ParseHumanJSONL(text, false)
 				parsed = &p
 				if p.IsMeta {
-					vm.MetaCount++
+					metaCount++
 				}
 			}
 			dispTS := rec.EventTimeUS
@@ -317,159 +235,74 @@ func (s *Server) handleReadSourceArchive(ctx context.Context, payload map[string
 				t := dispTS
 				dispPtr = &t
 			}
-			vm.Rows = append(vm.Rows, ArchiveRecordRowView{
-				StableKey:                  rec.SourceObservationID,
-				ObservationID:              rec.SourceObservationID,
-				Sequence:                   uint64(max(rec.SourceSequence, 0)),
-				SourceRole:                 sourceRoleFromRecord(rec),
-				DisplayTimeUS:              dispPtr,
-				DefaultRetrievalSuppressed: suppressed,
-				Presentation:               pres,
-				PreviewTruncated:           rec.ProtectedLength > int64(len(text)),
-				Parsed:                     parsed,
+			rows = append(rows, archiveRecordRow{
+				StableKey: rec.SourceObservationID, ObservationID: rec.SourceObservationID,
+				Sequence: uint64(max(rec.SourceSequence, 0)), SourceRole: sourceRoleFromRecord(rec),
+				DisplayTimeUS: dispPtr, DefaultRetrievalSuppressed: suppressed,
+				Presentation: pres, PreviewTruncated: rec.ProtectedLength > int64(len(text)), Parsed: parsed,
 			})
 		}
-		matchCnt = totalRecs
-		vm.MatchingCount = &matchCnt
-		vm.TotalPages = calcTotalPages(matchCnt, limit, hasMore)
+		matchCount = totalRecs
+		totalPages = calcTotalPages(matchCount, limit, hasMore)
 		if hasMore && len(recs) > 0 {
 			last := recs[len(recs)-1]
-			if posRaw, mErr := json.Marshal(sourceArchiveRecordCursorPos{
-				SourceSequence:  last.SourceSequence,
-				SourceReceiptID: last.SourceReceiptID,
-			}); mErr == nil {
-				if s, ok := marshalCursorJSON(sourceArchiveWireCursor{
-					Algorithm:        "source_archive_metadata_v1",
-					QueryKind:        "records",
-					SourceInstanceID: srcInstID,
-					SourceRevision:   srcRev,
-					FromSequence:     fromSeq,
-					UntilSequence:    untilSeq,
-					Frontier:         frontier,
-					DataIdentity:     state.DataIdentity,
-					Position:         posRaw,
-				}).(string); ok {
-					nextCur = s
-					vm.NextCursor = s
-				}
-			}
+			c := encodeCursor(archiveRecordCursor{
+				SourceSequence: last.SourceSequence, SourceReceiptID: last.SourceReceiptID,
+			})
+			nextCur = &c
 		}
 		return nil
 	}); err != nil {
 		return nil, err
 	}
 
-	htmlStr, err := s.renderTemplate("source_archive.html", vm)
-	if err != nil {
-		return nil, err
-	}
-	queryOut := map[string]any{"kind": qKind, "source_instance_id": srcInstID}
-	if qKind == "records" {
-		queryOut["source_revision"] = srcRev
-		if fromSeq != nil {
-			queryOut["from_sequence"] = strconv.FormatInt(*fromSeq, 10)
-		} else {
-			queryOut["from_sequence"] = nil
-		}
-		if untilSeq != nil {
-			queryOut["until_sequence"] = strconv.FormatInt(*untilSeq, 10)
-		} else {
-			queryOut["until_sequence"] = nil
-		}
-	}
-	countUnit := "retained_source_record"
-	if qKind == "revisions" {
-		countUnit = "archive_revision"
-	}
 	var matchOut any
-	accuracy := "unknown"
-	if vm.State == "ready" {
-		matchOut = strconv.FormatInt(matchCnt, 10)
-		accuracy = "exact"
+	if stateStr == "ready" {
+		matchOut = strconv.FormatInt(matchCount, 10)
 	}
 	return map[string]any{
-		"html":           htmlStr,
-		"query":          queryOut,
+		"state":          stateStr,
+		"query_kind":     q.Kind,
+		"revisions":      revisions,
+		"rows":           rows,
+		"meta_count":     metaCount,
+		"total_pages":    totalPages,
 		"frontier":       strconv.FormatUint(frontier, 10),
 		"next_cursor":    nextCur,
-		"state":          vm.State,
 		"matching_count": matchOut,
-		"count_basis": map[string]any{
-			"unit":      countUnit,
-			"time_kind": "current",
-			"accuracy":  accuracy,
-		},
 	}, nil
 }
 
-func sourceRoleFromRecord(rec store.SourceRecord) string {
-	var m map[string]any
-	if err := json.Unmarshal([]byte(rec.ObservationJSON), &m); err == nil {
-		if role, ok := m["source_role"].(string); ok && role != "" {
-			return role
-		}
+func calcTotalPages(totalCount int64, limit int, hasMore bool) int {
+	totalPages := 1
+	if limit > 0 && totalCount > int64(limit) {
+		totalPages = int((totalCount + int64(limit) - 1) / int64(limit))
 	}
-	if rec.ObservationRole != "" {
-		return rec.ObservationRole
+	if hasMore && totalPages == 1 {
+		totalPages = 2
 	}
-	return "host"
+	return totalPages
 }
 
-type contentCursor struct {
-	Algorithm      string               `json:"algorithm"`
-	Reference      string               `json:"reference"`
-	Revision       string               `json:"revision"`
-	Representation string               `json:"representation"`
-	DataIdentity   ipc.ReadDataIdentity `json:"data_identity"`
-	Offset         int                  `json:"offset"`
-	Backwards      bool                 `json:"backwards"`
+type readContentReq struct {
+	Kind           string `json:"kind"`
+	Reference      string `json:"reference"`
+	Revision       string `json:"revision"`
+	Representation string `json:"representation"`
+	Offset         int    `json:"offset,omitempty"`
+	Backwards      bool   `json:"backwards,omitempty"`
 }
 
-func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasExactKeys(payload, "kind", "reference", "frontier", "revision", "representation", "after") {
-		return nil, errInvalidInput()
-	}
-	reqFrontier, afterStr, hasAfter, err := parseReadPagingEnvelope(payload, "frontier", false)
+func (s *Server) handleReadContent(ctx context.Context, raw []byte) (any, error) {
+	req, err := decodeStrictStruct[readContentReq](raw)
 	if err != nil {
 		return nil, err
 	}
-	if !validRef(payload["reference"], false) || !validRef(payload["revision"], false) {
+	if !validRef(req.Reference) || !validRef(req.Revision) || req.Offset < 0 || (req.Backwards && req.Offset == 0) {
 		return nil, errInvalidInput()
 	}
-	ref := payload["reference"].(string)
-	rev := payload["revision"].(string)
-	repr, ok := payload["representation"].(string)
-	if !ok || (repr != "source_text" && repr != "text" && repr != "semantic_json") {
+	if req.Representation != "source_text" && req.Representation != "text" && req.Representation != "semantic_json" {
 		return nil, errInvalidInput()
-	}
-
-	state, err := s.readCurrentState(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	offset := 0
-	backwards := false
-	if hasAfter {
-		var c contentCursor
-		if err := codec.UnmarshalStrict([]byte(afterStr), &c); err != nil ||
-			c.Algorithm != "exact_utf8_v1" ||
-			c.Reference != ref || c.Revision != rev || c.Representation != repr ||
-			c.Offset < 0 || (c.Backwards && c.Offset == 0) {
-			return nil, errInvalidInput()
-		}
-		conflict, cErr := checkCursorState(state, c.DataIdentity, 0, cursorFrontierAny, nil)
-		if cErr != nil {
-			return nil, cErr
-		}
-		if conflict {
-			return map[string]any{"conflict": true}, nil
-		}
-		offset = c.Offset
-		backwards = c.Backwards
-	}
-	if state.Frontier < *reqFrontier {
-		return map[string]any{"conflict": true}, nil
 	}
 
 	var (
@@ -477,17 +310,22 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 		found        bool
 		accessDenied bool
 		suppressed   bool
-		frontier     = state.Frontier
+		frontier     uint64
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		if repr == "source_text" {
-			rec, err := lookupSourceRecord(rx, ref, rev)
+		meta, err := rx.GetStoreMeta()
+		if err != nil {
+			return err
+		}
+		frontier = uint64(max(meta.SeqCounter, 0))
+		if req.Representation == "source_text" {
+			rec, err := lookupSourceRecord(rx, req.Reference, req.Revision)
 			if err != nil || rec == nil {
 				return err
 			}
-			allowed, aErr := rx.IsSourceRecordReadable(rec)
-			if aErr != nil {
-				return aErr
+			allowed, err := rx.IsSourceRecordReadable(rec)
+			if err != nil {
+				return err
 			}
 			if !allowed {
 				accessDenied = true
@@ -504,14 +342,10 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 					}
 				}
 			}
-			text := s.readSourceRecordText(ctx, *rec, 16*1024*1024)
-			fullBytes = []byte(text)
+			fullBytes = []byte(s.readSourceRecordText(ctx, *rec, 16*1024*1024))
 			return nil
 		}
-		target := rev
-		if target == "" {
-			target = ref
-		}
+		target := firstNonEmpty(req.Revision, req.Reference)
 		checked, denied, err := checkRecordAccessTx(rx, target)
 		if err != nil {
 			return err
@@ -524,7 +358,7 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 			return nil
 		}
 		found = true
-		fullBytes = formatRecordPayload(checked, repr)
+		fullBytes = formatRecordPayload(checked, req.Representation)
 		return nil
 	}); err != nil {
 		return nil, err
@@ -535,82 +369,42 @@ func (s *Server) handleReadContent(ctx context.Context, payload map[string]any) 
 		if accessDenied {
 			st = "access_denied"
 		}
-		vm := ContentData{State: st, Representation: repr}
-		htmlStr, err := s.renderTemplate("content.html", vm)
-		if err != nil {
-			return nil, err
-		}
 		return map[string]any{
-			"html":            htmlStr,
-			"text":            nil,
-			"state":           st,
-			"previous_cursor": nil,
-			"next_cursor":     nil,
-			"frontier":        strconv.FormatUint(frontier, 10),
-			"total_bytes":     nil,
-			"range_start":     nil,
-			"range_end":       nil,
+			"state": st, "representation": req.Representation, "text": nil,
+			"prev_offset": nil, "next_offset": nil, "frontier": strconv.FormatUint(frontier, 10),
+			"total_bytes": nil, "range_start": nil, "range_end": nil,
 		}, nil
 	}
 
 	total := len(fullBytes)
-	if offset > total {
+	if req.Offset > total {
 		return nil, errInvalidInput()
 	}
-	reqStart := offset
-	reqEnd := min(offset+contentChunkBytes, total)
-	if backwards {
-		reqStart = max(0, offset-contentChunkBytes)
-		reqEnd = offset
+	reqStart, reqEnd := req.Offset, min(req.Offset+contentChunkBytes, total)
+	if req.Backwards {
+		reqStart, reqEnd = max(0, req.Offset-contentChunkBytes), req.Offset
 	}
 	sliced, start, end := UTF8Slice(fullBytes, reqStart, reqEnd)
 
-	encodeCur := func(off int, back bool) string {
-		b, _ := json.Marshal(contentCursor{
-			Algorithm:      "exact_utf8_v1",
-			Reference:      ref,
-			Revision:       rev,
-			Representation: repr,
-			DataIdentity:   state.DataIdentity,
-			Offset:         off,
-			Backwards:      back,
-		})
-		return string(b)
-	}
-	var prevCur, nextCur any
-	prevStr, nextStr := "", ""
+	var prevOffset, nextOffset *int
 	if start > 0 {
-		prevStr = encodeCur(start, true)
-		prevCur = prevStr
+		v := start
+		prevOffset = &v
 	}
 	if end < total {
-		nextStr = encodeCur(end, false)
-		nextCur = nextStr
-	}
-
-	vm := ContentData{
-		State:                      "ready",
-		Representation:             repr,
-		RangeStart:                 uint64(start),
-		RangeEnd:                   uint64(end),
-		TotalBytes:                 uint64(total),
-		DefaultRetrievalSuppressed: suppressed,
-		PreviousCursor:             prevStr,
-		NextCursor:                 nextStr,
-	}
-	htmlStr, err := s.renderTemplate("content.html", vm)
-	if err != nil {
-		return nil, err
+		v := end
+		nextOffset = &v
 	}
 	return map[string]any{
-		"html":            htmlStr,
-		"text":            string(sliced),
-		"state":           "ready",
-		"previous_cursor": prevCur,
-		"next_cursor":     nextCur,
-		"frontier":        strconv.FormatUint(frontier, 10),
-		"total_bytes":     strconv.Itoa(total),
-		"range_start":     strconv.Itoa(start),
-		"range_end":       strconv.Itoa(end),
+		"state":          "ready",
+		"representation": req.Representation,
+		"text":           string(sliced),
+		"suppressed":     suppressed,
+		"prev_offset":    prevOffset,
+		"next_offset":    nextOffset,
+		"frontier":       strconv.FormatUint(frontier, 10),
+		"total_bytes":    strconv.Itoa(total),
+		"range_start":    strconv.Itoa(start),
+		"range_end":      strconv.Itoa(end),
 	}, nil
 }

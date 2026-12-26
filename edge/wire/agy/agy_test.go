@@ -16,37 +16,33 @@ const (
 )
 
 func TestTranscriptCanonicalizationVsWitnessPathPreservation(t *testing.T) {
-	fullPath := "/home/u/.gemini/antigravity/brain/" + testConvID + "/.system_generated/logs/transcript_full.jsonl"
-	compactPath := "/home/u/.gemini/antigravity/brain/" + testConvID + "/.system_generated/logs/transcript.jsonl"
+	brain := "/home/u/.gemini/antigravity/brain"
+	fullPath := brain + "/" + testConvID + "/.system_generated/logs/transcript_full.jsonl"
+	compactPath := brain + "/" + testConvID + "/.system_generated/logs/transcript.jsonl"
+	wantRel := testConvID + "/.system_generated/logs/transcript.jsonl"
 
-	gotCanon, err := agy.CanonicalTranscriptPath(fullPath)
-	if err != nil || gotCanon != compactPath {
-		t.Fatalf("CanonicalTranscriptPath = (%q, %v), want %q", gotCanon, err, compactPath)
+	if got, err := agy.CanonicalTranscriptPath(fullPath); err != nil || got != compactPath {
+		t.Fatalf("CanonicalTranscriptPath = (%q, %v), want %q", got, err, compactPath)
 	}
-	brainRoot, relSession, err := agy.SessionPath(fullPath)
-	if err != nil || brainRoot != "/home/u/.gemini/antigravity/brain" || relSession != testConvID+"/.system_generated/logs/transcript.jsonl" {
-		t.Fatalf("SessionPath = (%q, %q, %v)", brainRoot, relSession, err)
+	if root, rel, err := agy.SessionPath(fullPath); err != nil || root != brain || rel != wantRel {
+		t.Fatalf("SessionPath = (%q, %q, %v)", root, rel, err)
 	}
-
-	wRoot, wRel, err := agy.TranscriptWitnessPath(fullPath)
-	if err != nil || wRoot != "/home/u/.gemini/antigravity/brain" || wRel != testConvID+"/.system_generated/logs/transcript_full.jsonl" {
-		t.Fatalf("TranscriptWitnessPath(full) = (%q, %q, %v)", wRoot, wRel, err)
+	if root, rel, err := agy.TranscriptWitnessPath(fullPath); err != nil || root != brain || rel != testConvID+"/.system_generated/logs/transcript_full.jsonl" {
+		t.Fatalf("TranscriptWitnessPath(full) = (%q, %q, %v)", root, rel, err)
 	}
-	_, wRelCompact, err := agy.TranscriptWitnessPath(compactPath)
-	if err != nil || wRelCompact != testConvID+"/.system_generated/logs/transcript.jsonl" {
-		t.Fatalf("TranscriptWitnessPath(compact) = (%q, %v)", wRelCompact, err)
+	if _, rel, err := agy.TranscriptWitnessPath(compactPath); err != nil || rel != wantRel {
+		t.Fatalf("TranscriptWitnessPath(compact) = (%q, %v)", rel, err)
 	}
-
-	if convID, err := agy.ConversationIDFromRelative(relSession); err != nil || convID != testConvID {
+	if convID, err := agy.ConversationIDFromRelative(wantRel); err != nil || convID != testConvID {
 		t.Fatalf("ConversationIDFromRelative = (%q, %v)", convID, err)
 	}
 
 	for _, bad := range []string{
-		"/home/u/.gemini/antigravity/brain/1EF42DA6-2578-4C43-856C-B2F85C301C23/.system_generated/logs/transcript.jsonl",
-		"/home/u/.gemini/antigravity/brain/tempmediaStorage/.system_generated/logs/transcript.jsonl",
+		brain + "/1EF42DA6-2578-4C43-856C-B2F85C301C23/.system_generated/logs/transcript.jsonl",
+		brain + "/tempmediaStorage/.system_generated/logs/transcript.jsonl",
 		"/brain/" + testConvID + "/.system_generated/logs/transcript.jsonl",
-		"/home/u/.gemini/antigravity/brain/" + testConvID + "/../x/.system_generated/logs/transcript.jsonl",
-		"/home/u/.gemini/antigravity/brain/" + testConvID + "/.system_generated/logs/other.jsonl",
+		brain + "/" + testConvID + "/../x/.system_generated/logs/transcript.jsonl",
+		brain + "/" + testConvID + "/.system_generated/logs/other.jsonl",
 	} {
 		if _, err := agy.CanonicalTranscriptPath(bad); err == nil {
 			t.Errorf("expected CanonicalTranscriptPath(%q) to fail", bad)
@@ -58,33 +54,16 @@ func TestLazyShallowMergeVsEagerToolSummaryStripAndStopOutput(t *testing.T) {
 	fullTranscript := "/home/u/.gemini/antigravity/brain/" + testConvID + "/.system_generated/logs/transcript_full.jsonl"
 
 	lazyRaw, _ := json.Marshal(map[string]any{
-		"hookEventName":      "PreToolUse",
-		"conversationId":     testConvID,
-		"rootConversationId": testConvID,
-		"cwd":                "/work/evertrace",
-		"transcriptPath":     fullTranscript,
-		"modelName":          "gemini-4",
-		"stepIdx":            3,
+		"hookEventName": "PreToolUse", "conversationId": testConvID, "rootConversationId": testConvID,
+		"cwd": "/work/evertrace", "transcriptPath": fullTranscript, "modelName": "gemini-4", "stepIdx": 3,
 		"toolCall": map[string]any{
-			"id":   "call_1",
-			"name": "call_mcp_tool",
-			"args": map[string]any{
-				"ServerName": "evertrace_memory",
-				"ToolName":   "evertrace",
-				"Arguments": map[string]any{
-					"action":    "search",
-					"workspace": "@active",
-					"input":     "needle",
-				},
-			},
+			"id": "call_1", "name": "call_mcp_tool",
+			"args": map[string]any{"ServerName": "evertrace_memory", "ToolName": "evertrace", "Arguments": map[string]any{"action": "search", "workspace": "@active", "input": "needle"}},
 		},
 	})
 	event, err := agy.ParseHookInput(lazyRaw)
-	if err != nil {
-		t.Fatalf("ParseHookInput lazy failed: %v", err)
-	}
-	if event.Kind != agy.EventPreToolUse || event.StepIdx != 3 {
-		t.Fatalf("unexpected event: %+v", event)
+	if err != nil || event.Kind != agy.EventPreToolUse || event.StepIdx != 3 {
+		t.Fatalf("ParseHookInput lazy = (%+v, %v)", event, err)
 	}
 	if hp := event.Common.HasParentSession(); hp == nil || *hp {
 		t.Fatalf("HasParentSession = %v, want false", hp)
@@ -95,7 +74,7 @@ func TestLazyShallowMergeVsEagerToolSummaryStripAndStopOutput(t *testing.T) {
 	}
 	out, err := agy.AllowWithBoundWorkspace(extracted, testBound)
 	if err != nil {
-		t.Fatalf("AllowWithBoundWorkspace lazy failed: %v", err)
+		t.Fatalf("AllowWithBoundWorkspace lazy: %v", err)
 	}
 	outJSON, err := out.ToJSON()
 	if err != nil {
@@ -105,45 +84,26 @@ func TestLazyShallowMergeVsEagerToolSummaryStripAndStopOutput(t *testing.T) {
 	if err := json.Unmarshal(outJSON, &outMap); err != nil {
 		t.Fatal(err)
 	}
-	if outMap["decision"] != "allow" {
-		t.Fatalf("lazy decision = %v", outMap["decision"])
+	argsObj := outMap["overwrite"].(map[string]any)["Arguments"].(map[string]any)
+	if outMap["decision"] != "allow" || argsObj["workspace"] != testBound || argsObj["action"] != "search" || argsObj["input"] != "needle" {
+		t.Fatalf("lazy overwrite = %#v", outMap)
 	}
-	ow := outMap["overwrite"].(map[string]any)
-	argsObj := ow["Arguments"].(map[string]any)
-	if argsObj["workspace"] != testBound || argsObj["action"] != "search" || argsObj["input"] != "needle" {
-		t.Fatalf("lazy overwrite.Arguments = %#v", argsObj)
-	}
-
-	native, ok := event.ToNativeToolUse()
-	if !ok || native.HostKind != wire.HostAgy || native.TurnID != "step-3" {
+	if native, ok := event.ToNativeToolUse(); !ok || native.HostKind != wire.HostAgy || native.TurnID != "step-3" ||
+		native.TranscriptPath == nil || !strings.HasSuffix(*native.TranscriptPath, "/transcript_full.jsonl") ||
+		!strings.HasSuffix(event.Common.CanonicalTranscriptPath(), "/transcript.jsonl") {
 		t.Fatalf("ToNativeToolUse = (%+v, %v)", native, ok)
-	}
-	if native.TranscriptPath == nil || !strings.HasSuffix(*native.TranscriptPath, "/transcript_full.jsonl") {
-		t.Fatalf("native witness transcript_path = %v, want transcript_full.jsonl", native.TranscriptPath)
-	}
-	if !strings.HasSuffix(event.Common.CanonicalTranscriptPath(), "/transcript.jsonl") {
-		t.Fatalf("CanonicalTranscriptPath = %q, want transcript.jsonl", event.Common.CanonicalTranscriptPath())
 	}
 
 	eagerRaw, _ := json.Marshal(map[string]any{
-		"hookEventName":  "PreToolUse",
-		"conversationId": testConvID,
-		"cwd":            "/work/evertrace",
-		"stepIdx":        4,
+		"hookEventName": "PreToolUse", "conversationId": testConvID, "cwd": "/work/evertrace", "stepIdx": 4,
 		"toolCall": map[string]any{
-			"id":   "call_2",
-			"name": "mcp_evertrace_memory_evertrace",
-			"args": map[string]any{
-				"action":      "search",
-				"workspace":   "@active",
-				"input":       "needle",
-				"toolSummary": "Search EverTrace memory",
-			},
+			"id": "call_2", "name": "mcp_evertrace_memory_evertrace",
+			"args": map[string]any{"action": "search", "workspace": "@active", "input": "needle", "toolSummary": "Search EverTrace memory"},
 		},
 	})
 	eagerEvent, err := agy.ParseHookInput(eagerRaw)
 	if err != nil {
-		t.Fatalf("ParseHookInput eager failed: %v", err)
+		t.Fatalf("ParseHookInput eager: %v", err)
 	}
 	eagerCall, err := eagerEvent.ToolCall.ExtractEvertraceCall()
 	if err != nil || eagerCall == nil || eagerCall.Mode != agy.CallModeEager {
@@ -153,114 +113,69 @@ func TestLazyShallowMergeVsEagerToolSummaryStripAndStopOutput(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	eagerOutJSON, _ := eagerOut.ToJSON()
-	if string(eagerOutJSON) != `{"decision":"allow","overwrite":{"workspace":"`+testBound+`"}}` {
+	if eagerOutJSON, _ := eagerOut.ToJSON(); string(eagerOutJSON) != `{"decision":"allow","overwrite":{"workspace":"`+testBound+`"}}` {
 		t.Fatalf("eager output JSON = %s", eagerOutJSON)
 	}
 
-	lazyWithSummary := agy.ToolCall{
-		ID:   "c3",
-		Name: "call_mcp_tool",
-		Args: json.RawMessage(
-			`{"ServerName":"evertrace_memory","ToolName":"evertrace",` +
-				`"Arguments":{"action":"search","workspace":"@active","input":"x","toolSummary":"forbidden"}}`,
-		),
-	}
-	if _, err := lazyWithSummary.ExtractEvertraceCall(); !errors.Is(err, agy.ErrInvalidMCPArguments) {
-		t.Fatalf("expected ErrInvalidMCPArguments for lazy toolSummary, got %v", err)
+	for _, badTC := range []agy.ToolCall{
+		{ID: "c3", Name: "call_mcp_tool", Args: json.RawMessage(`{"ServerName":"evertrace_memory","ToolName":"evertrace","Arguments":{"action":"search","workspace":"@active","input":"x","toolSummary":"forbidden"}}`)},
+		{ID: "c4", Name: "mcp_evertrace_memory_evertrace", Args: json.RawMessage(`{"action":"search","workspace":"@active","input":"x","toolSummary":123}`)},
+	} {
+		if _, err := badTC.ExtractEvertraceCall(); !errors.Is(err, agy.ErrInvalidMCPArguments) {
+			t.Fatalf("%s: got %v, want ErrInvalidMCPArguments", badTC.ID, err)
+		}
 	}
 
-	eagerBadSummary := agy.ToolCall{
-		ID:   "c4",
-		Name: "mcp_evertrace_memory_evertrace",
-		Args: json.RawMessage(`{"action":"search","workspace":"@active","input":"x","toolSummary":123}`),
-	}
-	if _, err := eagerBadSummary.ExtractEvertraceCall(); !errors.Is(err, agy.ErrInvalidMCPArguments) {
-		t.Fatalf("expected ErrInvalidMCPArguments for numeric toolSummary, got %v", err)
-	}
-
-	if got := string(agy.RenderStopOutput()); got != `{"decision":""}` {
-		t.Fatalf("RenderStopOutput = %q, want %q", got, `{"decision":""}`)
-	}
-	if got := string(agy.RenderEmptyOutput()); got != `{}` {
-		t.Fatalf("RenderEmptyOutput = %q", got)
+	if string(agy.RenderStopOutput()) != `{"decision":""}` || string(agy.RenderEmptyOutput()) != `{}` {
+		t.Fatalf("RenderStopOutput/RenderEmptyOutput mismatch")
 	}
 
 	stopRaw, _ := json.Marshal(map[string]any{
-		"hookEventName":      "Stop",
-		"conversationId":     testConvID,
-		"rootConversationId": "00000000-0000-4000-8000-000000000001",
-		"cwd":                "/work/evertrace",
-		"executionNum":       2,
-		"terminationReason":  "NO_TOOL_CALL",
-		"fullyIdle":          true,
-		"continuationActive": false,
-		"error":              "",
+		"hookEventName": "Stop", "conversationId": testConvID, "rootConversationId": "00000000-0000-4000-8000-000000000001",
+		"cwd": "/work/evertrace", "executionNum": 2, "terminationReason": "NO_TOOL_CALL",
+		"fullyIdle": true, "continuationActive": false, "error": "",
 	})
 	stopEv, err := agy.ParseHookInput(stopRaw)
 	if err != nil || stopEv.Kind != agy.EventStop || stopEv.ExecutionNum != 2 ||
-		stopEv.TerminationReason != "NO_TOOL_CALL" || !stopEv.FullyIdle || stopEv.Error != "" {
+		stopEv.TerminationReason != "NO_TOOL_CALL" || !stopEv.FullyIdle || stopEv.Error != "" ||
+		stopEv.Common.HasParentSession() == nil || !*stopEv.Common.HasParentSession() {
 		t.Fatalf("ParseHookInput Stop = (%+v, %v)", stopEv, err)
-	}
-	if hp := stopEv.Common.HasParentSession(); hp == nil || !*hp {
-		t.Fatalf("child HasParentSession = %v, want true", hp)
 	}
 
 	postRaw, _ := json.Marshal(map[string]any{
-		"hookEventName":  "PostToolUse",
-		"conversationId": testConvID,
-		"cwd":            "/work/evertrace",
-		"stepIdx":        5,
-		"error":          "boom",
-		"result":         "failed",
-		"toolCall": map[string]any{
-			"id":   "call_ok|1+2=/3",
-			"name": "write_file",
-			"args": map[string]any{"Path": "/work/evertrace/a.go"},
-		},
+		"hookEventName": "PostToolUse", "conversationId": testConvID, "cwd": "/work/evertrace",
+		"stepIdx": 5, "error": "boom", "result": "failed",
+		"toolCall": map[string]any{"id": "call_ok|1+2=/3", "name": "write_file", "args": map[string]any{"Path": "/work/evertrace/a.go"}},
 	})
 	postEv, err := agy.ParseHookInput(postRaw)
 	if err != nil || postEv.Kind != agy.EventPostToolUse || postEv.Error != "boom" {
 		t.Fatalf("ParseHookInput PostToolUse = (%+v, %v)", postEv, err)
 	}
-	postNative, ok := postEv.ToNativeToolUse()
-	if !ok || !postNative.HasToolResponse || string(postNative.ToolResponse) != `{"error":"boom"}` {
+	if postNative, ok := postEv.ToNativeToolUse(); !ok || !postNative.HasToolResponse || string(postNative.ToolResponse) != `{"error":"boom"}` {
 		t.Fatalf("PostToolUse ToNativeToolUse = (%+v, %v)", postNative, ok)
 	}
 }
 
 func TestAgyZeroDOMFallbackAndReadOnlyRules(t *testing.T) {
-	codexRaw := []byte(`{"hook_event_name":"PreToolUse","session_id":"s1","cwd":"/work"}`)
-	if _, err := agy.ParseHookInput(codexRaw); !errors.Is(err, agy.ErrNotAgyEvent) {
+	if _, err := agy.ParseHookInput([]byte(`{"hook_event_name":"PreToolUse","session_id":"s1","cwd":"/work"}`)); !errors.Is(err, agy.ErrNotAgyEvent) {
 		t.Fatalf("expected ErrNotAgyEvent, got %v", err)
 	}
-	nestedInPi := []byte(
-		`{"hook_event_name":"PreToolUse","tool_input":{"content":"\"hookEventName\":\"PreToolUse\"",` +
-			`"nested":{"hookEventName":"PreToolUse"}}}`,
-	)
-	if out, ok := agy.RenderFallbackOutput(nestedInPi); ok {
+	if out, ok := agy.RenderFallbackOutput([]byte(`{"hook_event_name":"PreToolUse","tool_input":{"content":"\"hookEventName\":\"PreToolUse\"","nested":{"hookEventName":"PreToolUse"}}}`)); ok {
 		t.Fatalf("nested AGY string inside Pi payload falsely rendered fallback %q", out)
 	}
-
-	truncated := []byte(`{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"aaaa`)
-	if out, ok := agy.RenderFallbackOutput(truncated); !ok || string(out) != `{"decision":"allow"}` {
+	if out, ok := agy.RenderFallbackOutput([]byte(`{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"aaaa`)); !ok || string(out) != `{"decision":"allow"}` {
 		t.Fatalf("fallback = (%s, %v), want allow", out, ok)
 	}
-
-	malformedStop := []byte(`{"hookEventName":"Stop","conversationId":null}`)
-	if out, ok := agy.RenderFallbackOutput(malformedStop); !ok || string(out) != `{"decision":""}` {
-		t.Fatalf("stop fallback = (%s, %v), want {\"decision\":\"\"}", out, ok)
+	if out, ok := agy.RenderFallbackOutput([]byte(`{"hookEventName":"Stop","conversationId":null}`)); !ok || string(out) != `{"decision":""}` {
+		t.Fatalf("stop fallback = (%s, %v)", out, ok)
 	}
-
 	for _, ro := range agy.ReadOnlyTools {
 		if !agy.IsReadOnlyTool(ro, nil) {
 			t.Errorf("expected %q read-only", ro)
 		}
 	}
-	if !agy.IsReadOnlyTool("call_mcp_tool", json.RawMessage(`{"ServerName":"evertrace_memory","ToolName":"evertrace"}`)) {
-		t.Fatal("Lazy EverTrace call must be read-only")
-	}
-	if agy.IsReadOnlyTool("call_mcp_tool", json.RawMessage(`{"ServerName":"github","ToolName":"delete_repo"}`)) {
-		t.Fatal("non-EverTrace MCP call must NOT be read-only")
+	if !agy.IsReadOnlyTool("call_mcp_tool", json.RawMessage(`{"ServerName":"evertrace_memory","ToolName":"evertrace"}`)) ||
+		agy.IsReadOnlyTool("call_mcp_tool", json.RawMessage(`{"ServerName":"github","ToolName":"delete_repo"}`)) {
+		t.Fatal("IsReadOnlyTool MCP rule failed")
 	}
 }

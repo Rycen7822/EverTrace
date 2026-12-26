@@ -205,15 +205,6 @@ func (h *HostRegistry) ObserveHostReportForHook(transcriptPath *string) *mcp.Obs
 	report := &mcp.ObservedHostReport{
 		HostKind:      string(detectedKind),
 		ObservedRoots: obs,
-		Home:          homes.HomeDir,
-	}
-	switch detectedKind {
-	case adapter.HostCodex:
-		report.ConfigRoot = homes.CodexHome
-	case adapter.HostPi:
-		report.ConfigRoot = homes.PiAgentDir
-	case adapter.HostAgy:
-		report.ConfigRoot = homes.GeminiConfigDir
 	}
 	if !report.HasTrustRoots() {
 		return nil

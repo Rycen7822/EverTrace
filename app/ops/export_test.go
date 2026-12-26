@@ -15,18 +15,6 @@ import (
 	"evertrace/storage/store"
 )
 
-type opsMemCASReader struct {
-	blobs map[string][]byte
-}
-
-func (m *opsMemCASReader) ReadProtectedSource(_ context.Context, rec store.SourceRecord, _ uint64) ([]byte, error) {
-	b, ok := m.blobs[rec.CasRef]
-	if !ok {
-		return nil, os.ErrNotExist
-	}
-	return b, nil
-}
-
 func TestExport64ItemsAndWebPathRedaction(t *testing.T) {
 	env := newOpsTestEnv(t)
 	ctx := context.Background()
@@ -44,8 +32,8 @@ func TestExport64ItemsAndWebPathRedaction(t *testing.T) {
 
 	selections := make([]ipc.HumanExportSelection, 65)
 	for i := 0; i < 65; i++ {
-		atomID := opsMustAtomID(t)
-		revID := opsMustRevisionID(t)
+		atomID := model.NewAtomID()
+		revID := model.NewRevisionID()
 		opsSeedAtom(t, env.store, atomID, revID, "global", nil, "user_explicit",
 			fmt.Sprintf("subject-%02d", i+1),
 			fmt.Sprintf("body content for item %02d", i+1),
@@ -116,63 +104,34 @@ func TestExport64ItemsAndWebPathRedaction(t *testing.T) {
 	}
 }
 
-func TestExportSourceRecordUTF8AndBinaryAndAccessChecks(t *testing.T) {
-	utf8Payload := []byte("hello protected utf8 transcript line\n")
-	binPayload := []byte{0xff, 0xfe, 0x00, 0x01, 0x80, 0x99, 0xaa}
-	casReader := &opsMemCASReader{
-		blobs: map[string][]byte{
-			"blake3:utf8blob": utf8Payload,
-			"blake3:binblob":  binPayload,
-		},
-	}
-
-	env := newOpsTestEnv(t, func(o *Options) {
-		o.CASReader = casReader
-	})
+func TestExportSourceRecordAndAccessChecks(t *testing.T) {
+	env := newOpsTestEnv(t)
 	ctx := context.Background()
 
-	repoOK := opsMustRepoID(t)
-	repoDisabled := opsMustRepoID(t)
+	repoOK := model.NewRepositoryID()
+	repoDisabled := model.NewRepositoryID()
 	opsSeedRepo(t, env.store, repoOK, "/workspace/ok", 1, false, false, env.nowUS())
 	opsSeedRepo(t, env.store, repoDisabled, "/workspace/disabled", 1, true, false, env.nowUS())
 
-	obsUTF8 := "obs:" + opsMustUUIDv7(t)
-	recUTF8 := "rec:" + opsMustUUIDv7(t)
-	obsBin := "obs:" + opsMustUUIDv7(t)
-	recBin := "rec:" + opsMustUUIDv7(t)
+	obs1 := "obs:" + opsMustUUIDv7(t)
+	rec1 := "rec:" + opsMustUUIDv7(t)
 	repoOKStr := repoOK.String()
 
-	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if err := tx.UpsertSourceRecord(store.SourceRecord{
-			SourceObservationID: obsUTF8, SourceReceiptID: recUTF8,
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
+		return tx.UpsertSourceRecord(store.SourceRecord{
+			SourceObservationID: obs1, SourceReceiptID: rec1,
 			SourceInstanceID: "si:1", SourceRevision: "rev:1", SourceRecordIdentity: "rid:1",
 			SourceSessionRef: "sess:1", SourceKind: "codex_session", ObservationRole: "user",
 			ArchiveMode: "exact", SourceSequence: 1, CasRef: "blake3:utf8blob",
-			ProtectedLength: int64(len(utf8Payload)), OriginalLength: int64(len(utf8Payload)),
+			ProtectedLength: 32, OriginalLength: 32,
 			EventTimeUS: env.nowUS(), RecordedAtUS: env.nowUS(), RepositoryID: &repoOKStr,
 			ReceiptJSON: `{"ok":true}`, ObservationJSON: `{"role":"user"}`,
-		}); err != nil {
-			return err
-		}
-		return tx.UpsertSourceRecord(store.SourceRecord{
-			SourceObservationID: obsBin, SourceReceiptID: recBin,
-			SourceInstanceID: "si:1", SourceRevision: "rev:1", SourceRecordIdentity: "rid:2",
-			SourceSessionRef: "sess:1", SourceKind: "codex_session", ObservationRole: "assistant",
-			ArchiveMode: "exact", SourceSequence: 2, CasRef: "blake3:binblob",
-			ProtectedLength: int64(len(binPayload)), OriginalLength: int64(len(binPayload)),
-			EventTimeUS: env.nowUS(), RecordedAtUS: env.nowUS(), RepositoryID: &repoOKStr,
-			ReceiptJSON: `{"ok":true}`, ObservationJSON: `{"role":"assistant"}`,
 		})
-	}); err != nil {
-		t.Fatalf("seed source records: %v", err)
-	}
-
-	res, err := env.svc.ExportForWeb(ctx, []ipc.HumanExportSelection{
-		{ObjectRef: obsUTF8},
-		{ObjectRef: obsBin},
 	})
+
+	res, err := env.svc.ExportForWeb(ctx, []ipc.HumanExportSelection{{ObjectRef: obs1}})
 	if err != nil {
-		t.Fatalf("ExportForWeb source records: %v", err)
+		t.Fatalf("ExportForWeb source record: %v", err)
 	}
 	if res.Result.Status != ipc.HumanExportPublished || res.Result.Path != nil {
 		t.Fatalf("expected published Web export with nil Path, got %+v", res.Result)
@@ -184,41 +143,28 @@ func TestExportSourceRecordUTF8AndBinaryAndAccessChecks(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read 01-object.md: %v", err)
 	}
-	if !strings.Contains(string(md1.Data), "hello protected utf8 transcript line") {
-		t.Fatalf("expected inline UTF-8 protected text in 01-object.md, got:\n%s", string(md1.Data))
+	if !strings.Contains(string(md1.Data), `"role": "user"`) {
+		t.Fatalf("expected observation JSON in 01-object.md, got:\n%s", string(md1.Data))
 	}
 
-	fBin := "02-protected.bin"
-	binFile, err := env.svc.ReadExportDownload(ctx, exportID, &fBin, 0, ExportStreamChunkBytes)
-	if err != nil {
-		t.Fatalf("read 02-protected.bin: %v", err)
-	}
-	if !bytes.Equal(binFile.Data, binPayload) {
-		t.Fatalf("binary attachment mismatch: got %x want %x", binFile.Data, binPayload)
-	}
-
-	disabledAtomID := opsMustAtomID(t)
-	opsSeedAtom(t, env.store, disabledAtomID, opsMustRevisionID(t), "repository", &repoDisabled, "user_explicit", "secret-repo", "should not export", "", env.nowUS())
+	disabledAtomID := model.NewAtomID()
+	opsSeedAtom(
+		t, env.store, disabledAtomID, model.NewRevisionID(), "repository", &repoDisabled,
+		"user_explicit", "secret-repo", "should not export", "", env.nowUS(),
+	)
 	deniedRes, err := env.svc.ExportForWeb(ctx, []ipc.HumanExportSelection{{ObjectRef: disabledAtomID.String()}})
-	if err != nil {
-		t.Fatalf("ExportForWeb disabled repo: %v", err)
-	}
-	if deniedRes.Result.Status != ipc.HumanExportDenied {
-		t.Fatalf("expected HumanExportDenied for disabled repo, got %+v", deniedRes.Result)
+	if err != nil || deniedRes.Result.Status != ipc.HumanExportDenied {
+		t.Fatalf("expected HumanExportDenied for disabled repo, got (%+v, %v)", deniedRes, err)
 	}
 
-	okAtomID := opsMustAtomID(t)
-	okRev := opsMustRevisionID(t)
-	opsSeedAtom(t, env.store, okAtomID, okRev, "repository", &repoOK, "user_explicit", "s", "t", "", env.nowUS())
-	wrongRev := opsMustRevisionID(t).String()
+	okAtomID := model.NewAtomID()
+	opsSeedAtom(t, env.store, okAtomID, model.NewRevisionID(), "repository", &repoOK, "user_explicit", "s", "t", "", env.nowUS())
+	wrongRev := model.NewRevisionID().String()
 	conflictRes, err := env.svc.ExportForWeb(ctx, []ipc.HumanExportSelection{
 		{ObjectRef: okAtomID.String(), ExpectedRevisionRef: &wrongRev},
 	})
-	if err != nil {
-		t.Fatalf("ExportForWeb conflict: %v", err)
-	}
-	if conflictRes.Result.Status != ipc.HumanExportConflict {
-		t.Fatalf("expected HumanExportConflict on expected_revision mismatch, got %+v", conflictRes.Result)
+	if err != nil || conflictRes.Result.Status != ipc.HumanExportConflict {
+		t.Fatalf("expected HumanExportConflict on expected_revision mismatch, got (%+v, %v)", conflictRes, err)
 	}
 }
 
@@ -227,8 +173,8 @@ func TestExportStreaming64KiBChunk0PreflightAndMidStreamSessionAbort(t *testing.
 	ctx := context.Background()
 
 	bigText := strings.Repeat("EverTrace-Streaming-Line-0123456789ABCDEF ", 4000)
-	atomID := opsMustAtomID(t)
-	opsSeedAtom(t, env.store, atomID, opsMustRevisionID(t), "global", nil, "user_explicit", "big-export", bigText, "", env.nowUS())
+	atomID := model.NewAtomID()
+	opsSeedAtom(t, env.store, atomID, model.NewRevisionID(), "global", nil, "user_explicit", "big-export", bigText, "", env.nowUS())
 
 	res, err := env.svc.ExportForWeb(ctx, []ipc.HumanExportSelection{{ObjectRef: atomID.String()}})
 	if err != nil || res.Result.Status != ipc.HumanExportPublished {
@@ -301,8 +247,8 @@ func TestExportConfinedSymlinkRejection(t *testing.T) {
 	env := newOpsTestEnv(t)
 	ctx := context.Background()
 
-	atomID := opsMustAtomID(t)
-	opsSeedAtom(t, env.store, atomID, opsMustRevisionID(t), "global", nil, "user_explicit", "symlink-test", "body", "", env.nowUS())
+	atomID := model.NewAtomID()
+	opsSeedAtom(t, env.store, atomID, model.NewRevisionID(), "global", nil, "user_explicit", "symlink-test", "body", "", env.nowUS())
 
 	outside := filepath.Join(t.TempDir(), "outside-exports")
 	if err := os.MkdirAll(outside, 0o700); err != nil {
@@ -506,21 +452,21 @@ func TestExportGlobalProcedureNestedSupportGates(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newOpsTestEnv(t)
 			nowUS := env.nowUS()
-			repoR1 := opsMustRepoID(t)
-			repoR2 := opsMustRepoID(t)
+			repoR1 := model.NewRepositoryID()
+			repoR2 := model.NewRepositoryID()
 			opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
 			opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
 
-			aR1 := opsMustAtomID(t)
-			aR1Rev := opsMustRevisionID(t)
+			aR1 := model.NewAtomID()
+			aR1Rev := model.NewRevisionID()
 			opsSeedAtom(t, env.store, aR1, aR1Rev, "repository", &repoR1, "user_explicit", "r1", "secret", "", nowUS)
 
-			aR2 := opsMustAtomID(t)
-			aR2Rev := opsMustRevisionID(t)
+			aR2 := model.NewAtomID()
+			aR2Rev := model.NewRevisionID()
 			opsSeedAtom(t, env.store, aR2, aR2Rev, "repository", &repoR2, "user_explicit", "r2", "clean", "", nowUS)
 
-			gProcR1 := opsMustProcID(t)
-			gProcR1Rev := opsMustRevisionID(t)
+			gProcR1 := model.NewProcedureID()
+			gProcR1Rev := model.NewRevisionID()
 			gProcR1JSON := expTestProcPayload(
 				t, gProcR1, gProcR1Rev, nil, model.GlobalScope(),
 				[]model.RevisionID{aR1Rev}, []string{obsR1.String()}, nowUS,
@@ -528,8 +474,8 @@ func TestExportGlobalProcedureNestedSupportGates(t *testing.T) {
 			opsSeedProcedure(t, env.store, gProcR1, gProcR1Rev, "global", nil,
 				"active_probationary", "Global R1 Proc", "depends on R1", gProcR1JSON, nowUS)
 
-			gProcR2 := opsMustProcID(t)
-			gProcR2Rev := opsMustRevisionID(t)
+			gProcR2 := model.NewProcedureID()
+			gProcR2Rev := model.NewRevisionID()
 			gProcR2JSON := expTestProcPayload(
 				t, gProcR2, gProcR2Rev, nil, model.GlobalScope(),
 				[]model.RevisionID{aR2Rev}, []string{obsR2.String()}, nowUS,
@@ -537,8 +483,8 @@ func TestExportGlobalProcedureNestedSupportGates(t *testing.T) {
 			opsSeedProcedure(t, env.store, gProcR2, gProcR2Rev, "global", nil,
 				"active_probationary", "Global R2 Proc", "depends on R2", gProcR2JSON, nowUS)
 
-			gAtomR1 := opsMustAtomID(t)
-			gAtomR1Rev := opsMustRevisionID(t)
+			gAtomR1 := model.NewAtomID()
+			gAtomR1Rev := model.NewRevisionID()
 			gAtomR1JSON := fmt.Sprintf(
 				`{"atom_id":%q,"revision_id":%q,"scope":{"kind":"global"},"supports_revision_refs":[%q]}`,
 				gAtomR1.String(), gAtomR1Rev.String(), aR1Rev.String(),
@@ -546,8 +492,8 @@ func TestExportGlobalProcedureNestedSupportGates(t *testing.T) {
 			opsSeedAtom(t, env.store, gAtomR1, gAtomR1Rev, "global", nil,
 				"user_explicit", "g-r1", "depends on R1", gAtomR1JSON, nowUS)
 
-			gAtomR2 := opsMustAtomID(t)
-			gAtomR2Rev := opsMustRevisionID(t)
+			gAtomR2 := model.NewAtomID()
+			gAtomR2Rev := model.NewRevisionID()
 			gAtomR2JSON := fmt.Sprintf(
 				`{"atom_id":%q,"revision_id":%q,"scope":{"kind":"global"},"supports_revision_refs":[%q]}`,
 				gAtomR2.String(), gAtomR2Rev.String(), aR2Rev.String(),
@@ -576,24 +522,24 @@ func TestExportGlobalProposalNestedDependencyGates(t *testing.T) {
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	repoR1 := opsMustRepoID(t)
-	repoR2 := opsMustRepoID(t)
+	repoR1 := model.NewRepositoryID()
+	repoR2 := model.NewRepositoryID()
 	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
 	opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
 
-	aR1 := opsMustAtomID(t)
-	aR1Rev := opsMustRevisionID(t)
+	aR1 := model.NewAtomID()
+	aR1Rev := model.NewRevisionID()
 	opsSeedAtom(t, env.store, aR1, aR1Rev, "repository", &repoR1, "user_explicit", "r1", "secret", "", nowUS)
 
-	aR2 := opsMustAtomID(t)
-	aR2Rev := opsMustRevisionID(t)
+	aR2 := model.NewAtomID()
+	aR2Rev := model.NewRevisionID()
 	opsSeedAtom(t, env.store, aR2, aR2Rev, "repository", &repoR2, "user_explicit", "r2", "clean", "", nowUS)
 
 	obs1 := model.SourceObservationIDFromDigest([32]byte{0x31})
 	obs2 := model.SourceObservationIDFromDigest([32]byte{0x32})
 
 	gPropAtomR1 := model.NewRevisionProposalID()
-	gPropAtomR1Rev := opsMustRevisionID(t)
+	gPropAtomR1Rev := model.NewRevisionID()
 	gPropAtomR1JSON := expTestProposalPayload(
 		t, gPropAtomR1, gPropAtomR1Rev,
 		model.ProposalTargetAtom, model.ProposalOpCreate,
@@ -608,7 +554,7 @@ func TestExportGlobalProposalNestedDependencyGates(t *testing.T) {
 	)
 
 	gPropProcR1 := model.NewRevisionProposalID()
-	gPropProcR1Rev := opsMustRevisionID(t)
+	gPropProcR1Rev := model.NewRevisionID()
 	gPropProcR1JSON := expTestProposalPayload(
 		t, gPropProcR1, gPropProcR1Rev,
 		model.ProposalTargetProcedure, model.ProposalOpCreate,
@@ -641,7 +587,7 @@ func TestExportGlobalProposalNestedDependencyGates(t *testing.T) {
 	)
 
 	gPropAtomR2 := model.NewRevisionProposalID()
-	gPropAtomR2Rev := opsMustRevisionID(t)
+	gPropAtomR2Rev := model.NewRevisionID()
 	gPropAtomR2JSON := expTestProposalPayload(
 		t, gPropAtomR2, gPropAtomR2Rev,
 		model.ProposalTargetAtom, model.ProposalOpCreate,
@@ -705,8 +651,8 @@ func TestExportSemanticDigestWorkEpisodeAndTaskClosures(t *testing.T) {
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	repoR1 := opsMustRepoID(t)
-	repoR2 := opsMustRepoID(t)
+	repoR1 := model.NewRepositoryID()
+	repoR2 := model.NewRepositoryID()
 	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
 	opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
 	repoR1Str := repoR1.String()
@@ -718,18 +664,18 @@ func TestExportSemanticDigestWorkEpisodeAndTaskClosures(t *testing.T) {
 	srcR2 := model.SourceReceiptIDFromDigest([32]byte{0x52})
 
 	taskR1 := model.NewTaskID()
-	taskR1Rev := opsMustRevisionID(t)
+	taskR1Rev := model.NewRevisionID()
 	wsR1 := model.NewWorkstreamID()
-	wsR1Rev := opsMustRevisionID(t)
+	wsR1Rev := model.NewRevisionID()
 	epR1 := model.NewWorkEpisodeID()
-	epR1Rev := opsMustRevisionID(t)
+	epR1Rev := model.NewRevisionID()
 
 	taskR2 := model.NewTaskID()
-	taskR2Rev := opsMustRevisionID(t)
+	taskR2Rev := model.NewRevisionID()
 	wsR2 := model.NewWorkstreamID()
-	wsR2Rev := opsMustRevisionID(t)
+	wsR2Rev := model.NewRevisionID()
 	epR2 := model.NewWorkEpisodeID()
-	epR2Rev := opsMustRevisionID(t)
+	epR2Rev := model.NewRevisionID()
 
 	digR1 := model.NewSemanticDigestID()
 	digR2 := model.NewSemanticDigestID()
@@ -856,30 +802,30 @@ func TestExportCoreMembershipAndProcedureRepairGates(t *testing.T) {
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	repoR1 := opsMustRepoID(t)
-	repoR2 := opsMustRepoID(t)
+	repoR1 := model.NewRepositoryID()
+	repoR2 := model.NewRepositoryID()
 	opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
 	opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
 
-	aR1 := opsMustAtomID(t)
-	aR1Rev := opsMustRevisionID(t)
+	aR1 := model.NewAtomID()
+	aR1Rev := model.NewRevisionID()
 	opsSeedAtom(t, env.store, aR1, aR1Rev, "repository", &repoR1, "user_explicit", "r1", "secret", "", nowUS)
 
-	aR2 := opsMustAtomID(t)
-	aR2Rev := opsMustRevisionID(t)
+	aR2 := model.NewAtomID()
+	aR2Rev := model.NewRevisionID()
 	opsSeedAtom(t, env.store, aR2, aR2Rev, "repository", &repoR2, "user_explicit", "r2", "clean", "", nowUS)
 
 	obs1 := model.SourceObservationIDFromDigest([32]byte{0x61})
 	obs2 := model.SourceObservationIDFromDigest([32]byte{0x62})
 
-	pR1 := opsMustProcID(t)
-	pR1Rev := opsMustRevisionID(t)
+	pR1 := model.NewProcedureID()
+	pR1Rev := model.NewRevisionID()
 	opsSeedProcedure(t, env.store, pR1, pR1Rev, "repository", &repoR1,
 		"active_probationary", "R1 Proc", "local R1",
 		expTestProcPayload(t, pR1, pR1Rev, nil, model.RepositoryScope(repoR1), nil, []string{obs1.String()}, nowUS), nowUS)
 
-	pR2 := opsMustProcID(t)
-	pR2Rev := opsMustRevisionID(t)
+	pR2 := model.NewProcedureID()
+	pR2Rev := model.NewRevisionID()
 	opsSeedProcedure(t, env.store, pR2, pR2Rev, "repository", &repoR2,
 		"active_probationary", "R2 Proc", "local R2",
 		expTestProcPayload(t, pR2, pR2Rev, nil, model.RepositoryScope(repoR2), nil, []string{obs2.String()}, nowUS), nowUS)
@@ -889,7 +835,7 @@ func TestExportCoreMembershipAndProcedureRepairGates(t *testing.T) {
 		mergeRevs[0], mergeRevs[1] = mergeRevs[1], mergeRevs[0]
 	}
 	mergePropID := model.NewRevisionProposalID()
-	mergePropRev := opsMustRevisionID(t)
+	mergePropRev := model.NewRevisionID()
 	mergeTarget := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: pR2}
 	mergeProp := model.RevisionProposal{
 		ProposalID:         mergePropID,
@@ -936,7 +882,7 @@ func TestExportCoreMembershipAndProcedureRepairGates(t *testing.T) {
 	}
 
 	cmPropID := model.NewRevisionProposalID()
-	cmPropRev := opsMustRevisionID(t)
+	cmPropRev := model.NewRevisionID()
 	cmPropJSON := expTestProposalPayload(
 		t, cmPropID, cmPropRev,
 		model.ProposalTargetCoreMembership, model.ProposalOpCreate,
@@ -951,9 +897,9 @@ func TestExportCoreMembershipAndProcedureRepairGates(t *testing.T) {
 		[]string{obs1.String()}, nowUS,
 	)
 
-	repProc := opsMustProcID(t)
-	repProcV1 := opsMustRevisionID(t)
-	repProcV2 := opsMustRevisionID(t)
+	repProc := model.NewProcedureID()
+	repProcV1 := model.NewRevisionID()
+	repProcV2 := model.NewRevisionID()
 	repV1JSON := expTestProcPayload(
 		t, repProc, repProcV1, nil, model.GlobalScope(),
 		[]model.RevisionID{aR1Rev}, []string{obs1.String()}, nowUS,
@@ -1028,29 +974,29 @@ func expSeedTaskLinkedObjects(
 
 	fx := expTaskLinkedFixture{
 		taskID:    model.NewTaskID(),
-		atomID:    opsMustAtomID(t),
-		atomRev:   opsMustRevisionID(t),
-		procID:    opsMustProcID(t),
-		procSupID: opsMustProcID(t),
+		atomID:    model.NewAtomID(),
+		atomRev:   model.NewRevisionID(),
+		procID:    model.NewProcedureID(),
+		procSupID: model.NewProcedureID(),
 		propID:    model.NewRevisionProposalID(),
 		digestID:  model.NewSemanticDigestID(),
 	}
-	taskRev := opsMustRevisionID(t)
+	taskRev := model.NewRevisionID()
 	taskStr := fx.taskID.String()
 	obsID := model.SourceObservationIDFromDigest([32]byte{obsSeed})
 
-	procRev := opsMustRevisionID(t)
+	procRev := model.NewRevisionID()
 	procJSON := expTestProcPayload(
 		t, fx.procID, procRev, nil, model.TaskScope(fx.taskID),
 		nil, []string{obsID.String()}, nowUS,
 	)
-	procSupRev := opsMustRevisionID(t)
+	procSupRev := model.NewRevisionID()
 	procSupJSON := expTestProcPayload(
 		t, fx.procSupID, procSupRev, nil, model.GlobalScope(),
 		[]model.RevisionID{fx.atomRev}, []string{obsID.String()}, nowUS,
 	)
 
-	propRev := opsMustRevisionID(t)
+	propRev := model.NewRevisionID()
 	propJSON := expTestProposalPayload(
 		t, fx.propID, propRev,
 		model.ProposalTargetAtom, model.ProposalOpCreate,
@@ -1162,7 +1108,7 @@ func TestExportFullTaskRepositoryClosureAccessGates(t *testing.T) {
 					wbID := "wb:" + opsMustUUIDv7(t)
 					return tx.UpsertWorkBinding(store.WorkBinding{
 						RecordID: wbID, RecordKind: "work_binding", ObjectID: wbID,
-						RevisionID: opsMustRevisionID(t).String(), Generation: 1, IsCurrent: true,
+						RevisionID: model.NewRevisionID().String(), Generation: 1, IsCurrent: true,
 						PrimaryTaskID: &tStr, RepositoryID: &rStr,
 						ResolutionState: "resolved", RecordedAtUS: nowUS, PayloadJSON: `{}`,
 					})
@@ -1180,7 +1126,7 @@ func TestExportFullTaskRepositoryClosureAccessGates(t *testing.T) {
 					wbID := "wb:" + opsMustUUIDv7(t)
 					return tx.UpsertWorkBinding(store.WorkBinding{
 						RecordID: wbID, RecordKind: "work_binding", ObjectID: wbID,
-						RevisionID: opsMustRevisionID(t).String(), Generation: 1, IsCurrent: true,
+						RevisionID: model.NewRevisionID().String(), Generation: 1, IsCurrent: true,
 						PrimaryTaskID: &tStr, RepositoryID: nil, WorktreeID: &wStr,
 						ResolutionState: "resolved", RecordedAtUS: nowUS, PayloadJSON: `{}`,
 					})
@@ -1231,13 +1177,13 @@ func TestExportFullTaskRepositoryClosureAccessGates(t *testing.T) {
 			ctx := context.Background()
 			nowUS := env.nowUS()
 
-			repoR1 := opsMustRepoID(t)
-			repoR2 := opsMustRepoID(t)
+			repoR1 := model.NewRepositoryID()
+			repoR2 := model.NewRepositoryID()
 			opsSeedRepo(t, env.store, repoR1, "/workspace/r1", 1, false, false, nowUS)
 			opsSeedRepo(t, env.store, repoR2, "/workspace/r2", 1, false, false, nowUS)
 
-			wtR1 := opsMustWorktreeID(t)
-			wtR2 := opsMustWorktreeID(t)
+			wtR1 := model.NewWorktreeID()
+			wtR2 := model.NewWorktreeID()
 			opsSeedWorktree(t, env.store, wtR1, repoR1, "active", "/workspace/r1", 1, nowUS)
 			opsSeedWorktree(t, env.store, wtR2, repoR2, "active", "/workspace/r2", 1, nowUS)
 
@@ -1325,11 +1271,11 @@ func TestExportMultiRepoTaskMixedActiveAndRestrictedDenied(t *testing.T) {
 	env := newOpsTestEnv(t)
 	nowUS := env.nowUS()
 
-	repoBlocked := opsMustRepoID(t)
-	repoActive := opsMustRepoID(t)
+	repoBlocked := model.NewRepositoryID()
+	repoActive := model.NewRepositoryID()
 	opsSeedRepo(t, env.store, repoBlocked, "/workspace/blocked", 1, false, false, nowUS)
 	opsSeedRepo(t, env.store, repoActive, "/workspace/active", 1, false, false, nowUS)
-	wtBlocked := opsMustWorktreeID(t)
+	wtBlocked := model.NewWorktreeID()
 	opsSeedWorktree(t, env.store, wtBlocked, repoBlocked, "active", "/workspace/blocked", 1, nowUS)
 
 	fx := expSeedTaskLinkedObjects(
@@ -1341,7 +1287,7 @@ func TestExportMultiRepoTaskMixedActiveAndRestrictedDenied(t *testing.T) {
 			tStr := taskID.String()
 			wStr := wtBlocked.String()
 			if err := tx.UpsertWorkstream(store.Workstream{
-				RevisionID: opsMustRevisionID(t).String(), WorkstreamID: model.NewWorkstreamID().String(),
+				RevisionID: model.NewRevisionID().String(), WorkstreamID: model.NewWorkstreamID().String(),
 				IsCurrent: true, TaskID: tStr, RepositoryID: &actStr, Status: "active", PayloadJSON: `{}`,
 			}); err != nil {
 				return err
@@ -1349,7 +1295,7 @@ func TestExportMultiRepoTaskMixedActiveAndRestrictedDenied(t *testing.T) {
 			wbID := "wb:" + opsMustUUIDv7(t)
 			return tx.UpsertWorkBinding(store.WorkBinding{
 				RecordID: wbID, RecordKind: "work_binding", ObjectID: wbID,
-				RevisionID: opsMustRevisionID(t).String(), Generation: 1, IsCurrent: true,
+				RevisionID: model.NewRevisionID().String(), Generation: 1, IsCurrent: true,
 				PrimaryTaskID: &tStr, RepositoryID: nil, WorktreeID: &wStr,
 				ResolutionState: "resolved", RecordedAtUS: ts, PayloadJSON: `{}`,
 			})

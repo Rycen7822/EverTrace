@@ -11,72 +11,55 @@ import (
 )
 
 func TestInt128Encoding(t *testing.T) {
-	cases := []struct {
-		name    string
-		val     Int128
-		wantHex string
-		wantDec string
+	for _, tc := range []struct {
+		name, wantHex, wantDec string
+		val                    Int128
 	}{
-		{"zero", FromInt64(0), "00000000000000000000000000000000", "0"},
-		{"one", FromInt64(1), "00000000000000000000000000000001", "1"},
-		{"neg_one", FromInt64(-1), "ffffffffffffffffffffffffffffffff", "-1"},
-		{"u32_max", FromUint64(math.MaxUint32), "000000000000000000000000ffffffff", "4294967295"},
-		{"i64_max", FromInt64(math.MaxInt64), "00000000000000007fffffffffffffff", "9223372036854775807"},
-		{"i64_min", FromInt64(math.MinInt64), "ffffffffffffffff8000000000000000", "-9223372036854775808"},
-		{"u64_max", FromUint64(math.MaxUint64), "0000000000000000ffffffffffffffff", "18446744073709551615"},
-		{"i128_max", Int128{Hi: math.MaxInt64, Lo: math.MaxUint64}, "7fffffffffffffffffffffffffffffff", "170141183460469231731687303715884105727"},
-		{"i128_min", Int128{Hi: math.MinInt64, Lo: 0}, "80000000000000000000000000000000", "-170141183460469231731687303715884105728"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			b := tc.val.Bytes()
-			if got := hex.EncodeToString(b[:]); got != tc.wantHex {
-				t.Fatalf("bytes: got %s, want %s", got, tc.wantHex)
-			}
-			if got := tc.val.decimal(); got != tc.wantDec {
-				t.Fatalf("decimal: got %s, want %s", got, tc.wantDec)
-			}
-		})
+		{"zero", "00000000000000000000000000000000", "0", FromInt64(0)},
+		{"one", "00000000000000000000000000000001", "1", FromInt64(1)},
+		{"neg_one", "ffffffffffffffffffffffffffffffff", "-1", FromInt64(-1)},
+		{"u32_max", "000000000000000000000000ffffffff", "4294967295", FromUint64(math.MaxUint32)},
+		{"i64_max", "00000000000000007fffffffffffffff", "9223372036854775807", FromInt64(math.MaxInt64)},
+		{"i64_min", "ffffffffffffffff8000000000000000", "-9223372036854775808", FromInt64(math.MinInt64)},
+		{"u64_max", "0000000000000000ffffffffffffffff", "18446744073709551615", FromUint64(math.MaxUint64)},
+		{"i128_max", "7fffffffffffffffffffffffffffffff", "170141183460469231731687303715884105727", Int128{Hi: math.MaxInt64, Lo: math.MaxUint64}},
+		{"i128_min", "80000000000000000000000000000000", "-170141183460469231731687303715884105728", Int128{Hi: math.MinInt64, Lo: 0}},
+	} {
+		b := tc.val.Bytes()
+		if got := hex.EncodeToString(b[:]); got != tc.wantHex || tc.val.decimal() != tc.wantDec {
+			t.Fatalf("%s: got (%s, %s), want (%s, %s)", tc.name, got, tc.val.decimal(), tc.wantHex, tc.wantDec)
+		}
 	}
 }
 
 func TestEncodeHashAndErrors(t *testing.T) {
-	if _, err := Encode("", 1, Null()); !errors.Is(err, ErrEmptySchemaTag) {
-		t.Fatalf("empty tag got %v, want ErrEmptySchemaTag", err)
-	}
-	dup := Map(Entry("a", Int64(1)), Entry("a", Int64(2)))
-	if _, err := Encode("test", 1, dup); !errors.Is(err, ErrDuplicateMapKey) {
-		t.Fatalf("dup map got %v, want ErrDuplicateMapKey", err)
-	}
-	if _, err := Encode("test", 1, Value{Kind: 99}); !errors.Is(err, ErrInvalidValue) {
-		t.Fatalf("bad kind got %v, want ErrInvalidValue", err)
+	for _, tc := range []struct {
+		tag  string
+		val  Value
+		want error
+	}{
+		{"", Null(), ErrEmptySchemaTag},
+		{"test", Map(Entry("a", Int64(1)), Entry("a", Int64(2))), ErrDuplicateMapKey},
+		{"test", Value{Kind: 99}, ErrInvalidValue},
+	} {
+		if _, err := Encode(tc.tag, 1, tc.val); !errors.Is(err, tc.want) {
+			t.Fatalf("Encode(%q) got %v, want %v", tc.tag, err, tc.want)
+		}
 	}
 
 	val := Map(
-		Entry("z", Int64(1)),
-		Entry("a", Int64(2)),
-		Entry("B", Int64(3)),
-		Entry("中文", String("utf8<&>")),
-		Entry("aa", Bool(false)),
-		Entry("", Null()),
-		Entry("raw", Bytes([]byte{0xde, 0xad})),
+		Entry("z", Int64(1)), Entry("a", Int64(2)), Entry("B", Int64(3)),
+		Entry("中文", String("utf8<&>")), Entry("aa", Bool(false)), Entry("", Null()), Entry("raw", Bytes([]byte{0xde, 0xad})),
 	)
 	got, err := Encode("test.primitive", 2, val)
-	if err != nil {
-		t.Fatalf("Encode failed: %v", err)
-	}
 	want := `{"schema_tag":"test.primitive","schema_version":2,"value":{"":null,"B":3,"a":2,"aa":false,"raw":{"$b":"dead"},"z":1,"中文":"utf8<&>"}}`
-	if string(got) != want {
-		t.Fatalf("canonical JSON mismatch:\n got: %s\nwant: %s", got, want)
+	if err != nil || string(got) != want {
+		t.Fatalf("Encode = (%s, %v), want %s", got, err, want)
 	}
-
-	got2, err := Encode("test.primitive", 2, val)
-	if err != nil || !bytes.Equal(got, got2) {
+	if got2, err := Encode("test.primitive", 2, val); err != nil || !bytes.Equal(got, got2) {
 		t.Fatalf("Encode nondeterministic: err=%v", err)
 	}
-
-	sum, err := SHA256("test.primitive", 2, val)
-	if err != nil || sum != sha256.Sum256(got) {
+	if sum, err := SHA256("test.primitive", 2, val); err != nil || sum != sha256.Sum256(got) {
 		t.Fatalf("SHA256 mismatch: err=%v", err)
 	}
 
@@ -122,19 +105,14 @@ func TestBytesHasherErrorsAndParity(t *testing.T) {
 		}
 		rem = rem[end:]
 	}
-	got, err := h.Finish()
-	if err != nil {
-		t.Fatalf("Finish: %v", err)
-	}
-	if got != direct {
-		t.Fatalf("streaming mismatch: got %x want %x", got, direct)
+	if got, err := h.Finish(); err != nil || got != direct {
+		t.Fatalf("streaming mismatch: got %x want %x err=%v", got, direct, err)
 	}
 
 	if _, err := NewBytesHasher("tag", 1, entries, "missing", 1); !errors.Is(err, ErrInvalidByteStream) {
 		t.Fatalf("missing field got %v", err)
 	}
-	badEntries := []MapEntry{Entry("f", Bytes([]byte{1}))}
-	if _, err := NewBytesHasher("tag", 1, badEntries, "f", 1); !errors.Is(err, ErrInvalidByteStream) {
+	if _, err := NewBytesHasher("tag", 1, []MapEntry{Entry("f", Bytes([]byte{1}))}, "f", 1); !errors.Is(err, ErrInvalidByteStream) {
 		t.Fatalf("non-empty bytes got %v", err)
 	}
 	h2, err := NewBytesHasher("tag", 1, []MapEntry{Entry("f", Bytes(nil))}, "f", 4)

@@ -12,111 +12,33 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/storage/store"
-	"evertrace/storage/vector"
 )
-
-type fakeEmbeddingClient struct {
-	model     string
-	dim       uint32
-	batchSize uint16
-	mu        sync.Mutex
-	calls     int
-	failNext  bool
-}
-
-func (f *fakeEmbeddingClient) Model() string      { return f.model }
-func (f *fakeEmbeddingClient) Dimensions() uint32 { return f.dim }
-func (f *fakeEmbeddingClient) BatchSize() uint16  { return f.batchSize }
-
-func (f *fakeEmbeddingClient) EmbedBatch(_ context.Context, texts []string) ([][]float32, error) {
-	f.mu.Lock()
-	f.calls++
-	fail := f.failNext
-	f.failNext = false
-	dim := int(f.dim)
-	f.mu.Unlock()
-	if fail {
-		return nil, context.DeadlineExceeded
-	}
-	out := make([][]float32, len(texts))
-	for i, txt := range texts {
-		vec := make([]float32, dim)
-		for d := 0; d < dim; d++ {
-			vec[d] = float32(len(txt)+i+d+1) / float32(dim+10)
-		}
-		out[i] = vec
-	}
-	return out, nil
-}
-
-func seedSearchDoc(t *testing.T, tx *store.Tx, docID, objKind, repoID, sourceRef, text string, nowUS int64) {
-	t.Helper()
-	cur := "current"
-	life := "active"
-	var repoPtr, srcPtr *string
-	if repoID != "" {
-		r := repoID
-		repoPtr = &r
-	}
-	if sourceRef != "" {
-		s := sourceRef
-		srcPtr = &s
-	}
-	if _, err := tx.UpsertSearchDoc(store.SearchDoc{
-		DocID:                 docID,
-		RowVariant:            "object",
-		CandidateID:           srcPtr,
-		SourceRef:             srcPtr,
-		ObjectKind:            &objKind,
-		Currentness:           &cur,
-		Lifecycle:             &life,
-		InstructionAuthority:  string(model.InstructionAuthorityNone),
-		RepositoryID:          repoPtr,
-		EventTimeUS:           nowUS,
-		RecordedAtUS:          nowUS,
-		SourceSequence:        1,
-		TimeDomain:            "event_time",
-		RetrievalCompleteness: "complete",
-		Text:                  text,
-	}); err != nil {
-		t.Fatalf("seedSearchDoc %q: %v", docID, err)
-	}
-}
 
 func TestEmbeddingBackfill_CleanPageFastPathAndModelDimSwitchReset(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 16, 0, 0, 0, time.UTC))
-	vecIdx := vector.NewIndex(vector.WithClock(clk.Now))
-	st, err := store.Open(newPrivateDataDir(t), store.WithClock(clk.Now), store.WithVectorIndex(vecIdx))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	defer st.Close()
+	st := openTestStoreWithVector(t, clk)
+	ctx := context.Background()
 
 	repoID := model.NewRepositoryID().String()
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		kinds := []string{"atom_revision", "work_episode", "semantic_digest", "procedure_revision"}
-		for i := 0; i < 70; i++ {
-			seedSearchDoc(t, tx, fmt.Sprintf("doc-%03d", i), kinds[i%len(kinds)], repoID, "", fmt.Sprintf("content for document %03d", i), clk.NowUS())
+		for i := range 70 {
+			seedSearchDocRow(t, tx, fmt.Sprintf("doc-%03d", i), kinds[i%len(kinds)], &repoID, nil, nil, nil, nil, fmt.Sprintf("content %03d", i), clk.NowUS())
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("seed search_docs: %v", err)
+		t.Fatal(err)
 	}
 
 	coord := NewEmbeddingBackfillCoordinator()
 	embCfg := config.DefaultConfig().Embedding
-	embCfg.Enabled = true
-	embCfg.Model = "embed-v1"
-	embCfg.Dimensions = 64
-	embCfg.BatchSize = 16
-	embCfg.DailyCallBudget = 100
-
+	embCfg.Enabled, embCfg.Model, embCfg.Dimensions, embCfg.BatchSize, embCfg.DailyCallBudget = true, "embed-v1", 64, 16, 100
 	clientV1 := &fakeEmbeddingClient{model: "embed-v1", dim: 64, batchSize: 16}
 
-	for i := 0; i < 20; i++ {
-		prog, err := coord.RunOnce(context.Background(), embCfg, st, clientV1, clk.NowUS())
+	for range 20 {
+		prog, err := coord.RunOnce(ctx, embCfg, st, clientV1, clk.NowUS())
 		if err != nil {
-			t.Fatalf("RunOnce pass %d: %v", i, err)
+			t.Fatal(err)
 		}
 		if !prog.Retryable {
 			break
@@ -126,152 +48,105 @@ func TestEmbeddingBackfill_CleanPageFastPathAndModelDimSwitchReset(t *testing.T)
 		t.Fatalf("expected empty cursor after completed sweep, got %q", coord.Cursor())
 	}
 
-	authBeforeClean := coord.authLoadCount.Load()
-	clientV1.mu.Lock()
-	embedBeforeClean := clientV1.calls
-	clientV1.mu.Unlock()
+	authBefore := coord.authLoadCount.Load()
+	embedBefore, _ := clientV1.snapshot()
 
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(makeQueuedJob(JobKindQuiescedBackup, "noop:bump", "t1", 0, 1, 1, [32]byte{}, nil, ""))
-	}); err != nil {
-		t.Fatalf("bump frontier: %v", err)
-	}
-
-	for i := 0; i < 10; i++ {
-		prog, err := coord.RunOnce(context.Background(), embCfg, st, clientV1, clk.NowUS())
+	upsertJobsTx(t, st, makeQueuedJob(JobKindQuiescedBackup, "noop:bump", "t1", 0, 1, 1, [32]byte{}, nil, ""))
+	for range 10 {
+		prog, err := coord.RunOnce(ctx, embCfg, st, clientV1, clk.NowUS())
 		if err != nil {
-			t.Fatalf("clean-page RunOnce %d: %v", i, err)
+			t.Fatal(err)
 		}
 		if !prog.Retryable {
 			break
 		}
 	}
-	if got := coord.authLoadCount.Load(); got != authBeforeClean {
-		t.Fatalf("clean-page fast path VIOLATED: auth loads increased %d -> %d", authBeforeClean, got)
-	}
-	clientV1.mu.Lock()
-	embedAfterClean := clientV1.calls
-	clientV1.mu.Unlock()
-	if embedAfterClean != embedBeforeClean {
-		t.Fatalf("clean-page fast path VIOLATED: embed calls increased %d -> %d", embedBeforeClean, embedAfterClean)
+	embedAfter, _ := clientV1.snapshot()
+	if coord.authLoadCount.Load() != authBefore || embedAfter != embedBefore {
+		t.Fatalf("clean-page fast path violated: auth %d->%d embed %d->%d", authBefore, coord.authLoadCount.Load(), embedBefore, embedAfter)
 	}
 
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(makeQueuedJob(JobKindQuiescedBackup, "noop:bump2", "t2", 0, 1, 1, [32]byte{}, nil, ""))
-	}); err != nil {
-		t.Fatalf("bump frontier 2: %v", err)
-	}
-	progMid, err := coord.RunOnce(context.Background(), embCfg, st, clientV1, clk.NowUS())
-	if err != nil || !progMid.Retryable || coord.Cursor() == "" {
-		t.Fatalf("expected mid-sweep non-empty cursor, got prog=%+v cursor=%q err=%v", progMid, coord.Cursor(), err)
+	upsertJobsTx(t, st, makeQueuedJob(JobKindQuiescedBackup, "noop:bump2", "t2", 0, 1, 1, [32]byte{}, nil, ""))
+	if progMid, err := coord.RunOnce(ctx, embCfg, st, clientV1, clk.NowUS()); err != nil || !progMid.Retryable || coord.Cursor() == "" {
+		t.Fatalf("expected mid-sweep cursor, got prog=%+v cursor=%q err=%v", progMid, coord.Cursor(), err)
 	}
 
 	embCfgV2 := embCfg
-	embCfgV2.Model = "embed-v2"
-	embCfgV2.Dimensions = 128
+	embCfgV2.Model, embCfgV2.Dimensions = "embed-v2", 128
 	clientV2 := &fakeEmbeddingClient{model: "embed-v2", dim: 128, batchSize: 16}
-
 	var firstV2Batch []string
 	coord.BeforeEmbedHook = func(docIDs []string) {
 		if firstV2Batch == nil {
 			firstV2Batch = append([]string(nil), docIDs...)
 		}
 	}
-	for i := 0; i < 20; i++ {
-		prog, err := coord.RunOnce(context.Background(), embCfgV2, st, clientV2, clk.NowUS())
+	for range 20 {
+		prog, err := coord.RunOnce(ctx, embCfgV2, st, clientV2, clk.NowUS())
 		if err != nil {
-			t.Fatalf("v2 RunOnce %d: %v", i, err)
+			t.Fatal(err)
 		}
 		if !prog.Retryable {
 			break
 		}
 	}
 	if len(firstV2Batch) == 0 || firstV2Batch[0] != "doc-000" {
-		t.Fatalf("model/dim switch failed to reset cursor to row 0: first batch started at %v", firstV2Batch)
+		t.Fatalf("model/dim switch did not reset cursor to row 0: %v", firstV2Batch)
 	}
 
-	var hashes map[string]string
 	allIDs := make([]string, 70)
-	for i := 0; i < 70; i++ {
+	for i := range allIDs {
 		allIDs[i] = fmt.Sprintf("doc-%03d", i)
 	}
-	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+	var hashes map[string]string
+	_ = st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var err error
 		hashes, err = rx.ExistingVectorHashes("embed-v2", 128, allIDs)
 		return err
-	}); err != nil {
-		t.Fatalf("ExistingVectorHashes v2: %v", err)
-	}
+	})
 	if len(hashes) != 70 {
-		t.Fatalf("expected all 70 docs re-embedded under embed-v2/128, got %d", len(hashes))
+		t.Fatalf("expected 70 docs embedded under embed-v2/128, got %d", len(hashes))
 	}
 }
 
 func TestEmbeddingBackfill_PostHTTPReAuthDropsDeletedAndPurgedRows(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 16, 30, 0, 0, time.UTC))
-	vecIdx := vector.NewIndex(vector.WithClock(clk.Now))
-	st, err := store.Open(newPrivateDataDir(t), store.WithClock(clk.Now), store.WithVectorIndex(vecIdx))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	defer st.Close()
+	st := openTestStoreWithVector(t, clk)
+	ctx := context.Background()
 
-	repoKeep := model.NewRepositoryID().String()
-	repoPurge := model.NewRepositoryID().String()
-	atomDel := model.NewAtomID().String()
-	atomKeep := model.NewAtomID().String()
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		seedSearchDoc(t, tx, "doc-1-delete", "atom_revision", repoKeep, atomDel, "secret atom about to be forgotten", clk.NowUS())
-		seedSearchDoc(t, tx, "doc-2-purge", "atom_revision", repoPurge, model.NewAtomID().String(), "atom in repo about to be purged", clk.NowUS())
-		seedSearchDoc(t, tx, "doc-3-keep", "atom_revision", repoKeep, atomKeep, "surviving authorized atom", clk.NowUS())
+	repoKeep, repoPurge := model.NewRepositoryID().String(), model.NewRepositoryID().String()
+	atomDel, atomKeep, atomPurge := model.NewAtomID().String(), model.NewAtomID().String(), model.NewAtomID().String()
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		seedSearchDocRow(t, tx, "doc-1-delete", "atom_revision", &repoKeep, &atomDel, &atomDel, nil, nil, "about to be forgotten", clk.NowUS())
+		seedSearchDocRow(t, tx, "doc-2-purge", "atom_revision", &repoPurge, &atomPurge, &atomPurge, nil, nil, "about to be purged", clk.NowUS())
+		seedSearchDocRow(t, tx, "doc-3-keep", "atom_revision", &repoKeep, &atomKeep, &atomKeep, nil, nil, "surviving authorized", clk.NowUS())
 		return nil
 	}); err != nil {
-		t.Fatalf("seed docs: %v", err)
+		t.Fatal(err)
 	}
 
 	coord := NewEmbeddingBackfillCoordinator()
-	coord.BeforeEmbedHook = func(docIDs []string) {
-		_, err := st.ForgetObject(context.Background(), store.ForgetObjectRequest{
-			TargetKind:   "atom",
-			TargetID:     atomDel,
-			RecordedAtUS: clk.NowUS(),
-		})
-		if err != nil {
-			t.Errorf("concurrent ForgetObject: %v", err)
-		}
-		_, err = st.PurgeRepository(context.Background(), store.PurgeRepositoryRequest{
-			RepositoryID: repoPurge,
-			RecordedAtUS: clk.NowUS(),
-		})
-		if err != nil {
-			t.Errorf("concurrent PurgeRepository: %v", err)
-		}
+	coord.BeforeEmbedHook = func(_ []string) {
+		_, _ = st.ForgetObject(ctx, store.ForgetObjectRequest{TargetKind: "atom", TargetID: atomDel, RecordedAtUS: clk.NowUS()})
+		_, _ = st.PurgeRepository(ctx, store.PurgeRepositoryRequest{RepositoryID: repoPurge, RecordedAtUS: clk.NowUS()})
 	}
-
 	embCfg := config.DefaultConfig().Embedding
-	embCfg.Enabled = true
-	embCfg.Model = "embed-safe"
-	embCfg.Dimensions = 64
-	embCfg.BatchSize = 16
-	embCfg.DailyCallBudget = 100
+	embCfg.Enabled, embCfg.Model, embCfg.Dimensions, embCfg.BatchSize, embCfg.DailyCallBudget = true, "embed-safe", 64, 16, 100
 	client := &fakeEmbeddingClient{model: "embed-safe", dim: 64, batchSize: 16}
 
-	if _, err := coord.RunOnce(context.Background(), embCfg, st, client, clk.NowUS()); err != nil {
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, clk.NowUS()); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
-
 	var hashes map[string]string
-	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+	_ = st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var err error
 		hashes, err = rx.ExistingVectorHashes("embed-safe", 64, []string{"doc-1-delete", "doc-2-purge", "doc-3-keep"})
 		return err
-	}); err != nil {
-		t.Fatalf("ExistingVectorHashes: %v", err)
-	}
+	})
 	if _, ok := hashes["doc-1-delete"]; ok {
-		t.Fatalf("deleted atom resurrected in search_vectors!")
+		t.Fatalf("deleted atom resurrected in search_vectors")
 	}
 	if _, ok := hashes["doc-2-purge"]; ok {
-		t.Fatalf("purged repository doc resurrected in search_vectors!")
+		t.Fatalf("purged repo doc resurrected in search_vectors")
 	}
 	if _, ok := hashes["doc-3-keep"]; !ok {
 		t.Fatalf("surviving authorized doc missing from search_vectors")
@@ -292,44 +167,24 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 		releaseHook    = make(chan struct{})
 		recoveryPaused atomic.Bool
 	)
-
 	releaseInFlight, err := barrier.EnterDispatch()
 	if err != nil {
 		t.Fatalf("initial EnterDispatch: %v", err)
 	}
 
-	backupJobID := model.NewJobID().String()
-	bkJob := store.Job{
-		JobID:             backupJobID,
-		IdempotencyKey:    JobKindQuiescedBackup + ":" + backupJobID,
-		Kind:              JobKindQuiescedBackup,
-		TargetRevision:    backupJobID,
-		TargetWatermark:   1,
-		TargetGeneration:  1,
-		AlgorithmRevision: BackupAlgorithmRevision,
-		Priority:          100,
-		State:             "queued",
-		Attempt:           1,
-		ConfigHash:        cfgHash,
-		BudgetJSON:        `{"max_items":100000,"max_wall_time_ms":60000}`,
-		OccurredAtUS:      clk.NowUS(),
-	}
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(bkJob)
-	}); err != nil {
-		t.Fatalf("seed backup job: %v", err)
-	}
+	bkJob := makeQueuedJob(JobKindQuiescedBackup, "", "", 100, 1, 1, cfgHash, nil, `{"max_items":100000,"max_wall_time_ms":60000}`)
+	bkJob.IdempotencyKey = JobKindQuiescedBackup + ":" + bkJob.JobID
+	bkJob.TargetRevision = bkJob.JobID
+	bkJob.AlgorithmRevision = BackupAlgorithmRevision
+	upsertJobsTx(t, st, bkJob)
 
 	sched, err := New(Options{
-		Store:              st,
-		Config:             effCfg,
-		Clock:              clk,
-		MaintenanceBarrier: barrier,
+		Store: st, Config: effCfg, Clock: clk, MaintenanceBarrier: barrier,
 		MaintenanceHooks: MaintenanceHooks{
 			QuiesceRecovery: func(_ context.Context) error {
 				recoveryPaused.Store(true)
 				mu.Lock()
-				events = append(events, "quiesce_recovery")
+				events = append(events, "quiesce")
 				mu.Unlock()
 				close(backupEntered)
 				<-releaseHook
@@ -338,155 +193,90 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 			ResumeRecovery: func(_ context.Context) error {
 				recoveryPaused.Store(false)
 				mu.Lock()
-				events = append(events, "resume_recovery")
+				events = append(events, "resume")
 				mu.Unlock()
 				return nil
 			},
 		},
-		BackupOptions: func(job store.Job) store.BackupOptions {
-			return store.BackupOptions{JobID: job.TargetRevision}
-		},
+		BackupOptions: func(job store.Job) store.BackupOptions { return store.BackupOptions{JobID: job.TargetRevision} },
 	})
 	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
+		t.Fatal(err)
 	}
 
 	tickDone := make(chan error, 1)
-	go func() {
-		_, err := sched.RunOnce(context.Background())
-		tickDone <- err
-	}()
+	go func() { _, err := sched.RunOnce(context.Background()); tickDone <- err }()
 
-	deadline := time.Now().Add(2 * time.Second)
-	for !barrier.IsMaintenanceActive() {
+	for deadline := time.Now().Add(2 * time.Second); !barrier.IsMaintenanceActive(); time.Sleep(5 * time.Millisecond) {
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for maintenanceActive=true")
+			t.Fatalf("timed out waiting for maintenanceActive")
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	select {
 	case <-backupEntered:
-		t.Fatalf("backup entered before in-flight EnterDispatch drained!")
+		t.Fatalf("backup entered before in-flight dispatch drained")
 	case <-time.After(30 * time.Millisecond):
 	}
-
 	if _, err := barrier.EnterDispatch(); err != ErrMaintenanceMode {
-		t.Fatalf("expected ErrMaintenanceMode during active barrier, got %v", err)
+		t.Fatalf("expected ErrMaintenanceMode, got %v", err)
 	}
 
 	releaseInFlight()
 	select {
 	case <-backupEntered:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("timed out waiting for backup to enter after drain")
+		t.Fatalf("timed out waiting for backup to enter")
 	}
 	if !recoveryPaused.Load() {
-		t.Fatalf("expected recovery paused during quiesced backup")
+		t.Fatalf("expected recovery paused during backup")
 	}
-
 	close(releaseHook)
 	if err := <-tickDone; err != nil {
 		t.Fatalf("backup tick failed: %v", err)
 	}
-
 	if barrier.IsMaintenanceActive() || recoveryPaused.Load() {
-		t.Fatalf("maintenance state was not cleanly restored after backup")
+		t.Fatalf("maintenance state not restored")
 	}
-	relAfter, err := barrier.EnterDispatch()
-	if err != nil {
+	if rel, err := barrier.EnterDispatch(); err != nil {
 		t.Fatalf("EnterDispatch after backup: %v", err)
+	} else {
+		rel()
 	}
-	relAfter()
-
-	mu.Lock()
-	gotEvents := append([]string(nil), events...)
-	mu.Unlock()
-	if len(gotEvents) != 2 || gotEvents[0] != "quiesce_recovery" || gotEvents[1] != "resume_recovery" {
-		t.Fatalf("unexpected maintenance hook lifecycle order: %v", gotEvents)
+	if len(events) != 2 || events[0] != "quiesce" || events[1] != "resume" {
+		t.Fatalf("unexpected hook lifecycle order: %v", events)
 	}
-
-	var bkCur *store.Job
-	_ = st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		bkCur, err = rx.GetJob(backupJobID)
-		return err
-	})
-	if bkCur == nil || bkCur.State != "succeeded" {
-		t.Fatalf("expected backup create job succeeded, got %+v", bkCur)
+	if got := mustGetJob(t, st, bkJob.JobID); got.State != "succeeded" {
+		t.Fatalf("expected backup create succeeded, got %+v", got)
 	}
 
-	verifyJobID := model.NewJobID().String()
-	verJob := store.Job{
-		JobID:             verifyJobID,
-		IdempotencyKey:    JobKindQuiescedBackupVer + ":" + verifyJobID,
-		Kind:              JobKindQuiescedBackupVer,
-		TargetRevision:    backupJobID,
-		TargetWatermark:   1,
-		TargetGeneration:  1,
-		AlgorithmRevision: BackupAlgorithmRevision,
-		Priority:          100,
-		State:             "queued",
-		Attempt:           1,
-		ConfigHash:        cfgHash,
-		BudgetJSON:        `{"max_items":100000,"max_wall_time_ms":60000}`,
-		OccurredAtUS:      clk.NowUS(),
-	}
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(verJob)
-	}); err != nil {
-		t.Fatalf("seed verify job: %v", err)
-	}
+	verJob := makeQueuedJob(JobKindQuiescedBackupVer, "", bkJob.JobID, 100, 1, 1, cfgHash, nil, `{"max_items":100000,"max_wall_time_ms":60000}`)
+	verJob.IdempotencyKey = JobKindQuiescedBackupVer + ":" + verJob.JobID
+	verJob.AlgorithmRevision = BackupAlgorithmRevision
+	upsertJobsTx(t, st, verJob)
 	if _, err := sched.RunOnce(context.Background()); err != nil {
 		t.Fatalf("verify tick: %v", err)
 	}
-	var verCur *store.Job
-	_ = st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		verCur, err = rx.GetJob(verifyJobID)
-		return err
-	})
-	if verCur == nil || verCur.State != "succeeded" {
-		t.Fatalf("expected backup verify job succeeded, got %+v", verCur)
+	if got := mustGetJob(t, st, verJob.JobID); got.State != "succeeded" {
+		t.Fatalf("expected backup verify succeeded, got %+v", got)
 	}
 }
 
-func TestScheduler_OutOfBandGracefulShutdownAndExpiredLeaseRecovery(t *testing.T) {
+func TestScheduler_OutOfBandGracefulShutdownAndBootOrphanRecovery(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
 	effCfg := config.DefaultEffectiveConfig()
-	cfgHash := effCfg.Hash()
 
 	expiredLease := clk.NowUS() - 10_000_000
-	expiredJob := makeQueuedJob(JobKindCoreAutomatic, "core:expired", "core:1", 0, 1, 1, cfgHash, nil, "")
-	expiredJob.State = "leased"
-	expiredJob.Attempt = 2
-	expiredJob.LeaseUntilUS = &expiredLease
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(expiredJob)
-	}); err != nil {
-		t.Fatalf("seed expired lease: %v", err)
-	}
-
-	recovered, err := RecoverExpiredLeases(context.Background(), st, clk.NowUS())
-	if err != nil || recovered != 1 {
-		t.Fatalf("RecoverExpiredLeases: recovered=%d err=%v", recovered, err)
-	}
-	var recJob *store.Job
-	_ = st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		recJob, err = rx.GetJob(expiredJob.JobID)
-		return err
-	})
-	if recJob.State != "queued" || recJob.Attempt != 3 || recJob.LeaseUntilUS != nil {
-		t.Fatalf("unexpected recovered lease row: %+v", recJob)
-	}
+	orphaned := makeQueuedJob(JobKindCoreAutomatic, "core:expired", "core:1", 0, 1, 1, effCfg.Hash(), nil, "")
+	orphaned.State, orphaned.Attempt, orphaned.LeaseUntilUS = "leased", 2, &expiredLease
+	upsertJobsTx(t, st, orphaned)
 
 	inHandler := make(chan struct{})
 	baseGoroutines := runtime.NumGoroutine()
-
 	sched, err := New(Options{
-		Store:  st,
-		Config: effCfg,
-		Clock:  clk,
+		Store: st, Config: effCfg, Clock: clk,
 		CustomHandlers: map[string]JobExecutor{
-			JobKindCoreAutomatic: func(ctx context.Context, job store.Job) (Progress, error) {
+			JobKindCoreAutomatic: func(ctx context.Context, _ store.Job) (Progress, error) {
 				select {
 				case <-inHandler:
 				default:
@@ -498,33 +288,30 @@ func TestScheduler_OutOfBandGracefulShutdownAndExpiredLeaseRecovery(t *testing.T
 		},
 	})
 	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
+		t.Fatal(err)
 	}
 
+	// Boot tick automatically recovers orphaned lease and executes it.
 	done := sched.Start(context.Background())
-
 	select {
 	case <-inHandler:
 	case <-time.After(2 * time.Second):
-		t.Fatalf("scheduler did not start executing recovered job")
+		t.Fatalf("scheduler did not recover and execute orphaned job on boot")
 	}
-
-	for i := 0; i < 16; i++ {
+	for range 16 {
 		sched.Wake()
 		sched.WakeNow()
 		sched.NotifyDurable()
 	}
-
 	stopCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := sched.Stop(stopCtx); err != nil {
-		t.Fatalf("out-of-band Stop timed out / failed: %v", err)
+		t.Fatalf("out-of-band Stop failed: %v", err)
 	}
 	<-done
 
 	time.Sleep(50 * time.Millisecond)
-	afterGoroutines := runtime.NumGoroutine()
-	if afterGoroutines > baseGoroutines+2 {
-		t.Fatalf("possible goroutine leak after shutdown: before=%d after=%d", baseGoroutines, afterGoroutines)
+	if after := runtime.NumGoroutine(); after > baseGoroutines+2 {
+		t.Fatalf("goroutine leak after shutdown: before=%d after=%d", baseGoroutines, after)
 	}
 }

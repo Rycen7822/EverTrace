@@ -8,11 +8,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"os/exec"
@@ -130,21 +128,16 @@ type webuiHTTPClient struct {
 	hostPort string
 	port     uint16
 	client   *http.Client
-	csrf     string
 }
 
 func webuiNewHTTPClient(t testing.TB, wp *webuiLeaseProcess) *webuiHTTPClient {
 	t.Helper()
-	jar, err := cookiejar.New(nil)
-	if err != nil {
-		t.Fatalf("cookiejar.New: %v", err)
-	}
 	tr := &http.Transport{}
 	t.Cleanup(tr.CloseIdleConnections)
 	return &webuiHTTPClient{
 		t: t, baseURL: strings.TrimRight(wp.urlStr, "/"),
 		origin: "http://" + wp.hostPort, hostPort: wp.hostPort, port: wp.port,
-		client: &http.Client{Jar: jar, Transport: tr, Timeout: 15 * time.Second},
+		client: &http.Client{Transport: tr, Timeout: 15 * time.Second},
 	}
 }
 
@@ -173,35 +166,6 @@ func (c *webuiHTTPClient) doRaw(method, path string, headers map[string]string, 
 	return resp, raw
 }
 
-func (c *webuiHTTPClient) login() {
-	c.t.Helper()
-	resp, body := c.doRaw(http.MethodGet, "/api/session", map[string]string{"X-EverTrace-Web": "1"}, nil)
-	if resp.StatusCode != http.StatusOK {
-		c.t.Fatalf("GET /api/session failed: status=%d body=%s", resp.StatusCode, string(body))
-	}
-	webuiAssertSecurityHeaders(c.t, resp.Header, "/api/session")
-	var out struct {
-		CSRF string `json:"csrf"`
-	}
-	if err := json.Unmarshal(body, &out); err != nil || len(out.CSRF) != 64 {
-		c.t.Fatalf("unexpected /api/session body: %s", string(body))
-	}
-	wantCookie := fmt.Sprintf("evertrace_web_%d", c.port)
-	var found bool
-	for _, ck := range resp.Cookies() {
-		if ck.Name == wantCookie {
-			found = true
-			if !ck.HttpOnly || ck.SameSite != http.SameSiteStrictMode {
-				c.t.Fatalf("session cookie %s missing HttpOnly/SameSite=Strict: %+v", ck.Name, ck)
-			}
-		}
-	}
-	if !found {
-		c.t.Fatalf("missing session cookie %q: %+v", wantCookie, resp.Cookies())
-	}
-	c.csrf = out.CSRF
-}
-
 func (c *webuiHTTPClient) postJSON(path string, payload any) (int, map[string]any, *http.Response, []byte) {
 	c.t.Helper()
 	b, err := json.Marshal(payload)
@@ -210,7 +174,6 @@ func (c *webuiHTTPClient) postJSON(path string, payload any) (int, map[string]an
 	}
 	resp, raw := c.doRaw(http.MethodPost, path, map[string]string{
 		"Origin": c.origin, "Content-Type": "application/json",
-		"X-EverTrace-Web": "1", "X-EverTrace-CSRF": c.csrf,
 	}, b)
 	var decoded map[string]any
 	if len(raw) > 0 {
@@ -314,16 +277,16 @@ func TestWebUILiveBinarySmokeContract(t *testing.T) {
 		webuiAssertSecurityHeaders(t, r.Header, "GET "+asset.urlPath)
 	}
 
-	if r, _ := cli.doRaw(http.MethodGet, "/api/session", nil, nil); r.StatusCode != http.StatusForbidden {
-		t.Fatalf("missing X-EverTrace-Web expected 403, got %d", r.StatusCode)
+	if r, _ := cli.doRaw(http.MethodGet, "/api/status", map[string]string{"Sec-Fetch-Site": "cross-site"}, nil); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("cross-site /api/status expected 403, got %d", r.StatusCode)
 	}
-	if r, _ := cli.doRaw(http.MethodGet, "/api/status", map[string]string{"X-EverTrace-Web": "1"}, nil); r.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauthenticated /api/status expected 401, got %d", r.StatusCode)
+	if r, _ := cli.doRaw(
+		http.MethodPost, "/api/read", map[string]string{"Content-Type": "application/json"}, []byte(`{"kind":"list"}`),
+	); r.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /api/read without Origin expected 403, got %d", r.StatusCode)
 	}
 
-	cli.login()
-
-	stResp, stBody := cli.doRaw(http.MethodGet, "/api/status", map[string]string{"X-EverTrace-Web": "1"}, nil)
+	stResp, stBody := cli.doRaw(http.MethodGet, "/api/status", nil, nil)
 	var stJSON map[string]any
 	_ = json.Unmarshal(stBody, &stJSON)
 	if stResp.StatusCode != http.StatusOK || stJSON["mode"] != "normal" {
@@ -331,9 +294,9 @@ func TestWebUILiveBinarySmokeContract(t *testing.T) {
 	}
 
 	listResp := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})
-	listHTML, _ := listResp["html"].(string)
-	if !strings.Contains(listHTML, "WebUISmokeAtom") || strings.Contains(listHTML, "<no value>") {
-		t.Fatalf("POST /api/read list missing seeded atom or leaked template")
+	listJSON, _ := json.Marshal(listResp["items"])
+	if !strings.Contains(string(listJSON), "WebUISmokeAtom") {
+		t.Fatalf("POST /api/read list JSON missing seeded atom: %s", string(listJSON))
 	}
 
 	createRes := cli.mustPostOK("/api/proposal-creation", map[string]any{
@@ -343,13 +306,6 @@ func TestWebUILiveBinarySmokeContract(t *testing.T) {
 	})
 	if createRes["status"] != "applied" {
 		t.Fatalf("POST /api/proposal-creation expected applied, got %#v", createRes)
-	}
-
-	if r := cli.mustPostOK("/api/logout", map[string]any{}); r["closed"] != true {
-		t.Fatalf("POST /api/logout expected closed=true, got %#v", r)
-	}
-	if r, _ := cli.doRaw(http.MethodGet, "/api/status", map[string]string{"X-EverTrace-Web": "1"}, nil); r.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("expected 401 after logout, got %d", r.StatusCode)
 	}
 }
 
@@ -386,7 +342,9 @@ func TestWebUIDefaultPort18473AndImmediateTeardownOnSignal(t *testing.T) {
 			t.Fatalf("%s port mismatch: port=%d url=%q want 18473", tc.name, wp.port, wp.urlStr)
 		}
 		cli := webuiNewHTTPClient(t, wp)
-		cli.login()
+		if r, _ := cli.doRaw(http.MethodGet, "/api/status", nil, nil); r.StatusCode != http.StatusOK {
+			t.Fatalf("%s /api/status expected 200, got %d", tc.name, r.StatusCode)
+		}
 		if i == 0 {
 			dupCmd := exec.Command(bins.Require(t, "evertrace"), "--config", env.ConfigPath, "--web", "--port", "0")
 			dupCmd.Env = webuiChildEnv(env.HomeDir)

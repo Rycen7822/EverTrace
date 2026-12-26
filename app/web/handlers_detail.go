@@ -13,63 +13,47 @@ import (
 	"evertrace/storage/store"
 )
 
-func (s *Server) handleReadDetail(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasOnlyKeys(payload, "kind", "reference", "frontier", "revision", "surface", "object_kind") {
-		return nil, errInvalidInput()
-	}
-	for _, reqKey := range []string{"kind", "reference", "frontier", "revision", "surface", "object_kind"} {
-		if _, ok := payload[reqKey]; !ok {
-			return nil, errInvalidInput()
-		}
-	}
-	reqFrontier, err := parseFrontier(payload["frontier"], false, false)
+type readDetailReq struct {
+	Kind       string  `json:"kind"`
+	Reference  string  `json:"reference"`
+	Revision   *string `json:"revision,omitempty"`
+	Surface    string  `json:"surface"`
+	ObjectKind string  `json:"object_kind"`
+}
+
+func (s *Server) handleReadDetail(ctx context.Context, raw []byte) (any, error) {
+	req, err := decodeStrictStruct[readDetailReq](raw)
 	if err != nil {
 		return nil, err
 	}
-	surface, ok := payload["surface"].(string)
-	if !ok || (surface != "explorer" && surface != "inbox" && surface != "system") {
+	if req.Surface != "explorer" && req.Surface != "inbox" && req.Surface != "system" {
 		return nil, errInvalidInput()
 	}
-	objKind, ok := payload["object_kind"].(string)
-	if !ok || len(objKind) == 0 || len(objKind) > 64 {
+	if len(req.ObjectKind) == 0 || len(req.ObjectKind) > 64 || !validRef(req.Reference) {
 		return nil, errInvalidInput()
 	}
-	if !validRef(payload["reference"], false) || !validRef(payload["revision"], true) {
+	rev := derefStr(req.Revision)
+	if req.Revision != nil && !validRef(rev) {
 		return nil, errInvalidInput()
 	}
-	ref := payload["reference"].(string)
-	rev, _ := payload["revision"].(string)
-
-	if objKind == "job" || strings.HasPrefix(ref, "runtime:job:") {
+	if req.ObjectKind == "job" || strings.HasPrefix(req.Reference, "runtime:job:") {
 		return nil, errInvalidInput()
 	}
-
-	if surface == "inbox" && objKind == "revision_proposal_revision" {
-		return s.handleReadProposalReviewDetail(ctx, ref, rev, *reqFrontier)
+	if req.Surface == "inbox" && req.ObjectKind == "revision_proposal_revision" {
+		return s.handleReadProposalReviewDetail(ctx, req.Reference, rev)
 	}
-
-	if objKind == "source_receipt" || objKind == "source_observation" {
-		return s.handleReadSourceDetail(ctx, ref, rev, objKind, surface, *reqFrontier)
+	if req.ObjectKind == "source_receipt" || req.ObjectKind == "source_observation" {
+		return s.handleReadSourceDetail(ctx, req.Reference, rev, req.ObjectKind, req.Surface)
 	}
-
-	return s.handleReadObjectDetail(ctx, ref, rev, objKind, surface, *reqFrontier)
+	return s.handleReadObjectDetail(ctx, req.Reference, rev, req.ObjectKind, req.Surface)
 }
 
-func (s *Server) handleReadSourceDetail(
-	ctx context.Context,
-	ref, rev, objKind, surface string,
-	reqFrontier uint64,
-) (any, error) {
+func (s *Server) handleReadSourceDetail(ctx context.Context, ref, rev, objKind, surface string) (any, error) {
 	var (
-		frontier     uint64
-		rec          *store.SourceRecord
-		suppressed   bool
-		catalogDir   string
-		previewText  string
-		sourceRole   string
-		contentTrust string
-		completeness string
-		presentation string
+		frontier   uint64
+		rec        *store.SourceRecord
+		suppressed bool
+		catalogDir string
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
@@ -77,16 +61,13 @@ func (s *Server) handleReadSourceDetail(
 			return err
 		}
 		frontier = uint64(max(meta.SeqCounter, 0))
-		if frontier < reqFrontier {
-			return store.ErrConflict
-		}
 		rec, err = lookupSourceRecord(rx, ref, rev)
 		if err != nil || rec == nil {
 			return err
 		}
-		allowed, aErr := rx.IsSourceRecordReadable(rec)
-		if aErr != nil {
-			return aErr
+		allowed, err := rx.IsSourceRecordReadable(rec)
+		if err != nil {
+			return err
 		}
 		if !allowed {
 			rec = nil
@@ -103,32 +84,21 @@ func (s *Server) handleReadSourceDetail(
 			}
 		}
 		if sessPage, err := rx.ListSourceCatalog(store.SourceCatalogQuery{
-			SourceInstanceID: rec.SourceInstanceID,
-			IncludeSubagents: true,
-			Limit:            2,
+			SourceInstanceID: rec.SourceInstanceID, IncludeSubagents: true, Limit: 2,
 		}); err == nil && len(sessPage.Items) == 1 && sessPage.Items[0].SourceRevision == rec.SourceRevision {
-			if sessPage.Items[0].WorkspaceHint != nil {
-				catalogDir = *sessPage.Items[0].WorkspaceHint
-			}
+			catalogDir = derefStr(sessPage.Items[0].WorkspaceHint)
 		}
 		return nil
 	}); err != nil {
-		if err == store.ErrConflict {
-			return map[string]any{"conflict": true}, nil
-		}
 		return nil, err
 	}
 
 	if rec == nil {
-		htmlStr, err := s.renderTemplate("detail.html", DetailData{Item: nil})
-		if err != nil {
-			return nil, err
-		}
-		return map[string]any{"html": htmlStr, "source_preview": nil, "semantic_text": nil, "selection": nil}, nil
+		return map[string]any{"found": false, "frontier": strconv.FormatUint(frontier, 10), "selection": nil}, nil
 	}
 
-	previewText = s.readSourceRecordText(ctx, *rec, sourcePreviewMaxBytes)
-	presentation = "unavailable"
+	previewText := s.readSourceRecordText(ctx, *rec, sourcePreviewMaxBytes)
+	presentation := "unavailable"
 	if previewText != "" {
 		if int64(len(previewText)) == rec.ProtectedLength && rec.ProtectedLength <= sourcePreviewMaxBytes {
 			presentation = "inline"
@@ -137,471 +107,318 @@ func (s *Server) handleReadSourceDetail(
 		}
 	}
 
-	sourceRole = sourceRoleFromRecord(*rec)
-	contentTrust = "observed"
-	completeness = "complete"
-	var obsMap map[string]any
-	if json.Unmarshal([]byte(rec.ObservationJSON), &obsMap) == nil {
-		if ct, ok := obsMap["content_trust"].(string); ok && ct != "" {
-			contentTrust = ct
-		}
-		if cc, ok := obsMap["completeness"].(string); ok && cc != "" {
-			completeness = cc
-		}
+	var obsMeta struct {
+		ContentTrust string `json:"content_trust"`
+		Completeness string `json:"completeness"`
 	}
+	_ = json.Unmarshal([]byte(rec.ObservationJSON), &obsMeta)
 
 	dirPath := catalogDir
 	if dirPath == "" && previewText != "" {
 		dirPath = ExtractInlineDirectory(previewText, rec.SourceKind, presentation, rec.SourceSessionRef, rec.ProtectedLength)
 	}
-
 	var parsed *JSONLTurnView
-	openRaw := true
 	if previewText != "" {
 		p := ParseHumanJSONL(previewText, false)
 		parsed = &p
-		openRaw = p.IsRaw
-	}
-
-	var evTS, recTS, dispTS *int64
-	if rec.EventTimeUS > 0 {
-		v := rec.EventTimeUS
-		evTS = &v
-		dispTS = &v
-	}
-	if rec.RecordedAtUS > 0 {
-		v := rec.RecordedAtUS
-		recTS = &v
-		if dispTS == nil {
-			dispTS = &v
-		}
 	}
 
 	displayRef := rec.SourceObservationID
 	if objKind == "source_receipt" {
 		displayRef = rec.SourceReceiptID
 	}
-	vm := DetailData{
-		Item: &DetailItemView{
-			StableKey:      displayRef,
-			ObjectRef:      displayRef,
-			RevisionRef:    displayRef,
-			DisplayRef:     displayRef,
-			ExportRef:      displayRef,
-			ObjectKind:     objKind,
-			IsSourceRecord: true,
-			Layer:          MemoryLayer(objKind, ""),
-		},
-		Evidence: &EvidenceDetailView{
-			Parsed:                     parsed,
-			DefaultRetrievalSuppressed: suppressed,
-			PresentationKind:           presentation,
-			OpenRawDetails:             openRaw,
-			ProtectedLength:            rec.ProtectedLength,
-			SourceKind:                 rec.SourceKind,
-			SourceRole:                 sourceRole,
-			ContentTrust:               contentTrust,
-			ObservationRole:            rec.ObservationRole,
-			CaptureCompleteness:        completeness,
-			ArchiveMode:                rec.ArchiveMode,
-		},
-		SourceContext: &SourceContextView{
-			Time: SourceTimeView{
-				EventTimeUS:   evTS,
-				RecordedAtUS:  recTS,
-				DisplayTimeUS: dispTS,
-			},
-			Session:       rec.SourceSessionRef,
-			DirectoryPath: dirPath,
-		},
-	}
-	htmlStr, err := s.renderTemplate("detail.html", vm)
-	if err != nil {
-		return nil, err
-	}
 	var srcPrev any
 	if presentation == "inline" || presentation == "preview" {
 		srcPrev = previewText
 	}
 	return map[string]any{
-		"html":           htmlStr,
+		"found":          true,
+		"frontier":       strconv.FormatUint(frontier, 10),
 		"source_preview": srcPrev,
-		"semantic_text":  nil,
-		"selection": map[string]any{
-			"key":      displayRef,
-			"revision": displayRef,
-			"object":   displayRef,
-			"kind":     objKind,
-			"surface":  surface,
+		"item": map[string]any{
+			"stable_key": displayRef, "object_ref": displayRef, "revision_ref": displayRef,
+			"display_ref": displayRef, "export_ref": displayRef, "object_kind": objKind, "is_source_record": true,
 		},
+		"evidence": map[string]any{
+			"parsed": parsed, "suppressed": suppressed, "presentation": presentation,
+			"protected_length": rec.ProtectedLength, "source_kind": rec.SourceKind,
+			"source_role": sourceRoleFromRecord(*rec), "content_trust": firstNonEmpty(obsMeta.ContentTrust, "observed"),
+			"observation_role": rec.ObservationRole, "completeness": firstNonEmpty(obsMeta.Completeness, "complete"),
+			"archive_mode": rec.ArchiveMode,
+		},
+		"source_context": map[string]any{
+			"event_time_us": rec.EventTimeUS, "recorded_at_us": rec.RecordedAtUS,
+			"session": rec.SourceSessionRef, "directory_path": dirPath,
+		},
+		"selection": detailSelection(displayRef, displayRef, displayRef, objKind, surface),
 	}, nil
 }
 
-type objectDetailResult struct {
-	vm           DetailData
-	semanticText any
-	selection    any
-}
-
 func detailSelection(key, revision, object, kind, surface string) map[string]any {
-	return map[string]any{
-		"key":      key,
-		"revision": revision,
-		"object":   object,
-		"kind":     kind,
-		"surface":  surface,
-	}
+	return map[string]any{"key": key, "revision": revision, "object": object, "kind": kind, "surface": surface}
 }
 
-func (s *Server) handleReadObjectDetail(
-	ctx context.Context,
-	ref, rev, objKind, surface string,
-	reqFrontier uint64,
-) (any, error) {
+func (s *Server) handleReadObjectDetail(ctx context.Context, ref, rev, objKind, surface string) (any, error) {
 	if !isOpenableKind(objKind) {
 		return nil, errInvalidInput()
 	}
-
-	target := rev
-	if target == "" {
-		target = ref
-	}
-
-	var res objectDetailResult
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+	target := firstNonEmpty(rev, ref)
+	var out map[string]any
+	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
 		if err != nil {
 			return err
 		}
 		frontier := uint64(max(meta.SeqCounter, 0))
-		if frontier < reqFrontier {
-			return store.ErrConflict
-		}
-
 		switch objKind {
 		case "atom_revision":
-			res, err = s.readAtomDetailTx(rx, target, objKind, surface, frontier)
+			out, err = s.readAtomDetailTx(rx, target, objKind, surface, frontier)
 		case "procedure_revision":
-			res, err = s.readProcedureDetailTx(rx, target, objKind, surface, frontier)
+			out, err = s.readProcedureDetailTx(rx, target, objKind, surface, frontier)
 		case "core_membership":
-			res, err = readCoreMembershipDetailTx(rx, target, objKind, surface)
+			out, err = readCoreMembershipDetailTx(rx, target, objKind, surface, frontier)
 		case "work_episode":
-			res, err = s.readWorkEpisodeDetailTx(ctx, rx, target, objKind, surface)
+			out, err = s.readWorkEpisodeDetailTx(ctx, rx, target, objKind, surface, frontier)
 		case "semantic_digest":
-			res, err = readSemanticDigestDetailTx(rx, target, objKind, surface)
+			out, err = readSemanticDigestDetailTx(rx, target, objKind, surface, frontier)
 		case "revision_proposal_revision":
-			res, err = readProposalDetailTx(rx, target, objKind, surface)
+			out, err = readProposalDetailTx(rx, target, objKind, surface, frontier)
+		}
+		if err == nil && out == nil {
+			out = map[string]any{"found": false, "frontier": strconv.FormatUint(frontier, 10), "selection": nil}
 		}
 		return err
-	})
-	if err != nil {
-		if err == store.ErrConflict {
-			return map[string]any{"conflict": true}, nil
-		}
+	}); err != nil {
 		return nil, err
 	}
-
-	htmlStr, err := s.renderTemplate("detail.html", res.vm)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]any{
-		"html":           htmlStr,
-		"source_preview": nil,
-		"semantic_text":  res.semanticText,
-		"selection":      res.selection,
-	}, nil
+	return out, nil
 }
 
-func (s *Server) readAtomDetailTx(
-	rx *store.ReadTx,
-	target, objKind, surface string,
-	frontier uint64,
-) (objectDetailResult, error) {
+func (s *Server) readAtomDetailTx(rx *store.ReadTx, target, objKind, surface string, frontier uint64) (map[string]any, error) {
 	row, a, err := lookupAtomByRef(rx, target)
 	if err != nil || a == nil {
-		return objectDetailResult{}, err
+		return nil, err
 	}
-	allowed, err := isModelScopeReadableTx(
-		rx, derefStr(row.RepositoryID), derefStr(row.WorktreeID), derefStr(row.TaskID), a.Scope,
-	)
-	if err != nil || !allowed {
-		return objectDetailResult{}, err
+	if ok, err := isModelScopeReadableTx(rx, derefStr(row.RepositoryID), derefStr(row.WorktreeID), derefStr(row.TaskID), a.Scope); err != nil || !ok {
+		return nil, err
 	}
-	isCur, suppState := row.IsCurrent, derefStr(row.SupportState)
 	vitState, vitReason, vitFade := s.lookupVitality(rx, "atom", a.AtomID.String())
-	if vitReason == "" {
+	if vitReason == "" && vitState == "dormant" {
 		vitReason = "idle_expired"
 	}
-
-	badges := []LabeledBadge{
-		{Label: "性质", Value: string(a.Kind)},
-		{Label: "状态", Value: string(a.LifecycleStatus)},
-	}
-	if a.EpistemicStatus != "" && a.EpistemicStatus != model.EpistemicNotApplicable {
-		badges = append(badges, LabeledBadge{Label: "真值", Value: string(a.EpistemicStatus)})
-	}
-	if suppState != "" {
-		badges = append(badges, LabeledBadge{Label: "支持", Value: suppState})
-	}
-
-	var corr *AtomCorrectionView
-	if surface == "explorer" && isCur && a.LifecycleStatus == model.AtomLifecycleActive &&
-		(a.Scope.Kind == model.ScopeTask || a.Scope.Kind == model.ScopeWorktree || a.Scope.Kind == model.ScopeRepository) {
-		objStr := ""
-		if a.Value.Object != nil {
-			objStr = *a.Value.Object
-		}
-		corr = &AtomCorrectionView{
-			AtomID:     a.AtomID.String(),
-			RevisionID: a.RevisionID.String(),
-			Frontier:   strconv.FormatUint(frontier, 10),
-			RequestID:  newUUIDv7String(),
-			Text:       a.Value.Text,
-			Subject:    a.Value.Subject,
-			Predicate:  a.Value.Predicate,
-			Object:     objStr,
-		}
-	}
-	var wakeAct *ObjectActionView
-	if vitState == "dormant" {
-		wakeAct = &ObjectActionView{Kind: "atom", ID: a.AtomID.String()}
-	}
-
+	canCorrect := surface == "explorer" && row.IsCurrent && a.LifecycleStatus == model.AtomLifecycleActive &&
+		(a.Scope.Kind == model.ScopeTask || a.Scope.Kind == model.ScopeWorktree || a.Scope.Kind == model.ScopeRepository)
 	stableKey := "atom:" + a.AtomID.String()
-	return objectDetailResult{
-		vm: DetailData{
-			Item: &DetailItemView{
-				StableKey:       stableKey,
-				ObjectRef:       a.AtomID.String(),
-				RevisionRef:     a.RevisionID.String(),
-				DisplayRef:      a.RevisionID.String(),
-				ExportRef:       a.AtomID.String(),
-				ObjectKind:      objKind,
-				Layer:           MemoryLayer(objKind, ""),
-				Badges:          badges,
-				VitalityState:   vitState,
-				VitalityFadePct: vitFade,
-				VitalityReason:  vitReason,
-			},
-			Detail: &DetailMetaView{State: "ready"},
-			Semantic: &SemanticContentView{
-				Kind:          "atom",
-				SourceDigests: enrichSourceDigestsTx(rx, a.EvidenceRefs),
-				Atom:          buildAtomContentView(*a, resolveScopeDisplayTx(rx, a.Scope)),
-			},
-			AtomCorrection:           corr,
-			ShowDetailContentButtons: true,
-			ShowRevisionsButton:      true,
-			WakeAction:               wakeAct,
-			ForgetAction:             &ObjectActionView{Kind: "atom", ID: a.AtomID.String()},
+	return map[string]any{
+		"found":         true,
+		"frontier":      strconv.FormatUint(frontier, 10),
+		"semantic_text": a.Value.Text,
+		"item": map[string]any{
+			"stable_key": stableKey, "object_ref": a.AtomID.String(), "revision_ref": a.RevisionID.String(),
+			"display_ref": a.RevisionID.String(), "export_ref": a.AtomID.String(), "object_kind": objKind,
+			"support_state": derefStr(row.SupportState), "is_current": row.IsCurrent,
+			"vitality_state": vitState, "vitality_reason": vitReason, "vitality_fade_pct": vitFade,
 		},
-		semanticText: a.Value.Text,
-		selection:    detailSelection(stableKey, a.RevisionID.String(), a.AtomID.String(), objKind, surface),
+		"detail_kind":    "atom",
+		"atom":           a,
+		"scope_display":  resolveScopeDisplayTx(rx, a.Scope),
+		"source_digests": enrichSourceDigestsTx(rx, a.EvidenceRefs),
+		"can_correct":    canCorrect,
+		"can_wake":       vitState == "dormant",
+		"can_forget":     true,
+		"show_content":   true,
+		"show_revisions": true,
+		"selection":      detailSelection(stableKey, a.RevisionID.String(), a.AtomID.String(), objKind, surface),
 	}, nil
 }
 
-func (s *Server) readProcedureDetailTx(
-	rx *store.ReadTx,
-	target, objKind, surface string,
-	frontier uint64,
-) (objectDetailResult, error) {
+func (s *Server) readProcedureDetailTx(rx *store.ReadTx, target, objKind, surface string, frontier uint64) (map[string]any, error) {
 	row, pr, err := lookupProcedureByRef(rx, target)
 	if err != nil || pr == nil {
-		return objectDetailResult{}, err
+		return nil, err
 	}
-	allowed, err := isModelScopeReadableTx(rx, derefStr(row.RepositoryID), derefStr(row.WorktreeID), "", pr.Draft.Scope)
-	if err != nil || !allowed {
-		return objectDetailResult{}, err
+	if ok, err := isModelScopeReadableTx(rx, derefStr(row.RepositoryID), derefStr(row.WorktreeID), "", pr.Draft.Scope); err != nil || !ok {
+		return nil, err
 	}
-	pubState, suppState, isCur := row.PublicationState, derefStr(row.SupportState), row.IsCurrent
+	pubState := row.PublicationState
 	vitState, vitReason, vitFade := s.lookupVitality(rx, "procedure", pr.ProcedureID.String())
-	if vitReason == "" {
+	if vitReason == "" && vitState == "dormant" {
 		vitReason = "idle_expired"
 	}
-
-	var badges []LabeledBadge
-	if pubState != "" {
-		badges = append(badges, LabeledBadge{Label: "发布", Value: pubState})
-	}
-	if suppState != "" {
-		badges = append(badges, LabeledBadge{Label: "支持", Value: suppState})
-	}
-
-	var suspendAct *SuspendActionView
-	if surface == "explorer" && isCur &&
-		(pubState == "active_probationary" || pubState == "active_stable" || pubState == "review_hold") {
-		suspendAct = &SuspendActionView{
-			RevisionRef: pr.RevisionID.String(),
-			Frontier:    strconv.FormatUint(frontier, 10),
-			RequestID:   newUUIDv7String(),
-		}
-	}
-	var wakeAct *ObjectActionView
-	if vitState == "dormant" {
-		wakeAct = &ObjectActionView{Kind: "procedure", ID: pr.ProcedureID.String()}
-	}
-
+	canSuspend := surface == "explorer" && row.IsCurrent &&
+		(pubState == "active_probationary" || pubState == "active_stable" || pubState == "review_hold")
 	stableKey := "procedure:" + pr.ProcedureID.String()
-	return objectDetailResult{
-		vm: DetailData{
-			Item: &DetailItemView{
-				StableKey:       stableKey,
-				ObjectRef:       pr.ProcedureID.String(),
-				RevisionRef:     pr.RevisionID.String(),
-				DisplayRef:      pr.RevisionID.String(),
-				ExportRef:       pr.ProcedureID.String(),
-				ObjectKind:      objKind,
-				Layer:           MemoryLayer(objKind, ""),
-				Badges:          badges,
-				VitalityState:   vitState,
-				VitalityFadePct: vitFade,
-				VitalityReason:  vitReason,
-			},
-			Detail: &DetailMetaView{State: "ready"},
-			Semantic: &SemanticContentView{
-				Kind:          "procedure",
-				SourceDigests: enrichSourceDigestsTx(rx, pr.Draft.EvidenceRefs),
-				Procedure:     buildProcedureDraftContentView(pr.Draft, resolveScopeDisplayTx(rx, pr.Draft.Scope)),
-			},
-			ShowDetailContentButtons: true,
-			ShowRevisionsButton:      true,
-			SuspendAction:            suspendAct,
-			WakeAction:               wakeAct,
-			ForgetAction:             &ObjectActionView{Kind: "procedure", ID: pr.ProcedureID.String()},
+	return map[string]any{
+		"found":         true,
+		"frontier":      strconv.FormatUint(frontier, 10),
+		"semantic_text": pr.Draft.Summary,
+		"item": map[string]any{
+			"stable_key": stableKey, "object_ref": pr.ProcedureID.String(), "revision_ref": pr.RevisionID.String(),
+			"display_ref": pr.RevisionID.String(), "export_ref": pr.ProcedureID.String(), "object_kind": objKind,
+			"publication_state": pubState, "support_state": derefStr(row.SupportState), "is_current": row.IsCurrent,
+			"vitality_state": vitState, "vitality_reason": vitReason, "vitality_fade_pct": vitFade,
 		},
-		semanticText: pr.Draft.Summary,
-		selection:    detailSelection(stableKey, pr.RevisionID.String(), pr.ProcedureID.String(), objKind, surface),
+		"detail_kind":    "procedure",
+		"procedure":      pr,
+		"scope_display":  resolveScopeDisplayTx(rx, pr.Draft.Scope),
+		"source_digests": enrichSourceDigestsTx(rx, pr.Draft.EvidenceRefs),
+		"can_suspend":    canSuspend,
+		"can_wake":       vitState == "dormant",
+		"can_forget":     true,
+		"show_content":   true,
+		"show_revisions": true,
+		"selection":      detailSelection(stableKey, pr.RevisionID.String(), pr.ProcedureID.String(), objKind, surface),
 	}, nil
 }
 
-func readCoreMembershipDetailTx(rx *store.ReadTx, target, objKind, surface string) (objectDetailResult, error) {
+func readCoreMembershipDetailTx(rx *store.ReadTx, target, objKind, surface string, frontier uint64) (map[string]any, error) {
 	row, cm, err := lookupCoreMembershipByRef(rx, target)
 	if err != nil || cm == nil {
-		return objectDetailResult{}, err
+		return nil, err
 	}
-	allowed, err := rx.IsRepositoryReadable(derefStr(row.RepositoryID))
-	if err != nil || !allowed {
-		return objectDetailResult{}, err
+	if ok, err := rx.IsRepositoryReadable(derefStr(row.RepositoryID)); err != nil || !ok {
+		return nil, err
 	}
-	allowed, err = rx.IsRepositoryReadable(cm.ScopeIdentity.RepositoryID.String())
-	if err != nil || !allowed {
-		return objectDetailResult{}, err
+	if ok, err := rx.IsRepositoryReadable(cm.ScopeIdentity.RepositoryID.String()); err != nil || !ok {
+		return nil, err
 	}
 	stableKey := "core_membership:" + cm.CoreMembershipID.String()
-	return objectDetailResult{
-		vm: DetailData{
-			Item: &DetailItemView{
-				StableKey:   stableKey,
-				ObjectRef:   cm.CoreMembershipID.String(),
-				RevisionRef: cm.MembershipRevisionID.String(),
-				DisplayRef:  cm.MembershipRevisionID.String(),
-				ExportRef:   cm.CoreMembershipID.String(),
-				ObjectKind:  objKind,
-				Layer:       MemoryLayer(objKind, ""),
-			},
-			Detail: &DetailMetaView{State: "ready"},
-			Semantic: &SemanticContentView{
-				Kind:           "core_membership",
-				CoreMembership: buildCoreMembershipContentView(*cm),
-			},
-			ShowDetailContentButtons: true,
-			ShowRevisionsButton:      true,
-			ForgetAction:             &ObjectActionView{Kind: "core_membership", ID: cm.CoreMembershipID.String()},
+	return map[string]any{
+		"found":    true,
+		"frontier": strconv.FormatUint(frontier, 10),
+		"item": map[string]any{
+			"stable_key": stableKey, "object_ref": cm.CoreMembershipID.String(), "revision_ref": cm.MembershipRevisionID.String(),
+			"display_ref": cm.MembershipRevisionID.String(), "export_ref": cm.CoreMembershipID.String(), "object_kind": objKind,
 		},
-		selection: detailSelection(stableKey, cm.MembershipRevisionID.String(), cm.CoreMembershipID.String(), objKind, surface),
+		"detail_kind":     "core_membership",
+		"core_membership": cm,
+		"can_forget":      true,
+		"show_content":    true,
+		"show_revisions":  true,
+		"selection":       detailSelection(stableKey, cm.MembershipRevisionID.String(), cm.CoreMembershipID.String(), objKind, surface),
 	}, nil
 }
 
 func (s *Server) readWorkEpisodeDetailTx(
-	ctx context.Context,
-	rx *store.ReadTx,
-	target, objKind, surface string,
-) (objectDetailResult, error) {
+	ctx context.Context, rx *store.ReadTx, target, objKind, surface string, frontier uint64,
+) (map[string]any, error) {
 	row, ep, err := lookupWorkEpisodeByRef(rx, target)
 	if err != nil || ep == nil {
-		return objectDetailResult{}, err
+		return nil, err
 	}
-	taskID := row.TaskID
-	if taskID == "" {
-		taskID = ep.TaskID.String()
+	if ok, err := rx.IsScopeReadable(
+		derefStr(row.RepositoryID), derefStr(row.WorktreeID), firstNonEmpty(row.TaskID, ep.TaskID.String()),
+	); err != nil || !ok {
+		return nil, err
 	}
-	allowed, err := rx.IsScopeReadable(derefStr(row.RepositoryID), derefStr(row.WorktreeID), taskID)
-	if err != nil || !allowed {
-		return objectDetailResult{}, err
+	var digests []episodeDigestCard
+	for _, dRef := range ep.SemanticDigestRefs[:min(len(ep.SemanticDigestRefs), 4)] {
+		if dRow, d, err := lookupDigestByID(rx, dRef); err == nil && d != nil {
+			if ok, err := isDigestReadableTx(rx, dRow, d); err == nil && ok {
+				digests = append(digests, buildEpisodeDigestCard(*dRow, false))
+			}
+		}
+	}
+	type epTurn struct {
+		ObsRef    string        `json:"obs_ref"`
+		Parsed    JSONLTurnView `json:"parsed"`
+		Truncated bool          `json:"truncated,omitempty"`
+	}
+	var turns []epTurn
+	for _, obsRef := range ep.SourceObservationRefs[:min(len(ep.SourceObservationRefs), 24)] {
+		rec, err := lookupSourceRecord(rx, obsRef.String(), obsRef.String())
+		if err != nil || rec == nil {
+			continue
+		}
+		if ok, err := rx.IsSourceRecordReadable(rec); err != nil || !ok {
+			continue
+		}
+		txt := s.readSourceRecordText(ctx, *rec, 2048)
+		if txt == "" {
+			continue
+		}
+		parsed := ParseHumanJSONL(txt, false)
+		if parsed.IsMeta && parsed.Role == "system" {
+			continue
+		}
+		turns = append(turns, epTurn{
+			ObsRef: obsRef.String(), Parsed: parsed, Truncated: rec.ProtectedLength > int64(len(txt)),
+		})
 	}
 	stableKey := "work_episode:" + ep.RevisionID.String()
-	return objectDetailResult{
-		vm: DetailData{
-			Item: &DetailItemView{
-				StableKey:   stableKey,
-				ObjectRef:   ep.EpisodeID.String(),
-				RevisionRef: ep.RevisionID.String(),
-				DisplayRef:  ep.RevisionID.String(),
-				ExportRef:   ep.EpisodeID.String(),
-				ObjectKind:  objKind,
-				Layer:       MemoryLayer(objKind, ""),
-			},
-			Detail: &DetailMetaView{State: "ready"},
-			Semantic: &SemanticContentView{
-				Kind:        "work_episode",
-				WorkEpisode: s.buildWorkEpisodeContentView(ctx, rx, *ep),
-			},
-			ShowDetailContentButtons: true,
+	return map[string]any{
+		"found":    true,
+		"frontier": strconv.FormatUint(frontier, 10),
+		"item": map[string]any{
+			"stable_key": stableKey, "object_ref": ep.EpisodeID.String(), "revision_ref": ep.RevisionID.String(),
+			"display_ref": ep.RevisionID.String(), "export_ref": ep.EpisodeID.String(), "object_kind": objKind,
 		},
-		selection: detailSelection(stableKey, ep.RevisionID.String(), ep.EpisodeID.String(), objKind, surface),
+		"detail_kind":  "work_episode",
+		"work_episode": ep,
+		"digests":      digests,
+		"turns":        turns,
+		"show_content": true,
+		"selection":    detailSelection(stableKey, ep.RevisionID.String(), ep.EpisodeID.String(), objKind, surface),
 	}, nil
 }
 
-func readSemanticDigestDetailTx(rx *store.ReadTx, target, objKind, surface string) (objectDetailResult, error) {
+type digestDeltaSpec struct {
+	shortTitle string
+	title      string
+	items      []model.SemanticStructuredDelta
+}
+
+func digestDeltaSpecs(app model.SemanticDigestApplication) []digestDeltaSpec {
+	return []digestDeltaSpec{
+		{"决定", "关键决定", app.DecisionDelta},
+		{"未走通", "未走通路径", app.FailedRoutes},
+		{"结果", "产出结果", app.OutcomeDelta},
+		{"未解决", "未解决事项", app.OpenLoops},
+		{"已解决", "已解决事项", app.ResolvedItems},
+		{"进展", "阶段进展", app.ProgressDelta},
+	}
+}
+
+func readSemanticDigestDetailTx(rx *store.ReadTx, target, objKind, surface string, frontier uint64) (map[string]any, error) {
 	row, d, err := lookupDigestByID(rx, target)
 	if err != nil || d == nil {
-		return objectDetailResult{}, err
+		return nil, err
 	}
-	allowed, err := isDigestReadableTx(rx, row, d)
-	if err != nil || !allowed {
-		return objectDetailResult{}, err
+	if ok, err := isDigestReadableTx(rx, row, d); err != nil || !ok {
+		return nil, err
 	}
 	epLabel, epGoal := "", ""
 	if d.EpisodeRevisionID != nil {
-		if _, ep, eErr := lookupWorkEpisodeByRef(rx, d.EpisodeRevisionID.String()); eErr == nil && ep != nil {
-			epLabel = ep.PhaseContract.PhaseLabel
-			epGoal = ep.PhaseContract.LocalGoal
+		if _, ep, err := lookupWorkEpisodeByRef(rx, d.EpisodeRevisionID.String()); err == nil && ep != nil {
+			epLabel, epGoal = ep.PhaseContract.PhaseLabel, ep.PhaseContract.LocalGoal
 		}
 	}
 	id := d.SemanticDigestID.String()
 	stableKey := "semantic_digest:" + id
-	return objectDetailResult{
-		vm: DetailData{
-			Item: &DetailItemView{
-				StableKey:   stableKey,
-				ObjectRef:   id,
-				RevisionRef: id,
-				DisplayRef:  id,
-				ExportRef:   id,
-				ObjectKind:  objKind,
-				Layer:       MemoryLayer(objKind, ""),
-			},
-			Detail: &DetailMetaView{State: "ready"},
-			Semantic: &SemanticContentView{
-				Kind:   "digest",
-				Digest: buildDigestContentView(*d, epLabel, epGoal),
-			},
-			ShowDetailContentButtons: true,
-			ShowRevisionsButton:      true,
+	return map[string]any{
+		"found":    true,
+		"frontier": strconv.FormatUint(frontier, 10),
+		"item": map[string]any{
+			"stable_key": stableKey, "object_ref": id, "revision_ref": id,
+			"display_ref": id, "export_ref": id, "object_kind": objKind,
 		},
-		selection: detailSelection(stableKey, id, id, objKind, surface),
+		"detail_kind":        "digest",
+		"digest":             d,
+		"episode_label":      epLabel,
+		"episode_local_goal": epGoal,
+		"show_content":       true,
+		"show_revisions":     true,
+		"selection":          detailSelection(stableKey, id, id, objKind, surface),
 	}, nil
 }
 
-func readProposalDetailTx(rx *store.ReadTx, target, objKind, surface string) (objectDetailResult, error) {
+func readProposalDetailTx(rx *store.ReadTx, target, objKind, surface string, frontier uint64) (map[string]any, error) {
 	row, p, err := lookupProposalByRef(rx, target)
 	if err != nil || p == nil {
-		return objectDetailResult{}, err
+		return nil, err
 	}
-	allowed, err := isProposalReadableTx(rx, row, p)
-	if err != nil || !allowed {
-		return objectDetailResult{}, err
+	if ok, err := isProposalReadableTx(rx, row, p); err != nil || !ok {
+		return nil, err
 	}
 	scopeDisp := ""
 	if p.Payload.Kind == model.ProposalTargetAtom && p.Payload.Atom != nil && p.Payload.Atom.Draft != nil {
@@ -610,24 +427,21 @@ func readProposalDetailTx(rx *store.ReadTx, target, objKind, surface string) (ob
 		scopeDisp = resolveScopeDisplayTx(rx, p.Payload.Procedure.Draft.Scope)
 	}
 	stableKey := "proposal:" + p.ProposalRevisionID.String()
-	return objectDetailResult{
-		vm: DetailData{
-			Item: &DetailItemView{
-				StableKey:   stableKey,
-				ObjectRef:   p.ProposalID.String(),
-				RevisionRef: p.ProposalRevisionID.String(),
-				DisplayRef:  p.ProposalRevisionID.String(),
-				ExportRef:   p.ProposalID.String(),
-				ObjectKind:  objKind,
-				Layer:       MemoryLayer(objKind, string(p.TargetKind)),
-			},
-			IsProposalDetail:         true,
-			Detail:                   &DetailMetaView{State: "ready"},
-			ProposalHistory:          buildProposalHistoryData(*p, scopeDisp, enrichSourceDigestsTx(rx, p.EvidenceRefs)),
-			ShowDetailContentButtons: true,
-			ShowRevisionsButton:      true,
+	return map[string]any{
+		"found":    true,
+		"frontier": strconv.FormatUint(frontier, 10),
+		"item": map[string]any{
+			"stable_key": stableKey, "object_ref": p.ProposalID.String(), "revision_ref": p.ProposalRevisionID.String(),
+			"display_ref": p.ProposalRevisionID.String(), "export_ref": p.ProposalID.String(), "object_kind": objKind,
+			"target_kind": string(p.TargetKind),
 		},
-		selection: detailSelection(stableKey, p.ProposalRevisionID.String(), p.ProposalID.String(), objKind, surface),
+		"detail_kind":    "proposal_history",
+		"proposal":       p,
+		"scope_display":  scopeDisp,
+		"source_digests": enrichSourceDigestsTx(rx, p.EvidenceRefs),
+		"show_content":   true,
+		"show_revisions": true,
+		"selection":      detailSelection(stableKey, p.ProposalRevisionID.String(), p.ProposalID.String(), objKind, surface),
 	}, nil
 }
 
@@ -638,7 +452,9 @@ func formatFingerprintHex(fp [32]byte) string {
 func formatActionResultJSON(res *governance.ReviewActionResult, err error) (any, error) {
 	if err != nil {
 		var domErr *model.DomainError
-		if isExplicitDomainErr(err, &domErr) {
+		if errors.As(err, &domErr) && (domErr.Code == model.ErrorInvalidInput ||
+			domErr.Code == model.ErrorConflict || domErr.Code == model.ErrorUntrusted ||
+			domErr.Code == model.ErrorNotFound || domErr.Code == model.ErrorMaintenanceMode) {
 			return nil, err
 		}
 		return map[string]any{"status": "unknown"}, nil
@@ -647,20 +463,4 @@ func formatActionResultJSON(res *governance.ReviewActionResult, err error) (any,
 		return map[string]any{"status": "unknown"}, nil
 	}
 	return res, nil
-}
-
-func isExplicitDomainErr(err error, dst **model.DomainError) bool {
-	if err == nil {
-		return false
-	}
-	var domErr *model.DomainError
-	if errors.As(err, &domErr) {
-		*dst = domErr
-		return domErr.Code == model.ErrorInvalidInput ||
-			domErr.Code == model.ErrorConflict ||
-			domErr.Code == model.ErrorUntrusted ||
-			domErr.Code == model.ErrorNotFound ||
-			domErr.Code == model.ErrorMaintenanceMode
-	}
-	return false
 }

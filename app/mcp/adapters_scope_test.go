@@ -18,43 +18,40 @@ import (
 	"evertrace/storage/store"
 )
 
+func seedBasicAtom(
+	tx *store.Tx, atomID model.AtomID, revID model.RevisionID, scopeKind string, repoID, wtID, taskID *string, text string, ts int64,
+) error {
+	return tx.UpsertAtom(store.Atom{
+		RevisionID: revID.String(), AtomID: atomID.String(), IsCurrent: true,
+		Kind: "fact", ScopeKind: scopeKind, RepositoryID: repoID, WorktreeID: wtID, TaskID: taskID,
+		LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
+		Subject: "s", Predicate: "p", Text: text,
+		CreatedAtUS: ts, OccurredAtUS: ts, IngestedAtUS: ts, PayloadJSON: `{"text":` + `"` + text + `"}`,
+	})
+}
+
 func TestLiveReadAuthorizerAndMcpGetCrossRepoIsolation(t *testing.T) {
 	env := newSvcTestEnv(t)
 	ctx := context.Background()
 
-	atomA := model.NewAtomID()
-	revA := model.NewRevisionID()
-	atomB := model.NewAtomID()
-	revB := model.NewRevisionID()
-	atomGlobal := model.NewAtomID()
-	revGlobal := model.NewRevisionID()
+	atomA, revA := model.NewAtomID(), model.NewRevisionID()
+	atomB, revB := model.NewAtomID(), model.NewRevisionID()
+	atomGlobal, revGlobal := model.NewAtomID(), model.NewRevisionID()
 	rA, rB := env.repoA.String(), env.repoB.String()
 
 	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		for _, a := range []store.Atom{
-			{
-				RevisionID: revA.String(), AtomID: atomA.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "repository", RepositoryID: &rA,
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "a", Predicate: "val", Text: "REPO_A_PRIVATE",
-				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"REPO_A_PRIVATE"}`,
-			},
-			{
-				RevisionID: revB.String(), AtomID: atomB.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "repository", RepositoryID: &rB,
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "b", Predicate: "val", Text: "REPO_B_PRIVATE",
-				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"REPO_B_PRIVATE"}`,
-			},
-			{
-				RevisionID: revGlobal.String(), AtomID: atomGlobal.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "global",
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "g", Predicate: "val", Text: "GLOBAL_SHARED",
-				CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, PayloadJSON: `{"text":"GLOBAL_SHARED"}`,
-			},
+		for _, spec := range []struct {
+			aid  model.AtomID
+			rid  model.RevisionID
+			sk   string
+			repo *string
+			text string
+		}{
+			{atomA, revA, "repository", &rA, "REPO_A_PRIVATE"},
+			{atomB, revB, "repository", &rB, "REPO_B_PRIVATE"},
+			{atomGlobal, revGlobal, "global", nil, "GLOBAL_SHARED"},
 		} {
-			if err := tx.UpsertAtom(a); err != nil {
+			if err := seedBasicAtom(tx, spec.aid, spec.rid, spec.sk, spec.repo, nil, nil, spec.text, 100); err != nil {
 				return err
 			}
 		}
@@ -65,56 +62,41 @@ func TestLiveReadAuthorizerAndMcpGetCrossRepoIsolation(t *testing.T) {
 
 	liveAuth := newLiveReadAuthorizer(env.st, env.svc.readAuthority, env.clk.Now)
 	if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		allowSame, err := liveAuth.AuthorizeObject(ctx, rx, &env.repoA, "atom_revision", atomA.String(), revA.String(), &rA)
-		if err != nil || !allowSame {
-			t.Fatalf("same-repo AuthorizeObject must allow: ok=%v err=%v", allowSame, err)
-		}
-		allowCross, err := liveAuth.AuthorizeObject(ctx, rx, &env.repoA, "atom_revision", atomB.String(), revB.String(), &rB)
-		if err != nil || allowCross {
-			t.Fatalf("cross-repo AuthorizeObject must deny: ok=%v err=%v", allowCross, err)
-		}
-		allowGlobal, err := liveAuth.AuthorizeObject(ctx, rx, &env.repoA, "atom_revision", atomGlobal.String(), revGlobal.String(), nil)
-		if err != nil || !allowGlobal {
-			t.Fatalf("global AuthorizeObject on trusted repo must allow: ok=%v err=%v", allowGlobal, err)
+		for _, tc := range []struct {
+			name string
+			aid  model.AtomID
+			rid  model.RevisionID
+			repo *string
+			want bool
+		}{
+			{"same_repo", atomA, revA, &rA, true},
+			{"cross_repo", atomB, revB, &rB, false},
+			{"global", atomGlobal, revGlobal, nil, true},
+		} {
+			ok, err := liveAuth.AuthorizeObject(ctx, rx, &env.repoA, "atom_revision", tc.aid.String(), tc.rid.String(), tc.repo)
+			if err != nil || ok != tc.want {
+				t.Fatalf("AuthorizeObject(%s) = (%v, %v), want %v", tc.name, ok, err, tc.want)
+			}
 		}
 		return nil
 	}); err != nil {
 		t.Fatalf("WithReadTx: %v", err)
 	}
 
-	crossOut, err := env.svc.Handle(ctx, Request{
-		ConnectionID: "conn-get-iso",
-		RequestID:    model.NewRequestID(),
-		Action:       model.McpActionGet,
-		Workspace:    env.repoA.String(),
-		Input:        atomB.String(),
-		ClientCwd:    env.repoAPath,
-	})
-	if err != nil {
-		t.Fatalf("Handle(Get repoB from repoA): %v", err)
-	}
 	totalItems := func(items ipc.McpItems) int {
 		return len(items.NormativeConstraints) + len(items.Procedures) + len(items.Evidence)
 	}
-	if crossOut.Envelope.Status != ipc.McpStatusNotFound ||
-		totalItems(crossOut.Envelope.Items) != 0 ||
-		!slices.Contains(crossOut.Envelope.Warnings, "source_read_restricted") {
-		t.Fatalf("cross-repo MCP Get leaked repoB: %+v", crossOut.Envelope)
-	}
-
-	globOut, err := env.svc.Handle(ctx, Request{
-		ConnectionID: "conn-get-iso",
-		RequestID:    model.NewRequestID(),
-		Action:       model.McpActionGet,
-		Workspace:    env.repoA.String(),
-		Input:        atomGlobal.String(),
-		ClientCwd:    env.repoAPath,
+	crossOut := env.mustHandle(Request{
+		ConnectionID: "conn-get-iso", Action: model.McpActionGet, Workspace: env.repoA.String(), Input: atomB.String(), ClientCwd: env.repoAPath,
 	})
-	if err != nil {
-		t.Fatalf("Handle(Get global from repoA): %v", err)
+	if crossOut.Status != ipc.McpStatusNotFound || totalItems(crossOut.Items) != 0 || !slices.Contains(crossOut.Warnings, "source_read_restricted") {
+		t.Fatalf("cross-repo MCP Get leaked repoB: %+v", crossOut)
 	}
-	if globOut.Envelope.Status != ipc.McpStatusOk || totalItems(globOut.Envelope.Items) != 1 {
-		t.Fatalf("global MCP Get on trusted repoA must succeed, got %+v", globOut.Envelope)
+	globOut := env.mustHandle(Request{
+		ConnectionID: "conn-get-iso", Action: model.McpActionGet, Workspace: env.repoA.String(), Input: atomGlobal.String(), ClientCwd: env.repoAPath,
+	})
+	if globOut.Status != ipc.McpStatusOk || totalItems(globOut.Items) != 1 {
+		t.Fatalf("global MCP Get on trusted repoA must succeed, got %+v", globOut)
 	}
 }
 
@@ -127,108 +109,63 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 	if err != nil {
 		t.Fatalf("forgetting.New: %v", err)
 	}
-	procSvc := procedure.NewService(
-		env.st,
-		procedure.WithIncludeProbationary(true),
-	)
+	procSvc := procedure.NewService(env.st, procedure.WithIncludeProbationary(true))
 	mcpSvc, err := NewService(ServiceConfig{
-		Store:         env.st,
-		Bindings:      env.bindings,
-		DeviceKey:     env.key,
-		ReadAuthority: env.svc.readAuthority,
-		Procedure:     procSvc,
-		Vitality:      fgEngine,
-		Clock:         env.clk.Now,
+		Store: env.st, Bindings: env.bindings, DeviceKey: env.key, ReadAuthority: env.svc.readAuthority,
+		Procedure: procSvc, Vitality: fgEngine, Clock: env.clk.Now,
 	})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
 
-	rA, wA := env.repoA.String(), env.wtA.String()
-	rB, wB := env.repoB.String(), env.wtB.String()
+	rA, wA, rB, wB := env.repoA.String(), env.wtA.String(), env.repoB.String(), env.wtB.String()
 	sdigID := "sdig:" + model.NewRevisionID().String()[4:]
 	var obsDigest [32]byte
 	obsDigest[0] = 0x55
 	sharedObs := model.SourceObservationIDFromDigest(obsDigest).String()
 
-	procActive := model.NewProcedureID()
-	revActive := model.NewRevisionID()
-	procDeleted := model.NewProcedureID()
-	revDeleted := model.NewRevisionID()
-	procSuppressed := model.NewProcedureID()
-	revSuppressed := model.NewRevisionID()
-	procCrossRepo := model.NewProcedureID()
-	revCrossRepo := model.NewRevisionID()
+	procActive, revActive := model.NewProcedureID(), model.NewRevisionID()
+	procDeleted, revDeleted := model.NewProcedureID(), model.NewRevisionID()
+	procSuppressed, revSuppressed := model.NewProcedureID(), model.NewRevisionID()
+	procCrossRepo, revCrossRepo := model.NewProcedureID(), model.NewRevisionID()
 
-	seedProc := func(
-		tx *store.Tx,
-		pid model.ProcedureID,
-		rid model.RevisionID,
-		scopeRepo model.RepositoryID,
-		rPtr, wPtr *string,
-		title string,
+	seedBridgeProc := func(
+		tx *store.Tx, pid model.ProcedureID, rid model.RevisionID, scopeRepo model.RepositoryID, rPtr, wPtr *string, title string,
 	) error {
 		draft := model.ProcedureDraft{
-			Scope:              model.RepositoryScope(scopeRepo),
-			Title:              title,
-			Summary:            "Runbook " + title,
-			Kind:               model.ProcedureKindWorkflow,
-			When:               model.ProcedureWhen{Stage: "implement"},
-			ConditionIRVersion: 1,
-			ApplicabilityExpr:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
-			AvoidExpr:          model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
-			CompletionExpr:     model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
-			Actions:            model.ProcedureActions{Stages: codec.NonNilSlice[string]{"step 1"}},
+			Scope: model.RepositoryScope(scopeRepo), Title: title, Summary: "Runbook " + title,
+			Kind: model.ProcedureKindWorkflow, When: model.ProcedureWhen{Stage: "implement"}, ConditionIRVersion: 1,
+			ApplicabilityExpr: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+			AvoidExpr:         model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+			CompletionExpr:    model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+			Actions:           model.ProcedureActions{Stages: codec.NonNilSlice[string]{"step 1"}},
 			Done: model.ProcedureDone{
-				Success: codec.NonNilSlice[string]{"ok"},
-				Abort:   codec.NonNilSlice[string]{"abort"},
-				Verify:  codec.NonNilSlice[string]{"verify"},
+				Success: codec.NonNilSlice[string]{"ok"}, Abort: codec.NonNilSlice[string]{"abort"}, Verify: codec.NonNilSlice[string]{"verify"},
 			},
 			EvidenceRefs: codec.NonNilSlice[string]{sdigID, sharedObs},
 		}
-		revObj := model.ProcedureRevision{
-			ProcedureID:        pid,
-			RevisionID:         rid,
-			RevisionGeneration: 1,
-			Draft:              draft,
-			SourceWatermark:    1,
-			CreatedAtUS:        nowUS,
-		}
-		b, err := json.Marshal(revObj)
+		b, err := json.Marshal(model.ProcedureRevision{
+			ProcedureID: pid, RevisionID: rid, RevisionGeneration: 1, Draft: draft, SourceWatermark: 1, CreatedAtUS: nowUS,
+		})
 		if err != nil {
 			return err
 		}
 		return tx.UpsertProcedure(store.Procedure{
-			RevisionID:       rid.String(),
-			ProcedureID:      pid.String(),
-			IsCurrent:        true,
-			ScopeKind:        "repository",
-			RepositoryID:     rPtr,
-			WorktreeID:       wPtr,
-			PublicationState: "active_stable",
-			Title:            title,
-			Summary:          draft.Summary,
-			CreatedAtUS:      nowUS,
-			OccurredAtUS:     nowUS,
-			IngestedAtUS:     nowUS,
-			PayloadJSON:      string(b),
+			RevisionID: rid.String(), ProcedureID: pid.String(), IsCurrent: true,
+			ScopeKind: "repository", RepositoryID: rPtr, WorktreeID: wPtr, PublicationState: "active_stable",
+			Title: title, Summary: draft.Summary, CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: string(b),
 		})
 	}
 
 	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		sdigObj := model.SemanticDigest{
-			SemanticDigestID:   model.SemanticDigestID(sdigID),
-			RepositoryID:       &env.repoA,
-			CreatedAtUS:        nowUS,
-			Status:             model.DigestStatusDeterministicOnly,
-			SelectedDirectRefs: codec.NonNilSlice[string]{sharedObs},
-		}
-		sdigJSON, _ := json.Marshal(sdigObj)
+		sdigJSON, _ := json.Marshal(model.SemanticDigest{
+			SemanticDigestID: model.SemanticDigestID(sdigID), RepositoryID: &env.repoA, CreatedAtUS: nowUS,
+			Status: model.DigestStatusDeterministicOnly, SelectedDirectRefs: codec.NonNilSlice[string]{sharedObs},
+		})
 		if err := tx.UpsertSemanticDigest(store.SemanticDigest{
 			SemanticDigestID: sdigID, Status: "current", TriggerKind: "episode_closed",
 			FromWatermark: 1, ToWatermark: 2, RepositoryID: &rA, WorktreeID: &wA,
-			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
-			PayloadJSON: string(sdigJSON),
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: string(sdigJSON),
 		}); err != nil {
 			return err
 		}
@@ -236,35 +173,36 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 		ctObs, ccComp := string(model.ContentTrustObserved), string(model.CaptureCompletenessComplete)
 		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
 			DocID: sdigID, RowVariant: "object", CandidateID: &sdigID, SourceRef: &sdigID,
-			ObjectKind: &sdKind, Currentness: &cur, Lifecycle: &life,
-			InstructionAuthority: "none", ContentTrust: &ctObs, CaptureCompleteness: &ccComp,
-			RepositoryID: &rA, WorktreeID: &wA, EventTimeUS: nowUS, RecordedAtUS: nowUS,
-			Text: "bridge_guard_unique_digest_token",
+			ObjectKind: &sdKind, Currentness: &cur, Lifecycle: &life, InstructionAuthority: "none",
+			ContentTrust: &ctObs, CaptureCompleteness: &ccComp, RepositoryID: &rA, WorktreeID: &wA,
+			EventTimeUS: nowUS, RecordedAtUS: nowUS, Text: "bridge_guard_unique_digest_token",
 		}); err != nil {
 			return err
 		}
-
-		if err := seedProc(tx, procActive, revActive, env.repoA, &rA, &wA, "ACTIVE_REPOA_PROC"); err != nil {
-			return err
+		for _, p := range []struct {
+			pid   model.ProcedureID
+			rid   model.RevisionID
+			repo  model.RepositoryID
+			rPtr  *string
+			wPtr  *string
+			title string
+		}{
+			{procActive, revActive, env.repoA, &rA, &wA, "ACTIVE_REPOA_PROC"},
+			{procDeleted, revDeleted, env.repoA, &rA, &wA, "DELETED_REPOA_PROC"},
+			{procSuppressed, revSuppressed, env.repoA, &rA, &wA, "SUPPRESSED_REPOA_PROC"},
+			{procCrossRepo, revCrossRepo, env.repoB, &rB, &wB, "CROSS_REPOB_PROC"},
+		} {
+			if err := seedBridgeProc(tx, p.pid, p.rid, p.repo, p.rPtr, p.wPtr, p.title); err != nil {
+				return err
+			}
 		}
-		if err := seedProc(tx, procDeleted, revDeleted, env.repoA, &rA, &wA, "DELETED_REPOA_PROC"); err != nil {
-			return err
-		}
-		if err := seedProc(tx, procSuppressed, revSuppressed, env.repoA, &rA, &wA, "SUPPRESSED_REPOA_PROC"); err != nil {
-			return err
-		}
-		if err := seedProc(tx, procCrossRepo, revCrossRepo, env.repoB, &rB, &wB, "CROSS_REPOB_PROC"); err != nil {
-			return err
-		}
-
 		delStmt, _, err := tx.Conn().Prepare(`
 			INSERT INTO object_deletions (
 				target_kind, target_id, phase, deletion_generation, purge_job_id,
 				semantic_kind_hash, canonical_payload_hash, scope_identity_hash,
 				source_derivation_guard_hash, exact_revision_ids_json,
 				recorded_at_us, updated_seq, payload_json
-			) VALUES ('procedure', ?, 'purged', 1, 'job:del-proc', 'h1', 'h2', 'h3', 'h4', '[]', ?, ?, '{}')
-		`)
+			) VALUES ('procedure', ?, 'purged', 1, 'job:del-proc', 'h1', 'h2', 'h3', 'h4', '[]', ?, ?, '{}')`)
 		if err != nil {
 			return err
 		}
@@ -276,10 +214,7 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 		if eErr != nil {
 			return eErr
 		}
-
-		supStmt, _, err := tx.Conn().Prepare(
-			`INSERT INTO suppression_hashes (ref_hash, target_kind, target_id) VALUES (?, 'procedure', ?)`,
-		)
+		supStmt, _, err := tx.Conn().Prepare(`INSERT INTO suppression_hashes (ref_hash, target_kind, target_id) VALUES (?, 'procedure', ?)`)
 		if err != nil {
 			return err
 		}
@@ -292,71 +227,41 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 		t.Fatalf("seed bridge guard fixture: %v", err)
 	}
 
-	outActive, err := mcpSvc.Handle(ctx, Request{
-		ConnectionID: "conn-bridge-guard",
-		RequestID:    model.NewRequestID(),
-		Action:       model.McpActionSearch,
-		Workspace:    env.repoA.String(),
-		Input:        "bridge_guard_unique_digest_token",
-		ClientCwd:    env.repoAPath,
-	})
-	if err != nil {
-		t.Fatalf("Handle active bridge search: %v", err)
+	req := Request{
+		ConnectionID: "conn-bridge-guard", RequestID: model.NewRequestID(), Action: model.McpActionSearch,
+		Workspace: env.repoA.String(), Input: "bridge_guard_unique_digest_token", ClientCwd: env.repoAPath,
 	}
-	if len(outActive.Envelope.Items.Procedures) != 1 ||
-		outActive.Envelope.Items.Procedures[0].ObjectRef == nil ||
-		*outActive.Envelope.Items.Procedures[0].ObjectRef != procActive.String() {
-		t.Fatalf("expected only procActive bridged, got %+v", outActive.Envelope.Items.Procedures)
+	outActive, err := mcpSvc.Handle(ctx, req)
+	if err != nil || len(outActive.Envelope.Items.Procedures) != 1 || *outActive.Envelope.Items.Procedures[0].ObjectRef != procActive.String() {
+		t.Fatalf("expected only procActive bridged, got %+v err=%v", outActive, err)
 	}
 
 	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		reason := "idle_expired"
 		return tx.UpsertMemoryVitality(store.MemoryVitality{
-			ObjectKind:        "procedure",
-			ObjectID:          procActive.String(),
-			State:             "dormant",
-			DormantAtUS:       &nowUS,
-			DormantReason:     &reason,
-			FadeMultiplierBPS: 2500,
-			UpdatedAtUS:       nowUS,
+			ObjectKind: "procedure", ObjectID: procActive.String(), State: "dormant",
+			DormantAtUS: &nowUS, DormantReason: &reason, FadeMultiplierBPS: 2500, UpdatedAtUS: nowUS,
 		})
 	}); err != nil {
 		t.Fatalf("mark procActive dormant: %v", err)
 	}
-
-	outDormant, err := mcpSvc.Handle(ctx, Request{
-		ConnectionID: "conn-bridge-guard",
-		RequestID:    model.NewRequestID(),
-		Action:       model.McpActionSearch,
-		Workspace:    env.repoA.String(),
-		Input:        "bridge_guard_unique_digest_token",
-		ClientCwd:    env.repoAPath,
-	})
-	if err != nil {
-		t.Fatalf("Handle dormant bridge search: %v", err)
-	}
-	if len(outDormant.Envelope.Items.Procedures) != 0 {
-		t.Fatalf("dormant/deleted/suppressed/cross-repo procedure leaked via bridge: %+v",
-			outDormant.Envelope.Items.Procedures)
+	req.RequestID = model.NewRequestID()
+	if outDormant, err := mcpSvc.Handle(ctx, req); err != nil || len(outDormant.Envelope.Items.Procedures) != 0 {
+		t.Fatalf("dormant/deleted/suppressed/cross-repo procedure leaked via bridge: %+v err=%v", outDormant, err)
 	}
 
-	adapter := &procedureRouterAdapter{
-		procSvc:            procSvc,
-		fallbackWorktreeID: &env.wtA,
-	}
+	adapter := &procedureRouterAdapter{procSvc: procSvc, fallbackWorktreeID: &env.wtA}
 	if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		refs := map[string]struct{}{sdigID: {}, sharedObs: {}}
-		gotEmpty, err := adapter.BridgeFromDigests(ctx, rx, map[string]struct{}{}, refs, 4)
-		if err != nil || len(gotEmpty) != 0 {
-			t.Fatalf("empty authRevs must fail closed, got %v err=%v", gotEmpty, err)
+		if got, err := adapter.BridgeFromDigests(ctx, rx, map[string]struct{}{}, refs, 4); err != nil || len(got) != 0 {
+			t.Fatalf("empty authRevs must fail closed, got %v err=%v", got, err)
 		}
 		gotFast, err := adapter.BridgeFromDigests(ctx, rx, map[string]struct{}{revActive.String(): {}}, refs, 4)
 		if err != nil || len(gotFast) != 1 || gotFast[0] != revActive.String() {
 			t.Fatalf("non-empty authRevs fast path = %v err=%v, want [%s]", gotFast, err, revActive)
 		}
-		gotNil, err := adapter.BridgeFromDigests(ctx, rx, nil, refs, 4)
-		if err != nil || len(gotNil) != 0 {
-			t.Fatalf("nil authRevs must fail closed, got %v err=%v", gotNil, err)
+		if got, err := adapter.BridgeFromDigests(ctx, rx, nil, refs, 4); err != nil || len(got) != 0 {
+			t.Fatalf("nil authRevs must fail closed, got %v err=%v", got, err)
 		}
 		return nil
 	}); err != nil {
@@ -369,43 +274,28 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 	ctx := context.Background()
 	nowUS := env.clk.Now().UnixMicro()
 
-	repoDisabled := model.NewRepositoryID()
-	wtDisabled := model.NewWorktreeID()
+	repoDisabled, wtDisabled := model.NewRepositoryID(), model.NewWorktreeID()
 	disPath := filepath.Join(filepath.Dir(env.repoAPath), "repo-disabled")
 	if err := os.MkdirAll(disPath, 0o700); err != nil {
 		t.Fatalf("mkdir repo-disabled: %v", err)
 	}
 
-	taskPayload := model.NewTaskID()
-	taskWorkstream := model.NewTaskID()
-	taskEpisode := model.NewTaskID()
-	taskBinding := model.NewTaskID()
-	taskB := model.NewTaskID()
+	taskPayload, taskWorkstream := model.NewTaskID(), model.NewTaskID()
+	taskEpisode, taskBinding, taskB := model.NewTaskID(), model.NewTaskID(), model.NewTaskID()
+	rDis, wDis, rB, wB, wA := repoDisabled.String(), wtDisabled.String(), env.repoB.String(), env.wtB.String(), env.wtA.String()
+	tPay, tWs, tEp, tBnd, tB := taskPayload.String(), taskWorkstream.String(), taskEpisode.String(), taskBinding.String(), taskB.String()
 
-	rDis, wDis := repoDisabled.String(), wtDisabled.String()
-	rB, wB, wA := env.repoB.String(), env.wtB.String(), env.wtA.String()
-	tPay, tWs, tEp := taskPayload.String(), taskWorkstream.String(), taskEpisode.String()
-	tBnd, tB := taskBinding.String(), taskB.String()
-
-	atomPay := model.NewAtomID()
-	revPay := model.NewRevisionID()
-	atomWtDis := model.NewAtomID()
-	revWtDis := model.NewRevisionID()
-	atomTaskB := model.NewAtomID()
-	revTaskB := model.NewRevisionID()
-	atomWtB := model.NewAtomID()
-	revWtB := model.NewRevisionID()
-	atomWtA := model.NewAtomID()
-	revWtA := model.NewRevisionID()
-	atomGlobal := model.NewAtomID()
-	revGlobal := model.NewRevisionID()
+	atomPay, revPay := model.NewAtomID(), model.NewRevisionID()
+	atomWtDis, revWtDis := model.NewAtomID(), model.NewRevisionID()
+	atomTaskB, revTaskB := model.NewAtomID(), model.NewRevisionID()
+	atomWtB, revWtB := model.NewAtomID(), model.NewRevisionID()
+	atomWtA, revWtA := model.NewAtomID(), model.NewRevisionID()
+	atomGlobal, revGlobal := model.NewAtomID(), model.NewRevisionID()
 
 	type docSpec struct {
-		candID string
-		srcRef string
-		wtID   *string
-		taskID *string
-		text   string
+		candID, srcRef string
+		wtID, taskID   *string
+		text           string
 	}
 	specs := []docSpec{
 		{revPay.String(), atomPay.String(), nil, &tPay, "live_nullrepo_canary SECRET_PAYLOAD"},
@@ -421,34 +311,25 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 
 	if err := env.st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		if err := tx.UpsertRepository(store.Repository{
-			RepositoryID: rDis, RepositoryRevision: 1,
-			CommonDirDev: 1, CommonDirIno: 9999, CurrentPath: disPath,
-			UserDisabled: true, TrustRevoked: false, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			RepositoryID: rDis, RepositoryRevision: 1, CommonDirDev: 1, CommonDirIno: 9999,
+			CurrentPath: disPath, UserDisabled: true, RecordedAtUS: nowUS, PayloadJSON: `{}`,
 		}); err != nil {
 			return err
 		}
 		if err := tx.UpsertWorktree(store.Worktree{
-			WorktreeID: wDis, WorktreeRevision: 1, IsCurrent: true,
-			RepositoryID: rDis, Kind: "main", Lifecycle: "active",
-			CurrentPath: &disPath, RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			WorktreeID: wDis, WorktreeRevision: 1, IsCurrent: true, RepositoryID: rDis,
+			Kind: "main", Lifecycle: "active", CurrentPath: &disPath, RecordedAtUS: nowUS, PayloadJSON: `{}`,
 		}); err != nil {
 			return err
 		}
-		if err := tx.UpsertTask(store.Task{
-			TaskID: tPay, RevisionID: model.NewRevisionID().String(), IsCurrent: true,
-			Lifecycle: "active", CanonicalGoal: "disabled payload task",
-			OccurredAtUS: nowUS, IngestedAtUS: nowUS,
-			PayloadJSON: `{"scope_memberships":[{"repository_instance_id":"` + rDis + `"}]}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertTask(store.Task{
-			TaskID: tB, RevisionID: model.NewRevisionID().String(), IsCurrent: true,
-			Lifecycle: "active", CanonicalGoal: "repoB task",
-			OccurredAtUS: nowUS, IngestedAtUS: nowUS,
-			PayloadJSON: `{"scope_memberships":[{"repository_instance_id":"` + rB + `"}]}`,
-		}); err != nil {
-			return err
+		for _, ts := range []struct{ id, goal, repo string }{{tPay, "disabled payload task", rDis}, {tB, "repoB task", rB}} {
+			if err := tx.UpsertTask(store.Task{
+				TaskID: ts.id, RevisionID: model.NewRevisionID().String(), IsCurrent: true, Lifecycle: "active",
+				CanonicalGoal: ts.goal, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
+				PayloadJSON: `{"scope_memberships":[{"repository_instance_id":"` + ts.repo + `"}]}`,
+			}); err != nil {
+				return err
+			}
 		}
 		if err := tx.UpsertWorkstream(store.Workstream{
 			WorkstreamID: model.NewWorkstreamID().String(), RevisionID: model.NewRevisionID().String(),
@@ -472,64 +353,31 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-
-		for _, a := range []store.Atom{
-			{
-				RevisionID: revPay.String(), AtomID: atomPay.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "task", TaskID: &tPay,
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "s", Predicate: "p", Text: "SECRET_PAYLOAD",
-				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"SECRET_PAYLOAD"}`,
-			},
-			{
-				RevisionID: revWtDis.String(), AtomID: atomWtDis.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "worktree", WorktreeID: &wDis,
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "s", Predicate: "p", Text: "SECRET_WT_DISABLED",
-				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"SECRET_WT_DISABLED"}`,
-			},
-			{
-				RevisionID: revTaskB.String(), AtomID: atomTaskB.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "task", TaskID: &tB,
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "s", Predicate: "p", Text: "REPOB_TASK_ONLY",
-				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"REPOB_TASK_ONLY"}`,
-			},
-			{
-				RevisionID: revWtB.String(), AtomID: atomWtB.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "worktree", WorktreeID: &wB,
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "s", Predicate: "p", Text: "REPOB_WT_ONLY",
-				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"REPOB_WT_ONLY"}`,
-			},
-			{
-				RevisionID: revWtA.String(), AtomID: atomWtA.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "worktree", WorktreeID: &wA,
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "s", Predicate: "p", Text: "REPOA_WT_ONLY",
-				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"REPOA_WT_ONLY"}`,
-			},
-			{
-				RevisionID: revGlobal.String(), AtomID: atomGlobal.String(), IsCurrent: true,
-				Kind: "fact", ScopeKind: "global",
-				LifecycleStatus: "active", EpistemicStatus: "supported", Authority: "user_explicit",
-				Subject: "s", Predicate: "p", Text: "GLOBAL_OK",
-				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"GLOBAL_OK"}`,
-			},
+		for _, a := range []struct {
+			aid    model.AtomID
+			rid    model.RevisionID
+			sk     string
+			wt, tk *string
+			text   string
+		}{
+			{atomPay, revPay, "task", nil, &tPay, "SECRET_PAYLOAD"},
+			{atomWtDis, revWtDis, "worktree", &wDis, nil, "SECRET_WT_DISABLED"},
+			{atomTaskB, revTaskB, "task", nil, &tB, "REPOB_TASK_ONLY"},
+			{atomWtB, revWtB, "worktree", &wB, nil, "REPOB_WT_ONLY"},
+			{atomWtA, revWtA, "worktree", &wA, nil, "REPOA_WT_ONLY"},
+			{atomGlobal, revGlobal, "global", nil, nil, "GLOBAL_OK"},
 		} {
-			if err := tx.UpsertAtom(a); err != nil {
+			if err := seedBasicAtom(tx, a.aid, a.rid, a.sk, nil, a.wt, a.tk, a.text, nowUS); err != nil {
 				return err
 			}
 		}
-
 		kind, cur, life := "atom_revision", "current", "active"
 		for _, sp := range specs {
 			cID, sRef := sp.candID, sp.srcRef
 			if _, err := tx.UpsertSearchDoc(store.SearchDoc{
-				DocID: cID, RowVariant: "object", CandidateID: &cID, SourceRef: &sRef,
-				ObjectKind: &kind, Currentness: &cur, Lifecycle: &life,
-				InstructionAuthority: "none", WorktreeID: sp.wtID, TaskID: sp.taskID,
-				EventTimeUS: nowUS, RecordedAtUS: nowUS, Text: sp.text,
+				DocID: cID, RowVariant: "object", CandidateID: &cID, SourceRef: &sRef, ObjectKind: &kind,
+				Currentness: &cur, Lifecycle: &life, InstructionAuthority: "none",
+				WorktreeID: sp.wtID, TaskID: sp.taskID, EventTimeUS: nowUS, RecordedAtUS: nowUS, Text: sp.text,
 			}); err != nil {
 				return err
 			}
@@ -544,41 +392,29 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 		cands := make([]search.SearchCandidate, 0, len(specs))
 		for _, sp := range specs {
 			cands = append(cands, search.SearchCandidate{
-				CandidateID: sp.candID,
-				DocID:       sp.candID,
-				SourceRef:   sp.srcRef,
-				RowVariant:  search.CandidateObject,
-				ObjectKind:  "atom_revision",
-				Text:        sp.text,
+				CandidateID: sp.candID, DocID: sp.candID, SourceRef: sp.srcRef,
+				RowVariant: search.CandidateObject, ObjectKind: "atom_revision", Text: sp.text,
 			})
 		}
 
 		allowNil, blkNil, err := liveAuth.AuthorizeCandidates(ctx, rx, nil, cands)
-		if err != nil {
-			return err
+		if err != nil || len(blkNil) != 5 || len(allowNil) != 4 {
+			t.Fatalf("AuthorizeCandidates(nil) allow=%d blk=%d err=%v, want 4/5", len(allowNil), len(blkNil), err)
 		}
 		for _, c := range allowNil {
 			if strings.Contains(c.Text, "SECRET_") {
-				t.Fatalf("liveReadAuthorizer.AuthorizeCandidates(nil) leaked disabled doc: %+v", c)
+				t.Fatalf("AuthorizeCandidates(nil) leaked disabled doc: %+v", c)
 			}
-		}
-		if len(blkNil) != 5 || len(allowNil) != 4 {
-			t.Fatalf("expected 5 blocked and 4 allowed under nil repoCtx, got blk=%d allow=%d",
-				len(blkNil), len(allowNil))
 		}
 
 		allowA, blkA, err := liveAuth.AuthorizeCandidates(ctx, rx, &env.repoA, cands)
-		if err != nil {
-			return err
+		if err != nil || len(allowA) != 2 || len(blkA) != 7 {
+			t.Fatalf("AuthorizeCandidates(repoA) allow=%d blk=%d err=%v, want 2/7", len(allowA), len(blkA), err)
 		}
 		for _, c := range allowA {
 			if strings.Contains(c.Text, "SECRET_") || strings.Contains(c.Text, "REPOB_") {
-				t.Fatalf("liveReadAuthorizer.AuthorizeCandidates(repoA) leaked doc: %+v", c)
+				t.Fatalf("AuthorizeCandidates(repoA) leaked doc: %+v", c)
 			}
-		}
-		if len(allowA) != 2 || len(blkA) != 7 {
-			t.Fatalf("expected 2 allowed (wtA + global) and 7 blocked under repoA, got allow=%d blk=%d",
-				len(allowA), len(blkA))
 		}
 
 		for _, tc := range []struct {
@@ -586,33 +422,25 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 			repoCtx *model.RepositoryID
 			objID   string
 			revID   string
+			want    bool
 		}{
-			{"disabled_task_unbound", nil, atomPay.String(), revPay.String()},
-			{"disabled_wt_unbound", nil, atomWtDis.String(), revWtDis.String()},
-			{"repoB_task_from_repoA", &env.repoA, atomTaskB.String(), revTaskB.String()},
-			{"repoB_wt_from_repoA", &env.repoA, atomWtB.String(), revWtB.String()},
+			{"disabled_task_unbound", nil, atomPay.String(), revPay.String(), false},
+			{"disabled_wt_unbound", nil, atomWtDis.String(), revWtDis.String(), false},
+			{"repoB_task_from_repoA", &env.repoA, atomTaskB.String(), revTaskB.String(), false},
+			{"repoB_wt_from_repoA", &env.repoA, atomWtB.String(), revWtB.String(), false},
+			{"wtA_on_repoA", &env.repoA, atomWtA.String(), revWtA.String(), true},
+			{"global_on_repoA", &env.repoA, atomGlobal.String(), revGlobal.String(), true},
 		} {
 			ok, aErr := liveAuth.AuthorizeObject(ctx, rx, tc.repoCtx, "atom_revision", tc.objID, tc.revID, nil)
-			if aErr != nil || ok {
-				t.Fatalf("liveReadAuthorizer.AuthorizeObject(%s) must deny: ok=%v err=%v", tc.name, ok, aErr)
+			if aErr != nil || ok != tc.want {
+				t.Fatalf("AuthorizeObject(%s) = (%v, %v), want %v", tc.name, ok, aErr, tc.want)
 			}
 		}
-		okWtA, err := liveAuth.AuthorizeObject(ctx, rx, &env.repoA, "atom_revision", atomWtA.String(), revWtA.String(), nil)
-		if err != nil || !okWtA {
-			t.Fatalf("liveReadAuthorizer.AuthorizeObject(wtA on repoA) must allow: ok=%v err=%v", okWtA, err)
+		if ok, err := liveAuth.CanAccessScopeInTx(ctx, rx, model.TaskScope(taskPayload)); err != nil || ok {
+			t.Fatalf("CanAccessScopeInTx(disabled task) must deny: ok=%v err=%v", ok, err)
 		}
-		okGlob, err := liveAuth.AuthorizeObject(ctx, rx, &env.repoA, "atom_revision", atomGlobal.String(), revGlobal.String(), nil)
-		if err != nil || !okGlob {
-			t.Fatalf("liveReadAuthorizer.AuthorizeObject(global on repoA) must allow: ok=%v err=%v", okGlob, err)
-		}
-
-		scopeDisOK, err := liveAuth.CanAccessScopeInTx(ctx, rx, model.TaskScope(taskPayload))
-		if err != nil || scopeDisOK {
-			t.Fatalf("CanAccessScopeInTx(disabled task) must deny: ok=%v err=%v", scopeDisOK, err)
-		}
-		scopeBOK, err := liveAuth.CanAccessScopeInTx(ctx, rx, model.TaskScope(taskB))
-		if err != nil || !scopeBOK {
-			t.Fatalf("CanAccessScopeInTx(trusted repoB task) must allow: ok=%v err=%v", scopeBOK, err)
+		if ok, err := liveAuth.CanAccessScopeInTx(ctx, rx, model.TaskScope(taskB)); err != nil || !ok {
+			t.Fatalf("CanAccessScopeInTx(trusted repoB task) must allow: ok=%v err=%v", ok, err)
 		}
 		return nil
 	}); err != nil {
@@ -623,17 +451,11 @@ func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {
 	for _, tid := range []model.TaskID{taskPayload, taskWorkstream, taskEpisode, taskBinding} {
 		tidCopy := tid
 		res, err := searchSvc.Search(ctx, search.SearchRequest{
-			RequestID: model.NewRequestID().String(),
-			Workspace: "@active",
-			Anchor:    search.QueryAnchor{Strength: search.BindingExactClaim, TaskID: &tidCopy},
-			Input:     "live_nullrepo_canary",
+			RequestID: model.NewRequestID().String(), Workspace: "@active",
+			Anchor: search.QueryAnchor{Strength: search.BindingExactClaim, TaskID: &tidCopy}, Input: "live_nullrepo_canary",
 		})
-		if err != nil {
-			t.Fatalf("Search(%s) err: %v", tid, err)
-		}
-		if res.Status != search.StatusUntrusted || len(res.Items) != 0 ||
-			!slices.Contains(res.Warnings, "repository_read_restricted") {
-			t.Fatalf("expected StatusUntrusted/repository_read_restricted for %s, got %+v", tid, res)
+		if err != nil || res.Status != search.StatusUntrusted || len(res.Items) != 0 || !slices.Contains(res.Warnings, "repository_read_restricted") {
+			t.Fatalf("expected StatusUntrusted/repository_read_restricted for %s, got %+v err=%v", tid, res, err)
 		}
 	}
 }

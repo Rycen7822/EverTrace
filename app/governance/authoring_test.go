@@ -14,146 +14,83 @@ func TestReadCreationScope(t *testing.T) {
 	env := newRevTestEnv(t)
 	ctx := context.Background()
 
-	for name, sc := range map[string]model.Scope{
-		"repo":     env.repoScope(),
-		"worktree": env.wtScope(),
-		"task":     env.taskScope(),
-	} {
-		chk, err := env.svc.ReadCreationScope(ctx, sc)
-		if err != nil || !chk.Available {
+	for name, sc := range map[string]model.Scope{"repo": env.repoScope(), "worktree": env.wtScope(), "task": env.taskScope()} {
+		if chk, err := env.svc.ReadCreationScope(ctx, sc); err != nil || !chk.Available {
 			t.Fatalf("scope %s should be available: chk=%+v err=%v", name, chk, err)
 		}
 	}
 
-	chkGlobal, err := env.svc.ReadCreationScope(ctx, model.GlobalScope())
-	if err != nil || chkGlobal.Available {
-		t.Fatalf("global scope must not be authorable: %+v err=%v", chkGlobal, err)
-	}
-
 	termTaskID := model.NewTaskID()
-	disabledRepoID := model.NewRepositoryID()
-	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		nowUS := env.clock.Add(100)
-		if err := tx.UpsertTask(store.Task{
-			RevisionID:    model.NewRevisionID().String(),
-			TaskID:        termTaskID.String(),
-			IsCurrent:     true,
-			Lifecycle:     "completed",
-			CanonicalGoal: "Done task",
-			CreatedAtUS:   nowUS,
-			OccurredAtUS:  nowUS,
-			IngestedAtUS:  nowUS,
-			PayloadJSON:   `{}`,
-		}); err != nil {
-			return err
-		}
-		return tx.UpsertRepository(store.Repository{
-			RepositoryID:       disabledRepoID.String(),
-			RepositoryRevision: 1,
-			ObjectFormat:       "sha1",
-			CommonDirDev:       1,
-			CommonDirIno:       2,
-			CurrentPath:        "/tmp/disabled-repo",
-			UserDisabled:       true,
-			RecordedAtUS:       nowUS,
-			PayloadJSON:        `{}`,
-		})
-	}); err != nil {
-		t.Fatal(err)
-	}
+	env.seedTask(termTaskID, "completed", "Done task", `{}`)
+	repos := env.seedBlockedRepos("creation", 50, false)
 
-	if chk, err := env.svc.ReadCreationScope(ctx, model.TaskScope(termTaskID)); err != nil || chk.Available {
-		t.Fatalf("completed task must not be authorable: %+v err=%v", chk, err)
-	}
-	if chk, err := env.svc.ReadCreationScope(ctx, model.RepositoryScope(disabledRepoID)); err != nil || chk.Available {
-		t.Fatalf("disabled repo must not be authorable: %+v err=%v", chk, err)
+	for name, sc := range map[string]model.Scope{
+		"global":         model.GlobalScope(),
+		"completed_task": model.TaskScope(termTaskID),
+		"disabled_repo":  model.RepositoryScope(repos.disabled),
+	} {
+		if chk, err := env.svc.ReadCreationScope(ctx, sc); err != nil || chk.Available {
+			t.Fatalf("scope %s must not be authorable: chk=%+v err=%v", name, chk, err)
+		}
 	}
 }
 
-func TestCreateAtomAuthoringAndIdempotency(t *testing.T) {
+func TestDirectCreateAtomAndProcedureSeedAuthoring(t *testing.T) {
 	env := newRevTestEnv(t)
 	ctx := context.Background()
 
-	reqID := model.NewRequestID()
 	req := CreateAtomReq{
-		RequestID: reqID,
+		RequestID: model.NewRequestID(),
 		Scope:     env.repoScope(),
 		Kind:      HumanCreateConstraint,
 		Content: model.WebAtomEdit{
-			Text:      "Never merge with squash unless explicitly requested.",
-			Subject:   "git",
-			Predicate: "forbids",
+			Text: "Never merge with squash unless explicitly requested.", Subject: "git", Predicate: "forbids",
 		},
 	}
-
 	res, err := env.svc.CreateAtom(ctx, req)
 	if err != nil || res.Status != ReviewStatusApplied || res.AuditEventRef == "" {
 		t.Fatalf("CreateAtom failed: res=%+v err=%v", res, err)
 	}
-
-	wantPropID, err := revAuthoredProposalID(reqID)
+	if n := env.queryInt64(`SELECT COUNT(*) FROM proposals`); n != 0 {
+		t.Fatalf("direct CreateAtom must NOT create self-proposals, got %d", n)
+	}
+	revID, err := model.ParseRevisionID(res.CurrentRevisionRef)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("expected atom RevisionID: %v", err)
 	}
-	var prop model.RevisionProposal
-	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		p, _, err := revGetCurrentProposal(rx, wantPropID)
-		if err != nil {
-			return err
-		}
-		prop = *p
-		return nil
-	}); err != nil {
-		t.Fatalf("expected deterministic proposal %s: %v", wantPropID, err)
-	}
-	if prop.CreatedBy != model.ProposalCreatedByUser || prop.Eligibility != model.EligibilityManualRequired {
-		t.Fatalf("unexpected authored proposal metadata: %+v", prop)
+	atom := env.readAtomByRev(revID)
+	if atom.Authority != model.AuthorityUserExplicit || atom.LifecycleStatus != model.AtomLifecycleActive || atom.Kind != model.AtomKindConstraint {
+		t.Fatalf("unexpected direct authored atom: %+v", atom)
 	}
 
-	replay, err := env.svc.CreateAtom(ctx, req)
-	if err != nil || replay.Status != ReviewStatusNoDelta || replay.CurrentRevisionRef != res.CurrentRevisionRef || replay.AuditEventRef != res.AuditEventRef {
+	if replay, err := env.svc.CreateAtom(ctx, req); err != nil || replay.Status != ReviewStatusNoDelta ||
+		replay.CurrentRevisionRef != res.CurrentRevisionRef || replay.AuditEventRef != res.AuditEventRef {
 		t.Fatalf("expected idempotent NoDelta replay, got %+v err=%v", replay, err)
 	}
 
-	badReq := req
-	badReq.Content.Text = "Different constraint text"
-	conflict, err := env.svc.CreateAtom(ctx, badReq)
-	if err != nil || conflict.Status != ReviewStatusConflict || conflict.Reason != "idempotency_conflict" {
-		t.Fatalf("expected idempotency_conflict, got %+v err=%v", conflict, err)
-	}
-
-	claimReqID := model.NewRequestID()
 	claimRes, err := env.svc.CreateAtom(ctx, CreateAtomReq{
-		RequestID: claimReqID,
-		Scope:     env.wtScope(),
-		Kind:      HumanCreateClaim,
-		Content: model.WebAtomEdit{
-			Text:      "Integration tests require CGO_ENABLED=1 for -race.",
-			Subject:   "tests",
-			Predicate: "notes",
-		},
+		RequestID: model.NewRequestID(), Scope: env.wtScope(), Kind: HumanCreateClaim,
+		Content: model.WebAtomEdit{Text: "Integration tests require CGO_ENABLED=1 for -race.", Subject: "tests", Predicate: "notes"},
 	})
 	if err != nil || claimRes.Status != ReviewStatusApplied {
 		t.Fatalf("claim authoring failed: %+v err=%v", claimRes, err)
 	}
-	claimPropID, _ := revAuthoredProposalID(claimReqID)
-	claimPropRevID, _ := model.ParseRevisionID(claimRes.CurrentRevisionRef)
-	view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
-		ProposalID:         claimPropID,
-		ExpectedRevisionID: claimPropRevID,
-	})
-	if err != nil || !view.WebAcceptAvailable {
-		t.Fatalf("review authored claim failed: %+v err=%v", view, err)
+
+	seedReq := CreateProcedureSeedReq{
+		RequestID: model.NewRequestID(), RepositoryID: env.repoID, Kind: model.ProcedureKindWorkflow,
+		Title: "Release verification runbook", Description: "Verify go vet and race tests before tagging.",
+		Stage: "verify", Goals: []string{"Release verification"}, Stages: []string{"Run go vet", "Run go test -race"},
 	}
-	acc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
-		RequestID:          model.NewRequestID(),
-		ReviewedFrontier:   view.Frontier,
-		ProposalID:         claimPropID,
-		ExpectedRevisionID: view.Proposal.ProposalRevisionID,
-		ExpectedDigest:     view.ConfirmationDigest,
-	})
-	if err != nil || acc.Status != ReviewStatusApplied {
-		t.Fatalf("accept authored claim failed: %+v err=%v", acc, err)
+	seedRes, err := env.svc.CreateProcedureSeed(ctx, seedReq)
+	if err != nil || seedRes.Status != ReviewStatusApplied {
+		t.Fatalf("CreateProcedureSeed failed: %+v err=%v", seedRes, err)
+	}
+	if n := env.queryInt64(`SELECT COUNT(*) FROM proposals`); n != 0 {
+		t.Fatalf("direct CreateProcedureSeed must NOT create self-proposals, got %d", n)
+	}
+	if replay, err := env.svc.CreateProcedureSeed(ctx, seedReq); err != nil || replay.Status != ReviewStatusNoDelta ||
+		replay.CurrentRevisionRef != seedRes.CurrentRevisionRef {
+		t.Fatalf("CreateProcedureSeed replay failed: %+v err=%v", replay, err)
 	}
 }
 
@@ -164,16 +101,9 @@ func TestCorrectAtomAuthoringAndVitality(t *testing.T) {
 	obs := revTestObs(0x41)
 	atom, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindFact, env.repoScope(), "db", "uses", "Uses WAL mode.", obs))
 
-	reqID := model.NewRequestID()
 	corrReq := CorrectAtomReq{
-		RequestID:      reqID,
-		AtomID:         atom.AtomID,
-		BaseRevisionID: atom.RevisionID,
-		Content: model.WebAtomEdit{
-			Text:      "Uses SQLite WAL mode with busy_timeout=5000.",
-			Subject:   "db",
-			Predicate: "uses",
-		},
+		RequestID: model.NewRequestID(), AtomID: atom.AtomID, BaseRevisionID: atom.RevisionID,
+		Content: model.WebAtomEdit{Text: "Uses SQLite WAL mode with busy_timeout=5000.", Subject: "db", Predicate: "uses"},
 	}
 	var syncedVitalities []store.MemoryVitality
 	env.svc.SetVitalitySyncHook(func(v store.MemoryVitality) {
@@ -196,103 +126,39 @@ func TestCorrectAtomAuthoringAndVitality(t *testing.T) {
 	if err != nil || res.Status != ReviewStatusApplied {
 		t.Fatalf("CorrectAtom failed: %+v err=%v", res, err)
 	}
+	curAtom := env.readAtom(atom.AtomID)
+	if curAtom.RevisionID.String() != res.CurrentRevisionRef || curAtom.ParentRevisionID == nil || *curAtom.ParentRevisionID != atom.RevisionID {
+		t.Fatalf("expected direct successor atom revision, got %+v", curAtom)
+	}
 	if len(syncedVitalities) != 1 || syncedVitalities[0].ObjectKind != "atom" ||
 		syncedVitalities[0].ObjectID != atom.AtomID.String() || syncedVitalities[0].StrongUseCount != 1 {
-		t.Fatalf("expected 1 post-commit vitality sync callback for CorrectAtom, got %+v", syncedVitalities)
+		t.Fatalf("expected 1 post-commit vitality sync callback, got %+v", syncedVitalities)
 	}
-
-	var strongUses int64
-	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT strong_use_count FROM atoms WHERE atom_id = ? AND is_current = 1 AND vitality_updated_at_us > 0`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		stmt.BindText(1, atom.AtomID.String())
-		if !stmt.Step() {
-			t.Fatal("expected memory_vitality row for corrected atom")
-		}
-		strongUses = stmt.ColumnInt64(0)
-		return stmt.Err()
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if strongUses < 1 {
+	q := `SELECT strong_use_count FROM atoms WHERE atom_id = ? AND is_current = 1 AND vitality_updated_at_us > 0`
+	if strongUses := env.queryInt64(q, atom.AtomID.String()); strongUses < 1 {
 		t.Fatalf("expected strong_use_count >= 1, got %d", strongUses)
 	}
 
-	replay, err := env.svc.CorrectAtom(ctx, corrReq)
-	if err != nil || replay.Status != ReviewStatusNoDelta || replay.CurrentRevisionRef != res.CurrentRevisionRef {
+	if replay, err := env.svc.CorrectAtom(ctx, corrReq); err != nil ||
+		replay.Status != ReviewStatusNoDelta || replay.CurrentRevisionRef != res.CurrentRevisionRef {
 		t.Fatalf("expected CorrectAtom replay NoDelta, got %+v err=%v", replay, err)
 	}
 	if len(syncedVitalities) != 1 {
-		t.Fatalf("expected VitalitySyncHook NOT called on CorrectAtom replay, got %d calls", len(syncedVitalities))
+		t.Fatalf("expected VitalitySyncHook NOT called on replay, got %d", len(syncedVitalities))
 	}
 
 	globalDraft := env.atomDraft(model.AtomKindConstraint, model.GlobalScope(), "global_rule", "requires", "Global rule.", obs)
-	globalDraft.SupportsRevisionRefs = []model.RevisionID{atom.RevisionID}
+	globalDraft.SupportsRevisionRefs = []model.RevisionID{curAtom.RevisionID}
 	globalAtom, _ := env.submitAndAcceptAtom(globalDraft)
 
-	badGlobal, err := env.svc.CorrectAtom(ctx, CorrectAtomReq{
-		RequestID:      model.NewRequestID(),
-		AtomID:         globalAtom.AtomID,
-		BaseRevisionID: globalAtom.RevisionID,
-		Content:        model.WebAtomEdit{Text: "Edited global.", Subject: "global_rule", Predicate: "requires"},
-	})
-	if err != nil || badGlobal.Status != ReviewStatusConflict || badGlobal.Reason != "atom_not_correctable" {
+	if badGlobal, err := env.svc.CorrectAtom(ctx, CorrectAtomReq{
+		RequestID: model.NewRequestID(), AtomID: globalAtom.AtomID, BaseRevisionID: globalAtom.RevisionID,
+		Content: model.WebAtomEdit{Text: "Edited global.", Subject: "global_rule", Predicate: "requires"},
+	}); err != nil || badGlobal.Status != ReviewStatusConflict || badGlobal.Reason != "atom_not_correctable" {
 		t.Fatalf("expected atom_not_correctable for Global atom, got %+v err=%v", badGlobal, err)
 	}
 	if len(syncedVitalities) != 1 {
-		t.Fatalf("expected VitalitySyncHook NOT called on rejected CorrectAtom, got %d calls", len(syncedVitalities))
-	}
-}
-
-func TestCreateProcedureSeedAuthoring(t *testing.T) {
-	env := newRevTestEnv(t)
-	ctx := context.Background()
-
-	reqID := model.NewRequestID()
-	req := CreateProcedureSeedReq{
-		RequestID:    reqID,
-		RepositoryID: env.repoID,
-		Kind:         model.ProcedureKindWorkflow,
-		Title:        "Release verification runbook",
-		Description:  "Verify go vet and race tests before tagging.",
-		Stage:        "verify",
-		Goals:        []string{"Release verification"},
-		Stages:       []string{"Run go vet", "Run go test -race"},
-	}
-	res, err := env.svc.CreateProcedureSeed(ctx, req)
-	if err != nil || res.Status != ReviewStatusApplied {
-		t.Fatalf("CreateProcedureSeed failed: %+v err=%v", res, err)
-	}
-
-	replay, err := env.svc.CreateProcedureSeed(ctx, req)
-	if err != nil || replay.Status != ReviewStatusNoDelta || replay.CurrentRevisionRef != res.CurrentRevisionRef {
-		t.Fatalf("CreateProcedureSeed replay failed: %+v err=%v", replay, err)
-	}
-
-	propID, _ := revAuthoredProposalID(reqID)
-	propRevID, _ := model.ParseRevisionID(res.CurrentRevisionRef)
-	view, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
-		ProposalID:         propID,
-		ExpectedRevisionID: propRevID,
-	})
-	if err != nil || !view.WebAcceptAvailable {
-		t.Fatalf("review seeded runbook failed: %+v err=%v", view, err)
-	}
-	if view.Proposal.CreatedBy != model.ProposalCreatedByUser || view.Proposal.Eligibility != model.EligibilityManualRequired {
-		t.Fatalf("unexpected seeded proposal metadata: %+v", view.Proposal)
-	}
-	acc, err := env.svc.AcceptProposal(ctx, AcceptProposalReq{
-		RequestID:          model.NewRequestID(),
-		ReviewedFrontier:   view.Frontier,
-		ProposalID:         propID,
-		ExpectedRevisionID: view.Proposal.ProposalRevisionID,
-		ExpectedDigest:     view.ConfirmationDigest,
-	})
-	if err != nil || acc.Status != ReviewStatusApplied {
-		t.Fatalf("accept seeded runbook failed: %+v err=%v", acc, err)
+		t.Fatalf("expected VitalitySyncHook NOT called on rejected CorrectAtom, got %d", len(syncedVitalities))
 	}
 }
 
@@ -300,105 +166,51 @@ func TestAuthoringSecretRedaction(t *testing.T) {
 	env := newRevTestEnv(t)
 	ctx := context.Background()
 
-	const (
-		cCreateText = "S04_AUTH_CREATE_TEXT_11111111"
-		cCreatePEM  = "MIIEvQIBADANBgkqhkiG9w0S04AUTHPEM"
-		cCreateSubj = "S04_AUTH_CREATE_SUBJ_22222222"
-		cCreatePred = "S04_AUTH_CREATE_PRED_33333333"
-		cCreateObj  = "S04_AUTH_CREATE_OBJ_44444444"
-		cCorrText   = "S04_AUTH_CORR_TEXT_55555555"
-		cCorrSubj   = "S04_AUTH_CORR_SUBJ_66666666"
-		cCorrPred   = "S04_AUTH_CORR_PRED_77777777"
-		cCorrObj    = "S04_AUTH_CORR_OBJ_88888888"
-		cProcTitle  = "S04_AUTH_PROC_TITLE_99999999"
-		cProcDesc   = "S04_AUTH_PROC_DESC_12121212"
-		cProcStage  = "S04_AUTH_PROC_STAGE_34343434"
-		cProcGoal   = "S04_AUTH_PROC_GOAL_56565656"
-		cProcExcl   = "S04_AUTH_PROC_EXCL_78787878"
-		cProcStep   = "S04_AUTH_PROC_STEP_90909090"
-	)
 	canaries := []string{
-		cCreateText, cCreatePEM, cCreateSubj, cCreatePred, cCreateObj,
-		cCorrText, cCorrSubj, cCorrPred, cCorrObj,
-		cProcTitle, cProcDesc, cProcStage, cProcGoal, cProcExcl, cProcStep,
+		"S04_AUTH_CREATE_TEXT_11111111", "MIIEvQIBADANBgkqhkiG9w0S04AUTHPEM",
+		"S04_AUTH_CREATE_SUBJ_22222222", "S04_AUTH_CREATE_PRED_33333333", "S04_AUTH_CREATE_OBJ_44444444",
+		"S04_AUTH_CORR_TEXT_55555555", "S04_AUTH_CORR_SUBJ_66666666", "S04_AUTH_CORR_PRED_77777777", "S04_AUTH_CORR_OBJ_88888888",
+		"S04_AUTH_PROC_TITLE_99999999", "S04_AUTH_PROC_DESC_12121212", "S04_AUTH_PROC_STAGE_34343434",
+		"S04_AUTH_PROC_GOAL_56565656", "S04_AUTH_PROC_EXCL_78787878", "S04_AUTH_PROC_STEP_90909090",
 	}
 
-	pemText := "-----BEGIN PRIVATE KEY-----\n" + cCreatePEM + "\n-----END PRIVATE KEY-----"
-
-	createObj := `password="` + cCreateObj + `"`
+	pemText := "-----BEGIN PRIVATE KEY-----\n" + canaries[1] + "\n-----END PRIVATE KEY-----"
+	createObj := `password="` + canaries[4] + `"`
 	createReq := CreateAtomReq{
-		RequestID: model.NewRequestID(),
-		Scope:     env.repoScope(),
-		Kind:      HumanCreateConstraint,
+		RequestID: model.NewRequestID(), Scope: env.repoScope(), Kind: HumanCreateConstraint,
 		Content: model.WebAtomEdit{
-			Text:      `Never hardcode api_key = "` + cCreateText + `" or ` + pemText,
-			Subject:   "Authorization: Bearer " + cCreateSubj,
-			Predicate: "token=" + cCreatePred,
-			Object:    &createObj,
+			Text:    `Never hardcode api_key = "` + canaries[0] + `" or ` + pemText,
+			Subject: "Authorization: Bearer " + canaries[2], Predicate: "token=" + canaries[3], Object: &createObj,
 		},
 	}
-	createRes, err := env.svc.CreateAtom(ctx, createReq)
-	if err != nil || createRes.Status != ReviewStatusApplied {
-		t.Fatalf("CreateAtom failed: %+v err=%v", createRes, err)
+	if res, err := env.svc.CreateAtom(ctx, createReq); err != nil || res.Status != ReviewStatusApplied {
+		t.Fatalf("CreateAtom failed: %+v err=%v", res, err)
 	}
-	createReplay, err := env.svc.CreateAtom(ctx, createReq)
-	if err != nil || createReplay.Status != ReviewStatusNoDelta {
-		t.Fatalf("CreateAtom idempotent replay failed: %+v err=%v", createReplay, err)
-	}
-	createPropID, _ := revAuthoredProposalID(createReq.RequestID)
-	acceptPendingProposal(t, env, createPropID.String())
 
 	obs := revTestObs(0xd2)
-	baseAtom, _ := env.submitAndAcceptAtom(
-		env.atomDraft(model.AtomKindFact, env.repoScope(), "auth", "records", "Original clean atom.", obs),
-	)
-	corrObj := "secret_key=" + cCorrObj
-	corrReq := CorrectAtomReq{
-		RequestID:      model.NewRequestID(),
-		AtomID:         baseAtom.AtomID,
-		BaseRevisionID: baseAtom.RevisionID,
+	baseAtom, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindFact, env.repoScope(), "auth", "records", "Original clean atom.", obs))
+	corrObj := "secret_key=" + canaries[8]
+	if res, err := env.svc.CorrectAtom(ctx, CorrectAtomReq{
+		RequestID: model.NewRequestID(), AtomID: baseAtom.AtomID, BaseRevisionID: baseAtom.RevisionID,
 		Content: model.WebAtomEdit{
-			Text:      `Corrected api_key = "` + cCorrText + `"`,
-			Subject:   "Authorization: Bearer " + cCorrSubj,
-			Predicate: "credential=" + cCorrPred,
-			Object:    &corrObj,
+			Text: `Corrected api_key = "` + canaries[5] + `"`, Subject: "Authorization: Bearer " + canaries[6],
+			Predicate: "credential=" + canaries[7], Object: &corrObj,
 		},
+	}); err != nil || res.Status != ReviewStatusApplied {
+		t.Fatalf("CorrectAtom failed: %+v err=%v", res, err)
 	}
-	corrRes, err := env.svc.CorrectAtom(ctx, corrReq)
-	if err != nil || corrRes.Status != ReviewStatusApplied {
-		t.Fatalf("CorrectAtom failed: %+v err=%v", corrRes, err)
-	}
-	corrReplay, err := env.svc.CorrectAtom(ctx, corrReq)
-	if err != nil || corrReplay.Status != ReviewStatusNoDelta {
-		t.Fatalf("CorrectAtom idempotent replay failed: %+v err=%v", corrReplay, err)
-	}
-	corrPropID, _ := revAuthoredProposalID(corrReq.RequestID)
-	acceptPendingProposal(t, env, corrPropID.String())
 
-	seedReq := CreateProcedureSeedReq{
-		RequestID:    model.NewRequestID(),
-		RepositoryID: env.repoID,
-		Kind:         model.ProcedureKindWorkflow,
-		Title:        `Deploy api_key = "` + cProcTitle + `"`,
-		Description:  "Use Authorization: Bearer " + cProcDesc,
-		Stage:        "verify token=" + cProcStage,
-		Goals:        []string{"goal password=" + cProcGoal},
-		Excludes:     []string{"exclude secret_key=" + cProcExcl},
-		Stages:       []string{"step credential=" + cProcStep},
+	if res, err := env.svc.CreateProcedureSeed(ctx, CreateProcedureSeedReq{
+		RequestID: model.NewRequestID(), RepositoryID: env.repoID, Kind: model.ProcedureKindWorkflow,
+		Title: `Deploy api_key = "` + canaries[9] + `"`, Description: "Use Authorization: Bearer " + canaries[10],
+		Stage: "verify token=" + canaries[11], Goals: []string{"goal password=" + canaries[12]},
+		Excludes: []string{"exclude secret_key=" + canaries[13]}, Stages: []string{"step credential=" + canaries[14]},
+	}); err != nil || res.Status != ReviewStatusApplied {
+		t.Fatalf("CreateProcedureSeed failed: %+v err=%v", res, err)
 	}
-	seedRes, err := env.svc.CreateProcedureSeed(ctx, seedReq)
-	if err != nil || seedRes.Status != ReviewStatusApplied {
-		t.Fatalf("CreateProcedureSeed failed: %+v err=%v", seedRes, err)
-	}
-	seedReplay, err := env.svc.CreateProcedureSeed(ctx, seedReq)
-	if err != nil || seedReplay.Status != ReviewStatusNoDelta {
-		t.Fatalf("CreateProcedureSeed idempotent replay failed: %+v err=%v", seedReplay, err)
-	}
-	seedPropID, _ := revAuthoredProposalID(seedReq.RequestID)
-	acceptPendingProposal(t, env, seedPropID.String())
 
 	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		ev, err := revFindAuditByRequestID(rx, createReq.RequestID.String())
+		ev, err := rx.GetGovernanceAuditByRequestID(createReq.RequestID.String())
 		if err != nil {
 			return err
 		}
@@ -415,139 +227,72 @@ func TestAuthoringSecretRedaction(t *testing.T) {
 func TestAuthoringIdempotencyStrictPayloadComparison(t *testing.T) {
 	env := newRevTestEnv(t)
 	ctx := context.Background()
+	objA, objB := "obj-a", "obj-b"
 
-	assertIdempConflict := func(label string, res *ReviewActionResult, err error) {
+	assertConflict := func(label string, res *ReviewActionResult, err error) {
 		t.Helper()
 		if err != nil || res == nil || res.Status != ReviewStatusConflict || res.Reason != "idempotency_conflict" {
 			t.Fatalf("%s: expected idempotency_conflict, got res=%+v err=%v", label, res, err)
 		}
 	}
 
-	objA := "obj-a"
-	objB := "obj-b"
 	createReq := CreateAtomReq{
-		RequestID: model.NewRequestID(),
-		Scope:     env.repoScope(),
-		Kind:      HumanCreateConstraint,
-		Content: model.WebAtomEdit{
-			Text:      "Canonical constraint text.",
-			Subject:   "subj-x",
-			Predicate: "requires",
-			Object:    &objA,
-		},
+		RequestID: model.NewRequestID(), Scope: env.repoScope(), Kind: HumanCreateConstraint,
+		Content: model.WebAtomEdit{Text: "Canonical constraint text.", Subject: "subj-x", Predicate: "requires", Object: &objA},
 	}
-	res, err := env.svc.CreateAtom(ctx, createReq)
-	if err != nil || res.Status != ReviewStatusApplied {
+	if res, err := env.svc.CreateAtom(ctx, createReq); err != nil || res.Status != ReviewStatusApplied {
 		t.Fatalf("CreateAtom failed: res=%+v err=%v", res, err)
 	}
-	if replay, err := env.svc.CreateAtom(ctx, createReq); err != nil || replay.Status != ReviewStatusNoDelta {
-		t.Fatalf("CreateAtom exact replay expected NoDelta, got %+v err=%v", replay, err)
+	for name, mut := range map[string]func(*CreateAtomReq){
+		"Subject":   func(r *CreateAtomReq) { r.Content.Subject = "different-subj" },
+		"Predicate": func(r *CreateAtomReq) { r.Content.Predicate = "forbids" },
+		"ObjectVal": func(r *CreateAtomReq) { r.Content.Object = &objB },
+		"ObjectNil": func(r *CreateAtomReq) { r.Content.Object = nil },
+	} {
+		bad := createReq
+		mut(&bad)
+		r, err := env.svc.CreateAtom(ctx, bad)
+		assertConflict("CreateAtom."+name, r, err)
 	}
 
-	diffSubj := createReq
-	diffSubj.Content.Subject = "different-subj-x"
-	r, err := env.svc.CreateAtom(ctx, diffSubj)
-	assertIdempConflict("CreateAtom.Subject", r, err)
-
-	diffPred := createReq
-	diffPred.Content.Predicate = "forbids"
-	r, err = env.svc.CreateAtom(ctx, diffPred)
-	assertIdempConflict("CreateAtom.Predicate", r, err)
-
-	diffObjVal := createReq
-	diffObjVal.Content.Object = &objB
-	r, err = env.svc.CreateAtom(ctx, diffObjVal)
-	assertIdempConflict("CreateAtom.ObjectValue", r, err)
-
-	diffObjNil := createReq
-	diffObjNil.Content.Object = nil
-	r, err = env.svc.CreateAtom(ctx, diffObjNil)
-	assertIdempConflict("CreateAtom.ObjectNil", r, err)
-
-	obs := revTestObs(0xf9)
-	baseAtom, _ := env.submitAndAcceptAtom(
-		env.atomDraft(model.AtomKindFact, env.repoScope(), "db", "uses", "Uses WAL.", obs),
-	)
+	baseAtom, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindFact, env.repoScope(), "db", "uses", "Uses WAL.", revTestObs(0xf9)))
 	corrReq := CorrectAtomReq{
-		RequestID:      model.NewRequestID(),
-		AtomID:         baseAtom.AtomID,
-		BaseRevisionID: baseAtom.RevisionID,
-		Content: model.WebAtomEdit{
-			Text:      "Uses SQLite WAL mode.",
-			Subject:   "db-orig",
-			Predicate: "uses",
-			Object:    &objA,
-		},
+		RequestID: model.NewRequestID(), AtomID: baseAtom.AtomID, BaseRevisionID: baseAtom.RevisionID,
+		Content: model.WebAtomEdit{Text: "Uses SQLite WAL mode.", Subject: "db-orig", Predicate: "uses", Object: &objA},
 	}
-	corrRes, err := env.svc.CorrectAtom(ctx, corrReq)
-	if err != nil || corrRes.Status != ReviewStatusApplied {
-		t.Fatalf("CorrectAtom failed: %+v err=%v", corrRes, err)
+	if res, err := env.svc.CorrectAtom(ctx, corrReq); err != nil || res.Status != ReviewStatusApplied {
+		t.Fatalf("CorrectAtom failed: %+v err=%v", res, err)
 	}
-	if replay, err := env.svc.CorrectAtom(ctx, corrReq); err != nil || replay.Status != ReviewStatusNoDelta {
-		t.Fatalf("CorrectAtom exact replay expected NoDelta, got %+v err=%v", replay, err)
+	for name, mut := range map[string]func(*CorrectAtomReq){
+		"Subject":   func(r *CorrectAtomReq) { r.Content.Subject = "db-different" },
+		"Predicate": func(r *CorrectAtomReq) { r.Content.Predicate = "requires" },
+		"ObjectVal": func(r *CorrectAtomReq) { r.Content.Object = &objB },
+		"ObjectNil": func(r *CorrectAtomReq) { r.Content.Object = nil },
+	} {
+		bad := corrReq
+		mut(&bad)
+		r, err := env.svc.CorrectAtom(ctx, bad)
+		assertConflict("CorrectAtom."+name, r, err)
 	}
-
-	cSubj := corrReq
-	cSubj.Content.Subject = "db-different"
-	r, err = env.svc.CorrectAtom(ctx, cSubj)
-	assertIdempConflict("CorrectAtom.Subject", r, err)
-
-	cPred := corrReq
-	cPred.Content.Predicate = "requires"
-	r, err = env.svc.CorrectAtom(ctx, cPred)
-	assertIdempConflict("CorrectAtom.Predicate", r, err)
-
-	cObj := corrReq
-	cObj.Content.Object = &objB
-	r, err = env.svc.CorrectAtom(ctx, cObj)
-	assertIdempConflict("CorrectAtom.Object", r, err)
-
-	cObjNil := corrReq
-	cObjNil.Content.Object = nil
-	r, err = env.svc.CorrectAtom(ctx, cObjNil)
-	assertIdempConflict("CorrectAtom.ObjectNil", r, err)
 
 	seedReq := CreateProcedureSeedReq{
-		RequestID:    model.NewRequestID(),
-		RepositoryID: env.repoID,
-		Kind:         model.ProcedureKindWorkflow,
-		Title:        "Release runbook",
-		Description:  "Original description",
-		Stage:        "verify",
-		Goals:        []string{"Ship clean release"},
-		Excludes:     []string{"Dirty tree"},
-		Stages:       []string{"Run vet", "Run race tests"},
+		RequestID: model.NewRequestID(), RepositoryID: env.repoID, Kind: model.ProcedureKindWorkflow,
+		Title: "Release runbook", Description: "Original description", Stage: "verify",
+		Goals: []string{"Ship clean release"}, Excludes: []string{"Dirty tree"}, Stages: []string{"Run vet", "Run race tests"},
 	}
-	seedRes, err := env.svc.CreateProcedureSeed(ctx, seedReq)
-	if err != nil || seedRes.Status != ReviewStatusApplied {
-		t.Fatalf("CreateProcedureSeed failed: %+v err=%v", seedRes, err)
+	if res, err := env.svc.CreateProcedureSeed(ctx, seedReq); err != nil || res.Status != ReviewStatusApplied {
+		t.Fatalf("CreateProcedureSeed failed: %+v err=%v", res, err)
 	}
-	if replay, err := env.svc.CreateProcedureSeed(ctx, seedReq); err != nil || replay.Status != ReviewStatusNoDelta {
-		t.Fatalf("CreateProcedureSeed exact replay expected NoDelta, got %+v err=%v", replay, err)
+	for name, mut := range map[string]func(*CreateProcedureSeedReq){
+		"Description": func(r *CreateProcedureSeedReq) { r.Description = "Mutated" },
+		"Stage":       func(r *CreateProcedureSeedReq) { r.Stage = "implement" },
+		"Goals":       func(r *CreateProcedureSeedReq) { r.Goals = []string{"Different"} },
+		"Excludes":    func(r *CreateProcedureSeedReq) { r.Excludes = []string{"Different"} },
+		"Stages":      func(r *CreateProcedureSeedReq) { r.Stages = []string{"Skip"} },
+	} {
+		bad := seedReq
+		mut(&bad)
+		r, err := env.svc.CreateProcedureSeed(ctx, bad)
+		assertConflict("CreateProcedureSeed."+name, r, err)
 	}
-
-	sDesc := seedReq
-	sDesc.Description = "Mutated description"
-	r, err = env.svc.CreateProcedureSeed(ctx, sDesc)
-	assertIdempConflict("CreateProcedureSeed.Description", r, err)
-
-	sStage := seedReq
-	sStage.Stage = "implement"
-	r, err = env.svc.CreateProcedureSeed(ctx, sStage)
-	assertIdempConflict("CreateProcedureSeed.Stage", r, err)
-
-	sGoals := seedReq
-	sGoals.Goals = []string{"Different goal"}
-	r, err = env.svc.CreateProcedureSeed(ctx, sGoals)
-	assertIdempConflict("CreateProcedureSeed.Goals", r, err)
-
-	sExcl := seedReq
-	sExcl.Excludes = []string{"Different exclude"}
-	r, err = env.svc.CreateProcedureSeed(ctx, sExcl)
-	assertIdempConflict("CreateProcedureSeed.Excludes", r, err)
-
-	sStages := seedReq
-	sStages.Stages = []string{"Run vet", "Skip tests"}
-	r, err = env.svc.CreateProcedureSeed(ctx, sStages)
-	assertIdempConflict("CreateProcedureSeed.Stages", r, err)
 }

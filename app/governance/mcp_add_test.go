@@ -1172,7 +1172,7 @@ func TestMCPAddWorkAnnotationBlockedAndPurgedRepoDenied(t *testing.T) {
 			WorkstreamID: model.NewWorkstreamID().String(),
 			IsCurrent:    true,
 			TaskID:       taskByWS.String(),
-			RepositoryID: opsPtr(repos.disabled.String()),
+			RepositoryID: ptr(repos.disabled.String()),
 			Status:       "active",
 			PayloadJSON:  `{}`,
 		})

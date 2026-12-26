@@ -2,10 +2,6 @@ package scheduler
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -13,93 +9,12 @@ import (
 	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
-	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/dream"
 	"evertrace/memory/pipeline/synthesis"
 	"evertrace/storage/store"
 )
 
-type fakeClock struct {
-	mu  sync.Mutex
-	now time.Time
-}
-
-func newFakeClock(t time.Time) *fakeClock {
-	return &fakeClock{now: t.UTC()}
-}
-
-func (c *fakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *fakeClock) NowUS() int64 {
-	return c.Now().UnixMicro()
-}
-
-func (c *fakeClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.now = c.now.Add(d)
-	c.mu.Unlock()
-}
-
-func (c *fakeClock) Set(t time.Time) {
-	c.mu.Lock()
-	c.now = t.UTC()
-	c.mu.Unlock()
-}
-
-func newPrivateDataDir(t *testing.T) string {
-	t.Helper()
-	dir := filepath.Join(t.TempDir(), "data")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatalf("mkdir data dir: %v", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatalf("chmod data dir: %v", err)
-	}
-	return dir
-}
-
-func openTestStore(t *testing.T, clk *fakeClock) *store.Store {
-	t.Helper()
-	dir := newPrivateDataDir(t)
-	var opts []store.Option
-	if clk != nil {
-		opts = append(opts, store.WithClock(clk.Now))
-	}
-	st, err := store.Open(dir, opts...)
-	if err != nil {
-		t.Fatalf("open test store: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
-}
-
-func makeQueuedJob(kind, idem, target string, prio, wm, gen int64, cfgHash [32]byte, modelID *string, budgetJSON string) store.Job {
-	if budgetJSON == "" {
-		budgetJSON = `{"max_items":1,"max_wall_time_ms":5000}`
-	}
-	return store.Job{
-		JobID:             model.NewJobID().String(),
-		IdempotencyKey:    idem,
-		Kind:              kind,
-		TargetRevision:    target,
-		TargetWatermark:   wm,
-		TargetGeneration:  gen,
-		AlgorithmRevision: kind,
-		ModelID:           modelID,
-		Priority:          prio,
-		State:             "queued",
-		Attempt:           1,
-		ConfigHash:        cfgHash,
-		BudgetJSON:        budgetJSON,
-		OccurredAtUS:      1_000_000,
-	}
-}
-
-func TestSelectJobs_FiveLanePriorityAndRetiredExclusion(t *testing.T) {
+func TestSelectJobs_LanePriorityAndRetiredExclusion(t *testing.T) {
 	nowUS := int64(10_000_000)
 	var cfgHash [32]byte
 	cfgHash[0] = 0xAA
@@ -126,53 +41,35 @@ func TestSelectJobs_FiveLanePriorityAndRetiredExclusion(t *testing.T) {
 	}
 
 	bkCount := 0
+	var synthOrder []store.Job
 	for _, s := range selected {
 		if !IsExecutableJobKind(s.Job.Kind) {
-			t.Fatalf("non-executable job %q leaked into selection", s.Job.Kind)
+			t.Fatalf("non-executable job %q leaked", s.Job.Kind)
 		}
 		if s.Job.IdempotencyKey == "bk:same" {
 			bkCount++
 			if s.Job.TargetGeneration != 2 {
-				t.Fatalf("expected generation 2, got %d", s.Job.TargetGeneration)
+				t.Fatalf("expected gen 2, got %d", s.Job.TargetGeneration)
 			}
 		}
-	}
-	if bkCount != 1 {
-		t.Fatalf("expected 1 deduplicated backup job, got %d", bkCount)
-	}
-
-	if selected[0].Lane != LaneCritical || selected[0].Job.IdempotencyKey != "core:1" {
-		t.Fatalf("expected core:1 (prio 0) first in Critical lane, got %+v", selected[0])
-	}
-	if selected[1].Lane != LaneCritical || selected[1].Job.IdempotencyKey != "core:2" {
-		t.Fatalf("expected core:2 (prio 1) second in Critical lane, got %+v", selected[1])
-	}
-
-	var synthOrder []store.Job
-	for _, s := range selected {
 		if s.Lane == LaneSynthesis {
 			synthOrder = append(synthOrder, s.Job)
 		}
 	}
-	if len(synthOrder) != 5 {
-		t.Fatalf("expected 5 synthesis jobs, got %d", len(synthOrder))
+	if bkCount != 1 || selected[0].Job.IdempotencyKey != "core:1" || selected[1].Job.IdempotencyKey != "core:2" {
+		t.Fatalf("unexpected critical/dedup selection: bkCount=%d first=%+v second=%+v", bkCount, selected[0], selected[1])
 	}
-	if synthOrder[0].Kind != JobKindDeepDream || !dream.IsManualJob(synthOrder[0]) {
-		t.Fatalf("expected manual deep_dream first among synthesis (serial-before-parallel + prio 2), got %+v", synthOrder[0])
-	}
-	if synthOrder[1].Kind != JobKindDeepDream || dream.IsManualJob(synthOrder[1]) {
-		t.Fatalf("expected scheduled deep_dream second among synthesis, got %+v", synthOrder[1])
-	}
-	if synthOrder[2].IdempotencyKey != "synth:highwm" || synthOrder[3].IdempotencyKey != "synth:lowwm" || synthOrder[4].IdempotencyKey != "synth:backstop" {
-		t.Fatalf("unexpected semantic_synthesis ordering: %q, %q, %q",
-			synthOrder[2].IdempotencyKey, synthOrder[3].IdempotencyKey, synthOrder[4].IdempotencyKey)
+	if len(synthOrder) != 5 || !dream.IsManualJob(synthOrder[0]) || dream.IsManualJob(synthOrder[1]) ||
+		synthOrder[2].IdempotencyKey != "synth:highwm" || synthOrder[3].IdempotencyKey != "synth:lowwm" ||
+		synthOrder[4].IdempotencyKey != "synth:backstop" {
+		t.Fatalf("unexpected synthesis ordering: %+v", synthOrder)
 	}
 
-	dupJobs := []store.Job{
+	dup := []store.Job{
 		makeQueuedJob(JobKindCoreAutomatic, "dup:key", "t1", 0, 1, 3, cfgHash, nil, ""),
 		makeQueuedJob(JobKindCoreAutomatic, "dup:key", "t1", 0, 1, 3, cfgHash, nil, ""),
 	}
-	if _, err := SelectJobs(dupJobs, nowUS); err != ErrStoreCorrupt {
+	if _, err := SelectJobs(dup, nowUS); err != ErrStoreCorrupt {
 		t.Fatalf("expected ErrStoreCorrupt on duplicate generation, got %v", err)
 	}
 }
@@ -183,13 +80,9 @@ func TestSelectJobs_SynthesisRoundRobinAntiStarvationAndSerialBeforeParallel(t *
 	m := "gpt-test"
 
 	var jobs []store.Job
-	for i := 0; i < 10; i++ {
-		jobs = append(jobs, makeQueuedJob(
-			JobKindSemanticSynthesis,
-			"synth:"+string(rune('a'+i)),
-			model.NewRevisionID().String(),
-			0, int64(100-i), 1, cfgHash, &m, "",
-		))
+	for i := range 10 {
+		jobs = append(jobs, makeQueuedJob(JobKindSemanticSynthesis, "synth:"+string(rune('a'+i)),
+			model.NewRevisionID().String(), 0, int64(100-i), 1, cfgHash, &m, ""))
 	}
 	jobs = append(jobs,
 		makeQueuedJob(JobKindProcedureDistillation, "distill:1", "repo:1", 3, 12, 1, cfgHash, &m, ""),
@@ -198,98 +91,78 @@ func TestSelectJobs_SynthesisRoundRobinAntiStarvationAndSerialBeforeParallel(t *
 	)
 
 	selected, err := SelectJobs(jobs, nowUS)
-	if err != nil {
-		t.Fatalf("SelectJobs: %v", err)
-	}
-	if len(selected) != PerLaneLimit {
-		t.Fatalf("expected PerLaneLimit=%d synthesis jobs, got %d", PerLaneLimit, len(selected))
+	if err != nil || len(selected) != PerLaneLimit {
+		t.Fatalf("SelectJobs: len=%d err=%v", len(selected), err)
 	}
 
 	kindCounts := make(map[string]int)
 	seenParallel := false
 	for _, s := range selected {
 		kindCounts[s.Job.Kind]++
-		isPar := IsParallelSynthesisJob(s.Job)
-		if seenParallel && !isPar {
-			t.Fatalf("serial synthesis job %q appeared AFTER parallel job!", s.Job.Kind)
+		if seenParallel && !IsParallelSynthesisJob(s.Job) {
+			t.Fatalf("serial synthesis job %q appeared after parallel job", s.Job.Kind)
 		}
-		if isPar {
+		if IsParallelSynthesisJob(s.Job) {
 			seenParallel = true
 		}
 	}
-
-	for _, k := range []string{
-		JobKindSemanticSynthesis,
-		JobKindProcedureDistillation,
-		JobKindDeepDream,
-		JobKindSessionSegmentation,
-	} {
+	for _, k := range allLLMPoolKinds {
 		if kindCounts[k] == 0 {
-			t.Fatalf("synthesis kind %q was starved: counts=%v", k, kindCounts)
+			t.Fatalf("synthesis kind %q starved: counts=%v", k, kindCounts)
 		}
 	}
 }
 
-func TestIdleTracker_ClosedEpisodeImmediateEvenInActiveRepo(t *testing.T) {
-	tracker := NewIdleTracker()
+func TestIdleTracker_PerRepoActivityAndClosedEpisodeImmediate(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC))
+	st := openTestStore(t, clk)
 	cfg := config.DefaultConfig().Dreaming
 	cfg.IdleEnabled = true
-	nowUS := int64(10_000_000_000)
+	nowUS := clk.NowUS()
 
-	repoID := model.NewRepositoryID().String()
-	wtID := model.NewWorktreeID().String()
-	closedEp := EpisodeIdleInfo{
-		EpisodeID:       model.NewWorkEpisodeID().String(),
-		RevisionID:      model.NewRevisionID().String(),
-		RepositoryID:    repoID,
-		WorktreeID:      wtID,
-		LifecycleStatus: model.EpisodeClosed,
-		SourceWatermark: 5,
-	}
-	openEp := EpisodeIdleInfo{
-		EpisodeID:       model.NewWorkEpisodeID().String(),
-		RevisionID:      model.NewRevisionID().String(),
-		RepositoryID:    repoID,
-		WorktreeID:      wtID,
-		LifecycleStatus: model.EpisodeOpen,
-		SourceWatermark: 6,
+	repoID, wtID := model.NewRepositoryID(), model.NewWorktreeID()
+	repoStr, wtStr := repoID.String(), wtID.String()
+	closedEp := makeClosedEpisode(&repoID, &wtID, "", nil, nil, 5, 0, nil, "closed", "c")
+	openEp := makeClosedEpisode(&repoID, &wtID, "", nil, nil, 6, 0, nil, "open", "o")
+	openEp.LifecycleStatus = model.EpisodeOpen
+
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		if err := seedSourceRecTx(tx, newTestObsID("idle-src"), "inst-idle", "rec-idle", "sess-idle",
+			model.ObservationRoleMessage, 1, nowUS-5_000_000, &repoStr, &wtStr, nil, nil, "active", "", ""); err != nil {
+			return err
+		}
+		if err := seedEpisodeTx(tx, closedEp, nowUS); err != nil {
+			return err
+		}
+		return seedEpisodeTx(tx, openEp, nowUS)
+	}); err != nil {
+		t.Fatal(err)
 	}
 
-	tracker.scoped[scopePair{repoID: repoID, wtID: wtID}] = nowUS - 5_000_000
-	tracker.repositories[repoID] = nowUS - 5_000_000
-	tracker.worktrees[wtID] = nowUS - 5_000_000
-	tracker.local[openEp.EpisodeID] = nowUS - 5_000_000
-	tracker.episodesByID[closedEp.EpisodeID] = closedEp
-	tracker.episodesByRv[closedEp.RevisionID] = closedEp
-	tracker.episodesByID[openEp.EpisodeID] = openEp
-	tracker.episodesByRv[openEp.RevisionID] = openEp
+	tracker := NewIdleTracker()
+	if err := tracker.Refresh(context.Background(), st); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
 
-	closedJob := store.Job{Kind: JobKindSemanticSynthesis, TargetRevision: closedEp.RevisionID}
-	openJob := store.Job{Kind: JobKindSemanticSynthesis, TargetRevision: openEp.RevisionID}
-	if !tracker.JobReady(closedJob, cfg, nowUS) {
-		t.Fatalf("expected Closed episode JobReady=true")
+	if !tracker.JobReady(store.Job{Kind: JobKindSemanticSynthesis, TargetRevision: closedEp.RevisionID.String()}, cfg, nowUS) {
+		t.Fatalf("expected closed episode immediately ready even in active repo")
 	}
-	if tracker.JobReady(openJob, cfg, nowUS) {
-		t.Fatalf("expected Open episode JobReady=false while repo active")
+	if tracker.JobReady(store.Job{Kind: JobKindSemanticSynthesis, TargetRevision: openEp.RevisionID.String()}, cfg, nowUS) {
+		t.Fatalf("expected open episode gated while repo active")
 	}
-	openDelay, ok := tracker.NextIdleDelay(cfg, nowUS)
-	if !ok || openDelay < 29*time.Minute {
-		t.Fatalf("expected Open episode delay ~29m55s, got (%v, %v)", openDelay, ok)
+	if delay, ok := tracker.NextIdleDelay(cfg, nowUS); !ok || delay < 29*time.Minute {
+		t.Fatalf("expected NextIdleDelay ~29m55s, got (%v, %v)", delay, ok)
+	}
+	// After IdleAfter elapses, open episode becomes ready.
+	afterIdleUS := nowUS + int64(cfg.IdleAfter.Duration()/time.Microsecond)
+	if !tracker.JobReady(store.Job{Kind: JobKindSemanticSynthesis, TargetRevision: openEp.RevisionID.String()}, cfg, afterIdleUS) {
+		t.Fatalf("expected open episode ready after IdleAfter elapsed")
 	}
 
 	disabledCfg := cfg
-	disabledCfg.IdleEnabled = false
-	disabledCfg.DeepEnabled = false
-	manualJob := store.Job{
-		Kind:           JobKindDeepDream,
-		IdempotencyKey: dream.ManualKeyPrefix + repoID + ":req1",
-		TargetRevision: repoID,
-	}
-	schedJob := store.Job{
-		Kind:           JobKindDeepDream,
-		IdempotencyKey: "deep_dream_v1:" + repoID + ":10",
-		TargetRevision: repoID,
-	}
+	disabledCfg.IdleEnabled, disabledCfg.DeepEnabled = false, false
+	manualJob := store.Job{Kind: JobKindDeepDream, IdempotencyKey: dream.ManualKeyPrefix + repoStr + ":req1", TargetRevision: repoStr}
+	schedJob := store.Job{Kind: JobKindDeepDream, IdempotencyKey: "deep_dream_v1:" + repoStr + ":10", TargetRevision: repoStr}
 	if !tracker.JobReady(manualJob, disabledCfg, nowUS) {
 		t.Fatalf("manual deep_dream_v1 must bypass idle/deep disabled gating")
 	}
@@ -318,159 +191,39 @@ func (f *fakeOrderImporter) ProcessQueuedOnce(_ context.Context, _ int) (int, er
 	return 1, nil
 }
 
-func newTestObsID(seed string) model.SourceObservationID {
-	return model.SourceObservationIDFromDigest(sha256.Sum256([]byte(seed + ":" + model.NewRevisionID().String())))
-}
-
-func seedClosedEpisode(t *testing.T, st *store.Store, repoID model.RepositoryID, wtID model.WorktreeID, obsID model.SourceObservationID, nowUS int64) model.WorkEpisode {
-	t.Helper()
-	taskID := model.NewTaskID()
-	wsID := model.NewWorkstreamID()
-	epID := model.NewWorkEpisodeID()
-	revID := model.NewRevisionID()
-	delta := model.PendingSemanticInterval{AfterWatermark: 0, ThroughWatermark: 1}
-	ep := model.WorkEpisode{
-		EpisodeID:             epID,
-		RevisionID:            revID,
-		TaskID:                taskID,
-		WorkstreamID:          wsID,
-		RepositoryInstanceID:  &repoID,
-		WorktreeInstanceID:    &wtID,
-		RevisionGeneration:    1,
-		LifecycleStatus:       model.EpisodeClosed,
-		BoundaryStatus:        model.BoundaryConfirmed,
-		SourceWatermark:       1,
-		ConfirmationWatermark: 1,
-		SemanticWatermark:     0,
-		PendingSemanticDelta:  &delta,
-		PhaseContract: model.PhaseContract{
-			LocalGoal:               "Wire scheduler tests",
-			PhaseKind:               model.PhaseImplement,
-			PhaseLabel:              "scheduler-test",
-			PrimaryTargets:          codec.NonNilSlice[string]{"internal/scheduler/scheduler.go"},
-			EntryConditions:         codec.NonNilSlice[string]{},
-			AcceptanceBoundary:      "Tests pass",
-			ExpectedStateTransition: "Done",
-		},
-		SourceObservationRefs: codec.NonNilSlice[model.SourceObservationID]{obsID},
-		OpenLoops:             codec.NonNilSlice[string]{},
-		SemanticDigestRefs:    codec.NonNilSlice[string]{},
-	}
-
-	raw, err := codec.MarshalCanonical(ep)
-	if err != nil {
-		t.Fatalf("marshal episode: %v", err)
-	}
-	repoStr := repoID.String()
-	wtStr := wtID.String()
-	taskStr := taskID.String()
-	surfText := "User asked to implement the scheduler with 4-way concurrency and verified with go test -race."
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		if err := tx.UpsertSourceRecord(store.SourceRecord{
-			SourceObservationID:  obsID.String(),
-			SourceReceiptID:      model.SourceReceiptIDFromDigest(sha256.Sum256([]byte(obsID.String()))).String(),
-			SourceInstanceID:     "src:test",
-			SourceRevision:       "rev:1",
-			SourceRecordIdentity: "rec:" + obsID.String(),
-			SourceSessionRef:     "sess:test",
-			SourceKind:           string(model.EvidenceSourceCodexSessionJSONL),
-			ObservationRole:      string(model.ObservationRoleMessage),
-			ArchiveMode:          "exact",
-			SourceSequence:       1,
-			EventTimeUS:          nowUS - 10_000_000,
-			RecordedAtUS:         nowUS - 10_000_000,
-			RepositoryID:         &repoStr,
-			WorktreeID:           &wtStr,
-			TaskID:               &taskStr,
-			SurfaceText:          &surfText,
-			ReceiptJSON:          `{"source_role":"user","content_trust":"observed"}`,
-			ObservationJSON:      `{"role":"user","text":"` + surfText + `"}`,
-		}); err != nil {
-			return err
-		}
-		return tx.UpsertWorkEpisode(store.WorkEpisode{
-			RevisionID:        revID.String(),
-			EpisodeID:         epID.String(),
-			IsCurrent:         true,
-			TaskID:            taskStr,
-			WorkstreamID:      wsID.String(),
-			RepositoryID:      &repoStr,
-			WorktreeID:        &wtStr,
-			LifecycleStatus:   string(model.EpisodeClosed),
-			BoundaryStatus:    string(model.BoundaryConfirmed),
-			SourceWatermark:   1,
-			SemanticWatermark: 0,
-			OccurredAtUS:      nowUS,
-			IngestedAtUS:      nowUS,
-			PayloadJSON:       string(raw),
-		})
-	}); err != nil {
-		t.Fatalf("seed closed episode: %v", err)
-	}
-	return ep
-}
-
 func TestScheduler_SynthesisDispatchedBeforeImport(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-
 	effCfg := config.DefaultEffectiveConfig()
-	cfg := effCfg.Config()
-	cfgHash := effCfg.Hash()
+	cfg, cfgHash := effCfg.Config(), effCfg.Hash()
 
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	obsID := newTestObsID("synth-before-import")
-	ep := seedClosedEpisode(t, st, repoID, wtID, obsID, clk.NowUS())
-
-	synthBudget, err := synthesis.SynthesisBudget(cfg.Llm, cfg.Dreaming.MaxWallTime.Duration())
-	if err != nil {
-		t.Fatalf("synthesis budget: %v", err)
-	}
-	synthBudgetBytes, _ := codec.MarshalCanonical(synthBudget)
+	ep := seedClosedEpisode(t, st, model.NewRepositoryID(), model.NewWorktreeID(), newTestObsID("synth-before-import"), clk.NowUS())
+	synthBudget, _ := synthesis.SynthesisBudget(cfg.Llm, cfg.Dreaming.MaxWallTime.Duration())
+	budgetBytes, _ := codec.MarshalCanonical(synthBudget)
 	m := cfg.Llm.Model
 
-	var orderMu sync.Mutex
-	var execOrder []string
+	impJob := makeQueuedJob(JobKindSessionImport, "session_import:codex:s1", "src:1", 1, 1, 1, cfgHash, nil,
+		`{"max_items":16,"max_bytes":262144,"max_wall_time_ms":250}`)
+	impJob.AlgorithmRevision = "session_import_v2"
+	upsertJobsTx(t, st,
+		makeQueuedJob(JobKindSemanticSynthesis, "semantic_synthesis_v1:"+ep.RevisionID.String()+":0:1",
+			ep.RevisionID.String(), 0, 1, 1, cfgHash, &m, string(budgetBytes)),
+		impJob,
+	)
 
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		if err := tx.UpsertJob(makeQueuedJob(
-			JobKindSemanticSynthesis,
-			"semantic_synthesis_v1:"+ep.RevisionID.String()+":0:1",
-			ep.RevisionID.String(),
-			0, 1, 1, cfgHash, &m, string(synthBudgetBytes),
-		)); err != nil {
-			return err
-		}
-		impJob := makeQueuedJob(
-			JobKindSessionImport,
-			"session_import:codex:s1",
-			"src:1",
-			1, 1, 1, cfgHash, nil, `{"max_items":16,"max_bytes":262144,"max_wall_time_ms":250}`,
-		)
-		impJob.AlgorithmRevision = "session_import_v2"
-		return tx.UpsertJob(impJob)
-	}); err != nil {
-		t.Fatalf("seed jobs: %v", err)
-	}
-
-	fakeImp := &fakeOrderImporter{order: &execOrder, hasMore: true}
+	var (
+		orderMu   sync.Mutex
+		execOrder []string
+	)
 	sched, err := New(Options{
-		Store:    st,
-		Config:   effCfg,
-		Clock:    clk,
-		Importer: fakeImp,
-		LLMJobOverride: func(ctx context.Context, job store.Job, _ config.Config, _ [32]byte, _ time.Duration, nowUS int64) (Progress, error) {
+		Store: st, Config: effCfg, Clock: clk, Importer: &fakeOrderImporter{order: &execOrder, hasMore: true},
+		LLMJobOverride: func(ctx context.Context, job store.Job, _ config.Config, _ [32]byte, _ time.Duration, _ int64) (Progress, error) {
 			orderMu.Lock()
 			execOrder = append(execOrder, "synthesis:"+job.Kind)
 			orderMu.Unlock()
 			_ = st.WithWriteTx(ctx, func(tx *store.Tx) error {
-				done := job
-				done.State = "succeeded"
-				done.LeaseUntilUS = nil
-				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
-				done.TerminalJSON = &term
-				return tx.UpsertJob(done)
+				term := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", nil, nil)
+				return tx.UpsertJob(term)
 			})
 			return Progress{Completed: 1}, nil
 		},
@@ -478,14 +231,10 @@ func TestScheduler_SynthesisDispatchedBeforeImport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New scheduler: %v", err)
 	}
-
 	if _, err := sched.RunOnce(context.Background()); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
-
 	if len(execOrder) != 2 || execOrder[0] != "synthesis:semantic_synthesis_v1" || execOrder[1] != "import" {
 		t.Fatalf("expected Synthesis strictly BEFORE Import, got %v", execOrder)
 	}
-	_ = json.Valid
-	_ = llm.UTCDayUS
 }

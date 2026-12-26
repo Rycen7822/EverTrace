@@ -14,6 +14,7 @@ import (
 	"evertrace/core/model"
 	"evertrace/core/security"
 	"evertrace/edge/ipc"
+	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
@@ -324,7 +325,7 @@ func (s *Service) ReadJobsPage(ctx context.Context, afterJobID string, limit int
 		if err != nil {
 			return err
 		}
-		hasFailed, err = revHasFailedJob(rx)
+		hasFailed, err = store.HasFailedJob(rx)
 		return err
 	}); err != nil {
 		return nil, opsMapStoreErr(err)
@@ -465,12 +466,12 @@ func diagCountObjectRows(rx *store.ReadTx) (uint64, error) {
 
 func diagSummarizeJobs(rx *store.ReadTx, observedAtUS int64, schedulerPaused bool, out *diagStoreStats) error {
 	var latestBackupID string
-	err := govForEachRow(rx.Conn(), `SELECT job_id, kind, state, lease_until_us, terminal_json FROM jobs`, func(stmt *sqlite3.Stmt) error {
+	err := sqlite.ForEach(rx.Conn(), `SELECT job_id, kind, state, lease_until_us, terminal_json FROM jobs`, func(stmt *sqlite3.Stmt) error {
 		jobID := stmt.ColumnText(0)
 		kind := stmt.ColumnText(1)
 		state := stmt.ColumnText(2)
-		leaseUntil := govNullInt64(stmt, 3)
-		termJSON := govNullText(stmt, 4)
+		leaseUntil := sqlite.ScanNullInt64(stmt, 3)
+		termJSON := sqlite.ScanNullText(stmt, 4)
 
 		switch state {
 		case "queued":
@@ -534,7 +535,7 @@ func diagDailyLLMUsage(rx *store.ReadTx, observedAtUS int64) (model.DerivationQu
 
 	var total model.DerivationQuotaUsage
 
-	if err := govForEachRow(rx.Conn(), `
+	if err := sqlite.ForEach(rx.Conn(), `
 		SELECT usage_json FROM derivation_runs
 		WHERE created_at_us >= ? AND created_at_us < ?
 	`, func(stmt *sqlite3.Stmt) error {

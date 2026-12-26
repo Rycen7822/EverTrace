@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,8 +49,11 @@ type Scheduler struct {
 	backfill *EmbeddingBackfillCoordinator
 
 	paused           atomic.Bool
+	needsReconcile   atomic.Bool
 	localAdmissionMu sync.Mutex
 	tickMu           sync.Mutex
+	bootDone         bool
+	plannedCfgHash   [32]byte
 
 	wakeupCh     chan struct{}
 	reloadCh     chan struct{}
@@ -66,8 +70,6 @@ func New(opts Options) (*Scheduler, error) {
 	if opts.Store == nil {
 		return nil, ErrInvalidConfig
 	}
-	clk := resolveClock(opts.Clock)
-
 	effCfg := opts.Config
 	if effCfg == nil && opts.ConfigManager != nil {
 		effCfg = opts.ConfigManager.Admit()
@@ -75,21 +77,17 @@ func New(opts Options) (*Scheduler, error) {
 	if effCfg == nil {
 		effCfg = config.DefaultEffectiveConfig()
 	}
-
 	barrier := opts.MaintenanceBarrier
 	if barrier == nil {
 		barrier = NewMaintenanceBarrier()
 	}
-
 	custom := make(map[string]JobExecutor, len(opts.CustomHandlers))
-	for k, v := range opts.CustomHandlers {
-		custom[k] = v
-	}
+	maps.Copy(custom, opts.CustomHandlers)
 
 	s := &Scheduler{
 		store:           opts.Store,
 		cfgMgr:          opts.ConfigManager,
-		clock:           clk,
+		clock:           resolveClock(opts.Clock),
 		llmClient:       opts.LLMClient,
 		embClient:       opts.EmbeddingClient,
 		circuit:         opts.CircuitBreaker,
@@ -123,8 +121,7 @@ func New(opts Options) (*Scheduler, error) {
 }
 
 func (s *Scheduler) IdleTracker() *IdleTracker { return s.idle }
-
-func (s *Scheduler) Paused() bool { return s.paused.Load() }
+func (s *Scheduler) Paused() bool              { return s.paused.Load() }
 
 func (s *Scheduler) ActiveConfig() *config.EffectiveConfig {
 	if s.cfgMgr != nil {
@@ -141,6 +138,7 @@ func (s *Scheduler) OnConfigReload(next *config.EffectiveConfig) {
 		return
 	}
 	s.activeCfg.Store(next)
+	s.needsReconcile.Store(true)
 
 	llmCfg := next.Config().Llm
 	if s.sem != nil && llmCfg.MaxConcurrency > 0 {
@@ -158,32 +156,17 @@ func (s *Scheduler) OnConfigReload(next *config.EffectiveConfig) {
 	s.WakeNow()
 }
 
-func (s *Scheduler) Wake() {
+func signalNonBlocking(ch chan struct{}) {
 	select {
-	case s.wakeupCh <- struct{}{}:
+	case ch <- struct{}{}:
 	default:
 	}
 }
 
-func (s *Scheduler) WakeNow() {
-	select {
-	case s.reloadCh <- struct{}{}:
-	default:
-	}
-}
-
-func (s *Scheduler) NotifyDurable() {
-	select {
-	case s.durableCh <- struct{}{}:
-	default:
-	}
-}
-
-func (s *Scheduler) Shutdown() {
-	s.shutdownOnce.Do(func() {
-		close(s.shutdownCh)
-	})
-}
+func (s *Scheduler) Wake()          { signalNonBlocking(s.wakeupCh) }
+func (s *Scheduler) WakeNow()       { signalNonBlocking(s.reloadCh) }
+func (s *Scheduler) NotifyDurable() { signalNonBlocking(s.durableCh) }
+func (s *Scheduler) Shutdown()      { s.shutdownOnce.Do(func() { close(s.shutdownCh) }) }
 
 func (s *Scheduler) Start(ctx context.Context) <-chan struct{} {
 	if ctx == nil {
@@ -236,14 +219,14 @@ func (s *Scheduler) runLoop(parentCtx context.Context) {
 	loopCtx, cancelLoop := context.WithCancel(parentCtx)
 	defer cancelLoop()
 
-	stopCancelWatcher := make(chan struct{})
-	defer close(stopCancelWatcher)
+	stopWatcher := make(chan struct{})
+	defer close(stopWatcher)
 	go func() {
 		select {
 		case <-s.shutdownCh:
 			cancelLoop()
 		case <-loopCtx.Done():
-		case <-stopCancelWatcher:
+		case <-stopWatcher:
 		}
 	}()
 
@@ -259,11 +242,7 @@ func (s *Scheduler) runLoop(parentCtx context.Context) {
 			default:
 			}
 		}
-		d := time.Until(target)
-		if d < 0 {
-			d = 0
-		}
-		timer.Reset(d)
+		timer.Reset(max(time.Until(target), 0))
 	}
 
 	const (
@@ -273,16 +252,13 @@ func (s *Scheduler) runLoop(parentCtx context.Context) {
 	)
 	applyWake := func(kind uint8) {
 		now := time.Now()
+		runAt = now
 		switch kind {
 		case wakeReload:
 			pendingDebounceAt = nil
-			runAt = now
 		case wakeObserve:
 			deb := now.Add(ObservationDebounceRecheck)
 			pendingDebounceAt = &deb
-			runAt = now
-		case wakeDurable:
-			runAt = now
 		}
 	}
 
@@ -344,13 +320,10 @@ func (s *Scheduler) runLoop(parentCtx context.Context) {
 			} else {
 				runAt = time.Now().Add(RetryDelay)
 			}
+		} else if wake, wErr := s.ComputeNextWakeAt(loopCtx, false); wErr != nil {
+			runAt = time.Now().Add(RetryDelay)
 		} else {
-			wake, wErr := s.ComputeNextWakeAt(loopCtx, outcome.Progress.Retryable)
-			if wErr != nil {
-				runAt = time.Now().Add(RetryDelay)
-			} else {
-				runAt = wake
-			}
+			runAt = wake
 		}
 	}
 }
@@ -396,28 +369,20 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	completed += gcDone
 
 	if s.catalog != nil {
-		if cfg.SessionImport.HistoricalMetadataBackfill {
-			stats, err := s.catalog.RefreshActive(ctx)
-			if err != nil {
-				retryable = true
-			} else if stats.Updated > 0 || stats.Queued > 0 {
+		stats, err := s.catalog.RefreshActive(ctx)
+		if err != nil {
+			retryable = true
+		} else if cfg.SessionImport.HistoricalMetadataBackfill {
+			if stats.Updated > 0 || stats.Queued > 0 {
 				completed += stats.Updated + stats.Queued
 				retryable = true
+			} else if fullStats, fullErr := s.catalog.Refresh(ctx); fullErr != nil {
+				retryable = true
 			} else {
-				fullStats, fullErr := s.catalog.Refresh(ctx)
-				if fullErr != nil {
-					retryable = true
-				} else {
-					completed += fullStats.Updated + fullStats.Queued
-				}
+				completed += fullStats.Updated + fullStats.Queued
 			}
 		} else {
-			stats, err := s.catalog.RefreshActive(ctx)
-			if err != nil {
-				retryable = true
-			} else {
-				completed += stats.Updated + stats.Queued
-			}
+			completed += stats.Updated + stats.Queued
 		}
 	}
 
@@ -435,15 +400,21 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	}
 
 	nowUS := s.clock.NowUS()
-	if rec, rErr := RecoverExpiredLeases(ctx, s.store, nowUS); rErr != nil {
-		return TickOutcome{}, rErr
-	} else {
+	if !s.bootDone {
+		rec, rErr := RecoverOrphanedLeases(ctx, s.store, nowUS)
+		if rErr != nil {
+			return TickOutcome{}, rErr
+		}
 		completed += rec
 	}
-	if ev, eErr := PlanIncompatibleJobs(ctx, s.store, cfg, cfgHash, maxWall, nowUS); eErr != nil {
-		return TickOutcome{}, eErr
-	} else {
+	if !s.bootDone || s.needsReconcile.Swap(false) || s.plannedCfgHash != cfgHash {
+		ev, eErr := PlanIncompatibleJobs(ctx, s.store, cfg, cfgHash, maxWall, nowUS)
+		if eErr != nil {
+			return TickOutcome{}, eErr
+		}
 		completed += ev
+		s.bootDone = true
+		s.plannedCfgHash = cfgHash
 	}
 
 	if err := s.idle.Refresh(ctx, s.store); err != nil {
@@ -451,8 +422,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	}
 
 	selectionNowUS := s.clock.NowUS()
-	preCooldown := s.llmCooldown(cfg.Llm)
-	if preCooldown == 0 {
+	if s.llmCooldown(cfg.Llm) == 0 {
 		if err := s.planLLMJobs(ctx, cfg, cfgHash, maxWall, selectionNowUS); err != nil {
 			slog.Warn("llm job planning failed", "err", err)
 			retryable = true
@@ -472,10 +442,8 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	for _, job := range queuedJobs {
 		if IsSynthesisLLMJobKind(job.Kind) {
 			if job.Kind == JobKindSessionSegmentation {
-				if !cfg.Dreaming.IdleEnabled {
-					if job.ModelID != nil {
-						continue
-					}
+				if !cfg.Dreaming.IdleEnabled && job.ModelID != nil {
+					continue
 				}
 			} else if !s.idle.JobReady(job, cfg.Dreaming, selectionNowUS) {
 				continue
@@ -488,12 +456,9 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	if err != nil {
 		return TickOutcome{}, err
 	}
+	selected = FilterSynthesisForCooldown(selected, s.llmCooldown(cfg.Llm) > 0)
 
-	cooldown := s.llmCooldown(cfg.Llm)
-	selected = FilterSynthesisForCooldown(selected, cooldown > 0)
-
-	hasManualDeepDream := false
-	hasAnySynthesis := false
+	hasManualDeepDream, hasAnySynthesis := false, false
 	for _, item := range selected {
 		if item.Lane == LaneSynthesis {
 			hasAnySynthesis = true
@@ -510,13 +475,11 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	progress := Progress{Completed: completed, Retryable: retryable}
 
 	if len(selected) == 0 {
-		wake, wErr := s.ComputeNextWakeAt(ctx, progress.Retryable)
-		if wErr == nil {
+		if wake, wErr := s.ComputeNextWakeAt(ctx, progress.Retryable); wErr == nil {
 			nextWakeAt = &wake
 		}
 	} else {
-		onlySynthesis := true
-		hadImport := false
+		onlySynthesis, hadImport := true, false
 		for _, item := range selected {
 			if item.Lane != LaneSynthesis {
 				onlySynthesis = false
@@ -536,8 +499,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 		postCooldown := s.llmCooldown(cfg.Llm)
 		if onlySynthesis && postCooldown > 0 {
 			progress.Retryable = false
-			wake, wErr := s.ComputeNextWakeAt(ctx, false)
-			if wErr == nil {
+			if wake, wErr := s.ComputeNextWakeAt(ctx, false); wErr == nil {
 				nextWakeAt = &wake
 			}
 		}
@@ -547,13 +509,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	}
 
 	if cfg.Embedding.Enabled && s.embClient != nil {
-		bfProg, bfErr := s.backfill.RunOnce(
-			ctx,
-			cfg.Embedding,
-			s.store,
-			s.embClient,
-			s.clock.NowUS(),
-		)
+		bfProg, bfErr := s.backfill.RunOnce(ctx, cfg.Embedding, s.store, s.embClient, s.clock.NowUS())
 		if bfErr != nil {
 			slog.Warn("embedding backfill failed", "err", bfErr)
 		} else {
@@ -589,7 +545,6 @@ func (s *Scheduler) planLLMJobs(
 			return err
 		})
 		planned = append(planned, synthRetries...)
-
 		_, _ = retryFailedNonSynthesisLLMJobs(ctx, s.store, cfg, cfgHash, nowUS, PerLaneLimit)
 	}
 
@@ -598,19 +553,16 @@ func (s *Scheduler) planLLMJobs(
 	); err == nil {
 		planned = append(planned, segJobs...)
 	}
-
 	if cfg.Llm.Enabled && s.llmClient != nil {
 		if synthJobs, err := synthesis.PlanJobs(ctx, s.store, cfg, cfgHash, maxWall, nowUS, PerLaneLimit); err == nil {
 			planned = append(planned, synthJobs...)
 		}
 	}
-
 	if s.distill != nil && cfg.Llm.Enabled {
 		if distJobs, err := s.distill.PlanJobs(ctx, cfg, cfgHash, maxWall, PerLaneLimit, nowUS); err == nil {
 			planned = append(planned, distJobs...)
 		}
 	}
-
 	if s.dream != nil && cfg.Dreaming.DeepEnabled && cfg.Llm.Enabled {
 		if dreamJobs, err := s.dream.PlanScheduled(ctx, cfg, cfgHash, nowUS, PerLaneLimit); err == nil {
 			planned = append(planned, dreamJobs...)
@@ -621,13 +573,7 @@ func (s *Scheduler) planLLMJobs(
 		return nil
 	}
 	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		for _, job := range planned {
-			job.UpdatedSeq = tx.Seq()
-			if err := tx.UpsertJob(job); err != nil {
-				return err
-			}
-		}
-		return nil
+		return enqueueJobsTx(tx, planned, nowUS)
 	})
 }
 
@@ -638,52 +584,53 @@ func (s *Scheduler) dispatchSelected(
 	cfgHash [32]byte,
 	maxWall time.Duration,
 ) (Progress, error) {
-	var total Progress
+	var (
+		total         Progress
+		synthesisJobs []store.Job
+		hasManual     bool
+		hasImport     bool
+	)
 
 	for _, item := range selected {
-		if item.Lane == LaneSynthesis || item.Lane == LaneImport {
-			continue
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		nowUS := s.clock.NowUS()
-		claimed, err := s.ClaimJob(ctx, item.Job, cfg, cfgHash, nil, nowUS)
-		if err != nil {
-			return total, err
-		}
-		if claimed == nil {
-			total.Retryable = true
-			continue
-		}
-		prog, err := s.executeNonLLMJob(ctx, *claimed, cfg, nowUS)
-		if err != nil {
-			return total, err
-		}
-		total.Completed += prog.Completed
-		total.Retryable = total.Retryable || prog.Retryable
-	}
-
-	var synthesisJobs []store.Job
-	hasManual := false
-	for _, item := range selected {
-		if item.Lane == LaneSynthesis {
+		switch item.Lane {
+		case LaneSynthesis:
 			if dream.IsManualJob(item.Job) {
 				hasManual = true
 			}
 			synthesisJobs = append(synthesisJobs, item.Job)
+		case LaneImport:
+			hasImport = true
+		default:
+			if ctx.Err() != nil {
+				continue
+			}
+			nowUS := s.clock.NowUS()
+			claimed, err := s.ClaimJob(ctx, item.Job, cfg, cfgHash, nil, nowUS)
+			if err != nil {
+				return total, err
+			}
+			if claimed == nil {
+				total.Retryable = true
+				continue
+			}
+			prog, err := s.executeNonLLMJob(ctx, *claimed, cfg, nowUS)
+			if err != nil {
+				return total, err
+			}
+			total.Completed += prog.Completed
+			total.Retryable = total.Retryable || prog.Retryable
 		}
 	}
+
 	if len(synthesisJobs) > 0 && (cfg.Dreaming.MaxLlmTasksPerRun != 0 || hasManual) {
 		capped := synthesisJobs
 		if cfg.Dreaming.MaxLlmTasksPerRun == 0 {
-			manualOnly := make([]store.Job, 0, len(synthesisJobs))
+			capped = make([]store.Job, 0, len(synthesisJobs))
 			for _, j := range synthesisJobs {
 				if dream.IsManualJob(j) {
-					manualOnly = append(manualOnly, j)
+					capped = append(capped, j)
 				}
 			}
-			capped = manualOnly
 		} else if len(capped) > int(cfg.Dreaming.MaxLlmTasksPerRun) {
 			capped = capped[:cfg.Dreaming.MaxLlmTasksPerRun]
 		}
@@ -695,42 +642,28 @@ func (s *Scheduler) dispatchSelected(
 		total.Retryable = total.Retryable || synthProg.Retryable
 	}
 
-	if s.importer != nil {
-		hasImport := false
-		for _, item := range selected {
-			if item.Lane == LaneImport {
-				hasImport = true
+	if hasImport && s.importer != nil {
+		deadline := s.clock.Now().Add(ImportTickBudget)
+		for ctx.Err() == nil && s.clock.Now().Before(deadline) {
+			processed, err := s.importer.ProcessQueuedOnce(ctx, PerLaneLimit)
+			if err != nil {
+				total.Retryable = true
 				break
 			}
-		}
-		if hasImport {
-			deadline := s.clock.Now().Add(ImportTickBudget)
-			for {
-				if ctx.Err() != nil || !s.clock.Now().Before(deadline) {
-					break
-				}
-				processed, err := s.importer.ProcessQueuedOnce(ctx, PerLaneLimit)
-				if err != nil {
-					total.Retryable = true
-					break
-				}
-				total.Completed += processed
-				if processed == 0 {
-					break
-				}
-				more, _ := s.importer.HasRunnableJob(ctx)
-				if !more {
-					break
-				}
-				total.Retryable = true
+			total.Completed += processed
+			if processed == 0 {
+				break
 			}
+			if more, _ := s.importer.HasRunnableJob(ctx); !more {
+				break
+			}
+			total.Retryable = true
 		}
 	}
-
 	return total, nil
 }
 
-func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, cfg config.Config, nowUS int64) (Progress, error) {
+func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, _ config.Config, nowUS int64) (Progress, error) {
 	if fn, ok := s.customHandlers[job.Kind]; ok && fn != nil {
 		prog, err := fn(ctx, job)
 		if err != nil {
@@ -739,17 +672,13 @@ func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, cfg con
 		}
 		return prog, nil
 	}
-
 	switch job.Kind {
 	case JobKindCoreAutomatic:
 		return s.executeCoreAutomaticJob(ctx, job, nowUS)
-
 	case JobKindQuiescedBackup:
 		return s.executeQuiescedBackupJob(ctx, job, nowUS)
-
 	case JobKindQuiescedBackupVer:
 		return s.executeQuiescedBackupVerifyJob(ctx, job)
-
 	default:
 		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, nil
@@ -762,10 +691,7 @@ func (s *Scheduler) executeCoreAutomaticJob(ctx context.Context, job store.Job, 
 		return Progress{Completed: 1}, nil
 	}
 	resultRef, terminalState, reason, err := s.coreAutoHandler(ctx, job)
-	finishNowUS := s.clock.NowUS()
-	if finishNowUS < nowUS {
-		finishNowUS = nowUS
-	}
+	finishNowUS := max(s.clock.NowUS(), nowUS)
 	if err != nil {
 		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 			return Progress{Retryable: true}, nil
@@ -781,16 +707,12 @@ func (s *Scheduler) executeCoreAutomaticJob(ctx context.Context, job store.Job, 
 		outcome = "succeeded"
 	}
 	if reason == "" {
+		reason = outcome
 		if outcome == "succeeded" {
 			reason = "completed"
-		} else {
-			reason = "failed"
 		}
 	}
-	ref := resultRef
-	if ref == "" {
-		ref = job.TargetRevision
-	}
+	ref := firstNonEmpty(resultRef, job.TargetRevision)
 	_ = s.finishJobWithRef(ctx, job, outcome, reason, &ref, nil, finishNowUS)
 	return Progress{Completed: 1}, nil
 }
@@ -805,49 +727,32 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 	cooldown := s.llmCooldown(cfg.Llm)
 
 	next := now.Add(cfg.Dreaming.IntegritySweepInterval.Duration())
-	minTime := func(candidate time.Time) {
-		if candidate.Before(next) {
-			next = candidate
+	minTime := func(c time.Time) {
+		if c.Before(next) {
+			next = c
 		}
 	}
 
 	var (
-		activeJobs          []store.Job
-		supersededFailedIDs map[string]struct{}
-		hasActiveSession    bool
+		allJobs          []store.Job
+		hasActiveSession bool
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		activeJobs, err = rx.ListJobsByStates("queued", "leased", "failed")
-		if err != nil {
+		if allJobs, err = rx.ListJobsByStates("queued", "leased", "failed", "succeeded"); err != nil {
 			return err
-		}
-		if cooldown == 0 {
-			for _, job := range activeJobs {
-				if job.State != "failed" || job.BackoffUntilUS == nil || *job.BackoffUntilUS <= nowUS {
-					continue
-				}
-				if !isFailedLLMJobRetryableForWake(job, cfg, cfgHash) {
-					continue
-				}
-				superseded, sErr := hasNewerJobGeneration(rx.Conn(), job)
-				if sErr != nil {
-					return sErr
-				}
-				if superseded {
-					if supersededFailedIDs == nil {
-						supersededFailedIDs = make(map[string]struct{})
-					}
-					supersededFailedIDs[job.JobID] = struct{}{}
-				}
-			}
 		}
 		if cfg.Dreaming.IdleEnabled && cfg.Dreaming.MaxLlmTasksPerRun != 0 && cooldown == 0 {
 			if delay, ok, qErr := segment.NextQuietWakeDelay(rx, cfg.Segmentation, cfgHash, nowUS); qErr == nil && ok {
 				minTime(now.Add(delay))
 			}
 		}
-		hasActiveSession, _ = hasProspectiveActiveSession(rx)
+		hasActiveSession, _ = queryExists(rx.Conn(), `
+			SELECT 1 FROM sessions
+			WHERE source_missing = 0 AND prospective_repository_id IS NOT NULL
+			  AND (prospective_origin_closed IS NULL OR prospective_origin_closed = 0)
+			LIMIT 1
+		`)
 		return nil
 	}); err != nil {
 		return next, err
@@ -859,25 +764,23 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 		if idleDelay, ok := s.idle.NextIdleDelay(cfg.Dreaming, nowUS); ok {
 			minTime(now.Add(idleDelay))
 		}
-	}
-
-	for _, job := range activeJobs {
-		if job.State == "leased" && job.LeaseUntilUS != nil {
-			rem := max(*job.LeaseUntilUS-nowUS, int64(0))
-			minTime(now.Add(time.Duration(rem) * time.Microsecond))
+		maxGen := make(map[jobDedupKey]int64, len(allJobs))
+		for _, j := range allJobs {
+			k := jobDedupKey{kind: j.Kind, idempotencyKey: j.IdempotencyKey}
+			if prev, ok := maxGen[k]; !ok || j.TargetGeneration > prev {
+				maxGen[k] = j.TargetGeneration
+			}
 		}
-		if job.BackoffUntilUS == nil || *job.BackoffUntilUS <= nowUS {
-			continue
-		}
-		if cooldown == 0 && IsSynthesisLLMJobKind(job.Kind) {
-			if job.State == "queued" {
-				rem := *job.BackoffUntilUS - nowUS
-				minTime(now.Add(time.Duration(rem) * time.Microsecond))
-			} else if isFailedLLMJobRetryableForWake(job, cfg, cfgHash) {
-				if _, sup := supersededFailedIDs[job.JobID]; !sup {
-					rem := *job.BackoffUntilUS - nowUS
-					minTime(now.Add(time.Duration(rem) * time.Microsecond))
-				}
+		for _, job := range allJobs {
+			if job.BackoffUntilUS == nil || *job.BackoffUntilUS <= nowUS || !IsSynthesisLLMJobKind(job.Kind) {
+				continue
+			}
+			k := jobDedupKey{kind: job.Kind, idempotencyKey: job.IdempotencyKey}
+			if job.TargetGeneration < maxGen[k] {
+				continue
+			}
+			if job.State == "queued" || isFailedLLMJobRetryableForWake(job, cfg, cfgHash) {
+				minTime(now.Add(time.Duration(*job.BackoffUntilUS-nowUS) * time.Microsecond))
 			}
 		}
 	}
@@ -885,14 +788,11 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 	if retryable {
 		minTime(now.Add(RetryDelay))
 	}
-
 	if cfg.Dreaming.ForgettingEnabled && s.forgetting != nil {
 		intervalUS := int64(cfg.Dreaming.ForgettingSweepInterval.Seconds()) * 1_000_000
 		dueUS := satAddI64(s.forgetting.LastSweepAtUS(), intervalUS)
-		remUS := max(dueUS-nowUS, int64(0))
-		minTime(now.Add(time.Duration(remUS) * time.Microsecond))
+		minTime(now.Add(time.Duration(max(dueUS-nowUS, 0)) * time.Microsecond))
 	}
-
 	if hasActiveSession {
 		minTime(now.Add(ActiveSessionPollInterval))
 	}
@@ -906,27 +806,10 @@ func (s *Scheduler) llmCooldown(llmCfg config.LlmConfig) time.Duration {
 	}
 	var best time.Duration
 	if s.circuit != nil {
-		if d := s.circuit.CooldownRemaining(endpoint); d > best {
-			best = d
-		}
+		best = max(best, s.circuit.CooldownRemaining(endpoint))
 	}
 	if s.llmClient != nil {
-		if d := s.llmClient.CooldownRemaining(endpoint); d > best {
-			best = d
-		}
-		if d := s.llmClient.CooldownRemaining(""); d > best {
-			best = d
-		}
+		best = max(best, s.llmClient.CooldownRemaining(endpoint), s.llmClient.CooldownRemaining(""))
 	}
 	return best
-}
-
-func hasProspectiveActiveSession(rx *store.ReadTx) (bool, error) {
-	return queryExists(rx.Conn(), `
-		SELECT 1 FROM sessions
-		WHERE source_missing = 0
-		  AND prospective_repository_id IS NOT NULL
-		  AND (prospective_origin_closed IS NULL OR prospective_origin_closed = 0)
-		LIMIT 1
-	`)
 }

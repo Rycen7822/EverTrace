@@ -3,7 +3,6 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -18,8 +17,6 @@ import (
 	"evertrace/hosts/adapter/codex"
 	"evertrace/hosts/adapter/pi"
 	"evertrace/storage/store"
-
-	"golang.org/x/sys/unix"
 )
 
 type HostHomeRoots = adapter.HostHomeRoots
@@ -52,20 +49,25 @@ func installAdapterFor(h adapter.HostKind) adapter.InstallAdapter {
 	}
 }
 
-func hostConfigPath(h adapter.HostKind, homes HostHomeRoots) (string, error) {
+func hostConfigDirAndPath(h adapter.HostKind, homes HostHomeRoots) (dir, cfgPath string, err error) {
 	switch h {
 	case HostCodex:
-		return filepath.Join(homes.CodexHome, "config.toml"), nil
+		return homes.CodexHome, filepath.Join(homes.CodexHome, "config.toml"), nil
 	case HostPi:
-		return filepath.Join(homes.PiAgentDir, "mcp.json"), nil
+		return homes.PiAgentDir, filepath.Join(homes.PiAgentDir, "mcp.json"), nil
 	case HostAgy:
 		if homes.GeminiConfigErr != nil {
-			return "", homes.GeminiConfigErr
+			return "", "", homes.GeminiConfigErr
 		}
-		return agy.ManagedMCPConfigPath(homes.GeminiConfigDir), nil
+		return homes.GeminiConfigDir, agy.ManagedMCPConfigPath(homes.GeminiConfigDir), nil
 	default:
-		return "", adapter.ErrInstallInvalidType
+		return "", "", adapter.ErrInstallInvalidType
 	}
+}
+
+func hostConfigPath(h adapter.HostKind, homes HostHomeRoots) (string, error) {
+	_, p, err := hostConfigDirAndPath(h, homes)
+	return p, err
 }
 
 func hookInstallNote(h adapter.HostKind) string {
@@ -81,25 +83,6 @@ func hookInstallNote(h adapter.HostKind) string {
 	}
 }
 
-func probeHost(ctx context.Context, h adapter.HostKind, executable string, homes HostHomeRoots) bool {
-	switch h {
-	case HostCodex:
-		_, err := codex.ProbeInstallHost(ctx, executable, homes.CodexHome)
-		return err == nil
-	case HostPi:
-		_, err := pi.New().ProbeHost(ctx, executable, homes.PiAgentDir)
-		return err == nil
-	case HostAgy:
-		if homes.GeminiConfigErr != nil {
-			return false
-		}
-		_, err := agy.ProbeAgyHost(ctx, executable, homes.GeminiConfigDir)
-		return err == nil
-	default:
-		return false
-	}
-}
-
 func DetectHostTarget(ctx context.Context, executable string, homes HostHomeRoots, requested *HostTarget) (HostTarget, error) {
 	if !filepath.IsAbs(executable) {
 		return "", errors.New("Host executable must be an explicit absolute path")
@@ -109,8 +92,11 @@ func DetectHostTarget(ctx context.Context, executable string, homes HostHomeRoot
 	}
 	var matched []HostTarget
 	for _, candidate := range []HostTarget{HostCodex, HostPi, HostAgy} {
-		if probeHost(ctx, candidate, executable, homes) {
-			matched = append(matched, candidate)
+		dir, _, err := hostConfigDirAndPath(candidate, homes)
+		if err == nil {
+			if _, err := installAdapterFor(candidate).ProbeHost(ctx, executable, dir); err == nil {
+				matched = append(matched, candidate)
+			}
 		}
 	}
 	if requested != nil {
@@ -168,15 +154,13 @@ func HostInstallEnvFromDeps(cfgPath string, d *resolvedDeps) (*HostInstallEnv, e
 		return nil, err
 	}
 
-	var effective *config.EffectiveConfig
+	effective := config.DefaultEffectiveConfig()
 	if _, statErr := os.Lstat(absCfg); statErr == nil {
 		effective, _, err = LoadEffectiveConfig(absCfg, d.lookupEnv)
 		if err != nil {
 			return nil, err
 		}
-	} else if errors.Is(statErr, os.ErrNotExist) {
-		effective = config.DefaultEffectiveConfig()
-	} else {
+	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return nil, statErr
 	}
 
@@ -185,10 +169,8 @@ func HostInstallEnvFromDeps(cfgPath string, d *resolvedDeps) (*HostInstallEnv, e
 		return nil, err
 	}
 	home, _ := d.lookupEnv("HOME")
-
-	xdgCfg, hasXdg := d.lookupEnv("XDG_CONFIG_HOME")
 	configBase := filepath.Join(home, ".config")
-	if hasXdg && xdgCfg != "" {
+	if xdgCfg, ok := d.lookupEnv("XDG_CONFIG_HOME"); ok && xdgCfg != "" {
 		configBase = xdgCfg
 	}
 	unitPath, err := absPath(filepath.Join(configBase, "systemd", "user", ManagedUnitName))
@@ -207,7 +189,6 @@ func HostInstallEnvFromDeps(cfgPath string, d *resolvedDeps) (*HostInstallEnv, e
 	if pkgDir == "" || pkgDir == "." || pkgDir == cliExe {
 		return nil, errors.New("installation package directory unavailable")
 	}
-
 	dataRoot, err := resolveDataDir(effective.Config().Runtime.DataDir, d.lookupEnv)
 	if err != nil {
 		return nil, err
@@ -237,49 +218,18 @@ type UninstallOutcome struct {
 	UnknownHosts     []UnknownHostStatus
 }
 
-type MultiUninstallError struct {
-	Cause            error
-	FailedHost       *HostTarget
-	CompletedHosts   []HostTarget
-	CompletedBackups []string
-}
-
-func (e *MultiUninstallError) Error() string {
-	if len(e.CompletedHosts) == 0 {
-		return e.Cause.Error()
-	}
-	completed := make([]string, len(e.CompletedHosts))
-	for i, h := range e.CompletedHosts {
-		completed[i] = h.String()
-	}
-	failed := "unknown"
-	if e.FailedHost != nil {
-		failed = e.FailedHost.String()
-	}
-	return fmt.Sprintf(
-		"uninstall failed on %s (%v); completed removals (not rolled back): [%s]; completed backups: %v",
-		failed,
-		e.Cause,
-		strings.Join(completed, ", "),
-		e.CompletedBackups,
-	)
-}
-
-func (e *MultiUninstallError) Unwrap() error { return e.Cause }
-
 func InstallHostOffline(ctx context.Context, env *HostInstallEnv, target HostTarget, hostExecutable string) (*ManagedInstallResult, error) {
-	eff, configBytes, err := prepareOfflineConfig(env.Config)
+	eff, defaultCfg, err := prepareOfflineConfig(env.Config)
 	if err != nil {
 		return nil, err
 	}
-	return executeHostTransaction(ctx, env, target, hostExecutable, configBytes, false, true, func() error {
+	return executeHostInstall(ctx, env, target, hostExecutable, defaultCfg, false, true, func() error {
 		return EnsureRuntimeSnapshot(env.DataRoot, eff)
 	})
 }
 
 func UninstallHostOffline(ctx context.Context, env *HostInstallEnv, target UninstallHostTarget) (*UninstallOutcome, error) {
-	_, configBytes, err := prepareOfflineConfig(env.Config)
-	if err != nil {
+	if _, _, err := prepareOfflineConfig(env.Config); err != nil {
 		return nil, err
 	}
 
@@ -298,26 +248,19 @@ func UninstallHostOffline(ctx context.Context, env *HostInstallEnv, target Unins
 				otherPresent = true
 			}
 		}
-		res, err := executeHostTransaction(ctx, env, single, "", configBytes, true, !otherPresent, nil)
+		res, err := executeHostInstall(ctx, env, single, "", nil, true, !otherPresent, nil)
 		if err != nil {
 			return nil, err
 		}
-		return &UninstallOutcome{
-			Result:           res,
-			ServicePreserved: otherPresent,
-			UnknownHosts:     unknownHosts,
-		}, nil
+		return &UninstallOutcome{Result: res, ServicePreserved: otherPresent, UnknownHosts: unknownHosts}, nil
 	}
 
 	if env.Homes.GeminiConfigErr != nil {
-		return nil, &ManagedInstallError{
-			Stage: "host config",
-			Cause: env.Homes.GeminiConfigErr,
-		}
+		return nil, &ManagedInstallError{Stage: "host config", Cause: env.Homes.GeminiConfigErr}
 	}
 	var active []HostTarget
 	for _, host := range AllHostTargets {
-		if hostHasRemovableWiring(host, env) {
+		if used, err := hostUsesSharedService(host, env); err == nil && used {
 			active = append(active, host)
 		}
 	}
@@ -326,215 +269,159 @@ func UninstallHostOffline(ctx context.Context, env *HostInstallEnv, target Unins
 	}
 
 	var (
-		completedHosts []HostTarget
-		backups        []string
-		lastResult     *ManagedInstallResult
+		completed  []string
+		backups    []string
+		lastResult *ManagedInstallResult
 	)
 	for idx, host := range active {
-		manageService := idx+1 == len(active)
-		res, err := executeHostTransaction(ctx, env, host, "", configBytes, true, manageService, nil)
+		res, err := executeHostInstall(ctx, env, host, "", nil, true, idx+1 == len(active), nil)
 		if err != nil {
-			failed := host
-			return nil, &MultiUninstallError{
-				Cause:            err,
-				FailedHost:       &failed,
-				CompletedHosts:   completedHosts,
-				CompletedBackups: backups,
+			if len(completed) == 0 {
+				return nil, err
 			}
+			return nil, fmt.Errorf(
+				"uninstall failed on %s (%w); completed removals (not rolled back): [%s]; completed backups: %v",
+				host, err, strings.Join(completed, ", "), backups,
+			)
 		}
-		completedHosts = append(completedHosts, host)
+		completed = append(completed, host.String())
 		backups = append(backups, res.Backups...)
 		lastResult = res
 	}
 	lastResult.Backups = backups
-	return &UninstallOutcome{
-		Result:           lastResult,
-		ServicePreserved: false,
-	}, nil
+	return &UninstallOutcome{Result: lastResult, ServicePreserved: false}, nil
 }
 
-func executeHostTransaction(
+func executeHostInstall(
 	ctx context.Context,
 	env *HostInstallEnv,
 	target HostTarget,
 	hostExecutable string,
-	configBytes []byte,
+	defaultConfig []byte,
 	uninstall bool,
 	manageService bool,
 	ensureRuntime func() error,
 ) (*ManagedInstallResult, error) {
-	if manageService && filepath.Base(env.Unit) != ManagedUnitName {
-		return nil, &ManagedInstallError{Stage: "unit ownership", Cause: adapter.ErrInstallInvalidType}
+	fail := func(stage string, err error) (*ManagedInstallResult, error) {
+		return nil, &ManagedInstallError{Stage: stage, Cause: err}
 	}
-
-	hostCfgPath, err := hostConfigPath(target, env.Homes)
+	adp := installAdapterFor(target)
+	if adp == nil {
+		return fail("host probe", adapter.ErrInstallInvalidType)
+	}
+	cfgDir, hostCfgPath, err := hostConfigDirAndPath(target, env.Homes)
 	if err != nil {
-		return nil, &ManagedInstallError{Stage: "host config", Cause: err}
+		return fail("host config", err)
 	}
 
 	var hostHooksEnabled *bool
 	if !uninstall {
-		switch target {
-		case HostCodex:
-			if _, err := adapter.ValidateHostExecutable(hostExecutable); err != nil {
-				return nil, &ManagedInstallError{Stage: "host probe", Cause: err}
-			}
-			probe, err := codex.ProbeInstallHost(ctx, hostExecutable, env.Homes.CodexHome)
-			if err != nil {
-				return nil, &ManagedInstallError{Stage: "host probe", Cause: err}
-			}
+		probe, err := adp.ProbeHost(ctx, hostExecutable, cfgDir)
+		if err != nil {
+			return fail("host probe", err)
+		}
+		if target == HostCodex {
 			he := probe.HooksEnabled
 			hostHooksEnabled = &he
-		case HostPi:
-			if _, err := pi.New().ProbeHost(ctx, hostExecutable, env.Homes.PiAgentDir); err != nil {
-				return nil, &ManagedInstallError{Stage: "host probe", Cause: err}
+		}
+		for _, bin := range []string{env.CLI, env.MCP, env.Daemon, env.Hook} {
+			if _, err := adapter.ValidatePackageBinary(bin); err != nil {
+				return fail("package assets", err)
 			}
-		case HostAgy:
-			if _, err := agy.ProbeAgyHost(ctx, hostExecutable, env.Homes.GeminiConfigDir); err != nil {
-				return nil, &ManagedInstallError{Stage: "host probe", Cause: err}
-			}
-		default:
-			return nil, &ManagedInstallError{Stage: "host probe", Cause: adapter.ErrInstallInvalidType}
 		}
 	}
 
-	adapterPaths := adapter.ManagedInstallPaths{
+	plan, err := adp.PlanInstall(adapter.ManagedInstallPaths{
 		DataRoot:       env.DataRoot,
 		ConfigPath:     env.Config,
 		HostExecutable: hostExecutable,
+		HostConfigDir:  cfgDir,
 		HookBinary:     env.Hook,
 		McpBinary:      env.MCP,
 		DaemonBinary:   env.Daemon,
-	}
-	var plan *adapter.InstallPlan
-	switch target {
-	case HostCodex:
-		adapterPaths.HostConfigDir = env.Homes.CodexHome
-		plan, err = codex.New().PlanInstall(adapterPaths, uninstall)
-	case HostPi:
-		adapterPaths.HostConfigDir = env.Homes.PiAgentDir
-		plan, err = pi.New().PlanInstall(adapterPaths, uninstall)
-	case HostAgy:
-		adapterPaths.HostConfigDir = env.Homes.GeminiConfigDir
-		plan, err = agy.PlanInstall(adapterPaths, uninstall)
-	}
+	}, uninstall)
 	if err != nil {
-		return nil, &ManagedInstallError{Stage: "host wiring", Cause: err}
+		return fail("host wiring", err)
 	}
 
-	var edits []*adapter.InstallFile
-	closeEdits := func() {
-		for _, e := range edits {
-			_ = e.Close()
-		}
-	}
-	defer closeEdits()
-
-	var unitEdit *adapter.InstallFile
-	unitExists := false
-
+	var (
+		expectedUnit     []byte
+		unitExists       bool
+		serviceAvailable bool
+	)
 	if manageService {
-		cfgDir := filepath.Dir(env.Config)
-		cfgDirExists, dirErr := adapter.DirExistsNoSymlink(cfgDir)
-		if dirErr != nil {
-			return nil, &ManagedInstallError{Stage: "configuration", Cause: dirErr}
+		if filepath.Base(env.Unit) != ManagedUnitName {
+			return fail("unit ownership", adapter.ErrInstallInvalidType)
 		}
-		if !uninstall && !cfgDirExists {
-			if err := adapter.EnsureInstallParent(cfgDir); err != nil {
-				return nil, &ManagedInstallError{Stage: "configuration", Cause: err}
-			}
-			cfgDirExists = true
+		if expectedUnit, err = RenderSystemdUnit(env.Daemon, env.Config); err != nil {
+			return fail("unit ownership", err)
 		}
-		if cfgDirExists {
-			cfgFile, err := adapter.OpenInstallFile(env.Config)
-			if err != nil {
-				return nil, &ManagedInstallError{Stage: "configuration", Cause: err}
-			}
-			edits = append(edits, cfgFile)
-			orig, hasOrig := cfgFile.Original()
-			if hasOrig {
-				if !bytes.Equal(orig, configBytes) {
-					return nil, &ManagedInstallError{Stage: "configuration", Cause: adapter.ErrInstallInvalidType}
-				}
-				cfgFile.SetDesired(orig)
-			} else if !uninstall {
-				cfgFile.SetDesired(configBytes)
-			} else {
-				cfgFile.SetDelete()
+		if unitExists, err = inspectManagedUnit(env.Unit, expectedUnit); err != nil {
+			return fail("unit ownership", err)
+		}
+		if serviceAvailable, err = probeUserService(ctx, env.Systemctl, env.Unit, unitExists); err != nil {
+			return fail("service probe", err)
+		}
+	}
+
+	if !uninstall {
+		if err := adapter.EnsureInstallParent(env.DataRoot); err != nil {
+			return fail("runtime preparation", err)
+		}
+		if ensureRuntime != nil {
+			if err := ensureRuntime(); err != nil {
+				return fail("runtime preparation", err)
 			}
 		}
 	}
 
-	for _, pf := range plan.Files {
-		parent := filepath.Dir(pf.Path)
-		if !pf.Delete {
-			if err := adapter.EnsureInstallParent(parent); err != nil {
-				return nil, &ManagedInstallError{Stage: "host wiring", Cause: err}
-			}
-		}
-		f, err := adapter.OpenInstallFile(pf.Path)
-		if err != nil {
-			return nil, &ManagedInstallError{Stage: "host wiring", Cause: err}
-		}
-		edits = append(edits, f)
-		if pf.Mode != 0 {
-			f.SetMode(pf.Mode)
-		}
-		if pf.Delete {
-			f.SetDelete()
-		} else {
-			f.SetDesired(pf.Content)
+	if manageService && serviceAvailable && uninstall && unitExists {
+		if err := requireUserService(ctx, env.Systemctl, "disable", "--now", ManagedUnitName); err != nil {
+			return fail("service removal", err)
 		}
 	}
 
+	var fileOps []adapter.InstallPlanFile
+	if manageService && !uninstall && len(defaultConfig) > 0 {
+		fileOps = append(fileOps, adapter.InstallPlanFile{Path: env.Config, Mode: 0o600, Content: defaultConfig})
+	}
+	fileOps = append(fileOps, plan.Files...)
 	if manageService {
-		expectedUnit, err := RenderSystemdUnit(env.Daemon, env.Config)
-		if err != nil {
-			return nil, &ManagedInstallError{Stage: "unit ownership", Cause: err}
-		}
-		unitDir := filepath.Dir(env.Unit)
-		unitDirExists, dirErr := adapter.DirExistsNoSymlink(unitDir)
-		if dirErr != nil {
-			return nil, &ManagedInstallError{Stage: "unit ownership", Cause: dirErr}
-		}
-		if !uninstall && !unitDirExists {
-			if err := adapter.EnsureInstallParent(unitDir); err != nil {
-				return nil, &ManagedInstallError{Stage: "unit ownership", Cause: err}
-			}
-			unitDirExists = true
-		}
-		if unitDirExists {
-			unitFile, err := adapter.OpenInstallFile(env.Unit)
-			if err != nil {
-				return nil, &ManagedInstallError{Stage: "unit ownership", Cause: err}
-			}
-			unitEdit = unitFile
-			edits = append(edits, unitFile)
-			origUnit, hasOrigUnit := unitFile.Original()
-			if hasOrigUnit {
-				if !IsManagedSystemdUnit(origUnit) || !bytes.Equal(origUnit, expectedUnit) {
-					return nil, &ManagedInstallError{Stage: "unit ownership", Cause: adapter.ErrInstallInvalidType}
-				}
-				unitExists = true
-			}
-			if uninstall {
-				unitFile.SetDelete()
-			} else {
-				unitFile.SetDesired(expectedUnit)
-			}
+		if uninstall && unitExists {
+			fileOps = append(fileOps, adapter.InstallPlanFile{Path: env.Unit, Mode: 0o600, Delete: true})
+		} else if !uninstall && !unitExists {
+			fileOps = append(fileOps, adapter.InstallPlanFile{Path: env.Unit, Mode: 0o600, Content: expectedUnit})
 		}
 	}
 
-	postPublish := func() {
+	var backups []string
+	for _, op := range fileOps {
+		bp, err := applyInstallFile(op)
+		if err != nil {
+			return fail("configuration publication", err)
+		}
+		if bp != "" {
+			backups = append(backups, bp)
+		}
+	}
+
+	if manageService && serviceAvailable && ((uninstall && unitExists) || (!uninstall && !unitExists)) {
+		if err := requireUserService(ctx, env.Systemctl, "daemon-reload"); err != nil {
+			return fail("service publication", err)
+		}
 		if !uninstall {
-			return
+			if err := requireUserService(ctx, env.Systemctl, "enable", "--now", ManagedUnitName); err != nil {
+				return fail("service publication", err)
+			}
 		}
-		switch target {
-		case HostPi:
+	}
+
+	if uninstall {
+		if target == HostPi {
 			if extPath, err := pi.ManagedExtensionPath(hostCfgPath); err == nil {
 				_ = os.Remove(filepath.Dir(extPath))
 			}
-		case HostAgy:
+		} else if target == HostAgy {
 			if pluginDir, err := agy.ManagedPluginDir(hostCfgPath); err == nil {
 				_ = os.Remove(filepath.Join(pluginDir, "rules"))
 				_ = os.Remove(pluginDir)
@@ -542,27 +429,20 @@ func executeHostTransaction(
 		}
 	}
 
-	return ExecuteManagedTransaction(
-		ctx,
-		ManagedTransactionSpec{
-			DataRoot:         env.DataRoot,
-			ConfigPath:       env.Config,
-			UnitPath:         env.Unit,
-			CLIPath:          env.CLI,
-			MCPPath:          env.MCP,
-			HookPath:         env.Hook,
-			DaemonPath:       env.Daemon,
-			SystemctlPath:    env.Systemctl,
-			Uninstall:        uninstall,
-			ManageService:    manageService,
-			HostHooksEnabled: hostHooksEnabled,
-			UnitEdit:         unitEdit,
-			UnitExists:       unitExists,
-		},
-		edits,
-		ensureRuntime,
-		postPublish,
-	)
+	qDaemon, err := adapter.ShellQuotePath(env.Daemon)
+	if err != nil {
+		return fail("manual command", err)
+	}
+	qConfig, err := adapter.ShellQuotePath(env.Config)
+	if err != nil {
+		return fail("manual command", err)
+	}
+	return &ManagedInstallResult{
+		ServiceAvailable: serviceAvailable,
+		Backups:          backups,
+		ManualCommand:    qDaemon + " --config " + qConfig,
+		HostHooksEnabled: hostHooksEnabled,
+	}, nil
 }
 
 func hostUsesSharedService(target HostTarget, env *HostInstallEnv) (bool, error) {
@@ -577,134 +457,60 @@ func hostUsesSharedService(target HostTarget, env *HostInstallEnv) (bool, error)
 	if _, err := adp.VerifyWiring(env.DataRoot, env.Config, cfgPath); err == nil {
 		return true, nil
 	}
-	switch target {
-	case HostCodex:
-		return probeHostFileUnwiredOrUnknown(cfgPath, func(raw []byte) bool {
-			return strings.Contains(string(raw), codex.OwnedWiringBegin)
-		})
-	case HostPi:
-		if _, err := pi.InspectMCPExposure(cfgPath); err == nil {
-			return true, nil
-		}
-		return probeHostFileUnwiredOrUnknown(cfgPath, func(raw []byte) bool {
-			return bytes.Contains(raw, []byte(`"evertrace"`))
-		})
-	case HostAgy:
-		if agy.HasServiceManagedWiring(env.DataRoot, env.Config, cfgPath) {
-			return true, nil
-		}
-		pluginDir, err := agy.ManagedPluginDir(cfgPath)
-		if err != nil {
-			return false, err
-		}
-		exists, err := adapter.DirExistsNoSymlink(pluginDir)
-		if err != nil {
-			return false, err
-		}
-		if !exists {
-			return false, nil
-		}
-		return probeHostFileUnwiredOrUnknown(cfgPath, func(raw []byte) bool {
-			return bytes.Contains(raw, []byte(`"evertrace_memory"`))
-		})
-	default:
-		return false, adapter.ErrInstallInvalidType
+	if adp.HasRemovableManagedWiring(env.DataRoot, env.Config, cfgPath) {
+		return true, nil
 	}
-}
-
-func probeHostFileUnwiredOrUnknown(cfgPath string, looksManaged func([]byte) bool) (bool, error) {
-	parent := filepath.Dir(cfgPath)
-	parentExists, err := adapter.DirExistsNoSymlink(parent)
-	if err != nil {
+	if target == HostAgy && agy.HasServiceManagedWiring(env.DataRoot, env.Config, cfgPath) {
+		return true, nil
+	}
+	parentExists, err := adapter.DirExistsNoSymlink(filepath.Dir(cfgPath))
+	if err != nil || !parentExists {
 		return false, err
 	}
-	if !parentExists {
+	if _, err := os.Lstat(cfgPath); errors.Is(err, os.ErrNotExist) {
 		return false, nil
-	}
-	var st unix.Stat_t
-	if err := unix.Lstat(cfgPath, &st); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
+	} else if err != nil {
 		return false, adapter.ErrInstallIO
 	}
 	f, err := adapter.OpenInstallFile(cfgPath)
 	if err != nil {
 		return false, err
 	}
-	defer f.Close()
-	raw, exists := f.Original()
-	if !exists {
-		return false, nil
-	}
-	if looksManaged != nil && looksManaged(raw) {
-		return true, nil
-	}
+	_ = f.Close()
 	return false, nil
 }
 
-func hostHasRemovableWiring(target HostTarget, env *HostInstallEnv) bool {
-	if used, err := hostUsesSharedService(target, env); err == nil && used {
-		return true
-	}
-	cfgPath, err := hostConfigPath(target, env.Homes)
-	if err != nil {
-		return false
-	}
-	switch target {
-	case HostCodex:
-		return codex.New().HasRemovableManagedWiring(env.DataRoot, env.Config, cfgPath)
-	case HostAgy:
-		return agy.HasRemovableManagedFiles(cfgPath)
-	case HostPi:
-		return pi.New().HasRemovableManagedWiring(env.DataRoot, env.Config, cfgPath)
-	default:
-		return false
-	}
-}
-
+// prepareOfflineConfig validates an existing config (returning nil defaultCfg)
+// or renders default config bytes when configPath does not yet exist.
 func prepareOfflineConfig(configPath string) (*config.EffectiveConfig, []byte, error) {
 	fail := func() error {
 		return &ManagedInstallError{Stage: "configuration", Cause: adapter.ErrInstallInvalidType}
 	}
-	var st unix.Stat_t
-	err := unix.Lstat(configPath, &st)
-	if err == nil {
-		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size < 0 || st.Size > adapter.MaxInstallFileBytes {
+	if _, err := os.Lstat(configPath); err == nil {
+		eff, lErr := config.LoadFile(configPath)
+		if lErr != nil {
 			return nil, nil, fail()
 		}
-		raw, rErr := config.ReadConfinedFile(configPath, adapter.MaxInstallFileBytes)
-		if rErr != nil {
-			return nil, nil, fail()
-		}
-		eff, pErr := config.ParseTOML(string(raw))
-		if pErr != nil {
-			return nil, nil, fail()
-		}
-		return eff, raw, nil
+		return eff, nil, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, nil, fail()
 	}
-	if errors.Is(err, unix.ENOENT) {
-		eff := config.DefaultEffectiveConfig()
-		rendered, rErr := eff.ToTOML()
-		if rErr != nil {
-			return nil, nil, fail()
-		}
-		return eff, []byte(rendered), nil
+	eff := config.DefaultEffectiveConfig()
+	rendered, err := eff.ToTOML()
+	if err != nil {
+		return nil, nil, fail()
 	}
-	return nil, nil, fail()
+	return eff, []byte(rendered), nil
 }
 
 func EnsureRuntimeSnapshot(dataRoot string, eff *config.EffectiveConfig) error {
 	snapshotPath := wire.SnapshotPath(dataRoot)
-	var st unix.Stat_t
-	err := unix.Lstat(snapshotPath, &st)
-	if err == nil {
+	if _, err := os.Lstat(snapshotPath); err == nil {
 		if _, loadErr := wire.LoadRuntimeSnapshot(snapshotPath); loadErr != nil {
 			return adapter.ErrInstallInvalidType
 		}
 		return nil
-	}
-	if !errors.Is(err, unix.ENOENT) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return adapter.ErrInstallIO
 	}
 
@@ -717,12 +523,11 @@ func EnsureRuntimeSnapshot(dataRoot string, eff *config.EffectiveConfig) error {
 	}
 	defer lock.Close()
 
-	if err := unix.Lstat(snapshotPath, &st); err == nil {
+	if _, err := os.Lstat(snapshotPath); err == nil {
 		return adapter.ErrInstallInvalidType
-	} else if !errors.Is(err, unix.ENOENT) {
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return adapter.ErrInstallIO
 	}
-
 	snap, err := wire.ForDataDir(lock.DataDir(), 1, eff.Hash())
 	if err != nil {
 		return adapter.ErrInstallInvalidType
@@ -733,13 +538,7 @@ func EnsureRuntimeSnapshot(dataRoot string, eff *config.EffectiveConfig) error {
 	return nil
 }
 
-func runInstall(
-	ctx context.Context,
-	cfgPath string,
-	requestedHost *HostTarget,
-	hostExecutable string,
-	d *resolvedDeps,
-) error {
+func runInstall(ctx context.Context, cfgPath string, requestedHost *HostTarget, hostExecutable string, d *resolvedDeps) error {
 	if !filepath.IsAbs(hostExecutable) {
 		return errors.New("Host executable must be an explicit absolute path")
 	}
@@ -756,13 +555,7 @@ func runInstall(
 		return err
 	}
 
-	fmt.Fprintf(
-		d.stdout,
-		"install: host=%s hook=%s systemd_available=%t\n",
-		target,
-		hookInstallNote(target),
-		result.ServiceAvailable,
-	)
+	fmt.Fprintf(d.stdout, "install: host=%s hook=%s systemd_available=%t\n", target, hookInstallNote(target), result.ServiceAvailable)
 	if !result.ServiceAvailable {
 		fmt.Fprintf(d.stdout, "manual daemon command (service not managed): %s\n", result.ManualCommand)
 	}
@@ -788,17 +581,10 @@ func runUninstall(ctx context.Context, cfgPath string, target UninstallHostTarge
 	fmt.Fprintf(
 		d.stdout,
 		"uninstall: host=%s hook=unwired systemd_available=%t service_preserved=%t\n",
-		target,
-		outcome.Result.ServiceAvailable,
-		outcome.ServicePreserved,
+		target, outcome.Result.ServiceAvailable, outcome.ServicePreserved,
 	)
 	for _, unknown := range outcome.UnknownHosts {
-		fmt.Fprintf(
-			d.stdout,
-			"warning: %s host wiring status unknown (%v); shared service preserved\n",
-			unknown.Host,
-			unknown.Cause,
-		)
+		fmt.Fprintf(d.stdout, "warning: %s host wiring status unknown (%v); shared service preserved\n", unknown.Host, unknown.Cause)
 	}
 	if !outcome.Result.ServiceAvailable && !outcome.ServicePreserved {
 		fmt.Fprintf(d.stdout, "manual daemon command (service not managed): %s\n", outcome.Result.ManualCommand)

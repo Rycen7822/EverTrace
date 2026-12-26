@@ -7,22 +7,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"evertrace/core/security"
 	"evertrace/hosts/adapter"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
 	ManagedUnitHeader = "# EverTrace managed user unit v1"
-
-	ManagedUnitName = "evertraced.service"
+	ManagedUnitName   = "evertraced.service"
 
 	SystemdUnitTemplate = `# EverTrace managed user unit v1
 [Unit]
@@ -56,11 +53,6 @@ func (e ServiceExitError) Error() string {
 	return fmt.Sprintf("systemctl --user exited with status %d", e.Code)
 }
 
-type ServiceState struct {
-	Enabled bool
-	Active  bool
-}
-
 type ManagedInstallResult struct {
 	ServiceAvailable bool
 	Backups          []string
@@ -69,16 +61,12 @@ type ManagedInstallResult struct {
 }
 
 type ManagedInstallError struct {
-	Stage     string
-	Cause     error
-	Preserved []string
+	Stage string
+	Cause error
 }
 
 func (e *ManagedInstallError) Error() string {
-	if len(e.Preserved) == 0 {
-		return fmt.Sprintf("install failed during %s: %v", e.Stage, e.Cause)
-	}
-	return fmt.Sprintf("install failed during %s: %v (preserved: %v)", e.Stage, e.Cause, e.Preserved)
+	return fmt.Sprintf("install failed during %s: %v", e.Stage, e.Cause)
 }
 
 func (e *ManagedInstallError) Unwrap() error { return e.Cause }
@@ -125,62 +113,54 @@ func RenderSystemdUnit(daemonPath, configPath string) ([]byte, error) {
 		return nil, err
 	}
 	rendered := strings.Replace(SystemdUnitTemplate, "@DAEMON@", qDaemon, 1)
-	rendered = strings.Replace(rendered, "@CONFIG@", qConfig, 1)
-	return []byte(rendered), nil
+	return []byte(strings.Replace(rendered, "@CONFIG@", qConfig, 1)), nil
 }
 
 func IsManagedSystemdUnit(data []byte) bool {
 	return bytes.HasPrefix(data, []byte(ManagedUnitHeader+"\n"))
 }
 
-func ProbeUserService(ctx context.Context, systemctlPath, unitPath string, unitExists bool) (bool, *ServiceState, error) {
-	var st unix.Stat_t
-	if err := unix.Lstat(systemctlPath, &st); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil, nil
+func inspectManagedUnit(unitPath string, expected []byte) (bool, error) {
+	exists, err := adapter.DirExistsNoSymlink(filepath.Dir(unitPath))
+	if err != nil || !exists {
+		return false, err
+	}
+	f, err := adapter.OpenInstallFile(unitPath)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	orig, hasOrig := f.Original()
+	if !hasOrig {
+		return false, nil
+	}
+	if !IsManagedSystemdUnit(orig) || !bytes.Equal(orig, expected) {
+		return false, adapter.ErrInstallInvalidType
+	}
+	return true, nil
+}
+
+func probeUserService(ctx context.Context, systemctlPath, unitPath string, unitExists bool) (bool, error) {
+	if _, err := os.Lstat(systemctlPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
 		}
-		return false, nil, adapter.ErrInstallIO
+		return false, adapter.ErrInstallIO
 	}
 	if _, err := adapter.ValidatePackageBinary(systemctlPath); err != nil {
-		return false, nil, err
+		return false, err
 	}
-
 	code, fragment, err := runUserSystemctl(ctx, systemctlPath, "show", ManagedUnitName, "--property=FragmentPath", "--value")
 	if err != nil {
-		return false, nil, err
-	}
-	trimmedFrag := strings.TrimSpace(fragment)
-	if code == 0 && trimmedFrag != "" && (!unitExists || trimmedFrag != unitPath) {
-		return false, nil, adapter.ErrInstallInvalidType
+		return false, err
 	}
 	if code != 0 {
-		return false, nil, nil
+		return false, nil
 	}
-
-	var prev *ServiceState
-	if unitExists {
-		_, enabledOut, err := runUserSystemctl(ctx, systemctlPath, "is-enabled", ManagedUnitName)
-		if err != nil {
-			return false, nil, err
-		}
-		_, activeOut, err := runUserSystemctl(ctx, systemctlPath, "is-active", ManagedUnitName)
-		if err != nil {
-			return false, nil, err
-		}
-		enabledStr := strings.TrimSpace(enabledOut)
-		activeStr := strings.TrimSpace(activeOut)
-		if enabledStr != "enabled" && enabledStr != "disabled" {
-			return false, nil, adapter.ErrInstallInvalidType
-		}
-		if activeStr != "active" && activeStr != "inactive" && activeStr != "failed" {
-			return false, nil, adapter.ErrInstallInvalidType
-		}
-		prev = &ServiceState{
-			Enabled: enabledStr == "enabled",
-			Active:  activeStr == "active",
-		}
+	if frag := strings.TrimSpace(fragment); frag != "" && (!unitExists || frag != unitPath) {
+		return false, adapter.ErrInstallInvalidType
 	}
-	return true, prev, nil
+	return true, nil
 }
 
 func requireUserService(ctx context.Context, systemctlPath string, args ...string) error {
@@ -210,225 +190,33 @@ func runUserSystemctl(ctx context.Context, systemctlPath string, args ...string)
 	return code, string(data), nil
 }
 
-type ManagedTransactionSpec struct {
-	DataRoot         string
-	ConfigPath       string
-	UnitPath         string
-	CLIPath          string
-	MCPPath          string
-	HookPath         string
-	DaemonPath       string
-	SystemctlPath    string
-	Uninstall        bool
-	ManageService    bool
-	HostHooksEnabled *bool
-	UnitEdit         *adapter.InstallFile
-	UnitExists       bool
-}
-
-func ExecuteManagedTransaction(
-	ctx context.Context,
-	spec ManagedTransactionSpec,
-	edits []*adapter.InstallFile,
-	ensureRuntime func() error,
-	postPublish func(),
-) (*ManagedInstallResult, error) {
-	var (
-		serviceStarted   bool
-		serviceAttempted bool
-		previousService  *ServiceState
-		stage            = "service probe"
-	)
-
-	run := func() (*ManagedInstallResult, error) {
-		var serviceAvailable bool
-		if spec.ManageService {
-			avail, prev, err := ProbeUserService(ctx, spec.SystemctlPath, spec.UnitPath, spec.UnitExists)
-			if err != nil {
-				return nil, err
-			}
-			serviceAvailable = avail
-			previousService = prev
+// applyInstallFile writes (via atomic temp+rename) or removes a single planned file,
+// backing up any modified or deleted existing file.
+func applyInstallFile(pf adapter.InstallPlanFile) (string, error) {
+	parent := filepath.Dir(pf.Path)
+	if pf.Delete {
+		exists, err := adapter.DirExistsNoSymlink(parent)
+		if err != nil || !exists {
+			return "", err
 		}
-
-		if !spec.Uninstall {
-			stage = "package assets"
-			for _, bin := range []string{spec.CLIPath, spec.MCPPath, spec.DaemonPath, spec.HookPath} {
-				if _, err := adapter.ValidatePackageBinary(bin); err != nil {
-					return nil, err
-				}
-			}
-			if err := adapter.EnsureInstallParent(spec.DataRoot); err != nil {
-				return nil, err
-			}
-			stage = "runtime preparation"
-			if ensureRuntime != nil {
-				if err := ensureRuntime(); err != nil {
-					return nil, err
-				}
-			}
-		}
-
-		if spec.ManageService && serviceAvailable && spec.Uninstall && spec.UnitExists {
-			stage = "service removal"
-			for _, edit := range edits {
-				if err := revalidateOriginal(edit); err != nil {
-					return nil, err
-				}
-			}
-			serviceAttempted = true
-			if err := requireUserService(ctx, spec.SystemctlPath, "disable", "--now", ManagedUnitName); err != nil {
-				return nil, err
-			}
-		}
-
-		stage = "configuration publication"
-		for _, edit := range edits {
-			if err := edit.Publish(); err != nil {
-				return nil, err
-			}
-		}
-
-		stage = "service publication"
-		if spec.ManageService && serviceAvailable && ((spec.Uninstall && spec.UnitExists) || (!spec.Uninstall && !spec.UnitExists)) {
-			for _, edit := range edits {
-				if err := revalidateCurrent(edit); err != nil {
-					return nil, err
-				}
-			}
-			serviceAttempted = true
-			if err := requireUserService(ctx, spec.SystemctlPath, "daemon-reload"); err != nil {
-				return nil, err
-			}
-			if !spec.Uninstall {
-				serviceStarted = true
-				if err := requireUserService(ctx, spec.SystemctlPath, "enable", "--now", ManagedUnitName); err != nil {
-					return nil, err
-				}
-			}
-		}
-
-		if postPublish != nil {
-			postPublish()
-		}
-
-		qDaemon, err := adapter.ShellQuotePath(spec.DaemonPath)
-		if err != nil {
-			return nil, err
-		}
-		qConfig, err := adapter.ShellQuotePath(spec.ConfigPath)
-		if err != nil {
-			return nil, err
-		}
-		var backups []string
-		for _, edit := range edits {
-			if bp := edit.BackupPath(); bp != "" {
-				backups = append(backups, bp)
-			}
-		}
-		return &ManagedInstallResult{
-			ServiceAvailable: serviceAvailable,
-			Backups:          backups,
-			ManualCommand:    qDaemon + " --config " + qConfig,
-			HostHooksEnabled: spec.HostHooksEnabled,
-		}, nil
+	} else if err := adapter.EnsureInstallParent(parent); err != nil {
+		return "", err
 	}
-
-	res, err := run()
-	if err == nil {
-		return res, nil
+	f, err := adapter.OpenInstallFile(pf.Path)
+	if err != nil {
+		return "", err
 	}
-
-	var preserved []string
-	unitOwned := false
-	if spec.UnitEdit != nil {
-		unitOwned = revalidateRollbackOwnership(spec.UnitEdit) == nil
+	defer f.Close()
+	if pf.Mode != 0 {
+		f.SetMode(pf.Mode)
 	}
-
-	rollbackComplete := true
-	if serviceStarted {
-		if !unitOwned || requireUserService(ctx, spec.SystemctlPath, "disable", "--now", ManagedUnitName) != nil {
-			rollbackComplete = false
-			preserved = append(preserved, spec.UnitPath)
-		}
+	if pf.Delete {
+		f.SetDelete()
+	} else {
+		f.SetDesired(pf.Content)
 	}
-
-	for i := len(edits) - 1; i >= 0; i-- {
-		edit := edits[i]
-		if rbErr := edit.Rollback(); rbErr != nil {
-			rollbackComplete = false
-			preserved = append(preserved, edit.Path())
-		}
-		if tp := edit.TempPath(); tp != "" {
-			preserved = append(preserved, tp)
-		}
-		if bp := edit.BackupPath(); bp != "" {
-			var st unix.Stat_t
-			if unix.Fstatat(unix.AT_FDCWD, bp, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
-				preserved = append(preserved, bp)
-			}
-		}
+	if err := f.Publish(); err != nil {
+		return "", err
 	}
-
-	if serviceAttempted && unitOwned && rollbackComplete {
-		if requireUserService(ctx, spec.SystemctlPath, "daemon-reload") != nil {
-			preserved = append(preserved, spec.UnitPath)
-		}
-		if previousService != nil {
-			enableAction := "disable"
-			if previousService.Enabled {
-				enableAction = "enable"
-			}
-			activeAction := "stop"
-			if previousService.Active {
-				activeAction = "start"
-			}
-			for _, action := range []string{enableAction, activeAction} {
-				if requireUserService(ctx, spec.SystemctlPath, action, ManagedUnitName) != nil {
-					preserved = append(preserved, spec.UnitPath)
-				}
-			}
-		}
-	} else if serviceAttempted {
-		preserved = append(preserved, spec.UnitPath)
-	}
-
-	return nil, &ManagedInstallError{
-		Stage:     stage,
-		Cause:     err,
-		Preserved: preserved,
-	}
-}
-
-func revalidateOriginal(edit *adapter.InstallFile) error {
-	var expected *security.FileIdentity
-	if id, ok := edit.OriginalIdentity(); ok {
-		idCopy := id
-		expected = &idCopy
-	}
-	return edit.Revalidate(expected)
-}
-
-func revalidateCurrent(edit *adapter.InstallFile) error {
-	if edit.IsUnchangedFromOriginal() {
-		return revalidateOriginal(edit)
-	}
-	var expected *security.FileIdentity
-	if id, ok := edit.PublishedIdentity(); ok {
-		idCopy := id
-		expected = &idCopy
-	}
-	return edit.Revalidate(expected)
-}
-
-func revalidateRollbackOwnership(edit *adapter.InstallFile) error {
-	if edit.IsChanged() {
-		var expected *security.FileIdentity
-		if id, ok := edit.PublishedIdentity(); ok {
-			idCopy := id
-			expected = &idCopy
-		}
-		return edit.Revalidate(expected)
-	}
-	return revalidateOriginal(edit)
+	return f.BackupPath(), nil
 }

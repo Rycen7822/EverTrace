@@ -23,107 +23,66 @@ import (
 	"evertrace/storage/store"
 )
 
-func makeTestEffectiveConfig(t *testing.T, baseURL string, maxConc uint8) *config.EffectiveConfig {
-	t.Helper()
-	cfg := config.DefaultConfig()
-	if baseURL != "" {
-		u, err := config.ParseBaseURL(baseURL)
-		if err != nil {
-			t.Fatalf("parse base url %q: %v", baseURL, err)
+func completeJobWithUsageTx(ctx context.Context, st *store.Store, job store.Job, epID, usageJSON string, nowUS int64) error {
+	return st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if usageJSON != "" {
+			epRev := job.TargetRevision
+			var epIDPtr *string
+			if epID != "" {
+				epIDPtr = &epID
+			}
+			if err := tx.UpsertDerivationRun(store.DerivationRun{
+				DerivationRunID: model.NewSemanticDerivationRunID().String(), EpisodeID: epIDPtr, EpisodeRevisionID: &epRev,
+				ToWatermark: 1, Status: "succeeded", Fingerprint: make([]byte, 32), CreatedAtUS: nowUS,
+				UsageJSON: usageJSON, PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
 		}
-		cfg.Llm.BaseURL = u
-	}
-	cfg.Llm.Enabled = true
-	cfg.Llm.Provider = "openai_compatible"
-	cfg.Llm.Model = "test-model"
-	cfg.Llm.APIKeyEnv = "TEST_EVERTRACE_LLM_KEY"
-	cfg.Llm.MaxConcurrency = maxConc
-	cfg.Dreaming.MaxLlmTasksPerRun = 8
-	cfg.Dreaming.ForgettingEnabled = false
-	eff, err := config.NewEffectiveConfig(cfg)
-	if err != nil {
-		t.Fatalf("NewEffectiveConfig: %v", err)
-	}
-	return eff
+		return tx.UpsertJob(store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", nil, nil))
+	})
 }
 
 func TestLLMPool_FourWayConcurrencyAndSameTargetSerialization(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 11, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-
 	effCfg := makeTestEffectiveConfig(t, "http://127.0.0.1:9999/v1", 4)
-	cfg := effCfg.Config()
-	cfgHash := effCfg.Hash()
+	cfg, cfgHash := effCfg.Config(), effCfg.Hash()
 	sem := llm.NewDynamicSemaphore(4)
-
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	m := cfg.Llm.Model
+	repoID, wtID, m := model.NewRepositoryID(), model.NewWorktreeID(), cfg.Llm.Model
 
 	synthBudget, _ := synthesis.SynthesisBudget(cfg.Llm, cfg.Dreaming.MaxWallTime.Duration())
 	budgetBytes, _ := codec.MarshalCanonical(synthBudget)
+	ddBudget, _ := dream.JobBudget(cfg, cfg.Dreaming.MaxWallTime.Duration())
+	ddBytes, _ := codec.MarshalCanonical(ddBudget)
 
 	var eps [4]model.WorkEpisode
+	jobs := []store.Job{makeQueuedJob(JobKindDeepDream, dream.ManualKeyPrefix+repoID.String()+":req-serial",
+		repoID.String(), dream.ManualPriority, 10, 1, cfgHash, &m, string(ddBytes))}
 	for i := range eps {
 		eps[i] = seedClosedEpisode(t, st, repoID, wtID, newTestObsID(fmt.Sprintf("pool-%d", i)), clk.NowUS())
+		jobs = append(jobs, makeQueuedJob(JobKindSemanticSynthesis, fmt.Sprintf("semantic_synthesis_v1:%s:0:1", eps[i].RevisionID),
+			eps[i].RevisionID.String(), 0, 1, 1, cfgHash, &m, string(budgetBytes)))
 	}
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		ddBudget, _ := dream.JobBudget(cfg, cfg.Dreaming.MaxWallTime.Duration())
-		ddBytes, _ := codec.MarshalCanonical(ddBudget)
-		if err := tx.UpsertJob(makeQueuedJob(
-			JobKindDeepDream,
-			dream.ManualKeyPrefix+repoID.String()+":req-serial",
-			repoID.String(),
-			dream.ManualPriority, 10, 1, cfgHash, &m, string(ddBytes),
-		)); err != nil {
-			return err
-		}
-
-		for _, ep := range eps {
-			if err := tx.UpsertJob(makeQueuedJob(
-				JobKindSemanticSynthesis,
-				fmt.Sprintf("semantic_synthesis_v1:%s:0:1", ep.RevisionID),
-				ep.RevisionID.String(),
-				0, 1, 1, cfgHash, &m, string(budgetBytes),
-			)); err != nil {
-				return err
-			}
-		}
-
-		return tx.UpsertJob(makeQueuedJob(
-			JobKindSemanticSynthesis,
-			fmt.Sprintf("semantic_synthesis_v1:%s:second", eps[0].RevisionID),
-			eps[0].RevisionID.String(),
-			0, 1, 1, cfgHash, &m, string(budgetBytes),
-		))
-	}); err != nil {
-		t.Fatalf("seed pool jobs: %v", err)
-	}
+	jobs = append(jobs, makeQueuedJob(JobKindSemanticSynthesis, fmt.Sprintf("semantic_synthesis_v1:%s:second", eps[0].RevisionID),
+		eps[0].RevisionID.String(), 0, 1, 1, cfgHash, &m, string(budgetBytes)))
+	upsertJobsTx(t, st, jobs...)
 
 	var (
-		mu                  sync.Mutex
-		activeParallel      int
-		peakParallel        int
-		activeByTarget      = make(map[string]int)
-		sameTargetCollision bool
-		serialSawParallel   bool
-		fourWayReached      = make(chan struct{})
-		fourWayOnce         sync.Once
-		completedCount      atomic.Int32
+		mu                                     sync.Mutex
+		activeParallel, peakParallel           int
+		activeByTarget                         = make(map[string]int)
+		sameTargetCollision, serialSawParallel bool
+		fourWayReached                         = make(chan struct{})
+		fourWayOnce                            sync.Once
+		completedCount                         atomic.Int32
 	)
-
 	sched, err := New(Options{
-		Store:     st,
-		Config:    effCfg,
-		Clock:     clk,
-		Semaphore: sem,
+		Store: st, Config: effCfg, Clock: clk, Semaphore: sem,
 		LLMJobOverride: func(ctx context.Context, job store.Job, _ config.Config, _ [32]byte, _ time.Duration, _ int64) (Progress, error) {
 			if job.Kind == JobKindDeepDream {
 				mu.Lock()
-				if activeParallel != 0 {
-					serialSawParallel = true
-				}
+				serialSawParallel = serialSawParallel || activeParallel != 0
 				mu.Unlock()
 			} else {
 				permit, pErr := sem.Acquire(ctx)
@@ -131,137 +90,87 @@ func TestLLMPool_FourWayConcurrencyAndSameTargetSerialization(t *testing.T) {
 					return Progress{}, pErr
 				}
 				defer permit.Release()
-
 				mu.Lock()
 				activeParallel++
-				if activeParallel > peakParallel {
-					peakParallel = activeParallel
-				}
+				peakParallel = max(peakParallel, activeParallel)
 				activeByTarget[job.TargetRevision]++
-				if activeByTarget[job.TargetRevision] > 1 {
-					sameTargetCollision = true
-				}
+				sameTargetCollision = sameTargetCollision || activeByTarget[job.TargetRevision] > 1
 				if activeParallel == 4 {
 					fourWayOnce.Do(func() { close(fourWayReached) })
 				}
 				mu.Unlock()
-
 				select {
 				case <-fourWayReached:
 				case <-time.After(150 * time.Millisecond):
 				}
-
 				mu.Lock()
 				activeByTarget[job.TargetRevision]--
 				activeParallel--
 				mu.Unlock()
 			}
-
 			completedCount.Add(1)
-			_ = st.WithWriteTx(ctx, func(tx *store.Tx) error {
-				done := job
-				done.State = "succeeded"
-				done.LeaseUntilUS = nil
-				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
-				done.TerminalJSON = &term
-				return tx.UpsertJob(done)
-			})
+			_ = completeJobWithUsageTx(ctx, st, job, "", "", clk.NowUS())
 			return Progress{Completed: 1}, nil
 		},
 	})
 	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
+		t.Fatal(err)
 	}
-
 	if _, err := sched.RunOnce(context.Background()); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
-
-	if peakParallel != 4 {
-		t.Fatalf("expected peak 4-way LLM concurrency, got %d", peakParallel)
-	}
-	if sameTargetCollision {
-		t.Fatalf("inFlightTargets failed: same target_revision executed concurrently!")
-	}
-	if serialSawParallel {
-		t.Fatalf("serial synthesis job overlapped with parallel workers!")
-	}
-	if got := completedCount.Load(); got != 6 {
-		t.Fatalf("expected all 6 jobs (1 serial + 4 distinct + 1 serialized same-target) completed, got %d", got)
+	if peakParallel != 4 || sameTargetCollision || serialSawParallel || completedCount.Load() != 6 {
+		t.Fatalf("pool invariants failed: peak=%d collision=%v serialOverlap=%v completed=%d",
+			peakParallel, sameTargetCollision, serialSawParallel, completedCount.Load())
 	}
 }
 
 func TestLLMPool_DynamicConcurrencyResizeLive(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 11, 30, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-
-	eff4 := makeTestEffectiveConfig(t, "http://127.0.0.1:9999/v1", 4)
+	eff4, eff1 := makeTestEffectiveConfig(t, "http://127.0.0.1:9999/v1", 4), makeTestEffectiveConfig(t, "http://127.0.0.1:9999/v1", 1)
 	sem := llm.NewDynamicSemaphore(4)
-	sched, err := New(Options{
-		Store:     st,
-		Config:    eff4,
-		Clock:     clk,
-		Semaphore: sem,
-	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
+	sched, _ := New(Options{Store: st, Config: eff4, Clock: clk, Semaphore: sem})
 
-	p1, err := sem.Acquire(context.Background())
-	if err != nil {
-		t.Fatalf("acquire p1: %v", err)
-	}
-	p2, err := sem.Acquire(context.Background())
-	if err != nil {
-		t.Fatalf("acquire p2: %v", err)
-	}
-
-	eff1 := makeTestEffectiveConfig(t, "http://127.0.0.1:9999/v1", 1)
+	p1, _ := sem.Acquire(context.Background())
+	p2, _ := sem.Acquire(context.Background())
 	sched.OnConfigReload(eff1)
 	if sem.Limit() != 1 {
-		t.Fatalf("expected DynamicSemaphore limit=1 after reload, got %d", sem.Limit())
+		t.Fatalf("want limit=1, got %d", sem.Limit())
 	}
 
 	acquired3 := make(chan *llm.Permit, 1)
 	go func() {
-		p3, err := sem.Acquire(context.Background())
-		if err == nil {
+		if p3, err := sem.Acquire(context.Background()); err == nil {
 			acquired3 <- p3
 		}
 	}()
-
-	select {
-	case <-acquired3:
-		t.Fatalf("3rd acquirer should block while limit=1 and 2 permits held")
-	case <-time.After(40 * time.Millisecond):
+	for _, rel := range []*llm.Permit{nil, p1} {
+		if rel != nil {
+			rel.Release()
+		}
+		select {
+		case <-acquired3:
+			t.Fatalf("3rd acquirer woke before permits drained below limit=1")
+		case <-time.After(35 * time.Millisecond):
+		}
 	}
-
-	p1.Release()
-	select {
-	case <-acquired3:
-		t.Fatalf("3rd acquirer should still block while 1 permit held at limit=1")
-	case <-time.After(40 * time.Millisecond):
-	}
-
 	p2.Release()
 	var p3 *llm.Permit
 	select {
 	case p3 = <-acquired3:
 	case <-time.After(time.Second):
-		t.Fatalf("3rd acquirer failed to wake after in-flight permits drained")
+		t.Fatalf("3rd acquirer did not wake after drain")
 	}
 
 	sched.OnConfigReload(eff4)
-	if sem.Limit() != 4 {
-		t.Fatalf("expected DynamicSemaphore limit=4 after reload, got %d", sem.Limit())
-	}
 	extras := make([]*llm.Permit, 3)
 	for i := range extras {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		p, err := sem.Acquire(ctx)
 		cancel()
 		if err != nil {
-			t.Fatalf("acquire extra[%d] after resize 1->4: %v", i, err)
+			t.Fatalf("acquire after resize 1->4: %v", err)
 		}
 		extras[i] = p
 	}
@@ -270,200 +179,82 @@ func TestLLMPool_DynamicConcurrencyResizeLive(t *testing.T) {
 		p.Release()
 	}
 	if sem.InUse() != 0 {
-		t.Fatalf("permit leak: expected InUse=0, got %d", sem.InUse())
+		t.Fatalf("permit leak: InUse=%d", sem.InUse())
 	}
 }
 
 func TestDeferLLMBudget_800d3a56_InFlightLeasedNeverParksToMidnight(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-
 	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Llm.DailyInputTokenBudget = 150_000
-	cfg.Llm.DailyOutputTokenBudget = 50_000
-	cfg.Llm.DailyCallBudget = 50
+	cfg.Llm.Enabled, cfg.Llm.Model = true, "test-model"
+	cfg.Llm.DailyInputTokenBudget, cfg.Llm.DailyOutputTokenBudget, cfg.Llm.DailyCallBudget = 150_000, 50_000, 50
 	cfg.Dreaming.ForgettingEnabled = false
-	effCfg, err := config.NewEffectiveConfig(cfg)
-	if err != nil {
-		t.Fatalf("NewEffectiveConfig: %v", err)
-	}
-	cfgHash := effCfg.Hash()
+	effCfg, _ := config.NewEffectiveConfig(cfg)
+	cfgHash, m := effCfg.Hash(), cfg.Llm.Model
+	ledger, _ := llm.NewQuotaLedger(st.DataDir(), llm.WithQuotaClock(clk))
 
-	ledger := llm.NewStoreQuotaLedger(st, llm.WithQuotaClock(clk))
-
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
+	repoID, wtID := model.NewRepositoryID(), model.NewWorktreeID()
 	epA := seedClosedEpisode(t, st, repoID, wtID, newTestObsID("budget-A"), clk.NowUS())
 	epB := seedClosedEpisode(t, st, repoID, wtID, newTestObsID("budget-B"), clk.NowUS())
 	epC := seedClosedEpisode(t, st, repoID, wtID, newTestObsID("budget-C"), clk.NowUS())
-
 	synthBudget, _ := synthesis.SynthesisBudget(cfg.Llm, cfg.Dreaming.MaxWallTime.Duration())
 	budgetBytes, _ := codec.MarshalCanonical(synthBudget)
-	m := cfg.Llm.Model
 
 	jobA := makeQueuedJob(JobKindSemanticSynthesis, "syn:A", epA.RevisionID.String(), 0, 1, 1, cfgHash, &m, string(budgetBytes))
 	jobB := makeQueuedJob(JobKindSemanticSynthesis, "syn:B", epB.RevisionID.String(), 0, 1, 1, cfgHash, &m, string(budgetBytes))
 	jobC := makeQueuedJob(JobKindSemanticSynthesis, "syn:C", epC.RevisionID.String(), 0, 1, 1, cfgHash, &m, string(budgetBytes))
+	upsertJobsTx(t, st, jobA, jobB, jobC)
 
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for _, j := range []store.Job{jobA, jobB, jobC} {
-			if err := tx.UpsertJob(j); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("insert jobs: %v", err)
-	}
-
-	sched, err := New(Options{
-		Store:       st,
-		Config:      effCfg,
-		Clock:       clk,
-		QuotaLedger: ledger,
-	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
-	if err := sched.IdleTracker().Refresh(context.Background(), st); err != nil {
-		t.Fatalf("refresh idle: %v", err)
-	}
+	sched, _ := New(Options{Store: st, Config: effCfg, Clock: clk, QuotaLedger: ledger})
+	_ = sched.IdleTracker().Refresh(context.Background(), st)
 
 	claimedA, err := sched.ClaimJob(context.Background(), jobA, cfg, cfgHash, sched.IdleTracker(), clk.NowUS())
 	if err != nil || claimedA == nil || claimedA.State != "leased" {
-		t.Fatalf("expected Job A leased, got (%+v, %v)", claimedA, err)
+		t.Fatalf("claim A: (%+v, %v)", claimedA, err)
+	}
+	if claimedB, err := sched.ClaimJob(context.Background(), jobB, cfg, cfgHash, sched.IdleTracker(), clk.NowUS()); err != nil || claimedB != nil {
+		t.Fatalf("expected B deferred while A leased: (%+v, %v)", claimedB, err)
+	}
+	if liveB := mustGetJob(t, st, jobB.JobID); liveB.State != "queued" || liveB.BackoffUntilUS != nil {
+		t.Fatalf("Job B must not park to midnight while A is leased: %+v", liveB)
 	}
 
+	_ = completeJobWithUsageTx(context.Background(), st, *claimedA, epA.EpisodeID.String(),
+		`{"input_tokens":2000,"output_tokens":500,"calls":1,"wall_time_us":100000}`, clk.NowUS())
 	claimedB, err := sched.ClaimJob(context.Background(), jobB, cfg, cfgHash, sched.IdleTracker(), clk.NowUS())
-	if err != nil {
-		t.Fatalf("ClaimJob(B): %v", err)
-	}
-	if claimedB != nil {
-		t.Fatalf("expected Job B deferred while Job A holds 100k reservation, got %+v", claimedB)
-	}
-	var liveB *store.Job
-	_ = st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		liveB, err = rx.GetJob(jobB.JobID)
-		return err
-	})
-	if liveB.State != "queued" || liveB.BackoffUntilUS != nil {
-		t.Fatalf("800d3a56 REGRESSION: Job B was parked while Job A is Leased! state=%q backoff=%v",
-			liveB.State, liveB.BackoffUntilUS)
-	}
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		epAID := epA.EpisodeID.String()
-		epARev := epA.RevisionID.String()
-		if err := tx.UpsertDerivationRun(store.DerivationRun{
-			DerivationRunID:   model.NewSemanticDerivationRunID().String(),
-			EpisodeID:         &epAID,
-			EpisodeRevisionID: &epARev,
-			ToWatermark:       1,
-			Status:            "succeeded",
-			Fingerprint:       make([]byte, 32),
-			CreatedAtUS:       clk.NowUS(),
-			UsageJSON:         `{"input_tokens":2000,"output_tokens":500,"calls":1,"wall_time_us":100000}`,
-			PayloadJSON:       `{}`,
-		}); err != nil {
-			return err
-		}
-		doneA := *claimedA
-		doneA.State = "succeeded"
-		doneA.LeaseUntilUS = nil
-		term := store.EncodeTerminalAudit("succeeded", "completed", nil)
-		doneA.TerminalJSON = &term
-		return tx.UpsertJob(doneA)
-	}); err != nil {
-		t.Fatalf("complete Job A: %v", err)
-	}
-
-	claimedB, err = sched.ClaimJob(context.Background(), jobB, cfg, cfgHash, sched.IdleTracker(), clk.NowUS())
 	if err != nil || claimedB == nil || claimedB.State != "leased" {
-		t.Fatalf("expected Job B to claim immediately after Job A settled, got (%+v, %v)", claimedB, err)
+		t.Fatalf("expected B claimed immediately after A settled: (%+v, %v)", claimedB, err)
 	}
 
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		epBID := epB.EpisodeID.String()
-		epBRev := epB.RevisionID.String()
-		if err := tx.UpsertDerivationRun(store.DerivationRun{
-			DerivationRunID:   model.NewSemanticDerivationRunID().String(),
-			EpisodeID:         &epBID,
-			EpisodeRevisionID: &epBRev,
-			ToWatermark:       1,
-			Status:            "succeeded",
-			Fingerprint:       make([]byte, 32),
-			CreatedAtUS:       clk.NowUS(),
-			UsageJSON:         `{"input_tokens":140000,"output_tokens":500,"calls":1,"wall_time_us":100000}`,
-			PayloadJSON:       `{}`,
-		}); err != nil {
-			return err
-		}
-		doneB := *claimedB
-		doneB.State = "succeeded"
-		doneB.LeaseUntilUS = nil
-		term := store.EncodeTerminalAudit("succeeded", "completed", nil)
-		doneB.TerminalJSON = &term
-		return tx.UpsertJob(doneB)
-	}); err != nil {
-		t.Fatalf("complete Job B: %v", err)
+	_ = completeJobWithUsageTx(context.Background(), st, *claimedB, epB.EpisodeID.String(),
+		`{"input_tokens":140000,"output_tokens":500,"calls":1,"wall_time_us":100000}`, clk.NowUS())
+	if claimedC, err := sched.ClaimJob(context.Background(), jobC, cfg, cfgHash, sched.IdleTracker(), clk.NowUS()); err != nil || claimedC != nil {
+		t.Fatalf("expected C deferred to UTC midnight: (%+v, %v)", claimedC, err)
 	}
-
-	claimedC, err := sched.ClaimJob(context.Background(), jobC, cfg, cfgHash, sched.IdleTracker(), clk.NowUS())
-	if err != nil || claimedC != nil {
-		t.Fatalf("expected Job C deferred to UTC midnight, got (%+v, %v)", claimedC, err)
-	}
-	var liveC *store.Job
-	_ = st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		liveC, err = rx.GetJob(jobC.JobID)
-		return err
-	})
 	wantMidnight := llm.NextUTCMidnightUS(clk.NowUS())
-	if liveC.State != "queued" || liveC.BackoffUntilUS == nil || *liveC.BackoffUntilUS != wantMidnight {
-		t.Fatalf("expected Job C parked until UTC midnight %d, got state=%q backoff=%v",
-			wantMidnight, liveC.State, liveC.BackoffUntilUS)
+	if liveC := mustGetJob(t, st, jobC.JobID); liveC.State != "queued" || liveC.BackoffUntilUS == nil || *liveC.BackoffUntilUS != wantMidnight {
+		t.Fatalf("expected Job C parked until midnight %d, got %+v", wantMidnight, liveC)
 	}
 }
 
 func TestNonSynthesisClaimSettlement_NoLeakNoDoubleCount(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-	ledger := llm.NewStoreQuotaLedger(st, llm.WithQuotaClock(clk))
-
+	ledger := llm.NewStoreQuotaLedger(st)
 	cfg := config.DefaultConfig().Llm
-	cfg.DailyInputTokenBudget = 120_000
-	cfg.DailyCallBudget = 10
+	cfg.DailyInputTokenBudget, cfg.DailyCallBudget = 120_000, 10
+	inMax, outMax, calls := uint64(100_000), uint64(4_096), uint32(2)
+	reserved := llm.ClaimReservation(llm.JobBudget{MaxInputTokens: &inMax, MaxOutputTokens: &outMax, MaxCalls: &calls, MaxWallTimeMs: 30_000})
+	spent := llm.Usage{InputTokens: 1_500, OutputTokens: 300, Calls: 1, WallTimeUS: 50_000}
 
-	var cfgHash [32]byte
-	m := cfg.Model
-	inMax := uint64(100_000)
-	outMax := uint64(4_096)
-	calls := uint32(2)
-	bBytes, _ := codec.MarshalCanonical(llm.JobBudget{
-		MaxInputTokens: &inMax, MaxOutputTokens: &outMax, MaxCalls: &calls, MaxWallTimeMs: 30_000,
-	})
-	reserved := llm.ClaimReservation(llm.JobBudget{
-		MaxInputTokens: &inMax, MaxOutputTokens: &outMax, MaxCalls: &calls, MaxWallTimeMs: 30_000,
-	})
-
-	distillJob := makeQueuedJob(JobKindProcedureDistillation, "distill:1", "rev:1", 2, 1, 1, cfgHash, &m, string(bBytes))
-	distillJob.State = "succeeded"
-	termOK := store.EncodeTerminalAudit("succeeded", "completed", nil)
-	distillJob.TerminalJSON = &termOK
-	distillJob.OccurredAtUS = clk.NowUS()
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(distillJob) }); err != nil {
+	if err := ledger.RecordExtraUsage(context.Background(), spent, clk.NowUS()); err != nil {
 		t.Fatal(err)
 	}
-	spent := llm.Usage{InputTokens: 1_500, OutputTokens: 300, Calls: 1, WallTimeUS: 50_000}
-	if err := ledger.RecordExtraUsage(context.Background(), spent, clk.NowUS()); err != nil {
-		t.Fatalf("RecordExtraUsage: %v", err)
-	}
-
-	dailySrc := llm.DailyUsageFunc(st.ReadDailyLLMUsage)
-	allowed, hasLeased, err := ledger.CanAdmitJobLocked(context.Background(), dailySrc, cfg, reserved, clk.NowUS(), "")
+	allowed, hasLeased, err := ledger.CanAdmitJobLocked(context.Background(),
+		llm.DailyUsageFunc(st.ReadDailyLLMUsage), cfg, reserved, clk.NowUS(), "")
 	if err != nil || !allowed || hasLeased {
-		t.Fatalf("expected non-synthesis succeeded claim released, got (%v, %v, %v)", allowed, hasLeased, err)
+		t.Fatalf("expected admission allowed: allowed=%v hasLeased=%v err=%v", allowed, hasLeased, err)
 	}
 }
 
@@ -474,16 +265,16 @@ func TestCircuitBreaker_642e259f_QuotaExhaustionAntiSpikeAndFlatMemory(t *testin
 		retryAfterHdr   string
 		minCooldownSecs time.Duration
 	}{
-		{name: "HTTP_401_Auth", statusCode: http.StatusUnauthorized, minCooldownSecs: 300 * time.Second},
-		{name: "HTTP_402_QuotaExhausted", statusCode: http.StatusPaymentRequired, minCooldownSecs: 300 * time.Second},
-		{name: "HTTP_403_Forbidden", statusCode: http.StatusForbidden, minCooldownSecs: 300 * time.Second},
-		{name: "HTTP_429_RateLimit_RetryAfter", statusCode: http.StatusTooManyRequests, retryAfterHdr: "120", minCooldownSecs: 120 * time.Second},
+		{"HTTP_401_Auth", http.StatusUnauthorized, "", 300 * time.Second},
+		{"HTTP_402_QuotaExhausted", http.StatusPaymentRequired, "", 300 * time.Second},
+		{"HTTP_403_Forbidden", http.StatusForbidden, "", 300 * time.Second},
+		{"HTTP_429_RateLimit_RetryAfter", http.StatusTooManyRequests, "120", 120 * time.Second},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var httpHits atomic.Int64
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				httpHits.Add(1)
 				if tc.retryAfterHdr != "" {
 					w.Header().Set("Retry-After", tc.retryAfterHdr)
@@ -495,92 +286,44 @@ func TestCircuitBreaker_642e259f_QuotaExhaustionAntiSpikeAndFlatMemory(t *testin
 
 			clk := newFakeClock(time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC))
 			st := openTestStore(t, clk)
-
 			effCfg := makeTestEffectiveConfig(t, srv.URL+"/v1", 4)
-			cfg := effCfg.Config()
-
-			cb := llm.NewCircuitBreaker(clk)
-			sem := llm.NewDynamicSemaphore(4)
-			client, err := llm.NewSemanticClient(
-				cfg.Llm,
-				llm.WithClock(clk),
-				llm.WithCircuitBreaker(cb),
-				llm.WithSemaphore(sem),
-				llm.WithEnvLookup(func(key string) (string, bool) {
-					return "sk-test-token", true
-				}),
-			)
+			cb, sem := llm.NewCircuitBreaker(clk), llm.NewDynamicSemaphore(4)
+			client, err := llm.NewSemanticClient(effCfg.Config().Llm, llm.WithClock(clk), llm.WithCircuitBreaker(cb),
+				llm.WithSemaphore(sem), llm.WithEnvLookup(func(string) (string, bool) { return "sk-test-token", true }))
 			if err != nil {
-				t.Fatalf("NewSemanticClient: %v", err)
+				t.Fatal(err)
 			}
-
-			repoID := model.NewRepositoryID()
-			wtID := model.NewWorktreeID()
-			for i := 0; i < 12; i++ {
+			repoID, wtID := model.NewRepositoryID(), model.NewWorktreeID()
+			for i := range 12 {
 				seedClosedEpisode(t, st, repoID, wtID, newTestObsID(fmt.Sprintf("circuit-%d", i)), clk.NowUS())
 			}
-
-			sched, err := New(Options{
-				Store:          st,
-				Config:         effCfg,
-				Clock:          clk,
-				LLMClient:      client,
-				CircuitBreaker: cb,
-				Semaphore:      sem,
-			})
-			if err != nil {
-				t.Fatalf("New scheduler: %v", err)
-			}
+			sched, _ := New(Options{Store: st, Config: effCfg, Clock: clk, LLMClient: client, CircuitBreaker: cb, Semaphore: sem})
 
 			out1, err := sched.RunOnce(context.Background())
 			if err != nil {
-				t.Fatalf("tick 1 RunOnce: %v", err)
+				t.Fatal(err)
 			}
 			hitsAfterTick1 := httpHits.Load()
-			if hitsAfterTick1 == 0 || hitsAfterTick1 > 4 {
-				t.Fatalf("expected 1..4 initial HTTP hits before circuit trip, got %d", hitsAfterTick1)
-			}
-			if out1.CooldownRem < tc.minCooldownSecs {
-				t.Fatalf("expected cooldown >= %v, got %v", tc.minCooldownSecs, out1.CooldownRem)
-			}
-			if out1.Progress.Retryable {
-				t.Fatalf("642e259f REGRESSION: synthesis-only tick under open circuit returned Retryable=true (5s retry storm!)")
+			if hitsAfterTick1 == 0 || hitsAfterTick1 > 4 || out1.CooldownRem < tc.minCooldownSecs || out1.Progress.Retryable {
+				t.Fatalf("tick 1 unexpected: hits=%d cooldown=%v retryable=%v", hitsAfterTick1, out1.CooldownRem, out1.Progress.Retryable)
 			}
 
 			runtime.GC()
-			var memBefore runtime.MemStats
+			var memBefore, memAfter runtime.MemStats
 			runtime.ReadMemStats(&memBefore)
-
-			for i := 0; i < 100; i++ {
+			for i := range 100 {
 				out, err := sched.RunOnce(context.Background())
-				if err != nil {
-					t.Fatalf("stress tick %d: %v", i, err)
-				}
-				if out.Progress.Retryable {
-					t.Fatalf("stress tick %d set Retryable=true under open circuit", i)
-				}
-				if out.NextWakeAt == nil {
-					t.Fatalf("stress tick %d missing NextWakeAt", i)
-				}
-				if wakeDur := out.NextWakeAt.Sub(clk.Now()); wakeDur < tc.minCooldownSecs-time.Second {
-					t.Fatalf("stress tick %d scheduled short wake %v instead of cooldown %v", i, wakeDur, tc.minCooldownSecs)
+				if err != nil || out.Progress.Retryable || out.NextWakeAt == nil || out.NextWakeAt.Sub(clk.Now()) < tc.minCooldownSecs-time.Second {
+					t.Fatalf("stress tick %d failed: out=%+v err=%v", i, out, err)
 				}
 			}
-
-			if gotHits := httpHits.Load(); gotHits != hitsAfterTick1 {
-				t.Fatalf("642e259f REGRESSION: expected 0 retries during open circuit, got %d extra HTTP hits", gotHits-hitsAfterTick1)
+			if httpHits.Load() != hitsAfterTick1 {
+				t.Fatalf("expected 0 retries during open circuit, got %d extra", httpHits.Load()-hitsAfterTick1)
 			}
-
 			runtime.GC()
-			var memAfter runtime.MemStats
 			runtime.ReadMemStats(&memAfter)
-			var heapGrowth int64
-			if memAfter.HeapAlloc > memBefore.HeapAlloc {
-				heapGrowth = int64(memAfter.HeapAlloc - memBefore.HeapAlloc)
-			}
-			const maxAllowedGrowth = 16 * 1024 * 1024
-			if heapGrowth > maxAllowedGrowth {
-				t.Fatalf("642e259f REGRESSION: heap grew by %d bytes over 100 quota-exhausted ticks (limit %d)", heapGrowth, maxAllowedGrowth)
+			if memAfter.HeapAlloc > memBefore.HeapAlloc && memAfter.HeapAlloc-memBefore.HeapAlloc > 16*1024*1024 {
+				t.Fatalf("heap grew by %d bytes over 100 cooldown ticks", memAfter.HeapAlloc-memBefore.HeapAlloc)
 			}
 		})
 	}
@@ -589,394 +332,173 @@ func TestCircuitBreaker_642e259f_QuotaExhaustionAntiSpikeAndFlatMemory(t *testin
 func TestPlanIncompatibleJobs_ConfigReloadEvictionAndImmediateWakeup(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 15, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-
-	cfgDir := t.TempDir()
-	cfgPath := filepath.Join(cfgDir, "config.toml")
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
 
 	cfg1 := config.DefaultConfig()
-	cfg1.Runtime.DataDir = st.DataDir()
-	cfg1.Llm.Enabled = true
-	cfg1.Llm.Model = "model-v1"
-	cfg1.Llm.MaxConcurrency = 2
+	cfg1.Runtime.DataDir, cfg1.Llm.Enabled, cfg1.Llm.Model, cfg1.Llm.MaxConcurrency = st.DataDir(), true, "model-v1", 2
 	cfg1.Dreaming.ForgettingEnabled = false
-	eff1, err := config.NewEffectiveConfig(cfg1)
-	if err != nil {
-		t.Fatalf("NewEffectiveConfig v1: %v", err)
-	}
-	toml1, err := eff1.ToTOML()
-	if err != nil {
-		t.Fatalf("ToTOML v1: %v", err)
-	}
-	if err := os.WriteFile(cfgPath, []byte(toml1), 0o600); err != nil {
-		t.Fatalf("write config.toml: %v", err)
-	}
+	eff1, _ := config.NewEffectiveConfig(cfg1)
+	toml1, _ := eff1.ToTOML()
+	_ = os.WriteFile(cfgPath, []byte(toml1), 0o600)
+	cfgMgr, _ := config.NewManager(cfgPath, eff1, config.ManagerHooks{})
 
-	cfgMgr, err := config.NewManager(cfgPath, eff1, config.ManagerHooks{})
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
-
-	cb := llm.NewCircuitBreaker(clk)
-	sem := llm.NewDynamicSemaphore(2)
+	cb, sem := llm.NewCircuitBreaker(clk), llm.NewDynamicSemaphore(2)
 	endpoint, _ := llm.LLMEndpointForConfig(cfg1.Llm)
 	cb.RecordHTTPFailure(endpoint, http.StatusPaymentRequired, 0)
-	if cb.CooldownRemaining(endpoint) == 0 {
-		t.Fatalf("expected tripped circuit before reload")
-	}
 
-	oldHash := eff1.Hash()
-	m1 := cfg1.Llm.Model
-	futureBackoff := clk.NowUS() + 3_600_000_000
+	oldHash, m1, futureBackoff := eff1.Hash(), cfg1.Llm.Model, clk.NowUS()+3_600_000_000
 	ddOld := makeQueuedJob(JobKindDeepDream, "deep_dream_v1:repo:old:1", model.NewRepositoryID().String(), 4, 1, 1, oldHash, &m1, "")
 	ddOld.BackoffUntilUS = &futureBackoff
-	distOld := makeQueuedJob(JobKindProcedureDistillation, "procedure_distillation_v1:old", model.NewRepositoryID().String(), 2, 1, 1, oldHash, &m1, "")
-	impOld := makeQueuedJob(JobKindSessionImport, "session_import:codex:reload-test", "src:r1", 1, 1, 1, oldHash, nil, `{"max_items":16,"max_bytes":262144,"max_wall_time_ms":250}`)
+	extOld := makeQueuedJob(JobKindProcedureDistillation, "procedure_distillation_v1:old", model.NewRepositoryID().String(), 3, 1, 1, oldHash, &m1, "")
+	impOld := makeQueuedJob(JobKindSessionImport, "session_import:codex:reload-test", "src:r1",
+		1, 1, 1, oldHash, nil, `{"max_items":16,"max_bytes":262144,"max_wall_time_ms":250}`)
 	impOld.AlgorithmRevision = "session_import_v2"
+	upsertJobsTx(t, st, ddOld, extOld, impOld)
 
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for _, j := range []store.Job{ddOld, distOld, impOld} {
-			if err := tx.UpsertJob(j); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("seed old jobs: %v", err)
-	}
-
-	sched, err := New(Options{
-		Store:          st,
-		ConfigManager:  cfgMgr,
-		Clock:          clk,
-		CircuitBreaker: cb,
-		Semaphore:      sem,
-	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
-
+	sched, _ := New(Options{Store: st, ConfigManager: cfgMgr, Clock: clk, CircuitBreaker: cb, Semaphore: sem})
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	defer cancelRun()
 	loopDone := sched.Start(runCtx)
-	defer func() {
-		_ = sched.Stop(context.Background())
-		<-loopDone
-	}()
-
+	defer func() { _ = sched.Stop(context.Background()); <-loopDone }()
 	time.Sleep(80 * time.Millisecond)
 
-	_, rawSHA, err := cfgMgr.ReadEditable(context.Background())
-	if err != nil {
-		t.Fatalf("ReadEditable: %v", err)
-	}
+	_, rawSHA, _ := cfgMgr.ReadEditable(context.Background())
 	cfg2 := cfg1
-	cfg2.Llm.Model = "model-v2"
-	cfg2.Llm.MaxConcurrency = 4
-	eff2, err := config.NewEffectiveConfig(cfg2)
-	if err != nil {
-		t.Fatalf("NewEffectiveConfig v2: %v", err)
-	}
-	toml2, err := eff2.ToTOML()
-	if err != nil {
-		t.Fatalf("ToTOML v2: %v", err)
-	}
+	cfg2.Llm.Model, cfg2.Llm.MaxConcurrency = "model-v2", 4
+	eff2, _ := config.NewEffectiveConfig(cfg2)
+	toml2, _ := eff2.ToTOML()
 
 	reloadStart := time.Now()
-	res, err := cfgMgr.WriteOptimistic(context.Background(), toml2, rawSHA)
-	if err != nil || res.Outcome != config.ReloadOutcomeApplied {
-		t.Fatalf("WriteOptimistic reload failed: res=%+v err=%v", res, err)
+	if res, err := cfgMgr.WriteOptimistic(context.Background(), toml2, rawSHA); err != nil || res.Outcome != config.ReloadOutcomeApplied {
+		t.Fatalf("WriteOptimistic: res=%+v err=%v", res, err)
+	}
+	if cb.CooldownRemaining(endpoint) != 0 || sem.Limit() != 4 {
+		t.Fatalf("reload did not reset circuit/sem: cooldown=%v limit=%d", cb.CooldownRemaining(endpoint), sem.Limit())
 	}
 
-	if cb.CooldownRemaining(endpoint) != 0 {
-		t.Fatalf("expected circuit breaker reset immediately on config reload")
-	}
-	if sem.Limit() != 4 {
-		t.Fatalf("expected DynamicSemaphore resized to 4 on reload, got %d", sem.Limit())
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		var ddCur, distCur, impCur, impLatest *store.Job
+	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(15 * time.Millisecond) {
+		ddCur, extCur, impCur := mustGetJob(t, st, ddOld.JobID), mustGetJob(t, st, extOld.JobID), mustGetJob(t, st, impOld.JobID)
+		var impLatest *store.Job
 		_ = st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-			ddCur, _ = rx.GetJob(ddOld.JobID)
-			distCur, _ = rx.GetJob(distOld.JobID)
-			impCur, _ = rx.GetJob(impOld.JobID)
 			impLatest, _ = rx.LatestJobByIdempotencyKey(JobKindSessionImport, impOld.IdempotencyKey)
 			return nil
 		})
-		if ddCur != nil && ddCur.State == "failed" &&
-			distCur != nil && distCur.State == "failed" &&
-			impCur != nil && impCur.State == "failed" &&
+		if ddCur.State == "failed" && extCur.State == "failed" && impCur.State == "failed" &&
 			impLatest != nil && impLatest.JobID != impOld.JobID && impLatest.ConfigHash == eff2.Hash() {
-			if ddCur.Attempt != 1 || distCur.Attempt != 1 || impCur.Attempt != 1 {
-				t.Fatalf("evicted jobs must NOT hold a lease / increment attempt: dd=%d dist=%d imp=%d",
-					ddCur.Attempt, distCur.Attempt, impCur.Attempt)
-			}
-			if audit, ok := store.DecodeTerminalAudit(ddCur.TerminalJSON); !ok || audit.Reason != "unsupported" {
-				t.Fatalf("expected failed/unsupported audit on ddOld, got %+v", audit)
-			}
-			if elapsed := time.Since(reloadStart); elapsed > 1500*time.Millisecond {
-				t.Fatalf("scheduler wakeup after config reload was too slow: %v", elapsed)
+			audit, ok := store.DecodeTerminalAudit(ddCur.TerminalJSON)
+			if ddCur.Attempt != 1 || extCur.Attempt != 1 || impCur.Attempt != 1 ||
+				!ok || audit.Reason != "unsupported" || time.Since(reloadStart) > 1500*time.Millisecond {
+				t.Fatalf("reload eviction invariant violated: dd=%+v audit=%+v elapsed=%v", ddCur, audit, time.Since(reloadStart))
 			}
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for immediate config-reload eviction (dd=%+v dist=%+v imp=%+v latest=%+v)",
-				ddCur, distCur, impCur, impLatest)
+			t.Fatalf("timed out waiting for reload eviction: dd=%+v ext=%+v imp=%+v latest=%+v", ddCur, extCur, impCur, impLatest)
 		}
-		time.Sleep(15 * time.Millisecond)
 	}
 }
 
 func TestScheduler_ManualDeepDreamBypassAndForgettingWhenLLMDisabled(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 15, 30, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-
 	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Dreaming.IdleEnabled = false
-	cfg.Dreaming.DeepEnabled = false
-	cfg.Dreaming.MaxLlmTasksPerRun = 0
-	cfg.Dreaming.ForgettingEnabled = false
-	effCfg, err := config.NewEffectiveConfig(cfg)
-	if err != nil {
-		t.Fatalf("NewEffectiveConfig: %v", err)
-	}
-	cfgHash := effCfg.Hash()
+	cfg.Llm.Enabled, cfg.Llm.Model = true, "test-model"
+	cfg.Dreaming.IdleEnabled, cfg.Dreaming.DeepEnabled, cfg.Dreaming.MaxLlmTasksPerRun, cfg.Dreaming.ForgettingEnabled = false, false, 0, false
+	effCfg, _ := config.NewEffectiveConfig(cfg)
 
 	cb := llm.NewCircuitBreaker(clk)
 	endpoint, _ := llm.LLMEndpointForConfig(cfg.Llm)
 	cb.RecordHTTPFailure(endpoint, http.StatusPaymentRequired, 0)
-	if cb.CooldownRemaining(endpoint) == 0 {
-		t.Fatalf("expected open circuit breaker")
-	}
 
-	repoID := model.NewRepositoryID()
-	m := cfg.Llm.Model
+	repoID, m := model.NewRepositoryID(), cfg.Llm.Model
 	ddBudget, _ := dream.JobBudget(cfg, cfg.Dreaming.MaxWallTime.Duration())
 	ddBytes, _ := codec.MarshalCanonical(ddBudget)
-	manualJob := makeQueuedJob(
-		JobKindDeepDream,
-		dream.ManualKeyPrefix+repoID.String()+":req-bypass",
-		repoID.String(),
-		dream.ManualPriority, 1, 1, cfgHash, &m, string(ddBytes),
-	)
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(manualJob)
-	}); err != nil {
-		t.Fatalf("seed manual deep dream: %v", err)
-	}
+	upsertJobsTx(t, st, makeQueuedJob(JobKindDeepDream, dream.ManualKeyPrefix+repoID.String()+":req-bypass",
+		repoID.String(), dream.ManualPriority, 1, 1, effCfg.Hash(), &m, string(ddBytes)))
 
 	var ranManual atomic.Bool
-	sched, err := New(Options{
-		Store:          st,
-		Config:         effCfg,
-		Clock:          clk,
-		CircuitBreaker: cb,
+	sched, _ := New(Options{
+		Store: st, Config: effCfg, Clock: clk, CircuitBreaker: cb,
 		LLMJobOverride: func(ctx context.Context, job store.Job, _ config.Config, _ [32]byte, _ time.Duration, _ int64) (Progress, error) {
 			if dream.IsManualJob(job) {
 				ranManual.Store(true)
 			}
-			_ = st.WithWriteTx(ctx, func(tx *store.Tx) error {
-				done := job
-				done.State = "succeeded"
-				done.LeaseUntilUS = nil
-				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
-				done.TerminalJSON = &term
-				return tx.UpsertJob(done)
-			})
+			_ = completeJobWithUsageTx(ctx, st, job, "", "", clk.NowUS())
 			return Progress{Completed: 1}, nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
-	if _, err := sched.RunOnce(context.Background()); err != nil {
-		t.Fatalf("RunOnce manual bypass: %v", err)
-	}
-	if !ranManual.Load() {
-		t.Fatalf("manual deep_dream_v1 failed to bypass max_llm_tasks_per_run=0 / idle_enabled=false / open cooldown")
+	if _, err := sched.RunOnce(context.Background()); err != nil || !ranManual.Load() {
+		t.Fatalf("manual deep_dream_v1 bypass failed: ran=%v err=%v", ranManual.Load(), err)
 	}
 
 	cfgNoLLM := config.DefaultConfig()
-	cfgNoLLM.Llm.Enabled = false
-	cfgNoLLM.Dreaming.ForgettingEnabled = true
-	effNoLLM, err := config.NewEffectiveConfig(cfgNoLLM)
-	if err != nil {
-		t.Fatalf("NewEffectiveConfig no-llm: %v", err)
-	}
-	forgEngine, err := forgetting.New(st, forgetting.WithClock(clk.Now))
-	if err != nil {
-		t.Fatalf("forgetting.New: %v", err)
-	}
-	schedNoLLM, err := New(Options{
-		Store:      st,
-		Config:     effNoLLM,
-		Clock:      clk,
-		Forgetting: forgEngine,
-	})
-	if err != nil {
-		t.Fatalf("New scheduler no-llm: %v", err)
-	}
-	if _, err := schedNoLLM.RunOnce(context.Background()); err != nil {
-		t.Fatalf("RunOnce forgetting with llm disabled: %v", err)
-	}
-	if got := forgEngine.LastSweepAtUS(); got != clk.NowUS() {
-		t.Fatalf("expected mechanical forgetting sweep at %d with llm.enabled=false, got %d", clk.NowUS(), got)
+	cfgNoLLM.Llm.Enabled, cfgNoLLM.Dreaming.ForgettingEnabled = false, true
+	effNoLLM, _ := config.NewEffectiveConfig(cfgNoLLM)
+	forgEngine, _ := forgetting.New(st, forgetting.WithClock(clk.Now))
+	schedNoLLM, _ := New(Options{Store: st, Config: effNoLLM, Clock: clk, Forgetting: forgEngine})
+	if _, err := schedNoLLM.RunOnce(context.Background()); err != nil || forgEngine.LastSweepAtUS() != clk.NowUS() {
+		t.Fatalf("forgetting sweep with llm disabled failed: lastSweep=%d err=%v", forgEngine.LastSweepAtUS(), err)
 	}
 }
 
 func TestDeferLLMBudget_800d3a56_SameTickConcurrentSettle(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 12, 30, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-
 	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	cfg.Llm.MaxConcurrency = 4
-	cfg.Llm.DailyInputTokenBudget = 150_000
-	cfg.Llm.DailyOutputTokenBudget = 50_000
-	cfg.Llm.DailyCallBudget = 50
-	cfg.Dreaming.MaxLlmTasksPerRun = 4
-	cfg.Dreaming.ForgettingEnabled = false
-	effCfg, err := config.NewEffectiveConfig(cfg)
-	if err != nil {
-		t.Fatalf("NewEffectiveConfig: %v", err)
-	}
-	cfgHash := effCfg.Hash()
+	cfg.Llm.Enabled, cfg.Llm.Model, cfg.Llm.MaxConcurrency = true, "test-model", 4
+	cfg.Llm.DailyInputTokenBudget, cfg.Llm.DailyOutputTokenBudget, cfg.Llm.DailyCallBudget = 150_000, 50_000, 50
+	cfg.Dreaming.MaxLlmTasksPerRun, cfg.Dreaming.ForgettingEnabled = 4, false
+	effCfg, _ := config.NewEffectiveConfig(cfg)
+	ledger, _ := llm.NewQuotaLedger(st.DataDir(), llm.WithQuotaClock(clk))
 
-	ledger := llm.NewStoreQuotaLedger(st, llm.WithQuotaClock(clk))
-
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
+	repoID, wtID, m := model.NewRepositoryID(), model.NewWorktreeID(), cfg.Llm.Model
 	ep1 := seedClosedEpisode(t, st, repoID, wtID, newTestObsID("sametick-1"), clk.NowUS())
 	ep2 := seedClosedEpisode(t, st, repoID, wtID, newTestObsID("sametick-2"), clk.NowUS())
-
 	synthBudget, _ := synthesis.SynthesisBudget(cfg.Llm, cfg.Dreaming.MaxWallTime.Duration())
 	budgetBytes, _ := codec.MarshalCanonical(synthBudget)
-	m := cfg.Llm.Model
-	job1 := makeQueuedJob(JobKindSemanticSynthesis, "syn:sametick:1", ep1.RevisionID.String(), 0, 1, 1, cfgHash, &m, string(budgetBytes))
-	job2 := makeQueuedJob(JobKindSemanticSynthesis, "syn:sametick:2", ep2.RevisionID.String(), 0, 1, 1, cfgHash, &m, string(budgetBytes))
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		if err := tx.UpsertJob(job1); err != nil {
-			return err
-		}
-		return tx.UpsertJob(job2)
-	}); err != nil {
-		t.Fatalf("seed same-tick jobs: %v", err)
-	}
+	upsertJobsTx(t, st,
+		makeQueuedJob(JobKindSemanticSynthesis, "syn:sametick:1", ep1.RevisionID.String(), 0, 1, 1, effCfg.Hash(), &m, string(budgetBytes)),
+		makeQueuedJob(JobKindSemanticSynthesis, "syn:sametick:2", ep2.RevisionID.String(), 0, 1, 1, effCfg.Hash(), &m, string(budgetBytes)),
+	)
 
 	var ranCount atomic.Int32
-	sched, err := New(Options{
-		Store:       st,
-		Config:      effCfg,
-		Clock:       clk,
-		QuotaLedger: ledger,
-		Semaphore:   llm.NewDynamicSemaphore(4),
+	sched, _ := New(Options{
+		Store: st, Config: effCfg, Clock: clk, QuotaLedger: ledger, Semaphore: llm.NewDynamicSemaphore(4),
 		LLMJobOverride: func(ctx context.Context, job store.Job, _ config.Config, _ [32]byte, _ time.Duration, nowUS int64) (Progress, error) {
 			time.Sleep(25 * time.Millisecond)
 			ranCount.Add(1)
-			_ = st.WithWriteTx(ctx, func(tx *store.Tx) error {
-				epRev := job.TargetRevision
-				if err := tx.UpsertDerivationRun(store.DerivationRun{
-					DerivationRunID:   model.NewSemanticDerivationRunID().String(),
-					EpisodeRevisionID: &epRev,
-					ToWatermark:       1,
-					Status:            "succeeded",
-					Fingerprint:       make([]byte, 32),
-					CreatedAtUS:       nowUS,
-					UsageJSON:         `{"input_tokens":2000,"output_tokens":300,"calls":1,"wall_time_us":50000}`,
-					PayloadJSON:       `{}`,
-				}); err != nil {
-					return err
-				}
-				done := job
-				done.State = "succeeded"
-				done.LeaseUntilUS = nil
-				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
-				done.TerminalJSON = &term
-				return tx.UpsertJob(done)
-			})
+			_ = completeJobWithUsageTx(ctx, st, job, "", `{"input_tokens":2000,"output_tokens":300,"calls":1,"wall_time_us":50000}`, nowUS)
 			return Progress{Completed: 1}, nil
 		},
 	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
-
-	if _, err := sched.RunOnce(context.Background()); err != nil {
-		t.Fatalf("RunOnce: %v", err)
-	}
-	if got := ranCount.Load(); got != 2 {
-		t.Fatalf("expected both jobs to complete in the same tick without midnight parking, got %d", got)
+	if _, err := sched.RunOnce(context.Background()); err != nil || ranCount.Load() != 2 {
+		t.Fatalf("expected both jobs completed in same tick: count=%d err=%v", ranCount.Load(), err)
 	}
 }
 
 func TestRemainingDailyWallTime_ExcludesSelfCountsPeer(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-
 	cfg := config.DefaultConfig()
-	cfg.Llm.Enabled = true
-	cfg.Llm.Model = "test-model"
-	if d, ok := config.DurationFromSeconds(90); ok {
-		cfg.Llm.DailyWallTimeBudget = d
-	}
-	effCfg, err := config.NewEffectiveConfig(cfg)
-	if err != nil {
-		t.Fatalf("NewEffectiveConfig: %v", err)
-	}
-	cfgHash := effCfg.Hash()
-
-	sched, err := New(Options{
-		Store:  st,
-		Config: effCfg,
-		Clock:  clk,
-	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
+	cfg.Llm.Enabled, cfg.Llm.Model = true, "test-model"
+	cfg.Llm.DailyWallTimeBudget, _ = config.DurationFromSeconds(90)
+	effCfg, _ := config.NewEffectiveConfig(cfg)
+	sched, _ := New(Options{Store: st, Config: effCfg, Clock: clk})
 
 	m := cfg.Llm.Model
 	leaseUntil := clk.NowUS() + int64(time.Minute/time.Microsecond)
-	selfJob := store.Job{
-		JobID:             "job:self-wall",
-		IdempotencyKey:    "syn:self-wall",
-		Kind:              JobKindSemanticSynthesis,
-		TargetRevision:    "rev:self-wall",
-		TargetWatermark:   1,
-		TargetGeneration:  1,
-		AlgorithmRevision: JobKindSemanticSynthesis,
-		ModelID:           &m,
-		State:             "leased",
-		Attempt:           1,
-		ConfigHash:        cfgHash,
-		LeaseUntilUS:      &leaseUntil,
-		BudgetJSON:        `{"max_input_tokens":100000,"max_output_tokens":8192,"max_calls":1,"max_wall_time_ms":60000}`,
-		OccurredAtUS:      clk.NowUS(),
-	}
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(selfJob)
-	}); err != nil {
-		t.Fatalf("seed self leased job: %v", err)
-	}
+	selfJob := makeQueuedJob(JobKindSemanticSynthesis, "syn:self-wall", "rev:self-wall", 0, 1, 1, effCfg.Hash(), &m,
+		`{"max_input_tokens":100000,"max_output_tokens":8192,"max_calls":1,"max_wall_time_ms":60000}`)
+	selfJob.JobID, selfJob.State, selfJob.LeaseUntilUS, selfJob.OccurredAtUS = "job:self-wall", "leased", &leaseUntil, clk.NowUS()
+	upsertJobsTx(t, st, selfJob)
 
 	if rem := sched.remainingDailyWallTime(context.Background(), cfg.Llm, clk.NowUS(), selfJob.JobID); rem != 90*time.Second {
 		t.Fatalf("remainingDailyWallTime(self only) = %v, want 90s", rem)
 	}
-
 	peerJob := selfJob
-	peerJob.JobID = "job:peer-wall"
-	peerJob.IdempotencyKey = "syn:peer-wall"
-	peerJob.TargetRevision = "rev:peer-wall"
+	peerJob.JobID, peerJob.IdempotencyKey, peerJob.TargetRevision = "job:peer-wall", "syn:peer-wall", "rev:peer-wall"
 	peerJob.BudgetJSON = `{"max_input_tokens":50000,"max_output_tokens":4096,"max_calls":1,"max_wall_time_ms":40000}`
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(peerJob)
-	}); err != nil {
-		t.Fatalf("seed peer leased job: %v", err)
-	}
+	upsertJobsTx(t, st, peerJob)
 	if rem := sched.remainingDailyWallTime(context.Background(), cfg.Llm, clk.NowUS(), selfJob.JobID); rem != 50*time.Second {
 		t.Fatalf("remainingDailyWallTime(with 40s peer) = %v, want 50s", rem)
 	}

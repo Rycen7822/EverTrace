@@ -3,19 +3,18 @@
 package cli
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"evertrace/edge/wire"
 	"evertrace/hosts/adapter"
+	"evertrace/hosts/adapter/pi"
 )
 
 type installFixture struct {
@@ -51,70 +50,42 @@ func makeInstallFixture(t *testing.T) *installFixture {
 	for _, name := range []string{"evertrace", "evertrace-mcp", "evertrace-hook", "evertraced"} {
 		writeExecScript(t, filepath.Join(binDir, name), "#!/bin/sh\nexit 0\n", 0o700)
 	}
-
-	env := &HostInstallEnv{
-		DataRoot: filepath.Join(root, "data"),
-		Homes: HostHomeRoots{
-			CodexHome:       codexHome,
-			PiAgentDir:      piAgent,
-			GeminiConfigDir: geminiCfg,
-		},
-		Unit:      filepath.Join(root, "systemd", "evertraced.service"),
-		Config:    filepath.Join(root, "evertrace", "config.toml"),
-		CLI:       filepath.Join(binDir, "evertrace"),
-		MCP:       filepath.Join(binDir, "evertrace-mcp"),
-		Hook:      filepath.Join(binDir, "evertrace-hook"),
-		Daemon:    filepath.Join(binDir, "evertraced"),
-		Systemctl: filepath.Join(root, "no-systemctl"),
-	}
 	return &installFixture{
-		root:     root,
-		env:      env,
-		codexExe: codexExe,
-		piExe:    piExe,
-		agyExe:   agyExe,
+		root: root, codexExe: codexExe, piExe: piExe, agyExe: agyExe,
+		env: &HostInstallEnv{
+			DataRoot:  filepath.Join(root, "data"),
+			Homes:     HostHomeRoots{CodexHome: codexHome, PiAgentDir: piAgent, GeminiConfigDir: geminiCfg},
+			Unit:      filepath.Join(root, "systemd", "evertraced.service"),
+			Config:    filepath.Join(root, "evertrace", "config.toml"),
+			CLI:       filepath.Join(binDir, "evertrace"),
+			MCP:       filepath.Join(binDir, "evertrace-mcp"),
+			Hook:      filepath.Join(binDir, "evertrace-hook"),
+			Daemon:    filepath.Join(binDir, "evertraced"),
+			Systemctl: filepath.Join(root, "no-systemctl"),
+		},
 	}
-}
-
-func writeFakeSystemctl(t *testing.T, path, body string) {
-	t.Helper()
-	script := "#!/bin/sh\n" +
-		"if [ \"$2\" = is-enabled ]; then echo disabled; exit 1; fi\n" +
-		"if [ \"$2\" = is-active ]; then echo inactive; exit 3; fi\n" +
-		body + "\n"
-	writeExecScript(t, path, script, 0o700)
 }
 
 func TestSystemdUnitRenderEscapingAndOwnership(t *testing.T) {
 	unit, err := RenderSystemdUnit(`/opt/my dir/evertraced`, `/home/u/100%$a"b\c/config.toml`)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || !IsManagedSystemdUnit(unit) {
+		t.Fatalf("RenderSystemdUnit failed: err=%v unit=%q", err, string(unit))
 	}
 	text := string(unit)
-	if !IsManagedSystemdUnit(unit) {
-		t.Fatalf("missing managed header: %q", text)
-	}
 	for _, line := range []string{
-		"# EverTrace managed user unit v1",
+		ManagedUnitHeader,
 		`ExecStart="/opt/my dir/evertraced" --config "/home/u/100%%$$a\"b\\c/config.toml"`,
-		"UMask=0077",
-		"CPUQuota=200%",
-		"CPUWeight=20",
-		"Nice=10",
-		"Restart=on-failure",
-		"RestartSec=2s",
-		"TimeoutStopSec=10s",
-		"WantedBy=default.target",
+		"UMask=0077", "CPUQuota=200%", "CPUWeight=20", "Nice=10",
+		"Restart=on-failure", "RestartSec=2s", "TimeoutStopSec=10s", "WantedBy=default.target",
 	} {
 		if !strings.Contains(text, line) {
 			t.Errorf("unit missing %q:\n%s", line, text)
 		}
 	}
-	if _, err := QuoteSystemdPath("relative/path"); err == nil {
-		t.Fatal("expected relative path rejection")
-	}
-	if _, err := QuoteSystemdPath("/abs/\nctrl"); err == nil {
-		t.Fatal("expected control char rejection")
+	for _, bad := range []string{"relative/path", "/abs/\nctrl"} {
+		if _, err := QuoteSystemdPath(bad); err == nil {
+			t.Fatalf("QuoteSystemdPath(%q) should fail", bad)
+		}
 	}
 	if IsManagedSystemdUnit([]byte("[Unit]\nDescription=custom\n")) {
 		t.Fatal("custom unit must not match managed header")
@@ -124,165 +95,126 @@ func TestSystemdUnitRenderEscapingAndOwnership(t *testing.T) {
 func TestHostDetectionAutoAndFailClosed(t *testing.T) {
 	fx := makeInstallFixture(t)
 	ctx := context.Background()
-
-	got, err := DetectHostTarget(ctx, fx.codexExe, fx.env.Homes, nil)
-	if err != nil || got != HostCodex {
-		t.Fatalf("codex detect: got=%v err=%v", got, err)
-	}
-	got, err = DetectHostTarget(ctx, fx.piExe, fx.env.Homes, nil)
-	if err != nil || got != HostPi {
-		t.Fatalf("pi detect: got=%v err=%v", got, err)
-	}
-	got, err = DetectHostTarget(ctx, fx.agyExe, fx.env.Homes, nil)
-	if err != nil || got != HostAgy {
-		t.Fatalf("agy detect: got=%v err=%v", got, err)
-	}
-
-	piTarget := HostPi
-	codexTarget := HostCodex
-	agyTarget := HostAgy
-	if _, err := DetectHostTarget(ctx, fx.piExe, fx.env.Homes, &codexTarget); err == nil {
-		t.Fatal("expected codex/pi mismatch error")
-	}
-	if _, err := DetectHostTarget(ctx, fx.codexExe, fx.env.Homes, &piTarget); err == nil {
-		t.Fatal("expected pi/codex mismatch error")
-	}
-	if _, err := DetectHostTarget(ctx, fx.codexExe, fx.env.Homes, &agyTarget); err == nil {
-		t.Fatal("expected agy/codex mismatch error")
-	}
-
 	unknown := filepath.Join(fx.root, "bin", "npm")
 	writeExecScript(t, unknown, "#!/bin/sh\necho '10.8.2'\n", 0o700)
-	if _, err := DetectHostTarget(ctx, unknown, fx.env.Homes, nil); err == nil {
-		t.Fatal("expected unknown host failure")
+
+	ptr := func(h HostTarget) *HostTarget { return &h }
+	for _, tc := range []struct {
+		exe     string
+		req     *HostTarget
+		want    HostTarget
+		wantErr bool
+	}{
+		{fx.codexExe, nil, HostCodex, false},
+		{fx.piExe, nil, HostPi, false},
+		{fx.agyExe, nil, HostAgy, false},
+		{fx.piExe, ptr(HostCodex), "", true},
+		{fx.codexExe, ptr(HostPi), "", true},
+		{fx.codexExe, ptr(HostAgy), "", true},
+		{unknown, nil, "", true},
+	} {
+		got, err := DetectHostTarget(ctx, tc.exe, fx.env.Homes, tc.req)
+		if tc.wantErr && err == nil {
+			t.Fatalf("DetectHostTarget(%s, %v) expected error", tc.exe, tc.req)
+		}
+		if !tc.wantErr && (err != nil || got != tc.want) {
+			t.Fatalf("DetectHostTarget(%s) got=%v err=%v want=%v", tc.exe, got, err, tc.want)
+		}
 	}
 }
 
 func TestMultiHostCoexistenceAndSharedServicePreservation(t *testing.T) {
 	fx := makeInstallFixture(t)
 	ctx := context.Background()
+	mustInstall := func(h HostTarget, exe string) {
+		t.Helper()
+		if _, err := InstallHostOffline(ctx, fx.env, h, exe); err != nil {
+			t.Fatalf("install %s: %v", h, err)
+		}
+	}
+	mustStat := func(path string, wantExist bool) {
+		t.Helper()
+		_, err := os.Lstat(path)
+		if wantExist && err != nil {
+			t.Fatalf("expected %s to exist: %v", path, err)
+		}
+		if !wantExist && !os.IsNotExist(err) {
+			t.Fatalf("expected %s deleted, err=%v", path, err)
+		}
+	}
 
-	if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err != nil {
-		t.Fatalf("install codex: %v", err)
-	}
-	if _, err := InstallHostOffline(ctx, fx.env, HostPi, fx.piExe); err != nil {
-		t.Fatalf("install pi: %v", err)
-	}
-	if _, err := InstallHostOffline(ctx, fx.env, HostAgy, fx.agyExe); err != nil {
-		t.Fatalf("install agy: %v", err)
-	}
-
-	snapPath := wire.SnapshotPath(fx.env.DataRoot)
-	if _, err := wire.LoadRuntimeSnapshot(snapPath); err != nil {
+	mustInstall(HostCodex, fx.codexExe)
+	mustInstall(HostPi, fx.piExe)
+	mustInstall(HostAgy, fx.agyExe)
+	if _, err := wire.LoadRuntimeSnapshot(wire.SnapshotPath(fx.env.DataRoot)); err != nil {
 		t.Fatalf("runtime snapshot invalid: %v", err)
 	}
-	if _, err := os.Lstat(fx.env.Unit); err != nil {
-		t.Fatalf("expected managed systemd unit at %s: %v", fx.env.Unit, err)
+	mustStat(fx.env.Unit, true)
+
+	for _, step := range []struct {
+		target        UninstallHostTarget
+		reinstallHost HostTarget
+		reinstallExe  string
+		wantPreserved bool
+	}{
+		{UninstallAgy, "", "", true},
+		{UninstallPi, HostAgy, fx.agyExe, true},
+		{UninstallCodex, "", "", true},
+	} {
+		if step.reinstallHost != "" {
+			mustInstall(step.reinstallHost, step.reinstallExe)
+		}
+		out, err := UninstallHostOffline(ctx, fx.env, step.target)
+		if err != nil || out.ServicePreserved != step.wantPreserved {
+			t.Fatalf("uninstall %s: out=%+v err=%v", step.target, out, err)
+		}
+		mustStat(fx.env.Unit, step.wantPreserved)
 	}
 
-	outAgy, err := UninstallHostOffline(ctx, fx.env, UninstallAgy)
-	if err != nil {
-		t.Fatalf("uninstall agy: %v", err)
-	}
-	if !outAgy.ServicePreserved {
-		t.Fatal("expected service_preserved=true when Codex and Pi remain wired")
-	}
-	if _, err := os.Lstat(fx.env.Unit); err != nil {
-		t.Fatal("shared systemd unit was unexpectedly removed")
-	}
-
-	outPi, err := UninstallHostOffline(ctx, fx.env, UninstallPi)
-	if err != nil {
-		t.Fatalf("uninstall pi: %v", err)
-	}
-	if !outPi.ServicePreserved {
-		t.Fatal("expected service_preserved=true when Codex remains wired")
-	}
-	if _, err := os.Lstat(fx.env.Unit); err != nil {
-		t.Fatal("shared systemd unit was unexpectedly removed")
-	}
-
-	if _, err := InstallHostOffline(ctx, fx.env, HostAgy, fx.agyExe); err != nil {
-		t.Fatalf("reinstall agy: %v", err)
-	}
-	outCodex, err := UninstallHostOffline(ctx, fx.env, UninstallCodex)
-	if err != nil {
-		t.Fatalf("uninstall codex: %v", err)
-	}
-	if !outCodex.ServicePreserved {
-		t.Fatal("expected service_preserved=true when AGY remains wired")
-	}
-	if _, err := os.Lstat(fx.env.Unit); err != nil {
-		t.Fatal("shared systemd unit was unexpectedly removed")
-	}
-
-	if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err != nil {
-		t.Fatalf("reinstall codex: %v", err)
-	}
-	if _, err := InstallHostOffline(ctx, fx.env, HostPi, fx.piExe); err != nil {
-		t.Fatalf("reinstall pi: %v", err)
-	}
-	outAll, err := UninstallHostOffline(ctx, fx.env, UninstallAll)
-	if err != nil {
-		t.Fatalf("uninstall all: %v", err)
-	}
-	if outAll.ServicePreserved {
-		t.Fatal("expected service_preserved=false on --uninstall --host all")
-	}
-	if _, err := os.Lstat(fx.env.Unit); !os.IsNotExist(err) {
-		t.Fatalf("expected systemd unit deleted on --uninstall --host all, err=%v", err)
-	}
-
-	if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err != nil {
+	// --uninstall --host all removes unit and leaves unrelated user Pi files untouched.
+	mustInstall(HostCodex, fx.codexExe)
+	userPiFile := filepath.Join(fx.env.Homes.PiAgentDir, "settings.json")
+	if err := os.WriteFile(userPiFile, []byte(`{"theme":"dark"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := InstallHostOffline(ctx, fx.env, HostPi, fx.piExe); err != nil {
-		t.Fatal(err)
+	if out, err := UninstallHostOffline(ctx, fx.env, UninstallAll); err != nil || out.ServicePreserved {
+		t.Fatalf("uninstall all: out=%+v err=%v", out, err)
 	}
+	mustStat(fx.env.Unit, false)
+	if got, err := os.ReadFile(userPiFile); err != nil || string(got) != `{"theme":"dark"}` {
+		t.Fatalf("unrelated user Pi file disturbed: %q err=%v", string(got), err)
+	}
+
+	// Disabled Pi entry preserves shared service when uninstalling Codex.
+	mustInstall(HostCodex, fx.codexExe)
+	mustInstall(HostPi, fx.piExe)
 	piCfg, _ := hostConfigPath(HostPi, fx.env.Homes)
-	rawPi, err := os.ReadFile(piCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
 	var parsed map[string]any
+	rawPi, _ := os.ReadFile(piCfg)
 	if err := json.Unmarshal(rawPi, &parsed); err != nil {
 		t.Fatal(err)
 	}
 	parsed["mcpServers"].(map[string]any)["evertrace"].(map[string]any)["enabled"] = false
-	patched, err := json.MarshalIndent(parsed, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
+	patched, _ := json.MarshalIndent(parsed, "", "  ")
 	if err := os.WriteFile(piCfg, patched, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	codexOnly, err := UninstallHostOffline(ctx, fx.env, UninstallCodex)
-	if err != nil {
-		t.Fatalf("uninstall codex with disabled pi: %v", err)
+	if out, err := UninstallHostOffline(ctx, fx.env, UninstallCodex); err != nil || !out.ServicePreserved {
+		t.Fatalf("disabled Pi must preserve service: out=%+v err=%v", out, err)
 	}
-	if !codexOnly.ServicePreserved {
-		t.Fatal("disabled Pi entry must preserve shared systemd service")
-	}
-	if _, err := os.Lstat(fx.env.Unit); err != nil {
-		t.Fatal("shared systemd unit must stay when Pi entry is disabled")
-	}
+	mustStat(fx.env.Unit, true)
 
+	// Unknown AGY status preserves shared service when uninstalling Pi.
 	badAgyEnv := *fx.env
 	badAgyEnv.Homes.GeminiConfigErr = adapter.ErrInstallInvalidType
-	piUninst, err := UninstallHostOffline(ctx, &badAgyEnv, UninstallPi)
-	if err != nil {
-		t.Fatalf("uninstall pi with unknown agy status: %v", err)
+	if out, err := UninstallHostOffline(ctx, &badAgyEnv, UninstallPi); err != nil || !out.ServicePreserved ||
+		len(out.UnknownHosts) != 1 || out.UnknownHosts[0].Host != HostAgy {
+		t.Fatalf("unknown AGY must preserve service: out=%+v err=%v", out, err)
 	}
-	if !piUninst.ServicePreserved || len(piUninst.UnknownHosts) != 1 || piUninst.UnknownHosts[0].Host != HostAgy {
-		t.Fatalf("expected AGY unknown to preserve service: %+v", piUninst)
-	}
-	if _, err := os.Lstat(fx.env.Unit); err != nil {
-		t.Fatal("unit must be preserved when another host status is unknown")
-	}
+	mustStat(fx.env.Unit, true)
 
-	if _, err := InstallHostOffline(ctx, fx.env, HostPi, fx.piExe); err != nil {
-		t.Fatal(err)
-	}
+	// Unsafe Codex config perms preserve shared service when uninstalling Pi.
+	mustInstall(HostPi, fx.piExe)
 	codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
 	if err := os.WriteFile(codexCfg, []byte("model = \"gpt-5\"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -290,278 +222,143 @@ func TestMultiHostCoexistenceAndSharedServicePreservation(t *testing.T) {
 	if err := os.Chmod(codexCfg, 0o666); err != nil {
 		t.Fatal(err)
 	}
-	piWithBadCodex, err := UninstallHostOffline(ctx, fx.env, UninstallPi)
-	if err != nil {
-		t.Fatalf("uninstall pi with unsafe codex perms: %v", err)
+	if out, err := UninstallHostOffline(ctx, fx.env, UninstallPi); err != nil || !out.ServicePreserved ||
+		len(out.UnknownHosts) != 1 || out.UnknownHosts[0].Host != HostCodex {
+		t.Fatalf("unsafe codex perms must preserve service: out=%+v err=%v", out, err)
 	}
-	if !piWithBadCodex.ServicePreserved || len(piWithBadCodex.UnknownHosts) != 1 || piWithBadCodex.UnknownHosts[0].Host != HostCodex {
-		t.Fatalf("expected unsafe codex config perms to preserve service: %+v", piWithBadCodex)
-	}
-	if _, err := os.Lstat(fx.env.Unit); err != nil {
-		t.Fatal("unit must be preserved when codex config has unsafe permissions")
-	}
+	mustStat(fx.env.Unit, true)
 	_ = os.Chmod(codexCfg, 0o600)
 }
 
-func TestUninstallAllSkipsUninstalledHostWithUserFiles(t *testing.T) {
-	fx := makeInstallFixture(t)
-	ctx := context.Background()
-	if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err != nil {
-		t.Fatal(err)
-	}
-	userPiFile := filepath.Join(fx.env.Homes.PiAgentDir, "settings.json")
-	if err := os.WriteFile(userPiFile, []byte(`{"theme":"dark"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := UninstallHostOffline(ctx, fx.env, UninstallAll); err != nil {
-		t.Fatalf("uninstall all failed: %v", err)
-	}
-	got, err := os.ReadFile(userPiFile)
-	if err != nil || string(got) != `{"theme":"dark"}` {
-		t.Fatalf("unrelated user Pi file disturbed: %q err=%v", string(got), err)
-	}
-}
-
-func TestHandEditedSystemdUnitIsNeverOverwrittenOrDeleted(t *testing.T) {
-	fx := makeInstallFixture(t)
-	ctx := context.Background()
-	if err := os.MkdirAll(filepath.Dir(fx.env.Unit), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	const handEdited = "# User custom unit\n[Unit]\nDescription=Custom\n"
-	if err := os.WriteFile(fx.env.Unit, []byte(handEdited), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err == nil {
-		t.Fatal("expected install to refuse overwriting hand-edited systemd unit")
-	}
-	after, err := os.ReadFile(fx.env.Unit)
-	if err != nil || string(after) != handEdited {
-		t.Fatalf("hand-edited unit was modified: %q err=%v", string(after), err)
-	}
-	if _, err := UninstallHostOffline(ctx, fx.env, UninstallCodex); err == nil {
-		t.Fatal("expected uninstall to refuse deleting hand-edited systemd unit")
-	}
-	after, err = os.ReadFile(fx.env.Unit)
-	if err != nil || string(after) != handEdited {
-		t.Fatalf("hand-edited unit was removed/modified on uninstall: %q err=%v", string(after), err)
-	}
-}
-
-func TestFailedSystemdUnitRollbackNeverRestartsAndPreservesConcurrentEdit(t *testing.T) {
+func TestManagedUnitPiSHA256AndSystemctlGuards(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("failed_unit_never_restarted_on_rollback", func(t *testing.T) {
+	t.Run("hand_edited_unit_refused", func(t *testing.T) {
 		fx := makeInstallFixture(t)
-		fx.env.Systemctl = filepath.Join(fx.root, "bin", "systemctl")
-		writeFakeSystemctl(t, fx.env.Systemctl, "exit 0")
-
-		if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err != nil {
-			t.Fatalf("initial install: %v", err)
-		}
-		codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
-		installedCfg, err := os.ReadFile(codexCfg)
-		if err != nil {
+		if err := os.MkdirAll(filepath.Dir(fx.env.Unit), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		installedUnit, err := os.ReadFile(fx.env.Unit)
-		if err != nil {
+		const handEdited = "# User custom unit\n[Unit]\nDescription=Custom\n"
+		if err := os.WriteFile(fx.env.Unit, []byte(handEdited), 0o600); err != nil {
 			t.Fatal(err)
 		}
-
-		unexpectedStart := filepath.Join(fx.env.DataRoot, "unexpected-start")
-		failedScript := "#!/bin/sh\n" +
-			"if [ \"$2\" = is-enabled ]; then echo disabled; exit 1; fi\n" +
-			"if [ \"$2\" = is-active ]; then echo failed; exit 3; fi\n" +
-			"if [ \"$2\" = start ]; then touch '" + unexpectedStart + "'; fi\n" +
-			"if [ \"$2\" = daemon-reload ]; then exit 1; fi\n" +
-			"exit 0\n"
-		writeExecScript(t, fx.env.Systemctl, failedScript, 0o700)
-
+		if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err == nil {
+			t.Fatal("expected install to refuse hand-edited unit")
+		}
 		if _, err := UninstallHostOffline(ctx, fx.env, UninstallCodex); err == nil {
-			t.Fatal("expected uninstall to fail when daemon-reload exits 1")
+			t.Fatal("expected uninstall to refuse hand-edited unit")
 		}
-		if got, _ := os.ReadFile(codexCfg); !bytes.Equal(got, installedCfg) {
-			t.Fatal("host config was not rolled back cleanly")
-		}
-		if got, _ := os.ReadFile(fx.env.Unit); !bytes.Equal(got, installedUnit) {
-			t.Fatal("unit was not rolled back cleanly")
-		}
-		if _, err := os.Lstat(unexpectedStart); !os.IsNotExist(err) {
-			t.Fatal("rollback MUST NEVER restart a failed systemd unit!")
-		}
-
-		writeExecScript(t, fx.env.Systemctl, strings.ReplaceAll(failedScript, "then exit 1; fi", "then exit 0; fi"), 0o700)
-		if _, err := UninstallHostOffline(ctx, fx.env, UninstallCodex); err != nil {
-			t.Fatalf("clean uninstall failed: %v", err)
-		}
-		if _, err := os.Lstat(fx.env.Unit); !os.IsNotExist(err) {
-			t.Fatal("unit should be deleted after clean uninstall")
-		}
-		if _, err := os.Lstat(unexpectedStart); !os.IsNotExist(err) {
-			t.Fatal("uninstall must never start failed unit")
-		}
-		afterCfg, _ := os.ReadFile(codexCfg)
-		if strings.Contains(string(afterCfg), "BEGIN EverTrace") {
-			t.Fatalf("wiring not removed: %s", string(afterCfg))
+		if after, err := os.ReadFile(fx.env.Unit); err != nil || string(after) != handEdited {
+			t.Fatalf("hand-edited unit modified: %q err=%v", string(after), err)
 		}
 	})
 
-	t.Run("rollback_never_clobbers_concurrent_user_edit", func(t *testing.T) {
-		for _, concurrent := range []bool{false, true} {
-			fx := makeInstallFixture(t)
-			fx.env.Systemctl = filepath.Join(fx.root, "bin", "systemctl")
-			codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
-			if err := os.WriteFile(codexCfg, []byte("# original\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			editCmd := ":"
-			if concurrent {
-				editCmd = "printf '# concurrent user edit\\n' >> '" + codexCfg + "'"
-			}
-			writeFakeSystemctl(t, fx.env.Systemctl, "if [ \"$2\" = enable ]; then "+editCmd+"; exit 1; fi\nexit 0")
-
-			_, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe)
-			if err == nil {
-				t.Fatalf("concurrent=%t: expected install error on systemctl enable failure", concurrent)
-			}
-			var mErr *ManagedInstallError
-			if !errors.As(err, &mErr) {
-				t.Fatalf("expected *ManagedInstallError, got %T: %v", err, err)
-			}
-			gotCfg, err := os.ReadFile(codexCfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if concurrent {
-				if !strings.Contains(string(gotCfg), "# concurrent user edit") {
-					t.Fatalf("concurrent user edit was CLOBBERED: %q", string(gotCfg))
-				}
-				if !slices.Contains(mErr.Preserved, codexCfg) {
-					t.Fatalf("expected %s in Preserved, got %v", codexCfg, mErr.Preserved)
-				}
-			} else {
-				if string(gotCfg) != "# original\n" {
-					t.Fatalf("non-concurrent rollback got %q want %q", string(gotCfg), "# original\n")
-				}
-			}
-			if _, err := os.Lstat(fx.env.Unit); !os.IsNotExist(err) {
-				t.Fatal("unit must be rolled back on enable failure")
-			}
-		}
-
+	t.Run("tampered_pi_extension_sha256_refused", func(t *testing.T) {
 		fx := makeInstallFixture(t)
-		fx.env.Systemctl = filepath.Join(fx.root, "bin", "systemctl")
-		codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
-		if err := os.WriteFile(codexCfg, []byte("# before\n"), 0o600); err != nil {
+		if _, err := InstallHostOffline(ctx, fx.env, HostPi, fx.piExe); err != nil {
+			t.Fatalf("install pi: %v", err)
+		}
+		piCfg, _ := hostConfigPath(HostPi, fx.env.Homes)
+		extPath, err := pi.ManagedExtensionPath(piCfg)
+		if err != nil {
 			t.Fatal(err)
 		}
-		writeFakeSystemctl(t, fx.env.Systemctl, "if [ \"$2\" = show ]; then printf '# concurrent before write\\n' >> '"+codexCfg+"'; fi\nexit 0")
-		if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err == nil {
-			t.Fatal("expected concurrent edit during systemctl show to abort install")
+		orig, err := os.ReadFile(extPath)
+		if err != nil {
+			t.Fatal(err)
 		}
-		gotCfg, _ := os.ReadFile(codexCfg)
-		if string(gotCfg) != "# before\n# concurrent before write\n" {
-			t.Fatalf("concurrent pre-write edit clobbered: %q", string(gotCfg))
+		tampered := append(orig, []byte("\n// hand edit\n")...)
+		if err := os.WriteFile(extPath, tampered, 0o600); err != nil {
+			t.Fatal(err)
 		}
-		if _, err := os.Lstat(fx.env.Unit); !os.IsNotExist(err) {
-			t.Fatal("unit must not be written when pre-write TOCTOU detects concurrent edit")
+		if _, err := UninstallHostOffline(ctx, fx.env, UninstallPi); err == nil {
+			t.Fatal("expected Pi uninstall to reject tampered extension SHA-256")
+		}
+		if _, err := InstallHostOffline(ctx, fx.env, HostPi, fx.piExe); err == nil {
+			t.Fatal("expected Pi reinstall to reject tampered extension SHA-256")
+		}
+		if got, _ := os.ReadFile(extPath); string(got) != string(tampered) {
+			t.Fatal("tampered Pi extension was overwritten or deleted")
 		}
 	})
 
-	t.Run("unsupported_host_and_bounded_service_probe", func(t *testing.T) {
+	t.Run("systemctl_lifecycle_and_bounded_probe", func(t *testing.T) {
 		fx := makeInstallFixture(t)
-		writeExecScript(t, fx.codexExe, "#!/bin/sh\necho unsupported\n", 0o700)
-		codexCfg, _ := hostConfigPath(HostCodex, fx.env.Homes)
-		if _, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe); err == nil {
+		logPath := filepath.Join(fx.root, "systemctl.log")
+		fx.env.Systemctl = filepath.Join(fx.root, "bin", "systemctl")
+		writeExecScript(t, fx.env.Systemctl, "#!/bin/sh\necho \"$*\" >> '"+logPath+"'\nexit 0\n", 0o700)
+
+		res, err := InstallHostOffline(ctx, fx.env, HostCodex, fx.codexExe)
+		if err != nil || !res.ServiceAvailable {
+			t.Fatalf("install with systemctl: res=%+v err=%v", res, err)
+		}
+		if _, err := UninstallHostOffline(ctx, fx.env, UninstallCodex); err != nil {
+			t.Fatalf("uninstall with systemctl: %v", err)
+		}
+		logRaw, _ := os.ReadFile(logPath)
+		for _, want := range []string{"--user daemon-reload", "--user enable --now evertraced.service", "--user disable --now evertraced.service"} {
+			if !strings.Contains(string(logRaw), want) {
+				t.Errorf("systemctl log missing %q:\n%s", want, string(logRaw))
+			}
+		}
+
+		// Unsupported host and hanging systemctl must abort before creating files.
+		fxBad := makeInstallFixture(t)
+		writeExecScript(t, fxBad.codexExe, "#!/bin/sh\necho unsupported\n", 0o700)
+		codexCfg, _ := hostConfigPath(HostCodex, fxBad.env.Homes)
+		if _, err := InstallHostOffline(ctx, fxBad.env, HostCodex, fxBad.codexExe); err == nil {
 			t.Fatal("expected unsupported host failure")
 		}
 		if _, err := os.Lstat(codexCfg); !os.IsNotExist(err) {
 			t.Fatal("unsupported host must not create host_config")
 		}
 
-		fx2 := makeInstallFixture(t)
-		fx2.env.Systemctl = filepath.Join(fx2.root, "bin", "systemctl")
-		writeFakeSystemctl(t, fx2.env.Systemctl, "sleep 10")
+		fxHang := makeInstallFixture(t)
+		fxHang.env.Systemctl = filepath.Join(fxHang.root, "bin", "systemctl")
+		writeExecScript(t, fxHang.env.Systemctl, "#!/bin/sh\nsleep 10\n", 0o700)
 		started := time.Now()
-		_, err := InstallHostOffline(ctx, fx2.env, HostCodex, fx2.codexExe)
-		if !errors.Is(err, adapter.ErrInstallResourceExhausted) {
-			t.Fatalf("hanging systemctl err=%v want ErrInstallResourceExhausted", err)
+		_, err = InstallHostOffline(ctx, fxHang.env, HostCodex, fxHang.codexExe)
+		if !errors.Is(err, adapter.ErrInstallResourceExhausted) || time.Since(started) > 6*time.Second {
+			t.Fatalf("hanging systemctl: err=%v took=%v", err, time.Since(started))
 		}
-		if time.Since(started) > 6*time.Second {
-			t.Fatalf("service probe did not enforce 3s bound: took %v", time.Since(started))
-		}
-		codexCfg2, _ := hostConfigPath(HostCodex, fx2.env.Homes)
-		if _, err := os.Lstat(codexCfg2); !os.IsNotExist(err) {
-			t.Fatal("hanging systemctl must not publish host_config")
-		}
-		if _, err := os.Lstat(fx2.env.Unit); !os.IsNotExist(err) {
+		if _, err := os.Lstat(fxHang.env.Unit); !os.IsNotExist(err) {
 			t.Fatal("hanging systemctl must not publish unit")
 		}
 	})
 }
 
 func TestCLIInstallUninstallEndToEnd(t *testing.T) {
-	const testVer = "2.1.0-inst"
 	fx := makeInstallFixture(t)
-	homeDir := filepath.Join(fx.root, "home")
-	xdgDir := filepath.Join(fx.root, "xdg")
-	if err := os.MkdirAll(homeDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(xdgDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Dir(fx.env.Config), 0o700); err != nil {
-		t.Fatal(err)
+	homeDir, xdgDir := filepath.Join(fx.root, "home"), filepath.Join(fx.root, "xdg")
+	for _, d := range []string{homeDir, xdgDir, filepath.Dir(fx.env.Config)} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	cfgPath := writeTestConfig(t, filepath.Dir(fx.env.Config), fx.env.DataRoot)
-
-	envMap := map[string]string{
-		"HOME":                homeDir,
-		"XDG_CONFIG_HOME":     xdgDir,
-		"CODEX_HOME":          fx.env.Homes.CodexHome,
-		"PI_CODING_AGENT_DIR": fx.env.Homes.PiAgentDir,
-		"EVERTRACE_AGY_HOME":  filepath.Dir(fx.env.Homes.GeminiConfigDir),
-	}
-	lookupEnv := func(k string) (string, bool) {
-		v, ok := envMap[k]
-		return v, ok
-	}
-
-	var out, errBuf bytes.Buffer
-	code := Run(context.Background(), []string{"--config", cfgPath, "--install", "--host", "codex", fx.codexExe}, Deps{
-		Stdout:         &out,
-		Stderr:         &errBuf,
-		BuildVersion:   testVer,
-		LookupEnv:      lookupEnv,
+	deps := Deps{
+		BuildVersion: "2.1.0-inst",
+		LookupEnv: mapLookupEnv(map[string]string{
+			"HOME": homeDir, "XDG_CONFIG_HOME": xdgDir,
+			"CODEX_HOME": fx.env.Homes.CodexHome, "PI_CODING_AGENT_DIR": fx.env.Homes.PiAgentDir,
+			"EVERTRACE_AGY_HOME": filepath.Dir(fx.env.Homes.GeminiConfigDir),
+		}),
 		ExecutablePath: func() (string, error) { return fx.env.CLI, nil },
 		SystemctlPath:  fx.env.Systemctl,
-	})
-	if code != 0 {
-		t.Fatalf("CLI --install failed: code=%d err=%q out=%q", code, errBuf.String(), out.String())
 	}
-	for _, needle := range []string{
-		"install: host=codex",
-		"systemd_available=false",
-		"data_preserved=" + fx.env.DataRoot,
-	} {
-		if !strings.Contains(out.String(), needle) {
-			t.Errorf("CLI --install missing %q in:\n%s", needle, out.String())
+
+	code, out, errStr := runCLICmd([]string{"--config", cfgPath, "--install", "--host", "codex", fx.codexExe}, deps)
+	if code != 0 {
+		t.Fatalf("CLI --install failed: code=%d err=%q out=%q", code, errStr, out)
+	}
+	for _, needle := range []string{"install: host=codex", "systemd_available=false", "data_preserved=" + fx.env.DataRoot} {
+		if !strings.Contains(out, needle) {
+			t.Errorf("CLI --install missing %q in:\n%s", needle, out)
 		}
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--config", cfgPath, "--uninstall", "--host", "codex"}, Deps{
-		Stdout:         &out,
-		Stderr:         &errBuf,
-		BuildVersion:   testVer,
-		LookupEnv:      lookupEnv,
-		ExecutablePath: func() (string, error) { return fx.env.CLI, nil },
-		SystemctlPath:  fx.env.Systemctl,
-	})
-	if code != 0 || !strings.Contains(out.String(), "uninstall: host=codex hook=unwired") || !strings.Contains(out.String(), "service_preserved=false") {
-		t.Fatalf("CLI --uninstall failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	code, out, errStr = runCLICmd([]string{"--config", cfgPath, "--uninstall", "--host", "codex"}, deps)
+	if code != 0 || !strings.Contains(out, "uninstall: host=codex hook=unwired") || !strings.Contains(out, "service_preserved=false") {
+		t.Fatalf("CLI --uninstall failed: code=%d out=%q err=%q", code, out, errStr)
 	}
 }

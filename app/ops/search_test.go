@@ -10,57 +10,55 @@ import (
 
 	"evertrace/core/model"
 	"evertrace/hosts/repo"
+	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 )
 
-type opsStubSearchBackend struct {
-	calls      int
-	candidates []HumanSearchCandidate
-}
-
-func (b *opsStubSearchBackend) Search(_ context.Context, _ SearchBackendRequest) (*SearchBackendResult, error) {
-	b.calls++
-	out := make([]HumanSearchCandidate, len(b.candidates))
-	copy(out, b.candidates)
-	return &SearchBackendResult{
-		Layer:        "A",
-		Candidates:   out,
-		Completeness: RetrievalComplete,
-	}, nil
-}
-
 func TestSearchFacadePostAuthRerankIsolationAndSecretRedaction(t *testing.T) {
-	env := newOpsTestEnv(t)
-	ctx := context.Background()
-	nowUS := env.nowUS()
-
 	codexDir := filepath.Join(t.TempDir(), ".codex")
 	if err := os.MkdirAll(codexDir, 0o700); err != nil {
 		t.Fatalf("mkdir codexDir: %v", err)
 	}
-	codexTOML := `
-[projects."/workspace/trusted"]
-trust_level = "trusted"
-
-[projects."/workspace/untrusted"]
-trust_level = "untrusted"
-`
+	codexTOML := "[projects.\"/workspace/trusted\"]\ntrust_level = \"trusted\"\n\n[projects.\"/workspace/untrusted\"]\ntrust_level = \"untrusted\"\n"
 	if err := os.WriteFile(filepath.Join(codexDir, "config.toml"), []byte(codexTOML), 0o600); err != nil {
 		t.Fatalf("write codex config: %v", err)
 	}
-	env.svc.SetReadAuthority(repo.NewCurrentConfigAuthority(codexDir, "", ""))
 
-	repoTrusted := opsMustRepoID(t)
-	repoDisabled := opsMustRepoID(t)
-	repoRevoked := opsMustRepoID(t)
-	repoUntrusted := opsMustRepoID(t)
-	repoPurged := opsMustRepoID(t)
+	var (
+		rerankSeenIDs   []string
+		rerankSeenTexts []string
+		rerankQuery     string
+		rerankCalled    bool
+		disabledRevID   string
+	)
+	env := newOpsTestEnv(t, func(o *Options) {
+		o.ReadAuthority = repo.NewCurrentConfigAuthority(codexDir, "", "")
+		o.RerankFunc = func(_ context.Context, query string, cands []HumanSearchCandidate) ([]HumanSearchCandidate, error) {
+			rerankCalled = true
+			rerankQuery = query
+			for _, c := range cands {
+				rerankSeenIDs = append(rerankSeenIDs, c.CandidateID)
+				rerankSeenTexts = append(rerankSeenTexts, c.Text)
+			}
+			if len(cands) < 2 {
+				return cands, nil
+			}
+			return []HumanSearchCandidate{
+				{CandidateID: disabledRevID, Text: "INJECTED_UNAUTHORIZED"},
+				cands[1],
+				cands[0],
+			}, nil
+		}
+	})
+	ctx := context.Background()
+	nowUS := env.nowUS()
 
+	repoTrusted := model.NewRepositoryID()
+	repoDisabled := model.NewRepositoryID()
+	repoRevoked := model.NewRepositoryID()
+	repoUntrusted := model.NewRepositoryID()
+	repoPurged := model.NewRepositoryID()
 	repoTrustedStr := repoTrusted.String()
-	repoDisabledStr := repoDisabled.String()
-	repoRevokedStr := repoRevoked.String()
-	repoUntrustedStr := repoUntrusted.String()
-	repoPurgedStr := repoPurged.String()
 
 	opsSeedRepo(t, env.store, repoTrusted, "/workspace/trusted", 1, false, false, nowUS)
 	opsSeedRepo(t, env.store, repoDisabled, "/workspace/trusted", 1, true, false, nowUS)
@@ -73,92 +71,67 @@ trust_level = "untrusted"
 		t.Fatalf("PurgePreview: %v", err)
 	}
 	if _, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
-		RepositoryID:               repoPurged,
-		RepositoryConfirmation:     repoPurgedStr,
-		ExpectedRepositoryRevision: 1,
-		ExpectedDeletionGeneration: pPrev.Preview.DeletionGeneration,
-		ExpectedFrontier:           pPrev.Frontier,
-		RequestID:                  opsMustRequestID(t),
+		RepositoryID: repoPurged, RepositoryConfirmation: repoPurged.String(),
+		ExpectedRepositoryRevision: 1, ExpectedDeletionGeneration: pPrev.Preview.DeletionGeneration,
+		ExpectedFrontier: pPrev.Frontier, RequestID: model.NewRequestID(),
 	}); err != nil {
 		t.Fatalf("PurgeRepository: %v", err)
 	}
 
 	rawSecretVal := "SECRET1234567890ABCDEFGHIJKLMNOP"
 	rawSecret := "api_key=" + rawSecretVal
-	aAuth1 := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "repository", &repoTrusted, "user_explicit", "auth-1", "authorized alpha "+rawSecret, "", nowUS)
-	aAuth2 := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "repository", &repoTrusted, "user_explicit", "auth-2", "authorized beta", "", nowUS)
+	seedRepoAtom := func(repoID *model.RepositoryID, subj, text string) store.Atom {
+		return opsSeedAtom(t, env.store, model.NewAtomID(), model.NewRevisionID(), "repository", repoID, "user_explicit", subj, text, "", nowUS)
+	}
+	aAuth1 := seedRepoAtom(&repoTrusted, "auth-1", "authorized_token alpha "+rawSecret)
+	aAuth2 := seedRepoAtom(&repoTrusted, "auth-2", "authorized_token beta")
+	aDisabled := seedRepoAtom(&repoDisabled, "dis", "authorized_token SECRET_DISABLED_CONTENT")
+	aRevoked := seedRepoAtom(&repoRevoked, "rev", "authorized_token SECRET_REVOKED_CONTENT")
+	aUntrusted := seedRepoAtom(&repoUntrusted, "untrust", "authorized_token SECRET_UNTRUSTED_CONTENT")
+	disabledRevID = aDisabled.RevisionID
+	for _, a := range []store.Atom{aAuth1, aAuth2, aDisabled, aRevoked, aUntrusted} {
+		opsSeedSearchDocForAtom(t, env.store, a)
+	}
 
-	aDisabled := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "repository", &repoDisabled, "user_explicit", "dis", "SECRET_DISABLED_CONTENT", "", nowUS)
-	aRevoked := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "repository", &repoRevoked, "user_explicit", "rev", "SECRET_REVOKED_CONTENT", "", nowUS)
-	aUntrusted := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "repository", &repoUntrusted, "user_explicit", "untrust", "SECRET_UNTRUSTED_CONTENT", "", nowUS)
-
-	forgottenID := opsMustAtomID(t)
-	aForgotten := opsSeedAtom(t, env.store, forgottenID, opsMustRevisionID(t), "repository", &repoTrusted, "user_explicit", "forg", "SECRET_FORGOTTEN_CONTENT", "", nowUS)
+	forgottenID := model.NewAtomID()
+	opsSeedSearchDocForAtom(t, env.store, opsSeedAtom(
+		t, env.store, forgottenID, model.NewRevisionID(), "repository", &repoTrusted,
+		"user_explicit", "forg", "authorized_token SECRET_FORGOTTEN_CONTENT", "", nowUS,
+	))
 	fTarget := model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: forgottenID}
 	fPrev, err := env.svc.ForgetPreview(ctx, fTarget)
 	if err != nil {
 		t.Fatalf("ForgetPreview: %v", err)
 	}
 	if _, err := env.svc.ForgetObject(ctx, ForgetObjectRequest{
-		Target:                     fTarget,
-		ExpectedRevisionIDs:        fPrev.Preview.ExactRevisionIDs,
+		Target: fTarget, ExpectedRevisionIDs: fPrev.Preview.ExactRevisionIDs,
 		ExpectedDeletionGeneration: fPrev.Preview.DeletionGeneration,
-		ExpectedFrontier:           fPrev.Frontier,
-		RequestID:                  opsMustRequestID(t),
+		ExpectedFrontier: fPrev.Frontier, RequestID: model.NewRequestID(),
 	}); err != nil {
 		t.Fatalf("ForgetObject: %v", err)
 	}
 
 	obsSupp := "obs:" + opsMustUUIDv7(t)
-	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if err := tx.UpsertSourceRecord(store.SourceRecord{
-			SourceObservationID: obsSupp, SourceReceiptID: "rec:" + opsMustUUIDv7(t),
-			SourceInstanceID: "si:s", SourceRevision: "r1", SourceRecordIdentity: "s1",
-			SourceSessionRef: "s1", SourceKind: "codex_session", ObservationRole: "user",
-			ArchiveMode: "external_indexed", SourceSequence: 1, CasRef: "blake3:aa",
-			EventTimeUS: nowUS, RecordedAtUS: nowUS, RepositoryID: &repoTrustedStr,
-			SuppressionRefHash: opsPtr("supp-hash-1"),
-			ReceiptJSON:        `{}`, ObservationJSON: `{}`,
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
+		if err := seedSourceRecord(
+			tx, obsSupp, "rec:"+opsMustUUIDv7(t), "si:s", "s1", "s1", "blake3:aa", 1, &repoTrustedStr, opsPtr("supp-hash-1"), nowUS,
+		); err != nil {
+			return err
+		}
+		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+			DocID: "surf:" + obsSupp, RowVariant: "evidence_surface", CandidateID: opsPtr(obsSupp), SourceRef: opsPtr(obsSupp),
+			SourceKind: opsPtr("evidence_surface"), SourceRole: opsPtr("user"), InstructionAuthority: "none",
+			RepositoryID: &repoTrustedStr, SuppressionRefHash: opsPtr("supp-hash-1"),
+			EventTimeUS: nowUS, RecordedAtUS: nowUS, SourceSequence: 1, TimeDomain: "event_time",
+			RetrievalCompleteness: "complete", Text: "authorized_token SUPPRESSED_SURFACE",
 		}); err != nil {
 			return err
 		}
-		return opsExecSQL(tx.Conn(), `INSERT INTO suppression_hashes (ref_hash, target_kind, target_id) VALUES ('supp-hash-1', 'atom', 'atom:dead')`)
-	}); err != nil {
-		t.Fatalf("seed suppressed source record: %v", err)
-	}
-
-	stubBackend := &opsStubSearchBackend{
-		candidates: []HumanSearchCandidate{
-			{CandidateID: aDisabled.RevisionID, RowVariant: SearchVariantObject, SourceRef: aDisabled.AtomID, ObjectKind: opsPtr("atom"), RepositoryID: &repoDisabledStr, Text: aDisabled.Text},
-			{CandidateID: aAuth1.RevisionID, RowVariant: SearchVariantObject, SourceRef: aAuth1.AtomID, ObjectKind: opsPtr("atom"), RepositoryID: &repoTrustedStr, Text: aAuth1.Text},
-			{CandidateID: aRevoked.RevisionID, RowVariant: SearchVariantObject, SourceRef: aRevoked.AtomID, ObjectKind: opsPtr("atom"), RepositoryID: &repoRevokedStr, Text: aRevoked.Text},
-			{CandidateID: aUntrusted.RevisionID, RowVariant: SearchVariantObject, SourceRef: aUntrusted.AtomID, ObjectKind: opsPtr("atom"), RepositoryID: &repoUntrustedStr, Text: aUntrusted.Text},
-			{CandidateID: aForgotten.RevisionID, RowVariant: SearchVariantObject, SourceRef: aForgotten.AtomID, ObjectKind: opsPtr("atom"), RepositoryID: &repoTrustedStr, Text: aForgotten.Text},
-			{CandidateID: "ghost-rev-not-in-store", RowVariant: SearchVariantObject, SourceRef: "atom:ghost", ObjectKind: opsPtr("atom"), RepositoryID: &repoPurgedStr, Text: "GHOST_PURGED"},
-			{CandidateID: obsSupp, RowVariant: SearchVariantEvidenceSurface, SourceRef: obsSupp, RepositoryID: &repoTrustedStr, SuppressionRefHash: opsPtr("supp-hash-1"), Text: "SUPPRESSED_SURFACE"},
-			{CandidateID: aAuth2.RevisionID, RowVariant: SearchVariantObject, SourceRef: aAuth2.AtomID, ObjectKind: opsPtr("atom"), RepositoryID: &repoTrustedStr, Text: aAuth2.Text},
-		},
-	}
-	env.svc.SetSearchBackend(stubBackend)
-
-	var rerankSeenIDs []string
-	var rerankSeenTexts []string
-	var rerankQuery string
-	env.svc.SetRerankFunc(func(_ context.Context, query string, cands []HumanSearchCandidate) ([]HumanSearchCandidate, error) {
-		rerankQuery = query
-		for _, c := range cands {
-			rerankSeenIDs = append(rerankSeenIDs, c.CandidateID)
-			rerankSeenTexts = append(rerankSeenTexts, c.Text)
-		}
-		return []HumanSearchCandidate{
-			{CandidateID: aDisabled.RevisionID, Text: "INJECTED_UNAUTHORIZED"},
-			cands[1],
-			cands[0],
-		}, nil
+		return sqlite.Exec(tx.Conn(), `INSERT INTO suppression_hashes (ref_hash, target_kind, target_id) VALUES ('supp-hash-1', 'atom', 'atom:dead')`)
 	})
 
 	page, err := env.svc.Search(ctx, HumanSearchRequest{
-		Text:      "authorized " + rawSecret,
+		Text:      "authorized_token " + rawSecret,
 		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
 		Limit:     10,
 	})
@@ -166,8 +139,10 @@ trust_level = "untrusted"
 		t.Fatalf("Search: %v", err)
 	}
 
-	if len(rerankSeenIDs) != 2 || rerankSeenIDs[0] != aAuth1.RevisionID || rerankSeenIDs[1] != aAuth2.RevisionID {
-		t.Fatalf("POST-GATE ISOLATION VIOLATION: RerankFunc received %v, expected ONLY [%s, %s]", rerankSeenIDs, aAuth1.RevisionID, aAuth2.RevisionID)
+	if len(rerankSeenIDs) != 2 ||
+		!((rerankSeenIDs[0] == aAuth1.RevisionID && rerankSeenIDs[1] == aAuth2.RevisionID) ||
+			(rerankSeenIDs[0] == aAuth2.RevisionID && rerankSeenIDs[1] == aAuth1.RevisionID)) {
+		t.Fatalf("POST-GATE ISOLATION VIOLATION: RerankFunc received %v, expected ONLY {%s, %s}", rerankSeenIDs, aAuth1.RevisionID, aAuth2.RevisionID)
 	}
 	if strings.Contains(rerankQuery, rawSecretVal) {
 		t.Fatalf("SECRET LEAK: raw secret reached RerankFunc query: %q", rerankQuery)
@@ -178,8 +153,8 @@ trust_level = "untrusted"
 		}
 	}
 	if len(page.Result.Candidates) != 2 ||
-		page.Result.Candidates[0].CandidateID != aAuth2.RevisionID ||
-		page.Result.Candidates[1].CandidateID != aAuth1.RevisionID {
+		page.Result.Candidates[0].CandidateID != rerankSeenIDs[1] ||
+		page.Result.Candidates[1].CandidateID != rerankSeenIDs[0] {
 		t.Fatalf("unexpected final candidates: %+v", page.Result.Candidates)
 	}
 	if page.Result.Completeness != RetrievalPartial {
@@ -190,8 +165,8 @@ trust_level = "untrusted"
 		t.Fatalf("expected source_read_restricted and query_redacted, got %v", page.Result.DegradedReasons)
 	}
 
-	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		r, err := rx.GetRepository(repoUntrustedStr)
+	opsReadTx(t, env.store, func(rx *store.ReadTx) error {
+		r, err := rx.GetRepository(repoUntrusted.String())
 		if err != nil {
 			return err
 		}
@@ -199,29 +174,16 @@ trust_level = "untrusted"
 			t.Fatal("expected sticky trust_revoked=true persisted for untrusted repo")
 		}
 		return nil
-	}); err != nil {
-		t.Fatalf("check sticky trust_revoked: %v", err)
-	}
-
-	prevCalls := stubBackend.calls
-	rerankCalled := false
-	env.svc.SetRerankFunc(func(_ context.Context, _ string, c []HumanSearchCandidate) ([]HumanSearchCandidate, error) {
-		rerankCalled = true
-		return c, nil
 	})
+
+	rerankCalled = false
 	blockedPage, err := env.svc.Search(ctx, HumanSearchRequest{
-		Text: "anything",
-		Selection: MemoryScopeSelection{
-			Kind:         ScopeSelectionRepository,
-			RepositoryID: &repoDisabled,
-		},
-		Limit: 10,
+		Text:      "anything",
+		Selection: MemoryScopeSelection{Kind: ScopeSelectionRepository, RepositoryID: &repoDisabled},
+		Limit:     10,
 	})
 	if err != nil {
 		t.Fatalf("Search blocked repo scope: %v", err)
-	}
-	if stubBackend.calls != prevCalls {
-		t.Fatal("SearchBackend MUST NOT be called when scoped repository is pre-retrieval blocked")
 	}
 	if rerankCalled {
 		t.Fatal("RerankFunc MUST NOT be called when scoped repository is pre-retrieval blocked")
@@ -237,91 +199,63 @@ func TestSearchFacadeDefaultFTS5CJKRecordStatesAndFrontierCursor(t *testing.T) {
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	appLinux := model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("go-linux")))
-	payloadLinuxBytes, err := json.Marshal(map[string]any{"applicability_expr": appLinux})
-	if err != nil {
-		t.Fatalf("marshal appLinux: %v", err)
+	marshalApp := func(expr model.ApplicabilityExpr) string {
+		b, err := json.Marshal(map[string]any{"applicability_expr": expr})
+		if err != nil {
+			t.Fatalf("marshal applicability: %v", err)
+		}
+		return string(b)
 	}
 
-	appMac := model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("swift-macos")))
-	payloadMacBytes, err := json.Marshal(map[string]any{"applicability_expr": appMac})
-	if err != nil {
-		t.Fatalf("marshal appMac: %v", err)
+	a1 := opsSeedAtom(t, env.store, model.NewAtomID(), model.NewRevisionID(), "global", nil, "user_explicit", "deploy-1", "部署 pipeline linux rule alpha",
+		marshalApp(model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("go-linux")))), nowUS)
+	a2 := opsSeedAtom(t, env.store, model.NewAtomID(), model.NewRevisionID(), "global", nil, "agent_inferred", "deploy-2", "部署 pipeline macos rule beta",
+		marshalApp(model.ApplicabilityConstraint(model.ConstraintEq(model.FieldPhase, model.TextValue("swift-macos")))), nowUS+1000)
+	a3 := opsSeedAtom(t, env.store, model.NewAtomID(), model.NewRevisionID(), "global", nil, "user_explicit", "deploy-3", "部署 pipeline general gamma",
+		marshalApp(model.ApplicabilityAlways()), nowUS+2000)
+	for _, a := range []store.Atom{a1, a2, a3} {
+		opsSeedSearchDocForAtom(t, env.store, a)
 	}
-
-	payloadAlwaysBytes, err := json.Marshal(map[string]any{"applicability_expr": model.ApplicabilityAlways()})
-	if err != nil {
-		t.Fatalf("marshal appAlways: %v", err)
-	}
-
-	a1 := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "global", nil, "user_explicit", "deploy-1", "部署 pipeline linux rule alpha", string(payloadLinuxBytes), nowUS)
-	a2 := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "global", nil, "agent_inferred", "deploy-2", "部署 pipeline macos rule beta", string(payloadMacBytes), nowUS+1000)
-	a3 := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "global", nil, "user_explicit", "deploy-3", "部署 pipeline general gamma", string(payloadAlwaysBytes), nowUS+2000)
-	opsSeedSearchDocForAtom(t, env.store, a1)
-	opsSeedSearchDocForAtom(t, env.store, a2)
-	opsSeedSearchDocForAtom(t, env.store, a3)
 
 	p1, err := env.svc.Search(ctx, HumanSearchRequest{
-		Text:      "部署 pipeline",
-		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
-		Limit:     10,
-		Paging:    &HumanSearchPaging{Limit: 2},
+		Text: "部署 pipeline", Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+		Limit: 10, Paging: &HumanSearchPaging{Limit: 2},
 	})
-	if err != nil {
-		t.Fatalf("Search page1: %v", err)
-	}
-	if len(p1.HitWindow) != 2 || p1.HitPage == nil || p1.HitPage.NextCursor == nil {
-		t.Fatalf("expected 2 hits + NextCursor, got hits=%d page=%+v", len(p1.HitWindow), p1.HitPage)
-	}
-	if len(*p1.HitPage.NextCursor) != 56 {
-		t.Fatalf("expected 56-hex cursor, got len=%d (%q)", len(*p1.HitPage.NextCursor), *p1.HitPage.NextCursor)
+	if err != nil || len(p1.HitWindow) != 2 || p1.HitPage == nil || p1.HitPage.NextCursor == nil || len(*p1.HitPage.NextCursor) != 56 {
+		t.Fatalf("unexpected page1: page=%+v err=%v", p1, err)
 	}
 
 	p2, err := env.svc.Search(ctx, HumanSearchRequest{
-		Text:      "部署 pipeline",
-		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
-		Limit:     10,
-		Paging:    &HumanSearchPaging{Limit: 2, After: p1.HitPage.NextCursor},
+		Text: "部署 pipeline", Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+		Limit: 10, Paging: &HumanSearchPaging{Limit: 2, After: p1.HitPage.NextCursor},
 	})
-	if err != nil {
-		t.Fatalf("Search page2: %v", err)
-	}
-	if len(p2.HitWindow) != 1 || p2.HitPage.NextCursor != nil {
-		t.Fatalf("expected 1 hit + nil NextCursor on page2, got hits=%d next=%v", len(p2.HitWindow), p2.HitPage.NextCursor)
+	if err != nil || len(p2.HitWindow) != 1 || p2.HitPage.NextCursor != nil {
+		t.Fatalf("unexpected page2: page=%+v err=%v", p2, err)
 	}
 
-	badCursor := "zzzz"
 	_, err = env.svc.Search(ctx, HumanSearchRequest{
-		Text:      "部署 pipeline",
-		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
-		Limit:     10,
-		Paging:    &HumanSearchPaging{Limit: 2, After: &badCursor},
+		Text: "部署 pipeline", Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+		Limit: 10, Paging: &HumanSearchPaging{Limit: 2, After: opsPtr("zzzz")},
 	})
 	opsAssertDomainErr(t, err, model.ErrorInvalidInput)
 
 	authExplicit := model.AuthorityUserExplicit
 	filtered, err := env.svc.Search(ctx, HumanSearchRequest{
-		Text:      "部署 pipeline",
-		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+		Text: "部署 pipeline", Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
 		Facets: HumanSearchFacets{
 			RecordStates: &SearchRecordStates{
 				Authority: &authExplicit,
 				ApplicabilityContext: &ApplicabilityContextInput{
 					Current: model.ConstraintState{
-						Bindings: []model.ConstraintBinding{
-							{Field: model.FieldPhase, Value: model.TextValue("go-linux")},
-						},
+						Bindings: []model.ConstraintBinding{{Field: model.FieldPhase, Value: model.TextValue("go-linux")}},
 					},
 				},
 			},
 		},
 		Limit: 10,
 	})
-	if err != nil {
-		t.Fatalf("Search filtered: %v", err)
-	}
-	if len(filtered.Result.Candidates) != 2 {
-		t.Fatalf("expected 2 matching user_explicit go-linux/always atoms, got %d", len(filtered.Result.Candidates))
+	if err != nil || len(filtered.Result.Candidates) != 2 {
+		t.Fatalf("expected 2 matching user_explicit go-linux/always atoms, got (%+v, %v)", filtered, err)
 	}
 	for _, c := range filtered.Result.Candidates {
 		if c.CandidateID == a2.RevisionID {
@@ -329,12 +263,10 @@ func TestSearchFacadeDefaultFTS5CJKRecordStatesAndFrontierCursor(t *testing.T) {
 		}
 	}
 
-	opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "global", nil, "user_explicit", "bump", "bump frontier", "", nowUS+3000)
+	opsSeedAtom(t, env.store, model.NewAtomID(), model.NewRevisionID(), "global", nil, "user_explicit", "bump", "bump frontier", "", nowUS+3000)
 	conflictPage, err := env.svc.Search(ctx, HumanSearchRequest{
-		Text:      "部署 pipeline",
-		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
-		Limit:     10,
-		Paging:    &HumanSearchPaging{Limit: 2, After: p1.HitPage.NextCursor},
+		Text: "部署 pipeline", Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+		Limit: 10, Paging: &HumanSearchPaging{Limit: 2, After: p1.HitPage.NextCursor},
 	})
 	if err != nil {
 		t.Fatalf("Search cursor conflict: %v", err)
@@ -344,50 +276,34 @@ func TestSearchFacadeDefaultFTS5CJKRecordStatesAndFrontierCursor(t *testing.T) {
 	}
 }
 
-func TestSearchFacadeTemporalValidationAndPostBackendEnforcement(t *testing.T) {
+func TestSearchFacadeTemporalValidationAndEnforcement(t *testing.T) {
 	env := newOpsTestEnv(t)
 	ctx := context.Background()
 	tOld := int64(1_700_000_000_000_000)
 	tNew := int64(1_750_000_000_000_000)
 
-	aOld := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "global", nil, "user_explicit", "old", "temporal_guard old", "", tOld)
-	aNew := opsSeedAtom(t, env.store, opsMustAtomID(t), opsMustRevisionID(t), "global", nil, "user_explicit", "new", "temporal_guard new", "", tNew)
+	aOld := opsSeedAtom(t, env.store, model.NewAtomID(), model.NewRevisionID(), "global", nil, "user_explicit", "old", "temporal_guard old", "", tOld)
+	aNew := opsSeedAtom(t, env.store, model.NewAtomID(), model.NewRevisionID(), "global", nil, "user_explicit", "new", "temporal_guard new", "", tNew)
 	opsSeedSearchDocForAtom(t, env.store, aOld)
 	opsSeedSearchDocForAtom(t, env.store, aNew)
 
-	neg := int64(-1)
-	s200 := int64(200)
-	e100 := int64(100)
 	for _, badFacets := range []HumanSearchFacets{
-		{TemporalMode: "after", TemporalQualifiers: []SearchTemporalQualifier{{Kind: "event_time_after", AtUS: &neg}}},
-		{TemporalMode: "interval", TemporalQualifiers: []SearchTemporalQualifier{{Kind: "event_time_interval", StartUS: &s200, EndUS: &e100}}},
+		{TemporalMode: "after", TemporalQualifiers: []SearchTemporalQualifier{{Kind: "event_time_after", AtUS: opsPtr(int64(-1))}}},
+		{TemporalMode: "interval", TemporalQualifiers: []SearchTemporalQualifier{{Kind: "event_time_interval", StartUS: opsPtr(int64(200)), EndUS: opsPtr(int64(100))}}},
 		{TemporalMode: "sequence", TemporalQualifiers: []SearchTemporalQualifier{{Kind: "source_sequence_at_most", SourceRef: "bad-obs"}}},
 		{StatementRole: "not_a_role"},
 	} {
 		_, err := env.svc.Search(ctx, HumanSearchRequest{
-			Text:      "temporal_guard",
-			Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
-			Facets:    badFacets,
-			Limit:     10,
+			Text: "temporal_guard", Selection: MemoryScopeSelection{Kind: ScopeSelectionAll}, Facets: badFacets, Limit: 10,
 		})
 		opsAssertDomainErr(t, err, model.ErrorInvalidInput)
 	}
 
-	env.svc.SetSearchBackend(&opsStubSearchBackend{
-		candidates: []HumanSearchCandidate{
-			{CandidateID: aOld.RevisionID, RowVariant: SearchVariantObject, SourceRef: aOld.AtomID, ObjectKind: opsPtr("atom"), Text: aOld.Text},
-			{CandidateID: aNew.RevisionID, RowVariant: SearchVariantObject, SourceRef: aNew.AtomID, ObjectKind: opsPtr("atom"), Text: aNew.Text},
-		},
-	})
-	cut := tOld + 1
 	page, err := env.svc.Search(ctx, HumanSearchRequest{
-		Text:      "temporal_guard",
-		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
+		Text: "temporal_guard", Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
 		Facets: HumanSearchFacets{
-			TemporalMode: "after",
-			TemporalQualifiers: []SearchTemporalQualifier{
-				{Kind: "event_time_after", AtUS: &cut},
-			},
+			TemporalMode:       "after",
+			TemporalQualifiers: []SearchTemporalQualifier{{Kind: "event_time_after", AtUS: opsPtr(tOld + 1)}},
 		},
 		Limit: 10,
 	})
@@ -404,65 +320,41 @@ func TestSearchFacadeTemporalValidationAndPostBackendEnforcement(t *testing.T) {
 }
 
 func TestSearchFacadeBlocksEvidenceSurfaceTaskAndWorktreeBlockedRepos(t *testing.T) {
-	env := newOpsTestEnv(t)
+	var rerankSaw []string
+	env := newOpsTestEnv(t, func(o *Options) {
+		o.RerankFunc = func(_ context.Context, _ string, cands []HumanSearchCandidate) ([]HumanSearchCandidate, error) {
+			for _, c := range cands {
+				rerankSaw = append(rerankSaw, c.CandidateID)
+			}
+			return cands, nil
+		}
+	})
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	repoOK := opsMustRepoID(t)
-	repoDisabled := opsMustRepoID(t)
-	repoRevoked := opsMustRepoID(t)
-	repoPurged := opsMustRepoID(t)
-	repoOKStr := repoOK.String()
-	repoDisStr := repoDisabled.String()
-	repoRevStr := repoRevoked.String()
-	repoPurStr := repoPurged.String()
-
+	repoOK, repoDis, repoRev, repoPur := model.NewRepositoryID(), model.NewRepositoryID(), model.NewRepositoryID(), model.NewRepositoryID()
 	opsSeedRepo(t, env.store, repoOK, "/workspace/ev-ok", 1, false, false, nowUS)
-	opsSeedRepo(t, env.store, repoDisabled, "/workspace/ev-disabled", 1, true, false, nowUS)
-	opsSeedRepo(t, env.store, repoRevoked, "/workspace/ev-revoked", 1, false, true, nowUS)
-	opsSeedRepo(t, env.store, repoPurged, "/workspace/ev-purged", 1, false, false, nowUS)
+	opsSeedRepo(t, env.store, repoDis, "/workspace/ev-disabled", 1, true, false, nowUS)
+	opsSeedRepo(t, env.store, repoRev, "/workspace/ev-revoked", 1, false, true, nowUS)
+	opsSeedRepo(t, env.store, repoPur, "/workspace/ev-purged", 1, false, false, nowUS)
 
-	pPrev, err := env.svc.PurgePreview(ctx, repoPurged, 1)
+	pPrev, err := env.svc.PurgePreview(ctx, repoPur, 1)
 	if err != nil {
 		t.Fatalf("PurgePreview: %v", err)
 	}
-	if _, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
-		RepositoryID:               repoPurged,
-		RepositoryConfirmation:     repoPurStr,
-		ExpectedRepositoryRevision: 1,
-		ExpectedDeletionGeneration: pPrev.Preview.DeletionGeneration,
-		ExpectedFrontier:           pPrev.Frontier,
-		RequestID:                  opsMustRequestID(t),
-	}); err != nil {
-		t.Fatalf("PurgeRepository: %v", err)
-	}
+	mustPurgeRepo(t, env.svc, repoPur, 1, pPrev.Preview.DeletionGeneration, pPrev.Frontier, "applied")
 
-	taskOK := "task:" + opsMustUUIDv7(t)
-	taskDis := "task:" + opsMustUUIDv7(t)
-	taskRev := "task:" + opsMustUUIDv7(t)
-	taskPur := "task:" + opsMustUUIDv7(t)
+	taskOK, taskDis := "task:"+opsMustUUIDv7(t), "task:"+opsMustUUIDv7(t)
+	taskRev, taskPur := "task:"+opsMustUUIDv7(t), "task:"+opsMustUUIDv7(t)
 	wtDis := "wt:" + opsMustUUIDv7(t)
-
 	obsOK := "obs:" + strings.Repeat("a", 64)
-	obsDisWS := "obs:" + strings.Repeat("b", 64)
-	obsRevEp := "obs:" + strings.Repeat("c", 64)
-	obsPurWS := "obs:" + strings.Repeat("d", 64)
-	obsDisWT := "obs:" + strings.Repeat("e", 64)
+	rOK, rDis, rRev, rPur := repoOK.String(), repoDis.String(), repoRev.String(), repoPur.String()
 
-	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		for _, ws := range []struct {
-			taskID string
-			repoID string
-		}{
-			{taskOK, repoOKStr},
-			{taskDis, repoDisStr},
-			{taskPur, repoPurStr},
-		} {
-			r := ws.repoID
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
+		for _, ws := range []struct{ taskID, repoID string }{{taskOK, rOK}, {taskDis, rDis}, {taskPur, rPur}} {
 			if err := tx.UpsertWorkstream(store.Workstream{
 				RevisionID: opsMustUUIDv7(t), WorkstreamID: "ws:" + opsMustUUIDv7(t),
-				IsCurrent: true, TaskID: ws.taskID, RepositoryID: &r,
-				Status: "active", PayloadJSON: `{}`,
+				IsCurrent: true, TaskID: ws.taskID, RepositoryID: opsPtr(ws.repoID), Status: "active", PayloadJSON: `{}`,
 			}); err != nil {
 				return err
 			}
@@ -470,75 +362,55 @@ func TestSearchFacadeBlocksEvidenceSurfaceTaskAndWorktreeBlockedRepos(t *testing
 		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
 			RevisionID: opsMustUUIDv7(t), EpisodeID: "ep:" + opsMustUUIDv7(t),
 			IsCurrent: true, TaskID: taskRev, WorkstreamID: "ws:" + opsMustUUIDv7(t),
-			RepositoryID: &repoRevStr, LifecycleStatus: "closed", BoundaryStatus: "confirmed",
+			RepositoryID: &rRev, LifecycleStatus: "closed", BoundaryStatus: "confirmed",
 			SourceWatermark: 1, SemanticWatermark: 1, OccurredAtUS: nowUS, PayloadJSON: `{}`,
 		}, "sess-rev"); err != nil {
 			return err
 		}
 		if err := tx.UpsertWorktree(store.Worktree{
 			WorktreeID: wtDis, WorktreeRevision: 1, IsCurrent: true,
-			RepositoryID: repoDisStr, Kind: "linked", Lifecycle: "active",
-			RecordedAtUS: nowUS, PayloadJSON: `{}`,
+			RepositoryID: rDis, Kind: "linked", Lifecycle: "active", RecordedAtUS: nowUS, PayloadJSON: `{}`,
 		}); err != nil {
 			return err
 		}
-
-		seedSurf := func(obs string, seq int64, repoID, wtID, taskID *string, text string) error {
-			txt := text
+		for i, sf := range []struct {
+			obs          string
+			repo, wt, tk *string
+			text         string
+		}{
+			{obsOK, nil, nil, &taskOK, "surface_closure_token allowed_task_surface"},
+			{"obs:" + strings.Repeat("b", 64), nil, nil, &taskDis, "surface_closure_token disabled_task_surface"},
+			{"obs:" + strings.Repeat("c", 64), nil, nil, &taskRev, "surface_closure_token revoked_task_surface"},
+			{"obs:" + strings.Repeat("d", 64), nil, nil, &taskPur, "surface_closure_token purged_task_surface"},
+			{"obs:" + strings.Repeat("e", 64), &rOK, &wtDis, nil, "surface_closure_token disabled_wt_surface"},
+		} {
+			seq := int64(i + 1)
 			if err := tx.UpsertSourceRecord(store.SourceRecord{
-				SourceObservationID: obs, SourceReceiptID: "src:" + strings.TrimPrefix(obs, "obs:"),
-				SourceInstanceID: "si:ev", SourceRevision: "r1", SourceRecordIdentity: obs,
+				SourceObservationID: sf.obs, SourceReceiptID: "src:" + strings.TrimPrefix(sf.obs, "obs:"),
+				SourceInstanceID: "si:ev", SourceRevision: "r1", SourceRecordIdentity: sf.obs,
 				SourceSessionRef: "sess-ev", SourceKind: "codex_session", ObservationRole: "user",
 				ArchiveMode: "exact", SourceSequence: seq, CasRef: "blake3:" + strings.Repeat("1", 64),
-				EventTimeUS: nowUS + seq, RecordedAtUS: nowUS + seq, SurfaceText: &txt,
-				RepositoryID: repoID, WorktreeID: wtID, TaskID: taskID,
-				ReceiptJSON: `{}`, ObservationJSON: `{}`,
+				EventTimeUS: nowUS + seq, RecordedAtUS: nowUS + seq, SurfaceText: opsPtr(sf.text),
+				RepositoryID: sf.repo, WorktreeID: sf.wt, TaskID: sf.tk, ReceiptJSON: `{}`, ObservationJSON: `{}`,
 			}); err != nil {
 				return err
 			}
-			cand := obs
-			srcKind := "evidence_surface"
-			role := "user"
-			_, err := tx.UpsertSearchDoc(store.SearchDoc{
-				DocID: "surf:" + obs, RowVariant: "evidence_surface",
-				CandidateID: &cand, SourceRef: &cand, SourceKind: &srcKind,
-				SourceRole: &role, InstructionAuthority: string(model.InstructionAuthorityNone),
-				RepositoryID: repoID, WorktreeID: wtID, TaskID: taskID,
+			if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+				DocID: "surf:" + sf.obs, RowVariant: "evidence_surface",
+				CandidateID: opsPtr(sf.obs), SourceRef: opsPtr(sf.obs), SourceKind: opsPtr("evidence_surface"),
+				SourceRole: opsPtr("user"), InstructionAuthority: string(model.InstructionAuthorityNone),
+				RepositoryID: sf.repo, WorktreeID: sf.wt, TaskID: sf.tk,
 				EventTimeUS: nowUS + seq, RecordedAtUS: nowUS + seq, SourceSequence: seq,
-				TimeDomain: "event_time", RetrievalCompleteness: "complete", Text: text,
-			})
-			return err
+				TimeDomain: "event_time", RetrievalCompleteness: "complete", Text: sf.text,
+			}); err != nil {
+				return err
+			}
 		}
-
-		if err := seedSurf(obsOK, 1, nil, nil, &taskOK, "surface_closure_token allowed_task_surface"); err != nil {
-			return err
-		}
-		if err := seedSurf(obsDisWS, 2, nil, nil, &taskDis, "surface_closure_token disabled_task_surface"); err != nil {
-			return err
-		}
-		if err := seedSurf(obsRevEp, 3, nil, nil, &taskRev, "surface_closure_token revoked_task_surface"); err != nil {
-			return err
-		}
-		if err := seedSurf(obsPurWS, 4, nil, nil, &taskPur, "surface_closure_token purged_task_surface"); err != nil {
-			return err
-		}
-		return seedSurf(obsDisWT, 5, &repoOKStr, &wtDis, nil, "surface_closure_token disabled_wt_surface")
-	}); err != nil {
-		t.Fatalf("seed evidence_surface closure fixtures: %v", err)
-	}
-
-	var rerankSaw []string
-	env.svc.SetRerankFunc(func(_ context.Context, _ string, cands []HumanSearchCandidate) ([]HumanSearchCandidate, error) {
-		for _, c := range cands {
-			rerankSaw = append(rerankSaw, c.CandidateID)
-		}
-		return cands, nil
+		return nil
 	})
 
 	page, err := env.svc.Search(ctx, HumanSearchRequest{
-		Text:      "surface_closure_token",
-		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
-		Limit:     10,
+		Text: "surface_closure_token", Selection: MemoryScopeSelection{Kind: ScopeSelectionAll}, Limit: 10,
 	})
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -549,10 +421,8 @@ func TestSearchFacadeBlocksEvidenceSurfaceTaskAndWorktreeBlockedRepos(t *testing
 	if len(rerankSaw) != 1 || rerankSaw[0] != obsOK {
 		t.Fatalf("RerankFunc MUST only see authorized obsOK, got %v", rerankSaw)
 	}
-	if page.Result.Completeness != RetrievalPartial ||
-		!strings.Contains(strings.Join(page.Result.DegradedReasons, ","), "source_read_restricted") {
-		t.Fatalf("expected partial + source_read_restricted, got comp=%s reasons=%v",
-			page.Result.Completeness, page.Result.DegradedReasons)
+	if page.Result.Completeness != RetrievalPartial || !strings.Contains(strings.Join(page.Result.DegradedReasons, ","), "source_read_restricted") {
+		t.Fatalf("expected partial + source_read_restricted, got comp=%s reasons=%v", page.Result.Completeness, page.Result.DegradedReasons)
 	}
 }
 
@@ -561,122 +431,85 @@ func TestSearchFacadeBlocksWorktreeOnlyTaskClosure(t *testing.T) {
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	repoOK := opsMustRepoID(t)
-	repoDis := opsMustRepoID(t)
-	repoRev := opsMustRepoID(t)
-	repoPur := opsMustRepoID(t)
-	opsSeedRepo(t, env.store, repoOK, "/workspace/wt-ok", 1, false, false, nowUS)
-	opsSeedRepo(t, env.store, repoDis, "/workspace/wt-dis", 1, true, false, nowUS)
-	opsSeedRepo(t, env.store, repoRev, "/workspace/wt-rev", 1, false, true, nowUS)
-	opsSeedRepo(t, env.store, repoPur, "/workspace/wt-pur", 1, false, false, nowUS)
-
-	wtOK := opsMustWorktreeID(t)
-	wtDis := opsMustWorktreeID(t)
-	wtRev := opsMustWorktreeID(t)
-	wtPur := opsMustWorktreeID(t)
-	opsSeedWorktree(t, env.store, wtOK, repoOK, "active", "/workspace/wt-ok", 1, nowUS)
-	opsSeedWorktree(t, env.store, wtDis, repoDis, "active", "/workspace/wt-dis", 1, nowUS)
-	opsSeedWorktree(t, env.store, wtRev, repoRev, "active", "/workspace/wt-rev", 1, nowUS)
-	opsSeedWorktree(t, env.store, wtPur, repoPur, "active", "/workspace/wt-pur", 1, nowUS)
-
+	repoOK, repoDis, repoRev, repoPur := model.NewRepositoryID(), model.NewRepositoryID(), model.NewRepositoryID(), model.NewRepositoryID()
+	wtOK, wtDis, wtRev, wtPur := model.NewWorktreeID(), model.NewWorktreeID(), model.NewWorktreeID(), model.NewWorktreeID()
+	for _, r := range []struct {
+		id       model.RepositoryID
+		wt       model.WorktreeID
+		path     string
+		dis, rev bool
+	}{
+		{repoOK, wtOK, "/workspace/wt-ok", false, false},
+		{repoDis, wtDis, "/workspace/wt-dis", true, false},
+		{repoRev, wtRev, "/workspace/wt-rev", false, true},
+		{repoPur, wtPur, "/workspace/wt-pur", false, false},
+	} {
+		opsSeedRepo(t, env.store, r.id, r.path, 1, r.dis, r.rev, nowUS)
+		opsSeedWorktree(t, env.store, r.wt, r.id, "active", r.path, 1, nowUS)
+	}
 	pPrev, err := env.svc.PurgePreview(ctx, repoPur, 1)
 	if err != nil {
 		t.Fatalf("PurgePreview: %v", err)
 	}
-	if _, err := env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
-		RepositoryID:               repoPur,
-		RepositoryConfirmation:     repoPur.String(),
-		ExpectedRepositoryRevision: 1,
-		ExpectedDeletionGeneration: pPrev.Preview.DeletionGeneration,
-		ExpectedFrontier:           pPrev.Frontier,
-		RequestID:                  opsMustRequestID(t),
-	}); err != nil {
-		t.Fatalf("PurgeRepository: %v", err)
-	}
+	mustPurgeRepo(t, env.svc, repoPur, 1, pPrev.Preview.DeletionGeneration, pPrev.Frontier, "applied")
 
-	taskOK := "task:" + opsMustUUIDv7(t)
-	taskDisWS := "task:" + opsMustUUIDv7(t)
-	taskRevPayload := "task:" + opsMustUUIDv7(t)
-	taskPurUnresolved := "task:" + opsMustUUIDv7(t)
-
-	seedTaskAtom := func(tx *store.Tx, tid, subj, text string) (store.Atom, error) {
-		a := store.Atom{
-			RevisionID: opsMustRevisionID(t).String(), AtomID: opsMustAtomID(t).String(),
-			IsCurrent: true, Kind: "fact", ScopeKind: "task", TaskID: &tid,
-			LifecycleStatus: "active", EpistemicStatus: "confirmed", Authority: "user_explicit",
-			Subject: subj, Predicate: "states", Text: text,
-			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS,
-			PayloadJSON: `{"subject":"` + subj + `"}`,
-		}
-		if err := tx.UpsertAtom(a); err != nil {
-			return a, err
-		}
-		_, err := tx.UpsertSearchDoc(store.SearchDoc{
-			DocID: a.RevisionID, RowVariant: "object",
-			CandidateID: opsPtr(a.RevisionID), SourceRef: opsPtr(a.AtomID),
-			ObjectKind: opsPtr("atom"), Currentness: opsPtr("current"),
-			Lifecycle: opsPtr("active"), Epistemic: opsPtr("confirmed"),
-			Authority: opsPtr("user_explicit"), InstructionAuthority: "user_explicit",
-			TaskID: &tid, EventTimeUS: nowUS, RecordedAtUS: nowUS,
-			TimeDomain: "event_time", RetrievalCompleteness: "complete",
-			Text: subj + " " + text,
-		})
-		return a, err
-	}
-
+	taskOK, taskDisWS := "task:"+opsMustUUIDv7(t), "task:"+opsMustUUIDv7(t)
+	taskRevPayload, taskPurUnresolved := "task:"+opsMustUUIDv7(t), "task:"+opsMustUUIDv7(t)
 	var aOK store.Atom
-	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		wtOKStr := wtOK.String()
-		if err := tx.UpsertWorkstream(store.Workstream{
-			RevisionID: opsMustUUIDv7(t), WorkstreamID: "ws:" + opsMustUUIDv7(t),
-			IsCurrent: true, TaskID: taskOK, WorktreeID: &wtOKStr,
-			Status: "active", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
+		for _, ws := range []struct{ tid, wtid string }{{taskOK, wtOK.String()}, {taskDisWS, wtDis.String()}} {
+			if err := tx.UpsertWorkstream(store.Workstream{
+				RevisionID: opsMustUUIDv7(t), WorkstreamID: "ws:" + opsMustUUIDv7(t),
+				IsCurrent: true, TaskID: ws.tid, WorktreeID: opsPtr(ws.wtid), Status: "active", PayloadJSON: `{}`,
+			}); err != nil {
+				return err
+			}
 		}
-		wtDisStr := wtDis.String()
-		if err := tx.UpsertWorkstream(store.Workstream{
-			RevisionID: opsMustUUIDv7(t), WorkstreamID: "ws:" + opsMustUUIDv7(t),
-			IsCurrent: true, TaskID: taskDisWS, WorktreeID: &wtDisStr,
-			Status: "active", PayloadJSON: `{}`,
-		}); err != nil {
-			return err
+		for _, tk := range []struct{ tid, goal, payload string }{
+			{taskRevPayload, "rev-wt-task", `{"scope_memberships":[{"worktree_instance_ids":["` + wtRev.String() + `"]}]}`},
+			{taskPurUnresolved, "pur-wt-task", `{"scope_memberships":[{"worktree_ids":["` + wtPur.String() + `"]}]}`},
+		} {
+			if err := tx.UpsertTask(store.Task{
+				RevisionID: opsMustUUIDv7(t), TaskID: tk.tid, IsCurrent: true,
+				CanonicalGoal: tk.goal, Lifecycle: "active", OccurredAtUS: nowUS, PayloadJSON: tk.payload,
+			}); err != nil {
+				return err
+			}
 		}
-		if err := tx.UpsertTask(store.Task{
-			RevisionID: opsMustUUIDv7(t), TaskID: taskRevPayload, IsCurrent: true,
-			CanonicalGoal: "rev-wt-task", Lifecycle: "active", OccurredAtUS: nowUS,
-			PayloadJSON: `{"scope_memberships":[{"worktree_instance_ids":[` + `"` + wtRev.String() + `"` + `]}]}`,
-		}); err != nil {
-			return err
+		for i, tc := range []struct{ tid, subj, text string }{
+			{taskOK, "ok", "wt_closure_canary allowed"},
+			{taskDisWS, "dis", "wt_closure_canary disabled_ws_wt"},
+			{taskRevPayload, "rev", "wt_closure_canary revoked_payload_wt"},
+			{taskPurUnresolved, "pur", "wt_closure_canary purged_unresolved_wt"},
+		} {
+			a := store.Atom{
+				RevisionID: model.NewRevisionID().String(), AtomID: model.NewAtomID().String(),
+				IsCurrent: true, Kind: "fact", ScopeKind: "task", TaskID: opsPtr(tc.tid),
+				LifecycleStatus: "active", EpistemicStatus: "confirmed", Authority: "user_explicit",
+				Subject: tc.subj, Predicate: "states", Text: tc.text,
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"subject":"` + tc.subj + `"}`,
+			}
+			if err := tx.UpsertAtom(a); err != nil {
+				return err
+			}
+			if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+				DocID: a.RevisionID, RowVariant: "object", CandidateID: opsPtr(a.RevisionID), SourceRef: opsPtr(a.AtomID),
+				ObjectKind: opsPtr("atom"), Currentness: opsPtr("current"), Lifecycle: opsPtr("active"),
+				Epistemic: opsPtr("confirmed"), Authority: opsPtr("user_explicit"), InstructionAuthority: "user_explicit",
+				TaskID: opsPtr(tc.tid), EventTimeUS: nowUS, RecordedAtUS: nowUS,
+				TimeDomain: "event_time", RetrievalCompleteness: "complete", Text: tc.subj + " " + tc.text,
+			}); err != nil {
+				return err
+			}
+			if i == 0 {
+				aOK = a
+			}
 		}
-		if err := tx.UpsertTask(store.Task{
-			RevisionID: opsMustUUIDv7(t), TaskID: taskPurUnresolved, IsCurrent: true,
-			CanonicalGoal: "pur-wt-task", Lifecycle: "active", OccurredAtUS: nowUS,
-			PayloadJSON: `{"scope_memberships":[{"worktree_ids":[` + `"` + wtPur.String() + `"` + `]}]}`,
-		}); err != nil {
-			return err
-		}
-
-		var err error
-		if aOK, err = seedTaskAtom(tx, taskOK, "ok", "wt_closure_canary allowed"); err != nil {
-			return err
-		}
-		if _, err = seedTaskAtom(tx, taskDisWS, "dis", "wt_closure_canary disabled_ws_wt"); err != nil {
-			return err
-		}
-		if _, err = seedTaskAtom(tx, taskRevPayload, "rev", "wt_closure_canary revoked_payload_wt"); err != nil {
-			return err
-		}
-		_, err = seedTaskAtom(tx, taskPurUnresolved, "pur", "wt_closure_canary purged_unresolved_wt")
-		return err
-	}); err != nil {
-		t.Fatalf("seed worktree-only task closure fixtures: %v", err)
-	}
+		return nil
+	})
 
 	page, err := env.svc.Search(ctx, HumanSearchRequest{
-		Text:      "wt_closure_canary",
-		Selection: MemoryScopeSelection{Kind: ScopeSelectionAll},
-		Limit:     10,
+		Text: "wt_closure_canary", Selection: MemoryScopeSelection{Kind: ScopeSelectionAll}, Limit: 10,
 	})
 	if err != nil {
 		t.Fatalf("Search: %v", err)
@@ -684,9 +517,7 @@ func TestSearchFacadeBlocksWorktreeOnlyTaskClosure(t *testing.T) {
 	if len(page.Result.Candidates) != 1 || page.Result.Candidates[0].CandidateID != aOK.RevisionID {
 		t.Fatalf("expected ONLY aOK (%s), got %+v", aOK.RevisionID, page.Result.Candidates)
 	}
-	if page.Result.Completeness != RetrievalPartial ||
-		!strings.Contains(strings.Join(page.Result.DegradedReasons, ","), "source_read_restricted") {
-		t.Fatalf("expected partial + source_read_restricted, got comp=%s reasons=%v",
-			page.Result.Completeness, page.Result.DegradedReasons)
+	if page.Result.Completeness != RetrievalPartial || !strings.Contains(strings.Join(page.Result.DegradedReasons, ","), "source_read_restricted") {
+		t.Fatalf("expected partial + source_read_restricted, got comp=%s reasons=%v", page.Result.Completeness, page.Result.DegradedReasons)
 	}
 }

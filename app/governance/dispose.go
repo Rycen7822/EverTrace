@@ -12,18 +12,16 @@ import (
 // DisposeProposalReq rejects (WaitingOn == nil) or defers (WaitingOn != nil) an open proposal.
 type DisposeProposalReq struct {
 	RequestID          model.RequestID
-	ReviewedFrontier   uint64
+	ReviewedFrontier   uint64 // Optional; ignored under 1-step revision-based review
 	ProposalID         model.RevisionProposalID
 	ExpectedRevisionID model.RevisionID
-	ExpectedDigest     string
+	ExpectedDigest     string // Optional; ignored under 1-step revision-based review
 	WaitingOn          *model.ProposalWaitingOn
 }
 
 type revDisposeAuditPayload struct {
 	ProposalID         string                   `json:"proposal_id"`
 	ExpectedRevisionID string                   `json:"expected_revision_id"`
-	ReviewedFrontier   uint64                   `json:"reviewed_frontier"`
-	ExpectedDigest     string                   `json:"expected_digest"`
 	WaitingOn          *model.ProposalWaitingOn `json:"waiting_on,omitempty"`
 	ResultRevRef       string                   `json:"result_revision_ref"`
 }
@@ -57,77 +55,70 @@ func (s *ReviewService) DisposeProposal(ctx context.Context, req DisposeProposal
 		waitingSlice = []model.ProposalWaitingOn{*req.WaitingOn}
 	}
 
-	return s.revRunProposalReviewTx(ctx, req.RequestID,
-		ProposalReviewQuery{
-			ProposalID:         req.ProposalID,
-			ExpectedRevisionID: req.ExpectedRevisionID,
-			ExpectedFrontier:   req.ReviewedFrontier,
-			ExpectedDigest:     req.ExpectedDigest,
-		},
-		func(ev store.GovernanceAuditEvent) (*ReviewActionResult, bool) { return revMatchDisposeReplay(ev, req) },
-		func(view *ProposalReviewView, _ uint64) (*ReviewActionResult, func(*store.Tx, model.RevisionProposal) (*ReviewActionResult, error), error) {
-			if view.Missing || view.AccessDenied || view.Proposal == nil || !view.WebDispositionAvailable {
-				return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_disposition_unavailable_for_proposal"}, nil, nil
+	return s.revRunProposalReviewTx(ctx, req.RequestID, req.ProposalID, req.ExpectedRevisionID,
+		func(ev store.GovernanceAuditEvent) (*ReviewActionResult, bool) {
+			if ev.Action != "reject" && ev.Action != "defer" {
+				return nil, false
 			}
-			return nil, func(tx *store.Tx, curProp model.RevisionProposal) (*ReviewActionResult, error) {
-				nowUS := s.revNowUS()
-				next, err := revStatusSuccessor(curProp, nextStatus, waitingSlice, opsPtr(reason), nowUS)
-				if err != nil {
-					return nil, err
-				}
-				if err := revUpsertProposalModel(tx, next, true, nowUS); err != nil {
-					return nil, err
-				}
-				digest := view.ConfirmationDigest
-				payload := revDisposeAuditPayload{
-					ProposalID:         curProp.ProposalID.String(),
-					ExpectedRevisionID: curProp.ProposalRevisionID.String(),
-					ReviewedFrontier:   view.Frontier,
-					ExpectedDigest:     digest,
-					WaitingOn:          req.WaitingOn,
-					ResultRevRef:       next.ProposalRevisionID.String(),
-				}
-				auditID, _, err := revRecordAudit(tx, req.RequestID.String(), "web_user", actionName, string(curProp.TargetKind), curProp.ProposalID.String(), &digest, nowUS, payload)
-				if err != nil {
-					return nil, err
-				}
-				return &ReviewActionResult{
-					Status:             ReviewStatusApplied,
-					CurrentRevisionRef: next.ProposalRevisionID.String(),
-					AuditEventRef:      auditID,
-				}, nil
+			var saved revDisposeAuditPayload
+			if codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved) != nil ||
+				saved.ProposalID != req.ProposalID.String() ||
+				saved.ExpectedRevisionID != req.ExpectedRevisionID.String() ||
+				!govOptEqual(saved.WaitingOn, req.WaitingOn) {
+				return nil, false
+			}
+			return &ReviewActionResult{
+				Status:             ReviewStatusNoDelta,
+				CurrentRevisionRef: saved.ResultRevRef,
+				AuditEventRef:      ev.AuditID,
+			}, true
+		},
+		func(tx *store.Tx, view *ProposalReviewView) (*ReviewActionResult, error) {
+			if view.Missing || view.AccessDenied || view.Proposal == nil || !view.WebDispositionAvailable {
+				return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "web_disposition_unavailable_for_proposal"}, nil
+			}
+			curProp := *view.Proposal
+			nowUS := s.revNowUS()
+			next, err := revStatusSuccessor(curProp, nextStatus, waitingSlice, ptr(reason), nowUS)
+			if err != nil {
+				return nil, err
+			}
+			if err := revUpsertProposalModel(tx, next, true, nowUS); err != nil {
+				return nil, err
+			}
+			payload := revDisposeAuditPayload{
+				ProposalID:         curProp.ProposalID.String(),
+				ExpectedRevisionID: curProp.ProposalRevisionID.String(),
+				WaitingOn:          req.WaitingOn,
+				ResultRevRef:       next.ProposalRevisionID.String(),
+			}
+			auditID, _, err := tx.RecordGovernanceAudit(
+				req.RequestID.String(), "web_user", actionName, string(curProp.TargetKind),
+				curProp.ProposalID.String(), nil, nowUS, payload,
+			)
+			if err != nil {
+				return nil, err
+			}
+			return &ReviewActionResult{
+				Status:             ReviewStatusApplied,
+				CurrentRevisionRef: next.ProposalRevisionID.String(),
+				AuditEventRef:      auditID,
 			}, nil
 		},
 	)
 }
 
-func revMatchDisposeReplay(ev store.GovernanceAuditEvent, req DisposeProposalReq) (*ReviewActionResult, bool) {
-	if ev.Action != "reject" && ev.Action != "defer" {
-		return nil, false
-	}
-	var saved revDisposeAuditPayload
-	if err := codec.UnmarshalStrict([]byte(ev.PayloadJSON), &saved); err != nil {
-		return nil, false
-	}
-	if saved.ProposalID != req.ProposalID.String() ||
-		saved.ExpectedRevisionID != req.ExpectedRevisionID.String() ||
-		(req.ExpectedDigest != "" && saved.ExpectedDigest != req.ExpectedDigest) ||
-		!govOptEqual(saved.WaitingOn, req.WaitingOn) {
-		return nil, false
-	}
-	return &ReviewActionResult{
-		Status:             ReviewStatusNoDelta,
-		CurrentRevisionRef: saved.ResultRevRef,
-		AuditEventRef:      ev.AuditID,
-	}, true
-}
-
-func revTxIdempotentReplay(tx *store.Tx, reqID model.RequestID, action, targetID string, extractRef func(payloadJSON string) (string, bool)) (*ReviewActionResult, bool) {
-	ev, err := revFindAuditByRequestID(tx, reqID.String())
+func revTxIdempotentReplay(
+	tx *store.Tx,
+	reqID model.RequestID,
+	action, targetID string,
+	extractRef func(payloadJSON string) (string, bool),
+) (*ReviewActionResult, bool) {
+	ev, err := tx.GetGovernanceAuditByRequestID(reqID.String())
 	if err != nil || ev == nil {
 		return nil, false
 	}
-	if ev.Action == action && ev.TargetID == targetID {
+	if ev.Action == action && (targetID == "" || ev.TargetID == targetID) {
 		if ref, ok := extractRef(ev.PayloadJSON); ok {
 			return &ReviewActionResult{
 				Status:             ReviewStatusNoDelta,
@@ -138,12 +129,6 @@ func revTxIdempotentReplay(tx *store.Tx, reqID model.RequestID, action, targetID
 	}
 	return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "idempotency_conflict"}, true
 }
-
-type revNoopRollback struct {
-	res *ReviewActionResult
-}
-
-func (e *revNoopRollback) Error() string { return "governance: review noop rollback" }
 
 func (s *ReviewService) revWithActionTx(
 	ctx context.Context,
@@ -156,14 +141,14 @@ func (s *ReviewService) revWithActionTx(
 			return err
 		}
 		if out == nil || out.Status != ReviewStatusApplied {
-			return &revNoopRollback{res: out}
+			return &noopRollback[*ReviewActionResult]{val: out}
 		}
 		res = out
 		return nil
 	})
-	var noop *revNoopRollback
+	var noop *noopRollback[*ReviewActionResult]
 	if errors.As(err, &noop) {
-		return noop.res, nil
+		return noop.val, nil
 	}
 	if err != nil {
 		return nil, err
@@ -192,47 +177,44 @@ func (s *ReviewService) SuspendProcedure(ctx context.Context, req SuspendProcedu
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid procedure_revision_id")
 	}
 	return s.revWithActionTx(ctx, func(tx *store.Tx) (*ReviewActionResult, error) {
-		if replay, handled := revTxIdempotentReplay(tx, req.RequestID, "procedure_suspend", req.ProcedureRevisionID.String(), func(raw string) (string, bool) {
-			var saved revSuspendAuditPayload
-			if codec.UnmarshalStrict([]byte(raw), &saved) != nil {
-				return "", false
-			}
-			if saved.ProcedureRevisionID != req.ProcedureRevisionID.String() || saved.ExpectedFrontier != req.ExpectedFrontier {
-				return "", false
-			}
-			return saved.StateEventID, true
-		}); handled {
-			return nil, &revNoopRollback{res: replay}
+		if replay, handled := revTxIdempotentReplay(tx, req.RequestID, "procedure_suspend", req.ProcedureRevisionID.String(),
+			func(raw string) (string, bool) {
+				var saved revSuspendAuditPayload
+				if codec.UnmarshalStrict([]byte(raw), &saved) != nil ||
+					saved.ProcedureRevisionID != req.ProcedureRevisionID.String() ||
+					saved.ExpectedFrontier != req.ExpectedFrontier {
+					return "", false
+				}
+				return saved.StateEventID, true
+			}); handled {
+			return replay, nil
 		}
 
-		preTxFrontier := uint64(tx.Seq() - 1)
-		if req.ExpectedFrontier > 0 && preTxFrontier != req.ExpectedFrontier {
-			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}}
+		if req.ExpectedFrontier > 0 && uint64(tx.Seq()-1) != req.ExpectedFrontier {
+			return &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"}, nil
 		}
 
 		pr, pub, isCur, err := revGetProcedureByRevision(tx, req.ProcedureRevisionID)
 		if errors.Is(err, store.ErrNotFound) || (err == nil && !isCur) {
-			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "procedure_suspend_unavailable"}}
+			return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "procedure_suspend_unavailable"}, nil
 		}
 		if err != nil {
 			return nil, err
 		}
-		ok, err := s.revCanAccessScope(ctx, tx, pr.Draft.Scope)
-		if err != nil {
+		if ok, err := s.revCanAccessScope(ctx, tx, pr.Draft.Scope); err != nil {
 			return nil, err
-		}
-		if !ok {
-			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "procedure_suspend_unavailable"}}
+		} else if !ok {
+			return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "procedure_suspend_unavailable"}, nil
 		}
 		priorEv, err := revGetCurrentProcedureStateEvent(tx, pr.RevisionID)
 		if err == nil && priorEv.ToState == model.ProcedureSuspended && priorEv.Reason == model.ProcReasonManual {
-			return nil, &revNoopRollback{res: &ReviewActionResult{
+			return &ReviewActionResult{
 				Status:             ReviewStatusNoDelta,
 				CurrentRevisionRef: priorEv.StateEventID.String(),
-			}}
+			}, nil
 		}
 		if pub != model.ProcedureActiveProbationary && pub != model.ProcedureActiveStable && pub != model.ProcedureReviewHold {
-			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "procedure_suspend_unavailable"}}
+			return &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "procedure_suspend_unavailable"}, nil
 		}
 
 		nowUS := s.revNowUS()
@@ -245,14 +227,15 @@ func (s *ReviewService) SuspendProcedure(ctx context.Context, req SuspendProcedu
 		if err != nil {
 			return nil, err
 		}
-		auditID, _, err := revRecordAudit(
-			tx, req.RequestID.String(), "web_user", "procedure_suspend", "procedure",
+		auditID, _, err := tx.RecordGovernanceAudit(
+			req.RequestID.String(), "web_user", "procedure_suspend", "procedure",
 			pr.RevisionID.String(), nil, nowUS, revSuspendAuditPayload{
 				ProcedureID:         pr.ProcedureID.String(),
 				ProcedureRevisionID: pr.RevisionID.String(),
 				StateEventID:        stateEvID.String(),
 				ExpectedFrontier:    req.ExpectedFrontier,
-			})
+			},
+		)
 		if err != nil {
 			return nil, err
 		}

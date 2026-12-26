@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 
 	"evertrace/core/model"
 	"evertrace/storage/sqlite"
@@ -77,9 +76,12 @@ func maintBuildForgetPreview(rx *store.ReadTx, target model.ObjectDeletionTarget
 	targetID := target.ObjectRef()
 	coreAtomRetained := target.Kind == model.ProposalTargetCoreMembership
 
-	if gen, err := govQueryRow(rx.Conn(), `SELECT deletion_generation FROM object_deletions WHERE target_kind = ? AND target_id = ?`, func(stmt *sqlite3.Stmt) (uint64, error) {
-		return opsUint64(stmt.ColumnInt64(0)), nil
-	}, targetKind, targetID); err == nil {
+	if gen, err := sqlite.QueryOne(
+		rx.Conn(),
+		`SELECT deletion_generation FROM object_deletions WHERE target_kind = ? AND target_id = ?`,
+		func(stmt *sqlite3.Stmt) (uint64, error) { return opsUint64(stmt.ColumnInt64(0)), nil },
+		targetKind, targetID,
+	); err == nil {
 		revRef := fmt.Sprintf("deletion-generation-%d", gen)
 		return &ForgetPreviewResult{
 			Frontier:                   frontier,
@@ -87,7 +89,7 @@ func maintBuildForgetPreview(rx *store.ReadTx, target model.ObjectDeletionTarget
 			CurrentRevisionRef:         &revRef,
 			CoreMembershipAtomRetained: coreAtomRetained,
 		}, nil
-	} else if !errors.Is(err, store.ErrNotFound) {
+	} else if !errors.Is(err, sqlite.ErrNotFound) {
 		return nil, err
 	}
 
@@ -139,15 +141,17 @@ func maintBuildForgetPreview(rx *store.ReadTx, target model.ObjectDeletionTarget
 	allTargetIDs = append(allTargetIDs, targetID)
 	allTargetIDs = append(allTargetIDs, allRevs...)
 
-	sharedCnt, suppressedCnt, err := maintCountSuppressionImpact(rx.Conn(), targetID, allTargetIDs)
+	sharedCnt, suppressedCnt, err := maintCountSuppressionImpact(rx, targetID, allTargetIDs)
 	if err != nil {
 		return nil, err
 	}
 
-	contractCnt, procHoldCnt, err := maintCountDownstreamImpacts(rx.Conn(), allTargetIDs)
+	downstream, err := store.FindDownstreamSupportImpact(rx, allTargetIDs)
 	if err != nil {
 		return nil, err
 	}
+	contractCnt := uint32(len(downstream.ContractIDs))
+	procHoldCnt := uint32(len(downstream.ProcedureIDs))
 
 	curRevStr := curRevID.String()
 	return &ForgetPreviewResult{
@@ -172,7 +176,7 @@ func maintBuildForgetPreview(rx *store.ReadTx, target model.ObjectDeletionTarget
 func maintLoadTargetRevisions(conn *sqlite3.Conn, query, targetID string) ([]string, string, error) {
 	var revs []string
 	var cur string
-	err := govForEachRow(conn, query, func(stmt *sqlite3.Stmt) error {
+	err := sqlite.ForEach(conn, query, func(stmt *sqlite3.Stmt) error {
 		rev := stmt.ColumnText(0)
 		revs = append(revs, rev)
 		if stmt.ColumnInt64(1) != 0 {
@@ -187,11 +191,14 @@ func maintLoadTargetRevisions(conn *sqlite3.Conn, query, targetID string) ([]str
 	return revs, cur, nil
 }
 
-func maintCountSuppressionImpact(conn *sqlite3.Conn, targetID string, allTargetIDs []string) (sharedCnt, suppressedCnt uint32, err error) {
+func maintCountSuppressionImpact(r store.Reader, targetID string, allTargetIDs []string) (sharedCnt, suppressedCnt uint32, err error) {
+	conn := r.Conn()
 	ph := sqlite.Placeholders(len(allTargetIDs))
-	candSet := make(map[string]struct{})
-
-	args1 := govAppendAnyArgs(govAppendAnyArgs([]any{targetID}, allTargetIDs), allTargetIDs)
+	targetArgs := make([]any, len(allTargetIDs))
+	for i, id := range allTargetIDs {
+		targetArgs[i] = id
+	}
+	args1 := append(append([]any{targetID}, targetArgs...), targetArgs...)
 	h1, err := opsQueryStrings(conn,
 		`SELECT DISTINCT suppression_ref_hash FROM search_docs
 		 WHERE suppression_ref_hash IS NOT NULL
@@ -200,10 +207,6 @@ func maintCountSuppressionImpact(conn *sqlite3.Conn, targetID string, allTargetI
 	if err != nil {
 		return 0, 0, err
 	}
-	for _, h := range h1 {
-		candSet[h] = struct{}{}
-	}
-
 	h2, err := opsQueryStrings(conn,
 		`SELECT DISTINCT sr.suppression_ref_hash
 		 FROM relations rel
@@ -211,115 +214,15 @@ func maintCountSuppressionImpact(conn *sqlite3.Conn, targetID string, allTargetI
 		 WHERE rel.relation_kind = 'atom_from_source_observation'
 		   AND rel.source_id IN (`+ph+`)
 		   AND sr.suppression_ref_hash IS NOT NULL`,
-		govAppendAnyArgs(nil, allTargetIDs)...)
+		targetArgs...)
 	if err != nil {
 		return 0, 0, err
 	}
-	for _, h := range h2 {
-		candSet[h] = struct{}{}
-	}
-
-	for h := range candSet {
-		cArgs := govAppendAnyArgs([]any{h, targetID}, allTargetIDs)
-		n1, err := opsQuerySingleInt64(conn, `
-			SELECT COUNT(*) FROM search_docs
-			WHERE row_variant = 'object'
-			  AND suppression_ref_hash = ?
-			  AND (source_ref IS NULL OR source_ref <> ?)
-			  AND doc_id NOT IN (`+ph+`)
-		`, cArgs...)
-		if err != nil {
-			return 0, 0, err
-		}
-		if n1 > 0 {
-			sharedCnt++
-			continue
-		}
-		n2, err := opsQuerySingleInt64(conn, `
-			SELECT COUNT(*) FROM relations rel
-			JOIN source_records sr ON sr.source_observation_id = rel.target_id
-			JOIN atoms a ON a.revision_id = rel.source_id
-			WHERE rel.relation_kind = 'atom_from_source_observation'
-			  AND sr.suppression_ref_hash = ?
-			  AND a.atom_id <> ?
-			  AND rel.source_id NOT IN (`+ph+`)
-		`, cArgs...)
-		if err != nil {
-			return 0, 0, err
-		}
-		if n2 > 0 {
-			sharedCnt++
-		} else {
-			suppressedCnt++
-		}
-	}
-	return sharedCnt, suppressedCnt, nil
-}
-
-func maintCountDownstreamImpacts(conn *sqlite3.Conn, allTargetIDs []string) (contracts uint32, procHolds uint32, err error) {
-	if len(allTargetIDs) == 0 {
-		return 0, 0, nil
-	}
-	ph := sqlite.Placeholders(len(allTargetIDs))
-	contractMap := make(map[string]string)
-	collectContracts := func(query string, args []any) error {
-		return govForEachRow(conn, query, func(stmt *sqlite3.Stmt) error {
-			contractMap[stmt.ColumnText(0)] = stmt.ColumnText(1)
-			return nil
-		}, args...)
-	}
-
-	rArgs := govAppendAnyArgs(govAppendAnyArgs(govAppendAnyArgs(nil, allTargetIDs), allTargetIDs), allTargetIDs)
-	if err := collectContracts(`
-		SELECT sc.support_contract_revision_id, sc.successor_ref
-		FROM support_contracts sc
-		JOIN relations rel ON (rel.source_id = sc.support_contract_revision_id OR rel.target_id = sc.support_contract_revision_id)
-		WHERE (rel.target_id IN (`+ph+`) OR rel.source_id IN (`+ph+`))
-		  AND sc.successor_ref NOT IN (`+ph+`)
-	`, rArgs); err != nil {
-		return 0, 0, err
-	}
-
-	conds := make([]string, len(allTargetIDs))
-	for i := range allTargetIDs {
-		conds[i] = `instr(contract_json, ?) > 0`
-	}
-	jArgs := govAppendAnyArgs(govAppendAnyArgs(nil, allTargetIDs), allTargetIDs)
-	if err := collectContracts(`
-		SELECT support_contract_revision_id, successor_ref
-		FROM support_contracts
-		WHERE (`+strings.Join(conds, ` OR `)+`)
-		  AND successor_ref NOT IN (`+ph+`)
-	`, jArgs); err != nil {
-		return 0, 0, err
-	}
-
-	contracts = uint32(len(contractMap))
-	if len(contractMap) == 0 {
-		return 0, 0, nil
-	}
-
-	succs := make([]string, 0, len(contractMap))
-	seenSucc := make(map[string]struct{}, len(contractMap))
-	for _, succ := range contractMap {
-		if _, ok := seenSucc[succ]; !ok {
-			seenSucc[succ] = struct{}{}
-			succs = append(succs, succ)
-		}
-	}
-	sph := sqlite.Placeholders(len(succs))
-	pArgs := govAppendAnyArgs(govAppendAnyArgs(nil, succs), succs)
-	n, err := opsQuerySingleInt64(conn, `
-		SELECT COUNT(*) FROM procedures
-		WHERE scope_kind = 'global'
-		  AND is_current = 1
-		  AND publication_state IN ('active_probationary', 'active_stable')
-		  AND (revision_id IN (`+sph+`) OR procedure_id IN (`+sph+`))
-	`, pArgs...)
+	impact, err := store.AnalyzeForgetSuppressionImpact(r, targetID, allTargetIDs, append(h1, h2...))
 	if err != nil {
 		return 0, 0, err
 	}
-	return contracts, uint32(opsUint64(n)), nil
+	return uint32(len(impact.SharedHashes)), uint32(len(impact.ExclusiveHashes)), nil
 }
 
 func maintDeriveDeletionGuards(conn *sqlite3.Conn, target model.ObjectDeletionTarget) (model.ObjectDeletionGuards, error) {
@@ -348,7 +251,7 @@ func maintDeriveAtomDeletionGuards(conn *sqlite3.Conn, target model.ObjectDeleti
 		revisionID  string
 		payloadJSON string
 	}
-	row, err := govQueryRow(conn, `
+	row, err := sqlite.QueryOne(conn, `
 		SELECT kind, scope_kind, COALESCE(repository_id, ''), COALESCE(worktree_id, ''), COALESCE(task_id, ''),
 		       subject, predicate, text, revision_id, payload_json
 		FROM atoms
@@ -369,6 +272,9 @@ func maintDeriveAtomDeletionGuards(conn *sqlite3.Conn, target model.ObjectDeleti
 			payloadJSON: stmt.ColumnText(9),
 		}, nil
 	}, target.AtomID.String())
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return model.ObjectDeletionGuards{}, store.ErrNotFound
+	}
 	if err != nil {
 		return model.ObjectDeletionGuards{}, err
 	}
@@ -444,7 +350,7 @@ func maintDeriveProcedureDeletionGuards(conn *sqlite3.Conn, target model.ObjectD
 		revisionID  string
 		payloadJSON string
 	}
-	row, err := govQueryRow(conn, `
+	row, err := sqlite.QueryOne(conn, `
 		SELECT scope_kind, COALESCE(repository_id, ''), COALESCE(worktree_id, ''),
 		       title, summary, revision_id, payload_json
 		FROM procedures
@@ -462,6 +368,9 @@ func maintDeriveProcedureDeletionGuards(conn *sqlite3.Conn, target model.ObjectD
 			payloadJSON: stmt.ColumnText(6),
 		}, nil
 	}, target.ProcedureID.String())
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return model.ObjectDeletionGuards{}, store.ErrNotFound
+	}
 	if err != nil {
 		return model.ObjectDeletionGuards{}, err
 	}
@@ -507,7 +416,7 @@ func maintDeriveCoreMembershipDeletionGuards(conn *sqlite3.Conn, target model.Ob
 		memRevID    string
 		payloadJSON string
 	}
-	row, err := govQueryRow(conn, `
+	row, err := sqlite.QueryOne(conn, `
 		SELECT scope_kind, COALESCE(repository_id, ''), atom_revision_id, membership_revision_id, payload_json
 		FROM core_memberships
 		WHERE core_membership_id = ?
@@ -522,6 +431,9 @@ func maintDeriveCoreMembershipDeletionGuards(conn *sqlite3.Conn, target model.Ob
 			payloadJSON: stmt.ColumnText(4),
 		}, nil
 	}, target.CoreMembershipID.String())
+	if errors.Is(err, sqlite.ErrNotFound) {
+		return model.ObjectDeletionGuards{}, store.ErrNotFound
+	}
 	if err != nil {
 		return model.ObjectDeletionGuards{}, err
 	}
@@ -578,14 +490,14 @@ func maintDeriveCoreMembershipDeletionGuards(conn *sqlite3.Conn, target model.Ob
 }
 
 func maintAcceptedProposalCohortRefsByRev(conn *sqlite3.Conn, propRevID string, match func(model.RevisionProposal) bool) ([]string, bool, error) {
-	raw, err := govQueryRow(conn, `
+	raw, err := sqlite.QueryOne(conn, `
 		SELECT payload_json FROM proposals
 		WHERE proposal_revision_id = ? AND status = 'accepted'
 		LIMIT 1
 	`, func(stmt *sqlite3.Stmt) (string, error) {
 		return stmt.ColumnText(0), nil
 	}, propRevID)
-	if errors.Is(err, store.ErrNotFound) {
+	if errors.Is(err, sqlite.ErrNotFound) {
 		return nil, false, nil
 	}
 	if err != nil {
@@ -608,7 +520,7 @@ func maintAcceptedProposalCohortRefsScan(
 	}
 	var foundRefs []string
 	found := false
-	err := govForEachRow(conn, `
+	err := sqlite.ForEach(conn, `
 		SELECT payload_json FROM proposals
 		WHERE target_kind = ? AND status = 'accepted' AND instr(payload_json, ?) > 0
 		ORDER BY updated_seq DESC

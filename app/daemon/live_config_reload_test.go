@@ -23,35 +23,21 @@ import (
 
 func writeDaemonConfigAtomic(t *testing.T, cfgPath, content string) {
 	t.Helper()
-	tmp := cfgPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(content), 0o600); err != nil {
-		t.Fatalf("write temp config: %v", err)
-	}
-	if err := os.Rename(tmp, cfgPath); err != nil {
-		t.Fatalf("rename config: %v", err)
-	}
+	atomicWriteFile(t, cfgPath, []byte(content))
 }
 
 func writeDaemonCodexRollout(t *testing.T, homeDir, sessID, wsDir string) string {
 	t.Helper()
 	sessDir := filepath.Join(homeDir, ".codex", "sessions", "2026", "12", "25")
-	if err := os.MkdirAll(sessDir, 0o700); err != nil {
-		t.Fatalf("mkdir sessions: %v", err)
-	}
+	mustMkdirs(t, sessDir)
 	p := filepath.Join(sessDir, "rollout-2026-12-25T00-00-00-"+sessID+".jsonl")
-	metaLine := fmt.Sprintf(
+	lines := fmt.Sprintf(
 		`{"timestamp":"2026-12-25T00:00:00Z","type":"session_meta",`+
-			`"payload":{"id":%q,"timestamp":"2026-12-25T00:00:00Z","cwd":%q,"originator":"codex_cli_rs"}}`,
+			`"payload":{"id":%q,"timestamp":"2026-12-25T00:00:00Z","cwd":%q,"originator":"codex_cli_rs"}}`+"\n"+
+			`{"timestamp":"2026-12-25T00:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"hello live reload"}}`+"\n",
 		sessID, wsDir,
 	)
-	lines := strings.Join([]string{
-		metaLine,
-		`{"timestamp":"2026-12-25T00:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"hello live reload"}}`,
-		"",
-	}, "\n")
-	if err := os.WriteFile(p, []byte(lines), 0o600); err != nil {
-		t.Fatalf("write rollout: %v", err)
-	}
+	mustWriteFile(t, p, lines)
 	return p
 }
 
@@ -62,9 +48,7 @@ func lookupSessionImportJob(t *testing.T, st *store.Store, sessID string) (*stor
 		found    bool
 	)
 	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`
-			SELECT source_key FROM sessions WHERE session_id = ? LIMIT 1
-		`)
+		stmt, _, err := rx.Conn().Prepare(`SELECT source_key FROM sessions WHERE session_id = ? LIMIT 1`)
 		if err != nil {
 			return err
 		}
@@ -73,16 +57,14 @@ func lookupSessionImportJob(t *testing.T, st *store.Store, sessID string) (*stor
 		if !stmt.Step() {
 			return stmt.Err()
 		}
-		sourceKey := stmt.ColumnText(0)
-		j, err := rx.LatestJobByIdempotencyKey(importer.JobKindSessionImport, "session_import:"+sourceKey)
+		j, err := rx.LatestJobByIdempotencyKey(importer.JobKindSessionImport, "session_import:"+stmt.ColumnText(0))
 		if errors.Is(err, store.ErrNotFound) {
 			return nil
 		}
 		if err != nil {
 			return err
 		}
-		foundJob = j
-		found = true
+		foundJob, found = j, true
 		return nil
 	}); err != nil {
 		t.Fatalf("lookupSessionImportJob: %v", err)
@@ -90,158 +72,83 @@ func lookupSessionImportJob(t *testing.T, st *store.Store, sessID string) (*stor
 	return foundJob, found
 }
 
+func mustReloadConfig(t *testing.T, cli *ipc.LocalClient, cfgPath, src string) {
+	t.Helper()
+	writeDaemonConfigAtomic(t, cfgPath, src)
+	resp, err := cli.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
+	if err != nil || resp.ConfigReload == nil || resp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+		t.Fatalf("ConfigReload: resp=%+v err=%v", resp, err)
+	}
+}
+
+func mustObserveSource(t *testing.T, hook *ipc.LocalClient, sessID, path, cwd string) bool {
+	t.Helper()
+	resp, err := hook.Call(context.Background(), model.NewRequestID(), ipc.Command{
+		Kind:                 ipc.CommandObserveSessionSource,
+		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{SessionID: sessID, TranscriptPath: path, FreshSessionCwd: &cwd},
+	})
+	if err != nil || resp.SessionSourceObserved == nil {
+		t.Fatalf("ObserveSessionSource(%s): resp=%+v err=%v", sessID, resp, err)
+	}
+	return resp.SessionSourceObserved.Changed
+}
+
 func TestDaemonLiveConfigReloadSessionImportBidirectionalAndRace(t *testing.T) {
 	ctx := context.Background()
 	env := newTestDaemonEnv(t, "")
-	d, _, _ := startTestDaemon(t, env, Options{
-		ConfigPollInterval: time.Hour,
-		Paused:             true,
-	})
+	d, _, _ := startTestDaemon(t, env, Options{ConfigPollInterval: time.Hour, Paused: true})
 
-	exclWs := filepath.Join(env.root, "ws-excl")
-	allowWs := filepath.Join(env.root, "ws-allow")
-	for _, dir := range []string{exclWs, allowWs} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", dir, err)
-		}
-	}
-
-	cli, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
-	if err != nil {
-		t.Fatalf("Connect cli: %v", err)
-	}
-	defer cli.Close()
-
-	hook, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientHook, 2*time.Second)
-	if err != nil {
-		t.Fatalf("Connect hook: %v", err)
-	}
-	defer hook.Close()
-
+	exclWs, allowWs := filepath.Join(env.root, "ws-excl"), filepath.Join(env.root, "ws-allow")
+	mustMkdirs(t, exclWs, allowWs)
+	cli := dialTestIPC(t, d, ipc.ClientCLI, 2*time.Second)
+	hook := dialTestIPC(t, d, ipc.ClientHook, 2*time.Second)
 	startupHash := d.ConfigManager().Admit().Hash()
 
-	cfgExcluded := fmt.Sprintf(
-		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
-			"[session_import]\nauto_track_active = false\nopt_in_only = true\nexclude_paths = [%q]\n",
-		env.dataDir, exclWs,
-	)
-	writeDaemonConfigAtomic(t, env.configPath, cfgExcluded)
-	reloadExcl, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
-	if err != nil || reloadExcl.ConfigReload == nil || reloadExcl.ConfigReload.Outcome != ipc.ConfigReloadApplied {
-		t.Fatalf("ConfigReload(exclude): resp=%+v err=%v", reloadExcl, err)
-	}
+	cfgExcluded := renderTestConfig(env.dataDir, "info", fmt.Sprintf(
+		"\n[session_import]\nauto_track_active = false\nopt_in_only = true\nexclude_paths = [%q]\n", exclWs))
+	mustReloadConfig(t, cli, env.configPath, cfgExcluded)
 
 	sessID := "01950000-0000-7000-8000-000000000017"
 	rolloutPath := writeDaemonCodexRollout(t, env.home, sessID, exclWs)
-	obs1, err := hook.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandObserveSessionSource,
-		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
-			SessionID:       sessID,
-			TranscriptPath:  rolloutPath,
-			FreshSessionCwd: &exclWs,
-		},
-	})
-	if err != nil || obs1.SessionSourceObserved == nil {
-		t.Fatalf("ObserveSessionSource(excluded): resp=%+v err=%v", obs1, err)
-	}
-	if obs1.SessionSourceObserved.Changed {
-		t.Fatalf("expected observeChanged=false for excluded workspace, got true")
+	if mustObserveSource(t, hook, sessID, rolloutPath, exclWs) {
+		t.Fatal("expected observeChanged=false for excluded workspace")
 	}
 	if _, hasJob := lookupSessionImportJob(t, d.store, sessID); hasJob {
-		t.Fatalf("expected zero session_import_v1 jobs for excluded workspace")
+		t.Fatal("expected zero session_import_v1 jobs for excluded workspace")
 	}
 
 	pendingID := "01950000-0000-7000-8000-000000000018"
-	pendingPath := filepath.Join(
-		env.home, ".codex", "sessions", "2026", "12", "25",
-		"rollout-2026-12-25T00-00-00-"+pendingID+".jsonl",
-	)
-	obsPending, err := hook.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandObserveSessionSource,
-		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
-			SessionID:       pendingID,
-			TranscriptPath:  pendingPath,
-			FreshSessionCwd: &exclWs,
-		},
-	})
-	if err != nil || obsPending.SessionSourceObserved == nil {
-		t.Fatalf("ObserveSessionSource(excluded pending): resp=%+v err=%v", obsPending, err)
-	}
-	if obsPending.SessionSourceObserved.Changed {
-		t.Fatalf("expected observeChanged=false for excluded pending workspace, got true")
+	pendingPath := filepath.Join(env.home, ".codex", "sessions", "2026", "12", "25", "rollout-2026-12-25T00-00-00-"+pendingID+".jsonl")
+	if mustObserveSource(t, hook, pendingID, pendingPath, exclWs) {
+		t.Fatal("expected observeChanged=false for excluded pending workspace")
 	}
 
-	cfgAllowed := fmt.Sprintf(
-		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
-			"[session_import]\nauto_track_active = true\nopt_in_only = false\n"+
-			"max_body_import_mib_per_run = 128\nexclude_paths = []\n",
-		env.dataDir,
-	)
-	writeDaemonConfigAtomic(t, env.configPath, cfgAllowed)
-	reloadAllow, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
-	if err != nil || reloadAllow.ConfigReload == nil || reloadAllow.ConfigReload.Outcome != ipc.ConfigReloadApplied {
-		t.Fatalf("ConfigReload(allow): resp=%+v err=%v", reloadAllow, err)
-	}
+	cfgAllowed := renderTestConfig(env.dataDir, "info",
+		"\n[session_import]\nauto_track_active = true\nopt_in_only = false\nmax_body_import_mib_per_run = 128\nexclude_paths = []\n")
+	mustReloadConfig(t, cli, env.configPath, cfgAllowed)
 	allowHash := d.ConfigManager().Admit().Hash()
 	if allowHash == startupHash {
-		t.Fatalf("expected distinct config hash after allow reload")
+		t.Fatal("expected distinct config hash after allow reload")
+	}
+	if !mustObserveSource(t, hook, sessID, rolloutPath, exclWs) {
+		t.Fatal("expected observeChanged=true after exclude -> allow hot-reload")
+	}
+	if job, ok := lookupSessionImportJob(t, d.store, sessID); !ok || job.ConfigHash != allowHash {
+		t.Fatalf("enqueued job ok=%v hash=%v, want %x", ok, job, allowHash)
 	}
 
-	obs2, err := hook.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandObserveSessionSource,
-		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
-			SessionID:       sessID,
-			TranscriptPath:  rolloutPath,
-			FreshSessionCwd: &exclWs,
-		},
-	})
-	if err != nil || obs2.SessionSourceObserved == nil {
-		t.Fatalf("ObserveSessionSource(re-allowed): resp=%+v err=%v", obs2, err)
-	}
-	if !obs2.SessionSourceObserved.Changed {
-		t.Fatalf("expected observeChanged=true after exclude -> allow hot-reload")
-	}
-	job, hasJob := lookupSessionImportJob(t, d.store, sessID)
-	if !hasJob {
-		t.Fatalf("expected session_import_v1 job enqueued after exclude -> allow reload")
-	}
-	if job.ConfigHash != allowHash {
-		t.Fatalf("enqueued job ConfigHash = %x, want hot-reloaded %x (startup=%x)", job.ConfigHash, allowHash, startupHash)
-	}
-
-	cfgOptIn := fmt.Sprintf(
-		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
-			"[session_import]\nauto_track_active = true\nopt_in_only = true\ninclude_paths = [%q]\n",
-		env.dataDir, allowWs,
-	)
-	writeDaemonConfigAtomic(t, env.configPath, cfgOptIn)
-	reloadOptIn, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
-	if err != nil || reloadOptIn.ConfigReload == nil || reloadOptIn.ConfigReload.Outcome != ipc.ConfigReloadApplied {
-		t.Fatalf("ConfigReload(opt_in): resp=%+v err=%v", reloadOptIn, err)
-	}
+	cfgOptIn := renderTestConfig(env.dataDir, "info", fmt.Sprintf(
+		"\n[session_import]\nauto_track_active = true\nopt_in_only = true\ninclude_paths = [%q]\n", allowWs))
+	mustReloadConfig(t, cli, env.configPath, cfgOptIn)
 	optInHash := d.ConfigManager().Admit().Hash()
 
 	allowSessID := "01950000-0000-7000-8000-000000000019"
 	allowRollout := writeDaemonCodexRollout(t, env.home, allowSessID, allowWs)
-	obsAllow, err := hook.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandObserveSessionSource,
-		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
-			SessionID:       allowSessID,
-			TranscriptPath:  allowRollout,
-			FreshSessionCwd: &allowWs,
-		},
-	})
-	if err != nil || obsAllow.SessionSourceObserved == nil || !obsAllow.SessionSourceObserved.Changed {
-		t.Fatalf("ObserveSessionSource(opt-in allowed): resp=%+v err=%v", obsAllow, err)
+	if !mustObserveSource(t, hook, allowSessID, allowRollout, allowWs) {
+		t.Fatal("expected observeChanged=true for opt-in allowed workspace")
 	}
-	allowJob, ok := lookupSessionImportJob(t, d.store, allowSessID)
-	if !ok || allowJob.ConfigHash != optInHash {
-		t.Fatalf("opt-in job ok=%v hash=%x, want %x", ok, func() [32]byte {
-			if allowJob != nil {
-				return allowJob.ConfigHash
-			}
-			return [32]byte{}
-		}(), optInHash)
+	if allowJob, ok := lookupSessionImportJob(t, d.store, allowSessID); !ok || allowJob.ConfigHash != optInHash {
+		t.Fatalf("opt-in job ok=%v job=%+v, want hash %x", ok, allowJob, optInHash)
 	}
 
 	var wg sync.WaitGroup
@@ -249,7 +156,7 @@ func TestDaemonLiveConfigReloadSessionImportBidirectionalAndRace(t *testing.T) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 8; i++ {
+		for i := range 8 {
 			src := cfgExcluded
 			if i%2 == 1 {
 				src = cfgAllowed
@@ -272,16 +179,11 @@ func TestDaemonLiveConfigReloadSessionImportBidirectionalAndRace(t *testing.T) {
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 16; i++ {
-			resp, err := hook.Call(ctx, model.NewRequestID(), ipc.Command{
-				Kind: ipc.CommandObserveSessionSource,
-				ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
-					SessionID:       sessID,
-					TranscriptPath:  rolloutPath,
-					FreshSessionCwd: &exclWs,
-				},
-			})
-			if err != nil || resp.SessionSourceObserved == nil {
+		for i := range 16 {
+			if resp, err := hook.Call(ctx, model.NewRequestID(), ipc.Command{
+				Kind:                 ipc.CommandObserveSessionSource,
+				ObserveSessionSource: &ipc.ObserveSessionSourceCommand{SessionID: sessID, TranscriptPath: rolloutPath, FreshSessionCwd: &exclWs},
+			}); err != nil || resp.SessionSourceObserved == nil {
 				errCh <- fmt.Errorf("observe %d: resp=%+v err=%v", i, resp, err)
 				return
 			}
@@ -297,76 +199,39 @@ func TestDaemonLiveConfigReloadSessionImportBidirectionalAndRace(t *testing.T) {
 func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 	ctx := context.Background()
 	env := newTestDaemonEnv(t, "")
-	d, _, _ := startTestDaemon(t, env, Options{
-		ConfigPollInterval: time.Hour,
-		Paused:             true,
-	})
+	d, _, _ := startTestDaemon(t, env, Options{ConfigPollInterval: time.Hour, Paused: true})
 
-	wsA := filepath.Join(env.root, "ws-a")
-	wsB := filepath.Join(env.root, "ws-b")
-	for _, dir := range []string{wsA, wsB} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", dir, err)
-		}
-	}
+	wsA, wsB := filepath.Join(env.root, "ws-a"), filepath.Join(env.root, "ws-b")
+	mustMkdirs(t, wsA, wsB)
+	cli := dialTestIPC(t, d, ipc.ClientCLI, 2*time.Second)
 
-	cli, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientCLI, 2*time.Second)
-	if err != nil {
-		t.Fatalf("Connect cli: %v", err)
-	}
-	defer cli.Close()
-
-	cfgV1 := fmt.Sprintf(
-		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
-			"[session_import]\nauto_track_active = true\nopt_in_only = false\n"+
-			"max_body_import_mib_per_run = 64\nexclude_paths = [%q]\n\n"+
-			"[procedure]\ninclude_probationary = false\n\n"+
+	cfgV1 := renderTestConfig(env.dataDir, "info", fmt.Sprintf(
+		"\n[session_import]\nauto_track_active = true\nopt_in_only = false\nmax_body_import_mib_per_run = 64\n"+
+			"exclude_paths = [%q]\n\n[procedure]\ninclude_probationary = false\n\n"+
 			"[global_promotion]\ncore_membership = \"full_auto\"\n",
-		env.dataDir, wsA,
-	)
-	writeDaemonConfigAtomic(t, env.configPath, cfgV1)
-	resp1, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
-	if err != nil || resp1.ConfigReload == nil || resp1.ConfigReload.Outcome != ipc.ConfigReloadApplied {
-		t.Fatalf("ConfigReload(v1): resp=%+v err=%v", resp1, err)
-	}
+		wsA,
+	))
+	mustReloadConfig(t, cli, env.configPath, cfgV1)
 	hashV1 := d.ConfigManager().Admit().Hash()
 
-	wantGP1 := config.GlobalPromotionConfig{
-		CoreMembership: config.PromotionFullAuto,
-	}
+	wantGP1 := config.GlobalPromotionConfig{CoreMembership: config.PromotionFullAuto}
 	assertV1 := func(label string) {
 		t.Helper()
 		pol := d.importerDeps.LivePolicy()
-		if !pol.AutoTrackActive || pol.MaxBodyImportMiBPerRun != 64 || !slices.Equal(pol.ExcludePaths, []string{wsA}) {
-			t.Fatalf("%s: importerDeps.LivePolicy() = %+v", label, pol)
-		}
-		if got := d.importerDeps.LiveConfigHash(); got != hashV1 {
-			t.Fatalf("%s: importerDeps.LiveConfigHash() = %x, want %x", label, got, hashV1)
-		}
-		if d.procedureSvc.LiveIncludeProbationary() {
-			t.Fatalf(
-				"%s: procedureSvc LiveIncludeProbationary = %v, want false",
-				label,
-				d.procedureSvc.LiveIncludeProbationary(),
-			)
-		}
-		if got := d.reviewSvc.LiveConfigHash(); got != hashV1 {
-			t.Fatalf("%s: reviewSvc.LiveConfigHash() = %x, want %x", label, got, hashV1)
-		}
-		if got := d.reviewSvc.LiveGlobalPromotion(); got != wantGP1 {
-			t.Fatalf("%s: reviewSvc.LiveGlobalPromotion() = %+v, want %+v", label, got, wantGP1)
+		if !pol.AutoTrackActive || pol.MaxBodyImportMiBPerRun != 64 || !slices.Equal(pol.ExcludePaths, []string{wsA}) ||
+			d.importerDeps.LiveConfigHash() != hashV1 || d.procedureSvc.LiveIncludeProbationary() ||
+			d.reviewSvc.LiveConfigHash() != hashV1 || d.reviewSvc.LiveGlobalPromotion() != wantGP1 {
+			t.Fatalf("%s: state drifted (pol=%+v proc=%v gp=%+v)", label, pol, d.procedureSvc.LiveIncludeProbationary(), d.reviewSvc.LiveGlobalPromotion())
 		}
 	}
 	assertV1("after v1 reload")
 
-	cfgV2 := fmt.Sprintf(
-		"config_version = 1\n\n[runtime]\ndata_dir = %q\nlog_level = \"info\"\n\n"+
-			"[session_import]\nauto_track_active = false\nopt_in_only = true\n"+
-			"max_body_import_mib_per_run = 192\nexclude_paths = [%q]\n\n"+
-			"[procedure]\ninclude_probationary = true\n\n"+
+	cfgV2 := renderTestConfig(env.dataDir, "info", fmt.Sprintf(
+		"\n[session_import]\nauto_track_active = false\nopt_in_only = true\nmax_body_import_mib_per_run = 192\n"+
+			"exclude_paths = [%q]\n\n[procedure]\ninclude_probationary = true\n\n"+
 			"[global_promotion]\ncore_membership = \"semi_auto\"\n",
-		env.dataDir, wsB,
-	)
+		wsB,
+	))
 	writeDaemonConfigAtomic(t, env.configPath, cfgV2)
 
 	injectedErr := errors.New("injected commit audit failure")
@@ -376,11 +241,8 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 			return nil
 		}
 		pol := d.importerDeps.LivePolicy()
-		if !pol.AutoTrackActive &&
-			pol.OptInOnly &&
-			pol.MaxBodyImportMiBPerRun == 192 &&
-			slices.Equal(pol.ExcludePaths, []string{wsB}) &&
-			d.procedureSvc.LiveIncludeProbationary() &&
+		if !pol.AutoTrackActive && pol.OptInOnly && pol.MaxBodyImportMiBPerRun == 192 &&
+			slices.Equal(pol.ExcludePaths, []string{wsB}) && d.procedureSvc.LiveIncludeProbationary() &&
 			d.reviewSvc.LiveConfigHash() == audit.EffectiveConfigHash &&
 			d.reviewSvc.LiveGlobalPromotion().CoreMembership == config.PromotionSemiAuto {
 			sawCandidateDuringAudit = true
@@ -391,53 +253,22 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 
 	_, reloadErr := d.ConfigReload(ctx, model.NewRequestID().String(), config.ReloadSourceCli)
 	if reloadErr == nil || !strings.Contains(reloadErr.Error(), injectedErr.Error()) {
-		t.Fatalf("ConfigReload(rollback) err = %v, want containing %q", reloadErr, injectedErr.Error())
+		t.Fatalf("ConfigReload(rollback) err = %v, want %q", reloadErr, injectedErr)
 	}
 	if !sawCandidateDuringAudit {
-		t.Fatalf("expected applyLiveConfig(candidate) to update all 3 services before CommitAudit")
+		t.Fatal("expected applyLiveConfig(candidate) to update all 3 services before CommitAudit")
 	}
 	assertV1("after CommitAudit rollback")
 
-	hook, err := ipc.Connect(ctx, d.SocketPath(), testBuildVersion, ipc.ClientHook, 2*time.Second)
-	if err != nil {
-		t.Fatalf("Connect hook: %v", err)
+	hook := dialTestIPC(t, d, ipc.ClientHook, 2*time.Second)
+	sidA, sidB := "01950000-0000-7000-8000-000000000020", "01950000-0000-7000-8000-000000000021"
+	if mustObserveSource(t, hook, sidA, writeDaemonCodexRollout(t, env.home, sidA, wsA), wsA) {
+		t.Fatal("post-rollback excluded wsA unexpectedly changed")
 	}
-	defer hook.Close()
-
-	sidA := "01950000-0000-7000-8000-000000000020"
-	rolloutA := writeDaemonCodexRollout(t, env.home, sidA, wsA)
-	obsA, err := hook.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandObserveSessionSource,
-		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
-			SessionID:       sidA,
-			TranscriptPath:  rolloutA,
-			FreshSessionCwd: &wsA,
-		},
-	})
-	if err != nil || obsA.SessionSourceObserved == nil || obsA.SessionSourceObserved.Changed {
-		t.Fatalf("post-rollback excluded wsA: resp=%+v err=%v", obsA, err)
+	if !mustObserveSource(t, hook, sidB, writeDaemonCodexRollout(t, env.home, sidB, wsB), wsB) {
+		t.Fatal("post-rollback allowed wsB expected changed=true")
 	}
-
-	sidB := "01950000-0000-7000-8000-000000000021"
-	rolloutB := writeDaemonCodexRollout(t, env.home, sidB, wsB)
-	obsB, err := hook.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandObserveSessionSource,
-		ObserveSessionSource: &ipc.ObserveSessionSourceCommand{
-			SessionID:       sidB,
-			TranscriptPath:  rolloutB,
-			FreshSessionCwd: &wsB,
-		},
-	})
-	if err != nil || obsB.SessionSourceObserved == nil || !obsB.SessionSourceObserved.Changed {
-		t.Fatalf("post-rollback allowed wsB: resp=%+v err=%v", obsB, err)
-	}
-	jobB, ok := lookupSessionImportJob(t, d.store, sidB)
-	if !ok || jobB.ConfigHash != hashV1 {
-		t.Fatalf("post-rollback jobB ok=%v hash=%x, want %x", ok, func() [32]byte {
-			if jobB != nil {
-				return jobB.ConfigHash
-			}
-			return [32]byte{}
-		}(), hashV1)
+	if jobB, ok := lookupSessionImportJob(t, d.store, sidB); !ok || jobB.ConfigHash != hashV1 {
+		t.Fatalf("post-rollback jobB ok=%v job=%+v, want hash %x", ok, jobB, hashV1)
 	}
 }

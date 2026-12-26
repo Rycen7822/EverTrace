@@ -126,29 +126,10 @@ func TestMainRealWebLeaseHTTPAndImmediateEOFTeardown(t *testing.T) {
 		t.Fatalf("GET / status=%d body_len=%d", getResp.StatusCode, len(body))
 	}
 
-	sessReq, err := http.NewRequest(http.MethodGet, boundURL+"api/session", nil)
-	if err != nil {
-		t.Fatalf("NewRequest(/api/session): %v", err)
-	}
-	sessReq.Header.Set("X-EverTrace-Web", "1")
-	sessResp, err := httpClient.Do(sessReq)
-	if err != nil {
-		t.Fatalf("GET /api/session: %v", err)
-	}
-	sessBody, _ := io.ReadAll(sessResp.Body)
-	_ = sessResp.Body.Close()
-	if sessResp.StatusCode != http.StatusOK || len(sessResp.Cookies()) == 0 {
-		t.Fatalf("GET /api/session status=%d cookies=%d body=%s", sessResp.StatusCode, len(sessResp.Cookies()), string(sessBody))
-	}
-
 	req, err := http.NewRequest(http.MethodGet, boundURL+"api/status", nil)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
-	for _, ck := range sessResp.Cookies() {
-		req.AddCookie(ck)
-	}
-	req.Header.Set("X-EverTrace-Web", "1")
 	statusResp, err := httpClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET /api/status: %v", err)

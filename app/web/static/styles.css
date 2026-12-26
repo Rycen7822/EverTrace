@@ -156,7 +156,6 @@ input::placeholder, textarea::placeholder { color: var(--soft); }
   line-height: 1.5;
 }
 .route-system .system-subtitle { display: block; }
-.heading-with-layer, .overview-section-title { display: inline-flex; align-items: center; gap: 7px; }
 .subtype-badge { background: var(--panel); border-color: var(--line-strong); color: var(--text); font-weight: 600; }
 .badge-deep-dream { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent-dark); font-weight: 600; }
 
@@ -539,14 +538,13 @@ select {
 .search-messages { list-style-position: inside; }
 
 .item-topline, .item-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
-.overview-limit, .compact-select { display: flex; align-items: center; gap: 8px; width: 100%; font-size: var(--text-meta); color: var(--muted); }
-.overview-limit select, .compact-select select { min-height: 34px; padding: 4px 10px; }
+.compact-select { display: flex; align-items: center; gap: 8px; width: 100%; font-size: var(--text-meta); color: var(--muted); }
+.compact-select select { min-height: 34px; padding: 4px 10px; }
 .browse-filters { display: flex; flex-direction: column; gap: 8px; width: 100%; }
 .browse-filters-primary { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; }
 .browse-filters select, .time-filter input, .time-filter select { width: 100%; min-width: 0; min-height: 34px; padding: 5px 8px; }
 .time-filter { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; width: 100%; }
 .time-filter label { display: grid; min-width: 0; gap: 4px; font-size: var(--text-caption); color: var(--muted); }
-.time-filter label.checkbox-row { display: flex; align-items: center; gap: 8px; font-size: var(--text-meta); color: var(--text); cursor: pointer; }
 .time-filter input[type="checkbox"] { width: auto; min-height: auto; padding: 0; margin: 0; }
 .time-actions { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 8px; }
 .time-filter p { grid-column: 1 / -1; font-size: var(--text-caption); overflow-wrap: anywhere; }
@@ -587,12 +585,6 @@ select {
 .compact-meta > summary:hover, .compact-filters > summary:hover { color: var(--text); }
 .compact-meta[open] > summary, .compact-filters[open] > summary { margin-bottom: 10px; color: var(--text); }
 .compact-filter-body { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding-bottom: 4px; }
-
-.overview-section { padding: 10px 4px; border-top: 1px solid var(--line); }
-.overview-section h2 { margin: 6px 10px 8px; font-size: var(--text-section); }
-.overview-section small { display: block; margin-top: 4px; color: var(--muted); font-size: var(--text-caption); font-weight: 400; }
-.overview-section .empty { padding: 12px 10px; text-align: left; }
-.overview-observation, .overview-section > .muted { padding: 4px 10px 8px; font-size: var(--text-meta); overflow-wrap: anywhere; }
 
 .memory-detail { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--panel); position: relative; }
 .detail-toolbar {
@@ -680,12 +672,6 @@ select {
 .proposal-rev-ref { font-size: var(--text-caption); font-family: var(--font-mono); margin-left: auto; }
 .semantic-delta { margin: 10px 0 14px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--subtle); }
 .semantic-delta h4, .semantic-delta h5 { margin: 0 0 5px; font-size: var(--text-ui); color: var(--text); }
-
-.procedure-evidence-panel { padding-top: 16px; border-top: 1px solid var(--line); }
-.probation-banner { padding: 12px 14px; margin: 10px 0 12px; border: 1px solid var(--line); border-radius: 8px; background: #fafafa; }
-.usage-ledger-block, .harm-evidence-block { margin-top: 14px; }
-.usage-ledger-block h4, .harm-evidence-block h4 { margin: 0 0 8px; }
-.evidence-card { padding: 12px 14px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); }
 
 .review-reason {
   padding: 12px 14px;

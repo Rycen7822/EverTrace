@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/app/governance"
 	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
@@ -20,35 +19,6 @@ import (
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 )
-
-func maintWriteTx(t *testing.T, st *store.Store, fn func(tx *store.Tx) error) {
-	t.Helper()
-	if err := st.WithWriteTx(context.Background(), fn); err != nil {
-		t.Fatalf("WithWriteTx: %v", err)
-	}
-}
-
-func maintReadTx(t *testing.T, st *store.Store, fn func(rx *store.ReadTx) error) {
-	t.Helper()
-	if err := st.WithReadTx(context.Background(), fn); err != nil {
-		t.Fatalf("WithReadTx: %v", err)
-	}
-}
-
-func revGetCurrentProposal(rx *store.ReadTx, id model.RevisionProposalID) (*model.RevisionProposal, bool, error) {
-	row, err := rx.GetProposalByRef(id.String())
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, false, nil
-	}
-	if err != nil {
-		return nil, false, err
-	}
-	var prop model.RevisionProposal
-	if err := codec.UnmarshalStrict([]byte(row.PayloadJSON), &prop); err != nil {
-		return nil, false, err
-	}
-	return &prop, true, nil
-}
 
 func seedSourceRecord(
 	tx *store.Tx,
@@ -158,7 +128,7 @@ func seedScopedAtomRow(
 }
 
 func seedScopePurged(tx *store.Tx, repoID, jobID string, nowUS int64) error {
-	return opsExecSQL(tx.Conn(), `
+	return sqlite.Exec(tx.Conn(), `
 		INSERT INTO scope_purges (
 			repository_id, repository_revision, stage, confirmation_frontier,
 			deletion_generation, next_ordinal, purge_job_id, recorded_at_us, updated_seq, payload_json
@@ -206,7 +176,7 @@ func mustPurgeRepo(
 		ExpectedRepositoryRevision: rev,
 		ExpectedDeletionGeneration: delGen,
 		ExpectedFrontier:           frontier,
-		RequestID:                  opsMustRequestID(t),
+		RequestID:                  model.NewRequestID(),
 	})
 	if err != nil || res.Status != wantStatus {
 		t.Fatalf("PurgeRepository(%s) = (%+v, %v), want status %s", repoID, res, err, wantStatus)
@@ -216,7 +186,7 @@ func mustPurgeRepo(
 func mustJobConfigHash(t *testing.T, st *store.Store, reqID model.RequestID) [32]byte {
 	t.Helper()
 	var job *store.Job
-	maintReadTx(t, st, func(rx *store.ReadTx) error {
+	opsReadTx(t, st, func(rx *store.ReadTx) error {
 		var err error
 		job, err = rx.GetJob(reqID.String())
 		return err
@@ -229,11 +199,11 @@ func TestMaintenanceRepositoryAccessOverviewAndTransitions(t *testing.T) {
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	repoA, repoB := opsMustRepoID(t), opsMustRepoID(t)
+	repoA, repoB := model.NewRepositoryID(), model.NewRepositoryID()
 	opsSeedRepo(t, env.store, repoA, "/workspace/repo-a", 1, false, false, nowUS)
 	opsSeedRepo(t, env.store, repoB, "/workspace/repo-b", 1, false, false, nowUS)
 
-	wt1, wt2, wtArchived := opsMustWorktreeID(t), opsMustWorktreeID(t), opsMustWorktreeID(t)
+	wt1, wt2, wtArchived := model.NewWorktreeID(), model.NewWorktreeID(), model.NewWorktreeID()
 	opsSeedWorktree(t, env.store, wt1, repoA, "active", "/workspace/repo-a", 1, nowUS)
 	opsSeedWorktree(t, env.store, wt2, repoA, "missing", "/workspace/repo-a-wt2", 1, nowUS)
 	opsSeedWorktree(t, env.store, wtArchived, repoA, "archived", "/workspace/repo-a-old", 1, nowUS)
@@ -257,22 +227,22 @@ func TestMaintenanceRepositoryAccessOverviewAndTransitions(t *testing.T) {
 
 	mustSetRepoAccess(t, env.svc, RepoAccessRequest{
 		RepositoryID: repoA, Action: ipc.RepositoryAccessDisable,
-		ExpectedRepositoryRevision: 1, ExpectedFrontier: 0, RequestID: opsMustRequestID(t),
+		ExpectedRepositoryRevision: 1, ExpectedFrontier: 0, RequestID: model.NewRequestID(),
 	}, ipc.HumanActionConflict)
 
 	_, err = env.svc.SetRepositoryAccess(ctx, RepoAccessRequest{
 		RepositoryID: repoA, Action: ipc.RepositoryAccessRescan, WorktreeID: &wt1,
-		ExpectedRepositoryRevision: 1, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
+		ExpectedRepositoryRevision: 1, ExpectedFrontier: env.frontier(), RequestID: model.NewRequestID(),
 	})
 	opsAssertDomainErr(t, err, model.ErrorInvalidInput)
 
 	mustSetRepoAccess(t, env.svc, RepoAccessRequest{
 		RepositoryID: repoA, Action: ipc.RepositoryAccessEnable,
-		ExpectedRepositoryRevision: 1, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
+		ExpectedRepositoryRevision: 1, ExpectedFrontier: env.frontier(), RequestID: model.NewRequestID(),
 	}, ipc.HumanActionNoDelta)
 
 	fBeforeDisable := env.frontier()
-	disReqID := opsMustRequestID(t)
+	disReqID := model.NewRequestID()
 	disReq := RepoAccessRequest{
 		RepositoryID: repoA, Action: ipc.RepositoryAccessDisable,
 		ExpectedRepositoryRevision: 1, ExpectedFrontier: fBeforeDisable, RequestID: disReqID,
@@ -294,10 +264,10 @@ func TestMaintenanceRepositoryAccessOverviewAndTransitions(t *testing.T) {
 
 	mustSetRepoAccess(t, env.svc, RepoAccessRequest{
 		RepositoryID: repoA, Action: ipc.RepositoryAccessDisable,
-		ExpectedRepositoryRevision: 2, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
+		ExpectedRepositoryRevision: 2, ExpectedFrontier: env.frontier(), RequestID: model.NewRequestID(),
 	}, ipc.HumanActionNoDelta)
 
-	enReqID := opsMustRequestID(t)
+	enReqID := model.NewRequestID()
 	enRes := mustSetRepoAccess(t, env.svc, RepoAccessRequest{
 		RepositoryID: repoA, Action: ipc.RepositoryAccessEnable,
 		ExpectedRepositoryRevision: 2, ExpectedFrontier: env.frontier(), RequestID: enReqID,
@@ -311,7 +281,7 @@ func TestMaintenanceRepositoryAccessOverviewAndTransitions(t *testing.T) {
 	}
 	mustSetRepoAccess(t, env.svc, RepoAccessRequest{
 		RepositoryID: repoA, Action: ipc.RepositoryAccessEnable, WorktreeID: &wt1,
-		ExpectedRepositoryRevision: 3, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
+		ExpectedRepositoryRevision: 3, ExpectedFrontier: env.frontier(), RequestID: model.NewRequestID(),
 	}, ipc.HumanActionNoDelta)
 }
 
@@ -320,23 +290,23 @@ func TestMaintenanceTwoPhaseForgetObjectAndCoreMembershipRetention(t *testing.T)
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	repoID := opsMustRepoID(t)
+	repoID := model.NewRepositoryID()
 	repoStr := repoID.String()
 	opsSeedRepo(t, env.store, repoID, "/workspace/forget", 1, false, false, nowUS)
 
-	atomTarget, revTarget := opsMustAtomID(t), opsMustRevisionID(t)
+	atomTarget, revTarget := model.NewAtomID(), model.NewRevisionID()
 	opsSeedSearchDocForAtom(t, env.store,
 		opsSeedAtom(t, env.store, atomTarget, revTarget, "repository", &repoID, "user_explicit", "forget-me", "sensitive memory", "", nowUS))
 
-	atomSurvivor, revSurvivor := opsMustAtomID(t), opsMustRevisionID(t)
+	atomSurvivor, revSurvivor := model.NewAtomID(), model.NewRevisionID()
 	opsSeedSearchDocForAtom(t, env.store,
 		opsSeedAtom(t, env.store, atomSurvivor, revSurvivor, "repository", &repoID, "user_explicit", "keep-me", "surviving memory", "", nowUS))
 
-	globalProcID, globalProcRev := opsMustProcID(t), opsMustRevisionID(t)
+	globalProcID, globalProcRev := model.NewProcedureID(), model.NewRevisionID()
 	opsSeedProcedure(t, env.store, globalProcID, globalProcRev, "global", nil, "active_stable", "Global Proc", "Depends on atom", "", nowUS)
 
 	obsUnshared, obsShared := "obs:"+opsMustUUIDv7(t), "obs:"+opsMustUUIDv7(t)
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		if err := seedSourceRecord(
 			tx, obsUnshared, "rec:"+opsMustUUIDv7(t), "si:f", "u1", "s1", "blake3:11", 1,
 			&repoStr, opsPtr("hash-unshared"), nowUS,
@@ -376,20 +346,20 @@ func TestMaintenanceTwoPhaseForgetObjectAndCoreMembershipRetention(t *testing.T)
 	}
 
 	if res, err := env.svc.ForgetObject(ctx, ForgetObjectRequest{
-		Target: target, ExpectedRevisionIDs: []model.RevisionID{opsMustRevisionID(t)},
-		ExpectedDeletionGeneration: preview.Preview.DeletionGeneration, ExpectedFrontier: preview.Frontier, RequestID: opsMustRequestID(t),
+		Target: target, ExpectedRevisionIDs: []model.RevisionID{model.NewRevisionID()},
+		ExpectedDeletionGeneration: preview.Preview.DeletionGeneration, ExpectedFrontier: preview.Frontier, RequestID: model.NewRequestID(),
 	}); err != nil || res.Status != ipc.HumanActionConflict {
 		t.Fatalf("expected Conflict for mismatched revisions, got (%+v, %v)", res, err)
 	}
 
 	if res, err := env.svc.ForgetObject(ctx, ForgetObjectRequest{
 		Target: target, ExpectedRevisionIDs: preview.Preview.ExactRevisionIDs,
-		ExpectedDeletionGeneration: preview.Preview.DeletionGeneration, ExpectedFrontier: preview.Frontier, RequestID: opsMustRequestID(t),
+		ExpectedDeletionGeneration: preview.Preview.DeletionGeneration, ExpectedFrontier: preview.Frontier, RequestID: model.NewRequestID(),
 	}); err != nil || res.Status != ipc.HumanActionApplied {
 		t.Fatalf("ForgetObject failed: (%+v, %v)", res, err)
 	}
 
-	maintReadTx(t, env.store, func(rx *store.ReadTx) error {
+	opsReadTx(t, env.store, func(rx *store.ReadTx) error {
 		if _, err := rx.GetCurrentAtom(atomTarget.String()); err == nil {
 			t.Fatal("forgotten atom still exists in atoms table")
 		}
@@ -424,13 +394,13 @@ func TestMaintenanceTwoPhaseForgetObjectAndCoreMembershipRetention(t *testing.T)
 
 	if res, err := env.svc.ForgetObject(ctx, ForgetObjectRequest{
 		Target: target, ExpectedRevisionIDs: preview.Preview.ExactRevisionIDs,
-		ExpectedDeletionGeneration: preview.Preview.DeletionGeneration + 1, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
+		ExpectedDeletionGeneration: preview.Preview.DeletionGeneration + 1, ExpectedFrontier: env.frontier(), RequestID: model.NewRequestID(),
 	}); err != nil || res.Status != ipc.HumanActionNoDelta {
 		t.Fatalf("expected NoDelta on repeat forget, got (%+v, %v)", res, err)
 	}
 
-	coreID, coreRev := opsMustCoreID(t), opsMustRevisionID(t)
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
+	coreID, coreRev := model.NewCoreMembershipID(), model.NewRevisionID()
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		return seedCoreMembership(tx, coreID, coreRev, &repoID, revSurvivor, "sc:core", nowUS)
 	})
 	cmTarget := model.ObjectDeletionTarget{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: coreID}
@@ -440,11 +410,11 @@ func TestMaintenanceTwoPhaseForgetObjectAndCoreMembershipRetention(t *testing.T)
 	}
 	if res, err := env.svc.ForgetObject(ctx, ForgetObjectRequest{
 		Target: cmTarget, ExpectedRevisionIDs: cmPreview.Preview.ExactRevisionIDs,
-		ExpectedDeletionGeneration: cmPreview.Preview.DeletionGeneration, ExpectedFrontier: cmPreview.Frontier, RequestID: opsMustRequestID(t),
+		ExpectedDeletionGeneration: cmPreview.Preview.DeletionGeneration, ExpectedFrontier: cmPreview.Frontier, RequestID: model.NewRequestID(),
 	}); err != nil || res.Status != ipc.HumanActionApplied {
 		t.Fatalf("ForgetObject core_membership failed: (%+v, %v)", res, err)
 	}
-	maintReadTx(t, env.store, func(rx *store.ReadTx) error {
+	opsReadTx(t, env.store, func(rx *store.ReadTx) error {
 		if _, err := rx.GetCurrentAtom(atomSurvivor.String()); err != nil {
 			t.Fatalf("underlying atom was erroneously deleted on core_membership forget: %v", err)
 		}
@@ -457,17 +427,17 @@ func TestMaintenanceTwoPhasePurgeRepositoryBlockersAndConfirmation(t *testing.T)
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	repoTarget, wtID := opsMustRepoID(t), opsMustWorktreeID(t)
+	repoTarget, wtID := model.NewRepositoryID(), model.NewWorktreeID()
 	opsSeedRepo(t, env.store, repoTarget, "/workspace/purge-me", 1, false, false, nowUS)
 	opsSeedWorktree(t, env.store, wtID, repoTarget, "active", "/workspace/purge-me", 1, nowUS)
 
-	atomID, atomRev := opsMustAtomID(t), opsMustRevisionID(t)
+	atomID, atomRev := model.NewAtomID(), model.NewRevisionID()
 	opsSeedSearchDocForAtom(t, env.store,
 		opsSeedAtom(t, env.store, atomID, atomRev, "repository", &repoTarget, "user_explicit", "repo-fact", "fact to purge", "", nowUS))
 
-	globalAtomID, globalAtomRev := opsMustAtomID(t), opsMustRevisionID(t)
+	globalAtomID, globalAtomRev := model.NewAtomID(), model.NewRevisionID()
 	opsSeedAtom(t, env.store, globalAtomID, globalAtomRev, "global", nil, "user_explicit", "global-fact", "depends on repo", "", nowUS)
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		return tx.UpsertRelation(store.Relation{RelationKind: "atom_derived_from", SourceID: globalAtomRev.String(), TargetID: atomRev.String()})
 	})
 
@@ -480,13 +450,13 @@ func TestMaintenanceTwoPhasePurgeRepositoryBlockersAndConfirmation(t *testing.T)
 	_, err = env.svc.PurgeRepository(ctx, PurgeRepositoryRequest{
 		RepositoryID: repoTarget, RepositoryConfirmation: "wrong-confirmation",
 		ExpectedRepositoryRevision: 1, ExpectedDeletionGeneration: blockedPrev.Preview.DeletionGeneration,
-		ExpectedFrontier: blockedPrev.Frontier, RequestID: opsMustRequestID(t),
+		ExpectedFrontier: blockedPrev.Frontier, RequestID: model.NewRequestID(),
 	})
 	opsAssertDomainErr(t, err, model.ErrorInvalidInput)
 
 	mustPurgeRepo(t, env.svc, repoTarget, 1, blockedPrev.Preview.DeletionGeneration, blockedPrev.Frontier, ipc.HumanActionUnavailable)
 
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		return sqlite.Exec(tx.Conn(), `DELETE FROM relations WHERE relation_kind = ? AND source_id = ? AND target_id = ?`,
 			"atom_derived_from", globalAtomRev.String(), atomRev.String())
 	})
@@ -498,7 +468,7 @@ func TestMaintenanceTwoPhasePurgeRepositoryBlockersAndConfirmation(t *testing.T)
 	}
 
 	mustPurgeRepo(t, env.svc, repoTarget, 1, cleanPrev.Preview.DeletionGeneration, cleanPrev.Frontier, ipc.HumanActionApplied)
-	maintReadTx(t, env.store, func(rx *store.ReadTx) error {
+	opsReadTx(t, env.store, func(rx *store.ReadTx) error {
 		if purged, err := rx.IsRepositoryPurged(repoTarget.String()); err != nil || !purged {
 			t.Fatalf("expected scope_purges tombstone, got (%v, %v)", purged, err)
 		}
@@ -516,12 +486,12 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	atomID, atomRev := opsMustAtomID(t), opsMustRevisionID(t)
+	atomID, atomRev := model.NewAtomID(), model.NewRevisionID()
 	opsSeedAtom(t, env.store, atomID, atomRev, "global", nil, "user_explicit", "dormant-atom", "wake me up", "", nowUS)
-	procID, procRev := opsMustProcID(t), opsMustRevisionID(t)
+	procID, procRev := model.NewProcedureID(), model.NewRevisionID()
 	opsSeedProcedure(t, env.store, procID, procRev, "global", nil, "active_stable", "Dormant Proc", "wake me too", "", nowUS)
 
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		for _, pair := range [][2]string{{"atom", atomID.String()}, {"procedure", procID.String()}} {
 			if err := seedDormantVitality(tx, pair[0], pair[1], 3, 4, nowUS-10_000); err != nil {
 				return err
@@ -531,15 +501,15 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 	})
 
 	_, err := env.svc.WakeMemory(ctx, WakeMemoryRequest{
-		Target:           model.ObjectDeletionTarget{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: opsMustCoreID(t)},
+		Target:           model.ObjectDeletionTarget{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: model.NewCoreMembershipID()},
 		ExpectedFrontier: env.frontier(),
-		RequestID:        opsMustRequestID(t),
+		RequestID:        model.NewRequestID(),
 	})
 	opsAssertDomainErr(t, err, model.ErrorInvalidInput)
 
 	var syncedVitalities []store.MemoryVitality
 	env.svc.SetVitalitySyncHook(func(v store.MemoryVitality) {
-		maintReadTx(t, env.store, func(rx *store.ReadTx) error {
+		opsReadTx(t, env.store, func(rx *store.ReadTx) error {
 			persisted, err := rx.GetMemoryVitality(v.ObjectKind, v.ObjectID)
 			if err != nil {
 				return err
@@ -561,14 +531,14 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 		{"atom", atomID.String(), model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: atomID}},
 		{"procedure", procID.String(), model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: procID}},
 	} {
-		wReq := WakeMemoryRequest{Target: tc.target, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t)}
+		wReq := WakeMemoryRequest{Target: tc.target, ExpectedFrontier: env.frontier(), RequestID: model.NewRequestID()}
 		if i == 0 {
 			firstWakeReq = wReq
 		}
 		if wRes, err := env.svc.WakeMemory(ctx, wReq); err != nil || wRes.Status != ipc.HumanActionApplied {
 			t.Fatalf("WakeMemory(%s) failed: (%+v, %v)", tc.kind, wRes, err)
 		}
-		maintReadTx(t, env.store, func(rx *store.ReadTx) error {
+		opsReadTx(t, env.store, func(rx *store.ReadTx) error {
 			v, err := rx.GetMemoryVitality(tc.kind, tc.id)
 			if err != nil {
 				return err
@@ -598,12 +568,12 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 	}
 	if _, err := env.svc.ForgetObject(ctx, ForgetObjectRequest{
 		Target: atomTarget, ExpectedRevisionIDs: prev.Preview.ExactRevisionIDs,
-		ExpectedDeletionGeneration: prev.Preview.DeletionGeneration, ExpectedFrontier: prev.Frontier, RequestID: opsMustRequestID(t),
+		ExpectedDeletionGeneration: prev.Preview.DeletionGeneration, ExpectedFrontier: prev.Frontier, RequestID: model.NewRequestID(),
 	}); err != nil {
 		t.Fatalf("ForgetObject: %v", err)
 	}
 	if wakeForgotten, err := env.svc.WakeMemory(ctx, WakeMemoryRequest{
-		Target: atomTarget, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
+		Target: atomTarget, ExpectedFrontier: env.frontier(), RequestID: model.NewRequestID(),
 	}); err != nil || wakeForgotten.Status != ipc.HumanActionUnavailable {
 		t.Fatalf("expected Unavailable waking forgotten atom, got (%+v, %v)", wakeForgotten, err)
 	}
@@ -612,16 +582,16 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 	}
 
 	_, err = env.svc.EnqueueMaintenanceJob(ctx, MaintenanceJobRequest{
-		JobKind: MaintenanceJobVerifyBackup, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
+		JobKind: MaintenanceJobVerifyBackup, ExpectedFrontier: env.frontier(), RequestID: model.NewRequestID(),
 	})
 	opsAssertDomainErr(t, err, model.ErrorInvalidInput)
 
-	bkJobID := opsMustJobID(t)
+	bkJobID := model.NewJobID()
 	for _, req := range []MaintenanceJobRequest{
-		{JobKind: MaintenanceJobCreateBackup, RequestID: opsMustRequestID(t)},
-		{JobKind: MaintenanceJobVerifyBackup, BackupJobID: &bkJobID, RequestID: opsMustRequestID(t)},
-		{JobKind: MaintenanceJobCollectGarbage, RequestID: opsMustRequestID(t)},
-		{JobKind: MaintenanceJobCompact, RequestID: opsMustRequestID(t)},
+		{JobKind: MaintenanceJobCreateBackup, RequestID: model.NewRequestID()},
+		{JobKind: MaintenanceJobVerifyBackup, BackupJobID: &bkJobID, RequestID: model.NewRequestID()},
+		{JobKind: MaintenanceJobCollectGarbage, RequestID: model.NewRequestID()},
+		{JobKind: MaintenanceJobCompact, RequestID: model.NewRequestID()},
 	} {
 		req.ExpectedFrontier = env.frontier()
 		res, err := env.svc.EnqueueMaintenanceJob(ctx, req)
@@ -639,11 +609,8 @@ func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T)
 	env := newOpsTestEnv(t)
 	ctx := context.Background()
 	nowUS := env.nowUS()
-	revSvc := governance.NewReviewService(env.store, governance.WithReviewClock(func() time.Time {
-		return time.UnixMicro(env.nowUS())
-	}))
 
-	repo1, repo2 := opsMustRepoID(t), opsMustRepoID(t)
+	repo1, repo2 := model.NewRepositoryID(), model.NewRepositoryID()
 	repo1Str, repo2Str := repo1.String(), repo2.String()
 	opsSeedRepo(t, env.store, repo1, "/workspace/repo-r1", 1, false, false, nowUS)
 	opsSeedRepo(t, env.store, repo2, "/workspace/repo-r2", 1, false, false, nowUS)
@@ -655,13 +622,13 @@ func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T)
 	obsGlobal := model.SourceObservationIDFromDigest(revTestHash(0x31))
 
 	taskR1, wsR1, digR1 := model.NewTaskID(), model.NewWorkstreamID(), model.NewSemanticDigestID()
-	epR1, epR1Rev := model.NewWorkEpisodeID(), opsMustRevisionID(t)
-	atomR1ID, atomR1Rev := opsMustAtomID(t), opsMustRevisionID(t)
+	epR1, epR1Rev := model.NewWorkEpisodeID(), model.NewRevisionID()
+	atomR1ID, atomR1Rev := model.NewAtomID(), model.NewRevisionID()
 	opsSeedAtom(t, env.store, atomR1ID, atomR1Rev, "repository", &repo1, "user_explicit", "r1-fact", "repo1 fact", "", nowUS)
-	procR1ID, procR1Rev := opsMustProcID(t), opsMustRevisionID(t)
+	procR1ID, procR1Rev := model.NewProcedureID(), model.NewRevisionID()
 	opsSeedProcedure(t, env.store, procR1ID, procR1Rev, "repository", &repo1, "active_stable", "R1 Proc", "repo1 proc", "", nowUS)
 
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		if err := seedSourceRecord(tx, obsR1.String(), srcR1.String(), "si:r1", "u1", "s1", "blake3:11", 1, &repo1Str, nil, nowUS); err != nil {
 			return err
 		}
@@ -683,8 +650,37 @@ func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T)
 		})
 	})
 
-	submitAtomProp := func(scope model.Scope, subj, text string, obs model.SourceObservationID, evRef string) model.RevisionProposalID {
+	seedProposal := func(targetKind string, scope model.Scope, payload model.ProposalPayload, evRef string) model.RevisionProposalID {
 		t.Helper()
+		pid, revID := model.NewRevisionProposalID(), model.NewRevisionID()
+		prop := model.RevisionProposal{
+			ProposalID: pid, ProposalRevisionID: revID, TargetKind: model.ProposalTargetKind(targetKind),
+			Operation: model.ProposalOpCreate, Payload: payload,
+			EvidenceRefs: codec.NonNilSlice[string]{evRef}, SourceCohortRefs: codec.NonNilSlice[string]{evRef},
+			Eligibility: model.EligibilityManualRequired, Status: model.ProposalStatusPending,
+			CreatedBy: model.ProposalCreatedByAgent, CreatedAtUS: nowUS,
+		}
+		raw, err := codec.MarshalCanonical(prop)
+		if err != nil {
+			t.Fatalf("marshal proposal: %v", err)
+		}
+		scopeKind := string(scope.Kind)
+		var repoStr *string
+		if scope.RepositoryID != "" {
+			repoStr = opsPtr(scope.RepositoryID.String())
+		}
+		opsWriteTx(t, env.store, func(tx *store.Tx) error {
+			return tx.UpsertProposal(store.Proposal{
+				ProposalRevisionID: revID.String(), ProposalID: pid.String(), IsCurrent: true,
+				TargetKind: targetKind, Operation: "create", Status: "pending", CreatedBy: "agent",
+				ScopeKind: &scopeKind, RepositoryID: repoStr,
+				CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: string(raw),
+			})
+		})
+		return pid
+	}
+
+	submitAtomProp := func(scope model.Scope, subj, text string, obs model.SourceObservationID, evRef string) model.RevisionProposalID {
 		draft := model.AtomDraft{
 			Kind: model.AtomKindFact, EpistemicStatus: model.EpistemicUnverified,
 			Value: model.AtomValue{
@@ -697,23 +693,12 @@ func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T)
 			SupersedesRevisionRefs: codec.NonNilSlice[model.RevisionID]{}, SupportsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
 			ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
 		}
-		sub, err := revSvc.SubmitProposal(ctx, governance.SubmitProposalRequest{
-			TargetKind: model.ProposalTargetAtom, Operation: model.ProposalOpCreate,
-			Payload: model.ProposalPayload{
-				Kind: model.ProposalTargetAtom,
-				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
-			},
-			EvidenceRefs: []string{evRef}, SourceCohortRefs: []string{evRef},
-			Eligibility: model.EligibilityManualRequired, CreatedBy: model.ProposalCreatedByAgent,
-		})
-		if err != nil || sub.Kind != governance.SubmitOutcomeRevision || sub.Proposal == nil {
-			t.Fatalf("submit atom proposal %q: (%+v, %v)", subj, sub, err)
-		}
-		return sub.Proposal.ProposalID
+		return seedProposal("atom", scope, model.ProposalPayload{
+			Kind: model.ProposalTargetAtom, Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
+		}, evRef)
 	}
 
 	submitProcProp := func(scope model.Scope, title string, supportRev model.RevisionID, evRef string) model.RevisionProposalID {
-		t.Helper()
 		draft := model.ProcedureDraft{
 			Scope: scope, Title: title, Summary: "summary for " + title, Kind: model.ProcedureKindWorkflow,
 			When: model.ProcedureWhen{
@@ -730,31 +715,19 @@ func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T)
 			Done: model.ProcedureDone{
 				Success: codec.NonNilSlice[string]{"passed"}, Abort: codec.NonNilSlice[string]{"failed"}, Verify: codec.NonNilSlice[string]{"go test"},
 			},
-			Pitfalls: codec.NonNilSlice[string]{}, EvidenceRefs: codec.NonNilSlice[string]{evRef},
+			Pitfalls:           codec.NonNilSlice[string]{}, EvidenceRefs: codec.NonNilSlice[string]{evRef},
 			SupportRevisionRefs: codec.NonNilSlice[model.RevisionID]{supportRev},
 		}
-		sub, err := revSvc.SubmitProposal(ctx, governance.SubmitProposalRequest{
-			TargetKind: model.ProposalTargetProcedure, Operation: model.ProposalOpCreate,
-			Payload: model.ProposalPayload{
-				Kind:      model.ProposalTargetProcedure,
-				Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
-			},
-			EvidenceRefs: []string{evRef}, SourceCohortRefs: []string{evRef},
-			Eligibility: model.EligibilityManualRequired, CreatedBy: model.ProposalCreatedByAgent,
-		})
-		if err != nil || sub.Kind != governance.SubmitOutcomeRevision || sub.Proposal == nil {
-			t.Fatalf("submit proc proposal %q: (%+v, %v)", title, sub, err)
-		}
-		return sub.Proposal.ProposalID
+		return seedProposal("procedure", scope, model.ProposalPayload{
+			Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &draft},
+		}, evRef)
 	}
 
-	rejectProposal := func(pid model.RevisionProposalID, reason string) {
+	rejectProposal := func(pid model.RevisionProposalID) {
 		t.Helper()
-		if _, err := revSvc.ReviseProposalStatus(ctx, governance.ReviseProposalStatusRequest{
-			ProposalID: pid, NextStatus: model.ProposalStatusRejected, ReviewReason: opsPtr(reason),
-		}); err != nil {
-			t.Fatalf("reject proposal %s: %v", pid, err)
-		}
+		opsWriteTx(t, env.store, func(tx *store.Tx) error {
+			return sqlite.Exec(tx.Conn(), `UPDATE proposals SET status = 'rejected' WHERE proposal_id = ?`, pid.String())
+		})
 	}
 
 	assertPurgePreviewDeps := func(label string, wantPermits bool, wantDepCount uint32) *PurgePreviewResult {
@@ -778,16 +751,16 @@ func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T)
 	blockedPrev := assertPurgePreviewDeps("global_atom", false, 1)
 	mustPurgeRepo(t, env.svc, repo1, 1, blockedPrev.Preview.DeletionGeneration, blockedPrev.Frontier, ipc.HumanActionUnavailable)
 
-	maintReadTx(t, env.store, func(rx *store.ReadTx) error {
+	opsReadTx(t, env.store, func(rx *store.ReadTx) error {
 		if purged, err := rx.IsRepositoryPurged(repo1Str); err != nil || purged {
 			t.Fatalf("blocked repo1 must not be purged: (%v, %v)", purged, err)
 		}
-		if prop, _, err := revGetCurrentProposal(rx, globalAtomPID); err != nil || prop.Status != model.ProposalStatusPending {
-			t.Fatalf("pending global proposal must be preserved, got (%+v, %v)", prop, err)
+		if row, err := rx.GetProposalByRef(globalAtomPID.String()); err != nil || row.Status != "pending" {
+			t.Fatalf("pending global proposal must be preserved, got (%+v, %v)", row, err)
 		}
 		return nil
 	})
-	rejectProposal(globalAtomPID, "rejected_before_purge")
+	rejectProposal(globalAtomPID)
 
 	pids := []model.RevisionProposalID{
 		submitProcProp(model.GlobalScope(), "Global Proc From R1", atomR1Rev, srcR1.String()),
@@ -799,14 +772,14 @@ func TestMaintenanceRepoDerivedGlobalProposalBlocksRepositoryPurge(t *testing.T)
 	mustPurgeRepo(t, env.svc, repo1, 1, multiPrev.Preview.DeletionGeneration, multiPrev.Frontier, ipc.HumanActionUnavailable)
 
 	for _, pid := range pids {
-		rejectProposal(pid, "cleared")
+		rejectProposal(pid)
 	}
 	cleanPrev := assertPurgePreviewDeps("cleared", true, 0)
 	mustPurgeRepo(t, env.svc, repo1, 1, cleanPrev.Preview.DeletionGeneration, cleanPrev.Frontier, ipc.HumanActionApplied)
 
-	maintReadTx(t, env.store, func(rx *store.ReadTx) error {
-		if prop, _, err := revGetCurrentProposal(rx, r2GlobalPID); err != nil || prop.Status != model.ProposalStatusPending {
-			t.Fatalf("unrelated R2 global proposal must remain pending, got (%+v, %v)", prop, err)
+	opsReadTx(t, env.store, func(rx *store.ReadTx) error {
+		if row, err := rx.GetProposalByRef(r2GlobalPID.String()); err != nil || row.Status != "pending" {
+			t.Fatalf("unrelated R2 global proposal must remain pending, got (%+v, %v)", row, err)
 		}
 		return nil
 	})
@@ -817,14 +790,14 @@ func TestMaintenanceRepoDerivedGlobalSemanticObjectsBlockRepositoryPurge(t *test
 	ctx := context.Background()
 	nowUS := env.nowUS()
 
-	repo1 := opsMustRepoID(t)
+	repo1 := model.NewRepositoryID()
 	opsSeedRepo(t, env.store, repo1, "/workspace/repo-sem", 1, false, false, nowUS)
 
-	atomR1ID, atomR1Rev := opsMustAtomID(t), opsMustRevisionID(t)
+	atomR1ID, atomR1Rev := model.NewAtomID(), model.NewRevisionID()
 	opsSeedAtom(t, env.store, atomR1ID, atomR1Rev, "repository", &repo1, "user_explicit", "r1-base", "base atom", "", nowUS)
 
-	localCoreID, localCoreRev, localSCID := opsMustCoreID(t), opsMustRevisionID(t), opsMustRevisionID(t)
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
+	localCoreID, localCoreRev, localSCID := model.NewCoreMembershipID(), model.NewRevisionID(), model.NewRevisionID()
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		if err := seedCoreMembership(tx, localCoreID, localCoreRev, &repo1, atomR1Rev, localSCID.String(), nowUS); err != nil {
 			return err
 		}
@@ -837,13 +810,13 @@ func TestMaintenanceRepoDerivedGlobalSemanticObjectsBlockRepositoryPurge(t *test
 		t.Fatalf("repo-local core_membership + contract must not block purge, got (%+v, %v)", localPrev, err)
 	}
 
-	globalProcID, globalProcRev, procSCID := opsMustProcID(t), opsMustRevisionID(t), opsMustRevisionID(t)
+	globalProcID, globalProcRev, procSCID := model.NewProcedureID(), model.NewRevisionID(), model.NewRevisionID()
 	opsSeedProcedure(t, env.store, globalProcID, globalProcRev, "global", nil, "active_stable", "Global Proc", "uses r1 atom",
 		fmt.Sprintf(`{"procedure_id":%q,"revision_id":%q,"draft":{"support_revision_refs":[%q]}}`,
 			globalProcID.String(), globalProcRev.String(), atomR1Rev.String()), nowUS)
 
-	globalCoreID, globalCoreRev, globalCoreSCID, standaloneSCID := opsMustCoreID(t), opsMustRevisionID(t), opsMustRevisionID(t), opsMustRevisionID(t)
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
+	globalCoreID, globalCoreRev, globalCoreSCID, standaloneSCID := model.NewCoreMembershipID(), model.NewRevisionID(), model.NewRevisionID(), model.NewRevisionID()
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		if err := seedSupportContract(tx, procSCID.String(), globalProcRev.String(),
 			fmt.Sprintf(`{"successor_revision_or_membership_ref":%q,"support_revision_refs":[%q]}`, globalProcRev.String(), atomR1Rev.String())); err != nil {
 			return err
@@ -851,7 +824,7 @@ func TestMaintenanceRepoDerivedGlobalSemanticObjectsBlockRepositoryPurge(t *test
 		if err := seedCoreMembership(tx, globalCoreID, globalCoreRev, nil, atomR1Rev, globalCoreSCID.String(), nowUS); err != nil {
 			return err
 		}
-		return seedSupportContract(tx, standaloneSCID.String(), opsMustRevisionID(t).String(),
+		return seedSupportContract(tx, standaloneSCID.String(), model.NewRevisionID().String(),
 			fmt.Sprintf(`{"support_revision_refs":[%q]}`, atomR1Rev.String()))
 	})
 
@@ -984,7 +957,7 @@ func TestMaintenanceConfigReloadNoABBADeadlock(t *testing.T) {
 		}
 
 		armed.Store(true)
-		reqID := opsMustRequestID(t)
+		reqID := model.NewRequestID()
 		opsDone := make(chan error, 1)
 		reloadDone := make(chan error, 1)
 		go func() { opsDone <- opFn(svc, reqID, rs.Frontier) }()
@@ -1083,7 +1056,7 @@ func TestMaintenanceConfigReloadNoABBADeadlock(t *testing.T) {
 		}()
 		<-inCommitAudit
 
-		reqID := opsMustRequestID(t)
+		reqID := model.NewRequestID()
 		opsDone := make(chan error, 1)
 		go func() {
 			res, err := svc.EnqueueMaintenanceJob(ctx, MaintenanceJobRequest{
@@ -1122,7 +1095,7 @@ func TestMaintenanceConfigReloadNoABBADeadlock(t *testing.T) {
 		st, mgr, svc, cfgPath, initial := setupFixture(t, nil, nil, nil)
 		defer func() { _ = st.Close() }()
 
-		repoID, wtID := opsMustRepoID(t), opsMustWorktreeID(t)
+		repoID, wtID := model.NewRepositoryID(), model.NewWorktreeID()
 		nowUS := time.Now().UnixMicro()
 		opsSeedRepo(t, st, repoID, "/workspace/stress-repo", 1, false, false, nowUS)
 		opsSeedWorktree(t, st, wtID, repoID, "active", "/workspace/stress-repo", 1, nowUS)
@@ -1142,7 +1115,7 @@ func TestMaintenanceConfigReloadNoABBADeadlock(t *testing.T) {
 			for i := 0; i < iters; i++ {
 				if rs, err := svc.ReadState(ctx); err == nil {
 					_, _ = svc.EnqueueMaintenanceJob(ctx, MaintenanceJobRequest{
-						RequestID: opsMustRequestID(t), ExpectedFrontier: rs.Frontier, JobKind: MaintenanceJobCreateBackup, Actor: "cli_admin",
+						RequestID: model.NewRequestID(), ExpectedFrontier: rs.Frontier, JobKind: MaintenanceJobCreateBackup, Actor: "cli_admin",
 					})
 				}
 			}
@@ -1156,7 +1129,7 @@ func TestMaintenanceConfigReloadNoABBADeadlock(t *testing.T) {
 						action = ipc.RepositoryAccessEnable
 					}
 					_, _ = svc.SetRepositoryAccess(ctx, RepoAccessRequest{
-						RequestID: opsMustRequestID(t), ExpectedFrontier: rs.Frontier, RepositoryID: repoID,
+						RequestID: model.NewRequestID(), ExpectedFrontier: rs.Frontier, RepositoryID: repoID,
 						ExpectedRepositoryRevision: 1, Action: action, Actor: "cli_admin",
 					})
 				}
@@ -1204,34 +1177,34 @@ func TestMaintenanceWakeMemoryRejectsPurgedWorktreeAndTaskClosure(t *testing.T) 
 		wtOnly  bool
 		payload string
 	}{
-		{name: "active_task_ws", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t), taskID: "task:01984000-0000-7000-8000-000000000101"},
-		{name: "purged_wt_atom", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t), purged: true, wtOnly: true},
-		{name: "purged_wt_proc", kind: model.ProposalTargetProcedure, procID: opsMustProcID(t), purged: true, wtOnly: true},
+		{name: "active_task_ws", kind: model.ProposalTargetAtom, atomID: model.NewAtomID(), taskID: "task:01984000-0000-7000-8000-000000000101"},
+		{name: "purged_wt_atom", kind: model.ProposalTargetAtom, atomID: model.NewAtomID(), purged: true, wtOnly: true},
+		{name: "purged_wt_proc", kind: model.ProposalTargetProcedure, procID: model.NewProcedureID(), purged: true, wtOnly: true},
 		{
-			name: "purged_task_ws", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			name: "purged_task_ws", kind: model.ProposalTargetAtom, atomID: model.NewAtomID(),
 			taskID: "task:01984000-0000-7000-8000-000000000102", purged: true,
 		},
 		{
-			name: "purged_task_ep", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			name: "purged_task_ep", kind: model.ProposalTargetAtom, atomID: model.NewAtomID(),
 			taskID: "task:01984000-0000-7000-8000-000000000103", purged: true,
 		},
 		{
-			name: "purged_task_binding", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			name: "purged_task_binding", kind: model.ProposalTargetAtom, atomID: model.NewAtomID(),
 			taskID: "task:01984000-0000-7000-8000-000000000105", purged: true,
 		},
 		{
-			name: "purged_task_payload_repo", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			name: "purged_task_payload_repo", kind: model.ProposalTargetAtom, atomID: model.NewAtomID(),
 			taskID: "task:01984000-0000-7000-8000-000000000106", purged: true,
 			payload: fmt.Sprintf(`{"scope_memberships":[{"repository_instance_id":%q}]}`, repoPurged.String()),
 		},
 		{
-			name: "purged_task_payload_wt", kind: model.ProposalTargetAtom, atomID: opsMustAtomID(t),
+			name: "purged_task_payload_wt", kind: model.ProposalTargetAtom, atomID: model.NewAtomID(),
 			taskID: "task:01984000-0000-7000-8000-000000000107", purged: true,
 			payload: fmt.Sprintf(`{"scope_memberships":[{"worktree_instance_ids":[%q]}]}`, wtPurged.String()),
 		},
 	}
 
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
+	opsWriteTx(t, env.store, func(tx *store.Tx) error {
 		for i, r := range []struct {
 			id  model.RepositoryID
 			wt  model.WorktreeID
@@ -1302,14 +1275,14 @@ func TestMaintenanceWakeMemoryRejectsPurgedWorktreeAndTaskClosure(t *testing.T) 
 					tStr := tc.taskID.String()
 					taskPtr = &tStr
 				}
-				if err := seedScopedAtomRow(tx, tc.atomID, opsMustRevisionID(t), scopeKind, taskPtr, wtPtr,
+				if err := seedScopedAtomRow(tx, tc.atomID, model.NewRevisionID(), scopeKind, taskPtr, wtPtr,
 					"sub-"+tc.name, "text-"+tc.name, "", nowUS); err != nil {
 					return err
 				}
 			} else {
 				objKind, objID = "procedure", tc.procID.String()
 				if err := tx.UpsertProcedure(store.Procedure{
-					RevisionID: opsMustRevisionID(t).String(), ProcedureID: objID, IsCurrent: true,
+					RevisionID: model.NewRevisionID().String(), ProcedureID: objID, IsCurrent: true,
 					ScopeKind: "worktree", WorktreeID: &wPurg, PublicationState: "active_stable",
 					Title: "Proc " + tc.name, Summary: "summary",
 					CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{}`,
@@ -1335,7 +1308,7 @@ func TestMaintenanceWakeMemoryRejectsPurgedWorktreeAndTaskClosure(t *testing.T) 
 			objKind, objID = "procedure", tc.procID.String()
 		}
 		res, err := env.svc.WakeMemory(ctx, WakeMemoryRequest{
-			Target: target, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
+			Target: target, ExpectedFrontier: env.frontier(), RequestID: model.NewRequestID(),
 		})
 		if err != nil {
 			t.Fatalf("%s WakeMemory error: %v", tc.name, err)
@@ -1347,7 +1320,7 @@ func TestMaintenanceWakeMemoryRejectsPurgedWorktreeAndTaskClosure(t *testing.T) 
 		} else if res.Status != ipc.HumanActionApplied {
 			t.Fatalf("%s expected Applied on active task, got %+v", tc.name, res)
 		}
-		maintReadTx(t, env.store, func(rx *store.ReadTx) error {
+		opsReadTx(t, env.store, func(rx *store.ReadTx) error {
 			v, err := rx.GetMemoryVitality(objKind, objID)
 			if err != nil {
 				return err
@@ -1399,11 +1372,11 @@ func TestMaintenancePurgePreviewAndExecuteEnforceSixTableTaskClosureBlockers(t *
 		t.Run(tc.name, func(t *testing.T) {
 			env := newOpsTestEnv(t)
 			nowUS := env.nowUS()
-			tAtomID, tAtomRev := opsMustAtomID(t), opsMustRevisionID(t)
-			gAtomID, gAtomRev := opsMustAtomID(t), opsMustRevisionID(t)
+			tAtomID, tAtomRev := model.NewAtomID(), model.NewRevisionID()
+			gAtomID, gAtomRev := model.NewAtomID(), model.NewRevisionID()
 			tStr, rStr := tc.taskID.String(), tc.repoID.String()
 
-			maintWriteTx(t, env.store, func(tx *store.Tx) error {
+			opsWriteTx(t, env.store, func(tx *store.Tx) error {
 				if err := tx.UpsertRepository(store.Repository{
 					RepositoryID: rStr, RepositoryRevision: 1, ObjectFormat: "sha1",
 					CommonDirDev: 1, CommonDirIno: tc.ino, CurrentPath: tc.path, RecordedAtUS: nowUS, PayloadJSON: `{}`,
@@ -1447,7 +1420,7 @@ func TestMaintenancePurgePreviewAndExecuteEnforceSixTableTaskClosureBlockers(t *
 					t.Fatalf("expected AffectedAtomCount >= 1, got %+v", prev.Preview)
 				}
 				mustPurgeRepo(t, env.svc, tc.repoID, 1, prev.Preview.DeletionGeneration, prev.Frontier, ipc.HumanActionUnavailable)
-				maintReadTx(t, env.store, func(rx *store.ReadTx) error {
+				opsReadTx(t, env.store, func(rx *store.ReadTx) error {
 					if _, err := rx.GetCurrentAtom(tAtomID.String()); err != nil {
 						t.Fatalf("task-scoped support atom was deleted despite blocker: %v", err)
 					}
@@ -1466,7 +1439,7 @@ func TestMaintenancePurgePreviewAndExecuteEnforceSixTableTaskClosureBlockers(t *
 			taskShared := model.TaskID("task:01985000-0000-7000-8000-000000000201")
 			r1Str, r2Str, tStr := repo1.String(), repo2.String(), taskShared.String()
 
-			maintWriteTx(t, env.store, func(tx *store.Tx) error {
+			opsWriteTx(t, env.store, func(tx *store.Tx) error {
 				for i, rid := range []model.RepositoryID{repo1, repo2} {
 					if err := tx.UpsertRepository(store.Repository{
 						RepositoryID: rid.String(), RepositoryRevision: 1, ObjectFormat: "sha1",

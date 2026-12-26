@@ -15,13 +15,6 @@ const (
 	searchCursorBytes = 80 * 1024
 )
 
-var searchContextFieldHints = []KeyLabel{
-	{Key: "phase_kind", Label: "工作阶段"},
-	{Key: "revision_active", Label: "是否当前有效"},
-	{Key: "verifier_state", Label: "验证状态"},
-	{Key: "phase", Label: "阶段名"},
-}
-
 var searchContextFieldsOrder = model.ConstraintFieldOrder()
 
 var searchContextFieldsSet = func() map[string]bool {
@@ -31,6 +24,38 @@ var searchContextFieldsSet = func() map[string]bool {
 	}
 	return m
 }()
+
+var searchOptionAllowed = map[string]map[string]bool{
+	"object_kind": {
+		"evidence_surface": true, "work_episode": true, "semantic_digest": true,
+		"atom_revision": true, "procedure_revision": true, "revision_proposal_revision": true,
+		"core_membership": true, "work_artifact": true,
+	},
+	"answer_shape": {
+		"source_snippet": true, "entity_list": true, "count": true,
+		"timeline": true, "latest": true, "temporal_comparison": true,
+	},
+	"count_unit": {"source_observation": true, "object_revision": true},
+	"source_boundary": {
+		"user": true, "assistant": true, "tool": true, "host": true,
+		"imported": true, "project_policy": true, "objective_evidence": true, "agent_inferred": true,
+	},
+	"statement_role": {
+		"observed_symptom": true, "desired_outcome": true, "hypothesis": true,
+		"disputed_claim": true, "explicit_constraint": true, "other": true,
+	},
+	"temporal_mode":        {"current": true, "any": true},
+	"time_domain":          {"event_time": true, "source_sequence": true, "validity_start": true, "supersession": true},
+	"lifecycle_boundary":   {"active": true, "terminal": true},
+	"capture_completeness": {"complete": true, "partial": true, "opaque": true},
+	"publication": {
+		"active_probationary": true, "active_stable": true, "review_hold": true,
+		"suspended": true, "rolled_back": true, "superseded": true,
+	},
+	"support":   {"valid": true, "revalidation_pending": true, "insufficient": true, "invalidated": true},
+	"authority": {"user_explicit": true, "project_policy": true, "agent_inferred": true},
+	"relation":  {"atom_supports": true, "atom_contradicts": true, "atom_supersedes": true},
+}
 
 var searchTextFields = map[string]bool{
 	"targets": true, "literals": true, "exact_identifiers": true, "context": true,
@@ -87,157 +112,11 @@ var searchStatusLabels = map[ops.RetrievalCompleteness]string{
 	ops.RetrievalUnknown:    "结果未知",
 }
 
-var searchFormData = SearchFormData{
-	Options: map[string]SearchOptionGroup{
-		"object_kind": {
-			Key: "object_kind", Title: "内容类型", BlankLabel: "全部内容",
-			Values: []KeyLabel{
-				{Key: "evidence_surface", Label: "L0 原始对话"},
-				{Key: "work_episode", Label: "L1 工作片段"},
-				{Key: "semantic_digest", Label: "L1 片段摘要"},
-				{Key: "atom_revision", Label: "L2 长期记忆"},
-				{Key: "procedure_revision", Label: "L2 已沉淀方法"},
-				{Key: "revision_proposal_revision", Label: "L2 待确认提案"},
-				{Key: "core_membership", Label: "L3 核心规则"},
-				{Key: "work_artifact", Label: "关联产物"},
-			},
-		},
-		"answer_shape": {
-			Key: "answer_shape", Title: "结果形式", HasDefault: true, DefaultValue: "source_snippet",
-			Values: []KeyLabel{
-				{Key: "source_snippet", Label: "命中片段"},
-				{Key: "entity_list", Label: "条目列表"},
-				{Key: "count", Label: "数量统计"},
-				{Key: "timeline", Label: "时间线"},
-				{Key: "latest", Label: "最新结果"},
-				{Key: "temporal_comparison", Label: "双目标对比"},
-			},
-		},
-		"count_unit": {
-			Key: "count_unit", Title: "计数单位", BlankLabel: "不计数",
-			Values: []KeyLabel{
-				{Key: "source_observation", Label: "对话记录"},
-				{Key: "object_revision", Label: "记忆条目"},
-			},
-		},
-		"source_boundary": {
-			Key: "source_boundary", Title: "来源角色", BlankLabel: "不限",
-			Values: []KeyLabel{
-				{Key: "user", Label: "用户"},
-				{Key: "assistant", Label: "助手"},
-				{Key: "tool", Label: "工具"},
-				{Key: "host", Label: "客户端"},
-				{Key: "imported", Label: "导入"},
-				{Key: "project_policy", Label: "项目策略"},
-				{Key: "objective_evidence", Label: "客观证据"},
-				{Key: "agent_inferred", Label: "模型归纳"},
-			},
-		},
-		"statement_role": {
-			Key: "statement_role", Title: "内容性质", BlankLabel: "不限",
-			Values: []KeyLabel{
-				{Key: "observed_symptom", Label: "遇到的问题"},
-				{Key: "desired_outcome", Label: "期望结果"},
-				{Key: "hypothesis", Label: "假设"},
-				{Key: "disputed_claim", Label: "争议说法"},
-				{Key: "explicit_constraint", Label: "明确约束"},
-				{Key: "other", Label: "其他"},
-			},
-		},
-		"temporal_mode": {
-			Key: "temporal_mode", Title: "版本范围", HasDefault: true, DefaultValue: "any",
-			Values: []KeyLabel{
-				{Key: "current", Label: "仅当前版本"},
-				{Key: "any", Label: "包含历史版本"},
-			},
-		},
-		"time_domain": {
-			Key: "time_domain", Title: "时间依据", BlankLabel: "自动判断",
-			Values: []KeyLabel{
-				{Key: "event_time", Label: "发生时间"},
-				{Key: "source_sequence", Label: "同对话内顺序"},
-				{Key: "validity_start", Label: "生效时间"},
-				{Key: "supersession", Label: "替换时间"},
-			},
-		},
-		"lifecycle_boundary": {
-			Key: "lifecycle_boundary", Title: "有效状态", BlankLabel: "不限",
-			Values: []KeyLabel{
-				{Key: "active", Label: "有效中"},
-				{Key: "terminal", Label: "已结束"},
-			},
-		},
-		"capture_completeness": {
-			Key: "capture_completeness", Title: "记录完整度", BlankLabel: "不限",
-			Values: []KeyLabel{
-				{Key: "complete", Label: "完整"},
-				{Key: "partial", Label: "部分缺失"},
-				{Key: "opaque", Label: "无法解析"},
-			},
-		},
-		"publication": {
-			Key: "publication", Title: "方法状态", BlankLabel: "不限",
-			Values: []KeyLabel{
-				{Key: "active_probationary", Label: "试用中"},
-				{Key: "active_stable", Label: "已稳定"},
-				{Key: "review_hold", Label: "待复核"},
-				{Key: "suspended", Label: "已停用"},
-				{Key: "rolled_back", Label: "已回滚"},
-				{Key: "superseded", Label: "已被替代"},
-			},
-		},
-		"support": {
-			Key: "support", Title: "验证状态", BlankLabel: "不限",
-			Values: []KeyLabel{
-				{Key: "valid", Label: "有效"},
-				{Key: "revalidation_pending", Label: "待复验"},
-				{Key: "insufficient", Label: "依据不足"},
-				{Key: "invalidated", Label: "已失效"},
-			},
-		},
-		"authority": {
-			Key: "authority", Title: "权威来源", BlankLabel: "不限",
-			Values: []KeyLabel{
-				{Key: "user_explicit", Label: "用户明确授权"},
-				{Key: "project_policy", Label: "项目策略"},
-				{Key: "agent_inferred", Label: "模型归纳"},
-			},
-		},
-		"relation": {
-			Key: "relation", Title: "关联关系", BlankLabel: "不限",
-			Values: []KeyLabel{
-				{Key: "atom_supports", Label: "支持关系"},
-				{Key: "atom_contradicts", Label: "冲突关系"},
-				{Key: "atom_supersedes", Label: "替代关系"},
-			},
-		},
-	},
-	ContextFieldHints: searchContextFieldHints,
-}
-
-var searchOptionAllowed = func() map[string]map[string]bool {
-	out := make(map[string]map[string]bool, len(searchFormData.Options))
-	for k, grp := range searchFormData.Options {
-		allowed := make(map[string]bool, len(grp.Values))
-		for _, kl := range grp.Values {
-			allowed[kl.Key] = true
-		}
-		out[k] = allowed
-	}
-	return out
-}()
-
-var searchObjectKindLabels = func() map[string]string {
-	vals := searchFormData.Options["object_kind"].Values
-	out := make(map[string]string, len(vals))
-	for _, kl := range vals {
-		out[kl.Key] = kl.Label
-	}
-	return out
-}()
-
-func buildSearchFormData() SearchFormData {
-	return searchFormData
+type searchReq struct {
+	Text      string            `json:"text"`
+	Selection scopeInput        `json:"selection"`
+	Filters   map[string]string `json:"filters"`
+	After     *string           `json:"after"`
 }
 
 func splitSearchLines(v string) ([]string, error) {
@@ -274,8 +153,7 @@ func parseSearchContextState(raw string) (model.ConstraintState, error) {
 	byField := make(map[string]model.ConstraintValue, len(lines))
 	for _, line := range lines {
 		field, text, ok := strings.Cut(line, "=")
-		field = strings.TrimSpace(field)
-		text = strings.TrimSpace(text)
+		field, text = strings.TrimSpace(field), strings.TrimSpace(text)
 		if !ok || !searchContextFieldsSet[field] || len(text) == 0 || len(text) > 256 {
 			return model.ConstraintState{}, errInvalidInput()
 		}
@@ -294,42 +172,45 @@ func parseSearchContextState(raw string) (model.ConstraintState, error) {
 	bindings := make([]model.ConstraintBinding, 0, len(byField))
 	for _, k := range searchContextFieldsOrder {
 		if val, ok := byField[string(k)]; ok {
-			bindings = append(bindings, model.ConstraintBinding{
-				Field: k,
-				Value: val,
-			})
+			bindings = append(bindings, model.ConstraintBinding{Field: k, Value: val})
 		}
 	}
 	return model.ConstraintState{Bindings: bindings}, nil
 }
 
+func parseUnsignedMicrosStr(raw string) (*int64, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	if len(raw) > 20 || !isASCIIDecimal(raw) {
+		return nil, errInvalidInput()
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 {
+		return nil, errInvalidInput()
+	}
+	return &n, nil
+}
+
 func compileSearchTime(filters map[string]string, shape string) (string, []ops.SearchTemporalQualifier, error) {
 	mode := firstNonEmpty(filters["temporal_mode"], "any")
 	domain := filters["time_domain"]
-	parseOptMicros := func(key string) (*int64, error) {
-		raw, ok := filters[key]
-		if !ok {
-			return nil, nil
-		}
-		return parseSignedMicros(raw)
-	}
-	start, err := parseOptMicros("from_us")
+	start, err := parseUnsignedMicrosStr(filters["from_us"])
 	if err != nil {
 		return "", nil, err
 	}
-	end, err := parseOptMicros("until_us")
+	end, err := parseUnsignedMicrosStr(filters["until_us"])
 	if err != nil {
 		return "", nil, err
 	}
-	at, err := parseOptMicros("as_of_us")
+	at, err := parseUnsignedMicrosStr(filters["as_of_us"])
 	if err != nil {
 		return "", nil, err
 	}
 	source, seqRaw := filters["sequence_source"], filters["sequence"]
 	if source != "" || seqRaw != "" {
 		if source == "" || seqRaw == "" || (domain != "" && domain != "source_sequence") ||
-			start != nil || end != nil || at != nil ||
-			len(seqRaw) > 20 || !isASCIIDecimal(seqRaw) {
+			start != nil || end != nil || at != nil || len(seqRaw) > 20 || !isASCIIDecimal(seqRaw) {
 			return "", nil, errInvalidInput()
 		}
 		seq, err := strconv.ParseUint(seqRaw, 10, 64)
@@ -340,9 +221,7 @@ func compileSearchTime(filters map[string]string, shape string) (string, []ops.S
 			return "", nil, errInvalidInput()
 		}
 		return "sequence", []ops.SearchTemporalQualifier{{
-			Kind:      "source_sequence_at_most",
-			SourceRef: source,
-			Sequence:  &seq,
+			Kind: "source_sequence_at_most", SourceRef: source, Sequence: &seq,
 		}}, nil
 	}
 	if start == nil && end == nil && at == nil {
@@ -357,15 +236,12 @@ func compileSearchTime(filters map[string]string, shape string) (string, []ops.S
 	if domain == "" {
 		domain = "event_time"
 	}
-	if (domain != "event_time" && domain != "validity_start") || shape == "temporal_comparison" ||
-		(start != nil && *start < 0) || (end != nil && *end < 0) || (at != nil && *at < 0) {
+	if (domain != "event_time" && domain != "validity_start") || shape == "temporal_comparison" {
 		return "", nil, errInvalidInput()
 	}
-	measure := "event_time"
-	prefix := "event_time"
+	measure, prefix := "event_time", "event_time"
 	if domain == "validity_start" {
-		measure = "validity"
-		prefix = "validity_starts"
+		measure, prefix = "validity", "validity_starts"
 	}
 	if at != nil {
 		if start != nil || end != nil {
@@ -377,11 +253,7 @@ func compileSearchTime(filters map[string]string, shape string) (string, []ops.S
 		if *start >= *end {
 			return "", nil, errInvalidInput()
 		}
-		return "interval", []ops.SearchTemporalQualifier{{
-			Kind:    measure + "_interval",
-			StartUS: start,
-			EndUS:   end,
-		}}, nil
+		return "interval", []ops.SearchTemporalQualifier{{Kind: measure + "_interval", StartUS: start, EndUS: end}}, nil
 	}
 	if start != nil {
 		return "after", []ops.SearchTemporalQualifier{{Kind: prefix + "_after", AtUS: start}}, nil
@@ -389,46 +261,26 @@ func compileSearchTime(filters map[string]string, shape string) (string, []ops.S
 	return "before", []ops.SearchTemporalQualifier{{Kind: prefix + "_before", AtUS: end}}, nil
 }
 
-func compileSearchRequest(body map[string]any) (ops.HumanSearchRequest, error) {
-	if !hasExactKeys(body, "text", "selection", "filters", "after") {
+func compileSearchRequest(req searchReq) (ops.HumanSearchRequest, error) {
+	if err := req.Selection.validate(false); err != nil || req.Selection.Kind == "unassigned" {
 		return ops.HumanSearchRequest{}, errInvalidInput()
 	}
-	sel, err := normalizeScopeInput(body["selection"], false)
-	if err != nil || sel.Kind == "unassigned" {
-		return ops.HumanSearchRequest{}, errInvalidInput()
+	filters := req.Filters
+	if filters == nil {
+		filters = map[string]string{}
 	}
-	text, ok := body["text"].(string)
-	if !ok {
-		return ops.HumanSearchRequest{}, errInvalidInput()
-	}
-	filtersRaw, ok := body["filters"].(map[string]any)
-	if !ok {
-		return ops.HumanSearchRequest{}, errInvalidInput()
-	}
-	filters := make(map[string]string, len(filtersRaw))
-	for k, v := range filtersRaw {
+	for k, sv := range filters {
 		allowedVals, isOpt := searchOptionAllowed[k]
-		if !isOpt && !searchTextFields[k] {
+		if (!isOpt && !searchTextFields[k]) || sv == "" || len(sv) > 8192 || (isOpt && !allowedVals[sv]) {
 			return ops.HumanSearchRequest{}, errInvalidInput()
 		}
-		sv, ok := v.(string)
-		if !ok || sv == "" || len(sv) > 8192 {
-			return ops.HumanSearchRequest{}, errInvalidInput()
-		}
-		if isOpt && !allowedVals[sv] {
-			return ops.HumanSearchRequest{}, errInvalidInput()
-		}
-		filters[k] = sv
 	}
-	var afterPtr *string
-	if body["after"] != nil {
-		afterStr, ok := body["after"].(string)
-		if !ok || len(afterStr) < 56 || len(afterStr) > searchCursorBytes || len(afterStr)%2 != 0 || !isLowerHex(afterStr) {
+	if req.After != nil {
+		a := *req.After
+		if len(a) < 56 || len(a) > searchCursorBytes || len(a)%2 != 0 || !isLowerHex(a) {
 			return ops.HumanSearchRequest{}, errInvalidInput()
 		}
-		afterPtr = &afterStr
 	}
-
 	targets, err := splitSearchLines(filters["targets"])
 	if err != nil {
 		return ops.HumanSearchRequest{}, err
@@ -450,7 +302,7 @@ func compileSearchRequest(body map[string]any) (ops.HumanSearchRequest, error) {
 		return ops.HumanSearchRequest{}, err
 	}
 
-	text = strings.TrimSpace(text)
+	text := strings.TrimSpace(req.Text)
 	var textParts []string
 	if text != "" {
 		textParts = append(textParts, text)
@@ -465,10 +317,7 @@ func compileSearchRequest(body map[string]any) (ops.HumanSearchRequest, error) {
 		return ops.HumanSearchRequest{}, errInvalidInput()
 	}
 
-	shape := filters["answer_shape"]
-	if shape == "" {
-		shape = "source_snippet"
-	}
+	shape := firstNonEmpty(filters["answer_shape"], "source_snippet")
 	temporalMode, temporalQualifiers, err := compileSearchTime(filters, shape)
 	if err != nil {
 		return ops.HumanSearchRequest{}, err
@@ -481,7 +330,6 @@ func compileSearchRequest(body map[string]any) (ops.HumanSearchRequest, error) {
 		(len(targets) != 2 || len(temporalQualifiers) != 1 || temporalQualifiers[0].Kind != "order_by") {
 		return ops.HumanSearchRequest{}, errInvalidInput()
 	}
-
 	if filters["previous_context"] != "" && filters["context"] == "" {
 		return ops.HumanSearchRequest{}, errInvalidInput()
 	}
@@ -548,36 +396,35 @@ func compileSearchRequest(body map[string]any) (ops.HumanSearchRequest, error) {
 
 	return ops.HumanSearchRequest{
 		Text:      combined,
-		Selection: sel.toGovSelection(),
+		Selection: req.Selection.toOpsSelection(),
 		Facets:    facets,
 		Limit:     searchHitLimit,
-		Paging: &ops.HumanSearchPaging{
-			Limit: searchPageSize,
-			After: afterPtr,
-		},
+		Paging:    &ops.HumanSearchPaging{Limit: searchPageSize, After: req.After},
 	}, nil
 }
 
-func buildSearchCitation(hit ops.HumanSearchHit) *SearchCitationLink {
-	if hit.RowVariant == ops.SearchVariantEvidenceSurface {
-		return &SearchCitationLink{
-			Object:   hit.SourceRef,
-			Revision: hit.SourceRef,
-			Kind:     "source_observation",
-		}
-	}
-	if hit.ObjectKind != nil && isOpenableKind(*hit.ObjectKind) {
-		return &SearchCitationLink{
-			Object:   hit.SourceRef,
-			Revision: hit.CandidateID,
-			Kind:     *hit.ObjectKind,
-		}
-	}
-	return nil
+type searchCitation struct {
+	Object   string `json:"object"`
+	Revision string `json:"revision"`
+	Kind     string `json:"kind"`
 }
 
-func (s *Server) handleSearch(ctx context.Context, payload map[string]any) (any, error) {
-	req, err := compileSearchRequest(payload)
+type searchHit struct {
+	CandidateID  string          `json:"candidate_id"`
+	SourceRef    string          `json:"source_ref"`
+	ObjectKind   string          `json:"object_kind"`
+	CleanedBadge string          `json:"cleaned_badge,omitempty"`
+	HasCandidate bool            `json:"has_candidate"`
+	SnippetText  string          `json:"snippet_text,omitempty"`
+	Citation     *searchCitation `json:"citation,omitempty"`
+}
+
+func (s *Server) handleSearch(ctx context.Context, raw []byte) (any, error) {
+	reqBody, err := decodeStrictStruct[searchReq](raw)
+	if err != nil {
+		return nil, err
+	}
+	req, err := compileSearchRequest(reqBody)
 	if err != nil {
 		return nil, err
 	}
@@ -593,17 +440,16 @@ func (s *Server) handleSearch(ctx context.Context, payload map[string]any) (any,
 	for _, c := range page.Result.Candidates {
 		candsByID[c.CandidateID] = c
 	}
-
-	messages := make([]KeyLabel, 0, len(page.Result.DegradedReasons))
+	type msgItem struct {
+		Key   string `json:"key"`
+		Label string `json:"label"`
+	}
+	messages := make([]msgItem, 0, len(page.Result.DegradedReasons))
 	for _, key := range page.Result.DegradedReasons {
-		lbl := searchWarnings[key]
-		if lbl == "" {
-			lbl = key
-		}
-		messages = append(messages, KeyLabel{Key: key, Label: lbl})
+		messages = append(messages, msgItem{Key: key, Label: firstNonEmpty(searchWarnings[key], key)})
 	}
 
-	hits := make([]SearchHitView, 0, len(page.HitWindow))
+	hits := make([]searchHit, 0, len(page.HitWindow))
 	for _, h := range page.HitWindow {
 		objKind := ""
 		if h.ObjectKind != nil {
@@ -611,70 +457,44 @@ func (s *Server) handleSearch(ctx context.Context, payload map[string]any) (any,
 		} else if h.RowVariant == ops.SearchVariantEvidenceSurface {
 			objKind = "evidence_surface"
 		}
-		layer := MemoryLayer(objKind, "")
-		pillLabel := searchObjectKindLabels[objKind]
-		if pillLabel == "" {
-			pillLabel = TranslateEnum(objKind)
-		}
-		if layer != nil {
-			pillLabel = strings.TrimPrefix(pillLabel, layer.Code+" ")
-		}
-
 		cand, hasCand := candsByID[h.CandidateID]
-		cleanedBadge := ""
-		snippetText := ""
+		cleanedBadge, snippetText := "", ""
 		if hasCand {
 			if h.RowVariant == ops.SearchVariantEvidenceSurface {
-				turn := ParseHumanJSONL(cand.Text, true)
-				snippetText = turn.Text
+				snippetText = ParseHumanJSONL(cand.Text, true).Text
 			} else {
 				cleanedBadge, snippetText = CleanSearchHit(cand.Text)
 			}
 		}
-
-		citLabel := "查看详情"
+		var cit *searchCitation
 		if h.RowVariant == ops.SearchVariantEvidenceSurface {
-			citLabel = "查看原对话"
+			cit = &searchCitation{Object: h.SourceRef, Revision: h.SourceRef, Kind: "source_observation"}
+		} else if h.ObjectKind != nil && isOpenableKind(*h.ObjectKind) {
+			cit = &searchCitation{Object: h.SourceRef, Revision: h.CandidateID, Kind: *h.ObjectKind}
 		}
-
-		hits = append(hits, SearchHitView{
-			CandidateID:   h.CandidateID,
-			SourceRef:     h.SourceRef,
-			Layer:         layer,
-			PillLabel:     pillLabel,
-			CleanedBadge:  cleanedBadge,
-			HasCandidate:  hasCand,
-			SnippetText:   snippetText,
-			CitationLabel: citLabel,
-			Citation:      buildSearchCitation(h),
+		hits = append(hits, searchHit{
+			CandidateID:  h.CandidateID,
+			SourceRef:    h.SourceRef,
+			ObjectKind:   objKind,
+			CleanedBadge: cleanedBadge,
+			HasCandidate: hasCand,
+			SnippetText:  snippetText,
+			Citation:     cit,
 		})
 	}
 
-	vm := SearchResultsData{
-		Messages:   messages,
-		Status:     string(page.Result.Completeness),
-		Hits:       hits,
-		Projection: strconv.FormatUint(page.Result.ProjectionFrontier, 10),
-		Authority:  strconv.FormatUint(page.Result.AuthoritativeFrontier, 10),
-	}
-	htmlStr, err := s.renderTemplate("search_results.html", vm)
-	if err != nil {
-		return nil, err
-	}
-
-	var nextCur any
-	if page.HitPage != nil && page.HitPage.NextCursor != nil {
-		nextCur = *page.HitPage.NextCursor
-	}
-	statusLabel := searchStatusLabels[page.Result.Completeness]
-	if statusLabel == "" {
-		statusLabel = string(page.Result.Completeness)
+	var nextCur *string
+	if page.HitPage != nil {
+		nextCur = page.HitPage.NextCursor
 	}
 	return map[string]any{
-		"html":        htmlStr,
-		"count":       len(hits),
-		"status":      statusLabel,
-		"frontier":    strconv.FormatUint(page.Result.AuthoritativeFrontier, 10),
-		"next_cursor": nextCur,
+		"status":              string(page.Result.Completeness),
+		"status_label":        firstNonEmpty(searchStatusLabels[page.Result.Completeness], string(page.Result.Completeness)),
+		"messages":            messages,
+		"hits":                hits,
+		"count":               len(hits),
+		"frontier":            strconv.FormatUint(page.Result.AuthoritativeFrontier, 10),
+		"projection_frontier": strconv.FormatUint(page.Result.ProjectionFrontier, 10),
+		"next_cursor":         nextCur,
 	}, nil
 }

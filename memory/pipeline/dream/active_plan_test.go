@@ -633,8 +633,8 @@ func TestStage2_RejectedSuppressionKey_NoResurrection(t *testing.T) {
 	propsRun1 := h.allCurrentProposals()
 	h.clk.Advance(time.Minute)
 	for _, p := range propsRun1 {
-		if res, err := reviewSvc.ReviseProposalStatus(ctx, governance.ReviseProposalStatusRequest{
-			ProposalID: p.ProposalID, NextStatus: model.ProposalStatusRejected, ReviewReason: strRef("manual_review:keep_existing"),
+		if res, err := reviewSvc.DisposeProposal(ctx, governance.DisposeProposalReq{
+			RequestID: model.NewRequestID(), ProposalID: p.ProposalID, ExpectedRevisionID: p.ProposalRevisionID,
 		}); err != nil || res.Status != governance.ReviewStatusApplied {
 			t.Fatalf("reject %s: res=%+v err=%v", p.ProposalID, res, err)
 		}
@@ -684,7 +684,6 @@ func TestStage2_RejectedSuppressionKey_NoResurrection(t *testing.T) {
 	}
 
 	hMerge := newDreamHarness(t)
-	reviewMerge := governance.NewReviewService(hMerge.st, governance.WithReviewClock(hMerge.clk.Now))
 	tM, scopeM := hMerge.clk.NowUS()-int64(2*time.Hour/time.Microsecond), hMerge.repoScope()
 	obsM1 := hMerge.seedObservation(hMerge.repoID, "s-m1", "Rate limiter burst 120 and refill 30 in limiter.go",
 		tM, model.SourceRoleTool, model.ContentTrustObserved, "")
@@ -713,11 +712,7 @@ func TestStage2_RejectedSuppressionKey_NoResurrection(t *testing.T) {
 	}
 	mProps1 := hMerge.allCurrentProposals()
 	hMerge.clk.Advance(time.Minute)
-	if res, err := reviewMerge.ReviseProposalStatus(ctx, governance.ReviseProposalStatusRequest{
-		ProposalID: mProps1[0].ProposalID, NextStatus: model.ProposalStatusRejected, ReviewReason: strRef("manual_review:keep_separate"),
-	}); err != nil || res.Status != governance.ReviewStatusApplied {
-		t.Fatalf("reject merge proposal: res=%+v err=%v", res, err)
-	}
+	markProposalStatus(t, hMerge.st, mProps1[0], model.ProposalStatusRejected, nil, hMerge.clk.NowUS())
 	hMerge.clk.Advance(time.Minute)
 	hMerge.seedDigest(hMerge.repoID, "Rate limiter burst 120 and refill 30 check in limiter.go", "rechecked limiter.go",
 		[]string{obsM2.ObsID.String()}, hMerge.clk.NowUS()-500, model.DigestStatusLLMEnriched)
@@ -817,13 +812,8 @@ func TestStage2_AcceptedAndDeferredFingerprint_Suppressed(t *testing.T) {
 	} {
 		hh, oNew, _, prop := seedSingleActive(t, tc.tag, "feature_"+tc.tag, "legacy",
 			"Legacy mode "+tc.tag+" is active in flags.go.", "Removed legacy mode "+tc.tag+" in flags.go.", llm.DreamActiveDeprecate)
-		revSvc := governance.NewReviewService(hh.st, governance.WithReviewClock(hh.clk.Now))
 		hh.clk.Advance(time.Minute)
-		if res, err := revSvc.ReviseProposalStatus(ctx, governance.ReviseProposalStatusRequest{
-			ProposalID: prop.ProposalID, NextStatus: tc.nextStatus, WaitingOn: tc.waiting, ReviewReason: strRef("manual_review:" + tc.tag),
-		}); err != nil || res.Status != governance.ReviewStatusApplied {
-			t.Fatalf("%s revise status: res=%+v err=%v", tc.tag, res, err)
-		}
+		markProposalStatus(t, hh.st, prop, tc.nextStatus, tc.waiting, hh.clk.NowUS())
 		hh.clk.Advance(time.Minute)
 		hh.seedDigest(hh.repoID, "Legacy mode "+tc.tag+" recheck in flags.go", "checked flags.go",
 			[]string{oNew.ObsID.String()}, hh.clk.NowUS()-500, model.DigestStatusLLMEnriched)
@@ -1118,4 +1108,27 @@ func TestExecute_TerminalAndDeferredUpdatedSeqPreventsSelfRetrigger(t *testing.T
 			t.Fatal(err)
 		}
 	})
+}
+
+func markProposalStatus(
+	t *testing.T, st *store.Store, prop model.RevisionProposal,
+	nextStatus model.ProposalStatus, waiting []model.ProposalWaitingOn, nowUS int64,
+) {
+	t.Helper()
+	next := prop
+	next.ProposalRevisionID = model.NewRevisionID()
+	next.Status = nextStatus
+	if waiting == nil {
+		waiting = []model.ProposalWaitingOn{}
+	}
+	next.WaitingOn = waiting
+	row, err := store.ProposalRowFromModel(next, nil, true, nowUS)
+	if err != nil {
+		t.Fatalf("ProposalRowFromModel: %v", err)
+	}
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		return tx.UpsertProposal(row)
+	}); err != nil {
+		t.Fatalf("markProposalStatus(%s -> %s): %v", prop.ProposalID, nextStatus, err)
+	}
 }

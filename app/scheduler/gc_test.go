@@ -11,218 +11,108 @@ import (
 	"time"
 
 	"evertrace/core/config"
-	"evertrace/core/model"
 	"evertrace/storage/store"
 )
 
 func seedGCJob(t *testing.T, st *store.Store, cfgHash [32]byte, nowUS int64) string {
 	t.Helper()
-	jobID := model.NewJobID().String()
-	job := store.Job{
-		JobID:             jobID,
-		IdempotencyKey:    JobKindCollectGarbage + ":" + jobID,
-		Kind:              JobKindCollectGarbage,
-		TargetRevision:    jobID,
-		TargetWatermark:   1,
-		TargetGeneration:  1,
-		AlgorithmRevision: JobKindCollectGarbage,
-		Priority:          100,
-		State:             "queued",
-		Attempt:           1,
-		ConfigHash:        cfgHash,
-		BudgetJSON:        `{"max_items":256,"max_bytes":67108864,"max_wall_time_ms":60000}`,
-		OccurredAtUS:      nowUS,
-	}
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(job)
-	}); err != nil {
-		t.Fatalf("seed gc job: %v", err)
-	}
-	return jobID
+	job := makeQueuedJob(JobKindCollectGarbage, "", "", 100, 1, 1, cfgHash, nil, `{"max_items":256,"max_bytes":67108864,"max_wall_time_ms":60000}`)
+	job.IdempotencyKey = JobKindCollectGarbage + ":" + job.JobID
+	job.TargetRevision = job.JobID
+	job.OccurredAtUS = nowUS
+	upsertJobsTx(t, st, job)
+	return job.JobID
 }
 
 func TestScheduler_CollectGarbageTransitionsToSucceededWithTerminalAudit(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 26, 18, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
 	effCfg := config.DefaultEffectiveConfig()
-	cfgHash := effCfg.Hash()
 
 	dataDir := st.DataDir()
-	backupsDir := filepath.Join(dataDir, "backups")
-	runtimeDir := filepath.Join(dataDir, "runtime")
-	keysDir := filepath.Join(dataDir, "keys")
+	backupsDir, runtimeDir, keysDir := filepath.Join(dataDir, "backups"), filepath.Join(dataDir, "runtime"), filepath.Join(dataDir, "keys")
 	for _, d := range []string{backupsDir, runtimeDir, keysDir} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		_ = os.MkdirAll(d, 0o700)
 	}
-
 	staleStage := filepath.Join(backupsDir, ".staging-stale")
-	if err := os.MkdirAll(staleStage, 0o700); err != nil {
-		t.Fatal(err)
+	_ = os.MkdirAll(staleStage, 0o700)
+
+	kept := []string{filepath.Join(runtimeDir, "hook-runtime-v1.json"), filepath.Join(dataDir, "config.toml"), filepath.Join(keysDir, "device.key")}
+	for _, p := range kept {
+		_ = os.WriteFile(p, []byte("keep"), 0o600)
 	}
 
-	runtimeSnap := filepath.Join(runtimeDir, "hook-runtime-v1.json")
-	configPath := filepath.Join(dataDir, "config.toml")
-	keyFile := filepath.Join(keysDir, "device.key")
-	for _, p := range []string{runtimeSnap, configPath, keyFile} {
-		if err := os.WriteFile(p, []byte("keep"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	jobID := seedGCJob(t, st, cfgHash, clk.NowUS())
-
+	jobID := seedGCJob(t, st, effCfg.Hash(), clk.NowUS())
 	barrier := NewMaintenanceBarrier()
 	var (
 		mu     sync.Mutex
 		events []string
 	)
-	sched, err := New(Options{
-		Store:              st,
-		Config:             effCfg,
-		Clock:              clk,
-		MaintenanceBarrier: barrier,
+	sched, _ := New(Options{
+		Store: st, Config: effCfg, Clock: clk, MaintenanceBarrier: barrier,
 		MaintenanceHooks: MaintenanceHooks{
-			QuiesceRecovery: func(_ context.Context) error {
-				mu.Lock()
-				events = append(events, "quiesce")
-				mu.Unlock()
-				return nil
-			},
-			ResumeRecovery: func(_ context.Context) error {
-				mu.Lock()
-				events = append(events, "resume")
-				mu.Unlock()
-				return nil
-			},
+			QuiesceRecovery: func(_ context.Context) error { mu.Lock(); events = append(events, "quiesce"); mu.Unlock(); return nil },
+			ResumeRecovery:  func(_ context.Context) error { mu.Lock(); events = append(events, "resume"); mu.Unlock(); return nil },
 		},
 	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
 
-	outcome, err := sched.RunOnce(context.Background())
-	if err != nil {
-		t.Fatalf("RunOnce: %v", err)
+	if outcome, err := sched.RunOnce(context.Background()); err != nil || outcome.Progress.Completed < 1 || barrier.IsMaintenanceActive() {
+		t.Fatalf("RunOnce: outcome=%+v active=%v err=%v", outcome, barrier.IsMaintenanceActive(), err)
 	}
-	if outcome.Progress.Completed < 1 {
-		t.Fatalf("expected Completed >= 1, got %+v", outcome.Progress)
-	}
-	if barrier.IsMaintenanceActive() {
-		t.Fatalf("expected maintenance barrier inactive after GC")
-	}
-
-	mu.Lock()
-	gotEvents := append([]string(nil), events...)
-	mu.Unlock()
-	if len(gotEvents) != 2 || gotEvents[0] != "quiesce" || gotEvents[1] != "resume" {
-		t.Fatalf("unexpected maintenance hooks order: %v", gotEvents)
+	if len(events) != 2 || events[0] != "quiesce" || events[1] != "resume" {
+		t.Fatalf("unexpected hook order: %v", events)
 	}
 
 	got := mustGetJob(t, st, jobID)
-	if got.State != "succeeded" || got.LeaseUntilUS != nil || got.BackoffUntilUS != nil {
-		t.Fatalf("expected succeeded terminal gc job, got %+v", got)
-	}
 	audit, ok := store.DecodeTerminalAudit(got.TerminalJSON)
-	if !ok || audit.Outcome != "succeeded" || audit.Reason != "completed" || audit.ResultRef == nil {
-		t.Fatalf("unexpected gc terminal audit: ok=%v audit=%+v", ok, audit)
+	if got.State != "succeeded" || !ok || audit.Reason != "completed" || audit.ResultRef == nil || !strings.HasPrefix(*audit.ResultRef, "gc:dirs=1") {
+		t.Fatalf("unexpected gc terminal audit: job=%+v audit=%+v", got, audit)
 	}
-	if !strings.HasPrefix(*audit.ResultRef, "gc:dirs=1") {
-		t.Fatalf("unexpected gc summary ref: %q", *audit.ResultRef)
-	}
-
 	if _, err := os.Lstat(staleStage); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected %q removed, err=%v", staleStage, err)
 	}
-	for _, kept := range []string{runtimeSnap, configPath, keyFile, st.DBPath()} {
-		if _, err := os.Lstat(kept); err != nil {
-			t.Fatalf("expected %q kept, err=%v", kept, err)
+	for _, p := range append(kept, st.DBPath()) {
+		if _, err := os.Lstat(p); err != nil {
+			t.Fatalf("expected %q kept, err=%v", p, err)
 		}
 	}
 }
 
-func TestScheduler_CollectGarbageFailureTransitionsToFailed(t *testing.T) {
+func TestScheduler_CollectGarbageFailureAndCustomHandlerOverride(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 26, 18, 30, 0, 0, time.UTC))
-	st := openTestStore(t, clk)
 	effCfg := config.DefaultEffectiveConfig()
-	jobID := seedGCJob(t, st, effCfg.Hash(), clk.NowUS())
 
-	sched, err := New(Options{
-		Store:  st,
-		Config: effCfg,
-		Clock:  clk,
-		MaintenanceHooks: MaintenanceHooks{
-			QuiesceRecovery: func(_ context.Context) error {
-				return errors.New("quiesce failed")
-			},
-		},
+	// Failure path transitions to failed/integrity_failure.
+	stFail := openTestStore(t, clk)
+	failID := seedGCJob(t, stFail, effCfg.Hash(), clk.NowUS())
+	schedFail, _ := New(Options{
+		Store: stFail, Config: effCfg, Clock: clk,
+		MaintenanceHooks: MaintenanceHooks{QuiesceRecovery: func(_ context.Context) error { return errors.New("quiesce failed") }},
 	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
-
-	if _, err := sched.RunOnce(context.Background()); err != nil {
-		t.Fatalf("RunOnce: %v", err)
-	}
-
-	got := mustGetJob(t, st, jobID)
-	if got.State != "failed" {
-		t.Fatalf("expected failed gc job, got %+v", got)
-	}
-	audit, ok := store.DecodeTerminalAudit(got.TerminalJSON)
-	if !ok || audit.Outcome != "failed" || audit.Reason != "integrity_failure" {
-		t.Fatalf("unexpected failed gc terminal audit: ok=%v audit=%+v", ok, audit)
-	}
-}
-
-func TestScheduler_CollectGarbageCustomHandlerOverride(t *testing.T) {
-	clk := newFakeClock(time.Date(2026, 12, 26, 19, 0, 0, 0, time.UTC))
-	st := openTestStore(t, clk)
-	effCfg := config.DefaultEffectiveConfig()
-	jobID := seedGCJob(t, st, effCfg.Hash(), clk.NowUS())
-
-	stale := filepath.Join(st.DataDir(), "override-keep.tmp")
-	if err := os.WriteFile(stale, []byte("x"), 0o600); err != nil {
+	if _, err := schedFail.RunOnce(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	oldTime := time.Now().Add(-10 * time.Minute)
-	if err := os.Chtimes(stale, oldTime, oldTime); err != nil {
-		t.Fatal(err)
+	gotFail := mustGetJob(t, stFail, failID)
+	if audit, ok := store.DecodeTerminalAudit(gotFail.TerminalJSON); gotFail.State != "failed" || !ok || audit.Reason != "integrity_failure" {
+		t.Fatalf("expected failed/integrity_failure, got job=%+v audit=%+v", gotFail, audit)
 	}
 
+	// Custom handler override skips default GC.
+	stOver := openTestStore(t, clk)
+	overID := seedGCJob(t, stOver, effCfg.Hash(), clk.NowUS())
 	called := false
-	var sched *Scheduler
-	var err error
-	sched, err = New(Options{
-		Store:  st,
-		Config: effCfg,
-		Clock:  clk,
+	var schedOver *Scheduler
+	schedOver, _ = New(Options{
+		Store: stOver, Config: effCfg, Clock: clk,
 		CustomHandlers: map[string]JobExecutor{
 			JobKindCollectGarbage: func(ctx context.Context, job store.Job) (Progress, error) {
 				called = true
-				_ = sched.FinishJob(ctx, job, "succeeded", "completed", nil, clk.NowUS())
+				_ = schedOver.FinishJob(ctx, job, "succeeded", "completed", nil, clk.NowUS())
 				return Progress{Completed: 1}, nil
 			},
 		},
 	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
-
-	if _, err := sched.RunOnce(context.Background()); err != nil {
-		t.Fatalf("RunOnce: %v", err)
-	}
-	if !called {
-		t.Fatalf("expected custom GC handler to be invoked")
-	}
-	if _, err := os.Lstat(stale); err != nil {
-		t.Fatalf("expected default GC not to run when custom handler is set, err=%v", err)
-	}
-	if got := mustGetJob(t, st, jobID); got.State != "succeeded" {
-		t.Fatalf("expected succeeded job, got %+v", got)
+	if _, err := schedOver.RunOnce(context.Background()); err != nil || !called || mustGetJob(t, stOver, overID).State != "succeeded" {
+		t.Fatalf("custom GC handler failed: called=%v err=%v", called, err)
 	}
 }

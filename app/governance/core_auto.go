@@ -23,13 +23,11 @@ type revCoreAutoAuditPayload struct {
 	ReviewerIdentity   string `json:"reviewer_identity"`
 }
 
-type revCoreAutoNoopRollback struct {
+type revCoreAutoResult struct {
 	resultRef     string
 	terminalState string
 	reason        string
 }
-
-func (e *revCoreAutoNoopRollback) Error() string { return "governance: core auto noop rollback" }
 
 func revLoadProposalByRevision(r store.Reader, revID model.RevisionID) (*model.RevisionProposal, int64, bool, error) {
 	g, ok := govStoreReader(r)
@@ -79,7 +77,7 @@ func revSyncCoreMembershipSearchDoc(
 	return tx.UpsertRevisionSearchDoc(store.SearchDoc{
 		DocID:                 memberRevID.String(),
 		RowVariant:            "object",
-		CandidateID:           opsPtr(memberRevID.String()),
+		CandidateID:           ptr(memberRevID.String()),
 		SourceRef:             &srcRef,
 		ObjectKind:            &objKind,
 		Currentness:           &cur,
@@ -130,25 +128,25 @@ func (s *ReviewService) ExecuteCoreAutomaticJob(
 
 	requestID := "core_auto:" + job.JobID
 	fail := func(r string) error {
-		return &revCoreAutoNoopRollback{
+		return &noopRollback[revCoreAutoResult]{val: revCoreAutoResult{
 			resultRef:     job.TargetRevision,
 			terminalState: "failed",
 			reason:        r,
-		}
+		}}
 	}
 
 	txErr := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if existing, aErr := revFindAuditByRequestID(tx, requestID); aErr == nil && existing != nil {
+		if existing, aErr := tx.GetGovernanceAuditByRequestID(requestID); aErr == nil && existing != nil {
 			ref := job.TargetRevision
 			var saved revCoreAutoAuditPayload
 			if codec.UnmarshalStrict([]byte(existing.PayloadJSON), &saved) == nil && saved.AcceptedRevRef != "" {
 				ref = saved.AcceptedRevRef
 			}
-			return &revCoreAutoNoopRollback{
+			return &noopRollback[revCoreAutoResult]{val: revCoreAutoResult{
 				resultRef:     ref,
 				terminalState: "succeeded",
 				reason:        "already_applied",
-			}
+			}}
 		} else if aErr != nil && !errors.Is(aErr, store.ErrNotFound) {
 			return aErr
 		}
@@ -177,11 +175,11 @@ func (s *ReviewService) ExecuteCoreAutomaticJob(
 			return cErr
 		}
 		if !curProp.Status.IsOpen() {
-			return &revCoreAutoNoopRollback{
+			return &noopRollback[revCoreAutoResult]{val: revCoreAutoResult{
 				resultRef:     curProp.ProposalRevisionID.String(),
 				terminalState: "succeeded",
 				reason:        "already_resolved",
-			}
+			}}
 		}
 		if curProp.ProposalRevisionID != targetProp.ProposalRevisionID {
 			return fail("optimistic_conflict")
@@ -384,7 +382,7 @@ func (s *ReviewService) ExecuteCoreAutomaticJob(
 			"core_auto_accept",
 			string(curProp.TargetKind),
 			curProp.ProposalID.String(),
-			&view.ConfirmationDigest,
+			nil,
 			nowUS,
 			auditPayload,
 		); err != nil {
@@ -396,9 +394,9 @@ func (s *ReviewService) ExecuteCoreAutomaticJob(
 		reason = "completed"
 		return nil
 	})
-	var noop *revCoreAutoNoopRollback
+	var noop *noopRollback[revCoreAutoResult]
 	if errors.As(txErr, &noop) {
-		return noop.resultRef, noop.terminalState, noop.reason, nil
+		return noop.val.resultRef, noop.val.terminalState, noop.val.reason, nil
 	}
 	if txErr != nil {
 		return "", "", "", txErr

@@ -222,7 +222,7 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 			return denyOut, nil
 		}
 
-		if ev, err := revFindAuditByRequestID(tx, req.RequestID.String()); err != nil && !errors.Is(err, store.ErrNotFound) {
+		if ev, err := tx.GetGovernanceAuditByRequestID(req.RequestID.String()); err != nil && !errors.Is(err, store.ErrNotFound) {
 			return nil, err
 		} else if ev != nil {
 			var saved revMCPOrganizeAuditPayload
@@ -241,7 +241,7 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 				if rErr != nil {
 					return nil, rErr
 				}
-				return nil, &revMCPNoopRollback{out: replayed}
+				return nil, &noopRollback[*MCPActionOutcome]{val: replayed}
 			}
 			return revMCPErrorOutcome("conflict", scopeLabel, "idempotency_conflict"), nil
 		}
@@ -285,8 +285,8 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 			return invalidOrg("invalid_proposal"), nil
 		}
 		if sub.Kind != SubmitOutcomeRevision || sub.Proposal == nil {
-			return nil, &revMCPNoopRollback{
-				out: &MCPActionOutcome{
+			return nil, &noopRollback[*MCPActionOutcome]{
+				val: &MCPActionOutcome{
 					Status:       "ok",
 					Scope:        scopeLabel,
 					Freshness:    "current",
@@ -344,8 +344,8 @@ func (s *ReviewService) MCPOrganize(ctx context.Context, req MCPOrganizeRequest)
 			ScopeLabel:         scopeLabel,
 			RequestDigest:      reqDigest,
 		}
-		auditID, _, err := revRecordAudit(
-			tx, req.RequestID.String(), "mcp_client", "mcp_organize",
+		auditID, _, err := tx.RecordGovernanceAudit(
+			req.RequestID.String(), "mcp_client", "mcp_organize",
 			string(targetKind), propID, nil, nowUS, auditPayload,
 		)
 		if err != nil {
