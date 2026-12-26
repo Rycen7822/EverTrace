@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"unicode"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/ipc"
@@ -41,11 +43,12 @@ const (
 )
 
 var (
-	ErrInvalidInput      = errors.New("procedure: invalid input")
-	ErrConflict          = errors.New("procedure: conflict")
-	ErrNotFound          = errors.New("procedure: not found")
-	ErrUnsupportedTarget = errors.New("procedure: unsupported target")
-	ErrStoreCorrupt      = errors.New("procedure: store corrupt")
+	ErrInvalidInput                   = errors.New("procedure: invalid input")
+	ErrConflict                       = errors.New("procedure: conflict")
+	ErrNotFound                       = errors.New("procedure: not found")
+	ErrUnsupportedTarget              = errors.New("procedure: unsupported target")
+	ErrStoreCorrupt                   = errors.New("procedure: store corrupt")
+	ErrNegativeReviewProofUnavailable = errors.New("procedure: negative review proof unavailable")
 )
 
 // SearchIntent mirrors Rust query SearchIntent for routing bypasses.
@@ -464,6 +467,50 @@ type ProcedureNegativeReviewEvent struct {
 	Reason                   string                              `json:"reason"`
 	EvidenceRefs             codec.NonNilSlice[string]           `json:"evidence_refs"`
 	CreatedAtUS              int64                               `json:"created_at_us"`
+}
+
+// Validate enforces canonical ProcedureNegativeReviewEvent invariants matching
+// evertrace-domain/src/procedure/usage.rs:468-480.
+func (e ProcedureNegativeReviewEvent) Validate() error {
+	if err := e.ReviewEventID.Validate(); err != nil {
+		return err
+	}
+	if err := e.NegativeEvidenceID.Validate(); err != nil {
+		return err
+	}
+	if e.PredecessorReviewEventID != nil {
+		if err := e.PredecessorReviewEventID.Validate(); err != nil {
+			return err
+		}
+	}
+	if e.SuccessorUsageRevisionID != nil {
+		if err := e.SuccessorUsageRevisionID.Validate(); err != nil {
+			return err
+		}
+	}
+	validText := func(s string) bool {
+		return strings.TrimSpace(s) != "" &&
+			len(s) <= model.MaxUsageTextBytes &&
+			strings.IndexFunc(s, unicode.IsControl) < 0
+	}
+	if e.ReviewGeneration == 0 ||
+		(e.ReviewGeneration == 1) != (e.PredecessorReviewEventID == nil) ||
+		(e.ReviewGeneration == 1 && e.Status != model.ProcNegReviewPending) ||
+		(e.Status == model.ProcNegReviewSuperseded) != (e.SuccessorUsageRevisionID != nil) ||
+		!validText(e.Reason) ||
+		len(e.EvidenceRefs) == 0 || len(e.EvidenceRefs) > model.MaxUsageRefs ||
+		e.CreatedAtUS < 0 {
+		return ErrInvalidInput
+	}
+	for i, ref := range e.EvidenceRefs {
+		if !validText(ref) {
+			return ErrInvalidInput
+		}
+		if i > 0 && e.EvidenceRefs[i-1] >= ref {
+			return ErrInvalidInput
+		}
+	}
+	return nil
 }
 
 // UsageFeedbackSummary summarizes real routing, execution, and harm telemetry for distillation/dream.

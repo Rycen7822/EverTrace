@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 
+	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
@@ -431,7 +432,7 @@ func loadNegativesByProcRev(r *store.ReadTx, procRevID string) ([]store.Procedur
 	return out, stmt.Err()
 }
 
-func loadNegativeWithReview(r *store.ReadTx, negID string) (store.ProcedureNegativeEvidence, model.ProcedureNegativeEvidence, ProcedureNegativeReviewEvent, error) {
+func loadNegativeRow(r *store.ReadTx, negID string) (store.ProcedureNegativeEvidence, error) {
 	stmt, _, err := r.Conn().Prepare(`
 		SELECT negative_evidence_id, procedure_revision_id, task_id, repository_id, worktree_id,
 		       level, review_status, latest_review_id, updated_seq, payload_json, latest_review_json
@@ -439,27 +440,105 @@ func loadNegativeWithReview(r *store.ReadTx, negID string) (store.ProcedureNegat
 		WHERE negative_evidence_id = ?
 	`)
 	if err != nil {
-		return store.ProcedureNegativeEvidence{}, model.ProcedureNegativeEvidence{}, ProcedureNegativeReviewEvent{}, err
+		return store.ProcedureNegativeEvidence{}, err
 	}
 	defer stmt.Close()
 	stmt.BindText(1, negID)
 	if !stmt.Step() {
 		if err := stmt.Err(); err != nil {
-			return store.ProcedureNegativeEvidence{}, model.ProcedureNegativeEvidence{}, ProcedureNegativeReviewEvent{}, err
+			return store.ProcedureNegativeEvidence{}, err
 		}
-		return store.ProcedureNegativeEvidence{}, model.ProcedureNegativeEvidence{}, ProcedureNegativeReviewEvent{}, ErrNotFound
+		return store.ProcedureNegativeEvidence{}, ErrNotFound
 	}
-	row := scanNegativeRow(stmt)
+	return scanNegativeRow(stmt), nil
+}
+
+// decodeNegativeReviewEvent decodes procedure_negative_evidence.latest_review_json
+// accepting both canonical ProcedureNegativeReviewEvent JSON and pre-unification
+// legacy Go v2 keys (decision, review_status, reviewed_at_us).
+func decodeNegativeReviewEvent(row store.ProcedureNegativeEvidence) (ProcedureNegativeReviewEvent, bool, error) {
+	if row.LatestReviewJSON == nil || *row.LatestReviewJSON == "" {
+		return ProcedureNegativeReviewEvent{}, false, nil
+	}
+	var wire struct {
+		ReviewEventID            model.RevisionID                    `json:"review_event_id"`
+		NegativeEvidenceID       model.ProcedureNegativeEvidenceID   `json:"negative_evidence_id"`
+		PredecessorReviewEventID *model.RevisionID                   `json:"predecessor_review_event_id,omitempty"`
+		ReviewGeneration         uint32                              `json:"review_generation"`
+		Status                   model.ProcedureNegativeReviewStatus `json:"status"`
+		SuccessorUsageRevisionID *model.RevisionID                   `json:"successor_usage_revision_id,omitempty"`
+		Reason                   string                              `json:"reason"`
+		EvidenceRefs             codec.NonNilSlice[string]           `json:"evidence_refs"`
+		CreatedAtUS              int64                               `json:"created_at_us"`
+		// Legacy pre-unification keys written by older governance/review.go:
+		Decision     string `json:"decision,omitempty"`
+		ReviewStatus string `json:"review_status,omitempty"`
+		ReviewedAtUS *int64 `json:"reviewed_at_us,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(*row.LatestReviewJSON), &wire); err != nil {
+		return ProcedureNegativeReviewEvent{}, false, ErrStoreCorrupt
+	}
+	rev := ProcedureNegativeReviewEvent{
+		ReviewEventID:            wire.ReviewEventID,
+		NegativeEvidenceID:       wire.NegativeEvidenceID,
+		PredecessorReviewEventID: wire.PredecessorReviewEventID,
+		ReviewGeneration:         wire.ReviewGeneration,
+		Status:                   wire.Status,
+		SuccessorUsageRevisionID: wire.SuccessorUsageRevisionID,
+		Reason:                   wire.Reason,
+		EvidenceRefs:             wire.EvidenceRefs,
+		CreatedAtUS:              wire.CreatedAtUS,
+	}
+	if rev.NegativeEvidenceID == "" {
+		rev.NegativeEvidenceID = model.ProcedureNegativeEvidenceID(row.NegativeEvidenceID)
+	}
+	if rev.ReviewEventID == "" && row.LatestReviewID != nil {
+		rev.ReviewEventID = model.RevisionID(*row.LatestReviewID)
+	}
+	if rev.Status == "" {
+		if wire.ReviewStatus != "" {
+			rev.Status = model.ProcedureNegativeReviewStatus(wire.ReviewStatus)
+		} else if row.ReviewStatus != "" {
+			rev.Status = model.ProcedureNegativeReviewStatus(row.ReviewStatus)
+		}
+	}
+	if rev.Reason == "" && wire.Decision != "" {
+		rev.Reason = wire.Decision
+	}
+	if rev.CreatedAtUS == 0 && wire.ReviewedAtUS != nil {
+		rev.CreatedAtUS = *wire.ReviewedAtUS
+	}
+	if rev.ReviewGeneration == 0 {
+		if rev.Status == model.ProcNegReviewPending {
+			rev.ReviewGeneration = 1
+		} else {
+			rev.ReviewGeneration = 2
+		}
+	}
+	if rev.EvidenceRefs == nil {
+		rev.EvidenceRefs = codec.NonNilSlice[string]{}
+	}
+	return rev, true, nil
+}
+
+func loadNegativeWithReview(
+	r *store.ReadTx,
+	negID string,
+) (store.ProcedureNegativeEvidence, model.ProcedureNegativeEvidence, ProcedureNegativeReviewEvent, error) {
+	row, err := loadNegativeRow(r, negID)
+	if err != nil {
+		return store.ProcedureNegativeEvidence{}, model.ProcedureNegativeEvidence{}, ProcedureNegativeReviewEvent{}, err
+	}
 	var neg model.ProcedureNegativeEvidence
 	if err := json.Unmarshal([]byte(row.PayloadJSON), &neg); err != nil {
 		return store.ProcedureNegativeEvidence{}, model.ProcedureNegativeEvidence{}, ProcedureNegativeReviewEvent{}, ErrStoreCorrupt
 	}
-	if row.LatestReviewJSON == nil {
-		return store.ProcedureNegativeEvidence{}, model.ProcedureNegativeEvidence{}, ProcedureNegativeReviewEvent{}, ErrInvalidInput
+	rev, ok, err := decodeNegativeReviewEvent(row)
+	if err != nil {
+		return store.ProcedureNegativeEvidence{}, model.ProcedureNegativeEvidence{}, ProcedureNegativeReviewEvent{}, err
 	}
-	var rev ProcedureNegativeReviewEvent
-	if err := json.Unmarshal([]byte(*row.LatestReviewJSON), &rev); err != nil {
-		return store.ProcedureNegativeEvidence{}, model.ProcedureNegativeEvidence{}, ProcedureNegativeReviewEvent{}, ErrStoreCorrupt
+	if !ok {
+		return store.ProcedureNegativeEvidence{}, model.ProcedureNegativeEvidence{}, ProcedureNegativeReviewEvent{}, ErrInvalidInput
 	}
 	return row, neg, rev, nil
 }

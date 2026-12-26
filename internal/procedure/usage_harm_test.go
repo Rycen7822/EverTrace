@@ -3,6 +3,7 @@ package procedure_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"sync"
 	"testing"
 
@@ -1340,5 +1341,171 @@ func TestConfirmReturnUntrackedAndUnprovenNoAuditPollution(t *testing.T) {
 	}
 	if got := countAuditEvents("procedure_return"); got != 1 {
 		t.Fatalf("after replay procedure_return rows = %d, want 1", got)
+	}
+}
+
+func TestNegativeReviewTxHelpersAndLegacyDecode(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	rStr, wStr := f.repoID.String(), f.wtID.String()
+
+	// 1. Telemetry-backed unbounded SuspectedHarm -> ReviewHold, adjudicated via Tx helpers.
+	procRev := makeRev(model.RepositoryScope(f.repoID), "tx helper review skill", f.nowUS)
+	procRev.Draft.ApplicabilityExpr = model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true))
+	procRev.Draft.StageAlignment = &model.ProcedureStageAlignment{
+		Main: codec.NonNilSlice[model.ProcedureStepAlignment]{
+			alignStep("one", "two"),
+			alignStep("two", "done"),
+		},
+		Branches: codec.NonNilSlice[model.ProcedureBranchAlignment]{},
+	}
+	f.seedProcedure(procRev, model.ProcedureActiveProbationary)
+
+	taskID, wsID, ep, _ := f.seedTaskWorkstreamEpisode(nil, nil, []string{"root:tx-neg"})
+	adv, _, _ := f.routeConfirmAndCompleteUsage(procRev, taskID, wsID, ep, false)
+	sig := "tx_unb_fail"
+	att, resFail, _ := f.seedAttemptAndResult(
+		taskID, wsID, ep, procRev.RevisionID,
+		model.VerifierFailed, procedure.ExecFailed, &sig, procedure.VerifierStatusFailed, nil,
+	)
+	u := adv.Usage
+	u.AttemptIDs = codec.NonNilSlice[model.AttemptID]{att.AttemptID}
+	u.OutcomeSupported = model.ProcTruthFalse
+	u.UsageRevisionID = model.NewRevisionID()
+	prev := adv.Usage.UsageRevisionID
+	u.PredecessorRevisionID = &prev
+	u.RevisionGeneration++
+	uRaw, _ := json.Marshal(u)
+	if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertProcedureUsage(store.ProcedureUsage{
+			UsageRevisionID: u.UsageRevisionID.String(), ProcedureUsageID: u.ProcedureUsageID.String(),
+			ProcedureRevisionID: u.ProcedureRevisionID.String(), IsCurrent: true,
+			TaskID: u.TaskID.String(), WorkstreamID: u.WorkstreamID.String(),
+			RepositoryID: &rStr, WorktreeID: &wStr, OutcomeSupported: "false", PayloadJSON: string(uRaw),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	negOut, err := f.svc.RecordNegative(ctx, procedure.RecordNegativeRequest{
+		ProcedureUsageID:  u.ProcedureUsageID,
+		SessionID:         "sess-tx-neg",
+		ResultRevisionIDs: []model.RevisionID{resFail.RevisionID},
+		NowUS:             f.nowUS + 100,
+	})
+	if err != nil || negOut.Negative == nil || negOut.StateEvent == nil || negOut.StateEvent.ToState != model.ProcedureReviewHold {
+		t.Fatalf("expected unbounded SuspectedHarm -> ReviewHold, err=%v out=%+v", err, negOut)
+	}
+	negID := negOut.Negative.NegativeEvidenceID
+
+	// Without post-negative replay: SelectNegativeReviewTx offers RequestRevision ONLY;
+	// AdjudicateNegativeReviewTx fails closed with ErrNegativeReviewProofUnavailable.
+	if err := f.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		sel, err := procedure.SelectNegativeReviewTx(rx, negID)
+		if err != nil {
+			return err
+		}
+		if _, ok := sel.ProofResultIDs(procedure.ReviewDecisionDismissAttribution); ok {
+			t.Fatalf("unexpected DismissAttribution proof before replay")
+		}
+		if _, ok := sel.ProofResultIDs(procedure.ReviewDecisionConfirmHarm); ok {
+			t.Fatalf("unexpected ConfirmHarm proof before replay")
+		}
+		if revRefs, ok := sel.ProofResultIDs(procedure.ReviewDecisionRequestRevision); !ok || len(revRefs) != 1 {
+			t.Fatalf("expected RequestRevision proof without replay, got ok=%v refs=%v", ok, revRefs)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		_, err := procedure.AdjudicateNegativeReviewTx(tx, procedure.HumanNegativeReviewRequest{
+			NegativeEvidenceID: negID,
+			Decision:           procedure.ReviewDecisionDismissAttribution,
+			NowUS:              f.nowUS + 150,
+		})
+		if !errors.Is(err, procedure.ErrNegativeReviewProofUnavailable) {
+			t.Fatalf("expected ErrNegativeReviewProofUnavailable, got %v", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed uniform Complete+Passed replay -> AdjudicateNegativeReviewTx dismisses and lifts ReviewHold.
+	replayResID := model.NewResultEvidenceID()
+	replayRevID := model.NewRevisionID()
+	replayRec := procedure.ResultEvidenceRecord{
+		ResultEvidenceID: replayResID,
+		RevisionID:       replayRevID,
+		AttemptID:        att.AttemptID,
+		Completeness:     model.CaptureCompletenessComplete,
+		ResultScope:      procedure.ResultScopeComplete,
+		VerifierReceipt:  &procedure.VerifierReceipt{Status: procedure.VerifierStatusPassed},
+		CreatedAtUS:      f.nowUS + 200,
+	}
+	replayRaw, _ := json.Marshal(replayRec)
+	if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertResultEvidence(store.ResultEvidence{
+			RevisionID: replayRevID.String(), ResultEvidenceID: replayResID.String(),
+			IsCurrent: true, AttemptID: att.AttemptID.String(), Completeness: "complete",
+			CreatedAtUS: f.nowUS + 200, PayloadJSON: string(replayRaw),
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var adjOut procedure.ReviewNegativeResult
+	if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		var aErr error
+		adjOut, aErr = procedure.AdjudicateNegativeReviewTx(tx, procedure.HumanNegativeReviewRequest{
+			NegativeEvidenceID: negID,
+			Decision:           procedure.ReviewDecisionDismissAttribution,
+			NowUS:              f.nowUS + 250,
+		})
+		return aErr
+	}); err != nil {
+		t.Fatalf("AdjudicateNegativeReviewTx dismiss: %v", err)
+	}
+	if err := adjOut.Review.Validate(); err != nil {
+		t.Fatalf("canonical review event validate failed: %v", err)
+	}
+	if adjOut.Review.Status != model.ProcNegReviewDismissed ||
+		adjOut.Review.Reason != "dismiss_attribution" ||
+		adjOut.Review.ReviewGeneration != 2 ||
+		adjOut.Review.PredecessorReviewEventID == nil ||
+		*adjOut.Review.PredecessorReviewEventID != negOut.Review.ReviewEventID ||
+		adjOut.StateEvent == nil ||
+		adjOut.StateEvent.ToState != model.ProcedureActiveProbationary {
+		t.Fatalf("unexpected adjudication result: %+v", adjOut)
+	}
+
+	// 2. Legacy pre-unification latest_review_json row still decodes cleanly via SelectNegativeReview.
+	legacyNegID := model.NewProcedureNegativeEvidenceID()
+	legacyRevID := model.NewRevisionID()
+	legacyRevStr := legacyRevID.String()
+	legacyJSON := `{"decision":"confirm_harm","negative_evidence_id":"` + legacyNegID.String() +
+		`","review_event_id":"` + legacyRevStr + `","review_status":"upheld","reviewed_at_us":1700000000500000}`
+	if err := f.st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
+			NegativeEvidenceID:  legacyNegID.String(),
+			ProcedureRevisionID: procRev.RevisionID.String(),
+			TaskID:              taskID.String(),
+			RepositoryID:        &rStr,
+			Level:               string(model.ProcNegativeSuspectedHarm),
+			ReviewStatus:        string(model.ProcNegReviewUpheld),
+			LatestReviewID:      &legacyRevStr,
+			PayloadJSON:         `{}`,
+			LatestReviewJSON:    &legacyJSON,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	legacySel, err := f.svc.SelectNegativeReview(ctx, legacyNegID)
+	if err != nil {
+		t.Fatalf("SelectNegativeReview legacy row: %v", err)
+	}
+	if legacySel.ReviewRevisionID != legacyRevID || legacySel.ReviewStatus != model.ProcNegReviewUpheld || len(legacySel.AvailableDecisions) != 0 {
+		t.Fatalf("unexpected legacy selection: %+v", legacySel)
 	}
 }

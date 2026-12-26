@@ -3,6 +3,7 @@ package governance
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
+	"evertrace/internal/procedure"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -3368,4 +3370,490 @@ func TestNegativeEvidenceReviewAndRevisionScopeACLRedactionAndIdempotency(t *tes
 	if err != nil || replayFlipped.Status != ReviewStatusConflict || replayFlipped.Reason != "idempotency_conflict" {
 		t.Fatalf("same RequestID with flipped UseCurrentDraft must return Conflict(idempotency_conflict), got %+v err=%v", replayFlipped, err)
 	}
+}
+
+func TestUnifiedNegativeReviewCanonicalSchemaAndHoldLift(t *testing.T) {
+	env := newRevTestEnv(t)
+	ctx := context.Background()
+	obs := revTestObs(0xf3)
+	procSvc := procedure.NewService(env.store, procedure.WithClock(func() int64 { return env.clock.Load() }))
+
+	curFrontier := func() uint64 {
+		t.Helper()
+		var f uint64
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			var err error
+			f, err = revGetFrontier(rx)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+
+	assertCanonicalLatestReview := func(
+		negID model.ProcedureNegativeEvidenceID,
+		wantRevID string,
+		wantPredID *model.RevisionID,
+		wantGen uint32,
+		wantStatus model.ProcedureNegativeReviewStatus,
+		wantReason string,
+	) procedure.ProcedureNegativeReviewEvent {
+		t.Helper()
+		var rawJSON string
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			s, err := govQueryRow(rx.Conn(), `
+				SELECT COALESCE(latest_review_json, '') FROM procedure_negative_evidence WHERE negative_evidence_id = ?
+			`, func(stmt *sqlite3.Stmt) (string, error) {
+				return stmt.ColumnText(0), nil
+			}, negID.String())
+			rawJSON = s
+			return err
+		}); err != nil {
+			t.Fatalf("query latest_review_json: %v", err)
+		}
+		var ev procedure.ProcedureNegativeReviewEvent
+		if err := codec.UnmarshalStrict([]byte(rawJSON), &ev); err != nil {
+			t.Fatalf("latest_review_json must strictly decode as canonical ProcedureNegativeReviewEvent: %v (raw=%s)", err, rawJSON)
+		}
+		if ev.ReviewEventID.String() != wantRevID ||
+			ev.NegativeEvidenceID != negID ||
+			ev.ReviewGeneration != wantGen ||
+			ev.Status != wantStatus ||
+			ev.Reason != wantReason ||
+			len(ev.EvidenceRefs) == 0 ||
+			ev.CreatedAtUS <= 0 {
+			t.Fatalf("canonical review mismatch: got=%+v wantRev=%s wantGen=%d wantStatus=%s wantReason=%s",
+				ev, wantRevID, wantGen, wantStatus, wantReason)
+		}
+		if wantPredID == nil && ev.PredecessorReviewEventID != nil {
+			t.Fatalf("expected nil predecessor, got %s", *ev.PredecessorReviewEventID)
+		}
+		if wantPredID != nil && (ev.PredecessorReviewEventID == nil || *ev.PredecessorReviewEventID != *wantPredID) {
+			t.Fatalf("expected predecessor %s, got %v", *wantPredID, ev.PredecessorReviewEventID)
+		}
+		return ev
+	}
+
+	assertProcLifecycle := func(procID model.ProcedureID, procRevID model.RevisionID, wantPub model.ProcedurePublicationState, wantLC string) {
+		t.Helper()
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			cur, err := revGetCurrentProcedure(rx, procID)
+			if err != nil {
+				return err
+			}
+			if cur.PublicationState != wantPub {
+				t.Fatalf("procedure %s state=%s, want %s", procID, cur.PublicationState, wantPub)
+			}
+			doc, err := rx.GetSearchDoc(procRevID.String())
+			if err != nil {
+				return err
+			}
+			if doc.Lifecycle == nil || *doc.Lifecycle != wantLC {
+				t.Fatalf("search_docs lifecycle=%v, want %q", doc.Lifecycle, wantLC)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	seedTrackedFailure := func(
+		procRev model.ProcedureRevision,
+		verStatus model.CheckpointVerifierState,
+		resStatus procedure.VerifierStatus,
+		failSig *string,
+		outcomeSupported model.ProcedureTruth,
+	) (model.AttemptID, model.ProcedureUsageID, model.RevisionID, model.ResultEvidenceID) {
+		t.Helper()
+		nowUS := env.clock.Add(50)
+		taskID := model.NewTaskID()
+		wsID := model.NewWorkstreamID()
+		epID := model.NewWorkEpisodeID()
+		epRevID := model.NewRevisionID()
+		attID := model.NewAttemptID()
+		resID := model.NewResultEvidenceID()
+		resRevID := model.NewRevisionID()
+		usageID := model.NewProcedureUsageID()
+		usageRevID := model.NewRevisionID()
+		rStr, wStr := env.repoID.String(), env.wtID.String()
+
+		procRevStr := procRev.RevisionID.String()
+		taskRec := procedure.TaskRecord{
+			TaskID: taskID, RevisionID: model.NewRevisionID(), Lifecycle: procedure.TaskLifecycleActive,
+			RequestRootRefs: []string{"root:" + taskID.String()},
+		}
+		taskRaw, _ := json.Marshal(taskRec)
+		attRec := procedure.AttemptRecord{
+			AttemptID: attID, RevisionID: model.NewRevisionID(), TaskID: taskID, WorkstreamID: wsID,
+			EpisodeID: &epID, Verification: verStatus, ExecutionStatus: procedure.ExecCompleted,
+			AdoptionStatus:         procedure.AdoptionSelected,
+			LifecycleStatus:        procedure.AttemptLifecycleClosed,
+			FailureSignature:       failSig,
+			ParentVerificationRefs: []string{resRevID.String()},
+			OutcomeRefs:            []string{resRevID.String()},
+			StrategyContract: procedure.StrategyContract{
+				SearchPolicyRef:       &procRevStr,
+				AcceptanceBoundaryRef: "boundary:test",
+				ExpectedEffect:        "pass tests",
+			},
+		}
+		if verStatus == model.VerifierFailed {
+			attRec.ExecutionStatus = procedure.ExecFailed
+		}
+		attRaw, _ := json.Marshal(attRec)
+		resRec := procedure.ResultEvidenceRecord{
+			ResultEvidenceID: resID, RevisionID: resRevID, AttemptID: attID,
+			Completeness: model.CaptureCompletenessComplete, ResultScope: procedure.ResultScopeComplete,
+			VerifierReceipt: &procedure.VerifierReceipt{Status: resStatus},
+			CreatedAtUS:     nowUS,
+		}
+		resRaw, _ := json.Marshal(resRec)
+
+		var uRepo *model.RepositoryID
+		var uWt *model.WorktreeID
+		if procRev.Draft.Scope.Kind != model.ScopeGlobal {
+			uRepo, uWt = &env.repoID, &env.wtID
+		}
+		usage := model.ProcedureUsageRevision{
+			ProcedureUsageID:          usageID,
+			UsageRevisionID:           usageRevID,
+			RevisionGeneration:        1,
+			ProcedureRevisionID:       procRev.RevisionID,
+			TaskID:                    taskID,
+			WorkstreamID:              wsID,
+			ExposureEpisodeRevisionID: epRevID,
+			DecisionBoundaryRef:       "boundary:test",
+			RouteDecision:             model.RouteDecisionApply,
+			Stage:                     model.UsageStageOutcome,
+			AttemptIDs:                codec.NonNilSlice[model.AttemptID]{attID},
+			ActionEpisodeRevisionIDs:  codec.NonNilSlice[model.RevisionID]{epRevID},
+			VerificationEpisodeRevIDs: codec.NonNilSlice[model.RevisionID]{epRevID},
+			ActionOperationRefs:       codec.NonNilSlice[model.OperationID]{model.NewOperationID()},
+			VerificationOperationRefs: codec.NonNilSlice[model.OperationID]{model.NewOperationID()},
+			WorkBindingRevisionRefs:   codec.NonNilSlice[model.WorkBindingRevisionID]{model.NewWorkBindingRevisionID()},
+			ScopeEffectRefs:           codec.NonNilSlice[model.ScopeEffectID]{model.NewScopeEffectID()},
+			CorrelationState:          model.ProcCorrelationResolved,
+			Eligible:                  model.ProcTruthTrue,
+			ActionAligned:             model.ProcTruthTrue,
+			VerifierAligned:           model.ProcTruthTrue,
+			OutcomeSupported:          outcomeSupported,
+			LocalContext: model.ProcedureLocalContext{
+				RepositoryID: uRepo,
+				WorktreeID:   uWt,
+				Phase:        model.UsagePhaseInProgress,
+			},
+			EvidenceRefs:    codec.NonNilSlice[string]{resRevID.String()},
+			SourceWatermark: 1,
+			CreatedAtUS:     nowUS,
+		}
+		usageRaw, _ := json.Marshal(usage)
+
+		if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+			if err := tx.UpsertTask(store.Task{
+				RevisionID: taskRec.RevisionID.String(), TaskID: taskID.String(), IsCurrent: true,
+				Lifecycle: "open", CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: string(taskRaw),
+			}); err != nil {
+				return err
+			}
+			if err := tx.UpsertWorkAttempt(store.WorkAttempt{
+				RevisionID: attRec.RevisionID.String(), AttemptID: attID.String(), IsCurrent: true,
+				TaskID: taskID.String(), WorkstreamID: wsID.String(), LifecycleStatus: "closed",
+				PayloadJSON: string(attRaw),
+			}); err != nil {
+				return err
+			}
+			if err := tx.UpsertProcedureUsage(store.ProcedureUsage{
+				UsageRevisionID: usageRevID.String(), ProcedureUsageID: usageID.String(),
+				ProcedureRevisionID: procRev.RevisionID.String(), IsCurrent: true,
+				TaskID: taskID.String(), WorkstreamID: wsID.String(),
+				RepositoryID: &rStr, WorktreeID: &wStr,
+				OutcomeSupported: string(outcomeSupported), PayloadJSON: string(usageRaw),
+			}); err != nil {
+				return err
+			}
+			return tx.UpsertResultEvidence(store.ResultEvidence{
+				RevisionID: resRevID.String(), ResultEvidenceID: resID.String(),
+				IsCurrent: true, AttemptID: attID.String(), Completeness: "complete",
+				CreatedAtUS: nowUS, PayloadJSON: string(resRaw),
+			})
+		}); err != nil {
+			t.Fatalf("seedTrackedFailure: %v", err)
+		}
+		return attID, usageID, resRevID, resID
+	}
+
+	seedReplayResult := func(
+		attID model.AttemptID,
+		resID model.ResultEvidenceID,
+		st procedure.VerifierStatus,
+		fail *model.ResultFailure,
+	) model.RevisionID {
+		t.Helper()
+		nowUS := env.clock.Add(50)
+		revID := model.NewRevisionID()
+		rec := procedure.ResultEvidenceRecord{
+			ResultEvidenceID: resID, RevisionID: revID, AttemptID: attID,
+			Completeness: model.CaptureCompletenessComplete, ResultScope: procedure.ResultScopeComplete,
+			VerifierReceipt: &procedure.VerifierReceipt{Status: st},
+			Failure:         fail, CreatedAtUS: nowUS,
+		}
+		raw, _ := json.Marshal(rec)
+		if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+			return tx.UpsertResultEvidence(store.ResultEvidence{
+				RevisionID: revID.String(), ResultEvidenceID: resID.String(),
+				IsCurrent: true, AttemptID: attID.String(), Completeness: "complete",
+				CreatedAtUS: nowUS, PayloadJSON: string(raw),
+			})
+		}); err != nil {
+			t.Fatalf("seedReplayResult: %v", err)
+		}
+		return revID
+	}
+
+	// --- Case 1: Telemetry-backed unbounded SuspectedHarm -> ReviewHold, unified WebUI adjudication ---
+	procA, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Unified Hold Proc", "Tests ReviewHold lift", nil, obs.String()))
+	sigA := "err_unbounded_a"
+	attA, usageA, resFailA, resIDA := seedTrackedFailure(
+		procA.Revision, model.VerifierFailed, procedure.VerifierStatusFailed, &sigA, model.ProcTruthFalse,
+	)
+	negAOut, err := procSvc.RecordNegative(ctx, procedure.RecordNegativeRequest{
+		ProcedureUsageID: usageA, SessionID: "sess-uni-a", ResultRevisionIDs: []model.RevisionID{resFailA}, NowUS: env.clock.Add(50),
+	})
+	if err != nil || negAOut.Negative == nil || negAOut.StateEvent == nil || negAOut.StateEvent.ToState != model.ProcedureReviewHold {
+		t.Fatalf("RecordNegative A: err=%v out=%+v", err, negAOut)
+	}
+	negAID := negAOut.Negative.NegativeEvidenceID
+	negAGen1 := negAOut.Review.ReviewEventID
+
+	// Without replay proof: DismissAttribution & ConfirmHarm fail closed without advancing frontier.
+	fBeforeProof := curFrontier()
+	for _, dec := range []NegativeReviewDecision{NegativeDecisionDismissAttribution, NegativeDecisionConfirmHarm} {
+		res, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+			RequestID:                model.NewRequestID(),
+			ExpectedFrontier:         fBeforeProof,
+			NegativeEvidenceID:       negAID,
+			ExpectedReviewRevisionID: negAGen1,
+			Decision:                 dec,
+		})
+		if err != nil || res.Status != ReviewStatusUnavailable || res.Reason != "negative_review_proof_unavailable" {
+			t.Fatalf("expected proof unavailable for %s before replay, got res=%+v err=%v", dec, res, err)
+		}
+		if got := curFrontier(); got != fBeforeProof {
+			t.Fatalf("failed-closed %s advanced frontier: %d != %d", dec, got, fBeforeProof)
+		}
+	}
+
+	// RequestRevision (RecordNegativeRevision UseCurrentDraft) does NOT require replay proof and attaches result+negative refs.
+	revReqRes, err := env.svc.RecordNegativeRevision(ctx, NegativeRevisionReq{
+		RequestID:                model.NewRequestID(),
+		ExpectedFrontier:         fBeforeProof,
+		NegativeEvidenceID:       negAID,
+		ExpectedReviewRevisionID: negAGen1,
+		UseCurrentDraft:          true,
+	})
+	if err != nil || revReqRes.Status != ReviewStatusApplied {
+		t.Fatalf("RecordNegativeRevision without replay failed: res=%+v err=%v", revReqRes, err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		propRevID, _ := model.ParseRevisionID(revReqRes.CurrentRevisionRef)
+		prop, _, _, err := revGetProposalByRevision(rx, propRevID)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(prop.EvidenceRefs, negAID.String()) ||
+			!slices.Contains(prop.EvidenceRefs, resIDA.String()) ||
+			!slices.Contains(prop.SourceCohortRefs, resIDA.String()) {
+			t.Fatalf("expected proposal refs to include negID=%s and resID=%s, got ev=%v cohort=%v",
+				negAID, resIDA, prop.EvidenceRefs, prop.SourceCohortRefs)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Mixed replay (Passed + DeterministicReparseMismatch) -> still fails closed!
+	replayPassID := model.NewResultEvidenceID()
+	replayMismatchID := model.NewResultEvidenceID()
+	replayPassRev := seedReplayResult(attA, replayPassID, procedure.VerifierStatusPassed, nil)
+	seedReplayResult(attA, replayMismatchID, procedure.VerifierStatusFailed, &model.ResultFailure{
+		Kind: model.ResultFailureVerifier, Code: string(model.VerifierFailureDeterministicReparseMismatch),
+	})
+	fMixed := curFrontier()
+	mixedRes, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                model.NewRequestID(),
+		ExpectedFrontier:         fMixed,
+		NegativeEvidenceID:       negAID,
+		ExpectedReviewRevisionID: negAGen1,
+		Decision:                 NegativeDecisionDismissAttribution,
+	})
+	if err != nil || mixedRes.Status != ReviewStatusUnavailable || mixedRes.Reason != "negative_review_proof_unavailable" {
+		t.Fatalf("mixed replay must fail closed, got res=%+v err=%v", mixedRes, err)
+	}
+
+	// Supersede mismatch with Passed -> uniform Passed replay -> DismissAttribution lifts ReviewHold -> ActiveProbationary!
+	replayPass2Rev := seedReplayResult(attA, replayMismatchID, procedure.VerifierStatusPassed, nil)
+	fUniformPass := curFrontier()
+	dismissRes, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                model.NewRequestID(),
+		ExpectedFrontier:         fUniformPass,
+		NegativeEvidenceID:       negAID,
+		ExpectedReviewRevisionID: negAGen1,
+		Decision:                 NegativeDecisionDismissAttribution,
+	})
+	if err != nil || dismissRes.Status != ReviewStatusApplied {
+		t.Fatalf("DismissAttribution with uniform passed replay failed: res=%+v err=%v", dismissRes, err)
+	}
+	evA := assertCanonicalLatestReview(negAID, dismissRes.CurrentRevisionRef, &negAGen1, 2, model.ProcNegReviewDismissed, "dismiss_attribution")
+	if !slices.Contains(evA.EvidenceRefs, replayPassRev.String()) || !slices.Contains(evA.EvidenceRefs, replayPass2Rev.String()) {
+		t.Fatalf("expected replay proof refs in canonical review event, got %v", evA.EvidenceRefs)
+	}
+	assertProcLifecycle(procA.Revision.ProcedureID, procA.Revision.RevisionID, model.ProcedureActiveProbationary, "active")
+
+	// procedure.Service.SelectNegativeReview reads the exact review event written via governance!
+	selAfter, err := procSvc.SelectNegativeReview(ctx, negAID)
+	if err != nil || selAfter.ReviewRevisionID.String() != dismissRes.CurrentRevisionRef ||
+		selAfter.ReviewStatus != model.ProcNegReviewDismissed || len(selAfter.AvailableDecisions) != 0 {
+		t.Fatalf("SelectNegativeReview after governance write mismatch: sel=%+v err=%v", selAfter, err)
+	}
+
+	// --- Case 2: Multiple unbounded harms block ReviewHold lift until resolved; ConfirmHarm suspends ---
+	procB, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Two Harms Proc", "Holds until all cleared", nil, obs.String()))
+	sigB1, sigB2 := "err_b1", "err_b2"
+	attB1, usageB1, resB1, _ := seedTrackedFailure(procB.Revision, model.VerifierFailed, procedure.VerifierStatusFailed, &sigB1, model.ProcTruthFalse)
+	attB2, usageB2, resB2, _ := seedTrackedFailure(procB.Revision, model.VerifierFailed, procedure.VerifierStatusFailed, &sigB2, model.ProcTruthFalse)
+	negB1, err := procSvc.RecordNegative(ctx, procedure.RecordNegativeRequest{
+		ProcedureUsageID: usageB1, SessionID: "sess-b1", ResultRevisionIDs: []model.RevisionID{resB1}, NowUS: env.clock.Add(50),
+	})
+	if err != nil || negB1.StateEvent == nil || negB1.StateEvent.ToState != model.ProcedureReviewHold {
+		t.Fatalf("RecordNegative B1: err=%v out=%+v", err, negB1)
+	}
+	negB2, err := procSvc.RecordNegative(ctx, procedure.RecordNegativeRequest{
+		ProcedureUsageID: usageB2, SessionID: "sess-b2", ResultRevisionIDs: []model.RevisionID{resB2}, NowUS: env.clock.Add(50),
+	})
+	if err != nil || negB2.Negative == nil {
+		t.Fatalf("RecordNegative B2: err=%v out=%+v", err, negB2)
+	}
+
+	// Dismiss B1 with passed replay -> procB MUST stay in ReviewHold because B2 is still unresolved!
+	seedReplayResult(attB1, model.NewResultEvidenceID(), procedure.VerifierStatusPassed, nil)
+	b1Res, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                model.NewRequestID(),
+		ExpectedFrontier:         curFrontier(),
+		NegativeEvidenceID:       negB1.Negative.NegativeEvidenceID,
+		ExpectedReviewRevisionID: negB1.Review.ReviewEventID,
+		Decision:                 NegativeDecisionDismissAttribution,
+	})
+	if err != nil || b1Res.Status != ReviewStatusApplied {
+		t.Fatalf("dismiss B1 failed: res=%+v err=%v", b1Res, err)
+	}
+	assertProcLifecycle(procB.Revision.ProcedureID, procB.Revision.RevisionID, model.ProcedureReviewHold, "active")
+
+	// ConfirmHarm on B2 with uniform DeterministicReparseMismatch -> Suspended(ConfirmedHarm) + terminal search_doc!
+	seedReplayResult(attB2, model.NewResultEvidenceID(), procedure.VerifierStatusFailed, &model.ResultFailure{
+		Kind: model.ResultFailureVerifier, Code: string(model.VerifierFailureDeterministicReparseMismatch),
+	})
+	b2Res, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                model.NewRequestID(),
+		ExpectedFrontier:         curFrontier(),
+		NegativeEvidenceID:       negB2.Negative.NegativeEvidenceID,
+		ExpectedReviewRevisionID: negB2.Review.ReviewEventID,
+		Decision:                 NegativeDecisionConfirmHarm,
+	})
+	if err != nil || b2Res.Status != ReviewStatusApplied {
+		t.Fatalf("confirm B2 failed: res=%+v err=%v", b2Res, err)
+	}
+	assertCanonicalLatestReview(
+		negB2.Negative.NegativeEvidenceID, b2Res.CurrentRevisionRef,
+		&negB2.Review.ReviewEventID, 2, model.ProcNegReviewUpheld, "confirm_harm",
+	)
+	assertProcLifecycle(procB.Revision.ProcedureID, procB.Revision.RevisionID, model.ProcedureSuspended, "terminal")
+
+	// --- Case 3: Global procedure in ReviewHold is NOT lifted unilaterally on DismissAttribution ---
+	supAtom, _ := env.submitAndAcceptAtom(env.atomDraft(model.AtomKindFact, env.repoScope(), "global-sup", "states", "support", obs))
+	procG, _ := env.submitAndAcceptProcedure(
+		env.procDraft(model.GlobalScope(), "Global Hold Proc", "Global stays held", []model.RevisionID{supAtom.RevisionID}, obs.String()),
+	)
+	sigG := "err_global"
+	attG, usageG, resG, _ := seedTrackedFailure(procG.Revision, model.VerifierFailed, procedure.VerifierStatusFailed, &sigG, model.ProcTruthFalse)
+	negG, err := procSvc.RecordNegative(ctx, procedure.RecordNegativeRequest{
+		ProcedureUsageID: usageG, SessionID: "sess-g", ResultRevisionIDs: []model.RevisionID{resG}, NowUS: env.clock.Add(50),
+	})
+	if err != nil || negG.StateEvent == nil || negG.StateEvent.ToState != model.ProcedureReviewHold {
+		t.Fatalf("RecordNegative G: err=%v out=%+v", err, negG)
+	}
+	seedReplayResult(attG, model.NewResultEvidenceID(), procedure.VerifierStatusPassed, nil)
+	gRes, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                model.NewRequestID(),
+		ExpectedFrontier:         curFrontier(),
+		NegativeEvidenceID:       negG.Negative.NegativeEvidenceID,
+		ExpectedReviewRevisionID: negG.Review.ReviewEventID,
+		Decision:                 NegativeDecisionDismissAttribution,
+	})
+	if err != nil || gRes.Status != ReviewStatusApplied {
+		t.Fatalf("dismiss G failed: res=%+v err=%v", gRes, err)
+	}
+	assertProcLifecycle(procG.Revision.ProcedureID, procG.Revision.RevisionID, model.ProcedureReviewHold, "active")
+
+	// --- Case 4: Telemetry-backed Ineffective -> ResolveAsIneffective succeeds WITHOUT post-negative replay ---
+	procI, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Ineffective Proc", "Resolve without replay", nil, obs.String()))
+	_, usageI, resI, _ := seedTrackedFailure(procI.Revision, model.VerifierPassed, procedure.VerifierStatusPassed, nil, model.ProcTruthFalse)
+	negI, err := procSvc.RecordNegative(ctx, procedure.RecordNegativeRequest{
+		ProcedureUsageID: usageI, SessionID: "sess-i", ResultRevisionIDs: []model.RevisionID{resI}, NowUS: env.clock.Add(50),
+	})
+	if err != nil || negI.Negative == nil || negI.Negative.Level != model.ProcNegativeIneffective {
+		t.Fatalf("RecordNegative I: err=%v out=%+v", err, negI)
+	}
+	iRes, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                model.NewRequestID(),
+		ExpectedFrontier:         curFrontier(),
+		NegativeEvidenceID:       negI.Negative.NegativeEvidenceID,
+		ExpectedReviewRevisionID: negI.Review.ReviewEventID,
+		Decision:                 NegativeDecisionResolveAsIneffective,
+	})
+	if err != nil || iRes.Status != ReviewStatusApplied {
+		t.Fatalf("ResolveAsIneffective failed: res=%+v err=%v", iRes, err)
+	}
+	assertCanonicalLatestReview(
+		negI.Negative.NegativeEvidenceID, iRes.CurrentRevisionRef,
+		&negI.Review.ReviewEventID, 2, model.ProcNegReviewDismissed, "resolve_as_ineffective",
+	)
+	assertProcLifecycle(procI.Revision.ProcedureID, procI.Revision.RevisionID, model.ProcedureActiveProbationary, "active")
+
+	// --- Case 5: Unlinked direct negative row writes canonical ProcedureNegativeReviewEvent & lifts non-global ReviewHold ---
+	procD, _ := env.submitAndAcceptProcedure(env.procDraft(env.repoScope(), "Direct Hold Proc", "Direct fallback lifts hold", nil, obs.String()))
+	if _, err := procSvc.TransitionPublicationState(
+		ctx, procD.Revision.RevisionID, model.ProcedureReviewHold, model.ProcReasonSuspectedHarm, []string{obs.String()}, env.clock.Add(50),
+	); err != nil {
+		t.Fatalf("TransitionPublicationState ReviewHold: %v", err)
+	}
+	negDirectID := model.NewProcedureNegativeEvidenceID()
+	directInitRev := model.NewRevisionID()
+	directInitRevStr := directInitRev.String()
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertProcedureNegativeEvidence(store.ProcedureNegativeEvidence{
+			NegativeEvidenceID:  negDirectID.String(),
+			ProcedureRevisionID: procD.Revision.RevisionID.String(),
+			TaskID:              env.taskID.String(),
+			RepositoryID:        opsPtr(env.repoID.String()),
+			Level:               string(model.ProcNegativeSuspectedHarm),
+			ReviewStatus:        string(model.ProcNegReviewPending),
+			LatestReviewID:      &directInitRevStr,
+			PayloadJSON:         `{"note":"direct seeded hold"}`,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dirRes, err := env.svc.ReviewNegativeEvidence(ctx, NegativeReviewReq{
+		RequestID:                model.NewRequestID(),
+		ExpectedFrontier:         curFrontier(),
+		NegativeEvidenceID:       negDirectID,
+		ExpectedReviewRevisionID: directInitRev,
+		Decision:                 NegativeDecisionDismissAttribution,
+	})
+	if err != nil || dirRes.Status != ReviewStatusApplied {
+		t.Fatalf("direct DismissAttribution failed: res=%+v err=%v", dirRes, err)
+	}
+	assertCanonicalLatestReview(negDirectID, dirRes.CurrentRevisionRef, &directInitRev, 2, model.ProcNegReviewDismissed, "dismiss_attribution")
+	assertProcLifecycle(procD.Revision.ProcedureID, procD.Revision.RevisionID, model.ProcedureActiveProbationary, "active")
 }

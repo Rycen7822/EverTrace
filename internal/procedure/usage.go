@@ -1616,7 +1616,7 @@ func saveProcedureUsageTx(tx *store.Tx, u model.ProcedureUsageRevision) error {
 }
 
 func persistProcedureStateEventTx(tx *store.Tx, procRow *store.Procedure, ev model.ProcedureStateEvent) error {
-	payload, err := json.Marshal(ev)
+	payload, err := codec.MarshalCanonical(ev)
 	if err != nil {
 		return err
 	}
@@ -1828,10 +1828,9 @@ func upsertProcedureSearchDocTx(tx *store.Tx, doc store.SearchDoc) error {
 func syncProcedureSearchDocTx(tx *store.Tx, proc store.Procedure) error {
 	var pr model.ProcedureRevision
 	if err := json.Unmarshal([]byte(proc.PayloadJSON), &pr); err == nil && pr.RevisionID.String() == proc.RevisionID {
-		doc := BuildProcedureSearchDoc(
-			pr, model.ProcedurePublicationState(proc.PublicationState), proc.IsCurrent, proc.CreatedAtUS, tx.Seq(),
+		return SyncProcedureSearchDocTx(
+			tx, pr, model.ProcedurePublicationState(proc.PublicationState), proc.IsCurrent, proc.CreatedAtUS,
 		)
-		return upsertProcedureSearchDocTx(tx, doc)
 	}
 	cur := procedureSearchCurrentness(proc.IsCurrent)
 	lifecycle := procedureSearchLifecycle(model.ProcedurePublicationState(proc.PublicationState))

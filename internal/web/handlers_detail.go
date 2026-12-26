@@ -992,6 +992,44 @@ func buildProcedureUsageLedger(rx *store.ReadTx, procRevID, after string) *Proce
 	}
 }
 
+type parsedNegativeReviewPayload struct {
+	ReviewEventID    string   `json:"review_event_id"`
+	Status           string   `json:"status"`
+	Reason           string   `json:"reason"`
+	CreatedAtUS      *int64   `json:"created_at_us"`
+	ReviewGeneration uint32   `json:"review_generation"`
+	EvidenceRefs     []string `json:"evidence_refs"`
+	// Legacy pre-unification keys for migrated/older Go v2 DB rows:
+	Decision     string `json:"decision"`
+	ReviewStatus string `json:"review_status"`
+	ReviewedAtUS *int64 `json:"reviewed_at_us"`
+}
+
+func parseNegativeReviewJSON(raw *string) (revID, status, reason string, createdAt *int64) {
+	s := derefStr(raw)
+	if s == "" {
+		return "", "", "", nil
+	}
+	var p parsedNegativeReviewPayload
+	if json.Unmarshal([]byte(s), &p) != nil {
+		return "", "", "", nil
+	}
+	revID = p.ReviewEventID
+	status = p.Status
+	if status == "" {
+		status = p.ReviewStatus
+	}
+	reason = p.Reason
+	if reason == "" {
+		reason = p.Decision
+	}
+	createdAt = p.CreatedAtUS
+	if createdAt == nil {
+		createdAt = p.ReviewedAtUS
+	}
+	return revID, status, reason, createdAt
+}
+
 func buildNegativeCardView(row store.ProcedureNegativeEvidence, frontier uint64) NegativeCardView {
 	var ev model.ProcedureNegativeEvidence
 	_ = codec.UnmarshalStrict([]byte(row.PayloadJSON), &ev)
@@ -1013,11 +1051,18 @@ func buildNegativeCardView(row store.ProcedureNegativeEvidence, frontier uint64)
 			sig = *ev.LocalContext.FailureSignature
 		}
 	}
+	parsedRevID, parsedStatus, _, _ := parseNegativeReviewJSON(row.LatestReviewJSON)
 	revRevID := row.NegativeEvidenceID
 	if row.LatestReviewID != nil && *row.LatestReviewID != "" {
 		revRevID = *row.LatestReviewID
+	} else if parsedRevID != "" {
+		revRevID = parsedRevID
 	} else {
 		revRevID = newUUIDv7String()
+	}
+	nativeStatus := row.ReviewStatus
+	if nativeStatus == "" {
+		nativeStatus = parsedStatus
 	}
 
 	var choices []NegativeChoiceView
@@ -1034,7 +1079,7 @@ func buildNegativeCardView(row store.ProcedureNegativeEvidence, frontier uint64)
 		LevelLabel:            levelLabel,
 		ReviewStatus:          row.ReviewStatus,
 		HasReview:             true,
-		NativeReviewStatus:    row.ReviewStatus,
+		NativeReviewStatus:    nativeStatus,
 		ReviewRevisionID:      revRevID,
 		ObservedEffect:        ev.ObservedEffect,
 		ExpectedEffect:        ev.ExpectedEffect,
@@ -1686,7 +1731,8 @@ func (s *Server) handleReadObjectDetail(
 			}
 
 		case "procedure_negative_review":
-			// Resolve review payload from procedure_negative_evidence.latest_review_json.
+			// Resolve review payload from procedure_negative_evidence.latest_review_json
+			// supporting both canonical ProcedureNegativeReviewEvent and legacy keys.
 			row, err := lookupNegativeEvidenceByRef(rx, target)
 			if err != nil || row == nil {
 				return err
@@ -1695,23 +1741,16 @@ func (s *Server) handleReadObjectDetail(
 			if aErr != nil || !allowed {
 				return aErr
 			}
+			parsedRevID, parsedStatus, reason, createdPtr := parseNegativeReviewJSON(row.LatestReviewJSON)
 			revID := target
-			if row.LatestReviewID != nil {
+			if row.LatestReviewID != nil && *row.LatestReviewID != "" {
 				revID = *row.LatestReviewID
+			} else if parsedRevID != "" {
+				revID = parsedRevID
 			}
-			reason := ""
-			var createdPtr *int64
-			if reviewJSON := derefStr(row.LatestReviewJSON); reviewJSON != "" {
-				var m map[string]any
-				if json.Unmarshal([]byte(reviewJSON), &m) == nil {
-					if r, ok := m["reason"].(string); ok {
-						reason = r
-					}
-					if c, ok := m["created_at_us"].(float64); ok {
-						v := int64(c)
-						createdPtr = &v
-					}
-				}
+			status := row.ReviewStatus
+			if status == "" {
+				status = parsedStatus
 			}
 			vm = DetailData{
 				Item: &DetailItemView{
@@ -1727,7 +1766,7 @@ func (s *Server) handleReadObjectDetail(
 					Kind: "procedure_negative_review",
 					ProcedureNegativeReview: &NegativeReviewDetailView{
 						ReviewEventID:      revID,
-						Status:             row.ReviewStatus,
+						Status:             status,
 						Reason:             reason,
 						NegativeEvidenceID: row.NegativeEvidenceID,
 						CreatedAtUS:        createdPtr,

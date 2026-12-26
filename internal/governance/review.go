@@ -12,6 +12,7 @@ import (
 	"evertrace/internal/canonical"
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
+	"evertrace/internal/procedure"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -2403,7 +2404,10 @@ func (s *ReviewService) revCloneAndProtectProcedureDraft(d model.ProcedureDraft)
 }
 
 // ReviewNegativeEvidence applies a human decision to pending procedure negative
-// evidence (confirming harm transitions the procedure to Suspended/ConfirmedHarm).
+// evidence via internal/procedure's single-writer adjudication path inside the
+// caller's transaction (canonical ProcedureNegativeReviewEvent latest_review_json,
+// Rust v1 replay-proof enforcement for telemetry-backed records, ConfirmHarm ->
+// Suspended/ConfirmedHarm, DismissAttribution -> lift non-global ReviewHold).
 func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req NegativeReviewReq) (*ReviewActionResult, error) {
 	if err := req.RequestID.Validate(); err != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid request_id")
@@ -2416,12 +2420,14 @@ func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req Negative
 			return nil, model.NewError(model.ErrorInvalidInput, "invalid expected_review_revision_id")
 		}
 	}
-	var newStatus string
+	var procDecision procedure.NegativeReviewDecision
 	switch req.Decision {
-	case NegativeDecisionResolveAsIneffective, NegativeDecisionDismissAttribution:
-		newStatus = string(model.ProcNegReviewDismissed)
+	case NegativeDecisionResolveAsIneffective:
+		procDecision = procedure.ReviewDecisionResolveAsIneffective
+	case NegativeDecisionDismissAttribution:
+		procDecision = procedure.ReviewDecisionDismissAttribution
 	case NegativeDecisionConfirmHarm:
-		newStatus = string(model.ProcNegReviewUpheld)
+		procDecision = procedure.ReviewDecisionConfirmHarm
 	default:
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid negative review decision")
 	}
@@ -2493,11 +2499,8 @@ func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req Negative
 			}
 		}
 
-		var linkedProc *model.ProcedureRevision
-		var linkedPub model.ProcedurePublicationState
-		var linkedCur bool
 		if procRevID, parseErr := model.ParseRevisionID(negRow.ProcedureRevisionID); parseErr == nil {
-			pr, pub, isCur, pErr := revGetProcedureByRevision(tx, procRevID)
+			pr, _, _, pErr := revGetProcedureByRevision(tx, procRevID)
 			if pErr != nil && !errors.Is(pErr, store.ErrNotFound) {
 				return nil, pErr
 			}
@@ -2511,43 +2514,29 @@ func (s *ReviewService) ReviewNegativeEvidence(ctx context.Context, req Negative
 						res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_review_source_unavailable"},
 					}
 				}
-				linkedProc, linkedPub, linkedCur = pr, pub, isCur
 			}
 		}
 
 		nowUS := s.revNowUS()
-		reviewID := model.NewRevisionID()
-		reviewJSONBytes, err := codec.MarshalCanonical(map[string]any{
-			"review_event_id":      reviewID.String(),
-			"negative_evidence_id": req.NegativeEvidenceID.String(),
-			"decision":             req.Decision,
-			"review_status":        newStatus,
-			"reviewed_at_us":       nowUS,
+		adj, err := procedure.AdjudicateNegativeReviewTx(tx, procedure.HumanNegativeReviewRequest{
+			NegativeEvidenceID: req.NegativeEvidenceID,
+			Decision:           procDecision,
+			NowUS:              nowUS,
 		})
+		if errors.Is(err, procedure.ErrNegativeReviewProofUnavailable) {
+			return nil, &revNoopRollback{
+				res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_review_proof_unavailable"},
+			}
+		}
+		if errors.Is(err, procedure.ErrConflict) {
+			return nil, &revNoopRollback{
+				res: &ReviewActionResult{Status: ReviewStatusConflict, Reason: "optimistic_conflict"},
+			}
+		}
 		if err != nil {
 			return nil, err
 		}
-		reviewIDStr := reviewID.String()
-		reviewJSONStr := string(reviewJSONBytes)
-		negRow.ReviewStatus = newStatus
-		negRow.LatestReviewID = &reviewIDStr
-		negRow.LatestReviewJSON = &reviewJSONStr
-		if err := tx.UpsertProcedureNegativeEvidence(negRow); err != nil {
-			return nil, err
-		}
-
-		// Confirming harm suspends the associated current procedure revision with ConfirmedHarm!
-		if req.Decision == NegativeDecisionConfirmHarm && linkedProc != nil && linkedCur &&
-			(linkedPub == model.ProcedureActiveProbationary || linkedPub == model.ProcedureActiveStable ||
-				linkedPub == model.ProcedureReviewHold || linkedPub == model.ProcedureSuspended) {
-			fromS := linkedPub
-			if _, err := revTransitionProcedureTx(
-				tx, *linkedProc, &fromS, model.ProcedureSuspended, model.ProcReasonConfirmedHarm,
-				nil, nil, []string{req.NegativeEvidenceID.String()}, nowUS,
-			); err != nil {
-				return nil, err
-			}
-		}
+		reviewIDStr := adj.Review.ReviewEventID.String()
 
 		auditID, _, err := revRecordAudit(
 			tx, req.RequestID.String(), "web_user", "negative_review", "procedure_negative_evidence",
@@ -2693,8 +2682,27 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 		}
 
 		draft := protectedDraft
+		propEvRefs := []string{req.NegativeEvidenceID.String()}
+		propCohortRefs := []string{req.NegativeEvidenceID.String()}
 		if req.UseCurrentDraft {
+			telemetryBacked, extraEvRefs, srcCohortRefs, refErr := procedure.ResolveNegativeRevisionRefsTx(
+				tx.ReadTx, req.NegativeEvidenceID,
+			)
+			if errors.Is(refErr, procedure.ErrNegativeReviewProofUnavailable) {
+				return nil, &revNoopRollback{
+					res: &ReviewActionResult{Status: ReviewStatusUnavailable, Reason: "negative_review_proof_unavailable"},
+				}
+			}
+			if refErr != nil {
+				return nil, refErr
+			}
 			draft = pr.Draft
+			if telemetryBacked {
+				merged := append(slices.Clone(pr.Draft.EvidenceRefs), extraEvRefs...)
+				draft.EvidenceRefs = revNormalizeStrings(merged)
+				propEvRefs = append([]string(nil), draft.EvidenceRefs...)
+				propCohortRefs = srcCohortRefs
+			}
 			if err := draft.Validate(); err != nil {
 				return nil, err
 			}
@@ -2715,8 +2723,8 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 			BaseRevisionID:   &baseRev,
 			Operation:        model.ProposalOpReplace,
 			Payload:          model.ProposalPayload{Kind: model.ProposalTargetProcedure, Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpReplace, Draft: &draft}},
-			EvidenceRefs:     []string{req.NegativeEvidenceID.String()},
-			SourceCohortRefs: []string{req.NegativeEvidenceID.String()},
+			EvidenceRefs:     propEvRefs,
+			SourceCohortRefs: propCohortRefs,
 			Eligibility:      model.EligibilityManualRequired,
 			CreatedBy:        model.ProposalCreatedByUser,
 		})
@@ -2724,7 +2732,11 @@ func (s *ReviewService) RecordNegativeRevision(ctx context.Context, req Negative
 			return nil, err
 		}
 		if sub.Kind != SubmitOutcomeRevision || sub.Proposal == nil {
-			return nil, &revNoopRollback{res: &ReviewActionResult{Status: ReviewStatusNoDelta}}
+			noDeltaRes := &ReviewActionResult{Status: ReviewStatusNoDelta}
+			if sub.Proposal != nil {
+				noDeltaRes.CurrentRevisionRef = sub.Proposal.ProposalRevisionID.String()
+			}
+			return nil, &revNoopRollback{res: noDeltaRes}
 		}
 		nowUS := s.revNowUS()
 		auditID, _, err := revRecordAudit(

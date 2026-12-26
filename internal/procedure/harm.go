@@ -3,7 +3,9 @@ package procedure
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
+	"strings"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/model"
@@ -316,11 +318,15 @@ func (s *Service) RecordNegative(ctx context.Context, req RecordNegativeRequest)
 			CreatedAtUS:        now,
 		}
 
-		negJSON, err := json.Marshal(neg)
+		if err := review.Validate(); err != nil {
+			return err
+		}
+
+		negJSON, err := codec.MarshalCanonical(neg)
 		if err != nil {
 			return err
 		}
-		revJSON, err := json.Marshal(review)
+		revJSON, err := codec.MarshalCanonical(review)
 		if err != nil {
 			return err
 		}
@@ -424,6 +430,100 @@ type NegativeReviewSelection struct {
 	ReviewStatus       model.ProcedureNegativeReviewStatus
 	AvailableDecisions []NegativeReviewDecision
 	ReplayResultIDs    []model.RevisionID
+
+	ineffectiveProofIDs []model.RevisionID
+	dismissProofIDs     []model.RevisionID
+	confirmProofIDs     []model.RevisionID
+	revisionProofIDs    []model.RevisionID
+}
+
+// ProofResultIDs returns the verified result_evidence revision IDs authorizing
+// decision when decision is available in this selection (matching Rust
+// ProcedureNegativeReviewSelection::proof).
+func (sel NegativeReviewSelection) ProofResultIDs(decision NegativeReviewDecision) ([]model.RevisionID, bool) {
+	var ids []model.RevisionID
+	switch decision {
+	case ReviewDecisionResolveAsIneffective:
+		ids = sel.ineffectiveProofIDs
+	case ReviewDecisionDismissAttribution:
+		ids = sel.dismissProofIDs
+	case ReviewDecisionConfirmHarm:
+		ids = sel.confirmProofIDs
+	case ReviewDecisionRequestRevision:
+		ids = sel.revisionProofIDs
+	default:
+		return nil, false
+	}
+	if len(ids) == 0 {
+		return nil, false
+	}
+	return slices.Clone(ids), true
+}
+
+// SelectNegativeReviewTx inspects post-negative/post-review current result heads
+// inside an open ReadTx (result_seq > updated_seq, cap MaxCandidates) and fails
+// closed on mixed replays.
+func SelectNegativeReviewTx(rx *store.ReadTx, negID model.ProcedureNegativeEvidenceID) (NegativeReviewSelection, error) {
+	if rx == nil || negID == "" {
+		return NegativeReviewSelection{}, ErrInvalidInput
+	}
+	negRow, neg, review, err := loadNegativeWithReview(rx, negID.String())
+	if err != nil {
+		return NegativeReviewSelection{}, err
+	}
+	sel := NegativeReviewSelection{
+		ReviewRevisionID: review.ReviewEventID,
+		ReviewStatus:     review.Status,
+	}
+	if review.Status != model.ProcNegReviewPending {
+		return sel, nil
+	}
+	usage, err := loadCurrentProcedureUsage(rx, neg.ProcedureUsageID.String())
+	if err != nil {
+		return NegativeReviewSelection{}, err
+	}
+	if neg.Validate() != nil || usage.ProcedureRevisionID != neg.ProcedureRevisionID || usage.TaskID != neg.TaskID {
+		return NegativeReviewSelection{}, ErrInvalidInput
+	}
+
+	proofAfter := uint64(negRow.UpdatedSeq)
+	postResults, err := loadCurrentResultsForAttemptsAfter(rx, usage.AttemptIDs, proofAfter, MaxCandidates+1)
+	if err != nil {
+		return NegativeReviewSelection{}, err
+	}
+	replayIDs := make([]model.RevisionID, 0, len(postResults))
+	for _, r := range postResults {
+		replayIDs = append(replayIDs, r.RevisionID)
+	}
+	negResultIDs, hasValidNegRevs := parseValidNegativeResultRevs(rx, neg, *usage)
+
+	var available []NegativeReviewDecision
+	if neg.Level == model.ProcNegativeIneffective && isIneffectiveProofValid(rx, neg, *usage) {
+		available = append(available, ReviewDecisionResolveAsIneffective)
+		sel.ineffectiveProofIDs = slices.Clone(negResultIDs)
+	}
+	if neg.Level == model.ProcNegativeSuspectedHarm && uniformPassed(postResults) {
+		available = append(available, ReviewDecisionDismissAttribution)
+		sel.dismissProofIDs = slices.Clone(replayIDs)
+	}
+	canConfirm := false
+	if stateEv, ok, err := loadCurrentProcedureStateEvent(rx, neg.ProcedureRevisionID.String()); err == nil && ok {
+		canConfirm = CanConfirmReviewedHarm(stateEv)
+	}
+	if neg.Level == model.ProcNegativeSuspectedHarm && neg.LocalContext == nil && uniformMismatch(postResults) && canConfirm {
+		available = append(available, ReviewDecisionConfirmHarm)
+		sel.confirmProofIDs = slices.Clone(replayIDs)
+	}
+	if procRow, err := loadProcedureByRevision(rx, neg.ProcedureRevisionID.String()); err == nil &&
+		procRow.RevisionID == neg.ProcedureRevisionID.String() &&
+		procRow.IsCurrent && hasValidNegRevs {
+		available = append(available, ReviewDecisionRequestRevision)
+		sel.revisionProofIDs = slices.Clone(negResultIDs)
+	}
+
+	sel.AvailableDecisions = available
+	sel.ReplayResultIDs = replayIDs
+	return sel, nil
 }
 
 // SelectNegativeReview inspects post-negative/post-review current result heads
@@ -434,55 +534,9 @@ func (s *Service) SelectNegativeReview(ctx context.Context, negID model.Procedur
 	}
 	var sel NegativeReviewSelection
 	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		negRow, neg, review, err := loadNegativeWithReview(rx, negID.String())
-		if err != nil {
-			return err
-		}
-		sel = NegativeReviewSelection{
-			ReviewRevisionID: review.ReviewEventID,
-			ReviewStatus:     review.Status,
-		}
-		if review.Status != model.ProcNegReviewPending {
-			return nil
-		}
-		usage, err := loadCurrentProcedureUsage(rx, neg.ProcedureUsageID.String())
-		if err != nil {
-			return err
-		}
-		if neg.Validate() != nil || usage.ProcedureRevisionID != neg.ProcedureRevisionID || usage.TaskID != neg.TaskID {
-			return ErrInvalidInput
-		}
-
-		proofAfter := uint64(negRow.UpdatedSeq)
-		postResults, err := loadCurrentResultsForAttemptsAfter(rx, usage.AttemptIDs, proofAfter, MaxCandidates+1)
-		if err != nil {
-			return err
-		}
-
-		var available []NegativeReviewDecision
-		if neg.Level == model.ProcNegativeIneffective && isIneffectiveProofValid(rx, neg, *usage) {
-			available = append(available, ReviewDecisionResolveAsIneffective)
-		}
-		if neg.Level == model.ProcNegativeSuspectedHarm && uniformPassed(postResults) {
-			available = append(available, ReviewDecisionDismissAttribution)
-		}
-		canConfirm := false
-		if stateEv, ok, err := loadCurrentProcedureStateEvent(rx, neg.ProcedureRevisionID.String()); err == nil && ok {
-			canConfirm = CanConfirmReviewedHarm(stateEv)
-		}
-		if neg.Level == model.ProcNegativeSuspectedHarm && neg.LocalContext == nil && uniformMismatch(postResults) && canConfirm {
-			available = append(available, ReviewDecisionConfirmHarm)
-		}
-		if procRow, err := loadProcedureByRevision(rx, neg.ProcedureRevisionID.String()); err == nil &&
-			procRow.IsCurrent && hasValidNegativeResultRevs(rx, neg, *usage) {
-			available = append(available, ReviewDecisionRequestRevision)
-		}
-
-		sel.AvailableDecisions = available
-		for _, r := range postResults {
-			sel.ReplayResultIDs = append(sel.ReplayResultIDs, r.RevisionID)
-		}
-		return nil
+		var sErr error
+		sel, sErr = SelectNegativeReviewTx(rx, negID)
+		return sErr
 	})
 	return sel, err
 }
@@ -496,10 +550,409 @@ type ReviewNegativeRequest struct {
 	NowUS              int64
 }
 
+// HumanNegativeReviewRequest applies a human WebUI/governance decision inside
+// the caller's open store.Tx (single-writer canonical ProcedureNegativeReviewEvent).
+type HumanNegativeReviewRequest struct {
+	NegativeEvidenceID model.ProcedureNegativeEvidenceID
+	Decision           NegativeReviewDecision
+	NowUS              int64
+}
+
 // ReviewNegativeResult returns the committed review event and any state transition event.
 type ReviewNegativeResult struct {
 	Review     ProcedureNegativeReviewEvent
 	StateEvent *model.ProcedureStateEvent
+}
+
+// ApplyNegativeReviewTx adjudicates a pending telemetry-backed negative review
+// inside the caller's open store.Tx with strict Rust v1 replay proof checks,
+// canonical latest_review_json persistence, and atomic procedure FSM + search_docs sync.
+func ApplyNegativeReviewTx(tx *store.Tx, req ReviewNegativeRequest) (ReviewNegativeResult, error) {
+	if tx == nil || len(req.ResultRevisionIDs) == 0 {
+		return ReviewNegativeResult{}, ErrInvalidInput
+	}
+	if req.Decision == ReviewDecisionRequestRevision {
+		return ReviewNegativeResult{}, ErrUnsupportedTarget
+	}
+	resRevIDs := slices.Clone(req.ResultRevisionIDs)
+	slices.Sort(resRevIDs)
+	resRevIDs = slices.Compact(resRevIDs)
+	now := req.NowUS
+
+	negRow, neg, curReview, err := loadNegativeWithReview(tx.ReadTx, req.NegativeEvidenceID.String())
+	if err != nil {
+		return ReviewNegativeResult{}, err
+	}
+	if curReview.Status != model.ProcNegReviewPending || now < curReview.CreatedAtUS {
+		return ReviewNegativeResult{}, ErrInvalidInput
+	}
+	usage, err := loadCurrentProcedureUsage(tx.ReadTx, neg.ProcedureUsageID.String())
+	if err != nil {
+		return ReviewNegativeResult{}, err
+	}
+	proofUsage := usage
+	if req.SuccessorUsageID != nil {
+		u, err := loadCurrentProcedureUsage(tx.ReadTx, req.SuccessorUsageID.String())
+		if err != nil {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		proofUsage = u
+	}
+
+	proofAfter := uint64(negRow.UpdatedSeq)
+	results := make([]ResultEvidenceRecord, 0, len(resRevIDs))
+	for _, id := range resRevIDs {
+		res, seq, err := loadResultByRevision(tx.ReadTx, id.String())
+		if err != nil {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		if req.Decision != ReviewDecisionResolveAsIneffective && seq <= proofAfter {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		if !slices.Contains(proofUsage.AttemptIDs, res.AttemptID) {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		results = append(results, res)
+	}
+
+	var targetStatus model.ProcedureNegativeReviewStatus
+	var reason string
+	switch req.Decision {
+	case ReviewDecisionResolveAsIneffective:
+		if neg.Level != model.ProcNegativeIneffective || !isIneffectiveProofValid(tx.ReadTx, neg, *usage) {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		refStrs := make([]string, len(resRevIDs))
+		for i, id := range resRevIDs {
+			refStrs[i] = id.String()
+		}
+		if !slices.Equal(refStrs, neg.EvidenceRefs) {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		targetStatus = model.ProcNegReviewDismissed
+		reason = "resolve_as_ineffective"
+
+	case ReviewDecisionDismissAttribution:
+		if neg.Level != model.ProcNegativeSuspectedHarm || !uniformPassed(results) {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		targetStatus = model.ProcNegReviewDismissed
+		reason = "dismiss_attribution"
+
+	case ReviewDecisionConfirmHarm:
+		if neg.Level != model.ProcNegativeSuspectedHarm || neg.LocalContext != nil || !uniformMismatch(results) {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		stateEv, ok, err := loadCurrentProcedureStateEvent(tx.ReadTx, neg.ProcedureRevisionID.String())
+		if err != nil || !ok || !CanConfirmReviewedHarm(stateEv) {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		targetStatus = model.ProcNegReviewUpheld
+		reason = "confirm_harm"
+
+	case ReviewDecisionSuccessorSuperseded:
+		if req.SuccessorUsageID == nil || proofUsage.ProcedureUsageID == usage.ProcedureUsageID {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		oldProcRow, err := loadProcedureByRevision(tx.ReadTx, neg.ProcedureRevisionID.String())
+		if err != nil {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		succProcRow, err := loadProcedureByRevision(tx.ReadTx, proofUsage.ProcedureRevisionID.String())
+		if err != nil {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		var oldRev, succRev model.ProcedureRevision
+		if json.Unmarshal([]byte(oldProcRow.PayloadJSON), &oldRev) != nil ||
+			json.Unmarshal([]byte(succProcRow.PayloadJSON), &succRev) != nil {
+			return ReviewNegativeResult{}, ErrStoreCorrupt
+		}
+		if proofUsage.OutcomeSupported != model.ProcTruthTrue ||
+			!LocalContextCompatible(proofUsage.LocalContext, usage.LocalContext) ||
+			succRev.ProcedureID != oldRev.ProcedureID ||
+			succRev.ParentRevisionID == nil || *succRev.ParentRevisionID != oldRev.RevisionID {
+			return ReviewNegativeResult{}, ErrInvalidInput
+		}
+		for _, id := range resRevIDs {
+			if !slices.Contains(proofUsage.EvidenceRefs, id.String()) {
+				return ReviewNegativeResult{}, ErrInvalidInput
+			}
+		}
+		for _, res := range results {
+			if res.Failure != nil || res.VerifierReceipt == nil || res.VerifierReceipt.Status != VerifierStatusPassed {
+				return ReviewNegativeResult{}, ErrInvalidInput
+			}
+		}
+		targetStatus = model.ProcNegReviewSuperseded
+		reason = "successor_replay_fixed"
+
+	default:
+		return ReviewNegativeResult{}, ErrInvalidInput
+	}
+
+	predID := curReview.ReviewEventID
+	evRefs := make(codec.NonNilSlice[string], len(resRevIDs))
+	for i, id := range resRevIDs {
+		evRefs[i] = id.String()
+	}
+	var succUsageRev *model.RevisionID
+	if req.SuccessorUsageID != nil {
+		id := proofUsage.UsageRevisionID
+		succUsageRev = &id
+	}
+	nextReview := ProcedureNegativeReviewEvent{
+		ReviewEventID:            model.NewRevisionID(),
+		NegativeEvidenceID:       req.NegativeEvidenceID,
+		PredecessorReviewEventID: &predID,
+		ReviewGeneration:         curReview.ReviewGeneration + 1,
+		Status:                   targetStatus,
+		SuccessorUsageRevisionID: succUsageRev,
+		Reason:                   reason,
+		EvidenceRefs:             evRefs,
+		CreatedAtUS:              now,
+	}
+	if err := nextReview.Validate(); err != nil {
+		return ReviewNegativeResult{}, err
+	}
+	if err := persistNegativeReviewEventTx(tx, negRow, nextReview); err != nil {
+		return ReviewNegativeResult{}, err
+	}
+	out := ReviewNegativeResult{Review: nextReview}
+
+	procRow, err := loadProcedureByRevision(tx.ReadTx, neg.ProcedureRevisionID.String())
+	if err != nil {
+		return ReviewNegativeResult{}, err
+	}
+	isGlobal := procRow.ScopeKind == string(model.ScopeGlobal)
+
+	if req.Decision == ReviewDecisionConfirmHarm {
+		from := model.ProcedurePublicationState(procRow.PublicationState)
+		stateEv := model.ProcedureStateEvent{
+			StateEventID:        model.NewRevisionID(),
+			ProcedureRevisionID: neg.ProcedureRevisionID,
+			FromState:           &from,
+			ToState:             model.ProcedureSuspended,
+			Reason:              model.ProcReasonConfirmedHarm,
+			ResumeState:         nil,
+			EvidenceRefs:        codec.NonNilSlice[string]{neg.NegativeEvidenceID.String()},
+			CreatedAtUS:         now,
+		}
+		if err := stateEv.Validate(); err != nil {
+			return ReviewNegativeResult{}, err
+		}
+		if err := persistProcedureStateEventTx(tx, procRow, stateEv); err != nil {
+			return ReviewNegativeResult{}, err
+		}
+		out.StateEvent = &stateEv
+	} else if (req.Decision == ReviewDecisionDismissAttribution || req.Decision == ReviewDecisionSuccessorSuperseded) &&
+		!isGlobal && neg.LocalContext == nil {
+		stateEv, err := liftReviewHoldOnDismissTx(tx, procRow, neg.NegativeEvidenceID, now, false)
+		if err != nil {
+			return ReviewNegativeResult{}, err
+		}
+		out.StateEvent = stateEv
+	}
+	return out, nil
+}
+
+// AdjudicateNegativeReviewTx is the single-writer tx-level entry point for
+// WebUI/governance negative-evidence review inside the caller's store.Tx:
+//   - Telemetry-backed negative evidence (valid ProcedureNegativeEvidence with a
+//     current procedure_usages row and initial review event): delegates to
+//     SelectNegativeReviewTx + ApplyNegativeReviewTx enforcing exact Rust v1
+//     replay-proof rules (returning ErrNegativeReviewProofUnavailable when proof
+//     is missing or mixed).
+//   - Direct/unlinked/legacy rows without backing procedure_usages telemetry:
+//     persists the exact same canonical ProcedureNegativeReviewEvent JSON into
+//     latest_review_json, suspends on ConfirmHarm, lifts non-global ReviewHold
+//     on DismissAttribution when permitted, and syncs search_docs atomically.
+func AdjudicateNegativeReviewTx(tx *store.Tx, req HumanNegativeReviewRequest) (ReviewNegativeResult, error) {
+	if tx == nil || req.NegativeEvidenceID == "" {
+		return ReviewNegativeResult{}, ErrInvalidInput
+	}
+	var targetStatus model.ProcedureNegativeReviewStatus
+	var reason string
+	switch req.Decision {
+	case ReviewDecisionResolveAsIneffective:
+		targetStatus = model.ProcNegReviewDismissed
+		reason = "resolve_as_ineffective"
+	case ReviewDecisionDismissAttribution:
+		targetStatus = model.ProcNegReviewDismissed
+		reason = "dismiss_attribution"
+	case ReviewDecisionConfirmHarm:
+		targetStatus = model.ProcNegReviewUpheld
+		reason = "confirm_harm"
+	default:
+		return ReviewNegativeResult{}, ErrInvalidInput
+	}
+
+	negRow, err := loadNegativeRow(tx.ReadTx, req.NegativeEvidenceID.String())
+	if err != nil {
+		return ReviewNegativeResult{}, err
+	}
+	if negRow.ReviewStatus != string(model.ProcNegReviewPending) {
+		return ReviewNegativeResult{}, ErrConflict
+	}
+
+	neg, hasCanonicalNeg, hasUsage, hasReviewJSON := inspectTelemetryBackingTx(tx.ReadTx, negRow)
+	if hasCanonicalNeg && hasUsage && hasReviewJSON {
+		sel, err := SelectNegativeReviewTx(tx.ReadTx, req.NegativeEvidenceID)
+		if err != nil {
+			return ReviewNegativeResult{}, err
+		}
+		proofIDs, ok := sel.ProofResultIDs(req.Decision)
+		if !ok {
+			return ReviewNegativeResult{}, ErrNegativeReviewProofUnavailable
+		}
+		return ApplyNegativeReviewTx(tx, ReviewNegativeRequest{
+			NegativeEvidenceID: req.NegativeEvidenceID,
+			Decision:           req.Decision,
+			ResultRevisionIDs:  proofIDs,
+			NowUS:              req.NowUS,
+		})
+	}
+
+	// Unlinked / legacy / direct-seeded row without backing procedure_usages telemetry:
+	// still write canonical ProcedureNegativeReviewEvent JSON via the single writer.
+	var predID *model.RevisionID
+	var nextGen uint32 = 1
+	if prevRev, ok, decErr := decodeNegativeReviewEvent(negRow); decErr == nil && ok && prevRev.ReviewEventID.Validate() == nil {
+		id := prevRev.ReviewEventID
+		predID = &id
+		nextGen = max(prevRev.ReviewGeneration, 1) + 1
+	} else if negRow.LatestReviewID != nil {
+		if id, parseErr := model.ParseRevisionID(*negRow.LatestReviewID); parseErr == nil {
+			predID = &id
+			nextGen = 2
+		}
+	}
+
+	evRefs := make([]string, 0, len(neg.EvidenceRefs)+1)
+	for _, ref := range neg.EvidenceRefs {
+		if strings.TrimSpace(ref) != "" {
+			evRefs = append(evRefs, ref)
+		}
+	}
+	if len(evRefs) == 0 {
+		evRefs = append(evRefs, req.NegativeEvidenceID.String())
+	}
+	slices.Sort(evRefs)
+	evRefs = slices.Compact(evRefs)
+
+	nextReview := ProcedureNegativeReviewEvent{
+		ReviewEventID:            model.NewRevisionID(),
+		NegativeEvidenceID:       req.NegativeEvidenceID,
+		PredecessorReviewEventID: predID,
+		ReviewGeneration:         nextGen,
+		Status:                   targetStatus,
+		SuccessorUsageRevisionID: nil,
+		Reason:                   reason,
+		EvidenceRefs:             codec.NonNilSlice[string](evRefs),
+		CreatedAtUS:              req.NowUS,
+	}
+	if err := persistNegativeReviewEventTx(tx, negRow, nextReview); err != nil {
+		return ReviewNegativeResult{}, err
+	}
+	out := ReviewNegativeResult{Review: nextReview}
+
+	procRow, err := loadProcedureByRevision(tx.ReadTx, negRow.ProcedureRevisionID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return out, nil
+		}
+		return ReviewNegativeResult{}, err
+	}
+	if procRow.RevisionID != negRow.ProcedureRevisionID || !procRow.IsCurrent {
+		return out, nil
+	}
+
+	procRevID, parseErr := model.ParseRevisionID(procRow.RevisionID)
+	if parseErr != nil {
+		return out, nil
+	}
+	pubState := model.ProcedurePublicationState(procRow.PublicationState)
+	if req.Decision == ReviewDecisionConfirmHarm &&
+		(pubState == model.ProcedureActiveProbationary || pubState == model.ProcedureActiveStable ||
+			pubState == model.ProcedureReviewHold || pubState == model.ProcedureSuspended) {
+		curEv, hasCurEv, err := loadCurrentProcedureStateEvent(tx.ReadTx, procRow.RevisionID)
+		if err != nil {
+			return ReviewNegativeResult{}, err
+		}
+		if !(hasCurEv && curEv.ToState == model.ProcedureSuspended && curEv.Reason == model.ProcReasonConfirmedHarm) {
+			from := pubState
+			stateEv := model.ProcedureStateEvent{
+				StateEventID:        model.NewRevisionID(),
+				ProcedureRevisionID: procRevID,
+				FromState:           &from,
+				ToState:             model.ProcedureSuspended,
+				Reason:              model.ProcReasonConfirmedHarm,
+				ResumeState:         nil,
+				EvidenceRefs:        codec.NonNilSlice[string]{req.NegativeEvidenceID.String()},
+				CreatedAtUS:         req.NowUS,
+			}
+			if err := stateEv.Validate(); err != nil {
+				return ReviewNegativeResult{}, err
+			}
+			if err := persistProcedureStateEventTx(tx, procRow, stateEv); err != nil {
+				return ReviewNegativeResult{}, err
+			}
+			out.StateEvent = &stateEv
+		}
+	} else if req.Decision == ReviewDecisionDismissAttribution &&
+		procRow.ScopeKind != string(model.ScopeGlobal) &&
+		neg.LocalContext == nil {
+		stateEv, err := liftReviewHoldOnDismissTx(tx, procRow, req.NegativeEvidenceID, req.NowUS, true)
+		if err != nil {
+			return ReviewNegativeResult{}, err
+		}
+		out.StateEvent = stateEv
+	}
+	return out, nil
+}
+
+// ResolveNegativeRevisionRefsTx resolves Rust-parity revision proposal evidence
+// and source cohort references for a telemetry-backed negative evidence row
+// inside an open ReadTx (returns telemetryBacked=false for unlinked/legacy rows).
+func ResolveNegativeRevisionRefsTx(
+	rx *store.ReadTx,
+	negID model.ProcedureNegativeEvidenceID,
+) (telemetryBacked bool, evidenceRefs []string, sourceCohortRefs []string, err error) {
+	if rx == nil || negID == "" {
+		return false, nil, nil, ErrInvalidInput
+	}
+	negRow, err := loadNegativeRow(rx, negID.String())
+	if err != nil {
+		return false, nil, nil, err
+	}
+	_, hasCanonicalNeg, hasUsage, hasReviewJSON := inspectTelemetryBackingTx(rx, negRow)
+	if !hasCanonicalNeg || !hasUsage || !hasReviewJSON {
+		return false, nil, nil, nil
+	}
+	sel, err := SelectNegativeReviewTx(rx, negID)
+	if err != nil {
+		return true, nil, nil, err
+	}
+	proofIDs, ok := sel.ProofResultIDs(ReviewDecisionRequestRevision)
+	if !ok {
+		return true, nil, nil, ErrNegativeReviewProofUnavailable
+	}
+	srcRefs := make([]string, 0, len(proofIDs))
+	for _, revID := range proofIDs {
+		res, _, err := loadResultByRevision(rx, revID.String())
+		if err != nil {
+			return true, nil, nil, ErrNegativeReviewProofUnavailable
+		}
+		srcRefs = append(srcRefs, res.ResultEvidenceID.String())
+	}
+	slices.Sort(srcRefs)
+	srcRefs = slices.Compact(srcRefs)
+	if len(srcRefs) == 0 {
+		return true, nil, nil, ErrNegativeReviewProofUnavailable
+	}
+	evRefs := append(slices.Clone(srcRefs), negID.String())
+	slices.Sort(evRefs)
+	evRefs = slices.Compact(evRefs)
+	return true, evRefs, srcRefs, nil
 }
 
 // ReviewNegative adjudicates a pending negative review with strict replay proof checks:
@@ -514,223 +967,98 @@ func (s *Service) ReviewNegative(ctx context.Context, req ReviewNegativeRequest)
 	if req.Decision == ReviewDecisionRequestRevision {
 		return ReviewNegativeResult{}, ErrUnsupportedTarget
 	}
-	resRevIDs := slices.Clone(req.ResultRevisionIDs)
-	slices.Sort(resRevIDs)
-	resRevIDs = slices.Compact(resRevIDs)
-	now := s.nowUS(req.NowUS)
+	req.NowUS = s.nowUS(req.NowUS)
 
 	var out ReviewNegativeResult
 	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		negRow, neg, curReview, err := loadNegativeWithReview(tx.ReadTx, req.NegativeEvidenceID.String())
-		if err != nil {
-			return err
-		}
-		if curReview.Status != model.ProcNegReviewPending || now < curReview.CreatedAtUS {
-			return ErrInvalidInput
-		}
-		usage, err := loadCurrentProcedureUsage(tx.ReadTx, neg.ProcedureUsageID.String())
-		if err != nil {
-			return err
-		}
-		proofUsage := usage
-		if req.SuccessorUsageID != nil {
-			u, err := loadCurrentProcedureUsage(tx.ReadTx, req.SuccessorUsageID.String())
-			if err != nil {
-				return ErrInvalidInput
-			}
-			proofUsage = u
-		}
-
-		proofAfter := uint64(negRow.UpdatedSeq)
-		results := make([]ResultEvidenceRecord, 0, len(resRevIDs))
-		for _, id := range resRevIDs {
-			res, seq, err := loadResultByRevision(tx.ReadTx, id.String())
-			if err != nil {
-				return ErrInvalidInput
-			}
-			if req.Decision != ReviewDecisionResolveAsIneffective && seq <= proofAfter {
-				return ErrInvalidInput
-			}
-			if !slices.Contains(proofUsage.AttemptIDs, res.AttemptID) {
-				return ErrInvalidInput
-			}
-			results = append(results, res)
-		}
-
-		var targetStatus model.ProcedureNegativeReviewStatus
-		var reason string
-		switch req.Decision {
-		case ReviewDecisionResolveAsIneffective:
-			if neg.Level != model.ProcNegativeIneffective || !isIneffectiveProofValid(tx.ReadTx, neg, *usage) {
-				return ErrInvalidInput
-			}
-			refStrs := make([]string, len(resRevIDs))
-			for i, id := range resRevIDs {
-				refStrs[i] = id.String()
-			}
-			if !slices.Equal(refStrs, neg.EvidenceRefs) {
-				return ErrInvalidInput
-			}
-			targetStatus = model.ProcNegReviewDismissed
-			reason = "resolve_as_ineffective"
-
-		case ReviewDecisionDismissAttribution:
-			if neg.Level != model.ProcNegativeSuspectedHarm || !uniformPassed(results) {
-				return ErrInvalidInput
-			}
-			targetStatus = model.ProcNegReviewDismissed
-			reason = "dismiss_attribution"
-
-		case ReviewDecisionConfirmHarm:
-			if neg.Level != model.ProcNegativeSuspectedHarm || neg.LocalContext != nil || !uniformMismatch(results) {
-				return ErrInvalidInput
-			}
-			stateEv, ok, err := loadCurrentProcedureStateEvent(tx.ReadTx, neg.ProcedureRevisionID.String())
-			if err != nil || !ok || !CanConfirmReviewedHarm(stateEv) {
-				return ErrInvalidInput
-			}
-			targetStatus = model.ProcNegReviewUpheld
-			reason = "confirm_harm"
-
-		case ReviewDecisionSuccessorSuperseded:
-			if req.SuccessorUsageID == nil || proofUsage.ProcedureUsageID == usage.ProcedureUsageID {
-				return ErrInvalidInput
-			}
-			oldProcRow, err := loadProcedureByRevision(tx.ReadTx, neg.ProcedureRevisionID.String())
-			if err != nil {
-				return ErrInvalidInput
-			}
-			succProcRow, err := loadProcedureByRevision(tx.ReadTx, proofUsage.ProcedureRevisionID.String())
-			if err != nil {
-				return ErrInvalidInput
-			}
-			var oldRev, succRev model.ProcedureRevision
-			if json.Unmarshal([]byte(oldProcRow.PayloadJSON), &oldRev) != nil ||
-				json.Unmarshal([]byte(succProcRow.PayloadJSON), &succRev) != nil {
-				return ErrStoreCorrupt
-			}
-			if proofUsage.OutcomeSupported != model.ProcTruthTrue ||
-				!LocalContextCompatible(proofUsage.LocalContext, usage.LocalContext) ||
-				succRev.ProcedureID != oldRev.ProcedureID ||
-				succRev.ParentRevisionID == nil || *succRev.ParentRevisionID != oldRev.RevisionID {
-				return ErrInvalidInput
-			}
-			for _, id := range resRevIDs {
-				if !slices.Contains(proofUsage.EvidenceRefs, id.String()) {
-					return ErrInvalidInput
-				}
-			}
-			for _, res := range results {
-				if res.Failure != nil || res.VerifierReceipt == nil || res.VerifierReceipt.Status != VerifierStatusPassed {
-					return ErrInvalidInput
-				}
-			}
-			targetStatus = model.ProcNegReviewSuperseded
-			reason = "successor_replay_fixed"
-
-		default:
-			return ErrInvalidInput
-		}
-
-		predID := curReview.ReviewEventID
-		evRefs := make(codec.NonNilSlice[string], len(resRevIDs))
-		for i, id := range resRevIDs {
-			evRefs[i] = id.String()
-		}
-		var succUsageRev *model.RevisionID
-		if req.SuccessorUsageID != nil {
-			id := proofUsage.UsageRevisionID
-			succUsageRev = &id
-		}
-		nextReview := ProcedureNegativeReviewEvent{
-			ReviewEventID:            model.NewRevisionID(),
-			NegativeEvidenceID:       req.NegativeEvidenceID,
-			PredecessorReviewEventID: &predID,
-			ReviewGeneration:         curReview.ReviewGeneration + 1,
-			Status:                   targetStatus,
-			SuccessorUsageRevisionID: succUsageRev,
-			Reason:                   reason,
-			EvidenceRefs:             evRefs,
-			CreatedAtUS:              now,
-		}
-		revJSON, err := json.Marshal(nextReview)
-		if err != nil {
-			return err
-		}
-		revIDStr := nextReview.ReviewEventID.String()
-		revJSONStr := string(revJSON)
-
-		updatedNegRow := negRow
-		updatedNegRow.ReviewStatus = string(targetStatus)
-		updatedNegRow.LatestReviewID = &revIDStr
-		updatedNegRow.LatestReviewJSON = &revJSONStr
-		updatedNegRow.UpdatedSeq = 0
-		if err := tx.UpsertProcedureNegativeEvidence(updatedNegRow); err != nil {
-			return err
-		}
-		out.Review = nextReview
-
-		procRow, err := loadProcedureByRevision(tx.ReadTx, neg.ProcedureRevisionID.String())
-		if err != nil {
-			return err
-		}
-		isGlobal := procRow.ScopeKind == string(model.ScopeGlobal)
-
-		if req.Decision == ReviewDecisionConfirmHarm {
-			from := model.ProcedurePublicationState(procRow.PublicationState)
-			stateEv := model.ProcedureStateEvent{
-				StateEventID:        model.NewRevisionID(),
-				ProcedureRevisionID: neg.ProcedureRevisionID,
-				FromState:           &from,
-				ToState:             model.ProcedureSuspended,
-				Reason:              model.ProcReasonConfirmedHarm,
-				ResumeState:         nil,
-				EvidenceRefs:        codec.NonNilSlice[string]{neg.NegativeEvidenceID.String()},
-				CreatedAtUS:         now,
-			}
-			if err := stateEv.Validate(); err != nil {
-				return err
-			}
-			if err := persistProcedureStateEventTx(tx, procRow, stateEv); err != nil {
-				return err
-			}
-			out.StateEvent = &stateEv
-		} else if (req.Decision == ReviewDecisionDismissAttribution || req.Decision == ReviewDecisionSuccessorSuperseded) &&
-			!isGlobal && neg.LocalContext == nil {
-			curStateEv, ok, err := loadCurrentProcedureStateEvent(tx.ReadTx, neg.ProcedureRevisionID.String())
-			if err != nil {
-				return err
-			}
-			if ok && curStateEv.ToState == model.ProcedureReviewHold && curStateEv.Reason == model.ProcReasonSuspectedHarm {
-				otherUnresolved, err := hasOtherUnresolvedUnboundedHarm(tx.ReadTx, neg.ProcedureRevisionID.String(), neg.NegativeEvidenceID)
-				if err != nil {
-					return err
-				}
-				if !otherUnresolved {
-					from := model.ProcedureReviewHold
-					stateEv := model.ProcedureStateEvent{
-						StateEventID:        model.NewRevisionID(),
-						ProcedureRevisionID: neg.ProcedureRevisionID,
-						FromState:           &from,
-						ToState:             model.ProcedureActiveProbationary,
-						Reason:              model.ProcReasonManual,
-						ResumeState:         nil,
-						EvidenceRefs:        codec.NonNilSlice[string]{neg.NegativeEvidenceID.String()},
-						CreatedAtUS:         now,
-					}
-					if err := stateEv.Validate(); err != nil {
-						return err
-					}
-					if err := persistProcedureStateEventTx(tx, procRow, stateEv); err != nil {
-						return err
-					}
-					out.StateEvent = &stateEv
-				}
-			}
-		}
-		return nil
+		var aErr error
+		out, aErr = ApplyNegativeReviewTx(tx, req)
+		return aErr
 	})
 	return out, err
+}
+
+func persistNegativeReviewEventTx(
+	tx *store.Tx,
+	negRow store.ProcedureNegativeEvidence,
+	ev ProcedureNegativeReviewEvent,
+) error {
+	revJSON, err := codec.MarshalCanonical(ev)
+	if err != nil {
+		return err
+	}
+	revIDStr := ev.ReviewEventID.String()
+	revJSONStr := string(revJSON)
+	updatedNegRow := negRow
+	updatedNegRow.ReviewStatus = string(ev.Status)
+	updatedNegRow.LatestReviewID = &revIDStr
+	updatedNegRow.LatestReviewJSON = &revJSONStr
+	updatedNegRow.UpdatedSeq = 0
+	return tx.UpsertProcedureNegativeEvidence(updatedNegRow)
+}
+
+func inspectTelemetryBackingTx(
+	rx *store.ReadTx,
+	negRow store.ProcedureNegativeEvidence,
+) (neg model.ProcedureNegativeEvidence, hasCanonicalNeg bool, hasUsage bool, hasReviewJSON bool) {
+	if json.Unmarshal([]byte(negRow.PayloadJSON), &neg) == nil &&
+		neg.NegativeEvidenceID.String() == negRow.NegativeEvidenceID &&
+		neg.Validate() == nil {
+		hasCanonicalNeg = true
+		if _, err := loadCurrentProcedureUsage(rx, neg.ProcedureUsageID.String()); err == nil {
+			hasUsage = true
+		}
+	}
+	if negRow.LatestReviewJSON != nil && *negRow.LatestReviewJSON != "" {
+		hasReviewJSON = true
+	}
+	return neg, hasCanonicalNeg, hasUsage, hasReviewJSON
+}
+
+func liftReviewHoldOnDismissTx(
+	tx *store.Tx,
+	procRow *store.Procedure,
+	negID model.ProcedureNegativeEvidenceID,
+	now int64,
+	allowUnseededStateEvent bool,
+) (*model.ProcedureStateEvent, error) {
+	curStateEv, ok, err := loadCurrentProcedureStateEvent(tx.ReadTx, procRow.RevisionID)
+	if err != nil {
+		return nil, err
+	}
+	heldForSuspectedHarm := ok &&
+		curStateEv.ToState == model.ProcedureReviewHold &&
+		curStateEv.Reason == model.ProcReasonSuspectedHarm
+	if !heldForSuspectedHarm &&
+		!(allowUnseededStateEvent && !ok && procRow.PublicationState == string(model.ProcedureReviewHold)) {
+		return nil, nil
+	}
+	otherUnresolved, err := hasOtherUnresolvedUnboundedHarm(tx.ReadTx, procRow.RevisionID, negID)
+	if err != nil || otherUnresolved {
+		return nil, err
+	}
+	procRevID, err := model.ParseRevisionID(procRow.RevisionID)
+	if err != nil {
+		return nil, err
+	}
+	from := model.ProcedureReviewHold
+	stateEv := model.ProcedureStateEvent{
+		StateEventID:        model.NewRevisionID(),
+		ProcedureRevisionID: procRevID,
+		FromState:           &from,
+		ToState:             model.ProcedureActiveProbationary,
+		Reason:              model.ProcReasonManual,
+		ResumeState:         nil,
+		EvidenceRefs:        codec.NonNilSlice[string]{negID.String()},
+		CreatedAtUS:         now,
+	}
+	if err := stateEv.Validate(); err != nil {
+		return nil, err
+	}
+	if err := persistProcedureStateEventTx(tx, procRow, stateEv); err != nil {
+		return nil, err
+	}
+	return &stateEv, nil
 }
 
 // --- FSM Publication Transitions, ReviewHold & Rollback ---
@@ -919,20 +1247,32 @@ func uniformMismatch(results []ResultEvidenceRecord) bool {
 	return true
 }
 
-func hasValidNegativeResultRevs(r *store.ReadTx, neg model.ProcedureNegativeEvidence, usage model.ProcedureUsageRevision) bool {
+func parseValidNegativeResultRevs(
+	r *store.ReadTx,
+	neg model.ProcedureNegativeEvidence,
+	usage model.ProcedureUsageRevision,
+) ([]model.RevisionID, bool) {
 	if len(neg.EvidenceRefs) == 0 || len(neg.EvidenceRefs) > MaxCandidates {
-		return false
+		return nil, false
 	}
+	ids := make([]model.RevisionID, 0, len(neg.EvidenceRefs))
 	for _, ref := range neg.EvidenceRefs {
-		if _, err := model.ParseRevisionID(ref); err != nil {
-			return false
+		id, err := model.ParseRevisionID(ref)
+		if err != nil {
+			return nil, false
 		}
 		res, _, err := loadResultByRevision(r, ref)
 		if err != nil || !slices.Contains(usage.AttemptIDs, res.AttemptID) {
-			return false
+			return nil, false
 		}
+		ids = append(ids, id)
 	}
-	return true
+	return ids, true
+}
+
+func hasValidNegativeResultRevs(r *store.ReadTx, neg model.ProcedureNegativeEvidence, usage model.ProcedureUsageRevision) bool {
+	_, ok := parseValidNegativeResultRevs(r, neg, usage)
+	return ok
 }
 
 func isIneffectiveProofValid(r *store.ReadTx, neg model.ProcedureNegativeEvidence, usage model.ProcedureUsageRevision) bool {
@@ -967,6 +1307,9 @@ func hasOtherUnresolvedUnboundedHarm(r *store.ReadTx, procRevID string, excludeI
 		var other model.ProcedureNegativeEvidence
 		if err := json.Unmarshal([]byte(row.PayloadJSON), &other); err != nil {
 			return false, ErrStoreCorrupt
+		}
+		if other.Level == "" {
+			other.Level = model.ProcedureNegativeLevel(row.Level)
 		}
 		if IsUnresolvedUnboundedHarm(other, model.ProcedureNegativeReviewStatus(row.ReviewStatus)) {
 			return true, nil
