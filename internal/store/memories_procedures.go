@@ -851,139 +851,22 @@ func worktreeNotPurgedCond(col string) string {
 
 // ResolveTaskScopeLinks resolves all controlling repository IDs and linked worktree
 // IDs for taskID across all 6 closure sources: workstreams, work_episodes,
-// work_attempts, work_bindings, tasks.payload_json.scope_memberships, and worktrees.
+// work_attempts, work_bindings, tasks.payload_json, and worktrees.
 func (r *ReadTx) ResolveTaskScopeLinks(taskID string) (repos []string, worktrees []string, err error) {
 	if r == nil || r.conn == nil || taskID == "" {
 		return nil, nil, nil
 	}
-	repoSet := make(map[string]struct{})
-	wtSet := make(map[string]struct{})
-	addRepo := func(s string) {
-		if s != "" {
-			repoSet[s] = struct{}{}
-		}
-	}
-	addWt := func(s string) {
-		if s != "" {
-			wtSet[s] = struct{}{}
-		}
-	}
-
-	// Sources 1-4: workstreams, work_episodes, work_attempts, work_bindings.
-	stmt, _, err := r.conn.Prepare(`
-		SELECT repository_id, worktree_id FROM workstreams WHERE task_id = ?
-		UNION
-		SELECT repository_id, worktree_id FROM work_episodes WHERE task_id = ?
-		UNION
-		SELECT repository_id, worktree_id FROM work_attempts WHERE task_id = ?
-		UNION
-		SELECT repository_id, worktree_id FROM work_bindings WHERE primary_task_id = ?
-	`)
+	closures, err := ResolveTaskScopeClosures(r.ctx, r, []string{taskID})
 	if err != nil {
 		return nil, nil, err
 	}
-	for i := 1; i <= 4; i++ {
-		stmt.BindText(i, taskID)
-	}
-	for stmt.Step() {
-		if repo := scanNullText(stmt, 0); repo != nil {
-			addRepo(*repo)
-		}
-		if wt := scanNullText(stmt, 1); wt != nil {
-			addWt(*wt)
-		}
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return nil, nil, stepErr
-	}
-
-	// Source 5: tasks.payload_json.scope_memberships.
-	tStmt, _, err := r.conn.Prepare(`SELECT payload_json FROM tasks WHERE task_id = ?`)
-	if err != nil {
-		return nil, nil, err
-	}
-	tStmt.BindText(1, taskID)
-	for tStmt.Step() {
-		var tp taskScopePayload
-		if json.Unmarshal([]byte(tStmt.ColumnText(0)), &tp) == nil {
-			for _, sm := range tp.ScopeMemberships {
-				if sm.RepositoryInstanceID != nil {
-					addRepo(*sm.RepositoryInstanceID)
-				}
-				if sm.RepositoryID != nil {
-					addRepo(*sm.RepositoryID)
-				}
-				if sm.WorktreeInstanceID != nil {
-					addWt(*sm.WorktreeInstanceID)
-				}
-				if sm.WorktreeID != nil {
-					addWt(*sm.WorktreeID)
-				}
-				for _, w := range sm.WorktreeInstanceIDs {
-					addWt(w)
-				}
-				for _, w := range sm.WorktreeIDs {
-					addWt(w)
-				}
-			}
-		}
-	}
-	tErr := tStmt.Err()
-	tStmt.Close()
-	if tErr != nil {
-		return nil, nil, tErr
-	}
-
-	// Source 6: worktree_id -> worktrees.repository_id.
-	if len(wtSet) > 0 {
-		worktrees = make([]string, 0, len(wtSet))
-		for wid := range wtSet {
-			worktrees = append(worktrees, wid)
-		}
-		sort.Strings(worktrees)
-		const batchSize = 64
-		for start := 0; start < len(worktrees); start += batchSize {
-			end := min(start+batchSize, len(worktrees))
-			batch := worktrees[start:end]
-			ph := strings.Repeat("?,", len(batch))
-			ph = ph[:len(ph)-1]
-			wStmt, _, err := r.conn.Prepare(
-				`SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id IN (` + ph + `)`,
-			)
-			if err != nil {
-				return nil, nil, err
-			}
-			for i, wid := range batch {
-				wStmt.BindText(i+1, wid)
-			}
-			for wStmt.Step() {
-				if repo := scanNullText(wStmt, 0); repo != nil {
-					addRepo(*repo)
-				}
-			}
-			wErr := wStmt.Err()
-			wStmt.Close()
-			if wErr != nil {
-				return nil, nil, wErr
-			}
-		}
-	}
-
-	if len(repoSet) > 0 {
-		repos = make([]string, 0, len(repoSet))
-		for rid := range repoSet {
-			repos = append(repos, rid)
-		}
-		sort.Strings(repos)
-	}
-	return repos, worktrees, nil
+	cl := closures[taskID]
+	return cl.Repos, cl.Worktrees, nil
 }
 
 // ResolveTaskControllingRepos resolves all controlling repository IDs for taskID
 // across all 6 closure sources: workstreams, work_episodes, work_attempts,
-// work_bindings, tasks.payload_json.scope_memberships, and worktrees.
+// work_bindings, tasks.payload_json, and worktrees.
 func (r *ReadTx) ResolveTaskControllingRepos(taskID string) ([]string, error) {
 	repos, _, err := r.ResolveTaskScopeLinks(taskID)
 	return repos, err
@@ -991,7 +874,7 @@ func (r *ReadTx) ResolveTaskControllingRepos(taskID string) ([]string, error) {
 
 // ListWorktreeLinkedTaskIDs returns all distinct task IDs linked to worktreeID
 // across workstreams, work_episodes, work_attempts, work_bindings, and
-// tasks.payload_json.scope_memberships.
+// tasks.payload_json.
 func (r *ReadTx) ListWorktreeLinkedTaskIDs(worktreeID string) ([]string, error) {
 	if r == nil || r.conn == nil || worktreeID == "" {
 		return nil, nil
@@ -1036,31 +919,29 @@ func (r *ReadTx) ListWorktreeLinkedTaskIDs(worktreeID string) ([]string, error) 
 	for tStmt.Step() {
 		tid := tStmt.ColumnText(0)
 		var tp taskScopePayload
-		if json.Unmarshal([]byte(tStmt.ColumnText(1)), &tp) == nil {
-			for _, sm := range tp.ScopeMemberships {
-				matched := (sm.WorktreeInstanceID != nil && *sm.WorktreeInstanceID == worktreeID) ||
-					(sm.WorktreeID != nil && *sm.WorktreeID == worktreeID)
-				if !matched {
-					for _, w := range sm.WorktreeInstanceIDs {
-						if w == worktreeID {
-							matched = true
-							break
-						}
-					}
-				}
-				if !matched {
-					for _, w := range sm.WorktreeIDs {
-						if w == worktreeID {
-							matched = true
-							break
-						}
-					}
-				}
-				if matched {
-					addTask(tid)
+		if json.Unmarshal([]byte(tStmt.ColumnText(1)), &tp) != nil {
+			continue
+		}
+		matched := false
+		for _, w := range tp.topLevelWorktreeIDs() {
+			if w == worktreeID {
+				matched = true
+				break
+			}
+		}
+		for _, sm := range tp.ScopeMemberships {
+			if matched {
+				break
+			}
+			for _, w := range sm.worktreeIDs() {
+				if w == worktreeID {
+					matched = true
 					break
 				}
 			}
+		}
+		if matched {
+			addTask(tid)
 		}
 	}
 	tErr := tStmt.Err()
@@ -1068,16 +949,7 @@ func (r *ReadTx) ListWorktreeLinkedTaskIDs(worktreeID string) ([]string, error) 
 	if tErr != nil {
 		return nil, tErr
 	}
-
-	if len(taskSet) == 0 {
-		return nil, nil
-	}
-	out := make([]string, 0, len(taskSet))
-	for tid := range taskSet {
-		out = append(out, tid)
-	}
-	sort.Strings(out)
-	return out, nil
+	return sortedMapKeys(taskSet), nil
 }
 
 // ResolveTaskControllingRepos resolves controlling repository IDs for taskID on any store.Reader.
@@ -1089,49 +961,18 @@ func ResolveTaskControllingRepos(r Reader, taskID string) ([]string, error) {
 }
 
 func (r *ReadTx) isRepoBlocked(repoID string) (bool, error) {
-	if r == nil || r.conn == nil || repoID == "" {
-		return false, nil
-	}
-	n, err := querySingleInt64(r.conn, `
-		SELECT EXISTS (SELECT 1 FROM scope_purges WHERE repository_id = ?)
-		    OR EXISTS (
-		         SELECT 1 FROM repositories
-		         WHERE repository_id = ? AND (user_disabled = 1 OR trust_revoked = 1)
-		       )
-	`, repoID, repoID)
-	if err != nil {
-		return false, err
-	}
-	return n != 0, nil
+	return IsRepositoryBlocked(r, repoID)
 }
 
 func (r *ReadTx) isWorktreeBlocked(wtID string) (bool, error) {
 	if r == nil || r.conn == nil || wtID == "" {
 		return false, nil
 	}
-	stmt, _, err := r.conn.Prepare(`SELECT DISTINCT repository_id FROM worktrees WHERE worktree_id = ?`)
+	byWt, err := ResolveWorktreeReposBatch(r.ctx, r, []string{wtID})
 	if err != nil {
 		return false, err
 	}
-	stmt.BindText(1, wtID)
-	var repos []string
-	for stmt.Step() {
-		if rid := scanNullText(stmt, 0); rid != nil && *rid != "" {
-			repos = append(repos, *rid)
-		}
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return false, stepErr
-	}
-	for _, rid := range repos {
-		blocked, err := r.isRepoBlocked(rid)
-		if err != nil || blocked {
-			return blocked, err
-		}
-	}
-	return false, nil
+	return AnyRepositoryBlocked(r, byWt[wtID])
 }
 
 // IsTaskReadable returns false if ANY controlling repository of taskID across the

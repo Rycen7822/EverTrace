@@ -2112,8 +2112,43 @@ func (m taskScopeMembershipPayload) worktreeIDs() []string {
 	return out
 }
 
+type taskTopLevelScopePayload struct {
+	RepositoryInstanceID string `json:"repository_instance_id"`
+	RepositoryID         string `json:"repository_id"`
+	WorktreeInstanceID   string `json:"worktree_instance_id"`
+	WorktreeID           string `json:"worktree_id"`
+}
+
 type taskScopePayload struct {
+	taskScopeMembershipPayload
+	Scope            *taskTopLevelScopePayload    `json:"scope"`
 	ScopeMemberships []taskScopeMembershipPayload `json:"scope_memberships"`
+}
+
+func (p taskScopePayload) topLevelRepoIDs() []string {
+	out := p.taskScopeMembershipPayload.repoIDs()
+	if p.Scope != nil {
+		if p.Scope.RepositoryInstanceID != "" {
+			out = append(out, p.Scope.RepositoryInstanceID)
+		}
+		if p.Scope.RepositoryID != "" {
+			out = append(out, p.Scope.RepositoryID)
+		}
+	}
+	return out
+}
+
+func (p taskScopePayload) topLevelWorktreeIDs() []string {
+	out := p.taskScopeMembershipPayload.worktreeIDs()
+	if p.Scope != nil {
+		if p.Scope.WorktreeInstanceID != "" {
+			out = append(out, p.Scope.WorktreeInstanceID)
+		}
+		if p.Scope.WorktreeID != "" {
+			out = append(out, p.Scope.WorktreeID)
+		}
+	}
+	return out
 }
 
 func collectTaskIDsByScopeMemberships(
