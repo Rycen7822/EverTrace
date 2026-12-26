@@ -272,7 +272,7 @@ func (s *Scheduler) runParallelSynthesisJob(
 		out, err := synthesis.ExecuteJob(
 			ctx,
 			s.store,
-			s.getLLMClient(),
+			s.llmClient,
 			s.quota,
 			s.cas,
 			cfg,
@@ -405,7 +405,7 @@ func (s *Scheduler) runSerialSynthesisJob(
 		segOut, err := segment.ExecuteJob(
 			jobCtx,
 			s.store,
-			s.getLLMClient(),
+			s.llmClient,
 			s.quota,
 			s.cas,
 			cfg,

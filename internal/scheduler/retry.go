@@ -49,15 +49,6 @@ func SegmentationRetryBackoffUS(attempt uint32, nowUS int64) int64 {
 	return segment.RetryBackoffUS(attempt, nowUS)
 }
 
-// CaptureStaleRetryBackoffUS returns nowUS + 5s (RetryDelay).
-func CaptureStaleRetryBackoffUS(nowUS int64) int64 {
-	delayUS := int64(RetryDelay / 1000)
-	if math.MaxInt64-nowUS < delayUS {
-		return math.MaxInt64
-	}
-	return nowUS + delayUS
-}
-
 // EncodeTerminalAudit canonically encodes a job terminal audit JSON string.
 func EncodeTerminalAudit(outcome, reason string, resultRef *string) string {
 	return store.EncodeTerminalAudit(outcome, reason, resultRef)

@@ -18,7 +18,6 @@ import (
 	"evertrace/internal/pipeline/segment"
 	"evertrace/internal/pipeline/synthesis"
 	"evertrace/internal/procedure"
-	"evertrace/internal/recall"
 	"evertrace/internal/store"
 )
 
@@ -33,7 +32,6 @@ type Scheduler struct {
 
 	llmClient llm.SemanticClient
 	embClient llm.EmbeddingClient
-	clientMu  sync.RWMutex
 	circuit   *llm.CircuitBreaker
 	sem       *llm.DynamicSemaphore
 	quota     llm.QuotaLedger
@@ -46,7 +44,6 @@ type Scheduler struct {
 	importer   importer.SessionImporter
 	inventory  importer.InventoryScanner
 	procedure  *procedure.Service
-	recall     *recall.Worker
 	cas        segment.CASReader
 
 	captureAdmission   CaptureAdmissionFunc
@@ -83,7 +80,6 @@ type Scheduler struct {
 	loopEnd chan struct{}
 
 	lastFrontier atomic.Int64
-	lastImport   atomic.Bool
 }
 
 // New constructs a Scheduler wired to the provided store, config, and services.
@@ -128,7 +124,6 @@ func New(opts Options) (*Scheduler, error) {
 		importer:           opts.Importer,
 		inventory:          opts.Inventory,
 		procedure:          opts.Procedure,
-		recall:             opts.Recall,
 		cas:                opts.CAS,
 		captureAdmission:   opts.CaptureAdmission,
 		accessChecker:      opts.AccessChecker,
@@ -162,20 +157,6 @@ func New(opts Options) (*Scheduler, error) {
 // IdleTracker exposes the scheduler's IdleTracker (for diagnostics and tests).
 func (s *Scheduler) IdleTracker() *IdleTracker { return s.idle }
 
-// Backfill exposes the scheduler's EmbeddingBackfillCoordinator.
-func (s *Scheduler) Backfill() *EmbeddingBackfillCoordinator { return s.backfill }
-
-// Barrier exposes the scheduler's MaintenanceBarrier.
-func (s *Scheduler) Barrier() *MaintenanceBarrier { return s.barrier }
-
-// SetPaused toggles browse-only scheduler pause mode.
-func (s *Scheduler) SetPaused(paused bool) {
-	s.paused.Store(paused)
-	if !paused {
-		s.WakeNow()
-	}
-}
-
 // Paused reports whether the scheduler is paused (browse-only mode).
 func (s *Scheduler) Paused() bool { return s.paused.Load() }
 
@@ -188,33 +169,6 @@ func (s *Scheduler) ActiveConfig() *config.EffectiveConfig {
 		}
 	}
 	return s.activeCfg.Load()
-}
-
-// SetClients atomically replaces the LLM and/or Embedding clients (e.g. after
-// a hot config reload that changes base_url, provider, or model).
-func (s *Scheduler) SetClients(llmClient llm.SemanticClient, embClient llm.EmbeddingClient) {
-	s.clientMu.Lock()
-	if llmClient != nil {
-		s.llmClient = llmClient
-	}
-	if embClient != nil {
-		s.embClient = embClient
-	}
-	s.clientMu.Unlock()
-}
-
-func (s *Scheduler) getLLMClient() llm.SemanticClient {
-	s.clientMu.RLock()
-	c := s.llmClient
-	s.clientMu.RUnlock()
-	return c
-}
-
-func (s *Scheduler) getEmbeddingClient() llm.EmbeddingClient {
-	s.clientMu.RLock()
-	c := s.embClient
-	s.clientMu.RUnlock()
-	return c
 }
 
 // OnConfigReload handles hot config reloads:
@@ -233,11 +187,11 @@ func (s *Scheduler) OnConfigReload(next *config.EffectiveConfig) {
 	if s.sem != nil && llmCfg.MaxConcurrency > 0 {
 		s.sem.SetLimit(llmCfg.MaxConcurrency)
 	}
-	if c := s.getLLMClient(); c != nil {
+	if s.llmClient != nil {
 		if llmCfg.MaxConcurrency > 0 {
-			c.SetMaxConcurrency(llmCfg.MaxConcurrency)
+			s.llmClient.SetMaxConcurrency(llmCfg.MaxConcurrency)
 		}
-		c.ResetCircuitForReload()
+		s.llmClient.ResetCircuitForReload()
 	}
 	if s.circuit != nil {
 		s.circuit.Reset()
@@ -364,6 +318,26 @@ func (s *Scheduler) runLoop(parentCtx context.Context) {
 		timer.Reset(d)
 	}
 
+	const (
+		wakeReload uint8 = iota + 1
+		wakeObserve
+		wakeDurable
+	)
+	applyWake := func(kind uint8) {
+		now := time.Now()
+		switch kind {
+		case wakeReload:
+			pendingDebounceAt = nil
+			runAt = now
+		case wakeObserve:
+			deb := now.Add(ObservationDebounceRecheck)
+			pendingDebounceAt = &deb
+			runAt = now
+		case wakeDurable:
+			runAt = now
+		}
+	}
+
 	for {
 		effectiveRunAt := runAt
 		if pendingDebounceAt != nil && pendingDebounceAt.Before(effectiveRunAt) {
@@ -377,17 +351,13 @@ func (s *Scheduler) runLoop(parentCtx context.Context) {
 		case <-loopCtx.Done():
 			return
 		case <-s.reloadCh:
-			pendingDebounceAt = nil
-			runAt = time.Now()
+			applyWake(wakeReload)
 			continue
 		case <-s.wakeupCh:
-			now := time.Now()
-			deb := now.Add(ObservationDebounceRecheck)
-			pendingDebounceAt = &deb
-			runAt = now
+			applyWake(wakeObserve)
 			continue
 		case <-s.durableCh:
-			runAt = time.Now()
+			applyWake(wakeDurable)
 			continue
 		case <-timer.C:
 		}
@@ -408,17 +378,13 @@ func (s *Scheduler) runLoop(parentCtx context.Context) {
 		case <-loopCtx.Done():
 			return
 		case <-s.reloadCh:
-			pendingDebounceAt = nil
-			runAt = time.Now()
+			applyWake(wakeReload)
 			continue
 		case <-s.wakeupCh:
-			now := time.Now()
-			deb := now.Add(ObservationDebounceRecheck)
-			pendingDebounceAt = &deb
-			runAt = now
+			applyWake(wakeObserve)
 			continue
 		case <-s.durableCh:
-			runAt = time.Now()
+			applyWake(wakeDurable)
 			continue
 		default:
 		}
@@ -481,7 +447,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	)
 
 	// 1. Pre-tick GC / store compaction round.
-	gcDone, err := s.runPreTickMaintenance(ctx, s.clock.NowUS())
+	gcDone, err := s.runPreTickMaintenance(ctx)
 	if err != nil {
 		return TickOutcome{}, err
 	}
@@ -661,18 +627,17 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 			}
 		}
 		if hadImport && !progress.Retryable && postCooldown == 0 {
-			s.lastImport.Store(true)
 			progress.Retryable = true
 		}
 	}
 
 	// 9. Tail of tick: Embedding backfill (zero-snapshot clean-page fast path).
-	if embClient := s.getEmbeddingClient(); optionalAllowed && cfg.Embedding.Enabled && embClient != nil {
+	if optionalAllowed && cfg.Embedding.Enabled && s.embClient != nil {
 		bfProg, bfErr := s.backfill.RunOnce(
 			ctx,
 			cfg.Embedding,
 			s.store,
-			embClient,
+			s.embClient,
 			s.backfillReportTag,
 			s.backfillAuthorizer,
 			s.clock.NowUS(),
@@ -720,16 +685,15 @@ func (s *Scheduler) planLLMJobs(
 		_, _ = retryFailedNonSynthesisLLMJobs(ctx, s.store, cfg, cfgHash, nowUS, PerLaneLimit)
 	}
 
-	llmClient := s.getLLMClient()
 	// Stage 1: Session episode segmentation.
 	if segJobs, err := segment.PlanJobs(
-		ctx, s.store, s.cas, cfg, s.quota, cfgHash, nowUS, PerLaneLimit, cfg.Llm.Enabled && llmClient != nil, s.accessChecker,
+		ctx, s.store, s.cas, cfg, s.quota, cfgHash, nowUS, PerLaneLimit, cfg.Llm.Enabled && s.llmClient != nil, s.accessChecker,
 	); err == nil {
 		planned = append(planned, segJobs...)
 	}
 
 	// Stage 2: Single-hop L1+L2 episode synthesis.
-	if cfg.Llm.Enabled && llmClient != nil {
+	if cfg.Llm.Enabled && s.llmClient != nil {
 		if synthJobs, err := synthesis.PlanJobs(ctx, s.store, cfg, cfgHash, maxWall, nowUS, PerLaneLimit); err == nil {
 			planned = append(planned, synthJobs...)
 		}
@@ -1086,11 +1050,11 @@ func (s *Scheduler) llmCooldown(llmCfg config.LlmConfig) time.Duration {
 			best = d
 		}
 	}
-	if c := s.getLLMClient(); c != nil {
-		if d := c.CooldownRemaining(endpoint); d > best {
+	if s.llmClient != nil {
+		if d := s.llmClient.CooldownRemaining(endpoint); d > best {
 			best = d
 		}
-		if d := c.CooldownRemaining(""); d > best {
+		if d := s.llmClient.CooldownRemaining(""); d > best {
 			best = d
 		}
 	}
@@ -1105,7 +1069,7 @@ func (s *Scheduler) probeCaptureAdmission(ctx context.Context) (CaptureAdmission
 }
 
 func (s *Scheduler) notifyRecallIfFrontierAdvanced(ctx context.Context) {
-	if s.recallNotify == nil && s.recall == nil {
+	if s.recallNotify == nil {
 		return
 	}
 	var seq int64
@@ -1123,11 +1087,9 @@ func (s *Scheduler) notifyRecallIfFrontierAdvanced(ctx context.Context) {
 	if seq <= prev {
 		return
 	}
-	if s.recallNotify != nil {
-		select {
-		case s.recallNotify <- struct{}{}:
-		default:
-		}
+	select {
+	case s.recallNotify <- struct{}{}:
+	default:
 	}
 }
 
@@ -1145,17 +1107,11 @@ func hasPausedOptionalPending(jobs []store.Job) bool {
 }
 
 func hasProspectiveActiveSession(rx *store.ReadTx) (bool, error) {
-	stmt, _, err := rx.Conn().Prepare(`
+	return queryExists(rx.Conn(), `
 		SELECT 1 FROM sessions
 		WHERE source_missing = 0
 		  AND prospective_repository_id IS NOT NULL
 		  AND (prospective_origin_closed IS NULL OR prospective_origin_closed = 0)
 		LIMIT 1
 	`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	ok := stmt.Step()
-	return ok, stmt.Err()
 }

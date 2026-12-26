@@ -439,7 +439,7 @@ func (s *Scheduler) executeQuiescedBackupVerifyJob(ctx context.Context, job stor
 
 // runPreTickMaintenance executes queued two_pass_gc_v1 and store_compact_v1
 // jobs pre-tick (outside select_jobs, mirroring Rust maintenance.rs:run_gc_round).
-func (s *Scheduler) runPreTickMaintenance(ctx context.Context, nowUS int64) (int, error) {
+func (s *Scheduler) runPreTickMaintenance(ctx context.Context) (int, error) {
 	if s.store == nil {
 		return 0, nil
 	}
@@ -488,6 +488,5 @@ func (s *Scheduler) runPreTickMaintenance(ctx context.Context, nowUS int64) (int
 			}
 		}
 	}
-	_ = nowUS
 	return completed, nil
 }

@@ -68,10 +68,8 @@ const (
 
 // Scheduler limits, intervals, and retry caps aligned with maintenance.rs & spec §3.3.
 const (
-	TotalLimit                = 32
-	PerLaneLimit              = 8
-	CaptureProbeLimit         = TotalLimit + PerLaneLimit // 40
-	CaptureUnadmittableBudget = 256
+	TotalLimit   = 32
+	PerLaneLimit = 8
 
 	RetryDelay                 = 5 * time.Second
 	ObservationDebounceRecheck = 1 * time.Second
@@ -242,14 +240,6 @@ type Options struct {
 	Paused bool
 	// RecallNotify optionally receives non-blocking pings whenever store writes advance frontier.
 	RecallNotify chan<- struct{}
-}
-
-// ResolveModelID extracts a non-empty model_id pointer or empty string.
-func resolveModelID(p *string) string {
-	if p == nil {
-		return ""
-	}
-	return *p
 }
 
 func resolveClock(c llm.Clock) llm.Clock {
