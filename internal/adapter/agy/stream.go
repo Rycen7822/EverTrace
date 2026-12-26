@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
@@ -399,7 +399,7 @@ func parseHugeStreamedLine(
 	var eventTimeUS *int64
 	var eventTimeProv *model.EventTimeProvenance
 	if parsed.createdAt != "" {
-		if ts, valid := codex.ParseSourceTime(parsed.createdAt); valid {
+		if ts, valid := hostwire.ParseSourceTime(parsed.createdAt); valid {
 			t := ts.TimestampUs
 			eventTimeUS = &t
 			prov := model.EventTimeProvenance{

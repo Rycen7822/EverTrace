@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/hostwire/pi"
 	"evertrace/internal/hostwire/shelllex"
@@ -166,7 +166,7 @@ func classifyParsedTool(toolName string, toolArgs json.RawMessage, cwd string, h
 		if !ok {
 			return PretoolPayload{}, false
 		}
-		norm, ok := codex.NormalizeLexicalAbsolute(p)
+		norm, ok := hostwire.NormalizeLexicalAbsolute(p)
 		if !ok {
 			return PretoolPayload{}, false
 		}
@@ -193,7 +193,7 @@ func parseOptionalCommandCwd(obj map[string]json.RawMessage) (string, bool) {
 	if opt == nil || *opt == "" {
 		return "", true
 	}
-	norm, ok := codex.NormalizeLexicalAbsolute(*opt)
+	norm, ok := hostwire.NormalizeLexicalAbsolute(*opt)
 	if !ok {
 		return "", false
 	}
@@ -207,30 +207,30 @@ func isFileTargetMutationTool(toolName string) bool {
 // ClassifyMutationTool authoritatively classifies non-read-only AGY mutation
 // tools (`write_file`, `edit_file`, etc.). When targetPath is non-empty,
 // worktreeRoot must cover targetPath rather than merely cwd.
-func ClassifyMutationTool(toolName, cwd, targetPath, worktreeRoot string) codex.DestructiveClassification {
+func ClassifyMutationTool(toolName, cwd, targetPath, worktreeRoot string) hostwire.DestructiveClassification {
 	fp := agyToolFingerprint(toolName, cwd, targetPath)
 	if toolName == "" || toolName == "run_command" || IsReadOnlyTool(toolName, nil) {
-		return codex.UnsupportedClassification(fp, "read_only_tool")
+		return hostwire.UnsupportedClassification(fp, "read_only_tool")
 	}
 	effectiveTarget := cwd
 	if targetPath != "" {
 		effectiveTarget = targetPath
 	}
-	normCwd, okCwd := codex.NormalizeLexicalAbsolute(cwd)
-	normTarget, okTarget := codex.NormalizeLexicalAbsolute(effectiveTarget)
-	normWT, okWT := codex.NormalizeLexicalAbsolute(worktreeRoot)
-	if !okCwd || !okTarget || !okWT || !codex.PathHasPrefix(normTarget, normWT) {
+	normCwd, okCwd := hostwire.NormalizeLexicalAbsolute(cwd)
+	normTarget, okTarget := hostwire.NormalizeLexicalAbsolute(effectiveTarget)
+	normWT, okWT := hostwire.NormalizeLexicalAbsolute(worktreeRoot)
+	if !okCwd || !okTarget || !okWT || !hostwire.PathHasPrefix(normTarget, normWT) {
 		_ = normCwd
-		return codex.UnknownClassification(fp, "ambiguous_worktree")
+		return hostwire.UnknownClassification(fp, "ambiguous_worktree")
 	}
 	var targetPaths []string
 	if targetPath != "" {
 		targetPaths = []string{targetPath}
 	}
-	return codex.DestructiveClassification{
-		DetectionStatus:       codex.DetectionMatched,
-		DestructiveClass:      codex.ClassUnclassifiedToolMutation,
-		UntrackedCaptureScope: codex.ScopeStandard,
+	return hostwire.DestructiveClassification{
+		DetectionStatus:       hostwire.DetectionMatched,
+		DestructiveClass:      hostwire.ClassUnclassifiedToolMutation,
+		UntrackedCaptureScope: hostwire.ScopeStandard,
 		TargetWorktree:        worktreeRoot,
 		TargetPaths:           targetPaths,
 		CommandFingerprint:    fp,
@@ -239,17 +239,17 @@ func ClassifyMutationTool(toolName, cwd, targetPath, worktreeRoot string) codex.
 }
 
 // ClassifyPretoolCandidate performs hook-side pre-screening for AGY PreToolUse.
-func ClassifyPretoolCandidate(payload, observedCwd string) codex.DestructiveClassification {
+func ClassifyPretoolCandidate(payload, observedCwd string) hostwire.DestructiveClassification {
 	fp := agyPayloadFingerprint(payload)
 	parsed, ok := ParsePretoolPayload(payload)
 	if !ok {
-		return codex.UnknownClassification(fp, "untyped_or_complex_host_payload")
+		return hostwire.UnknownClassification(fp, "untyped_or_complex_host_payload")
 	}
 	if parsed.Kind == PretoolReadOnly {
-		return codex.UnsupportedClassification(fp, "read_only_tool")
+		return hostwire.UnsupportedClassification(fp, "read_only_tool")
 	}
 	if parsed.HasCwd && parsed.Cwd != observedCwd {
-		return codex.UnknownClassification(fp, "host_cwd_mismatch")
+		return hostwire.UnknownClassification(fp, "host_cwd_mismatch")
 	}
 	switch parsed.Kind {
 	case PretoolRunCommand:
@@ -259,13 +259,13 @@ func ClassifyPretoolCandidate(payload, observedCwd string) codex.DestructiveClas
 		}
 		return shelllex.ClassifyBashPretoolCommand(fp, parsed.Command, "", false, effectiveCwd)
 	case PretoolMutationTool:
-		normCwd, ok := codex.NormalizeLexicalAbsolute(observedCwd)
+		normCwd, ok := hostwire.NormalizeLexicalAbsolute(observedCwd)
 		if !ok {
-			return codex.UnknownClassification(fp, "ambiguous_worktree")
+			return hostwire.UnknownClassification(fp, "ambiguous_worktree")
 		}
 		return ClassifyMutationTool(parsed.ToolName, normCwd, parsed.TargetPath, "/")
 	default:
-		return codex.UnknownClassification(fp, "untyped_or_complex_host_payload")
+		return hostwire.UnknownClassification(fp, "untyped_or_complex_host_payload")
 	}
 }
 
@@ -283,7 +283,7 @@ func CheckRunCommandBudget(payload string) pi.BashInputCheck {
 // `edit_file` / `write_file` targets against activeWorktreeRoots, matching
 // evertrace-engine/src/recovery/barrier.rs:212-239.
 func ResolveFileTargetWorktree(fileTarget, observedCwd string, activeWorktreeRoots []string) shelllex.WorktreeDecision {
-	normTarget, ok := codex.NormalizeLexicalAbsolute(fileTarget)
+	normTarget, ok := hostwire.NormalizeLexicalAbsolute(fileTarget)
 	if !ok {
 		return shelllex.WorktreeDecision{Outcome: shelllex.OutcomeProbe}
 	}
@@ -295,8 +295,8 @@ func ResolveFileTargetWorktree(fileTarget, observedCwd string, activeWorktreeRoo
 		}
 	}
 	_, cwdTracked := shelllex.ResolveActiveWorktreeForPath(observedCwd, activeWorktreeRoots)
-	normCwd, okCwd := codex.NormalizeLexicalAbsolute(observedCwd)
-	if cwdTracked || !okCwd || !codex.PathHasPrefix(normTarget, normCwd) {
+	normCwd, okCwd := hostwire.NormalizeLexicalAbsolute(observedCwd)
+	if cwdTracked || !okCwd || !hostwire.PathHasPrefix(normTarget, normCwd) {
 		return shelllex.WorktreeDecision{Outcome: shelllex.OutcomeProbe}
 	}
 	return shelllex.WorktreeDecision{Outcome: shelllex.OutcomeNotAdmitted}

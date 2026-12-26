@@ -7,7 +7,7 @@ import (
 	"fmt"
 
 	"evertrace/internal/adapter"
-	hwcodex "evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
@@ -57,7 +57,7 @@ func (*Adapter) ReadTrust(_ context.Context, roots adapter.TrustRoots) (model.Tr
 			PolicySourceKind: "pi_trust_json",
 		}, nil
 	}
-	normWorkspace, ok := hwcodex.NormalizeLexicalAbsolute(roots.WorkspacePath)
+	normWorkspace, ok := hostwire.NormalizeLexicalAbsolute(roots.WorkspacePath)
 	if !ok {
 		return model.TrustEvidence{}, ErrTrustUnsafePath
 	}

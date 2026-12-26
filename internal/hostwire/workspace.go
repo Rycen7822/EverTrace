@@ -1,8 +1,4 @@
-// Package codex implements zero-SQLite Codex wire types, workspace/MCP binding
-// canonicalization, HMAC-SHA256 authentication, strict RFC3339 source_time
-// normalization, native hook envelopes, and deterministic destructive command
-// classification.
-package codex
+package hostwire
 
 import (
 	"crypto/hmac"
@@ -45,9 +41,9 @@ const (
 )
 
 var (
-	ErrInvalidWorkspace = errors.New("codex: invalid public or internal workspace")
-	ErrInvalidCall      = errors.New("codex: invalid canonical MCP call")
-	ErrInvalidAnchor    = errors.New("codex: invalid binding anchor")
+	ErrInvalidWorkspace = errors.New("hostwire: invalid public or internal workspace")
+	ErrInvalidCall      = errors.New("hostwire: invalid canonical MCP call")
+	ErrInvalidAnchor    = errors.New("hostwire: invalid binding anchor")
 )
 
 // PublicWorkspaceKind enumerates the closed set of public workspace forms.

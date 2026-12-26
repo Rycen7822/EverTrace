@@ -14,7 +14,7 @@ import (
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/buildinfo"
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 )
 
 const (
@@ -53,7 +53,7 @@ type managedPluginLayout struct {
 }
 
 func resolveManagedPluginLayout(hostConfig string) (managedPluginLayout, error) {
-	norm, ok := codex.NormalizeLexicalAbsolute(hostConfig)
+	norm, ok := hostwire.NormalizeLexicalAbsolute(hostConfig)
 	if !ok || filepath.Base(norm) != "mcp_config.json" {
 		return managedPluginLayout{}, adapter.ErrInstallInvalidType
 	}
@@ -709,20 +709,20 @@ func parseManagedMCPConfig(raw []byte, expectedConfig, expectedHostConfig string
 	if !ok || entry.Command == nil {
 		return "", "", adapter.ErrInstallInvalidType
 	}
-	cmdNorm, ok := codex.NormalizeLexicalAbsolute(*entry.Command)
+	cmdNorm, ok := hostwire.NormalizeLexicalAbsolute(*entry.Command)
 	if !ok {
 		return "", "", adapter.ErrInstallInvalidType
 	}
 	expCfgNorm := ""
 	if expectedConfig != "" {
-		expCfgNorm, ok = codex.NormalizeLexicalAbsolute(expectedConfig)
+		expCfgNorm, ok = hostwire.NormalizeLexicalAbsolute(expectedConfig)
 		if !ok {
 			return "", "", adapter.ErrInstallInvalidType
 		}
 	}
 	expHostNorm := ""
 	if expectedHostConfig != "" {
-		expHostNorm, ok = codex.NormalizeLexicalAbsolute(expectedHostConfig)
+		expHostNorm, ok = hostwire.NormalizeLexicalAbsolute(expectedHostConfig)
 		if !ok {
 			return "", "", adapter.ErrInstallInvalidType
 		}
@@ -748,7 +748,7 @@ func verifyOwnedMCPConfig(raw []byte, paths adapter.ManagedInstallPaths, hostCon
 	if err != nil {
 		return err
 	}
-	mcpNorm, okMcp := codex.NormalizeLexicalAbsolute(paths.McpBinary)
+	mcpNorm, okMcp := hostwire.NormalizeLexicalAbsolute(paths.McpBinary)
 	if okMcp && command == mcpNorm {
 		return nil
 	}
@@ -837,7 +837,7 @@ func verifyOwnedHooksJSON(raw []byte, paths adapter.ManagedInstallPaths) error {
 	if err != nil {
 		return err
 	}
-	expectedHook, ok := codex.NormalizeLexicalAbsolute(paths.HookBinary)
+	expectedHook, ok := hostwire.NormalizeLexicalAbsolute(paths.HookBinary)
 	if !ok || hookExe != expectedHook {
 		return adapter.ErrInstallInvalidType
 	}
@@ -977,6 +977,6 @@ func computeWiringHash(pluginBytes, mcpBytes, hooksBytes, rulesBytes []byte) str
 }
 
 func validLexAbs(path string) bool {
-	_, ok := codex.NormalizeLexicalAbsolute(path)
+	_, ok := hostwire.NormalizeLexicalAbsolute(path)
 	return ok
 }

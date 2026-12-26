@@ -152,7 +152,7 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 		WorktreeID:        wtID,
 		WorktreeRoot:      gitRepo.Dir,
 		AdapterManifestID: "native-hook-v1",
-		DestructiveClass:  codex.ClassGitResetHard,
+		DestructiveClass:  hostwire.ClassGitResetHard,
 		CommandDigest:     "cmd-clean",
 	})
 	if err != nil {
@@ -224,7 +224,7 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 		WorktreeID:         wtID,
 		WorktreeRoot:       gitRepo.Dir,
 		AdapterManifestID:  "native-hook-v1",
-		DestructiveClass:   codex.ClassGitClean,
+		DestructiveClass:   hostwire.ClassGitClean,
 		CommandDigest:      "cmd-clean-fd",
 		UntrackedScope:     repo.UntrackedStandard,
 		ProtectedTargets:   []string{newAbsentTarget},
@@ -285,7 +285,7 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 		RepositoryID:       repoID,
 		WorktreeID:         wtID,
 		WorktreeRoot:       gitRepo.Dir,
-		DestructiveClass:   codex.ClassTrackedFileRemove,
+		DestructiveClass:   hostwire.ClassTrackedFileRemove,
 		ProtectedTargets:   []string{newAbsentTarget},
 		AllowAbsentTargets: false,
 	}); !errors.Is(err, recovery.ErrNotAdmitted) {
@@ -301,7 +301,7 @@ func TestRecoveryBarrierCaptureRedactionNonUTF8CleanSkipAndStartupReconcile(t *t
 		RepositoryID:     repoID,
 		WorktreeID:       wtID,
 		WorktreeRoot:     gitRepo.Dir,
-		DestructiveClass: codex.ClassGitResetHard,
+		DestructiveClass: hostwire.ClassGitResetHard,
 	}); !errors.Is(err, recovery.ErrFenceBusy) {
 		release()
 		t.Fatalf("expected ErrFenceBusy while worktree fenced, got %v", err)
@@ -367,7 +367,7 @@ func TestStrictPatchTargetBansDotGitAtAnyDepthAndSupervisedPatchApply(t *testing
 		RepositoryID:     repoID,
 		WorktreeID:       wtID,
 		WorktreeRoot:     gitRepo.Dir,
-		DestructiveClass: codex.ClassGitResetHard,
+		DestructiveClass: hostwire.ClassGitResetHard,
 	})
 	if err != nil || capResp.Status != recovery.StatusComplete {
 		t.Fatalf("capture single-file diff: resp=%+v err=%v", capResp, err)
@@ -442,11 +442,11 @@ func TestRecoveryClassifierShellGates64KCapMultiWorktreeProbeAndAGYSymlink(t *te
 	// 1. Closed git clean scope separation (-fd, -fdx, -fdX).
 	for _, tc := range []struct {
 		args  []string
-		scope codex.UntrackedCaptureScope
+		scope hostwire.UntrackedCaptureScope
 	}{
-		{[]string{"clean", "-fd"}, codex.ScopeStandard},
-		{[]string{"clean", "-fdx"}, codex.ScopeStandardAndIgnored},
-		{[]string{"clean", "-fdX"}, codex.ScopeIgnoredOnly},
+		{[]string{"clean", "-fd"}, hostwire.ScopeStandard},
+		{[]string{"clean", "-fdx"}, hostwire.ScopeStandardAndIgnored},
+		{[]string{"clean", "-fdX"}, hostwire.ScopeIgnoredOnly},
 	} {
 		cl := codex.ClassifyDestructiveCommand(codex.DestructiveCommandInput{
 			Program:            "git",
@@ -455,7 +455,7 @@ func TestRecoveryClassifierShellGates64KCapMultiWorktreeProbeAndAGYSymlink(t *te
 			WorktreeRoot:       wtA,
 			KnownWorktreeRoots: []string{wtA, wtB},
 		})
-		if cl.DetectionStatus != codex.DetectionMatched || cl.DestructiveClass != codex.ClassGitClean || cl.UntrackedCaptureScope != tc.scope {
+		if cl.DetectionStatus != hostwire.DetectionMatched || cl.DestructiveClass != hostwire.ClassGitClean || cl.UntrackedCaptureScope != tc.scope {
 			t.Fatalf("git %v -> %+v want scope %q", tc.args, cl, tc.scope)
 		}
 	}
@@ -473,7 +473,7 @@ func TestRecoveryClassifierShellGates64KCapMultiWorktreeProbeAndAGYSymlink(t *te
 		WorktreeRoot:       wtA,
 		KnownWorktreeRoots: []string{wtA, wtB},
 	})
-	if tp.DetectionStatus != codex.DetectionMatched || tp.DestructiveClass != codex.ClassGitResetHard {
+	if tp.DetectionStatus != hostwire.DetectionMatched || tp.DestructiveClass != hostwire.ClassGitResetHard {
 		t.Fatalf("trailing pipe classification = %+v", tp)
 	}
 
@@ -500,9 +500,9 @@ func TestRecoveryClassifierShellGates64KCapMultiWorktreeProbeAndAGYSymlink(t *te
 			Cwd:                wtA,
 			WorktreeRoot:       wtA,
 			KnownWorktreeRoots: []string{wtA, wtB},
-			ProtectedPaths:     []codex.ProtectedPath{{Path: filepath.Join(wtA, "tracked.txt"), Kind: codex.ProtectedTracked}},
+			ProtectedPaths:     []hostwire.ProtectedPath{{Path: filepath.Join(wtA, "tracked.txt"), Kind: hostwire.ProtectedTracked}},
 		})
-		if cl.DetectionStatus != codex.DetectionUnknown {
+		if cl.DetectionStatus != hostwire.DetectionUnknown {
 			t.Fatalf("complex shell %q -> %+v want Unknown", cmd, cl)
 		}
 	}

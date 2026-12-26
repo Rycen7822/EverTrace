@@ -1,4 +1,4 @@
-package codex
+package hostwire
 
 import (
 	"math"

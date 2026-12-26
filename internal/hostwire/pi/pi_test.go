@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/hostwire"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/hostwire/pi"
 )
@@ -142,7 +141,7 @@ func TestPiReadOnlyAllowlistCustomToolsAndSubdirPretool(t *testing.T) {
 			"tool_input":      map[string]any{},
 		})
 		res := pi.ClassifyPretoolCandidate(string(payload), "/repo")
-		if res.DetectionStatus != codex.DetectionUnsupported {
+		if res.DetectionStatus != hostwire.DetectionUnsupported {
 			t.Errorf("RO tool %q status = %v, want Unsupported", ro, res.DetectionStatus)
 		}
 	}
@@ -162,7 +161,7 @@ func TestPiReadOnlyAllowlistCustomToolsAndSubdirPretool(t *testing.T) {
 			"tool_input":      map[string]any{"command": cmd},
 		})
 		res := pi.ClassifyPretoolCandidate(string(payload), "/repo/sub")
-		if res.DetectionStatus != codex.DetectionMatched {
+		if res.DetectionStatus != hostwire.DetectionMatched {
 			t.Errorf("expected Matched for %q from /repo/sub, got %+v", cmd, res)
 		}
 	}
@@ -176,15 +175,15 @@ func TestPiReadOnlyAllowlistCustomToolsAndSubdirPretool(t *testing.T) {
 		"tool_input":      map[string]any{"target": "src/app.rs"},
 	})
 	pre := pi.ClassifyPretoolCandidate(string(customPayload), "/repo/sub")
-	if pre.DetectionStatus != codex.DetectionMatched || pre.DestructiveClass != codex.ClassUnclassifiedToolMutation {
+	if pre.DetectionStatus != hostwire.DetectionMatched || pre.DestructiveClass != hostwire.ClassUnclassifiedToolMutation {
 		t.Fatalf("custom pretool = %+v", pre)
 	}
 	auth := pi.ClassifyCustomTool("deploy_patch", "/repo/sub", "/repo")
-	if auth.DetectionStatus != codex.DetectionMatched || auth.TargetWorktree != "/repo" {
+	if auth.DetectionStatus != hostwire.DetectionMatched || auth.TargetWorktree != "/repo" {
 		t.Fatalf("custom auth = %+v", auth)
 	}
 	outside := pi.ClassifyCustomTool("deploy_patch", "/other", "/repo")
-	if outside.DetectionStatus != codex.DetectionUnknown {
+	if outside.DetectionStatus != hostwire.DetectionUnknown {
 		t.Fatalf("custom outside = %+v", outside)
 	}
 

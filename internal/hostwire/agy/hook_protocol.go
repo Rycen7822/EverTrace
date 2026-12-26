@@ -10,7 +10,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/jsonscan"
 )
 
@@ -111,7 +111,7 @@ const (
 type EvertraceCall struct {
 	Mode       EvertraceCallMode
 	ServerName string
-	Call       codex.CanonicalBindingCall
+	Call       hostwire.CanonicalBindingCall
 }
 
 // HookEvent is a parsed AGY camelCase hook event.
@@ -140,22 +140,22 @@ type HookEvent struct {
 }
 
 // ToNativeToolUse converts AGY PreToolUse / PostToolUse into EverTrace's
-// canonical codex.NativeToolUse, preserving the exact witness transcriptPath
+// canonical hostwire.NativeToolUse, preserving the exact witness transcriptPath
 // (e.g., `transcript_full.jsonl`) while mapping stepIdx -> `"step-<idx>"`.
-func (e *HookEvent) ToNativeToolUse() (*codex.NativeToolUse, bool) {
+func (e *HookEvent) ToNativeToolUse() (*hostwire.NativeToolUse, bool) {
 	if e == nil || e.ToolCall == nil {
 		return nil, false
 	}
 	var (
-		ev           codex.NativeToolUseEvent
+		ev           hostwire.NativeToolUseEvent
 		toolResponse json.RawMessage
 		hasResp      bool
 	)
 	switch e.Kind {
 	case EventPreToolUse:
-		ev = codex.EventPreToolUse
+		ev = hostwire.EventPreToolUse
 	case EventPostToolUse:
-		ev = codex.EventPostToolUse
+		ev = hostwire.EventPostToolUse
 		hasResp = true
 		var errVal any
 		if e.Error != "" {
@@ -178,12 +178,12 @@ func (e *HookEvent) ToNativeToolUse() (*codex.NativeToolUse, bool) {
 	if len(args) == 0 {
 		args = json.RawMessage("null")
 	}
-	return &codex.NativeToolUse{
-		HostKind:        codex.HostAgy,
+	return &hostwire.NativeToolUse{
+		HostKind:        hostwire.HostAgy,
 		Cwd:             e.Common.Cwd,
 		HookEventName:   ev,
 		Model:           e.Common.EffectiveModel(),
-		PermissionMode:  codex.PermissionDefault,
+		PermissionMode:  hostwire.PermissionDefault,
 		SessionID:       e.Common.ConversationID,
 		ToolInput:       append(json.RawMessage(nil), args...),
 		ToolResponse:    toolResponse,
@@ -301,29 +301,29 @@ func (tc ToolCall) ExtractEvertraceCall() (*EvertraceCall, error) {
 	return nil, nil
 }
 
-func parseCanonicalBindingCall(raw json.RawMessage, stripToolSummary bool) (codex.CanonicalBindingCall, error) {
+func parseCanonicalBindingCall(raw json.RawMessage, stripToolSummary bool) (hostwire.CanonicalBindingCall, error) {
 	obj, err := jsonscan.DecodeExactJSONObject(raw)
 	if err != nil {
-		return codex.CanonicalBindingCall{}, ErrInvalidMCPArguments
+		return hostwire.CanonicalBindingCall{}, ErrInvalidMCPArguments
 	}
 	if stripToolSummary {
 		if rawSummary, exists := obj["toolSummary"]; exists {
 			if _, ok := jsonscan.DecodeJSONOptStringExact(rawSummary); !ok {
-				return codex.CanonicalBindingCall{}, ErrInvalidMCPArguments
+				return hostwire.CanonicalBindingCall{}, ErrInvalidMCPArguments
 			}
 			delete(obj, "toolSummary")
 		}
 	}
 	cleanedBytes, err := jsonscan.MarshalCompactNoEscape(obj)
 	if err != nil {
-		return codex.CanonicalBindingCall{}, ErrInvalidMCPArguments
+		return hostwire.CanonicalBindingCall{}, ErrInvalidMCPArguments
 	}
-	var call codex.CanonicalBindingCall
+	var call hostwire.CanonicalBindingCall
 	if err := json.Unmarshal(cleanedBytes, &call); err != nil {
-		return codex.CanonicalBindingCall{}, ErrInvalidMCPArguments
+		return hostwire.CanonicalBindingCall{}, ErrInvalidMCPArguments
 	}
 	if err := call.ValidateTransport(); err != nil {
-		return codex.CanonicalBindingCall{}, ErrInvalidMCPArguments
+		return hostwire.CanonicalBindingCall{}, ErrInvalidMCPArguments
 	}
 	return call, nil
 }
@@ -331,7 +331,7 @@ func parseCanonicalBindingCall(raw json.RawMessage, stripToolSummary bool) (code
 // ParseHookInput parses an AGY camelCase hook payload from stdin bytes,
 // matching evertrace-agy/src/hook_protocol.rs:265-336.
 func ParseHookInput(data []byte) (*HookEvent, error) {
-	if len(data) > codex.MaxCaptureHookInput {
+	if len(data) > hostwire.MaxCaptureHookInput {
 		return nil, ErrOversize
 	}
 	if !utf8.Valid(data) {
@@ -728,7 +728,7 @@ func AllowWithBoundWorkspace(call *EvertraceCall, issuedWorkspace string) (PreTo
 	if call == nil {
 		return PreToolUseOutput{}, ErrInvalidMCPArguments
 	}
-	bound, err := codex.ValidatedBoundWorkspace(call.Call, issuedWorkspace)
+	bound, err := hostwire.ValidatedBoundWorkspace(call.Call, issuedWorkspace)
 	if err != nil {
 		return PreToolUseOutput{}, ErrInvalidMCPArguments
 	}
@@ -855,14 +855,14 @@ func takeAndValidateCommon(fields map[string]json.RawMessage) (HookCommon, error
 		return HookCommon{}, err
 	}
 	convID, err := takeRequiredStr(fields, "conversationId")
-	if err != nil || !codex.ValidRef(convID) {
+	if err != nil || !hostwire.ValidRef(convID) {
 		return HookCommon{}, ErrInvalidField
 	}
 	cwdRaw, err := takeRequiredStr(fields, "cwd")
 	if err != nil {
 		return HookCommon{}, ErrInvalidField
 	}
-	normCwd, ok := codex.NormalizeLexicalAbsolute(cwdRaw)
+	normCwd, ok := hostwire.NormalizeLexicalAbsolute(cwdRaw)
 	if !ok {
 		return HookCommon{}, ErrInvalidField
 	}
@@ -870,7 +870,7 @@ func takeAndValidateCommon(fields map[string]json.RawMessage) (HookCommon, error
 	if err != nil {
 		return HookCommon{}, ErrInvalidField
 	}
-	if rootConvID != "" && !codex.ValidRef(rootConvID) {
+	if rootConvID != "" && !hostwire.ValidRef(rootConvID) {
 		return HookCommon{}, ErrInvalidField
 	}
 	wsPaths, err := takeDefaultStrSlice(fields, "workspacePaths")
@@ -917,11 +917,11 @@ func takeToolCall(fields map[string]json.RawMessage) (*ToolCall, error) {
 		return nil, ErrInvalidField
 	}
 	id, err := takeRequiredStr(tcFields, "id")
-	if err != nil || !codex.ValidToolRef(id) {
+	if err != nil || !hostwire.ValidToolRef(id) {
 		return nil, ErrInvalidField
 	}
 	name, err := takeRequiredStr(tcFields, "name")
-	if err != nil || !codex.ValidBoundedText(name, maxIDBytes) {
+	if err != nil || !hostwire.ValidBoundedText(name, maxIDBytes) {
 		return nil, ErrInvalidField
 	}
 	args := json.RawMessage("null")
@@ -969,7 +969,7 @@ func takeOptionalBoundedStr(fields map[string]json.RawMessage, key string, maxBy
 	if err != nil {
 		return "", err
 	}
-	if val != "" && !codex.ValidBoundedText(val, maxBytes) {
+	if val != "" && !hostwire.ValidBoundedText(val, maxBytes) {
 		return "", ErrInvalidField
 	}
 	return val, nil

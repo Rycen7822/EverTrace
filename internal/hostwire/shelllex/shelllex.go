@@ -13,6 +13,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/codex"
 )
 
@@ -68,7 +69,7 @@ type BashCommandInput struct {
 	Cwd                string
 	WorktreeRoot       string
 	KnownWorktreeRoots []string
-	ProtectedPaths     []codex.ProtectedPath
+	ProtectedPaths     []hostwire.ProtectedPath
 }
 
 // SplitBashChain deterministically tokenizes and splits a bash command string
@@ -77,7 +78,7 @@ func SplitBashChain(command, observedCwd string) []Segment {
 	if len(command) > MaxCommandBytes {
 		return []Segment{{Kind: SegmentComplexShell, Reason: "command_too_large"}}
 	}
-	effectiveCwd, ok := codex.NormalizeAbsolutePath(observedCwd)
+	effectiveCwd, ok := hostwire.NormalizeAbsolutePath(observedCwd)
 	if !ok {
 		return []Segment{{Kind: SegmentComplexShell, Reason: "ambiguous_worktree"}}
 	}
@@ -155,12 +156,12 @@ func SplitBashChain(command, observedCwd string) []Segment {
 
 // ClassifyBashCommand authoritatively classifies a bash command chain using
 // store-owned worktree roots and protected path evidence.
-func ClassifyBashCommand(input BashCommandInput) codex.DestructiveClassification {
+func ClassifyBashCommand(input BashCommandInput) hostwire.DestructiveClassification {
 	fp := ChainFingerprint(input.Command, input.Cwd)
-	normCwd, okCwd := codex.NormalizeAbsolutePath(input.Cwd)
-	normWT, okWT := codex.NormalizeAbsolutePath(input.WorktreeRoot)
+	normCwd, okCwd := hostwire.NormalizeAbsolutePath(input.Cwd)
+	normWT, okWT := hostwire.NormalizeAbsolutePath(input.WorktreeRoot)
 	if !okCwd || normCwd != input.Cwd || !okWT || normWT != input.WorktreeRoot {
-		return codex.UnknownClassification(fp, "ambiguous_worktree")
+		return hostwire.UnknownClassification(fp, "ambiguous_worktree")
 	}
 	segments := SplitBashChain(input.Command, input.Cwd)
 	return ClassifySegments(fp, segments, input)
@@ -169,35 +170,35 @@ func ClassifyBashCommand(input BashCommandInput) codex.DestructiveClassification
 // ClassifySegments evaluates pre-lexed segments, preserving earlier matched
 // destructive segments when a trailing pipe or complex shell follows
 // (e.g. `git reset --hard && cargo test 2>&1 | tail -n 20`).
-func ClassifySegments(fp string, segments []Segment, input BashCommandInput) codex.DestructiveClassification {
+func ClassifySegments(fp string, segments []Segment, input BashCommandInput) hostwire.DestructiveClassification {
 	if len(segments) == 0 {
-		return codex.UnsupportedClassification(fp, "empty_command")
+		return hostwire.UnsupportedClassification(fp, "empty_command")
 	}
-	var matchedHits []codex.DestructiveClassification
+	var matchedHits []hostwire.DestructiveClassification
 	lastUnsupportedReason := "unsupported_tool"
 
 	for _, seg := range segments {
 		if seg.Kind == SegmentComplexShell {
 			if len(matchedHits) == 0 {
-				return codex.UnknownClassification(fp, seg.Reason)
+				return hostwire.UnknownClassification(fp, seg.Reason)
 			}
 			return MergeMatchedHits(fp, matchedHits)
 		}
 		res := classifySegment(seg, input)
 		switch res.DetectionStatus {
-		case codex.DetectionUnknown:
+		case hostwire.DetectionUnknown:
 			if len(matchedHits) == 0 {
-				return codex.UnknownClassification(fp, res.ReasonCode)
+				return hostwire.UnknownClassification(fp, res.ReasonCode)
 			}
 			return MergeMatchedHits(fp, matchedHits)
-		case codex.DetectionMatched:
+		case hostwire.DetectionMatched:
 			matchedHits = append(matchedHits, res)
-		case codex.DetectionUnsupported:
+		case hostwire.DetectionUnsupported:
 			lastUnsupportedReason = res.ReasonCode
 		}
 	}
 	if len(matchedHits) == 0 {
-		return codex.UnsupportedClassification(fp, lastUnsupportedReason)
+		return hostwire.UnsupportedClassification(fp, lastUnsupportedReason)
 	}
 	return MergeMatchedHits(fp, matchedHits)
 }
@@ -212,16 +213,16 @@ func ClassifyBashPretoolCommand(
 	envelopeCwd string,
 	hasEnvelopeCwd bool,
 	observedCwd string,
-) codex.DestructiveClassification {
+) hostwire.DestructiveClassification {
 	if hasEnvelopeCwd && envelopeCwd != observedCwd {
-		return codex.UnknownClassification(fp, "host_cwd_mismatch")
+		return hostwire.UnknownClassification(fp, "host_cwd_mismatch")
 	}
-	normCwd, ok := codex.NormalizeAbsolutePath(observedCwd)
+	normCwd, ok := hostwire.NormalizeAbsolutePath(observedCwd)
 	if !ok {
-		return codex.UnknownClassification(fp, "ambiguous_worktree")
+		return hostwire.UnknownClassification(fp, "ambiguous_worktree")
 	}
 	segments := SplitBashChain(command, normCwd)
-	var protectedPaths []codex.ProtectedPath
+	var protectedPaths []hostwire.ProtectedPath
 	knownWorktreeRoots := []string{normCwd}
 
 	for _, seg := range segments {
@@ -261,7 +262,7 @@ func extractShellChainTargetsDepth(
 	knownWorktreeRoots []string,
 	depth int,
 ) ShellChainTargets {
-	normCwd, ok := codex.NormalizeAbsolutePath(startCwd)
+	normCwd, ok := hostwire.NormalizeAbsolutePath(startCwd)
 	if !ok {
 		return ShellChainTargets{HasUnknownCwd: true}
 	}
@@ -275,7 +276,7 @@ func extractShellChainTargetsDepth(
 		if seg.Kind != SegmentCommand {
 			continue
 		}
-		var protectedPaths []codex.ProtectedPath
+		var protectedPaths []hostwire.ProtectedPath
 		known := slices.Clone(knownWorktreeRoots)
 		collectSegmentPretoolTargets(seg, false, &protectedPaths, &known)
 
@@ -287,11 +288,11 @@ func extractShellChainTargetsDepth(
 		}
 		res := classifySegment(seg, input)
 		switch res.DetectionStatus {
-		case codex.DetectionMatched:
+		case hostwire.DetectionMatched:
 			appendMatchedTargets(seg, res, knownWorktreeRoots, &out)
-		case codex.DetectionUnknown:
+		case hostwire.DetectionUnknown:
 			appendUnknownCommandTargetsDepth(seg, knownWorktreeRoots, depth, &out)
-		case codex.DetectionUnsupported:
+		case hostwire.DetectionUnsupported:
 			appendUnsupportedCandidateTargets(seg, res, normCwd, knownWorktreeRoots, &out)
 		}
 	}
@@ -307,12 +308,12 @@ func ExtractMatchedSegmentTargets(command, startCwd string, knownWorktreeRoots [
 
 func appendMatchedTargets(
 	seg Segment,
-	res codex.DestructiveClassification,
+	res hostwire.DestructiveClassification,
 	knownWorktreeRoots []string,
 	out *ShellChainTargets,
 ) {
 	switch {
-	case res.DestructiveClass == codex.ClassGitWorktreeRemove:
+	case res.DestructiveClass == hostwire.ClassGitWorktreeRemove:
 		if res.TargetWorktree != "" {
 			out.Targets = append(out.Targets, res.TargetWorktree)
 		} else if seg.CwdKnown && seg.EffectiveCwd != "" {
@@ -349,7 +350,7 @@ func appendUnknownCommandTargetsDepth(
 	progName := baseName(seg.Program)
 	switch progName {
 	case "rm", "unlink", "rmdir":
-		rawTargets := codex.ExtractPositionalArgs(seg.Args)
+		rawTargets := hostwire.ExtractPositionalArgs(seg.Args)
 		if len(rawTargets) == 0 {
 			if seg.CwdKnown && seg.EffectiveCwd != "" {
 				out.Targets = append(out.Targets, seg.EffectiveCwd)
@@ -369,7 +370,7 @@ func appendUnknownCommandTargetsDepth(
 		if !seg.CwdKnown {
 			out.HasUnknownCwd = true
 			if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
-				for _, raw := range codex.ExtractPositionalArgs(seg.Args[2:]) {
+				for _, raw := range hostwire.ExtractPositionalArgs(seg.Args[2:]) {
 					if strings.HasPrefix(raw, "/") {
 						appendResolvedPathTargets("", false, []string{raw}, knownWorktreeRoots, false, out)
 					}
@@ -378,7 +379,7 @@ func appendUnknownCommandTargetsDepth(
 			return
 		}
 		if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
-			rawTargets := codex.ExtractPositionalArgs(seg.Args[2:])
+			rawTargets := hostwire.ExtractPositionalArgs(seg.Args[2:])
 			if appendResolvedPathTargets(seg.EffectiveCwd, seg.CwdKnown, rawTargets, knownWorktreeRoots, false, out) {
 				return
 			}
@@ -412,7 +413,7 @@ func plainArgsToComplex(args []string) []complexToken {
 
 func appendUnsupportedCandidateTargets(
 	seg Segment,
-	res codex.DestructiveClassification,
+	res hostwire.DestructiveClassification,
 	normCwd string,
 	knownWorktreeRoots []string,
 	out *ShellChainTargets,
@@ -421,7 +422,7 @@ func appendUnsupportedCandidateTargets(
 	switch progName {
 	case "rm", "unlink", "rmdir":
 		if res.ReasonCode == "unsupported_remove_options" {
-			rawTargets := codex.ExtractPositionalArgs(seg.Args)
+			rawTargets := hostwire.ExtractPositionalArgs(seg.Args)
 			if len(rawTargets) > 0 {
 				allowAncestor := progName == "rm" && isRecursiveRemoveArgs(seg.Args)
 				appendResolvedPathTargets(
@@ -477,7 +478,7 @@ func appendResolvedPathTargets(
 			out.HasUnknownCwd = true
 			continue
 		}
-		resolved, ok := codex.ResolvePath(cwd, raw)
+		resolved, ok := hostwire.ResolvePath(cwd, raw)
 		if !ok || resolved == "/" {
 			out.HasUnknownCwd = true
 			continue
@@ -503,8 +504,8 @@ func appendAncestorWorktrees(resolved string, knownWorktreeRoots []string, out *
 	}
 	out.ancestorTargets = append(out.ancestorTargets, resolved)
 	for _, root := range knownWorktreeRoots {
-		if normRoot, ok := codex.NormalizeAbsolutePath(root); ok &&
-			normRoot != resolved && codex.PathHasPrefix(normRoot, resolved) {
+		if normRoot, ok := hostwire.NormalizeAbsolutePath(root); ok &&
+			normRoot != resolved && hostwire.PathHasPrefix(normRoot, resolved) {
 			out.Targets = append(out.Targets, normRoot)
 		}
 	}
@@ -527,13 +528,13 @@ func isRecursiveRemoveArgs(args []string) bool {
 }
 
 func isStrictAncestorOfAnyRoot(path string, roots []string) bool {
-	normPath, ok := codex.NormalizeAbsolutePath(path)
+	normPath, ok := hostwire.NormalizeAbsolutePath(path)
 	if !ok {
 		return false
 	}
 	for _, root := range roots {
-		if normRoot, ok := codex.NormalizeAbsolutePath(root); ok &&
-			normRoot != normPath && codex.PathHasPrefix(normRoot, normPath) {
+		if normRoot, ok := hostwire.NormalizeAbsolutePath(root); ok &&
+			normRoot != normPath && hostwire.PathHasPrefix(normRoot, normPath) {
 			return true
 		}
 	}
@@ -565,7 +566,7 @@ func parentBeforeDotDot(cwd, raw string) (string, bool) {
 		return "", false
 	}
 	prefix := "/" + strings.Join(parts[:dotDotIdx], "/")
-	norm, ok := codex.NormalizeAbsolutePath(prefix)
+	norm, ok := hostwire.NormalizeAbsolutePath(prefix)
 	if !ok || norm == "/" {
 		return "", false
 	}
@@ -595,7 +596,7 @@ type WorktreeDecision struct {
 // covering path. Returns ("", false) when no root matches or when two distinct
 // roots tie at the same component depth.
 func ResolveActiveWorktreeForPath(path string, activeWorktreeRoots []string) (string, bool) {
-	normPath, ok := codex.NormalizeAbsolutePath(path)
+	normPath, ok := hostwire.NormalizeAbsolutePath(path)
 	if !ok {
 		return "", false
 	}
@@ -605,8 +606,8 @@ func ResolveActiveWorktreeForPath(path string, activeWorktreeRoots []string) (st
 		tied      bool
 	)
 	for _, root := range activeWorktreeRoots {
-		normRoot, ok := codex.NormalizeAbsolutePath(root)
-		if !ok || !codex.PathHasPrefix(normPath, normRoot) {
+		normRoot, ok := hostwire.NormalizeAbsolutePath(root)
+		if !ok || !hostwire.PathHasPrefix(normPath, normRoot) {
 			continue
 		}
 		depth := pathComponentDepth(normRoot)
@@ -711,7 +712,7 @@ func pathComponentDepth(normAbsPath string) int {
 func collectSegmentPretoolTargets(
 	seg Segment,
 	requireCwdKnown bool,
-	protectedPaths *[]codex.ProtectedPath,
+	protectedPaths *[]hostwire.ProtectedPath,
 	knownWorktreeRoots *[]string,
 ) {
 	if seg.Kind != SegmentCommand {
@@ -723,19 +724,19 @@ func collectSegmentPretoolTargets(
 	name := baseName(seg.Program)
 	switch name {
 	case "rm", "unlink", "rmdir":
-		for _, target := range codex.ExtractPositionalArgs(seg.Args) {
-			if resolved, ok := codex.ResolvePath(seg.EffectiveCwd, target); ok {
-				*protectedPaths = append(*protectedPaths, codex.ProtectedPath{
+		for _, target := range hostwire.ExtractPositionalArgs(seg.Args) {
+			if resolved, ok := hostwire.ResolvePath(seg.EffectiveCwd, target); ok {
+				*protectedPaths = append(*protectedPaths, hostwire.ProtectedPath{
 					Path: resolved,
-					Kind: codex.ProtectedTracked,
+					Kind: hostwire.ProtectedTracked,
 				})
 			}
 		}
 	case "git":
 		if len(seg.Args) >= 2 && seg.Args[0] == "worktree" && seg.Args[1] == "remove" {
-			targets := codex.ExtractPositionalArgs(seg.Args[2:])
+			targets := hostwire.ExtractPositionalArgs(seg.Args[2:])
 			if len(targets) == 1 {
-				if resolved, ok := codex.ResolvePath(seg.EffectiveCwd, targets[0]); ok {
+				if resolved, ok := hostwire.ResolvePath(seg.EffectiveCwd, targets[0]); ok {
 					if !slices.Contains(*knownWorktreeRoots, resolved) {
 						*knownWorktreeRoots = append(*knownWorktreeRoots, resolved)
 					}
@@ -745,17 +746,17 @@ func collectSegmentPretoolTargets(
 	}
 }
 
-func classifySegment(seg Segment, parent BashCommandInput) codex.DestructiveClassification {
+func classifySegment(seg Segment, parent BashCommandInput) hostwire.DestructiveClassification {
 	progName := baseName(seg.Program)
 	fp := ChainFingerprint(seg.Program, seg.EffectiveCwd)
 	if !seg.CwdKnown {
 		if progName == "git" {
-			return codex.UnknownClassification(fp, "unknown_cwd")
+			return hostwire.UnknownClassification(fp, "unknown_cwd")
 		}
 		if progName == "rm" || progName == "unlink" || progName == "rmdir" {
-			for _, target := range codex.ExtractPositionalArgs(seg.Args) {
+			for _, target := range hostwire.ExtractPositionalArgs(seg.Args) {
 				if !filepath.IsAbs(target) {
-					return codex.UnknownClassification(fp, "unknown_cwd")
+					return hostwire.UnknownClassification(fp, "unknown_cwd")
 				}
 			}
 		}
@@ -768,7 +769,7 @@ func classifySegment(seg Segment, parent BashCommandInput) codex.DestructiveClas
 		KnownWorktreeRoots: parent.KnownWorktreeRoots,
 		ProtectedPaths:     parent.ProtectedPaths,
 	})
-	if res.DetectionStatus == codex.DetectionUnsupported &&
+	if res.DetectionStatus == hostwire.DetectionUnsupported &&
 		res.ReasonCode == "unsupported_remove_options" &&
 		progName == "rm" {
 		return classifyRecursiveRM(seg.Args, seg.EffectiveCwd, parent.WorktreeRoot, parent.ProtectedPaths, fp)
@@ -780,9 +781,9 @@ func classifyRecursiveRM(
 	args []string,
 	cwd string,
 	worktreeRoot string,
-	protectedPaths []codex.ProtectedPath,
+	protectedPaths []hostwire.ProtectedPath,
 	fp string,
-) codex.DestructiveClassification {
+) hostwire.DestructiveClassification {
 	recursive := false
 	endOfOpts := false
 	var rawTargets []string
@@ -803,48 +804,48 @@ func classifyRecursiveRM(
 						recursive = true
 					case 'f', 'd', 'v':
 					default:
-						return codex.UnsupportedClassification(fp, "unsupported_remove_options")
+						return hostwire.UnsupportedClassification(fp, "unsupported_remove_options")
 					}
 				}
 			default:
-				return codex.UnsupportedClassification(fp, "unsupported_remove_options")
+				return hostwire.UnsupportedClassification(fp, "unsupported_remove_options")
 			}
 		} else {
 			rawTargets = append(rawTargets, arg)
 		}
 	}
 	if !recursive {
-		return codex.UnsupportedClassification(fp, "unsupported_remove_options")
+		return hostwire.UnsupportedClassification(fp, "unsupported_remove_options")
 	}
 	if len(rawTargets) == 0 {
-		return codex.UnsupportedClassification(fp, "missing_file_target")
+		return hostwire.UnsupportedClassification(fp, "missing_file_target")
 	}
 
-	var class codex.DestructiveClass
+	var class hostwire.DestructiveClass
 	matchedSet := make(map[string]struct{})
 	for _, value := range rawTargets {
-		if codex.HasDotOrParentSegment(value) {
-			return codex.UnknownClassification(fp, "non_strict_file_target")
+		if hostwire.HasDotOrParentSegment(value) {
+			return hostwire.UnknownClassification(fp, "non_strict_file_target")
 		}
-		if codex.HasDynamicGlobOrVar(value) {
-			return codex.UnknownClassification(fp, "dynamic_file_target")
+		if hostwire.HasDynamicGlobOrVar(value) {
+			return hostwire.UnknownClassification(fp, "dynamic_file_target")
 		}
-		target, ok := codex.ResolvePath(cwd, value)
+		target, ok := hostwire.ResolvePath(cwd, value)
 		if !ok {
-			return codex.UnknownClassification(fp, "dynamic_file_target")
+			return hostwire.UnknownClassification(fp, "dynamic_file_target")
 		}
-		if !codex.PathHasPrefix(target, worktreeRoot) {
-			return codex.UnknownClassification(fp, "target_outside_worktree")
+		if !hostwire.PathHasPrefix(target, worktreeRoot) {
+			return hostwire.UnknownClassification(fp, "target_outside_worktree")
 		}
 		for _, known := range protectedPaths {
-			knownNorm, ok := codex.NormalizeAbsolutePath(known.Path)
+			knownNorm, ok := hostwire.NormalizeAbsolutePath(known.Path)
 			if !ok {
 				continue
 			}
-			if knownNorm == target || codex.PathHasPrefix(knownNorm, target) {
-				candidate := codex.ProtectedKindToClass(known.Kind)
+			if knownNorm == target || hostwire.PathHasPrefix(knownNorm, target) {
+				candidate := hostwire.ProtectedKindToClass(known.Kind)
 				if class != "" && class != candidate {
-					return codex.UnknownClassification(fp, "mixed_destructive_classes")
+					return hostwire.UnknownClassification(fp, "mixed_destructive_classes")
 				}
 				class = candidate
 				matchedSet[knownNorm] = struct{}{}
@@ -852,48 +853,48 @@ func classifyRecursiveRM(
 		}
 	}
 	if class == "" {
-		return codex.UnsupportedClassification(fp, "file_not_in_supported_recovery_set")
+		return hostwire.UnsupportedClassification(fp, "file_not_in_supported_recovery_set")
 	}
 	matchedPaths := make([]string, 0, len(matchedSet))
 	for p := range matchedSet {
 		matchedPaths = append(matchedPaths, p)
 	}
 	slices.Sort(matchedPaths)
-	return codex.MatchedClassification(fp, class, worktreeRoot, matchedPaths, codex.ScopeStandard)
+	return hostwire.MatchedClassification(fp, class, worktreeRoot, matchedPaths, hostwire.ScopeStandard)
 }
 
 // MergeMatchedHits merges multiple matched destructive segment classifications
 // into a single unified classification, rejecting cross-worktree ambiguity and
 // mixed file-removal classes.
-func MergeMatchedHits(fp string, hits []codex.DestructiveClassification) codex.DestructiveClassification {
+func MergeMatchedHits(fp string, hits []hostwire.DestructiveClassification) hostwire.DestructiveClassification {
 	if len(hits) == 0 || hits[0].TargetWorktree == "" {
-		return codex.UnknownClassification(fp, "ambiguous_worktree")
+		return hostwire.UnknownClassification(fp, "ambiguous_worktree")
 	}
 	firstWT := hits[0].TargetWorktree
 	for _, hit := range hits[1:] {
 		if hit.TargetWorktree != firstWT {
-			return codex.UnknownClassification(fp, "cross_worktree_ambiguity")
+			return hostwire.UnknownClassification(fp, "cross_worktree_ambiguity")
 		}
 	}
 
 	var (
-		scope       codex.UntrackedCaptureScope
-		chosenClass codex.DestructiveClass
+		scope       hostwire.UntrackedCaptureScope
+		chosenClass hostwire.DestructiveClass
 		pathSet     = make(map[string]struct{})
 		fileClasses = make(map[uint8]struct{})
 	)
 	for _, hit := range hits {
 		class := hit.DestructiveClass
 		if class == "" {
-			return codex.UnknownClassification(fp, "ambiguous_destructive_class")
+			return hostwire.UnknownClassification(fp, "ambiguous_destructive_class")
 		}
-		var hitScope codex.UntrackedCaptureScope
-		if class == codex.ClassGitWorktreeRemove {
-			hitScope = codex.ScopeStandardAndIgnored
+		var hitScope hostwire.UntrackedCaptureScope
+		if class == hostwire.ClassGitWorktreeRemove {
+			hitScope = hostwire.ScopeStandardAndIgnored
 		} else if hit.UntrackedCaptureScope != "" {
 			hitScope = hit.UntrackedCaptureScope
 		} else {
-			hitScope = codex.ScopeStandard
+			hitScope = hostwire.ScopeStandard
 		}
 		if scope == "" {
 			scope = hitScope
@@ -911,7 +912,7 @@ func MergeMatchedHits(fp string, hits []codex.DestructiveClassification) codex.D
 		}
 	}
 	if isFileRemoveClass(chosenClass) && len(fileClasses) > 1 {
-		return codex.UnknownClassification(fp, "mixed_destructive_classes")
+		return hostwire.UnknownClassification(fp, "mixed_destructive_classes")
 	}
 	var paths []string
 	if len(pathSet) > 0 {
@@ -922,51 +923,51 @@ func MergeMatchedHits(fp string, hits []codex.DestructiveClassification) codex.D
 		slices.Sort(paths)
 	}
 	if scope == "" {
-		scope = codex.ScopeStandard
+		scope = hostwire.ScopeStandard
 	}
-	return codex.MatchedClassification(fp, chosenClass, firstWT, paths, scope)
+	return hostwire.MatchedClassification(fp, chosenClass, firstWT, paths, scope)
 }
 
-func mergeUntrackedScope(a, b codex.UntrackedCaptureScope) codex.UntrackedCaptureScope {
-	if a == codex.ScopeStandardAndIgnored || b == codex.ScopeStandardAndIgnored {
-		return codex.ScopeStandardAndIgnored
+func mergeUntrackedScope(a, b hostwire.UntrackedCaptureScope) hostwire.UntrackedCaptureScope {
+	if a == hostwire.ScopeStandardAndIgnored || b == hostwire.ScopeStandardAndIgnored {
+		return hostwire.ScopeStandardAndIgnored
 	}
 	if a != b {
-		return codex.ScopeStandardAndIgnored
+		return hostwire.ScopeStandardAndIgnored
 	}
 	return a
 }
 
-func isFileRemoveClass(c codex.DestructiveClass) bool {
+func isFileRemoveClass(c hostwire.DestructiveClass) bool {
 	switch c {
-	case codex.ClassTrackedFileRemove, codex.ClassAttemptAnchorRemove, codex.ClassRegisteredArtifactRemove:
+	case hostwire.ClassTrackedFileRemove, hostwire.ClassAttemptAnchorRemove, hostwire.ClassRegisteredArtifactRemove:
 		return true
 	default:
 		return false
 	}
 }
 
-func classRank(c codex.DestructiveClass) uint8 {
+func classRank(c hostwire.DestructiveClass) uint8 {
 	switch c {
-	case codex.ClassUnclassifiedToolMutation:
+	case hostwire.ClassUnclassifiedToolMutation:
 		return 0
-	case codex.ClassTrackedFileRemove:
+	case hostwire.ClassTrackedFileRemove:
 		return 1
-	case codex.ClassRegisteredArtifactRemove:
+	case hostwire.ClassRegisteredArtifactRemove:
 		return 2
-	case codex.ClassAttemptAnchorRemove:
+	case hostwire.ClassAttemptAnchorRemove:
 		return 3
-	case codex.ClassGitRestoreDiscard:
+	case hostwire.ClassGitRestoreDiscard:
 		return 4
-	case codex.ClassGitSwitchDiscardChanges:
+	case hostwire.ClassGitSwitchDiscardChanges:
 		return 5
-	case codex.ClassGitCheckoutForce:
+	case hostwire.ClassGitCheckoutForce:
 		return 6
-	case codex.ClassGitClean:
+	case hostwire.ClassGitClean:
 		return 7
-	case codex.ClassGitResetHard:
+	case hostwire.ClassGitResetHard:
 		return 8
-	case codex.ClassGitWorktreeRemove:
+	case hostwire.ClassGitWorktreeRemove:
 		return 9
 	default:
 		return 0
@@ -984,7 +985,7 @@ func applyStaticCD(args []string, effectiveCwd *string, cwdKnown *bool) {
 		return
 	}
 	if target[0] == '/' {
-		if next, ok := codex.NormalizeAbsolutePath(target); ok {
+		if next, ok := hostwire.NormalizeAbsolutePath(target); ok {
 			*effectiveCwd = next
 			*cwdKnown = true
 		} else {
@@ -993,7 +994,7 @@ func applyStaticCD(args []string, effectiveCwd *string, cwdKnown *bool) {
 		return
 	}
 	if *cwdKnown {
-		if next, ok := codex.NormalizeAbsolutePath(*effectiveCwd + "/" + target); ok {
+		if next, ok := hostwire.NormalizeAbsolutePath(*effectiveCwd + "/" + target); ok {
 			*effectiveCwd = next
 			return
 		}

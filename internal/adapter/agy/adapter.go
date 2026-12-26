@@ -18,8 +18,8 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
+	"evertrace/internal/hostwire"
 	hwagy "evertrace/internal/hostwire/agy"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
@@ -160,7 +160,7 @@ func DecodeFileURI(raw string) (string, bool) {
 // ConfigDirFromBrainRoot maps `<gemini_dir>/<app_data_dir>/brain` to its
 // sibling `<gemini_dir>/config`.
 func ConfigDirFromBrainRoot(brainRoot string) (string, bool) {
-	norm, ok := codex.NormalizeLexicalAbsolute(brainRoot)
+	norm, ok := hostwire.NormalizeLexicalAbsolute(brainRoot)
 	if !ok || filepath.Base(norm) != "brain" {
 		return "", false
 	}
@@ -275,7 +275,7 @@ func ancestorsAreRealDirs(path string, allowMissing bool) (bool, error) {
 }
 
 func checkSafeOptionalDirBoundary(dir string, allowedUIDs []uint32) (*security.FileIdentity, error) {
-	norm, ok := codex.NormalizeLexicalAbsolute(dir)
+	norm, ok := hostwire.NormalizeLexicalAbsolute(dir)
 	if !ok {
 		return nil, errSafeInvalidType
 	}

@@ -25,7 +25,6 @@ import (
 	"evertrace/internal/buildinfo"
 	"evertrace/internal/config"
 	"evertrace/internal/hostwire"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/ipc"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
@@ -1024,7 +1023,7 @@ func TestHookHarnessAndNodePiExtension(t *testing.T) {
 		"model":           "gpt-5",
 		"permission_mode": "default",
 		"session_id":      "sess-bind",
-		"tool_name":       hwcodex.EvertraceToolName,
+		"tool_name":       hostwire.EvertraceToolName,
 		"tool_use_id":     "tu-1",
 		"turn_id":         "turn-1",
 		"transcript_path": nil,
@@ -1046,7 +1045,7 @@ func TestHookHarnessAndNodePiExtension(t *testing.T) {
 	}
 
 	// 2a. EverTrace MCP tool_call mutates event.input.workspace to @bound:v1:...
-	mcpCall := runner.RunToolCall(t, piCtx, hwcodex.EvertraceToolName, "tc-mcp-1", map[string]any{
+	mcpCall := runner.RunToolCall(t, piCtx, hostwire.EvertraceToolName, "tc-mcp-1", map[string]any{
 		"action":    "search",
 		"workspace": "@active",
 		"input":     "pi query",

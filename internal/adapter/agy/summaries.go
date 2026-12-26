@@ -12,8 +12,8 @@ import (
 	"strings"
 
 	"evertrace/internal/adapter"
+	"evertrace/internal/hostwire"
 	hwagy "evertrace/internal/hostwire/agy"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
 	"evertrace/internal/sqliteutil"
@@ -88,7 +88,7 @@ func (p *SummaryPool) Close() error {
 
 // SummaryDBPathForBrainRoot returns `<brain_root>/../conversation_summaries.db`.
 func SummaryDBPathForBrainRoot(brainRoot string) (string, error) {
-	norm, ok := codex.NormalizeLexicalAbsolute(brainRoot)
+	norm, ok := hostwire.NormalizeLexicalAbsolute(brainRoot)
 	if !ok {
 		return "", ErrSummaryUnsafePath
 	}
@@ -123,7 +123,7 @@ func (p *SummaryPool) Fetch(
 	dbPath string,
 	conversationIDs []string,
 ) (map[string]ConversationSummary, error) {
-	norm, ok := codex.NormalizeLexicalAbsolute(dbPath)
+	norm, ok := hostwire.NormalizeLexicalAbsolute(dbPath)
 	if !ok {
 		return nil, ErrSummaryUnsafePath
 	}
@@ -506,7 +506,7 @@ func ResolveProjectFolderURIs(geminiConfigDir, projectID string) ([]string, erro
 	if !ValidProjectID(projectID) {
 		return nil, ErrSummaryInvalidProjectID
 	}
-	cfgNorm, ok := codex.NormalizeLexicalAbsolute(geminiConfigDir)
+	cfgNorm, ok := hostwire.NormalizeLexicalAbsolute(geminiConfigDir)
 	if !ok {
 		return nil, ErrSummaryUnsafePath
 	}
@@ -566,7 +566,7 @@ func ResolveSummaryWorkspacePathsCached(
 	for _, rawURI := range summary.WorkspaceURIs {
 		p, ok := repo.DecodeFileURI(rawURI)
 		if !ok {
-			p, ok = codex.NormalizeLexicalAbsolute(rawURI)
+			p, ok = hostwire.NormalizeLexicalAbsolute(rawURI)
 		}
 		if !ok {
 			continue

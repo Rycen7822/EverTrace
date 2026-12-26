@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/shelllex"
 )
 
@@ -81,18 +81,18 @@ func FuzzHostwireShelllex(f *testing.F) {
 		f.Add(s.cmd, s.cwd, s.root)
 	}
 
-	fixedProtected := []codex.ProtectedPath{
-		{Path: "/repo/a.rs", Kind: codex.ProtectedTracked},
-		{Path: "/repo/b.rs", Kind: codex.ProtectedTracked},
-		{Path: "/repo/src/lib.rs", Kind: codex.ProtectedTracked},
-		{Path: "/repo/src/main.rs", Kind: codex.ProtectedTracked},
-		{Path: "/repo/foo bar.rs", Kind: codex.ProtectedTracked},
-		{Path: "/repo/anchor.txt", Kind: codex.ProtectedAttemptAnchor},
-		{Path: "/repo/artifact.txt", Kind: codex.ProtectedRegisteredArtifact},
+	fixedProtected := []hostwire.ProtectedPath{
+		{Path: "/repo/a.rs", Kind: hostwire.ProtectedTracked},
+		{Path: "/repo/b.rs", Kind: hostwire.ProtectedTracked},
+		{Path: "/repo/src/lib.rs", Kind: hostwire.ProtectedTracked},
+		{Path: "/repo/src/main.rs", Kind: hostwire.ProtectedTracked},
+		{Path: "/repo/foo bar.rs", Kind: hostwire.ProtectedTracked},
+		{Path: "/repo/anchor.txt", Kind: hostwire.ProtectedAttemptAnchor},
+		{Path: "/repo/artifact.txt", Kind: hostwire.ProtectedRegisteredArtifact},
 	}
 	fixedRoots := []string{"/repo", "/repo/nested", "/wt-other"}
 
-	assertClassification := func(t *testing.T, label string, res codex.DestructiveClassification) {
+	assertClassification := func(t *testing.T, label string, res hostwire.DestructiveClassification) {
 		t.Helper()
 		if len(res.CommandFingerprint) != 64 {
 			t.Fatalf("%s: invalid fingerprint len=%d (%q)", label, len(res.CommandFingerprint), res.CommandFingerprint)
@@ -101,14 +101,14 @@ func FuzzHostwireShelllex(f *testing.F) {
 			t.Fatalf("%s: non-hex fingerprint %q: %v", label, res.CommandFingerprint, err)
 		}
 		switch res.DetectionStatus {
-		case codex.DetectionMatched:
+		case hostwire.DetectionMatched:
 			if res.DestructiveClass == "" || res.TargetWorktree == "" || res.UntrackedCaptureScope == "" {
 				t.Fatalf("%s: incomplete matched classification: %+v", label, res)
 			}
 			if !slices.IsSorted(res.TargetPaths) {
 				t.Fatalf("%s: TargetPaths not sorted: %v", label, res.TargetPaths)
 			}
-		case codex.DetectionUnknown, codex.DetectionUnsupported:
+		case hostwire.DetectionUnknown, hostwire.DetectionUnsupported:
 			if res.DestructiveClass != "" || res.TargetWorktree != "" || res.UntrackedCaptureScope != "" {
 				t.Fatalf("%s: non-matched classification has matched fields: %+v", label, res)
 			}
@@ -170,7 +170,7 @@ func FuzzHostwireShelllex(f *testing.F) {
 		}
 		assertClassification(t, "fixed", resFixed1)
 		if len(command) > shelllex.MaxCommandBytes {
-			if resFixed1.DetectionStatus != codex.DetectionUnknown || resFixed1.ReasonCode != "command_too_large" {
+			if resFixed1.DetectionStatus != hostwire.DetectionUnknown || resFixed1.ReasonCode != "command_too_large" {
 				t.Fatalf("oversized ClassifyBashCommand got %+v", resFixed1)
 			}
 		}
@@ -204,7 +204,7 @@ func FuzzHostwireShelllex(f *testing.F) {
 
 		dec1 := shelllex.ResolveShellChainWorktree(command, "/repo", "/repo", fixedRoots, nil)
 		dec2 := shelllex.ResolveShellChainWorktree(command, cwd, worktreeRoot, activeRoots, func(p string) (string, bool) {
-			return codex.NormalizeAbsolutePath(p)
+			return hostwire.NormalizeAbsolutePath(p)
 		})
 		for _, dec := range []shelllex.WorktreeDecision{dec1, dec2} {
 			switch dec.Outcome {
@@ -222,8 +222,8 @@ func FuzzHostwireShelllex(f *testing.F) {
 		}
 
 		// 8. MergeMatchedHits edge check (single & mismatched worktree hits).
-		if resFixed1.DetectionStatus == codex.DetectionMatched {
-			merged := shelllex.MergeMatchedHits(fp1, []codex.DestructiveClassification{resFixed1})
+		if resFixed1.DetectionStatus == hostwire.DetectionMatched {
+			merged := shelllex.MergeMatchedHits(fp1, []hostwire.DestructiveClassification{resFixed1})
 			assertClassification(t, "merge-self", merged)
 		}
 	})

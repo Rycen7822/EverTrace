@@ -14,7 +14,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/jsonscan"
 )
 
@@ -58,7 +58,7 @@ func TemplateBytes() []byte {
 // RenderManagedExtension substitutes the hook executable and runtime snapshot
 // paths into the embedded evertrace_pi_extension.ts template.
 func RenderManagedExtension(hookExecutable, runtimeSnapshot string) ([]byte, error) {
-	if !codex.ValidLexicalAbsolutePath(hookExecutable) || !codex.ValidLexicalAbsolutePath(runtimeSnapshot) {
+	if !hostwire.ValidLexicalAbsolutePath(hookExecutable) || !hostwire.ValidLexicalAbsolutePath(runtimeSnapshot) {
 		return nil, ErrInvalidExtension
 	}
 	if strings.Count(extensionTemplate, hookPlaceholder) != 1 ||
@@ -172,7 +172,7 @@ func extractStringConst(text, prefix string) (string, error) {
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return "", ErrInvalidExtension
 	}
-	if !codex.ValidLexicalAbsolutePath(value) {
+	if !hostwire.ValidLexicalAbsolutePath(value) {
 		return "", ErrInvalidExtension
 	}
 	return value, nil

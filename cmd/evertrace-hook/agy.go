@@ -16,7 +16,6 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/agy"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 )
@@ -100,7 +99,7 @@ func dispatchAgy(
 			if snap.RecallCueGate == hostwire.RecallCueGateActive && len(snap.RecallCues) > 0 {
 				cues := selectAgyRecallCues(snap, ev.Common.ConversationID)
 				if len(cues) > 0 {
-					if cueBytes, err := agy.RenderPreInvocationOutput(codex.RecallCueMessage); err == nil {
+					if cueBytes, err := agy.RenderPreInvocationOutput(hostwire.RecallCueMessage); err == nil {
 						for _, cue := range cues {
 							remaining := recallCueTimeout - time.Since(started)
 							if remaining < time.Millisecond {
@@ -170,12 +169,12 @@ func agyBindingRewrite(
 	if !ok {
 		return writeAndFlush(out, agyAllowOutput)
 	}
-	parsedWS, err := codex.ParsePublicWorkspace(origInput.Workspace)
+	parsedWS, err := hostwire.ParsePublicWorkspace(origInput.Workspace)
 	if err != nil {
 		return writeAndFlush(out, agyAllowOutput)
 	}
 	fallback := func() []byte {
-		if parsedWS.Kind == codex.WorkspaceActive {
+		if parsedWS.Kind == hostwire.WorkspaceActive {
 			if b, err := agy.DenyOutput(
 				"Blocked by EverTrace: unable to bind @active workspace to current session cwd.",
 			).ToJSON(); err == nil {
@@ -213,7 +212,7 @@ func agyBindingRewrite(
 		TranscriptPath:           transcriptPtr,
 		BoundCwd:                 &boundCwd,
 		OriginalInput:            origInput,
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	})
 	if err != nil {
 		return writeAndFlush(out, fallback())
@@ -229,7 +228,7 @@ func agyBindingRewrite(
 	return writeAndFlush(out, rendered)
 }
 
-func mcpToolInputFromCanonical(call codex.CanonicalBindingCall) (model.McpToolInput, bool) {
+func mcpToolInputFromCanonical(call hostwire.CanonicalBindingCall) (model.McpToolInput, bool) {
 	action := model.McpAction(call.Action)
 	if !action.Valid() {
 		return model.McpToolInput{}, false
@@ -258,14 +257,14 @@ func agyRecoveryPretool(
 ) error {
 	native, ok := ev.ToNativeToolUse()
 	if !ok || native.ValidateHostFields() != nil {
-		return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
+		return emitRecoveryBlock(hostwire.HostAgy, out, denyReasonInvalidTool)
 	}
 	payloadBytes, err := json.Marshal(native)
 	if err != nil {
-		return emitRecoveryBlock(codex.HostAgy, out, denyReasonInvalidTool)
+		return emitRecoveryBlock(hostwire.HostAgy, out, denyReasonInvalidTool)
 	}
 	return blockingRecoveryPretool(
-		codex.HostAgy,
+		hostwire.HostAgy,
 		snap,
 		string(payloadBytes),
 		ev.Common.Cwd,

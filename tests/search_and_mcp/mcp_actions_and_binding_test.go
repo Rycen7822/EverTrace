@@ -15,7 +15,7 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/governance"
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/ipc"
 	"evertrace/internal/mcp"
 	"evertrace/internal/mcpsvc"
@@ -49,16 +49,16 @@ func TestOneToolSchemaAndClosedWorkspaceForms(t *testing.T) {
 	}
 
 	// Bare lexical absolute path parses to WorkspacePathHint and canonicalizes to path_hint:<abs>.
-	ws, err := codex.ParsePublicWorkspace("/abs/my-repo")
-	if err != nil || ws.Kind != codex.WorkspacePathHint || ws.Canonical() != "path_hint:/abs/my-repo" {
+	ws, err := hostwire.ParsePublicWorkspace("/abs/my-repo")
+	if err != nil || ws.Kind != hostwire.WorkspacePathHint || ws.Canonical() != "path_hint:/abs/my-repo" {
 		t.Fatalf("bare absolute path parse failed: ws=%+v err=%v", ws, err)
 	}
-	wsHint, err := codex.ParsePublicWorkspace("path_hint:/abs/my-repo")
+	wsHint, err := hostwire.ParsePublicWorkspace("path_hint:/abs/my-repo")
 	if err != nil || wsHint != ws {
 		t.Fatalf("path_hint parity failed: %+v vs %+v err=%v", wsHint, ws, err)
 	}
 	for _, invalid := range []string{"relative/path", "path_hint:relative", "path_hint:/a/../b", "repo:not-a-uuid", "@unknown"} {
-		if _, err := codex.ParsePublicWorkspace(invalid); err == nil {
+		if _, err := hostwire.ParsePublicWorkspace(invalid); err == nil {
 			t.Fatalf("invalid workspace %q must be rejected", invalid)
 		}
 	}
@@ -85,12 +85,12 @@ func TestSingleUseBoundV1OrderSensitiveRefsHMACAndZeroConnectionLeak(t *testing.
 		Workspace:                "@active",
 		Input:                    "ordered refs query",
 		Refs:                     []string{refA, refB},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	})
 	if err != nil {
 		t.Fatalf("Issue(ordered): %v", err)
 	}
-	if _, err := h.bindings.Resolve(codex.CanonicalBindingCall{
+	if _, err := h.bindings.Resolve(hostwire.CanonicalBindingCall{
 		Action:    "search",
 		Workspace: grantOrder.BoundWorkspace,
 		Input:     "ordered refs query",
@@ -99,7 +99,7 @@ func TestSingleUseBoundV1OrderSensitiveRefsHMACAndZeroConnectionLeak(t *testing.
 		t.Fatalf("reordered refs must fail HMAC verification")
 	}
 	// Because failed verification MUST atomically consume the grant, even the original order must now fail!
-	if _, err := h.bindings.Resolve(codex.CanonicalBindingCall{
+	if _, err := h.bindings.Resolve(hostwire.CanonicalBindingCall{
 		Action:    "search",
 		Workspace: grantOrder.BoundWorkspace,
 		Input:     "ordered refs query",
@@ -117,7 +117,7 @@ func TestSingleUseBoundV1OrderSensitiveRefsHMACAndZeroConnectionLeak(t *testing.
 		Workspace:                "@active",
 		Input:                    "race query",
 		Refs:                     []string{refA, refB},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	})
 	if err != nil {
 		t.Fatalf("Issue(race): %v", err)
@@ -130,7 +130,7 @@ func TestSingleUseBoundV1OrderSensitiveRefsHMACAndZeroConnectionLeak(t *testing.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			res, err := h.bindings.Resolve(codex.CanonicalBindingCall{
+			res, err := h.bindings.Resolve(hostwire.CanonicalBindingCall{
 				Action:    "search",
 				Workspace: grantRace.BoundWorkspace,
 				Input:     "race query",
@@ -147,7 +147,7 @@ func TestSingleUseBoundV1OrderSensitiveRefsHMACAndZeroConnectionLeak(t *testing.
 	}
 
 	// 3. Zero connection-level authority leakage: subsequent @active call returns CwdOnly (no anchor).
-	unbound, err := h.bindings.Resolve(codex.CanonicalBindingCall{
+	unbound, err := h.bindings.Resolve(hostwire.CanonicalBindingCall{
 		Action:    "search",
 		Workspace: "@active",
 		Input:     "follow up",
@@ -167,12 +167,12 @@ func TestSingleUseBoundV1OrderSensitiveRefsHMACAndZeroConnectionLeak(t *testing.
 		Action:                   "add",
 		Workspace:                h.repoAPath, // bare absolute path
 		Input:                    "Prefer SQLite WAL mode",
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	})
 	if err != nil {
 		t.Fatalf("Issue(bare path): %v", err)
 	}
-	resolvedBare, err := h.bindings.Resolve(codex.CanonicalBindingCall{
+	resolvedBare, err := h.bindings.Resolve(hostwire.CanonicalBindingCall{
 		Action:    "add",
 		Workspace: grantBare.BoundWorkspace,
 		Input:     "Prefer SQLite WAL mode",
@@ -180,7 +180,7 @@ func TestSingleUseBoundV1OrderSensitiveRefsHMACAndZeroConnectionLeak(t *testing.
 	if err != nil {
 		t.Fatalf("Resolve(bare path grant): %v", err)
 	}
-	if resolvedBare.Workspace.Kind != codex.WorkspacePathHint || resolvedBare.Workspace.Canonical() != "path_hint:"+h.repoAPath {
+	if resolvedBare.Workspace.Kind != hostwire.WorkspacePathHint || resolvedBare.Workspace.Canonical() != "path_hint:"+h.repoAPath {
 		t.Fatalf("bare path did not canonicalize to path_hint: %+v", resolvedBare.Workspace)
 	}
 }
@@ -280,7 +280,7 @@ func TestMcpAddRepoScopedWithoutTaskClassificationRedactionAndLiveTrustRecheck(t
 		Action:                   "search",
 		Workspace:                h.repoA.String(),
 		Input:                    "go test",
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -292,7 +292,7 @@ func TestMcpAddRepoScopedWithoutTaskClassificationRedactionAndLiveTrustRecheck(t
 		Action:                   "add",
 		Workspace:                h.repoA.String(),
 		Input:                    "must not persist after trust revoked",
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -666,7 +666,7 @@ func TestRealDaemonBoundCwdSelectsBoundRepoOverPluginCwdWithoutLeakage(t *testin
 				Input:     "sharedboundneedle",
 				Refs:      codec.NonNilSlice[string]{},
 			},
-			LauncherProtocolRevision: codex.BindingProtocolRevision,
+			LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 		},
 	})
 	if err != nil || issueResp.Kind != ipc.ResponseMcpBindingIssued || issueResp.McpBindingIssued == nil {

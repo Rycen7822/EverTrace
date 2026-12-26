@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
 )
@@ -160,7 +160,7 @@ func TestBarrierCleanSkippedAndDirtyCompleteWithZstdRoundTrip(t *testing.T) {
 		RepositoryID:     repoID,
 		WorktreeID:       wtID,
 		WorktreeRoot:     repoDir,
-		DestructiveClass: codex.ClassGitResetHard,
+		DestructiveClass: hostwire.ClassGitResetHard,
 	})
 	if err != nil || cleanResp.Status != StatusSkipped {
 		t.Fatalf("expected clean StatusSkipped, got (%+v, %v)", cleanResp, err)
@@ -191,7 +191,7 @@ func TestBarrierCleanSkippedAndDirtyCompleteWithZstdRoundTrip(t *testing.T) {
 		RepositoryID:     repoID,
 		WorktreeID:       wtID,
 		WorktreeRoot:     repoDir,
-		DestructiveClass: codex.ClassGitResetHard,
+		DestructiveClass: hostwire.ClassGitResetHard,
 	})
 	if err != nil {
 		t.Fatalf("EvaluateAndCapture failed: %v", err)
@@ -247,7 +247,7 @@ func TestBarrierRedactsSecretsAndHandlesNonUTF8AndSecretFilenames(t *testing.T) 
 		RepositoryID:     model.NewRepositoryID(),
 		WorktreeID:       model.NewWorktreeID(),
 		WorktreeRoot:     repoDir,
-		DestructiveClass: codex.ClassGitClean,
+		DestructiveClass: hostwire.ClassGitClean,
 	})
 	if err != nil {
 		t.Fatalf("EvaluateAndCapture: %v", err)
@@ -412,7 +412,7 @@ func TestSupervisedPatchApplyAndRedactedRefusal(t *testing.T) {
 		RepositoryID:     repoID,
 		WorktreeID:       wtID,
 		WorktreeRoot:     repoDir,
-		DestructiveClass: codex.ClassGitResetHard,
+		DestructiveClass: hostwire.ClassGitResetHard,
 	})
 	if err != nil || capResp.Status != StatusComplete {
 		t.Fatalf("capture failed: (%+v, %v)", capResp, err)
@@ -446,7 +446,7 @@ func TestSupervisedPatchApplyAndRedactedRefusal(t *testing.T) {
 		RepositoryID:     repoID,
 		WorktreeID:       wtID,
 		WorktreeRoot:     repoDir,
-		DestructiveClass: codex.ClassGitResetHard,
+		DestructiveClass: hostwire.ClassGitResetHard,
 	})
 	if err != nil || redactedResp.Status != StatusPartial {
 		t.Fatalf("expected Partial for redacted capture, got (%+v, %v)", redactedResp, err)
@@ -610,7 +610,7 @@ func TestSupervisedPatchRejectsCrossWorktreeApply(t *testing.T) {
 		RepositoryID:     repoID,
 		WorktreeID:       wtA,
 		WorktreeRoot:     repoDirA,
-		DestructiveClass: codex.ClassGitResetHard,
+		DestructiveClass: hostwire.ClassGitResetHard,
 	})
 	if err != nil || capResp.Status != StatusComplete {
 		t.Fatalf("capture in wtA failed: (%+v, %v)", capResp, err)
@@ -940,7 +940,7 @@ func TestSupervisedPatchAppliesDiffWithDashAndPlusPrefixedLines(t *testing.T) {
 		RepositoryID:     repoID,
 		WorktreeID:       wtID,
 		WorktreeRoot:     repoDir,
-		DestructiveClass: codex.ClassGitResetHard,
+		DestructiveClass: hostwire.ClassGitResetHard,
 	})
 	if err != nil || capResp.Status != StatusComplete {
 		t.Fatalf("capture query.sql failed: (%+v, %v)", capResp, err)
@@ -970,7 +970,7 @@ func TestSupervisedPatchAppliesDiffWithDashAndPlusPrefixedLines(t *testing.T) {
 		RepositoryID:     repoID,
 		WorktreeID:       wtID,
 		WorktreeRoot:     repoDir,
-		DestructiveClass: codex.ClassGitResetHard,
+		DestructiveClass: hostwire.ClassGitResetHard,
 	})
 	if err != nil || capNoNL.Status != StatusComplete {
 		t.Fatalf("capture tail.sql failed: (%+v, %v)", capNoNL, err)

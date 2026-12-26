@@ -15,7 +15,7 @@ import (
 	"strings"
 
 	"evertrace/internal/adapter"
-	hwcodex "evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/security"
 
 	"github.com/ncruces/go-sqlite3"
@@ -480,7 +480,7 @@ func (*Adapter) ReadHeader(
 	}
 
 	var startedAt *int64
-	if ts, ok := hwcodex.SourceTimeUs(header.Timestamp); ok {
+	if ts, ok := hostwire.SourceTimeUs(header.Timestamp); ok {
 		startedAt = &ts
 	}
 	title := ""

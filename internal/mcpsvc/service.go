@@ -11,7 +11,7 @@ import (
 	"evertrace/internal/config"
 	"evertrace/internal/forgetting"
 	"evertrace/internal/governance"
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/ipc"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
@@ -266,9 +266,9 @@ func (s *McpActionService) Handle(ctx context.Context, req McpRequest) (*McpCall
 
 	ws := req.Workspace
 	if ws == "" {
-		ws = codex.DefaultWorkspace
+		ws = hostwire.DefaultWorkspace
 	}
-	call := codex.CanonicalBindingCall{
+	call := hostwire.CanonicalBindingCall{
 		Action:    string(req.Action),
 		Workspace: ws,
 		Input:     req.Input,
@@ -429,7 +429,7 @@ func (s *McpActionService) handleSearch(
 	// clear WorktreeID on searchAnchor so search.Service applies ScopeBoundaryRepository
 	// rather than narrowing out repository-scoped atoms and procedures (while keeping
 	// fallbackWorktreeID on procedureRouterAdapter for worktree-scoped skill matching).
-	if searchAnchor.TaskID == nil && searchAnchor.RepositoryID != nil && binding.Workspace.Kind != codex.WorkspaceWorktree {
+	if searchAnchor.TaskID == nil && searchAnchor.RepositoryID != nil && binding.Workspace.Kind != hostwire.WorkspaceWorktree {
 		searchAnchor.WorktreeID = nil
 	}
 	res, err := searchSvc.Search(ctx, search.SearchRequest{
@@ -612,13 +612,13 @@ func targetBytesForAction(action model.McpAction, cfg config.Config) int {
 	}
 }
 
-func workspaceForSearchService(ws codex.PublicWorkspace) string {
+func workspaceForSearchService(ws hostwire.PublicWorkspace) string {
 	switch ws.Kind {
-	case codex.WorkspaceRepository, codex.WorkspaceWorktree:
+	case hostwire.WorkspaceRepository, hostwire.WorkspaceWorktree:
 		return ws.Value
 	default:
 		// PathHint has already been resolved into anchor.(RepositoryID, WorktreeID).
-		return codex.DefaultWorkspace
+		return hostwire.DefaultWorkspace
 	}
 }
 

@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/hostwire/shelllex"
 )
@@ -40,7 +40,7 @@ var ReadOnlyTools = []string{
 	"grep",
 	"find",
 	"ls",
-	codex.EvertraceToolName,
+	hostwire.EvertraceToolName,
 }
 
 // IsReadOnlyTool reports whether toolName is in the Pi read-only allowlist.
@@ -188,25 +188,25 @@ func IsTruncatedToolInput(toolInput json.RawMessage) bool {
 }
 
 // ClassifyBashCommand delegates authoritative bash chain classification to shelllex.
-func ClassifyBashCommand(input shelllex.BashCommandInput) codex.DestructiveClassification {
+func ClassifyBashCommand(input shelllex.BashCommandInput) hostwire.DestructiveClassification {
 	return shelllex.ClassifyBashCommand(input)
 }
 
 // ClassifyCustomTool authoritatively classifies a non-read-only Pi custom/mutation tool.
-func ClassifyCustomTool(toolName, cwd, worktreeRoot string) codex.DestructiveClassification {
+func ClassifyCustomTool(toolName, cwd, worktreeRoot string) hostwire.DestructiveClassification {
 	fp := shelllex.ChainFingerprint("pi_tool:"+toolName, cwd)
 	if toolName == "" || toolName == "bash" || IsReadOnlyTool(toolName) {
-		return codex.UnsupportedClassification(fp, "read_only_tool")
+		return hostwire.UnsupportedClassification(fp, "read_only_tool")
 	}
-	normCwd, okCwd := codex.NormalizeAbsolutePath(cwd)
-	normWT, okWT := codex.NormalizeAbsolutePath(worktreeRoot)
-	if !okCwd || normCwd != cwd || !okWT || normWT != worktreeRoot || !codex.PathHasPrefix(cwd, worktreeRoot) {
-		return codex.UnknownClassification(fp, "ambiguous_worktree")
+	normCwd, okCwd := hostwire.NormalizeAbsolutePath(cwd)
+	normWT, okWT := hostwire.NormalizeAbsolutePath(worktreeRoot)
+	if !okCwd || normCwd != cwd || !okWT || normWT != worktreeRoot || !hostwire.PathHasPrefix(cwd, worktreeRoot) {
+		return hostwire.UnknownClassification(fp, "ambiguous_worktree")
 	}
-	return codex.DestructiveClassification{
-		DetectionStatus:       codex.DetectionMatched,
-		DestructiveClass:      codex.ClassUnclassifiedToolMutation,
-		UntrackedCaptureScope: codex.ScopeStandard,
+	return hostwire.DestructiveClassification{
+		DetectionStatus:       hostwire.DetectionMatched,
+		DestructiveClass:      hostwire.ClassUnclassifiedToolMutation,
+		UntrackedCaptureScope: hostwire.ScopeStandard,
 		TargetWorktree:        worktreeRoot,
 		CommandFingerprint:    fp,
 		ReasonCode:            "unclassified_tool_mutation",
@@ -214,28 +214,28 @@ func ClassifyCustomTool(toolName, cwd, worktreeRoot string) codex.DestructiveCla
 }
 
 // ClassifyPretoolCandidate is the hook-side candidate classifier for any Pi PreToolUse.
-func ClassifyPretoolCandidate(payload, observedCwd string) codex.DestructiveClassification {
+func ClassifyPretoolCandidate(payload, observedCwd string) hostwire.DestructiveClassification {
 	fp := shelllex.PayloadFingerprint(payload)
 	parsed, ok := ParsePretoolPayload(payload)
 	if !ok {
-		return codex.UnknownClassification(fp, "untyped_or_complex_host_payload")
+		return hostwire.UnknownClassification(fp, "untyped_or_complex_host_payload")
 	}
 	switch parsed.Kind {
 	case PretoolBash:
 		return shelllex.ClassifyBashPretoolCommand(fp, parsed.Command, parsed.Cwd, parsed.HasCwd, observedCwd)
 	case PretoolCustomTool:
 		if parsed.HasCwd && parsed.Cwd != observedCwd {
-			return codex.UnknownClassification(fp, "host_cwd_mismatch")
+			return hostwire.UnknownClassification(fp, "host_cwd_mismatch")
 		}
-		normCwd, ok := codex.NormalizeAbsolutePath(observedCwd)
+		normCwd, ok := hostwire.NormalizeAbsolutePath(observedCwd)
 		if !ok {
-			return codex.UnknownClassification(fp, "ambiguous_worktree")
+			return hostwire.UnknownClassification(fp, "ambiguous_worktree")
 		}
 		return ClassifyCustomTool(parsed.ToolName, normCwd, "/")
 	case PretoolReadOnly:
-		return codex.UnsupportedClassification(fp, "read_only_tool")
+		return hostwire.UnsupportedClassification(fp, "read_only_tool")
 	default:
-		return codex.UnknownClassification(fp, "untyped_or_complex_host_payload")
+		return hostwire.UnknownClassification(fp, "untyped_or_complex_host_payload")
 	}
 }
 
@@ -259,10 +259,10 @@ func RenderPreToolUseDeny(reason string) ([]byte, error) {
 	if reason == "" {
 		reason = "Blocked by EverTrace recovery barrier"
 	}
-	return codex.NativePreToolUseOutput{
-		HookSpecificOutput: codex.NativeHookSpecificOutput{
-			HookEventName:            codex.EventPreToolUse,
-			PermissionDecision:       codex.DecisionDeny,
+	return hostwire.NativePreToolUseOutput{
+		HookSpecificOutput: hostwire.NativeHookSpecificOutput{
+			HookEventName:            hostwire.EventPreToolUse,
+			PermissionDecision:       hostwire.DecisionDeny,
 			PermissionDecisionReason: reason,
 		},
 	}.ToJSON()

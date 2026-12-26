@@ -5,15 +5,15 @@ import (
 	"strings"
 	"testing"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/shelllex"
 )
 
-func tracked(p string) codex.ProtectedPath {
-	return codex.ProtectedPath{Path: p, Kind: codex.ProtectedTracked}
+func tracked(p string) hostwire.ProtectedPath {
+	return hostwire.ProtectedPath{Path: p, Kind: hostwire.ProtectedTracked}
 }
 
-func classify(cmd string, protected ...codex.ProtectedPath) codex.DestructiveClassification {
+func classify(cmd string, protected ...hostwire.ProtectedPath) hostwire.DestructiveClassification {
 	return shelllex.ClassifyBashCommand(shelllex.BashCommandInput{
 		Command:            cmd,
 		Cwd:                "/repo",
@@ -24,13 +24,15 @@ func classify(cmd string, protected ...codex.ProtectedPath) codex.DestructiveCla
 }
 
 func TestBashChainsStaticCDAndRecursiveRM(t *testing.T) {
-	if res := classify("git reset --hard"); res.DetectionStatus != codex.DetectionMatched || res.DestructiveClass != codex.ClassGitResetHard {
+	if res := classify("git reset --hard"); res.DetectionStatus != hostwire.DetectionMatched || res.DestructiveClass != hostwire.ClassGitResetHard {
 		t.Fatalf("git reset --hard = %+v", res)
 	}
-	if res := classify("cd sub && git reset --hard"); res.DetectionStatus != codex.DetectionMatched || res.DestructiveClass != codex.ClassGitResetHard {
+	if res := classify("cd sub && git reset --hard"); res.DetectionStatus != hostwire.DetectionMatched ||
+		res.DestructiveClass != hostwire.ClassGitResetHard {
 		t.Fatalf("cd sub && git reset --hard = %+v", res)
 	}
-	if res := classify("cd sub && cd .. && rm a.rs", tracked("/repo/a.rs")); res.DetectionStatus != codex.DetectionMatched || !slices.Equal(res.TargetPaths, []string{"/repo/a.rs"}) {
+	if res := classify("cd sub && cd .. && rm a.rs", tracked("/repo/a.rs")); res.DetectionStatus != hostwire.DetectionMatched ||
+		!slices.Equal(res.TargetPaths, []string{"/repo/a.rs"}) {
 		t.Fatalf("cd back rm = %+v", res)
 	}
 
@@ -41,19 +43,19 @@ func TestBashChainsStaticCDAndRecursiveRM(t *testing.T) {
 		tracked("/repo/src/main.rs"),
 		tracked("/repo/src2/keep.rs"),
 	)
-	if rmRF.DetectionStatus != codex.DetectionMatched ||
-		rmRF.DestructiveClass != codex.ClassTrackedFileRemove ||
+	if rmRF.DetectionStatus != hostwire.DetectionMatched ||
+		rmRF.DestructiveClass != hostwire.ClassTrackedFileRemove ||
 		!slices.Equal(rmRF.TargetPaths, []string{"/repo/src/lib.rs", "/repo/src/main.rs"}) {
 		t.Fatalf("rm -rf src = %+v", rmRF)
 	}
 
 	rmSemi := classify("rm 'foo bar.rs'; cargo test", tracked("/repo/foo bar.rs"))
-	if rmSemi.DetectionStatus != codex.DetectionMatched || !slices.Equal(rmSemi.TargetPaths, []string{"/repo/foo bar.rs"}) {
+	if rmSemi.DetectionStatus != hostwire.DetectionMatched || !slices.Equal(rmSemi.TargetPaths, []string{"/repo/foo bar.rs"}) {
 		t.Fatalf("rm semicolon = %+v", rmSemi)
 	}
 
 	benign := classify("cd sub && cargo test")
-	if benign.DetectionStatus != codex.DetectionUnsupported {
+	if benign.DetectionStatus != hostwire.DetectionUnsupported {
 		t.Fatalf("benign = %+v", benign)
 	}
 }
@@ -61,11 +63,11 @@ func TestBashChainsStaticCDAndRecursiveRM(t *testing.T) {
 func TestTrailingPipePreservationAndComplexShell(t *testing.T) {
 	// Trailing complex shell / pipe after an already-matched destructive segment MUST preserve the match!
 	tp := classify("git reset --hard && cargo test 2>&1 | tail -n 20")
-	if tp.DetectionStatus != codex.DetectionMatched || tp.DestructiveClass != codex.ClassGitResetHard {
+	if tp.DetectionStatus != hostwire.DetectionMatched || tp.DestructiveClass != hostwire.ClassGitResetHard {
 		t.Fatalf("trailing pipe = %+v, want Matched(GitResetHard)", tp)
 	}
 	tv := classify("rm -rf src && echo $STATUS", tracked("/repo/src/lib.rs"))
-	if tv.DetectionStatus != codex.DetectionMatched || !slices.Equal(tv.TargetPaths, []string{"/repo/src/lib.rs"}) {
+	if tv.DetectionStatus != hostwire.DetectionMatched || !slices.Equal(tv.TargetPaths, []string{"/repo/src/lib.rs"}) {
 		t.Fatalf("trailing var = %+v", tv)
 	}
 
@@ -93,7 +95,7 @@ func TestTrailingPipePreservationAndComplexShell(t *testing.T) {
 		"rm 'unclosed",
 	} {
 		res := classify(cmd, tracked("/repo/a.rs"))
-		if res.DetectionStatus != codex.DetectionUnknown {
+		if res.DetectionStatus != hostwire.DetectionUnknown {
 			t.Errorf("expected Unknown for %q, got %+v", cmd, res)
 		}
 	}
@@ -105,21 +107,21 @@ func TestMultiSegmentMergeAndClassifier64KiBCap(t *testing.T) {
 		tracked("/repo/a.rs"),
 		tracked("/repo/b.rs"),
 	)
-	if multi.DetectionStatus != codex.DetectionMatched ||
-		multi.DestructiveClass != codex.ClassGitClean ||
-		multi.UntrackedCaptureScope != codex.ScopeStandardAndIgnored ||
+	if multi.DetectionStatus != hostwire.DetectionMatched ||
+		multi.DestructiveClass != hostwire.ClassGitClean ||
+		multi.UntrackedCaptureScope != hostwire.ScopeStandardAndIgnored ||
 		!slices.Equal(multi.TargetPaths, []string{"/repo/a.rs", "/repo/b.rs"}) {
 		t.Fatalf("multi merge = %+v", multi)
 	}
 
 	unionScope := classify("git clean -fd && git clean -fX")
-	if unionScope.DetectionStatus != codex.DetectionMatched ||
-		unionScope.UntrackedCaptureScope != codex.ScopeStandardAndIgnored {
+	if unionScope.DetectionStatus != hostwire.DetectionMatched ||
+		unionScope.UntrackedCaptureScope != hostwire.ScopeStandardAndIgnored {
 		t.Fatalf("clean scope union = %+v", unionScope)
 	}
 
 	crossWT := classify("git worktree remove /wt-other && git reset --hard")
-	if crossWT.DetectionStatus != codex.DetectionUnknown || crossWT.ReasonCode != "cross_worktree_ambiguity" {
+	if crossWT.DetectionStatus != hostwire.DetectionUnknown || crossWT.ReasonCode != "cross_worktree_ambiguity" {
 		t.Fatalf("cross worktree = %+v", crossWT)
 	}
 
@@ -133,7 +135,7 @@ func TestMultiSegmentMergeAndClassifier64KiBCap(t *testing.T) {
 		t.Fatal("64 KiB + 1 must be ExceedsClassifierBudget")
 	}
 	resOver := classify(overLimit)
-	if resOver.DetectionStatus != codex.DetectionUnknown || resOver.ReasonCode != "command_too_large" {
+	if resOver.DetectionStatus != hostwire.DetectionUnknown || resOver.ReasonCode != "command_too_large" {
 		t.Fatalf("overLimit classify = %+v, want Unknown(command_too_large)", resOver)
 	}
 }
@@ -213,14 +215,14 @@ func TestRemoveEndOfOptionsCombinedFlagsAndEmptySemicolonSegments(t *testing.T) 
 		{"rm -fd -- -secret.txt", "/repo/-secret.txt"},
 	} {
 		res := classify(tc.cmd, tracked(tc.targetPath))
-		if res.DetectionStatus != codex.DetectionMatched ||
-			res.DestructiveClass != codex.ClassTrackedFileRemove ||
+		if res.DetectionStatus != hostwire.DetectionMatched ||
+			res.DestructiveClass != hostwire.ClassTrackedFileRemove ||
 			!slices.Equal(res.TargetPaths, []string{tc.targetPath}) {
 			t.Errorf("ClassifyBashCommand(%q) = %+v, want Matched([%s])", tc.cmd, res, tc.targetPath)
 		}
 		pre := shelllex.ClassifyBashPretoolCommand("fp", tc.cmd, "/repo", true, "/repo")
-		if pre.DetectionStatus != codex.DetectionMatched ||
-			pre.DestructiveClass != codex.ClassTrackedFileRemove ||
+		if pre.DetectionStatus != hostwire.DetectionMatched ||
+			pre.DestructiveClass != hostwire.ClassTrackedFileRemove ||
 			!slices.Equal(pre.TargetPaths, []string{tc.targetPath}) {
 			t.Errorf("ClassifyBashPretoolCommand(%q) = %+v, want Matched([%s])", tc.cmd, pre, tc.targetPath)
 		}
@@ -236,19 +238,19 @@ func TestRemoveEndOfOptionsCombinedFlagsAndEmptySemicolonSegments(t *testing.T) 
 		"rm --verbose a.txt",
 	} {
 		res := classify(cmd, tracked("/repo/a.txt"))
-		if res.DetectionStatus != codex.DetectionMatched ||
-			res.DestructiveClass != codex.ClassTrackedFileRemove ||
+		if res.DetectionStatus != hostwire.DetectionMatched ||
+			res.DestructiveClass != hostwire.ClassTrackedFileRemove ||
 			!slices.Equal(res.TargetPaths, []string{"/repo/a.txt"}) {
 			t.Errorf("ClassifyBashCommand(%q) = %+v, want Matched([/repo/a.txt])", cmd, res)
 		}
 	}
 	rmRFV := classify("rm -rfv src", tracked("/repo/src/lib.rs"))
-	if rmRFV.DetectionStatus != codex.DetectionMatched ||
-		rmRFV.DestructiveClass != codex.ClassTrackedFileRemove ||
+	if rmRFV.DetectionStatus != hostwire.DetectionMatched ||
+		rmRFV.DestructiveClass != hostwire.ClassTrackedFileRemove ||
 		!slices.Equal(rmRFV.TargetPaths, []string{"/repo/src/lib.rs"}) {
 		t.Fatalf("rm -rfv src = %+v, want Matched([/repo/src/lib.rs])", rmRFV)
 	}
-	if badOpt := classify("rm -z a.txt", tracked("/repo/a.txt")); badOpt.DetectionStatus != codex.DetectionUnsupported ||
+	if badOpt := classify("rm -z a.txt", tracked("/repo/a.txt")); badOpt.DetectionStatus != hostwire.DetectionUnsupported ||
 		badOpt.ReasonCode != "unsupported_remove_options" {
 		t.Fatalf("rm -z a.txt = %+v, want Unsupported(unsupported_remove_options)", badOpt)
 	}
@@ -269,7 +271,7 @@ func TestRemoveEndOfOptionsCombinedFlagsAndEmptySemicolonSegments(t *testing.T) 
 			t.Errorf("SplitBashChain(%q) = %+v, want SegmentComplexShell(complex_shell)", cmd, segs)
 		}
 		res := classify(cmd)
-		if res.DetectionStatus != codex.DetectionUnknown || res.ReasonCode != "complex_shell" {
+		if res.DetectionStatus != hostwire.DetectionUnknown || res.ReasonCode != "complex_shell" {
 			t.Errorf("ClassifyBashCommand(%q) = %+v, want Unknown(complex_shell)", cmd, res)
 		}
 	}
@@ -281,7 +283,7 @@ func TestRemoveEndOfOptionsCombinedFlagsAndEmptySemicolonSegments(t *testing.T) 
 			t.Errorf("SplitBashChain(%q) = %+v, want single echo SegmentCommand", cmd, segs)
 		}
 	}
-	if res := classify("rm a.rs ; ", tracked("/repo/a.rs")); res.DetectionStatus != codex.DetectionMatched {
+	if res := classify("rm a.rs ; ", tracked("/repo/a.rs")); res.DetectionStatus != hostwire.DetectionMatched {
 		t.Fatalf("rm a.rs ; = %+v, want Matched", res)
 	}
 }
@@ -291,25 +293,25 @@ func TestMixedRemoveTargetsAndDestructiveGitAliasesAndPathspecs(t *testing.T) {
 	// must match protected files just like rm -rf.
 	rmPlain := classify("rm a.txt untracked.tmp", tracked("/repo/a.txt"))
 	rmRF := classify("rm -rf a.txt untracked.tmp", tracked("/repo/a.txt"))
-	if rmPlain.DetectionStatus != codex.DetectionMatched ||
-		rmPlain.DestructiveClass != codex.ClassTrackedFileRemove ||
+	if rmPlain.DetectionStatus != hostwire.DetectionMatched ||
+		rmPlain.DestructiveClass != hostwire.ClassTrackedFileRemove ||
 		!slices.Equal(rmPlain.TargetPaths, []string{"/repo/a.txt"}) {
 		t.Fatalf("rm mixed = %+v, want Matched([/repo/a.txt])", rmPlain)
 	}
-	if rmRF.DetectionStatus != codex.DetectionMatched || !slices.Equal(rmRF.TargetPaths, rmPlain.TargetPaths) {
+	if rmRF.DetectionStatus != hostwire.DetectionMatched || !slices.Equal(rmRF.TargetPaths, rmPlain.TargetPaths) {
 		t.Fatalf("rm -rf mixed = %+v, want parity with rm mixed (%+v)", rmRF, rmPlain)
 	}
 	rmForce := classify("rm -f a.txt nonexistent.tmp", tracked("/repo/a.txt"))
-	if rmForce.DetectionStatus != codex.DetectionMatched || !slices.Equal(rmForce.TargetPaths, []string{"/repo/a.txt"}) {
+	if rmForce.DetectionStatus != hostwire.DetectionMatched || !slices.Equal(rmForce.TargetPaths, []string{"/repo/a.txt"}) {
 		t.Fatalf("rm -f mixed = %+v, want Matched([/repo/a.txt])", rmForce)
 	}
 	rmOnlyUntracked := classify("rm untracked_only.tmp", tracked("/repo/a.txt"))
-	if rmOnlyUntracked.DetectionStatus != codex.DetectionUnsupported ||
+	if rmOnlyUntracked.DetectionStatus != hostwire.DetectionUnsupported ||
 		rmOnlyUntracked.ReasonCode != "file_not_in_supported_recovery_set" {
 		t.Fatalf("rm untracked_only.tmp = %+v, want Unsupported(file_not_in_supported_recovery_set)", rmOnlyUntracked)
 	}
 	rmMixedOutside := classify("rm a.txt /outside/file", tracked("/repo/a.txt"))
-	if rmMixedOutside.DetectionStatus != codex.DetectionUnknown ||
+	if rmMixedOutside.DetectionStatus != hostwire.DetectionUnknown ||
 		rmMixedOutside.ReasonCode != "target_outside_worktree" {
 		t.Fatalf("rm mixed outside = %+v, want Unknown(target_outside_worktree)", rmMixedOutside)
 	}
@@ -317,35 +319,35 @@ func TestMixedRemoveTargetsAndDestructiveGitAliasesAndPathspecs(t *testing.T) {
 	// R2-BUG-005: destructive git flag aliases, worktree remove -ff/--, and clean pathspecs.
 	for _, tc := range []struct {
 		cmd       string
-		wantClass codex.DestructiveClass
+		wantClass hostwire.DestructiveClass
 		wantWT    string
 	}{
-		{"git switch -f main", codex.ClassGitSwitchDiscardChanges, "/repo"},
-		{"git switch --force main", codex.ClassGitSwitchDiscardChanges, "/repo"},
-		{"git checkout -qf main", codex.ClassGitCheckoutForce, "/repo"},
-		{"git worktree remove -ff /wt-other", codex.ClassGitWorktreeRemove, "/wt-other"},
-		{"git worktree remove -- /wt-other", codex.ClassGitWorktreeRemove, "/wt-other"},
-		{"git worktree remove -ff -- /wt-other", codex.ClassGitWorktreeRemove, "/wt-other"},
-		{"git clean -fd .", codex.ClassGitClean, "/repo"},
-		{"git clean -fd src/", codex.ClassGitClean, "/repo"},
-		{"git clean -fd -- .", codex.ClassGitClean, "/repo"},
+		{"git switch -f main", hostwire.ClassGitSwitchDiscardChanges, "/repo"},
+		{"git switch --force main", hostwire.ClassGitSwitchDiscardChanges, "/repo"},
+		{"git checkout -qf main", hostwire.ClassGitCheckoutForce, "/repo"},
+		{"git worktree remove -ff /wt-other", hostwire.ClassGitWorktreeRemove, "/wt-other"},
+		{"git worktree remove -- /wt-other", hostwire.ClassGitWorktreeRemove, "/wt-other"},
+		{"git worktree remove -ff -- /wt-other", hostwire.ClassGitWorktreeRemove, "/wt-other"},
+		{"git clean -fd .", hostwire.ClassGitClean, "/repo"},
+		{"git clean -fd src/", hostwire.ClassGitClean, "/repo"},
+		{"git clean -fd -- .", hostwire.ClassGitClean, "/repo"},
 	} {
 		res := classify(tc.cmd)
-		if res.DetectionStatus != codex.DetectionMatched ||
+		if res.DetectionStatus != hostwire.DetectionMatched ||
 			res.DestructiveClass != tc.wantClass ||
 			res.TargetWorktree != tc.wantWT {
 			t.Errorf("ClassifyBashCommand(%q) = %+v, want Matched(%s, %s)", tc.cmd, res, tc.wantClass, tc.wantWT)
 		}
 		pre := shelllex.ClassifyBashPretoolCommand("fp", tc.cmd, "/repo", true, "/repo")
-		if pre.DetectionStatus != codex.DetectionMatched || pre.DestructiveClass != tc.wantClass {
+		if pre.DetectionStatus != hostwire.DetectionMatched || pre.DestructiveClass != tc.wantClass {
 			t.Errorf("ClassifyBashPretoolCommand(%q) = %+v, want Matched(%s)", tc.cmd, pre, tc.wantClass)
 		}
 	}
 
 	// Pretool & worktree resolution handle dash-prefixed worktree after -- and -ff.
 	dashPre := shelllex.ClassifyBashPretoolCommand("fp", "git worktree remove -ff -- -wt", "/repo", true, "/repo")
-	if dashPre.DetectionStatus != codex.DetectionMatched ||
-		dashPre.DestructiveClass != codex.ClassGitWorktreeRemove ||
+	if dashPre.DetectionStatus != hostwire.DetectionMatched ||
+		dashPre.DestructiveClass != hostwire.ClassGitWorktreeRemove ||
 		dashPre.TargetWorktree != "/repo/-wt" {
 		t.Fatalf("worktree remove -ff -- -wt pretool = %+v, want Matched(/repo/-wt)", dashPre)
 	}
@@ -379,7 +381,7 @@ func TestMixedRemoveTargetsAndDestructiveGitAliasesAndPathspecs(t *testing.T) {
 		"git clean --dry-run -fd .",
 	} {
 		res := classify(cmd)
-		if res.DetectionStatus != codex.DetectionUnsupported {
+		if res.DetectionStatus != hostwire.DetectionUnsupported {
 			t.Errorf("ClassifyBashCommand(%q) = %+v, want Unsupported", cmd, res)
 		}
 	}
@@ -413,11 +415,11 @@ func TestBuiltinAndAbsoluteExecWrapperComplexShellAndCWDInvalidation(t *testing.
 		". ./env.sh && git reset --hard",
 	} {
 		res := classify(cmd, tracked("/repo/a.txt"))
-		if res.DetectionStatus != codex.DetectionUnknown || res.ReasonCode != "complex_shell" {
+		if res.DetectionStatus != hostwire.DetectionUnknown || res.ReasonCode != "complex_shell" {
 			t.Errorf("ClassifyBashCommand(%q) = %+v, want Unknown(complex_shell)", cmd, res)
 		}
 		pre := shelllex.ClassifyBashPretoolCommand("fp", cmd, "/repo", true, "/repo")
-		if pre.DetectionStatus != codex.DetectionUnknown || pre.ReasonCode != "complex_shell" {
+		if pre.DetectionStatus != hostwire.DetectionUnknown || pre.ReasonCode != "complex_shell" {
 			t.Errorf("ClassifyBashPretoolCommand(%q) = %+v, want Unknown(complex_shell)", cmd, pre)
 		}
 	}
@@ -442,7 +444,7 @@ func TestBuiltinAndAbsoluteExecWrapperComplexShellAndCWDInvalidation(t *testing.
 		"echo hello",
 	} {
 		res := classify(cmd)
-		if res.DetectionStatus != codex.DetectionUnsupported {
+		if res.DetectionStatus != hostwire.DetectionUnsupported {
 			t.Errorf("ClassifyBashCommand(%q) = %+v, want Unsupported", cmd, res)
 		}
 	}
@@ -479,7 +481,7 @@ func TestComplexShellAndUnknownRMTargetExtractionAndWorktreeResolution(t *testin
 			t.Errorf("ExtractMatchedSegmentTargets(%q, /tmp) = empty, want /admitted-repo target", cmd)
 		}
 		for _, target := range targets {
-			if !codex.PathHasPrefix(target, "/admitted-repo") {
+			if !hostwire.PathHasPrefix(target, "/admitted-repo") {
 				t.Errorf("ExtractMatchedSegmentTargets(%q, /tmp) emitted %q outside /admitted-repo", cmd, target)
 			}
 		}

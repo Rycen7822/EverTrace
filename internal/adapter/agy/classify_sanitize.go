@@ -10,7 +10,7 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
@@ -35,8 +35,8 @@ func NormalizeUserInput(raw string) string {
 
 // RecordSourceTimestamp reads the fixed top-level RFC3339 `"created_at"`
 // timestamp from an AGY transcript record without allocating a DOM.
-func RecordSourceTimestamp(line []byte) (codex.ParsedSourceTime, bool) {
-	return codex.RecordSourceTimeField(line, "created_at")
+func RecordSourceTimestamp(line []byte) (hostwire.ParsedSourceTime, bool) {
+	return hostwire.RecordSourceTimeField(line, "created_at")
 }
 
 // ClassifyRecord implements adapter.SessionAdapter using a single-pass zero-DOM
@@ -108,7 +108,7 @@ func ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 	var eventTimeUS *int64
 	var eventTimeProv *model.EventTimeProvenance
 	if createdAt != "" {
-		if ts, ok := codex.ParseSourceTime(createdAt); ok {
+		if ts, ok := hostwire.ParseSourceTime(createdAt); ok {
 			t := ts.TimestampUs
 			eventTimeUS = &t
 			prov := model.EventTimeProvenance{

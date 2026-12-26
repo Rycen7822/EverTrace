@@ -4,7 +4,7 @@ import (
 	"context"
 
 	"evertrace/internal/adapter"
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
 )
@@ -82,7 +82,7 @@ func (a *Adapter) ReadTrust(ctx context.Context, roots adapter.TrustRoots) (mode
 
 	canonicalRepoPath := matchedPath
 	if canonicalRepoPath == "" && roots.WorkspacePath != "" {
-		if norm, ok := codex.NormalizeLexicalAbsolute(roots.WorkspacePath); ok {
+		if norm, ok := hostwire.NormalizeLexicalAbsolute(roots.WorkspacePath); ok {
 			canonicalRepoPath = norm
 		}
 	}
@@ -103,7 +103,7 @@ func (a *Adapter) ReadTrust(ctx context.Context, roots adapter.TrustRoots) (mode
 
 func resolveTrustDirs(roots adapter.TrustRoots) (cliDir, configDir string, err error) {
 	if roots.HostConfigDir != "" {
-		norm, ok := codex.NormalizeLexicalAbsolute(roots.HostConfigDir)
+		norm, ok := hostwire.NormalizeLexicalAbsolute(roots.HostConfigDir)
 		if !ok {
 			return "", "", ErrTrustUnsafePath
 		}

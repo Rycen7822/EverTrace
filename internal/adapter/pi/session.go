@@ -11,7 +11,7 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	hwcodex "evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
@@ -121,7 +121,7 @@ func ParseSessionPath(transcript string) (string, string, error) {
 	if strings.HasSuffix(transcript, "/") {
 		return "", "", ErrInvalidSessionMetadata
 	}
-	norm, ok := hwcodex.NormalizeLexicalAbsolute(transcript)
+	norm, ok := hostwire.NormalizeLexicalAbsolute(transcript)
 	if !ok {
 		return "", "", ErrInvalidSessionMetadata
 	}
@@ -190,11 +190,11 @@ func ParseSessionHeader(fileName string, raw []byte) (SessionHeader, error) {
 	if hdr.Timestamp == "" || len(hdr.Timestamp) > MaxTimestampBytes || hasControlChars(hdr.Timestamp) {
 		return SessionHeader{}, ErrInvalidSessionMetadata
 	}
-	if _, ok := hwcodex.NormalizeLexicalAbsolute(hdr.Cwd); !ok {
+	if _, ok := hostwire.NormalizeLexicalAbsolute(hdr.Cwd); !ok {
 		return SessionHeader{}, ErrInvalidSessionMetadata
 	}
 	if hdr.ParentSession != nil {
-		if _, ok := hwcodex.NormalizeLexicalAbsolute(*hdr.ParentSession); !ok {
+		if _, ok := hostwire.NormalizeLexicalAbsolute(*hdr.ParentSession); !ok {
 			return SessionHeader{}, ErrInvalidSessionMetadata
 		}
 	}
@@ -389,7 +389,7 @@ func (*Adapter) ReadHeader(
 	title := readBoundedSessionTitle(ctx, root, relPath, id, afterHeaderOffset, &budget)
 
 	var startedAtUS *int64
-	if ts, ok := hwcodex.SourceTimeUs(header.Timestamp); ok {
+	if ts, ok := hostwire.SourceTimeUs(header.Timestamp); ok {
 		startedAtUS = &ts
 	}
 
@@ -721,9 +721,9 @@ func ExtractEntryID(line []byte) (string, bool) {
 
 // RecordSourceTimestamp extracts a Pi record's RFC3339 top-level `"timestamp"`
 // or fallback `"message.timestamp"` (non-negative epoch ms) in one zero-DOM pass.
-func RecordSourceTimestamp(line []byte) (hwcodex.ParsedSourceTime, bool) {
+func RecordSourceTimestamp(line []byte) (hostwire.ParsedSourceTime, bool) {
 	if len(line) == 0 {
-		return hwcodex.ParsedSourceTime{}, false
+		return hostwire.ParsedSourceTime{}, false
 	}
 	var (
 		hasRootTS bool
@@ -747,17 +747,17 @@ func RecordSourceTimestamp(line []byte) (hwcodex.ParsedSourceTime, bool) {
 		return nil
 	})
 	if err != nil {
-		return hwcodex.ParsedSourceTime{}, false
+		return hostwire.ParsedSourceTime{}, false
 	}
 	if hasRootTS {
-		if parsed, ok := hwcodex.ParseSourceTime(rootTS); ok {
+		if parsed, ok := hostwire.ParseSourceTime(rootTS); ok {
 			return parsed, true
 		}
 	}
 	if hasMsgTS {
-		return hwcodex.ParseEpochMillis(msgTS)
+		return hostwire.ParseEpochMillis(msgTS)
 	}
-	return hwcodex.ParsedSourceTime{}, false
+	return hostwire.ParsedSourceTime{}, false
 }
 
 // ClassifyRecord classifies one Pi JSONL line in a single zero-DOM pass.
@@ -830,14 +830,14 @@ func ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 		return adapter.ClassifiedRecord{}, ErrUnsupported
 	}
 
-	var parsedTime *hwcodex.ParsedSourceTime
+	var parsedTime *hostwire.ParsedSourceTime
 	if hasRootTS {
-		if pt, ok := hwcodex.ParseSourceTime(rootTS); ok {
+		if pt, ok := hostwire.ParseSourceTime(rootTS); ok {
 			parsedTime = &pt
 		}
 	}
 	if parsedTime == nil && hasMessage && msgProbe.hasTimestampMS {
-		if pt, ok := hwcodex.ParseEpochMillis(msgProbe.timestampMS); ok {
+		if pt, ok := hostwire.ParseEpochMillis(msgProbe.timestampMS); ok {
 			parsedTime = &pt
 		}
 	}

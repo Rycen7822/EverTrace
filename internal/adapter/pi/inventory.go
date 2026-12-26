@@ -13,7 +13,7 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	hwcodex "evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
@@ -162,8 +162,8 @@ type SettingsLayer struct {
 // (global `<agent_dir>/settings.json` with baseDir = agentDir, or trusted
 // project `<cwd>/.pi/settings.json` with baseDir = `<cwd>/.pi`).
 func ParseSettingsLayer(data []byte, baseDir, home string) (SettingsLayer, error) {
-	normBase, okBase := hwcodex.NormalizeLexicalAbsolute(baseDir)
-	normHome, okHome := hwcodex.NormalizeLexicalAbsolute(home)
+	normBase, okBase := hostwire.NormalizeLexicalAbsolute(baseDir)
+	normHome, okHome := hostwire.NormalizeLexicalAbsolute(home)
 	if !okBase || !okHome || !utf8.Valid(data) {
 		return SettingsLayer{}, ErrInventoryParse
 	}
@@ -324,7 +324,7 @@ func (s SourceSelection) AssetEnabled(
 // Pi extension (`<agent_dir>/extensions/evertrace[/index.ts]`).
 func IsManagedEvertraceExtension(path, agentDir string) bool {
 	managed := filepath.Join(agentDir, "extensions", "evertrace")
-	return hwcodex.PathHasPrefix(path, managed)
+	return hostwire.PathHasPrefix(path, managed)
 }
 
 // InstructionFileDescriptor identifies a candidate context or system-prompt doc.
@@ -366,14 +366,14 @@ func BuildFiniteAssetPlan(
 	cwd string,
 	selection SourceSelection,
 ) (PiAssetPlan, error) {
-	normHome, ok1 := hwcodex.NormalizeLexicalAbsolute(home)
-	normAgent, ok2 := hwcodex.NormalizeLexicalAbsolute(agentDir)
-	normWT, ok3 := hwcodex.NormalizeLexicalAbsolute(worktreeRoot)
-	normCwd, ok4 := hwcodex.NormalizeLexicalAbsolute(cwd)
+	normHome, ok1 := hostwire.NormalizeLexicalAbsolute(home)
+	normAgent, ok2 := hostwire.NormalizeLexicalAbsolute(agentDir)
+	normWT, ok3 := hostwire.NormalizeLexicalAbsolute(worktreeRoot)
+	normCwd, ok4 := hostwire.NormalizeLexicalAbsolute(cwd)
 	if !ok1 || !ok2 || !ok3 || !ok4 {
 		return PiAssetPlan{}, ErrInventoryParse
 	}
-	if !hwcodex.PathHasPrefix(normCwd, normWT) {
+	if !hostwire.PathHasPrefix(normCwd, normWT) {
 		return PiAssetPlan{}, ErrInventoryParse
 	}
 
@@ -600,10 +600,10 @@ func PlanInventoryWithFlags(
 		flags.SelectionsObserved = false
 	}
 
-	normHome, okHome := hwcodex.NormalizeLexicalAbsolute(req.HomeDir)
-	normWT, okWT := hwcodex.NormalizeLexicalAbsolute(req.WorktreeRoot)
-	normCwd, okCwd := hwcodex.NormalizeLexicalAbsolute(req.Cwd)
-	if !okHome || !okWT || !okCwd || !hwcodex.PathHasPrefix(normCwd, normWT) {
+	normHome, okHome := hostwire.NormalizeLexicalAbsolute(req.HomeDir)
+	normWT, okWT := hostwire.NormalizeLexicalAbsolute(req.WorktreeRoot)
+	normCwd, okCwd := hostwire.NormalizeLexicalAbsolute(req.Cwd)
+	if !okHome || !okWT || !okCwd || !hostwire.PathHasPrefix(normCwd, normWT) {
 		return adapter.FiniteAssetPlan{}, ErrInventoryParse
 	}
 
@@ -615,7 +615,7 @@ func PlanInventoryWithFlags(
 		}
 		agentDir = resolved
 	}
-	normAgent, okAgent := hwcodex.NormalizeLexicalAbsolute(agentDir)
+	normAgent, okAgent := hostwire.NormalizeLexicalAbsolute(agentDir)
 	if !okAgent {
 		return adapter.FiniteAssetPlan{}, ErrInventoryParse
 	}
@@ -789,7 +789,7 @@ func PlanInventoryWithFlags(
 			continue
 		}
 		scope := string(r.Scope)
-		if r.Scope == InventoryScopeRepository && hwcodex.PathHasPrefix(r.Root, filepath.Join(normCwd, ".pi")) {
+		if r.Scope == InventoryScopeRepository && hostwire.PathHasPrefix(r.Root, filepath.Join(normCwd, ".pi")) {
 			scope = "cwd"
 		}
 		if err := collectPiRootAssets(
@@ -1266,7 +1266,7 @@ func resolveLocalSettingPath(raw, baseDir, home string) (string, bool) {
 	default:
 		candidate = filepath.Join(baseDir, trimmed)
 	}
-	return hwcodex.NormalizeAbsolutePath(candidate)
+	return hostwire.NormalizeAbsolutePath(candidate)
 }
 
 func normalizeExactPattern(pattern, home string) string {
@@ -1325,7 +1325,7 @@ func matchesAnyPattern(filePath string, patterns []string, baseDir string) bool 
 }
 
 func relPathStrict(baseDir, target string) (string, bool) {
-	if !hwcodex.PathHasPrefix(target, baseDir) || target == baseDir {
+	if !hostwire.PathHasPrefix(target, baseDir) || target == baseDir {
 		return "", false
 	}
 	if baseDir == "/" {

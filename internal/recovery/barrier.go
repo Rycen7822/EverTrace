@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
@@ -55,7 +55,7 @@ type RecoveryBarrierReq struct {
 	WorktreeID         model.WorktreeID
 	WorktreeRoot       string
 	AdapterManifestID  string
-	DestructiveClass   codex.DestructiveClass
+	DestructiveClass   hostwire.DestructiveClass
 	CommandDigest      string
 	UntrackedScope     repo.UntrackedCaptureScope
 	ProtectedTargets   []string
@@ -162,7 +162,7 @@ func (s *RecoveryBarrierService) EvaluateAndCapture(
 		req.NowUs = time.Now().UnixMicro()
 	}
 	if req.UntrackedScope == "" {
-		if req.DestructiveClass == codex.ClassGitWorktreeRemove {
+		if req.DestructiveClass == hostwire.ClassGitWorktreeRemove {
 			req.UntrackedScope = repo.UntrackedStandardAndIgnored
 		} else {
 			req.UntrackedScope = repo.UntrackedStandard

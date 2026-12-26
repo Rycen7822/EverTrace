@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
@@ -45,8 +45,8 @@ func (c *fakeClock) Advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func makeCall(action, workspace, input string, refs ...string) codex.CanonicalBindingCall {
-	return codex.CanonicalBindingCall{
+func makeCall(action, workspace, input string, refs ...string) hostwire.CanonicalBindingCall {
+	return hostwire.CanonicalBindingCall{
 		Action:    action,
 		Workspace: workspace,
 		Input:     input,
@@ -54,7 +54,7 @@ func makeCall(action, workspace, input string, refs ...string) codex.CanonicalBi
 	}
 }
 
-func makeIssue(sessionID string, call codex.CanonicalBindingCall, boundCwd *string) BindingIssue {
+func makeIssue(sessionID string, call hostwire.CanonicalBindingCall, boundCwd *string) BindingIssue {
 	return BindingIssue{
 		SessionID:                sessionID,
 		TurnID:                   "turn-1",
@@ -64,7 +64,7 @@ func makeIssue(sessionID string, call codex.CanonicalBindingCall, boundCwd *stri
 		Workspace:                call.Workspace,
 		Input:                    call.Input,
 		Refs:                     call.Refs,
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}
 }
 
@@ -82,7 +82,7 @@ func TestBindingSingleUseAtomicConcurrentAndTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
-	if !strings.HasPrefix(grant.BoundWorkspace, codex.BoundWorkspacePrefix) {
+	if !strings.HasPrefix(grant.BoundWorkspace, hostwire.BoundWorkspacePrefix) {
 		t.Fatalf("expected @bound:v1: prefix, got %q", grant.BoundWorkspace)
 	}
 	if wantExp := clk.Now().Add(ClaimTTL).UnixMicro(); grant.ExpiresAtUS != wantExp {
@@ -185,7 +185,7 @@ func TestBindingHMACPathHintCanonicalizationAndOrderedRefs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve bare abs path failed (HMAC mismatch regression!): %v", err)
 	}
-	if resolved.Workspace.Kind != codex.WorkspacePathHint ||
+	if resolved.Workspace.Kind != hostwire.WorkspacePathHint ||
 		resolved.Workspace.Value != "/workspace/my-repo" ||
 		resolved.Workspace.Canonical() != "path_hint:/workspace/my-repo" {
 		t.Fatalf("unexpected canonicalized workspace: %+v", resolved.Workspace)
@@ -222,13 +222,13 @@ func TestBindingHMACPathHintCanonicalizationAndOrderedRefs(t *testing.T) {
 	// 3. Mutating any field (action, input, refs, or token) fails HMAC and consumes matching claims.
 	for _, tc := range []struct {
 		name   string
-		mutate func(*codex.CanonicalBindingCall)
+		mutate func(*hostwire.CanonicalBindingCall)
 	}{
-		{"action", func(c *codex.CanonicalBindingCall) { c.Action = "get" }},
-		{"input", func(c *codex.CanonicalBindingCall) { c.Input = "tampered" }},
-		{"refs_extra", func(c *codex.CanonicalBindingCall) { c.Refs = append(c.Refs, "ref:third") }},
-		{"refs_drop", func(c *codex.CanonicalBindingCall) { c.Refs = c.Refs[:1] }},
-		{"workspace_token", func(c *codex.CanonicalBindingCall) { c.Workspace += "x" }},
+		{"action", func(c *hostwire.CanonicalBindingCall) { c.Action = "get" }},
+		{"input", func(c *hostwire.CanonicalBindingCall) { c.Input = "tampered" }},
+		{"refs_extra", func(c *hostwire.CanonicalBindingCall) { c.Refs = append(c.Refs, "ref:third") }},
+		{"refs_drop", func(c *hostwire.CanonicalBindingCall) { c.Refs = c.Refs[:1] }},
+		{"workspace_token", func(c *hostwire.CanonicalBindingCall) { c.Workspace += "x" }},
 	} {
 		g, err := auth.Issue(makeIssue("sess-mut", bareCall, nil))
 		if err != nil {
@@ -352,7 +352,7 @@ func TestBindingPinClientCwdAndAgyBoundCwdIsolation(t *testing.T) {
 
 	// Non-ExactClaim (ConnectionScoped) with BoundCwd populated MUST ignore BoundCwd!
 	connScoped := ResolvedScope{
-		Workspace: codex.PublicWorkspace{Kind: codex.WorkspaceActive},
+		Workspace: hostwire.PublicWorkspace{Kind: hostwire.WorkspaceActive},
 		BoundCwd:  strPtr("/workspace/repo-a"),
 		Mechanism: ScopeConnectionScoped,
 	}
@@ -436,11 +436,11 @@ func TestBindingExplicitRepoAndWorktreeWorkspace(t *testing.T) {
 	wtID := model.NewWorktreeID()
 
 	resRepo, err := auth.Resolve(makeCall("search", repoID.String(), "q"))
-	if err != nil || resRepo.Mechanism != ScopeExplicit || resRepo.Workspace.Kind != codex.WorkspaceRepository {
+	if err != nil || resRepo.Mechanism != ScopeExplicit || resRepo.Workspace.Kind != hostwire.WorkspaceRepository {
 		t.Fatalf("explicit repo resolve failed: %+v err=%v", resRepo, err)
 	}
 	resWt, err := auth.Resolve(makeCall("search", wtID.String(), "q"))
-	if err != nil || resWt.Mechanism != ScopeExplicit || resWt.Workspace.Kind != codex.WorkspaceWorktree {
+	if err != nil || resWt.Mechanism != ScopeExplicit || resWt.Workspace.Kind != hostwire.WorkspaceWorktree {
 		t.Fatalf("explicit worktree resolve failed: %+v err=%v", resWt, err)
 	}
 }

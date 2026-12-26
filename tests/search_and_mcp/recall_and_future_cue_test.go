@@ -15,7 +15,6 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/hostwire"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/ipc"
 	"evertrace/internal/mcpsvc"
 	"evertrace/internal/model"
@@ -537,7 +536,7 @@ func TestRecallWorkerDetectionDueEmissionAndAtomicEmittedPresentationUnknown(t *
 		Action:                   "search",
 		Workspace:                "@active",
 		Input:                    "@due",
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	})
 	if err != nil {
 		t.Fatalf("Issue @due binding: %v", err)

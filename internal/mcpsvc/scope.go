@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"slices"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 	"evertrace/internal/search"
 	"evertrace/internal/store"
@@ -57,9 +57,9 @@ func (a McpQueryAnchor) ToSearchAnchor() search.QueryAnchor {
 }
 
 // ScopeLabel formats the canonical scope string exposed in McpResultEnvelope.Scope.
-func ScopeLabel(ws codex.PublicWorkspace, anchor *McpQueryAnchor) string {
+func ScopeLabel(ws hostwire.PublicWorkspace, anchor *McpQueryAnchor) string {
 	switch ws.Kind {
-	case codex.WorkspaceRepository, codex.WorkspaceWorktree:
+	case hostwire.WorkspaceRepository, hostwire.WorkspaceWorktree:
 		return ws.Value
 	}
 	if anchor != nil {
@@ -73,10 +73,10 @@ func ScopeLabel(ws codex.PublicWorkspace, anchor *McpQueryAnchor) string {
 			return anchor.TaskID.String()
 		}
 	}
-	if ws.Kind == codex.WorkspacePathHint {
+	if ws.Kind == hostwire.WorkspacePathHint {
 		return ws.Canonical()
 	}
-	return codex.DefaultWorkspace
+	return hostwire.DefaultWorkspace
 }
 
 // ResolveQueryAnchor resolves an McpQueryAnchor from unified SQLite tables:
@@ -93,7 +93,7 @@ func ResolveQueryAnchor(
 	clientCwd string,
 	standaloneSearch bool,
 ) (*McpQueryAnchor, error) {
-	if rx == nil || !codex.ValidLexicalAbsolutePath(clientCwd) {
+	if rx == nil || !hostwire.ValidLexicalAbsolutePath(clientCwd) {
 		return nil, nil
 	}
 
@@ -103,7 +103,7 @@ func ResolveQueryAnchor(
 			return nil, nil
 		}
 		effectiveCwd := binding.EffectiveCwd(clientCwd)
-		if !codex.ValidLexicalAbsolutePath(effectiveCwd) {
+		if !hostwire.ValidLexicalAbsolutePath(effectiveCwd) {
 			return nil, nil
 		}
 		active, err := resolveExactAnchor(rx, *binding.Anchor, binding.Mechanism)
@@ -125,12 +125,12 @@ func ResolveQueryAnchor(
 		}
 		// Commit a2f9b523: fall back to explicit workspace whenever standaloneSearch OR
 		// workspace != @active (enabling repo-scoped `add` with bare `/abs/path` or `repo:<id>`).
-		if standaloneSearch || binding.Workspace.Kind != codex.WorkspaceActive {
+		if standaloneSearch || binding.Workspace.Kind != hostwire.WorkspaceActive {
 			return resolveExplicitAnchor(rx, binding.Workspace)
 		}
 		return nil, nil
 
-	case binding.Anchor == nil && binding.Mechanism == ScopeCwdOnly && binding.Workspace.Kind == codex.WorkspaceActive:
+	case binding.Anchor == nil && binding.Mechanism == ScopeCwdOnly && binding.Workspace.Kind == hostwire.WorkspaceActive:
 		return resolveCwdAnchor(rx, clientCwd)
 
 	case binding.Anchor == nil && binding.Mechanism == ScopeExplicit:
@@ -141,8 +141,8 @@ func ResolveQueryAnchor(
 	}
 }
 
-func selectWorkspaceShard(rx *store.ReadTx, active *McpQueryAnchor, ws codex.PublicWorkspace) (*McpQueryAnchor, error) {
-	if ws.Kind == codex.WorkspaceActive {
+func selectWorkspaceShard(rx *store.ReadTx, active *McpQueryAnchor, ws hostwire.PublicWorkspace) (*McpQueryAnchor, error) {
+	if ws.Kind == hostwire.WorkspaceActive {
 		return active, nil
 	}
 	shard, err := resolveExplicitAnchor(rx, ws)
@@ -155,13 +155,13 @@ func selectWorkspaceShard(rx *store.ReadTx, active *McpQueryAnchor, ws codex.Pub
 	return &out, nil
 }
 
-func resolveExplicitAnchor(rx *store.ReadTx, ws codex.PublicWorkspace) (*McpQueryAnchor, error) {
+func resolveExplicitAnchor(rx *store.ReadTx, ws hostwire.PublicWorkspace) (*McpQueryAnchor, error) {
 	switch ws.Kind {
-	case codex.WorkspaceActive:
+	case hostwire.WorkspaceActive:
 		return nil, nil
-	case codex.WorkspacePathHint:
+	case hostwire.WorkspacePathHint:
 		return resolveCwdAnchor(rx, ws.Value)
-	case codex.WorkspaceRepository:
+	case hostwire.WorkspaceRepository:
 		repoID, err := model.ParseRepositoryID(ws.Value)
 		if err != nil {
 			return nil, nil
@@ -175,7 +175,7 @@ func resolveExplicitAnchor(rx *store.ReadTx, ws codex.PublicWorkspace) (*McpQuer
 			RepositoryID: &repoID,
 			CwdOnly:      false,
 		}, nil
-	case codex.WorkspaceWorktree:
+	case hostwire.WorkspaceWorktree:
 		wtID, err := model.ParseWorktreeID(ws.Value)
 		if err != nil {
 			return nil, nil
@@ -220,7 +220,7 @@ type workstreamPayload struct {
 	ActiveEpisodeID  *model.WorkEpisodeID    `json:"active_episode_id,omitempty"`
 }
 
-func resolveExactAnchor(rx *store.ReadTx, anchor codex.BindingAnchor, mechanism ScopeMechanism) (*McpQueryAnchor, error) {
+func resolveExactAnchor(rx *store.ReadTx, anchor hostwire.BindingAnchor, mechanism ScopeMechanism) (*McpQueryAnchor, error) {
 	// 1. Unique active execution lane matching (host_session_id, optional agent_id).
 	lane, ok, err := findUniqueActiveLane(rx, anchor.SessionID, anchor.AgentID)
 	if err != nil || !ok {
@@ -295,7 +295,7 @@ func resolveExactAnchor(rx *store.ReadTx, anchor codex.BindingAnchor, mechanism 
 }
 
 func resolveCwdAnchor(rx *store.ReadTx, rawCwd string) (*McpQueryAnchor, error) {
-	normCwd, ok := codex.NormalizeLexicalAbsolute(rawCwd)
+	normCwd, ok := hostwire.NormalizeLexicalAbsolute(rawCwd)
 	if !ok {
 		return nil, nil
 	}
@@ -317,8 +317,8 @@ func resolveCwdAnchor(rx *store.ReadTx, rawCwd string) (*McpQueryAnchor, error) 
 		wtRaw := wtStmt.ColumnText(0)
 		repoRaw := wtStmt.ColumnText(1)
 		wtPathRaw := wtStmt.ColumnText(2)
-		normWt, validPath := codex.NormalizeLexicalAbsolute(wtPathRaw)
-		if !validPath || !codex.PathHasPrefix(normCwd, normWt) {
+		normWt, validPath := hostwire.NormalizeLexicalAbsolute(wtPathRaw)
+		if !validPath || !hostwire.PathHasPrefix(normCwd, normWt) {
 			continue
 		}
 		wtID, errW := model.ParseWorktreeID(wtRaw)
@@ -369,8 +369,8 @@ func resolveCwdAnchor(rx *store.ReadTx, rawCwd string) (*McpQueryAnchor, error) 
 	for repoStmt.Step() {
 		repoRaw := repoStmt.ColumnText(0)
 		repoPathRaw := repoStmt.ColumnText(1)
-		normRepo, validPath := codex.NormalizeLexicalAbsolute(repoPathRaw)
-		if !validPath || !codex.PathHasPrefix(normCwd, normRepo) {
+		normRepo, validPath := hostwire.NormalizeLexicalAbsolute(repoPathRaw)
+		if !validPath || !hostwire.PathHasPrefix(normCwd, normRepo) {
 			continue
 		}
 		repoID, errR := model.ParseRepositoryID(repoRaw)

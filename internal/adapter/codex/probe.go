@@ -9,7 +9,7 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	hwcodex "evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 )
 
 const (
@@ -47,7 +47,7 @@ func ProbeInstallHost(ctx context.Context, executable, hostHome string) (Install
 	if _, err := adapter.ValidateHostExecutable(executable); err != nil {
 		return InstallHostProbeResult{}, err
 	}
-	if hostHome != "" && !hwcodex.ValidLexicalAbsolutePath(hostHome) {
+	if hostHome != "" && !hostwire.ValidLexicalAbsolutePath(hostHome) {
 		return InstallHostProbeResult{}, adapter.ErrInstallInvalidType
 	}
 	var extraEnv []string

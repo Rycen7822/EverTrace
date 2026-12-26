@@ -6,7 +6,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 )
 
 type complexToken struct {
@@ -965,7 +965,7 @@ func appendComplexPathTarget(
 		out.HasUnknownCwd = true
 		return false
 	}
-	resolved, ok := codex.ResolvePath(cwd, raw)
+	resolved, ok := hostwire.ResolvePath(cwd, raw)
 	if !ok {
 		out.HasUnknownCwd = true
 		return false
@@ -1554,7 +1554,7 @@ func appendComplexGitTargets(
 			if parent, ok := parentBeforeDotDot(gitCwd, dirTok.text); ok {
 				dotDotParents = append(dotDotParents, parent)
 			}
-			if next, ok := codex.ResolvePath(gitCwd, dirTok.text); ok && next != "/" {
+			if next, ok := hostwire.ResolvePath(gitCwd, dirTok.text); ok && next != "/" {
 				gitCwd = next
 				gitCwdKnown = true
 			} else {
@@ -1591,7 +1591,7 @@ func appendComplexGitTargets(
 		EffectiveCwd: gitCwd,
 		CwdKnown:     gitCwdKnown,
 	}
-	var protectedPaths []codex.ProtectedPath
+	var protectedPaths []hostwire.ProtectedPath
 	known := slices.Clone(knownWorktreeRoots)
 	collectSegmentPretoolTargets(subSeg, false, &protectedPaths, &known)
 	subInput := BashCommandInput{
@@ -1602,13 +1602,13 @@ func appendComplexGitTargets(
 	}
 	subRes := classifySegment(subSeg, subInput)
 	switch subRes.DetectionStatus {
-	case codex.DetectionMatched:
+	case hostwire.DetectionMatched:
 		appendMatchedTargets(subSeg, subRes, knownWorktreeRoots, out)
 		for _, et := range extraTargets {
 			appendComplexPathTarget(gitCwd, gitCwdKnown, et, knownWorktreeRoots, false, out)
 		}
 		out.Targets = append(out.Targets, dotDotParents...)
-	case codex.DetectionUnknown:
+	case hostwire.DetectionUnknown:
 		appendUnknownCommandTargetsDepth(subSeg, knownWorktreeRoots, 0, out)
 		for _, et := range extraTargets {
 			appendComplexPathTarget(gitCwd, gitCwdKnown, et, knownWorktreeRoots, false, out)

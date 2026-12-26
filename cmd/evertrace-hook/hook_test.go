@@ -21,7 +21,6 @@ import (
 	"evertrace/internal/buildinfo"
 	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/agy"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/pi"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
@@ -270,7 +269,7 @@ func TestProbeRouteAndAdversarialDispatch(t *testing.T) {
 
 	// 1. \u0068ookEventName escaped key falls back safely to AGY parser.
 	escapedAgy := `{"\u0068ookEventName":"PreToolUse","conversationId":"c1","cwd":"/tmp","stepIdx":1,"toolCall":{"id":"t1","name":"read_file","args":{}}}`
-	if codex.ProbeHookPayloadRoute([]byte(escapedAgy)) != codex.RouteFallback {
+	if hostwire.ProbeHookPayloadRoute([]byte(escapedAgy)) != hostwire.RouteFallback {
 		t.Fatal("escaped AGY key must probe as RouteFallback")
 	}
 	if err, out := run([]byte(escapedAgy), false); err != nil || out != `{"decision":"allow"}` {
@@ -279,7 +278,7 @@ func TestProbeRouteAndAdversarialDispatch(t *testing.T) {
 
 	// 2. Nested hook_event_name inside unknown object must not route as native hook.
 	nestedUnknown := []byte(`{"payload":{"hook_event_name":"PreToolUse","toolCall":{"id":"1"}}}`)
-	if codex.ProbeHookPayloadRoute(nestedUnknown) != codex.RouteFallback {
+	if hostwire.ProbeHookPayloadRoute(nestedUnknown) != hostwire.RouteFallback {
 		t.Fatal("nested unknown must probe as RouteFallback")
 	}
 	if err, _ := run(nestedUnknown, false); err == nil {
@@ -288,7 +287,7 @@ func TestProbeRouteAndAdversarialDispatch(t *testing.T) {
 
 	// 3. Nested hook_event_name inside AGY toolCall.args routes as AGY.
 	nestedInAgy := `{"hookEventName":"PreToolUse","conversationId":"c1","cwd":"/tmp","stepIdx":1,"toolCall":{"id":"t1","name":"read_file","args":{"hook_event_name":"Stop"}}}`
-	if codex.ProbeHookPayloadRoute([]byte(nestedInAgy)) != codex.RouteAgy {
+	if hostwire.ProbeHookPayloadRoute([]byte(nestedInAgy)) != hostwire.RouteAgy {
 		t.Fatal("nestedInAgy must probe as RouteAgy")
 	}
 	if err, out := run([]byte(nestedInAgy), false); err != nil || out != `{"decision":"allow"}` {
@@ -307,7 +306,7 @@ func TestProbeRouteAndAdversarialDispatch(t *testing.T) {
 
 	// 5. Conflicting AGY + native keys route to AGY cleanly.
 	conflict := `{"hookEventName":"PreToolUse","hook_event_name":"Stop","conversationId":"c1","cwd":"/tmp","stepIdx":1,"toolCall":{"id":"t1","name":"read_file","args":{}}}`
-	if codex.ProbeHookPayloadRoute([]byte(conflict)) != codex.RouteAgy {
+	if hostwire.ProbeHookPayloadRoute([]byte(conflict)) != hostwire.RouteAgy {
 		t.Fatal("conflict must route to AGY")
 	}
 	if err, out := run([]byte(conflict), false); err != nil || out != `{"decision":"allow"}` {
@@ -392,7 +391,7 @@ func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 	// 2. Codex & Pi EverTrace MCP PreToolUse -> exact rewrite JSON!
 	mcpCodex := fmt.Sprintf(
 		`{"agent_id":"agent-native","cwd":"/workspace/project","hook_event_name":"PreToolUse","model":"gpt-5","permission_mode":"default","session_id":"session-native","tool_input":{"action":"search","workspace":"@active","input":"needle","refs":["atom:a"]},"tool_name":"%s","tool_use_id":"tool-native","transcript_path":null,"turn_id":"turn-native"}`,
-		codex.EvertraceToolName,
+		hostwire.EvertraceToolName,
 	)
 	out, stderr = invokeHookBinary(t, snapPath, []byte(mcpCodex))
 	wantRewrite := `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"action":"search","workspace":"@bound:v1:01234567890123456789012345678901","input":"needle","refs":["atom:a"]}}}`
@@ -402,7 +401,7 @@ func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 
 	// Non-matching tool & unknown field fail-open silently.
 	for _, unchanged := range []string{
-		strings.ReplaceAll(mcpCodex, codex.EvertraceToolName, "mcp__other__evertrace"),
+		strings.ReplaceAll(mcpCodex, hostwire.EvertraceToolName, "mcp__other__evertrace"),
 		strings.Replace(mcpCodex, "{", `{"unknown":true,`, 1),
 	} {
 		o, e := invokeHookBinary(t, snapPath, []byte(unchanged))
@@ -433,7 +432,7 @@ func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 	// 4. Oversized (> 1 MiB) PostToolUse salvages session_id/transcript_path and calls ObserveSessionSource.
 	oversizedPost := fmt.Sprintf(
 		`{"host_kind":"pi","cwd":"/workspace/project","hook_event_name":"PostToolUse","model":"claude","permission_mode":"default","session_id":%q,"transcript_path":%q,"turn_id":"turn-1","tool_use_id":"call-big","tool_name":"bash","tool_input":{"command":"cat"},"tool_response":{"output":"%s"}}`,
-		sid, tr, strings.Repeat("X", codex.MaxCaptureHookInput+256),
+		sid, tr, strings.Repeat("X", hostwire.MaxCaptureHookInput+256),
 	)
 	if o, e := invokeHookBinary(t, snapPath, []byte(oversizedPost)); o != "" || e != "" {
 		t.Fatalf("oversized PostToolUse got out=%q err=%q", o, e)
@@ -442,7 +441,7 @@ func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 	// 5. Oversized EverTrace MCP PreToolUse -> explicit deny.
 	oversizedMCP := fmt.Sprintf(
 		`{"host_kind":"codex","cwd":"/workspace/project","hook_event_name":"PreToolUse","session_id":%q,"tool_name":%q,"tool_input":{"input":"%s"}}`,
-		sid, codex.EvertraceToolName, strings.Repeat("Z", codex.MaxCaptureHookInput+64),
+		sid, hostwire.EvertraceToolName, strings.Repeat("Z", hostwire.MaxCaptureHookInput+64),
 	)
 	o, e := invokeHookBinary(t, snapPath, []byte(oversizedMCP))
 	if e != "" || !strings.Contains(o, `"permissionDecision":"deny"`) {
@@ -651,14 +650,14 @@ func TestPiActiveRecoveryBarrierFailClosedAndNotAdmitted(t *testing.T) {
 	// Oversized Pi Active write -> deny; oversized Pi Active read -> allow; invalid oversized read -> fail-closed empty stdout.
 	overPiWrite := fmt.Sprintf(
 		`{"host_kind":"pi","cwd":%q,"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"write","tool_input":{"content":"%s"}}`,
-		worktree, strings.Repeat("Z", codex.MaxCaptureHookInput+64),
+		worktree, strings.Repeat("Z", hostwire.MaxCaptureHookInput+64),
 	)
 	if out, _ := invokeHookBinary(t, snapPath, []byte(overPiWrite)); !strings.Contains(out, `"permissionDecision":"deny"`) {
 		t.Fatalf("oversized Pi write = %q", out)
 	}
 	overPiRead := fmt.Sprintf(
 		`{"host_kind":"pi","cwd":%q,"hook_event_name":"PreToolUse","session_id":"s1","tool_name":"read","tool_input":{"extra":"%s"}}`,
-		worktree, strings.Repeat("Z", codex.MaxCaptureHookInput+64),
+		worktree, strings.Repeat("Z", hostwire.MaxCaptureHookInput+64),
 	)
 	if out, _ := invokeHookBinary(t, snapPath, []byte(overPiRead)); !strings.Contains(out, `"permissionDecision":"allow"`) {
 		t.Fatalf("oversized Pi read = %q", out)
@@ -919,7 +918,7 @@ func TestAgyHooksBindingRecoveryRecallCueAndStop(t *testing.T) {
 		"transcriptPath": fullTx, "invocationNum": 0, "initialNumSteps": 1,
 	})
 	o, _ := invokeHookBinary(t, snapPath, preInv0)
-	if !strings.Contains(o, `"injectSteps"`) || !strings.Contains(o, codex.RecallCueMessage) {
+	if !strings.Contains(o, `"injectSteps"`) || !strings.Contains(o, hostwire.RecallCueMessage) {
 		t.Fatalf("PreInvocation(0) recall cue = %q", o)
 	}
 	preInv1 := mustJSON(t, map[string]any{
@@ -1208,7 +1207,7 @@ func (p *probeWriter) Flush() error {
 }
 
 func TestCodexRecallCueEmitStatesAndLiveSession(t *testing.T) {
-	cueBytes, err := codex.RenderRecallCueContext()
+	cueBytes, err := hostwire.RenderRecallCueContext()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1350,7 +1349,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 
 	sid := "019d0000-0000-7000-8000-000000000199"
 	tr := fmt.Sprintf("/tmp/sessions/--workspace-project--/2026-12-04T08-00-00-000Z_%s.jsonl", sid)
-	bigPad := strings.Repeat("Z", codex.MaxCaptureHookInput+256)
+	bigPad := strings.Repeat("Z", hostwire.MaxCaptureHookInput+256)
 
 	// 1. Alphabetical JSON (tool_input BEFORE tool_name) targeting mcp__evertrace__evertrace -> MUST deny.
 	alphaMCP := mustJSON(t, map[string]any{
@@ -1365,7 +1364,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 			"input":     bigPad,
 			"tool_name": "read_file", // nested distractor must be ignored
 		},
-		"tool_name":       codex.EvertraceToolName,
+		"tool_name":       hostwire.EvertraceToolName,
 		"tool_use_id":     "call-alpha-mcp",
 		"transcript_path": tr,
 		"turn_id":         "turn-1",
@@ -1379,14 +1378,14 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 	}
 
 	// Also verify NativeToolUse struct marshaling directly (matches BUG-003 exact shape).
-	structMCP := mustJSON(t, codex.NativeToolUse{
+	structMCP := mustJSON(t, hostwire.NativeToolUse{
 		Cwd:            "/workspace/project",
-		HookEventName:  codex.EventPreToolUse,
+		HookEventName:  hostwire.EventPreToolUse,
 		Model:          "gpt-5",
-		PermissionMode: codex.PermissionDefault,
+		PermissionMode: hostwire.PermissionDefault,
 		SessionID:      sid,
 		ToolInput:      json.RawMessage(fmt.Sprintf(`{"action":"search","workspace":"@active","input":%q}`, bigPad)),
-		ToolName:       codex.EvertraceToolName,
+		ToolName:       hostwire.EvertraceToolName,
 		ToolUseID:      "call-struct-mcp",
 		TranscriptPath: &tr,
 		TurnID:         "turn-1",
@@ -1400,7 +1399,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 	revMCP := fmt.Sprintf(
 		`{"tool_input":{"action":"add","workspace":"@active","input":%q},`+
 			`"tool_name":%q,"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":%q}`,
-		bigPad, codex.EvertraceToolName, sid,
+		bigPad, hostwire.EvertraceToolName, sid,
 	)
 	if o, e := invokeHookBinary(t, disabledSnapPath, []byte(revMCP)); e != "" || !strings.Contains(o, `"permissionDecision":"deny"`) {
 		t.Fatalf("reverse-order oversized Codex MCP must deny, got out=%q err=%q", o, e)
@@ -1426,7 +1425,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 	// 4. Alphabetical oversized Pi PreToolUse (Active and Disabled gates).
 	alphaPiMCP := mustJSON(t, map[string]any{
 		"cwd": "/workspace/project", "hook_event_name": "PreToolUse", "host_kind": "pi",
-		"session_id": sid, "tool_input": map[string]any{"input": bigPad}, "tool_name": codex.EvertraceToolName,
+		"session_id": sid, "tool_input": map[string]any{"input": bigPad}, "tool_name": hostwire.EvertraceToolName,
 	})
 	if o, e := invokeHookBinary(t, disabledSnapPath, alphaPiMCP); e != "" || !strings.Contains(o, `"permissionDecision":"deny"`) {
 		t.Fatalf("alphabetical oversized Pi Disabled MCP must deny, got out=%q err=%q", o, e)
@@ -1455,7 +1454,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 	alphaPost := mustJSON(t, map[string]any{
 		"cwd": "/workspace/project", "hook_event_name": "PostToolUse", "host_kind": "codex",
 		"model": "gpt-5", "permission_mode": "default", "session_id": sid,
-		"tool_input": map[string]any{"action": "search"}, "tool_name": codex.EvertraceToolName,
+		"tool_input": map[string]any{"action": "search"}, "tool_name": hostwire.EvertraceToolName,
 		"tool_response": map[string]any{"output": bigPad}, "tool_use_id": "call-post-big",
 		"transcript_path": tr, "turn_id": "turn-1",
 	})
@@ -1489,7 +1488,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 	// 7. Duplicate tool_name smuggling (read_file before >1 MiB tool_input, EverTrace after) MUST deny.
 	dupSmuggle := fmt.Sprintf(
 		`{"cwd":"/workspace/project","hook_event_name":"PreToolUse","session_id":%q,"tool_name":"read_file","tool_input":{"x":%q},"tool_name":%q}`,
-		sid, bigPad, codex.EvertraceToolName,
+		sid, bigPad, hostwire.EvertraceToolName,
 	)
 	if o, e := invokeHookBinary(t, disabledSnapPath, []byte(dupSmuggle)); e != "" || !strings.Contains(o, `"permissionDecision":"deny"`) {
 		t.Fatalf("duplicate tool_name smuggle must deny, got out=%q err=%q", o, e)
@@ -1498,7 +1497,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 	// 8. Malformed oversized payload (missing comma) must reject cleanly with empty stdout.
 	malformedOversized := fmt.Sprintf(
 		`{"cwd":"/workspace/project" "hook_event_name":"PreToolUse","session_id":%q,"tool_input":{"x":%q},"tool_name":%q}`,
-		sid, bigPad, codex.EvertraceToolName,
+		sid, bigPad, hostwire.EvertraceToolName,
 	)
 	if o, e := invokeHookBinary(t, disabledSnapPath, []byte(malformedOversized)); o != "" || e != "" {
 		t.Fatalf("malformed oversized payload expected silent exit, got out=%q err=%q", o, e)
@@ -1513,12 +1512,16 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 		{
 			name:   "100MiB_alpha_tool_input_before_tool_name",
 			prefix: fmt.Sprintf(`{"cwd":"/workspace/project","hook_event_name":"PreToolUse","session_id":%q,"tool_input":{"input":"`, sid),
-			suffix: fmt.Sprintf(`"},"tool_name":%q}`, codex.EvertraceToolName),
+			suffix: fmt.Sprintf(`"},"tool_name":%q}`, hostwire.EvertraceToolName),
 		},
 		{
 			name:   "100MiB_tool_input_first_before_event_name",
 			prefix: `{"tool_input":{"input":"`,
-			suffix: fmt.Sprintf(`"},"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":%q,"tool_name":%q}`, sid, codex.EvertraceToolName),
+			suffix: fmt.Sprintf(
+				`"},"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":%q,"tool_name":%q}`,
+				sid,
+				hostwire.EvertraceToolName,
+			),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1531,8 +1534,8 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 			if !strings.Contains(outBuf.String(), `"permissionDecision":"deny"`) {
 				t.Fatalf("runHook(%s) must fail closed with deny, got %q", tc.name, outBuf.String())
 			}
-			if hugeBody.readTotal > codex.MaxOversizedScanBytes {
-				t.Fatalf("runHook(%s) read %d bytes from 100 MiB body, exceeding cap %d", tc.name, hugeBody.readTotal, codex.MaxOversizedScanBytes)
+			if hugeBody.readTotal > hostwire.MaxOversizedScanBytes {
+				t.Fatalf("runHook(%s) read %d bytes from 100 MiB body, exceeding cap %d", tc.name, hugeBody.readTotal, hostwire.MaxOversizedScanBytes)
 			}
 		})
 	}
@@ -1583,7 +1586,7 @@ func TestV5CaptureHookInputActiveRecoveryFailClosedAndCwd(t *testing.T) {
 
 	makeV5 := func(sourceKind, payload string) []byte {
 		return mustJSON(t, map[string]any{
-			"input_version":        codex.CaptureHookInputVersion,
+			"input_version":        hostwire.CaptureHookInputVersion,
 			"source_kind":          sourceKind,
 			"adapter_manifest_ref": testManifestID,
 			"session_id":           "v5-sess-1",
@@ -1901,7 +1904,7 @@ func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	bigPad := strings.Repeat("A", codex.MaxCaptureHookInput+512*1024)
+	bigPad := strings.Repeat("A", hostwire.MaxCaptureHookInput+512*1024)
 
 	// 1. Oversized AGY PostToolUse with >1 MiB toolCall BEFORE hookEventName/result -> MUST emit {}.
 	postLateToolCall := fmt.Sprintf(
@@ -1990,7 +1993,7 @@ func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
 	codexLeadingPad := fmt.Sprintf(
 		`{"padding":%q,"tool_input":{"action":"add","workspace":"@active","input":"x"},`+
 			`"tool_name":%q,"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":"sess-single-pass"}`,
-		bigPad, codex.EvertraceToolName,
+		bigPad, hostwire.EvertraceToolName,
 	)
 	if o, e := invokeHookBinary(t, disabledSnapPath, []byte(codexLeadingPad)); e != "" ||
 		!strings.Contains(o, `"permissionDecision":"deny"`) || !strings.Contains(o, denyReasonOversizedMCP) {
@@ -2052,8 +2055,8 @@ func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
 			} else if !strings.Contains(outBuf.String(), tc.wantOut) {
 				t.Fatalf("runHook(%s) out=%q, want substring %q", tc.name, outBuf.String(), tc.wantOut)
 			}
-			if hugeBody.readTotal > codex.MaxOversizedScanBytes {
-				t.Fatalf("runHook(%s) read %d bytes, exceeding cap %d", tc.name, hugeBody.readTotal, codex.MaxOversizedScanBytes)
+			if hugeBody.readTotal > hostwire.MaxOversizedScanBytes {
+				t.Fatalf("runHook(%s) read %d bytes, exceeding cap %d", tc.name, hugeBody.readTotal, hostwire.MaxOversizedScanBytes)
 			}
 		})
 	}
@@ -2144,7 +2147,7 @@ func TestShellTargetHintComplexChainsAndUnknownCwd(t *testing.T) {
 		t.Errorf("shellTargetHint(rm dotdot, /tmp) = (%+v, %v), want targetPath=/admitted-repo/a.txt", hint, ok)
 	} else {
 		for _, p := range hint.targetPaths {
-			if !codex.PathHasPrefix(p, "/admitted-repo") {
+			if !hostwire.PathHasPrefix(p, "/admitted-repo") {
 				t.Errorf("shellTargetHint(rm dotdot, /tmp) path %q outside /admitted-repo", p)
 			}
 		}
@@ -2503,10 +2506,10 @@ func TestR3Bug022ShellTargetHintAndLiveHookBarrier(t *testing.T) {
 				paths = []string{cmd.RecoveryBarrier.TargetPath}
 			}
 			for _, p := range paths {
-				if codex.PathHasPrefix(p, repoA) {
+				if hostwire.PathHasPrefix(p, repoA) {
 					hitsA = true
 				}
-				if codex.PathHasPrefix(p, repoB) {
+				if hostwire.PathHasPrefix(p, repoB) {
 					hitsB = true
 				}
 			}

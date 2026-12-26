@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 )
 
 const (
@@ -55,7 +55,7 @@ func ValidConversationUUID(value string) bool {
 }
 
 func parseTranscriptLayout(transcript string) (brainRoot, convID, fileName string, err error) {
-	normalized, ok := codex.NormalizeLexicalAbsolute(transcript)
+	normalized, ok := hostwire.NormalizeLexicalAbsolute(transcript)
 	if !ok {
 		return "", "", "", ErrInvalidTranscriptPath
 	}

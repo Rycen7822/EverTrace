@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"evertrace/internal/adapter"
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/semver"
 )
 
@@ -247,7 +247,7 @@ func validateManagedLanguageServerEntry(binDir, verName string, ownerUID uint32)
 }
 
 func parseManagedLanguageServerPath(path string) (serverDir, binDir, version string, ok bool) {
-	norm, valid := codex.NormalizeLexicalAbsolute(path)
+	norm, valid := hostwire.NormalizeLexicalAbsolute(path)
 	if !valid || norm != path || filepath.Base(norm) != "language_server" {
 		return "", "", "", false
 	}

@@ -10,7 +10,7 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	hwcodex "evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/model"
 )
@@ -115,7 +115,7 @@ func ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 		eventTimeProv *model.EventTimeProvenance
 	)
 	if timestamp != nil {
-		if parsed, ok := hwcodex.ParseSourceTime(*timestamp); ok {
+		if parsed, ok := hostwire.ParseSourceTime(*timestamp); ok {
 			ts := parsed.TimestampUs
 			eventTimeUS = &ts
 			eventTimeProv = &model.EventTimeProvenance{

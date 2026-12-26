@@ -21,7 +21,6 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/hostwire"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
@@ -727,7 +726,7 @@ func TestOfflineUpgradeCompactAndRestore(t *testing.T) {
 		Gate:                   hostwire.RecoveryGateDisabled,
 		PreflightTimeoutMs:     10_000,
 		EffectiveConfigHash:    eff.Hash(),
-		ClassifierRevision:     hwcodex.RecoveryClassifierRevision,
+		ClassifierRevision:     hostwire.RecoveryClassifierRevision,
 		MaxBundleBytes:         256 << 20,
 		MaxUntrackedFileBytes:  16 << 20,
 		MaxUntrackedTotalBytes: 128 << 20,

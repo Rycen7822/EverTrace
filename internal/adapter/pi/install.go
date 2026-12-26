@@ -13,7 +13,6 @@ import (
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/hostwire"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/jsonscan"
 	hwpi "evertrace/internal/hostwire/pi"
 )
@@ -71,7 +70,7 @@ type WiringDetails struct {
 // ManagedExtensionPath maps `<agent_dir>/mcp.json` to
 // `<agent_dir>/extensions/evertrace/index.ts`.
 func ManagedExtensionPath(hostConfig string) (string, error) {
-	if _, ok := hwcodex.NormalizeLexicalAbsolute(hostConfig); !ok {
+	if _, ok := hostwire.NormalizeLexicalAbsolute(hostConfig); !ok {
 		return "", adapter.ErrInstallInvalidType
 	}
 	if filepath.Base(hostConfig) != "mcp.json" {
@@ -128,10 +127,10 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 	if err != nil {
 		return WiringDetails{}, err
 	}
-	if _, ok := hwcodex.NormalizeLexicalAbsolute(dataRoot); !ok {
+	if _, ok := hostwire.NormalizeLexicalAbsolute(dataRoot); !ok {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
-	if _, ok := hwcodex.NormalizeLexicalAbsolute(configPath); !ok {
+	if _, ok := hostwire.NormalizeLexicalAbsolute(configPath); !ok {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
 
@@ -164,7 +163,7 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 	}
 
 	cliPath, ok := entry["command"].(string)
-	if !ok || !hwcodex.ValidLexicalAbsolutePath(cliPath) {
+	if !ok || !hostwire.ValidLexicalAbsolutePath(cliPath) {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
 	if err := ValidatePackageBinary(cliPath); err != nil {
@@ -295,16 +294,16 @@ func (*Adapter) HasRemovableManagedWiring(dataRoot, configPath, hostConfig strin
 // uninstalling Pi's managed `mcp.json` entry and embedded
 // `evertrace_pi_extension.ts` without touching sibling servers or user choices.
 func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (*adapter.InstallPlan, error) {
-	if _, ok := hwcodex.NormalizeLexicalAbsolute(paths.DataRoot); !ok {
+	if _, ok := hostwire.NormalizeLexicalAbsolute(paths.DataRoot); !ok {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	if _, ok := hwcodex.NormalizeLexicalAbsolute(paths.ConfigPath); !ok {
+	if _, ok := hostwire.NormalizeLexicalAbsolute(paths.ConfigPath); !ok {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	if _, ok := hwcodex.NormalizeLexicalAbsolute(paths.HookBinary); !ok {
+	if _, ok := hostwire.NormalizeLexicalAbsolute(paths.HookBinary); !ok {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	if _, ok := hwcodex.NormalizeLexicalAbsolute(paths.McpBinary); !ok {
+	if _, ok := hostwire.NormalizeLexicalAbsolute(paths.McpBinary); !ok {
 		return nil, adapter.ErrInstallInvalidType
 	}
 

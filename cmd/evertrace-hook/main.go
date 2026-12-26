@@ -21,7 +21,6 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/agy"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/hostwire/pi"
 	"evertrace/internal/ipc"
@@ -99,12 +98,12 @@ func runHook(args []string, stdin io.Reader, out flushWriter) error {
 }
 
 func readHookInput(r io.Reader) ([]byte, bool, error) {
-	limit := int64(codex.MaxCaptureHookInput) + 1
+	limit := int64(hostwire.MaxCaptureHookInput) + 1
 	data, err := io.ReadAll(io.LimitReader(r, limit))
 	if err != nil {
 		return nil, false, err
 	}
-	oversized := len(data) > codex.MaxCaptureHookInput
+	oversized := len(data) > hostwire.MaxCaptureHookInput
 	return data, oversized, nil
 }
 
@@ -134,30 +133,30 @@ func dispatchToWithTail(
 		return dispatchOversizedReader(snap, stream, started, out)
 	}
 
-	switch codex.ProbeHookPayloadRoute(data) {
-	case codex.RouteCaptureInput:
+	switch hostwire.ProbeHookPayloadRoute(data) {
+	case hostwire.RouteCaptureInput:
 		if input, ok := parseCaptureHookInput(data); ok {
 			return dispatchCaptureInput(snap, input, started, out)
 		}
-	case codex.RouteNativeMCPPreToolUse:
+	case hostwire.RouteNativeMCPPreToolUse:
 		return bindingRewrite(snap, data, started, out)
-	case codex.RouteNativeToolUse:
-		if native, err := codex.ParseNativeToolUse(data); err == nil {
+	case hostwire.RouteNativeToolUse:
+		if native, err := hostwire.ParseNativeToolUse(data); err == nil {
 			return handleNativeToolUse(snap, native, data, started, out)
 		}
-	case codex.RouteNativeSubmission:
-		if sub, err := codex.ParseNativeInputSubmission(data); err == nil {
+	case hostwire.RouteNativeSubmission:
+		if sub, err := hostwire.ParseNativeInputSubmission(data); err == nil {
 			return dispatchNativeSubmission(snap, started, sub)
 		}
-	case codex.RouteNativeSessionStart:
-		if ss, err := codex.ParseNativeSessionStart(data); err == nil {
+	case hostwire.RouteNativeSessionStart:
+		if ss, err := hostwire.ParseNativeSessionStart(data); err == nil {
 			return dispatchNativeSessionStart(snap, started, ss)
 		}
-	case codex.RouteNativeStop:
-		if st, err := codex.ParseNativeStop(data); err == nil {
+	case hostwire.RouteNativeStop:
+		if st, err := hostwire.ParseNativeStop(data); err == nil {
 			return dispatchNativeStop(snap, started, st)
 		}
-	case codex.RouteAgy, codex.RouteFallback:
+	case hostwire.RouteAgy, hostwire.RouteFallback:
 		// Fall through to AGY parser and unambiguous fallback decoders.
 	}
 
@@ -176,28 +175,28 @@ func dispatchToWithTail(
 	var (
 		matches     int
 		capInput    *captureHookInput
-		nativeTool  *codex.NativeToolUse
-		nativeSub   *codex.NativeInputSubmission
-		nativeStart *codex.NativeSessionStart
-		nativeStop  *codex.NativeStop
+		nativeTool  *hostwire.NativeToolUse
+		nativeSub   *hostwire.NativeInputSubmission
+		nativeStart *hostwire.NativeSessionStart
+		nativeStop  *hostwire.NativeStop
 	)
 	if v, ok := parseCaptureHookInput(data); ok {
 		capInput = v
 		matches++
 	}
-	if v, err := codex.ParseNativeToolUse(data); err == nil {
+	if v, err := hostwire.ParseNativeToolUse(data); err == nil {
 		nativeTool = v
 		matches++
 	}
-	if v, err := codex.ParseNativeInputSubmission(data); err == nil {
+	if v, err := hostwire.ParseNativeInputSubmission(data); err == nil {
 		nativeSub = v
 		matches++
 	}
-	if v, err := codex.ParseNativeSessionStart(data); err == nil {
+	if v, err := hostwire.ParseNativeSessionStart(data); err == nil {
 		nativeStart = v
 		matches++
 	}
-	if v, err := codex.ParseNativeStop(data); err == nil {
+	if v, err := hostwire.ParseNativeStop(data); err == nil {
 		nativeStop = v
 		matches++
 	}
@@ -224,7 +223,7 @@ func dispatchOversizedReader(
 	started time.Time,
 	out flushWriter,
 ) error {
-	agyProbe, fields, ok := probeOversizedPayloadReader(r, codex.MaxOversizedScanBytes)
+	agyProbe, fields, ok := probeOversizedPayloadReader(r, hostwire.MaxOversizedScanBytes)
 	if rendered, handled := agyProbe.RenderFallbackOutput(
 		snap.RecoveryGate == hostwire.RecoveryGateActive,
 		true,
@@ -240,10 +239,10 @@ func dispatchOversizedReader(
 func probeOversizedPayloadReader(
 	r io.Reader,
 	maxBytes int64,
-) (agy.TopLevelEventProbe, codex.OversizedNativeFields, bool) {
+) (agy.TopLevelEventProbe, hostwire.OversizedNativeFields, bool) {
 	var (
 		agyProbe    agy.TopLevelEventProbe
-		nativeProbe = codex.OversizedNativeProbe{ContinueOnInvalid: true}
+		nativeProbe = hostwire.OversizedNativeProbe{ContinueOnInvalid: true}
 	)
 	outcome := jsonscan.ScanTopLevelObjectStream(
 		r,
@@ -264,15 +263,15 @@ func probeOversizedPayloadReader(
 
 func dispatchOversizedNativeFields(
 	snap *hostwire.RuntimeSnapshot,
-	fields codex.OversizedNativeFields,
+	fields hostwire.OversizedNativeFields,
 	started time.Time,
 	out flushWriter,
 ) error {
-	hostKind := codex.HostCodex
+	hostKind := hostwire.HostCodex
 	if fields.HasHostKind {
 		hostKind = fields.HostKind
 	}
-	sessionOK := codex.ValidBoundedText(fields.SessionID, 512)
+	sessionOK := hostwire.ValidBoundedText(fields.SessionID, 512)
 
 	eventName := fields.HookEventName
 	if fields.HookEventConflict {
@@ -283,26 +282,26 @@ func dispatchOversizedNativeFields(
 		}
 	}
 	if eventName == "" && fields.HasToolInput && !fields.HasToolResponse && fields.Truncated {
-		if hostKind == codex.HostPi && snap.RecoveryGate == hostwire.RecoveryGateActive {
-			return emitRecoveryBlock(codex.HostPi, out, denyReasonOversizedPi)
+		if hostKind == hostwire.HostPi && snap.RecoveryGate == hostwire.RecoveryGateActive {
+			return emitRecoveryBlock(hostwire.HostPi, out, denyReasonOversizedPi)
 		}
 		return emitRecoveryBlock(hostKind, out, denyReasonOversizedMCP)
 	}
 
 	switch eventName {
 	case "PreToolUse":
-		if fields.SawEvertraceTool || fields.ToolName == codex.EvertraceToolName {
+		if fields.SawEvertraceTool || fields.ToolName == hostwire.EvertraceToolName {
 			return emitRecoveryBlock(hostKind, out, denyReasonOversizedMCP)
 		}
-		cwdOK := codex.ValidLexicalAbsolutePath(fields.Cwd)
-		if hostKind == codex.HostPi && snap.RecoveryGate == hostwire.RecoveryGateActive {
+		cwdOK := hostwire.ValidLexicalAbsolutePath(fields.Cwd)
+		if hostKind == hostwire.HostPi && snap.RecoveryGate == hostwire.RecoveryGateActive {
 			if fields.HasToolName && !fields.ToolNameConflict && fields.ToolName != "" && pi.IsReadOnlyTool(fields.ToolName) {
 				if sessionOK && cwdOK {
-					return emitRecoveryAllow(codex.HostPi, out)
+					return emitRecoveryAllow(hostwire.HostPi, out)
 				}
 				return errors.New("invalid oversized pi read-only pretooluse")
 			}
-			return emitRecoveryBlock(codex.HostPi, out, denyReasonOversizedPi)
+			return emitRecoveryBlock(hostwire.HostPi, out, denyReasonOversizedPi)
 		}
 		if !fields.HasToolName || fields.ToolName == "" || fields.ToolNameConflict {
 			return emitRecoveryBlock(hostKind, out, denyReasonOversizedMCP)
@@ -316,12 +315,12 @@ func dispatchOversizedNativeFields(
 		if !sessionOK {
 			return errors.New("missing oversized session_id")
 		}
-		if fields.TranscriptPath != nil && !codex.ValidBoundedText(*fields.TranscriptPath, codex.MaxPathBytes) {
+		if fields.TranscriptPath != nil && !hostwire.ValidBoundedText(*fields.TranscriptPath, hostwire.MaxPathBytes) {
 			return errors.New("invalid oversized transcript_path")
 		}
 		var agentID *string
 		if eventName == "PostToolUse" || eventName == "UserPromptSubmit" {
-			if fields.AgentID != nil && !codex.ValidBoundedText(*fields.AgentID, 512) {
+			if fields.AgentID != nil && !hostwire.ValidBoundedText(*fields.AgentID, 512) {
 				return errors.New("invalid oversized agent_id")
 			}
 			agentID = fields.AgentID
@@ -329,13 +328,13 @@ func dispatchOversizedNativeFields(
 		requirePiCwd := false
 		switch eventName {
 		case "PostToolUse", "UserPromptSubmit":
-			requirePiCwd = hostKind == codex.HostPi
+			requirePiCwd = hostKind == hostwire.HostPi
 		case "SessionStart":
-			requirePiCwd = hostKind == codex.HostPi && isPiFreshSessionSource(fields.Source)
+			requirePiCwd = hostKind == hostwire.HostPi && isPiFreshSessionSource(fields.Source)
 		}
 		var freshCwd *string
 		if requirePiCwd {
-			if !codex.ValidLexicalAbsolutePath(fields.Cwd) {
+			if !hostwire.ValidLexicalAbsolutePath(fields.Cwd) {
 				return errors.New("invalid oversized pi cwd")
 			}
 			c := fields.Cwd
@@ -350,7 +349,7 @@ func dispatchOversizedNativeFields(
 
 func handleNativeToolUse(
 	snap *hostwire.RuntimeSnapshot,
-	native *codex.NativeToolUse,
+	native *hostwire.NativeToolUse,
 	rawBytes []byte,
 	started time.Time,
 	out flushWriter,
@@ -362,23 +361,23 @@ func handleNativeToolUse(
 		return err
 	}
 	switch native.HookEventName {
-	case codex.EventPreToolUse:
-		if native.HostKind == codex.HostPi && snap.RecoveryGate == hostwire.RecoveryGateActive {
+	case hostwire.EventPreToolUse:
+		if native.HostKind == hostwire.HostPi && snap.RecoveryGate == hostwire.RecoveryGateActive {
 			if pi.IsReadOnlyTool(native.ToolName) {
-				return emitRecoveryAllow(codex.HostPi, out)
+				return emitRecoveryAllow(hostwire.HostPi, out)
 			}
 			if pi.IsTruncatedToolInput(native.ToolInput) {
 				reason := denyReasonPiToolTrunc
 				if native.ToolName == "bash" {
 					reason = denyReasonPiBashTrunc
 				}
-				return emitRecoveryBlock(codex.HostPi, out, reason)
+				return emitRecoveryBlock(hostwire.HostPi, out, reason)
 			}
 			if !utf8.Valid(rawBytes) {
-				return emitRecoveryBlock(codex.HostPi, out, denyReasonInvalidTool)
+				return emitRecoveryBlock(hostwire.HostPi, out, denyReasonInvalidTool)
 			}
 			return blockingRecoveryPretool(
-				codex.HostPi,
+				hostwire.HostPi,
 				snap,
 				string(rawBytes),
 				native.Cwd,
@@ -390,9 +389,9 @@ func handleNativeToolUse(
 		// Non-EverTrace Codex PreToolUse (or Pi with recovery disabled): 0 IPC fast exit.
 		return nil
 
-	case codex.EventPostToolUse:
+	case hostwire.EventPostToolUse:
 		var freshCwd *string
-		if native.HostKind == codex.HostPi {
+		if native.HostKind == hostwire.HostPi {
 			c := native.Cwd
 			freshCwd = &c
 		}
@@ -403,9 +402,9 @@ func handleNativeToolUse(
 	}
 }
 
-func dispatchNativeSubmission(snap *hostwire.RuntimeSnapshot, started time.Time, sub *codex.NativeInputSubmission) error {
+func dispatchNativeSubmission(snap *hostwire.RuntimeSnapshot, started time.Time, sub *hostwire.NativeInputSubmission) error {
 	var freshCwd *string
-	if sub.HostKind == codex.HostPi {
+	if sub.HostKind == hostwire.HostPi {
 		c := sub.Cwd
 		freshCwd = &c
 	}
@@ -416,16 +415,16 @@ func isPiFreshSessionSource(source string) bool {
 	return source == "startup" || source == "new" || source == "fork"
 }
 
-func dispatchNativeSessionStart(snap *hostwire.RuntimeSnapshot, started time.Time, ss *codex.NativeSessionStart) error {
+func dispatchNativeSessionStart(snap *hostwire.RuntimeSnapshot, started time.Time, ss *hostwire.NativeSessionStart) error {
 	var freshCwd *string
-	if ss.HostKind == codex.HostPi && isPiFreshSessionSource(ss.Source) {
+	if ss.HostKind == hostwire.HostPi && isPiFreshSessionSource(ss.Source) {
 		c := ss.Cwd
 		freshCwd = &c
 	}
 	return notifySessionSource(snap, started, ss.SessionID, ss.TranscriptPath, nil, freshCwd, nil)
 }
 
-func dispatchNativeStop(snap *hostwire.RuntimeSnapshot, started time.Time, st *codex.NativeStop) error {
+func dispatchNativeStop(snap *hostwire.RuntimeSnapshot, started time.Time, st *hostwire.NativeStop) error {
 	return notifySessionSource(snap, started, st.SessionID, st.TranscriptPath, nil, nil, nil)
 }
 
@@ -480,7 +479,7 @@ func bindingRewrite(
 	started time.Time,
 	out flushWriter,
 ) error {
-	native, err := codex.ParseNativeToolUse(rawBytes)
+	native, err := hostwire.ParseNativeToolUse(rawBytes)
 	if err != nil {
 		return err
 	}
@@ -494,14 +493,14 @@ func bindingRewrite(
 	if err := codec.UnmarshalStrict(native.ToolInput, &toolInput); err != nil || toolInput.Validate() != nil {
 		return nil
 	}
-	if _, err := codex.ParsePublicWorkspace(toolInput.Workspace); err != nil {
+	if _, err := hostwire.ParsePublicWorkspace(toolInput.Workspace); err != nil {
 		return err
 	}
 	remaining := childTimeout - time.Since(started)
 	if remaining < time.Millisecond {
 		return errors.New("timeout")
 	}
-	origCall := codex.CanonicalBindingCall{
+	origCall := hostwire.CanonicalBindingCall{
 		Action:    string(toolInput.Action),
 		Workspace: toolInput.Workspace,
 		Input:     toolInput.Input,
@@ -524,17 +523,17 @@ func bindingRewrite(
 		TranscriptPath:           native.TranscriptPath,
 		BoundCwd:                 nil,
 		OriginalInput:            toolInput,
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	})
 	if err != nil {
 		return err
 	}
-	bound, err := codex.ValidatedBoundWorkspace(origCall, issued.BoundWorkspace)
+	bound, err := hostwire.ValidatedBoundWorkspace(origCall, issued.BoundWorkspace)
 	if err != nil {
 		return err
 	}
 	toolInput.Workspace = bound
-	rendered, err := codex.RenderPreToolUseUpdatedInput(toolInput)
+	rendered, err := hostwire.RenderPreToolUseUpdatedInput(toolInput)
 	if err != nil {
 		return err
 	}
@@ -542,7 +541,7 @@ func bindingRewrite(
 }
 
 func checkPretoolBudgetOrBlock(
-	hostKind codex.NativeHostKind,
+	hostKind hostwire.NativeHostKind,
 	payload string,
 	mode pretoolBudgetMode,
 	out flushWriter,
@@ -550,13 +549,13 @@ func checkPretoolBudgetOrBlock(
 	var check pi.BashInputCheck
 	switch mode {
 	case budgetKnownShell:
-		if hostKind == codex.HostAgy {
+		if hostKind == hostwire.HostAgy {
 			check = agy.CheckRunCommandBudget(payload)
 		} else {
 			check = pi.CheckBashCommandBudget(payload)
 		}
 	case budgetKnownNonShell:
-		if hostKind == codex.HostAgy {
+		if hostKind == hostwire.HostAgy {
 			if _, ok := agy.ParsePretoolPayload(payload); !ok {
 				_ = emitRecoveryBlock(hostKind, out, denyReasonAgyFileBad)
 				return false
@@ -570,9 +569,9 @@ func checkPretoolBudgetOrBlock(
 	}
 	var reason string
 	switch {
-	case hostKind == codex.HostAgy && check == pi.BashInputMissingOrTruncated:
+	case hostKind == hostwire.HostAgy && check == pi.BashInputMissingOrTruncated:
 		reason = denyReasonAgyCmdTrunc
-	case hostKind == codex.HostAgy && check == pi.BashInputExceedsClassifierBudget:
+	case hostKind == hostwire.HostAgy && check == pi.BashInputExceedsClassifierBudget:
 		reason = denyReasonAgyCmdBudget
 	case check == pi.BashInputMissingOrTruncated:
 		reason = denyReasonPiBashTrunc
@@ -591,7 +590,7 @@ type recoveryTargetHint struct {
 }
 
 func sanitizeLocatorToolName(name string) string {
-	if !codex.ValidBoundedText(name, 512) {
+	if !hostwire.ValidBoundedText(name, 512) {
 		return ""
 	}
 	return name
@@ -608,7 +607,7 @@ func sanitizeNonFileToolName(name string) string {
 }
 
 func blockingRecoveryPretool(
-	hostKind codex.NativeHostKind,
+	hostKind hostwire.NativeHostKind,
 	snap *hostwire.RuntimeSnapshot,
 	payload string,
 	observedCwd string,
@@ -634,16 +633,16 @@ func blockingRecoveryPretool(
 }
 
 func extractRecoveryTargetHint(
-	hostKind codex.NativeHostKind,
+	hostKind hostwire.NativeHostKind,
 	payload string,
 	observedCwd string,
 ) (recoveryTargetHint, bool) {
-	normCwd, ok := codex.NormalizeLexicalAbsolute(observedCwd)
+	normCwd, ok := hostwire.NormalizeLexicalAbsolute(observedCwd)
 	if !ok {
 		return recoveryTargetHint{}, false
 	}
 	switch hostKind {
-	case codex.HostPi:
+	case hostwire.HostPi:
 		parsed, ok := pi.ParsePretoolPayload(payload)
 		if !ok {
 			return recoveryTargetHint{}, false
@@ -661,7 +660,7 @@ func extractRecoveryTargetHint(
 		default:
 			return recoveryTargetHint{targetPath: normCwd}, true
 		}
-	case codex.HostAgy:
+	case hostwire.HostAgy:
 		parsed, ok := agy.ParsePretoolPayload(payload)
 		if !ok {
 			return recoveryTargetHint{}, false
@@ -710,7 +709,7 @@ func shellTargetHint(command, effectiveCwd string) (recoveryTargetHint, bool) {
 	seen := make(map[string]struct{}, len(rawTargets))
 	unique := make([]string, 0, len(rawTargets))
 	for _, raw := range rawTargets {
-		norm, ok := codex.NormalizeLexicalAbsolute(raw)
+		norm, ok := hostwire.NormalizeLexicalAbsolute(raw)
 		if !ok || norm == "/" {
 			return recoveryTargetHint{}, false
 		}
@@ -767,11 +766,11 @@ func piCustomToolTargetHint(payload, toolName, normCwd string) (recoveryTargetHi
 		if !ok || p == "" {
 			return recoveryTargetHint{}, false
 		}
-		resolved, ok := codex.ResolvePath(normCwd, p)
+		resolved, ok := hostwire.ResolvePath(normCwd, p)
 		if !ok {
 			return recoveryTargetHint{}, false
 		}
-		norm, ok := codex.NormalizeLexicalAbsolute(resolved)
+		norm, ok := hostwire.NormalizeLexicalAbsolute(resolved)
 		if !ok {
 			return recoveryTargetHint{}, false
 		}
@@ -800,7 +799,7 @@ func piCustomToolTargetHint(payload, toolName, normCwd string) (recoveryTargetHi
 }
 
 func recoveryCandidateMatches(
-	hostKind codex.NativeHostKind,
+	hostKind hostwire.NativeHostKind,
 	snap *hostwire.RuntimeSnapshot,
 	payload string,
 	observedCwd string,
@@ -808,21 +807,21 @@ func recoveryCandidateMatches(
 	if snap.RecoveryGate != hostwire.RecoveryGateActive || snap.RecoveryAdapterManifestID == "" {
 		return false
 	}
-	if !codex.ValidLexicalAbsolutePath(observedCwd) {
+	if !hostwire.ValidLexicalAbsolutePath(observedCwd) {
 		return false
 	}
 	switch hostKind {
-	case codex.HostPi:
-		return pi.ClassifyPretoolCandidate(payload, observedCwd).DetectionStatus == codex.DetectionMatched
-	case codex.HostAgy:
-		return agy.ClassifyPretoolCandidate(payload, observedCwd).DetectionStatus == codex.DetectionMatched
+	case hostwire.HostPi:
+		return pi.ClassifyPretoolCandidate(payload, observedCwd).DetectionStatus == hostwire.DetectionMatched
+	case hostwire.HostAgy:
+		return agy.ClassifyPretoolCandidate(payload, observedCwd).DetectionStatus == hostwire.DetectionMatched
 	default:
 		return false
 	}
 }
 
 func executeRecoveryBarrier(
-	hostKind codex.NativeHostKind,
+	hostKind hostwire.NativeHostKind,
 	snap *hostwire.RuntimeSnapshot,
 	target recoveryTargetHint,
 	started time.Time,
@@ -875,17 +874,17 @@ func recoveryBarrierBudget(configured, elapsed, reserve time.Duration) (time.Dur
 	return rem - reserve, true
 }
 
-func emitRecoveryAllow(hostKind codex.NativeHostKind, out flushWriter) error {
-	if hostKind == codex.HostAgy {
+func emitRecoveryAllow(hostKind hostwire.NativeHostKind, out flushWriter) error {
+	if hostKind == hostwire.HostAgy {
 		return writeAndFlush(out, agyAllowOutput)
 	}
 	return writeAndFlush(out, pi.RenderPreToolUseAllow())
 }
 
-func emitRecoveryBlock(hostKind codex.NativeHostKind, out flushWriter, reason string) error {
+func emitRecoveryBlock(hostKind hostwire.NativeHostKind, out flushWriter, reason string) error {
 	var payload []byte
 	var err error
-	if hostKind == codex.HostAgy {
+	if hostKind == hostwire.HostAgy {
 		payload, err = agy.DenyOutput(reason).ToJSON()
 		if err != nil {
 			payload = []byte(`{"decision":"deny"}`)
@@ -930,13 +929,13 @@ func eligibleRecallCues(snap *hostwire.RuntimeSnapshot, sessionID string, requir
 
 func selectCodexRecallCue(
 	snap *hostwire.RuntimeSnapshot,
-	hostKind codex.NativeHostKind,
+	hostKind hostwire.NativeHostKind,
 	sessionID string,
 	hostLaneKey string,
 	adapterManifestID string,
 	cueBoundary bool,
 ) (hostwire.RecallCueSnapshot, bool) {
-	if hostKind != codex.HostCodex || !cueBoundary || hostLaneKey == "" {
+	if hostKind != hostwire.HostCodex || !cueBoundary || hostLaneKey == "" {
 		return hostwire.RecallCueSnapshot{}, false
 	}
 	eligible := eligibleRecallCues(snap, sessionID, adapterManifestID)
@@ -1010,20 +1009,20 @@ func parseCaptureHookInput(data []byte) (*captureHookInput, bool) {
 	if err := dec.Decode(&v); err != nil {
 		return nil, false
 	}
-	if v.InputVersion != codex.CaptureHookInputVersion || v.SessionID == "" || v.EventKind == "" {
+	if v.InputVersion != hostwire.CaptureHookInputVersion || v.SessionID == "" || v.EventKind == "" {
 		return nil, false
 	}
 	return &v, true
 }
 
-func hostKindForSource(sourceKind string) codex.NativeHostKind {
+func hostKindForSource(sourceKind string) hostwire.NativeHostKind {
 	switch sourceKind {
 	case "pi_hook", "pi_session_jsonl":
-		return codex.HostPi
+		return hostwire.HostPi
 	case "agy_hook", "agy_session_jsonl":
-		return codex.HostAgy
+		return hostwire.HostAgy
 	default:
-		return codex.HostCodex
+		return hostwire.HostCodex
 	}
 }
 
@@ -1035,10 +1034,10 @@ func dispatchCaptureInput(
 ) error {
 	hostKind := hostKindForSource(input.SourceKind)
 	isPreTool := input.EventKind == "pre_tool_use"
-	if (hostKind == codex.HostPi || hostKind == codex.HostAgy) && isPreTool && snap.RecoveryGate == hostwire.RecoveryGateActive {
+	if (hostKind == hostwire.HostPi || hostKind == hostwire.HostAgy) && isPreTool && snap.RecoveryGate == hostwire.RecoveryGateActive {
 		return dispatchCapturePretoolRecovery(hostKind, snap, input.Payload, started, out)
 	}
-	if hostKind == codex.HostCodex && isPreTool && input.Lifecycle != nil {
+	if hostKind == hostwire.HostCodex && isPreTool && input.Lifecycle != nil {
 		if cue, ok := selectCodexRecallCue(
 			snap,
 			hostKind,
@@ -1051,7 +1050,7 @@ func dispatchCaptureInput(
 			if err == nil {
 				remaining := recallCueTimeout - time.Since(started)
 				if remaining >= time.Millisecond {
-					cueBytes, err := codex.RenderRecallCueContext()
+					cueBytes, err := hostwire.RenderRecallCueContext()
 					if err == nil {
 						ctx, cancel := context.WithTimeout(context.Background(), remaining)
 						defer cancel()
@@ -1070,7 +1069,7 @@ func dispatchCaptureInput(
 }
 
 func dispatchCapturePretoolRecovery(
-	hostKind codex.NativeHostKind,
+	hostKind hostwire.NativeHostKind,
 	snap *hostwire.RuntimeSnapshot,
 	payload string,
 	started time.Time,
@@ -1088,7 +1087,7 @@ func dispatchCapturePretoolRecovery(
 		cmdTruncReason          = denyReasonAgyCmdTrunc
 		cmdBudgetReason         = denyReasonAgyCmdBudget
 	)
-	if hostKind == codex.HostPi {
+	if hostKind == hostwire.HostPi {
 		truncReason = denyReasonPiToolTrunc
 		cmdTruncReason = denyReasonPiBashTrunc
 		cmdBudgetReason = denyReasonPiBashBudget
@@ -1174,7 +1173,7 @@ func hasInvalidPayloadCwd(obj map[string]json.RawMessage) bool {
 		return false
 	}
 	cwd, ok := jsonscan.DecodeJSONStringExact(rawCwd)
-	return !ok || !codex.ValidLexicalAbsolutePath(cwd)
+	return !ok || !hostwire.ValidLexicalAbsolutePath(cwd)
 }
 
 func resolveCapturePayloadCwd(obj map[string]json.RawMessage, parsedCwd string, hasParsedCwd bool) (string, bool) {
@@ -1185,7 +1184,7 @@ func resolveCapturePayloadCwd(obj map[string]json.RawMessage, parsedCwd string, 
 		return parsedCwd, true
 	}
 	cwd, err := os.Getwd()
-	if err != nil || !codex.ValidLexicalAbsolutePath(cwd) {
+	if err != nil || !hostwire.ValidLexicalAbsolutePath(cwd) {
 		return "", false
 	}
 	return cwd, true

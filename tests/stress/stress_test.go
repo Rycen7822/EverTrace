@@ -24,7 +24,6 @@ import (
 	"evertrace/internal/config"
 	"evertrace/internal/daemon"
 	"evertrace/internal/hostwire"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/ipc"
 	"evertrace/internal/llm"
 	"evertrace/internal/mcpsvc"
@@ -940,14 +939,14 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 			Workspace:                "@active",
 			Input:                    "concurrent-needle",
 			Refs:                     []string{ref},
-			LauncherProtocolRevision: hwcodex.BindingProtocolRevision,
+			LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		const workers = 24
-		call := hwcodex.CanonicalBindingCall{
+		call := hostwire.CanonicalBindingCall{
 			Action:    "search",
 			Workspace: grant.BoundWorkspace,
 			Input:     "concurrent-needle",

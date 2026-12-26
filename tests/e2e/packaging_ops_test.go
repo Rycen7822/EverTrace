@@ -26,7 +26,6 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/hostwire"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/scheduler"
@@ -1453,7 +1452,7 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	}
 	injected["source_local_evidence"] = map[string]any{"namespace": "invented"}
 	injectedBytes, _ := json.Marshal(injected)
-	if _, err := hwcodex.ParseNativeInputSubmission(injectedBytes); err == nil {
+	if _, err := hostwire.ParseNativeInputSubmission(injectedBytes); err == nil {
 		t.Fatal("ParseNativeInputSubmission must reject source_local_evidence injection")
 	}
 	badPrompt := map[string]any{}
@@ -1462,7 +1461,7 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	}
 	badPrompt["prompt"] = 7
 	badPromptBytes, _ := json.Marshal(badPrompt)
-	if _, err := hwcodex.ParseNativeInputSubmission(badPromptBytes); err == nil {
+	if _, err := hostwire.ParseNativeInputSubmission(badPromptBytes); err == nil {
 		t.Fatal("ParseNativeInputSubmission must reject non-string prompt")
 	}
 
@@ -1649,7 +1648,7 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 			"turn_id":         "work-turn",
 			"tool_use_id":     model.NewRequestID().String(),
 			"transcript_path": nil,
-			"tool_name":       hwcodex.EvertraceToolName,
+			"tool_name":       hostwire.EvertraceToolName,
 			"tool_input": map[string]any{
 				"action":    action,
 				"workspace": "@active",
@@ -1892,7 +1891,7 @@ func TestPackaging13InstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *tes
 		[]byte(fmt.Sprintf(`{"cwd":%q,"hook_event_name":"PreToolUse","model":"test","permission_mode":"default","session_id":"installed-session","tool_input":{"command":"echo protected-native-input"},"tool_name":"Bash","tool_use_id":"tool-1","transcript_path":null,"turn_id":"turn-1"}`, fx.env.DataDir)),
 		[]byte(fmt.Sprintf(`{"cwd":%q,"hook_event_name":"PostToolUse","model":"test","permission_mode":"default","session_id":"installed-session","tool_input":{"command":"echo ok"},"tool_response":{"output":"updated"},"tool_name":"apply_patch","tool_use_id":"tool-1","transcript_path":null,"turn_id":"turn-1"}`, fx.env.DataDir)),
 		[]byte(fmt.Sprintf(`{"input_version":5,"cwd":%q,"hook_event_name":"PostToolUse","model":"test","permission_mode":"default","session_id":"installed-session","tool_input":{},"tool_response":{},"tool_name":"apply_patch","tool_use_id":"tool-1","transcript_path":null,"turn_id":"turn-1"}`, fx.env.DataDir)),
-		bytes.Repeat([]byte("x"), hwcodex.MaxCaptureHookInput+1),
+		bytes.Repeat([]byte("x"), hostwire.MaxCaptureHookInput+1),
 	} {
 		out := harness.Invoke(context.Background(), payload)
 		if out.Err != nil || out.ExitCode != 0 || out.Stdout != "" {

@@ -1,4 +1,4 @@
-package codex
+package hostwire
 
 import (
 	"bytes"
@@ -533,7 +533,7 @@ func RenderPreToolUseUpdatedInput(updated any) ([]byte, error) {
 	}.ToJSON()
 }
 
-// RenderRecallCueContext renders the fixed Codex PreToolUse recall cue JSON.
+// RenderRecallCueContext renders the fixed PreToolUse recall cue JSON.
 func RenderRecallCueContext() ([]byte, error) {
 	return NativePreToolUseOutput{
 		HookSpecificOutput: NativeHookSpecificOutput{

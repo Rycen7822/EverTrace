@@ -15,7 +15,7 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/security"
 
 	"golang.org/x/sys/unix"
@@ -314,7 +314,7 @@ func projectToAdapterPlan(
 	}
 
 	if worktreeRoot != "" {
-		if normWT, ok := codex.NormalizeLexicalAbsolute(worktreeRoot); ok {
+		if normWT, ok := hostwire.NormalizeLexicalAbsolute(worktreeRoot); ok {
 			addProof(filepath.Join(normWT, ".git"), true)
 		}
 	}
@@ -607,9 +607,9 @@ type pathManifestSelection struct {
 }
 
 func parsePathManifest(raw []byte, baseDir, boundaryRoot string) (pathManifestSelection, bool) {
-	baseNorm, ok1 := codex.NormalizeLexicalAbsolute(baseDir)
-	boundNorm, ok2 := codex.NormalizeLexicalAbsolute(boundaryRoot)
-	if !ok1 || !ok2 || !codex.PathHasPrefix(baseNorm, boundNorm) {
+	baseNorm, ok1 := hostwire.NormalizeLexicalAbsolute(baseDir)
+	boundNorm, ok2 := hostwire.NormalizeLexicalAbsolute(boundaryRoot)
+	if !ok1 || !ok2 || !hostwire.PathHasPrefix(baseNorm, boundNorm) {
 		return pathManifestSelection{}, false
 	}
 	obj, ok := parseJSONObjectBytes(raw)
@@ -703,8 +703,8 @@ func resolveBoundedManifestPath(raw, baseDir, boundaryRoot string) (string, bool
 		return "", false
 	}
 	joined := filepath.Join(append([]string{baseDir}, relParts...)...)
-	norm, ok := codex.NormalizeLexicalAbsolute(joined)
-	if !ok || !codex.PathHasPrefix(norm, boundaryRoot) {
+	norm, ok := hostwire.NormalizeLexicalAbsolute(joined)
+	if !ok || !hostwire.PathHasPrefix(norm, boundaryRoot) {
 		return "", false
 	}
 	return norm, true
@@ -736,10 +736,10 @@ func buildFiniteAssetPlan(
 	if err := budget.checkTime(ctx); err != nil {
 		return DetailedAssetPlan{}, err
 	}
-	cfgNorm, ok1 := codex.NormalizeLexicalAbsolute(configDir)
-	wtNorm, ok2 := codex.NormalizeLexicalAbsolute(worktreeRoot)
-	cwdNorm, ok3 := codex.NormalizeLexicalAbsolute(cwd)
-	if !ok1 || !ok2 || !ok3 || !codex.PathHasPrefix(cwdNorm, wtNorm) {
+	cfgNorm, ok1 := hostwire.NormalizeLexicalAbsolute(configDir)
+	wtNorm, ok2 := hostwire.NormalizeLexicalAbsolute(worktreeRoot)
+	cwdNorm, ok3 := hostwire.NormalizeLexicalAbsolute(cwd)
+	if !ok1 || !ok2 || !ok3 || !hostwire.PathHasPrefix(cwdNorm, wtNorm) {
 		return DetailedAssetPlan{}, ErrPlanInvalid
 	}
 	geminiDir := filepath.Dir(cfgNorm)
@@ -1280,7 +1280,7 @@ func (b *agyPlanBuilder) resolveManifestSkillScope(
 		candidatePlugin string
 	)
 	cur := resolved
-	for cur != "" && cur != boundaryRoot && codex.PathHasPrefix(cur, boundaryRoot) {
+	for cur != "" && cur != boundaryRoot && hostwire.PathHasPrefix(cur, boundaryRoot) {
 		kind, pid, err := b.classifyPluginDirBoundary(cur, false)
 		if err != nil {
 			return "", "", false, err

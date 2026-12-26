@@ -1,6 +1,7 @@
-// Package hostwire provides zero-SQLite, zero-net/http host wire protocols,
-// binary snapshot codecs, and deterministic classifiers shared by evertrace-hook,
-// evertrace-mcp, and host adapters.
+// Package hostwire provides zero-SQLite, zero-net/http host-neutral wire
+// protocols, binary snapshot codecs, workspace/MCP binding canonicalization,
+// strict source_time parsing, native hook envelopes, and shared recovery
+// classification primitives for evertrace-hook, evertrace-mcp, and host adapters.
 package hostwire
 
 import (
@@ -17,7 +18,6 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/canonical"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/jsonscan"
 	"golang.org/x/sys/unix"
 )
@@ -219,12 +219,12 @@ func (c RecallCueSnapshot) ComputeChecksum() Digest32 {
 
 // Validate verifies all field constraints and the ETC1 checksum of a cue.
 func (c RecallCueSnapshot) Validate() bool {
-	if !codex.ValidBoundedText(c.SessionID, maxRecallTextBytes) ||
-		!codex.ValidPrefixedUUIDv7(c.ExecutionLaneID, "lane") ||
-		!codex.ValidBoundedText(c.HostLaneKey, maxRecallTextBytes) ||
-		!codex.ValidBoundedText(c.AdapterManifestID, maxRecallTextBytes) ||
+	if !ValidBoundedText(c.SessionID, maxRecallTextBytes) ||
+		!ValidPrefixedUUIDv7(c.ExecutionLaneID, "lane") ||
+		!ValidBoundedText(c.HostLaneKey, maxRecallTextBytes) ||
+		!ValidBoundedText(c.AdapterManifestID, maxRecallTextBytes) ||
 		c.RuntimeGeneration == 0 ||
-		!codex.ValidPrefixedUUIDv7(c.PresentationAttemptID, "present") ||
+		!ValidPrefixedUUIDv7(c.PresentationAttemptID, "present") ||
 		c.ExpiresAtUs <= 0 {
 		return false
 	}
@@ -296,7 +296,7 @@ func ForDataDir(
 	limits SpoolLimits,
 	recovery RecoverySnapshotSettings,
 ) (*RuntimeSnapshot, error) {
-	if !codex.ValidLexicalAbsolutePath(dataDir) {
+	if !ValidLexicalAbsolutePath(dataDir) {
 		return nil, ErrSnapshotInvalid
 	}
 	cleanDataDir := filepath.Clean(dataDir)
@@ -332,15 +332,15 @@ func ForDataDir(
 // DataDir validates the snapshot's internal path layout and returns its data_dir.
 func (s *RuntimeSnapshot) DataDir() (string, error) {
 	if s == nil ||
-		!codex.ValidLexicalAbsolutePath(s.DeviceKeyDir) ||
-		!codex.ValidLexicalAbsolutePath(s.CasDir) ||
-		!codex.ValidLexicalAbsolutePath(s.SpoolDir) ||
-		!codex.ValidLexicalAbsolutePath(s.RecoverySocketPath) {
+		!ValidLexicalAbsolutePath(s.DeviceKeyDir) ||
+		!ValidLexicalAbsolutePath(s.CasDir) ||
+		!ValidLexicalAbsolutePath(s.SpoolDir) ||
+		!ValidLexicalAbsolutePath(s.RecoverySocketPath) {
 		return "", ErrSnapshotInvalid
 	}
 	cleanSpool := filepath.Clean(s.SpoolDir)
 	dataDir := filepath.Dir(cleanSpool)
-	if !codex.ValidLexicalAbsolutePath(dataDir) ||
+	if !ValidLexicalAbsolutePath(dataDir) ||
 		filepath.Clean(s.DeviceKeyDir) != filepath.Join(dataDir, "keys") ||
 		filepath.Clean(s.CasDir) != filepath.Join(dataDir, "cas") ||
 		cleanSpool != filepath.Join(dataDir, "spool") ||
@@ -426,7 +426,7 @@ func (s *RuntimeSnapshot) Validate() error {
 	if (s.RecoveryGate == RecoveryGateActive) != (s.RecoveryAdapterManifestID != "") {
 		return ErrSnapshotInvalid
 	}
-	if s.RecoveryAdapterManifestID != "" && !codex.ValidBoundedText(s.RecoveryAdapterManifestID, maxManifestIDBytes) {
+	if s.RecoveryAdapterManifestID != "" && !ValidBoundedText(s.RecoveryAdapterManifestID, maxManifestIDBytes) {
 		return ErrSnapshotInvalid
 	}
 	if s.RecallCueGate != RecallCueGateDisabled && s.RecallCueGate != RecallCueGateActive {
@@ -435,7 +435,7 @@ func (s *RuntimeSnapshot) Validate() error {
 	if (s.RecallCueGate == RecallCueGateActive) != (s.RecallCueAdapterManifestID != "") {
 		return ErrSnapshotInvalid
 	}
-	if s.RecallCueAdapterManifestID != "" && !codex.ValidBoundedText(s.RecallCueAdapterManifestID, maxManifestIDBytes) {
+	if s.RecallCueAdapterManifestID != "" && !ValidBoundedText(s.RecallCueAdapterManifestID, maxManifestIDBytes) {
 		return ErrSnapshotInvalid
 	}
 	if len(s.RecallCues) > maxRecallCues {

@@ -21,7 +21,6 @@ import (
 	"evertrace/internal/governance"
 	"evertrace/internal/hostwire"
 	hwagy "evertrace/internal/hostwire/agy"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/importer"
 	"evertrace/internal/ipc"
 	"evertrace/internal/llm"
@@ -860,7 +859,7 @@ func (d *Daemon) handleRecoveryBarrier(
 		worktreeID   model.WorktreeID
 		worktreeRoot string
 		manifestID   string
-		destrClass   = hwcodex.ClassUnclassifiedToolMutation
+		destrClass   = hostwire.ClassUnclassifiedToolMutation
 		cmdDigest    = loc.SpoolRecordID
 	)
 	if snap != nil {
@@ -876,7 +875,7 @@ func (d *Daemon) handleRecoveryBarrier(
 				manifestID = meta.AdapterManifestID
 			}
 			if meta.DestructiveClass != "" {
-				destrClass = hwcodex.DestructiveClass(meta.DestructiveClass)
+				destrClass = hostwire.DestructiveClass(meta.DestructiveClass)
 			}
 			if meta.CommandDigest != "" {
 				cmdDigest = meta.CommandDigest
@@ -1189,7 +1188,7 @@ const (
 var errBarrierSymlinkLoop = errors.New("recovery barrier symlink hop limit exceeded")
 
 func canonicalizeExistingBarrierPath(rawPath string) (string, error) {
-	if !hwcodex.ValidLexicalAbsolutePath(rawPath) {
+	if !hostwire.ValidLexicalAbsolutePath(rawPath) {
 		return "", errors.New("invalid barrier target path")
 	}
 	parts := splitBarrierPathParts(rawPath)
@@ -1263,7 +1262,7 @@ func matchDeepestAdmittedWorktree(
 		tied  bool
 	)
 	for _, wt := range worktrees {
-		if !hwcodex.PathHasPrefix(canonPath, wt.root) {
+		if !hostwire.PathHasPrefix(canonPath, wt.root) {
 			continue
 		}
 		switch {
@@ -1286,7 +1285,7 @@ func isStrictAncestorOfAdmittedWorktree(
 	worktrees []admittedWorktreeEntry,
 ) bool {
 	for _, wt := range worktrees {
-		if wt.root != canonPath && hwcodex.PathHasPrefix(wt.root, canonPath) {
+		if wt.root != canonPath && hostwire.PathHasPrefix(wt.root, canonPath) {
 			return true
 		}
 	}
@@ -1386,7 +1385,7 @@ func resolveProtectedBarrierTargets(
 				"recovery target path could not be safely canonicalized",
 			)
 		}
-		if canon == canonRoot || !hwcodex.PathHasPrefix(canon, canonRoot) {
+		if canon == canonRoot || !hostwire.PathHasPrefix(canon, canonRoot) {
 			continue
 		}
 		if _, dup := seen[canon]; dup {

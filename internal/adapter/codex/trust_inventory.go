@@ -17,7 +17,7 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/adapter"
-	hwcodex "evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
@@ -53,8 +53,8 @@ var (
 
 // ParseRepositoryTrust delegates to repo.ParseCodexRepositoryTrust.
 func ParseRepositoryTrust(configBytes []byte, canonicalRepoPath string) (model.TrustState, error) {
-	if canonicalRepoPath == "" || len(canonicalRepoPath) > hwcodex.MaxPathBytes ||
-		!hwcodex.ValidLexicalAbsolutePath(canonicalRepoPath) {
+	if canonicalRepoPath == "" || len(canonicalRepoPath) > hostwire.MaxPathBytes ||
+		!hostwire.ValidLexicalAbsolutePath(canonicalRepoPath) {
 		return model.TrustUnknown, ErrTrustInvalidPath
 	}
 	state, err := repo.ParseCodexRepositoryTrust(configBytes, canonicalRepoPath)
@@ -196,7 +196,7 @@ func (*Adapter) ReadTrust(ctx context.Context, roots adapter.TrustRoots) (model.
 		ctx = context.Background()
 	}
 	canonicalRepo := roots.WorkspacePath
-	if canonicalRepo == "" || !hwcodex.ValidLexicalAbsolutePath(canonicalRepo) {
+	if canonicalRepo == "" || !hostwire.ValidLexicalAbsolutePath(canonicalRepo) {
 		return model.TrustEvidence{
 			State:    model.TrustUnknown,
 			HostKind: string(adapter.HostCodex),
@@ -213,7 +213,7 @@ func (*Adapter) ReadTrust(ctx context.Context, roots adapter.TrustRoots) (model.
 		HostKind:                string(adapter.HostCodex),
 		PolicySourceKind:        "codex_project_policy",
 	}
-	if codexHome == "" || !hwcodex.ValidLexicalAbsolutePath(codexHome) {
+	if codexHome == "" || !hostwire.ValidLexicalAbsolutePath(codexHome) {
 		return unknown, nil
 	}
 
@@ -499,7 +499,7 @@ func ParseSourceSelection(data []byte, requestedProfile string) (FiniteSourceSel
 				var rule SkillSelectionRule
 				switch {
 				case hasPath && !hasName:
-					if !hwcodex.ValidLexicalAbsolutePath(pathVal) {
+					if !hostwire.ValidLexicalAbsolutePath(pathVal) {
 						return FiniteSourceSelection{}, ErrInventoryParse
 					}
 					rule = SkillSelectionRule{Kind: SkillSelectorPath, Value: pathVal, Enabled: en}
@@ -523,7 +523,7 @@ func ParseSourceSelection(data []byte, requestedProfile string) (FiniteSourceSel
 	userInstr := ""
 	if rawInstr, ok := get("model_instructions_file"); ok {
 		s, ok := rawInstr.(string)
-		if !ok || !hwcodex.ValidLexicalAbsolutePath(s) {
+		if !ok || !hostwire.ValidLexicalAbsolutePath(s) {
 			return FiniteSourceSelection{}, ErrInventoryParse
 		}
 		userInstr = s
@@ -696,11 +696,11 @@ func (*Adapter) PlanInventory(
 	if req.DynamicCLIFlag {
 		return plan, nil
 	}
-	if !hwcodex.ValidLexicalAbsolutePath(req.HomeDir) ||
-		!hwcodex.ValidLexicalAbsolutePath(req.HostConfigDir) ||
-		!hwcodex.ValidLexicalAbsolutePath(req.WorktreeRoot) ||
-		!hwcodex.ValidLexicalAbsolutePath(req.Cwd) ||
-		!hwcodex.PathHasPrefix(req.Cwd, req.WorktreeRoot) {
+	if !hostwire.ValidLexicalAbsolutePath(req.HomeDir) ||
+		!hostwire.ValidLexicalAbsolutePath(req.HostConfigDir) ||
+		!hostwire.ValidLexicalAbsolutePath(req.WorktreeRoot) ||
+		!hostwire.ValidLexicalAbsolutePath(req.Cwd) ||
+		!hostwire.PathHasPrefix(req.Cwd, req.WorktreeRoot) {
 		return plan, ErrInventoryParse
 	}
 
@@ -802,7 +802,7 @@ func (*Adapter) PlanInventory(
 	// Order repository directories top-down from boundary to cwd.
 	var repoDirs []string
 	for i := len(ancestors) - 1; i >= 0; i-- {
-		if hwcodex.PathHasPrefix(ancestors[i], boundary) {
+		if hostwire.PathHasPrefix(ancestors[i], boundary) {
 			repoDirs = append(repoDirs, ancestors[i])
 		}
 	}
@@ -1094,7 +1094,7 @@ func collectAncestors(cwd, worktreeRoot string) []string {
 	var out []string
 	cur := cwd
 	for {
-		if !hwcodex.PathHasPrefix(cur, worktreeRoot) {
+		if !hostwire.PathHasPrefix(cur, worktreeRoot) {
 			break
 		}
 		out = append(out, cur)

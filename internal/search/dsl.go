@@ -6,7 +6,7 @@ import (
 	"unicode"
 
 	"evertrace/internal/config"
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 )
 
@@ -543,7 +543,7 @@ func ParseExplicitTemporalQuery(input string, targets []string) (*ExplicitTempor
 	operand := wordAt(3)
 
 	parseTS := func(val string) (int64, error) {
-		us, ok := codex.SourceTimeUs(val)
+		us, ok := hostwire.SourceTimeUs(val)
 		if !ok || us < 0 {
 			return 0, ErrInvalidQuery
 		}

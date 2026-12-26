@@ -19,7 +19,6 @@ import (
 	"unicode/utf8"
 
 	"evertrace/internal/hostwire"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/security"
 
 	"golang.org/x/sys/unix"
@@ -110,7 +109,7 @@ func validateExecAncestors(path string) (uint32, unix.Stat_t, error) {
 // existing ancestors are real non-symlink directories, and if dir itself exists
 // it is owned by euid with mode&0o022 == 0.
 func ValidateOptionalUserDir(dir string) error {
-	normalized, ok := hwcodex.NormalizeLexicalAbsolute(dir)
+	normalized, ok := hostwire.NormalizeLexicalAbsolute(dir)
 	if !ok {
 		return ErrInstallInvalidType
 	}
@@ -284,7 +283,7 @@ func ParseHookCommand(command, dataRoot string) (string, error) {
 	}
 	quoted, ok := strings.CutSuffix(command, " --runtime-snapshot "+qRawSnap)
 	if !ok {
-		normRoot, okNorm := hwcodex.NormalizeLexicalAbsolute(dataRoot)
+		normRoot, okNorm := hostwire.NormalizeLexicalAbsolute(dataRoot)
 		if !okNorm {
 			return "", ErrInstallInvalidType
 		}
@@ -301,7 +300,7 @@ func ParseHookCommand(command, dataRoot string) (string, error) {
 		return "", ErrInstallInvalidType
 	}
 	rawHook := strings.ReplaceAll(quoted[1:len(quoted)-1], `'\''`, "'")
-	normHook, ok := hwcodex.NormalizeLexicalAbsolute(rawHook)
+	normHook, ok := hostwire.NormalizeLexicalAbsolute(rawHook)
 	if !ok {
 		return "", ErrInstallInvalidType
 	}
@@ -314,12 +313,12 @@ func ParseHookCommand(command, dataRoot string) (string, error) {
 
 // FormatMCPLocatorArgs builds the canonical EverTrace MCP argv slice.
 func FormatMCPLocatorArgs(configPath, hostExecutable, hostConfig string) ([]string, error) {
-	if !hwcodex.ValidLexicalAbsolutePath(configPath) {
+	if !hostwire.ValidLexicalAbsolutePath(configPath) {
 		return nil, ErrInstallInvalidType
 	}
 	args := []string{"--config", configPath, "--mcp"}
 	if hostExecutable != "" || hostConfig != "" {
-		if !hwcodex.ValidLexicalAbsolutePath(hostExecutable) || !hwcodex.ValidLexicalAbsolutePath(hostConfig) {
+		if !hostwire.ValidLexicalAbsolutePath(hostExecutable) || !hostwire.ValidLexicalAbsolutePath(hostConfig) {
 			return nil, ErrInstallInvalidType
 		}
 		args = append(args, "--host-executable", hostExecutable, "--host-config", hostConfig)
@@ -340,7 +339,7 @@ func ParseMCPLocatorArgs(
 			_, ok := NormalizeLexicalAllowDot(p)
 			return ok
 		}
-		return hwcodex.ValidLexicalAbsolutePath(p)
+		return hostwire.ValidLexicalAbsolutePath(p)
 	}
 	switch len(args) {
 	case 3:
@@ -461,7 +460,7 @@ func MarshalPrettyJSON(v any) ([]byte, error) {
 // NormalizeLexicalAllowDot accepts absolute paths up to 4096 bytes with no
 // control chars and no `..` segments, collapsing redundant `/` and `.` segments.
 func NormalizeLexicalAllowDot(raw string) (string, bool) {
-	if raw == "" || len(raw) > hwcodex.MaxPathBytes || raw[0] != '/' || !utf8.ValidString(raw) {
+	if raw == "" || len(raw) > hostwire.MaxPathBytes || raw[0] != '/' || !utf8.ValidString(raw) {
 		return "", false
 	}
 	for _, r := range raw {
@@ -490,7 +489,7 @@ func NormalizeLexicalAllowDot(raw string) (string, bool) {
 // When allowDot is true, interior `.` segments are collapsed (Pi); otherwise
 // strict lexical absolute paths are required (AGY).
 func ResolveHomeDirFromEnv(home, envOverride, defaultRel string, allowDot bool) (string, error) {
-	normPath := hwcodex.NormalizeLexicalAbsolute
+	normPath := hostwire.NormalizeLexicalAbsolute
 	if allowDot {
 		normPath = NormalizeLexicalAllowDot
 	}
@@ -568,13 +567,13 @@ func ResolveHostHomes(lookupEnv func(string) (string, bool)) HostHomeRoots {
 
 	rawHome := get("HOME")
 	var out HostHomeRoots
-	if normHome, ok := hwcodex.NormalizeLexicalAbsolute(rawHome); ok {
+	if normHome, ok := hostwire.NormalizeLexicalAbsolute(rawHome); ok {
 		out.HomeDir = normHome
 	}
 
 	codexEnv := get("CODEX_HOME")
 	if codexEnv != "" {
-		if norm, ok := hwcodex.NormalizeLexicalAbsolute(codexEnv); ok {
+		if norm, ok := hostwire.NormalizeLexicalAbsolute(codexEnv); ok {
 			out.CodexHome = norm
 		} else {
 			out.CodexHomeErr = ErrInstallInvalidType

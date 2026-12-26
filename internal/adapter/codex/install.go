@@ -15,7 +15,6 @@ import (
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/hostwire"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/security"
 
 	"github.com/pelletier/go-toml/v2"
@@ -119,7 +118,7 @@ type templateMCPDoc struct {
 // RenderManagedWiring renders the canonical `# BEGIN/END EverTrace managed wiring v1`
 // TOML block from the embedded `mcp.v1.template.toml` and `hooks.v1.template.json`.
 func RenderManagedWiring(dataRoot, hookBin, mcpBin, configPath, hostExe, hostConfig string) ([]byte, error) {
-	if !hwcodex.ValidLexicalAbsolutePath(mcpBin) {
+	if !hostwire.ValidLexicalAbsolutePath(mcpBin) {
 		return nil, adapter.ErrInstallInvalidType
 	}
 	hookCmd, err := FormatHookCommand(hookBin, dataRoot)
@@ -1184,11 +1183,11 @@ func (*Adapter) HasRemovableManagedWiring(_, _, hostConfig string) bool {
 // config.toml (and optional existing hooks.json) file mutations without
 // modifying disk.
 func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (*adapter.InstallPlan, error) {
-	if !hwcodex.ValidLexicalAbsolutePath(paths.HostConfigDir) ||
-		!hwcodex.ValidLexicalAbsolutePath(paths.DataRoot) ||
-		!hwcodex.ValidLexicalAbsolutePath(paths.ConfigPath) ||
-		!hwcodex.ValidLexicalAbsolutePath(paths.HookBinary) ||
-		!hwcodex.ValidLexicalAbsolutePath(paths.McpBinary) {
+	if !hostwire.ValidLexicalAbsolutePath(paths.HostConfigDir) ||
+		!hostwire.ValidLexicalAbsolutePath(paths.DataRoot) ||
+		!hostwire.ValidLexicalAbsolutePath(paths.ConfigPath) ||
+		!hostwire.ValidLexicalAbsolutePath(paths.HookBinary) ||
+		!hostwire.ValidLexicalAbsolutePath(paths.McpBinary) {
 		return nil, adapter.ErrInstallInvalidType
 	}
 	hostConfig := filepath.Join(paths.HostConfigDir, "config.toml")
@@ -1250,7 +1249,7 @@ func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (
 
 	var replacement []byte
 	if !uninstall {
-		if paths.HostExecutable != "" && !hwcodex.ValidLexicalAbsolutePath(paths.HostExecutable) {
+		if paths.HostExecutable != "" && !hostwire.ValidLexicalAbsolutePath(paths.HostExecutable) {
 			return nil, adapter.ErrInstallInvalidType
 		}
 		hostExe := paths.HostExecutable

@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/agy"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/pi"
 	"evertrace/internal/hostwire/shelllex"
 )
@@ -124,7 +124,7 @@ func TestLazyShallowMergeVsEagerToolSummaryStripAndStopOutput(t *testing.T) {
 
 	// ToNativeToolUse preserves exact witness path (transcript_full.jsonl) while CanonicalTranscriptPath yields transcript.jsonl.
 	native, ok := event.ToNativeToolUse()
-	if !ok || native.HostKind != codex.HostAgy || native.TurnID != "step-3" {
+	if !ok || native.HostKind != hostwire.HostAgy || native.TurnID != "step-3" {
 		t.Fatalf("ToNativeToolUse = (%+v, %v)", native, ok)
 	}
 	if native.TranscriptPath == nil || !strings.HasSuffix(*native.TranscriptPath, "/transcript_full.jsonl") {
@@ -295,7 +295,8 @@ func TestAgyZeroDOMFallbackAndRecoveryRules(t *testing.T) {
 			"args": map[string]any{"CommandLine": "git reset --hard HEAD", "Cwd": "/work/repo-b"},
 		},
 	})
-	if res := agy.ClassifyPretoolCandidate(string(crossCmd), "/work/repo-a"); res.DetectionStatus != codex.DetectionMatched || res.DestructiveClass != codex.ClassGitResetHard {
+	if res := agy.ClassifyPretoolCandidate(string(crossCmd), "/work/repo-a"); res.DetectionStatus != hostwire.DetectionMatched ||
+		res.DestructiveClass != hostwire.ClassGitResetHard {
 		t.Fatalf("cross run_command = %+v", res)
 	}
 	if got := agy.CheckRunCommandBudget(string(crossCmd)); got != pi.BashInputClassifiable {
@@ -317,11 +318,11 @@ func TestAgyZeroDOMFallbackAndRecoveryRules(t *testing.T) {
 
 	// Cross-worktree edit_file / write_file classification & Probe vs NotAdmitted.
 	crossB := agy.ClassifyMutationTool("edit_file", "/work/repo-a", "/work/repo-b/src/lib.rs", "/work/repo-b")
-	if crossB.DetectionStatus != codex.DetectionMatched || crossB.TargetWorktree != "/work/repo-b" {
+	if crossB.DetectionStatus != hostwire.DetectionMatched || crossB.TargetWorktree != "/work/repo-b" {
 		t.Fatalf("crossB = %+v", crossB)
 	}
 	wrongWT := agy.ClassifyMutationTool("edit_file", "/work/repo-a", "/work/repo-b/src/lib.rs", "/work/repo-a")
-	if wrongWT.DetectionStatus != codex.DetectionUnknown {
+	if wrongWT.DetectionStatus != hostwire.DetectionUnknown {
 		t.Fatalf("wrongWT = %+v, want Unknown", wrongWT)
 	}
 
@@ -363,7 +364,7 @@ func (r *repeatByteReader) Read(p []byte) (int, error) {
 }
 
 func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
-	bigPad := strings.Repeat("Z", codex.MaxCaptureHookInput+512*1024)
+	bigPad := strings.Repeat("Z", hostwire.MaxCaptureHookInput+512*1024)
 
 	// 1. Oversized PostToolUse with >1 MiB toolCall before hookEventName/result -> PostToolUse -> {}.
 	postLate := fmt.Sprintf(
@@ -371,11 +372,11 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 			`"hookEventName":"PostToolUse","result":"ok","conversationId":%q,"cwd":"/work"}`,
 		bigPad, testConvID,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLate), codex.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLate), hostwire.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
 		t.Fatalf("DetectEventNameReader(postLate) = (%q, %v), want (PostToolUse, true)", ev, ok)
 	}
 	for _, active := range []bool{true, false} {
-		out, ok := agy.RenderFallbackOutputReader(active, strings.NewReader(postLate), codex.MaxOversizedScanBytes, true)
+		out, ok := agy.RenderFallbackOutputReader(active, strings.NewReader(postLate), hostwire.MaxOversizedScanBytes, true)
 		if !ok || string(out) != `{}` {
 			t.Fatalf("RenderFallbackOutputReader(postLate, active=%v) = (%q, %v), want {}", active, out, ok)
 		}
@@ -386,14 +387,14 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 		`{"toolCall":{"id":"c1","name":"write_file","args":{"Content":%q}},"result":"ok"}`,
 		bigPad,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLateResultNoEvent), codex.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLateResultNoEvent), hostwire.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
 		t.Fatalf("DetectEventNameReader(postLateResultNoEvent) = (%q, %v), want PostToolUse", ev, ok)
 	}
 	postLateErrorNoEvent := fmt.Sprintf(
 		`{"toolCall":{"id":"c1","name":"write_file","args":{"Content":%q}},"error":"boom"}`,
 		bigPad,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLateErrorNoEvent), codex.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLateErrorNoEvent), hostwire.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
 		t.Fatalf("DetectEventNameReader(postLateErrorNoEvent) = (%q, %v), want PostToolUse", ev, ok)
 	}
 
@@ -403,7 +404,7 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 		bigPad, testConvID,
 	)
 	for _, active := range []bool{true, false} {
-		out, ok := agy.RenderFallbackOutputReader(active, strings.NewReader(stopLate), codex.MaxOversizedScanBytes, true)
+		out, ok := agy.RenderFallbackOutputReader(active, strings.NewReader(stopLate), hostwire.MaxOversizedScanBytes, true)
 		if !ok || string(out) != `{"decision":""}` {
 			t.Fatalf("RenderFallbackOutputReader(stopLate, active=%v) = (%q, %v), want stop json", active, out, ok)
 		}
@@ -415,11 +416,11 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 			`"toolCall":{"id":"c1","name":"write_file","args":{}}}`,
 		bigPad, testConvID,
 	)
-	if out, ok := agy.RenderFallbackOutputReader(true, strings.NewReader(preLate), codex.MaxOversizedScanBytes, true); !ok ||
+	if out, ok := agy.RenderFallbackOutputReader(true, strings.NewReader(preLate), hostwire.MaxOversizedScanBytes, true); !ok ||
 		!bytes.Contains(out, []byte(`"decision":"deny"`)) || !bytes.Contains(out, []byte(agy.OversizedDenyReason)) {
 		t.Fatalf("RenderFallbackOutputReader(preLate, active) = (%q, %v), want deny", out, ok)
 	}
-	if out, ok := agy.RenderFallbackOutputReader(false, strings.NewReader(preLate), codex.MaxOversizedScanBytes, true); !ok ||
+	if out, ok := agy.RenderFallbackOutputReader(false, strings.NewReader(preLate), hostwire.MaxOversizedScanBytes, true); !ok ||
 		string(out) != `{"decision":"allow"}` {
 		t.Fatalf("RenderFallbackOutputReader(preLate, disabled) = (%q, %v), want allow", out, ok)
 	}
@@ -429,7 +430,7 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 		`{"hookEventName":"PreToolUse","toolCall":{"id":"c1","name":"write_file","args":{"x":%q}},"hookEventName":"PostToolUse"}`,
 		bigPad,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(dupPrePost), codex.MaxOversizedScanBytes, true); !ok || ev != "PreToolUse" {
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(dupPrePost), hostwire.MaxOversizedScanBytes, true); !ok || ev != "PreToolUse" {
 		t.Fatalf("DetectEventNameReader(dupPrePost) = (%q, %v), want PreToolUse", ev, ok)
 	}
 
@@ -439,7 +440,7 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 			`"tool_input":{"pad":%q,"hookEventName":"PostToolUse"},"tool_name":"mcp__evertrace__evertrace","error":"x"}`,
 		bigPad,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(foreignOversized), codex.MaxOversizedScanBytes, true); ok {
+	if ev, ok := agy.DetectEventNameReader(strings.NewReader(foreignOversized), hostwire.MaxOversizedScanBytes, true); ok {
 		t.Fatalf("foreign oversized payload falsely detected as AGY %q", ev)
 	}
 
@@ -483,17 +484,17 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			huge := &repeatByteReader{b: 'A', remaining: 100 << 20}
 			r := io.MultiReader(strings.NewReader(tc.prefix), huge, strings.NewReader(tc.suffix))
-			ev, ok := agy.DetectEventNameReader(r, codex.MaxOversizedScanBytes, true)
+			ev, ok := agy.DetectEventNameReader(r, hostwire.MaxOversizedScanBytes, true)
 			if !ok || ev != tc.wantEvent {
 				t.Fatalf("DetectEventNameReader(%s) = (%q, %v), want %q", tc.name, ev, ok, tc.wantEvent)
 			}
-			if huge.readTotal > codex.MaxOversizedScanBytes {
-				t.Fatalf("DetectEventNameReader(%s) read %d bytes, exceeding cap %d", tc.name, huge.readTotal, codex.MaxOversizedScanBytes)
+			if huge.readTotal > hostwire.MaxOversizedScanBytes {
+				t.Fatalf("DetectEventNameReader(%s) read %d bytes, exceeding cap %d", tc.name, huge.readTotal, hostwire.MaxOversizedScanBytes)
 			}
 
 			huge2 := &repeatByteReader{b: 'A', remaining: 100 << 20}
 			r2 := io.MultiReader(strings.NewReader(tc.prefix), huge2, strings.NewReader(tc.suffix))
-			out, ok := agy.RenderFallbackOutputReader(tc.active, r2, codex.MaxOversizedScanBytes, true)
+			out, ok := agy.RenderFallbackOutputReader(tc.active, r2, hostwire.MaxOversizedScanBytes, true)
 			if !ok {
 				t.Fatalf("RenderFallbackOutputReader(%s) returned ok=false", tc.name)
 			}
@@ -504,8 +505,8 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 			} else if !strings.Contains(string(out), tc.wantOutSubstr) {
 				t.Fatalf("RenderFallbackOutputReader(%s) = %q, want substring %q", tc.name, out, tc.wantOutSubstr)
 			}
-			if huge2.readTotal > codex.MaxOversizedScanBytes {
-				t.Fatalf("RenderFallbackOutputReader(%s) read %d bytes, exceeding cap %d", tc.name, huge2.readTotal, codex.MaxOversizedScanBytes)
+			if huge2.readTotal > hostwire.MaxOversizedScanBytes {
+				t.Fatalf("RenderFallbackOutputReader(%s) read %d bytes, exceeding cap %d", tc.name, huge2.readTotal, hostwire.MaxOversizedScanBytes)
 			}
 		})
 	}

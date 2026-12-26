@@ -20,7 +20,7 @@ import (
 
 	"evertrace/internal/buildinfo"
 	"evertrace/internal/codec"
-	hwcodex "evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/ipc"
 	"evertrace/internal/mcp"
 	"evertrace/internal/model"
@@ -1452,7 +1452,7 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 				"input":     input,
 				"refs":      []string{},
 			},
-			"tool_name":       hwcodex.EvertraceToolName,
+			"tool_name":       hostwire.EvertraceToolName,
 			"tool_use_id":     toolUseID,
 			"transcript_path": nil,
 			"turn_id":         "turn-real-1",

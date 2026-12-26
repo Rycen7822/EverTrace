@@ -7,8 +7,8 @@ import (
 	"strings"
 
 	"evertrace/internal/adapter"
+	"evertrace/internal/hostwire"
 	hwagy "evertrace/internal/hostwire/agy"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/security"
 )
 
@@ -285,7 +285,7 @@ func (a *Adapter) ReadHeader(
 	if err != nil {
 		return adapter.SessionCandidate{}, err
 	}
-	ts, ok := codex.RecordSourceTimeField(firstLine, "created_at")
+	ts, ok := hostwire.RecordSourceTimeField(firstLine, "created_at")
 	if !ok {
 		return adapter.SessionCandidate{}, ErrInvalidSessionMetadata
 	}

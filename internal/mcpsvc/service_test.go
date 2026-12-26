@@ -19,7 +19,6 @@ import (
 	"evertrace/internal/config"
 	"evertrace/internal/governance"
 	"evertrace/internal/hostwire"
-	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/ipc"
 	"evertrace/internal/mcp"
 	"evertrace/internal/model"
@@ -652,7 +651,7 @@ func TestScopeResolutionExactChainAgyIsolationAndShardOverride(t *testing.T) {
 		ToolUseID:                "call-a",
 		BoundCwd:                 strPtr(filepath.Join(env.repoAPath, "subdir")),
 		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "alpha_exclusive_fact_token"},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatalf("HandleIssueMcpBinding A: %v", err)
@@ -681,7 +680,7 @@ func TestScopeResolutionExactChainAgyIsolationAndShardOverride(t *testing.T) {
 		ToolUseID:                "call-b",
 		BoundCwd:                 strPtr(filepath.Join(env.repoBPath, "pkg")),
 		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "beta_exclusive_fact_token"},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatalf("HandleIssueMcpBinding B: %v", err)
@@ -750,8 +749,8 @@ func TestScopeResolutionExactChainAgyIsolationAndShardOverride(t *testing.T) {
 	err = env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		// Without agent_id: 2 active lanes -> exact_anchor fails -> falls back to cwdAnchor (taskID==nil).
 		ambigScope := ResolvedScope{
-			Workspace: codex.PublicWorkspace{Kind: codex.WorkspaceActive},
-			Anchor:    &codex.BindingAnchor{SessionID: "sess-exact", TurnID: "t1", ToolUseID: "u1"},
+			Workspace: hostwire.PublicWorkspace{Kind: hostwire.WorkspaceActive},
+			Anchor:    &hostwire.BindingAnchor{SessionID: "sess-exact", TurnID: "t1", ToolUseID: "u1"},
 			Mechanism: ScopeExactClaim,
 		}
 		aAmbig, err := ResolveQueryAnchor(rx, ambigScope, pluginCwd, false)
@@ -760,8 +759,8 @@ func TestScopeResolutionExactChainAgyIsolationAndShardOverride(t *testing.T) {
 		}
 		// With matching agent_id + explicit Repo B shard override: keeps task/episode, overrides shard to Repo B!
 		exactOverride := ResolvedScope{
-			Workspace: codex.PublicWorkspace{Kind: codex.WorkspaceRepository, Value: env.repoB.String()},
-			Anchor:    &codex.BindingAnchor{SessionID: "sess-exact", TurnID: "t1", ToolUseID: "u1", AgentID: strPtr("agent-primary")},
+			Workspace: hostwire.PublicWorkspace{Kind: hostwire.WorkspaceRepository, Value: env.repoB.String()},
+			Anchor:    &hostwire.BindingAnchor{SessionID: "sess-exact", TurnID: "t1", ToolUseID: "u1", AgentID: strPtr("agent-primary")},
 			Mechanism: ScopeExactClaim,
 		}
 		aOver, err := ResolveQueryAnchor(rx, exactOverride, pluginCwd, false)
@@ -944,7 +943,7 @@ func TestSearchTrackedProcedureAndPostStdoutMcpReturnedAlignment(t *testing.T) {
 		ToolUseID:                "tool-proc",
 		AgentID:                  strPtr("codex"),
 		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "deploy_runbook_canary"},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatalf("HandleIssueMcpBinding: %v", err)
@@ -1031,7 +1030,7 @@ func TestSearchTrackedProcedureAndPostStdoutMcpReturnedAlignment(t *testing.T) {
 		ToolUseID:                "tool-zero",
 		AgentID:                  strPtr("codex"),
 		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "zero_budget_canary"},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatalf("HandleIssueMcpBinding zero budget: %v", err)
@@ -1262,7 +1261,7 @@ func TestSearchDueRecallCueEndToEnd(t *testing.T) {
 		ToolUseID:                "tool-due",
 		AgentID:                  strPtr("codex"),
 		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "@due"},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatalf("HandleIssueMcpBinding @due: %v", err)
@@ -1291,7 +1290,7 @@ func TestSearchDueRecallCueEndToEnd(t *testing.T) {
 		ToolUseID:                "tool-due-2",
 		AgentID:                  strPtr("codex"),
 		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "@due"},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1409,7 +1408,7 @@ func TestAddRepoScopedBarePathSecretRedactionAndWorkAnnotation(t *testing.T) {
 			Workspace: env.repoAPath, // bare /abs/path!
 			Input:     addInput,
 		},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatalf("HandleIssueMcpBinding bare path add: %v", err)
@@ -1517,7 +1516,7 @@ func TestAddRepoScopedBarePathSecretRedactionAndWorkAnnotation(t *testing.T) {
 			Input:     string(waPayload),
 			Refs:      []string{hostObsID.String()},
 		},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatalf("HandleIssueMcpBinding wa: %v", err)
@@ -1665,7 +1664,7 @@ func TestConcurrentMcpServiceRaceStress(t *testing.T) {
 					ToolUseID:                "tool-" + string(rune('0'+j)),
 					BoundCwd:                 strPtr(env.repoAPath),
 					OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "concurrent_race_memory_signal"},
-					LauncherProtocolRevision: codex.BindingProtocolRevision,
+					LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 				}, nil)
 				if err != nil {
 					t.Errorf("issue race: %v", err)
@@ -1768,7 +1767,7 @@ func TestObservedHostReportPolicyNormativePartitionAndStrictEnvelope(t *testing.
 		TurnID:                   "turn-1",
 		ToolUseID:                "tool-1",
 		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: env.repoBPath, Input: "anything"},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, &ObservedHostReport{
 		HostKind:      "codex",
 		ObservedRoots: repo.ObservedTrustRoots{CodexConfigRoots: []string{untrustedCodexDir}},
@@ -1858,8 +1857,8 @@ func TestObservedHostReportPolicyNormativePartitionAndStrictEnvelope(t *testing.
 	}
 	if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		closedScope := ResolvedScope{
-			Workspace: codex.PublicWorkspace{Kind: codex.WorkspaceActive},
-			Anchor:    &codex.BindingAnchor{SessionID: chain.sessionID, TurnID: "t1", ToolUseID: "u1", AgentID: strPtr("codex")},
+			Workspace: hostwire.PublicWorkspace{Kind: hostwire.WorkspaceActive},
+			Anchor:    &hostwire.BindingAnchor{SessionID: chain.sessionID, TurnID: "t1", ToolUseID: "u1", AgentID: strPtr("codex")},
 			Mechanism: ScopeExactClaim,
 		}
 		anc, err := ResolveQueryAnchor(rx, closedScope, filepath.Join(t.TempDir(), "outside"), false)
@@ -2027,7 +2026,7 @@ func TestEndToEndStdioFlushMcpReturnedAndBrokenPipe(t *testing.T) {
 		ToolUseID:                "tool-broken",
 		AgentID:                  strPtr("codex"),
 		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "e2e_stdio_flush_canary"},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -2069,7 +2068,7 @@ func TestEndToEndStdioFlushMcpReturnedAndBrokenPipe(t *testing.T) {
 		ToolUseID:                "tool-ok",
 		AgentID:                  strPtr("codex"),
 		OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "e2e_stdio_flush_canary"},
-		LauncherProtocolRevision: codex.BindingProtocolRevision,
+		LauncherProtocolRevision: hostwire.BindingProtocolRevision,
 	}, nil)
 	if err != nil {
 		t.Fatal(err)

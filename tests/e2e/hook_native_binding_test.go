@@ -17,7 +17,6 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/hostwire"
-	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/ipc"
 	"evertrace/internal/model"
 	"evertrace/internal/sqliteutil"
@@ -111,7 +110,7 @@ func TestHookNativeStableLauncherPreToolUseUDSIssueAndExactRewrite(t *testing.T)
 	harness := testkit.NewHookHarness(t, env)
 	native := fmt.Sprintf(
 		`{"agent_id":"agent-native","cwd":"/workspace/project","hook_event_name":"PreToolUse","model":"gpt-5","permission_mode":"default","session_id":"session-native","tool_input":{"action":"search","workspace":"@active","input":"needle","refs":["atom:a"]},"tool_name":%q,"tool_use_id":"tool-native","transcript_path":null,"turn_id":"turn-native"}`,
-		hwcodex.EvertraceToolName,
+		hostwire.EvertraceToolName,
 	)
 
 	res := harness.Invoke(context.Background(), []byte(native))
@@ -134,7 +133,7 @@ func TestHookNativeStableLauncherPreToolUseUDSIssueAndExactRewrite(t *testing.T)
 	_ = srv.Close()
 
 	for i, unchanged := range []string{
-		strings.Replace(native, hwcodex.EvertraceToolName, "mcp__other__evertrace", 1),
+		strings.Replace(native, hostwire.EvertraceToolName, "mcp__other__evertrace", 1),
 		native, // daemon offline -> silent pass-through
 		strings.Replace(native, "{", `{"unknown":true,`, 1),
 	} {
@@ -265,7 +264,7 @@ func TestHookNativePiHooksBindNestedCodemodeSkipRecallCueAndNotifyWithoutSpool(t
 
 	preEvertrace := fmt.Sprintf(
 		`{"host_kind":"pi","cwd":"/workspace/project","hook_event_name":"PreToolUse","model":"claude-sonnet-4-5","permission_mode":"default","session_id":%q,"tool_input":{"action":"search","workspace":"@active","input":"needle","refs":[]},"tool_name":%q,"tool_use_id":"call_1/0","transcript_path":%q,"turn_id":"turn-1"}`,
-		sessionID, hwcodex.EvertraceToolName, transcript,
+		sessionID, hostwire.EvertraceToolName, transcript,
 	)
 	wantBound := `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"action":"search","workspace":"@bound:v1:01234567890123456789012345678901","input":"needle","refs":[]}}}`
 	if out := invoke(preEvertrace); out != wantBound {
@@ -750,7 +749,7 @@ func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T)
 		{Event: "create_file", FilePath: lazySession, FileContent: headerLine},
 		{Event: "message_start", Payload: map[string]any{}},
 		{Event: "tool_call", Payload: map[string]any{
-			"toolName":   hwcodex.EvertraceToolName,
+			"toolName":   hostwire.EvertraceToolName,
 			"toolCallId": "pi-call-1",
 			"input": map[string]any{
 				"action":    "search",
@@ -771,7 +770,7 @@ func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T)
 		t.Fatalf("unmarshal mutated_input (%s): %v", string(runRes.Steps[4].MutatedInput), err)
 	}
 	boundWS, _ := mutated["workspace"].(string)
-	if !strings.HasPrefix(boundWS, hwcodex.BoundWorkspacePrefix) {
+	if !strings.HasPrefix(boundWS, hostwire.BoundWorkspacePrefix) {
 		t.Fatalf("expected Node Pi extension to rewrite workspace to @bound:v1:, got %q (mutated=%v)", boundWS, mutated)
 	}
 
@@ -873,8 +872,8 @@ func TestHookNativePiExtensionDeniesEvertraceMCPOnPermissionDecisionDenyAndOvers
 		manifest string
 		padBytes int
 	}{
-		{"disabled_1MiB_plus", hostwire.RecoveryGateDisabled, "", hwcodex.MaxCaptureHookInput + 1024},
-		{"active_2MiB_epipe", hostwire.RecoveryGateActive, "native-hook-v1-generation-1", 2 * hwcodex.MaxCaptureHookInput},
+		{"disabled_1MiB_plus", hostwire.RecoveryGateDisabled, "", hostwire.MaxCaptureHookInput + 1024},
+		{"active_2MiB_epipe", hostwire.RecoveryGateActive, "native-hook-v1-generation-1", 2 * hostwire.MaxCaptureHookInput},
 	} {
 		env.PublishSnapshot(t, testkit.SnapshotOptions{
 			Generation:                 1,
@@ -883,7 +882,7 @@ func TestHookNativePiExtensionDeniesEvertraceMCPOnPermissionDecisionDenyAndOvers
 			RecoveryPreflightTimeoutMs: 500,
 			RecallCueGate:              hostwire.RecallCueGateDisabled,
 		})
-		res := realRunner.RunToolCall(t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-"+tc.name, map[string]any{
+		res := realRunner.RunToolCall(t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-"+tc.name, map[string]any{
 			"action":    "search",
 			"workspace": "@active",
 			"input":     strings.Repeat("Z", tc.padBytes),
@@ -899,7 +898,7 @@ func TestHookNativePiExtensionDeniesEvertraceMCPOnPermissionDecisionDenyAndOvers
 
 	// 2. Normal-sized MCP call with real evertrace-hook while daemon is offline (empty stdout)
 	// remains fail-open (not blocked, workspace unchanged).
-	offlineRes := realRunner.RunToolCall(t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-offline", map[string]any{
+	offlineRes := realRunner.RunToolCall(t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-offline", map[string]any{
 		"action":    "search",
 		"workspace": "@active",
 		"input":     "needle",
@@ -934,7 +933,7 @@ exit 0
 	missingHook := filepath.Join(stubsDir, "hook-missing.sh")
 
 	denyRes := testkit.NewPiExtensionRunner(t, denyWithReason, env.SnapshotPath).RunToolCall(
-		t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-deny-reason", map[string]any{
+		t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-deny-reason", map[string]any{
 			"action": "search", "workspace": "@active", "input": "needle", "refs": []string{},
 		},
 	)
@@ -946,7 +945,7 @@ exit 0
 	}
 
 	denyDefRes := testkit.NewPiExtensionRunner(t, denyNoReason, env.SnapshotPath).RunToolCall(
-		t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-deny-default", map[string]any{
+		t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-deny-default", map[string]any{
 			"action": "search", "workspace": "@active", "input": "needle", "refs": []string{},
 		},
 	)
@@ -956,8 +955,8 @@ exit 0
 
 	// 4. Oversized (>1 MiB) MCP call still fails closed when hook executable is missing.
 	missingOverRes := testkit.NewPiExtensionRunner(t, missingHook, env.SnapshotPath).RunToolCall(
-		t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-missing-oversized", map[string]any{
-			"action": "search", "workspace": "@active", "input": strings.Repeat("Q", hwcodex.MaxCaptureHookInput+1024), "refs": []string{},
+		t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-missing-oversized", map[string]any{
+			"action": "search", "workspace": "@active", "input": strings.Repeat("Q", hostwire.MaxCaptureHookInput+1024), "refs": []string{},
 		},
 	)
 	if !missingOverRes.Blocked || !strings.Contains(missingOverRes.Reason, "exceeded size limit") {
@@ -966,7 +965,7 @@ exit 0
 
 	// 5. Allowed MCP call with updatedInput.workspace still rewrites workspace in-place.
 	allowRes := testkit.NewPiExtensionRunner(t, allowRewrite, env.SnapshotPath).RunToolCall(
-		t, ctxSpec, hwcodex.EvertraceToolName, "tc-mcp-allow-rewrite", map[string]any{
+		t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-allow-rewrite", map[string]any{
 			"action": "search", "workspace": "@active", "input": "needle", "refs": []string{},
 		},
 	)

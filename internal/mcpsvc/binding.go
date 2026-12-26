@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
@@ -156,8 +156,8 @@ func hostReportsEqual(a, b *ObservedHostReport) bool {
 
 // ResolvedScope is the verified output of McpBindingAuthority.Resolve.
 type ResolvedScope struct {
-	Workspace  codex.PublicWorkspace
-	Anchor     *codex.BindingAnchor
+	Workspace  hostwire.PublicWorkspace
+	Anchor     *hostwire.BindingAnchor
 	BoundCwd   *string
 	Mechanism  ScopeMechanism
 	HostReport *ObservedHostReport
@@ -205,9 +205,9 @@ func WithBindingClock(fn func() time.Time) BindingOption {
 }
 
 type mcpClaim struct {
-	anchor     codex.BindingAnchor
+	anchor     hostwire.BindingAnchor
 	boundCwd   *string
-	workspace  codex.PublicWorkspace
+	workspace  hostwire.PublicWorkspace
 	authTag    [32]byte
 	expiresAt  time.Time
 	hostReport *ObservedHostReport
@@ -305,7 +305,7 @@ func (a *McpBindingAuthority) IssueWithReport(issue BindingIssue, report *Observ
 	if a == nil || a.deviceKey == nil {
 		return BindingGrant{}, ErrScopeUnresolved
 	}
-	anchor := codex.BindingAnchor{
+	anchor := hostwire.BindingAnchor{
 		SessionID: issue.SessionID,
 		TurnID:    issue.TurnID,
 		ToolUseID: issue.ToolUseID,
@@ -314,24 +314,24 @@ func (a *McpBindingAuthority) IssueWithReport(issue BindingIssue, report *Observ
 	if err := anchor.Validate(); err != nil {
 		return BindingGrant{}, ErrScopeUnresolved
 	}
-	if issue.BoundCwd != nil && !codex.ValidLexicalAbsolutePath(*issue.BoundCwd) {
+	if issue.BoundCwd != nil && !hostwire.ValidLexicalAbsolutePath(*issue.BoundCwd) {
 		return BindingGrant{}, ErrScopeUnresolved
 	}
-	if issue.LauncherProtocolRevision != codex.BindingProtocolRevision {
+	if issue.LauncherProtocolRevision != hostwire.BindingProtocolRevision {
 		return BindingGrant{}, ErrScopeUnresolved
 	}
 
 	ws := issue.Workspace
 	if ws == "" {
-		ws = codex.DefaultWorkspace
+		ws = hostwire.DefaultWorkspace
 	}
-	orig := codex.CanonicalBindingCall{
+	orig := hostwire.CanonicalBindingCall{
 		Action:    issue.Action,
 		Workspace: ws,
 		Input:     issue.Input,
 		Refs:      slices.Clone(issue.Refs),
 	}
-	pubWS, err := codex.ParsePublicWorkspace(orig.Workspace)
+	pubWS, err := hostwire.ParsePublicWorkspace(orig.Workspace)
 	if err != nil {
 		return BindingGrant{}, ErrScopeUnresolved
 	}
@@ -361,7 +361,7 @@ func (a *McpBindingAuthority) IssueWithReport(issue BindingIssue, report *Observ
 		hostReport: cloneHostReport(report),
 	}
 	return BindingGrant{
-		BoundWorkspace: codex.BoundWorkspacePrefix + token,
+		BoundWorkspace: hostwire.BoundWorkspacePrefix + token,
 		ExpiresAtUS:    expiresAt.UnixMicro(),
 	}, nil
 }
@@ -369,15 +369,15 @@ func (a *McpBindingAuthority) IssueWithReport(issue BindingIssue, report *Observ
 // Resolve atomically consumes a `@bound:v1:<uuid7>` claim (verifying expiry and
 // HMAC over canonical workspace + ordered refs) or parses a public workspace selector.
 // Any failed claim verification still consumes the claim atomically to prevent replay.
-func (a *McpBindingAuthority) Resolve(call codex.CanonicalBindingCall) (ResolvedScope, error) {
+func (a *McpBindingAuthority) Resolve(call hostwire.CanonicalBindingCall) (ResolvedScope, error) {
 	if a == nil || a.deviceKey == nil {
 		return ResolvedScope{}, ErrScopeUnresolved
 	}
 	ws := call.Workspace
 	if ws == "" {
-		ws = codex.DefaultWorkspace
+		ws = hostwire.DefaultWorkspace
 	}
-	tw, err := codex.ParseTransportWorkspace(ws)
+	tw, err := hostwire.ParseTransportWorkspace(ws)
 	if err != nil {
 		return ResolvedScope{}, ErrScopeUnresolved
 	}
@@ -389,7 +389,7 @@ func (a *McpBindingAuthority) Resolve(call codex.CanonicalBindingCall) (Resolved
 	a.cleanLocked(now)
 
 	switch tw.Kind {
-	case codex.TransportBoundClaim:
+	case hostwire.TransportBoundClaim:
 		claim, ok := a.claims[tw.BoundToken]
 		// Always delete atomically BEFORE verifying expiry or HMAC so any tampered
 		// or replayed attempt consumes the single-use claim immediately.
@@ -397,7 +397,7 @@ func (a *McpBindingAuthority) Resolve(call codex.CanonicalBindingCall) (Resolved
 		if !ok || !claim.expiresAt.After(now) {
 			return ResolvedScope{}, ErrScopeUnresolved
 		}
-		orig := codex.CanonicalBindingCall{
+		orig := hostwire.CanonicalBindingCall{
 			Action:    call.Action,
 			Workspace: claim.workspace.Canonical(),
 			Input:     call.Input,
@@ -410,7 +410,7 @@ func (a *McpBindingAuthority) Resolve(call codex.CanonicalBindingCall) (Resolved
 		if !security.VerifyMCPCallAuthTag(canonicalBytes, a.deviceKey, claim.authTag) {
 			return ResolvedScope{}, ErrScopeUnresolved
 		}
-		anchorCopy := codex.BindingAnchor{
+		anchorCopy := hostwire.BindingAnchor{
 			SessionID: claim.anchor.SessionID,
 			TurnID:    claim.anchor.TurnID,
 			ToolUseID: claim.anchor.ToolUseID,
@@ -424,9 +424,9 @@ func (a *McpBindingAuthority) Resolve(call codex.CanonicalBindingCall) (Resolved
 			HostReport: cloneHostReport(claim.hostReport),
 		}, nil
 
-	case codex.TransportPublic:
+	case hostwire.TransportPublic:
 		mech := ScopeExplicit
-		if tw.Public.Kind == codex.WorkspaceActive {
+		if tw.Public.Kind == hostwire.WorkspaceActive {
 			mech = ScopeCwdOnly
 		}
 		return ResolvedScope{
@@ -442,7 +442,7 @@ func (a *McpBindingAuthority) Resolve(call codex.CanonicalBindingCall) (Resolved
 // PinClientCwd pins clientCwd to connectionID for ClientCwdTTL (30s).
 // A subsequent call on the same connection with a different clientCwd fails closed.
 func (a *McpBindingAuthority) PinClientCwd(connectionID, clientCwd string) error {
-	if a == nil || connectionID == "" || !codex.ValidLexicalAbsolutePath(clientCwd) {
+	if a == nil || connectionID == "" || !hostwire.ValidLexicalAbsolutePath(clientCwd) {
 		return ErrScopeUnresolved
 	}
 	a.mu.Lock()
@@ -472,7 +472,7 @@ func (a *McpBindingAuthority) PinClientCwd(connectionID, clientCwd string) error
 // RetainInventoryReport stores an ExactClaim's host observation inside an isolated
 // per-cwd slot for connectionID without altering the connection's pinned client_cwd.
 func (a *McpBindingAuthority) RetainInventoryReport(connectionID, effectiveCwd string, scope ResolvedScope) {
-	if a == nil || scope.Mechanism != ScopeExactClaim || !codex.ValidLexicalAbsolutePath(effectiveCwd) {
+	if a == nil || scope.Mechanism != ScopeExactClaim || !hostwire.ValidLexicalAbsolutePath(effectiveCwd) {
 		return
 	}
 	a.mu.Lock()
