@@ -72,7 +72,7 @@ cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
 
 `make build` 在 `bin/` 下产出四个零-CGO 静态链接 ELF 可执行文件：
 
-- `evertrace`：统一 CLI、诊断、管理、`--migrate-v2` 与 `--web` 入口（也支持 `--mcp`）；
+- `evertrace`：统一 CLI、诊断、管理与 `--web` 入口（也支持 `--mcp`）；
 - `evertrace-mcp`：专用零数据库 stdio MCP 传输程序，供受管宿主接线使用；
 - `evertraced`：常驻 daemon、唯一 SQLite 写者、后台调度器与按需 WebUI 宿主；
 - `evertrace-hook`：同步、零数据库的宿主 Hook 与恢复屏障入口。
@@ -98,7 +98,7 @@ cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
 - `cmd/`：四个可执行程序的薄入口（`evertrace`、`evertraced`、`evertrace-mcp`、`evertrace-hook`）；
 - `core/`：基础领域层（`buildinfo`、`canonical`、`codec`、`config`、`model`、`security`）；
 - `edge/`：零数据库、零 HTTP 瘦边缘层（`jsonscan`、`semver`、`shelllex`、`wire/{agy,codex,pi}`、`ipc`、`hook`、`mcpstdio`）；
-- `storage/`：SQLite 存储、SQ8 向量与离线迁移层（`sqlite`、`store`、`vector`、`migrate`）；
+- `storage/`：SQLite 存储与 SQ8 向量层（`sqlite`、`store`、`vector`）；
 - `hosts/`：宿主接入与工作区安全层（`repo`、`adapter/{agy,codex,pi}`、`ingest`、`importer`、`recovery`）；
 - `memory/`：记忆推导、动态演化与检索层（`llm`、`pipeline/{segment,synthesis,extract,distill,dream,textguard}`、`forgetting`、`procedure`、`recall`、`search`）；
 - `app/`：应用服务、调度、内嵌 WebUI、Daemon 与 CLI（`governance`、`ops`、`mcp`、`scheduler`、`web`、`daemon`、`cli`）；

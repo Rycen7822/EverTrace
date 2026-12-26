@@ -78,7 +78,7 @@ The local WebUI is built into `evertraced` using Go `net/http` and `embed.FS` te
 
 | Program | Purpose |
 |---|---|
-| `evertrace` | General CLI, diagnostics, administration, `--migrate-v2`, and `--web` launcher; also provides `--mcp`. |
+| `evertrace` | General CLI, diagnostics, administration, and `--web` launcher; also provides `--mcp`. |
 | `evertrace-mcp` | Dedicated zero-DB stdio MCP transport used by managed host wiring; accepts `--mcp` only. |
 | `evertraced` | Daemon, sole SQLite writer, background pipeline scheduler, and on-demand WebUI host. |
 | `evertrace-hook` | Synchronous, zero-DB host capture and recovery-barrier entry point. |
@@ -122,7 +122,7 @@ Use a non-sensitive test project first. Do not treat recovery bundles as your on
 - `cmd/` — thin entrypoints for the four executables (`evertrace`, `evertraced`, `evertrace-mcp`, `evertrace-hook`).
 - `core/` — zero-external-layer foundations (`buildinfo`, `canonical`, `codec`, `config`, `model`, `security`).
 - `edge/` — zero-DB, zero-HTTP thin edge (`jsonscan`, `semver`, `shelllex`, `wire/{agy,codex,pi}`, `ipc`, `hook`, `mcpstdio`).
-- `storage/` — SQLite wrapper, single-writer store, SQ8 vector index, and offline migrator (`sqlite`, `store`, `vector`, `migrate`).
+- `storage/` — SQLite wrapper, single-writer store, and SQ8 vector index (`sqlite`, `store`, `vector`).
 - `hosts/` — host adapters, Git identity/trust, ingestion, importing, and recovery barrier (`repo`, `adapter/{agy,codex,pi}`, `ingest`, `importer`, `recovery`).
 - `memory/` — LLM client, 5-stage derivation pipeline, forgetting, procedures, recall, and hybrid search (`llm`, `pipeline/{segment,synthesis,extract,distill,dream,textguard}`, `forgetting`, `procedure`, `recall`, `search`).
 - `app/` — application services, daemon, embedded WebUI, and CLI (`governance`, `ops`, `mcp`, `scheduler`, `web`, `daemon`, `cli`).

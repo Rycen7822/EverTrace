@@ -1709,11 +1709,27 @@ func TestSyncVitalityOverlayAndTaskWorktreePurgeClosure(t *testing.T) {
 				return err
 			}
 		}
-		if err := tx.UpsertScopePurge(store.ScopePurge{
-			RepositoryID: repoPurged.String(), RepositoryRevision: 1, Stage: "purged",
-			DeletionGeneration: 1, PurgeJobID: model.NewJobID().String(),
-			RecordedAtUS: t0, PayloadJSON: `{}`,
-		}); err != nil {
+		stmt, _, err := tx.Conn().Prepare(`
+			INSERT INTO scope_purges (
+				repository_id, repository_revision, stage, confirmation_frontier,
+				deletion_generation, next_ordinal, purge_job_id, terminal_audit_ref,
+				recorded_at_us, updated_seq, payload_json
+			) VALUES (?, ?, ?, 0, ?, 0, ?, NULL, ?, ?, ?)
+		`)
+		if err != nil {
+			return err
+		}
+		stmt.BindText(1, repoPurged.String())
+		stmt.BindInt64(2, 1)
+		stmt.BindText(3, "purged")
+		stmt.BindInt64(4, 1)
+		stmt.BindText(5, model.NewJobID().String())
+		stmt.BindInt64(6, t0)
+		stmt.BindInt64(7, tx.Seq())
+		stmt.BindText(8, `{}`)
+		err = stmt.Exec()
+		_ = stmt.Close()
+		if err != nil {
 			return err
 		}
 		dormAt := t0 + dayUS

@@ -586,7 +586,7 @@ func (e *Engine) mutateProposalAudit(
 		}
 		ret = apply(cur, existed, atUS)
 		cur.UpdatedAtUS = max(cur.UpdatedAtUS, atUS)
-		if err := tx.UpsertProposalAuditRaw(*cur); err != nil {
+		if err := tx.UpsertProposalAudit(*cur); err != nil {
 			return err
 		}
 		rec = *cur

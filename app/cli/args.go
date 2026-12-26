@@ -43,7 +43,6 @@ const (
 	ModeAdminSession
 	ModeAdminRepository
 	ModeDeepDream
-	ModeMigrateV2
 )
 
 type HostTarget = adapter.HostKind
@@ -98,16 +97,6 @@ type HostLocator struct {
 	Config     string
 }
 
-type MigrateOptions struct {
-	ConfigPath         string
-	SourceDir          string
-	TargetDir          string
-	DryRun             bool
-	IncludeRawEvidence bool
-	ForceVitality      bool
-	ReportJSONPath     string
-}
-
 type Args struct {
 	ConfigPath string
 	Mode       Mode
@@ -144,8 +133,6 @@ type Args struct {
 	AdminRepoInventory  *model.JobID
 
 	DeepDreamRepoID *model.RepositoryID
-
-	Migrate MigrateOptions
 }
 
 type ParseError struct {
@@ -173,8 +160,6 @@ const (
 	msgWebPortRequired    = "--web --port requires a decimal port from 0 to 65535"
 	msgMCPLocatorRequired = "--mcp host observation requires --host-executable ABSOLUTE_HOST_EXECUTABLE --host-config ABSOLUTE_CONFIG_PATH"
 	msgDeepDreamRepoReq   = "--deep-dream --repo requires a valid repository ID (repo:<uuid7>)"
-	msgMigrateSourceReq   = "--migrate-v2 requires --source OLD_DATA_DIR"
-	msgMigrateArgInvalid  = "--migrate-v2 accepts only --source PATH [--target PATH] [--dry-run] [--include-raw-evidence] [--force-vitality] [--report-json PATH]"
 )
 
 func usageErr() error {
@@ -364,10 +349,6 @@ func ParseArgs(raw []string) (*Args, error) {
 			return nil, err
 		}
 		out.DeepDreamRepoID = repoID
-	case "--migrate-v2":
-		if err := parseMigrateV2Args(cur, out); err != nil {
-			return nil, err
-		}
 	default:
 		return nil, usageErr()
 	}
@@ -664,82 +645,6 @@ func parseDeepDreamRepo(cur *argCursor) (*model.RepositoryID, error) {
 	return &repoID, nil
 }
 
-func parseMigrateV2Args(cur *argCursor, out *Args) error {
-	out.Mode = ModeMigrateV2
-	opts := MigrateOptions{ConfigPath: out.ConfigPath}
-	var (
-		seenSource  bool
-		seenTarget  bool
-		seenDryRun  bool
-		seenRawEvid bool
-		seenForce   bool
-		seenReport  bool
-	)
-	for {
-		arg, ok := cur.next()
-		if !ok {
-			break
-		}
-		switch arg {
-		case "--source":
-			if seenSource {
-				return rejectedErr(msgMigrateArgInvalid)
-			}
-			p, err := parsePathArg(cur)
-			if err != nil {
-				return rejectedErr(msgMigrateSourceReq)
-			}
-			opts.SourceDir = p
-			seenSource = true
-		case "--target":
-			if seenTarget {
-				return rejectedErr(msgMigrateArgInvalid)
-			}
-			p, err := parsePathArg(cur)
-			if err != nil {
-				return rejectedErr(msgMigrateArgInvalid)
-			}
-			opts.TargetDir = p
-			seenTarget = true
-		case "--dry-run":
-			if seenDryRun {
-				return rejectedErr(msgMigrateArgInvalid)
-			}
-			opts.DryRun = true
-			seenDryRun = true
-		case "--include-raw-evidence":
-			if seenRawEvid {
-				return rejectedErr(msgMigrateArgInvalid)
-			}
-			opts.IncludeRawEvidence = true
-			seenRawEvid = true
-		case "--force-vitality":
-			if seenForce {
-				return rejectedErr(msgMigrateArgInvalid)
-			}
-			opts.ForceVitality = true
-			seenForce = true
-		case "--report-json":
-			if seenReport {
-				return rejectedErr(msgMigrateArgInvalid)
-			}
-			p, err := parsePathArg(cur)
-			if err != nil {
-				return rejectedErr(msgMigrateArgInvalid)
-			}
-			opts.ReportJSONPath = p
-			seenReport = true
-		default:
-			return rejectedErr(msgMigrateArgInvalid)
-		}
-	}
-	if !seenSource || opts.SourceDir == "" {
-		return rejectedErr(msgMigrateSourceReq)
-	}
-	out.Migrate = opts
-	return nil
-}
-
 func validAdminSessionID(value string) bool {
 	if len(value) == 0 || len(value) > 256 || strings.HasPrefix(value, "--") {
 		return false
@@ -858,8 +763,6 @@ Modes:
   --admin repository enable|rescan REPOSITORY_ID REVISION WORKTREE_ID [INVENTORY_JOB_ID]
   --deep-dream [--repo REPOSITORY_ID]
       Queue a manual Deep Dream memory governance run via the running daemon.
-  --migrate-v2 --source OLD_DATA_DIR [--target NEW_DATA_DIR] [--dry-run] [--include-raw-evidence] [--force-vitality] [--report-json PATH]
-      Migrate an existing Rust v1 data directory into a Go v2 native store offline.
 
 Backup commands submit durable jobs. Exit 0 means queued, not completed.
 Use evertrace --web and inspect the job in System for its final result.`

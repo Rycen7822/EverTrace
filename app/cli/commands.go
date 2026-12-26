@@ -37,8 +37,6 @@ const (
 	companionMaxStdoutBytes = 128
 )
 
-type MigrateRunner func(ctx context.Context, opts MigrateOptions, stdout, stderr io.Writer) error
-
 type ExportRequest struct {
 	ConfigPath string
 	DataDir    string
@@ -68,8 +66,7 @@ type Deps struct {
 	ProbeTimeout      time.Duration
 	WebConnectTimeout time.Duration
 
-	MigrateRunner MigrateRunner
-	ExportRunner  ExportRunner
+	ExportRunner ExportRunner
 }
 
 type resolvedDeps struct {
@@ -86,8 +83,7 @@ type resolvedDeps struct {
 	probeTimeout      time.Duration
 	webConnectTimeout time.Duration
 
-	migrateRunner MigrateRunner
-	exportRunner  ExportRunner
+	exportRunner ExportRunner
 }
 
 func resolveDeps(d Deps) *resolvedDeps {
@@ -104,7 +100,6 @@ func resolveDeps(d Deps) *resolvedDeps {
 		buildVersion:      d.BuildVersion,
 		probeTimeout:      d.ProbeTimeout,
 		webConnectTimeout: d.WebConnectTimeout,
-		migrateRunner:     d.MigrateRunner,
 		exportRunner:      d.ExportRunner,
 	}
 	if r.stdin == nil {
@@ -228,8 +223,6 @@ func dispatch(ctx context.Context, a *Args, d *resolvedDeps) error {
 		return runAdminRepository(ctx, a.ConfigPath, a, d)
 	case ModeDeepDream:
 		return runDeepDream(ctx, a.ConfigPath, a.DeepDreamRepoID, d)
-	case ModeMigrateV2:
-		return runMigrateV2(ctx, a.Migrate, d)
 	default:
 		return usageErr()
 	}
@@ -982,14 +975,4 @@ func runDeepDream(ctx context.Context, cfgPath string, repoID *model.RepositoryI
 	}
 	_, err = fmt.Fprintf(d.stdout, "%s\n", raw)
 	return err
-}
-
-func runMigrateV2(ctx context.Context, opts MigrateOptions, d *resolvedDeps) error {
-	if opts.SourceDir == "" {
-		return rejectedErr(msgMigrateSourceReq)
-	}
-	if d.migrateRunner == nil {
-		return errors.New("migrate-v2 runner is not wired in this build")
-	}
-	return d.migrateRunner(ctx, opts, d.stdout, d.stderr)
 }

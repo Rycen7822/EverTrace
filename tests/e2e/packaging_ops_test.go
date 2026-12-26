@@ -228,7 +228,6 @@ func TestPackaging01CLIHelpSucceedsWithoutConfigOrDaemonAndListsCommands(t *test
 			"--host-config",
 			"--admin session",
 			"--admin repository",
-			"--migrate-v2",
 		} {
 			if !strings.Contains(stdout, entry) {
 				t.Fatalf("explicit=%t --help missing %q in:\n%s", explicit, entry, stdout)

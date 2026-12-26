@@ -163,7 +163,17 @@ func (tx *Tx) RecordProposalAudit(proposalID, proposalRevisionID string, deltaIg
 	}
 	cur.UpdatedAtUS = nowUS
 
-	if err := execSQL(tx.conn, `
+	if err := tx.UpsertProposalAudit(*cur); err != nil {
+		return nil, err
+	}
+	return cur, nil
+}
+
+func (tx *Tx) UpsertProposalAudit(a ProposalAudit) error {
+	if a.ProposalID == "" || a.ProposalRevisionID == "" {
+		return fmt.Errorf("%w: proposal_audit requires proposal_id and proposal_revision_id", ErrInvalidInput)
+	}
+	return execSQL(tx.conn, `
 		INSERT INTO proposal_audits (
 			proposal_id, proposal_revision_id, deep_dream_ignore_count,
 			recurrence_count, last_recurred_at_us, updated_at_us
@@ -174,11 +184,8 @@ func (tx *Tx) RecordProposalAudit(proposalID, proposalRevisionID string, deltaIg
 			recurrence_count        = excluded.recurrence_count,
 			last_recurred_at_us     = excluded.last_recurred_at_us,
 			updated_at_us           = excluded.updated_at_us
-	`, cur.ProposalID, cur.ProposalRevisionID, cur.DeepDreamIgnoreCount,
-		cur.RecurrenceCount, cur.LastRecurredAtUS, cur.UpdatedAtUS); err != nil {
-		return nil, err
-	}
-	return cur, nil
+	`, a.ProposalID, a.ProposalRevisionID, a.DeepDreamIgnoreCount,
+		a.RecurrenceCount, a.LastRecurredAtUS, a.UpdatedAtUS)
 }
 
 func (r *ReadTx) GetProposalAudit(proposalID string) (*ProposalAudit, error) {

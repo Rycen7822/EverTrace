@@ -363,41 +363,6 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 				}
 			},
 		},
-		{
-			name: "migrate_v2_minimal",
-			argv: []string{"--migrate-v2", "--source", "/old/data"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeMigrateV2 || got.Migrate.SourceDir != "/old/data" || got.Migrate.DryRun || got.Migrate.TargetDir != "" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "migrate_v2_all_flags_any_order",
-			argv: []string{
-				"--config", "/et/config.toml",
-				"--migrate-v2",
-				"--dry-run",
-				"--report-json", "/tmp/report.json",
-				"--force-vitality",
-				"--target", "/new/data",
-				"--include-raw-evidence",
-				"--source", "/old/data",
-			},
-			check: func(t *testing.T, got *Args) {
-				m := got.Migrate
-				if got.Mode != ModeMigrateV2 ||
-					m.ConfigPath != "/et/config.toml" ||
-					m.SourceDir != "/old/data" ||
-					m.TargetDir != "/new/data" ||
-					!m.DryRun ||
-					!m.IncludeRawEvidence ||
-					!m.ForceVitality ||
-					m.ReportJSONPath != "/tmp/report.json" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
 	}
 
 	for _, tc := range validCases {
@@ -419,8 +384,6 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 		name string
 		argv []string
 	}{
-		{"bare_migrate_v2", []string{"migrate-v2", "--source", "/old"}},
-		{"bare_migrate_v2_alone", []string{"migrate-v2"}},
 		{"bare_search", []string{"search", "foo"}},
 		{"bare_get", []string{"get", "atom:1"}},
 		{"retired_tui_flag", []string{"--tui"}},
@@ -491,13 +454,7 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 		{"deep_dream_missing_repo", []string{"--deep-dream", "--repo"}},
 		{"deep_dream_bad_repo", []string{"--deep-dream", "--repo", string(wtID)}},
 		{"deep_dream_positional", []string{"--deep-dream", string(repoID)}},
-		{"migrate_v2_missing_source", []string{"--migrate-v2"}},
-		{"migrate_v2_source_flag", []string{"--migrate-v2", "--source", "--dry-run"}},
-		{"migrate_v2_dup_source", []string{"--migrate-v2", "--source", "/a", "--source", "/b"}},
-		{"migrate_v2_dup_dry_run", []string{"--migrate-v2", "--source", "/a", "--dry-run", "--dry-run"}},
-		{"migrate_v2_unknown_flag", []string{"--migrate-v2", "--source", "/a", "--unknown"}},
-		{"migrate_v2_positional", []string{"--migrate-v2", "--source", "/a", "/extra"}},
-		{"migrate_v2_missing_report", []string{"--migrate-v2", "--source", "/a", "--report-json"}},
+		{"removed_migrate_v2", []string{"--migrate-v2", "--source", "/a"}},
 	}
 
 	for _, tc := range invalidCases {
@@ -543,7 +500,6 @@ func TestUsageContainsAllModesAndExcludesTUI(t *testing.T) {
 		"--admin session",
 		"--admin repository",
 		"--deep-dream [--repo REPOSITORY_ID]",
-		"--migrate-v2 --source",
 	} {
 		if !strings.Contains(u, needle) {
 			t.Errorf("Usage() missing %q", needle)
@@ -647,63 +603,12 @@ func TestConfigPrecedenceIgnoresXDGAndSupportsLiveU32Max(t *testing.T) {
 	}
 }
 
-func TestMigrateV2AndExportDepsInjection(t *testing.T) {
+func TestExportDepsInjection(t *testing.T) {
 	var out, errBuf bytes.Buffer
-	code := Run(context.Background(), []string{"--migrate-v2", "--source", "/old"}, Deps{
-		Stdout: &out,
-		Stderr: &errBuf,
-	})
-	if code != 2 || !strings.Contains(errBuf.String(), "not wired") {
-		t.Fatalf("unwired migrate-v2: code=%d stderr=%q", code, errBuf.String())
-	}
-
-	var captured MigrateOptions
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{
-		"--migrate-v2",
-		"--source", "/old/data",
-		"--target", "/new/data",
-		"--dry-run",
-		"--include-raw-evidence",
-		"--force-vitality",
-		"--report-json", "/tmp/rep.json",
-	}, Deps{
-		Stdout: &out,
-		Stderr: &errBuf,
-		MigrateRunner: func(_ context.Context, opts MigrateOptions, stdout, _ io.Writer) error {
-			captured = opts
-			_, _ = io.WriteString(stdout, "migrated ok\n")
-			return nil
-		},
-	})
-	if code != 0 || strings.TrimSpace(out.String()) != "migrated ok" {
-		t.Fatalf("wired migrate-v2 failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
-	}
-	if captured.SourceDir != "/old/data" || captured.TargetDir != "/new/data" ||
-		!captured.DryRun || !captured.IncludeRawEvidence || !captured.ForceVitality ||
-		captured.ReportJSONPath != "/tmp/rep.json" {
-		t.Fatalf("unexpected captured opts: %+v", captured)
-	}
-
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--migrate-v2", "--source", "/old/data"}, Deps{
-		Stdout: &out,
-		Stderr: &errBuf,
-		MigrateRunner: func(_ context.Context, _ MigrateOptions, _, _ io.Writer) error {
-			return errors.New("parity mismatch")
-		},
-	})
-	if code != 2 || !strings.Contains(errBuf.String(), "parity mismatch") {
-		t.Fatalf("failing migrate-v2: code=%d stderr=%q", code, errBuf.String())
-	}
-
 	root := t.TempDir()
 	cfgPath := writeTestConfig(t, root, filepath.Join(root, "data"))
 	var exportReq ExportRequest
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--config", cfgPath, "--export", "atom:1", "proc:2"}, Deps{
+	code := Run(context.Background(), []string{"--config", cfgPath, "--export", "atom:1", "proc:2"}, Deps{
 		Stdout: &out,
 		Stderr: &errBuf,
 		ExportRunner: func(_ context.Context, req ExportRequest, stdout, _ io.Writer) error {

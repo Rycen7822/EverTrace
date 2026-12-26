@@ -5,8 +5,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,15 +14,10 @@ import (
 	"strings"
 	"testing"
 
-	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
-	"evertrace/storage/migrate"
 	"evertrace/storage/store"
-
-	"github.com/ncruces/go-sqlite3"
-	"github.com/ncruces/go-sqlite3/ext/fts5"
 )
 
 func shortTempDir(t *testing.T) string {
@@ -60,372 +53,6 @@ func writeValidConfig(t *testing.T, dir, dataDir string) string {
 		t.Fatal(err)
 	}
 	return cfgPath
-}
-
-func sha256File(t *testing.T, path string) string {
-	t.Helper()
-	b, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
-}
-
-func wrapLegacyEnvelope(kind string, val any) string {
-	b, err := codec.MarshalCanonical(struct {
-		Kind  string `json:"kind"`
-		Value any    `json:"value"`
-	}{Kind: kind, Value: val})
-	if err != nil {
-		panic(err)
-	}
-	return string(b)
-}
-
-func buildSyntheticLegacyV8Fixture(t *testing.T) (dataDir string, dbPath string) {
-	t.Helper()
-	sqlite3.AutoExtension(fts5.Register)
-
-	root := shortTempDir(t)
-	dataDir = filepath.Join(root, "legacy-data")
-	for _, sub := range []string{"store", "runtime", "keys"} {
-		p := filepath.Join(dataDir, sub)
-		if err := os.MkdirAll(p, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(p, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	if err := os.WriteFile(filepath.Join(dataDir, "keys", "active.key"), bytes.Repeat([]byte{0x42}, 48), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	dbPath = filepath.Join(dataDir, "store", "evertrace.sqlite")
-	conn, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_CREATE|sqlite3.OPEN_NOFOLLOW)
-	if err != nil {
-		t.Fatalf("open legacy fixture db: %v", err)
-	}
-	if err := fts5.Register(conn); err != nil {
-		_ = conn.Close()
-		t.Fatal(err)
-	}
-
-	ddl := `
-		PRAGMA journal_mode = WAL;
-		PRAGMA synchronous = FULL;
-		CREATE TABLE store_meta (
-			id INTEGER PRIMARY KEY CHECK (id = 1),
-			frontier BLOB NOT NULL CHECK (length(frontier) = 8),
-			schema_version INTEGER NOT NULL,
-			projection_digest BLOB NOT NULL CHECK (length(projection_digest) = 32),
-			last_event_hash BLOB NOT NULL CHECK (length(last_event_hash) = 32)
-		) WITHOUT ROWID;
-		CREATE TABLE journal_events (
-			seq BLOB NOT NULL PRIMARY KEY CHECK (length(seq) = 8),
-			event_id TEXT NOT NULL UNIQUE,
-			command_id TEXT NOT NULL,
-			command_hash BLOB NOT NULL CHECK (length(command_hash) = 32),
-			ordinal INTEGER NOT NULL,
-			command_event_count INTEGER NOT NULL,
-			event_type TEXT NOT NULL,
-			record_class TEXT NOT NULL,
-			project_id TEXT,
-			repository_id TEXT,
-			worktree_id TEXT,
-			task_id TEXT,
-			workstream_id TEXT,
-			session_id TEXT,
-			execution_lane_id TEXT,
-			occurred_at_us INTEGER NOT NULL,
-			ingested_at_us INTEGER NOT NULL,
-			source_kind TEXT NOT NULL,
-			payload_schema INTEGER NOT NULL,
-			payload_json BLOB NOT NULL,
-			content_hash BLOB NOT NULL CHECK (length(content_hash) = 32),
-			causation_id TEXT,
-			correlation_id TEXT,
-			effective_config_hash BLOB NOT NULL CHECK (length(effective_config_hash) = 32),
-			algorithm_revision TEXT NOT NULL,
-			UNIQUE (command_id, ordinal)
-		);
-		CREATE TABLE object_rows (
-			row_id TEXT NOT NULL PRIMARY KEY,
-			row_class TEXT NOT NULL CHECK (row_class IN ('object', 'runtime', 'projection')),
-			object_family TEXT,
-			object_kind TEXT,
-			object_id TEXT,
-			current_revision_id TEXT,
-			lifecycle TEXT,
-			epistemic TEXT,
-			authority TEXT,
-			publication_state TEXT,
-			support_state TEXT,
-			project_id TEXT,
-			repository_id TEXT,
-			worktree_id TEXT,
-			task_id TEXT,
-			workstream_id TEXT,
-			session_id TEXT,
-			payload_json BLOB NOT NULL,
-			source_event_seq BLOB NOT NULL CHECK (length(source_event_seq) = 8),
-			projection_generation BLOB NOT NULL CHECK (length(projection_generation) = 8)
-		);
-		CREATE TABLE relation_rows (
-			row_id TEXT NOT NULL PRIMARY KEY,
-			relation_kind TEXT NOT NULL,
-			source_id TEXT NOT NULL,
-			target_id TEXT NOT NULL,
-			source_event_seq BLOB NOT NULL CHECK (length(source_event_seq) = 8),
-			projection_generation BLOB NOT NULL CHECK (length(projection_generation) = 8)
-		) WITHOUT ROWID;
-	`
-	if err := conn.Exec(ddl); err != nil {
-		_ = conn.Close()
-		t.Fatal(err)
-	}
-	if err := conn.Exec(fmt.Sprintf(`PRAGMA application_id = %d; PRAGMA user_version = 8;`, migrate.LegacyApplicationID)); err != nil {
-		_ = conn.Close()
-		t.Fatal(err)
-	}
-
-	var seq uint64
-	nextSeq := func() uint64 {
-		seq++
-		return seq
-	}
-
-	insertObj := func(rowID, rowClass, family, kind, objID, revID, lifecycle, repoID, payloadJSON string, s uint64) {
-		blob, err := migrate.EncodePayloadBlob(migrate.TagZstdDictV1, []byte(payloadJSON))
-		if err != nil {
-			t.Fatal(err)
-		}
-		stmt, _, err := conn.Prepare(`
-			INSERT INTO object_rows (
-				row_id, row_class, object_family, object_kind, object_id, current_revision_id,
-				lifecycle, repository_id, payload_json, source_event_seq, projection_generation
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer stmt.Close()
-		sb := migrate.EncodeSeqBlob(s)
-		gen := migrate.EncodeSeqBlob(1)
-		stmt.BindText(1, rowID)
-		stmt.BindText(2, rowClass)
-		if family == "" {
-			stmt.BindNull(3)
-		} else {
-			stmt.BindText(3, family)
-		}
-		stmt.BindText(4, kind)
-		if objID == "" {
-			stmt.BindNull(5)
-		} else {
-			stmt.BindText(5, objID)
-		}
-		if revID == "" {
-			stmt.BindNull(6)
-		} else {
-			stmt.BindText(6, revID)
-		}
-		if lifecycle == "" {
-			stmt.BindNull(7)
-		} else {
-			stmt.BindText(7, lifecycle)
-		}
-		if repoID == "" {
-			stmt.BindNull(8)
-		} else {
-			stmt.BindText(8, repoID)
-		}
-		stmt.BindBlob(9, blob)
-		stmt.BindBlob(10, sb[:])
-		stmt.BindBlob(11, gen[:])
-		if err := stmt.Exec(); err != nil {
-			t.Fatalf("insert object_row %s: %v", rowID, err)
-		}
-	}
-
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	atomID := model.NewAtomID()
-	atomRev := model.NewRevisionID()
-	obsRef, err := model.DeriveSourceObservationID("session-codex:s1", "rev1", "bytes:0..64")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	insertObj(
-		"object:work:repository:"+repoID.String(), "object", "work", "repository", repoID.String(), "", "", "",
-		wrapLegacyEnvelope("repository_instance_recorded", map[string]any{
-			"repository_id":         repoID.String(),
-			"repository_revision":   1,
-			"current_path":          "/work/demo",
-			"object_format":         "sha1",
-			"common_dir_filesystem": map[string]any{"device": 1, "inode": 100},
-			"user_disabled":         false,
-			"capability_state":      map[string]any{"trust_revoked": false, "revalidated_inventory_ref": nil},
-			"recorded_at_us":        1000,
-		}),
-		nextSeq(),
-	)
-	insertObj(
-		"object:work:worktree:"+wtID.String(), "object", "work", "worktree", wtID.String(), "", "", repoID.String(),
-		wrapLegacyEnvelope("worktree_instance_recorded", map[string]any{
-			"worktree_instance_id":   wtID.String(),
-			"worktree_revision":      1,
-			"repository_instance_id": repoID.String(),
-			"kind":                   "main",
-			"lifecycle":              "active",
-			"current_path":           "/work/demo",
-			"recorded_at_us":         1010,
-		}),
-		nextSeq(),
-	)
-
-	insertObj(
-		"object:atom:atom_revision:"+atomRev.String(), "object", "atom", "atom_revision", atomID.String(), atomRev.String(), "active", repoID.String(),
-		wrapLegacyEnvelope("atom_recorded", map[string]any{
-			"atom_id": atomID.String(), "revision_id": atomRev.String(), "parent_revision_id": nil,
-			"kind": "constraint", "epistemic_status": "not_applicable", "lifecycle_status": "active",
-			"authority": "user_explicit",
-			"value": map[string]any{
-				"text":    "Always build static CGO_ENABLED=0 binaries for EverTrace CLI",
-				"subject": "build", "predicate": "requires", "object": "static_elf",
-				"qualifiers": []any{}, "critical_revision_refs": []any{},
-			},
-			"scope":                   map[string]any{"kind": "repository", "repository_instance_id": repoID.String()},
-			"condition_ir_version":    1,
-			"applicability_expr":      map[string]any{"kind": "always"},
-			"validity_interval":       map[string]any{"valid_from_us": 2000, "valid_until_us": nil},
-			"provenance":              []string{"user_asserted"},
-			"source_observation_refs": []string{obsRef.String()},
-			"evidence_refs":           []string{obsRef.String()},
-			"created_at_us":           2000,
-		}),
-		nextSeq(),
-	)
-
-	makeAtomDraft := func(text string) model.AtomDraft {
-		return model.AtomDraft{
-			Kind:            model.AtomKindFact,
-			EpistemicStatus: model.EpistemicUnverified,
-			Value: model.AtomValue{
-				Text:                 text,
-				Subject:              "cli",
-				Predicate:            "policy",
-				Qualifiers:           codec.NonNilSlice[model.SemanticQualifier]{},
-				CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-			},
-			Scope:                   model.RepositoryScope(repoID),
-			ApplicabilityExpr:       model.ApplicabilityAlways(),
-			ValidityInterval:        model.ValidityInterval{ValidFromUS: 3000},
-			Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceLlmDerived},
-			SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{obsRef},
-			EvidenceRefs:            codec.NonNilSlice[string]{obsRef.String()},
-			SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
-			SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
-			ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-		}
-	}
-
-	pendPropID := model.NewRevisionProposalID()
-	pendPropRev := model.NewRevisionID()
-	pendDraft := makeAtomDraft("Pending candidate fact for CLI smoke")
-	pendProp := model.RevisionProposal{
-		ProposalID:         pendPropID,
-		ProposalRevisionID: pendPropRev,
-		TargetKind:         model.ProposalTargetAtom,
-		Operation:          model.ProposalOpCreate,
-		Payload: model.ProposalPayload{
-			Kind: model.ProposalTargetAtom,
-			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &pendDraft},
-		},
-		EvidenceRefs:     codec.NonNilSlice[string]{obsRef.String()},
-		SourceCohortRefs: codec.NonNilSlice[string]{obsRef.String()},
-		SourceCohortHash: [32]byte{0x11},
-		Fingerprint:      [32]byte{0x22},
-		Eligibility:      model.EligibilityManualRequired,
-		Status:           model.ProposalStatusPending,
-		WaitingOn:        codec.NonNilSlice[model.ProposalWaitingOn]{},
-		CreatedBy:        model.ProposalCreatedByAgent,
-		CreatedAtUS:      3000,
-	}
-	insertObj(
-		"object:revision_proposal:revision_proposal_revision:"+pendPropRev.String(), "object", "revision_proposal",
-		"revision_proposal_revision", pendPropID.String(), pendPropRev.String(), "pending", repoID.String(),
-		wrapLegacyEnvelope("revision_proposal_recorded", pendProp),
-		nextSeq(),
-	)
-
-	rejPropID := model.NewRevisionProposalID()
-	rejPropRev := model.NewRevisionID()
-	rejDraft := makeAtomDraft("Rejected candidate fact must keep suppression key")
-	rejReason := "user_rejected"
-	rejAt := int64(3500)
-	rejProp := model.RevisionProposal{
-		ProposalID:         rejPropID,
-		ProposalRevisionID: rejPropRev,
-		TargetKind:         model.ProposalTargetAtom,
-		Operation:          model.ProposalOpCreate,
-		Payload: model.ProposalPayload{
-			Kind: model.ProposalTargetAtom,
-			Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &rejDraft},
-		},
-		EvidenceRefs:     codec.NonNilSlice[string]{obsRef.String()},
-		SourceCohortRefs: codec.NonNilSlice[string]{obsRef.String()},
-		SourceCohortHash: [32]byte{0xaa},
-		Fingerprint:      [32]byte{0x99},
-		Eligibility:      model.EligibilityManualRequired,
-		Status:           model.ProposalStatusRejected,
-		WaitingOn:        codec.NonNilSlice[model.ProposalWaitingOn]{},
-		ReviewReason:     &rejReason,
-		CreatedBy:        model.ProposalCreatedByAgent,
-		CreatedAtUS:      3100,
-		ReviewedAtUS:     &rejAt,
-	}
-	insertObj(
-		"object:revision_proposal:revision_proposal_revision:"+rejPropRev.String(), "object", "revision_proposal",
-		"revision_proposal_revision", rejPropID.String(), rejPropRev.String(), "rejected", repoID.String(),
-		wrapLegacyEnvelope("revision_proposal_recorded", rejProp),
-		nextSeq(),
-	)
-
-	insertObj("object:work:scenario:scn:1", "object", "work", "scenario", "scn:1", "", "active", repoID.String(), `{"kind":"scenario","value":{}}`, nextSeq())
-	insertObj("projection:wiki:wiki:1", "projection", "", "wiki_page", "wiki:1", "", "active", repoID.String(), `{"kind":"wiki_page","value":{}}`, nextSeq())
-
-	fb := migrate.EncodeSeqBlob(seq)
-	var zero32 [32]byte
-	metaStmt, _, err := conn.Prepare(`
-		INSERT OR REPLACE INTO store_meta (id, frontier, schema_version, projection_digest, last_event_hash)
-		VALUES (1, ?, 8, ?, ?)
-	`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	metaStmt.BindBlob(1, fb[:])
-	metaStmt.BindBlob(2, zero32[:])
-	metaStmt.BindBlob(3, zero32[:])
-	if err := metaStmt.Exec(); err != nil {
-		metaStmt.Close()
-		t.Fatal(err)
-	}
-	metaStmt.Close()
-
-	if _, _, err := conn.WALCheckpoint("main", sqlite3.CHECKPOINT_TRUNCATE); err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.Close(); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Chmod(dbPath, 0o600)
-	_ = os.Remove(dbPath + "-wal")
-	_ = os.Remove(dbPath + "-shm")
-	return dataDir, dbPath
 }
 
 func seedV2StoreWithAtoms(t *testing.T, dataDir string) (globalAtomID, repoAtomID, disabledAtomID model.AtomID) {
@@ -505,89 +132,6 @@ func seedV2StoreWithAtoms(t *testing.T, dataDir string) (globalAtomID, repoAtomI
 		t.Fatalf("seed v2 store: %v", err)
 	}
 	return globalAtomID, repoAtomID, disabledAtomID
-}
-
-func TestCLIMigrateV2DryRunAndLiveOnSyntheticFixture(t *testing.T) {
-	srcDir, srcDB := buildSyntheticLegacyV8Fixture(t)
-	shaBefore := sha256File(t, srcDB)
-	outRoot := shortTempDir(t)
-	dryReportPath := filepath.Join(outRoot, "dry-report.json")
-
-	var stdout, stderr bytes.Buffer
-	code := run(context.Background(), []string{
-		"--migrate-v2",
-		"--source", srcDir,
-		"--dry-run",
-		"--report-json", dryReportPath,
-	}, newProductionDeps(strings.NewReader(""), &stdout, &stderr))
-	if code != 0 {
-		t.Fatalf("dry-run migrate-v2 exited %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
-	}
-	for _, needle := range []string{
-		"migrate_v2=ok mode=dry_run",
-		"atoms: active=1 current=1 total=1",
-		"pending=1 (atom=1 procedure=0)",
-		"rejected=1 suppression_keys=1",
-		"skipped: scenarios=1 wiki_pages=1",
-		"fts_parity_ok=true integrity_check=ok foreign_key_violations=0",
-		"source_zero_mutation_verified=true",
-		"report_json=" + dryReportPath,
-	} {
-		if !strings.Contains(stdout.String(), needle) {
-			t.Errorf("dry-run stdout missing %q:\n%s", needle, stdout.String())
-		}
-	}
-	if shaAfter := sha256File(t, srcDB); shaBefore != shaAfter {
-		t.Fatalf("source legacy DB mutated during dry-run: before=%s after=%s", shaBefore, shaAfter)
-	}
-
-	rawRep, err := os.ReadFile(dryReportPath)
-	if err != nil {
-		t.Fatalf("read dry-run report json: %v", err)
-	}
-	var rep migrate.MigrationReport
-	if err := json.Unmarshal(rawRep, &rep); err != nil {
-		t.Fatalf("unmarshal dry-run report json: %v", err)
-	}
-	if !rep.DryRun || !rep.SourceZeroMutationVerified || rep.Counts.AtomsActive != 1 ||
-		rep.Counts.ProposalsPending != 1 || rep.Counts.ProposalsRejected != 1 ||
-		rep.Counts.RejectedSuppressionKeysComputed != 1 || !rep.Counts.FTSParityOK ||
-		rep.Counts.IntegrityCheck != "ok" {
-		t.Fatalf("unexpected dry-run report: %+v", rep)
-	}
-	if info, err := os.Lstat(dryReportPath); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 report json, got mode=%v err=%v", info.Mode(), err)
-	}
-
-	stdout.Reset()
-	stderr.Reset()
-	code = run(context.Background(), []string{"--migrate-v2", "--source", srcDir}, newProductionDeps(strings.NewReader(""), &stdout, &stderr))
-	if code != 2 || !strings.HasPrefix(stderr.String(), "evertrace: ") {
-		t.Fatalf("live migrate without --target got code=%d stderr=%q", code, stderr.String())
-	}
-
-	targetDir := filepath.Join(outRoot, "v2-data")
-	stdout.Reset()
-	stderr.Reset()
-	code = run(context.Background(), []string{
-		"--migrate-v2",
-		"--source", srcDir,
-		"--target", targetDir,
-	}, newProductionDeps(strings.NewReader(""), &stdout, &stderr))
-	if code != 0 {
-		t.Fatalf("live migrate-v2 exited %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
-	}
-	if !strings.Contains(stdout.String(), "migrate_v2=ok mode=live") {
-		t.Fatalf("live stdout missing mode=live:\n%s", stdout.String())
-	}
-	if keyInfo, err := os.Lstat(filepath.Join(targetDir, "keys", "active.key")); err != nil || keyInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("expected copied 0600 active.key, err=%v", err)
-	}
-	v2Store, err := store.OpenWriter(targetDir)
-	if err != nil {
-		t.Fatalf("open migrated v2 store: %v", err)
-	}
-	_ = v2Store.Close()
 }
 
 func TestCLIExportOfflineOpsServiceAndOnlineUDSRetainsPath(t *testing.T) {
@@ -725,8 +269,8 @@ func TestCLIExitCodesZeroOneAndTwo(t *testing.T) {
 
 	stdout.Reset()
 	stderr.Reset()
-	if code := run(context.Background(), []string{"migrate-v2"}, newProductionDeps(strings.NewReader(""), &stdout, &stderr)); code != 2 {
-		t.Fatalf("bare migrate-v2 returned %d, want 2", code)
+	if code := run(context.Background(), []string{"search"}, newProductionDeps(strings.NewReader(""), &stdout, &stderr)); code != 2 {
+		t.Fatalf("bare search returned %d, want 2", code)
 	}
 }
 
@@ -812,7 +356,7 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 
 	for _, argv := range [][]string{{"--help"}, {}} {
 		code, out, errStr := runBin(argv...)
-		if code != 0 || errStr != "" || !strings.Contains(out, "--migrate-v2") || !strings.Contains(out, "--web") || strings.Contains(out, "--tui") {
+		if code != 0 || errStr != "" || !strings.Contains(out, "--web") || strings.Contains(out, "--tui") || strings.Contains(out, "--migrate-v2") {
 			t.Fatalf("help %v: code=%d out=%q err=%q", argv, code, out, errStr)
 		}
 	}
@@ -831,36 +375,8 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 		t.Fatalf("--config-check invalid: code=%d err=%q", code, errStr)
 	}
 
-	for _, bare := range [][]string{{"migrate-v2"}, {"migrate-v2", "--source", "/tmp/old"}} {
-		if code, out, errStr := runBin(bare...); code != 2 || out != "" || !strings.HasPrefix(errStr, "evertrace: ") {
-			t.Fatalf("bare %v: code=%d out=%q err=%q", bare, code, out, errStr)
-		}
-	}
-
-	srcDir, srcDB := buildSyntheticLegacyV8Fixture(t)
-	shaBefore := sha256File(t, srcDB)
-	repPath := filepath.Join(cfgRoot, "bin-dry-report.json")
-	code, out, errStr := runBin("--migrate-v2", "--source", srcDir, "--dry-run", "--report-json", repPath)
-	if code != 0 {
-		t.Fatalf("binary --migrate-v2 --dry-run failed: code=%d out=%q err=%q", code, out, errStr)
-	}
-	for _, needle := range []string{
-		"migrate_v2=ok mode=dry_run",
-		"atoms: active=1",
-		"rejected=1 suppression_keys=1",
-		"fts_parity_ok=true integrity_check=ok",
-		"source_zero_mutation_verified=true",
-	} {
-		if !strings.Contains(out, needle) {
-			t.Errorf("binary dry-run stdout missing %q:\n%s", needle, out)
-		}
-	}
-	if shaAfter := sha256File(t, srcDB); shaBefore != shaAfter {
-		t.Fatalf("binary dry-run mutated source DB")
-	}
-
 	globalAtom, _, _ := seedV2StoreWithAtoms(t, dataDir)
-	code, out, errStr = runBin("--config", cfgPath, "--export", globalAtom.String())
+	code, out, errStr := runBin("--config", cfgPath, "--export", globalAtom.String())
 	if code != 0 {
 		t.Fatalf("binary --export failed: code=%d out=%q err=%q", code, out, errStr)
 	}

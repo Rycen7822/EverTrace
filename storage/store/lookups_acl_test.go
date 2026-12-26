@@ -276,75 +276,28 @@ func TestTypedByRefGettersVisibilityAndDaemonImporterAPIs(t *testing.T) {
 	}
 }
 
-func TestMigrateRawUpsertsAndQuotaHelpers(t *testing.T) {
+func TestProposalAuditUpsertAndQuotaHelpers(t *testing.T) {
 	t.Parallel()
 	s := openTestStore(t)
 	ctx := context.Background()
 
-	var cfgHash [32]byte
-	cfgHash[0] = 0xab
 	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
-		if err := tx.UpsertObjectDeletion(ObjectDeletion{
-			TargetKind: "atom", TargetID: "atom:m1", Phase: "purged", DeletionGeneration: 7,
-			PurgeJobID: "pj:1", SemanticKindHash: "a", CanonicalPayloadHash: "b",
-			ScopeIdentityHash: "c", SourceDerivationGuardHash: "d", ExactRevisionIDsJSON: `[]`,
-			RecordedAtUS: 100, UpdatedSeq: 42, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertSuppressionHash(SuppressionHash{
-			RefHash: "h1", TargetKind: "atom", TargetID: "atom:m1",
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertSuppressionHash(SuppressionHash{
-			RefHash: "h1", TargetKind: "atom", TargetID: "atom:m1",
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertScopePurge(ScopePurge{
-			RepositoryID: "repo:m1", RepositoryRevision: 2, Stage: "purged",
-			ConfirmationFrontier: 10, DeletionGeneration: 5, PurgeJobID: "spj:1",
-			RecordedAtUS: 100, UpdatedSeq: 42, PayloadJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertProposalAuditRaw(ProposalAudit{
+		return tx.UpsertProposalAudit(ProposalAudit{
 			ProposalID: "prop:m1", ProposalRevisionID: "prev:m1",
 			DeepDreamIgnoreCount: 3, RecurrenceCount: 2, LastRecurredAtUS: 500, UpdatedAtUS: 600,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertNegativePairRaw("v1:repo:a:b", "a", "ra", "b", "rb", 700); err != nil {
-			return err
-		}
-		return tx.SetMigrationMeta(MigrationMeta{
-			SeqCounter: 99, ObjectDeletionGeneration: 7, ScopePurgeGeneration: 5,
-			ConfigVersion: 3, EffectiveConfigHash: cfgHash,
 		})
 	}); err != nil {
-		t.Fatalf("migrate upserts: %v", err)
+		t.Fatalf("upsert proposal audit: %v", err)
 	}
 
 	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
-		meta, err := rx.GetStoreMeta()
-		if err != nil {
-			return err
-		}
-		if meta.SeqCounter != 99 || meta.ObjectDeletionGeneration != 7 ||
-			meta.ScopePurgeGeneration != 5 || meta.EffectiveConfigHash != cfgHash {
-			t.Fatalf("unexpected migrated meta: %+v", meta)
-		}
 		pa, err := rx.GetProposalAudit("prop:m1")
 		if err != nil || pa.DeepDreamIgnoreCount != 3 || pa.RecurrenceCount != 2 {
-			t.Fatalf("unexpected migrated proposal audit: %+v err=%v", pa, err)
-		}
-		if ok, err := rx.HasMatchingNegativePair("repo", "a", "ra", "b", "rb"); err != nil || !ok {
-			t.Fatalf("expected raw negative pair to match, got (%v, %v)", ok, err)
+			t.Fatalf("unexpected proposal audit: %+v err=%v", pa, err)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("verify migrate upserts: %v", err)
+		t.Fatalf("verify proposal audit: %v", err)
 	}
 
 	negStart, negEnd := UTCDayBoundsUS(-1)

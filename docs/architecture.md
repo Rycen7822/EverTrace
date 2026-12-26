@@ -34,7 +34,7 @@ Supported host events / permitted session records
 
 | Package | 职责 / Responsibility |
 |---|---|
-| `cmd/evertrace` | 统一 CLI、诊断、安装/卸载、离线恢复、`--migrate-v2`、`--web` 与 `--mcp` 入口。 |
+| `cmd/evertrace` | 统一 CLI、诊断、安装/卸载、离线恢复、`--web` 与 `--mcp` 入口。 |
 | `cmd/evertraced` | 常驻 daemon 入口、信号处理、UDS 服务与按需 WebUI 托管。 |
 | `cmd/evertrace-mcp` | 专用零数据库 stdio MCP 传输入口（委托 `edge/mcpstdio`）。 |
 | `cmd/evertrace-hook` | 同步零数据库 Hook 入口（委托 `edge/hook`）。 |
@@ -45,7 +45,7 @@ Supported host events / permitted session records
 |---|---|---|---|
 | Layer 0 | `core/` | `buildinfo`, `canonical`, `codec`, `config`, `model`, `security` | 零外部层依赖的基础包：版本、ETC1 规范编码、严格编解码、领域实体、配置校验与热重载、受限 FD 文件操作/脱敏/设备密钥。 |
 | Layer 1a | `edge/` | `jsonscan`, `semver`, `shelllex`, `wire/{agy,codex,pi}`, `ipc`, `hook`, `mcpstdio` | 零-SQLite / 零-HTTP 瘦边缘层：通用解析器、宿主线协议与 `ETRUN001` 运行快照、UDS 帧协议、Hook 运行时、MCP stdio 代理。 |
-| Layer 1b | `storage/` | `sqlite`, `store`, `vector`, `migrate` | 零-CGO 只读连接池与语句封装、单写者 SQLite 权威存储（`schema.sql`、FTS5、备份/恢复/遗忘/清库）、SQ8 向量索引、v1→v2 迁移器。 |
+| Layer 1b | `storage/` | `sqlite`, `store`, `vector` | 零-CGO 只读连接池与语句封装、单写者 SQLite 权威存储（`schema.sql`、FTS5、备份/恢复/遗忘/清库）、SQ8 向量索引。 |
 | Layer 2a | `hosts/` | `repo`, `adapter/{agy,codex,pi}`, `ingest`, `importer`, `recovery` | Git 仓库身份与宿主信任、三宿主适配器（安装/清单/解析）、确认前缀批量摄入、目录与并发导入、破坏性操作恢复屏障（与 `memory/` 互不依赖）。 |
 | Layer 2b | `memory/` | `llm`, `pipeline/{segment,synthesis,extract,distill,dream,textguard}`, `forgetting`, `procedure`, `recall`, `search` | LLM/Embedding/Rerank 客户端与断路器、五阶段后台记忆推导流水线（切分→摘要→抽取→方法蒸馏→AutoDream）、机械遗忘、方法路由、主动召回与混合检索。 |
 | Layer 3 | `app/` | `governance`, `ops`, `mcp`, `scheduler`, `web`, `daemon`, `cli` | 提案与人工审核（`governance`）、诊断/维护/预览/导出/人类检索（`ops`，与 `governance` 互不依赖）、Daemon 侧 MCP 服务、后台调度、内嵌 WebUI、Daemon 装配与 CLI。 |
