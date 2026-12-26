@@ -223,7 +223,7 @@ type reviewLiveConfig struct {
 // ReviewService implements Governance Shard G1: proposal FSM, Web review actions
 // (Accept/Merge/Edit-and-Accept/Reject/Defer/Recheck), Web Atom & Seeded Runbook
 // authoring, MCP add/organize, live core_memberships & support_contracts, and
-// normative/descriptive resolvers backed directly by internal/store.
+// core admission predicates backed directly by internal/store.
 type ReviewService struct {
 	store            *store.Store
 	clock            func() time.Time
