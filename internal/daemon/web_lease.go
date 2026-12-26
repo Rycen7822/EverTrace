@@ -81,13 +81,6 @@ func NewWebLeaseController(starter WebLeaseStarter) *WebLeaseController {
 	return &WebLeaseController{starter: starter}
 }
 
-// SetStarter configures or replaces the WebLeaseStarter before serving begins.
-func (c *WebLeaseController) SetStarter(starter WebLeaseStarter) {
-	c.mu.Lock()
-	c.starter = starter
-	c.mu.Unlock()
-}
-
 // Active reports whether a WebLease is currently active.
 func (c *WebLeaseController) Active() bool {
 	c.mu.Lock()

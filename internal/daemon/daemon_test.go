@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"evertrace/internal/adapter"
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/hostwire"
@@ -32,6 +33,7 @@ import (
 	"evertrace/internal/recovery"
 	"evertrace/internal/scheduler"
 	"evertrace/internal/store"
+	"evertrace/internal/vector"
 )
 
 const testBuildVersion = "test-daemon-v2"
@@ -1177,7 +1179,7 @@ func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T
 		RecallCueAdapterManifestID: "manifest-sanitizer-test",
 	})
 
-	// 1. Unit verify SanitizeRuntimeSnapshotForBackup strips recall cues while preserving ETRUN001 v4 validity.
+	// 1. Unit verify hostwire.SanitizeSnapshotBytes strips recall cues while preserving ETRUN001 v4 validity.
 	snap := d.RuntimeSnapshot()
 	cue := hostwire.RecallCueSnapshot{
 		SessionID:             "sess-san",
@@ -1195,19 +1197,19 @@ func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T
 	if err != nil {
 		t.Fatalf("encode snap with cue: %v", err)
 	}
-	sanitizedBytes, err := SanitizeRuntimeSnapshotForBackup(rawSnap)
+	sanitizedBytes, err := hostwire.SanitizeSnapshotBytes(rawSnap)
 	if err != nil {
-		t.Fatalf("SanitizeRuntimeSnapshotForBackup: %v", err)
+		t.Fatalf("hostwire.SanitizeSnapshotBytes: %v", err)
 	}
-	if err := ValidateRuntimeSnapshotForBackup(sanitizedBytes); err != nil {
-		t.Fatalf("ValidateRuntimeSnapshotForBackup: %v", err)
+	if err := hostwire.ValidateSnapshotBytes(sanitizedBytes); err != nil {
+		t.Fatalf("hostwire.ValidateSnapshotBytes: %v", err)
 	}
 	decodedSan, err := hostwire.DecodeSnapshot(sanitizedBytes)
 	if err != nil || len(decodedSan.RecallCues) != 0 {
 		t.Fatalf("expected RecallCues stripped in backup snapshot, got len=%d err=%v", len(decodedSan.RecallCues), err)
 	}
 	// Publish the snapshot with a live cue on disk so the quiesced backup test below
-	// proves QuiesceForBackup calls our SanitizeRuntimeSnapshotForBackup callback end-to-end!
+	// proves QuiesceForBackup calls our hostwire.SanitizeSnapshotBytes callback end-to-end!
 	if err := snap.Publish(hostwire.SnapshotPath(d.DataDir())); err != nil {
 		t.Fatalf("publish live snap with cue: %v", err)
 	}
@@ -2413,8 +2415,8 @@ func TestDaemonMaintenanceBarrierBlocksWatchOnceAndWebUICallbacksUnderRace(t *te
 			ResumeRecall:            d.resumeRecallAfterMaintenance,
 			QuiesceRecovery:         d.quiesceRecoveryForMaintenance,
 			ResumeRecovery:          d.resumeRecoveryAfterMaintenance,
-			SanitizeRuntimeSnapshot: SanitizeRuntimeSnapshotForBackup,
-			ValidateRuntimeSnapshot: ValidateRuntimeSnapshotForBackup,
+			SanitizeRuntimeSnapshot: hostwire.SanitizeSnapshotBytes,
+			ValidateRuntimeSnapshot: hostwire.ValidateSnapshotBytes,
 		}
 		for i := 0; i < 12; i++ {
 			if i%4 == 0 {
@@ -3155,5 +3157,116 @@ func TestDaemonFIFOConfigWatchRejectionAndSIGTERMExit(t *testing.T) {
 	}
 	if _, err := os.Stat(d.SocketPath()); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected UDS socket %q unlinked on graceful SIGTERM, stat err=%v", d.SocketPath(), err)
+	}
+}
+
+func TestDaemonPeriodicVectorIdleEvictionAndCanaryTildeAndPeerCwd(t *testing.T) {
+	// 1. S05: Periodic daemon loop evicts idle SQ8 vector arena RAM after DefaultIdleEvictTimeout.
+	var clockMu sync.Mutex
+	curTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	env := newTestDaemonEnv(t, "\n[llm]\nenabled = false\n")
+	d, _, _ := startTestDaemon(t, env, Options{
+		BrowseOnly:         true,
+		Clock:              clk,
+		ConfigPollInterval: 20 * time.Millisecond,
+	})
+
+	ctx := context.Background()
+	if err := d.Store().WithWriteTx(ctx, func(tx *store.Tx) error {
+		objKind := "atom"
+		srcKind := "object_projection"
+		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+			DocID:                 "atom:evict-1",
+			RowVariant:            "object",
+			ObjectKind:            &objKind,
+			SourceKind:            &srcKind,
+			InstructionAuthority:  "none",
+			EventTimeUS:           clk().UnixMicro(),
+			RecordedAtUS:          clk().UnixMicro(),
+			TimeDomain:            "recorded",
+			RetrievalCompleteness: "complete",
+			Text:                  "evict test summary",
+			UpdatedSeq:            tx.Seq(),
+		}); err != nil {
+			return err
+		}
+		return tx.UpsertVectors("test-emb", 4, []vector.UpsertEntry{{
+			DocID:       "atom:evict-1",
+			ContentHash: "h1",
+			Embedding:   []float32{1, 0, 0, 0},
+		}}, clk().UnixMicro())
+	}); err != nil {
+		t.Fatalf("seed vector doc: %v", err)
+	}
+	if err := d.Store().WithReadTx(ctx, func(rx *store.ReadTx) error {
+		hits, err := rx.SearchVectors(ctx, "test-emb", []float32{1, 0, 0, 0}, vector.ScopeFilter{}, 4)
+		if err != nil || len(hits) != 1 {
+			return fmt.Errorf("SearchVectors = (%v, %v)", hits, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("hydrate vector arena: %v", err)
+	}
+	if !d.vecIdx.Stats().Loaded {
+		t.Fatal("expected SQ8 arena hydrated after vector search")
+	}
+
+	// Advance clock past DefaultIdleEvictTimeout; periodic daemon watcher must evict arena to 0 B RAM.
+	clockMu.Lock()
+	curTime = curTime.Add(vector.DefaultIdleEvictTimeout + time.Second)
+	clockMu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if !d.vecIdx.Stats().Loaded {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if d.vecIdx.Stats().Loaded {
+		t.Fatalf("daemon did not evict idle SQ8 arena after idle timeout: stats=%+v", d.vecIdx.Stats())
+	}
+
+	// 2. H07/A15: HostCanaryService expands PI_CODING_AGENT_DIR=~/custom-pi cleanly.
+	customPiSessions := filepath.Join(env.home, "custom-pi", "sessions")
+	if err := os.MkdirAll(customPiSessions, 0o700); err != nil {
+		t.Fatalf("mkdir custom pi sessions: %v", err)
+	}
+	tildeEnv := func(k string) (string, bool) {
+		switch k {
+		case "HOME":
+			return env.home, true
+		case "PI_CODING_AGENT_DIR":
+			return "~/custom-pi", true
+		default:
+			return "", false
+		}
+	}
+	canary := newHostCanaryService(env.dataDir, env.configPath, tildeEnv, d.adapters, d.bindings)
+	var foundPiRoot bool
+	for _, r := range canary.CatalogRoots() {
+		if r.HostKind == adapter.HostPi && r.RootPath == customPiSessions {
+			foundPiRoot = true
+		}
+	}
+	if !foundPiRoot {
+		t.Fatalf("expected HostCanaryService to expand PI_CODING_AGENT_DIR=~/custom-pi; roots=%+v", canary.CatalogRoots())
+	}
+
+	// 3. S13-Option A: readVerifiedPeerCwd fails closed on invalid PID or mismatched UID.
+	if _, err := readVerifiedPeerCwd(&ipc.PeerCredentials{PID: 999_999_999, UID: uint32(os.Geteuid())}); err == nil {
+		t.Fatal("expected readVerifiedPeerCwd to fail closed for nonexistent PID")
+	}
+	if _, err := readVerifiedPeerCwd(&ipc.PeerCredentials{PID: int32(os.Getpid()), UID: uint32(os.Geteuid()) + 1}); err == nil {
+		t.Fatal("expected readVerifiedPeerCwd to fail closed for mismatched UID")
+	}
+	if cwd, err := readVerifiedPeerCwd(&ipc.PeerCredentials{PID: int32(os.Getpid()), UID: uint32(os.Geteuid())}); err != nil || cwd == "" {
+		t.Fatalf("expected readVerifiedPeerCwd to succeed for self PID, got (%q, %v)", cwd, err)
 	}
 }

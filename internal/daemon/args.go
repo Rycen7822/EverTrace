@@ -127,9 +127,6 @@ type Options struct {
 	RecallCueAdapterManifestID string
 }
 
-// Config is an alias matching Plan 04 §6.1 (`daemon.Config`).
-type Config = Options
-
 func mapConfigLogLevel(level config.LogLevel) slog.Level {
 	switch level {
 	case config.LogLevelTrace, config.LogLevelDebug:

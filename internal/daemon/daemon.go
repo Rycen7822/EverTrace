@@ -52,10 +52,6 @@ import (
 
 const (
 	defaultRecoveryPreflightTimeoutMs uint32 = 15_000
-	defaultSpoolHighWatermarkBytes    uint64 = 64 << 20
-	defaultSpoolLowWatermarkBytes     uint64 = 48 << 20
-	defaultSpoolMaxMainFiles          uint32 = 16_384
-	defaultSpoolEmergencySlots        uint16 = 8
 )
 
 // Daemon owns the complete live evertraced runtime across all subsystems,
@@ -274,7 +270,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 
 	// Step 6: Open unified single-writer SQLite store (acquires sibling writer lock)
 	// with attached lazy SQ8 vector index.
-	d.vecIdx = vector.NewIndex()
+	d.vecIdx = vector.NewIndex(vector.WithClock(clkFn))
 	st, err := store.OpenWriter(dataDir, store.WithVectorIndex(d.vecIdx), store.WithClock(clkFn))
 	if err != nil {
 		return nil, formatStartupErr("open store", err)
@@ -384,27 +380,14 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	)
 
 	d.bundleStore = &sqliteBundleStore{store: d.store}
-	recSvc, err := recovery.NewRecoveryBarrierService(d.bundleStore, d.deviceKey, captureBudgetFromConfig(cfg.Recovery))
+	recSvc, err := recovery.NewRecoveryBarrierService(d.bundleStore, d.deviceKey, recovery.ClampRecoveryLimits(cfg.Recovery))
 	if err != nil {
 		return nil, formatStartupErr("init recovery barrier service", err)
 	}
 	d.recoverySvc = recSvc
 
-	// Step 12: Initialize config.Manager (publishes initial ETRUN001 v4 snapshot
-	// and commits Startup Applied config audit to SQLite).
-	opsSvc, err := governance.NewOpsService(d.store, governance.OpsServiceOptions{
-		Config:          initialCfg,
-		ReadAuthority:   d.readAuthority,
-		SchedulerPaused: opts.BrowseOnly || opts.Maintenance,
-		RegisteredHosts: d.hostCanary.RegisteredHosts(),
-		RerankFunc:      governanceRerankFunc(d.rerankClient),
-		Clock:           clkFn,
-	})
-	if err != nil {
-		return nil, formatStartupErr("init governance ops service", err)
-	}
-	d.opsSvc = opsSvc
-
+	// Step 12: Initialize config.Manager first, then construct OpsService once
+	// with live ConfigManager before publishing the initial ETRUN001 v4 snapshot.
 	cfgMgr, err := config.NewManager(cfgPath, initialCfg, config.ManagerHooks{
 		ReplayAudit:     d.replayConfigAudit,
 		Prepare:         d.prepareConfigReload,
@@ -418,8 +401,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	}
 	d.cfgMgr = cfgMgr
 
-	// Re-bind OpsService with live ConfigManager so ConfigStatus() reflects pending restarts.
-	opsSvc, err = governance.NewOpsService(d.store, governance.OpsServiceOptions{
+	opsSvc, err := governance.NewOpsService(d.store, governance.OpsServiceOptions{
 		Config:          initialCfg,
 		ConfigManager:   d.cfgMgr,
 		ReadAuthority:   d.readAuthority,
@@ -429,7 +411,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		Clock:           clkFn,
 	})
 	if err != nil {
-		return nil, formatStartupErr("bind governance ops service", err)
+		return nil, formatStartupErr("init governance ops service", err)
 	}
 	d.opsSvc = opsSvc
 
@@ -506,14 +488,14 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 			ResumeRecall:            d.resumeRecallAfterMaintenance,
 			QuiesceRecovery:         d.quiesceRecoveryForMaintenance,
 			ResumeRecovery:          d.resumeRecoveryAfterMaintenance,
-			SanitizeRuntimeSnapshot: SanitizeRuntimeSnapshotForBackup,
-			ValidateRuntimeSnapshot: ValidateRuntimeSnapshotForBackup,
+			SanitizeRuntimeSnapshot: hostwire.SanitizeSnapshotBytes,
+			ValidateRuntimeSnapshot: hostwire.ValidateSnapshotBytes,
 		},
 		BackupOptions: func(job store.Job) store.BackupOptions {
 			return store.BackupOptions{
 				JobID:                   job.JobID,
-				SanitizeRuntimeSnapshot: SanitizeRuntimeSnapshotForBackup,
-				ValidateRuntimeSnapshot: ValidateRuntimeSnapshotForBackup,
+				SanitizeRuntimeSnapshot: hostwire.SanitizeSnapshotBytes,
+				ValidateRuntimeSnapshot: hostwire.ValidateSnapshotBytes,
 				NowUS:                   d.nowUS(),
 			}
 		},
@@ -664,6 +646,9 @@ func (d *Daemon) runConfigWatcher(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			if d.vecIdx != nil {
+				d.vecIdx.EvictIdle(0)
+			}
 			res, skipped, err := d.watchConfigOnce(ctx)
 			if skipped {
 				continue
@@ -686,7 +671,6 @@ func (d *Daemon) runConfigWatcher(ctx context.Context) {
 			switch res.Outcome {
 			case config.ReloadOutcomeApplied:
 				d.clearWatchRejection()
-				d.syncLogLevel()
 				d.logger.Info("configuration watch applied")
 				if d.scheduler != nil {
 					d.scheduler.WakeNow()
@@ -769,12 +753,7 @@ func (d *Daemon) cleanupResources() {
 // --- Runtime Snapshot & Config Manager Hooks ---
 
 func (d *Daemon) initRuntimeSnapshotDefaults(opts Options) {
-	limits := hostwire.SpoolLimits{
-		HighWatermarkBytes: defaultSpoolHighWatermarkBytes,
-		LowWatermarkBytes:  defaultSpoolLowWatermarkBytes,
-		MaxMainFiles:       defaultSpoolMaxMainFiles,
-		EmergencySlots:     defaultSpoolEmergencySlots,
-	}
+	limits := hostwire.DefaultSpoolLimits()
 	var (
 		gen          uint64 = 1
 		recGate             = hostwire.RecoveryGateDisabled
@@ -823,7 +802,7 @@ func (d *Daemon) publishRuntimeSnapshotForConfig(_ context.Context, cfg *config.
 	d.snapMu.Lock()
 	defer d.snapMu.Unlock()
 
-	budget := captureBudgetFromConfig(cfg.Config().Recovery)
+	budget := recovery.ClampRecoveryLimits(cfg.Config().Recovery)
 	timeoutMs := uint32(budget.Timeout.Milliseconds())
 	if timeoutMs == 0 || timeoutMs > 120_000 {
 		timeoutMs = defaultRecoveryPreflightTimeoutMs
@@ -926,15 +905,13 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 		d.logLevel.Set(mapConfigLogLevel(cfg.Runtime.LogLevel))
 	}
 	clk := funcClock{fn: d.clock}
-	if d.sem != nil && cfg.Llm.MaxConcurrency > 0 {
+	if d.semanticClient != nil {
+		d.semanticClient.Reconfigure(cfg.Llm, clk, d.lookupEnv)
+	} else if d.sem != nil && cfg.Llm.MaxConcurrency > 0 {
 		d.sem.SetLimit(cfg.Llm.MaxConcurrency)
 	}
 	if d.circuit != nil {
 		d.circuit.Reset()
-	}
-	if d.semanticClient != nil {
-		d.semanticClient.Reconfigure(cfg.Llm, clk, d.lookupEnv)
-		d.semanticClient.ResetCircuitForReload()
 	}
 	if d.embeddingClient != nil {
 		d.embeddingClient.Reconfigure(cfg.Embedding, d.lookupEnv)
@@ -955,22 +932,13 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 		d.reviewSvc.UpdateLiveConfig(hash, cfg.GlobalPromotion)
 	}
 	if d.recoverySvc != nil {
-		_ = d.recoverySvc.SetBudget(captureBudgetFromConfig(cfg.Recovery))
+		_ = d.recoverySvc.SetBudget(recovery.ClampRecoveryLimits(cfg.Recovery))
 	}
 	if d.opsSvc != nil {
 		d.opsSvc.SetConfig(eff)
 	}
 	if d.mcpSvc != nil {
 		d.mcpSvc.UpdateConfig(cfg, hash)
-	}
-}
-
-func (d *Daemon) syncLogLevel() {
-	if d.logLevel == nil || d.cfgMgr == nil {
-		return
-	}
-	if eff := d.cfgMgr.Admit(); eff != nil {
-		d.logLevel.Set(mapConfigLogLevel(eff.Config().Runtime.LogLevel))
 	}
 }
 
@@ -1062,44 +1030,27 @@ func (d *Daemon) replayConfigAudit(ctx context.Context, req config.ReloadRequest
 	expectedAction := string(expectedOp)
 	expectedFingerprint := req.Fingerprint()
 
-	var (
-		found            bool
-		storedAction     string
-		storedTargetKind string
-		storedTargetID   string
-		rawPayload       string
-	)
+	var ev *store.GovernanceAuditEvent
 	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`
-			SELECT action, target_kind, target_id, payload_json
-			FROM governance_audit_events
-			WHERE request_id = ?
-		`)
-		if err != nil {
-			return err
+		var rErr error
+		ev, rErr = rx.GetGovernanceAuditByRequestID(req.RequestID)
+		if errors.Is(rErr, store.ErrNotFound) {
+			ev = nil
+			return nil
 		}
-		defer stmt.Close()
-		stmt.BindText(1, req.RequestID)
-		if stmt.Step() {
-			storedAction = stmt.ColumnText(0)
-			storedTargetKind = stmt.ColumnText(1)
-			storedTargetID = stmt.ColumnText(2)
-			rawPayload = stmt.ColumnText(3)
-			found = true
-		}
-		return stmt.Err()
+		return rErr
 	})
-	if err != nil || !found {
+	if err != nil || ev == nil {
 		return nil, err
 	}
-	if storedAction != expectedAction || storedTargetKind != "config" || storedTargetID != "config.toml" {
+	if ev.Action != expectedAction || ev.TargetKind != "config" || ev.TargetID != "config.toml" {
 		return nil, fmt.Errorf(
 			"%w: request_id %q already used for %s (%s/%s)",
-			config.ErrReloadConflict, req.RequestID, storedAction, storedTargetKind, storedTargetID,
+			config.ErrReloadConflict, req.RequestID, ev.Action, ev.TargetKind, ev.TargetID,
 		)
 	}
 	var payload persistedConfigReloadPayload
-	if err := json.Unmarshal([]byte(rawPayload), &payload); err != nil {
+	if err := json.Unmarshal([]byte(ev.PayloadJSON), &payload); err != nil {
 		return nil, err
 	}
 	if !configAuditPayloadMatchesRequest(payload, expectedOp, req.SourceSHA256, req.ExpectedFileHash, expectedFingerprint) {
@@ -1317,50 +1268,7 @@ func (d *Daemon) nowUS() int64 {
 
 func verifyStoreIntegrity(ctx context.Context, st *store.Store) error {
 	return st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		conn := rx.Conn()
-
-		// 1. PRAGMA integrity_check must return a single row "ok".
-		stmt, _, err := conn.Prepare(`PRAGMA integrity_check`)
-		if err != nil {
-			return err
-		}
-		var rows []string
-		for stmt.Step() {
-			rows = append(rows, stmt.ColumnText(0))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return stepErr
-		}
-		if len(rows) != 1 || rows[0] != "ok" {
-			return fmt.Errorf("%w: integrity_check returned %v", store.ErrStoreCorrupt, rows)
-		}
-
-		// 2. PRAGMA foreign_key_check must return zero violations.
-		fkStmt, _, err := conn.Prepare(`PRAGMA foreign_key_check`)
-		if err != nil {
-			return err
-		}
-		hasFKViolation := fkStmt.Step()
-		fkErr := fkStmt.Err()
-		fkStmt.Close()
-		if fkErr != nil {
-			return fkErr
-		}
-		if hasFKViolation {
-			return fmt.Errorf("%w: foreign_key_check detected violations", store.ErrStoreCorrupt)
-		}
-
-		// 3. FTS5 rowid parity check against search_docs.
-		docsCount, ftsCount, ok, err := rx.CheckFTSParity()
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("%w: FTS5 parity mismatch docs=%d fts=%d", store.ErrStoreCorrupt, docsCount, ftsCount)
-		}
-		return nil
+		return rx.VerifyStoreIntegrity()
 	})
 }
 
@@ -1524,33 +1432,4 @@ func ensurePrivateDir(dir string) error {
 		return err
 	}
 	return os.Chmod(dir, 0o700)
-}
-
-func captureBudgetFromConfig(rc config.RecoveryConfig) recovery.CaptureBudget {
-	b := recovery.DefaultCaptureBudget()
-	if rc.CaptureTimeout.Duration() > 0 {
-		b.Timeout = rc.CaptureTimeout.Duration()
-	}
-	if rc.MaxBundleMiB > 0 {
-		b.MaxBundleBytes = int64(rc.MaxBundleMiB) << 20
-	}
-	if rc.MaxUntrackedFileMiB > 0 {
-		b.MaxUntrackedFileBytes = int64(rc.MaxUntrackedFileMiB) << 20
-	}
-	if rc.MaxUntrackedTotalMiB > 0 {
-		b.MaxUntrackedTotalBytes = int64(rc.MaxUntrackedTotalMiB) << 20
-	}
-	if b.MaxUntrackedTotalBytes > b.MaxBundleBytes {
-		b.MaxUntrackedTotalBytes = b.MaxBundleBytes
-	}
-	// config.Validate explicitly allows max_untracked_file_mib > max_untracked_total_mib,
-	// and a single file can never exceed the total untracked cap. Clamp instead of
-	// discarding all user [recovery] settings back to defaults.
-	if b.MaxUntrackedFileBytes > b.MaxUntrackedTotalBytes {
-		b.MaxUntrackedFileBytes = b.MaxUntrackedTotalBytes
-	}
-	if err := b.Validate(); err != nil {
-		return recovery.DefaultCaptureBudget()
-	}
-	return b
 }

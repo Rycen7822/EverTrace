@@ -5,7 +5,6 @@ package daemon
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync/atomic"
 	"time"
 
@@ -13,7 +12,6 @@ import (
 	"evertrace/internal/dream"
 	"evertrace/internal/forgetting"
 	"evertrace/internal/governance"
-	"evertrace/internal/hostwire"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/recovery"
@@ -151,6 +149,7 @@ func (c *dynamicSemanticClient) CooldownRemaining(endpoint string) time.Duration
 func (c *dynamicSemanticClient) ResetCircuitForReload(endpoints ...string) {
 	if c.circuit != nil {
 		c.circuit.Reset(endpoints...)
+		return
 	}
 	if cur := c.current.Load(); cur != nil {
 		cur.ResetCircuitForReload(endpoints...)
@@ -158,10 +157,14 @@ func (c *dynamicSemanticClient) ResetCircuitForReload(endpoints ...string) {
 }
 
 func (c *dynamicSemanticClient) SetMaxConcurrency(limit uint8) {
-	if c.sem != nil && limit > 0 {
-		c.sem.SetLimit(limit)
+	if limit == 0 {
+		return
 	}
-	if cur := c.current.Load(); cur != nil && limit > 0 {
+	if c.sem != nil {
+		c.sem.SetLimit(limit)
+		return
+	}
+	if cur := c.current.Load(); cur != nil {
 		cur.SetMaxConcurrency(limit)
 	}
 }
@@ -216,13 +219,6 @@ func (c *dynamicEmbeddingClient) Dimensions() uint32 {
 func (c *dynamicEmbeddingClient) BatchSize() uint16 {
 	if cur := c.current.Load(); cur != nil {
 		return cur.BatchSize()
-	}
-	return 0
-}
-
-func (c *dynamicEmbeddingClient) DailyCallBudget() uint32 {
-	if cur := c.current.Load(); cur != nil {
-		return cur.DailyCallBudget()
 	}
 	return 0
 }
@@ -337,40 +333,37 @@ type sqliteBundleStore struct {
 
 var _ recovery.BundleStore = (*sqliteBundleStore)(nil)
 
-func (s *sqliteBundleStore) InsertPending(ctx context.Context, rec recovery.BundleRecord) error {
+func recoveryRecordToStoreBundle(rec recovery.BundleRecord) store.RecoveryBundle {
 	var fp *string
 	if rec.FenceFingerprint != "" {
 		v := rec.FenceFingerprint
 		fp = &v
 	}
+	return store.RecoveryBundle{
+		BundleID:         rec.BundleID.String(),
+		RequestID:        rec.RequestID.String(),
+		RepositoryID:     rec.RepositoryID.String(),
+		WorktreeID:       rec.WorktreeID.String(),
+		Status:           string(rec.Status),
+		FenceFingerprint: fp,
+		CreatedAtUS:      rec.CreatedAtUs,
+		MetadataJSON:     rec.MetadataJSON,
+		PayloadZstd:      rec.PayloadZstd,
+	}
+}
+
+func (s *sqliteBundleStore) InsertPending(ctx context.Context, rec recovery.BundleRecord) error {
+	b := recoveryRecordToStoreBundle(rec)
 	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		stmt, _, err := tx.Conn().Prepare(`DELETE FROM recovery_bundles WHERE request_id = ? AND status = 'pending' AND bundle_id <> ?`)
-		if err != nil {
-			return err
-		}
-		stmt.BindText(1, rec.RequestID.String())
-		stmt.BindText(2, rec.BundleID.String())
-		execErr := stmt.Exec()
-		stmt.Close()
-		if execErr != nil {
-			return execErr
-		}
-		return tx.UpsertRecoveryBundle(store.RecoveryBundle{
-			BundleID:         rec.BundleID.String(),
-			RequestID:        rec.RequestID.String(),
-			RepositoryID:     rec.RepositoryID.String(),
-			WorktreeID:       rec.WorktreeID.String(),
-			Status:           string(rec.Status),
-			FenceFingerprint: fp,
-			CreatedAtUS:      rec.CreatedAtUs,
-			MetadataJSON:     rec.MetadataJSON,
-			PayloadZstd:      rec.PayloadZstd,
-		})
+		return tx.InsertPendingRecoveryBundle(b)
 	})
 }
 
 func (s *sqliteBundleStore) CompleteBundle(ctx context.Context, rec recovery.BundleRecord) error {
-	return s.upsert(ctx, rec)
+	b := recoveryRecordToStoreBundle(rec)
+	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertRecoveryBundle(b)
+	})
 }
 
 func (s *sqliteBundleStore) GetByRequestID(ctx context.Context, reqID model.RecoveryCaptureRequestID) (recovery.BundleRecord, bool, error) {
@@ -395,27 +388,6 @@ func (s *sqliteBundleStore) GetByRequestID(ctx context.Context, reqID model.Reco
 		return nil
 	})
 	return out, found, err
-}
-
-func (s *sqliteBundleStore) upsert(ctx context.Context, rec recovery.BundleRecord) error {
-	var fp *string
-	if rec.FenceFingerprint != "" {
-		v := rec.FenceFingerprint
-		fp = &v
-	}
-	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		return tx.UpsertRecoveryBundle(store.RecoveryBundle{
-			BundleID:         rec.BundleID.String(),
-			RequestID:        rec.RequestID.String(),
-			RepositoryID:     rec.RepositoryID.String(),
-			WorktreeID:       rec.WorktreeID.String(),
-			Status:           string(rec.Status),
-			FenceFingerprint: fp,
-			CreatedAtUS:      rec.CreatedAtUs,
-			MetadataJSON:     rec.MetadataJSON,
-			PayloadZstd:      rec.PayloadZstd,
-		})
-	})
 }
 
 func (s *sqliteBundleStore) GetBundle(ctx context.Context, bundleID model.RecoveryBundleID) (recovery.BundleRecord, bool, error) {
@@ -484,29 +456,6 @@ func storeBundleToRecovery(b *store.RecoveryBundle) (recovery.BundleRecord, erro
 		MetadataJSON:     b.MetadataJSON,
 		PayloadZstd:      b.PayloadZstd,
 	}, nil
-}
-
-// --- Runtime Snapshot Backup Sanitizer ---
-
-// SanitizeRuntimeSnapshotForBackup decodes an ETRUN001 v4 runtime snapshot,
-// clears transient recall cues via hostwire.RuntimeSnapshot.SanitizedForBackup,
-// and re-encodes it for store.QuiesceForBackup.
-func SanitizeRuntimeSnapshotForBackup(raw []byte) ([]byte, error) {
-	snap, err := hostwire.DecodeSnapshot(raw)
-	if err != nil {
-		return nil, fmt.Errorf("daemon: decode runtime snapshot for backup: %w", err)
-	}
-	sanitized, err := snap.SanitizedForBackup()
-	if err != nil {
-		return nil, fmt.Errorf("daemon: sanitize runtime snapshot for backup: %w", err)
-	}
-	return sanitized.Encode()
-}
-
-// ValidateRuntimeSnapshotForBackup verifies that raw is a valid ETRUN001 v4 snapshot.
-func ValidateRuntimeSnapshotForBackup(raw []byte) error {
-	_, err := hostwire.DecodeSnapshot(raw)
-	return err
 }
 
 // --- Function Clock Adapter ---

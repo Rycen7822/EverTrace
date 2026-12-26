@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,6 +29,7 @@ import (
 	"evertrace/internal/recall"
 	"evertrace/internal/recovery"
 	"evertrace/internal/scheduler"
+	"evertrace/internal/security"
 	"evertrace/internal/store"
 
 	"github.com/google/uuid"
@@ -79,9 +79,6 @@ func (d *Daemon) SocketPath() string {
 
 // DataDir returns the canonical daemon data directory.
 func (d *Daemon) DataDir() string { return d.dataDir }
-
-// ConfigPath returns the resolved absolute config.toml path.
-func (d *Daemon) ConfigPath() string { return d.configPath }
 
 // RuntimeSnapshot returns a safe copy of the currently published ETRUN001 v4 snapshot.
 func (d *Daemon) RuntimeSnapshot() *hostwire.RuntimeSnapshot {
@@ -151,18 +148,7 @@ func (d *Daemon) configWriteOptimistic(
 	if err != nil {
 		return nil, mapConfigErr(err)
 	}
-	switch res.Outcome {
-	case config.ReloadOutcomeApplied:
-		d.clearWatchRejection()
-		d.syncLogLevel()
-		if d.scheduler != nil {
-			d.scheduler.WakeNow()
-		}
-	case config.ReloadOutcomeRestartRequired:
-		d.clearWatchRejection()
-	}
-	d.logger.Info("configuration result", "outcome", res.Outcome)
-	return mapReloadResult(res), nil
+	return d.finishConfigReload(res), nil
 }
 
 // ConfigReload reloads config.toml from disk with request-id idempotency.
@@ -188,10 +174,13 @@ func (d *Daemon) configReload(
 	if err != nil {
 		return nil, mapConfigErr(err)
 	}
+	return d.finishConfigReload(res), nil
+}
+
+func (d *Daemon) finishConfigReload(res config.ReloadResult) *ipc.ConfigReloadResponse {
 	switch res.Outcome {
 	case config.ReloadOutcomeApplied:
 		d.clearWatchRejection()
-		d.syncLogLevel()
 		if d.scheduler != nil {
 			d.scheduler.WakeNow()
 		}
@@ -199,7 +188,7 @@ func (d *Daemon) configReload(
 		d.clearWatchRejection()
 	}
 	d.logger.Info("configuration result", "outcome", res.Outcome)
-	return mapReloadResult(res), nil
+	return mapReloadResult(res)
 }
 
 // RunRegisteredHostCanary executes a canary probe against a registered host ID
@@ -294,7 +283,9 @@ func (d *Daemon) triggerDeepDream(
 	}
 
 	// Persistent cross-restart idempotency check.
-	if replayed, found, err := d.lookupDeepDreamAudit(ctx, reqID.String(), targetID); err != nil {
+	if replayed, found, err := lookupAuditReplay[ipc.DeepDreamTriggerResponse](
+		ctx, d, reqID.String(), "trigger_deep_dream", "deep_dream", targetID,
+	); err != nil {
 		return nil, err
 	} else if found {
 		return replayed, nil
@@ -324,7 +315,7 @@ func (d *Daemon) triggerDeepDream(
 		resp.QueuedJobIDs = codec.NonNilSlice[model.JobID](queued)
 	}
 
-	if err := d.persistDeepDreamAudit(ctx, reqID.String(), targetID, resp); err != nil {
+	if err := d.persistAuditReplay(ctx, reqID.String(), "cli_admin", "trigger_deep_dream", "deep_dream", targetID, resp); err != nil {
 		return nil, err
 	}
 	if len(resp.QueuedJobIDs) > 0 && d.scheduler != nil {
@@ -718,21 +709,9 @@ func (d *Daemon) handleSessionImportAdmin(
 func (d *Daemon) resolveSessionSourceKeys(ctx context.Context, idOrKey string) ([]string, error) {
 	var keys []string
 	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`
-			SELECT source_key FROM sessions
-			WHERE source_key = ? OR session_id = ?
-			ORDER BY source_key ASC
-		`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		stmt.BindText(1, idOrKey)
-		stmt.BindText(2, idOrKey)
-		for stmt.Step() {
-			keys = append(keys, stmt.ColumnText(0))
-		}
-		return stmt.Err()
+		var rErr error
+		keys, rErr = rx.ResolveSessionSourceKeys(idOrKey)
+		return rErr
 	})
 	if err != nil {
 		return nil, mapSubsystemErr(err)
@@ -959,7 +938,9 @@ func (d *Daemon) handleRequestRecovery(
 	}
 
 	targetKey := cmd.RecoveryBundleID.String() + "|" + cmd.TargetWorktreeInstanceID.String() + "|" + string(cmd.ApplicationKind)
-	if replayed, found, err := d.lookupRecoveryActionAudit(ctx, reqID.String(), targetKey); err != nil {
+	if replayed, found, err := lookupAuditReplay[ipc.RecoveryActionResponse](
+		ctx, d, reqID.String(), "request_recovery", "recovery_bundle", targetKey,
+	); err != nil {
 		return ipc.RecoveryActionResponse{}, err
 	} else if found {
 		replayed.Replayed = true
@@ -1011,7 +992,7 @@ func (d *Daemon) handleRequestRecovery(
 		ApplicationStatus:     &appStatus,
 		Replayed:              false,
 	}
-	if err := d.persistRecoveryActionAudit(ctx, reqID.String(), targetKey, out); err != nil {
+	if err := d.persistAuditReplay(ctx, reqID.String(), "cli_admin", "request_recovery", "recovery_bundle", targetKey, out); err != nil {
 		return ipc.RecoveryActionResponse{}, err
 	}
 	return out, nil
@@ -1023,27 +1004,15 @@ func (d *Daemon) loadActiveWorktreePath(ctx context.Context, wtID model.Worktree
 		found bool
 	)
 	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`
-			SELECT w.current_path
-			FROM worktrees w
-			JOIN repositories r ON r.repository_id = w.repository_id
-			LEFT JOIN scope_purges sp ON sp.repository_id = r.repository_id
-			WHERE w.worktree_id = ? AND w.is_current = 1 AND w.lifecycle = 'active'
-			  AND w.current_path IS NOT NULL
-			  AND r.user_disabled = 0 AND r.trust_revoked = 0
-			  AND sp.repository_id IS NULL
-			LIMIT 1
-		`)
-		if err != nil {
-			return err
+		wts, rErr := rx.ListActiveAdmittedWorktrees(wtID.String())
+		if rErr != nil {
+			return rErr
 		}
-		defer stmt.Close()
-		stmt.BindText(1, wtID.String())
-		if stmt.Step() {
-			path = stmt.ColumnText(0)
-			found = path != ""
+		if len(wts) > 0 && wts[0].CurrentPath != "" {
+			path = wts[0].CurrentPath
+			found = true
 		}
-		return stmt.Err()
+		return nil
 	})
 	if err != nil {
 		return "", false, mapSubsystemErr(err)
@@ -1127,15 +1096,22 @@ func (d *Daemon) resolveAdmittedWorktreeForPeer(
 		}
 	}
 
-	// 2. Fallback to kernel-observed /proc/<pid>/cwd when target path is omitted
-	// or did not match an admitted worktree.
-	peerCwd, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", cc.PeerCred.PID))
-	if err != nil || peerCwd == "" {
-		return "", "", "", false, nil
+	// 2. Fallback to pinned /proc/<pid>/cwd when target path is omitted or did
+	// not match an admitted worktree, verifying UID/namespaces and revalidating
+	// against PID reuse and deleted working directories (fail closed on error).
+	peerCwd, err := readVerifiedPeerCwd(cc.PeerCred)
+	if err != nil {
+		return "", "", "", false, model.NewError(
+			model.ErrorScopeUnresolved,
+			"recovery peer cwd could not be verified",
+		)
 	}
 	resolvedPeerCwd, err := filepath.EvalSymlinks(filepath.Clean(peerCwd))
 	if err != nil || resolvedPeerCwd == "" {
-		return "", "", "", false, nil
+		return "", "", "", false, model.NewError(
+			model.ErrorScopeUnresolved,
+			"recovery peer cwd could not be canonicalized",
+		)
 	}
 	wt, found, ambiguous := matchDeepestAdmittedWorktree(filepath.Clean(resolvedPeerCwd), worktrees)
 	if ambiguous {
@@ -1147,31 +1123,51 @@ func (d *Daemon) resolveAdmittedWorktreeForPeer(
 	return wt.repoID, wt.wtID, wt.root, true, nil
 }
 
+func readVerifiedPeerCwd(cred *ipc.PeerCredentials) (string, error) {
+	euid := uint32(os.Geteuid())
+	if cred == nil || cred.PID <= 0 || cred.UID != euid {
+		return "", security.ErrPeerUnauthorized
+	}
+	selfProc, err := security.InspectProcess(int32(os.Getpid()))
+	if err != nil {
+		return "", err
+	}
+	defer selfProc.Close()
+
+	peerProc, err := security.InspectProcess(cred.PID)
+	if err != nil {
+		return "", err
+	}
+	defer peerProc.Close()
+
+	if peerProc.UID() != cred.UID || peerProc.UID() != euid ||
+		peerProc.Namespaces() != selfProc.Namespaces() {
+		return "", security.ErrPeerUnauthorized
+	}
+	cwd, err := peerProc.ReadCwd()
+	if err != nil {
+		return "", err
+	}
+	if err := peerProc.Revalidate(); err != nil {
+		return "", err
+	}
+	return cwd, nil
+}
+
 func (d *Daemon) loadActiveAdmittedWorktrees(ctx context.Context) ([]admittedWorktreeEntry, error) {
 	var out []admittedWorktreeEntry
 	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`
-			SELECT w.repository_id, w.worktree_id, w.current_path
-			FROM worktrees w
-			JOIN repositories r ON r.repository_id = w.repository_id
-			LEFT JOIN scope_purges sp ON sp.repository_id = r.repository_id
-			WHERE w.is_current = 1 AND w.lifecycle = 'active'
-			  AND w.current_path IS NOT NULL
-			  AND r.user_disabled = 0 AND r.trust_revoked = 0
-			  AND sp.repository_id IS NULL
-		`)
-		if err != nil {
-			return err
+		wts, rErr := rx.ListActiveAdmittedWorktrees("")
+		if rErr != nil {
+			return rErr
 		}
-		defer stmt.Close()
-		for stmt.Step() {
-			rID, rErr := model.ParseRepositoryID(stmt.ColumnText(0))
-			wID, wErr := model.ParseWorktreeID(stmt.ColumnText(1))
-			rawRoot := stmt.ColumnText(2)
-			if rErr != nil || wErr != nil || rawRoot == "" {
+		for _, wt := range wts {
+			rID, rErr := model.ParseRepositoryID(wt.RepositoryID)
+			wID, wErr := model.ParseWorktreeID(wt.WorktreeID)
+			if rErr != nil || wErr != nil || wt.CurrentPath == "" {
 				continue
 			}
-			root := filepath.Clean(rawRoot)
+			root := filepath.Clean(wt.CurrentPath)
 			if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != "" {
 				root = filepath.Clean(resolved)
 			}
@@ -1181,7 +1177,7 @@ func (d *Daemon) loadActiveAdmittedWorktrees(ctx context.Context) ([]admittedWor
 				root:   root,
 			})
 		}
-		return stmt.Err()
+		return nil
 	})
 	if err != nil {
 		return nil, mapSubsystemErr(err)
@@ -1303,59 +1299,43 @@ func isStrictAncestorOfAdmittedWorktree(
 
 // --- Audit Idempotency Helpers ---
 
-func (d *Daemon) lookupDeepDreamAudit(
+func lookupAuditReplay[T any](
 	ctx context.Context,
-	requestID, targetID string,
-) (*ipc.DeepDreamTriggerResponse, bool, error) {
-	var (
-		found            bool
-		storedAction     string
-		storedTargetKind string
-		storedTarget     string
-		rawPayload       string
-	)
+	d *Daemon,
+	requestID, expectedAction, expectedKind, expectedTarget string,
+) (*T, bool, error) {
+	var ev *store.GovernanceAuditEvent
 	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`
-			SELECT action, target_kind, target_id, payload_json
-			FROM governance_audit_events
-			WHERE request_id = ?
-		`)
-		if err != nil {
-			return err
+		var rErr error
+		ev, rErr = rx.GetGovernanceAuditByRequestID(requestID)
+		if errors.Is(rErr, store.ErrNotFound) {
+			ev = nil
+			return nil
 		}
-		defer stmt.Close()
-		stmt.BindText(1, requestID)
-		if stmt.Step() {
-			storedAction = stmt.ColumnText(0)
-			storedTargetKind = stmt.ColumnText(1)
-			storedTarget = stmt.ColumnText(2)
-			rawPayload = stmt.ColumnText(3)
-			found = true
-		}
-		return stmt.Err()
+		return rErr
 	})
 	if err != nil {
 		return nil, false, mapSubsystemErr(err)
 	}
-	if !found {
+	if ev == nil {
 		return nil, false, nil
 	}
-	if storedAction != "trigger_deep_dream" || storedTargetKind != "deep_dream" || storedTarget != targetID {
-		return nil, false, model.NewError(model.ErrorConflict, "trigger_deep_dream request_id conflict")
+	if ev.Action != expectedAction || ev.TargetKind != expectedKind || ev.TargetID != expectedTarget {
+		return nil, false, model.NewError(model.ErrorConflict, expectedAction+" request_id conflict")
 	}
-	var stored ipc.DeepDreamTriggerResponse
-	if err := json.Unmarshal([]byte(rawPayload), &stored); err != nil {
+	var stored T
+	if err := json.Unmarshal([]byte(ev.PayloadJSON), &stored); err != nil {
 		return nil, false, mapSubsystemErr(err)
 	}
 	return &stored, true, nil
 }
 
-func (d *Daemon) persistDeepDreamAudit(
+func (d *Daemon) persistAuditReplay(
 	ctx context.Context,
-	requestID, targetID string,
-	resp ipc.DeepDreamTriggerResponse,
+	requestID, actor, action, targetKind, targetID string,
+	payload any,
 ) error {
-	raw, err := json.Marshal(resp)
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return model.NewError(model.ErrorInternal, err.Error())
 	}
@@ -1367,88 +1347,10 @@ func (d *Daemon) persistDeepDreamAudit(
 		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
 			AuditID:      "audit:" + aid.String(),
 			RequestID:    requestID,
-			Actor:        "cli_admin",
-			Action:       "trigger_deep_dream",
-			TargetKind:   "deep_dream",
+			Actor:        actor,
+			Action:       action,
+			TargetKind:   targetKind,
 			TargetID:     targetID,
-			OccurredAtUS: d.nowUS(),
-			PayloadJSON:  string(raw),
-		})
-		return err
-	}); err != nil {
-		return mapSubsystemErr(err)
-	}
-	return nil
-}
-
-func (d *Daemon) lookupRecoveryActionAudit(
-	ctx context.Context,
-	requestID, targetKey string,
-) (*ipc.RecoveryActionResponse, bool, error) {
-	var (
-		found            bool
-		storedAction     string
-		storedTargetKind string
-		storedTarget     string
-		rawPayload       string
-	)
-	err := d.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`
-			SELECT action, target_kind, target_id, payload_json
-			FROM governance_audit_events
-			WHERE request_id = ?
-		`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		stmt.BindText(1, requestID)
-		if stmt.Step() {
-			storedAction = stmt.ColumnText(0)
-			storedTargetKind = stmt.ColumnText(1)
-			storedTarget = stmt.ColumnText(2)
-			rawPayload = stmt.ColumnText(3)
-			found = true
-		}
-		return stmt.Err()
-	})
-	if err != nil {
-		return nil, false, mapSubsystemErr(err)
-	}
-	if !found {
-		return nil, false, nil
-	}
-	if storedAction != "request_recovery" || storedTargetKind != "recovery_bundle" || storedTarget != targetKey {
-		return nil, false, model.NewError(model.ErrorConflict, "request_recovery request_id conflict")
-	}
-	var stored ipc.RecoveryActionResponse
-	if err := json.Unmarshal([]byte(rawPayload), &stored); err != nil {
-		return nil, false, mapSubsystemErr(err)
-	}
-	return &stored, true, nil
-}
-
-func (d *Daemon) persistRecoveryActionAudit(
-	ctx context.Context,
-	requestID, targetKey string,
-	resp ipc.RecoveryActionResponse,
-) error {
-	raw, err := json.Marshal(resp)
-	if err != nil {
-		return model.NewError(model.ErrorInternal, err.Error())
-	}
-	aid, err := uuid.NewV7()
-	if err != nil {
-		return model.NewError(model.ErrorInternal, err.Error())
-	}
-	if err := d.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-			AuditID:      "audit:" + aid.String(),
-			RequestID:    requestID,
-			Actor:        "cli_admin",
-			Action:       "request_recovery",
-			TargetKind:   "recovery_bundle",
-			TargetID:     targetKey,
 			OccurredAtUS: d.nowUS(),
 			PayloadJSON:  string(raw),
 		})

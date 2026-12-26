@@ -11,8 +11,6 @@ import (
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/adapter/agy"
-	"evertrace/internal/adapter/codex"
-	"evertrace/internal/adapter/pi"
 	"evertrace/internal/importer"
 	"evertrace/internal/ipc"
 	"evertrace/internal/mcpsvc"
@@ -31,24 +29,14 @@ type HostCanaryService struct {
 	adapters   map[adapter.HostKind]adapter.HostAdapter
 	bindings   *mcpsvc.McpBindingAuthority
 
-	mu        sync.RWMutex
-	lastDiag  *ipc.HostCanaryDiagnostic
-	roots     map[catalogRootKey]importer.CatalogRoot
-	obsTrust  repo.ObservedTrustRoots
-	regHosts  []ipc.RegisteredHostInfo
+	mu       sync.RWMutex
+	lastDiag *ipc.HostCanaryDiagnostic
+	roots    map[catalogRootKey]importer.CatalogRoot
 }
 
 type catalogRootKey struct {
 	kind adapter.HostKind
 	path string
-}
-
-type hostHomes struct {
-	home            string
-	codexHome       string
-	piAgentDir      string
-	geminiConfigDir string
-	geminiRootDir   string
 }
 
 func newHostCanaryService(
@@ -73,111 +61,66 @@ func newHostCanaryService(
 	return svc
 }
 
-func (h *HostCanaryService) resolveHomes() hostHomes {
-	get := func(k string) string {
-		v, _ := h.lookupEnv(k)
-		return v
-	}
-	validAbs := func(p string) string {
-		if p == "" {
-			return ""
-		}
-		if _, err := security.ValidateLexicalAbsolutePath(p); err != nil {
-			return ""
-		}
-		return filepath.Clean(p)
-	}
-
-	home := validAbs(get("HOME"))
-	codexHome := validAbs(get("CODEX_HOME"))
-	if codexHome == "" && home != "" {
-		codexHome = filepath.Join(home, ".codex")
-	}
-
-	piDir := validAbs(get("PI_CODING_AGENT_DIR"))
-	if piDir == "" && home != "" {
-		if d, err := pi.DefaultAgentDir(home, ""); err == nil {
-			piDir = validAbs(d)
-		}
-	}
-
-	agyEnv := get("EVERTRACE_AGY_HOME")
-	var geminiRoot, geminiCfg string
-	if home != "" || agyEnv != "" {
-		if g, err := agy.GeminiDirFromEnv(home, agyEnv); err == nil {
-			geminiRoot = validAbs(g)
-			if geminiRoot != "" {
-				geminiCfg = filepath.Join(geminiRoot, "config")
-			}
-		}
-	}
-
-	return hostHomes{
-		home:            home,
-		codexHome:       codexHome,
-		piAgentDir:      piDir,
-		geminiConfigDir: geminiCfg,
-		geminiRootDir:   geminiRoot,
-	}
-}
-
 // BootstrapRegisteredHosts inspects all 3 host installations (Codex, Pi, AGY),
 // builds the RegisteredHostInfo registry, and seeds ready session catalog roots.
 func (h *HostCanaryService) BootstrapRegisteredHosts() []ipc.RegisteredHostInfo {
-	homes := h.resolveHomes()
-	hosts := make([]ipc.RegisteredHostInfo, 0, 3)
+	homes := adapter.ResolveHostHomes(h.lookupEnv)
+	specs := [3]struct {
+		kind     adapter.HostKind
+		cfgFile  string
+		sessRoot string
+	}{
+		{
+			kind:     adapter.HostCodex,
+			cfgFile:  joinIfNonEmpty(homes.CodexHome, "config.toml"),
+			sessRoot: joinIfNonEmpty(homes.CodexHome, "sessions"),
+		},
+		{
+			kind:     adapter.HostPi,
+			cfgFile:  joinIfNonEmpty(homes.PiAgentDir, "mcp.json"),
+			sessRoot: joinIfNonEmpty(homes.PiAgentDir, "sessions"),
+		},
+		{
+			kind:     adapter.HostAgy,
+			cfgFile:  agyMCPConfigPath(homes.GeminiConfigDir),
+			sessRoot: joinIfNonEmpty(homes.GeminiRootDir, "antigravity", "brain"),
+		},
+	}
 
-	// 1. Codex
-	codexVerified := false
-	if homes.codexHome != "" {
-		cfgFile := filepath.Join(homes.codexHome, "config.toml")
-		if _, err := codex.InstalledWiringTargets(h.dataDir, h.configPath, cfgFile); err == nil {
-			codexVerified = true
+	hosts := make([]ipc.RegisteredHostInfo, 0, len(specs))
+	for _, sp := range specs {
+		verified := false
+		if sp.cfgFile != "" {
+			if adp := h.adapters[sp.kind]; adp != nil {
+				if targets, err := adp.VerifyWiring(h.dataDir, h.configPath, sp.cfgFile); err == nil && targets.Verified {
+					verified = true
+				}
+			}
 		}
-		h.RegisterSessionRoot(adapter.HostCodex, filepath.Join(homes.codexHome, "sessions"))
-	}
-	hosts = append(hosts, ipc.RegisteredHostInfo{
-		HostID:         adapter.HostCodex.RegisteredHostID(),
-		Label:          adapter.HostCodex.Label(),
-		WiringVerified: codexVerified,
-	})
-
-	// 2. Pi
-	piVerified := false
-	if homes.piAgentDir != "" {
-		mcpPath := filepath.Join(homes.piAgentDir, "mcp.json")
-		if _, err := pi.VerifyWiringDetailed(h.dataDir, h.configPath, mcpPath); err == nil {
-			piVerified = true
+		if sp.sessRoot != "" {
+			h.RegisterSessionRoot(sp.kind, sp.sessRoot)
 		}
-		h.RegisterSessionRoot(adapter.HostPi, filepath.Join(homes.piAgentDir, "sessions"))
+		hosts = append(hosts, ipc.RegisteredHostInfo{
+			HostID:         sp.kind.RegisteredHostID(),
+			Label:          sp.kind.Label(),
+			WiringVerified: verified,
+		})
 	}
-	hosts = append(hosts, ipc.RegisteredHostInfo{
-		HostID:         adapter.HostPi.RegisteredHostID(),
-		Label:          adapter.HostPi.Label(),
-		WiringVerified: piVerified,
-	})
-
-	// 3. Antigravity (AGY)
-	agyVerified := false
-	if homes.geminiConfigDir != "" {
-		mcpPath := agy.ManagedMCPConfigPath(homes.geminiConfigDir)
-		if _, err := agy.InstalledWiringTargets(h.dataDir, h.configPath, mcpPath); err == nil {
-			agyVerified = true
-		}
-	}
-	if homes.geminiRootDir != "" {
-		h.RegisterSessionRoot(adapter.HostAgy, filepath.Join(homes.geminiRootDir, "antigravity", "brain"))
-	}
-	hosts = append(hosts, ipc.RegisteredHostInfo{
-		HostID:         adapter.HostAgy.RegisteredHostID(),
-		Label:          adapter.HostAgy.Label(),
-		WiringVerified: agyVerified,
-	})
-
-	h.mu.Lock()
-	h.regHosts = hosts
-	h.mu.Unlock()
 	return hosts
+}
+
+func joinIfNonEmpty(base string, elem ...string) string {
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(append([]string{base}, elem...)...)
+}
+
+func agyMCPConfigPath(geminiConfigDir string) string {
+	if geminiConfigDir == "" {
+		return ""
+	}
+	return agy.ManagedMCPConfigPath(geminiConfigDir)
 }
 
 // RegisterSessionRoot adds a session catalog root if it exists as a safe directory
@@ -254,23 +197,23 @@ func (h *HostCanaryService) RegisteredHosts() []ipc.RegisteredHostInfo {
 // BuildReadAuthority builds a current-config ReadAuthority from the daemon's
 // resolved host home directories (falling back to Unavailable when none exist).
 func (h *HostCanaryService) BuildReadAuthority() *repo.ReadAuthority {
-	homes := h.resolveHomes()
-	return repo.NewCurrentConfigAuthority(homes.codexHome, homes.piAgentDir, homes.geminiConfigDir)
+	homes := adapter.ResolveHostHomes(h.lookupEnv)
+	return repo.NewCurrentConfigAuthority(homes.CodexHome, homes.PiAgentDir, homes.GeminiConfigDir)
 }
 
 // ObserveHostReportForHook infers an optional ObservedHostReport from a hook's
 // transcript path and registers its session catalog root.
 func (h *HostCanaryService) ObserveHostReportForHook(transcriptPath *string) *mcpsvc.ObservedHostReport {
-	homes := h.resolveHomes()
+	homes := adapter.ResolveHostHomes(h.lookupEnv)
 	obs := repo.ObservedTrustRoots{}
-	if homes.codexHome != "" {
-		obs.CodexConfigRoots = []string{homes.codexHome}
+	if homes.CodexHome != "" {
+		obs.CodexConfigRoots = []string{homes.CodexHome}
 	}
-	if homes.piAgentDir != "" {
-		obs.PiConfigRoots = []string{homes.piAgentDir}
+	if homes.PiAgentDir != "" {
+		obs.PiConfigRoots = []string{homes.PiAgentDir}
 	}
-	if homes.geminiConfigDir != "" {
-		obs.VerifiedAgyConfigRoots = []string{homes.geminiConfigDir}
+	if homes.GeminiConfigDir != "" {
+		obs.VerifiedAgyConfigRoots = []string{homes.GeminiConfigDir}
 	}
 
 	var detectedKind adapter.HostKind
@@ -292,15 +235,15 @@ func (h *HostCanaryService) ObserveHostReportForHook(transcriptPath *string) *mc
 	report := &mcpsvc.ObservedHostReport{
 		HostKind:      string(detectedKind),
 		ObservedRoots: obs,
-		Home:          homes.home,
+		Home:          homes.HomeDir,
 	}
 	switch detectedKind {
 	case adapter.HostCodex:
-		report.ConfigRoot = homes.codexHome
+		report.ConfigRoot = homes.CodexHome
 	case adapter.HostPi:
-		report.ConfigRoot = homes.piAgentDir
+		report.ConfigRoot = homes.PiAgentDir
 	case adapter.HostAgy:
-		report.ConfigRoot = homes.geminiConfigDir
+		report.ConfigRoot = homes.GeminiConfigDir
 	}
 	if !report.HasTrustRoots() {
 		return nil
@@ -343,7 +286,7 @@ func (h *HostCanaryService) Run(ctx context.Context, hostExecutable, hostConfig 
 // RunRegistered executes a host canary against one of the 3 registered host IDs:
 // `codex_installed`, `pi_installed`, or `agy_installed`.
 func (h *HostCanaryService) RunRegistered(ctx context.Context, hostID string, hostConfigOverride *string) (ipc.HostCanaryDiagnostic, error) {
-	homes := h.resolveHomes()
+	homes := adapter.ResolveHostHomes(h.lookupEnv)
 	var (
 		kind       adapter.HostKind
 		defaultCfg string
@@ -351,19 +294,13 @@ func (h *HostCanaryService) RunRegistered(ctx context.Context, hostID string, ho
 	switch hostID {
 	case adapter.HostCodex.RegisteredHostID():
 		kind = adapter.HostCodex
-		if homes.codexHome != "" {
-			defaultCfg = filepath.Join(homes.codexHome, "config.toml")
-		}
+		defaultCfg = joinIfNonEmpty(homes.CodexHome, "config.toml")
 	case adapter.HostPi.RegisteredHostID():
 		kind = adapter.HostPi
-		if homes.piAgentDir != "" {
-			defaultCfg = filepath.Join(homes.piAgentDir, "mcp.json")
-		}
+		defaultCfg = joinIfNonEmpty(homes.PiAgentDir, "mcp.json")
 	case adapter.HostAgy.RegisteredHostID():
 		kind = adapter.HostAgy
-		if homes.geminiConfigDir != "" {
-			defaultCfg = agy.ManagedMCPConfigPath(homes.geminiConfigDir)
-		}
+		defaultCfg = agyMCPConfigPath(homes.GeminiConfigDir)
 	default:
 		return ipc.HostCanaryDiagnostic{}, model.NewError(model.ErrorInvalidInput, "unknown registered host_id")
 	}
@@ -379,23 +316,11 @@ func (h *HostCanaryService) RunRegistered(ctx context.Context, hostID string, ho
 		return h.recordDiag(ipc.HostCanaryDiagnostic{Status: ipc.HostCanaryUnavailable}), nil
 	}
 
-	// Discover installed host executable from verified wiring.
+	// Discover installed host executable polymorphically from verified wiring.
 	var hostExe string
-	switch kind {
-	case adapter.HostCodex:
-		info, err := codex.InstalledWiringTargets(h.dataDir, h.configPath, hostCfg)
-		if err == nil {
-			hostExe = info.HostExecutable
-		}
-	case adapter.HostPi:
-		info, err := pi.VerifyWiringDetailed(h.dataDir, h.configPath, hostCfg)
-		if err == nil {
-			hostExe = info.HostExecutable
-		}
-	case adapter.HostAgy:
-		info, err := agy.InstalledWiringTargets(h.dataDir, h.configPath, hostCfg)
-		if err == nil {
-			hostExe = info.HostExecutable
+	if adp := h.adapters[kind]; adp != nil {
+		if targets, err := adp.VerifyWiring(h.dataDir, h.configPath, hostCfg); err == nil {
+			hostExe = targets.HostExecutable
 		}
 	}
 	if hostExe == "" {

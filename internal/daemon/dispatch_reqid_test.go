@@ -114,15 +114,18 @@ func TestDaemonCrossActionRequestIDCollisionDeepDreamNoSideEffects(t *testing.T)
 		}
 	}
 
-	// 3. Direct persistDeepDreamAudit conflict (simulating a concurrent race) MUST map
+	// 3. Direct persistAuditReplay conflict (simulating a concurrent race) MUST map
 	// store.ErrConflict to model.ErrorConflict, never raw store error / internal.
-	persistErr := d.persistDeepDreamAudit(ctx, sharedReqID.String(), repoID.String(), ipc.DeepDreamTriggerResponse{
-		Status:              ipc.DeepDreamQueued,
-		QueuedJobIDs:        codec.NonNilSlice[model.JobID]{},
-		SkippedRepositories: 0,
-	})
+	persistErr := d.persistAuditReplay(
+		ctx, sharedReqID.String(), "cli_admin", "trigger_deep_dream", "deep_dream", repoID.String(),
+		ipc.DeepDreamTriggerResponse{
+			Status:              ipc.DeepDreamQueued,
+			QueuedJobIDs:        codec.NonNilSlice[model.JobID]{},
+			SkippedRepositories: 0,
+		},
+	)
 	if code, ok := ipc.ErrorCodeOf(persistErr); !ok || code != model.ErrorConflict {
-		t.Fatalf("persistDeepDreamAudit conflict err=%v, want model.ErrorConflict", persistErr)
+		t.Fatalf("persistAuditReplay(deep_dream) conflict err=%v, want model.ErrorConflict", persistErr)
 	}
 
 	// 4. Positive control: fresh request_id queues a real deep_dream_v1 job and replays idempotently.
@@ -304,17 +307,20 @@ func TestDaemonCrossActionRequestIDCollisionRecoveryNoDiskMutation(t *testing.T)
 		t.Fatalf("hello.txt mutated despite cross-action request_id conflict: got %q, want %q", string(diskBytes), origContent)
 	}
 
-	// 3. Direct persistRecoveryActionAudit conflict (simulating a concurrent race) MUST map
+	// 3. Direct persistAuditReplay conflict (simulating a concurrent race) MUST map
 	// store.ErrConflict to model.ErrorConflict, never raw store error / internal.
 	appID := model.NewRecoveryApplicationID()
 	status := ipc.RecoveryApplicationApplied
 	targetKey := term.RecoveryBundleID.String() + "|" + wtID.String() + "|" + string(ipc.RecoveryApplicationPatch)
-	persistErr := d.persistRecoveryActionAudit(ctx, sharedReqID.String(), targetKey, ipc.RecoveryActionResponse{
-		RecoveryApplicationID: &appID,
-		ApplicationStatus:     &status,
-	})
+	persistErr := d.persistAuditReplay(
+		ctx, sharedReqID.String(), "cli_admin", "request_recovery", "recovery_bundle", targetKey,
+		ipc.RecoveryActionResponse{
+			RecoveryApplicationID: &appID,
+			ApplicationStatus:     &status,
+		},
+	)
 	if code, ok := ipc.ErrorCodeOf(persistErr); !ok || code != model.ErrorConflict {
-		t.Fatalf("persistRecoveryActionAudit conflict err=%v, want model.ErrorConflict", persistErr)
+		t.Fatalf("persistAuditReplay(recovery) conflict err=%v, want model.ErrorConflict", persistErr)
 	}
 
 	// 4. Positive control: fresh request_id applies the patch cleanly and replays with Replayed=true.

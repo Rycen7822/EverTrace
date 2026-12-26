@@ -430,8 +430,8 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		d.Store(),
 		store.BackupOptions{
 			JobID:                   bkJobID,
-			SanitizeRuntimeSnapshot: daemon.SanitizeRuntimeSnapshotForBackup,
-			ValidateRuntimeSnapshot: daemon.ValidateRuntimeSnapshotForBackup,
+			SanitizeRuntimeSnapshot: hostwire.SanitizeSnapshotBytes,
+			ValidateRuntimeSnapshot: hostwire.ValidateSnapshotBytes,
 			NowUS:                   time.Now().UTC().UnixMicro(),
 		},
 		scheduler.MaintenanceHooks{},
@@ -441,7 +441,7 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		t.Fatalf("QuiesceForBackup failed under concurrent load: %v", bkErr)
 	}
 	if _, err := store.VerifyBackup(bkRes.BackupDir, store.VerifyBackupOptions{
-		ValidateRuntimeSnapshot: daemon.ValidateRuntimeSnapshotForBackup,
+		ValidateRuntimeSnapshot: hostwire.ValidateSnapshotBytes,
 	}); err != nil {
 		t.Fatalf("VerifyBackup failed: %v", err)
 	}
