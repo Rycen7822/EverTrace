@@ -536,7 +536,7 @@ func (s *Server) enrichMemoryItem(rx *store.ReadTx, item store.MemoryBrowseItem)
 				row.scopeRef = "global"
 			}
 			// Load referenced atom for preview text (mirrors memories.py:_card).
-			if atomObj, err := lookupAtomByRevision(rx, cm.AtomRevisionID.String()); err == nil && atomObj != nil {
+			if _, atomObj, err := lookupAtomByRef(rx, cm.AtomRevisionID.String()); err == nil && atomObj != nil {
 				row.epistemic = string(atomObj.EpistemicStatus)
 				row.authority = string(atomObj.Authority)
 				row.lifecycle = string(atomObj.LifecycleStatus)
@@ -552,7 +552,7 @@ func (s *Server) enrichMemoryItem(rx *store.ReadTx, item store.MemoryBrowseItem)
 		if err := codec.UnmarshalStrict([]byte(item.PayloadJSON), &d); err == nil {
 			epLabel, epGoal := "", ""
 			if d.EpisodeRevisionID != nil {
-				if ep, err := lookupWorkEpisodeByRevision(rx, d.EpisodeRevisionID.String()); err == nil && ep != nil {
+				if _, ep, err := lookupWorkEpisodeByRef(rx, d.EpisodeRevisionID.String()); err == nil && ep != nil {
 					epLabel = ep.PhaseContract.PhaseLabel
 					epGoal = ep.PhaseContract.LocalGoal
 				}
@@ -630,46 +630,50 @@ func (row memoryCardRow) toListItemView(reason *ReviewReasonView) ListItemView {
 	}
 }
 
-func (s *Server) queryFilteredMemories(
+func (q normalizedMemoryQuery) hasPostEnrichFilters() bool {
+	return q.EpistemicStatus != nil || q.Authority != nil || q.AtomLifecycle != nil || q.Vitality != nil
+}
+
+func (s *Server) queryRawMemories(
 	rx *store.ReadTx,
 	q normalizedMemoryQuery,
-) (totalInScope int64, matched []memoryCardRow, scopeAvailable bool, err error) {
+) (rawItems []store.MemoryBrowseItem, scopeAvailable bool, err error) {
 	scopeAvailable = true
 	if q.Selection.Kind == "repository" {
 		purged, pErr := rx.IsRepositoryPurged(q.Selection.RepositoryID)
 		if pErr != nil {
-			return 0, nil, false, pErr
+			return nil, false, pErr
 		}
 		if purged {
-			return 0, nil, false, nil
+			return nil, false, nil
 		}
 		r, rErr := rx.GetRepository(q.Selection.RepositoryID)
 		if rErr != nil || r == nil || r.UserDisabled || r.TrustRevoked {
-			return 0, nil, false, nil
+			return nil, false, nil
 		}
 	} else if q.Selection.Kind == "worktree" {
 		wt, wtErr := rx.GetCurrentWorktree(q.Selection.WorktreeID)
 		if wtErr != nil || wt == nil {
-			return 0, nil, false, nil
+			return nil, false, nil
 		}
 		purged, pErr := rx.IsRepositoryPurged(wt.RepositoryID)
 		if pErr != nil {
-			return 0, nil, false, pErr
+			return nil, false, pErr
 		}
 		if purged {
-			return 0, nil, false, nil
+			return nil, false, nil
 		}
 		r, rErr := rx.GetRepository(wt.RepositoryID)
 		if rErr != nil || r == nil || r.UserDisabled || r.TrustRevoked {
-			return 0, nil, false, nil
+			return nil, false, nil
 		}
 	} else if q.Selection.Kind == "task" {
 		ok, tErr := rx.IsTaskReadable(q.Selection.TaskID)
 		if tErr != nil {
-			return 0, nil, false, tErr
+			return nil, false, tErr
 		}
 		if !ok {
-			return 0, nil, false, nil
+			return nil, false, nil
 		}
 	}
 
@@ -689,7 +693,6 @@ func (s *Server) queryFilteredMemories(
 		filters = []store.MemoryBrowseFilter{store.MemoryFilterAll}
 	}
 
-	var rawItems []store.MemoryBrowseItem
 	for _, f := range filters {
 		sq := store.MemoryBrowseQuery{
 			Order:         store.MemoryBrowseOrder(q.Order),
@@ -707,7 +710,7 @@ func (s *Server) queryFilteredMemories(
 		}
 		items, _, err := rx.ListMemories(sq)
 		if err != nil {
-			return 0, nil, false, err
+			return nil, false, err
 		}
 		rawItems = append(rawItems, items...)
 	}
@@ -718,7 +721,8 @@ func (s *Server) queryFilteredMemories(
 		for _, it := range rawItems {
 			if q.Selection.Kind == "global" && it.ScopeKind == "global" {
 				filtered = append(filtered, it)
-			} else if q.Selection.Kind == "unassigned" && it.RepositoryID == nil && it.WorktreeID == nil && it.TaskID == nil && it.ScopeKind != "global" {
+			} else if q.Selection.Kind == "unassigned" &&
+				it.RepositoryID == nil && it.WorktreeID == nil && it.TaskID == nil && it.ScopeKind != "global" {
 				filtered = append(filtered, it)
 			}
 		}
@@ -727,8 +731,23 @@ func (s *Server) queryFilteredMemories(
 
 	// Re-sort combined sets cleanly to guarantee exact ordering across merged filters.
 	sortMemoryBrowseItems(rawItems, q.Order)
-	totalInScope = int64(len(rawItems))
+	return rawItems, scopeAvailable, nil
+}
 
+func (s *Server) enrichMemoryItems(rx *store.ReadTx, rawItems []store.MemoryBrowseItem) []memoryCardRow {
+	rows := make([]memoryCardRow, 0, len(rawItems))
+	for _, it := range rawItems {
+		rows = append(rows, s.enrichMemoryItem(rx, it))
+	}
+	return rows
+}
+
+func (s *Server) filterEnrichedMemories(
+	rx *store.ReadTx,
+	rawItems []store.MemoryBrowseItem,
+	q normalizedMemoryQuery,
+) []memoryCardRow {
+	matched := make([]memoryCardRow, 0, len(rawItems))
 	for _, it := range rawItems {
 		row := s.enrichMemoryItem(rx, it)
 		if q.EpistemicStatus != nil && row.epistemic != *q.EpistemicStatus {
@@ -751,7 +770,7 @@ func (s *Server) queryFilteredMemories(
 		}
 		matched = append(matched, row)
 	}
-	return totalInScope, matched, scopeAvailable, nil
+	return matched
 }
 
 func sortMemoryBrowseItems(items []store.MemoryBrowseItem, order string) {
@@ -841,7 +860,10 @@ func (s *Server) handleReadList(ctx context.Context, payload map[string]any) (an
 	const pageLimit = 32
 	var (
 		totalCount     int64
-		matched        []memoryCardRow
+		matchingCount  int64
+		rem            []memoryCardRow
+		hasMore        bool
+		cursorConflict bool
 		scopeAvailable bool
 		frontier       uint64
 	)
@@ -851,30 +873,67 @@ func (s *Server) handleReadList(ctx context.Context, payload map[string]any) (an
 			return err
 		}
 		frontier = uint64(max(meta.SeqCounter, 0))
-		totalCount, matched, scopeAvailable, err = s.queryFilteredMemories(rx, q)
-		return err
+		rawItems, avail, err := s.queryRawMemories(rx, q)
+		if err != nil {
+			return err
+		}
+		scopeAvailable = avail
+		totalCount = int64(len(rawItems))
+
+		if !q.hasPostEnrichFilters() {
+			matchingCount = totalCount
+			startIdx := 0
+			if cursor != nil {
+				found := false
+				for i, it := range rawItems {
+					if it.RowID == cursor.After.RowID && it.UpdatedSeq == cursor.After.SourceEventSeq {
+						startIdx = i + 1
+						found = true
+						break
+					}
+				}
+				if !found {
+					cursorConflict = true
+					return nil
+				}
+			}
+			remRaw := rawItems[startIdx:]
+			hasMore = len(remRaw) > pageLimit
+			if hasMore {
+				remRaw = remRaw[:pageLimit]
+			}
+			rem = s.enrichMemoryItems(rx, remRaw)
+			return nil
+		}
+
+		matched := s.filterEnrichedMemories(rx, rawItems, q)
+		matchingCount = int64(len(matched))
+		startIdx := 0
+		if cursor != nil {
+			found := false
+			for i, row := range matched {
+				if row.item.RowID == cursor.After.RowID && row.item.UpdatedSeq == cursor.After.SourceEventSeq {
+					startIdx = i + 1
+					found = true
+					break
+				}
+			}
+			if !found {
+				cursorConflict = true
+				return nil
+			}
+		}
+		rem = matched[startIdx:]
+		hasMore = len(rem) > pageLimit
+		if hasMore {
+			rem = rem[:pageLimit]
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
-
-	startIdx := 0
-	if cursor != nil {
-		found := false
-		for i, row := range matched {
-			if row.item.RowID == cursor.After.RowID && row.item.UpdatedSeq == cursor.After.SourceEventSeq {
-				startIdx = i + 1
-				found = true
-				break
-			}
-		}
-		if !found {
-			return map[string]any{"conflict": true}, nil
-		}
-	}
-	rem := matched[startIdx:]
-	hasMore := len(rem) > pageLimit
-	if hasMore {
-		rem = rem[:pageLimit]
+	if cursorConflict {
+		return map[string]any{"conflict": true}, nil
 	}
 
 	viewItems := make([]ListItemView, 0, len(rem))
@@ -917,7 +976,7 @@ func (s *Server) handleReadList(ctx context.Context, payload map[string]any) (an
 		"degraded":               false,
 		"query":                  q.present(),
 		"total_count":            strconv.FormatInt(totalCount, 10),
-		"matching_count":         strconv.FormatInt(int64(len(matched)), 10),
+		"matching_count":         strconv.FormatInt(matchingCount, 10),
 		"scope_available":        scopeAvailable,
 		"counts_complete":        true,
 		"unresolved_scope_count": "0",
@@ -1030,43 +1089,39 @@ func (s *Server) handleReadOverview(ctx context.Context, payload map[string]any)
 		}
 		sQ := baseQ
 		sQ.Kind = "summaries"
-		_, summaries, scopeAvailable, err = s.queryFilteredMemories(rx, sQ)
+		sRaw, sAvail, err := s.queryRawMemories(rx, sQ)
 		if err != nil {
 			return err
 		}
-		summaryTotal = int64(len(summaries))
+		summaryTotal = int64(len(sRaw))
+		if len(sRaw) > limit {
+			sRaw = sRaw[:limit]
+		}
+		summaries = s.enrichMemoryItems(rx, sRaw)
 
 		fQ := baseQ
 		fQ.Kind = "facts_and_constraints"
-		_, facts, fAvail, err := s.queryFilteredMemories(rx, fQ)
+		fRaw, fAvail, err := s.queryRawMemories(rx, fQ)
 		if err != nil {
 			return err
 		}
 		mQ := baseQ
 		mQ.Kind = "methods"
-		_, methods, mAvail, err := s.queryFilteredMemories(rx, mQ)
+		mRaw, mAvail, err := s.queryRawMemories(rx, mQ)
 		if err != nil {
 			return err
 		}
-		scopeAvailable = scopeAvailable && fAvail && mAvail
-		formalTotal = int64(len(facts) + len(methods))
+		scopeAvailable = sAvail && fAvail && mAvail
+		formalTotal = int64(len(fRaw) + len(mRaw))
 
-		merged := make([]memoryCardRow, 0, len(facts)+len(methods))
-		merged = append(merged, facts...)
-		merged = append(merged, methods...)
-		sort.Slice(merged, func(i, j int) bool {
-			if useEvent && merged[i].eventTimeUS != merged[j].eventTimeUS {
-				return merged[i].eventTimeUS > merged[j].eventTimeUS
-			}
-			if merged[i].item.UpdatedSeq != merged[j].item.UpdatedSeq {
-				return merged[i].item.UpdatedSeq > merged[j].item.UpdatedSeq
-			}
-			return merged[i].item.RowID < merged[j].item.RowID
-		})
-		if len(merged) > limit {
-			merged = merged[:limit]
+		mergedRaw := make([]store.MemoryBrowseItem, 0, len(fRaw)+len(mRaw))
+		mergedRaw = append(mergedRaw, fRaw...)
+		mergedRaw = append(mergedRaw, mRaw...)
+		sortMemoryBrowseItems(mergedRaw, order)
+		if len(mergedRaw) > limit {
+			mergedRaw = mergedRaw[:limit]
 		}
-		changes = merged
+		changes = s.enrichMemoryItems(rx, mergedRaw)
 
 		if !scopeAvailable {
 			return nil
@@ -1437,18 +1492,18 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 					return lErr
 				}
 				for _, r := range repos {
-					if ok, rErr := isRepositoryReadableTx(rx, r); rErr == nil && ok {
+					if ok, rErr := rx.IsRepositoryReadable(r); rErr == nil && ok {
 						linkedIDs[r] = true
 					}
 				}
 				for _, w := range wts {
-					if ok, wErr := isScopeReadableTx(rx, "", w); wErr == nil && ok {
+					if ok, wErr := rx.IsScopeReadable("", w, ""); wErr == nil && ok {
 						linkedIDs[w] = true
 					}
 				}
 			}
 		} else if parent != nil && parent.Kind == "worktree" {
-			wtOK, wErr := isScopeReadableTx(rx, "", parent.WorktreeID)
+			wtOK, wErr := rx.IsScopeReadable("", parent.WorktreeID, "")
 			if wErr != nil {
 				return wErr
 			}
