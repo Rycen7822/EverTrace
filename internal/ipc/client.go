@@ -22,7 +22,6 @@ type LocalClient struct {
 	clientKind     ClientKind
 	negotiatedMax  int
 	frameTimeout   time.Duration
-	serverBuildID  string
 	socketIdentity *socketIdentity
 }
 
@@ -142,7 +141,6 @@ func Connect(
 			clientKind:     kind,
 			negotiatedMax:  int(ack.MaxFrame),
 			frameTimeout:   frameTimeout,
-			serverBuildID:  ack.BuildID,
 			socketIdentity: preID,
 		}, nil
 	case ServerEnvelopeError:
@@ -156,12 +154,6 @@ func Connect(
 		return nil, ErrUnexpectedMessage
 	}
 }
-
-// NegotiatedMax returns the negotiated maximum frame payload size in bytes.
-func (c *LocalClient) NegotiatedMax() int { return c.negotiatedMax }
-
-// ServerBuildID returns the build_id echoed in HandshakeAck.
-func (c *LocalClient) ServerBuildID() string { return c.serverBuildID }
 
 // Close closes the underlying Unix-domain connection.
 func (c *LocalClient) Close() error {

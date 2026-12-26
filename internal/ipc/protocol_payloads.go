@@ -1,846 +1,15 @@
 package ipc
 
 import (
-	"bytes"
-	"encoding/json"
-	"encoding/json/jsontext"
-	"errors"
 	"fmt"
-	"io"
 	"strings"
-	"unicode/utf8"
 
 	"evertrace/internal/codec"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 )
 
-// ClientKind identifies the caller class authenticating over evertraced-v1.sock.
-type ClientKind string
-
-const (
-	ClientCLI  ClientKind = "cli"
-	ClientHook ClientKind = "hook"
-	ClientMCP  ClientKind = "mcp"
-	ClientWeb  ClientKind = "web"
-)
-
-func (k ClientKind) Valid() bool {
-	switch k {
-	case ClientCLI, ClientHook, ClientMCP, ClientWeb:
-		return true
-	default:
-		return false
-	}
-}
-
-func (k *ClientKind) UnmarshalText(b []byte) error {
-	v := ClientKind(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: client_kind=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*k = v
-	return nil
-}
-
-// Handshake is the mandatory first client frame on every UDS connection.
-type Handshake struct {
-	ProtocolVersion uint32     `json:"protocol_version"`
-	ClientKind      ClientKind `json:"client_kind"`
-	BuildID         string     `json:"build_id"`
-	MaxFrame        uint32     `json:"max_frame"`
-}
-
-// HandshakeAck is the daemon's handshake response establishing negotiated_max.
-type HandshakeAck struct {
-	ProtocolVersion uint32 `json:"protocol_version"`
-	BuildID         string `json:"build_id"`
-	MaxFrame        uint32 `json:"max_frame"`
-}
-
-// Notification is the closed set of asynchronous daemon-to-client notifications.
-type Notification string
-
-const (
-	NotificationServerStopping Notification = "server_stopping"
-)
-
-func (n Notification) Valid() bool { return n == NotificationServerStopping }
-
-func (n *Notification) UnmarshalText(b []byte) error {
-	v := Notification(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: notification=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*n = v
-	return nil
-}
-
-// NotificationEnvelope wraps a server notification body.
-type NotificationEnvelope struct {
-	Notification Notification `json:"notification"`
-}
-
-// ClientEnvelopeKind discriminates client-to-server wire frames.
-type ClientEnvelopeKind string
-
-const (
-	ClientEnvelopeHandshake ClientEnvelopeKind = "handshake"
-	ClientEnvelopeCommand   ClientEnvelopeKind = "command"
-)
-
-// ClientEnvelope is the adjacently tagged (`kind` + `body`) client wire frame.
-type ClientEnvelope struct {
-	Kind      ClientEnvelopeKind
-	Handshake *Handshake
-	Command   *CommandEnvelope
-}
-
-func (e ClientEnvelope) MarshalJSON() ([]byte, error) {
-	switch e.Kind {
-	case ClientEnvelopeHandshake:
-		if e.Handshake == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalAdjacent("kind", string(ClientEnvelopeHandshake), "body", *e.Handshake, true)
-	case ClientEnvelopeCommand:
-		if e.Command == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalAdjacent("kind", string(ClientEnvelopeCommand), "body", *e.Command, true)
-	default:
-		return nil, ErrFrameSerialization
-	}
-}
-
-func (e *ClientEnvelope) UnmarshalJSON(data []byte) error {
-	tag, body, hasBody, err := codec.UnmarshalAdjacent(data, "kind", "body")
-	if err != nil {
-		return err
-	}
-	if !hasBody {
-		return fmt.Errorf("%w: missing body", ErrFrameInvalidJSON)
-	}
-	switch ClientEnvelopeKind(tag) {
-	case ClientEnvelopeHandshake:
-		var hs Handshake
-		if err := codec.UnmarshalStrict(body, &hs); err != nil {
-			return err
-		}
-		if !hs.ClientKind.Valid() {
-			return fmt.Errorf("%w: missing client_kind", ErrFrameInvalidJSON)
-		}
-		*e = ClientEnvelope{Kind: ClientEnvelopeHandshake, Handshake: &hs}
-		return nil
-	case ClientEnvelopeCommand:
-		var cmd CommandEnvelope
-		if err := codec.UnmarshalStrict(body, &cmd); err != nil {
-			return err
-		}
-		if err := cmd.RequestID.Validate(); err != nil {
-			return err
-		}
-		if cmd.Command.Kind == "" {
-			return fmt.Errorf("%w: missing command", ErrFrameInvalidJSON)
-		}
-		*e = ClientEnvelope{Kind: ClientEnvelopeCommand, Command: &cmd}
-		return nil
-	default:
-		return fmt.Errorf("%w: client envelope kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-}
-
-// ServerEnvelopeKind discriminates server-to-client wire frames.
-type ServerEnvelopeKind string
-
-const (
-	ServerEnvelopeHandshakeAck ServerEnvelopeKind = "handshake_ack"
-	ServerEnvelopeResponse     ServerEnvelopeKind = "response"
-	ServerEnvelopeNotification ServerEnvelopeKind = "notification"
-	ServerEnvelopeError        ServerEnvelopeKind = "error"
-)
-
-// ServerEnvelope is the adjacently tagged (`kind` + `body`) daemon wire frame.
-type ServerEnvelope struct {
-	Kind         ServerEnvelopeKind
-	HandshakeAck *HandshakeAck
-	Response     *ResponseEnvelope
-	Notification *NotificationEnvelope
-	Error        *WireError
-}
-
-func (e ServerEnvelope) MarshalJSON() ([]byte, error) {
-	switch e.Kind {
-	case ServerEnvelopeHandshakeAck:
-		if e.HandshakeAck == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalAdjacent("kind", string(ServerEnvelopeHandshakeAck), "body", *e.HandshakeAck, true)
-	case ServerEnvelopeResponse:
-		if e.Response == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalAdjacent("kind", string(ServerEnvelopeResponse), "body", *e.Response, true)
-	case ServerEnvelopeNotification:
-		if e.Notification == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalAdjacent("kind", string(ServerEnvelopeNotification), "body", *e.Notification, true)
-	case ServerEnvelopeError:
-		if e.Error == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalAdjacent("kind", string(ServerEnvelopeError), "body", *e.Error, true)
-	default:
-		return nil, ErrFrameSerialization
-	}
-}
-
-func (e *ServerEnvelope) UnmarshalJSON(data []byte) error {
-	tag, body, hasBody, err := codec.UnmarshalAdjacent(data, "kind", "body")
-	if err != nil {
-		return err
-	}
-	if !hasBody {
-		return fmt.Errorf("%w: missing body", ErrFrameInvalidJSON)
-	}
-	switch ServerEnvelopeKind(tag) {
-	case ServerEnvelopeHandshakeAck:
-		var ack HandshakeAck
-		if err := codec.UnmarshalStrict(body, &ack); err != nil {
-			return err
-		}
-		*e = ServerEnvelope{Kind: ServerEnvelopeHandshakeAck, HandshakeAck: &ack}
-		return nil
-	case ServerEnvelopeResponse:
-		var resp ResponseEnvelope
-		if err := codec.UnmarshalStrict(body, &resp); err != nil {
-			return err
-		}
-		if err := resp.RequestID.Validate(); err != nil {
-			return err
-		}
-		if resp.Response.Kind == "" {
-			return fmt.Errorf("%w: missing response", ErrFrameInvalidJSON)
-		}
-		*e = ServerEnvelope{Kind: ServerEnvelopeResponse, Response: &resp}
-		return nil
-	case ServerEnvelopeNotification:
-		var notif NotificationEnvelope
-		if err := codec.UnmarshalStrict(body, &notif); err != nil {
-			return err
-		}
-		if !notif.Notification.Valid() {
-			return fmt.Errorf("%w: invalid notification", ErrFrameInvalidJSON)
-		}
-		*e = ServerEnvelope{Kind: ServerEnvelopeNotification, Notification: &notif}
-		return nil
-	case ServerEnvelopeError:
-		var we WireError
-		if err := codec.UnmarshalStrict(body, &we); err != nil {
-			return err
-		}
-		if err := we.Validate(); err != nil {
-			return err
-		}
-		*e = ServerEnvelope{Kind: ServerEnvelopeError, Error: &we}
-		return nil
-	default:
-		return fmt.Errorf("%w: server envelope kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-}
-
-// --- Command & Response Envelopes ---
-
-type CommandEnvelope struct {
-	RequestID model.RequestID `json:"request_id"`
-	Command   Command         `json:"command"`
-}
-
-type ResponseEnvelope struct {
-	RequestID model.RequestID `json:"request_id"`
-	Response  Response        `json:"response"`
-}
-
-// CommandKind enumerates all 16 retained RPCs + WebLease (17 total).
-type CommandKind string
-
-const (
-	CommandHealth                  CommandKind = "health"
-	CommandConfigReload            CommandKind = "config_reload"
-	CommandConfigRead              CommandKind = "config_read"
-	CommandConfigWrite             CommandKind = "config_write"
-	CommandRunHostCanary           CommandKind = "run_host_canary"
-	CommandRunRegisteredHostCanary CommandKind = "run_registered_host_canary"
-	CommandRecoveryBarrier         CommandKind = "recovery_barrier"
-	CommandRequestRecovery         CommandKind = "request_recovery"
-	CommandIssueMcpBinding         CommandKind = "issue_mcp_binding"
-	CommandObserveSessionSource    CommandKind = "observe_session_source"
-	CommandMcpCall                 CommandKind = "mcp_call"
-	CommandMcpReturned             CommandKind = "mcp_returned"
-	CommandRecallCue               CommandKind = "recall_cue"
-	CommandSessionImportAdmin      CommandKind = "session_import_admin"
-	CommandHumanGovernance         CommandKind = "human_governance"
-	CommandTriggerDeepDream        CommandKind = "trigger_deep_dream"
-	CommandWebLease                CommandKind = "web_lease"
-)
-
-// Command is the closed externally-tagged union of daemon RPC commands.
-type Command struct {
-	Kind                    CommandKind
-	ConfigWrite             *ConfigWriteCommand
-	RunHostCanary           *RunHostCanaryCommand
-	RunRegisteredHostCanary *RunRegisteredHostCanaryCommand
-	RecoveryBarrier         *RecoveryBarrierLocator
-	RequestRecovery         *RequestRecoveryCommand
-	IssueMcpBinding         *McpBindingIssueCommand
-	ObserveSessionSource    *ObserveSessionSourceCommand
-	McpCall                 *McpCallCommand
-	McpReturned             *McpReturnedCommand
-	RecallCue               *RecallCueCommand
-	SessionImportAdmin      *SessionImportAdminCommand
-	HumanGovernance         *HumanGovernanceRequest
-	TriggerDeepDream        *TriggerDeepDreamCommand
-	WebLease                *WebLeaseCommand
-}
-
-// IsDurable reports whether cmd is a durable mutation that must run to
-// completion once admitted even if the client socket disconnects.
-func (c Command) IsDurable() bool {
-	switch c.Kind {
-	case CommandConfigWrite,
-		CommandConfigReload,
-		CommandSessionImportAdmin,
-		CommandRequestRecovery,
-		CommandRunRegisteredHostCanary,
-		CommandTriggerDeepDream:
-		return true
-	case CommandHumanGovernance:
-		return c.HumanGovernance != nil &&
-			(c.HumanGovernance.Operation == HumanGovernanceExport ||
-				c.HumanGovernance.Operation == HumanGovernanceAct)
-	default:
-		return false
-	}
-}
-
-// IsCancellableRead reports whether cmd is a fast read RPC subject to peer-EOF
-// cancellation, pipelining rejection, and WebReadTimeout (8s).
-func (c Command) IsCancellableRead(kind ClientKind) bool {
-	if c.IsDurable() || c.Kind == CommandWebLease {
-		return false
-	}
-	switch kind {
-	case ClientWeb:
-		return true
-	case ClientCLI:
-		switch c.Kind {
-		case CommandHealth, CommandConfigRead:
-			return true
-		case CommandHumanGovernance:
-			return c.HumanGovernance != nil && c.HumanGovernance.Operation == HumanGovernanceRead
-		default:
-			return false
-		}
-	default:
-		return false
-	}
-}
-
-// AllowedFor enforces the closed Go v2 ClientKind authorization matrix.
-func (c Command) AllowedFor(kind ClientKind, verifiedWeb bool) bool {
-	switch c.Kind {
-	case CommandHealth:
-		switch kind {
-		case ClientCLI, ClientHook, ClientMCP:
-			return true
-		case ClientWeb:
-			return verifiedWeb
-		default:
-			return false
-		}
-	case CommandConfigRead,
-		CommandConfigWrite,
-		CommandConfigReload,
-		CommandRunHostCanary,
-		CommandRunRegisteredHostCanary,
-		CommandRequestRecovery,
-		CommandSessionImportAdmin,
-		CommandTriggerDeepDream,
-		CommandHumanGovernance:
-		return kind == ClientCLI
-	case CommandRecoveryBarrier,
-		CommandIssueMcpBinding,
-		CommandObserveSessionSource,
-		CommandRecallCue:
-		return kind == ClientHook
-	case CommandMcpCall,
-		CommandMcpReturned:
-		return kind == ClientMCP
-	case CommandWebLease:
-		return kind == ClientWeb && verifiedWeb
-	default:
-		return false
-	}
-}
-
-// Validate performs wire-level semantic validation before dispatch.
-func (c Command) Validate() bool {
-	switch c.Kind {
-	case CommandHealth, CommandConfigReload, CommandConfigRead:
-		return true
-	case CommandConfigWrite:
-		return c.ConfigWrite != nil
-	case CommandRunHostCanary:
-		return c.RunHostCanary != nil
-	case CommandRunRegisteredHostCanary:
-		return c.RunRegisteredHostCanary != nil
-	case CommandRecoveryBarrier:
-		return c.RecoveryBarrier != nil && c.RecoveryBarrier.Validate()
-	case CommandRequestRecovery:
-		return c.RequestRecovery != nil && c.RequestRecovery.Validate()
-	case CommandIssueMcpBinding:
-		return c.IssueMcpBinding != nil && c.IssueMcpBinding.OriginalInput.Validate() == nil
-	case CommandObserveSessionSource:
-		return c.ObserveSessionSource != nil && c.ObserveSessionSource.Validate()
-	case CommandMcpCall:
-		return c.McpCall != nil && c.McpCall.Input.Validate() == nil
-	case CommandMcpReturned:
-		return c.McpReturned != nil && c.McpReturned.RequestID.Validate() == nil
-	case CommandRecallCue:
-		return c.RecallCue != nil && c.RecallCue.Validate()
-	case CommandSessionImportAdmin:
-		return c.SessionImportAdmin != nil && c.SessionImportAdmin.Action.Valid()
-	case CommandHumanGovernance:
-		return c.HumanGovernance != nil && c.HumanGovernance.Validate()
-	case CommandTriggerDeepDream:
-		if c.TriggerDeepDream == nil {
-			return false
-		}
-		if c.TriggerDeepDream.RepositoryID != nil {
-			return c.TriggerDeepDream.RepositoryID.Validate() == nil
-		}
-		return true
-	case CommandWebLease:
-		return c.WebLease != nil && c.WebLease.Validate()
-	default:
-		return false
-	}
-}
-
-func (c Command) MarshalJSON() ([]byte, error) {
-	switch c.Kind {
-	case CommandHealth:
-		return codec.MarshalCanonical(string(CommandHealth))
-	case CommandConfigReload:
-		return codec.MarshalCanonical(string(CommandConfigReload))
-	case CommandConfigRead:
-		return codec.MarshalCanonical(string(CommandConfigRead))
-	case CommandConfigWrite:
-		if c.ConfigWrite == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.ConfigWrite)
-	case CommandRunHostCanary:
-		if c.RunHostCanary == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.RunHostCanary)
-	case CommandRunRegisteredHostCanary:
-		if c.RunRegisteredHostCanary == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.RunRegisteredHostCanary)
-	case CommandRecoveryBarrier:
-		if c.RecoveryBarrier == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.RecoveryBarrier)
-	case CommandRequestRecovery:
-		if c.RequestRecovery == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.RequestRecovery)
-	case CommandIssueMcpBinding:
-		if c.IssueMcpBinding == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.IssueMcpBinding)
-	case CommandObserveSessionSource:
-		if c.ObserveSessionSource == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.ObserveSessionSource)
-	case CommandMcpCall:
-		if c.McpCall == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.McpCall)
-	case CommandMcpReturned:
-		if c.McpReturned == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.McpReturned)
-	case CommandRecallCue:
-		if c.RecallCue == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.RecallCue)
-	case CommandSessionImportAdmin:
-		if c.SessionImportAdmin == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.SessionImportAdmin)
-	case CommandHumanGovernance:
-		if c.HumanGovernance == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.HumanGovernance)
-	case CommandTriggerDeepDream:
-		if c.TriggerDeepDream == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.TriggerDeepDream)
-	case CommandWebLease:
-		if c.WebLease == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(c.Kind), *c.WebLease)
-	default:
-		return nil, ErrFrameSerialization
-	}
-}
-
-func (c *Command) UnmarshalJSON(data []byte) error {
-	variant, body, isUnit, err := unmarshalExternalEnum(data)
-	if err != nil {
-		return err
-	}
-	if isUnit {
-		switch CommandKind(variant) {
-		case CommandHealth, CommandConfigReload, CommandConfigRead:
-			*c = Command{Kind: CommandKind(variant)}
-			return nil
-		default:
-			return fmt.Errorf("%w: unit command=%q", codec.ErrUnknownDiscriminator, variant)
-		}
-	}
-	switch CommandKind(variant) {
-	case CommandConfigWrite:
-		var v ConfigWriteCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandConfigWrite, ConfigWrite: &v}
-	case CommandRunHostCanary:
-		var v RunHostCanaryCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandRunHostCanary, RunHostCanary: &v}
-	case CommandRunRegisteredHostCanary:
-		var v RunRegisteredHostCanaryCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandRunRegisteredHostCanary, RunRegisteredHostCanary: &v}
-	case CommandRecoveryBarrier:
-		var v RecoveryBarrierLocator
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandRecoveryBarrier, RecoveryBarrier: &v}
-	case CommandRequestRecovery:
-		var v RequestRecoveryCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandRequestRecovery, RequestRecovery: &v}
-	case CommandIssueMcpBinding:
-		var v McpBindingIssueCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandIssueMcpBinding, IssueMcpBinding: &v}
-	case CommandObserveSessionSource:
-		var v ObserveSessionSourceCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandObserveSessionSource, ObserveSessionSource: &v}
-	case CommandMcpCall:
-		var v McpCallCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandMcpCall, McpCall: &v}
-	case CommandMcpReturned:
-		var v McpReturnedCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		if err := v.RequestID.Validate(); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandMcpReturned, McpReturned: &v}
-	case CommandRecallCue:
-		var v RecallCueCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandRecallCue, RecallCue: &v}
-	case CommandSessionImportAdmin:
-		var v SessionImportAdminCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandSessionImportAdmin, SessionImportAdmin: &v}
-	case CommandHumanGovernance:
-		var v HumanGovernanceRequest
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandHumanGovernance, HumanGovernance: &v}
-	case CommandTriggerDeepDream:
-		var v TriggerDeepDreamCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandTriggerDeepDream, TriggerDeepDream: &v}
-	case CommandWebLease:
-		var v WebLeaseCommand
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*c = Command{Kind: CommandWebLease, WebLease: &v}
-	default:
-		return fmt.Errorf("%w: command=%q", codec.ErrUnknownDiscriminator, variant)
-	}
-	return nil
-}
-
-// ResponseKind enumerates all 14 retained responses + WebLeaseReady (15 total).
-type ResponseKind string
-
-const (
-	ResponseHealth                ResponseKind = "health"
-	ResponseConfigReload          ResponseKind = "config_reload"
-	ResponseConfigDocument        ResponseKind = "config_document"
-	ResponseHostCanary            ResponseKind = "host_canary"
-	ResponseRecoveryTerminal      ResponseKind = "recovery_terminal"
-	ResponseRecoveryAction        ResponseKind = "recovery_action"
-	ResponseMcpBindingIssued      ResponseKind = "mcp_binding_issued"
-	ResponseSessionSourceObserved ResponseKind = "session_source_observed"
-	ResponseMcpResult             ResponseKind = "mcp_result"
-	ResponseMcpReturned           ResponseKind = "mcp_returned"
-	ResponseRecallCue             ResponseKind = "recall_cue"
-	ResponseSessionImportAdmin    ResponseKind = "session_import_admin"
-	ResponseHumanGovernance       ResponseKind = "human_governance"
-	ResponseDeepDreamTriggered    ResponseKind = "deep_dream_triggered"
-	ResponseWebLeaseReady         ResponseKind = "web_lease_ready"
-)
-
-// Response is the closed externally-tagged union of daemon RPC responses.
-type Response struct {
-	Kind                  ResponseKind
-	Health                *HealthResponse
-	ConfigReload          *ConfigReloadResponse
-	ConfigDocument        *ConfigDocumentResponse
-	HostCanary            *HostCanaryDiagnostic
-	RecoveryTerminal      *RecoveryTerminalResponse
-	RecoveryAction        *RecoveryActionResponse
-	McpBindingIssued      *McpBindingIssuedResponse
-	SessionSourceObserved *SessionSourceObservedResponse
-	McpResult             *McpResultEnvelope
-	RecallCue             *RecallCueResponse
-	SessionImportAdmin    *SessionImportAdminResponse
-	HumanGovernance       *HumanGovernanceResponse
-	DeepDreamTriggered    *DeepDreamTriggerResponse
-	WebLeaseReady         *WebLeaseReadyResponse
-}
-
-func (r Response) MarshalJSON() ([]byte, error) {
-	switch r.Kind {
-	case ResponseMcpReturned:
-		return codec.MarshalCanonical(string(ResponseMcpReturned))
-	case ResponseHealth:
-		if r.Health == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.Health)
-	case ResponseConfigReload:
-		if r.ConfigReload == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.ConfigReload)
-	case ResponseConfigDocument:
-		if r.ConfigDocument == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.ConfigDocument)
-	case ResponseHostCanary:
-		if r.HostCanary == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.HostCanary)
-	case ResponseRecoveryTerminal:
-		if r.RecoveryTerminal == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.RecoveryTerminal)
-	case ResponseRecoveryAction:
-		if r.RecoveryAction == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.RecoveryAction)
-	case ResponseMcpBindingIssued:
-		if r.McpBindingIssued == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.McpBindingIssued)
-	case ResponseSessionSourceObserved:
-		if r.SessionSourceObserved == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.SessionSourceObserved)
-	case ResponseMcpResult:
-		if r.McpResult == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.McpResult)
-	case ResponseRecallCue:
-		if r.RecallCue == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.RecallCue)
-	case ResponseSessionImportAdmin:
-		if r.SessionImportAdmin == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.SessionImportAdmin)
-	case ResponseHumanGovernance:
-		if r.HumanGovernance == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.HumanGovernance)
-	case ResponseDeepDreamTriggered:
-		if r.DeepDreamTriggered == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.DeepDreamTriggered)
-	case ResponseWebLeaseReady:
-		if r.WebLeaseReady == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(r.Kind), *r.WebLeaseReady)
-	default:
-		return nil, ErrFrameSerialization
-	}
-}
-
-func (r *Response) UnmarshalJSON(data []byte) error {
-	variant, body, isUnit, err := unmarshalExternalEnum(data)
-	if err != nil {
-		return err
-	}
-	if isUnit {
-		if ResponseKind(variant) == ResponseMcpReturned {
-			*r = Response{Kind: ResponseMcpReturned}
-			return nil
-		}
-		return fmt.Errorf("%w: unit response=%q", codec.ErrUnknownDiscriminator, variant)
-	}
-	switch ResponseKind(variant) {
-	case ResponseHealth:
-		var v HealthResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseHealth, Health: &v}
-	case ResponseConfigReload:
-		var v ConfigReloadResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseConfigReload, ConfigReload: &v}
-	case ResponseConfigDocument:
-		var v ConfigDocumentResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseConfigDocument, ConfigDocument: &v}
-	case ResponseHostCanary:
-		var v HostCanaryDiagnostic
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseHostCanary, HostCanary: &v}
-	case ResponseRecoveryTerminal:
-		var v RecoveryTerminalResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseRecoveryTerminal, RecoveryTerminal: &v}
-	case ResponseRecoveryAction:
-		var v RecoveryActionResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseRecoveryAction, RecoveryAction: &v}
-	case ResponseMcpBindingIssued:
-		var v McpBindingIssuedResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseMcpBindingIssued, McpBindingIssued: &v}
-	case ResponseSessionSourceObserved:
-		var v SessionSourceObservedResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseSessionSourceObserved, SessionSourceObserved: &v}
-	case ResponseMcpResult:
-		var v McpResultEnvelope
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseMcpResult, McpResult: &v}
-	case ResponseRecallCue:
-		var v RecallCueResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseRecallCue, RecallCue: &v}
-	case ResponseSessionImportAdmin:
-		var v SessionImportAdminResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseSessionImportAdmin, SessionImportAdmin: &v}
-	case ResponseHumanGovernance:
-		var v HumanGovernanceResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseHumanGovernance, HumanGovernance: &v}
-	case ResponseDeepDreamTriggered:
-		var v DeepDreamTriggerResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseDeepDreamTriggered, DeepDreamTriggered: &v}
-	case ResponseWebLeaseReady:
-		var v WebLeaseReadyResponse
-		if err := codec.UnmarshalStrict(body, &v); err != nil {
-			return err
-		}
-		*r = Response{Kind: ResponseWebLeaseReady, WebLeaseReady: &v}
-	default:
-		return fmt.Errorf("%w: response=%q", codec.ErrUnknownDiscriminator, variant)
-	}
-	return nil
-}
-
-// --- Command & Response Payloads ---
+// --- Health & Host Canary Payloads ---
 
 type HealthMode string
 
@@ -853,14 +22,7 @@ func (m HealthMode) Valid() bool {
 	return m == HealthModeNormal || m == HealthModeMaintenance
 }
 
-func (m *HealthMode) UnmarshalText(b []byte) error {
-	v := HealthMode(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: health mode=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*m = v
-	return nil
-}
+func (m *HealthMode) UnmarshalText(b []byte) error { return unmarshalEnum(m, b, "health mode") }
 
 type HostCanaryStatus string
 
@@ -888,12 +50,7 @@ func (s HostCanaryStatus) Valid() bool {
 }
 
 func (s *HostCanaryStatus) UnmarshalText(b []byte) error {
-	v := HostCanaryStatus(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: host_canary status=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
+	return unmarshalEnum(s, b, "host_canary status")
 }
 
 type HostCanaryDiagnostic struct {
@@ -902,10 +59,6 @@ type HostCanaryDiagnostic struct {
 	McpClaimConsumed       bool             `json:"mcp_claim_consumed"`
 	CaptureReceiptObserved bool             `json:"capture_receipt_observed"`
 	SimulatedLocalSmoke    bool             `json:"simulated_local_smoke,omitempty"`
-}
-
-func (d HostCanaryDiagnostic) InstalledPathObserved() bool {
-	return d.Status == HostCanaryObserved && d.NativeDeliveryObserved && d.McpClaimConsumed
 }
 
 func (d HostCanaryDiagnostic) Validate() bool {
@@ -950,6 +103,8 @@ func (h HealthResponse) Validate() bool {
 	return h.ValidateAnyMode() && h.Mode == HealthModeNormal
 }
 
+// --- Config Payloads ---
+
 type ConfigWriteCommand struct {
 	Source           string `json:"source"`
 	ExpectedFileHash string `json:"expected_file_hash"`
@@ -981,12 +136,7 @@ func (o ConfigReloadOutcome) Valid() bool {
 }
 
 func (o *ConfigReloadOutcome) UnmarshalText(b []byte) error {
-	v := ConfigReloadOutcome(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: config_reload outcome=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*o = v
-	return nil
+	return unmarshalEnum(o, b, "config_reload outcome")
 }
 
 type ConfigReloadResponse struct {
@@ -1004,6 +154,8 @@ type RunRegisteredHostCanaryCommand struct {
 	HostID     string  `json:"host_id"`
 	HostConfig *string `json:"host_config,omitempty"`
 }
+
+// --- Recovery Payloads ---
 
 type RecoveryBarrierLocator struct {
 	SpoolRecordID            string                         `json:"spool_record_id"`
@@ -1065,12 +217,7 @@ func (s RecoveryRequestStatus) IsTerminal() bool {
 }
 
 func (s *RecoveryRequestStatus) UnmarshalText(b []byte) error {
-	v := RecoveryRequestStatus(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: recovery request status=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
+	return unmarshalEnum(s, b, "recovery request status")
 }
 
 type RecoveryTerminalResponse struct {
@@ -1111,12 +258,7 @@ func (k RecoveryApplicationKind) Valid() bool {
 }
 
 func (k *RecoveryApplicationKind) UnmarshalText(b []byte) error {
-	v := RecoveryApplicationKind(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: recovery application kind=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*k = v
-	return nil
+	return unmarshalEnum(k, b, "recovery application kind")
 }
 
 type RequestRecoveryCommand struct {
@@ -1151,12 +293,7 @@ func (s RecoveryApplicationStatus) Valid() bool {
 }
 
 func (s *RecoveryApplicationStatus) UnmarshalText(b []byte) error {
-	v := RecoveryApplicationStatus(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: recovery application status=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
+	return unmarshalEnum(s, b, "recovery application status")
 }
 
 type RecoveryUnsupportedReason string
@@ -1187,12 +324,7 @@ func (r RecoveryUnsupportedReason) Valid() bool {
 }
 
 func (r *RecoveryUnsupportedReason) UnmarshalText(b []byte) error {
-	v := RecoveryUnsupportedReason(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: recovery unsupported reason=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*r = v
-	return nil
+	return unmarshalEnum(r, b, "recovery unsupported reason")
 }
 
 type RecoveryActionResponse struct {
@@ -1215,6 +347,8 @@ func (r RecoveryActionResponse) Validate() bool {
 		!r.Replayed
 	return supported || unsupported
 }
+
+// --- MCP & Session Observation Payloads ---
 
 type McpBindingIssueCommand struct {
 	SessionID                string             `json:"session_id"`
@@ -1313,14 +447,7 @@ func (s McpStatus) Valid() bool {
 	}
 }
 
-func (s *McpStatus) UnmarshalText(b []byte) error {
-	v := McpStatus(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: mcp status=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
-}
+func (s *McpStatus) UnmarshalText(b []byte) error { return unmarshalEnum(s, b, "mcp status") }
 
 type McpItem struct {
 	Kind                 string                     `json:"kind"`
@@ -1394,11 +521,42 @@ type McpResultEnvelope struct {
 }
 
 func (e McpResultEnvelope) String() string {
-	return fmt.Sprintf("McpResultEnvelope{schema_version=%d request_id=%s status=%s scope=[redacted] freshness=%s completeness=%s items=%s warnings=%d truncated=%v next_refs=%d audit_ref_present=%v}",
-		e.SchemaVersion, e.RequestID, e.Status, e.Freshness, e.Completeness, e.Items, len(e.Warnings), e.Truncated, len(e.NextRefs), e.AuditRef != nil)
+	return fmt.Sprintf(
+		"McpResultEnvelope{schema_version=%d request_id=%s status=%s scope=[redacted] "+
+			"freshness=%s completeness=%s items=%s warnings=%d truncated=%v next_refs=%d audit_ref_present=%v}",
+		e.SchemaVersion, e.RequestID, e.Status, e.Freshness, e.Completeness,
+		e.Items, len(e.Warnings), e.Truncated, len(e.NextRefs), e.AuditRef != nil,
+	)
 }
 
 // --- Recall Cue ---
+
+// FromHostwireCue converts and validates a hostwire.RecallCueSnapshot into model.RecallCueSnapshot.
+func FromHostwireCue(c hostwire.RecallCueSnapshot) (model.RecallCueSnapshot, error) {
+	laneID, err := model.ParseExecutionLaneID(c.ExecutionLaneID)
+	if err != nil {
+		return model.RecallCueSnapshot{}, err
+	}
+	attemptID, err := model.ParsePresentationAttemptID(c.PresentationAttemptID)
+	if err != nil {
+		return model.RecallCueSnapshot{}, err
+	}
+	out := model.RecallCueSnapshot{
+		SessionID:             c.SessionID,
+		ExecutionLaneID:       laneID,
+		HostLaneKey:           c.HostLaneKey,
+		AdapterManifestID:     c.AdapterManifestID,
+		RuntimeGeneration:     c.RuntimeGeneration,
+		RecallNeedHash:        [32]byte(c.RecallNeedHash),
+		PresentationAttemptID: attemptID,
+		ExpiresAtUS:           c.ExpiresAtUs,
+		Checksum:              [32]byte(c.Checksum),
+	}
+	if err := out.Validate(); err != nil {
+		return model.RecallCueSnapshot{}, err
+	}
+	return out, nil
+}
 
 type PresentationAttemptState string
 
@@ -1425,12 +583,7 @@ func (s PresentationAttemptState) IsValidHookOutcome() bool {
 }
 
 func (s *PresentationAttemptState) UnmarshalText(b []byte) error {
-	v := PresentationAttemptState(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: presentation attempt state=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
+	return unmarshalEnum(s, b, "presentation attempt state")
 }
 
 type RecallCueAction string
@@ -1444,6 +597,17 @@ type RecallCueCommand struct {
 	Action   RecallCueAction          `json:"action"`
 	Snapshot model.RecallCueSnapshot  `json:"snapshot"`
 	Outcome  PresentationAttemptState `json:"outcome,omitempty"`
+}
+
+type wireRecallCueAuthorize struct {
+	Action   RecallCueAction         `json:"action"`
+	Snapshot model.RecallCueSnapshot `json:"snapshot"`
+}
+
+type wireRecallCueOutcome struct {
+	Action   RecallCueAction          `json:"action"`
+	Snapshot model.RecallCueSnapshot  `json:"snapshot"`
+	Outcome  PresentationAttemptState `json:"outcome"`
 }
 
 func (c RecallCueCommand) Validate() bool {
@@ -1463,16 +627,9 @@ func (c RecallCueCommand) Validate() bool {
 func (c RecallCueCommand) MarshalJSON() ([]byte, error) {
 	switch c.Action {
 	case RecallCueAuthorize:
-		return codec.MarshalCanonical(struct {
-			Action   RecallCueAction         `json:"action"`
-			Snapshot model.RecallCueSnapshot `json:"snapshot"`
-		}{Action: RecallCueAuthorize, Snapshot: c.Snapshot})
+		return codec.MarshalCanonical(wireRecallCueAuthorize{Action: RecallCueAuthorize, Snapshot: c.Snapshot})
 	case RecallCueOutcome:
-		return codec.MarshalCanonical(struct {
-			Action   RecallCueAction          `json:"action"`
-			Snapshot model.RecallCueSnapshot  `json:"snapshot"`
-			Outcome  PresentationAttemptState `json:"outcome"`
-		}{Action: RecallCueOutcome, Snapshot: c.Snapshot, Outcome: c.Outcome})
+		return codec.MarshalCanonical(wireRecallCueOutcome{Action: RecallCueOutcome, Snapshot: c.Snapshot, Outcome: c.Outcome})
 	default:
 		return nil, ErrFrameSerialization
 	}
@@ -1485,21 +642,14 @@ func (c *RecallCueCommand) UnmarshalJSON(data []byte) error {
 	}
 	switch RecallCueAction(tag) {
 	case RecallCueAuthorize:
-		var v struct {
-			Action   RecallCueAction         `json:"action"`
-			Snapshot model.RecallCueSnapshot `json:"snapshot"`
-		}
+		var v wireRecallCueAuthorize
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*c = RecallCueCommand{Action: RecallCueAuthorize, Snapshot: v.Snapshot}
 		return nil
 	case RecallCueOutcome:
-		var v struct {
-			Action   RecallCueAction          `json:"action"`
-			Snapshot model.RecallCueSnapshot  `json:"snapshot"`
-			Outcome  PresentationAttemptState `json:"outcome"`
-		}
+		var v wireRecallCueOutcome
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
@@ -1525,12 +675,7 @@ func (s RecallCueStatus) Valid() bool {
 }
 
 func (s *RecallCueStatus) UnmarshalText(b []byte) error {
-	v := RecallCueStatus(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: recall_cue status=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
+	return unmarshalEnum(s, b, "recall_cue status")
 }
 
 type RecallCueResponse struct {
@@ -1551,12 +696,7 @@ func (a SessionImportAdminAction) Valid() bool {
 }
 
 func (a *SessionImportAdminAction) UnmarshalText(b []byte) error {
-	v := SessionImportAdminAction(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: session_import_admin action=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*a = v
-	return nil
+	return unmarshalEnum(a, b, "session_import_admin action")
 }
 
 type SessionImportAdminCommand struct {
@@ -1589,10 +729,7 @@ func (r SessionImportAdminResponse) MarshalJSON() ([]byte, error) {
 	case SessionImportQueued, SessionImportRevoked, SessionImportNoDelta:
 		return codec.MarshalCanonical(string(r.Status))
 	case SessionImportPartial:
-		if r.Partial == nil {
-			return nil, ErrFrameSerialization
-		}
-		return marshalExternalVariant(string(SessionImportPartial), *r.Partial)
+		return marshalExternalPtr(string(SessionImportPartial), r.Partial)
 	default:
 		return nil, ErrFrameSerialization
 	}
@@ -1613,11 +750,11 @@ func (r *SessionImportAdminResponse) UnmarshalJSON(data []byte) error {
 		}
 	}
 	if SessionImportAdminStatus(variant) == SessionImportPartial {
-		var p SessionImportAdminPartial
-		if err := codec.UnmarshalStrict(body, &p); err != nil {
+		p, err := unmarshalStrictPtr[SessionImportAdminPartial](body)
+		if err != nil {
 			return err
 		}
-		*r = SessionImportAdminResponse{Status: SessionImportPartial, Partial: &p}
+		*r = SessionImportAdminResponse{Status: SessionImportPartial, Partial: p}
 		return nil
 	}
 	return fmt.Errorf("%w: session_import_admin=%q", codec.ErrUnknownDiscriminator, variant)
@@ -1646,12 +783,7 @@ func (s DeepDreamTriggerStatus) Valid() bool {
 }
 
 func (s *DeepDreamTriggerStatus) UnmarshalText(b []byte) error {
-	v := DeepDreamTriggerStatus(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: deep_dream status=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
+	return unmarshalEnum(s, b, "deep_dream status")
 }
 
 type DeepDreamTriggerResponse struct {
@@ -1719,13 +851,12 @@ func (r *HumanReadRequest) UnmarshalJSON(data []byte) error {
 	}
 	switch HumanReadKind(tag) {
 	case HumanReadState, HumanReadDiagnostics:
-		var v struct {
-			Kind HumanReadKind `json:"kind"`
-		}
+		type rawHumanReadRequest HumanReadRequest
+		var v rawHumanReadRequest
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
-		*r = HumanReadRequest{Kind: v.Kind}
+		*r = HumanReadRequest(v)
 		return nil
 	default:
 		return fmt.Errorf("%w: human_read kind=%q", codec.ErrUnknownDiscriminator, tag)
@@ -1745,12 +876,7 @@ func (a RepositoryAccessAction) Valid() bool {
 }
 
 func (a *RepositoryAccessAction) UnmarshalText(b []byte) error {
-	v := RepositoryAccessAction(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: repository_access action=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*a = v
-	return nil
+	return unmarshalEnum(a, b, "repository_access action")
 }
 
 type HumanActionKind string
@@ -1771,6 +897,24 @@ type HumanActionRequest struct {
 	AccessAction               RepositoryAccessAction
 	WorktreeID                 *model.WorktreeID
 	InventoryRef               *model.JobID
+}
+
+type wireHumanActionCreateBackup struct {
+	Kind HumanActionKind `json:"kind"`
+}
+
+type wireHumanActionVerifyBackup struct {
+	Kind        HumanActionKind `json:"kind"`
+	BackupJobID model.JobID     `json:"backup_job_id"`
+}
+
+type wireHumanActionRepositoryAccess struct {
+	Kind                       HumanActionKind        `json:"kind"`
+	RepositoryID               model.RepositoryID     `json:"repository_id"`
+	ExpectedRepositoryRevision uint32                 `json:"expected_repository_revision"`
+	Action                     RepositoryAccessAction `json:"action"`
+	WorktreeID                 *model.WorktreeID      `json:"worktree_id"`
+	InventoryRef               *model.JobID           `json:"inventory_ref"`
 }
 
 func (a HumanActionRequest) Validate() bool {
@@ -1805,23 +949,14 @@ func (a HumanActionRequest) Validate() bool {
 func (a HumanActionRequest) MarshalJSON() ([]byte, error) {
 	switch a.Kind {
 	case HumanActionCreateBackup:
-		return codec.MarshalCanonical(struct {
-			Kind HumanActionKind `json:"kind"`
-		}{Kind: HumanActionCreateBackup})
+		return codec.MarshalCanonical(wireHumanActionCreateBackup{Kind: HumanActionCreateBackup})
 	case HumanActionVerifyBackup:
-		return codec.MarshalCanonical(struct {
-			Kind        HumanActionKind `json:"kind"`
-			BackupJobID model.JobID     `json:"backup_job_id"`
-		}{Kind: HumanActionVerifyBackup, BackupJobID: a.BackupJobID})
+		return codec.MarshalCanonical(wireHumanActionVerifyBackup{
+			Kind:        HumanActionVerifyBackup,
+			BackupJobID: a.BackupJobID,
+		})
 	case HumanActionRepositoryAccess:
-		return codec.MarshalCanonical(struct {
-			Kind                       HumanActionKind        `json:"kind"`
-			RepositoryID               model.RepositoryID     `json:"repository_id"`
-			ExpectedRepositoryRevision uint32                 `json:"expected_repository_revision"`
-			Action                     RepositoryAccessAction `json:"action"`
-			WorktreeID                 *model.WorktreeID      `json:"worktree_id"`
-			InventoryRef               *model.JobID           `json:"inventory_ref"`
-		}{
+		return codec.MarshalCanonical(wireHumanActionRepositoryAccess{
 			Kind:                       HumanActionRepositoryAccess,
 			RepositoryID:               a.RepositoryID,
 			ExpectedRepositoryRevision: a.ExpectedRepositoryRevision,
@@ -1841,19 +976,14 @@ func (a *HumanActionRequest) UnmarshalJSON(data []byte) error {
 	}
 	switch HumanActionKind(tag) {
 	case HumanActionCreateBackup:
-		var v struct {
-			Kind HumanActionKind `json:"kind"`
-		}
+		var v wireHumanActionCreateBackup
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*a = HumanActionRequest{Kind: HumanActionCreateBackup}
 		return nil
 	case HumanActionVerifyBackup:
-		var v struct {
-			Kind        HumanActionKind `json:"kind"`
-			BackupJobID model.JobID     `json:"backup_job_id"`
-		}
+		var v wireHumanActionVerifyBackup
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
@@ -1863,14 +993,7 @@ func (a *HumanActionRequest) UnmarshalJSON(data []byte) error {
 		*a = HumanActionRequest{Kind: HumanActionVerifyBackup, BackupJobID: v.BackupJobID}
 		return nil
 	case HumanActionRepositoryAccess:
-		var v struct {
-			Kind                       HumanActionKind        `json:"kind"`
-			RepositoryID               model.RepositoryID     `json:"repository_id"`
-			ExpectedRepositoryRevision uint32                 `json:"expected_repository_revision"`
-			Action                     RepositoryAccessAction `json:"action"`
-			WorktreeID                 *model.WorktreeID      `json:"worktree_id"`
-			InventoryRef               *model.JobID           `json:"inventory_ref"`
-		}
+		var v wireHumanActionRepositoryAccess
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
@@ -1894,6 +1017,22 @@ type HumanGovernanceRequest struct {
 	Read             *HumanReadRequest
 	ExpectedFrontier uint64
 	Action           *HumanActionRequest
+}
+
+type wireHumanGovExportReq struct {
+	Operation  HumanGovernanceOperation                `json:"operation"`
+	Selections codec.NonNilSlice[HumanExportSelection] `json:"selections"`
+}
+
+type wireHumanGovReadReq struct {
+	Operation HumanGovernanceOperation `json:"operation"`
+	Request   HumanReadRequest         `json:"request"`
+}
+
+type wireHumanGovActReq struct {
+	Operation        HumanGovernanceOperation `json:"operation"`
+	ExpectedFrontier uint64                   `json:"expected_frontier"`
+	Action           HumanActionRequest       `json:"action"`
 }
 
 func (r HumanGovernanceRequest) Validate() bool {
@@ -1923,27 +1062,27 @@ func (r HumanGovernanceRequest) Validate() bool {
 func (r HumanGovernanceRequest) MarshalJSON() ([]byte, error) {
 	switch r.Operation {
 	case HumanGovernanceExport:
-		return codec.MarshalCanonical(struct {
-			Operation  HumanGovernanceOperation                `json:"operation"`
-			Selections codec.NonNilSlice[HumanExportSelection] `json:"selections"`
-		}{Operation: HumanGovernanceExport, Selections: r.Selections})
+		return codec.MarshalCanonical(wireHumanGovExportReq{
+			Operation:  HumanGovernanceExport,
+			Selections: r.Selections,
+		})
 	case HumanGovernanceRead:
 		if r.Read == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(struct {
-			Operation HumanGovernanceOperation `json:"operation"`
-			Request   HumanReadRequest         `json:"request"`
-		}{Operation: HumanGovernanceRead, Request: *r.Read})
+		return codec.MarshalCanonical(wireHumanGovReadReq{
+			Operation: HumanGovernanceRead,
+			Request:   *r.Read,
+		})
 	case HumanGovernanceAct:
 		if r.Action == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(struct {
-			Operation        HumanGovernanceOperation `json:"operation"`
-			ExpectedFrontier uint64                   `json:"expected_frontier"`
-			Action           HumanActionRequest       `json:"action"`
-		}{Operation: HumanGovernanceAct, ExpectedFrontier: r.ExpectedFrontier, Action: *r.Action})
+		return codec.MarshalCanonical(wireHumanGovActReq{
+			Operation:        HumanGovernanceAct,
+			ExpectedFrontier: r.ExpectedFrontier,
+			Action:           *r.Action,
+		})
 	default:
 		return nil, ErrFrameSerialization
 	}
@@ -1956,31 +1095,21 @@ func (r *HumanGovernanceRequest) UnmarshalJSON(data []byte) error {
 	}
 	switch HumanGovernanceOperation(tag) {
 	case HumanGovernanceExport:
-		var v struct {
-			Operation  HumanGovernanceOperation                `json:"operation"`
-			Selections codec.NonNilSlice[HumanExportSelection] `json:"selections"`
-		}
+		var v wireHumanGovExportReq
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*r = HumanGovernanceRequest{Operation: HumanGovernanceExport, Selections: v.Selections}
 		return nil
 	case HumanGovernanceRead:
-		var v struct {
-			Operation HumanGovernanceOperation `json:"operation"`
-			Request   HumanReadRequest         `json:"request"`
-		}
+		var v wireHumanGovReadReq
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*r = HumanGovernanceRequest{Operation: HumanGovernanceRead, Read: &v.Request}
 		return nil
 	case HumanGovernanceAct:
-		var v struct {
-			Operation        HumanGovernanceOperation `json:"operation"`
-			ExpectedFrontier uint64                   `json:"expected_frontier"`
-			Action           HumanActionRequest       `json:"action"`
-		}
+		var v wireHumanGovActReq
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
@@ -2007,8 +1136,6 @@ type ObjectReadState struct {
 	EffectiveConfigHash string           `json:"effective_config_hash"`
 }
 
-func (s ObjectReadState) Validate() bool { return isLowerHex64(s.EffectiveConfigHash) }
-
 type HumanDiagnosticState string
 
 const (
@@ -2033,12 +1160,7 @@ func (s HumanDiagnosticState) Valid() bool {
 }
 
 func (s *HumanDiagnosticState) UnmarshalText(b []byte) error {
-	v := HumanDiagnosticState(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: diagnostic state=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
+	return unmarshalEnum(s, b, "diagnostic state")
 }
 
 type HumanDiagnosticCheck struct {
@@ -2112,12 +1234,7 @@ func (s HumanExportStatus) Valid() bool {
 }
 
 func (s *HumanExportStatus) UnmarshalText(b []byte) error {
-	v := HumanExportStatus(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: export status=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
+	return unmarshalEnum(s, b, "export status")
 }
 
 type HumanExportResult struct {
@@ -2151,12 +1268,7 @@ func (s HumanActionStatus) Valid() bool {
 }
 
 func (s *HumanActionStatus) UnmarshalText(b []byte) error {
-	v := HumanActionStatus(b)
-	if !v.Valid() {
-		return fmt.Errorf("%w: action status=%q", ErrFrameInvalidJSON, string(b))
-	}
-	*s = v
-	return nil
+	return unmarshalEnum(s, b, "action status")
 }
 
 type HumanActionResult struct {
@@ -2188,26 +1300,46 @@ type HumanGovernanceResponse struct {
 	CurrentRevisionRef *string
 }
 
+type wireHumanGovStateResp struct {
+	Kind  HumanGovernanceResponseKind `json:"kind"`
+	State ObjectReadState             `json:"state"`
+}
+
+type wireHumanGovDiagnosticsResp struct {
+	Kind            HumanGovernanceResponseKind           `json:"kind"`
+	Frontier        uint64                                `json:"frontier"`
+	Diagnostics     HumanDiagnostics                      `json:"diagnostics"`
+	RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts"`
+}
+
+type wireHumanGovExportResp struct {
+	Kind   HumanGovernanceResponseKind `json:"kind"`
+	Result HumanExportResult           `json:"result"`
+}
+
+type wireHumanGovActionResp struct {
+	Kind   HumanGovernanceResponseKind `json:"kind"`
+	Result HumanActionResult           `json:"result"`
+}
+
+type wireHumanGovConflictResp struct {
+	Kind               HumanGovernanceResponseKind `json:"kind"`
+	CurrentFrontier    uint64                      `json:"current_frontier"`
+	CurrentRevisionRef *string                     `json:"current_revision_ref"`
+}
+
 func (r HumanGovernanceResponse) MarshalJSON() ([]byte, error) {
 	switch r.Kind {
 	case HumanGovRespState:
 		if r.State == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(struct {
-			Kind  HumanGovernanceResponseKind `json:"kind"`
-			State ObjectReadState             `json:"state"`
-		}{Kind: HumanGovRespState, State: *r.State})
+		return codec.MarshalCanonical(wireHumanGovStateResp{Kind: HumanGovRespState, State: *r.State})
 	case HumanGovRespDiagnostics:
 		if r.Diagnostics == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(struct {
-			Kind            HumanGovernanceResponseKind           `json:"kind"`
-			Frontier        uint64                                `json:"frontier"`
-			Diagnostics     HumanDiagnostics                      `json:"diagnostics"`
-			RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts"`
-		}{
+		return codec.MarshalCanonical(wireHumanGovDiagnosticsResp{
 			Kind:            HumanGovRespDiagnostics,
 			Frontier:        r.Frontier,
 			Diagnostics:     *r.Diagnostics,
@@ -2217,24 +1349,14 @@ func (r HumanGovernanceResponse) MarshalJSON() ([]byte, error) {
 		if r.Export == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(struct {
-			Kind   HumanGovernanceResponseKind `json:"kind"`
-			Result HumanExportResult           `json:"result"`
-		}{Kind: HumanGovRespExport, Result: *r.Export})
+		return codec.MarshalCanonical(wireHumanGovExportResp{Kind: HumanGovRespExport, Result: *r.Export})
 	case HumanGovRespAction:
 		if r.Action == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(struct {
-			Kind   HumanGovernanceResponseKind `json:"kind"`
-			Result HumanActionResult           `json:"result"`
-		}{Kind: HumanGovRespAction, Result: *r.Action})
+		return codec.MarshalCanonical(wireHumanGovActionResp{Kind: HumanGovRespAction, Result: *r.Action})
 	case HumanGovRespConflict:
-		return codec.MarshalCanonical(struct {
-			Kind               HumanGovernanceResponseKind `json:"kind"`
-			CurrentFrontier    uint64                      `json:"current_frontier"`
-			CurrentRevisionRef *string                     `json:"current_revision_ref"`
-		}{
+		return codec.MarshalCanonical(wireHumanGovConflictResp{
 			Kind:               HumanGovRespConflict,
 			CurrentFrontier:    r.CurrentFrontier,
 			CurrentRevisionRef: r.CurrentRevisionRef,
@@ -2251,22 +1373,14 @@ func (r *HumanGovernanceResponse) UnmarshalJSON(data []byte) error {
 	}
 	switch HumanGovernanceResponseKind(tag) {
 	case HumanGovRespState:
-		var v struct {
-			Kind  HumanGovernanceResponseKind `json:"kind"`
-			State ObjectReadState             `json:"state"`
-		}
+		var v wireHumanGovStateResp
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*r = HumanGovernanceResponse{Kind: HumanGovRespState, State: &v.State}
 		return nil
 	case HumanGovRespDiagnostics:
-		var v struct {
-			Kind            HumanGovernanceResponseKind           `json:"kind"`
-			Frontier        uint64                                `json:"frontier"`
-			Diagnostics     HumanDiagnostics                      `json:"diagnostics"`
-			RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts"`
-		}
+		var v wireHumanGovDiagnosticsResp
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
@@ -2278,31 +1392,21 @@ func (r *HumanGovernanceResponse) UnmarshalJSON(data []byte) error {
 		}
 		return nil
 	case HumanGovRespExport:
-		var v struct {
-			Kind   HumanGovernanceResponseKind `json:"kind"`
-			Result HumanExportResult           `json:"result"`
-		}
+		var v wireHumanGovExportResp
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*r = HumanGovernanceResponse{Kind: HumanGovRespExport, Export: &v.Result}
 		return nil
 	case HumanGovRespAction:
-		var v struct {
-			Kind   HumanGovernanceResponseKind `json:"kind"`
-			Result HumanActionResult           `json:"result"`
-		}
+		var v wireHumanGovActionResp
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*r = HumanGovernanceResponse{Kind: HumanGovRespAction, Action: &v.Result}
 		return nil
 	case HumanGovRespConflict:
-		var v struct {
-			Kind               HumanGovernanceResponseKind `json:"kind"`
-			CurrentFrontier    uint64                      `json:"current_frontier"`
-			CurrentRevisionRef *string                     `json:"current_revision_ref"`
-		}
+		var v wireHumanGovConflictResp
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
@@ -2314,86 +1418,5 @@ func (r *HumanGovernanceResponse) UnmarshalJSON(data []byte) error {
 		return nil
 	default:
 		return fmt.Errorf("%w: human_governance response kind=%q", codec.ErrUnknownDiscriminator, tag)
-	}
-}
-
-// --- Wire Encoding Helpers ---
-
-func validWireRef(v string) bool {
-	return len(v) > 0 && len(v) <= 512 && !hasControlChars(v)
-}
-
-func marshalExternalVariant(key string, payload any) ([]byte, error) {
-	raw, err := codec.MarshalCanonical(payload)
-	if err != nil {
-		return nil, err
-	}
-	var buf bytes.Buffer
-	enc := jsontext.NewEncoder(&buf, jsontext.EscapeForHTML(false), jsontext.EscapeForJS(false))
-	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteToken(jsontext.String(key)); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteValue(raw); err != nil {
-		return nil, err
-	}
-	if err := enc.WriteToken(jsontext.EndObject); err != nil {
-		return nil, err
-	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
-}
-
-func unmarshalExternalEnum(data []byte) (variant string, body json.RawMessage, isUnit bool, err error) {
-	if !utf8.Valid(data) {
-		return "", nil, false, codec.ErrInvalidUTF8
-	}
-	dec := jsontext.NewDecoder(
-		bytes.NewReader(data),
-		jsontext.AllowDuplicateNames(false),
-		jsontext.AllowInvalidUTF8(false),
-	)
-	tok, err := dec.ReadToken()
-	if err != nil {
-		return "", nil, false, err
-	}
-	switch tok.Kind() {
-	case '"':
-		variant = tok.String()
-		if extra, err := dec.ReadToken(); err == nil {
-			return "", nil, false, fmt.Errorf("%w: unexpected %v", codec.ErrTrailingData, extra.Kind())
-		} else if !errors.Is(err, io.EOF) {
-			return "", nil, false, err
-		}
-		return variant, nil, true, nil
-	case '{':
-		if dec.PeekKind() == '}' {
-			return "", nil, false, fmt.Errorf("%w: empty enum object", codec.ErrMissingDiscriminator)
-		}
-		keyTok, err := dec.ReadToken()
-		if err != nil {
-			return "", nil, false, err
-		}
-		key := keyTok.String()
-		valRaw, err := dec.ReadValue()
-		if err != nil {
-			return "", nil, false, err
-		}
-		valCopy := append(json.RawMessage(nil), valRaw...)
-		if dec.PeekKind() != '}' {
-			return "", nil, false, fmt.Errorf("%w: external enum must have exactly one key", codec.ErrUnknownField)
-		}
-		if _, err := dec.ReadToken(); err != nil {
-			return "", nil, false, err
-		}
-		if extra, err := dec.ReadToken(); err == nil {
-			return "", nil, false, fmt.Errorf("%w: unexpected %v", codec.ErrTrailingData, extra.Kind())
-		} else if !errors.Is(err, io.EOF) {
-			return "", nil, false, err
-		}
-		return key, valCopy, false, nil
-	default:
-		return "", nil, false, fmt.Errorf("%w: expected string or object enum", ErrFrameInvalidJSON)
 	}
 }

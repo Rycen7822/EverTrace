@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"evertrace/internal/codec"
+	"evertrace/internal/hostwire"
 	"evertrace/internal/model"
 
 	"golang.org/x/sys/unix"
@@ -1350,5 +1351,51 @@ func TestHealthAnyModeAndValidateMaintenance(t *testing.T) {
 	curHealth.Store(&corrupt)
 	if _, err := cli.HealthAnyMode(context.Background()); !errors.Is(err, ErrInvalidHealth) {
 		t.Fatalf("HealthAnyMode() with corrupt hash = %v, want ErrInvalidHealth", err)
+	}
+}
+
+func TestFromHostwireCue(t *testing.T) {
+	laneID := model.NewExecutionLaneID()
+	attID := model.NewPresentationAttemptID()
+	hw := hostwire.RecallCueSnapshot{
+		SessionID:             "sess-hw",
+		ExecutionLaneID:       laneID.String(),
+		HostLaneKey:           "lane-key",
+		AdapterManifestID:     "codex-v1",
+		RuntimeGeneration:     2,
+		RecallNeedHash:        hostwire.Digest32{1, 2, 3, 4},
+		PresentationAttemptID: attID.String(),
+		ExpiresAtUs:           1_900_000_000_000_000,
+	}
+	hw.Seal()
+
+	got, err := FromHostwireCue(hw)
+	if err != nil {
+		t.Fatalf("FromHostwireCue(valid): %v", err)
+	}
+	if got.SessionID != hw.SessionID ||
+		got.ExecutionLaneID != laneID ||
+		got.PresentationAttemptID != attID ||
+		got.ExpiresAtUS != hw.ExpiresAtUs ||
+		got.Checksum != [32]byte(hw.Checksum) {
+		t.Fatalf("FromHostwireCue mismatch: got=%+v", got)
+	}
+
+	badLane := hw
+	badLane.ExecutionLaneID = "not-a-lane-id"
+	if _, err := FromHostwireCue(badLane); err == nil {
+		t.Fatal("FromHostwireCue must reject invalid ExecutionLaneID")
+	}
+
+	badAtt := hw
+	badAtt.PresentationAttemptID = "not-an-attempt-id"
+	if _, err := FromHostwireCue(badAtt); err == nil {
+		t.Fatal("FromHostwireCue must reject invalid PresentationAttemptID")
+	}
+
+	badChecksum := hw
+	badChecksum.Checksum[0] ^= 0xff
+	if _, err := FromHostwireCue(badChecksum); err == nil {
+		t.Fatal("FromHostwireCue must reject tampered checksum")
 	}
 }
