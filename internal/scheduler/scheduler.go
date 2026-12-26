@@ -572,7 +572,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	var queuedJobs []store.Job
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var qErr error
-		queuedJobs, qErr = loadJobsByStates(rx.Conn(), "queued")
+		queuedJobs, qErr = rx.ListJobsByStates("queued")
 		return qErr
 	}); err != nil {
 		return TickOutcome{}, err
@@ -987,7 +987,7 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		activeJobs, err = loadJobsByStates(rx.Conn(), "queued", "leased", "failed")
+		activeJobs, err = rx.ListJobsByStates("queued", "leased", "failed")
 		if err != nil {
 			return err
 		}

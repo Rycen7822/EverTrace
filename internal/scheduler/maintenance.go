@@ -11,7 +11,9 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 // MaintenanceBarrier coordinates quiesced backups and store compaction across
@@ -259,7 +261,7 @@ func (c *CaptureArtifactCoordinator) SeedJobs(
 				if prior.State == "queued" || prior.State == "leased" {
 					continue
 				}
-				audit, _ := DecodeTerminalAudit(prior.TerminalJSON)
+				audit, _ := store.DecodeTerminalAudit(prior.TerminalJSON)
 				retryOK := prior.State == "succeeded" ||
 					(audit.Reason == "unsupported" && !desc.ManifestMissing) ||
 					(prior.State == "failed" && prior.BackoffUntilUS != nil && *prior.BackoffUntilUS <= nowUS)
@@ -361,7 +363,6 @@ func (c *CaptureArtifactCoordinator) ExecuteJob(
 	}
 
 	ref := job.TargetRevision
-	termJSON := EncodeTerminalAudit(outcome, reason, &ref)
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		live, err := tx.GetJob(job.JobID)
 		if err != nil {
@@ -373,11 +374,7 @@ func (c *CaptureArtifactCoordinator) ExecuteJob(
 		if live.State != "leased" || live.Attempt != job.Attempt {
 			return nil
 		}
-		term := *live
-		term.State = state
-		term.LeaseUntilUS = nil
-		term.BackoffUntilUS = backoffUntilUS
-		term.TerminalJSON = &termJSON
+		term := store.MakeTerminalJob(*live, state, outcome, reason, &ref, backoffUntilUS)
 		term.OccurredAtUS = nowUS
 		term.UpdatedSeq = tx.Seq()
 		return tx.UpsertJob(term)
@@ -413,16 +410,12 @@ func (s *Scheduler) executeQuiescedBackupJob(ctx context.Context, job store.Job,
 		return Progress{Completed: 1}, nil
 	}
 	resultRef := res.JobID
-	termJSON := EncodeTerminalAudit("succeeded", "completed", &resultRef)
 	_ = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		live, err := tx.GetJob(job.JobID)
 		if err != nil {
 			return nil
 		}
-		term := *live
-		term.State = "succeeded"
-		term.LeaseUntilUS = nil
-		term.TerminalJSON = &termJSON
+		term := store.MakeTerminalJob(*live, "succeeded", "succeeded", "completed", &resultRef, nil)
 		term.OccurredAtUS = s.clock.NowUS()
 		term.UpdatedSeq = tx.Seq()
 		return tx.UpsertJob(term)
@@ -452,7 +445,8 @@ func (s *Scheduler) runPreTickMaintenance(ctx context.Context, nowUS int64) (int
 	}
 	var jobs []store.Job
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`
+		var qErr error
+		jobs, qErr = sqliteutil.QueryAll(rx.Conn(), `
 			SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
 			       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
 			       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
@@ -460,17 +454,10 @@ func (s *Scheduler) runPreTickMaintenance(ctx context.Context, nowUS int64) (int
 			WHERE state = 'queued' AND kind IN (?, ?)
 			ORDER BY priority ASC, job_id ASC
 			LIMIT 4
-		`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		stmt.BindText(1, JobKindCollectGarbage)
-		stmt.BindText(2, JobKindStoreCompact)
-		for stmt.Step() {
-			jobs = append(jobs, scanJobRow(stmt))
-		}
-		return stmt.Err()
+		`, func(stmt *sqlite3.Stmt) (store.Job, error) {
+			return store.ScanJob(stmt), nil
+		}, JobKindCollectGarbage, JobKindStoreCompact)
+		return qErr
 	}); err != nil {
 		return 0, err
 	}

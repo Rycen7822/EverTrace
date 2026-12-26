@@ -518,7 +518,8 @@ func TestNonSynthesisClaimSettlement_NoLeakNoDoubleCount(t *testing.T) {
 	}
 
 	// Verify total daily usage == 1,500 (NOT 100,000 leaked!) so another 100k job is admitted.
-	allowed, hasLeased, err := ledger.CanAdmitLocked(context.Background(), storeDailyUsageSource{st: st}, cfg, reserved, clk.NowUS())
+	dailySrc := llm.NewDerivationDailyUsageSource(st.ReadDailyLLMUsage)
+	allowed, hasLeased, err := ledger.CanAdmitLocked(context.Background(), dailySrc, cfg, reserved, clk.NowUS())
 	if err != nil || !allowed || hasLeased {
 		t.Fatalf("expected non-synthesis succeeded claim released (allowed=true, hasLeased=false), got (%v, %v, %v)", allowed, hasLeased, err)
 	}

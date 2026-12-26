@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,6 +19,7 @@ import (
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/search"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"evertrace/internal/vector"
 )
@@ -607,33 +610,25 @@ func loadBackfillAuthTx(rx *store.ReadTx) (*cachedBackfillAuth, error) {
 	conn := rx.Conn()
 
 	// suppression_hashes
-	if stmt, _, err := conn.Prepare(
+	if err := sqliteutil.ForEach(conn,
 		`SELECT ref_hash, target_kind, target_id FROM suppression_hashes`,
-	); err != nil {
-		return nil, err
-	} else {
-		for stmt.Step() {
+		func(stmt *sqlite3.Stmt) error {
 			auth.suppressedHashes[stmt.ColumnText(0)] = struct{}{}
 			tKind := stmt.ColumnText(1)
 			tID := stmt.ColumnText(2)
 			if tKind != "" && tID != "" {
 				auth.suppressedTargets[tKind+":"+tID] = struct{}{}
 			}
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, stepErr
-		}
+			return nil
+		},
+	); err != nil {
+		return nil, err
 	}
 
 	// object_deletions
-	if stmt, _, err := conn.Prepare(
+	if err := sqliteutil.ForEach(conn,
 		`SELECT target_id, exact_revision_ids_json FROM object_deletions`,
-	); err != nil {
-		return nil, err
-	} else {
-		for stmt.Step() {
+		func(stmt *sqlite3.Stmt) error {
 			auth.deletedObjects[stmt.ColumnText(0)] = struct{}{}
 			var revs []string
 			if json.Unmarshal([]byte(stmt.ColumnText(1)), &revs) == nil {
@@ -641,42 +636,32 @@ func loadBackfillAuthTx(rx *store.ReadTx) (*cachedBackfillAuth, error) {
 					auth.deletedRevisions[r] = struct{}{}
 				}
 			}
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, stepErr
-		}
+			return nil
+		},
+	); err != nil {
+		return nil, err
 	}
 
 	// scope_purges
-	if stmt, _, err := conn.Prepare(`SELECT repository_id FROM scope_purges`); err != nil {
-		return nil, err
-	} else {
-		for stmt.Step() {
+	if err := sqliteutil.ForEach(conn,
+		`SELECT repository_id FROM scope_purges`,
+		func(stmt *sqlite3.Stmt) error {
 			auth.purgedRepos[stmt.ColumnText(0)] = struct{}{}
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, stepErr
-		}
+			return nil
+		},
+	); err != nil {
+		return nil, err
 	}
 
 	// repositories user_disabled / trust_revoked
-	if stmt, _, err := conn.Prepare(
+	if err := sqliteutil.ForEach(conn,
 		`SELECT repository_id FROM repositories WHERE user_disabled = 1 OR trust_revoked = 1`,
+		func(stmt *sqlite3.Stmt) error {
+			auth.blockedRepos[stmt.ColumnText(0)] = struct{}{}
+			return nil
+		},
 	); err != nil {
 		return nil, err
-	} else {
-		for stmt.Step() {
-			auth.blockedRepos[stmt.ColumnText(0)] = struct{}{}
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, stepErr
-		}
 	}
 	return auth, nil
 }
@@ -817,7 +802,7 @@ func authorizeDocsTx(
 	provDocs := make([]store.SearchDoc, 0, len(prelim))
 	provExtra := make([]backfillDocProvenance, 0, len(prelim))
 	for _, doc := range prelim {
-		prov, err := inspectBackfillDocProvenance(rx.Conn(), doc, auth)
+		prov, err := inspectBackfillDocProvenance(rx, doc, auth)
 		if err != nil {
 			return nil, err
 		}
@@ -1010,10 +995,11 @@ type backfillDocProvenance struct {
 }
 
 func inspectBackfillDocProvenance(
-	conn *sqlite3.Conn,
+	rx *store.ReadTx,
 	doc store.SearchDoc,
 	auth *cachedBackfillAuth,
 ) (backfillDocProvenance, error) {
+	conn := rx.Conn()
 	var out backfillDocProvenance
 	objKind := derefString(doc.ObjectKind)
 	tKind := suppressionTargetKind(objKind)
@@ -1219,129 +1205,74 @@ func inspectBackfillDocProvenance(
 
 	// Follow work_episode -> workstream controlling scope hints.
 	for _, wsID := range dedupStrings(workstreamIDs) {
-		stmt, _, err := conn.Prepare(
+		if err := sqliteutil.ForEach(conn,
 			`SELECT repository_id, worktree_id, task_id FROM workstreams WHERE workstream_id = ?`,
-		)
-		if err != nil {
+			func(stmt *sqlite3.Stmt) error {
+				addPtr(repoSet, sqliteutil.ScanNullText(stmt, 0))
+				addPtr(wtSet, sqliteutil.ScanNullText(stmt, 1))
+				addPtr(taskSet, sqliteutil.ScanNullText(stmt, 2))
+				return nil
+			},
+			wsID,
+		); err != nil {
 			return out, err
-		}
-		stmt.BindText(1, wsID)
-		for stmt.Step() {
-			addPtr(repoSet, scanNullText(stmt, 0))
-			addPtr(wtSet, scanNullText(stmt, 1))
-			addPtr(taskSet, scanNullText(stmt, 2))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return out, stepErr
 		}
 	}
 
 	// Check atom_from_source_observation relations for linked source observations.
 	if len(relSourceSet) > 0 {
-		relSources := sortedStringKeys(relSourceSet)
-		ph := sqlPlaceholders(len(relSources))
-		stmt, _, err := conn.Prepare(
-			`SELECT DISTINCT target_id FROM relations ` +
-				`WHERE relation_kind = 'atom_from_source_observation' AND source_id IN (` + ph + `)`,
-		)
-		if err != nil {
-			return out, err
-		}
+		relSources := slices.Sorted(maps.Keys(relSourceSet))
+		args := make([]any, len(relSources))
 		for i, id := range relSources {
-			stmt.BindText(i+1, id)
+			args[i] = id
 		}
-		for stmt.Step() {
-			addObsRef(stmt.ColumnText(0))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return out, stepErr
+		if err := sqliteutil.ForEach(conn,
+			`SELECT DISTINCT target_id FROM relations `+
+				`WHERE relation_kind = 'atom_from_source_observation' AND source_id IN (`+
+				sqliteutil.Placeholders(len(relSources))+`)`,
+			func(stmt *sqlite3.Stmt) error {
+				addObsRef(stmt.ColumnText(0))
+				return nil
+			},
+			args...,
+		); err != nil {
+			return out, err
 		}
 	}
 
-	// Inspect linked source_records for suppression_hashes and controlling scopes.
-	if len(obsSet) > 0 {
-		obsIDs := sortedStringKeys(obsSet)
+	// Inspect linked source_records and sessions via canonical store.InspectSourceRefsScope.
+	if len(obsSet) > 0 || len(srcInstSet) > 0 {
+		obsIDs := slices.Sorted(maps.Keys(obsSet))
 		for _, id := range obsIDs {
 			if _, sup := auth.suppressedHashes[id]; sup {
 				out.blocked = true
 				return out, nil
 			}
 		}
-		const batchSize = 64
-		for start := 0; start < len(obsIDs); start += batchSize {
-			chunk := obsIDs[start:min(start+batchSize, len(obsIDs))]
-			ph := sqlPlaceholders(len(chunk))
-			q := `SELECT source_instance_id, repository_id, worktree_id, task_id, suppression_ref_hash ` +
-				`FROM source_records WHERE source_observation_id IN (` + ph + `) OR source_receipt_id IN (` + ph + `)`
-			stmt, _, err := conn.Prepare(q)
-			if err != nil {
-				return out, err
-			}
-			for i, id := range chunk {
-				stmt.BindText(i+1, id)
-				stmt.BindText(len(chunk)+i+1, id)
-			}
-			for stmt.Step() {
-				addStr(srcInstSet, stmt.ColumnText(0))
-				addPtr(repoSet, scanNullText(stmt, 1))
-				addPtr(wtSet, scanNullText(stmt, 2))
-				addPtr(taskSet, scanNullText(stmt, 3))
-				if supHash := scanNullText(stmt, 4); supHash != nil {
-					if _, sup := auth.suppressedHashes[*supHash]; sup {
-						stmt.Close()
-						out.blocked = true
-						return out, nil
-					}
-				}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return out, stepErr
+		srcScope, err := store.InspectSourceRefsScope(rx, obsIDs, store.SourceRefsScopeOpts{
+			ExtraSourceInstanceIDs: slices.Sorted(maps.Keys(srcInstSet)),
+		})
+		if err != nil {
+			return out, err
+		}
+		if srcScope.Blocked {
+			out.blocked = true
+			return out, nil
+		}
+		for _, sh := range srcScope.SuppressionHashes {
+			if _, sup := auth.suppressedHashes[sh]; sup {
+				out.blocked = true
+				return out, nil
 			}
 		}
-	}
-
-	// Inspect linked sessions for revoked/blocked import status and controlling scopes.
-	if len(srcInstSet) > 0 {
-		instIDs := sortedStringKeys(srcInstSet)
-		const batchSize = 64
-		for start := 0; start < len(instIDs); start += batchSize {
-			chunk := instIDs[start:min(start+batchSize, len(instIDs))]
-			ph := sqlPlaceholders(len(chunk))
-			q := `SELECT body_state, access_decision, resolved_repository_id, resolved_worktree_id, ` +
-				`prospective_repository_id, prospective_worktree_id FROM sessions ` +
-				`WHERE source_key IN (` + ph + `) OR source_instance_id IN (` + ph + `)`
-			stmt, _, err := conn.Prepare(q)
-			if err != nil {
-				return out, err
-			}
-			for i, id := range chunk {
-				stmt.BindText(i+1, id)
-				stmt.BindText(len(chunk)+i+1, id)
-			}
-			for stmt.Step() {
-				bodyState := stmt.ColumnText(0)
-				accDec := derefString(scanNullText(stmt, 1))
-				if isBackfillSessionBlocked(bodyState, accDec) {
-					stmt.Close()
-					out.blocked = true
-					return out, nil
-				}
-				addPtr(repoSet, scanNullText(stmt, 2))
-				addPtr(wtSet, scanNullText(stmt, 3))
-				addPtr(repoSet, scanNullText(stmt, 4))
-				addPtr(wtSet, scanNullText(stmt, 5))
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return out, stepErr
-			}
+		for _, r := range srcScope.Repos {
+			addStr(repoSet, r)
+		}
+		for _, w := range srcScope.Worktrees {
+			addStr(wtSet, w)
+		}
+		for _, t := range srcScope.Tasks {
+			addStr(taskSet, t)
 		}
 	}
 
@@ -1357,18 +1288,10 @@ func inspectBackfillDocProvenance(
 		}
 	}
 
-	out.extraRepos = sortedStringKeys(repoSet)
-	out.extraWts = sortedStringKeys(wtSet)
-	out.extraTasks = sortedStringKeys(taskSet)
+	out.extraRepos = slices.Sorted(maps.Keys(repoSet))
+	out.extraWts = slices.Sorted(maps.Keys(wtSet))
+	out.extraTasks = slices.Sorted(maps.Keys(taskSet))
 	return out, nil
-}
-
-func isBackfillSessionBlocked(bodyState, accessDecision string) bool {
-	switch bodyState {
-	case "blocked_untrusted", "blocked_unapproved", "blocked_scope_unresolved":
-		return true
-	}
-	return accessDecision == "revoked"
 }
 
 type backfillObjectRow struct {
@@ -1472,33 +1395,26 @@ func lookupBackfillDigestRow(conn *sqlite3.Conn, srcRef, candID, docID string) (
 }
 
 func queryBackfillObjectOne(conn *sqlite3.Conn, q, arg string) (*backfillObjectRow, error) {
-	stmt, _, err := conn.Prepare(q)
+	row, err := sqliteutil.QueryOne(conn, q, func(stmt *sqlite3.Stmt) (backfillObjectRow, error) {
+		return backfillObjectRow{
+			objID:        stmt.ColumnText(0),
+			revID:        stmt.ColumnText(1),
+			repoID:       sqliteutil.ScanNullText(stmt, 2),
+			wtID:         sqliteutil.ScanNullText(stmt, 3),
+			taskID:       sqliteutil.ScanNullText(stmt, 4),
+			workstreamID: stmt.ColumnText(5),
+			episodeID:    sqliteutil.ScanNullText(stmt, 6),
+			sourceInstID: sqliteutil.ScanNullText(stmt, 7),
+			payloadJSON:  stmt.ColumnText(8),
+		}, nil
+	}, arg)
 	if err != nil {
+		if errors.Is(err, sqliteutil.ErrNotFound) {
+			return nil, nil
+		}
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, arg)
-	if !stmt.Step() {
-		return nil, stmt.Err()
-	}
-	return &backfillObjectRow{
-		objID:        stmt.ColumnText(0),
-		revID:        stmt.ColumnText(1),
-		repoID:       scanNullText(stmt, 2),
-		wtID:         scanNullText(stmt, 3),
-		taskID:       scanNullText(stmt, 4),
-		workstreamID: stmt.ColumnText(5),
-		episodeID:    scanNullText(stmt, 6),
-		sourceInstID: scanNullText(stmt, 7),
-		payloadJSON:  stmt.ColumnText(8),
-	}, stmt.Err()
-}
-
-func sqlPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	return strings.Repeat("?,", n-1) + "?"
+	return &row, nil
 }
 
 func dedupStrings(in []string) []string {
@@ -1520,137 +1436,55 @@ func dedupStrings(in []string) []string {
 	return out
 }
 
-func sortedStringKeys(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
-}
-
 func listEmbeddingCandidatePage(conn *sqlite3.Conn, afterDocID string, limit int) ([]store.SearchDoc, error) {
-	var (
-		stmt *sqlite3.Stmt
-		err  error
-	)
-	if afterDocID != "" {
-		stmt, _, err = conn.Prepare(`
-			SELECT doc_id, row_variant, candidate_id, source_ref, source_kind, object_kind,
-			       currentness, lifecycle, epistemic, authority, instruction_authority,
-			       source_role, content_trust, capture_completeness, task_id, repository_id,
-			       worktree_id, event_time_us, recorded_at_us, source_sequence, time_domain,
-			       retrieval_completeness, suppression_ref_hash, text, updated_seq
-			FROM search_docs
-			WHERE object_kind IN ('work_episode', 'semantic_digest', 'atom_revision', 'procedure_revision')
-			  AND currentness = 'current'
-			  AND doc_id > ?
-			ORDER BY doc_id ASC
-			LIMIT ?
-		`)
-		if err != nil {
-			return nil, err
-		}
-		stmt.BindText(1, afterDocID)
-		stmt.BindInt64(2, int64(limit))
-	} else {
-		stmt, _, err = conn.Prepare(`
-			SELECT doc_id, row_variant, candidate_id, source_ref, source_kind, object_kind,
-			       currentness, lifecycle, epistemic, authority, instruction_authority,
-			       source_role, content_trust, capture_completeness, task_id, repository_id,
-			       worktree_id, event_time_us, recorded_at_us, source_sequence, time_domain,
-			       retrieval_completeness, suppression_ref_hash, text, updated_seq
-			FROM search_docs
-			WHERE object_kind IN ('work_episode', 'semantic_digest', 'atom_revision', 'procedure_revision')
-			  AND currentness = 'current'
-			ORDER BY doc_id ASC
-			LIMIT ?
-		`)
-		if err != nil {
-			return nil, err
-		}
-		stmt.BindInt64(1, int64(limit))
-	}
-	defer stmt.Close()
-
-	out := make([]store.SearchDoc, 0, min(limit, 64))
-	for stmt.Step() {
-		out = append(out, scanSearchDocRow(stmt))
-	}
-	return out, stmt.Err()
-}
-
-func loadSearchDocsByIDs(conn *sqlite3.Conn, docIDs []string) ([]store.SearchDoc, error) {
-	if len(docIDs) == 0 {
-		return nil, nil
-	}
-	ph := make([]string, len(docIDs))
-	for i := range docIDs {
-		ph[i] = "?"
-	}
-	stmt, _, err := conn.Prepare(`
+	const selectCols = `
 		SELECT doc_id, row_variant, candidate_id, source_ref, source_kind, object_kind,
 		       currentness, lifecycle, epistemic, authority, instruction_authority,
 		       source_role, content_trust, capture_completeness, task_id, repository_id,
 		       worktree_id, event_time_us, recorded_at_us, source_sequence, time_domain,
 		       retrieval_completeness, suppression_ref_hash, text, updated_seq
 		FROM search_docs
-		WHERE doc_id IN (` + strings.Join(ph, ",") + `)
-		ORDER BY doc_id ASC
-	`)
-	if err != nil {
-		return nil, err
+		WHERE object_kind IN ('work_episode', 'semantic_digest', 'atom_revision', 'procedure_revision')
+		  AND currentness = 'current'`
+	scan := func(stmt *sqlite3.Stmt) (store.SearchDoc, error) {
+		return store.ScanSearchDoc(stmt, 0), nil
 	}
-	defer stmt.Close()
+	if afterDocID != "" {
+		return sqliteutil.QueryAll(
+			conn,
+			selectCols+` AND doc_id > ? ORDER BY doc_id ASC LIMIT ?`,
+			scan,
+			afterDocID, int64(limit),
+		)
+	}
+	return sqliteutil.QueryAll(
+		conn,
+		selectCols+` ORDER BY doc_id ASC LIMIT ?`,
+		scan,
+		int64(limit),
+	)
+}
+
+func loadSearchDocsByIDs(conn *sqlite3.Conn, docIDs []string) ([]store.SearchDoc, error) {
+	if len(docIDs) == 0 {
+		return nil, nil
+	}
+	args := make([]any, len(docIDs))
 	for i, id := range docIDs {
-		stmt.BindText(i+1, id)
+		args[i] = id
 	}
-	out := make([]store.SearchDoc, 0, len(docIDs))
-	for stmt.Step() {
-		out = append(out, scanSearchDocRow(stmt))
-	}
-	return out, stmt.Err()
-}
-
-func scanSearchDocRow(stmt *sqlite3.Stmt) store.SearchDoc {
-	return store.SearchDoc{
-		DocID:                 stmt.ColumnText(0),
-		RowVariant:            stmt.ColumnText(1),
-		CandidateID:           scanNullText(stmt, 2),
-		SourceRef:             scanNullText(stmt, 3),
-		SourceKind:            scanNullText(stmt, 4),
-		ObjectKind:            scanNullText(stmt, 5),
-		Currentness:           scanNullText(stmt, 6),
-		Lifecycle:             scanNullText(stmt, 7),
-		Epistemic:             scanNullText(stmt, 8),
-		Authority:             scanNullText(stmt, 9),
-		InstructionAuthority:  stmt.ColumnText(10),
-		SourceRole:            scanNullText(stmt, 11),
-		ContentTrust:          scanNullText(stmt, 12),
-		CaptureCompleteness:   scanNullText(stmt, 13),
-		TaskID:                scanNullText(stmt, 14),
-		RepositoryID:          scanNullText(stmt, 15),
-		WorktreeID:            scanNullText(stmt, 16),
-		EventTimeUS:           stmt.ColumnInt64(17),
-		RecordedAtUS:          stmt.ColumnInt64(18),
-		SourceSequence:        stmt.ColumnInt64(19),
-		TimeDomain:            stmt.ColumnText(20),
-		RetrievalCompleteness: stmt.ColumnText(21),
-		SuppressionRefHash:    scanNullText(stmt, 22),
-		Text:                  stmt.ColumnText(23),
-		UpdatedSeq:            stmt.ColumnInt64(24),
-	}
-}
-
-func scanNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnText(col)
-	return &v
+	return sqliteutil.QueryAll(conn, `
+		SELECT doc_id, row_variant, candidate_id, source_ref, source_kind, object_kind,
+		       currentness, lifecycle, epistemic, authority, instruction_authority,
+		       source_role, content_trust, capture_completeness, task_id, repository_id,
+		       worktree_id, event_time_us, recorded_at_us, source_sequence, time_domain,
+		       retrieval_completeness, suppression_ref_hash, text, updated_seq
+		FROM search_docs
+		WHERE doc_id IN (`+sqliteutil.Placeholders(len(docIDs))+`)
+		ORDER BY doc_id ASC
+	`, func(stmt *sqlite3.Stmt) (store.SearchDoc, error) {
+		return store.ScanSearchDoc(stmt, 0), nil
+	}, args...)
 }
 
 func derefString(p *string) string {

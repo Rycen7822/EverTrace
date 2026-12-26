@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
@@ -21,9 +22,13 @@ import (
 	"evertrace/internal/pipeline/extract"
 	"evertrace/internal/pipeline/segment"
 	"evertrace/internal/pipeline/synthesis"
-	"evertrace/internal/search"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 )
+
+type admissionLocker interface {
+	WithAdmissionLock(fn func() error) error
+}
 
 // RecoverExpiredLeases deterministically scans SQLite for leased jobs whose
 // lease_until_us <= nowUS and atomically re-queues them with attempt+1, clearing
@@ -36,7 +41,7 @@ func RecoverExpiredLeases(ctx context.Context, st *store.Store, nowUS int64) (in
 	}
 	recovered := 0
 	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		stmt, _, err := tx.Conn().Prepare(`
+		expired, err := sqliteutil.QueryAll(tx.Conn(), `
 			SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
 			       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
 			       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
@@ -45,19 +50,11 @@ func RecoverExpiredLeases(ctx context.Context, st *store.Store, nowUS int64) (in
 			  AND lease_until_us IS NOT NULL
 			  AND lease_until_us <= ?
 			ORDER BY lease_until_us ASC, job_id ASC
-		`)
+		`, func(stmt *sqlite3.Stmt) (store.Job, error) {
+			return store.ScanJob(stmt), nil
+		}, nowUS)
 		if err != nil {
 			return err
-		}
-		stmt.BindInt64(1, nowUS)
-		var expired []store.Job
-		for stmt.Step() {
-			expired = append(expired, scanJobRow(stmt))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return stepErr
 		}
 
 		for _, j := range expired {
@@ -67,14 +64,10 @@ func RecoverExpiredLeases(ctx context.Context, st *store.Store, nowUS int64) (in
 			}
 			if superseded {
 				ref := j.TargetRevision
-				termJSON := EncodeTerminalAudit("failed", "stale_generation", &ref)
-				j.State = "failed"
-				j.LeaseUntilUS = nil
-				j.BackoffUntilUS = nil
-				j.TerminalJSON = &termJSON
-				j.OccurredAtUS = nowUS
-				j.UpdatedSeq = tx.Seq()
-				if err := tx.UpsertJob(j); err != nil {
+				term := store.MakeTerminalJob(j, "failed", "failed", "stale_generation", &ref, nil)
+				term.OccurredAtUS = nowUS
+				term.UpdatedSeq = tx.Seq()
+				if err := tx.UpsertJob(term); err != nil {
 					return err
 				}
 				recovered++
@@ -124,7 +117,7 @@ func PlanIncompatibleJobs(
 
 	evicted := 0
 	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		jobs, err := loadJobsByStates(tx.Conn(), "queued", "leased")
+		jobs, err := tx.ListJobsByStates("queued", "leased")
 		if err != nil {
 			return err
 		}
@@ -172,12 +165,7 @@ func PlanIncompatibleJobs(
 			}
 
 			ref := job.TargetRevision
-			termJSON := EncodeTerminalAudit("failed", "unsupported", &ref)
-			failed := job
-			failed.State = "failed"
-			failed.LeaseUntilUS = nil
-			failed.BackoffUntilUS = nil
-			failed.TerminalJSON = &termJSON
+			failed := store.MakeTerminalJob(job, "failed", "failed", "unsupported", &ref, nil)
 			failed.OccurredAtUS = nowUS
 			failed.UpdatedSeq = tx.Seq()
 			if err := tx.UpsertJob(failed); err != nil {
@@ -353,7 +341,7 @@ func (s *Scheduler) ClaimJob(
 		return nil, nil
 	}
 
-	budget, err := DecodeJobBudget(current.BudgetJSON)
+	budget, err := llm.DecodeJobBudget(current.BudgetJSON)
 	if err != nil {
 		return nil, ErrStoreCorrupt
 	}
@@ -395,12 +383,7 @@ func (s *Scheduler) ClaimJob(
 			}
 			if superseded {
 				ref := live.TargetRevision
-				termJSON := EncodeTerminalAudit("failed", "stale_generation", &ref)
-				stale := *live
-				stale.State = "failed"
-				stale.LeaseUntilUS = nil
-				stale.BackoffUntilUS = nil
-				stale.TerminalJSON = &termJSON
+				stale := store.MakeTerminalJob(*live, "failed", "failed", "stale_generation", &ref, nil)
 				stale.OccurredAtUS = nowUS
 				stale.UpdatedSeq = tx.Seq()
 				return tx.UpsertJob(stale)
@@ -424,8 +407,8 @@ func (s *Scheduler) ClaimJob(
 	}
 
 	if needsModel {
-		if fl, ok := s.quota.(*llm.FileQuotaLedger); ok && fl != nil {
-			if err := fl.WithAdmissionLock(doAdmitAndLease); err != nil {
+		if locker, ok := s.quota.(admissionLocker); ok && locker != nil {
+			if err := locker.WithAdmissionLock(doAdmitAndLease); err != nil {
 				return nil, err
 			}
 		} else {
@@ -465,43 +448,22 @@ func (s *Scheduler) deferLLMBudgetLocked(
 
 	reserved := llm.ClaimReservation(budget)
 	var (
-		allowed           bool
+		persisted         llm.Usage
 		hasInFlightLeased bool
 	)
-
-	if fl, ok := s.quota.(*llm.FileQuotaLedger); ok && fl != nil {
-		// Caller already holds fl.WithAdmissionLock; read SQLite + interactive directly
-		// to avoid re-entering admissionMu.
-		var persisted llm.Usage
-		if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			raw, inFlight, rErr := rx.ReadDailyLLMUsage(ctx, nowUS, current.JobID)
-			persisted = llm.UsageFromDerivationQuota(raw)
-			hasInFlightLeased = inFlight
-			return rErr
-		}); err != nil {
-			return false, err
-		}
-		total := llm.AddUsage(persisted, fl.InteractiveUsage(nowUS))
-		allowed = llm.QuotaAllowsAdditional(llmCfg, total, reserved)
-	} else if s.quota != nil {
-		src := storeDailyUsageSource{st: s.store}
-		var err error
-		allowed, hasInFlightLeased, err = s.quota.CanAdmitJobLocked(ctx, src, llmCfg, reserved, nowUS, current.JobID)
-		if err != nil {
-			return false, err
-		}
-	} else {
-		var persisted llm.Usage
-		if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			raw, inFlight, rErr := rx.ReadDailyLLMUsage(ctx, nowUS, current.JobID)
-			persisted = llm.UsageFromDerivationQuota(raw)
-			hasInFlightLeased = inFlight
-			return rErr
-		}); err != nil {
-			return false, err
-		}
-		allowed = llm.QuotaAllowsAdditional(llmCfg, persisted, reserved)
+	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		raw, inFlight, rErr := rx.ReadDailyLLMUsage(ctx, nowUS, current.JobID)
+		persisted = llm.UsageFromDerivationQuota(raw)
+		hasInFlightLeased = inFlight
+		return rErr
+	}); err != nil {
+		return false, err
 	}
+	total := persisted
+	if s.quota != nil {
+		total = llm.AddUsage(total, s.quota.InteractiveUsage(nowUS))
+	}
+	allowed := llm.QuotaAllowsAdditional(llmCfg, total, reserved)
 
 	if allowed {
 		return false, nil
@@ -536,7 +498,6 @@ func (s *Scheduler) deferLLMBudgetLocked(
 
 func (s *Scheduler) failExhaustedLLMJob(ctx context.Context, current store.Job, nowUS int64) error {
 	ref := current.TargetRevision
-	termJSON := EncodeTerminalAudit("failed", "unsupported", &ref)
 	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		live, err := tx.GetJob(current.JobID)
 		if err != nil {
@@ -548,11 +509,7 @@ func (s *Scheduler) failExhaustedLLMJob(ctx context.Context, current store.Job, 
 		if live.State != "queued" || live.Attempt < MaxLLMAttempts {
 			return nil
 		}
-		term := *live
-		term.State = "failed"
-		term.LeaseUntilUS = nil
-		term.BackoffUntilUS = nil
-		term.TerminalJSON = &termJSON
+		term := store.MakeTerminalJob(*live, "failed", "failed", "unsupported", &ref, nil)
 		term.OccurredAtUS = nowUS
 		term.UpdatedSeq = tx.Seq()
 		return tx.UpsertJob(term)
@@ -577,7 +534,6 @@ func (s *Scheduler) FinishJob(
 		state = "succeeded"
 	}
 	ref := job.TargetRevision
-	termJSON := EncodeTerminalAudit(outcome, reason, &ref)
 	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		live, err := tx.GetJob(job.JobID)
 		if err != nil {
@@ -609,11 +565,7 @@ func (s *Scheduler) FinishJob(
 			}
 		}
 		wasLeased := live.State == "leased"
-		term := *live
-		term.State = state
-		term.LeaseUntilUS = nil
-		term.BackoffUntilUS = backoffUntilUS
-		term.TerminalJSON = &termJSON
+		term := store.MakeTerminalJob(*live, state, outcome, reason, &ref, backoffUntilUS)
 		term.OccurredAtUS = nowUS
 		term.UpdatedSeq = tx.Seq()
 		if err := tx.UpsertJob(term); err != nil {
@@ -652,21 +604,21 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 			return false, nil
 		}
 		// Verify current episode revision matches watermark and generation with pending delta.
-		stmt, _, err := rx.Conn().Prepare(`
-			SELECT lifecycle_status, source_watermark, semantic_watermark, payload_json
+		rawPayload, err := sqliteutil.QueryOne(rx.Conn(), `
+			SELECT payload_json
 			FROM work_episodes
 			WHERE revision_id = ? AND is_current = 1
-		`)
+		`, func(stmt *sqlite3.Stmt) (string, error) {
+			return stmt.ColumnText(0), nil
+		}, job.TargetRevision)
 		if err != nil {
+			if errors.Is(err, sqliteutil.ErrNotFound) {
+				return false, nil
+			}
 			return false, err
 		}
-		defer stmt.Close()
-		stmt.BindText(1, job.TargetRevision)
-		if !stmt.Step() {
-			return false, stmt.Err()
-		}
 		var ep model.WorkEpisode
-		if json.Unmarshal([]byte(stmt.ColumnText(3)), &ep) != nil {
+		if json.Unmarshal([]byte(rawPayload), &ep) != nil {
 			return false, nil
 		}
 		if _, ok := synthesis.SynthesisTrigger(ep); !ok {
@@ -694,11 +646,20 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 		return true, nil
 
 	case JobKindProcedureDistillation:
-		ok, err := distill.IsCurrentTx(rx, job)
-		if err != nil || !ok {
-			return ok, err
+		if job.AlgorithmRevision != distill.Kind {
+			return false, nil
 		}
-		blocked, err := isProcedureDistillationJobBlockedInReader(rx, job)
+		blocked, err := store.IsRepositoryBlocked(rx, job.TargetRevision)
+		if err != nil || blocked {
+			return false, err
+		}
+		repoID, refs, ok, err := distill.TargetRepositoryAndRefs(rx, job)
+		if err != nil || !ok {
+			return false, err
+		}
+		blocked, err = isScopeOrSourceRefsBlockedInReader(
+			rx, []string{repoID.String()}, nil, nil, refs, nil, nil,
+		)
 		if err != nil || blocked {
 			return false, err
 		}
@@ -711,7 +672,7 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 		if _, err := model.ParseRepositoryID(job.TargetRevision); err != nil {
 			return false, nil
 		}
-		blocked, err := segment.IsRepositoryBlockedInDB(rx.Conn(), job.TargetRevision)
+		blocked, err := store.IsRepositoryBlocked(rx, job.TargetRevision)
 		if err != nil || blocked {
 			return false, err
 		}
@@ -772,7 +733,7 @@ func isFailedNonSynthesisLLMJobEligible(job store.Job, cfg config.Config, active
 	default:
 		return false
 	}
-	audit, ok := DecodeTerminalAudit(job.TerminalJSON)
+	audit, ok := store.DecodeTerminalAudit(job.TerminalJSON)
 	if !ok {
 		return false
 	}
@@ -790,7 +751,7 @@ func isFailedLLMJobRetryableForWake(job store.Job, cfg config.Config, activeConf
 		return false
 	}
 	if job.Kind == JobKindSemanticSynthesis {
-		audit, ok := DecodeTerminalAudit(job.TerminalJSON)
+		audit, ok := store.DecodeTerminalAudit(job.TerminalJSON)
 		if !ok {
 			return false
 		}
@@ -844,7 +805,7 @@ func retryFailedLLMKindTx(
 	nowUS int64,
 	limit int,
 ) (int, error) {
-	stmt, _, err := tx.Conn().Prepare(`
+	candidates, err := sqliteutil.QueryAll(tx.Conn(), `
 		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
 		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
 		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
@@ -856,22 +817,11 @@ func retryFailedLLMKindTx(
 		  AND backoff_until_us IS NOT NULL
 		  AND backoff_until_us <= ?
 		ORDER BY priority ASC, backoff_until_us ASC, job_id ASC
-	`)
+	`, func(stmt *sqlite3.Stmt) (store.Job, error) {
+		return store.ScanJob(stmt), nil
+	}, kind, activeConfigHash[:], MaxLLMAttempts, nowUS)
 	if err != nil {
 		return 0, err
-	}
-	stmt.BindText(1, kind)
-	stmt.BindBlob(2, activeConfigHash[:])
-	stmt.BindInt64(3, MaxLLMAttempts)
-	stmt.BindInt64(4, nowUS)
-	var candidates []store.Job
-	for stmt.Step() {
-		candidates = append(candidates, scanJobRow(stmt))
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return 0, stepErr
 	}
 
 	requeued := 0
@@ -921,8 +871,18 @@ func retryFailedLLMKindTx(
 	return requeued, nil
 }
 
+func queryExists(conn *sqlite3.Conn, q string, args ...any) (bool, error) {
+	_, err := sqliteutil.QueryOne(conn, q, func(*sqlite3.Stmt) (struct{}, error) {
+		return struct{}{}, nil
+	}, args...)
+	if errors.Is(err, sqliteutil.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 func hasActiveOrSucceededSameGen(conn *sqlite3.Conn, job store.Job) (bool, error) {
-	stmt, _, err := conn.Prepare(`
+	return queryExists(conn, `
 		SELECT 1
 		FROM jobs
 		WHERE kind = ?
@@ -931,36 +891,18 @@ func hasActiveOrSucceededSameGen(conn *sqlite3.Conn, job store.Job) (bool, error
 		  AND job_id <> ?
 		  AND state IN ('queued', 'leased', 'succeeded')
 		LIMIT 1
-	`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, job.Kind)
-	stmt.BindText(2, job.IdempotencyKey)
-	stmt.BindInt64(3, job.TargetGeneration)
-	stmt.BindText(4, job.JobID)
-	found := stmt.Step()
-	return found, stmt.Err()
+	`, job.Kind, job.IdempotencyKey, job.TargetGeneration, job.JobID)
 }
 
 func hasActiveJobForTarget(conn *sqlite3.Conn, kind, targetRevision string) (bool, error) {
-	stmt, _, err := conn.Prepare(`
+	return queryExists(conn, `
 		SELECT 1
 		FROM jobs
 		WHERE kind = ?
 		  AND target_revision = ?
 		  AND state IN ('queued', 'leased')
 		LIMIT 1
-	`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, kind)
-	stmt.BindText(2, targetRevision)
-	found := stmt.Step()
-	return found, stmt.Err()
+	`, kind, targetRevision)
 }
 
 // hasNewerJobGeneration reports whether a strictly newer target_generation row
@@ -970,30 +912,21 @@ func hasActiveJobForTarget(conn *sqlite3.Conn, kind, targetRevision string) (boo
 // generations are permanently superseded while retries at the current generation
 // (==) and newer generations (>) remain eligible.
 func hasNewerJobGeneration(conn *sqlite3.Conn, job store.Job) (bool, error) {
-	stmt, _, err := conn.Prepare(`
+	return queryExists(conn, `
 		SELECT 1
 		FROM jobs
 		WHERE kind = ?
 		  AND idempotency_key = ?
 		  AND target_generation > ?
 		LIMIT 1
-	`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, job.Kind)
-	stmt.BindText(2, job.IdempotencyKey)
-	stmt.BindInt64(3, job.TargetGeneration)
-	found := stmt.Step()
-	return found, stmt.Err()
+	`, job.Kind, job.IdempotencyKey, job.TargetGeneration)
 }
 
 // supersedeOlderQueuedJobs atomically transitions any older queued rows for
 // (current.Kind, current.IdempotencyKey) with target_generation < current.TargetGeneration
 // to failed/stale_generation so they are never left queued or claimed later.
 func supersedeOlderQueuedJobs(tx *store.Tx, current store.Job, nowUS int64) error {
-	stmt, _, err := tx.Conn().Prepare(`
+	staleJobs, err := sqliteutil.QueryAll(tx.Conn(), `
 		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
 		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
 		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
@@ -1002,33 +935,19 @@ func supersedeOlderQueuedJobs(tx *store.Tx, current store.Job, nowUS int64) erro
 		  AND idempotency_key = ?
 		  AND target_generation < ?
 		  AND state = 'queued'
-	`)
+	`, func(stmt *sqlite3.Stmt) (store.Job, error) {
+		return store.ScanJob(stmt), nil
+	}, current.Kind, current.IdempotencyKey, current.TargetGeneration)
 	if err != nil {
 		return err
-	}
-	stmt.BindText(1, current.Kind)
-	stmt.BindText(2, current.IdempotencyKey)
-	stmt.BindInt64(3, current.TargetGeneration)
-	var staleJobs []store.Job
-	for stmt.Step() {
-		staleJobs = append(staleJobs, scanJobRow(stmt))
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return stepErr
 	}
 
 	for _, stale := range staleJobs {
 		ref := stale.TargetRevision
-		termJSON := EncodeTerminalAudit("failed", "stale_generation", &ref)
-		stale.State = "failed"
-		stale.LeaseUntilUS = nil
-		stale.BackoffUntilUS = nil
-		stale.TerminalJSON = &termJSON
-		stale.OccurredAtUS = nowUS
-		stale.UpdatedSeq = tx.Seq()
-		if err := tx.UpsertJob(stale); err != nil {
+		term := store.MakeTerminalJob(stale, "failed", "failed", "stale_generation", &ref, nil)
+		term.OccurredAtUS = nowUS
+		term.UpdatedSeq = tx.Seq()
+		if err := tx.UpsertJob(term); err != nil {
 			return err
 		}
 	}
@@ -1040,82 +959,6 @@ func equalOptionalInt64(a, b *int64) bool {
 		return a == b
 	}
 	return *a == *b
-}
-
-type storeDailyUsageSource struct {
-	st *store.Store
-}
-
-func (s storeDailyUsageSource) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (llm.Usage, bool, error) {
-	raw, inFlight, err := s.st.ReadDailyLLMUsage(ctx, nowUS, excludeJobID)
-	return llm.UsageFromDerivationQuota(raw), inFlight, err
-}
-
-func loadJobsByStates(conn *sqlite3.Conn, states ...string) ([]store.Job, error) {
-	if len(states) == 0 {
-		return nil, nil
-	}
-	ph := make([]string, len(states))
-	for i := range states {
-		ph[i] = "?"
-	}
-	stmt, _, err := conn.Prepare(`
-		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
-		       algorithm_revision, model_id, priority, state, attempt, lease_until_us, backoff_until_us,
-		       config_hash, budget_json, terminal_json, occurred_at_us, updated_seq
-		FROM jobs
-		WHERE state IN (` + strings.Join(ph, ",") + `)
-		ORDER BY priority ASC, job_id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	for i, st := range states {
-		stmt.BindText(i+1, st)
-	}
-	out := make([]store.Job, 0)
-	for stmt.Step() {
-		out = append(out, scanJobRow(stmt))
-	}
-	return out, stmt.Err()
-}
-
-func scanJobRow(stmt *sqlite3.Stmt) store.Job {
-	var j store.Job
-	j.JobID = stmt.ColumnText(0)
-	j.IdempotencyKey = stmt.ColumnText(1)
-	j.Kind = stmt.ColumnText(2)
-	j.TargetRevision = stmt.ColumnText(3)
-	j.TargetWatermark = stmt.ColumnInt64(4)
-	j.TargetGeneration = stmt.ColumnInt64(5)
-	j.AlgorithmRevision = stmt.ColumnText(6)
-	if stmt.ColumnType(7) != sqlite3.NULL {
-		v := stmt.ColumnText(7)
-		j.ModelID = &v
-	}
-	j.Priority = stmt.ColumnInt64(8)
-	j.State = stmt.ColumnText(9)
-	j.Attempt = stmt.ColumnInt64(10)
-	if stmt.ColumnType(11) != sqlite3.NULL {
-		v := stmt.ColumnInt64(11)
-		j.LeaseUntilUS = &v
-	}
-	if stmt.ColumnType(12) != sqlite3.NULL {
-		v := stmt.ColumnInt64(12)
-		j.BackoffUntilUS = &v
-	}
-	if blob := stmt.ColumnRawBlob(13); len(blob) == 32 {
-		copy(j.ConfigHash[:], blob)
-	}
-	j.BudgetJSON = stmt.ColumnText(14)
-	if stmt.ColumnType(15) != sqlite3.NULL {
-		v := stmt.ColumnText(15)
-		j.TerminalJSON = &v
-	}
-	j.OccurredAtUS = stmt.ColumnInt64(16)
-	j.UpdatedSeq = stmt.ColumnInt64(17)
-	return j
 }
 
 func satAddI64(a, b int64) int64 {
@@ -1140,71 +983,79 @@ func satMulI64(a, b int64) int64 {
 
 func isAssetExtractionJobBlockedInReader(rx *store.ReadTx, job store.Job) (bool, error) {
 	conn := rx.Conn()
-	var (
-		epRepo, epWt, epTask *string
-		epPayload            string
-		found                bool
-	)
-	stmt, _, err := conn.Prepare(
-		`SELECT repository_id, worktree_id, task_id, payload_json ` +
+	type epRow struct {
+		repo, wt, task *string
+		payload        string
+	}
+	row, err := sqliteutil.QueryOne(conn,
+		`SELECT repository_id, worktree_id, task_id, payload_json `+
 			`FROM work_episodes WHERE revision_id = ? AND is_current = 1 LIMIT 1`,
+		func(stmt *sqlite3.Stmt) (epRow, error) {
+			return epRow{
+				repo:    sqliteutil.ScanNullText(stmt, 0),
+				wt:      sqliteutil.ScanNullText(stmt, 1),
+				task:    sqliteutil.ScanNullText(stmt, 2),
+				payload: stmt.ColumnText(3),
+			}, nil
+		},
+		job.TargetRevision,
 	)
 	if err != nil {
+		if errors.Is(err, sqliteutil.ErrNotFound) {
+			return true, nil
+		}
 		return false, err
-	}
-	stmt.BindText(1, job.TargetRevision)
-	if stmt.Step() {
-		found = true
-		epRepo = scanNullText(stmt, 0)
-		epWt = scanNullText(stmt, 1)
-		epTask = scanNullText(stmt, 2)
-		epPayload = stmt.ColumnText(3)
-	}
-	stepErr := stmt.Err()
-	stmt.Close()
-	if stepErr != nil {
-		return false, stepErr
-	}
-	if !found {
-		return true, nil
 	}
 
 	var ep model.WorkEpisode
-	if json.Unmarshal([]byte(epPayload), &ep) != nil {
+	if json.Unmarshal([]byte(row.payload), &ep) != nil {
 		return true, nil
 	}
 	var extraRepos, extraWts, extraTasks, extraRefs, extraInsts []string
-	if epRepo != nil && *epRepo != "" {
-		extraRepos = append(extraRepos, *epRepo)
+	if row.repo != nil && *row.repo != "" {
+		extraRepos = append(extraRepos, *row.repo)
 	}
-	if epWt != nil && *epWt != "" {
-		extraWts = append(extraWts, *epWt)
+	if row.wt != nil && *row.wt != "" {
+		extraWts = append(extraWts, *row.wt)
 	}
-	if epTask != nil && *epTask != "" {
-		extraTasks = append(extraTasks, *epTask)
+	if row.task != nil && *row.task != "" {
+		extraTasks = append(extraTasks, *row.task)
 	}
 
 	if digestID, ok := extract.ParseDigestID(job); ok {
-		dStmt, _, dErr := conn.Prepare(
-			`SELECT repository_id, worktree_id, task_id, source_instance_id, payload_json ` +
+		type digRow struct {
+			repo, wt, task, inst *string
+			payload              string
+		}
+		dr, dErr := sqliteutil.QueryOne(conn,
+			`SELECT repository_id, worktree_id, task_id, source_instance_id, payload_json `+
 				`FROM semantic_digests WHERE semantic_digest_id = ? LIMIT 1`,
+			func(stmt *sqlite3.Stmt) (digRow, error) {
+				return digRow{
+					repo:    sqliteutil.ScanNullText(stmt, 0),
+					wt:      sqliteutil.ScanNullText(stmt, 1),
+					task:    sqliteutil.ScanNullText(stmt, 2),
+					inst:    sqliteutil.ScanNullText(stmt, 3),
+					payload: stmt.ColumnText(4),
+				}, nil
+			},
+			digestID.String(),
 		)
-		if dErr != nil {
+		if dErr != nil && !errors.Is(dErr, sqliteutil.ErrNotFound) {
 			return false, dErr
 		}
-		dStmt.BindText(1, digestID.String())
-		if dStmt.Step() {
-			if r := scanNullText(dStmt, 0); r != nil && *r != "" {
-				extraRepos = append(extraRepos, *r)
+		if dErr == nil {
+			if dr.repo != nil && *dr.repo != "" {
+				extraRepos = append(extraRepos, *dr.repo)
 			}
-			if w := scanNullText(dStmt, 1); w != nil && *w != "" {
-				extraWts = append(extraWts, *w)
+			if dr.wt != nil && *dr.wt != "" {
+				extraWts = append(extraWts, *dr.wt)
 			}
-			if t := scanNullText(dStmt, 2); t != nil && *t != "" {
-				extraTasks = append(extraTasks, *t)
+			if dr.task != nil && *dr.task != "" {
+				extraTasks = append(extraTasks, *dr.task)
 			}
-			if si := scanNullText(dStmt, 3); si != nil && *si != "" {
-				extraInsts = append(extraInsts, *si)
+			if dr.inst != nil && *dr.inst != "" {
+				extraInsts = append(extraInsts, *dr.inst)
 			}
 			var dp struct {
 				SelectedDirectRefs []string `json:"selected_direct_refs"`
@@ -1214,7 +1065,7 @@ func isAssetExtractionJobBlockedInReader(rx *store.ReadTx, job store.Job) (bool,
 					WorktreeID       string `json:"worktree_id"`
 				} `json:"source_target"`
 			}
-			if json.Unmarshal([]byte(dStmt.ColumnText(4)), &dp) == nil {
+			if json.Unmarshal([]byte(dr.payload), &dp) == nil {
 				extraRefs = append(extraRefs, dp.SelectedDirectRefs...)
 				if dp.SourceTarget != nil {
 					if dp.SourceTarget.RepositoryID != "" {
@@ -1229,38 +1080,10 @@ func isAssetExtractionJobBlockedInReader(rx *store.ReadTx, job store.Job) (bool,
 				}
 			}
 		}
-		dStepErr := dStmt.Err()
-		dStmt.Close()
-		if dStepErr != nil {
-			return false, dStepErr
-		}
 	}
 
 	return isEpisodeScopeOrSourceBlockedInReader(
 		rx, ep, extraRefs, extraRepos, extraWts, extraTasks, extraInsts,
-	)
-}
-
-func isProcedureDistillationJobBlockedInReader(rx *store.ReadTx, job store.Job) (bool, error) {
-	blocked, err := segment.IsRepositoryBlockedInDB(rx.Conn(), job.TargetRevision)
-	if err != nil || blocked {
-		return blocked, err
-	}
-	repoID, refs, ok, err := distill.TargetRepositoryAndRefs(rx, job)
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return true, nil
-	}
-	if repoID.String() != job.TargetRevision {
-		blocked, err = segment.IsRepositoryBlockedInDB(rx.Conn(), repoID.String())
-		if err != nil || blocked {
-			return blocked, err
-		}
-	}
-	return isScopeOrSourceRefsBlockedInReader(
-		rx, []string{repoID.String()}, nil, nil, refs, nil, nil,
 	)
 }
 
@@ -1282,28 +1105,24 @@ func isEpisodeScopeOrSourceBlockedInReader(
 		tasks = append(tasks, ep.TaskID.String())
 	}
 	if ep.WorkstreamID != "" {
-		stmt, _, err := rx.Conn().Prepare(
+		if err := sqliteutil.ForEach(
+			rx.Conn(),
 			`SELECT repository_id, worktree_id, task_id FROM workstreams WHERE workstream_id = ?`,
-		)
-		if err != nil {
+			func(stmt *sqlite3.Stmt) error {
+				if r := sqliteutil.ScanNullText(stmt, 0); r != nil && *r != "" {
+					repos = append(repos, *r)
+				}
+				if w := sqliteutil.ScanNullText(stmt, 1); w != nil && *w != "" {
+					wts = append(wts, *w)
+				}
+				if t := sqliteutil.ScanNullText(stmt, 2); t != nil && *t != "" {
+					tasks = append(tasks, *t)
+				}
+				return nil
+			},
+			ep.WorkstreamID.String(),
+		); err != nil {
 			return false, err
-		}
-		stmt.BindText(1, ep.WorkstreamID.String())
-		for stmt.Step() {
-			if r := scanNullText(stmt, 0); r != nil && *r != "" {
-				repos = append(repos, *r)
-			}
-			if w := scanNullText(stmt, 1); w != nil && *w != "" {
-				wts = append(wts, *w)
-			}
-			if t := scanNullText(stmt, 2); t != nil && *t != "" {
-				tasks = append(tasks, *t)
-			}
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return false, stepErr
 		}
 	}
 
@@ -1321,13 +1140,9 @@ func isScopeOrSourceRefsBlockedInReader(
 	rx *store.ReadTx,
 	repos, wts, tasks, refs, sourceInsts, sessionIDs []string,
 ) (bool, error) {
-	conn := rx.Conn()
 	repoSet := make(map[string]struct{}, len(repos))
 	wtSet := make(map[string]struct{}, len(wts))
 	taskSet := make(map[string]struct{}, len(tasks))
-	obsSet := make(map[string]struct{}, len(refs))
-	instSet := make(map[string]struct{}, len(sourceInsts))
-	supHashSet := make(map[string]struct{})
 
 	add := func(dst map[string]struct{}, v string) {
 		if v != "" {
@@ -1343,175 +1158,68 @@ func isScopeOrSourceRefsBlockedInReader(
 	for _, t := range tasks {
 		add(taskSet, t)
 	}
-	for _, si := range sourceInsts {
-		add(instSet, si)
-	}
-	for _, ref := range refs {
-		if ref == "" {
-			continue
+
+	if len(refs) > 0 || len(sourceInsts) > 0 || len(sessionIDs) > 0 {
+		srcScope, err := store.InspectSourceRefsScope(rx, refs, store.SourceRefsScopeOpts{
+			ExtraSourceInstanceIDs: sourceInsts,
+			ExtraSessionIDs:        sessionIDs,
+		})
+		if err != nil {
+			return false, err
 		}
-		if ev, err := model.ParseEvidenceCandidateRef(ref); err == nil {
-			obsSet[ev.ObservationID.String()] = struct{}{}
-			continue
+		if srcScope.Blocked {
+			return true, nil
 		}
-		if strings.HasPrefix(ref, "obs:") || strings.HasPrefix(ref, "src:") {
-			obsSet[ref] = struct{}{}
+		for _, r := range srcScope.Repos {
+			add(repoSet, r)
+		}
+		for _, w := range srcScope.Worktrees {
+			add(wtSet, w)
+		}
+		for _, t := range srcScope.Tasks {
+			add(taskSet, t)
 		}
 	}
 
-	// Inspect linked source_records for suppression_ref_hash and controlling scopes.
-	if len(obsSet) > 0 {
-		obsIDs := sortedStringKeys(obsSet)
-		const batchSize = 64
-		for start := 0; start < len(obsIDs); start += batchSize {
-			chunk := obsIDs[start:min(start+batchSize, len(obsIDs))]
-			ph := sqlPlaceholders(len(chunk))
-			q := `SELECT source_instance_id, repository_id, worktree_id, task_id, suppression_ref_hash ` +
-				`FROM source_records WHERE source_observation_id IN (` + ph + `) OR source_receipt_id IN (` + ph + `)`
-			stmt, _, err := conn.Prepare(q)
-			if err != nil {
-				return false, err
-			}
-			for i, id := range chunk {
-				stmt.BindText(i+1, id)
-				stmt.BindText(len(chunk)+i+1, id)
-			}
-			for stmt.Step() {
-				add(instSet, stmt.ColumnText(0))
-				if r := scanNullText(stmt, 1); r != nil {
-					add(repoSet, *r)
-				}
-				if w := scanNullText(stmt, 2); w != nil {
-					add(wtSet, *w)
-				}
-				if t := scanNullText(stmt, 3); t != nil {
-					add(taskSet, *t)
-				}
-				if sh := scanNullText(stmt, 4); sh != nil {
-					add(supHashSet, *sh)
-				}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return false, stepErr
-			}
+	if len(taskSet) > 0 {
+		closures, err := store.ResolveTaskScopeClosures(
+			rx.Context(), rx, slices.Sorted(maps.Keys(taskSet)),
+		)
+		if err != nil {
+			return false, err
 		}
-		if len(supHashSet) > 0 {
-			hashes := sortedStringKeys(supHashSet)
-			for start := 0; start < len(hashes); start += batchSize {
-				chunk := hashes[start:min(start+batchSize, len(hashes))]
-				stmt, _, err := conn.Prepare(
-					`SELECT 1 FROM suppression_hashes WHERE ref_hash IN (` + sqlPlaceholders(len(chunk)) + `) LIMIT 1`,
-				)
-				if err != nil {
-					return false, err
-				}
-				for i, h := range chunk {
-					stmt.BindText(i+1, h)
-				}
-				hit := stmt.Step()
-				stepErr := stmt.Err()
-				stmt.Close()
-				if stepErr != nil {
-					return false, stepErr
-				}
-				if hit {
-					return true, nil
-				}
+		for _, cl := range closures {
+			for _, r := range cl.Repos {
+				add(repoSet, r)
+			}
+			for _, w := range cl.Worktrees {
+				add(wtSet, w)
 			}
 		}
 	}
 
-	// Inspect linked sessions for revoked/blocked status and controlling repository/worktree scopes.
-	if len(instSet) > 0 || len(sessionIDs) > 0 {
-		if blocked, err := inspectLeaseSessions(
-			conn, sortedStringKeys(instSet), dedupStrings(sessionIDs), repoSet, wtSet,
-		); err != nil || blocked {
-			return blocked, err
+	if len(wtSet) > 0 {
+		wtRepos, err := store.ResolveWorktreeReposBatch(
+			rx.Context(), rx, slices.Sorted(maps.Keys(wtSet)),
+		)
+		if err != nil {
+			return false, err
+		}
+		for _, rlist := range wtRepos {
+			for _, r := range rlist {
+				add(repoSet, r)
+			}
 		}
 	}
 
-	cl, err := search.ResolveScopeClosure(
-		context.Background(),
-		rx,
-		sortedStringKeys(repoSet),
-		sortedStringKeys(wtSet),
-		sortedStringKeys(taskSet),
-	)
-	if err != nil {
-		return false, err
-	}
-	if cl.InvalidRepo {
-		return true, nil
-	}
-	for rid := range cl.AllRepos {
-		blocked, bErr := segment.IsRepositoryBlockedInDB(conn, rid.String())
-		if bErr != nil || blocked {
-			return blocked, bErr
-		}
-	}
-	return false, nil
-}
-
-func inspectLeaseSessions(
-	conn *sqlite3.Conn,
-	instIDs, sessionIDs []string,
-	repoSet, wtSet map[string]struct{},
-) (bool, error) {
-	querySessions := func(col string, keys []string) (bool, error) {
-		const batchSize = 64
-		for start := 0; start < len(keys); start += batchSize {
-			chunk := keys[start:min(start+batchSize, len(keys))]
-			q := `SELECT body_state, access_decision, resolved_repository_id, resolved_worktree_id, ` +
-				`prospective_repository_id, prospective_worktree_id FROM sessions WHERE ` +
-				col + ` IN (` + sqlPlaceholders(len(chunk)) + `)`
-			stmt, _, err := conn.Prepare(q)
-			if err != nil {
-				return false, err
-			}
-			for i, k := range chunk {
-				stmt.BindText(i+1, k)
-			}
-			for stmt.Step() {
-				bodyState := stmt.ColumnText(0)
-				accDec := derefString(scanNullText(stmt, 1))
-				if isBackfillSessionBlocked(bodyState, accDec) {
-					stmt.Close()
-					return true, nil
-				}
-				for _, colIdx := range []int{2, 4} {
-					if r := scanNullText(stmt, colIdx); r != nil && *r != "" {
-						repoSet[*r] = struct{}{}
-					}
-				}
-				for _, colIdx := range []int{3, 5} {
-					if w := scanNullText(stmt, colIdx); w != nil && *w != "" {
-						wtSet[*w] = struct{}{}
-					}
-				}
-			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return false, stepErr
-			}
-		}
+	if len(repoSet) == 0 {
 		return false, nil
 	}
-
-	if len(instIDs) > 0 {
-		if blocked, err := querySessions("source_key", instIDs); err != nil || blocked {
-			return blocked, err
-		}
-		if blocked, err := querySessions("source_instance_id", instIDs); err != nil || blocked {
-			return blocked, err
+	allRepos := slices.Sorted(maps.Keys(repoSet))
+	for _, r := range allRepos {
+		if _, err := model.ParseRepositoryID(r); err != nil {
+			return true, nil
 		}
 	}
-	if len(sessionIDs) > 0 {
-		if blocked, err := querySessions("session_id", sessionIDs); err != nil || blocked {
-			return blocked, err
-		}
-	}
-	return false, nil
+	return store.AnyRepositoryBlocked(rx, allRepos)
 }

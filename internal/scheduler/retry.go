@@ -1,14 +1,12 @@
 package scheduler
 
 import (
-	"encoding/json"
 	"math"
 
-	"evertrace/internal/codec"
-	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/pipeline/segment"
 	"evertrace/internal/pipeline/synthesis"
+	"evertrace/internal/store"
 )
 
 // CaptureArtifactRetryDelayUS computes the exact exponential retry delay for
@@ -62,39 +60,10 @@ func CaptureStaleRetryBackoffUS(nowUS int64) int64 {
 
 // EncodeTerminalAudit canonically encodes a job terminal audit JSON string.
 func EncodeTerminalAudit(outcome, reason string, resultRef *string) string {
-	raw, err := codec.MarshalCanonical(TerminalAudit{
-		Outcome:   outcome,
-		Reason:    reason,
-		ResultRef: resultRef,
-	})
-	if err != nil {
-		// Fallback valid JSON even on unexpected marshal issue.
-		b, _ := json.Marshal(TerminalAudit{Outcome: outcome, Reason: reason, ResultRef: resultRef})
-		return string(b)
-	}
-	return string(raw)
+	return store.EncodeTerminalAudit(outcome, reason, resultRef)
 }
 
 // DecodeTerminalAudit decodes jobs.terminal_json if present.
 func DecodeTerminalAudit(raw *string) (TerminalAudit, bool) {
-	if raw == nil || *raw == "" {
-		return TerminalAudit{}, false
-	}
-	var audit TerminalAudit
-	if err := json.Unmarshal([]byte(*raw), &audit); err != nil {
-		return TerminalAudit{}, false
-	}
-	return audit, true
-}
-
-// DecodeJobBudget decodes jobs.budget_json into llm.JobBudget.
-func DecodeJobBudget(raw string) (llm.JobBudget, error) {
-	if raw == "" {
-		return llm.JobBudget{}, nil
-	}
-	var b llm.JobBudget
-	if err := json.Unmarshal([]byte(raw), &b); err != nil {
-		return llm.JobBudget{}, err
-	}
-	return b, nil
+	return store.DecodeTerminalAudit(raw)
 }

@@ -151,12 +151,8 @@ type TickOutcome struct {
 	CooldownRem   time.Duration
 }
 
-// TerminalAudit mirrors the JSON stored in jobs.terminal_json across packages.
-type TerminalAudit struct {
-	Outcome   string  `json:"outcome"`
-	Reason    string  `json:"reason"`
-	ResultRef *string `json:"result_ref,omitempty"`
-}
+// TerminalAudit aliases store.JobTerminalAudit (canonical jobs.terminal_json).
+type TerminalAudit = store.JobTerminalAudit
 
 // JobExecutor is a pluggable handler for custom or daemon-supplied jobs (such
 // as support_closure, capture_reconciliation, core_automatic_v1, objects_projection,

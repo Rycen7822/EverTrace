@@ -34,21 +34,16 @@ func (s *Scheduler) releaseCanceledLease(job store.Job, nowUS int64) error {
 	cleanupCtx, cancel := leaseCleanupCtx()
 	defer cancel()
 	return s.store.WithWriteTx(cleanupCtx, func(tx *store.Tx) error {
+		ok, err := tx.JobLeaseMatches(job, false)
+		if err != nil || !ok {
+			return err
+		}
 		live, err := tx.GetJob(job.JobID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return nil
 			}
 			return err
-		}
-		if live.State != "leased" {
-			return nil
-		}
-		if job.Attempt > 0 && live.Attempt != job.Attempt {
-			return nil
-		}
-		if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
-			return nil
 		}
 		requeued := *live
 		requeued.State = "queued"
@@ -209,7 +204,7 @@ func (s *Scheduler) dispatchSynthesisJobs(
 		}
 
 		job := *claimed
-		budget, _ := DecodeJobBudget(job.BudgetJSON)
+		budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
 		jobWall := time.Duration(budget.MaxWallTimeMs) * time.Millisecond
 		if jobWall <= 0 {
 			jobWall = remWall
@@ -355,36 +350,15 @@ func (s *Scheduler) runAssetExtraction(
 		cancel()
 		return Progress{Completed: 1}, false, nil
 	}
-	budget, _ := DecodeJobBudget(job.BudgetJSON)
+	budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
 	reserved := llm.ClaimReservation(budget)
 
 	out, err := s.extract.Execute(ctx, job, cfg, nowUS, s.extractAdmission)
 	if err != nil {
-		finishNowUS := s.clock.NowUS()
-		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			_ = s.releaseCanceledLease(job, finishNowUS)
-			if !out.Usage.IsZero() && s.quota != nil {
-				cleanupCtx, cancel := leaseCleanupCtx()
-				_ = s.quota.RecordExtraUsage(cleanupCtx, out.Usage, finishNowUS)
-				cancel()
-			}
-			return Progress{}, false, nil
-		}
 		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 		reason := classifyNonSynthesisErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
-		var backoff *int64
-		if (timedOut || reason == "source_unavailable") && job.Attempt < MaxLLMAttempts {
-			b := SegmentationRetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
-			backoff = &b
-		}
-		// Lightweight single-row failure update (ZERO snapshot reload!).
-		cleanupCtx, cancel := leaseCleanupCtx()
-		_ = s.FinishJob(cleanupCtx, job, "failed", reason, backoff, finishNowUS)
-		if !out.Usage.IsZero() {
-			_ = llm.SettleNonSynthesisUsage(cleanupCtx, s.quota, job.Kind, "failed", reason, out.Usage, reserved, finishNowUS)
-		}
-		cancel()
-		return Progress{Completed: 1, Retryable: timedOut}, timedOut, nil
+		prog, to := s.finishNonSynthesisJobErr(ctx, job, out.Usage, reserved, timedOut, reason, err, 1, true)
+		return prog, to, nil
 	}
 
 	// Settle non-synthesis LLM usage (Commit 800d3a56: releases SQLite claim and records actual usage).
@@ -411,7 +385,7 @@ func (s *Scheduler) runSerialSynthesisJob(
 	remainingWall time.Duration,
 ) (Progress, error) {
 	nowUS := s.clock.NowUS()
-	budget, _ := DecodeJobBudget(job.BudgetJSON)
+	budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
 	jobWall := time.Duration(budget.MaxWallTimeMs) * time.Millisecond
 	if jobWall <= 0 || jobWall > remainingWall {
 		jobWall = remainingWall
@@ -441,34 +415,18 @@ func (s *Scheduler) runSerialSynthesisJob(
 			s.accessChecker,
 		)
 		if err != nil {
-			finishNowUS := s.clock.NowUS()
-			if errors.Is(err, context.Canceled) || errors.Is(jobCtx.Err(), context.Canceled) {
-				_ = s.releaseCanceledLease(job, finishNowUS)
-				if !segOut.Usage.IsZero() && s.quota != nil {
-					cleanupCtx, cleanupCancel := leaseCleanupCtx()
-					_ = s.quota.RecordExtraUsage(cleanupCtx, segOut.Usage, finishNowUS)
-					cleanupCancel()
-				}
-				return Progress{}, nil
+			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded)
+			canceled := errors.Is(err, context.Canceled) || errors.Is(jobCtx.Err(), context.Canceled)
+			if canceled || timedOut {
+				prog, _ := s.finishNonSynthesisJobErr(
+					jobCtx, job, segOut.Usage, reserved, timedOut, "source_unavailable", err, 0, true,
+				)
+				return prog, nil
 			}
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
-				var backoff *int64
-				if job.Attempt < MaxLLMAttempts {
-					b := SegmentationRetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
-					backoff = &b
-				}
-				cleanupCtx, cleanupCancel := leaseCleanupCtx()
-				_ = s.FinishJob(cleanupCtx, job, "failed", "source_unavailable", backoff, finishNowUS)
-				if !segOut.Usage.IsZero() {
-					_ = llm.SettleNonSynthesisUsage(cleanupCtx, s.quota, job.Kind, "failed", "source_unavailable", segOut.Usage, reserved, finishNowUS)
-				}
-				cleanupCancel()
-				return Progress{Retryable: true}, nil
-			}
-			cleanupCtx, cleanupCancel := leaseCleanupCtx()
-			_ = s.FinishJob(cleanupCtx, job, "failed", "stale_generation", nil, finishNowUS)
-			cleanupCancel()
-			return Progress{Completed: 1}, nil
+			prog, _ := s.finishNonSynthesisJobErr(
+				jobCtx, job, segOut.Usage, reserved, false, "stale_generation", err, 1, false,
+			)
+			return prog, nil
 		}
 		return Progress{Completed: 1}, nil
 
@@ -481,30 +439,10 @@ func (s *Scheduler) runSerialSynthesisJob(
 		}
 		out, err := s.distill.Execute(jobCtx, job, cfg, nowUS, s.extractAdmission)
 		if err != nil {
-			finishNowUS := s.clock.NowUS()
-			if errors.Is(err, context.Canceled) || errors.Is(jobCtx.Err(), context.Canceled) {
-				_ = s.releaseCanceledLease(job, finishNowUS)
-				if !out.Usage.IsZero() && s.quota != nil {
-					cleanupCtx, cleanupCancel := leaseCleanupCtx()
-					_ = s.quota.RecordExtraUsage(cleanupCtx, out.Usage, finishNowUS)
-					cleanupCancel()
-				}
-				return Progress{}, nil
-			}
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded)
 			reason := classifyNonSynthesisErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
-			var backoff *int64
-			if (timedOut || reason == "source_unavailable") && job.Attempt < MaxLLMAttempts {
-				b := SegmentationRetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
-				backoff = &b
-			}
-			cleanupCtx, cleanupCancel := leaseCleanupCtx()
-			_ = s.FinishJob(cleanupCtx, job, "failed", reason, backoff, finishNowUS)
-			if !out.Usage.IsZero() {
-				_ = llm.SettleNonSynthesisUsage(cleanupCtx, s.quota, job.Kind, "failed", reason, out.Usage, reserved, finishNowUS)
-			}
-			cleanupCancel()
-			return Progress{Completed: 1, Retryable: timedOut}, nil
+			prog, _ := s.finishNonSynthesisJobErr(jobCtx, job, out.Usage, reserved, timedOut, reason, err, 1, true)
+			return prog, nil
 		}
 		cleanupCtx, cleanupCancel := leaseCleanupCtx()
 		if err := llm.SettleNonSynthesisUsage(cleanupCtx, s.quota, job.Kind, "succeeded", "completed", out.Usage, reserved, s.clock.NowUS()); err != nil {
@@ -526,30 +464,12 @@ func (s *Scheduler) runSerialSynthesisJob(
 				// dream.Service already re-queued the job with the 800d3a56 in-flight guard.
 				return Progress{Retryable: out.BackoffUntilUS == nil}, nil
 			}
-			finishNowUS := s.clock.NowUS()
-			if errors.Is(err, context.Canceled) || errors.Is(jobCtx.Err(), context.Canceled) {
-				_ = s.releaseCanceledLease(job, finishNowUS)
-				if !out.Usage.IsZero() && s.quota != nil {
-					cleanupCtx, cleanupCancel := leaseCleanupCtx()
-					_ = s.quota.RecordExtraUsage(cleanupCtx, out.Usage, finishNowUS)
-					cleanupCancel()
-				}
-				return Progress{}, nil
-			}
-			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded) || errors.Is(err, dream.ErrTimeout)
+			timedOut := errors.Is(err, context.DeadlineExceeded) ||
+				errors.Is(jobCtx.Err(), context.DeadlineExceeded) ||
+				errors.Is(err, dream.ErrTimeout)
 			reason := classifyDreamErr(err, timedOut)
-			var backoff *int64
-			if (timedOut || reason == "source_unavailable") && job.Attempt < MaxLLMAttempts {
-				b := SegmentationRetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
-				backoff = &b
-			}
-			cleanupCtx, cleanupCancel := leaseCleanupCtx()
-			_ = s.FinishJob(cleanupCtx, job, "failed", reason, backoff, finishNowUS)
-			if !out.Usage.IsZero() {
-				_ = llm.SettleNonSynthesisUsage(cleanupCtx, s.quota, job.Kind, "failed", reason, out.Usage, reserved, finishNowUS)
-			}
-			cleanupCancel()
-			return Progress{Completed: 1, Retryable: timedOut}, nil
+			prog, _ := s.finishNonSynthesisJobErr(jobCtx, job, out.Usage, reserved, timedOut, reason, err, 1, true)
+			return prog, nil
 		}
 		// Refresh forgetting overlay after AutoDream commits proposal_audits & negative_pairs.
 		if s.forgetting != nil {
@@ -565,6 +485,47 @@ func (s *Scheduler) runSerialSynthesisJob(
 	}
 }
 
+// finishNonSynthesisJobErr centralizes cancellation lease-release/extra-usage
+// accounting and failure backoff/FinishJob/SettleNonSynthesisUsage for
+// non-synthesis LLM jobs (extract, distill, dream, segment). Success-path
+// settlement stays caller-specific so segment/dream are never double-settled.
+func (s *Scheduler) finishNonSynthesisJobErr(
+	ctx context.Context,
+	job store.Job,
+	usage llm.Usage,
+	reserved llm.Usage,
+	timedOut bool,
+	reason string,
+	err error,
+	completedOnErr int,
+	settleFailed bool,
+) (Progress, bool) {
+	finishNowUS := s.clock.NowUS()
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		_ = s.releaseCanceledLease(job, finishNowUS)
+		if !usage.IsZero() && s.quota != nil {
+			cleanupCtx, cancel := leaseCleanupCtx()
+			_ = s.quota.RecordExtraUsage(cleanupCtx, usage, finishNowUS)
+			cancel()
+		}
+		return Progress{}, false
+	}
+	var backoff *int64
+	if (timedOut || reason == "source_unavailable") && job.Attempt < MaxLLMAttempts {
+		b := SegmentationRetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
+		backoff = &b
+	}
+	cleanupCtx, cancel := leaseCleanupCtx()
+	_ = s.FinishJob(cleanupCtx, job, "failed", reason, backoff, finishNowUS)
+	if settleFailed && !usage.IsZero() {
+		_ = llm.SettleNonSynthesisUsage(
+			cleanupCtx, s.quota, job.Kind, "failed", reason, usage, reserved, finishNowUS,
+		)
+	}
+	cancel()
+	return Progress{Completed: completedOnErr, Retryable: timedOut}, timedOut
+}
+
 func (s *Scheduler) remainingDailyWallTime(ctx context.Context, llmCfg config.LlmConfig, nowUS int64, excludeJobID string) time.Duration {
 	budgetUS := llm.DailyWallTimeBudgetUS(llmCfg)
 	if budgetUS == 0 {
@@ -578,8 +539,8 @@ func (s *Scheduler) remainingDailyWallTime(ctx context.Context, llmCfg config.Ll
 		}
 		return nil
 	})
-	if fl, ok := s.quota.(*llm.FileQuotaLedger); ok && fl != nil {
-		used = llm.AddUsage(used, fl.InteractiveUsage(nowUS))
+	if s.quota != nil {
+		used = llm.AddUsage(used, s.quota.InteractiveUsage(nowUS))
 	}
 	if used.WallTimeUS >= budgetUS {
 		return 0
