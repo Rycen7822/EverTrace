@@ -546,11 +546,11 @@ func (s *Server) buildProposalReviewData(
 					leftLabel, rightLabel = "原成员绑定的 Atom", "拟加入的 Atom"
 				}
 				leftAcc, rightAcc := "", ""
-				if view.CoreConflictPair.Left.UserAuthorizationProvenance != nil && view.CoreConflictPair.Left.UserAuthorizationProvenance.AcceptanceEventRef != nil {
-					leftAcc = *view.CoreConflictPair.Left.UserAuthorizationProvenance.AcceptanceEventRef
+				if p := view.CoreConflictPair.Left.UserAuthorizationProvenance; p != nil && p.AcceptanceEventRef != nil {
+					leftAcc = *p.AcceptanceEventRef
 				}
-				if view.CoreConflictPair.Right.UserAuthorizationProvenance != nil && view.CoreConflictPair.Right.UserAuthorizationProvenance.AcceptanceEventRef != nil {
-					rightAcc = *view.CoreConflictPair.Right.UserAuthorizationProvenance.AcceptanceEventRef
+				if p := view.CoreConflictPair.Right.UserAuthorizationProvenance; p != nil && p.AcceptanceEventRef != nil {
+					rightAcc = *p.AcceptanceEventRef
 				}
 				corePair = []CoreReviewPairSideView{
 					{
@@ -620,7 +620,11 @@ func (s *Server) buildProposalReviewData(
 	}
 }
 
-func resolveProposalAcceptButton(p *model.RevisionProposal, view *governance.ProposalReviewView, globalCreation bool) (action, label string, isCoreResolve bool) {
+func resolveProposalAcceptButton(
+	p *model.RevisionProposal,
+	view *governance.ProposalReviewView,
+	globalCreation bool,
+) (action, label string, isCoreResolve bool) {
 	if view.Reauthorization != nil {
 		return "reauthorize", "确认再授权并发布", false
 	}

@@ -2,7 +2,6 @@ package web
 
 import (
 	"context"
-	"encoding/json"
 	"html"
 	"net/http"
 	"path/filepath"
@@ -512,5 +511,3 @@ func TestExportRedactionStreamingChunk0UTF8ContentAndConfigConflict(t *testing.T
 		t.Errorf("stale expected_file_hash expected 409 conflict, got %d %v", cStale, staleResp)
 	}
 }
-
-var _ = json.Marshal

@@ -33,16 +33,12 @@ var searchContextFieldHints = []KeyLabel{
 	{Key: "artifact_version", Label: "产物版本"},
 }
 
-var searchContextFieldsOrder = []string{
-	"agent_kind", "task_kind", "project_family", "toolchain", "operation_kind", "phase_kind", "artifact_kind",
-	"environment_profile", "revision_active", "verifier_state", "phase", "failure_signature", "worktree_lineage",
-	"artifact_version", "experiment_state",
-}
+var searchContextFieldsOrder = model.ConstraintFieldOrder()
 
 var searchContextFieldsSet = func() map[string]bool {
 	m := make(map[string]bool, len(searchContextFieldsOrder))
 	for _, k := range searchContextFieldsOrder {
-		m[k] = true
+		m[string(k)] = true
 	}
 	return m
 }()
@@ -51,17 +47,6 @@ var searchTextFields = map[string]bool{
 	"targets": true, "literals": true, "exact_identifiers": true, "context": true,
 	"previous_context": true, "from_us": true, "until_us": true, "as_of_us": true,
 	"sequence_source": true, "sequence": true,
-}
-
-var searchObjectKindLabels = map[string]string{
-	"evidence_surface":           "L0 原始对话",
-	"work_episode":               "L1 工作片段",
-	"semantic_digest":            "L1 片段摘要",
-	"atom_revision":              "L2 长期记忆",
-	"procedure_revision":         "L2 已沉淀方法",
-	"revision_proposal_revision": "L2 待确认提案",
-	"core_membership":            "L3 核心规则",
-	"work_artifact":              "关联产物",
 }
 
 // All 39 degraded warning translations matching search.py:WARNINGS verbatim.
@@ -114,8 +99,8 @@ var searchStatusLabels = map[governance.RetrievalCompleteness]string{
 	governance.RetrievalUnknown:    "结果未知",
 }
 
-func buildSearchFormData() SearchFormData {
-	opts := map[string]SearchOptionGroup{
+var searchFormData = SearchFormData{
+	Options: map[string]SearchOptionGroup{
 		"object_kind": {
 			Key: "object_kind", Title: "内容类型", BlankLabel: "全部内容",
 			Values: []KeyLabel{
@@ -242,24 +227,37 @@ func buildSearchFormData() SearchFormData {
 				{Key: "atom_supersedes", Label: "替代关系"},
 			},
 		},
+	},
+	ContextFieldHints: searchContextFieldHints,
+}
+
+var searchOptionAllowed = func() map[string]map[string]bool {
+	out := make(map[string]map[string]bool, len(searchFormData.Options))
+	for k, grp := range searchFormData.Options {
+		allowed := make(map[string]bool, len(grp.Values))
+		for _, kl := range grp.Values {
+			allowed[kl.Key] = true
+		}
+		out[k] = allowed
 	}
-	return SearchFormData{
-		Options:           opts,
-		ContextFieldHints: searchContextFieldHints,
+	return out
+}()
+
+var searchObjectKindLabels = func() map[string]string {
+	vals := searchFormData.Options["object_kind"].Values
+	out := make(map[string]string, len(vals))
+	for _, kl := range vals {
+		out[kl.Key] = kl.Label
 	}
+	return out
+}()
+
+func buildSearchFormData() SearchFormData {
+	return searchFormData
 }
 
 func validSearchOption(key, val string) bool {
-	grp, ok := buildSearchFormData().Options[key]
-	if !ok {
-		return false
-	}
-	for _, kl := range grp.Values {
-		if kl.Key == val {
-			return true
-		}
-	}
-	return false
+	return searchOptionAllowed[key][val]
 }
 
 func splitSearchLines(v string) ([]string, error) {
@@ -315,9 +313,9 @@ func parseSearchContextState(raw string) (model.ConstraintState, error) {
 	}
 	bindings := make([]model.ConstraintBinding, 0, len(byField))
 	for _, k := range searchContextFieldsOrder {
-		if val, ok := byField[k]; ok {
+		if val, ok := byField[string(k)]; ok {
 			bindings = append(bindings, model.ConstraintBinding{
-				Field: model.ConstraintField(k),
+				Field: k,
 				Value: val,
 			})
 		}
@@ -427,10 +425,9 @@ func compileSearchRequest(body map[string]any) (governance.HumanSearchRequest, e
 	if !ok {
 		return governance.HumanSearchRequest{}, errInvalidInput()
 	}
-	formOpts := buildSearchFormData().Options
 	filters := make(map[string]string, len(filtersRaw))
 	for k, v := range filtersRaw {
-		_, isOpt := formOpts[k]
+		allowedVals, isOpt := searchOptionAllowed[k]
 		if !isOpt && !searchTextFields[k] {
 			return governance.HumanSearchRequest{}, errInvalidInput()
 		}
@@ -438,7 +435,7 @@ func compileSearchRequest(body map[string]any) (governance.HumanSearchRequest, e
 		if !ok || sv == "" || len(sv) > 8192 {
 			return governance.HumanSearchRequest{}, errInvalidInput()
 		}
-		if isOpt && !validSearchOption(k, sv) {
+		if isOpt && !allowedVals[sv] {
 			return governance.HumanSearchRequest{}, errInvalidInput()
 		}
 		filters[k] = sv

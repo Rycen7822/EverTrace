@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"path"
 	"strconv"
 	"strings"
 
@@ -84,11 +83,10 @@ func projectNameFromHint(hint string) string {
 		return ""
 	}
 	cleaned = strings.ReplaceAll(cleaned, "\\", "/")
-	name := path.Base(cleaned)
-	if name == "" || name == "." || name == "/" {
-		return cleaned
+	if name, ok := pathBasename(cleaned); ok {
+		return name
 	}
-	return name
+	return cleaned
 }
 
 func shortSessionID(sid string) string {
@@ -1678,7 +1676,6 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 		frontier uint64
 		status   = "ready"
 		items    []SourceLinkItemView
-		unavail  []UnavailableSourceGroupView
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		meta, err := rx.GetStoreMeta()
@@ -1879,7 +1876,6 @@ func (s *Server) handleReadSources(ctx context.Context, payload map[string]any) 
 		Status:        "ready",
 		MatchingCount: &totalCount,
 		Items:         items,
-		Unavailable:   unavail,
 	})
 	if err != nil {
 		return nil, err

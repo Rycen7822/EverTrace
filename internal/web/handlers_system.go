@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -393,30 +394,33 @@ func (s *Server) handleReadSystemDiagnostics(ctx context.Context, payload map[st
 	schedAux, hasSched := byName["background_scheduler"]
 	schedulerPaused := report.SchedulerPaused || (hasSched && schedAux.raw.State == ipc.HumanDiagDisabled)
 
-	var primaryCount, normCount, leasedCount, failedCount, backupCount int64
-	if a, ok := byName["jobs_queued_primary"]; ok && a.raw.Count != nil {
-		primaryCount = int64(*a.raw.Count)
-	} else if a, ok := byName["jobs_queued"]; ok && a.raw.Count != nil {
-		primaryCount = int64(*a.raw.Count)
-	}
-	if a, ok := byName["jobs_queued_normalization"]; ok && a.raw.Count != nil {
-		normCount = int64(*a.raw.Count)
-	}
-	if !schedulerPaused {
-		if a, ok := byName["jobs_leased"]; ok && a.raw.Count != nil {
-			leasedCount = int64(*a.raw.Count)
+	countOf := func(key string) (uint64, bool) {
+		if a, ok := byName[key]; ok && a.raw.Count != nil {
+			return *a.raw.Count, true
 		}
+		return 0, false
+	}
+
+	primaryRaw, hasPrimary := countOf("jobs_queued_primary")
+	if !hasPrimary {
+		primaryRaw, _ = countOf("jobs_queued")
+	}
+	primaryCount := int64(primaryRaw)
+	normRaw, _ := countOf("jobs_queued_normalization")
+	normCount := int64(normRaw)
+	var leasedCount int64
+	if !schedulerPaused {
+		leasedRaw, _ := countOf("jobs_leased")
+		leasedCount = int64(leasedRaw)
 	}
 	activeTabJobs := int64(0)
 	if !schedulerPaused {
 		activeTabJobs = primaryCount + leasedCount
 	}
-	if a, ok := byName["jobs_failed_history"]; ok && a.raw.Count != nil {
-		failedCount = int64(*a.raw.Count)
-	}
-	if a, ok := byName["backup_create_history"]; ok && a.raw.Count != nil {
-		backupCount = int64(*a.raw.Count)
-	}
+	failedRaw, _ := countOf("jobs_failed_history")
+	failedCount := int64(failedRaw)
+	backupRaw, _ := countOf("backup_create_history")
+	backupCount := int64(backupRaw)
 
 	var callsPct *int
 	llmState := "unavailable"
@@ -446,13 +450,8 @@ func (s *Server) handleReadSystemDiagnostics(ctx context.Context, payload map[st
 			llmWallLimit = a.view.LimitLabel
 		}
 	}
-	var inTok, outTok uint64
-	if a, ok := byName["llm_daily_input_tokens"]; ok && a.raw.Count != nil {
-		inTok = *a.raw.Count
-	}
-	if a, ok := byName["llm_daily_output_tokens"]; ok && a.raw.Count != nil {
-		outTok = *a.raw.Count
-	}
+	inTok, _ := countOf("llm_daily_input_tokens")
+	outTok, _ := countOf("llm_daily_output_tokens")
 	tokenSummary := ""
 	if inTok > 0 || outTok > 0 {
 		tokenSummary = fmt.Sprintf("输入 %s · 输出 %s Token", formatCompactUint64(inTok), formatCompactUint64(outTok))
@@ -738,7 +737,7 @@ func (s *Server) handleReadJob(ctx context.Context, payload map[string]any) (any
 	jv, err := s.ops.ReadJobDetail(ctx, jobID)
 	if err != nil {
 		var domErr *model.DomainError
-		if asDomainError(err, &domErr) && domErr.Code == model.ErrorNotFound {
+		if errors.As(err, &domErr) && domErr.Code == model.ErrorNotFound {
 			htmlStr, rErr := s.renderTemplate("job_detail.html", JobDetailData{})
 			if rErr != nil {
 				return nil, rErr
@@ -814,7 +813,10 @@ func parseForgetTarget(v any) (model.ObjectDeletionTarget, error) {
 		if !hasExactKeys(m, "kind", "core_membership_id") || !validPrefixedID(m["core_membership_id"], "coremem:") {
 			return model.ObjectDeletionTarget{}, errInvalidInput()
 		}
-		return model.ObjectDeletionTarget{Kind: model.ProposalTargetCoreMembership, CoreMembershipID: model.CoreMembershipID(m["core_membership_id"].(string))}, nil
+		return model.ObjectDeletionTarget{
+			Kind:             model.ProposalTargetCoreMembership,
+			CoreMembershipID: model.CoreMembershipID(m["core_membership_id"].(string)),
+		}, nil
 	default:
 		return model.ObjectDeletionTarget{}, errInvalidInput()
 	}

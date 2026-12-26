@@ -8,8 +8,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-
-	"evertrace/internal/model"
 )
 
 // All 25 API routes + 4 GET shell/static routes = exact 29 HTTP routes.
@@ -534,8 +532,4 @@ func (s *Server) handleExportDownload(w http.ResponseWriter, r *http.Request, cu
 			return
 		}
 	}
-}
-
-func parseErrInvalidRead() error {
-	return model.NewError(model.ErrorInvalidInput, "invalid_read")
 }

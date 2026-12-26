@@ -186,12 +186,10 @@ func (s *Server) Start(port uint16) (string, error) {
 	return s.URL(), nil
 }
 
-// StartOnListener attaches to an existing loopback TCP listener (strictly 127.0.0.1),
-// enforces the 16-connection cap, and starts serving asynchronously.
-func (s *Server) StartOnListener(ln net.Listener) error {
+func (s *Server) attachListener(ln net.Listener) (*http.Server, net.Listener, error) {
 	boundPort, err := validateLoopbackAddr(ln.Addr())
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	limited := newLimitedListener(ln, maxConcurrentConns)
 	httpSrv := &http.Server{
@@ -206,13 +204,22 @@ func (s *Server) StartOnListener(ln net.Listener) error {
 	s.mu.Lock()
 	if s.httpSrv != nil {
 		s.mu.Unlock()
-		return model.NewError(model.ErrorConflict, "web server already running")
+		return nil, nil, model.NewError(model.ErrorConflict, "web server already running")
 	}
 	s.setPortLocked(boundPort)
 	s.httpSrv = httpSrv
 	s.listener = limited
 	s.mu.Unlock()
+	return httpSrv, limited, nil
+}
 
+// StartOnListener attaches to an existing loopback TCP listener (strictly 127.0.0.1),
+// enforces the 16-connection cap, and starts serving asynchronously.
+func (s *Server) StartOnListener(ln net.Listener) error {
+	httpSrv, limited, err := s.attachListener(ln)
+	if err != nil {
+		return err
+	}
 	go func() {
 		_ = httpSrv.Serve(limited)
 	}()
@@ -225,32 +232,11 @@ func (s *Server) Serve(port uint16) error {
 	if err != nil {
 		return fmt.Errorf("web: listen 127.0.0.1:%d: %w", port, err)
 	}
-	boundPort, err := validateLoopbackAddr(ln.Addr())
+	httpSrv, limited, err := s.attachListener(ln)
 	if err != nil {
 		_ = ln.Close()
 		return err
 	}
-	limited := newLimitedListener(ln, maxConcurrentConns)
-	httpSrv := &http.Server{
-		Handler:           s,
-		ReadHeaderTimeout: ordinaryTimeout,
-		ReadTimeout:       ordinaryTimeout,
-		WriteTimeout:      slowTimeout,
-		IdleTimeout:       15 * time.Second,
-		MaxHeaderBytes:    maxHeaderBytes,
-	}
-
-	s.mu.Lock()
-	if s.httpSrv != nil {
-		s.mu.Unlock()
-		_ = ln.Close()
-		return model.NewError(model.ErrorConflict, "web server already running")
-	}
-	s.setPortLocked(boundPort)
-	s.httpSrv = httpSrv
-	s.listener = limited
-	s.mu.Unlock()
-
 	err = httpSrv.Serve(limited)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil

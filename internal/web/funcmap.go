@@ -541,9 +541,12 @@ var omissionCategories = map[string]string{
 }
 
 var omissionReasons = map[string]string{
-	"Large tool-call outputs were pre-compressed and oversized fields were head+tail trimmed within the provider budget.": "过长的工具调用输出在输入模型前已按长度上限做预压缩与首尾裁剪，原内容仍可在原对话中查看。",
-	"Large tool-call outputs were selectively pre-compressed within the provider budget.":                                 "过长的工具调用输出在输入模型前已按预算做选择性预压缩，原内容仍可在原对话中查看。",
-	"Oversized protected fields were head+tail trimmed within the provider budget.":                                       "部分超长原始字段在输入模型前已按长度上限做首尾裁剪，原内容仍可在原对话中查看。",
+	"Large tool-call outputs were pre-compressed and oversized fields were head+tail trimmed within the provider budget.": "" +
+		"过长的工具调用输出在输入模型前已按长度上限做预压缩与首尾裁剪，原内容仍可在原对话中查看。",
+	"Large tool-call outputs were selectively pre-compressed within the provider budget.": "" +
+		"过长的工具调用输出在输入模型前已按预算做选择性预压缩，原内容仍可在原对话中查看。",
+	"Oversized protected fields were head+tail trimmed within the provider budget.": "" +
+		"部分超长原始字段在输入模型前已按长度上限做首尾裁剪，原内容仍可在原对话中查看。",
 }
 
 // HumanOmissionCategory translates digest omission category labels.

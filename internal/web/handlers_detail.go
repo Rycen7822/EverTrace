@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strconv"
 	"strings"
 
@@ -1065,14 +1064,14 @@ func (s *Server) handleReadDetail(ctx context.Context, payload map[string]any) (
 	}
 	surface, ok := payload["surface"].(string)
 	if !ok || (surface != "explorer" && surface != "inbox" && surface != "system") {
-		return nil, parseErrInvalidRead()
+		return nil, errInvalidInput()
 	}
 	objKind, ok := payload["object_kind"].(string)
 	if !ok || len(objKind) == 0 || len(objKind) > 64 {
-		return nil, parseErrInvalidRead()
+		return nil, errInvalidInput()
 	}
 	if !validRef(payload["reference"], false) || !validRef(payload["revision"], true) {
-		return nil, parseErrInvalidRead()
+		return nil, errInvalidInput()
 	}
 	ref := payload["reference"].(string)
 	rev, _ := payload["revision"].(string)
@@ -1767,10 +1766,8 @@ func formatFingerprintHex(fp [32]byte) string {
 func formatActionResultJSON(res *governance.ReviewActionResult, err error) (any, error) {
 	if err != nil {
 		var domErr *model.DomainError
-		if err != nil {
-			if ok := isExplicitDomainErr(err, &domErr); ok {
-				return nil, err
-			}
+		if isExplicitDomainErr(err, &domErr) {
+			return nil, err
 		}
 		return map[string]any{"status": "unknown"}, nil
 	}
@@ -1785,7 +1782,7 @@ func isExplicitDomainErr(err error, dst **model.DomainError) bool {
 		return false
 	}
 	var domErr *model.DomainError
-	if ok := asDomainError(err, &domErr); ok {
+	if errors.As(err, &domErr) {
 		*dst = domErr
 		return domErr.Code == model.ErrorInvalidInput ||
 			domErr.Code == model.ErrorConflict ||
@@ -1795,20 +1792,3 @@ func isExplicitDomainErr(err error, dst **model.DomainError) bool {
 	}
 	return false
 }
-
-func asDomainError(err error, target **model.DomainError) bool {
-	if err == nil {
-		return false
-	}
-	de, ok := err.(*model.DomainError)
-	if ok {
-		*target = de
-		return true
-	}
-	if u, ok := err.(interface{ Unwrap() error }); ok {
-		return asDomainError(u.Unwrap(), target)
-	}
-	return false
-}
-
-var _ = fmt.Sprint

@@ -1333,10 +1333,15 @@ func inboxItemToListItemView(it store.InboxItem) ListItemView {
 				Layer:           MemoryLayer("revision_proposal_revision", string(p.TargetKind)),
 				PillLabel:       pillLabel,
 				PillTone:        pillTone,
-				ExplicitAdd:     prev.ExplicitAdd,
-				SubtypeBadge:    prev.Badge,
-				Proposal:        &ListProposalSummary{Status: string(p.Status), Operation: string(p.Operation), Eligibility: string(p.Eligibility), TargetKind: string(p.TargetKind)},
-				PreviewState:    prev.State,
+				ExplicitAdd:  prev.ExplicitAdd,
+				SubtypeBadge: prev.Badge,
+				Proposal: &ListProposalSummary{
+					Status:      string(p.Status),
+					Operation:   string(p.Operation),
+					Eligibility: string(p.Eligibility),
+					TargetKind:  string(p.TargetKind),
+				},
+				PreviewState: prev.State,
 				PreviewTitle:    prev.Title,
 				PreviewExcerpt:  prev.Excerpt,
 				FallbackHeading: "待审提案 · " + ShortRef(p.ProposalID.String()),
@@ -1627,6 +1632,14 @@ func (s *Server) handleReadScopes(ctx context.Context, payload map[string]any) (
 	}, nil
 }
 
+func pathBasename(p string) (string, bool) {
+	base := path.Base(strings.TrimRight(p, "/"))
+	if base == "" || base == "." || base == "/" || base == ".." {
+		return "", false
+	}
+	return base, true
+}
+
 func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeItemView, bool) {
 	switch it.Kind {
 	case "repository":
@@ -1636,7 +1649,7 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeIte
 		var restrictions []string
 		if repo, err := rx.GetRepository(it.ID); err == nil && repo != nil {
 			pathHint = repo.CurrentPath
-			if base := path.Base(strings.TrimRight(repo.CurrentPath, "/")); base != "" && base != "." && base != "/" && base != ".." {
+			if base, ok := pathBasename(repo.CurrentPath); ok {
 				label = base
 			}
 			if repo.UserDisabled {
@@ -1666,7 +1679,7 @@ func buildScopeItemView(rx *store.ReadTx, it store.ScopeDirectoryItem) (ScopeIte
 			lifecycle = wt.Lifecycle
 			if wt.CurrentPath != nil && *wt.CurrentPath != "" {
 				pathHint = *wt.CurrentPath
-				if base := path.Base(strings.TrimRight(*wt.CurrentPath, "/")); base != "" && base != "." && base != "/" && base != ".." {
+				if base, ok := pathBasename(*wt.CurrentPath); ok {
 					label = base
 				}
 			}
@@ -1739,8 +1752,7 @@ func resolveScopeDisplayTx(rx *store.ReadTx, scope model.Scope) string {
 		}
 		if rx != nil {
 			if r, err := rx.GetRepository(repoID); err == nil && r != nil && r.CurrentPath != "" {
-				base := path.Base(strings.TrimRight(r.CurrentPath, "/"))
-				if base != "" && base != "." && base != "/" {
+				if base, ok := pathBasename(r.CurrentPath); ok {
 					return prefix + "：" + base
 				}
 			}

@@ -5,6 +5,9 @@ import (
 	"path"
 	"regexp"
 	"strings"
+
+	"evertrace/internal/model"
+	"evertrace/internal/security"
 )
 
 var metaTypeLabels = map[string]string{
@@ -25,7 +28,6 @@ var agyMetaTypeLabels = map[string]string{
 var (
 	reJSONStrField   = regexp.MustCompile(`"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:\\.|[^"\\])*)"`)
 	reJSONTruncField = regexp.MustCompile(`"(text|message|output|summary|command)"\s*:\s*"((?:\\.|[^"\\])*)`)
-	reAGYStripBlocks = regexp.MustCompile(`(?s)<ADDITIONAL_METADATA>.*?(?:</ADDITIONAL_METADATA>|$)|<USER_SETTINGS_CHANGE>.*?(?:</USER_SETTINGS_CHANGE>|$)`)
 )
 
 // UTF8Slice slices raw[start:end] while advancing start past leading UTF-8
@@ -99,51 +101,6 @@ func extractPiBlocks(content any) (texts []string, toolCalls []string) {
 		}
 	}
 	return texts, toolCalls
-}
-
-func cleanAGYUserContent(raw string) string {
-	const (
-		openTag  = "<USER_REQUEST>"
-		closeTag = "</USER_REQUEST>"
-	)
-	pos := 0
-	for {
-		for pos < len(raw) && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\n' || raw[pos] == '\r') {
-			pos++
-		}
-		matched := false
-		for _, pair := range [][2]string{
-			{"<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>"},
-			{"<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>"},
-		} {
-			if strings.HasPrefix(raw[pos:], pair[0]) {
-				end := strings.Index(raw[pos+len(pair[0]):], pair[1])
-				if end != -1 {
-					pos = pos + len(pair[0]) + end + len(pair[1])
-					matched = true
-					break
-				}
-			}
-		}
-		if !matched {
-			break
-		}
-	}
-	if relOpen := strings.Index(raw[pos:], openTag); relOpen != -1 {
-		openIdx := pos + relOpen
-		bodyStart := openIdx + len(openTag)
-		if relClose := strings.LastIndex(raw[bodyStart:], closeTag); relClose != -1 {
-			closeIdx := bodyStart + relClose
-			before := reAGYStripBlocks.ReplaceAllString(raw[:openIdx], "")
-			body := raw[bodyStart:closeIdx]
-			after := reAGYStripBlocks.ReplaceAllString(raw[closeIdx+len(closeTag):], "")
-			return strings.TrimSpace(before + body + after)
-		}
-	}
-	cleaned := reAGYStripBlocks.ReplaceAllString(raw, "")
-	cleaned = strings.ReplaceAll(cleaned, openTag, "")
-	cleaned = strings.ReplaceAll(cleaned, closeTag, "")
-	return strings.TrimSpace(cleaned)
 }
 
 func stripAGYGenericTimestamps(raw string) string {
@@ -296,7 +253,7 @@ func formatAGYTurn(
 		if sanitized {
 			body = strings.TrimSpace(rawContent)
 		} else {
-			body = cleanAGYUserContent(rawContent)
+			body = strings.TrimSpace(security.NormalizeAGYUserInput(rawContent))
 		}
 		if body == "" {
 			if truncated {
@@ -540,7 +497,13 @@ func ParseHumanJSONL(text string, sanitized bool) JSONLTurnView {
 		if ctype == "" {
 			ctype = "custom"
 		}
-		return JSONLTurnView{Role: "system", Label: "扩展状态 · " + ctype, Text: firstNonEmpty(compactToolArgs(obj["data"], 220), ctype), Timestamp: ts, IsMeta: true}
+		return JSONLTurnView{
+			Role:      "system",
+			Label:     "扩展状态 · " + ctype,
+			Text:      firstNonEmpty(compactToolArgs(obj["data"], 220), ctype),
+			Timestamp: ts,
+			IsMeta:    true,
+		}
 	}
 	if lbl, ok := metaTypeLabels[topType]; ok {
 		var info string
@@ -641,8 +604,8 @@ func ParseHumanJSONL(text string, sanitized bool) JSONLTurnView {
 // ExtractInlineDirectory safely extracts cwd from Codex/Pi/AGY hook inline JSON payloads,
 // enforcing exact session_id match, absolute POSIX path without ".." or control chars, <= 32 KiB.
 func ExtractInlineDirectory(text, sourceKind, presentation, sessionRef string, protectedBytes int64) string {
-	switch sourceKind {
-	case "codex_hook", "pi_hook", "agy_hook":
+	switch model.EvidenceSourceKind(sourceKind) {
+	case model.EvidenceSourceCodexHook, model.EvidenceSourcePiHook, model.EvidenceSourceAgyHook:
 	default:
 		return ""
 	}
