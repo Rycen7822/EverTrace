@@ -568,3 +568,254 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 		}
 	})
 }
+
+func testDeletionGuards(seed string) model.ObjectDeletionGuards {
+	return model.ObjectDeletionGuards{
+		SemanticKindHash:          strings.Repeat(seed, 64),
+		CanonicalPayloadHash:      strings.Repeat("2", 64),
+		ScopeIdentityHash:         strings.Repeat("3", 64),
+		SourceDerivationGuardHash: strings.Repeat("4", 64),
+	}
+}
+
+func assertRefBlocked(t *testing.T, st *store.Store, outerRepo *model.RepositoryID, ref string, want bool) {
+	t.Helper()
+	var blocked bool
+	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		var err error
+		blocked, err = extract.RefsBlockedInDB(rx, outerRepo, []string{ref})
+		return err
+	}); err != nil {
+		t.Fatalf("RefsBlockedInDB(%q): %v", ref, err)
+	}
+	if blocked != want {
+		t.Fatalf("RefsBlockedInDB(%q) = %v, want %v", ref, blocked, want)
+	}
+}
+
+func TestRefsBlockedInDBCoreProposalAndDigestRefs(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("CoreMembershipRef", func(t *testing.T) {
+		st := openTestStore(t)
+		activeRepo := model.NewRepositoryID()
+		disabledRepo := model.NewRepositoryID()
+		revokedRepo := model.NewRepositoryID()
+		purgedRepo := model.NewRepositoryID()
+		activeRepoStr := activeRepo.String()
+		disabledRepoStr := disabledRepo.String()
+		revokedRepoStr := revokedRepo.String()
+		purgedRepoStr := purgedRepo.String()
+
+		cleanCore := model.NewCoreMembershipID()
+		deletedCore := model.NewCoreMembershipID()
+		disabledCore := model.NewCoreMembershipID()
+		revokedCore := model.NewCoreMembershipID()
+		purgedCore := model.NewCoreMembershipID()
+		globalBlockedAtomCore := model.NewCoreMembershipID()
+
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			seedRepoRow(t, tx, activeRepo, 101, false, false)
+			seedRepoRow(t, tx, disabledRepo, 102, true, false)
+			seedRepoRow(t, tx, revokedRepo, 103, false, true)
+			seedRepoRow(t, tx, purgedRepo, 104, false, false)
+			seedScopePurgeRow(t, tx, purgedRepo, 1)
+
+			activeAtom := seedActiveAtom(t, tx, activeRepo, model.AtomKindFact, "Active", "Active core atom", 1_000)
+			disabledAtom := seedActiveAtom(t, tx, disabledRepo, model.AtomKindFact, "Disabled", "Disabled core atom", 1_000)
+
+			seedCore := func(id model.CoreMembershipID, scopeKind string, repo *string, atomRev model.RevisionID) error {
+				return tx.UpsertCoreMembership(store.CoreMembership{
+					MembershipRevisionID: model.NewRevisionID().String(),
+					CoreMembershipID:     id.String(),
+					IsCurrent:            true,
+					ScopeKind:            scopeKind,
+					RepositoryID:         repo,
+					AtomRevisionID:       atomRev.String(),
+					SupportContractRef:   "sc:" + id.String(),
+					Active:               true,
+					OccurredAtUS:         2_000,
+					IngestedAtUS:         2_000,
+					PayloadJSON:          `{}`,
+				})
+			}
+			for _, err := range []error{
+				seedCore(cleanCore, "repository", &activeRepoStr, activeAtom.RevisionID),
+				seedCore(deletedCore, "repository", &activeRepoStr, activeAtom.RevisionID),
+				seedCore(disabledCore, "repository", &disabledRepoStr, activeAtom.RevisionID),
+				seedCore(revokedCore, "repository", &revokedRepoStr, activeAtom.RevisionID),
+				seedCore(purgedCore, "repository", &purgedRepoStr, activeAtom.RevisionID),
+				seedCore(globalBlockedAtomCore, "global", nil, disabledAtom.RevisionID),
+			} {
+				if err != nil {
+					return err
+				}
+			}
+			_, err := tx.ForgetObject(store.ForgetObjectRequest{
+				TargetKind:   "core_membership",
+				TargetID:     deletedCore.String(),
+				RecordedAtUS: 3_000,
+				Guards:       testDeletionGuards("a"),
+			})
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		assertRefBlocked(t, st, &activeRepo, cleanCore.String(), false)
+		assertRefBlocked(t, st, &activeRepo, deletedCore.String(), true)
+		assertRefBlocked(t, st, &activeRepo, disabledCore.String(), true)
+		assertRefBlocked(t, st, &activeRepo, revokedCore.String(), true)
+		assertRefBlocked(t, st, &activeRepo, purgedCore.String(), true)
+		assertRefBlocked(t, st, &activeRepo, globalBlockedAtomCore.String(), true)
+	})
+
+	t.Run("ProposalRef", func(t *testing.T) {
+		st := openTestStore(t)
+		activeRepo := model.NewRepositoryID()
+		disabledRepo := model.NewRepositoryID()
+		revokedRepo := model.NewRepositoryID()
+		purgedRepo := model.NewRepositoryID()
+		activeRepoStr := activeRepo.String()
+		disabledRepoStr := disabledRepo.String()
+		revokedRepoStr := revokedRepo.String()
+		purgedRepoStr := purgedRepo.String()
+
+		cleanProp := model.NewRevisionProposalID()
+		disabledProp := model.NewRevisionProposalID()
+		revokedProp := model.NewRevisionProposalID()
+		purgedProp := model.NewRevisionProposalID()
+		deletedAtomProp := model.NewRevisionProposalID()
+		deletedCoreProp := model.NewRevisionProposalID()
+
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			seedRepoRow(t, tx, activeRepo, 201, false, false)
+			seedRepoRow(t, tx, disabledRepo, 202, true, false)
+			seedRepoRow(t, tx, revokedRepo, 203, false, true)
+			seedRepoRow(t, tx, purgedRepo, 204, false, false)
+			seedScopePurgeRow(t, tx, purgedRepo, 1)
+
+			deletedAtom := model.NewAtomID()
+			deletedCore := model.NewCoreMembershipID()
+			deletedAtomStr := deletedAtom.String()
+			deletedCoreStr := deletedCore.String()
+
+			if _, err := tx.ForgetObject(store.ForgetObjectRequest{
+				TargetKind:   "atom",
+				TargetID:     deletedAtomStr,
+				RecordedAtUS: 3_000,
+				Guards:       testDeletionGuards("b"),
+			}); err != nil {
+				return err
+			}
+			if _, err := tx.ForgetObject(store.ForgetObjectRequest{
+				TargetKind:   "core_membership",
+				TargetID:     deletedCoreStr,
+				RecordedAtUS: 3_001,
+				Guards:       testDeletionGuards("c"),
+			}); err != nil {
+				return err
+			}
+
+			seedProp := func(id model.RevisionProposalID, targetKind string, targetID, repo *string) error {
+				scopeKind := "repository"
+				return tx.UpsertProposal(store.Proposal{
+					ProposalRevisionID: model.NewRevisionID().String(),
+					ProposalID:         id.String(),
+					IsCurrent:          true,
+					TargetKind:         targetKind,
+					TargetID:           targetID,
+					Operation:          "create",
+					Status:             "pending",
+					CreatedBy:          "extract",
+					ScopeKind:          &scopeKind,
+					RepositoryID:       repo,
+					CreatedAtUS:        2_000,
+					OccurredAtUS:       2_000,
+					IngestedAtUS:       2_000,
+					PayloadJSON:        `{}`,
+				})
+			}
+			for _, err := range []error{
+				seedProp(cleanProp, "atom", nil, &activeRepoStr),
+				seedProp(disabledProp, "atom", nil, &disabledRepoStr),
+				seedProp(revokedProp, "atom", nil, &revokedRepoStr),
+				seedProp(purgedProp, "atom", nil, &purgedRepoStr),
+				seedProp(deletedAtomProp, "atom", &deletedAtomStr, &activeRepoStr),
+				seedProp(deletedCoreProp, "core_membership", &deletedCoreStr, &activeRepoStr),
+			} {
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		assertRefBlocked(t, st, &activeRepo, cleanProp.String(), false)
+		assertRefBlocked(t, st, &activeRepo, disabledProp.String(), true)
+		assertRefBlocked(t, st, &activeRepo, revokedProp.String(), true)
+		assertRefBlocked(t, st, &activeRepo, purgedProp.String(), true)
+		assertRefBlocked(t, st, &activeRepo, deletedAtomProp.String(), true)
+		assertRefBlocked(t, st, &activeRepo, deletedCoreProp.String(), true)
+	})
+
+	t.Run("SemanticDigestRef", func(t *testing.T) {
+		st := openTestStore(t)
+		activeRepo := model.NewRepositoryID()
+		disabledRepo := model.NewRepositoryID()
+		revokedRepo := model.NewRepositoryID()
+		purgedRepo := model.NewRepositoryID()
+		activeRepoStr := activeRepo.String()
+		disabledRepoStr := disabledRepo.String()
+		revokedRepoStr := revokedRepo.String()
+		purgedRepoStr := purgedRepo.String()
+
+		cleanDig := model.NewSemanticDigestID()
+		disabledDig := model.NewSemanticDigestID()
+		revokedDig := model.NewSemanticDigestID()
+		purgedDig := model.NewSemanticDigestID()
+
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			seedRepoRow(t, tx, activeRepo, 301, false, false)
+			seedRepoRow(t, tx, disabledRepo, 302, true, false)
+			seedRepoRow(t, tx, revokedRepo, 303, false, true)
+			seedRepoRow(t, tx, purgedRepo, 304, false, false)
+			seedScopePurgeRow(t, tx, purgedRepo, 1)
+
+			seedDig := func(id model.SemanticDigestID, repo *string) error {
+				return tx.UpsertSemanticDigest(store.SemanticDigest{
+					SemanticDigestID: id.String(),
+					Status:           string(model.DigestStatusLLMEnriched),
+					TriggerKind:      string(model.DigestTriggerEpisodeFinal),
+					FromWatermark:    0,
+					ToWatermark:      10,
+					RepositoryID:     repo,
+					CreatedAtUS:      2_000,
+					OccurredAtUS:     2_000,
+					IngestedAtUS:     2_000,
+					PayloadJSON:      `{}`,
+				})
+			}
+			for _, err := range []error{
+				seedDig(cleanDig, &activeRepoStr),
+				seedDig(disabledDig, &disabledRepoStr),
+				seedDig(revokedDig, &revokedRepoStr),
+				seedDig(purgedDig, &purgedRepoStr),
+			} {
+				if err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		assertRefBlocked(t, st, &activeRepo, cleanDig.String(), false)
+		assertRefBlocked(t, st, &activeRepo, disabledDig.String(), true)
+		assertRefBlocked(t, st, &activeRepo, revokedDig.String(), true)
+		assertRefBlocked(t, st, &activeRepo, purgedDig.String(), true)
+	})
+}

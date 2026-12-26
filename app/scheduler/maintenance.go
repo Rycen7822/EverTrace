@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -120,6 +121,23 @@ func (b *MaintenanceBarrier) RunStoreCompact(
 	return b.RunExclusive(ctx, hooks, func(innerCtx context.Context) error {
 		return st.Compact(innerCtx)
 	})
+}
+
+func (b *MaintenanceBarrier) RunGarbageCollect(
+	ctx context.Context,
+	st *store.Store,
+	hooks MaintenanceHooks,
+) (*store.GCResult, error) {
+	if st == nil {
+		return nil, ErrStoreCorrupt
+	}
+	var res *store.GCResult
+	err := b.RunExclusive(ctx, hooks, func(innerCtx context.Context) error {
+		var gcErr error
+		res, gcErr = store.CollectOrphanTempFiles(innerCtx, st.DataDir(), store.DefaultGCMinAge)
+		return gcErr
+	})
+	return res, err
 }
 
 type CaptureArtifactCoordinator struct {
@@ -435,6 +453,22 @@ func (s *Scheduler) runPreTickMaintenance(ctx context.Context) (int, error) {
 				} else {
 					completed += prog.Completed
 				}
+			} else {
+				res, err := s.barrier.RunGarbageCollect(ctx, s.store, s.maintHooks)
+				if err != nil {
+					reason := "integrity_failure"
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						reason = "source_unavailable"
+					}
+					_ = s.FinishJob(ctx, job, "failed", reason, nil, s.clock.NowUS())
+				} else {
+					var summary string
+					if res != nil {
+						summary = res.SummaryRef()
+					}
+					_ = s.finishJobWithRef(ctx, job, "succeeded", "completed", &summary, nil, s.clock.NowUS())
+				}
+				completed++
 			}
 		}
 	}

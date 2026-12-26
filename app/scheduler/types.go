@@ -130,6 +130,8 @@ type TerminalAudit = store.JobTerminalAudit
 
 type JobExecutor func(ctx context.Context, job store.Job) (Progress, error)
 
+type CoreAutoHandler func(ctx context.Context, job store.Job) (resultRef string, terminalState string, reason string, err error)
+
 type LLMJobHook func(ctx context.Context, job store.Job, cfg config.Config, cfgHash [32]byte, maxWall time.Duration, nowUS int64) (Progress, error)
 
 type CaptureArtifactDescriptor struct {
@@ -178,6 +180,7 @@ type Options struct {
 	BackfillAuthorizer BackfillAuthorizer
 	BackfillReportTag  func() string
 	CaptureArtifacts   CaptureArtifactHandler
+	CoreAutoHandler    CoreAutoHandler
 	MaintenanceBarrier *MaintenanceBarrier
 	MaintenanceHooks   MaintenanceHooks
 	BackupOptions      func(job store.Job) store.BackupOptions

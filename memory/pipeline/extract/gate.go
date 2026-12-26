@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
-	"strings"
 
 	"evertrace/core/model"
 	"evertrace/storage/sqlite"
@@ -286,6 +285,11 @@ func CheckAccess(
 	return CheckRefsChunked(ctx, in.AdmitRefs, admit)
 }
 
+func isValidID[T any](ref string, parse func(string) (T, error)) bool {
+	_, err := parse(ref)
+	return err == nil
+}
+
 func refsBlockedInDBChecked(
 	r store.Reader,
 	checkedRepos map[string]struct{},
@@ -313,46 +317,24 @@ func refsBlockedInDBChecked(
 			continue
 		}
 		switch {
-		case strings.HasPrefix(ref, "obs:"):
-			if _, err := model.ParseSourceObservationID(ref); err == nil {
-				sourceRefs = append(sourceRefs, ref)
-			}
-		case strings.HasPrefix(ref, "src:"):
-			if _, err := model.ParseSourceReceiptID(ref); err == nil {
-				sourceRefs = append(sourceRefs, ref)
-			}
-		case strings.HasPrefix(ref, "atom:"):
-			if _, err := model.ParseAtomID(ref); err == nil {
-				atomIDs = append(atomIDs, ref)
-			}
-		case strings.HasPrefix(ref, "proc:"):
-			if _, err := model.ParseProcedureID(ref); err == nil {
-				procIDs = append(procIDs, ref)
-			}
-		case strings.HasPrefix(ref, "core:"):
-			if _, err := model.ParseCoreMembershipID(ref); err == nil {
-				coreIDs = append(coreIDs, ref)
-			}
-		case strings.HasPrefix(ref, "prop:"):
-			if _, err := model.ParseRevisionProposalID(ref); err == nil {
-				propIDs = append(propIDs, ref)
-			}
-		case strings.HasPrefix(ref, "dig:"):
-			if _, err := model.ParseSemanticDigestID(ref); err == nil {
-				digestIDs = append(digestIDs, ref)
-			}
-		case strings.HasPrefix(ref, "repo:"):
-			if _, err := model.ParseRepositoryID(ref); err == nil {
-				repoSet[ref] = struct{}{}
-			}
-		case strings.HasPrefix(ref, "wt:"):
-			if _, err := model.ParseWorktreeID(ref); err == nil {
-				wtSet[ref] = struct{}{}
-			}
-		case !strings.Contains(ref, ":"):
-			if _, err := model.ParseRevisionID(ref); err == nil {
-				revSet[ref] = struct{}{}
-			}
+		case isValidID(ref, model.ParseSourceObservationID), isValidID(ref, model.ParseSourceReceiptID):
+			sourceRefs = append(sourceRefs, ref)
+		case isValidID(ref, model.ParseAtomID):
+			atomIDs = append(atomIDs, ref)
+		case isValidID(ref, model.ParseProcedureID):
+			procIDs = append(procIDs, ref)
+		case isValidID(ref, model.ParseCoreMembershipID):
+			coreIDs = append(coreIDs, ref)
+		case isValidID(ref, model.ParseRevisionProposalID):
+			propIDs = append(propIDs, ref)
+		case isValidID(ref, model.ParseSemanticDigestID):
+			digestIDs = append(digestIDs, ref)
+		case isValidID(ref, model.ParseRepositoryID):
+			repoSet[ref] = struct{}{}
+		case isValidID(ref, model.ParseWorktreeID):
+			wtSet[ref] = struct{}{}
+		case isValidID(ref, model.ParseRevisionID):
+			revSet[ref] = struct{}{}
 		}
 	}
 
@@ -415,6 +397,9 @@ func refsBlockedInDBChecked(
 		coreIDs = sortedUniqueStrings(coreIDs)
 		if del, err := checkDeleted("core_membership", coreIDs); err != nil || del {
 			return del, err
+		}
+		if err := collectCoreMembershipScopesInDB(r, coreIDs, revSet, repoSet); err != nil {
+			return false, err
 		}
 	}
 	if len(digestIDs) > 0 {
@@ -508,6 +493,30 @@ func collectProposalTargetsInDB(
 			}
 			if wt := sqlite.ScanNullText(stmt, 4); wt != nil && *wt != "" {
 				wtSet[*wt] = struct{}{}
+			}
+			return nil
+		}, stringsToAny(chunk)...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func collectCoreMembershipScopesInDB(
+	r store.Reader,
+	coreIDs []string,
+	revSet, repoSet map[string]struct{},
+) error {
+	for start := 0; start < len(coreIDs); start += AdmissionChunkSize {
+		chunk := coreIDs[start:min(start+AdmissionChunkSize, len(coreIDs))]
+		q := `SELECT repository_id, atom_revision_id FROM core_memberships ` +
+			`WHERE core_membership_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
+		if err := sqlite.ForEach(r.Conn(), q, func(stmt *sqlite3.Stmt) error {
+			if rp := sqlite.ScanNullText(stmt, 0); rp != nil && *rp != "" {
+				repoSet[*rp] = struct{}{}
+			}
+			if rev := stmt.ColumnText(1); rev != "" {
+				revSet[rev] = struct{}{}
 			}
 			return nil
 		}, stringsToAny(chunk)...); err != nil {

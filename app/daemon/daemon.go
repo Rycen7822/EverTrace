@@ -423,6 +423,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		Catalog:            d.catalogSvc,
 		Importer:           d.importWorker,
 		Inventory:          d.inventorySvc,
+		CoreAutoHandler:    d.reviewSvc.ExecuteCoreAutomaticJob,
 		MaintenanceBarrier: d.barrier,
 		MaintenanceHooks: scheduler.MaintenanceHooks{
 			QuiesceRecovery:         d.quiesceRecoveryForMaintenance,

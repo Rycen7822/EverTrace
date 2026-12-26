@@ -48,6 +48,7 @@ type Scheduler struct {
 	backfillAuthorizer BackfillAuthorizer
 	backfillReportTag  func() string
 	artifacts          *CaptureArtifactCoordinator
+	coreAutoHandler    CoreAutoHandler
 	barrier            *MaintenanceBarrier
 	maintHooks         MaintenanceHooks
 	backupOptsFn       func(job store.Job) store.BackupOptions
@@ -120,6 +121,7 @@ func New(opts Options) (*Scheduler, error) {
 		backfillAuthorizer: opts.BackfillAuthorizer,
 		backfillReportTag:  opts.BackfillReportTag,
 		artifacts:          NewCaptureArtifactCoordinator(opts.CaptureArtifacts, clk),
+		coreAutoHandler:    opts.CoreAutoHandler,
 		barrier:            barrier,
 		maintHooks:         opts.MaintenanceHooks,
 		backupOptsFn:       opts.BackupOptions,
@@ -792,6 +794,9 @@ func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, cfg con
 	case JobKindCaptureArtifact:
 		return s.artifacts.ExecuteJob(ctx, s.store, s.barrier, job, nowUS)
 
+	case JobKindCoreAutomatic:
+		return s.executeCoreAutomaticJob(ctx, job, nowUS)
+
 	case JobKindQuiescedBackup:
 		return s.executeQuiescedBackupJob(ctx, job, nowUS)
 
@@ -817,6 +822,45 @@ func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, cfg con
 		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, nil
 	}
+}
+
+func (s *Scheduler) executeCoreAutomaticJob(ctx context.Context, job store.Job, nowUS int64) (Progress, error) {
+	if s.coreAutoHandler == nil {
+		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
+		return Progress{Completed: 1}, nil
+	}
+	resultRef, terminalState, reason, err := s.coreAutoHandler(ctx, job)
+	finishNowUS := s.clock.NowUS()
+	if finishNowUS < nowUS {
+		finishNowUS = nowUS
+	}
+	if err != nil {
+		if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+			return Progress{Retryable: true}, nil
+		}
+		if reason == "" {
+			reason = "source_unavailable"
+		}
+		_ = s.FinishJob(ctx, job, "failed", reason, nil, finishNowUS)
+		return Progress{Completed: 1}, nil
+	}
+	outcome := "failed"
+	if terminalState == "succeeded" {
+		outcome = "succeeded"
+	}
+	if reason == "" {
+		if outcome == "succeeded" {
+			reason = "completed"
+		} else {
+			reason = "failed"
+		}
+	}
+	ref := resultRef
+	if ref == "" {
+		ref = job.TargetRevision
+	}
+	_ = s.finishJobWithRef(ctx, job, outcome, reason, &ref, nil, finishNowUS)
+	return Progress{Completed: 1}, nil
 }
 
 func (s *Scheduler) executeCapabilityInventory(
