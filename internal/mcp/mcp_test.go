@@ -21,6 +21,7 @@ import (
 
 	"evertrace/internal/buildinfo"
 	"evertrace/internal/codec"
+	"evertrace/internal/config"
 	"evertrace/internal/ipc"
 	"evertrace/internal/mcp"
 	"evertrace/internal/model"
@@ -422,6 +423,10 @@ func TestProtocolVersionNegotiationAndCLIArgs(t *testing.T) {
 	if p, err := mcp.ResolveConfigPath("", lookup); err != nil || p != "/env/c.toml" {
 		t.Fatalf("env config = (%q, %v)", p, err)
 	}
+	env["EVERTRACE_CONFIG"] = ""
+	if _, err := mcp.ResolveConfigPath("", lookup); !errors.Is(err, config.ErrConfigEnvEmpty) {
+		t.Fatalf("empty EVERTRACE_CONFIG = %v, want config.ErrConfigEnvEmpty", err)
+	}
 	delete(env, "EVERTRACE_CONFIG")
 	if p, err := mcp.ResolveConfigPath("", lookup); err != nil || p != "/home/u/.evertrace/config.toml" {
 		t.Fatalf("home config = (%q, %v)", p, err)
@@ -429,6 +434,23 @@ func TestProtocolVersionNegotiationAndCLIArgs(t *testing.T) {
 	delete(env, "HOME")
 	if _, err := mcp.ResolveConfigPath("", lookup); err == nil {
 		t.Fatal("expected error when HOME and EVERTRACE_CONFIG both unset")
+	}
+
+	// ResolveSocketPath uses confined config loading (rejecting symlink config files).
+	tmpDir := t.TempDir()
+	realCfg := filepath.Join(tmpDir, "real.toml")
+	if err := os.WriteFile(realCfg, []byte("config_version = 1\n[runtime]\ndata_dir = \""+tmpDir+"\"\n"), 0o600); err != nil {
+		t.Fatalf("write real config: %v", err)
+	}
+	linkCfg := filepath.Join(tmpDir, "link.toml")
+	if err := os.Symlink(realCfg, linkCfg); err != nil {
+		t.Fatalf("symlink config: %v", err)
+	}
+	if _, err := mcp.ResolveSocketPath(linkCfg); err == nil {
+		t.Fatal("ResolveSocketPath accepted symlink config file; expected confined load error")
+	}
+	if sock, err := mcp.ResolveSocketPath(realCfg); err != nil || sock != filepath.Join(tmpDir, ipc.SocketRelPath) {
+		t.Fatalf("ResolveSocketPath(realCfg) = (%q, %v)", sock, err)
 	}
 }
 

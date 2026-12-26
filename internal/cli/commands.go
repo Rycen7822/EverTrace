@@ -470,7 +470,7 @@ func runConfigReload(ctx context.Context, cfgPath, explicitSocket string, d *res
 		if err != nil {
 			return errors.New("cannot locate daemon from config; use --config-reload --socket /absolute/path")
 		}
-		dataDir, err := ResolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
+		dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
 		if err != nil {
 			return err
 		}
@@ -512,7 +512,7 @@ func daemonSocketFromConfig(cfgPath string, d *resolvedDeps) (string, string, er
 	if err != nil {
 		return "", "", err
 	}
-	dataDir, err := ResolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
+	dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
 	if err != nil {
 		return "", "", err
 	}
@@ -669,7 +669,7 @@ func runUpgrade(ctx context.Context, cfgPath string, d *resolvedDeps) error {
 	if err != nil {
 		return err
 	}
-	dataDir, err := ResolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
+	dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
 	if err != nil {
 		return err
 	}
@@ -731,7 +731,7 @@ func runCompact(ctx context.Context, cfgPath string, d *resolvedDeps) error {
 	if err != nil {
 		return err
 	}
-	dataDir, err := ResolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
+	dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
 	if err != nil {
 		return err
 	}
@@ -783,7 +783,7 @@ func runRestore(ctx context.Context, cfgPath, backupPath string, d *resolvedDeps
 	if err != nil {
 		return err
 	}
-	dataDir, err := ResolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
+	dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
 	if err != nil {
 		return err
 	}

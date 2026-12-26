@@ -56,7 +56,7 @@ func runWeb(ctx context.Context, cfgPath string, port uint16, d *resolvedDeps) e
 	if err != nil {
 		return err
 	}
-	dataDir, err := ResolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
+	dataDir, err := resolveDataDir(eff.Config().Runtime.DataDir, d.lookupEnv)
 	if err != nil {
 		return err
 	}

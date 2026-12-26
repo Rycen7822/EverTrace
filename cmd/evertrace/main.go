@@ -19,6 +19,7 @@ import (
 	"evertrace/internal/buildinfo"
 	"evertrace/internal/cli"
 	"evertrace/internal/codec"
+	"evertrace/internal/config"
 	"evertrace/internal/governance"
 	"evertrace/internal/ipc"
 	"evertrace/internal/mcp"
@@ -371,7 +372,8 @@ func newMCPRunner(buildVersion string, lookupEnv func(string) (string, bool)) cl
 		if err != nil {
 			return err
 		}
-		dataDir, err := cli.ResolveDataDir(eff.Config().Runtime.DataDir, lookupEnv)
+		home, _ := lookupEnv("HOME")
+		dataDir, err := config.ResolveDataDirWithEnv(eff.Config().Runtime.DataDir, home, lookupEnv)
 		if err != nil {
 			return err
 		}

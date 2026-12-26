@@ -150,7 +150,7 @@ func runDoctor(ctx context.Context, cfgPath string, refresh *RefreshHostSpec, d 
 		effective.HashHex(),
 	)
 
-	dataDir, err := ResolveDataDir(effective.Config().Runtime.DataDir, d.lookupEnv)
+	dataDir, err := resolveDataDir(effective.Config().Runtime.DataDir, d.lookupEnv)
 	if err != nil {
 		return err
 	}

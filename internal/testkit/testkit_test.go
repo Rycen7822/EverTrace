@@ -78,7 +78,7 @@ func runFakeDaemonHelper(args []string) int {
 		fmt.Fprintf(os.Stderr, "fake-daemon: parse config: %v\n", err)
 		return 1
 	}
-	dataDir, err := ipc.ResolveDataDirFromEnv(eff.Config().Runtime.DataDir)
+	dataDir, err := config.ResolveDataDir(eff.Config().Runtime.DataDir)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fake-daemon: resolve data_dir: %v\n", err)
 		return 1

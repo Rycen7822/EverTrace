@@ -18,7 +18,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unicode/utf8"
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/adapter/agy"
@@ -208,7 +207,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	if err != nil {
 		return nil, formatStartupErr("resolve config path", err)
 	}
-	initialCfg, err := readAndParseInitialConfig(cfgPath)
+	initialCfg, err := config.LoadFile(cfgPath)
 	if err != nil {
 		return nil, formatStartupErr("load config", err)
 	}
@@ -228,7 +227,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	// Step 4: Enforce strict 0077 umask and resolve canonical data_dir.
 	syscall.Umask(0o077)
 	homeVal, _ := lookupEnv("HOME")
-	rawDataDir, err := ipc.ResolveDataDir(initialCfg.Config().Runtime.DataDir, homeVal, lookupEnv)
+	rawDataDir, err := config.ResolveDataDirWithEnv(initialCfg.Config().Runtime.DataDir, homeVal, lookupEnv)
 	if err != nil {
 		return nil, formatStartupErr("resolve data_dir", err)
 	}
@@ -1489,27 +1488,6 @@ func (d *Daemon) reconcileInterruptedRecallRetrievals(ctx context.Context) error
 }
 
 // --- Filesystem & Config Helpers ---
-
-func readAndParseInitialConfig(cfgPath string) (*config.EffectiveConfig, error) {
-	info, err := os.Lstat(cfgPath)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("config path %q is not a regular file", cfgPath)
-	}
-	if info.Size() > config.MaxConfinedConfigBytes {
-		return nil, fmt.Errorf("config file %q exceeds %d byte limit", cfgPath, config.MaxConfinedConfigBytes)
-	}
-	raw, err := os.ReadFile(cfgPath)
-	if err != nil {
-		return nil, err
-	}
-	if !utf8.Valid(raw) {
-		return nil, errors.New("config file is not valid UTF-8")
-	}
-	return config.ParseTOML(string(raw))
-}
 
 func ensurePrivateDataDirs(dataDir string) error {
 	if err := ensurePrivateDir(dataDir); err != nil {

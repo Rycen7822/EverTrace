@@ -241,7 +241,7 @@ func HostInstallEnvFromDeps(cfgPath string, d *resolvedDeps) (*HostInstallEnv, e
 		return nil, errors.New("installation package directory unavailable")
 	}
 
-	dataRoot, err := ResolveDataDir(effective.Config().Runtime.DataDir, d.lookupEnv)
+	dataRoot, err := resolveDataDir(effective.Config().Runtime.DataDir, d.lookupEnv)
 	if err != nil {
 		return nil, err
 	}

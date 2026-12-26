@@ -97,44 +97,6 @@ func testHealthHandler() Handlers {
 	}
 }
 
-func TestResolveDataDir(t *testing.T) {
-	env := map[string]string{
-		"ET_ROOT": "/var/lib/evertrace",
-		"REL_VAR": "relative/path",
-	}
-	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
-
-	cases := []struct {
-		raw  string
-		home string
-		want string
-		ok   bool
-	}{
-		{"/abs/dir", "/home/u", "/abs/dir", true},
-		{"~", "/home/u", "/home/u", true},
-		{"~/.evertrace", "/home/u", "/home/u/.evertrace", true},
-		{"$ET_ROOT", "/home/u", "/var/lib/evertrace", true},
-		{"$ET_ROOT/data", "/home/u", "/var/lib/evertrace/data", true},
-		{"${ET_ROOT}/data", "/home/u", "/var/lib/evertrace/data", true},
-		{"", "/home/u", "", false},
-		{"relative/dir", "/home/u", "", false},
-		{"~", "", "", false},
-		{"$REL_VAR/data", "/home/u", "", false},
-		{"${ET_ROOT}bad", "/home/u", "", false},
-		{"${1BAD}/data", "/home/u", "", false},
-		{"/abs/\x00bad", "/home/u", "", false},
-	}
-	for _, tc := range cases {
-		got, err := ResolveDataDir(tc.raw, tc.home, lookup)
-		if tc.ok && (err != nil || got != tc.want) {
-			t.Fatalf("ResolveDataDir(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
-		}
-		if !tc.ok && err == nil {
-			t.Fatalf("ResolveDataDir(%q) = %q, expected error", tc.raw, got)
-		}
-	}
-}
-
 func TestSocketPermissionsStaleCleanupAndTOCTOUClose(t *testing.T) {
 	dataDir := shortTempDir(t)
 	opts := DefaultServerOptions("build-1")

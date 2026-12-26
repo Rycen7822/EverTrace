@@ -8,7 +8,6 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -26,107 +25,6 @@ type socketIdentity struct {
 	Dev uint64
 	Ino uint64
 	UID uint32
-}
-
-// ResolveDataDirFromEnv resolves raw using HOME and os.LookupEnv.
-func ResolveDataDirFromEnv(raw string) (string, error) {
-	home, _ := os.LookupEnv("HOME")
-	return ResolveDataDir(raw, home, os.LookupEnv)
-}
-
-// ResolveDataDir expands leading ~, ~/..., $VAR/..., or ${VAR}/... and requires
-// both any expanded variable value and the resulting path to be absolute and
-// free of control characters.
-func ResolveDataDir(raw, home string, envLookup func(string) (string, bool)) (string, error) {
-	if raw == "" || hasControlChars(raw) {
-		return "", ErrUnresolvedDataDir
-	}
-
-	var expanded string
-	switch {
-	case raw == "~" || strings.HasPrefix(raw, "~/"):
-		if home == "" || !filepath.IsAbs(home) || hasControlChars(home) {
-			return "", ErrUnresolvedDataDir
-		}
-		if raw == "~" {
-			expanded = home
-		} else {
-			expanded = filepath.Join(home, raw[2:])
-		}
-	case strings.HasPrefix(raw, "${"):
-		rest := raw[2:]
-		end := strings.IndexByte(rest, '}')
-		if end < 0 {
-			return "", ErrUnresolvedDataDir
-		}
-		name := rest[:end]
-		if !validEnvVarName(name) {
-			return "", ErrUnresolvedDataDir
-		}
-		suffix := rest[end+1:]
-		if suffix != "" && !strings.HasPrefix(suffix, "/") {
-			return "", ErrUnresolvedDataDir
-		}
-		var err error
-		expanded, err = appendEnvPath(name, suffix, envLookup)
-		if err != nil {
-			return "", err
-		}
-	case strings.HasPrefix(raw, "$"):
-		rest := raw[1:]
-		end := strings.IndexByte(rest, '/')
-		if end < 0 {
-			end = len(rest)
-		}
-		name := rest[:end]
-		if !validEnvVarName(name) {
-			return "", ErrUnresolvedDataDir
-		}
-		var err error
-		expanded, err = appendEnvPath(name, rest[end:], envLookup)
-		if err != nil {
-			return "", err
-		}
-	default:
-		expanded = raw
-	}
-
-	if !filepath.IsAbs(expanded) || hasControlChars(expanded) {
-		return "", ErrUnresolvedDataDir
-	}
-	return expanded, nil
-}
-
-func appendEnvPath(name, suffix string, envLookup func(string) (string, bool)) (string, error) {
-	if envLookup == nil {
-		return "", ErrUnresolvedDataDir
-	}
-	base, ok := envLookup(name)
-	if !ok || base == "" || !filepath.IsAbs(base) || hasControlChars(base) {
-		return "", ErrUnresolvedDataDir
-	}
-	if suffix == "" {
-		return base, nil
-	}
-	return filepath.Join(base, strings.TrimLeft(suffix, "/")), nil
-}
-
-func validEnvVarName(name string) bool {
-	if len(name) == 0 {
-		return false
-	}
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isLetter {
-			return false
-		}
-		if i > 0 && !isLetter && !isDigit {
-			return false
-		}
-	}
-	return true
 }
 
 func effectiveUID() uint32 {

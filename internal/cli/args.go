@@ -873,13 +873,12 @@ func LoadEffectiveConfig(explicit string, lookupEnv func(string) (string, bool))
 	return eff, cfgPath, nil
 }
 
-// ResolveDataDir resolves runtime.data_dir using the supplied environment lookup.
-func ResolveDataDir(raw string, lookupEnv func(string) (string, bool)) (string, error) {
+func resolveDataDir(raw string, lookupEnv func(string) (string, bool)) (string, error) {
 	if lookupEnv == nil {
 		lookupEnv = os.LookupEnv
 	}
 	home, _ := lookupEnv("HOME")
-	return ipc.ResolveDataDir(raw, home, lookupEnv)
+	return config.ResolveDataDirWithEnv(raw, home, lookupEnv)
 }
 
 // Usage returns the authoritative CLI usage guide.

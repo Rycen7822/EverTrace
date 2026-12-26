@@ -246,38 +246,21 @@ func ParseMCPArgs(args []string) (CLIArgs, error) {
 // ResolveConfigPath resolves the EverTrace config path with exact precedence:
 // explicit `--config` > `EVERTRACE_CONFIG` > `$HOME/.evertrace/config.toml`.
 func ResolveConfigPath(explicit string, lookupEnv func(string) (string, bool)) (string, error) {
-	if explicit != "" {
-		return explicit, nil
-	}
-	if lookupEnv == nil {
-		lookupEnv = os.LookupEnv
-	}
-	if p, ok := lookupEnv("EVERTRACE_CONFIG"); ok {
-		return p, nil
-	}
-	home, ok := lookupEnv("HOME")
-	if !ok || home == "" {
-		return "", errors.New("HOME unavailable for default EverTrace configuration")
-	}
-	return filepath.Join(home, ".evertrace", "config.toml"), nil
+	return config.DiscoverPathWithEnv(explicit, lookupEnv)
 }
 
-// ResolveSocketPath loads and validates the EverTrace TOML configuration and
-// returns `<resolved_data_dir>/runtime/evertraced-v1.sock`.
+// ResolveSocketPath loads and validates the EverTrace TOML configuration via
+// confined file reading and returns `<resolved_data_dir>/runtime/evertraced-v1.sock`.
 func ResolveSocketPath(explicitConfig string) (string, error) {
 	cfgPath, err := ResolveConfigPath(explicitConfig, os.LookupEnv)
 	if err != nil {
 		return "", err
 	}
-	raw, err := os.ReadFile(cfgPath)
+	effective, err := config.LoadFile(cfgPath)
 	if err != nil {
-		return "", fmt.Errorf("read config %q: %w", cfgPath, err)
+		return "", fmt.Errorf("load config %q: %w", cfgPath, err)
 	}
-	effective, err := config.ParseTOML(string(raw))
-	if err != nil {
-		return "", fmt.Errorf("parse config %q: %w", cfgPath, err)
-	}
-	dataDir, err := ipc.ResolveDataDirFromEnv(effective.Config().Runtime.DataDir)
+	dataDir, err := config.ResolveDataDir(effective.Config().Runtime.DataDir)
 	if err != nil {
 		return "", fmt.Errorf("resolve runtime.data_dir: %w", err)
 	}
