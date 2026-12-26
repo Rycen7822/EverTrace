@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
-	"path/filepath"
 
 	"evertrace/internal/hostwire/jsonscan"
 )
@@ -46,20 +45,6 @@ func (k NativeHostKind) Valid() bool {
 		return true
 	default:
 		return false
-	}
-}
-
-// HostKindFromConfigPath infers NativeHostKind from the host config filename.
-func HostKindFromConfigPath(path string) (NativeHostKind, bool) {
-	switch filepath.Base(path) {
-	case "config.toml":
-		return HostCodex, true
-	case "mcp.json":
-		return HostPi, true
-	case "mcp_config.json":
-		return HostAgy, true
-	default:
-		return "", false
 	}
 }
 

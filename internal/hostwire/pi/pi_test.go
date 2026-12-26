@@ -93,12 +93,9 @@ func TestPi64KiBClassifierVs256KiBTransportBudgetSplit(t *testing.T) {
 	if got := pi.CheckBashCommandBudget(string(bsPayload)); got != pi.BashInputClassifiable {
 		t.Fatalf("40k-backslash budget check = %v, want BashInputClassifiable", got)
 	}
-	if reason, deny := pi.CheckActiveBashPayload(bsPayload); deny {
-		t.Fatalf("40k-backslash unexpectedly denied: %q", reason)
-	}
 
 	// 70 KiB raw command: JSON size ~70 KiB (<= 256 KiB transport),
-	// decoded command > 64 KiB classifier cap -> MUST return ExceedsClassifierBudget & DENY (`command_too_large`)!
+	// decoded command > 64 KiB classifier cap -> MUST return ExceedsClassifierBudget!
 	bigCmd := "echo " + strings.Repeat("a", 70*1024)
 	bigPayload, err := json.Marshal(map[string]any{
 		"host_kind":       "pi",
@@ -113,11 +110,7 @@ func TestPi64KiBClassifierVs256KiBTransportBudgetSplit(t *testing.T) {
 	if got := pi.CheckBashCommandBudget(string(bigPayload)); got != pi.BashInputExceedsClassifierBudget {
 		t.Fatalf("70 KiB command budget check = %v, want BashInputExceedsClassifierBudget", got)
 	}
-	reason, deny := pi.CheckActiveBashPayload(bigPayload)
-	if !deny || !strings.Contains(reason, "command_too_large") {
-		t.Fatalf("70 KiB command active check = (%q, %v), MUST deny with command_too_large", reason, deny)
-	}
-	denyJSON, err := pi.RenderPreToolUseDeny(reason)
+	denyJSON, err := pi.RenderPreToolUseDeny(pi.DenyReasonCommandTooLarge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,13 +118,7 @@ func TestPi64KiBClassifierVs256KiBTransportBudgetSplit(t *testing.T) {
 		t.Fatalf("unexpected deny JSON: %s", denyJSON)
 	}
 
-	// >256 KiB transport payload -> MUST deny!
-	hugePayload := bytes.Repeat([]byte("a"), pi.MaxActiveBashBytes+1)
-	if _, deny := pi.CheckActiveBashPayload(hugePayload); !deny {
-		t.Fatal(">256 KiB transport payload MUST deny")
-	}
-
-	// Truncated tool_input detected and denied.
+	// Truncated tool_input detected.
 	truncInput := json.RawMessage(`{"_truncated":true,"preview":"..."}`)
 	if !pi.IsTruncatedToolInput(truncInput) {
 		t.Fatal("IsTruncatedToolInput must detect _truncated:true")
@@ -139,9 +126,6 @@ func TestPi64KiBClassifierVs256KiBTransportBudgetSplit(t *testing.T) {
 	truncPayload := `{"host_kind":"pi","cwd":"/repo","hook_event_name":"PreToolUse","tool_name":"bash","tool_input":{"_truncated":true}}`
 	if got := pi.CheckBashCommandBudget(truncPayload); got != pi.BashInputMissingOrTruncated {
 		t.Fatalf("truncated payload check = %v, want MissingOrTruncated", got)
-	}
-	if _, deny := pi.CheckActiveBashPayload([]byte(truncPayload)); !deny {
-		t.Fatal("truncated bash payload MUST deny")
 	}
 }
 
@@ -177,7 +161,7 @@ func TestPiReadOnlyAllowlistCustomToolsAndSubdirPretool(t *testing.T) {
 			"tool_name":       "bash",
 			"tool_input":      map[string]any{"command": cmd},
 		})
-		res := pi.ClassifyBashPretoolCandidate(string(payload), "/repo/sub")
+		res := pi.ClassifyPretoolCandidate(string(payload), "/repo/sub")
 		if res.DetectionStatus != codex.DetectionMatched {
 			t.Errorf("expected Matched for %q from /repo/sub, got %+v", cmd, res)
 		}

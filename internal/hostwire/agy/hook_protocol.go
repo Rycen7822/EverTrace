@@ -74,12 +74,6 @@ func (c HookCommon) CanonicalTranscriptPath() string {
 	return c.TranscriptPath
 }
 
-// WitnessTranscriptPath returns the exact transcript path reported by AGY
-// (preserving `transcript_full.jsonl`) for witness stat probes.
-func (c HookCommon) WitnessTranscriptPath() string {
-	return c.TranscriptPath
-}
-
 // EffectiveModel returns ModelName or `"unknown"` when absent.
 func (c HookCommon) EffectiveModel() string {
 	if c.ModelName != "" {

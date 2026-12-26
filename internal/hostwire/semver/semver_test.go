@@ -65,20 +65,24 @@ func TestSemverPrecedenceComparison(t *testing.T) {
 		"2.38.0",
 		"10.0.0",
 	}
-	for i := 0; i < len(ordered)-1; i++ {
-		cmp, err := semver.CompareStrings(ordered[i], ordered[i+1])
+	mustParse := func(s string) semver.Version {
+		t.Helper()
+		v, err := semver.Parse(s)
 		if err != nil {
-			t.Fatalf("CompareStrings(%q, %q) err: %v", ordered[i], ordered[i+1], err)
+			t.Fatalf("Parse(%q) err: %v", s, err)
 		}
+		return v
+	}
+	for i := 0; i < len(ordered)-1; i++ {
+		cmp := semver.Compare(mustParse(ordered[i]), mustParse(ordered[i+1]))
 		if cmp >= 0 {
 			t.Errorf("expected %q < %q, got %d", ordered[i], ordered[i+1], cmp)
 		}
 	}
 
 	// Build metadata ignored in SemVer precedence.
-	cmp, err := semver.CompareStrings("2.38.0+aaa", "2.38.0+zzz")
-	if err != nil || cmp != 0 {
-		t.Fatalf("build metadata comparison = (%d, %v), want (0, nil)", cmp, err)
+	if cmp := semver.Compare(mustParse("2.38.0+aaa"), mustParse("2.38.0+zzz")); cmp != 0 {
+		t.Fatalf("build metadata comparison = %d, want 0", cmp)
 	}
 
 	// AGY language_server descending sort order.

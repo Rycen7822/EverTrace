@@ -172,23 +172,6 @@ func CheckBashCommandBudget(payload string) BashInputCheck {
 	return shelllex.CheckCommandBudget(cmd)
 }
 
-// CheckActiveBashPayload enforces BOTH the 256 KiB active transport budget and
-// the 64 KiB classifier command budget. Returns (denyReason, true) whenever
-// active recovery MUST fail closed with a deny response (never allow!).
-func CheckActiveBashPayload(rawPayload []byte) (string, bool) {
-	if len(rawPayload) > MaxActiveBashBytes {
-		return DenyReasonTransportTooLarge, true
-	}
-	switch CheckBashCommandBudget(string(rawPayload)) {
-	case BashInputExceedsClassifierBudget:
-		return DenyReasonCommandTooLarge, true
-	case BashInputMissingOrTruncated:
-		return DenyReasonTruncatedOrMissing, true
-	default:
-		return "", false
-	}
-}
-
 // IsTruncatedToolInput reports whether toolInput is a JSON object carrying
 // `"_truncated": true` (emitted by evertrace_pi_extension.ts when a non-bash
 // tool input exceeds 16 KiB).
@@ -207,16 +190,6 @@ func IsTruncatedToolInput(toolInput json.RawMessage) bool {
 // ClassifyBashCommand delegates authoritative bash chain classification to shelllex.
 func ClassifyBashCommand(input shelllex.BashCommandInput) codex.DestructiveClassification {
 	return shelllex.ClassifyBashCommand(input)
-}
-
-// ClassifyBashPretoolCandidate produces a hook-side lexical candidate for Pi `bash`.
-func ClassifyBashPretoolCandidate(payload, observedCwd string) codex.DestructiveClassification {
-	fp := shelllex.PayloadFingerprint(payload)
-	cmd, envCwd, hasEnvCwd, ok := ParseBashPayload(payload)
-	if !ok {
-		return codex.UnknownClassification(fp, "untyped_or_complex_host_payload")
-	}
-	return shelllex.ClassifyBashPretoolCommand(fp, cmd, envCwd, hasEnvCwd, observedCwd)
 }
 
 // ClassifyCustomTool authoritatively classifies a non-read-only Pi custom/mutation tool.
@@ -274,11 +247,6 @@ func ExtractShellChainTargets(command, startCwd string, knownWorktreeRoots []str
 	return shelllex.ExtractShellChainTargets(command, startCwd, knownWorktreeRoots)
 }
 
-// ExtractMatchedSegmentTargets delegates matched shell target extraction to shelllex.
-func ExtractMatchedSegmentTargets(command, startCwd string, knownWorktreeRoots []string) []string {
-	return shelllex.ExtractMatchedSegmentTargets(command, startCwd, knownWorktreeRoots)
-}
-
 // RenderPreToolUseAllow returns the exact Pi PreToolUse allow JSON required by
 // evertrace_pi_extension.ts:recoveryDecision.
 func RenderPreToolUseAllow() []byte {
@@ -298,9 +266,4 @@ func RenderPreToolUseDeny(reason string) ([]byte, error) {
 			PermissionDecisionReason: reason,
 		},
 	}.ToJSON()
-}
-
-// RenderPreToolUseUpdatedInput renders a Pi PreToolUse EverTrace MCP rewrite response.
-func RenderPreToolUseUpdatedInput(updated any) ([]byte, error) {
-	return codex.RenderPreToolUseUpdatedInput(updated)
 }

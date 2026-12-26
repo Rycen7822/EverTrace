@@ -316,13 +316,6 @@ func MCPCallAuthTagBytes(canonicalBytes, key []byte) [32]byte {
 	return tag
 }
 
-// VerifyMCPCallAuthTagBytes verifies an ETC1 HMAC-SHA256 tag over raw canonical
-// bytes in constant time.
-func VerifyMCPCallAuthTagBytes(canonicalBytes, key []byte, provided [32]byte) bool {
-	expected := MCPCallAuthTagBytes(canonicalBytes, key)
-	return hmac.Equal(expected[:], provided[:])
-}
-
 // ValidatedBoundWorkspace verifies issuedWorkspace is a valid `@bound:v1:`
 // claim and call is a valid public CanonicalBindingCall.
 func ValidatedBoundWorkspace(call CanonicalBindingCall, issuedWorkspace string) (string, error) {

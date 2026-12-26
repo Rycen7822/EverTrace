@@ -138,21 +138,6 @@ func Compare(a, b Version) int {
 	}
 }
 
-// CompareStrings compares two valid SemVer strings according to SemVer 2.0.0
-// precedence, matching AGY's compare_semver (including comparing arbitrary-width
-// numeric identifiers without integer overflow).
-func CompareStrings(a, b string) (int, error) {
-	va, err := Parse(a)
-	if err != nil {
-		return 0, err
-	}
-	vb, err := Parse(b)
-	if err != nil {
-		return 0, err
-	}
-	return Compare(va, vb), nil
-}
-
 // CompareDescWithTieBreak orders newer SemVer strings first, breaking SemVer
 // precedence ties (e.g., differing build metadata) by reverse lexical order,
 // matching evertrace-agy resolve_agy_managed_language_servers.

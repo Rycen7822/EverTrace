@@ -315,8 +315,8 @@ func TestStrictRFC3339ParseSourceTime(t *testing.T) {
 	}
 
 	codexRec := []byte(`{"timestamp":"2026-12-08T09:00:00.5Z","type":"event_msg","payload":{"big":1}}`)
-	if parsed, ok := codex.RecordSourceTime(codexRec); !ok || parsed.TimestampUs != 1_796_720_400_500_000 {
-		t.Fatalf("RecordSourceTime = (%+v, %v)", parsed, ok)
+	if parsed, ok := codex.RecordSourceTimeField(codexRec, "timestamp"); !ok || parsed.TimestampUs != 1_796_720_400_500_000 {
+		t.Fatalf("RecordSourceTimeField(timestamp) = (%+v, %v)", parsed, ok)
 	}
 	agyRec := []byte(`{"created_at":"2026-12-08T09:00:00Z","type":"USER_INPUT"}`)
 	if parsed, ok := codex.RecordSourceTimeField(agyRec, "created_at"); !ok || parsed.TimestampUs != 1_796_720_400_000_000 {

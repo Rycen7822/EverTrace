@@ -193,11 +193,6 @@ func RecordSourceTimeField(data []byte, field string) (ParsedSourceTime, bool) {
 	return ParseSourceTime(raw)
 }
 
-// RecordSourceTime reads the fixed `"timestamp"` field from a Codex JSONL record.
-func RecordSourceTime(data []byte) (ParsedSourceTime, bool) {
-	return RecordSourceTimeField(data, "timestamp")
-}
-
 func asciiDigit2(s string, offset int) (int64, bool) {
 	if offset+2 > len(s) {
 		return 0, false
