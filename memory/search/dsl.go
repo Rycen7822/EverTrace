@@ -269,21 +269,6 @@ func ExplicitAtomRelation(input string, targets []string) (operand string, relat
 	return "", "", false
 }
 
-func ExplicitGlobalSupport(input string, targets []string) (model.RevisionID, bool) {
-	if len(targets) != 1 {
-		return "", false
-	}
-	req := strings.TrimRightFunc(strings.TrimSuffix(strings.TrimSpace(input), "?"), unicode.IsSpace)
-	if !strings.EqualFold(req, "trace global support") {
-		return "", false
-	}
-	rev, err := model.ParseRevisionID(targets[0])
-	if err != nil {
-		return "", false
-	}
-	return rev, true
-}
-
 type WorkRelationKind uint8
 
 const (
@@ -660,19 +645,6 @@ func ParseExplicitCountUnit(input string, targets []string) (*CountUnit, error) 
 	return &unit, nil
 }
 
-func EntityListTopic(input string) (string, bool) {
-	trimmed := strings.TrimLeftFunc(input, unicode.IsSpace)
-	rest, ok := strings.CutPrefix(trimmed, "list entities:")
-	if !ok {
-		return "", false
-	}
-	topic := strings.TrimSpace(rest)
-	if topic == "" {
-		return "", false
-	}
-	return topic, true
-}
-
 func ExplicitExactSlots(input string, targets []string) []string {
 	if len(targets) == 0 {
 		return nil
@@ -753,19 +725,16 @@ func ParseWorkspaceSpec(workspace string) (WorkspaceSpec, error) {
 }
 
 type ParsedDSL struct {
-	RawInput        string
-	QueryText       string
-	Filters         *ExplicitSearchFilters
-	ExactSlots      []string
-	AtomRelOperand  string
-	AtomRelKind     string
-	GlobalSupportID *model.RevisionID
-	WorkRelation    *WorkRelation
-	Temporal        *ExplicitTemporalQuery
-	CountUnit       *CountUnit
-	EntityTopic     string
-	HistoryFile     string
-	IsHistory       bool
+	RawInput     string
+	QueryText    string
+	Filters      *ExplicitSearchFilters
+	ExactSlots   []string
+	AtomRelKind  string
+	WorkRelation *WorkRelation
+	Temporal     *ExplicitTemporalQuery
+	CountUnit    *CountUnit
+	HistoryFile  string
+	IsHistory    bool
 }
 
 func ParseQueryDSL(input string, targets []string) (*ParsedDSL, error) {
@@ -805,15 +774,8 @@ func ParseQueryDSL(input string, targets []string) (*ParsedDSL, error) {
 	}
 	out.WorkRelation = workRel
 
-	if op, kind, ok := ExplicitAtomRelation(queryText, targets); ok {
-		out.AtomRelOperand = op
+	if _, kind, ok := ExplicitAtomRelation(queryText, targets); ok {
 		out.AtomRelKind = kind
-	}
-	if rev, ok := ExplicitGlobalSupport(queryText, targets); ok {
-		out.GlobalSupportID = &rev
-	}
-	if topic, ok := EntityListTopic(queryText); ok {
-		out.EntityTopic = topic
 	}
 	if slots := ExplicitExactSlots(queryText, targets); len(slots) > 0 {
 		out.ExactSlots = slots

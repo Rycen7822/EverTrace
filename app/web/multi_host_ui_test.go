@@ -6,7 +6,6 @@ import (
 	"strings"
 	"testing"
 
-	"evertrace/edge/ipc"
 	"evertrace/storage/store"
 )
 
@@ -279,19 +278,8 @@ func TestMultiHostAll11AGYJSONLCasesAndNonArrayToolCalls(t *testing.T) {
 	}
 }
 
-func TestMultiHostCanarySystemOverviewBrowseOnlyAndUUID7Timestamps(t *testing.T) {
-	var canaryCalls []string
-	env := newTestEnv(t, func(o *Options) {
-		o.RunRegisteredHostCanary = func(_ context.Context, hostID string) (*ipc.HostCanaryDiagnostic, error) {
-			canaryCalls = append(canaryCalls, hostID)
-			return &ipc.HostCanaryDiagnostic{
-				Status:                 ipc.HostCanaryObserved,
-				NativeDeliveryObserved: true,
-				McpClaimConsumed:       true,
-				CaptureReceiptObserved: true,
-			}, nil
-		}
-	})
+func TestMultiHostSystemOverviewBrowseOnlyAndUUID7Timestamps(t *testing.T) {
+	env := newTestEnv(t, nil)
 	cookie, csrf := env.login()
 
 	code, sysResp, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{"kind": "system_diagnostics"})
@@ -300,9 +288,7 @@ func TestMultiHostCanarySystemOverviewBrowseOnlyAndUUID7Timestamps(t *testing.T)
 	}
 	sysHTML, _ := sysResp["html"].(string)
 	for _, must := range []string{
-		`data-run-host-check="codex_installed"`,
-		`data-run-host-check="pi_installed"`,
-		`data-run-host-check="agy_installed"`,
+		"Codex",
 		"Pi (自动集成)",
 		"Antigravity (自动集成)",
 	} {
@@ -310,46 +296,9 @@ func TestMultiHostCanarySystemOverviewBrowseOnlyAndUUID7Timestamps(t *testing.T)
 			t.Errorf("system overview missing %q", must)
 		}
 	}
-	for _, forbidden := range []string{"（余 None）", "历史失败 0 次"} {
+	for _, forbidden := range []string{"（余 None）", "历史失败 0 次", "data-run-host-check"} {
 		if strings.Contains(sysHTML, forbidden) {
 			t.Errorf("system overview must not contain %q", forbidden)
-		}
-	}
-
-	env.ops.SetHostCanary(&ipc.HostCanaryDiagnostic{
-		Status:                 ipc.HostCanaryObserved,
-		NativeDeliveryObserved: true,
-		McpClaimConsumed:       true,
-		CaptureReceiptObserved: true,
-		SimulatedLocalSmoke:    true,
-	})
-	codeSim, simResp, _ := env.postJSON(cookie, csrf, "/api/read", map[string]any{"kind": "system_diagnostics"})
-	if codeSim != 200 {
-		t.Fatalf("sim diagnostics failed: %d", codeSim)
-	}
-	simHTML := simResp["html"].(string)
-	if !strings.Contains(simHTML, "最近模拟冒烟（非实际宿主投递）") || !strings.Contains(simHTML, "需在新 Antigravity 会话中验证") {
-		t.Errorf("missing simulated local smoke copy: %s", simHTML)
-	}
-
-	for _, hostID := range []string{"pi_installed", "agy_installed", "codex_installed"} {
-		c, r, _ := env.postJSON(cookie, csrf, "/api/host-check", map[string]any{"host_id": hostID})
-		if c != 200 || r["host_id"] != hostID || r["status_label"] != "通信链路正常" || r["paid_provider_authorized"] != false {
-			t.Errorf("host-check %s failed: %d %v", hostID, c, r)
-		}
-	}
-	if strings.Join(canaryCalls, ",") != "pi_installed,agy_installed,codex_installed" {
-		t.Errorf("unexpected canaryCalls: %v", canaryCalls)
-	}
-	for _, bad := range []map[string]any{
-		{"host_id": "other_host"},
-		{"host_id": []string{"pi_installed"}},
-		{"host_id": "pi_installed", "extra": true},
-		{},
-	} {
-		c, r, _ := env.postJSON(cookie, csrf, "/api/host-check", bad)
-		if c != 400 || r["error"] != "invalid_input" {
-			t.Errorf("bad host-check %v expected 400, got %d %v", bad, c, r)
 		}
 	}
 

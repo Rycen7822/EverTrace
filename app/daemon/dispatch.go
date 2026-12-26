@@ -21,9 +21,7 @@ import (
 	"evertrace/edge/wire"
 	"evertrace/hosts/adapter"
 	"evertrace/hosts/importer"
-	"evertrace/hosts/recovery"
 	"evertrace/memory/forgetting"
-	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/dream"
 	"evertrace/storage/store"
 	"github.com/google/uuid"
@@ -43,13 +41,7 @@ func (d *Daemon) OpsService() *ops.Service { return d.opsSvc }
 
 func (d *Daemon) ForgettingEngine() *forgetting.Engine { return d.forgetting }
 
-func (d *Daemon) Scheduler() *scheduler.Scheduler { return d.scheduler }
-
 func (d *Daemon) Barrier() *scheduler.MaintenanceBarrier { return d.barrier }
-
-func (d *Daemon) CircuitBreaker() *llm.CircuitBreaker { return d.circuit }
-
-func (d *Daemon) Semaphore() *llm.DynamicSemaphore { return d.sem }
 
 func (d *Daemon) SocketPath() string {
 	if d.ipcServer == nil {
@@ -86,39 +78,31 @@ func withDispatch[T any](d *Daemon, fn func() (T, error)) (T, error) {
 }
 
 func (d *Daemon) ConfigRead(ctx context.Context) (*ipc.ConfigDocumentResponse, error) {
-	return withDispatch(d, func() (*ipc.ConfigDocumentResponse, error) { return d.configRead(ctx) })
-}
-
-func (d *Daemon) configRead(ctx context.Context) (*ipc.ConfigDocumentResponse, error) {
-	src, fileHash, err := d.cfgMgr.ReadEditable(ctx)
-	if err != nil {
-		return nil, mapConfigErr(err)
-	}
-	activeHash, pendingHash, _ := d.opsSvc.ConfigStatus()
-	return &ipc.ConfigDocumentResponse{
-		Source:      src,
-		FileHash:    fileHash,
-		ActiveHash:  activeHash,
-		PendingHash: pendingHash,
-	}, nil
+	return withDispatch(d, func() (*ipc.ConfigDocumentResponse, error) {
+		src, fileHash, err := d.cfgMgr.ReadEditable(ctx)
+		if err != nil {
+			return nil, mapConfigErr(err)
+		}
+		activeHash, pendingHash, _ := d.opsSvc.ConfigStatus()
+		return &ipc.ConfigDocumentResponse{
+			Source:      src,
+			FileHash:    fileHash,
+			ActiveHash:  activeHash,
+			PendingHash: pendingHash,
+		}, nil
+	})
 }
 
 func (d *Daemon) ConfigWriteOptimistic(
 	ctx context.Context, requestID, source, expectedFileHash string, reloadSource config.ReloadSource,
 ) (*ipc.ConfigReloadResponse, error) {
 	return withDispatch(d, func() (*ipc.ConfigReloadResponse, error) {
-		return d.configWriteOptimistic(ctx, requestID, source, expectedFileHash, reloadSource)
+		res, err := d.cfgMgr.WriteOptimisticWithSource(ctx, source, expectedFileHash, reloadSource, requestID)
+		if err != nil {
+			return nil, mapConfigErr(err)
+		}
+		return d.finishConfigReload(res), nil
 	})
-}
-
-func (d *Daemon) configWriteOptimistic(
-	ctx context.Context, requestID, source, expectedFileHash string, reloadSource config.ReloadSource,
-) (*ipc.ConfigReloadResponse, error) {
-	res, err := d.cfgMgr.WriteOptimisticWithSource(ctx, source, expectedFileHash, reloadSource, requestID)
-	if err != nil {
-		return nil, mapConfigErr(err)
-	}
-	return d.finishConfigReload(res), nil
 }
 
 func (d *Daemon) ConfigReload(
@@ -149,19 +133,6 @@ func (d *Daemon) finishConfigReload(res config.ReloadResult) *ipc.ConfigReloadRe
 	}
 	d.logger.Info("configuration result", "outcome", res.Outcome)
 	return mapReloadResult(res)
-}
-
-func (d *Daemon) RunRegisteredHostCanary(ctx context.Context, hostID string, hostConfig *string) (*ipc.HostCanaryDiagnostic, error) {
-	return withDispatch(d, func() (*ipc.HostCanaryDiagnostic, error) { return d.runRegisteredHostCanary(ctx, hostID, hostConfig) })
-}
-
-func (d *Daemon) runRegisteredHostCanary(ctx context.Context, hostID string, hostConfig *string) (*ipc.HostCanaryDiagnostic, error) {
-	diag, err := d.hostCanary.RunRegistered(ctx, hostID, hostConfig)
-	if err != nil {
-		return nil, mapSubsystemErr(err)
-	}
-	d.opsSvc.SetHostCanary(&diag)
-	return &diag, nil
 }
 
 func (d *Daemon) QueueSessionImport(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error) {
@@ -270,26 +241,6 @@ func (d *Daemon) HandleCommand(
 	defer release()
 
 	switch cmd.Kind {
-	case ipc.CommandConfigRead:
-		doc, err := d.configRead(ctx)
-		if err != nil {
-			return ipc.Response{}, err
-		}
-		return ipc.Response{Kind: ipc.ResponseConfigDocument, ConfigDocument: doc}, nil
-
-	case ipc.CommandConfigWrite:
-		res, err := d.configWriteOptimistic(
-			ctx,
-			reqID.String(),
-			cmd.ConfigWrite.Source,
-			cmd.ConfigWrite.ExpectedFileHash,
-			config.ReloadSourceCli,
-		)
-		if err != nil {
-			return ipc.Response{}, err
-		}
-		return ipc.Response{Kind: ipc.ResponseConfigReload, ConfigReload: res}, nil
-
 	case ipc.CommandConfigReload:
 		res, err := d.configReload(ctx, reqID.String(), config.ReloadSourceCli)
 		if err != nil {
@@ -297,27 +248,8 @@ func (d *Daemon) HandleCommand(
 		}
 		return ipc.Response{Kind: ipc.ResponseConfigReload, ConfigReload: res}, nil
 
-	case ipc.CommandRunHostCanary:
-		diag := d.hostCanary.Run(ctx, cmd.RunHostCanary.HostExecutable, cmd.RunHostCanary.HostConfig)
-		d.opsSvc.SetHostCanary(&diag)
-		return ipc.Response{Kind: ipc.ResponseHostCanary, HostCanary: &diag}, nil
-
-	case ipc.CommandRunRegisteredHostCanary:
-		diag, err := d.runRegisteredHostCanary(ctx, cmd.RunRegisteredHostCanary.HostID, cmd.RunRegisteredHostCanary.HostConfig)
-		if err != nil {
-			return ipc.Response{}, err
-		}
-		return ipc.Response{Kind: ipc.ResponseHostCanary, HostCanary: diag}, nil
-
-	case ipc.CommandRecoveryBarrier:
-		term, err := d.handleRecoveryBarrier(ctx, cc, *cmd.RecoveryBarrier)
-		if err != nil {
-			return ipc.Response{}, err
-		}
-		return ipc.Response{Kind: ipc.ResponseRecoveryTerminal, RecoveryTerminal: &term}, nil
-
 	case ipc.CommandIssueMcpBinding:
-		report := d.hostCanary.ObserveHostReportForHook(cmd.IssueMcpBinding.TranscriptPath)
+		report := d.hostRegistry.ObserveHostReportForHook(cmd.IssueMcpBinding.TranscriptPath)
 		issued, err := d.mcpSvc.HandleIssueMcpBinding(*cmd.IssueMcpBinding, report)
 		if err != nil {
 			return ipc.Response{}, mapSubsystemErr(err)
@@ -329,7 +261,7 @@ func (d *Daemon) HandleCommand(
 
 	case ipc.CommandMcpCall:
 		connKey := strconv.FormatUint(cc.ConnID, 10)
-		outcome, err := d.mcpSvc.HandleMcpCall(ctx, connKey, reqID, *cmd.McpCall, cc.PeerCred)
+		outcome, err := d.mcpSvc.HandleMcpCall(ctx, connKey, reqID, *cmd.McpCall)
 		if err != nil {
 			return ipc.Response{}, mapSubsystemErr(err)
 		}
@@ -415,7 +347,6 @@ func (d *Daemon) buildHealthResponse() *ipc.HealthResponse {
 		ConfigVersion:       eff.Config().ConfigVersion,
 		EffectiveConfigHash: eff.HashHex(),
 		AlgorithmRevision:   AlgorithmRevision,
-		HostCanary:          d.hostCanary.Current(),
 	}
 }
 
@@ -469,7 +400,7 @@ func (d *Daemon) handleObserveSessionSource(ctx context.Context, cmd ipc.Observe
 		if err == nil {
 			matchedKind = kind
 			matched = true
-			d.hostCanary.RegisterSessionRoot(kind, loc.RootDir)
+			d.hostRegistry.RegisterSessionRoot(kind, loc.RootDir)
 			break
 		}
 	}
@@ -600,7 +531,7 @@ func (d *Daemon) handleHumanGovernance(
 				State: st,
 			}, nil
 		case ipc.HumanReadDiagnostics:
-			d.opsSvc.SetRegisteredHosts(d.hostCanary.RegisteredHosts())
+			d.opsSvc.SetRegisteredHosts(d.hostRegistry.RegisteredHosts())
 			rep, err := d.opsSvc.Diagnostics(ctx)
 			if err != nil {
 				return nil, mapSubsystemErr(err)
@@ -661,7 +592,6 @@ func (d *Daemon) handleHumanGovernance(
 				ExpectedRepositoryRevision: req.Action.ExpectedRepositoryRevision,
 				Action:                     req.Action.AccessAction,
 				WorktreeID:                 req.Action.WorktreeID,
-				InventoryRef:               req.Action.InventoryRef,
 				Actor:                      "cli_admin",
 			})
 			if err == nil && res != nil && res.Status == ipc.HumanActionApplied && d.scheduler != nil {
@@ -790,56 +720,6 @@ func mapDreamTriggerStatus(s dream.TriggerStatus) ipc.DeepDreamTriggerStatus {
 		return ipc.DeepDreamNoEligibleRepositories
 	default:
 		return ipc.DeepDreamLLMUnavailable
-	}
-}
-
-func buildRecoveryTerminalResp(
-	loc ipc.RecoveryBarrierLocator,
-	status recovery.BundleStatus,
-	bundleID *model.RecoveryBundleID,
-) ipc.RecoveryTerminalResponse {
-	termRev := model.NewRevisionID()
-	for termRev == loc.PendingRevisionID {
-		termRev = model.NewRevisionID()
-	}
-	var ipcStatus ipc.RecoveryRequestStatus
-	switch status {
-	case recovery.StatusComplete:
-		ipcStatus = ipc.RecoveryRequestComplete
-	case recovery.StatusPartial:
-		ipcStatus = ipc.RecoveryRequestPartial
-	case recovery.StatusSkipped:
-		ipcStatus = ipc.RecoveryRequestSkipped
-	case recovery.StatusTimedOut:
-		ipcStatus = ipc.RecoveryRequestTimedOut
-	default:
-		ipcStatus = ipc.RecoveryRequestFailed
-	}
-	var bidCopy *model.RecoveryBundleID
-	if bundleID != nil && bundleID.Validate() == nil {
-		cp := *bundleID
-		bidCopy = &cp
-	}
-	return ipc.RecoveryTerminalResponse{
-		RecoveryCaptureRequestID: loc.RecoveryCaptureRequestID,
-		PendingRevisionID:        loc.PendingRevisionID,
-		TerminalRevisionID:       termRev,
-		Status:                   ipcStatus,
-		RecoveryBundleID:         bidCopy,
-		DurableTerminalProven:    true,
-	}
-}
-
-func mapRecoveryErr(err error) error {
-	switch {
-	case errors.Is(err, recovery.ErrNotAdmitted):
-		return model.NewError(model.ErrorUntrusted, err.Error())
-	case errors.Is(err, recovery.ErrFenceBusy):
-		return model.NewError(model.ErrorConflict, err.Error())
-	case errors.Is(err, recovery.ErrInvalidInput):
-		return model.NewError(model.ErrorInvalidInput, err.Error())
-	default:
-		return mapSubsystemErr(err)
 	}
 }
 

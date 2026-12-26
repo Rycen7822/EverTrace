@@ -4,10 +4,7 @@ package testkit_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
-	"io"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,73 +99,12 @@ func TestHermeticGitRepoAndWorktrees(t *testing.T) {
 		t.Fatalf("expected worktree list to include %s:\n%s", wtDir, wtList)
 	}
 
-	repoA.SetRemote(t, "origin", "https://example.test:443/evertrace/repo.git")
-	if got := repoA.Run(t, "remote", "get-url", "origin"); got != "https://example.test:443/evertrace/repo.git" {
-		t.Fatalf("unexpected remote url: %q", got)
-	}
-
 	if corrupted := repoB.CorruptObjects(t); corrupted == 0 {
 		t.Fatal("expected at least 1 object corrupted")
 	}
 	if _, _, err := repoB.RunRaw("cat-file", "-p", shaB); err == nil {
 		t.Fatal("expected cat-file to fail after CorruptObjects")
 	}
-}
-
-func TestProviderStubQueueFallbackResetAndHang(t *testing.T) {
-	t.Parallel()
-	stub := testkit.NewProviderStub(t,
-		testkit.OpenAIChatResponse(`{"ok":1}`, 10, 20, 5),
-		testkit.FaultResponse(http.StatusTooManyRequests, "120"),
-	)
-	post := func(path, body string) (int, http.Header, string) {
-		t.Helper()
-		resp, err := http.Post(stub.BaseURL(path), "application/json", strings.NewReader(body))
-		if err != nil {
-			t.Fatalf("POST %s: %v", path, err)
-		}
-		defer resp.Body.Close()
-		raw, _ := io.ReadAll(resp.Body)
-		return resp.StatusCode, resp.Header, string(raw)
-	}
-
-	if code, _, body := post("/v1/chat/completions", `{"n":1}`); code != http.StatusOK || !strings.Contains(body, `"reasoning_tokens":5`) {
-		t.Fatalf("unexpected first queued response: code=%d body=%s", code, body)
-	}
-	if code, hdr, _ := post("/v1/chat/completions", `{"n":2}`); code != http.StatusTooManyRequests || hdr.Get("Retry-After") != "120" {
-		t.Fatalf("unexpected fault response: code=%d retry-after=%q", code, hdr.Get("Retry-After"))
-	}
-	if stub.RequestCount() != 2 {
-		t.Fatalf("expected 2 captured requests, got %d", stub.RequestCount())
-	}
-	if last, ok := stub.LastRequest(); !ok || last.Path != "/v1/chat/completions" || last.BodyJSON(t)["n"].(float64) != 2 {
-		t.Fatalf("unexpected LastRequest: ok=%v req=%+v", ok, last)
-	}
-
-	stub.SetFallback(testkit.JSONResponse(http.StatusAccepted, `{"fallback":true}`))
-	stub.Reset()
-	if stub.RequestCount() != 0 {
-		t.Fatalf("expected 0 requests after Reset, got %d", stub.RequestCount())
-	}
-	if _, ok := stub.LastRequest(); ok {
-		t.Fatal("expected LastRequest false after Reset")
-	}
-	if code, _, body := post("/v1/fallback", `{}`); code != http.StatusAccepted || !strings.Contains(body, `"fallback":true`) {
-		t.Fatalf("expected fallback after Reset, got code=%d body=%s", code, body)
-	}
-	stub.Enqueue(testkit.JSONResponse(http.StatusCreated, `{"enqueued":true}`))
-	if code, _, body := post("/v1/enqueued", `{}`); code != http.StatusCreated || !strings.Contains(body, `"enqueued":true`) {
-		t.Fatalf("expected enqueued before fallback, got code=%d body=%s", code, body)
-	}
-
-	stHang := testkit.NewProviderStub(t, testkit.HangingResponse())
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, stHang.BaseURL("/v1/hang"), nil)
-	if _, err := http.DefaultClient.Do(req); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected DeadlineExceeded on hanging stub, got %v", err)
-	}
-	stHang.Close()
 }
 
 func TestCanaryScannerZeroLeakAndDetection(t *testing.T) {

@@ -148,8 +148,10 @@ func (s *Service) Diagnostics(ctx context.Context) (*DiagnosticsReport, error) {
 
 	var spoolDir, casDir string
 	if runtimeSnap != nil {
-		spoolDir = runtimeSnap.SpoolDir
-		casDir = runtimeSnap.CasDir
+		if dd, ddErr := runtimeSnap.DataDir(); ddErr == nil && dd != "" {
+			spoolDir = filepath.Join(dd, "spool")
+			casDir = filepath.Join(dd, "cas")
+		}
 	}
 	diagSampleDirCheck(sampleCtx, "spool_metadata", spoolDir, true, addCheck)
 	diagSampleDirCheck(sampleCtx, "cas_metadata", casDir, false, addCheck)
@@ -233,23 +235,19 @@ func (s *Service) Diagnostics(ctx context.Context) (*DiagnosticsReport, error) {
 	addCheck("provider_connectivity", ipc.HumanDiagNotChecked, nil, nil)
 	addCheck("acceptance_a_f", ipc.HumanDiagNotRun, nil, nil)
 
-	var rtGen, rtVer, rtCls, spHigh, spLow, spMax *uint64
+	var rtGen, rtVer *uint64
 	rtState := ipc.HumanDiagUnavailable
 	if runtimeSnap != nil {
 		rtState = ipc.HumanDiagChecked
 		rtGen = opsPtr(runtimeSnap.Generation)
 		rtVer = opsPtr(uint64(runtimeSnap.SnapshotVersion))
-		rtCls = opsPtr(uint64(runtimeSnap.RecoveryClassifierRevision))
-		spHigh = opsPtr(runtimeSnap.MainHighWatermarkBytes)
-		spLow = opsPtr(runtimeSnap.MainLowWatermarkBytes)
-		spMax = opsPtr(uint64(runtimeSnap.MaxMainFiles))
 	}
 	addCheck("runtime_generation", rtState, rtGen, nil)
 	addCheck("runtime_snapshot_version", rtState, rtVer, nil)
-	addCheck("recovery_classifier_revision", rtState, rtCls, nil)
-	addCheck("spool_high_watermark_bytes", rtState, spHigh, nil)
-	addCheck("spool_low_watermark_bytes", rtState, spLow, nil)
-	addCheck("spool_max_main_files", rtState, spMax, nil)
+	addCheck("recovery_classifier_revision", ipc.HumanDiagDisabled, nil, nil)
+	addCheck("spool_high_watermark_bytes", ipc.HumanDiagNotChecked, nil, nil)
+	addCheck("spool_low_watermark_bytes", ipc.HumanDiagNotChecked, nil, nil)
+	addCheck("spool_max_main_files", ipc.HumanDiagNotChecked, nil, nil)
 
 	schemaOK := true
 	ver := uint64(store.SchemaVersion)
@@ -268,7 +266,6 @@ func (s *Service) Diagnostics(ctx context.Context) (*DiagnosticsReport, error) {
 		ObservedAtUS:      observedAtUS,
 		Tables:            tables,
 		Checks:            checks,
-		Host:              s.snapshotHostCanary(),
 	}
 
 	return &DiagnosticsReport{
@@ -450,8 +447,8 @@ func (s *Service) collectDiagStoreStats(ctx context.Context, observedAtUS int64,
 func diagCountObjectRows(rx *store.ReadTx) (uint64, error) {
 	tables := []string{
 		"repositories", "worktrees", "worktree_snapshots",
-		"capability_inventories", "sessions", "source_records", "tasks",
-		"workstreams", "work_episodes", "work_bindings", "recovery_bundles",
+		"sessions", "source_records", "tasks",
+		"workstreams", "work_episodes", "work_bindings",
 		"semantic_digests", "derivation_runs", "atoms", "procedures",
 		"proposals", "core_memberships", "support_contracts",
 	}

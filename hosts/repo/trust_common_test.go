@@ -39,18 +39,6 @@ func TestDecodeFileURIAndTrustParsersParity(t *testing.T) {
 		}
 	}
 
-	bomSettings := append(append([]byte(nil), utf8BOM...), []byte(`{"trustedWorkspaces":["/work/a","file:///work/b%20c"]}`)...)
-	roots, err := parseAgySettingsJSON(bomSettings)
-	if err != nil || len(roots) != 2 || roots[0] != "/work/a" || roots[1] != "/work/b c" {
-		t.Fatalf("parseAgySettingsJSON: got (%v, %v)", roots, err)
-	}
-	if _, err := parseAgySettingsJSON([]byte(`{"trustedWorkspaces":[123]}`)); err == nil {
-		t.Fatalf("expected error on non-string trustedWorkspaces entry")
-	}
-	if r, err := parseAgySettingsJSON([]byte(`{"trustedWorkspaces":null}`)); err != nil || len(r) != 0 {
-		t.Fatalf("null trustedWorkspaces should return empty, got (%v, %v)", r, err)
-	}
-
 	projJSON := []byte(`{"projectResources":{"resources":[{"folderUri":"file:///p1"},` +
 		`{"gitFolder":{"folderUri":"file:///p2"}},"skip-me"]}}`)
 	projRoots, err := ParseAgyProjectJSON(projJSON)

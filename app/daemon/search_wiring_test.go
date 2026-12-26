@@ -134,7 +134,7 @@ timeout = "5s"
 	ctx := context.Background()
 	d, _, _ := startTestDaemon(t, env, Options{
 		ConfigPollInterval: time.Hour,
-		BrowseOnly:         true,
+		Paused:             true,
 	})
 	d.OpsService().SetReadAuthority(repo.NewCurrentConfigAuthority(codexDir, "", ""))
 

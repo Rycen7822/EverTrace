@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"evertrace/core/codec"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,7 +29,7 @@ func effectiveUID() uint32 {
 }
 
 func prepareDataDir(raw string) (string, error) {
-	if raw == "" || !filepath.IsAbs(raw) || hasControlChars(raw) {
+	if raw == "" || !filepath.IsAbs(raw) || codec.HasControlRune(raw) {
 		return "", ErrUnresolvedDataDir
 	}
 	var st unix.Stat_t

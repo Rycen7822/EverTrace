@@ -93,6 +93,12 @@ func TestUDSWireGoldenVectorsByteExact(t *testing.T) {
 				}
 			case "ServerEnvelope":
 				var env ServerEnvelope
+				if vec.Name == "response_health_with_canary" {
+					if err := DecodeFrame(wantFramed, MaxFrameBytes, &env); err == nil {
+						t.Fatalf("retired host_canary field unexpectedly decoded: %#v", env)
+					}
+					return
+				}
 				if err := DecodeFrame(wantFramed, MaxFrameBytes, &env); err != nil {
 					t.Fatalf("DecodeFrame failed: %v", err)
 				}
@@ -119,15 +125,10 @@ func TestUDSWireGoldenVectorsByteExact(t *testing.T) {
 
 func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 	reqID := model.NewRequestID()
-	rev1 := model.NewRevisionID()
-	rev2 := model.NewRevisionID()
 	repoID := model.NewRepositoryID()
 	wtID := model.NewWorktreeID()
 	jobID := model.NewJobID()
-	recReqID := model.NewRecoveryCaptureRequestID()
-	recBundleID := model.NewRecoveryBundleID()
 	hex64 := strings.Repeat("a", 64)
-	cfgPath := "/home/user/.codex/config.toml"
 	boundCwd := "/workspace/repo"
 	agentID := "agent-1"
 	transcriptPath := "/home/user/.codex/sessions/2026/01/01/rollout.jsonl"
@@ -142,11 +143,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 	commands := []Command{
 		{Kind: CommandHealth},
 		{Kind: CommandConfigReload},
-		{Kind: CommandConfigRead},
-		{Kind: CommandConfigWrite, ConfigWrite: &ConfigWriteCommand{Source: "config_version = 1\n", ExpectedFileHash: hex64}},
-		{Kind: CommandRunHostCanary, RunHostCanary: &RunHostCanaryCommand{HostExecutable: "/usr/bin/codex", HostConfig: cfgPath}},
-		{Kind: CommandRunRegisteredHostCanary, RunRegisteredHostCanary: &RunRegisteredHostCanaryCommand{HostID: "codex_installed", HostConfig: &cfgPath}},
-		{Kind: CommandRecoveryBarrier, RecoveryBarrier: &RecoveryBarrierLocator{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: recReqID, PendingRevisionID: rev1}},
 		{Kind: CommandIssueMcpBinding, IssueMcpBinding: &McpBindingIssueCommand{
 			SessionID: "s1", TurnID: "t1", ToolUseID: "u1", AgentID: &agentID, TranscriptPath: &transcriptPath, BoundCwd: &boundCwd,
 			OriginalInput:            model.McpToolInput{Action: model.McpActionSearch, Workspace: "@active", Input: "q", Refs: codec.NonNilSlice[string]{}},
@@ -220,9 +216,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 	responses := []Response{
 		{Kind: ResponseHealth, Health: &HealthResponse{ProtocolVersion: 1, Mode: HealthModeNormal, ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 1}},
 		{Kind: ResponseConfigReload, ConfigReload: &ConfigReloadResponse{ActiveHash: [32]byte{4, 5}, PendingHash: &pendingHash, Outcome: ConfigReloadApplied}},
-		{Kind: ResponseConfigDocument, ConfigDocument: &ConfigDocumentResponse{Source: "config_version = 1\n", FileHash: hex64, ActiveHash: hex64}},
-		{Kind: ResponseHostCanary, HostCanary: &HostCanaryDiagnostic{Status: HostCanaryObserved, NativeDeliveryObserved: true, McpClaimConsumed: true}},
-		{Kind: ResponseRecoveryTerminal, RecoveryTerminal: &RecoveryTerminalResponse{RecoveryCaptureRequestID: recReqID, PendingRevisionID: rev1, TerminalRevisionID: rev2, Status: RecoveryRequestComplete, RecoveryBundleID: &recBundleID, DurableTerminalProven: true}},
 		{Kind: ResponseMcpBindingIssued, McpBindingIssued: &McpBindingIssuedResponse{BoundWorkspace: "@bound:v1:" + reqID.String(), ExpiresAtUS: 123456}},
 		{Kind: ResponseSessionSourceObserved, SessionSourceObserved: &SessionSourceObservedResponse{Changed: true}},
 		{Kind: ResponseMcpResult, McpResult: &McpResultEnvelope{
@@ -249,7 +242,6 @@ func TestAll17CommandsAnd15ResponsesRoundTrip(t *testing.T) {
 		}},
 		{Kind: ResponseHumanGovernance, HumanGovernance: &HumanGovernanceResponse{Kind: HumanGovRespExport, Export: &HumanExportResult{Status: HumanExportPublished, Path: &exportPath, Frontier: 42, ObjectCount: 1, TotalBytes: 128}}},
 		{Kind: ResponseHumanGovernance, HumanGovernance: &HumanGovernanceResponse{Kind: HumanGovRespAction, Action: &HumanActionResult{Status: HumanActionApplied, CurrentRevisionRef: &revRef}}},
-		{Kind: ResponseHumanGovernance, HumanGovernance: &HumanGovernanceResponse{Kind: HumanGovRespConflict, CurrentFrontier: 43, CurrentRevisionRef: &revRef}},
 		{Kind: ResponseDeepDreamTriggered, DeepDreamTriggered: &DeepDreamTriggerResponse{Status: DeepDreamQueued, QueuedJobIDs: codec.NonNilSlice[model.JobID]{jobID}, SkippedRepositories: 1}},
 		{Kind: ResponseWebLeaseReady, WebLeaseReady: &WebLeaseReadyResponse{Port: 18473, URL: "http://127.0.0.1:18473/"}},
 	}

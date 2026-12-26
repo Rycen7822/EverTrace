@@ -227,7 +227,7 @@ func TestSortSourceChronologicalAndPerStreamHWM(t *testing.T) {
 	var buf *segment.UncutBuffer
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		buf, err = segment.DeriveSessionBuffer(rx, nil, "sess-multi", cfg)
+		buf, err = segment.DeriveSessionBuffer(rx, "sess-multi", cfg)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -258,7 +258,7 @@ func TestSortSourceChronologicalAndPerStreamHWM(t *testing.T) {
 	var buf2 *segment.UncutBuffer
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		buf2, err = segment.DeriveSessionBuffer(rx, nil, "sess-multi", cfg)
+		buf2, err = segment.DeriveSessionBuffer(rx, "sess-multi", cfg)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -290,12 +290,12 @@ func TestCrossRepoFailClosedAndUnattributedPrefixSkipped(t *testing.T) {
 	}
 
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		bufPrefix, err := segment.DeriveSessionBuffer(rx, nil, "sess-prefix", cfg)
+		bufPrefix, err := segment.DeriveSessionBuffer(rx, "sess-prefix", cfg)
 		if err != nil || bufPrefix == nil || bufPrefix.RepositoryID != repoA ||
 			len(bufPrefix.BoundaryMessages) != 1 || bufPrefix.BoundaryMessages[0].Text != "real repo A task" {
 			t.Fatalf("unattributed prefix should be skipped; got %+v err=%v", bufPrefix, err)
 		}
-		if bufCross, err := segment.DeriveSessionBuffer(rx, nil, "sess-cross", cfg); err != nil || bufCross != nil {
+		if bufCross, err := segment.DeriveSessionBuffer(rx, "sess-cross", cfg); err != nil || bufCross != nil {
 			t.Fatalf("cross-repo session must fail closed (nil), got %+v err=%v", bufCross, err)
 		}
 		return nil
@@ -418,7 +418,7 @@ func TestThreeHostParsingMirrorDedupAndInjectedWrappers(t *testing.T) {
 	}
 
 	for _, tc := range parseCases {
-		role, text, ok := segment.ExtractSynthesisEntry(tc.rec, nil)
+		role, text, ok := segment.ExtractSynthesisEntry(tc.rec)
 		if ok != tc.wantOK {
 			t.Fatalf("%s: ok=%v want=%v (role=%v text=%q)", tc.name, ok, tc.wantOK, role, text)
 		}
@@ -457,7 +457,7 @@ func TestThreeHostParsingMirrorDedupAndInjectedWrappers(t *testing.T) {
 	}
 
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		buf, err := segment.DeriveSessionBuffer(rx, nil, "sess-mirror", config.DefaultConfig().Segmentation)
+		buf, err := segment.DeriveSessionBuffer(rx, "sess-mirror", config.DefaultConfig().Segmentation)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -533,7 +533,7 @@ func TestNinetySixKiBWindowCapAndAntiDeadlockEnsureCappedProgress(t *testing.T) 
 	var buf1 *segment.UncutBuffer
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		buf1, err = segment.DeriveSessionBuffer(rx, nil, "sess-cap", cfg.Segmentation)
+		buf1, err = segment.DeriveSessionBuffer(rx, "sess-cap", cfg.Segmentation)
 		return err
 	}); err != nil {
 		t.Fatal(err)
@@ -542,25 +542,25 @@ func TestNinetySixKiBWindowCapAndAntiDeadlockEnsureCappedProgress(t *testing.T) 
 		t.Fatalf("unexpected capped buffer state: %+v", buf1)
 	}
 
-	jobs1, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, nowUS, 4, true, nil)
+	jobs1, err := segment.PlanJobs(ctx, st, cfg, nil, cfgHash, nowUS, 4, true)
 	if err != nil || len(jobs1) != 1 {
 		t.Fatalf("PlanJobs pass 1 failed: len=%d err=%v", len(jobs1), err)
 	}
-	out1, err := segment.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, jobs1[0]), cfgHash, nowUS, nil)
+	out1, err := segment.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, jobs1[0]), cfgHash, nowUS)
 	if err != nil || len(out1.Episodes) != 1 || out1.EmptySegments || len(out1.Episodes[0].SourceObservationRefs) >= len(buf1.Items) {
 		t.Fatalf("EnsureCappedProgress pass 1 mismatch: out=%+v err=%v", out1, err)
 	}
 
-	jobs2, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, nowUS+1_000, 4, true, nil)
+	jobs2, err := segment.PlanJobs(ctx, st, cfg, nil, cfgHash, nowUS+1_000, 4, true)
 	if err != nil || len(jobs2) != 1 {
 		t.Fatalf("PlanJobs pass 2 failed: len=%d err=%v", len(jobs2), err)
 	}
-	if out2, err := segment.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, jobs2[0]), cfgHash, nowUS+1_000, nil); err != nil ||
+	if out2, err := segment.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, jobs2[0]), cfgHash, nowUS+1_000); err != nil ||
 		len(out2.Episodes) != 1 {
 		t.Fatalf("ExecuteJob pass 2 failed: out=%+v err=%v", out2, err)
 	}
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		if buf3, err := segment.DeriveSessionBuffer(rx, nil, "sess-cap", cfg.Segmentation); err != nil || buf3 != nil {
+		if buf3, err := segment.DeriveSessionBuffer(rx, "sess-cap", cfg.Segmentation); err != nil || buf3 != nil {
 			t.Fatalf("expected drained buffer after pass 2, got %+v err=%v", buf3, err)
 		}
 		return nil
@@ -622,11 +622,11 @@ func TestTrailingToolResultFlushAndTriggersAndBatchToQuietPromotion(t *testing.T
 		writeChatJSONResponse(w, `{"segments":[],"tail_start_msg_idx":0}`, 10, 10)
 	})
 
-	jobs, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, 3000, 4, true, nil)
+	jobs, err := segment.PlanJobs(ctx, st, cfg, nil, cfgHash, 3000, 4, true)
 	if err != nil || len(jobs) != 1 || jobs[0].ModelID != nil {
 		t.Fatalf("PlanJobs tool-only session mismatch: jobs=%+v err=%v", jobs, err)
 	}
-	out, err := segment.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, jobs[0]), cfgHash, 3000, nil)
+	out, err := segment.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, jobs[0]), cfgHash, 3000)
 	if err != nil || len(out.Episodes) != 1 || out.Episodes[0].PhaseContract.PhaseLabel != "session-tool-remainder" || llmCalls.Load() != 0 {
 		t.Fatalf("tool-only remainder mismatch: out=%+v calls=%d err=%v", out, llmCalls.Load(), err)
 	}
@@ -642,17 +642,17 @@ func TestTrailingToolResultFlushAndTriggersAndBatchToQuietPromotion(t *testing.T
 		t.Fatal(err)
 	}
 
-	jobsQ, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, 30_000_000, 4, true, nil)
+	jobsQ, err := segment.PlanJobs(ctx, st, cfg, nil, cfgHash, 30_000_000, 4, true)
 	if err != nil || len(jobsQ) != 1 || !strings.HasSuffix(jobsQ[0].IdempotencyKey, ":batch") {
 		t.Fatalf("expected :batch trigger job, got %+v err=%v", jobsQ, err)
 	}
-	if outEmpty, err := segment.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, jobsQ[0]), cfgHash, 30_000_000, nil); err != nil ||
+	if outEmpty, err := segment.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, jobsQ[0]), cfgHash, 30_000_000); err != nil ||
 		!outEmpty.EmptySegments || len(outEmpty.Episodes) != 0 {
 		t.Fatalf("expected empty ongoing cut, got out=%+v err=%v", outEmpty, err)
 	}
 
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		delay, ok, err := segment.NextQuietWakeDelay(rx, nil, cfg.Segmentation, cfgHash, 50_000_000)
+		delay, ok, err := segment.NextQuietWakeDelay(rx, cfg.Segmentation, cfgHash, 50_000_000)
 		if err != nil || !ok || delay != 150*time.Second {
 			t.Fatalf("expected 150s quiet wake delay after batch covered, got delay=%v ok=%v err=%v", delay, ok, err)
 		}
@@ -661,7 +661,7 @@ func TestTrailingToolResultFlushAndTriggersAndBatchToQuietPromotion(t *testing.T
 		t.Fatal(err)
 	}
 
-	jobsQuiet, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, 205_000_000, 4, true, nil)
+	jobsQuiet, err := segment.PlanJobs(ctx, st, cfg, nil, cfgHash, 205_000_000, 4, true)
 	if err != nil || len(jobsQuiet) != 1 ||
 		jobsQuiet[0].IdempotencyKey != segment.JobIdempotencyKey("sess-quiet", firstObs, segment.TriggerQuietWindow) {
 		t.Fatalf("expected promoted :quiet job, got %+v err=%v", jobsQuiet, err)
@@ -699,7 +699,7 @@ func TestImportGateQuotaSettlementAndSchemaFallback(t *testing.T) {
 	cfgHash, nowUS := [32]byte{0x77}, int64(5_000_000)
 
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		if buf, err := segment.DeriveSessionBuffer(rx, nil, "sess-blocked", cfg.Segmentation); err != nil || buf != nil {
+		if buf, err := segment.DeriveSessionBuffer(rx, "sess-blocked", cfg.Segmentation); err != nil || buf != nil {
 			t.Fatalf("blocked session must return nil buffer, got %+v err=%v", buf, err)
 		}
 		return nil
@@ -707,11 +707,11 @@ func TestImportGateQuotaSettlementAndSchemaFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	jobs, err := segment.PlanJobs(ctx, st, nil, cfg, ledger, cfgHash, nowUS, 4, true, nil)
+	jobs, err := segment.PlanJobs(ctx, st, cfg, ledger, cfgHash, nowUS, 4, true)
 	if err != nil || len(jobs) != 1 || jobs[0].TargetRevision != "sess-schema" {
 		t.Fatalf("expected 1 job for sess-schema, got %+v err=%v", jobs, err)
 	}
-	out, err := segment.ExecuteJob(ctx, st, client, ledger, nil, cfg, leaseTestJob(t, st, jobs[0]), cfgHash, nowUS, nil)
+	out, err := segment.ExecuteJob(ctx, st, client, ledger, cfg, leaseTestJob(t, st, jobs[0]), cfgHash, nowUS)
 	if err != nil || !out.DeterministicFallback || len(out.Episodes) != 1 {
 		t.Fatalf("expected deterministic fallback with 1 episode, got out=%+v err=%v", out, err)
 	}
@@ -758,7 +758,7 @@ func TestExecuteJob_ContextCancelAndStaleAttemptFencing(t *testing.T) {
 			}
 		})
 		defer close(unblock)
-		jobs, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, nowUS, 4, true, nil)
+		jobs, err := segment.PlanJobs(ctx, st, cfg, nil, cfgHash, nowUS, 4, true)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
 		}
@@ -775,7 +775,7 @@ func TestExecuteJob_ContextCancelAndStaleAttemptFencing(t *testing.T) {
 			cancel()
 		}()
 
-		if _, err = segment.ExecuteJob(callCtx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil); !errors.Is(err, context.Canceled) {
+		if _, err = segment.ExecuteJob(callCtx, st, client, nil, cfg, leased, cfgHash, nowUS); !errors.Is(err, context.Canceled) {
 			t.Fatalf("expected context.Canceled, got %v", err)
 		}
 		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -813,7 +813,7 @@ func TestExecuteJob_ContextCancelAndStaleAttemptFencing(t *testing.T) {
 					writeChatJSONResponse(w, `{"segments":[{"end_msg_idx":2,"phase_kind":"implement",`+
 						`"phase_label":"ok","local_goal":"ok"}],"tail_start_msg_idx":2}`, 50, 20)
 				})
-				jobs, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, nowUS, 4, true, nil)
+				jobs, err := segment.PlanJobs(ctx, st, cfg, nil, cfgHash, nowUS, 4, true)
 				if err != nil || len(jobs) != 1 {
 					t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
 				}
@@ -827,7 +827,7 @@ func TestExecuteJob_ContextCancelAndStaleAttemptFencing(t *testing.T) {
 				if err := st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(workerA) }); err != nil {
 					t.Fatal(err)
 				}
-				if _, err = segment.ExecuteJob(ctx, st, client, nil, nil, cfg, workerA, cfgHash, nowUS, nil); !errors.Is(err, segment.ErrStaleTarget) {
+				if _, err = segment.ExecuteJob(ctx, st, client, nil, cfg, workerA, cfgHash, nowUS); !errors.Is(err, segment.ErrStaleTarget) {
 					t.Fatalf("expected ErrStaleTarget for stale worker A, got %v", err)
 				}
 				if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -874,7 +874,7 @@ func TestExecuteJob_TerminalUpdatedSeqAdvancesPastClaimSeq(t *testing.T) {
 				writeChatJSONResponse(w, `{"segments":[{"end_msg_idx":2,"phase_kind":"implement",`+
 					`"phase_label":"ok","local_goal":"ok"}],"tail_start_msg_idx":2}`, 50, 20)
 			})
-			jobs, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, nowUS, 4, true, nil)
+			jobs, err := segment.PlanJobs(ctx, st, cfg, nil, cfgHash, nowUS, 4, true)
 			if err != nil || len(jobs) != 1 {
 				t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
 			}
@@ -898,7 +898,7 @@ func TestExecuteJob_TerminalUpdatedSeqAdvancesPastClaimSeq(t *testing.T) {
 				t.Fatalf("reload claimed job: seq=%d err=%v", claimed.UpdatedSeq, err)
 			}
 
-			out, err := segment.ExecuteJob(ctx, st, client, nil, nil, cfg, claimed, cfgHash, nowUS, nil)
+			out, err := segment.ExecuteJob(ctx, st, client, nil, cfg, claimed, cfgHash, nowUS)
 			if err != nil || out.Job.UpdatedSeq <= claimed.UpdatedSeq {
 				t.Fatalf("ExecuteJob seq mismatch: outSeq=%d claimedSeq=%d err=%v", out.Job.UpdatedSeq, claimed.UpdatedSeq, err)
 			}

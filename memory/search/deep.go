@@ -219,7 +219,6 @@ func PrepareRound2Context(
 	next := base.Clone()
 	next.RawQuery = trimmed
 	next.ProtectedQuery = prepared.Text
-	next.ProtectedFacets = prepared.ProtectedFacets
 	next.QueryFacets = prepared.Facets
 	next.Budget.LatencyUSRemaining = remainingLatencyUS
 	return &next, true

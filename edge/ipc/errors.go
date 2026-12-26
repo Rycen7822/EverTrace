@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
+	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/core/security"
 )
@@ -25,8 +25,6 @@ const (
 	DefaultConnectionLimit = 32
 
 	ShutdownGrace = 2 * time.Second
-
-	MaxRecoveryBarrierTargetPaths = 256
 
 	SocketFilename = "evertraced-v1.sock"
 
@@ -52,7 +50,6 @@ var (
 	ErrRequestIDMismatch       = errors.New("ipc: response request ID does not match")
 	ErrUnresolvedDataDir       = errors.New("ipc: data directory could not be resolved")
 	ErrInvalidHealth           = errors.New("ipc: peer returned invalid health data")
-	ErrInvalidRecoveryTerminal = errors.New("ipc: peer returned invalid recovery terminal data")
 	ErrNotAdmitted             = errors.New("ipc: request was not admitted")
 	ErrTimeout                 = errors.New("ipc: operation timed out")
 )
@@ -98,33 +95,11 @@ func ErrorCodeOf(err error) (model.ErrorCode, bool) {
 }
 
 func ValidBuildID(value string) bool {
-	return len(value) > 0 && len(value) <= MaxBuildIDBytes && utf8.ValidString(value) && !hasControlChars(value)
-}
-
-func hasControlChars(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
-}
-
-func isLowerHex64(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
+	return len(value) > 0 && len(value) <= MaxBuildIDBytes && utf8.ValidString(value) && !codec.HasControlRune(value)
 }
 
 func isValidLexicalAbsPath(p string, maxBytes int) bool {
-	if len(p) == 0 || len(p) > maxBytes || !utf8.ValidString(p) || hasControlChars(p) {
+	if len(p) == 0 || len(p) > maxBytes || !utf8.ValidString(p) || codec.HasControlRune(p) {
 		return false
 	}
 	_, err := security.ValidateLexicalAbsolutePath(p)

@@ -103,18 +103,12 @@ type searchExec struct {
 	vitalitySnap          VitalityOverlaySnapshot
 	activeRules           map[string]struct{}
 	inheritedGlobal       map[string]struct{}
-	cursorBinding         [32]byte
-	hasCursor             bool
-	cursorFrontier        int64
-	pageOffset            int
 	queryEmbedding        []float32
 	searchCtx             SearchContext
 	engine                *ProductionSearch
 	found                 *EngineResult
 	authorized            []SearchCandidate
 	blockedCandidates     map[string]struct{}
-	phase3Watermark       searchWatermark
-	phase3WatermarkOK     bool
 	items                 []ServiceItem
 	classificationOmitted map[string]struct{}
 	dormantFallback       bool
@@ -136,16 +130,14 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	if early := s.prepareSearchRequest(exec); early != nil {
 		return early, nil
 	}
-	if early, err := s.loadSearchScopeAndCursor(ctx, exec); err != nil || early != nil {
+	if early, err := s.loadSearchScope(ctx, exec); err != nil || early != nil {
 		return early, err
 	}
 	if early, err := s.runFastRecallPhase(ctx, exec); err != nil || early != nil {
 		return early, err
 	}
-	if early := s.runRerankAndProcedurePhase(ctx, exec); early != nil {
-		return early, nil
-	}
-	return s.finalizeSearchCursorAndResponse(ctx, exec), nil
+	s.runRerankAndProcedurePhase(ctx, exec)
+	return s.finalizeSearchResponse(ctx, exec), nil
 }
 
 func (s *Service) prepareSearchRequest(e *searchExec) *SearchResult {
@@ -307,7 +299,7 @@ func buildSearchFacets(
 	return facets
 }
 
-func (s *Service) loadSearchScopeAndCursor(ctx context.Context, e *searchExec) (*SearchResult, error) {
+func (s *Service) loadSearchScope(ctx context.Context, e *searchExec) (*SearchResult, error) {
 	auth := s.authorizer()
 	var scopeCheck searchScopeCheck
 
@@ -376,23 +368,6 @@ func (s *Service) loadSearchScopeAndCursor(ctx context.Context, e *searchExec) (
 	if early := scopeCheckEarlyResult(e, scopeCheck); early != nil {
 		return early, nil
 	}
-
-	cursorBinding, bErr := searchCursorBindingHash(
-		e.scopeLabel, e.prepared.Text, e.filters, e.prepared.Facets, e.req.Refs, e.intent, e.req.PageSize,
-	)
-	if bErr != nil {
-		return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_cursor"), nil
-	}
-	e.cursorBinding = cursorBinding
-	if e.req.Cursor != "" {
-		cFrontier, cOffset, cBind, ok := DecodeSearchCursor(e.req.Cursor)
-		if !ok || int64(cFrontier) != e.phase1Seq || cBind != [16]byte(cursorBinding[:16]) {
-			return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_cursor"), nil
-		}
-		e.hasCursor = true
-		e.cursorFrontier = int64(cFrontier)
-		e.pageOffset = int(cOffset)
-	}
 	return nil, nil
 }
 
@@ -411,17 +386,6 @@ func scopeCheckEarlyResult(e *searchExec, sc searchScopeCheck) *SearchResult {
 	}
 }
 
-func isCursorStaleTx(rx *store.ReadTx, e *searchExec) (bool, error) {
-	if !e.hasCursor {
-		return false, nil
-	}
-	meta, err := rx.GetStoreMeta()
-	if err != nil {
-		return false, err
-	}
-	return meta.SeqCounter != e.cursorFrontier, nil
-}
-
 func (s *Service) runFastRecallPhase(ctx context.Context, e *searchExec) (*SearchResult, error) {
 	e.queryEmbedding = EmbedSearchQuery(ctx, s.EmbeddingClient, e.cfg.Embedding, e.prepared.Text, e.deadline, e.clk)
 	remAfterEmbed := e.deadline.Sub(e.clk.Now())
@@ -430,16 +394,15 @@ func (s *Service) runFastRecallPhase(ctx context.Context, e *searchExec) (*Searc
 	}
 
 	e.searchCtx = SearchContext{
-		Anchor:          e.anchor,
-		Intent:          e.intent,
-		RawQuery:        e.parsed.QueryText,
-		ProtectedQuery:  e.prepared.Text,
-		ProtectedFacets: e.prepared.ProtectedFacets,
-		QueryFacets:     e.prepared.Facets,
-		TaskID:          e.anchor.TaskID,
-		RepositoryID:    e.anchor.RepositoryID,
-		WorktreeID:      e.anchor.WorktreeID,
-		Suppression:     e.suppression,
+		Anchor:         e.anchor,
+		Intent:         e.intent,
+		RawQuery:       e.parsed.QueryText,
+		ProtectedQuery: e.prepared.Text,
+		QueryFacets:    e.prepared.Facets,
+		TaskID:         e.anchor.TaskID,
+		RepositoryID:   e.anchor.RepositoryID,
+		WorktreeID:     e.anchor.WorktreeID,
+		Suppression:    e.suppression,
 		Budget: RetrievalBudget{
 			CandidatesRemaining: uint32(e.retrievalPoolLimit),
 			TokensRemaining:     e.retrievalTokenBudget,
@@ -456,16 +419,9 @@ func (s *Service) runFastRecallPhase(ctx context.Context, e *searchExec) (*Searc
 	setEngineVitalityOverlay(e.engine, e.vitalitySnap)
 
 	auth := s.authorizer()
-	var (
-		round1AuthTimedOut bool
-		cursorStale        bool
-	)
+	var round1AuthTimedOut bool
 	r1Ctx, cancelR1 := contextWithClockDeadline(ctx, e.deadline, e.clk)
 	err := s.Store.WithReadTx(r1Ctx, func(rx *store.ReadTx) error {
-		if stale, mErr := isCursorStaleTx(rx, e); mErr != nil || stale {
-			cursorStale = stale
-			return mErr
-		}
 		p3Supp, suppErr := LoadCurrentSuppression(rx)
 		if suppErr != nil {
 			return suppErr
@@ -484,19 +440,6 @@ func (s *Service) runFastRecallPhase(ctx context.Context, e *searchExec) (*Searc
 		e.found, sErr = e.engine.SearchWithEmbedding(r1Ctx, rx, e.searchCtx, e.cfg.Embedding.Model, e.queryEmbedding)
 		if sErr != nil {
 			return sErr
-		}
-		if e.hasCursor && e.found.Completeness != CompletenessUnknown &&
-			e.found.ProjectionFrontier != e.cursorFrontier {
-			cursorStale = true
-			return nil
-		}
-		if s.VitalityRecorder != nil && e.found.Completeness != CompletenessUnknown {
-			wm, wmErr := readSearchWatermark(rx)
-			if wmErr != nil {
-				return wmErr
-			}
-			e.phase3Watermark = wm
-			e.phase3WatermarkOK = true
 		}
 		if len(e.found.Candidates) == 0 {
 			return nil
@@ -523,21 +466,16 @@ func (s *Service) runFastRecallPhase(ctx context.Context, e *searchExec) (*Searc
 		}
 		return nil, err
 	}
-	if cursorStale {
-		return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_cursor"), nil
-	}
 	if round1AuthTimedOut {
 		return e.empty(StatusPartial, CompletenessPartial, "search_deadline_exhausted"), nil
 	}
 	return nil, nil
 }
 
-func (s *Service) runRerankAndProcedurePhase(ctx context.Context, e *searchExec) *SearchResult {
+func (s *Service) runRerankAndProcedurePhase(ctx context.Context, e *searchExec) {
 	deepAllowed := e.effectiveMode == config.SearchModeDeep && e.found.Completeness != CompletenessUnknown
 	if deepAllowed && s.SemanticClient != nil && e.cfg.Llm.Enabled && e.cfg.Search.DeepMaxRounds >= 2 {
-		if s.expandDeepRound2(ctx, e) {
-			return e.empty(StatusInvalidInput, CompletenessUnknown, "invalid_search_cursor")
-		}
+		s.expandDeepRound2(ctx, e)
 		e.searchCtx.Suppression = e.suppression
 	}
 
@@ -607,7 +545,6 @@ func (s *Service) runRerankAndProcedurePhase(ctx context.Context, e *searchExec)
 	if len(e.items) == 0 && len(e.vitalitySnap.DormantIDs) > 0 && e.clk.Now().Before(e.deadline) {
 		s.runDormantFallback(ctx, e)
 	}
-	return nil
 }
 
 func (s *Service) collectLiveProcedureItems(ctx context.Context, e *searchExec) []ServiceItem {
@@ -639,38 +576,41 @@ func (s *Service) collectLiveProcedureItems(ctx context.Context, e *searchExec) 
 	return items
 }
 
-func (s *Service) finalizeSearchCursorAndResponse(ctx context.Context, e *searchExec) *SearchResult {
-	frontier := max(e.phase1Seq, e.found.ProjectionFrontier)
-	if !e.dormantFallback && s.VitalityRecorder != nil && len(e.items) > 0 {
-		frontier = s.recordWeakHitsAndAdvanceFrontier(ctx, e, frontier)
-	}
-
-	items := e.items
-	var nextCursor string
-	if e.pageOffset > 0 || e.req.PageSize > 0 {
-		if e.pageOffset >= len(items) {
-			items = []ServiceItem{}
-		} else {
-			items = items[e.pageOffset:]
-			if e.req.PageSize > 0 && len(items) > e.req.PageSize {
-				items = items[:e.req.PageSize]
-				nextCursor = EncodeSearchCursor(uint64(frontier), uint32(e.pageOffset+e.req.PageSize), e.cursorBinding)
-			}
+func (s *Service) recordTopWeakHits(ctx context.Context, e *searchExec) {
+	var atomIDs, procIDs []string
+	for _, it := range e.items[:min(len(e.items), 3)] {
+		if it.ObjectRef == "" {
+			continue
+		}
+		if _, dormant := e.vitalitySnap.DormantIDs[it.ObjectRef]; dormant {
+			continue
+		}
+		switch it.Kind {
+		case "atom_revision":
+			atomIDs = append(atomIDs, it.ObjectRef)
+		case "procedure_revision":
+			procIDs = append(procIDs, it.ObjectRef)
 		}
 	}
-
-	res := buildSearchResult(
-		e.req.RequestID, e.scopeLabel, frontier, e.anchor.Strength == BindingCwdOnly, e.dormantFallback,
-		e.found, items, e.classificationOmitted, e.blockedCandidates,
-	)
-	res.NextCursor = nextCursor
-	if nextCursor != "" {
-		res.Truncated = true
+	if len(atomIDs) > 0 {
+		_ = s.VitalityRecorder.RecordWeakHits(ctx, "atom", atomIDs, e.nowUS)
 	}
-	return res
+	if len(procIDs) > 0 {
+		_ = s.VitalityRecorder.RecordWeakHits(ctx, "procedure", procIDs, e.nowUS)
+	}
 }
 
-func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) bool {
+func (s *Service) finalizeSearchResponse(ctx context.Context, e *searchExec) *SearchResult {
+	if !e.dormantFallback && s.VitalityRecorder != nil && len(e.items) > 0 {
+		s.recordTopWeakHits(ctx, e)
+	}
+	return buildSearchResult(
+		e.req.RequestID, e.scopeLabel, e.anchor.Strength == BindingCwdOnly, e.dormantFallback,
+		e.found, e.items, e.classificationOmitted, e.blockedCandidates,
+	)
+}
+
+func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) {
 	var usageSrc llm.DailyUsageSource
 	if s.QuotaLedger != nil && s.Store != nil {
 		usageSrc = llm.DailyUsageFunc(s.Store.ReadDailyLLMUsage)
@@ -683,17 +623,12 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) bool {
 	if len(rewrittenQueries) == 0 {
 		if e.clk.Now().Before(e.deadline) {
 			var (
-				nextVit     = e.vitalitySnap
-				nextSupp    = e.suppression
-				nextR1      = e.authorized
-				cursorStale bool
+				nextVit  = e.vitalitySnap
+				nextSupp = e.suppression
+				nextR1   = e.authorized
 			)
 			callCtx, cancel := contextWithClockDeadline(ctx, e.deadline, e.clk)
 			rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
-				if stale, mErr := isCursorStaleTx(rx, e); mErr != nil || stale {
-					cursorStale = stale
-					return mErr
-				}
 				r2Supp, sErr := LoadCurrentSuppression(rx)
 				if sErr != nil {
 					return sErr
@@ -707,9 +642,6 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) bool {
 				return nil
 			})
 			cancel()
-			if cursorStale {
-				return true
-			}
 			if rErr == nil {
 				dropRemovedOmittedRefs(e.authorized, nextR1, e.found.OmittedRefs)
 				e.authorized = nextR1
@@ -718,7 +650,7 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) bool {
 				setEngineVitalityOverlay(e.engine, e.vitalitySnap)
 			}
 		}
-		return false
+		return
 	}
 
 	r1IDs := make(map[string]struct{}, len(e.authorized))
@@ -754,15 +686,9 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) bool {
 			nextR1      []SearchCandidate
 			nextBatches [][]SearchCandidate
 			timed       bool
-			cursorStale bool
 		)
 		callCtx, cancel := contextWithClockDeadline(ctx, e.deadline, e.clk)
 		rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
-			if stale, mErr := isCursorStaleTx(rx, e); mErr != nil || stale {
-				cursorStale = stale
-				return mErr
-			}
-
 			var sErr error
 			r2Supp, sErr = LoadCurrentSuppression(rx)
 			if sErr != nil {
@@ -793,11 +719,6 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) bool {
 			if err != nil {
 				return err
 			}
-			if e.hasCursor && r2Found.Completeness != CompletenessUnknown &&
-				r2Found.ProjectionFrontier != e.cursorFrontier {
-				cursorStale = true
-				return nil
-			}
 			if r2Found.Completeness == CompletenessUnknown || len(r2Found.Candidates) == 0 {
 				return nil
 			}
@@ -814,9 +735,6 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) bool {
 		})
 		cancel()
 
-		if cursorStale {
-			return true
-		}
 		if rErr != nil || timed || !e.clk.Now().Before(e.deadline) {
 			break
 		}
@@ -857,7 +775,6 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) bool {
 	if len(round2Batches) > 0 {
 		e.authorized = FuseRoundCandidates(e.authorized, round2Batches)
 	}
-	return false
 }
 
 func setEngineVitalityOverlay(engine *ProductionSearch, snap VitalityOverlaySnapshot) {

@@ -44,13 +44,6 @@ func TestDoctorSideEffectFreeZeroSecretLeakAndRefreshHost(t *testing.T) {
 	hostExe := filepath.Join(root, "bin", "codex")
 	writeExecScript(t, hostExe, "#!/bin/sh\ntouch '"+marker+"'\necho unsupported\n", 0o700)
 
-	var (
-		canaryRuns           atomic.Int32
-		registeredCanaryRuns atomic.Int32
-		lastRegisteredHost   atomic.Value
-		lastRegisteredCfg    atomic.Value
-		currentCanary        atomic.Pointer[ipc.HostCanaryDiagnostic]
-	)
 	boolTrue := true
 	v1 := uint64(1)
 	zero := uint64(0)
@@ -93,32 +86,12 @@ func TestDoctorSideEffectFreeZeroSecretLeakAndRefreshHost(t *testing.T) {
 								{Name: "acceptance_a_f", State: ipc.HumanDiagNotRun},
 								{Name: "llm_daily_calls", State: ipc.HumanDiagDisabled, Count: &zero, Limit: &limit200},
 							},
-							Host: currentCanary.Load(),
 						},
 						RegisteredHosts: codec.NonNilSlice[ipc.RegisteredHostInfo]{
 							{HostID: "codex_installed", Label: "Codex", WiringVerified: true},
 						},
 					},
 				}, nil
-			case ipc.CommandRunHostCanary:
-				canaryRuns.Add(1)
-				diag := ipc.HostCanaryDiagnostic{Status: ipc.HostCanaryUnavailable}
-				currentCanary.Store(&diag)
-				return ipc.Response{Kind: ipc.ResponseHostCanary, HostCanary: &diag}, nil
-			case ipc.CommandRunRegisteredHostCanary:
-				registeredCanaryRuns.Add(1)
-				lastRegisteredHost.Store(cmd.RunRegisteredHostCanary.HostID)
-				if cmd.RunRegisteredHostCanary.HostConfig != nil {
-					lastRegisteredCfg.Store(*cmd.RunRegisteredHostCanary.HostConfig)
-				}
-				diag := ipc.HostCanaryDiagnostic{
-					Status:                 ipc.HostCanaryObserved,
-					NativeDeliveryObserved: true,
-					McpClaimConsumed:       true,
-					SimulatedLocalSmoke:    cmd.RunRegisteredHostCanary.HostID == "agy_installed",
-				}
-				currentCanary.Store(&diag)
-				return ipc.Response{Kind: ipc.ResponseHostCanary, HostCanary: &diag}, nil
 			default:
 				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
 			}
@@ -147,7 +120,6 @@ func TestDoctorSideEffectFreeZeroSecretLeakAndRefreshHost(t *testing.T) {
 	}
 	for _, needle := range []string{
 		"config=valid",
-		"host_canary=not_run",
 		"registered_host=codex_installed label=Codex wiring_verified=true",
 		"journal: schema=Some(true)",
 		"fts_metadata=Checked",
@@ -161,43 +133,6 @@ func TestDoctorSideEffectFreeZeroSecretLeakAndRefreshHost(t *testing.T) {
 	}
 	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
 		t.Fatal("plain --doctor must NEVER execute host binary")
-	}
-	if canaryRuns.Load() != 0 || registeredCanaryRuns.Load() != 0 {
-		t.Fatal("plain --doctor must NEVER trigger canary RPCs")
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--config", cfgPath, "--doctor", "--refresh-host", "--host", "agy"}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
-		BuildVersion: testVer,
-		LookupEnv:    lookupEnv,
-	})
-	if code != 0 {
-		t.Fatalf("--doctor --refresh-host --host agy failed: code=%d err=%q", code, errBuf.String())
-	}
-	if registeredCanaryRuns.Load() != 1 || lastRegisteredHost.Load().(string) != "agy_installed" {
-		t.Fatalf("expected agy_installed canary call, got runs=%d host=%v", registeredCanaryRuns.Load(), lastRegisteredHost.Load())
-	}
-	wantAgyCfg := filepath.Join(agyHome, "config", "plugins", "evertrace", "mcp_config.json")
-	if lastRegisteredCfg.Load().(string) != wantAgyCfg {
-		t.Fatalf("agy override cfg=%v want %q", lastRegisteredCfg.Load(), wantAgyCfg)
-	}
-	if !strings.Contains(out.String(), "mode=simulated_local_smoke") || !strings.Contains(errBuf.String(), "simulated local smoke") {
-		t.Fatalf("missing AGY simulated smoke diagnostics: out=%q err=%q", out.String(), errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--config", cfgPath, "--doctor", "--refresh-host", "--host", "codex", hostExe}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
-		BuildVersion: testVer,
-		LookupEnv:    lookupEnv,
-	})
-	if code != 0 || canaryRuns.Load() != 1 || !strings.Contains(out.String(), "host_canary=Unavailable") {
-		t.Fatalf("refresh executable failed: code=%d runs=%d out=%q err=%q", code, canaryRuns.Load(), out.String(), errBuf.String())
 	}
 
 	stopServer()
@@ -361,18 +296,6 @@ func TestDoctorMaintenanceModeReportsLiveHealthInsteadOfUnavailable(t *testing.T
 		}
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	code = Run(ctx, []string{"--config", liveCfg, "--doctor", "--refresh-host", "--host", "agy"}, Deps{
-		Stdout:       &out,
-		Stderr:       &errBuf,
-		BuildVersion: testVer,
-		LookupEnv:    liveLookup,
-	})
-	if code != 2 || !strings.Contains(errBuf.String(), "maintenance mode") || strings.Contains(errBuf.String(), "daemon unavailable") {
-		t.Fatalf("--refresh-host in maintenance: code=%d stderr=%q stdout=%q", code, errBuf.String(), out.String())
-	}
-
 	mockRoot := shortTempDir(t)
 	mockHome := filepath.Join(mockRoot, "home")
 	mockData := filepath.Join(mockRoot, "data")
@@ -403,11 +326,6 @@ func TestDoctorMaintenanceModeReportsLiveHealthInsteadOfUnavailable(t *testing.T
 		healthN  atomic.Int32
 		govN     atomic.Int32
 	)
-	cachedCanary := ipc.HostCanaryDiagnostic{
-		Status:                 ipc.HostCanaryObserved,
-		NativeDeliveryObserved: true,
-		McpClaimConsumed:       true,
-	}
 	_, _, _ = startMockIPCServer(t, mockData, testVer, ipc.Handlers{
 		Handle: func(_ context.Context, _ *ipc.ConnContext, _ model.RequestID, cmd ipc.Command) (ipc.Response, error) {
 			switch cmd.Kind {
@@ -423,7 +341,6 @@ func TestDoctorMaintenanceModeReportsLiveHealthInsteadOfUnavailable(t *testing.T
 							ConfigVersion:       1,
 							EffectiveConfigHash: mockEff.HashHex(),
 							AlgorithmRevision:   1,
-							HostCanary:          &cachedCanary,
 						},
 					}, nil
 				case 1:
@@ -473,8 +390,8 @@ func TestDoctorMaintenanceModeReportsLiveHealthInsteadOfUnavailable(t *testing.T
 	if code != 0 || govN.Load() != 0 {
 		t.Fatalf("direct maintenance: code=%d govN=%d stderr=%q stdout=%q", code, govN.Load(), errBuf.String(), out.String())
 	}
-	if !strings.Contains(out.String(), "host_canary=Observed") || !strings.Contains(out.String(), "mode=Maintenance") {
-		t.Fatalf("direct maintenance missing canary/mode in:\n%s", out.String())
+	if !strings.Contains(out.String(), "mode=Maintenance") {
+		t.Fatalf("direct maintenance missing mode in:\n%s", out.String())
 	}
 
 	scenario.Store(1)

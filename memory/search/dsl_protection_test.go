@@ -116,10 +116,6 @@ func TestExactSlotsRelationsTemporalCountAndEntityDSL(t *testing.T) {
 		t.Fatalf("expected atom_supersedes for RevisionID")
 	}
 
-	if rev, ok := ExplicitGlobalSupport("trace global support?", []string{rev1.String()}); !ok || rev != rev1 {
-		t.Fatalf("expected global support rev1, got ok=%v rev=%q", ok, rev)
-	}
-
 	workCases := []struct {
 		input   string
 		targets []string
@@ -175,9 +171,6 @@ func TestExactSlotsRelationsTemporalCountAndEntityDSL(t *testing.T) {
 		t.Fatalf("count atom revisions failed: %v err=%v", cu, err)
 	}
 
-	if topic, ok := EntityListTopic("list entities: sqlite wal"); !ok || topic != "sqlite wal" {
-		t.Fatalf("EntityListTopic failed: %q %v", topic, ok)
-	}
 	if file, ok := ParseHistoryQuery("history:internal/search/rank.go"); !ok || file != "internal/search/rank.go" {
 		t.Fatalf("ParseHistoryQuery failed: %q %v", file, ok)
 	}
@@ -256,24 +249,5 @@ func TestQueryRedactionAndVerifyProtectedFilters(t *testing.T) {
 	wrongMode := config.SearchModeFast
 	if VerifyProtectedFilters(inputOK, &ExplicitSearchFilters{Mode: &wrongMode}, key) {
 		t.Fatalf("VerifyProtectedFilters must fail closed when declared filter differs")
-	}
-}
-
-func TestDeterministicHexCursorsAndTamperRejection(t *testing.T) {
-	binding := CursorBindingHash("evertrace.test.cursor", []byte("query-binding-v1"))
-
-	sc := EncodeSearchCursor(42, 12, binding)
-	if len(sc) != 56 {
-		t.Fatalf("search cursor len=%d want=56", len(sc))
-	}
-	frontier, offset, bind16, ok := DecodeSearchCursor(sc)
-	if !ok || frontier != 42 || offset != 12 || bind16 != [16]byte(binding[:16]) {
-		t.Fatalf("search cursor decode mismatch: ok=%v f=%d o=%d", ok, frontier, offset)
-	}
-	if _, _, _, ok := DecodeSearchCursor(strings.ToUpper(sc)); ok {
-		t.Fatalf("uppercase search cursor must be rejected")
-	}
-	if _, _, _, ok := DecodeSearchCursor(sc[:54]); ok {
-		t.Fatalf("short search cursor must be rejected")
 	}
 }

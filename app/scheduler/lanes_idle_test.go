@@ -106,20 +106,18 @@ func TestSelectJobs_FiveLanePriorityAndRetiredExclusion(t *testing.T) {
 	m := "gpt-test"
 
 	jobs := []store.Job{
-		makeQueuedJob(JobKindRetiredPhaseRefinement, "phase:1", "rev:1", 0, 10, 1, cfgHash, &m, ""),
-		makeQueuedJob(JobKindRetiredProcedureReview, "review:1", "rev:2", 0, 10, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindCapabilityInventory, "inv:1", "repo:1@1", 10, 5, 1, cfgHash, nil, ""),
+		makeQueuedJob("unknown_retired_kind", "phase:1", "rev:1", 0, 10, 1, cfgHash, &m, ""),
+		makeQueuedJob(JobKindQuiescedBackup, "bak:1", "backup:1", 10, 5, 1, cfgHash, nil, ""),
 		makeQueuedJob(JobKindSemanticSynthesis, "synth:lowwm", "rev:low", 0, 10, 1, cfgHash, &m, ""),
 		makeQueuedJob(JobKindSemanticSynthesis, "synth:highwm", "rev:high", 0, 50, 1, cfgHash, &m, ""),
 		makeQueuedJob(JobKindSemanticSynthesis, "synth:backstop", "rev:backstop", 10, 99, 1, cfgHash, &m, ""),
 		makeQueuedJob(JobKindDeepDream, dream.ManualKeyPrefix+"repo:1:req1", "repo:1", dream.ManualPriority, 12, 1, cfgHash, &m, ""),
 		makeQueuedJob(JobKindDeepDream, "deep_dream_v1:repo:2:12", "repo:2", dream.ScheduledPriority, 12, 1, cfgHash, &m, ""),
 		makeQueuedJob(JobKindSessionImport, "session_import:s1", "src:1", 1, 5, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindPhysicalNormalization, "norm:1", "obs:1", 2, 5, 1, cfgHash, nil, ""),
 		makeQueuedJob(JobKindCoreAutomatic, "core:1", "core:1", 0, 5, 1, cfgHash, nil, ""),
 		makeQueuedJob(JobKindCoreAutomatic, "core:2", "core:2", 1, 5, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindPhysicalNormalization, "norm:same", "t1", 0, 5, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindPhysicalNormalization, "norm:same", "t1", 0, 9, 2, cfgHash, nil, ""),
+		makeQueuedJob(JobKindQuiescedBackup, "bk:same", "t1", 0, 5, 1, cfgHash, nil, ""),
+		makeQueuedJob(JobKindQuiescedBackup, "bk:same", "t1", 0, 9, 2, cfgHash, nil, ""),
 	}
 
 	selected, err := SelectJobs(jobs, nowUS)
@@ -127,20 +125,20 @@ func TestSelectJobs_FiveLanePriorityAndRetiredExclusion(t *testing.T) {
 		t.Fatalf("SelectJobs: %v", err)
 	}
 
-	normCount := 0
+	bkCount := 0
 	for _, s := range selected {
-		if IsRetiredJobKind(s.Job.Kind) {
-			t.Fatalf("retired job %q leaked into selection", s.Job.Kind)
+		if !IsExecutableJobKind(s.Job.Kind) {
+			t.Fatalf("non-executable job %q leaked into selection", s.Job.Kind)
 		}
-		if s.Job.IdempotencyKey == "norm:same" {
-			normCount++
+		if s.Job.IdempotencyKey == "bk:same" {
+			bkCount++
 			if s.Job.TargetGeneration != 2 {
 				t.Fatalf("expected generation 2, got %d", s.Job.TargetGeneration)
 			}
 		}
 	}
-	if normCount != 1 {
-		t.Fatalf("expected 1 deduplicated physical_normalization job, got %d", normCount)
+	if bkCount != 1 {
+		t.Fatalf("expected 1 deduplicated backup job, got %d", bkCount)
 	}
 
 	if selected[0].Lane != LaneCritical || selected[0].Job.IdempotencyKey != "core:1" {

@@ -157,39 +157,10 @@ type SnapshotField string
 
 const (
 	FieldHeadOid                 SnapshotField = "head_oid"
-	FieldTreeOid                 SnapshotField = "tree_oid"
 	FieldBranchRef               SnapshotField = "branch_ref"
 	FieldTrackedDiffDigest       SnapshotField = "tracked_diff_digest"
 	FieldIndexDigest             SnapshotField = "index_digest"
 	FieldUntrackedManifestDigest SnapshotField = "untracked_manifest_digest"
-)
-
-type TransitionKind string
-
-const (
-	TransitionPathMoved          TransitionKind = "path_moved"
-	TransitionHeadAdvanced       TransitionKind = "head_advanced"
-	TransitionBranchSwitched     TransitionKind = "branch_switched"
-	TransitionDetachedOrAttached TransitionKind = "detached_or_attached"
-	TransitionHistoryRewritten   TransitionKind = "history_rewritten"
-	TransitionMergeIntegrated    TransitionKind = "merge_integrated"
-	TransitionPatchTransferred   TransitionKind = "patch_transferred"
-	TransitionWorktreeMissing    TransitionKind = "worktree_missing"
-	TransitionWorktreeRepaired   TransitionKind = "worktree_repaired"
-	TransitionWorktreeRemoved    TransitionKind = "worktree_removed"
-	TransitionWorktreePruned     TransitionKind = "worktree_pruned"
-	TransitionWorktreeRecreated  TransitionKind = "worktree_recreated"
-	TransitionRepositoryMoved    TransitionKind = "repository_moved"
-	TransitionRepositoryCopied   TransitionKind = "repository_copied"
-)
-
-type LineageAssessment string
-
-const (
-	LineageProven       LineageAssessment = "proven"
-	LineagePartial      LineageAssessment = "partial"
-	LineageUnknown      LineageAssessment = "unknown"
-	LineageContradicted LineageAssessment = "contradicted"
 )
 
 type FilesystemIdentity struct {
@@ -225,8 +196,7 @@ type SnapshotOmission struct {
 }
 
 type RepositoryCapabilityState struct {
-	TrustRevoked            bool         `json:"trust_revoked"`
-	RevalidatedInventoryRef *model.JobID `json:"revalidated_inventory_ref,omitempty"`
+	TrustRevoked bool `json:"trust_revoked"`
 }
 
 type RepositoryInstance struct {
@@ -354,15 +324,11 @@ type WorktreeSnapshot struct {
 	WorktreeSnapshotID      model.WorktreeSnapshotID `json:"worktree_snapshot_id"`
 	WorktreeInstanceID      model.WorktreeID         `json:"worktree_instance_id"`
 	HeadOid                 *string                  `json:"head_oid,omitempty"`
-	TreeOid                 *string                  `json:"tree_oid,omitempty"`
 	BranchRef               *string                  `json:"branch_ref,omitempty"`
 	DetachedHead            bool                     `json:"detached_head"`
 	TrackedDiffDigest       *string                  `json:"tracked_diff_digest,omitempty"`
 	IndexDigest             *string                  `json:"index_digest,omitempty"`
 	UntrackedManifestDigest *string                  `json:"untracked_manifest_digest,omitempty"`
-	RelevantAnchorDigests   []string                 `json:"relevant_anchor_digests"`
-	DependencyFingerprints  []string                 `json:"dependency_fingerprints"`
-	ToolchainFingerprint    *string                  `json:"toolchain_fingerprint,omitempty"`
 	GitOperation            GitOperation             `json:"git_operation"`
 	CapturedAtUs            int64                    `json:"captured_at_us"`
 	EvidenceRefs            []string                 `json:"evidence_refs"`
@@ -379,11 +345,6 @@ func (s WorktreeSnapshot) Validate() error {
 			return ErrDomainValidation
 		}
 	}
-	if s.TreeOid != nil {
-		if _, err := ParseGitOid(*s.TreeOid); err != nil {
-			return ErrDomainValidation
-		}
-	}
 	if s.BranchRef != nil {
 		if !strings.HasPrefix(*s.BranchRef, "refs/") || validRef(*s.BranchRef) != nil {
 			return ErrDomainValidation
@@ -395,27 +356,6 @@ func (s WorktreeSnapshot) Validate() error {
 	for _, digest := range []*string{s.TrackedDiffDigest, s.IndexDigest, s.UntrackedManifestDigest} {
 		if digest != nil && !isLowerHex64(*digest) {
 			return ErrDomainValidation
-		}
-	}
-	for _, d := range s.RelevantAnchorDigests {
-		if !isLowerHex64(d) {
-			return ErrDomainValidation
-		}
-	}
-	if err := requireUniqueStrings(s.RelevantAnchorDigests); err != nil {
-		return err
-	}
-	for _, fp := range s.DependencyFingerprints {
-		if err := validRef(fp); err != nil {
-			return err
-		}
-	}
-	if err := requireUniqueStrings(s.DependencyFingerprints); err != nil {
-		return err
-	}
-	if s.ToolchainFingerprint != nil {
-		if err := validRef(*s.ToolchainFingerprint); err != nil {
-			return err
 		}
 	}
 	if len(s.EvidenceRefs) == 0 {
@@ -447,81 +387,11 @@ func (s WorktreeSnapshot) Validate() error {
 		}
 	case SnapshotUnavailable:
 		if len(s.OmissionReasons) == 0 ||
-			s.HeadOid != nil || s.TreeOid != nil || s.BranchRef != nil ||
+			s.HeadOid != nil || s.BranchRef != nil ||
 			s.TrackedDiffDigest != nil || s.IndexDigest != nil || s.UntrackedManifestDigest != nil {
 			return ErrDomainValidation
 		}
 	default:
-		return ErrDomainValidation
-	}
-	return nil
-}
-
-type WorktreeTransition struct {
-	WorktreeTransitionID   model.WorktreeTransitionID `json:"worktree_transition_id"`
-	TransitionRevision     uint32                     `json:"transition_revision"`
-	PredecessorRevision    *uint32                    `json:"predecessor_revision,omitempty"`
-	FromWorktreeInstanceID model.WorktreeID           `json:"from_worktree_instance_id"`
-	FromSnapshotID         *model.WorktreeSnapshotID  `json:"from_snapshot_id,omitempty"`
-	ToWorktreeInstanceID   model.WorktreeID           `json:"to_worktree_instance_id"`
-	ToSnapshotID           *model.WorktreeSnapshotID  `json:"to_snapshot_id,omitempty"`
-	Kind                   TransitionKind             `json:"kind"`
-	LineageAssessment      LineageAssessment          `json:"lineage_assessment"`
-	CorrectionReason       *string                    `json:"correction_reason,omitempty"`
-	SourceWatermark        uint64                     `json:"source_watermark"`
-	EvidenceRefs           []string                   `json:"evidence_refs"`
-}
-
-func (t WorktreeTransition) Validate() error {
-	if !validRevisionChain(t.TransitionRevision, t.PredecessorRevision) ||
-		t.WorktreeTransitionID.Validate() != nil ||
-		t.FromWorktreeInstanceID.Validate() != nil ||
-		t.ToWorktreeInstanceID.Validate() != nil {
-		return ErrDomainValidation
-	}
-	if (t.TransitionRevision > 1) != (t.CorrectionReason != nil) {
-		return ErrDomainValidation
-	}
-	if t.CorrectionReason != nil {
-		if err := validRef(*t.CorrectionReason); err != nil {
-			return err
-		}
-	}
-	if len(t.EvidenceRefs) == 0 {
-		return ErrDomainValidation
-	}
-	for _, ref := range t.EvidenceRefs {
-		if err := validRef(ref); err != nil {
-			return err
-		}
-	}
-	if err := requireUniqueStrings(t.EvidenceRefs); err != nil {
-		return err
-	}
-	sameWT := t.FromWorktreeInstanceID == t.ToWorktreeInstanceID
-	switch t.Kind {
-	case TransitionPathMoved, TransitionHeadAdvanced, TransitionBranchSwitched,
-		TransitionDetachedOrAttached, TransitionHistoryRewritten,
-		TransitionWorktreeMissing, TransitionWorktreeRepaired,
-		TransitionWorktreeRemoved, TransitionWorktreePruned, TransitionRepositoryMoved:
-		if !sameWT {
-			return ErrDomainValidation
-		}
-	case TransitionWorktreeRecreated, TransitionRepositoryCopied:
-		if sameWT {
-			return ErrDomainValidation
-		}
-	case TransitionMergeIntegrated, TransitionPatchTransferred:
-	default:
-		return ErrDomainValidation
-	}
-	snapRequired := t.Kind == TransitionHeadAdvanced ||
-		t.Kind == TransitionBranchSwitched ||
-		t.Kind == TransitionDetachedOrAttached ||
-		t.Kind == TransitionHistoryRewritten ||
-		t.Kind == TransitionMergeIntegrated ||
-		t.Kind == TransitionPatchTransferred
-	if snapRequired != (t.ToSnapshotID != nil) {
 		return ErrDomainValidation
 	}
 	return nil

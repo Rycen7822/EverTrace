@@ -95,7 +95,7 @@ func TestDaemonLiveConfigReloadSessionImportBidirectionalAndRace(t *testing.T) {
 	env := newTestDaemonEnv(t, "")
 	d, _, _ := startTestDaemon(t, env, Options{
 		ConfigPollInterval: time.Hour,
-		BrowseOnly:         true,
+		Paused:             true,
 	})
 
 	exclWs := filepath.Join(env.root, "ws-excl")
@@ -299,7 +299,7 @@ func TestDaemonLiveConfigReloadProcedureReviewAndRollback(t *testing.T) {
 	env := newTestDaemonEnv(t, "")
 	d, _, _ := startTestDaemon(t, env, Options{
 		ConfigPollInterval: time.Hour,
-		BrowseOnly:         true,
+		Paused:             true,
 	})
 
 	wsA := filepath.Join(env.root, "ws-a")

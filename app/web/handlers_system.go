@@ -36,18 +36,6 @@ var diagStateTones = map[string]string{
 	"unavailable":  "warn",
 }
 
-var hostStatusLabels = map[string]string{
-	"not_run":          "尚未运行检查",
-	"running":          "正在检测",
-	"unavailable":      "暂不可用",
-	"budget_exceeded":  "超出检查预算",
-	"evidence_missing": "未观测到完整回执",
-	"timed_out":        "检测超时",
-	"identity_changed": "客户端身份已变更",
-	"interrupted":      "检测已中断",
-	"observed":         "通信链路正常",
-}
-
 var diagTableLabels = []struct {
 	name  string
 	label string
@@ -95,12 +83,6 @@ var diagCheckLabels = map[string]string{
 	"spool_high_watermark_bytes":   "暂存队列高水位",
 	"spool_low_watermark_bytes":    "暂存队列低水位",
 	"spool_max_main_files":         "暂存主文件上限",
-}
-
-var registeredHostIDs = map[string]bool{
-	"codex_installed": true,
-	"pi_installed":    true,
-	"agy_installed":   true,
 }
 
 const unlimitedCountThreshold uint64 = 4_294_967_295
@@ -337,25 +319,17 @@ func (s *Server) handleReadSystemDiagnostics(ctx context.Context, payload map[st
 				HasPath:      wt.HasPath,
 			})
 		}
-		invs := make([]SystemInventoryRefView, 0, len(r.LatestInventoryRefs))
-		for _, inv := range r.LatestInventoryRefs {
-			invs = append(invs, SystemInventoryRefView{
-				JobID:              inv.JobID.String(),
-				RepositoryRevision: uint64(inv.RepositoryRevision),
-			})
-		}
 		dispName := ""
 		if r.DisplayName != nil {
 			dispName = *r.DisplayName
 		}
 		repos = append(repos, SystemRepositoryView{
-			RepositoryID:        r.RepositoryID.String(),
-			RepositoryRevision:  uint64(r.RepositoryRevision),
-			DisplayName:         dispName,
-			Purged:              r.Purged,
-			ReadAllowed:         r.ReadAllowed,
-			Worktrees:           wts,
-			LatestInventoryRefs: invs,
+			RepositoryID:       r.RepositoryID.String(),
+			RepositoryRevision: uint64(r.RepositoryRevision),
+			DisplayName:        dispName,
+			Purged:             r.Purged,
+			ReadAllowed:        r.ReadAllowed,
+			Worktrees:          wts,
 		})
 	}
 
@@ -450,24 +424,6 @@ func (s *Server) handleReadSystemDiagnostics(ctx context.Context, payload map[st
 		tokenSummary = fmt.Sprintf("输入 %s · 输出 %s Token", formatCompactUint64(inTok), formatCompactUint64(outTok))
 	}
 
-	var hostDiag *HostDiagnosticView
-	if rh := report.Diagnostics.Host; rh != nil {
-		st := string(rh.Status)
-		lbl := hostStatusLabels[st]
-		if lbl == "" {
-			lbl = st
-		}
-		hostDiag = &HostDiagnosticView{
-			StatusLabel:         lbl,
-			IsOK:                rh.Status == ipc.HostCanaryObserved,
-			NativeOK:            rh.NativeDeliveryObserved,
-			McpOK:               rh.McpClaimConsumed,
-			HasCaptureOK:        true,
-			CaptureOK:           rh.CaptureReceiptObserved,
-			SimulatedLocalSmoke: rh.SimulatedLocalSmoke,
-		}
-	}
-
 	pU := uint64(max(primaryCount, 0))
 	nU := uint64(max(normCount, 0))
 	lU := uint64(max(leasedCount, 0))
@@ -505,7 +461,6 @@ func (s *Server) handleReadSystemDiagnostics(ctx context.Context, payload map[st
 		BackupCount:        backupCount,
 		BackupSizeLabel:    byName["backup_sample_declared_bytes"].view.CountLabel,
 		RepoCount:          len(repos),
-		HostDiagnostic:     hostDiag,
 	}
 
 	frontier := max(report.Frontier, repoOverview.Frontier)
@@ -918,7 +873,7 @@ func (s *Server) handleRepositoryAccess(ctx context.Context, payload map[string]
 	return runUncertainWrite(payload["request_id"], func() (any, error) {
 		if !hasOnlyKeys(
 			payload,
-			"request_id", "frontier", "repository_id", "repository_revision", "action", "worktree_id", "inventory_ref",
+			"request_id", "frontier", "repository_id", "repository_revision", "action", "worktree_id",
 		) {
 			return nil, errInvalidInput()
 		}
@@ -937,7 +892,7 @@ func (s *Server) handleRepositoryAccess(ctx context.Context, payload map[string]
 			return nil, errInvalidInput()
 		}
 		action, _ := payload["action"].(string)
-		if action != "disable" && action != "enable" && action != "rescan" {
+		if action != "disable" && action != "enable" {
 			return nil, errInvalidInput()
 		}
 		var wtPtr *model.WorktreeID
@@ -948,18 +903,7 @@ func (s *Server) handleRepositoryAccess(ctx context.Context, payload map[string]
 			w := model.WorktreeID(rawWT.(string))
 			wtPtr = &w
 		}
-		var invPtr *model.JobID
-		if rawInv, ok := payload["inventory_ref"]; ok && rawInv != nil {
-			if !validUUID7(rawInv) {
-				return nil, errInvalidInput()
-			}
-			j := model.JobID(rawInv.(string))
-			invPtr = &j
-		}
-		if action == "disable" && (wtPtr != nil || invPtr != nil) {
-			return nil, errInvalidInput()
-		}
-		if action != "disable" && wtPtr == nil {
+		if action == "disable" && wtPtr != nil {
 			return nil, errInvalidInput()
 		}
 
@@ -970,7 +914,6 @@ func (s *Server) handleRepositoryAccess(ctx context.Context, payload map[string]
 			ExpectedRepositoryRevision: uint32(rev),
 			Action:                     ipc.RepositoryAccessAction(action),
 			WorktreeID:                 wtPtr,
-			InventoryRef:               invPtr,
 			Actor:                      "web_user",
 		})
 		if err != nil {
@@ -1326,37 +1269,6 @@ func (s *Server) handleExport(ctx context.Context, payload map[string]any) (any,
 		"total_bytes":  res.Result.TotalBytes,
 		"reason":       res.Result.Reason,
 		"files":        res.Files,
-	}, nil
-}
-
-func (s *Server) handleHostCheck(ctx context.Context, payload map[string]any) (any, error) {
-	if !hasExactKeys(payload, "host_id") {
-		return nil, errInvalidInput()
-	}
-	hostID, ok := payload["host_id"].(string)
-	if !ok || !registeredHostIDs[hostID] {
-		return nil, errInvalidInput()
-	}
-	if s.runHostCanary == nil {
-		return nil, model.NewError(model.ErrorInternal, "host canary handler not wired")
-	}
-	diag, err := s.runHostCanary(ctx, hostID)
-	if err != nil {
-		return nil, err
-	}
-	if diag == nil {
-		return nil, model.NewError(model.ErrorInternal, "empty host canary diagnostic")
-	}
-	st := string(diag.Status)
-	lbl := hostStatusLabels[st]
-	if lbl == "" {
-		lbl = st
-	}
-	return map[string]any{
-		"host_id":                  hostID,
-		"diagnostic":               diag,
-		"status_label":             lbl,
-		"paid_provider_authorized": false,
 	}, nil
 }
 

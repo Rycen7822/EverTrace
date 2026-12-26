@@ -1,7 +1,6 @@
 package segment
 
 import (
-	"context"
 	"errors"
 
 	"github.com/google/uuid"
@@ -30,7 +29,6 @@ const (
 	maxPhaseLabelBytes = 256
 	maxLocalGoalBytes  = 512
 	fallbackGoalBytes  = 160
-	maxCASReadBytes    = 512 * 1024
 )
 
 var (
@@ -148,15 +146,6 @@ type CutSlice struct {
 	WorktreeID            model.WorktreeID
 	StartedAtUS           int64
 	EndedAtUS             int64
-}
-
-type CASReader interface {
-	ReadBounded(casRef string, maxBytes int) ([]byte, error)
-}
-
-type AccessChecker interface {
-	RepositoryAllowed(ctx context.Context, repoID model.RepositoryID) (bool, error)
-	ObservationsAllowed(ctx context.Context, obsIDs []model.SourceObservationID) (bool, error)
 }
 
 type TaskScopeMembership struct {

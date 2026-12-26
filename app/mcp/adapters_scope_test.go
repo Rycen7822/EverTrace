@@ -129,7 +129,6 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 	}
 	procSvc := procedure.NewService(
 		env.st,
-		procedure.WithClock(func() int64 { return env.clk.Now().UnixMicro() }),
 		procedure.WithIncludeProbationary(true),
 	)
 	mcpSvc, err := NewService(ServiceConfig{

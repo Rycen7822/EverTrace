@@ -38,14 +38,9 @@ func TestDiagnosticsAll36ChecksAndTableCheckpoints(t *testing.T) {
 		}
 	}
 	env.svc.SetRuntimeSnapshot(&wire.RuntimeSnapshot{
-		SnapshotVersion:            1,
-		Generation:                 42,
-		SpoolDir:                   spoolDir,
-		CasDir:                     casDir,
-		RecoveryClassifierRevision: 3,
-		MainHighWatermarkBytes:     64 << 20,
-		MainLowWatermarkBytes:      32 << 20,
-		MaxMainFiles:               16,
+		SnapshotVersion: wire.RuntimeSnapshotVersion,
+		Generation:      42,
+		SocketPath:      filepath.Join(env.dataDir, wire.SocketRelPath),
 	})
 
 	atomID := opsMustAtomID(t)
@@ -462,10 +457,9 @@ func TestDiagnosticsPendingRestartConfinedDirsAndBackupSample(t *testing.T) {
 		t.Fatalf("NewService: %v", err)
 	}
 	svc.SetRuntimeSnapshot(&wire.RuntimeSnapshot{
-		SnapshotVersion: 1,
+		SnapshotVersion: wire.RuntimeSnapshotVersion,
 		Generation:      7,
-		SpoolDir:        spoolDir,
-		CasDir:          casDir,
+		SocketPath:      filepath.Join(dataDir, wire.SocketRelPath),
 	})
 
 	otherDataDir := filepath.Join(base, "data-next")

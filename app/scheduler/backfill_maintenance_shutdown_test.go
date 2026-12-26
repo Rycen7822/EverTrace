@@ -132,7 +132,7 @@ func TestEmbeddingBackfill_CleanPageFastPathAndModelDimSwitchReset(t *testing.T)
 	clientV1.mu.Unlock()
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(makeQueuedJob(JobKindPhysicalNormalization, "noop:bump", "t1", 0, 1, 1, [32]byte{}, nil, ""))
+		return tx.UpsertJob(makeQueuedJob(JobKindQuiescedBackup, "noop:bump", "t1", 0, 1, 1, [32]byte{}, nil, ""))
 	}); err != nil {
 		t.Fatalf("bump frontier: %v", err)
 	}
@@ -157,7 +157,7 @@ func TestEmbeddingBackfill_CleanPageFastPathAndModelDimSwitchReset(t *testing.T)
 	}
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(makeQueuedJob(JobKindPhysicalNormalization, "noop:bump2", "t2", 0, 1, 1, [32]byte{}, nil, ""))
+		return tx.UpsertJob(makeQueuedJob(JobKindQuiescedBackup, "noop:bump2", "t2", 0, 1, 1, [32]byte{}, nil, ""))
 	}); err != nil {
 		t.Fatalf("bump frontier 2: %v", err)
 	}

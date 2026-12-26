@@ -146,10 +146,6 @@ func AtomScopeRepo(scope model.Scope) (model.RepositoryID, bool) {
 	return "", false
 }
 
-func ProcedureScopeRepo(scope model.Scope) (model.RepositoryID, bool) {
-	return AtomScopeRepo(scope)
-}
-
 func SelectSupportingRefs(digest model.SemanticDigest, cited []string) []string {
 	validRefs := make(map[string]struct{}, len(digest.SelectedDirectRefs))
 	for _, r := range digest.SelectedDirectRefs {
@@ -226,27 +222,6 @@ func MergeBoundedRefs(existing, added []string, capN int) []string {
 		out = out[:capN]
 	}
 	return out
-}
-
-func LoadGroundedObsSnippets(
-	r store.Reader,
-	orderedRefs []string,
-	repoID model.RepositoryID,
-	maxItems int,
-	maxBytes int,
-) ([]GroundedSnippet, error) {
-	if len(orderedRefs) == 0 || maxItems <= 0 || maxBytes <= 0 {
-		return nil, nil
-	}
-	blocked, err := IsRepositoryBlocked(r, repoID)
-	if err != nil || blocked {
-		return nil, err
-	}
-	suppHashes, err := loadAllSuppressionHashes(r)
-	if err != nil {
-		return nil, err
-	}
-	return loadGroundedObsSnippetsWithHashes(r, orderedRefs, repoID, maxItems, maxBytes, suppHashes)
 }
 
 func loadAllSuppressionHashes(r store.Reader) (map[string]struct{}, error) {
@@ -433,12 +408,7 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 		WHERE a.is_current = 1
 		  AND a.lifecycle_status = 'active'
 		  AND a.repository_id = ?
-		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = a.repository_id)
-		  AND NOT EXISTS (
-		    SELECT 1 FROM repositories r
-		    WHERE r.repository_id = a.repository_id
-		      AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		  )
+		  AND `+RepoAllowedSQL("a.repository_id")+`
 		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'atom' AND od.target_id = a.atom_id)
 		ORDER BY a.atom_id ASC
 	`, repoID.String())
@@ -491,14 +461,7 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 		  AND p.target_kind = 'atom'
 		  AND p.status IN ('pending', 'validating', 'deferred')
 		  AND (p.repository_id = ? OR p.repository_id IS NULL)
-		  AND (p.repository_id IS NULL OR (
-		    NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id)
-		    AND NOT EXISTS (
-		      SELECT 1 FROM repositories r
-		      WHERE r.repository_id = p.repository_id
-		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		    )
-		  ))
+		  AND `+NullableRepoAllowedSQL("p.repository_id")+`
 		  AND (p.target_id IS NULL OR NOT EXISTS (
 		    SELECT 1 FROM object_deletions od
 		    WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id

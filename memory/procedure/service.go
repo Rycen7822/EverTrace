@@ -72,10 +72,6 @@ type BridgeCandidate struct {
 
 type Option func(*Service)
 
-func WithClock(fn func() int64) Option {
-	return func(*Service) {}
-}
-
 func WithIncludeProbationary(include bool) Option {
 	return func(s *Service) {
 		s.includeProbationary = include

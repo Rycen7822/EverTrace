@@ -315,7 +315,6 @@ func isTerminalWorkstreamStatus(status string) bool {
 
 func DeriveSessionBuffer(
 	r store.Reader,
-	cas CASReader,
 	sessionID string,
 	cfg config.SessionSegmentationConfig,
 ) (*UncutBuffer, error) {
@@ -419,7 +418,7 @@ func DeriveSessionBuffer(
 		if err != nil {
 			continue
 		}
-		kind, ok := classifyRecordItem(rec, cas)
+		kind, ok := classifyRecordItem(rec)
 		if !ok {
 			continue
 		}
@@ -555,41 +554,59 @@ type projectedMessage struct {
 	timestampUS    int64
 	text           string
 	isOtherRole    bool
-	paired         bool
 	canonicalObsID model.SourceObservationID
+}
+
+// CollapseAdjacentMirrorPairs collapses adjacent 1-to-1 Codex mirror copies
+// (event_msg Message vs response_item Other) when canPair returns true.
+func CollapseAdjacentMirrorPairs[T any](
+	items []T,
+	canPair func(prev, cur *T) bool,
+	merge func(prev *T, cur T),
+) []T {
+	out := make([]T, 0, len(items))
+	paired := false
+	for _, item := range items {
+		if n := len(out); n > 0 && !paired && canPair(&out[n-1], &item) {
+			merge(&out[n-1], item)
+			paired = true
+			continue
+		}
+		out = append(out, item)
+		paired = false
+	}
+	return out
 }
 
 // Codex rollout logs emit adjacent mirror copies (event_msg Message vs response_item Other); collapse
 // 1-to-1 pairs, preferring the Message obs ref while keeping prev.pos so cuts span both records.
 func collectBoundaryMessages(items []BufferItem) []projectedMessage {
-	messages := make([]projectedMessage, 0, len(items))
+	raw := make([]projectedMessage, 0, len(items))
 	for pos := range items {
 		it := &items[pos]
 		if !it.Kind.IsMessage {
 			continue
 		}
-		if n := len(messages); n > 0 {
-			prev := &messages[n-1]
-			if !prev.paired && prev.role == it.Kind.Role && prev.text == it.Kind.Text && prev.isOtherRole != it.IsOtherRole {
-				if prev.isOtherRole && !it.IsOtherRole {
-					prev.canonicalObsID = it.ObsID
-					prev.isOtherRole = false
-				}
-				prev.paired = true
-				continue
-			}
-		}
-		ts := max(it.EventTimeUS, it.RecordedAtUS)
-		messages = append(messages, projectedMessage{
+		raw = append(raw, projectedMessage{
 			pos:            pos,
 			role:           it.Kind.Role,
-			timestampUS:    ts,
+			timestampUS:    max(it.EventTimeUS, it.RecordedAtUS),
 			text:           it.Kind.Text,
 			isOtherRole:    it.IsOtherRole,
 			canonicalObsID: it.ObsID,
 		})
 	}
-	return messages
+	return CollapseAdjacentMirrorPairs(raw,
+		func(prev, cur *projectedMessage) bool {
+			return prev.role == cur.role && prev.text == cur.text && prev.isOtherRole != cur.isOtherRole
+		},
+		func(prev *projectedMessage, cur projectedMessage) {
+			if prev.isOtherRole && !cur.isOtherRole {
+				prev.canonicalObsID = cur.canonicalObsID
+				prev.isOtherRole = false
+			}
+		},
+	)
 }
 
 func SuppressedObservationSet(conn *sqlite3.Conn, recs []store.SourceRecord) (map[string]struct{}, error) {

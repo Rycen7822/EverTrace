@@ -2,17 +2,10 @@ package adapter
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"evertrace/core/model"
 	"evertrace/core/security"
-)
-
-var (
-	ErrInventoryInvalid     = errors.New("adapter: invalid inventory asset")
-	ErrInventoryUnsupported = errors.New("adapter: unsupported inventory syntax")
-	ErrInventoryBudget      = errors.New("adapter: inventory planning budget exceeded")
 )
 
 type HostKind string
@@ -218,64 +211,7 @@ type InstallAdapter interface {
 	PlanInstall(paths ManagedInstallPaths, uninstall bool) (*InstallPlan, error)
 }
 
-type InventoryPlanReq struct {
-	HostKind       HostKind
-	HomeDir        string
-	HostConfigDir  string
-	WorktreeRoot   string
-	Cwd            string
-	TrustEvidence  model.TrustEvidence
-	DynamicCLIFlag bool
-}
-
-type PlanBudget struct {
-	MaxItems int
-	MaxBytes int64
-	Deadline time.Time
-}
-
-type AssetKind string
-
-const (
-	AssetKindSkill        AssetKind = "skill"
-	AssetKindPrompt       AssetKind = "prompt"
-	AssetKindExtension    AssetKind = "extension"
-	AssetKindRule         AssetKind = "rule"
-	AssetKindContextDoc   AssetKind = "context_doc"
-	AssetKindPluginConfig AssetKind = "plugin_config"
-)
-
-type PlannedAsset struct {
-	Kind     AssetKind
-	RootDir  string
-	RelPath  string
-	Scope    string // "global" | "repository" | "worktree" | "cwd"
-	Optional bool
-}
-
-// MarkerProofSpec identifies a filesystem marker recorded alongside an inventory
-// snapshot (e.g. .git matched only by (dev, ino) to avoid commit mtime churn).
-type MarkerProofSpec struct {
-	Path       string
-	DevInoOnly bool
-}
-
-type FiniteAssetPlan struct {
-	HostKind           HostKind
-	SelectionsObserved bool
-	Assets             []PlannedAsset
-	MarkerProofs       []MarkerProofSpec
-	Warnings           []string
-}
-
-type TrustInventoryAdapter interface {
-	Kind() HostKind
-	PlanInventory(ctx context.Context, req InventoryPlanReq, budget *PlanBudget) (FiniteAssetPlan, error)
-	ParseSkillFrontmatter(protected []byte, fallbackName string) (name, description string, err error)
-}
-
 type HostAdapter interface {
 	SessionAdapter
 	InstallAdapter
-	TrustInventoryAdapter
 }

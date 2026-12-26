@@ -23,6 +23,12 @@ func leaseCleanupCtx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), leaseCleanupTimeout)
 }
 
+func (s *Scheduler) finishJobCleanup(job store.Job, outcome, reason string, backoff *int64, nowUS int64) {
+	cleanupCtx, cancel := leaseCleanupCtx()
+	defer cancel()
+	_ = s.FinishJob(cleanupCtx, job, outcome, reason, backoff, nowUS)
+}
+
 func (s *Scheduler) releaseCanceledLease(job store.Job, nowUS int64) error {
 	if s.store == nil {
 		return nil
@@ -72,7 +78,7 @@ func (s *Scheduler) dispatchSynthesisJobs(
 	started := s.clock.Now()
 	maxParallel := s.effectiveMaxParallel(cfg)
 	resultsCh := make(chan parallelJobResult, max(len(jobs), 8))
-	inFlightTargets := make(map[string]struct{}, maxParallel)
+	inFlightTargets := make(map[string]bool, maxParallel)
 	inFlightCount := 0
 
 	var (
@@ -147,7 +153,7 @@ func (s *Scheduler) dispatchSynthesisJobs(
 			continue
 		}
 
-		for inFlightCount >= s.effectiveMaxParallel(cfg) || hasTarget(inFlightTargets, selected.TargetRevision) {
+		for inFlightCount >= s.effectiveMaxParallel(cfg) || inFlightTargets[selected.TargetRevision] {
 			if inFlightCount == 0 {
 				break
 			}
@@ -199,7 +205,7 @@ func (s *Scheduler) dispatchSynthesisJobs(
 			}
 		}
 
-		inFlightTargets[job.TargetRevision] = struct{}{}
+		inFlightTargets[job.TargetRevision] = true
 		inFlightCount++
 
 		go func(j store.Job, timeout time.Duration, tsUS int64) {
@@ -256,7 +262,6 @@ func (s *Scheduler) runParallelSynthesisJob(
 			s.store,
 			s.llmClient,
 			s.quota,
-			nil,
 			cfg,
 			job,
 			cfgHash,
@@ -270,39 +275,31 @@ func (s *Scheduler) runParallelSynthesisJob(
 			}
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 				finishNowUS := s.clock.NowUS()
-				backoff := SynthesisRetryBackoffUS(
+				backoff := synthesis.RetryNotBeforeUS(
 					model.DerivationProviderFailed,
 					finishNowUS,
 					0,
 					uint32(max(job.Attempt, 1)),
 				)
-				cleanupCtx, cancel := leaseCleanupCtx()
-				_ = s.FinishJob(cleanupCtx, job, "failed", "source_unavailable", backoff, finishNowUS)
-				cancel()
+				s.finishJobCleanup(job, "failed", "source_unavailable", backoff, finishNowUS)
 				return Progress{Retryable: true}, true, nil
 			}
 			if errors.Is(err, synthesis.ErrBaseConflict) {
-				cleanupCtx, cancel := leaseCleanupCtx()
-				_ = s.FinishJob(cleanupCtx, job, "failed", "stale_generation", nil, s.clock.NowUS())
-				cancel()
+				s.finishJobCleanup(job, "failed", "stale_generation", nil, s.clock.NowUS())
 				return Progress{Completed: 1}, false, nil
 			}
 			if errors.Is(err, synthesis.ErrInvalidInput) {
-				cleanupCtx, cancel := leaseCleanupCtx()
-				_ = s.FinishJob(cleanupCtx, job, "failed", "unsupported", nil, s.clock.NowUS())
-				cancel()
+				s.finishJobCleanup(job, "failed", "unsupported", nil, s.clock.NowUS())
 				return Progress{Completed: 1}, false, nil
 			}
 			finishNowUS := s.clock.NowUS()
-			backoff := SynthesisRetryBackoffUS(
+			backoff := synthesis.RetryNotBeforeUS(
 				model.DerivationProviderUnavailable,
 				finishNowUS,
 				0,
 				uint32(max(job.Attempt, 1)),
 			)
-			cleanupCtx, cancel := leaseCleanupCtx()
-			_ = s.FinishJob(cleanupCtx, job, "failed", "source_unavailable", backoff, finishNowUS)
-			cancel()
+			s.finishJobCleanup(job, "failed", "source_unavailable", backoff, finishNowUS)
 			return Progress{Retryable: true}, false, nil
 		}
 		_ = out
@@ -312,9 +309,7 @@ func (s *Scheduler) runParallelSynthesisJob(
 		return s.runAssetExtraction(ctx, job, cfg, nowUS)
 
 	default:
-		cleanupCtx, cancel := leaseCleanupCtx()
-		_ = s.FinishJob(cleanupCtx, job, "failed", "unsupported", nil, s.clock.NowUS())
-		cancel()
+		s.finishJobCleanup(job, "failed", "unsupported", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, false, nil
 	}
 }
@@ -326,9 +321,7 @@ func (s *Scheduler) runAssetExtraction(
 	nowUS int64,
 ) (Progress, bool, error) {
 	if s.extract == nil {
-		cleanupCtx, cancel := leaseCleanupCtx()
-		_ = s.FinishJob(cleanupCtx, job, "failed", "unsupported", nil, s.clock.NowUS())
-		cancel()
+		s.finishJobCleanup(job, "failed", "unsupported", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, false, nil
 	}
 	budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
@@ -337,7 +330,7 @@ func (s *Scheduler) runAssetExtraction(
 	out, err := s.extract.Execute(ctx, job, cfg, nowUS, nil)
 	if err != nil {
 		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
-		reason := classifyNonSynthesisErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
+		reason := classifyLLMJobErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
 		prog, to := s.finishNonSynthesisJobErr(ctx, job, out.Usage, reserved, timedOut, reason, err, 1, true)
 		return prog, to, nil
 	}
@@ -386,12 +379,10 @@ func (s *Scheduler) runSerialSynthesisJob(
 			s.store,
 			s.llmClient,
 			s.quota,
-			nil,
 			cfg,
 			job,
 			cfgHash,
 			nowUS,
-			nil,
 		)
 		if err != nil {
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded)
@@ -411,15 +402,13 @@ func (s *Scheduler) runSerialSynthesisJob(
 
 	case JobKindProcedureDistillation:
 		if s.distill == nil {
-			cleanupCtx, cleanupCancel := leaseCleanupCtx()
-			_ = s.FinishJob(cleanupCtx, job, "failed", "unsupported", nil, s.clock.NowUS())
-			cleanupCancel()
+			s.finishJobCleanup(job, "failed", "unsupported", nil, s.clock.NowUS())
 			return Progress{Completed: 1}, nil
 		}
 		out, err := s.distill.Execute(jobCtx, job, cfg, nowUS, nil)
 		if err != nil {
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded)
-			reason := classifyNonSynthesisErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
+			reason := classifyLLMJobErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
 			prog, _ := s.finishNonSynthesisJobErr(jobCtx, job, out.Usage, reserved, timedOut, reason, err, 1, true)
 			return prog, nil
 		}
@@ -432,9 +421,7 @@ func (s *Scheduler) runSerialSynthesisJob(
 
 	case JobKindDeepDream:
 		if s.dream == nil {
-			cleanupCtx, cleanupCancel := leaseCleanupCtx()
-			_ = s.FinishJob(cleanupCtx, job, "failed", "unsupported", nil, s.clock.NowUS())
-			cleanupCancel()
+			s.finishJobCleanup(job, "failed", "unsupported", nil, s.clock.NowUS())
 			return Progress{Completed: 1}, nil
 		}
 		out, err := s.dream.Execute(jobCtx, job, cfg)
@@ -445,7 +432,7 @@ func (s *Scheduler) runSerialSynthesisJob(
 			timedOut := errors.Is(err, context.DeadlineExceeded) ||
 				errors.Is(jobCtx.Err(), context.DeadlineExceeded) ||
 				errors.Is(err, dream.ErrTimeout)
-			reason := classifyDreamErr(err, timedOut)
+			reason := classifyLLMJobErr(err, timedOut, false)
 			prog, _ := s.finishNonSynthesisJobErr(jobCtx, job, out.Usage, reserved, timedOut, reason, err, 1, true)
 			return prog, nil
 		}
@@ -455,9 +442,7 @@ func (s *Scheduler) runSerialSynthesisJob(
 		return Progress{Completed: 1}, nil
 
 	default:
-		cleanupCtx, cleanupCancel := leaseCleanupCtx()
-		_ = s.FinishJob(cleanupCtx, job, "failed", "unsupported", nil, s.clock.NowUS())
-		cleanupCancel()
+		s.finishJobCleanup(job, "failed", "unsupported", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, nil
 	}
 }
@@ -485,7 +470,7 @@ func (s *Scheduler) finishNonSynthesisJobErr(
 	}
 	var backoff *int64
 	if (timedOut || reason == "source_unavailable") && job.Attempt < MaxLLMAttempts {
-		b := SegmentationRetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
+		b := segment.RetryBackoffUS(uint32(max(job.Attempt, 1)), finishNowUS)
 		backoff = &b
 	}
 	cleanupCtx, cancel := leaseCleanupCtx()
@@ -522,38 +507,25 @@ func (s *Scheduler) remainingDailyWallTime(ctx context.Context, llmCfg config.Ll
 	return time.Duration(remUS) * time.Microsecond
 }
 
-func classifyNonSynthesisErr(err error, timedOut, cooldownOpen bool) string {
+func classifyLLMJobErr(err error, timedOut, cooldownOpen bool) string {
 	switch {
 	case timedOut || cooldownOpen ||
 		errors.Is(err, llm.ErrTransport) ||
 		errors.Is(err, llm.ErrNonSuccess) ||
 		errors.Is(err, llm.ErrTimeout) ||
 		errors.Is(err, llm.ErrDisabled) ||
-		errors.Is(err, llm.ErrMissingSecret):
+		errors.Is(err, llm.ErrMissingSecret) ||
+		errors.Is(err, dream.ErrTransport) ||
+		errors.Is(err, dream.ErrLLMUnavailable):
 		return "source_unavailable"
-	case errors.Is(err, extract.ErrBaseConflict):
+	case errors.Is(err, extract.ErrBaseConflict) ||
+		errors.Is(err, dream.ErrBaseConflict) ||
+		errors.Is(err, dream.ErrLeaseExpired):
 		return "stale_generation"
-	case errors.Is(err, extract.ErrInvalidInput):
+	case errors.Is(err, extract.ErrInvalidInput) ||
+		errors.Is(err, dream.ErrInvalidInput):
 		return "unsupported"
 	default:
 		return "source_unavailable"
 	}
-}
-
-func classifyDreamErr(err error, timedOut bool) string {
-	switch {
-	case timedOut || errors.Is(err, dream.ErrTransport) || errors.Is(err, dream.ErrLLMUnavailable):
-		return "source_unavailable"
-	case errors.Is(err, dream.ErrBaseConflict) || errors.Is(err, dream.ErrLeaseExpired):
-		return "stale_generation"
-	case errors.Is(err, dream.ErrInvalidInput):
-		return "unsupported"
-	default:
-		return "source_unavailable"
-	}
-}
-
-func hasTarget(m map[string]struct{}, target string) bool {
-	_, ok := m[target]
-	return ok
 }

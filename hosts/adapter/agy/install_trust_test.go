@@ -9,10 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"evertrace/core/model"
 	"evertrace/edge/wire"
 	"evertrace/hosts/adapter"
-	"evertrace/hosts/repo"
 )
 
 var (
@@ -168,8 +166,50 @@ func TestFourFilePluginInstallRollbackTamperAndSemverUpgrade(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		_, err = adapter.ApplyInstallPlan(plan, post)
-		return err
+		var files []*adapter.InstallFile
+		defer func() {
+			for _, f := range files {
+				_ = f.Close()
+			}
+		}()
+		rollback := func() {
+			for i := len(files) - 1; i >= 0; i-- {
+				_ = files[i].Rollback()
+			}
+		}
+		for _, pf := range plan.Files {
+			if !pf.Delete {
+				if err := adapter.EnsureInstallParent(filepath.Dir(pf.Path)); err != nil {
+					return err
+				}
+			}
+			f, err := adapter.OpenInstallFile(pf.Path)
+			if err != nil {
+				return err
+			}
+			if pf.Delete {
+				f.SetDelete()
+			} else {
+				f.SetDesired(pf.Content)
+				if pf.Mode != 0 {
+					f.SetMode(pf.Mode)
+				}
+			}
+			files = append(files, f)
+		}
+		for _, f := range files {
+			if err := f.Publish(); err != nil {
+				rollback()
+				return err
+			}
+		}
+		if post != nil {
+			if err := post(); err != nil {
+				rollback()
+				return err
+			}
+		}
+		return nil
 	}
 
 	if err := applyInstall(paths, false, nil); err != nil {
@@ -294,7 +334,7 @@ func TestFourFilePluginInstallRollbackTamperAndSemverUpgrade(t *testing.T) {
 		t.Fatalf("ManagedPluginDir: %v", err)
 	}
 	mkdir700(t, pDir)
-	cmd, err := FormatHookCommand(pPaths.HookBinary, pPaths.DataRoot)
+	cmd, err := adapter.FormatHookCommand(pPaths.HookBinary, pPaths.DataRoot)
 	if err != nil {
 		t.Fatalf("FormatHookCommand: %v", err)
 	}
@@ -318,91 +358,5 @@ func TestFourFilePluginInstallRollbackTamperAndSemverUpgrade(t *testing.T) {
 	}
 	if _, err := ManagedPluginDir("/plugins/evertrace/mcp_config.json"); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatal("expected root /plugins/evertrace/mcp_config.json rejected")
-	}
-}
-
-func TestReadTrustReturnsValidatedTrustEvidenceAndStamps(t *testing.T) {
-	base := t.TempDir()
-	mkdir700(t, base)
-	gemini := filepath.Join(base, ".gemini")
-	cli := filepath.Join(gemini, "antigravity-cli")
-	cfg := filepath.Join(gemini, "config")
-	projects := filepath.Join(cfg, "projects")
-	for _, d := range []string{gemini, cli, cfg, projects} {
-		mkdir700(t, d)
-	}
-
-	settings := filepath.Join(cli, "settings.json")
-	write600(t, settings, []byte(`{"trustedWorkspaces":["/work/root/","C:\\win\\ignored","file:///work/uri%20repo"]}`))
-	write600(t, filepath.Join(projects, "p1.json"), []byte(`{
-		"id":"p1",
-		"projectResources":{
-			"resources":[
-				{"gitFolder":{"folderUri":"file:///work/root/evertrace"}},
-				{"folderUri":"file:///work/other"},
-				{"folderUri":"file:///work/../escape"}
-			]
-		}
-	}`))
-
-	ev := repo.ReadAgyRepositoryTrustAt(context.Background(), cfg, "/work/root/evertrace/hosts/adapter")
-	if err := ev.Validate(); err != nil {
-		t.Fatalf("TrustEvidence.Validate: %v", err)
-	}
-	if ev.State != model.TrustTrusted ||
-		ev.HostKind != "agy" ||
-		len(ev.EvidenceRefs) != 2 {
-		t.Fatalf("unexpected TrustEvidence: %+v", ev)
-	}
-	tsInit, err := repo.ReadAgyTrustStore(context.Background(), cli, cfg)
-	if err != nil {
-		t.Fatalf("ReadAgyTrustStore: %v", err)
-	}
-	if st, matched, err := tsInit.Lookup("/work/root/evertrace/hosts/adapter"); err != nil || st != model.TrustTrusted || matched != "/work/root/evertrace" || len(tsInit.Digest()) != 64 {
-		t.Fatalf("unexpected AgyTrustStore lookup: state=%s matched=%q digestLen=%d err=%v", st, matched, len(tsInit.Digest()), err)
-	}
-
-	evUnknown := repo.ReadAgyRepositoryTrustAt(context.Background(), cfg, "/untrusted/repo")
-	if evUnknown.State != model.TrustUnknown {
-		t.Fatalf("expected TrustUnknown, got %+v", evUnknown)
-	}
-
-	evOverride := repo.ReadAgyRepositoryTrustAt(context.Background(), "", "/work/root/evertrace")
-	if evOverride.State != model.TrustUnknown {
-		t.Fatalf("expected empty root to return TrustUnknown, got %+v", evOverride)
-	}
-
-	stamp1, _, err := repo.ProbeAgyTrustStamp(context.Background(), cli, cfg)
-	if err != nil {
-		t.Fatalf("ProbeAgyTrustStamp 1: %v", err)
-	}
-	write600(t, settings, []byte(`{"trustedWorkspaces":["/work/changed"]}`))
-	stamp2, _, err := repo.ProbeAgyTrustStamp(context.Background(), cli, cfg)
-	if err != nil || stamp1.Equal(stamp2) {
-		t.Fatalf("expected stamp change on edit, err=%v", err)
-	}
-
-	outside := filepath.Join(base, "outside.json")
-	write600(t, outside, []byte(`{"trustedWorkspaces":["/work"]}`))
-	_ = os.Remove(settings)
-	_ = os.Symlink(outside, settings)
-	if _, err := repo.ReadAgyTrustStore(context.Background(), cli, cfg); !errors.Is(err, repo.ErrTrustUnsafePath) {
-		t.Fatalf("expected ErrTrustUnsafePath on symlink settings.json, got %v", err)
-	}
-
-	_ = os.Remove(settings)
-	write600(t, settings, []byte(`{"trustedWorkspaces":"not-array"}`))
-	if _, err := repo.ReadAgyTrustStore(context.Background(), cli, cfg); !errors.Is(err, repo.ErrTrustInvalidFormat) {
-		t.Fatalf("expected ErrTrustInvalidFormat on malformed settings.json, got %v", err)
-	}
-	write600(t, settings, []byte(`{"trustedWorkspaces":["/work"]}`))
-	ts, err := repo.ReadAgyTrustStore(context.Background(), cli, cfg)
-	if err != nil {
-		t.Fatalf("ReadAgyTrustStore: %v", err)
-	}
-	for _, badPath := range []string{"relative", "/work/../escape"} {
-		if _, _, err := ts.Lookup(badPath); !errors.Is(err, repo.ErrTrustUnsafePath) {
-			t.Fatalf("expected ErrTrustUnsafePath for %q, got %v", badPath, err)
-		}
 	}
 }

@@ -126,7 +126,6 @@ var enumLabels = map[string]string{
 	"deep_dream_v1":                   "深度整理",
 	"mechanical_forgetting_v1":        "记忆自动休眠巡检",
 	"core_automatic_membership_v1":    "核心记忆自动归属",
-	"capability_inventory_v1":         "代码库能力清单扫描",
 	"repository_scope_purge_v1":       "清空项目数据",
 	"object_forget_v1":                "记忆遗忘清理",
 	"two_pass_gc_v1":                  "存储空间回收",

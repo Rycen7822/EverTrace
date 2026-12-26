@@ -9,10 +9,6 @@ import (
 	"evertrace/storage/store"
 )
 
-func IsRetiredJobKind(kind string) bool {
-	return kind == JobKindRetiredPhaseRefinement || kind == JobKindRetiredProcedureReview
-}
-
 func IsExecutableJobKind(kind string) bool {
 	_, ok := JobLane(kind)
 	return ok
@@ -22,9 +18,6 @@ func JobLane(kind string) (Lane, bool) {
 	switch kind {
 	case JobKindCoreAutomatic:
 		return LaneCritical, true
-
-	case JobKindPhysicalNormalization:
-		return LaneDeterministic, true
 
 	case JobKindSessionImport:
 		return LaneImport, true
@@ -36,10 +29,8 @@ func JobLane(kind string) (Lane, bool) {
 		JobKindSessionSegmentation:
 		return LaneSynthesis, true
 
-	case JobKindCapabilityInventory,
-		JobKindQuiescedBackup,
-		JobKindQuiescedBackupVer,
-		JobKindRepoScopePurge:
+	case JobKindQuiescedBackup,
+		JobKindQuiescedBackupVer:
 		return LaneMaintenance, true
 
 	default:
@@ -84,7 +75,7 @@ func SelectJobs(jobs []store.Job, nowUS int64) ([]ScheduledJob, error) {
 		if mg, exists := maxGen[key]; exists && job.TargetGeneration < mg {
 			continue
 		}
-		if (IsSynthesisLLMJobKind(job.Kind) || job.Kind == JobKindCapabilityInventory) &&
+		if IsSynthesisLLMJobKind(job.Kind) &&
 			job.BackoffUntilUS != nil && *job.BackoffUntilUS > nowUS {
 			continue
 		}
@@ -131,7 +122,7 @@ func SelectJobs(jobs []store.Job, nowUS int64) ([]ScheduledJob, error) {
 		queue []ScheduledJob
 	}
 	var (
-		laneCounts      [5]int
+		laneCounts      [4]int
 		selected        = make([]ScheduledJob, 0, min(len(candidates), TotalLimit))
 		synthesisBucket = make([]synthBucket, 0, 5)
 	)

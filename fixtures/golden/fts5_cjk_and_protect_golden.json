@@ -1,260 +1,46 @@
 {
   "fts5": {
     "cases": [
-      {
-        "index_text": "",
-        "input": "",
-        "match_query": null,
-        "name": "empty"
-      },
-      {
-        "index_text": "",
-        "input": "   \t\n\r  ",
-        "match_query": null,
-        "name": "whitespace_only"
-      },
-      {
-        "index_text": "",
-        "input": "   --- ::: *** () [] {}   ",
-        "match_query": null,
-        "name": "punctuation_only"
-      },
-      {
-        "index_text": "单",
-        "input": "单",
-        "match_query": "\"单\"",
-        "name": "single_cjk_char"
-      },
-      {
-        "index_text": "检索 检 索",
-        "input": "检索",
-        "match_query": "\"检索\"",
-        "name": "two_cjk_chars"
-      },
-      {
-        "index_text": "记忆 忆检 检索 记 忆 检 索",
-        "input": "记忆检索",
-        "match_query": "\"记忆\" OR \"忆检\" OR \"检索\"",
-        "name": "four_cjk_chars"
-      },
-      {
-        "index_text": "中文 文记 记忆 忆检 检索 中 文 记 忆 检 索",
-        "input": "中文记忆检索",
-        "match_query": "\"中文\" OR \"文记\" OR \"记忆\" OR \"忆检\" OR \"检索\"",
-        "name": "six_cjk_chars"
-      },
-      {
-        "index_text": "中文 中 文 记忆 记 忆 检索 检 索",
-        "input": "中文，记忆！检索？",
-        "match_query": "\"中文\" OR \"记忆\" OR \"检索\"",
-        "name": "cjk_with_punctuation"
-      },
-      {
-        "index_text": "𠀀𠀁 𠀁𠀂 𠀀 𠀁 𠀂",
-        "input": "𠀀𠀁𠀂",
-        "match_query": "\"𠀀𠀁\" OR \"𠀁𠀂\"",
-        "name": "cjk_extension_b_supplementary"
-      },
-      {
-        "index_text": "ひら らが がな なカ カタ タカ カナ ナ漢 漢字 ひ ら が な カ タ カ ナ 漢 字",
-        "input": "ひらがなカタカナ漢字",
-        "match_query": "\"ひら\" OR \"らが\" OR \"がな\" OR \"なカ\" OR \"カタ\" OR \"タカ\" OR \"カナ\" OR \"ナ漢\" OR \"漢字\"",
-        "name": "japanese_hiragana_katakana"
-      },
-      {
-        "index_text": "한글 글검 검색 색테 테스 스트 한 글 검 색 테 스 트",
-        "input": "한글검색테스트",
-        "match_query": "\"한글\" OR \"글검\" OR \"검색\" OR \"색테\" OR \"테스\" OR \"스트\"",
-        "name": "korean_hangul"
-      },
-      {
-        "index_text": "中文 中 文 a 混合 混 合 token 123 日本 本語 語カ カナ 日 本 語 カ ナ",
-        "input": "中文A混合token_123日本語カナ",
-        "match_query": "\"中文\" OR \"a\" OR \"混合\" OR \"token 123\" OR \"日本\" OR \"本語\" OR \"語カ\" OR \"カナ\"",
-        "name": "mixed_cjk_ascii_kana_digits"
-      },
-      {
-        "index_text": "中文 文记 记忆 忆检 检索 中 文 记 忆 检 索 rust cafe snake case token err 42",
-        "input": "中文记忆检索 Rust café snake_case_token ERR_42",
-        "match_query": "\"中文\" OR \"文记\" OR \"记忆\" OR \"忆检\" OR \"检索\" OR \"rust\" OR \"cafe\" OR \"snake case token\" OR \"err 42\"",
-        "name": "mixed_cjk_rust_cafe_snake"
-      },
-      {
-        "index_text": "s19 secret canary external reference",
-        "input": "S19_SECRET_CANARY_external_reference",
-        "match_query": "\"s19 secret canary external reference\"",
-        "name": "snake_case_canary"
-      },
-      {
-        "index_text": "leading double trailing",
-        "input": "_leading__double__trailing_",
-        "match_query": "\"leading double trailing\"",
-        "name": "snake_case_leading_double_trailing"
-      },
-      {
-        "index_text": "",
-        "input": "_",
-        "match_query": null,
-        "name": "snake_case_single_underscore"
-      },
-      {
-        "index_text": "foo 中文 中 文 bar baz",
-        "input": "foo_中文_bar_baz",
-        "match_query": "\"foo\" OR \"中文\" OR \"bar baz\"",
-        "name": "snake_case_cjk_boundary"
-      },
-      {
-        "index_text": "s19 secret canary external reference path to file rs 42",
-        "input": "S19_SECRET_CANARY_external_reference / path/to/file.rs:42",
-        "match_query": "\"s19 secret canary external reference\" OR \"path\" OR \"to\" OR \"file\" OR \"rs\" OR \"42\"",
-        "name": "path_and_line_number"
-      },
-      {
-        "index_text": "not foo bar quoted a b 检索 检 索",
-        "input": "NOT foo:bar \"quoted\" a-b * 检索",
-        "match_query": "\"not\" OR \"foo\" OR \"bar\" OR \"quoted\" OR \"a\" OR \"b\" OR \"检索\"",
-        "name": "fts5_operators_and_quotes"
-      },
-      {
-        "index_text": "and or not near",
-        "input": "AND OR NOT NEAR",
-        "match_query": "\"and\" OR \"or\" OR \"not\" OR \"near\"",
-        "name": "fts5_boolean_keywords_only"
-      },
-      {
-        "index_text": "say hello and world",
-        "input": "say \"hello\" and \"world\"",
-        "match_query": "\"say\" OR \"hello\" OR \"and\" OR \"world\"",
-        "name": "double_quotes_embedded"
-      },
-      {
-        "index_text": "don t can t quoted",
-        "input": "don't can't 'quoted'",
-        "match_query": "\"don\" OR \"t\" OR \"can\" OR \"quoted\"",
-        "name": "single_quotes_apostrophe"
-      },
-      {
-        "index_text": "v1 2 3 rc1 0xdeadbeef 4294967295",
-        "input": "v1.2.3-rc1 0xdeadbeef 4294967295",
-        "match_query": "\"v1\" OR \"2\" OR \"3\" OR \"rc1\" OR \"0xdeadbeef\" OR \"4294967295\"",
-        "name": "numbers_and_semver"
-      },
-      {
-        "index_text": "12345 67890",
-        "input": "12345 67890",
-        "match_query": "\"12345\" OR \"67890\"",
-        "name": "numbers_pure"
-      },
-      {
-        "index_text": "cafe naive resume uber angstrom lodz zrodla",
-        "input": "Café Naïve Résumé Über Ångström Łódź Źródła",
-        "match_query": "\"cafe\" OR \"naive\" OR \"resume\" OR \"uber\" OR \"angstrom\" OR \"lodz\" OR \"zrodla\"",
-        "name": "latin_diacritics_folding"
-      },
-      {
-        "index_text": "acdeghijklnorstuwyz acdeghijklnorstuwyz",
-        "input": "ÀÇĎÈĜĤÌĴĶĹÑÒŔŚŢÙŴÝŹ àçďèĝĥìĵķĺñòŕśţùŵýź",
-        "match_query": "\"acdeghijklnorstuwyz\"",
-        "name": "latin_extended_all_groups"
-      },
-      {
-        "index_text": "straße istanbul",
-        "input": "Straße İSTANBUL",
-        "match_query": "\"straße\" OR \"istanbul\"",
-        "name": "unicode_case_expansion"
-      },
-      {
-        "index_text": "rust rust rust 检索 检 索 检索 检 索",
-        "input": "rust Rust RUST 检索 检索",
-        "match_query": "\"rust\" OR \"检索\"",
-        "name": "duplicate_terms_dedup"
-      },
-      {
-        "index_text": "hello evertrace v1 2 3 cafe naive",
-        "input": "Hello, EverTrace! v1.2_3: café naïve",
-        "match_query": "\"hello\" OR \"evertrace\" OR \"v1\" OR \"2 3\" OR \"cafe\" OR \"naive\"",
-        "name": "hello_evertrace_mixed"
-      },
-      {
-        "index_text": "第 1 章第 章 第 23 节 v4",
-        "input": "第1章第23节v4",
-        "match_query": "\"第\" OR \"1\" OR \"章第\" OR \"23\" OR \"节\" OR \"v4\"",
-        "name": "cjk_digits_interleaved"
-      },
-      {
-        "index_text": "evertrace 记忆 记 忆 1 due",
-        "input": "🚀 EverTrace ✨ 记忆 #1 @due",
-        "match_query": "\"evertrace\" OR \"记忆\" OR \"1\" OR \"due\"",
-        "name": "emoji_and_symbols"
-      },
-      {
-        "index_text": "term00 term01 term02 term03 term04 term05 term06 term07 term08 term09 term10 term11 term12 term13 term14 term15 term16 term17 term18 term19 term20 term21 term22 term23 term24 term25 term26 term27 term28 term29 term30 term31 term32 term33 term34 term35 term36 term37 term38 term39 term40 term41 term42 term43 term44 term45 term46 term47 term48 term49 term50 term51 term52 term53 term54 term55 term56 term57 term58 term59 term60 term61 term62 term63 term64 term65 term66 term67 term68 term69",
-        "input": "term00 term01 term02 term03 term04 term05 term06 term07 term08 term09 term10 term11 term12 term13 term14 term15 term16 term17 term18 term19 term20 term21 term22 term23 term24 term25 term26 term27 term28 term29 term30 term31 term32 term33 term34 term35 term36 term37 term38 term39 term40 term41 term42 term43 term44 term45 term46 term47 term48 term49 term50 term51 term52 term53 term54 term55 term56 term57 term58 term59 term60 term61 term62 term63 term64 term65 term66 term67 term68 term69",
-        "match_query": "\"term00\" OR \"term01\" OR \"term02\" OR \"term03\" OR \"term04\" OR \"term05\" OR \"term06\" OR \"term07\" OR \"term08\" OR \"term09\" OR \"term10\" OR \"term11\" OR \"term12\" OR \"term13\" OR \"term14\" OR \"term15\" OR \"term16\" OR \"term17\" OR \"term18\" OR \"term19\" OR \"term20\" OR \"term21\" OR \"term22\" OR \"term23\" OR \"term24\" OR \"term25\" OR \"term26\" OR \"term27\" OR \"term28\" OR \"term29\" OR \"term30\" OR \"term31\" OR \"term32\" OR \"term33\" OR \"term34\" OR \"term35\" OR \"term36\" OR \"term37\" OR \"term38\" OR \"term39\" OR \"term40\" OR \"term41\" OR \"term42\" OR \"term43\" OR \"term44\" OR \"term45\" OR \"term46\" OR \"term47\" OR \"term48\" OR \"term49\" OR \"term50\" OR \"term51\" OR \"term52\" OR \"term53\" OR \"term54\" OR \"term55\" OR \"term56\" OR \"term57\" OR \"term58\" OR \"term59\" OR \"term60\" OR \"term61\" OR \"term62\" OR \"term63\"",
-        "name": "max_query_terms_cap_64"
-      }
+      {"index_text":"","input":"","match_query":null,"name":"empty"},
+      {"index_text":"","input":"   \t\n\r  ","match_query":null,"name":"whitespace_only"},
+      {"index_text":"","input":"   --- ::: *** () [] {}   ","match_query":null,"name":"punctuation_only"},
+      {"index_text":"单","input":"单","match_query":"\"单\"","name":"single_cjk_char"},
+      {"index_text":"检索 检 索","input":"检索","match_query":"\"检索\"","name":"two_cjk_chars"},
+      {"index_text":"记忆 忆检 检索 记 忆 检 索","input":"记忆检索","match_query":"\"记忆\" OR \"忆检\" OR \"检索\"","name":"four_cjk_chars"},
+      {"index_text":"中文 文记 记忆 忆检 检索 中 文 记 忆 检 索","input":"中文记忆检索","match_query":"\"中文\" OR \"文记\" OR \"记忆\" OR \"忆检\" OR \"检索\"","name":"six_cjk_chars"},
+      {"index_text":"中文 中 文 记忆 记 忆 检索 检 索","input":"中文，记忆！检索？","match_query":"\"中文\" OR \"记忆\" OR \"检索\"","name":"cjk_with_punctuation"},
+      {"index_text":"𠀀𠀁 𠀁𠀂 𠀀 𠀁 𠀂","input":"𠀀𠀁𠀂","match_query":"\"𠀀𠀁\" OR \"𠀁𠀂\"","name":"cjk_extension_b_supplementary"},
+      {"index_text":"ひら らが がな なカ カタ タカ カナ ナ漢 漢字 ひ ら が な カ タ カ ナ 漢 字","input":"ひらがなカタカナ漢字","match_query":"\"ひら\" OR \"らが\" OR \"がな\" OR \"なカ\" OR \"カタ\" OR \"タカ\" OR \"カナ\" OR \"ナ漢\" OR \"漢字\"","name":"japanese_hiragana_katakana"},
+      {"index_text":"한글 글검 검색 색테 테스 스트 한 글 검 색 테 스 트","input":"한글검색테스트","match_query":"\"한글\" OR \"글검\" OR \"검색\" OR \"색테\" OR \"테스\" OR \"스트\"","name":"korean_hangul"},
+      {"index_text":"中文 中 文 a 混合 混 合 token 123 日本 本語 語カ カナ 日 本 語 カ ナ","input":"中文A混合token_123日本語カナ","match_query":"\"中文\" OR \"a\" OR \"混合\" OR \"token 123\" OR \"日本\" OR \"本語\" OR \"語カ\" OR \"カナ\"","name":"mixed_cjk_ascii_kana_digits"},
+      {"index_text":"中文 文记 记忆 忆检 检索 中 文 记 忆 检 索 rust cafe snake case token err 42","input":"中文记忆检索 Rust café snake_case_token ERR_42","match_query":"\"中文\" OR \"文记\" OR \"记忆\" OR \"忆检\" OR \"检索\" OR \"rust\" OR \"cafe\" OR \"snake case token\" OR \"err 42\"","name":"mixed_cjk_rust_cafe_snake"},
+      {"index_text":"s19 secret canary external reference","input":"S19_SECRET_CANARY_external_reference","match_query":"\"s19 secret canary external reference\"","name":"snake_case_canary"},
+      {"index_text":"leading double trailing","input":"_leading__double__trailing_","match_query":"\"leading double trailing\"","name":"snake_case_leading_double_trailing"},
+      {"index_text":"","input":"_","match_query":null,"name":"snake_case_single_underscore"},
+      {"index_text":"foo 中文 中 文 bar baz","input":"foo_中文_bar_baz","match_query":"\"foo\" OR \"中文\" OR \"bar baz\"","name":"snake_case_cjk_boundary"},
+      {"index_text":"s19 secret canary external reference path to file rs 42","input":"S19_SECRET_CANARY_external_reference / path/to/file.rs:42","match_query":"\"s19 secret canary external reference\" OR \"path\" OR \"to\" OR \"file\" OR \"rs\" OR \"42\"","name":"path_and_line_number"},
+      {"index_text":"not foo bar quoted a b 检索 检 索","input":"NOT foo:bar \"quoted\" a-b * 检索","match_query":"\"not\" OR \"foo\" OR \"bar\" OR \"quoted\" OR \"a\" OR \"b\" OR \"检索\"","name":"fts5_operators_and_quotes"},
+      {"index_text":"and or not near","input":"AND OR NOT NEAR","match_query":"\"and\" OR \"or\" OR \"not\" OR \"near\"","name":"fts5_boolean_keywords_only"},
+      {"index_text":"say hello and world","input":"say \"hello\" and \"world\"","match_query":"\"say\" OR \"hello\" OR \"and\" OR \"world\"","name":"double_quotes_embedded"},
+      {"index_text":"don t can t quoted","input":"don't can't 'quoted'","match_query":"\"don\" OR \"t\" OR \"can\" OR \"quoted\"","name":"single_quotes_apostrophe"},
+      {"index_text":"v1 2 3 rc1 0xdeadbeef 4294967295","input":"v1.2.3-rc1 0xdeadbeef 4294967295","match_query":"\"v1\" OR \"2\" OR \"3\" OR \"rc1\" OR \"0xdeadbeef\" OR \"4294967295\"","name":"numbers_and_semver"},
+      {"index_text":"12345 67890","input":"12345 67890","match_query":"\"12345\" OR \"67890\"","name":"numbers_pure"},
+      {"index_text":"cafe naive resume uber angstrom lodz zrodla","input":"Café Naïve Résumé Über Ångström Łódź Źródła","match_query":"\"cafe\" OR \"naive\" OR \"resume\" OR \"uber\" OR \"angstrom\" OR \"lodz\" OR \"zrodla\"","name":"latin_diacritics_folding"},
+      {"index_text":"acdeghijklnorstuwyz acdeghijklnorstuwyz","input":"ÀÇĎÈĜĤÌĴĶĹÑÒŔŚŢÙŴÝŹ àçďèĝĥìĵķĺñòŕśţùŵýź","match_query":"\"acdeghijklnorstuwyz\"","name":"latin_extended_all_groups"},
+      {"index_text":"straße istanbul","input":"Straße İSTANBUL","match_query":"\"straße\" OR \"istanbul\"","name":"unicode_case_expansion"},
+      {"index_text":"rust rust rust 检索 检 索 检索 检 索","input":"rust Rust RUST 检索 检索","match_query":"\"rust\" OR \"检索\"","name":"duplicate_terms_dedup"},
+      {"index_text":"hello evertrace v1 2 3 cafe naive","input":"Hello, EverTrace! v1.2_3: café naïve","match_query":"\"hello\" OR \"evertrace\" OR \"v1\" OR \"2 3\" OR \"cafe\" OR \"naive\"","name":"hello_evertrace_mixed"},
+      {"index_text":"第 1 章第 章 第 23 节 v4","input":"第1章第23节v4","match_query":"\"第\" OR \"1\" OR \"章第\" OR \"23\" OR \"节\" OR \"v4\"","name":"cjk_digits_interleaved"},
+      {"index_text":"evertrace 记忆 记 忆 1 due","input":"🚀 EverTrace ✨ 记忆 #1 @due","match_query":"\"evertrace\" OR \"记忆\" OR \"1\" OR \"due\"","name":"emoji_and_symbols"},
+      {"index_text":"term00 term01 term02 term03 term04 term05 term06 term07 term08 term09 term10 term11 term12 term13 term14 term15 term16 term17 term18 term19 term20 term21 term22 term23 term24 term25 term26 term27 term28 term29 term30 term31 term32 term33 term34 term35 term36 term37 term38 term39 term40 term41 term42 term43 term44 term45 term46 term47 term48 term49 term50 term51 term52 term53 term54 term55 term56 term57 term58 term59 term60 term61 term62 term63 term64 term65 term66 term67 term68 term69","input":"term00 term01 term02 term03 term04 term05 term06 term07 term08 term09 term10 term11 term12 term13 term14 term15 term16 term17 term18 term19 term20 term21 term22 term23 term24 term25 term26 term27 term28 term29 term30 term31 term32 term33 term34 term35 term36 term37 term38 term39 term40 term41 term42 term43 term44 term45 term46 term47 term48 term49 term50 term51 term52 term53 term54 term55 term56 term57 term58 term59 term60 term61 term62 term63 term64 term65 term66 term67 term68 term69","match_query":"\"term00\" OR \"term01\" OR \"term02\" OR \"term03\" OR \"term04\" OR \"term05\" OR \"term06\" OR \"term07\" OR \"term08\" OR \"term09\" OR \"term10\" OR \"term11\" OR \"term12\" OR \"term13\" OR \"term14\" OR \"term15\" OR \"term16\" OR \"term17\" OR \"term18\" OR \"term19\" OR \"term20\" OR \"term21\" OR \"term22\" OR \"term23\" OR \"term24\" OR \"term25\" OR \"term26\" OR \"term27\" OR \"term28\" OR \"term29\" OR \"term30\" OR \"term31\" OR \"term32\" OR \"term33\" OR \"term34\" OR \"term35\" OR \"term36\" OR \"term37\" OR \"term38\" OR \"term39\" OR \"term40\" OR \"term41\" OR \"term42\" OR \"term43\" OR \"term44\" OR \"term45\" OR \"term46\" OR \"term47\" OR \"term48\" OR \"term49\" OR \"term50\" OR \"term51\" OR \"term52\" OR \"term53\" OR \"term54\" OR \"term55\" OR \"term56\" OR \"term57\" OR \"term58\" OR \"term59\" OR \"term60\" OR \"term61\" OR \"term62\" OR \"term63\"","name":"max_query_terms_cap_64"}
     ],
     "max_query_terms": 64
   },
   "protect": {
     "detector_cases_from_s04_fixture": [
-      {
-        "archive_mode": "exact",
-        "detector_revision": 2,
-        "expected_redacted": false,
-        "input_hex": "5468697320646f63756d656e742064697363757373657320746f6b656e20616e64207365637265742068616e646c696e6720776974686f75742061737369676e696e6720612063726564656e7469616c2e",
-        "input_utf8": "This document discusses token and secret handling without assigning a credential.",
-        "key_generation": 1,
-        "name": "ordinary_discussion",
-        "protected_hex": "5468697320646f63756d656e742064697363757373657320746f6b656e20616e64207365637265742068616e646c696e6720776974686f75742061737369676e696e6720612063726564656e7469616c2e",
-        "protected_secret_digest_hex": null,
-        "protected_utf8": "This document discusses token and secret handling without assigning a credential.",
-        "raw_length": 81,
-        "redaction_revision": 2,
-        "spans": []
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "expected_redacted": true,
-        "input_hex": "6170695f6b6579203d20225330345f43414e4152595f5345435245545f31323334353622",
-        "input_utf8": "api_key = \"S04_CANARY_SECRET_123456\"",
-        "key_generation": 1,
-        "name": "api_key_assignment",
-        "protected_hex": "6170695f6b6579203d20225b52454441435445445d22",
-        "protected_secret_digest_hex": "80e9c6449ac183797faebfa576d06897d06e6816491d68534c3c2f78ec3f441e",
-        "protected_utf8": "api_key = \"[REDACTED]\"",
-        "raw_length": 36,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 35,
-            "kind": "api_key",
-            "start": 11
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "expected_redacted": true,
-        "input_hex": "417574686f72697a6174696f6e3a20426561726572205330345f43414e4152595f5345435245545f616263646566",
-        "input_utf8": "Authorization: Bearer S04_CANARY_SECRET_abcdef",
-        "key_generation": 1,
-        "name": "bearer_header",
-        "protected_hex": "417574686f72697a6174696f6e3a20426561726572205b52454441435445445d",
-        "protected_secret_digest_hex": "aa8c120fa1846e03349cbd2c72f1170b2b0b0a690a62953dd495c293d2682f7a",
-        "protected_utf8": "Authorization: Bearer [REDACTED]",
-        "raw_length": 46,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 46,
-            "kind": "authorization_bearer",
-            "start": 22
-          }
-        ]
-      }
+      {"archive_mode":"exact","detector_revision":2,"expected_redacted":false,"input_hex":"5468697320646f63756d656e742064697363757373657320746f6b656e20616e64207365637265742068616e646c696e6720776974686f75742061737369676e696e6720612063726564656e7469616c2e","input_utf8":"This document discusses token and secret handling without assigning a credential.","key_generation":1,"name":"ordinary_discussion","protected_hex":"5468697320646f63756d656e742064697363757373657320746f6b656e20616e64207365637265742068616e646c696e6720776974686f75742061737369676e696e6720612063726564656e7469616c2e","protected_secret_digest_hex":null,"protected_utf8":"This document discusses token and secret handling without assigning a credential.","raw_length":81,"redaction_revision":2,"spans":[]},
+      {"archive_mode":"redacted","detector_revision":2,"expected_redacted":true,"input_hex":"6170695f6b6579203d20225330345f43414e4152595f5345435245545f31323334353622","input_utf8":"api_key = \"S04_CANARY_SECRET_123456\"","key_generation":1,"name":"api_key_assignment","protected_hex":"6170695f6b6579203d20225b52454441435445445d22","protected_secret_digest_hex":"80e9c6449ac183797faebfa576d06897d06e6816491d68534c3c2f78ec3f441e","protected_utf8":"api_key = \"[REDACTED]\"","raw_length":36,"redaction_revision":2,"spans":[{"end":35,"kind":"api_key","start":11}]},
+      {"archive_mode":"redacted","detector_revision":2,"expected_redacted":true,"input_hex":"417574686f72697a6174696f6e3a20426561726572205330345f43414e4152595f5345435245545f616263646566","input_utf8":"Authorization: Bearer S04_CANARY_SECRET_abcdef","key_generation":1,"name":"bearer_header","protected_hex":"417574686f72697a6174696f6e3a20426561726572205b52454441435445445d","protected_secret_digest_hex":"aa8c120fa1846e03349cbd2c72f1170b2b0b0a690a62953dd495c293d2682f7a","protected_utf8":"Authorization: Bearer [REDACTED]","raw_length":46,"redaction_revision":2,"spans":[{"end":46,"kind":"authorization_bearer","start":22}]}
     ],
     "detector_revision": 2,
     "device_key_tokens": {
@@ -272,736 +58,60 @@
       }
     },
     "extended_protect_cases": [
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "6170696b65793a616263646566676831323334",
-        "input_utf8": "apikey:abcdefgh1234",
-        "key_generation": 1,
-        "name": "assignment_apikey_no_underscore",
-        "protected_hex": "6170696b65793a5b52454441435445445d",
-        "protected_secret_digest_hex": "b04da5b7ed0d5e35d8d8be1ba3289c359b67cd2a5b73b9f16d9435098b24346e",
-        "protected_utf8": "apikey:[REDACTED]",
-        "raw_length": 19,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 19,
-            "kind": "api_key",
-            "start": 7
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "6163636573735f746f6b656e3d27746f6b5f313233343536373827",
-        "input_utf8": "access_token='tok_12345678'",
-        "key_generation": 1,
-        "name": "assignment_access_token_single_quoted",
-        "protected_hex": "6163636573735f746f6b656e3d275b52454441435445445d27",
-        "protected_secret_digest_hex": "f827733d685122b6eea16e56192db2e86461ee6676dcf9f81afeda252126605b",
-        "protected_utf8": "access_token='[REDACTED]'",
-        "raw_length": 27,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 26,
-            "kind": "token",
-            "start": 14
-          }
-        ]
-      },
-      {
-        "archive_mode": "exact",
-        "detector_revision": 2,
-        "input_hex": "746f6b656e3d31323334353637",
-        "input_utf8": "token=1234567",
-        "key_generation": 1,
-        "name": "assignment_token_short_not_redacted",
-        "protected_hex": "746f6b656e3d31323334353637",
-        "protected_secret_digest_hex": null,
-        "protected_utf8": "token=1234567",
-        "raw_length": 13,
-        "redaction_revision": 2,
-        "spans": []
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "746f6b656e3d3132333435363738",
-        "input_utf8": "token=12345678",
-        "key_generation": 1,
-        "name": "assignment_token_exact_8_redacted",
-        "protected_hex": "746f6b656e3d5b52454441435445445d",
-        "protected_secret_digest_hex": "eb723bbcaf6bdec1616cea1b97d2939943e439322b7741b661ab6decfa398786",
-        "protected_utf8": "token=[REDACTED]",
-        "raw_length": 14,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 14,
-            "kind": "token",
-            "start": 6
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "70617373776f72643d6d795f7365637265745f70773b206e6578743d6f6b",
-        "input_utf8": "password=my_secret_pw; next=ok",
-        "key_generation": 1,
-        "name": "assignment_password_unquoted_semicolon",
-        "protected_hex": "70617373776f72643d5b52454441435445445d3b206e6578743d6f6b",
-        "protected_secret_digest_hex": "1ade11ab0cf290b5fc6bc53ce71a4f3ebb1625d23d3f2306597d247b31a46a38",
-        "protected_utf8": "password=[REDACTED]; next=ok",
-        "raw_length": 30,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 21,
-            "kind": "credential",
-            "start": 9
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "43524544454e5449414c203d2022637265645f76616c75655f3939393922",
-        "input_utf8": "CREDENTIAL = \"cred_value_9999\"",
-        "key_generation": 1,
-        "name": "assignment_credential_case_insensitive",
-        "protected_hex": "43524544454e5449414c203d20225b52454441435445445d22",
-        "protected_secret_digest_hex": "dfda8d6d8457678e01259787a0cbd1d90e66454ce0a3319a37c6ec92360ad470",
-        "protected_utf8": "CREDENTIAL = \"[REDACTED]\"",
-        "raw_length": 30,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 29,
-            "kind": "credential",
-            "start": 14
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7365637265745f6b65793d226162635c22646566673132333422207461696c",
-        "input_utf8": "secret_key=\"abc\\\"defg1234\" tail",
-        "key_generation": 1,
-        "name": "assignment_secret_key_escaped_quote",
-        "protected_hex": "7365637265745f6b65793d225b52454441435445445d22207461696c",
-        "protected_secret_digest_hex": "a06d9e86adc2b2851b860f66195a226395b35f8e635e85b36cc50718b0271aa8",
-        "protected_utf8": "secret_key=\"[REDACTED]\" tail",
-        "raw_length": 31,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 25,
-            "kind": "credential",
-            "start": 12
-          }
-        ]
-      },
-      {
-        "archive_mode": "exact",
-        "detector_revision": 2,
-        "input_hex": "6d795f6170695f6b65793d616263646566676831323334206170695f6b65795f69643d616263646566676831323334",
-        "input_utf8": "my_api_key=abcdefgh1234 api_key_id=abcdefgh1234",
-        "key_generation": 1,
-        "name": "assignment_word_boundary_rejected",
-        "protected_hex": "6d795f6170695f6b65793d616263646566676831323334206170695f6b65795f69643d616263646566676831323334",
-        "protected_secret_digest_hex": null,
-        "protected_utf8": "my_api_key=abcdefgh1234 api_key_id=abcdefgh1234",
-        "raw_length": 47,
-        "redaction_revision": 2,
-        "spans": []
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "226170695f6b6579223a20227365637265745f76616c75655f3132333422",
-        "input_utf8": "\"api_key\": \"secret_value_1234\"",
-        "key_generation": 1,
-        "name": "assignment_quoted_key_shell",
-        "protected_hex": "226170695f6b6579223a20225b52454441435445445d22",
-        "protected_secret_digest_hex": "55342eeed4a589115eab8fa548c2c2ff2c21c3236291eace1af35573eca43c0d",
-        "protected_utf8": "\"api_key\": \"[REDACTED]\"",
-        "raw_length": 30,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 29,
-            "kind": "api_key",
-            "start": 12
-          }
-        ]
-      },
-      {
-        "archive_mode": "exact",
-        "detector_revision": 2,
-        "input_hex": "417574686f72697a6174696f6e3a204265617265722031323334353637",
-        "input_utf8": "Authorization: Bearer 1234567",
-        "key_generation": 1,
-        "name": "bearer_short_not_redacted",
-        "protected_hex": "417574686f72697a6174696f6e3a204265617265722031323334353637",
-        "protected_secret_digest_hex": null,
-        "protected_utf8": "Authorization: Bearer 1234567",
-        "raw_length": 29,
-        "redaction_revision": 2,
-        "spans": []
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "617574686f72697a6174696f6e3a2022626561726572207365637265745f6265617265725f393922",
-        "input_utf8": "authorization: \"bearer secret_bearer_99\"",
-        "key_generation": 1,
-        "name": "bearer_case_insensitive_quoted",
-        "protected_hex": "617574686f72697a6174696f6e3a2022626561726572205b52454441435445445d22",
-        "protected_secret_digest_hex": "ffda008a8ee7451431703e6b6eedaf56c208199f3f0f98dc3b772040651f206e",
-        "protected_utf8": "authorization: \"bearer [REDACTED]\"",
-        "raw_length": 40,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 39,
-            "kind": "authorization_bearer",
-            "start": 23
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "6170695f6b65793d616263646566676820417574686f72697a6174696f6e3a2042656172657220746f6b656e3d696a6b6c6d6e6f702070617373776f72643d7172737475767778",
-        "input_utf8": "api_key=abcdefgh Authorization: Bearer token=ijklmnop password=qrstuvwx",
-        "key_generation": 1,
-        "name": "overlap_priority_bearer_and_assignments",
-        "protected_hex": "6170695f6b65793d5b52454441435445445d20417574686f72697a6174696f6e3a20426561726572205b52454441435445445d2070617373776f72643d5b52454441435445445d",
-        "protected_secret_digest_hex": "ca61ec2b8eac526e2c041a998245e199f65db45bb99610fb87e131275ad5ce86",
-        "protected_utf8": "api_key=[REDACTED] Authorization: Bearer [REDACTED] password=[REDACTED]",
-        "raw_length": 71,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 16,
-            "kind": "api_key",
-            "start": 8
-          },
-          {
-            "end": 53,
-            "kind": "authorization_bearer",
-            "start": 39
-          },
-          {
-            "end": 71,
-            "kind": "credential",
-            "start": 63
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "2d2d2d2d2d424547494e205253412050524956415445204b45592d2d2d2d2d0a6170695f6b65793d61626364656667680a2d2d2d2d2d454e44205253412050524956415445204b45592d2d2d2d2d",
-        "input_utf8": "-----BEGIN RSA PRIVATE KEY-----\napi_key=abcdefgh\n-----END RSA PRIVATE KEY-----",
-        "key_generation": 1,
-        "name": "overlap_priority_pem_over_inner_assignment",
-        "protected_hex": "5b52454441435445445d",
-        "protected_secret_digest_hex": "1b2374b114cb01b676735094377ae63124e0ccd3375e426fdcac560018ea58d0",
-        "protected_utf8": "[REDACTED]",
-        "raw_length": 78,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 78,
-            "kind": "pem_private_key",
-            "start": 0
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "6265666f72650a2d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d0a4d494945765149424144414e42673d3d0a2d2d2d2d2d454e442050524956415445204b45592d2d2d2d2d0a6166746572",
-        "input_utf8": "before\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg==\n-----END PRIVATE KEY-----\nafter",
-        "key_generation": 1,
-        "name": "pem_pkcs8_with_surrounding_text",
-        "protected_hex": "6265666f72650a5b52454441435445445d0a6166746572",
-        "protected_secret_digest_hex": "afa1c62fd7ac45cc7ae21fea62cbae387851bb4eb82db9cfddc9d0f229bbe28b",
-        "protected_utf8": "before\n[REDACTED]\nafter",
-        "raw_length": 83,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 77,
-            "kind": "pem_private_key",
-            "start": 7
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b226170695f6b6579223a227365637265745f6a736f6e5f31323334222c226f6b223a2268656c6c6f227d",
-        "input_utf8": "{\"api_key\":\"secret_json_1234\",\"ok\":\"hello\"}",
-        "key_generation": 1,
-        "name": "json_key_api_key_string",
-        "protected_hex": "7b226170695f6b6579223a225b52454441435445445d222c226f6b223a2268656c6c6f227d",
-        "protected_secret_digest_hex": "c52687477bf1c3819fc73304a9b0987729e1b095ba3017d02307d1e3c533725d",
-        "protected_utf8": "{\"api_key\":\"[REDACTED]\",\"ok\":\"hello\"}",
-        "raw_length": 43,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 29,
-            "kind": "api_key",
-            "start": 11
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b22417574686f72697a6174696f6e223a22426561726572206a736f6e5f6265617265725f746f6b656e5f3939227d",
-        "input_utf8": "{\"Authorization\":\"Bearer json_bearer_token_99\"}",
-        "key_generation": 1,
-        "name": "json_key_authorization_bearer",
-        "protected_hex": "7b22417574686f72697a6174696f6e223a225b52454441435445445d227d",
-        "protected_secret_digest_hex": "4d9e2ba9c2800a2342557ba5bdc485d5140186337935fa8e826be770249c03c2",
-        "protected_utf8": "{\"Authorization\":\"[REDACTED]\"}",
-        "raw_length": 47,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 46,
-            "kind": "authorization_bearer",
-            "start": 17
-          }
-        ]
-      },
-      {
-        "archive_mode": "exact",
-        "detector_revision": 2,
-        "input_hex": "7b22417574686f72697a6174696f6e223a2242617369632064584e6c636a707759584e7a227d",
-        "input_utf8": "{\"Authorization\":\"Basic dXNlcjpwYXNz\"}",
-        "key_generation": 1,
-        "name": "json_key_authorization_basic_not_redacted",
-        "protected_hex": "7b22417574686f72697a6174696f6e223a2242617369632064584e6c636a707759584e7a227d",
-        "protected_secret_digest_hex": null,
-        "protected_utf8": "{\"Authorization\":\"Basic dXNlcjpwYXNz\"}",
-        "raw_length": 38,
-        "redaction_revision": 2,
-        "spans": []
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b22746f6b656e223a313233343536373839307d",
-        "input_utf8": "{\"token\":1234567890}",
-        "key_generation": 1,
-        "name": "json_key_numeric_token_value",
-        "protected_hex": "7b22746f6b656e223a225b52454441435445445d227d",
-        "protected_secret_digest_hex": "d9c6584d96df68dd91bc3104e75070328ba6e1100618c34f8662853721ab96fe",
-        "protected_utf8": "{\"token\":\"[REDACTED]\"}",
-        "raw_length": 20,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 19,
-            "kind": "token",
-            "start": 9
-          }
-        ]
-      },
-      {
-        "archive_mode": "exact",
-        "detector_revision": 2,
-        "input_hex": "7b226170695f6b6579223a2273686f72743737227d",
-        "input_utf8": "{\"api_key\":\"short77\"}",
-        "key_generation": 1,
-        "name": "json_key_short_value_not_redacted",
-        "protected_hex": "7b226170695f6b6579223a2273686f72743737227d",
-        "protected_secret_digest_hex": null,
-        "protected_utf8": "{\"api_key\":\"short77\"}",
-        "raw_length": 21,
-        "redaction_revision": 2,
-        "spans": []
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b225c753030363170695f6b6579223a22657363617065645f6b65795f7365637265745f31227d",
-        "input_utf8": "{\"\\u0061pi_key\":\"escaped_key_secret_1\"}",
-        "key_generation": 1,
-        "name": "json_unicode_escape_in_key",
-        "protected_hex": "7b225c753030363170695f6b6579223a225b52454441435445445d227d",
-        "protected_secret_digest_hex": "f0fcd9b6efd8c1f066ab62a67b3a00fe9a4cc6081c9d8893a4bab4eee5348588",
-        "protected_utf8": "{\"\\u0061pi_key\":\"[REDACTED]\"}",
-        "raw_length": 39,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 38,
-            "kind": "api_key",
-            "start": 16
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b226d7367223a226170695f6b65793d5c7530303733656372657431323334227d",
-        "input_utf8": "{\"msg\":\"api_key=\\u0073ecret1234\"}",
-        "key_generation": 1,
-        "name": "json_unicode_escape_ascii_in_secret",
-        "protected_hex": "7b226d7367223a226170695f6b65793d5b52454441435445445d227d",
-        "protected_secret_digest_hex": "df99e94439b323e6e7f47336c175a9ed07b00f4f33a9e406eff4f629a93e9c1b",
-        "protected_utf8": "{\"msg\":\"api_key=[REDACTED]\"}",
-        "raw_length": 33,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 31,
-            "kind": "api_key",
-            "start": 16
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b226d7367223a226361665c7530306539206170695f6b65793d73656372657431323334353620656e64227d",
-        "input_utf8": "{\"msg\":\"caf\\u00e9 api_key=secret123456 end\"}",
-        "key_generation": 1,
-        "name": "json_unicode_escape_2byte_latin_before_secret",
-        "protected_hex": "7b226d7367223a226361665c7530306539206170695f6b65793d5b52454441435445445d20656e64227d",
-        "protected_secret_digest_hex": "cb47a93c91fd711415339e874806c354709b037a77f2ae5cfcc459a11b150796",
-        "protected_utf8": "{\"msg\":\"caf\\u00e9 api_key=[REDACTED] end\"}",
-        "raw_length": 44,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 38,
-            "kind": "api_key",
-            "start": 26
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b226d7367223a22707265666978205c75346532645c7536353837206170695f6b65793d73656372657431323334353620737566666978227d",
-        "input_utf8": "{\"msg\":\"prefix \\u4e2d\\u6587 api_key=secret123456 suffix\"}",
-        "key_generation": 1,
-        "name": "json_unicode_escape_3byte_cjk_before_secret",
-        "protected_hex": "7b226d7367223a22707265666978205c75346532645c7536353837206170695f6b65793d5b52454441435445445d20737566666978227d",
-        "protected_secret_digest_hex": "d7d03e696c2fd2b239321b35c4efa3beda0645afa009d188c93e8c8ef8b3cb70",
-        "protected_utf8": "{\"msg\":\"prefix \\u4e2d\\u6587 api_key=[REDACTED] suffix\"}",
-        "raw_length": 57,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 48,
-            "kind": "api_key",
-            "start": 36
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b226d7367223a226c696e65315c6e6170695f6b65793d7365637265743132333435365c6e6c696e6533227d",
-        "input_utf8": "{\"msg\":\"line1\\napi_key=secret123456\\nline3\"}",
-        "key_generation": 1,
-        "name": "json_unicode_escape_newline_boundary",
-        "protected_hex": "7b226d7367223a226c696e65315c6e6170695f6b65793d5b52454441435445445d5c6e6c696e6533227d",
-        "protected_secret_digest_hex": "a1be4e0613cc547633417c7a88db81a540df300cd299c8ec2e0b796f54a3eee0",
-        "protected_utf8": "{\"msg\":\"line1\\napi_key=[REDACTED]\\nline3\"}",
-        "raw_length": 44,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 35,
-            "kind": "api_key",
-            "start": 23
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b226d7367223a22656d6f6a69205c75643833645c7564653030206170695f6b65793d73656372657431323334353620656e64227d",
-        "input_utf8": "{\"msg\":\"emoji \\ud83d\\ude00 api_key=secret123456 end\"}",
-        "key_generation": 1,
-        "name": "json_surrogate_pair_emoji_before_secret",
-        "protected_hex": "7b226d7367223a22656d6f6a69205c75643833645c7564653030206170695f6b65793d5b52454441435445445d20656e64227d",
-        "protected_secret_digest_hex": "84eade50c3a8330b5bd222c87c985c3cc4634e6b7ac1d88cc6c314849e246c1a",
-        "protected_utf8": "{\"msg\":\"emoji \\ud83d\\ude00 api_key=[REDACTED] end\"}",
-        "raw_length": 53,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 47,
-            "kind": "api_key",
-            "start": 35
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b226d7367223a226c61756e6368205c75643833645c756465383020417574686f72697a6174696f6e3a2042656172657220746f6b656e313233343536373820646f6e65227d",
-        "input_utf8": "{\"msg\":\"launch \\ud83d\\ude80 Authorization: Bearer token12345678 done\"}",
-        "key_generation": 1,
-        "name": "json_surrogate_pair_rocket_before_bearer",
-        "protected_hex": "7b226d7367223a226c61756e6368205c75643833645c756465383020417574686f72697a6174696f6e3a20426561726572205b52454441435445445d20646f6e65227d",
-        "protected_secret_digest_hex": "50be12273d9e2ac733ea65fa012a71d8a24c3748afef62617b486b999e1ed7da",
-        "protected_utf8": "{\"msg\":\"launch \\ud83d\\ude80 Authorization: Bearer [REDACTED] done\"}",
-        "raw_length": 70,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 63,
-            "kind": "authorization_bearer",
-            "start": 50
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b226d7367223a22e4b8ade69687f09f9a80206170695f6b65793d73656372657431323334353620656e64227d",
-        "input_utf8": "{\"msg\":\"中文🚀 api_key=secret123456 end\"}",
-        "key_generation": 1,
-        "name": "json_raw_utf8_cjk_emoji_before_secret",
-        "protected_hex": "7b226d7367223a22e4b8ade69687f09f9a80206170695f6b65793d5b52454441435445445d20656e64227d",
-        "protected_secret_digest_hex": "58136e231f4aa5cc7bd7293677369ef72e5edba6aa59986d734da637d7ff2e88",
-        "protected_utf8": "{\"msg\":\"中文🚀 api_key=[REDACTED] end\"}",
-        "raw_length": 45,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 39,
-            "kind": "api_key",
-            "start": 27
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "5b7b226e6573746564223a7b2270617373776f7264223a226e65737465645f70617373776f72645f313233222c226e6f7465223a22746f6b656e3d696e6c696e655f746f6b5f39393939227d7d5d",
-        "input_utf8": "[{\"nested\":{\"password\":\"nested_password_123\",\"note\":\"token=inline_tok_9999\"}}]",
-        "key_generation": 1,
-        "name": "json_nested_array_and_object",
-        "protected_hex": "5b7b226e6573746564223a7b2270617373776f7264223a225b52454441435445445d222c226e6f7465223a22746f6b656e3d5b52454441435445445d227d7d5d",
-        "protected_secret_digest_hex": "a9709627aaba3845be9283ae16dd363a36505a9e91a11a1d2d5a2750aa6eea38",
-        "protected_utf8": "[{\"nested\":{\"password\":\"[REDACTED]\",\"note\":\"token=[REDACTED]\"}}]",
-        "raw_length": 78,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 44,
-            "kind": "credential",
-            "start": 23
-          },
-          {
-            "end": 74,
-            "kind": "token",
-            "start": 59
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b2262726f6b656e223a206170695f6b65793d736563726574313233343536",
-        "input_utf8": "{\"broken\": api_key=secret123456",
-        "key_generation": 1,
-        "name": "json_malformed_fallback_to_text",
-        "protected_hex": "7b2262726f6b656e223a206170695f6b65793d5b52454441435445445d",
-        "protected_secret_digest_hex": "86c827823616759b3ea46532326b02e7dc100026cd1d3ddc1093b52ca1ac6da5",
-        "protected_utf8": "{\"broken\": api_key=[REDACTED]",
-        "raw_length": 31,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 31,
-            "kind": "api_key",
-            "start": 19
-          }
-        ]
-      }
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"6170696b65793a616263646566676831323334","input_utf8":"apikey:abcdefgh1234","key_generation":1,"name":"assignment_apikey_no_underscore","protected_hex":"6170696b65793a5b52454441435445445d","protected_secret_digest_hex":"b04da5b7ed0d5e35d8d8be1ba3289c359b67cd2a5b73b9f16d9435098b24346e","protected_utf8":"apikey:[REDACTED]","raw_length":19,"redaction_revision":2,"spans":[{"end":19,"kind":"api_key","start":7}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"6163636573735f746f6b656e3d27746f6b5f313233343536373827","input_utf8":"access_token='tok_12345678'","key_generation":1,"name":"assignment_access_token_single_quoted","protected_hex":"6163636573735f746f6b656e3d275b52454441435445445d27","protected_secret_digest_hex":"f827733d685122b6eea16e56192db2e86461ee6676dcf9f81afeda252126605b","protected_utf8":"access_token='[REDACTED]'","raw_length":27,"redaction_revision":2,"spans":[{"end":26,"kind":"token","start":14}]},
+      {"archive_mode":"exact","detector_revision":2,"input_hex":"746f6b656e3d31323334353637","input_utf8":"token=1234567","key_generation":1,"name":"assignment_token_short_not_redacted","protected_hex":"746f6b656e3d31323334353637","protected_secret_digest_hex":null,"protected_utf8":"token=1234567","raw_length":13,"redaction_revision":2,"spans":[]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"746f6b656e3d3132333435363738","input_utf8":"token=12345678","key_generation":1,"name":"assignment_token_exact_8_redacted","protected_hex":"746f6b656e3d5b52454441435445445d","protected_secret_digest_hex":"eb723bbcaf6bdec1616cea1b97d2939943e439322b7741b661ab6decfa398786","protected_utf8":"token=[REDACTED]","raw_length":14,"redaction_revision":2,"spans":[{"end":14,"kind":"token","start":6}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"70617373776f72643d6d795f7365637265745f70773b206e6578743d6f6b","input_utf8":"password=my_secret_pw; next=ok","key_generation":1,"name":"assignment_password_unquoted_semicolon","protected_hex":"70617373776f72643d5b52454441435445445d3b206e6578743d6f6b","protected_secret_digest_hex":"1ade11ab0cf290b5fc6bc53ce71a4f3ebb1625d23d3f2306597d247b31a46a38","protected_utf8":"password=[REDACTED]; next=ok","raw_length":30,"redaction_revision":2,"spans":[{"end":21,"kind":"credential","start":9}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"43524544454e5449414c203d2022637265645f76616c75655f3939393922","input_utf8":"CREDENTIAL = \"cred_value_9999\"","key_generation":1,"name":"assignment_credential_case_insensitive","protected_hex":"43524544454e5449414c203d20225b52454441435445445d22","protected_secret_digest_hex":"dfda8d6d8457678e01259787a0cbd1d90e66454ce0a3319a37c6ec92360ad470","protected_utf8":"CREDENTIAL = \"[REDACTED]\"","raw_length":30,"redaction_revision":2,"spans":[{"end":29,"kind":"credential","start":14}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7365637265745f6b65793d226162635c22646566673132333422207461696c","input_utf8":"secret_key=\"abc\\\"defg1234\" tail","key_generation":1,"name":"assignment_secret_key_escaped_quote","protected_hex":"7365637265745f6b65793d225b52454441435445445d22207461696c","protected_secret_digest_hex":"a06d9e86adc2b2851b860f66195a226395b35f8e635e85b36cc50718b0271aa8","protected_utf8":"secret_key=\"[REDACTED]\" tail","raw_length":31,"redaction_revision":2,"spans":[{"end":25,"kind":"credential","start":12}]},
+      {"archive_mode":"exact","detector_revision":2,"input_hex":"6d795f6170695f6b65793d616263646566676831323334206170695f6b65795f69643d616263646566676831323334","input_utf8":"my_api_key=abcdefgh1234 api_key_id=abcdefgh1234","key_generation":1,"name":"assignment_word_boundary_rejected","protected_hex":"6d795f6170695f6b65793d616263646566676831323334206170695f6b65795f69643d616263646566676831323334","protected_secret_digest_hex":null,"protected_utf8":"my_api_key=abcdefgh1234 api_key_id=abcdefgh1234","raw_length":47,"redaction_revision":2,"spans":[]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"226170695f6b6579223a20227365637265745f76616c75655f3132333422","input_utf8":"\"api_key\": \"secret_value_1234\"","key_generation":1,"name":"assignment_quoted_key_shell","protected_hex":"226170695f6b6579223a20225b52454441435445445d22","protected_secret_digest_hex":"55342eeed4a589115eab8fa548c2c2ff2c21c3236291eace1af35573eca43c0d","protected_utf8":"\"api_key\": \"[REDACTED]\"","raw_length":30,"redaction_revision":2,"spans":[{"end":29,"kind":"api_key","start":12}]},
+      {"archive_mode":"exact","detector_revision":2,"input_hex":"417574686f72697a6174696f6e3a204265617265722031323334353637","input_utf8":"Authorization: Bearer 1234567","key_generation":1,"name":"bearer_short_not_redacted","protected_hex":"417574686f72697a6174696f6e3a204265617265722031323334353637","protected_secret_digest_hex":null,"protected_utf8":"Authorization: Bearer 1234567","raw_length":29,"redaction_revision":2,"spans":[]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"617574686f72697a6174696f6e3a2022626561726572207365637265745f6265617265725f393922","input_utf8":"authorization: \"bearer secret_bearer_99\"","key_generation":1,"name":"bearer_case_insensitive_quoted","protected_hex":"617574686f72697a6174696f6e3a2022626561726572205b52454441435445445d22","protected_secret_digest_hex":"ffda008a8ee7451431703e6b6eedaf56c208199f3f0f98dc3b772040651f206e","protected_utf8":"authorization: \"bearer [REDACTED]\"","raw_length":40,"redaction_revision":2,"spans":[{"end":39,"kind":"authorization_bearer","start":23}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"6170695f6b65793d616263646566676820417574686f72697a6174696f6e3a2042656172657220746f6b656e3d696a6b6c6d6e6f702070617373776f72643d7172737475767778","input_utf8":"api_key=abcdefgh Authorization: Bearer token=ijklmnop password=qrstuvwx","key_generation":1,"name":"overlap_priority_bearer_and_assignments","protected_hex":"6170695f6b65793d5b52454441435445445d20417574686f72697a6174696f6e3a20426561726572205b52454441435445445d2070617373776f72643d5b52454441435445445d","protected_secret_digest_hex":"ca61ec2b8eac526e2c041a998245e199f65db45bb99610fb87e131275ad5ce86","protected_utf8":"api_key=[REDACTED] Authorization: Bearer [REDACTED] password=[REDACTED]","raw_length":71,"redaction_revision":2,"spans":[{"end":16,"kind":"api_key","start":8},{"end":53,"kind":"authorization_bearer","start":39},{"end":71,"kind":"credential","start":63}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"2d2d2d2d2d424547494e205253412050524956415445204b45592d2d2d2d2d0a6170695f6b65793d61626364656667680a2d2d2d2d2d454e44205253412050524956415445204b45592d2d2d2d2d","input_utf8":"-----BEGIN RSA PRIVATE KEY-----\napi_key=abcdefgh\n-----END RSA PRIVATE KEY-----","key_generation":1,"name":"overlap_priority_pem_over_inner_assignment","protected_hex":"5b52454441435445445d","protected_secret_digest_hex":"1b2374b114cb01b676735094377ae63124e0ccd3375e426fdcac560018ea58d0","protected_utf8":"[REDACTED]","raw_length":78,"redaction_revision":2,"spans":[{"end":78,"kind":"pem_private_key","start":0}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"6265666f72650a2d2d2d2d2d424547494e2050524956415445204b45592d2d2d2d2d0a4d494945765149424144414e42673d3d0a2d2d2d2d2d454e442050524956415445204b45592d2d2d2d2d0a6166746572","input_utf8":"before\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg==\n-----END PRIVATE KEY-----\nafter","key_generation":1,"name":"pem_pkcs8_with_surrounding_text","protected_hex":"6265666f72650a5b52454441435445445d0a6166746572","protected_secret_digest_hex":"afa1c62fd7ac45cc7ae21fea62cbae387851bb4eb82db9cfddc9d0f229bbe28b","protected_utf8":"before\n[REDACTED]\nafter","raw_length":83,"redaction_revision":2,"spans":[{"end":77,"kind":"pem_private_key","start":7}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b226170695f6b6579223a227365637265745f6a736f6e5f31323334222c226f6b223a2268656c6c6f227d","input_utf8":"{\"api_key\":\"secret_json_1234\",\"ok\":\"hello\"}","key_generation":1,"name":"json_key_api_key_string","protected_hex":"7b226170695f6b6579223a225b52454441435445445d222c226f6b223a2268656c6c6f227d","protected_secret_digest_hex":"c52687477bf1c3819fc73304a9b0987729e1b095ba3017d02307d1e3c533725d","protected_utf8":"{\"api_key\":\"[REDACTED]\",\"ok\":\"hello\"}","raw_length":43,"redaction_revision":2,"spans":[{"end":29,"kind":"api_key","start":11}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b22417574686f72697a6174696f6e223a22426561726572206a736f6e5f6265617265725f746f6b656e5f3939227d","input_utf8":"{\"Authorization\":\"Bearer json_bearer_token_99\"}","key_generation":1,"name":"json_key_authorization_bearer","protected_hex":"7b22417574686f72697a6174696f6e223a225b52454441435445445d227d","protected_secret_digest_hex":"4d9e2ba9c2800a2342557ba5bdc485d5140186337935fa8e826be770249c03c2","protected_utf8":"{\"Authorization\":\"[REDACTED]\"}","raw_length":47,"redaction_revision":2,"spans":[{"end":46,"kind":"authorization_bearer","start":17}]},
+      {"archive_mode":"exact","detector_revision":2,"input_hex":"7b22417574686f72697a6174696f6e223a2242617369632064584e6c636a707759584e7a227d","input_utf8":"{\"Authorization\":\"Basic dXNlcjpwYXNz\"}","key_generation":1,"name":"json_key_authorization_basic_not_redacted","protected_hex":"7b22417574686f72697a6174696f6e223a2242617369632064584e6c636a707759584e7a227d","protected_secret_digest_hex":null,"protected_utf8":"{\"Authorization\":\"Basic dXNlcjpwYXNz\"}","raw_length":38,"redaction_revision":2,"spans":[]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b22746f6b656e223a313233343536373839307d","input_utf8":"{\"token\":1234567890}","key_generation":1,"name":"json_key_numeric_token_value","protected_hex":"7b22746f6b656e223a225b52454441435445445d227d","protected_secret_digest_hex":"d9c6584d96df68dd91bc3104e75070328ba6e1100618c34f8662853721ab96fe","protected_utf8":"{\"token\":\"[REDACTED]\"}","raw_length":20,"redaction_revision":2,"spans":[{"end":19,"kind":"token","start":9}]},
+      {"archive_mode":"exact","detector_revision":2,"input_hex":"7b226170695f6b6579223a2273686f72743737227d","input_utf8":"{\"api_key\":\"short77\"}","key_generation":1,"name":"json_key_short_value_not_redacted","protected_hex":"7b226170695f6b6579223a2273686f72743737227d","protected_secret_digest_hex":null,"protected_utf8":"{\"api_key\":\"short77\"}","raw_length":21,"redaction_revision":2,"spans":[]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b225c753030363170695f6b6579223a22657363617065645f6b65795f7365637265745f31227d","input_utf8":"{\"\\u0061pi_key\":\"escaped_key_secret_1\"}","key_generation":1,"name":"json_unicode_escape_in_key","protected_hex":"7b225c753030363170695f6b6579223a225b52454441435445445d227d","protected_secret_digest_hex":"f0fcd9b6efd8c1f066ab62a67b3a00fe9a4cc6081c9d8893a4bab4eee5348588","protected_utf8":"{\"\\u0061pi_key\":\"[REDACTED]\"}","raw_length":39,"redaction_revision":2,"spans":[{"end":38,"kind":"api_key","start":16}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b226d7367223a226170695f6b65793d5c7530303733656372657431323334227d","input_utf8":"{\"msg\":\"api_key=\\u0073ecret1234\"}","key_generation":1,"name":"json_unicode_escape_ascii_in_secret","protected_hex":"7b226d7367223a226170695f6b65793d5b52454441435445445d227d","protected_secret_digest_hex":"df99e94439b323e6e7f47336c175a9ed07b00f4f33a9e406eff4f629a93e9c1b","protected_utf8":"{\"msg\":\"api_key=[REDACTED]\"}","raw_length":33,"redaction_revision":2,"spans":[{"end":31,"kind":"api_key","start":16}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b226d7367223a226361665c7530306539206170695f6b65793d73656372657431323334353620656e64227d","input_utf8":"{\"msg\":\"caf\\u00e9 api_key=secret123456 end\"}","key_generation":1,"name":"json_unicode_escape_2byte_latin_before_secret","protected_hex":"7b226d7367223a226361665c7530306539206170695f6b65793d5b52454441435445445d20656e64227d","protected_secret_digest_hex":"cb47a93c91fd711415339e874806c354709b037a77f2ae5cfcc459a11b150796","protected_utf8":"{\"msg\":\"caf\\u00e9 api_key=[REDACTED] end\"}","raw_length":44,"redaction_revision":2,"spans":[{"end":38,"kind":"api_key","start":26}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b226d7367223a22707265666978205c75346532645c7536353837206170695f6b65793d73656372657431323334353620737566666978227d","input_utf8":"{\"msg\":\"prefix \\u4e2d\\u6587 api_key=secret123456 suffix\"}","key_generation":1,"name":"json_unicode_escape_3byte_cjk_before_secret","protected_hex":"7b226d7367223a22707265666978205c75346532645c7536353837206170695f6b65793d5b52454441435445445d20737566666978227d","protected_secret_digest_hex":"d7d03e696c2fd2b239321b35c4efa3beda0645afa009d188c93e8c8ef8b3cb70","protected_utf8":"{\"msg\":\"prefix \\u4e2d\\u6587 api_key=[REDACTED] suffix\"}","raw_length":57,"redaction_revision":2,"spans":[{"end":48,"kind":"api_key","start":36}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b226d7367223a226c696e65315c6e6170695f6b65793d7365637265743132333435365c6e6c696e6533227d","input_utf8":"{\"msg\":\"line1\\napi_key=secret123456\\nline3\"}","key_generation":1,"name":"json_unicode_escape_newline_boundary","protected_hex":"7b226d7367223a226c696e65315c6e6170695f6b65793d5b52454441435445445d5c6e6c696e6533227d","protected_secret_digest_hex":"a1be4e0613cc547633417c7a88db81a540df300cd299c8ec2e0b796f54a3eee0","protected_utf8":"{\"msg\":\"line1\\napi_key=[REDACTED]\\nline3\"}","raw_length":44,"redaction_revision":2,"spans":[{"end":35,"kind":"api_key","start":23}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b226d7367223a22656d6f6a69205c75643833645c7564653030206170695f6b65793d73656372657431323334353620656e64227d","input_utf8":"{\"msg\":\"emoji \\ud83d\\ude00 api_key=secret123456 end\"}","key_generation":1,"name":"json_surrogate_pair_emoji_before_secret","protected_hex":"7b226d7367223a22656d6f6a69205c75643833645c7564653030206170695f6b65793d5b52454441435445445d20656e64227d","protected_secret_digest_hex":"84eade50c3a8330b5bd222c87c985c3cc4634e6b7ac1d88cc6c314849e246c1a","protected_utf8":"{\"msg\":\"emoji \\ud83d\\ude00 api_key=[REDACTED] end\"}","raw_length":53,"redaction_revision":2,"spans":[{"end":47,"kind":"api_key","start":35}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b226d7367223a226c61756e6368205c75643833645c756465383020417574686f72697a6174696f6e3a2042656172657220746f6b656e313233343536373820646f6e65227d","input_utf8":"{\"msg\":\"launch \\ud83d\\ude80 Authorization: Bearer token12345678 done\"}","key_generation":1,"name":"json_surrogate_pair_rocket_before_bearer","protected_hex":"7b226d7367223a226c61756e6368205c75643833645c756465383020417574686f72697a6174696f6e3a20426561726572205b52454441435445445d20646f6e65227d","protected_secret_digest_hex":"50be12273d9e2ac733ea65fa012a71d8a24c3748afef62617b486b999e1ed7da","protected_utf8":"{\"msg\":\"launch \\ud83d\\ude80 Authorization: Bearer [REDACTED] done\"}","raw_length":70,"redaction_revision":2,"spans":[{"end":63,"kind":"authorization_bearer","start":50}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b226d7367223a22e4b8ade69687f09f9a80206170695f6b65793d73656372657431323334353620656e64227d","input_utf8":"{\"msg\":\"中文🚀 api_key=secret123456 end\"}","key_generation":1,"name":"json_raw_utf8_cjk_emoji_before_secret","protected_hex":"7b226d7367223a22e4b8ade69687f09f9a80206170695f6b65793d5b52454441435445445d20656e64227d","protected_secret_digest_hex":"58136e231f4aa5cc7bd7293677369ef72e5edba6aa59986d734da637d7ff2e88","protected_utf8":"{\"msg\":\"中文🚀 api_key=[REDACTED] end\"}","raw_length":45,"redaction_revision":2,"spans":[{"end":39,"kind":"api_key","start":27}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"5b7b226e6573746564223a7b2270617373776f7264223a226e65737465645f70617373776f72645f313233222c226e6f7465223a22746f6b656e3d696e6c696e655f746f6b5f39393939227d7d5d","input_utf8":"[{\"nested\":{\"password\":\"nested_password_123\",\"note\":\"token=inline_tok_9999\"}}]","key_generation":1,"name":"json_nested_array_and_object","protected_hex":"5b7b226e6573746564223a7b2270617373776f7264223a225b52454441435445445d222c226e6f7465223a22746f6b656e3d5b52454441435445445d227d7d5d","protected_secret_digest_hex":"a9709627aaba3845be9283ae16dd363a36505a9e91a11a1d2d5a2750aa6eea38","protected_utf8":"[{\"nested\":{\"password\":\"[REDACTED]\",\"note\":\"token=[REDACTED]\"}}]","raw_length":78,"redaction_revision":2,"spans":[{"end":44,"kind":"credential","start":23},{"end":74,"kind":"token","start":59}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b2262726f6b656e223a206170695f6b65793d736563726574313233343536","input_utf8":"{\"broken\": api_key=secret123456","key_generation":1,"name":"json_malformed_fallback_to_text","protected_hex":"7b2262726f6b656e223a206170695f6b65793d5b52454441435445445d","protected_secret_digest_hex":"86c827823616759b3ea46532326b02e7dc100026cd1d3ddc1093b52ca1ac6da5","protected_utf8":"{\"broken\": api_key=[REDACTED]","raw_length":31,"redaction_revision":2,"spans":[{"end":31,"kind":"api_key","start":19}]}
     ],
     "max_metadata_title_bytes": 256,
     "max_metadata_title_chars": 120,
     "non_utf8_protect_cases": [
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "707265666978ff20746f6b656e3d616263646566676820737566666978",
-        "key_generation": 1,
-        "name": "non_utf8_prefix_ff_token",
-        "protected_hex": "707265666978ff20746f6b656e3d5b52454441435445445d20737566666978",
-        "protected_secret_digest_hex": "4879922800cedd7d2a2d51bbc2c3263c52902126e77bf271fc7fd865efab1733",
-        "raw_length": 29,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 22,
-            "kind": "token",
-            "start": 14
-          }
-        ]
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "feff206170695f6b65793d3132333435363738208081",
-        "key_generation": 1,
-        "name": "non_utf8_bom_invalid_api_key",
-        "protected_hex": "feff206170695f6b65793d5b52454441435445445d208081",
-        "protected_secret_digest_hex": "2d92b57008fe46a48f095d3c43ed81787e3469b31d91d5b930505e0553ea7cb6",
-        "raw_length": 22,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 19,
-            "kind": "api_key",
-            "start": 11
-          }
-        ]
-      },
-      {
-        "archive_mode": "exact",
-        "detector_revision": 2,
-        "input_hex": "80816f7264696e617279ff6279746573",
-        "key_generation": 1,
-        "name": "non_utf8_no_secret_exact",
-        "protected_hex": "80816f7264696e617279ff6279746573",
-        "protected_secret_digest_hex": null,
-        "raw_length": 16,
-        "redaction_revision": 2,
-        "spans": []
-      },
-      {
-        "archive_mode": "redacted",
-        "detector_revision": 2,
-        "input_hex": "7b226b223a22ff22206170695f6b65793d7365637265743939393939397d",
-        "key_generation": 1,
-        "name": "non_utf8_invalid_json_prefix",
-        "protected_hex": "7b226b223a22ff22206170695f6b65793d5b52454441435445445d",
-        "protected_secret_digest_hex": "c58cbe217a7508f807e7220ba6637f7e058ce3f4544ab424d303532b6ef69c4f",
-        "raw_length": 30,
-        "redaction_revision": 2,
-        "spans": [
-          {
-            "end": 30,
-            "kind": "api_key",
-            "start": 17
-          }
-        ]
-      }
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"707265666978ff20746f6b656e3d616263646566676820737566666978","key_generation":1,"name":"non_utf8_prefix_ff_token","protected_hex":"707265666978ff20746f6b656e3d5b52454441435445445d20737566666978","protected_secret_digest_hex":"4879922800cedd7d2a2d51bbc2c3263c52902126e77bf271fc7fd865efab1733","raw_length":29,"redaction_revision":2,"spans":[{"end":22,"kind":"token","start":14}]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"feff206170695f6b65793d3132333435363738208081","key_generation":1,"name":"non_utf8_bom_invalid_api_key","protected_hex":"feff206170695f6b65793d5b52454441435445445d208081","protected_secret_digest_hex":"2d92b57008fe46a48f095d3c43ed81787e3469b31d91d5b930505e0553ea7cb6","raw_length":22,"redaction_revision":2,"spans":[{"end":19,"kind":"api_key","start":11}]},
+      {"archive_mode":"exact","detector_revision":2,"input_hex":"80816f7264696e617279ff6279746573","key_generation":1,"name":"non_utf8_no_secret_exact","protected_hex":"80816f7264696e617279ff6279746573","protected_secret_digest_hex":null,"raw_length":16,"redaction_revision":2,"spans":[]},
+      {"archive_mode":"redacted","detector_revision":2,"input_hex":"7b226b223a22ff22206170695f6b65793d7365637265743939393939397d","key_generation":1,"name":"non_utf8_invalid_json_prefix","protected_hex":"7b226b223a22ff22206170695f6b65793d5b52454441435445445d","protected_secret_digest_hex":"c58cbe217a7508f807e7220ba6637f7e058ce3f4544ab424d303532b6ef69c4f","raw_length":30,"redaction_revision":2,"spans":[{"end":30,"kind":"api_key","start":17}]}
     ],
     "redaction_revision": 2,
     "redaction_token": "[REDACTED]",
     "sanitize_metadata_title_cases": [
-      {
-        "input": "",
-        "name": "empty",
-        "output": null,
-        "output_byte_len": null,
-        "output_char_len": null
-      },
-      {
-        "input": "   \n\t\r\u0000\u0007  ",
-        "name": "whitespace_and_controls_only",
-        "output": null,
-        "output_byte_len": null,
-        "output_char_len": null
-      },
-      {
-        "input": "  EverTrace Go v2 Migration  ",
-        "name": "simple_trimmed",
-        "output": "EverTrace Go v2 Migration",
-        "output_byte_len": 25,
-        "output_char_len": 25
-      },
-      {
-        "input": "Fix\tlogin\r\n\u0007flow   now",
-        "name": "collapse_tabs_newlines_controls",
-        "output": "Fix login flow now",
-        "output_byte_len": 18,
-        "output_char_len": 18
-      },
-      {
-        "input": "Fix\tlogin\napi_key=sk-supersecret1234567890\nok",
-        "name": "redact_secret_in_title",
-        "output": "Fix login api_key=[REDACTED] ok",
-        "output_byte_len": 31,
-        "output_char_len": 31
-      },
-      {
-        "input": "Debug Authorization: Bearer tok_super_secret_99 header",
-        "name": "redact_bearer_in_title",
-        "output": "Debug Authorization: Bearer [REDACTED] header",
-        "output_byte_len": 45,
-        "output_char_len": 45
-      },
-      {
-        "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "name": "exact_120_ascii_not_truncated",
-        "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "output_byte_len": 120,
-        "output_char_len": 120
-      },
-      {
-        "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabc",
-        "name": "over_120_ascii_truncated_ellipsis",
-        "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…",
-        "output_byte_len": 122,
-        "output_char_len": 120
-      },
-      {
-        "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   xyz",
-        "name": "over_120_trailing_space_trimmed_before_ellipsis",
-        "output": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…",
-        "output_byte_len": 121,
-        "output_char_len": 119
-      },
-      {
-        "input": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
-        "name": "exact_255_bytes_cjk_not_truncated",
-        "output": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
-        "output_byte_len": 255,
-        "output_char_len": 85
-      },
-      {
-        "input": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中",
-        "name": "over_256_bytes_cjk_truncated_utf8_boundary",
-        "output": "中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中…",
-        "output_byte_len": 255,
-        "output_char_len": 85
-      },
-      {
-        "input": "中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试",
-        "name": "long_cjk_repeated",
-        "output": "中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话…",
-        "output_byte_len": 255,
-        "output_char_len": 85
-      },
-      {
-        "input": "🚀 中文调试\tpassword=super_secret_pw_123\n完成",
-        "name": "mixed_emoji_cjk_secret",
-        "output": "🚀 中文调试 password=[REDACTED] 完成",
-        "output_byte_len": 44,
-        "output_char_len": 29
-      }
+      {"input":"","name":"empty","output":null,"output_byte_len":null,"output_char_len":null},
+      {"input":"   \n\t\r\u0000\u0007  ","name":"whitespace_and_controls_only","output":null,"output_byte_len":null,"output_char_len":null},
+      {"input":"  EverTrace Go v2 Migration  ","name":"simple_trimmed","output":"EverTrace Go v2 Migration","output_byte_len":25,"output_char_len":25},
+      {"input":"Fix\tlogin\r\n\u0007flow   now","name":"collapse_tabs_newlines_controls","output":"Fix login flow now","output_byte_len":18,"output_char_len":18},
+      {"input":"Fix\tlogin\napi_key=sk-supersecret1234567890\nok","name":"redact_secret_in_title","output":"Fix login api_key=[REDACTED] ok","output_byte_len":31,"output_char_len":31},
+      {"input":"Debug Authorization: Bearer tok_super_secret_99 header","name":"redact_bearer_in_title","output":"Debug Authorization: Bearer [REDACTED] header","output_byte_len":45,"output_char_len":45},
+      {"input":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","name":"exact_120_ascii_not_truncated","output":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","output_byte_len":120,"output_char_len":120},
+      {"input":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabc","name":"over_120_ascii_truncated_ellipsis","output":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…","output_byte_len":122,"output_char_len":120},
+      {"input":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa   xyz","name":"over_120_trailing_space_trimmed_before_ellipsis","output":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa…","output_byte_len":121,"output_char_len":119},
+      {"input":"中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中","name":"exact_255_bytes_cjk_not_truncated","output":"中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中","output_byte_len":255,"output_char_len":85},
+      {"input":"中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中","name":"over_256_bytes_cjk_truncated_utf8_boundary","output":"中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中中…","output_byte_len":255,"output_char_len":85},
+      {"input":"中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试","name":"long_cjk_repeated","output":"中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话标题测试中文会话…","output_byte_len":255,"output_char_len":85},
+      {"input":"🚀 中文调试\tpassword=super_secret_pw_123\n完成","name":"mixed_emoji_cjk_secret","output":"🚀 中文调试 password=[REDACTED] 完成","output_byte_len":44,"output_char_len":29}
     ],
     "test_device_key": {
       "generation": 1,

@@ -1102,7 +1102,7 @@ func TestEndToEndStdioFlushAndBrokenPipe(t *testing.T) {
 				if cmd.Kind != ipc.CommandMcpCall || cmd.McpCall == nil {
 					return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected cmd")
 				}
-				outcome, err := env.svc.HandleMcpCall(hctx, "uds-"+string(rune('0'+cc.ConnID)), reqID, *cmd.McpCall, cc.PeerCred)
+				outcome, err := env.svc.HandleMcpCall(hctx, "uds-"+string(rune('0'+cc.ConnID)), reqID, *cmd.McpCall)
 				if err != nil {
 					return ipc.Response{}, err
 				}

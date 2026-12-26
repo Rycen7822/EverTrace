@@ -119,16 +119,9 @@ func loadBlockedScopesAndSessionsInto(r store.Reader, snap *repoSnapshot) error 
 	snap.RepoBlocked = gate.Purged ||
 		(gate.Repository != nil && (gate.Repository.UserDisabled || gate.Repository.TrustRevoked))
 
-	if err := sqlite.ForEach(conn, `SELECT repository_id FROM scope_purges`, func(stmt *sqlite3.Stmt) error {
-		if rid, parseErr := model.ParseRepositoryID(stmt.ColumnText(0)); parseErr == nil {
-			snap.BlockedRepos[rid] = struct{}{}
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-
 	if err := sqlite.ForEach(conn, `
+		SELECT repository_id FROM scope_purges
+		UNION
 		SELECT repository_id FROM repositories WHERE user_disabled = 1 OR trust_revoked = 1
 	`, func(stmt *sqlite3.Stmt) error {
 		if rid, parseErr := model.ParseRepositoryID(stmt.ColumnText(0)); parseErr == nil {

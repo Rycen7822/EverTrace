@@ -180,41 +180,17 @@
             </div>
             <p class="muted">
               {{- if .WiringVerified}}
-                已检测到本地集成配置，可随时运行检测以确认上报通道正常。
+                已检测到本地集成配置。
               {{- else}}
-                尚未在客户端完成本地集成配置；完成配置后即可运行连接检测。
+                尚未在客户端完成本地集成配置。
               {{- end}}
             </p>
           </div>
-          <div class="system-item-action">
-            <button
-              type="button"
-              class="button"
-              data-run-host-check="{{.HostID}}"
-              {{- if not .WiringVerified}} disabled title="需先在客户端完成本地集成配置"{{end}}
-            >
-              检测连接
-            </button>
-          </div>
         </div>
         {{- else}}
-        <p class="system-inline-note">暂无可检测的本地客户端集成。</p>
+        <p class="system-inline-note">暂无本地客户端集成。</p>
         {{- end}}
       </div>
-
-      {{- with .Metrics.HostDiagnostic}}
-      <p class="system-inline-note{{if .IsOK}} system-inline-note-ok{{end}}" id="host-check-status" role="status">
-        {{- if .SimulatedLocalSmoke}}最近模拟冒烟（非实际宿主投递）{{else}}最近检测{{end}}：{{.StatusLabel}} ·
-        本地通道{{if .NativeOK}}已验证{{else}}未观测{{end}} ·
-        MCP 响应{{if .McpOK}}已验证{{else}}未观测{{end}}
-        {{- if .HasCaptureOK}} · 采集回执{{if .CaptureOK}}已入库{{else}}未观测{{end}}{{end -}}
-        {{- if .SimulatedLocalSmoke}}（实际宿主触发需在新 Antigravity 会话中验证）{{end}}
-      </p>
-      {{- else}}
-      <p class="system-inline-note" id="host-check-status" role="status">
-        本次启动后尚未运行连接检测。检测仅验证本地上报链路，不会触发付费模型调用。
-      </p>
-      {{- end}}
     </section>
   </div>
 
@@ -250,18 +226,10 @@
                 type="button"
                 class="button{{if and (not .ReadAllowed) (not .Purged)}} button-primary{{end}}"
                 data-repo-access="enable"
-                {{- if or .Purged .ReadAllowed (not .Worktrees)}} disabled{{end}}
-                {{- if and .ReadAllowed (not .Purged)}} title="该项目已允许读取；如需更新文件清单请点击「重新扫描」"{{end}}
+                {{- if or .Purged .ReadAllowed}} disabled{{end}}
+                {{- if and .ReadAllowed (not .Purged)}} title="该项目已允许读取"{{end}}
               >
-                启用并扫描
-              </button>
-              <button
-                type="button"
-                class="button"
-                data-repo-access="rescan"
-                {{- if or .Purged (not .Worktrees)}} disabled{{end}}
-              >
-                重新扫描
+                启用读取
               </button>
               <button
                 type="button"
@@ -275,8 +243,8 @@
           </div>
 
           <div class="system-repo-controls">
-            <label class="inline-field">目标分支
-              <select data-repo-worktree aria-label="目标分支">
+            <label class="inline-field">工作树
+              <select data-repo-worktree aria-label="工作树">
                 {{- range .Worktrees}}
                 <option value="{{.WorktreeID}}"{{if not .HasPath}} disabled{{end}}>
                   {{.DisplayLabel}}
@@ -285,16 +253,8 @@
               </select>
             </label>
             <details class="system-inline-details">
-              <summary>快照选择与清空数据</summary>
+              <summary>清空数据</summary>
               <div class="system-inline-details-body">
-                <label class="inline-field">文件清单快照（可选）
-                  <select data-repo-inventory aria-label="文件清单快照">
-                    <option value="">自动选择最新</option>
-                    {{- range .LatestInventoryRefs}}
-                    <option value="{{.JobID}}">{{shortRef .JobID}} (rev {{.RepositoryRevision}})</option>
-                    {{- end}}
-                  </select>
-                </label>
                 <button
                   type="button"
                   class="button button-danger"
@@ -317,7 +277,7 @@
         <h3>还没有已登记的本地项目</h3>
         <p>
           通过已接入的 AI 客户端在代码仓库中对话，或使用命令行登记项目目录后，项目会出现在这里。
-          届时你可以单独管理读取权限、触发重新扫描，或安全清空单个项目的记忆数据。
+          届时你可以单独管理读取权限，或安全清空单个项目的记忆数据。
         </p>
       </div>
       {{- end}}

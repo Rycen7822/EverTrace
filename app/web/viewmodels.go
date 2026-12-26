@@ -909,17 +909,6 @@ type SystemMetricsView struct {
 	BackupCount        int64
 	BackupSizeLabel    string
 	RepoCount          int
-	HostDiagnostic     *HostDiagnosticView
-}
-
-type HostDiagnosticView struct {
-	StatusLabel         string
-	IsOK                bool
-	NativeOK            bool
-	McpOK               bool
-	HasCaptureOK        bool
-	CaptureOK           bool
-	SimulatedLocalSmoke bool
 }
 
 type SystemTableView struct {
@@ -949,24 +938,18 @@ type RegisteredHostView struct {
 }
 
 type SystemRepositoryView struct {
-	RepositoryID        string
-	RepositoryRevision  uint64
-	DisplayName         string
-	Purged              bool
-	ReadAllowed         bool
-	Worktrees           []SystemWorktreeView
-	LatestInventoryRefs []SystemInventoryRefView
+	RepositoryID       string
+	RepositoryRevision uint64
+	DisplayName        string
+	Purged             bool
+	ReadAllowed        bool
+	Worktrees          []SystemWorktreeView
 }
 
 type SystemWorktreeView struct {
 	WorktreeID   string
 	DisplayLabel string
 	HasPath      bool
-}
-
-type SystemInventoryRefView struct {
-	JobID              string
-	RepositoryRevision uint64
 }
 
 type SystemConfigDocView struct {

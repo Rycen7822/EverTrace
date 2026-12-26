@@ -38,7 +38,6 @@ type Scheduler struct {
 	distill    *distill.Service
 	catalog    importer.CatalogSyncer
 	importer   importer.SessionImporter
-	inventory  importer.InventoryScanner
 
 	coreAutoHandler CoreAutoHandler
 	barrier         *MaintenanceBarrier
@@ -104,7 +103,6 @@ func New(opts Options) (*Scheduler, error) {
 		distill:         opts.Distill,
 		catalog:         opts.Catalog,
 		importer:        opts.Importer,
-		inventory:       opts.Inventory,
 		coreAutoHandler: opts.CoreAutoHandler,
 		barrier:         barrier,
 		maintHooks:      opts.MaintenanceHooks,
@@ -599,7 +597,7 @@ func (s *Scheduler) planLLMJobs(
 	}
 
 	if segJobs, err := segment.PlanJobs(
-		ctx, s.store, nil, cfg, s.quota, cfgHash, nowUS, PerLaneLimit, cfg.Llm.Enabled && s.llmClient != nil, nil,
+		ctx, s.store, cfg, s.quota, cfgHash, nowUS, PerLaneLimit, cfg.Llm.Enabled && s.llmClient != nil,
 	); err == nil {
 		planned = append(planned, segJobs...)
 	}
@@ -761,21 +759,6 @@ func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, cfg con
 	case JobKindQuiescedBackupVer:
 		return s.executeQuiescedBackupVerifyJob(ctx, job)
 
-	case JobKindCapabilityInventory:
-		return s.executeCapabilityInventory(ctx, job, nowUS)
-
-	case JobKindRepoScopePurge:
-		if _, err := s.store.PurgeRepository(ctx, store.PurgeRepositoryRequest{
-			RepositoryID: job.TargetRevision,
-			PurgeJobID:   job.JobID,
-			RecordedAtUS: nowUS,
-		}); err != nil {
-			_ = s.FinishJob(ctx, job, "failed", "source_unavailable", nil, s.clock.NowUS())
-			return Progress{Retryable: true}, nil
-		}
-		_ = s.FinishJob(ctx, job, "succeeded", "completed", nil, s.clock.NowUS())
-		return Progress{Completed: 1}, nil
-
 	default:
 		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, nil
@@ -819,75 +802,6 @@ func (s *Scheduler) executeCoreAutomaticJob(ctx context.Context, job store.Job, 
 	}
 	_ = s.finishJobWithRef(ctx, job, outcome, reason, &ref, nil, finishNowUS)
 	return Progress{Completed: 1}, nil
-}
-
-func (s *Scheduler) executeCapabilityInventory(
-	ctx context.Context,
-	job store.Job,
-	nowUS int64,
-) (Progress, error) {
-	if s.inventory == nil {
-		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
-		return Progress{Completed: 1}, nil
-	}
-	runner, ok := s.inventory.(importer.InventoryJobRunner)
-	if !ok {
-		_ = s.FinishJob(ctx, job, "failed", "unsupported", nil, s.clock.NowUS())
-		return Progress{Completed: 1}, nil
-	}
-
-	res, err := runner.RunInventoryJob(ctx, job)
-	finishNowUS := s.clock.NowUS()
-	if finishNowUS < nowUS {
-		finishNowUS = nowUS
-	}
-	if err == nil {
-		ref := res.SnapshotID
-		if ref == "" {
-			ref = job.JobID
-		}
-		_ = s.finishJobWithRef(ctx, job, "succeeded", "completed", &ref, nil, finishNowUS)
-		return Progress{Completed: 1}, nil
-	}
-
-	if errors.Is(err, importer.ErrInventoryLeaseLost) {
-		return Progress{Retryable: true}, nil
-	}
-	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-		return Progress{Retryable: true}, nil
-	}
-	if errors.Is(err, importer.ErrStaleFrontier) || errors.Is(err, importer.ErrBusy) {
-		if job.Attempt >= MaxLLMAttempts {
-			_ = s.FinishJob(ctx, job, "failed", "source_unavailable", nil, finishNowUS)
-			return Progress{Completed: 1}, nil
-		}
-		backoff := satAddI64(finishNowUS, RetryDelay.Microseconds())
-		_ = s.requeueLeasedJob(ctx, job, &backoff, finishNowUS)
-		return Progress{Retryable: true}, nil
-	}
-
-	reason := mapInventoryFailureReason(err)
-	_ = s.FinishJob(ctx, job, "failed", reason, nil, finishNowUS)
-	return Progress{Completed: 1}, nil
-}
-
-func mapInventoryFailureReason(err error) string {
-	switch {
-	case errors.Is(err, importer.ErrInventoryRevoked):
-		return "revoked"
-	case errors.Is(err, importer.ErrInventoryStale):
-		return "stale_generation"
-	case errors.Is(err, importer.ErrBudget), errors.Is(err, context.DeadlineExceeded):
-		return "budget_exhausted"
-	case errors.Is(err, importer.ErrChanged):
-		return "source_replaced"
-	case errors.Is(err, importer.ErrCorrupt), errors.Is(err, store.ErrStoreCorrupt):
-		return "integrity_failure"
-	case errors.Is(err, importer.ErrInvalidCommand), errors.Is(err, importer.ErrUnsupported):
-		return "unsupported"
-	default:
-		return "source_unavailable"
-	}
 }
 
 func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time.Time, error) {
@@ -938,7 +852,7 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 			}
 		}
 		if cfg.Dreaming.IdleEnabled && cfg.Dreaming.MaxLlmTasksPerRun != 0 && cooldown == 0 {
-			if delay, ok, qErr := segment.NextQuietWakeDelay(rx, nil, cfg.Segmentation, cfgHash, nowUS); qErr == nil && ok {
+			if delay, ok, qErr := segment.NextQuietWakeDelay(rx, cfg.Segmentation, cfgHash, nowUS); qErr == nil && ok {
 				minTime(now.Add(delay))
 			}
 		}
@@ -962,17 +876,6 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 			minTime(now.Add(time.Duration(rem) * time.Microsecond))
 		}
 		if job.BackoffUntilUS == nil || *job.BackoffUntilUS <= nowUS {
-			continue
-		}
-		isCapture := job.Kind == JobKindPhysicalNormalization
-		if isCapture && (job.State == "queued" || (job.State == "failed" && job.ConfigHash == cfgHash)) {
-			rem := *job.BackoffUntilUS - nowUS
-			minTime(now.Add(time.Duration(rem) * time.Microsecond))
-			continue
-		}
-		if job.Kind == JobKindCapabilityInventory && job.State == "queued" {
-			rem := *job.BackoffUntilUS - nowUS
-			minTime(now.Add(time.Duration(rem) * time.Microsecond))
 			continue
 		}
 		if cooldown == 0 && IsSynthesisLLMJobKind(job.Kind) {

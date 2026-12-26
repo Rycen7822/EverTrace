@@ -16,10 +16,9 @@ import (
 )
 
 type HardFilter struct {
-	ReadableRefs               map[string]struct{}
+	Unsatisfiable              bool
 	ConditionLiterals          []string
 	ExcludedIdentifiers        []string
-	ObjectKind                 string
 	RequestedObjectKind        string
 	StateRevisions             map[string]struct{}
 	TaskID                     string
@@ -28,9 +27,7 @@ type HardFilter struct {
 	BoundRepositoryID          string
 	BoundWorktreeID            string
 	InheritedGlobalConstraints map[string]struct{}
-	SourceKind                 string
 	SourceRole                 string
-	SourceRoles                []string
 	ContentTrust               string
 	CaptureCompleteness        string
 	Authority                  string
@@ -58,10 +55,7 @@ type HardFilter struct {
 
 func (f HardFilter) ToVectorScopeFilter() vector.ScopeFilter {
 	var kinds []string
-	if f.ObjectKind != "" {
-		kinds = append(kinds, f.ObjectKind)
-	}
-	if f.RequestedObjectKind != "" && f.RequestedObjectKind != f.ObjectKind {
+	if f.RequestedObjectKind != "" {
 		kinds = append(kinds, f.RequestedObjectKind)
 	}
 	return vector.ScopeFilter{
@@ -83,19 +77,8 @@ const searchDocSelectCols = `
 `
 
 func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiable bool) {
-	if f.ReadableRefs != nil {
-		if len(f.ReadableRefs) == 0 {
-			return nil, nil, false
-		}
-		refs := sortedSetKeys(f.ReadableRefs)
-		ph := sqlite.Placeholders(len(refs))
-		conds = append(conds, `(s.candidate_id IN (`+ph+`) OR s.source_ref IN (`+ph+`))`)
-		for _, id := range refs {
-			args = append(args, id)
-		}
-		for _, id := range refs {
-			args = append(args, id)
-		}
+	if f.Unsatisfiable {
+		return nil, nil, false
 	}
 
 	if f.StateRevisions != nil {
@@ -109,10 +92,6 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 		}
 	}
 
-	if f.ObjectKind != "" {
-		conds = append(conds, `s.object_kind = ?`)
-		args = append(args, f.ObjectKind)
-	}
 	if f.RequestedObjectKind != "" {
 		conds = append(conds, `s.object_kind = ?`)
 		args = append(args, f.RequestedObjectKind)
@@ -173,7 +152,6 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 	}
 
 	for _, kv := range [][2]string{
-		{"s.source_kind", f.SourceKind},
 		{"s.source_role", f.SourceRole},
 		{"s.content_trust", f.ContentTrust},
 		{"s.capture_completeness", f.CaptureCompleteness},
@@ -183,13 +161,6 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 		if kv[1] != "" {
 			conds = append(conds, kv[0]+` = ?`)
 			args = append(args, kv[1])
-		}
-	}
-
-	if len(f.SourceRoles) > 0 {
-		conds = append(conds, `s.source_role IN (`+sqlite.Placeholders(len(f.SourceRoles))+`)`)
-		for _, r := range f.SourceRoles {
-			args = append(args, r)
 		}
 	}
 

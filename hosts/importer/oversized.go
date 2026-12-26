@@ -10,19 +10,6 @@ import (
 	"evertrace/storage/store"
 )
 
-type ImportRangeKind uint8
-
-const (
-	RangeWhole ImportRangeKind = iota
-	RangeProspectiveSuffix
-	RangeHistoricalPrefix
-)
-
-type OversizedScanKey struct {
-	SessionKey string
-	RangeKind  ImportRangeKind
-}
-
 type OversizedScanState struct {
 	SourceInstanceID string
 	SourceRevision   string
@@ -61,14 +48,14 @@ const (
 )
 
 type OversizedScanTracker struct {
-	active     map[OversizedScanKey]OversizedScanState
-	waitingEOF map[OversizedScanKey]OversizedScanState
+	active     map[string]OversizedScanState
+	waitingEOF map[string]OversizedScanState
 }
 
 func NewOversizedScanTracker() *OversizedScanTracker {
 	return &OversizedScanTracker{
-		active:     make(map[OversizedScanKey]OversizedScanState),
-		waitingEOF: make(map[OversizedScanKey]OversizedScanState),
+		active:     make(map[string]OversizedScanState),
+		waitingEOF: make(map[string]OversizedScanState),
 	}
 }
 
@@ -81,39 +68,29 @@ func (t *OversizedScanTracker) WaitingEOFCount() int {
 }
 
 func (t *OversizedScanTracker) IsSessionActive(sessionKey string) bool {
-	for k := range t.active {
-		if k.SessionKey == sessionKey {
-			return true
-		}
-	}
-	return false
+	_, ok := t.active[sessionKey]
+	return ok
 }
 
 func (t *OversizedScanTracker) IsSessionWaitingAtEOF(sessionKey string) bool {
-	for k := range t.active {
-		if k.SessionKey == sessionKey {
-			return false
-		}
+	if _, ok := t.active[sessionKey]; ok {
+		return false
 	}
-	for k := range t.waitingEOF {
-		if k.SessionKey == sessionKey {
-			return true
-		}
-	}
-	return false
+	_, ok := t.waitingEOF[sessionKey]
+	return ok
 }
 
 func (t *OversizedScanTracker) EOFCandidates() []struct {
-	Key   OversizedScanKey
+	Key   string
 	State OversizedScanState
 } {
 	out := make([]struct {
-		Key   OversizedScanKey
+		Key   string
 		State OversizedScanState
 	}, 0, len(t.waitingEOF))
 	for k, st := range t.waitingEOF {
 		out = append(out, struct {
-			Key   OversizedScanKey
+			Key   string
 			State OversizedScanState
 		}{Key: k, State: st})
 	}
@@ -121,7 +98,7 @@ func (t *OversizedScanTracker) EOFCandidates() []struct {
 }
 
 func (t *OversizedScanTracker) IsWaitingAtEOF(
-	key OversizedScanKey,
+	key string,
 	sess store.Session,
 	id security.FileIdentity,
 	offset int64,
@@ -139,7 +116,7 @@ func (t *OversizedScanTracker) IsWaitingAtEOF(
 }
 
 func (t *OversizedScanTracker) LookupMatchingCandidate(
-	key OversizedScanKey,
+	key string,
 	sess store.Session,
 	offset int64,
 	rangeEnd int64,
@@ -167,7 +144,7 @@ func (t *OversizedScanTracker) LookupMatchingCandidate(
 	return OversizedScanState{}, false, false
 }
 
-func (t *OversizedScanTracker) SaveActive(key OversizedScanKey, st OversizedScanState, capacity int) bool {
+func (t *OversizedScanTracker) SaveActive(key string, st OversizedScanState, capacity int) bool {
 	delete(t.waitingEOF, key)
 	if capacity <= 0 {
 		capacity = 8
@@ -179,7 +156,7 @@ func (t *OversizedScanTracker) SaveActive(key OversizedScanKey, st OversizedScan
 	return true
 }
 
-func (t *OversizedScanTracker) SaveEOF(key OversizedScanKey, st OversizedScanState) {
+func (t *OversizedScanTracker) SaveEOF(key string, st OversizedScanState) {
 	delete(t.active, key)
 	evictOldestIfFull(t.waitingEOF, MaxEOFOversizedScans, key, func(v OversizedScanState) time.Time {
 		return v.TouchedAt
@@ -187,7 +164,7 @@ func (t *OversizedScanTracker) SaveEOF(key OversizedScanKey, st OversizedScanSta
 	t.waitingEOF[key] = st
 }
 
-func (t *OversizedScanTracker) RemoveFrom(key OversizedScanKey, fromEOF bool) {
+func (t *OversizedScanTracker) RemoveFrom(key string, fromEOF bool) {
 	if fromEOF {
 		delete(t.waitingEOF, key)
 	} else {
@@ -195,22 +172,14 @@ func (t *OversizedScanTracker) RemoveFrom(key OversizedScanKey, fromEOF bool) {
 	}
 }
 
-func (t *OversizedScanTracker) Remove(key OversizedScanKey) {
+func (t *OversizedScanTracker) Remove(key string) {
 	delete(t.active, key)
 	delete(t.waitingEOF, key)
 }
 
 func (t *OversizedScanTracker) ClearSession(sessionKey string) {
-	for k := range t.active {
-		if k.SessionKey == sessionKey {
-			delete(t.active, k)
-		}
-	}
-	for k := range t.waitingEOF {
-		if k.SessionKey == sessionKey {
-			delete(t.waitingEOF, k)
-		}
-	}
+	delete(t.active, sessionKey)
+	delete(t.waitingEOF, sessionKey)
 }
 
 func TailAnchorSlice(b []byte) []byte {

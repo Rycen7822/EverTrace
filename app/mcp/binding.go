@@ -30,7 +30,6 @@ type ScopeMechanism uint8
 
 const (
 	ScopeExactClaim ScopeMechanism = iota + 1
-	ScopeConnectionScoped
 	ScopeCwdOnly
 	ScopeExplicit
 )
@@ -39,8 +38,6 @@ func (m ScopeMechanism) String() string {
 	switch m {
 	case ScopeExactClaim:
 		return "exact_claim"
-	case ScopeConnectionScoped:
-		return "connection_scoped"
 	case ScopeCwdOnly:
 		return "cwd_only"
 	case ScopeExplicit:
@@ -69,13 +66,10 @@ type BindingGrant struct {
 }
 
 type ObservedHostReport struct {
-	HostKind           string
-	ObservedRoots      repo.ObservedTrustRoots
-	Home               string
-	ConfigRoot         string
-	Cwd                string
-	Profile            string
-	SelectionsObserved bool
+	HostKind      string
+	ObservedRoots repo.ObservedTrustRoots
+	Home          string
+	ConfigRoot    string
 }
 
 func (r *ObservedHostReport) HasTrustRoots() bool {
@@ -175,14 +169,6 @@ func NewBindingAuthority(deviceKey *security.DeviceKey, opts ...BindingOption) (
 		}
 	}
 	return a, nil
-}
-
-func LoadBindingAuthorityFromKeyDir(keyDir string, opts ...BindingOption) (*BindingAuthority, error) {
-	key, err := security.NewDeviceKeyStore(keyDir).Load()
-	if err != nil {
-		return nil, ErrScopeUnresolved
-	}
-	return NewBindingAuthority(key, opts...)
 }
 
 func (a *BindingAuthority) Issue(issue BindingIssue) (BindingGrant, error) {
@@ -350,16 +336,6 @@ func (a *BindingAuthority) PinClientCwd(connectionID, clientCwd string) error {
 		expiresAt: now.Add(ClientCwdTTL),
 	}
 	return nil
-}
-
-func (a *BindingAuthority) ActiveClaimCount() int {
-	if a == nil {
-		return 0
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.cleanLocked(a.clock())
-	return len(a.claims)
 }
 
 func (a *BindingAuthority) cleanLocked(now time.Time) {

@@ -132,11 +132,8 @@ func (e *TestEnv) WriteConfig(t testing.TB, extraTOML string) string {
 }
 
 type SnapshotOptions struct {
-	Generation                 uint64
-	RecoveryGate               wire.RecoveryGateMode
-	RecoveryAdapterManifestID  string
-	RecoveryPreflightTimeoutMs uint32
-	ConfigHashByte             byte
+	Generation     uint64
+	ConfigHashByte byte
 }
 
 func (e *TestEnv) PublishSnapshot(t testing.TB, opts SnapshotOptions) *wire.RuntimeSnapshot {
@@ -144,14 +141,6 @@ func (e *TestEnv) PublishSnapshot(t testing.TB, opts SnapshotOptions) *wire.Runt
 	gen := opts.Generation
 	if gen == 0 {
 		gen = 1
-	}
-	timeoutMs := opts.RecoveryPreflightTimeoutMs
-	if timeoutMs == 0 {
-		timeoutMs = 1_000
-	}
-	recManifest := opts.RecoveryAdapterManifestID
-	if opts.RecoveryGate == wire.RecoveryGateActive && recManifest == "" {
-		recManifest = "native-hook-v1-generation-1"
 	}
 	hashByte := opts.ConfigHashByte
 	if hashByte == 0 {
@@ -162,26 +151,7 @@ func (e *TestEnv) PublishSnapshot(t testing.TB, opts SnapshotOptions) *wire.Runt
 		cfgHash[i] = hashByte
 	}
 
-	snap, err := wire.ForDataDir(
-		e.DataDir,
-		gen,
-		wire.SpoolLimits{
-			HighWatermarkBytes: 256 * 1024,
-			LowWatermarkBytes:  64 * 1024,
-			MaxMainFiles:       8,
-			EmergencySlots:     2,
-		},
-		wire.RecoverySnapshotSettings{
-			Gate:                   opts.RecoveryGate,
-			PreflightTimeoutMs:     timeoutMs,
-			EffectiveConfigHash:    cfgHash,
-			AdapterManifestID:      recManifest,
-			ClassifierRevision:     1,
-			MaxBundleBytes:         4 << 20,
-			MaxUntrackedFileBytes:  1 << 20,
-			MaxUntrackedTotalBytes: 2 << 20,
-		},
-	)
+	snap, err := wire.ForDataDir(e.DataDir, gen, cfgHash)
 	if err != nil {
 		t.Fatalf("testkit.PublishSnapshot: ForDataDir: %v", err)
 	}

@@ -47,12 +47,6 @@ type ExternalRecord struct {
 	HasLifecycle        bool
 	IsWeakSessionImport bool
 
-	ToolCallID      string
-	ToolName        string
-	ToolNamespace   string
-	ExecutionLaneID string
-	EpisodeID       *string
-
 	RepositoryID *string
 	WorktreeID   *string
 	TaskID       *string
@@ -74,7 +68,6 @@ type WatermarkAdvance struct {
 	Watermark          store.SourceWatermark
 	InsertedRecords    int
 	SkippedExisting    int
-	PairedBindings     int
 	InsertedSearchDocs int
 	LastSequence       int64
 }

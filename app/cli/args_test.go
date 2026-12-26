@@ -124,43 +124,7 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 			name: "doctor_plain",
 			argv: []string{"--doctor"},
 			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeDoctor || got.RefreshHost != nil {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "doctor_refresh_registered",
-			argv: []string{"--doctor", "--refresh-host", "--host", "agy"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeDoctor || got.RefreshHost == nil || got.RefreshHost.Registered == nil || *got.RefreshHost.Registered != HostAgy {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "doctor_refresh_exe_with_host",
-			argv: []string{"--doctor", "--refresh-host", "--host", "pi", "/bin/pi"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeDoctor || got.RefreshHost == nil || got.RefreshHost.Host == nil || *got.RefreshHost.Host != HostPi || got.RefreshHost.Executable != "/bin/pi" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "doctor_refresh_exe_auto",
-			argv: []string{"--doctor", "--refresh-host", "/bin/codex"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeDoctor || got.RefreshHost == nil || got.RefreshHost.Host != nil || got.RefreshHost.Executable != "/bin/codex" {
-					t.Fatalf("got %+v", got)
-				}
-			},
-		},
-		{
-			name: "upgrade",
-			argv: []string{"--upgrade"},
-			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeUpgrade {
+				if got.Mode != ModeDoctor {
 					t.Fatalf("got %+v", got)
 				}
 			},
@@ -178,16 +142,16 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 			name: "install_auto",
 			argv: []string{"--install", "/bin/codex"},
 			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeInstall || got.InstallHost != nil || got.InstallExecutable != "/bin/codex" || got.LiveCanary {
+				if got.Mode != ModeInstall || got.InstallHost != nil || got.InstallExecutable != "/bin/codex" {
 					t.Fatalf("got %+v", got)
 				}
 			},
 		},
 		{
-			name: "install_host_first_live_canary",
-			argv: []string{"--install", "--host", "pi", "/bin/pi", "--live-canary"},
+			name: "install_host_first",
+			argv: []string{"--install", "--host", "pi", "/bin/pi"},
 			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeInstall || got.InstallHost == nil || *got.InstallHost != HostPi || got.InstallExecutable != "/bin/pi" || !got.LiveCanary {
+				if got.Mode != ModeInstall || got.InstallHost == nil || *got.InstallHost != HostPi || got.InstallExecutable != "/bin/pi" {
 					t.Fatalf("got %+v", got)
 				}
 			},
@@ -259,7 +223,7 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 			name: "mcp_plain",
 			argv: []string{"--mcp"},
 			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeMCP || got.MCPHostLocator != nil {
+				if got.Mode != ModeMCP {
 					t.Fatalf("got %+v", got)
 				}
 			},
@@ -268,7 +232,7 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 			name: "mcp_locator",
 			argv: []string{"--mcp", "--host-executable", "/usr/bin/codex", "--host-config", "/home/u/.codex/config.toml"},
 			check: func(t *testing.T, got *Args) {
-				if got.Mode != ModeMCP || got.MCPHostLocator == nil || got.MCPHostLocator.Executable != "/usr/bin/codex" || got.MCPHostLocator.Config != "/home/u/.codex/config.toml" {
+				if got.Mode != ModeMCP {
 					t.Fatalf("got %+v", got)
 				}
 			},
@@ -388,6 +352,7 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 		{"bare_get", []string{"get", "atom:1"}},
 		{"retired_tui_flag", []string{"--tui"}},
 		{"retired_tui_bare", []string{"tui"}},
+		{"retired_upgrade", []string{"--upgrade"}},
 		{"retired_upgrade_check", []string{"--upgrade", "--check", "/pkg"}},
 		{"retired_upgrade_live_host", []string{"--upgrade", "--live-host", "/host"}},
 		{"config_without_mode", []string{"--config", "/a.toml"}},
@@ -405,17 +370,15 @@ func TestParseArgsAllModesAndStrictRejections(t *testing.T) {
 		{"config_reload_rel_socket", []string{"--config-reload", "--socket", "rel/sock"}},
 		{"config_reload_missing_socket", []string{"--config-reload", "--socket"}},
 		{"config_reload_unknown", []string{"--config-reload", "--bad"}},
-		{"doctor_refresh_empty", []string{"--doctor", "--refresh-host"}},
-		{"doctor_host_without_refresh", []string{"--doctor", "--host", "pi"}},
-		{"doctor_refresh_unknown", []string{"--doctor", "--refresh-host", "/bin/pi", "--unknown"}},
-		{"doctor_refresh_bad_host", []string{"--doctor", "--refresh-host", "--host", "all"}},
+		{"doctor_refresh_retired", []string{"--doctor", "--refresh-host", "--host", "agy"}},
+		{"doctor_host_extra", []string{"--doctor", "--host", "pi"}},
 		{"compact_extra", []string{"--compact", "extra"}},
 		{"install_no_exe", []string{"--install"}},
 		{"install_host_no_exe", []string{"--install", "--host", "pi"}},
 		{"install_host_all", []string{"--install", "--host", "all", "/bin/pi"}},
 		{"install_unknown_flag", []string{"--install", "/bin/pi", "--unknown"}},
 		{"install_dup_host", []string{"--install", "--host", "pi", "--host", "codex", "/bin/pi"}},
-		{"install_dup_canary", []string{"--install", "/bin/pi", "--live-canary", "--live-canary"}},
+		{"install_retired_canary", []string{"--install", "/bin/pi", "--live-canary"}},
 		{"install_two_exes", []string{"--install", "/bin/pi", "/bin/other"}},
 		{"uninstall_bad_host", []string{"--uninstall", "--host", "other"}},
 		{"uninstall_extra", []string{"--uninstall", "--host", "pi", "extra"}},
@@ -482,14 +445,13 @@ func TestUsageContainsAllModesAndExcludesTUI(t *testing.T) {
 		"--daemon [--maintenance]",
 		"--web [--port PORT]",
 		"127.0.0.1:18473",
-		"--doctor [--refresh-host",
+		"--doctor",
 		"--config-check",
 		"--config-show",
 		"--config-show-effective",
 		"--config-reload [--socket",
 		"--install HOST_EXECUTABLE",
 		"--uninstall",
-		"--upgrade",
 		"--compact",
 		"--backup create",
 		"--backup verify BACKUP_JOB_ID",

@@ -21,86 +21,25 @@ func (m HealthMode) Valid() bool {
 
 func (m *HealthMode) UnmarshalText(b []byte) error { return unmarshalEnum(m, b, "health mode") }
 
-type HostCanaryStatus string
-
-const (
-	HostCanaryNotRun          HostCanaryStatus = "not_run"
-	HostCanaryRunning         HostCanaryStatus = "running"
-	HostCanaryUnavailable     HostCanaryStatus = "unavailable"
-	HostCanaryBudgetExceeded  HostCanaryStatus = "budget_exceeded"
-	HostCanaryEvidenceMissing HostCanaryStatus = "evidence_missing"
-	HostCanaryTimedOut        HostCanaryStatus = "timed_out"
-	HostCanaryIdentityChanged HostCanaryStatus = "identity_changed"
-	HostCanaryInterrupted     HostCanaryStatus = "interrupted"
-	HostCanaryObserved        HostCanaryStatus = "observed"
-)
-
-func (s HostCanaryStatus) Valid() bool {
-	switch s {
-	case HostCanaryNotRun, HostCanaryRunning, HostCanaryUnavailable, HostCanaryBudgetExceeded,
-		HostCanaryEvidenceMissing, HostCanaryTimedOut, HostCanaryIdentityChanged,
-		HostCanaryInterrupted, HostCanaryObserved:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *HostCanaryStatus) UnmarshalText(b []byte) error {
-	return unmarshalEnum(s, b, "host_canary status")
-}
-
-type HostCanaryDiagnostic struct {
-	Status                 HostCanaryStatus `json:"status"`
-	NativeDeliveryObserved bool             `json:"native_delivery_observed"`
-	McpClaimConsumed       bool             `json:"mcp_claim_consumed"`
-	CaptureReceiptObserved bool             `json:"capture_receipt_observed"`
-	SimulatedLocalSmoke    bool             `json:"simulated_local_smoke,omitempty"`
-}
-
-func (d HostCanaryDiagnostic) Validate() bool {
-	if !d.Status.Valid() {
-		return false
-	}
-	if d.CaptureReceiptObserved && !d.NativeDeliveryObserved {
-		return false
-	}
-	switch d.Status {
-	case HostCanaryObserved:
-		return d.NativeDeliveryObserved && d.McpClaimConsumed
-	case HostCanaryEvidenceMissing:
-		return true
-	default:
-		return !d.NativeDeliveryObserved && !d.McpClaimConsumed && !d.CaptureReceiptObserved
-	}
-}
-
 type HealthResponse struct {
-	ProtocolVersion     uint32                `json:"protocol_version"`
-	Mode                HealthMode            `json:"mode"`
-	ConfigVersion       uint32                `json:"config_version"`
-	EffectiveConfigHash string                `json:"effective_config_hash"`
-	AlgorithmRevision   uint32                `json:"algorithm_revision"`
-	HostCanary          *HostCanaryDiagnostic `json:"host_canary,omitempty"`
+	ProtocolVersion     uint32     `json:"protocol_version"`
+	Mode                HealthMode `json:"mode"`
+	ConfigVersion       uint32     `json:"config_version"`
+	EffectiveConfigHash string     `json:"effective_config_hash"`
+	AlgorithmRevision   uint32     `json:"algorithm_revision"`
 }
 
 func (h HealthResponse) ValidateAnyMode() bool {
 	return h.ProtocolVersion == ProtocolVersion &&
-		(h.HostCanary == nil || h.HostCanary.Validate()) &&
 		h.ConfigVersion == 1 &&
 		h.Mode.Valid() &&
 		h.AlgorithmRevision != 0 &&
-		isLowerHex64(h.EffectiveConfigHash)
+		codec.IsLowerHex(h.EffectiveConfigHash, 64)
 }
 
 // Validate enforces normal-mode daemon readiness (rejecting Maintenance mode).
 func (h HealthResponse) Validate() bool {
 	return h.ValidateAnyMode() && h.Mode == HealthModeNormal
-}
-
-type ConfigWriteCommand struct {
-	Source           string `json:"source"`
-	ExpectedFileHash string `json:"expected_file_hash"`
 }
 
 type ConfigDocumentResponse struct {
@@ -138,111 +77,6 @@ type ConfigReloadResponse struct {
 	Outcome     ConfigReloadOutcome `json:"outcome"`
 }
 
-type RunHostCanaryCommand struct {
-	HostExecutable string `json:"host_executable"`
-	HostConfig     string `json:"host_config"`
-}
-
-type RunRegisteredHostCanaryCommand struct {
-	HostID     string  `json:"host_id"`
-	HostConfig *string `json:"host_config,omitempty"`
-}
-
-type RecoveryBarrierLocator struct {
-	SpoolRecordID            string                         `json:"spool_record_id"`
-	RecoveryCaptureRequestID model.RecoveryCaptureRequestID `json:"recovery_capture_request_id"`
-	PendingRevisionID        model.RevisionID               `json:"pending_revision_id"`
-	TargetPath               string                         `json:"target_path,omitempty"`
-	TargetPaths              []string                       `json:"target_paths,omitempty"`
-	ToolName                 string                         `json:"tool_name,omitempty"`
-	ProtectedTargets         []string                       `json:"protected_targets,omitempty"`
-}
-
-func (l RecoveryBarrierLocator) Validate() bool {
-	if len(l.SpoolRecordID) == 0 || len(l.SpoolRecordID) > 256 {
-		return false
-	}
-	for i := 0; i < len(l.SpoolRecordID); i++ {
-		b := l.SpoolRecordID[i]
-		ok := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
-			b == '-' || b == '_' || b == ':' || b == '.'
-		if !ok {
-			return false
-		}
-	}
-	if l.TargetPath != "" && !isValidLexicalAbsPath(l.TargetPath, 4096) {
-		return false
-	}
-	if len(l.TargetPaths) > MaxRecoveryBarrierTargetPaths {
-		return false
-	}
-	for _, p := range l.TargetPaths {
-		if !isValidLexicalAbsPath(p, 4096) {
-			return false
-		}
-	}
-	if len(l.ToolName) > 512 || hasControlChars(l.ToolName) {
-		return false
-	}
-	if len(l.ProtectedTargets) > MaxRecoveryBarrierTargetPaths {
-		return false
-	}
-	for _, p := range l.ProtectedTargets {
-		if !isValidLexicalAbsPath(p, 4096) {
-			return false
-		}
-	}
-	return l.RecoveryCaptureRequestID.Validate() == nil && l.PendingRevisionID.Validate() == nil
-}
-
-type RecoveryRequestStatus string
-
-const (
-	RecoveryRequestPending  RecoveryRequestStatus = "pending"
-	RecoveryRequestComplete RecoveryRequestStatus = "complete"
-	RecoveryRequestPartial  RecoveryRequestStatus = "partial"
-	RecoveryRequestSkipped  RecoveryRequestStatus = "skipped"
-	RecoveryRequestFailed   RecoveryRequestStatus = "failed"
-	RecoveryRequestTimedOut RecoveryRequestStatus = "timed_out"
-)
-
-func (s RecoveryRequestStatus) Valid() bool {
-	switch s {
-	case RecoveryRequestPending, RecoveryRequestComplete, RecoveryRequestPartial,
-		RecoveryRequestSkipped, RecoveryRequestFailed, RecoveryRequestTimedOut:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s RecoveryRequestStatus) IsTerminal() bool {
-	return s.Valid() && s != RecoveryRequestPending
-}
-
-func (s *RecoveryRequestStatus) UnmarshalText(b []byte) error {
-	return unmarshalEnum(s, b, "recovery request status")
-}
-
-type RecoveryTerminalResponse struct {
-	RecoveryCaptureRequestID model.RecoveryCaptureRequestID `json:"recovery_capture_request_id"`
-	PendingRevisionID        model.RevisionID               `json:"pending_revision_id"`
-	TerminalRevisionID       model.RevisionID               `json:"terminal_revision_id"`
-	Status                   RecoveryRequestStatus          `json:"status"`
-	RecoveryBundleID         *model.RecoveryBundleID        `json:"recovery_bundle_id"`
-	DurableTerminalProven    bool                           `json:"durable_terminal_proven"`
-}
-
-func (r RecoveryTerminalResponse) Validate() bool {
-	return r.RecoveryCaptureRequestID.Validate() == nil &&
-		r.PendingRevisionID.Validate() == nil &&
-		r.TerminalRevisionID.Validate() == nil &&
-		r.Status.IsTerminal() &&
-		r.PendingRevisionID != r.TerminalRevisionID &&
-		r.DurableTerminalProven &&
-		(r.Status != RecoveryRequestComplete || (r.RecoveryBundleID != nil && r.RecoveryBundleID.Validate() == nil))
-}
-
 type McpBindingIssueCommand struct {
 	SessionID                string             `json:"session_id"`
 	TurnID                   string             `json:"turn_id"`
@@ -276,14 +110,14 @@ type ObserveSessionSourceCommand struct {
 }
 
 func (c ObserveSessionSourceCommand) Validate() bool {
-	if len(c.SessionID) == 0 || len(c.SessionID) > 512 || hasControlChars(c.SessionID) {
+	if len(c.SessionID) == 0 || len(c.SessionID) > 512 || codec.HasControlRune(c.SessionID) {
 		return false
 	}
 	if !isValidLexicalAbsPath(c.TranscriptPath, 4096) {
 		return false
 	}
 	if c.AgentID != nil {
-		if len(*c.AgentID) == 0 || len(*c.AgentID) > 512 || hasControlChars(*c.AgentID) {
+		if len(*c.AgentID) == 0 || len(*c.AgentID) > 512 || codec.HasControlRune(*c.AgentID) {
 			return false
 		}
 	}
@@ -530,7 +364,7 @@ type WebLeaseCommand struct {
 }
 
 func (c WebLeaseCommand) Validate() bool {
-	return isLowerHex64(c.ConfigHash)
+	return codec.IsLowerHex(c.ConfigHash, 64)
 }
 
 type WebLeaseReadyResponse struct {
@@ -539,7 +373,7 @@ type WebLeaseReadyResponse struct {
 }
 
 func (r WebLeaseReadyResponse) Validate() bool {
-	return r.Port > 0 && len(r.URL) > 0 && len(r.URL) <= 256 && !hasControlChars(r.URL) &&
+	return r.Port > 0 && len(r.URL) > 0 && len(r.URL) <= 256 && !codec.HasControlRune(r.URL) &&
 		(strings.HasPrefix(r.URL, "http://127.0.0.1:") || strings.HasPrefix(r.URL, "http://localhost:"))
 }
 
@@ -615,41 +449,25 @@ const (
 )
 
 type HumanActionRequest struct {
-	Kind                       HumanActionKind
-	BackupJobID                model.JobID
-	RepositoryID               model.RepositoryID
-	ExpectedRepositoryRevision uint32
-	AccessAction               RepositoryAccessAction
-	WorktreeID                 *model.WorktreeID
-	InventoryRef               *model.JobID
-}
-
-type wireHumanActionCreateBackup struct {
-	Kind HumanActionKind `json:"kind"`
-}
-
-type wireHumanActionVerifyBackup struct {
-	Kind        HumanActionKind `json:"kind"`
-	BackupJobID model.JobID     `json:"backup_job_id"`
-}
-
-type wireHumanActionRepositoryAccess struct {
 	Kind                       HumanActionKind        `json:"kind"`
-	RepositoryID               model.RepositoryID     `json:"repository_id"`
-	ExpectedRepositoryRevision uint32                 `json:"expected_repository_revision"`
-	Action                     RepositoryAccessAction `json:"action"`
-	WorktreeID                 *model.WorktreeID      `json:"worktree_id"`
-	InventoryRef               *model.JobID           `json:"inventory_ref"`
+	BackupJobID                model.JobID            `json:"backup_job_id,omitempty"`
+	RepositoryID               model.RepositoryID     `json:"repository_id,omitempty"`
+	ExpectedRepositoryRevision uint32                 `json:"expected_repository_revision,omitempty"`
+	AccessAction               RepositoryAccessAction `json:"action,omitempty"`
+	WorktreeID                 *model.WorktreeID      `json:"worktree_id,omitempty"`
+	InventoryRef               *model.JobID           `json:"inventory_ref,omitempty"`
 }
 
 func (a HumanActionRequest) Validate() bool {
 	switch a.Kind {
 	case HumanActionCreateBackup:
-		return true
+		return a.BackupJobID == "" && a.RepositoryID == "" && a.ExpectedRepositoryRevision == 0 &&
+			a.AccessAction == "" && a.WorktreeID == nil && a.InventoryRef == nil
 	case HumanActionVerifyBackup:
-		return a.BackupJobID.Validate() == nil
+		return a.BackupJobID.Validate() == nil && a.RepositoryID == "" && a.ExpectedRepositoryRevision == 0 &&
+			a.AccessAction == "" && a.WorktreeID == nil && a.InventoryRef == nil
 	case HumanActionRepositoryAccess:
-		if a.RepositoryID.Validate() != nil || a.ExpectedRepositoryRevision == 0 || !a.AccessAction.Valid() {
+		if a.BackupJobID != "" || a.RepositoryID.Validate() != nil || a.ExpectedRepositoryRevision == 0 || !a.AccessAction.Valid() {
 			return false
 		}
 		if a.WorktreeID != nil && a.WorktreeID.Validate() != nil {
@@ -672,26 +490,11 @@ func (a HumanActionRequest) Validate() bool {
 }
 
 func (a HumanActionRequest) MarshalJSON() ([]byte, error) {
-	switch a.Kind {
-	case HumanActionCreateBackup:
-		return codec.MarshalCanonical(wireHumanActionCreateBackup{Kind: HumanActionCreateBackup})
-	case HumanActionVerifyBackup:
-		return codec.MarshalCanonical(wireHumanActionVerifyBackup{
-			Kind:        HumanActionVerifyBackup,
-			BackupJobID: a.BackupJobID,
-		})
-	case HumanActionRepositoryAccess:
-		return codec.MarshalCanonical(wireHumanActionRepositoryAccess{
-			Kind:                       HumanActionRepositoryAccess,
-			RepositoryID:               a.RepositoryID,
-			ExpectedRepositoryRevision: a.ExpectedRepositoryRevision,
-			Action:                     a.AccessAction,
-			WorktreeID:                 a.WorktreeID,
-			InventoryRef:               a.InventoryRef,
-		})
-	default:
+	if !a.Validate() {
 		return nil, ErrFrameSerialization
 	}
+	type rawHumanActionRequest HumanActionRequest
+	return codec.MarshalCanonical(rawHumanActionRequest(a))
 }
 
 func (a *HumanActionRequest) UnmarshalJSON(data []byte) error {
@@ -700,36 +503,17 @@ func (a *HumanActionRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch HumanActionKind(tag) {
-	case HumanActionCreateBackup:
-		var v wireHumanActionCreateBackup
+	case HumanActionCreateBackup, HumanActionVerifyBackup, HumanActionRepositoryAccess:
+		type rawHumanActionRequest HumanActionRequest
+		var v rawHumanActionRequest
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
-		*a = HumanActionRequest{Kind: HumanActionCreateBackup}
-		return nil
-	case HumanActionVerifyBackup:
-		var v wireHumanActionVerifyBackup
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
+		out := HumanActionRequest(v)
+		if !out.Validate() {
+			return ErrFrameInvalidJSON
 		}
-		if err := v.BackupJobID.Validate(); err != nil {
-			return err
-		}
-		*a = HumanActionRequest{Kind: HumanActionVerifyBackup, BackupJobID: v.BackupJobID}
-		return nil
-	case HumanActionRepositoryAccess:
-		var v wireHumanActionRepositoryAccess
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*a = HumanActionRequest{
-			Kind:                       HumanActionRepositoryAccess,
-			RepositoryID:               v.RepositoryID,
-			ExpectedRepositoryRevision: v.ExpectedRepositoryRevision,
-			AccessAction:               v.Action,
-			WorktreeID:                 v.WorktreeID,
-			InventoryRef:               v.InventoryRef,
-		}
+		*a = out
 		return nil
 	default:
 		return fmt.Errorf("%w: human_action kind=%q", codec.ErrUnknownDiscriminator, tag)
@@ -737,33 +521,17 @@ func (a *HumanActionRequest) UnmarshalJSON(data []byte) error {
 }
 
 type HumanGovernanceRequest struct {
-	Operation        HumanGovernanceOperation
-	Selections       codec.NonNilSlice[HumanExportSelection]
-	Read             *HumanReadRequest
-	ExpectedFrontier uint64
-	Action           *HumanActionRequest
-}
-
-type wireHumanGovExportReq struct {
-	Operation  HumanGovernanceOperation                `json:"operation"`
-	Selections codec.NonNilSlice[HumanExportSelection] `json:"selections"`
-}
-
-type wireHumanGovReadReq struct {
-	Operation HumanGovernanceOperation `json:"operation"`
-	Request   HumanReadRequest         `json:"request"`
-}
-
-type wireHumanGovActReq struct {
-	Operation        HumanGovernanceOperation `json:"operation"`
-	ExpectedFrontier uint64                   `json:"expected_frontier"`
-	Action           HumanActionRequest       `json:"action"`
+	Operation        HumanGovernanceOperation                `json:"operation"`
+	Selections       codec.NonNilSlice[HumanExportSelection] `json:"selections,omitempty"`
+	Read             *HumanReadRequest                       `json:"request,omitempty"`
+	ExpectedFrontier uint64                                  `json:"expected_frontier,omitempty"`
+	Action           *HumanActionRequest                     `json:"action,omitempty"`
 }
 
 func (r HumanGovernanceRequest) Validate() bool {
 	switch r.Operation {
 	case HumanGovernanceExport:
-		if len(r.Selections) == 0 || len(r.Selections) > 64 {
+		if r.Read != nil || r.Action != nil || r.ExpectedFrontier != 0 || len(r.Selections) == 0 || len(r.Selections) > 64 {
 			return false
 		}
 		for _, sel := range r.Selections {
@@ -776,41 +544,20 @@ func (r HumanGovernanceRequest) Validate() bool {
 		}
 		return true
 	case HumanGovernanceRead:
-		return r.Read != nil && r.Read.Validate()
+		return len(r.Selections) == 0 && r.Action == nil && r.ExpectedFrontier == 0 && r.Read != nil && r.Read.Validate()
 	case HumanGovernanceAct:
-		return r.Action != nil && r.Action.Validate()
+		return len(r.Selections) == 0 && r.Read == nil && r.Action != nil && r.Action.Validate()
 	default:
 		return false
 	}
 }
 
 func (r HumanGovernanceRequest) MarshalJSON() ([]byte, error) {
-	switch r.Operation {
-	case HumanGovernanceExport:
-		return codec.MarshalCanonical(wireHumanGovExportReq{
-			Operation:  HumanGovernanceExport,
-			Selections: r.Selections,
-		})
-	case HumanGovernanceRead:
-		if r.Read == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalCanonical(wireHumanGovReadReq{
-			Operation: HumanGovernanceRead,
-			Request:   *r.Read,
-		})
-	case HumanGovernanceAct:
-		if r.Action == nil {
-			return nil, ErrFrameSerialization
-		}
-		return codec.MarshalCanonical(wireHumanGovActReq{
-			Operation:        HumanGovernanceAct,
-			ExpectedFrontier: r.ExpectedFrontier,
-			Action:           *r.Action,
-		})
-	default:
+	if !r.Validate() {
 		return nil, ErrFrameSerialization
 	}
+	type rawHumanGovernanceRequest HumanGovernanceRequest
+	return codec.MarshalCanonical(rawHumanGovernanceRequest(r))
 }
 
 func (r *HumanGovernanceRequest) UnmarshalJSON(data []byte) error {
@@ -819,30 +566,17 @@ func (r *HumanGovernanceRequest) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch HumanGovernanceOperation(tag) {
-	case HumanGovernanceExport:
-		var v wireHumanGovExportReq
+	case HumanGovernanceExport, HumanGovernanceRead, HumanGovernanceAct:
+		type rawHumanGovernanceRequest HumanGovernanceRequest
+		var v rawHumanGovernanceRequest
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
-		*r = HumanGovernanceRequest{Operation: HumanGovernanceExport, Selections: v.Selections}
-		return nil
-	case HumanGovernanceRead:
-		var v wireHumanGovReadReq
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
+		out := HumanGovernanceRequest(v)
+		if !out.Validate() {
+			return ErrFrameInvalidJSON
 		}
-		*r = HumanGovernanceRequest{Operation: HumanGovernanceRead, Read: &v.Request}
-		return nil
-	case HumanGovernanceAct:
-		var v wireHumanGovActReq
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*r = HumanGovernanceRequest{
-			Operation:        HumanGovernanceAct,
-			ExpectedFrontier: v.ExpectedFrontier,
-			Action:           &v.Action,
-		}
+		*r = out
 		return nil
 	default:
 		return fmt.Errorf("%w: human_governance operation=%q", codec.ErrUnknownDiscriminator, tag)
@@ -908,15 +642,11 @@ type HumanDiagnostics struct {
 	ObservedAtUS      int64                                   `json:"observed_at_us"`
 	Tables            codec.NonNilSlice[HumanTableDiagnostic] `json:"tables"`
 	Checks            codec.NonNilSlice[HumanDiagnosticCheck] `json:"checks"`
-	Host              *HostCanaryDiagnostic                   `json:"host"`
 }
 
 func (d HumanDiagnostics) Validate() bool {
 	if d.ConfigVersion != 1 || d.AlgorithmRevision == 0 || d.ObservedAtUS < 0 ||
-		!isLowerHex64(d.ConfigHash) || len(d.Tables) != 4 || len(d.Checks) > 40 {
-		return false
-	}
-	if d.Host != nil && !d.Host.Validate() {
+		!codec.IsLowerHex(d.ConfigHash, 64) || len(d.Tables) != 4 || len(d.Checks) > 40 {
 		return false
 	}
 	seen := make(map[string]struct{}, len(d.Checks))
@@ -1010,47 +740,21 @@ const (
 	HumanGovRespDiagnostics HumanGovernanceResponseKind = "diagnostics"
 	HumanGovRespExport      HumanGovernanceResponseKind = "export"
 	HumanGovRespAction      HumanGovernanceResponseKind = "action"
-	HumanGovRespConflict    HumanGovernanceResponseKind = "conflict"
 )
 
 type HumanGovernanceResponse struct {
-	Kind               HumanGovernanceResponseKind
-	State              *ObjectReadState
-	Frontier           uint64
-	Diagnostics        *HumanDiagnostics
-	RegisteredHosts    codec.NonNilSlice[RegisteredHostInfo]
-	Export             *HumanExportResult
-	Action             *HumanActionResult
-	CurrentFrontier    uint64
-	CurrentRevisionRef *string
-}
-
-type wireHumanGovStateResp struct {
-	Kind  HumanGovernanceResponseKind `json:"kind"`
-	State ObjectReadState             `json:"state"`
-}
-
-type wireHumanGovDiagnosticsResp struct {
 	Kind            HumanGovernanceResponseKind           `json:"kind"`
-	Frontier        uint64                                `json:"frontier"`
-	Diagnostics     HumanDiagnostics                      `json:"diagnostics"`
-	RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts"`
+	State           *ObjectReadState                      `json:"state,omitempty"`
+	Frontier        uint64                                `json:"frontier,omitempty"`
+	Diagnostics     *HumanDiagnostics                     `json:"diagnostics,omitempty"`
+	RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts,omitempty"`
+	Export          *HumanExportResult                    `json:"-"`
+	Action          *HumanActionResult                    `json:"-"`
 }
 
-type wireHumanGovExportResp struct {
+type wireTaggedResult[T any] struct {
 	Kind   HumanGovernanceResponseKind `json:"kind"`
-	Result HumanExportResult           `json:"result"`
-}
-
-type wireHumanGovActionResp struct {
-	Kind   HumanGovernanceResponseKind `json:"kind"`
-	Result HumanActionResult           `json:"result"`
-}
-
-type wireHumanGovConflictResp struct {
-	Kind               HumanGovernanceResponseKind `json:"kind"`
-	CurrentFrontier    uint64                      `json:"current_frontier"`
-	CurrentRevisionRef *string                     `json:"current_revision_ref"`
+	Result T                           `json:"result"`
 }
 
 func (r HumanGovernanceResponse) MarshalJSON() ([]byte, error) {
@@ -1059,12 +763,20 @@ func (r HumanGovernanceResponse) MarshalJSON() ([]byte, error) {
 		if r.State == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(wireHumanGovStateResp{Kind: HumanGovRespState, State: *r.State})
+		return codec.MarshalCanonical(struct {
+			Kind  HumanGovernanceResponseKind `json:"kind"`
+			State ObjectReadState             `json:"state"`
+		}{Kind: HumanGovRespState, State: *r.State})
 	case HumanGovRespDiagnostics:
 		if r.Diagnostics == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(wireHumanGovDiagnosticsResp{
+		return codec.MarshalCanonical(struct {
+			Kind            HumanGovernanceResponseKind           `json:"kind"`
+			Frontier        uint64                                `json:"frontier"`
+			Diagnostics     HumanDiagnostics                      `json:"diagnostics"`
+			RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts"`
+		}{
 			Kind:            HumanGovRespDiagnostics,
 			Frontier:        r.Frontier,
 			Diagnostics:     *r.Diagnostics,
@@ -1074,18 +786,12 @@ func (r HumanGovernanceResponse) MarshalJSON() ([]byte, error) {
 		if r.Export == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(wireHumanGovExportResp{Kind: HumanGovRespExport, Result: *r.Export})
+		return codec.MarshalCanonical(wireTaggedResult[HumanExportResult]{Kind: HumanGovRespExport, Result: *r.Export})
 	case HumanGovRespAction:
 		if r.Action == nil {
 			return nil, ErrFrameSerialization
 		}
-		return codec.MarshalCanonical(wireHumanGovActionResp{Kind: HumanGovRespAction, Result: *r.Action})
-	case HumanGovRespConflict:
-		return codec.MarshalCanonical(wireHumanGovConflictResp{
-			Kind:               HumanGovRespConflict,
-			CurrentFrontier:    r.CurrentFrontier,
-			CurrentRevisionRef: r.CurrentRevisionRef,
-		})
+		return codec.MarshalCanonical(wireTaggedResult[HumanActionResult]{Kind: HumanGovRespAction, Result: *r.Action})
 	default:
 		return nil, ErrFrameSerialization
 	}
@@ -1098,14 +804,22 @@ func (r *HumanGovernanceResponse) UnmarshalJSON(data []byte) error {
 	}
 	switch HumanGovernanceResponseKind(tag) {
 	case HumanGovRespState:
-		var v wireHumanGovStateResp
+		var v struct {
+			Kind  HumanGovernanceResponseKind `json:"kind"`
+			State ObjectReadState             `json:"state"`
+		}
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*r = HumanGovernanceResponse{Kind: HumanGovRespState, State: &v.State}
 		return nil
 	case HumanGovRespDiagnostics:
-		var v wireHumanGovDiagnosticsResp
+		var v struct {
+			Kind            HumanGovernanceResponseKind           `json:"kind"`
+			Frontier        uint64                                `json:"frontier"`
+			Diagnostics     HumanDiagnostics                      `json:"diagnostics"`
+			RegisteredHosts codec.NonNilSlice[RegisteredHostInfo] `json:"registered_hosts"`
+		}
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
@@ -1117,29 +831,18 @@ func (r *HumanGovernanceResponse) UnmarshalJSON(data []byte) error {
 		}
 		return nil
 	case HumanGovRespExport:
-		var v wireHumanGovExportResp
+		var v wireTaggedResult[HumanExportResult]
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*r = HumanGovernanceResponse{Kind: HumanGovRespExport, Export: &v.Result}
 		return nil
 	case HumanGovRespAction:
-		var v wireHumanGovActionResp
+		var v wireTaggedResult[HumanActionResult]
 		if err := codec.UnmarshalStrict(data, &v); err != nil {
 			return err
 		}
 		*r = HumanGovernanceResponse{Kind: HumanGovRespAction, Action: &v.Result}
-		return nil
-	case HumanGovRespConflict:
-		var v wireHumanGovConflictResp
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		*r = HumanGovernanceResponse{
-			Kind:               HumanGovRespConflict,
-			CurrentFrontier:    v.CurrentFrontier,
-			CurrentRevisionRef: v.CurrentRevisionRef,
-		}
 		return nil
 	default:
 		return fmt.Errorf("%w: human_governance response kind=%q", codec.ErrUnknownDiscriminator, tag)

@@ -2,11 +2,9 @@ package pi
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
@@ -159,7 +157,7 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 	if !ok {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
-	_, locExe, _, hasLoc, err := ParseMCPLocatorArgs(args, configPath, hostConfig)
+	_, locExe, _, hasLoc, err := adapter.ParseMCPLocatorArgs(args, configPath, hostConfig, true)
 	if err != nil {
 		return WiringDetails{}, err
 	}
@@ -249,7 +247,7 @@ func (*Adapter) HasRemovableManagedWiring(dataRoot, configPath, hostConfig strin
 				if entry, ok := lookupEvertraceEntry(root); ok {
 					if _, hasURL := entry["url"]; !hasURL {
 						if args, ok := stringSliceField(entry, "args"); ok {
-							if _, _, _, _, err := ParseMCPLocatorArgs(args, configPath, mcpPath); err == nil {
+							if _, _, _, _, err := adapter.ParseMCPLocatorArgs(args, configPath, mcpPath, true); err == nil {
 								return true
 							}
 						}
@@ -392,54 +390,6 @@ func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (
 	return plan, nil
 }
 
-func ApplyInstallPlan(plan *adapter.InstallPlan, postPublish func() error) (*adapter.TxResult, error) {
-	if plan == nil || plan.HostKind != adapter.HostPi {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	var deletedExtDirs []string
-	for _, spec := range plan.Files {
-		if spec.Delete && filepath.Base(spec.Path) == "index.ts" && filepath.Base(filepath.Dir(spec.Path)) == "evertrace" {
-			deletedExtDirs = append(deletedExtDirs, filepath.Dir(spec.Path))
-		}
-	}
-	res, err := adapter.ApplyInstallPlan(plan, postPublish)
-	if err != nil {
-		return nil, err
-	}
-	for _, dir := range deletedExtDirs {
-		_ = os.Remove(dir)
-	}
-	return res, nil
-}
-
-func (a *Adapter) Install(ctx context.Context, paths adapter.ManagedInstallPaths, postPublish func() error) (*adapter.TxResult, error) {
-	agentDir := filepath.Dir(resolveMCPConfigPath(paths.HostConfigDir))
-	if _, err := a.ProbeHost(ctx, paths.HostExecutable, agentDir); err != nil {
-		return nil, err
-	}
-	plan, err := a.PlanInstall(paths, false)
-	if err != nil {
-		return nil, err
-	}
-	return ApplyInstallPlan(plan, postPublish)
-}
-
-func (a *Adapter) Uninstall(paths adapter.ManagedInstallPaths, postPublish func() error) (*adapter.TxResult, error) {
-	plan, err := a.PlanInstall(paths, true)
-	if err != nil {
-		return nil, err
-	}
-	return ApplyInstallPlan(plan, postPublish)
-}
-
-func FormatMCPLocatorArgs(configPath, hostExe, hostConfig string) ([]string, error) {
-	return adapter.FormatMCPLocatorArgs(configPath, hostExe, hostConfig)
-}
-
-func ParseMCPLocatorArgs(args []string, expectedConfig, expectedHostConfig string) (cfg, hostExe, hostCfg string, hasHost bool, err error) {
-	return adapter.ParseMCPLocatorArgs(args, expectedConfig, expectedHostConfig, true)
-}
-
 func mergeMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPath string) ([]byte, error) {
 	var root map[string]any
 	if len(bytes.TrimSpace(original)) > 0 {
@@ -490,7 +440,7 @@ func mergeMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPath st
 	if err != nil {
 		return nil, err
 	}
-	formattedArgs, err := FormatMCPLocatorArgs(paths.ConfigPath, normalizedHostExe, mcpPath)
+	formattedArgs, err := adapter.FormatMCPLocatorArgs(paths.ConfigPath, normalizedHostExe, mcpPath)
 	if err != nil {
 		return nil, err
 	}
@@ -560,7 +510,7 @@ func verifyOwnedMCPEntry(entry map[string]any, paths adapter.ManagedInstallPaths
 	if !ok {
 		return adapter.ErrInstallInvalidType
 	}
-	if _, _, _, _, err := ParseMCPLocatorArgs(args, paths.ConfigPath, mcpPath); err != nil {
+	if _, _, _, _, err := adapter.ParseMCPLocatorArgs(args, paths.ConfigPath, mcpPath, true); err != nil {
 		return err
 	}
 	return nil

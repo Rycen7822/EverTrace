@@ -343,7 +343,7 @@ func (*Adapter) WalkPage(
 		if year.Type != security.EntryDirectory || !isASCIIWidthDigits(year.Name, 4) {
 			return res, ErrWalkUnsupported
 		}
-		if completedDirectory(year.Name, after) {
+		if adapter.CompletedDirectory(year.Name, after) {
 			continue
 		}
 		months, err := listDir(year.Name)
@@ -355,7 +355,7 @@ func (*Adapter) WalkPage(
 				return res, ErrWalkUnsupported
 			}
 			monthPath := year.Name + "/" + month.Name
-			if completedDirectory(monthPath, after) {
+			if adapter.CompletedDirectory(monthPath, after) {
 				continue
 			}
 			days, err := listDir(monthPath)
@@ -367,7 +367,7 @@ func (*Adapter) WalkPage(
 					return res, ErrWalkUnsupported
 				}
 				dayPath := monthPath + "/" + day.Name
-				if completedDirectory(dayPath, after) {
+				if adapter.CompletedDirectory(dayPath, after) {
 					continue
 				}
 				files, err := listDir(dayPath)
@@ -405,17 +405,6 @@ func (*Adapter) WalkPage(
 	}
 	res.Exhausted = true
 	return res, nil
-}
-
-func completedDirectory(dir, after string) bool {
-	if after == "" || dir >= after {
-		return false
-	}
-	tail, ok := strings.CutPrefix(after, dir)
-	if !ok {
-		return true
-	}
-	return tail == "/" || !strings.HasPrefix(tail, "/")
 }
 
 func (*Adapter) ReadHeader(
@@ -620,7 +609,7 @@ func (a *Adapter) loadStateDBTitles(
 	sort.Strings(wantedIDs)
 
 	_ = pool.WithConn(ctx, func(conn *sqlite3.Conn) error {
-		cols := inspectThreadsColumns(conn)
+		cols := adapter.ProbeTableColumns(conn, "threads")
 		if !cols["id"] {
 			return nil
 		}
@@ -630,17 +619,8 @@ func (a *Adapter) loadStateDBTitles(
 			}
 			return "''"
 		}
-		for start := 0; start < len(wantedIDs); start += stateDBBatchSize {
-			end := start + stateDBBatchSize
-			if end > len(wantedIDs) {
-				end = len(wantedIDs)
-			}
-			chunk := wantedIDs[start:end]
-			placeholders := make([]string, len(chunk))
-			for i := range chunk {
-				placeholders[i] = "?" + strconv.Itoa(i+1)
-			}
-			query := fmt.Sprintf(
+		_ = adapter.QueryStringIDBatch(conn, wantedIDs, stateDBBatchSize, func(placeholders string) string {
+			return fmt.Sprintf(
 				"SELECT id, %s, %s, %s, %s, %s, %s, %s FROM threads WHERE id IN (%s)",
 				colOrEmpty("name"),
 				colOrEmpty("title"),
@@ -649,70 +629,45 @@ func (a *Adapter) loadStateDBTitles(
 				colOrEmpty("agent_role"),
 				colOrEmpty("thread_source"),
 				colOrEmpty("source"),
-				strings.Join(placeholders, ","),
+				placeholders,
 			)
-			stmt, _, err := conn.Prepare(query)
-			if err != nil {
-				return nil
-			}
-			for i, id := range chunk {
-				if err := stmt.BindText(i+1, id); err != nil {
-					_ = stmt.Close()
-					return nil
-				}
-			}
-			for stmt.Step() {
-				id := stmt.ColumnText(0)
-				name := stmt.ColumnText(1)
-				title := stmt.ColumnText(2)
-				firstMsg := stmt.ColumnText(3)
-				nick := stmt.ColumnText(4)
-				role := stmt.ColumnText(5)
-				threadSource := stmt.ColumnText(6)
-				source := stmt.ColumnText(7)
+		}, func(stmt *sqlite3.Stmt) {
+			id := stmt.ColumnText(0)
+			name := stmt.ColumnText(1)
+			title := stmt.ColumnText(2)
+			firstMsg := stmt.ColumnText(3)
+			nick := stmt.ColumnText(4)
+			role := stmt.ColumnText(5)
+			threadSource := stmt.ColumnText(6)
+			source := stmt.ColumnText(7)
 
-				isSubagent := strings.TrimSpace(threadSource) == "subagent" || strings.Contains(source, `"subagent"`)
-				explicit := explicitNames[id]
-				if explicit == "" {
-					explicit = strings.TrimSpace(name)
-				}
-				fallback := strings.TrimSpace(title)
-				if fallback == "" {
-					fallback = strings.TrimSpace(firstMsg)
-				}
-				agent := formatAgentLabel(nick, role)
-
-				var finalTitle string
-				switch {
-				case explicit != "":
-					finalTitle = explicit
-				case fallback != "" && isSubagent && agent != "":
-					finalTitle = agent + " · " + fallback
-				case fallback != "":
-					finalTitle = fallback
-				case isSubagent && agent != "":
-					finalTitle = agent
-				}
-				results[id] = ThreadTitle{
-					Title:      finalTitle,
-					IsSubagent: isSubagent,
-				}
+			isSubagent := strings.TrimSpace(threadSource) == "subagent" || strings.Contains(source, `"subagent"`)
+			explicit := explicitNames[id]
+			if explicit == "" {
+				explicit = strings.TrimSpace(name)
 			}
-			_ = stmt.Close()
-		}
+			fallback := strings.TrimSpace(title)
+			if fallback == "" {
+				fallback = strings.TrimSpace(firstMsg)
+			}
+			agent := formatAgentLabel(nick, role)
+
+			var finalTitle string
+			switch {
+			case explicit != "":
+				finalTitle = explicit
+			case fallback != "" && isSubagent && agent != "":
+				finalTitle = agent + " · " + fallback
+			case fallback != "":
+				finalTitle = fallback
+			case isSubagent && agent != "":
+				finalTitle = agent
+			}
+			results[id] = ThreadTitle{
+				Title:      finalTitle,
+				IsSubagent: isSubagent,
+			}
+		})
 		return nil
 	})
-}
-
-func inspectThreadsColumns(conn *sqlite3.Conn) map[string]bool {
-	cols := make(map[string]bool)
-	stmt, _, err := conn.Prepare("PRAGMA table_info(threads)")
-	if err != nil {
-		return cols
-	}
-	defer stmt.Close()
-	for stmt.Step() {
-		cols[stmt.ColumnText(1)] = true
-	}
-	return cols
 }

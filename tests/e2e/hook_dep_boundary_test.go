@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"evertrace/core/buildinfo"
-	"evertrace/edge/wire"
 	"evertrace/tests/testkit"
 )
 
@@ -196,8 +195,7 @@ func TestHookColdStartLatencyP95Under5ms(t *testing.T) {
 	hookBin := bins.Require(t, "evertrace-hook")
 	env := testkit.NewEnv(t)
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
-		Generation:   1,
-		RecoveryGate: wire.RecoveryGateDisabled,
+		Generation: 1,
 	})
 
 	payload, err := json.Marshal(map[string]any{

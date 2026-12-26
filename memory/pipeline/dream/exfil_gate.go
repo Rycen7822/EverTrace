@@ -195,74 +195,56 @@ func isProposalExfilBlocked(snap *repoSnapshot, p model.RevisionProposal) bool {
 	return areCitedRefsExfilBlocked(snap, proposalAllCitedRefs(p))
 }
 
-func isAtomExfilBlocked(snap *repoSnapshot, a model.Atom) bool {
-	if snap == nil || snap.RepoBlocked {
+func isAssetExfilBlocked(
+	snap *repoSnapshot,
+	kind, objectID string,
+	revID model.RevisionID,
+	parentRevID *model.RevisionID,
+	scope model.Scope,
+	relatedRevs []model.RevisionID,
+	citedRefs []string,
+	matchesGuard func() bool,
+) bool {
+	if snap == nil || snap.RepoBlocked || snap.IsScopeBlocked(scope) {
 		return true
 	}
-	if snap.IsScopeBlocked(a.Scope) {
+	targetKey := kind + ":" + objectID
+	if _, del := snap.DeletedTargets[targetKey]; del {
 		return true
 	}
-	if _, del := snap.DeletedTargets["atom:"+a.AtomID.String()]; del {
+	if _, sup := snap.SuppressedTargets[targetKey]; sup {
 		return true
 	}
-	if _, sup := snap.SuppressedTargets["atom:"+a.AtomID.String()]; sup {
+	if _, del := snap.DeletedExactRevs[revID]; del {
 		return true
 	}
-	if _, del := snap.DeletedExactRevs[a.RevisionID]; del {
-		return true
-	}
-	if a.ParentRevisionID != nil {
-		if _, del := snap.DeletedExactRevs[*a.ParentRevisionID]; del {
+	if parentRevID != nil {
+		if _, del := snap.DeletedExactRevs[*parentRevID]; del {
 			return true
 		}
 	}
-	relRevs := slices.Concat(
-		a.SupersedesRevisionRefs,
-		a.SupportsRevisionRefs,
-		a.ContradictsRevisionRefs,
-		a.Value.CriticalRevisionRefs,
-	)
-	for _, rev := range relRevs {
+	for _, rev := range relatedRevs {
 		if _, del := snap.DeletedExactRevs[rev]; del {
 			return true
 		}
 	}
-	if len(snap.Deletions) > 0 && atomMatchesObjectDeletionGuards(snap, a) {
+	if len(snap.Deletions) > 0 && matchesGuard() {
 		return true
 	}
-	return areCitedRefsExfilBlocked(snap, atomAllCitedRefs(a))
+	return areCitedRefsExfilBlocked(snap, citedRefs)
+}
+
+func isAtomExfilBlocked(snap *repoSnapshot, a model.Atom) bool {
+	relRevs := slices.Concat(
+		a.SupersedesRevisionRefs, a.SupportsRevisionRefs, a.ContradictsRevisionRefs, a.Value.CriticalRevisionRefs,
+	)
+	return isAssetExfilBlocked(snap, "atom", a.AtomID.String(), a.RevisionID, a.ParentRevisionID, a.Scope,
+		relRevs, atomAllCitedRefs(a), func() bool { return atomMatchesObjectDeletionGuards(snap, a) })
 }
 
 func isProcExfilBlocked(snap *repoSnapshot, pr model.ProcedureRevision) bool {
-	if snap == nil || snap.RepoBlocked {
-		return true
-	}
-	if snap.IsScopeBlocked(pr.Draft.Scope) {
-		return true
-	}
-	if _, del := snap.DeletedTargets["procedure:"+pr.ProcedureID.String()]; del {
-		return true
-	}
-	if _, sup := snap.SuppressedTargets["procedure:"+pr.ProcedureID.String()]; sup {
-		return true
-	}
-	if _, del := snap.DeletedExactRevs[pr.RevisionID]; del {
-		return true
-	}
-	if pr.ParentRevisionID != nil {
-		if _, del := snap.DeletedExactRevs[*pr.ParentRevisionID]; del {
-			return true
-		}
-	}
-	for _, rev := range pr.Draft.SupportRevisionRefs {
-		if _, del := snap.DeletedExactRevs[rev]; del {
-			return true
-		}
-	}
-	if len(snap.Deletions) > 0 && procMatchesObjectDeletionGuards(snap, pr) {
-		return true
-	}
-	return areCitedRefsExfilBlocked(snap, procAllCitedRefs(pr))
+	return isAssetExfilBlocked(snap, "procedure", pr.ProcedureID.String(), pr.RevisionID, pr.ParentRevisionID, pr.Draft.Scope,
+		pr.Draft.SupportRevisionRefs, procAllCitedRefs(pr), func() bool { return procMatchesObjectDeletionGuards(snap, pr) })
 }
 
 func proposalResolvedScope(snap *repoSnapshot, p model.RevisionProposal) (model.Scope, bool) {

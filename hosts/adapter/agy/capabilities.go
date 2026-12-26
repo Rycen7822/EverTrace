@@ -90,7 +90,9 @@ func ProbeAgyHost(ctx context.Context, exe, configDir string) (AgyHostProbe, err
 		if err := validateSafeOwnedDir(binDir, uid); err != nil {
 			return AgyHostProbe{}, err
 		}
-		status, help, err := boundedCommand(ctx, exe, []string{"--help"}, maxHelpOutputBytes, true)
+		status, help, err := adapter.RunBoundedProbeCommand(ctx, exe, []string{"--help"}, adapter.ProbeCommandOpts{
+			MaxBytes: maxHelpOutputBytes, CombineStderr: true, TimeoutErr: adapter.ErrInstallIO,
+		})
 		if err != nil {
 			return AgyHostProbe{}, err
 		}
@@ -106,7 +108,9 @@ func ProbeAgyHost(ctx context.Context, exe, configDir string) (AgyHostProbe, err
 	if !validAgyCLIName(exe, canonical) {
 		return AgyHostProbe{}, adapter.ErrInstallInvalidType
 	}
-	verStatus, rawVersion, err := boundedCommand(ctx, exe, []string{"--version"}, maxVersionOutBytes, false)
+	verStatus, rawVersion, err := adapter.RunBoundedProbeCommand(ctx, exe, []string{"--version"}, adapter.ProbeCommandOpts{
+		MaxBytes: maxVersionOutBytes, TimeoutErr: adapter.ErrInstallIO,
+	})
 	if err != nil {
 		return AgyHostProbe{}, err
 	}
@@ -114,7 +118,9 @@ func ProbeAgyHost(ctx context.Context, exe, configDir string) (AgyHostProbe, err
 	if verStatus != 0 || !ValidVersion(version) {
 		return AgyHostProbe{}, adapter.ErrInstallInvalidType
 	}
-	helpStatus, help, err := boundedCommand(ctx, exe, []string{"--help"}, maxHelpOutputBytes, true)
+	helpStatus, help, err := adapter.RunBoundedProbeCommand(ctx, exe, []string{"--help"}, adapter.ProbeCommandOpts{
+		MaxBytes: maxHelpOutputBytes, CombineStderr: true, TimeoutErr: adapter.ErrInstallIO,
+	})
 	if err != nil {
 		return AgyHostProbe{}, err
 	}
@@ -242,9 +248,9 @@ func mapSafeErrToInstallErr(err error) error {
 		return nil
 	}
 	switch {
-	case errors.Is(err, errSafeInvalidType), errors.Is(err, errSafeOversize):
+	case errors.Is(err, adapter.ErrSafeInvalidType), errors.Is(err, adapter.ErrSafeChanged), errors.Is(err, adapter.ErrSafeOversize):
 		return adapter.ErrInstallInvalidType
-	case errors.Is(err, errSafeInvalidPerms):
+	case errors.Is(err, adapter.ErrSafeInvalidPerms):
 		return adapter.ErrInstallInvalidPermissions
 	default:
 		return adapter.ErrInstallIO
@@ -255,30 +261,13 @@ func isLanguageServerName(path string) bool {
 	return filepath.Base(path) == "language_server"
 }
 
-func isPiExecutableBasename(name string) bool {
-	return name == "pi" ||
-		strings.HasPrefix(name, "pi-") ||
-		strings.HasPrefix(name, "pi_") ||
-		strings.HasPrefix(name, "pi.")
-}
-
 func validAgyCLIName(requested, canonical string) bool {
 	isOtherHost := func(p string) bool {
 		name := filepath.Base(p)
-		return name == "codex" ||
-			strings.HasPrefix(name, "codex-") ||
-			isPiExecutableBasename(name)
+		return name == "codex" || strings.HasPrefix(name, "codex-") || adapter.IsPrefixedBasename(name, "pi")
 	}
-	isAgy := func(p string) bool {
-		name := filepath.Base(p)
-		return name == "agy" ||
-			strings.HasPrefix(name, "agy-") ||
-			strings.HasPrefix(name, "agy_") ||
-			strings.HasPrefix(name, "agy.")
-	}
-	return !isOtherHost(requested) &&
-		!isOtherHost(canonical) &&
-		(isAgy(requested) || isAgy(canonical))
+	return !isOtherHost(requested) && !isOtherHost(canonical) &&
+		(adapter.IsPrefixedBasename(filepath.Base(requested), "agy") || adapter.IsPrefixedBasename(filepath.Base(canonical), "agy"))
 }
 
 func hasAgyCLIHelpMarker(output string) bool {
@@ -292,14 +281,4 @@ func hasAgyCLIHelpMarker(output string) bool {
 func hasLanguageServerHelpMarker(output string) bool {
 	return strings.Contains(output, "-app_data_dir") &&
 		(strings.Contains(output, "antigravity") || strings.Contains(output, "GeminiDir"))
-}
-
-func boundedCommand(ctx context.Context, exe string, args []string, maxBytes int, combineStderr bool) (int, string, error) {
-	return adapter.RunBoundedProbeCommand(ctx, exe, args, adapter.ProbeCommandOpts{
-		Timeout:        defaultProbeTimeout,
-		MaxBytes:       maxBytes,
-		CombineStderr:  combineStderr,
-		FailOnOverflow: false,
-		TimeoutErr:     adapter.ErrInstallIO,
-	})
 }

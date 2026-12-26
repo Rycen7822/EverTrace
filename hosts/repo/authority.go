@@ -114,9 +114,6 @@ func (a *ReadAuthority) EvaluateTrustEvidence(ctx context.Context, canonicalPath
 		if a.piDir != "" {
 			evidences = append(evidences, ReadPiRepositoryTrustAt(ctx, a.piDir, canonicalPath))
 		}
-		if a.agyDir != "" {
-			evidences = append(evidences, ReadAgyRepositoryTrustAt(ctx, a.agyDir, canonicalPath))
-		}
 		result = mergeTrustEvidenceList(evidences)
 	case AuthorityObserved:
 		var evidences []model.TrustEvidence
@@ -131,17 +128,6 @@ func (a *ReadAuthority) EvaluateTrustEvidence(ctx context.Context, canonicalPath
 			var hostEvs []model.TrustEvidence
 			for _, root := range a.observed.PiConfigRoots {
 				hostEvs = append(hostEvs, ReadPiRepositoryTrustAt(ctx, root, canonicalPath))
-			}
-			evidences = append(evidences, mergeTrustEvidenceList(hostEvs))
-		}
-		agyRoots := a.observed.VerifiedAgyConfigRoots
-		if len(agyRoots) == 0 {
-			agyRoots = a.observed.BrainAgyConfigRoots
-		}
-		if len(agyRoots) > 0 {
-			var hostEvs []model.TrustEvidence
-			for _, root := range agyRoots {
-				hostEvs = append(hostEvs, ReadAgyRepositoryTrustAt(ctx, root, canonicalPath))
 			}
 			evidences = append(evidences, mergeTrustEvidenceList(hostEvs))
 		}

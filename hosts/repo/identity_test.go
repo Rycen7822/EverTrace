@@ -64,11 +64,6 @@ func TestLinkedWorktreeNeverTriggersRepositoryMoved(t *testing.T) {
 	if len(resLinked.Repositories) != 0 {
 		t.Fatalf("probing linked worktree must not create/move repository: %+v", resLinked.Repositories)
 	}
-	for _, tr := range resLinked.Transitions {
-		if tr.Kind == TransitionRepositoryMoved {
-			t.Fatalf("probing linked worktree falsely triggered RepositoryMoved")
-		}
-	}
 	applyResolutionToView(view, resLinked)
 	if view.Repositories[origRepoID].CurrentPath != origMainPath {
 		t.Fatalf("main repository path changed unexpectedly")
@@ -145,9 +140,9 @@ func TestLinkedWorktreeProbedFirstResolvesMainRootWithoutSpuriousMove(t *testing
 		if err != nil {
 			t.Fatalf("resolve linked second failed: %v", err)
 		}
-		if resSecond.Kind != ResolutionNoDelta || len(resSecond.Repositories) != 0 || len(resSecond.Transitions) != 0 {
-			t.Fatalf("expected NoDelta with no repo updates/transitions on second probe, got kind=%s repos=%d transitions=%+v",
-				resSecond.Kind, len(resSecond.Repositories), resSecond.Transitions)
+		if resSecond.Kind != ResolutionNoDelta || len(resSecond.Repositories) != 0 {
+			t.Fatalf("expected NoDelta with no repo updates on second probe, got kind=%s repos=%d",
+				resSecond.Kind, len(resSecond.Repositories))
 		}
 		applyResolutionToView(view, resSecond)
 
@@ -161,11 +156,6 @@ func TestLinkedWorktreeProbedFirstResolvesMainRootWithoutSpuriousMove(t *testing
 		}
 		if len(resMain.Repositories) != 0 {
 			t.Fatalf("probing main after linked must not update/create repository: %+v", resMain.Repositories)
-		}
-		for _, tr := range resMain.Transitions {
-			if tr.Kind == TransitionRepositoryMoved {
-				t.Fatalf("probing main after linked falsely emitted TransitionRepositoryMoved")
-			}
 		}
 		applyResolutionToView(view, resMain)
 		if got := view.Repositories[repo.RepositoryID].CurrentPath; got != canonMain {
@@ -213,8 +203,8 @@ func TestLinkedWorktreeProbedFirstResolvesMainRootWithoutSpuriousMove(t *testing
 			t.Fatalf("probe 2 failed: %+v, %v", ev2, err)
 		}
 		res2, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev2})
-		if err != nil || res2.Kind != ResolutionNoDelta || len(res2.Transitions) != 0 {
-			t.Fatalf("expected NoDelta on second probe, got kind=%s transitions=%+v err=%v", res2.Kind, res2.Transitions, err)
+		if err != nil || res2.Kind != ResolutionNoDelta {
+			t.Fatalf("expected NoDelta on second probe, got kind=%s err=%v", res2.Kind, err)
 		}
 	})
 
@@ -266,11 +256,6 @@ func TestLinkedWorktreeProbedFirstResolvesMainRootWithoutSpuriousMove(t *testing
 			res, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev})
 			if err != nil {
 				t.Fatalf("resolve %s failed: %v", tc.ref, err)
-			}
-			for _, tr := range res.Transitions {
-				if tr.Kind == TransitionRepositoryMoved {
-					t.Fatalf("%s falsely emitted TransitionRepositoryMoved", tc.ref)
-				}
 			}
 			if len(res.Repositories) != 0 {
 				t.Fatalf("%s unexpectedly mutated repository: %+v", tc.ref, res.Repositories)
@@ -324,8 +309,8 @@ func TestLinkedWorktreeProbedFirstResolvesMainRootWithoutSpuriousMove(t *testing
 		ev2.OccurredAtUs = 200
 		ev2.EvidenceRefs = []string{"probe:missing-main-2"}
 		res2, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev2})
-		if err != nil || res2.Kind != ResolutionNoDelta || len(res2.Transitions) != 0 {
-			t.Fatalf("expected NoDelta on second probe without main entry, got kind=%s transitions=%+v err=%v", res2.Kind, res2.Transitions, err)
+		if err != nil || res2.Kind != ResolutionNoDelta {
+			t.Fatalf("expected NoDelta on second probe without main entry, got kind=%s err=%v", res2.Kind, err)
 		}
 	})
 }
@@ -430,14 +415,6 @@ func TestUnbornRepositoryFirstCommitAdvancesSameRepositoryWithoutSplit(t *testin
 		t.Fatalf("probe first commit failed: %+v, err=%v", evFirst, err)
 	}
 
-	resIncomplete, err := ResolveRepositoryWithIncompleteHistory(
-		RepositoryResolveInput{View: view, Evidence: &evFirst},
-		map[model.RepositoryID]struct{}{repoID: {}},
-	)
-	if err != nil || resIncomplete.Kind != ResolutionAmbiguous {
-		t.Fatalf("expected Ambiguous when unborn repo history is incomplete, got kind=%s err=%v", resIncomplete.Kind, err)
-	}
-
 	resFirst, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evFirst})
 	if err != nil {
 		t.Fatalf("resolve first commit failed: %v", err)
@@ -454,15 +431,6 @@ func TestUnbornRepositoryFirstCommitAdvancesSameRepositoryWithoutSplit(t *testin
 	}
 	if len(resFirst.Snapshots) != 1 || resFirst.Snapshots[0].HeadOid == nil || *resFirst.Snapshots[0].HeadOid != c1 {
 		t.Fatalf("expected snapshot with HeadOid=%s, got %+v", c1, resFirst.Snapshots)
-	}
-	var sawHeadAdvanced bool
-	for _, tr := range resFirst.Transitions {
-		if tr.Kind == TransitionHeadAdvanced && tr.FromWorktreeInstanceID == wtID && tr.ToWorktreeInstanceID == wtID {
-			sawHeadAdvanced = true
-		}
-	}
-	if !sawHeadAdvanced {
-		t.Fatalf("expected TransitionHeadAdvanced on first commit, got %+v", resFirst.Transitions)
 	}
 	applyResolutionToView(view, resFirst)
 	if len(view.Repositories) != 1 {
@@ -632,14 +600,8 @@ func TestMainRepoMoveUpdatesPathAndRebasesLinkedAdminPaths(t *testing.T) {
 	if len(resMoved.Repositories) != 1 || resMoved.Repositories[0].RepositoryID != repoID || resMoved.Repositories[0].CurrentPath != movedDir {
 		t.Fatalf("expected same repo moved to %s, got %+v", movedDir, resMoved.Repositories)
 	}
-	sawMovedTransition := false
-	for _, tr := range resMoved.Transitions {
-		if tr.Kind == TransitionRepositoryMoved {
-			sawMovedTransition = true
-		}
-	}
-	if !sawMovedTransition {
-		t.Fatalf("expected TransitionRepositoryMoved, got %+v", resMoved.Transitions)
+	if resMoved.Detail != "repository_moved" {
+		t.Fatalf("expected Detail=repository_moved, got %q", resMoved.Detail)
 	}
 }
 

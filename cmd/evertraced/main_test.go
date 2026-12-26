@@ -278,6 +278,6 @@ func TestMainSubprocessSmokeModesAndSIGTERM(t *testing.T) {
 		}
 	}
 
-	checkMode([]string{"--browse-only", "--verify-journal"}, ipc.HealthModeNormal)
+	checkMode(nil, ipc.HealthModeNormal)
 	checkMode([]string{"--maintenance"}, ipc.HealthModeMaintenance)
 }

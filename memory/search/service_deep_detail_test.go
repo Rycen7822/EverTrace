@@ -842,22 +842,6 @@ func TestServicePaginationProtectedFilterMismatchAndDigestBridgeAndDigestGet(t *
 	cfg.Search.FastCandidateLimit = 10
 	svc := &Service{Store: st, Config: &cfg, DeviceKey: key, ProcedureRouter: router}
 
-	p1, err := svc.Search(ctx, SearchRequest{RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "pagination canary", PageSize: 2})
-	if err != nil || len(p1.Items) != 2 || len(p1.NextCursor) != 56 {
-		t.Fatalf("page 1 failed: %+v err=%v", p1, err)
-	}
-	p2, err := svc.Search(ctx, SearchRequest{
-		RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "pagination canary", PageSize: 2, Cursor: p1.NextCursor,
-	})
-	if err != nil || len(p2.Items) != 2 || p2.NextCursor != "" || p1.Items[0].ObjectRevisionRef == p2.Items[0].ObjectRevisionRef {
-		t.Fatalf("page 2 failed: %+v err=%v", p2, err)
-	}
-	if badCur, err := svc.Search(ctx, SearchRequest{
-		RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "pagination canary", PageSize: 2, Cursor: "ff" + p1.NextCursor[2:],
-	}); err != nil || badCur.Status != StatusInvalidInput || !slices.Contains(badCur.Warnings, "invalid_search_cursor") {
-		t.Fatalf("tampered cursor must fail: %+v err=%v", badCur, err)
-	}
-
 	if unverifiable, err := svc.Search(ctx, SearchRequest{
 		RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: `find api_key="sk_live_secret_000111222; filter source=user`,
 	}); err != nil || unverifiable.Status != StatusPartial || !slices.Contains(unverifiable.Warnings, "protected_facet_unverifiable") {

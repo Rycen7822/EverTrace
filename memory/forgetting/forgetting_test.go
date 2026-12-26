@@ -573,17 +573,18 @@ func TestWeakHitNonWakeAndStrongCorroborationManualWake(t *testing.T) {
 		eng.Overlay().IsDormant(a2.AtomID) || eng.Overlay().FadeBps(a2.AtomID) != 10_000 {
 		t.Fatalf("a2 did not wake on RecordCorroboration: err=%v", err)
 	}
-	if err := eng.WakeManual(ctx, forgetting.ObjectKindAtom, a3.AtomID, t0+36*dayUS); err != nil {
+	if err := eng.RecordStrongUse(ctx, forgetting.ObjectKindAtom, a3.AtomID, true, t0+36*dayUS); err != nil {
 		t.Fatal(err)
 	}
-	if err := eng.WakeManual(ctx, forgetting.ObjectKindProcedure, probProc.ProcedureID, t0+36*dayUS); err != nil {
+	if err := eng.RecordStrongUse(ctx, forgetting.ObjectKindProcedure, probProc.ProcedureID, true, t0+36*dayUS); err != nil {
 		t.Fatal(err)
 	}
 	if eng.Overlay().IsDormant(a3.AtomID) || eng.Overlay().IsDormant(probProc.ProcedureID) {
-		t.Fatalf("WakeManual failed to wake atom or procedure")
+		t.Fatalf("RecordStrongUse failed to wake atom or procedure")
 	}
-	if err := eng.WakeManual(ctx, forgetting.ObjectKindAtom, model.NewAtomID().String(), t0+36*dayUS); !errors.Is(err, forgetting.ErrMemoryNotFound) {
-		t.Fatalf("WakeManual missing = %v, want ErrMemoryNotFound", err)
+	missingID := model.NewAtomID().String()
+	if err := eng.RecordStrongUse(ctx, forgetting.ObjectKindAtom, missingID, true, t0+36*dayUS); !errors.Is(err, forgetting.ErrMemoryNotFound) {
+		t.Fatalf("RecordStrongUse missing = %v, want ErrMemoryNotFound", err)
 	}
 }
 
@@ -594,9 +595,6 @@ func assertBlockedVitalityOps(
 	t.Helper()
 	if err := eng.RecordWeakHits(ctx, kind, []string{id}, atUS); err != nil {
 		t.Fatalf("%s RecordWeakHits: %v", name, err)
-	}
-	if err := eng.WakeManual(ctx, kind, id, atUS); !errors.Is(err, wantErr) {
-		t.Fatalf("%s WakeManual = %v, want %v", name, err, wantErr)
 	}
 	if err := eng.RecordStrongUse(ctx, kind, id, true, atUS); !errors.Is(err, wantErr) {
 		t.Fatalf("%s RecordStrongUse(wake=true) = %v, want %v", name, err, wantErr)
@@ -704,8 +702,8 @@ func TestForgetBeatsWakePermanently(t *testing.T) {
 	if _, okH := reopenedSup[suppHash]; !okH {
 		t.Fatalf("reopened overlay lost hash suppression tombstone")
 	}
-	if err := reopened.WakeManual(ctx, forgetting.ObjectKindAtom, atom.AtomID, t0+46*dayUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
-		t.Fatalf("reopened WakeManual = %v, want memory_forgotten", err)
+	if err := reopened.RecordStrongUse(ctx, forgetting.ObjectKindAtom, atom.AtomID, true, t0+46*dayUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
+		t.Fatalf("reopened RecordStrongUse = %v, want memory_forgotten", err)
 	}
 }
 
@@ -866,12 +864,6 @@ func TestPruningExemptionTransitionsAndNegativePairs(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := eng.IsNegativePair(ctx, "active_atom", aPromote.AtomID, aPromote.RevisionID, aKeep.AtomID, aKeep.RevisionID); err != nil || !ok {
-		t.Fatalf("expected symmetric negative pair match: ok=%v err=%v", ok, err)
-	}
-	if ok, err := eng.IsNegativePair(ctx, "active_atom", aKeep.AtomID, "wrong-rev", aPromote.AtomID, aPromote.RevisionID); err != nil || ok {
-		t.Fatalf("expected revision mismatch invalidation: ok=%v err=%v", ok, err)
-	}
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		repoStr := repoID.String()
@@ -904,11 +896,16 @@ func TestPruningExemptionTransitionsAndNegativePairs(t *testing.T) {
 		eng.Overlay().IsDormant(proc.ProcedureID) || eng.Overlay().FadeBps(aPromote.AtomID) != 10_000 {
 		t.Fatalf("second sweep pruning mismatch: rep=%+v err=%v", rep, err)
 	}
-	if ok, _ := eng.IsNegativePair(ctx, "active_atom", aKeep.AtomID, aKeep.RevisionID, aPromote.AtomID, aPromote.RevisionID); !ok {
-		t.Fatalf("live negative pair was wrongly pruned")
-	}
-	if ok, _ := eng.IsNegativePair(ctx, "active_atom", aKeep.AtomID, aKeep.RevisionID, aDeprecate.AtomID, aDeprecate.RevisionID); ok {
-		t.Fatalf("stale negative pair for deprecated atom was not pruned")
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		if ok, _ := rx.HasMatchingNegativePair("active_atom", aKeep.AtomID, aKeep.RevisionID, aPromote.AtomID, aPromote.RevisionID); !ok {
+			t.Fatalf("live negative pair was wrongly pruned")
+		}
+		if ok, _ := rx.HasMatchingNegativePair("active_atom", aKeep.AtomID, aKeep.RevisionID, aDeprecate.AtomID, aDeprecate.RevisionID); ok {
+			t.Fatalf("stale negative pair for deprecated atom was not pruned")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1075,7 +1072,6 @@ func TestProbationaryPositiveFadeClockSkewAndValidationEdges(t *testing.T) {
 	}
 
 	for name, err := range map[string]error{
-		"WakeManual":          eng.WakeManual(ctx, "bogus", "id", t0),
 		"RecordStrongUse":     eng.RecordStrongUse(ctx, "bogus", "id", true, t0),
 		"RecordCorroboration": eng.RecordCorroboration(ctx, "bogus", "id", t0),
 		"RecordWeakHits":      eng.RecordWeakHits(ctx, "bogus", []string{"id"}, t0),
@@ -1291,9 +1287,6 @@ func TestSyncVitalityOverlayAndTaskWorktreePurgeClosure(t *testing.T) {
 		{"worktree_purged", wtAtom.AtomID},
 		{"task_closure_purged", taskAtom.AtomID},
 	} {
-		if err := eng.WakeManual(ctx, forgetting.ObjectKindAtom, tc.id, t0+2*dayUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
-			t.Fatalf("%s WakeManual = %v, want ErrMemoryForgotten", tc.name, err)
-		}
 		if err := eng.RecordStrongUse(ctx, forgetting.ObjectKindAtom, tc.id, true, t0+2*dayUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
 			t.Fatalf("%s RecordStrongUse = %v, want ErrMemoryForgotten", tc.name, err)
 		}

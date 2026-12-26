@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 
-	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/core/security"
 	"github.com/ncruces/go-sqlite3"
@@ -47,7 +46,6 @@ func candidateToServiceItem(c SearchCandidate, scopeLabel string, key *security.
 func buildSearchResult(
 	requestID string,
 	scopeLabel string,
-	frontier int64,
 	cwdOnly bool,
 	dormantFallback bool,
 	found *EngineResult,
@@ -65,34 +63,15 @@ func buildSearchResult(
 		}
 	}
 
-	trimmed := hasAnyKey(degraded,
-		"search_access_window_exhausted",
-		"evidence_channel_budget_exhausted",
-		"retrieval_budget_exhausted",
-		"relation_candidate_budget_exhausted",
-		"relation_fanout_truncated",
-	)
+	_, trimmed := degraded["retrieval_budget_exhausted"]
 	unproven := trimmed ||
 		found.Completeness == CompletenessUnknown ||
 		found.Budget.LatencyUSRemaining == 0 ||
 		hasAnyKey(degraded,
-			"search_target_unresolved",
-			"search_relation_unresolved",
-			"descriptive_conflict_unresolved",
-			"normative_supersession_unresolved",
-			"normative_cohort_unresolved",
-			"normative_resolution_incomplete",
-			"search_exact_request_partial",
-			"search_entity_list_partial",
-			"search_bounded_operator_partial",
-			"source_sequence_coverage_unverified",
-			"search_access_unavailable",
 			"search_deadline_exhausted",
 			"source_read_restricted",
 			"project_policy_support_unavailable",
-			"read_access_frontier_changed",
-		) ||
-		found.ProjectionFrontier < found.AuthoritativeFrontier
+		)
 
 	omitted := make(map[string]struct{}, len(found.OmittedRefs)+len(classificationOmitted))
 	for k := range found.OmittedRefs {
@@ -105,21 +84,12 @@ func buildSearchResult(
 		delete(omitted, blk)
 	}
 
-	indexFailed := hasAnyKey(degraded,
-		"fts_unavailable",
-		"evidence_fts_unavailable",
-		"evidence_structured_unavailable",
-		"structured_channel_unavailable",
-	)
-
 	var status ServiceStatus
 	switch {
 	case unproven || len(omitted) > 0:
 		status = StatusPartial
 	case found.Completeness == CompletenessConflicted && len(found.Candidates) > 0:
 		status = StatusConflict
-	case indexFailed:
-		status = StatusDegradedIndex
 	case len(degraded) > 0:
 		status = StatusPartial
 	case len(items) == 0:
@@ -129,7 +99,7 @@ func buildSearchResult(
 	}
 
 	completeness := found.Completeness
-	if completeness == CompletenessComplete && (status == StatusPartial || status == StatusDegradedIndex) {
+	if completeness == CompletenessComplete && status == StatusPartial {
 		completeness = CompletenessPartial
 	}
 
@@ -152,22 +122,16 @@ func buildSearchResult(
 		nextRefs = []string{}
 	}
 
-	freshness := "current"
-	if found.ProjectionFrontier < found.AuthoritativeFrontier {
-		freshness = "stale"
-	}
-
 	return &SearchResult{
 		RequestID:    requestID,
 		Status:       status,
 		Scope:        scopeLabel,
-		Freshness:    freshness,
+		Freshness:    "current",
 		Completeness: completeness,
 		Items:        items,
 		Warnings:     warnings,
 		Truncated:    trimmed || len(omitted) > 0,
 		NextRefs:     nextRefs,
-		Frontier:     frontier,
 	}
 }
 
@@ -215,41 +179,6 @@ func formatScopeLabel(ws WorkspaceSpec, anchor QueryAnchor) string {
 		return anchor.TaskID.String()
 	}
 	return "@active"
-}
-
-func searchCursorBindingHash(
-	scopeLabel string,
-	protectedText string,
-	filters ExplicitSearchFilters,
-	facets QueryFacetSet,
-	refs []string,
-	intent SearchIntent,
-	pageSize int,
-) ([32]byte, error) {
-	canonRefs := codec.DedupSortedStrings(refs)
-
-	payload := struct {
-		Scope    string                `json:"scope"`
-		Text     string                `json:"text"`
-		Filters  ExplicitSearchFilters `json:"filters"`
-		Facets   QueryFacetSet         `json:"facets"`
-		Refs     []string              `json:"refs"`
-		Intent   SearchIntent          `json:"intent"`
-		PageSize int                   `json:"page_size"`
-	}{
-		Scope:    scopeLabel,
-		Text:     protectedText,
-		Filters:  filters,
-		Facets:   facets,
-		Refs:     canonRefs,
-		Intent:   intent,
-		PageSize: pageSize,
-	}
-	raw, err := codec.MarshalCanonical(payload)
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return CursorBindingHash("evertrace.search.cursor", raw), nil
 }
 
 func isSearchDeadlineErr(parentCtx context.Context, phaseCtxErr, err error) bool {

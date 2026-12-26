@@ -32,7 +32,6 @@ type RepositoryResolution struct {
 	Repositories []RepositoryInstance
 	Worktrees    []WorktreeInstance
 	Snapshots    []WorktreeSnapshot
-	Transitions  []WorktreeTransition
 }
 
 func emptyResolution(kind ResolutionKind, detail string) RepositoryResolution {
@@ -58,13 +57,6 @@ type RepositoryResolveInput struct {
 }
 
 func ResolveRepository(input RepositoryResolveInput) (RepositoryResolution, error) {
-	return ResolveRepositoryWithIncompleteHistory(input, nil)
-}
-
-func ResolveRepositoryWithIncompleteHistory(
-	input RepositoryResolveInput,
-	incompleteHistory map[model.RepositoryID]struct{},
-) (RepositoryResolution, error) {
 	if input.View == nil || input.Evidence == nil {
 		return RepositoryResolution{}, ErrInvalidInput
 	}
@@ -75,7 +67,7 @@ func ResolveRepositoryWithIncompleteHistory(
 	if ev.UnavailableReason != nil {
 		return resolveUnavailable(input, *ev.UnavailableReason), nil
 	}
-	return resolveEstablished(input, incompleteHistory)
+	return resolveEstablished(input)
 }
 
 func resolveUnavailable(input RepositoryResolveInput, reason ProbeUnavailableReason) RepositoryResolution {
@@ -112,18 +104,7 @@ func resolveUnavailable(input RepositoryResolveInput, reason ProbeUnavailableRea
 			nil,
 			ev,
 		)
-		tr := mustTransitionFor(
-			succ,
-			TransitionWorktreeMissing,
-			knownWT.CurrentSnapshotID,
-			nil,
-			assessmentOf(ev),
-			nil,
-			input.View.Frontier,
-			ev,
-		)
 		res.Worktrees = append(res.Worktrees, succ)
-		res.Transitions = append(res.Transitions, tr)
 		return res
 	default:
 		if knownWT != nil {
@@ -133,10 +114,7 @@ func resolveUnavailable(input RepositoryResolveInput, reason ProbeUnavailableRea
 	}
 }
 
-func resolveEstablished(
-	input RepositoryResolveInput,
-	incompleteHistory map[model.RepositoryID]struct{},
-) (RepositoryResolution, error) {
+func resolveEstablished(input RepositoryResolveInput) (RepositoryResolution, error) {
 	ev := input.Evidence
 	view := input.View
 	if ev.WorktreeRoot == nil {
@@ -195,11 +173,7 @@ func resolveEstablished(
 	var positive []RepositoryInstance
 	if complete {
 		for _, r := range identityMatches {
-			_, isIncomplete := incompleteHistory[r.RepositoryID]
-			if isIncomplete && len(knownRepositoryHeads(view, r.RepositoryID)) == 0 {
-				continue
-			}
-			if (ev.HeadOid != nil || !isIncomplete) && candidateContinuityPositive(input, r) {
+			if candidateContinuityPositive(input, r) {
 				positive = append(positive, r)
 			}
 		}
@@ -207,23 +181,10 @@ func resolveEstablished(
 
 	switch len(positive) {
 	case 1:
-		chosen := positive[0]
-		for _, other := range identityMatches {
-			if other.RepositoryID != chosen.RepositoryID {
-				if _, inc := incompleteHistory[other.RepositoryID]; inc {
-					return emptyResolution(ResolutionAmbiguous, "continuity_history_incomplete"), nil
-				}
-			}
-		}
-		return resolveExistingRepository(input, chosen, root)
+		return resolveExistingRepository(input, positive[0], root)
 	case 0:
 		if !complete {
 			return emptyResolution(ResolutionAmbiguous, "continuity_evidence_incomplete"), nil
-		}
-		for _, r := range identityMatches {
-			if _, inc := incompleteHistory[r.RepositoryID]; inc {
-				return emptyResolution(ResolutionAmbiguous, "continuity_history_incomplete"), nil
-			}
 		}
 		var derivedFrom *model.RepositoryID
 		if len(identityMatches) == 1 {
@@ -318,7 +279,6 @@ func resolveExistingRepository(
 	root string,
 ) (RepositoryResolution, error) {
 	ev := input.Evidence
-	view := input.View
 	res := emptyResolution(ResolutionNoDelta, "")
 
 	repoRoot, ok := resolveMainRepositoryRoot(ev, root)
@@ -342,7 +302,6 @@ func resolveExistingRepository(
 	remotesChanged := !slices.Equal(repository.RemoteFingerprints, ev.RemoteFingerprints)
 
 	if moved {
-		assessment := LineageProven
 		history := append(slices.Clone(repository.PathHistory), pathObservation(repoRoot, ev))
 		prev := repository.RepositoryRevision
 		commonDir := repository.GitCommonDirPath
@@ -365,25 +324,7 @@ func resolveExistingRepository(
 		res.Kind = ResolutionSuccessor
 		res.Detail = "repository_moved"
 
-		anchor := findMainOrAnyWorktree(view, repository.RepositoryID)
-		if anchor != nil {
-			tr, err := transitionForIDs(
-				anchor.WorktreeInstanceID,
-				anchor.CurrentSnapshotID,
-				anchor.WorktreeInstanceID,
-				nil,
-				TransitionRepositoryMoved,
-				assessment,
-				nil,
-				view.Frontier,
-				ev,
-			)
-			if err != nil {
-				return RepositoryResolution{}, err
-			}
-			res.Transitions = append(res.Transitions, tr)
-		}
-		if err := reconcileWorktrees(input, repository.RepositoryID, assessment, true, &res); err != nil {
+		if err := reconcileWorktrees(input, repository.RepositoryID, true, &res); err != nil {
 			return RepositoryResolution{}, err
 		}
 	} else if remotesChanged {
@@ -399,11 +340,11 @@ func resolveExistingRepository(
 		}
 		res.Repositories = append(res.Repositories, succ)
 		res.Kind = ResolutionSuccessor
-		if err := reconcileWorktrees(input, repository.RepositoryID, assessmentOf(ev), false, &res); err != nil {
+		if err := reconcileWorktrees(input, repository.RepositoryID, false, &res); err != nil {
 			return RepositoryResolution{}, err
 		}
 	} else {
-		if err := reconcileWorktrees(input, repository.RepositoryID, assessmentOf(ev), false, &res); err != nil {
+		if err := reconcileWorktrees(input, repository.RepositoryID, false, &res); err != nil {
 			return RepositoryResolution{}, err
 		}
 	}
@@ -444,39 +385,18 @@ func createRepository(
 	}
 	res := emptyResolution(ResolutionCreate, "")
 	res.Repositories = append(res.Repositories, repository)
-	assessment := assessmentOf(ev)
 	ce, err := candidateEntry(ev, root)
 	if err != nil {
 		return RepositoryResolution{}, err
 	}
-	mainWT, err := createWorktree(&res, input, repoID, *ce, nil, assessment)
-	if err != nil {
+	if _, err := createWorktree(&res, input, repoID, *ce, nil); err != nil {
 		return RepositoryResolution{}, err
-	}
-	if derivedFrom != nil && mainWT != nil {
-		if srcWT := findMainOrAnyWorktree(input.View, *derivedFrom); srcWT != nil {
-			tr, err := transitionForIDs(
-				srcWT.WorktreeInstanceID,
-				srcWT.CurrentSnapshotID,
-				mainWT.WorktreeInstanceID,
-				nil,
-				TransitionRepositoryCopied,
-				LineagePartial,
-				nil,
-				input.View.Frontier,
-				ev,
-			)
-			if err != nil {
-				return RepositoryResolution{}, err
-			}
-			res.Transitions = append(res.Transitions, tr)
-		}
 	}
 	for _, entry := range ev.WorktreeEntries {
 		if entry.Path == ce.Path || entry.GitDir == nil {
 			continue
 		}
-		if _, err := createWorktree(&res, input, repoID, entry, recreatedFrom(input.View, entry), assessment); err != nil {
+		if _, err := createWorktree(&res, input, repoID, entry, recreatedFrom(input.View, entry)); err != nil {
 			return RepositoryResolution{}, err
 		}
 	}
@@ -487,7 +407,6 @@ func createRepository(
 func reconcileWorktrees(
 	input RepositoryResolveInput,
 	repoID model.RepositoryID,
-	repoAssessment LineageAssessment,
 	repoMoved bool,
 	res *RepositoryResolution,
 ) error {
@@ -526,11 +445,11 @@ func reconcileWorktrees(
 	if candMatch != nil {
 		candID = candMatch.WorktreeInstanceID
 		matchedAdminPaths[candAdmin] = struct{}{}
-		if err := reconcileExistingWorktree(input, *candMatch, *ce, repoAssessment, res); err != nil {
+		if err := reconcileExistingWorktree(input, *candMatch, *ce, res); err != nil {
 			return err
 		}
 	} else {
-		if _, err := createWorktree(res, input, repoID, *ce, recreatedFrom(view, *ce), repoAssessment); err != nil {
+		if _, err := createWorktree(res, input, repoID, *ce, recreatedFrom(view, *ce)); err != nil {
 			return err
 		}
 	}
@@ -585,9 +504,7 @@ func reconcileWorktrees(
 						nil,
 						ev,
 					)
-					tr := mustTransitionFor(succ, TransitionWorktreeMissing, wt.CurrentSnapshotID, nil, LineageProven, nil, view.Frontier, ev)
 					res.Worktrees = append(res.Worktrees, succ)
-					res.Transitions = append(res.Transitions, tr)
 				}
 			} else if wt.CurrentPath == nil || entry.Path != *wt.CurrentPath {
 				adminHist := slices.Clone(wt.GitAdminPathHistory)
@@ -609,9 +526,7 @@ func reconcileWorktrees(
 				if err := succ.Validate(); err != nil {
 					return err
 				}
-				tr := mustTransitionFor(succ, TransitionPathMoved, wt.CurrentSnapshotID, nil, LineageProven, nil, view.Frontier, ev)
 				res.Worktrees = append(res.Worktrees, succ)
-				res.Transitions = append(res.Transitions, tr)
 			}
 		} else {
 			if !ev.WorktreeListComplete || expectedAdmin == nil {
@@ -626,10 +541,8 @@ func reconcileWorktrees(
 			}
 			if adminProbe != nil && !adminProbe.Present {
 				terminal := LifecycleRemoved
-				kind := TransitionWorktreeRemoved
 				if wt.GitRegistrationState == RegistrationPrunable {
 					terminal = LifecyclePruned
-					kind = TransitionWorktreePruned
 				}
 				termRef := ev.EvidenceRefs[0]
 				succ := worktreeSuccessor(
@@ -642,9 +555,7 @@ func reconcileWorktrees(
 					&termRef,
 					ev,
 				)
-				tr := mustTransitionFor(succ, kind, wt.CurrentSnapshotID, nil, LineageProven, nil, view.Frontier, ev)
 				res.Worktrees = append(res.Worktrees, succ)
-				res.Transitions = append(res.Transitions, tr)
 			}
 		}
 	}
@@ -668,7 +579,7 @@ func reconcileWorktrees(
 			continue
 		}
 		if prevTerminal := recreatedFrom(view, entry); prevTerminal != nil {
-			if _, err := createWorktree(res, input, repoID, entry, prevTerminal, repoAssessment); err != nil {
+			if _, err := createWorktree(res, input, repoID, entry, prevTerminal); err != nil {
 				return err
 			}
 		}
@@ -680,7 +591,6 @@ func reconcileExistingWorktree(
 	input RepositoryResolveInput,
 	current WorktreeInstance,
 	entry WorktreeAdminEntry,
-	repoAssessment LineageAssessment,
 	res *RepositoryResolution,
 ) error {
 	ev := input.Evidence
@@ -696,7 +606,6 @@ func reconcileExistingWorktree(
 	pathChanged := current.CurrentPath == nil || *current.CurrentPath != entry.Path
 	adminChanged := currentAdmin != entryAdmin
 	reg := registrationOf(entry)
-	repaired := current.Lifecycle == LifecycleMissing || adminChanged
 
 	var successor *WorktreeInstance
 	if current.Lifecycle == LifecycleMissing || pathChanged || adminChanged || current.GitRegistrationState != reg {
@@ -733,7 +642,6 @@ func reconcileExistingWorktree(
 	}
 	stateChanged := curSnap == nil ||
 		!equalOptStrOid(curSnap.HeadOid, ev.HeadOid) ||
-		!equalOptStrOid(curSnap.TreeOid, ev.TreeOid) ||
 		!equalPtr(curSnap.BranchRef, ev.BranchRef) ||
 		ev.DetachedHead == nil || curSnap.DetachedHead != *ev.DetachedHead ||
 		!equalPtr(curSnap.TrackedDiffDigest, ev.TrackedDiffDigest) ||
@@ -765,21 +673,9 @@ func reconcileExistingWorktree(
 		if err := updated.Validate(); err != nil {
 			return err
 		}
-		if kind, assessment, ok := stateTransition(curSnap, *snap, ev, repoAssessment); ok {
-			tr := mustTransitionFor(updated, kind, current.CurrentSnapshotID, &sid, assessment, nil, view.Frontier, ev)
-			res.Transitions = append(res.Transitions, tr)
-		}
 		res.Snapshots = append(res.Snapshots, *snap)
 		res.Worktrees = append(res.Worktrees, updated)
 	} else if successor != nil {
-		kind := TransitionPathMoved
-		if repaired {
-			kind = TransitionWorktreeRepaired
-		}
-		if repaired || pathChanged {
-			tr := mustTransitionFor(*successor, kind, current.CurrentSnapshotID, nil, LineageProven, nil, view.Frontier, ev)
-			res.Transitions = append(res.Transitions, tr)
-		}
 		res.Worktrees = append(res.Worktrees, *successor)
 	}
 	return nil
@@ -791,7 +687,6 @@ func createWorktree(
 	repoID model.RepositoryID,
 	entry WorktreeAdminEntry,
 	recreatedFromID *model.WorktreeID,
-	assessment LineageAssessment,
 ) (*WorktreeInstance, error) {
 	ev := input.Evidence
 	if entry.GitDir == nil {
@@ -837,27 +732,6 @@ func createWorktree(
 	}
 	if snap != nil {
 		res.Snapshots = append(res.Snapshots, *snap)
-	}
-	if recreatedFromID != nil {
-		var prevSnap *model.WorktreeSnapshotID
-		if prevWT, ok := input.View.Worktrees[*recreatedFromID]; ok {
-			prevSnap = prevWT.CurrentSnapshotID
-		}
-		tr, err := transitionForIDs(
-			*recreatedFromID,
-			prevSnap,
-			wt.WorktreeInstanceID,
-			nil,
-			TransitionWorktreeRecreated,
-			assessment,
-			nil,
-			input.View.Frontier,
-			ev,
-		)
-		if err != nil {
-			return nil, err
-		}
-		res.Transitions = append(res.Transitions, tr)
 	}
 	res.Worktrees = append(res.Worktrees, wt)
 	return &wt, nil
@@ -939,44 +813,6 @@ func registrationForMissing(wt WorktreeInstance) GitRegistrationState {
 	return RegistrationUnknown
 }
 
-func stateTransition(
-	current *WorktreeSnapshot,
-	next WorktreeSnapshot,
-	ev *GitProbeEvidence,
-	assessment LineageAssessment,
-) (TransitionKind, LineageAssessment, bool) {
-	if current == nil {
-		return "", "", false
-	}
-	if !equalPtr(current.BranchRef, next.BranchRef) && current.BranchRef != nil && next.BranchRef != nil {
-		return TransitionBranchSwitched, assessment, true
-	}
-	if current.DetachedHead != next.DetachedHead || (current.BranchRef != nil) != (next.BranchRef != nil) {
-		return TransitionDetachedOrAttached, assessment, true
-	}
-	if equalPtr(current.HeadOid, next.HeadOid) {
-		return "", "", false
-	}
-	proved := func(oids []GitOid) bool {
-		if current.HeadOid == nil {
-			return false
-		}
-		for _, oid := range oids {
-			if oid.String() == *current.HeadOid {
-				return true
-			}
-		}
-		return false
-	}
-	if proved(ev.HeadDescendants) {
-		return TransitionHistoryRewritten, assessment, true
-	}
-	if current.HeadOid == nil || proved(ev.HeadAncestors) {
-		return TransitionHeadAdvanced, assessment, true
-	}
-	return TransitionHeadAdvanced, LineageUnknown, true
-}
-
 func snapshotFromEvidence(wtID model.WorktreeID, ev *GitProbeEvidence) (WorktreeSnapshot, error) {
 	omMap := make(map[SnapshotField]ProbeUnavailableReason)
 	var omOrder []SnapshotField
@@ -1000,21 +836,16 @@ func snapshotFromEvidence(wtID model.WorktreeID, ev *GitProbeEvidence) (Worktree
 	} else if len(omissions) > 0 {
 		status = SnapshotPartial
 	}
-	var headStr, treeStr *string
+	var headStr *string
 	if ev.HeadOid != nil {
 		s := ev.HeadOid.String()
 		headStr = &s
-	}
-	if ev.TreeOid != nil {
-		s := ev.TreeOid.String()
-		treeStr = &s
 	}
 	detached := ev.DetachedHead != nil && *ev.DetachedHead
 	snap := WorktreeSnapshot{
 		WorktreeSnapshotID:      model.NewWorktreeSnapshotID(),
 		WorktreeInstanceID:      wtID,
 		HeadOid:                 headStr,
-		TreeOid:                 treeStr,
 		BranchRef:               cloneOptStr(ev.BranchRef),
 		DetachedHead:            detached,
 		TrackedDiffDigest:       cloneOptStr(ev.TrackedDiffDigest),
@@ -1056,63 +887,6 @@ func worktreeSuccessor(
 	return succ
 }
 
-func mustTransitionFor(
-	wt WorktreeInstance,
-	kind TransitionKind,
-	fromSnap *model.WorktreeSnapshotID,
-	toSnap *model.WorktreeSnapshotID,
-	assessment LineageAssessment,
-	correctionReason *string,
-	watermark uint64,
-	ev *GitProbeEvidence,
-) WorktreeTransition {
-	tr, err := transitionForIDs(
-		wt.WorktreeInstanceID,
-		fromSnap,
-		wt.WorktreeInstanceID,
-		toSnap,
-		kind,
-		assessment,
-		correctionReason,
-		watermark,
-		ev,
-	)
-	if err != nil {
-		panic("repo: resolver produced invalid transition: " + err.Error())
-	}
-	return tr
-}
-
-func transitionForIDs(
-	fromWT model.WorktreeID,
-	fromSnap *model.WorktreeSnapshotID,
-	toWT model.WorktreeID,
-	toSnap *model.WorktreeSnapshotID,
-	kind TransitionKind,
-	assessment LineageAssessment,
-	correctionReason *string,
-	watermark uint64,
-	ev *GitProbeEvidence,
-) (WorktreeTransition, error) {
-	tr := WorktreeTransition{
-		WorktreeTransitionID:   model.NewWorktreeTransitionID(),
-		TransitionRevision:     1,
-		FromWorktreeInstanceID: fromWT,
-		FromSnapshotID:         cloneOptSnapID(fromSnap),
-		ToWorktreeInstanceID:   toWT,
-		ToSnapshotID:           cloneOptSnapID(toSnap),
-		Kind:                   kind,
-		LineageAssessment:      assessment,
-		CorrectionReason:       cloneOptStr(correctionReason),
-		SourceWatermark:        watermark,
-		EvidenceRefs:           slices.Clone(ev.EvidenceRefs),
-	}
-	if err := tr.Validate(); err != nil {
-		return WorktreeTransition{}, err
-	}
-	return tr, nil
-}
-
 func pathObservation(p string, ev *GitProbeEvidence) PathObservation {
 	return PathObservation{
 		Path:              p,
@@ -1120,13 +894,6 @@ func pathObservation(p string, ev *GitProbeEvidence) PathObservation {
 		LastObservedAtUs:  ev.OccurredAtUs,
 		EvidenceRefs:      slices.Clone(ev.EvidenceRefs),
 	}
-}
-
-func assessmentOf(ev *GitProbeEvidence) LineageAssessment {
-	if len(ev.Omissions) == 0 {
-		return LineageProven
-	}
-	return LineagePartial
 }
 
 func unionRefs(a, b []string) []string {
@@ -1145,29 +912,10 @@ func unionRefs(a, b []string) []string {
 	return out
 }
 
-func findMainOrAnyWorktree(view *RepositoryCurrentView, repoID model.RepositoryID) *WorktreeInstance {
-	var fallback *WorktreeInstance
-	for _, wt := range view.Worktrees {
-		if wt.RepositoryInstanceID != repoID {
-			continue
-		}
-		if wt.Kind == WorktreeMain {
-			cp := wt
-			return &cp
-		}
-		if fallback == nil {
-			cp := wt
-			fallback = &cp
-		}
-	}
-	return fallback
-}
-
 func finalizeResolutionKind(res *RepositoryResolution) {
 	hasPayloads := len(res.Repositories) > 0 ||
 		len(res.Worktrees) > 0 ||
-		len(res.Snapshots) > 0 ||
-		len(res.Transitions) > 0
+		len(res.Snapshots) > 0
 	if hasPayloads && res.Kind == ResolutionNoDelta {
 		res.Kind = ResolutionSuccessor
 	}

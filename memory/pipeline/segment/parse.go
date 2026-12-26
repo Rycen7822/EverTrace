@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"evertrace/core/model"
 	"evertrace/core/security"
@@ -65,28 +63,8 @@ func StripInjectedTransportWrappers(raw string) string {
 
 func BoundedProtectedTextWithLimit(protectedText string, maxBytes int) (string, bool) {
 	const omittedMarker = " ... [omitted middle] ... "
-
 	clean := textguard.CleanSingleLine(protectedText)
-	if len(clean) <= maxBytes {
-		return clean, false
-	}
-	if maxBytes <= len(omittedMarker)+2 {
-		end := textguard.FloorCharBoundary(clean, maxBytes)
-		return strings.TrimRightFunc(clean[:end], unicode.IsSpace), true
-	}
-	contentBudget := maxBytes - len(omittedMarker)
-	headBudget := contentBudget / 2
-	tailBudget := contentBudget - headBudget
-	headEnd := textguard.FloorCharBoundary(clean, headBudget)
-	tailStart := textguard.CeilCharBoundary(clean, len(clean)-tailBudget)
-	head := strings.TrimRightFunc(clean[:headEnd], unicode.IsSpace)
-	tail := strings.TrimLeftFunc(clean[tailStart:], unicode.IsSpace)
-	var out strings.Builder
-	out.Grow(len(head) + len(omittedMarker) + len(tail))
-	out.WriteString(head)
-	out.WriteString(omittedMarker)
-	out.WriteString(tail)
-	return out.String(), true
+	return textguard.BoundedHeadTail(clean, omittedMarker, maxBytes, 2, (maxBytes-len(omittedMarker))/2)
 }
 
 type ParsedRecordContent struct {
@@ -167,7 +145,7 @@ func RecordContentTrust(rec store.SourceRecord) model.ContentTrust {
 	return ""
 }
 
-func ReadRecordTextWithOrigin(rec store.SourceRecord, cas CASReader) (text string, fromSurface bool, ok bool) {
+func ReadRecordTextWithOrigin(rec store.SourceRecord) (text string, fromSurface bool, ok bool) {
 	if rec.SurfaceText != nil {
 		return *rec.SurfaceText, true, true
 	}
@@ -188,32 +166,25 @@ func ReadRecordTextWithOrigin(rec store.SourceRecord, cas CASReader) (text strin
 	if pres != nil && pres.Kind == model.PresentationInline {
 		return pres.Text, false, true
 	}
-	if cas != nil && rec.CasRef != "" {
-		if raw, err := cas.ReadBounded(rec.CasRef, maxCASReadBytes); err == nil && utf8.Valid(raw) {
-			if rec.ProtectedLength <= 0 || int64(len(raw)) == rec.ProtectedLength {
-				return string(raw), false, true
-			}
-		}
-	}
 	if pres != nil && pres.Kind == model.PresentationPreview {
 		return pres.Text, false, true
 	}
 	return "", false, false
 }
 
-func ParseRecordContent(rec store.SourceRecord, cas CASReader, needToolText bool) (ParsedRecordContent, bool) {
+func ParseRecordContent(rec store.SourceRecord, needToolText bool) (ParsedRecordContent, bool) {
 	switch model.EvidenceSourceKind(rec.SourceKind) {
 	case model.EvidenceSourcePiSessionJSONL:
-		return parsePiRecordContent(rec, cas, needToolText)
+		return parsePiRecordContent(rec, needToolText)
 	case model.EvidenceSourceAgySessionJSONL:
-		return parseAgyRecordContent(rec, cas, needToolText)
+		return parseAgyRecordContent(rec, needToolText)
 	default:
-		return parseCodexRecordContent(rec, cas, needToolText)
+		return parseCodexRecordContent(rec, needToolText)
 	}
 }
 
-func ExtractSynthesisEntry(rec store.SourceRecord, cas CASReader) (SynthesisRole, string, bool) {
-	parsed, ok := ParseRecordContent(rec, cas, true)
+func ExtractSynthesisEntry(rec store.SourceRecord) (SynthesisRole, string, bool) {
+	parsed, ok := ParseRecordContent(rec, true)
 	if !ok {
 		return 0, "", false
 	}
@@ -268,8 +239,8 @@ func ExtractSynthesisEntry(rec store.SourceRecord, cas CASReader) (SynthesisRole
 	return synthRole, text, true
 }
 
-func classifyRecordItem(rec store.SourceRecord, cas CASReader) (BufferItemKind, bool) {
-	parsed, ok := ParseRecordContent(rec, cas, false)
+func classifyRecordItem(rec store.SourceRecord) (BufferItemKind, bool) {
+	parsed, ok := ParseRecordContent(rec, false)
 	if !ok {
 		return BufferItemKind{}, false
 	}
@@ -291,12 +262,12 @@ func classifyRecordItem(rec store.SourceRecord, cas CASReader) (BufferItemKind, 
 	return BufferItemKind{IsMessage: false}, true
 }
 
-func parseCodexRecordContent(rec store.SourceRecord, cas CASReader, needToolText bool) (ParsedRecordContent, bool) {
+func parseCodexRecordContent(rec store.SourceRecord, needToolText bool) (ParsedRecordContent, bool) {
 	surfaceRole := RecordSourceRole(rec)
 	hasSurface := rec.SurfaceText != nil || (rec.SurfaceJSON != nil && *rec.SurfaceJSON != "")
 	switch model.ObservationRole(rec.ObservationRole) {
 	case model.ObservationRoleMessage:
-		raw, _, ok := ReadRecordTextWithOrigin(rec, cas)
+		raw, _, ok := ReadRecordTextWithOrigin(rec)
 		if !ok {
 			return ParsedRecordContent{}, false
 		}
@@ -310,7 +281,7 @@ func parseCodexRecordContent(rec store.SourceRecord, cas CASReader, needToolText
 		if !needToolText {
 			return ParsedRecordContent{IsMessage: false}, true
 		}
-		raw, _, ok := ReadRecordTextWithOrigin(rec, cas)
+		raw, _, ok := ReadRecordTextWithOrigin(rec)
 		if !ok {
 			return ParsedRecordContent{}, false
 		}
@@ -321,7 +292,7 @@ func parseCodexRecordContent(rec store.SourceRecord, cas CASReader, needToolText
 		return ParsedRecordContent{IsMessage: false, Text: trimmed, HasText: true}, true
 
 	case model.ObservationRoleOther:
-		raw, _, ok := ReadRecordTextWithOrigin(rec, cas)
+		raw, _, ok := ReadRecordTextWithOrigin(rec)
 		if ok {
 			if obj, parsedOK := parseJSONObject(raw); parsedOK && jsonStringField(obj, "type") == "response_item" {
 				payload, payloadOK := jsonObjectField(obj, "payload")
@@ -402,12 +373,12 @@ func parseCodexRecordContent(rec store.SourceRecord, cas CASReader, needToolText
 	}
 }
 
-func parsePiRecordContent(rec store.SourceRecord, cas CASReader, needToolText bool) (ParsedRecordContent, bool) {
+func parsePiRecordContent(rec store.SourceRecord, needToolText bool) (ParsedRecordContent, bool) {
 	role := model.ObservationRole(rec.ObservationRole)
 	if role == model.ObservationRoleStateProbe || role == model.ObservationRoleLifecycle || rec.HasUnsupportedClass {
 		return ParsedRecordContent{}, false
 	}
-	raw, _, ok := ReadRecordTextWithOrigin(rec, cas)
+	raw, _, ok := ReadRecordTextWithOrigin(rec)
 	if !ok {
 		return ParsedRecordContent{}, false
 	}
@@ -537,12 +508,12 @@ func parsePiRecordContent(rec store.SourceRecord, cas CASReader, needToolText bo
 	}
 }
 
-func parseAgyRecordContent(rec store.SourceRecord, cas CASReader, needToolText bool) (ParsedRecordContent, bool) {
+func parseAgyRecordContent(rec store.SourceRecord, needToolText bool) (ParsedRecordContent, bool) {
 	role := model.ObservationRole(rec.ObservationRole)
 	if role == model.ObservationRoleStateProbe || role == model.ObservationRoleLifecycle || rec.HasUnsupportedClass {
 		return ParsedRecordContent{}, false
 	}
-	raw, fromSurface, ok := ReadRecordTextWithOrigin(rec, cas)
+	raw, fromSurface, ok := ReadRecordTextWithOrigin(rec)
 	if !ok {
 		return ParsedRecordContent{}, false
 	}

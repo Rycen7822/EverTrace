@@ -469,17 +469,16 @@ type QueryAnchor struct {
 }
 
 type SearchContext struct {
-	Anchor          QueryAnchor
-	Intent          SearchIntent
-	RawQuery        string
-	ProtectedQuery  string
-	ProtectedFacets []ProtectedFacet
-	QueryFacets     QueryFacetSet
-	TaskID          *model.TaskID
-	RepositoryID    *model.RepositoryID
-	WorktreeID      *model.WorktreeID
-	Suppression     SuppressionSnapshot
-	Budget          RetrievalBudget
+	Anchor         QueryAnchor
+	Intent         SearchIntent
+	RawQuery       string
+	ProtectedQuery string
+	QueryFacets    QueryFacetSet
+	TaskID         *model.TaskID
+	RepositoryID   *model.RepositoryID
+	WorktreeID     *model.WorktreeID
+	Suppression    SuppressionSnapshot
+	Budget         RetrievalBudget
 }
 
 func (c SearchContext) Validate() error {
@@ -495,7 +494,6 @@ func (c SearchContext) Validate() error {
 func (c SearchContext) Clone() SearchContext {
 	out := c
 	out.QueryFacets = c.QueryFacets.Clone()
-	out.ProtectedFacets = append([]ProtectedFacet(nil), c.ProtectedFacets...)
 	if c.Suppression.RefHashes != nil {
 		cp := make(map[string]struct{}, len(c.Suppression.RefHashes))
 		for k := range c.Suppression.RefHashes {
@@ -638,8 +636,6 @@ type SearchRequest struct {
 	Intent           SearchIntent
 	Config           *config.Config
 	DeadlineOverride time.Duration
-	Cursor           string
-	PageSize         int
 }
 
 type SearchResult struct {
@@ -652,8 +648,6 @@ type SearchResult struct {
 	Warnings     []string              `json:"warnings"`
 	Truncated    bool                  `json:"truncated"`
 	NextRefs     []string              `json:"next_refs"`
-	NextCursor   string                `json:"next_cursor,omitempty"`
-	Frontier     int64                 `json:"frontier"`
 }
 
 type GetRequest struct {

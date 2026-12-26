@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -12,7 +13,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -30,11 +30,6 @@ import (
 	"evertrace/storage/store"
 
 	"golang.org/x/sys/unix"
-)
-
-const (
-	companionProbeTimeout   = 3 * time.Second
-	companionMaxStdoutBytes = 128
 )
 
 type ExportRequest struct {
@@ -63,7 +58,6 @@ type Deps struct {
 	Signals        <-chan os.Signal
 
 	BuildVersion      string
-	ProbeTimeout      time.Duration
 	WebConnectTimeout time.Duration
 
 	ExportRunner ExportRunner
@@ -80,7 +74,6 @@ type resolvedDeps struct {
 	execFn            ExecFunc
 	signals           <-chan os.Signal
 	buildVersion      string
-	probeTimeout      time.Duration
 	webConnectTimeout time.Duration
 
 	exportRunner ExportRunner
@@ -98,7 +91,6 @@ func resolveDeps(d Deps) *resolvedDeps {
 		execFn:            d.Exec,
 		signals:           d.Signals,
 		buildVersion:      d.BuildVersion,
-		probeTimeout:      d.ProbeTimeout,
 		webConnectTimeout: d.WebConnectTimeout,
 		exportRunner:      d.ExportRunner,
 	}
@@ -130,9 +122,6 @@ func resolveDeps(d Deps) *resolvedDeps {
 	}
 	if r.buildVersion == "" {
 		r.buildVersion = buildinfo.Version
-	}
-	if r.probeTimeout <= 0 {
-		r.probeTimeout = companionProbeTimeout
 	}
 	if r.webConnectTimeout <= 0 {
 		r.webConnectTimeout = 5 * time.Second
@@ -195,13 +184,11 @@ func dispatch(ctx context.Context, a *Args, d *resolvedDeps) error {
 	case ModeConfigReload:
 		return runConfigReload(ctx, a.ConfigPath, a.SocketPath, d)
 	case ModeDoctor:
-		return runDoctor(ctx, a.ConfigPath, a.RefreshHost, d)
-	case ModeUpgrade:
-		return runUpgrade(ctx, a.ConfigPath, d)
+		return runDoctor(ctx, a.ConfigPath, d)
 	case ModeCompact:
 		return runCompact(ctx, a.ConfigPath, d)
 	case ModeInstall:
-		return runInstall(ctx, a.ConfigPath, a.InstallHost, a.InstallExecutable, a.LiveCanary, d)
+		return runInstall(ctx, a.ConfigPath, a.InstallHost, a.InstallExecutable, d)
 	case ModeUninstall:
 		return runUninstall(ctx, a.ConfigPath, a.UninstallHost, d)
 	case ModeExport:
@@ -229,14 +216,28 @@ func dispatch(ctx context.Context, a *Args, d *resolvedDeps) error {
 }
 
 var (
-	errBoundedCmdPipe        = errors.New("bounded stdout pipe unavailable")
-	errBoundedCmdStart       = errors.New("bounded command start failed")
 	errBoundedCmdTimeout     = errors.New("bounded command timed out")
 	errBoundedCmdOverflow    = errors.New("bounded command stdout overflow")
-	errBoundedCmdRead        = errors.New("bounded command stdout unreadable")
-	errBoundedCmdWait        = errors.New("bounded command wait failed")
 	errBoundedCmdInvalidUTF8 = errors.New("bounded command stdout not valid UTF-8")
 )
+
+type boundedStdoutWriter struct {
+	buf      bytes.Buffer
+	limit    int
+	overflow bool
+	cancel   context.CancelFunc
+}
+
+func (w *boundedStdoutWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.limit {
+		w.overflow = true
+		if w.cancel != nil {
+			w.cancel()
+		}
+		return 0, errBoundedCmdOverflow
+	}
+	return w.buf.Write(p)
+}
 
 func runBoundedStdoutCommand(
 	ctx context.Context,
@@ -252,116 +253,37 @@ func runBoundedStdoutCommand(
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	out := &boundedStdoutWriter{limit: maxBytes, cancel: cancel}
 	cmd := exec.CommandContext(runCtx, exe, args...)
 	if clearEnv {
-		cmd.Env = []string{} // os/exec.Cmd.Env: non-nil empty slice clears env; nil inherits parent env.
+		cmd.Env = []string{}
 	}
-	cmd.Stdin = nil
+	cmd.Stdout = out
 	cmd.Stderr = io.Discard
 	cmd.WaitDelay = 200 * time.Millisecond
 
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return -1, nil, fmt.Errorf("%w: %v", errBoundedCmdPipe, err)
-	}
-	if err := cmd.Start(); err != nil {
-		return -1, nil, fmt.Errorf("%w: %v", errBoundedCmdStart, err)
-	}
-
-	type readRes struct {
-		data []byte
-		err  error
-	}
-	readDone := make(chan readRes, 1)
-	go func() {
-		data, rErr := io.ReadAll(io.LimitReader(stdoutPipe, int64(maxBytes)+1))
-		readDone <- readRes{data: data, err: rErr}
-	}()
-
-	var res readRes
-	select {
-	case res = <-readDone:
-	case <-runCtx.Done():
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-		<-readDone
-		return -1, nil, errBoundedCmdTimeout
-	}
-
-	if len(res.data) > maxBytes {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
+	err := cmd.Run()
+	if out.overflow {
 		return -1, nil, errBoundedCmdOverflow
 	}
-	if res.err != nil {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-		_ = cmd.Wait()
-		if runCtx.Err() != nil {
-			return -1, nil, errBoundedCmdTimeout
-		}
-		return -1, nil, fmt.Errorf("%w: %v", errBoundedCmdRead, res.err)
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return -1, nil, errBoundedCmdTimeout
 	}
-
-	waitErr := cmd.Wait()
 	if runCtx.Err() != nil {
 		return -1, nil, errBoundedCmdTimeout
 	}
-	if !utf8.Valid(res.data) {
+	data := out.buf.Bytes()
+	if !utf8.Valid(data) {
 		return -1, nil, errBoundedCmdInvalidUTF8
 	}
-	if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			return exitErr.ExitCode(), res.data, nil
-		}
-		return -1, nil, fmt.Errorf("%w: %v", errBoundedCmdWait, waitErr)
-	}
-	return 0, res.data, nil
-}
-
-func probeCompanionVersionWithTimeout(ctx context.Context, binaryPath, expectedLine string, timeout time.Duration) error {
-	probeFail := func(reason string) error {
-		return fmt.Errorf("package companion version check failed: %s", reason)
-	}
-	if _, err := adapter.ValidatePackageBinary(binaryPath); err != nil {
-		return probeFail("companion binary must be a regular non-symlink executable with safe permissions")
-	}
-	if timeout <= 0 {
-		timeout = companionProbeTimeout
-	}
-	code, data, err := runBoundedStdoutCommand(ctx, binaryPath, []string{"--version"}, true, timeout, companionMaxStdoutBytes)
 	if err != nil {
-		switch {
-		case errors.Is(err, errBoundedCmdPipe):
-			return probeFail("no version output")
-		case errors.Is(err, errBoundedCmdStart):
-			return probeFail(fmt.Sprintf("cannot execute (%v)", err))
-		case errors.Is(err, errBoundedCmdTimeout):
-			return probeFail("version probe exceeded 3 seconds")
-		case errors.Is(err, errBoundedCmdOverflow):
-			return probeFail("version output exceeds 128 bytes")
-		case errors.Is(err, errBoundedCmdRead):
-			return probeFail("unreadable version output")
-		case errors.Is(err, errBoundedCmdInvalidUTF8):
-			return probeFail("version output is not UTF-8")
-		default:
-			return probeFail("version probe failed")
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), data, nil
 		}
+		return -1, nil, err
 	}
-	if code != 0 {
-		return probeFail("version probe failed")
-	}
-	trimmed := strings.TrimRight(string(data), "\r\n")
-	if trimmed != expectedLine {
-		return probeFail(fmt.Sprintf("expected `%s`", expectedLine))
-	}
-	return nil
+	return 0, data, nil
 }
 
 func verifyRegularNonSymlink(path string) error {
@@ -397,7 +319,7 @@ func resolveSiblingBinary(d *resolvedDeps, name string) (string, error) {
 	return sibling, nil
 }
 
-func runDaemon(ctx context.Context, cfgPath string, maintenance bool, d *resolvedDeps) error {
+func runDaemon(_ context.Context, cfgPath string, maintenance bool, d *resolvedDeps) error {
 	probeErr := func(reason string) error {
 		return fmt.Errorf("refusing to start a daemon that is not this package's evertraced: %s; no daemon was started", reason)
 	}
@@ -405,9 +327,8 @@ func runDaemon(ctx context.Context, cfgPath string, maintenance bool, d *resolve
 	if err != nil {
 		return probeErr(err.Error())
 	}
-	expected := "evertraced " + d.buildVersion
-	if err := probeCompanionVersionWithTimeout(ctx, daemonPath, expected, d.probeTimeout); err != nil {
-		return probeErr(err.Error())
+	if _, err := adapter.ValidatePackageBinary(daemonPath); err != nil {
+		return probeErr("companion binary must be a regular non-symlink executable with safe permissions")
 	}
 	argv := []string{daemonPath}
 	if cfgPath != "" {
@@ -706,53 +627,6 @@ func isDaemonUnavailableDialErr(err error) bool {
 	return errors.Is(err, os.ErrNotExist) ||
 		errors.Is(err, syscall.ENOENT) ||
 		errors.Is(err, syscall.ECONNREFUSED)
-}
-
-func runUpgrade(ctx context.Context, cfgPath string, d *resolvedDeps) error {
-	_, _, dataDir, err := resolveConfigAndDataDir(cfgPath, d)
-	if err != nil {
-		return err
-	}
-
-	fmt.Fprintln(d.stdout, "scope=native_store")
-	dbPath := filepath.Join(dataDir, "store", "evertrace.sqlite")
-	if _, err := os.Lstat(dbPath); errors.Is(err, os.ErrNotExist) {
-		fmt.Fprintln(d.stdout, "upgrade=noop reason=empty_store")
-		return nil
-	} else if err != nil {
-		return err
-	}
-
-	st, err := store.OpenWriter(dataDir)
-	if err != nil {
-		return err
-	}
-	verifyErr := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`PRAGMA quick_check`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		if !stmt.Step() {
-			if err := stmt.Err(); err != nil {
-				return err
-			}
-			return errors.New("sqlite quick_check returned no rows")
-		}
-		if strings.ToLower(stmt.ColumnText(0)) != "ok" {
-			return fmt.Errorf("sqlite quick_check failed: %s", stmt.ColumnText(0))
-		}
-		return nil
-	})
-	closeErr := st.Close()
-	if verifyErr != nil {
-		return verifyErr
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	fmt.Fprintln(d.stdout, "upgrade=noop profile=EVS2")
-	return nil
 }
 
 func runCompact(ctx context.Context, cfgPath string, d *resolvedDeps) error {

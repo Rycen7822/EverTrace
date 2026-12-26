@@ -160,23 +160,10 @@ func TestTypedByRefGettersVisibilityAndDaemonImporterAPIs(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if err := tx.UpsertJob(Job{
+		return tx.UpsertJob(Job{
 			JobID: "job:2", IdempotencyKey: "k2", Kind: "session_import_v1", TargetRevision: "r2",
 			AlgorithmRevision: "v1", Priority: 5, State: "queued", Attempt: 1,
 			BackoffUntilUS: int64Ptr(999999), BudgetJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-
-		if err := tx.InsertPendingRecoveryBundle(RecoveryBundle{
-			BundleID: "rb:old", RequestID: "rcr:1", RepositoryID: repoAct, WorktreeID: wtAct,
-			Status: "pending", CreatedAtUS: 10, MetadataJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		return tx.InsertPendingRecoveryBundle(RecoveryBundle{
-			BundleID: "rb:new", RequestID: "rcr:1", RepositoryID: repoAct, WorktreeID: wtAct,
-			Status: "pending", CreatedAtUS: 20, MetadataJSON: `{}`,
 		})
 	}); err != nil {
 		t.Fatalf("seed lookups: %v", err)
@@ -249,12 +236,6 @@ func TestTypedByRefGettersVisibilityAndDaemonImporterAPIs(t *testing.T) {
 		}
 		if jobs, err := rx.ListQueuedJobsByKind("session_import_v1", 500, 10); err != nil || len(jobs) != 1 || jobs[0].JobID != "job:1" {
 			t.Fatalf("ListQueuedJobsByKind = (%+v, %v)", jobs, err)
-		}
-		if _, err := rx.GetRecoveryBundle("rb:old"); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("stale pending bundle rb:old should be deleted, got %v", err)
-		}
-		if b, err := rx.GetRecoveryBundleByRequest("rcr:1"); err != nil || b.BundleID != "rb:new" {
-			t.Fatalf("GetRecoveryBundleByRequest = (%+v, %v)", b, err)
 		}
 		return rx.VerifyStoreIntegrity()
 	}); err != nil {

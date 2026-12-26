@@ -174,9 +174,6 @@ func PlanIncompatibleJobs(
 }
 
 func isJobIncompatible(job store.Job, cfg config.Config, activeConfigHash [32]byte, expectedSynthBudget string) bool {
-	if IsRetiredJobKind(job.Kind) {
-		return true
-	}
 	switch job.Kind {
 	case JobKindSessionImport:
 		return !importJobIsCurrent(job, activeConfigHash)
@@ -199,7 +196,7 @@ func isJobIncompatible(job store.Job, cfg config.Config, activeConfigHash [32]by
 		return false
 
 	case JobKindSemanticSynthesis:
-		if isRetiredOrLegacyTarget(job) {
+		if isLegacySynthesisTarget(job) {
 			return true
 		}
 		if job.ConfigHash != activeConfigHash ||
@@ -277,7 +274,7 @@ func (s *Scheduler) ClaimJob(
 		}
 		targetCurrent = cur
 		if cur && j.Kind == JobKindSessionSegmentation {
-			if buf, bErr := segment.DeriveSessionBuffer(rx, nil, j.TargetRevision, cfg.Segmentation); bErr == nil && buf != nil {
+			if buf, bErr := segment.DeriveSessionBuffer(rx, j.TargetRevision, cfg.Segmentation); bErr == nil && buf != nil {
 				forcedFallback = segment.ForcesDeterministicFallback(buf, cfg.Segmentation)
 			}
 		}
@@ -305,8 +302,7 @@ func (s *Scheduler) ClaimJob(
 	}
 
 	llmJob := IsSynthesisLLMJobKind(current.Kind)
-	respectsBackoff := llmJob || current.Kind == JobKindCapabilityInventory
-	if respectsBackoff && current.BackoffUntilUS != nil && *current.BackoffUntilUS > nowUS {
+	if llmJob && current.BackoffUntilUS != nil && *current.BackoffUntilUS > nowUS {
 		return nil, nil
 	}
 
@@ -351,7 +347,7 @@ func (s *Scheduler) ClaimJob(
 			if live.State != "queued" || live.TargetGeneration != current.TargetGeneration || live.Attempt != current.Attempt {
 				return nil
 			}
-			if respectsBackoff && live.BackoffUntilUS != nil && *live.BackoffUntilUS > nowUS {
+			if llmJob && live.BackoffUntilUS != nil && *live.BackoffUntilUS > nowUS {
 				return nil
 			}
 			superseded, err := hasNewerJobGeneration(tx.Conn(), *live)
@@ -608,9 +604,6 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 	cfg config.Config,
 	activeConfigHash [32]byte,
 ) (bool, error) {
-	if IsRetiredJobKind(job.Kind) {
-		return false, nil
-	}
 	if job.ConfigHash != activeConfigHash {
 		return false, nil
 	}
@@ -624,7 +617,7 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 
 	switch job.Kind {
 	case JobKindSemanticSynthesis:
-		if isRetiredOrLegacyTarget(job) {
+		if isLegacySynthesisTarget(job) {
 			return false, nil
 		}
 		rawPayload, err := sqlite.QueryOne(rx.Conn(), `
@@ -708,7 +701,7 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 		return true, nil
 
 	case JobKindSessionSegmentation:
-		return segment.JobTargetIsCurrent(rx, nil, job, cfg.Segmentation, activeConfigHash)
+		return segment.JobTargetIsCurrent(rx, job, cfg.Segmentation, activeConfigHash)
 
 	case JobKindQuiescedBackup:
 		return job.TargetRevision == job.JobID && job.AlgorithmRevision == BackupAlgorithmRevision, nil

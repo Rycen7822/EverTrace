@@ -133,13 +133,6 @@ func HasCompleteAppendedRecord(
 	cache *NewlineProbeCache,
 	now time.Time,
 ) (bool, error) {
-	if meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.RecordStart != nil {
-		fence := *meta.ProspectiveOrigin.RecordStart
-		if fence > 0 && durablePrefixEnd(wm, fence) < fence {
-			return true, nil
-		}
-	}
-
 	durableEnd := durableWatermarkEnd(wm, meta)
 	if id.Size <= durableEnd {
 		return false, nil

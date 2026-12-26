@@ -199,182 +199,98 @@ func (c *HTTPSemanticClient) SetMaxConcurrency(limit uint8) {
 	c.sem.SetLimit(limit)
 }
 
-func (c *HTTPSemanticClient) DetectSessionBoundaries(
+func callJSON[In, Out any](
+	c *HTTPSemanticClient,
 	ctx context.Context,
-	in BoundaryInput,
+	prompt string,
+	in In,
 	maxOut uint64,
+	capped bool,
 	admit AdmissionFunc,
-) (BoundaryDecision, Usage, error) {
-	msgCount := len(in.Messages)
-	if msgCount == 0 || msgCount > math.MaxUint32 {
-		return BoundaryDecision{}, Usage{}, ErrSchema
-	}
-	cappedOut := minU64(maxOut, c.maxOutputTokens)
-	if cappedOut == 0 {
-		return BoundaryDecision{}, Usage{}, ErrSchema
-	}
+	parse func(string) (Out, error),
+) (Out, Usage, error) {
+	var zero Out
 	inputJSON, err := encodeCompactJSON(in)
 	if err != nil {
+		return zero, Usage{}, ErrSchema
+	}
+	var content string
+	var usage Usage
+	if capped {
+		content, usage, err = c.completeJSONCapped(ctx, prompt, inputJSON, maxOut, admit)
+	} else {
+		content, usage, err = c.completeJSON(ctx, prompt, inputJSON, maxOut, admit)
+	}
+	if err != nil {
+		return zero, usage, err
+	}
+	out, err := parse(content)
+	if err != nil {
+		return zero, usage, err
+	}
+	return out, usage, nil
+}
+
+func (c *HTTPSemanticClient) DetectSessionBoundaries(
+	ctx context.Context, in BoundaryInput, maxOut uint64, admit AdmissionFunc,
+) (BoundaryDecision, Usage, error) {
+	msgCount := len(in.Messages)
+	cappedOut := minU64(maxOut, c.maxOutputTokens)
+	if msgCount == 0 || msgCount > math.MaxUint32 || cappedOut == 0 {
 		return BoundaryDecision{}, Usage{}, ErrSchema
 	}
-	content, usage, err := c.completeJSONCapped(ctx, PromptSessionBoundary, inputJSON, cappedOut, admit)
-	if err != nil {
-		return BoundaryDecision{}, usage, err
-	}
-	decision, err := ParseSessionBoundaryOutput(content, uint32(msgCount), in.IsFinal)
-	if err != nil {
-		return BoundaryDecision{}, usage, err
-	}
-	return decision, usage, nil
+	return callJSON(c, ctx, PromptSessionBoundary, in, cappedOut, true, admit, func(s string) (BoundaryDecision, error) {
+		return ParseSessionBoundaryOutput(s, uint32(msgCount), in.IsFinal)
+	})
 }
 
 func (c *HTTPSemanticClient) CompressToolChunk(
-	ctx context.Context,
-	items []ToolPreCompressItem,
-	admit AdmissionFunc,
+	ctx context.Context, items []ToolPreCompressItem, admit AdmissionFunc,
 ) ([]CompressedToolItem, Usage, error) {
-	inputJSON, err := encodeCompactJSON(toolPreCompressRequest{
-		Items: codec.NonNilSlice[ToolPreCompressItem](items),
+	req := toolPreCompressRequest{Items: codec.NonNilSlice[ToolPreCompressItem](items)}
+	return callJSON(c, ctx, PromptToolPreCompress, req, c.maxOutputTokens, false, admit, func(s string) ([]CompressedToolItem, error) {
+		return ParseToolPreCompressOutput(s, items)
 	})
-	if err != nil {
-		return nil, Usage{}, ErrSchema
-	}
-	content, usage, err := c.completeJSON(ctx, PromptToolPreCompress, inputJSON, c.maxOutputTokens, admit)
-	if err != nil {
-		return nil, usage, err
-	}
-	parsed, err := ParseToolPreCompressOutput(content, items)
-	if err != nil {
-		return nil, usage, err
-	}
-	return parsed, usage, nil
 }
 
 func (c *HTTPSemanticClient) DeriveEpisodeSummary(
-	ctx context.Context,
-	in EpisodeTrajectoryInput,
-	admit AdmissionFunc,
+	ctx context.Context, in EpisodeTrajectoryInput, admit AdmissionFunc,
 ) (EpisodeSummary, Usage, error) {
-	inputJSON, err := encodeCompactJSON(in)
-	if err != nil {
-		return EpisodeSummary{}, Usage{}, ErrSchema
-	}
-	content, usage, err := c.completeJSON(ctx, PromptEpisodeSummary, inputJSON, c.maxOutputTokens, admit)
-	if err != nil {
-		return EpisodeSummary{}, usage, err
-	}
-	summary, err := ParseEpisodeSummaryOutput(content)
-	if err != nil {
-		return EpisodeSummary{}, usage, err
-	}
-	return summary, usage, nil
+	return callJSON(c, ctx, PromptEpisodeSummary, in, c.maxOutputTokens, false, admit, ParseEpisodeSummaryOutput)
 }
 
 func (c *HTTPSemanticClient) ReconcileAssets(
-	ctx context.Context,
-	in AssetReconcileInput,
-	maxOut uint64,
-	admit AdmissionFunc,
+	ctx context.Context, in AssetReconcileInput, maxOut uint64, admit AdmissionFunc,
 ) (AssetReconcileOutput, Usage, error) {
-	inputJSON, err := encodeCompactJSON(in)
-	if err != nil {
-		return AssetReconcileOutput{}, Usage{}, ErrSchema
-	}
-	content, usage, err := c.completeJSON(ctx, PromptAssetReconcile, inputJSON, maxOut, admit)
-	if err != nil {
-		return AssetReconcileOutput{}, usage, err
-	}
-	out, err := ParseAssetReconcileOutput(content)
-	if err != nil {
-		return AssetReconcileOutput{}, usage, err
-	}
-	return out, usage, nil
+	return callJSON(c, ctx, PromptAssetReconcile, in, maxOut, false, admit, ParseAssetReconcileOutput)
 }
 
 func (c *HTTPSemanticClient) DistillProcedures(
-	ctx context.Context,
-	in ProcedureDistillInput,
-	maxOut uint64,
-	admit AdmissionFunc,
+	ctx context.Context, in ProcedureDistillInput, maxOut uint64, admit AdmissionFunc,
 ) (ProcedureDistillOutput, Usage, error) {
-	inputJSON, err := encodeCompactJSON(in)
-	if err != nil {
-		return ProcedureDistillOutput{}, Usage{}, ErrSchema
-	}
-	content, usage, err := c.completeJSON(ctx, PromptProcedureDistillation, inputJSON, maxOut, admit)
-	if err != nil {
-		return ProcedureDistillOutput{}, usage, err
-	}
-	out, err := ParseProcedureDistillationOutput(content)
-	if err != nil {
-		return ProcedureDistillOutput{}, usage, err
-	}
-	return out, usage, nil
+	return callJSON(c, ctx, PromptProcedureDistillation, in, maxOut, false, admit, ParseProcedureDistillationOutput)
 }
 
 func (c *HTTPSemanticClient) CleanupDeepDream(
-	ctx context.Context,
-	in DeepDreamCleanupInput,
-	admit AdmissionFunc,
+	ctx context.Context, in DeepDreamCleanupInput, admit AdmissionFunc,
 ) (DeepDreamCleanupOutput, Usage, error) {
-	inputJSON, err := encodeCompactJSON(in)
-	if err != nil {
-		return DeepDreamCleanupOutput{}, Usage{}, ErrSchema
-	}
-	content, usage, err := c.completeJSON(ctx, PromptDeepDreamCleanup, inputJSON, 4_096, admit)
-	if err != nil {
-		return DeepDreamCleanupOutput{}, usage, err
-	}
-	out, err := ParseDeepDreamCleanupOutput(content)
-	if err != nil {
-		return DeepDreamCleanupOutput{}, usage, err
-	}
-	return out, usage, nil
+	return callJSON(c, ctx, PromptDeepDreamCleanup, in, 4_096, false, admit, ParseDeepDreamCleanupOutput)
 }
 
 func (c *HTTPSemanticClient) InspectDeepDreamActive(
-	ctx context.Context,
-	in DeepDreamActiveInput,
-	admit AdmissionFunc,
+	ctx context.Context, in DeepDreamActiveInput, admit AdmissionFunc,
 ) (DeepDreamActiveOutput, Usage, error) {
-	inputJSON, err := encodeCompactJSON(in)
-	if err != nil {
-		return DeepDreamActiveOutput{}, Usage{}, ErrSchema
-	}
-	content, usage, err := c.completeJSON(ctx, PromptDeepDreamActiveInspect, inputJSON, 4_096, admit)
-	if err != nil {
-		return DeepDreamActiveOutput{}, usage, err
-	}
-	out, err := ParseDeepDreamActiveInspectOutput(content)
-	if err != nil {
-		return DeepDreamActiveOutput{}, usage, err
-	}
-	return out, usage, nil
+	return callJSON(c, ctx, PromptDeepDreamActiveInspect, in, 4_096, false, admit, ParseDeepDreamActiveInspectOutput)
 }
 
 func (c *HTTPSemanticClient) EvaluateDeepSearch(
-	ctx context.Context,
-	in DeepSearchRewriteInput,
-	maxOut uint64,
-	admit AdmissionFunc,
+	ctx context.Context, in DeepSearchRewriteInput, maxOut uint64, admit AdmissionFunc,
 ) (DeepSearchRewriteDecision, Usage, error) {
 	cappedOut := minU64(minU64(maxOut, DeepSearchMaxOutputTokens), c.maxOutputTokens)
 	if strings.TrimSpace(in.Query) == "" || cappedOut == 0 {
 		return DeepSearchRewriteDecision{}, Usage{}, ErrSchema
 	}
-	inputJSON, err := encodeCompactJSON(in)
-	if err != nil {
-		return DeepSearchRewriteDecision{}, Usage{}, ErrSchema
-	}
-	content, usage, err := c.completeJSONCapped(ctx, PromptDeepSearch, inputJSON, cappedOut, admit)
-	if err != nil {
-		return DeepSearchRewriteDecision{}, usage, err
-	}
-	decision, err := ParseDeepSearchOutput(content)
-	if err != nil {
-		return DeepSearchRewriteDecision{}, usage, err
-	}
-	return decision, usage, nil
+	return callJSON(c, ctx, PromptDeepSearch, in, cappedOut, true, admit, ParseDeepSearchOutput)
 }
 
 // Reasoning models spend max_tokens/max_output_tokens on hidden chain-of-thought; grant headroom up to

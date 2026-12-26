@@ -237,21 +237,6 @@ func TestMaintenanceRepositoryAccessOverviewAndTransitions(t *testing.T) {
 	opsSeedWorktree(t, env.store, wt2, repoA, "missing", "/workspace/repo-a-wt2", 1, nowUS)
 	opsSeedWorktree(t, env.store, wtArchived, repoA, "archived", "/workspace/repo-a-old", 1, nowUS)
 
-	invJobIDs := make([]model.JobID, 10)
-	maintWriteTx(t, env.store, func(tx *store.Tx) error {
-		for i := range invJobIDs {
-			invJobIDs[i] = opsMustJobID(t)
-			if err := tx.UpsertCapabilityInventory(store.CapabilityInventory{
-				JobID: invJobIDs[i].String(), RepositoryID: repoA.String(), WorktreeID: wt1.String(),
-				Cwd: "/workspace/repo-a", RepositoryRevision: 1, SnapshotCasRef: "blake3:0000",
-				RecordedAtUS: nowUS + int64(i)*1000, PayloadJSON: `{}`,
-			}); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-
 	page1, err := env.svc.RepositoryAccessOverview(ctx, nil, 1)
 	if err != nil || len(page1.Items) != 1 || page1.NextCursor == nil {
 		t.Fatalf("page1 = (%+v, %v), want 1 item + next cursor", page1, err)
@@ -268,9 +253,6 @@ func TestMaintenanceRepositoryAccessOverviewAndTransitions(t *testing.T) {
 	if len(itemA.Worktrees) != 2 {
 		t.Fatalf("expected 2 non-terminal worktrees, got %d", len(itemA.Worktrees))
 	}
-	if len(itemA.LatestInventoryRefs) != 8 || itemA.LatestInventoryRefs[0].JobID != invJobIDs[9] {
-		t.Fatalf("expected 8 inventory refs starting with latest (%s), got %+v", invJobIDs[9], itemA.LatestInventoryRefs)
-	}
 
 	mustSetRepoAccess(t, env.svc, RepoAccessRequest{
 		RepositoryID: repoA, Action: ipc.RepositoryAccessDisable,
@@ -278,21 +260,13 @@ func TestMaintenanceRepositoryAccessOverviewAndTransitions(t *testing.T) {
 	}, ipc.HumanActionConflict)
 
 	_, err = env.svc.SetRepositoryAccess(ctx, RepoAccessRequest{
-		RepositoryID: repoA, Action: ipc.RepositoryAccessRescan,
+		RepositoryID: repoA, Action: ipc.RepositoryAccessRescan, WorktreeID: &wt1,
 		ExpectedRepositoryRevision: 1, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
 	})
 	opsAssertDomainErr(t, err, model.ErrorInvalidInput)
 
 	mustSetRepoAccess(t, env.svc, RepoAccessRequest{
-		RepositoryID: repoA, Action: ipc.RepositoryAccessRescan, WorktreeID: &wt1,
-		ExpectedRepositoryRevision: 1, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
-	}, ipc.HumanActionApplied)
-	if got := mustFindRepoOverview(t, env.svc, repoA); len(got.ActiveInventoryJobs) != 1 {
-		t.Fatalf("expected 1 active inventory job after rescan(wt1), got %d", len(got.ActiveInventoryJobs))
-	}
-
-	mustSetRepoAccess(t, env.svc, RepoAccessRequest{
-		RepositoryID: repoA, Action: ipc.RepositoryAccessRescan, WorktreeID: &wt1,
+		RepositoryID: repoA, Action: ipc.RepositoryAccessEnable,
 		ExpectedRepositoryRevision: 1, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
 	}, ipc.HumanActionNoDelta)
 
@@ -313,30 +287,30 @@ func TestMaintenanceRepositoryAccessOverviewAndTransitions(t *testing.T) {
 	})
 	opsAssertDomainErr(t, err, model.ErrorIdempotencyConflict)
 
-	if it := mustFindRepoOverview(t, env.svc, repoA); !it.UserDisabled || it.RepositoryRevision != 2 || len(it.ActiveInventoryJobs) != 0 {
-		t.Fatalf("expected disabled rev=2 activeJobs=0, got %+v", it)
+	if it := mustFindRepoOverview(t, env.svc, repoA); !it.UserDisabled || it.ReadAllowed || it.RepositoryRevision != 2 {
+		t.Fatalf("expected disabled rev=2, got %+v", it)
 	}
 
 	mustSetRepoAccess(t, env.svc, RepoAccessRequest{
-		RepositoryID: repoA, Action: ipc.RepositoryAccessRescan, WorktreeID: &wt1,
+		RepositoryID: repoA, Action: ipc.RepositoryAccessDisable,
 		ExpectedRepositoryRevision: 2, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
-	}, ipc.HumanActionUnavailable)
+	}, ipc.HumanActionNoDelta)
 
 	enReqID := opsMustRequestID(t)
 	enRes := mustSetRepoAccess(t, env.svc, RepoAccessRequest{
-		RepositoryID: repoA, Action: ipc.RepositoryAccessEnable, WorktreeID: &wt1,
+		RepositoryID: repoA, Action: ipc.RepositoryAccessEnable,
 		ExpectedRepositoryRevision: 2, ExpectedFrontier: env.frontier(), RequestID: enReqID,
 	}, ipc.HumanActionApplied)
-	if enRes.CurrentRevisionRef == nil || *enRes.CurrentRevisionRef != enReqID.String() {
-		t.Fatalf("enable repoA CurrentRevisionRef mismatch: %+v", enRes)
+	wantRev3 := fmt.Sprintf("%s@3", repoA)
+	if enRes.CurrentRevisionRef == nil || *enRes.CurrentRevisionRef != wantRev3 {
+		t.Fatalf("enable repoA CurrentRevisionRef = %+v, want %q", enRes, wantRev3)
 	}
-	if it := mustFindRepoOverview(t, env.svc, repoA); !it.UserDisabled || it.RepositoryRevision != 2 ||
-		len(it.ActiveInventoryJobs) != 1 || it.ActiveInventoryJobs[0].String() != enReqID.String() {
-		t.Fatalf("expected pending-enable rev=2 user_disabled=true activeJobs=[%s], got %+v", enReqID, it)
+	if it := mustFindRepoOverview(t, env.svc, repoA); it.UserDisabled || it.TrustRevoked || !it.ReadAllowed || it.RepositoryRevision != 3 {
+		t.Fatalf("expected synchronously re-enabled rev=3 read_allowed=true, got %+v", it)
 	}
 	mustSetRepoAccess(t, env.svc, RepoAccessRequest{
 		RepositoryID: repoA, Action: ipc.RepositoryAccessEnable, WorktreeID: &wt1,
-		ExpectedRepositoryRevision: 2, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
+		ExpectedRepositoryRevision: 3, ExpectedFrontier: env.frontier(), RequestID: opsMustRequestID(t),
 	}, ipc.HumanActionNoDelta)
 }
 
@@ -1073,27 +1047,6 @@ func TestMaintenanceConfigReloadNoABBADeadlock(t *testing.T) {
 		})
 	})
 
-	t.Run("set_repository_access_barrier", func(t *testing.T) {
-		runBarrierCase(t, 654, func(st *store.Store) func(*Service, model.RequestID, uint64) error {
-			repoID, wtID := opsMustRepoID(t), opsMustWorktreeID(t)
-			opsSeedRepo(t, st, repoID, "/workspace/abba-repo", 1, false, false, fixedNow.UnixMicro())
-			opsSeedWorktree(t, st, wtID, repoID, "active", "/workspace/abba-repo", 1, fixedNow.UnixMicro())
-			return func(svc *Service, reqID model.RequestID, frontier uint64) error {
-				res, err := svc.SetRepositoryAccess(ctx, RepoAccessRequest{
-					RequestID: reqID, ExpectedFrontier: frontier, RepositoryID: repoID,
-					ExpectedRepositoryRevision: 1, Action: ipc.RepositoryAccessRescan, WorktreeID: &wtID, Actor: "cli_admin",
-				})
-				if err != nil {
-					return err
-				}
-				if res.Status != ipc.HumanActionApplied {
-					return fmt.Errorf("unexpected repo access status: %+v", res)
-				}
-				return nil
-			}
-		})
-	})
-
 	t.Run("in_flight_reload_rollback_gating", func(t *testing.T) {
 		inCommitAudit := make(chan struct{})
 		releaseAudit := make(chan struct{})
@@ -1196,9 +1149,13 @@ func TestMaintenanceConfigReloadNoABBADeadlock(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < iters; i++ {
 				if rs, err := svc.ReadState(ctx); err == nil {
+					action := ipc.RepositoryAccessDisable
+					if i%2 == 1 {
+						action = ipc.RepositoryAccessEnable
+					}
 					_, _ = svc.SetRepositoryAccess(ctx, RepoAccessRequest{
 						RequestID: opsMustRequestID(t), ExpectedFrontier: rs.Frontier, RepositoryID: repoID,
-						ExpectedRepositoryRevision: 1, Action: ipc.RepositoryAccessRescan, WorktreeID: &wtID, Actor: "cli_admin",
+						ExpectedRepositoryRevision: 1, Action: action, Actor: "cli_admin",
 					})
 				}
 			}

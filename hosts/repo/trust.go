@@ -162,7 +162,6 @@ var globalTrustFileCache = NewStampCache[trustFileCacheKey, trustFileStamp, cach
 
 func ResetTrustCaches() {
 	globalTrustFileCache.Clear()
-	globalAgyTrustCache.Clear()
 }
 
 func ancestorsAreRealDirs(path string, allowMissing bool) bool {

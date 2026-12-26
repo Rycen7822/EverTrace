@@ -15,7 +15,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,7 +34,6 @@ import (
 	"evertrace/hosts/adapter/pi"
 	"evertrace/hosts/importer"
 	"evertrace/hosts/ingest"
-	"evertrace/hosts/recovery"
 	"evertrace/hosts/repo"
 	"evertrace/memory/forgetting"
 	"evertrace/memory/llm"
@@ -47,11 +45,6 @@ import (
 	"evertrace/storage/vector"
 
 	"github.com/google/uuid"
-	"golang.org/x/sys/unix"
-)
-
-const (
-	defaultRecoveryPreflightTimeoutMs uint32 = 15_000
 )
 
 type Daemon struct {
@@ -60,7 +53,7 @@ type Daemon struct {
 	configPath         string
 	dataDir            string
 	startupMaintenance bool
-	browseOnly         bool
+	paused             bool
 	clock              func() time.Time
 	lookupEnv          func(string) (string, bool)
 	logger             *slog.Logger
@@ -85,14 +78,13 @@ type Daemon struct {
 	agyAdapter    *agy.Adapter
 	adapters      map[adapter.HostKind]adapter.HostAdapter
 	bindings      *mcp.BindingAuthority
-	hostCanary    *HostCanaryService
+	hostRegistry  *HostRegistry
 	readAuthority *repo.ReadAuthority
 	ingestSvc     *ingest.Service
 	importerDeps  *importer.Dependencies
-	catalogSvc    *importer.CatalogService
-	importWorker  *importer.ImportWorker
-	importAdmin   *importer.Admin
-	inventorySvc  *importer.InventoryService
+	catalogSvc   *importer.CatalogService
+	importWorker *importer.ImportWorker
+	importAdmin  *importer.Admin
 
 	forgetting   *forgetting.Engine
 	procedureSvc *procedure.Service
@@ -101,8 +93,6 @@ type Daemon struct {
 	dreamSvc     *dream.Service
 	reviewSvc    *governance.ReviewService
 	opsSvc       *ops.Service
-	bundleStore  *sqliteBundleStore
-	recoverySvc  *recovery.RecoveryBarrierService
 	mcpSvc       *mcp.Service
 	barrier      *scheduler.MaintenanceBarrier
 	scheduler    *scheduler.Scheduler
@@ -110,15 +100,9 @@ type Daemon struct {
 	ipcServer *ipc.LocalServer
 	webLeases *WebLeaseController
 
-	snapMu             sync.Mutex
-	snapGeneration     uint64
-	snapLimits         wire.SpoolLimits
-	recoveryGate       wire.RecoveryGateMode
-	recoveryManifestID string
-	currentSnap        *wire.RuntimeSnapshot
-
-	recoveryGateMu sync.RWMutex
-	recoveryPaused atomic.Bool
+	snapMu         sync.Mutex
+	snapGeneration uint64
+	currentSnap    *wire.RuntimeSnapshot
 
 	watchRejectMu      sync.Mutex
 	lastWatchRejectKey string
@@ -194,8 +178,16 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 	if err != nil {
 		return nil, formatStartupErr("resolve data_dir", err)
 	}
-	if err := ensurePrivateDataDirs(rawDataDir); err != nil {
-		return nil, formatStartupErr("prepare private data_dir", err)
+	for _, dir := range []string{
+		rawDataDir,
+		filepath.Join(rawDataDir, "runtime"),
+		filepath.Join(rawDataDir, "keys"),
+		filepath.Join(rawDataDir, "spool"),
+		filepath.Join(rawDataDir, "cas"),
+	} {
+		if err := store.EnsurePrivateDir(dir); err != nil {
+			return nil, formatStartupErr("prepare private data_dir", err)
+		}
 	}
 	dataDir, err := filepath.EvalSymlinks(rawDataDir)
 	if err != nil {
@@ -216,7 +208,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		configPath:         cfgPath,
 		dataDir:            dataDir,
 		startupMaintenance: opts.Maintenance,
-		browseOnly:         opts.BrowseOnly,
+		paused:             opts.Paused,
 		clock:              clkFn,
 		lookupEnv:          lookupEnv,
 		logger:             logger,
@@ -271,12 +263,6 @@ func (d *Daemon) initStorage(ctx context.Context, opts Options, clkFn func() tim
 	}
 	d.store = st
 
-	if opts.VerifyJournal {
-		if err := verifyStoreIntegrity(ctx, d.store); err != nil {
-			return nil, formatStartupErr("verify journal", err)
-		}
-	}
-
 	devKey, err := security.NewDeviceKeyStore(filepath.Join(d.dataDir, "keys")).LoadOrCreate()
 	if err != nil {
 		return nil, formatStartupErr("load device key", err)
@@ -287,7 +273,7 @@ func (d *Daemon) initStorage(ctx context.Context, opts Options, clkFn func() tim
 	if err != nil {
 		return nil, formatStartupErr("read store metadata", err)
 	}
-	d.initRuntimeSnapshotDefaults(opts)
+	d.initRuntimeSnapshotDefaults()
 	return prevHash, nil
 }
 
@@ -328,8 +314,8 @@ func (d *Daemon) initServices(
 		return formatStartupErr("init mcp binding authority", err)
 	}
 	d.bindings = bindings
-	d.hostCanary = newHostCanaryService(d.dataDir, d.configPath, d.lookupEnv, d.adapters, d.bindings)
-	d.readAuthority = d.hostCanary.BuildReadAuthority()
+	d.hostRegistry = newHostRegistry(d.dataDir, d.configPath, d.lookupEnv, d.adapters)
+	d.readAuthority = d.hostRegistry.BuildReadAuthority()
 	d.ingestSvc = ingest.NewService(d.store, d.deviceKey, ingest.WithClock(clkFn))
 
 	homeDir, _ := d.lookupEnv("HOME")
@@ -341,7 +327,7 @@ func (d *Daemon) initServices(
 		Policy:        cfg.SessionImport,
 		ConfigHash:    initialCfg.Hash(),
 		Adapters:      d.adapters,
-		RootsProvider: d.hostCanary.CatalogRoots,
+		RootsProvider: d.hostRegistry.CatalogRoots,
 		Clock:         clkFn,
 		HomeDir:       homeDir,
 	}
@@ -349,7 +335,6 @@ func (d *Daemon) initServices(
 	d.catalogSvc = importer.NewCatalogService(d.importerDeps)
 	d.importWorker = importer.NewImportWorker(d.importerDeps)
 	d.importAdmin = importer.NewAdmin(d.importerDeps)
-	d.inventorySvc = importer.NewInventoryService(d.importerDeps)
 
 	forg, err := forgetting.New(d.store, forgetting.WithClock(clkFn))
 	if err != nil {
@@ -359,7 +344,6 @@ func (d *Daemon) initServices(
 
 	d.procedureSvc = procedure.NewService(
 		d.store,
-		procedure.WithClock(func() int64 { return clkFn().UnixMicro() }),
 		procedure.WithIncludeProbationary(cfg.Procedure.IncludeProbationary),
 	)
 	d.extractSvc = extract.NewService(d.store, d.semanticClient, d.embeddingClient, clk)
@@ -379,13 +363,6 @@ func (d *Daemon) initServices(
 		governance.WithReviewVitalitySyncHook(d.forgetting.SyncVitalityOverlay),
 	)
 
-	d.bundleStore = &sqliteBundleStore{store: d.store}
-	recSvc, err := recovery.NewRecoveryBarrierService(d.bundleStore, d.deviceKey, recovery.ClampRecoveryLimits(cfg.Recovery))
-	if err != nil {
-		return formatStartupErr("init recovery barrier service", err)
-	}
-	d.recoverySvc = recSvc
-
 	cfgMgr, err := config.NewManager(d.configPath, initialCfg, config.ManagerHooks{
 		ReplayAudit:     d.replayConfigAudit,
 		Prepare:         d.prepareConfigReload,
@@ -403,8 +380,8 @@ func (d *Daemon) initServices(
 		Config:           initialCfg,
 		ConfigManager:    d.cfgMgr,
 		ReadAuthority:    d.readAuthority,
-		SchedulerPaused:  opts.BrowseOnly || opts.Maintenance,
-		RegisteredHosts:  d.hostCanary.RegisteredHosts(),
+		SchedulerPaused:  opts.Paused || opts.Maintenance,
+		RegisteredHosts:  d.hostRegistry.RegisteredHosts(),
 		RerankFunc:       governanceRerankFunc(d.rerankClient, d.cfgMgr, clkFn),
 		VitalitySyncHook: d.forgetting.SyncVitalityOverlay,
 		Clock:            clkFn,
@@ -475,12 +452,9 @@ func (d *Daemon) initScheduler(
 		Distill:            d.distillSvc,
 		Catalog:            d.catalogSvc,
 		Importer:           d.importWorker,
-		Inventory:          d.inventorySvc,
 		CoreAutoHandler:    d.reviewSvc.ExecuteCoreAutomaticJob,
 		MaintenanceBarrier: d.barrier,
 		MaintenanceHooks: scheduler.MaintenanceHooks{
-			QuiesceRecovery:         d.quiesceRecoveryForMaintenance,
-			ResumeRecovery:          d.resumeRecoveryAfterMaintenance,
 			SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
 			ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
 		},
@@ -492,16 +466,13 @@ func (d *Daemon) initScheduler(
 				NowUS:                   d.nowUS(),
 			}
 		},
-		Paused: opts.BrowseOnly || opts.Maintenance,
+		Paused: opts.Paused || opts.Maintenance,
 	})
 	if err != nil {
 		return formatStartupErr("init scheduler", err)
 	}
 	d.scheduler = sched
 
-	if _, err := d.recoverySvc.ReconcilePendingOnStartup(ctx); err != nil {
-		return formatStartupErr("reconcile pending recovery bundles", err)
-	}
 	if !opts.Maintenance {
 		if err := d.reconcilePendingSupportContracts(ctx); err != nil {
 			d.logger.Warn("startup support contract reconciliation warning", "err", err)
@@ -517,7 +488,7 @@ func (d *Daemon) Serve(ctx context.Context) error {
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
-	if !d.browseOnly && !d.startupMaintenance {
+	if !d.paused && !d.startupMaintenance {
 		d.scheduler.Start(runCtx)
 	}
 
@@ -579,7 +550,6 @@ func (d *Daemon) Serve(ctx context.Context) error {
 			<-serverErrCh
 		}
 	}
-	d.drainRecoveryBarriers()
 	d.cleanupResources()
 
 	if errors.Is(serveErr, context.Canceled) {
@@ -670,7 +640,6 @@ func (d *Daemon) Close() {
 	if d.webLeases != nil {
 		_ = d.webLeases.Close(d.shutdownGrace)
 	}
-	d.drainRecoveryBarriers()
 	d.cleanupResources()
 }
 
@@ -697,34 +666,14 @@ func (d *Daemon) cleanupResources() {
 	})
 }
 
-func (d *Daemon) initRuntimeSnapshotDefaults(opts Options) {
-	limits := wire.DefaultSpoolLimits()
-	var (
-		gen         uint64 = 1
-		recGate            = wire.RecoveryGateDisabled
-		recManifest        = ""
-	)
-
+func (d *Daemon) initRuntimeSnapshotDefaults() {
+	var gen uint64 = 1
 	if prev, err := wire.LoadRuntimeSnapshot(wire.SnapshotPath(d.dataDir)); err == nil && prev != nil {
 		gen = prev.Generation + 1
-		if prevLimits, lErr := prev.SpoolLimits(); lErr == nil {
-			limits = prevLimits
-		}
-		if prev.RecoveryGate == wire.RecoveryGateActive && prev.RecoveryAdapterManifestID != "" {
-			recGate = wire.RecoveryGateActive
-			recManifest = prev.RecoveryAdapterManifestID
-		}
-	}
-	if opts.RecoveryAdapterManifestID != "" {
-		recGate = wire.RecoveryGateActive
-		recManifest = opts.RecoveryAdapterManifestID
 	}
 
 	d.snapMu.Lock()
 	d.snapGeneration = gen
-	d.snapLimits = limits
-	d.recoveryGate = recGate
-	d.recoveryManifestID = recManifest
 	d.snapMu.Unlock()
 }
 
@@ -735,26 +684,7 @@ func (d *Daemon) publishRuntimeSnapshotForConfig(_ context.Context, cfg *config.
 	d.snapMu.Lock()
 	defer d.snapMu.Unlock()
 
-	budget := recovery.ClampRecoveryLimits(cfg.Config().Recovery)
-	timeoutMs := uint32(budget.Timeout.Milliseconds())
-	if timeoutMs == 0 || timeoutMs > 120_000 {
-		timeoutMs = defaultRecoveryPreflightTimeoutMs
-	}
-	snap, err := wire.ForDataDir(
-		d.dataDir,
-		d.snapGeneration,
-		d.snapLimits,
-		wire.RecoverySnapshotSettings{
-			Gate:                   d.recoveryGate,
-			PreflightTimeoutMs:     timeoutMs,
-			EffectiveConfigHash:    cfg.Hash(),
-			AdapterManifestID:      d.recoveryManifestID,
-			ClassifierRevision:     recovery.RecoveryClassifierRevision,
-			MaxBundleBytes:         uint64(budget.MaxBundleBytes),
-			MaxUntrackedFileBytes:  uint64(budget.MaxUntrackedFileBytes),
-			MaxUntrackedTotalBytes: uint64(budget.MaxUntrackedTotalBytes),
-		},
-	)
+	snap, err := wire.ForDataDir(d.dataDir, d.snapGeneration, cfg.Hash())
 	if err != nil {
 		return err
 	}
@@ -807,9 +737,6 @@ func (d *Daemon) applyLiveConfig(eff *config.EffectiveConfig) {
 	}
 	if d.reviewSvc != nil {
 		d.reviewSvc.UpdateLiveConfig(hash, cfg.GlobalPromotion)
-	}
-	if d.recoverySvc != nil {
-		_ = d.recoverySvc.SetBudget(recovery.ClampRecoveryLimits(cfg.Recovery))
 	}
 	if d.opsSvc != nil {
 		d.opsSvc.SetConfig(eff)
@@ -1028,24 +955,6 @@ func (d *Daemon) commitConfigAudit(ctx context.Context, audit config.ReloadAudit
 	})
 }
 
-func (d *Daemon) quiesceRecoveryForMaintenance(_ context.Context) error {
-	d.recoveryPaused.Store(true)
-	d.recoveryGateMu.Lock()
-	return nil
-}
-
-func (d *Daemon) resumeRecoveryAfterMaintenance(_ context.Context) error {
-	d.recoveryPaused.Store(false)
-	d.recoveryGateMu.Unlock()
-	return nil
-}
-
-func (d *Daemon) drainRecoveryBarriers() {
-	d.recoveryPaused.Store(true)
-	d.recoveryGateMu.Lock()
-	d.recoveryGateMu.Unlock()
-}
-
 func (d *Daemon) notifyFrontierAdvanced() {
 	if d.scheduler != nil {
 		d.scheduler.NotifyDurable()
@@ -1055,12 +964,6 @@ func (d *Daemon) notifyFrontierAdvanced() {
 
 func (d *Daemon) nowUS() int64 {
 	return d.clock().UnixMicro()
-}
-
-func verifyStoreIntegrity(ctx context.Context, st *store.Store) error {
-	return st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		return rx.VerifyStoreIntegrity()
-	})
 }
 
 func loadPreviousConfigHash(ctx context.Context, st *store.Store) (*[32]byte, error) {
@@ -1108,41 +1011,4 @@ func (d *Daemon) reconcilePendingSupportContracts(ctx context.Context) error {
 		}
 	}
 	return nil
-}
-
-func ensurePrivateDataDirs(dataDir string) error {
-	if err := ensurePrivateDir(dataDir); err != nil {
-		return err
-	}
-	for _, sub := range []string{"runtime", "keys", "spool", "cas"} {
-		if err := ensurePrivateDir(filepath.Join(dataDir, sub)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func ensurePrivateDir(dir string) error {
-	euid := uint32(os.Geteuid())
-	var st unix.Stat_t
-	err := unix.Lstat(dir, &st)
-	if err == nil {
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-			return fmt.Errorf("path %q is not a directory", dir)
-		}
-		if st.Uid != euid {
-			return fmt.Errorf("directory %q is not owned by current user", dir)
-		}
-		if st.Mode&0o077 != 0 {
-			return fmt.Errorf("directory %q has group/other permissions %04o", dir, st.Mode&0o777)
-		}
-		return nil
-	}
-	if !errors.Is(err, unix.ENOENT) {
-		return err
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	return os.Chmod(dir, 0o700)
 }

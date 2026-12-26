@@ -442,10 +442,6 @@ func TestExecute_ConcurrentReadSafety_Race(t *testing.T) {
 					errs <- fmt.Errorf("IsCurrent: %w", err)
 					return
 				}
-				if _, _, _, err := h.svc.TargetRepositoryAndRefs(context.Background(), job); err != nil {
-					errs <- fmt.Errorf("TargetRepositoryAndRefs: %w", err)
-					return
-				}
 			}
 		}()
 	}

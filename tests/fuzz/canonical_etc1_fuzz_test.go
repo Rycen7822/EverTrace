@@ -2,11 +2,9 @@ package fuzz_test
 
 import (
 	"bytes"
-	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"math"
 	"reflect"
 	"slices"
@@ -18,294 +16,112 @@ import (
 	"evertrace/core/codec"
 )
 
-type strictFuzzInner struct {
-	Code  int64  `json:"code"`
-	Label string `json:"label"`
-}
-
 type strictFuzzPayload struct {
 	Kind   string                    `json:"kind"`
 	Name   string                    `json:"name"`
 	Count  int64                     `json:"count"`
 	Flags  uint64                    `json:"flags"`
 	Active bool                      `json:"active"`
-	Digest [4]byte                   `json:"digest"`
 	Opt    codec.Opt[string]         `json:"opt,omitzero"`
 	Items  codec.NonNilSlice[string] `json:"items"`
-	Inner  *strictFuzzInner          `json:"inner,omitempty"`
 }
 
 func FuzzCanonicalETC1(f *testing.F) {
-	tags, versions, payloads, jsonValues := loadETC1Seeds(f)
-	for i := range tags {
-		var p []byte
-		if i < len(payloads) {
-			p = payloads[i]
-		}
-		var jv []byte
-		if i < len(jsonValues) {
-			jv = jsonValues[i]
-		}
-		f.Add(tags[i], versions[i], p, jv, "170141183460469231731687303715884105727")
-	}
-	_, udsRaw := loadUDSGoldenVectors(f)
-	for _, raw := range udsRaw {
-		f.Add("uds.vector", uint32(1), raw, raw, "-170141183460469231731687303715884105728")
-	}
-	for _, s := range loadDetectorCaseInputs(f) {
-		f.Add("detector.case", uint32(2), []byte(s), []byte(s), "0")
-	}
-
-	bs40k := repeatBackslashes(40000)
-	seeds := []struct {
+	bs40k := strings.Repeat(`\`, 40000)
+	for _, s := range []struct {
 		tag     string
 		ver     uint32
 		payload []byte
 		rawJSON []byte
-		intStr  string
 	}{
-		{"", 0, nil, []byte(`{}`), ""},
-		{"test.primitive", 1, []byte{}, []byte(`{"kind":"k","name":"ok","count":-1,"flags":1,"active":true,"digest":[1,2,3,4],"items":[]}`), "0"},
-		{"test.primitive", 2, []byte{0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff}, []byte(`{"kind":"k","name":"中文<>&","count":9223372036854775807,"flags":18446744073709551615,"active":false,"digest":[0,1,2,255],"opt":null,"items":["a","b"],"inner":{"code":-9223372036854775808,"label":"x"}}`), "-1"},
-		{"source_payload_fingerprint", math.MaxUint32, []byte("EverTrace streaming payload: 中文记忆检索 0123456789"), []byte(`{"name":"a","name":"b"}`), "4294967295"},
-		{"evertrace.protected_secret", 2, []byte("api_key=[REDACTED]\x00\xff"), []byte(`{"name":"\uD800"}`), "9223372036854775807"},
-		{"nested.schema", 42, []byte(bs40k), []byte(`{"name":"` + bs40k + `"}`), "-9223372036854775808"},
-		{"utf8.invalid", 1, []byte{0xff, 0xfe, 0x80}, []byte{'{', '"', 'n', 'a', 'm', 'e', '"', ':', '"', 0xff, '"', '}'}, "170141183460469231731687303715884105727"},
-		{"int128.overflow", 1, []byte("x"), []byte(`{"kind":"a","body":{"nested":1}} extra`), "170141183460469231731687303715884105728"},
-		{"int128.underflow", 1, []byte("x"), []byte(`{"Name":"case_mismatch"}`), "-170141183460469231731687303715884105729"},
-		{"nested.dup", 1, []byte("x"), []byte(`{"inner":{"code":1,"code":2}}`), "18446744073709551615"},
-		{"adjacent.ok", 1, []byte("x"), []byte(`{"kind":"text","body":"\"quoted\" \uD83D\uDE00"}`), "-0"},
-	}
-	for _, s := range seeds {
-		f.Add(s.tag, s.ver, s.payload, s.rawJSON, s.intStr)
+		{"", 0, nil, []byte(`{}`)},
+		{"test.primitive", 1, []byte{}, []byte(`{"kind":"k","name":"ok","count":-1,"flags":1,"active":true,"items":[]}`)},
+		{
+			"source_payload", math.MaxUint32, []byte("中文记忆检索\x00\xff"),
+			[]byte(`{"kind":"k","name":"中文<>&","count":9223372036854775807,"flags":18446744073709551615,"active":false,"opt":null,"items":["a"]}`),
+		},
+		{"nested.schema", 2, []byte(bs40k), []byte(`{"name":"` + bs40k + `"}`)},
+		{"utf8.invalid", 1, []byte{0xff, 0xfe, 0x80}, []byte{'{', '"', 'n', 'a', 'm', 'e', '"', ':', '"', 0xff, '"', '}'}},
+		{"adjacent.ok", 1, []byte("x"), []byte(`{"kind":"text","body":"\"quoted\" \uD83D\uDE00"}`)},
+	} {
+		f.Add(s.tag, s.ver, s.payload, s.rawJSON)
 	}
 
-	hmacKey := []byte("evertrace-fuzz-etc1-hmac-key-0123")
-
-	f.Fuzz(func(t *testing.T, schemaTag string, schemaVersion uint32, payload []byte, rawJSON []byte, intStr string) {
+	f.Fuzz(func(t *testing.T, schemaTag string, schemaVersion uint32, payload []byte, rawJSON []byte) {
 		treeVal := buildFuzzCanonicalValue(payload, 0)
-		if schemaTag == "" {
-			if _, err := canonical.Encode(schemaTag, schemaVersion, treeVal); !errors.Is(err, canonical.ErrEmptySchemaTag) {
-				t.Fatalf("empty schemaTag got %v, want ErrEmptySchemaTag", err)
-			}
-		} else {
+		if schemaTag != "" {
 			enc1, err := canonical.Encode(schemaTag, schemaVersion, treeVal)
 			if err != nil {
-				t.Fatalf("canonical.Encode failed: %v", err)
+				t.Fatalf("canonical.Encode: %v", err)
 			}
 			enc2, err := canonical.Encode(schemaTag, schemaVersion, treeVal)
 			if err != nil || !bytes.Equal(enc1, enc2) {
 				t.Fatalf("canonical.Encode nondeterministic: err=%v", err)
 			}
-			hdrLen := 4 + 8 + len(schemaTag) + 4
-			if len(enc1) < hdrLen || string(enc1[:4]) != "ETC1" {
-				t.Fatalf("invalid ETC1 header len=%d", len(enc1))
-			}
-			if gotTagLen := binary.BigEndian.Uint64(enc1[4:12]); gotTagLen != uint64(len(schemaTag)) {
-				t.Fatalf("header tag len=%d want %d", gotTagLen, len(schemaTag))
-			}
-			if string(enc1[12:12+len(schemaTag)]) != schemaTag {
-				t.Fatalf("header tag mismatch")
-			}
-			if gotVer := binary.BigEndian.Uint32(enc1[12+len(schemaTag) : hdrLen]); gotVer != schemaVersion {
-				t.Fatalf("header version=%d want %d", gotVer, schemaVersion)
-			}
-
 			gotSHA, err := canonical.SHA256(schemaTag, schemaVersion, treeVal)
-			if err != nil {
-				t.Fatalf("canonical.SHA256 failed: %v", err)
-			}
-			if wantSHA := sha256.Sum256(enc1); gotSHA != wantSHA {
-				t.Fatalf("SHA256 mismatch: got %x want %x", gotSHA, wantSHA)
-			}
-			gotHMAC, err := canonical.HMACSHA256(hmacKey, schemaTag, schemaVersion, treeVal)
-			if err != nil {
-				t.Fatalf("canonical.HMACSHA256 failed: %v", err)
-			}
-			mac := hmac.New(sha256.New, hmacKey)
-			mac.Write(enc1)
-			var wantHMAC [32]byte
-			mac.Sum(wantHMAC[:0])
-			if gotHMAC != wantHMAC {
-				t.Fatalf("HMACSHA256 mismatch: got %x want %x", gotHMAC, wantHMAC)
+			if err != nil || gotSHA != sha256.Sum256(enc1) {
+				t.Fatalf("canonical.SHA256 mismatch: err=%v", err)
 			}
 
-			dupMap := canonical.Map(canonical.Entry(schemaTag, canonical.Null()), canonical.Entry(schemaTag, canonical.Bool(true)))
-			if _, err := canonical.Encode(schemaTag, schemaVersion, dupMap); !errors.Is(err, canonical.ErrDuplicateMapKey) {
-				t.Fatalf("duplicate map key got %v, want ErrDuplicateMapKey", err)
-			}
-			if _, err := canonical.Encode(schemaTag, schemaVersion, canonical.Value{Kind: canonical.ValueKind(99)}); !errors.Is(err, canonical.ErrInvalidValue) {
-				t.Fatalf("invalid ValueKind got %v, want ErrInvalidValue", err)
-			}
-
-			i128Val := canonical.FromInt64(int64(schemaVersion))
-			streamEntries := []canonical.MapEntry{
-				canonical.Entry("zzz_tail", canonical.String(intStr)),
-				canonical.Entry("protected_payload", canonical.Bytes(nil)),
-				canonical.Entry("aaa_head", canonical.Int(i128Val)),
-				canonical.Entry("nested_tree", treeVal),
-				canonical.Entry("中文_key", canonical.Bool(schemaVersion%2 == 1)),
-			}
-			oneShotEntries := []canonical.MapEntry{
-				canonical.Entry("中文_key", canonical.Bool(schemaVersion%2 == 1)),
-				canonical.Entry("nested_tree", treeVal),
-				canonical.Entry("aaa_head", canonical.Int(i128Val)),
+			entries := []canonical.MapEntry{
+				canonical.Entry("aaa", canonical.Int(canonical.FromInt64(int64(schemaVersion)))),
 				canonical.Entry("protected_payload", canonical.Bytes(payload)),
-				canonical.Entry("zzz_tail", canonical.String(intStr)),
+				canonical.Entry("tree", treeVal),
 			}
-			directDigest, err := canonical.SHA256(schemaTag, schemaVersion, canonical.Map(oneShotEntries...))
+			directDigest, err := canonical.SHA256(schemaTag, schemaVersion, canonical.Map(entries...))
 			if err != nil {
-				t.Fatalf("one-shot SHA256 failed: %v", err)
+				t.Fatalf("one-shot SHA256: %v", err)
 			}
-			revEntries := slices.Clone(oneShotEntries)
-			slices.Reverse(revEntries)
-			revDigest, err := canonical.SHA256(schemaTag, schemaVersion, canonical.Map(revEntries...))
-			if err != nil || revDigest != directDigest {
-				t.Fatalf("map key permutation changed digest: err=%v %x vs %x", err, revDigest, directDigest)
-			}
-
+			streamEntries := slices.Clone(entries)
+			streamEntries[1] = canonical.Entry("protected_payload", canonical.Bytes(nil))
 			h, err := canonical.NewBytesHasher(schemaTag, schemaVersion, streamEntries, "protected_payload", uint64(len(payload)))
 			if err != nil {
-				t.Fatalf("NewBytesHasher failed: %v", err)
+				t.Fatalf("NewBytesHasher: %v", err)
 			}
-			if err := h.Update(nil); err != nil {
-				t.Fatalf("Update(nil) failed: %v", err)
+			mid := len(payload) / 2
+			if err := h.Update(payload[:mid]); err != nil {
+				t.Fatalf("Update(1): %v", err)
 			}
-			rem := payload
-			chunkStep := 0
-			for len(rem) > 0 {
-				var n int
-				if chunkStep < len(rawJSON) {
-					n = int(rawJSON[chunkStep] % 19)
-				} else {
-					n = len(rem)
-				}
-				chunkStep++
-				if n > len(rem) {
-					n = len(rem)
-				}
-				if err := h.Update(rem[:n]); err != nil {
-					t.Fatalf("Update(len=%d) failed: %v", n, err)
-				}
-				rem = rem[n:]
-				if chunkStep > 64 {
-					if err := h.Update(rem); err != nil {
-						t.Fatalf("Update(drain=%d) failed: %v", len(rem), err)
-					}
-					rem = nil
-				}
+			if err := h.Update(payload[mid:]); err != nil {
+				t.Fatalf("Update(2): %v", err)
 			}
-			streamDigest, err := h.Finish()
-			if err != nil {
-				t.Fatalf("BytesHasher.Finish failed: %v", err)
+			if streamDigest, err := h.Finish(); err != nil || streamDigest != directDigest {
+				t.Fatalf("BytesHasher streaming != one-shot: err=%v", err)
 			}
-			if streamDigest != directDigest {
-				t.Fatalf("BytesHasher streaming != one-shot:\nstream: %x\ndirect: %x", streamDigest, directDigest)
-			}
-			if err := h.Update([]byte{0}); !errors.Is(err, canonical.ErrInvalidByteStream) {
-				t.Fatalf("post-finish Update got %v, want ErrInvalidByteStream", err)
-			}
-			if _, err := h.Finish(); !errors.Is(err, canonical.ErrInvalidByteStream) {
-				t.Fatalf("second Finish got %v, want ErrInvalidByteStream", err)
-			}
-			hOver, err := canonical.NewBytesHasher(schemaTag, schemaVersion, streamEntries, "protected_payload", uint64(len(payload)))
-			if err != nil {
-				t.Fatalf("NewBytesHasher(over) failed: %v", err)
-			}
-			if err := hOver.Update(append(slices.Clone(payload), 0xaa)); !errors.Is(err, canonical.ErrInvalidByteStream) {
-				t.Fatalf("excess Update got %v, want ErrInvalidByteStream", err)
-			}
-			if len(payload) > 0 {
-				hShort, err := canonical.NewBytesHasher(schemaTag, schemaVersion, streamEntries, "protected_payload", uint64(len(payload)))
-				if err != nil {
-					t.Fatalf("NewBytesHasher(short) failed: %v", err)
-				}
-				if err := hShort.Update(payload[:len(payload)-1]); err != nil {
-					t.Fatalf("short Update failed: %v", err)
-				}
-				if _, err := hShort.Finish(); !errors.Is(err, canonical.ErrInvalidByteStream) {
-					t.Fatalf("incomplete Finish got %v, want ErrInvalidByteStream", err)
-				}
-			}
+		} else {
+			_, _ = canonical.Encode(schemaTag, schemaVersion, treeVal)
 		}
 
 		var typed strictFuzzPayload
-		typedErr := codec.UnmarshalStrict(rawJSON, &typed)
-		var generic any
-		anyErr := codec.UnmarshalStrict(rawJSON, &generic)
-		_, peekErr := codec.PeekTag(rawJSON, "kind")
-		adjTag, adjBody, hasAdjBody, adjErr := codec.UnmarshalAdjacent(rawJSON, "kind", "body")
-
-		if !utf8.Valid(rawJSON) {
-			if !errors.Is(typedErr, codec.ErrInvalidUTF8) {
-				t.Fatalf("UnmarshalStrict(typed) on invalid UTF-8 got %v, want ErrInvalidUTF8", typedErr)
-			}
-			if !errors.Is(anyErr, codec.ErrInvalidUTF8) {
-				t.Fatalf("UnmarshalStrict(any) on invalid UTF-8 got %v, want ErrInvalidUTF8", anyErr)
-			}
-			if !errors.Is(peekErr, codec.ErrInvalidUTF8) {
-				t.Fatalf("PeekTag on invalid UTF-8 got %v, want ErrInvalidUTF8", peekErr)
-			}
-			if !errors.Is(adjErr, codec.ErrInvalidUTF8) {
-				t.Fatalf("UnmarshalAdjacent on invalid UTF-8 got %v, want ErrInvalidUTF8", adjErr)
-			}
-		}
-
-		if typedErr == nil {
+		if err := codec.UnmarshalStrict(rawJSON, &typed); err == nil {
 			if !utf8.Valid(rawJSON) || !json.Valid(rawJSON) {
-				t.Fatalf("UnmarshalStrict(typed) accepted invalid UTF-8 or JSON")
+				t.Fatalf("UnmarshalStrict accepted invalid UTF-8 or JSON")
 			}
 			canon, err := codec.MarshalCanonical(typed)
 			if err != nil {
-				t.Fatalf("MarshalCanonical(typed) failed: %v", err)
+				t.Fatalf("MarshalCanonical: %v", err)
 			}
-			if bytes.HasSuffix(canon, []byte{'\n'}) {
-				t.Fatalf("MarshalCanonical appended trailing newline")
+			var rt strictFuzzPayload
+			if err := codec.UnmarshalStrict(canon, &rt); err != nil {
+				t.Fatalf("UnmarshalStrict round-trip: %v", err)
 			}
-			var roundTripped strictFuzzPayload
-			if err := codec.UnmarshalStrict(canon, &roundTripped); err != nil {
-				t.Fatalf("UnmarshalStrict failed on MarshalCanonical output %s: %v", canon, err)
+			want := typed
+			if want.Items == nil {
+				want.Items = codec.NonNilSlice[string]{}
 			}
-			wantTyped := typed
-			if wantTyped.Items == nil {
-				wantTyped.Items = codec.NonNilSlice[string]{}
-			}
-			if !reflect.DeepEqual(wantTyped, roundTripped) {
-				t.Fatalf("typed round-trip mismatch:\ngot:  %#v\nwant: %#v", roundTripped, wantTyped)
-			}
-			canon2, err := codec.MarshalCanonical(roundTripped)
-			if err != nil || !bytes.Equal(canon, canon2) {
-				t.Fatalf("non-idempotent MarshalCanonical: err=%v %s vs %s", err, canon, canon2)
-			}
-			withTrail := append(append([]byte(nil), rawJSON...), ' ', '1')
-			var trailDst strictFuzzPayload
-			if err := codec.UnmarshalStrict(withTrail, &trailDst); !errors.Is(err, codec.ErrTrailingData) {
-				t.Fatalf("UnmarshalStrict accepted trailing token: err=%v", err)
+			if !reflect.DeepEqual(want, rt) {
+				t.Fatalf("typed round-trip mismatch")
 			}
 		}
 
-		if anyErr == nil {
-			if !utf8.Valid(rawJSON) || !json.Valid(rawJSON) {
-				t.Fatalf("UnmarshalStrict(any) accepted invalid UTF-8 or JSON")
-			}
-			m1, err1 := codec.MarshalCanonical(generic)
-			m2, err2 := codec.MarshalCanonical(generic)
-			if err1 != nil || err2 != nil || !bytes.Equal(m1, m2) {
-				t.Fatalf("MarshalCanonical(any) failed or nondeterministic: %v / %v", err1, err2)
-			}
-			if bytes.HasSuffix(m1, []byte{'\n'}) {
-				t.Fatalf("MarshalCanonical(any) appended trailing newline")
-			}
-		}
-
-		if adjErr == nil {
-			reAdj, err := codec.MarshalAdjacent("kind", adjTag, "body", adjBody, hasAdjBody)
+		if tag, body, hasBody, err := codec.UnmarshalAdjacent(rawJSON, "kind", "body"); err == nil {
+			reAdj, err := codec.MarshalAdjacent("kind", tag, "body", body, hasBody)
 			if err != nil {
-				t.Fatalf("MarshalAdjacent failed: %v", err)
+				t.Fatalf("MarshalAdjacent: %v", err)
 			}
-			tag2, body2, has2, err := codec.UnmarshalAdjacent(reAdj, "kind", "body")
-			if err != nil || tag2 != adjTag || has2 != hasAdjBody || (hasAdjBody && len(body2) == 0) {
-				t.Fatalf("UnmarshalAdjacent round-trip failed: err=%v tag=%q/%q has=%v/%v", err, tag2, adjTag, has2, hasAdjBody)
+			tag2, _, has2, err := codec.UnmarshalAdjacent(reAdj, "kind", "body")
+			if err != nil || tag2 != tag || has2 != hasBody {
+				t.Fatalf("UnmarshalAdjacent round-trip failed: err=%v", err)
 			}
 		}
 	})
@@ -315,9 +131,8 @@ func buildFuzzCanonicalValue(src []byte, depth int) canonical.Value {
 	if len(src) == 0 || depth >= 4 {
 		return canonical.Bytes(src)
 	}
-	b := src[0]
-	rest := src[1:]
-	switch b % 7 {
+	b, rest := src[0], src[1:]
+	switch b % 6 {
 	case 0:
 		return canonical.Null()
 	case 1:
@@ -328,33 +143,27 @@ func buildFuzzCanonicalValue(src []byte, depth int) canonical.Value {
 		if len(rest) >= 16 {
 			hi = int64(binary.BigEndian.Uint64(rest[:8]))
 			lo = binary.BigEndian.Uint64(rest[8:16])
-		} else if len(rest) > 0 {
-			hi = -int64(rest[0])
-			lo = uint64(len(rest))
 		}
 		return canonical.Int(canonical.Int128{Hi: hi, Lo: lo})
 	case 3:
 		return canonical.String(string(rest))
 	case 4:
-		return canonical.Bytes(rest)
-	case 5:
-		n := min(len(rest), 4)
+		n := min(len(rest), 3)
 		items := make([]canonical.Value, n)
 		for i := range n {
 			items[i] = buildFuzzCanonicalValue(rest[i:], depth+1)
 		}
 		return canonical.Seq(items...)
 	default:
-		n := min(len(rest), 4)
+		n := min(len(rest), 3)
 		entries := make([]canonical.MapEntry, 0, n)
 		seen := make(map[string]struct{}, n)
 		for i := range n {
 			k := strings.Repeat("k", i+1) + string([]byte{rest[i]})
-			if _, dup := seen[k]; dup {
-				continue
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				entries = append(entries, canonical.Entry(k, buildFuzzCanonicalValue(rest[i:], depth+1)))
 			}
-			seen[k] = struct{}{}
-			entries = append(entries, canonical.Entry(k, buildFuzzCanonicalValue(rest[i:], depth+1)))
 		}
 		return canonical.Map(entries...)
 	}

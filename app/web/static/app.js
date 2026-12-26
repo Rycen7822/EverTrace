@@ -3589,42 +3589,6 @@ $("system-overview").onclick = (event) => {
     void loadSystemOverview(true);
     return;
   }
-  const hostBtn = event.target.closest("[data-run-host-check]");
-  if (hostBtn && !hostBtn.disabled) {
-    const initialStatusBox = $("host-check-status");
-    const origLabel = hostBtn.textContent;
-    hostBtn.disabled = true;
-    hostBtn.textContent = "检测中…";
-    if (initialStatusBox) {
-      initialStatusBox.className = "system-inline-note";
-      initialStatusBox.textContent = "正在检测本地客户端上报链路（不会调用付费模型）…";
-    }
-    void apiStatus("host-check", { host_id: hostBtn.dataset.runHostCheck }).then(({ ok, data }) => {
-      const statusBox = $("host-check-status");
-      if (!statusBox) return;
-      if (!ok) {
-        statusBox.textContent = `连接检测未能执行：${data.error || "服务暂不可用"}`;
-        return;
-      }
-      const d = data.diagnostic || {};
-      const label = data.status_label || d.status || "未知";
-      const prefix = d.simulated_local_smoke ? "模拟冒烟结果（合成事件，非实际宿主投递）" : "检测结果";
-      const suffix = d.simulated_local_smoke ? "（未触发付费模型；实际触发需在新 Antigravity 会话中验证）" : "（未触发付费模型）";
-      statusBox.className = d.status === "observed" ? "system-inline-note system-inline-note-ok" : "system-inline-note";
-      statusBox.textContent = `${prefix}：${label} · 本地通道${d.native_delivery_observed ? "已验证" : "未观测"}`
-        + ` · MCP 响应${d.mcp_claim_consumed ? "已验证" : "未观测"}`
-        + ` · 采集回执${d.capture_receipt_observed ? "已入库" : "未观测"}${suffix}`;
-    }).catch(() => {
-      const statusBox = $("host-check-status");
-      if (statusBox) statusBox.textContent = "连接检测请求失败，请确认本地服务正在运行。";
-    }).finally(() => {
-      if (hostBtn.isConnected) {
-        hostBtn.disabled = false;
-        hostBtn.textContent = origLabel;
-      }
-    });
-    return;
-  }
   const repoBtn = event.target.closest("[data-repo-access]");
   if (repoBtn && !repoBtn.disabled) {
     const row = repoBtn.closest("[data-repo-id]");
@@ -3638,12 +3602,7 @@ $("system-overview").onclick = (event) => {
       repository_revision: Number(row.dataset.repoRev),
       action,
     };
-    if (action !== "disable") {
-      payload.worktree_id = row.querySelector("[data-repo-worktree]")?.value || null;
-      const inv = row.querySelector("[data-repo-inventory]")?.value || "";
-      if (inv) payload.inventory_ref = inv;
-    }
-    const actionLabel = { enable: "启用并扫描", rescan: "重新扫描", disable: "禁用读取" }[action] || action;
+    const actionLabel = { enable: "启用读取", disable: "禁用读取" }[action] || action;
     void apiStatus("repository-access", payload).then(({ ok, data }) => {
       const fb = $("repo-access-status");
       if (fb) {

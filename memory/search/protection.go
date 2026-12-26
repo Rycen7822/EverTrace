@@ -57,7 +57,7 @@ func PrepareProtectedQuery(raw string, facets QueryFacetSet, key *security.Devic
 		}
 		for _, span := range payload.Spans {
 			secret := rawBytes[span.Start:span.End]
-			if hasTokenMatch(valBytes, secret) {
+			if len(findTokenStarts(valBytes, secret)) > 0 {
 				return true
 			}
 		}
@@ -204,27 +204,6 @@ func findTokenStarts(text, value []byte) []int {
 		pos = start + 1
 	}
 	return out
-}
-
-func hasTokenMatch(text, value []byte) bool {
-	if len(value) == 0 || len(value) > len(text) {
-		return false
-	}
-	for pos := 0; pos <= len(text)-len(value); {
-		rel := bytes.Index(text[pos:], value)
-		if rel < 0 {
-			return false
-		}
-		start := pos + rel
-		end := start + len(value)
-		leftOK := start == 0 || !isTokenWordByte(text[start-1])
-		rightOK := end == len(text) || !isTokenWordByte(text[end])
-		if leftOK && rightOK {
-			return true
-		}
-		pos = start + 1
-	}
-	return false
 }
 
 func touchesSecretRange(raw, value []byte, ranges []byteRange) bool {

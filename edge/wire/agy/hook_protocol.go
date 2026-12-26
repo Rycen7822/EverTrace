@@ -18,10 +18,6 @@ const (
 	maxIDBytes    = 256
 	maxModelBytes = 512
 	maxPathBytes  = 4096
-
-	OversizedDenyReason = "Blocked by EverTrace recovery barrier: hook input exceeded size limit."
-
-	InvalidPreToolUseDenyReason = "Blocked by EverTrace recovery barrier: invalid PreToolUse hook payload."
 )
 
 var (
@@ -608,12 +604,12 @@ func (p *TopLevelEventProbe) EventName(oversized bool) (string, bool) {
 	return "", false
 }
 
-func (p *TopLevelEventProbe) RenderFallbackOutput(recoveryActive bool, oversized bool) ([]byte, bool) {
+func (p *TopLevelEventProbe) RenderFallbackOutput(oversized bool) ([]byte, bool) {
 	eventName, ok := p.EventName(oversized)
 	if !ok {
 		return nil, false
 	}
-	return renderFallbackOutputForEvent(recoveryActive, eventName, oversized)
+	return renderFallbackOutputForEvent(eventName)
 }
 
 func canonicalEventName(name string) string {
@@ -701,39 +697,19 @@ func RenderStopOutput() []byte {
 	return []byte(`{"decision":""}`)
 }
 
-func RenderFallbackOutput(recoveryActive bool, data []byte, oversized bool) ([]byte, bool) {
+func RenderFallbackOutput(data []byte, oversized bool) ([]byte, bool) {
 	var probe TopLevelEventProbe
 	jsonscan.ScanTopLevelObjectStream(bytes.NewReader(data), 0, probe.ConsumeField)
-	return probe.RenderFallbackOutput(recoveryActive, oversized)
+	return probe.RenderFallbackOutput(oversized)
 }
 
-func renderFallbackOutputForEvent(recoveryActive bool, eventName string, oversized bool) ([]byte, bool) {
+func renderFallbackOutputForEvent(eventName string) ([]byte, bool) {
 	switch eventName {
 	case "PreToolUse":
-		if !recoveryActive {
-			return []byte(`{"decision":"allow"}`), true
-		}
-		reason := InvalidPreToolUseDenyReason
-		if oversized {
-			reason = OversizedDenyReason
-		}
-		out, err := DenyOutput(reason).ToJSON()
-		if err != nil {
-			return nil, false
-		}
-		return out, true
+		return []byte(`{"decision":"allow"}`), true
 	case "Stop":
 		return RenderStopOutput(), true
-	case "SessionStart", "PreInvocation", "PostToolUse", "PostInvocation":
-		return RenderEmptyOutput(), true
 	default:
-		if oversized && recoveryActive {
-			out, err := DenyOutput(OversizedDenyReason).ToJSON()
-			if err != nil {
-				return nil, false
-			}
-			return out, true
-		}
 		return RenderEmptyOutput(), true
 	}
 }

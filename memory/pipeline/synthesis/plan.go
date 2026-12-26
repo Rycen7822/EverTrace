@@ -14,7 +14,9 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/segment"
+	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
@@ -54,7 +56,7 @@ func RetryNotBeforeUS(status model.DerivationRunStatus, createdAtUS int64, wallT
 		}
 		delay := int64(5_000_000) << shift
 		wallI64 := int64(min(wallTimeUS, uint64(math.MaxInt64)))
-		t := satAddI64(satAddI64(createdAtUS, wallI64), delay)
+		t := textguard.SatAddI64(textguard.SatAddI64(createdAtUS, wallI64), delay)
 		return &t
 	default:
 		return nil
@@ -63,7 +65,6 @@ func RetryNotBeforeUS(status model.DerivationRunStatus, createdAtUS int64, wallT
 
 func CollectEpisode(
 	r store.Reader,
-	cas segment.CASReader,
 	ep model.WorkEpisode,
 	trigger model.SemanticDigestTrigger,
 ) (*PreparedEpisode, error) {
@@ -117,7 +118,7 @@ func CollectEpisode(
 		if _, isSup := suppressed[rec.SourceObservationID]; isSup {
 			continue
 		}
-		role, text, ok := segment.ExtractSynthesisEntry(rec, cas)
+		role, text, ok := segment.ExtractSynthesisEntry(rec)
 		if !ok || strings.TrimSpace(text) == "" {
 			continue
 		}
@@ -162,37 +163,29 @@ func CollectEpisode(
 
 	// Codex rollout logs emit adjacent mirror copies (event_msg Message vs response_item Other);
 	// collapse 1-to-1 pairs, preferring the Message obs ref.
-	entries := make([]TrajectoryEntry, 0, len(rawEntries))
-	paired := make([]bool, 0, len(rawEntries))
-	for _, raw := range rawEntries {
-		if n := len(entries); n > 0 {
-			prev := &entries[n-1]
-			if !paired[n-1] && prev.Role.IsMessage() && raw.role.IsMessage() &&
-				prev.IsOtherRole != raw.isOtherRole && prev.Text == raw.text {
-				if prev.IsOtherRole && !raw.isOtherRole {
-					*prev = TrajectoryEntry{
-						Reference:             raw.reference,
-						Role:                  raw.role,
-						EventTimeUS:           raw.eventTimeUS,
-						Text:                  raw.text,
-						IsOtherRole:           raw.isOtherRole,
-						HasObjectiveGrounding: prev.HasObjectiveGrounding || raw.hasObjectiveGrounding,
-					}
-				}
-				paired[n-1] = true
-				continue
-			}
-		}
-		entries = append(entries, TrajectoryEntry{
+	rawTrajectory := make([]TrajectoryEntry, len(rawEntries))
+	for i, raw := range rawEntries {
+		rawTrajectory[i] = TrajectoryEntry{
 			Reference:             raw.reference,
 			Role:                  raw.role,
 			EventTimeUS:           raw.eventTimeUS,
 			Text:                  raw.text,
 			IsOtherRole:           raw.isOtherRole,
 			HasObjectiveGrounding: raw.hasObjectiveGrounding,
-		})
-		paired = append(paired, false)
+		}
 	}
+	entries := segment.CollapseAdjacentMirrorPairs(rawTrajectory,
+		func(prev, cur *TrajectoryEntry) bool {
+			return prev.Role.IsMessage() && cur.Role.IsMessage() &&
+				prev.IsOtherRole != cur.IsOtherRole && prev.Text == cur.Text
+		},
+		func(prev *TrajectoryEntry, cur TrajectoryEntry) {
+			if prev.IsOtherRole && !cur.IsOtherRole {
+				cur.HasObjectiveGrounding = prev.HasObjectiveGrounding || cur.HasObjectiveGrounding
+				*prev = cur
+			}
+		},
+	)
 
 	selectedDirectRefs := SelectBoundedDirectRefs(entries, nil, MaxSelectedDirectRefs)
 	userMsgCount := 0
@@ -276,17 +269,7 @@ func PlanJobs(
 			FROM work_episodes e
 			WHERE e.is_current = 1
 			  AND e.semantic_watermark < e.source_watermark
-			  AND (e.repository_id IS NULL OR (
-			      NOT EXISTS (
-			          SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id
-			      )
-			      AND NOT EXISTS (
-			          SELECT 1 FROM repositories r
-			          WHERE r.repository_id = e.repository_id
-			            AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-			      )
-			  ))
-		`, func(stmt *sqlite3.Stmt) error {
+			  AND `+extract.NullableRepoAllowedSQL("e.repository_id"), func(stmt *sqlite3.Stmt) error {
 			var ep model.WorkEpisode
 			if json.Unmarshal([]byte(stmt.ColumnText(0)), &ep) != nil {
 				return nil
@@ -407,17 +390,7 @@ func RetryFailedJobs(
 		JOIN work_episodes e ON e.revision_id = j.target_revision AND e.is_current = 1
 		WHERE j.kind = ?
 		  AND j.state = 'failed'
-		  AND (e.repository_id IS NULL OR (
-		      NOT EXISTS (
-		          SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id
-		      )
-		      AND NOT EXISTS (
-		          SELECT 1 FROM repositories r
-		          WHERE r.repository_id = e.repository_id
-		            AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		      )
-		  ))
-	`, func(stmt *sqlite3.Stmt) error {
+		  AND `+extract.NullableRepoAllowedSQL("e.repository_id"), func(stmt *sqlite3.Stmt) error {
 		job := store.ScanJob(stmt)
 		epJSON := stmt.ColumnText(18)
 

@@ -9,9 +9,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
+	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
@@ -30,7 +30,6 @@ const (
 	ModeConfigShowEffective
 	ModeConfigReload
 	ModeDoctor
-	ModeUpgrade
 	ModeCompact
 	ModeInstall
 	ModeUninstall
@@ -79,23 +78,12 @@ func (h UninstallHostTarget) SingleHost() (HostTarget, bool) {
 	}
 }
 
-type RefreshHostSpec struct {
-	Registered *HostTarget
-	Executable string
-	Host       *HostTarget
-}
-
 type AdminSessionAction string
 
 const (
 	AdminSessionQueue  AdminSessionAction = "queue"
 	AdminSessionRevoke AdminSessionAction = "revoke"
 )
-
-type HostLocator struct {
-	Executable string
-	Config     string
-}
 
 type Args struct {
 	ConfigPath string
@@ -105,11 +93,8 @@ type Args struct {
 
 	SocketPath string
 
-	RefreshHost *RefreshHostSpec
-
 	InstallHost       *HostTarget
 	InstallExecutable string
-	LiveCanary        bool
 
 	UninstallHost UninstallHostTarget
 
@@ -118,8 +103,6 @@ type Args struct {
 	BackupJobID model.JobID
 
 	RestoreBackupPath string
-
-	MCPHostLocator *HostLocator
 
 	WebPort uint16
 
@@ -258,11 +241,6 @@ func ParseArgs(raw []string) (*Args, error) {
 		}
 	case "--doctor":
 		out.Mode = ModeDoctor
-		refresh, err := parseDoctorRefresh(cur)
-		if err != nil {
-			return nil, err
-		}
-		out.RefreshHost = refresh
 	case "--install":
 		if err := parseInstallArgs(cur, out); err != nil {
 			return nil, err
@@ -274,8 +252,6 @@ func ParseArgs(raw []string) (*Args, error) {
 			return nil, err
 		}
 		out.UninstallHost = target
-	case "--upgrade":
-		out.Mode = ModeUpgrade
 	case "--compact":
 		out.Mode = ModeCompact
 	case "--backup":
@@ -322,7 +298,7 @@ func ParseArgs(raw []string) (*Args, error) {
 			if !utf8.ValidString(val) {
 				return nil, rejectedErr("--export requires UTF-8 object refs")
 			}
-			if val == "" || strings.HasPrefix(val, "--") || hasControlChars(val) || len(val) > 512 {
+			if val == "" || strings.HasPrefix(val, "--") || codec.HasControlRune(val) || len(val) > 512 {
 				return nil, rejectedErr(msgRefsRequired)
 			}
 			refs = append(refs, val)
@@ -333,11 +309,9 @@ func ParseArgs(raw []string) (*Args, error) {
 		out.ExportRefs = refs
 	case "--mcp":
 		out.Mode = ModeMCP
-		loc, err := parseMCPLocator(cur)
-		if err != nil {
+		if err := validateMCPLocator(cur); err != nil {
 			return nil, err
 		}
-		out.MCPHostLocator = loc
 	case "--admin":
 		if err := parseAdminArgs(cur, out); err != nil {
 			return nil, err
@@ -392,7 +366,6 @@ func parseInstallArgs(cur *argCursor, out *Args) error {
 	var (
 		host       *HostTarget
 		executable string
-		liveCanary bool
 	)
 	for {
 		arg, ok := cur.next()
@@ -409,11 +382,6 @@ func parseInstallArgs(cur *argCursor, out *Args) error {
 				return err
 			}
 			host = &h
-		case arg == "--live-canary":
-			if liveCanary {
-				return usageErr()
-			}
-			liveCanary = true
 		case strings.HasPrefix(arg, "--"):
 			if executable != "" {
 				return usageErr()
@@ -433,7 +401,6 @@ func parseInstallArgs(cur *argCursor, out *Args) error {
 	}
 	out.InstallHost = host
 	out.InstallExecutable = executable
-	out.LiveCanary = liveCanary
 	return nil
 }
 
@@ -463,78 +430,27 @@ func parseUninstallHost(cur *argCursor) (UninstallHostTarget, error) {
 	}
 }
 
-func parseDoctorRefresh(cur *argCursor) (*RefreshHostSpec, error) {
+func validateMCPLocator(cur *argCursor) error {
 	flag, ok := cur.next()
 	if !ok {
-		return nil, nil
-	}
-	if flag != "--refresh-host" {
-		return nil, usageErr()
-	}
-	var (
-		host       *HostTarget
-		executable string
-	)
-	for {
-		arg, ok := cur.next()
-		if !ok {
-			break
-		}
-		switch {
-		case arg == "--host":
-			if host != nil {
-				return nil, usageErr()
-			}
-			h, err := parseHostTarget(cur)
-			if err != nil {
-				return nil, err
-			}
-			host = &h
-		case strings.HasPrefix(arg, "--"):
-			if executable != "" {
-				return nil, usageErr()
-			}
-			return nil, rejectedErr(msgPathRequired)
-		case executable == "":
-			if arg == "" {
-				return nil, usageErr()
-			}
-			executable = arg
-		default:
-			return nil, usageErr()
-		}
-	}
-	switch {
-	case executable != "":
-		return &RefreshHostSpec{Host: host, Executable: executable}, nil
-	case host != nil:
-		return &RefreshHostSpec{Registered: host}, nil
-	default:
-		return nil, usageErr()
-	}
-}
-
-func parseMCPLocator(cur *argCursor) (*HostLocator, error) {
-	flag, ok := cur.next()
-	if !ok {
-		return nil, nil
+		return nil
 	}
 	if flag != "--host-executable" {
-		return nil, rejectedErr(msgMCPLocatorRequired)
+		return rejectedErr(msgMCPLocatorRequired)
 	}
 	exe, err := parsePathArg(cur)
 	if err != nil {
-		return nil, rejectedErr(msgMCPLocatorRequired)
+		return rejectedErr(msgMCPLocatorRequired)
 	}
 	cfgFlag, ok := cur.next()
 	if !ok || cfgFlag != "--host-config" {
-		return nil, rejectedErr(msgMCPLocatorRequired)
+		return rejectedErr(msgMCPLocatorRequired)
 	}
 	cfg, err := parsePathArg(cur)
 	if err != nil || !filepath.IsAbs(exe) || !filepath.IsAbs(cfg) {
-		return nil, rejectedErr(msgMCPLocatorRequired)
+		return rejectedErr(msgMCPLocatorRequired)
 	}
-	return &HostLocator{Executable: exe, Config: cfg}, nil
+	return nil
 }
 
 func parseAdminArgs(cur *argCursor, out *Args) error {
@@ -659,8 +575,8 @@ func validAdminSessionID(value string) bool {
 	return true
 }
 
-func parseStrictUint16(s string) (uint16, bool) {
-	if len(s) == 0 || len(s) > 5 {
+func parseDecimalUint(s string, bitSize int) (uint64, bool) {
+	if len(s) == 0 {
 		return 0, false
 	}
 	for i := 0; i < len(s); i++ {
@@ -668,36 +584,18 @@ func parseStrictUint16(s string) (uint16, bool) {
 			return 0, false
 		}
 	}
-	v, err := strconv.ParseUint(s, 10, 16)
-	if err != nil {
-		return 0, false
-	}
-	return uint16(v), true
+	v, err := strconv.ParseUint(s, 10, bitSize)
+	return v, err == nil
+}
+
+func parseStrictUint16(s string) (uint16, bool) {
+	v, ok := parseDecimalUint(s, 16)
+	return uint16(v), ok
 }
 
 func parseStrictPositiveUint32(s string) (uint32, bool) {
-	if len(s) == 0 || len(s) > 10 {
-		return 0, false
-	}
-	for i := 0; i < len(s); i++ {
-		if s[i] < '0' || s[i] > '9' {
-			return 0, false
-		}
-	}
-	v, err := strconv.ParseUint(s, 10, 32)
-	if err != nil || v == 0 {
-		return 0, false
-	}
-	return uint32(v), true
-}
-
-func hasControlChars(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
+	v, ok := parseDecimalUint(s, 32)
+	return uint32(v), ok && v > 0
 }
 
 func ResolveConfigPath(explicit string, lookupEnv func(string) (string, bool)) (string, error) {
@@ -743,14 +641,12 @@ Modes:
   --web [--port PORT]
       Request an on-demand local WebUI lease from the running daemon in the foreground.
       Default: 127.0.0.1:18473 (pass --port 0 for an ephemeral port).
-  --doctor [--refresh-host [--host codex|pi|agy] [HOST_EXECUTABLE]]
+  --doctor
   --config-check
   --config-show | --config-show-effective
   --config-reload [--socket ABSOLUTE_SOCKET_PATH]
-  --install HOST_EXECUTABLE [--host codex|pi|agy] [--live-canary]
+  --install HOST_EXECUTABLE [--host codex|pi|agy]
   --uninstall [--host codex|pi|agy|all]
-  --upgrade
-      Verify the existing native store offline.
   --compact
       Compact the SQLite store and reclaim space offline.
   --backup create
@@ -769,14 +665,7 @@ Use evertrace --web and inspect the job in System for its final result.`
 }
 
 func absPath(p string) (string, error) {
-	if filepath.IsAbs(p) {
-		return filepath.Clean(p), nil
-	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
-	}
-	return filepath.Clean(abs), nil
+	return filepath.Abs(p)
 }
 
 type validEnum interface {

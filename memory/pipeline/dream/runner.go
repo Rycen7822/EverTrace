@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"slices"
 	"strings"
 
@@ -550,9 +549,7 @@ func checkRefsAdmissionInReader(r store.Reader, repoID model.RepositoryID, obsRe
 		return nil, ErrBaseConflict
 	}
 
-	scope, err := store.InspectSourceRefsScope(r, obsRefs, store.SourceRefsScopeOpts{
-		FailOnMissingObs: true,
-	})
+	scope, err := store.InspectSourceRefsScope(r, obsRefs, store.SourceRefsScopeOpts{FailOnMissingObs: true})
 	if err != nil {
 		return nil, err
 	}
@@ -560,17 +557,15 @@ func checkRefsAdmissionInReader(r store.Reader, repoID model.RepositoryID, obsRe
 		return nil, ErrBaseConflict
 	}
 
-	repoSet := make(map[string]struct{}, len(scope.Repos)+2)
-	wtSet := make(map[string]struct{}, len(scope.Worktrees)+2)
+	closureRefs := make([]string, 0, len(scope.Repos)+len(scope.Worktrees)+len(scope.Tasks)+4)
 	for _, rk := range scope.Repos {
 		if _, parseErr := model.ParseRepositoryID(rk); parseErr != nil {
 			return nil, ErrBaseConflict
 		}
-		repoSet[rk] = struct{}{}
+		closureRefs = append(closureRefs, rk)
 	}
-	for _, wk := range scope.Worktrees {
-		wtSet[wk] = struct{}{}
-	}
+	closureRefs = append(closureRefs, scope.Worktrees...)
+	closureRefs = append(closureRefs, scope.Tasks...)
 
 	instSeen := make(map[string]struct{}, len(scope.SourceInstanceIDs))
 	for _, id := range scope.SourceInstanceIDs {
@@ -596,56 +591,23 @@ func checkRefsAdmissionInReader(r store.Reader, repoID model.RepositoryID, obsRe
 			if _, parseErr := model.ParseRepositoryID(rk); parseErr != nil {
 				return nil, ErrBaseConflict
 			}
-			repoSet[rk] = struct{}{}
+			closureRefs = append(closureRefs, rk)
 		}
-		for _, wk := range extraScope.Worktrees {
-			wtSet[wk] = struct{}{}
-		}
+		closureRefs = append(closureRefs, extraScope.Worktrees...)
 	}
 
-	if len(scope.Tasks) > 0 {
-		closures, err := store.ResolveTaskScopeClosures(r.Context(), r, scope.Tasks)
+	if len(closureRefs) > 0 {
+		cl, err := store.ResolveSourceRefsClosure(r.Context(), r, closureRefs)
 		if err != nil {
 			return nil, err
 		}
-		for _, cl := range closures {
-			for _, rk := range cl.Repos {
-				repoSet[rk] = struct{}{}
-			}
-			for _, wk := range cl.Worktrees {
-				wtSet[wk] = struct{}{}
-			}
-		}
-	}
-	if len(wtSet) > 0 {
-		wtRepos, err := store.ResolveWorktreeReposBatch(r.Context(), r, slices.Sorted(maps.Keys(wtSet)))
-		if err != nil {
-			return nil, err
-		}
-		for _, repos := range wtRepos {
-			for _, rk := range repos {
-				repoSet[rk] = struct{}{}
-			}
-		}
-	}
-
-	var secondaryRepos []string
-	for _, rk := range slices.Sorted(maps.Keys(repoSet)) {
-		if rk == targetKey {
-			continue
-		}
-		if _, parseErr := model.ParseRepositoryID(rk); parseErr != nil {
+		if cl.Blocked {
 			return nil, ErrBaseConflict
 		}
-		secondaryRepos = append(secondaryRepos, rk)
-	}
-	if len(secondaryRepos) > 0 {
-		secBlocked, err := store.AnyRepositoryBlocked(r, secondaryRepos)
-		if err != nil {
-			return nil, err
-		}
-		if secBlocked {
-			return nil, ErrBaseConflict
+		for _, rk := range cl.Repos {
+			if _, parseErr := model.ParseRepositoryID(rk); parseErr != nil {
+				return nil, ErrBaseConflict
+			}
 		}
 	}
 	return scope.ObservationIDs, nil

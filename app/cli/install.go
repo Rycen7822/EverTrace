@@ -12,13 +12,11 @@ import (
 	"strings"
 
 	"evertrace/core/config"
-	"evertrace/edge/ipc"
 	"evertrace/edge/wire"
 	"evertrace/hosts/adapter"
 	"evertrace/hosts/adapter/agy"
 	"evertrace/hosts/adapter/codex"
 	"evertrace/hosts/adapter/pi"
-	"evertrace/hosts/recovery"
 	"evertrace/storage/store"
 
 	"golang.org/x/sys/unix"
@@ -725,25 +723,7 @@ func EnsureRuntimeSnapshot(dataRoot string, eff *config.EffectiveConfig) error {
 		return adapter.ErrInstallIO
 	}
 
-	budget := recovery.ClampRecoveryLimits(eff.Config().Recovery)
-	timeoutMs := uint32(budget.Timeout.Milliseconds())
-	if timeoutMs == 0 || timeoutMs > 120_000 {
-		timeoutMs = 120_000
-	}
-	snap, err := wire.ForDataDir(
-		lock.DataDir(),
-		1,
-		wire.DefaultSpoolLimits(),
-		wire.RecoverySnapshotSettings{
-			Gate:                   wire.RecoveryGateDisabled,
-			PreflightTimeoutMs:     timeoutMs,
-			EffectiveConfigHash:    eff.Hash(),
-			ClassifierRevision:     recovery.RecoveryClassifierRevision,
-			MaxBundleBytes:         uint64(budget.MaxBundleBytes),
-			MaxUntrackedFileBytes:  uint64(budget.MaxUntrackedFileBytes),
-			MaxUntrackedTotalBytes: uint64(budget.MaxUntrackedTotalBytes),
-		},
-	)
+	snap, err := wire.ForDataDir(lock.DataDir(), 1, eff.Hash())
 	if err != nil {
 		return adapter.ErrInstallInvalidType
 	}
@@ -758,7 +738,6 @@ func runInstall(
 	cfgPath string,
 	requestedHost *HostTarget,
 	hostExecutable string,
-	liveCanary bool,
 	d *resolvedDeps,
 ) error {
 	if !filepath.IsAbs(hostExecutable) {
@@ -794,37 +773,6 @@ func runInstall(
 		fmt.Fprintf(d.stdout, "config_backup=%s\n", backup)
 	}
 	fmt.Fprintf(d.stdout, "data_preserved=%s\n", envLayout.DataRoot)
-
-	if !liveCanary {
-		fmt.Fprintln(d.stdout, "host_canary=not_run: explicit --live-canary or evertrace --doctor --refresh-host required")
-		return nil
-	}
-
-	explainHostCheck(d.stderr, target == HostAgy)
-	socketPath := filepath.Join(envLayout.DataRoot, ipc.SocketRelPath)
-	if _, err := daemonHealth(ctx, socketPath, d.buildVersion); err != nil {
-		fmt.Fprintln(d.stdout, "host_canary=not_run: daemon unavailable; installation preserved")
-		return nil
-	}
-	hostCfg, err := hostConfigPath(target, envLayout.Homes)
-	if err != nil {
-		fmt.Fprintf(d.stdout, "host_canary=unavailable: %v; installation preserved\n", err)
-		return nil
-	}
-	canary, err := daemonRunHostCanary(ctx, socketPath, d.buildVersion, hostExecutable, hostCfg)
-	if err != nil {
-		fmt.Fprintf(d.stdout, "host_canary=unavailable: %v; installation preserved\n", err)
-		return nil
-	}
-	if canary.SimulatedLocalSmoke || target == HostAgy {
-		fmt.Fprintf(
-			d.stdout,
-			"host_canary_simulated_local_smoke=%s; live Antigravity delivery requires a new session; independent capability gates unchanged\n",
-			formatPascalEnum(canary.Status),
-		)
-	} else {
-		fmt.Fprintf(d.stdout, "host_canary=%s; independent capability gates unchanged\n", formatPascalEnum(canary.Status))
-	}
 	return nil
 }
 

@@ -546,7 +546,6 @@ func TestCircuitBreaker_642e259f_QuotaExhaustionAntiSpikeAndFlatMemory(t *testin
 
 			effCfg := makeTestEffectiveConfig(t, srv.URL+"/v1", 4)
 			cfg := effCfg.Config()
-			cfgHash := effCfg.Hash()
 
 			cb := llm.NewCircuitBreaker(clk)
 			sem := llm.NewDynamicSemaphore(4)
@@ -631,22 +630,6 @@ func TestCircuitBreaker_642e259f_QuotaExhaustionAntiSpikeAndFlatMemory(t *testin
 			if heapGrowth > maxAllowedGrowth {
 				t.Fatalf("642e259f REGRESSION: heap grew by %d bytes over 100 quota-exhausted ticks (limit %d)", heapGrowth, maxAllowedGrowth)
 			}
-
-			capBackoff := clk.NowUS() + 5_000_000
-			capJob := makeQueuedJob(JobKindPhysicalNormalization, "norm:live", "obs:live", 0, 1, 1, cfgHash, nil, "")
-			capJob.BackoffUntilUS = &capBackoff
-			if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-				return tx.UpsertJob(capJob)
-			}); err != nil {
-				t.Fatalf("insert capture job: %v", err)
-			}
-			wakeAt, err := sched.ComputeNextWakeAt(context.Background(), false)
-			if err != nil {
-				t.Fatalf("ComputeNextWakeAt: %v", err)
-			}
-			if d := wakeAt.Sub(clk.Now()); d > 6*time.Second {
-				t.Fatalf("capture backoff starved behind LLM cooldown: wake delay=%v", d)
-			}
 		})
 	}
 }
@@ -695,13 +678,11 @@ func TestPlanIncompatibleJobs_ConfigReloadEvictionAndImmediateWakeup(t *testing.
 	ddOld := makeQueuedJob(JobKindDeepDream, "deep_dream_v1:repo:old:1", model.NewRepositoryID().String(), 4, 1, 1, oldHash, &m1, "")
 	ddOld.BackoffUntilUS = &futureBackoff
 	extOld := makeQueuedJob(JobKindAssetExtraction, "asset_extraction_v1:old", model.NewRevisionID().String(), 2, 1, 1, oldHash, &m1, "")
-	retPhase := makeQueuedJob(JobKindRetiredPhaseRefinement, "phase:old", "rev:p1", 1, 1, 1, oldHash, &m1, "")
-	retProc := makeQueuedJob(JobKindRetiredProcedureReview, "proc_rev:old", "rev:p2", 1, 1, 1, oldHash, nil, "")
 	impOld := makeQueuedJob(JobKindSessionImport, "session_import:codex:reload-test", "src:r1", 1, 1, 1, oldHash, nil, `{"max_items":16,"max_bytes":262144,"max_wall_time_ms":250}`)
 	impOld.AlgorithmRevision = "session_import_v2"
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for _, j := range []store.Job{ddOld, extOld, retPhase, retProc, impOld} {
+		for _, j := range []store.Job{ddOld, extOld, impOld} {
 			if err := tx.UpsertJob(j); err != nil {
 				return err
 			}

@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,17 +22,13 @@ import (
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
 	"evertrace/edge/wire"
-	"evertrace/edge/wire/agy"
 	"evertrace/edge/wire/pi"
 )
 
 const (
 	testConvID     = "1ef42da6-2578-4c43-856c-b2f85c301c23"
 	testBoundToken = "@bound:v1:01234567890123456789012345678901"
-	testManifestID = "native-hook-v1-generation-1"
-	piAllowStr     = `"permissionDecision":"allow"`
 	piDenyStr      = `"permissionDecision":"deny"`
-	agyAllowStr    = `"decision":"allow"`
 )
 
 var (
@@ -98,30 +93,13 @@ func mkdirs(t *testing.T, dirs ...string) {
 	}
 }
 
-func buildTestSnapshot(
-	t *testing.T, dataDir string, gen uint64, manifest string, recGate wire.RecoveryGateMode, timeoutMs uint32,
-) *wire.RuntimeSnapshot {
+func buildTestSnapshot(t *testing.T, dataDir string, gen uint64) *wire.RuntimeSnapshot {
 	t.Helper()
-	if timeoutMs == 0 {
-		timeoutMs = 1_000
-	}
-	recManifest := ""
-	if recGate == wire.RecoveryGateActive {
-		recManifest = manifest
-	}
 	var cfgHash [32]byte
 	for i := range cfgHash {
 		cfgHash[i] = 7
 	}
-	snap, err := wire.ForDataDir(
-		dataDir, gen,
-		wire.SpoolLimits{HighWatermarkBytes: 1 << 20, LowWatermarkBytes: 512 << 10, MaxMainFiles: 4, EmergencySlots: 2},
-		wire.RecoverySnapshotSettings{
-			Gate: recGate, PreflightTimeoutMs: timeoutMs, EffectiveConfigHash: cfgHash,
-			AdapterManifestID: recManifest, ClassifierRevision: 1,
-			MaxBundleBytes: 4 << 20, MaxUntrackedFileBytes: 1 << 20, MaxUntrackedTotalBytes: 2 << 20,
-		},
-	)
+	snap, err := wire.ForDataDir(dataDir, gen, cfgHash)
 	if err != nil {
 		t.Fatalf("ForDataDir: %v", err)
 	}
@@ -133,11 +111,6 @@ func newDataDir(t *testing.T) string {
 	d := filepath.Join(shortTempDir(t), "data")
 	mkdirs(t, d)
 	return d
-}
-
-func publishDefaultSnap(t *testing.T, dataDir string, gate wire.RecoveryGateMode) (*wire.RuntimeSnapshot, string) {
-	t.Helper()
-	return publishSnap(t, dataDir, 1, testManifestID, gate, 1_000)
 }
 
 func startMockHookDaemon(t *testing.T, dataDir string, handler ipc.CommandHandler) *ipc.LocalServer {
@@ -163,28 +136,10 @@ func startMockHookDaemon(t *testing.T, dataDir string, handler ipc.CommandHandle
 	return srv
 }
 
-func recoveryTerminalResp(req *ipc.RecoveryBarrierLocator, status ipc.RecoveryRequestStatus) ipc.Response {
-	var bid *model.RecoveryBundleID
-	if status == ipc.RecoveryRequestComplete {
-		id := model.NewRecoveryBundleID()
-		bid = &id
-	}
-	return ipc.Response{
-		Kind: ipc.ResponseRecoveryTerminal,
-		RecoveryTerminal: &ipc.RecoveryTerminalResponse{
-			RecoveryCaptureRequestID: req.RecoveryCaptureRequestID, PendingRevisionID: req.PendingRevisionID,
-			TerminalRevisionID: model.NewRevisionID(), Status: status,
-			RecoveryBundleID: bid, DurableTerminalProven: true,
-		},
-	}
-}
-
-func publishSnap(
-	t *testing.T, dataDir string, gen uint64, manifest string, recGate wire.RecoveryGateMode, timeoutMs uint32,
-) (*wire.RuntimeSnapshot, string) {
+func publishSnap(t *testing.T, dataDir string, gen uint64) (*wire.RuntimeSnapshot, string) {
 	t.Helper()
 	mkdirs(t, dataDir)
-	snap := buildTestSnapshot(t, dataDir, gen, manifest, recGate, timeoutMs)
+	snap := buildTestSnapshot(t, dataDir, gen)
 	snapPath := wire.SnapshotPath(dataDir)
 	if err := snap.Publish(snapPath); err != nil {
 		t.Fatalf("Publish snapshot: %v", err)
@@ -196,13 +151,11 @@ type mockHookDaemon struct {
 	srv      *ipc.LocalServer
 	mu       sync.Mutex
 	cmds     []ipc.Command
-	barriers []ipc.RecoveryBarrierLocator
 	observed []ipc.ObserveSessionSourceCommand
 }
 
 type mockDaemonOpts struct {
 	requireHookClient bool
-	onBarrier         func(*ipc.RecoveryBarrierLocator) (ipc.Response, error)
 }
 
 func startStandardMockDaemon(t *testing.T, dataDir string, opts mockDaemonOpts) *mockHookDaemon {
@@ -215,9 +168,6 @@ func startStandardMockDaemon(t *testing.T, dataDir string, opts mockDaemonOpts) 
 			}
 			d.mu.Lock()
 			d.cmds = append(d.cmds, cmd)
-			if cmd.RecoveryBarrier != nil {
-				d.barriers = append(d.barriers, *cmd.RecoveryBarrier)
-			}
 			if cmd.ObserveSessionSource != nil {
 				d.observed = append(d.observed, *cmd.ObserveSessionSource)
 			}
@@ -233,14 +183,6 @@ func startStandardMockDaemon(t *testing.T, dataDir string, opts mockDaemonOpts) 
 					Kind:                  ipc.ResponseSessionSourceObserved,
 					SessionSourceObserved: &ipc.SessionSourceObservedResponse{Changed: true},
 				}, nil
-			case ipc.CommandRecoveryBarrier:
-				if cmd.RecoveryBarrier == nil {
-					return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "missing barrier")
-				}
-				if opts.onBarrier != nil {
-					return opts.onBarrier(cmd.RecoveryBarrier)
-				}
-				return recoveryTerminalResp(cmd.RecoveryBarrier, ipc.RecoveryRequestComplete), nil
 			default:
 				return ipc.Response{}, model.NewError(model.ErrorInvalidInput, "unexpected")
 			}
@@ -265,12 +207,6 @@ func (d *mockHookDaemon) allCmds() []ipc.Command {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]ipc.Command(nil), d.cmds...)
-}
-
-func (d *mockHookDaemon) allBarriers() []ipc.RecoveryBarrierLocator {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return append([]ipc.RecoveryBarrierLocator(nil), d.barriers...)
 }
 
 func (d *mockHookDaemon) allObserved() []ipc.ObserveSessionSourceCommand {
@@ -349,26 +285,6 @@ func parseJSONObj(t *testing.T, raw string) map[string]any {
 		t.Fatalf("json.Unmarshal(%q): %v", raw, err)
 	}
 	return m
-}
-
-func piPrePayload(t *testing.T, cwd, sid, tool, callID string, input any) []byte {
-	t.Helper()
-	return mustJSON(t, map[string]any{
-		"host_kind": "pi", "cwd": cwd, "hook_event_name": "PreToolUse",
-		"model": "claude", "permission_mode": "default", "session_id": sid,
-		"tool_input": input, "tool_name": tool,
-		"tool_use_id": callID, "transcript_path": nil, "turn_id": "turn-1",
-	})
-}
-
-func piBashPayload(t *testing.T, cwd, sid, callID, command string) []byte {
-	t.Helper()
-	return piPrePayload(t, cwd, sid, "bash", callID, map[string]any{"command": command})
-}
-
-func piBashCase(t *testing.T, name, cwd, sid, callID, cmd, want string) hookCase {
-	t.Helper()
-	return hookCase{name: name, payload: piBashPayload(t, cwd, sid, callID, cmd), wants: []string{want}}
 }
 
 func agyPrePayload(t *testing.T, cwd string, step int, callID, name, tx string, args map[string]any) []byte {
@@ -461,7 +377,7 @@ func TestHookVersionAndSilentInvalidArgs(t *testing.T) {
 }
 
 func TestProbeRouteAndAdversarialDispatch(t *testing.T) {
-	snap := buildTestSnapshot(t, shortTempDir(t), 1, testManifestID, wire.RecoveryGateDisabled, 500)
+	snap := buildTestSnapshot(t, shortTempDir(t), 1)
 	baseTool := `"conversationId":"c1","cwd":"/tmp","stepIdx":1,"toolCall":{"id":"t1","name":"read_file","args":{}}`
 
 	for _, tc := range []struct {
@@ -518,7 +434,7 @@ func TestProbeRouteAndAdversarialDispatch(t *testing.T) {
 func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 	dataDir := newDataDir(t)
 	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{requireHookClient: true})
-	_, snapPath := publishSnap(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, 500)
+	_, snapPath := publishSnap(t, dataDir, 1)
 	sid := "019d0000-0000-7000-8000-000000000099"
 	tr := fmt.Sprintf("/tmp/sessions/--workspace-project--/2026-12-04T08-00-00-000Z_%s.jsonl", sid)
 
@@ -546,7 +462,7 @@ func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 		`"updatedInput":{"action":"search","workspace":"` + testBoundToken + `","input":"needle","refs":["atom:a"]}}}`
 
 	offlineData := filepath.Join(shortTempDir(t), "data")
-	_, offlineSnapPath := publishSnap(t, offlineData, 1, testManifestID, wire.RecoveryGateDisabled, 500)
+	_, offlineSnapPath := publishSnap(t, offlineData, 1)
 
 	runHookCases(t, snapPath, "", []hookCase{
 		{name: "mcp_rewrite", payload: []byte(mcpCodex), exact: true, wantOut: wantRewrite},
@@ -598,135 +514,11 @@ func TestCodexNativeHotPathsBindingRewriteAndFailOpen(t *testing.T) {
 	assertNoSpoolCASKeysCreated(t, offlineData)
 }
 
-func TestPiActiveRecoveryBarrierFailClosedAndNotAdmitted(t *testing.T) {
-	root := shortTempDir(t)
-	dataDir := filepath.Join(root, "data")
-	worktree := filepath.Join(root, "repo")
-	sub := filepath.Join(worktree, "sub")
-	mkdirs(t, dataDir, worktree, sub)
-
-	var (
-		mu   sync.Mutex
-		step int
-	)
-	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{
-		onBarrier: func(loc *ipc.RecoveryBarrierLocator) (ipc.Response, error) {
-			mu.Lock()
-			cur := step
-			step++
-			mu.Unlock()
-			switch cur {
-			case 0, 4:
-				return recoveryTerminalResp(loc, ipc.RecoveryRequestComplete), nil
-			case 1:
-				return recoveryTerminalResp(loc, ipc.RecoveryRequestFailed), nil
-			case 2:
-				return ipc.Response{}, model.NewError(model.ErrorUntrusted, "untracked benign")
-			default:
-				return ipc.Response{}, model.NewError(model.ErrorInternal, "probe error")
-			}
-		},
-	})
-	srv := daemon.srv
-	_, snapPath := publishDefaultSnap(t, dataDir, wire.RecoveryGateActive)
-
-	sid := "pi-recovery-sess"
-	piBash := func(cwd, callID, cmdStr string) []byte { return piBashPayload(t, cwd, sid, callID, cmdStr) }
-	customPayload := piPrePayload(t, worktree, sid, "deploy_patch", "call_custom_1", map[string]any{"target": "a.go"})
-
-	runHookCases(t, snapPath, "", []hookCase{
-		{name: "read_only", payload: piPrePayload(t, worktree, sid, "read", "call_ro", map[string]any{"path": "a.go"}), wants: []string{piAllowStr}},
-		{name: "step0_complete", payload: piBash(worktree, "call_1", "git reset --hard"), wants: []string{piAllowStr}},
-		{name: "step1_failed", payload: piBash(worktree, "call_2", "cd sub && git reset --hard"), wants: []string{piDenyStr}},
-		{name: "step2_not_admitted", payload: piBash(worktree, "call_2b", "rm untracked.txt"), wants: []string{piAllowStr}},
-		{name: "step3_internal", payload: piBash(worktree, "call_2c", "git reset --hard"), wants: []string{piDenyStr}},
-		{name: "step4_custom_allow", payload: customPayload, wants: []string{piAllowStr}},
-	})
-
-	_ = srv.Close()
-
-	overPad := strings.Repeat("Z", wire.MaxCaptureHookInput+64)
-	overPi := func(tool, field string) []byte {
-		return []byte(fmt.Sprintf(
-			`{"host_kind":"pi","cwd":%q,"hook_event_name":"PreToolUse","session_id":"s1","tool_name":%q,"tool_input":{%q:%q}}`,
-			worktree, tool, field, overPad,
-		))
-	}
-	truncIn := map[string]any{"_truncated": true}
-	runHookCases(t, snapPath, "", []hookCase{
-		{name: "offline_custom", payload: customPayload, wants: []string{piDenyStr}},
-		{name: "trunc_bash", payload: piPrePayload(t, worktree, sid, "bash", "call_trunc_bash", truncIn), wants: []string{piDenyStr}},
-		{name: "trunc_custom", payload: piPrePayload(t, worktree, sid, "deploy_patch", "call_trunc_deploy_patch", truncIn), wants: []string{piDenyStr}},
-		{
-			name:    "over_64k_bash",
-			payload: piBash(worktree, "call_over", "echo "+strings.Repeat("x", 70_000)+" && git reset --hard"),
-			wants:   []string{piDenyStr, "command_too_large", "exceeds classifier budget"},
-		},
-		{name: "complex_var_rm", payload: piBash(worktree, "call_cx", "rm -rf $VAR"), wants: []string{piAllowStr}},
-		{name: "complex_var_chain", payload: piBash(worktree, "call_cx", "echo $VAR && git reset --hard"), wants: []string{piAllowStr}},
-		{name: "complex_pipe", payload: piBash(worktree, "call_cx", "cat a | rm tracked.txt"), wants: []string{piAllowStr}},
-		{name: "offline_rm_chain", payload: piBash(worktree, "call_off", "rm tracked.txt && cargo test"), wants: []string{piDenyStr}},
-		{name: "offline_reset_pipe", payload: piBash(worktree, "call_off", "git reset --hard && cargo test 2>&1 | tail -n 20"), wants: []string{piDenyStr}},
-		{name: "offline_sub_cd", payload: piBash(sub, "call_off", fmt.Sprintf("cd %s && git reset --hard", worktree)), wants: []string{piDenyStr}},
-		{name: "oversized_pi_write", payload: overPi("write", "content"), wants: []string{piDenyStr}},
-		{name: "oversized_pi_read", payload: overPi("read", "extra"), wants: []string{piAllowStr}},
-	})
-
-	slowData := filepath.Join(shortTempDir(t), "data")
-	mkdirs(t, slowData)
-	slowUnblock := make(chan struct{})
-	defer close(slowUnblock)
-	slowSrv := startMockHookDaemon(t, slowData, ipc.Handlers{
-		Handle: func(ctx context.Context, _ *ipc.ConnContext, _ model.RequestID, _ ipc.Command) (ipc.Response, error) {
-			select {
-			case <-slowUnblock:
-			case <-ctx.Done():
-			case <-time.After(500 * time.Millisecond):
-			}
-			return ipc.Response{}, model.NewError(model.ErrorInternal, "slow")
-		},
-	})
-	_, slowSnapPath := publishSnap(t, slowData, 1, testManifestID, wire.RecoveryGateActive, 120)
-	slowReset := piBashPayload(t, worktree, "pi-slow", "call_slow", "git reset --hard")
-	if out := invokeHookOut(t, slowSnapPath, "", slowReset); !strings.Contains(out, piDenyStr) {
-		t.Fatalf("timeout under Active mode expected deny, got %q", out)
-	}
-	if err := os.Chmod(slowSrv.SocketPath(), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if out := invokeHookOut(t, slowSnapPath, "", slowReset); !strings.Contains(out, piDenyStr) {
-		t.Fatalf("permissive socket under Active mode expected deny, got %q", out)
-	}
-	_ = os.Chmod(slowSrv.SocketPath(), 0o600)
-
-	assertNoSpoolCASKeysCreated(t, dataDir)
-}
-
-func TestAgyHooksBindingRecoveryRecallCueAndStop(t *testing.T) {
+func TestAgyHooksBindingAndStop(t *testing.T) {
 	dataDir := newDataDir(t)
-	var (
-		mu          sync.Mutex
-		barrierMode = "complete"
-	)
-	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{
-		onBarrier: func(loc *ipc.RecoveryBarrierLocator) (ipc.Response, error) {
-			mu.Lock()
-			mode := barrierMode
-			mu.Unlock()
-			switch mode {
-			case "complete":
-				return recoveryTerminalResp(loc, ipc.RecoveryRequestComplete), nil
-			case "failed":
-				return recoveryTerminalResp(loc, ipc.RecoveryRequestFailed), nil
-			case "not_admitted":
-				return ipc.Response{}, model.NewError(model.ErrorUntrusted, "not admitted")
-			default:
-				return ipc.Response{}, model.NewError(model.ErrorStoreCorrupt, "corrupt")
-			}
-		},
-	})
+	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{})
 
-	_, snapPath := publishSnap(t, dataDir, 7, "native-hook-v1-generation-7", wire.RecoveryGateActive, 1_000)
+	_, snapPath := publishSnap(t, dataDir, 7)
 	fullTx := fmt.Sprintf("/home/u/.gemini/antigravity/brain/%s/.system_generated/logs/transcript_full.jsonl", testConvID)
 	canonTx := fmt.Sprintf("/home/u/.gemini/antigravity/brain/%s/.system_generated/logs/transcript.jsonl", testConvID)
 
@@ -756,31 +548,22 @@ func TestAgyHooksBindingRecoveryRecallCueAndStop(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name, mode, tool, wantDec, wantReason string
-		args                                  map[string]any
+		name, tool string
+		args       map[string]any
 	}{
-		{"read_file", "complete", "read_file", "allow", "", map[string]any{"Path": "/work/repo/a.go"}},
-		{"git_status", "complete", "run_command", "allow", "", map[string]any{"CommandLine": "git status"}},
-		{"missing_cmd", "complete", "run_command", "deny", "", map[string]any{}},
-		{"over_64k", "complete", "run_command", "deny", "command_too_large", map[string]any{"CommandLine": "echo " + strings.Repeat("a", 70_000)}},
-		{"reset_complete", "complete", "run_command", "allow", "", map[string]any{"CommandLine": "git reset --hard HEAD~1"}},
-		{"edit_complete", "complete", "edit_file", "allow", "", map[string]any{"Path": "/work/repo/src/lib.go"}},
-		{"not_admitted", "not_admitted", "run_command", "allow", "", map[string]any{"CommandLine": "git reset --hard"}},
-		{"failed", "failed", "run_command", "deny", "", map[string]any{"CommandLine": "git reset --hard"}},
-		{"corrupt", "corrupt", "run_command", "deny", "", map[string]any{"CommandLine": "git reset --hard"}},
+		{"read_file", "read_file", map[string]any{"Path": "/work/repo/a.go"}},
+		{"run_command", "run_command", map[string]any{"CommandLine": "git reset --hard HEAD~1"}},
+		{"edit_file", "edit_file", map[string]any{"Path": "/work/repo/src/lib.go"}},
 	} {
-		mu.Lock()
-		barrierMode = tc.mode
-		mu.Unlock()
 		out := parseJSONObj(t, invokeHookOut(t, snapPath, "", agyPrePayload(t, "/work/repo", 4, "c1", tc.tool, "", tc.args)))
-		if out["decision"] != tc.wantDec || (tc.wantReason != "" && !strings.Contains(out["reason"].(string), tc.wantReason)) {
-			t.Fatalf("%s = %#v, want decision=%q reason~=%q", tc.name, out, tc.wantDec, tc.wantReason)
+		if out["decision"] != "allow" {
+			t.Fatalf("%s = %#v, want decision=allow", tc.name, out)
 		}
 	}
 
 	childID := "0eeec7e3-7e58-4cd5-aaac-1a656aafcd4e"
 	childTx := fmt.Sprintf("/home/u/.gemini/antigravity/brain/%s/.system_generated/logs/transcript.jsonl", childID)
-	_, offPath := publishSnap(t, filepath.Join(shortTempDir(t), "data"), 7, "native-hook-v1-generation-7", wire.RecoveryGateDisabled, 500)
+	_, offPath := publishSnap(t, filepath.Join(shortTempDir(t), "data"), 7)
 	explicitWS := agyPrePayload(t, "/work/repo-a", 2, "call_lazy", "call_mcp_tool", "", map[string]any{
 		"ServerName": "evertrace_memory", "ToolName": "evertrace",
 		"Arguments": map[string]any{"action": "search", "workspace": "path_hint:/work/repo-a", "input": "hello"},
@@ -816,7 +599,7 @@ func TestAgyHooksBindingRecoveryRecallCueAndStop(t *testing.T) {
 		{name: "invalid_stop", exact: true, wantOut: `{"decision":""}`, payload: agyEv("Stop", testConvID, "relative/not-abs", nil)},
 		{name: "offline_explicit_ws", snapPath: offPath, payload: explicitWS, exact: true, wantOut: `{"decision":"allow"}`},
 		{name: "offline_active_deny", snapPath: offPath, payload: lazy, wants: []string{`"decision":"deny"`, "@active"}},
-		{name: "invalid_active_pre", payload: invalidPre, wants: []string{`"decision":"deny"`}},
+		{name: "invalid_pre_allow", payload: invalidPre, exact: true, wantOut: `{"decision":"allow"}`},
 	})
 
 	assertNoSpoolCASKeysCreated(t, dataDir)
@@ -829,8 +612,7 @@ func TestRealNodeJSPiExtensionWithCompiledGoHookBinary(t *testing.T) {
 
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
-	activeSnap, snapPath := publishSnap(t, dataDir, 1, testManifestID, wire.RecoveryGateActive, 1_000)
-	disabledSnap := buildTestSnapshot(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, 1_000)
+	_, snapPath := publishSnap(t, dataDir, 1)
 
 	renderedExt, err := pi.RenderManagedExtension(compiledHookBinary(t), snapPath)
 	if err != nil {
@@ -843,10 +625,8 @@ func TestRealNodeJSPiExtensionWithCompiledGoHookBinary(t *testing.T) {
 	runNode := func(name, src string) string {
 		t.Helper()
 		f := filepath.Join(root, name)
-		if src != "" {
-			if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
-				t.Fatal(err)
-			}
+		if err := os.WriteFile(f, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
 		}
 		out, err := exec.Command("node", f).CombinedOutput()
 		if err != nil {
@@ -855,41 +635,6 @@ func TestRealNodeJSPiExtensionWithCompiledGoHookBinary(t *testing.T) {
 		return string(out)
 	}
 
-	bsDriver := fmt.Sprintf(`
-import ext from %q;
-const handlers: Record<string, any> = {};
-ext({ on(ev, fn) { handlers[ev] = fn; } });
-const ctx = { cwd: %q, sessionManager: { getSessionId: () => 'sid-bs', getSessionFile: () => undefined } };
-const escapedCmd = "git reset --hard && printf '" + "\\".repeat(40000) + "'";
-const r1 = handlers.tool_call({ toolName: 'bash', toolCallId: 'tc-bs', input: { command: escapedCmd } }, ctx);
-const hugeCmd = "echo " + "a".repeat(270000);
-const r2 = handlers.tool_call({ toolName: 'bash', toolCallId: 'tc-huge', input: { command: hugeCmd } }, ctx);
-const overClassifierCmd = "echo " + "x".repeat(70000) + " && git reset --hard";
-const r3 = handlers.tool_call({ toolName: 'bash', toolCallId: 'tc-over', input: { command: overClassifierCmd } }, ctx);
-const rRead = handlers.tool_call({ toolName: 'read', toolCallId: 'tc-ro', input: { path: 'a.go' } }, ctx);
-process.stdout.write(JSON.stringify({ r1: r1 ?? null, r2: r2 ?? null, r3: r3 ?? null, rRead: rRead ?? null }));
-`, extFile, root)
-
-	outText := runNode("driver-bs.mts", bsDriver)
-	for _, want := range []string{
-		`"r1":{"block":true`, `"r2":{"block":true`, "exceeds preflight size limit",
-		`"r3":{"block":true`, "exceeds classifier budget", "command_too_large", `"rRead":null`,
-	} {
-		if !strings.Contains(outText, want) {
-			t.Fatalf("Active mode Node.js + Go evertrace-hook missing %q, got: %s", want, outText)
-		}
-	}
-
-	if err := disabledSnap.Publish(snapPath); err != nil {
-		t.Fatal(err)
-	}
-	if disOut := runNode("driver-bs.mts", ""); disOut != `{"r1":null,"r2":null,"r3":null,"rRead":null}` {
-		t.Fatalf("Disabled mode must allow all, got: %s", disOut)
-	}
-
-	if err := activeSnap.Publish(snapPath); err != nil {
-		t.Fatal(err)
-	}
 	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{})
 
 	lazySession := filepath.Join(root, "2026-10-18T12-34-56-789Z_019d0000-0000-7000-8000-00000000f901.jsonl")
@@ -919,12 +664,10 @@ process.stdout.write(JSON.stringify({ prePrompt: prePrompt ?? null, boundWs: mcp
 	}
 
 	if daemon.cmdCount(ipc.CommandObserveSessionSource) != 5 ||
-		daemon.cmdCount(ipc.CommandIssueMcpBinding) != 1 ||
-		daemon.cmdCount(ipc.CommandRecoveryBarrier) != 1 {
-		t.Fatalf("unexpected live UDS calls: observe=%d bind=%d recovery=%d",
+		daemon.cmdCount(ipc.CommandIssueMcpBinding) != 1 {
+		t.Fatalf("unexpected live UDS calls: observe=%d bind=%d",
 			daemon.cmdCount(ipc.CommandObserveSessionSource),
-			daemon.cmdCount(ipc.CommandIssueMcpBinding),
-			daemon.cmdCount(ipc.CommandRecoveryBarrier))
+			daemon.cmdCount(ipc.CommandIssueMcpBinding))
 	}
 	assertNoSpoolCASKeysCreated(t, dataDir)
 }
@@ -932,8 +675,7 @@ process.stdout.write(JSON.stringify({ prePrompt: prePrompt ?? null, boundWs: mcp
 func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 	dataDir := newDataDir(t)
 	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{})
-	disabledSnap, disabledSnapPath := publishSnap(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, 500)
-	_, activeSnapPath := publishSnap(t, newDataDir(t), 1, testManifestID, wire.RecoveryGateActive, 500)
+	snap, snapPath := publishSnap(t, dataDir, 1)
 
 	sid := "019d0000-0000-7000-8000-000000000199"
 	tr := fmt.Sprintf("/tmp/sessions/--workspace-project--/2026-12-04T08-00-00-000Z_%s.jsonl", sid)
@@ -964,7 +706,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 	}
 	alphaPiMCP := prePayload("pi", wire.EvertraceToolName, map[string]any{"input": bigPad}, nil)
 
-	runHookCases(t, disabledSnapPath, "", []hookCase{
+	runHookCases(t, snapPath, "", []hookCase{
 		{name: "alpha_mcp", payload: alphaMCP, wants: []string{piDenyStr, denyReasonOversizedMCP}},
 		{
 			name: "struct_mcp", wants: []string{piDenyStr, denyReasonOversizedMCP},
@@ -984,16 +726,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 			)),
 		},
 		{name: "alpha_non_et", payload: prePayload("", "write_file", map[string]any{"content": bigPad}, codexMeta), exact: true},
-		{name: "alpha_pi_mcp_disabled", payload: alphaPiMCP, wants: []string{piDenyStr}},
-		{name: "alpha_pi_mcp_active", snapPath: activeSnapPath, payload: alphaPiMCP, wants: []string{piDenyStr, denyReasonOversizedMCP}},
-		{
-			name: "alpha_pi_read_active", snapPath: activeSnapPath,
-			payload: prePayload("pi", "read", map[string]any{"extra": bigPad}, nil), wants: []string{piAllowStr},
-		},
-		{
-			name: "alpha_pi_write_active", snapPath: activeSnapPath,
-			payload: prePayload("pi", "write", map[string]any{"content": bigPad}, nil), wants: []string{piDenyStr, denyReasonOversizedPi},
-		},
+		{name: "alpha_pi_mcp", payload: alphaPiMCP, wants: []string{piDenyStr, denyReasonOversizedMCP}},
 		{
 			name: "alpha_post", exact: true,
 			payload: mustJSON(t, map[string]any{
@@ -1031,7 +764,7 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 		sid, strings.Repeat("A", 4096),
 	))
 	var truncOut bytes.Buffer
-	if err := dispatchTo(disabledSnap, truncBeforeToolName, true, time.Now(), passthroughWriter{&truncOut}); err != nil {
+	if err := dispatchTo(snap, truncBeforeToolName, true, time.Now(), passthroughWriter{&truncOut}); err != nil {
 		t.Fatalf("truncated oversized PreToolUse expected deny emit without error, got %v", err)
 	}
 	if !strings.Contains(truncOut.String(), piDenyStr) {
@@ -1051,81 +784,13 @@ func TestOversizedPreToolUseKeyOrderAndBoundedMemory(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assertBoundedOversizedRun(t, disabledSnapPath, tc.prefix, tc.suffix, piDenyStr, false)
+			assertBoundedOversizedRun(t, snapPath, tc.prefix, tc.suffix, piDenyStr, false)
 		})
 	}
 }
 
-func TestRecoveryBarrierLocatorTargetPathExtraction(t *testing.T) {
-	root := shortTempDir(t)
-	dataDir := filepath.Join(root, "data")
-	parentDir := filepath.Join(root, "parent")
-	repoA := filepath.Join(parentDir, "repo-a")
-	repoB := filepath.Join(parentDir, "repo-b")
-	mkdirs(t, dataDir, repoA, repoB)
-
-	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{})
-	_, snapPath := publishDefaultSnap(t, dataDir, wire.RecoveryGateActive)
-
-	helloA := filepath.Join(repoA, "hello.txt")
-	newA := filepath.Join(repoA, "brand-new.txt")
-	piBash := func(cwd, id, cmd string) []byte { return piBashPayload(t, cwd, "sess-cwd", id, cmd) }
-	agyPre := func(step int, id, tool string, args map[string]any) []byte {
-		return agyPrePayload(t, parentDir, step, id, tool, "", args)
-	}
-
-	cases := []struct {
-		name, wantOut, wantPath, wantTool string
-		payload                           []byte
-		wantPaths, wantProtected          []string
-	}{
-		{"pi_reset", piAllowStr, repoA, "bash", piBash(repoA, "call_1", "git reset --hard"), nil, nil},
-		{"pi_cd_reset", piAllowStr, repoA, "bash", piBash(parentDir, "call_2", "cd repo-a && git reset --hard"), nil, nil},
-		{
-			"pi_edit", piAllowStr, helloA, "edit",
-			piPrePayload(t, parentDir, "sess-cwd", "edit", "call_3", map[string]any{"path": "repo-a/hello.txt"}),
-			nil, []string{helloA},
-		},
-		{
-			"pi_multi", piAllowStr, repoA, "bash",
-			piBash(parentDir, "call_4", "cd repo-a && git reset --hard && cd ../repo-b && git clean -fd"),
-			[]string{repoA, repoB}, nil,
-		},
-		{"agy_edit", agyAllowStr, helloA, "edit_file", agyPre(1, "agy_1", "edit_file", map[string]any{"Path": helloA}), nil, []string{helloA}},
-		{
-			"agy_run_cwd", agyAllowStr, repoA, "run_command",
-			agyPre(2, "agy_2", "run_command", map[string]any{"CommandLine": "git reset --hard", "Cwd": repoA}), nil, nil,
-		},
-		{
-			"agy_run_cd", agyAllowStr, repoA, "run_command",
-			agyPre(3, "agy_3", "run_command", map[string]any{"CommandLine": "cd repo-a && git reset --hard"}), nil, nil,
-		},
-		{"agy_write", agyAllowStr, newA, "write_file", agyPre(4, "agy_4", "write_file", map[string]any{"Path": newA}), nil, []string{newA}},
-	}
-	for _, tc := range cases {
-		if out := invokeHookOut(t, snapPath, parentDir, tc.payload); !strings.Contains(out, tc.wantOut) {
-			t.Fatalf("%s out = %q, want %s", tc.name, out, tc.wantOut)
-		}
-	}
-
-	locs := daemon.allBarriers()
-	if len(locs) != len(cases) {
-		t.Fatalf("expected %d barrier locators, got %d: %+v", len(cases), len(locs), locs)
-	}
-	for i, tc := range cases {
-		got := locs[i]
-		if got.TargetPath != tc.wantPath || !slices.Equal(got.TargetPaths, tc.wantPaths) ||
-			got.ToolName != tc.wantTool || !slices.Equal(got.ProtectedTargets, tc.wantProtected) {
-			t.Errorf("locs[%d] (%s) = (TargetPath=%q, TargetPaths=%v, ToolName=%q, Protected=%v), want (%q, %v, %q, %v)",
-				i, tc.name, got.TargetPath, got.TargetPaths, got.ToolName, got.ProtectedTargets,
-				tc.wantPath, tc.wantPaths, tc.wantTool, tc.wantProtected)
-		}
-	}
-}
-
 func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
-	_, activeSnapPath := publishSnap(t, filepath.Join(shortTempDir(t), "active-data"), 1, testManifestID, wire.RecoveryGateActive, 500)
-	_, disabledSnapPath := publishSnap(t, filepath.Join(shortTempDir(t), "disabled-data"), 1, testManifestID, wire.RecoveryGateDisabled, 500)
+	_, snapPath := publishSnap(t, filepath.Join(shortTempDir(t), "data"), 1)
 	bigPad := strings.Repeat("A", wire.MaxCaptureHookInput+512*1024)
 
 	postLateToolCall := []byte(fmt.Sprintf(
@@ -1147,15 +812,12 @@ func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
 		))
 	}
 
-	runHookCases(t, activeSnapPath, "", []hookCase{
-		{name: "post_late_active", payload: postLateToolCall, exact: true, wantOut: `{}`},
-		{name: "post_late_disabled", snapPath: disabledSnapPath, payload: postLateToolCall, exact: true, wantOut: `{}`},
+	runHookCases(t, snapPath, "", []hookCase{
+		{name: "post_late", payload: postLateToolCall, exact: true, wantOut: `{}`},
 		{name: "post_leading_result", payload: postLeadField("result", "c2"), exact: true, wantOut: `{}`},
 		{name: "post_leading_error", payload: postLeadField("error", "c3"), exact: true, wantOut: `{}`},
-		{name: "stop_late_active", payload: stopLate, exact: true, wantOut: `{"decision":""}`},
-		{name: "stop_late_disabled", snapPath: disabledSnapPath, payload: stopLate, exact: true, wantOut: `{"decision":""}`},
-		{name: "pre_leading_active", payload: preLeadingCustom, wants: []string{`"decision":"deny"`, agy.OversizedDenyReason}},
-		{name: "pre_leading_disabled", snapPath: disabledSnapPath, payload: preLeadingCustom, exact: true, wantOut: `{"decision":"allow"}`},
+		{name: "stop_late", payload: stopLate, exact: true, wantOut: `{"decision":""}`},
+		{name: "pre_leading_allow", payload: preLeadingCustom, exact: true, wantOut: `{"decision":"allow"}`},
 		{
 			name: "stop_leading_custom", exact: true, wantOut: `{"decision":""}`,
 			payload: []byte(fmt.Sprintf(`{"padding":%q,"cwd":null,"hookEventName":"Stop","conversationId":%q}`, bigPad, testConvID)),
@@ -1169,7 +831,7 @@ func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
 			)),
 		},
 		{
-			name: "codex_leading_pad", snapPath: disabledSnapPath, wants: []string{piDenyStr, denyReasonOversizedMCP},
+			name: "codex_leading_pad", wants: []string{piDenyStr, denyReasonOversizedMCP},
 			payload: []byte(fmt.Sprintf(
 				`{"padding":%q,"tool_input":{"action":"add","workspace":"@active","input":"x"},`+
 					`"tool_name":%q,"hook_event_name":"PreToolUse","cwd":"/workspace/project","session_id":"sess-single-pass"}`,
@@ -1181,23 +843,22 @@ func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
 	prePrefix := `{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"`
 	preSuffix := `"}},"hookEventName":"PreToolUse"}`
 	for _, tc := range []struct {
-		name, snapPath, prefix, suffix, wantOut string
-		exact                                   bool
+		name, prefix, suffix, wantOut string
+		exact                         bool
 	}{
-		{"100MiB_agy_toolCall_active_deny", activeSnapPath, prePrefix, preSuffix, `"decision":"deny"`, false},
-		{"100MiB_agy_toolCall_disabled_allow", disabledSnapPath, prePrefix, preSuffix, `{"decision":"allow"}`, true},
+		{"100MiB_agy_toolCall_allow", prePrefix, preSuffix, `{"decision":"allow"}`, true},
 		{
-			"100MiB_agy_stop_executionNum_prefix", activeSnapPath,
+			"100MiB_agy_stop_executionNum_prefix",
 			`{"executionNum":2,"lastUserInput":"`, `","hookEventName":"Stop"}`, `{"decision":""}`, true,
 		},
 		{
-			"100MiB_agy_postToolUse_prefix", activeSnapPath,
+			"100MiB_agy_postToolUse_prefix",
 			`{"hookEventName":"PostToolUse","toolCall":{"id":"c1","name":"write_file","args":{"Content":"`,
 			`"}},"result":"ok"}`, `{}`, true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			assertBoundedOversizedRun(t, tc.snapPath, tc.prefix, tc.suffix, tc.wantOut, tc.exact)
+			assertBoundedOversizedRun(t, snapPath, tc.prefix, tc.suffix, tc.wantOut, tc.exact)
 		})
 	}
 }
@@ -1205,7 +866,7 @@ func TestOversizedAgyLateKeyOrderAndBoundedMemory(t *testing.T) {
 func TestPiSessionStartForkSetsFreshCwd(t *testing.T) {
 	dataDir := newDataDir(t)
 	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{})
-	_, snapPath := publishSnap(t, dataDir, 1, testManifestID, wire.RecoveryGateDisabled, 500)
+	_, snapPath := publishSnap(t, dataDir, 1)
 
 	cwd := "/workspace/pi-fork-repo"
 	for _, tc := range []struct{ source, sid, tr string }{
@@ -1227,233 +888,5 @@ func TestPiSessionStartForkSetsFreshCwd(t *testing.T) {
 		observed[0].SessionID != "pi-fork-sess" || observed[0].FreshSessionCwd == nil || *observed[0].FreshSessionCwd != cwd ||
 		observed[1].SessionID != "pi-resume-sess" || observed[1].FreshSessionCwd != nil {
 		t.Fatalf("unexpected SessionStart observations: %+v", observed)
-	}
-}
-
-func TestShellTargetHintComplexChainsAndUnknownCwd(t *testing.T) {
-	for _, scope := range []struct{ cwd, target string }{{"/tmp", "/admitted-repo"}, {"/repoA", "/repoB"}} {
-		for _, tmpl := range []string{
-			"cd %s && env git reset --hard", "cd %s && rm -rf *.go",
-			"cd %s && git reset --hard | cat", "cd %s && (git reset --hard)", "git -C %s reset --hard",
-		} {
-			cmd := fmt.Sprintf(tmpl, scope.target)
-			hint, ok := shellTargetHint(cmd, scope.cwd)
-			if !ok || hint.targetPath != scope.target || len(hint.targetPaths) != 0 {
-				t.Errorf("shellTargetHint(%q, %s) = (%+v, %v), want (%s, true)", cmd, scope.cwd, hint, ok, scope.target)
-			}
-		}
-		wantDotDot := scope.target + "/a.txt"
-		if hint, ok := shellTargetHint("rm "+scope.target+"/sub/../a.txt", scope.cwd); !ok || hint.targetPath != wantDotDot {
-			t.Errorf("shellTargetHint(rm dotdot, %s) = (%+v, %v), want %s", scope.cwd, hint, ok, wantDotDot)
-		} else if scope.target == "/admitted-repo" {
-			for _, p := range hint.targetPaths {
-				if !wire.PathHasPrefix(p, "/admitted-repo") {
-					t.Errorf("shellTargetHint(rm dotdot, /tmp) path %q outside /admitted-repo", p)
-				}
-			}
-		}
-	}
-
-	multi, ok := shellTargetHint("rm /repoA/x && cd /repoB && env git reset --hard", "/repoA")
-	if !ok || !slices.Equal(multi.targetPaths, []string{"/repoA/x", "/repoB"}) {
-		t.Fatalf("shellTargetHint(multi) = (%+v, %v), want [/repoA/x, /repoB]", multi, ok)
-	}
-
-	for _, tc := range []struct{ cmd, cwd string }{
-		{"pushd /admitted-repo && rm a.txt", "/tmp"},
-		{"rm /tmp/x && pushd /admitted-repo && rm a.txt", "/tmp"},
-		{"pushd /repoB && git reset --hard", "/repoA"},
-		{"command cd /repoB && git reset --hard", "/repoA"},
-		{"cd - && git reset --hard", "/repoA"},
-	} {
-		if hint, ok := shellTargetHint(tc.cmd, tc.cwd); ok {
-			t.Errorf("shellTargetHint(%q, %s) = (%+v, true), want fail-closed ok=false", tc.cmd, tc.cwd, hint)
-		}
-	}
-
-	root := shortTempDir(t)
-	dataDir := filepath.Join(root, "data")
-	parentDir := filepath.Join(root, "parent")
-	repoA := filepath.Join(parentDir, "repo-a")
-	repoB := filepath.Join(parentDir, "repo-b")
-	mkdirs(t, dataDir, repoA, repoB)
-
-	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{})
-	_, snapPath := publishDefaultSnap(t, dataDir, wire.RecoveryGateActive)
-
-	runHookCases(t, snapPath, "", []hookCase{
-		piBashCase(t, "trailing_complex_cd", parentDir, "sess-r3", "call_r3", "rm /tmp/scratch && cd "+repoA+" && env git reset --hard", piAllowStr),
-		piBashCase(t, "cross_repo_glob", repoA, "sess-r3", "call_r3", "rm a.txt && cd "+repoB+" && rm -rf *.go", piAllowStr),
-		piBashCase(t, "trailing_pushd", parentDir, "sess-r3", "call_r3", "rm /tmp/scratch && pushd "+repoA+" && rm a.txt", piDenyStr),
-	})
-
-	locs := daemon.allBarriers()
-	if len(locs) != 2 {
-		t.Fatalf("expected 2 barrier RPCs (pushd must deny before RPC), got %d: %+v", len(locs), locs)
-	}
-	if !slices.Equal(locs[0].TargetPaths, []string{"/tmp/scratch", repoA}) {
-		t.Errorf("locs[0].TargetPaths = %v, want [/tmp/scratch %s]", locs[0].TargetPaths, repoA)
-	}
-	wantA := filepath.Join(repoA, "a.txt")
-	if !slices.Equal(locs[1].TargetPaths, []string{wantA, repoB}) {
-		t.Errorf("locs[1].TargetPaths = %v, want [%s %s]", locs[1].TargetPaths, wantA, repoB)
-	}
-}
-
-func TestPiFileMutationTargetPathAndMalformedPathFailClosed(t *testing.T) {
-	root := shortTempDir(t)
-	dataDir := filepath.Join(root, "data")
-	outsideDir := filepath.Join(root, "outside")
-	admittedRepo := filepath.Join(root, "admitted-repo")
-	mkdirs(t, dataDir, outsideDir, admittedRepo)
-
-	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{})
-	_, snapPath := publishDefaultSnap(t, dataDir, wire.RecoveryGateActive)
-
-	tp := func(name string) string { return filepath.Join(admittedRepo, name) }
-	bigContent := strings.Repeat("Z", 20*1024)
-	tpSmall, tpBig := tp("tp_small.txt"), tp("tp_big.txt")
-	tpEditSmall, tpEditBig, tpProjected := tp("tp_edit_small.txt"), tp("tp_edit_big.txt"), tp("tp_projected.txt")
-	relTarget, wantRel := filepath.Join("..", "admitted-repo", "tp_rel.txt"), tp("tp_rel.txt")
-	decoyPath := filepath.Join(outsideDir, "decoy.txt")
-
-	mutCase := func(name, tool string, in any, want string) hookCase {
-		return hookCase{
-			name:    name,
-			payload: piPrePayload(t, outsideDir, "sess-r3-bug011", tool, "call_r3_bug011", in),
-			wants:   []string{want},
-		}
-	}
-	wantSingles := []string{tpSmall, tpBig, tpEditSmall, tpEditBig, tpProjected, wantRel}
-
-	runHookCases(t, snapPath, outsideDir, []hookCase{
-		mutCase("write_file_small", "write_file", map[string]any{"target_path": tpSmall, "content": "small"}, piAllowStr),
-		mutCase("write_file_over_16k", "write_file", map[string]any{"target_path": tpBig, "content": bigContent}, piAllowStr),
-		mutCase("edit_file_small", "edit_file", map[string]any{"target_path": tpEditSmall, "new_str": "x"}, piAllowStr),
-		mutCase("edit_file_over_16k", "edit_file", map[string]any{"target_path": tpEditBig, "new_str": bigContent}, piAllowStr),
-		mutCase("write_file_projected", "write_file", map[string]any{"target_path": tpProjected}, piAllowStr),
-		mutCase("edit_file_rel", "edit_file", map[string]any{"target_path": relTarget, "new_str": "y"}, piAllowStr),
-		mutCase("decoy_and_target", "write_file", map[string]any{"path": decoyPath, "target_path": tpSmall}, piAllowStr),
-		mutCase("empty_target_path", "write_file", map[string]any{"target_path": "", "content": "x"}, piDenyStr),
-		mutCase("empty_path", "edit_file", map[string]any{"path": "", "new_str": "x"}, piDenyStr),
-		mutCase("non_string_target", "write_file", map[string]any{"target_path": 123, "content": "x"}, piDenyStr),
-		mutCase("null_path", "write", map[string]any{"path": nil, "content": "x"}, piDenyStr),
-		mutCase("array_file_path", "edit_file", map[string]any{"file_path": []string{"a.txt"}}, piDenyStr),
-		mutCase("nul_in_target", "write_file", map[string]any{"target_path": admittedRepo + "/bad\x00.txt"}, piDenyStr),
-		mutCase("escape_root", "edit_file", map[string]any{"target_path": "/../../escape.txt"}, piDenyStr),
-		mutCase("malformed_plus_valid", "write_file", map[string]any{"path": 42, "target_path": tpSmall}, piDenyStr),
-		mutCase("non_object_input", "write_file", "not-an-object", piDenyStr),
-	})
-
-	locs := daemon.allBarriers()
-	if len(locs) != 7 {
-		t.Fatalf("expected 7 barrier RPCs (malformed cases must deny before RPC), got %d: %+v", len(locs), locs)
-	}
-	for i, want := range wantSingles {
-		if locs[i].TargetPath != want || len(locs[i].TargetPaths) != 0 {
-			t.Errorf("locs[%d] = (TargetPath=%q, TargetPaths=%v), want (%q, nil)", i, locs[i].TargetPath, locs[i].TargetPaths, want)
-		}
-	}
-	if locs[6].TargetPath != decoyPath || !slices.Equal(locs[6].TargetPaths, []string{decoyPath, tpSmall}) {
-		t.Errorf("locs[6] multi = (TargetPath=%q, TargetPaths=%v), want (%q, [%q %q])",
-			locs[6].TargetPath, locs[6].TargetPaths, decoyPath, decoyPath, tpSmall)
-	}
-}
-
-func TestShellTargetHintAndLiveHookBarrier(t *testing.T) {
-	for _, tc := range []struct{ cmd, cwd string }{
-		{"FOO=1 env -C /admitted-repo git reset --hard", "/tmp"},
-		{"FOO=1 sudo -D /admitted-repo git reset --hard", "/tmp"},
-		{"nice env -C /admitted-repo git reset --hard", "/tmp"},
-		{"timeout 5 env -C /admitted-repo git reset --hard", "/tmp"},
-		{"command env -C /admitted-repo git reset --hard", "/tmp"},
-		{"exec env -C /admitted-repo git reset --hard", "/tmp"},
-		{"sudo env -C /admitted-repo git reset --hard", "/tmp"},
-		{"rm /tmp/x && FOO=1 env -C /admitted-repo git reset --hard", "/tmp"},
-		{"rm /repoA/x && timeout 5 env -C /repoB git reset --hard", "/repoA"},
-		{"rm /repoA/x && FOO=1 sudo --chdir=/repoB git reset --hard", "/repoA"},
-	} {
-		if hint, ok := shellTargetHint(tc.cmd, tc.cwd); ok {
-			t.Errorf("Repro1 shellTargetHint(%q, %s) = (%+v, true), want fail-closed ok=false", tc.cmd, tc.cwd, hint)
-		}
-	}
-
-	for _, tc := range []struct{ suffix, wantB string }{
-		{"env git -C /repoB reset --hard", "/repoB"},
-		{"FOO=1 git -C /repoB reset --hard", "/repoB"},
-		{"env rm -rf /repoB/a.txt", "/repoB/a.txt"},
-		{"rm -rf /repoB/*.go", "/repoB"},
-		{"rm /repoB/a.txt | cat", "/repoB/a.txt"},
-		{"(rm /repoB/a.txt)", "/repoB/a.txt"},
-	} {
-		for _, base := range []struct{ cwd, first string }{{"/tmp", "/tmp/x"}, {"/repoA", "/repoA/x"}} {
-			cmd := "rm " + base.first + " && " + tc.suffix
-			h, ok := shellTargetHint(cmd, base.cwd)
-			if !ok || !slices.Equal(h.targetPaths, []string{base.first, tc.wantB}) {
-				t.Errorf("shellTargetHint(%q, %s) = (%+v, %v), want [%s %s]", cmd, base.cwd, h, ok, base.first, tc.wantB)
-			}
-		}
-	}
-
-	for _, cmd := range []string{
-		"git reset --hard && cargo test | tail -n 20",
-		"git reset --hard && cargo test 2>&1 | tail -n 20",
-	} {
-		if hint, ok := shellTargetHint(cmd, "/repoA"); !ok || hint.targetPath != "/repoA" || len(hint.targetPaths) != 0 {
-			t.Errorf("benign shellTargetHint(%q, /repoA) = (%+v, %v), want (/repoA, true)", cmd, hint, ok)
-		}
-	}
-
-	root := shortTempDir(t)
-	dataDir := filepath.Join(root, "data")
-	outsideDir := filepath.Join(root, "outside")
-	repoA := filepath.Join(root, "repo-a")
-	repoB := filepath.Join(root, "repo-b")
-	mkdirs(t, dataDir, outsideDir, repoA, repoB)
-
-	daemon := startStandardMockDaemon(t, dataDir, mockDaemonOpts{
-		onBarrier: func(loc *ipc.RecoveryBarrierLocator) (ipc.Response, error) {
-			paths := loc.TargetPaths
-			if len(paths) == 0 && loc.TargetPath != "" {
-				paths = []string{loc.TargetPath}
-			}
-			var hitsA, hitsB bool
-			for _, p := range paths {
-				hitsA = hitsA || wire.PathHasPrefix(p, repoA)
-				hitsB = hitsB || wire.PathHasPrefix(p, repoB)
-			}
-			if hitsA && hitsB {
-				return ipc.Response{}, model.NewError(model.ErrorScopeUnresolved, "spans multiple worktrees")
-			}
-			return recoveryTerminalResp(loc, ipc.RecoveryRequestComplete), nil
-		},
-	})
-	_, snapPath := publishDefaultSnap(t, dataDir, wire.RecoveryGateActive)
-
-	bashCase := func(name, cwd, cmd, want string) hookCase {
-		return piBashCase(t, name, cwd, "sess-r3-022", "call_r3_022", cmd, want)
-	}
-	runHookCases(t, snapPath, "", []hookCase{
-		bashCase("repro1_outside", outsideDir, "rm /tmp/x && FOO=1 env -C "+repoA+" git reset --hard", piDenyStr),
-		bashCase("repro1_cross", repoA, "rm "+repoA+"/x && timeout 5 env -C "+repoB+" git reset --hard", piDenyStr),
-		bashCase("repro2_allow", outsideDir, "rm /tmp/x && env git -C "+repoA+" reset --hard", piAllowStr),
-		bashCase("repro3_env_git", repoA, "rm "+repoA+"/x && env git -C "+repoB+" reset --hard", piDenyStr),
-		bashCase("repro3_assign_git", repoA, "rm "+repoA+"/x && FOO=1 git -C "+repoB+" reset --hard", piDenyStr),
-		bashCase("repro3_env_rm", repoA, "rm "+repoA+"/x && env rm -rf "+repoB+"/a.txt", piDenyStr),
-		bashCase("repro3_glob", repoA, "rm "+repoA+"/x && rm -rf "+repoB+"/*.go", piDenyStr),
-		bashCase("repro3_pipe", repoA, "rm "+repoA+"/x && rm "+repoB+"/a.txt | cat", piDenyStr),
-		bashCase("repro3_subshell", repoA, "rm "+repoA+"/x && (rm "+repoB+"/a.txt)", piDenyStr),
-		bashCase("benign", repoA, "git reset --hard && cargo test 2>&1 | tail -n 20", piAllowStr),
-	})
-
-	locs := daemon.allBarriers()
-	if len(locs) != 8 {
-		t.Fatalf("expected 8 barrier RPCs (1 Repro2 + 6 Repro3 + 1 benign; 0 for Repro1), got %d: %+v", len(locs), locs)
-	}
-	if !slices.Equal(locs[0].TargetPaths, []string{"/tmp/x", repoA}) {
-		t.Errorf("locs[0] Repro2 = %+v, want [/tmp/x %s]", locs[0].TargetPaths, repoA)
-	}
-	if locs[7].TargetPath != repoA || len(locs[7].TargetPaths) != 0 {
-		t.Errorf("locs[7] benign = (%q, %v), want (%q, nil)", locs[7].TargetPath, locs[7].TargetPaths, repoA)
 	}
 }

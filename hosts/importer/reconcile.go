@@ -11,33 +11,11 @@ import (
 	"github.com/ncruces/go-sqlite3"
 )
 
-func durableWatermarkEnd(wm *store.SourceWatermark, meta SessionMetadataBlob) int64 {
+func durableWatermarkEnd(wm *store.SourceWatermark, _ SessionMetadataBlob) int64 {
 	if wm == nil {
-		if meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.RecordStart != nil {
-			return *meta.ProspectiveOrigin.RecordStart
-		}
 		return 0
-	}
-	if meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.RecordStart != nil {
-		fence := *meta.ProspectiveOrigin.RecordStart
-		if wm.ConfirmedPrefixDigest != nil {
-			if wm.SourceSequence > fence {
-				return wm.SourceSequence
-			}
-		}
-		return fence
 	}
 	return wm.SourceSequence
-}
-
-func durablePrefixEnd(wm *store.SourceWatermark, fence int64) int64 {
-	if wm == nil || wm.EarlierFenceByte == nil || wm.EarlierThroughByte == nil {
-		return 0
-	}
-	if *wm.EarlierFenceByte != fence {
-		return 0
-	}
-	return *wm.EarlierThroughByte
 }
 
 func loadWatermarkForSession(conn *sqlite3.Conn, sess store.Session) (*store.SourceWatermark, error) {
@@ -103,16 +81,8 @@ func normalizeRevokedBodyState(bodyState string) string {
 	}
 }
 
-func hasUnfinishedPrefix(meta SessionMetadataBlob, wm *store.SourceWatermark) bool {
-	if meta.ProspectiveOrigin == nil || meta.ProspectiveOrigin.RecordStart == nil {
-		return false
-	}
-	fence := *meta.ProspectiveOrigin.RecordStart
-	return fence > 0 && durablePrefixEnd(wm, fence) < fence
-}
-
 func isDurablyImportedThrough(meta SessionMetadataBlob, wm *store.SourceWatermark, fileSize int64) bool {
-	return durableWatermarkEnd(wm, meta) >= fileSize && !hasUnfinishedPrefix(meta, wm)
+	return durableWatermarkEnd(wm, meta) >= fileSize
 }
 
 func cloneStringPtr(p *string) *string {

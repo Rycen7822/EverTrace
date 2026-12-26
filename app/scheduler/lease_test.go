@@ -30,7 +30,7 @@ func TestFinishJob_AttemptAndLeaseFencingPreventsStaleWorkerClobber(t *testing.T
 		t.Fatalf("New scheduler: %v", err)
 	}
 
-	job := makeQueuedJob(JobKindPhysicalNormalization, "norm:fence-reclaim", "obs:1", 5, 1, 1, cfgHash, nil, "")
+	job := makeQueuedJob(JobKindSessionImport, "bk:fence-reclaim", "obs:1", 5, 1, 1, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(job)
 	}); err != nil {
@@ -116,7 +116,7 @@ func TestFinishJob_AttemptAndLeaseFencingPreventsStaleWorkerClobber(t *testing.T
 		t.Fatalf("stale worker with mismatched lease_until_us clobbered live lease: %+v", live2)
 	}
 
-	job3 := makeQueuedJob(JobKindPhysicalNormalization, "norm:queued-race", "obs:3", 5, 1, 1, cfgHash, nil, "")
+	job3 := makeQueuedJob(JobKindSessionImport, "bk:queued-race", "obs:3", 5, 1, 1, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(job3)
 	}); err != nil {

@@ -174,23 +174,12 @@ type summaryColumns struct {
 }
 
 func probeSummaryColumns(conn *sqlite3.Conn) summaryColumns {
-	var cols summaryColumns
-	stmt, _, err := conn.Prepare(`PRAGMA table_info(conversation_summaries)`)
-	if err != nil {
-		return cols
+	c := adapter.ProbeTableColumns(conn, "conversation_summaries")
+	return summaryColumns{
+		hasTitle:     c["title"],
+		hasPreview:   c["preview"],
+		hasAgentName: c["agent_name"],
 	}
-	defer stmt.Close()
-	for stmt.Step() {
-		switch stmt.ColumnText(1) {
-		case "title":
-			cols.hasTitle = true
-		case "preview":
-			cols.hasPreview = true
-		case "agent_name":
-			cols.hasAgentName = true
-		}
-	}
-	return cols
 }
 
 func querySummariesOnConn(conn *sqlite3.Conn, conversationIDs []string) (map[string]ConversationSummary, error) {
@@ -214,17 +203,6 @@ func fetchSummariesRaw(
 	if len(conversationIDs) == 0 {
 		return results, nil
 	}
-	if len(conversationIDs) == 1 {
-		id := conversationIDs[0]
-		if !hwagy.ValidConversationUUID(id) {
-			return results, nil
-		}
-		if err := fetchSummariesChunk(conn, cols, []string{id}, results); err != nil {
-			return nil, err
-		}
-		return results, nil
-	}
-
 	seen := make(map[string]struct{}, len(conversationIDs))
 	validIDs := make([]string, 0, len(conversationIDs))
 	for _, id := range conversationIDs {
@@ -239,109 +217,43 @@ func fetchSummariesRaw(
 	}
 	sort.Strings(validIDs)
 
-	for start := 0; start < len(validIDs); start += summaryBatchSize {
-		end := min(start+summaryBatchSize, len(validIDs))
-		if err := fetchSummariesChunk(conn, cols, validIDs[start:end], results); err != nil {
-			return nil, err
-		}
-	}
-	return results, nil
-}
-
-func bucketWidth(n int) int {
-	switch {
-	case n <= 1:
-		return 1
-	case n <= 4:
-		return 4
-	case n <= 16:
-		return 16
-	case n <= 64:
-		return 64
-	default:
-		return summaryBatchSize
-	}
-}
-
-func fetchSummariesChunk(
-	conn *sqlite3.Conn,
-	cols summaryColumns,
-	chunk []string,
-	results map[string]ConversationSummary,
-) error {
-	if len(chunk) == 0 {
-		return nil
-	}
-	width := bucketWidth(len(chunk))
-	var placeholders strings.Builder
-	for i := 1; i <= width; i++ {
-		if i > 1 {
-			placeholders.WriteByte(',')
-		}
-		fmt.Fprintf(&placeholders, "?%d", i)
-	}
-	titleCol := "''"
+	titleCol, previewCol, agentCol := "''", "''", "''"
 	if cols.hasTitle {
 		titleCol = "title"
 	}
-	previewCol := "''"
 	if cols.hasPreview {
 		previewCol = "preview"
 	}
-	agentCol := "''"
 	if cols.hasAgentName {
 		agentCol = "agent_name"
 	}
-	sql := fmt.Sprintf(
-		"SELECT conversation_id, workspace_uris, project_id, "+
-			"parent_conversation_id, nesting_depth, %s, %s, %s "+
-			"FROM conversation_summaries WHERE conversation_id IN (%s)",
-		titleCol, previewCol, agentCol, placeholders.String(),
-	)
-
-	stmt, _, err := conn.Prepare(sql)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-
-	for i := 0; i < width; i++ {
-		val := chunk[0]
-		if i < len(chunk) {
-			val = chunk[i]
-		}
-		if err := stmt.BindText(i+1, val); err != nil {
-			return err
-		}
-	}
-
-	for stmt.Step() {
+	err := adapter.QueryStringIDBatch(conn, validIDs, summaryBatchSize, func(placeholders string) string {
+		return fmt.Sprintf(
+			"SELECT conversation_id, workspace_uris, project_id, "+
+				"parent_conversation_id, nesting_depth, %s, %s, %s "+
+				"FROM conversation_summaries WHERE conversation_id IN (%s)",
+			titleCol, previewCol, agentCol, placeholders,
+		)
+	}, func(stmt *sqlite3.Stmt) {
 		convID := stmt.ColumnText(0)
-		wsRaw := colOptText(stmt, 1)
-		projID := colOptText(stmt, 2)
-		parentID := colOptText(stmt, 3)
 		var depth uint32
 		if stmt.ColumnType(4) != sqlite3.NULL {
 			if d := stmt.ColumnInt64(4); d > 0 {
 				depth = uint32(d)
 			}
 		}
-		title := colOptText(stmt, 5)
-		preview := colOptText(stmt, 6)
-		agentName := colOptText(stmt, 7)
-
 		results[convID] = ConversationSummary{
 			ConversationID:       convID,
-			WorkspaceURIs:        parseWorkspaceURIsJSON(wsRaw),
-			ProjectID:            projID,
-			ParentConversationID: parentID,
+			WorkspaceURIs:        parseWorkspaceURIsJSON(colOptText(stmt, 1)),
+			ProjectID:            colOptText(stmt, 2),
+			ParentConversationID: colOptText(stmt, 3),
 			NestingDepth:         depth,
-			Title:                title,
-			Preview:              preview,
-			AgentName:            agentName,
+			Title:                colOptText(stmt, 5),
+			Preview:              colOptText(stmt, 6),
+			AgentName:            colOptText(stmt, 7),
 		}
-	}
-	return stmt.Err()
+	})
+	return results, err
 }
 
 func colOptText(stmt *sqlite3.Stmt, col int) string {
@@ -487,7 +399,7 @@ func ResolveProjectFolderURIs(geminiConfigDir, projectID string) ([]string, erro
 	allowed := []uint32{uid}
 	projectsDir := filepath.Join(cfgNorm, "projects")
 	for _, dir := range []string{cfgNorm, projectsDir} {
-		id, err := checkSafeOptionalDirBoundary(dir, allowed)
+		id, err := adapter.CheckOptionalDir(dir, allowed)
 		if err != nil {
 			return nil, mapSafeErrToSummaryErr(err)
 		}
@@ -496,7 +408,7 @@ func ResolveProjectFolderURIs(geminiConfigDir, projectID string) ([]string, erro
 		}
 	}
 	projectFile := filepath.Join(projectsDir, projectID+".json")
-	raw, _, exists, err := readSafeOptionalBoundedFile(projectFile, allowed, maxProjectFileBytes)
+	raw, _, exists, err := adapter.ReadOptionalBoundedFile(projectFile, allowed, maxProjectFileBytes)
 	if err != nil {
 		return nil, mapSafeErrToSummaryErr(err)
 	}
@@ -512,7 +424,8 @@ func ResolveProjectFolderURIs(geminiConfigDir, projectID string) ([]string, erro
 
 func mapSafeErrToSummaryErr(err error) error {
 	switch {
-	case errors.Is(err, errSafeInvalidType), errors.Is(err, errSafeInvalidPerms), errors.Is(err, errSafeOversize):
+	case errors.Is(err, adapter.ErrSafeInvalidType), errors.Is(err, adapter.ErrSafeChanged),
+		errors.Is(err, adapter.ErrSafeInvalidPerms), errors.Is(err, adapter.ErrSafeOversize):
 		return ErrSummaryUnsafePath
 	default:
 		return ErrSummaryIO

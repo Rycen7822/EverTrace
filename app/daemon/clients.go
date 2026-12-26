@@ -4,19 +4,16 @@ package daemon
 
 import (
 	"context"
-	"errors"
+	"maps"
 	"sync/atomic"
 	"time"
 
 	"evertrace/app/ops"
 	"evertrace/core/config"
-	"evertrace/core/model"
-	"evertrace/hosts/recovery"
 	"evertrace/memory/forgetting"
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/dream"
 	"evertrace/memory/search"
-	"evertrace/storage/store"
 )
 
 type dynamicSemanticClient struct {
@@ -298,25 +295,17 @@ func governanceRerankFunc(
 			for _, o := range c.RetrievalOrigins {
 				origins[o] = struct{}{}
 			}
-			sCands[i] = search.SearchCandidate{
-				CandidateID:      c.CandidateID,
-				Text:             c.Text,
-				RetrievalOrigins: origins,
-			}
+			sCands[i] = search.SearchCandidate{CandidateID: c.CandidateID, Text: c.Text, RetrievalOrigins: origins}
 		}
-		reranked := search.RerankAuthorizedCandidates(ctx, rc, rCfg, protectedQuery, sCands, deadline, clk)
 		out := make([]ops.HumanSearchCandidate, 0, len(authorized))
-		seen := make(map[string]struct{}, len(authorized))
-		for _, sc := range reranked {
+		for _, sc := range search.RerankAuthorizedCandidates(ctx, rc, rCfg, protectedQuery, sCands, deadline, clk) {
 			if orig, ok := byID[sc.CandidateID]; ok {
-				if _, dup := seen[sc.CandidateID]; !dup {
-					seen[sc.CandidateID] = struct{}{}
-					out = append(out, orig)
-				}
+				out = append(out, orig)
+				delete(byID, sc.CandidateID)
 			}
 		}
 		for _, orig := range authorized {
-			if _, ok := seen[orig.CandidateID]; !ok {
+			if _, ok := byID[orig.CandidateID]; ok {
 				out = append(out, orig)
 			}
 		}
@@ -337,12 +326,7 @@ func (b *dreamForgettingBridge) DormantIDs(_ context.Context) (map[string]struct
 	if b == nil || b.engine == nil {
 		return nil, nil
 	}
-	snap := b.engine.OverlaySnapshot()
-	out := make(map[string]struct{}, len(snap.DormantIDs))
-	for id := range snap.DormantIDs {
-		out[id] = struct{}{}
-	}
-	return out, nil
+	return maps.Clone(b.engine.OverlaySnapshot().DormantIDs), nil
 }
 
 func (b *dreamForgettingBridge) OnDreamCommitted(ctx context.Context, _ dream.ExecOutcome, _ int64) error {
@@ -350,111 +334,4 @@ func (b *dreamForgettingBridge) OnDreamCommitted(ctx context.Context, _ dream.Ex
 		return nil
 	}
 	return b.engine.Sync(ctx)
-}
-
-type sqliteBundleStore struct {
-	store *store.Store
-}
-
-var _ recovery.BundleStore = (*sqliteBundleStore)(nil)
-
-func recoveryRecordToStoreBundle(rec recovery.BundleRecord) store.RecoveryBundle {
-	var fp *string
-	if rec.FenceFingerprint != "" {
-		v := rec.FenceFingerprint
-		fp = &v
-	}
-	return store.RecoveryBundle{
-		BundleID:         rec.BundleID.String(),
-		RequestID:        rec.RequestID.String(),
-		RepositoryID:     rec.RepositoryID.String(),
-		WorktreeID:       rec.WorktreeID.String(),
-		Status:           string(rec.Status),
-		FenceFingerprint: fp,
-		CreatedAtUS:      rec.CreatedAtUs,
-		MetadataJSON:     rec.MetadataJSON,
-		PayloadZstd:      rec.PayloadZstd,
-	}
-}
-
-func (s *sqliteBundleStore) InsertPending(ctx context.Context, rec recovery.BundleRecord) error {
-	b := recoveryRecordToStoreBundle(rec)
-	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		return tx.InsertPendingRecoveryBundle(b)
-	})
-}
-
-func (s *sqliteBundleStore) CompleteBundle(ctx context.Context, rec recovery.BundleRecord) error {
-	b := recoveryRecordToStoreBundle(rec)
-	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		return tx.UpsertRecoveryBundle(b)
-	})
-}
-
-func (s *sqliteBundleStore) GetByRequestID(ctx context.Context, reqID model.RecoveryCaptureRequestID) (recovery.BundleRecord, bool, error) {
-	var (
-		out   recovery.BundleRecord
-		found bool
-	)
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		b, err := rx.GetRecoveryBundleByRequest(reqID.String())
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		parsed, err := storeBundleToRecovery(b)
-		if err != nil {
-			return err
-		}
-		out = parsed
-		found = true
-		return nil
-	})
-	return out, found, err
-}
-
-func (s *sqliteBundleStore) ReconcilePendingToTimedOut(ctx context.Context, _ int64) (int, error) {
-	var n int
-	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		var err error
-		n, err = tx.ReconcilePendingRecoveryBundles()
-		return err
-	})
-	return n, err
-}
-
-func storeBundleToRecovery(b *store.RecoveryBundle) (recovery.BundleRecord, error) {
-	bid, err := model.ParseRecoveryBundleID(b.BundleID)
-	if err != nil {
-		return recovery.BundleRecord{}, err
-	}
-	rid, err := model.ParseRecoveryCaptureRequestID(b.RequestID)
-	if err != nil {
-		return recovery.BundleRecord{}, err
-	}
-	repoID, err := model.ParseRepositoryID(b.RepositoryID)
-	if err != nil {
-		return recovery.BundleRecord{}, err
-	}
-	wtID, err := model.ParseWorktreeID(b.WorktreeID)
-	if err != nil {
-		return recovery.BundleRecord{}, err
-	}
-	var fp string
-	if b.FenceFingerprint != nil {
-		fp = *b.FenceFingerprint
-	}
-	return recovery.BundleRecord{
-		BundleID:         bid,
-		RequestID:        rid,
-		RepositoryID:     repoID,
-		WorktreeID:       wtID,
-		Status:           recovery.BundleStatus(b.Status),
-		FenceFingerprint: fp,
-		CreatedAtUs:      b.CreatedAtUS,
-		MetadataJSON:     b.MetadataJSON,
-		PayloadZstd:      b.PayloadZstd,
-	}, nil
 }

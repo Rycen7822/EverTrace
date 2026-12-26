@@ -15,21 +15,10 @@ import (
 )
 
 const (
-	childTimeout           = 2 * time.Second
-	recoveryCleanupReserve = 25 * time.Millisecond
-	recallCueTimeout       = 250 * time.Millisecond
+	childTimeout     = 2 * time.Second
+	recallCueTimeout = 250 * time.Millisecond
 
 	denyReasonOversizedMCP = "Blocked by EverTrace: hook input exceeded size limit."
-	denyReasonOversizedPi  = "Blocked by EverTrace recovery barrier: hook input exceeded size limit."
-	denyReasonPiBashTrunc  = "Blocked by EverTrace recovery barrier: bash command missing or truncated"
-	denyReasonPiBashBudget = "Blocked by EverTrace recovery barrier: bash command exceeds classifier budget (command_too_large)"
-	denyReasonPiToolTrunc  = "Blocked by EverTrace recovery barrier: missing or truncated tool input"
-	denyReasonAgyCmdTrunc  = "Blocked by EverTrace recovery barrier: run_command command missing or truncated"
-	denyReasonAgyCmdBudget = "Blocked by EverTrace recovery barrier: run_command command exceeds classifier budget (command_too_large)"
-	denyReasonAgyFileBad   = "Blocked by EverTrace recovery barrier: invalid or untargeted file mutation payload"
-	denyReasonNotComplete  = "Blocked by EverTrace recovery barrier: recovery snapshot did not complete"
-	denyReasonUnavailable  = "Blocked by EverTrace recovery barrier: recovery snapshot unavailable"
-	denyReasonInvalidTool  = "Blocked by EverTrace recovery barrier: invalid tool payload"
 )
 
 type flushWriter interface {
@@ -185,10 +174,7 @@ func dispatchOversizedReader(
 	out flushWriter,
 ) error {
 	agyProbe, fields, ok := probeOversizedPayloadReader(r, wire.MaxOversizedScanBytes)
-	if rendered, handled := agyProbe.RenderFallbackOutput(
-		snap.RecoveryGate == wire.RecoveryGateActive,
-		true,
-	); handled {
+	if rendered, handled := agyProbe.RenderFallbackOutput(true); handled {
 		return writeAndFlush(out, rendered)
 	}
 	if !ok {
@@ -243,29 +229,17 @@ func dispatchOversizedNativeFields(
 		}
 	}
 	if eventName == "" && fields.HasToolInput && !fields.HasToolResponse && fields.Truncated {
-		if hostKind == wire.HostPi && snap.RecoveryGate == wire.RecoveryGateActive {
-			return emitRecoveryBlock(wire.HostPi, out, denyReasonOversizedPi)
-		}
-		return emitRecoveryBlock(hostKind, out, denyReasonOversizedMCP)
+		return emitBlock(hostKind, out, denyReasonOversizedMCP)
 	}
 
 	switch eventName {
 	case "PreToolUse":
 		if fields.SawEvertraceTool || fields.ToolName == wire.EvertraceToolName {
-			return emitRecoveryBlock(hostKind, out, denyReasonOversizedMCP)
+			return emitBlock(hostKind, out, denyReasonOversizedMCP)
 		}
 		cwdOK := wire.ValidLexicalAbsolutePath(fields.Cwd)
-		if hostKind == wire.HostPi && snap.RecoveryGate == wire.RecoveryGateActive {
-			if fields.HasToolName && !fields.ToolNameConflict && fields.ToolName != "" && pi.IsReadOnlyTool(fields.ToolName) {
-				if sessionOK && cwdOK {
-					return emitRecoveryAllow(wire.HostPi, out)
-				}
-				return errors.New("invalid oversized pi read-only pretooluse")
-			}
-			return emitRecoveryBlock(wire.HostPi, out, denyReasonOversizedPi)
-		}
 		if !fields.HasToolName || fields.ToolName == "" || fields.ToolNameConflict {
-			return emitRecoveryBlock(hostKind, out, denyReasonOversizedMCP)
+			return emitBlock(hostKind, out, denyReasonOversizedMCP)
 		}
 		if sessionOK && cwdOK {
 			return nil
@@ -306,4 +280,28 @@ func dispatchOversizedNativeFields(
 	default:
 		return errors.New("unsupported oversized event")
 	}
+}
+
+func emitBlock(hostKind wire.NativeHostKind, out flushWriter, reason string) error {
+	var payload []byte
+	var err error
+	if hostKind == wire.HostAgy {
+		payload, err = agy.DenyOutput(reason).ToJSON()
+		if err != nil {
+			payload = []byte(`{"decision":"deny"}`)
+		}
+	} else {
+		payload, err = pi.RenderPreToolUseDeny(reason)
+		if err != nil {
+			payload = []byte(`{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"}}`)
+		}
+	}
+	return writeAndFlush(out, payload)
+}
+
+func writeAndFlush(out flushWriter, data []byte) error {
+	if _, err := out.Write(data); err != nil {
+		return err
+	}
+	return out.Flush()
 }

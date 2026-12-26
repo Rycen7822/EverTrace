@@ -15,6 +15,7 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 )
@@ -114,7 +115,7 @@ func QuietRemainingUS(buf *UncutBuffer, cfg config.SessionSegmentationConfig, no
 	} else {
 		quietUS = int64(secs) * 1_000_000
 	}
-	dueUS := satAddI64(buf.LatestRecordedAtUS, quietUS)
+	dueUS := textguard.SatAddI64(buf.LatestRecordedAtUS, quietUS)
 	return dueUS - nowUS, true
 }
 
@@ -410,7 +411,6 @@ func selectTriggerForBuffer(
 
 func NextQuietWakeDelay(
 	r store.Reader,
-	cas CASReader,
 	cfg config.SessionSegmentationConfig,
 	effectiveConfigHash [32]byte,
 	nowUS int64,
@@ -436,7 +436,7 @@ func NextQuietWakeDelay(
 		if _, deferred := coveredState.deferredLLMSessions[sid]; deferred {
 			continue
 		}
-		buf, err := DeriveSessionBuffer(r, cas, sid, cfg)
+		buf, err := DeriveSessionBuffer(r, sid, cfg)
 		if err != nil {
 			return 0, false, err
 		}
@@ -473,7 +473,6 @@ func NextQuietWakeDelay(
 
 func JobTargetIsCurrent(
 	r store.Reader,
-	cas CASReader,
 	job store.Job,
 	cfg config.SessionSegmentationConfig,
 	effectiveConfigHash [32]byte,
@@ -488,7 +487,7 @@ func JobTargetIsCurrent(
 	if !ok {
 		return false, nil
 	}
-	buf, err := DeriveSessionBuffer(r, cas, job.TargetRevision, cfg)
+	buf, err := DeriveSessionBuffer(r, job.TargetRevision, cfg)
 	if err != nil {
 		return false, err
 	}
@@ -501,14 +500,12 @@ func JobTargetIsCurrent(
 func PlanJobs(
 	ctx context.Context,
 	st *store.Store,
-	cas CASReader,
 	cfg config.Config,
 	ledger llm.QuotaLedger,
 	effectiveConfigHash [32]byte,
 	nowUS int64,
 	limit int,
 	llmAvailable bool,
-	access AccessChecker,
 ) ([]store.Job, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -527,7 +524,7 @@ func PlanJobs(
 			return err
 		}
 		for _, sid := range sessions {
-			buf, err := DeriveSessionBuffer(rx, cas, sid, cfg.Segmentation)
+			buf, err := DeriveSessionBuffer(rx, sid, cfg.Segmentation)
 			if err != nil {
 				return err
 			}
@@ -600,27 +597,6 @@ func PlanJobs(
 			continue
 		}
 
-		if access != nil {
-			repoOK, err := access.RepositoryAllowed(ctx, buf.RepositoryID)
-			if err != nil {
-				return nil, err
-			}
-			if !repoOK {
-				continue
-			}
-			obsIDs := make([]model.SourceObservationID, len(buf.Items))
-			for i := range buf.Items {
-				obsIDs[i] = buf.Items[i].ObsID
-			}
-			obsOK, err := access.ObservationsAllowed(ctx, obsIDs)
-			if err != nil {
-				return nil, err
-			}
-			if !obsOK {
-				continue
-			}
-		}
-
 		budget, err := SegmentationBudget(cfg.Llm, maxWallTime, useLLM)
 		if err != nil {
 			return nil, err
@@ -666,12 +642,10 @@ func ExecuteJob(
 	st *store.Store,
 	client llm.SemanticClient,
 	ledger llm.QuotaLedger,
-	cas CASReader,
 	cfg config.Config,
 	job store.Job,
 	effectiveConfigHash [32]byte,
 	nowUS int64,
-	access AccessChecker,
 ) (ExecuteOutcome, error) {
 	if st == nil {
 		return ExecuteOutcome{}, ErrInvalidInput
@@ -693,7 +667,7 @@ func ExecuteJob(
 			return nil
 		}
 		var err error
-		buf, err = DeriveSessionBuffer(rx, cas, job.TargetRevision, cfg.Segmentation)
+		buf, err = DeriveSessionBuffer(rx, job.TargetRevision, cfg.Segmentation)
 		if err != nil {
 			return err
 		}
@@ -739,22 +713,6 @@ func ExecuteJob(
 		}
 		if blocked {
 			return ErrBlocked
-		}
-		if access != nil {
-			ok, err := access.RepositoryAllowed(admitCtx, buf.RepositoryID)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return ErrBlocked
-			}
-			ok, err = access.ObservationsAllowed(admitCtx, obsIDs)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				return ErrBlocked
-			}
 		}
 		return nil
 	}
@@ -824,7 +782,7 @@ func ExecuteJob(
 			leaseLost = true
 			return nil
 		}
-		cur, err := JobTargetIsCurrent(tx, cas, job, cfg.Segmentation, effectiveConfigHash)
+		cur, err := JobTargetIsCurrent(tx, job, cfg.Segmentation, effectiveConfigHash)
 		if err != nil {
 			return err
 		}
@@ -1177,7 +1135,8 @@ func PersistSessionEpisodesTx(
 			return nil, err
 		}
 
-		if err := upsertClosedEpisodeSearchDoc(tx, ep, occurredAtUS); err != nil {
+		if err := UpsertClosedEpisodeSearchDoc(tx, ep, occurredAtUS,
+			strings.TrimSpace(ep.EpisodeID.String()+"\n"+ep.PhaseContract.PhaseLabel+"\n"+ep.PhaseContract.LocalGoal)); err != nil {
 			return nil, err
 		}
 		episodes = append(episodes, ep)
@@ -1185,7 +1144,7 @@ func PersistSessionEpisodesTx(
 	return episodes, nil
 }
 
-func upsertClosedEpisodeSearchDoc(tx *store.Tx, ep model.WorkEpisode, occurredAtUS int64) error {
+func UpsertClosedEpisodeSearchDoc(tx *store.Tx, ep model.WorkEpisode, occurredAtUS int64, text string) error {
 	epID := ep.EpisodeID.String()
 	objKind := "work_episode"
 	cur := "current"
@@ -1200,7 +1159,6 @@ func upsertClosedEpisodeSearchDoc(tx *store.Tx, ep model.WorkEpisode, occurredAt
 		s := ep.WorktreeInstanceID.String()
 		wtStr = &s
 	}
-	text := strings.TrimSpace(ep.EpisodeID.String() + "\n" + ep.PhaseContract.PhaseLabel + "\n" + ep.PhaseContract.LocalGoal)
 	_, err := tx.UpsertSearchDoc(store.SearchDoc{
 		DocID:                 ep.RevisionID.String(),
 		RowVariant:            "object",
@@ -1262,14 +1220,4 @@ func finishFailedJob(
 		Usage:          usage,
 		TerminalReason: reason,
 	}, nil
-}
-
-func satAddI64(a, b int64) int64 {
-	if b > 0 && a > math.MaxInt64-b {
-		return math.MaxInt64
-	}
-	if b < 0 && a < math.MinInt64-b {
-		return math.MinInt64
-	}
-	return a + b
 }

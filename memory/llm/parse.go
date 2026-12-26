@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -34,12 +35,12 @@ var wireSyntaxOpts = jsonv2.JoinOptions(
 	jsontext.AllowInvalidUTF8(false),
 )
 
-func unmarshalWireStrict(data []byte, dst any) error {
+func unmarshalWire(data []byte, expectKind byte, dst any) error {
 	if !utf8.Valid(data) {
 		return ErrSchema
 	}
 	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
+	if len(trimmed) == 0 || trimmed[0] != expectKind {
 		return ErrSchema
 	}
 	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), wireSyntaxOpts)
@@ -52,23 +53,51 @@ func unmarshalWireStrict(data []byte, dst any) error {
 	return nil
 }
 
+func unmarshalWireStrict(data []byte, dst any) error {
+	return unmarshalWire(data, '{', dst)
+}
+
 func unmarshalWireArray[T any](data []byte) ([]T, error) {
-	if !utf8.Valid(data) {
-		return nil, ErrSchema
-	}
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return nil, ErrSchema
-	}
-	dec := jsontext.NewDecoder(bytes.NewReader(trimmed), wireSyntaxOpts)
 	var items []T
-	if err := jsonv2.UnmarshalDecode(dec, &items, wireUnmarshalOpts); err != nil {
-		return nil, ErrSchema
-	}
-	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
-		return nil, ErrSchema
+	if err := unmarshalWire(data, '[', &items); err != nil {
+		return nil, err
 	}
 	return items, nil
+}
+
+// unmarshalStrictRequired strictly decodes data into dst and verifies that every
+// required JSON key is present and non-null in the top-level object.
+func unmarshalStrictRequired(data []byte, dst any, label string, required ...string) error {
+	if err := codec.UnmarshalStrict(data, dst); err != nil {
+		return err
+	}
+	if len(required) == 0 {
+		return nil
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(data))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
+		return fmt.Errorf("%w: %s requires JSON object", ErrSchema, label)
+	}
+	seen := 0
+	for dec.PeekKind() != '}' {
+		kt, err := dec.ReadToken()
+		if err != nil {
+			return err
+		}
+		key := kt.String()
+		isNull := dec.PeekKind() == 'n'
+		if err := dec.SkipValue(); err != nil {
+			return err
+		}
+		if !isNull && slices.Contains(required, key) {
+			seen++
+		}
+	}
+	if seen < len(required) {
+		return fmt.Errorf("%w: %s missing required fields", ErrSchema, label)
+	}
+	return nil
 }
 
 func StripJSONCodeFence(raw string) string {
@@ -281,41 +310,6 @@ func (s *normalizedOutcomeScore) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-type defaultOnNullBool bool
-
-func (b *defaultOnNullBool) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if bytes.Equal(trimmed, []byte("null")) {
-		*b = false
-		return nil
-	}
-	var v bool
-	if err := codec.UnmarshalStrict(trimmed, &v); err != nil {
-		return err
-	}
-	*b = defaultOnNullBool(v)
-	return nil
-}
-
-type defaultOnNullSlice[T any] []T
-
-func (s *defaultOnNullSlice[T]) UnmarshalJSON(data []byte) error {
-	trimmed := bytes.TrimSpace(data)
-	if bytes.Equal(trimmed, []byte("null")) {
-		*s = make([]T, 0)
-		return nil
-	}
-	var items []T
-	if err := codec.UnmarshalStrict(trimmed, &items); err != nil {
-		return err
-	}
-	if items == nil {
-		items = make([]T, 0)
-	}
-	*s = defaultOnNullSlice[T](items)
-	return nil
-}
-
 func decodeLenientConstraintExpr(raw jsontext.Value, activeMatch bool) (model.ConstraintExpr, error) {
 	cur := bytes.TrimSpace(raw)
 	if len(cur) == 0 || bytes.Equal(cur, []byte("null")) {
@@ -353,15 +347,31 @@ func decodeLenientConstraintExpr(raw jsontext.Value, activeMatch bool) (model.Co
 	return expr, nil
 }
 
-func ParseEpisodeSummaryOutput(content string) (EpisodeSummary, error) {
-	rootBytes, err := UnwrapJSONRoot(content)
-	if err != nil {
-		return EpisodeSummary{}, ErrSchema
+func parseStrictRoot[T any](content, logKind string, unwrap bool) (T, error) {
+	var zero, out T
+	var rootBytes []byte
+	if unwrap {
+		var err error
+		rootBytes, err = UnwrapJSONRoot(content)
+		if err != nil {
+			return zero, ErrSchema
+		}
+	} else {
+		rootBytes = []byte(StripJSONCodeFence(content))
 	}
-	var raw rawEpisodeSummary
-	if err := codec.UnmarshalStrict(rootBytes, &raw); err != nil {
-		slog.Warn("provider episode_summary failed schema validation", "error", err, "content_len", len(content))
-		return EpisodeSummary{}, ErrSchema
+	if err := codec.UnmarshalStrict(rootBytes, &out); err != nil {
+		if logKind != "" {
+			slog.Warn("provider "+logKind+" failed schema validation", "error", err, "content_len", len(content))
+		}
+		return zero, ErrSchema
+	}
+	return out, nil
+}
+
+func ParseEpisodeSummaryOutput(content string) (EpisodeSummary, error) {
+	raw, err := parseStrictRoot[rawEpisodeSummary](content, "episode_summary", true)
+	if err != nil {
+		return EpisodeSummary{}, err
 	}
 	atoms, err := parseLenientArrayItems[ProviderExtractedAtom](raw.Atoms, "episode_summary_atom")
 	if err != nil {
@@ -374,23 +384,12 @@ func ParseEpisodeSummaryOutput(content string) (EpisodeSummary, error) {
 }
 
 func ParseAssetReconcileOutput(content string) (AssetReconcileOutput, error) {
-	rootBytes, err := UnwrapJSONRoot(content)
-	if err != nil {
-		return AssetReconcileOutput{}, ErrSchema
-	}
-	var out AssetReconcileOutput
-	if err := codec.UnmarshalStrict(rootBytes, &out); err != nil {
-		slog.Warn("provider asset_reconcile failed schema validation", "error", err, "content_len", len(content))
-		return AssetReconcileOutput{}, ErrSchema
-	}
-	return out, nil
+	return parseStrictRoot[AssetReconcileOutput](content, "asset_reconcile", true)
 }
 
 func ParseProcedureDistillationOutput(content string) (ProcedureDistillOutput, error) {
-	ops, err := parseLenientOpsEnvelope[ProcedureDistillationOp](
-		content,
-		"procedure_distillation",
-		"procedure_distillation_op",
+	ops, err := parseLenientFieldEnvelope[ProcedureDistillationOp](
+		content, "procedure_distillation", "ops", "procedure_distillation_op",
 	)
 	if err != nil {
 		return ProcedureDistillOutput{}, err
@@ -402,18 +401,9 @@ func ParseProcedureDistillationOutput(content string) (ProcedureDistillOutput, e
 }
 
 func ParseDeepDreamCleanupOutput(content string) (DeepDreamCleanupOutput, error) {
-	rootBytes, err := UnwrapJSONRoot(content)
-	if err != nil {
-		slog.Warn("provider output failed JSON parsing", "kind", "deep_dream_cleanup", "error", err, "content_len", len(content))
-		return DeepDreamCleanupOutput{}, ErrSchema
-	}
-	var env struct {
-		Decisions jsontext.Value `json:"decisions"`
-	}
-	if err := codec.UnmarshalStrict(rootBytes, &env); err != nil {
-		return DeepDreamCleanupOutput{}, ErrSchema
-	}
-	decisions, err := parseLenientArrayItems[DeepDreamCleanupDecision](env.Decisions, "deep_dream_cleanup_decision")
+	decisions, err := parseLenientFieldEnvelope[DeepDreamCleanupDecision](
+		content, "deep_dream_cleanup", "decisions", "deep_dream_cleanup_decision",
+	)
 	if err != nil {
 		return DeepDreamCleanupOutput{}, err
 	}
@@ -421,10 +411,8 @@ func ParseDeepDreamCleanupOutput(content string) (DeepDreamCleanupOutput, error)
 }
 
 func ParseDeepDreamActiveInspectOutput(content string) (DeepDreamActiveOutput, error) {
-	ops, err := parseLenientOpsEnvelope[DeepDreamActiveOp](
-		content,
-		"deep_dream_active_inspect",
-		"deep_dream_active_op",
+	ops, err := parseLenientFieldEnvelope[DeepDreamActiveOp](
+		content, "deep_dream_active_inspect", "ops", "deep_dream_active_op",
 	)
 	if err != nil {
 		return DeepDreamActiveOutput{}, err
@@ -436,14 +424,9 @@ func ParseDeepDreamActiveInspectOutput(content string) (DeepDreamActiveOutput, e
 }
 
 func ParseToolPreCompressOutput(content string, expected []ToolPreCompressItem) ([]CompressedToolItem, error) {
-	rootBytes, err := UnwrapJSONRoot(content)
+	resp, err := parseStrictRoot[toolPreCompressResponse](content, "tool_pre_compress", true)
 	if err != nil {
-		return nil, ErrSchema
-	}
-	var resp toolPreCompressResponse
-	if err := codec.UnmarshalStrict(rootBytes, &resp); err != nil {
-		slog.Warn("provider tool_pre_compress failed schema validation", "error", err)
-		return nil, ErrSchema
+		return nil, err
 	}
 	if resp.CompressedItems == nil || len(*resp.CompressedItems) != len(expected) {
 		return nil, ErrSchema
@@ -458,13 +441,9 @@ func ParseToolPreCompressOutput(content string, expected []ToolPreCompressItem) 
 }
 
 func ParseSessionBoundaryOutput(content string, msgCount uint32, isFinal bool) (BoundaryDecision, error) {
-	rootBytes, err := UnwrapJSONRoot(content)
+	decision, err := parseStrictRoot[BoundaryDecision](content, "", true)
 	if err != nil {
-		return BoundaryDecision{}, ErrSchema
-	}
-	var decision BoundaryDecision
-	if err := codec.UnmarshalStrict(rootBytes, &decision); err != nil {
-		return BoundaryDecision{}, ErrSchema
+		return BoundaryDecision{}, err
 	}
 	if err := decision.Validate(msgCount, isFinal); err != nil {
 		return BoundaryDecision{}, err
@@ -473,10 +452,9 @@ func ParseSessionBoundaryOutput(content string, msgCount uint32, isFinal bool) (
 }
 
 func ParseDeepSearchOutput(content string) (DeepSearchRewriteDecision, error) {
-	stripped := []byte(StripJSONCodeFence(content))
-	var decision DeepSearchRewriteDecision
-	if err := codec.UnmarshalStrict(stripped, &decision); err != nil {
-		return DeepSearchRewriteDecision{}, ErrSchema
+	decision, err := parseStrictRoot[DeepSearchRewriteDecision](content, "", false)
+	if err != nil {
+		return DeepSearchRewriteDecision{}, err
 	}
 	if err := decision.Validate(); err != nil {
 		return DeepSearchRewriteDecision{}, err
@@ -484,19 +462,22 @@ func ParseDeepSearchOutput(content string) (DeepSearchRewriteDecision, error) {
 	return decision, nil
 }
 
-func parseLenientOpsEnvelope[T any](content, rootLabel, itemLabel string) ([]T, error) {
+func parseLenientFieldEnvelope[T any](content, rootLabel, fieldName, itemLabel string) ([]T, error) {
 	rootBytes, err := UnwrapJSONRoot(content)
 	if err != nil {
 		slog.Warn("provider output failed JSON parsing", "kind", rootLabel, "error", err, "content_len", len(content))
 		return nil, ErrSchema
 	}
-	var env struct {
-		Ops jsontext.Value `json:"ops"`
-	}
-	if err := codec.UnmarshalStrict(rootBytes, &env); err != nil {
+	var fields map[string]jsontext.Value
+	if err := codec.UnmarshalStrict(rootBytes, &fields); err != nil {
 		return nil, ErrSchema
 	}
-	return parseLenientArrayItems[T](env.Ops, itemLabel)
+	for k := range fields {
+		if k != fieldName {
+			return nil, ErrSchema
+		}
+	}
+	return parseLenientArrayItems[T](fields[fieldName], itemLabel)
 }
 
 func parseLenientArrayItems[T any](raw jsontext.Value, itemLabel string) ([]T, error) {

@@ -221,68 +221,6 @@ func TestDaemonCompanionVersionProbeAndExec(t *testing.T) {
 			t.Fatalf("group-writable daemon code=%d want 2", code)
 		}
 	})
-
-	t.Run("rejects_version_mismatch_non_utf8_nonzero_and_oversized_stdout", func(t *testing.T) {
-		_, cliPath, daemonPath := makePkg(t)
-		writeExecScript(t, daemonPath, "#!/bin/sh\necho 'evertraced 9.9.9'\n", 0o700)
-		var stderr bytes.Buffer
-		if code := Run(context.Background(), []string{"--daemon"}, Deps{
-			Stderr:         &stderr,
-			BuildVersion:   testVer,
-			ExecutablePath: func() (string, error) { return cliPath, nil },
-		}); code != 2 {
-			t.Fatalf("version mismatch code=%d want 2", code)
-		}
-
-		writeExecScript(t, daemonPath, "#!/bin/sh\necho 'evertraced "+testVer+"'\nexit 1\n", 0o700)
-		stderr.Reset()
-		if code := Run(context.Background(), []string{"--daemon"}, Deps{
-			Stderr:         &stderr,
-			BuildVersion:   testVer,
-			ExecutablePath: func() (string, error) { return cliPath, nil },
-		}); code != 2 {
-			t.Fatalf("nonzero probe code=%d want 2", code)
-		}
-
-		writeExecScript(t, daemonPath, "#!/bin/sh\nprintf '\\377\\376'\n", 0o700)
-		stderr.Reset()
-		if code := Run(context.Background(), []string{"--daemon"}, Deps{
-			Stderr:         &stderr,
-			BuildVersion:   testVer,
-			ExecutablePath: func() (string, error) { return cliPath, nil },
-		}); code != 2 || !strings.Contains(stderr.String(), "UTF-8") {
-			t.Fatalf("non-UTF-8 stdout code=%d stderr=%q", code, stderr.String())
-		}
-
-		writeExecScript(t, daemonPath, "#!/bin/sh\nprintf '%200s\\n' x\n", 0o700)
-		stderr.Reset()
-		if code := Run(context.Background(), []string{"--daemon"}, Deps{
-			Stderr:         &stderr,
-			BuildVersion:   testVer,
-			ExecutablePath: func() (string, error) { return cliPath, nil },
-		}); code != 2 || !strings.Contains(stderr.String(), "128 bytes") {
-			t.Fatalf("oversized stdout code=%d stderr=%q", code, stderr.String())
-		}
-	})
-
-	t.Run("rejects_timeout_promptly", func(t *testing.T) {
-		_, cliPath, daemonPath := makePkg(t)
-		writeExecScript(t, daemonPath, "#!/bin/sh\nsleep 10\n", 0o700)
-		var stderr bytes.Buffer
-		started := time.Now()
-		code := Run(context.Background(), []string{"--daemon"}, Deps{
-			Stderr:         &stderr,
-			BuildVersion:   testVer,
-			ProbeTimeout:   150 * time.Millisecond,
-			ExecutablePath: func() (string, error) { return cliPath, nil },
-		})
-		if code != 2 {
-			t.Fatalf("timeout code=%d want 2", code)
-		}
-		if elapsed := time.Since(started); elapsed > 2*time.Second {
-			t.Fatalf("timeout probe took too long: %v", elapsed)
-		}
-	})
 }
 
 func TestWebLeaseBlocksUntilSignalAndTriggersDaemonEOFTeardown(t *testing.T) {
@@ -671,7 +609,7 @@ func TestOperationalIPCCommandsConfigReloadBackupExportAdminDeepDream(t *testing
 	}
 }
 
-func TestOfflineUpgradeCompactAndRestore(t *testing.T) {
+func TestOfflineCompactAndRestore(t *testing.T) {
 	root := shortTempDir(t)
 	dataDir := filepath.Join(root, "data")
 	binDir := filepath.Join(root, "bin")
@@ -685,34 +623,11 @@ func TestOfflineUpgradeCompactAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var out, errBuf bytes.Buffer
-	code := Run(context.Background(), []string{"--config", cfgPath, "--upgrade"}, Deps{
-		Stdout:         &out,
-		Stderr:         &errBuf,
-		ExecutablePath: func() (string, error) { return cliPath, nil },
-	})
-	if code != 0 || !strings.Contains(out.String(), "reason=empty_store") {
-		t.Fatalf("upgrade empty: code=%d out=%q err=%q", code, out.String(), errBuf.String())
-	}
-
 	st, err := store.OpenWriter(dataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap, err := wire.ForDataDir(dataDir, 1, wire.SpoolLimits{
-		HighWatermarkBytes: 64 << 20,
-		LowWatermarkBytes:  16 << 20,
-		MaxMainFiles:       64,
-		EmergencySlots:     4,
-	}, wire.RecoverySnapshotSettings{
-		Gate:                   wire.RecoveryGateDisabled,
-		PreflightTimeoutMs:     10_000,
-		EffectiveConfigHash:    eff.Hash(),
-		ClassifierRevision:     wire.RecoveryClassifierRevision,
-		MaxBundleBytes:         256 << 20,
-		MaxUntrackedFileBytes:  16 << 20,
-		MaxUntrackedTotalBytes: 128 << 20,
-	})
+	snap, err := wire.ForDataDir(dataDir, 1, eff.Hash())
 	if err != nil {
 		_ = st.Close()
 		t.Fatal(err)
@@ -733,20 +648,8 @@ func TestOfflineUpgradeCompactAndRestore(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--config", cfgPath, "--upgrade"}, Deps{
-		Stdout:         &out,
-		Stderr:         &errBuf,
-		ExecutablePath: func() (string, error) { return cliPath, nil },
-	})
-	if code != 0 || !strings.Contains(out.String(), "profile=EVS2") {
-		t.Fatalf("upgrade EVS2: code=%d out=%q err=%q", code, out.String(), errBuf.String())
-	}
-
-	out.Reset()
-	errBuf.Reset()
-	code = Run(context.Background(), []string{"--config", cfgPath, "--compact"}, Deps{
+	var out, errBuf bytes.Buffer
+	code := Run(context.Background(), []string{"--config", cfgPath, "--compact"}, Deps{
 		Stdout:         &out,
 		Stderr:         &errBuf,
 		ExecutablePath: func() (string, error) { return cliPath, nil },

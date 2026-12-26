@@ -53,16 +53,8 @@ const (
 
 	AgyLockRetryInterval = 15 * time.Millisecond
 
-	InventoryQuantumDuration = 250 * time.Millisecond
-	InventoryQuantumItems    = 16
-	InventoryMaxItems        = 4096
-	InventoryMaxBytes        = 2 * 1024 * 1024
-	InventoryMaxWallTime     = 3000 * time.Millisecond
-	InventoryMaxDescBytes    = 4096
-
 	SessionMetadataParserVersion = 1
 	JobKindSessionImport         = "session_import_v1"
-	JobKindInventory             = "capability_inventory_v1"
 	SessionImportAlgoRev         = "session_import_v2"
 )
 
@@ -122,11 +114,6 @@ type SessionImporter interface {
 type AdminService interface {
 	QueueImport(ctx context.Context, requestID string, sourceKeys []string) (AdminBatchResult, error)
 	RevokeAccess(ctx context.Context, requestID string, sourceKeys []string) (AdminBatchResult, error)
-}
-
-type InventoryScanner interface {
-	ScanQuantum(ctx context.Context, req InventoryScanReq) (InventoryScanResult, error)
-	IsSnapshotCurrent(ctx context.Context, snapshotID string) (bool, error)
 }
 
 type CatalogRootState string

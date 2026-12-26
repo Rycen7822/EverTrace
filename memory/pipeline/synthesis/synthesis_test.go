@@ -298,7 +298,7 @@ func TestMicroEpisodeZeroLLMSkip(t *testing.T) {
 	if err != nil || len(jobs) != 1 || jobs[0].Priority != 0 {
 		t.Fatalf("PlanJobs micro-episode failed: jobs=%+v err=%v", jobs, err)
 	}
-	out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, jobs[0]), cfgHash, nowUS, nil)
+	out, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, jobs[0]), cfgHash, nowUS, nil)
 	if err != nil || !out.DeterministicMicro || httpCalls.Load() != 0 {
 		t.Fatalf("micro-episode mismatch: out=%+v calls=%d err=%v", out, httpCalls.Load(), err)
 	}
@@ -710,11 +710,11 @@ func TestEndToEndSegmentThenSynthesizeWithPriorContextAndConcurrency(t *testing.
 		t.Fatalf("expected newest-first [ep2, ep1], got %+v err=%v", planned, err)
 	}
 
-	out1, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, planned[1]), cfgHash, nowUS, nil)
+	out1, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, planned[1]), cfgHash, nowUS, nil)
 	if err != nil || out1.Digest == nil || out1.Digest.Status != model.DigestStatusLLMEnriched || out1.Digest.SchemaVersion != 2 {
 		t.Fatalf("unexpected ep1 digest: out=%+v err=%v", out1, err)
 	}
-	out2, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, planned[0]), cfgHash, nowUS+1_000, nil)
+	out2, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, planned[0]), cfgHash, nowUS+1_000, nil)
 	if err != nil || !sawEpisodeSummaryPrompt.Load() ||
 		out2.Digest == nil || out2.Digest.Application.OutcomeScore == nil || *out2.Digest.Application.OutcomeScore != 92 {
 		t.Fatalf("unexpected ep2 outcome: out=%+v prompt=%v err=%v", out2, sawEpisodeSummaryPrompt.Load(), err)
@@ -807,7 +807,7 @@ func TestFailureAuditRetryPolicyAndConcurrentExecutionRace(t *testing.T) {
 			jobB = j
 		}
 	}
-	failOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, jobA), cfgHash, nowUS, nil)
+	failOut, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, jobA), cfgHash, nowUS, nil)
 	if err != nil || failOut.Job.State != "failed" || failOut.TerminalReason != "source_unavailable" || failOut.Job.BackoffUntilUS == nil {
 		t.Fatalf("expected failed/source_unavailable with backoff, got out=%+v err=%v", failOut, err)
 	}
@@ -828,7 +828,7 @@ func TestFailureAuditRetryPolicyAndConcurrentExecutionRace(t *testing.T) {
 		wg.Add(1)
 		go func(slot int, job store.Job) {
 			defer wg.Done()
-			outs[slot], errs[slot] = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, job, cfgHash, nowUS+60_000_000, nil)
+			outs[slot], errs[slot] = synthesis.ExecuteJob(ctx, st, client, nil, cfg, job, cfgHash, nowUS+60_000_000, nil)
 		}(i, j)
 	}
 	wg.Wait()
@@ -890,11 +890,11 @@ func TestFullPipelineSegmentToSynthesisAndFingerprintIdempotency(t *testing.T) {
 	})
 	cfgHash := [32]byte{0x55}
 
-	segJobs, err := segment.PlanJobs(ctx, st, nil, cfg, nil, cfgHash, nowUS, 4, true, nil)
+	segJobs, err := segment.PlanJobs(ctx, st, cfg, nil, cfgHash, nowUS, 4, true)
 	if err != nil || len(segJobs) != 1 {
 		t.Fatalf("segment.PlanJobs: jobs=%d err=%v", len(segJobs), err)
 	}
-	if segOut, err := segment.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, segJobs[0]), cfgHash, nowUS, nil); err != nil ||
+	if segOut, err := segment.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, segJobs[0]), cfgHash, nowUS); err != nil ||
 		len(segOut.Episodes) != 1 || segCalls.Load() != 1 {
 		t.Fatalf("segment.ExecuteJob: out=%+v err=%v calls=%d", segOut, err, segCalls.Load())
 	}
@@ -903,7 +903,7 @@ func TestFullPipelineSegmentToSynthesisAndFingerprintIdempotency(t *testing.T) {
 	if err != nil || len(synJobs) != 1 {
 		t.Fatalf("synthesis.PlanJobs: jobs=%d err=%v", len(synJobs), err)
 	}
-	synOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, synJobs[0]), cfgHash, nowUS+2000, nil)
+	synOut, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, synJobs[0]), cfgHash, nowUS+2000, nil)
 	if err != nil || synOut.Digest == nil || synOut.Successor == nil || synCalls.Load() != 1 ||
 		synOut.Digest.SchemaVersion != synthesis.SingleHopSchemaVersion ||
 		synOut.Successor.SemanticWatermark != synOut.Successor.SourceWatermark {
@@ -978,7 +978,7 @@ func TestSemanticDigestSearchDocLifecycleAndDefaultSearchHit(t *testing.T) {
 	}
 	var llmDigestID, microDigestID string
 	for _, j := range jobs {
-		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leaseTestJob(t, st, j), cfgHash, nowUS, nil)
+		out, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, leaseTestJob(t, st, j), cfgHash, nowUS, nil)
 		if err != nil || out.Digest == nil {
 			t.Fatalf("ExecuteJob(%s) failed: out=%+v err=%v", j.TargetRevision, out, err)
 		}
@@ -1071,7 +1071,7 @@ func TestExecuteJobNoSelfBudgetStarvation(t *testing.T) {
 			t.Fatalf("PlanJobs failed: jobs=%d err=%v", len(jobs), err)
 		}
 		leased := leaseJobAt(t, st, jobs[0], 0, nowUS+int64(time.Minute/time.Microsecond))
-		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil)
+		out, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, leased, cfgHash, nowUS, nil)
 		if err != nil || out.TerminalReason != "completed" || out.Job.State != "succeeded" || out.Digest == nil || httpCalls.Load() != 1 {
 			t.Fatalf("single leased job mismatch: out=%+v calls=%d err=%v", out, httpCalls.Load(), err)
 		}
@@ -1111,7 +1111,7 @@ func TestExecuteJobNoSelfBudgetStarvation(t *testing.T) {
 			t.Fatalf("persist concurrent peer: %v", err)
 		}
 
-		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil)
+		out, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, leased, cfgHash, nowUS, nil)
 		if err != nil || out.TerminalReason != "budget_exhausted" || out.Job.State != "failed" || httpCalls.Load() != 0 {
 			t.Fatalf("concurrent peer budget mismatch: out=%+v calls=%d err=%v", out, httpCalls.Load(), err)
 		}
@@ -1168,7 +1168,7 @@ func TestExecuteJob_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 				callCtx, cancel = context.WithTimeout(ctx, 250*time.Millisecond)
 				defer cancel()
 			}
-			_, err = synthesis.ExecuteJob(callCtx, st, client, nil, nil, cfg, leased, cfgHash, nowUS, nil)
+			_, err = synthesis.ExecuteJob(callCtx, st, client, nil, cfg, leased, cfgHash, nowUS, nil)
 			if !errors.Is(err, tc.wantErr) || errors.Is(err, synthesis.ErrBaseConflict) {
 				t.Fatalf("expected raw %v without ErrBaseConflict, got %v", tc.wantErr, err)
 			}
@@ -1195,7 +1195,7 @@ func TestExecuteJob_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 		liveWorkerB = workerA
 		liveWorkerB.Attempt, liveWorkerB.LeaseUntilUS = 4, &leaseB
 
-		if _, err = synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, workerA, cfgHash, nowUS, nil); !errors.Is(err, synthesis.ErrBaseConflict) {
+		if _, err = synthesis.ExecuteJob(ctx, st, client, nil, cfg, workerA, cfgHash, nowUS, nil); !errors.Is(err, synthesis.ErrBaseConflict) {
 			t.Fatalf("expected ErrBaseConflict for stale worker A, got %v", err)
 		}
 		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -1262,7 +1262,7 @@ func TestExecuteJob_TerminalAndRetryUpdatedSeqAdvancesPastClaimSeq(t *testing.T)
 			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
 		}
 		claimed := claimAndReload(t, st, jobs[0])
-		out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, claimed, cfgHash, nowUS, nil)
+		out, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, claimed, cfgHash, nowUS, nil)
 		if err != nil || out.Job.State != "succeeded" || out.Job.UpdatedSeq <= claimed.UpdatedSeq {
 			t.Fatalf("ExecuteJob seq mismatch: out=%+v claimedSeq=%d err=%v", out.Job, claimed.UpdatedSeq, err)
 		}
@@ -1307,7 +1307,7 @@ func TestExecuteJob_TerminalAndRetryUpdatedSeqAdvancesPastClaimSeq(t *testing.T)
 			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
 		}
 		claimed := claimAndReload(t, st, jobs[0])
-		failOut, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, claimed, cfgHash, nowUS, nil)
+		failOut, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, claimed, cfgHash, nowUS, nil)
 		if err != nil || failOut.Job.State != "failed" || failOut.Job.UpdatedSeq <= claimed.UpdatedSeq {
 			t.Fatalf("failed job seq mismatch: out=%+v claimedSeq=%d err=%v", failOut.Job, claimed.UpdatedSeq, err)
 		}
@@ -1360,7 +1360,7 @@ func TestExecuteJob_TerminalAndRetryUpdatedSeqAdvancesPastClaimSeq(t *testing.T)
 		}
 		for _, job := range jobs {
 			claimed := claimAndReload(t, st, job)
-			out, err := synthesis.ExecuteJob(ctx, st, client, nil, nil, cfg, claimed, cfgHash, nowUS, nil)
+			out, err := synthesis.ExecuteJob(ctx, st, client, nil, cfg, claimed, cfgHash, nowUS, nil)
 			if err != nil || out.Job.UpdatedSeq <= claimed.UpdatedSeq {
 				t.Fatalf("job %s (%s) seq mismatch: outSeq=%d claimedSeq=%d err=%v",
 					job.JobID, out.TerminalReason, out.Job.UpdatedSeq, claimed.UpdatedSeq, err)

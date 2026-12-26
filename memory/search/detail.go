@@ -955,7 +955,7 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 			}, nil
 		}
 	}
-	if obj, err := getExtraEntityByRef(conn, identifier); err == nil {
+	if obj, err := getExtraEntityByRef(rx, identifier); err == nil {
 		return obj, nil
 	}
 
@@ -1064,7 +1064,8 @@ func digestRowToResolved(d store.SemanticDigest) *resolvedObject {
 	}
 }
 
-func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error) {
+func getExtraEntityByRef(rx *store.ReadTx, ref string) (*resolvedObject, error) {
+	conn := rx.Conn()
 	if strings.HasPrefix(ref, "ws:") {
 		stmt, _, err := conn.Prepare(
 			`SELECT workstream_id, revision_id, repository_id, worktree_id, task_id, payload_json ` +
@@ -1092,53 +1093,23 @@ func getExtraEntityByRef(conn *sqlite3.Conn, ref string) (*resolvedObject, error
 		}
 	}
 	if strings.HasPrefix(ref, "proposal:") {
-		stmt, _, err := conn.Prepare(
-			`SELECT proposal_id, proposal_revision_id, repository_id, worktree_id, task_id, payload_json ` +
-				`FROM proposals WHERE proposal_id = ? AND is_current = 1 LIMIT 1`,
-		)
-		if err == nil {
-			stmt.BindText(1, ref)
-			if stmt.Step() {
-				res := &resolvedObject{
-					kind:         "revision_proposal_revision",
-					partition:    PartitionMemory,
-					objectRef:    stmt.ColumnText(0),
-					revisionRef:  stmt.ColumnText(1),
-					repoID:       sqlite.ScanNullText(stmt, 2),
-					wtID:         sqlite.ScanNullText(stmt, 3),
-					taskID:       sqlite.ScanNullText(stmt, 4),
-					contentTrust: model.ContentTrustAgentClaim,
-					completeness: "complete",
-					payloadText:  stmt.ColumnText(5),
-				}
-				stmt.Close()
-				return res, nil
-			}
-			stmt.Close()
+		if p, err := rx.GetProposalByRef(ref); err == nil {
+			return &resolvedObject{
+				kind: "revision_proposal_revision", partition: PartitionMemory,
+				objectRef: p.ProposalID, revisionRef: p.ProposalRevisionID,
+				repoID: p.RepositoryID, wtID: p.WorktreeID, taskID: p.TaskID,
+				contentTrust: model.ContentTrustAgentClaim, completeness: "complete", payloadText: p.PayloadJSON,
+			}, nil
 		}
 	}
 	if strings.HasPrefix(ref, "coremem:") {
-		stmt, _, err := conn.Prepare(
-			`SELECT core_membership_id, membership_revision_id, repository_id, payload_json ` +
-				`FROM core_memberships WHERE core_membership_id = ? AND is_current = 1 LIMIT 1`,
-		)
-		if err == nil {
-			stmt.BindText(1, ref)
-			if stmt.Step() {
-				res := &resolvedObject{
-					kind:         "core_membership",
-					partition:    PartitionMemory,
-					objectRef:    stmt.ColumnText(0),
-					revisionRef:  stmt.ColumnText(1),
-					repoID:       sqlite.ScanNullText(stmt, 2),
-					contentTrust: model.ContentTrustUserStatement,
-					completeness: "complete",
-					payloadText:  stmt.ColumnText(3),
-				}
-				stmt.Close()
-				return res, nil
-			}
-			stmt.Close()
+		if cm, err := rx.GetCoreMembershipByRef(ref); err == nil {
+			return &resolvedObject{
+				kind: "core_membership", partition: PartitionMemory,
+				objectRef: cm.CoreMembershipID, revisionRef: cm.MembershipRevisionID,
+				repoID: cm.RepositoryID, contentTrust: model.ContentTrustUserStatement,
+				completeness: "complete", payloadText: cm.PayloadJSON,
+			}, nil
 		}
 	}
 	return nil, store.ErrNotFound

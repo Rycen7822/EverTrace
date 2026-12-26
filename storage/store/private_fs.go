@@ -372,6 +372,13 @@ func readDirNamesNoFollow(dirFD int) ([]string, error) {
 	return names, nil
 }
 
+func EnsurePrivateDir(dir string) error {
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		return err
+	}
+	return ensurePrivateDirPath(dir)
+}
+
 func ensurePrivateDirPath(dir string) error {
 	euid := uint32(os.Geteuid())
 	var st unix.Stat_t

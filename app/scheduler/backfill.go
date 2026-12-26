@@ -239,7 +239,7 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 	}
 
 	batchLimit := max(int(client.BatchSize()), 1)
-	pageLimit := clampInt(batchLimit*4, 64, 256)
+	pageLimit := min(max(batchLimit*4, 64), 256)
 
 	var (
 		currentFrontier int64
@@ -1385,14 +1385,4 @@ func derefString(p *string) string {
 		return ""
 	}
 	return *p
-}
-
-func clampInt(v, lo, hi int) int {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

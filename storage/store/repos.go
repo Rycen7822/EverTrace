@@ -63,26 +63,25 @@ func (tx *Tx) UpsertRepository(repo Repository) error {
 		INSERT INTO repositories (
 			repository_id, repository_revision, predecessor_revision, derived_from,
 			object_format, common_dir_dev, common_dir_ino, current_path,
-			user_disabled, trust_revoked, revalidated_inventory_id,
+			user_disabled, trust_revoked,
 			recorded_at_us, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(repository_id) DO UPDATE SET
-			repository_revision      = excluded.repository_revision,
-			predecessor_revision     = excluded.predecessor_revision,
-			derived_from             = excluded.derived_from,
-			object_format            = excluded.object_format,
-			common_dir_dev           = excluded.common_dir_dev,
-			common_dir_ino           = excluded.common_dir_ino,
-			current_path             = excluded.current_path,
-			user_disabled            = excluded.user_disabled,
-			trust_revoked            = excluded.trust_revoked,
-			revalidated_inventory_id = excluded.revalidated_inventory_id,
-			recorded_at_us           = excluded.recorded_at_us,
-			updated_seq              = excluded.updated_seq,
-			payload_json             = excluded.payload_json
+			repository_revision  = excluded.repository_revision,
+			predecessor_revision = excluded.predecessor_revision,
+			derived_from         = excluded.derived_from,
+			object_format        = excluded.object_format,
+			common_dir_dev       = excluded.common_dir_dev,
+			common_dir_ino       = excluded.common_dir_ino,
+			current_path         = excluded.current_path,
+			user_disabled        = excluded.user_disabled,
+			trust_revoked        = excluded.trust_revoked,
+			recorded_at_us       = excluded.recorded_at_us,
+			updated_seq          = excluded.updated_seq,
+			payload_json         = excluded.payload_json
 	`, repo.RepositoryID, repo.RepositoryRevision, repo.PredecessorRevision, repo.DerivedFrom,
 		repo.ObjectFormat, repo.CommonDirDev, repo.CommonDirIno, repo.CurrentPath,
-		repo.UserDisabled, repo.TrustRevoked, repo.RevalidatedInventoryID,
+		repo.UserDisabled, repo.TrustRevoked,
 		repo.RecordedAtUS, seq, repo.PayloadJSON)
 }
 
@@ -90,7 +89,7 @@ func (r *ReadTx) GetRepository(repositoryID string) (*Repository, error) {
 	repo, err := queryOne(r.conn, `
 		SELECT repository_id, repository_revision, predecessor_revision, derived_from,
 		       object_format, common_dir_dev, common_dir_ino, current_path,
-		       user_disabled, trust_revoked, revalidated_inventory_id,
+		       user_disabled, trust_revoked,
 		       recorded_at_us, updated_seq, payload_json
 		FROM repositories WHERE repository_id = ?
 	`, func(stmt *sqlite3.Stmt) (Repository, error) { return scanRepository(stmt), nil }, repositoryID)
@@ -102,20 +101,19 @@ func (r *ReadTx) GetRepository(repositoryID string) (*Repository, error) {
 
 func scanRepository(stmt *sqlite3.Stmt) Repository {
 	return Repository{
-		RepositoryID:           stmt.ColumnText(0),
-		RepositoryRevision:     stmt.ColumnInt64(1),
-		PredecessorRevision:    scanNullInt64(stmt, 2),
-		DerivedFrom:            scanNullText(stmt, 3),
-		ObjectFormat:           stmt.ColumnText(4),
-		CommonDirDev:           stmt.ColumnInt64(5),
-		CommonDirIno:           stmt.ColumnInt64(6),
-		CurrentPath:            stmt.ColumnText(7),
-		UserDisabled:           scanBool(stmt, 8),
-		TrustRevoked:           scanBool(stmt, 9),
-		RevalidatedInventoryID: scanNullText(stmt, 10),
-		RecordedAtUS:           stmt.ColumnInt64(11),
-		UpdatedSeq:             stmt.ColumnInt64(12),
-		PayloadJSON:            stmt.ColumnText(13),
+		RepositoryID:        stmt.ColumnText(0),
+		RepositoryRevision:  stmt.ColumnInt64(1),
+		PredecessorRevision: scanNullInt64(stmt, 2),
+		DerivedFrom:         scanNullText(stmt, 3),
+		ObjectFormat:        stmt.ColumnText(4),
+		CommonDirDev:        stmt.ColumnInt64(5),
+		CommonDirIno:        stmt.ColumnInt64(6),
+		CurrentPath:         stmt.ColumnText(7),
+		UserDisabled:        scanBool(stmt, 8),
+		TrustRevoked:        scanBool(stmt, 9),
+		RecordedAtUS:        stmt.ColumnInt64(10),
+		UpdatedSeq:          stmt.ColumnInt64(11),
+		PayloadJSON:         stmt.ColumnText(12),
 	}
 }
 
@@ -134,7 +132,7 @@ func (r *ReadTx) ListRepositories(afterRepositoryID string, limit int) ([]Reposi
 	return queryPage(r.conn, `
 		SELECT r.repository_id, r.repository_revision, r.predecessor_revision, r.derived_from,
 		       r.object_format, r.common_dir_dev, r.common_dir_ino, r.current_path,
-		       r.user_disabled, r.trust_revoked, r.revalidated_inventory_id,
+		       r.user_disabled, r.trust_revoked,
 		       r.recorded_at_us, r.updated_seq, r.payload_json
 		FROM repositories r
 		WHERE `+strings.Join(conds, ` AND `)+`
@@ -254,69 +252,4 @@ func (tx *Tx) UpsertWorktreeSnapshot(snap WorktreeSnapshot) error {
 			payload_json   = excluded.payload_json
 	`, snap.WorktreeSnapshotID, snap.WorktreeID, snap.RepositoryID, snap.BranchRef, snap.HeadOID,
 		snap.CaptureStatus, snap.RecordedAtUS, seq, snap.PayloadJSON)
-}
-
-func (tx *Tx) UpsertCapabilityInventory(inv CapabilityInventory) error {
-	seq := inv.UpdatedSeq
-	if seq == 0 {
-		seq = tx.seq
-	}
-	return execSQL(tx.conn, `
-		INSERT INTO capability_inventories (
-			job_id, repository_id, worktree_id, cwd, repository_revision,
-			snapshot_cas_ref, recorded_at_us, updated_seq, payload_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(job_id) DO UPDATE SET
-			repository_revision = excluded.repository_revision,
-			snapshot_cas_ref    = excluded.snapshot_cas_ref,
-			recorded_at_us      = excluded.recorded_at_us,
-			updated_seq         = excluded.updated_seq,
-			payload_json        = excluded.payload_json
-	`, inv.JobID, inv.RepositoryID, inv.WorktreeID, inv.Cwd, inv.RepositoryRevision,
-		inv.SnapshotCasRef, inv.RecordedAtUS, seq, inv.PayloadJSON)
-}
-
-func scanCapabilityInventory(stmt *sqlite3.Stmt) CapabilityInventory {
-	return CapabilityInventory{
-		JobID:              stmt.ColumnText(0),
-		RepositoryID:       stmt.ColumnText(1),
-		WorktreeID:         stmt.ColumnText(2),
-		Cwd:                stmt.ColumnText(3),
-		RepositoryRevision: stmt.ColumnInt64(4),
-		SnapshotCasRef:     stmt.ColumnText(5),
-		RecordedAtUS:       stmt.ColumnInt64(6),
-		UpdatedSeq:         stmt.ColumnInt64(7),
-		PayloadJSON:        stmt.ColumnText(8),
-	}
-}
-
-func (r *ReadTx) ListCapabilityInventories(repositoryID, worktreeID, cwd string, limit int) ([]CapabilityInventory, error) {
-	if limit <= 0 {
-		limit = 8
-	}
-	conds := []string{`NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = ci.repository_id)`}
-	var args []any
-	if repositoryID != "" {
-		conds = append(conds, `ci.repository_id = ?`)
-		args = append(args, repositoryID)
-	}
-	if worktreeID != "" {
-		conds = append(conds, `ci.worktree_id = ?`)
-		args = append(args, worktreeID)
-	}
-	if cwd != "" {
-		conds = append(conds, `ci.cwd = ?`)
-		args = append(args, cwd)
-	}
-	args = append(args, int64(limit))
-	return queryAll(r.conn, `
-		SELECT ci.job_id, ci.repository_id, ci.worktree_id, ci.cwd, ci.repository_revision,
-		       ci.snapshot_cas_ref, ci.recorded_at_us, ci.updated_seq, ci.payload_json
-		FROM capability_inventories ci
-		WHERE `+strings.Join(conds, ` AND `)+`
-		ORDER BY ci.recorded_at_us DESC, ci.job_id DESC
-		LIMIT ?
-	`, func(stmt *sqlite3.Stmt) (CapabilityInventory, error) {
-		return scanCapabilityInventory(stmt), nil
-	}, args...)
 }

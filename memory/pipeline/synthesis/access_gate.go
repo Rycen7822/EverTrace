@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 
 	"evertrace/core/model"
@@ -21,199 +20,220 @@ func episodeAccessBlockedInDB(r store.Reader, ep model.WorkEpisode) (bool, error
 		return true, ErrInvalidInput
 	}
 	conn := r.Conn()
+	epIDStr, revIDStr := ep.EpisodeID.String(), ep.RevisionID.String()
 
-	repoSet := make(map[string]struct{}, 4)
-	wtSet := make(map[string]struct{}, 4)
-	taskSet := make(map[string]struct{}, 2)
-	wsSet := make(map[string]struct{}, 2)
-	sessionSet := make(map[string]struct{}, len(ep.SessionIDs)+2)
-	obsRefSet := make(map[string]struct{}, len(ep.SourceObservationRefs)*2)
-	suppHashSet := make(map[string]struct{}, len(ep.SourceObservationRefs)*2)
-
-	if ep.RepositoryInstanceID != nil && *ep.RepositoryInstanceID != "" {
-		repoSet[ep.RepositoryInstanceID.String()] = struct{}{}
-	}
-	if ep.WorktreeInstanceID != nil && *ep.WorktreeInstanceID != "" {
-		wtSet[ep.WorktreeInstanceID.String()] = struct{}{}
-	}
-	if ep.TaskID != "" {
-		taskSet[ep.TaskID.String()] = struct{}{}
-	}
-	if ep.WorkstreamID != "" {
-		wsSet[ep.WorkstreamID.String()] = struct{}{}
-	}
-	for _, sid := range ep.SessionIDs {
-		addNonEmpty(sessionSet, sid)
-	}
-
-	epIDStr := ep.EpisodeID.String()
-	revIDStr := ep.RevisionID.String()
-	if epIDStr != "" || revIDStr != "" {
-		if err := collectEpisodeRowScope(
-			conn, epIDStr, revIDStr, repoSet, wtSet, taskSet, wsSet, sessionSet,
-		); err != nil {
-			return true, err
-		}
-	}
-
-	obsIDs := make([]string, 0, len(ep.SourceObservationRefs))
-	for _, id := range ep.SourceObservationRefs {
-		s := id.String()
-		if s == "" {
-			continue
-		}
-		obsIDs = append(obsIDs, s)
-		obsRefSet[s] = struct{}{}
-		suppHashSet[obsSuppressionRefHash(s)] = struct{}{}
-	}
-	slices.Sort(obsIDs)
-	obsIDs = slices.Compact(obsIDs)
-
-	initialSess := slices.Sorted(maps.Keys(sessionSet))
-	srcScope, err := store.InspectSourceRefsScope(r, obsIDs, store.SourceRefsScopeOpts{
-		ExtraSessionIDs:        initialSess,
-		ExtraSourceInstanceIDs: initialSess,
-	})
+	refs, obsIDs, sessSet, wsSet, err := collectEpisodeRefsAndSessions(conn, ep, epIDStr, revIDStr)
 	if err != nil {
-		return true, fmt.Errorf("%w: inspect source refs scope: %v", ErrStore, err)
+		return true, err
 	}
-	if srcScope.Blocked {
+	cl, err := store.ResolveSourceRefsClosure(r.Context(), r, refs)
+	if err != nil {
+		return true, fmt.Errorf("%w: resolve episode scope closure: %v", ErrStore, err)
+	}
+	if cl.Blocked {
 		return true, nil
 	}
-	for _, id := range srcScope.Repos {
-		addNonEmpty(repoSet, id)
-	}
-	for _, id := range srcScope.Worktrees {
-		addNonEmpty(wtSet, id)
-	}
-	for _, id := range srcScope.Tasks {
-		addNonEmpty(taskSet, id)
-	}
-	for _, h := range srcScope.SuppressionHashes {
-		addNonEmpty(suppHashSet, h)
-	}
-	instSeen := make(map[string]struct{}, len(srcScope.SourceInstanceIDs))
-	for _, id := range srcScope.SourceInstanceIDs {
+
+	// Check extra session keys (episode sessions + source_session_ref aliases not matched as source_instance_id)
+	// and any workstream JSON payloads attached to tasks discovered via source_records.
+	instSeen := make(map[string]struct{}, len(cl.SourceInstanceIDs))
+	for _, id := range cl.SourceInstanceIDs {
 		instSeen[id] = struct{}{}
 	}
-	var extraSessKeys []string
-	for _, sid := range srcScope.SessionIDs {
+	extraInst := slices.Sorted(maps.Keys(sessSet))
+	for _, sid := range cl.SessionIDs {
 		if _, seen := instSeen[sid]; !seen {
-			extraSessKeys = append(extraSessKeys, sid)
+			extraInst = append(extraInst, sid)
 		}
 	}
-	if len(extraSessKeys) > 0 {
-		extraScope, err := store.InspectSourceRefsScope(r, nil, store.SourceRefsScopeOpts{
-			ExtraSourceInstanceIDs: extraSessKeys,
+	extraRefs := make([]string, 0, 8)
+	if len(sessSet) > 0 || len(extraInst) > 0 {
+		exScope, err := store.InspectSourceRefsScope(r, nil, store.SourceRefsScopeOpts{
+			ExtraSessionIDs:        slices.Sorted(maps.Keys(sessSet)),
+			ExtraSourceInstanceIDs: extraInst,
 		})
 		if err != nil {
 			return true, fmt.Errorf("%w: inspect extra session keys: %v", ErrStore, err)
 		}
-		if extraScope.Blocked {
+		if exScope.Blocked {
 			return true, nil
 		}
-		for _, id := range extraScope.Repos {
-			addNonEmpty(repoSet, id)
-		}
-		for _, id := range extraScope.Worktrees {
-			addNonEmpty(wtSet, id)
-		}
+		extraRefs = append(extraRefs, exScope.Repos...)
+		extraRefs = append(extraRefs, exScope.Worktrees...)
 	}
-
-	if len(obsIDs) > 0 {
-		if err := collectReceiptAndSearchDocSuppression(conn, obsIDs, obsRefSet, suppHashSet); err != nil {
-			return true, err
-		}
-	}
-
-	taskIDs := slices.Sorted(maps.Keys(taskSet))
-	if len(taskIDs) > 0 {
-		closures, err := store.ResolveTaskScopeClosures(r.Context(), r, taskIDs)
-		if err != nil {
-			return true, fmt.Errorf("%w: resolve task scope closures: %v", ErrStore, err)
-		}
-		for _, cl := range closures {
-			for _, id := range cl.Repos {
-				addNonEmpty(repoSet, id)
-			}
-			for _, id := range cl.Worktrees {
-				addNonEmpty(wtSet, id)
-			}
-		}
-	}
-	if err := collectWorkstreamAndEpisodeClosure(
-		conn, epIDStr, taskIDs, slices.Sorted(maps.Keys(wsSet)), repoSet, wtSet,
-	); err != nil {
+	if err := collectWorkstreamPayloadRefs(conn, cl.Tasks, slices.Sorted(maps.Keys(wsSet)), &extraRefs); err != nil {
 		return true, err
 	}
-
-	if len(wtSet) > 0 {
-		wtRepos, err := store.ResolveWorktreeReposBatch(r.Context(), r, slices.Sorted(maps.Keys(wtSet)))
+	if len(extraRefs) > 0 {
+		exCl, err := store.ResolveSourceRefsClosure(r.Context(), r, extraRefs)
 		if err != nil {
-			return true, fmt.Errorf("%w: resolve worktrees repos: %v", ErrStore, err)
+			return true, fmt.Errorf("%w: resolve extra episode refs: %v", ErrStore, err)
 		}
-		for _, repos := range wtRepos {
-			for _, id := range repos {
-				addNonEmpty(repoSet, id)
+		if exCl.Blocked {
+			return true, nil
+		}
+	}
+
+	return anyObservationOrEpisodeSuppressedInDB(conn, epIDStr, revIDStr, obsIDs, cl.SuppressionHashes)
+}
+
+func collectEpisodeRefsAndSessions(
+	conn *sqlite3.Conn, ep model.WorkEpisode, epIDStr, revIDStr string,
+) (refs, obsIDs []string, sessSet, wsSet map[string]struct{}, err error) {
+	sessSet = make(map[string]struct{}, len(ep.SessionIDs)+2)
+	wsSet = make(map[string]struct{}, 2)
+	addRef := func(v string) {
+		if v != "" {
+			refs = append(refs, v)
+		}
+	}
+	if ep.RepositoryInstanceID != nil {
+		addRef(ep.RepositoryInstanceID.String())
+	}
+	if ep.WorktreeInstanceID != nil {
+		addRef(ep.WorktreeInstanceID.String())
+	}
+	addRef(ep.TaskID.String())
+	if ep.WorkstreamID != "" {
+		wsSet[ep.WorkstreamID.String()] = struct{}{}
+	}
+	for _, sid := range ep.SessionIDs {
+		if sid != "" {
+			sessSet[sid] = struct{}{}
+		}
+	}
+	obsIDs = make([]string, 0, len(ep.SourceObservationRefs))
+	for _, id := range ep.SourceObservationRefs {
+		if s := id.String(); s != "" {
+			obsIDs = append(obsIDs, s)
+			refs = append(refs, s)
+		}
+	}
+	slices.Sort(obsIDs)
+	obsIDs = slices.Compact(obsIDs)
+
+	if epIDStr != "" || revIDStr != "" {
+		if err = sqlite.ForEach(conn, `
+			SELECT repository_id, worktree_id, task_id, workstream_id
+			FROM work_episodes WHERE episode_id = ? OR revision_id = ?
+		`, func(stmt *sqlite3.Stmt) error {
+			for _, idx := range []int{0, 1, 2} {
+				if v := sqlite.ScanNullText(stmt, idx); v != nil {
+					addRef(*v)
+				}
+			}
+			if v := sqlite.ScanNullText(stmt, 3); v != nil && *v != "" {
+				wsSet[*v] = struct{}{}
+			}
+			return nil
+		}, epIDStr, revIDStr); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("%w: query episode scope: %v", ErrStore, err)
+		}
+	}
+	if epIDStr != "" {
+		if err = sqlite.ForEach(conn, `SELECT session_id FROM episode_sessions WHERE episode_id = ?`,
+			func(stmt *sqlite3.Stmt) error {
+				if s := stmt.ColumnText(0); s != "" {
+					sessSet[s] = struct{}{}
+				}
+				return nil
+			}, epIDStr); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("%w: query episode_sessions: %v", ErrStore, err)
+		}
+		if err = sqlite.ForEach(conn, `SELECT repository_id, worktree_id FROM work_bindings WHERE episode_id = ?`,
+			func(stmt *sqlite3.Stmt) error {
+				for _, idx := range []int{0, 1} {
+					if v := sqlite.ScanNullText(stmt, idx); v != nil {
+						addRef(*v)
+					}
+				}
+				return nil
+			}, epIDStr); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("%w: query episode work closure: %v", ErrStore, err)
+		}
+	}
+	return refs, obsIDs, sessSet, wsSet, nil
+}
+
+func collectWorkstreamPayloadRefs(conn *sqlite3.Conn, taskIDs, wsIDs []string, dst *[]string) error {
+	extractJSON := func(raw string) {
+		if raw == "" {
+			return
+		}
+		var wp struct {
+			RepositoryInstanceID     *string  `json:"repository_instance_id"`
+			ActiveWorktreeInstanceID *string  `json:"active_worktree_instance_id"`
+			WorktreeInstanceIDs      []string `json:"worktree_instance_ids"`
+		}
+		if json.Unmarshal([]byte(raw), &wp) != nil {
+			return
+		}
+		if wp.RepositoryInstanceID != nil && *wp.RepositoryInstanceID != "" {
+			*dst = append(*dst, *wp.RepositoryInstanceID)
+		}
+		if wp.ActiveWorktreeInstanceID != nil && *wp.ActiveWorktreeInstanceID != "" {
+			*dst = append(*dst, *wp.ActiveWorktreeInstanceID)
+		}
+		for _, w := range wp.WorktreeInstanceIDs {
+			if w != "" {
+				*dst = append(*dst, w)
 			}
 		}
 	}
-
-	repoBlocked, err := store.AnyRepositoryBlocked(r, slices.Sorted(maps.Keys(repoSet)))
-	if err != nil {
-		return true, fmt.Errorf("%w: check repositories blocked: %v", ErrStore, err)
-	}
-	if repoBlocked {
-		return true, nil
-	}
-
-	return anyObservationOrEpisodeSuppressedInDB(conn, epIDStr, revIDStr, obsRefSet, suppHashSet)
-}
-
-func collectEpisodeRowScope(
-	conn *sqlite3.Conn,
-	epIDStr, revIDStr string,
-	repoSet, wtSet, taskSet, wsSet, sessionSet map[string]struct{},
-) error {
-	if err := sqlite.ForEach(conn, `
-		SELECT repository_id, worktree_id, task_id, workstream_id
-		FROM work_episodes
-		WHERE episode_id = ? OR revision_id = ?
-	`, func(stmt *sqlite3.Stmt) error {
-		if v := sqlite.ScanNullText(stmt, 0); v != nil {
-			addNonEmpty(repoSet, *v)
-		}
-		if v := sqlite.ScanNullText(stmt, 1); v != nil {
-			addNonEmpty(wtSet, *v)
-		}
-		if v := sqlite.ScanNullText(stmt, 2); v != nil {
-			addNonEmpty(taskSet, *v)
-		}
-		if v := sqlite.ScanNullText(stmt, 3); v != nil {
-			addNonEmpty(wsSet, *v)
+	queryCol := func(col string, ids []string) error {
+		for start := 0; start < len(ids); start += AdmissionChunkSize {
+			chunk := ids[start:min(start+AdmissionChunkSize, len(ids))]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			q := `SELECT repository_id, worktree_id, payload_json FROM workstreams WHERE ` + col +
+				` IN (` + sqlite.Placeholders(len(chunk)) + `)`
+			if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
+				for _, idx := range []int{0, 1} {
+					if v := sqlite.ScanNullText(stmt, idx); v != nil && *v != "" {
+						*dst = append(*dst, *v)
+					}
+				}
+				extractJSON(stmt.ColumnText(2))
+				return nil
+			}, args...); err != nil {
+				return fmt.Errorf("%w: query workstreams %s: %v", ErrStore, col, err)
+			}
 		}
 		return nil
-	}, epIDStr, revIDStr); err != nil {
-		return fmt.Errorf("%w: query episode scope: %v", ErrStore, err)
 	}
-	if epIDStr == "" {
-		return nil
+	if err := queryCol("task_id", taskIDs); err != nil {
+		return err
 	}
-	if err := sqlite.ForEach(conn, `SELECT session_id FROM episode_sessions WHERE episode_id = ?`,
-		func(stmt *sqlite3.Stmt) error {
-			addNonEmpty(sessionSet, stmt.ColumnText(0))
-			return nil
-		}, epIDStr); err != nil {
-		return fmt.Errorf("%w: query episode_sessions: %v", ErrStore, err)
-	}
-	return nil
+	return queryCol("workstream_id", wsIDs)
 }
 
-func collectReceiptAndSearchDocSuppression(
-	conn *sqlite3.Conn,
-	obsIDs []string,
-	obsRefSet, suppHashSet map[string]struct{},
-) error {
+func anyObservationOrEpisodeSuppressedInDB(
+	conn *sqlite3.Conn, epIDStr, revIDStr string, obsIDs, baseSuppHashes []string,
+) (bool, error) {
+	allSuppSet := make(map[string]struct{}, len(baseSuppHashes)+len(obsIDs)*2)
+	obsRefSet := make(map[string]struct{}, len(obsIDs)*2)
+	obsAndEpSet := make(map[string]struct{}, len(obsIDs)*2+2)
+	for _, h := range baseSuppHashes {
+		if h != "" {
+			allSuppSet[h] = struct{}{}
+		}
+	}
+	for _, id := range obsIDs {
+		obsRefSet[id] = struct{}{}
+		obsAndEpSet[id] = struct{}{}
+		allSuppSet[id] = struct{}{}
+		sum := sha256.Sum256([]byte("evertrace.suppression_ref.v1:" + id))
+		allSuppSet[hex.EncodeToString(sum[:])] = struct{}{}
+	}
+	for _, s := range []string{epIDStr, revIDStr} {
+		if s != "" {
+			obsAndEpSet[s] = struct{}{}
+		}
+	}
+
+	// Include receipts and search_docs suppression hashes for the episode's observations.
 	for start := 0; start < len(obsIDs); start += AdmissionChunkSize {
 		chunk := obsIDs[start:min(start+AdmissionChunkSize, len(obsIDs))]
 		args := make([]any, len(chunk))
@@ -223,13 +243,16 @@ func collectReceiptAndSearchDocSuppression(
 		q := `SELECT source_receipt_id FROM source_records WHERE source_observation_id IN (` +
 			sqlite.Placeholders(len(chunk)) + `)`
 		if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
-			addNonEmpty(obsRefSet, stmt.ColumnText(0))
+			if rec := stmt.ColumnText(0); rec != "" {
+				obsRefSet[rec] = struct{}{}
+				obsAndEpSet[rec] = struct{}{}
+				allSuppSet[rec] = struct{}{}
+			}
 			return nil
 		}, args...); err != nil {
-			return fmt.Errorf("%w: query source_records receipts: %v", ErrStore, err)
+			return true, fmt.Errorf("%w: query source_records receipts: %v", ErrStore, err)
 		}
 	}
-
 	refs := slices.Sorted(maps.Keys(obsRefSet))
 	for start := 0; start < len(refs); start += AdmissionChunkSize {
 		chunk := refs[start:min(start+AdmissionChunkSize, len(refs))]
@@ -244,115 +267,14 @@ func collectReceiptAndSearchDocSuppression(
 			WHERE suppression_ref_hash IS NOT NULL
 			  AND (doc_id IN (` + ph + `) OR source_ref IN (` + ph + `) OR candidate_id IN (` + ph + `))`
 		if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
-			addNonEmpty(suppHashSet, stmt.ColumnText(0))
+			if h := stmt.ColumnText(0); h != "" {
+				allSuppSet[h] = struct{}{}
+			}
 			return nil
 		}, args...); err != nil {
-			return fmt.Errorf("%w: query search_docs suppression: %v", ErrStore, err)
+			return true, fmt.Errorf("%w: query search_docs suppression: %v", ErrStore, err)
 		}
 	}
-	return nil
-}
-
-func collectWorkstreamAndEpisodeClosure(
-	conn *sqlite3.Conn,
-	epIDStr string,
-	taskIDs, wsIDs []string,
-	repoSet, wtSet map[string]struct{},
-) error {
-	for start := 0; start < len(taskIDs); start += AdmissionChunkSize {
-		chunk := taskIDs[start:min(start+AdmissionChunkSize, len(taskIDs))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		q := `SELECT payload_json FROM workstreams WHERE task_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
-		if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
-			extractWorkstreamPayloadScope(stmt.ColumnText(0), repoSet, wtSet)
-			return nil
-		}, args...); err != nil {
-			return fmt.Errorf("%w: query workstreams payload scope: %v", ErrStore, err)
-		}
-	}
-
-	for start := 0; start < len(wsIDs); start += AdmissionChunkSize {
-		chunk := wsIDs[start:min(start+AdmissionChunkSize, len(wsIDs))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		q := `SELECT repository_id, worktree_id, payload_json FROM workstreams WHERE workstream_id IN (` +
-			sqlite.Placeholders(len(chunk)) + `)`
-		if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
-			if v := sqlite.ScanNullText(stmt, 0); v != nil {
-				addNonEmpty(repoSet, *v)
-			}
-			if v := sqlite.ScanNullText(stmt, 1); v != nil {
-				addNonEmpty(wtSet, *v)
-			}
-			extractWorkstreamPayloadScope(stmt.ColumnText(2), repoSet, wtSet)
-			return nil
-		}, args...); err != nil {
-			return fmt.Errorf("%w: query workstream_id scope: %v", ErrStore, err)
-		}
-	}
-
-	if epIDStr != "" {
-		if err := sqlite.ForEach(conn, `
-			SELECT repository_id, worktree_id FROM work_bindings WHERE episode_id = ?
-		`, func(stmt *sqlite3.Stmt) error {
-			if v := sqlite.ScanNullText(stmt, 0); v != nil {
-				addNonEmpty(repoSet, *v)
-			}
-			if v := sqlite.ScanNullText(stmt, 1); v != nil {
-				addNonEmpty(wtSet, *v)
-			}
-			return nil
-		}, epIDStr); err != nil {
-			return fmt.Errorf("%w: query episode work closure: %v", ErrStore, err)
-		}
-	}
-	return nil
-}
-
-func extractWorkstreamPayloadScope(raw string, repoSet, wtSet map[string]struct{}) {
-	if raw == "" {
-		return
-	}
-	var wp struct {
-		RepositoryInstanceID     *string  `json:"repository_instance_id"`
-		ActiveWorktreeInstanceID *string  `json:"active_worktree_instance_id"`
-		WorktreeInstanceIDs      []string `json:"worktree_instance_ids"`
-	}
-	if json.Unmarshal([]byte(raw), &wp) != nil {
-		return
-	}
-	if wp.RepositoryInstanceID != nil {
-		addNonEmpty(repoSet, *wp.RepositoryInstanceID)
-	}
-	if wp.ActiveWorktreeInstanceID != nil {
-		addNonEmpty(wtSet, *wp.ActiveWorktreeInstanceID)
-	}
-	for _, w := range wp.WorktreeInstanceIDs {
-		addNonEmpty(wtSet, w)
-	}
-}
-
-func anyObservationOrEpisodeSuppressedInDB(
-	conn *sqlite3.Conn,
-	epIDStr, revIDStr string,
-	obsRefSet, suppHashSet map[string]struct{},
-) (bool, error) {
-	allSuppSet := make(map[string]struct{}, len(suppHashSet)+len(obsRefSet))
-	for h := range suppHashSet {
-		allSuppSet[h] = struct{}{}
-	}
-	obsAndEpSet := make(map[string]struct{}, len(obsRefSet)+2)
-	for ref := range obsRefSet {
-		allSuppSet[ref] = struct{}{}
-		obsAndEpSet[ref] = struct{}{}
-	}
-	addNonEmpty(obsAndEpSet, epIDStr)
-	addNonEmpty(obsAndEpSet, revIDStr)
 
 	checkHashCol := func(col string, keys []string) (bool, error) {
 		for start := 0; start < len(keys); start += AdmissionChunkSize {
@@ -379,10 +301,10 @@ func anyObservationOrEpisodeSuppressedInDB(
 	if hit, err := checkHashCol("target_id", slices.Sorted(maps.Keys(obsAndEpSet))); err != nil || hit {
 		return hit, err
 	}
-
 	if len(allSuppSet) == 0 && len(obsAndEpSet) == 0 {
 		return false, nil
 	}
+
 	suppressed := false
 	if err := sqlite.ForEach(conn, `SELECT target_id, exact_revision_ids_json, payload_json FROM object_deletions`,
 		func(stmt *sqlite3.Stmt) error {
@@ -422,17 +344,6 @@ func anyObservationOrEpisodeSuppressedInDB(
 		return true, fmt.Errorf("%w: query object_deletions: %v", ErrStore, err)
 	}
 	return suppressed, nil
-}
-
-func obsSuppressionRefHash(obsID string) string {
-	sum := sha256.Sum256([]byte("evertrace.suppression_ref.v1:" + obsID))
-	return hex.EncodeToString(sum[:])
-}
-
-func addNonEmpty(dst map[string]struct{}, val string) {
-	if val != "" {
-		dst[val] = struct{}{}
-	}
 }
 
 func loadEpisodeByRevision(conn *sqlite3.Conn, revID string) (model.WorkEpisode, bool, bool, error) {
@@ -477,10 +388,7 @@ func loadSemanticDigestByID(conn *sqlite3.Conn, digestID string) *model.Semantic
 
 func hasSucceededRunOrDigest(conn *sqlite3.Conn, episodeID string, toWatermark uint64, fingerprint [32]byte) (bool, error) {
 	found, err := sqlite.QuerySingleInt64(conn, `
-		SELECT EXISTS (
-			SELECT 1 FROM derivation_runs
-			WHERE status = 'succeeded' AND fingerprint = ?
-		)
+		SELECT EXISTS (SELECT 1 FROM derivation_runs WHERE status = 'succeeded' AND fingerprint = ?)
 	`, fingerprint[:])
 	if err != nil {
 		return false, fmt.Errorf("%w: query derivation_runs fingerprint: %v", ErrStore, err)
@@ -511,8 +419,7 @@ func hasSucceededRunOrDigest(conn *sqlite3.Conn, episodeID string, toWatermark u
 
 func countEpisodeSucceededRuns(conn *sqlite3.Conn, episodeID string) (int, error) {
 	n, err := sqlite.QuerySingleInt64(conn, `
-		SELECT COUNT(*) FROM derivation_runs
-		WHERE episode_id = ? AND status = 'succeeded'
+		SELECT COUNT(*) FROM derivation_runs WHERE episode_id = ? AND status = 'succeeded'
 	`, episodeID)
 	if err != nil {
 		return 0, fmt.Errorf("%w: count episode runs: %v", ErrStore, err)
@@ -529,31 +436,10 @@ func isHighSignalEpisode(ep model.WorkEpisode) bool {
 		return true
 	}
 	switch ep.PhaseContract.PhaseKind {
-	case model.PhaseImplement,
-		model.PhaseDiagnose,
-		model.PhaseVerify,
-		model.PhaseDesign,
-		model.PhaseRecover,
-		model.PhaseDeliver:
+	case model.PhaseImplement, model.PhaseDiagnose, model.PhaseVerify,
+		model.PhaseDesign, model.PhaseRecover, model.PhaseDeliver:
 		return true
 	default:
 		return false
 	}
-}
-
-func satAddU32(a, b uint32) uint32 {
-	if math.MaxUint32-a < b {
-		return math.MaxUint32
-	}
-	return a + b
-}
-
-func satAddI64(a, b int64) int64 {
-	if b > 0 && a > math.MaxInt64-b {
-		return math.MaxInt64
-	}
-	if b < 0 && a < math.MinInt64-b {
-		return math.MinInt64
-	}
-	return a + b
 }

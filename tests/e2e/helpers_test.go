@@ -24,11 +24,6 @@ import (
 
 func strPtr(s string) *string { return &s }
 
-func revPtr(s string) *model.RevisionID {
-	r := model.RevisionID(s)
-	return &r
-}
-
 func e2eWithStore(t testing.TB, dataDir string, fn func(tx *store.Tx) error) {
 	t.Helper()
 	st, err := store.OpenWriter(dataDir)

@@ -45,20 +45,13 @@ func (s stubAdapter) HasRemovableManagedWiring(string, string, string) bool { re
 func (s stubAdapter) PlanInstall(ManagedInstallPaths, bool) (*InstallPlan, error) {
 	return &InstallPlan{HostKind: s.kind}, nil
 }
-func (s stubAdapter) PlanInventory(context.Context, InventoryPlanReq, *PlanBudget) (FiniteAssetPlan, error) {
-	return FiniteAssetPlan{HostKind: s.kind, SelectionsObserved: true}, nil
-}
-func (s stubAdapter) ParseSkillFrontmatter(protected []byte, fallbackName string) (string, string, error) {
-	return ParseScalarSkillFrontmatter(protected, fallbackName)
-}
 
 func TestHostKindAndAdapterContracts(t *testing.T) {
 	var (
-		s                       = stubAdapter{kind: HostCodex}
-		_ HostAdapter           = s
-		_ SessionAdapter        = s
-		_ InstallAdapter        = s
-		_ TrustInventoryAdapter = s
+		s                = stubAdapter{kind: HostCodex}
+		_ HostAdapter    = s
+		_ SessionAdapter = s
+		_ InstallAdapter = s
 	)
 
 	cases := []struct {

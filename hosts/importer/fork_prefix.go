@@ -15,9 +15,6 @@ import (
 type piForkWatermarkKey struct {
 	sourceRevision string
 	sourceSequence int64
-	earlierFence   int64
-	earlierThrough int64
-	hasEarlier     bool
 }
 
 type piForkCacheEntry struct {
@@ -45,26 +42,22 @@ type PiForkPrefixState struct {
 }
 
 type PiForkPrefixCache struct {
-	entries         map[OversizedScanKey]piForkCacheEntry
+	entries         map[string]piForkCacheEntry
 	parentScanCount int
 }
 
 func NewPiForkPrefixCache() *PiForkPrefixCache {
 	return &PiForkPrefixCache{
-		entries: make(map[OversizedScanKey]piForkCacheEntry),
+		entries: make(map[string]piForkCacheEntry),
 	}
 }
 
 func (c *PiForkPrefixCache) ClearSession(sessionKey string) {
-	for k := range c.entries {
-		if k.SessionKey == sessionKey {
-			delete(c.entries, k)
-		}
-	}
+	delete(c.entries, sessionKey)
 }
 
 func (c *PiForkPrefixCache) RecordProgress(
-	key OversizedScanKey,
+	key string,
 	confirmedEnd int64,
 	verifiedUntil *int64,
 	exitedAt *int64,
@@ -97,7 +90,7 @@ func (c *PiForkPrefixCache) RecordProgress(
 	c.entries[key] = ent
 }
 
-func (c *PiForkPrefixCache) insert(key OversizedScanKey, ent piForkCacheEntry, now time.Time) {
+func (c *PiForkPrefixCache) insert(key string, ent piForkCacheEntry, now time.Time) {
 	ent.touchedAt = now
 	evictOldestIfFull(c.entries, MaxPiForkCacheEntries, key, func(v piForkCacheEntry) time.Time {
 		return v.touchedAt
@@ -116,7 +109,7 @@ func LoadPiForkPrefixState(
 	childRel string,
 	reader *security.ConfinedRangeReader,
 	childID security.FileIdentity,
-	scanKey OversizedScanKey,
+	scanKey string,
 	offset int64,
 	cache *PiForkPrefixCache,
 ) *PiForkPrefixState {
@@ -180,11 +173,6 @@ func LoadPiForkPrefixState(
 	wmKey := piForkWatermarkKey{
 		sourceRevision: parentWM.SourceRevision,
 		sourceSequence: parentWM.SourceSequence,
-	}
-	if parentWM.EarlierFenceByte != nil && parentWM.EarlierThroughByte != nil {
-		wmKey.hasEarlier = true
-		wmKey.earlierFence = *parentWM.EarlierFenceByte
-		wmKey.earlierThrough = *parentWM.EarlierThroughByte
 	}
 
 	now := deps.now()
@@ -308,33 +296,14 @@ type byteRange struct {
 }
 
 func durableParentImportRanges(wm *store.SourceWatermark, fileSize int64) []byteRange {
-	if wm == nil {
+	if wm == nil || wm.SourceSequence <= 0 {
 		return nil
 	}
-	var out []byteRange
-	if wm.EarlierFenceByte != nil && wm.EarlierThroughByte != nil {
-		if *wm.EarlierThroughByte > 0 {
-			end := min(*wm.EarlierThroughByte, fileSize)
-			if end > 0 {
-				out = append(out, byteRange{start: 0, end: end})
-			}
-		}
-		if wm.ConfirmedPrefixDigest != nil && wm.SourceSequence > *wm.EarlierFenceByte {
-			start := *wm.EarlierFenceByte
-			end := min(wm.SourceSequence, fileSize)
-			if end > start {
-				out = append(out, byteRange{start: start, end: end})
-			}
-		}
-		return out
+	end := min(wm.SourceSequence, fileSize)
+	if end <= 0 {
+		return nil
 	}
-	if wm.SourceSequence > 0 {
-		end := min(wm.SourceSequence, fileSize)
-		if end > 0 {
-			out = append(out, byteRange{start: 0, end: end})
-		}
-	}
-	return out
+	return []byteRange{{start: 0, end: end}}
 }
 
 func scanConfinedLines(

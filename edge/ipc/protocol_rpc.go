@@ -9,43 +9,32 @@ import (
 type CommandKind string
 
 const (
-	CommandHealth                  CommandKind = "health"
-	CommandConfigReload            CommandKind = "config_reload"
-	CommandConfigRead              CommandKind = "config_read"
-	CommandConfigWrite             CommandKind = "config_write"
-	CommandRunHostCanary           CommandKind = "run_host_canary"
-	CommandRunRegisteredHostCanary CommandKind = "run_registered_host_canary"
-	CommandRecoveryBarrier         CommandKind = "recovery_barrier"
-	CommandIssueMcpBinding         CommandKind = "issue_mcp_binding"
-	CommandObserveSessionSource    CommandKind = "observe_session_source"
-	CommandMcpCall                 CommandKind = "mcp_call"
-	CommandSessionImportAdmin      CommandKind = "session_import_admin"
-	CommandHumanGovernance         CommandKind = "human_governance"
-	CommandTriggerDeepDream        CommandKind = "trigger_deep_dream"
-	CommandWebLease                CommandKind = "web_lease"
+	CommandHealth               CommandKind = "health"
+	CommandConfigReload         CommandKind = "config_reload"
+	CommandIssueMcpBinding      CommandKind = "issue_mcp_binding"
+	CommandObserveSessionSource CommandKind = "observe_session_source"
+	CommandMcpCall              CommandKind = "mcp_call"
+	CommandSessionImportAdmin   CommandKind = "session_import_admin"
+	CommandHumanGovernance      CommandKind = "human_governance"
+	CommandTriggerDeepDream     CommandKind = "trigger_deep_dream"
+	CommandWebLease             CommandKind = "web_lease"
 )
 
 type Command struct {
-	Kind                    CommandKind
-	ConfigWrite             *ConfigWriteCommand
-	RunHostCanary           *RunHostCanaryCommand
-	RunRegisteredHostCanary *RunRegisteredHostCanaryCommand
-	RecoveryBarrier         *RecoveryBarrierLocator
-	IssueMcpBinding         *McpBindingIssueCommand
-	ObserveSessionSource    *ObserveSessionSourceCommand
-	McpCall                 *McpCallCommand
-	SessionImportAdmin      *SessionImportAdminCommand
-	HumanGovernance         *HumanGovernanceRequest
-	TriggerDeepDream        *TriggerDeepDreamCommand
-	WebLease                *WebLeaseCommand
+	Kind                 CommandKind
+	IssueMcpBinding      *McpBindingIssueCommand
+	ObserveSessionSource *ObserveSessionSourceCommand
+	McpCall              *McpCallCommand
+	SessionImportAdmin   *SessionImportAdminCommand
+	HumanGovernance      *HumanGovernanceRequest
+	TriggerDeepDream     *TriggerDeepDreamCommand
+	WebLease             *WebLeaseCommand
 }
 
 func (c Command) IsDurable() bool {
 	switch c.Kind {
-	case CommandConfigWrite,
-		CommandConfigReload,
+	case CommandConfigReload,
 		CommandSessionImportAdmin,
-		CommandRunRegisteredHostCanary,
 		CommandTriggerDeepDream:
 		return true
 	case CommandHumanGovernance:
@@ -66,7 +55,7 @@ func (c Command) IsCancellableRead(kind ClientKind) bool {
 		return true
 	case ClientCLI:
 		switch c.Kind {
-		case CommandHealth, CommandConfigRead:
+		case CommandHealth:
 			return true
 		case CommandHumanGovernance:
 			return c.HumanGovernance != nil && c.HumanGovernance.Operation == HumanGovernanceRead
@@ -89,17 +78,12 @@ func (c Command) AllowedFor(kind ClientKind, verifiedWeb bool) bool {
 		default:
 			return false
 		}
-	case CommandConfigRead,
-		CommandConfigWrite,
-		CommandConfigReload,
-		CommandRunHostCanary,
-		CommandRunRegisteredHostCanary,
+	case CommandConfigReload,
 		CommandSessionImportAdmin,
 		CommandTriggerDeepDream,
 		CommandHumanGovernance:
 		return kind == ClientCLI
-	case CommandRecoveryBarrier,
-		CommandIssueMcpBinding,
+	case CommandIssueMcpBinding,
 		CommandObserveSessionSource:
 		return kind == ClientHook
 	case CommandMcpCall:
@@ -113,16 +97,8 @@ func (c Command) AllowedFor(kind ClientKind, verifiedWeb bool) bool {
 
 func (c Command) Validate() bool {
 	switch c.Kind {
-	case CommandHealth, CommandConfigReload, CommandConfigRead:
+	case CommandHealth, CommandConfigReload:
 		return true
-	case CommandConfigWrite:
-		return c.ConfigWrite != nil
-	case CommandRunHostCanary:
-		return c.RunHostCanary != nil
-	case CommandRunRegisteredHostCanary:
-		return c.RunRegisteredHostCanary != nil
-	case CommandRecoveryBarrier:
-		return c.RecoveryBarrier != nil && c.RecoveryBarrier.Validate()
 	case CommandIssueMcpBinding:
 		return c.IssueMcpBinding != nil && c.IssueMcpBinding.OriginalInput.Validate() == nil
 	case CommandObserveSessionSource:
@@ -150,16 +126,8 @@ func (c Command) Validate() bool {
 
 func (c Command) MarshalJSON() ([]byte, error) {
 	switch c.Kind {
-	case CommandHealth, CommandConfigReload, CommandConfigRead:
+	case CommandHealth, CommandConfigReload:
 		return codec.MarshalCanonical(string(c.Kind))
-	case CommandConfigWrite:
-		return marshalExternalPtr(string(c.Kind), c.ConfigWrite)
-	case CommandRunHostCanary:
-		return marshalExternalPtr(string(c.Kind), c.RunHostCanary)
-	case CommandRunRegisteredHostCanary:
-		return marshalExternalPtr(string(c.Kind), c.RunRegisteredHostCanary)
-	case CommandRecoveryBarrier:
-		return marshalExternalPtr(string(c.Kind), c.RecoveryBarrier)
 	case CommandIssueMcpBinding:
 		return marshalExternalPtr(string(c.Kind), c.IssueMcpBinding)
 	case CommandObserveSessionSource:
@@ -186,7 +154,7 @@ func (c *Command) UnmarshalJSON(data []byte) error {
 	}
 	if isUnit {
 		switch CommandKind(variant) {
-		case CommandHealth, CommandConfigReload, CommandConfigRead:
+		case CommandHealth, CommandConfigReload:
 			*c = Command{Kind: CommandKind(variant)}
 			return nil
 		default:
@@ -195,14 +163,6 @@ func (c *Command) UnmarshalJSON(data []byte) error {
 	}
 	out := Command{Kind: CommandKind(variant)}
 	switch out.Kind {
-	case CommandConfigWrite:
-		out.ConfigWrite, err = unmarshalStrictPtr[ConfigWriteCommand](body)
-	case CommandRunHostCanary:
-		out.RunHostCanary, err = unmarshalStrictPtr[RunHostCanaryCommand](body)
-	case CommandRunRegisteredHostCanary:
-		out.RunRegisteredHostCanary, err = unmarshalStrictPtr[RunRegisteredHostCanaryCommand](body)
-	case CommandRecoveryBarrier:
-		out.RecoveryBarrier, err = unmarshalStrictPtr[RecoveryBarrierLocator](body)
 	case CommandIssueMcpBinding:
 		out.IssueMcpBinding, err = unmarshalStrictPtr[McpBindingIssueCommand](body)
 	case CommandObserveSessionSource:
@@ -232,9 +192,6 @@ type ResponseKind string
 const (
 	ResponseHealth                ResponseKind = "health"
 	ResponseConfigReload          ResponseKind = "config_reload"
-	ResponseConfigDocument        ResponseKind = "config_document"
-	ResponseHostCanary            ResponseKind = "host_canary"
-	ResponseRecoveryTerminal      ResponseKind = "recovery_terminal"
 	ResponseMcpBindingIssued      ResponseKind = "mcp_binding_issued"
 	ResponseSessionSourceObserved ResponseKind = "session_source_observed"
 	ResponseMcpResult             ResponseKind = "mcp_result"
@@ -248,9 +205,6 @@ type Response struct {
 	Kind                  ResponseKind
 	Health                *HealthResponse
 	ConfigReload          *ConfigReloadResponse
-	ConfigDocument        *ConfigDocumentResponse
-	HostCanary            *HostCanaryDiagnostic
-	RecoveryTerminal      *RecoveryTerminalResponse
 	McpBindingIssued      *McpBindingIssuedResponse
 	SessionSourceObserved *SessionSourceObservedResponse
 	McpResult             *McpResultEnvelope
@@ -266,12 +220,6 @@ func (r Response) MarshalJSON() ([]byte, error) {
 		return marshalExternalPtr(string(r.Kind), r.Health)
 	case ResponseConfigReload:
 		return marshalExternalPtr(string(r.Kind), r.ConfigReload)
-	case ResponseConfigDocument:
-		return marshalExternalPtr(string(r.Kind), r.ConfigDocument)
-	case ResponseHostCanary:
-		return marshalExternalPtr(string(r.Kind), r.HostCanary)
-	case ResponseRecoveryTerminal:
-		return marshalExternalPtr(string(r.Kind), r.RecoveryTerminal)
 	case ResponseMcpBindingIssued:
 		return marshalExternalPtr(string(r.Kind), r.McpBindingIssued)
 	case ResponseSessionSourceObserved:
@@ -305,12 +253,6 @@ func (r *Response) UnmarshalJSON(data []byte) error {
 		out.Health, err = unmarshalStrictPtr[HealthResponse](body)
 	case ResponseConfigReload:
 		out.ConfigReload, err = unmarshalStrictPtr[ConfigReloadResponse](body)
-	case ResponseConfigDocument:
-		out.ConfigDocument, err = unmarshalStrictPtr[ConfigDocumentResponse](body)
-	case ResponseHostCanary:
-		out.HostCanary, err = unmarshalStrictPtr[HostCanaryDiagnostic](body)
-	case ResponseRecoveryTerminal:
-		out.RecoveryTerminal, err = unmarshalStrictPtr[RecoveryTerminalResponse](body)
 	case ResponseMcpBindingIssued:
 		out.McpBindingIssued, err = unmarshalStrictPtr[McpBindingIssuedResponse](body)
 	case ResponseSessionSourceObserved:

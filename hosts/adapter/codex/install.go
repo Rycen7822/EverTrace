@@ -60,23 +60,6 @@ type InstalledWiringInfo struct {
 	FileID         security.FileIdentity
 }
 
-func FormatHookCommand(hookPath, dataRoot string) (string, error) {
-	return adapter.FormatHookCommand(hookPath, dataRoot)
-}
-
-func ParseHookCommand(command, dataRoot string) (string, error) {
-	return adapter.ParseHookCommand(command, dataRoot)
-}
-
-func FormatMCPLocatorArgs(configPath, hostExecutable, hostConfig string) ([]string, error) {
-	return adapter.FormatMCPLocatorArgs(configPath, hostExecutable, hostConfig)
-}
-
-func ParseMCPLocatorArgs(args []string, expectedConfig, expectedHostConfig string) (cfgPath, hostExe, hostCfg string, err error) {
-	cfgPath, hostExe, hostCfg, _, err = adapter.ParseMCPLocatorArgs(args, expectedConfig, expectedHostConfig, false)
-	return cfgPath, hostExe, hostCfg, err
-}
-
 type templateHookCommand struct {
 	Type    string `json:"type"`
 	Command string `json:"command"`
@@ -106,11 +89,11 @@ func RenderManagedWiring(dataRoot, hookBin, mcpBin, configPath, hostExe, hostCon
 	if !wire.ValidLexicalAbsolutePath(mcpBin) {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	hookCmd, err := FormatHookCommand(hookBin, dataRoot)
+	hookCmd, err := adapter.FormatHookCommand(hookBin, dataRoot)
 	if err != nil {
 		return nil, err
 	}
-	mcpArgs, err := FormatMCPLocatorArgs(configPath, hostExe, hostConfig)
+	mcpArgs, err := adapter.FormatMCPLocatorArgs(configPath, hostExe, hostConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -927,7 +910,7 @@ func MergeManagedHooksJSON(existing []byte, hookBin, dataRoot string, uninstall 
 	hookCmd := ""
 	if !uninstall {
 		var err error
-		hookCmd, err = FormatHookCommand(hookBin, dataRoot)
+		hookCmd, err = adapter.FormatHookCommand(hookBin, dataRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -978,7 +961,7 @@ func MergeManagedHooksJSON(existing []byte, hookBin, dataRoot string, uninstall 
 		if !ok {
 			return false
 		}
-		_, err := ParseHookCommand(cmdStr, dataRoot)
+		_, err := adapter.ParseHookCommand(cmdStr, dataRoot)
 		return err == nil
 	}
 
@@ -1050,7 +1033,7 @@ func InstalledWiringTargets(dataRoot, configPath, hostConfig string) (InstalledW
 	if !ok1 || !ok2 || !ok3 {
 		return InstalledWiringInfo{}, adapter.ErrInstallInvalidType
 	}
-	hookPath, err := ParseHookCommand(hookCmd, dataRoot)
+	hookPath, err := adapter.ParseHookCommand(hookCmd, dataRoot)
 	if err != nil {
 		return InstalledWiringInfo{}, err
 	}
@@ -1060,7 +1043,7 @@ func InstalledWiringTargets(dataRoot, configPath, hostConfig string) (InstalledW
 	if _, err := adapter.ValidatePackageBinary(hookPath); err != nil {
 		return InstalledWiringInfo{}, err
 	}
-	_, hostExe, locHostCfg, err := ParseMCPLocatorArgs(args, configPath, hostConfig)
+	_, hostExe, locHostCfg, _, err := adapter.ParseMCPLocatorArgs(args, configPath, hostConfig, false)
 	if err != nil {
 		return InstalledWiringInfo{}, err
 	}
@@ -1167,7 +1150,7 @@ func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (
 			return nil, adapter.ErrInstallInvalidType
 		}
 		if args, ok := decls.values["mcp.args"].value.([]string); ok {
-			_, prevHostExe, prevHostCfg, err = ParseMCPLocatorArgs(args, "", "")
+			_, prevHostExe, prevHostCfg, _, err = adapter.ParseMCPLocatorArgs(args, "", "", false)
 			if err != nil {
 				return nil, err
 			}
@@ -1255,8 +1238,4 @@ func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (
 	}
 
 	return plan, nil
-}
-
-func ApplyInstallPlan(plan *adapter.InstallPlan, postPublish func() error) (*adapter.TxResult, error) {
-	return adapter.ApplyInstallPlan(plan, postPublish)
 }

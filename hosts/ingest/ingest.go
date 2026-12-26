@@ -369,30 +369,6 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 			adv.InsertedSearchDocs++
 		}
 
-		if rec.ToolCallID != "" && (obsRole == model.ObservationRoleIntent || obsRole == model.ObservationRoleResult) {
-			paired, err := pairToolCallBinding(
-				tx,
-				rec.ToolNamespace,
-				rec.ToolCallID,
-				rec.ToolName,
-				obsRole,
-				obsID.String(),
-				rec.SourceSessionRef,
-				batch.SourceInstanceID,
-				repoID,
-				wtID,
-				taskID,
-				rec.EpisodeID,
-				recordedAt,
-			)
-			if err != nil {
-				return WatermarkAdvance{}, err
-			}
-			if paired {
-				adv.PairedBindings++
-			}
-		}
-
 		adv.Watermark = wm
 		adv.LastSequence = wm.SourceSequence
 	}
@@ -587,8 +563,6 @@ func marshalObservationJSON(
 		Unsupported         bool                     `json:"unsupported,omitempty"`
 		UnsupportedReason   string                   `json:"unsupported_reason,omitempty"`
 		HasLifecycle        bool                     `json:"has_lifecycle,omitempty"`
-		ToolCallID          string                   `json:"tool_call_id,omitempty"`
-		ToolName            string                   `json:"tool_name,omitempty"`
 		RepositoryID        *string                  `json:"repository_id,omitempty"`
 		WorktreeID          *string                  `json:"worktree_id,omitempty"`
 		TaskID              *string                  `json:"task_id,omitempty"`
@@ -607,8 +581,6 @@ func marshalObservationJSON(
 		Unsupported:         rec.Unsupported,
 		UnsupportedReason:   rec.UnsupportedReason,
 		HasLifecycle:        rec.HasLifecycle,
-		ToolCallID:          rec.ToolCallID,
-		ToolName:            rec.ToolName,
 		RepositoryID:        repoID,
 		WorktreeID:          wtID,
 		TaskID:              taskID,

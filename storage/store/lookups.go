@@ -255,24 +255,6 @@ func (r *ReadTx) GetSessionByPath(sourceFormat, sourcePath string) (*Session, er
 	return &s, nil
 }
 
-func (r *ReadTx) GetCapabilityInventory(jobID string) (*CapabilityInventory, error) {
-	if jobID == "" {
-		return nil, ErrNotFound
-	}
-	inv, err := queryOne(r.conn, `
-		SELECT job_id, repository_id, worktree_id, cwd, repository_revision,
-		       snapshot_cas_ref, recorded_at_us, updated_seq, payload_json
-		FROM capability_inventories
-		WHERE job_id = ?
-	`, func(stmt *sqlite3.Stmt) (CapabilityInventory, error) {
-		return scanCapabilityInventory(stmt), nil
-	}, jobID)
-	if err != nil {
-		return nil, err
-	}
-	return &inv, nil
-}
-
 func (r *ReadTx) ListQueuedJobsByKind(kind string, nowUS int64, limit int) ([]Job, error) {
 	if kind == "" {
 		return []Job{}, nil

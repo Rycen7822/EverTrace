@@ -301,8 +301,8 @@ func TestClientKindAuthorizationMatrix(t *testing.T) {
 			switch cmd.Kind {
 			case CommandHealth:
 				return Response{Kind: ResponseHealth, Health: &HealthResponse{ProtocolVersion: 1, Mode: HealthModeNormal, ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 1}}, nil
-			case CommandConfigRead:
-				return Response{Kind: ResponseConfigDocument, ConfigDocument: &ConfigDocumentResponse{Source: "", FileHash: hex64}}, nil
+			case CommandConfigReload:
+				return Response{Kind: ResponseConfigReload, ConfigReload: &ConfigReloadResponse{Outcome: ConfigReloadApplied}}, nil
 			case CommandObserveSessionSource:
 				return Response{Kind: ResponseSessionSourceObserved, SessionSourceObserved: &SessionSourceObservedResponse{Changed: false}}, nil
 			default:
@@ -318,9 +318,9 @@ func TestClientKindAuthorizationMatrix(t *testing.T) {
 		t.Fatalf("hook connect: %v", err)
 	}
 	defer hookCli.Close()
-	_, err = hookCli.Call(context.Background(), model.NewRequestID(), Command{Kind: CommandConfigRead})
+	_, err = hookCli.Call(context.Background(), model.NewRequestID(), Command{Kind: CommandConfigReload})
 	if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
-		t.Fatalf("Hook->ConfigRead got %v, want untrusted", err)
+		t.Fatalf("Hook->ConfigReload got %v, want untrusted", err)
 	}
 
 	cli, err := Connect(context.Background(), srv.SocketPath(), "auth-v1", ClientCLI, time.Second)
@@ -351,9 +351,9 @@ func TestClientKindAuthorizationMatrix(t *testing.T) {
 		t.Fatalf("web connect: %v", err)
 	}
 	defer webCli.Close()
-	_, err = webCli.Call(context.Background(), model.NewRequestID(), Command{Kind: CommandConfigRead})
+	_, err = webCli.Call(context.Background(), model.NewRequestID(), Command{Kind: CommandConfigReload})
 	if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorUntrusted {
-		t.Fatalf("Web->ConfigRead got %v, want untrusted", err)
+		t.Fatalf("Web->ConfigReload got %v, want untrusted", err)
 	}
 
 	mcpCli, err := Connect(context.Background(), srv.SocketPath(), "auth-v1", ClientMCP, time.Second)
@@ -409,10 +409,17 @@ func TestReadCancellationVsDurableWriteSurvival(t *testing.T) {
 	durableStarted := make(chan struct{}, 1)
 	durableCompleted := make(chan struct{}, 1)
 
+	readCmd := Command{
+		Kind: CommandHumanGovernance,
+		HumanGovernance: &HumanGovernanceRequest{
+			Operation: HumanGovernanceRead,
+			Read:      &HumanReadRequest{Kind: HumanReadState},
+		},
+	}
 	h := Handlers{
 		Handle: func(ctx context.Context, _ *ConnContext, _ model.RequestID, cmd Command) (Response, error) {
 			switch cmd.Kind {
-			case CommandConfigRead:
+			case CommandHumanGovernance:
 				readStarted <- struct{}{}
 				<-ctx.Done()
 				readCanceled <- struct{}{}
@@ -452,7 +459,7 @@ func TestReadCancellationVsDurableWriteSurvival(t *testing.T) {
 	}
 	_ = WriteFrameDeadline(cli1.conn, ClientEnvelope{
 		Kind:    ClientEnvelopeCommand,
-		Command: &CommandEnvelope{RequestID: model.NewRequestID(), Command: Command{Kind: CommandConfigRead}},
+		Command: &CommandEnvelope{RequestID: model.NewRequestID(), Command: readCmd},
 	}, MaxFrameBytes, time.Second)
 	<-readStarted
 	_ = cli1.Close()
@@ -470,7 +477,7 @@ func TestReadCancellationVsDurableWriteSurvival(t *testing.T) {
 	req2 := model.NewRequestID()
 	_ = WriteFrameDeadline(cli2.conn, ClientEnvelope{
 		Kind:    ClientEnvelopeCommand,
-		Command: &CommandEnvelope{RequestID: req2, Command: Command{Kind: CommandConfigRead}},
+		Command: &CommandEnvelope{RequestID: req2, Command: readCmd},
 	}, MaxFrameBytes, time.Second)
 	<-readStarted
 	_, _ = cli2.conn.Write([]byte{'X'})
@@ -488,7 +495,7 @@ func TestReadCancellationVsDurableWriteSurvival(t *testing.T) {
 		t.Fatalf("cli3 connect: %v", err)
 	}
 	defer cli3.Close()
-	_, err = cli3.Call(context.Background(), model.NewRequestID(), Command{Kind: CommandConfigRead})
+	_, err = cli3.Call(context.Background(), model.NewRequestID(), readCmd)
 	if code, ok := ErrorCodeOf(err); !ok || code != model.ErrorResourceExhausted {
 		t.Fatalf("expected resource_exhausted on WebReadTimeout, got %v", err)
 	}
@@ -652,26 +659,9 @@ func TestGracefulServerStoppingNotification(t *testing.T) {
 }
 
 func TestDuplicateHandshakeInvalidWireAndHookHelpers(t *testing.T) {
-	bundleID := model.NewRecoveryBundleID()
-	termRev := model.NewRevisionID()
 	h := Handlers{
 		Handle: func(_ context.Context, _ *ConnContext, _ model.RequestID, cmd Command) (Response, error) {
 			switch cmd.Kind {
-			case CommandRecoveryBarrier:
-				if cmd.RecoveryBarrier.SpoolRecordID == "deny" {
-					return Response{}, model.NewError(model.ErrorUntrusted, "not admitted")
-				}
-				return Response{
-					Kind: ResponseRecoveryTerminal,
-					RecoveryTerminal: &RecoveryTerminalResponse{
-						RecoveryCaptureRequestID: cmd.RecoveryBarrier.RecoveryCaptureRequestID,
-						PendingRevisionID:        cmd.RecoveryBarrier.PendingRevisionID,
-						TerminalRevisionID:       termRev,
-						Status:                   RecoveryRequestComplete,
-						RecoveryBundleID:         &bundleID,
-						DurableTerminalProven:    true,
-					},
-				}, nil
 			case CommandIssueMcpBinding:
 				return Response{
 					Kind: ResponseMcpBindingIssued,
@@ -720,22 +710,6 @@ func TestDuplicateHandshakeInvalidWireAndHookHelpers(t *testing.T) {
 		t.Fatalf("hook connect: %v", err)
 	}
 	defer hook.Close()
-
-	loc := RecoveryBarrierLocator{
-		SpoolRecordID:            "rec:1",
-		RecoveryCaptureRequestID: model.NewRecoveryCaptureRequestID(),
-		PendingRevisionID:        model.NewRevisionID(),
-	}
-	term, err := hook.RequestRecoveryBarrier(context.Background(), loc)
-	if err != nil || term.Status != RecoveryRequestComplete || term.RecoveryBundleID == nil || *term.RecoveryBundleID != bundleID {
-		t.Fatalf("RequestRecoveryBarrier: term=%+v err=%v", term, err)
-	}
-
-	denyLoc := loc
-	denyLoc.SpoolRecordID = "deny"
-	if _, err := hook.RequestRecoveryBarrier(context.Background(), denyLoc); !errors.Is(err, ErrNotAdmitted) {
-		t.Fatalf("denied RequestRecoveryBarrier = %v, want ErrNotAdmitted", err)
-	}
 
 	binding, err := hook.RequestMcpBinding(context.Background(), McpBindingIssueCommand{
 		SessionID:                "s1",
@@ -801,86 +775,6 @@ func TestConnectionLimitAndConcurrentClientsRace(t *testing.T) {
 	}
 }
 
-func TestRecoveryBarrierLocatorTargetPathWireAndValidation(t *testing.T) {
-	reqID := model.NewRecoveryCaptureRequestID()
-	revID := model.NewRevisionID()
-
-	legacy := RecoveryBarrierLocator{
-		SpoolRecordID:            "rec:legacy",
-		RecoveryCaptureRequestID: reqID,
-		PendingRevisionID:        revID,
-	}
-	if !legacy.Validate() {
-		t.Fatal("legacy locator must validate")
-	}
-	rawLegacy, err := codec.MarshalCanonical(legacy)
-	if err != nil {
-		t.Fatalf("MarshalCanonical legacy: %v", err)
-	}
-	if strings.Contains(string(rawLegacy), "target_path") ||
-		strings.Contains(string(rawLegacy), "tool_name") ||
-		strings.Contains(string(rawLegacy), "protected_targets") {
-		t.Fatalf("legacy locator must omit optional target/tool fields, got %s", rawLegacy)
-	}
-	var decodedLegacy RecoveryBarrierLocator
-	if err := codec.UnmarshalStrict(rawLegacy, &decodedLegacy); err != nil {
-		t.Fatalf("UnmarshalStrict legacy: %v", err)
-	}
-	if decodedLegacy.TargetPath != "" || len(decodedLegacy.TargetPaths) != 0 ||
-		decodedLegacy.ToolName != "" || len(decodedLegacy.ProtectedTargets) != 0 {
-		t.Fatalf("decoded legacy target/tool fields should be empty, got %+v", decodedLegacy)
-	}
-
-	withTargets := RecoveryBarrierLocator{
-		SpoolRecordID:            "rec:targets",
-		RecoveryCaptureRequestID: reqID,
-		PendingRevisionID:        revID,
-		TargetPath:               "/work/repo-a",
-		TargetPaths:              []string{"/work/repo-a", "/work/repo-b/file.txt"},
-		ToolName:                 "write_file",
-		ProtectedTargets:         []string{"/work/repo-a/new.txt"},
-	}
-	if !withTargets.Validate() {
-		t.Fatal("locator with valid target paths must validate")
-	}
-	rawWith, err := codec.MarshalCanonical(withTargets)
-	if err != nil {
-		t.Fatalf("MarshalCanonical withTargets: %v", err)
-	}
-	var decodedWith RecoveryBarrierLocator
-	if err := codec.UnmarshalStrict(rawWith, &decodedWith); err != nil {
-		t.Fatalf("UnmarshalStrict withTargets: %v", err)
-	}
-	if decodedWith.TargetPath != withTargets.TargetPath || len(decodedWith.TargetPaths) != 2 ||
-		decodedWith.TargetPaths[0] != "/work/repo-a" || decodedWith.TargetPaths[1] != "/work/repo-b/file.txt" ||
-		decodedWith.ToolName != "write_file" || len(decodedWith.ProtectedTargets) != 1 ||
-		decodedWith.ProtectedTargets[0] != "/work/repo-a/new.txt" {
-		t.Fatalf("decoded withTargets mismatch: %+v", decodedWith)
-	}
-
-	badCases := []RecoveryBarrierLocator{
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPath: "relative/path"},
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPath: "/work/../etc"},
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPath: "/work/\nctrl"},
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPaths: []string{"/work/ok", "rel/bad"}},
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPaths: []string{""}},
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPaths: make([]string, MaxRecoveryBarrierTargetPaths+1)},
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, ToolName: "bad\ntool"},
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, ToolName: strings.Repeat("a", 513)},
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, ProtectedTargets: []string{"rel/bad"}},
-		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, ProtectedTargets: []string{"/work/../etc"}},
-		{
-			SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID,
-			ProtectedTargets: make([]string, MaxRecoveryBarrierTargetPaths+1),
-		},
-	}
-	for i, tc := range badCases {
-		if tc.Validate() {
-			t.Fatalf("badCases[%d] unexpectedly validated: %+v", i, tc)
-		}
-	}
-}
-
 func TestHealthAnyModeAndValidateMaintenance(t *testing.T) {
 	hex64 := strings.Repeat("b", 64)
 	normal := HealthResponse{
@@ -909,14 +803,6 @@ func TestHealthAnyModeAndValidateMaintenance(t *testing.T) {
 		{ProtocolVersion: ProtocolVersion, Mode: HealthModeMaintenance, ConfigVersion: 2, EffectiveConfigHash: hex64, AlgorithmRevision: 1},
 		{ProtocolVersion: ProtocolVersion, Mode: HealthModeMaintenance, ConfigVersion: 1, EffectiveConfigHash: "short", AlgorithmRevision: 1},
 		{ProtocolVersion: ProtocolVersion, Mode: HealthModeMaintenance, ConfigVersion: 1, EffectiveConfigHash: hex64, AlgorithmRevision: 0},
-		{
-			ProtocolVersion:     ProtocolVersion,
-			Mode:                HealthModeMaintenance,
-			ConfigVersion:       1,
-			EffectiveConfigHash: hex64,
-			AlgorithmRevision:   1,
-			HostCanary:          &HostCanaryDiagnostic{Status: HostCanaryObserved},
-		},
 	}
 	for i, tc := range badHealths {
 		if tc.ValidateAnyMode() || tc.Validate() {

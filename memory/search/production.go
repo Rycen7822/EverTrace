@@ -13,7 +13,6 @@ import (
 )
 
 type ProductionSearch struct {
-	ReadableRefs               map[string]struct{}
 	StateRevisions             map[string]struct{}
 	IncludeRawSources          bool
 	GlobalOnly                 bool
@@ -80,9 +79,6 @@ func (p *ProductionSearch) SearchWithEmbedding(
 	authoritativeFrontier := meta.SeqCounter
 
 	degraded := make(map[string]struct{})
-	if projectionFrontier < authoritativeFrontier {
-		degraded["search_projection_stale"] = struct{}{}
-	}
 	if sctx.ProtectedQuery != sctx.RawQuery {
 		degraded["query_redacted"] = struct{}{}
 	}
@@ -444,20 +440,7 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		}
 	}
 
-	rawOnly := sctx.QueryFacets.ObjectKind == SearchEvidenceSurface
-	var readableRefs map[string]struct{}
-	if objectOnly && rawOnly {
-		readableRefs = map[string]struct{}{}
-	} else if p.ReadableRefs != nil {
-		readableRefs = make(map[string]struct{}, len(p.ReadableRefs))
-		for id := range p.ReadableRefs {
-			_, obsErr := model.ParseSourceObservationID(id)
-			isObs := obsErr == nil
-			if isObs != objectOnly {
-				readableRefs[id] = struct{}{}
-			}
-		}
-	}
+	unsatisfiable := objectOnly && sctx.QueryFacets.ObjectKind == SearchEvidenceSurface
 
 	reqKind := sctx.QueryFacets.ObjectKind
 	if reqKind == SearchEvidenceSurface {
@@ -489,7 +472,6 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		valStartsBefore *int64
 		valStartsAfter  *int64
 		valInterval     *[2]int64
-		unsatisfiable   bool
 	)
 	for _, q := range sctx.QueryFacets.TemporalQualifiers {
 		switch q.Kind {
@@ -523,10 +505,6 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		case QualifierOrderBy:
 		}
 	}
-	if unsatisfiable {
-		readableRefs = map[string]struct{}{}
-	}
-
 	currentOnly := requiresCurrentObjects(sctx)
 	if p.AllowHistoricalWhenAny &&
 		(sctx.QueryFacets.TemporalMode == TemporalAny || sctx.QueryFacets.TemporalMode == TemporalUnknown) {
@@ -534,7 +512,7 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 	}
 
 	return HardFilter{
-		ReadableRefs:               readableRefs,
+		Unsatisfiable:              unsatisfiable,
 		ConditionLiterals:          sctx.QueryFacets.ConditionLiterals,
 		ExcludedIdentifiers:        sctx.QueryFacets.ExplicitExclusions,
 		RequestedObjectKind:        reqKind,
@@ -587,7 +565,6 @@ func (p *ProductionSearch) buildEvidenceFilter(sctx SearchContext) (HardFilter, 
 	f.RequestedObjectKind = ""
 	f.ExcludeOpenWorkEpisodes = false
 	f.EvidenceOnly = true
-	f.SourceKind = ""
 	f.SourceRole = ""
 	if sctx.QueryFacets.SourceBoundary != nil {
 		if _, label, ok := EvidenceSourceRole(*sctx.QueryFacets.SourceBoundary); ok {

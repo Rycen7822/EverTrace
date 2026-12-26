@@ -4,7 +4,6 @@ package hook
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -50,12 +49,12 @@ func notifyAgySessionSource(
 }
 
 func dispatchAgyFallback(
-	snap *wire.RuntimeSnapshot,
+	_ *wire.RuntimeSnapshot,
 	data []byte,
 	oversized bool,
 	out flushWriter,
 ) (error, bool) {
-	rendered, ok := agy.RenderFallbackOutput(snap.RecoveryGate == wire.RecoveryGateActive, data, oversized)
+	rendered, ok := agy.RenderFallbackOutput(data, oversized)
 	if !ok {
 		return nil, false
 	}
@@ -80,11 +79,7 @@ func dispatchAgy(
 		if evertraceCall != nil {
 			return agyBindingRewrite(snap, &ev.Common, ev.ToolCall, ev.StepIdx, evertraceCall, started, out)
 		}
-		if snap.RecoveryGate != wire.RecoveryGateActive ||
-			agy.IsReadOnlyTool(ev.ToolCall.Name, ev.ToolCall.Args) {
-			return writeAndFlush(out, agyAllowOutput)
-		}
-		return agyRecoveryPretool(snap, ev, started, out)
+		return writeAndFlush(out, agyAllowOutput)
 
 	case agy.EventSessionStart:
 		notifyAgySessionSource(snap, started, &ev.Common, true)
@@ -156,7 +151,7 @@ func agyBindingRewrite(
 
 	ctx, cancel := context.WithTimeout(context.Background(), remaining)
 	defer cancel()
-	client, err := ipc.Connect(ctx, snap.RecoverySocketPath, buildinfo.Version, ipc.ClientHook, remaining)
+	client, err := ipc.Connect(ctx, snap.SocketPath, buildinfo.Version, ipc.ClientHook, remaining)
 	if err != nil {
 		return writeAndFlush(out, fallback())
 	}
@@ -205,29 +200,4 @@ func mcpToolInputFromCanonical(call wire.CanonicalBindingCall) (model.McpToolInp
 		return model.McpToolInput{}, false
 	}
 	return input, true
-}
-
-func agyRecoveryPretool(
-	snap *wire.RuntimeSnapshot,
-	ev *agy.HookEvent,
-	started time.Time,
-	out flushWriter,
-) error {
-	native, ok := ev.ToNativeToolUse()
-	if !ok || native.ValidateHostFields() != nil {
-		return emitRecoveryBlock(wire.HostAgy, out, denyReasonInvalidTool)
-	}
-	payloadBytes, err := json.Marshal(native)
-	if err != nil {
-		return emitRecoveryBlock(wire.HostAgy, out, denyReasonInvalidTool)
-	}
-	return blockingRecoveryPretool(
-		wire.HostAgy,
-		snap,
-		string(payloadBytes),
-		ev.Common.Cwd,
-		ev.ToolCall != nil && ev.ToolCall.Name == "run_command",
-		started,
-		out,
-	)
 }

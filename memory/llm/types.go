@@ -37,24 +37,18 @@ func (v ProviderAtomValue) ToModelAtomValue() model.AtomValue {
 
 func (v *ProviderAtomValue) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Text       *string                            `json:"text"`
-		Subject    *string                            `json:"subject"`
-		Predicate  *string                            `json:"predicate"`
+		Text       string                             `json:"text"`
+		Subject    string                             `json:"subject"`
+		Predicate  string                             `json:"predicate"`
 		Object     *string                            `json:"object"`
 		Qualifiers FlexSlice[model.SemanticQualifier] `json:"qualifiers"`
 	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	if err := unmarshalStrictRequired(data, &raw, "atom_value", "text", "subject", "predicate"); err != nil {
 		return err
 	}
-	if raw.Text == nil || raw.Subject == nil || raw.Predicate == nil {
-		return fmt.Errorf("%w: atom_value requires text, subject, and predicate", ErrSchema)
-	}
 	*v = ProviderAtomValue{
-		Text:       *raw.Text,
-		Subject:    *raw.Subject,
-		Predicate:  *raw.Predicate,
-		Object:     raw.Object,
-		Qualifiers: nonNilSlice([]model.SemanticQualifier(raw.Qualifiers)),
+		Text: raw.Text, Subject: raw.Subject, Predicate: raw.Predicate,
+		Object: raw.Object, Qualifiers: nonNilSlice([]model.SemanticQualifier(raw.Qualifiers)),
 	}
 	return nil
 }
@@ -90,8 +84,8 @@ func (p *ProviderProcedureContent) UnmarshalJSON(data []byte) error {
 			} `json:"branches"`
 			Avoid codec.NonNilSlice[string] `json:"avoid"`
 		} `json:"actions"`
-		Done     *model.ProcedureDone       `json:"done"`
-		Pitfalls defaultOnNullSlice[string] `json:"pitfalls"`
+		Done     *model.ProcedureDone `json:"done"`
+		Pitfalls []string             `json:"pitfalls"`
 	}
 	if err := codec.UnmarshalStrict(data, &raw); err != nil {
 		return err
@@ -138,7 +132,7 @@ func (p *ProviderProcedureContent) UnmarshalJSON(data []byte) error {
 			Avoid:    raw.Actions.Avoid,
 		},
 		Done:     *raw.Done,
-		Pitfalls: nonNilSlice([]string(raw.Pitfalls)),
+		Pitfalls: nonNilSlice(raw.Pitfalls),
 	}
 	return nil
 }
@@ -164,25 +158,15 @@ type SessionBoundarySegment struct {
 }
 
 func (s *SessionBoundarySegment) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		EndMsgIdx  *uint32          `json:"end_msg_idx"`
-		PhaseKind  *model.PhaseKind `json:"phase_kind"`
-		PhaseLabel *string          `json:"phase_label"`
-		LocalGoal  *string          `json:"local_goal"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	type alias SessionBoundarySegment
+	var out alias
+	if err := unmarshalStrictRequired(data, &out, "session boundary segment", "end_msg_idx", "phase_kind", "phase_label", "local_goal"); err != nil {
 		return err
 	}
-	if raw.EndMsgIdx == nil || raw.PhaseKind == nil || !raw.PhaseKind.Valid() ||
-		raw.PhaseLabel == nil || raw.LocalGoal == nil {
+	if !out.PhaseKind.Valid() {
 		return fmt.Errorf("%w: invalid session boundary segment", ErrSchema)
 	}
-	*s = SessionBoundarySegment{
-		EndMsgIdx:  *raw.EndMsgIdx,
-		PhaseKind:  *raw.PhaseKind,
-		PhaseLabel: *raw.PhaseLabel,
-		LocalGoal:  *raw.LocalGoal,
-	}
+	*s = SessionBoundarySegment(out)
 	return nil
 }
 
@@ -192,20 +176,13 @@ type BoundaryDecision struct {
 }
 
 func (d *BoundaryDecision) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Segments        *[]SessionBoundarySegment `json:"segments"`
-		TailStartMsgIdx *uint32                   `json:"tail_start_msg_idx"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	type alias BoundaryDecision
+	var out alias
+	if err := unmarshalStrictRequired(data, &out, "session boundary decision", "segments", "tail_start_msg_idx"); err != nil {
 		return err
 	}
-	if raw.Segments == nil || raw.TailStartMsgIdx == nil {
-		return fmt.Errorf("%w: invalid session boundary decision", ErrSchema)
-	}
-	*d = BoundaryDecision{
-		Segments:        nonNilSlice(*raw.Segments),
-		TailStartMsgIdx: *raw.TailStartMsgIdx,
-	}
+	out.Segments = nonNilSlice(out.Segments)
+	*d = BoundaryDecision(out)
 	return nil
 }
 
@@ -256,17 +233,12 @@ type CompressedToolItem struct {
 }
 
 func (c *CompressedToolItem) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Idx  *uint32 `json:"idx"`
-		Text *string `json:"text"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	type alias CompressedToolItem
+	var out alias
+	if err := unmarshalStrictRequired(data, &out, "compressed_item", "idx", "text"); err != nil {
 		return err
 	}
-	if raw.Idx == nil || raw.Text == nil {
-		return fmt.Errorf("%w: compressed_item requires idx and text", ErrSchema)
-	}
-	*c = CompressedToolItem{Idx: *raw.Idx, Text: *raw.Text}
+	*c = CompressedToolItem(out)
 	return nil
 }
 
@@ -313,22 +285,17 @@ type ProviderSummaryDelta struct {
 
 func (d *ProviderSummaryDelta) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Label           *string           `json:"label"`
-		Value           *string           `json:"value"`
+		Label           string            `json:"label"`
+		Value           string            `json:"value"`
 		DirectRefs      FlexSlice[string] `json:"direct_refs"`
 		EvidenceIndices FlexSlice[uint32] `json:"evidence_indices"`
 	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	if err := unmarshalStrictRequired(data, &raw, "summary delta", "label", "value"); err != nil {
 		return err
 	}
-	if raw.Label == nil || raw.Value == nil {
-		return fmt.Errorf("%w: summary delta requires label and value", ErrSchema)
-	}
 	*d = ProviderSummaryDelta{
-		Label:           *raw.Label,
-		Value:           *raw.Value,
-		DirectRefs:      nonNilSlice([]string(raw.DirectRefs)),
-		EvidenceIndices: nonNilSlice([]uint32(raw.EvidenceIndices)),
+		Label: raw.Label, Value: raw.Value,
+		DirectRefs: nonNilSlice([]string(raw.DirectRefs)), EvidenceIndices: nonNilSlice([]uint32(raw.EvidenceIndices)),
 	}
 	return nil
 }
@@ -341,21 +308,14 @@ type ProviderSummaryOmission struct {
 
 func (o *ProviderSummaryOmission) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Category   *string           `json:"category"`
-		Reason     *string           `json:"reason"`
+		Category   string            `json:"category"`
+		Reason     string            `json:"reason"`
 		DirectRefs FlexSlice[string] `json:"direct_refs"`
 	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	if err := unmarshalStrictRequired(data, &raw, "summary omission", "category", "reason"); err != nil {
 		return err
 	}
-	if raw.Category == nil || raw.Reason == nil {
-		return fmt.Errorf("%w: summary omission requires category and reason", ErrSchema)
-	}
-	*o = ProviderSummaryOmission{
-		Category:   *raw.Category,
-		Reason:     *raw.Reason,
-		DirectRefs: nonNilSlice([]string(raw.DirectRefs)),
-	}
+	*o = ProviderSummaryOmission{Category: raw.Category, Reason: raw.Reason, DirectRefs: nonNilSlice([]string(raw.DirectRefs))}
 	return nil
 }
 
@@ -369,24 +329,18 @@ type ProviderExtractedAtom struct {
 
 func (a *ProviderExtractedAtom) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		AtomKind          *normalizedAtomKind      `json:"atom_kind"`
-		Value             *ProviderAtomValue       `json:"value"`
-		ApplicabilityExpr *model.ApplicabilityExpr `json:"applicability_expr"`
-		SupportingRefs    FlexSlice[string]        `json:"supporting_refs"`
-		EvidenceIndices   FlexSlice[uint32]        `json:"evidence_indices"`
+		AtomKind          normalizedAtomKind      `json:"atom_kind"`
+		Value             ProviderAtomValue       `json:"value"`
+		ApplicabilityExpr model.ApplicabilityExpr `json:"applicability_expr"`
+		SupportingRefs    FlexSlice[string]       `json:"supporting_refs"`
+		EvidenceIndices   FlexSlice[uint32]       `json:"evidence_indices"`
 	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	if err := unmarshalStrictRequired(data, &raw, "extracted atom", "atom_kind", "value", "applicability_expr"); err != nil {
 		return err
 	}
-	if raw.AtomKind == nil || raw.Value == nil || raw.ApplicabilityExpr == nil {
-		return fmt.Errorf("%w: extracted atom requires atom_kind, value, and applicability_expr", ErrSchema)
-	}
 	*a = ProviderExtractedAtom{
-		AtomKind:          model.AtomKind(*raw.AtomKind),
-		Value:             *raw.Value,
-		ApplicabilityExpr: *raw.ApplicabilityExpr,
-		SupportingRefs:    nonNilSlice([]string(raw.SupportingRefs)),
-		EvidenceIndices:   nonNilSlice([]uint32(raw.EvidenceIndices)),
+		AtomKind: model.AtomKind(raw.AtomKind), Value: raw.Value, ApplicabilityExpr: raw.ApplicabilityExpr,
+		SupportingRefs: nonNilSlice([]string(raw.SupportingRefs)), EvidenceIndices: nonNilSlice([]uint32(raw.EvidenceIndices)),
 	}
 	return nil
 }
@@ -412,8 +366,8 @@ type rawEpisodeSummary struct {
 	Approach          *string                            `json:"approach"`
 	KeyInsight        *string                            `json:"key_insight"`
 	OutcomeScore      normalizedOutcomeScore             `json:"outcome_score"`
-	HasExploration    defaultOnNullBool                  `json:"has_exploration"`
-	HasUserCorrection defaultOnNullBool                  `json:"has_user_correction"`
+	HasExploration    bool                               `json:"has_exploration"`
+	HasUserCorrection bool                               `json:"has_user_correction"`
 	ProgressDelta     FlexSlice[ProviderSummaryDelta]    `json:"progress_delta"`
 	DecisionDelta     FlexSlice[ProviderSummaryDelta]    `json:"decision_delta"`
 	FailedRoutes      FlexSlice[ProviderSummaryDelta]    `json:"failed_routes"`
@@ -434,8 +388,8 @@ func (raw rawEpisodeSummary) toEpisodeSummary(atoms []ProviderExtractedAtom) Epi
 		Approach:          raw.Approach,
 		KeyInsight:        raw.KeyInsight,
 		OutcomeScore:      raw.OutcomeScore.value,
-		HasExploration:    bool(raw.HasExploration),
-		HasUserCorrection: bool(raw.HasUserCorrection),
+		HasExploration:    raw.HasExploration,
+		HasUserCorrection: raw.HasUserCorrection,
 		ProgressDelta:     nonNilSlice([]ProviderSummaryDelta(raw.ProgressDelta)),
 		DecisionDelta:     nonNilSlice([]ProviderSummaryDelta(raw.DecisionDelta)),
 		FailedRoutes:      nonNilSlice([]ProviderSummaryDelta(raw.FailedRoutes)),
@@ -453,13 +407,13 @@ func (s *EpisodeSummary) UnmarshalJSON(data []byte) error {
 	if err := codec.UnmarshalStrict(data, &raw); err != nil {
 		return err
 	}
-	var atoms defaultOnNullSlice[ProviderExtractedAtom]
+	var atoms []ProviderExtractedAtom
 	if len(raw.Atoms) > 0 {
 		if err := codec.UnmarshalStrict(raw.Atoms, &atoms); err != nil {
 			return err
 		}
 	}
-	*s = raw.toEpisodeSummary([]ProviderExtractedAtom(atoms))
+	*s = raw.toEpisodeSummary(atoms)
 	return nil
 }
 
@@ -522,26 +476,15 @@ type AssetReconcileOp struct {
 }
 
 func (op *AssetReconcileOp) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		DraftIdx    *uint                 `json:"draft_idx"`
-		Action      *AssetReconcileAction `json:"action"`
-		TargetID    *string               `json:"target_id"`
-		MergedValue *ProviderAtomValue    `json:"merged_value"`
-		Reason      *string               `json:"reason"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	type alias AssetReconcileOp
+	var out alias
+	if err := unmarshalStrictRequired(data, &out, "asset_reconcile op", "draft_idx", "action"); err != nil {
 		return err
 	}
-	if raw.DraftIdx == nil || raw.Action == nil || !raw.Action.Valid() {
+	if out.DraftIdx < 0 || !out.Action.Valid() {
 		return fmt.Errorf("%w: invalid asset_reconcile op", ErrSchema)
 	}
-	*op = AssetReconcileOp{
-		DraftIdx:    int(*raw.DraftIdx),
-		Action:      *raw.Action,
-		TargetID:    raw.TargetID,
-		MergedValue: raw.MergedValue,
-		Reason:      raw.Reason,
-	}
+	*op = AssetReconcileOp(out)
 	return nil
 }
 
@@ -550,13 +493,13 @@ type AssetReconcileOutput struct {
 }
 
 func (o *AssetReconcileOutput) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Ops defaultOnNullSlice[AssetReconcileOp] `json:"ops"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	type alias AssetReconcileOutput
+	var out alias
+	if err := codec.UnmarshalStrict(data, &out); err != nil {
 		return err
 	}
-	*o = AssetReconcileOutput{Ops: nonNilSlice([]AssetReconcileOp(raw.Ops))}
+	out.Ops = nonNilSlice(out.Ops)
+	*o = AssetReconcileOutput(out)
 	return nil
 }
 
@@ -749,30 +692,18 @@ type ProcedureDistillationOp struct {
 }
 
 func (op *ProcedureDistillationOp) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Action            *ProcedureDistillationAction         `json:"action"`
-		TargetID          *string                              `json:"target_id"`
-		SupportingDigests defaultOnNullSlice[string]           `json:"supporting_digests"`
-		SupportingRefs    defaultOnNullSlice[string]           `json:"supporting_refs"`
-		Procedure         *ProviderProcedureContent            `json:"procedure"`
-		PatchOps          defaultOnNullSlice[ProcedurePatchOp] `json:"patch_ops"`
-		Reason            *string                              `json:"reason"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	type alias ProcedureDistillationOp
+	var out alias
+	if err := unmarshalStrictRequired(data, &out, "procedure_distillation op", "action"); err != nil {
 		return err
 	}
-	if raw.Action == nil || !raw.Action.Valid() {
+	if !out.Action.Valid() {
 		return fmt.Errorf("%w: invalid procedure_distillation op", ErrSchema)
 	}
-	*op = ProcedureDistillationOp{
-		Action:            *raw.Action,
-		TargetID:          raw.TargetID,
-		SupportingDigests: nonNilSlice([]string(raw.SupportingDigests)),
-		SupportingRefs:    nonNilSlice([]string(raw.SupportingRefs)),
-		Procedure:         raw.Procedure,
-		PatchOps:          nonNilSlice([]ProcedurePatchOp(raw.PatchOps)),
-		Reason:            raw.Reason,
-	}
+	out.SupportingDigests = nonNilSlice(out.SupportingDigests)
+	out.SupportingRefs = nonNilSlice(out.SupportingRefs)
+	out.PatchOps = nonNilSlice(out.PatchOps)
+	*op = ProcedureDistillationOp(out)
 	return nil
 }
 
@@ -871,21 +802,14 @@ type DeepDreamRefinedAtom struct {
 
 func (a *DeepDreamRefinedAtom) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		AtomKind          *normalizedAtomKind      `json:"atom_kind"`
-		Value             *ProviderAtomValue       `json:"value"`
+		AtomKind          normalizedAtomKind       `json:"atom_kind"`
+		Value             ProviderAtomValue        `json:"value"`
 		ApplicabilityExpr *model.ApplicabilityExpr `json:"applicability_expr"`
 	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	if err := unmarshalStrictRequired(data, &raw, "refined_atom", "atom_kind", "value"); err != nil {
 		return err
 	}
-	if raw.AtomKind == nil || raw.Value == nil {
-		return fmt.Errorf("%w: refined_atom requires atom_kind and value", ErrSchema)
-	}
-	*a = DeepDreamRefinedAtom{
-		AtomKind:          model.AtomKind(*raw.AtomKind),
-		Value:             *raw.Value,
-		ApplicabilityExpr: raw.ApplicabilityExpr,
-	}
+	*a = DeepDreamRefinedAtom{AtomKind: model.AtomKind(raw.AtomKind), Value: raw.Value, ApplicabilityExpr: raw.ApplicabilityExpr}
 	return nil
 }
 
@@ -901,35 +825,19 @@ type DeepDreamCleanupDecision struct {
 }
 
 func (d *DeepDreamCleanupDecision) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Action                *DeepDreamCleanupAction    `json:"action"`
-		ProposalID            *string                    `json:"proposal_id"`
-		MergedProposalIDs     defaultOnNullSlice[string] `json:"merged_proposal_ids"`
-		RefinedAtom           *DeepDreamRefinedAtom      `json:"refined_atom"`
-		RefinedProcedure      *ProviderProcedureContent  `json:"refined_procedure"`
-		DeferWaitingOn        *DeepDreamDeferReason      `json:"defer_waiting_on"`
-		AutoAcceptRecommended defaultOnNullBool          `json:"auto_accept_recommended"`
-		Reason                *string                    `json:"reason"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	type alias DeepDreamCleanupDecision
+	var out alias
+	if err := unmarshalStrictRequired(data, &out, "deep_dream_cleanup decision", "action", "proposal_id"); err != nil {
 		return err
 	}
-	if raw.Action == nil || !raw.Action.Valid() || raw.ProposalID == nil {
+	if !out.Action.Valid() {
 		return fmt.Errorf("%w: invalid deep_dream_cleanup decision", ErrSchema)
 	}
-	if raw.DeferWaitingOn != nil && !raw.DeferWaitingOn.Valid() {
-		return fmt.Errorf("%w: invalid defer_waiting_on %q", ErrSchema, *raw.DeferWaitingOn)
+	if out.DeferWaitingOn != nil && !out.DeferWaitingOn.Valid() {
+		return fmt.Errorf("%w: invalid defer_waiting_on %q", ErrSchema, *out.DeferWaitingOn)
 	}
-	*d = DeepDreamCleanupDecision{
-		Action:                *raw.Action,
-		ProposalID:            *raw.ProposalID,
-		MergedProposalIDs:     nonNilSlice([]string(raw.MergedProposalIDs)),
-		RefinedAtom:           raw.RefinedAtom,
-		RefinedProcedure:      raw.RefinedProcedure,
-		DeferWaitingOn:        raw.DeferWaitingOn,
-		AutoAcceptRecommended: bool(raw.AutoAcceptRecommended),
-		Reason:                raw.Reason,
-	}
+	out.MergedProposalIDs = nonNilSlice(out.MergedProposalIDs)
+	*d = DeepDreamCleanupDecision(out)
 	return nil
 }
 
@@ -992,32 +900,18 @@ type DeepDreamActiveOp struct {
 }
 
 func (op *DeepDreamActiveOp) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Action            *DeepDreamActiveAction     `json:"action"`
-		TargetID          *string                    `json:"target_id"`
-		MergeTargetIDs    defaultOnNullSlice[string] `json:"merge_target_ids"`
-		RefinedAtom       *DeepDreamRefinedAtom      `json:"refined_atom"`
-		RefinedProcedure  *ProviderProcedureContent  `json:"refined_procedure"`
-		SupportingDigests defaultOnNullSlice[string] `json:"supporting_digests"`
-		SupportingRefs    defaultOnNullSlice[string] `json:"supporting_refs"`
-		Reason            *string                    `json:"reason"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	type alias DeepDreamActiveOp
+	var out alias
+	if err := unmarshalStrictRequired(data, &out, "deep_dream_active op", "action", "target_id"); err != nil {
 		return err
 	}
-	if raw.Action == nil || !raw.Action.Valid() || raw.TargetID == nil {
+	if !out.Action.Valid() {
 		return fmt.Errorf("%w: invalid deep_dream_active op", ErrSchema)
 	}
-	*op = DeepDreamActiveOp{
-		Action:            *raw.Action,
-		TargetID:          *raw.TargetID,
-		MergeTargetIDs:    nonNilSlice([]string(raw.MergeTargetIDs)),
-		RefinedAtom:       raw.RefinedAtom,
-		RefinedProcedure:  raw.RefinedProcedure,
-		SupportingDigests: nonNilSlice([]string(raw.SupportingDigests)),
-		SupportingRefs:    nonNilSlice([]string(raw.SupportingRefs)),
-		Reason:            raw.Reason,
-	}
+	out.MergeTargetIDs = nonNilSlice(out.MergeTargetIDs)
+	out.SupportingDigests = nonNilSlice(out.SupportingDigests)
+	out.SupportingRefs = nonNilSlice(out.SupportingRefs)
+	*op = DeepDreamActiveOp(out)
 	return nil
 }
 
@@ -1042,20 +936,13 @@ type DeepSearchRewriteDecision struct {
 }
 
 func (d *DeepSearchRewriteDecision) UnmarshalJSON(data []byte) error {
-	var raw struct {
-		Sufficient       *bool     `json:"sufficient"`
-		RewrittenQueries *[]string `json:"rewritten_queries"`
-	}
-	if err := codec.UnmarshalStrict(data, &raw); err != nil {
+	type alias DeepSearchRewriteDecision
+	var out alias
+	if err := unmarshalStrictRequired(data, &out, "deep_search decision", "sufficient", "rewritten_queries"); err != nil {
 		return err
 	}
-	if raw.Sufficient == nil || raw.RewrittenQueries == nil {
-		return fmt.Errorf("%w: deep_search decision requires sufficient and rewritten_queries", ErrSchema)
-	}
-	*d = DeepSearchRewriteDecision{
-		Sufficient:       *raw.Sufficient,
-		RewrittenQueries: nonNilSlice(*raw.RewrittenQueries),
-	}
+	out.RewrittenQueries = nonNilSlice(out.RewrittenQueries)
+	*d = DeepSearchRewriteDecision(out)
 	return nil
 }
 

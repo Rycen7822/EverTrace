@@ -355,7 +355,7 @@ func seedAtom(t *testing.T, st *store.Store, a model.Atom, seqOffset int64) {
 
 func TestStaticAssetsUnchangedSHA256AndNoInlineHandlers(t *testing.T) {
 	expected := map[string]string{
-		"/app.js":      "87251ed1d94301b9b084180e24db99bf13cc75b678335cc1272e0352c055adbd",
+		"/app.js":      "b2b851d1a4eae1c303db819b60c7125912b4cc5bfff53574b9a71e68c51c1452",
 		"/styles.css":  "c71e8c4d6beffa30e6c53db66c3d2f486857e823d2e22b2e06cdcb53040c373b",
 		"/favicon.svg": "5ae88fc70a38a4d7a218192b12eead65abcbf9513ec178643b4c4a67881dfebe",
 	}
@@ -831,14 +831,6 @@ func TestAll29RoutesMatrix(t *testing.T) {
 		o.RevokeSessionAccess = func(_ context.Context, _, _ string) (*ipc.SessionImportAdminResponse, error) {
 			return &ipc.SessionImportAdminResponse{Status: ipc.SessionImportRevoked}, nil
 		}
-		o.RunRegisteredHostCanary = func(_ context.Context, _ string) (*ipc.HostCanaryDiagnostic, error) {
-			return &ipc.HostCanaryDiagnostic{
-				Status:                 ipc.HostCanaryObserved,
-				NativeDeliveryObserved: true,
-				McpClaimConsumed:       true,
-				CaptureReceiptObserved: true,
-			}, nil
-		}
 	})
 	seedRepoAndWorktree(t, env.store, filepath.Join(env.dir, "EverTrace"))
 	seedAtom(t, env.store, sampleAtom(testAtomID, testAtomRevID, "Go v2", "Native embedded Go WebUI", model.RepositoryScope(testRepoID)), 0)
@@ -1018,10 +1010,6 @@ func TestAll29RoutesMatrix(t *testing.T) {
 		t.Fatalf("/api/export-download missing export expected 404, got %d", c)
 	}
 
-	c, hc, _ := env.postJSON(cookie, csrf, "/api/host-check", map[string]any{"host_id": "codex_installed"})
-	if c != 200 || hc["paid_provider_authorized"] != false {
-		t.Fatalf("/api/host-check failed: %d %v", c, hc)
-	}
 	c, dd, _ := env.postJSON(cookie, csrf, "/api/trigger-deep-dream", map[string]any{"repository_id": testRepoID})
 	if c != 200 || dd["status"] != "queued" {
 		t.Fatalf("/api/trigger-deep-dream failed: %d %v", c, dd)

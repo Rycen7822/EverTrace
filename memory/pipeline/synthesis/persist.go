@@ -6,6 +6,7 @@ import (
 
 	"evertrace/core/codec"
 	"evertrace/core/model"
+	"evertrace/memory/pipeline/segment"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
@@ -180,31 +181,7 @@ func persistEpisodeSuccessorTx(
 		return err
 	}
 	if succ.LifecycleStatus == model.EpisodeClosed {
-		epID := succ.EpisodeID.String()
-		objKind := "work_episode"
-		cur := "current"
-		lifecycle := "terminal"
-		taskStr := succ.TaskID.String()
-		_, err := tx.UpsertSearchDoc(store.SearchDoc{
-			DocID:                 succ.RevisionID.String(),
-			RowVariant:            "object",
-			CandidateID:           &epID,
-			SourceRef:             &epID,
-			ObjectKind:            &objKind,
-			Currentness:           &cur,
-			Lifecycle:             &lifecycle,
-			InstructionAuthority:  string(model.InstructionAuthorityNone),
-			TaskID:                &taskStr,
-			RepositoryID:          repoID,
-			WorktreeID:            wtID,
-			EventTimeUS:           occurredAtUS,
-			RecordedAtUS:          occurredAtUS,
-			SourceSequence:        int64(succ.SourceWatermark),
-			TimeDomain:            "source_sequence",
-			RetrievalCompleteness: "complete",
-			Text:                  buildEpisodeSearchText(succ, digest),
-		})
-		return err
+		return segment.UpsertClosedEpisodeSearchDoc(tx, succ, occurredAtUS, buildEpisodeSearchText(succ, digest))
 	}
 	return nil
 }

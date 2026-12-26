@@ -8,17 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/ncruces/go-sqlite3"
 
 	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
-	"evertrace/edge/wire"
-	"evertrace/hosts/repo"
 	"evertrace/storage/store"
 	"evertrace/tests/testkit"
 )
@@ -76,75 +71,6 @@ func OpenWriter(t *testing.T, dataDir string, opts ...store.Option) *store.Store
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	return st
-}
-
-func CountSQLRows(t *testing.T, conn *sqlite3.Conn, query string, args ...any) int64 {
-	t.Helper()
-	stmt, _, err := conn.Prepare(query)
-	if err != nil {
-		t.Fatalf("prepare %q: %v", query, err)
-	}
-	defer stmt.Close()
-	for i, a := range args {
-		switch v := a.(type) {
-		case string:
-			_ = stmt.BindText(i+1, v)
-		case int64:
-			_ = stmt.BindInt64(i+1, v)
-		case int:
-			_ = stmt.BindInt(i+1, v)
-		default:
-			t.Fatalf("unsupported bind arg type %T", a)
-		}
-	}
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			t.Fatalf("step %q: %v", query, err)
-		}
-		t.Fatalf("query %q returned no rows", query)
-	}
-	return stmt.ColumnInt64(0)
-}
-
-func TestGuards(seed byte) model.ObjectDeletionGuards {
-	h := strings.Repeat(string([]byte{'0' + seed}), 64)
-	return model.ObjectDeletionGuards{
-		SemanticKindHash:          h,
-		CanonicalPayloadHash:      h,
-		ScopeIdentityHash:         h,
-		SourceDerivationGuardHash: h,
-	}
-}
-
-func SanitizeRuntimeSnapshotForBackup(raw []byte) ([]byte, error) {
-	snap, err := wire.DecodeSnapshot(raw)
-	if err != nil {
-		return nil, err
-	}
-	san, err := snap.SanitizedForBackup()
-	if err != nil {
-		return nil, err
-	}
-	return san.Encode()
-}
-
-func ValidateRuntimeSnapshotForBackup(raw []byte) error {
-	_, err := wire.DecodeSnapshot(raw)
-	return err
-}
-
-func WriteCodexTrustConfig(t *testing.T, codexDir string, entries map[string]string) {
-	t.Helper()
-	var b strings.Builder
-	for p, level := range entries {
-		b.WriteString("[projects.\"")
-		b.WriteString(p)
-		b.WriteString("\"]\ntrust_level = \"")
-		b.WriteString(level)
-		b.WriteString("\"\n\n")
-	}
-	testkit.WriteFile600(t, filepath.Join(codexDir, "config.toml"), []byte(b.String()))
-	repo.ResetTrustCaches()
 }
 
 func WriteCodexRolloutJSONL(t *testing.T, path string, lines []map[string]any) {
@@ -300,103 +226,4 @@ func SeedAtomWithSearchDoc(
 	}); err != nil {
 		t.Fatalf("SeedAtomWithSearchDoc: %v", err)
 	}
-}
-
-func MakeProcedureDraft(
-	scope model.Scope,
-	title, summary string,
-	goals, stages, verify, evidenceRefs []string,
-) model.ProcedureDraft {
-	return model.ProcedureDraft{
-		Kind:               model.ProcedureKindWorkflow,
-		Scope:              scope,
-		Title:              title,
-		Summary:            summary,
-		ConditionIRVersion: 1,
-		When: model.ProcedureWhen{
-			Goals:    codec.NonNilSlice[string](goals),
-			Targets:  codec.NonNilSlice[string]{"repo"},
-			Signals:  codec.NonNilSlice[string]{title},
-			Stage:    "implement",
-			Requires: codec.NonNilSlice[string]{},
-			Excludes: codec.NonNilSlice[string]{},
-		},
-		ApplicabilityExpr: model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseImplement))),
-		AvoidExpr:         model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseDeliver))),
-		CompletionExpr:    model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseVerify))),
-		Actions: model.ProcedureActions{
-			Stages:   codec.NonNilSlice[string](stages),
-			Branches: codec.NonNilSlice[model.ProcedureBranch]{},
-			Avoid:    codec.NonNilSlice[string]{},
-		},
-		Done: model.ProcedureDone{
-			Success: codec.NonNilSlice[string]{"completed cleanly"},
-			Abort:   codec.NonNilSlice[string]{"abort on error"},
-			Verify:  codec.NonNilSlice[string](verify),
-		},
-		Pitfalls:            codec.NonNilSlice[string]{},
-		EvidenceRefs:        codec.NonNilSlice[string](evidenceRefs),
-		SupportRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-	}
-}
-
-func InsertCodexSourceRec(
-	t *testing.T,
-	tx *store.Tx,
-	sessionID, instance, rev string,
-	seq, eventUS int64,
-	repoID *model.RepositoryID,
-	wtID *model.WorktreeID,
-	surfaceText string,
-	closeWM *int64,
-	obsJSON string,
-) model.SourceObservationID {
-	t.Helper()
-	ident := fmt.Sprintf("%s:%d:message", sessionID, seq)
-	obsID, err := model.DeriveSourceObservationID(instance, rev, ident)
-	if err != nil {
-		t.Fatalf("DeriveSourceObservationID: %v", err)
-	}
-	srcID, err := model.DeriveSourceReceiptID(instance, rev, ident)
-	if err != nil {
-		t.Fatalf("DeriveSourceReceiptID: %v", err)
-	}
-	var rStr, wStr *string
-	if repoID != nil {
-		s := repoID.String()
-		rStr = &s
-	}
-	if wtID != nil {
-		s := wtID.String()
-		wStr = &s
-	}
-	if obsJSON == "" {
-		obsJSON = `{}`
-	}
-	if err := tx.UpsertSourceRecord(store.SourceRecord{
-		SourceObservationID:  obsID.String(),
-		SourceReceiptID:      srcID.String(),
-		SourceInstanceID:     instance,
-		SourceRevision:       rev,
-		SourceRecordIdentity: fmt.Sprintf("rec:%d", seq),
-		SourceSessionRef:     sessionID,
-		SourceKind:           string(model.EvidenceSourceCodexSessionJSONL),
-		ObservationRole:      string(model.ObservationRoleMessage),
-		ArchiveMode:          "external_indexed",
-		SourceSequence:       seq,
-		CloseWatermark:       closeWM,
-		CasRef:               "cas:test",
-		ProtectedLength:      int64(len(surfaceText)),
-		OriginalLength:       int64(len(surfaceText)),
-		EventTimeUS:          eventUS,
-		RecordedAtUS:         eventUS,
-		RepositoryID:         rStr,
-		WorktreeID:           wStr,
-		SurfaceText:          StrPtr(surfaceText),
-		ReceiptJSON:          `{}`,
-		ObservationJSON:      obsJSON,
-	}); err != nil {
-		t.Fatalf("InsertCodexSourceRec(%s seq=%d): %v", sessionID, seq, err)
-	}
-	return obsID
 }

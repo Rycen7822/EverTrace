@@ -13,7 +13,7 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
-	"evertrace/memory/pipeline/segment"
+	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/store"
 )
 
@@ -22,7 +22,6 @@ func ExecuteJob(
 	st *store.Store,
 	client llm.SemanticClient,
 	ledger llm.QuotaLedger,
-	cas segment.CASReader,
 	cfg config.Config,
 	job store.Job,
 	effectiveConfigHash [32]byte,
@@ -35,7 +34,7 @@ func ExecuteJob(
 
 	promptHash := llm.EpisodeSummaryPromptHash()
 
-	state, err := loadSynthesisState(ctx, st, ledger, cas, cfg, job, promptHash, nowUS)
+	state, err := loadSynthesisState(ctx, st, ledger, cfg, job, promptHash, nowUS)
 	if err != nil {
 		return ExecuteOutcome{}, err
 	}
@@ -139,7 +138,7 @@ func ExecuteJob(
 		failUsage := llm.Usage{
 			InputTokens:  codec.SatAddU64(preUsage.InputTokens, mainUsage.InputTokens),
 			OutputTokens: codec.SatAddU64(preUsage.OutputTokens, mainUsage.OutputTokens),
-			Calls:        satAddU32(preUsage.Calls, mainCall),
+			Calls:        textguard.SatAddU32(preUsage.Calls, mainCall),
 			WallTimeUS:   elapsedUS,
 		}
 		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
@@ -175,7 +174,6 @@ func loadSynthesisState(
 	ctx context.Context,
 	st *store.Store,
 	ledger llm.QuotaLedger,
-	cas segment.CASReader,
 	cfg config.Config,
 	job store.Job,
 	promptHash [32]byte,
@@ -212,7 +210,7 @@ func loadSynthesisState(
 		state.episode = ep
 		state.trigger = trig
 
-		state.prepared, err = CollectEpisode(rx, cas, ep, trig)
+		state.prepared, err = CollectEpisode(rx, ep, trig)
 		if err != nil {
 			return err
 		}
@@ -240,7 +238,7 @@ func loadSynthesisState(
 		if ep.RepositoryInstanceID != nil {
 			state.repositoryName = store.RepositoryDisplayName(rx, ep.RepositoryInstanceID.String())
 		}
-		state.priorContext = CollectPriorContext(rx, cas, ep)
+		state.priorContext = CollectPriorContext(rx, ep)
 
 		persisted, _, err := rx.ReadDailyLLMUsage(ctx, nowUS, job.JobID)
 		if err != nil {
@@ -365,7 +363,7 @@ func mapAdmissionErr(ctx context.Context, err error) error {
 }
 
 func combineSynthesisUsage(preUsage, mainUsage llm.Usage, elapsedUS uint64) llm.Usage {
-	totalCalls := satAddU32(preUsage.Calls, max(mainUsage.Calls, 1))
+	totalCalls := textguard.SatAddU32(preUsage.Calls, max(mainUsage.Calls, 1))
 	if totalCalls > model.MaxDerivationCalls {
 		totalCalls = model.MaxDerivationCalls
 	}

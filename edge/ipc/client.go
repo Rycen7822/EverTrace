@@ -229,32 +229,6 @@ func (c *LocalClient) Health(ctx context.Context) (HealthResponse, error) {
 	return health, nil
 }
 
-func (c *LocalClient) RequestRecoveryBarrier(ctx context.Context, loc RecoveryBarrierLocator) (RecoveryTerminalResponse, error) {
-	if !loc.Validate() {
-		return RecoveryTerminalResponse{}, model.NewError(model.ErrorInvalidInput, "invalid recovery barrier locator")
-	}
-	resp, err := c.Call(ctx, model.NewRequestID(), Command{
-		Kind:            CommandRecoveryBarrier,
-		RecoveryBarrier: &loc,
-	})
-	if err != nil {
-		if code, ok := ErrorCodeOf(err); ok && code == model.ErrorUntrusted {
-			return RecoveryTerminalResponse{}, fmt.Errorf("%w: %v", ErrNotAdmitted, err)
-		}
-		return RecoveryTerminalResponse{}, err
-	}
-	if resp.Kind != ResponseRecoveryTerminal || resp.RecoveryTerminal == nil {
-		return RecoveryTerminalResponse{}, ErrInvalidRecoveryTerminal
-	}
-	term := *resp.RecoveryTerminal
-	if !term.Validate() ||
-		term.RecoveryCaptureRequestID != loc.RecoveryCaptureRequestID ||
-		term.PendingRevisionID != loc.PendingRevisionID {
-		return RecoveryTerminalResponse{}, ErrInvalidRecoveryTerminal
-	}
-	return term, nil
-}
-
 func (c *LocalClient) RequestMcpBinding(ctx context.Context, req McpBindingIssueCommand) (McpBindingIssuedResponse, error) {
 	resp, err := c.Call(ctx, model.NewRequestID(), Command{
 		Kind:            CommandIssueMcpBinding,

@@ -1,6 +1,7 @@
 package textguard
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"unicode"
@@ -238,6 +239,50 @@ func SanitizeSingleLine(raw string, maxBytes int) string {
 		return compact
 	}
 	return strings.TrimRightFunc(TruncateUTF8(compact, maxBytes), unicode.IsSpace)
+}
+
+func BoundedHeadTail(clean, marker string, maxBytes, minMargin, headBudget int) (string, bool) {
+	if len(clean) <= maxBytes {
+		return clean, false
+	}
+	if maxBytes <= len(marker)+minMargin {
+		end := FloorCharBoundary(clean, maxBytes)
+		return strings.TrimRightFunc(clean[:end], unicode.IsSpace), true
+	}
+	contentBudget := maxBytes - len(marker)
+	if headBudget < 0 {
+		headBudget = 0
+	} else if headBudget > contentBudget {
+		headBudget = contentBudget
+	}
+	tailBudget := contentBudget - headBudget
+	headEnd := FloorCharBoundary(clean, min(headBudget, len(clean)))
+	tailStart := CeilCharBoundary(clean, max(len(clean)-tailBudget, 0))
+	head := strings.TrimRightFunc(clean[:headEnd], unicode.IsSpace)
+	tail := strings.TrimLeftFunc(clean[tailStart:], unicode.IsSpace)
+	var out strings.Builder
+	out.Grow(len(head) + len(marker) + len(tail))
+	out.WriteString(head)
+	out.WriteString(marker)
+	out.WriteString(tail)
+	return out.String(), true
+}
+
+func SatAddU32(a, b uint32) uint32 {
+	if math.MaxUint32-a < b {
+		return math.MaxUint32
+	}
+	return a + b
+}
+
+func SatAddI64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
 }
 
 func AtomSearchText(value model.AtomValue) string {

@@ -30,7 +30,6 @@ import (
 	"evertrace/edge/wire"
 	"evertrace/hosts/adapter"
 	"evertrace/hosts/importer"
-	"evertrace/hosts/recovery"
 	"evertrace/storage/store"
 	"evertrace/storage/vector"
 )
@@ -439,7 +438,6 @@ func assertWebUICallbacksBlockedInMaintenance(t *testing.T, ctx context.Context,
 		{"TriggerDeepDream", func() error { _, err := d.TriggerDeepDream(ctx, model.NewRequestID(), nil); return err }},
 		{"QueueSessionImport", func() error { _, err := d.QueueSessionImport(ctx, model.NewRequestID().String(), sessID); return err }},
 		{"RevokeSessionAccess", func() error { _, err := d.RevokeSessionAccess(ctx, model.NewRequestID().String(), sessID); return err }},
-		{"RunRegisteredHostCanary", func() error { _, err := d.RunRegisteredHostCanary(ctx, "codex_installed", nil); return err }},
 	}
 	for _, chk := range checks {
 		assertMaintenanceModeErr(t, chk.name+suffix, chk.call())
@@ -451,8 +449,8 @@ func TestParseStartupArgsAndResolveConfigPath(t *testing.T) {
 	if err != nil || !args.Version {
 		t.Fatalf("ParseStartupArgs(--version) = %+v, %v", args, err)
 	}
-	args, err = ParseStartupArgs([]string{"--verify-journal", "--config", "/tmp/c.toml", "--browse-only", "--maintenance"})
-	if err != nil || args.ConfigPath != "/tmp/c.toml" || !args.VerifyJournal || !args.BrowseOnly || !args.Maintenance {
+	args, err = ParseStartupArgs([]string{"--config", "/tmp/c.toml", "--maintenance"})
+	if err != nil || args.ConfigPath != "/tmp/c.toml" || !args.Maintenance {
 		t.Fatalf("unexpected parsed args: %+v, %v", args, err)
 	}
 	for _, bad := range [][]string{
@@ -460,6 +458,8 @@ func TestParseStartupArgsAndResolveConfigPath(t *testing.T) {
 		{"--config"},
 		{"--config", ""},
 		{"--maintenance", "--maintenance"},
+		{"--browse-only"},
+		{"--verify-journal"},
 		{"--unknown"},
 	} {
 		if _, err := ParseStartupArgs(bad); err == nil {
@@ -569,39 +569,32 @@ func TestDaemonConfigReadWriteReloadAndPoll(t *testing.T) {
 	ctx := context.Background()
 	cli := dialTestIPC(t, d, ipc.ClientCLI, 2*time.Second)
 
-	readResp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
-	if err != nil || readResp.ConfigDocument == nil {
-		t.Fatalf("ConfigRead: resp=%+v err=%v", readResp, err)
+	doc, err := d.ConfigRead(ctx)
+	if err != nil || doc == nil {
+		t.Fatalf("ConfigRead: doc=%+v err=%v", doc, err)
 	}
-	doc := readResp.ConfigDocument
 	origHash := doc.ActiveHash
 
-	_, err = cli.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind:        ipc.CommandConfigWrite,
-		ConfigWrite: &ipc.ConfigWriteCommand{Source: doc.Source, ExpectedFileHash: strings.Repeat("0", 64)},
-	})
+	_, err = d.ConfigWriteOptimistic(ctx, model.NewRequestID().String(), doc.Source, strings.Repeat("0", 64), config.ReloadSourceWeb)
 	assertIPCErrorCode(t, err, model.ErrorConflict)
 
 	const testEndpoint = "https://circuit-test.invalid"
 	for i := 0; i < 4; i++ {
-		d.CircuitBreaker().RecordTransportFailure(testEndpoint)
+		d.circuit.RecordTransportFailure(testEndpoint)
 	}
-	if d.CircuitBreaker().CooldownRemaining(testEndpoint) <= 0 {
+	if d.circuit.CooldownRemaining(testEndpoint) <= 0 {
 		t.Fatalf("expected circuit breaker to be in cooldown before reload")
 	}
 
 	updatedSrc := renderTestConfig(env.dataDir, "debug", "\n[llm]\nmax_concurrency = 3\n")
-	writeResp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind:        ipc.CommandConfigWrite,
-		ConfigWrite: &ipc.ConfigWriteCommand{Source: updatedSrc, ExpectedFileHash: doc.FileHash},
-	})
-	if err != nil || writeResp.ConfigReload == nil || writeResp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+	writeResp, err := d.ConfigWriteOptimistic(ctx, model.NewRequestID().String(), updatedSrc, doc.FileHash, config.ReloadSourceWeb)
+	if err != nil || writeResp == nil || writeResp.Outcome != ipc.ConfigReloadApplied {
 		t.Fatalf("ConfigWrite: resp=%+v err=%v", writeResp, err)
 	}
-	if d.ConfigManager().Admit().HashHex() == origHash || d.CircuitBreaker().CooldownRemaining(testEndpoint) != 0 ||
-		d.Semaphore().Limit() != 3 || d.RuntimeSnapshot() == nil ||
+	if d.ConfigManager().Admit().HashHex() == origHash || d.circuit.CooldownRemaining(testEndpoint) != 0 ||
+		d.sem.Limit() != 3 || d.RuntimeSnapshot() == nil ||
 		d.RuntimeSnapshot().EffectiveConfigHash != d.ConfigManager().Admit().Hash() {
-		t.Fatalf("post-ConfigWrite state check failed (sem=%d)", d.Semaphore().Limit())
+		t.Fatalf("post-ConfigWrite state check failed (sem=%d)", d.sem.Limit())
 	}
 
 	restartSrc := renderTestConfig(filepath.Join(env.root, "d2"), "debug", "\n[llm]\nmax_concurrency = 3\n")
@@ -620,7 +613,7 @@ func TestDaemonConfigReadWriteReloadAndPoll(t *testing.T) {
 	beforePollHash := d.ConfigManager().Admit().HashHex()
 	mustWriteFile(t, env.configPath, renderTestConfig(env.dataDir, "warn", "\n[llm]\nmax_concurrency = 2\n"))
 	waitUntil(t, 2*time.Second, 25*time.Millisecond, "background config poll apply", func() bool {
-		return d.ConfigManager().Admit().HashHex() != beforePollHash && d.Semaphore().Limit() == 2
+		return d.ConfigManager().Admit().HashHex() != beforePollHash && d.sem.Limit() == 2
 	})
 }
 
@@ -841,82 +834,6 @@ func TestDaemonObserveSessionSourceAndImportAdmin(t *testing.T) {
 	}
 }
 
-func TestDaemonRecoveryBarrierRequestRecoveryAndStartupReconcile(t *testing.T) {
-	requireGit(t)
-
-	env := newTestDaemonEnv(t, "")
-	wtDir := filepath.Join(env.root, "repo-wt")
-	mustMkdirs(t, wtDir)
-	initDirtyGitRepo(t, wtDir, "hello.txt", "line1\nline2\n", "line1\nline2-modified\n", nil)
-
-	orphanBundleID := model.NewRecoveryBundleID()
-	orphanReqID := model.NewRecoveryCaptureRequestID()
-	repoID, wtID := model.NewRepositoryID(), model.NewWorktreeID()
-	{
-		st, err := store.OpenWriter(env.dataDir)
-		if err != nil {
-			t.Fatalf("pre-open store: %v", err)
-		}
-		nowUS := time.Now().UnixMicro()
-		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-			if err := admitTestWorktreeTx(t, tx, worktreeAdmission{repoID: repoID, wtID: wtID, dir: wtDir}, nowUS); err != nil {
-				return err
-			}
-			return tx.UpsertRecoveryBundle(store.RecoveryBundle{
-				BundleID: orphanBundleID.String(), RequestID: orphanReqID.String(),
-				RepositoryID: repoID.String(), WorktreeID: wtID.String(),
-				Status: string(recovery.StatusPending), CreatedAtUS: nowUS - 10_000_000, MetadataJSON: `{}`,
-			})
-		}); err != nil {
-			_ = st.Close()
-			t.Fatalf("seed repo/worktree/orphan: %v", err)
-		}
-		_ = st.Close()
-	}
-
-	d, _, _ := startTestDaemon(t, env, Options{RecoveryAdapterManifestID: "manifest-rec-test"})
-
-	var orphanStatus string
-	if err := d.Store().WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		b, err := rx.GetRecoveryBundle(orphanBundleID.String())
-		if err != nil {
-			return err
-		}
-		orphanStatus = b.Status
-		return nil
-	}); err != nil {
-		t.Fatalf("read orphan bundle: %v", err)
-	}
-	if orphanStatus != string(recovery.StatusTimedOut) {
-		t.Fatalf("orphan bundle status = %q, want timed_out", orphanStatus)
-	}
-
-	barReqID := model.NewRecoveryCaptureRequestID()
-	if err := d.Store().WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertRecoveryBundle(store.RecoveryBundle{
-			BundleID: model.NewRecoveryBundleID().String(), RequestID: barReqID.String(),
-			RepositoryID: repoID.String(), WorktreeID: wtID.String(),
-			Status: string(recovery.StatusPending), CreatedAtUS: time.Now().UnixMicro(),
-			MetadataJSON: `{"adapter_manifest_id":"manifest-rec-test","destructive_class":"git_reset_hard","command_digest":"cmd-1"}`,
-		})
-	}); err != nil {
-		t.Fatalf("seed pending barrier request: %v", err)
-	}
-
-	hook := dialTestIPC(t, d, ipc.ClientHook, 5*time.Second)
-	loc := ipc.RecoveryBarrierLocator{
-		SpoolRecordID: "spool-rec-1", RecoveryCaptureRequestID: barReqID, PendingRevisionID: model.NewRevisionID(),
-	}
-	term, err := hook.RequestRecoveryBarrier(context.Background(), loc)
-	if err != nil || !term.Validate() || term.Status != ipc.RecoveryRequestComplete || term.RecoveryBundleID == nil {
-		t.Fatalf("RequestRecoveryBarrier: term=%+v err=%v", term, err)
-	}
-	term2, err := hook.RequestRecoveryBarrier(context.Background(), loc)
-	if err != nil || term2.RecoveryBundleID == nil || *term2.RecoveryBundleID != *term.RecoveryBundleID {
-		t.Fatalf("RecoveryBarrier replay mismatch: %+v vs %+v, err=%v", term2, term, err)
-	}
-}
-
 func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T) {
 	env := newTestDaemonEnv(t, "\n[llm]\nenabled = false\n")
 	d, _, _ := startTestDaemon(t, env, Options{})
@@ -937,10 +854,9 @@ func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T
 	if _, err := wire.DecodeSnapshot(sanitizedBytes); err != nil {
 		t.Fatalf("decode sanitized snapshot: %v", err)
 	}
-	tamperedSnap := append([]byte(nil), rawSnap...)
-	tamperedSnap[len(tamperedSnap)-1] = 1
+	tamperedSnap := append(append([]byte(nil), rawSnap...), []byte(" extra")...)
 	if err := wire.ValidateSnapshotBytes(tamperedSnap); err == nil {
-		t.Fatal("expected ValidateSnapshotBytes to reject non-zero trailer byte")
+		t.Fatal("expected ValidateSnapshotBytes to reject trailing data")
 	}
 	if err := snapCopy.Publish(wire.SnapshotPath(d.DataDir())); err != nil {
 		t.Fatalf("publish live snap: %v", err)
@@ -983,14 +899,6 @@ func TestDaemonTriggerDeepDreamAndHumanGovernanceAndBackupSanitizer(t *testing.T
 	diag := readGov(ipc.HumanReadDiagnostics)
 	if diag.Diagnostics == nil || !diag.Diagnostics.Validate() || len(diag.RegisteredHosts) != 3 {
 		t.Fatalf("HumanGovernance Read(Diagnostics): %+v", diag)
-	}
-
-	canaryResp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{
-		Kind:                    ipc.CommandRunRegisteredHostCanary,
-		RunRegisteredHostCanary: &ipc.RunRegisteredHostCanaryCommand{HostID: "codex_installed"},
-	})
-	if err != nil || canaryResp.HostCanary == nil || canaryResp.HostCanary.Status != ipc.HostCanaryUnavailable {
-		t.Fatalf("RunRegisteredHostCanary(codex_installed): resp=%+v err=%v", canaryResp, err)
 	}
 
 	var backupReqID model.RequestID
@@ -1111,7 +1019,7 @@ func TestDaemonMaintenanceStartupAndRuntimeBarrier(t *testing.T) {
 	dMaint, _, _ := startTestDaemon(t, envMaint, Options{Maintenance: true})
 	cliM := dialTestIPC(t, dMaint, ipc.ClientCLI, 2*time.Second)
 	assertHealthMode(t, cliM, ipc.HealthModeMaintenance)
-	_, err := cliM.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
+	_, err := cliM.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
 	assertIPCErrorCode(t, err, model.ErrorMaintenanceMode)
 
 	envNorm := newTestDaemonEnv(t, "")
@@ -1124,7 +1032,7 @@ func TestDaemonMaintenanceStartupAndRuntimeBarrier(t *testing.T) {
 
 	cliN := dialTestIPC(t, dNorm, ipc.ClientCLI, 2*time.Second)
 	assertHealthMode(t, cliN, ipc.HealthModeMaintenance)
-	_, err = cliN.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
+	_, err = cliN.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
 	assertIPCErrorCode(t, err, model.ErrorMaintenanceMode)
 
 	webM := dialTestIPC(t, dNorm, ipc.ClientWeb, 2*time.Second)
@@ -1139,42 +1047,13 @@ func TestDaemonMaintenanceStartupAndRuntimeBarrier(t *testing.T) {
 	assertHealthMode(t, cliN, ipc.HealthModeNormal)
 }
 
-func TestDaemonBrowseOnlyVerifyJournalAndZeroGoroutineLeak(t *testing.T) {
-	envBrowse := newTestDaemonEnv(t, "")
-	dBrowse, _, _ := startTestDaemon(t, envBrowse, Options{BrowseOnly: true, VerifyJournal: true})
-	if !dBrowse.Scheduler().Paused() {
-		t.Fatalf("expected scheduler paused in --browse-only mode")
+func TestDaemonPausedAndZeroGoroutineLeak(t *testing.T) {
+	envPaused := newTestDaemonEnv(t, "")
+	dPaused, _, _ := startTestDaemon(t, envPaused, Options{Paused: true})
+	if !dPaused.scheduler.Paused() {
+		t.Fatalf("expected scheduler paused in Paused mode")
 	}
-	assertHealthMode(t, dialTestIPC(t, dBrowse, ipc.ClientCLI, 2*time.Second), ipc.HealthModeNormal)
-
-	envCorrupt := newTestDaemonEnv(t, "")
-	{
-		st, err := store.OpenWriter(envCorrupt.dataDir)
-		if err != nil {
-			t.Fatalf("open corrupt fixture store: %v", err)
-		}
-		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-			if _, err := tx.UpsertSearchDoc(store.SearchDoc{
-				DocID: "doc-parity-1", RowVariant: "object",
-				InstructionAuthority: string(model.InstructionAuthorityNone),
-				TimeDomain:           "none", RetrievalCompleteness: "complete", Text: "parity test document",
-			}); err != nil {
-				return err
-			}
-			return tx.Conn().Exec(`DELETE FROM search_fts`)
-		}); err != nil {
-			_ = st.Close()
-			t.Fatalf("corrupt FTS parity: %v", err)
-		}
-		_ = st.Close()
-	}
-	if dBad, err := Open(context.Background(), Options{
-		ConfigPath: envCorrupt.configPath, VerifyJournal: true,
-		BuildVersion: testBuildVersion, LookupEnv: envCorrupt.lookupEnv, SignalCh: make(chan os.Signal, 1),
-	}); err == nil {
-		dBad.Close()
-		t.Fatalf("expected --verify-journal to reject broken FTS5 parity")
-	}
+	assertHealthMode(t, dialTestIPC(t, dPaused, ipc.ClientCLI, 2*time.Second), ipc.HealthModeNormal)
 
 	runtime.GC()
 	time.Sleep(50 * time.Millisecond)
@@ -1343,15 +1222,14 @@ func TestDaemonDynamicLogLevelAndDedupedConfigWatchRejection(t *testing.T) {
 	cli := dialTestIPC(t, d, ipc.ClientCLI, 2*time.Second)
 
 	for _, level := range []string{"error", "info", "error"} {
-		readResp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
-		if err != nil || readResp.ConfigDocument == nil {
-			t.Fatalf("ConfigRead (%s): resp=%+v err=%v", level, readResp, err)
+		doc, err := d.ConfigRead(ctx)
+		if err != nil || doc == nil {
+			t.Fatalf("ConfigRead (%s): doc=%+v err=%v", level, doc, err)
 		}
-		writeResp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{
-			Kind:        ipc.CommandConfigWrite,
-			ConfigWrite: &ipc.ConfigWriteCommand{Source: renderTestConfig(env.dataDir, level, ""), ExpectedFileHash: readResp.ConfigDocument.FileHash},
-		})
-		if err != nil || writeResp.ConfigReload == nil || writeResp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+		writeResp, err := d.ConfigWriteOptimistic(
+			ctx, model.NewRequestID().String(), renderTestConfig(env.dataDir, level, ""), doc.FileHash, config.ReloadSourceWeb,
+		)
+		if err != nil || writeResp == nil || writeResp.Outcome != ipc.ConfigReloadApplied {
 			t.Fatalf("ConfigWrite (%s): resp=%+v err=%v", level, writeResp, err)
 		}
 	}
@@ -1407,7 +1285,7 @@ func TestDaemonDynamicLogLevelAndDedupedConfigWatchRejection(t *testing.T) {
 
 func TestDaemonConcurrentConfigReloadBackupCreateAndHealth(t *testing.T) {
 	env := newTestDaemonEnv(t, "")
-	d, _, _ := startTestDaemon(t, env, Options{BrowseOnly: true, ConfigPollInterval: time.Hour})
+	d, _, _ := startTestDaemon(t, env, Options{Paused: true, ConfigPollInterval: time.Hour})
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -1500,7 +1378,7 @@ func TestDaemonMaintenanceModeBlocksConfigWatchAndWebUICallbacks(t *testing.T) {
 
 	ctx := context.Background()
 	origHash := d.ConfigManager().Admit().HashHex()
-	origSemLimit := d.Semaphore().Limit()
+	origSemLimit := d.sem.Limit()
 	snapPath := wire.SnapshotPath(d.DataDir())
 	origSnap := captureSnapState(t, snapPath)
 	origMetaHash, origCurJSON, origLastAuditJSON, origAuditCount := readConfigAuditState(t, d.Store())
@@ -1512,7 +1390,7 @@ func TestDaemonMaintenanceModeBlocksConfigWatchAndWebUICallbacks(t *testing.T) {
 	if res, skipped, wErr := d.watchConfigOnce(ctx); !skipped || res != nil || wErr != nil {
 		t.Fatalf("watchConfigOnce in --maintenance = (%+v, skipped=%v, err=%v), want (nil, true, nil)", res, skipped, wErr)
 	}
-	if d.ConfigManager().Admit().HashHex() != origHash || d.Semaphore().Limit() != origSemLimit {
+	if d.ConfigManager().Admit().HashHex() != origHash || d.sem.Limit() != origSemLimit {
 		t.Fatalf("config/semaphore mutated in --maintenance")
 	}
 	assertSnapUnchanged(t, snapPath, origSnap, "in --maintenance mode")
@@ -1536,7 +1414,7 @@ func TestDaemonMaintenanceModeBlocksConfigWatchAndWebUICallbacks(t *testing.T) {
 
 func TestDaemonMaintenanceBarrierBlocksWatchOnceAndWebUICallbacksUnderRace(t *testing.T) {
 	env := newTestDaemonEnv(t, "\n[llm]\nenabled = false\n")
-	d, _, _ := startTestDaemon(t, env, Options{BrowseOnly: true, ConfigPollInterval: 20 * time.Millisecond})
+	d, _, _ := startTestDaemon(t, env, Options{Paused: true, ConfigPollInterval: 20 * time.Millisecond})
 
 	ctx := context.Background()
 	releaseBarrier := startMaintenanceBarrierHold(t, d)
@@ -1565,7 +1443,7 @@ func TestDaemonMaintenanceBarrierBlocksWatchOnceAndWebUICallbacksUnderRace(t *te
 
 	releaseBarrier()
 	waitUntil(t, 2*time.Second, 20*time.Millisecond, "deferred config apply after MaintenanceBarrier release", func() bool {
-		return d.ConfigManager().Admit().HashHex() != origHash && d.Semaphore().Limit() == 6
+		return d.ConfigManager().Admit().HashHex() != origHash && d.sem.Limit() == 6
 	})
 
 	stressCtx, cancelStress := context.WithTimeout(ctx, 10*time.Second)
@@ -1606,8 +1484,6 @@ func TestDaemonMaintenanceBarrierBlocksWatchOnceAndWebUICallbacksUnderRace(t *te
 	spawn(func() error {
 		defer stopW.Store(true)
 		hooks := scheduler.MaintenanceHooks{
-			QuiesceRecovery:         d.quiesceRecoveryForMaintenance,
-			ResumeRecovery:          d.resumeRecoveryAfterMaintenance,
 			SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
 			ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
 		}
@@ -1681,9 +1557,6 @@ func TestDaemonMaintenanceBarrierBlocksWatchOnceAndWebUICallbacksUnderRace(t *te
 			if _, err := d.RevokeSessionAccess(stressCtx, model.NewRequestID().String(), "sess-race-1"); !isAllowedStressErr(err, false) {
 				return fmt.Errorf("RevokeSessionAccess %d: %w", i, err)
 			}
-			if _, err := d.RunRegisteredHostCanary(stressCtx, "codex_installed", nil); !isAllowedStressErr(err, false) {
-				return fmt.Errorf("RunRegisteredHostCanary %d: %w", i, err)
-			}
 			time.Sleep(2 * time.Millisecond)
 		}
 		return nil
@@ -1730,11 +1603,11 @@ func TestDaemonConfigIdempotencyValidationAndConflict(t *testing.T) {
 
 	readDoc := func() *ipc.ConfigDocumentResponse {
 		t.Helper()
-		resp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
-		if err != nil || resp.ConfigDocument == nil {
-			t.Fatalf("ConfigRead: resp=%+v err=%v", resp, err)
+		doc, err := d.ConfigRead(ctx)
+		if err != nil || doc == nil {
+			t.Fatalf("ConfigRead: doc=%+v err=%v", doc, err)
 		}
-		return resp.ConfigDocument
+		return doc
 	}
 	origFileHash := readDoc().FileHash
 
@@ -1742,14 +1615,11 @@ func TestDaemonConfigIdempotencyValidationAndConflict(t *testing.T) {
 	srcB := renderTestConfig(env.dataDir, "warn", "\n[llm]\nmax_concurrency = 4\n")
 
 	writeReqID := model.NewRequestID()
-	writeResp, err := cli.Call(ctx, writeReqID, ipc.Command{
-		Kind:        ipc.CommandConfigWrite,
-		ConfigWrite: &ipc.ConfigWriteCommand{Source: srcA, ExpectedFileHash: origFileHash},
-	})
-	if err != nil || writeResp.ConfigReload == nil || writeResp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
+	writeResp, err := d.ConfigWriteOptimistic(ctx, writeReqID.String(), srcA, origFileHash, config.ReloadSourceWeb)
+	if err != nil || writeResp == nil || writeResp.Outcome != ipc.ConfigReloadApplied {
 		t.Fatalf("initial ConfigWrite: resp=%+v err=%v", writeResp, err)
 	}
-	appliedHash := writeResp.ConfigReload.ActiveHash
+	appliedHash := writeResp.ActiveHash
 
 	var storedAction string
 	var storedPayload persistedConfigReloadPayload
@@ -1775,12 +1645,9 @@ func TestDaemonConfigIdempotencyValidationAndConflict(t *testing.T) {
 		t.Fatalf("unexpected persisted config_write audit: action=%q payload=%+v", storedAction, storedPayload)
 	}
 
-	replayResp, err := cli.Call(ctx, writeReqID, ipc.Command{
-		Kind:        ipc.CommandConfigWrite,
-		ConfigWrite: &ipc.ConfigWriteCommand{Source: srcA, ExpectedFileHash: origFileHash},
-	})
-	if err != nil || replayResp.ConfigReload == nil ||
-		replayResp.ConfigReload.Outcome != ipc.ConfigReloadApplied || replayResp.ConfigReload.ActiveHash != appliedHash {
+	replayResp, err := d.ConfigWriteOptimistic(ctx, writeReqID.String(), srcA, origFileHash, config.ReloadSourceWeb)
+	if err != nil || replayResp == nil ||
+		replayResp.Outcome != ipc.ConfigReloadApplied || replayResp.ActiveHash != appliedHash {
 		t.Fatalf("identical ConfigWrite replay mismatch: resp=%+v err=%v", replayResp, err)
 	}
 
@@ -1828,30 +1695,37 @@ func TestDaemonConfigIdempotencyValidationAndConflict(t *testing.T) {
 	otherActionReqID := model.NewRequestID()
 	insertAudit("audit:other-subsystem-reqid", otherActionReqID, "trigger_deep_dream", "deep_dream", "global", `{"status":"queued"}`)
 
-	writeCmd := func(src, hash string) ipc.Command {
-		return ipc.Command{Kind: ipc.CommandConfigWrite, ConfigWrite: &ipc.ConfigWriteCommand{Source: src, ExpectedFileHash: hash}}
+	writeCall := func(reqID model.RequestID, src, hash string) func() error {
+		return func() error {
+			_, err := d.ConfigWriteOptimistic(ctx, reqID.String(), src, hash, config.ReloadSourceWeb)
+			return err
+		}
+	}
+	reloadCall := func(reqID model.RequestID) func() error {
+		return func() error {
+			_, err := cli.Call(ctx, reqID, ipc.Command{Kind: ipc.CommandConfigReload})
+			return err
+		}
 	}
 	for _, tc := range []struct {
-		name  string
-		reqID model.RequestID
-		cmd   ipc.Command
-		want  model.ErrorCode
+		name string
+		call func() error
+		want model.ErrorCode
 	}{
-		{"invalid_toml_reusing_write_id", writeReqID, writeCmd("broken = [", strings.Repeat("0", 64)), model.ErrorInvalidInput},
-		{"bad_hash_reusing_write_id", writeReqID, writeCmd(srcA, "not-a-hex64-digest"), model.ErrorInvalidInput},
-		{"diff_body_reusing_write_id", writeReqID, writeCmd(srcB, origFileHash), model.ErrorConflict},
-		{"zero_hash_reusing_write_id", writeReqID, writeCmd(srcA, strings.Repeat("0", 64)), model.ErrorConflict},
-		{"new_hash_reusing_write_id", writeReqID, writeCmd(srcA, afterFileHash), model.ErrorConflict},
-		{"reload_reusing_write_id", writeReqID, ipc.Command{Kind: ipc.CommandConfigReload}, model.ErrorConflict},
-		{"write_reusing_reload_id", reloadReqID, writeCmd(srcB, afterFileHash), model.ErrorConflict},
-		{"invalid_write_reusing_reload_id", reloadReqID, writeCmd("broken = [", afterFileHash), model.ErrorInvalidInput},
-		{"write_reusing_legacy_reload_id", legacyReqID, writeCmd(srcB, afterFileHash), model.ErrorConflict},
-		{"write_reusing_other_action_id", otherActionReqID, writeCmd(srcB, afterFileHash), model.ErrorConflict},
-		{"reload_reusing_other_action_id", otherActionReqID, ipc.Command{Kind: ipc.CommandConfigReload}, model.ErrorConflict},
+		{"invalid_toml_reusing_write_id", writeCall(writeReqID, "broken = [", strings.Repeat("0", 64)), model.ErrorInvalidInput},
+		{"bad_hash_reusing_write_id", writeCall(writeReqID, srcA, "not-a-hex64-digest"), model.ErrorInvalidInput},
+		{"diff_body_reusing_write_id", writeCall(writeReqID, srcB, origFileHash), model.ErrorConflict},
+		{"zero_hash_reusing_write_id", writeCall(writeReqID, srcA, strings.Repeat("0", 64)), model.ErrorConflict},
+		{"new_hash_reusing_write_id", writeCall(writeReqID, srcA, afterFileHash), model.ErrorConflict},
+		{"reload_reusing_write_id", reloadCall(writeReqID), model.ErrorConflict},
+		{"write_reusing_reload_id", writeCall(reloadReqID, srcB, afterFileHash), model.ErrorConflict},
+		{"invalid_write_reusing_reload_id", writeCall(reloadReqID, "broken = [", afterFileHash), model.ErrorInvalidInput},
+		{"write_reusing_legacy_reload_id", writeCall(legacyReqID, srcB, afterFileHash), model.ErrorConflict},
+		{"write_reusing_other_action_id", writeCall(otherActionReqID, srcB, afterFileHash), model.ErrorConflict},
+		{"reload_reusing_other_action_id", reloadCall(otherActionReqID), model.ErrorConflict},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := cli.Call(ctx, tc.reqID, tc.cmd)
-			assertIPCErrorCode(t, err, tc.want)
+			assertIPCErrorCode(t, tc.call(), tc.want)
 		})
 	}
 
@@ -1861,115 +1735,6 @@ func TestDaemonConfigIdempotencyValidationAndConflict(t *testing.T) {
 	}
 	if d.ConfigManager().Admit().Hash() != appliedHash {
 		t.Fatalf("active config hash mutated after rejected/conflicting requests")
-	}
-}
-
-func TestDaemonHotReloadRecoveryBudget(t *testing.T) {
-	ctx := context.Background()
-	const (
-		recManifest = "manifest-rec-reload-v1"
-		mib         = uint64(1 << 20)
-		mibInt64    = int64(1 << 20)
-	)
-	env := newTestDaemonEnv(t, "")
-	d, _, _ := startTestDaemon(t, env, Options{RecoveryAdapterManifestID: recManifest, ConfigPollInterval: time.Hour})
-
-	startupSnap := d.RuntimeSnapshot()
-	if startupSnap == nil || startupSnap.RecoveryPreflightTimeoutMs != 10_000 || startupSnap.RecoveryMaxBundleBytes != 256*mib {
-		t.Fatalf("unexpected startup RuntimeSnapshot: %+v", startupSnap)
-	}
-	cli := dialTestIPC(t, d, ipc.ClientCLI, 2*time.Second)
-
-	assertSnapAndBudget := func(label string, wantTimeoutMs uint32, wantBundleMiB, wantFileMiB, wantTotalMiB uint64, wantHash [32]byte) {
-		t.Helper()
-		diskSnap, err := wire.LoadRuntimeSnapshot(wire.SnapshotPath(env.dataDir))
-		if err != nil {
-			t.Fatalf("%s: LoadRuntimeSnapshot: %v", label, err)
-		}
-		for name, s := range map[string]*wire.RuntimeSnapshot{"disk": diskSnap, "memory": d.RuntimeSnapshot()} {
-			if s == nil || s.RecoveryGate != wire.RecoveryGateActive || s.RecoveryAdapterManifestID != recManifest ||
-				s.RecoveryPreflightTimeoutMs != wantTimeoutMs || s.RecoveryMaxBundleBytes != wantBundleMiB*mib ||
-				s.RecoveryMaxUntrackedFileBytes != wantFileMiB*mib || s.RecoveryMaxUntrackedTotalBytes != wantTotalMiB*mib ||
-				s.EffectiveConfigHash != wantHash {
-				t.Fatalf("%s (%s): snapshot mismatch: %+v", label, name, s)
-			}
-		}
-		wantBudget := recovery.CaptureBudget{
-			MaxBundleBytes: int64(wantBundleMiB) * mibInt64, MaxUntrackedFileBytes: int64(wantFileMiB) * mibInt64,
-			MaxUntrackedTotalBytes: int64(wantTotalMiB) * mibInt64, MaxUntrackedFiles: recovery.MaxUntrackedFiles,
-			Timeout: time.Duration(wantTimeoutMs) * time.Millisecond,
-		}
-		if gotBudget := d.recoverySvc.Budget(); gotBudget != wantBudget {
-			t.Fatalf("%s: recoverySvc.Budget() = %+v, want %+v", label, gotBudget, wantBudget)
-		}
-	}
-
-	recCfg := func(timeout string, bundle, file, total int) string {
-		return renderTestConfig(env.dataDir, "info", fmt.Sprintf(
-			"\n[recovery]\ncapture_timeout = %q\nmax_bundle_mib = %d\nmax_untracked_file_mib = %d\nmax_untracked_total_mib = %d\n",
-			timeout, bundle, file, total,
-		))
-	}
-	cfgFileGtTotal := recCfg("3s", 64, 32, 16)
-	cfgNormal := recCfg("5s", 128, 8, 64)
-
-	applyReload := func(label, src string) [32]byte {
-		t.Helper()
-		mustWriteFile(t, env.configPath, src)
-		resp, err := cli.Call(ctx, model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigReload})
-		if err != nil || resp.ConfigReload == nil || resp.ConfigReload.Outcome != ipc.ConfigReloadApplied {
-			t.Fatalf("ConfigReload (%s): resp=%+v err=%v", label, resp, err)
-		}
-		return d.ConfigManager().Admit().Hash()
-	}
-
-	hotHash := applyReload("file>total", cfgFileGtTotal)
-	assertSnapAndBudget("after file>total hot-reload", 3_000, 64, 16, 16, hotHash)
-
-	if err := d.recoverySvc.SetBudget(recovery.CaptureBudget{}); !errors.Is(err, recovery.ErrInvalidInput) {
-		t.Fatalf("SetBudget(zero) err = %v, want ErrInvalidInput", err)
-	}
-	assertSnapAndBudget("after rejected SetBudget", 3_000, 64, 16, 16, hotHash)
-
-	hotHash2 := applyReload("normal", cfgNormal)
-	assertSnapAndBudget("after normal hot-reload", 5_000, 128, 8, 64, hotHash2)
-
-	var wg sync.WaitGroup
-	errCh := make(chan error, 2)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 6; i++ {
-			src := cfgFileGtTotal
-			if i%2 == 1 {
-				src = cfgNormal
-			}
-			atomicWriteFile(t, env.configPath, []byte(src))
-			if _, err := d.ConfigReload(ctx, model.NewRequestID().String(), config.ReloadSourceCli); err != nil {
-				errCh <- err
-				return
-			}
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for i := 0; i < 40; i++ {
-			if b := d.recoverySvc.Budget(); b.Timeout != 3*time.Second && b.Timeout != 5*time.Second {
-				errCh <- fmt.Errorf("unexpected fallback budget timeout: %+v", b)
-				return
-			}
-			if s := d.RuntimeSnapshot(); s != nil && s.RecoveryPreflightTimeoutMs != 3_000 && s.RecoveryPreflightTimeoutMs != 5_000 {
-				errCh <- fmt.Errorf("unexpected snapshot timeoutMs=%d", s.RecoveryPreflightTimeoutMs)
-				return
-			}
-		}
-	}()
-	wg.Wait()
-	close(errCh)
-	for err := range errCh {
-		if err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 
@@ -2050,7 +1815,7 @@ func TestDaemonPeriodicVectorIdleEvictionAndCanaryTildeAndPeerCwd(t *testing.T) 
 	}
 
 	env := newTestDaemonEnv(t, "\n[llm]\nenabled = false\n")
-	d, _, _ := startTestDaemon(t, env, Options{BrowseOnly: true, Clock: clk, ConfigPollInterval: 20 * time.Millisecond})
+	d, _, _ := startTestDaemon(t, env, Options{Paused: true, Clock: clk, ConfigPollInterval: 20 * time.Millisecond})
 
 	ctx := context.Background()
 	if err := d.Store().WithWriteTx(ctx, func(tx *store.Tx) error {
@@ -2100,24 +1865,14 @@ func TestDaemonPeriodicVectorIdleEvictionAndCanaryTildeAndPeerCwd(t *testing.T) 
 			return "", false
 		}
 	}
-	canary := newHostCanaryService(env.dataDir, env.configPath, tildeEnv, d.adapters, d.bindings)
+	reg := newHostRegistry(env.dataDir, env.configPath, tildeEnv, d.adapters)
 	var foundPiRoot bool
-	for _, r := range canary.CatalogRoots() {
+	for _, r := range reg.CatalogRoots() {
 		if r.HostKind == adapter.HostPi && r.RootPath == customPiSessions {
 			foundPiRoot = true
 		}
 	}
 	if !foundPiRoot {
-		t.Fatalf("expected HostCanaryService to expand PI_CODING_AGENT_DIR=~/custom-pi; roots=%+v", canary.CatalogRoots())
-	}
-
-	if _, err := readVerifiedPeerCwd(&ipc.PeerCredentials{PID: 999_999_999, UID: uint32(os.Geteuid())}); err == nil {
-		t.Fatal("expected readVerifiedPeerCwd to fail closed for nonexistent PID")
-	}
-	if _, err := readVerifiedPeerCwd(&ipc.PeerCredentials{PID: int32(os.Getpid()), UID: uint32(os.Geteuid()) + 1}); err == nil {
-		t.Fatal("expected readVerifiedPeerCwd to fail closed for mismatched UID")
-	}
-	if cwd, err := readVerifiedPeerCwd(&ipc.PeerCredentials{PID: int32(os.Getpid()), UID: uint32(os.Geteuid())}); err != nil || cwd == "" {
-		t.Fatalf("expected readVerifiedPeerCwd to succeed for self PID, got (%q, %v)", cwd, err)
+		t.Fatalf("expected HostRegistry to expand PI_CODING_AGENT_DIR=~/custom-pi; roots=%+v", reg.CatalogRoots())
 	}
 }

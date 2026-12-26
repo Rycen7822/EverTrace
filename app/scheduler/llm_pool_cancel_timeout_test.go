@@ -688,7 +688,7 @@ func seedSegmentationFixtureJob(t *testing.T, st *store.Store, cfg config.Config
 		t.Fatalf("seed segmentation fixture: %v", err)
 	}
 
-	jobs, err := segment.PlanJobs(context.Background(), st, nil, cfg, nil, cfgHash, nowUS, 4, true, nil)
+	jobs, err := segment.PlanJobs(context.Background(), st, cfg, nil, cfgHash, nowUS, 4, true)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("segment.PlanJobs: len=%d err=%v", len(jobs), err)
 	}

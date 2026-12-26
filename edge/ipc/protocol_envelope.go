@@ -247,5 +247,5 @@ func unmarshalStrictPtr[T any](body json.RawMessage) (*T, error) {
 }
 
 func validWireRef(v string) bool {
-	return len(v) > 0 && len(v) <= 512 && !hasControlChars(v)
+	return len(v) > 0 && len(v) <= 512 && !codec.HasControlRune(v)
 }

@@ -25,7 +25,6 @@ const (
 	opsMaxPageLimit             = 64
 
 	opsJobKindPhysicalNormalization = "physical_normalization"
-	opsJobKindCapabilityInventory   = "capability_inventory_v1"
 	opsJobKindBackupCreate          = "quiesced_backup_create_v1"
 	opsJobKindBackupVerify          = "quiesced_backup_verify_v1"
 	opsJobKindBackupAlgorithm       = "quiesced_backup_v1"
@@ -44,7 +43,6 @@ type Options struct {
 	ReadAuthority    *repo.ReadAuthority
 	SchedulerPaused  bool
 	RegisteredHosts  []ipc.RegisteredHostInfo
-	HostCanary       *ipc.HostCanaryDiagnostic
 	SearchBackend    SearchBackend
 	RerankFunc       RerankFunc
 	CASReader        ExportCASReader
@@ -63,7 +61,6 @@ type Service struct {
 	authority        *repo.ReadAuthority
 	schedulerPaused  bool
 	registeredHosts  []ipc.RegisteredHostInfo
-	hostCanary       *ipc.HostCanaryDiagnostic
 	searchBackend    SearchBackend
 	defaultSearch    SearchBackend
 	rerankFunc       RerankFunc
@@ -90,11 +87,6 @@ func NewService(st *store.Store, opts Options) (*Service, error) {
 	if len(opts.RegisteredHosts) > 0 {
 		hosts = append([]ipc.RegisteredHostInfo(nil), opts.RegisteredHosts...)
 	}
-	var canary *ipc.HostCanaryDiagnostic
-	if opts.HostCanary != nil {
-		cp := *opts.HostCanary
-		canary = &cp
-	}
 	svc := &Service{
 		store:            st,
 		clock:            clk,
@@ -104,7 +96,6 @@ func NewService(st *store.Store, opts Options) (*Service, error) {
 		authority:        opts.ReadAuthority,
 		schedulerPaused:  opts.SchedulerPaused,
 		registeredHosts:  hosts,
-		hostCanary:       canary,
 		searchBackend:    opts.SearchBackend,
 		rerankFunc:       opts.RerankFunc,
 		casReader:        opts.CASReader,
@@ -148,17 +139,6 @@ func (s *Service) SetRuntimeSnapshot(snap *wire.RuntimeSnapshot) {
 func (s *Service) SetSchedulerPaused(paused bool) {
 	s.mu.Lock()
 	s.schedulerPaused = paused
-	s.mu.Unlock()
-}
-
-func (s *Service) SetHostCanary(diag *ipc.HostCanaryDiagnostic) {
-	s.mu.Lock()
-	if diag == nil {
-		s.hostCanary = nil
-	} else {
-		cp := *diag
-		s.hostCanary = &cp
-	}
 	s.mu.Unlock()
 }
 
@@ -266,16 +246,6 @@ func (s *Service) snapshotRegisteredHosts() []ipc.RegisteredHostInfo {
 		return []ipc.RegisteredHostInfo{}
 	}
 	return append([]ipc.RegisteredHostInfo(nil), s.registeredHosts...)
-}
-
-func (s *Service) snapshotHostCanary() *ipc.HostCanaryDiagnostic {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if s.hostCanary == nil {
-		return nil
-	}
-	cp := *s.hostCanary
-	return &cp
 }
 
 func (s *Service) effectiveAuthority() *repo.ReadAuthority {
@@ -415,16 +385,10 @@ func (a *opsStoreGateAdapter) LoadRepositoryGateState(
 					Inode:  uint64(r.CommonDirIno),
 				},
 			}
-			if r.TrustRevoked || r.RevalidatedInventoryID != nil {
-				cs := &repo.RepositoryCapabilityState{
-					TrustRevoked: r.TrustRevoked,
+			if r.TrustRevoked {
+				inst.CapabilityState = &repo.RepositoryCapabilityState{
+					TrustRevoked: true,
 				}
-				if r.RevalidatedInventoryID != nil {
-					if jid, parseErr := model.ParseJobID(*r.RevalidatedInventoryID); parseErr == nil {
-						cs.RevalidatedInventoryRef = &jid
-					}
-				}
-				inst.CapabilityState = cs
 			}
 			out[id] = repo.RepositoryGateState{
 				Repository: inst,

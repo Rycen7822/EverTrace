@@ -57,7 +57,6 @@ type testHarness struct {
 	catalog    *CatalogService
 	worker     *ImportWorker
 	admin      *Admin
-	inventory  *InventoryService
 	clockMu    sync.Mutex
 	now        time.Time
 	rootsMu    sync.Mutex
@@ -165,7 +164,6 @@ func newTestHarness(t *testing.T) *testHarness {
 	h.catalog = NewCatalogService(h.deps)
 	h.worker = NewImportWorker(h.deps)
 	h.admin = NewAdmin(h.deps)
-	h.inventory = NewInventoryService(h.deps)
 	return h
 }
 
@@ -1199,149 +1197,6 @@ func TestCatalogRefreshSameUnseenGitRepoDeduplicatesRepositoryAndQueueImportSucc
 		return nil
 	}); err != nil {
 		t.Fatalf("verify imported sessions: %v", err)
-	}
-}
-
-func TestPiInventoryScanQuantumDiscoversTrustedSubdirSkillsAndShortCircuitsUntrusted(t *testing.T) {
-	h := newTestHarness(t)
-	ctx := context.Background()
-
-	repoDir := filepath.Join(h.homeDir, "pi-inv-repo")
-	trustedSub := filepath.Join(repoDir, "trusted-sub")
-	untrustedSub := filepath.Join(repoDir, "untrusted-sub")
-	for _, d := range []string{repoDir, trustedSub, untrustedSub} {
-		if err := os.MkdirAll(d, 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", d, err)
-		}
-	}
-	runGitCmd(t, repoDir, "init")
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("pi inv\n"), 0o600); err != nil {
-		t.Fatalf("write README: %v", err)
-	}
-	runGitCmd(t, repoDir, "add", "README.md")
-	runGitCmd(t, repoDir, "commit", "-m", "initial")
-
-	trustJSON, err := json.Marshal(map[string]any{
-		repoDir:      true,
-		untrustedSub: false,
-	})
-	if err != nil {
-		t.Fatalf("marshal trust.json: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(h.piAgentDir, "trust.json"), trustJSON, 0o600); err != nil {
-		t.Fatalf("write trust.json: %v", err)
-	}
-
-	secret := "sk_prod_pi_inventory_secret_888999000"
-	skillPath := filepath.Join(trustedSub, ".pi", "skills", "deploy", "SKILL.md")
-	promptPath := filepath.Join(trustedSub, ".pi", "prompts", "release.md")
-	extPath := filepath.Join(trustedSub, ".pi", "extensions", "lint", "index.ts")
-	managedExtPath := filepath.Join(h.piAgentDir, "extensions", "evertrace", "index.ts")
-	for _, f := range []struct {
-		path string
-		body string
-	}{
-		{skillPath, "---\nname: deploy\ndescription: \"Deploy using token=" + secret + " safely\"\n---\nRun deploy.\n"},
-		{promptPath, "Release checklist.\n"},
-		{extPath, "export default function lint() {}\n"},
-		{managedExtPath, "export default function evertrace() {}\n"},
-		{filepath.Join(untrustedSub, ".pi", "settings.json"), "{invalid"},
-		{filepath.Join(untrustedSub, ".pi", "skills", "blocked", "SKILL.md"), "---\nname: blocked\ndescription: blocked\n---\n"},
-	} {
-		if err := os.MkdirAll(filepath.Dir(f.path), 0o700); err != nil {
-			t.Fatalf("mkdir %s: %v", filepath.Dir(f.path), err)
-		}
-		if err := os.WriteFile(f.path, []byte(f.body), 0o600); err != nil {
-			t.Fatalf("write %s: %v", f.path, err)
-		}
-	}
-
-	repoID := model.NewRepositoryID().String()
-	wtID := model.NewWorktreeID().String()
-
-	res, err := h.inventory.ScanQuantum(ctx, InventoryScanReq{
-		HostKind:      adapter.HostPi,
-		RepositoryID:  repoID,
-		WorktreeID:    wtID,
-		WorktreeRoot:  repoDir,
-		Cwd:           trustedSub,
-		HomeDir:       h.homeDir,
-		HostConfigDir: h.piAgentDir,
-		TrustEvidence: model.TrustEvidence{State: model.TrustTrusted},
-	})
-	if err != nil {
-		t.Fatalf("ScanQuantum(HostPi trustedSub) failed: %v", err)
-	}
-	if !res.SelectionsObserved {
-		t.Fatalf("expected SelectionsObserved=true for trustedSub")
-	}
-
-	var foundSkill *CapabilitySignature
-	var foundPrompt, foundExt bool
-	for i := range res.Signatures {
-		sig := &res.Signatures[i]
-		if sig.SourcePath == managedExtPath {
-			t.Fatalf("managed evertrace extension must NOT appear in signatures: %+v", sig)
-		}
-		switch {
-		case sig.AssetKind == adapter.AssetKindSkill && sig.SourcePath == skillPath:
-			foundSkill = sig
-		case sig.AssetKind == adapter.AssetKindPrompt && sig.SourcePath == promptPath:
-			foundPrompt = true
-		case sig.AssetKind == adapter.AssetKindExtension && sig.SourcePath == extPath:
-			foundExt = true
-		}
-	}
-	if foundSkill == nil {
-		t.Fatalf("expected Pi skill signature for %s, got %+v", skillPath, res.Signatures)
-	}
-	if foundSkill.Scope != "cwd" || foundSkill.AuthoredName != "deploy" {
-		t.Fatalf("unexpected Pi skill signature fields: %+v", foundSkill)
-	}
-	if strings.Contains(foundSkill.AuthoredDescription, secret) ||
-		!strings.Contains(foundSkill.AuthoredDescription, "[REDACTED]") ||
-		foundSkill.RedactedSpans == 0 {
-		t.Fatalf("expected secret redacted before frontmatter parse, got %+v", foundSkill)
-	}
-	if !foundPrompt || !foundExt {
-		t.Fatalf("expected Pi prompt & extension signatures, got prompt=%v ext=%v (sigs=%+v)", foundPrompt, foundExt, res.Signatures)
-	}
-
-	if cur, err := h.inventory.IsSnapshotCurrent(ctx, res.SnapshotID); err != nil || !cur {
-		t.Fatalf("expected Pi snapshot current immediately, got (%v, %v)", cur, err)
-	}
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("updated\n"), 0o600); err != nil {
-		t.Fatalf("update README: %v", err)
-	}
-	runGitCmd(t, repoDir, "add", "README.md")
-	runGitCmd(t, repoDir, "commit", "-m", "second commit")
-	if cur, err := h.inventory.IsSnapshotCurrent(ctx, res.SnapshotID); err != nil || !cur {
-		t.Fatalf("expected Pi snapshot still current after git commit, got (%v, %v)", cur, err)
-	}
-	if err := os.WriteFile(skillPath, []byte("---\nname: deploy\ndescription: edited\n---\nChanged.\n"), 0o600); err != nil {
-		t.Fatalf("edit SKILL.md: %v", err)
-	}
-	if cur, err := h.inventory.IsSnapshotCurrent(ctx, res.SnapshotID); err != nil || cur {
-		t.Fatalf("expected Pi snapshot invalidated after SKILL.md edit, got (%v, %v)", cur, err)
-	}
-
-	untrustedRes, err := h.inventory.ScanQuantum(ctx, InventoryScanReq{
-		HostKind:      adapter.HostPi,
-		RepositoryID:  repoID,
-		WorktreeID:    wtID,
-		WorktreeRoot:  repoDir,
-		Cwd:           untrustedSub,
-		HomeDir:       h.homeDir,
-		HostConfigDir: h.piAgentDir,
-		TrustEvidence: model.TrustEvidence{State: model.TrustTrusted},
-	})
-	if err != nil {
-		t.Fatalf("ScanQuantum(HostPi untrustedSub) must short-circuit before malformed settings.json, got: %v", err)
-	}
-	for _, sig := range untrustedRes.Signatures {
-		if sig.AssetKind == adapter.AssetKindSkill {
-			t.Fatalf("untrusted subdir must NOT emit skill signatures, got %+v", sig)
-		}
 	}
 }
 

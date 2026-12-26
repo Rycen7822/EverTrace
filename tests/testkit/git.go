@@ -148,15 +148,6 @@ func (r *GitRepo) AddWorktree(t testing.TB, dir, branch string) *GitRepo {
 	return &GitRepo{Dir: absDir, commitSeq: r.commitSeq + 100}
 }
 
-func (r *GitRepo) SetRemote(t testing.TB, name, rawURL string) {
-	t.Helper()
-	if _, _, err := r.RunRaw("remote", "get-url", name); err == nil {
-		r.Run(t, "remote", "set-url", name, rawURL)
-	} else {
-		r.Run(t, "remote", "add", name, rawURL)
-	}
-}
-
 func (r *GitRepo) CorruptObjects(t testing.TB) int {
 	t.Helper()
 	gitCommon := r.Run(t, "rev-parse", "--git-common-dir")

@@ -1,31 +1,23 @@
 package wire
 
 import (
-	"bytes"
-	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
-	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
 )
 
 const (
-	RuntimeSnapshotVersion uint16 = 4
-
-	SnapshotMagic = "ETRUN001"
+	RuntimeSnapshotVersion uint16 = 5
 
 	SnapshotRelPath = "runtime/hook-runtime-v1.json"
 
 	SocketRelPath = "runtime/evertraced-v1.sock"
-
-	maxPreflightTimeoutMs uint32 = 120_000
-	maxManifestIDBytes           = 256
-	maxEmergencySlots     uint16 = 64
 )
 
 var (
@@ -35,119 +27,34 @@ var (
 	ErrSnapshotIO          = errors.New("hostwire: runtime snapshot operation failed")
 )
 
-// RecoveryGateMode encodes ETRUN001 v4 recovery state (Active is byte 2 per evertrace_pi_extension.ts).
-type RecoveryGateMode uint8
-
-const (
-	RecoveryGateDisabled RecoveryGateMode = 0
-	RecoveryGateActive   RecoveryGateMode = 2
-)
-
-func (m RecoveryGateMode) String() string {
-	switch m {
-	case RecoveryGateDisabled:
-		return "disabled"
-	case RecoveryGateActive:
-		return "active"
-	default:
-		return fmt.Sprintf("unknown(%d)", uint8(m))
-	}
-}
-
-// SpoolLimits retains the 22-byte fixed wire fields required for ETRUN001 v4
-// byte-offset compatibility with evertrace_pi_extension.ts.
-type SpoolLimits struct {
-	HighWatermarkBytes uint64
-	LowWatermarkBytes  uint64
-	MaxMainFiles       uint32
-	EmergencySlots     uint16
-}
-
-func DefaultSpoolLimits() SpoolLimits {
-	return SpoolLimits{
-		HighWatermarkBytes: 64 << 20,
-		LowWatermarkBytes:  48 << 20,
-		MaxMainFiles:       16_384,
-		EmergencySlots:     8,
-	}
-}
-
-func (l SpoolLimits) Validate() error {
-	if l.LowWatermarkBytes == 0 ||
-		l.HighWatermarkBytes < l.LowWatermarkBytes ||
-		l.MaxMainFiles == 0 ||
-		l.EmergencySlots == 0 ||
-		l.EmergencySlots > maxEmergencySlots {
-		return ErrSnapshotInvalid
-	}
-	return nil
-}
-
-type RecoverySnapshotSettings struct {
-	Gate                   RecoveryGateMode
-	PreflightTimeoutMs     uint32
-	EffectiveConfigHash    [32]byte
-	AdapterManifestID      string
-	ClassifierRevision     uint32
-	MaxBundleBytes         uint64
-	MaxUntrackedFileBytes  uint64
-	MaxUntrackedTotalBytes uint64
-}
-
 type RuntimeSnapshot struct {
-	SnapshotVersion                uint16
-	Generation                     uint64
-	DeviceKeyDir                   string
-	CasDir                         string
-	SpoolDir                       string
-	MainHighWatermarkBytes         uint64
-	MainLowWatermarkBytes          uint64
-	MaxMainFiles                   uint32
-	EmergencySlots                 uint16
-	EffectiveConfigHash            [32]byte
-	RecoveryGate                   RecoveryGateMode
-	RecoveryAdapterManifestID      string
-	RecoveryClassifierRevision     uint32
-	RecoverySocketPath             string
-	RecoveryPreflightTimeoutMs     uint32
-	RecoveryMaxBundleBytes         uint64
-	RecoveryMaxUntrackedFileBytes  uint64
-	RecoveryMaxUntrackedTotalBytes uint64
+	SnapshotVersion     uint16
+	Generation          uint64
+	SocketPath          string
+	EffectiveConfigHash [32]byte
+}
+
+type runtimeSnapshotJSON struct {
+	SnapshotVersion     uint16 `json:"snapshot_version"`
+	Generation          uint64 `json:"generation"`
+	SocketPath          string `json:"socket_path"`
+	EffectiveConfigHash string `json:"effective_config_hash"`
 }
 
 func SnapshotPath(dataDir string) string {
 	return filepath.Join(dataDir, "runtime", "hook-runtime-v1.json")
 }
 
-func ForDataDir(
-	dataDir string,
-	generation uint64,
-	limits SpoolLimits,
-	recovery RecoverySnapshotSettings,
-) (*RuntimeSnapshot, error) {
+func ForDataDir(dataDir string, generation uint64, effectiveConfigHash [32]byte) (*RuntimeSnapshot, error) {
 	if !ValidLexicalAbsolutePath(dataDir) {
 		return nil, ErrSnapshotInvalid
 	}
 	cleanDataDir := filepath.Clean(dataDir)
 	snap := &RuntimeSnapshot{
-		SnapshotVersion:                RuntimeSnapshotVersion,
-		Generation:                     generation,
-		DeviceKeyDir:                   filepath.Join(cleanDataDir, "keys"),
-		CasDir:                         filepath.Join(cleanDataDir, "cas"),
-		SpoolDir:                       filepath.Join(cleanDataDir, "spool"),
-		MainHighWatermarkBytes:         limits.HighWatermarkBytes,
-		MainLowWatermarkBytes:          limits.LowWatermarkBytes,
-		MaxMainFiles:                   limits.MaxMainFiles,
-		EmergencySlots:                 limits.EmergencySlots,
-		EffectiveConfigHash:            recovery.EffectiveConfigHash,
-		RecoveryGate:                   recovery.Gate,
-		RecoveryAdapterManifestID:      recovery.AdapterManifestID,
-		RecoveryClassifierRevision:     recovery.ClassifierRevision,
-		RecoverySocketPath:             filepath.Join(cleanDataDir, "runtime", "evertraced-v1.sock"),
-		RecoveryPreflightTimeoutMs:     recovery.PreflightTimeoutMs,
-		RecoveryMaxBundleBytes:         recovery.MaxBundleBytes,
-		RecoveryMaxUntrackedFileBytes:  recovery.MaxUntrackedFileBytes,
-		RecoveryMaxUntrackedTotalBytes: recovery.MaxUntrackedTotalBytes,
+		SnapshotVersion:     RuntimeSnapshotVersion,
+		Generation:          generation,
+		SocketPath:          filepath.Join(cleanDataDir, "runtime", "evertraced-v1.sock"),
+		EffectiveConfigHash: effectiveConfigHash,
 	}
 	if err := snap.Validate(); err != nil {
 		return nil, err
@@ -156,36 +63,19 @@ func ForDataDir(
 }
 
 func (s *RuntimeSnapshot) DataDir() (string, error) {
-	if s == nil ||
-		!ValidLexicalAbsolutePath(s.DeviceKeyDir) ||
-		!ValidLexicalAbsolutePath(s.CasDir) ||
-		!ValidLexicalAbsolutePath(s.SpoolDir) ||
-		!ValidLexicalAbsolutePath(s.RecoverySocketPath) {
+	if s == nil || !ValidLexicalAbsolutePath(s.SocketPath) {
 		return "", ErrSnapshotInvalid
 	}
-	cleanSpool := filepath.Clean(s.SpoolDir)
-	dataDir := filepath.Dir(cleanSpool)
-	if !ValidLexicalAbsolutePath(dataDir) ||
-		filepath.Clean(s.DeviceKeyDir) != filepath.Join(dataDir, "keys") ||
-		filepath.Clean(s.CasDir) != filepath.Join(dataDir, "cas") ||
-		cleanSpool != filepath.Join(dataDir, "spool") ||
-		filepath.Clean(s.RecoverySocketPath) != filepath.Join(dataDir, "runtime", "evertraced-v1.sock") {
+	cleanSock := filepath.Clean(s.SocketPath)
+	runtimeDir := filepath.Dir(cleanSock)
+	if filepath.Base(cleanSock) != "evertraced-v1.sock" || filepath.Base(runtimeDir) != "runtime" {
+		return "", ErrSnapshotInvalid
+	}
+	dataDir := filepath.Dir(runtimeDir)
+	if !ValidLexicalAbsolutePath(dataDir) || filepath.Join(dataDir, "runtime", "evertraced-v1.sock") != cleanSock {
 		return "", ErrSnapshotInvalid
 	}
 	return dataDir, nil
-}
-
-func (s *RuntimeSnapshot) SpoolLimits() (SpoolLimits, error) {
-	l := SpoolLimits{
-		HighWatermarkBytes: s.MainHighWatermarkBytes,
-		LowWatermarkBytes:  s.MainLowWatermarkBytes,
-		MaxMainFiles:       s.MaxMainFiles,
-		EmergencySlots:     s.EmergencySlots,
-	}
-	if err := l.Validate(); err != nil {
-		return SpoolLimits{}, err
-	}
-	return l, nil
 }
 
 func (s *RuntimeSnapshot) SanitizedForBackup() (*RuntimeSnapshot, error) {
@@ -220,31 +110,8 @@ func (s *RuntimeSnapshot) Validate() error {
 	var zeroHash [32]byte
 	if s.SnapshotVersion != RuntimeSnapshotVersion ||
 		s.Generation == 0 ||
-		!filepath.IsAbs(s.DeviceKeyDir) ||
-		!filepath.IsAbs(s.CasDir) ||
-		!filepath.IsAbs(s.SpoolDir) ||
-		!filepath.IsAbs(s.RecoverySocketPath) ||
-		s.RecoveryPreflightTimeoutMs == 0 ||
-		s.RecoveryPreflightTimeoutMs > maxPreflightTimeoutMs ||
-		s.RecoveryClassifierRevision == 0 ||
-		s.EffectiveConfigHash == zeroHash ||
-		s.RecoveryMaxBundleBytes == 0 ||
-		s.RecoveryMaxUntrackedFileBytes == 0 ||
-		s.RecoveryMaxUntrackedTotalBytes == 0 ||
-		s.RecoveryMaxUntrackedFileBytes > s.RecoveryMaxUntrackedTotalBytes ||
-		s.RecoveryMaxUntrackedTotalBytes > s.RecoveryMaxBundleBytes {
-		return ErrSnapshotInvalid
-	}
-	if s.RecoveryGate != RecoveryGateDisabled && s.RecoveryGate != RecoveryGateActive {
-		return ErrSnapshotInvalid
-	}
-	if (s.RecoveryGate == RecoveryGateActive) != (s.RecoveryAdapterManifestID != "") {
-		return ErrSnapshotInvalid
-	}
-	if s.RecoveryAdapterManifestID != "" && !ValidBoundedText(s.RecoveryAdapterManifestID, maxManifestIDBytes) {
-		return ErrSnapshotInvalid
-	}
-	if _, err := s.SpoolLimits(); err != nil {
+		!filepath.IsAbs(s.SocketPath) ||
+		s.EffectiveConfigHash == zeroHash {
 		return ErrSnapshotInvalid
 	}
 	if _, err := s.DataDir(); err != nil {
@@ -257,127 +124,65 @@ func (s *RuntimeSnapshot) Encode() ([]byte, error) {
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
-	var buf bytes.Buffer
-	buf.Grow(256)
-	buf.WriteString(SnapshotMagic)
-	writeU16BE(&buf, s.SnapshotVersion)
-	writeU64BE(&buf, s.Generation)
-	for _, p := range []string{s.DeviceKeyDir, s.CasDir, s.SpoolDir} {
-		if err := writeLenPrefixedStr(&buf, p); err != nil {
-			return nil, err
-		}
+	wireObj := runtimeSnapshotJSON{
+		SnapshotVersion:     s.SnapshotVersion,
+		Generation:          s.Generation,
+		SocketPath:          s.SocketPath,
+		EffectiveConfigHash: hex.EncodeToString(s.EffectiveConfigHash[:]),
 	}
-	writeU64BE(&buf, s.MainHighWatermarkBytes)
-	writeU64BE(&buf, s.MainLowWatermarkBytes)
-	writeU32BE(&buf, s.MaxMainFiles)
-	writeU16BE(&buf, s.EmergencySlots)
-	buf.Write(s.EffectiveConfigHash[:])
-	buf.WriteByte(byte(s.RecoveryGate))
-	if err := writeLenPrefixedStr(&buf, s.RecoveryAdapterManifestID); err != nil {
-		return nil, err
+	data, err := json.Marshal(wireObj)
+	if err != nil {
+		return nil, ErrSnapshotInvalid
 	}
-	writeU32BE(&buf, s.RecoveryClassifierRevision)
-	if err := writeLenPrefixedStr(&buf, s.RecoverySocketPath); err != nil {
-		return nil, err
-	}
-	writeU32BE(&buf, s.RecoveryPreflightTimeoutMs)
-	writeU64BE(&buf, s.RecoveryMaxBundleBytes)
-	writeU64BE(&buf, s.RecoveryMaxUntrackedFileBytes)
-	writeU64BE(&buf, s.RecoveryMaxUntrackedTotalBytes)
-	var zeroTrailer [5]byte
-	buf.Write(zeroTrailer[:])
-	return buf.Bytes(), nil
+	return data, nil
 }
 
 func DecodeSnapshot(data []byte) (*RuntimeSnapshot, error) {
-	if len(data) < 8 || string(data[:8]) != SnapshotMagic {
+	dec := json.NewDecoder(newBytesReader(data))
+	dec.DisallowUnknownFields()
+	var wireObj runtimeSnapshotJSON
+	if err := dec.Decode(&wireObj); err != nil {
 		return nil, ErrSnapshotInvalid
 	}
-	cur := snapCursor{rem: data[8:]}
-	var err error
-	s := &RuntimeSnapshot{}
-	if s.SnapshotVersion, err = cur.u16(); err != nil {
-		return nil, err
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return nil, ErrSnapshotInvalid
 	}
-	if s.Generation, err = cur.u64(); err != nil {
-		return nil, err
+	if len(wireObj.EffectiveConfigHash) != 64 {
+		return nil, ErrSnapshotInvalid
 	}
-	if s.DeviceKeyDir, err = cur.str(); err != nil {
-		return nil, err
+	hashBytes, err := hex.DecodeString(wireObj.EffectiveConfigHash)
+	if err != nil || len(hashBytes) != 32 {
+		return nil, ErrSnapshotInvalid
 	}
-	if s.CasDir, err = cur.str(); err != nil {
-		return nil, err
-	}
-	if s.SpoolDir, err = cur.str(); err != nil {
-		return nil, err
-	}
-	if s.MainHighWatermarkBytes, err = cur.u64(); err != nil {
-		return nil, err
-	}
-	if s.MainLowWatermarkBytes, err = cur.u64(); err != nil {
-		return nil, err
-	}
-	if s.MaxMainFiles, err = cur.u32(); err != nil {
-		return nil, err
-	}
-	if s.EmergencySlots, err = cur.u16(); err != nil {
-		return nil, err
-	}
-	hashBytes, err := cur.take(32)
-	if err != nil {
-		return nil, err
+	s := &RuntimeSnapshot{
+		SnapshotVersion: wireObj.SnapshotVersion,
+		Generation:      wireObj.Generation,
+		SocketPath:      wireObj.SocketPath,
 	}
 	copy(s.EffectiveConfigHash[:], hashBytes)
-
-	gateByte, err := cur.take(1)
-	if err != nil {
-		return nil, err
-	}
-	switch gateByte[0] {
-	case byte(RecoveryGateDisabled):
-		s.RecoveryGate = RecoveryGateDisabled
-	case byte(RecoveryGateActive):
-		s.RecoveryGate = RecoveryGateActive
-	default:
-		return nil, ErrSnapshotInvalid
-	}
-	if s.RecoveryAdapterManifestID, err = cur.str(); err != nil {
-		return nil, err
-	}
-	if s.RecoveryClassifierRevision, err = cur.u32(); err != nil {
-		return nil, err
-	}
-	if s.RecoverySocketPath, err = cur.str(); err != nil {
-		return nil, err
-	}
-	if s.RecoveryPreflightTimeoutMs, err = cur.u32(); err != nil {
-		return nil, err
-	}
-	if s.RecoveryMaxBundleBytes, err = cur.u64(); err != nil {
-		return nil, err
-	}
-	if s.RecoveryMaxUntrackedFileBytes, err = cur.u64(); err != nil {
-		return nil, err
-	}
-	if s.RecoveryMaxUntrackedTotalBytes, err = cur.u64(); err != nil {
-		return nil, err
-	}
-	trailer, err := cur.take(5)
-	if err != nil {
-		return nil, err
-	}
-	for _, b := range trailer {
-		if b != 0 {
-			return nil, ErrSnapshotInvalid
-		}
-	}
-	if len(cur.rem) != 0 {
-		return nil, ErrSnapshotInvalid
-	}
 	if err := s.Validate(); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+type byteSliceReader struct {
+	b []byte
+	i int
+}
+
+func newBytesReader(b []byte) *byteSliceReader {
+	return &byteSliceReader{b: b}
+}
+
+func (r *byteSliceReader) Read(p []byte) (int, error) {
+	if r.i >= len(r.b) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.b[r.i:])
+	r.i += n
+	return n, nil
 }
 
 func LoadRuntimeSnapshot(path string) (*RuntimeSnapshot, error) {
@@ -529,83 +334,4 @@ func createStagingFile(parent string, data []byte) (string, error) {
 		return staging, nil
 	}
 	return "", ErrSnapshotIO
-}
-
-type snapCursor struct {
-	rem []byte
-}
-
-func (c *snapCursor) take(n int) ([]byte, error) {
-	if n < 0 || len(c.rem) < n {
-		return nil, ErrSnapshotInvalid
-	}
-	out := c.rem[:n]
-	c.rem = c.rem[n:]
-	return out, nil
-}
-
-func (c *snapCursor) u16() (uint16, error) {
-	b, err := c.take(2)
-	if err != nil {
-		return 0, err
-	}
-	return binary.BigEndian.Uint16(b), nil
-}
-
-func (c *snapCursor) u32() (uint32, error) {
-	b, err := c.take(4)
-	if err != nil {
-		return 0, err
-	}
-	return binary.BigEndian.Uint32(b), nil
-}
-
-func (c *snapCursor) u64() (uint64, error) {
-	b, err := c.take(8)
-	if err != nil {
-		return 0, err
-	}
-	return binary.BigEndian.Uint64(b), nil
-}
-
-func (c *snapCursor) str() (string, error) {
-	n, err := c.u16()
-	if err != nil {
-		return "", err
-	}
-	b, err := c.take(int(n))
-	if err != nil {
-		return "", err
-	}
-	if !utf8.Valid(b) {
-		return "", ErrSnapshotInvalid
-	}
-	return string(b), nil
-}
-
-func writeU16BE(buf *bytes.Buffer, v uint16) {
-	var b [2]byte
-	binary.BigEndian.PutUint16(b[:], v)
-	buf.Write(b[:])
-}
-
-func writeU32BE(buf *bytes.Buffer, v uint32) {
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], v)
-	buf.Write(b[:])
-}
-
-func writeU64BE(buf *bytes.Buffer, v uint64) {
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], v)
-	buf.Write(b[:])
-}
-
-func writeLenPrefixedStr(buf *bytes.Buffer, s string) error {
-	if !utf8.ValidString(s) || len(s) > math.MaxUint16 {
-		return ErrSnapshotInvalid
-	}
-	writeU16BE(buf, uint16(len(s)))
-	buf.WriteString(s)
-	return nil
 }

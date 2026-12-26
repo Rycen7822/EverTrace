@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"evertrace/core/model"
-	"evertrace/core/security"
 	"evertrace/hosts/adapter"
 	"evertrace/hosts/repo"
 	"evertrace/storage/store"
@@ -575,129 +574,6 @@ func TestAdminServiceIdempotentQueueAndRevoke(t *testing.T) {
 	}
 }
 
-func TestInventoryScannerRedactionBeforeParseAndGitDevInoProof(t *testing.T) {
-	h := newTestHarness(t)
-	ctx := context.Background()
-
-	repoDir := filepath.Join(h.homeDir, "inv-repo")
-	if err := os.MkdirAll(repoDir, 0o700); err != nil {
-		t.Fatalf("mkdir repoDir: %v", err)
-	}
-	runGitCmd(t, repoDir, "init")
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o600); err != nil {
-		t.Fatalf("write README: %v", err)
-	}
-	runGitCmd(t, repoDir, "add", "README.md")
-	runGitCmd(t, repoDir, "commit", "-m", "initial")
-
-	skillDir := filepath.Join(repoDir, ".agents", "skills", "deploy-helper")
-	if err := os.MkdirAll(skillDir, 0o700); err != nil {
-		t.Fatalf("mkdir skillDir: %v", err)
-	}
-	secret := "sk_prod_inventory_secret_555666777"
-	skillPath := filepath.Join(skillDir, "SKILL.md")
-	skillContent := "---\nname: deploy-helper\ndescription: \"Deploy using api_key=" + secret + " safely\"\n---\nBody instructions.\n"
-	if err := os.WriteFile(skillPath, []byte(skillContent), 0o600); err != nil {
-		t.Fatalf("write SKILL.md: %v", err)
-	}
-
-	repoID := model.NewRepositoryID().String()
-	wtID := model.NewWorktreeID().String()
-	scanRes, err := h.inventory.ScanQuantum(ctx, InventoryScanReq{
-		HostKind:      adapter.HostCodex,
-		RepositoryID:  repoID,
-		WorktreeID:    wtID,
-		WorktreeRoot:  repoDir,
-		Cwd:           repoDir,
-		HomeDir:       h.homeDir,
-		HostConfigDir: h.codexHome,
-		TrustEvidence: model.TrustEvidence{State: model.TrustTrusted},
-	})
-	if err != nil {
-		t.Fatalf("ScanQuantum failed: %v", err)
-	}
-
-	var foundSkill *CapabilitySignature
-	for i := range scanRes.Signatures {
-		if scanRes.Signatures[i].AssetKind == adapter.AssetKindSkill {
-			foundSkill = &scanRes.Signatures[i]
-			break
-		}
-	}
-	if foundSkill == nil {
-		t.Fatalf("expected scanned skill signature in %+v", scanRes.Signatures)
-	}
-	if strings.Contains(foundSkill.AuthoredDescription, secret) {
-		t.Fatalf("RAW SECRET LEAKED into AuthoredDescription: %q", foundSkill.AuthoredDescription)
-	}
-	if !strings.Contains(foundSkill.AuthoredDescription, "[REDACTED]") || foundSkill.RedactedSpans == 0 {
-		t.Fatalf("expected [REDACTED] in AuthoredDescription (redaction before parse), got %+v", foundSkill)
-	}
-
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		inv, err := rx.GetCapabilityInventory(scanRes.SnapshotID)
-		if err != nil {
-			return err
-		}
-		if strings.Contains(inv.PayloadJSON, secret) {
-			t.Fatalf("RAW SECRET LEAKED into SQLite capability_inventories.payload_json!")
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("check SQLite inventory payload: %v", err)
-	}
-
-	cur, err := h.inventory.IsSnapshotCurrent(ctx, scanRes.SnapshotID)
-	if err != nil || !cur {
-		t.Fatalf("expected IsSnapshotCurrent=true immediately after scan, got (%v, %v)", cur, err)
-	}
-
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("updated\n"), 0o600); err != nil {
-		t.Fatalf("update README: %v", err)
-	}
-	runGitCmd(t, repoDir, "add", "README.md")
-	runGitCmd(t, repoDir, "commit", "-m", "second commit mutating .git mtime")
-	future := time.Now().Add(2 * time.Minute)
-	_ = os.Chtimes(filepath.Join(repoDir, ".git"), future, future)
-
-	curAfterGitCommit, err := h.inventory.IsSnapshotCurrent(ctx, scanRes.SnapshotID)
-	if err != nil || !curAfterGitCommit {
-		t.Fatalf("expected IsSnapshotCurrent=true after .git mtime/commit churn ((dev,ino) unchanged!), got (%v, %v)", curAfterGitCommit, err)
-	}
-
-	if err := os.WriteFile(skillPath, []byte(skillContent+"\nextra\n"), 0o600); err != nil {
-		t.Fatalf("modify SKILL.md: %v", err)
-	}
-	curAfterEdit, err := h.inventory.IsSnapshotCurrent(ctx, scanRes.SnapshotID)
-	if err != nil || curAfterEdit {
-		t.Fatalf("expected IsSnapshotCurrent=false after SKILL.md edit, got (%v, %v)", curAfterEdit, err)
-	}
-
-	scanRes2, err := h.inventory.ScanQuantum(ctx, InventoryScanReq{
-		HostKind:      adapter.HostCodex,
-		RepositoryID:  repoID,
-		WorktreeID:    wtID,
-		WorktreeRoot:  repoDir,
-		Cwd:           repoDir,
-		HomeDir:       h.homeDir,
-		HostConfigDir: h.codexHome,
-		TrustEvidence: model.TrustEvidence{State: model.TrustTrusted},
-	})
-	if err != nil {
-		t.Fatalf("ScanQuantum 2: %v", err)
-	}
-	if cur, _ := h.inventory.IsSnapshotCurrent(ctx, scanRes2.SnapshotID); !cur {
-		t.Fatalf("expected scanRes2 current")
-	}
-	if err := os.Rename(filepath.Join(repoDir, ".git"), filepath.Join(repoDir, ".git.old")); err != nil {
-		t.Fatalf("rename .git: %v", err)
-	}
-	runGitCmd(t, repoDir, "init")
-	if cur, _ := h.inventory.IsSnapshotCurrent(ctx, scanRes2.SnapshotID); cur {
-		t.Fatalf("expected IsSnapshotCurrent=false after .git replaced with new inode")
-	}
-}
-
 func TestCorruptLineGapsPiVsCodexAndCleanOversizedResume(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
@@ -845,26 +721,6 @@ func TestCorruptLineGapsPiVsCodexAndCleanOversizedResume(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("verify clean oversized resume: %v", err)
-	}
-}
-
-func TestFmtInventoryErrMapsBudgetAcrossAdapters(t *testing.T) {
-	cases := []struct {
-		name string
-		err  error
-		want error
-	}{
-		{"adapter_budget", fmt.Errorf("pi: %w", adapter.ErrInventoryBudget), ErrBudget},
-		{"security_limit", fmt.Errorf("codex: %w", security.ErrLimitExceeded), ErrBudget},
-		{"security_deadline", security.ErrDeadline, ErrBudget},
-		{"ctx_deadline", context.DeadlineExceeded, ErrBudget},
-		{"invalid_asset", fmt.Errorf("agy: %w", adapter.ErrInventoryInvalid), ErrUnavailable},
-		{"unsupported_asset", fmt.Errorf("codex: %w", adapter.ErrInventoryUnsupported), ErrUnavailable},
-	}
-	for _, tc := range cases {
-		if got := fmtInventoryErr(tc.err); !errors.Is(got, tc.want) {
-			t.Errorf("%s: fmtInventoryErr(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
-		}
 	}
 }
 

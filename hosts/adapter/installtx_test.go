@@ -146,7 +146,7 @@ func TestInstallFilePublishRollbackAndTOCTOU(t *testing.T) {
 	}
 }
 
-func TestTxReverseRollbackAndPreservesConcurrentEdit(t *testing.T) {
+func TestEnsureInstallParentAndShellQuotePath(t *testing.T) {
 	base := t.TempDir()
 	dir := filepath.Join(base, "txdir")
 	if err := EnsureInstallParent(dir); err != nil {
@@ -155,90 +155,6 @@ func TestTxReverseRollbackAndPreservesConcurrentEdit(t *testing.T) {
 	exists, err := DirExistsNoSymlink(dir)
 	if err != nil || !exists {
 		t.Fatalf("DirExistsNoSymlink: exists=%v err=%v", exists, err)
-	}
-
-	f1Path := filepath.Join(dir, "one.json")
-	f2Path := filepath.Join(dir, "two.json")
-	f3Path := filepath.Join(dir, "three.json")
-	if err := os.WriteFile(f1Path, []byte(`{"v":1}`), 0o600); err != nil {
-		t.Fatalf("write f1: %v", err)
-	}
-	if err := os.WriteFile(f3Path, []byte(`{"v":3}`), 0o600); err != nil {
-		t.Fatalf("write f3: %v", err)
-	}
-
-	txA := NewTx()
-	defer txA.Close()
-	if _, err := txA.Stage(f1Path, []byte(`{"v":11}`)); err != nil {
-		t.Fatalf("stage f1: %v", err)
-	}
-	if _, err := txA.Stage(f2Path, []byte(`{"v":22}`)); err != nil {
-		t.Fatalf("stage f2: %v", err)
-	}
-	if _, err := txA.StageDelete(f3Path); err != nil {
-		t.Fatalf("stage delete f3: %v", err)
-	}
-
-	hookErr := errors.New("simulated systemd failure")
-	_, err = txA.Commit(func() error { return hookErr })
-	var txErr *TxError
-	if !errors.As(err, &txErr) || !errors.Is(err, hookErr) {
-		t.Fatalf("expected TxError wrapping hookErr, got %v", err)
-	}
-	if len(txErr.RollbackErrors) != 0 {
-		t.Fatalf("expected clean rollback, got rollback errors: %v", txErr.RollbackErrors)
-	}
-	if b, _ := os.ReadFile(f1Path); string(b) != `{"v":1}` {
-		t.Fatalf("f1 not restored: %q", b)
-	}
-	if _, err := os.Lstat(f2Path); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("f2 should have been removed on rollback, err=%v", err)
-	}
-	if b, _ := os.ReadFile(f3Path); string(b) != `{"v":3}` {
-		t.Fatalf("deleted f3 not restored on rollback: %q", b)
-	}
-
-	txB := NewTx()
-	defer txB.Close()
-	if _, err := txB.Stage(f1Path, []byte(`{"v":100}`)); err != nil {
-		t.Fatalf("stage f1: %v", err)
-	}
-	if _, err := txB.Stage(f2Path, []byte(`{"v":200}`)); err != nil {
-		t.Fatalf("stage f2: %v", err)
-	}
-	if _, err := txB.Stage(f3Path, []byte(`{"v":300}`)); err != nil {
-		t.Fatalf("stage f3: %v", err)
-	}
-
-	userEdit := []byte(`{"user":"concurrent-keep"}`)
-	_, err = txB.Commit(func() error {
-		if err := os.WriteFile(f2Path, userEdit, 0o600); err != nil {
-			t.Fatalf("simulate concurrent user edit: %v", err)
-		}
-		return hookErr
-	})
-	var txErrB *TxError
-	if !errors.As(err, &txErrB) {
-		t.Fatalf("expected TxError, got %v", err)
-	}
-	if b, _ := os.ReadFile(f1Path); string(b) != `{"v":1}` {
-		t.Fatalf("f1 should still roll back: %q", b)
-	}
-	if b, _ := os.ReadFile(f3Path); string(b) != `{"v":3}` {
-		t.Fatalf("f3 should still roll back: %q", b)
-	}
-	if b, _ := os.ReadFile(f2Path); !bytes.Equal(b, userEdit) {
-		t.Fatalf("tx rollback clobbered concurrent user edit on f2: got %q", b)
-	}
-	foundF2 := false
-	for _, p := range txErrB.Preserved {
-		if p == f2Path {
-			foundF2 = true
-			break
-		}
-	}
-	if !foundF2 {
-		t.Fatalf("expected f2 in TxError.Preserved, got %v", txErrB.Preserved)
 	}
 
 	if q, err := ShellQuotePath("/opt/my'bin/hook"); err != nil || q != `'/opt/my'\''bin/hook'` {

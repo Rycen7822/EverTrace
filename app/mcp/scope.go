@@ -5,20 +5,15 @@ import (
 	"evertrace/edge/wire"
 	"evertrace/memory/search"
 	"evertrace/storage/store"
+	"github.com/ncruces/go-sqlite3"
 )
 
 type QueryAnchor struct {
-	Mechanism         ScopeMechanism
-	SessionID         string
-	TurnID            string
-	ExecutionLaneID   *model.ExecutionLaneID
-	TaskID            *model.TaskID
-	WorkstreamID      *model.WorkstreamID
-	EpisodeID         *model.WorkEpisodeID
-	EpisodeRevisionID *model.RevisionID
-	RepositoryID      *model.RepositoryID
-	WorktreeID        *model.WorktreeID
-	CwdOnly           bool
+	Mechanism    ScopeMechanism
+	SessionID    string
+	RepositoryID *model.RepositoryID
+	WorktreeID   *model.WorktreeID
+	CwdOnly      bool
 }
 
 func (a QueryAnchor) ToSearchAnchor() search.QueryAnchor {
@@ -29,8 +24,6 @@ func (a QueryAnchor) ToSearchAnchor() search.QueryAnchor {
 		switch a.Mechanism {
 		case ScopeExactClaim:
 			strength = search.BindingExactClaim
-		case ScopeConnectionScoped:
-			strength = search.BindingConnectionScoped
 		case ScopeCwdOnly:
 			strength = search.BindingCwdOnly
 		default:
@@ -38,14 +31,10 @@ func (a QueryAnchor) ToSearchAnchor() search.QueryAnchor {
 		}
 	}
 	return search.QueryAnchor{
-		Strength:          strength,
-		SessionID:         a.SessionID,
-		ExecutionLaneID:   clonePtr(a.ExecutionLaneID),
-		TaskID:            clonePtr(a.TaskID),
-		WorkstreamID:      clonePtr(a.WorkstreamID),
-		EpisodeRevisionID: clonePtr(a.EpisodeRevisionID),
-		RepositoryID:      clonePtr(a.RepositoryID),
-		WorktreeID:        clonePtr(a.WorktreeID),
+		Strength:     strength,
+		SessionID:    a.SessionID,
+		RepositoryID: clonePtr(a.RepositoryID),
+		WorktreeID:   clonePtr(a.WorktreeID),
 	}
 }
 
@@ -60,9 +49,6 @@ func ScopeLabel(ws wire.PublicWorkspace, anchor *QueryAnchor) string {
 		}
 		if anchor.RepositoryID != nil {
 			return anchor.RepositoryID.String()
-		}
-		if anchor.TaskID != nil {
-			return anchor.TaskID.String()
 		}
 	}
 	if ws.Kind == wire.WorkspacePathHint {
@@ -83,7 +69,7 @@ func ResolveQueryAnchor(
 	}
 
 	switch {
-	case binding.Anchor != nil && (binding.Mechanism == ScopeExactClaim || binding.Mechanism == ScopeConnectionScoped):
+	case binding.Anchor != nil && binding.Mechanism == ScopeExactClaim:
 		if err := binding.Anchor.Validate(); err != nil {
 			return nil, nil
 		}
@@ -181,101 +167,88 @@ func resolveExplicitAnchor(rx *store.ReadTx, ws wire.PublicWorkspace) (*QueryAnc
 	}
 }
 
+func scanUniquePathMatch[T any](
+	rx *store.ReadTx,
+	query string,
+	normCwd string,
+	pathCol int,
+	parse func(stmt *sqlite3.Stmt) (T, bool),
+) (match T, found, ambiguous bool, err error) {
+	stmt, _, err := rx.Conn().Prepare(query)
+	if err != nil {
+		return match, false, false, err
+	}
+	defer stmt.Close()
+	for stmt.Step() {
+		normPath, valid := wire.NormalizeLexicalAbsolute(stmt.ColumnText(pathCol))
+		if !valid || !wire.PathHasPrefix(normCwd, normPath) {
+			continue
+		}
+		v, ok := parse(stmt)
+		if !ok {
+			continue
+		}
+		if found {
+			return match, false, true, stmt.Err()
+		}
+		match = v
+		found = true
+	}
+	return match, found, false, stmt.Err()
+}
+
 func resolveCwdAnchor(rx *store.ReadTx, rawCwd string) (*QueryAnchor, error) {
 	normCwd, ok := wire.NormalizeLexicalAbsolute(rawCwd)
 	if !ok {
 		return nil, nil
 	}
 
-	wtStmt, _, err := rx.Conn().Prepare(`
-		SELECT worktree_id, repository_id, current_path
-		FROM worktrees
-		WHERE is_current = 1 AND lifecycle = 'active' AND current_path IS NOT NULL
-	`)
-	if err != nil {
-		return nil, err
-	}
-	var matchedWTs []struct {
+	type wtMatch struct {
 		wtID   model.WorktreeID
 		repoID model.RepositoryID
 	}
-	for wtStmt.Step() {
-		wtRaw := wtStmt.ColumnText(0)
-		repoRaw := wtStmt.ColumnText(1)
-		wtPathRaw := wtStmt.ColumnText(2)
-		normWt, validPath := wire.NormalizeLexicalAbsolute(wtPathRaw)
-		if !validPath || !wire.PathHasPrefix(normCwd, normWt) {
-			continue
-		}
-		wtID, errW := model.ParseWorktreeID(wtRaw)
-		repoID, errR := model.ParseRepositoryID(repoRaw)
-		if errW != nil || errR != nil {
-			continue
-		}
-		matchedWTs = append(matchedWTs, struct {
-			wtID   model.WorktreeID
-			repoID model.RepositoryID
-		}{wtID: wtID, repoID: repoID})
-		if len(matchedWTs) > 1 {
-			break
-		}
+	wt, found, ambiguous, err := scanUniquePathMatch(
+		rx,
+		`SELECT worktree_id, repository_id, current_path
+		 FROM worktrees
+		 WHERE is_current = 1 AND lifecycle = 'active' AND current_path IS NOT NULL`,
+		normCwd,
+		2,
+		func(stmt *sqlite3.Stmt) (wtMatch, bool) {
+			wtID, errW := model.ParseWorktreeID(stmt.ColumnText(0))
+			repoID, errR := model.ParseRepositoryID(stmt.ColumnText(1))
+			return wtMatch{wtID: wtID, repoID: repoID}, errW == nil && errR == nil
+		},
+	)
+	if err != nil || ambiguous {
+		return nil, err
 	}
-	wtErr := wtStmt.Err()
-	wtStmt.Close()
-	if wtErr != nil {
-		return nil, wtErr
-	}
-	if len(matchedWTs) > 1 {
-		return nil, nil
-	}
-	if len(matchedWTs) == 1 {
-		repoOK, err := repositoryExists(rx, matchedWTs[0].repoID)
+	if found {
+		repoOK, err := repositoryExists(rx, wt.repoID)
 		if err != nil || !repoOK {
 			return nil, err
 		}
-		repoID := matchedWTs[0].repoID
-		wtID := matchedWTs[0].wtID
 		return &QueryAnchor{
 			Mechanism:    ScopeCwdOnly,
-			RepositoryID: &repoID,
-			WorktreeID:   &wtID,
+			RepositoryID: &wt.repoID,
+			WorktreeID:   &wt.wtID,
 			CwdOnly:      true,
 		}, nil
 	}
 
-	repoStmt, _, err := rx.Conn().Prepare(`
-		SELECT repository_id, current_path
-		FROM repositories
-	`)
-	if err != nil {
+	repoID, found, ambiguous, err := scanUniquePathMatch(
+		rx,
+		`SELECT repository_id, current_path FROM repositories`,
+		normCwd,
+		1,
+		func(stmt *sqlite3.Stmt) (model.RepositoryID, bool) {
+			id, pErr := model.ParseRepositoryID(stmt.ColumnText(0))
+			return id, pErr == nil
+		},
+	)
+	if err != nil || ambiguous || !found {
 		return nil, err
 	}
-	var matchedRepos []model.RepositoryID
-	for repoStmt.Step() {
-		repoRaw := repoStmt.ColumnText(0)
-		repoPathRaw := repoStmt.ColumnText(1)
-		normRepo, validPath := wire.NormalizeLexicalAbsolute(repoPathRaw)
-		if !validPath || !wire.PathHasPrefix(normCwd, normRepo) {
-			continue
-		}
-		repoID, errR := model.ParseRepositoryID(repoRaw)
-		if errR != nil {
-			continue
-		}
-		matchedRepos = append(matchedRepos, repoID)
-		if len(matchedRepos) > 1 {
-			break
-		}
-	}
-	repoErr := repoStmt.Err()
-	repoStmt.Close()
-	if repoErr != nil {
-		return nil, repoErr
-	}
-	if len(matchedRepos) != 1 {
-		return nil, nil
-	}
-	repoID := matchedRepos[0]
 	return &QueryAnchor{
 		Mechanism:    ScopeCwdOnly,
 		RepositoryID: &repoID,
@@ -306,13 +279,6 @@ func findActiveWorktree(rx *store.ReadTx, wtID model.WorktreeID) (*store.Worktre
 		return nil, false, nil
 	}
 	return wt, true, nil
-}
-
-func equalPtr[T comparable](a, b *T) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
 }
 
 func clonePtr[T any](p *T) *T {

@@ -6,14 +6,12 @@ import (
 	"context"
 	"errors"
 	"time"
-	"unicode/utf8"
 
 	"evertrace/core/buildinfo"
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
 	"evertrace/edge/wire"
-	"evertrace/edge/wire/pi"
 )
 
 func handleNativeToolUse(
@@ -31,31 +29,6 @@ func handleNativeToolUse(
 	}
 	switch native.HookEventName {
 	case wire.EventPreToolUse:
-		if native.HostKind == wire.HostPi && snap.RecoveryGate == wire.RecoveryGateActive {
-			if pi.IsReadOnlyTool(native.ToolName) {
-				return emitRecoveryAllow(wire.HostPi, out)
-			}
-			if pi.IsTruncatedToolInput(native.ToolInput) {
-				reason := denyReasonPiToolTrunc
-				if native.ToolName == "bash" {
-					reason = denyReasonPiBashTrunc
-				}
-				return emitRecoveryBlock(wire.HostPi, out, reason)
-			}
-			if !utf8.Valid(rawBytes) {
-				return emitRecoveryBlock(wire.HostPi, out, denyReasonInvalidTool)
-			}
-			return blockingRecoveryPretool(
-				wire.HostPi,
-				snap,
-				string(rawBytes),
-				native.Cwd,
-				native.ToolName == "bash",
-				started,
-				out,
-			)
-		}
-
 		return nil
 
 	case wire.EventPostToolUse:
@@ -134,7 +107,7 @@ func sendSessionSourceObservation(
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), remaining)
 	defer cancel()
-	client, err := ipc.Connect(ctx, snap.RecoverySocketPath, buildinfo.Version, ipc.ClientHook, remaining)
+	client, err := ipc.Connect(ctx, snap.SocketPath, buildinfo.Version, ipc.ClientHook, remaining)
 	if err != nil {
 		return
 	}
@@ -178,7 +151,7 @@ func bindingRewrite(
 
 	ctx, cancel := context.WithTimeout(context.Background(), remaining)
 	defer cancel()
-	client, err := ipc.Connect(ctx, snap.RecoverySocketPath, buildinfo.Version, ipc.ClientHook, remaining)
+	client, err := ipc.Connect(ctx, snap.SocketPath, buildinfo.Version, ipc.ClientHook, remaining)
 	if err != nil {
 		return err
 	}

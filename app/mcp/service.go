@@ -31,7 +31,6 @@ type Request struct {
 	Input        string
 	Refs         []string
 	ClientCwd    string
-	PeerCred     *ipc.PeerCredentials
 }
 
 type CallOutcome struct {
@@ -88,7 +87,6 @@ func NewService(sc ServiceConfig) (*Service, error) {
 	if procSvc == nil {
 		procSvc = procedure.NewService(
 			sc.Store,
-			procedure.WithClock(func() int64 { return clk().UnixMicro() }),
 			procedure.WithIncludeProbationary(cfg.Procedure.IncludeProbationary),
 		)
 	}
@@ -155,7 +153,6 @@ func (s *Service) HandleMcpCall(
 	connectionID string,
 	reqID model.RequestID,
 	cmd ipc.McpCallCommand,
-	peer *ipc.PeerCredentials,
 ) (*CallOutcome, error) {
 	return s.Handle(ctx, Request{
 		ConnectionID: connectionID,
@@ -165,7 +162,6 @@ func (s *Service) HandleMcpCall(
 		Input:        cmd.Input.Input,
 		Refs:         cmd.Input.Refs,
 		ClientCwd:    cmd.ClientCwd,
-		PeerCred:     peer,
 	})
 }
 
@@ -273,7 +269,7 @@ func (s *Service) buildLiveAuthorizer(binding ResolvedScope, cfg config.Config) 
 func (s *Service) buildSearchService(cfg config.Config, liveAuth *liveReadAuthorizer, fallbackWtID *model.WorktreeID) *search.Service {
 	var vitRecorder search.VitalityRecorder
 	if s.vitality != nil {
-		vitRecorder = &vitalityAdapter{engine: s.vitality}
+		vitRecorder = s.vitality
 	}
 	return &search.Service{
 		Store:            s.store,
@@ -317,7 +313,7 @@ func (s *Service) handleSearch(
 	searchSvc := s.buildSearchService(cfg, liveAuth, anchor.WorktreeID)
 	searchWS := workspaceForSearchService(binding.Workspace)
 	searchAnchor := anchor.ToSearchAnchor()
-	if searchAnchor.TaskID == nil && searchAnchor.RepositoryID != nil && binding.Workspace.Kind != wire.WorkspaceWorktree {
+	if searchAnchor.RepositoryID != nil && binding.Workspace.Kind != wire.WorkspaceWorktree {
 		searchAnchor.WorktreeID = nil
 	}
 	res, err := searchSvc.Search(ctx, search.SearchRequest{
@@ -336,7 +332,7 @@ func (s *Service) handleSearch(
 		return nil, err
 	}
 
-	env := mapSearchResultToEnvelope(reqID, scopeLabel, res)
+	env := mapQueryResultToEnvelope(reqID, scopeLabel, res.Status, res.Freshness, res.Completeness, res.Items, res.Warnings, res.Truncated, res.NextRefs)
 	return s.finalizeOutcome(model.McpActionSearch, env, targetBytesForAction(model.McpActionSearch, cfg)), nil
 }
 
@@ -363,7 +359,7 @@ func (s *Service) handleGet(
 		return nil, err
 	}
 
-	env := mapGetResultToEnvelope(reqID, scopeLabel, res)
+	env := mapQueryResultToEnvelope(reqID, scopeLabel, res.Status, res.Freshness, res.Completeness, res.Items, res.Warnings, res.Truncated, res.NextRefs)
 	return s.finalizeOutcome(model.McpActionGet, env, targetBytesForAction(model.McpActionGet, cfg)), nil
 }
 
@@ -430,7 +426,6 @@ func (s *Service) runMCPAdd(
 		Refs:       req.Refs,
 	}
 	if anchor != nil {
-		addReq.TaskID = anchor.TaskID
 		addReq.RepositoryID = anchor.RepositoryID
 		addReq.WorktreeID = anchor.WorktreeID
 	}
@@ -463,7 +458,6 @@ func (s *Service) handleOrganize(
 	reviewSvc := s.buildReviewService(cfg, cfgHash, liveAuth)
 	outcome, err := reviewSvc.MCPOrganize(ctx, governance.MCPOrganizeRequest{
 		RequestID:    reqID,
-		TaskID:       anchor.TaskID,
 		RepositoryID: anchor.RepositoryID,
 		WorktreeID:   anchor.WorktreeID,
 		ScopeLabel:   scopeLabel,
@@ -506,36 +500,28 @@ func workspaceForSearchService(ws wire.PublicWorkspace) string {
 	}
 }
 
-func mapSearchResultToEnvelope(reqID model.RequestID, scopeLabel string, res *search.SearchResult) *ipc.McpResultEnvelope {
+func mapQueryResultToEnvelope(
+	reqID model.RequestID,
+	scopeLabel string,
+	status search.ServiceStatus,
+	freshness string,
+	completeness search.RetrievalCompleteness,
+	items []search.ServiceItem,
+	warnings []string,
+	truncated bool,
+	nextRefs []string,
+) *ipc.McpResultEnvelope {
 	env := &ipc.McpResultEnvelope{
 		SchemaVersion: EnvelopeSchemaVersion,
 		RequestID:     reqID,
-		Status:        mapSearchStatus(res.Status),
+		Status:        mapMcpStatus(string(status)),
 		Scope:         scopeLabel,
-		Freshness:     defaultStr(res.Freshness, "current"),
-		Completeness:  defaultStr(string(res.Completeness), "unknown"),
-		Items:         mapServiceItems(res.Items),
-		Warnings:      codec.NonNilSlice[string](slices.Clone(res.Warnings)),
-		Truncated:     res.Truncated,
-		NextRefs:      codec.NonNilSlice[string](slices.Clone(res.NextRefs)),
-		AuditRef:      nil,
-	}
-	normalizeEnvelopeSlices(env)
-	return env
-}
-
-func mapGetResultToEnvelope(reqID model.RequestID, scopeLabel string, res *search.GetResult) *ipc.McpResultEnvelope {
-	env := &ipc.McpResultEnvelope{
-		SchemaVersion: EnvelopeSchemaVersion,
-		RequestID:     reqID,
-		Status:        mapSearchStatus(res.Status),
-		Scope:         scopeLabel,
-		Freshness:     defaultStr(res.Freshness, "current"),
-		Completeness:  defaultStr(string(res.Completeness), "unknown"),
-		Items:         mapServiceItems(res.Items),
-		Warnings:      codec.NonNilSlice[string](slices.Clone(res.Warnings)),
-		Truncated:     res.Truncated,
-		NextRefs:      codec.NonNilSlice[string](slices.Clone(res.NextRefs)),
+		Freshness:     defaultStr(freshness, "current"),
+		Completeness:  defaultStr(string(completeness), "unknown"),
+		Items:         mapServiceItems(items),
+		Warnings:      codec.NonNilSlice[string](slices.Clone(warnings)),
+		Truncated:     truncated,
+		NextRefs:      codec.NonNilSlice[string](slices.Clone(nextRefs)),
 		AuditRef:      nil,
 	}
 	normalizeEnvelopeSlices(env)
@@ -573,7 +559,7 @@ func mapGovernanceOutcomeToEnvelope(reqID model.RequestID, out *governance.MCPAc
 	env := &ipc.McpResultEnvelope{
 		SchemaVersion: EnvelopeSchemaVersion,
 		RequestID:     reqID,
-		Status:        mapGovernanceStatus(out.Status),
+		Status:        mapMcpStatus(out.Status),
 		Scope:         defaultStr(out.Scope, "unresolved"),
 		Freshness:     defaultStr(out.Freshness, "unknown"),
 		Completeness:  defaultStr(out.Completeness, "unknown"),
@@ -625,50 +611,11 @@ func mapServiceItems(items []search.ServiceItem) ipc.McpItems {
 	return out
 }
 
-func mapSearchStatus(st search.ServiceStatus) ipc.McpStatus {
-	switch st {
-	case search.StatusOk:
-		return ipc.McpStatusOk
-	case search.StatusNoMatch:
-		return ipc.McpStatusNoMatch
-	case search.StatusPartial:
-		return ipc.McpStatusPartial
-	case search.StatusDegradedIndex:
-		return ipc.McpStatusDegradedIndex
-	case search.StatusScopeUnresolved:
-		return ipc.McpStatusScopeUnresolved
-	case search.StatusUntrusted:
-		return ipc.McpStatusUntrusted
-	case search.StatusConflict:
-		return ipc.McpStatusConflict
-	case search.StatusInvalidInput:
-		return ipc.McpStatusInvalidInput
-	case search.StatusNotFound:
-		return ipc.McpStatusNotFound
-	default:
-		return ipc.McpStatusPartial
+func mapMcpStatus(st string) ipc.McpStatus {
+	if s := ipc.McpStatus(st); s.Valid() {
+		return s
 	}
-}
-
-func mapGovernanceStatus(st string) ipc.McpStatus {
-	switch st {
-	case "ok":
-		return ipc.McpStatusOk
-	case "partial":
-		return ipc.McpStatusPartial
-	case "conflict":
-		return ipc.McpStatusConflict
-	case "invalid_input":
-		return ipc.McpStatusInvalidInput
-	case "scope_unresolved":
-		return ipc.McpStatusScopeUnresolved
-	case "untrusted":
-		return ipc.McpStatusUntrusted
-	case "not_found":
-		return ipc.McpStatusNotFound
-	default:
-		return ipc.McpStatusPartial
-	}
+	return ipc.McpStatusPartial
 }
 
 func emptyEnvelope(reqID model.RequestID, status ipc.McpStatus, scope, completeness string, warnings ...string) *ipc.McpResultEnvelope {

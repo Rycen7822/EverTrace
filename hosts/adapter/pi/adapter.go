@@ -29,10 +29,9 @@ func New() *Adapter {
 }
 
 var (
-	_ adapter.HostAdapter           = (*Adapter)(nil)
-	_ adapter.SessionAdapter        = (*Adapter)(nil)
-	_ adapter.InstallAdapter        = (*Adapter)(nil)
-	_ adapter.TrustInventoryAdapter = (*Adapter)(nil)
+	_ adapter.HostAdapter    = (*Adapter)(nil)
+	_ adapter.SessionAdapter = (*Adapter)(nil)
+	_ adapter.InstallAdapter = (*Adapter)(nil)
 )
 
 func (*Adapter) Kind() adapter.HostKind     { return adapter.HostPi }
@@ -45,8 +44,4 @@ func (*Adapter) TailScanCap() int64         { return TailScanCapBytes }
 // SanitizeForSurface strips thinking/signature/image.data and drops (returns nil, changed) if > maxBytes.
 func (*Adapter) SanitizeForSurface(protected []byte, maxBytes int) ([]byte, bool) {
 	return security.SanitizePiSurface(protected, maxBytes)
-}
-
-func (*Adapter) ParseSkillFrontmatter(protected []byte, fallbackName string) (string, string, error) {
-	return adapter.ParseScalarSkillFrontmatter(protected, fallbackName)
 }

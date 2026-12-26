@@ -4,10 +4,13 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
+	"unicode"
 
 	"golang.org/x/sys/unix"
 
 	"evertrace/core/security"
+	"evertrace/edge/wire"
 )
 
 var (
@@ -168,4 +171,106 @@ func AncestorsAreRealDirs(path string, allowMissing bool) (bool, error) {
 		}
 		cur = parent
 	}
+}
+
+func LstatNoFollow(path string) (unix.Stat_t, error) {
+	var st unix.Stat_t
+	if err := security.LstatNoEINTR(path, &st); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return unix.Stat_t{}, ErrSafeNotFound
+		}
+		return unix.Stat_t{}, ErrSafeIO
+	}
+	return st, nil
+}
+
+func ValidateSafeStat(st *unix.Stat_t, wantType uint32, allowedUIDs []uint32) error {
+	return validateSafeStatMode(st, wantType, allowedUIDs)
+}
+
+func CheckDir(path string, allowedUIDs []uint32) (security.FileIdentity, error) {
+	st, err := LstatNoFollow(path)
+	if err != nil {
+		return security.FileIdentity{}, err
+	}
+	if err := validateSafeStatMode(&st, unix.S_IFDIR, allowedUIDs); err != nil {
+		return security.FileIdentity{}, err
+	}
+	return security.FileIdentityFromStat(&st), nil
+}
+
+func CheckFile(path string, allowedUIDs []uint32) (security.FileIdentity, error) {
+	st, err := LstatNoFollow(path)
+	if err != nil {
+		return security.FileIdentity{}, err
+	}
+	if err := validateSafeStatMode(&st, unix.S_IFREG, allowedUIDs); err != nil {
+		return security.FileIdentity{}, err
+	}
+	return security.FileIdentityFromStat(&st), nil
+}
+
+func CheckOptionalDir(dir string, allowedUIDs []uint32) (*security.FileIdentity, error) {
+	norm, ok := wire.NormalizeLexicalAbsolute(dir)
+	if !ok {
+		return nil, ErrSafeInvalidType
+	}
+	realDirs, err := AncestorsAreRealDirs(norm, true)
+	if err != nil {
+		return nil, ErrSafeIO
+	}
+	if !realDirs {
+		return nil, ErrSafeInvalidType
+	}
+	id, err := CheckDir(norm, allowedUIDs)
+	if errors.Is(err, ErrSafeNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &id, nil
+}
+
+func ReadOptionalBoundedFile(path string, allowedUIDs []uint32, maxBytes int64) ([]byte, security.FileIdentity, bool, error) {
+	return ReadRegularNoFollowAt(unix.AT_FDCWD, path, maxBytes, allowedUIDs, nil, true)
+}
+
+func IsPrefixedBasename(name, prefix string) bool {
+	return name == prefix ||
+		strings.HasPrefix(name, prefix+"-") ||
+		strings.HasPrefix(name, prefix+"_") ||
+		strings.HasPrefix(name, prefix+".")
+}
+
+func CompletedDirectory(dir, after string) bool {
+	if after == "" {
+		return false
+	}
+	for {
+		dirSeg, dirRest, dirHas := strings.Cut(dir, "/")
+		afterSeg, afterRest, afterHas := strings.Cut(after, "/")
+		if afterSeg > dirSeg {
+			return true
+		}
+		if afterSeg < dirSeg {
+			return false
+		}
+		if !dirHas {
+			return !afterHas || afterRest == ""
+		}
+		if !afterHas {
+			return false
+		}
+		dir, after = dirRest, afterRest
+	}
+}
+
+func HasControlChars(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
 }

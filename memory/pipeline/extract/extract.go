@@ -778,15 +778,7 @@ func resolveTargetTx(r store.Reader, job store.Job) (model.SemanticDigestID, mod
 		SELECT e.payload_json
 		FROM work_episodes e
 		WHERE e.revision_id = ? AND e.is_current = 1
-		  AND (e.repository_id IS NULL OR (
-		    NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id)
-		    AND NOT EXISTS (
-		      SELECT 1 FROM repositories r
-		      WHERE r.repository_id = e.repository_id
-		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		    )
-		  ))
-	`, job.TargetRevision)
+		  AND `+NullableRepoAllowedSQL("e.repository_id"), job.TargetRevision)
 	if err != nil {
 		if errors.Is(err, errDecodeJSON) {
 			return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
@@ -801,15 +793,7 @@ func resolveTargetTx(r store.Reader, job store.Job) (model.SemanticDigestID, mod
 		SELECT d.payload_json
 		FROM semantic_digests d
 		WHERE d.semantic_digest_id = ?
-		  AND (d.repository_id IS NULL OR (
-		    NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
-		    AND NOT EXISTS (
-		      SELECT 1 FROM repositories r
-		      WHERE r.repository_id = d.repository_id
-		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		    )
-		  ))
-	`, digestID.String())
+		  AND `+NullableRepoAllowedSQL("d.repository_id"), digestID.String())
 	if err != nil {
 		if errors.Is(err, errDecodeJSON) {
 			return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
@@ -829,57 +813,55 @@ func resolveTargetTx(r store.Reader, job store.Job) (model.SemanticDigestID, mod
 	return digestID, *ep, *digest, true, nil
 }
 
-func loadCurrentClosedEpisodes(r store.Reader) ([]model.WorkEpisode, error) {
+type DigestWithSeq struct {
+	Digest model.SemanticDigest
+	Seq    uint64
+}
+
+func LoadAllowedEpisodes(r store.Reader, extraWhere string, args ...any) ([]model.WorkEpisode, error) {
 	return loadJSONRows[model.WorkEpisode](r, `
 		SELECT e.payload_json
 		FROM work_episodes e
 		WHERE e.is_current = 1
-		  AND e.lifecycle_status = 'closed'
-		  AND e.repository_id IS NOT NULL
-		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id)
-		  AND NOT EXISTS (
-		    SELECT 1 FROM repositories r
-		    WHERE r.repository_id = e.repository_id
-		      AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		  )
-		  AND (e.worktree_id IS NULL OR (
-		    NOT EXISTS (
-		      SELECT 1 FROM worktrees w
-		      JOIN scope_purges sp ON sp.repository_id = w.repository_id
-		      WHERE w.worktree_id = e.worktree_id
-		    )
-		    AND NOT EXISTS (
-		      SELECT 1 FROM worktrees w
-		      JOIN repositories r ON r.repository_id = w.repository_id
-		      WHERE w.worktree_id = e.worktree_id
-		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		    )
-		  ))
+		  AND e.repository_id IS NOT NULL`+extraWhere+`
+		  AND `+RepoAllowedSQL("e.repository_id")+`
+		  AND `+NullableWorktreeAllowedSQL("e.worktree_id")+`
 		ORDER BY e.episode_id ASC
-	`)
+	`, args...)
+}
+
+func LoadEnrichedDigestsWithSeq(r store.Reader, extraWhere string, args ...any) (map[model.SemanticDigestID]DigestWithSeq, error) {
+	out := make(map[model.SemanticDigestID]DigestWithSeq)
+	err := sqlite.ForEach(r.Conn(), `
+		SELECT d.updated_seq, d.payload_json
+		FROM semantic_digests d
+		WHERE d.status = 'llm_enriched'`+extraWhere+`
+		  AND `+NullableRepoAllowedSQL("d.repository_id"), func(stmt *sqlite3.Stmt) error {
+		seq := uint64(max(stmt.ColumnInt64(0), 0))
+		var d model.SemanticDigest
+		if json.Unmarshal([]byte(stmt.ColumnText(1)), &d) == nil {
+			out[d.SemanticDigestID] = DigestWithSeq{Digest: d, Seq: seq}
+		}
+		return nil
+	}, args...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func loadCurrentClosedEpisodes(r store.Reader) ([]model.WorkEpisode, error) {
+	return LoadAllowedEpisodes(r, ` AND e.lifecycle_status = 'closed'`)
 }
 
 func loadSemanticDigestsMap(r store.Reader) (map[model.SemanticDigestID]model.SemanticDigest, error) {
-	rows, err := loadJSONRows[model.SemanticDigest](r, `
-		SELECT d.payload_json
-		FROM semantic_digests d
-		WHERE d.status = 'llm_enriched'
-		  AND (d.repository_id IS NULL
-		   OR (
-		     NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
-		     AND NOT EXISTS (
-		       SELECT 1 FROM repositories r
-		       WHERE r.repository_id = d.repository_id
-		         AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		     )
-		   ))
-	`)
+	rows, err := LoadEnrichedDigestsWithSeq(r, "")
 	if err != nil {
 		return nil, err
 	}
 	out := make(map[model.SemanticDigestID]model.SemanticDigest, len(rows))
-	for _, d := range rows {
-		out[d.SemanticDigestID] = d
+	for id, ds := range rows {
+		out[id] = ds.Digest
 	}
 	return out, nil
 }

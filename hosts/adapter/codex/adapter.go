@@ -29,10 +29,9 @@ type Adapter struct {
 }
 
 var (
-	_ adapter.HostAdapter           = (*Adapter)(nil)
-	_ adapter.SessionAdapter        = (*Adapter)(nil)
-	_ adapter.InstallAdapter        = (*Adapter)(nil)
-	_ adapter.TrustInventoryAdapter = (*Adapter)(nil)
+	_ adapter.HostAdapter    = (*Adapter)(nil)
+	_ adapter.SessionAdapter = (*Adapter)(nil)
+	_ adapter.InstallAdapter = (*Adapter)(nil)
 )
 
 func New() *Adapter {

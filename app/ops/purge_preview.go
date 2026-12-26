@@ -122,7 +122,6 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 	evCnt := countQ(`SELECT COUNT(*) FROM source_records WHERE repository_id = ?`, repoStr)
 	wsCnt := countQ(`SELECT COUNT(DISTINCT workstream_id) FROM workstreams WHERE repository_id = ?`, repoStr)
 	epCnt := countQ(`SELECT COUNT(DISTINCT episode_id) FROM work_episodes WHERE repository_id = ?`, repoStr)
-	recCnt := countQ(`SELECT COUNT(*) FROM recovery_bundles WHERE repository_id = ?`, repoStr)
 	if qErr != nil {
 		return nil, qErr
 	}
@@ -250,7 +249,7 @@ func maintBuildPurgePreview(rx *store.ReadTx, dataDir string, repoID model.Repos
 		AffectedWorkCount:                      wsCnt + epCnt,
 		AffectedAtomCount:                      atomCnt,
 		AffectedProcedureCount:                 procCnt,
-		AffectedRecoveryCount:                  recCnt,
+		AffectedRecoveryCount:                  0,
 		RelationshipOnlyCount:                  relCnt,
 		EstimatedReclaimableBytes:              estBytes,
 		Blockers:                               blockers,
@@ -462,13 +461,6 @@ func maintCollectRepoRefSeeds(
 		}
 		return nil
 	}); err != nil {
-		return nil, err
-	}
-
-	if err := govForEachRow(conn, `SELECT job_id FROM capability_inventories WHERE repository_id = ?`, func(stmt *sqlite3.Stmt) error {
-		addRepoRef(stmt.ColumnText(0))
-		return nil
-	}, repoStr); err != nil {
 		return nil, err
 	}
 

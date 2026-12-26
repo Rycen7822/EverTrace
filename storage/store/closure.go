@@ -415,7 +415,7 @@ func GetRepositoryGateStates(r Reader, repoIDs []string) (map[string]RepositoryG
 		qRepo := `
 			SELECT repository_id, repository_revision, predecessor_revision, derived_from,
 			       object_format, common_dir_dev, common_dir_ino, current_path,
-			       user_disabled, trust_revoked, revalidated_inventory_id,
+			       user_disabled, trust_revoked,
 			       recorded_at_us, updated_seq, payload_json
 			FROM repositories
 			WHERE repository_id IN (` + ph + `)`

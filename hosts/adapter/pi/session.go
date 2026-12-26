@@ -246,7 +246,7 @@ func (*Adapter) WalkPage(
 			if !ValidEncodedCwdDir(entry.Name) {
 				return adapter.WalkPageResult{}, ErrUnsupported
 			}
-			if completedDirectory(after, entry.Name) {
+			if adapter.CompletedDirectory(entry.Name, after) {
 				continue
 			}
 			children, err := listDir(entry.Name)
@@ -1050,20 +1050,6 @@ func rawKeyEquals(data []byte, key jsonscan.RawStr, target string) bool {
 	return ok && decoded == target
 }
 
-func completedDirectory(after, dirName string) bool {
-	if after == "" {
-		return false
-	}
-	afterDir, afterRest, _ := strings.Cut(after, "/")
-	if afterDir > dirName {
-		return true
-	}
-	if afterDir < dirName {
-		return false
-	}
-	return afterRest == ""
-}
-
 func validFilenameTimestamp(value string) bool {
 	if len(value) != 24 {
 		return false
@@ -1111,10 +1097,5 @@ func isASCIIAlnum(b byte) bool {
 }
 
 func hasControlChars(s string) bool {
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
+	return adapter.HasControlChars(s)
 }

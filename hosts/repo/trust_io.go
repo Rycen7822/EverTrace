@@ -91,34 +91,6 @@ func isSafeOwnedStat(st *unix.Stat_t, wantType uint32, euid uint32) bool {
 	return st.Mode&unix.S_IFMT == wantType && st.Uid == euid && st.Mode&0o022 == 0
 }
 
-func checkSafeOptionalStat(path string, wantType uint32, euid uint32) (unix.Stat_t, bool, error) {
-	var st unix.Stat_t
-	err := security.LstatNoEINTR(path, &st)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return unix.Stat_t{}, false, nil
-		}
-		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
-			return unix.Stat_t{}, false, ErrTrustUnsafePath
-		}
-		return unix.Stat_t{}, false, ErrTrustIO
-	}
-	if !isSafeOwnedStat(&st, wantType, euid) {
-		return unix.Stat_t{}, false, ErrTrustUnsafePath
-	}
-	return st, true, nil
-}
-
-func checkSafeOptionalDirBoundary(dir string, euid uint32) (unix.Stat_t, bool, error) {
-	if _, ok := wire.NormalizeLexicalAbsolute(dir); !ok {
-		return unix.Stat_t{}, false, ErrTrustUnsafePath
-	}
-	if !ancestorsAreRealDirs(dir, true) {
-		return unix.Stat_t{}, false, ErrTrustUnsafePath
-	}
-	return checkSafeOptionalStat(dir, unix.S_IFDIR, euid)
-}
-
 func mapTrustSafeReadErr(err error, changedAsUnsafe bool) error {
 	switch {
 	case errors.Is(err, adapter.ErrSafeOversize):
@@ -190,32 +162,4 @@ func ReadSafeOptionalOwnedFile(dir, fileName string, maxBytes int64) ([]byte, se
 		return nil, security.FileIdentity{}, false, ErrTrustIO
 	}
 	return buf, id, true, nil
-}
-
-func forEachSafeProjectJSON(ctx context.Context, projectsPath string, maxFiles int, fn func(name, fullPath string) error) error {
-	entries, err := os.ReadDir(projectsPath)
-	if err != nil {
-		return ErrTrustIO
-	}
-	count := 0
-	for _, entry := range entries {
-		if ctx != nil && ctx.Err() != nil {
-			return ErrTrustDeadline
-		}
-		name := entry.Name()
-		if filepath.Ext(name) != ".json" {
-			continue
-		}
-		if !utf8.ValidString(name) {
-			return ErrTrustUnsafePath
-		}
-		count++
-		if count > maxFiles {
-			return ErrTrustOversize
-		}
-		if err := fn(name, filepath.Join(projectsPath, name)); err != nil {
-			return err
-		}
-	}
-	return nil
 }

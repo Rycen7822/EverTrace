@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"evertrace/edge/semver"
@@ -16,7 +15,6 @@ import (
 )
 
 const (
-	defaultProbeTimeout = 3 * time.Second
 	maxProbeOutputBytes = 16 * 1024
 	shebangHeaderBytes  = 256
 )
@@ -30,10 +28,7 @@ func DefaultAgentDir(home, envAgentDir string) (string, error) {
 }
 
 func IsExecutableBasename(name string) bool {
-	return name == "pi" ||
-		strings.HasPrefix(name, "pi-") ||
-		strings.HasPrefix(name, "pi_") ||
-		strings.HasPrefix(name, "pi.")
+	return adapter.IsPrefixedBasename(name, "pi")
 }
 
 func NormalizeExecutablePath(executable string) (string, error) {
@@ -148,14 +143,16 @@ func (*Adapter) ProbeHost(ctx context.Context, exe, configDir string) (adapter.H
 		}
 	}
 
-	probeCtx, cancel := withBoundedProbeTimeout(ctx)
-	defer cancel()
-
 	var env []string
 	if configDir != "" {
 		env = []string{"PI_CODING_AGENT_DIR=" + configDir}
 	}
 
+	probeOpts := adapter.ProbeCommandOpts{
+		MaxBytes:       maxProbeOutputBytes,
+		ExtraEnv:       env,
+		FailOnOverflow: true,
+	}
 	var (
 		status      int
 		stdout      string
@@ -163,9 +160,9 @@ func (*Adapter) ProbeHost(ctx context.Context, exe, configDir string) (adapter.H
 	)
 	if runtime, ok := ResolveVerifiedShebangRuntime(normalized, canonical); ok {
 		runtimePath = runtime
-		status, stdout, err = runBoundedCommand(probeCtx, runtime, []string{canonical, "--version"}, env)
+		status, stdout, err = adapter.RunBoundedProbeCommand(ctx, runtime, []string{canonical, "--version"}, probeOpts)
 	} else {
-		status, stdout, err = runBoundedCommand(probeCtx, normalized, []string{"--version"}, env)
+		status, stdout, err = adapter.RunBoundedProbeCommand(ctx, normalized, []string{"--version"}, probeOpts)
 	}
 	if err != nil {
 		return adapter.HostProbe{}, err
@@ -214,27 +211,6 @@ func validPiExecutableName(requested, canonical string) bool {
 		base := filepath.Base(p)
 		return base == "codex" || strings.HasPrefix(base, "codex-")
 	}
-	isPi := func(p string) bool {
-		return IsExecutableBasename(filepath.Base(p))
-	}
-	return !isCodex(requested) && !isCodex(canonical) && (isPi(requested) || isPi(canonical))
-}
-
-func withBoundedProbeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= defaultProbeTimeout {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, defaultProbeTimeout)
-}
-
-func runBoundedCommand(ctx context.Context, exe string, args []string, extraEnv []string) (int, string, error) {
-	return adapter.RunBoundedProbeCommand(ctx, exe, args, adapter.ProbeCommandOpts{
-		Timeout:        defaultProbeTimeout,
-		MaxBytes:       maxProbeOutputBytes,
-		ExtraEnv:       extraEnv,
-		FailOnOverflow: true,
-	})
+	return !isCodex(requested) && !isCodex(canonical) &&
+		(IsExecutableBasename(filepath.Base(requested)) || IsExecutableBasename(filepath.Base(canonical)))
 }

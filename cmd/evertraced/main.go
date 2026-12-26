@@ -37,8 +37,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	opts := daemon.Options{
 		ConfigPath:      parsed.ConfigPath,
 		Maintenance:     parsed.Maintenance,
-		BrowseOnly:      parsed.BrowseOnly,
-		VerifyJournal:   parsed.VerifyJournal,
 		BuildVersion:    buildinfo.Version,
 		WebLeaseFactory: newWebLeaseStarter,
 	}
@@ -64,10 +62,7 @@ func newWebLeaseStarter(d *daemon.Daemon) daemon.WebLeaseStarter {
 			},
 			QueueSessionImport:  d.QueueSessionImport,
 			RevokeSessionAccess: d.RevokeSessionAccess,
-			RunRegisteredHostCanary: func(ctx context.Context, hostID string) (*ipc.HostCanaryDiagnostic, error) {
-				return d.RunRegisteredHostCanary(ctx, hostID, nil)
-			},
-			ConfigRead: d.ConfigRead,
+			ConfigRead:          d.ConfigRead,
 			ConfigWriteOptimistic: func(ctx context.Context, requestID, source, expectedFileHash string) (*ipc.ConfigReloadResponse, error) {
 				return d.ConfigWriteOptimistic(ctx, requestID, source, expectedFileHash, config.ReloadSourceWeb)
 			},

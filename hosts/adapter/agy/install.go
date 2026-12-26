@@ -473,19 +473,11 @@ func renderMCPConfigJSON(paths adapter.ManagedInstallPaths, hostConfig string) (
 	return adapter.MarshalPrettyJSON(payload)
 }
 
-func FormatHookCommand(hookExe, dataRoot string) (string, error) {
-	if !validLexAbs(hookExe) || !validLexAbs(dataRoot) {
-		return "", adapter.ErrInstallInvalidType
-	}
-	return adapter.FormatHookCommand(hookExe, dataRoot)
-}
-
-func ParseHookCommand(command, dataRoot string) (string, error) {
-	return adapter.ParseHookCommand(command, dataRoot)
-}
-
 func renderHooksJSON(hookExe, dataRoot string) ([]byte, error) {
-	cmd, err := FormatHookCommand(hookExe, dataRoot)
+	if !validLexAbs(hookExe) || !validLexAbs(dataRoot) {
+		return nil, adapter.ErrInstallInvalidType
+	}
+	cmd, err := adapter.FormatHookCommand(hookExe, dataRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -639,7 +631,7 @@ func parseHookHandler(h managedHookHandlerJSON, dataRoot string) (string, error)
 		h.Timeout == nil || *h.Timeout != hookTimeoutSecs {
 		return "", adapter.ErrInstallInvalidType
 	}
-	return ParseHookCommand(*h.Command, dataRoot)
+	return adapter.ParseHookCommand(*h.Command, dataRoot)
 }
 
 func parseManagedHooksJSON(raw []byte, dataRoot string) (string, error) {

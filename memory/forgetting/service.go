@@ -526,30 +526,6 @@ func (e *Engine) RecordCorroboration(ctx context.Context, kind, id string, nowUS
 	})
 }
 
-// WakeManual reactivates a live object; returns ErrMemoryForgotten if forgotten or repo-purged
-// and ErrMemoryNotFound if absent.
-func (e *Engine) WakeManual(ctx context.Context, kind, id string, nowUS int64) error {
-	return e.mutateVitality(ctx, kind, id, nowUS, func(cur *store.MemoryVitality, atUS int64) bool {
-		activateVitality(cur, atUS)
-		cur.ManualWakeAtUS = max(cur.ManualWakeAtUS, atUS)
-		cur.LastStrongUseAtUS = max(cur.LastStrongUseAtUS, atUS)
-		return true
-	})
-}
-
-func (e *Engine) IsNegativePair(ctx context.Context, scopeKind, idA, revA, idB, revB string) (bool, error) {
-	if idA == "" || idB == "" || idA == idB {
-		return false, nil
-	}
-	var matched bool
-	err := e.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var err error
-		matched, err = rx.HasMatchingNegativePair(scopeKind, idA, revA, idB, revB)
-		return err
-	})
-	return matched, err
-}
-
 func loadSnapshotInput(rx *store.ReadTx) (SnapshotInput, []store.ObjectDeletion, []string, int64, error) {
 	conn := rx.Conn()
 	proposals, err := loadCurrentProposals(conn)

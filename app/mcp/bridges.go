@@ -10,7 +10,6 @@ import (
 	"evertrace/app/governance"
 	"evertrace/core/model"
 	"evertrace/hosts/repo"
-	"evertrace/memory/forgetting"
 	"evertrace/memory/procedure"
 	"evertrace/memory/search"
 	"evertrace/storage/store"
@@ -247,24 +246,4 @@ func mapSearchIntent(intent search.SearchIntent) procedure.SearchIntent {
 	default:
 		return procedure.IntentStageAssistance
 	}
-}
-
-type vitalityAdapter struct {
-	engine *forgetting.Engine
-}
-
-var _ search.VitalityRecorder = (*vitalityAdapter)(nil)
-
-func (v *vitalityAdapter) RecordWeakHits(ctx context.Context, kind string, ids []string, nowUS int64) error {
-	if v == nil || v.engine == nil {
-		return nil
-	}
-	return v.engine.RecordWeakHits(ctx, kind, ids, nowUS)
-}
-
-func (v *vitalityAdapter) RecordStrongUse(ctx context.Context, kind, id string, wakeDormant bool, nowUS int64) error {
-	if v == nil || v.engine == nil {
-		return nil
-	}
-	return v.engine.RecordStrongUse(ctx, kind, id, wakeDormant, nowUS)
 }

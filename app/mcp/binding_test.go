@@ -150,9 +150,6 @@ func TestBindingCapacity256AndEvictionAfterTTL(t *testing.T) {
 			t.Fatalf("Issue #%d failed unexpectedly: %v", i, err)
 		}
 	}
-	if got := auth.ActiveClaimCount(); got != BindingCapacity {
-		t.Fatalf("ActiveClaimCount = %d, want %d", got, BindingCapacity)
-	}
 	if _, err := auth.Issue(makeIssue("sess-cap", orig, nil)); err != ErrScopeUnresolved {
 		t.Fatalf("257th Issue expected ErrScopeUnresolved, got %v", err)
 	}
@@ -201,9 +198,6 @@ func TestBindingHMACPathHintCanonicalizationAndOrderedRefs(t *testing.T) {
 	swapped := makeCall("add", grantOrdered.BoundWorkspace, "keep go vet clean", "ref:second", "ref:first")
 	if _, err := auth.Resolve(swapped); err != ErrScopeUnresolved {
 		t.Fatalf("swapped refs order MUST fail HMAC, got err=%v", err)
-	}
-	if auth.ActiveClaimCount() != 0 {
-		t.Fatalf("tampered attempt failed to consume claim, remaining=%d", auth.ActiveClaimCount())
 	}
 	if _, err := auth.Resolve(makeCall("add", grantOrdered.BoundWorkspace, "keep go vet clean", "ref:first", "ref:second")); err != ErrScopeUnresolved {
 		t.Fatalf("retrying with original refs after tamper must fail, got %v", err)
@@ -282,20 +276,16 @@ func TestBindingPinClientCwdAndAgyBoundCwdIsolation(t *testing.T) {
 
 	orig := makeCall("search", "@active", "needle")
 	reportA := &ObservedHostReport{
-		HostKind:           "agy",
-		Home:               "/home/u/.gemini",
-		ConfigRoot:         "/home/u/.gemini/config",
-		Cwd:                "/workspace/repo-a",
-		SelectionsObserved: true,
-		ObservedRoots:      repo.ObservedTrustRoots{VerifiedAgyConfigRoots: []string{"/home/u/.gemini/config"}},
+		HostKind:      "agy",
+		Home:          "/home/u/.gemini",
+		ConfigRoot:    "/home/u/.gemini/config",
+		ObservedRoots: repo.ObservedTrustRoots{VerifiedAgyConfigRoots: []string{"/home/u/.gemini/config"}},
 	}
 	reportB := &ObservedHostReport{
-		HostKind:           "agy",
-		Home:               "/home/u/.gemini",
-		ConfigRoot:         "/home/u/.gemini/config",
-		Cwd:                "/workspace/repo-b",
-		SelectionsObserved: true,
-		ObservedRoots:      repo.ObservedTrustRoots{VerifiedAgyConfigRoots: []string{"/home/u/.gemini/config"}},
+		HostKind:      "agy",
+		Home:          "/home/u/.gemini",
+		ConfigRoot:    "/home/u/.gemini/config",
+		ObservedRoots: repo.ObservedTrustRoots{VerifiedAgyConfigRoots: []string{"/home/u/.gemini/config"}},
 	}
 
 	grantA, err := auth.IssueWithReport(makeIssue("sess-a", orig, strPtr("/workspace/repo-a")), reportA)
@@ -329,37 +319,6 @@ func TestBindingPinClientCwdAndAgyBoundCwdIsolation(t *testing.T) {
 	}
 	if unbound.Mechanism != ScopeCwdOnly || unbound.BoundCwd != nil || unbound.EffectiveCwd(pluginCwd) != pluginCwd {
 		t.Fatalf("unbound call leaked bound_cwd: %+v eff=%q", unbound, unbound.EffectiveCwd(pluginCwd))
-	}
-
-	connScoped := ResolvedScope{
-		Workspace: wire.PublicWorkspace{Kind: wire.WorkspaceActive},
-		BoundCwd:  strPtr("/workspace/repo-a"),
-		Mechanism: ScopeConnectionScoped,
-	}
-	if got := connScoped.EffectiveCwd(pluginCwd); got != pluginCwd {
-		t.Fatalf("ConnectionScoped must ignore bound_cwd, got %q", got)
-	}
-}
-
-func TestBindingLoadFromKeyDir(t *testing.T) {
-	keyDir := filepath.Join(t.TempDir(), "keys")
-	if _, err := LoadBindingAuthorityFromKeyDir(keyDir); err != ErrScopeUnresolved {
-		t.Fatalf("missing key dir expected ErrScopeUnresolved, got %v", err)
-	}
-	if _, err := security.NewDeviceKeyStore(keyDir).LoadOrCreate(); err != nil {
-		t.Fatalf("LoadOrCreate: %v", err)
-	}
-	auth, err := LoadBindingAuthorityFromKeyDir(keyDir)
-	if err != nil {
-		t.Fatalf("LoadBindingAuthorityFromKeyDir: %v", err)
-	}
-	orig := makeCall("search", "@active", "ok")
-	g, err := auth.Issue(makeIssue("s1", orig, nil))
-	if err != nil {
-		t.Fatalf("Issue: %v", err)
-	}
-	if _, err := auth.Resolve(makeCall("search", g.BoundWorkspace, "ok")); err != nil {
-		t.Fatalf("Resolve: %v", err)
 	}
 }
 

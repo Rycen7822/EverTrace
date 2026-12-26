@@ -15,6 +15,23 @@ type AccessCheckInput struct {
 	AdmitRefs   []string
 }
 
+func RepoAllowedSQL(col string) string {
+	return `NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = ` + col + `) ` +
+		`AND NOT EXISTS (SELECT 1 FROM repositories r WHERE r.repository_id = ` + col +
+		` AND (r.user_disabled = 1 OR r.trust_revoked = 1))`
+}
+
+func NullableRepoAllowedSQL(col string) string {
+	return `(` + col + ` IS NULL OR (` + RepoAllowedSQL(col) + `))`
+}
+
+func NullableWorktreeAllowedSQL(col string) string {
+	return `(` + col + ` IS NULL OR (` +
+		`NOT EXISTS (SELECT 1 FROM worktrees w JOIN scope_purges sp ON sp.repository_id = w.repository_id WHERE w.worktree_id = ` + col + `) ` +
+		`AND NOT EXISTS (SELECT 1 FROM worktrees w JOIN repositories r ON r.repository_id = w.repository_id WHERE w.worktree_id = ` + col +
+		` AND (r.user_disabled = 1 OR r.trust_revoked = 1))))`
+}
+
 func IsRepositoryBlocked(r store.Reader, repoID model.RepositoryID) (bool, error) {
 	if repoID == "" {
 		return true, nil

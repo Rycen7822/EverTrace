@@ -32,7 +32,6 @@ const (
 
 var expectedRegularTables = []string{
 	"atoms",
-	"capability_inventories",
 	"core_memberships",
 	"deep_dream_negative_pairs",
 	"derivation_runs",
@@ -45,7 +44,6 @@ var expectedRegularTables = []string{
 	"procedures",
 	"proposal_audits",
 	"proposals",
-	"recovery_bundles",
 	"relations",
 	"repositories",
 	"scope_purges",

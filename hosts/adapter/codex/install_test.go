@@ -32,6 +32,60 @@ func TestEmbeddedTemplatesMatchPackagingByteForByte(t *testing.T) {
 	}
 }
 
+func applyPlanForTest(plan *adapter.InstallPlan, postPublish func() error) (backups []string, rbErrs []error, err error) {
+	var files []*adapter.InstallFile
+	defer func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	}()
+	rollback := func() []error {
+		var errs []error
+		for i := len(files) - 1; i >= 0; i-- {
+			if rerr := files[i].Rollback(); rerr != nil {
+				errs = append(errs, rerr)
+			}
+		}
+		return errs
+	}
+	for _, pf := range plan.Files {
+		if !pf.Delete {
+			if err := adapter.EnsureInstallParent(filepath.Dir(pf.Path)); err != nil {
+				return nil, nil, err
+			}
+		}
+		f, err := adapter.OpenInstallFile(pf.Path)
+		if err != nil {
+			return nil, nil, err
+		}
+		if pf.Delete {
+			f.SetDelete()
+		} else {
+			f.SetDesired(pf.Content)
+			if pf.Mode != 0 {
+				f.SetMode(pf.Mode)
+			}
+		}
+		files = append(files, f)
+	}
+	for _, f := range files {
+		if err := f.Publish(); err != nil {
+			return nil, rollback(), err
+		}
+	}
+	if postPublish != nil {
+		if err := postPublish(); err != nil {
+			return nil, rollback(), err
+		}
+	}
+	for _, f := range files {
+		if bp := f.BackupPath(); bp != "" {
+			backups = append(backups, bp)
+		}
+	}
+	return backups, nil, nil
+}
+
 func TestCodexSurgicalTOMLInstallPreserveHostStateUpgradeUninstallAndRollback(t *testing.T) {
 	t.Parallel()
 
@@ -84,8 +138,8 @@ func TestCodexSurgicalTOMLInstallPreserveHostStateUpgradeUninstallAndRollback(t 
 	if err != nil {
 		t.Fatalf("PlanInstall failed: %v", err)
 	}
-	if _, err := ApplyInstallPlan(plan, nil); err != nil {
-		t.Fatalf("ApplyInstallPlan failed: %v", err)
+	if _, _, err := applyPlanForTest(plan, nil); err != nil {
+		t.Fatalf("applyPlanForTest failed: %v", err)
 	}
 	installedBytes, err := os.ReadFile(hostConfig)
 	if err != nil {
@@ -137,12 +191,12 @@ func TestCodexSurgicalTOMLInstallPreserveHostStateUpgradeUninstallAndRollback(t 
 	if err != nil {
 		t.Fatalf("idempotent PlanInstall failed: %v", err)
 	}
-	reRes, err := ApplyInstallPlan(rePlan, nil)
+	reBackups, _, err := applyPlanForTest(rePlan, nil)
 	if err != nil {
-		t.Fatalf("idempotent ApplyInstallPlan failed: %v", err)
+		t.Fatalf("idempotent applyPlanForTest failed: %v", err)
 	}
-	if len(reRes.Backups) != 0 {
-		t.Fatalf("expected zero backups on idempotent reinstall, got %v", reRes.Backups)
+	if len(reBackups) != 0 {
+		t.Fatalf("expected zero backups on idempotent reinstall, got %v", reBackups)
 	}
 	afterReinstall, _ := os.ReadFile(hostConfig)
 	if string(afterReinstall) != withState {
@@ -156,8 +210,8 @@ func TestCodexSurgicalTOMLInstallPreserveHostStateUpgradeUninstallAndRollback(t 
 	if err != nil {
 		t.Fatalf("upgrade PlanInstall failed: %v", err)
 	}
-	if _, err := ApplyInstallPlan(upPlan, nil); err != nil {
-		t.Fatalf("upgrade ApplyInstallPlan failed: %v", err)
+	if _, _, err := applyPlanForTest(upPlan, nil); err != nil {
+		t.Fatalf("upgrade applyPlanForTest failed: %v", err)
 	}
 	upgradedBytes, _ := os.ReadFile(hostConfig)
 	upgradedText := string(upgradedBytes)
@@ -169,8 +223,8 @@ func TestCodexSurgicalTOMLInstallPreserveHostStateUpgradeUninstallAndRollback(t 
 	if err != nil {
 		t.Fatalf("uninstall PlanInstall failed: %v", err)
 	}
-	if _, err := ApplyInstallPlan(unPlan, nil); err != nil {
-		t.Fatalf("uninstall ApplyInstallPlan failed: %v", err)
+	if _, _, err := applyPlanForTest(unPlan, nil); err != nil {
+		t.Fatalf("uninstall applyPlanForTest failed: %v", err)
 	}
 	uninstalledBytes, _ := os.ReadFile(hostConfig)
 	uninstalledText := string(uninstalledBytes)
@@ -185,8 +239,8 @@ func TestCodexSurgicalTOMLInstallPreserveHostStateUpgradeUninstallAndRollback(t 
 	if err != nil {
 		t.Fatalf("reinstall-after-uninstall PlanInstall failed: %v", err)
 	}
-	if _, err := ApplyInstallPlan(re2Plan, nil); err != nil {
-		t.Fatalf("reinstall-after-uninstall ApplyInstallPlan failed: %v", err)
+	if _, _, err := applyPlanForTest(re2Plan, nil); err != nil {
+		t.Fatalf("reinstall-after-uninstall applyPlanForTest failed: %v", err)
 	}
 	re2Bytes, _ := os.ReadFile(hostConfig)
 	if !strings.Contains(string(re2Bytes), hostState) {
@@ -236,11 +290,11 @@ func TestCodexSurgicalTOMLInstallPreserveHostStateUpgradeUninstallAndRollback(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = ApplyInstallPlan(rbPlan, func() error {
+	_, _, err = applyPlanForTest(rbPlan, func() error {
 		return errors.New("simulated systemctl failure")
 	})
 	if err == nil {
-		t.Fatal("expected ApplyInstallPlan to fail on postPublish error")
+		t.Fatal("expected applyPlanForTest to fail on postPublish error")
 	}
 	afterRB, _ := os.ReadFile(hostConfig)
 	if string(afterRB) != original {
@@ -252,15 +306,14 @@ func TestCodexSurgicalTOMLInstallPreserveHostStateUpgradeUninstallAndRollback(t 
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = ApplyInstallPlan(rbPlan2, func() error {
+	_, rbErrs, err := applyPlanForTest(rbPlan2, func() error {
 		if werr := os.WriteFile(hostConfig, []byte(concurrentEdit), 0o600); werr != nil {
 			t.Fatal(werr)
 		}
 		return errors.New("simulated post-publish failure")
 	})
-	var txErr *adapter.TxError
-	if !errors.As(err, &txErr) || len(txErr.Preserved) == 0 {
-		t.Fatalf("expected TxError with preserved path on concurrent edit, got %v", err)
+	if err == nil || len(rbErrs) == 0 {
+		t.Fatalf("expected rollback conflict error on concurrent edit, got err=%v rbErrs=%v", err, rbErrs)
 	}
 	afterConcurrent, _ := os.ReadFile(hostConfig)
 	if string(afterConcurrent) != concurrentEdit {
@@ -283,8 +336,8 @@ func TestCodexSurgicalTOMLInstallPreserveHostStateUpgradeUninstallAndRollback(t 
 	if err != nil {
 		t.Fatalf("stale uninstall PlanInstall failed: %v", err)
 	}
-	if _, err := ApplyInstallPlan(staleUnPlan, nil); err != nil {
-		t.Fatalf("stale uninstall ApplyInstallPlan failed: %v", err)
+	if _, _, err := applyPlanForTest(staleUnPlan, nil); err != nil {
+		t.Fatalf("stale uninstall applyPlanForTest failed: %v", err)
 	}
 	afterStale, _ := os.ReadFile(hostConfig)
 	if !strings.HasPrefix(string(afterStale), original) || strings.TrimSpace(string(afterStale)[len(original):]) != "" {
@@ -395,7 +448,7 @@ func TestManagedHooksJSONMergeAndUninstall(t *testing.T) {
 	if err != nil || len(plan.Files) != 2 {
 		t.Fatalf("expected 2 planned files (config.toml + hooks.json), got %+v err=%v", plan, err)
 	}
-	if _, err := ApplyInstallPlan(plan, func() error { return errors.New("boom") }); err == nil {
+	if _, _, err := applyPlanForTest(plan, func() error { return errors.New("boom") }); err == nil {
 		t.Fatal("expected rollback error")
 	}
 	gotTOML, _ := os.ReadFile(cfgFile)

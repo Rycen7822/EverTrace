@@ -279,10 +279,6 @@ func (d *McpStdioDriver) Initialize(protocolVersion string) (McpJSONRPCResponse,
 	return resp, nil
 }
 
-func (d *McpStdioDriver) ToolsList(id any) (McpJSONRPCResponse, error) {
-	return d.Call(id, "tools/list", map[string]any{})
-}
-
 func (d *McpStdioDriver) CallTool(id any, args model.McpToolInput) (McpJSONRPCResponse, error) {
 	return d.Call(id, "tools/call", map[string]any{
 		"name":      "evertrace",

@@ -2,54 +2,15 @@ package search
 
 import (
 	"context"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"sort"
 	"strings"
 
-	"evertrace/core/canonical"
-	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
 )
-
-const (
-	searchCursorBytes  = 28
-	searchCursorHexLen = searchCursorBytes * 2
-)
-
-func CursorBindingHash(domain string, bindingBytes []byte) [32]byte {
-	sum, err := canonical.SHA256(domain, 1, canonical.Bytes(bindingBytes))
-	if err != nil {
-		return [32]byte{}
-	}
-	return sum
-}
-
-func EncodeSearchCursor(frontier uint64, offset uint32, bindingHash [32]byte) string {
-	var raw [searchCursorBytes]byte
-	binary.BigEndian.PutUint64(raw[0:8], frontier)
-	binary.BigEndian.PutUint32(raw[8:12], offset)
-	copy(raw[12:28], bindingHash[0:16])
-	return hex.EncodeToString(raw[:])
-}
-
-func DecodeSearchCursor(token string) (frontier uint64, offset uint32, binding [16]byte, ok bool) {
-	if !codec.IsLowerHex(token, searchCursorHexLen) {
-		return 0, 0, [16]byte{}, false
-	}
-	raw, err := hex.DecodeString(token)
-	if err != nil || len(raw) != searchCursorBytes {
-		return 0, 0, [16]byte{}, false
-	}
-	frontier = binary.BigEndian.Uint64(raw[0:8])
-	offset = binary.BigEndian.Uint32(raw[8:12])
-	copy(binding[:], raw[12:28])
-	return frontier, offset, binding, true
-}
 
 type ResolverContext struct {
 	TaskID                     *model.TaskID
@@ -59,20 +20,12 @@ type ResolverContext struct {
 	CurrentFields              model.ConstraintState
 	PreviousFields             *model.ConstraintState
 	GloballySupportedRevisions map[model.RevisionID]struct{}
-	VerifiedPolicyRevisions    map[model.RevisionID]struct{}
-	RequirePolicyProof         bool
 }
 
 type SemanticSearchResolution struct {
 	States                     map[string]SemanticResolution
 	InheritedGlobalConstraints map[string]struct{}
-	CoreMembers                map[string]CoreMemberRef
 	Incomplete                 bool
-}
-
-type CoreMemberRef struct {
-	Scope        model.CoreScopeIdentity
-	MembershipID model.RevisionID
 }
 
 func (r SemanticSearchResolution) ActiveReferences() []string {
@@ -102,7 +55,6 @@ func CurrentRuleContext(
 		WorktreeID:                 anchor.WorktreeID,
 		NowUS:                      nowUS,
 		GloballySupportedRevisions: make(map[model.RevisionID]struct{}),
-		VerifiedPolicyRevisions:    make(map[model.RevisionID]struct{}),
 	}
 	if bound {
 		rctx.TaskID = anchor.TaskID
@@ -201,12 +153,6 @@ func NormativePrecondition(atom model.Atom, rctx ResolverContext) NormativeResol
 		return NormativeInapplicable
 	}
 
-	if atom.Authority == model.AuthorityProjectPolicy && rctx.RequirePolicyProof {
-		if _, ok := rctx.VerifiedPolicyRevisions[atom.RevisionID]; !ok {
-			return NormativeSupportUnavailable
-		}
-	}
-
 	switch atom.ApplicabilityExpr.Evaluate(rctx.CurrentFields, rctx.PreviousFields) {
 	case model.TruthTrue:
 		return NormativeActive
@@ -234,7 +180,6 @@ func ScopedRuleSemantics(
 	res := SemanticSearchResolution{
 		States:                     make(map[string]SemanticResolution),
 		InheritedGlobalConstraints: make(map[string]struct{}),
-		CoreMembers:                make(map[string]CoreMemberRef),
 	}
 	if rx == nil || budget == nil || budget.CandidatesRemaining == 0 {
 		return res
@@ -244,6 +189,7 @@ func ScopedRuleSemantics(
 	rules := make(map[string]*resolvedRule)
 	roots := make(map[string]struct{})
 	provedCore := make(map[string]struct{})
+	globalCore := make(map[string]struct{})
 
 	localAtoms, truncated, err := loadScopedNormativeAtoms(rx, rctx, capLimit+1)
 	if err != nil || truncated || len(localAtoms) > capLimit {
@@ -296,7 +242,7 @@ func ScopedRuleSemantics(
 			coreRows = nil
 		}
 		for _, cm := range coreRows {
-			atomRow, err := getAtomByRevision(rx, cm.AtomRevisionID)
+			atomRow, err := rx.GetAtomByRef(cm.AtomRevisionID)
 			if err != nil || !atomRow.IsCurrent {
 				res.Incomplete = true
 				continue
@@ -347,8 +293,9 @@ func ScopedRuleSemantics(
 			}
 			sp, ar := atom.NormativeRank()
 			revStr := atom.RevisionID.String()
-			memRev, _ := model.ParseRevisionID(cm.MembershipRevisionID)
-			res.CoreMembers[revStr] = CoreMemberRef{Scope: coreScope, MembershipID: memRev}
+			if coreScope.Kind == model.ScopeGlobal {
+				globalCore[revStr] = struct{}{}
+			}
 			provedCore[revStr] = struct{}{}
 			roots[revStr] = struct{}{}
 			rules[revStr] = &resolvedRule{
@@ -409,10 +356,8 @@ func ScopedRuleSemantics(
 		}
 	}
 
-	for id, cm := range res.CoreMembers {
-		if r, ok := rules[id]; !ok || r.state != NormativeActive {
-			delete(res.CoreMembers, id)
-		} else if cm.Scope.Kind == model.ScopeGlobal {
+	for id := range globalCore {
+		if r, ok := rules[id]; ok && r.state == NormativeActive {
 			res.InheritedGlobalConstraints[id] = struct{}{}
 		}
 	}
@@ -477,7 +422,7 @@ func applyExplicitRuleSupersedes(
 
 	for _, srcID := range sortedMapKeys(targets) {
 		targetSet := targets[srcID]
-		atomRow, err := getAtomByRevision(rx, srcID)
+		atomRow, err := rx.GetAtomByRef(srcID)
 		if err != nil || !atomRow.IsCurrent || atomRow.LifecycleStatus != "active" {
 			continue
 		}
@@ -666,30 +611,6 @@ func loadActiveCoreMemberships(rx *store.ReadTx, repoID *model.RepositoryID) ([]
 		})
 	}
 	return out, stmt.Err()
-}
-
-func getAtomByRevision(rx *store.ReadTx, revID string) (*store.Atom, error) {
-	stmt, _, err := rx.Conn().Prepare(`
-		SELECT revision_id, atom_id, is_current, parent_revision_id, kind, scope_kind,
-		       repository_id, worktree_id, task_id, lifecycle_status, epistemic_status,
-		       authority, support_state, subject, predicate, text,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM atoms
-		WHERE revision_id = ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, revID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, store.ErrNotFound
-	}
-	a := scanAtomRow(stmt)
-	return &a, nil
 }
 
 func scanAtomRow(stmt *sqlite3.Stmt) store.Atom {

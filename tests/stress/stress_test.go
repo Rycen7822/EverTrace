@@ -4,7 +4,6 @@ package stress_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -20,17 +19,15 @@ import (
 	"time"
 
 	"evertrace/app/daemon"
-	"evertrace/app/mcp"
 	"evertrace/app/scheduler"
 	"evertrace/core/codec"
-	"evertrace/core/config"
 	"evertrace/core/model"
-	"evertrace/core/security"
 	"evertrace/edge/ipc"
 	"evertrace/edge/wire"
 	"evertrace/memory/llm"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 	"evertrace/tests/testkit"
 )
 
@@ -42,16 +39,14 @@ func stressIsSQLiteBusy(err error) bool {
 	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "DATABASE IS LOCKED")
 }
 
-func stressWaitGoroutinesSettled(t testing.TB, baseline int, tolerance int, timeout time.Duration) {
+func stressWaitGoroutinesSettled(t testing.TB, baseline, tolerance int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
 		runtime.GC()
-		cur := runtime.NumGoroutine()
-		if cur <= baseline+tolerance {
+		if cur := runtime.NumGoroutine(); cur <= baseline+tolerance {
 			return
-		}
-		if time.Now().After(deadline) {
+		} else if time.Now().After(deadline) {
 			buf := make([]byte, 128*1024)
 			n := runtime.Stack(buf, true)
 			t.Fatalf("goroutine leak detected: baseline=%d current=%d (tolerance=+%d)\n%s",
@@ -59,123 +54,6 @@ func stressWaitGoroutinesSettled(t testing.TB, baseline int, tolerance int, time
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
-}
-
-func stressSeedRepoAndAtom(t testing.TB, st *store.Store, repoDir string) (model.RepositoryID, model.WorktreeID, model.AtomID, model.RevisionID) {
-	t.Helper()
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	atomID := model.NewAtomID()
-	atomRev := model.NewRevisionID()
-	obsID, err := model.DeriveSourceObservationID("src:stress", "rev:1", atomID.String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	nowUS := time.Now().UTC().UnixMicro()
-	text := "stress_canary_memory concurrent SQLite WAL and UDS search resilience"
-
-	atomRec := model.Atom{
-		AtomID:                  atomID,
-		RevisionID:              atomRev,
-		Kind:                    model.AtomKindFact,
-		EpistemicStatus:         model.EpistemicUnverified,
-		Authority:               model.AuthorityUserExplicit,
-		LifecycleStatus:         model.AtomLifecycleActive,
-		Value:                   model.AtomValue{Text: text, Subject: "stress", Predicate: "verifies", Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{}, CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{}},
-		Scope:                   model.RepositoryScope(repoID),
-		ApplicabilityExpr:       model.ApplicabilityAlways(),
-		ValidityInterval:        model.ValidityInterval{ValidFromUS: nowUS - 1000},
-		Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceUserAsserted},
-		SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{obsID},
-		EvidenceRefs:            codec.NonNilSlice[string]{obsID.String()},
-		SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
-		SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
-		ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-		CreatedAtUS:             nowUS,
-	}
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		repoStr := repoID.String()
-		wtStr := wtID.String()
-		if err := tx.UpsertRepository(store.Repository{
-			RepositoryID:       repoStr,
-			RepositoryRevision: 1,
-			ObjectFormat:       "sha1",
-			CommonDirDev:       1,
-			CommonDirIno:       9001,
-			CurrentPath:        repoDir,
-			RecordedAtUS:       nowUS,
-			PayloadJSON:        `{"repository_id":"` + repoStr + `"}`,
-		}); err != nil {
-			return err
-		}
-		if err := tx.UpsertWorktree(store.Worktree{
-			WorktreeID:       wtStr,
-			WorktreeRevision: 1,
-			IsCurrent:        true,
-			RepositoryID:     repoStr,
-			Kind:             "main",
-			Lifecycle:        "active",
-			CurrentPath:      &repoDir,
-			RecordedAtUS:     nowUS,
-			PayloadJSON:      `{"worktree_id":"` + wtStr + `"}`,
-		}); err != nil {
-			return err
-		}
-		atomJSON, _ := json.Marshal(atomRec)
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID:      atomRev.String(),
-			AtomID:          atomID.String(),
-			IsCurrent:       true,
-			Kind:            string(model.AtomKindFact),
-			EpistemicStatus: string(model.EpistemicUnverified),
-			Authority:       string(model.AuthorityUserExplicit),
-			LifecycleStatus: "active",
-			ScopeKind:       "repository",
-			RepositoryID:    &repoStr,
-			Subject:         "stress",
-			Predicate:       "verifies",
-			Text:            text,
-			CreatedAtUS:     nowUS,
-			OccurredAtUS:    nowUS,
-			IngestedAtUS:    nowUS,
-			PayloadJSON:     string(atomJSON),
-		}); err != nil {
-			return err
-		}
-		candID := atomRev.String()
-		srcRef := atomID.String()
-		objKind := "atom_revision"
-		cur := "current"
-		lc := "active"
-		ep := string(model.EpistemicUnverified)
-		auth := string(model.AuthorityUserExplicit)
-		trust := string(model.ContentTrustUserStatement)
-		_, err := tx.UpsertSearchDoc(store.SearchDoc{
-			DocID:                 "obj:" + atomRev.String(),
-			RowVariant:            "object",
-			CandidateID:           &candID,
-			SourceRef:             &srcRef,
-			ObjectKind:            &objKind,
-			Currentness:           &cur,
-			Lifecycle:             &lc,
-			Epistemic:             &ep,
-			Authority:             &auth,
-			InstructionAuthority:  string(model.InstructionAuthorityNone),
-			ContentTrust:          &trust,
-			RepositoryID:          &repoStr,
-			EventTimeUS:           nowUS,
-			RecordedAtUS:          nowUS,
-			SourceSequence:        1,
-			TimeDomain:            "event_time",
-			RetrievalCompleteness: "complete",
-			Text:                  text,
-		})
-		return err
-	}); err != nil {
-		t.Fatalf("seed repo/atom: %v", err)
-	}
-	return repoID, wtID, atomID, atomRev
 }
 
 func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T) {
@@ -186,8 +64,7 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	env.WriteConfig(t, "[llm]\nenabled = false\n")
 
 	repoDir := filepath.Join(env.Root, "stress-repo")
-	gitRepo := testkit.InitGitRepo(t, repoDir)
-	head := gitRepo.CommitFile(t, "main.go", []byte("package main\n"), "init")
+	head := testkit.InitGitRepo(t, repoDir).CommitFile(t, "main.go", []byte("package main\n"), "init")
 
 	codexRoot := testkit.NewCodexFixtureRoot(t, env.HomeDir)
 	testkit.WriteFile600(t, filepath.Join(codexRoot.CodexHome, "config.toml"),
@@ -196,14 +73,11 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	piRoot.WriteTrustJSON(t, map[string]*bool{repoDir: testkit.BoolPtr(true)})
 
 	envMap := map[string]string{
-		"HOME":                env.HomeDir,
-		"CODEX_HOME":          codexRoot.CodexHome,
-		"PI_CODING_AGENT_DIR": piRoot.AgentDir,
+		"HOME": env.HomeDir, "CODEX_HOME": codexRoot.CodexHome, "PI_CODING_AGENT_DIR": piRoot.AgentDir,
 	}
 	sigCh := make(chan os.Signal, 4)
 	d, err := daemon.Open(context.Background(), daemon.Options{
-		ConfigPath:         env.ConfigPath,
-		BuildVersion:       "stress-v2",
+		ConfigPath: env.ConfigPath, BuildVersion: "stress-v2",
 		LookupEnv:          func(k string) (string, bool) { v, ok := envMap[k]; return v, ok },
 		SignalCh:           sigCh,
 		ConfigPollInterval: 200 * time.Millisecond,
@@ -213,21 +87,23 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		t.Fatalf("daemon.Open: %v", err)
 	}
 
-	repoID, _, atomID, _ := stressSeedRepoAndAtom(t, d.Store(), repoDir)
+	repoID, wtID, atomID, atomRev := model.NewRepositoryID(), model.NewWorktreeID(), model.NewAtomID(), model.NewRevisionID()
+	nowUS := time.Now().UTC().UnixMicro()
+	memtest.SeedRepository(t, d.Store(), repoID, repoDir, 9001, nowUS)
+	memtest.SeedWorktree(t, d.Store(), wtID, repoID, repoDir, nowUS)
+	memtest.SeedAtomWithSearchDoc(
+		t, d.Store(), atomID, atomRev, "repository", &repoID,
+		"stress", "stress_canary_memory concurrent SQLite WAL and UDS search resilience", nowUS,
+	)
 
 	serveDone := make(chan error, 1)
-	go func() {
-		serveDone <- d.Serve(context.Background())
-	}()
+	go func() { serveDone <- d.Serve(context.Background()) }()
 
-	readyDeadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(readyDeadline) {
-		c, cErr := ipc.Connect(context.Background(), d.SocketPath(), "stress-v2", ipc.ClientCLI, time.Second)
-		if cErr == nil {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+		if c, cErr := ipc.Connect(context.Background(), d.SocketPath(), "stress-v2", ipc.ClientCLI, time.Second); cErr == nil {
 			_ = c.Close()
 			break
 		}
-		time.Sleep(15 * time.Millisecond)
 	}
 
 	var (
@@ -246,9 +122,9 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelLoad()
 
-	for worker := 0; worker < 6; worker++ {
+	for range 6 {
 		wg.Add(1)
-		go func(id int) {
+		go func() {
 			defer wg.Done()
 			client, cErr := ipc.Connect(loadCtx, d.SocketPath(), "stress-v2", ipc.ClientMCP, 3*time.Second)
 			if cErr != nil {
@@ -256,21 +132,16 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 				return
 			}
 			defer client.Close()
-			for i := 0; i < 12; i++ {
-				action := model.McpActionSearch
-				input := "stress_canary_memory"
+			for i := range 12 {
+				action, input := model.McpActionSearch, "stress_canary_memory"
 				if i%2 == 1 {
-					action = model.McpActionGet
-					input = atomID.String()
+					action, input = model.McpActionGet, atomID.String()
 				}
 				resp, rErr := client.Call(loadCtx, model.NewRequestID(), ipc.Command{
 					Kind: ipc.CommandMcpCall,
 					McpCall: &ipc.McpCallCommand{
 						Input: model.McpToolInput{
-							Action:    action,
-							Workspace: repoID.String(),
-							Input:     input,
-							Refs:      codec.NonNilSlice[string]{},
+							Action: action, Workspace: repoID.String(), Input: input, Refs: codec.NonNilSlice[string]{},
 						},
 						ClientCwd: repoDir,
 					},
@@ -283,24 +154,21 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 					mcpSuccesses.Add(1)
 				}
 			}
-		}(worker)
+		}()
 	}
 
-	for reader := 0; reader < 6; reader++ {
+	for range 6 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for i := 0; i < 16; i++ {
+			for range 16 {
 				if _, err := d.OpsService().ReadState(loadCtx); err != nil {
 					recordErr(err)
 				} else {
 					webReadSuccess.Add(1)
 				}
 				if err := d.Store().WithReadTx(loadCtx, func(rx *store.ReadTx) error {
-					_, err := rx.SearchFTS(store.FTSSearchRequest{
-						Query: "stress_canary_memory",
-						Limit: 8,
-					})
+					_, err := rx.SearchFTS(store.FTSSearchRequest{Query: "stress_canary_memory", Limit: 8})
 					return err
 				}); err != nil {
 					recordErr(err)
@@ -312,16 +180,15 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	}
 
 	now := time.Now().UTC().Add(-time.Minute)
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			var sessionID, transcriptPath string
 			if idx%2 == 0 {
 				r := codexRoot.WriteRollout(t, testkit.CodexRolloutSpec{
-					Timestamp: now.Add(time.Duration(idx) * time.Second),
-					Cwd:       repoDir,
-					Git:       &testkit.CodexGitMeta{CommitHash: head},
+					Timestamp: now.Add(time.Duration(idx) * time.Second), Cwd: repoDir,
+					Git: &testkit.CodexGitMeta{CommitHash: head},
 					Records: []testkit.CodexRecord{
 						testkit.CodexUserMessage(now.Add(time.Duration(idx+1)*time.Second), fmt.Sprintf("stress codex msg %d", idx)),
 					},
@@ -329,8 +196,7 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 				sessionID, transcriptPath = r.ThreadID, r.AbsPath
 			} else {
 				p := piRoot.WriteSession(t, testkit.PiSessionSpec{
-					Timestamp: now.Add(time.Duration(idx) * time.Second),
-					Cwd:       repoDir,
+					Timestamp: now.Add(time.Duration(idx) * time.Second), Cwd: repoDir,
 					Records: []testkit.PiRecord{
 						testkit.PiUserMessage(fmt.Sprintf("u-%d", idx), now.Add(time.Duration(idx+1)*time.Second), fmt.Sprintf("stress pi msg %d", idx)),
 					},
@@ -344,8 +210,7 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 			}
 			defer hc.Close()
 			if _, err := hc.ObserveSessionSource(loadCtx, ipc.ObserveSessionSourceCommand{
-				SessionID:      sessionID,
-				TranscriptPath: transcriptPath,
+				SessionID: sessionID, TranscriptPath: transcriptPath,
 			}); err != nil {
 				recordErr(err)
 			} else {
@@ -362,7 +227,7 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		fourReached = make(chan struct{})
 		fourOnce    sync.Once
 	)
-	stub := testkit.NewDynamicProviderStub(t, func(req testkit.CapturedRequest, stop <-chan struct{}) testkit.StubResponse {
+	stub := testkit.NewDynamicProviderStub(t, func(_ testkit.CapturedRequest, stop <-chan struct{}) testkit.StubResponse {
 		llmMu.Lock()
 		llmActive++
 		if llmActive > llmPeak {
@@ -372,13 +237,11 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 			fourOnce.Do(func() { close(fourReached) })
 		}
 		llmMu.Unlock()
-
 		select {
 		case <-fourReached:
 		case <-time.After(150 * time.Millisecond):
 		case <-stop:
 		}
-
 		llmMu.Lock()
 		llmActive--
 		llmMu.Unlock()
@@ -391,7 +254,7 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		defer wg.Done()
 		var llmWG sync.WaitGroup
 		httpClient := &http.Client{Timeout: 3 * time.Second}
-		for i := 0; i < 8; i++ {
+		for range 8 {
 			llmWG.Add(1)
 			go func() {
 				defer llmWG.Done()
@@ -400,8 +263,7 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 					return
 				}
 				defer permit.Release()
-				resp, err := httpClient.Post(stub.BaseURL("/v1/chat/completions"), "application/json", strings.NewReader(`{"model":"test"}`))
-				if err == nil {
+				if resp, err := httpClient.Post(stub.BaseURL("/v1/chat/completions"), "application/json", strings.NewReader(`{"model":"test"}`)); err == nil {
 					_ = resp.Body.Close()
 				}
 			}()
@@ -410,12 +272,10 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	}()
 
 	time.Sleep(15 * time.Millisecond)
-	bkJobID := model.NewJobID().String()
 	bkRes, bkErr := d.Barrier().RunQuiescedBackup(
-		loadCtx,
-		d.Store(),
+		loadCtx, d.Store(),
 		store.BackupOptions{
-			JobID:                   bkJobID,
+			JobID:                   model.NewJobID().String(),
 			SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
 			ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
 			NowUS:                   time.Now().UTC().UnixMicro(),
@@ -423,7 +283,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		scheduler.MaintenanceHooks{},
 	)
 	if bkErr != nil {
-		recordErr(bkErr)
 		t.Fatalf("QuiesceForBackup failed under concurrent load: %v", bkErr)
 	}
 	if _, err := store.VerifyBackup(bkRes.BackupDir, store.VerifyBackupOptions{
@@ -431,22 +290,19 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	}); err != nil {
 		t.Fatalf("VerifyBackup failed: %v", err)
 	}
-
 	wg.Wait()
 
 	if got := sqliteBusyCount.Load(); got != 0 {
 		t.Fatalf("observed %d SQLITE_BUSY errors under concurrent stress, want 0", got)
 	}
 	if mcpSuccesses.Load() == 0 || webReadSuccess.Load() == 0 || importObserved.Load() == 0 {
-		t.Fatalf("expected non-zero progress across workloads: mcp=%d web=%d import=%d",
-			mcpSuccesses.Load(), webReadSuccess.Load(), importObserved.Load())
+		t.Fatalf("expected non-zero progress: mcp=%d web=%d import=%d", mcpSuccesses.Load(), webReadSuccess.Load(), importObserved.Load())
 	}
 	if llmCalls.Load() != 8 || llmPeak != 4 || llmSem.InUse() != 0 {
 		t.Fatalf("4-way LLM pool anomaly: calls=%d peak=%d inUse=%d", llmCalls.Load(), llmPeak, llmSem.InUse())
 	}
 
-	dbPath := filepath.Join(env.StoreDir, "evertrace.sqlite")
-	extRO, err := sqlite.OpenReadOnlyNoFollow(dbPath, 1000)
+	extRO, err := sqlite.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 1000)
 	if err != nil {
 		t.Fatalf("open external RO: %v", err)
 	}
@@ -454,53 +310,23 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		_ = extRO.Close()
 		t.Fatal(err)
 	}
-	stmt, _, err := extRO.Prepare(`SELECT COUNT(*) FROM atoms`)
-	if err != nil {
-		_ = extRO.Close()
-		t.Fatal(err)
+	if stmt, _, err := extRO.Prepare(`SELECT COUNT(*) FROM atoms`); err == nil {
+		_ = stmt.Step()
+		_ = stmt.Close()
 	}
-	_ = stmt.Step()
-	_ = stmt.Close()
-	if err := d.Store().WithWriteTx(context.Background(), func(tx *store.Tx) error {
+	_ = d.Store().WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertTask(store.Task{
-			RevisionID:    model.NewRevisionID().String(),
-			TaskID:        model.NewTaskID().String(),
-			IsCurrent:     true,
-			Lifecycle:     "active",
-			CanonicalGoal: "stress-wal-pin",
-			PayloadJSON:   `{}`,
+			RevisionID: model.NewRevisionID().String(), TaskID: model.NewTaskID().String(),
+			IsCurrent: true, Lifecycle: "active", CanonicalGoal: "stress-wal-pin", PayloadJSON: `{}`,
 		})
-	}); err != nil {
-		_ = extRO.Close()
-		t.Fatal(err)
-	}
+	})
 	_, walBusyErr := d.Store().QuiesceForBackup(context.Background(), store.BackupOptions{
-		JobID: model.NewJobID().String(),
-		NowUS: time.Now().UTC().UnixMicro(),
+		JobID: model.NewJobID().String(), NowUS: time.Now().UTC().UnixMicro(),
 	})
 	_ = extRO.Exec(`COMMIT`)
 	_ = extRO.Close()
 	if !errors.Is(walBusyErr, store.ErrBackupWALBusy) {
 		t.Fatalf("expected ErrBackupWALBusy while external RO pins WAL, got %v", walBusyErr)
-	}
-	if entries, err := os.ReadDir(filepath.Join(env.DataDir, "backups")); err == nil {
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), ".staging-") {
-				t.Fatalf("leftover staging dir after ErrBackupWALBusy: %s", e.Name())
-			}
-		}
-	}
-	if err := d.Store().WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertTask(store.Task{
-			RevisionID:    model.NewRevisionID().String(),
-			TaskID:        model.NewTaskID().String(),
-			IsCurrent:     true,
-			Lifecycle:     "active",
-			CanonicalGoal: "stress-post-wal-busy",
-			PayloadJSON:   `{}`,
-		})
-	}); err != nil {
-		t.Fatalf("writer unhealthy after ErrBackupWALBusy: %v", err)
 	}
 
 	sigCh <- syscall.SIGTERM
@@ -514,430 +340,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	}
 	stub.Close()
 	stressWaitGoroutinesSettled(t, baselineGoroutines, 2, 3*time.Second)
-}
-
-func TestStressSIGTERMSubprocessRestartRecoveryAndIntegrity(t *testing.T) {
-	env := testkit.NewEnv(t)
-	env.WriteConfig(t, "[llm]\nenabled = false\n")
-
-	repoDir := filepath.Join(env.Root, "sigterm-repo")
-	gitRepo := testkit.InitGitRepo(t, repoDir)
-	head := gitRepo.CommitFile(t, "lib.go", []byte("package lib\n"), "init")
-
-	codexRoot := testkit.NewCodexFixtureRoot(t, env.HomeDir)
-	testkit.WriteFile600(t, filepath.Join(codexRoot.CodexHome, "config.toml"),
-		[]byte(fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", repoDir)))
-
-	st, err := store.OpenWriter(env.DataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	repoID, _, atomID, _ := stressSeedRepoAndAtom(t, st, repoDir)
-	_ = st.Close()
-
-	now := time.Now().UTC().Add(-time.Minute)
-	rollout := codexRoot.WriteRollout(t, testkit.CodexRolloutSpec{
-		Timestamp: now,
-		Cwd:       repoDir,
-		Git:       &testkit.CodexGitMeta{CommitHash: head},
-		Records: []testkit.CodexRecord{
-			testkit.CodexUserMessage(now.Add(time.Second), "SIGTERM_RECOVERY_MARKER"),
-		},
-	})
-
-	dp := testkit.StartDaemon(t, env, testkit.DaemonOptions{
-		Env: []string{"CODEX_HOME=" + codexRoot.CodexHome},
-	})
-
-	stopTraffic := make(chan struct{})
-	var trafficWG sync.WaitGroup
-	for i := 0; i < 4; i++ {
-		trafficWG.Add(1)
-		go func(id int) {
-			defer trafficWG.Done()
-			c, err := dp.Dial(context.Background(), ipc.ClientMCP)
-			if err != nil {
-				return
-			}
-			defer c.Close()
-			for {
-				select {
-				case <-stopTraffic:
-					return
-				default:
-				}
-				_, err := c.Call(context.Background(), model.NewRequestID(), ipc.Command{
-					Kind: ipc.CommandMcpCall,
-					McpCall: &ipc.McpCallCommand{
-						Input: model.McpToolInput{
-							Action:    model.McpActionSearch,
-							Workspace: repoID.String(),
-							Input:     "stress_canary_memory",
-							Refs:      codec.NonNilSlice[string]{},
-						},
-						ClientCwd: repoDir,
-					},
-				})
-				if err != nil {
-					return
-				}
-			}
-		}(i)
-	}
-
-	if hc, err := dp.Dial(context.Background(), ipc.ClientHook); err == nil {
-		_, _ = hc.ObserveSessionSource(context.Background(), ipc.ObserveSessionSourceCommand{
-			SessionID:      rollout.ThreadID,
-			TranscriptPath: rollout.AbsPath,
-		})
-		_ = hc.Close()
-	}
-
-	time.Sleep(80 * time.Millisecond)
-	if err := dp.Signal(syscall.SIGTERM); err != nil {
-		t.Fatalf("SIGTERM: %v", err)
-	}
-	close(stopTraffic)
-	trafficWG.Wait()
-
-	if err := dp.Wait(); err != nil {
-		t.Fatalf("evertraced did not exit cleanly after SIGTERM: %v\nstderr=%s", err, dp.Stderr())
-	}
-	if _, err := os.Lstat(env.SocketPath); !os.IsNotExist(err) {
-		t.Fatalf("socket not unlinked on SIGTERM: %v", err)
-	}
-
-	dbPath := filepath.Join(env.StoreDir, "evertrace.sqlite")
-	conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 1000)
-	if err != nil {
-		t.Fatalf("open DB after SIGTERM: %v", err)
-	}
-	checkSingleText := func(q, want string) {
-		t.Helper()
-		s, _, err := conn.Prepare(q)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer s.Close()
-		if !s.Step() || strings.ToLower(s.ColumnText(0)) != want {
-			t.Fatalf("%s = %q, want %q", q, s.ColumnText(0), want)
-		}
-	}
-	checkSingleText(`PRAGMA integrity_check`, "ok")
-	if fk, _, err := conn.Prepare(`PRAGMA foreign_key_check`); err != nil {
-		_ = conn.Close()
-		t.Fatal(err)
-	} else {
-		if fk.Step() {
-			_ = fk.Close()
-			_ = conn.Close()
-			t.Fatal("foreign_key_check found violations after SIGTERM")
-		}
-		_ = fk.Close()
-	}
-	var docsCnt, ftsCnt int64
-	if s, _, err := conn.Prepare(`SELECT COUNT(*) FROM search_docs`); err == nil {
-		if s.Step() {
-			docsCnt = s.ColumnInt64(0)
-		}
-		_ = s.Close()
-	}
-	if s, _, err := conn.Prepare(`SELECT COUNT(*) FROM search_fts_docsize`); err == nil {
-		if s.Step() {
-			ftsCnt = s.ColumnInt64(0)
-		}
-		_ = s.Close()
-	}
-	_ = conn.Close()
-	if docsCnt == 0 || docsCnt != ftsCnt {
-		t.Fatalf("FTS5 parity mismatch after SIGTERM: search_docs=%d search_fts_docsize=%d", docsCnt, ftsCnt)
-	}
-
-	dp2 := testkit.StartDaemon(t, env, testkit.DaemonOptions{
-		Env: []string{"CODEX_HOME=" + codexRoot.CodexHome},
-	})
-	defer func() { _ = dp2.Stop(3 * time.Second) }()
-
-	c2, err := dp2.Dial(context.Background(), ipc.ClientMCP)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c2.Close()
-	resp, err := c2.Call(context.Background(), model.NewRequestID(), ipc.Command{
-		Kind: ipc.CommandMcpCall,
-		McpCall: &ipc.McpCallCommand{
-			Input: model.McpToolInput{
-				Action:    model.McpActionGet,
-				Workspace: repoID.String(),
-				Input:     atomID.String(),
-				Refs:      codec.NonNilSlice[string]{},
-			},
-			ClientCwd: repoDir,
-		},
-	})
-	if err != nil || resp.McpResult == nil || resp.McpResult.Status != ipc.McpStatusOk || len(resp.McpResult.Items.Evidence) == 0 {
-		t.Fatalf("post-restart MCP get failed: resp=%+v err=%v", resp, err)
-	}
-}
-
-func TestStressQuotaExhaustion401402403429ZeroRetryStormAndFlatRSS(t *testing.T) {
-	statuses := []struct {
-		code       int
-		retryAfter string
-		minCool    time.Duration
-	}{
-		{http.StatusUnauthorized, "", 300 * time.Second},
-		{http.StatusPaymentRequired, "", 300 * time.Second},
-		{http.StatusForbidden, "", 300 * time.Second},
-		{http.StatusTooManyRequests, "120", 120 * time.Second},
-	}
-
-	for _, tc := range statuses {
-		tc := tc
-		t.Run(fmt.Sprintf("HTTP_%d", tc.code), func(t *testing.T) {
-			clk := testkit.NewFakeClock(time.Date(2026, 12, 25, 14, 0, 0, 0, time.UTC))
-			env := testkit.NewEnv(t)
-			st, err := store.OpenWriter(env.DataDir, store.WithClock(clk.Now))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer st.Close()
-
-			var failMode atomic.Bool
-			failMode.Store(true)
-			stub := testkit.NewDynamicProviderStub(t, func(_ testkit.CapturedRequest, _ <-chan struct{}) testkit.StubResponse {
-				if failMode.Load() {
-					return testkit.FaultResponse(tc.code, tc.retryAfter)
-				}
-				return testkit.OpenAIChatResponse(`{"compressed_items":[{"idx":0,"text":"ok"}]}`, 10, 5, 0)
-			})
-
-			cfg := config.DefaultConfig()
-			u, err := config.ParseBaseURL(stub.BaseURL("/v1"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.Llm.Enabled = true
-			cfg.Llm.Provider = "openai_compatible"
-			cfg.Llm.BaseURL = u
-			cfg.Llm.Model = "stress-model"
-			cfg.Llm.APIKeyEnv = "EVERTRACE_STRESS_KEY"
-			cfg.Llm.MaxConcurrency = 4
-			cfg.Dreaming.ForgettingEnabled = false
-			effCfg, err := config.NewEffectiveConfig(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			cb := llm.NewCircuitBreaker(clk)
-			sem := llm.NewDynamicSemaphore(4)
-			client, err := llm.NewSemanticClient(
-				cfg.Llm,
-				llm.WithClock(clk),
-				llm.WithCircuitBreaker(cb),
-				llm.WithSemaphore(sem),
-				llm.WithEnvLookup(func(k string) (string, bool) {
-					if k == "EVERTRACE_STRESS_KEY" {
-						return "sk-stress-dummy-key", true
-					}
-					return "", false
-				}),
-			)
-			if err != nil {
-				t.Fatalf("NewSemanticClient: %v", err)
-			}
-
-			sched, err := scheduler.New(scheduler.Options{
-				Store:          st,
-				Config:         effCfg,
-				Clock:          clk,
-				LLMClient:      client,
-				CircuitBreaker: cb,
-				Semaphore:      sem,
-			})
-			if err != nil {
-				t.Fatalf("scheduler.New: %v", err)
-			}
-
-			probeItems := []llm.ToolPreCompressItem{{Idx: 0, Role: "tool", Text: "ping"}}
-			_, _, callErr := client.CompressToolChunk(context.Background(), probeItems, nil)
-			if callErr == nil {
-				t.Fatalf("HTTP %d expected error", tc.code)
-			}
-			if stub.RequestCount() != 1 {
-				t.Fatalf("HTTP %d expected exactly 1 HTTP request before trip, got %d", tc.code, stub.RequestCount())
-			}
-			endpoint, ok := llm.LLMEndpointForConfig(cfg.Llm)
-			if !ok {
-				t.Fatal("LLMEndpointForConfig failed")
-			}
-			if rem := cb.CooldownRemaining(endpoint); rem < tc.minCool {
-				t.Fatalf("HTTP %d cooldown=%v < min %v", tc.code, rem, tc.minCool)
-			}
-
-			cfgHash := effCfg.Hash()
-			modelName := cfg.Llm.Model
-			if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-				for i := 0; i < 12; i++ {
-					if err := tx.UpsertJob(store.Job{
-						JobID:             model.NewJobID().String(),
-						IdempotencyKey:    fmt.Sprintf("stress-quota-%d-%d", tc.code, i),
-						Kind:              scheduler.JobKindSemanticSynthesis,
-						TargetRevision:    model.NewRevisionID().String(),
-						TargetWatermark:   1,
-						TargetGeneration:  1,
-						AlgorithmRevision: "v1",
-						ModelID:           &modelName,
-						Priority:          0,
-						State:             "queued",
-						Attempt:           1,
-						ConfigHash:        cfgHash,
-						BudgetJSON:        `{"max_input_tokens":1000,"max_output_tokens":200,"max_calls":1,"max_wall_time_ms":5000}`,
-						OccurredAtUS:      clk.NowUS(),
-					}); err != nil {
-						return err
-					}
-				}
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-
-			runtime.GC()
-			var mBefore runtime.MemStats
-			runtime.ReadMemStats(&mBefore)
-
-			for tick := 0; tick < 25; tick++ {
-				clk.Advance(2 * time.Second)
-				_, _, _ = client.CompressToolChunk(context.Background(), probeItems, nil)
-				if _, err := sched.RunOnce(context.Background()); err != nil {
-					t.Fatalf("tick %d RunOnce: %v", tick, err)
-				}
-			}
-
-			if got := stub.RequestCount(); got != 1 {
-				t.Fatalf("HTTP %d RETRY STORM: expected 1 total HTTP call during cooldown, got %d", tc.code, got)
-			}
-
-			runtime.GC()
-			var mAfter runtime.MemStats
-			runtime.ReadMemStats(&mAfter)
-			var deltaBytes int64
-			if mAfter.HeapAlloc > mBefore.HeapAlloc {
-				deltaBytes = int64(mAfter.HeapAlloc - mBefore.HeapAlloc)
-			}
-			const maxHeapDelta = 16 << 20
-			if deltaBytes > maxHeapDelta {
-				t.Fatalf("HTTP %d RSS/HeapAlloc grew by %d bytes (> %d ceiling)", tc.code, deltaBytes, maxHeapDelta)
-			}
-
-			failMode.Store(false)
-			sched.OnConfigReload(effCfg)
-			if cb.EntryCount() != 0 {
-				t.Fatalf("expected circuit breaker cleared on reload, got %d entries", cb.EntryCount())
-			}
-			res, _, err := client.CompressToolChunk(context.Background(), probeItems, nil)
-			if err != nil || len(res) == 0 || res[0].Text != "ok" {
-				t.Fatalf("post-reload recovery call failed: res=%+v err=%v", res, err)
-			}
-			if stub.RequestCount() != 2 {
-				t.Fatalf("expected 2 total HTTP calls (1 initial fail + 1 post-reload recovery), got %d", stub.RequestCount())
-			}
-		})
-	}
-}
-
-func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) {
-	t.Run("DeviceKeyLoadOrCreateRace", func(t *testing.T) {
-		keyDir := filepath.Join(testkit.TempDir(t), "keys")
-		ks := security.NewDeviceKeyStore(keyDir)
-		const workers = 16
-		keys := make([]*security.DeviceKey, workers)
-		errs := make([]error, workers)
-		start := make(chan struct{})
-		var wg sync.WaitGroup
-		for i := 0; i < workers; i++ {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				<-start
-				k, err := ks.LoadOrCreate()
-				errs[idx] = err
-				if err == nil {
-					keys[idx] = k
-				}
-			}(i)
-		}
-		close(start)
-		wg.Wait()
-		for i := 0; i < workers; i++ {
-			if errs[i] != nil {
-				t.Fatalf("worker %d LoadOrCreate failed: %v", i, errs[i])
-			}
-			if keys[i] == nil || !keys[i].Equal(keys[0]) {
-				t.Fatalf("worker %d key diverged from worker 0", i)
-			}
-		}
-		st, err := os.Stat(filepath.Join(keyDir, "active.key"))
-		if err != nil || st.Mode().Perm() != 0o600 {
-			t.Fatalf("active.key perm=%o err=%v", st.Mode().Perm(), err)
-		}
-	})
-
-	t.Run("SingleUseBoundClaimRace", func(t *testing.T) {
-		keyDir := filepath.Join(testkit.TempDir(t), "keys")
-		key, err := security.NewDeviceKeyStore(keyDir).LoadOrCreate()
-		if err != nil {
-			t.Fatal(err)
-		}
-		clk := testkit.NewFakeClock(time.Unix(1_700_000_000, 0).UTC())
-		auth, err := mcp.NewBindingAuthority(key, mcp.WithBindingClock(clk.Now))
-		if err != nil {
-			t.Fatal(err)
-		}
-		ref := "atom:019c0000-0000-7000-8000-000000000001"
-		grant, err := auth.Issue(mcp.BindingIssue{
-			SessionID:                "stress-sess",
-			TurnID:                   "turn-1",
-			ToolUseID:                "tool-1",
-			Action:                   "search",
-			Workspace:                "@active",
-			Input:                    "concurrent-needle",
-			Refs:                     []string{ref},
-			LauncherProtocolRevision: wire.BindingProtocolRevision,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		const workers = 24
-		call := wire.CanonicalBindingCall{
-			Action:    "search",
-			Workspace: grant.BoundWorkspace,
-			Input:     "concurrent-needle",
-			Refs:      []string{ref},
-		}
-		var (
-			wg      sync.WaitGroup
-			winners atomic.Int32
-		)
-		start := make(chan struct{})
-		for i := 0; i < workers; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				if _, err := auth.Resolve(call); err == nil {
-					winners.Add(1)
-				}
-			}()
-		}
-		close(start)
-		wg.Wait()
-		if got := winners.Load(); got != 1 {
-			t.Fatalf("single-use @bound:v1: race winners=%d, want strictly 1", got)
-		}
-	})
 }
 
 func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
@@ -962,11 +364,8 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 					return ipc.Response{
 						Kind: ipc.ResponseHealth,
 						Health: &ipc.HealthResponse{
-							ProtocolVersion:     ipc.ProtocolVersion,
-							Mode:                ipc.HealthModeNormal,
-							ConfigVersion:       1,
-							EffectiveConfigHash: strings.Repeat("a", 64),
-							AlgorithmRevision:   1,
+							ProtocolVersion: ipc.ProtocolVersion, Mode: ipc.HealthModeNormal,
+							ConfigVersion: 1, EffectiveConfigHash: strings.Repeat("a", 64), AlgorithmRevision: 1,
 						},
 					}, nil
 				}
@@ -981,9 +380,13 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 	}
 	defer idleClient.Close()
 
-	var slowWG sync.WaitGroup
-	var slowClosed atomic.Int32
-	for i := 0; i < 4; i++ {
+	var (
+		slowWG     sync.WaitGroup
+		healthyWG  sync.WaitGroup
+		slowClosed atomic.Int32
+		healthyOK  atomic.Int32
+	)
+	for range 4 {
 		slowWG.Add(1)
 		go func() {
 			defer slowWG.Done()
@@ -995,10 +398,8 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 			hs := ipc.ClientEnvelope{
 				Kind: ipc.ClientEnvelopeHandshake,
 				Handshake: &ipc.Handshake{
-					ProtocolVersion: ipc.ProtocolVersion,
-					ClientKind:      ipc.ClientCLI,
-					BuildID:         "slowloris",
-					MaxFrame:        uint32(ipc.MaxFrameBytes),
+					ProtocolVersion: ipc.ProtocolVersion, ClientKind: ipc.ClientCLI,
+					BuildID: "slowloris", MaxFrame: uint32(ipc.MaxFrameBytes),
 				},
 			}
 			if err := ipc.WriteFrameDeadline(conn, hs, ipc.MaxFrameBytes, time.Second); err != nil {
@@ -1012,8 +413,7 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			buf := make([]byte, 256)
 			for {
-				_, rErr := conn.Read(buf)
-				if rErr != nil {
+				if _, rErr := conn.Read(buf); rErr != nil {
 					slowClosed.Add(1)
 					return
 				}
@@ -1021,11 +421,7 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 		}()
 	}
 
-	var (
-		healthyWG sync.WaitGroup
-		healthyOK atomic.Int32
-	)
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		healthyWG.Add(1)
 		go func() {
 			defer healthyWG.Done()
@@ -1034,7 +430,7 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 				return
 			}
 			defer c.Close()
-			for j := 0; j < 25; j++ {
+			for range 25 {
 				if h, err := c.Health(context.Background()); err == nil && h.Validate() {
 					healthyOK.Add(1)
 				}

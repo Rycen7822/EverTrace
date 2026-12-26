@@ -3,7 +3,6 @@ package importer
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -19,10 +18,9 @@ import (
 type ImportWorker struct {
 	deps *Dependencies
 
-	mu            sync.Mutex
-	oversized     *OversizedScanTracker
-	piForkCache   *PiForkPrefixCache
-	nextRangeKind map[string]ImportRangeKind
+	mu          sync.Mutex
+	oversized   *OversizedScanTracker
+	piForkCache *PiForkPrefixCache
 
 	CheckpointMaxBytes int
 	CheckpointMaxItems int
@@ -33,10 +31,9 @@ var _ SessionImporter = (*ImportWorker)(nil)
 
 func NewImportWorker(deps *Dependencies) *ImportWorker {
 	return &ImportWorker{
-		deps:          deps,
-		oversized:     NewOversizedScanTracker(),
-		piForkCache:   NewPiForkPrefixCache(),
-		nextRangeKind: make(map[string]ImportRangeKind),
+		deps:        deps,
+		oversized:   NewOversizedScanTracker(),
+		piForkCache: NewPiForkPrefixCache(),
 	}
 }
 
@@ -114,7 +111,7 @@ func (w *ImportWorker) eofSessionChangedOnDiskLocked(ctx context.Context, source
 		return true
 	}
 	for _, cand := range w.oversized.EOFCandidates() {
-		if cand.Key.SessionKey == sourceKey && !cand.State.Identity.SameStamp(*id) {
+		if cand.Key == sourceKey && !cand.State.Identity.SameStamp(*id) {
 			return true
 		}
 	}
@@ -221,7 +218,6 @@ func (w *ImportWorker) ProcessQueuedOnce(ctx context.Context, limit int) (int, e
 }
 
 type importByteRange struct {
-	kind  ImportRangeKind
 	start int64
 	end   int64
 }
@@ -327,8 +323,8 @@ func (w *ImportWorker) processOneJob(
 		_ = w.completeSessionEmptyRange(ctx, job, *sess, meta, *fileID)
 		return 0, true, nil
 	}
-	chosen := w.chooseImportRange(sourceKey, ranges)
-	scanKey := OversizedScanKey{SessionKey: sourceKey, RangeKind: chosen.kind}
+	chosen := ranges[0]
+	scanKey := sourceKey
 	offset := chosen.start
 
 	w.mu.Lock()
@@ -446,18 +442,12 @@ func (w *ImportWorker) processOneJob(
 	if wm == nil && prevRev != nil {
 		revMode = "replacement"
 	}
-	var originFence *int64
-	if meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.RecordStart != nil && *meta.ProspectiveOrigin.RecordStart > 0 {
-		f := *meta.ProspectiveOrigin.RecordStart
-		originFence = &f
-	}
 
 	batch := ingest.ExternalBatch{
 		SourceInstanceID: instID,
 		SourceRevision:   sess.SourceRevision,
 		PreviousRevision: prevRev,
 		RevisionMode:     revMode,
-		OriginFence:      originFence,
 		RepositoryID:     sess.ResolvedRepositoryID,
 		WorktreeID:       sess.ResolvedWorktreeID,
 		Records:          scanRes.records,
@@ -513,35 +503,14 @@ func (w *ImportWorker) processOneJob(
 		if err != nil {
 			return err
 		}
-		switch chosen.kind {
-		case RangeWhole:
-			if liveWM != nil && liveWM.SourceSequence > chosen.start {
-				aborted = true
-				return nil
-			}
-		case RangeProspectiveSuffix:
-			if durableWatermarkEnd(liveWM, liveMeta) > chosen.start {
-				aborted = true
-				return nil
-			}
-		case RangeHistoricalPrefix:
-			if liveMeta.ProspectiveOrigin != nil && liveMeta.ProspectiveOrigin.RecordStart != nil {
-				if durablePrefixEnd(liveWM, *liveMeta.ProspectiveOrigin.RecordStart) > chosen.start {
-					aborted = true
-					return nil
-				}
-			}
+		if liveWM != nil && liveWM.SourceSequence > chosen.start {
+			aborted = true
+			return nil
 		}
 
 		txBatch := batch
 		txBatch.RepositoryID = live.ResolvedRepositoryID
 		txBatch.WorktreeID = live.ResolvedWorktreeID
-		if liveMeta.ProspectiveOrigin != nil && liveMeta.ProspectiveOrigin.RecordStart != nil && *liveMeta.ProspectiveOrigin.RecordStart > 0 {
-			f := *liveMeta.ProspectiveOrigin.RecordStart
-			txBatch.OriginFence = &f
-		} else {
-			txBatch.OriginFence = nil
-		}
 
 		adv, err := w.deps.Ingest.CommitExternalBatch(ctx, tx, txBatch)
 		if err != nil {
@@ -607,17 +576,12 @@ func (w *ImportWorker) processOneJob(
 	}
 
 	if forkState != nil {
-		confirmedEnd := committedWM.SourceSequence
-		if chosen.kind == RangeHistoricalPrefix && committedWM.EarlierThroughByte != nil {
-			confirmedEnd = *committedWM.EarlierThroughByte
-		}
 		verified := forkState.VerifiedUntil
 		w.mu.Lock()
-		w.piForkCache.RecordProgress(scanKey, confirmedEnd, &verified, forkState.ExitedAt, w.deps.now())
+		w.piForkCache.RecordProgress(scanKey, committedWM.SourceSequence, &verified, forkState.ExitedAt, w.deps.now())
 		w.mu.Unlock()
 	}
 
-	w.advanceRangeTurn(sourceKey, chosen.kind, ranges)
 	return scanRes.consumed, true, nil
 }
 
@@ -674,7 +638,7 @@ func (w *ImportWorker) scanCheckpoint(
 	oversizedCap := hostAdapter.OversizedRecordCap()
 	nowUS := w.deps.nowUS()
 
-	pushRecord := func(raw []byte, start, end int64, cls adapter.ClassifiedRecord, toolCallID, toolName string) {
+	pushRecord := func(raw []byte, start, end int64, cls adapter.ClassifiedRecord) {
 		evTime := nowUS
 		if cls.EventTimeUS != nil {
 			evTime = *cls.EventTimeUS
@@ -705,9 +669,6 @@ func (w *ImportWorker) scanCheckpoint(
 			Unsupported:       cls.Unsupported,
 			UnsupportedReason: string(cls.UnsupportedReason),
 			HasLifecycle:      role == model.ObservationRoleLifecycle,
-			ToolCallID:        toolCallID,
-			ToolName:          toolName,
-			ToolNamespace:     sess.SessionID,
 		}
 		res.records = append(res.records, rec)
 	}
@@ -723,7 +684,7 @@ func (w *ImportWorker) scanCheckpoint(
 			SurfaceEligible:   false,
 			Unsupported:       true,
 			UnsupportedReason: reason,
-		}, "", "")
+		})
 	}
 
 	flushSpan := func(sp *spanAccum, spanType string) bool {
@@ -736,7 +697,7 @@ func (w *ImportWorker) scanCheckpoint(
 				Role:            model.ObservationRoleStateProbe,
 				SourceRole:      model.SourceRoleHost,
 				SurfaceEligible: false,
-			}, "", "")
+			})
 			*sp = spanAccum{}
 		}
 		return len(res.records) >= maxItems
@@ -890,8 +851,7 @@ func (w *ImportWorker) scanCheckpoint(
 			if flushSpan(&noiseSpan, "indexed_noise_span") {
 				break
 			}
-			toolCallID, toolName := extractToolPairingMetadata(line, cls)
-			pushRecord(line, lineStart, lineEnd, cls, toolCallID, toolName)
+			pushRecord(line, lineStart, lineEnd, cls)
 			if lineStart == 0 && forkState != nil && forkState.InPrefix {
 				if lineEnd > forkState.VerifiedUntil {
 					forkState.VerifiedUntil = lineEnd
@@ -1066,55 +1026,9 @@ func isCoalesceableSessionNoise(hostKind adapter.HostKind, cls adapter.Classifie
 	}
 }
 
-func extractToolPairingMetadata(line []byte, cls adapter.ClassifiedRecord) (string, string) {
-	if cls.Role != model.ObservationRoleIntent && cls.Role != model.ObservationRoleResult {
-		return "", ""
-	}
-	var obj struct {
-		CallID    string `json:"call_id"`
-		ToolUseID string `json:"tool_use_id"`
-		Name      string `json:"name"`
-		ToolName  string `json:"tool_name"`
-		Payload   *struct {
-			CallID string `json:"call_id"`
-			Name   string `json:"name"`
-		} `json:"payload"`
-		ToolCalls []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"tool_calls"`
-	}
-	if err := json.Unmarshal(line, &obj); err != nil {
-		return "", ""
-	}
-	id := obj.CallID
-	if id == "" {
-		id = obj.ToolUseID
-	}
-	name := obj.ToolName
-	if name == "" {
-		name = obj.Name
-	}
-	if obj.Payload != nil {
-		if id == "" {
-			id = obj.Payload.CallID
-		}
-		if name == "" {
-			name = obj.Payload.Name
-		}
-	}
-	if id == "" && len(obj.ToolCalls) == 1 {
-		id = obj.ToolCalls[0].ID
-		if name == "" {
-			name = obj.ToolCalls[0].Name
-		}
-	}
-	return id, name
-}
-
 func (w *ImportWorker) revalidateResumedOversized(
 	ctx context.Context,
-	scanKey OversizedScanKey,
+	scanKey string,
 	sess store.Session,
 	reader *security.ConfinedRangeReader,
 	id security.FileIdentity,
@@ -1285,7 +1199,6 @@ func (w *ImportWorker) clearSessionCaches(sourceKey string) {
 	w.mu.Lock()
 	w.oversized.ClearSession(sourceKey)
 	w.piForkCache.ClearSession(sourceKey)
-	delete(w.nextRangeKind, sourceKey)
 	w.mu.Unlock()
 }
 
@@ -1308,56 +1221,13 @@ func (w *ImportWorker) resolveRootDir(sess store.Session, meta SessionMetadataBl
 	return ""
 }
 
-func pendingImportRanges(sess store.Session, meta SessionMetadataBlob, wm *store.SourceWatermark, fileSize int64) []importByteRange {
-	var out []importByteRange
-	if meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.RecordStart != nil && *meta.ProspectiveOrigin.RecordStart > 0 {
-		fence := *meta.ProspectiveOrigin.RecordStart
-		prefixEnd := durablePrefixEnd(wm, fence)
-		suffixEnd := durableWatermarkEnd(wm, meta)
-		if suffixEnd < fileSize {
-			out = append(out, importByteRange{kind: RangeProspectiveSuffix, start: suffixEnd, end: fileSize})
-		}
-		if prefixEnd < fence && fence <= fileSize {
-			out = append(out, importByteRange{kind: RangeHistoricalPrefix, start: prefixEnd, end: fence})
-		}
-		return out
-	}
+func pendingImportRanges(_ store.Session, _ SessionMetadataBlob, wm *store.SourceWatermark, fileSize int64) []importByteRange {
 	start := int64(0)
 	if wm != nil {
 		start = wm.SourceSequence
 	}
-	if start < fileSize {
-		out = append(out, importByteRange{kind: RangeWhole, start: start, end: fileSize})
+	if start >= fileSize {
+		return nil
 	}
-	return out
-}
-
-func (w *ImportWorker) chooseImportRange(sourceKey string, ranges []importByteRange) importByteRange {
-	if len(ranges) == 1 {
-		return ranges[0]
-	}
-	w.mu.Lock()
-	preferred, ok := w.nextRangeKind[sourceKey]
-	w.mu.Unlock()
-	if ok {
-		for _, r := range ranges {
-			if r.kind == preferred {
-				return r
-			}
-		}
-	}
-	return ranges[0]
-}
-
-func (w *ImportWorker) advanceRangeTurn(sourceKey string, used ImportRangeKind, ranges []importByteRange) {
-	if len(ranges) <= 1 {
-		return
-	}
-	w.mu.Lock()
-	if used == RangeProspectiveSuffix {
-		w.nextRangeKind[sourceKey] = RangeHistoricalPrefix
-	} else {
-		w.nextRangeKind[sourceKey] = RangeProspectiveSuffix
-	}
-	w.mu.Unlock()
+	return []importByteRange{{start: start, end: fileSize}}
 }

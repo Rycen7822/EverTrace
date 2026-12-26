@@ -3,8 +3,8 @@ package dream
 import (
 	"context"
 	"fmt"
+	"maps"
 	"slices"
-	"sort"
 	"time"
 
 	"github.com/ncruces/go-sqlite3"
@@ -211,6 +211,22 @@ func buildQueuedJob(
 	), nil
 }
 
+func (s *Service) mergeExternalBlockedRepos(
+	ctx context.Context, repoIDs []model.RepositoryID, blocked map[model.RepositoryID]struct{},
+) error {
+	if s.blockedRepos == nil || len(repoIDs) == 0 {
+		return nil
+	}
+	extra, err := s.blockedRepos(ctx, repoIDs)
+	if err != nil {
+		return err
+	}
+	for rid := range extra {
+		blocked[rid] = struct{}{}
+	}
+	return nil
+}
+
 func (s *Service) PlanScheduled(
 	ctx context.Context,
 	cfg config.Config,
@@ -274,20 +290,9 @@ func (s *Service) PlanScheduled(
 		return nil, nil
 	}
 
-	repoIDs := make([]model.RepositoryID, 0, len(activity))
-	for rid := range activity {
-		repoIDs = append(repoIDs, rid)
-	}
-	slices.Sort(repoIDs)
-
-	if s.blockedRepos != nil {
-		extraBlocked, err := s.blockedRepos(ctx, repoIDs)
-		if err != nil {
-			return nil, err
-		}
-		for rid := range extraBlocked {
-			blockedDB[rid] = struct{}{}
-		}
+	repoIDs := slices.Sorted(maps.Keys(activity))
+	if err := s.mergeExternalBlockedRepos(ctx, repoIDs, blockedDB); err != nil {
+		return nil, err
 	}
 
 	intervalUS := int64(cfg.Dreaming.DeepInterval.Seconds()) * 1_000_000
@@ -383,17 +388,8 @@ func (s *Service) PlanManual(
 			}
 			candidates = append(candidates, candidate{repoID: *repoID, watermark: wm})
 		} else {
-			ids := make([]model.RepositoryID, 0, len(activity))
-			for rid := range activity {
-				ids = append(ids, rid)
-			}
-			slices.Sort(ids)
-			for _, rid := range ids {
-				wm := activity[rid].maxSeq
-				if wm < 1 {
-					wm = 1
-				}
-				candidates = append(candidates, candidate{repoID: rid, watermark: wm})
+			for _, rid := range slices.Sorted(maps.Keys(activity)) {
+				candidates = append(candidates, candidate{repoID: rid, watermark: max(activity[rid].maxSeq, int64(1))})
 			}
 		}
 
@@ -413,18 +409,12 @@ func (s *Service) PlanManual(
 		return ManualPlanOutcome{Status: TriggerNoEligibleRepositories}, nil
 	}
 
-	if s.blockedRepos != nil {
-		candIDs := make([]model.RepositoryID, len(candidates))
-		for i, c := range candidates {
-			candIDs[i] = c.repoID
-		}
-		extraBlocked, err := s.blockedRepos(ctx, candIDs)
-		if err != nil {
-			return ManualPlanOutcome{}, err
-		}
-		for rid := range extraBlocked {
-			blockedDB[rid] = struct{}{}
-		}
+	candIDs := make([]model.RepositoryID, len(candidates))
+	for i, c := range candidates {
+		candIDs[i] = c.repoID
+	}
+	if err := s.mergeExternalBlockedRepos(ctx, candIDs, blockedDB); err != nil {
+		return ManualPlanOutcome{}, err
 	}
 
 	nowUS := s.clock.NowUS()
@@ -577,56 +567,4 @@ func (s *Service) IsCurrent(ctx context.Context, job store.Job) (bool, error) {
 		return err
 	})
 	return current, err
-}
-
-func (s *Service) TargetRepositoryAndRefs(ctx context.Context, job store.Job) (model.RepositoryID, []string, bool, error) {
-	repoID, err := model.ParseRepositoryID(job.TargetRevision)
-	if err != nil {
-		return "", nil, false, nil
-	}
-	var obsRefs []string
-	var ok bool
-	err = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		cur, err := isCurrentInReader(rx, job)
-		if err != nil || !cur {
-			return err
-		}
-		snap, err := loadRepoSnapshot(ctx, rx, repoID, s.forgetting)
-		if err != nil {
-			return err
-		}
-		if snap.RepoBlocked {
-			return nil
-		}
-		refSet := make(map[string]struct{})
-		for _, entry := range snap.Digests {
-			for _, r := range entry.Digest.SelectedDirectRefs {
-				if obsID, ok := snap.ResolveDirectObsRef(r); ok {
-					refSet[obsID] = struct{}{}
-				}
-			}
-		}
-		for _, p := range snap.Proposals {
-			if !p.Status.IsOpen() || p.CreatedBy != model.ProposalCreatedByAgent {
-				continue
-			}
-			sc, hasScope := proposalScopedTarget(snap, p)
-			if !hasScope || sc.RepoID != repoID {
-				continue
-			}
-			for _, r := range proposalAllCitedRefs(p) {
-				if obsID, ok := snap.ResolveDirectObsRef(r); ok {
-					refSet[obsID] = struct{}{}
-				}
-			}
-		}
-		obsRefs = make([]string, 0, len(refSet))
-		for r := range refSet {
-			obsRefs = append(obsRefs, r)
-		}
-		sort.Strings(obsRefs)
-		ok = true
-		return nil
-	})
-	return repoID, obsRefs, ok, err
 }

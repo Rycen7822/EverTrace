@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	UsageLine = "usage: evertraced [--config PATH] [--maintenance] [--browse-only] [--verify-journal]"
+	UsageLine = "usage: evertraced [--config PATH] [--maintenance]"
 
 	DefaultConfigPollInterval = 1 * time.Second
 
@@ -25,11 +25,9 @@ const (
 )
 
 type StartupArgs struct {
-	Version       bool
-	ConfigPath    string
-	Maintenance   bool
-	BrowseOnly    bool
-	VerifyJournal bool
+	Version     bool
+	ConfigPath  string
+	Maintenance bool
 }
 
 func ParseStartupArgs(args []string) (StartupArgs, error) {
@@ -51,10 +49,6 @@ func ParseStartupArgs(args []string) (StartupArgs, error) {
 			hasConfig = true
 		case arg == "--maintenance" && !parsed.Maintenance:
 			parsed.Maintenance = true
-		case arg == "--browse-only" && !parsed.BrowseOnly:
-			parsed.BrowseOnly = true
-		case arg == "--verify-journal" && !parsed.VerifyJournal:
-			parsed.VerifyJournal = true
 		default:
 			return StartupArgs{}, errors.New(UsageLine)
 		}
@@ -74,10 +68,9 @@ func ResolveConfigPath(explicit string, lookupEnv func(string) (string, bool)) (
 }
 
 type Options struct {
-	ConfigPath    string
-	Maintenance   bool
-	BrowseOnly    bool
-	VerifyJournal bool
+	ConfigPath  string
+	Maintenance bool
+	Paused      bool
 
 	BuildVersion               string
 	LookupEnv                  func(string) (string, bool)
@@ -89,7 +82,6 @@ type Options struct {
 	LogWriter                  io.Writer
 	WebLeaseStarter            WebLeaseStarter
 	WebLeaseFactory            func(*Daemon) WebLeaseStarter
-	RecoveryAdapterManifestID string
 }
 
 func mapConfigLogLevel(level config.LogLevel) slog.Level {

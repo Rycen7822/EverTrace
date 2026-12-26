@@ -19,8 +19,6 @@ import (
 const (
 	JobKindCoreAutomatic = "core_automatic_v1"
 
-	JobKindPhysicalNormalization = "physical_normalization"
-
 	JobKindSessionImport = importer.JobKindSessionImport
 
 	JobKindSemanticSynthesis     = llm.JobKindSemanticSynthesis
@@ -29,16 +27,11 @@ const (
 	JobKindProcedureDistillation = llm.JobKindProcedureDistillation
 	JobKindSessionSegmentation   = llm.JobKindSessionSegmentation
 
-	JobKindCapabilityInventory = importer.JobKindInventory
-	JobKindQuiescedBackup      = "quiesced_backup_create_v1"
-	JobKindQuiescedBackupVer   = "quiesced_backup_verify_v1"
-	JobKindRepoScopePurge      = "repository_scope_purge_v1"
+	JobKindQuiescedBackup    = "quiesced_backup_create_v1"
+	JobKindQuiescedBackupVer = "quiesced_backup_verify_v1"
 
 	JobKindCollectGarbage = "two_pass_gc_v1"
 	JobKindStoreCompact   = "store_compact_v1"
-
-	JobKindRetiredPhaseRefinement = "phase_refinement_v1"
-	JobKindRetiredProcedureReview = "procedure_review_v1"
 
 	BackupAlgorithmRevision = "quiesced_backup_v1"
 )
@@ -67,7 +60,6 @@ type Lane uint8
 
 const (
 	LaneCritical Lane = iota
-	LaneDeterministic
 	LaneImport
 	LaneSynthesis
 	LaneMaintenance
@@ -77,8 +69,6 @@ func (l Lane) String() string {
 	switch l {
 	case LaneCritical:
 		return "critical"
-	case LaneDeterministic:
-		return "deterministic"
 	case LaneImport:
 		return "import"
 	case LaneSynthesis:
@@ -138,9 +128,8 @@ type Options struct {
 	Dream      *dream.Service
 	Extract    *extract.Service
 	Distill    *distill.Service
-	Catalog    importer.CatalogSyncer
-	Importer   importer.SessionImporter
-	Inventory  importer.InventoryScanner
+	Catalog  importer.CatalogSyncer
+	Importer importer.SessionImporter
 
 	CoreAutoHandler    CoreAutoHandler
 	MaintenanceBarrier *MaintenanceBarrier
@@ -160,10 +149,7 @@ func resolveClock(c llm.Clock) llm.Clock {
 	return c
 }
 
-func isRetiredOrLegacyTarget(job store.Job) bool {
-	if IsRetiredJobKind(job.Kind) {
-		return true
-	}
+func isLegacySynthesisTarget(job store.Job) bool {
 	if job.Kind == JobKindSemanticSynthesis && job.TargetRevision != "" {
 		if _, err := model.ParseRevisionID(job.TargetRevision); err != nil {
 			return true

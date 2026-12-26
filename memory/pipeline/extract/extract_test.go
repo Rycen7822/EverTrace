@@ -500,46 +500,6 @@ func TestSelectSupportingRefsPriorityAndFallback(t *testing.T) {
 	}
 }
 
-func TestLoadGroundedObsSnippetsScopeOrderCapAndSuppression(t *testing.T) {
-	st := openTestStore(t)
-	repoA, repoB := model.NewRepositoryID(), model.NewRepositoryID()
-	obs1, obs2, obs3 := makeObsID(0x11), makeObsID(0x22), makeObsID(0x33)
-	obsOtherRepo, obsSuppressed, rec1 := makeObsID(0x44), makeObsID(0x55), makeReceiptID(0x11)
-	suppHash, longText := strings.Repeat("c", 64), strings.Repeat("anchor_token_", 40)
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		seedSourceSurface(t, tx, obs1, rec1, repoA, 1000, longText, nil)
-		seedSourceSurface(t, tx, obs2, makeReceiptID(0x22), repoA, 2000, "Second user correction\nwith newline", nil)
-		seedSourceSurface(t, tx, obs3, makeReceiptID(0x33), repoA, 3000, "Third snippet should be capped", nil)
-		seedSourceSurface(t, tx, obsOtherRepo, makeReceiptID(0x44), repoB, 4000, "Other repo confidential text", nil)
-		seedSourceSurface(t, tx, obsSuppressed, makeReceiptID(0x55), repoA, 5000, "Forgotten suppressed snippet", &suppHash)
-		_, err := tx.ForgetObject(store.ForgetObjectRequest{
-			TargetKind: "atom", TargetID: model.NewAtomID().String(),
-			CandidateSuppressionRefHashes: []string{suppHash}, RecordedAtUS: 6000,
-			Guards: testDeletionGuards("1"),
-		})
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		ordered := []string{obsSuppressed.String(), obsOtherRepo.String(), obs2.String(), rec1.String(), obs3.String()}
-		snips, err := extract.LoadGroundedObsSnippets(rx, ordered, repoA,
-			extract.MaxCandidateEvidenceSnippets, extract.MaxCandidateSnippetBytes)
-		if err != nil {
-			return err
-		}
-		if len(snips) != 2 || snips[0].ObsRef != obs2.String() || snips[0].Text != "Second user correction with newline" ||
-			snips[1].ObsRef != obs1.String() || len(snips[1].Text) > extract.MaxCandidateSnippetBytes {
-			t.Fatalf("unexpected grounded snippets: %+v", snips)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestHybridRankingTop8AndZeroLexicalSemanticRecall(t *testing.T) {
 	repo, obs := model.NewRepositoryID(), makeObsID(0x01).String()
 	makeCand := func(id, text string, createdAt int64) extract.CandidateEntry {

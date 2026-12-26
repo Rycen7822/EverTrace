@@ -166,6 +166,71 @@ func TestProbeHostResolvesVerifiedSiblingJSRuntimeWithoutPATH(t *testing.T) {
 	}
 }
 
+func applyPiInstallForTest(ctx context.Context, a *pi.Adapter, paths adapter.ManagedInstallPaths, uninstall bool, post func() error) error {
+	if !uninstall {
+		agentDir := paths.HostConfigDir
+		if filepath.Base(agentDir) == "mcp.json" {
+			agentDir = filepath.Dir(agentDir)
+		}
+		if _, err := a.ProbeHost(ctx, paths.HostExecutable, agentDir); err != nil {
+			return err
+		}
+	}
+	plan, err := a.PlanInstall(paths, uninstall)
+	if err != nil {
+		return err
+	}
+	var files []*adapter.InstallFile
+	defer func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	}()
+	rollback := func() {
+		for i := len(files) - 1; i >= 0; i-- {
+			_ = files[i].Rollback()
+		}
+	}
+	for _, pf := range plan.Files {
+		if !pf.Delete {
+			if err := adapter.EnsureInstallParent(filepath.Dir(pf.Path)); err != nil {
+				return err
+			}
+		}
+		f, err := adapter.OpenInstallFile(pf.Path)
+		if err != nil {
+			return err
+		}
+		if pf.Delete {
+			f.SetDelete()
+		} else {
+			f.SetDesired(pf.Content)
+			if pf.Mode != 0 {
+				f.SetMode(pf.Mode)
+			}
+		}
+		files = append(files, f)
+	}
+	for _, f := range files {
+		if err := f.Publish(); err != nil {
+			rollback()
+			return err
+		}
+	}
+	if post != nil {
+		if err := post(); err != nil {
+			rollback()
+			return err
+		}
+	}
+	for _, pf := range plan.Files {
+		if pf.Delete && filepath.Base(pf.Path) == "index.ts" && filepath.Base(filepath.Dir(pf.Path)) == "evertrace" {
+			_ = os.Remove(filepath.Dir(pf.Path))
+		}
+	}
+	return nil
+}
+
 func TestNonDestructiveMCPInstallExposurePreservationAndUninstall(t *testing.T) {
 	_, paths := makeInstallFixture(t)
 	mcpPath := filepath.Join(paths.HostConfigDir, "mcp.json")
@@ -185,7 +250,7 @@ func TestNonDestructiveMCPInstallExposurePreservationAndUninstall(t *testing.T) 
 	writeFile0600(t, mcpPath, append(initBytes, '\n'))
 
 	a := pi.New()
-	if _, err := a.Install(context.Background(), paths, nil); err != nil {
+	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); err != nil {
 		t.Fatalf("Install failed: %v", err)
 	}
 
@@ -247,7 +312,7 @@ func TestNonDestructiveMCPInstallExposurePreservationAndUninstall(t *testing.T) 
 	if _, err := a.VerifyWiring(paths.DataRoot, paths.ConfigPath, mcpPath); err != nil {
 		t.Fatalf("VerifyWiring with missing exposure (codemode default) failed: %v", err)
 	}
-	if _, err := a.Install(context.Background(), paths, nil); err != nil {
+	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); err != nil {
 		t.Fatalf("reinstall with missing exposure failed: %v", err)
 	}
 	var afterCodemode map[string]any
@@ -286,7 +351,7 @@ func TestNonDestructiveMCPInstallExposurePreservationAndUninstall(t *testing.T) 
 		if _, err := a.VerifyWiring(paths.DataRoot, paths.ConfigPath, mcpPath); !errors.Is(err, adapter.ErrInstallInvalidType) {
 			t.Fatalf("%s=%v: VerifyWiring expected ErrInstallInvalidType, got %v", tc.field, tc.val, err)
 		}
-		if _, err := a.Install(context.Background(), paths, nil); err != nil {
+		if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); err != nil {
 			t.Fatalf("%s=%v: reinstall failed: %v", tc.field, tc.val, err)
 		}
 		var preserved map[string]any
@@ -301,7 +366,7 @@ func TestNonDestructiveMCPInstallExposurePreservationAndUninstall(t *testing.T) 
 	if !a.HasRemovableManagedWiring(paths.DataRoot, paths.ConfigPath, mcpPath) {
 		t.Fatal("expected HasRemovableManagedWiring=true")
 	}
-	if _, err := a.Uninstall(paths, nil); err != nil {
+	if err := applyPiInstallForTest(context.Background(), a, paths, true, nil); err != nil {
 		t.Fatalf("Uninstall failed: %v", err)
 	}
 	var afterUninstall map[string]any
@@ -339,16 +404,16 @@ func TestInstallSymlinkRejectionUserExtensionProtectionAndRollback(t *testing.T)
 	if err := os.Symlink(realTarget, mcpPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Install(context.Background(), paths, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
+	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatalf("expected ErrInstallInvalidType on symlink mcp.json, got %v", err)
 	}
 	_ = os.Remove(mcpPath)
 
 	writeFile0600(t, extPath, []byte("// user custom extension\nexport default function() {}\n"))
-	if _, err := a.Install(context.Background(), paths, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
+	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatalf("expected refusal to overwrite user extension, got %v", err)
 	}
-	if _, err := a.Uninstall(paths, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
+	if err := applyPiInstallForTest(context.Background(), a, paths, true, nil); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatalf("expected refusal to delete user extension, got %v", err)
 	}
 	if _, err := os.Stat(extPath); err != nil {
@@ -360,7 +425,7 @@ func TestInstallSymlinkRejectionUserExtensionProtectionAndRollback(t *testing.T)
 	writeFile0600(t, mcpPath, original)
 
 	boom := errors.New("simulated systemd start failure")
-	_, err = a.Install(context.Background(), paths, func() error { return boom })
+	err = applyPiInstallForTest(context.Background(), a, paths, false, func() error { return boom })
 	if !errors.Is(err, boom) {
 		t.Fatalf("expected wrapped boom error, got %v", err)
 	}
@@ -383,7 +448,7 @@ func TestInstallNormalizesDotSegmentExecutableAndRemovableWithoutBinaries(t *tes
 	paths.HostExecutable = dotExe
 
 	a := pi.New()
-	if _, err := a.Install(context.Background(), paths, nil); err != nil {
+	if err := applyPiInstallForTest(context.Background(), a, paths, false, nil); err != nil {
 		t.Fatalf("install with /./ executable failed: %v", err)
 	}
 	mcpPath := filepath.Join(paths.HostConfigDir, "mcp.json")

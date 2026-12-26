@@ -26,7 +26,6 @@ CREATE TABLE repositories (
   current_path              TEXT NOT NULL,
   user_disabled             INTEGER NOT NULL DEFAULT 0 CHECK (user_disabled IN (0, 1)),
   trust_revoked             INTEGER NOT NULL DEFAULT 0 CHECK (trust_revoked IN (0, 1)),
-  revalidated_inventory_id  TEXT,
   recorded_at_us            INTEGER NOT NULL,
   updated_seq               INTEGER NOT NULL,
   payload_json              TEXT NOT NULL
@@ -64,20 +63,6 @@ CREATE TABLE worktree_snapshots (
   updated_seq          INTEGER NOT NULL,
   payload_json         TEXT NOT NULL
 );
-
-CREATE TABLE capability_inventories (
-  job_id              TEXT PRIMARY KEY,
-  repository_id       TEXT NOT NULL,
-  worktree_id         TEXT NOT NULL,
-  cwd                 TEXT NOT NULL,
-  repository_revision INTEGER NOT NULL,
-  snapshot_cas_ref    TEXT NOT NULL,
-  recorded_at_us      INTEGER NOT NULL,
-  updated_seq         INTEGER NOT NULL,
-  payload_json        TEXT NOT NULL
-);
-CREATE INDEX idx_capability_inventories_ctx
-  ON capability_inventories (repository_id, worktree_id, cwd, updated_seq DESC);
 
 CREATE TABLE sessions (
   source_key                     TEXT PRIMARY KEY,
@@ -267,21 +252,6 @@ CREATE INDEX idx_work_bindings_episode
   ON work_bindings (episode_id, updated_seq DESC) WHERE episode_id IS NOT NULL;
 CREATE INDEX idx_work_bindings_repo
   ON work_bindings (repository_id) WHERE repository_id IS NOT NULL;
-
-CREATE TABLE recovery_bundles (
-  bundle_id         TEXT PRIMARY KEY,
-  request_id        TEXT NOT NULL UNIQUE,
-  repository_id     TEXT NOT NULL,
-  worktree_id       TEXT NOT NULL,
-  status            TEXT NOT NULL CHECK (status IN ('pending', 'complete', 'partial', 'raced', 'timed_out', 'skipped', 'failed')),
-  fence_fingerprint TEXT,
-  created_at_us     INTEGER NOT NULL,
-  updated_seq       INTEGER NOT NULL,
-  metadata_json     TEXT NOT NULL,
-  payload_zstd      BLOB
-);
-CREATE INDEX idx_recovery_bundles_repo    ON recovery_bundles (repository_id);
-CREATE INDEX idx_recovery_bundles_pending ON recovery_bundles (created_at_us ASC) WHERE status = 'pending';
 
 CREATE TABLE semantic_digests (
   semantic_digest_id TEXT PRIMARY KEY,

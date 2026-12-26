@@ -32,12 +32,11 @@ var apiRouteMethods = map[string]string{
 	"/api/config-reload":        http.MethodPost,
 	"/api/export":               http.MethodPost,
 	"/api/export-download":      http.MethodPost,
-	"/api/host-check":           http.MethodPost,
 	"/api/trigger-deep-dream":   http.MethodPost,
 }
 
 func isSlowRoute(path string) bool {
-	return path == "/api/export" || path == "/api/export-download" || path == "/api/host-check"
+	return path == "/api/export" || path == "/api/export-download"
 }
 
 // requestTargetPath returns the percent-encoded request path so RFC 3986
@@ -370,10 +369,6 @@ func (s *Server) dispatchAPI(ctx context.Context, urlPath string, payload map[st
 
 	case "/api/export":
 		res, err := s.handleExport(ctx, payload)
-		return http.StatusOK, res, err
-
-	case "/api/host-check":
-		res, err := s.handleHostCheck(ctx, payload)
 		return http.StatusOK, res, err
 
 	case "/api/trigger-deep-dream":

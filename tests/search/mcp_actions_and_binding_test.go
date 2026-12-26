@@ -43,7 +43,7 @@ func TestRealDaemonBoundCwdSelectsBoundRepoOverPluginCwdWithoutLeakage(t *testin
 			},
 		},
 	})
-	memtest.WriteCodexTrustConfig(t, codexDir, map[string]string{
+	writeCodexTrustConfig(t, codexDir, map[string]string{
 		boundRepoDir:  "trusted",
 		pluginRepoDir: "trusted",
 	})

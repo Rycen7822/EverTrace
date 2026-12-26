@@ -105,33 +105,3 @@ func ParseMCPLocatorArgs(
 		return "", "", "", false, ErrInstallInvalidType
 	}
 }
-
-func ApplyInstallPlan(plan *InstallPlan, postPublish func() error) (*TxResult, error) {
-	if plan == nil {
-		return nil, ErrInstallInvalidType
-	}
-	tx := NewTx()
-	defer tx.Close()
-
-	for _, pf := range plan.Files {
-		if !pf.Delete {
-			if err := EnsureInstallParent(filepath.Dir(pf.Path)); err != nil {
-				return nil, err
-			}
-			f, err := tx.Stage(pf.Path, pf.Content)
-			if err != nil {
-				return nil, err
-			}
-			mode := pf.Mode
-			if mode == 0 {
-				mode = 0o600
-			}
-			f.SetMode(mode)
-		} else {
-			if _, err := tx.StageDelete(pf.Path); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return tx.Commit(postPublish)
-}

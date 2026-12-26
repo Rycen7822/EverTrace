@@ -2,17 +2,157 @@ package search_test
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"sync/atomic"
 	"testing"
 
 	"evertrace/core/config"
 	"evertrace/core/model"
+	"evertrace/memory/forgetting"
 	"evertrace/memory/llm"
 	"evertrace/memory/procedure"
 	"evertrace/memory/search"
 	"evertrace/storage/store"
 )
+
+type realForgettingVitality struct{ eng *forgetting.Engine }
+
+func (v *realForgettingVitality) RecordWeakHits(ctx context.Context, kind string, ids []string, nowUS int64) error {
+	return v.eng.RecordWeakHits(ctx, kind, ids, nowUS)
+}
+func (v *realForgettingVitality) RecordStrongUse(ctx context.Context, kind, id string, wakeDormant bool, nowUS int64) error {
+	return v.eng.RecordStrongUse(ctx, kind, id, wakeDormant, nowUS)
+}
+
+func openPhaseTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "evertrace.sqlite"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func newRealVitality(t *testing.T, st *store.Store) *realForgettingVitality {
+	t.Helper()
+	eng, err := forgetting.New(st)
+	if err != nil {
+		t.Fatalf("forgetting.New: %v", err)
+	}
+	return &realForgettingVitality{eng: eng}
+}
+
+func upsertPhaseRepo(t *testing.T, tx *store.Tx, repoStr string, rev int64, disabled bool, atUS int64) {
+	t.Helper()
+	if err := tx.UpsertRepository(store.Repository{
+		RepositoryID: repoStr, RepositoryRevision: rev, ObjectFormat: "sha1",
+		CurrentPath: "/tmp/" + repoStr, UserDisabled: disabled, RecordedAtUS: atUS, PayloadJSON: `{}`,
+	}); err != nil {
+		t.Fatalf("UpsertRepository: %v", err)
+	}
+}
+
+func markVitalityDormant(ctx context.Context, st *store.Store, kind, id string, atUS int64) error {
+	reason := "idle_expired"
+	return st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertMemoryVitality(store.MemoryVitality{
+			ObjectKind: kind, ObjectID: id, State: "dormant",
+			DormantAtUS: &atUS, DormantReason: &reason, FadeMultiplierBPS: 10_000, UpdatedAtUS: atUS,
+		})
+	})
+}
+
+func forgetPhaseAtom(ctx context.Context, st *store.Store, atomID, revID, text, repoStr string, atUS int64) error {
+	guards, err := model.DeriveObjectDeletionGuards(
+		model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: model.AtomID(atomID)},
+		"claim", []string{text}, repoStr, nil,
+	)
+	if err != nil {
+		return err
+	}
+	_, err = st.ForgetObject(ctx, store.ForgetObjectRequest{
+		TargetKind: "atom", TargetID: atomID, Guards: guards, ExactRevisionIDs: []string{revID}, RecordedAtUS: atUS,
+	})
+	return err
+}
+
+func seedPhaseTestAtom(t *testing.T, tx *store.Tx, repoStr, subject, text string, ts int64) (atomID, revID string) {
+	t.Helper()
+	revID, atomID = model.NewRevisionID().String(), model.NewAtomID().String()
+	currentness, lifecycle, trust, completeness := "current", "active", string(model.ContentTrustUserStatement), "complete"
+	authority, kind := string(model.AuthorityUserExplicit), "atom_revision"
+
+	if err := tx.UpsertAtom(store.Atom{
+		RevisionID: revID, AtomID: atomID, IsCurrent: true, Kind: string(model.AtomKindClaim),
+		ScopeKind: string(model.ScopeRepository), RepositoryID: &repoStr, LifecycleStatus: string(model.AtomLifecycleActive),
+		EpistemicStatus: string(model.EpistemicUnverified), Authority: authority, Subject: subject, Predicate: "notes",
+		Text: text, CreatedAtUS: ts, OccurredAtUS: ts, IngestedAtUS: ts, PayloadJSON: `{}`,
+	}); err != nil {
+		t.Fatalf("UpsertAtom: %v", err)
+	}
+	if _, err := tx.UpsertSearchDoc(store.SearchDoc{
+		DocID: revID, RowVariant: "object", CandidateID: &revID, ObjectKind: &kind, Currentness: &currentness,
+		SourceRef: &atomID, RepositoryID: &repoStr, ContentTrust: &trust, CaptureCompleteness: &completeness,
+		Authority: &authority, Lifecycle: &lifecycle, InstructionAuthority: string(model.InstructionAuthorityNone),
+		Text: text, EventTimeUS: ts, RecordedAtUS: ts,
+	}); err != nil {
+		t.Fatalf("UpsertSearchDoc: %v", err)
+	}
+	return atomID, revID
+}
+
+func startHookRerankServer(t *testing.T, onFirstCall func() error) (*llm.HTTPRerankClient, config.RerankConfig, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Documents []string `json:"documents"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if calls.Add(1) == 1 && onFirstCall != nil {
+			errCh := make(chan error, 1)
+			go func() { errCh <- onFirstCall() }()
+			if err := <-errCh; err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		type result struct {
+			Index          int     `json:"index"`
+			RelevanceScore float32 `json:"relevance_score"`
+		}
+		results := make([]result, len(body.Documents))
+		for i := range body.Documents {
+			results[i] = result{Index: i, RelevanceScore: float32(len(body.Documents) - i)}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": results})
+	}))
+	t.Cleanup(srv.Close)
+
+	baseURL, err := config.ParseBaseURL(srv.URL)
+	if err != nil {
+		t.Fatalf("ParseBaseURL: %v", err)
+	}
+	timeout, err := config.ParseDuration("2s")
+	if err != nil {
+		t.Fatalf("ParseDuration: %v", err)
+	}
+	rcfg := config.RerankConfig{Enabled: true, BaseURL: baseURL, Model: "test-rerank", TopN: 8, Timeout: timeout}
+	client, err := llm.NewRerankClient(rcfg)
+	if err != nil {
+		t.Fatalf("NewRerankClient: %v", err)
+	}
+	return client, rcfg, &calls
+}
 
 type hookSemanticClient struct {
 	llm.SemanticClient
@@ -107,150 +247,16 @@ func assertDormantUntouched(t *testing.T, ctx context.Context, st *store.Store, 
 	}
 }
 
-func TestSearchPhase1To3CursorFrontierTOCTOU(t *testing.T) {
-	ctx, st := context.Background(), openCursorTestStore(t)
-	repoStr := model.NewRepositoryID().String()
-	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		upsertCursorRepo(t, tx, repoStr, 1, false, 1_000)
-		seedCursorTestAtom(t, tx, repoStr, "p13-1", "r3_phase13_cursor_canary alpha", 10_000)
-		seedCursorTestAtom(t, tx, repoStr, "p13-2", "r3_phase13_cursor_canary beta", 10_001)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	var armInsert atomic.Bool
-	embedClient := &hookEmbeddingClient{
-		modelName: "test-embed", dims: 4,
-		onEmbed: func(callCtx context.Context) error {
-			if !armInsert.CompareAndSwap(true, false) {
-				return nil
-			}
-			return st.WithWriteTx(callCtx, func(tx *store.Tx) error {
-				seedCursorTestAtom(t, tx, repoStr, "p13-concurrent",
-					"r3_phase13_cursor_canary r3_phase13_cursor_canary concurrent write", 10_002)
-				return nil
-			})
-		},
-	}
-
-	cfg := config.DefaultConfig()
-	cfg.Search.FastCandidateLimit, cfg.Embedding = 10, newEnabledEmbedConfig(t)
-	svc := &search.Service{Store: st, Config: &cfg, EmbeddingClient: embedClient, VitalityRecorder: newRealVitality(t, st)}
-
-	p1, err := svc.Search(ctx, search.SearchRequest{
-		RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "r3_phase13_cursor_canary", PageSize: 1,
-	})
-	if err != nil || p1.Status != search.StatusOk || len(p1.Items) != 1 || len(p1.NextCursor) != 56 {
-		t.Fatalf("page 1 invalid: %+v err=%v", p1, err)
-	}
-
-	armInsert.Store(true)
-	seqBeforeP2 := readMetaSeq(t, st)
-	p2, err := svc.Search(ctx, search.SearchRequest{
-		RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "r3_phase13_cursor_canary", PageSize: 1, Cursor: p1.NextCursor,
-	})
-	if err != nil || embedClient.calls.Load() != 2 || p2.Status != search.StatusInvalidInput || len(p2.Items) != 0 ||
-		!slices.Contains(p2.Warnings, "invalid_search_cursor") || readMetaSeq(t, st) != seqBeforeP2+1 {
-		t.Fatalf("page 2 TOCTOU mismatch: p2=%+v calls=%d seqAfter=%d err=%v", p2, embedClient.calls.Load(), readMetaSeq(t, st), err)
-	}
-}
-
-func TestSearchPhase8WatermarkGuardsTasksAndBindings(t *testing.T) {
-	for _, table := range []string{"work_bindings", "tasks"} {
-		t.Run(table, func(t *testing.T) {
-			ctx, st := context.Background(), openCursorTestStore(t)
-			repo0, repoDis := model.NewRepositoryID().String(), model.NewRepositoryID().String()
-			taskID, wsID := model.NewTaskID().String(), model.NewWorkstreamID().String()
-
-			if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-				upsertCursorRepo(t, tx, repo0, 1, false, 1_000)
-				upsertCursorRepo(t, tx, repoDis, 1, true, 1_000)
-				if err := tx.UpsertTask(store.Task{
-					RevisionID: model.NewRevisionID().String(), TaskID: taskID, IsCurrent: true, Lifecycle: "active",
-					CanonicalGoal: "watermark closure task", CreatedAtUS: 1_000, OccurredAtUS: 1_000, IngestedAtUS: 1_000, PayloadJSON: `{}`,
-				}); err != nil {
-					return err
-				}
-				taskAtomID, taskRevID := model.NewAtomID().String(), model.NewRevisionID().String()
-				kind, currentness, lifecycle := "atom_revision", "current", "active"
-				trust, completeness, authority := string(model.ContentTrustUserStatement), "complete", string(model.AuthorityUserExplicit)
-				taskText := "r3_wm_closure_canary r3_wm_closure_canary task item"
-				if err := tx.UpsertAtom(store.Atom{
-					RevisionID: taskRevID, AtomID: taskAtomID, IsCurrent: true, Kind: string(model.AtomKindClaim),
-					ScopeKind: string(model.ScopeTask), TaskID: &taskID, LifecycleStatus: string(model.AtomLifecycleActive),
-					EpistemicStatus: string(model.EpistemicUnverified), Authority: authority, Subject: "wm-task", Predicate: "notes",
-					Text: taskText, CreatedAtUS: 10_000, OccurredAtUS: 10_000, IngestedAtUS: 10_000, PayloadJSON: `{}`,
-				}); err != nil {
-					return err
-				}
-				if _, err := tx.UpsertSearchDoc(store.SearchDoc{
-					DocID: taskRevID, RowVariant: "object", CandidateID: &taskRevID, ObjectKind: &kind, Currentness: &currentness,
-					SourceRef: &taskAtomID, TaskID: &taskID, ContentTrust: &trust, CaptureCompleteness: &completeness,
-					Authority: &authority, Lifecycle: &lifecycle, InstructionAuthority: string(model.InstructionAuthorityNone),
-					Text: taskText, EventTimeUS: 10_000, RecordedAtUS: 10_000,
-				}); err != nil {
-					return err
-				}
-				seedCursorTestAtom(t, tx, repo0, "wm-repo0", "r3_wm_closure_canary repo0 item", 10_001)
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-
-			rrClient, rcfg, rrCalls := startHookRerankServer(t, func() error {
-				return st.WithWriteTx(ctx, func(tx *store.Tx) error {
-					if table == "work_bindings" {
-						recID := model.NewWorkBindingRevisionID().String()
-						return tx.UpsertWorkBinding(store.WorkBinding{
-							RecordID: recID, RecordKind: "work_binding", ObjectID: model.NewOperationID().String(),
-							RevisionID: recID, Generation: 1, IsCurrent: true, PrimaryTaskID: &taskID,
-							PrimaryWorkstreamID: &wsID, RepositoryID: &repoDis, ResolutionState: "resolved",
-							RecordedAtUS: 20_000, PayloadJSON: `{}`,
-						})
-					}
-					return tx.UpsertTask(store.Task{
-						RevisionID: model.NewRevisionID().String(), TaskID: taskID, IsCurrent: true, Lifecycle: "active",
-						CanonicalGoal: "watermark closure task updated", CreatedAtUS: 1_000, OccurredAtUS: 20_000, IngestedAtUS: 20_000,
-						PayloadJSON: `{"scope_memberships":[{"repository_instance_id":"` + repoDis + `"}]}`,
-					})
-				})
-			})
-
-			cfg := config.DefaultConfig()
-			cfg.Search.FastCandidateLimit, cfg.Rerank = 10, rcfg
-			svc := &search.Service{Store: st, Config: &cfg, RerankClient: rrClient, VitalityRecorder: newRealVitality(t, st)}
-
-			seqBeforeP1 := readMetaSeq(t, st)
-			p1, err := svc.Search(ctx, search.SearchRequest{
-				RequestID: model.NewRequestID().String(), Workspace: "@active", Input: "r3_wm_closure_canary", PageSize: 1,
-			})
-			seqAfterP1 := readMetaSeq(t, st)
-			if err != nil || rrCalls.Load() != 1 || seqAfterP1 < seqBeforeP1+2 || p1.Status != search.StatusOk ||
-				len(p1.Items) != 1 || len(p1.NextCursor) != 56 || p1.Frontier != seqBeforeP1 {
-				t.Fatalf("%s page 1 mismatch: p1=%+v before=%d after=%d calls=%d err=%v",
-					table, p1, seqBeforeP1, seqAfterP1, rrCalls.Load(), err)
-			}
-			if p2, err := svc.Search(ctx, search.SearchRequest{
-				RequestID: model.NewRequestID().String(), Workspace: "@active", Input: "r3_wm_closure_canary", PageSize: 1, Cursor: p1.NextCursor,
-			}); err != nil || p2.Status != search.StatusInvalidInput || len(p2.Items) != 0 ||
-				!slices.Contains(p2.Warnings, "invalid_search_cursor") {
-				t.Fatalf("%s: expected invalid_search_cursor on Page 2, got %+v err=%v", table, p2, err)
-			}
-		})
-	}
-}
-
 func TestSearchPhase1To3DormancyAndSuppressionTOCTOU(t *testing.T) {
 	t.Run("db_vitality", func(t *testing.T) {
-		ctx, st := context.Background(), openCursorTestStore(t)
+		ctx, st := context.Background(), openPhaseTestStore(t)
 		repoStr := model.NewRepositoryID().String()
 		var keepAtomID, dormantAtomID, suppressAtomID, suppressRevID string
 		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-			upsertCursorRepo(t, tx, repoStr, 1, false, 1_000)
-			keepAtomID, _ = seedCursorTestAtom(t, tx, repoStr, "p13-keep", "r3_dormant_toctou_canary active keep", 10_000)
-			dormantAtomID, _ = seedCursorTestAtom(t, tx, repoStr, "p13-dormant", "r3_dormant_toctou_canary turns dormant", 10_001)
-			suppressAtomID, suppressRevID = seedCursorTestAtom(t, tx, repoStr, "p13-suppress", "r3_dormant_toctou_canary turns suppressed", 10_002)
+			upsertPhaseRepo(t, tx, repoStr, 1, false, 1_000)
+			keepAtomID, _ = seedPhaseTestAtom(t, tx, repoStr, "p13-keep", "r3_dormant_toctou_canary active keep", 10_000)
+			dormantAtomID, _ = seedPhaseTestAtom(t, tx, repoStr, "p13-dormant", "r3_dormant_toctou_canary turns dormant", 10_001)
+			suppressAtomID, suppressRevID = seedPhaseTestAtom(t, tx, repoStr, "p13-suppress", "r3_dormant_toctou_canary turns suppressed", 10_002)
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -266,7 +272,7 @@ func TestSearchPhase1To3DormancyAndSuppressionTOCTOU(t *testing.T) {
 				if err := markVitalityDormant(callCtx, st, "atom", dormantAtomID, 20_000); err != nil {
 					return err
 				}
-				return forgetCursorAtom(callCtx, st, suppressAtomID, suppressRevID, "r3_dormant_toctou_canary turns suppressed", repoStr, 20_000)
+				return forgetPhaseAtom(callCtx, st, suppressAtomID, suppressRevID, "r3_dormant_toctou_canary turns suppressed", repoStr, 20_000)
 			},
 		}
 
@@ -285,15 +291,15 @@ func TestSearchPhase1To3DormancyAndSuppressionTOCTOU(t *testing.T) {
 }
 
 func TestSearchPhase4DeepRound2DormantAndSuppressedTOCTOU(t *testing.T) {
-	ctx, st := context.Background(), openCursorTestStore(t)
+	ctx, st := context.Background(), openPhaseTestStore(t)
 	repoStr := model.NewRepositoryID().String()
 	var keepR1ID, r1TurnDormantID, r2TurnDormantID, r2TurnSuppID, r2TurnSuppRev string
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		upsertCursorRepo(t, tx, repoStr, 1, false, 1_000)
-		keepR1ID, _ = seedCursorTestAtom(t, tx, repoStr, "r4-r1-keep", "r4_deep_r2_dorm_r1 active survivor", 10_000)
-		r1TurnDormantID, _ = seedCursorTestAtom(t, tx, repoStr, "r4-r1-dorm", "r4_deep_r2_dorm_r1 becomes dormant in phase 4", 10_001)
-		r2TurnDormantID, _ = seedCursorTestAtom(t, tx, repoStr, "r4-r2-dorm", "r4_deep_r2_rewrite_target becomes dormant in phase 4", 10_002)
-		r2TurnSuppID, r2TurnSuppRev = seedCursorTestAtom(t, tx, repoStr, "r4-r2-supp", "r4_deep_r2_rewrite_target becomes suppressed in phase 4", 10_003)
+		upsertPhaseRepo(t, tx, repoStr, 1, false, 1_000)
+		keepR1ID, _ = seedPhaseTestAtom(t, tx, repoStr, "r4-r1-keep", "r4_deep_r2_dorm_r1 active survivor", 10_000)
+		r1TurnDormantID, _ = seedPhaseTestAtom(t, tx, repoStr, "r4-r1-dorm", "r4_deep_r2_dorm_r1 becomes dormant in phase 4", 10_001)
+		r2TurnDormantID, _ = seedPhaseTestAtom(t, tx, repoStr, "r4-r2-dorm", "r4_deep_r2_rewrite_target becomes dormant in phase 4", 10_002)
+		r2TurnSuppID, r2TurnSuppRev = seedPhaseTestAtom(t, tx, repoStr, "r4-r2-supp", "r4_deep_r2_rewrite_target becomes suppressed in phase 4", 10_003)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -311,7 +317,7 @@ func TestSearchPhase4DeepRound2DormantAndSuppressedTOCTOU(t *testing.T) {
 					return err
 				}
 			}
-			return forgetCursorAtom(callCtx, st, r2TurnSuppID, r2TurnSuppRev,
+			return forgetPhaseAtom(callCtx, st, r2TurnSuppID, r2TurnSuppRev,
 				"r4_deep_r2_rewrite_target becomes suppressed in phase 4", repoStr, 20_000)
 		},
 	}
@@ -328,56 +334,8 @@ func TestSearchPhase4DeepRound2DormantAndSuppressedTOCTOU(t *testing.T) {
 	assertDormantUntouched(t, ctx, st, "atom", r1TurnDormantID, r2TurnDormantID)
 }
 
-func TestSearchPhase4DeepRound2StaleCursorFrontierTOCTOU(t *testing.T) {
-	ctx, st := context.Background(), openCursorTestStore(t)
-	repoStr := model.NewRepositoryID().String()
-	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		upsertCursorRepo(t, tx, repoStr, 1, false, 1_000)
-		seedCursorTestAtom(t, tx, repoStr, "r4-cur-1", "r4_deep_cur_r1 first item", 10_000)
-		seedCursorTestAtom(t, tx, repoStr, "r4-cur-2", "r4_deep_cur_r1 second item", 10_001)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	var armPostFrontierInsert atomic.Bool
-	semClient := &hookSemanticClient{
-		rewritten: []string{"r4_deep_cur_post_frontier"},
-		onEval: func(callCtx context.Context) error {
-			if !armPostFrontierInsert.CompareAndSwap(true, false) {
-				return nil
-			}
-			return st.WithWriteTx(callCtx, func(tx *store.Tx) error {
-				seedCursorTestAtom(t, tx, repoStr, "r4-cur-post",
-					"r4_deep_cur_post_frontier post frontier inserted during page 2 phase 4", 20_000)
-				return nil
-			})
-		},
-	}
-
-	cfg := newEnabledDeepConfig(t)
-	svc := &search.Service{Store: st, Config: &cfg, SemanticClient: semClient, VitalityRecorder: newRealVitality(t, st)}
-
-	p1, err := svc.Search(ctx, search.SearchRequest{
-		RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "r4_deep_cur_r1; filter mode=deep", PageSize: 1,
-	})
-	if err != nil || p1.Status != search.StatusOk || len(p1.Items) != 1 || len(p1.NextCursor) != 56 {
-		t.Fatalf("page 1 invalid: %+v err=%v", p1, err)
-	}
-
-	armPostFrontierInsert.Store(true)
-	seqBeforeP2 := readMetaSeq(t, st)
-	p2, err := svc.Search(ctx, search.SearchRequest{
-		RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "r4_deep_cur_r1; filter mode=deep", PageSize: 1, Cursor: p1.NextCursor,
-	})
-	if err != nil || semClient.calls.Load() != 2 || p2.Status != search.StatusInvalidInput || len(p2.Items) != 0 ||
-		!slices.Contains(p2.Warnings, "invalid_search_cursor") || readMetaSeq(t, st) != seqBeforeP2+1 {
-		t.Fatalf("Deep page 2 TOCTOU mismatch: p2=%+v calls=%d seqAfter=%d err=%v", p2, semClient.calls.Load(), readMetaSeq(t, st), err)
-	}
-}
-
 func TestSearchPhase6PostRerankDormantProcedureTOCTOU(t *testing.T) {
-	ctx, st := context.Background(), openCursorTestStore(t)
+	ctx, st := context.Background(), openPhaseTestStore(t)
 	repoID := model.NewRepositoryID()
 	repoStr := repoID.String()
 	procDormID, _, procDormRev, procDormJSON := makeScopeTestProcedure(model.RepositoryScope(repoID), "POST_RERANK_DORMANT_PROC", nil)
@@ -385,8 +343,8 @@ func TestSearchPhase6PostRerankDormantProcedureTOCTOU(t *testing.T) {
 
 	var keepAtomID string
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		upsertCursorRepo(t, tx, repoStr, 1, false, 1_000)
-		keepAtomID, _ = seedCursorTestAtom(t, tx, repoStr, "r4-p6-atom", "r4_p6_rerank_proc_canary surviving atom", 10_000)
+		upsertPhaseRepo(t, tx, repoStr, 1, false, 1_000)
+		keepAtomID, _ = seedPhaseTestAtom(t, tx, repoStr, "r4-p6-atom", "r4_p6_rerank_proc_canary surviving atom", 10_000)
 		seedScopeTestProcedure(t, tx, procDormRev, procDormJSON, "r4_p6_rerank_proc_canary turns dormant", 10_001)
 		seedScopeTestProcedure(t, tx, procDelRev, procDelJSON, "r4_p6_rerank_proc_canary turns deleted", 10_002)
 		return nil

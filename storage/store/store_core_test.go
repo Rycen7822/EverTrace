@@ -116,8 +116,8 @@ func TestStoreSingleWriterDataVersionPermsAndForkLock(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if regCnt != 33 {
-			t.Fatalf("regular user table count = %d, want 33", regCnt)
+		if regCnt != int64(len(expectedRegularTables)) {
+			t.Fatalf("regular user table count = %d, want %d", regCnt, len(expectedRegularTables))
 		}
 		idxCnt, err := querySingleInt64(tx.Conn(), `
 			SELECT COUNT(*) FROM sqlite_master
@@ -126,8 +126,8 @@ func TestStoreSingleWriterDataVersionPermsAndForkLock(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if idxCnt != 66 {
-			t.Fatalf("explicit secondary index count = %d, want 66", idxCnt)
+		if idxCnt != 63 {
+			t.Fatalf("explicit secondary index count = %d, want 63", idxCnt)
 		}
 		return nil
 	}); err != nil {

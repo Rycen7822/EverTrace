@@ -24,12 +24,11 @@ type Repository struct {
 	CommonDirDev           int64
 	CommonDirIno           int64
 	CurrentPath            string
-	UserDisabled           bool
-	TrustRevoked           bool
-	RevalidatedInventoryID *string
-	RecordedAtUS           int64
-	UpdatedSeq             int64
-	PayloadJSON            string
+	UserDisabled        bool
+	TrustRevoked        bool
+	RecordedAtUS        int64
+	UpdatedSeq          int64
+	PayloadJSON         string
 }
 
 type Worktree struct {
@@ -54,18 +53,6 @@ type WorktreeSnapshot struct {
 	BranchRef          *string
 	HeadOID            *string
 	CaptureStatus      string
-	RecordedAtUS       int64
-	UpdatedSeq         int64
-	PayloadJSON        string
-}
-
-type CapabilityInventory struct {
-	JobID              string
-	RepositoryID       string
-	WorktreeID         string
-	Cwd                string
-	RepositoryRevision int64
-	SnapshotCasRef     string
 	RecordedAtUS       int64
 	UpdatedSeq         int64
 	PayloadJSON        string
@@ -219,19 +206,6 @@ type WorkBinding struct {
 	RecordedAtUS        int64
 	UpdatedSeq          int64
 	PayloadJSON         string
-}
-
-type RecoveryBundle struct {
-	BundleID         string
-	RequestID        string
-	RepositoryID     string
-	WorktreeID       string
-	Status           string
-	FenceFingerprint *string
-	CreatedAtUS      int64
-	UpdatedSeq       int64
-	MetadataJSON     string
-	PayloadZstd      []byte
 }
 
 type SemanticDigest struct {

@@ -37,10 +37,9 @@ type Options struct {
 
 	HealthStatus            func(ctx context.Context) (mode string, configHash string, err error)
 	TriggerDeepDream        func(ctx context.Context, repoID *model.RepositoryID) (*ipc.DeepDreamTriggerResponse, error)
-	QueueSessionImport      func(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error)
-	RevokeSessionAccess     func(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error)
-	RunRegisteredHostCanary func(ctx context.Context, hostID string) (*ipc.HostCanaryDiagnostic, error)
-	ConfigRead              func(ctx context.Context) (*ipc.ConfigDocumentResponse, error)
+	QueueSessionImport    func(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error)
+	RevokeSessionAccess   func(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error)
+	ConfigRead            func(ctx context.Context) (*ipc.ConfigDocumentResponse, error)
 	ConfigWriteOptimistic   func(ctx context.Context, requestID, source, expectedFileHash string) (*ipc.ConfigReloadResponse, error)
 	ConfigReload            func(ctx context.Context, requestID string) (*ipc.ConfigReloadResponse, error)
 }
@@ -59,7 +58,6 @@ type Server struct {
 	triggerDeepDream      func(ctx context.Context, repoID *model.RepositoryID) (*ipc.DeepDreamTriggerResponse, error)
 	queueSessionImport    func(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error)
 	revokeSessionAccess   func(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error)
-	runHostCanary         func(ctx context.Context, hostID string) (*ipc.HostCanaryDiagnostic, error)
 	configRead            func(ctx context.Context) (*ipc.ConfigDocumentResponse, error)
 	configWriteOptimistic func(ctx context.Context, requestID, source, expectedFileHash string) (*ipc.ConfigReloadResponse, error)
 	configReload          func(ctx context.Context, requestID string) (*ipc.ConfigReloadResponse, error)
@@ -119,7 +117,6 @@ func NewServer(opts Options) (*Server, error) {
 		triggerDeepDream:      opts.TriggerDeepDream,
 		queueSessionImport:    opts.QueueSessionImport,
 		revokeSessionAccess:   opts.RevokeSessionAccess,
-		runHostCanary:         opts.RunRegisteredHostCanary,
 		configRead:            opts.ConfigRead,
 		configWriteOptimistic: opts.ConfigWriteOptimistic,
 		configReload:          opts.ConfigReload,

@@ -197,67 +197,13 @@ func CollectRepoDigests(r store.Reader, repoIDs ...model.RepositoryID) (map[mode
 		}
 	}
 
-	var episodes []model.WorkEpisode
-	if err := sqlite.ForEach(r.Conn(), `
-		SELECT e.payload_json
-		FROM work_episodes e
-		WHERE e.is_current = 1
-		  AND e.repository_id IS NOT NULL`+epRepoClause+`
-		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = e.repository_id)
-		  AND NOT EXISTS (
-		    SELECT 1 FROM repositories r
-		    WHERE r.repository_id = e.repository_id
-		      AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		  )
-		  AND (e.worktree_id IS NULL OR (
-		    NOT EXISTS (
-		      SELECT 1 FROM worktrees w
-		      JOIN scope_purges sp ON sp.repository_id = w.repository_id
-		      WHERE w.worktree_id = e.worktree_id
-		    )
-		    AND NOT EXISTS (
-		      SELECT 1 FROM worktrees w
-		      JOIN repositories r ON r.repository_id = w.repository_id
-		      WHERE w.worktree_id = e.worktree_id
-		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		    )
-		  ))
-	`, func(stmt *sqlite3.Stmt) error {
-		var ep model.WorkEpisode
-		if json.Unmarshal([]byte(stmt.ColumnText(0)), &ep) == nil {
-			episodes = append(episodes, ep)
-		}
-		return nil
-	}, repoFilterArgs...); err != nil {
+	episodes, err := extract.LoadAllowedEpisodes(r, epRepoClause, repoFilterArgs...)
+	if err != nil {
 		return nil, err
 	}
 
-	type digestWithSeq struct {
-		digest model.SemanticDigest
-		seq    uint64
-	}
-	digests := make(map[model.SemanticDigestID]digestWithSeq)
-	if err := sqlite.ForEach(r.Conn(), `
-		SELECT d.updated_seq, d.payload_json
-		FROM semantic_digests d
-		WHERE d.status = 'llm_enriched'`+digRepoClause+`
-		  AND (d.repository_id IS NULL
-		   OR (
-		     NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = d.repository_id)
-		     AND NOT EXISTS (
-		       SELECT 1 FROM repositories r
-		       WHERE r.repository_id = d.repository_id
-		         AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		     )
-		   ))
-	`, func(stmt *sqlite3.Stmt) error {
-		seq := uint64(max(stmt.ColumnInt64(0), 0))
-		var d model.SemanticDigest
-		if json.Unmarshal([]byte(stmt.ColumnText(1)), &d) == nil {
-			digests[d.SemanticDigestID] = digestWithSeq{digest: d, seq: seq}
-		}
-		return nil
-	}, repoFilterArgs...); err != nil {
+	digests, err := extract.LoadEnrichedDigestsWithSeq(r, digRepoClause, repoFilterArgs...)
+	if err != nil {
 		return nil, err
 	}
 
@@ -289,10 +235,10 @@ func CollectRepoDigests(r store.Reader, repoIDs ...model.RepositoryID) (map[mode
 			if !ok {
 				continue
 			}
-			if !extract.DigestHasDistillationSignal(ds.digest, ep) {
+			if !extract.DigestHasDistillationSignal(ds.Digest, ep) {
 				continue
 			}
-			blocked, err := extract.DigestBlockedInDB(r, ep, ds.digest)
+			blocked, err := extract.DigestBlockedInDB(r, ep, ds.Digest)
 			if err != nil {
 				return nil, err
 			}
@@ -301,11 +247,11 @@ func CollectRepoDigests(r store.Reader, repoIDs ...model.RepositoryID) (map[mode
 			}
 			byRepo[repoID] = append(byRepo[repoID], RepoDigestEntry{
 				DigestID:      digestID,
-				Seq:           ds.seq,
+				Seq:           ds.Seq,
 				Episode:       ep,
-				Digest:        ds.digest,
-				IsFailureOnly: IsFailureOnlyDigest(ds.digest),
-				Features:      textguard.FeatureSet(DigestSearchText(ep, ds.digest)),
+				Digest:        ds.Digest,
+				IsFailureOnly: IsFailureOnlyDigest(ds.Digest),
+				Features:      textguard.FeatureSet(DigestSearchText(ep, ds.Digest)),
 			})
 		}
 	}
@@ -343,12 +289,7 @@ func CollectExistingProcedures(
 		FROM procedures p
 		WHERE p.is_current = 1
 		  AND p.repository_id = ?
-		  AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id)
-		  AND NOT EXISTS (
-		    SELECT 1 FROM repositories r
-		    WHERE r.repository_id = p.repository_id
-		      AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		  )
+		  AND `+extract.RepoAllowedSQL("p.repository_id")+`
 		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'procedure' AND od.target_id = p.procedure_id)
 		ORDER BY p.procedure_id ASC
 	`, func(stmt *sqlite3.Stmt) error {
@@ -357,7 +298,7 @@ func CollectExistingProcedures(
 		if json.Unmarshal([]byte(stmt.ColumnText(1)), &rev) != nil {
 			return nil
 		}
-		if rID, ok := extract.ProcedureScopeRepo(rev.Draft.Scope); !ok || rID != repoID {
+		if rID, ok := extract.AtomScopeRepo(rev.Draft.Scope); !ok || rID != repoID {
 			return nil
 		}
 		procs = append(procs, procRow{pubState: pubState, rev: rev})
@@ -403,14 +344,7 @@ func CollectExistingProcedures(
 		  AND p.target_kind = 'procedure'
 		  AND p.status IN ('pending', 'validating', 'deferred')
 		  AND (p.repository_id = ? OR p.repository_id IS NULL)
-		  AND (p.repository_id IS NULL OR (
-		    NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = p.repository_id)
-		    AND NOT EXISTS (
-		      SELECT 1 FROM repositories r
-		      WHERE r.repository_id = p.repository_id
-		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
-		    )
-		  ))
+		  AND `+extract.NullableRepoAllowedSQL("p.repository_id")+`
 		  AND (p.target_id IS NULL OR NOT EXISTS (
 		    SELECT 1 FROM object_deletions od
 		    WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id
@@ -425,7 +359,7 @@ func CollectExistingProcedures(
 			return nil
 		}
 		draft := *prop.Payload.Procedure.Draft
-		if rID, ok := extract.ProcedureScopeRepo(draft.Scope); !ok || rID != repoID {
+		if rID, ok := extract.AtomScopeRepo(draft.Scope); !ok || rID != repoID {
 			return nil
 		}
 		props = append(props, prop)

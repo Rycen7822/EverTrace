@@ -2,7 +2,6 @@ package ingest
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -68,7 +67,6 @@ func commitExternalChunkedForTest(
 		total.Watermark = adv.Watermark
 		total.InsertedRecords += adv.InsertedRecords
 		total.SkippedExisting += adv.SkippedExisting
-		total.PairedBindings += adv.PairedBindings
 		total.InsertedSearchDocs += adv.InsertedSearchDocs
 		total.LastSequence = adv.LastSequence
 	}
@@ -316,106 +314,6 @@ func TestCommitExternalBatchMax200RowsGuardAndChunkedConcurrentReaders(t *testin
 	if adv.InsertedRecords != 450 || adv.LastSequence != pos {
 		t.Fatalf("unexpected chunked advance: %+v (want seq=%d)", adv, pos)
 	}
-}
-
-func TestToolCallResultPairingWorkBindings(t *testing.T) {
-	st, _, svc, _ := openTestIngestEnv(t)
-	ctx := context.Background()
-
-	inst := "session-codex:pair-test"
-	rev := strings.Repeat("d", 64)
-
-	callBytes := []byte(`{"type":"response_item","payload":{"type":"function_call","call_id":"call_42","name":"read_file"}}`)
-	if _, err := commitExternalChunkedForTest(ctx, st, svc, ExternalBatch{
-		SourceInstanceID: inst,
-		SourceRevision:   rev,
-		Records: []ExternalRecord{
-			{
-				SourceSessionRef: "sess-pair",
-				ObservationRole:  model.ObservationRoleIntent,
-				SourceRole:       model.SourceRoleAssistant,
-				RawBytes:         callBytes,
-				ByteStart:        0,
-				ByteEnd:          int64(len(callBytes) + 1),
-				ToolCallID:       "call_42",
-				ToolName:         "read_file",
-				ToolNamespace:    "sess-pair",
-			},
-		},
-	}); err != nil {
-		t.Fatalf("commit intent: %v", err)
-	}
-
-	checkBinding := func(wantState string, wantGen int64, wantIntents, wantResults int) {
-		t.Helper()
-		if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			wb, err := loadCurrentWorkBinding(rx.Conn(), workBindingKindOperation, "toolcall:sess-pair:call_42")
-			if err != nil {
-				return err
-			}
-			if wb == nil {
-				t.Fatalf("expected work_binding row")
-			}
-			if wb.ResolutionState != wantState || wb.Generation != wantGen {
-				t.Fatalf("work_binding got state=%q gen=%d, want state=%q gen=%d", wb.ResolutionState, wb.Generation, wantState, wantGen)
-			}
-			var p toolBindingPayload
-			if err := json.Unmarshal([]byte(wb.PayloadJSON), &p); err != nil {
-				return err
-			}
-			if len(p.IntentObsIDs) != wantIntents || len(p.ResultObsIDs) != wantResults {
-				t.Fatalf("payload intents=%d results=%d, want %d/%d", len(p.IntentObsIDs), len(p.ResultObsIDs), wantIntents, wantResults)
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("checkBinding: %v", err)
-		}
-	}
-	checkBinding("provisional", 1, 1, 0)
-
-	outBytes := []byte(`{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_42","output":"ok"}}`)
-	start2 := int64(len(callBytes) + 1)
-	if _, err := commitExternalChunkedForTest(ctx, st, svc, ExternalBatch{
-		SourceInstanceID: inst,
-		SourceRevision:   rev,
-		Records: []ExternalRecord{
-			{
-				SourceSessionRef: "sess-pair",
-				ObservationRole:  model.ObservationRoleResult,
-				SourceRole:       model.SourceRoleTool,
-				RawBytes:         outBytes,
-				ByteStart:        start2,
-				ByteEnd:          start2 + int64(len(outBytes)+1),
-				ToolCallID:       "call_42",
-				ToolNamespace:    "sess-pair",
-			},
-		},
-	}); err != nil {
-		t.Fatalf("commit result: %v", err)
-	}
-	checkBinding("paired", 2, 1, 1)
-
-	outBytes2 := []byte(`{"type":"response_item","payload":{"type":"function_call_output","call_id":"call_42","output":"dup"}}`)
-	start3 := start2 + int64(len(outBytes)+1)
-	if _, err := commitExternalChunkedForTest(ctx, st, svc, ExternalBatch{
-		SourceInstanceID: inst,
-		SourceRevision:   rev,
-		Records: []ExternalRecord{
-			{
-				SourceSessionRef: "sess-pair",
-				ObservationRole:  model.ObservationRoleResult,
-				SourceRole:       model.SourceRoleTool,
-				RawBytes:         outBytes2,
-				ByteStart:        start3,
-				ByteEnd:          start3 + int64(len(outBytes2)+1),
-				ToolCallID:       "call_42",
-				ToolNamespace:    "sess-pair",
-			},
-		},
-	}); err != nil {
-		t.Fatalf("commit duplicate result: %v", err)
-	}
-	checkBinding("conflicted", 3, 1, 2)
 }
 
 func TestPurgedRepositoryBlocksLateIngest(t *testing.T) {

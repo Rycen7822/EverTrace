@@ -1,17 +1,13 @@
 package repo
 
 import (
-	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,8 +16,6 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
-
-	"evertrace/core/canonical"
 )
 
 type ProbeLimits struct {
@@ -181,7 +175,6 @@ type ProbeField string
 
 const (
 	ProbeFieldHeadOid             ProbeField = "head_oid"
-	ProbeFieldTreeOid             ProbeField = "tree_oid"
 	ProbeFieldBranchRef           ProbeField = "branch_ref"
 	ProbeFieldTrackedDiff         ProbeField = "tracked_diff"
 	ProbeFieldIndex               ProbeField = "index"
@@ -197,8 +190,6 @@ func (f ProbeField) SnapshotField() (SnapshotField, bool) {
 	switch f {
 	case ProbeFieldHeadOid:
 		return FieldHeadOid, true
-	case ProbeFieldTreeOid:
-		return FieldTreeOid, true
 	case ProbeFieldBranchRef:
 		return FieldBranchRef, true
 	case ProbeFieldTrackedDiff:
@@ -254,7 +245,6 @@ type GitProbeEvidence struct {
 	HeadDescendants         []GitOid
 	BranchRef               *string
 	DetachedHead            *bool
-	TreeOid                 *GitOid
 	TrackedDiffDigest       *string
 	IndexDigest             *string
 	UntrackedManifestDigest *string
@@ -277,145 +267,6 @@ func unavailableEvidence(candidatePath string, occurredAtUs int64, refs []string
 		UnavailableReason:  &r,
 		GitOperation:       GitOpNone,
 	}
-}
-
-type RecoveryGitCaptureItem string
-
-const (
-	CaptureItemWorktreeStatus    RecoveryGitCaptureItem = "worktree_status"
-	CaptureItemTrackedDiff       RecoveryGitCaptureItem = "tracked_diff"
-	CaptureItemIndexDiff         RecoveryGitCaptureItem = "index_diff"
-	CaptureItemIndexEntries      RecoveryGitCaptureItem = "index_entries"
-	CaptureItemUntrackedManifest RecoveryGitCaptureItem = "untracked_manifest"
-)
-
-type RecoveryGitCaptureOmission struct {
-	Item   RecoveryGitCaptureItem
-	Reason ProbeUnavailableReason
-}
-
-type RecoveryGitCaptureEvidence struct {
-	Fingerprint    string
-	TrackedDiff    []byte
-	HasTrackedDiff bool
-	IndexDiff      []byte
-	HasIndexDiff   bool
-	IndexEntries   []byte
-	HasIndexEntry  bool
-	UntrackedPaths [][]byte
-	Omissions      []RecoveryGitCaptureOmission
-}
-
-type PinnedDir struct {
-	mu       sync.Mutex
-	fd       int
-	procPath string
-	identity FilesystemIdentity
-	closed   bool
-}
-
-func OpenPinnedDir(path string, expected FilesystemIdentity) (*PinnedDir, error) {
-	if path == "" || strings.IndexByte(path, 0) >= 0 {
-		return nil, ErrInvalidInput
-	}
-	var fd int
-	var err error
-	for {
-		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		if !errors.Is(err, unix.EINTR) {
-			break
-		}
-	}
-	if err != nil {
-		return nil, ErrInvalidInput
-	}
-	var st unix.Stat_t
-	for {
-		err = unix.Fstat(fd, &st)
-		if !errors.Is(err, unix.EINTR) {
-			break
-		}
-	}
-	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Dev != expected.Device || st.Ino != expected.Inode {
-		_ = unix.Close(fd)
-		return nil, ErrInvalidInput
-	}
-	p := &PinnedDir{
-		fd:       fd,
-		procPath: fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), fd),
-		identity: expected,
-	}
-	if err := p.Validate(); err != nil {
-		_ = p.Close()
-		return nil, err
-	}
-	return p, nil
-}
-
-func (p *PinnedDir) ProcPath() string { return p.procPath }
-
-func (p *PinnedDir) Identity() FilesystemIdentity { return p.identity }
-
-func (p *PinnedDir) Validate() error {
-	if p == nil {
-		return ErrInvalidInput
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed || p.fd < 0 {
-		return ErrInvalidInput
-	}
-	return validatePinnedCwd(p.procPath, p.identity)
-}
-
-func (p *PinnedDir) Close() error {
-	if p == nil {
-		return nil
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return nil
-	}
-	p.closed = true
-	fd := p.fd
-	p.fd = -1
-	if fd >= 0 {
-		return unix.Close(fd)
-	}
-	return nil
-}
-
-func validatePinnedCwd(procPath string, expected FilesystemIdentity) error {
-	prefix := fmt.Sprintf("/proc/%d/fd/", os.Getpid())
-	suffix, ok := strings.CutPrefix(procPath, prefix)
-	if !ok || suffix == "" {
-		return ErrInvalidInput
-	}
-	for i := 0; i < len(suffix); i++ {
-		if suffix[i] < '0' || suffix[i] > '9' {
-			return ErrInvalidInput
-		}
-	}
-	fdNum, err := strconv.Atoi(suffix)
-	if err != nil || strconv.Itoa(fdNum) != suffix {
-		return ErrInvalidInput
-	}
-	link, err := os.Readlink(procPath)
-	if err != nil || strings.HasSuffix(link, " (deleted)") {
-		return ErrInvalidInput
-	}
-	var st unix.Stat_t
-	for {
-		err = unix.Stat(procPath, &st)
-		if !errors.Is(err, unix.EINTR) {
-			break
-		}
-	}
-	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Dev != expected.Device || st.Ino != expected.Inode {
-		return ErrInvalidInput
-	}
-	return nil
 }
 
 type commandOutput struct {
@@ -947,132 +798,6 @@ func probeContinuity(
 	}
 	evidence.HeadAncestors = ancestors
 	evidence.HeadDescendants = descendants
-}
-
-func ProbeRecoveryCapturePinned(
-	ctx context.Context,
-	pinned *PinnedDir,
-	limits ProbeLimits,
-	scope UntrackedCaptureScope,
-) (RecoveryGitCaptureEvidence, error) {
-	if err := limits.Validate(); err != nil {
-		return RecoveryGitCaptureEvidence{}, err
-	}
-	if err := pinned.Validate(); err != nil {
-		return RecoveryGitCaptureEvidence{}, ErrInvalidInput
-	}
-	runCtx, cancel := effectiveContext(ctx, limits.MaxDuration)
-	defer cancel()
-	return probeRecoveryCaptureAt(runCtx, pinned.ProcPath(), limits, scope)
-}
-
-func probeRecoveryCaptureAt(
-	ctx context.Context,
-	cwd string,
-	limits ProbeLimits,
-	scope UntrackedCaptureScope,
-) (RecoveryGitCaptureEvidence, error) {
-	var ev RecoveryGitCaptureEvidence
-	status, hasStatus := captureRecoveryOp(ctx, cwd, GitProbeOp{Kind: OpStatusPorcelainV2}, limits, CaptureItemWorktreeStatus, &ev.Omissions)
-
-	var lsOp GitProbeOp
-	switch scope {
-	case UntrackedStandardAndIgnored:
-		lsOp = GitProbeOp{Kind: OpLsFilesOthersIncludingIgnored}
-	default:
-		scope = UntrackedStandard
-		lsOp = GitProbeOp{Kind: OpLsFilesOthersStandard}
-	}
-	untrackedManifest, hasUntracked := captureRecoveryOp(ctx, cwd, lsOp, limits, CaptureItemUntrackedManifest, &ev.Omissions)
-	if hasUntracked {
-		malformed := (len(untrackedManifest) > 0 && untrackedManifest[len(untrackedManifest)-1] != 0) ||
-			bytes.Contains(untrackedManifest, []byte{0, 0})
-		trimmed := bytes.TrimSuffix(untrackedManifest, []byte{0})
-		var records [][]byte
-		if len(trimmed) > 0 {
-			for _, rec := range bytes.Split(trimmed, []byte{0}) {
-				if len(rec) > 0 {
-					records = append(records, rec)
-				}
-			}
-		}
-		if len(records) > limits.MaxRecords {
-			ev.Omissions = append(ev.Omissions, RecoveryGitCaptureOmission{
-				Item:   CaptureItemUntrackedManifest,
-				Reason: ReasonOutputLimitExceeded,
-			})
-		} else {
-			if malformed {
-				ev.Omissions = append(ev.Omissions, RecoveryGitCaptureOmission{
-					Item:   CaptureItemUntrackedManifest,
-					Reason: ReasonCorruptAdminMetadata,
-				})
-			}
-			unique := make([][]byte, 0, len(records))
-			seen := make(map[string]struct{}, len(records))
-			for _, rec := range records {
-				k := string(rec)
-				if _, dup := seen[k]; !dup {
-					seen[k] = struct{}{}
-					unique = append(unique, slices.Clone(rec))
-				}
-			}
-			slices.SortFunc(unique, bytes.Compare)
-			if len(unique) > limits.MaxUntrackedPaths {
-				ev.Omissions = append(ev.Omissions, RecoveryGitCaptureOmission{
-					Item:   CaptureItemUntrackedManifest,
-					Reason: ReasonOutputLimitExceeded,
-				})
-			} else {
-				ev.UntrackedPaths = unique
-			}
-		}
-	}
-
-	ev.TrackedDiff, ev.HasTrackedDiff = captureRecoveryOp(ctx, cwd, GitProbeOp{Kind: OpDiffBinary}, limits, CaptureItemTrackedDiff, &ev.Omissions)
-	ev.IndexDiff, ev.HasIndexDiff = captureRecoveryOp(ctx, cwd, GitProbeOp{Kind: OpDiffCachedBinary}, limits, CaptureItemIndexDiff, &ev.Omissions)
-	ev.IndexEntries, ev.HasIndexEntry = captureRecoveryOp(ctx, cwd, GitProbeOp{Kind: OpLsFilesStage}, limits, CaptureItemIndexEntries, &ev.Omissions)
-
-	if hasStatus && ev.HasTrackedDiff && ev.HasIndexDiff && ev.HasIndexEntry && hasUntracked {
-		val := canonical.Map(
-			canonical.Entry("status", canonical.Bytes(status)),
-			canonical.Entry("tracked_diff", canonical.Bytes(ev.TrackedDiff)),
-			canonical.Entry("index_diff", canonical.Bytes(ev.IndexDiff)),
-			canonical.Entry("index_entries", canonical.Bytes(ev.IndexEntries)),
-			canonical.Entry("untracked_scope", canonical.String(string(scope))),
-			canonical.Entry("untracked_manifest", canonical.Bytes(untrackedManifest)),
-		)
-		if digest, err := canonical.SHA256("recovery_fence_fingerprint_v2", 2, val); err == nil {
-			ev.Fingerprint = hex.EncodeToString(digest[:])
-		}
-	}
-	return ev, nil
-}
-
-func captureRecoveryOp(
-	ctx context.Context,
-	cwd string,
-	op GitProbeOp,
-	limits ProbeLimits,
-	item RecoveryGitCaptureItem,
-	omissions *[]RecoveryGitCaptureOmission,
-) ([]byte, bool) {
-	out, perr := runOp(ctx, cwd, op, limits)
-	if perr != nil {
-		*omissions = append(*omissions, RecoveryGitCaptureOmission{Item: item, Reason: perr.Reason})
-		return nil, false
-	}
-	if out.hasCode && out.code == 0 && !out.truncated && !out.timedOut {
-		return out.stdout, true
-	}
-	reason := ReasonCorruptAdminMetadata
-	if out.timedOut {
-		reason = ReasonTimeout
-	} else if out.truncated {
-		reason = ReasonOutputLimitExceeded
-	}
-	*omissions = append(*omissions, RecoveryGitCaptureOmission{Item: item, Reason: reason})
-	return nil, false
 }
 
 func pinnedAbsolutize(cwd, logicalRoot, value string) string {

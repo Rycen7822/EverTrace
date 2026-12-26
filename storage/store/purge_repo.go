@@ -120,12 +120,6 @@ func applyRepositoryPurgeInConn(
 	worktreeIDs = uniqueStrings(worktreeIDs)
 	worktreeSet := toStringSet(worktreeIDs)
 
-	capInvJobIDs, err := queryStringColumn(conn, `SELECT DISTINCT job_id FROM capability_inventories WHERE repository_id = ?`, repoID)
-	if err != nil {
-		return nil, err
-	}
-	capInvJobIDs = uniqueStrings(capInvJobIDs)
-
 	sessionKeys, sessionIDs, purgedSessionSourceInstanceIDs, err := queryStringTriples(conn, `
 		SELECT source_key, session_id, source_instance_id
 		FROM sessions
@@ -256,7 +250,6 @@ func applyRepositoryPurgeInConn(
 		`DELETE FROM repositories WHERE repository_id = ?`,
 		`DELETE FROM worktrees WHERE repository_id = ?`,
 		`DELETE FROM worktree_snapshots WHERE repository_id = ?`,
-		`DELETE FROM capability_inventories WHERE repository_id = ?`,
 	} {
 		if err := execSQL(conn, q, repoID); err != nil {
 			return nil, err
@@ -328,12 +321,6 @@ func applyRepositoryPurgeInConn(
 		return nil, err
 	}
 	if err := deleteByIn(conn, "work_bindings", "record_id", wbRecordIDs); err != nil {
-		return nil, err
-	}
-	if err := execSQL(conn, `DELETE FROM recovery_bundles WHERE repository_id = ?`, repoID); err != nil {
-		return nil, err
-	}
-	if err := deleteByIn(conn, "recovery_bundles", "worktree_id", worktreeIDs); err != nil {
 		return nil, err
 	}
 
@@ -653,7 +640,7 @@ func applyRepositoryPurgeInConn(
 
 	allClosedIDs := uniqueStrings(concatSlices(
 		[]string{repoID},
-		worktreeIDs, capInvJobIDs, sourceObsIDs, sourceReceiptIDs,
+		worktreeIDs, sourceObsIDs, sourceReceiptIDs,
 		workstreamIDs, workstreamRevIDs, episodeIDs, episodeRevIDs, digestIDs,
 		wbRecordIDs, wbRevIDs, fullyDeletedWBObjectIDs,
 		deletedTaskIDs, deletedTaskRevIDs,

@@ -33,16 +33,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 				return err
 			}
 		}
-		for i := range 10 {
-			if err := tx.UpsertCapabilityInventory(CapabilityInventory{
-				JobID: fmt.Sprintf("job-inv-%02d", i), RepositoryID: "repo:01950000-0000-7000-8000-000000000001",
-				WorktreeID: "wt:01950000-0000-7000-8000-000000000001", Cwd: "/p",
-				RepositoryRevision: 1, SnapshotCasRef: "cas:abc",
-				RecordedAtUS: int64(1000 + i), PayloadJSON: `{}`,
-			}); err != nil {
-				return err
-			}
-		}
 		if err := tx.UpsertTask(Task{
 			RevisionID: "trev-1", TaskID: "task:01950000-0000-7000-8000-000000000001", IsCurrent: true,
 			Lifecycle: "active", CanonicalGoal: "goal", CreatedAtUS: 100, OccurredAtUS: 100, IngestedAtUS: 100, UpdatedSeq: 15, PayloadJSON: `{}`,
@@ -156,9 +146,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 		}
 		if _, err := tx.InsertGovernanceAuditEvent(GovernanceAuditEvent{AuditID: "aud:1c", RequestID: "req:1", Actor: "web_user", Action: "reject", TargetKind: "proposal", TargetID: "proposal:pend", OccurredAtUS: 100, PayloadJSON: `{"ok":false}`}); !errors.Is(err, ErrConflict) {
 			return fmt.Errorf("expected ErrConflict on mismatched request_id, got %v", err)
-		}
-		if err := tx.UpsertRecoveryBundle(RecoveryBundle{BundleID: "rec:1", RequestID: "recreq:1", RepositoryID: "repo:01950000-0000-7000-8000-000000000001", WorktreeID: "wt:01950000-0000-7000-8000-000000000001", Status: "pending", CreatedAtUS: 100, MetadataJSON: `{}`}); err != nil {
-			return err
 		}
 		if err := tx.UpsertWorkBinding(WorkBinding{RecordID: "wb:1", RecordKind: "work_binding", ObjectID: "wb:1", RevisionID: "wbrev-1", Generation: 1, IsCurrent: true, ResolutionState: "resolved", RecordedAtUS: 100, PayloadJSON: `{}`}); err != nil {
 			return err
@@ -293,10 +280,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 		if err != nil || len(wts) != 2 || wts[0].WorktreeID != "wt:01950000-0000-7000-8000-000000000002" {
 			t.Fatalf("#15b ListWorktrees mismatch: %+v err=%v", wts, err)
 		}
-		invs, err := rx.ListCapabilityInventories("", "", "", 0)
-		if err != nil || len(invs) != 8 || invs[0].JobID != "job-inv-09" || invs[7].JobID != "job-inv-02" {
-			t.Fatalf("#15c ListCapabilityInventories mismatch: len=%d first=%v err=%v", len(invs), invs, err)
-		}
 		return nil
 	}); err != nil {
 		t.Fatalf("15 queries verify failed: %v", err)
@@ -307,12 +290,8 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 		if err != nil || leased.JobID != "job-02-new-gen-high-prio" || leased.State != "leased" {
 			t.Fatalf("LeaseNextJob priority ASC failed: %+v err=%v", leased, err)
 		}
-		nRec, err := tx.ReconcilePendingRecoveryBundles()
-		if err != nil || nRec != 1 {
-			t.Fatalf("ReconcilePendingRecoveryBundles: n=%d err=%v", nRec, err)
-		}
 		return nil
 	}); err != nil {
-		t.Fatalf("job scheduling & recovery reconcile: %v", err)
+		t.Fatalf("job scheduling: %v", err)
 	}
 }

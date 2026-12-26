@@ -403,32 +403,9 @@ func ApplyRoleAwareTrim(entries []TrajectoryEntry, scale float64) []string {
 func BoundedMultilineHeadTail(raw string, maxBytes int, headRatio float64) (string, bool) {
 	const omitted = "\n... [omitted middle] ...\n"
 	clean := SanitizeMultilineUnbounded(raw)
-	if len(clean) <= maxBytes {
-		return clean, false
-	}
-	if maxBytes <= len(omitted)+4 {
-		end := textguard.FloorCharBoundary(clean, maxBytes)
-		return strings.TrimRightFunc(clean[:end], unicode.IsSpace), true
-	}
-	ratio := headRatio
-	if ratio < 0.1 {
-		ratio = 0.1
-	} else if ratio > 0.9 {
-		ratio = 0.9
-	}
-	budget := maxBytes - len(omitted)
-	headBudget := int(math.Round(float64(budget) * ratio))
-	tailBudget := max(budget-headBudget, 0)
-	headEnd := textguard.FloorCharBoundary(clean, min(headBudget, len(clean)))
-	tailStart := textguard.CeilCharBoundary(clean, max(len(clean)-tailBudget, 0))
-	head := strings.TrimRightFunc(clean[:headEnd], unicode.IsSpace)
-	tail := strings.TrimLeftFunc(clean[tailStart:], unicode.IsSpace)
-	var out strings.Builder
-	out.Grow(len(head) + len(omitted) + len(tail))
-	out.WriteString(head)
-	out.WriteString(omitted)
-	out.WriteString(tail)
-	return out.String(), true
+	ratio := min(max(headRatio, 0.1), 0.9)
+	headBudget := int(math.Round(float64(maxBytes-len(omitted)) * ratio))
+	return textguard.BoundedHeadTail(clean, omitted, maxBytes, 4, headBudget)
 }
 
 func SanitizeMultilineUnbounded(raw string) string {
@@ -698,7 +675,6 @@ func BuildAndScaleTrajectory(
 
 func CollectPriorContext(
 	r store.Reader,
-	cas segment.CASReader,
 	ep model.WorkEpisode,
 ) *llm.EpisodePriorContext {
 	var best *model.WorkEpisode
@@ -779,7 +755,7 @@ func CollectPriorContext(
 	}
 
 	var trailingTurns []string
-	if prevPrep, err := CollectEpisode(r, cas, *best, model.DigestTriggerEpisodeFinal); err == nil && prevPrep != nil {
+	if prevPrep, err := CollectEpisode(r, *best, model.DigestTriggerEpisodeFinal); err == nil && prevPrep != nil {
 		type indexedEntry struct {
 			idx   int
 			entry TrajectoryEntry

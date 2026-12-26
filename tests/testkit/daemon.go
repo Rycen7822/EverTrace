@@ -26,7 +26,6 @@ type DaemonOptions struct {
 	DataDir         string
 	SocketPath      string
 	Maintenance     bool
-	BrowseOnly      bool
 	ExtraArgs       []string
 	Env             []string
 	BuildID         string
@@ -181,9 +180,6 @@ func StartDaemon(t testing.TB, env *TestEnv, opts DaemonOptions) *DaemonProcess 
 	}
 	if opts.Maintenance {
 		args = append(args, "--maintenance")
-	}
-	if opts.BrowseOnly {
-		args = append(args, "--browse-only")
 	}
 	args = append(args, opts.ExtraArgs...)
 

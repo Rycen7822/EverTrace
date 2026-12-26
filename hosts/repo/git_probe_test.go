@@ -385,71 +385,6 @@ func TestWorkspaceLocationAndProbeIdentitySeparatePlainUnbornBareCorrupt(t *test
 	}
 }
 
-func TestPinnedDirImmuneToABADirectorySwap(t *testing.T) {
-	base := makePrivateTempDir(t)
-	root := filepath.Join(base, "worktree")
-	displaced := filepath.Join(base, "pinned-a")
-	replacement := filepath.Join(base, "replacement-b")
-
-	if err := os.Mkdir(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "init", "-q")
-	if err := os.WriteFile(filepath.Join(root, "from-a"), []byte("a"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	id, perr := filesystemIdentity(root)
-	if perr != nil {
-		t.Fatalf("filesystemIdentity: %v", perr)
-	}
-	pinned, err := OpenPinnedDir(root, id)
-	if err != nil {
-		t.Fatalf("OpenPinnedDir: %v", err)
-	}
-	defer pinned.Close()
-
-	ctx := context.Background()
-	lim := DefaultProbeLimits()
-	first, err := ProbeRecoveryCapturePinned(ctx, pinned, lim, UntrackedStandard)
-	if err != nil || !containsByteSlice(first.UntrackedPaths, []byte("from-a")) {
-		t.Fatalf("expected from-a in first capture: %+v, err=%v", first, err)
-	}
-
-	if err := os.Rename(root, displaced); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "init", "-q")
-	if err := os.WriteFile(filepath.Join(root, "from-b"), []byte("b"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
-	during, err := ProbeRecoveryCapturePinned(ctx, pinned, lim, UntrackedStandard)
-	if err != nil {
-		t.Fatalf("pinned capture during swap failed: %v", err)
-	}
-	if !containsByteSlice(during.UntrackedPaths, []byte("from-a")) || containsByteSlice(during.UntrackedPaths, []byte("from-b")) {
-		t.Fatalf("pinned capture followed replaced directory! got %q", during.UntrackedPaths)
-	}
-
-	if err := os.Rename(root, replacement); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(displaced, root); err != nil {
-		t.Fatal(err)
-	}
-	after, err := ProbeRecoveryCapturePinned(ctx, pinned, lim, UntrackedStandard)
-	if err != nil || !containsByteSlice(after.UntrackedPaths, []byte("from-a")) || containsByteSlice(after.UntrackedPaths, []byte("from-b")) {
-		t.Fatalf("pinned capture after ABA failed: %+v, err=%v", after, err)
-	}
-
-	if _, err := OpenPinnedDir(root, FilesystemIdentity{Device: id.Device, Inode: id.Inode + 1}); err == nil {
-		t.Fatalf("expected OpenPinnedDir to reject mismatched inode")
-	}
-}
-
 func TestProbeStatusHeadChangedAndDiskReaders(t *testing.T) {
 	root := filepath.Join(makePrivateTempDir(t), "repo")
 	if err := os.Mkdir(root, 0o700); err != nil {
@@ -676,10 +611,8 @@ func TestReadWorktreesResolvesCoreWorktreeForSubmoduleAndSeparateGitDir(t *testi
 		if err != nil {
 			t.Fatalf("ResolveRepository(subMain) failed: %v", err)
 		}
-		for _, tr := range resMain.Transitions {
-			if tr.Kind == TransitionRepositoryMoved {
-				t.Fatalf("probing submodule main checkout falsely emitted TransitionRepositoryMoved")
-			}
+		if len(resMain.Repositories) != 0 {
+			t.Fatalf("probing submodule main checkout unexpectedly mutated repository: %+v", resMain.Repositories)
 		}
 
 		runGit(t, subMain, "config", "--unset", "core.worktree")
@@ -777,10 +710,8 @@ func TestReadWorktreesResolvesCoreWorktreeForSubmoduleAndSeparateGitDir(t *testi
 			if err != nil {
 				t.Fatalf("ResolveRepository(workMain) failed: %v", err)
 			}
-			for _, tr := range resMain.Transitions {
-				if tr.Kind == TransitionRepositoryMoved {
-					t.Fatalf("probing work-main after sep-wt falsely emitted TransitionRepositoryMoved")
-				}
+			if len(resMain.Repositories) != 0 {
+				t.Fatalf("probing work-main after sep-wt unexpectedly mutated repository: %+v", resMain.Repositories)
 			}
 		})
 	}
