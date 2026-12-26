@@ -196,11 +196,7 @@ func DigestSearchText(ep model.WorkEpisode, digest model.SemanticDigest) string 
 
 // ProcedureFeatures extracts lexical features for a ProcedureDraft.
 func ProcedureFeatures(draft model.ProcedureDraft) map[string]struct{} {
-	return extract.FeatureSet(
-		draft.Title + " " + draft.Summary + " " +
-			strings.Join(draft.Actions.Stages, " ") + " " +
-			strings.Join(draft.Pitfalls, " "),
-	)
+	return textguard.FeatureSet(textguard.ProcedureSearchText(draft))
 }
 
 // CollectRepoDigests groups all distillation-signal digests by repository,
@@ -314,7 +310,7 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 				Episode:       ep,
 				Digest:        ds.digest,
 				IsFailureOnly: IsFailureOnlyDigest(ds.digest),
-				Features:      extract.FeatureSet(DigestSearchText(ep, ds.digest)),
+				Features:      textguard.FeatureSet(DigestSearchText(ep, ds.digest)),
 			})
 		}
 	}
@@ -379,6 +375,19 @@ func CollectExistingProcedures(
 		return nil, err
 	}
 
+	var usageSummaries map[string]*store.ProcedureUsageSummary
+	if withUsage && len(procs) > 0 {
+		revIDs := make([]string, len(procs))
+		for i := range procs {
+			revIDs[i] = procs[i].rev.RevisionID.String()
+		}
+		var uErr error
+		usageSummaries, uErr = store.LoadProcedureUsageSummaries(r, revIDs)
+		if uErr != nil {
+			return nil, uErr
+		}
+	}
+
 	for i := range procs {
 		pr := procs[i]
 		procBlocked, err := extract.RefsBlockedInDB(r, nil, extract.CollectProcedureRefs(pr.rev))
@@ -390,17 +399,13 @@ func CollectExistingProcedures(
 		}
 		var usage *llm.ProcedureUsageFeedback
 		if withUsage {
-			var uErr error
-			usage, uErr = loadProcedureUsageFeedback(r, pr.rev.RevisionID, pr.pubState)
-			if uErr != nil {
-				return nil, uErr
-			}
+			usage = procedureUsageFeedbackFromSummary(usageSummaries[pr.rev.RevisionID.String()], pr.pubState)
 		}
 		revCopy := pr.rev
 		out = append(out, ExistingProcedureEntry{
 			CandidateID:  pr.rev.ProcedureID.String(),
 			Source:       "active_procedure",
-			Draft:        extract.CloneProcedureDraft(pr.rev.Draft),
+			Draft:        pr.rev.Draft.Clone(),
 			EvidenceRefs: slices.Clone(pr.rev.Draft.EvidenceRefs),
 			CreatedAtUS:  pr.rev.CreatedAtUS,
 			Features:     ProcedureFeatures(pr.rev.Draft),
@@ -464,7 +469,7 @@ func CollectExistingProcedures(
 		out = append(out, ExistingProcedureEntry{
 			CandidateID:  prop.ProposalID.String(),
 			Source:       "pending_proposal",
-			Draft:        extract.CloneProcedureDraft(draft),
+			Draft:        draft.Clone(),
 			EvidenceRefs: slices.Clone(prop.EvidenceRefs),
 			CreatedAtUS:  prop.CreatedAtUS,
 			Features:     ProcedureFeatures(draft),
@@ -477,125 +482,39 @@ func CollectExistingProcedures(
 	return out, nil
 }
 
-func loadProcedureUsageFeedback(
-	r store.Reader,
-	revID model.RevisionID,
+func procedureUsageFeedbackFromSummary(
+	sum *store.ProcedureUsageSummary,
 	rowPubState string,
-) (*llm.ProcedureUsageFeedback, error) {
+) *llm.ProcedureUsageFeedback {
 	var summary llm.ProcedureUsageFeedback
-
-	pubState := strings.TrimSpace(rowPubState)
-	if pubState == "" {
-		stStmt, _, err := r.Conn().Prepare(`
-			SELECT to_state FROM procedure_state_events
-			WHERE procedure_revision_id = ? AND is_current = 1
-			ORDER BY updated_seq DESC LIMIT 1
-		`)
-		if err != nil {
-			return nil, err
+	if sum != nil {
+		if sum.PublicationState != nil {
+			ps := *sum.PublicationState
+			summary.PublicationState = &ps
 		}
-		stStmt.BindText(1, revID.String())
-		if stStmt.Step() {
-			pubState = strings.TrimSpace(stStmt.ColumnText(0))
-		}
-		if err := stStmt.Err(); err != nil {
-			stStmt.Close()
-			return nil, err
-		}
-		stStmt.Close()
+		summary.RoutedCount = sum.RoutedCount
+		summary.ExecutedCount = sum.ExecutedCount
+		summary.PositiveCount = sum.PositiveCount
+		summary.NegativePendingCount = sum.NegativePendingCount
+		summary.NegativeUpheldCount = sum.NegativeUpheldCount
+		summary.IneffectiveCount = sum.IneffectiveCount
+		summary.HarmfulCount = sum.HarmfulCount
+		summary.QuarantinedContexts = sum.SuspectedHarmLocalCount
 	}
-	if pubState != "" {
-		ps := pubState
-		summary.PublicationState = &ps
-	}
-
-	// Count routed, executed (stage >= action), and positive (outcome_supported == true).
-	uStmt, _, err := r.Conn().Prepare(`
-		SELECT outcome_supported, payload_json
-		FROM procedure_usages
-		WHERE procedure_revision_id = ? AND is_current = 1
-	`)
-	if err != nil {
-		return nil, err
-	}
-	uStmt.BindText(1, revID.String())
-	for uStmt.Step() {
-		outcomeCol := uStmt.ColumnText(0)
-		payloadStr := uStmt.ColumnText(1)
-		summary.RoutedCount++
-
-		var u model.ProcedureUsageRevision
-		if json.Unmarshal([]byte(payloadStr), &u) == nil && u.Stage != "" {
-			if u.Stage.Rank() >= model.UsageStageAction.Rank() {
-				summary.ExecutedCount++
-			}
-			if u.OutcomeSupported == model.ProcTruthTrue {
-				summary.PositiveCount++
-			}
-		} else if outcomeCol == string(model.ProcTruthTrue) {
-			summary.PositiveCount++
+	if summary.PublicationState == nil {
+		if ps := strings.TrimSpace(rowPubState); ps != "" {
+			summary.PublicationState = &ps
 		}
 	}
-	if err := uStmt.Err(); err != nil {
-		uStmt.Close()
-		return nil, err
-	}
-	uStmt.Close()
-
-	// Count pending/upheld negative evidence, ineffective vs harmful, and localized quarantines.
-	nStmt, _, err := r.Conn().Prepare(`
-		SELECT level, review_status, payload_json
-		FROM procedure_negative_evidence
-		WHERE procedure_revision_id = ?
-	`)
-	if err != nil {
-		return nil, err
-	}
-	nStmt.BindText(1, revID.String())
-	for nStmt.Step() {
-		level := nStmt.ColumnText(0)
-		status := nStmt.ColumnText(1)
-		payloadStr := nStmt.ColumnText(2)
-
-		switch status {
-		case "", string(model.ProcNegReviewPending):
-			summary.NegativePendingCount++
-		case string(model.ProcNegReviewUpheld):
-			summary.NegativeUpheldCount++
-		case string(model.ProcNegReviewDismissed), string(model.ProcNegReviewSuperseded):
-			continue
-		default:
-			continue
-		}
-
-		if level == string(model.ProcNegativeIneffective) {
-			summary.IneffectiveCount++
-		} else {
-			summary.HarmfulCount++
-		}
-
-		if level == string(model.ProcNegativeSuspectedHarm) {
-			var neg model.ProcedureNegativeEvidence
-			if json.Unmarshal([]byte(payloadStr), &neg) == nil && neg.LocalContext != nil {
-				summary.QuarantinedContexts++
-			}
-		}
-	}
-	if err := nStmt.Err(); err != nil {
-		nStmt.Close()
-		return nil, err
-	}
-	nStmt.Close()
-
 	hasSignal := summary.PublicationState != nil ||
 		summary.RoutedCount > 0 ||
 		summary.NegativePendingCount > 0 ||
 		summary.NegativeUpheldCount > 0 ||
 		summary.QuarantinedContexts > 0
 	if !hasSignal {
-		return nil, nil
+		return nil
 	}
-	return &summary, nil
+	return &summary
 }
 
 // JobBudget constructs the durable job budget for procedure_distillation_v1.
@@ -899,7 +818,7 @@ func ApplyProcedurePatchOps(
 	if len(ops) == 0 {
 		return model.ProcedureDraft{}, false
 	}
-	next := extract.CloneProcedureDraft(base)
+	next := base.Clone()
 	for _, op := range ops {
 		switch op.Op {
 		case llm.PatchOpSetDescription:
@@ -963,7 +882,7 @@ func ApplyProcedurePatchOps(
 		}
 	}
 	next.EvidenceRefs = codec.NonNilSlice[string](sortedUniqueStrings(evidenceRefs))
-	extract.NormalizeProcedureDraft(&next)
+	textguard.NormalizeProcedureDraft(&next)
 	if next.Equal(base) || !textguard.ValidateProcedureContentQuality(next) {
 		return model.ProcedureDraft{}, false
 	}
@@ -1000,7 +919,7 @@ func BuildValidatedProcedureDraft(
 		EvidenceRefs:        codec.NonNilSlice[string](sortedUniqueStrings(evidenceRefs)),
 		SupportRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
 	}
-	extract.NormalizeProcedureDraft(&draft)
+	textguard.NormalizeProcedureDraft(&draft)
 	if !textguard.ValidateProcedureContentQuality(draft) {
 		return model.ProcedureDraft{}, false
 	}
@@ -1016,7 +935,7 @@ func PairTopicSimilarity(
 	leftFeatures, rightFeatures map[string]struct{},
 	leftVec, rightVec []float32,
 ) (score float64, threshold float64) {
-	lex := extract.LexicalSimilarity(leftFeatures, rightFeatures)
+	lex := textguard.LexicalSimilarity(leftFeatures, rightFeatures)
 	if len(leftVec) > 0 && len(rightVec) > 0 {
 		cos := max(extract.CosineSimilarity(leftVec, rightVec), 0.0)
 		return 0.65*cos + 0.35*lex, TopicHybridThreshold
@@ -1206,8 +1125,8 @@ func SelectExistingForPrompt(existing []ExistingProcedureEntry, batchFeatures ma
 		return out
 	}
 	slices.SortFunc(out, func(a, b ExistingProcedureEntry) int {
-		sa := extract.LexicalSimilarity(batchFeatures, a.Features)
-		sb := extract.LexicalSimilarity(batchFeatures, b.Features)
+		sa := textguard.LexicalSimilarity(batchFeatures, a.Features)
+		sb := textguard.LexicalSimilarity(batchFeatures, b.Features)
 		if c := cmp.Compare(sb, sa); c != 0 {
 			return c
 		}
@@ -1250,7 +1169,7 @@ func SelectSupportingDigests(
 		}
 		items = append(items, ranked{
 			inLineage: inLin,
-			sim:       extract.LexicalSimilarity(batchFeatures, entry.Features),
+			sim:       textguard.LexicalSimilarity(batchFeatures, entry.Features),
 			score:     score,
 			entry:     entry,
 		})
@@ -1477,7 +1396,7 @@ func ApplyDistillationOpsWithTargets(
 			if !ok {
 				continue
 			}
-			draftCopy := extract.CloneProcedureDraft(draft)
+			draftCopy := draft.Clone()
 			payload := model.ProposalPayload{
 				Kind: model.ProposalTargetProcedure,
 				Procedure: &model.ProcedureProposalPayload{
@@ -1560,7 +1479,7 @@ func ApplyDistillationOpsWithTargets(
 				default:
 					continue
 				}
-				draftCopy := extract.CloneProcedureDraft(draft)
+				draftCopy := draft.Clone()
 				nextPayload := model.ProposalPayload{
 					Kind: model.ProposalTargetProcedure,
 					Procedure: &model.ProcedureProposalPayload{
@@ -1585,7 +1504,7 @@ func ApplyDistillationOpsWithTargets(
 				if procRev == nil {
 					continue
 				}
-				draftCopy := extract.CloneProcedureDraft(draft)
+				draftCopy := draft.Clone()
 				targetID := &model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: procRev.ProcedureID}
 				baseRev := procRev.RevisionID
 				var err error
@@ -1784,7 +1703,7 @@ func (s *Service) Execute(
 		if len(newBatch) == 0 {
 			latestEpisodeTimeUS = occurredAtUS
 		}
-		repositoryName = extract.RepositoryDisplayName(rx, repoID)
+		repositoryName = store.RepositoryDisplayName(rx, repoID.String())
 		return nil
 	}); err != nil {
 		return Outcome{}, err

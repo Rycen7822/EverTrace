@@ -712,7 +712,7 @@ func TestAll11ProcedurePatchOpsAndListCaps(t *testing.T) {
 	if !ok {
 		t.Fatal("failed to construct base procedure draft")
 	}
-	baseSnapshot := extract.CloneProcedureDraft(base)
+	baseSnapshot := base.Clone()
 
 	// Apply ALL 11 ProcedurePatchOp variants in one test, including out-of-range replace_stage!
 	ops := []llm.ProcedurePatchOp{

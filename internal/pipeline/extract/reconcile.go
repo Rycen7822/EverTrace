@@ -41,7 +41,7 @@ type PreparedDraft struct {
 
 func (d PreparedDraft) AssetKind() string  { return "atom" }
 func (d PreparedDraft) KindLabel() string  { return strings.ToLower(string(d.Draft.Kind)) }
-func (d PreparedDraft) SearchText() string { return AtomSearchText(d.Draft.Value) }
+func (d PreparedDraft) SearchText() string { return textguard.AtomSearchText(d.Draft.Value) }
 
 func (d PreparedDraft) ToReconcileDraft(idx int, episodeTimeUS int64) llm.AssetReconcileDraft {
 	pred := d.Draft.Value.Predicate
@@ -125,95 +125,6 @@ type ReconcilePlanResult struct {
 	AppliedCount          int
 	CorroboratedAtoms     []model.AtomID
 	CorroboratedProposals []CorroboratedProposal
-}
-
-// AtomSearchText concatenates subject, predicate, optional object, and text for feature indexing.
-func AtomSearchText(value model.AtomValue) string {
-	obj := ""
-	if value.Object != nil {
-		obj = *value.Object
-	}
-	return value.Subject + " " + value.Predicate + " " + obj + " " + value.Text
-}
-
-func isCJK(r rune) bool {
-	return (r >= 0x4E00 && r <= 0x9FFF) ||
-		(r >= 0x3400 && r <= 0x4DBF) ||
-		(r >= 0xF900 && r <= 0xFAFF) ||
-		(r >= 0x3040 && r <= 0x30FF) ||
-		(r >= 0xAC00 && r <= 0xD7AF)
-}
-
-func isASCIIWordRune(r rune) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-'
-}
-
-// FeatureSet extracts lowercased ASCII [a-z0-9_-] tokens (len >= 2) and CJK overlapping
-// bigrams (unigram for single-char CJK runs), matching Rust reconcile.rs:feature_set.
-func FeatureSet(text string) map[string]struct{} {
-	out := make(map[string]struct{})
-	var asciiBuf strings.Builder
-	var cjkRun []rune
-
-	flushASCII := func() {
-		if asciiBuf.Len() >= 2 {
-			out[asciiBuf.String()] = struct{}{}
-		}
-		asciiBuf.Reset()
-	}
-	flushCJK := func() {
-		if len(cjkRun) == 1 {
-			out[string(cjkRun[0])] = struct{}{}
-		} else if len(cjkRun) > 1 {
-			for i := 0; i+1 < len(cjkRun); i++ {
-				out[string([]rune{cjkRun[i], cjkRun[i+1]})] = struct{}{}
-			}
-		}
-		cjkRun = cjkRun[:0]
-	}
-
-	for _, r := range text {
-		if isASCIIWordRune(r) {
-			flushCJK()
-			if r >= 'A' && r <= 'Z' {
-				r += 'a' - 'A'
-			}
-			asciiBuf.WriteRune(r)
-		} else if isCJK(r) {
-			flushASCII()
-			cjkRun = append(cjkRun, r)
-		} else {
-			flushASCII()
-			flushCJK()
-		}
-	}
-	flushASCII()
-	flushCJK()
-	return out
-}
-
-// LexicalSimilarity computes balanced 0.5*Jaccard + 0.5*Overlap coefficient.
-func LexicalSimilarity(left, right map[string]struct{}) float64 {
-	if len(left) == 0 || len(right) == 0 {
-		return 0
-	}
-	small, large := left, right
-	if len(small) > len(large) {
-		small, large = large, small
-	}
-	inter := 0
-	for k := range small {
-		if _, ok := large[k]; ok {
-			inter++
-		}
-	}
-	if inter == 0 {
-		return 0
-	}
-	interF := float64(inter)
-	unionF := float64(len(left) + len(right) - inter)
-	minF := float64(len(small))
-	return 0.5*(interF/unionF) + 0.5*(interF/minF)
 }
 
 // CosineSimilarity computes float64 cosine similarity between two equal-length float32 vectors.
@@ -423,7 +334,7 @@ func LoadGroundedObsSnippets(
 		} else {
 			continue
 		}
-		clean := SanitizeSingleLine(rawText, maxBytes)
+		clean := textguard.SanitizeSingleLine(rawText, maxBytes)
 		if clean != "" {
 			out = append(out, GroundedSnippet{ObsRef: obsRef, Text: clean})
 		}
@@ -547,7 +458,7 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 			Title:            atom.Value.Subject,
 			Text:             atom.Value.Text,
 			CreatedAtUS:      atom.CreatedAtUS,
-			Features:         FeatureSet(AtomSearchText(atom.Value)),
+			Features:         textguard.FeatureSet(textguard.AtomSearchText(atom.Value)),
 			EvidenceSnippets: candidateSnippets(r, refs, repoID),
 			Target: CandidateTarget{
 				Kind: CandidateTargetActiveAtom,
@@ -616,7 +527,7 @@ func CollectRepoCandidates(r store.Reader, repoID model.RepositoryID) ([]Candida
 			Title:            draft.Value.Subject,
 			Text:             draft.Value.Text,
 			CreatedAtUS:      prop.CreatedAtUS,
-			Features:         FeatureSet(AtomSearchText(draft.Value)),
+			Features:         textguard.FeatureSet(textguard.AtomSearchText(draft.Value)),
 			EvidenceSnippets: candidateSnippets(r, refs, repoID),
 			Target: CandidateTarget{
 				Kind:     CandidateTargetPendingProposal,
@@ -636,7 +547,7 @@ func RankCandidates(
 	candidates []CandidateEntry,
 	semanticRanks map[string]int,
 ) []RankedCandidate {
-	draftFeatures := FeatureSet(draft.SearchText())
+	draftFeatures := textguard.FeatureSet(draft.SearchText())
 	draftKind := draft.KindLabel()
 	draftAsset := draft.AssetKind()
 
@@ -655,7 +566,7 @@ func RankCandidates(
 
 	scored := make([]RankedCandidate, 0, len(sameAsset))
 	for _, cand := range sameAsset {
-		lex := LexicalSimilarity(draftFeatures, cand.Features)
+		lex := textguard.LexicalSimilarity(draftFeatures, cand.Features)
 		semRank, hasSem := semanticRanks[cand.CandidateID]
 		var semBoost float64
 		if hasSem {
@@ -760,10 +671,10 @@ func ApplyReconcilePlan(
 
 	for idx, draft := range drafts {
 		draftKind := draft.AssetKind()
-		draftFeatures := FeatureSet(draft.SearchText())
+		draftFeatures := textguard.FeatureSet(draft.SearchText())
 		isDupInBatch := false
 		for _, prev := range emittedFeatures {
-			if prev.kind == draftKind && LexicalSimilarity(draftFeatures, prev.features) >= IntraBatchDuplicateSimilarity {
+			if prev.kind == draftKind && textguard.LexicalSimilarity(draftFeatures, prev.features) >= IntraBatchDuplicateSimilarity {
 				isDupInBatch = true
 				break
 			}
@@ -889,7 +800,7 @@ func applyMergedAtomValue(draft *PreparedDraft, merged *llm.ProviderAtomValue) b
 		return true
 	}
 	candidate := merged.ToModelAtomValue()
-	NormalizeAtomValue(&candidate)
+	textguard.NormalizeAtomValue(&candidate)
 	if !textguard.ValidateAtomValueQuality(candidate) || candidate.Validate() != nil {
 		return false
 	}
@@ -925,7 +836,7 @@ func replacePendingPayload(existing model.ProposalPayload, draft PreparedDraft) 
 	if existing.Atom.Draft.Kind.IsNormative() && !draft.Draft.Kind.IsNormative() {
 		return model.ProposalPayload{}, nil, false
 	}
-	draftCopy := CloneAtomDraft(draft.Draft)
+	draftCopy := draft.Draft.Clone()
 	return model.ProposalPayload{
 		Kind: model.ProposalTargetAtom,
 		Atom: &model.AtomProposalPayload{
@@ -942,7 +853,7 @@ func applyUpdate(
 	mergedVal *llm.ProviderAtomValue,
 	corroboratedProposals *[]CorroboratedProposal,
 ) (bool, error) {
-	draft.Draft = CloneAtomDraft(draft.Draft)
+	draft.Draft = draft.Draft.Clone()
 	if !applyMergedAtomValue(&draft, mergedVal) {
 		return false, nil
 	}
@@ -985,7 +896,7 @@ func applyUpdate(
 		if err := draft.Draft.ValidateUnprivileged(); err != nil {
 			return false, nil
 		}
-		draftCopy := CloneAtomDraft(draft.Draft)
+		draftCopy := draft.Draft.Clone()
 		atomPayload := &model.AtomProposalPayload{
 			Operation: model.ProposalOpReplace,
 			Draft:     &draftCopy,
@@ -1023,7 +934,7 @@ func applyDeprecate(
 	if reason != nil {
 		rawReason = *reason
 	}
-	clean := SanitizeSingleLine(rawReason, 1024)
+	clean := textguard.SanitizeSingleLine(rawReason, 1024)
 	if clean == "" {
 		clean = "Obsolete or refuted by newer repository evidence"
 	}
@@ -1048,7 +959,7 @@ func applyDeprecate(
 }
 
 func applyCreate(emitter *ProposalEmitter, draft PreparedDraft) (bool, error) {
-	draftCopy := CloneAtomDraft(draft.Draft)
+	draftCopy := draft.Draft.Clone()
 	atomPayload := &model.AtomProposalPayload{
 		Operation: model.ProposalOpCreate,
 		Draft:     &draftCopy,
@@ -1065,51 +976,6 @@ func applyCreate(emitter *ProposalEmitter, draft PreparedDraft) (bool, error) {
 		model.ProposalOpCreate,
 		model.ProposalPayload{Kind: model.ProposalTargetAtom, Atom: atomPayload},
 	)
-}
-
-// CloneAtomDraft returns a deep copy of AtomDraft so mutations never alias slices or pointers.
-func CloneAtomDraft(d model.AtomDraft) model.AtomDraft {
-	out := d
-	out.Value.Object = clonePtr(d.Value.Object)
-	out.Value.Qualifiers = nonNilClone(d.Value.Qualifiers)
-	out.Value.CriticalRevisionRefs = nonNilClone(d.Value.CriticalRevisionRefs)
-	if d.ApplicabilityExpr.Constraint != nil {
-		c := cloneConstraintExpr(*d.ApplicabilityExpr.Constraint)
-		out.ApplicabilityExpr.Constraint = &c
-	}
-	if d.FutureCueLifecycleExprs != nil {
-		fc := model.FutureCueLifecycleExprs{
-			SuppressExpr: cloneConstraintExpr(d.FutureCueLifecycleExprs.SuppressExpr),
-			ResolveExpr:  cloneConstraintExpr(d.FutureCueLifecycleExprs.ResolveExpr),
-		}
-		out.FutureCueLifecycleExprs = &fc
-	}
-	out.ValidityInterval.ValidUntilUS = clonePtr(d.ValidityInterval.ValidUntilUS)
-	out.Provenance = nonNilClone(d.Provenance)
-	out.SourceObservationRefs = nonNilClone(d.SourceObservationRefs)
-	out.EvidenceRefs = nonNilClone(d.EvidenceRefs)
-	out.SupersedesRevisionRefs = nonNilClone(d.SupersedesRevisionRefs)
-	out.SupportsRevisionRefs = nonNilClone(d.SupportsRevisionRefs)
-	out.ContradictsRevisionRefs = nonNilClone(d.ContradictsRevisionRefs)
-	return out
-}
-
-func cloneConstraintExpr(e model.ConstraintExpr) model.ConstraintExpr {
-	out := e
-	if e.Terms != nil {
-		out.Terms = make([]model.ConstraintExpr, len(e.Terms))
-		for i := range e.Terms {
-			out.Terms[i] = cloneConstraintExpr(e.Terms[i])
-		}
-	}
-	if e.Term != nil {
-		t := cloneConstraintExpr(*e.Term)
-		out.Term = &t
-	}
-	if e.Values != nil {
-		out.Values = slices.Clone(e.Values)
-	}
-	return out
 }
 
 func nonNilClone[T any](in codec.NonNilSlice[T]) codec.NonNilSlice[T] {

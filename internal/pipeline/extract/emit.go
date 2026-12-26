@@ -399,24 +399,6 @@ func NewProposalEmitter(
 	}
 }
 
-type suppressionKey struct {
-	fingerprint      [32]byte
-	sourceCohortHash [32]byte
-	baseRevisionID   string
-}
-
-func proposalSuppressionKey(p model.RevisionProposal) suppressionKey {
-	var base string
-	if p.BaseRevisionID != nil {
-		base = p.BaseRevisionID.String()
-	}
-	return suppressionKey{
-		fingerprint:      p.Fingerprint,
-		sourceCohortHash: p.SourceCohortHash,
-		baseRevisionID:   base,
-	}
-}
-
 // SubmitProposal validates, checks deletion admission + dedup/suppression, and writes a new
 // ManualRequired Agent proposal (or appends evidence to an existing open exact-fingerprint match).
 func (e *ProposalEmitter) SubmitProposal(
@@ -516,9 +498,9 @@ func (e *ProposalEmitter) SubmitProposal(
 	if err != nil {
 		return false, err
 	}
-	candKey := proposalSuppressionKey(candidate)
+	candKey := candidate.SuppressionKey()
 	for _, existing := range existingProps {
-		if existing.Status == model.ProposalStatusRejected && proposalSuppressionKey(existing) == candKey {
+		if existing.Status == model.ProposalStatusRejected && existing.SuppressionKey() == candKey {
 			return false, nil
 		}
 	}
@@ -674,9 +656,10 @@ func BuildPendingReconcileSuccessor(
 		MergeBoundedRefs(existing.EvidenceRefs, evidenceDigests, MaxDomainRefs),
 	)
 
+	isDeepDream := reviewReason == llm.JobKindDeepDream || strings.HasPrefix(reviewReason, llm.JobKindDeepDream+":")
 	if len(newSourceRefs) > 0 || updatedPayload != nil {
 		cohortCap := MaxDomainRefs
-		if reviewReason != llm.JobKindDeepDream {
+		if !isDeepDream {
 			cohortCap = clampInt(len(existing.SourceCohortRefs), MaxProposalSourceRefs, MaxDomainRefs)
 		}
 		next.SourceCohortRefs = codec.NonNilSlice[string](
@@ -689,13 +672,13 @@ func BuildPendingReconcileSuccessor(
 		if !ok {
 			return model.RevisionProposal{}, false
 		}
-		pl := cloneProposalPayload(*updatedPayload)
+		pl := updatedPayload.Clone()
 		newRefsPtr := payloadEvidenceRefsPtr(&pl)
 		if newRefsPtr == nil {
 			return model.RevisionProposal{}, false
 		}
 		refCap := MaxDomainRefs
-		if reviewReason != llm.JobKindDeepDream {
+		if !isDeepDream {
 			refCap = clampInt(len(oldRefs), MaxProposalSourceRefs, MaxDomainRefs)
 		}
 		*newRefsPtr = codec.NonNilSlice[string](MergeBoundedRefs(oldRefs, *newRefsPtr, refCap))
@@ -741,87 +724,13 @@ func payloadEvidenceRefsPtr(p *model.ProposalPayload) *codec.NonNilSlice[string]
 
 // StoreProposalFromModel converts a validated model.RevisionProposal into a store.Proposal row.
 func StoreProposalFromModel(p model.RevisionProposal, occurredAtUS int64) (store.Proposal, error) {
-	return StoreProposalFromModelWithScope(p, nil, occurredAtUS)
-}
-
-func nonEmptyStrPtr(s string) *string {
-	if s == "" {
-		return nil
-	}
-	return &s
+	return store.ProposalRowFromModel(p, nil, true, occurredAtUS)
 }
 
 // StoreProposalFromModelWithScope converts a validated model.RevisionProposal into a store.Proposal row,
 // using fallbackScope for payload variants (such as Deprecate) that do not embed a Draft.
 func StoreProposalFromModelWithScope(p model.RevisionProposal, fallbackScope *model.Scope, occurredAtUS int64) (store.Proposal, error) {
-	payloadBytes, err := codec.MarshalCanonical(p)
-	if err != nil {
-		return store.Proposal{}, err
-	}
-	var targetID, baseRev, accAuth *string
-	if p.TargetID != nil {
-		targetID = nonEmptyStrPtr(p.TargetID.String())
-	}
-	if p.BaseRevisionID != nil {
-		baseRev = nonEmptyStrPtr(p.BaseRevisionID.String())
-	}
-	if p.Acceptance != nil {
-		accAuth = nonEmptyStrPtr(string(p.Acceptance.AuthorityBasis.Kind))
-	}
-	scopeKind, repoID, wtID, taskID := extractProposalScopeCols(p, fallbackScope)
-
-	return store.Proposal{
-		ProposalRevisionID:  p.ProposalRevisionID.String(),
-		ProposalID:          p.ProposalID.String(),
-		IsCurrent:           true,
-		TargetKind:          string(p.TargetKind),
-		TargetID:            targetID,
-		BaseRevisionID:      baseRev,
-		Operation:           string(p.Operation),
-		Status:              string(p.Status),
-		CreatedBy:           string(p.CreatedBy),
-		AcceptanceAuthority: accAuth,
-		ReviewReason:        p.ReviewReason,
-		ScopeKind:           scopeKind,
-		RepositoryID:        repoID,
-		WorktreeID:          wtID,
-		TaskID:              taskID,
-		CreatedAtUS:         p.CreatedAtUS,
-		OccurredAtUS:        occurredAtUS,
-		IngestedAtUS:        occurredAtUS,
-		PayloadJSON:         string(payloadBytes),
-	}, nil
-}
-
-func extractProposalScopeCols(p model.RevisionProposal, fallback *model.Scope) (scopeKind, repoID, wtID, taskID *string) {
-	var scope *model.Scope
-	switch p.Payload.Kind {
-	case model.ProposalTargetAtom:
-		if p.Payload.Atom != nil && p.Payload.Atom.Draft != nil {
-			s := p.Payload.Atom.Draft.Scope
-			scope = &s
-		}
-	case model.ProposalTargetProcedure:
-		if p.Payload.Procedure != nil && p.Payload.Procedure.Draft != nil {
-			s := p.Payload.Procedure.Draft.Scope
-			scope = &s
-		}
-	case model.ProposalTargetCoreMembership:
-		if p.Payload.CoreMembership != nil {
-			s := p.Payload.CoreMembership.ScopeIdentity.AsScope()
-			scope = &s
-		}
-	}
-	if scope == nil {
-		scope = fallback
-	}
-	if scope == nil {
-		return nil, nil, nil, nil
-	}
-	return nonEmptyStrPtr(string(scope.Kind)),
-		nonEmptyStrPtr(scope.RepositoryID.String()),
-		nonEmptyStrPtr(scope.WorktreeID.String()),
-		nonEmptyStrPtr(scope.TaskID.String())
+	return store.ProposalRowFromModel(p, fallbackScope, true, occurredAtUS)
 }
 
 // LoadCurrentProposal fetches the current revision of proposalID from proposals.
@@ -868,88 +777,12 @@ func cloneProposal(p model.RevisionProposal) model.RevisionProposal {
 	out.ParentProposalRevisionID = clonePtr(p.ParentProposalRevisionID)
 	out.TargetID = clonePtr(p.TargetID)
 	out.BaseRevisionID = clonePtr(p.BaseRevisionID)
-	out.Payload = cloneProposalPayload(p.Payload)
+	out.Payload = p.Payload.Clone()
 	out.EvidenceRefs = nonNilClone(p.EvidenceRefs)
 	out.SourceCohortRefs = nonNilClone(p.SourceCohortRefs)
 	out.WaitingOn = nonNilClone(p.WaitingOn)
 	out.ReviewReason = clonePtr(p.ReviewReason)
 	out.ReviewedAtUS = clonePtr(p.ReviewedAtUS)
-	return out
-}
-
-func cloneProposalPayload(p model.ProposalPayload) model.ProposalPayload {
-	out := model.ProposalPayload{Kind: p.Kind}
-	switch p.Kind {
-	case model.ProposalTargetAtom:
-		if p.Atom != nil {
-			cp := *p.Atom
-			if p.Atom.Draft != nil {
-				d := CloneAtomDraft(*p.Atom.Draft)
-				cp.Draft = &d
-			}
-			cp.MergedRevisionRefs = nonNilClone(p.Atom.MergedRevisionRefs)
-			if len(p.Atom.Drafts) > 0 {
-				cp.Drafts = make(codec.NonNilSlice[model.AtomDraft], len(p.Atom.Drafts))
-				for i, d := range p.Atom.Drafts {
-					cp.Drafts[i] = CloneAtomDraft(d)
-				}
-			}
-			out.Atom = &cp
-		}
-	case model.ProposalTargetProcedure:
-		if p.Procedure != nil {
-			cp := *p.Procedure
-			if p.Procedure.Draft != nil {
-				d := CloneProcedureDraft(*p.Procedure.Draft)
-				cp.Draft = &d
-			}
-			cp.MergedRevisionRefs = nonNilClone(p.Procedure.MergedRevisionRefs)
-			out.Procedure = &cp
-		}
-	case model.ProposalTargetCoreMembership:
-		if p.CoreMembership != nil {
-			cp := *p.CoreMembership
-			out.CoreMembership = &cp
-		}
-	}
-	return out
-}
-
-// CloneProcedureDraft returns a deep copy of ProcedureDraft so patch mutations never alias slices.
-func CloneProcedureDraft(d model.ProcedureDraft) model.ProcedureDraft {
-	out := d
-	out.When = model.ProcedureWhen{
-		Goals:    nonNilClone(d.When.Goals),
-		Targets:  nonNilClone(d.When.Targets),
-		Signals:  nonNilClone(d.When.Signals),
-		Stage:    d.When.Stage,
-		Requires: nonNilClone(d.When.Requires),
-		Excludes: nonNilClone(d.When.Excludes),
-	}
-	out.ApplicabilityExpr = cloneConstraintExpr(d.ApplicabilityExpr)
-	out.AvoidExpr = cloneConstraintExpr(d.AvoidExpr)
-	out.CompletionExpr = cloneConstraintExpr(d.CompletionExpr)
-	branches := make(codec.NonNilSlice[model.ProcedureBranch], len(d.Actions.Branches))
-	for i, b := range d.Actions.Branches {
-		branches[i] = model.ProcedureBranch{
-			Label:     b.Label,
-			Condition: cloneConstraintExpr(b.Condition),
-			Stages:    nonNilClone(b.Stages),
-		}
-	}
-	out.Actions = model.ProcedureActions{
-		Stages:   nonNilClone(d.Actions.Stages),
-		Branches: branches,
-		Avoid:    nonNilClone(d.Actions.Avoid),
-	}
-	out.Done = model.ProcedureDone{
-		Success: nonNilClone(d.Done.Success),
-		Abort:   nonNilClone(d.Done.Abort),
-		Verify:  nonNilClone(d.Done.Verify),
-	}
-	out.Pitfalls = nonNilClone(d.Pitfalls)
-	out.EvidenceRefs = nonNilClone(d.EvidenceRefs)
-	out.SupportRevisionRefs = nonNilClone(d.SupportRevisionRefs)
 	return out
 }
 

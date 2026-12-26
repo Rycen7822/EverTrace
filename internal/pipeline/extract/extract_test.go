@@ -19,6 +19,7 @@ import (
 	"evertrace/internal/model"
 	"evertrace/internal/pipeline/extract"
 	"evertrace/internal/store"
+	"evertrace/internal/textguard"
 	"evertrace/internal/vector"
 )
 
@@ -506,7 +507,7 @@ func TestNormalizeAtomAndClosedConstraintIRWhitelist(t *testing.T) {
 			{Name: "   ", Value: "empty"},
 		},
 	}
-	extract.NormalizeAtomValue(&val)
+	textguard.NormalizeAtomValue(&val)
 	if err := val.Validate(); err != nil {
 		t.Fatalf("normalized AtomValue invalid: %v", err)
 	}
@@ -558,7 +559,7 @@ func TestNormalizeAtomAndClosedConstraintIRWhitelist(t *testing.T) {
 		Done:         model.ProcedureDone{Success: codec.NonNilSlice[string]{"healthy"}, Abort: codec.NonNilSlice[string]{"failed"}, Verify: codec.NonNilSlice[string]{"doctor"}},
 		EvidenceRefs: codec.NonNilSlice[string]{makeObsID(1).String()},
 	}
-	extract.NormalizeProcedureDraft(&procDraft)
+	textguard.NormalizeProcedureDraft(&procDraft)
 	if !procDraft.ApplicabilityExpr.Equal(model.DefaultProcedureConstraintExpr(true)) ||
 		!procDraft.AvoidExpr.Equal(model.DefaultProcedureConstraintExpr(false)) ||
 		!procDraft.CompletionExpr.Equal(model.DefaultProcedureConstraintExpr(false)) {
@@ -673,7 +674,7 @@ func TestHybridRankingTop8AndZeroLexicalSemanticRecall(t *testing.T) {
 			Title:       id,
 			Text:        text,
 			CreatedAtUS: createdAt,
-			Features:    extract.FeatureSet(text),
+			Features:    textguard.FeatureSet(text),
 		}
 	}
 

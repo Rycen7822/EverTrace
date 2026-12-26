@@ -9,7 +9,6 @@ import (
 
 	"github.com/ncruces/go-sqlite3"
 
-	"evertrace/internal/codec"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
 )
@@ -55,28 +54,6 @@ type negativePairRev struct {
 	RightRev string
 }
 
-// proposalSuppressionKey identifies a rejected proposal's permanent
-// anti-reproposal suppression key: (fingerprint, source_cohort_hash, base_revision_id),
-// matching governance.ComputeSuppressionKey and extract.proposalSuppressionKey.
-type proposalSuppressionKey struct {
-	Fingerprint      [32]byte
-	SourceCohortHash [32]byte
-	HasBaseRevision  bool
-	BaseRevisionID   model.RevisionID
-}
-
-func computeProposalSuppressionKey(p model.RevisionProposal) proposalSuppressionKey {
-	k := proposalSuppressionKey{
-		Fingerprint:      p.Fingerprint,
-		SourceCohortHash: p.SourceCohortHash,
-	}
-	if p.BaseRevisionID != nil {
-		k.HasBaseRevision = true
-		k.BaseRevisionID = *p.BaseRevisionID
-	}
-	return k
-}
-
 // repoSnapshot holds the consistent read state loaded from unified evertrace.sqlite
 // before dropping the read transaction prior to LLM HTTP calls, and re-loaded inside
 // the final write transaction before atomic commit.
@@ -115,7 +92,7 @@ type repoSnapshot struct {
 	ProposalAudits       map[string]store.ProposalAudit
 	NegativePairs        map[string]negativePairRev
 	OpenProposalFPs      map[[32]byte]struct{} // Pending, Validating, or Deferred current proposal fingerprints
-	RejectedProposalKeys map[proposalSuppressionKey]struct{}
+	RejectedProposalKeys map[model.ProposalSuppressionKey]struct{}
 	AcceptedProposalFPs  map[[32]byte]struct{}
 }
 
@@ -386,7 +363,7 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 		ProposalAudits:       make(map[string]store.ProposalAudit),
 		NegativePairs:        make(map[string]negativePairRev),
 		OpenProposalFPs:      make(map[[32]byte]struct{}),
-		RejectedProposalKeys: make(map[proposalSuppressionKey]struct{}),
+		RejectedProposalKeys: make(map[model.ProposalSuppressionKey]struct{}),
 		AcceptedProposalFPs:  make(map[[32]byte]struct{}),
 	}
 
@@ -396,6 +373,7 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 	if err := loadBlockedScopesAndSessionsInto(conn, snap); err != nil {
 		return nil, err
 	}
+	snap.RepoDisplayName = store.RepositoryDisplayName(r, repoKey)
 
 	// 2. Last succeeded deep_dream_v1 run watermark & timestamp.
 	lastSeq, lastAt, err := repoLastSucceededRun(conn, repoKey)
@@ -416,7 +394,7 @@ func loadRepoSnapshot(ctx context.Context, r store.Reader, repoID model.Reposito
 	}
 
 	// 5. Load procedures & usage/negative telemetry for repo.
-	if err := loadProceduresInto(conn, repoKey, snap); err != nil {
+	if err := loadProceduresInto(r, repoKey, snap); err != nil {
 		return nil, err
 	}
 
@@ -503,7 +481,6 @@ func loadBlockedScopesAndSessionsInto(conn *sqlite3.Conn, snap *repoSnapshot) er
 		}
 		if rid == snap.RepoID {
 			snap.RepoKnown = true
-			snap.RepoDisplayName = repositoryDisplayName(rStmt.ColumnText(1))
 		}
 		if rStmt.ColumnInt64(2) != 0 || rStmt.ColumnInt64(3) != 0 {
 			snap.BlockedRepos[rid] = struct{}{}
@@ -737,7 +714,7 @@ func loadProposalsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
 			case model.ProposalStatusPending, model.ProposalStatusValidating, model.ProposalStatusDeferred:
 				snap.OpenProposalFPs[p.Fingerprint] = struct{}{}
 			case model.ProposalStatusRejected:
-				snap.RejectedProposalKeys[computeProposalSuppressionKey(p)] = struct{}{}
+				snap.RejectedProposalKeys[p.SuppressionKey()] = struct{}{}
 			case model.ProposalStatusAccepted:
 				snap.AcceptedProposalFPs[p.Fingerprint] = struct{}{}
 			}
@@ -772,117 +749,43 @@ func loadAtomsInto(conn *sqlite3.Conn, snap *repoSnapshot) error {
 	return stmt.Err()
 }
 
-func loadProcedureUsageSummaries(conn *sqlite3.Conn, procRevs map[model.RevisionID]model.ProcedurePublicationState) (map[model.RevisionID]*ProcedureUsageSummary, error) {
+func loadProcedureUsageSummaries(
+	r store.Reader,
+	procRevs map[model.RevisionID]model.ProcedurePublicationState,
+) (map[model.RevisionID]*ProcedureUsageSummary, error) {
 	if len(procRevs) == 0 {
 		return nil, nil
+	}
+	revIDs := make([]string, 0, len(procRevs))
+	for revID := range procRevs {
+		revIDs = append(revIDs, revID.String())
+	}
+	raw, err := store.LoadProcedureUsageSummaries(r, revIDs)
+	if err != nil {
+		return nil, err
 	}
 	summaries := make(map[model.RevisionID]*ProcedureUsageSummary, len(procRevs))
 	for revID, pub := range procRevs {
 		pubStr := string(pub)
-		summaries[revID] = &ProcedureUsageSummary{
-			PublicationState: &pubStr,
+		dst := &ProcedureUsageSummary{PublicationState: &pubStr}
+		if src := raw[revID.String()]; src != nil {
+			dst.RoutedCount = src.RoutedCount
+			dst.ExecutedCount = src.ExecutedCount
+			dst.PositiveCount = src.PositiveCount
+			dst.NegativePendingCount = src.NegativePendingCount
+			dst.NegativeUpheldCount = src.NegativeUpheldCount
+			dst.IneffectiveCount = src.IneffectiveCount
+			dst.HarmfulCount = src.HarmfulCount
+			dst.QuarantinedContexts = src.QuarantinedContexts
+			dst.LatestNegativeSeq = src.LatestNegativeSeq
 		}
-	}
-
-	// Aggregate procedure_usages (is_current = 1).
-	uStmt, _, err := conn.Prepare(`
-		SELECT procedure_revision_id, outcome_supported, payload_json
-		FROM procedure_usages
-		WHERE is_current = 1
-	`)
-	if err != nil {
-		return nil, err
-	}
-	for uStmt.Step() {
-		revID := model.RevisionID(uStmt.ColumnText(0))
-		sum, ok := summaries[revID]
-		if !ok {
-			continue
-		}
-		sum.RoutedCount++
-		if uStmt.ColumnText(1) == string(model.ProcTruthTrue) {
-			sum.PositiveCount++
-		}
-		var u struct {
-			Stage model.ProcedureUsageStage `json:"stage"`
-		}
-		if json.Unmarshal([]byte(uStmt.ColumnText(2)), &u) == nil {
-			if u.Stage.Rank() >= model.UsageStageAction.Rank() {
-				sum.ExecutedCount++
-			}
-		}
-	}
-	uErr := uStmt.Err()
-	uStmt.Close()
-	if uErr != nil {
-		return nil, uErr
-	}
-
-	// Aggregate procedure_negative_evidence.
-	quarantineKeys := make(map[model.RevisionID]map[string]struct{})
-	nStmt, _, err := conn.Prepare(`
-		SELECT procedure_revision_id, level, review_status, updated_seq, payload_json
-		FROM procedure_negative_evidence
-	`)
-	if err != nil {
-		return nil, err
-	}
-	for nStmt.Step() {
-		revID := model.RevisionID(nStmt.ColumnText(0))
-		sum, ok := summaries[revID]
-		if !ok {
-			continue
-		}
-		level := model.ProcedureNegativeLevel(nStmt.ColumnText(1))
-		reviewStatus := model.ProcedureNegativeReviewStatus(nStmt.ColumnText(2))
-		seq := nStmt.ColumnInt64(3)
-		switch reviewStatus {
-		case "", model.ProcNegReviewPending:
-			sum.NegativePendingCount++
-		case model.ProcNegReviewUpheld:
-			sum.NegativeUpheldCount++
-		case model.ProcNegReviewDismissed, model.ProcNegReviewSuperseded:
-			continue
-		default:
-			continue
-		}
-		if level == model.ProcNegativeIneffective {
-			sum.IneffectiveCount++
-		} else {
-			sum.HarmfulCount++
-		}
-		if seq > sum.LatestNegativeSeq {
-			sum.LatestNegativeSeq = seq
-		}
-		var neg struct {
-			AttributionBasis model.ProcedureAttributionBasis `json:"attribution_basis"`
-			LocalContext     *model.ProcedureLocalContext    `json:"local_context"`
-		}
-		if json.Unmarshal([]byte(nStmt.ColumnText(4)), &neg) == nil {
-			if neg.AttributionBasis == model.AttributionResolvedLocalized && neg.LocalContext != nil {
-				b, _ := codec.MarshalCanonical(neg.LocalContext)
-				if quarantineKeys[revID] == nil {
-					quarantineKeys[revID] = make(map[string]struct{})
-				}
-				quarantineKeys[revID][string(b)] = struct{}{}
-			}
-		}
-	}
-	nErr := nStmt.Err()
-	nStmt.Close()
-	if nErr != nil {
-		return nil, nErr
-	}
-
-	for revID, qset := range quarantineKeys {
-		if sum, ok := summaries[revID]; ok {
-			sum.QuarantinedContexts = uint32(len(qset))
-		}
+		summaries[revID] = dst
 	}
 	return summaries, nil
 }
 
-func loadProceduresInto(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) error {
+func loadProceduresInto(r store.Reader, repoKey string, snap *repoSnapshot) error {
+	conn := r.Conn()
 	stmt, _, err := conn.Prepare(`
 		SELECT is_current, repository_id, publication_state, updated_seq, payload_json
 		FROM procedures
@@ -935,7 +838,7 @@ func loadProceduresInto(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) 
 	for _, c := range activeCands {
 		activePubByRev[c.rev.RevisionID] = c.pub
 	}
-	summaries, err := loadProcedureUsageSummaries(conn, activePubByRev)
+	summaries, err := loadProcedureUsageSummaries(r, activePubByRev)
 	if err != nil {
 		return err
 	}
@@ -1595,64 +1498,7 @@ func isProcExfilBlocked(snap *repoSnapshot, pr model.ProcedureRevision) bool {
 	return areCitedRefsExfilBlocked(snap, procAllCitedRefs(pr))
 }
 
-// --- Persistence Row Conversion Helpers ---
-
-func proposalToStoreRow(snap *repoSnapshot, p model.RevisionProposal, isCurrent bool, occurredAtUS int64) (store.Proposal, error) {
-	raw, err := codec.MarshalCanonical(p)
-	if err != nil {
-		return store.Proposal{}, err
-	}
-	var targetID, baseRevID, accAuth, scopeKind, repoID, wtID, taskID *string
-	if p.TargetID != nil {
-		s := p.TargetID.String()
-		targetID = &s
-	}
-	if p.BaseRevisionID != nil {
-		s := p.BaseRevisionID.String()
-		baseRevID = &s
-	}
-	if p.Acceptance != nil {
-		s := string(p.Acceptance.AuthorityBasis.Kind)
-		accAuth = &s
-	}
-	if sc, ok := proposalResolvedScope(snap, p); ok {
-		sk := string(sc.Kind)
-		scopeKind = &sk
-		if sc.RepositoryID != "" {
-			s := sc.RepositoryID.String()
-			repoID = &s
-		}
-		if sc.WorktreeID != "" {
-			s := sc.WorktreeID.String()
-			wtID = &s
-		}
-		if sc.TaskID != "" {
-			s := sc.TaskID.String()
-			taskID = &s
-		}
-	}
-	return store.Proposal{
-		ProposalRevisionID:  p.ProposalRevisionID.String(),
-		ProposalID:          p.ProposalID.String(),
-		IsCurrent:           isCurrent,
-		TargetKind:          string(p.TargetKind),
-		TargetID:            targetID,
-		BaseRevisionID:      baseRevID,
-		Operation:           string(p.Operation),
-		Status:              string(p.Status),
-		CreatedBy:           string(p.CreatedBy),
-		AcceptanceAuthority: accAuth,
-		ReviewReason:        p.ReviewReason,
-		ScopeKind:           scopeKind,
-		RepositoryID:        repoID,
-		WorktreeID:          wtID,
-		TaskID:              taskID,
-		CreatedAtUS:         p.CreatedAtUS,
-		OccurredAtUS:        occurredAtUS,
-		IngestedAtUS:        occurredAtUS,
-		PayloadJSON:         string(raw),
-	}, nil
-}
+// --- Persistence Scope Helper ---
 
 func proposalResolvedScope(snap *repoSnapshot, p model.RevisionProposal) (model.Scope, bool) {
 	switch p.Payload.Kind {
@@ -1680,92 +1526,4 @@ func proposalResolvedScope(snap *repoSnapshot, p model.RevisionProposal) (model.
 		}
 	}
 	return model.Scope{}, false
-}
-
-func atomToStoreRow(a model.Atom, isCurrent bool, occurredAtUS int64) (store.Atom, error) {
-	raw, err := codec.MarshalCanonical(a)
-	if err != nil {
-		return store.Atom{}, err
-	}
-	var parentRev, repoID, wtID, taskID *string
-	if a.ParentRevisionID != nil {
-		s := a.ParentRevisionID.String()
-		parentRev = &s
-	}
-	if a.Scope.RepositoryID != "" {
-		s := a.Scope.RepositoryID.String()
-		repoID = &s
-	}
-	if a.Scope.WorktreeID != "" {
-		s := a.Scope.WorktreeID.String()
-		wtID = &s
-	}
-	if a.Scope.TaskID != "" {
-		s := a.Scope.TaskID.String()
-		taskID = &s
-	}
-	return store.Atom{
-		RevisionID:       a.RevisionID.String(),
-		AtomID:           a.AtomID.String(),
-		IsCurrent:        isCurrent,
-		ParentRevisionID: parentRev,
-		Kind:             string(a.Kind),
-		ScopeKind:        string(a.Scope.Kind),
-		RepositoryID:     repoID,
-		WorktreeID:       wtID,
-		TaskID:           taskID,
-		LifecycleStatus:  string(a.LifecycleStatus),
-		EpistemicStatus:  string(a.EpistemicStatus),
-		Authority:        string(a.Authority),
-		Subject:          a.Value.Subject,
-		Predicate:        a.Value.Predicate,
-		Text:             a.Value.Text,
-		CreatedAtUS:      a.CreatedAtUS,
-		OccurredAtUS:     occurredAtUS,
-		IngestedAtUS:     occurredAtUS,
-		PayloadJSON:      string(raw),
-	}, nil
-}
-
-func atomToSearchDoc(a model.Atom, occurredAtUS int64) store.SearchDoc {
-	var repoID, wtID, taskID *string
-	if a.Scope.RepositoryID != "" {
-		s := a.Scope.RepositoryID.String()
-		repoID = &s
-	}
-	if a.Scope.WorktreeID != "" {
-		s := a.Scope.WorktreeID.String()
-		wtID = &s
-	}
-	if a.Scope.TaskID != "" {
-		s := a.Scope.TaskID.String()
-		taskID = &s
-	}
-	revID := a.RevisionID.String()
-	atomID := a.AtomID.String()
-	objKind := "atom_revision"
-	cur := "current"
-	life := string(a.LifecycleStatus)
-	epi := string(a.EpistemicStatus)
-	auth := string(a.Authority)
-	return store.SearchDoc{
-		DocID:                 revID,
-		RowVariant:            "object",
-		CandidateID:           &revID,
-		SourceRef:             &atomID,
-		ObjectKind:            &objKind,
-		Currentness:           &cur,
-		Lifecycle:             &life,
-		Epistemic:             &epi,
-		Authority:             &auth,
-		InstructionAuthority:  string(model.InstructionAuthorityNone),
-		RepositoryID:          repoID,
-		WorktreeID:            wtID,
-		TaskID:                taskID,
-		EventTimeUS:           a.CreatedAtUS,
-		RecordedAtUS:          occurredAtUS,
-		TimeDomain:            "event_time",
-		RetrievalCompleteness: "complete",
-		Text:                  atomSearchText(a.Value),
-	}
 }

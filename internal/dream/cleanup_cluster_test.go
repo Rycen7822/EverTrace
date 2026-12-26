@@ -8,6 +8,7 @@ import (
 
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/pipeline/extract"
 )
 
 // TestStage1_ClusterMergeRefineRejectDefer_AndAntiThrashing verifies Union-Find
@@ -302,8 +303,8 @@ func TestStage1_UserProposalAbsoluteImmunity(t *testing.T) {
 	if _, ok := buildStatusTransition(pUserPending, model.ProposalStatusRejected, nil, "deep_dream_v1:test", h.clk.NowUS()); ok {
 		t.Fatal("buildStatusTransition must reject ProposalCreatedByUser")
 	}
-	if _, ok := buildPendingReconcileSuccessor(pUserPending, nil, []string{d1.SemanticDigestID.String()}, nil, h.clk.NowUS(), Kind); ok {
-		t.Fatal("buildPendingReconcileSuccessor must reject ProposalCreatedByUser")
+	if _, ok := extract.BuildPendingReconcileSuccessor(pUserPending, nil, []string{d1.SemanticDigestID.String()}, nil, h.clk.NowUS(), Kind); ok {
+		t.Fatal("BuildPendingReconcileSuccessor must reject ProposalCreatedByUser")
 	}
 }
 

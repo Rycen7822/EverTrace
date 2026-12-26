@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"maps"
 	"math"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -640,7 +639,7 @@ func ExecuteJob(
 		}
 
 		if ep.RepositoryInstanceID != nil {
-			repositoryName = loadRepositoryDisplayName(rx.Conn(), ep.RepositoryInstanceID.String())
+			repositoryName = store.RepositoryDisplayName(rx, ep.RepositoryInstanceID.String())
 		}
 		priorContext = CollectPriorContext(rx, cas, ep)
 
@@ -2339,26 +2338,6 @@ func loadSemanticDigestByID(conn *sqlite3.Conn, digestID string) *model.Semantic
 		return nil
 	}
 	return &d
-}
-
-func loadRepositoryDisplayName(conn *sqlite3.Conn, repoID string) *string {
-	rawPath, err := sqliteutil.QueryOne(conn, `SELECT current_path FROM repositories WHERE repository_id = ?`,
-		func(stmt *sqlite3.Stmt) (string, error) {
-			return stmt.ColumnText(0), nil
-		}, repoID)
-	if err != nil {
-		return nil
-	}
-	rawPath = strings.TrimRight(rawPath, `/\`)
-	if rawPath == "" {
-		return nil
-	}
-	base := filepath.Base(rawPath)
-	clean := SanitizeSingleLineText(base, 128)
-	if clean == "" || clean == "." || clean == "/" {
-		return nil
-	}
-	return &clean
 }
 
 func hasSucceededRunOrDigest(conn *sqlite3.Conn, episodeID string, toWatermark uint64, fingerprint [32]byte) (bool, error) {

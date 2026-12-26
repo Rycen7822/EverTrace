@@ -7,6 +7,7 @@ import (
 
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/textguard"
 )
 
 func digestToSummary(d model.SemanticDigest) llm.DeepDreamDigestSummary {
@@ -16,7 +17,7 @@ func digestToSummary(d model.SemanticDigest) llm.DeepDreamDigestSummary {
 	}
 	var approach *string
 	if d.Application.Approach != nil {
-		s := truncateUTF8(*d.Application.Approach, 800)
+		s := textguard.TruncateUTF8(*d.Application.Approach, 800)
 		approach = &s
 	}
 	var keyInsight *string
@@ -153,7 +154,7 @@ func collectGroundedDigestsAndSnippets(
 			continue
 		}
 		_, directlyCited := citedRefs[d.SemanticDigestID.String()]
-		sim := LexicalSimilarity(clusterFeatures, digestFeatureSet(d))
+		sim := textguard.LexicalSimilarity(clusterFeatures, digestFeatureSet(d))
 		if directlyCited || sim >= 0.12 {
 			ranked = append(ranked, rankedDigest{
 				cited:  directlyCited,
@@ -241,7 +242,7 @@ func collectGroundedDigestsAndSnippets(
 		if len(snippets) < MaxSnippetsPerPrompt {
 			snippets = append(snippets, llm.DeepDreamEvidenceSnippet{
 				ObservationID: obsRef,
-				Text:          truncateUTF8(text, MaxSnippetBytes),
+				Text:          textguard.TruncateUTF8(text, MaxSnippetBytes),
 			})
 		}
 	}

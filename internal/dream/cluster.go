@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"evertrace/internal/model"
+	"evertrace/internal/textguard"
 )
 
 type scopedTarget struct {
@@ -78,16 +79,16 @@ func proposalFeaturesAndKind(snap *repoSnapshot, p model.RevisionProposal) (stri
 		switch pl.Operation {
 		case model.ProposalOpCreate, model.ProposalOpReplace, model.ProposalOpMerge, model.ProposalOpReclassify:
 			if pl.Draft != nil {
-				return strings.ToLower(string(pl.Draft.Kind)), FeatureSet(atomSearchText(pl.Draft.Value))
+				return strings.ToLower(string(pl.Draft.Kind)), textguard.FeatureSet(textguard.AtomSearchText(pl.Draft.Value))
 			}
 		case model.ProposalOpDeprecate:
 			text := pl.Reason
 			if p.BaseRevisionID != nil {
 				if atom, ok := snap.AtomRevisions[*p.BaseRevisionID]; ok {
-					text = atomSearchText(atom.Value) + " " + pl.Reason
+					text = textguard.AtomSearchText(atom.Value) + " " + pl.Reason
 				}
 			}
-			return "deprecate", FeatureSet(text)
+			return "deprecate", textguard.FeatureSet(text)
 		case model.ProposalOpSplit:
 			return "split", nil
 		}
@@ -97,15 +98,15 @@ func proposalFeaturesAndKind(snap *repoSnapshot, p model.RevisionProposal) (stri
 		}
 		pl := p.Payload.Procedure
 		if pl.Draft != nil {
-			return strings.ToLower(string(pl.Draft.Kind)), FeatureSet(procedureSearchText(*pl.Draft))
+			return strings.ToLower(string(pl.Draft.Kind)), textguard.FeatureSet(textguard.ProcedureSearchText(*pl.Draft))
 		}
 		text := pl.Reason
 		if p.BaseRevisionID != nil {
 			if proc, ok := snap.AllProcRevisions[*p.BaseRevisionID]; ok {
-				text = procedureSearchText(proc.Draft) + " " + pl.Reason
+				text = textguard.ProcedureSearchText(proc.Draft) + " " + pl.Reason
 			}
 		}
-		return "deprecate", FeatureSet(text)
+		return "deprecate", textguard.FeatureSet(text)
 	}
 	return "", nil
 }
@@ -214,7 +215,7 @@ func buildPendingClusters(snap *repoSnapshot, maxClusters int) []pendingCluster 
 				if d.seq <= seq || slices.Contains(p.EvidenceRefs, d.id) {
 					continue
 				}
-				sim := LexicalSimilarity(features, d.feats)
+				sim := textguard.LexicalSimilarity(features, d.feats)
 				if sim >= DeferredRecurrenceDigestSimilarity {
 					matched = append(matched, matchedDigest{sim: sim, id: d.id})
 				}
@@ -274,7 +275,7 @@ func buildPendingClusters(snap *repoSnapshot, maxClusters int) []pendingCluster 
 			) {
 			return false
 		}
-		sim := LexicalSimilarity(a.Features, b.Features)
+		sim := textguard.LexicalSimilarity(a.Features, b.Features)
 		sharedRef := setsIntersect(a.Refs, b.Refs)
 		sameKind := a.KindLabel == b.KindLabel
 		return sim >= ClusterLexicalThreshold ||

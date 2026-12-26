@@ -3,90 +3,12 @@ package dream
 import (
 	"slices"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/textguard"
 )
-
-func isCJK(r rune) bool {
-	return (r >= 0x4E00 && r <= 0x9FFF) ||
-		(r >= 0x3400 && r <= 0x4DBF) ||
-		(r >= 0xF900 && r <= 0xFAFF) ||
-		(r >= 0x3040 && r <= 0x30FF) ||
-		(r >= 0xAC00 && r <= 0xD7AF)
-}
-
-// FeatureSet extracts lowercase ASCII [a-z0-9_-] tokens (len >= 2) and CJK
-// overlapping bigrams (unigram for len == 1), matching Rust reconcile.rs:feature_set.
-func FeatureSet(text string) map[string]struct{} {
-	out := make(map[string]struct{})
-	var asciiBuf strings.Builder
-	var cjkRun []rune
-
-	flushASCII := func() {
-		if asciiBuf.Len() >= 2 {
-			out[asciiBuf.String()] = struct{}{}
-		}
-		asciiBuf.Reset()
-	}
-	flushCJK := func() {
-		if len(cjkRun) == 1 {
-			out[string(cjkRun[0])] = struct{}{}
-		} else if len(cjkRun) >= 2 {
-			for i := 0; i+1 < len(cjkRun); i++ {
-				out[string([]rune{cjkRun[i], cjkRun[i+1]})] = struct{}{}
-			}
-		}
-		cjkRun = cjkRun[:0]
-	}
-
-	for _, r := range text {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
-			flushCJK()
-			if r >= 'A' && r <= 'Z' {
-				r = r - 'A' + 'a'
-			}
-			asciiBuf.WriteRune(r)
-		} else if isCJK(r) {
-			flushASCII()
-			cjkRun = append(cjkRun, r)
-		} else {
-			flushASCII()
-			flushCJK()
-		}
-	}
-	flushASCII()
-	flushCJK()
-	return out
-}
-
-// LexicalSimilarity computes 0.5*Jaccard + 0.5*OverlapCoefficient, matching Rust.
-func LexicalSimilarity(left, right map[string]struct{}) float64 {
-	if len(left) == 0 || len(right) == 0 {
-		return 0
-	}
-	small, big := left, right
-	if len(small) > len(big) {
-		small, big = big, small
-	}
-	inter := 0
-	for k := range small {
-		if _, ok := big[k]; ok {
-			inter++
-		}
-	}
-	if inter == 0 {
-		return 0
-	}
-	fInter := float64(inter)
-	union := float64(len(left)+len(right)) - fInter
-	minLen := float64(len(small))
-	return 0.5*(fInter/union) + 0.5*(fInter/minLen)
-}
 
 // groupIndices partitions items using Union-Find with path compression.
 func groupIndices[T any](items []T, edge func(a, b T) bool) [][]int {
@@ -132,58 +54,15 @@ func groupIndices[T any](items []T, edge func(a, b T) bool) [][]int {
 	return groups
 }
 
-func truncateUTF8(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	if maxBytes <= 0 {
-		return ""
-	}
-	end := maxBytes
-	for end > 0 && !utf8.RuneStart(s[end]) {
-		end--
-	}
-	return s[:end]
-}
-
-func sanitizeSingleLine(raw string, maxBytes int) string {
-	var cleaned strings.Builder
-	cleaned.Grow(len(raw))
-	for _, r := range raw {
-		if unicode.IsControl(r) {
-			cleaned.WriteByte(' ')
-		} else {
-			cleaned.WriteRune(r)
-		}
-	}
-	compact := strings.Join(strings.Fields(cleaned.String()), " ")
-	if len(compact) <= maxBytes {
-		return compact
-	}
-	return strings.TrimRightFunc(truncateUTF8(compact, maxBytes), unicode.IsSpace)
-}
-
 func formatReviewReason(shortReason *string) string {
 	if shortReason == nil {
 		return Kind
 	}
-	clean := sanitizeSingleLine(*shortReason, 120)
+	clean := textguard.SanitizeSingleLine(*shortReason, 120)
 	if clean == "" {
 		return Kind
 	}
 	return Kind + ":" + clean
-}
-
-func atomSearchText(v model.AtomValue) string {
-	obj := ""
-	if v.Object != nil {
-		obj = *v.Object
-	}
-	return v.Subject + " " + v.Predicate + " " + obj + " " + v.Text
-}
-
-func procedureSearchText(d model.ProcedureDraft) string {
-	return d.Title + " " + d.Summary + " " + strings.Join(d.Actions.Stages, " ") + " " + strings.Join(d.Pitfalls, " ")
 }
 
 func digestFeatureSet(d model.SemanticDigest) map[string]struct{} {
@@ -195,7 +74,7 @@ func digestFeatureSet(d model.SemanticDigest) map[string]struct{} {
 	if d.Application.Approach != nil {
 		sb.WriteString(*d.Application.Approach)
 	}
-	return FeatureSet(sb.String())
+	return textguard.FeatureSet(sb.String())
 }
 
 func mergeBoundedRefs(existing, added []string, capLen int) codec.NonNilSlice[string] {
@@ -254,93 +133,12 @@ func sortedUniqueRevisions(revs []model.RevisionID) codec.NonNilSlice[model.Revi
 	return codec.NonNilSlice[model.RevisionID](cp)
 }
 
-func normalizeAtomValue(v *model.AtomValue) {
-	v.Text = sanitizeSingleLine(v.Text, model.MaxAtomValueTextBytes)
-	v.Subject = sanitizeSingleLine(v.Subject, model.MaxAtomShortTextBytes)
-	v.Predicate = sanitizeSingleLine(v.Predicate, model.MaxAtomShortTextBytes)
-	if v.Object != nil {
-		clean := sanitizeSingleLine(*v.Object, model.MaxAtomShortTextBytes)
-		if clean == "" {
-			v.Object = nil
-		} else {
-			v.Object = &clean
-		}
-	}
-	kept := make(codec.NonNilSlice[model.SemanticQualifier], 0, len(v.Qualifiers))
-	for _, q := range v.Qualifiers {
-		q.Name = sanitizeSingleLine(q.Name, model.MaxAtomShortTextBytes)
-		q.Value = sanitizeSingleLine(q.Value, model.MaxAtomShortTextBytes)
-		if q.Name != "" && q.Value != "" {
-			kept = append(kept, q)
-		}
-	}
-	slices.SortFunc(kept, func(a, b model.SemanticQualifier) int { return a.Compare(b) })
-	kept = slices.Compact(kept)
-	if len(kept) > model.MaxAtomQualifiers {
-		kept = kept[:model.MaxAtomQualifiers]
-	}
-	v.Qualifiers = kept
-	if v.CriticalRevisionRefs == nil {
-		v.CriticalRevisionRefs = codec.NonNilSlice[model.RevisionID]{}
-	}
-}
-
-func normalizeTextList(items []string, maxBytes int) codec.NonNilSlice[string] {
-	out := make(codec.NonNilSlice[string], 0, len(items))
-	for _, item := range items {
-		clean := sanitizeSingleLine(item, maxBytes)
-		if clean != "" {
-			out = append(out, clean)
-		}
-	}
-	if len(out) > model.MaxProcedureItems {
-		out = out[:model.MaxProcedureItems]
-	}
-	return out
-}
-
-func normalizeProcedureDraft(d *model.ProcedureDraft) {
-	d.Title = sanitizeSingleLine(d.Title, model.MaxProcedureTextBytes)
-	d.Summary = sanitizeSingleLine(d.Summary, model.MaxProcedureTextBytes)
-	d.When.Stage = sanitizeSingleLine(d.When.Stage, model.MaxProcedureTextBytes)
-	d.When.Goals = normalizeTextList(d.When.Goals, model.MaxProcedureTextBytes)
-	d.When.Targets = normalizeTextList(d.When.Targets, model.MaxProcedureTextBytes)
-	d.When.Signals = normalizeTextList(d.When.Signals, model.MaxProcedureTextBytes)
-	d.When.Requires = normalizeTextList(d.When.Requires, model.MaxProcedureTextBytes)
-	d.When.Excludes = normalizeTextList(d.When.Excludes, model.MaxProcedureTextBytes)
-	d.Actions.Stages = normalizeTextList(d.Actions.Stages, model.MaxProcedureTextBytes)
-	d.Actions.Avoid = normalizeTextList(d.Actions.Avoid, model.MaxProcedureTextBytes)
-	keptBranches := make(codec.NonNilSlice[model.ProcedureBranch], 0, len(d.Actions.Branches))
-	for _, br := range d.Actions.Branches {
-		br.Label = sanitizeSingleLine(br.Label, model.MaxProcedureTextBytes)
-		br.Stages = normalizeTextList(br.Stages, model.MaxProcedureTextBytes)
-		br.Condition = model.SanitizeLLMProcedureConstraint(br.Condition, true)
-		if br.Label != "" && len(br.Stages) > 0 {
-			keptBranches = append(keptBranches, br)
-		}
-	}
-	if len(keptBranches) > model.MaxProcedureItems {
-		keptBranches = keptBranches[:model.MaxProcedureItems]
-	}
-	d.Actions.Branches = keptBranches
-	d.Done.Success = normalizeTextList(d.Done.Success, model.MaxProcedureTextBytes)
-	d.Done.Abort = normalizeTextList(d.Done.Abort, model.MaxProcedureTextBytes)
-	d.Done.Verify = normalizeTextList(d.Done.Verify, model.MaxProcedureTextBytes)
-	d.Pitfalls = normalizeTextList(d.Pitfalls, model.MaxProcedureTextBytes)
-	d.ApplicabilityExpr = model.SanitizeLLMProcedureConstraint(d.ApplicabilityExpr, true)
-	d.AvoidExpr = model.SanitizeLLMProcedureConstraint(d.AvoidExpr, false)
-	d.CompletionExpr = model.SanitizeLLMProcedureConstraint(d.CompletionExpr, false)
-	if d.SupportRevisionRefs == nil {
-		d.SupportRevisionRefs = codec.NonNilSlice[model.RevisionID]{}
-	}
-}
-
 func buildRefinedAtomDraft(base model.AtomDraft, refined llm.DeepDreamRefinedAtom, mergedEvidenceRefs codec.NonNilSlice[string]) (model.AtomDraft, bool) {
 	if base.Kind.IsNormative() && !refined.AtomKind.IsNormative() {
 		return model.AtomDraft{}, false
 	}
 	val := refined.Value.ToModelAtomValue()
-	normalizeAtomValue(&val)
+	textguard.NormalizeAtomValue(&val)
 	if !textguard.ValidateAtomValueQuality(val) {
 		return model.AtomDraft{}, false
 	}
@@ -389,7 +187,7 @@ func buildRefinedProcedureDraft(base model.ProcedureDraft, refined llm.ProviderP
 		EvidenceRefs:        mergedEvidenceRefs,
 		SupportRevisionRefs: slices.Clone(base.SupportRevisionRefs),
 	}
-	normalizeProcedureDraft(&draft)
+	textguard.NormalizeProcedureDraft(&draft)
 	if !textguard.ValidateProcedureContentQuality(draft) {
 		return model.ProcedureDraft{}, false
 	}
@@ -444,9 +242,9 @@ func DeepDreamAtomConflicts(draft model.AtomDraft, existing model.Atom) bool {
 	if existing.LifecycleStatus == model.AtomLifecycleActive &&
 		existing.Kind.IsNormative() &&
 		(existing.Scope.Contains(draft.Scope) || draft.Scope.Contains(existing.Scope)) {
-		draftFeats := FeatureSet(atomSearchText(draft.Value))
-		existingFeats := FeatureSet(atomSearchText(existing.Value))
-		return LexicalSimilarity(draftFeats, existingFeats) >= NormativeConflictLexicalThreshold
+		draftFeats := textguard.FeatureSet(textguard.AtomSearchText(draft.Value))
+		existingFeats := textguard.FeatureSet(textguard.AtomSearchText(existing.Value))
+		return textguard.LexicalSimilarity(draftFeats, existingFeats) >= NormativeConflictLexicalThreshold
 	}
 	return false
 }
@@ -496,26 +294,6 @@ func pushNegativePairs[T any](
 			}
 		}
 	}
-}
-
-func repositoryDisplayName(currentPath string) *string {
-	trimmed := strings.TrimRight(currentPath, "/\\")
-	if trimmed == "" {
-		return nil
-	}
-	parts := strings.FieldsFunc(trimmed, func(r rune) bool { return r == '/' || r == '\\' })
-	base := trimmed
-	for i := len(parts) - 1; i >= 0; i-- {
-		if parts[i] != "" {
-			base = parts[i]
-			break
-		}
-	}
-	clean := sanitizeSingleLine(base, 128)
-	if clean == "" {
-		return nil
-	}
-	return &clean
 }
 
 func scopeRepoAndWorktree(scope model.Scope) (model.RepositoryID, *model.WorktreeID, bool) {

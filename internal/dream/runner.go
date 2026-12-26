@@ -75,7 +75,7 @@ func (s *Service) ExecuteWithOptions(
 	)
 
 	err = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		cur, err := isCurrentInConn(rx.Conn(), job)
+		cur, err := isCurrentInReader(rx, job)
 		if err != nil {
 			return err
 		}
@@ -269,7 +269,7 @@ func (s *Service) ExecuteWithOptions(
 		if !leaseOK {
 			return ErrLeaseExpired
 		}
-		cur, err := isCurrentInConn(tx.Conn(), job)
+		cur, err := isCurrentInReader(tx, job)
 		if err != nil {
 			return err
 		}
@@ -326,7 +326,11 @@ func (s *Service) ExecuteWithOptions(
 				if m.Proposal == nil {
 					continue
 				}
-				row, err := proposalToStoreRow(freshSnap, *m.Proposal, true, commitAtUS)
+				var fallback *model.Scope
+				if sc, ok := proposalResolvedScope(freshSnap, *m.Proposal); ok {
+					fallback = &sc
+				}
+				row, err := store.ProposalRowFromModel(*m.Proposal, fallback, true, commitAtUS)
 				if err != nil {
 					return err
 				}
@@ -337,14 +341,14 @@ func (s *Service) ExecuteWithOptions(
 				if m.Atom == nil {
 					continue
 				}
-				row, err := atomToStoreRow(*m.Atom, true, commitAtUS)
+				row, err := store.AtomRowFromModel(*m.Atom, true, commitAtUS)
 				if err != nil {
 					return err
 				}
 				if err := tx.UpsertAtom(row); err != nil {
 					return err
 				}
-				if _, err := tx.UpsertSearchDoc(atomToSearchDoc(*m.Atom, commitAtUS)); err != nil {
+				if _, err := tx.UpsertSearchDoc(store.AtomSearchDocFromModel(*m.Atom, commitAtUS)); err != nil {
 					return err
 				}
 				for _, obsID := range m.Atom.SourceObservationRefs {

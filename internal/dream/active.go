@@ -48,13 +48,13 @@ func newActiveRunState() *activeRunState {
 func atomsOverlap(a model.Atom, fa map[string]struct{}, b model.Atom, fb map[string]struct{}) bool {
 	return a.Kind == b.Kind &&
 		(a.Scope.Contains(b.Scope) || b.Scope.Contains(a.Scope)) &&
-		LexicalSimilarity(fa, fb) >= ActiveAtomSimilarity
+		textguard.LexicalSimilarity(fa, fb) >= ActiveAtomSimilarity
 }
 
 func procsOverlap(a model.ProcedureRevision, fa map[string]struct{}, b model.ProcedureRevision, fb map[string]struct{}) bool {
 	return a.Draft.Kind == b.Draft.Kind &&
 		(a.Draft.Scope.Contains(b.Draft.Scope) || b.Draft.Scope.Contains(a.Draft.Scope)) &&
-		LexicalSimilarity(fa, fb) >= ActiveProcSimilarity
+		textguard.LexicalSimilarity(fa, fb) >= ActiveProcSimilarity
 }
 
 type activeAtomEntry struct {
@@ -126,7 +126,7 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 		activeAtoms = append(activeAtoms, activeAtomEntry{
 			atom:  atom,
 			seq:   snap.AtomSeqs[atom.RevisionID],
-			feats: FeatureSet(atomSearchText(atom.Value)),
+			feats: textguard.FeatureSet(textguard.AtomSearchText(atom.Value)),
 		})
 	}
 	sort.Slice(activeAtoms, func(i, j int) bool {
@@ -154,7 +154,7 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 		activeProcList = append(activeProcList, activeProcEntry{
 			proc:  active.Revision,
 			seq:   active.Seq,
-			feats: FeatureSet(procedureSearchText(active.Revision.Draft)),
+			feats: textguard.FeatureSet(textguard.ProcedureSearchText(active.Revision.Draft)),
 		})
 	}
 	sort.Slice(activeProcList, func(i, j int) bool {
@@ -288,7 +288,7 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 				continue
 			}
 			for _, d := range newDigests {
-				if LexicalSimilarity(entry.feats, d.feats) >= StaleDigestSimilarity {
+				if textguard.LexicalSimilarity(entry.feats, d.feats) >= StaleDigestSimilarity {
 					staleProcs = append(staleProcs, entry.proc)
 					break
 				}
@@ -319,7 +319,7 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 				continue
 			}
 			for _, d := range newDigests {
-				if LexicalSimilarity(entry.feats, d.feats) >= StaleDigestSimilarity {
+				if textguard.LexicalSimilarity(entry.feats, d.feats) >= StaleDigestSimilarity {
 					staleAtoms = append(staleAtoms, entry.atom)
 					break
 				}
@@ -362,7 +362,7 @@ func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCa
 		targetKind = "atom"
 		items = make([]llm.DeepDreamActiveAssetItem, len(cluster.Atoms))
 		for i, atom := range cluster.Atoms {
-			for k := range FeatureSet(atomSearchText(atom.Value)) {
+			for k := range textguard.FeatureSet(textguard.AtomSearchText(atom.Value)) {
 				clusterFeatures[k] = struct{}{}
 			}
 			for _, r := range atomAllCitedRefs(atom) {
@@ -386,7 +386,7 @@ func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCa
 		targetKind = "procedure"
 		items = make([]llm.DeepDreamActiveAssetItem, len(cluster.Procedures))
 		for i, proc := range cluster.Procedures {
-			for k := range FeatureSet(procedureSearchText(proc.Draft)) {
+			for k := range textguard.FeatureSet(textguard.ProcedureSearchText(proc.Draft)) {
 				clusterFeatures[k] = struct{}{}
 			}
 			for _, r := range proc.Draft.EvidenceRefs {
@@ -558,7 +558,7 @@ func validatedDeprecateReason(op llm.DeepDreamActiveOp, citedTimeUS, liveCreated
 	if op.Reason == nil {
 		return "", false
 	}
-	clean := sanitizeSingleLine(*op.Reason, 1024)
+	clean := textguard.SanitizeSingleLine(*op.Reason, 1024)
 	if clean == "" {
 		return "", false
 	}
@@ -605,7 +605,7 @@ func (ctx *activeApplyCtx) emitActiveProposal(
 	if err := prop.Validate(); err != nil {
 		return false
 	}
-	if _, rejected := ctx.Snap.RejectedProposalKeys[computeProposalSuppressionKey(prop)]; rejected {
+	if _, rejected := ctx.Snap.RejectedProposalKeys[prop.SuppressionKey()]; rejected {
 		return false
 	}
 	if _, accepted := ctx.Snap.AcceptedProposalFPs[prop.Fingerprint]; accepted {
@@ -867,7 +867,7 @@ func applyActiveAtomOps(
 			if live, ok := ctx.Snap.Atoms[a.AtomID]; ok && live.RevisionID == a.RevisionID {
 				untouched = append(untouched, untouchedAtom{
 					atom:  a,
-					feats: FeatureSet(atomSearchText(a.Value)),
+					feats: textguard.FeatureSet(textguard.AtomSearchText(a.Value)),
 				})
 			}
 		}
@@ -1108,7 +1108,7 @@ func applyActiveProcedureOps(
 			if liveEntry, ok := ctx.Snap.ActiveProcs[p.ProcedureID]; ok && liveEntry.Revision.RevisionID == p.RevisionID {
 				untouched = append(untouched, untouchedProc{
 					proc:  p,
-					feats: FeatureSet(procedureSearchText(p.Draft)),
+					feats: textguard.FeatureSet(textguard.ProcedureSearchText(p.Draft)),
 				})
 			}
 		}

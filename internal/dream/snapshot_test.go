@@ -345,7 +345,7 @@ func TestProposalSuppressionKeyMatchesGovernance(t *testing.T) {
 		{"diff_cohort_hash", pBaseA, pDiffCH},
 	}
 	for _, tc := range pairs {
-		dreamEq := computeProposalSuppressionKey(tc.a) == computeProposalSuppressionKey(tc.b)
+		dreamEq := tc.a.SuppressionKey() == tc.b.SuppressionKey()
 		govEq := governance.ComputeSuppressionKey(tc.a).Equal(governance.ComputeSuppressionKey(tc.b))
 		if dreamEq != govEq {
 			t.Fatalf("%s: dreamEq=%v != govEq=%v", tc.name, dreamEq, govEq)

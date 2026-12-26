@@ -351,9 +351,9 @@ func TestStage2_ActiveMerge_LossyNoNegativePairPollution_AndDormantSkip(t *testi
 	a2Next.ParentRevisionID = &parent
 	a2Next.RevisionID = model.NewRevisionID()
 	a2Next.Value.Text = "Rate limiter configures refill rate 40 requests per second in limiter.go."
-	row, err := atomToStoreRow(a2Next, true, h.clk.NowUS())
+	row, err := store.AtomRowFromModel(a2Next, true, h.clk.NowUS())
 	if err != nil {
-		t.Fatalf("atomToStoreRow: %v", err)
+		t.Fatalf("AtomRowFromModel: %v", err)
 	}
 	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertAtom(row)

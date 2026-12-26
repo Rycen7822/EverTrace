@@ -7,12 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"path"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
@@ -20,6 +17,7 @@ import (
 	"evertrace/internal/model"
 	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
+	"evertrace/internal/textguard"
 	"evertrace/internal/vector"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -201,138 +199,6 @@ func CheckRefsChunked(ctx context.Context, refs []string, admit RefsAdmissionFun
 	return nil
 }
 
-// SanitizeSingleLine replaces control runes with spaces, collapses whitespace,
-// and truncates UTF-8 safely to <= maxBytes.
-func SanitizeSingleLine(raw string, maxBytes int) string {
-	if maxBytes <= 0 || raw == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(raw))
-	for _, r := range raw {
-		if unicode.IsControl(r) {
-			b.WriteByte(' ')
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	compact := strings.Join(strings.Fields(b.String()), " ")
-	if len(compact) <= maxBytes {
-		return compact
-	}
-	end := floorUTF8Boundary(compact, maxBytes)
-	return strings.TrimRightFunc(compact[:end], unicode.IsSpace)
-}
-
-func floorUTF8Boundary(s string, maxBytes int) int {
-	if maxBytes >= len(s) {
-		return len(s)
-	}
-	if maxBytes <= 0 {
-		return 0
-	}
-	i := maxBytes
-	for i > 0 && !utf8.RuneStart(s[i]) {
-		i--
-	}
-	return i
-}
-
-// NormalizeAtomValue sanitizes single-line fields and sorts/dedups qualifiers.
-func NormalizeAtomValue(v *model.AtomValue) {
-	v.Text = SanitizeSingleLine(v.Text, model.MaxAtomValueTextBytes)
-	v.Subject = SanitizeSingleLine(v.Subject, model.MaxAtomShortTextBytes)
-	v.Predicate = SanitizeSingleLine(v.Predicate, model.MaxAtomShortTextBytes)
-	if v.Object != nil {
-		clean := SanitizeSingleLine(*v.Object, model.MaxAtomShortTextBytes)
-		if clean == "" {
-			v.Object = nil
-		} else {
-			v.Object = &clean
-		}
-	}
-	quals := make(codec.NonNilSlice[model.SemanticQualifier], 0, len(v.Qualifiers))
-	for _, q := range v.Qualifiers {
-		name := SanitizeSingleLine(q.Name, model.MaxAtomShortTextBytes)
-		val := SanitizeSingleLine(q.Value, model.MaxAtomShortTextBytes)
-		if name != "" && val != "" {
-			quals = append(quals, model.SemanticQualifier{Name: name, Value: val})
-		}
-	}
-	slices.SortFunc(quals, func(a, b model.SemanticQualifier) int { return a.Compare(b) })
-	quals = slices.Compact(quals)
-	if len(quals) > model.MaxAtomQualifiers {
-		quals = quals[:model.MaxAtomQualifiers]
-	}
-	v.Qualifiers = quals
-	if v.CriticalRevisionRefs == nil {
-		v.CriticalRevisionRefs = codec.NonNilSlice[model.RevisionID]{}
-	}
-}
-
-func normalizeTextList(items []string, maxBytes int) codec.NonNilSlice[string] {
-	out := make(codec.NonNilSlice[string], 0, len(items))
-	for _, item := range items {
-		clean := SanitizeSingleLine(item, maxBytes)
-		if clean != "" {
-			out = append(out, clean)
-		}
-		if len(out) >= model.MaxProcedureItems {
-			break
-		}
-	}
-	return out
-}
-
-// NormalizeProcedureDraft sanitizes all procedure text fields, branches, and
-// enforces the closed LLM constraint IR whitelist ({phase_kind, verifier_state, revision_active}).
-func NormalizeProcedureDraft(draft *model.ProcedureDraft) {
-	draft.Title = SanitizeSingleLine(draft.Title, model.MaxProcedureTextBytes)
-	draft.Summary = SanitizeSingleLine(draft.Summary, model.MaxProcedureTextBytes)
-	draft.When.Stage = SanitizeSingleLine(draft.When.Stage, model.MaxProcedureTextBytes)
-	draft.When.Goals = normalizeTextList(draft.When.Goals, model.MaxProcedureTextBytes)
-	draft.When.Targets = normalizeTextList(draft.When.Targets, model.MaxProcedureTextBytes)
-	draft.When.Signals = normalizeTextList(draft.When.Signals, model.MaxProcedureTextBytes)
-	draft.When.Requires = normalizeTextList(draft.When.Requires, model.MaxProcedureTextBytes)
-	draft.When.Excludes = normalizeTextList(draft.When.Excludes, model.MaxProcedureTextBytes)
-	draft.Actions.Stages = normalizeTextList(draft.Actions.Stages, model.MaxProcedureTextBytes)
-	draft.Actions.Avoid = normalizeTextList(draft.Actions.Avoid, model.MaxProcedureTextBytes)
-
-	branches := make(codec.NonNilSlice[model.ProcedureBranch], 0, len(draft.Actions.Branches))
-	for _, b := range draft.Actions.Branches {
-		label := SanitizeSingleLine(b.Label, model.MaxProcedureTextBytes)
-		stages := normalizeTextList(b.Stages, model.MaxProcedureTextBytes)
-		if label == "" || len(stages) == 0 {
-			continue
-		}
-		branches = append(branches, model.ProcedureBranch{
-			Label:     label,
-			Condition: model.SanitizeLLMProcedureConstraint(b.Condition, true),
-			Stages:    stages,
-		})
-		if len(branches) >= model.MaxProcedureItems {
-			break
-		}
-	}
-	draft.Actions.Branches = branches
-
-	draft.Done.Success = normalizeTextList(draft.Done.Success, model.MaxProcedureTextBytes)
-	draft.Done.Abort = normalizeTextList(draft.Done.Abort, model.MaxProcedureTextBytes)
-	draft.Done.Verify = normalizeTextList(draft.Done.Verify, model.MaxProcedureTextBytes)
-	draft.Pitfalls = normalizeTextList(draft.Pitfalls, model.MaxProcedureTextBytes)
-
-	draft.ApplicabilityExpr = model.SanitizeLLMProcedureConstraint(draft.ApplicabilityExpr, true)
-	draft.AvoidExpr = model.SanitizeLLMProcedureConstraint(draft.AvoidExpr, false)
-	draft.CompletionExpr = model.SanitizeLLMProcedureConstraint(draft.CompletionExpr, false)
-
-	if draft.EvidenceRefs == nil {
-		draft.EvidenceRefs = codec.NonNilSlice[string]{}
-	}
-	if draft.SupportRevisionRefs == nil {
-		draft.SupportRevisionRefs = codec.NonNilSlice[model.RevisionID]{}
-	}
-}
-
 // BuildExtractedAtomDraft normalizes, sanitizes applicability IR, and validates an LLM atom draft.
 func BuildExtractedAtomDraft(
 	atom llm.ProviderExtractedAtom,
@@ -341,7 +207,7 @@ func BuildExtractedAtomDraft(
 	occurredAtUS int64,
 ) (model.AtomDraft, bool) {
 	val := atom.Value.ToModelAtomValue()
-	NormalizeAtomValue(&val)
+	textguard.NormalizeAtomValue(&val)
 	appExpr := model.SanitizeLLMApplicability(atom.ApplicabilityExpr)
 
 	epistemic := model.EpistemicUnverified
@@ -414,7 +280,7 @@ func PrepareSingleHopDrafts(digest model.SemanticDigest) []PreparedDraft {
 			continue
 		}
 		sourceRefs := SelectSupportingRefs(digest, cand.AtomPayload.Draft.EvidenceRefs)
-		normalized := CloneAtomDraft(*cand.AtomPayload.Draft)
+		normalized := cand.AtomPayload.Draft.Clone()
 		normalized.EvidenceRefs = codec.NonNilSlice[string](slices.Clone(sourceRefs))
 		if err := normalized.ValidateUnprivileged(); err != nil {
 			continue
@@ -425,38 +291,6 @@ func PrepareSingleHopDrafts(digest model.SemanticDigest) []PreparedDraft {
 		})
 	}
 	return prepared
-}
-
-// RepositoryDisplayName resolves a sanitized single-line display name (path basename)
-// for repoID from the repositories table.
-func RepositoryDisplayName(r store.Reader, repoID model.RepositoryID) *string {
-	rawPath, err := sqliteutil.QueryOne(r.Conn(),
-		`SELECT current_path FROM repositories
-		 WHERE repository_id = ?
-		   AND user_disabled = 0
-		   AND trust_revoked = 0
-		   AND NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = repositories.repository_id)`,
-		func(stmt *sqlite3.Stmt) (string, error) { return stmt.ColumnText(0), nil },
-		repoID.String(),
-	)
-	if err != nil {
-		return nil
-	}
-	trimmed := strings.TrimRight(rawPath, `/\`)
-	if trimmed == "" {
-		return nil
-	}
-	// Normalize Windows separators for basename extraction too.
-	norm := strings.ReplaceAll(trimmed, `\`, `/`)
-	base := path.Base(norm)
-	if base == "." || base == "/" {
-		base = trimmed
-	}
-	clean := SanitizeSingleLine(base, 128)
-	if clean == "" {
-		return nil
-	}
-	return &clean
 }
 
 // EpisodeEventTimeUS returns the maximum source_records.event_time_us across obs: refs
@@ -698,7 +532,7 @@ func (s *Service) Execute(
 		}
 		episodeTimeUS = EpisodeEventTimeUS(rx, digest, occurredAtUS)
 		if episode.RepositoryInstanceID != nil {
-			repositoryName = RepositoryDisplayName(rx, *episode.RepositoryInstanceID)
+			repositoryName = store.RepositoryDisplayName(rx, episode.RepositoryInstanceID.String())
 		}
 		return nil
 	}); err != nil {

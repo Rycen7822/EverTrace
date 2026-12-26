@@ -665,9 +665,9 @@ func (h *dreamHarness) seedAtomReplaceProposal(
 
 func (h *dreamHarness) upsertProposal(p model.RevisionProposal) {
 	h.t.Helper()
-	row, err := proposalToStoreRow(nil, p, true, p.CreatedAtUS)
+	row, err := store.ProposalRowFromModel(p, nil, true, p.CreatedAtUS)
 	if err != nil {
-		h.t.Fatalf("proposalToStoreRow: %v", err)
+		h.t.Fatalf("ProposalRowFromModel: %v", err)
 	}
 	err = h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertProposal(row)
@@ -700,9 +700,9 @@ func (h *dreamHarness) seedActiveAtom(draft model.AtomDraft, authority model.Ato
 		ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
 		CreatedAtUS:             createdAtUS,
 	}
-	row, err := atomToStoreRow(atom, true, createdAtUS)
+	row, err := store.AtomRowFromModel(atom, true, createdAtUS)
 	if err != nil {
-		h.t.Fatalf("atomToStoreRow: %v", err)
+		h.t.Fatalf("AtomRowFromModel: %v", err)
 	}
 	err = h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertAtom(row)

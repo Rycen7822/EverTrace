@@ -75,7 +75,10 @@ func JobBudget(cfg config.Config, maxWall time.Duration) (llm.JobBudget, error) 
 	}, nil
 }
 
-func collectAllRepoActivity(conn *sqlite3.Conn) (map[model.RepositoryID]*repoActivity, map[model.RepositoryID]struct{}, map[model.RepositoryID]struct{}, error) {
+func collectAllRepoActivity(
+	r store.Reader,
+) (map[model.RepositoryID]*repoActivity, map[model.RepositoryID]struct{}, map[model.RepositoryID]struct{}, error) {
+	conn := r.Conn()
 	activity := make(map[model.RepositoryID]*repoActivity)
 	known := make(map[model.RepositoryID]struct{})
 	blockedDB := make(map[model.RepositoryID]struct{})
@@ -216,7 +219,7 @@ func collectAllRepoActivity(conn *sqlite3.Conn) (map[model.RepositoryID]*repoAct
 			activePubByRev[pr.rev.RevisionID] = pr.pub
 		}
 	}
-	usageSummaries, err := loadProcedureUsageSummaries(conn, activePubByRev)
+	usageSummaries, err := loadProcedureUsageSummaries(r, activePubByRev)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -397,7 +400,7 @@ func (s *Service) PlanScheduled(
 
 	err = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var loadErr error
-		activity, _, blockedDB, loadErr = collectAllRepoActivity(rx.Conn())
+		activity, _, blockedDB, loadErr = collectAllRepoActivity(rx)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -521,7 +524,7 @@ func (s *Service) PlanManual(
 	activeByRepo := make(map[model.RepositoryID]bool)
 
 	err = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		activity, known, blocked, err := collectAllRepoActivity(rx.Conn())
+		activity, known, blocked, err := collectAllRepoActivity(rx)
 		if err != nil {
 			return err
 		}
@@ -676,7 +679,8 @@ func (s *Service) TriggerManual(
 	return outcome, nil
 }
 
-func isCurrentInConn(conn *sqlite3.Conn, job store.Job) (bool, error) {
+func isCurrentInReader(r store.Reader, job store.Job) (bool, error) {
+	conn := r.Conn()
 	if job.Kind != Kind || job.AlgorithmRevision != Kind {
 		return false, nil
 	}
@@ -691,7 +695,7 @@ func isCurrentInConn(conn *sqlite3.Conn, job store.Job) (bool, error) {
 	if purged {
 		return false, nil
 	}
-	activity, known, blockedDB, err := collectAllRepoActivity(conn)
+	activity, known, blockedDB, err := collectAllRepoActivity(r)
 	if err != nil {
 		return false, err
 	}
@@ -716,7 +720,7 @@ func isCurrentInConn(conn *sqlite3.Conn, job store.Job) (bool, error) {
 // IsCurrentTx reports whether a queued or leased deep_dream_v1 job is still
 // valid against the given store.Reader without opening a nested transaction.
 func IsCurrentTx(r store.Reader, job store.Job) (bool, error) {
-	return isCurrentInConn(r.Conn(), job)
+	return isCurrentInReader(r, job)
 }
 
 // IsCurrent reports whether a queued or leased deep_dream_v1 job is still valid
@@ -725,7 +729,7 @@ func (s *Service) IsCurrent(ctx context.Context, job store.Job) (bool, error) {
 	var current bool
 	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		current, err = isCurrentInConn(rx.Conn(), job)
+		current, err = isCurrentInReader(rx, job)
 		return err
 	})
 	return current, err
@@ -741,7 +745,7 @@ func (s *Service) TargetRepositoryAndRefs(ctx context.Context, job store.Job) (m
 	var obsRefs []string
 	var ok bool
 	err = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		cur, err := isCurrentInConn(rx.Conn(), job)
+		cur, err := isCurrentInReader(rx, job)
 		if err != nil || !cur {
 			return err
 		}

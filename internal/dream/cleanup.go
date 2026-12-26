@@ -11,6 +11,7 @@ import (
 	"evertrace/internal/config"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/pipeline/extract"
 	"evertrace/internal/store"
 	"evertrace/internal/textguard"
 )
@@ -162,7 +163,7 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 			if isAtomExfilBlocked(snap, atom) {
 				continue
 			}
-			sim := LexicalSimilarity(clusterFeatures, FeatureSet(atomSearchText(atom.Value)))
+			sim := textguard.LexicalSimilarity(clusterFeatures, textguard.FeatureSet(textguard.AtomSearchText(atom.Value)))
 			if sim >= 0.12 || atom.Kind.IsNormative() {
 				pred := atom.Value.Predicate
 				relatedScored = append(relatedScored, scoredActive{
@@ -187,7 +188,7 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 				continue
 			}
 			d := active.Revision.Draft
-			sim := LexicalSimilarity(clusterFeatures, FeatureSet(procedureSearchText(d)))
+			sim := textguard.LexicalSimilarity(clusterFeatures, textguard.FeatureSet(textguard.ProcedureSearchText(d)))
 			if sim >= 0.10 {
 				relatedScored = append(relatedScored, scoredActive{
 					sim:       sim,
@@ -298,128 +299,6 @@ func buildStatusTransition(
 		return model.RevisionProposal{}, false
 	}
 	return next, true
-}
-
-func buildPendingReconcileSuccessor(
-	existing model.RevisionProposal,
-	updatedPayload *model.ProposalPayload,
-	evidenceDigests []string,
-	newSourceRefs []string,
-	occurredAtUS int64,
-	reviewReason string,
-) (model.RevisionProposal, bool) {
-	if existing.CreatedBy != model.ProposalCreatedByAgent || occurredAtUS < existing.CreatedAtUS {
-		return model.RevisionProposal{}, false
-	}
-	if !existing.Status.IsOpen() && existing.Status != model.ProposalStatusDeferred {
-		return model.RevisionProposal{}, false
-	}
-	next := existing
-	next.ProposalRevisionID = model.NewRevisionID()
-	parentID := existing.ProposalRevisionID
-	next.ParentProposalRevisionID = &parentID
-	if existing.Status == model.ProposalStatusDeferred {
-		next.Status = model.ProposalStatusPending
-		next.WaitingOn = codec.NonNilSlice[model.ProposalWaitingOn]{}
-		next.ReviewedAtUS = nil
-	} else {
-		next.WaitingOn = codec.NonNilSlice[model.ProposalWaitingOn](slices.Clone(existing.WaitingOn))
-	}
-	next.CreatedAtUS = occurredAtUS
-	next.Eligibility = model.EligibilityManualRequired
-	rr := reviewReason
-	next.ReviewReason = &rr
-	next.EvidenceRefs = mergeBoundedRefs(existing.EvidenceRefs, evidenceDigests, MaxDomainRefs)
-	if len(newSourceRefs) > 0 || updatedPayload != nil {
-		next.SourceCohortRefs = mergeBoundedRefs(existing.SourceCohortRefs, newSourceRefs, MaxDomainRefs)
-	} else {
-		next.SourceCohortRefs = codec.NonNilSlice[string](slices.Clone(existing.SourceCohortRefs))
-	}
-	if updatedPayload != nil {
-		pl := cloneProposalPayload(*updatedPayload)
-		oldRefs, okOld := payloadEvidenceRefs(existing.Payload)
-		if !okOld {
-			return model.RevisionProposal{}, false
-		}
-		if !mergePayloadEvidenceRefs(&pl, oldRefs, MaxDomainRefs) {
-			return model.RevisionProposal{}, false
-		}
-		next.Payload = pl
-	} else {
-		next.Payload = cloneProposalPayload(existing.Payload)
-	}
-	if err := next.Seal(); err != nil {
-		return model.RevisionProposal{}, false
-	}
-	if err := existing.ValidateSuccessor(next); err != nil {
-		return model.RevisionProposal{}, false
-	}
-	return next, true
-}
-
-func cloneProposalPayload(p model.ProposalPayload) model.ProposalPayload {
-	out := model.ProposalPayload{Kind: p.Kind}
-	if p.Atom != nil {
-		cp := *p.Atom
-		if cp.Draft != nil {
-			d := *cp.Draft
-			d.EvidenceRefs = codec.NonNilSlice[string](slices.Clone(d.EvidenceRefs))
-			d.SourceObservationRefs = codec.NonNilSlice[model.SourceObservationID](slices.Clone(d.SourceObservationRefs))
-			d.Provenance = codec.NonNilSlice[model.AtomProvenance](slices.Clone(d.Provenance))
-			d.SupersedesRevisionRefs = codec.NonNilSlice[model.RevisionID](slices.Clone(d.SupersedesRevisionRefs))
-			d.SupportsRevisionRefs = codec.NonNilSlice[model.RevisionID](slices.Clone(d.SupportsRevisionRefs))
-			d.ContradictsRevisionRefs = codec.NonNilSlice[model.RevisionID](slices.Clone(d.ContradictsRevisionRefs))
-			cp.Draft = &d
-		}
-		cp.MergedRevisionRefs = codec.NonNilSlice[model.RevisionID](slices.Clone(cp.MergedRevisionRefs))
-		out.Atom = &cp
-	}
-	if p.Procedure != nil {
-		cp := *p.Procedure
-		if cp.Draft != nil {
-			d := *cp.Draft
-			d.EvidenceRefs = codec.NonNilSlice[string](slices.Clone(d.EvidenceRefs))
-			d.SupportRevisionRefs = codec.NonNilSlice[model.RevisionID](slices.Clone(d.SupportRevisionRefs))
-			cp.Draft = &d
-		}
-		cp.MergedRevisionRefs = codec.NonNilSlice[model.RevisionID](slices.Clone(cp.MergedRevisionRefs))
-		out.Procedure = &cp
-	}
-	if p.CoreMembership != nil {
-		cp := *p.CoreMembership
-		out.CoreMembership = &cp
-	}
-	return out
-}
-
-func payloadEvidenceRefs(p model.ProposalPayload) ([]string, bool) {
-	switch p.Kind {
-	case model.ProposalTargetAtom:
-		if p.Atom != nil && (p.Atom.Operation == model.ProposalOpCreate || p.Atom.Operation == model.ProposalOpReplace) && p.Atom.Draft != nil {
-			return p.Atom.Draft.EvidenceRefs, true
-		}
-	case model.ProposalTargetProcedure:
-		if p.Procedure != nil && p.Procedure.Draft != nil {
-			return p.Procedure.Draft.EvidenceRefs, true
-		}
-	}
-	return nil, false
-}
-
-func mergePayloadEvidenceRefs(p *model.ProposalPayload, oldRefs []string, capLen int) bool {
-	switch p.Kind {
-	case model.ProposalTargetAtom:
-		if p.Atom != nil && (p.Atom.Operation == model.ProposalOpCreate || p.Atom.Operation == model.ProposalOpReplace) && p.Atom.Draft != nil {
-			p.Atom.Draft.EvidenceRefs = mergeBoundedRefs(oldRefs, p.Atom.Draft.EvidenceRefs, capLen)
-			return true
-		}
-	case model.ProposalTargetProcedure:
-		if p.Procedure != nil && p.Procedure.Draft != nil {
-			p.Procedure.Draft.EvidenceRefs = mergeBoundedRefs(oldRefs, p.Procedure.Draft.EvidenceRefs, capLen)
-			return true
-		}
-	}
-	return false
 }
 
 func buildRefinedPayload(
@@ -1044,7 +923,7 @@ func (b *cleanupBatch) applyMerge(
 		}
 	}
 
-	nextKeeper, ok := buildPendingReconcileSuccessor(live, updatedPayload, extraEvidence, extraCohort, b.ctx.OccurredAtUS, Kind)
+	nextKeeper, ok := extract.BuildPendingReconcileSuccessor(live, updatedPayload, extraEvidence, extraCohort, b.ctx.OccurredAtUS, Kind)
 	if !ok {
 		return false
 	}
@@ -1124,7 +1003,7 @@ func applyCleanupDecisions(
 		case llm.DreamCleanupKeep:
 			batch.handled[propID] = struct{}{}
 			if live.Status == model.ProposalStatusDeferred && len(member.RecurredDigestRefs) > 0 {
-				if revived, ok := buildPendingReconcileSuccessor(live, nil, member.RecurredDigestRefs, nil, ctx.OccurredAtUS, Kind); ok &&
+				if revived, ok := extract.BuildPendingReconcileSuccessor(live, nil, member.RecurredDigestRefs, nil, ctx.OccurredAtUS, Kind); ok &&
 					admitPendingSuccessor(ctx, &revived) {
 					batch.run.RevivedProposals = append(batch.run.RevivedProposals, ProposalRevRef{
 						ProposalID: live.ProposalID,
@@ -1165,7 +1044,7 @@ func applyCleanupDecisions(
 				)
 				continue
 			}
-			next, ok := buildPendingReconcileSuccessor(live, updatedPayload, member.RecurredDigestRefs, nil, ctx.OccurredAtUS, Kind)
+			next, ok := extract.BuildPendingReconcileSuccessor(live, updatedPayload, member.RecurredDigestRefs, nil, ctx.OccurredAtUS, Kind)
 			if !ok || !admitPendingSuccessor(ctx, &next) {
 				continue
 			}
