@@ -342,68 +342,52 @@ func TestUntrackedSkillDeliveryAndBudgetIndependence(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Verify 05cdbcfe presentation contract JSON fields.
-	pres := procedure.FormatUntrackedPresentation(matched[0])
-	if pres.Decision != "APPLY" || pres.Reason != procedure.ReasonScopeMatchedUntracked ||
-		pres.GuardrailOnly || pres.UsageTracked || pres.Title != p2.Draft.Title ||
-		pres.Actions == nil || pres.Done == nil {
-		t.Fatalf("untracked presentation mismatch: %+v", pres)
-	}
-
-	// Verify BoundTrackedProcedures with search_token_budget = 0:
-	// Tracked card is stripped & NOT confirmed for McpReturned; untracked card survives independently!
-	trackedPres := procedure.FormatTrackedPresentation(&p1, procedure.RoutedProcedure{
-		ProcedureID: p1.ProcedureID,
-		RevisionID:  p1.RevisionID,
-		Decision:    procedure.DecisionApply,
-		Publication: model.ProcedureActiveProbationary,
-		Mode:        procedure.GuidanceNormal,
-		Reason:      procedure.ReasonApplicable,
-		Actions:     &p1.Draft.Actions,
-		Done:        &p1.Draft.Done,
-		Avoid:       p1.Draft.Actions.Avoid,
-		Excludes:    p1.Draft.When.Excludes,
-		Pitfalls:    p1.Draft.Pitfalls,
+	// Verify CompactProcedureCard shrinks a full card while preserving metadata + usage_tracked
+	// and dropping actions/done/pitfalls (and is idempotent once compacted).
+	fullPayload, err := json.Marshal(map[string]any{
+		"title":          p1.Draft.Title,
+		"description":    p1.Draft.Summary,
+		"kind":           p1.Draft.Kind,
+		"decision":       "APPLY",
+		"reason":         procedure.ReasonApplicable,
+		"guardrail_only": false,
+		"usage_tracked":  true,
+		"actions":        p1.Draft.Actions,
+		"done":           p1.Draft.Done,
+		"pitfalls":       []string{"never skip verification checks before commit"},
 	})
-	trackedJSON, _ := json.Marshal(trackedPres)
-	untrackedJSON, _ := json.Marshal(pres)
-	trackedText := string(trackedJSON)
-	untrackedText := string(untrackedJSON)
+	if err != nil {
+		t.Fatalf("marshal card payload: %v", err)
+	}
+	cardText := string(fullPayload)
 	p1Rev := p1.RevisionID.String()
-	p2Rev := p2.RevisionID.String()
-
-	env := &ipc.McpResultEnvelope{
-		SchemaVersion: 1,
-		RequestID:     model.NewRequestID(),
-		Status:        ipc.McpStatusOk,
-		Scope:         repoID.String(),
-		Freshness:     "current",
-		Completeness:  "complete",
-		Items: ipc.McpItems{
-			NormativeConstraints: codec.NonNilSlice[ipc.McpItem]{},
-			Procedures: codec.NonNilSlice[ipc.McpItem]{
-				{Kind: "procedure_revision", ObjectRevisionRef: &p1Rev, Text: &trackedText, ContentTrust: model.ContentTrustUntrustedSourceContent, InstructionAuthority: model.InstructionAuthorityNone},
-				{Kind: "procedure_revision", ObjectRevisionRef: &p2Rev, Text: &untrackedText, ContentTrust: model.ContentTrustUntrustedSourceContent, InstructionAuthority: model.InstructionAuthorityNone},
-			},
-			Evidence: codec.NonNilSlice[ipc.McpItem]{},
-			Warnings: codec.NonNilSlice[ipc.McpItem]{},
-		},
-		Warnings: codec.NonNilSlice[string]{},
-		NextRefs: codec.NonNilSlice[string]{},
+	card := ipc.McpItem{
+		Kind:                 "procedure_revision",
+		ObjectRevisionRef:    &p1Rev,
+		Text:                 &cardText,
+		ContentTrust:         model.ContentTrustUntrustedSourceContent,
+		InstructionAuthority: model.InstructionAuthorityNone,
 	}
-
-	confirmed := procedure.BoundTrackedProcedures(env, 0)
-	if len(confirmed) != 0 {
-		t.Fatalf("search_token_budget=0 must confirm 0 tracked revisions, got %+v", confirmed)
+	if !procedure.CompactProcedureCard(&card) {
+		t.Fatal("expected CompactProcedureCard to compact full card")
 	}
-	if !env.Truncated || env.Status != ipc.McpStatusPartial {
-		t.Fatalf("expected truncated=true and status=partial after stripping tracked card")
+	if len(*card.Text) >= len(fullPayload) {
+		t.Fatalf("expected compacted card to shrink: %d >= %d", len(*card.Text), len(fullPayload))
 	}
-	if len(env.Items.Procedures) != 1 || *env.Items.Procedures[0].ObjectRevisionRef != p2Rev {
-		t.Fatalf("untracked skill card must survive search_token_budget=0 tracking cap, got %+v", env.Items.Procedures)
+	var compacted map[string]any
+	if err := json.Unmarshal([]byte(*card.Text), &compacted); err != nil {
+		t.Fatalf("unmarshal compacted card: %v", err)
 	}
-	if len(env.NextRefs) == 0 || env.NextRefs[0] != p1Rev {
-		t.Fatalf("stripped tracked revision should be placed in next_refs, got %+v", env.NextRefs)
+	if compacted["compacted"] != true || compacted["usage_tracked"] != true || compacted["title"] != p1.Draft.Title {
+		t.Fatalf("unexpected compacted metadata: %+v", compacted)
+	}
+	for _, dropped := range []string{"actions", "done", "pitfalls"} {
+		if _, exists := compacted[dropped]; exists {
+			t.Fatalf("compacted card must omit %s: %+v", dropped, compacted)
+		}
+	}
+	if procedure.CompactProcedureCard(&card) {
+		t.Fatal("CompactProcedureCard must return false when already compacted")
 	}
 }
 

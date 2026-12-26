@@ -1541,28 +1541,6 @@ func (s *Service) UsageFeedbackForRevision(ctx context.Context, revID model.Revi
 	return out, err
 }
 
-// SearchableProcedureRevisions returns current active procedure revision IDs.
-//
-// Deprecated: test-only helper retained through Wave 2 for
-// tests/procedures_and_semantics; retire in Wave 3.
-func (s *Service) SearchableProcedureRevisions(ctx context.Context, includeProbationary bool) (map[string]struct{}, error) {
-	if s.store == nil {
-		return nil, ErrInvalidInput
-	}
-	out := make(map[string]struct{})
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		q := `SELECT revision_id FROM procedures WHERE is_current = 1 AND publication_state = 'active_stable'`
-		if includeProbationary {
-			q = `SELECT revision_id FROM procedures WHERE is_current = 1 AND publication_state IN ('active_stable', 'active_probationary')`
-		}
-		return sqliteutil.ForEach(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
-			out[stmt.ColumnText(0)] = struct{}{}
-			return nil
-		})
-	})
-	return out, err
-}
-
 // --- Internal SQLite Helpers ---
 
 func compileRelativeContext(

@@ -16,6 +16,7 @@ import (
 	"evertrace/internal/mcpsvc"
 	"evertrace/internal/model"
 	"evertrace/internal/procedure"
+	"evertrace/internal/search"
 	"evertrace/internal/store"
 	"evertrace/internal/testkit"
 	"github.com/ncruces/go-sqlite3"
@@ -204,16 +205,39 @@ func TestTrackedProcedureRoutingCapsProbationaryAndStageAlignment(t *testing.T) 
 		t.Fatalf("stage alignment must return ONLY active step-2 (never completed step-1), got %v", alignedActions.Stages)
 	}
 
-	// 5. include_probationary=false excludes ActiveProbationary procedures!
-	searchableNoProb, err := h.procSvc.SearchableProcedureRevisions(ctx, false)
+	// 5. include_probationary=false excludes ActiveProbationary procedures in live routing & untracked matching!
+	noProbSvc := procedure.NewService(h.st, procedure.WithClock(h.clk.NowUS), procedure.WithIncludeProbationary(false))
+	resNoProb, err := noProbSvc.RouteTracked(ctx, procedure.TrackedRouteRequest{
+		RequestID:          model.NewRequestID(),
+		Context:            procedure.RouteContext{Intent: procedure.IntentStageAssistance, TaskID: &taskID, RepositoryID: &h.repoID, WorktreeID: &h.wtID},
+		WorkstreamID:       wsID,
+		EpisodeRevisionID:  ep.RevisionID,
+		CandidateRevisions: []string{probA.RevisionID.String(), stableDefer.RevisionID.String()},
+		Constraints:        curState,
+		ScenarioFresh:      true,
+		RecordUsage:        false,
+		NowUS:              t0 + 350,
+	})
 	if err != nil {
-		t.Fatalf("SearchableProcedureRevisions(false): %v", err)
+		t.Fatalf("RouteTracked (include_probationary=false): %v", err)
 	}
-	if _, ok := searchableNoProb[probA.RevisionID.String()]; ok {
-		t.Fatalf("include_probationary=false MUST exclude probationary procedure %s", probA.RevisionID)
+	for _, it := range resNoProb.Items {
+		if it.RevisionID == probA.RevisionID {
+			t.Fatalf("include_probationary=false MUST exclude probationary procedure %s", probA.RevisionID)
+		}
 	}
-	if _, ok := searchableNoProb[stableDefer.RevisionID.String()]; !ok {
-		t.Fatalf("include_probationary=false must include ActiveStable procedure %s", stableDefer.RevisionID)
+	if len(resNoProb.Items) != 1 || resNoProb.Items[0].RevisionID != stableDefer.RevisionID {
+		t.Fatalf("include_probationary=false must include ActiveStable procedure %s, got %+v", stableDefer.RevisionID, resNoProb.Items)
+	}
+	untrackedNoProb, err := noProbSvc.MatchUntracked(ctx, procedure.UntrackedMatchRequest{
+		Context:            procedure.RouteContext{Intent: procedure.IntentStageAssistance, RepositoryID: &h.repoID, WorktreeID: &h.wtID},
+		CandidateRevisions: []string{probA.RevisionID.String(), stableDefer.RevisionID.String()},
+	})
+	if err != nil {
+		t.Fatalf("MatchUntracked (include_probationary=false): %v", err)
+	}
+	if len(untrackedNoProb) != 1 || untrackedNoProb[0].RevisionID != stableDefer.RevisionID {
+		t.Fatalf("MatchUntracked(include_probationary=false) want [%s], got %+v", stableDefer.RevisionID, untrackedNoProb)
 	}
 }
 
@@ -261,12 +285,16 @@ func TestUntrackedSkillDeliveryCapZeroUsageAndBudgetIndependence(t *testing.T) {
 		}
 	}
 
-	uPres1 := procedure.FormatUntrackedPresentation(matched[0])
-	uPres2 := procedure.FormatUntrackedPresentation(matched[1])
-	uRaw1, _ := json.Marshal(uPres1)
-	uRaw2, _ := json.Marshal(uPres2)
-	untrackedCard1 := makeCard(matched[0], string(uRaw1))
-	untrackedCard2 := makeCard(matched[1], string(uRaw2))
+	uRaw1, err := search.FormatDraftProcedurePresentation(matched[0].Draft, matched[0].CreatedAtUS, procedure.ReasonScopeMatchedUntracked)
+	if err != nil {
+		t.Fatalf("FormatDraftProcedurePresentation(0): %v", err)
+	}
+	uRaw2, err := search.FormatDraftProcedurePresentation(matched[1].Draft, matched[1].CreatedAtUS, procedure.ReasonScopeMatchedUntracked)
+	if err != nil {
+		t.Fatalf("FormatDraftProcedurePresentation(1): %v", err)
+	}
+	untrackedCard1 := makeCard(matched[0], uRaw1)
+	untrackedCard2 := makeCard(matched[1], uRaw2)
 	for idx, card := range []ipc.McpItem{untrackedCard1, untrackedCard2} {
 		if card.Text == nil {
 			t.Fatalf("untracked card %d missing text", idx)
@@ -275,11 +303,17 @@ func TestUntrackedSkillDeliveryCapZeroUsageAndBudgetIndependence(t *testing.T) {
 		if err := json.Unmarshal([]byte(*card.Text), &payload); err != nil {
 			t.Fatalf("untracked card %d invalid JSON: %v", idx, err)
 		}
+		if payload["decision"] != "APPLY" || payload["guardrail_only"] != false {
+			t.Fatalf("untracked card %d unexpected decision/guardrail: %+v", idx, payload)
+		}
 		if payload["usage_tracked"] != false {
 			t.Fatalf("untracked card %d must have usage_tracked=false, got %v", idx, payload["usage_tracked"])
 		}
 		if payload["reason"] != procedure.ReasonScopeMatchedUntracked {
 			t.Fatalf("untracked card %d must have reason=%q, got %v", idx, procedure.ReasonScopeMatchedUntracked, payload["reason"])
+		}
+		if payload["actions"] == nil || payload["done"] == nil {
+			t.Fatalf("untracked card %d must include actions and done: %+v", idx, payload)
 		}
 	}
 
@@ -293,9 +327,25 @@ func TestUntrackedSkillDeliveryCapZeroUsageAndBudgetIndependence(t *testing.T) {
 		Actions:     &p3.Draft.Actions,
 		Done:        &p3.Draft.Done,
 	}
-	tPres := procedure.FormatTrackedPresentation(&p3, trackedItem)
-	tRaw, _ := json.Marshal(tPres)
-	trackedCard := makeCard(p3, string(tRaw))
+	tRaw, err := search.FormatProcedurePresentation(
+		&p3.Draft,
+		p3.CreatedAtUS,
+		search.ProcedurePresentationMeta{
+			Decision:      "APPLY",
+			Reason:        trackedItem.Reason,
+			GuardrailOnly: false,
+			UsageTracked:  true,
+		},
+		trackedItem.Avoid,
+		trackedItem.Excludes,
+		trackedItem.Pitfalls,
+		trackedItem.Actions,
+		trackedItem.Done,
+	)
+	if err != nil {
+		t.Fatalf("FormatProcedurePresentation(tracked): %v", err)
+	}
+	trackedCard := makeCard(p3, tRaw)
 
 	env := ipc.McpResultEnvelope{
 		SchemaVersion: 1,
@@ -314,21 +364,29 @@ func TestUntrackedSkillDeliveryCapZeroUsageAndBudgetIndependence(t *testing.T) {
 		Warnings: codec.NonNilSlice[string]{},
 	}
 
-	// Apply mcpsvc.BoundResult with search_token_budget=0 (targetBytes=0) + BoundTrackedProcedures(0).
+	// Apply live mcpsvc.BoundResult with search_token_budget=0 (targetBytes=0) + ExtractProcedureDeliveryAck.
 	mcpsvc.BoundResult(&env, model.McpActionSearch, 0)
-	confirmed := procedure.BoundTrackedProcedures(&env, 0)
+	ack := mcpsvc.ExtractProcedureDeliveryAck(model.McpActionSearch, &env)
 
-	if len(confirmed) != 0 {
-		t.Fatalf("search_token_budget=0 must confirm 0 tracked procedures for McpReturned, got %v", confirmed)
+	if ack != nil {
+		t.Fatalf("search_token_budget=0 must confirm 0 tracked procedures for McpReturned, got %+v", ack)
 	}
-	if !env.Truncated {
-		t.Fatalf("search_token_budget=0 dropping tracked card must set truncated=true")
+	if !env.Truncated || env.Status != ipc.McpStatusPartial {
+		t.Fatalf("search_token_budget=0 dropping tracked card must set truncated=true and status=partial, got %v/%s", env.Truncated, env.Status)
+	}
+	if len(env.NextRefs) == 0 || env.NextRefs[0] != p3.RevisionID.String() {
+		t.Fatalf("dropped tracked revision should be placed at next_refs[0], got %+v", env.NextRefs)
 	}
 	if len(env.Items.Procedures) != 2 {
-		t.Fatalf("05cdbcfe invariant: 2 untracked skill cards must survive search_token_budget=0 after tracked card is stripped, got %d (%+v)", len(env.Items.Procedures), env.Items.Procedures)
+		t.Fatalf(
+			"05cdbcfe invariant: 2 untracked skill cards must survive search_token_budget=0, got %d (%+v)",
+			len(env.Items.Procedures), env.Items.Procedures,
+		)
 	}
 	for _, surviving := range env.Items.Procedures {
-		if surviving.Text == nil || !strings.Contains(*surviving.Text, `"usage_tracked":false`) || !strings.Contains(*surviving.Text, `"scope_matched_untracked"`) {
+		if surviving.Text == nil ||
+			!strings.Contains(*surviving.Text, `"usage_tracked":false`) ||
+			!strings.Contains(*surviving.Text, `"scope_matched_untracked"`) {
 			t.Fatalf("surviving card under search_token_budget=0 must be untracked skill card: %+v", surviving)
 		}
 	}

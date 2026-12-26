@@ -12,6 +12,7 @@ import (
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/model"
+	"evertrace/internal/procedure"
 	"evertrace/internal/security"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
@@ -856,41 +857,7 @@ func revUpsertProcedureModel(
 	}); err != nil {
 		return err
 	}
-	return revSyncProcedureSearchDoc(tx, pr, pubState)
-}
-
-func revSyncProcedureSearchDoc(tx *store.Tx, pr model.ProcedureRevision, pubState model.ProcedurePublicationState) error {
-	if err := revMarkParentSearchDocHistorical(tx, pr.ParentRevisionID); err != nil {
-		return err
-	}
-	_, repoID, wtID, _ := revScopeColumns(&pr.Draft.Scope)
-	lifecycle := "active"
-	if pubState == model.ProcedureSuperseded || pubState == model.ProcedureRolledBack || pubState == model.ProcedureSuspended {
-		lifecycle = "terminal"
-	}
-	cur := "current"
-	objKind := "procedure_revision"
-	srcRef := pr.ProcedureID.String()
-	parts := []string{pr.Draft.Title, pr.Draft.Summary}
-	parts = append(parts, pr.Draft.Actions.Stages...)
-	parts = append(parts, pr.Draft.When.Goals...)
-	return revUpsertRevisionSearchDoc(tx, store.SearchDoc{
-		DocID:                 pr.RevisionID.String(),
-		RowVariant:            "object",
-		CandidateID:           opsPtr(pr.RevisionID.String()),
-		SourceRef:             &srcRef,
-		ObjectKind:            &objKind,
-		Currentness:           &cur,
-		Lifecycle:             &lifecycle,
-		InstructionAuthority:  string(model.InstructionAuthorityNone),
-		RepositoryID:          repoID,
-		WorktreeID:            wtID,
-		EventTimeUS:           pr.CreatedAtUS,
-		RecordedAtUS:          pr.CreatedAtUS,
-		TimeDomain:            "recorded",
-		RetrievalCompleteness: "complete",
-		Text:                  strings.Join(parts, "\n"),
-	})
+	return procedure.SyncProcedureSearchDocTx(tx, pr, pubState, true, pr.CreatedAtUS)
 }
 
 func revGetCurrentProcedure(r store.Reader, id model.ProcedureID) (*revProcedureWithState, error) {
