@@ -398,6 +398,18 @@ func (d *Dependencies) adapterForKind(kind adapter.HostKind) adapter.HostAdapter
 	return d.Adapters[kind]
 }
 
+func (d *Dependencies) hostKindForFormat(sourceFormat string) (adapter.HostKind, bool) {
+	if a := d.adapterForFormat(sourceFormat); a != nil {
+		return a.Kind(), true
+	}
+	return hostKindForFormat(sourceFormat)
+}
+
+func (d *Dependencies) isAgySourceFormat(sourceFormat string) bool {
+	kind, ok := d.hostKindForFormat(sourceFormat)
+	return ok && kind == adapter.HostAgy
+}
+
 func hostKindForFormat(sourceFormat string) (adapter.HostKind, bool) {
 	switch sourceFormat {
 	case "codex_rollout_jsonl_v1":

@@ -345,8 +345,8 @@ func (w *ImportWorker) processOneJob(
 	cand := adapter.SessionCandidate{
 		RelPath:        sess.SourcePath,
 		FileID:         *fileID,
-		Fingerprint:    sessionSourceFingerprint(*fileID),
-		SourceRevision: sessionSourceRevision(*fileID),
+		Fingerprint:    adapter.SessionSourceFingerprint(*fileID),
+		SourceRevision: adapter.SessionSourceRevision(*fileID),
 	}
 	ReconcileSourceRevision(*sess, &cand)
 	if cand.SourceRevision != sess.SourceRevision {
@@ -1001,7 +1001,7 @@ func (w *ImportWorker) scanCheckpoint(
 				continue
 			}
 
-			if isCoalesceableSessionNoise(sess.SourceFormat, cls) {
+			if isCoalesceableSessionNoise(hostAdapter.Kind(), cls) {
 				noiseSpan.extend(lineStart, lineEnd)
 				used += nl + 1
 				continue
@@ -1123,8 +1123,8 @@ func (w *ImportWorker) scanCheckpoint(
 // isCoalesceableSessionNoise matches Rust classify.rs:949-959 exactly:
 //   - AGY surface-eligible records (tool calls / GENERIC outputs) are NEVER coalesced!
 //   - Otherwise, non-unsupported StateProbe | Intent | Result coalesce into indexed_noise_span.
-func isCoalesceableSessionNoise(sourceFormat string, cls adapter.ClassifiedRecord) bool {
-	if sourceFormat == "agy_transcript_jsonl_v1" && cls.SurfaceEligible {
+func isCoalesceableSessionNoise(hostKind adapter.HostKind, cls adapter.ClassifiedRecord) bool {
+	if hostKind == adapter.HostAgy && cls.SurfaceEligible {
 		return false
 	}
 	if cls.Unsupported {
@@ -1233,7 +1233,7 @@ func (w *ImportWorker) markSourceReplaced(
 	id security.FileIdentity,
 ) error {
 	w.clearSessionCaches(sess.SourceKey)
-	fp := sessionSourceFingerprint(id)
+	fp := adapter.SessionSourceFingerprint(id)
 
 	return w.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		live, err := getLiveSessionTx(tx, sess.SourceKey)

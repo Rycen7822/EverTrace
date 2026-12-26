@@ -13,6 +13,7 @@ import (
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/model"
+	"evertrace/internal/security"
 	"evertrace/internal/store"
 )
 
@@ -888,6 +889,26 @@ func TestCorruptLineGapsPiVsCodexAndCleanOversizedResume(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("verify clean oversized resume: %v", err)
+	}
+}
+
+func TestFmtInventoryErrMapsBudgetAcrossAdapters(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want error
+	}{
+		{"adapter_budget", fmt.Errorf("pi: %w", adapter.ErrInventoryBudget), ErrBudget},
+		{"security_limit", fmt.Errorf("codex: %w", security.ErrLimitExceeded), ErrBudget},
+		{"security_deadline", security.ErrDeadline, ErrBudget},
+		{"ctx_deadline", context.DeadlineExceeded, ErrBudget},
+		{"invalid_asset", fmt.Errorf("agy: %w", adapter.ErrInventoryInvalid), ErrUnavailable},
+		{"unsupported_asset", fmt.Errorf("codex: %w", adapter.ErrInventoryUnsupported), ErrUnavailable},
+	}
+	for _, tc := range cases {
+		if got := fmtInventoryErr(tc.err); !errors.Is(got, tc.want) {
+			t.Errorf("%s: fmtInventoryErr(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
+		}
 	}
 }
 

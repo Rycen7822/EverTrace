@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"evertrace/internal/adapter"
-	"evertrace/internal/ingest"
 	"evertrace/internal/model"
 	"evertrace/internal/store"
 )
@@ -118,12 +117,10 @@ func TestInventoryScanQuantumRejectsPurgedRepositoryAndMidFlightPurge(t *testing
 			t.Fatalf("expected 1 capability_inventories row before purge, got %d", got)
 		}
 
-		if _, err := h.ingestSvc.PurgeRepository(ctx, ingest.RepoScopePurgeReq{
-			PurgeRepositoryRequest: store.PurgeRepositoryRequest{
-				RepositoryID:       repoID,
-				RepositoryRevision: 1,
-			},
-			RequestID: "req-purge-inv-pre",
+		if _, err := h.store.PurgeRepository(ctx, store.PurgeRepositoryRequest{
+			RepositoryID:       repoID,
+			RepositoryRevision: 1,
+			PurgeJobID:         "req-purge-inv-pre",
 		}); err != nil {
 			t.Fatalf("PurgeRepository: %v", err)
 		}
@@ -162,12 +159,10 @@ func TestInventoryScanQuantumRejectsPurgedRepositoryAndMidFlightPurge(t *testing
 			HostAdapter: h.codexAd,
 			onPlanInventory: func(cbCtx context.Context, _ adapter.InventoryPlanReq) {
 				if purgedMidFlight.CompareAndSwap(false, true) {
-					if _, err := h.ingestSvc.PurgeRepository(cbCtx, ingest.RepoScopePurgeReq{
-						PurgeRepositoryRequest: store.PurgeRepositoryRequest{
-							RepositoryID:       repoID,
-							RepositoryRevision: 1,
-						},
-						RequestID: "req-purge-inv-midflight",
+					if _, err := h.store.PurgeRepository(cbCtx, store.PurgeRepositoryRequest{
+						RepositoryID:       repoID,
+						RepositoryRevision: 1,
+						PurgeJobID:         "req-purge-inv-midflight",
 					}); err != nil {
 						t.Errorf("mid-flight PurgeRepository: %v", err)
 					}

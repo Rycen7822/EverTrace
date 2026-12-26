@@ -9,8 +9,6 @@ import (
 	"time"
 
 	"evertrace/internal/adapter"
-	"evertrace/internal/adapter/agy"
-	"evertrace/internal/adapter/codex"
 	"evertrace/internal/ingest"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
@@ -269,7 +267,7 @@ func (s *InventoryService) ScanQuantum(ctx context.Context, req InventoryScanReq
 			})
 		}
 
-		sig, keep, err := buildCapabilitySignature(req.HostKind, asset, absPath, rawBytes, s.deps.DeviceKey)
+		sig, keep, err := buildCapabilitySignature(hostAdapter, asset, absPath, rawBytes, s.deps.DeviceKey)
 		if err != nil {
 			return InventoryScanResult{}, err
 		}
@@ -360,24 +358,18 @@ func (s *InventoryService) ScanQuantum(ctx context.Context, req InventoryScanReq
 //  2. Redact raw bytes via security.Protect + VerifyRedactionIntegrity.
 //  3. Parse authored_name and authored_description STRICTLY from prot.Protected!
 func buildCapabilitySignature(
-	hostKind adapter.HostKind,
+	hostAdapter adapter.TrustInventoryAdapter,
 	asset adapter.PlannedAsset,
 	absPath string,
 	rawBytes []byte,
 	deviceKey *security.DeviceKey,
 ) (CapabilitySignature, bool, error) {
 	fallbackName := filepath.Base(filepath.Dir(absPath))
-	parseSkill := func(input []byte) (string, string, error) {
-		if hostKind == adapter.HostAgy {
-			return agy.ParseSkillFrontmatter(input, fallbackName)
-		}
-		return codex.AuthoredSkillFields(input, fallbackName)
-	}
 
 	// Step 1: Check raw eligibility for skills without retaining raw strings.
 	if asset.Kind == adapter.AssetKindSkill {
-		if _, _, err := parseSkill(rawBytes); err != nil {
-			if errors.Is(err, agy.ErrInventoryInvalid) || errors.Is(err, codex.ErrAssetInvalid) {
+		if _, _, err := hostAdapter.ParseSkillFrontmatter(rawBytes, fallbackName); err != nil {
+			if errors.Is(err, adapter.ErrInventoryInvalid) {
 				return CapabilitySignature{}, false, nil
 			}
 			return CapabilitySignature{}, false, ErrUnavailable
@@ -394,7 +386,7 @@ func buildCapabilitySignature(
 	// Step 3: Extract authored_name & authored_description strictly from REDACTED bytes!
 	var authoredName, authoredDesc string
 	if asset.Kind == adapter.AssetKindSkill {
-		if name, desc, err := parseSkill(prot.Protected); err == nil {
+		if name, desc, err := hostAdapter.ParseSkillFrontmatter(prot.Protected, fallbackName); err == nil {
 			authoredName = name
 			if len(desc) <= InventoryMaxDescBytes {
 				authoredDesc = desc
@@ -620,8 +612,16 @@ func captureFilePresenceProof(ctx context.Context, path string) (InventoryPathPr
 }
 
 func fmtInventoryErr(err error) error {
-	if errors.Is(err, agy.ErrPlanBudget) || errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case errors.Is(err, adapter.ErrInventoryBudget),
+		errors.Is(err, security.ErrLimitExceeded),
+		errors.Is(err, security.ErrDeadline),
+		errors.Is(err, context.DeadlineExceeded):
 		return ErrBudget
+	case errors.Is(err, adapter.ErrInventoryInvalid),
+		errors.Is(err, adapter.ErrInventoryUnsupported):
+		return ErrUnavailable
+	default:
+		return ErrUnavailable
 	}
-	return ErrUnavailable
 }

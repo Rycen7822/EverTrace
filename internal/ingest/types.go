@@ -1,11 +1,10 @@
 // Package ingest implements EverTrace Go v2 zero-CAS/Spool ExternalIndexed
 // batch ingestion directly into SQLite (strictly <= 200 rows/tx per Step 0
-// finding #451), ETC1 confirmed_prefix_digest chains, tool call/result pairing
-// into work_bindings, and single-transaction hard purge cleanup.
+// finding #451), ETC1 confirmed_prefix_digest chains, and tool call/result
+// pairing into work_bindings.
 package ingest
 
 import (
-	"context"
 	"errors"
 
 	"evertrace/internal/model"
@@ -33,21 +32,11 @@ const (
 )
 
 var (
-	ErrInvalidRecord             = errors.New("ingest: invalid record or batch parameters")
-	ErrBatchTooLarge             = errors.New("ingest: batch exceeds 200 rows/tx limit")
-	ErrStoreCorrupt              = errors.New("ingest: watermark or confirmed prefix chain corrupt")
-	ErrSourcePurged              = errors.New("ingest: repository scope has been permanently purged")
-	ErrConflict                  = errors.New("ingest: generation or idempotency conflict")
-	ErrExternalSourceUnavailable = errors.New("ingest: external indexed transcript unavailable or changed")
-	ErrExternalSliceLimit        = errors.New("ingest: external indexed slice exceeds byte limit")
+	ErrInvalidRecord = errors.New("ingest: invalid record or batch parameters")
+	ErrBatchTooLarge = errors.New("ingest: batch exceeds 200 rows/tx limit")
+	ErrStoreCorrupt  = errors.New("ingest: watermark or confirmed prefix chain corrupt")
+	ErrSourcePurged  = errors.New("ingest: repository scope has been permanently purged")
 )
-
-// IngestService is the Layer 3 ingestion and hard-purge contract.
-type IngestService interface {
-	CommitExternalBatch(ctx context.Context, tx *store.Tx, batch ExternalBatch) (WatermarkAdvance, error)
-	PurgeObject(ctx context.Context, req ObjectForgetReq) (*store.ForgetObjectResult, error)
-	PurgeRepository(ctx context.Context, req RepoScopePurgeReq) (*store.PurgeRepositoryResult, error)
-}
 
 // ExternalRecord describes one raw transcript record to protect in memory and
 // commit directly to SQLite without touching any filesystem CAS or Spool.
@@ -106,22 +95,4 @@ type WatermarkAdvance struct {
 	PairedBindings     int
 	InsertedSearchDocs int
 	LastSequence       int64
-}
-
-// ObjectForgetReq specifies a single-transaction irreversible object hard purge
-// with optional optimistic deletion-generation guard and audit idempotency key.
-type ObjectForgetReq struct {
-	store.ForgetObjectRequest
-	ExpectedDeletionGeneration *int64
-	RequestID                  string
-	Actor                      string // defaults to "cli_admin"
-}
-
-// RepoScopePurgeReq specifies a single-transaction irreversible repository purge
-// with optional optimistic scope-purge-generation guard and audit idempotency key.
-type RepoScopePurgeReq struct {
-	store.PurgeRepositoryRequest
-	ExpectedPurgeGeneration *int64
-	RequestID               string
-	Actor                   string // defaults to "cli_admin"
 }

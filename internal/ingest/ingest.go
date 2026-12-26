@@ -1,7 +1,6 @@
 package ingest
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -12,6 +11,7 @@ import (
 
 	"evertrace/internal/model"
 	"evertrace/internal/security"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 
 	"github.com/ncruces/go-sqlite3"
@@ -41,9 +41,9 @@ func WithPresentationLimits(inlineBytes, previewBytes int) Option {
 	}
 }
 
-// Service implements IngestService: zero-CAS ExternalIndexed ingestion into
-// SQLite (<= 200 rows/tx), confirmed_prefix_digest chain maintenance, tool
-// call/result pairing into work_bindings, and atomic hard purge cleanup.
+// Service implements zero-CAS ExternalIndexed ingestion into SQLite
+// (<= 200 rows/tx), confirmed_prefix_digest chain maintenance, and tool
+// call/result pairing into work_bindings.
 type Service struct {
 	store              *store.Store
 	deviceKey          *security.DeviceKey
@@ -51,8 +51,6 @@ type Service struct {
 	inlinePayloadBytes int
 	previewBytes       int
 }
-
-var _ IngestService = (*Service)(nil)
 
 // NewService constructs an ingest Service backed by st and deviceKey.
 func NewService(st *store.Store, deviceKey *security.DeviceKey, opts ...Option) *Service {
@@ -69,41 +67,6 @@ func NewService(st *store.Store, deviceKey *security.DeviceKey, opts ...Option) 
 		}
 	}
 	return s
-}
-
-// CommitExternalChunked splits an arbitrarily large ExternalBatch into chunks
-// of <= MaxBatchRows (200) rows, committing each chunk in its own write Tx.
-func (s *Service) CommitExternalChunked(ctx context.Context, batch ExternalBatch) (WatermarkAdvance, error) {
-	if s == nil || s.store == nil {
-		return WatermarkAdvance{}, ErrInvalidRecord
-	}
-	if len(batch.Records) == 0 {
-		return WatermarkAdvance{}, nil
-	}
-	var total WatermarkAdvance
-	for start := 0; start < len(batch.Records); start += MaxBatchRows {
-		end := min(start+MaxBatchRows, len(batch.Records))
-		chunk := batch
-		chunk.Records = batch.Records[start:end]
-		if start > 0 {
-			chunk.RevisionMode = "append"
-		}
-		var adv WatermarkAdvance
-		if err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-			var err error
-			adv, err = s.CommitExternalBatch(ctx, tx, chunk)
-			return err
-		}); err != nil {
-			return total, err
-		}
-		total.Watermark = adv.Watermark
-		total.InsertedRecords += adv.InsertedRecords
-		total.SkippedExisting += adv.SkippedExisting
-		total.PairedBindings += adv.PairedBindings
-		total.InsertedSearchDocs += adv.InsertedSearchDocs
-		total.LastSequence = adv.LastSequence
-	}
-	return total, nil
 }
 
 // CommitExternalBatch atomically protects and inserts <= 200 ExternalIndexed
@@ -483,52 +446,6 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 	return adv, nil
 }
 
-// ReadExternalIndexedProtectedBytes reads a byte slice from an external host
-// transcript under confinedRoot, redacts secrets in memory, verifies expected
-// casRef, and degrades gracefully with ErrExternalSourceUnavailable if the
-// external transcript has disappeared or changed on disk (T-24).
-func ReadExternalIndexedProtectedBytes(
-	ctx context.Context,
-	root *security.ConfinedRoot,
-	relPath string,
-	byteStart int64,
-	byteEnd int64,
-	expectedCasRef string,
-	maxBytes int64,
-	deviceKey *security.DeviceKey,
-) ([]byte, error) {
-	if root == nil || relPath == "" || byteStart < 0 || byteEnd <= byteStart {
-		return nil, ErrExternalSourceUnavailable
-	}
-	rawLen := byteEnd - byteStart
-	if maxBytes > 0 && rawLen > maxBytes+1 {
-		return nil, ErrExternalSliceLimit
-	}
-	id, err := root.ProbeRegularFile(ctx, relPath)
-	if err != nil || id == nil || byteEnd > id.Size {
-		return nil, ErrExternalSourceUnavailable
-	}
-	chunk, err := root.ReadRangeAt(ctx, relPath, byteStart, int(rawLen), *id)
-	if err != nil || int64(len(chunk)) != rawLen {
-		return nil, ErrExternalSourceUnavailable
-	}
-	rawLine := bytes.TrimSuffix(chunk, []byte{'\n'})
-	prot := security.Protect(rawLine, deviceKey)
-	if err := security.VerifyRedactionIntegrity(prot.Protected, prot.Spans); err != nil {
-		return nil, ErrExternalSourceUnavailable
-	}
-	if maxBytes > 0 && int64(len(prot.Protected)) > maxBytes {
-		return nil, ErrExternalSliceLimit
-	}
-	if expectedCasRef != "" && CasDigestForProtectedBytes(prot.Protected) != expectedCasRef {
-		return nil, ErrExternalSourceUnavailable
-	}
-	if err := root.Revalidate(); err != nil {
-		return nil, ErrExternalSourceUnavailable
-	}
-	return prot.Protected, nil
-}
-
 // LoadSourceWatermark fetches one (source_instance_id, source_revision) row,
 // returning (nil, nil) if absent.
 func LoadSourceWatermark(conn *sqlite3.Conn, sourceInstanceID, sourceRevision string) (*store.SourceWatermark, error) {
@@ -554,14 +471,14 @@ func LoadSourceWatermark(conn *sqlite3.Conn, sourceInstanceID, sourceRevision st
 	wm := store.SourceWatermark{
 		SourceInstanceID:      stmt.ColumnText(0),
 		SourceRevision:        stmt.ColumnText(1),
-		PreviousRevision:      colNullText(stmt, 2),
+		PreviousRevision:      sqliteutil.ScanNullText(stmt, 2),
 		RevisionMode:          stmt.ColumnText(3),
 		AdmissionSeq:          stmt.ColumnInt64(4),
 		SourceSequence:        stmt.ColumnInt64(5),
-		ConfirmedPrefixDigest: colNullText(stmt, 6),
-		EarlierFenceByte:      colNullInt64(stmt, 7),
-		EarlierThroughByte:    colNullInt64(stmt, 8),
-		EarlierPrefixDigest:   colNullText(stmt, 9),
+		ConfirmedPrefixDigest: sqliteutil.ScanNullText(stmt, 6),
+		EarlierFenceByte:      sqliteutil.ScanNullInt64(stmt, 7),
+		EarlierThroughByte:    sqliteutil.ScanNullInt64(stmt, 8),
+		EarlierPrefixDigest:   sqliteutil.ScanNullText(stmt, 9),
 		UpdatedSeq:            stmt.ColumnInt64(10),
 	}
 	return &wm, nil
@@ -737,22 +654,6 @@ func marshalObservationJSON(
 		return "", err
 	}
 	return string(b), nil
-}
-
-func colNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnText(col)
-	return &v
-}
-
-func colNullInt64(stmt *sqlite3.Stmt, col int) *int64 {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnInt64(col)
-	return &v
 }
 
 // IsPurgeError reports whether err indicates a permanently purged repository.

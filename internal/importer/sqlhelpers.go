@@ -1196,7 +1196,7 @@ func reconcileCandWithLive(old *store.Session, live store.Session, cand adapter.
 	}
 
 	reconciled := cand
-	reconciled.SourceRevision = sessionSourceRevision(cand.FileID)
+	reconciled.SourceRevision = adapter.SessionSourceRevision(cand.FileID)
 	ReconcileSourceRevision(live, &reconciled)
 	return liveFileReconcile{
 		sourceRevision:    reconciled.SourceRevision,

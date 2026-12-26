@@ -422,7 +422,7 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 	// ADR-0001 #2: closed prospective origin manual QueueImport is permitted only
 	// for NonRepository OR (AGY + Repository + Indexed + Approved).
 	if meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.Closed {
-		isAgy := sess.SourceFormat == "agy_transcript_jsonl_v1"
+		isAgy := a.deps.isAgySourceFormat(sess.SourceFormat)
 		isNonRepo := sess.WorkspaceResolutionKind == WorkspaceResolutionNonRepository
 		isAllowedAgyClosed := isAgy &&
 			sess.WorkspaceResolutionKind == WorkspaceResolutionRepository &&
@@ -511,7 +511,7 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 
 		// Re-check ADR-0001 #2 against live prospective_origin state.
 		if liveMeta.ProspectiveOrigin != nil && liveMeta.ProspectiveOrigin.Closed {
-			isAgy := live.SourceFormat == "agy_transcript_jsonl_v1"
+			isAgy := a.deps.isAgySourceFormat(live.SourceFormat)
 			isNonRepo := live.WorkspaceResolutionKind == WorkspaceResolutionNonRepository
 			isAllowedAgyClosed := isAgy &&
 				live.WorkspaceResolutionKind == WorkspaceResolutionRepository &&

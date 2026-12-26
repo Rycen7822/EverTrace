@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 
 	"github.com/ncruces/go-sqlite3"
@@ -187,13 +188,13 @@ func loadCurrentWorkBinding(conn *sqlite3.Conn, recordKind, objectID string) (*s
 		ObjectID:            stmt.ColumnText(2),
 		RevisionID:          stmt.ColumnText(3),
 		Generation:          stmt.ColumnInt64(4),
-		PredecessorRecordID: colNullText(stmt, 5),
+		PredecessorRecordID: sqliteutil.ScanNullText(stmt, 5),
 		IsCurrent:           stmt.ColumnInt64(6) != 0,
-		PrimaryTaskID:       colNullText(stmt, 7),
-		PrimaryWorkstreamID: colNullText(stmt, 8),
-		EpisodeID:           colNullText(stmt, 9),
-		RepositoryID:        colNullText(stmt, 10),
-		WorktreeID:          colNullText(stmt, 11),
+		PrimaryTaskID:       sqliteutil.ScanNullText(stmt, 7),
+		PrimaryWorkstreamID: sqliteutil.ScanNullText(stmt, 8),
+		EpisodeID:           sqliteutil.ScanNullText(stmt, 9),
+		RepositoryID:        sqliteutil.ScanNullText(stmt, 10),
+		WorktreeID:          sqliteutil.ScanNullText(stmt, 11),
 		ResolutionState:     stmt.ColumnText(12),
 		RecordedAtUS:        stmt.ColumnInt64(13),
 		UpdatedSeq:          stmt.ColumnInt64(14),

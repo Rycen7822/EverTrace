@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"evertrace/internal/adapter"
-	"evertrace/internal/adapter/agy"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
 	"evertrace/internal/security"
@@ -114,7 +113,6 @@ type CatalogService struct {
 	tailProbes  *NewlineProbeCache
 	wsCache     *WorkspaceLocationCache
 	wsGen       uint64
-	agyPool     *agy.SummaryPool
 
 	// WalkPageLimit bounds entries walked per root per Refresh tick (0 = default 256).
 	WalkPageLimit int
@@ -130,17 +128,14 @@ func NewCatalogService(deps *Dependencies) *CatalogService {
 		rootsCursor:   make(map[rootCatalogCursorKey]*rootCatalogCursor),
 		tailProbes:    NewNewlineProbeCache(MaxLiveTailProbes),
 		wsCache:       NewWorkspaceLocationCache(MaxWorkspaceLocationCache),
-		agyPool:       agy.NewSummaryPool(agy.DefaultSummaryPoolCapacity),
 		WalkPageLimit: 256,
 	}
 }
 
-// Close releases pooled read-only SQLite handles owned by CatalogService.
+// Close is retained as a no-op until Wave 3 removes external callers;
+// AGY summary pooling now lives exclusively on the injected *agy.Adapter.
 func (c *CatalogService) Close() error {
-	if c == nil || c.agyPool == nil {
-		return nil
-	}
-	return c.agyPool.Close()
+	return nil
 }
 
 // PendingFreshCount returns the number of live (non-expired) pending fresh sessions.
@@ -338,7 +333,7 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 
 	// AGY subagent verification with 15ms retry on summary DB lock/read errors.
 	if req.HostKind == adapter.HostAgy && !cand.IsSubagent {
-		checkErr := c.ensureAGYRootSession(ctx, loc.RootDir, cand.SessionID)
+		checkErr := c.ensureAGYRootSession(ctx, hostAdapter, loc.RootDir, cand.SessionID)
 		if errors.Is(checkErr, ErrStaleFrontier) {
 			cand.IsSubagent = true
 			cand.HasParentSession = true
@@ -807,7 +802,11 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 // ensureAGYRootSession polls AGY conversation_summaries.db retrying transient
 // lock/read errors every 15ms until ctx deadline; rejects child sessions with
 // ErrStaleFrontier (matching catalog.rs:3227-3259).
-func (c *CatalogService) ensureAGYRootSession(ctx context.Context, brainRoot, sessionID string) error {
+func (c *CatalogService) ensureAGYRootSession(
+	ctx context.Context,
+	hostAdapter adapter.HostAdapter,
+	brainRoot, sessionID string,
+) error {
 	deadline := time.Now().Add(500 * time.Millisecond)
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
@@ -815,18 +814,19 @@ func (c *CatalogService) ensureAGYRootSession(ctx context.Context, brainRoot, se
 
 	checkFn := c.deps.AgyRootCheck
 	if checkFn == nil {
+		verifier, ok := hostAdapter.(adapter.RootSessionVerifier)
+		if !ok {
+			return ErrUnavailable
+		}
 		checkFn = func(ctx context.Context, br, sid string) AgyRootCheckOutcome {
-			summaries, err := c.agyPool.FetchForBrainRoot(ctx, br, []string{sid})
-			if err != nil {
+			switch verifier.VerifyRootSession(ctx, br, sid) {
+			case adapter.RootSessionRoot:
+				return AgyCheckRoot
+			case adapter.RootSessionChild:
+				return AgyCheckChild
+			default:
 				return AgyCheckReadError
 			}
-			if summaries == nil {
-				return AgyCheckRoot
-			}
-			if sum, ok := summaries[sid]; ok && sum.HasParentSession() {
-				return AgyCheckChild
-			}
-			return AgyCheckRoot
 		}
 	}
 
@@ -1381,8 +1381,9 @@ func (c *CatalogService) applyCatalogUpdate(
 
 	// ADR-0001 #3: AGY same-revision workspace drift degrades Ambiguous, closes
 	// prospective_origin, and retains old.WorkspaceHint!
+	isAgy := hostAdapter.Kind() == adapter.HostAgy
 	if old != nil &&
-		cand.SourceFormat == "agy_transcript_jsonl_v1" &&
+		isAgy &&
 		cand.SourceRevision == old.SourceRevision &&
 		old.WorkspaceHint != nil && *old.WorkspaceHint != "" &&
 		cand.WorkspaceHint != "" &&
@@ -1435,7 +1436,7 @@ func (c *CatalogService) applyCatalogUpdate(
 
 	// Carry forward AGY workspace hint if summary DB temporarily omitted it on same revision.
 	if old != nil &&
-		cand.SourceFormat == "agy_transcript_jsonl_v1" &&
+		isAgy &&
 		cand.SourceRevision == old.SourceRevision &&
 		cand.WorkspaceHint == "" &&
 		old.WorkspaceHint != nil && *old.WorkspaceHint != "" &&
@@ -1497,7 +1498,6 @@ func (c *CatalogService) applyCatalogUpdate(
 		// Probe file tail for growth outside the write transaction; re-validate
 		// against the live session + live watermark inside WithWriteTx!
 		hasAppendedRecord := false
-		isAgy := cand.SourceFormat == "agy_transcript_jsonl_v1"
 		openProspective := baseMeta.ProspectiveOrigin != nil && !baseMeta.ProspectiveOrigin.Closed
 		approved := probeSess.AccessDecision != nil && *probeSess.AccessDecision == AccessDecisionApproved
 		revoked := probeSess.AccessDecision != nil && *probeSess.AccessDecision == AccessDecisionRevoked
@@ -1893,8 +1893,8 @@ func (c *CatalogService) RefreshActive(ctx context.Context) (RefreshStats, error
 		cand := adapter.SessionCandidate{
 			RelPath:        sess.SourcePath,
 			FileID:         *foundID,
-			Fingerprint:    sessionSourceFingerprint(*foundID),
-			SourceRevision: sessionSourceRevision(*foundID),
+			Fingerprint:    adapter.SessionSourceFingerprint(*foundID),
+			SourceRevision: adapter.SessionSourceRevision(*foundID),
 		}
 		ReconcileSourceRevision(origSess, &cand)
 		revRotated := cand.SourceRevision != origSess.SourceRevision
@@ -2179,7 +2179,7 @@ func (c *CatalogService) isRootDeclaredReady(kind adapter.HostKind, rootPath str
 }
 
 func reuseUnchangedSession(existing map[string]store.Session, sourceFormat, relPath string, id security.FileIdentity) (adapter.SessionCandidate, bool) {
-	fp := sessionSourceFingerprint(id)
+	fp := adapter.SessionSourceFingerprint(id)
 	mtimeUS := identityMtimeUS(id)
 	for _, s := range existing {
 		if s.SourceFormat == sourceFormat &&
@@ -2303,14 +2303,6 @@ func roundRobinSlice[T any](items []T, after string, keyFn func(T) string) []T {
 	out = append(out, items[split:]...)
 	out = append(out, items[:split]...)
 	return out
-}
-
-func sessionSourceFingerprint(id security.FileIdentity) string {
-	return agy.SessionSourceFingerprint(id)
-}
-
-func sessionSourceRevision(id security.FileIdentity) string {
-	return agy.SessionSourceRevision(id)
 }
 
 func syncRepositoryView(dst, src *repo.RepositoryCurrentView) {
