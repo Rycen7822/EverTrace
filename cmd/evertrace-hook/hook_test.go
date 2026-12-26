@@ -1833,32 +1833,51 @@ func TestRecoveryBarrierLocatorTargetPathExtraction(t *testing.T) {
 		t.Fatalf("agy run_command cd out = %q", out)
 	}
 
+	// 8. AGY PreToolUse write_file targeting brand-new file in repo-a.
+	agyWrite := mustJSON(t, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": testConvID, "cwd": parentDir, "stepIdx": 4,
+		"toolCall": map[string]any{
+			"id": "agy_4", "name": "write_file",
+			"args": map[string]any{"Path": filepath.Join(repoA, "brand-new.txt")},
+		},
+	})
+	if out := runInParent(agyWrite); !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("agy write_file out = %q", out)
+	}
+
 	mu.Lock()
 	defer mu.Unlock()
-	if len(locs) != 7 {
-		t.Fatalf("expected 7 barrier locators, got %d: %+v", len(locs), locs)
+	if len(locs) != 8 {
+		t.Fatalf("expected 8 barrier locators, got %d: %+v", len(locs), locs)
 	}
 	wantSingle := []struct {
-		idx  int
-		path string
+		idx       int
+		path      string
+		toolName  string
+		protected []string
 	}{
-		{0, repoA},
-		{1, repoA},
-		{2, filepath.Join(repoA, "hello.txt")},
-		{4, filepath.Join(repoA, "hello.txt")},
-		{5, repoA},
-		{6, repoA},
+		{0, repoA, "bash", nil},
+		{1, repoA, "bash", nil},
+		{2, filepath.Join(repoA, "hello.txt"), "edit", []string{filepath.Join(repoA, "hello.txt")}},
+		{4, filepath.Join(repoA, "hello.txt"), "edit_file", []string{filepath.Join(repoA, "hello.txt")}},
+		{5, repoA, "run_command", nil},
+		{6, repoA, "run_command", nil},
+		{7, filepath.Join(repoA, "brand-new.txt"), "write_file", []string{filepath.Join(repoA, "brand-new.txt")}},
 	}
 	for _, tc := range wantSingle {
-		if locs[tc.idx].TargetPath != tc.path || len(locs[tc.idx].TargetPaths) != 0 {
-			t.Errorf("locs[%d] = (TargetPath=%q, TargetPaths=%v), want (%q, nil)",
-				tc.idx, locs[tc.idx].TargetPath, locs[tc.idx].TargetPaths, tc.path)
+		got := locs[tc.idx]
+		if got.TargetPath != tc.path || len(got.TargetPaths) != 0 || got.ToolName != tc.toolName ||
+			len(got.ProtectedTargets) != len(tc.protected) ||
+			(len(tc.protected) == 1 && got.ProtectedTargets[0] != tc.protected[0]) {
+			t.Errorf("locs[%d] = (TargetPath=%q, TargetPaths=%v, ToolName=%q, Protected=%v), want (%q, nil, %q, %v)",
+				tc.idx, got.TargetPath, got.TargetPaths, got.ToolName, got.ProtectedTargets, tc.path, tc.toolName, tc.protected)
 		}
 	}
 	if locs[3].TargetPath != repoA || len(locs[3].TargetPaths) != 2 ||
-		locs[3].TargetPaths[0] != repoA || locs[3].TargetPaths[1] != repoB {
-		t.Errorf("locs[3] multi = (TargetPath=%q, TargetPaths=%v), want (%q, [%q, %q])",
-			locs[3].TargetPath, locs[3].TargetPaths, repoA, repoA, repoB)
+		locs[3].TargetPaths[0] != repoA || locs[3].TargetPaths[1] != repoB ||
+		locs[3].ToolName != "bash" || len(locs[3].ProtectedTargets) != 0 {
+		t.Errorf("locs[3] multi = (TargetPath=%q, TargetPaths=%v, ToolName=%q, Protected=%v), want (%q, [%q, %q], bash, nil)",
+			locs[3].TargetPath, locs[3].TargetPaths, locs[3].ToolName, locs[3].ProtectedTargets, repoA, repoA, repoB)
 	}
 }
 

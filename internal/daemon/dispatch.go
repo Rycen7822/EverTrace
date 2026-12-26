@@ -20,6 +20,7 @@ import (
 	"evertrace/internal/forgetting"
 	"evertrace/internal/governance"
 	"evertrace/internal/hostwire"
+	hwagy "evertrace/internal/hostwire/agy"
 	hwcodex "evertrace/internal/hostwire/codex"
 	"evertrace/internal/importer"
 	"evertrace/internal/ipc"
@@ -888,7 +889,10 @@ func (d *Daemon) handleRecoveryBarrier(
 		if !ok {
 			return ipc.RecoveryTerminalResponse{}, model.NewError(model.ErrorUntrusted, "recovery target worktree unavailable")
 		}
-		worktreeRoot = wtPath
+		worktreeRoot = filepath.Clean(wtPath)
+		if resolved, err := filepath.EvalSymlinks(worktreeRoot); err == nil && resolved != "" {
+			worktreeRoot = filepath.Clean(resolved)
+		}
 	} else {
 		rID, wtID, wtPath, ok, err := d.resolveAdmittedWorktreeForPeer(ctx, cc, loc)
 		if err != nil {
@@ -902,15 +906,22 @@ func (d *Daemon) handleRecoveryBarrier(
 		worktreeRoot = wtPath
 	}
 
+	protectedTargets, allowAbsent, err := resolveProtectedBarrierTargets(loc, worktreeRoot)
+	if err != nil {
+		return ipc.RecoveryTerminalResponse{}, err
+	}
+
 	resp, err := d.recoverySvc.EvaluateAndCapture(ctx, recovery.RecoveryBarrierReq{
-		RequestID:         loc.RecoveryCaptureRequestID,
-		RepositoryID:      repoID,
-		WorktreeID:        worktreeID,
-		WorktreeRoot:      worktreeRoot,
-		AdapterManifestID: manifestID,
-		DestructiveClass:  destrClass,
-		CommandDigest:     cmdDigest,
-		NowUs:             d.nowUS(),
+		RequestID:          loc.RecoveryCaptureRequestID,
+		RepositoryID:       repoID,
+		WorktreeID:         worktreeID,
+		WorktreeRoot:       worktreeRoot,
+		AdapterManifestID:  manifestID,
+		DestructiveClass:   destrClass,
+		CommandDigest:      cmdDigest,
+		ProtectedTargets:   protectedTargets,
+		AllowAbsentTargets: allowAbsent,
+		NowUs:              d.nowUS(),
 	})
 	if err != nil {
 		if errors.Is(err, recovery.ErrNotAdmitted) {
@@ -1045,22 +1056,7 @@ func (d *Daemon) resolveAdmittedWorktreeForPeer(
 
 	// 1. Prefer validated hook target path(s), canonicalized via EvalSymlinks and
 	// matched strictly against active admitted worktrees in the daemon's DB.
-	candidates := make([]string, 0, len(loc.TargetPaths)+1)
-	if len(loc.TargetPaths) > 0 {
-		candidates = append(candidates, loc.TargetPaths...)
-	}
-	if loc.TargetPath != "" {
-		dup := false
-		for _, c := range candidates {
-			if c == loc.TargetPath {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			candidates = append(candidates, loc.TargetPath)
-		}
-	}
+	candidates := collectBarrierTargetCandidates(loc)
 	if len(candidates) > 0 {
 		var matched *admittedWorktreeEntry
 		for _, rawTarget := range candidates {
@@ -1295,6 +1291,115 @@ func isStrictAncestorOfAdmittedWorktree(
 		}
 	}
 	return false
+}
+
+func collectBarrierTargetCandidates(loc ipc.RecoveryBarrierLocator) []string {
+	total := len(loc.ProtectedTargets) + len(loc.TargetPaths) + 1
+	candidates := make([]string, 0, total)
+	seen := make(map[string]struct{}, total)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		seen[p] = struct{}{}
+		candidates = append(candidates, p)
+	}
+	for _, p := range loc.ProtectedTargets {
+		add(p)
+	}
+	for _, p := range loc.TargetPaths {
+		add(p)
+	}
+	add(loc.TargetPath)
+	return candidates
+}
+
+func allowAbsentRecoveryTargets(toolName string) bool {
+	return hwagy.AllowAbsentTargets(toolName) || toolName == "write"
+}
+
+func isStrictFileTargetTool(toolName string) bool {
+	switch toolName {
+	case "edit_file", "write_file", "edit", "write":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveProtectedBarrierTargets(
+	loc ipc.RecoveryBarrierLocator,
+	worktreeRoot string,
+) ([]string, bool, error) {
+	allowAbsent := allowAbsentRecoveryTargets(loc.ToolName)
+	canonRoot := filepath.Clean(worktreeRoot)
+	if resolved, err := filepath.EvalSymlinks(canonRoot); err == nil && resolved != "" {
+		canonRoot = filepath.Clean(resolved)
+	}
+
+	var strictRaw []string
+	if len(loc.ProtectedTargets) > 0 {
+		strictRaw = loc.ProtectedTargets
+	} else if isStrictFileTargetTool(loc.ToolName) {
+		strictRaw = collectBarrierTargetCandidates(loc)
+	}
+	if len(strictRaw) > 0 {
+		out := make([]string, 0, len(strictRaw))
+		seen := make(map[string]struct{}, len(strictRaw))
+		for _, raw := range strictRaw {
+			canon, err := canonicalizeExistingBarrierPath(raw)
+			if err != nil {
+				return nil, false, model.NewError(
+					model.ErrorScopeUnresolved,
+					"recovery protected target could not be safely canonicalized",
+				)
+			}
+			if _, dup := seen[canon]; dup {
+				continue
+			}
+			seen[canon] = struct{}{}
+			out = append(out, canon)
+		}
+		return out, allowAbsent, nil
+	}
+
+	// Shell/command or legacy routing targets: protect existing regular files
+	// strictly inside the admitted worktree while skipping directories, absent
+	// paths (e.g. rm -f nonexistent, cp/tee/redirection creating new files),
+	// and outside-worktree paths so shell commands never suffer false denials.
+	candidates := collectBarrierTargetCandidates(loc)
+	if len(candidates) == 0 {
+		return nil, false, nil
+	}
+	var (
+		out  []string
+		seen = make(map[string]struct{}, len(candidates))
+	)
+	for _, raw := range candidates {
+		canon, err := canonicalizeExistingBarrierPath(raw)
+		if err != nil {
+			return nil, false, model.NewError(
+				model.ErrorScopeUnresolved,
+				"recovery target path could not be safely canonicalized",
+			)
+		}
+		if canon == canonRoot || !hwcodex.PathHasPrefix(canon, canonRoot) {
+			continue
+		}
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		info, err := os.Lstat(canon)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		seen[canon] = struct{}{}
+		out = append(out, canon)
+	}
+	return out, false, nil
 }
 
 // --- Audit Idempotency Helpers ---

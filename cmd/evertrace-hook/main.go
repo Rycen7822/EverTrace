@@ -584,8 +584,27 @@ func checkPretoolBudgetOrBlock(
 }
 
 type recoveryTargetHint struct {
-	targetPath  string
-	targetPaths []string
+	targetPath       string
+	targetPaths      []string
+	toolName         string
+	protectedTargets []string
+}
+
+func sanitizeLocatorToolName(name string) string {
+	if !codex.ValidBoundedText(name, 512) {
+		return ""
+	}
+	return name
+}
+
+func sanitizeNonFileToolName(name string) string {
+	clean := sanitizeLocatorToolName(name)
+	switch clean {
+	case "edit_file", "write_file", "edit", "write":
+		return ""
+	default:
+		return clean
+	}
 }
 
 func blockingRecoveryPretool(
@@ -631,7 +650,12 @@ func extractRecoveryTargetHint(
 		}
 		switch parsed.Kind {
 		case pi.PretoolBash:
-			return shellTargetHint(parsed.Command, normCwd)
+			hint, ok := shellTargetHint(parsed.Command, normCwd)
+			if !ok {
+				return recoveryTargetHint{}, false
+			}
+			hint.toolName = "bash"
+			return hint, true
 		case pi.PretoolCustomTool:
 			return piCustomToolTargetHint(payload, parsed.ToolName, normCwd)
 		default:
@@ -648,12 +672,24 @@ func extractRecoveryTargetHint(
 			if parsed.CommandCwd != "" {
 				effectiveCwd = parsed.CommandCwd
 			}
-			return shellTargetHint(parsed.Command, effectiveCwd)
+			hint, ok := shellTargetHint(parsed.Command, effectiveCwd)
+			if !ok {
+				return recoveryTargetHint{}, false
+			}
+			hint.toolName = "run_command"
+			return hint, true
 		case agy.PretoolMutationTool:
 			if parsed.TargetPath != "" {
-				return recoveryTargetHint{targetPath: parsed.TargetPath}, true
+				return recoveryTargetHint{
+					targetPath:       parsed.TargetPath,
+					toolName:         sanitizeLocatorToolName(parsed.ToolName),
+					protectedTargets: []string{parsed.TargetPath},
+				}, true
 			}
-			return recoveryTargetHint{targetPath: normCwd}, true
+			return recoveryTargetHint{
+				targetPath: normCwd,
+				toolName:   sanitizeNonFileToolName(parsed.ToolName),
+			}, true
 		default:
 			return recoveryTargetHint{targetPath: normCwd}, true
 		}
@@ -703,7 +739,10 @@ func piCustomToolTargetHint(payload, toolName, normCwd string) (recoveryTargetHi
 	switch toolName {
 	case "edit", "write", "edit_file", "write_file":
 	default:
-		return recoveryTargetHint{targetPath: normCwd}, true
+		return recoveryTargetHint{
+			targetPath: normCwd,
+			toolName:   sanitizeNonFileToolName(toolName),
+		}, true
 	}
 	obj, err := jsonscan.DecodeExactJSONObject([]byte(payload))
 	if err != nil {
@@ -746,11 +785,17 @@ func piCustomToolTargetHint(payload, toolName, normCwd string) (recoveryTargetHi
 		return recoveryTargetHint{targetPath: normCwd}, true
 	}
 	if len(unique) == 1 {
-		return recoveryTargetHint{targetPath: unique[0]}, true
+		return recoveryTargetHint{
+			targetPath:       unique[0],
+			toolName:         toolName,
+			protectedTargets: unique,
+		}, true
 	}
 	return recoveryTargetHint{
-		targetPath:  unique[0],
-		targetPaths: unique,
+		targetPath:       unique[0],
+		targetPaths:      unique,
+		toolName:         toolName,
+		protectedTargets: unique,
 	}, true
 }
 
@@ -803,6 +848,8 @@ func executeRecoveryBarrier(
 		PendingRevisionID:        model.NewRevisionID(),
 		TargetPath:               target.targetPath,
 		TargetPaths:              target.targetPaths,
+		ToolName:                 target.toolName,
+		ProtectedTargets:         target.protectedTargets,
 	}
 	term, err := client.RequestRecoveryBarrier(ctx, loc)
 	if err != nil {

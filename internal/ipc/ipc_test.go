@@ -1185,24 +1185,29 @@ func TestRecoveryBarrierLocatorTargetPathWireAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MarshalCanonical legacy: %v", err)
 	}
-	if strings.Contains(string(rawLegacy), "target_path") {
-		t.Fatalf("legacy locator must omit target_path/target_paths, got %s", rawLegacy)
+	if strings.Contains(string(rawLegacy), "target_path") ||
+		strings.Contains(string(rawLegacy), "tool_name") ||
+		strings.Contains(string(rawLegacy), "protected_targets") {
+		t.Fatalf("legacy locator must omit optional target/tool fields, got %s", rawLegacy)
 	}
 	var decodedLegacy RecoveryBarrierLocator
 	if err := codec.UnmarshalStrict(rawLegacy, &decodedLegacy); err != nil {
 		t.Fatalf("UnmarshalStrict legacy: %v", err)
 	}
-	if decodedLegacy.TargetPath != "" || len(decodedLegacy.TargetPaths) != 0 {
-		t.Fatalf("decoded legacy target fields should be empty, got %+v", decodedLegacy)
+	if decodedLegacy.TargetPath != "" || len(decodedLegacy.TargetPaths) != 0 ||
+		decodedLegacy.ToolName != "" || len(decodedLegacy.ProtectedTargets) != 0 {
+		t.Fatalf("decoded legacy target/tool fields should be empty, got %+v", decodedLegacy)
 	}
 
-	// 2. Locator carrying TargetPath and TargetPaths round-trips cleanly.
+	// 2. Locator carrying TargetPath, TargetPaths, ToolName, and ProtectedTargets round-trips cleanly.
 	withTargets := RecoveryBarrierLocator{
 		SpoolRecordID:            "rec:targets",
 		RecoveryCaptureRequestID: reqID,
 		PendingRevisionID:        revID,
 		TargetPath:               "/work/repo-a",
 		TargetPaths:              []string{"/work/repo-a", "/work/repo-b/file.txt"},
+		ToolName:                 "write_file",
+		ProtectedTargets:         []string{"/work/repo-a/new.txt"},
 	}
 	if !withTargets.Validate() {
 		t.Fatal("locator with valid target paths must validate")
@@ -1216,11 +1221,13 @@ func TestRecoveryBarrierLocatorTargetPathWireAndValidation(t *testing.T) {
 		t.Fatalf("UnmarshalStrict withTargets: %v", err)
 	}
 	if decodedWith.TargetPath != withTargets.TargetPath || len(decodedWith.TargetPaths) != 2 ||
-		decodedWith.TargetPaths[0] != "/work/repo-a" || decodedWith.TargetPaths[1] != "/work/repo-b/file.txt" {
+		decodedWith.TargetPaths[0] != "/work/repo-a" || decodedWith.TargetPaths[1] != "/work/repo-b/file.txt" ||
+		decodedWith.ToolName != "write_file" || len(decodedWith.ProtectedTargets) != 1 ||
+		decodedWith.ProtectedTargets[0] != "/work/repo-a/new.txt" {
 		t.Fatalf("decoded withTargets mismatch: %+v", decodedWith)
 	}
 
-	// 3. Invalid target paths fail Validate().
+	// 3. Invalid target paths, tool_name, or protected_targets fail Validate().
 	badCases := []RecoveryBarrierLocator{
 		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPath: "relative/path"},
 		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPath: "/work/../etc"},
@@ -1228,6 +1235,14 @@ func TestRecoveryBarrierLocatorTargetPathWireAndValidation(t *testing.T) {
 		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPaths: []string{"/work/ok", "rel/bad"}},
 		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPaths: []string{""}},
 		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, TargetPaths: make([]string, MaxRecoveryBarrierTargetPaths+1)},
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, ToolName: "bad\ntool"},
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, ToolName: strings.Repeat("a", 513)},
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, ProtectedTargets: []string{"rel/bad"}},
+		{SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID, ProtectedTargets: []string{"/work/../etc"}},
+		{
+			SpoolRecordID: "rec:1", RecoveryCaptureRequestID: reqID, PendingRevisionID: revID,
+			ProtectedTargets: make([]string, MaxRecoveryBarrierTargetPaths+1),
+		},
 	}
 	for i, tc := range badCases {
 		if tc.Validate() {

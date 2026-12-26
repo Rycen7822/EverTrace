@@ -796,3 +796,377 @@ func TestDaemonRecoveryBarrierFailsClosedOnAncestorTargets(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonRecoveryBarrierProtectedTargetsAndAllowAbsent(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	env := newTestDaemonEnv(t, "")
+	workDir := filepath.Join(env.root, "work")
+	repoA := filepath.Join(workDir, "repoA")
+	subDir := filepath.Join(repoA, "subdir")
+	outsideDir := filepath.Join(env.root, "outside")
+	for _, dir := range []string{subDir, outsideDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repoA}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	runGit("init", "-q")
+	helloPath := filepath.Join(repoA, "hello.txt")
+	subFile := filepath.Join(subDir, "nested.txt")
+	if err := os.WriteFile(helloPath, []byte("v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(subFile, []byte("nested\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "hello.txt", "subdir/nested.txt")
+	runGit("commit", "-q", "-m", "init")
+	if err := os.WriteFile(helloPath, []byte("v2-dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(repoA, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo %s: %v", fifoPath, err)
+	}
+
+	repoAID := model.NewRepositoryID()
+	wtAID := model.NewWorktreeID()
+	{
+		var gitStat syscall.Stat_t
+		if err := syscall.Lstat(filepath.Join(repoA, ".git"), &gitStat); err != nil {
+			t.Fatal(err)
+		}
+		st, err := store.OpenWriter(env.dataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nowUS := time.Now().UnixMicro()
+		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+			if err := tx.UpsertRepository(store.Repository{
+				RepositoryID:       repoAID.String(),
+				RepositoryRevision: 1,
+				ObjectFormat:       "sha1",
+				CommonDirDev:       int64(gitStat.Dev),
+				CommonDirIno:       int64(gitStat.Ino),
+				CurrentPath:        repoA,
+				RecordedAtUS:       nowUS,
+				PayloadJSON:        `{}`,
+			}); err != nil {
+				return err
+			}
+			return tx.UpsertWorktree(store.Worktree{
+				WorktreeID:       wtAID.String(),
+				WorktreeRevision: 1,
+				IsCurrent:        true,
+				RepositoryID:     repoAID.String(),
+				Kind:             "main",
+				Lifecycle:        "active",
+				CurrentPath:      &repoA,
+				RecordedAtUS:     nowUS,
+				PayloadJSON:      `{}`,
+			})
+		}); err != nil {
+			_ = st.Close()
+			t.Fatal(err)
+		}
+		_ = st.Close()
+	}
+
+	d, _, _ := startTestDaemon(t, env, Options{RecoveryAdapterManifestID: "manifest-gap5a"})
+	hookBin := filepath.Join(t.TempDir(), "evertrace-hook")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-o", hookBin, "../../cmd/evertrace-hook")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build evertrace-hook: %v\n%s", err, out)
+	}
+	snapPath := hostwire.SnapshotPath(d.DataDir())
+
+	runHook := func(procCwd string, payload map[string]any) string {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(hookBin, "--runtime-snapshot", snapPath)
+		cmd.Dir = procCwd
+		cmd.Stdin = bytes.NewReader(raw)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("evertrace-hook: %v stderr=%q", err, stderr.String())
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected stderr: %q", stderr.String())
+		}
+		return stdout.String()
+	}
+
+	latestBundle := func() (status, fp string, count int) {
+		t.Helper()
+		err := d.Store().WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+			stmt, _, err := rx.Conn().Prepare(`
+				SELECT status, COALESCE(fence_fingerprint, '')
+				FROM recovery_bundles
+				WHERE worktree_id = ?
+				ORDER BY rowid DESC
+				LIMIT 1
+			`)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			stmt.BindText(1, wtAID.String())
+			if stmt.Step() {
+				status = stmt.ColumnText(0)
+				fp = stmt.ColumnText(1)
+			}
+			if err := stmt.Err(); err != nil {
+				return err
+			}
+			cntStmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM recovery_bundles WHERE worktree_id = ?`)
+			if err != nil {
+				return err
+			}
+			defer cntStmt.Close()
+			cntStmt.BindText(1, wtAID.String())
+			if cntStmt.Step() {
+				count = int(cntStmt.ColumnInt64(0))
+			}
+			return cntStmt.Err()
+		})
+		if err != nil {
+			t.Fatalf("query recovery_bundles: %v", err)
+		}
+		return status, fp, count
+	}
+
+	const convID = "2ef42da6-2578-4c43-856c-b2f85c301c24"
+
+	// 1. Existing target inside admitted worktree is validated & hashed in ProtectedTargets.
+	// Compare fence_fingerprint for git reset --hard (no ProtectedTargets) vs AGY edit_file
+	// on hello.txt vs Pi bash `rm hello.txt` on the exact same repo state.
+	out := runHook(outsideDir, map[string]any{
+		"host_kind": "pi", "cwd": repoA, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "gap5a",
+		"tool_input": map[string]any{"command": "git reset --hard"}, "tool_name": "bash",
+		"tool_use_id": "call_git_reset", "transcript_path": nil, "turn_id": "t1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("git reset --hard expected allow, got %q", out)
+	}
+	stReset, fpReset, _ := latestBundle()
+	if stReset != "complete" || !strings.HasPrefix(fpReset, "recovery-fence-v2:") {
+		t.Fatalf("git reset bundle = (%q, %q), want complete + recovery-fence-v2", stReset, fpReset)
+	}
+
+	out = runHook(outsideDir, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": convID, "cwd": outsideDir, "stepIdx": 1,
+		"toolCall": map[string]any{
+			"id": "agy_edit_existing", "name": "edit_file",
+			"args": map[string]any{"Path": helloPath},
+		},
+	})
+	if !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("AGY edit_file existing expected allow, got %q", out)
+	}
+	stEdit, fpEdit, _ := latestBundle()
+	if stEdit != "complete" || !strings.HasPrefix(fpEdit, "recovery-fence-v2:") {
+		t.Fatalf("AGY edit_file bundle = (%q, %q), want complete + recovery-fence-v2", stEdit, fpEdit)
+	}
+	if fpEdit == fpReset {
+		t.Fatalf("edit_file ProtectedTargets must hash target into fence_fingerprint: fpEdit == fpReset == %q", fpEdit)
+	}
+
+	// Pi bash `rm hello.txt` also hashes the existing regular target identically to edit_file.
+	out = runHook(outsideDir, map[string]any{
+		"host_kind": "pi", "cwd": outsideDir, "hook_event_name": "PreToolUse",
+		"model": "claude", "permission_mode": "default", "session_id": "gap5a",
+		"tool_input": map[string]any{"command": "rm " + helloPath}, "tool_name": "bash",
+		"tool_use_id": "call_rm_existing", "transcript_path": nil, "turn_id": "t1",
+	})
+	if !strings.Contains(out, `"permissionDecision":"allow"`) {
+		t.Fatalf("Pi bash rm existing expected allow, got %q", out)
+	}
+	stRm, fpRm, _ := latestBundle()
+	if stRm != "complete" || fpRm != fpEdit {
+		t.Fatalf("Pi bash rm existing bundle = (%q, %q), want (complete, %q)", stRm, fpRm, fpEdit)
+	}
+
+	// Updating hello.txt mtime without changing contents or git diff MUST change the
+	// ProtectedTargets fence fingerprint for edit_file while leaving git reset unchanged.
+	nextTime := time.Now().Add(5 * time.Second).Truncate(time.Second)
+	if err := os.Chtimes(helloPath, nextTime, nextTime); err != nil {
+		t.Fatalf("Chtimes hello.txt: %v", err)
+	}
+	out = runHook(outsideDir, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": convID, "cwd": outsideDir, "stepIdx": 2,
+		"toolCall": map[string]any{
+			"id": "agy_edit_chtimes", "name": "edit_file",
+			"args": map[string]any{"Path": helloPath},
+		},
+	})
+	if !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("AGY edit_file after Chtimes expected allow, got %q", out)
+	}
+	_, fpEditAfter, _ := latestBundle()
+	if fpEditAfter == fpEdit {
+		t.Fatalf("changing protected target mtime must change fence_fingerprint: still %q", fpEditAfter)
+	}
+
+	// 2. write_file (and Pi write) on a brand-new absent file sets AllowAbsentTargets=true and succeeds.
+	newFile := filepath.Join(repoA, "new-sub", "brand-new.txt")
+	out = runHook(outsideDir, map[string]any{
+		"hookEventName": "PreToolUse", "conversationId": convID, "cwd": outsideDir, "stepIdx": 3,
+		"toolCall": map[string]any{
+			"id": "agy_write_absent", "name": "write_file",
+			"args": map[string]any{"Path": newFile, "Content": "created"},
+		},
+	})
+	if !strings.Contains(out, `"decision":"allow"`) {
+		t.Fatalf("AGY write_file absent expected allow, got %q", out)
+	}
+	stWrite, fpWrite, _ := latestBundle()
+	if stWrite != "complete" || !strings.HasPrefix(fpWrite, "recovery-fence-v2:") {
+		t.Fatalf("AGY write_file absent bundle = (%q, %q), want complete + recovery-fence-v2", stWrite, fpWrite)
+	}
+	if fpWrite == fpReset || fpWrite == fpEditAfter {
+		t.Fatalf("write_file absent target must hash absent fence entry: fpWrite=%q fpReset=%q fpEdit=%q",
+			fpWrite, fpReset, fpEditAfter)
+	}
+
+	// 3. edit_file (and Pi edit/edit_file) on absent, directory, or FIFO targets MUST fail closed.
+	missingPath := filepath.Join(repoA, "does-not-exist.txt")
+	for _, tc := range []struct {
+		name     string
+		toolName string
+		path     string
+	}{
+		{"agy_edit_absent", "edit_file", missingPath},
+		{"agy_edit_subdir", "edit_file", subDir},
+		{"agy_edit_root", "edit_file", repoA},
+		{"agy_edit_fifo", "edit_file", fifoPath},
+		{"agy_write_subdir", "write_file", subDir},
+		{"agy_write_fifo", "write_file", fifoPath},
+	} {
+		out = runHook(outsideDir, map[string]any{
+			"hookEventName": "PreToolUse", "conversationId": convID, "cwd": outsideDir, "stepIdx": 4,
+			"toolCall": map[string]any{
+				"id": "call_" + tc.name, "name": tc.toolName,
+				"args": map[string]any{"Path": tc.path},
+			},
+		})
+		if !strings.Contains(out, `"decision":"deny"`) {
+			t.Errorf("%s expected fail-closed deny, got %q", tc.name, out)
+		}
+		if st, _, _ := latestBundle(); st != "failed" {
+			t.Errorf("%s expected terminal failed bundle row, got %q", tc.name, st)
+		}
+	}
+
+	for _, toolName := range []string{"edit", "edit_file"} {
+		out = runHook(outsideDir, map[string]any{
+			"host_kind": "pi", "cwd": outsideDir, "hook_event_name": "PreToolUse",
+			"model": "claude", "permission_mode": "default", "session_id": "gap5a",
+			"tool_input": map[string]any{"path": missingPath}, "tool_name": toolName,
+			"tool_use_id": "call_pi_" + toolName + "_absent", "transcript_path": nil, "turn_id": "t1",
+		})
+		if !strings.Contains(out, `"permissionDecision":"deny"`) {
+			t.Errorf("Pi %s on absent target expected fail-closed deny, got %q", toolName, out)
+		}
+	}
+
+	// Direct UDS IPC check: edit_file on absent target returns ErrorInternal (NOT ErrNotAdmitted),
+	// while write_file on absent target succeeds with StatusComplete.
+	hook, err := ipc.Connect(context.Background(), d.SocketPath(), testBuildVersion, ipc.ClientHook, 5*time.Second)
+	if err != nil {
+		t.Fatalf("Connect hook: %v", err)
+	}
+	defer hook.Close()
+
+	_, err = hook.RequestRecoveryBarrier(context.Background(), ipc.RecoveryBarrierLocator{
+		SpoolRecordID:            "spool-direct-edit-absent",
+		RecoveryCaptureRequestID: model.NewRecoveryCaptureRequestID(),
+		PendingRevisionID:        model.NewRevisionID(),
+		TargetPath:               missingPath,
+		ToolName:                 "edit_file",
+	})
+	if code, ok := ipc.ErrorCodeOf(err); !ok || code != model.ErrorInternal {
+		t.Fatalf("direct edit_file absent err = %v, want ErrorInternal (fail closed)", err)
+	}
+	termWrite, err := hook.RequestRecoveryBarrier(context.Background(), ipc.RecoveryBarrierLocator{
+		SpoolRecordID:            "spool-direct-write-absent",
+		RecoveryCaptureRequestID: model.NewRecoveryCaptureRequestID(),
+		PendingRevisionID:        model.NewRevisionID(),
+		TargetPath:               filepath.Join(repoA, "direct-new.txt"),
+		ToolName:                 "write_file",
+	})
+	if err != nil || termWrite.Status != ipc.RecoveryRequestComplete || termWrite.RecoveryBundleID == nil {
+		t.Fatalf("direct write_file absent failed: term=%+v err=%v", termWrite, err)
+	}
+
+	// 4. Bash / shell commands work cleanly without false denials on directories,
+	// absent files, or shell redirections creating new files.
+	bashAllowCases := []struct {
+		name string
+		cwd  string
+		cmd  string
+	}{
+		{"rm_f_nonexistent", repoA, "rm -f " + missingPath},
+		{"rm_rf_subdir", outsideDir, "rm -rf " + subDir},
+		{"redir_new_file", outsideDir, "rm " + filepath.Join(outsideDir, "x") + " && echo hi > " + filepath.Join(repoA, "redir-new.txt")},
+		{"cp_new_file", outsideDir, "rm " + filepath.Join(outsideDir, "x") + " && cp /dev/null " + filepath.Join(repoA, "cp-new.txt")},
+		{"tee_new_file", outsideDir, "rm " + filepath.Join(outsideDir, "x") + " && tee " + filepath.Join(repoA, "tee-new.txt")},
+	}
+	for _, tc := range bashAllowCases {
+		_, _, beforeCnt := latestBundle()
+		out = runHook(tc.cwd, map[string]any{
+			"host_kind": "pi", "cwd": tc.cwd, "hook_event_name": "PreToolUse",
+			"model": "claude", "permission_mode": "default", "session_id": "gap5a",
+			"tool_input": map[string]any{"command": tc.cmd}, "tool_name": "bash",
+			"tool_use_id": "call_bash_" + tc.name, "transcript_path": nil, "turn_id": "t1",
+		})
+		if !strings.Contains(out, `"permissionDecision":"allow"`) {
+			t.Errorf("Pi bash %s (%q) expected allow, got %q", tc.name, tc.cmd, out)
+		}
+		st, _, afterCnt := latestBundle()
+		if st != "complete" || afterCnt != beforeCnt+1 {
+			t.Errorf("Pi bash %s bundle = (status=%q count=%d->%d), want complete +1", tc.name, st, beforeCnt, afterCnt)
+		}
+	}
+
+	for _, tc := range []struct{ name, cmd string }{
+		{"agy_rm_f_nonexistent", "rm -f " + missingPath},
+		{"agy_rm_rf_subdir", "rm -rf " + subDir},
+	} {
+		_, _, beforeCnt := latestBundle()
+		out = runHook(outsideDir, map[string]any{
+			"hookEventName": "PreToolUse", "conversationId": convID, "cwd": outsideDir, "stepIdx": 5,
+			"toolCall": map[string]any{
+				"id": "call_" + tc.name, "name": "run_command",
+				"args": map[string]any{"CommandLine": tc.cmd},
+			},
+		})
+		if !strings.Contains(out, `"decision":"allow"`) {
+			t.Errorf("AGY run_command %s (%q) expected allow, got %q", tc.name, tc.cmd, out)
+		}
+		st, _, afterCnt := latestBundle()
+		if st != "complete" || afterCnt != beforeCnt+1 {
+			t.Errorf("AGY run_command %s bundle = (status=%q count=%d->%d), want complete +1", tc.name, st, beforeCnt, afterCnt)
+		}
+	}
+}

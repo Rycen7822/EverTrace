@@ -163,6 +163,8 @@ type RecoveryBarrierLocator struct {
 	PendingRevisionID        model.RevisionID               `json:"pending_revision_id"`
 	TargetPath               string                         `json:"target_path,omitempty"`
 	TargetPaths              []string                       `json:"target_paths,omitempty"`
+	ToolName                 string                         `json:"tool_name,omitempty"`
+	ProtectedTargets         []string                       `json:"protected_targets,omitempty"`
 }
 
 func (l RecoveryBarrierLocator) Validate() bool {
@@ -184,6 +186,17 @@ func (l RecoveryBarrierLocator) Validate() bool {
 		return false
 	}
 	for _, p := range l.TargetPaths {
+		if !isValidLexicalAbsPath(p, 4096) {
+			return false
+		}
+	}
+	if len(l.ToolName) > 512 || hasControlChars(l.ToolName) {
+		return false
+	}
+	if len(l.ProtectedTargets) > MaxRecoveryBarrierTargetPaths {
+		return false
+	}
+	for _, p := range l.ProtectedTargets {
 		if !isValidLexicalAbsPath(p, 4096) {
 			return false
 		}
