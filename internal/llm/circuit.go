@@ -201,15 +201,8 @@ func LLMEndpointForConfig(cfg config.LlmConfig) (string, bool) {
 	if !cfg.Enabled {
 		return "", false
 	}
-	var path string
-	switch cfg.Provider {
-	case "openai_compatible":
-		path = "chat/completions"
-	case "openai_responses":
-		path = "responses"
-	case "anthropic":
-		path = "messages"
-	default:
+	_, path, ok := providerWireSpec(cfg.Provider)
+	if !ok {
 		return "", false
 	}
 	base := strings.TrimRight(cfg.BaseURL.String(), "/")

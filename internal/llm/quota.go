@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -52,6 +53,77 @@ type JobBudget struct {
 	MaxOutputTokens *uint64 `json:"max_output_tokens,omitempty"`
 	MaxCalls        *uint32 `json:"max_calls,omitempty"`
 	MaxWallTimeMs   uint64  `json:"max_wall_time_ms"`
+}
+
+// CappedWallTimeMs computes the positive millisecond wall-time budget bounded
+// by cfg.Timeout, caller maxWallTime (when > 0), and cfg.DailyWallTimeBudget.
+func CappedWallTimeMs(cfg config.LlmConfig, maxWallTime time.Duration) (uint64, error) {
+	timeoutMs := satMulU64(cfg.Timeout.Seconds(), 1_000)
+	dailyMs := satMulU64(cfg.DailyWallTimeBudget.Seconds(), 1_000)
+	wallMs := uint64(math.MaxUint64)
+	if maxWallTime > 0 {
+		wallMs = uint64(maxWallTime / time.Millisecond)
+	}
+	ms := min(timeoutMs, min(wallMs, dailyMs))
+	if ms == 0 {
+		return 0, fmt.Errorf("%w: wall time budget must be positive", ErrInvalidConfig)
+	}
+	return ms, nil
+}
+
+// BuildLLMJobBudget constructs a durable JobBudget for single-stage LLM jobs,
+// capping wall time via CappedWallTimeMs and clamping token caps into [1, cap].
+func BuildLLMJobBudget(
+	cfg config.LlmConfig,
+	maxWallTime time.Duration,
+	maxItems uint32,
+	maxBytes uint64,
+	maxInCap uint64,
+	maxOutCap uint64,
+	maxCalls uint32,
+) (JobBudget, error) {
+	maxWallMs, err := CappedWallTimeMs(cfg, maxWallTime)
+	if err != nil {
+		return JobBudget{}, err
+	}
+	items := maxItems
+	bytes := maxBytes
+	inTok := clampU64(cfg.DailyInputTokenBudget, 1, maxInCap)
+	outTok := clampU64(cfg.DailyOutputTokenBudget, 1, maxOutCap)
+	calls := maxCalls
+	return JobBudget{
+		MaxItems:        &items,
+		MaxBytes:        &bytes,
+		MaxInputTokens:  &inTok,
+		MaxOutputTokens: &outTok,
+		MaxCalls:        &calls,
+		MaxWallTimeMs:   maxWallMs,
+	}, nil
+}
+
+// DecodeJobBudget decodes a jobs.budget_json string into a JobBudget.
+// Empty input returns a zero JobBudget and nil error.
+func DecodeJobBudget(raw string) (JobBudget, error) {
+	if raw == "" {
+		return JobBudget{}, nil
+	}
+	var b JobBudget
+	if err := json.Unmarshal([]byte(raw), &b); err != nil {
+		return JobBudget{}, err
+	}
+	return b, nil
+}
+
+// BudgetMaxOutputTokens extracts a positive MaxOutputTokens cap from budgetJSON,
+// returning fallback when budgetJSON is empty, malformed, or unset/zero.
+func BudgetMaxOutputTokens(budgetJSON string, fallback uint64) uint64 {
+	if budgetJSON == "" {
+		return fallback
+	}
+	if b, err := DecodeJobBudget(budgetJSON); err == nil && b.MaxOutputTokens != nil && *b.MaxOutputTokens > 0 {
+		return *b.MaxOutputTokens
+	}
+	return fallback
 }
 
 // ClaimReservation computes the worst-case daily quota reservation held while
@@ -128,11 +200,6 @@ func UTCDay(nowUS int64) int64 {
 	return divEuclid(nowUS, UTCDayUS)
 }
 
-// UTCDayStartUS returns the inclusive UTC midnight start (microseconds) for nowUS.
-func UTCDayStartUS(nowUS int64) int64 {
-	return UTCDay(nowUS) * UTCDayUS
-}
-
 // NextUTCMidnightUS returns the next UTC 00:00:00 boundary (microseconds) strictly after nowUS.
 func NextUTCMidnightUS(nowUS int64) int64 {
 	day := UTCDay(nowUS)
@@ -165,24 +232,6 @@ func SubUsage(a, b Usage) Usage {
 		Calls:        satSubU32(a.Calls, b.Calls),
 		WallTimeUS:   satSubU64(a.WallTimeUS, b.WallTimeUS),
 	}
-}
-
-// QuotaWithinBudget checks whether usage is within cfg's daily limits.
-// DailyCallBudget is uint32 (supporting 4294967295 / u32::MAX with zero overflow).
-// When UnlimitedTokenBudget == true, token caps are skipped while call and wall-time
-// budgets remain strictly enforced.
-func QuotaWithinBudget(cfg config.LlmConfig, usage Usage) bool {
-	if usage.Calls > cfg.DailyCallBudget {
-		return false
-	}
-	if usage.WallTimeUS > DailyWallTimeBudgetUS(cfg) {
-		return false
-	}
-	if cfg.UnlimitedTokenBudget {
-		return true
-	}
-	return usage.InputTokens <= cfg.DailyInputTokenBudget &&
-		usage.OutputTokens <= cfg.DailyOutputTokenBudget
 }
 
 // QuotaAllowsAdditional checks whether current + reserve fits within cfg's daily budget
@@ -735,4 +784,8 @@ func satSubU32(a, b uint32) uint32 {
 		return 0
 	}
 	return a - b
+}
+
+func clampU64(v, lo, hi uint64) uint64 {
+	return min(max(v, lo), hi)
 }

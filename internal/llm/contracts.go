@@ -164,6 +164,7 @@ type QuotaLedger interface {
 	ReserveDeepSearch(ctx context.Context, src DailyUsageSource, cfg config.LlmConfig, need Usage, reserveDeadline time.Time) (*DeepSearchReservation, error)
 	RecordExtraUsage(ctx context.Context, used Usage, nowUS int64) error
 	ReloadDayIfNeeded(nowUS int64) error
+	InteractiveUsage(nowUS int64) Usage
 }
 
 // EnvLookup resolves an environment variable name to its value.

@@ -540,3 +540,102 @@ func TestFileQuotaLedgerConcurrentMidnightRolloverStress(t *testing.T) {
 		t.Fatalf("phase 2 dayD2 usage unexpectedly zero after concurrent dayD2 writes")
 	}
 }
+
+func TestLLMJobBudgetBuildersAndDecoders(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.DefaultConfig().Llm
+	cfg.Timeout = mustTestDur(t, "90s")
+	cfg.DailyWallTimeBudget = mustTestDur(t, "120s")
+	cfg.DailyInputTokenBudget = 50_000
+	cfg.DailyOutputTokenBudget = 2_000
+
+	// CappedWallTimeMs takes min(timeout, maxWallTime, dailyWallTime).
+	ms, err := CappedWallTimeMs(cfg, 45*time.Second)
+	if err != nil || ms != 45_000 {
+		t.Fatalf("CappedWallTimeMs(45s)=(%d, %v), want (45000, nil)", ms, err)
+	}
+	// Caller maxWallTime <= 0 falls back to min(timeout, dailyWallTime).
+	ms, err = CappedWallTimeMs(cfg, 0)
+	if err != nil || ms != 90_000 {
+		t.Fatalf("CappedWallTimeMs(0)=(%d, %v), want (90000, nil)", ms, err)
+	}
+	// DailyWallTimeBudget tighter than timeout caps the result.
+	tightCfg := cfg
+	tightCfg.DailyWallTimeBudget = mustTestDur(t, "30s")
+	ms, err = CappedWallTimeMs(tightCfg, 60*time.Second)
+	if err != nil || ms != 30_000 {
+		t.Fatalf("CappedWallTimeMs(tight daily)=(%d, %v), want (30000, nil)", ms, err)
+	}
+	// Non-positive resulting wall time returns ErrInvalidConfig.
+	if _, err := CappedWallTimeMs(cfg, 500*time.Microsecond); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("CappedWallTimeMs(<1ms) err=%v, want ErrInvalidConfig", err)
+	}
+	zeroCfg := cfg
+	zeroCfg.Timeout = config.DurationValue{}
+	if _, err := CappedWallTimeMs(zeroCfg, 30*time.Second); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("CappedWallTimeMs(timeout=0) err=%v, want ErrInvalidConfig", err)
+	}
+
+	// BuildLLMJobBudget clamps token caps into [1, cap] against cfg daily limits.
+	b, err := BuildLLMJobBudget(cfg, 60*time.Second, 8, 256*1024, 24_576, 4_096, 2)
+	if err != nil {
+		t.Fatalf("BuildLLMJobBudget: %v", err)
+	}
+	if b.MaxItems == nil || *b.MaxItems != 8 ||
+		b.MaxBytes == nil || *b.MaxBytes != 256*1024 ||
+		b.MaxInputTokens == nil || *b.MaxInputTokens != 24_576 ||
+		b.MaxOutputTokens == nil || *b.MaxOutputTokens != 2_000 ||
+		b.MaxCalls == nil || *b.MaxCalls != 2 ||
+		b.MaxWallTimeMs != 60_000 {
+		t.Fatalf("unexpected BuildLLMJobBudget result: %+v", b)
+	}
+	zeroTokCfg := cfg
+	zeroTokCfg.DailyInputTokenBudget = 0
+	zeroTokCfg.DailyOutputTokenBudget = 0
+	bZero, err := BuildLLMJobBudget(zeroTokCfg, 0, 1, 1024, 16_384, 4_096, 1)
+	if err != nil {
+		t.Fatalf("BuildLLMJobBudget(zero token budgets): %v", err)
+	}
+	if *bZero.MaxInputTokens != 1 || *bZero.MaxOutputTokens != 1 {
+		t.Fatalf("expected token lower clamp to 1, got in=%d out=%d", *bZero.MaxInputTokens, *bZero.MaxOutputTokens)
+	}
+
+	// DecodeJobBudget handles empty, valid, and malformed payloads.
+	emptyBudget, err := DecodeJobBudget("")
+	if err != nil || emptyBudget != (JobBudget{}) {
+		t.Fatalf("DecodeJobBudget(\"\")=(%+v, %v), want zero", emptyBudget, err)
+	}
+	decoded, err := DecodeJobBudget(`{"max_output_tokens":1536,"max_wall_time_ms":30000}`)
+	if err != nil || decoded.MaxOutputTokens == nil || *decoded.MaxOutputTokens != 1536 || decoded.MaxWallTimeMs != 30_000 {
+		t.Fatalf("DecodeJobBudget(valid)=(%+v, %v)", decoded, err)
+	}
+	if _, err := DecodeJobBudget("{not-json"); err == nil {
+		t.Fatalf("DecodeJobBudget(malformed) expected error")
+	}
+
+	// BudgetMaxOutputTokens extracts positive cap and falls back otherwise.
+	if got := BudgetMaxOutputTokens(`{"max_output_tokens":1536}`, 4096); got != 1536 {
+		t.Fatalf("BudgetMaxOutputTokens(valid)=%d, want 1536", got)
+	}
+	for _, tc := range []string{"", "{}", `{"max_output_tokens":0}`, "{bad"} {
+		if got := BudgetMaxOutputTokens(tc, 4096); got != 4096 {
+			t.Fatalf("BudgetMaxOutputTokens(%q)=%d, want fallback 4096", tc, got)
+		}
+	}
+
+	// QuotaLedger interface exposes InteractiveUsage directly without concrete assertion.
+	var ql QuotaLedger
+	ledger, err := NewQuotaLedger(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewQuotaLedger: %v", err)
+	}
+	ql = ledger
+	nowUS := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC).UnixMicro()
+	if err := ql.RecordExtraUsage(context.Background(), Usage{InputTokens: 42, Calls: 1}, nowUS); err != nil {
+		t.Fatalf("RecordExtraUsage: %v", err)
+	}
+	if got := ql.InteractiveUsage(nowUS); got.InputTokens != 42 || got.Calls != 1 {
+		t.Fatalf("QuotaLedger.InteractiveUsage=%+v, want in=42 calls=1", got)
+	}
+}

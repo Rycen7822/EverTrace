@@ -80,12 +80,10 @@ func NewEmbeddingClient(cfg config.EmbeddingConfig, opts ...ClientOption) (*HTTP
 	}, nil
 }
 
-func (c *HTTPEmbeddingClient) Endpoint() string        { return c.endpoint }
 func (c *HTTPEmbeddingClient) Model() string           { return c.model }
 func (c *HTTPEmbeddingClient) Dimensions() uint32      { return c.dimensions }
 func (c *HTTPEmbeddingClient) BatchSize() uint16       { return c.batchSize }
 func (c *HTTPEmbeddingClient) DailyCallBudget() uint32 { return c.dailyCallBudget }
-func (c *HTTPEmbeddingClient) Timeout() time.Duration  { return c.timeout }
 
 // EmbedBatch embeds up to BatchSize texts in a single HTTP request, deduplicating
 // identical texts on the wire and expanding the returned vectors back to original order.

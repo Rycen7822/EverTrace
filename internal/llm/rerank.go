@@ -74,9 +74,7 @@ func NewRerankClient(cfg config.RerankConfig, opts ...ClientOption) (*HTTPRerank
 	}, nil
 }
 
-func (c *HTTPRerankClient) Endpoint() string       { return c.endpoint }
-func (c *HTTPRerankClient) TopN() uint8            { return c.topN }
-func (c *HTTPRerankClient) Timeout() time.Duration { return c.timeout }
+func (c *HTTPRerankClient) TopN() uint8 { return c.topN }
 
 // Rerank scores docs against query, supporting both remote Cohere/Jina
 // (results[].relevance_score) and local TEI/vLLM (data[].score) response schemas.

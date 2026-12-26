@@ -27,6 +27,19 @@ const (
 	wireMessages
 )
 
+func providerWireSpec(provider string) (proto wireProtocol, path string, ok bool) {
+	switch provider {
+	case "openai_compatible":
+		return wireChatCompletions, "chat/completions", true
+	case "openai_responses":
+		return wireResponses, "responses", true
+	case "anthropic":
+		return wireMessages, "messages", true
+	default:
+		return 0, "", false
+	}
+}
+
 // ClientOption customizes an HTTPSemanticClient, HTTPEmbeddingClient, or HTTPRerankClient.
 type ClientOption func(*clientOptions)
 
@@ -88,16 +101,8 @@ func NewSemanticClient(cfg config.LlmConfig, opts ...ClientOption) (*HTTPSemanti
 	if !cfg.Enabled {
 		return nil, ErrDisabled
 	}
-	var proto wireProtocol
-	var path string
-	switch cfg.Provider {
-	case "openai_compatible":
-		proto, path = wireChatCompletions, "chat/completions"
-	case "openai_responses":
-		proto, path = wireResponses, "responses"
-	case "anthropic":
-		proto, path = wireMessages, "messages"
-	default:
+	proto, path, ok := providerWireSpec(cfg.Provider)
+	if !ok {
 		return nil, ErrDisabled
 	}
 	if err := cfg.BaseURL.Validate(); err != nil {
