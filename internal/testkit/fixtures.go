@@ -90,69 +90,6 @@ func CodexAgentMessage(ts time.Time, message string) CodexRecord {
 	})
 }
 
-// CodexItemCompletedUserMessage creates an `item_completed` UserMessage (lowercase "text").
-func CodexItemCompletedUserMessage(ts time.Time, threadID, turnID, itemID, text string) CodexRecord {
-	return marshalCodexRecord(map[string]any{
-		"timestamp": ts.UTC().Format(time.RFC3339),
-		"type":      "event_msg",
-		"payload": map[string]any{
-			"type":      "item_completed",
-			"thread_id": threadID,
-			"turn_id":   turnID,
-			"item": map[string]any{
-				"type": "UserMessage",
-				"id":   itemID,
-				"content": []map[string]any{
-					{"type": "text", "text": text},
-				},
-			},
-		},
-	})
-}
-
-// CodexItemCompletedAgentMessage creates an `item_completed` AgentMessage (capital "Text").
-func CodexItemCompletedAgentMessage(ts time.Time, threadID, turnID, itemID, text string) CodexRecord {
-	return marshalCodexRecord(map[string]any{
-		"timestamp": ts.UTC().Format(time.RFC3339),
-		"type":      "event_msg",
-		"payload": map[string]any{
-			"type":      "item_completed",
-			"thread_id": threadID,
-			"turn_id":   turnID,
-			"item": map[string]any{
-				"type": "AgentMessage",
-				"id":   itemID,
-				"content": []map[string]any{
-					{"type": "Text", "text": text},
-				},
-			},
-		},
-	})
-}
-
-// CodexCommandExecution creates an `item_completed` CommandExecution record.
-func CodexCommandExecution(ts time.Time, threadID, turnID, itemID string, command []string, cwd string, exitCode int) CodexRecord {
-	return marshalCodexRecord(map[string]any{
-		"timestamp": ts.UTC().Format(time.RFC3339),
-		"type":      "event_msg",
-		"payload": map[string]any{
-			"type":      "item_completed",
-			"thread_id": threadID,
-			"turn_id":   turnID,
-			"item": map[string]any{
-				"type":       "CommandExecution",
-				"id":         itemID,
-				"command":    command,
-				"cwd":        cwd,
-				"parsed_cmd": []any{},
-				"source":     "agent",
-				"status":     "completed",
-				"exit_code":  exitCode,
-			},
-		},
-	})
-}
-
 // CodexRawLine wraps an arbitrary raw JSONL line for negative/edge-case tests.
 func CodexRawLine(raw string) CodexRecord { return CodexRecord{Raw: raw} }
 
@@ -275,29 +212,6 @@ func (c *CodexFixtureRoot) WriteRollout(t testing.TB, spec CodexRolloutSpec) Cod
 	}
 }
 
-// CodexSessionIndexEntry is one line in `<codex_home>/session_index.jsonl`.
-type CodexSessionIndexEntry struct {
-	ID         string `json:"id"`
-	ThreadName string `json:"thread_name"`
-}
-
-// WriteSessionIndex writes `<codex_home>/session_index.jsonl` with mode 0600.
-func (c *CodexFixtureRoot) WriteSessionIndex(t testing.TB, entries []CodexSessionIndexEntry) string {
-	t.Helper()
-	var buf bytes.Buffer
-	for _, e := range entries {
-		b, err := codec.MarshalCanonical(e)
-		if err != nil {
-			t.Fatalf("testkit.Codex.WriteSessionIndex: %v", err)
-		}
-		buf.Write(b)
-		buf.WriteByte('\n')
-	}
-	p := filepath.Join(c.CodexHome, "session_index.jsonl")
-	WriteFile600(t, p, buf.Bytes())
-	return p
-}
-
 // CodexStateThreadRow represents a row in `<codex_home>/state_5.sqlite`'s `threads` table.
 type CodexStateThreadRow struct {
 	ID               string
@@ -314,25 +228,8 @@ type CodexStateThreadRow struct {
 // with rows for Codex subagent/title enrichment tests.
 func (c *CodexFixtureRoot) WriteStateDB(t testing.TB, rows []CodexStateThreadRow) string {
 	t.Helper()
-	dbPath := filepath.Join(c.CodexHome, "state_5.sqlite")
-	_ = os.Remove(dbPath)
-	_ = os.Remove(dbPath + "-wal")
-	_ = os.Remove(dbPath + "-shm")
-
-	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatalf("testkit.Codex.WriteStateDB create: %v", err)
-	}
-	_ = f.Close()
-
-	conn, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
-	if err != nil {
-		t.Fatalf("testkit.Codex.WriteStateDB open: %v", err)
-	}
-	defer conn.Close()
-
-	ddl := `PRAGMA journal_mode = WAL;
-CREATE TABLE threads (
+	const op = "testkit.Codex.WriteStateDB"
+	ddl := `CREATE TABLE threads (
 	id TEXT PRIMARY KEY,
 	name TEXT NOT NULL DEFAULT '',
 	title TEXT NOT NULL DEFAULT '',
@@ -342,33 +239,30 @@ CREATE TABLE threads (
 	thread_source TEXT NOT NULL DEFAULT '',
 	source TEXT NOT NULL DEFAULT ''
 );`
-	if err := conn.Exec(ddl); err != nil {
-		t.Fatalf("testkit.Codex.WriteStateDB schema: %v", err)
-	}
-
-	stmt, _, err := conn.Prepare(`INSERT INTO threads(id, name, title, first_user_message, agent_nickname, agent_role, thread_source, source) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)`)
-	if err != nil {
-		t.Fatalf("testkit.Codex.WriteStateDB prepare: %v", err)
-	}
-	for _, r := range rows {
-		_ = stmt.Reset()
-		_ = stmt.BindText(1, r.ID)
-		_ = stmt.BindText(2, r.Name)
-		_ = stmt.BindText(3, r.Title)
-		_ = stmt.BindText(4, r.FirstUserMessage)
-		_ = stmt.BindText(5, r.AgentNickname)
-		_ = stmt.BindText(6, r.AgentRole)
-		_ = stmt.BindText(7, r.ThreadSource)
-		_ = stmt.BindText(8, r.Source)
-		if err := stmt.Exec(); err != nil {
-			_ = stmt.Close()
-			t.Fatalf("testkit.Codex.WriteStateDB insert %s: %v", r.ID, err)
+	insertSQL := `INSERT INTO threads(` +
+		`id, name, title, first_user_message, agent_nickname, agent_role, thread_source, source` +
+		`) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)`
+	return createTestSQLiteDB(t, op, filepath.Join(c.CodexHome, "state_5.sqlite"), ddl, func(conn *sqlite3.Conn) {
+		stmt, _, err := conn.Prepare(insertSQL)
+		if err != nil {
+			t.Fatalf("%s prepare: %v", op, err)
 		}
-	}
-	_ = stmt.Close()
-	_, _, _ = conn.WALCheckpoint("main", sqlite3.CHECKPOINT_TRUNCATE)
-	chmodSQLiteSidecars600(dbPath)
-	return dbPath
+		defer stmt.Close()
+		for _, r := range rows {
+			_ = stmt.Reset()
+			_ = stmt.BindText(1, r.ID)
+			_ = stmt.BindText(2, r.Name)
+			_ = stmt.BindText(3, r.Title)
+			_ = stmt.BindText(4, r.FirstUserMessage)
+			_ = stmt.BindText(5, r.AgentNickname)
+			_ = stmt.BindText(6, r.AgentRole)
+			_ = stmt.BindText(7, r.ThreadSource)
+			_ = stmt.BindText(8, r.Source)
+			if err := stmt.Exec(); err != nil {
+				t.Fatalf("%s insert %s: %v", op, r.ID, err)
+			}
+		}
+	})
 }
 
 // ============================================================================
@@ -428,20 +322,6 @@ func PiAssistantMessage(entryID string, ts time.Time, text string) PiRecord {
 	}
 	return marshalPiRecord(m)
 }
-
-// PiSessionInfo creates a Pi `session_info` title rename entry.
-func PiSessionInfo(entryID string, ts time.Time, name string) PiRecord {
-	m := map[string]any{
-		"type":      "session_info",
-		"id":        entryID,
-		"timestamp": ts.UTC().Format("2006-01-02T15:04:05.000Z"),
-		"name":      name,
-	}
-	return marshalPiRecord(m)
-}
-
-// PiRawLine wraps an arbitrary raw JSONL line (e.g. corrupt line or base64 image).
-func PiRawLine(raw string) PiRecord { return PiRecord{Raw: raw} }
 
 func marshalPiRecord(v any) PiRecord {
 	b, err := codec.MarshalCanonical(v)
@@ -665,16 +545,6 @@ func AgyUserInput(stepIndex int, ts time.Time, content string) AgyRecord {
 	})
 }
 
-// AgyPlannerResponse creates an AGY `PLANNER_RESPONSE` transcript record.
-func AgyPlannerResponse(stepIndex int, ts time.Time, response string) AgyRecord {
-	return marshalAgyRecord(map[string]any{
-		"step_index": stepIndex,
-		"type":       "PLANNER_RESPONSE",
-		"created_at": ts.UTC().Format(time.RFC3339),
-		"response":   response,
-	})
-}
-
 // AgyRawLine wraps an arbitrary raw JSONL line for edge-case tests.
 func AgyRawLine(raw string) AgyRecord { return AgyRecord{Raw: raw} }
 
@@ -776,25 +646,8 @@ type AgySummaryRow struct {
 // on DB and sidecars) matching `internal/adapter/agy/summaries.go`.
 func (a *AgyFixtureRoot) WriteSummariesDB(t testing.TB, rows []AgySummaryRow, withOptionalCols bool) string {
 	t.Helper()
-	dbPath := a.SummariesDBPath
-	_ = os.Remove(dbPath)
-	_ = os.Remove(dbPath + "-wal")
-	_ = os.Remove(dbPath + "-shm")
-
-	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err != nil {
-		t.Fatalf("testkit.Agy.WriteSummariesDB create: %v", err)
-	}
-	_ = f.Close()
-
-	conn, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
-	if err != nil {
-		t.Fatalf("testkit.Agy.WriteSummariesDB open: %v", err)
-	}
-	defer conn.Close()
-
-	ddl := `PRAGMA journal_mode = WAL;
-CREATE TABLE conversation_summaries (
+	const op = "testkit.Agy.WriteSummariesDB"
+	ddl := `CREATE TABLE conversation_summaries (
 	conversation_id TEXT PRIMARY KEY,
 	workspace_uris TEXT NOT NULL,
 	project_id TEXT NOT NULL DEFAULT '',
@@ -807,75 +660,77 @@ CREATE TABLE conversation_summaries (
 	preview TEXT NOT NULL DEFAULT ''`
 	}
 	ddl += `);`
-	if err := conn.Exec(ddl); err != nil {
-		t.Fatalf("testkit.Agy.WriteSummariesDB schema: %v", err)
+
+	insertSQL := `INSERT INTO conversation_summaries(` +
+		`conversation_id, workspace_uris, project_id, parent_conversation_id, nesting_depth` +
+		`) VALUES (?1,?2,?3,?4,?5)`
+	if withOptionalCols {
+		insertSQL = `INSERT INTO conversation_summaries(` +
+			`conversation_id, workspace_uris, project_id, parent_conversation_id, nesting_depth, ` +
+			`agent_name, title, preview` +
+			`) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)`
 	}
 
-	var insertSQL string
-	if withOptionalCols {
-		insertSQL = `INSERT INTO conversation_summaries(conversation_id, workspace_uris, project_id, parent_conversation_id, nesting_depth, agent_name, title, preview) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)`
-	} else {
-		insertSQL = `INSERT INTO conversation_summaries(conversation_id, workspace_uris, project_id, parent_conversation_id, nesting_depth) VALUES (?1,?2,?3,?4,?5)`
-	}
-	stmt, _, err := conn.Prepare(insertSQL)
-	if err != nil {
-		t.Fatalf("testkit.Agy.WriteSummariesDB prepare: %v", err)
-	}
-	for _, r := range rows {
-		uris := r.WorkspaceURIs
-		if uris == nil {
-			uris = []string{}
-		}
-		uriJSON, err := json.Marshal(uris)
+	return createTestSQLiteDB(t, op, a.SummariesDBPath, ddl, func(conn *sqlite3.Conn) {
+		stmt, _, err := conn.Prepare(insertSQL)
 		if err != nil {
-			_ = stmt.Close()
-			t.Fatalf("testkit.Agy.WriteSummariesDB marshal uris: %v", err)
+			t.Fatalf("%s prepare: %v", op, err)
 		}
-		_ = stmt.Reset()
-		_ = stmt.BindText(1, r.ConversationID)
-		_ = stmt.BindText(2, string(uriJSON))
-		_ = stmt.BindText(3, r.ProjectID)
-		_ = stmt.BindText(4, r.ParentConversationID)
-		_ = stmt.BindInt(5, r.NestingDepth)
-		if withOptionalCols {
-			_ = stmt.BindText(6, r.AgentName)
-			_ = stmt.BindText(7, r.Title)
-			_ = stmt.BindText(8, r.Preview)
+		defer stmt.Close()
+		for _, r := range rows {
+			uris := r.WorkspaceURIs
+			if uris == nil {
+				uris = []string{}
+			}
+			uriJSON, err := json.Marshal(uris)
+			if err != nil {
+				t.Fatalf("%s marshal uris: %v", op, err)
+			}
+			_ = stmt.Reset()
+			_ = stmt.BindText(1, r.ConversationID)
+			_ = stmt.BindText(2, string(uriJSON))
+			_ = stmt.BindText(3, r.ProjectID)
+			_ = stmt.BindText(4, r.ParentConversationID)
+			_ = stmt.BindInt(5, r.NestingDepth)
+			if withOptionalCols {
+				_ = stmt.BindText(6, r.AgentName)
+				_ = stmt.BindText(7, r.Title)
+				_ = stmt.BindText(8, r.Preview)
+			}
+			if err := stmt.Exec(); err != nil {
+				t.Fatalf("%s insert %s: %v", op, r.ConversationID, err)
+			}
 		}
-		if err := stmt.Exec(); err != nil {
-			_ = stmt.Close()
-			t.Fatalf("testkit.Agy.WriteSummariesDB insert %s: %v", r.ConversationID, err)
-		}
+	})
+}
+
+func createTestSQLiteDB(t testing.TB, op, dbPath, ddl string, populate func(*sqlite3.Conn)) string {
+	t.Helper()
+	_ = os.Remove(dbPath)
+	_ = os.Remove(dbPath + "-wal")
+	_ = os.Remove(dbPath + "-shm")
+
+	f, err := os.OpenFile(dbPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("%s create: %v", op, err)
 	}
-	_ = stmt.Close()
+	_ = f.Close()
+
+	conn, err := sqlite3.OpenFlags(dbPath, sqlite3.OPEN_READWRITE|sqlite3.OPEN_NOFOLLOW)
+	if err != nil {
+		t.Fatalf("%s open: %v", op, err)
+	}
+	defer conn.Close()
+
+	if err := conn.Exec("PRAGMA journal_mode = WAL;\n" + ddl); err != nil {
+		t.Fatalf("%s schema: %v", op, err)
+	}
+	if populate != nil {
+		populate(conn)
+	}
 	_, _, _ = conn.WALCheckpoint("main", sqlite3.CHECKPOINT_TRUNCATE)
 	chmodSQLiteSidecars600(dbPath)
 	return dbPath
-}
-
-// WriteProjectJSON writes `<ConfigDir>/projects/<projectID>.json` mapping an AGY
-// project ID to git folder URIs (e.g. `file:///work/repo`).
-func (a *AgyFixtureRoot) WriteProjectJSON(t testing.TB, projectID string, folderURIs []string) string {
-	t.Helper()
-	resources := make([]map[string]any, 0, len(folderURIs))
-	for _, uri := range folderURIs {
-		resources = append(resources, map[string]any{
-			"gitFolder": map[string]string{"folderUri": uri},
-		})
-	}
-	doc := map[string]any{
-		"id": projectID,
-		"projectResources": map[string]any{
-			"resources": resources,
-		},
-	}
-	raw, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		t.Fatalf("testkit.Agy.WriteProjectJSON: %v", err)
-	}
-	p := filepath.Join(a.ProjectsDir, projectID+".json")
-	WriteFile600(t, p, append(raw, '\n'))
-	return p
 }
 
 func chmodSQLiteSidecars600(dbPath string) {

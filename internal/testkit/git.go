@@ -53,11 +53,6 @@ func InitGitRepo(t testing.TB, dir string) *GitRepo {
 	return repo
 }
 
-// OpenGitRepo wraps an existing git repository or worktree directory.
-func OpenGitRepo(dir string) *GitRepo {
-	return &GitRepo{Dir: filepath.Clean(dir)}
-}
-
 // HermeticGitEnv constructs a clean git environment with all inherited GIT_*
 // variables stripped, global/system gitconfig disabled, and deterministic
 // author/committer identity and UTC timestamp.
@@ -151,15 +146,6 @@ func (r *GitRepo) CommitFile(t testing.TB, relPath string, content []byte, messa
 	return r.HeadSHA(t)
 }
 
-// CommitAll stages all changes in the worktree, creates a deterministic commit,
-// and returns the resulting HEAD commit SHA.
-func (r *GitRepo) CommitAll(t testing.TB, message string) string {
-	t.Helper()
-	r.Run(t, "add", "-A")
-	r.Run(t, "commit", "-m", message)
-	return r.HeadSHA(t)
-}
-
 // HeadSHA returns the current 40-character HEAD commit SHA.
 func (r *GitRepo) HeadSHA(t testing.TB) string {
 	t.Helper()
@@ -188,17 +174,6 @@ func (r *GitRepo) AddWorktree(t testing.TB, dir, branch string) *GitRepo {
 	}
 	_ = os.Chmod(absDir, 0o700)
 	return &GitRepo{Dir: absDir, commitSeq: r.commitSeq + 100}
-}
-
-// RemoveWorktree removes a linked worktree directory.
-func (r *GitRepo) RemoveWorktree(t testing.TB, dir string, force bool) {
-	t.Helper()
-	args := []string{"worktree", "remove"}
-	if force {
-		args = append(args, "--force")
-	}
-	args = append(args, dir)
-	r.Run(t, args...)
 }
 
 // SetRemote adds or updates a git remote URL (e.g. "origin").

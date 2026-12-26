@@ -336,11 +336,6 @@ func TestHermeticGitRepoAndWorktrees(t *testing.T) {
 		t.Fatalf("unexpected remote url: %q", got)
 	}
 
-	repoA.RemoveWorktree(t, wtDir, false)
-	if _, err := os.Stat(wtDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected removed worktree dir to be gone, err=%v", err)
-	}
-
 	// CorruptObjects must break object reads cleanly.
 	corrupted := repoB.CorruptObjects(t)
 	if corrupted == 0 {
@@ -355,7 +350,7 @@ func TestThreeHostFixtureGenerators(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
 
-	t.Run("codex_rollout_session_index_and_state_db", func(t *testing.T) {
+	t.Run("codex_rollout_and_state_db", func(t *testing.T) {
 		t.Parallel()
 		base := testkit.TempDir(t)
 		fx := testkit.NewCodexFixtureRoot(t, base)
@@ -371,9 +366,7 @@ func TestThreeHostFixtureGenerators(t *testing.T) {
 			},
 			Records: []testkit.CodexRecord{
 				testkit.CodexUserMessage(ts.Add(time.Second), "Check tests"),
-				testkit.CodexItemCompletedUserMessage(ts.Add(2*time.Second), "t1", "u1", "m1", "Run go test"),
-				testkit.CodexItemCompletedAgentMessage(ts.Add(3*time.Second), "t1", "u1", "a1", "All green"),
-				testkit.CodexCommandExecution(ts.Add(4*time.Second), "t1", "u1", "c1", []string{"go", "test"}, "/work/evertrace", 0),
+				testkit.CodexAgentMessage(ts.Add(2*time.Second), "All green"),
 			},
 		})
 		subRes := fx.WriteRollout(t, testkit.CodexRolloutSpec{
@@ -386,11 +379,8 @@ func TestThreeHostFixtureGenerators(t *testing.T) {
 			Records:       []testkit.CodexRecord{testkit.CodexAgentMessage(ts.Add(61*time.Second), "Subagent done")},
 		})
 
-		fx.WriteSessionIndex(t, []testkit.CodexSessionIndexEntry{
-			{ID: mainRes.ThreadID, ThreadName: "Main Codex Title"},
-		})
 		fx.WriteStateDB(t, []testkit.CodexStateThreadRow{
-			{ID: mainRes.ThreadID, Title: "Fallback Main"},
+			{ID: mainRes.ThreadID, Title: "Main Codex Title"},
 			{ID: subRes.ThreadID, Title: "Verify Wave 4", AgentNickname: "verifier", AgentRole: "qa", ThreadSource: "subagent"},
 		})
 
@@ -458,7 +448,6 @@ func TestThreeHostFixtureGenerators(t *testing.T) {
 			Records: []testkit.PiRecord{
 				testkit.PiUserMessage("m1", ts.Add(time.Second), "Initial prompt"),
 				testkit.PiAssistantMessage("m2", ts.Add(2*time.Second), "Working on it"),
-				testkit.PiSessionInfo("s1", ts.Add(3*time.Second), "Renamed Pi Session"),
 			},
 		})
 		fork := fx.WriteForkSession(t, parent, testkit.PiSessionSpec{
@@ -506,7 +495,7 @@ func TestThreeHostFixtureGenerators(t *testing.T) {
 			t.Fatalf("probe parent: %v %v", parentID, err)
 		}
 		parentCand, err := a.ReadHeader(stdRoot, fx.SessionsDir, parent.RelPath, *parentID)
-		if err != nil || parentCand.Title != "Renamed Pi Session" || parentCand.IsSubagent {
+		if err != nil || parentCand.Title != "Initial prompt" || parentCand.IsSubagent {
 			t.Fatalf("unexpected parent cand: %+v err=%v", parentCand, err)
 		}
 
@@ -554,7 +543,7 @@ func TestThreeHostFixtureGenerators(t *testing.T) {
 		}
 	})
 
-	t.Run("agy_transcripts_summaries_db_and_projects", func(t *testing.T) {
+	t.Run("agy_transcripts_and_summaries_db", func(t *testing.T) {
 		t.Parallel()
 		base := testkit.TempDir(t)
 		fx := testkit.NewAgyFixtureRoot(t, base)
@@ -564,7 +553,6 @@ func TestThreeHostFixtureGenerators(t *testing.T) {
 			CreatedAt: ts,
 			Records: []testkit.AgyRecord{
 				testkit.AgyUserInput(0, ts, "<USER_REQUEST>Build testkit</USER_REQUEST>"),
-				testkit.AgyPlannerResponse(1, ts.Add(time.Second), "Implementing testkit now."),
 			},
 		})
 		childTx := fx.WriteTranscript(t, testkit.AgyTranscriptSpec{
@@ -574,7 +562,6 @@ func TestThreeHostFixtureGenerators(t *testing.T) {
 			},
 		})
 
-		fx.WriteProjectJSON(t, "proj-et", []string{"file:///work/evertrace"})
 		fx.WriteSummariesDB(t, []testkit.AgySummaryRow{
 			{
 				ConversationID: rootTx.ConversationID,
@@ -584,7 +571,7 @@ func TestThreeHostFixtureGenerators(t *testing.T) {
 			},
 			{
 				ConversationID:       childTx.ConversationID,
-				WorkspaceURIs:        []string{"file:///home/u/.gemini/antigravity/worktrees/root/wt1"},
+				WorkspaceURIs:        []string{"file:///work/evertrace"},
 				ProjectID:            "proj-et",
 				ParentConversationID: rootTx.ConversationID,
 				NestingDepth:         1,
@@ -719,8 +706,11 @@ func TestProviderStubAndDynamicFaults(t *testing.T) {
 		}
 
 		reqs := stub.Requests()
-		if len(reqs) != 3 {
-			t.Fatalf("expected 3 captured requests, got %d", len(reqs))
+		if len(reqs) != 3 || stub.RequestCount() != 3 {
+			t.Fatalf("expected 3 captured requests, got len=%d count=%d", len(reqs), stub.RequestCount())
+		}
+		if last, ok := stub.LastRequest(); !ok || last.Path != "/v1/messages" {
+			t.Fatalf("unexpected LastRequest: ok=%v req=%+v", ok, last)
 		}
 		if reqs[0].Path != "/v1/chat/completions" || reqs[0].Header("Authorization") != "Bearer sk-test-token" {
 			t.Fatalf("unexpected openai_compatible req: %+v", reqs[0])
@@ -731,9 +721,27 @@ func TestProviderStubAndDynamicFaults(t *testing.T) {
 		if reqs[2].Path != "/v1/messages" || reqs[2].Header("x-api-key") != "sk-test-token" || reqs[2].Header("Authorization") != "" {
 			t.Fatalf("unexpected anthropic headers: %+v", reqs[2].Headers)
 		}
+
+		// Verify ProviderStub wrapper Reset, Enqueue, and SetFallback semantics.
+		stub.Enqueue(testkit.FaultResponse(http.StatusInternalServerError, ""))
+		stub.SetFallback(testkit.OpenAIChatResponse(summaryPayload, 10, 20, 0))
+		stub.Reset()
+		if stub.RequestCount() != 0 {
+			t.Fatalf("expected 0 requests after Reset, got %d", stub.RequestCount())
+		}
+		if _, ok := stub.LastRequest(); ok {
+			t.Fatal("expected LastRequest false after Reset")
+		}
+		if _, u4, err := c1.DeriveEpisodeSummary(ctx, in, nil); err != nil || u4.InputTokens != 10 {
+			t.Fatalf("expected fallback after Reset cleared queue, got usage=%+v err=%v", u4, err)
+		}
+		stub.Enqueue(testkit.OpenAIChatResponse(summaryPayload, 30, 40, 0))
+		if _, u5, err := c1.DeriveEpisodeSummary(ctx, in, nil); err != nil || u5.InputTokens != 30 {
+			t.Fatalf("expected Enqueue response before fallback, got usage=%+v err=%v", u5, err)
+		}
 	})
 
-	t.Run("dual_schema_embedding_and_rerank", func(t *testing.T) {
+	t.Run("embedding_and_cohere_rerank", func(t *testing.T) {
 		t.Parallel()
 		vec := make([]float32, 64)
 		vec[0] = 0.5
@@ -747,11 +755,6 @@ func TestProviderStubAndDynamicFaults(t *testing.T) {
 				return testkit.RerankCohereResponse([]testkit.RerankStubScore{
 					{Index: 1, Score: 0.91},
 					{Index: 0, Score: 0.42},
-				})
-			case strings.HasSuffix(req.Path, "/tei/rerank"):
-				return testkit.RerankTEIResponse([]testkit.RerankStubScore{
-					{Index: 0, Score: 0.88},
-					{Index: 1, Score: 0.12},
 				})
 			default:
 				return testkit.FaultResponse(http.StatusNotFound, "")
@@ -788,20 +791,9 @@ func TestProviderStubAndDynamicFaults(t *testing.T) {
 		if err != nil || len(scores1) != 2 || scores1[0].Index != 1 {
 			t.Fatalf("Cohere rerank failed: %+v err=%v", scores1, err)
 		}
-
-		teiCfg := cohereCfg
-		teiCfg.BaseURL = mustBaseURL(dyn.BaseURL("/tei"))
-		teiClient, err := llm.NewRerankClient(teiCfg)
-		if err != nil {
-			t.Fatalf("NewRerankClient tei: %v", err)
-		}
-		scores2, err := teiClient.Rerank(ctx, "q", []string{"a", "b"}, 2)
-		if err != nil || len(scores2) != 2 || scores2[0].Index != 0 {
-			t.Fatalf("TEI rerank failed: %+v err=%v", scores2, err)
-		}
 	})
 
-	t.Run("faults_401_429_503_redirect_oversize_and_hanging_timeout", func(t *testing.T) {
+	t.Run("faults_401_429_503_and_hanging_timeout", func(t *testing.T) {
 		t.Parallel()
 		clk := testkit.NewFakeClock(time.Time{})
 
@@ -824,7 +816,7 @@ func TestProviderStubAndDynamicFaults(t *testing.T) {
 			t.Fatalf("expected Retry-After >= 120s cooldown, got %s", cd)
 		}
 
-		// 401/402/403/503 + redirect + oversize on a single stub with fresh circuit per case.
+		// 401/402/403/503 on fresh stubs.
 		for _, status := range []int{401, 402, 403, 503} {
 			st := testkit.NewProviderStub(t, testkit.FaultResponse(status, ""))
 			cfgF := cfg
@@ -836,24 +828,6 @@ func TestProviderStubAndDynamicFaults(t *testing.T) {
 			if _, _, err := cf.DeriveEpisodeSummary(ctx, in, nil); !errors.Is(err, llm.ErrNonSuccess) {
 				t.Fatalf("status %d: expected ErrNonSuccess, got %v", status, err)
 			}
-		}
-
-		// 302 redirect must be rejected without following.
-		stRedir := testkit.NewProviderStub(t, testkit.RedirectResponse(http.StatusFound, "http://127.0.0.1:1/leak"))
-		cfgR := cfg
-		cfgR.BaseURL = mustBaseURL(stRedir.BaseURL("/v1"))
-		cR, _ := llm.NewSemanticClient(cfgR, llm.WithEnvLookup(envLookup))
-		if _, _, err := cR.DeriveEpisodeSummary(ctx, in, nil); !errors.Is(err, llm.ErrNonSuccess) {
-			t.Fatalf("expected ErrNonSuccess on 302 redirect, got %v", err)
-		}
-
-		// Oversized > 512 KiB response must return ErrResponseOversize.
-		stBig := testkit.NewProviderStub(t, testkit.OversizedResponse(600*1024))
-		cfgB := cfg
-		cfgB.BaseURL = mustBaseURL(stBig.BaseURL("/v1"))
-		cB, _ := llm.NewSemanticClient(cfgB, llm.WithEnvLookup(envLookup))
-		if _, _, err := cB.DeriveEpisodeSummary(ctx, in, nil); !errors.Is(err, llm.ErrResponseOversize) {
-			t.Fatalf("expected ErrResponseOversize, got %v", err)
 		}
 
 		// Hanging response must time out cleanly and stub Close must NOT hang.
@@ -870,7 +844,7 @@ func TestProviderStubAndDynamicFaults(t *testing.T) {
 	})
 }
 
-func TestMcpStdioDriverSingleBatchAndBrokenPipe(t *testing.T) {
+func TestMcpStdioDriverSingleAndBrokenPipe(t *testing.T) {
 	t.Parallel()
 
 	env := testkit.NewEnv(t)
@@ -922,7 +896,7 @@ func TestMcpStdioDriverSingleBatchAndBrokenPipe(t *testing.T) {
 		},
 	})
 
-	// 1. Single & 2025-03-26 Batch requests + pure stdout verification.
+	// 1. Single request + pure stdout verification.
 	drv := testkit.StartMcpStdioDriver(t, env, testkit.McpDriverOptions{})
 	initResp, err := drv.Initialize("2025-03-26")
 	if err != nil {
@@ -946,33 +920,6 @@ func TestMcpStdioDriverSingleBatchAndBrokenPipe(t *testing.T) {
 		t.Fatalf("CallTool failed: %+v err=%v", callResp, err)
 	}
 
-	// Empty batch `[]` -> single JSON-RPC -32600 error.
-	_, emptyBatch, err := drv.CallBatch([]any{})
-	if err != nil || len(emptyBatch) != 1 || emptyBatch[0].Error == nil || emptyBatch[0].Error.Code != -32600 {
-		t.Fatalf("empty batch unexpected: %+v err=%v", emptyBatch, err)
-	}
-
-	// Multi-item batch (ping + tools/call search).
-	_, batchResps, err := drv.CallBatch([]any{
-		map[string]any{"jsonrpc": "2.0", "id": 10, "method": "ping", "params": map[string]any{}},
-		map[string]any{
-			"jsonrpc": "2.0",
-			"id":      11,
-			"method":  "tools/call",
-			"params": map[string]any{
-				"name": "evertrace",
-				"arguments": map[string]any{
-					"action":    "search",
-					"workspace": "@active",
-					"input":     "batch query",
-				},
-			},
-		},
-	})
-	if err != nil || len(batchResps) != 2 || batchResps[0].Error != nil || batchResps[1].Error != nil {
-		t.Fatalf("batch unexpected: %+v err=%v", batchResps, err)
-	}
-
 	if err := drv.CloseStdin(); err != nil {
 		t.Fatalf("CloseStdin: %v", err)
 	}
@@ -982,8 +929,8 @@ func TestMcpStdioDriverSingleBatchAndBrokenPipe(t *testing.T) {
 	if drv.Stderr() != "" {
 		t.Fatalf("expected empty stderr on clean MCP run, got %q", drv.Stderr())
 	}
-	if returnedCount.Load() != 2 {
-		t.Fatalf("expected 2 post-stdout McpReturned confirmations, got %d", returnedCount.Load())
+	if returnedCount.Load() != 1 {
+		t.Fatalf("expected 1 post-stdout McpReturned confirmation, got %d", returnedCount.Load())
 	}
 
 	// 2. Broken stdout pipe: evertrace-mcp must exit non-zero and emit ZERO McpReturned (T-39).

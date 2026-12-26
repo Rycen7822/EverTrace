@@ -211,9 +211,6 @@ func (d *DaemonProcess) Logs() string {
 	return d.stdout.String() + "\n" + d.stderr.String()
 }
 
-// Exited returns a channel closed once the daemon subprocess has exited.
-func (d *DaemonProcess) Exited() <-chan struct{} { return d.waitDone }
-
 // Wait blocks until the daemon exits and returns its exit error.
 func (d *DaemonProcess) Wait() error {
 	<-d.waitDone

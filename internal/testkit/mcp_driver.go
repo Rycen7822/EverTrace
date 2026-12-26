@@ -58,7 +58,7 @@ type stdoutLineEvent struct {
 }
 
 // McpStdioDriver drives a live `evertrace-mcp --mcp` subprocess over stdio,
-// verifying pure JSON-RPC 2.0 stdout and supporting single, batch, and broken-pipe tests.
+// verifying pure JSON-RPC 2.0 stdout and supporting single and broken-pipe tests.
 type McpStdioDriver struct {
 	Cmd         *exec.Cmd
 	ReadTimeout time.Duration
@@ -276,45 +276,6 @@ func (d *McpStdioDriver) Notify(method string, params any) error {
 		return err
 	}
 	return d.SendRawLine(string(b))
-}
-
-// CallBatch sends a JSON-RPC 2.0 batch array and returns the raw stdout line
-// plus decoded responses (a single error object for empty `[]`, or an array).
-func (d *McpStdioDriver) CallBatch(items []any) (string, []McpJSONRPCResponse, error) {
-	if items == nil {
-		items = []any{}
-	}
-	b, err := codec.MarshalCanonical(items)
-	if err != nil {
-		return "", nil, err
-	}
-	if err := d.SendRawLine(string(b)); err != nil {
-		return "", nil, err
-	}
-	line, err := d.ReadRawLine(d.ReadTimeout)
-	if err != nil {
-		return "", nil, err
-	}
-	if strings.HasPrefix(line, "{") {
-		single, err := decodeJSONRPCResponse(line)
-		if err != nil {
-			return line, nil, err
-		}
-		return line, []McpJSONRPCResponse{single}, nil
-	}
-	var rawElems []json.RawMessage
-	if err := json.Unmarshal([]byte(line), &rawElems); err != nil {
-		return line, nil, fmt.Errorf("decode batch array: %w", err)
-	}
-	out := make([]McpJSONRPCResponse, 0, len(rawElems))
-	for _, elem := range rawElems {
-		resp, err := decodeJSONRPCResponse(string(elem))
-		if err != nil {
-			return line, nil, err
-		}
-		out = append(out, resp)
-	}
-	return line, out, nil
 }
 
 // Initialize performs the standard MCP `initialize` + `notifications/initialized`

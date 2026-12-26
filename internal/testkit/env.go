@@ -184,14 +184,6 @@ func (e *TestEnv) WriteConfig(t testing.TB, extraTOML string) string {
 	return e.ConfigPath
 }
 
-// WriteRawConfig overwrites e.ConfigPath with exact raw bytes (e.g., to test
-// malformed TOML or secret-leak handling).
-func (e *TestEnv) WriteRawConfig(t testing.TB, raw string) string {
-	t.Helper()
-	WriteFile600(t, e.ConfigPath, []byte(raw))
-	return e.ConfigPath
-}
-
 // SnapshotOptions customizes an ETRUN001 v4 RuntimeSnapshot published by TestEnv.
 type SnapshotOptions struct {
 	Generation                 uint64

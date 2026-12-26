@@ -206,24 +206,6 @@ func RerankCohereResponse(scores []RerankStubScore) StubResponse {
 	}
 }
 
-// RerankTEIResponse builds a TEI/vLLM schema `/rerank` response (`data[].score`).
-func RerankTEIResponse(scores []RerankStubScore) StubResponse {
-	data := make([]map[string]any, len(scores))
-	for i, s := range scores {
-		data[i] = map[string]any{
-			"index": s.Index,
-			"score": s.Score,
-		}
-	}
-	return StubResponse{
-		StatusCode: http.StatusOK,
-		Headers:    map[string]string{"Content-Type": "application/json"},
-		JSON: map[string]any{
-			"data": data,
-		},
-	}
-}
-
 // FaultResponse builds an HTTP error response (e.g. 401, 402, 403, 429, 503)
 // with an optional Retry-After header.
 func FaultResponse(status int, retryAfter string) StubResponse {
@@ -238,20 +220,6 @@ func FaultResponse(status int, retryAfter string) StubResponse {
 	}
 }
 
-// RedirectResponse builds a 3xx redirect response (to verify CheckRedirect rejection).
-func RedirectResponse(status int, location string) StubResponse {
-	if status == 0 {
-		status = http.StatusFound
-	}
-	return StubResponse{
-		StatusCode: status,
-		Headers: map[string]string{
-			"Location": location,
-		},
-		Body: []byte(`{"redirect":true}`),
-	}
-}
-
 // HangingResponse blocks until the client times out/cancels or the stub closes.
 func HangingResponse() StubResponse {
 	return StubResponse{Hang: true}
@@ -263,27 +231,14 @@ func SlowResponse(delay time.Duration, resp StubResponse) StubResponse {
 	return resp
 }
 
-// OversizedResponse synthesizes a JSON response payload of at least sizeBytes bytes.
-func OversizedResponse(sizeBytes int) StubResponse {
-	return StubResponse{
-		StatusCode:    http.StatusOK,
-		Headers:       map[string]string{"Content-Type": "application/json"},
-		OversizeBytes: sizeBytes,
-	}
-}
-
 // ProviderStub is a deterministic FIFO-queued mock HTTP server for LLM,
 // Embedding, and Rerank endpoints with full request capture and hang-safe Close.
 type ProviderStub struct {
-	server *httptest.Server
-
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	*DynamicProviderStub
 
 	mu       sync.Mutex
 	queue    []StubResponse
 	fallback *StubResponse
-	requests []CapturedRequest
 }
 
 // NewProviderStub starts a local httptest.Server preloaded with responses and
@@ -291,34 +246,10 @@ type ProviderStub struct {
 func NewProviderStub(t testing.TB, responses ...StubResponse) *ProviderStub {
 	t.Helper()
 	ps := &ProviderStub{
-		stopCh: make(chan struct{}),
-		queue:  append([]StubResponse(nil), responses...),
+		queue: append([]StubResponse(nil), responses...),
 	}
-	ps.server = httptest.NewServer(http.HandlerFunc(ps.serveHTTP))
-	t.Cleanup(ps.Close)
+	ps.DynamicProviderStub = NewDynamicProviderStub(t, ps.nextResponse)
 	return ps
-}
-
-// URL returns the server root URL (e.g. `http://127.0.0.1:43210`).
-func (p *ProviderStub) URL() string { return p.server.URL }
-
-// BaseURL returns `p.URL() + suffix` (e.g. `p.BaseURL("/v1")`).
-func (p *ProviderStub) BaseURL(suffix string) string {
-	if suffix == "" {
-		return p.server.URL
-	}
-	if !strings.HasPrefix(suffix, "/") {
-		suffix = "/" + suffix
-	}
-	return p.server.URL + suffix
-}
-
-// Close unblocks any in-flight hanging/slow requests and shuts down httptest.Server.
-func (p *ProviderStub) Close() {
-	p.stopOnce.Do(func() {
-		close(p.stopCh)
-		p.server.Close()
-	})
 }
 
 // Enqueue appends scripted responses to the FIFO queue.
@@ -336,61 +267,30 @@ func (p *ProviderStub) SetFallback(resp StubResponse) {
 	p.fallback = &cp
 }
 
-// Requests returns a snapshot copy of all captured requests.
-func (p *ProviderStub) Requests() []CapturedRequest {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	out := make([]CapturedRequest, len(p.requests))
-	copy(out, p.requests)
-	return out
-}
-
-// RequestCount returns the total number of requests received.
-func (p *ProviderStub) RequestCount() int {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return len(p.requests)
-}
-
-// LastRequest returns the most recently captured request.
-func (p *ProviderStub) LastRequest() (CapturedRequest, bool) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if len(p.requests) == 0 {
-		return CapturedRequest{}, false
-	}
-	return p.requests[len(p.requests)-1], true
-}
-
 // Reset clears captured requests and queued responses.
 func (p *ProviderStub) Reset() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.queue = nil
-	p.requests = nil
+	p.mu.Unlock()
+	p.DynamicProviderStub.Reset()
 }
 
-func (p *ProviderStub) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	capReq := captureHTTPRequest(r)
-
+func (p *ProviderStub) nextResponse(_ CapturedRequest, _ <-chan struct{}) StubResponse {
 	p.mu.Lock()
-	p.requests = append(p.requests, capReq)
-	var resp StubResponse
+	defer p.mu.Unlock()
 	if len(p.queue) > 0 {
-		resp = p.queue[0]
+		resp := p.queue[0]
 		p.queue = p.queue[1:]
-	} else if p.fallback != nil {
-		resp = *p.fallback
-	} else {
-		resp = StubResponse{
-			StatusCode: http.StatusInternalServerError,
-			Headers:    map[string]string{"Content-Type": "application/json"},
-			Body:       []byte(`{"error":"provider stub queue exhausted"}`),
-		}
+		return resp
 	}
-	p.mu.Unlock()
-
-	writeStubResponse(w, r, resp, p.stopCh)
+	if p.fallback != nil {
+		return *p.fallback
+	}
+	return StubResponse{
+		StatusCode: http.StatusInternalServerError,
+		Headers:    map[string]string{"Content-Type": "application/json"},
+		Body:       []byte(`{"error":"provider stub queue exhausted"}`),
+	}
 }
 
 // DynamicProviderHandler computes a StubResponse dynamically for each captured
@@ -458,6 +358,16 @@ func (d *DynamicProviderStub) RequestCount() int {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return len(d.requests)
+}
+
+// LastRequest returns the most recently captured request.
+func (d *DynamicProviderStub) LastRequest() (CapturedRequest, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if len(d.requests) == 0 {
+		return CapturedRequest{}, false
+	}
+	return d.requests[len(d.requests)-1], true
 }
 
 // Reset clears captured requests.
