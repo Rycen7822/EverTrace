@@ -129,7 +129,7 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 
 	// Snapshot active data_dir identity and optional existing config bytes for rollback safety.
 	var origActiveSt unix.Stat_t
-	if err := unix.Lstat(activeDir, &origActiveSt); err != nil {
+	if err := security.LstatNoEINTR(activeDir, &origActiveSt); err != nil {
 		return nil, fmt.Errorf("store: stat active data_dir: %w", err)
 	}
 
@@ -166,8 +166,7 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 		}
 	}()
 
-	backupRootFD, err := restoreOpenatNoEINTR(
-		unix.AT_FDCWD,
+	backupRootFD, err := security.OpenNoEINTR(
 		filepath.Clean(opts.BackupDir),
 		unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC,
 		0,
@@ -220,7 +219,7 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 	}
 
 	var candSt unix.Stat_t
-	if err := unix.Lstat(candidateDir, &candSt); err != nil {
+	if err := security.LstatNoEINTR(candidateDir, &candSt); err != nil {
 		return nil, err
 	}
 
@@ -234,7 +233,7 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 	if err := os.Rename(candidateDir, activeDir); err != nil {
 		// Attempt immediate recovery of activeDir.
 		rbErr := os.Rename(rollbackDir, activeDir)
-		_ = fsyncDirPath(parentDir)
+		_ = security.FsyncDir(parentDir)
 		return nil, &RestoreError{
 			Cause:             fmt.Errorf("rename candidate to active: %w", err),
 			RollbackDir:       rollbackDir,
@@ -243,7 +242,7 @@ func RestoreOffline(ctx context.Context, opts RestoreOfflineOptions) (*RestoreRe
 		}
 	}
 	swapped = true
-	if err := fsyncDirPath(parentDir); err != nil {
+	if err := security.FsyncDir(parentDir); err != nil {
 		return nil, &RestoreError{Cause: err, RollbackDir: rollbackDir}
 	}
 	if err := lock.RebindRestoredRoot(candSt.Dev, candSt.Ino); err != nil {
@@ -300,7 +299,7 @@ func rollbackSwappedRoot(
 		}
 	}
 	rbMove := os.Rename(rollbackDir, activeDir)
-	_ = fsyncDirPath(parentDir)
+	_ = security.FsyncDir(parentDir)
 	if rbMove != nil {
 		return &RestoreError{
 			Cause:             cause,
@@ -629,8 +628,10 @@ func prepareCandidateDB(
 	if _, err := checkpointWALTruncate(conn); err != nil {
 		return 0, 0, 0, 0, err
 	}
-	if storeFD, fdErr := unix.Open(filepath.Dir(candDBPath), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0); fdErr == nil {
-		_, _ = tightenSidecars0600At(storeFD, uint32(os.Geteuid()))
+	if storeFD, fdErr := security.OpenNoEINTR(
+		filepath.Dir(candDBPath), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+	); fdErr == nil {
+		_ = validateAndTightenSidecarsAt(storeFD)
 		_ = unix.Close(storeFD)
 	}
 	return importedDels, importedPurges, resetJobs, downgradedRecall, nil
@@ -908,8 +909,8 @@ func verifyActiveRestoredDB(dbPath string) error {
 }
 
 func copyPrivateFileSynced(src, dst string) error {
-	fd, err := restoreOpenatNoEINTR(
-		unix.AT_FDCWD, src, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
+	fd, err := security.OpenNoEINTR(
+		src, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
 	)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
@@ -918,7 +919,7 @@ func copyPrivateFileSynced(src, dst string) error {
 		return err
 	}
 	var st unix.Stat_t
-	if err := restoreFstatNoEINTR(fd, &st); err != nil {
+	if err := security.FstatNoEINTR(fd, &st); err != nil {
 		_ = unix.Close(fd)
 		return err
 	}
@@ -962,7 +963,7 @@ func openRelRegularFileNoFollow(rootFD int, relPath string) (*os.File, error) {
 		}
 	}()
 	for _, comp := range parts[:len(parts)-1] {
-		nextFD, err := restoreOpenatNoEINTR(
+		nextFD, err := security.OpenatNoEINTR(
 			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
 		)
 		if err != nil {
@@ -972,7 +973,7 @@ func openRelRegularFileNoFollow(rootFD int, relPath string) (*os.File, error) {
 			return nil, err
 		}
 		var st unix.Stat_t
-		if err := restoreFstatNoEINTR(nextFD, &st); err != nil {
+		if err := security.FstatNoEINTR(nextFD, &st); err != nil {
 			_ = unix.Close(nextFD)
 			return nil, err
 		}
@@ -984,7 +985,7 @@ func openRelRegularFileNoFollow(rootFD int, relPath string) (*os.File, error) {
 		curFD = nextFD
 	}
 	leaf := parts[len(parts)-1]
-	fd, err := restoreOpenatNoEINTR(
+	fd, err := security.OpenatNoEINTR(
 		curFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
 	)
 	if err != nil {
@@ -994,7 +995,7 @@ func openRelRegularFileNoFollow(rootFD int, relPath string) (*os.File, error) {
 		return nil, err
 	}
 	var st unix.Stat_t
-	if err := restoreFstatNoEINTR(fd, &st); err != nil {
+	if err := security.FstatNoEINTR(fd, &st); err != nil {
 		_ = unix.Close(fd)
 		return nil, err
 	}
@@ -1027,7 +1028,7 @@ func copyOpenFilePrivateSynced(in *os.File, dst string) error {
 
 func copyOptionalPrivateSubtree(srcDir, dstDir string) error {
 	var st unix.Stat_t
-	if err := unix.Lstat(srcDir, &st); err != nil {
+	if err := security.LstatNoEINTR(srcDir, &st); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil
 		}
@@ -1047,7 +1048,7 @@ func copyOptionalPrivateSubtree(srcDir, dstDir string) error {
 		sPath := filepath.Join(srcDir, de.Name())
 		dPath := filepath.Join(dstDir, de.Name())
 		var est unix.Stat_t
-		if err := unix.Lstat(sPath, &est); err != nil {
+		if err := security.LstatNoEINTR(sPath, &est); err != nil {
 			return err
 		}
 		switch est.Mode & unix.S_IFMT {
@@ -1063,7 +1064,7 @@ func copyOptionalPrivateSubtree(srcDir, dstDir string) error {
 			return fmt.Errorf("%w: unsupported file type in %q", ErrUnsafePath, sPath)
 		}
 	}
-	return fsyncDirPath(dstDir)
+	return security.FsyncDir(dstDir)
 }
 
 type restoreConfigPlan struct {
@@ -1224,39 +1225,12 @@ func openNoSymlinkPrivateDir(
 	statCheck func(*unix.Stat_t, uint32, string) error,
 	wrapErr func(string, error) error,
 ) (int, unix.Stat_t, error) {
-	parts, err := security.ValidateLexicalAbsolutePath(dir)
-	if err != nil || len(parts) == 0 {
+	if dir == "/" {
 		return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("invalid dir %q", dir), nil)
 	}
-	curFD, err := restoreOpenatNoEINTR(
-		unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
-	)
+	curFD, st, err := security.OpenNoSymlinkDir(dir)
 	if err != nil {
-		return -1, unix.Stat_t{}, wrapErr("open root", err)
-	}
-	for _, comp := range parts {
-		nextFD, err := restoreOpenatNoEINTR(
-			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
-		)
-		_ = unix.Close(curFD)
-		if err != nil {
-			return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("open ancestor %q", comp), err)
-		}
-		var st unix.Stat_t
-		if err := restoreFstatNoEINTR(nextFD, &st); err != nil {
-			_ = unix.Close(nextFD)
-			return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("fstat ancestor %q", comp), err)
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-			_ = unix.Close(nextFD)
-			return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("ancestor %q is not a directory", comp), nil)
-		}
-		curFD = nextFD
-	}
-	var st unix.Stat_t
-	if err := restoreFstatNoEINTR(curFD, &st); err != nil {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("fstat dir %q", dir), err)
+		return -1, unix.Stat_t{}, wrapErr(fmt.Sprintf("open dir %q", dir), err)
 	}
 	if err := statCheck(&st, uint32(os.Geteuid()), dir); err != nil {
 		_ = unix.Close(curFD)
@@ -1275,7 +1249,7 @@ func revalidatePrivateDir(
 	wrapErr func(string, error) error,
 ) error {
 	var heldSt unix.Stat_t
-	if err := restoreFstatNoEINTR(dirFD, &heldSt); err != nil {
+	if err := security.FstatNoEINTR(dirFD, &heldSt); err != nil {
 		return wrapErr("fstat pinned dir", err)
 	}
 	if err := statCheck(&heldSt, euid, dir); err != nil {
@@ -1309,20 +1283,20 @@ func inspectOwnedPrivateParent(dir string) (int, unix.Stat_t, bool, error) {
 		return -1, unix.Stat_t{}, false, fmt.Errorf("%w: invalid dir %q", ErrUnsafePath, dir)
 	}
 	euid := uint32(os.Geteuid())
-	curFD, err := restoreOpenatNoEINTR(
-		unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+	curFD, err := security.OpenNoEINTR(
+		"/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
 	)
 	if err != nil {
 		return -1, unix.Stat_t{}, false, fmt.Errorf("%w: open root: %v", ErrUnsafePath, err)
 	}
 	for i, comp := range parts {
-		nextFD, err := restoreOpenatNoEINTR(
+		nextFD, err := security.OpenatNoEINTR(
 			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
 		)
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
 				var missSt unix.Stat_t
-				if stErr := restoreFstatatNoEINTR(curFD, comp, &missSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(stErr, unix.ENOENT) {
+				if stErr := security.FstatatNoEINTR(curFD, comp, &missSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(stErr, unix.ENOENT) {
 					_ = unix.Close(curFD)
 					return -1, unix.Stat_t{}, false, fmt.Errorf("%w: unsafe ancestor %q", ErrUnsafePath, comp)
 				}
@@ -1331,7 +1305,7 @@ func inspectOwnedPrivateParent(dir string) (int, unix.Stat_t, bool, error) {
 					return -1, unix.Stat_t{}, false, fmt.Errorf("%w: root ancestor is not owned private", ErrUnsafePath)
 				}
 				var ancSt unix.Stat_t
-				if fErr := restoreFstatNoEINTR(curFD, &ancSt); fErr != nil {
+				if fErr := security.FstatNoEINTR(curFD, &ancSt); fErr != nil {
 					_ = unix.Close(curFD)
 					return -1, unix.Stat_t{}, false, fmt.Errorf("%w: fstat ancestor: %v", ErrUnsafePath, fErr)
 				}
@@ -1346,7 +1320,7 @@ func inspectOwnedPrivateParent(dir string) (int, unix.Stat_t, bool, error) {
 		}
 		_ = unix.Close(curFD)
 		var st unix.Stat_t
-		if err := restoreFstatNoEINTR(nextFD, &st); err != nil {
+		if err := security.FstatNoEINTR(nextFD, &st); err != nil {
 			_ = unix.Close(nextFD)
 			return -1, unix.Stat_t{}, false, fmt.Errorf("%w: fstat ancestor %q: %v", ErrUnsafePath, comp, err)
 		}
@@ -1357,7 +1331,7 @@ func inspectOwnedPrivateParent(dir string) (int, unix.Stat_t, bool, error) {
 		curFD = nextFD
 	}
 	var st unix.Stat_t
-	if err := restoreFstatNoEINTR(curFD, &st); err != nil {
+	if err := security.FstatNoEINTR(curFD, &st); err != nil {
 		_ = unix.Close(curFD)
 		return -1, unix.Stat_t{}, false, fmt.Errorf("%w: fstat dir %q: %v", ErrUnsafePath, dir, err)
 	}
@@ -1377,8 +1351,8 @@ func openOrCreateOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
 		return -1, unix.Stat_t{}, fmt.Errorf("%w: invalid dir %q", ErrUnsafePath, dir)
 	}
 	euid := uint32(os.Geteuid())
-	curFD, err := restoreOpenatNoEINTR(
-		unix.AT_FDCWD, "/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
+	curFD, err := security.OpenNoEINTR(
+		"/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
 	)
 	if err != nil {
 		return -1, unix.Stat_t{}, fmt.Errorf("%w: open root: %v", ErrUnsafePath, err)
@@ -1386,13 +1360,13 @@ func openOrCreateOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
 	creating := false
 	for i, comp := range parts {
 		if !creating {
-			nextFD, err := restoreOpenatNoEINTR(
+			nextFD, err := security.OpenatNoEINTR(
 				curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
 			)
 			if err == nil {
 				_ = unix.Close(curFD)
 				var st unix.Stat_t
-				if fErr := restoreFstatNoEINTR(nextFD, &st); fErr != nil {
+				if fErr := security.FstatNoEINTR(nextFD, &st); fErr != nil {
 					_ = unix.Close(nextFD)
 					return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat ancestor %q: %v", ErrUnsafePath, comp, fErr)
 				}
@@ -1408,7 +1382,7 @@ func openOrCreateOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
 				return -1, unix.Stat_t{}, fmt.Errorf("%w: open ancestor %q: %v", ErrUnsafePath, comp, err)
 			}
 			var missSt unix.Stat_t
-			if stErr := restoreFstatatNoEINTR(curFD, comp, &missSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(stErr, unix.ENOENT) {
+			if stErr := security.FstatatNoEINTR(curFD, comp, &missSt, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(stErr, unix.ENOENT) {
 				_ = unix.Close(curFD)
 				return -1, unix.Stat_t{}, fmt.Errorf("%w: unsafe ancestor %q", ErrUnsafePath, comp)
 			}
@@ -1417,7 +1391,7 @@ func openOrCreateOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
 				return -1, unix.Stat_t{}, fmt.Errorf("%w: root ancestor is not owned private", ErrUnsafePath)
 			}
 			var ancSt unix.Stat_t
-			if fErr := restoreFstatNoEINTR(curFD, &ancSt); fErr != nil {
+			if fErr := security.FstatNoEINTR(curFD, &ancSt); fErr != nil {
 				_ = unix.Close(curFD)
 				return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat ancestor: %v", ErrUnsafePath, fErr)
 			}
@@ -1432,24 +1406,24 @@ func openOrCreateOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
 			_ = unix.Close(curFD)
 			return -1, unix.Stat_t{}, fmt.Errorf("store: mkdir config parent %q: %w", comp, err)
 		}
-		nextFD, err := restoreOpenatNoEINTR(
+		nextFD, err := security.OpenatNoEINTR(
 			curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
 		)
 		if err != nil {
 			_ = unix.Close(curFD)
 			return -1, unix.Stat_t{}, fmt.Errorf("%w: open created dir %q: %v", ErrUnsafePath, comp, err)
 		}
-		if err := restoreFchmodNoEINTR(nextFD, 0o700); err != nil {
+		if err := security.FchmodNoEINTR(nextFD, 0o700); err != nil {
 			_ = unix.Close(nextFD)
 			_ = unix.Close(curFD)
 			return -1, unix.Stat_t{}, err
 		}
-		if err := restoreFsyncNoEINTR(nextFD); err != nil {
+		if err := security.FsyncFD(nextFD); err != nil {
 			_ = unix.Close(nextFD)
 			_ = unix.Close(curFD)
 			return -1, unix.Stat_t{}, err
 		}
-		if err := restoreFsyncNoEINTR(curFD); err != nil {
+		if err := security.FsyncFD(curFD); err != nil {
 			_ = unix.Close(nextFD)
 			_ = unix.Close(curFD)
 			return -1, unix.Stat_t{}, err
@@ -1459,7 +1433,7 @@ func openOrCreateOwnedPrivateDir(dir string) (int, unix.Stat_t, error) {
 	}
 
 	var st unix.Stat_t
-	if err := restoreFstatNoEINTR(curFD, &st); err != nil {
+	if err := security.FstatNoEINTR(curFD, &st); err != nil {
 		_ = unix.Close(curFD)
 		return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat dir %q: %v", ErrUnsafePath, dir, err)
 	}
@@ -1484,7 +1458,7 @@ func revalidateOwnedPrivateParent(
 
 func validateExistingConfigAt(dirFD int, name string, euid uint32, displayPath string) error {
 	var st unix.Stat_t
-	err := restoreFstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	err := security.FstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil
@@ -1502,7 +1476,7 @@ func readPrivateRegularFileAt(
 ) ([]byte, security.FileIdentity, error) {
 	euid := uint32(os.Geteuid())
 	var preSt unix.Stat_t
-	if err := restoreFstatatNoEINTR(dirFD, name, &preSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := security.FstatatNoEINTR(dirFD, name, &preSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, security.FileIdentity{}, err
 		}
@@ -1511,7 +1485,7 @@ func readPrivateRegularFileAt(
 	if err := validatePrivateConfigStat(&preSt, euid, displayPath); err != nil {
 		return nil, security.FileIdentity{}, err
 	}
-	fd, err := restoreOpenatNoEINTR(
+	fd, err := security.OpenatNoEINTR(
 		dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0,
 	)
 	if err != nil {
@@ -1524,7 +1498,7 @@ func readPrivateRegularFileAt(
 	defer f.Close()
 
 	var beforeSt unix.Stat_t
-	if err := restoreFstatNoEINTR(fd, &beforeSt); err != nil {
+	if err := security.FstatNoEINTR(fd, &beforeSt); err != nil {
 		return nil, security.FileIdentity{}, err
 	}
 	if err := validatePrivateConfigStat(&beforeSt, euid, displayPath); err != nil {
@@ -1545,10 +1519,10 @@ func readPrivateRegularFileAt(
 		return nil, security.FileIdentity{}, fmt.Errorf("%w: config %q exceeds %d bytes", ErrInvalidInput, displayPath, maxBytes)
 	}
 	var afterSt, entrySt unix.Stat_t
-	if err := restoreFstatNoEINTR(fd, &afterSt); err != nil {
+	if err := security.FstatNoEINTR(fd, &afterSt); err != nil {
 		return nil, security.FileIdentity{}, err
 	}
-	if err := restoreFstatatNoEINTR(dirFD, name, &entrySt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := security.FstatatNoEINTR(dirFD, name, &entrySt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, security.FileIdentity{}, fmt.Errorf("%w: re-stat config %q: %v", ErrUnsafePath, displayPath, err)
 	}
 	if !security.FileIdentityFromStat(&afterSt).SameStamp(beforeID) ||
@@ -1575,7 +1549,7 @@ func atomicReplaceConfigFileAt(
 		return false, err
 	}
 	tmpName := ".config-restore-" + u.String() + ".tmp"
-	tmpFD, err := restoreOpenatNoEINTR(
+	tmpFD, err := security.OpenatNoEINTR(
 		dirFD,
 		tmpName,
 		unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC,
@@ -1597,13 +1571,13 @@ func atomicReplaceConfigFileAt(
 		}
 	}()
 
-	if err := restoreFchmodNoEINTR(tmpFD, 0o600); err != nil {
+	if err := security.FchmodNoEINTR(tmpFD, 0o600); err != nil {
 		return false, err
 	}
-	if err := restoreWriteAllFD(tmpFD, data); err != nil {
+	if err := security.WriteAllFD(tmpFD, data); err != nil {
 		return false, err
 	}
-	if err := restoreFsyncNoEINTR(tmpFD); err != nil {
+	if err := security.FsyncFD(tmpFD); err != nil {
 		return false, err
 	}
 	if err := unix.Close(tmpFD); err != nil {
@@ -1618,82 +1592,19 @@ func atomicReplaceConfigFileAt(
 	if err := validateExistingConfigAt(dirFD, baseName, euid, displayPath); err != nil {
 		return false, err
 	}
-	if err := restoreRenameatNoEINTR(dirFD, tmpName, dirFD, baseName); err != nil {
+	if err := security.RenameatNoEINTR(dirFD, tmpName, dirFD, baseName); err != nil {
 		return false, err
 	}
 	renamed = true
-	if err := restoreFsyncNoEINTR(dirFD); err != nil {
+	if err := security.FsyncFD(dirFD); err != nil {
 		return true, err
 	}
 	return true, nil
 }
 
+// TODO(wave3): remove once restore_confinement_test.go calls security.OpenatNoEINTR directly.
 func restoreOpenatNoEINTR(dirFD int, name string, flags int, mode uint32) (int, error) {
-	for {
-		fd, err := unix.Openat(dirFD, name, flags, mode)
-		if !errors.Is(err, unix.EINTR) {
-			return fd, err
-		}
-	}
-}
-
-func restoreFstatNoEINTR(fd int, st *unix.Stat_t) error {
-	for {
-		err := unix.Fstat(fd, st)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
-func restoreFstatatNoEINTR(dirFD int, name string, st *unix.Stat_t, flags int) error {
-	for {
-		err := unix.Fstatat(dirFD, name, st, flags)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
-func restoreFchmodNoEINTR(fd int, mode uint32) error {
-	for {
-		err := unix.Fchmod(fd, mode)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
-func restoreFsyncNoEINTR(fd int) error {
-	for {
-		err := unix.Fsync(fd)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
-func restoreRenameatNoEINTR(oldDirFD int, oldName string, newDirFD int, newName string) error {
-	for {
-		err := unix.Renameat(oldDirFD, oldName, newDirFD, newName)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
-func restoreWriteAllFD(fd int, buf []byte) error {
-	for len(buf) > 0 {
-		n, err := unix.Write(fd, buf)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		buf = buf[n:]
-	}
-	return nil
+	return security.OpenatNoEINTR(dirFD, name, flags, mode)
 }
 
 func isPathInsideDir(p, dir string) bool {

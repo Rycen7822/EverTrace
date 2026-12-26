@@ -66,7 +66,7 @@ func AcquireSiblingWriterLock(dataDir string) (*SiblingWriterLock, error) {
 	euid := uint32(os.Geteuid())
 	var preSt unix.Stat_t
 	existed := true
-	if err := unix.Fstatat(parentFD, lockName, &preSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := security.FstatatNoEINTR(parentFD, lockName, &preSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			existed = false
 		} else {
@@ -78,7 +78,7 @@ func AcquireSiblingWriterLock(dataDir string) (*SiblingWriterLock, error) {
 		return nil, err
 	}
 
-	fd, err := unix.Openat(parentFD, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fd, err := security.OpenatNoEINTR(parentFD, lockName, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		_ = unix.Close(parentFD)
 		if errors.Is(err, unix.ELOOP) {
@@ -88,7 +88,7 @@ func AcquireSiblingWriterLock(dataDir string) (*SiblingWriterLock, error) {
 	}
 	if !existed {
 		// Guard against process umask widening or altering mode.
-		if err := unix.Fchmod(fd, 0o600); err != nil {
+		if err := security.FchmodNoEINTR(fd, 0o600); err != nil {
 			_ = unix.Close(fd)
 			_ = unix.Close(parentFD)
 			return nil, fmt.Errorf("store: chmod writer lock: %w", err)
@@ -102,12 +102,12 @@ func AcquireSiblingWriterLock(dataDir string) (*SiblingWriterLock, error) {
 		return nil, err
 	}
 	if !existed {
-		if err := unix.Fsync(fd); err != nil {
+		if err := security.FsyncFD(fd); err != nil {
 			_ = unix.Close(fd)
 			_ = unix.Close(parentFD)
 			return nil, fmt.Errorf("store: fsync writer lock: %w", err)
 		}
-		if err := unix.Fsync(parentFD); err != nil {
+		if err := security.FsyncFD(parentFD); err != nil {
 			_ = unix.Close(fd)
 			_ = unix.Close(parentFD)
 			return nil, fmt.Errorf("store: fsync lock parent dir: %w", err)
@@ -180,10 +180,10 @@ func (l *SiblingWriterLock) validateParentAndLockLocked() error {
 	lockName := filepath.Base(l.lockPath)
 
 	var parentPathSt, parentHeldSt unix.Stat_t
-	if err := unix.Lstat(parent, &parentPathSt); err != nil {
+	if err := security.LstatNoEINTR(parent, &parentPathSt); err != nil {
 		return fmt.Errorf("%w: lstat lock parent: %v", ErrStoreCorrupt, err)
 	}
-	if err := unix.Fstat(l.parentFD, &parentHeldSt); err != nil {
+	if err := security.FstatNoEINTR(l.parentFD, &parentHeldSt); err != nil {
 		return fmt.Errorf("%w: fstat lock parent: %v", ErrStoreCorrupt, err)
 	}
 	if parentPathSt.Mode&unix.S_IFMT != unix.S_IFDIR ||
@@ -207,7 +207,7 @@ func (l *SiblingWriterLock) validateHeldLocked() error {
 	}
 	euid := uint32(os.Geteuid())
 	var st unix.Stat_t
-	if err := unix.Fstatat(l.parentFD, filepath.Base(l.dataDir), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := security.FstatatNoEINTR(l.parentFD, filepath.Base(l.dataDir), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return fmt.Errorf("%w: stat data dir: %v", ErrStoreCorrupt, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != euid || st.Mode&0o777 != 0o700 {
@@ -229,7 +229,7 @@ func (l *SiblingWriterLock) RebindRestoredRoot(expectedDev, expectedIno uint64) 
 	}
 	euid := uint32(os.Geteuid())
 	var st unix.Stat_t
-	if err := unix.Fstatat(l.parentFD, filepath.Base(l.dataDir), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := security.FstatatNoEINTR(l.parentFD, filepath.Base(l.dataDir), &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return fmt.Errorf("%w: stat restored data dir: %v", ErrStoreCorrupt, err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR || st.Uid != euid || st.Mode&0o777 != 0o700 {
@@ -287,34 +287,13 @@ func validateLexicalDataDir(dataDir string) (string, error) {
 	return clean, nil
 }
 
-// openSafeParentDir walks from "/" to parent using O_DIRECTORY|O_NOFOLLOW to
-// guarantee zero symlink ancestors, and validates parent ownership/permissions.
+// openSafeParentDir walks from "/" to parent using O_DIRECTORY|O_NOFOLLOW with
+// EINTR retry to guarantee zero symlink ancestors, and validates parent
+// ownership/permissions.
 func openSafeParentDir(parent string) (int, unix.Stat_t, error) {
-	parts, err := security.ValidateLexicalAbsolutePath(parent)
+	curFD, st, err := security.OpenNoSymlinkDir(parent)
 	if err != nil {
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: invalid parent dir", ErrUnsafePath)
-	}
-	curFD, err := unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: open root: %v", ErrUnsafePath, err)
-	}
-	for _, comp := range parts {
-		nextFD, err := unix.Openat(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		_ = unix.Close(curFD)
-		if err != nil {
-			return -1, unix.Stat_t{}, fmt.Errorf("%w: open ancestor %q: %v", ErrUnsafePath, comp, err)
-		}
-		curFD = nextFD
-	}
-
-	var st unix.Stat_t
-	if err := unix.Fstat(curFD, &st); err != nil {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: fstat parent: %v", ErrUnsafePath, err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		_ = unix.Close(curFD)
-		return -1, unix.Stat_t{}, fmt.Errorf("%w: parent not a directory", ErrUnsafePath)
+		return -1, unix.Stat_t{}, fmt.Errorf("%w: open parent dir %q: %v", ErrUnsafePath, parent, err)
 	}
 	euid := uint32(os.Geteuid())
 	ownedSafe := st.Uid == euid && st.Mode&0o022 == 0
@@ -341,10 +320,10 @@ func validateLockStat(st *unix.Stat_t, euid uint32) error {
 
 func validateLockIdentity(parentFD int, name string, fd int, euid uint32) (unix.Stat_t, error) {
 	var pathSt, fdSt unix.Stat_t
-	if err := unix.Fstatat(parentFD, name, &pathSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := security.FstatatNoEINTR(parentFD, name, &pathSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return unix.Stat_t{}, fmt.Errorf("%w: fstatat lock: %v", ErrStoreCorrupt, err)
 	}
-	if err := unix.Fstat(fd, &fdSt); err != nil {
+	if err := security.FstatNoEINTR(fd, &fdSt); err != nil {
 		return unix.Stat_t{}, fmt.Errorf("%w: fstat lock: %v", ErrStoreCorrupt, err)
 	}
 	if err := validateLockStat(&pathSt, euid); err != nil {
@@ -361,7 +340,7 @@ func validateLockIdentity(parentFD int, name string, fd int, euid uint32) (unix.
 
 func ensurePrivateDirAt(parentFD int, name string, euid uint32) (unix.Stat_t, error) {
 	var st unix.Stat_t
-	err := unix.Fstatat(parentFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	err := security.FstatatNoEINTR(parentFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 	if err != nil {
 		if !errors.Is(err, unix.ENOENT) {
 			return unix.Stat_t{}, fmt.Errorf("%w: stat dir %q: %v", ErrUnsafePath, name, err)
@@ -369,13 +348,13 @@ func ensurePrivateDirAt(parentFD int, name string, euid uint32) (unix.Stat_t, er
 		if err := unix.Mkdirat(parentFD, name, 0o700); err != nil {
 			return unix.Stat_t{}, fmt.Errorf("store: mkdir %q: %w", name, err)
 		}
-		dirFD, err := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		dirFD, err := security.OpenatNoEINTR(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return unix.Stat_t{}, fmt.Errorf("%w: open created dir %q: %v", ErrUnsafePath, name, err)
 		}
-		chmodErr := unix.Fchmod(dirFD, 0o700)
-		statErr := unix.Fstat(dirFD, &st)
-		syncErr := unix.Fsync(dirFD)
+		chmodErr := security.FchmodNoEINTR(dirFD, 0o700)
+		statErr := security.FstatNoEINTR(dirFD, &st)
+		syncErr := security.FsyncFD(dirFD)
 		_ = unix.Close(dirFD)
 		if chmodErr != nil {
 			return unix.Stat_t{}, fmt.Errorf("store: chmod dir %q: %w", name, chmodErr)
@@ -386,7 +365,7 @@ func ensurePrivateDirAt(parentFD int, name string, euid uint32) (unix.Stat_t, er
 		if syncErr != nil {
 			return unix.Stat_t{}, fmt.Errorf("store: fsync dir %q: %w", name, syncErr)
 		}
-		_ = unix.Fsync(parentFD)
+		_ = security.FsyncFD(parentFD)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 		return unix.Stat_t{}, fmt.Errorf("%w: %q is not a directory", ErrUnsafePath, name)

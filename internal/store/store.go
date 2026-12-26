@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"evertrace/internal/security"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/vector"
 	"github.com/ncruces/go-sqlite3"
 	"golang.org/x/sys/unix"
@@ -270,7 +272,7 @@ func (s *Store) openWriterConnLocked() error {
 	euid := uint32(os.Geteuid())
 
 	// Open data_dir without following symlinks and verify identity.
-	dataFD, err := unix.Open(s.dataDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	dataFD, err := security.OpenNoEINTR(s.dataDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("%w: open data_dir: %v", ErrUnsafePath, err)
 	}
@@ -280,7 +282,7 @@ func (s *Store) openWriterConnLocked() error {
 		return err
 	}
 
-	storeFD, err := unix.Openat(dataFD, storeSubdirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	storeFD, err := security.OpenatNoEINTR(dataFD, storeSubdirName, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("%w: open store dir: %v", ErrUnsafePath, err)
 	}
@@ -292,10 +294,8 @@ func (s *Store) openWriterConnLocked() error {
 	}
 	// Validate pre-existing sidecars before SQLite opens them, tightening safe
 	// same-UID non-writable modes (e.g. 0644 from an external RO reader) to 0600.
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if err := validateOptionalSidecarAt(storeFD, dbFileName+suffix, euid); err != nil {
-			return err
-		}
+	if err := validateAndTightenSidecarsAt(storeFD); err != nil {
+		return err
 	}
 
 	writerURI := (&url.URL{
@@ -319,7 +319,7 @@ func (s *Store) openWriterConnLocked() error {
 
 	// ncruces/go-sqlite3's Go VFS creates -wal/-shm with 0666&^umask inside our
 	// 0700 store dir; explicitly tighten them to 0600 via O_NOFOLLOW+Fchmod.
-	bothPresent, err := tightenSidecars0600At(storeFD, euid)
+	bothPresent, err := tightenSidecars0600At(storeFD)
 	if err != nil {
 		_ = conn.Close()
 		return err
@@ -340,22 +340,22 @@ func (s *Store) openWriterConnLocked() error {
 
 func ensurePrivateDBFileAt(storeFD int, name string, euid uint32) error {
 	var st unix.Stat_t
-	err := unix.Fstatat(storeFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	err := security.FstatatNoEINTR(storeFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 	if err != nil {
 		if !errors.Is(err, unix.ENOENT) {
 			return fmt.Errorf("%w: stat db file: %v", ErrUnsafePath, err)
 		}
-		fd, createErr := unix.Openat(storeFD, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+		fd, createErr := security.OpenatNoEINTR(storeFD, name, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 		if createErr != nil {
 			return fmt.Errorf("%w: pre-create db file: %v", ErrUnsafePath, createErr)
 		}
-		chmodErr := unix.Fchmod(fd, 0o600)
-		syncErr := unix.Fsync(fd)
+		chmodErr := security.FchmodNoEINTR(fd, 0o600)
+		syncErr := security.FsyncFD(fd)
 		closeErr := unix.Close(fd)
 		if chmodErr != nil || syncErr != nil || closeErr != nil {
 			return fmt.Errorf("store: finalize pre-created db file: chmod=%v sync=%v close=%v", chmodErr, syncErr, closeErr)
 		}
-		_ = unix.Fsync(storeFD)
+		_ = security.FsyncFD(storeFD)
 		return nil
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
@@ -370,66 +370,31 @@ func ensurePrivateDBFileAt(storeFD int, name string, euid uint32) error {
 	return nil
 }
 
-func validateOptionalSidecarAt(storeFD int, name string, euid uint32) error {
-	fd, err := unix.Openat(storeFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return nil
+func validateAndTightenSidecarsAt(storeFD int) error {
+	if err := sqliteutil.TightenPrivateSidecars0600At(storeFD, dbFileName); err != nil {
+		if errors.Is(err, sqliteutil.ErrUnsafePath) {
+			return fmt.Errorf("%w: %v", ErrUnsafePath, err)
 		}
-		return fmt.Errorf("%w: open sidecar %s: %v", ErrUnsafePath, name, err)
-	}
-	defer unix.Close(fd)
-
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		return fmt.Errorf("%w: fstat sidecar %s: %v", ErrUnsafePath, name, err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return fmt.Errorf("%w: sidecar %s is not a regular file", ErrUnsafePath, name)
-	}
-	if st.Uid != euid {
-		return fmt.Errorf("%w: sidecar %s wrong owner %d", ErrUnsafePath, name, st.Uid)
-	}
-	if st.Mode&0o022 != 0 {
-		return fmt.Errorf("%w: sidecar %s mode %#o allows group/other write", ErrUnsafePath, name, st.Mode&0o777)
-	}
-	if st.Mode&0o077 != 0 {
-		if err := unix.Fchmod(fd, 0o600); err != nil {
-			return fmt.Errorf("store: chmod sidecar %s: %w", name, err)
-		}
+		return err
 	}
 	return nil
 }
 
-func tightenSidecars0600At(storeFD int, euid uint32) (bothPresent bool, err error) {
+func tightenSidecars0600At(storeFD int) (bothPresent bool, err error) {
+	if err := validateAndTightenSidecarsAt(storeFD); err != nil {
+		return false, err
+	}
 	presentCount := 0
 	for _, suffix := range []string{"-wal", "-shm"} {
-		name := dbFileName + suffix
-		fd, openErr := unix.Openat(storeFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		if openErr != nil {
-			if errors.Is(openErr, unix.ENOENT) {
-				continue
-			}
-			return false, fmt.Errorf("%w: open sidecar %s: %v", ErrUnsafePath, name, openErr)
-		}
 		var st unix.Stat_t
-		statErr := unix.Fstat(fd, &st)
-		if statErr != nil {
-			_ = unix.Close(fd)
-			return false, fmt.Errorf("%w: fstat sidecar %s: %v", ErrUnsafePath, name, statErr)
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Uid != euid {
-			_ = unix.Close(fd)
-			return false, fmt.Errorf("%w: sidecar %s invalid type or owner", ErrUnsafePath, name)
-		}
-		if st.Mode&0o777 != 0o600 {
-			if chErr := unix.Fchmod(fd, 0o600); chErr != nil {
-				_ = unix.Close(fd)
-				return false, fmt.Errorf("store: chmod sidecar %s: %w", name, chErr)
+		if statErr := security.FstatatNoEINTR(storeFD, dbFileName+suffix, &st, unix.AT_SYMLINK_NOFOLLOW); statErr == nil {
+			if st.Mode&unix.S_IFMT != unix.S_IFREG {
+				return false, fmt.Errorf("%w: sidecar %s%s is not a regular file", ErrUnsafePath, dbFileName, suffix)
 			}
+			presentCount++
+		} else if !errors.Is(statErr, unix.ENOENT) {
+			return false, fmt.Errorf("%w: stat sidecar %s%s: %v", ErrUnsafePath, dbFileName, suffix, statErr)
 		}
-		_ = unix.Close(fd)
-		presentCount++
 	}
 	return presentCount == 2, nil
 }
@@ -438,12 +403,12 @@ func (s *Store) tightenSidecarsIfNeededLocked() error {
 	if s.sidecarsTightened {
 		return nil
 	}
-	storeFD, err := unix.Open(s.storeDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	storeFD, err := security.OpenNoEINTR(s.storeDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("%w: open store dir: %v", ErrUnsafePath, err)
 	}
 	defer unix.Close(storeFD)
-	bothPresent, err := tightenSidecars0600At(storeFD, uint32(os.Geteuid()))
+	bothPresent, err := tightenSidecars0600At(storeFD)
 	if err != nil {
 		return err
 	}
