@@ -594,6 +594,7 @@ type ProductionSearch struct {
 	StateRevisions             map[string]struct{}
 	IncludeRawSources          bool
 	GlobalOnly                 bool
+	AllowHistoricalWhenAny     bool
 	ActiveRuleRevisions        map[string]struct{}
 	InheritedGlobalConstraints map[string]struct{}
 	Vitality                   *VitalitySearchOverlay
@@ -811,7 +812,8 @@ func (p *ProductionSearch) SearchWithEmbedding(
 		for _, m := range merged {
 			if cid := derefStr(m.Doc.CandidateID); cid != "" {
 				seedSet[cid] = struct{}{}
-			} else if sr := derefStr(m.Doc.SourceRef); sr != "" {
+			}
+			if sr := derefStr(m.Doc.SourceRef); sr != "" {
 				seedSet[sr] = struct{}{}
 			}
 		}
@@ -1115,6 +1117,12 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		readableRefs = map[string]struct{}{}
 	}
 
+	currentOnly := requiresCurrentObjects(sctx)
+	if p.AllowHistoricalWhenAny &&
+		(sctx.QueryFacets.TemporalMode == TemporalAny || sctx.QueryFacets.TemporalMode == TemporalUnknown) {
+		currentOnly = false
+	}
+
 	return HardFilter{
 		ReadableRefs:               readableRefs,
 		ConditionLiterals:          sctx.QueryFacets.ConditionLiterals,
@@ -1135,7 +1143,7 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		Lifecycle:                  lifecycle,
 		ObjectOnly:                 objectOnly,
 		GlobalOnly:                 p.GlobalOnly,
-		CurrentOnly:                requiresCurrentObjects(sctx),
+		CurrentOnly:                currentOnly,
 		ExcludeOpenWorkEpisodes:    objectOnly,
 		SuppressedHashes:           sctx.Suppression.RefHashes,
 		SuppressedRefs:             sctx.Suppression.RefHashes,
@@ -1219,8 +1227,8 @@ func (p *ProductionSearch) docToCandidate(doc store.SearchDoc, origins map[strin
 		v := doc.SourceSequence
 		seqPtr = &v
 	}
-	if doc.EventTimeUS != 0 || isEventTimeDomain(doc.TimeDomain) {
-		v := doc.EventTimeUS
+	if ts, ok := docEventTimeUS(doc); ok {
+		v := ts
 		timePtr = &v
 	}
 
@@ -1246,6 +1254,9 @@ func (p *ProductionSearch) docToCandidate(doc store.SearchDoc, origins map[strin
 		InstructionAuthority: "none",
 		Conflicted:           false,
 		SemanticResolution:   semRes,
+		EventTimeUS:          doc.EventTimeUS,
+		RecordedAtUS:         doc.RecordedAtUS,
+		TimeDomain:           doc.TimeDomain,
 	}, true
 }
 
@@ -1325,7 +1336,9 @@ func allowsRawSources(sctx SearchContext) bool {
 				return false
 			}
 		case QualifierEventTimeAsOf:
-			if sctx.QueryFacets.TemporalMode == TemporalAsOf && !hasExplicitSourceTarget(sctx) {
+			if sctx.QueryFacets.TemporalMode == TemporalAsOf &&
+				sctx.QueryFacets.ObjectKind != SearchEvidenceSurface &&
+				!hasExplicitSourceTarget(sctx) {
 				return false
 			}
 		}
@@ -1434,20 +1447,19 @@ func matchesTemporalQualifiers(
 		case QualifierOrderBy:
 			continue
 		case QualifierEventTimeAsOf:
-			if !isEventTimeDomain(doc.TimeDomain) || doc.EventTimeUS > q.AtUS {
+			if ts, ok := docEventTimeUS(doc); !ok || ts > q.AtUS {
 				return false
 			}
 		case QualifierEventTimeBefore:
-			if !isEventTimeDomain(doc.TimeDomain) || doc.EventTimeUS >= q.AtUS {
+			if ts, ok := docEventTimeUS(doc); !ok || ts >= q.AtUS {
 				return false
 			}
 		case QualifierEventTimeAfter:
-			if !isEventTimeDomain(doc.TimeDomain) || doc.EventTimeUS <= q.AtUS {
+			if ts, ok := docEventTimeUS(doc); !ok || ts <= q.AtUS {
 				return false
 			}
 		case QualifierEventTimeInterval:
-			if !isEventTimeDomain(doc.TimeDomain) ||
-				doc.EventTimeUS < q.StartUS || doc.EventTimeUS >= q.EndUS {
+			if ts, ok := docEventTimeUS(doc); !ok || ts < q.StartUS || ts >= q.EndUS {
 				return false
 			}
 		case QualifierSourceSeqAtMost, QualifierSourceSeqBefore, QualifierSourceSeqAfter:
@@ -1503,12 +1515,12 @@ func matchesSourceStream(
 	cand SearchCandidate,
 	streamMap map[string]sourceStreamKey,
 ) bool {
-	if refObs == "" || len(streamMap) == 0 {
+	if refObs == "" {
 		return true
 	}
 	refStream, hasRef := streamMap[refObs.String()]
 	if !hasRef {
-		return true
+		return false
 	}
 	candObs, ok := SourceTargetObservation(cand.SourceRef)
 	if !ok {
@@ -1539,7 +1551,7 @@ func applyTemporalOrdering(
 			break
 		}
 	}
-	if domain == "" || domain == OrderBySupersession {
+	if domain == "" {
 		return
 	}
 	desc := shape != nil && *shape == AnswerLatest
@@ -1556,6 +1568,16 @@ func applyTemporalOrdering(
 		case OrderByValidityStart:
 			if c.ValidityInterval != nil {
 				return c.ValidityInterval.ValidFromUS, true
+			}
+		case OrderBySupersession:
+			if c.SourceTimeUS != nil {
+				return *c.SourceTimeUS, true
+			}
+			if c.EventTimeUS > 0 {
+				return c.EventTimeUS, true
+			}
+			if c.RecordedAtUS > 0 {
+				return c.RecordedAtUS, true
 			}
 		}
 		return 0, false

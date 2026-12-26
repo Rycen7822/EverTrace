@@ -14,23 +14,24 @@ import (
 	"time"
 
 	"evertrace/internal/codec"
+	"evertrace/internal/config"
 	"evertrace/internal/ipc"
+	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/search"
 	"evertrace/internal/security"
-	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/ncruces/go-sqlite3"
 )
 
 const (
-	sfMaxQueryBytes        = 8192
-	sfMaxFilterItemLen     = 512
-	sfMaxFacetItems        = 32
-	sfMaxLimit             = 32
-	sfPostFilterFetchLimit = 512
-	sfDefaultDeadline      = 15 * time.Second
-	sfCursorDomain         = "evertrace_web_search_cursor_v1"
-	sfCursorRawBytes       = 8 + 4 + 16 // frontier(8) + offset(4) + bindingPrefix(16) = 28 bytes = 56 hex chars
+	sfMaxQueryBytes    = 8192
+	sfMaxFilterItemLen = 512
+	sfMaxFacetItems    = 32
+	sfMaxLimit         = 32
+	sfDefaultDeadline  = 15 * time.Second
+	sfCursorDomain     = "evertrace_web_search_cursor_v1"
+	sfCursorRawBytes   = 8 + 4 + 16 // frontier(8) + offset(4) + bindingPrefix(16) = 28 bytes = 56 hex chars
 )
 
 // ScopeSelectionKind discriminates WebUI explicit human browsing scopes.
@@ -230,8 +231,9 @@ func (p *HumanSearchPage) CursorConflictFrontier() (uint64, bool) {
 	return 0, false
 }
 
-// SearchBackendRequest is passed to a pluggable SearchBackend (wired to
-// internal/search in Wave 3/4, or handled by the built-in SQLite FTS5 backend).
+// SearchBackendRequest is passed to a pluggable SearchBackend (backed by
+// internal/search by default, or overridden with live embedding/vitality wiring
+// in daemon or test stubs).
 type SearchBackendRequest struct {
 	ProtectedQuery           string
 	Selection                MemoryScopeSelection
@@ -255,10 +257,36 @@ type SearchBackendResult struct {
 	OmittedRefs        []string
 }
 
-// SearchBackend is the pluggable retrieval backend interface so w2-gov-ops
-// compiles cleanly in Wave 2 and wires directly to internal/search in Wave 3/4.
+// SearchBackend is the pluggable retrieval backend interface used by OpsService.Search.
 type SearchBackend interface {
 	Search(ctx context.Context, req SearchBackendRequest) (*SearchBackendResult, error)
+}
+
+// HybridSearchBackendOptions configures the production hybrid SearchBackend
+// backed by internal/search (Exact + FTS5 + SQ8 Vector RRF + vitality fade +
+// 2-hop relation expansion + temporal/validity/sequence + state revisions).
+type HybridSearchBackendOptions struct {
+	ConfigProvider  func() config.Config
+	EmbeddingClient llm.EmbeddingClient
+	Vitality        search.VitalityOverlay
+	Clock           func() time.Time
+}
+
+// NewHybridSearchBackend constructs a SearchBackend backed by internal/search.HumanRetriever.
+func NewHybridSearchBackend(st *store.Store, opts HybridSearchBackendOptions) SearchBackend {
+	var clk search.Clock
+	if opts.Clock != nil {
+		clk = sfFuncClock{fn: opts.Clock}
+	}
+	return &sfHybridSearchBackend{
+		retriever: search.NewHumanRetriever(search.HumanSearchOptions{
+			Store:           st,
+			ConfigProvider:  opts.ConfigProvider,
+			EmbeddingClient: opts.EmbeddingClient,
+			Vitality:        opts.Vitality,
+			Clock:           clk,
+		}),
+	}
 }
 
 // RerankFunc reorders ONLY post-authorization, secret-redacted candidates.
@@ -296,11 +324,15 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 		req.Selection.Kind = ScopeSelectionAll
 	}
 
-	// Step 2: Redact secrets from query text before any backend or reranker sees it.
+	// Step 2: Redact secrets from query text and facet literals before any backend or reranker sees them.
 	deviceKey := opsLoadDeviceKey(s.store.DataDir())
-	protRes := security.Protect([]byte(req.Text), deviceKey)
-	protectedQuery := string(protRes.Protected)
-	queryRedacted := len(protRes.Spans) > 0
+	prepared, prepErr := search.PrepareProtectedQuery(req.Text, sfToSearchFacets(req.Facets), deviceKey)
+	if prepErr != nil {
+		return nil, model.NewError(model.ErrorInvalidInput, "invalid search query or protected facet")
+	}
+	protectedQuery := prepared.Text
+	queryRedacted := protectedQuery != req.Text
+	protectedFacets := sfApplyPreparedFacets(req.Facets, prepared.Facets)
 
 	// Step 3: Load frontier, data identity, and current tombstone/suppression sets.
 	var (
@@ -325,7 +357,7 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 	}
 
 	// Unresolved negative polarity fails closed.
-	if req.Facets.Polarity == "negative" && len(req.Facets.ExplicitExclusions) == 0 {
+	if protectedFacets.Polarity == "negative" && len(protectedFacets.ExplicitExclusions) == 0 {
 		return sfEmptyPage(frontier, RetrievalUnknown, []string{"query_polarity_unverified"}), nil
 	}
 
@@ -359,25 +391,25 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 
 	// Step 5: Resolve record-state and validity/sequence allowed revisions if active.
 	var allowedStateRevs map[string]struct{}
-	if req.Facets.RecordStates != nil {
+	if protectedFacets.RecordStates != nil {
 		var err error
-		allowedStateRevs, err = s.sfResolveStateRevisions(ctx, req.Facets.RecordStates)
+		allowedStateRevs, err = s.sfResolveStateRevisions(ctx, protectedFacets.RecordStates)
 		if err != nil {
 			return nil, err
 		}
 	}
-	allowedTemporalRevs, err := s.sfResolveTemporalRevisions(ctx, req.Facets.TemporalQualifiers)
+	allowedTemporalRevs, err := s.sfResolveTemporalRevisions(ctx, protectedFacets.TemporalQualifiers)
 	if err != nil {
 		return nil, err
 	}
 
-	// Step 6: Execute retrieval via pluggable backend (or default SQLite FTS5 backend).
+	// Step 6: Execute retrieval via pluggable backend (defaulting to internal/search hybrid engine).
 	s.mu.RLock()
 	backend := s.searchBackend
 	rerankFn := s.rerankFunc
 	s.mu.RUnlock()
 	if backend == nil {
-		backend = &sfDefaultFTSBackend{store: s.store}
+		backend = s.defaultSearch
 	}
 
 	maxHits := int(req.Limit)
@@ -391,7 +423,7 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 	bRes, err := backend.Search(ctx, SearchBackendRequest{
 		ProtectedQuery:           protectedQuery,
 		Selection:                req.Selection,
-		Facets:                   req.Facets,
+		Facets:                   protectedFacets,
 		Frontier:                 frontier,
 		Limit:                    maxHits,
 		SuppressedRefHashes:      tombstones.suppressedList,
@@ -423,13 +455,19 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 	if completeness == "" {
 		completeness = RetrievalComplete
 	}
+	if len(prepared.ProtectedFacets) > 0 {
+		degradedSet["protected_facet_unverifiable"] = struct{}{}
+		if completeness == RetrievalComplete {
+			completeness = RetrievalPartial
+		}
+	}
 
 	// Step 7: FAIL-CLOSED AUTHORIZATION GATE (strictly BEFORE rerank!).
 	authorized := make([]HumanSearchCandidate, 0, len(bRes.Candidates))
 	if len(bRes.Candidates) > 0 {
 		var anyRestricted bool
 		authorized, anyRestricted, err = s.sfFilterAuthorizedCandidates(
-			ctx, bRes.Candidates, allowedStateRevs, allowedTemporalRevs, req.Facets.TemporalQualifiers, tombstones,
+			ctx, bRes.Candidates, allowedStateRevs, allowedTemporalRevs, protectedFacets.TemporalQualifiers, tombstones,
 		)
 		if err != nil {
 			return nil, err
@@ -442,11 +480,16 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 		}
 	}
 
-	// Step 8: STRICTLY POST-AUTHORIZATION RERANKING over redacted projection text.
-	if len(authorized) > 0 && rerankFn != nil {
-		authorized = sfRunPostAuthRerank(ctx, rerankFn, protectedQuery, authorized, deviceKey)
-	} else if len(authorized) > 1 && sfHasOrderByQualifier(req.Facets.TemporalQualifiers) {
-		authorized = s.sfApplyTemporalOrdering(ctx, authorized, req.Facets)
+	// Step 8: STRICTLY POST-AUTHORIZATION RERANKING / EXPLICIT TEMPORAL ORDERING.
+	if len(authorized) > 0 {
+		if sfHasOrderByQualifier(protectedFacets.TemporalQualifiers) {
+			authorized = sfRedactCandidates(authorized, deviceKey)
+			if len(authorized) > 1 {
+				authorized = s.sfApplyTemporalOrdering(ctx, authorized, protectedFacets)
+			}
+		} else if rerankFn != nil {
+			authorized = sfRunPostAuthRerank(ctx, rerankFn, protectedQuery, authorized, deviceKey)
+		}
 	}
 
 	// Step 9: Windowing & next-cursor generation.
@@ -518,6 +561,16 @@ func (s *OpsService) Search(ctx context.Context, req HumanSearchRequest) (*Human
 	}, nil
 }
 
+func sfRedactCandidates(authorized []HumanSearchCandidate, deviceKey *security.DeviceKey) []HumanSearchCandidate {
+	out := make([]HumanSearchCandidate, len(authorized))
+	for i, c := range authorized {
+		cp := c
+		cp.Text = string(security.Protect([]byte(c.Text), deviceKey).Protected)
+		out[i] = cp
+	}
+	return out
+}
+
 // sfRunPostAuthRerank redacts projection text defensively, invokes rerankFn ONLY
 // on post-authorization candidates, and guarantees rerankFn cannot inject
 // unauthorized candidates or corrupt candidate metadata.
@@ -528,13 +581,10 @@ func sfRunPostAuthRerank(
 	authorized []HumanSearchCandidate,
 	deviceKey *security.DeviceKey,
 ) []HumanSearchCandidate {
-	byID := make(map[string]HumanSearchCandidate, len(authorized))
-	redactedInput := make([]HumanSearchCandidate, len(authorized))
-	for i, c := range authorized {
-		cp := c
-		cp.Text = string(security.Protect([]byte(c.Text), deviceKey).Protected)
+	redactedInput := sfRedactCandidates(authorized, deviceKey)
+	byID := make(map[string]HumanSearchCandidate, len(redactedInput))
+	for _, cp := range redactedInput {
 		byID[cp.CandidateID] = cp
-		redactedInput[i] = cp
 	}
 
 	reranked, err := rerankFn(ctx, protectedQuery, redactedInput)
@@ -906,15 +956,29 @@ func sfProcedureApplicabilityMatches(payloadJSON string, ctxInput *Applicability
 	return expr.Evaluate(ctxInput.Current, ctxInput.Previous) == model.TruthTrue
 }
 
-// ---- Default SQLite FTS5 SearchBackend ----
+// ---- Hybrid internal/search Backend Adapter ----
 
-type sfDefaultFTSBackend struct {
-	store *store.Store
+type sfFuncClock struct {
+	fn func() time.Time
 }
 
-func (b *sfDefaultFTSBackend) Search(ctx context.Context, req SearchBackendRequest) (*SearchBackendResult, error) {
-	if (req.AllowedStateRevisions != nil && len(req.AllowedStateRevisions) == 0) ||
-		(req.AllowedTemporalRevisions != nil && len(req.AllowedTemporalRevisions) == 0) {
+func (c sfFuncClock) Now() time.Time {
+	if c.fn == nil {
+		return time.Now()
+	}
+	return c.fn()
+}
+
+func (c sfFuncClock) NowUS() int64 {
+	return c.Now().UnixMicro()
+}
+
+type sfHybridSearchBackend struct {
+	retriever *search.HumanRetriever
+}
+
+func (b *sfHybridSearchBackend) Search(ctx context.Context, req SearchBackendRequest) (*SearchBackendResult, error) {
+	if req.AllowedTemporalRevisions != nil && len(req.AllowedTemporalRevisions) == 0 {
 		return &SearchBackendResult{
 			Layer:              "A",
 			ProjectionFrontier: req.Frontier,
@@ -923,329 +987,241 @@ func (b *sfDefaultFTSBackend) Search(ctx context.Context, req SearchBackendReque
 		}, nil
 	}
 
-	matchExpr, ok := store.BuildMatchQuery(req.ProtectedQuery)
-	if !ok {
-		return &SearchBackendResult{
-			Layer:              "A",
-			ProjectionFrontier: req.Frontier,
-			Candidates:         []HumanSearchCandidate{},
-			Completeness:       RetrievalComplete,
-		}, nil
+	var (
+		taskID *model.TaskID
+		repoID *model.RepositoryID
+		wtID   *model.WorktreeID
+	)
+	switch req.Selection.Kind {
+	case ScopeSelectionTask:
+		taskID = req.Selection.TaskID
+	case ScopeSelectionRepository:
+		repoID = req.Selection.RepositoryID
+	case ScopeSelectionWorktree:
+		wtID = req.Selection.WorktreeID
 	}
 
-	// Overfetch when post-FTS facet filters are active so excluded rows don't starve valid hits.
-	fetchLimit := req.Limit
-	needsPostFilter := req.AllowedStateRevisions != nil ||
-		req.AllowedTemporalRevisions != nil ||
-		req.Facets.SourceBoundary != nil ||
-		req.Facets.CaptureCompleteness != nil ||
-		len(req.Facets.TemporalQualifiers) > 0 ||
-		len(req.Facets.RelationRequirements) > 0
-	if needsPostFilter && fetchLimit < sfPostFilterFetchLimit {
-		fetchLimit = sfPostFilterFetchLimit
-	}
-
-	conds, args := sfAppendDocFilterConds([]string{`search_fts MATCH ?`}, []any{matchExpr}, req)
-	whereClause := strings.Join(conds, ` AND `)
-
-	var cands []HumanSearchCandidate
-	if err := b.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		hits, err := store.QueryFTSWithTieBreak(rx, whereClause, args, fetchLimit)
-		if err != nil {
-			return err
-		}
-		eventQual, hasEventQual := sfEventTimeQualifier(req.Facets.TemporalQualifiers)
-		cands = make([]HumanSearchCandidate, 0, min(len(hits), req.Limit))
-		seen := make(map[string]struct{}, len(hits))
-		for _, h := range hits {
-			cand, ok := sfDocToCandidate(h.Doc, h.Score, req, eventQual, hasEventQual, "")
-			if !ok {
-				continue
-			}
-			if _, dup := seen[cand.CandidateID]; dup {
-				continue
-			}
-			seen[cand.CandidateID] = struct{}{}
-			cands = append(cands, cand)
-			if len(cands) >= req.Limit {
-				break
-			}
-		}
-		if len(req.Facets.RelationRequirements) > 0 && len(cands) < req.Limit {
-			extra, err := sfExpandRelationCandidates(rx, cands, seen, req, eventQual, hasEventQual)
-			if err != nil {
-				return err
-			}
-			cands = append(cands, extra...)
-			if len(cands) > req.Limit {
-				cands = cands[:req.Limit]
-			}
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-
-	return &SearchBackendResult{
-		Layer:              "A",
-		ProjectionFrontier: req.Frontier,
-		Candidates:         cands,
-		Completeness:       RetrievalComplete,
-	}, nil
-}
-
-// sfAppendDocFilterConds appends the shared SQL WHERE predicates for search_docs s
-// used by both sfDefaultFTSBackend.Search (via store.QueryFTSWithTieBreak) and
-// sfLoadSearchDocsByRefs (relation expansion).
-func sfAppendDocFilterConds(conds []string, args []any, req SearchBackendRequest) ([]string, []any) {
-	conds = append(conds,
-		`(s.suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = s.suppression_ref_hash))`)
-	if req.Facets.TemporalMode == "current" {
-		conds = append(conds, `s.currentness = 'current'`)
-	}
-	if req.Facets.LifecycleBoundary == "active" || req.Facets.LifecycleBoundary == "terminal" {
-		conds = append(conds, `s.lifecycle = ?`)
-		args = append(args, req.Facets.LifecycleBoundary)
-	}
-	if req.Facets.ObjectKind != nil && *req.Facets.ObjectKind != "" {
-		if *req.Facets.ObjectKind == "evidence_surface" {
-			conds = append(conds, `s.row_variant = 'evidence_surface'`)
-		} else {
-			conds = append(conds, `s.object_kind = ?`)
-			args = append(args, *req.Facets.ObjectKind)
-		}
-	}
-	if req.GlobalOnly {
-		conds = append(conds, `s.repository_id IS NULL AND s.worktree_id IS NULL AND s.task_id IS NULL`)
-	} else if req.Selection.Kind == ScopeSelectionRepository && req.Selection.RepositoryID != nil {
-		conds = append(conds, `s.repository_id = ?`)
-		args = append(args, req.Selection.RepositoryID.String())
-	} else if req.Selection.Kind == ScopeSelectionWorktree && req.Selection.WorktreeID != nil {
-		conds = append(conds, `s.worktree_id = ?`)
-		args = append(args, req.Selection.WorktreeID.String())
-	} else if req.Selection.Kind == ScopeSelectionTask && req.Selection.TaskID != nil {
-		conds = append(conds, `s.task_id = ?`)
-		args = append(args, req.Selection.TaskID.String())
-	}
-	if len(req.SuppressedRefHashes) > 0 {
-		conds = append(conds, `(s.suppression_ref_hash IS NULL OR s.suppression_ref_hash NOT IN (`+
-			sqliteutil.Placeholders(len(req.SuppressedRefHashes))+`))`)
-		args = govAppendAnyArgs(args, req.SuppressedRefHashes)
-	}
-	for _, lit := range req.Facets.ConditionLiterals {
-		if lit == "" {
-			continue
-		}
-		conds = append(conds, `instr(s.text, ?) > 0`)
-		args = append(args, lit)
-	}
-	for _, ex := range req.Facets.ExplicitExclusions {
-		if ex == "" {
-			continue
-		}
-		conds = append(conds, `s.doc_id <> ? AND (s.source_ref IS NULL OR s.source_ref <> ?) AND instr(s.text, ?) = 0`)
-		args = append(args, ex, ex, ex)
-	}
-	return conds, args
-}
-
-func sfDocToCandidate(
-	d store.SearchDoc,
-	score float64,
-	req SearchBackendRequest,
-	eventQual SearchTemporalQualifier,
-	hasEventQual bool,
-	originOverride string,
-) (HumanSearchCandidate, bool) {
-	candID := d.DocID
-	if d.CandidateID != nil && *d.CandidateID != "" {
-		candID = *d.CandidateID
-	}
-	srcRef := candID
-	if d.SourceRef != nil && *d.SourceRef != "" {
-		srcRef = *d.SourceRef
-	}
-	if req.AllowedStateRevisions != nil {
-		if _, ok := req.AllowedStateRevisions[candID]; !ok {
-			return HumanSearchCandidate{}, false
-		}
-	}
-	if req.AllowedTemporalRevisions != nil {
-		_, okCand := req.AllowedTemporalRevisions[candID]
-		_, okSrc := req.AllowedTemporalRevisions[srcRef]
-		if !okCand && !okSrc {
-			return HumanSearchCandidate{}, false
-		}
-	}
-	if hasEventQual {
-		ts, ok := sfDocEventTime(d)
-		if !sfMatchesEventTime(ts, ok, eventQual) {
-			return HumanSearchCandidate{}, false
-		}
-	}
-	if req.Facets.SourceBoundary != nil && *req.Facets.SourceBoundary != "" {
-		if !sfMatchesSourceBoundary(d, *req.Facets.SourceBoundary) {
-			return HumanSearchCandidate{}, false
-		}
-	}
-	if req.Facets.CaptureCompleteness != nil && *req.Facets.CaptureCompleteness != "" {
-		if d.CaptureCompleteness == nil || *d.CaptureCompleteness != *req.Facets.CaptureCompleteness {
-			return HumanSearchCandidate{}, false
-		}
-	}
-	variant := SearchVariantObject
-	origin := "fts"
-	if d.RowVariant == "evidence_surface" {
-		variant = SearchVariantEvidenceSurface
-		origin = "evidence_fts"
-	}
-	if originOverride != "" {
-		origin = originOverride
-	}
-	return HumanSearchCandidate{
-		CandidateID:          candID,
-		SourceRef:            srcRef,
-		RowVariant:           variant,
-		Currentness:          d.Currentness,
-		ObjectKind:           d.ObjectKind,
-		Text:                 d.Text,
-		SourceRole:           d.SourceRole,
-		ContentTrust:         d.ContentTrust,
-		CaptureCompleteness:  d.CaptureCompleteness,
-		RetrievalOrigins:     []string{origin},
-		InstructionAuthority: d.InstructionAuthority,
-		Score:                score,
-		RepositoryID:         d.RepositoryID,
-		WorktreeID:           d.WorktreeID,
-		TaskID:               d.TaskID,
-		SuppressionRefHash:   d.SuppressionRefHash,
-		EventTimeUS:          d.EventTimeUS,
-		RecordedAtUS:         d.RecordedAtUS,
-		SourceSequence:       d.SourceSequence,
-		TimeDomain:           d.TimeDomain,
-	}, true
-}
-
-func sfExpandRelationCandidates(
-	rx *store.ReadTx,
-	seedsCands []HumanSearchCandidate,
-	seen map[string]struct{},
-	req SearchBackendRequest,
-	eventQual SearchTemporalQualifier,
-	hasEventQual bool,
-) ([]HumanSearchCandidate, error) {
-	seedSet := make(map[string]struct{})
-	var frontier []string
-	addSeed := func(id string) {
-		if id == "" || len(frontier) >= sfMaxFacetItems {
-			return
-		}
-		if _, ok := seedSet[id]; !ok {
-			seedSet[id] = struct{}{}
-			frontier = append(frontier, id)
-		}
-	}
-	for _, c := range seedsCands {
-		addSeed(c.CandidateID)
-		addSeed(c.SourceRef)
-	}
-	for _, anchor := range req.Facets.TargetAnchors {
-		addSeed(anchor)
-	}
-	if len(frontier) == 0 {
-		return nil, nil
-	}
-
-	kinds := sfExpandRelationKinds(req.Facets.RelationRequirements)
-	if len(kinds) == 0 {
-		return nil, nil
-	}
-
-	visited := make(map[string]struct{}, len(frontier))
-	for _, id := range frontier {
-		visited[id] = struct{}{}
-	}
-	var discovered []string
-	maxDiscover := max(req.Limit*2, 32)
-	for hop := 0; hop < 2 && len(frontier) > 0 && len(discovered) < maxDiscover; hop++ {
-		var next []string
-		phKinds := sqliteutil.Placeholders(len(kinds))
-		phFront := sqliteutil.Placeholders(len(frontier))
-		q := `SELECT source_id, target_id FROM relations WHERE relation_kind IN (` + phKinds +
-			`) AND (source_id IN (` + phFront + `) OR target_id IN (` + phFront + `)) LIMIT ?`
-		args := make([]any, 0, len(kinds)+len(frontier)*2+1)
-		args = govAppendAnyArgs(args, kinds)
-		args = govAppendAnyArgs(args, frontier)
-		args = govAppendAnyArgs(args, frontier)
-		args = append(args, int64(maxDiscover-len(discovered)+len(frontier)))
-		if err := govForEachRow(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
-			for col := 0; col < 2; col++ {
-				ep := stmt.ColumnText(col)
-				if ep == "" {
-					continue
-				}
-				if _, ok := visited[ep]; !ok {
-					visited[ep] = struct{}{}
-					discovered = append(discovered, ep)
-					next = append(next, ep)
-					if len(discovered) >= maxDiscover {
-						return nil
-					}
-				}
-			}
-			return nil
-		}, args...); err != nil {
-			return nil, err
-		}
-		frontier = next
-	}
-	if len(discovered) == 0 {
-		return nil, nil
-	}
-
-	docs, err := sfLoadSearchDocsByRefs(rx.Conn(), discovered, req)
+	engRes, err := b.retriever.Retrieve(ctx, search.HumanSearchInput{
+		ProtectedQuery:      req.ProtectedQuery,
+		Facets:              sfToSearchFacets(req.Facets),
+		TaskID:              taskID,
+		RepositoryID:        repoID,
+		WorktreeID:          wtID,
+		GlobalOnly:          req.GlobalOnly || req.Selection.Kind == ScopeSelectionGlobal,
+		Limit:               req.Limit,
+		SuppressedRefHashes: req.SuppressedRefHashes,
+		StateRevisions:      req.AllowedStateRevisions,
+	})
 	if err != nil {
 		return nil, err
 	}
-	var out []HumanSearchCandidate
-	for _, d := range docs {
-		cand, ok := sfDocToCandidate(d, 0, req, eventQual, hasEventQual, "typed_relation")
-		if !ok {
-			continue
-		}
-		if _, dup := seen[cand.CandidateID]; dup {
-			continue
-		}
-		seen[cand.CandidateID] = struct{}{}
-		out = append(out, cand)
-		if len(seedsCands)+len(out) >= req.Limit {
-			break
-		}
-	}
-	return out, nil
+	return sfConvertEngineResult(engRes, req.Frontier), nil
 }
 
-func sfLoadSearchDocsByRefs(conn *sqlite3.Conn, refs []string, req SearchBackendRequest) ([]store.SearchDoc, error) {
-	if len(refs) == 0 {
-		return nil, nil
+func sfToSearchFacets(f HumanSearchFacets) search.QueryFacetSet {
+	out := search.QueryFacetSet{
+		StatementRole:        search.StatementUnknown,
+		ParseStatus:          search.FacetParseComplete,
+		Polarity:             search.PolarityPositive,
+		TemporalMode:         search.TemporalAny,
+		LifecycleBoundary:    search.LifecycleAny,
+		TargetAnchors:        append([]string(nil), f.TargetAnchors...),
+		ExactIdentifiers:     append([]string(nil), f.ExactIdentifiers...),
+		ConditionLiterals:    append([]string(nil), f.ConditionLiterals...),
+		RelationRequirements: append([]string(nil), f.RelationRequirements...),
+		ExplicitExclusions:   append([]string(nil), f.ExplicitExclusions...),
 	}
-	ph := sqliteutil.Placeholders(len(refs))
-	initConds := []string{`(s.doc_id IN (` + ph + `) OR s.candidate_id IN (` + ph + `) OR s.source_ref IN (` + ph + `))`}
-	initArgs := make([]any, 0, len(refs)*3+8)
-	for range 3 {
-		initArgs = govAppendAnyArgs(initArgs, refs)
+	if f.Polarity == "negative" {
+		out.Polarity = search.PolarityNegative
 	}
-	conds, args := sfAppendDocFilterConds(initConds, initArgs, req)
-	q := `SELECT s.doc_id, s.row_variant, s.candidate_id, s.source_ref, s.source_kind, s.object_kind,
-	             s.currentness, s.lifecycle, s.epistemic, s.authority, s.instruction_authority,
-	             s.source_role, s.content_trust, s.capture_completeness, s.task_id, s.repository_id,
-	             s.worktree_id, s.event_time_us, s.recorded_at_us, s.source_sequence, s.time_domain,
-	             s.retrieval_completeness, s.suppression_ref_hash, s.text, s.updated_seq
-	      FROM search_docs s WHERE ` + strings.Join(conds, ` AND `) + ` ORDER BY s.doc_id ASC LIMIT ?`
-	args = append(args, int64(max(req.Limit*2, 32)))
-	return sqliteutil.QueryAll(conn, q, func(stmt *sqlite3.Stmt) (store.SearchDoc, error) {
-		return store.ScanSearchDoc(stmt, 0), nil
-	}, args...)
+	if f.TemporalMode != "" {
+		out.TemporalMode = search.TemporalMode(f.TemporalMode)
+	}
+	if f.LifecycleBoundary != "" {
+		out.LifecycleBoundary = search.LifecycleBoundary(f.LifecycleBoundary)
+	}
+	if f.StatementRole != "" {
+		out.StatementRole = search.StatementRole(f.StatementRole)
+	}
+	if f.ObjectKind != nil {
+		out.ObjectKind = *f.ObjectKind
+	}
+	if f.SourceBoundary != nil && *f.SourceBoundary != "" {
+		sb := search.SourceBoundary(*f.SourceBoundary)
+		out.SourceBoundary = &sb
+	}
+	if f.CaptureCompleteness != nil && *f.CaptureCompleteness != "" {
+		cc := model.CaptureCompleteness(*f.CaptureCompleteness)
+		out.CaptureCompleteness = &cc
+	}
+	if f.AnswerShape != nil && *f.AnswerShape != "" {
+		sh := search.AnswerShape(*f.AnswerShape)
+		out.AnswerShape = &sh
+	}
+	if f.CountUnit != nil && *f.CountUnit != "" {
+		out.QuantityConstraints = append(out.QuantityConstraints, search.QuantityConstraint{
+			Kind: search.QuantityDistinctCount,
+			Unit: search.CountUnit(*f.CountUnit),
+		})
+	}
+	if len(f.TemporalQualifiers) > 0 {
+		out.TemporalQualifiers = make([]search.TemporalQualifier, 0, len(f.TemporalQualifiers))
+		for _, q := range f.TemporalQualifiers {
+			sq := search.TemporalQualifier{
+				Kind:      search.TemporalQualifierKind(q.Kind),
+				Domain:    search.TemporalOrdering(q.Domain),
+				SourceRef: model.SourceObservationID(q.SourceRef),
+			}
+			if q.AtUS != nil {
+				sq.AtUS = *q.AtUS
+			}
+			if q.StartUS != nil {
+				sq.StartUS = *q.StartUS
+			}
+			if q.EndUS != nil {
+				sq.EndUS = *q.EndUS
+			}
+			if q.Sequence != nil {
+				sq.Sequence = *q.Sequence
+			}
+			out.TemporalQualifiers = append(out.TemporalQualifiers, sq)
+		}
+	}
+	if f.RecordStates != nil {
+		rs := &search.RecordStateFilter{}
+		if f.RecordStates.ApplicabilityContext != nil {
+			appCtx := &search.SearchApplicabilityContext{
+				Current: f.RecordStates.ApplicabilityContext.Current,
+			}
+			if f.RecordStates.ApplicabilityContext.Previous != nil {
+				prev := *f.RecordStates.ApplicabilityContext.Previous
+				appCtx.Previous = &prev
+			}
+			rs.ApplicabilityContext = appCtx
+		}
+		out.RecordStates = rs
+	}
+	return out
+}
+
+func sfApplyPreparedFacets(orig HumanSearchFacets, prepared search.QueryFacetSet) HumanSearchFacets {
+	out := orig
+	out.ExactIdentifiers = append([]string(nil), prepared.ExactIdentifiers...)
+	out.ConditionLiterals = append([]string(nil), prepared.ConditionLiterals...)
+	out.ExplicitExclusions = append([]string(nil), prepared.ExplicitExclusions...)
+	out.RelationRequirements = append([]string(nil), prepared.RelationRequirements...)
+	return out
+}
+
+func sfConvertEngineResult(engRes *search.EngineResult, fallbackFrontier uint64) *SearchBackendResult {
+	if engRes == nil {
+		return &SearchBackendResult{
+			Layer:              "A",
+			ProjectionFrontier: fallbackFrontier,
+			Candidates:         []HumanSearchCandidate{},
+			Completeness:       RetrievalComplete,
+		}
+	}
+	projFrontier := fallbackFrontier
+	if engRes.ProjectionFrontier > 0 {
+		projFrontier = uint64(engRes.ProjectionFrontier)
+	}
+	degraded := make([]string, 0, len(engRes.DegradedReasons))
+	for r := range engRes.DegradedReasons {
+		if r != "" {
+			degraded = append(degraded, r)
+		}
+	}
+	sort.Strings(degraded)
+
+	omitted := make([]string, 0, len(engRes.OmittedRefs))
+	for ref := range engRes.OmittedRefs {
+		if ref != "" {
+			omitted = append(omitted, ref)
+		}
+	}
+	sort.Strings(omitted)
+
+	cands := make([]HumanSearchCandidate, 0, len(engRes.Candidates))
+	total := len(engRes.Candidates)
+	for i, c := range engRes.Candidates {
+		variant := SearchVariantObject
+		if c.RowVariant == search.CandidateEvidenceSurface {
+			variant = SearchVariantEvidenceSurface
+		}
+		var curPtr *string
+		if c.Currentness != nil {
+			v := string(*c.Currentness)
+			curPtr = &v
+		}
+		origins := make([]string, 0, len(c.RetrievalOrigins))
+		for o := range c.RetrievalOrigins {
+			if o != "" {
+				origins = append(origins, o)
+			}
+		}
+		sort.Strings(origins)
+		var srcSeq int64
+		if c.SourceSequence != nil {
+			srcSeq = *c.SourceSequence
+		}
+		instAuth := c.InstructionAuthority
+		if instAuth == "" {
+			instAuth = string(model.InstructionAuthorityNone)
+		}
+		cands = append(cands, HumanSearchCandidate{
+			CandidateID:          c.CandidateID,
+			SourceRef:            c.SourceRef,
+			RowVariant:           variant,
+			Currentness:          curPtr,
+			ObjectKind:           sfOptStr(c.ObjectKind),
+			Text:                 c.Text,
+			SourceRole:           sfOptStr(c.SourceRole),
+			ContentTrust:         sfOptStr(c.ContentTrust),
+			CaptureCompleteness:  sfOptStr(c.CaptureCompleteness),
+			RetrievalOrigins:     origins,
+			InstructionAuthority: instAuth,
+			Score:                float64(total - i),
+			RepositoryID:         sfOptStr(c.RepositoryID),
+			WorktreeID:           sfOptStr(c.WorktreeID),
+			TaskID:               sfOptStr(c.TaskID),
+			SuppressionRefHash:   sfOptStr(c.SuppressionRefHash),
+			EventTimeUS:          c.EventTimeUS,
+			RecordedAtUS:         c.RecordedAtUS,
+			SourceSequence:       srcSeq,
+			TimeDomain:           c.TimeDomain,
+		})
+	}
+
+	comp := RetrievalComplete
+	switch engRes.Completeness {
+	case search.CompletenessPartial:
+		comp = RetrievalPartial
+	case search.CompletenessConflicted:
+		comp = RetrievalConflicted
+	case search.CompletenessUnknown:
+		comp = RetrievalUnknown
+	}
+	layer := engRes.Layer
+	if layer == "" {
+		layer = "A"
+	}
+	return &SearchBackendResult{
+		Layer:              layer,
+		ProjectionFrontier: projFrontier,
+		Candidates:         cands,
+		Completeness:       comp,
+		DegradedReasons:    degraded,
+		OmittedRefs:        omitted,
+	}
+}
+
+func sfOptStr(v string) *string {
+	if v == "" {
+		return nil
+	}
+	cp := v
+	return &cp
 }
 
 // ---- Temporal, Sequence, Relation & Ordering Helpers ----
@@ -1578,56 +1554,6 @@ func (s *OpsService) sfApplyTemporalOrdering(
 		}
 		return vi < vj
 	})
-	return out
-}
-
-func sfMatchesSourceBoundary(d store.SearchDoc, boundary string) bool {
-	if d.SourceRole != nil && *d.SourceRole == boundary {
-		return true
-	}
-	if d.RowVariant == "evidence_surface" {
-		if boundary == "agent_inferred" && d.SourceRole != nil && *d.SourceRole == "assistant" {
-			return true
-		}
-		return false
-	}
-	if d.Authority == nil {
-		return false
-	}
-	switch boundary {
-	case "user":
-		return *d.Authority == "user_explicit"
-	case "assistant", "agent_inferred":
-		return *d.Authority == "agent_inferred"
-	case "imported":
-		return *d.Authority == "imported_claim"
-	case "project_policy":
-		return *d.Authority == "project_policy"
-	case "objective_evidence":
-		return *d.Authority == "objective_evidence"
-	default:
-		return false
-	}
-}
-
-func sfExpandRelationKinds(reqs []string) []string {
-	seen := make(map[string]struct{}, len(reqs)*2)
-	var out []string
-	add := func(k string) {
-		if _, ok := seen[k]; !ok {
-			seen[k] = struct{}{}
-			out = append(out, k)
-		}
-	}
-	for _, r := range reqs {
-		add(r)
-		switch r {
-		case "procedure_to_usage":
-			add("procedure_usage_to_revision")
-		case "usage_to_verified_result":
-			add("usage_to_outcome")
-		}
-	}
 	return out
 }
 

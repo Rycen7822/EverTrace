@@ -14,7 +14,7 @@ import (
 
 // Core retrieval, ranking, deadline, and output truncation constants.
 const (
-	MaxQueryBytes = 4096
+	MaxQueryBytes = 8192
 
 	FastSearchDeadline    = 750 * time.Millisecond
 	DeepSearchMaxDeadline = 10 * time.Second
@@ -257,6 +257,8 @@ type AnswerShape string
 
 const (
 	AnswerSourceSnippet      AnswerShape = "source_snippet"
+	AnswerEntityList         AnswerShape = "entity_list"
+	AnswerCount              AnswerShape = "count"
 	AnswerTemporalComparison AnswerShape = "temporal_comparison"
 	AnswerTimeline           AnswerShape = "timeline"
 	AnswerLatest             AnswerShape = "latest"
@@ -578,6 +580,9 @@ type SearchCandidate struct {
 	InstructionAuthority string                  `json:"instruction_authority"`
 	Conflicted           bool                    `json:"conflicted"`
 	SemanticResolution   *SemanticResolution     `json:"semantic_resolution,omitempty"`
+	EventTimeUS          int64                   `json:"-"`
+	RecordedAtUS         int64                   `json:"-"`
+	TimeDomain           string                  `json:"-"`
 }
 
 func (c SearchCandidate) IsExact() bool {

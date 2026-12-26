@@ -42,13 +42,13 @@ type ExportCASReader interface {
 
 // OpsServiceOptions configures OpsService (Governance Shard G2).
 type OpsServiceOptions struct {
-	Config          *config.EffectiveConfig
-	ConfigManager   *config.Manager
-	RuntimeSnapshot *hostwire.RuntimeSnapshot
-	ReadAuthority   *repo.ReadAuthority
-	SchedulerPaused bool
-	RegisteredHosts []ipc.RegisteredHostInfo
-	HostCanary      *ipc.HostCanaryDiagnostic
+	Config           *config.EffectiveConfig
+	ConfigManager    *config.Manager
+	RuntimeSnapshot  *hostwire.RuntimeSnapshot
+	ReadAuthority    *repo.ReadAuthority
+	SchedulerPaused  bool
+	RegisteredHosts  []ipc.RegisteredHostInfo
+	HostCanary       *ipc.HostCanaryDiagnostic
 	SearchBackend    SearchBackend
 	RerankFunc       RerankFunc
 	CASReader        ExportCASReader
@@ -74,6 +74,7 @@ type OpsService struct {
 	registeredHosts  []ipc.RegisteredHostInfo
 	hostCanary       *ipc.HostCanaryDiagnostic
 	searchBackend    SearchBackend
+	defaultSearch    SearchBackend
 	rerankFunc       RerankFunc
 	casReader        ExportCASReader
 	vitalitySyncHook func(store.MemoryVitality)
@@ -104,21 +105,26 @@ func NewOpsService(st *store.Store, opts OpsServiceOptions) (*OpsService, error)
 		cp := *opts.HostCanary
 		canary = &cp
 	}
-	return &OpsService{
-		store:           st,
-		clock:           clk,
-		cfg:             cfg,
-		cfgMgr:          opts.ConfigManager,
-		runtimeSnapshot: opts.RuntimeSnapshot,
-		authority:       opts.ReadAuthority,
-		schedulerPaused: opts.SchedulerPaused,
-		registeredHosts: hosts,
-		hostCanary:      canary,
+	svc := &OpsService{
+		store:            st,
+		clock:            clk,
+		cfg:              cfg,
+		cfgMgr:           opts.ConfigManager,
+		runtimeSnapshot:  opts.RuntimeSnapshot,
+		authority:        opts.ReadAuthority,
+		schedulerPaused:  opts.SchedulerPaused,
+		registeredHosts:  hosts,
+		hostCanary:       canary,
 		searchBackend:    opts.SearchBackend,
 		rerankFunc:       opts.RerankFunc,
 		casReader:        opts.CASReader,
 		vitalitySyncHook: opts.VitalitySyncHook,
-	}, nil
+	}
+	svc.defaultSearch = NewHybridSearchBackend(st, HybridSearchBackendOptions{
+		ConfigProvider: func() config.Config { return svc.activeConfig().Config() },
+		Clock:          clk,
+	})
+	return svc, nil
 }
 
 // SetConfig updates the active EffectiveConfig snapshot atomically.

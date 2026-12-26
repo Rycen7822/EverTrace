@@ -15,6 +15,7 @@ import (
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/recovery"
+	"evertrace/internal/search"
 	"evertrace/internal/store"
 )
 
@@ -263,35 +264,96 @@ func (c *dynamicRerankClient) TopN() uint8 {
 	return 0
 }
 
+// daemonVitalityOverlay bridges *forgetting.VitalityOverlay into search.VitalityOverlay
+// for zero-SQL live vitality fade & dormancy checks during WebUI human search.
+type daemonVitalityOverlay struct {
+	overlay *forgetting.VitalityOverlay
+}
+
+var _ search.VitalityOverlay = (*daemonVitalityOverlay)(nil)
+
+func (v *daemonVitalityOverlay) OverlaySnapshot() search.VitalityOverlaySnapshot {
+	if v == nil || v.overlay == nil {
+		return search.VitalityOverlaySnapshot{}
+	}
+	snap := v.overlay.Snapshot()
+	return search.VitalityOverlaySnapshot{
+		DormantIDs: snap.DormantIDs,
+		FadeBps:    snap.FadeBps,
+	}
+}
+
 // governanceRerankFunc bridges dynamicRerankClient into governance.RerankFunc
-// strictly post-authorization.
-func governanceRerankFunc(rc *dynamicRerankClient) governance.RerankFunc {
-	return func(ctx context.Context, protectedQuery string, authorized []governance.HumanSearchCandidate) ([]governance.HumanSearchCandidate, error) {
+// strictly post-authorization using search.RerankAuthorizedCandidates so exact-ID
+// pinning, 4096B UTF-8 truncation, 50ms tail reserve, and live reloaded rerank
+// config match MCP search and Rust v1.
+func governanceRerankFunc(
+	rc *dynamicRerankClient,
+	cfgMgr *config.Manager,
+	clkFn func() time.Time,
+) governance.RerankFunc {
+	clk := funcClock{fn: clkFn}
+	return func(
+		ctx context.Context,
+		protectedQuery string,
+		authorized []governance.HumanSearchCandidate,
+	) ([]governance.HumanSearchCandidate, error) {
 		if rc == nil || rc.current.Load() == nil || len(authorized) < 2 {
 			return authorized, nil
 		}
-		docs := make([]string, len(authorized))
-		for i, c := range authorized {
-			docs[i] = c.Text
+		var rCfg config.RerankConfig
+		if cfgMgr != nil {
+			if eff := cfgMgr.Admit(); eff != nil {
+				rCfg = eff.Config().Rerank
+			}
+		} else {
+			rCfg = config.DefaultConfig().Rerank
+			rCfg.Enabled = true
+			rCfg.TopN = rc.TopN()
 		}
-		scores, err := rc.Rerank(ctx, protectedQuery, docs, rc.TopN())
-		if err != nil || len(scores) == 0 {
+		if !rCfg.Enabled {
 			return authorized, nil
 		}
-		reordered := make([]governance.HumanSearchCandidate, 0, len(authorized))
-		seen := make(map[int]bool, len(authorized))
-		for _, sc := range scores {
-			if sc.Index >= 0 && sc.Index < len(authorized) && !seen[sc.Index] {
-				seen[sc.Index] = true
-				reordered = append(reordered, authorized[sc.Index])
+		now := clk.Now()
+		budget := 15 * time.Second
+		if dl, ok := ctx.Deadline(); ok {
+			if rem := time.Until(dl); rem < budget {
+				budget = rem
 			}
 		}
+		deadline := now.Add(budget)
+
+		byID := make(map[string]governance.HumanSearchCandidate, len(authorized))
+		sCands := make([]search.SearchCandidate, len(authorized))
 		for i, c := range authorized {
-			if !seen[i] {
-				reordered = append(reordered, c)
+			byID[c.CandidateID] = c
+			origins := make(map[string]struct{}, len(c.RetrievalOrigins))
+			for _, o := range c.RetrievalOrigins {
+				origins[o] = struct{}{}
+			}
+			sCands[i] = search.SearchCandidate{
+				CandidateID:      c.CandidateID,
+				Text:             c.Text,
+				RetrievalOrigins: origins,
 			}
 		}
-		return reordered, nil
+		reranked := search.RerankAuthorizedCandidates(ctx, rc, rCfg, protectedQuery, sCands, deadline, clk)
+		out := make([]governance.HumanSearchCandidate, 0, len(authorized))
+		seen := make(map[string]struct{}, len(authorized))
+		for _, sc := range reranked {
+			if orig, ok := byID[sc.CandidateID]; ok {
+				if _, dup := seen[sc.CandidateID]; !dup {
+					seen[sc.CandidateID] = struct{}{}
+					out = append(out, orig)
+				}
+			}
+		}
+		for _, orig := range authorized {
+			if _, ok := seen[orig.CandidateID]; !ok {
+				out = append(out, orig)
+			}
+		}
+		return out, nil
 	}
 }
 
@@ -302,7 +364,7 @@ type dreamForgettingBridge struct {
 }
 
 var (
-	_ dream.ForgettingBridge  = (*dreamForgettingBridge)(nil)
+	_ dream.ForgettingBridge   = (*dreamForgettingBridge)(nil)
 	_ dream.VitalityNotifyHook = (*dreamForgettingBridge)(nil)
 )
 

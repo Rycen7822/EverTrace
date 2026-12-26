@@ -408,13 +408,26 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		ReadAuthority:    d.readAuthority,
 		SchedulerPaused:  opts.BrowseOnly || opts.Maintenance,
 		RegisteredHosts:  d.hostCanary.RegisteredHosts(),
-		RerankFunc:       governanceRerankFunc(d.rerankClient),
+		RerankFunc:       governanceRerankFunc(d.rerankClient, d.cfgMgr, clkFn),
 		VitalitySyncHook: d.forgetting.SyncVitalityOverlay,
 		Clock:            clkFn,
 	})
 	if err != nil {
 		return nil, formatStartupErr("init governance ops service", err)
 	}
+	opsSvc.SetSearchBackend(governance.NewHybridSearchBackend(d.store, governance.HybridSearchBackendOptions{
+		ConfigProvider: func() config.Config {
+			if d.cfgMgr != nil {
+				if eff := d.cfgMgr.Admit(); eff != nil {
+					return eff.Config()
+				}
+			}
+			return initialCfg.Config()
+		},
+		EmbeddingClient: d.embeddingClient,
+		Vitality:        &daemonVitalityOverlay{overlay: d.forgetting.Overlay()},
+		Clock:           clkFn,
+	}))
 	d.opsSvc = opsSvc
 
 	if err := d.cfgMgr.Initialize(ctx, prevHash); err != nil {
@@ -753,11 +766,11 @@ func (d *Daemon) cleanupResources() {
 func (d *Daemon) initRuntimeSnapshotDefaults(opts Options) {
 	limits := hostwire.DefaultSpoolLimits()
 	var (
-		gen          uint64 = 1
-		recGate             = hostwire.RecoveryGateDisabled
-		recManifest         = ""
-		cueGate             = hostwire.RecallCueGateDisabled
-		cueManifest         = ""
+		gen         uint64 = 1
+		recGate            = hostwire.RecoveryGateDisabled
+		recManifest        = ""
+		cueGate            = hostwire.RecallCueGateDisabled
+		cueManifest        = ""
 	)
 
 	if prev, err := hostwire.LoadRuntimeSnapshot(hostwire.SnapshotPath(d.dataDir)); err == nil && prev != nil {
@@ -1366,10 +1379,10 @@ func (d *Daemon) reconcileInterruptedRecallRetrievals(ctx context.Context) error
 			}
 
 			evJSON, _ := json.Marshal(map[string]any{
-				"recall_need_id":      r.needID,
-				"request_id":          r.reqID,
-				"outcome":             "retrieval_unknown",
-				"recovered_on_boot":   true,
+				"recall_need_id":    r.needID,
+				"request_id":        r.reqID,
+				"outcome":           "retrieval_unknown",
+				"recovered_on_boot": true,
 			})
 			ins, _, err := tx.Conn().Prepare(`
 				INSERT INTO recall_ledger_events (

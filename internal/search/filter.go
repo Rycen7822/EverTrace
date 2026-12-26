@@ -288,21 +288,26 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 		args = append(args, ex, ex, ex, ex)
 	}
 
-	const sqlEventTimeDomain = `s.time_domain IN ('event_time', 'source_timestamp', 'event')`
+	const (
+		sqlEventTimeValid = `(s.time_domain IN ('event_time', 'source_timestamp', 'event') OR ` +
+			`(s.time_domain = 'recorded' AND (s.event_time_us > 0 OR s.recorded_at_us > 0)))`
+		sqlEventTimeExpr = `(CASE WHEN s.time_domain = 'recorded' AND s.event_time_us <= 0 ` +
+			`THEN s.recorded_at_us ELSE s.event_time_us END)`
+	)
 	if f.EventTimeAsOf != nil {
-		conds = append(conds, sqlEventTimeDomain+` AND s.event_time_us <= ?`)
+		conds = append(conds, sqlEventTimeValid+` AND `+sqlEventTimeExpr+` <= ?`)
 		args = append(args, *f.EventTimeAsOf)
 	}
 	if f.EventTimeBefore != nil {
-		conds = append(conds, sqlEventTimeDomain+` AND s.event_time_us < ?`)
+		conds = append(conds, sqlEventTimeValid+` AND `+sqlEventTimeExpr+` < ?`)
 		args = append(args, *f.EventTimeBefore)
 	}
 	if f.EventTimeAfter != nil {
-		conds = append(conds, sqlEventTimeDomain+` AND s.event_time_us > ?`)
+		conds = append(conds, sqlEventTimeValid+` AND `+sqlEventTimeExpr+` > ?`)
 		args = append(args, *f.EventTimeAfter)
 	}
 	if f.EventTimeInterval != nil {
-		conds = append(conds, sqlEventTimeDomain+` AND s.event_time_us >= ? AND s.event_time_us < ?`)
+		conds = append(conds, sqlEventTimeValid+` AND `+sqlEventTimeExpr+` >= ? AND `+sqlEventTimeExpr+` < ?`)
 		args = append(args, f.EventTimeInterval[0], f.EventTimeInterval[1])
 	}
 
@@ -379,6 +384,21 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 
 func isEventTimeDomain(domain string) bool {
 	return domain == "event_time" || domain == "source_timestamp" || domain == "event"
+}
+
+func docEventTimeUS(doc store.SearchDoc) (int64, bool) {
+	if isEventTimeDomain(doc.TimeDomain) {
+		return doc.EventTimeUS, true
+	}
+	if doc.TimeDomain == "recorded" {
+		if doc.EventTimeUS > 0 {
+			return doc.EventTimeUS, true
+		}
+		if doc.RecordedAtUS > 0 {
+			return doc.RecordedAtUS, true
+		}
+	}
+	return 0, false
 }
 
 type sourceStreamKey struct {
