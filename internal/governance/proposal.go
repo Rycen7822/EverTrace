@@ -13,27 +13,6 @@ import (
 	"github.com/ncruces/go-sqlite3"
 )
 
-// ProposalSuppressionKey wraps model.ProposalSuppressionKey for compatibility
-// with external tests (dream/snapshot_test.go) until Wave 2/3 migrates them
-// directly to model.RevisionProposal.SuppressionKey.
-type ProposalSuppressionKey model.ProposalSuppressionKey
-
-// ComputeSuppressionKey derives the permanent suppression key for a sealed
-// proposal by delegating to model.RevisionProposal.SuppressionKey.
-func ComputeSuppressionKey(p model.RevisionProposal) ProposalSuppressionKey {
-	return ProposalSuppressionKey(p.SuppressionKey())
-}
-
-// Equal reports exact suppression key equality.
-func (k ProposalSuppressionKey) Equal(other ProposalSuppressionKey) bool {
-	return k == other
-}
-
-// String returns the canonical "v2:<fp>:<ch>:<base|none>" representation.
-func (k ProposalSuppressionKey) String() string {
-	return model.ProposalSuppressionKey(k).String()
-}
-
 // IsUserImmuneReason reports whether a review_reason belongs to an automated
 // dreaming or mechanical forgetting job that MUST NEVER modify User-created proposals.
 func IsUserImmuneReason(reason string) bool {
@@ -724,28 +703,6 @@ func revStatusSuccessor(
 		return model.RevisionProposal{}, err
 	}
 	return next, nil
-}
-
-// ComputeAtomDeletionGuards computes the 4 content-free ETC1 SHA-256 object
-// deletion guards for an Atom using the shared canonical model helper.
-func ComputeAtomDeletionGuards(
-	atomID model.AtomID,
-	kind model.AtomKind,
-	val model.AtomValue,
-	scope model.Scope,
-	sourceCohortRefs []string,
-) (model.ObjectDeletionGuards, error) {
-	return model.DeriveAtomDeletionGuards(atomID, kind, val, scope, sourceCohortRefs)
-}
-
-// ComputeProcedureDeletionGuards computes the 4 content-free ETC1 SHA-256 object
-// deletion guards for a Procedure using the shared canonical model helper.
-func ComputeProcedureDeletionGuards(
-	procID model.ProcedureID,
-	draft model.ProcedureDraft,
-	sourceCohortRefs []string,
-) (model.ObjectDeletionGuards, error) {
-	return model.DeriveProcedureDeletionGuards(procID, draft, sourceCohortRefs)
 }
 
 // revClassifyDeletionAdmission compares a candidate proposal against object_deletions

@@ -20,7 +20,6 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/pelletier/go-toml/v2/unstable"
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -1080,18 +1079,6 @@ func MergeManagedHooksJSON(existing []byte, hookBin, dataRoot string, uninstall 
 
 // ---- Verification, Planning, and Transactional Execution ----
 
-// PackageMetadata delegates to adapter.ValidatePackageBinary.
-// TODO(wave2b/3): remove after cli/{commands,systemd} migrate to adapter.ValidatePackageBinary.
-func PackageMetadata(path string) (unix.Stat_t, error) {
-	return adapter.ValidatePackageBinary(path)
-}
-
-// ValidateHostExecutable delegates to adapter.ValidateHostExecutable.
-// TODO(wave2b/3): remove after cli/install migrates to adapter.ValidateHostExecutable.
-func ValidateHostExecutable(path string) (string, error) {
-	return adapter.ValidateHostExecutable(path)
-}
-
 // InstalledWiringTargets validates Codex's config.toml managed wiring, checks
 // referenced executables, round-trip verifies the owned block, and computes the
 // deterministic canonical wiring SHA-256 hash (ignoring comments and host state).
@@ -1120,10 +1107,10 @@ func InstalledWiringTargets(dataRoot, configPath, hostConfig string) (InstalledW
 	if err != nil {
 		return InstalledWiringInfo{}, err
 	}
-	if _, err := PackageMetadata(cli); err != nil {
+	if _, err := adapter.ValidatePackageBinary(cli); err != nil {
 		return InstalledWiringInfo{}, err
 	}
-	if _, err := PackageMetadata(hookPath); err != nil {
+	if _, err := adapter.ValidatePackageBinary(hookPath); err != nil {
 		return InstalledWiringInfo{}, err
 	}
 	_, hostExe, locHostCfg, err := ParseMCPLocatorArgs(args, configPath, hostConfig)

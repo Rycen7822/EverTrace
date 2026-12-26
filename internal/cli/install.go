@@ -400,7 +400,7 @@ func executeHostTransaction(
 	if !uninstall {
 		switch target {
 		case HostCodex:
-			if _, err := codex.ValidateHostExecutable(hostExecutable); err != nil {
+			if _, err := adapter.ValidateHostExecutable(hostExecutable); err != nil {
 				return nil, &ManagedInstallError{Stage: "host probe", Cause: err}
 			}
 			probe, err := codex.ProbeInstallHost(ctx, hostExecutable, env.Homes.CodexHome)

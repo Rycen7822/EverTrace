@@ -85,7 +85,7 @@ func TestThreeStageAuthorityMatrixAndUntrustedDominance(t *testing.T) {
 	if got := gatedOptIn.EvaluateTrust(ctx, unlisted); got != model.TrustUnknown {
 		t.Fatalf("opt_in_only non-included repo must return Unknown, got %s", got)
 	}
-	gatedExclude := auth.WithPolicy(&SessionImportPolicy{
+	gatedExclude := auth.WithConfigPolicy(&config.SessionImportConfig{
 		ExcludePaths: []string{repoCLI},
 	})
 	if got := gatedExclude.EvaluateTrust(ctx, repoCLI); got != model.TrustUnknown {

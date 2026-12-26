@@ -495,8 +495,8 @@ func (*Adapter) ReadHeader(
 		RelPath:          relPath,
 		FileID:           id,
 		MetadataLength:   int64(len(line)) + 1, // includes terminating '\n'
-		Fingerprint:      SessionSourceFingerprint(id),
-		SourceRevision:   SessionSourceRevision(id),
+		Fingerprint:      adapter.SessionSourceFingerprint(id),
+		SourceRevision:   adapter.SessionSourceRevision(id),
 		WorkspaceHint:    derefStr(header.Payload.Cwd),
 		Title:            title,
 		StartedAtUS:      startedAt,
@@ -508,16 +508,6 @@ func (*Adapter) ReadHeader(
 		cand.GitRepositoryURL = header.Payload.Git.RepositoryURL
 	}
 	return cand, nil
-}
-
-// SessionSourceFingerprint delegates to adapter.SessionSourceFingerprint.
-func SessionSourceFingerprint(id security.FileIdentity) string {
-	return adapter.SessionSourceFingerprint(id)
-}
-
-// SessionSourceRevision delegates to adapter.SessionSourceRevision.
-func SessionSourceRevision(id security.FileIdentity) string {
-	return adapter.SessionSourceRevision(id)
 }
 
 // ThreadTitle holds display-only title and subagent metadata enriched from

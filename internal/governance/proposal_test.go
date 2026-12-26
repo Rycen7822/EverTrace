@@ -573,7 +573,7 @@ func TestDeletionAdmissionFixedSuppressionAndHistoricalConflict(t *testing.T) {
 	origDraft := env.atomDraft(model.AtomKindFact, env.repoScope(), "legacy_cache", "stores", "Legacy cache writes ephemeral tokens.", obsOrig)
 	atom, _ := env.submitAndAcceptAtom(origDraft)
 
-	guards, err := ComputeAtomDeletionGuards(atom.AtomID, atom.Kind, atom.Value, atom.Scope, []string{obsOrig.String()})
+	guards, err := model.DeriveAtomDeletionGuards(atom.AtomID, atom.Kind, atom.Value, atom.Scope, []string{obsOrig.String()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -744,11 +744,11 @@ func TestForgetObjectAndDeletionAdmissionEndToEnd(t *testing.T) {
 
 	forgetTarget(model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: atom.AtomID})
 
-	// Stored object_deletions row MUST match ComputeAtomDeletionGuards & model.DeriveAtomDeletionGuards bit-for-bit!
+	// Stored object_deletions row MUST match model.DeriveAtomDeletionGuards bit-for-bit!
 	atomRow := lookupDeletion("atom", atom.AtomID.String())
-	wantAtomGuards, err := ComputeAtomDeletionGuards(atom.AtomID, atom.Kind, atom.Value, atom.Scope, acceptedAtomProp.SourceCohortRefs)
+	wantAtomGuards, err := model.DeriveAtomDeletionGuards(atom.AtomID, atom.Kind, atom.Value, atom.Scope, acceptedAtomProp.SourceCohortRefs)
 	if err != nil {
-		t.Fatalf("ComputeAtomDeletionGuards: %v", err)
+		t.Fatalf("DeriveAtomDeletionGuards: %v", err)
 	}
 	if atomRow.SemanticKindHash != wantAtomGuards.SemanticKindHash ||
 		atomRow.CanonicalPayloadHash != wantAtomGuards.CanonicalPayloadHash ||
@@ -978,9 +978,9 @@ func TestForgetObjectAndDeletionAdmissionEndToEnd(t *testing.T) {
 	forgetTarget(model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: proc.Revision.ProcedureID})
 
 	procRow := lookupDeletion("procedure", proc.Revision.ProcedureID.String())
-	wantProcGuards, err := ComputeProcedureDeletionGuards(proc.Revision.ProcedureID, proc.Revision.Draft, acceptedProcProp.SourceCohortRefs)
+	wantProcGuards, err := model.DeriveProcedureDeletionGuards(proc.Revision.ProcedureID, proc.Revision.Draft, acceptedProcProp.SourceCohortRefs)
 	if err != nil {
-		t.Fatalf("ComputeProcedureDeletionGuards: %v", err)
+		t.Fatalf("DeriveProcedureDeletionGuards: %v", err)
 	}
 	if procRow.SemanticKindHash != wantProcGuards.SemanticKindHash ||
 		procRow.CanonicalPayloadHash != wantProcGuards.CanonicalPayloadHash ||
@@ -1500,7 +1500,7 @@ func TestUpdatePendingProposalEnforcesSubmissionInvariants(t *testing.T) {
 		}
 
 		// Hard-forget forgottenAtom and forgottenProc with canonical guards.
-		forgottenGuards, err := ComputeAtomDeletionGuards(
+		forgottenGuards, err := model.DeriveAtomDeletionGuards(
 			forgottenAtom.AtomID,
 			forgottenAtom.Kind,
 			forgottenAtom.Value,
@@ -1518,7 +1518,11 @@ func TestUpdatePendingProposalEnforcesSubmissionInvariants(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("ForgetObject forgottenAtom: %v", err)
 		}
-		procGuards, err := ComputeProcedureDeletionGuards(forgottenProc.Revision.ProcedureID, forgottenProc.Revision.Draft, []string{obsProcOrig.String()})
+		procGuards, err := model.DeriveProcedureDeletionGuards(
+			forgottenProc.Revision.ProcedureID,
+			forgottenProc.Revision.Draft,
+			[]string{obsProcOrig.String()},
+		)
 		if err != nil {
 			t.Fatal(err)
 		}

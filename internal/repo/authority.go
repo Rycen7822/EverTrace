@@ -151,12 +151,6 @@ func (a *ReadAuthority) WithConfigPolicy(policy *config.SessionImportConfig) *Re
 	return &cp
 }
 
-// WithPolicy attaches a SessionImportPolicy evaluated in Stage 1.
-// TODO(wave2b/3): remove after governance/mcpsvc migrate to WithConfigPolicy.
-func (a *ReadAuthority) WithPolicy(policy *SessionImportPolicy) *ReadAuthority {
-	return a.WithConfigPolicy(policy.asConfig())
-}
-
 // WithGateStore attaches a RepositoryGateStore.
 // TODO(wave2b/3): remove after governance/ops_service stops calling WithGateStore.
 func (a *ReadAuthority) WithGateStore(store RepositoryGateStore) *ReadAuthority {
@@ -190,7 +184,7 @@ func (a *ReadAuthority) EvaluateTrustEvidence(ctx context.Context, canonicalPath
 		return unknownTrustEvidence()
 	}
 
-	// Stage 1: SessionImportPolicy gate (BEFORE host trust & default-trust!).
+	// Stage 1: SessionImportConfig policy gate (BEFORE host trust & default-trust!).
 	if !a.AllowsWorkspacePath(canonicalPath) {
 		return unknownTrustEvidence()
 	}

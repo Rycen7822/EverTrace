@@ -97,19 +97,6 @@ func NamespaceFromTranscript(
 	}, nil
 }
 
-// SessionSourceFingerprint computes the deterministic SHA-256 fingerprint over
-// full kernel stat identity `(dev:ino:size:mtimeSec:mtimeNsec:ctimeSec:ctimeNsec)`.
-// TODO(wave2b/3): remove after importer/catalog migrates to adapter.SessionSourceFingerprint.
-func SessionSourceFingerprint(id security.FileIdentity) string {
-	return adapter.SessionSourceFingerprint(id)
-}
-
-// SessionSourceRevision computes the deterministic SHA-256 revision key over `(dev:ino)`.
-// TODO(wave2b/3): remove after importer/catalog migrates to adapter.SessionSourceRevision.
-func SessionSourceRevision(id security.FileIdentity) string {
-	return adapter.SessionSourceRevision(id)
-}
-
 // RecordIdentityForRange formats the canonical byte-range record identity used
 // for AGY transcript records so append-only step_index rewinds never collide.
 func RecordIdentityForRange(start, end int64) string {
@@ -311,8 +298,8 @@ func (a *Adapter) ReadHeader(
 		RelPath:          relPath,
 		FileID:           id,
 		MetadataLength:   1,
-		Fingerprint:      SessionSourceFingerprint(id),
-		SourceRevision:   SessionSourceRevision(id),
+		Fingerprint:      adapter.SessionSourceFingerprint(id),
+		SourceRevision:   adapter.SessionSourceRevision(id),
 		StartedAtUS:      &startedAt,
 	}, nil
 }

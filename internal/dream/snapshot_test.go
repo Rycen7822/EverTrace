@@ -83,19 +83,11 @@ func TestDreamDeletionGuardsMatchForgetObjectAndReviewService(t *testing.T) {
 	)
 	atom := h.seedActiveAtom(atomDraft, model.AuthorityAgentInferred, ts)
 
-	// Verify model.DeriveAtomDeletionGuards == governance.ComputeAtomDeletionGuards.
 	dreamAtomG, err := model.DeriveAtomDeletionGuards(
 		atom.AtomID, atomDraft.Kind, atomDraft.Value, atomDraft.Scope, []string{oOrig.String()},
 	)
 	if err != nil {
 		t.Fatalf("DeriveAtomDeletionGuards: %v", err)
-	}
-	govAtomG, err := governance.ComputeAtomDeletionGuards(atom.AtomID, atomDraft.Kind, atomDraft.Value, atomDraft.Scope, []string{oOrig.String()})
-	if err != nil {
-		t.Fatalf("ComputeAtomDeletionGuards: %v", err)
-	}
-	if dreamAtomG != govAtomG {
-		t.Fatalf("dream.AtomDeletionGuards != governance.ComputeAtomDeletionGuards:\n dream=%+v\n   gov=%+v", dreamAtomG, govAtomG)
 	}
 
 	procDraft := makeDreamTestProcDraft(rs, model.ProcedureKindWorkflow, "Dream Guard Workflow", "Canonical dream workflow summary", oOrig.String())
@@ -162,7 +154,7 @@ func TestDreamDeletionGuardsMatchForgetObjectAndReviewService(t *testing.T) {
 
 	// Verify stored atom tombstone matches dream.AtomDeletionGuards bit-for-bit.
 	var foundAtomRow, foundProcRow bool
-	wantProcG, err := governance.ComputeProcedureDeletionGuards(procRev.ProcedureID, procDraft, []string{oOrig.String()})
+	wantProcG, err := model.DeriveProcedureDeletionGuards(procRev.ProcedureID, procDraft, []string{oOrig.String()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +165,7 @@ func TestDreamDeletionGuardsMatchForgetObjectAndReviewService(t *testing.T) {
 				del.CanonicalPayloadHash != dreamAtomG.CanonicalPayloadHash ||
 				del.ScopeIdentityHash != dreamAtomG.ScopeIdentityHash ||
 				del.SourceDerivationGuardHash != dreamAtomG.SourceDerivationGuardHash {
-				t.Fatalf("stored ForgetObject atom tombstone != dream.AtomDeletionGuards:\n  row=%+v\ndream=%+v", del, dreamAtomG)
+				t.Fatalf("stored ForgetObject atom tombstone != model.DeriveAtomDeletionGuards:\n  row=%+v\ndream=%+v", del, dreamAtomG)
 			}
 		}
 		if del.TargetKind == "procedure" && del.TargetID == procRev.ProcedureID.String() {
@@ -182,7 +174,7 @@ func TestDreamDeletionGuardsMatchForgetObjectAndReviewService(t *testing.T) {
 				del.CanonicalPayloadHash != wantProcG.CanonicalPayloadHash ||
 				del.ScopeIdentityHash != wantProcG.ScopeIdentityHash ||
 				del.SourceDerivationGuardHash != wantProcG.SourceDerivationGuardHash {
-				t.Fatalf("stored ForgetObject proc tombstone != ComputeProcedureDeletionGuards:\n row=%+v\nwant=%+v", del, wantProcG)
+				t.Fatalf("stored ForgetObject proc tombstone != model.DeriveProcedureDeletionGuards:\n row=%+v\nwant=%+v", del, wantProcG)
 			}
 		}
 	}
@@ -317,11 +309,10 @@ func TestDreamDeletionGuardsMatchForgetObjectAndReviewService(t *testing.T) {
 	}
 }
 
-// TestProposalSuppressionKeyMatchesGovernance proves that dream's
-// computeProposalSuppressionKey agrees with governance.ComputeSuppressionKey
-// across both Create (nil BaseRevisionID) and non-Create (non-nil BaseRevisionID)
-// proposals and distinguishes fingerprint, source_cohort_hash, and base_revision_id.
-func TestProposalSuppressionKeyMatchesGovernance(t *testing.T) {
+// TestProposalSuppressionKeyDistinction verifies that model.RevisionProposal.SuppressionKey
+// distinguishes Create (nil BaseRevisionID) vs non-Create, fingerprint, source_cohort_hash,
+// and base_revision_id identically for both dream and governance.
+func TestProposalSuppressionKeyDistinction(t *testing.T) {
 	revA := model.NewRevisionID()
 	revB := model.NewRevisionID()
 	fpA := [32]byte{1, 2, 3}
@@ -337,20 +328,20 @@ func TestProposalSuppressionKeyMatchesGovernance(t *testing.T) {
 	pDiffCH := model.RevisionProposal{Fingerprint: fpA, SourceCohortHash: chB, BaseRevisionID: &revA}
 
 	pairs := []struct {
-		name string
-		a, b model.RevisionProposal
+		name   string
+		a, b   model.RevisionProposal
+		wantEq bool
 	}{
-		{"same_base", pBaseA, pBaseACopy},
-		{"nil_vs_non_nil_base", pCreate, pBaseA},
-		{"diff_base", pBaseA, pBaseB},
-		{"diff_fingerprint", pBaseA, pDiffFP},
-		{"diff_cohort_hash", pBaseA, pDiffCH},
+		{"same_base", pBaseA, pBaseACopy, true},
+		{"nil_vs_non_nil_base", pCreate, pBaseA, false},
+		{"diff_base", pBaseA, pBaseB, false},
+		{"diff_fingerprint", pBaseA, pDiffFP, false},
+		{"diff_cohort_hash", pBaseA, pDiffCH, false},
 	}
 	for _, tc := range pairs {
-		dreamEq := tc.a.SuppressionKey() == tc.b.SuppressionKey()
-		govEq := governance.ComputeSuppressionKey(tc.a).Equal(governance.ComputeSuppressionKey(tc.b))
-		if dreamEq != govEq {
-			t.Fatalf("%s: dreamEq=%v != govEq=%v", tc.name, dreamEq, govEq)
+		gotEq := tc.a.SuppressionKey() == tc.b.SuppressionKey()
+		if gotEq != tc.wantEq {
+			t.Fatalf("%s: SuppressionKey equality = %v, want %v", tc.name, gotEq, tc.wantEq)
 		}
 	}
 }

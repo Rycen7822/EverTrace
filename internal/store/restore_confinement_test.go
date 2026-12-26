@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"evertrace/internal/security"
 	"golang.org/x/sys/unix"
 )
 
@@ -549,7 +550,7 @@ func TestReadBackupFileNoFollowRejectsSymlinksAndNonRegular(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rootFD, err := restoreOpenatNoEINTR(
+	rootFD, err := security.OpenatNoEINTR(
 		unix.AT_FDCWD, backupDir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0,
 	)
 	if err != nil {

@@ -22,40 +22,6 @@ const (
 	maxConfinedTrustFileSize = 256 * 1024
 )
 
-// SessionImportPolicy mirrors EverTrace's SessionImportConfig path policy gate
-// evaluated in Stage 1 of ReadAuthority BEFORE host trust or default trust.
-// TODO(wave2b/3): remove after governance/mcpsvc migrate to WithConfigPolicy.
-type SessionImportPolicy struct {
-	OptInOnly    bool
-	IncludePaths []string
-	ExcludePaths []string
-}
-
-func (p *SessionImportPolicy) asConfig() *config.SessionImportConfig {
-	if p == nil {
-		return nil
-	}
-	return &config.SessionImportConfig{
-		OptInOnly:    p.OptInOnly,
-		IncludePaths: p.IncludePaths,
-		ExcludePaths: p.ExcludePaths,
-	}
-}
-
-// AllowsWorkspacePath evaluates the policy using the current process HOME.
-func (p *SessionImportPolicy) AllowsWorkspacePath(workspace string) bool {
-	return p.AllowsWorkspacePathWithHome(workspace, os.Getenv("HOME"))
-}
-
-// AllowsWorkspacePathWithHome evaluates exclude_paths, opt_in_only, and
-// include_paths on path-component boundaries via config.SessionImportConfig.
-func (p *SessionImportPolicy) AllowsWorkspacePathWithHome(workspace, home string) bool {
-	if p == nil {
-		return true
-	}
-	return allowsWorkspacePolicyWithHome(p.asConfig(), workspace, home)
-}
-
 func allowsWorkspacePolicyWithHome(cfg *config.SessionImportConfig, workspace, home string) bool {
 	if cfg == nil {
 		return true

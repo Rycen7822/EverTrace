@@ -1602,11 +1602,6 @@ func atomicReplaceConfigFileAt(
 	return true, nil
 }
 
-// TODO(wave3): remove once restore_confinement_test.go calls security.OpenatNoEINTR directly.
-func restoreOpenatNoEINTR(dirFD int, name string, flags int, mode uint32) (int, error) {
-	return security.OpenatNoEINTR(dirFD, name, flags, mode)
-}
-
 func isPathInsideDir(p, dir string) bool {
 	rel, err := filepath.Rel(dir, p)
 	if err != nil {

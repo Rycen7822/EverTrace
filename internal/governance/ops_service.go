@@ -302,15 +302,6 @@ func (s *OpsService) snapshotHostCanary() *ipc.HostCanaryDiagnostic {
 	return &cp
 }
 
-func (s *OpsService) sessionImportPolicy() *repo.SessionImportPolicy {
-	cfg := s.activeConfig().Config()
-	return &repo.SessionImportPolicy{
-		OptInOnly:    cfg.SessionImport.OptInOnly,
-		IncludePaths: cfg.SessionImport.IncludePaths,
-		ExcludePaths: cfg.SessionImport.ExcludePaths,
-	}
-}
-
 func (s *OpsService) effectiveAuthority() *repo.ReadAuthority {
 	s.mu.RLock()
 	auth := s.authority
@@ -318,7 +309,8 @@ func (s *OpsService) effectiveAuthority() *repo.ReadAuthority {
 	if auth == nil {
 		return nil
 	}
-	return auth.WithPolicy(s.sessionImportPolicy()).WithGateStore(&opsStoreGateAdapter{store: s.store, clock: s.clock})
+	cfg := s.activeConfig().Config()
+	return auth.WithConfigPolicy(&cfg.SessionImport).WithGateStore(&opsStoreGateAdapter{store: s.store, clock: s.clock})
 }
 
 func (s *OpsService) opsNowUS() int64 {
@@ -391,14 +383,14 @@ func (s *OpsService) assessBlockedRepositories(ctx context.Context, repoIDs []mo
 	if err != nil {
 		return nil, opsMapStoreErr(err)
 	}
-	pol := s.sessionImportPolicy()
+	pol := s.activeConfig().Config().SessionImport
 	for _, id := range repoIDs {
 		st, ok := states[id]
 		if !ok || !repo.RepositoryReadGate(st.Repository, st.Purged) {
 			blocked[id] = struct{}{}
 			continue
 		}
-		if st.Repository.CurrentPath != "" && !pol.AllowsWorkspacePath(st.Repository.CurrentPath) {
+		if st.Repository.CurrentPath != "" && !pol.AllowsOptionalWorkspacePath(&st.Repository.CurrentPath) {
 			blocked[id] = struct{}{}
 		}
 	}

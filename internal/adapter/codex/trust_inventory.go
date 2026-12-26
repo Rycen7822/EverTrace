@@ -249,7 +249,7 @@ func (*Adapter) ReadTrust(ctx context.Context, roots adapter.TrustRoots) (model.
 		CanonicalRepositoryPath: canonicalRepo,
 		HostKind:                string(adapter.HostCodex),
 		PolicySourceKind:        "codex_project_policy",
-		SourceRevision:          SessionSourceFingerprint(readID),
+		SourceRevision:          adapter.SessionSourceFingerprint(readID),
 		ContentDigest:           hex.EncodeToString(digest[:]),
 		EvidenceRefs:            []string{"codex:config.toml"},
 	}, nil
