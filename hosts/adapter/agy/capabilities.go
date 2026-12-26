@@ -127,27 +127,6 @@ func ProbeAgyHost(ctx context.Context, exe, configDir string) (AgyHostProbe, err
 	}, nil
 }
 
-func InventoryProfileVersionForKind(ctx context.Context, exe string, kind AgyHostKind) bool {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, defaultProbeTimeout)
-		defer cancel()
-	}
-	switch kind {
-	case HostKindLanguageServer:
-		status, out, err := boundedCommand(ctx, exe, []string{"--help"}, maxHelpOutputBytes, true)
-		return err == nil && (status == 0 || status == 2) && hasLanguageServerHelpMarker(out)
-	case HostKindCLI:
-		status, out, err := boundedCommand(ctx, exe, []string{"--version"}, maxVersionOutBytes, false)
-		return err == nil && status == 0 && ValidVersion(strings.TrimSpace(out))
-	default:
-		return false
-	}
-}
-
 func ResolveManagedLanguageServers(pinned string, ownerUID uint32) []string {
 	binDir, ok := verifiedManagedServerBinDir(pinned, ownerUID)
 	if !ok {

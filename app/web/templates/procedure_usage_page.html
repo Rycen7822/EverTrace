@@ -1,37 +1,3 @@
-{{- define "negative_card" -}}
-<article class="evidence-card" data-negative-evidence-card="{{.EvidenceID}}">
-  <div class="item-topline">
-    <span class="type-pill">{{.LevelLabel}}</span>
-    {{- if .ReviewStatus}}<span class="badge">复核：{{zhEnum .ReviewStatus}}</span>{{end}}
-    {{- if .HasReview}}<span class="badge">原生状态：{{zhEnum .NativeReviewStatus}}</span>{{end}}
-    <small class="muted" title="{{.EvidenceID}}">{{shortRef .EvidenceID}}</small>
-  </div>
-  <dl class="observation-facts">
-    <dt>实际观察</dt><dd class="memory-prose" data-negative-fact>{{if .ObservedEffect}}{{.ObservedEffect}}{{else}}未记录{{end}}</dd>
-    <dt>预期效果</dt><dd class="memory-prose">{{if .ExpectedEffect}}{{.ExpectedEffect}}{{else}}未记录{{end}}</dd>
-    <dt>归因依据</dt><dd>{{if .AttributionBasis}}{{.AttributionBasis}}{{else}}未记录{{end}}</dd>
-    {{- if .Confounders}}<dt>干扰因素</dt><dd>{{join .Confounders "；"}}</dd>{{end}}
-    {{- if or .LocalPhase .LocalFailureSignature}}
-    <dt>上下文</dt><dd>{{if .LocalPhase}}{{.LocalPhase}}{{else}}-{{end}} · {{if .LocalFailureSignature}}{{.LocalFailureSignature}}{{else}}-{{end}}</dd>
-    {{- end}}
-  </dl>
-  {{- if and .HasReview .Choices}}
-  <div class="review-decision-bar">
-    {{- range .Choices}}
-      <button type="button" class="button button-sm{{if eq .Decision "confirm_harm"}} button-danger{{end}}"
-        data-negative-decision="{{.Decision}}"
-        data-request-id="{{.RequestID}}"
-        data-negative-evidence-id="{{$.EvidenceID}}"
-        data-review-revision="{{$.ReviewRevisionID}}"
-        data-frontier="{{$.Frontier}}">{{.Label}}</button>
-    {{- end}}
-  </div>
-  {{- else if .HasReview}}
-  <p class="muted">当前无待执行的复核裁决。</p>
-  {{- end}}
-</article>
-{{- end -}}
-
 {{- define "procedure_usage_page" -}}
   <section class="semantic-section procedure-evidence-panel" aria-label="{{.Title}}" data-procedure-usage tabindex="-1">
     {{- if .Review}}<h4>{{.Title}}</h4>{{else}}<h3>{{.Title}}</h3>{{end}}
@@ -56,36 +22,6 @@
       {{- if not .Review}}<h4>使用台账</h4>{{end}}
       {{- if not .Loaded}}
         <button class="button button-sm" type="button" data-procedure-usage-page>读取此修订的使用台账</button>
-      {{- else if and .Usage (eq .Usage.ContentState "ready")}}
-        {{- if .Usage.Partial}}<p class="muted">仅显示本次可核实的记录；其余未知，不给出总数。</p>{{end}}
-        {{- range .Usage.Records}}
-        <div class="evidence-card">
-          <div class="item-topline">
-            <span class="type-pill">{{.Stage}}</span>
-            <small class="muted" title="{{.RevisionID}}">{{shortRef .UsageID}}</small>
-          </div>
-          <dl class="observation-facts">
-            <dt>准入 / 路由 / 返回</dt>
-            <dd>
-              eligible={{.Eligible}} · routed={{.RoutedLabel}}
-              · exposed={{.ExposedLabel}}
-            </dd>
-            <dt>动作 / 验证 / 结果</dt>
-            <dd>action={{.ActionAligned}} · verifier={{.VerifierAligned}} · outcome={{.OutcomeSupported}}</dd>
-          </dl>
-        </div>
-        {{- else}}
-        <p class="muted">{{if or .Usage.Partial .Usage.NextCursor .Continuing}}本页没有可展示的记录。{{else if .Review}}该基准没有已记录的使用。{{else}}所选修订暂无已记录的使用。{{end}}</p>
-        {{- end}}
-        <div class="chunk-controls">
-          {{- if .Usage.NextCursor}}
-          <button class="button button-sm" type="button" data-procedure-usage-page data-cursor="{{.Usage.NextCursor}}"
-            data-frontier="{{.Frontier}}">继续读取使用记录</button>
-          {{- end}}
-          {{- if .Continuing}}
-          <button class="button button-sm" type="button" data-procedure-usage-page>返回台账首页</button>
-          {{- end}}
-        </div>
       {{- else}}
         <p class="muted">{{if .Review}}未取得此精确基准的使用台账；不是零次使用。{{else}}未取得所选修订的使用台账；不是零次使用。{{end}}</p>
         <button class="button button-sm" type="button" data-procedure-usage-page>重试读取台账</button>
@@ -94,33 +30,8 @@
     {{- if not .Review}}
     <div class="harm-evidence-block" data-procedure-negatives>
       <h4>伤害与负面证据复核</h4>
-      {{- if .Negatives}}
-        {{- range .Negatives}}{{template "negative_card" .}}{{end}}
-      {{- else}}
-        <p class="muted">当前修订暂无关联的负面或伤害证据。</p>
-      {{- end}}
+      <p class="muted">当前修订暂无关联的负面或伤害证据。</p>
     </div>
     {{- end}}
   </section>
-{{- end -}}
-
-{{- define "negative_evidence_detail" -}}
-  <h2>负面证据 · 伤害复核</h2>
-  {{template "negative_card" .Card}}
-  {{- if .ProcedureRevisionID}}
-  <p>关联方法修订：{{template "exact_work_link" (dict "Kind" "procedure_revision" "Ref" .ProcedureRevisionID)}}</p>
-  {{- end}}
-  {{- if .EvidenceRefs}}
-  <div class="citation-row">{{range .EvidenceRefs}}{{template "ref_pill" .}}{{end}}</div>
-  {{- end}}
-{{- end -}}
-
-{{- define "negative_review_detail" -}}
-  <h2>负面复核事件</h2>
-  <dl class="observation-facts">
-    <dt>复核事件</dt><dd>{{.ReviewEventID}}</dd>
-    <dt>状态 / 原因</dt><dd>{{zhEnum .Status}} / {{.Reason}}</dd>
-    <dt>关联负面证据</dt><dd>{{template "exact_work_link" (dict "Kind" "procedure_negative_evidence" "Ref" .NegativeEvidenceID)}}</dd>
-    <dt>记录时间</dt><dd>{{localTimeSec .CreatedAtUS}}</dd>
-  </dl>
 {{- end -}}

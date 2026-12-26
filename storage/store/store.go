@@ -81,67 +81,6 @@ func (tx *Tx) Seq() int64 { return tx.seq }
 
 func (tx *Tx) MarkVectorsDirty() { tx.invalidateVectors = true }
 
-type PinnedReadLease struct {
-	store    *Store
-	mu       sync.Mutex
-	conn     *sqlite3.Conn
-	released atomic.Bool
-}
-
-func (p *PinnedReadLease) Conn() *sqlite3.Conn {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.conn
-}
-
-// ReadTx binds ctx to the lease's pinned WAL snapshot;
-// callers must invoke the returned restore func to reset the interrupt context without releasing the lease.
-func (p *PinnedReadLease) ReadTx(ctx context.Context) (*ReadTx, func(), error) {
-	if p.released.Load() {
-		return nil, nil, ErrStoreClosed
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	p.mu.Lock()
-	if p.released.Load() || p.conn == nil {
-		p.mu.Unlock()
-		return nil, nil, ErrStoreClosed
-	}
-	conn := p.conn
-	old := conn.SetInterrupt(ctx)
-	p.mu.Unlock()
-
-	rx := &ReadTx{ctx: ctx, conn: conn, store: p.store}
-	var restored atomic.Bool
-	restore := func() {
-		if !restored.CompareAndSwap(false, true) {
-			return
-		}
-		p.mu.Lock()
-		if p.conn != nil {
-			p.conn.SetInterrupt(old)
-		}
-		p.mu.Unlock()
-	}
-	return rx, restore, nil
-}
-
-func (p *PinnedReadLease) Release() error {
-	if !p.released.CompareAndSwap(false, true) {
-		return nil
-	}
-	p.mu.Lock()
-	err := rollbackAndCloseReader(p.conn)
-	p.conn = nil
-	p.mu.Unlock()
-	p.store.fence.RUnlock()
-	return err
-}
-
 type pooledReader struct {
 	conn       *sqlite3.Conn
 	dataVer    int64
@@ -216,8 +155,6 @@ func (s *Store) DataDir() string { return s.dataDir }
 func (s *Store) DBPath() string { return s.dbPath }
 
 func (s *Store) LockPath() string { return s.lock.LockPath() }
-
-func (s *Store) VectorIndex() *vector.SQ8Index { return s.vectorIndex }
 
 func (s *Store) Poisoned() bool { return s.poisoned.Load() }
 
@@ -652,43 +589,6 @@ func (s *Store) WithReadTx(ctx context.Context, fn func(rx *ReadTx) error) (retE
 		}
 	}
 	return fnErr
-}
-
-func (s *Store) AcquirePinnedReadLease(ctx context.Context) (*PinnedReadLease, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if s.closed.Load() {
-		return nil, ErrStoreClosed
-	}
-
-	s.fence.RLock()
-	if err := ctx.Err(); err != nil {
-		s.fence.RUnlock()
-		return nil, err
-	}
-	if s.closed.Load() {
-		s.fence.RUnlock()
-		return nil, ErrStoreClosed
-	}
-
-	conn, err := s.openReaderConn()
-	if err != nil {
-		s.fence.RUnlock()
-		return nil, err
-	}
-	if _, err := beginPinnedReadTx(ctx, conn); err != nil {
-		_ = rollbackAndCloseReader(conn)
-		s.fence.RUnlock()
-		if errors.Is(err, sqlite3.INTERRUPT) && ctx.Err() != nil {
-			return nil, fmt.Errorf("store: begin pinned read tx: %w (%w)", ctx.Err(), err)
-		}
-		return nil, fmt.Errorf("store: begin pinned read tx: %w", err)
-	}
-	return &PinnedReadLease{store: s, conn: conn}, nil
 }
 
 // checkoutPinnedReader recycles pooled RO connections whenever writeEpoch or pinned PRAGMA data_version changes;

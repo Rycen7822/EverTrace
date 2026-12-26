@@ -693,8 +693,6 @@ func ScanSourceRecord(stmt *sqlite3.Stmt) SourceRecord {
 	}
 }
 
-func scanSourceRecord(stmt *sqlite3.Stmt) SourceRecord { return ScanSourceRecord(stmt) }
-
 func (r *ReadTx) ListSourceRecordsBySession(sessionID string) ([]SourceRecord, error) {
 	if sessionID == "" {
 		return []SourceRecord{}, nil

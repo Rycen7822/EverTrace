@@ -20,11 +20,6 @@ type ProposalReviewQuery struct {
 	ExpectedDigest     string
 }
 
-type RecheckProposalReq struct {
-	ProposalID         model.RevisionProposalID
-	ExpectedRevisionID model.RevisionID
-}
-
 type CoreConflictPair struct {
 	Left  model.Atom `json:"left"`
 	Right model.Atom `json:"right"`
@@ -127,14 +122,6 @@ func ComputeReviewDigest(frontier uint64, prop model.RevisionProposal, opts Revi
 		return "", [32]byte{}, err
 	}
 	return hex.EncodeToString(sum[:]), sum, nil
-}
-
-func (s *ReviewService) RecheckProposal(ctx context.Context, req RecheckProposalReq) (*ProposalReviewView, error) {
-	return s.ReadProposalReview(ctx, ProposalReviewQuery{
-		ProposalID:         req.ProposalID,
-		ExpectedRevisionID: req.ExpectedRevisionID,
-		ExpectedFrontier:   0,
-	})
 }
 
 func (s *ReviewService) ReadProposalReview(ctx context.Context, q ProposalReviewQuery) (*ProposalReviewView, error) {

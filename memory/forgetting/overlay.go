@@ -50,13 +50,6 @@ func (o *VitalityOverlay) IsDormant(id string) bool {
 	return ok
 }
 
-func (o *VitalityOverlay) IsSuppressed(id string) bool {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-	_, ok := o.suppressedIDs[id]
-	return ok
-}
-
 func (o *VitalityOverlay) Entry(kind, id string) (store.MemoryVitality, bool) {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -264,12 +257,6 @@ func (o *VitalityOverlay) deleteEntriesLocked(kind string, ids []string) {
 	if removed {
 		o.rebuildVitalityIndexesLocked()
 	}
-}
-
-func (o *VitalityOverlay) upsertProposalAudit(a store.ProposalAudit) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	o.proposalAudits[a.ProposalID] = a
 }
 
 func (o *VitalityOverlay) rebuildVitalityIndexesLocked() {

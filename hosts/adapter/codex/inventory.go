@@ -20,6 +20,20 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+const (
+	MaxTrustConfigBytes       int64  = 256 * 1024
+	DefaultProjectDocMaxBytes uint64 = 32 * 1024
+	MaxSkillDepth                    = 6
+	maxAncestorWalk                  = 128
+)
+
+var (
+	ErrInventoryParse   = errors.New("codex: finite host source selection is unavailable")
+	ErrInventoryBudget  = fmt.Errorf("%w: %w", adapter.ErrInventoryBudget, security.ErrLimitExceeded)
+	ErrAssetInvalid     = fmt.Errorf("%w: codex invalid finite asset", adapter.ErrInventoryInvalid)
+	ErrAssetUnsupported = fmt.Errorf("%w: codex unsupported finite asset syntax", adapter.ErrInventoryUnsupported)
+)
+
 type SkillSelectorKind uint8
 
 const (
@@ -60,17 +74,6 @@ func (s *FiniteSourceSelection) SkillEnabled(path, name string) bool {
 		}
 	}
 	return true
-}
-
-func SelectedProfile(data []byte, requested string) (string, error) {
-	if !utf8.Valid(data) {
-		return "", ErrInventoryParse
-	}
-	var base map[string]any
-	if err := toml.Unmarshal(data, &base); err != nil {
-		return "", ErrInventoryParse
-	}
-	return selectedProfileFromMap(base, requested)
 }
 
 func selectedProfileFromMap(base map[string]any, requested string) (string, error) {

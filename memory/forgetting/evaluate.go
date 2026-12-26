@@ -12,13 +12,6 @@ import (
 	"evertrace/storage/store"
 )
 
-type ProbationaryUsageSummary struct {
-	Procedure     store.Procedure
-	LastExecUS    int64
-	ExecutedCount uint32
-	PositiveCount uint32
-}
-
 type SnapshotInput struct {
 	Proposals          []store.Proposal
 	DeferredTimestamps map[string]map[string]int64
@@ -26,7 +19,7 @@ type SnapshotInput struct {
 	ActiveCoreAtoms    map[string]struct{}
 	TerminalTasks      map[string]int64
 	ClosedWorktrees    map[string]int64
-	ProbationaryProcs  []ProbationaryUsageSummary
+	ProbationaryProcs  []store.Procedure
 	SearchableProcIDs  map[string]struct{}
 	DeletedAtoms       map[string]struct{}
 	DeletedProcedures  map[string]struct{}
@@ -184,9 +177,7 @@ func Evaluate(in SnapshotInput, cfg config.DreamingConfig, nowUS int64) Plan {
 	}
 
 	probDormantUS := durationToUS(cfg.ForgettingProbationaryDormantAfter)
-	minNoPos := uint32(cfg.ForgettingProbationaryMinUsagesNoPos)
-	for _, item := range in.ProbationaryProcs {
-		proc := item.Procedure
+	for _, proc := range in.ProbationaryProcs {
 		if _, deleted := in.DeletedProcedures[proc.ProcedureID]; deleted {
 			continue
 		}
@@ -206,14 +197,6 @@ func Evaluate(in SnapshotInput, cfg config.DreamingConfig, nowUS int64) Plan {
 			base = freshActiveVitality(ObjectKindProcedure, proc.ProcedureID, nowUS)
 		}
 
-		if item.LastExecUS > base.LastStrongUseAtUS {
-			base.LastStrongUseAtUS = item.LastExecUS
-			base.WeakStreak = 0
-		}
-		if int64(item.PositiveCount) > base.StrongUseCount {
-			base.StrongUseCount = int64(item.PositiveCount)
-		}
-
 		anchor := max(proc.CreatedAtUS, base.LastStrongUseAtUS, base.LastCorroboratedAtUS, base.ManualWakeAtUS)
 		var weakCredit int64
 		if base.State != StateDormant && maxStreak > 0 && base.WeakStreak > 0 {
@@ -223,22 +206,10 @@ func Evaluate(in SnapshotInput, cfg config.DreamingConfig, nowUS int64) Plan {
 		effectiveIdle := satSubNonNegInt64(satSubNonNegInt64(nowUS, anchor), weakCredit)
 
 		var next store.MemoryVitality
-		if item.ExecutedCount >= minNoPos && item.PositiveCount == 0 {
-			next = transitionEntry(base, StateDormant, minPenaltyBps, ReasonProbationaryNoPositive, nowUS)
-		} else if effectiveIdle >= probDormantUS {
+		if effectiveIdle >= probDormantUS {
 			next = transitionEntry(base, StateDormant, minPenaltyBps, ReasonProbationaryIdle, nowUS)
-		} else if effectiveIdle >= fadeAfterUS || (item.ExecutedCount > 0 && item.PositiveCount == 0) {
-			idleBps := ComputeFadeBps(effectiveIdle, fadeAfterUS, probDormantUS, maxPenaltyPct)
-			var extraPenaltyBps uint16
-			if item.PositiveCount == 0 {
-				raw := uint64(item.ExecutedCount) * uint64(ProbationaryExtraPenaltyStepBps)
-				if raw > uint64(ProbationaryExtraPenaltyCapBps) {
-					extraPenaltyBps = ProbationaryExtraPenaltyCapBps
-				} else {
-					extraPenaltyBps = uint16(raw)
-				}
-			}
-			bps := satSubU16(idleBps, extraPenaltyBps)
+		} else if effectiveIdle >= fadeAfterUS {
+			bps := ComputeFadeBps(effectiveIdle, fadeAfterUS, probDormantUS, maxPenaltyPct)
 			if bps < minPenaltyBps {
 				bps = minPenaltyBps
 			}

@@ -605,7 +605,6 @@ const (
 	StatusInvalidInput    ServiceStatus = "invalid_input"
 	StatusScopeUnresolved ServiceStatus = "scope_unresolved"
 	StatusUntrusted       ServiceStatus = "untrusted"
-	StatusNoRecallNeeded  ServiceStatus = "no_recall_needed"
 )
 
 type ItemPartition string
@@ -659,12 +658,6 @@ type SearchResult struct {
 	Frontier     int64                 `json:"frontier"`
 }
 
-type DueRequest struct {
-	RequestID string
-	Workspace string
-	Anchor    QueryAnchor
-}
-
 type GetRequest struct {
 	RequestID string
 	Workspace string
@@ -696,33 +689,6 @@ type VitalityOverlay interface {
 type VitalityRecorder interface {
 	RecordWeakHits(ctx context.Context, kind string, ids []string, nowUS int64) error
 	RecordStrongUse(ctx context.Context, kind, id string, wakeDormant bool, nowUS int64) error
-}
-
-type TrackedRouteRequest struct {
-	Frontier            int64
-	Anchor              QueryAnchor
-	Intent              SearchIntent
-	ProtectedQuery      string
-	CandidateRevisions  []string
-	IncludeProbationary bool
-	NowUS               int64
-	RequestID           string
-}
-
-type RoutedProcedureItem struct {
-	ProcedureID   model.ProcedureID
-	RevisionID    model.RevisionID
-	Decision      string
-	Reason        string
-	GuardrailOnly bool
-	UsageTracked  bool
-	Draft         *model.ProcedureDraft
-	UpdatedAtUS   int64
-	Avoid         []string
-	Excludes      []string
-	Pitfalls      []string
-	Actions       *model.ProcedureActions
-	Done          *model.ProcedureDone
 }
 
 type UntrackedMatchRequest struct {

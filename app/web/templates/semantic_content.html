@@ -52,11 +52,7 @@
 {{- end -}}
 {{- end -}}
 <div class="semantic-content" data-semantic-kind="{{.Kind}}">
-{{- if eq .Kind "procedure_negative"}}
-  {{template "negative_evidence_detail" .ProcedureNegative}}
-{{- else if eq .Kind "procedure_negative_review"}}
-  {{template "negative_review_detail" .ProcedureNegativeReview}}
-{{- else if or (eq .Kind "atom") (eq .Kind "atom_draft")}}
+{{- if or (eq .Kind "atom") (eq .Kind "atom_draft")}}
   {{- $a := .Atom}}
   <h2>{{$a.Subject}}</h2>
   <p class="muted semantic-subtitle">类型：{{zhEnum $a.AtomKind}}

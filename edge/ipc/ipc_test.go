@@ -760,7 +760,8 @@ func TestGracefulServerStoppingNotification(t *testing.T) {
 	notifCh := make(chan ServerEnvelope, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		env, err := idleCli.ReadNotification(context.Background())
+		var env ServerEnvelope
+		err := ReadFrameAfterIdle(context.Background(), idleCli.conn, idleCli.negotiatedMax, idleCli.frameTimeout, &env)
 		if err != nil {
 			errCh <- err
 			return

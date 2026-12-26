@@ -543,16 +543,14 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 		items = append(items, candidateToServiceItem(cand, scopeLabel, s.DeviceKey))
 	}
 
-	wroteStore := false
 	if (len(procRevSet) > 0 || len(digestBridgeRefs) > 0) && s.ProcedureRouter != nil && clk.Now().Before(deadline) {
-		procItems, omittedProcs, routedWrite, freshVit, freshSupp := s.routeOrMatchProcedures(
-			ctx, deadline, frontier, anchor, scopedRepo, scopeBoundary, intent, searchCtx.ProtectedQuery,
-			scopeLabel, cfg, procRevSet, procRevToID, digestBridgeRefs, vitalitySnap, suppression, auth, req.RequestID,
+		procItems, omittedProcs, freshVit, freshSupp := s.routeOrMatchProcedures(
+			ctx, deadline, frontier, anchor, scopedRepo, scopeBoundary, intent,
+			scopeLabel, cfg, procRevSet, procRevToID, digestBridgeRefs, vitalitySnap, suppression, auth,
 		)
 		vitalitySnap = freshVit
 		suppression = freshSupp
 		searchCtx.Suppression = freshSupp
-		wroteStore = routedWrite
 		items = append(items, procItems...)
 		for id := range omittedProcs {
 			classificationOmitted[id] = struct{}{}
@@ -639,7 +637,7 @@ func (s *Service) Search(ctx context.Context, req SearchRequest) (*SearchResult,
 	if found.ProjectionFrontier > frontier {
 		frontier = found.ProjectionFrontier
 	}
-	if (weakHitsWritten || wroteStore) && phase3WatermarkOK &&
+	if weakHitsWritten && phase3WatermarkOK &&
 		phase3Watermark.overlay == phase1Overlay {
 		latest, phase8Watermark, mErr := s.readStoreMetaFrontierAndWatermark(ctx)
 		if mErr == nil && latest > frontier && phase8Watermark == phase3Watermark {

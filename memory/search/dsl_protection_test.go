@@ -290,34 +290,4 @@ func TestDeterministicHexCursorsAndTamperRejection(t *testing.T) {
 	if _, _, _, ok := DecodeSearchCursor(sc[:54]); ok {
 		t.Fatalf("short search cursor must be rejected")
 	}
-
-	rev, err := model.ParseRevisionID("0194b838-1b7c-7000-8000-000000000001")
-	if err != nil {
-		t.Fatalf("parse rev: %v", err)
-	}
-	uc, err := EncodeUsageCursor(99, rev, binding)
-	if err != nil {
-		t.Fatalf("EncodeUsageCursor: %v", err)
-	}
-	if len(uc) != 128 {
-		t.Fatalf("usage cursor len=%d want=128", len(uc))
-	}
-	gotRev, ok := DecodeUsageCursor(uc, 99, binding)
-	if !ok || gotRev != rev {
-		t.Fatalf("usage cursor decode mismatch: ok=%v rev=%q", ok, gotRev)
-	}
-	if _, ok := DecodeUsageCursor(uc, 100, binding); ok {
-		t.Fatalf("frontier tamper must be rejected")
-	}
-	otherBinding := CursorBindingHash("evertrace.test.cursor", []byte("other"))
-	if _, ok := DecodeUsageCursor(uc, 99, otherBinding); ok {
-		t.Fatalf("binding hash tamper must be rejected")
-	}
-	if _, ok := DecodeUsageCursor(strings.ToUpper(uc), 99, binding); ok {
-		t.Fatalf("uppercase usage cursor must be rejected")
-	}
-	tamperedTrailer := uc[:126] + "01"
-	if _, ok := DecodeUsageCursor(tamperedTrailer, 99, binding); ok {
-		t.Fatalf("non-zero trailer in usage cursor must be rejected")
-	}
 }

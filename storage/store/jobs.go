@@ -177,8 +177,6 @@ func ScanJob(stmt *sqlite3.Stmt) Job {
 	return j
 }
 
-func scanJob(stmt *sqlite3.Stmt) Job { return ScanJob(stmt) }
-
 func (r *ReadTx) LatestJobByIdempotencyKey(kind, idempotencyKey string) (*Job, error) {
 	j, err := queryOne(r.conn, `
 		SELECT job_id, idempotency_key, kind, target_revision, target_watermark, target_generation,
@@ -334,14 +332,6 @@ func (tx *Tx) UpsertVectors(model string, dim uint32, entries []vector.UpsertEnt
 		idx = vector.NewIndex()
 	}
 	return idx.UpsertTx(tx.ctx, tx.conn, model, dim, entries, nowUS)
-}
-
-func (tx *Tx) DeleteVectors(docIDs []string) error {
-	idx := tx.store.vectorIndex
-	if idx == nil {
-		idx = vector.NewIndex()
-	}
-	return idx.DeleteTx(tx.ctx, tx.conn, docIDs)
 }
 
 func (r *ReadTx) ExistingVectorHashes(model string, dim uint32, docIDs []string) (map[string]string, error) {

@@ -801,9 +801,6 @@ func TestSearchProcedureCardBudgetAndUntrackedDelivery(t *testing.T) {
 		*out.Envelope.Items.Procedures[0].ObjectRevisionRef != procRevID.String() {
 		t.Fatalf("expected 1 procedure card for %s, got status=%s procs=%+v", procRevID, out.Envelope.Status, out.Envelope.Items.Procedures)
 	}
-	if out.DeliveryAck != nil {
-		t.Fatalf("untracked procedure card MUST NOT produce DeliveryAck, got %+v", out.DeliveryAck)
-	}
 	var cardBody map[string]any
 	if err := json.Unmarshal([]byte(*out.Envelope.Items.Procedures[0].Text), &cardBody); err != nil {
 		t.Fatal(err)
@@ -844,9 +841,9 @@ func TestSearchProcedureCardBudgetAndUntrackedDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Handle tight budget search: %v", err)
 	}
-	if len(outZero.Envelope.Items.Procedures) != 0 || outZero.DeliveryAck != nil || !outZero.Envelope.Truncated {
-		t.Fatalf("tight search_token_budget must drop procedure card, got procs=%d ack=%+v trunc=%v",
-			len(outZero.Envelope.Items.Procedures), outZero.DeliveryAck, outZero.Envelope.Truncated)
+	if len(outZero.Envelope.Items.Procedures) != 0 || !outZero.Envelope.Truncated {
+		t.Fatalf("tight search_token_budget must drop procedure card, got procs=%d trunc=%v",
+			len(outZero.Envelope.Items.Procedures), outZero.Envelope.Truncated)
 	}
 	if !slices.Contains(outZero.Envelope.NextRefs, procZeroRevID.String()) {
 		t.Fatalf("expected dropped procedure card ref %s in next_refs, got %v", procZeroRevID, outZero.Envelope.NextRefs)
@@ -866,9 +863,6 @@ func TestSearchProcedureCardBudgetAndUntrackedDelivery(t *testing.T) {
 	}
 	if len(outUntracked.Envelope.Items.Procedures) != 1 || *outUntracked.Envelope.Items.Procedures[0].ObjectRevisionRef != procBRevID.String() {
 		t.Fatalf("expected 1 untracked skill card for %s, got %+v", procBRevID, outUntracked.Envelope.Items.Procedures)
-	}
-	if outUntracked.DeliveryAck != nil {
-		t.Fatalf("untracked skill card MUST NOT produce DeliveryAck, got %+v", outUntracked.DeliveryAck)
 	}
 }
 

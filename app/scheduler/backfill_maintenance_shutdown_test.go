@@ -3,7 +3,6 @@ package scheduler
 import (
 	"context"
 	"fmt"
-	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -115,7 +114,7 @@ func TestEmbeddingBackfill_CleanPageFastPathAndModelDimSwitchReset(t *testing.T)
 	clientV1 := &fakeEmbeddingClient{model: "embed-v1", dim: 64, batchSize: 16}
 
 	for i := 0; i < 20; i++ {
-		prog, err := coord.RunOnce(context.Background(), embCfg, st, clientV1, nil, nil, clk.NowUS())
+		prog, err := coord.RunOnce(context.Background(), embCfg, st, clientV1, clk.NowUS())
 		if err != nil {
 			t.Fatalf("RunOnce pass %d: %v", i, err)
 		}
@@ -127,17 +126,19 @@ func TestEmbeddingBackfill_CleanPageFastPathAndModelDimSwitchReset(t *testing.T)
 		t.Fatalf("expected empty cursor after completed sweep, got %q", coord.Cursor())
 	}
 
-	authBeforeClean := coord.AuthLoadCount()
-	embedBeforeClean := coord.EmbedCallCount()
+	authBeforeClean := coord.authLoadCount.Load()
+	clientV1.mu.Lock()
+	embedBeforeClean := clientV1.calls
+	clientV1.mu.Unlock()
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(makeQueuedJob(JobKindObjectsProjection, "noop:bump", "t1", 0, 1, 1, [32]byte{}, nil, ""))
+		return tx.UpsertJob(makeQueuedJob(JobKindPhysicalNormalization, "noop:bump", "t1", 0, 1, 1, [32]byte{}, nil, ""))
 	}); err != nil {
 		t.Fatalf("bump frontier: %v", err)
 	}
 
 	for i := 0; i < 10; i++ {
-		prog, err := coord.RunOnce(context.Background(), embCfg, st, clientV1, nil, nil, clk.NowUS())
+		prog, err := coord.RunOnce(context.Background(), embCfg, st, clientV1, clk.NowUS())
 		if err != nil {
 			t.Fatalf("clean-page RunOnce %d: %v", i, err)
 		}
@@ -145,19 +146,22 @@ func TestEmbeddingBackfill_CleanPageFastPathAndModelDimSwitchReset(t *testing.T)
 			break
 		}
 	}
-	if coord.AuthLoadCount() != authBeforeClean {
-		t.Fatalf("clean-page fast path VIOLATED: auth loads increased %d -> %d", authBeforeClean, coord.AuthLoadCount())
+	if got := coord.authLoadCount.Load(); got != authBeforeClean {
+		t.Fatalf("clean-page fast path VIOLATED: auth loads increased %d -> %d", authBeforeClean, got)
 	}
-	if coord.EmbedCallCount() != embedBeforeClean {
-		t.Fatalf("clean-page fast path VIOLATED: embed calls increased %d -> %d", embedBeforeClean, coord.EmbedCallCount())
+	clientV1.mu.Lock()
+	embedAfterClean := clientV1.calls
+	clientV1.mu.Unlock()
+	if embedAfterClean != embedBeforeClean {
+		t.Fatalf("clean-page fast path VIOLATED: embed calls increased %d -> %d", embedBeforeClean, embedAfterClean)
 	}
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(makeQueuedJob(JobKindObjectsProjection, "noop:bump2", "t2", 0, 1, 1, [32]byte{}, nil, ""))
+		return tx.UpsertJob(makeQueuedJob(JobKindPhysicalNormalization, "noop:bump2", "t2", 0, 1, 1, [32]byte{}, nil, ""))
 	}); err != nil {
 		t.Fatalf("bump frontier 2: %v", err)
 	}
-	progMid, err := coord.RunOnce(context.Background(), embCfg, st, clientV1, nil, nil, clk.NowUS())
+	progMid, err := coord.RunOnce(context.Background(), embCfg, st, clientV1, clk.NowUS())
 	if err != nil || !progMid.Retryable || coord.Cursor() == "" {
 		t.Fatalf("expected mid-sweep non-empty cursor, got prog=%+v cursor=%q err=%v", progMid, coord.Cursor(), err)
 	}
@@ -174,7 +178,7 @@ func TestEmbeddingBackfill_CleanPageFastPathAndModelDimSwitchReset(t *testing.T)
 		}
 	}
 	for i := 0; i < 20; i++ {
-		prog, err := coord.RunOnce(context.Background(), embCfgV2, st, clientV2, nil, nil, clk.NowUS())
+		prog, err := coord.RunOnce(context.Background(), embCfgV2, st, clientV2, clk.NowUS())
 		if err != nil {
 			t.Fatalf("v2 RunOnce %d: %v", i, err)
 		}
@@ -252,7 +256,7 @@ func TestEmbeddingBackfill_PostHTTPReAuthDropsDeletedAndPurgedRows(t *testing.T)
 	embCfg.DailyCallBudget = 100
 	client := &fakeEmbeddingClient{model: "embed-safe", dim: 64, batchSize: 16}
 
-	if _, err := coord.RunOnce(context.Background(), embCfg, st, client, nil, nil, clk.NowUS()); err != nil {
+	if _, err := coord.RunOnce(context.Background(), embCfg, st, client, clk.NowUS()); err != nil {
 		t.Fatalf("RunOnce: %v", err)
 	}
 
@@ -450,92 +454,6 @@ func TestMaintenanceBarrier_QuiescedBackupAndIPCRejection(t *testing.T) {
 	}
 }
 
-type fakeArtifactHandler struct {
-	mu           sync.Mutex
-	pending      []CaptureArtifactDescriptor
-	failFirst    bool
-	reconcileCnt int
-}
-
-func (f *fakeArtifactHandler) ListPending(_ context.Context, _ uint64, _ int) ([]CaptureArtifactDescriptor, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]CaptureArtifactDescriptor(nil), f.pending...), nil
-}
-
-func (f *fakeArtifactHandler) ReconcileOne(_ context.Context, target string, _ int64) (bool, bool, string, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.reconcileCnt++
-	if f.failFirst {
-		f.failFirst = false
-		return true, false, "source_unavailable", nil
-	}
-	f.pending = nil
-	return false, false, "", nil
-}
-
-func TestCaptureArtifactReconciliation_BackoffAndLifecycle(t *testing.T) {
-	wantSecs := []int64{30, 60, 120, 240, 480, 600, 600}
-	attempts := []uint32{2, 4, 6, 8, 10, 12, math.MaxUint32}
-	for i, a := range attempts {
-		if got := CaptureArtifactRetryDelayUS(a); got != wantSecs[i]*1_000_000 {
-			t.Fatalf("CaptureArtifactRetryDelayUS(%d) = %d, want %d", a, got, wantSecs[i]*1_000_000)
-		}
-	}
-	if _, err := CaptureArtifactNextAttempt(math.MaxUint32 - 2); err != nil {
-		t.Fatalf("expected max-2 allowed, got %v", err)
-	}
-	if _, err := CaptureArtifactNextAttempt(math.MaxUint32 - 1); err != ErrStoreCorrupt {
-		t.Fatalf("expected ErrStoreCorrupt at max-1, got %v", err)
-	}
-
-	clk := newFakeClock(time.Date(2026, 12, 25, 18, 0, 0, 0, time.UTC))
-	st := openTestStore(t, clk)
-	effCfg := config.DefaultEffectiveConfig()
-
-	artHandler := &fakeArtifactHandler{
-		pending:   []CaptureArtifactDescriptor{{Target: "spool-seg-001", TargetWatermark: 7}},
-		failFirst: true,
-	}
-	sched, err := New(Options{
-		Store:            st,
-		Config:           effCfg,
-		Clock:            clk,
-		CaptureArtifacts: artHandler,
-	})
-	if err != nil {
-		t.Fatalf("New scheduler: %v", err)
-	}
-
-	if _, err := sched.RunOnce(context.Background()); err != nil {
-		t.Fatalf("tick 1: %v", err)
-	}
-	var cur *store.Job
-	_ = st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		cur, err = rx.LatestJobByIdempotencyKey(JobKindCaptureArtifact, JobKindCaptureArtifact+":spool-seg-001")
-		return err
-	})
-	if cur == nil || cur.State != "failed" || cur.BackoffUntilUS == nil {
-		t.Fatalf("expected failed capture artifact job with backoff, got %+v", cur)
-	}
-	if delta := *cur.BackoffUntilUS - clk.NowUS(); delta != 30_000_000 {
-		t.Fatalf("expected 30s backoff, got %d us", delta)
-	}
-
-	clk.Advance(31 * time.Second)
-	if _, err := sched.RunOnce(context.Background()); err != nil {
-		t.Fatalf("tick 2: %v", err)
-	}
-	_ = st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		cur, err = rx.LatestJobByIdempotencyKey(JobKindCaptureArtifact, JobKindCaptureArtifact+":spool-seg-001")
-		return err
-	})
-	if cur == nil || cur.State != "succeeded" {
-		t.Fatalf("expected succeeded capture artifact job after backoff elapsed, got %+v", cur)
-	}
-}
-
 func TestScheduler_OutOfBandGracefulShutdownAndExpiredLeaseRecovery(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 19, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
@@ -543,7 +461,7 @@ func TestScheduler_OutOfBandGracefulShutdownAndExpiredLeaseRecovery(t *testing.T
 	cfgHash := effCfg.Hash()
 
 	expiredLease := clk.NowUS() - 10_000_000
-	expiredJob := makeQueuedJob(JobKindSupportClosure, "sc:expired", "sc:1", 0, 1, 1, cfgHash, nil, "")
+	expiredJob := makeQueuedJob(JobKindCoreAutomatic, "core:expired", "core:1", 0, 1, 1, cfgHash, nil, "")
 	expiredJob.State = "leased"
 	expiredJob.Attempt = 2
 	expiredJob.LeaseUntilUS = &expiredLease
@@ -574,7 +492,7 @@ func TestScheduler_OutOfBandGracefulShutdownAndExpiredLeaseRecovery(t *testing.T
 		Config: effCfg,
 		Clock:  clk,
 		CustomHandlers: map[string]JobExecutor{
-			JobKindSupportClosure: func(ctx context.Context, job store.Job) (Progress, error) {
+			JobKindCoreAutomatic: func(ctx context.Context, job store.Job) (Progress, error) {
 				select {
 				case <-inHandler:
 				default:

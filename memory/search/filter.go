@@ -19,8 +19,6 @@ type HardFilter struct {
 	ReadableRefs               map[string]struct{}
 	ConditionLiterals          []string
 	ExcludedIdentifiers        []string
-	ProcedureRevisions         map[string]struct{}
-	MethodProposalRevisions    map[string]struct{}
 	ObjectKind                 string
 	RequestedObjectKind        string
 	StateRevisions             map[string]struct{}
@@ -76,20 +74,6 @@ func (f HardFilter) ToVectorScopeFilter() vector.ScopeFilter {
 	}
 }
 
-func ValidateSearchDoc(doc store.SearchDoc, canonical bool) error {
-	if doc.DocID == "" || doc.InstructionAuthority != "none" {
-		return ErrCorrupt
-	}
-	if doc.RowVariant == "object" {
-		if !canonical && doc.ObjectKind != nil && *doc.ObjectKind == "work_episode" {
-			if doc.Lifecycle == nil || *doc.Lifecycle != "terminal" {
-				return ErrCorrupt
-			}
-		}
-	}
-	return nil
-}
-
 const searchDocSelectCols = `
 	s.doc_id, s.row_variant, s.candidate_id, s.source_ref, s.source_kind, s.object_kind,
 	s.currentness, s.lifecycle, s.epistemic, s.authority, s.instruction_authority,
@@ -122,36 +106,6 @@ func (f HardFilter) buildFilterClauses() (conds []string, args []any, satisfiabl
 		conds = append(conds, `s.candidate_id IN (`+sqlite.Placeholders(len(revs))+`)`)
 		for _, id := range revs {
 			args = append(args, id)
-		}
-	}
-
-	if f.MethodProposalRevisions != nil {
-		if len(f.MethodProposalRevisions) == 0 {
-			conds = append(conds, `(s.object_kind IS NULL OR s.object_kind <> 'revision_proposal_revision')`)
-		} else {
-			revs := sortedSetKeys(f.MethodProposalRevisions)
-			conds = append(conds,
-				`(s.object_kind IS NULL OR s.object_kind <> 'revision_proposal_revision' OR s.candidate_id IN (`+
-					sqlite.Placeholders(len(revs))+`))`,
-			)
-			for _, id := range revs {
-				args = append(args, id)
-			}
-		}
-	}
-
-	if f.ProcedureRevisions != nil {
-		if len(f.ProcedureRevisions) == 0 {
-			conds = append(conds, `(s.object_kind IS NULL OR s.object_kind <> 'procedure_revision')`)
-		} else {
-			revs := sortedSetKeys(f.ProcedureRevisions)
-			conds = append(conds,
-				`(s.object_kind IS NULL OR s.object_kind <> 'procedure_revision' OR s.candidate_id IN (`+
-					sqlite.Placeholders(len(revs))+`))`,
-			)
-			for _, id := range revs {
-				args = append(args, id)
-			}
 		}
 	}
 

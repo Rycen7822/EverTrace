@@ -20,16 +20,10 @@ func IsExecutableJobKind(kind string) bool {
 
 func JobLane(kind string) (Lane, bool) {
 	switch kind {
-	case JobKindSupportClosure,
-		JobKindCaptureReconciliation,
-		JobKindCaptureArtifact,
-		JobKindCoreAutomatic:
+	case JobKindCoreAutomatic:
 		return LaneCritical, true
 
-	case JobKindObjectsProjection,
-		JobKindPhysicalNormalization,
-		JobKindProcedurePromotion,
-		JobKindProcedureUsage:
+	case JobKindPhysicalNormalization:
 		return LaneDeterministic, true
 
 	case JobKindSessionImport:
@@ -61,35 +55,12 @@ func IsParallelSynthesisJob(job store.Job) bool {
 	return job.Kind == JobKindSemanticSynthesis || job.Kind == JobKindAssetExtraction
 }
 
-func IsCaptureJob(kind string) bool {
-	return kind == JobKindPhysicalNormalization || kind == JobKindCaptureReconciliation
-}
-
-func AllowedUnderBackpressure(lane Lane, kind string) bool {
-	if lane == LaneCritical {
-		return true
-	}
-	switch kind {
-	case JobKindObjectsProjection, JobKindQuiescedBackup, JobKindQuiescedBackupVer:
-		return true
-	default:
-		return false
-	}
-}
-
 type jobDedupKey struct {
 	kind           string
 	idempotencyKey string
 }
 
-func SelectJobs(
-	jobs []store.Job,
-	capture CaptureAdmissionState,
-	ordinaryPending bool,
-	nowUS int64,
-) ([]ScheduledJob, error) {
-	optionalAllowed := capture == CaptureNormal && !ordinaryPending
-
+func SelectJobs(jobs []store.Job, nowUS int64) ([]ScheduledJob, error) {
 	maxGen := make(map[jobDedupKey]int64, len(jobs))
 	for _, job := range jobs {
 		if !IsExecutableJobKind(job.Kind) {
@@ -132,9 +103,6 @@ func SelectJobs(
 	for _, job := range active {
 		lane, ok := JobLane(job.Kind)
 		if !ok {
-			continue
-		}
-		if !optionalAllowed && !AllowedUnderBackpressure(lane, job.Kind) {
 			continue
 		}
 		candidates = append(candidates, ScheduledJob{Lane: lane, Job: job})

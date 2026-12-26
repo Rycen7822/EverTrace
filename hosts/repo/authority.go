@@ -116,10 +116,6 @@ func NewRetainedAuthorityWithEnv(lookupEnv func(string) (string, bool)) *ReadAut
 	return NewCurrentConfigAuthority(codex, pi, agy)
 }
 
-func NewRetainedAuthorityFromEnv() *ReadAuthority {
-	return NewRetainedAuthorityWithEnv(os.LookupEnv)
-}
-
 func (a *ReadAuthority) WithConfigPolicy(policy *config.SessionImportConfig) *ReadAuthority {
 	cp := *a
 	cp.policy = policy

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
-	"math/big"
 	"reflect"
 	"slices"
 	"strings"
@@ -82,25 +81,8 @@ func FuzzCanonicalETC1(f *testing.F) {
 	}
 
 	hmacKey := []byte("evertrace-fuzz-etc1-hmac-key-0123")
-	twoPow128 := new(big.Int).Lsh(big.NewInt(1), 128)
-	twoPow127 := new(big.Int).Lsh(big.NewInt(1), 127)
 
 	f.Fuzz(func(t *testing.T, schemaTag string, schemaVersion uint32, payload []byte, rawJSON []byte, intStr string) {
-		if parsed, err := canonical.ParseInt128(intStr); err == nil {
-			b := parsed.Bytes()
-			gotBig := new(big.Int).SetBytes(b[:])
-			if b[0]&0x80 != 0 {
-				gotBig.Sub(gotBig, twoPow128)
-			}
-			wantBig, ok := new(big.Int).SetString(intStr, 10)
-			if !ok || gotBig.Cmp(wantBig) != 0 {
-				t.Fatalf("ParseInt128(%q) mismatch: got %s want %s", intStr, gotBig, wantBig)
-			}
-			if gotBig.Cmp(twoPow127) >= 0 {
-				t.Fatalf("ParseInt128(%q) out of signed i128 range", intStr)
-			}
-		}
-
 		treeVal := buildFuzzCanonicalValue(payload, 0)
 		if schemaTag == "" {
 			if _, err := canonical.Encode(schemaTag, schemaVersion, treeVal); !errors.Is(err, canonical.ErrEmptySchemaTag) {
@@ -156,10 +138,7 @@ func FuzzCanonicalETC1(f *testing.F) {
 				t.Fatalf("invalid ValueKind got %v, want ErrInvalidValue", err)
 			}
 
-			i128Val, err := canonical.ParseInt128(intStr)
-			if err != nil {
-				i128Val = canonical.FromInt64(int64(schemaVersion))
-			}
+			i128Val := canonical.FromInt64(int64(schemaVersion))
 			streamEntries := []canonical.MapEntry{
 				canonical.Entry("zzz_tail", canonical.String(intStr)),
 				canonical.Entry("protected_payload", canonical.Bytes(nil)),

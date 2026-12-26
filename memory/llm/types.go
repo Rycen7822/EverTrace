@@ -517,15 +517,7 @@ func (o *AssetReconcileOutput) UnmarshalJSON(data []byte) error {
 }
 
 type ProcedureUsageFeedback struct {
-	PublicationState     *string `json:"publication_state,omitempty"`
-	RoutedCount          uint32  `json:"routed_count"`
-	ExecutedCount        uint32  `json:"executed_count"`
-	PositiveCount        uint32  `json:"positive_count"`
-	NegativePendingCount uint32  `json:"negative_pending_count"`
-	NegativeUpheldCount  uint32  `json:"negative_upheld_count"`
-	IneffectiveCount     uint32  `json:"ineffective_count"`
-	HarmfulCount         uint32  `json:"harmful_count"`
-	QuarantinedContexts  uint32  `json:"quarantined_contexts"`
+	PublicationState *string `json:"publication_state,omitempty"`
 }
 
 type ProcedureDistillationDigest struct {

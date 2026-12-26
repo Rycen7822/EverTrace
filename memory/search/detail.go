@@ -15,14 +15,9 @@ import (
 	"github.com/ncruces/go-sqlite3"
 )
 
-type TrustEvaluator interface {
-	EvaluateTrust(ctx context.Context, locator string) model.TrustState
-}
-
 // DefaultReadAuthorizer returns ErrDeadlineExhausted on deadline expiry; OnUntrusted is invoked
 // inside the active ReadTx and must defer any revocation writes outside the transaction.
 type DefaultReadAuthorizer struct {
-	Authority     TrustEvaluator
 	LiveTrustEval func(ctx context.Context, locator string) model.TrustState
 	OnUntrusted   func(model.RepositoryID)
 }
@@ -33,13 +28,7 @@ func (a *DefaultReadAuthorizer) liveTrustEvaluator() func(context.Context, strin
 	if a == nil {
 		return nil
 	}
-	if a.LiveTrustEval != nil {
-		return a.LiveTrustEval
-	}
-	if a.Authority != nil {
-		return a.Authority.EvaluateTrust
-	}
-	return nil
+	return a.LiveTrustEval
 }
 
 func (a *DefaultReadAuthorizer) BlockedRepositories(
@@ -805,92 +794,58 @@ func finalizeExtraRefs(extra []string, inlined map[string]struct{}) []string {
 	return out
 }
 
-type ProcedurePresentationMeta struct {
-	Decision      string
-	Reason        string
-	GuardrailOnly bool
-	UsageTracked  bool
-}
-
 func FormatDraftProcedurePresentation(draft model.ProcedureDraft, updatedAtUS int64, reason string) (string, error) {
-	return FormatProcedurePresentation(
-		&draft,
-		updatedAtUS,
-		ProcedurePresentationMeta{
-			Decision:      "APPLY",
-			Reason:        reason,
-			GuardrailOnly: false,
-			UsageTracked:  false,
-		},
-		draft.Actions.Avoid,
-		draft.When.Excludes,
-		draft.Pitfalls,
-		&draft.Actions,
-		&draft.Done,
-	)
-}
-
-func FormatProcedurePresentation(
-	draft *model.ProcedureDraft,
-	updatedAtUS int64,
-	meta ProcedurePresentationMeta,
-	avoid, excludes, pitfalls []string,
-	actions *model.ProcedureActions,
-	done *model.ProcedureDone,
-) (string, error) {
-	m := make(map[string]any)
-	if draft != nil {
-		m["title"] = draft.Title
-		m["description"] = draft.Summary
-		m["kind"] = string(draft.Kind)
-		if updatedAtUS > 0 {
-			m["updated_at"] = llm.FormatPromptTimestamp(updatedAtUS)
-		}
-		when := make(map[string]any)
-		if draft.When.Stage != "" {
-			when["stage"] = draft.When.Stage
-		}
-		if len(draft.When.Goals) > 0 {
-			when["goals"] = draft.When.Goals
-		}
-		if len(draft.When.Signals) > 0 {
-			when["signals"] = draft.When.Signals
-		}
-		if len(draft.When.Targets) > 0 {
-			when["targets"] = draft.When.Targets
-		}
-		if len(draft.When.Requires) > 0 {
-			when["requires"] = draft.When.Requires
-		}
-		if len(draft.When.Excludes) > 0 {
-			when["excludes"] = draft.When.Excludes
-		}
-		if len(when) > 0 {
-			m["when"] = when
-		}
+	m := map[string]any{
+		"title":          draft.Title,
+		"description":    draft.Summary,
+		"kind":           string(draft.Kind),
+		"decision":       "APPLY",
+		"reason":         reason,
+		"guardrail_only": false,
+		"usage_tracked":  false,
+		"actions":        &draft.Actions,
+		"done":           &draft.Done,
 	}
-	m["decision"] = meta.Decision
-	m["reason"] = meta.Reason
-	m["guardrail_only"] = meta.GuardrailOnly
-	m["usage_tracked"] = meta.UsageTracked
+	if updatedAtUS > 0 {
+		m["updated_at"] = llm.FormatPromptTimestamp(updatedAtUS)
+	}
+	when := make(map[string]any)
+	if draft.When.Stage != "" {
+		when["stage"] = draft.When.Stage
+	}
+	if len(draft.When.Goals) > 0 {
+		when["goals"] = draft.When.Goals
+	}
+	if len(draft.When.Signals) > 0 {
+		when["signals"] = draft.When.Signals
+	}
+	if len(draft.When.Targets) > 0 {
+		when["targets"] = draft.When.Targets
+	}
+	if len(draft.When.Requires) > 0 {
+		when["requires"] = draft.When.Requires
+	}
+	if len(draft.When.Excludes) > 0 {
+		when["excludes"] = draft.When.Excludes
+	}
+	if len(when) > 0 {
+		m["when"] = when
+	}
+	avoid := draft.Actions.Avoid
 	if avoid == nil {
 		avoid = []string{}
 	}
+	excludes := draft.When.Excludes
 	if excludes == nil {
 		excludes = []string{}
 	}
+	pitfalls := draft.Pitfalls
 	if pitfalls == nil {
 		pitfalls = []string{}
 	}
 	m["avoid"] = avoid
 	m["excludes"] = excludes
 	m["pitfalls"] = pitfalls
-	if actions != nil {
-		m["actions"] = actions
-	}
-	if done != nil {
-		m["done"] = done
-	}
 	b, err := json.Marshal(m)
 	if err != nil {
 		return "", fmt.Errorf("search: marshal procedure presentation: %w", err)

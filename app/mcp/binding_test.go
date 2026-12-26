@@ -314,7 +314,6 @@ func TestBindingPinClientCwdAndAgyBoundCwdIsolation(t *testing.T) {
 	if scopeA.EffectiveCwd(pluginCwd) != "/workspace/repo-a" {
 		t.Fatalf("scopeA EffectiveCwd = %q", scopeA.EffectiveCwd(pluginCwd))
 	}
-	auth.RetainInventoryReport("agy-shared", scopeA.EffectiveCwd(pluginCwd), scopeA)
 
 	scopeB, err := auth.Resolve(makeCall("search", grantB.BoundWorkspace, "needle"))
 	if err != nil {
@@ -323,7 +322,6 @@ func TestBindingPinClientCwdAndAgyBoundCwdIsolation(t *testing.T) {
 	if scopeB.EffectiveCwd(pluginCwd) != "/workspace/repo-b" {
 		t.Fatalf("scopeB EffectiveCwd = %q", scopeB.EffectiveCwd(pluginCwd))
 	}
-	auth.RetainInventoryReport("agy-shared", scopeB.EffectiveCwd(pluginCwd), scopeB)
 
 	unbound, err := auth.Resolve(makeCall("search", "@active", "after"))
 	if err != nil {
@@ -340,46 +338,6 @@ func TestBindingPinClientCwdAndAgyBoundCwdIsolation(t *testing.T) {
 	}
 	if got := connScoped.EffectiveCwd(pluginCwd); got != pluginCwd {
 		t.Fatalf("ConnectionScoped must ignore bound_cwd, got %q", got)
-	}
-
-	pending := auth.PendingInventoryContexts(8)
-	if len(pending) != 2 {
-		t.Fatalf("expected 2 pending inventory contexts, got %d", len(pending))
-	}
-	if pending[0].Cwd != "/workspace/repo-a" || pending[1].Cwd != "/workspace/repo-b" {
-		t.Fatalf("unexpected pending inventory order: %+v", pending)
-	}
-	auth.AdmitInventoryContext("agy-shared", "/workspace/repo-a", pending[0].Token+999)
-	if len(auth.PendingInventoryContexts(8)) != 2 {
-		t.Fatal("stale token cleared pending inventory context")
-	}
-	auth.AdmitInventoryContext("agy-shared", "/workspace/repo-a", pending[0].Token)
-	rem := auth.PendingInventoryContexts(8)
-	if len(rem) != 1 || rem[0].Cwd != "/workspace/repo-b" {
-		t.Fatalf("expected only repo-b pending, got %+v", rem)
-	}
-
-	for i := range MaxInventoryCwdsPerConnection + 4 {
-		clk.Advance(time.Millisecond)
-		cwd := "/workspace/slot-" + string(rune('a'+i))
-		rep := &ObservedHostReport{
-			HostKind:   "agy",
-			Home:       "/home/u/.gemini",
-			ConfigRoot: "/home/u/.gemini/config",
-			Cwd:        cwd,
-		}
-		g, err := auth.IssueWithReport(makeIssue("sess-slot", orig, strPtr(cwd)), rep)
-		if err != nil {
-			t.Fatalf("Issue slot %d: %v", i, err)
-		}
-		sc, err := auth.Resolve(makeCall("search", g.BoundWorkspace, "needle"))
-		if err != nil {
-			t.Fatalf("Resolve slot %d: %v", i, err)
-		}
-		auth.RetainInventoryReport("agy-shared", cwd, sc)
-	}
-	if slots := auth.ActiveInventorySlots("agy-shared"); len(slots) != MaxInventoryCwdsPerConnection {
-		t.Fatalf("ActiveInventorySlots = %d, want capped at %d", len(slots), MaxInventoryCwdsPerConnection)
 	}
 }
 

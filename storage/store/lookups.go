@@ -313,7 +313,7 @@ func (r *ReadTx) ListQueuedJobsByKind(kind string, nowUS int64, limit int) ([]Jo
 		WHERE kind = ? AND state = 'queued' AND (backoff_until_us IS NULL OR backoff_until_us <= ?)
 		ORDER BY priority ASC, COALESCE(backoff_until_us, 0) ASC, updated_seq ASC, job_id ASC
 		LIMIT ?
-	`, func(stmt *sqlite3.Stmt) (Job, error) { return scanJob(stmt), nil }, kind, nowUS, int64(limit))
+	`, func(stmt *sqlite3.Stmt) (Job, error) { return ScanJob(stmt), nil }, kind, nowUS, int64(limit))
 }
 
 func (r *ReadTx) VerifyStoreIntegrity() error {

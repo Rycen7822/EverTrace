@@ -11,16 +11,6 @@ import (
 
 const (
 	MaxCommandBytes = shelllex.MaxCommandBytes
-
-	MaxActiveBashBytes = 256 * 1024
-
-	MaxToolInputBytes = 16 * 1024
-
-	DenyReasonCommandTooLarge = "Blocked by EverTrace recovery barrier: command_too_large (exceeds 64 KiB classifier limit)"
-
-	DenyReasonTransportTooLarge = "Blocked by EverTrace recovery barrier: bash input exceeds preflight size limit"
-
-	DenyReasonTruncatedOrMissing = "Blocked by EverTrace recovery barrier: missing or truncated tool input"
 )
 
 var ReadOnlyTools = []string{
@@ -133,20 +123,12 @@ func ParsePretoolPayload(payload string) (PretoolPayload, bool) {
 	}, true
 }
 
-func ParseBashPayload(payload string) (string, string, bool, bool) {
+func CheckBashCommandBudget(payload string) BashInputCheck {
 	parsed, ok := ParsePretoolPayload(payload)
 	if !ok || parsed.Kind != PretoolBash {
-		return "", "", false, false
-	}
-	return parsed.Command, parsed.Cwd, parsed.HasCwd, true
-}
-
-func CheckBashCommandBudget(payload string) BashInputCheck {
-	cmd, _, _, ok := ParseBashPayload(payload)
-	if !ok {
 		return BashInputMissingOrTruncated
 	}
-	return shelllex.CheckCommandBudget(cmd)
+	return shelllex.CheckCommandBudget(parsed.Command)
 }
 
 func IsTruncatedToolInput(toolInput json.RawMessage) bool {
@@ -161,11 +143,7 @@ func IsTruncatedToolInput(toolInput json.RawMessage) bool {
 	return bytes.Equal(bytes.TrimSpace(raw), []byte("true"))
 }
 
-func ClassifyBashCommand(input shelllex.BashCommandInput) wire.DestructiveClassification {
-	return shelllex.ClassifyBashCommand(input)
-}
-
-func ClassifyCustomTool(toolName, cwd, worktreeRoot string) wire.DestructiveClassification {
+func classifyCustomTool(toolName, cwd, worktreeRoot string) wire.DestructiveClassification {
 	fp := shelllex.ChainFingerprint("pi_tool:"+toolName, cwd)
 	if toolName == "" || toolName == "bash" || IsReadOnlyTool(toolName) {
 		return wire.UnsupportedClassification(fp, "read_only_tool")
@@ -202,7 +180,7 @@ func ClassifyPretoolCandidate(payload, observedCwd string) wire.DestructiveClass
 		if !ok {
 			return wire.UnknownClassification(fp, "ambiguous_worktree")
 		}
-		return ClassifyCustomTool(parsed.ToolName, normCwd, "/")
+		return classifyCustomTool(parsed.ToolName, normCwd, "/")
 	case PretoolReadOnly:
 		return wire.UnsupportedClassification(fp, "read_only_tool")
 	default:

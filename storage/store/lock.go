@@ -27,19 +27,6 @@ type SiblingWriterLock struct {
 	dataIno   uint64
 }
 
-func SiblingLockPath(dataDir string) (string, error) {
-	clean, err := validateLexicalDataDir(dataDir)
-	if err != nil {
-		return "", err
-	}
-	parent := filepath.Dir(clean)
-	base := filepath.Base(clean)
-	if base == "" || base == "." || base == "/" {
-		return "", ErrUnsafePath
-	}
-	return filepath.Join(parent, base+".writer.lock"), nil
-}
-
 func AcquireSiblingWriterLock(dataDir string) (*SiblingWriterLock, error) {
 	clean, err := validateLexicalDataDir(dataDir)
 	if err != nil {

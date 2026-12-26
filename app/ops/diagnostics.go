@@ -302,18 +302,6 @@ func (s *Service) Diagnostics(ctx context.Context) (*DiagnosticsReport, error) {
 	}, nil
 }
 
-func (s *Service) HasFailedHistoricalJobs(ctx context.Context) (bool, error) {
-	var has bool
-	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var err error
-		has, err = revHasFailedJob(rx)
-		return err
-	}); err != nil {
-		return false, opsMapStoreErr(err)
-	}
-	return has, nil
-}
-
 func (s *Service) ReadJobsPage(ctx context.Context, afterJobID string, limit int) (*JobsPageView, error) {
 	if limit <= 0 {
 		limit = opsMaxPageLimit

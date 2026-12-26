@@ -89,17 +89,6 @@ func sessionReadableCond(col string) string {
 		`)`
 }
 
-func repoNotPurgedCond(col string) string {
-	return `(` + col + ` IS NULL OR NOT EXISTS (` +
-		`SELECT 1 FROM scope_purges sp WHERE sp.repository_id = ` + col + `))`
-}
-
-func worktreeNotPurgedCond(col string) string {
-	return `(` + col + ` IS NULL OR NOT EXISTS (` +
-		`SELECT 1 FROM worktrees w JOIN scope_purges sp ON sp.repository_id = w.repository_id` +
-		` WHERE w.worktree_id = ` + col + ` AND w.is_current = 1))`
-}
-
 func (r *ReadTx) ResolveTaskScopeLinks(taskID string) (repos []string, worktrees []string, err error) {
 	if r == nil || r.conn == nil || taskID == "" {
 		return nil, nil, nil
@@ -522,33 +511,7 @@ func sliceAfterCursor[T any](
 	return rem, hasMore, nil
 }
 
-// ListInbox is purge-only: it excludes scope_purges while retaining user_disabled and trust_revoked repositories for review.
-func (r *ReadTx) ListInbox(afterRowID string, limit int) ([]InboxItem, bool, error) {
-	if limit <= 0 {
-		limit = 64
-	}
-	all, err := r.collectInboxItems(false)
-	if err != nil {
-		return nil, false, err
-	}
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].UpdatedSeq != all[j].UpdatedSeq {
-			return all[i].UpdatedSeq > all[j].UpdatedSeq
-		}
-		return all[i].RowID > all[j].RowID
-	})
-	return sliceAfterCursor(all, afterRowID != "",
-		func(it InboxItem) bool { return it.RowID == afterRowID },
-		limit, fmt.Sprintf("inbox cursor %q not found", afterRowID))
-}
-
-func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
-	repoCond := repoNotPurgedCond
-	wtCond := worktreeNotPurgedCond
-	if readableOnly {
-		repoCond = repoReadableCond
-		wtCond = worktreeReadableCond
-	}
+func (r *ReadTx) collectInboxItems() ([]InboxItem, error) {
 	q := `
 		SELECT row_id, item_kind, object_id, scope_kind, repository_id, worktree_id, task_id,
 		       updated_seq, occurred_at_us, ingested_at_us, payload_json FROM (
@@ -566,8 +529,8 @@ func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
 			FROM proposals p
 			WHERE p.is_current = 1
 			  AND p.status IN ('pending', 'deferred')
-			  AND ` + repoCond("p.repository_id") + `
-			  AND ` + wtCond("p.worktree_id") + `
+			  AND ` + repoReadableCond("p.repository_id") + `
+			  AND ` + worktreeReadableCond("p.worktree_id") + `
 			  AND (p.target_id IS NULL OR NOT EXISTS (
 			    SELECT 1 FROM object_deletions od WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id
 			  ))
@@ -583,7 +546,7 @@ func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
 			LEFT JOIN worktrees wt_to ON wt_to.worktree_id = wt.to_worktree_id AND wt_to.is_current = 1
 			LEFT JOIN worktrees wt_from ON wt_from.worktree_id = wt.from_worktree_id AND wt_from.is_current = 1
 			WHERE wt.is_current = 1 AND wt.actionable = 1
-			  AND ` + repoCond("COALESCE(wt_to.repository_id, wt_from.repository_id)") + `
+			  AND ` + repoReadableCond("COALESCE(wt_to.repository_id, wt_from.repository_id)") + `
 
 			UNION ALL
 			SELECT 'work_episode:' || ep.revision_id AS row_id, 'work_episode' AS item_kind,
@@ -598,8 +561,8 @@ func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
 			       ep.updated_seq, ep.occurred_at_us, ep.ingested_at_us, ep.payload_json
 			FROM work_episodes ep
 			WHERE ep.is_current = 1 AND ep.actionable = 1
-			  AND ` + repoCond("ep.repository_id") + `
-			  AND ` + wtCond("ep.worktree_id") + `
+			  AND ` + repoReadableCond("ep.repository_id") + `
+			  AND ` + worktreeReadableCond("ep.worktree_id") + `
 
 			UNION ALL
 			SELECT 'support_contract:' || sc.support_contract_revision_id AS row_id, 'support_contract' AS item_kind,
@@ -638,30 +601,20 @@ func (r *ReadTx) collectInboxItems(readableOnly bool) ([]InboxItem, error) {
 	taskCache := make(map[string]bool)
 	out := make([]InboxItem, 0, len(raw))
 	for _, it := range raw {
-		if readableOnly {
-			if it.ItemKind == "proposal" {
-				ok, err := r.isMemoryPayloadReadable("proposal", it.TaskID, nil, it.PayloadJSON, taskCache)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					continue
-				}
-			} else if it.TaskID != nil && *it.TaskID != "" {
-				ok, err := r.isTaskReadableCached(*it.TaskID, taskCache)
-				if err != nil {
-					return nil, err
-				}
-				if !ok {
-					continue
-				}
-			}
-		} else if it.TaskID != nil && *it.TaskID != "" {
-			purged, err := r.isTaskPurgedCached(*it.TaskID, taskCache)
+		if it.ItemKind == "proposal" {
+			ok, err := r.isMemoryPayloadReadable("proposal", it.TaskID, nil, it.PayloadJSON, taskCache)
 			if err != nil {
 				return nil, err
 			}
-			if purged {
+			if !ok {
+				continue
+			}
+		} else if it.TaskID != nil && *it.TaskID != "" {
+			ok, err := r.isTaskReadableCached(*it.TaskID, taskCache)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
 				continue
 			}
 		}
@@ -1146,7 +1099,7 @@ func (r *ReadTx) ListOverviewReviewPage(q OverviewReviewQuery) (*OverviewReviewR
 			return &OverviewReviewResult{}, nil
 		}
 	}
-	all, err := r.collectInboxItems(true)
+	all, err := r.collectInboxItems()
 	if err != nil {
 		return nil, err
 	}

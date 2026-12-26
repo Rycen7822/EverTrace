@@ -26,13 +26,6 @@ const (
 	maxPreTrimNextRefs = 32
 )
 
-// ProcedureDeliveryAck holds surviving tracked procedure revisions to acknowledge
-// via HandleMcpReturned only after evertrace-mcp flushes stdout.
-type ProcedureDeliveryAck struct {
-	RequestID   model.RequestID
-	RevisionIDs []model.RevisionID
-}
-
 func PresentResult(envelope *ipc.McpResultEnvelope, action model.McpAction, targetBytes int) {
 	if envelope == nil {
 		return
@@ -154,36 +147,6 @@ func BoundResult(envelope *ipc.McpResultEnvelope, action model.McpAction, target
 		if action == model.McpActionSearch {
 			markSearchOmitted(envelope)
 		}
-	}
-}
-
-// ExtractProcedureDeliveryAck returns an ack only for finalized Search envelopes with 1..2 surviving usage_tracked procedure cards.
-func ExtractProcedureDeliveryAck(action model.McpAction, envelope *ipc.McpResultEnvelope) *ProcedureDeliveryAck {
-	if action != model.McpActionSearch || envelope == nil || len(envelope.Items.Procedures) == 0 || len(envelope.Items.Procedures) > 2 {
-		return nil
-	}
-	revs := make([]model.RevisionID, 0, len(envelope.Items.Procedures))
-	seen := make(map[model.RevisionID]struct{}, len(envelope.Items.Procedures))
-	for _, card := range envelope.Items.Procedures {
-		if !ipc.IsTrackedProcedureCard(card) || card.ObjectRevisionRef == nil {
-			continue
-		}
-		rev, err := model.ParseRevisionID(*card.ObjectRevisionRef)
-		if err != nil {
-			continue
-		}
-		if _, dup := seen[rev]; dup {
-			continue
-		}
-		seen[rev] = struct{}{}
-		revs = append(revs, rev)
-	}
-	if len(revs) == 0 || len(revs) > 2 {
-		return nil
-	}
-	return &ProcedureDeliveryAck{
-		RequestID:   envelope.RequestID,
-		RevisionIDs: revs,
 	}
 }
 

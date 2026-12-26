@@ -14,10 +14,11 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/core/security"
+	"evertrace/edge/wire"
 )
 
 const (
-	RecoveryClassifierRevision uint32 = 1
+	RecoveryClassifierRevision = wire.RecoveryClassifierRevision
 
 	MaxUntrackedFiles = 128
 
@@ -25,10 +26,6 @@ const (
 	DefaultMaxUntrackedFileBytes  int64 = 1 << 20
 	DefaultMaxUntrackedTotalBytes int64 = 4 << 20
 	DefaultCaptureTimeout               = 15 * time.Second
-
-	maxDecompressFactor = 16
-	minDecompressCap    = 1 << 20
-	gitApplyOutputLimit = 16 << 10
 )
 
 var (
@@ -37,12 +34,8 @@ var (
 	ErrNotAdmitted      = errors.New("recovery: target worktree or command not admitted")
 	ErrProbeFailed      = errors.New("recovery: worktree probe failed")
 	ErrProtectionFailed = errors.New("recovery: payload redaction failed")
-	ErrBudgetExceeded   = errors.New("recovery: capture budget exceeded")
-	ErrDeadlineExpired  = errors.New("recovery: deadline expired")
 	ErrStoreFailed      = errors.New("recovery: bundle store operation failed")
-	ErrBundleNotFound   = errors.New("recovery: bundle not found")
 	ErrBundleCorrupt    = errors.New("recovery: bundle payload is corrupt or exceeds limit")
-	ErrPatchRejected    = errors.New("recovery: patch rejected by safety policy")
 )
 
 type BundleStatus string
@@ -153,7 +146,6 @@ type BundleRecord struct {
 type BundleStore interface {
 	InsertPending(ctx context.Context, rec BundleRecord) error
 	CompleteBundle(ctx context.Context, rec BundleRecord) error
-	GetBundle(ctx context.Context, bundleID model.RecoveryBundleID) (BundleRecord, bool, error)
 	ReconcilePendingToTimedOut(ctx context.Context, nowUs int64) (int, error)
 }
 

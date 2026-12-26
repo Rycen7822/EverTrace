@@ -23,10 +23,6 @@ func NormalizeUserInput(raw string) string {
 	return security.NormalizeAGYUserInput(raw)
 }
 
-func RecordSourceTimestamp(line []byte) (wire.ParsedSourceTime, bool) {
-	return wire.RecordSourceTimeField(line, "created_at")
-}
-
 func (a *Adapter) ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 	return ClassifyRecord(line)
 }

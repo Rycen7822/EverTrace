@@ -116,38 +116,38 @@ func TestSelectJobs_FiveLanePriorityAndRetiredExclusion(t *testing.T) {
 		makeQueuedJob(JobKindDeepDream, "deep_dream_v1:repo:2:12", "repo:2", dream.ScheduledPriority, 12, 1, cfgHash, &m, ""),
 		makeQueuedJob(JobKindSessionImport, "session_import:s1", "src:1", 1, 5, 1, cfgHash, nil, ""),
 		makeQueuedJob(JobKindPhysicalNormalization, "norm:1", "obs:1", 2, 5, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindCaptureArtifact, "capture_artifact_reconciliation_v1:art1", "art1", 0, 5, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindSupportClosure, "support:1", "sc:1", 1, 5, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindObjectsProjection, "proj:same", "t1", 0, 5, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindObjectsProjection, "proj:same", "t1", 0, 9, 2, cfgHash, nil, ""),
+		makeQueuedJob(JobKindCoreAutomatic, "core:1", "core:1", 0, 5, 1, cfgHash, nil, ""),
+		makeQueuedJob(JobKindCoreAutomatic, "core:2", "core:2", 1, 5, 1, cfgHash, nil, ""),
+		makeQueuedJob(JobKindPhysicalNormalization, "norm:same", "t1", 0, 5, 1, cfgHash, nil, ""),
+		makeQueuedJob(JobKindPhysicalNormalization, "norm:same", "t1", 0, 9, 2, cfgHash, nil, ""),
 	}
 
-	selected, err := SelectJobs(jobs, CaptureNormal, false, nowUS)
+	selected, err := SelectJobs(jobs, nowUS)
 	if err != nil {
 		t.Fatalf("SelectJobs: %v", err)
 	}
 
-	projCount := 0
+	normCount := 0
 	for _, s := range selected {
 		if IsRetiredJobKind(s.Job.Kind) {
 			t.Fatalf("retired job %q leaked into selection", s.Job.Kind)
 		}
-		if s.Job.IdempotencyKey == "proj:same" {
-			projCount++
+		if s.Job.IdempotencyKey == "norm:same" {
+			normCount++
 			if s.Job.TargetGeneration != 2 {
 				t.Fatalf("expected generation 2, got %d", s.Job.TargetGeneration)
 			}
 		}
 	}
-	if projCount != 1 {
-		t.Fatalf("expected 1 deduplicated objects_projection job, got %d", projCount)
+	if normCount != 1 {
+		t.Fatalf("expected 1 deduplicated physical_normalization job, got %d", normCount)
 	}
 
-	if selected[0].Lane != LaneCritical || selected[0].Job.Kind != JobKindCaptureArtifact {
-		t.Fatalf("expected capture_artifact (prio 0) first in Critical lane, got %+v", selected[0])
+	if selected[0].Lane != LaneCritical || selected[0].Job.IdempotencyKey != "core:1" {
+		t.Fatalf("expected core:1 (prio 0) first in Critical lane, got %+v", selected[0])
 	}
-	if selected[1].Lane != LaneCritical || selected[1].Job.Kind != JobKindSupportClosure {
-		t.Fatalf("expected support_closure (prio 1) second in Critical lane, got %+v", selected[1])
+	if selected[1].Lane != LaneCritical || selected[1].Job.IdempotencyKey != "core:2" {
+		t.Fatalf("expected core:2 (prio 1) second in Critical lane, got %+v", selected[1])
 	}
 
 	var synthOrder []store.Job
@@ -171,10 +171,10 @@ func TestSelectJobs_FiveLanePriorityAndRetiredExclusion(t *testing.T) {
 	}
 
 	dupJobs := []store.Job{
-		makeQueuedJob(JobKindSupportClosure, "dup:key", "t1", 0, 1, 3, cfgHash, nil, ""),
-		makeQueuedJob(JobKindSupportClosure, "dup:key", "t1", 0, 1, 3, cfgHash, nil, ""),
+		makeQueuedJob(JobKindCoreAutomatic, "dup:key", "t1", 0, 1, 3, cfgHash, nil, ""),
+		makeQueuedJob(JobKindCoreAutomatic, "dup:key", "t1", 0, 1, 3, cfgHash, nil, ""),
 	}
-	if _, err := SelectJobs(dupJobs, CaptureNormal, false, nowUS); err != ErrStoreCorrupt {
+	if _, err := SelectJobs(dupJobs, nowUS); err != ErrStoreCorrupt {
 		t.Fatalf("expected ErrStoreCorrupt on duplicate generation, got %v", err)
 	}
 }
@@ -201,7 +201,7 @@ func TestSelectJobs_SynthesisRoundRobinAntiStarvationAndSerialBeforeParallel(t *
 		makeQueuedJob(JobKindSessionSegmentation, "seg:1", "sess:1", 8, 14, 1, cfgHash, &m, ""),
 	)
 
-	selected, err := SelectJobs(jobs, CaptureNormal, false, nowUS)
+	selected, err := SelectJobs(jobs, nowUS)
 	if err != nil {
 		t.Fatalf("SelectJobs: %v", err)
 	}
@@ -235,42 +235,6 @@ func TestSelectJobs_SynthesisRoundRobinAntiStarvationAndSerialBeforeParallel(t *
 	}
 }
 
-func TestSelectJobs_BackpressureOptionalPause(t *testing.T) {
-	nowUS := int64(10_000_000)
-	var cfgHash [32]byte
-	m := "gpt-test"
-
-	jobs := []store.Job{
-		makeQueuedJob(JobKindSupportClosure, "sc:1", "t1", 0, 1, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindObjectsProjection, "proj:1", "t2", 0, 1, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindPhysicalNormalization, "norm:1", "t3", 0, 1, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindSessionImport, "imp:1", "t4", 0, 1, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindSemanticSynthesis, "syn:1", "t5", 0, 1, 1, cfgHash, &m, ""),
-		makeQueuedJob(JobKindQuiescedBackup, "bk:1", "t6", 0, 1, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindQuiescedBackupVer, "bkv:1", "t7", 0, 1, 1, cfgHash, nil, ""),
-		makeQueuedJob(JobKindRepoScopePurge, "purge:1", "t8", 0, 1, 1, cfgHash, nil, ""),
-	}
-
-	selected, err := SelectJobs(jobs, CaptureRecovering, true, nowUS)
-	if err != nil {
-		t.Fatalf("SelectJobs: %v", err)
-	}
-	allowed := map[string]bool{
-		JobKindSupportClosure:    true,
-		JobKindObjectsProjection: true,
-		JobKindQuiescedBackup:    true,
-		JobKindQuiescedBackupVer: true,
-	}
-	if len(selected) != len(allowed) {
-		t.Fatalf("expected %d jobs under backpressure, got %d: %+v", len(allowed), len(selected), selected)
-	}
-	for _, s := range selected {
-		if !allowed[s.Job.Kind] {
-			t.Fatalf("optional job %q ran under backpressure", s.Job.Kind)
-		}
-	}
-}
-
 func TestIdleTracker_ClosedEpisodeImmediateEvenInActiveRepo(t *testing.T) {
 	tracker := NewIdleTracker()
 	cfg := config.DefaultConfig().Dreaming
@@ -296,15 +260,24 @@ func TestIdleTracker_ClosedEpisodeImmediateEvenInActiveRepo(t *testing.T) {
 		SourceWatermark: 6,
 	}
 
-	tracker.RecordActivity(repoID, wtID, openEp.EpisodeID, nowUS-5_000_000)
-	tracker.RegisterEpisode(closedEp)
-	tracker.RegisterEpisode(openEp)
+	tracker.scoped[scopePair{repoID: repoID, wtID: wtID}] = nowUS - 5_000_000
+	tracker.repositories[repoID] = nowUS - 5_000_000
+	tracker.worktrees[wtID] = nowUS - 5_000_000
+	tracker.local[openEp.EpisodeID] = nowUS - 5_000_000
+	tracker.episodesByID[closedEp.EpisodeID] = closedEp
+	tracker.episodesByRv[closedEp.RevisionID] = closedEp
+	tracker.episodesByID[openEp.EpisodeID] = openEp
+	tracker.episodesByRv[openEp.RevisionID] = openEp
 
-	closedDelay, ok := tracker.EpisodeDelay(closedEp, cfg, nowUS)
-	if !ok || closedDelay != 0 {
-		t.Fatalf("expected Closed episode delay=0s, got (%v, %v)", closedDelay, ok)
+	closedJob := store.Job{Kind: JobKindSemanticSynthesis, TargetRevision: closedEp.RevisionID}
+	openJob := store.Job{Kind: JobKindSemanticSynthesis, TargetRevision: openEp.RevisionID}
+	if !tracker.JobReady(closedJob, cfg, nowUS) {
+		t.Fatalf("expected Closed episode JobReady=true")
 	}
-	openDelay, ok := tracker.EpisodeDelay(openEp, cfg, nowUS)
+	if tracker.JobReady(openJob, cfg, nowUS) {
+		t.Fatalf("expected Open episode JobReady=false while repo active")
+	}
+	openDelay, ok := tracker.NextIdleDelay(cfg, nowUS)
 	if !ok || openDelay < 29*time.Minute {
 		t.Fatalf("expected Open episode delay ~29m55s, got (%v, %v)", openDelay, ok)
 	}
@@ -505,7 +478,7 @@ func TestScheduler_SynthesisDispatchedBeforeImport(t *testing.T) {
 				done := job
 				done.State = "succeeded"
 				done.LeaseUntilUS = nil
-				term := EncodeTerminalAudit("succeeded", "completed", nil)
+				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
 				done.TerminalJSON = &term
 				return tx.UpsertJob(done)
 			})

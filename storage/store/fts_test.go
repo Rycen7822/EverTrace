@@ -245,9 +245,6 @@ func TestFTS5SyncCJKUnderscoreTieBreakAndInstr(t *testing.T) {
 		t.Fatalf("FTS search verification: %v", err)
 	}
 
-	if err := s.Optimize(context.Background()); err != nil {
-		t.Fatalf("Optimize: %v", err)
-	}
 	if err := s.Compact(context.Background()); err != nil {
 		t.Fatalf("Compact: %v", err)
 	}
@@ -300,23 +297,6 @@ func TestUnifiedVitalitySurvivesCopyAndCascadeVectorPurge(t *testing.T) {
 			UpdatedAtUS:       500,
 		}); err != nil {
 			return err
-		}
-		vAfterWeak, err := tx.RecordWeakHit("atom", "atom:dormant-1", 600, 3)
-		if err != nil {
-			return err
-		}
-		if vAfterWeak.State != "dormant" {
-			t.Fatalf("weak hit woke dormant memory: %+v", vAfterWeak)
-		}
-
-		for i := range 5 {
-			v, err := tx.RecordWeakHit("atom", "atom:active-1", int64(100+i), 3)
-			if err != nil {
-				return err
-			}
-			if i >= 2 && v.WeakStreak != 3 {
-				t.Fatalf("expected weak_streak capped at 3, got %d", v.WeakStreak)
-			}
 		}
 		vWoke, err := tx.RecordStrongUse("atom", "atom:dormant-1", 700, true, true)
 		if err != nil {

@@ -14,9 +14,6 @@
 </div>
 {{- if eq .Surface "inbox"}}
 {{- if .ProposalReview}}{{template "proposal_review.html" .ProposalReview}}{{end}}
-{{- range .ExtraSections}}
-<section><h3>{{.Label}}</h3><pre>{{pretty .Value}}</pre></section>
-{{- end}}
 {{- else}}
 <p>这份记录不是任务详情；没有转为其它系统操作。</p>
 {{- end}}

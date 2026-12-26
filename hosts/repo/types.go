@@ -29,7 +29,6 @@ var (
 	ErrInvalidInput         = errors.New("repo: invalid input")
 	ErrHeadChanged          = errors.New("repo: HEAD changed during git probe")
 	ErrInvalidEvidence      = errors.New("repo: probe evidence is invalid for resolution")
-	ErrInsufficientEvidence = errors.New("repo: typed evidence is insufficient")
 	ErrDomainValidation     = errors.New("repo: domain validation failed")
 	ErrStoreCorrupt         = errors.New("repo: store scope metadata is corrupt")
 	ErrInvalidRemoteLocator = errors.New("repo: remote locator is invalid or contains credentials")
@@ -101,7 +100,6 @@ type UntrackedCaptureScope string
 const (
 	UntrackedStandard           UntrackedCaptureScope = "standard"
 	UntrackedStandardAndIgnored UntrackedCaptureScope = "standard_and_ignored"
-	UntrackedIgnoredOnly        UntrackedCaptureScope = "ignored_only"
 )
 
 type WorktreeKind string
@@ -123,21 +121,6 @@ const (
 
 func (l WorktreeLifecycle) IsTerminal() bool {
 	return l == LifecycleRemoved || l == LifecyclePruned
-}
-
-func LifecycleSuccessorAllowed(current, successor WorktreeLifecycle) bool {
-	switch current {
-	case LifecycleActive, LifecycleMissing:
-		return true
-	case LifecycleRemoved:
-		return successor == LifecycleRemoved
-	case LifecyclePruned:
-		return successor == LifecyclePruned
-	case LifecycleArchived:
-		return successor == LifecycleArchived || successor == LifecycleRemoved || successor == LifecyclePruned
-	default:
-		return false
-	}
 }
 
 type GitRegistrationState string

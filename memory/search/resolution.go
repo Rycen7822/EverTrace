@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"sort"
 	"strings"
 
@@ -19,8 +18,6 @@ import (
 const (
 	searchCursorBytes  = 28
 	searchCursorHexLen = searchCursorBytes * 2
-	usageCursorBytes   = 64
-	usageCursorHexLen  = usageCursorBytes * 2
 )
 
 func CursorBindingHash(domain string, bindingBytes []byte) [32]byte {
@@ -51,49 +48,6 @@ func DecodeSearchCursor(token string) (frontier uint64, offset uint32, binding [
 	offset = binary.BigEndian.Uint32(raw[8:12])
 	copy(binding[:], raw[12:28])
 	return frontier, offset, binding, true
-}
-
-func EncodeUsageCursor(frontier uint64, revID model.RevisionID, bindingHash [32]byte) (string, error) {
-	u, err := model.ParseUUIDv7(string(revID))
-	if err != nil {
-		return "", err
-	}
-	var raw [usageCursorBytes]byte
-	binary.BigEndian.PutUint64(raw[0:8], frontier)
-	copy(raw[8:24], u[:])
-	copy(raw[24:56], bindingHash[:])
-	return hex.EncodeToString(raw[:]), nil
-}
-
-func DecodeUsageCursor(token string, expectedFrontier uint64, expectedBinding [32]byte) (model.RevisionID, bool) {
-	if len(token) != usageCursorHexLen || !isLowerHexString(token) {
-		return "", false
-	}
-	raw, err := hex.DecodeString(token)
-	if err != nil || len(raw) != usageCursorBytes {
-		return "", false
-	}
-	frontier := binary.BigEndian.Uint64(raw[0:8])
-	if frontier != expectedFrontier {
-		return "", false
-	}
-	for i := 0; i < 32; i++ {
-		if raw[24+i] != expectedBinding[i] {
-			return "", false
-		}
-	}
-	for i := 56; i < 64; i++ {
-		if raw[i] != 0 {
-			return "", false
-		}
-	}
-	u := raw[8:24]
-	uuidStr := fmt.Sprintf("%x-%x-%x-%x-%x", u[0:4], u[4:6], u[6:8], u[8:10], u[10:16])
-	rev, err := model.ParseRevisionID(uuidStr)
-	if err != nil {
-		return "", false
-	}
-	return rev, true
 }
 
 func isLowerHexString(s string) bool {

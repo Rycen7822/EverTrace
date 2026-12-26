@@ -19,7 +19,6 @@ func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
 		{"cap", NewCaptureReceiptID().String(), func(s string) error { _, e := ParseCaptureReceiptID(s); return e }},
 		{"outage", NewCaptureOutageIntervalID().String(), func(s string) error { _, e := ParseCaptureOutageIntervalID(s); return e }},
 		{"op", NewOperationID().String(), func(s string) error { _, e := ParseOperationID(s); return e }},
-		{"se", NewScopeEffectID().String(), func(s string) error { _, e := ParseScopeEffectID(s); return e }},
 		{"wb", NewWorkBindingRevisionID().String(), func(s string) error { _, e := ParseWorkBindingRevisionID(s); return e }},
 		{"puse", NewProcedureUsageID().String(), func(s string) error { _, e := ParseProcedureUsageID(s); return e }},
 		{"pneg", NewProcedureNegativeEvidenceID().String(), func(s string) error { _, e := ParseProcedureNegativeEvidenceID(s); return e }},
@@ -29,10 +28,8 @@ func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
 		{"wt", NewWorktreeID().String(), func(s string) error { _, e := ParseWorktreeID(s); return e }},
 		{"wts", NewWorktreeSnapshotID().String(), func(s string) error { _, e := ParseWorktreeSnapshotID(s); return e }},
 		{"wtt", NewWorktreeTransitionID().String(), func(s string) error { _, e := ParseWorktreeTransitionID(s); return e }},
-		{"int", NewIntegrationEventID().String(), func(s string) error { _, e := ParseIntegrationEventID(s); return e }},
 		{"recreq", NewRecoveryCaptureRequestID().String(), func(s string) error { _, e := ParseRecoveryCaptureRequestID(s); return e }},
 		{"rec", NewRecoveryBundleID().String(), func(s string) error { _, e := ParseRecoveryBundleID(s); return e }},
-		{"recapp", NewRecoveryApplicationID().String(), func(s string) error { _, e := ParseRecoveryApplicationID(s); return e }},
 		{"task", NewTaskID().String(), func(s string) error { _, e := ParseTaskID(s); return e }},
 		{"ws", NewWorkstreamID().String(), func(s string) error { _, e := ParseWorkstreamID(s); return e }},
 		{"lane", NewExecutionLaneID().String(), func(s string) error { _, e := ParseExecutionLaneID(s); return e }},
@@ -46,12 +43,10 @@ func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
 		{"proposal", NewRevisionProposalID().String(), func(s string) error { _, e := ParseRevisionProposalID(s); return e }},
 		{"coremem", NewCoreMembershipID().String(), func(s string) error { _, e := ParseCoreMembershipID(s); return e }},
 		{"art", NewWorkArtifactID().String(), func(s string) error { _, e := ParseWorkArtifactID(s); return e }},
-		{"dup", NewDuplicateGroupID().String(), func(s string) error { _, e := ParseDuplicateGroupID(s); return e }},
-		{"need", NewRecallNeedID().String(), func(s string) error { _, e := ParseRecallNeedID(s); return e }},
 		{"present", NewPresentationAttemptID().String(), func(s string) error { _, e := ParsePresentationAttemptID(s); return e }},
 	}
-	if len(prefixedUUIDs) != 33 {
-		t.Fatalf("expected 33 prefixed UUIDv7 families, got %d", len(prefixedUUIDs))
+	if len(prefixedUUIDs) != 28 {
+		t.Fatalf("expected 28 prefixed UUIDv7 families, got %d", len(prefixedUUIDs))
 	}
 	for _, tc := range prefixedUUIDs {
 		if !strings.HasPrefix(tc.val, tc.family+":") {
@@ -125,7 +120,6 @@ func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
 	for _, nonPub := range []string{
 		NewProcedureUsageID().String(),
 		NewProcedureNegativeEvidenceID().String(),
-		NewRecallNeedID().String(),
 		NewPresentationAttemptID().String(),
 	} {
 		if _, err := ParseAnyPublicID(nonPub); !errors.Is(err, ErrUnknownIDFamily) {
@@ -160,22 +154,6 @@ func TestCompositeReferences(t *testing.T) {
 	}
 	if !ValidTargetReference(candStr) {
 		t.Fatal("expected candidate ref accepted by ValidTargetReference")
-	}
-
-	obs2 := SourceObservationIDFromDigest([32]byte{2})
-	srcTarget := SemanticJobTarget{FirstObservationID: obs, LastObservationID: obs2}
-	encoded, err := srcTarget.Encode()
-	if err != nil || encoded != "source:v1:"+obs.String()+"/"+obs2.String() {
-		t.Fatalf("Encode = (%q, %v)", encoded, err)
-	}
-	parsed, err := ParseSemanticJobTarget(encoded)
-	if err != nil || parsed != srcTarget {
-		t.Fatalf("ParseSemanticJobTarget = (%+v, %v)", parsed, err)
-	}
-	rev := NewRevisionID()
-	epParsed, err := ParseSemanticJobTarget(rev.String())
-	if err != nil || epParsed.EpisodeRevision == nil || *epParsed.EpisodeRevision != rev {
-		t.Fatalf("episode target parse = (%+v, %v)", epParsed, err)
 	}
 }
 
@@ -272,7 +250,7 @@ func TestErrorCodesScopeTrustMcpAndTimestamps(t *testing.T) {
 
 func TestConstraintKleene3ValuedAndLLMSanitizer(t *testing.T) {
 	empty := ConstraintState{}
-	if got := ConstraintExists(FieldPhaseKind).Evaluate(empty, nil); got != TruthUnknown || got.AllowsEnforcement() {
+	if got := ConstraintExists(FieldPhaseKind).Evaluate(empty, nil); got != TruthUnknown {
 		t.Fatalf("Exists(missing) = %v, want TruthUnknown", got)
 	}
 	if TruthFalse.And(TruthUnknown) != TruthFalse {
@@ -296,10 +274,10 @@ func TestConstraintKleene3ValuedAndLLMSanitizer(t *testing.T) {
 	}}
 	expr := ConstraintAll(
 		ConstraintEq(FieldRevisionActive, BoolValue(true)),
-		ConstraintTransitioned(FieldVerifierState, TextValue("failed"), TextValue("passed")),
+		ConstraintExpr{Op: OpTransitioned, Field: FieldVerifierState, From: TextValue("failed"), To: TextValue("passed")},
 		ConstraintExists(FieldPhaseKind),
 	)
-	if got := expr.Evaluate(cur, &prev); got != TruthTrue || !got.AllowsEnforcement() {
+	if got := expr.Evaluate(cur, &prev); got != TruthTrue {
 		t.Fatalf("expected TruthTrue, got %v", got)
 	}
 
@@ -434,43 +412,6 @@ func TestProcedureFSMUsageAndProposalUserImmunity(t *testing.T) {
 	evHoldMissingResume.ResumeState = &fromProb
 	if err := evHoldMissingResume.Validate(); err != nil {
 		t.Fatalf("valid review_hold failed: %v", err)
-	}
-
-	usage := ProcedureUsageRevision{
-		ProcedureUsageID:          NewProcedureUsageID(),
-		UsageRevisionID:           NewRevisionID(),
-		RevisionGeneration:        1,
-		ProcedureRevisionID:       procRevID,
-		TaskID:                    NewTaskID(),
-		WorkstreamID:              NewWorkstreamID(),
-		ExposureEpisodeRevisionID: NewRevisionID(),
-		DecisionBoundaryRef:       "boundary:1",
-		RouteDecision:             RouteDecisionDefer,
-		Stage:                     UsageStageClaimed,
-		CorrelationState:          ProcCorrelationResolved,
-		Eligible:                  ProcTruthTrue,
-		ActionAligned:             ProcTruthUnknown,
-		VerifierAligned:           ProcTruthUnknown,
-		OutcomeSupported:          ProcTruthUnknown,
-		LocalContext:              ProcedureLocalContext{Phase: UsagePhaseAtEntry},
-		SourceWatermark:           1,
-		EvidenceRefs:              codec.NonNilSlice[string]{"obs:1"},
-		CreatedAtUS:               100,
-	}
-	if usage.Validate() == nil {
-		t.Fatal("Defer past Returned must fail")
-	}
-	usage.Stage = UsageStageReturned
-	if err := usage.Validate(); err != nil {
-		t.Fatalf("Defer at Returned should pass: %v", err)
-	}
-
-	if _, ok := ClassifyConfirmedHarmFromFailures([]*ResultFailure{{Kind: ResultFailureParser, Code: string(ParserFailureMetricParseFailed)}}); ok {
-		t.Fatal("parser failure must not trigger ConfirmedHarm")
-	}
-	fact, ok := ClassifyConfirmedHarmFromFailures([]*ResultFailure{{Kind: ResultFailureVerifier, Code: string(VerifierFailureDeterministicReparseMismatch)}})
-	if !ok || DeriveNegativeClassification(fact, false, false).Level != ProcNegativeConfirmedHarm {
-		t.Fatal("DeterministicReparseMismatch must classify as ConfirmedHarm")
 	}
 
 	repo := NewRepositoryID()
@@ -679,7 +620,7 @@ func TestSuppressionKeyDeepCloneConstraintOrderAndQuotaIsZero(t *testing.T) {
 		)),
 		FutureCueLifecycleExprs: &FutureCueLifecycleExprs{
 			SuppressExpr: ConstraintExists(FieldPhase),
-			ResolveExpr:  ConstraintChanged(FieldVerifierState),
+			ResolveExpr:  ConstraintExpr{Op: OpChanged, Field: FieldVerifierState},
 		},
 		ValidityInterval: ValidityInterval{ValidFromUS: 10, ValidUntilUS: &until},
 		EvidenceRefs:     codec.NonNilSlice[string]{"obs:1"},
@@ -758,11 +699,14 @@ func TestSuppressionKeyDeepCloneConstraintOrderAndQuotaIsZero(t *testing.T) {
 	}
 	expr := ConstraintAll(
 		ConstraintEq(FieldVerifierState, TextValue("passed")),
-		ConstraintNot(ConstraintAny(
-			ConstraintExists(FieldAgentKind),
-			ConstraintChanged(FieldVerifierState),
-			ConstraintTransitioned(FieldPhaseKind, TextValue("plan"), TextValue("verify")),
-		)),
+		ConstraintNot(ConstraintExpr{
+			Op: OpAny,
+			Terms: []ConstraintExpr{
+				ConstraintExists(FieldAgentKind),
+				{Op: OpChanged, Field: FieldVerifierState},
+				{Op: OpTransitioned, Field: FieldPhaseKind, From: TextValue("plan"), To: TextValue("verify")},
+			},
+		}),
 	)
 	gotFields := expr.ReferencedFields()
 	wantFields := []ConstraintField{FieldAgentKind, FieldPhaseKind, FieldVerifierState}

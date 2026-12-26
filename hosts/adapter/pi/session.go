@@ -44,13 +44,6 @@ type SessionHeader struct {
 	ParentSession *string `json:"parentSession,omitempty"`
 }
 
-func (h SessionHeader) EffectiveVersion() uint32 {
-	if h.Version == nil {
-		return 1
-	}
-	return *h.Version
-}
-
 func ValidSessionID(value string) bool {
 	n := len(value)
 	if n == 0 || n > MaxSessionIDBytes {
@@ -675,45 +668,6 @@ func ExtractEntryID(line []byte) (string, bool) {
 	return entryID, true
 }
 
-func RecordSourceTimestamp(line []byte) (wire.ParsedSourceTime, bool) {
-	if len(line) == 0 {
-		return wire.ParsedSourceTime{}, false
-	}
-	var (
-		hasRootTS bool
-		rootTS    string
-		hasMsgTS  bool
-		msgTS     int64
-	)
-	err := jsonscan.ScanRootFieldsStrict(line, func(key jsonscan.RawStr, val []byte) error {
-		switch {
-		case rawKeyEquals(line, key, "timestamp"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				hasRootTS = true
-				rootTS = s
-			} else {
-				hasRootTS = false
-				rootTS = ""
-			}
-		case rawKeyEquals(line, key, "message"):
-			msgTS, hasMsgTS = extractMessageEpochMillis(val)
-		}
-		return nil
-	})
-	if err != nil {
-		return wire.ParsedSourceTime{}, false
-	}
-	if hasRootTS {
-		if parsed, ok := wire.ParseSourceTime(rootTS); ok {
-			return parsed, true
-		}
-	}
-	if hasMsgTS {
-		return wire.ParseEpochMillis(msgTS)
-	}
-	return wire.ParsedSourceTime{}, false
-}
-
 func (*Adapter) ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 	return ClassifyRecord(line)
 }
@@ -1086,29 +1040,6 @@ func classifyPiAssistantContent(hasContent bool, content piContentSummary) adapt
 		Unsupported:       true,
 		UnsupportedReason: adapter.UnsupportedUnknownRecordType,
 	}
-}
-
-func extractMessageEpochMillis(val []byte) (int64, bool) {
-	var (
-		found bool
-		ts    int64
-	)
-	err := jsonscan.ScanRootFieldsStrict(val, func(key jsonscan.RawStr, fieldVal []byte) error {
-		if rawKeyEquals(val, key, "timestamp") {
-			if n, ok := jsonscan.ParseLenientInt64(fieldVal); ok {
-				found = true
-				ts = n
-			} else {
-				found = false
-				ts = 0
-			}
-		}
-		return nil
-	})
-	if err != nil || !found {
-		return 0, false
-	}
-	return ts, true
 }
 
 func rawKeyEquals(data []byte, key jsonscan.RawStr, target string) bool {

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash"
-	"math/big"
 	"slices"
 	"strings"
 )
@@ -41,31 +40,6 @@ func (v Int128) Bytes() [16]byte {
 	binary.BigEndian.PutUint64(out[0:8], uint64(v.Hi))
 	binary.BigEndian.PutUint64(out[8:16], v.Lo)
 	return out
-}
-
-var (
-	minInt128Big = new(big.Int).Neg(new(big.Int).Lsh(big.NewInt(1), 127))
-	maxInt128Big = new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 127), big.NewInt(1))
-	twoPow128Big = new(big.Int).Lsh(big.NewInt(1), 128)
-)
-
-func ParseInt128(s string) (Int128, error) {
-	if s == "" {
-		return Int128{}, ErrInvalidValue
-	}
-	n, ok := new(big.Int).SetString(s, 10)
-	if !ok || n.Cmp(minInt128Big) < 0 || n.Cmp(maxInt128Big) > 0 {
-		return Int128{}, ErrInvalidValue
-	}
-	if n.Sign() < 0 {
-		n.Add(n, twoPow128Big)
-	}
-	var buf [16]byte
-	n.FillBytes(buf[:])
-	return Int128{
-		Hi: int64(binary.BigEndian.Uint64(buf[0:8])),
-		Lo: binary.BigEndian.Uint64(buf[8:16]),
-	}, nil
 }
 
 type ValueKind uint8

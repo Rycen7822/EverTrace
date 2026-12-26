@@ -9,7 +9,6 @@ type activeRepoProcedure struct {
 	Revision         model.ProcedureRevision
 	PublicationState model.ProcedurePublicationState
 	Seq              int64
-	Usage            *ProcedureUsageSummary
 }
 
 type sourceRecordInfo struct {

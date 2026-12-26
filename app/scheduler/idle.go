@@ -221,43 +221,6 @@ func (t *IdleTracker) RefreshFromReader(rx *store.ReadTx) error {
 	return nil
 }
 
-func (t *IdleTracker) RecordActivity(repoID, wtID, episodeID string, recordedAtUS int64) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if repoID != "" || wtID != "" {
-		updateMax(t.scoped, scopePair{repoID: repoID, wtID: wtID}, recordedAtUS)
-	}
-	if repoID != "" {
-		updateMax(t.repositories, repoID, recordedAtUS)
-	}
-	if wtID != "" {
-		updateMax(t.worktrees, wtID, recordedAtUS)
-	}
-	if episodeID != "" {
-		updateMax(t.local, episodeID, recordedAtUS)
-	}
-}
-
-func (t *IdleTracker) RegisterEpisode(info EpisodeIdleInfo) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.episodesByID[info.EpisodeID] = info
-	t.episodesByRv[info.RevisionID] = info
-}
-
-func (t *IdleTracker) EpisodeDelay(ep EpisodeIdleInfo, cfg config.DreamingConfig, nowUS int64) (time.Duration, bool) {
-	if !cfg.IdleEnabled {
-		return 0, false
-	}
-	if ep.LifecycleStatus == model.EpisodeClosed {
-		return 0, true
-	}
-
-	t.mu.RLock()
-	defer t.mu.RUnlock()
-	return t.episodeDelayLocked(ep, cfg, nowUS)
-}
-
 func (t *IdleTracker) episodeDelayLocked(ep EpisodeIdleInfo, cfg config.DreamingConfig, nowUS int64) (time.Duration, bool) {
 	if !cfg.IdleEnabled {
 		return 0, false

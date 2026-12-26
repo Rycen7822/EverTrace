@@ -76,7 +76,7 @@ func HasManagedExtensionMarker(data []byte) bool {
 	return firstLine == ManagedExtensionMarker
 }
 
-func ExtensionSHA256(data []byte) string {
+func extensionSHA256(data []byte) string {
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -101,8 +101,8 @@ func ParseManagedExtension(data []byte) (ManagedExtensionMetadata, error) {
 	if err != nil {
 		return ManagedExtensionMetadata{}, ErrInvalidExtension
 	}
-	actualHash := ExtensionSHA256(data)
-	if actualHash != ExtensionSHA256(expected) || !bytes.Equal(data, expected) {
+	actualHash := extensionSHA256(data)
+	if actualHash != extensionSHA256(expected) || !bytes.Equal(data, expected) {
 		return ManagedExtensionMetadata{}, ErrInvalidExtension
 	}
 	return ManagedExtensionMetadata{

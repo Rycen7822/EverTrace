@@ -419,13 +419,6 @@ func TestOpenWorkEpisodeNonLeakageAndFailClosedGuards(t *testing.T) {
 	closedEp := makeSearchDoc("ep-closed", "work_episode", "finished episode secret topic", nil, nil)
 	closedEp.Lifecycle = strPtr("terminal")
 
-	if err := ValidateSearchDoc(openEp, false); err == nil {
-		t.Fatalf("non-canonical open work_episode must fail ValidateSearchDoc")
-	}
-	if err := ValidateSearchDoc(closedEp, false); err != nil {
-		t.Fatalf("terminal work_episode should pass ValidateSearchDoc: %v", err)
-	}
-
 	err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		if _, err := tx.UpsertSearchDoc(openEp); err != nil {
 			return err

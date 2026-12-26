@@ -268,18 +268,16 @@ func (s *RecoveryBarrierService) EvaluateAndCapture(
 	var rawItems []rawCaptureItem
 	if gitBefore.HasTrackedDiff && len(gitBefore.TrackedDiff) > 0 {
 		rawItems = append(rawItems, rawCaptureItem{
-			itemRef:  "git:tracked_diff",
-			kind:     ItemTrackedDiff,
-			bytes:    gitBefore.TrackedDiff,
-			critical: true,
+			itemRef: "git:tracked_diff",
+			kind:    ItemTrackedDiff,
+			bytes:   gitBefore.TrackedDiff,
 		})
 	}
 	if gitBefore.HasIndexDiff && len(gitBefore.IndexDiff) > 0 {
 		rawItems = append(rawItems, rawCaptureItem{
-			itemRef:  "git:index_diff",
-			kind:     ItemIndexDiff,
-			bytes:    gitBefore.IndexDiff,
-			critical: true,
+			itemRef: "git:index_diff",
+			kind:    ItemIndexDiff,
+			bytes:   gitBefore.IndexDiff,
 		})
 	}
 	var trackedBytes int64

@@ -338,9 +338,6 @@ func TestInventoryFiniteAssetPlanExclusionsFailClosedAndBudget(t *testing.T) {
 			}
 		}
 	}
-	if !IsEvertracePluginDir(filepath.Join(plugins, "evertrace", "rules", "AGENTS.md"), cfg) {
-		t.Fatal("expected IsEvertracePluginDir true")
-	}
 	if plan.PluginDirScopes[filepath.Join(sub, "shared", "enabled_p")] != "enabled_p" {
 		t.Fatalf("expected enabled_p in PluginDirScopes, got %+v", plan.PluginDirScopes)
 	}

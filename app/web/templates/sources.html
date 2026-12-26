@@ -27,12 +27,7 @@
 {{- end}}
 </button>
 {{- end}}
-{{- range .Unavailable}}
-<div class="reading-note"><strong>{{.State}}</strong>
-{{- range .References}}<p>{{.}}</p>{{end}}
-</div>
-{{- end}}
-{{- if and (eq .Status "ready") (eq (len .Items) 0) (eq (len .Unavailable) 0)}}
+{{- if and (eq .Status "ready") (eq (len .Items) 0)}}
 <p class="muted">本页没有可列出的直接关联。</p>
 {{- end}}
 <div class="chunk-controls">

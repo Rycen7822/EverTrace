@@ -210,19 +210,6 @@ func TestModelRowMappersDisplayNameProcedureSummariesAndFTSTieBreak(t *testing.T
 			t.Fatalf("RepositoryDisplayName(blocked) = %q, want nil", *dn)
 		}
 
-		sums, err := LoadProcedureUsageSummaries(rx, []string{"prev:1", "prev:2"})
-		if err != nil {
-			return err
-		}
-		s1 := sums["prev:1"]
-		if s1 == nil || s1.PublicationState == nil || *s1.PublicationState != "active_full" {
-			t.Fatalf("unexpected prev:1 summary: %+v", s1)
-		}
-		s2 := sums["prev:2"]
-		if s2 == nil || s2.PublicationState == nil || *s2.PublicationState != "active_probationary" {
-			t.Fatalf("unexpected prev:2 fallback summary: %+v", s2)
-		}
-
 		matchExpr, ok := BuildMatchQuery("alpha beta")
 		if !ok {
 			t.Fatalf("BuildMatchQuery failed")

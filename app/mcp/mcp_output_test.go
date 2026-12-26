@@ -182,10 +182,6 @@ func TestBoundResultCompactsProcedureCardBeforeDroppingAndAckExtraction(t *testi
 	if !slices.Contains(env.NextRefs, revID.String()) {
 		t.Fatalf("expected procedure revision ref in next_refs, got %v", env.NextRefs)
 	}
-	ack := ExtractProcedureDeliveryAck(model.McpActionSearch, env)
-	if ack == nil || len(ack.RevisionIDs) != 1 || ack.RevisionIDs[0] != revID {
-		t.Fatalf("expected ProcedureDeliveryAck for surviving tracked card, got %+v", ack)
-	}
 
 	trackedRev := model.NewRevisionID()
 	untrackedRev := model.NewRevisionID()
@@ -203,9 +199,6 @@ func TestBoundResultCompactsProcedureCardBeforeDroppingAndAckExtraction(t *testi
 	}
 	if !slices.Contains(envZero.NextRefs, trackedRev.String()) {
 		t.Fatalf("expected dropped tracked card ref in next_refs, got %v", envZero.NextRefs)
-	}
-	if ack := ExtractProcedureDeliveryAck(model.McpActionSearch, envZero); ack != nil {
-		t.Fatalf("expected nil ProcedureDeliveryAck when no tracked card survives, got %+v", ack)
 	}
 }
 

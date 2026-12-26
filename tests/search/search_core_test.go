@@ -266,7 +266,7 @@ func TestZeroHitOnlyDormantFallbackAndStrongGetWake(t *testing.T) {
 		DeviceKey:        h.key,
 		Vitality:         &testVitalityAdapter{eng: h.forg},
 		VitalityRecorder: &testVitalityAdapter{eng: h.forg},
-		Authorizer:       &search.DefaultReadAuthorizer{Authority: h.auth},
+		Authorizer:       &search.DefaultReadAuthorizer{LiveTrustEval: h.auth.EvaluateTrust},
 		Clock:            h.clk,
 	}
 
@@ -352,7 +352,7 @@ func TestHistoryFileCodeEvolutionChain(t *testing.T) {
 		Store:      h.st,
 		Config:     &cfg,
 		DeviceKey:  h.key,
-		Authorizer: &search.DefaultReadAuthorizer{Authority: h.auth},
+		Authorizer: &search.DefaultReadAuthorizer{LiveTrustEval: h.auth.EvaluateTrust},
 		Clock:      h.clk,
 	}
 

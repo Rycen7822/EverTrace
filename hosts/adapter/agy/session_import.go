@@ -3,7 +3,6 @@ package agy
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 
 	"evertrace/core/security"
@@ -16,17 +15,6 @@ var (
 	ErrInvalidSessionMetadata = errors.New("agy: invalid session metadata")
 	ErrWalkBudgetExceeded     = errors.New("agy: directory walk budget exceeded")
 )
-
-type NamespaceWitness struct {
-	RootSession        string
-	Thread             string
-	Rollout            string
-	TranscriptPath     string
-	FilesystemDevice   uint64
-	FilesystemInode    uint64
-	ObservedFileLength uint64
-	MetadataLength     uint64
-}
 
 // AGY hooks report transcript_full.jsonl while EverTrace imports transcript.jsonl;
 // RelPath canonicalizes to transcript.jsonl and WitnessRelPath preserves the hook path.
@@ -53,38 +41,6 @@ func CanonicalizeTranscript(absPath string) (adapter.TranscriptLocator, error) {
 		WitnessRelPath: witnessRel,
 		SessionID:      sessionID,
 	}, nil
-}
-
-func NamespaceFromTranscript(
-	sessionID, agentID, transcriptPath string,
-	device, inode, fileLength uint64,
-) (NamespaceWitness, error) {
-	if transcriptPath == "" || fileLength <= 1 {
-		return NamespaceWitness{}, ErrInvalidSessionMetadata
-	}
-	loc, err := CanonicalizeTranscript(transcriptPath)
-	if err != nil {
-		return NamespaceWitness{}, ErrInvalidSessionMetadata
-	}
-	if loc.SessionID != sessionID || (agentID != "" && agentID != loc.SessionID) {
-		return NamespaceWitness{}, ErrInvalidSessionMetadata
-	}
-	return NamespaceWitness{
-		RootSession:        sessionID,
-		Thread:             loc.SessionID,
-		Rollout:            loc.SessionID,
-		TranscriptPath:     transcriptPath,
-		FilesystemDevice:   device,
-		FilesystemInode:    inode,
-		ObservedFileLength: fileLength,
-		MetadataLength:     1,
-	}, nil
-}
-
-// RecordIdentityForRange formats the canonical byte-range record identity used
-// for AGY transcript records so append-only step_index rewinds never collide.
-func RecordIdentityForRange(start, end int64) string {
-	return fmt.Sprintf("bytes:%d-%d", start, end)
 }
 
 func (a *Adapter) WalkPage(

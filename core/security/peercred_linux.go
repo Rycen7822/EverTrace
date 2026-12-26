@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -15,10 +14,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const (
-	maxProcReadBytes = 128 * 1024
-	maxProcArguments = 128
-)
+const maxProcReadBytes = 128 * 1024
 
 var (
 	ErrPeerCredFailed   = errors.New("security: failed to read UDS SO_PEERCRED")
@@ -31,16 +27,6 @@ type PeerCred struct {
 	PID int32
 	UID uint32
 	GID uint32
-}
-
-type PeerIdentity struct {
-	Cred       PeerCred
-	PPID       int32
-	StartTime  uint64
-	Exe        FileIdentity
-	ExePath    string
-	Namespaces [3]string
-	Cmdline    []string
 }
 
 type ProcessInfo struct {
@@ -83,98 +69,6 @@ func ReadPeerCred(conn *net.UnixConn) (PeerCred, error) {
 		UID: ucred.Uid,
 		GID: ucred.Gid,
 	}, nil
-}
-
-func inspectVerifiedPeer(conn *net.UnixConn, expectedUID uint32) (PeerCred, *ProcessInfo, *ProcessInfo, error) {
-	cred, err := ReadPeerCred(conn)
-	if err != nil {
-		return PeerCred{}, nil, nil, err
-	}
-	if cred.PID <= 0 || cred.UID != expectedUID {
-		return PeerCred{}, nil, nil, ErrPeerUnauthorized
-	}
-	selfProc, err := InspectProcess(int32(os.Getpid()))
-	if err != nil {
-		return PeerCred{}, nil, nil, err
-	}
-	peerProc, err := InspectProcess(cred.PID)
-	if err != nil {
-		_ = selfProc.Close()
-		return PeerCred{}, nil, nil, err
-	}
-	if peerProc.uid != cred.UID || peerProc.gid != cred.GID || peerProc.namespaces != selfProc.namespaces {
-		_ = peerProc.Close()
-		_ = selfProc.Close()
-		return PeerCred{}, nil, nil, ErrPeerUnauthorized
-	}
-	return cred, selfProc, peerProc, nil
-}
-
-func (p *ProcessInfo) toPeerIdentity(cred PeerCred, cmdline []string) PeerIdentity {
-	return PeerIdentity{
-		Cred:       cred,
-		PPID:       p.ppid,
-		StartTime:  p.startTime,
-		Exe:        p.exe,
-		ExePath:    p.exePath,
-		Namespaces: p.namespaces,
-		Cmdline:    cmdline,
-	}
-}
-
-func VerifyPeerCred(conn *net.UnixConn, expectedUID uint32) (PeerIdentity, error) {
-	cred, selfProc, peerProc, err := inspectVerifiedPeer(conn, expectedUID)
-	if err != nil {
-		return PeerIdentity{}, err
-	}
-	defer selfProc.Close()
-	defer peerProc.Close()
-
-	cmdline, err := peerProc.ReadCmdline()
-	if err != nil {
-		return PeerIdentity{}, err
-	}
-	if err := peerProc.Revalidate(); err != nil {
-		return PeerIdentity{}, err
-	}
-	return peerProc.toPeerIdentity(cred, cmdline), nil
-}
-
-func InspectPeerAndParent(conn *net.UnixConn, expectedUID uint32) (PeerIdentity, PeerIdentity, error) {
-	cred, selfProc, childProc, err := inspectVerifiedPeer(conn, expectedUID)
-	if err != nil {
-		return PeerIdentity{}, PeerIdentity{}, err
-	}
-	defer selfProc.Close()
-	defer childProc.Close()
-
-	parentProc, err := childProc.InspectParent()
-	if err != nil {
-		return PeerIdentity{}, PeerIdentity{}, err
-	}
-	defer parentProc.Close()
-
-	if parentProc.uid != childProc.uid || parentProc.gid != childProc.gid ||
-		parentProc.namespaces != selfProc.namespaces {
-		return PeerIdentity{}, PeerIdentity{}, ErrPeerUnauthorized
-	}
-
-	childCmdline, err := childProc.ReadCmdline()
-	if err != nil {
-		return PeerIdentity{}, PeerIdentity{}, err
-	}
-	parentCmdline, err := parentProc.ReadCmdline()
-	if err != nil {
-		return PeerIdentity{}, PeerIdentity{}, err
-	}
-	if err := childProc.Revalidate(); err != nil {
-		return PeerIdentity{}, PeerIdentity{}, err
-	}
-	if err := parentProc.Revalidate(); err != nil {
-		return PeerIdentity{}, PeerIdentity{}, err
-	}
-	parentCred := PeerCred{PID: parentProc.pid, UID: parentProc.uid, GID: parentProc.gid}
-	return childProc.toPeerIdentity(cred, childCmdline), parentProc.toPeerIdentity(parentCred, parentCmdline), nil
 }
 
 func InspectProcess(pid int32) (*ProcessInfo, error) {
@@ -253,43 +147,8 @@ func InspectProcess(pid int32) (*ProcessInfo, error) {
 	}, nil
 }
 
-func (p *ProcessInfo) PID() int32            { return p.pid }
-func (p *ProcessInfo) PPID() int32           { return p.ppid }
 func (p *ProcessInfo) UID() uint32           { return p.uid }
-func (p *ProcessInfo) GID() uint32           { return p.gid }
-func (p *ProcessInfo) StartTime() uint64     { return p.startTime }
-func (p *ProcessInfo) Exe() FileIdentity     { return p.exe }
-func (p *ProcessInfo) ExePath() string       { return p.exePath }
 func (p *ProcessInfo) Namespaces() [3]string { return p.namespaces }
-
-func (p *ProcessInfo) InspectParent() (*ProcessInfo, error) {
-	if p.closed || p.ppid <= 0 {
-		return nil, ErrProcInspect
-	}
-	return InspectProcess(p.ppid)
-}
-
-func (p *ProcessInfo) ReadCmdline() ([]string, error) {
-	if p.closed {
-		return nil, ErrClosed
-	}
-	raw, err := readProcFileAt(p.dirFD, "cmdline", maxProcReadBytes)
-	if err != nil {
-		return nil, ErrProcInspect
-	}
-	return ParseProcCmdline(raw)
-}
-
-func (p *ProcessInfo) ReadEnviron() ([]byte, error) {
-	if p.closed {
-		return nil, ErrClosed
-	}
-	raw, err := readProcFileAt(p.dirFD, "environ", maxProcReadBytes)
-	if err != nil {
-		return nil, ErrProcInspect
-	}
-	return raw, nil
-}
 
 func (p *ProcessInfo) ReadCwd() (string, error) {
 	if p.closed {
@@ -379,52 +238,6 @@ func ParseProcStat(raw []byte) (int32, uint64, error) {
 		return 0, 0, ErrProcInspect
 	}
 	return int32(ppid64), startTime, nil
-}
-
-func ParseProcCmdline(raw []byte) ([]string, error) {
-	if len(raw) == 0 || raw[len(raw)-1] != 0 {
-		return nil, ErrProcInspect
-	}
-	parts := bytes.Split(raw[:len(raw)-1], []byte{0})
-	if len(parts) > maxProcArguments {
-		return nil, ErrProcInspect
-	}
-	args := make([]string, len(parts))
-	for i, part := range parts {
-		if !utf8.Valid(part) {
-			return nil, ErrProcInspect
-		}
-		args[i] = string(part)
-	}
-	return args, nil
-}
-
-// LookupEnvValue extracts a unique UTF-8 value for key (without '=') from NUL-separated
-// /proc/<pid>/environ bytes. Duplicate entries or invalid UTF-8 fail closed with an error.
-func LookupEnvValue(environ []byte, key string) (string, bool, error) {
-	if key == "" || strings.IndexByte(key, '=') >= 0 || strings.IndexByte(key, 0) >= 0 {
-		return "", false, ErrProcInspect
-	}
-	prefix := []byte(key + "=")
-	var (
-		found bool
-		val   string
-	)
-	for _, entry := range bytes.Split(environ, []byte{0}) {
-		if !bytes.HasPrefix(entry, prefix) {
-			continue
-		}
-		if found {
-			return "", false, ErrProcInspect
-		}
-		rawVal := entry[len(prefix):]
-		if !utf8.Valid(rawVal) {
-			return "", false, ErrProcInspect
-		}
-		found = true
-		val = string(rawVal)
-	}
-	return val, found, nil
 }
 
 func readProcFileAt(dirFD int, name string, maxBytes int) ([]byte, error) {

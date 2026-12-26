@@ -282,7 +282,7 @@ func TestRunOnce_RetriesFailedTransientNonSynthesisLLMJobs(t *testing.T) {
 			if afterFail.State != "failed" {
 				t.Fatalf("expected state=failed after transient failure, got %q", afterFail.State)
 			}
-			audit, ok := DecodeTerminalAudit(afterFail.TerminalJSON)
+			audit, ok := store.DecodeTerminalAudit(afterFail.TerminalJSON)
 			if !ok || audit.Reason != "source_unavailable" {
 				t.Fatalf("expected failed/source_unavailable, got raw=%v audit=%+v", afterFail.TerminalJSON, audit)
 			}
@@ -356,8 +356,8 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 	pastBackoff := nowUS - 1_000_000
 	futureBackoff := nowUS + 15_000_000
 
-	termTransient := EncodeTerminalAudit("failed", "source_unavailable", nil)
-	termUnsupported := EncodeTerminalAudit("failed", "unsupported", nil)
+	termTransient := store.EncodeTerminalAudit("failed", "source_unavailable", nil)
+	termUnsupported := store.EncodeTerminalAudit("failed", "unsupported", nil)
 
 	makeFailed := func(kind, idem, target string, gen, attempt int64, hash [32]byte, mid *string, backoff *int64, term string) store.Job {
 		j := makeQueuedJob(kind, idem, target, 2, 1, gen, hash, mid, `{"max_wall_time_ms":60000}`)

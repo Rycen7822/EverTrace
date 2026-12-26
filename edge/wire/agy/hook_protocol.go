@@ -616,16 +616,6 @@ func (p *TopLevelEventProbe) RenderFallbackOutput(recoveryActive bool, oversized
 	return renderFallbackOutputForEvent(recoveryActive, eventName, oversized)
 }
 
-func DetectEventNameReader(r io.Reader, maxBytes int64, oversized bool) (string, bool) {
-	var probe TopLevelEventProbe
-	jsonscan.ScanTopLevelObjectStream(r, maxBytes, probe.ConsumeField)
-	return probe.EventName(oversized)
-}
-
-func DetectEventName(data []byte, oversized bool) (string, bool) {
-	return DetectEventNameReader(bytes.NewReader(data), 0, oversized)
-}
-
 func canonicalEventName(name string) string {
 	switch name {
 	case "PreToolUse", "PostToolUse", "SessionStart", "PreInvocation", "PostInvocation", "Stop":
@@ -655,10 +645,6 @@ type PreToolUseOutput struct {
 	Decision  PreToolUseDecision `json:"decision"`
 	Reason    string             `json:"reason,omitempty"`
 	Overwrite map[string]any     `json:"overwrite,omitempty"`
-}
-
-func AllowOutput() PreToolUseOutput {
-	return PreToolUseOutput{Decision: DecisionAllow}
 }
 
 func DenyOutput(reason string) PreToolUseOutput {
@@ -715,49 +701,17 @@ func RenderStopOutput() []byte {
 	return []byte(`{"decision":""}`)
 }
 
-func RenderPreInvocationOutput(systemMessage string) ([]byte, error) {
-	if systemMessage == "" {
-		return RenderEmptyOutput(), nil
-	}
-	payload := map[string]any{
-		"injectSteps": []map[string]any{
-			{
-				"systemMessage": map[string]string{
-					"systemMessage": systemMessage,
-				},
-			},
-		},
-	}
-	out, err := jsonscan.MarshalCompactNoEscape(payload)
-	if err != nil {
-		return nil, ErrInvalidJSON
-	}
-	return out, nil
-}
-
-func RenderFallbackOutputReader(
-	recoveryActive bool,
-	r io.Reader,
-	maxBytes int64,
-	oversized bool,
-) ([]byte, bool) {
-	eventName, ok := DetectEventNameReader(r, maxBytes, oversized)
-	if !ok {
-		return nil, false
-	}
-	return renderFallbackOutputForEvent(recoveryActive, eventName, oversized)
-}
-
 func RenderFallbackOutput(recoveryActive bool, data []byte, oversized bool) ([]byte, bool) {
-	return RenderFallbackOutputReader(recoveryActive, bytes.NewReader(data), 0, oversized)
+	var probe TopLevelEventProbe
+	jsonscan.ScanTopLevelObjectStream(bytes.NewReader(data), 0, probe.ConsumeField)
+	return probe.RenderFallbackOutput(recoveryActive, oversized)
 }
 
 func renderFallbackOutputForEvent(recoveryActive bool, eventName string, oversized bool) ([]byte, bool) {
 	switch eventName {
 	case "PreToolUse":
 		if !recoveryActive {
-			out, _ := AllowOutput().ToJSON()
-			return out, true
+			return []byte(`{"decision":"allow"}`), true
 		}
 		reason := InvalidPreToolUseDenyReason
 		if oversized {

@@ -180,42 +180,6 @@ func NewService(st *store.Store, client llm.SemanticClient, opts Options) *Servi
 	}
 }
 
-type ProcedureUsageSummary struct {
-	PublicationState     *string
-	RoutedCount          uint32
-	ExecutedCount        uint32
-	PositiveCount        uint32
-	NegativePendingCount uint32
-	NegativeUpheldCount  uint32
-	IneffectiveCount     uint32
-	HarmfulCount         uint32
-	QuarantinedContexts  uint32
-	LatestNegativeSeq    int64
-}
-
-func (s ProcedureUsageSummary) HasActiveNegativeSignal() bool {
-	return s.NegativePendingCount > 0 || s.NegativeUpheldCount > 0 || s.QuarantinedContexts > 0
-}
-
-func (s ProcedureUsageSummary) ToLLMFeedback() *llm.ProcedureUsageFeedback {
-	var pub *string
-	if s.PublicationState != nil {
-		v := *s.PublicationState
-		pub = &v
-	}
-	return &llm.ProcedureUsageFeedback{
-		PublicationState:     pub,
-		RoutedCount:          s.RoutedCount,
-		ExecutedCount:        s.ExecutedCount,
-		PositiveCount:        s.PositiveCount,
-		NegativePendingCount: s.NegativePendingCount,
-		NegativeUpheldCount:  s.NegativeUpheldCount,
-		IneffectiveCount:     s.IneffectiveCount,
-		HarmfulCount:         s.HarmfulCount,
-		QuarantinedContexts:  s.QuarantinedContexts,
-	}
-}
-
 func resolveWallTimeMs(cfg config.Config, override time.Duration) (uint64, error) {
 	dur := override
 	if dur <= 0 {

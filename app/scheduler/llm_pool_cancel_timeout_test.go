@@ -971,7 +971,7 @@ func TestLLMPool_MidHTTPDeadlineExceededReleasesLeaseWithBackoff(t *testing.T) {
 			if live.LeaseUntilUS != nil {
 				t.Fatalf("BUG-055 REGRESSION (%s): expected lease_until_us=nil after timeout, got %d", kind, *live.LeaseUntilUS)
 			}
-			audit, ok := DecodeTerminalAudit(live.TerminalJSON)
+			audit, ok := store.DecodeTerminalAudit(live.TerminalJSON)
 			if !ok || audit.Reason != "source_unavailable" {
 				t.Fatalf("BUG-055 REGRESSION (%s): expected terminal reason=source_unavailable, got %v", kind, live.TerminalJSON)
 			}

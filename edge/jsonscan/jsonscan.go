@@ -1,7 +1,6 @@
 package jsonscan
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -14,8 +13,6 @@ import (
 )
 
 const MaxNestingDepth = 256
-
-var ErrLineTooLong = errors.New("jsonscan: line exceeds max length")
 
 var ErrMalformedJSON = errors.New("jsonscan: malformed JSON")
 
@@ -369,28 +366,6 @@ func SkipFieldValue(data []byte, pos *int) FieldStep {
 		return StepStop
 	}
 	return StepAbort
-}
-
-func ScanOptStringField(data []byte, pos *int) (string, bool, bool) {
-	if *pos >= len(data) {
-		return "", false, false
-	}
-	if data[*pos] == '"' {
-		span, ok := ScanJSONString(data, pos)
-		if !ok {
-			return "", false, false
-		}
-		decoded, ok := DecodeString(data, span)
-		if !ok {
-			return "", false, false
-		}
-		return decoded, false, true
-	}
-	if *pos+4 <= len(data) && string(data[*pos:*pos+4]) == "null" {
-		*pos += 4
-		return "", true, true
-	}
-	return "", false, false
 }
 
 func ScanTopLevelObject(data []byte, onField func(key RawStr, data []byte, pos *int) FieldStep) ScanOutcome {
@@ -829,46 +804,6 @@ func ParseLenientInt64(val []byte) (int64, bool) {
 		return 0, false
 	}
 	return n, true
-}
-
-// ScanJSONL streams every physical line (excluding \r\n, including blank lines) up to maxLineBytes,
-// returning ErrLineTooLong on overflow.
-func ScanJSONL(r io.Reader, maxLineBytes int, fn func(line []byte) error) error {
-	if maxLineBytes <= 0 {
-		return ErrLineTooLong
-	}
-	br := bufio.NewReaderSize(r, min(maxLineBytes, 64*1024))
-	var lineBuf []byte
-	for {
-		frag, isPrefix, err := br.ReadLine()
-		if err == io.EOF {
-			if len(lineBuf) > 0 {
-				if cbErr := fn(lineBuf); cbErr != nil {
-					return cbErr
-				}
-			}
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if len(lineBuf)+len(frag) > maxLineBytes {
-			return ErrLineTooLong
-		}
-		if !isPrefix && len(lineBuf) == 0 {
-			if cbErr := fn(frag); cbErr != nil {
-				return cbErr
-			}
-			continue
-		}
-		lineBuf = append(lineBuf, frag...)
-		if !isPrefix {
-			if cbErr := fn(lineBuf); cbErr != nil {
-				return cbErr
-			}
-			lineBuf = lineBuf[:0]
-		}
-	}
 }
 
 func DecodeExactJSONObject(data []byte) (map[string]json.RawMessage, error) {

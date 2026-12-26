@@ -52,11 +52,6 @@ func IsSkippedScanEntryName(name string) bool {
 	return strings.HasPrefix(name, ".") || name == "node_modules"
 }
 
-func IsEvertracePluginDir(path, configDir string) bool {
-	target := filepath.Join(configDir, "plugins", PluginName)
-	return path == target || strings.HasPrefix(path, target+"/")
-}
-
 type ResourceKind uint8
 
 const (

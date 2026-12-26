@@ -259,7 +259,6 @@ type SourcesData struct {
 	Status        string
 	MatchingCount *int64
 	Items         []SourceLinkItemView
-	Unavailable   []UnavailableSourceGroupView
 }
 
 type SourceLinkItemView struct {
@@ -274,11 +273,6 @@ type SourceLinkItemView struct {
 	InitialNegativeReview bool
 	Lifecycle             string
 	Authority             string
-}
-
-type UnavailableSourceGroupView struct {
-	State      string
-	References []string
 }
 
 type ScopesData struct {
@@ -298,17 +292,15 @@ type ScopeItemView struct {
 }
 
 type SemanticContentView struct {
-	Kind                    string
-	HideProposalHeading     bool
-	OpenTechDetails         bool
-	SourceDigests           []SourceDigestPillView
-	Atom                    *AtomContentView
-	Procedure               *ProcedureContentView
-	WorkEpisode             *WorkEpisodeContentView
-	Digest                  *DigestContentView
-	CoreMembership          *CoreMembershipContentView
-	ProcedureNegative       *NegativeEvidenceDetailView
-	ProcedureNegativeReview *NegativeReviewDetailView
+	Kind                string
+	HideProposalHeading bool
+	OpenTechDetails     bool
+	SourceDigests       []SourceDigestPillView
+	Atom                *AtomContentView
+	Procedure           *ProcedureContentView
+	WorkEpisode         *WorkEpisodeContentView
+	Digest              *DigestContentView
+	CoreMembership      *CoreMembershipContentView
 }
 
 type SourceDigestPillView struct {
@@ -569,18 +561,10 @@ type SourceArchiveData struct {
 	NextCursor       string
 	MatchingCount    *int64
 	Revisions        []string
-	Progress         *ArchiveProgressView
 	FromSequence     string
 	UntilSequence    string
 	MetaCount        int
 	Rows             []ArchiveRecordRowView
-}
-
-type ArchiveProgressView struct {
-	Status      string
-	Label       string
-	Notes       []string
-	CaptureGaps string
 }
 
 type ArchiveRecordRowView struct {
@@ -626,7 +610,6 @@ type ObservationDetailData struct {
 	Item           *ObservationDetailItemView
 	Surface        string
 	ProposalReview *ProposalReviewData
-	ExtraSections  []LabeledJSONSection
 }
 
 type ObservationDetailItemView struct {
@@ -635,11 +618,6 @@ type ObservationDetailItemView struct {
 	Headline   string
 	TitleRef   string
 	DisplayRef string
-}
-
-type LabeledJSONSection struct {
-	Label string
-	Value any
 }
 
 type ProposalReviewData struct {
@@ -787,14 +765,6 @@ type ProcedureCoverageView struct {
 	LikelyRedundant         bool
 	IncrementalBaseRevision string
 	OmissionLabels          []string
-	HasEquivalentLevels     bool
-	EquivalentLevelCounts   []CoverageLevelCountView
-}
-
-type CoverageLevelCountView struct {
-	Level string
-	Label string
-	Count int
 }
 
 type ProposalHistoryData struct {
@@ -885,71 +855,12 @@ type ProcedureUsagePageView struct {
 	PublicationState    string
 	SupportState        string
 	PublicationNote     string
-	Usage               *ProcedureUsageLedgerView
-	Negatives           []NegativeCardView
-}
-
-type ProcedureUsageLedgerView struct {
-	ContentState string
-	Partial      bool
-	NextCursor   string
-	Records      []ProcedureUsageRecordView
-}
-
-type ProcedureUsageRecordView struct {
-	Stage            string
-	RevisionID       string
-	UsageID          string
-	Eligible         bool
-	RoutedLabel      string
-	ExposedLabel     string
-	ActionAligned    string
-	VerifierAligned  string
-	OutcomeSupported string
-}
-
-type NegativeCardView struct {
-	EvidenceID            string
-	LevelLabel            string
-	ReviewStatus          string
-	HasReview             bool
-	NativeReviewStatus    string
-	ReviewRevisionID      string
-	ObservedEffect        string
-	ExpectedEffect        string
-	AttributionBasis      string
-	Confounders           []string
-	LocalPhase            string
-	LocalFailureSignature string
-	Frontier              string
-	Choices               []NegativeChoiceView
-}
-
-type NegativeChoiceView struct {
-	Decision  string
-	Label     string
-	RequestID string
-}
-
-type NegativeEvidenceDetailView struct {
-	Card                NegativeCardView
-	ProcedureRevisionID string
-	EvidenceRefs        []string
-}
-
-type NegativeReviewDetailView struct {
-	ReviewEventID      string
-	Status             string
-	Reason             string
-	NegativeEvidenceID string
-	CreatedAtUS        *int64
 }
 
 type SearchResultsData struct {
 	Messages   []KeyLabel
 	Status     string
 	Hits       []SearchHitView
-	View       *SearchGroundedView
 	Projection string
 	Authority  string
 }
@@ -972,62 +883,6 @@ type SearchCitationLink struct {
 	Revision   string
 	Kind       string
 	Projection string
-}
-
-type SearchGroundedView struct {
-	CandidateCount      *SearchCountView
-	EntityList          *SearchEntityListView
-	CandidateLatest     *SearchLatestView
-	CandidateComparison *SearchComparisonView
-	TraceSteps          []SearchTraceStepView
-	UnresolvedGaps      []string
-	Conflicts           []string
-	FollowUpGap         string
-}
-
-type SearchCountView struct {
-	Value     *int64
-	UnitLabel string
-}
-
-type SearchEntityListView struct {
-	Entities  []SearchEntityItemView
-	Truncated bool
-}
-
-type SearchEntityItemView struct {
-	KindLabel string
-	EntityRef string
-}
-
-type SearchLatestView struct {
-	HasStatements bool
-	Statements    []string
-	OrderingLabel string
-}
-
-type SearchComparisonView struct {
-	RelationLabel    string
-	OrderingLabel    string
-	RightMinusLeftUS *SearchDurationRangeView
-}
-
-type SearchDurationRangeView struct {
-	Minimum int64
-	Maximum int64
-}
-
-type SearchTraceStepView struct {
-	RoleLabel     string
-	Relation      string
-	OrderingLabel string
-	Statement     string
-	SupportRefs   []SearchSupportRefView
-}
-
-type SearchSupportRefView struct {
-	Ref  string
-	Link *SearchCitationLink
 }
 
 type SystemOverviewData struct {

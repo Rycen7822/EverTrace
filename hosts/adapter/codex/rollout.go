@@ -210,11 +210,6 @@ func RolloutIDsFromName(name string) (thread, rollout string, err error) {
 	return thread, rollout, nil
 }
 
-func SessionIDFromName(name string) (string, error) {
-	thread, _, err := RolloutIDsFromName(name)
-	return thread, err
-}
-
 func SourceInstanceID(thread, rollout string) string {
 	return "session-rollout:" + thread + ":" + rollout
 }
@@ -513,12 +508,6 @@ func (a *Adapter) EnrichBatch(ctx context.Context, rootPath string, batch []adap
 			}
 		}
 	}
-}
-
-func FetchThreadTitles(ctx context.Context, sessionsRoot string, threadIDs []string) map[string]ThreadTitle {
-	var a Adapter
-	defer a.Close()
-	return a.fetchThreadTitles(ctx, sessionsRoot, threadIDs)
 }
 
 func (a *Adapter) fetchThreadTitles(ctx context.Context, sessionsRoot string, threadIDs []string) map[string]ThreadTitle {

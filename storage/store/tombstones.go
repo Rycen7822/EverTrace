@@ -274,17 +274,6 @@ func deleteByIn(conn *sqlite3.Conn, table, col string, ids []string) error {
 	})
 }
 
-func deleteScopedByIn(conn *sqlite3.Conn, repoID, table, filterCol string, ids []string) error {
-	return forEachChunk(ids, 256, func(chunk []string) error {
-		args := append([]any{repoID}, stringsToAny(chunk)...)
-		return execSQL(conn, `
-			DELETE FROM `+table+`
-			WHERE (repository_id IS NULL OR repository_id = ?)
-			  AND `+filterCol+` IN (`+placeholders(len(chunk))+`)
-		`, args...)
-	})
-}
-
 func filterAbsentIDs(conn *sqlite3.Conn, table, col string, ids []string) ([]string, error) {
 	ids = uniqueStrings(ids)
 	if len(ids) == 0 {

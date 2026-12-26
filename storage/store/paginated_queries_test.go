@@ -186,14 +186,6 @@ func TestPaginatedListQueriesAndCRUD(t *testing.T) {
 			t.Fatalf("ListDailyBudgetJobs failed: len=%d err=%v", len(budgetJobs), err)
 		}
 
-		inbox, _, err := rx.ListInbox("", 20)
-		if err != nil {
-			return err
-		}
-		if len(inbox) != 2 || inbox[0].RowID != "proposal:prop-rev-pend" || inbox[1].RowID != "work_episode:eprev-1" {
-			t.Fatalf("#2 ListInbox order/exclusion mismatch: %+v", inbox)
-		}
-
 		scopes, _, err := rx.ListScopes("", 64)
 		if err != nil {
 			return err

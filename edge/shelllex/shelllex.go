@@ -268,10 +268,6 @@ func extractShellChainTargetsDepth(
 	return out
 }
 
-func ExtractMatchedSegmentTargets(command, startCwd string, knownWorktreeRoots []string) []string {
-	return ExtractShellChainTargets(command, startCwd, knownWorktreeRoots).Targets
-}
-
 func appendMatchedTargets(
 	seg Segment,
 	res wire.DestructiveClassification,

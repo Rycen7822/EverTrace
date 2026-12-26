@@ -196,11 +196,6 @@ func TestDiagnosticsBrowseOnlyPausedAndPhysicalNormalizationFold(t *testing.T) {
 		t.Fatalf("expected ActiveTabJobs=3, got %d", rep.Jobs.ActiveTabJobs)
 	}
 
-	hasFailed, err := env.svc.HasFailedHistoricalJobs(ctx)
-	if err != nil || !hasFailed {
-		t.Fatalf("HasFailedHistoricalJobs=(%v, %v), want (true, nil)", hasFailed, err)
-	}
-
 	jobsPage, err := env.svc.ReadJobsPage(ctx, "", 50)
 	if err != nil {
 		t.Fatalf("ReadJobsPage: %v", err)

@@ -179,26 +179,6 @@ func TestListMemoriesAndOverviewExcludeDisabledRevokedPurgedRepos(t *testing.T) 
 				t.Fatalf("ListOverviewReviewPage(all) leaked blocked repo %s: %+v", *it.RepositoryID, it)
 			}
 		}
-
-		inbox, _, err := rx.ListInbox("", 50)
-		if err != nil {
-			return err
-		}
-		if len(inbox) != 7 {
-			t.Fatalf("ListInbox expected 7 non-purged items, got %d: %+v", len(inbox), inbox)
-		}
-		seenInbox := make(map[string]bool, len(inbox))
-		for _, it := range inbox {
-			seenInbox[it.ObjectID] = true
-			if it.RepositoryID != nil && *it.RepositoryID == repoPurged {
-				t.Fatalf("ListInbox leaked scope-purged repo %s: %+v", *it.RepositoryID, it)
-			}
-		}
-		for _, wantID := range []string{"proposal:1", "proposal:2", "proposal:3", "proposal:global", "ep:1", "ep:2", "ep:3"} {
-			if !seenInbox[wantID] {
-				t.Fatalf("ListInbox missing expected non-purged item %s: %+v", wantID, inbox)
-			}
-		}
 		return nil
 	}); err != nil {
 		t.Fatalf("read tx: %v", err)
@@ -269,21 +249,6 @@ func TestListInboxWorktreeProposalsPurgeOnlyVsOverviewReadable(t *testing.T) {
 	}
 
 	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
-		inbox, _, err := rx.ListInbox("", 20)
-		if err != nil {
-			return err
-		}
-		if len(inbox) != 3 {
-			t.Fatalf("ListInbox expected 3 worktree proposals (active+disabled+revoked), got %d: %+v", len(inbox), inbox)
-		}
-		seen := make(map[string]bool, len(inbox))
-		for _, it := range inbox {
-			seen[it.ObjectID] = true
-		}
-		if !seen["proposal:wt-1"] || !seen["proposal:wt-2"] || !seen["proposal:wt-3"] || seen["proposal:wt-4"] {
-			t.Fatalf("ListInbox worktree purge-only mismatch: %+v", inbox)
-		}
-
 		rev, err := rx.ListOverviewReviewPage(OverviewReviewQuery{SelectionKind: "all", Limit: 20})
 		if err != nil {
 			return err

@@ -576,8 +576,8 @@ func TestForgetting4Classes7ExemptionsAndLlmDisabled(t *testing.T) {
 	if !snap.IsDormant(dormantAtom.AtomID) || !snap.IsDormant(probIdleProc.ProcedureID) {
 		t.Fatalf("snapshot missing dormant IDs")
 	}
-	if snap.FadeBpsFor(fadingAtom.AtomID) != ov.FadeBps(fadingAtom.AtomID) {
-		t.Fatalf("snapshot fading bps mismatch: snap=%d live=%d", snap.FadeBpsFor(fadingAtom.AtomID), ov.FadeBps(fadingAtom.AtomID))
+	if snap.FadeBps[fadingAtom.AtomID] != ov.FadeBps(fadingAtom.AtomID) {
+		t.Fatalf("snapshot fading bps mismatch: snap=%d live=%d", snap.FadeBps[fadingAtom.AtomID], ov.FadeBps(fadingAtom.AtomID))
 	}
 	if _, inFadeMap := snap.FadeBps[dormantAtom.AtomID]; inFadeMap {
 		t.Fatalf("Overlay.FadeBps must omit dormant items")
@@ -910,9 +910,10 @@ func TestForgetBeatsWakePermanently(t *testing.T) {
 		t.Fatalf("eng.Sync: %v", err)
 	}
 	ov := eng.Overlay()
+	snapSup := eng.OverlaySnapshot().SuppressedIDs
 	for _, suppressedID := range []string{atom.AtomID, atom.RevisionID, proc.ProcedureID, proc.RevisionID, suppHash} {
-		if !ov.IsSuppressed(suppressedID) {
-			t.Fatalf("expected IsSuppressed(%q) == true", suppressedID)
+		if _, ok := snapSup[suppressedID]; !ok {
+			t.Fatalf("expected suppressed %q in overlay snapshot", suppressedID)
 		}
 	}
 	if ov.IsDormant(atom.AtomID) || ov.IsDormant(proc.ProcedureID) {
@@ -927,7 +928,11 @@ func TestForgetBeatsWakePermanently(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen engine: %v", err)
 	}
-	if !reopened.Overlay().IsSuppressed(atom.AtomID) || !reopened.Overlay().IsSuppressed(suppHash) {
+	reopenedSup := reopened.OverlaySnapshot().SuppressedIDs
+	if _, okA := reopenedSup[atom.AtomID]; !okA {
+		t.Fatalf("reopened overlay lost suppression tombstones")
+	}
+	if _, okH := reopenedSup[suppHash]; !okH {
 		t.Fatalf("reopened overlay lost suppression tombstones")
 	}
 	if err := reopened.WakeManual(ctx, forgetting.ObjectKindAtom, atom.AtomID, t0+46*dayUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
@@ -1262,11 +1267,10 @@ func TestConcurrentOverlayReadsAndEngineMutationsRace(t *testing.T) {
 					for _, a := range atoms {
 						_ = ov.FadeBps(a.AtomID)
 						_ = ov.IsDormant(a.AtomID)
-						_ = ov.IsSuppressed(a.AtomID)
 					}
 					snap := eng.OverlaySnapshot()
 					_ = snap.IsDormant(atoms[0].AtomID)
-					_ = snap.FadeBpsFor(atoms[1].AtomID)
+					_ = snap.FadeBps[atoms[1].AtomID]
 				}
 			}
 		}()
@@ -1425,7 +1429,14 @@ func TestProbationaryPositiveFadeClockSkewAndValidationEdges(t *testing.T) {
 	}
 
 	eng.Overlay().MarkForgotten(forgetting.ObjectKindAtom, atomWtRemoved.AtomID, []string{atomWtRemoved.RevisionID}, []string{"hash-immediate"})
-	if !eng.Overlay().IsSuppressed(atomWtRemoved.AtomID) || !eng.Overlay().IsSuppressed(atomWtRemoved.RevisionID) || !eng.Overlay().IsSuppressed("hash-immediate") {
+	immSup := eng.OverlaySnapshot().SuppressedIDs
+	if _, ok1 := immSup[atomWtRemoved.AtomID]; !ok1 {
+		t.Fatalf("MarkForgotten did not immediately populate suppression set")
+	}
+	if _, ok2 := immSup[atomWtRemoved.RevisionID]; !ok2 {
+		t.Fatalf("MarkForgotten did not immediately populate suppression set")
+	}
+	if _, ok3 := immSup["hash-immediate"]; !ok3 {
 		t.Fatalf("MarkForgotten did not immediately populate suppression set")
 	}
 	if eng.Overlay().IsDormant(atomWtRemoved.AtomID) {
@@ -1628,8 +1639,8 @@ func TestPurgedRepoObjectsNeverResurrectVitality(t *testing.T) {
 			t.Fatalf("%s WakeManual = %v, want ErrMemoryForgotten", tc.name, err)
 		}
 		assertNoVitality(t, st, eng, tc.kind, tc.id)
-		if !eng.Overlay().IsSuppressed(tc.id) {
-			t.Fatalf("%s expected IsSuppressed == true", tc.name)
+		if _, ok := eng.OverlaySnapshot().SuppressedIDs[tc.id]; !ok {
+			t.Fatalf("%s expected suppressed in overlay snapshot", tc.name)
 		}
 	}
 	if got := readSeqCounter(t, st); got != seqBeforeStale {
@@ -1749,7 +1760,7 @@ func TestSyncVitalityOverlayAndTaskWorktreePurgeClosure(t *testing.T) {
 		ObjectKind: forgetting.ObjectKindAtom, ObjectID: liveAtom.AtomID,
 		State: forgetting.StateActive, FadeMultiplierBPS: int64(forgetting.FullFadeBps),
 	})
-	if !eng.Overlay().IsSuppressed(liveAtom.AtomID) {
+	if _, ok := eng.OverlaySnapshot().SuppressedIDs[liveAtom.AtomID]; !ok {
 		t.Fatalf("SyncVitalityOverlay must preserve Forget > Wake suppression")
 	}
 	if _, ok := eng.Overlay().Entry(forgetting.ObjectKindAtom, liveAtom.AtomID); ok {

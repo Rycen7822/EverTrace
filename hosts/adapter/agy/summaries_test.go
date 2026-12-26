@@ -142,7 +142,7 @@ func TestSummaryPoolEnrichmentAncestorChaseAndEphemeralFallback(t *testing.T) {
 	if deep.ResolvedTitle != "Root Architecture · deep-worker" {
 		t.Fatalf("16-hop ancestor title = %q, want %q", deep.ResolvedTitle, "Root Architecture · deep-worker")
 	}
-	wsPaths := ResolveSummaryWorkspacePaths(deep, cfg)
+	wsPaths := ResolveSummaryWorkspacePathsCached(deep, cfg, nil)
 	if len(wsPaths) != 1 || wsPaths[0] != "/work/evertrace" {
 		t.Fatalf("expected project fallback /work/evertrace, got %v", wsPaths)
 	}
@@ -155,7 +155,7 @@ func TestSummaryPoolEnrichmentAncestorChaseAndEphemeralFallback(t *testing.T) {
 	if !depthOnly.HasParentSession() || depthOnly.ResolvedTitle != "solo-sub" {
 		t.Fatalf("unexpected depth-only subagent: %+v", depthOnly)
 	}
-	ephemeralFallback := ResolveSummaryWorkspacePaths(depthOnly, cfg)
+	ephemeralFallback := ResolveSummaryWorkspacePathsCached(depthOnly, cfg, nil)
 	if len(ephemeralFallback) != 1 || ephemeralFallback[0] != "/home/u/.gemini/antigravity-ide/worktrees/tmp/wt2" {
 		t.Fatalf("expected final ephemeral fallback, got %v", ephemeralFallback)
 	}

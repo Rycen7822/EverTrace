@@ -11,15 +11,7 @@
   </dl>
   {{template "text_list" (dict "Title" "未覆盖的证据" "Entries" .OmissionLabels)}}
   <h5>本次返回的等价资产：按记录的证据等级计数</h5>
-  {{- if .HasEquivalentLevels}}
-    <dl class="observation-facts">
-      {{- range .EquivalentLevelCounts}}
-        <dt>{{.Label}}（{{.Level}}）</dt><dd>{{.Count}}</dd>
-      {{- end}}
-    </dl>
-  {{- else}}
-    <p>本次没有返回等价资产的证据等级。</p>
-  {{- end}}
+  <p>本次没有返回等价资产的证据等级。</p>
   <p>这不是目标 Procedure 的使用台账。覆盖缺口不代表未使用；人工接受不授予自动发布资格。</p>
 {{- else}}
   <p>没有可核对的能力覆盖结果。</p>

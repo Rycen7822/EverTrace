@@ -916,10 +916,6 @@ func mapRecoveryErr(err error) error {
 		return model.NewError(model.ErrorConflict, err.Error())
 	case errors.Is(err, recovery.ErrInvalidInput):
 		return model.NewError(model.ErrorInvalidInput, err.Error())
-	case errors.Is(err, recovery.ErrBudgetExceeded), errors.Is(err, recovery.ErrDeadlineExpired):
-		return model.NewError(model.ErrorResourceExhausted, err.Error())
-	case errors.Is(err, recovery.ErrBundleNotFound):
-		return model.NewError(model.ErrorNotFound, err.Error())
 	default:
 		return mapSubsystemErr(err)
 	}

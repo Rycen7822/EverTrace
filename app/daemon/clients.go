@@ -432,30 +432,6 @@ func (s *sqliteBundleStore) GetByRequestID(ctx context.Context, reqID model.Reco
 	return out, found, err
 }
 
-func (s *sqliteBundleStore) GetBundle(ctx context.Context, bundleID model.RecoveryBundleID) (recovery.BundleRecord, bool, error) {
-	var (
-		out   recovery.BundleRecord
-		found bool
-	)
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		b, err := rx.GetRecoveryBundle(bundleID.String())
-		if errors.Is(err, store.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		parsed, err := storeBundleToRecovery(b)
-		if err != nil {
-			return err
-		}
-		out = parsed
-		found = true
-		return nil
-	})
-	return out, found, err
-}
-
 func (s *sqliteBundleStore) ReconcilePendingToTimedOut(ctx context.Context, _ int64) (int, error) {
 	var n int
 	err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {

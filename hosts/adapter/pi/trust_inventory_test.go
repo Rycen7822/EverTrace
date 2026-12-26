@@ -17,42 +17,42 @@ import (
 )
 
 func TestTrustStoreNearestAncestorNullInheritanceAndValidation(t *testing.T) {
-	store, err := pi.ParseTrustStore([]byte(`{
+	store, err := repo.ParsePiTrustStore([]byte(`{
 		"/work": true,
 		"/work/denied": false,
 		"/work/inherited/": null,
 		"/solo-null": null
 	}`))
 	if err != nil {
-		t.Fatalf("ParseTrustStore: %v", err)
+		t.Fatalf("ParsePiTrustStore: %v", err)
 	}
 
 	exact, err := store.Lookup("/work")
-	if err != nil || exact.Decision != pi.TrustExplicitTrue || !exact.Decision.IsTrusted() || exact.MatchedPath != "/work" {
+	if err != nil || exact.Decision != repo.PiExplicitTrue || !exact.Decision.IsTrusted() || exact.MatchedPath != "/work" {
 		t.Fatalf("exact lookup: %+v err=%v", exact, err)
 	}
 	child, err := store.Lookup("/work/repo/sub")
-	if err != nil || child.Decision != pi.TrustExplicitTrue || child.MatchedPath != "/work" {
+	if err != nil || child.Decision != repo.PiExplicitTrue || child.MatchedPath != "/work" {
 		t.Fatalf("child lookup: %+v err=%v", child, err)
 	}
 	denied, err := store.Lookup("/work/denied/nested")
-	if err != nil || denied.Decision != pi.TrustExplicitFalse || denied.Decision.IsTrusted() || denied.MatchedPath != "/work/denied" {
+	if err != nil || denied.Decision != repo.PiExplicitFalse || denied.Decision.IsTrusted() || denied.MatchedPath != "/work/denied" {
 		t.Fatalf("denied lookup: %+v err=%v", denied, err)
 	}
 	inherited, err := store.Lookup("/work/inherited")
-	if err != nil || inherited.Decision != pi.TrustExplicitTrue || !inherited.Decision.IsTrusted() || inherited.MatchedPath != "/work" {
+	if err != nil || inherited.Decision != repo.PiExplicitTrue || !inherited.Decision.IsTrusted() || inherited.MatchedPath != "/work" {
 		t.Fatalf("null inheritance lookup: %+v err=%v", inherited, err)
 	}
 	soloNull, err := store.Lookup("/solo-null/sub")
-	if err != nil || soloNull.Decision != pi.TrustExplicitNull || soloNull.Decision.IsTrusted() || soloNull.MatchedPath != "/solo-null" {
+	if err != nil || soloNull.Decision != repo.PiExplicitNull || soloNull.Decision.IsTrusted() || soloNull.MatchedPath != "/solo-null" {
 		t.Fatalf("solo null lookup: %+v err=%v", soloNull, err)
 	}
 	absent, err := store.Lookup("/other/repo")
-	if err != nil || absent.Decision != pi.TrustAbsent || absent.Decision.IsTrusted() || absent.MatchedPath != "" {
+	if err != nil || absent.Decision != repo.PiAbsent || absent.Decision.IsTrusted() || absent.MatchedPath != "" {
 		t.Fatalf("absent lookup: %+v err=%v", absent, err)
 	}
 
-	bomStore, err := pi.ParseTrustStore([]byte("\xef\xbb\xbf" + `{"/repo": true}`))
+	bomStore, err := repo.ParsePiTrustStore([]byte("\xef\xbb\xbf" + `{"/repo": true}`))
 	if err != nil {
 		t.Fatalf("BOM parse failed: %v", err)
 	}
@@ -71,14 +71,14 @@ func TestTrustStoreNearestAncestorNullInheritanceAndValidation(t *testing.T) {
 		[]byte(`{"/repo": true, "/repo": false}`),
 		[]byte(`{invalid`),
 	} {
-		if _, err := pi.ParseTrustStore(bad); !errors.Is(err, pi.ErrTrustInvalidFormat) {
+		if _, err := repo.ParsePiTrustStore(bad); !errors.Is(err, repo.ErrTrustInvalidFormat) {
 			t.Errorf("expected ErrTrustInvalidFormat for %s, got %v", bad, err)
 		}
 	}
-	if _, err := store.Lookup("relative/path"); !errors.Is(err, pi.ErrTrustUnsafePath) {
+	if _, err := store.Lookup("relative/path"); !errors.Is(err, repo.ErrTrustUnsafePath) {
 		t.Fatalf("expected ErrTrustUnsafePath for relative lookup, got %v", err)
 	}
-	if _, err := store.Lookup("/repo/../other"); !errors.Is(err, pi.ErrTrustUnsafePath) {
+	if _, err := store.Lookup("/repo/../other"); !errors.Is(err, repo.ErrTrustUnsafePath) {
 		t.Fatalf("expected ErrTrustUnsafePath for traversal lookup, got %v", err)
 	}
 }
@@ -125,7 +125,7 @@ func TestReadTrustReturnsValidModelTrustEvidenceAndRejectsSymlinks(t *testing.T)
 	if err := os.Chmod(trustPath, 0o666); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := pi.ReadTrustStore(agent); !errors.Is(err, pi.ErrTrustUnsafePath) {
+	if _, _, _, err := repo.ReadPiTrustStore(agent); !errors.Is(err, repo.ErrTrustUnsafePath) {
 		t.Fatalf("expected ErrTrustUnsafePath for 0666 trust.json, got %v", err)
 	}
 
@@ -135,7 +135,7 @@ func TestReadTrustReturnsValidModelTrustEvidenceAndRejectsSymlinks(t *testing.T)
 	if err := os.Symlink(outside, trustPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := pi.ReadTrustStore(agent); !errors.Is(err, pi.ErrTrustUnsafePath) {
+	if _, _, _, err := repo.ReadPiTrustStore(agent); !errors.Is(err, repo.ErrTrustUnsafePath) {
 		t.Fatalf("expected ErrTrustUnsafePath for symlink trust.json, got %v", err)
 	}
 }
@@ -400,7 +400,7 @@ func TestPlanInventoryUntrustedSubdirShortCircuitsBeforeMalformedSettings(t *tes
 func TestSettingsSelectorsGlobPrecedenceScopeIsolationAndFlags(t *testing.T) {
 	home := "/home/u"
 	agent := "/home/u/.pi/agent"
-	repo := "/work/repo"
+	repoDir := "/work/repo"
 
 	layer, err := pi.ParseSettingsLayer([]byte(`{
 		"skills": ["!skills/wip/*", "+skills/wip/keep/SKILL.md", "-skills/off/SKILL.md", "./extra-skills"],
@@ -429,17 +429,17 @@ func TestSettingsSelectorsGlobPrecedenceScopeIsolationAndFlags(t *testing.T) {
 	}
 
 	globalAllOff, _ := pi.ParseSettingsLayer([]byte(`{"skills":["!**"]}`), agent, home)
-	projKeep, _ := pi.ParseSettingsLayer([]byte(`{"skills":["+skills/user-keep/SKILL.md"]}`), repo+"/.pi", home)
+	projKeep, _ := pi.ParseSettingsLayer([]byte(`{"skills":["+skills/user-keep/SKILL.md"]}`), repoDir+"/.pi", home)
 	sel := pi.NewSourceSelection(
 		&globalAllOff,
 		&projKeep,
-		pi.ProjectTrustEvidence{Decision: pi.TrustExplicitTrue, MatchedPath: repo},
+		repo.PiProjectTrustEvidence{Decision: repo.PiExplicitTrue, MatchedPath: repoDir},
 		pi.ResourceFlags{SelectionsObserved: true},
 	)
 	if sel.AssetEnabled(pi.InventoryScopeUser, pi.ResourceSkills, agent+"/skills/user-keep/SKILL.md", agent, agent) {
 		t.Fatal("project +include must not revive globally excluded user skill")
 	}
-	if !sel.AssetEnabled(pi.InventoryScopeRepository, pi.ResourceSkills, repo+"/.pi/skills/proj/SKILL.md", repo+"/.pi", agent) {
+	if !sel.AssetEnabled(pi.InventoryScopeRepository, pi.ResourceSkills, repoDir+"/.pi/skills/proj/SKILL.md", repoDir+"/.pi", agent) {
 		t.Fatal("global !** must not hide trusted project skill")
 	}
 	if sel.AssetEnabled(pi.InventoryScopeUser, pi.ResourceExtensions, agent+"/extensions/evertrace/index.ts", agent, agent) {
@@ -467,14 +467,5 @@ func TestSettingsSelectorsGlobPrecedenceScopeIsolationAndFlags(t *testing.T) {
 		if err != nil || p.Observed {
 			t.Errorf("unsupported glob %s expected Observed=false, got (%+v, %v)", unsup, p, err)
 		}
-	}
-
-	clean := pi.ParseHostArgs([]string{"pi", "--no-skills", "-np", "-nc", "--", "--extension", "prompt-text"})
-	if !clean.NoSkills || !clean.NoPrompts || clean.NoExtensions || !clean.NoContextFiles || !clean.SelectionsObserved {
-		t.Fatalf("clean flags = %+v", clean)
-	}
-	dyn := pi.ParseHostArgs([]string{"pi", "--extension", "/tmp/custom.ts"})
-	if dyn.SelectionsObserved {
-		t.Fatalf("dynamic flag must mark SelectionsObserved=false: %+v", dyn)
 	}
 }

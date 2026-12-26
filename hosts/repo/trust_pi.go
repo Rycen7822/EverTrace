@@ -33,10 +33,6 @@ type PiTrustStore struct {
 	entries map[string]*bool // nil value represents JSON `null`
 }
 
-func (s *PiTrustStore) IsEmpty() bool {
-	return s == nil || len(s.entries) == 0
-}
-
 func ParsePiTrustStore(raw []byte) (*PiTrustStore, error) {
 	body, err := prepareTrustJSONBytes(raw, maxHostTrustJSONBytes)
 	if err != nil {

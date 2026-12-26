@@ -185,8 +185,8 @@ func FuzzHostwireShelllex(f *testing.F) {
 		preNoEnv := shelllex.ClassifyBashPretoolCommand(fp1, command, "", false, cwd)
 		assertClassification(t, "pretool-noenv", preNoEnv)
 
-		_ = shelllex.ExtractMatchedSegmentTargets(command, "/repo", fixedRoots)
-		_ = shelllex.ExtractMatchedSegmentTargets(command, cwd, fixedRoots)
+		_ = shelllex.ExtractShellChainTargets(command, "/repo", fixedRoots)
+		_ = shelllex.ExtractShellChainTargets(command, cwd, fixedRoots)
 
 		activeRoots := append(slices.Clone(fixedRoots), worktreeRoot)
 		if wt, ok := shelllex.ResolveActiveWorktreeForPath(cwd, activeRoots); ok && wt == "" {

@@ -72,21 +72,6 @@ func (e *EffectiveConfig) ToTOML() (string, error) {
 	return string(b), nil
 }
 
-func (e *EffectiveConfig) CanonicalEncode() ([]byte, error) {
-	if e == nil {
-		return nil, ErrSerialization
-	}
-	val, err := canonicalValue(&e.config)
-	if err != nil {
-		return nil, err
-	}
-	out, err := canonical.Encode(effectiveConfigSchemaTag, e.config.ConfigVersion, val)
-	if err != nil {
-		return nil, ErrUnsupportedCanonicalType
-	}
-	return out, nil
-}
-
 func effectiveHash(cfg *ConfigFile) ([32]byte, error) {
 	val, err := canonicalValue(cfg)
 	if err != nil {

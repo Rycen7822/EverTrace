@@ -39,21 +39,13 @@ type Scheduler struct {
 	catalog    importer.CatalogSyncer
 	importer   importer.SessionImporter
 	inventory  importer.InventoryScanner
-	cas        segment.CASReader
 
-	captureAdmission   CaptureAdmissionFunc
-	accessChecker      segment.AccessChecker
-	synthesisAdmission synthesis.AdmissionCheckFunc
-	extractAdmission   extract.RefsAdmissionFunc
-	backfillAuthorizer BackfillAuthorizer
-	backfillReportTag  func() string
-	artifacts          *CaptureArtifactCoordinator
-	coreAutoHandler    CoreAutoHandler
-	barrier            *MaintenanceBarrier
-	maintHooks         MaintenanceHooks
-	backupOptsFn       func(job store.Job) store.BackupOptions
-	customHandlers     map[string]JobExecutor
-	llmJobOverride     LLMJobHook
+	coreAutoHandler CoreAutoHandler
+	barrier         *MaintenanceBarrier
+	maintHooks      MaintenanceHooks
+	backupOptsFn    func(job store.Job) store.BackupOptions
+	customHandlers  map[string]JobExecutor
+	llmJobOverride  LLMJobHook
 
 	idle     *IdleTracker
 	backfill *EmbeddingBackfillCoordinator
@@ -98,41 +90,33 @@ func New(opts Options) (*Scheduler, error) {
 	}
 
 	s := &Scheduler{
-		store:              opts.Store,
-		cfgMgr:             opts.ConfigManager,
-		clock:              clk,
-		llmClient:          opts.LLMClient,
-		embClient:          opts.EmbeddingClient,
-		circuit:            opts.CircuitBreaker,
-		sem:                opts.Semaphore,
-		quota:              opts.QuotaLedger,
-		forgetting:         opts.Forgetting,
-		dream:              opts.Dream,
-		extract:            opts.Extract,
-		distill:            opts.Distill,
-		catalog:            opts.Catalog,
-		importer:           opts.Importer,
-		inventory:          opts.Inventory,
-		cas:                opts.CAS,
-		captureAdmission:   opts.CaptureAdmission,
-		accessChecker:      opts.AccessChecker,
-		synthesisAdmission: opts.SynthesisAdmission,
-		extractAdmission:   opts.ExtractAdmission,
-		backfillAuthorizer: opts.BackfillAuthorizer,
-		backfillReportTag:  opts.BackfillReportTag,
-		artifacts:          NewCaptureArtifactCoordinator(opts.CaptureArtifacts, clk),
-		coreAutoHandler:    opts.CoreAutoHandler,
-		barrier:            barrier,
-		maintHooks:         opts.MaintenanceHooks,
-		backupOptsFn:       opts.BackupOptions,
-		customHandlers:     custom,
-		llmJobOverride:     opts.LLMJobOverride,
-		idle:               NewIdleTracker(),
-		backfill:           NewEmbeddingBackfillCoordinator(),
-		wakeupCh:           make(chan struct{}, 1),
-		reloadCh:           make(chan struct{}, 1),
-		durableCh:          make(chan struct{}, 1),
-		shutdownCh:         make(chan struct{}),
+		store:           opts.Store,
+		cfgMgr:          opts.ConfigManager,
+		clock:           clk,
+		llmClient:       opts.LLMClient,
+		embClient:       opts.EmbeddingClient,
+		circuit:         opts.CircuitBreaker,
+		sem:             opts.Semaphore,
+		quota:           opts.QuotaLedger,
+		forgetting:      opts.Forgetting,
+		dream:           opts.Dream,
+		extract:         opts.Extract,
+		distill:         opts.Distill,
+		catalog:         opts.Catalog,
+		importer:        opts.Importer,
+		inventory:       opts.Inventory,
+		coreAutoHandler: opts.CoreAutoHandler,
+		barrier:         barrier,
+		maintHooks:      opts.MaintenanceHooks,
+		backupOptsFn:    opts.BackupOptions,
+		customHandlers:  custom,
+		llmJobOverride:  opts.LLMJobOverride,
+		idle:            NewIdleTracker(),
+		backfill:        NewEmbeddingBackfillCoordinator(),
+		wakeupCh:        make(chan struct{}, 1),
+		reloadCh:        make(chan struct{}, 1),
+		durableCh:       make(chan struct{}, 1),
+		shutdownCh:      make(chan struct{}),
 	}
 	s.activeCfg.Store(effCfg)
 	s.paused.Store(opts.Paused)
@@ -405,9 +389,6 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 		maxWall = 10 * time.Minute
 	}
 
-	captureState, ordinaryPending := s.probeCaptureAdmission(ctx)
-	optionalAllowed := captureState == CaptureNormal && !ordinaryPending
-
 	var (
 		completed int
 		retryable bool
@@ -419,7 +400,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 	}
 	completed += gcDone
 
-	if optionalAllowed && s.catalog != nil {
+	if s.catalog != nil {
 		if cfg.SessionImport.HistoricalMetadataBackfill {
 			stats, err := s.catalog.RefreshActive(ctx)
 			if err != nil {
@@ -458,16 +439,6 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 		}
 	}
 
-	if s.artifacts != nil {
-		seeded, aErr := s.artifacts.SeedJobs(ctx, s.store, cfgHash, s.clock.NowUS())
-		if aErr != nil {
-			slog.Warn("capture artifact seed failed", "err", aErr)
-			retryable = true
-		} else if seeded > 0 {
-			completed += seeded
-		}
-	}
-
 	nowUS := s.clock.NowUS()
 	if rec, rErr := RecoverExpiredLeases(ctx, s.store, nowUS); rErr != nil {
 		return TickOutcome{}, rErr
@@ -486,7 +457,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 
 	selectionNowUS := s.clock.NowUS()
 	preCooldown := s.llmCooldown(cfg.Llm)
-	if optionalAllowed && preCooldown == 0 {
+	if preCooldown == 0 {
 		if err := s.planLLMJobs(ctx, cfg, cfgHash, maxWall, selectionNowUS); err != nil {
 			slog.Warn("llm job planning failed", "err", err)
 			retryable = true
@@ -518,7 +489,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 		eligibleJobs = append(eligibleJobs, job)
 	}
 
-	selected, err := SelectJobs(eligibleJobs, captureState, ordinaryPending, selectionNowUS)
+	selected, err := SelectJobs(eligibleJobs, selectionNowUS)
 	if err != nil {
 		return TickOutcome{}, err
 	}
@@ -537,9 +508,6 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 		}
 	}
 	if (cfg.Dreaming.MaxLlmTasksPerRun != 0 || hasManualDeepDream) && hasAnySynthesis {
-		retryable = true
-	}
-	if !optionalAllowed && hasPausedOptionalPending(queuedJobs) {
 		retryable = true
 	}
 
@@ -563,7 +531,7 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 			}
 		}
 
-		dispProg, dErr := s.dispatchSelected(ctx, selected, cfg, cfgHash, optionalAllowed, maxWall)
+		dispProg, dErr := s.dispatchSelected(ctx, selected, cfg, cfgHash, maxWall)
 		if dErr != nil {
 			return TickOutcome{Progress: progress}, dErr
 		}
@@ -583,14 +551,12 @@ func (s *Scheduler) RunOnce(ctx context.Context) (TickOutcome, error) {
 		}
 	}
 
-	if optionalAllowed && cfg.Embedding.Enabled && s.embClient != nil {
+	if cfg.Embedding.Enabled && s.embClient != nil {
 		bfProg, bfErr := s.backfill.RunOnce(
 			ctx,
 			cfg.Embedding,
 			s.store,
 			s.embClient,
-			s.backfillReportTag,
-			s.backfillAuthorizer,
 			s.clock.NowUS(),
 		)
 		if bfErr != nil {
@@ -633,7 +599,7 @@ func (s *Scheduler) planLLMJobs(
 	}
 
 	if segJobs, err := segment.PlanJobs(
-		ctx, s.store, s.cas, cfg, s.quota, cfgHash, nowUS, PerLaneLimit, cfg.Llm.Enabled && s.llmClient != nil, s.accessChecker,
+		ctx, s.store, nil, cfg, s.quota, cfgHash, nowUS, PerLaneLimit, cfg.Llm.Enabled && s.llmClient != nil, nil,
 	); err == nil {
 		planned = append(planned, segJobs...)
 	}
@@ -681,7 +647,6 @@ func (s *Scheduler) dispatchSelected(
 	selected []ScheduledJob,
 	cfg config.Config,
 	cfgHash [32]byte,
-	optionalAllowed bool,
 	maxWall time.Duration,
 ) (Progress, error) {
 	var total Progress
@@ -720,7 +685,7 @@ func (s *Scheduler) dispatchSelected(
 			synthesisJobs = append(synthesisJobs, item.Job)
 		}
 	}
-	if optionalAllowed && len(synthesisJobs) > 0 && (cfg.Dreaming.MaxLlmTasksPerRun != 0 || hasManual) {
+	if len(synthesisJobs) > 0 && (cfg.Dreaming.MaxLlmTasksPerRun != 0 || hasManual) {
 		capped := synthesisJobs
 		if cfg.Dreaming.MaxLlmTasksPerRun == 0 {
 			manualOnly := make([]store.Job, 0, len(synthesisJobs))
@@ -741,7 +706,7 @@ func (s *Scheduler) dispatchSelected(
 		total.Retryable = total.Retryable || synthProg.Retryable
 	}
 
-	if optionalAllowed && s.importer != nil {
+	if s.importer != nil {
 		hasImport := false
 		for _, item := range selected {
 			if item.Lane == LaneImport {
@@ -753,10 +718,6 @@ func (s *Scheduler) dispatchSelected(
 			deadline := s.clock.Now().Add(ImportTickBudget)
 			for {
 				if ctx.Err() != nil || !s.clock.Now().Before(deadline) {
-					break
-				}
-				state, ordPend := s.probeCaptureAdmission(ctx)
-				if state != CaptureNormal || ordPend {
 					break
 				}
 				processed, err := s.importer.ProcessQueuedOnce(ctx, PerLaneLimit)
@@ -791,9 +752,6 @@ func (s *Scheduler) executeNonLLMJob(ctx context.Context, job store.Job, cfg con
 	}
 
 	switch job.Kind {
-	case JobKindCaptureArtifact:
-		return s.artifacts.ExecuteJob(ctx, s.store, s.barrier, job, nowUS)
-
 	case JobKindCoreAutomatic:
 		return s.executeCoreAutomaticJob(ctx, job, nowUS)
 
@@ -948,10 +906,6 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 		}
 	}
 
-	if artWake, ok := s.artifacts.NextWakeAt(); ok {
-		minTime(artWake)
-	}
-
 	var (
 		activeJobs          []store.Job
 		supersededFailedIDs map[string]struct{}
@@ -984,7 +938,7 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 			}
 		}
 		if cfg.Dreaming.IdleEnabled && cfg.Dreaming.MaxLlmTasksPerRun != 0 && cooldown == 0 {
-			if delay, ok, qErr := segment.NextQuietWakeDelay(rx, s.cas, cfg.Segmentation, cfgHash, nowUS); qErr == nil && ok {
+			if delay, ok, qErr := segment.NextQuietWakeDelay(rx, nil, cfg.Segmentation, cfgHash, nowUS); qErr == nil && ok {
 				minTime(now.Add(delay))
 			}
 		}
@@ -1010,7 +964,7 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 		if job.BackoffUntilUS == nil || *job.BackoffUntilUS <= nowUS {
 			continue
 		}
-		isCapture := IsCaptureJob(job.Kind) || job.Kind == JobKindCaptureArtifact
+		isCapture := job.Kind == JobKindPhysicalNormalization
 		if isCapture && (job.State == "queued" || (job.State == "failed" && job.ConfigHash == cfgHash)) {
 			rem := *job.BackoffUntilUS - nowUS
 			minTime(now.Add(time.Duration(rem) * time.Microsecond))
@@ -1071,26 +1025,6 @@ func (s *Scheduler) llmCooldown(llmCfg config.LlmConfig) time.Duration {
 		}
 	}
 	return best
-}
-
-func (s *Scheduler) probeCaptureAdmission(ctx context.Context) (CaptureAdmissionState, bool) {
-	if s.captureAdmission == nil {
-		return CaptureNormal, false
-	}
-	return s.captureAdmission(ctx)
-}
-
-func hasPausedOptionalPending(jobs []store.Job) bool {
-	for _, j := range jobs {
-		if j.State != "queued" && j.State != "leased" {
-			continue
-		}
-		lane, ok := JobLane(j.Kind)
-		if ok && !AllowedUnderBackpressure(lane, j.Kind) {
-			return true
-		}
-	}
-	return false
 }
 
 func hasProspectiveActiveSession(rx *store.ReadTx) (bool, error) {

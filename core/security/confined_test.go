@@ -1,7 +1,6 @@
 package security
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -90,16 +89,6 @@ func TestConfinedRootSymlinkFIFOAncestorTOCTOU(t *testing.T) {
 		t.Fatalf("unexpected read result: data=%q id=%+v", data, id)
 	}
 
-	chunk, err := extRoot.ReadRangeAt(context.Background(), "2026/rollout.jsonl", 6, 6, id)
-	if err != nil || string(chunk) != "line2\n" {
-		t.Fatalf("ReadRangeAt failed: chunk=%q err=%v", chunk, err)
-	}
-	staleID := id
-	staleID.Size++
-	if _, err := extRoot.ReadRangeAt(context.Background(), "2026/rollout.jsonl", 0, 5, staleID); !errors.Is(err, ErrChanged) {
-		t.Fatalf("expected ErrChanged on stale identity, got %v", err)
-	}
-
 	rem := 64
 	firstRec, err := extRoot.ReadFirstRecord(context.Background(), "2026/rollout.jsonl", id, 32, &rem)
 	if err != nil || string(firstRec) != "line1" {
@@ -174,12 +163,6 @@ func TestConfinedRootSymlinkFIFOAncestorTOCTOU(t *testing.T) {
 	}
 	if _, err := extRoot.ProbeRegularFile(context.Background(), "trap.fifo"); !errors.Is(err, ErrUnsupportedType) {
 		t.Fatalf("expected ErrUnsupportedType probing FIFO, got %v", err)
-	}
-	if f, _, err := OpenRegularNoFollow(fifoPath); err == nil {
-		f.Close()
-		t.Fatalf("expected OpenRegularNoFollow to reject FIFO")
-	} else if !errors.Is(err, ErrUnsupportedType) {
-		t.Fatalf("expected ErrUnsupportedType from OpenRegularNoFollow on FIFO, got %v", err)
 	}
 
 	if got, err := extRoot.ProbeRegularFile(context.Background(), "2026/missing.jsonl"); err != nil || got != nil {
@@ -375,24 +358,6 @@ func TestPeerCredAndProcInspection(t *testing.T) {
 		t.Fatalf("unexpected peer cred: %+v", cred)
 	}
 
-	peer, err := VerifyPeerCred(srv, euid)
-	if err != nil {
-		t.Fatalf("VerifyPeerCred: %v", err)
-	}
-	if int(peer.Cred.PID) != os.Getpid() || int(peer.PPID) != os.Getppid() || len(peer.Cmdline) == 0 || peer.ExePath == "" {
-		t.Fatalf("unexpected PeerIdentity: %+v", peer)
-	}
-
-	if _, err := VerifyPeerCred(srv, euid+1); !errors.Is(err, ErrPeerUnauthorized) {
-		t.Fatalf("expected ErrPeerUnauthorized for foreign UID, got %v", err)
-	}
-
-	if childPeer, parentPeer, err := InspectPeerAndParent(srv, euid); err == nil {
-		if childPeer.PPID != parentPeer.Cred.PID || len(parentPeer.Cmdline) == 0 {
-			t.Fatalf("unexpected parent peer inspection: child=%+v parent=%+v", childPeer, parentPeer)
-		}
-	}
-
 	proc, err := InspectProcess(int32(os.Getpid()))
 	if err != nil {
 		t.Fatalf("InspectProcess(self): %v", err)
@@ -405,31 +370,11 @@ func TestPeerCredAndProcInspection(t *testing.T) {
 	if err != nil || cwd == "" {
 		t.Fatalf("ReadCwd: %q err=%v", cwd, err)
 	}
-	envBytes, err := proc.ReadEnviron()
-	if err != nil || len(envBytes) == 0 {
-		t.Fatalf("ReadEnviron: len=%d err=%v", len(envBytes), err)
-	}
-	if _, _, err := LookupEnvValue(envBytes, "PATH"); err != nil {
-		t.Fatalf("LookupEnvValue(PATH): %v", err)
-	}
 
 	statLine := fmt.Sprintf("4242 (my (weird) proc) S 1001 4242 1001 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 987654321 0 0")
 	ppid, startTime, err := ParseProcStat([]byte(statLine))
 	if err != nil || ppid != 1001 || startTime != 987654321 {
 		t.Fatalf("ParseProcStat failed: ppid=%d start=%d err=%v", ppid, startTime, err)
-	}
-
-	args, err := ParseProcCmdline([]byte("prog\x00--flag\x00val\x00"))
-	if err != nil || len(args) != 3 || args[0] != "prog" || args[2] != "val" {
-		t.Fatalf("ParseProcCmdline: args=%v err=%v", args, err)
-	}
-	if _, err := ParseProcCmdline([]byte("no-nul-terminator")); err == nil {
-		t.Fatalf("expected error on non-NUL-terminated cmdline")
-	}
-
-	dupEnv := bytes.Join([][]byte{[]byte("HOME=/a"), []byte("HOME=/b"), {}}, []byte{0})
-	if _, _, err := LookupEnvValue(dupEnv, "HOME"); err == nil {
-		t.Fatalf("expected error on duplicate env key")
 	}
 }
 

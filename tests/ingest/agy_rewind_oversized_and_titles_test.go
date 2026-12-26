@@ -171,23 +171,6 @@ func TestAGYOver16MiBNewlineLessAppendAnd16HopAncestorTitles(t *testing.T) {
 	}
 	_ = f.Close()
 
-	var normalCnt, incompleteCnt int
-	var incompleteEnd int64
-	if err := agy.StreamTranscriptFile(tx.CompactPath, agy.StreamOptions{BuildSurface: true}, func(rec agy.StreamedRecord) error {
-		if rec.IncompleteEOF {
-			incompleteCnt++
-			incompleteEnd = rec.EndOffset
-			return nil
-		}
-		normalCnt++
-		return nil
-	}); err != nil {
-		t.Fatalf("StreamTranscriptFile >16 MiB: %v", err)
-	}
-	if normalCnt != 1 || incompleteCnt != 1 || incompleteEnd <= 16*1024*1024 {
-		t.Fatalf("unexpected stream counts: normal=%d incomplete=%d end=%d", normalCnt, incompleteCnt, incompleteEnd)
-	}
-
 	root, err := security.OpenExternalSource(agyFx.BrainDir)
 	if err != nil {
 		t.Fatalf("OpenExternalSource: %v", err)

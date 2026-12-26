@@ -724,7 +724,7 @@ func TestMaxFrontierRetriesAndBackgroundTicks(t *testing.T) {
 	if err != nil || recheckReview.Conflict || !recheckReview.WebAcceptAvailable {
 		t.Fatalf("ReadProposalReview must tolerate unrelated background ticks: %+v err=%v", recheckReview, err)
 	}
-	rechecked, err := env.svc.RecheckProposal(ctx, RecheckProposalReq{
+	rechecked, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
 		ProposalID:         subA.Proposal.ProposalID,
 		ExpectedRevisionID: subA.Proposal.ProposalRevisionID,
 	})
@@ -1714,7 +1714,7 @@ func TestProposalReviewFrontierDigestConsistencyUnderBackgroundWrites(t *testing
 	if err != nil || !mismatch.Conflict {
 		t.Fatalf("mismatched (newer frontier + older digest) must conflict: %+v err=%v", mismatch, err)
 	}
-	rechecked, err := env.svc.RecheckProposal(ctx, RecheckProposalReq{
+	rechecked, err := env.svc.ReadProposalReview(ctx, ProposalReviewQuery{
 		ProposalID:         pRecheck.ProposalID,
 		ExpectedRevisionID: pRecheck.ProposalRevisionID,
 	})

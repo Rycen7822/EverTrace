@@ -96,11 +96,7 @@ func (k *DeviceKey) Equal(other *DeviceKey) bool {
 }
 
 func (k *DeviceKey) HMAC(domain string, msg []byte) [32]byte {
-	return k.HMACVersioned(domain, 1, msg)
-}
-
-func (k *DeviceKey) HMACVersioned(domain string, version uint32, msg []byte) [32]byte {
-	encoded := etc1EncodeBytes(domain, version, msg)
+	encoded := etc1EncodeBytes(domain, 1, msg)
 	return hmacSHA256Raw(k.bytes[:], encoded)
 }
 

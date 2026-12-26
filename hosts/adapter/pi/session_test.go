@@ -114,19 +114,20 @@ func TestParseSessionHeaderV1ToV3AndRejections(t *testing.T) {
 	if err != nil {
 		t.Fatalf("v1 header failed: %v", err)
 	}
-	if v1.EffectiveVersion() != 1 || v1.ParentSession != nil {
+	if v1.Version != nil || v1.ParentSession != nil {
 		t.Fatalf("unexpected v1 header: %+v", v1)
 	}
 
 	v2Raw := fmt.Sprintf(`{"type":"session","version":2,"id":%q,"timestamp":"2026-10-18T12:34:56.789Z","cwd":"/workspace/project"}`, id)
 	v2, err := pi.ParseSessionHeader(name, []byte(v2Raw))
-	if err != nil || v2.EffectiveVersion() != 2 {
+	if err != nil || v2.Version == nil || *v2.Version != 2 {
 		t.Fatalf("v2 header failed: %+v err=%v", v2, err)
 	}
 
 	v3Raw := fmt.Sprintf(`{"type":"session","version":3,"id":%q,"timestamp":"2026-10-18T12:34:56.789Z","cwd":"/workspace/project","parentSession":"/home/u/.pi/agent/sessions/--proj--/parent.jsonl","futureField":true}`, id)
 	v3, err := pi.ParseSessionHeader(name, []byte(v3Raw))
-	if err != nil || v3.EffectiveVersion() != 3 || v3.ParentSession == nil || *v3.ParentSession != "/home/u/.pi/agent/sessions/--proj--/parent.jsonl" {
+	if err != nil || v3.Version == nil || *v3.Version != 3 ||
+		v3.ParentSession == nil || *v3.ParentSession != "/home/u/.pi/agent/sessions/--proj--/parent.jsonl" {
 		t.Fatalf("v3 header failed: %+v err=%v", v3, err)
 	}
 
@@ -518,32 +519,6 @@ func TestExtractEntryIDAndRecordSourceTimestamp(t *testing.T) {
 	} {
 		if id, ok := pi.ExtractEntryID(bad); ok {
 			t.Errorf("expected false for %s, got %q", bad, id)
-		}
-	}
-
-	rfc := []byte(`{"type":"message","id":"m1","timestamp":"2026-12-08T09:00:00.250Z","message":{"role":"assistant","timestamp":1700000000000}}`)
-	ts, ok := pi.RecordSourceTimestamp(rfc)
-	if !ok || ts.TimestampUs != 1_796_720_400_250_000 {
-		t.Fatalf("rfc timestamp got (%+v, %v)", ts, ok)
-	}
-
-	for _, line := range [][]byte{
-		[]byte(`{"type":"message","id":"m2","timestamp":"not-a-timestamp","message":{"role":"user","timestamp":1700000000123,"content":[{"type":"text","text":"hi"}]}}`),
-		[]byte(`{"type":"message","timestamp":123,"message":{"timestamp":1700000000123}}`),
-	} {
-		got, ok := pi.RecordSourceTimestamp(line)
-		if !ok || got.TimestampUs != 1_700_000_000_123_000 || got.Provenance.PrecisionUs != 1000 {
-			t.Fatalf("fallback timestamp for %s got (%+v, %v)", line, got, ok)
-		}
-	}
-
-	for _, bad := range [][]byte{
-		[]byte(`{"type":"message","message":{"timestamp":-1}}`),
-		[]byte(`{"type":"message","message":"invalid"}`),
-		[]byte(`{"type":"message","timestamp":"2026-12-08T09:00:00Z","message":{bad`),
-	} {
-		if got, ok := pi.RecordSourceTimestamp(bad); ok {
-			t.Errorf("expected no timestamp for %s, got %+v", bad, got)
 		}
 	}
 }

@@ -354,9 +354,9 @@ func TestReadTrustReturnsValidatedTrustEvidenceAndStamps(t *testing.T) {
 		len(ev.EvidenceRefs) != 2 {
 		t.Fatalf("unexpected TrustEvidence: %+v", ev)
 	}
-	tsInit, err := ReadTrustStore(context.Background(), cli, cfg)
+	tsInit, err := repo.ReadAgyTrustStore(context.Background(), cli, cfg)
 	if err != nil {
-		t.Fatalf("ReadTrustStore: %v", err)
+		t.Fatalf("ReadAgyTrustStore: %v", err)
 	}
 	if st, matched, err := tsInit.Lookup("/work/root/evertrace/hosts/adapter"); err != nil || st != model.TrustTrusted || matched != "/work/root/evertrace" || len(tsInit.Digest()) != 64 {
 		t.Fatalf("unexpected AgyTrustStore lookup: state=%s matched=%q digestLen=%d err=%v", st, matched, len(tsInit.Digest()), err)
@@ -372,12 +372,12 @@ func TestReadTrustReturnsValidatedTrustEvidenceAndStamps(t *testing.T) {
 		t.Fatalf("expected empty root to return TrustUnknown, got %+v", evOverride)
 	}
 
-	stamp1, _, err := ProbeTrustStamp(context.Background(), cli, cfg)
+	stamp1, _, err := repo.ProbeAgyTrustStamp(context.Background(), cli, cfg)
 	if err != nil {
-		t.Fatalf("ProbeTrustStamp 1: %v", err)
+		t.Fatalf("ProbeAgyTrustStamp 1: %v", err)
 	}
 	write600(t, settings, []byte(`{"trustedWorkspaces":["/work/changed"]}`))
-	stamp2, _, err := ProbeTrustStamp(context.Background(), cli, cfg)
+	stamp2, _, err := repo.ProbeAgyTrustStamp(context.Background(), cli, cfg)
 	if err != nil || stamp1.Equal(stamp2) {
 		t.Fatalf("expected stamp change on edit, err=%v", err)
 	}
@@ -386,22 +386,22 @@ func TestReadTrustReturnsValidatedTrustEvidenceAndStamps(t *testing.T) {
 	write600(t, outside, []byte(`{"trustedWorkspaces":["/work"]}`))
 	_ = os.Remove(settings)
 	_ = os.Symlink(outside, settings)
-	if _, err := ReadTrustStore(context.Background(), cli, cfg); !errors.Is(err, ErrTrustUnsafePath) {
+	if _, err := repo.ReadAgyTrustStore(context.Background(), cli, cfg); !errors.Is(err, repo.ErrTrustUnsafePath) {
 		t.Fatalf("expected ErrTrustUnsafePath on symlink settings.json, got %v", err)
 	}
 
 	_ = os.Remove(settings)
 	write600(t, settings, []byte(`{"trustedWorkspaces":"not-array"}`))
-	if _, err := ReadTrustStore(context.Background(), cli, cfg); !errors.Is(err, ErrTrustInvalidFormat) {
+	if _, err := repo.ReadAgyTrustStore(context.Background(), cli, cfg); !errors.Is(err, repo.ErrTrustInvalidFormat) {
 		t.Fatalf("expected ErrTrustInvalidFormat on malformed settings.json, got %v", err)
 	}
 	write600(t, settings, []byte(`{"trustedWorkspaces":["/work"]}`))
-	ts, err := ReadTrustStore(context.Background(), cli, cfg)
+	ts, err := repo.ReadAgyTrustStore(context.Background(), cli, cfg)
 	if err != nil {
-		t.Fatalf("ReadTrustStore: %v", err)
+		t.Fatalf("ReadAgyTrustStore: %v", err)
 	}
 	for _, badPath := range []string{"relative", "/work/../escape"} {
-		if _, _, err := ts.Lookup(badPath); !errors.Is(err, ErrTrustUnsafePath) {
+		if _, _, err := ts.Lookup(badPath); !errors.Is(err, repo.ErrTrustUnsafePath) {
 			t.Fatalf("expected ErrTrustUnsafePath for %q, got %v", badPath, err)
 		}
 	}

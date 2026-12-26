@@ -345,7 +345,9 @@ func TestEnrichStateDBDynamicColumnsAndSafetyGuards(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	titles := FetchThreadTitles(context.Background(), sessions, []string{id})
+	a := New()
+	defer a.Close()
+	titles := a.fetchThreadTitles(context.Background(), sessions, []string{id})
 	got, ok := titles[id]
 	if !ok || got.Title != "Minimal Schema Title" || got.IsSubagent {
 		t.Fatalf("unexpected dynamic-column title lookup: %+v ok=%v", got, ok)
@@ -359,7 +361,7 @@ func TestEnrichStateDBDynamicColumnsAndSafetyGuards(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(tmp, "session_index.jsonl")); err != nil {
 		t.Fatal(err)
 	}
-	titles = FetchThreadTitles(context.Background(), sessions, []string{id})
+	titles = a.fetchThreadTitles(context.Background(), sessions, []string{id})
 	if titles[id].Title != "Minimal Schema Title" {
 		t.Fatalf("symlinked session_index.jsonl must not be trusted, got %q", titles[id].Title)
 	}
@@ -382,8 +384,6 @@ func TestEnrichStateDBDynamicColumnsAndSafetyGuards(t *testing.T) {
 	}
 	_ = db2.Close()
 
-	a := New()
-	defer a.Close()
 	a.EnrichBatch(context.Background(), sessions, cands)
 	if !strings.Contains(cands[204].Title, "[REDACTED]") || strings.Contains(cands[204].Title, "supersecret12345") {
 		t.Fatalf("expected EnrichBatch to redact secret in 205th title, got %q", cands[204].Title)

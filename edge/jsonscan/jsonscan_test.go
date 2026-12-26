@@ -1,7 +1,6 @@
 package jsonscan_test
 
 import (
-	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -152,27 +151,6 @@ func TestExtractRootStringFieldAndLenientParsers(t *testing.T) {
 	}
 	if _, ok := jsonscan.ParseLenientInt64([]byte(`1.5`)); ok {
 		t.Fatal("expected float rejected by ParseLenientInt64")
-	}
-}
-
-func TestScanJSONLBoundedLines(t *testing.T) {
-	input := "{\"a\":1}\n{\"b\":2}\r\n{\"truncated\":"
-	var lines []string
-	err := jsonscan.ScanJSONL(strings.NewReader(input), 64, func(line []byte) error {
-		lines = append(lines, string(line))
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("ScanJSONL failed: %v", err)
-	}
-	if len(lines) != 3 || lines[0] != `{"a":1}` || lines[1] != `{"b":2}` || lines[2] != `{"truncated":` {
-		t.Fatalf("unexpected lines: %#v", lines)
-	}
-
-	oversized := strings.Repeat("x", 100) + "\n"
-	err = jsonscan.ScanJSONL(strings.NewReader(oversized), 64, func([]byte) error { return nil })
-	if !errors.Is(err, jsonscan.ErrLineTooLong) {
-		t.Fatalf("expected ErrLineTooLong, got %v", err)
 	}
 }
 

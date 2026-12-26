@@ -480,34 +480,6 @@ func loadAtomsInto(conn *sqlite3.Conn, repoKey string, snap *repoSnapshot) error
 	return nil
 }
 
-func loadProcedureUsageSummaries(
-	r store.Reader,
-	procRevs map[model.RevisionID]model.ProcedurePublicationState,
-) (map[model.RevisionID]*ProcedureUsageSummary, error) {
-	if len(procRevs) == 0 {
-		return nil, nil
-	}
-	revIDs := make([]string, 0, len(procRevs))
-	for revID := range procRevs {
-		revIDs = append(revIDs, revID.String())
-	}
-	raw, err := store.LoadProcedureUsageSummaries(r, revIDs)
-	if err != nil {
-		return nil, err
-	}
-	summaries := make(map[model.RevisionID]*ProcedureUsageSummary, len(procRevs))
-	for revID, pub := range procRevs {
-		pubStr := string(pub)
-		dst := &ProcedureUsageSummary{PublicationState: &pubStr}
-		if src := raw[revID.String()]; src != nil && src.PublicationState != nil {
-			ps := *src.PublicationState
-			dst.PublicationState = &ps
-		}
-		summaries[revID] = dst
-	}
-	return summaries, nil
-}
-
 func loadProceduresInto(r store.Reader, repoKey string, snap *repoSnapshot) error {
 	conn := r.Conn()
 	type activeCand struct {
@@ -516,7 +488,6 @@ func loadProceduresInto(r store.Reader, repoKey string, snap *repoSnapshot) erro
 		seq int64
 	}
 	activeCands := make(map[model.ProcedureID]activeCand)
-	activePubByRev := make(map[model.RevisionID]model.ProcedurePublicationState)
 
 	recordProcRow := func(stmt *sqlite3.Stmt) error {
 		isCur := sqlite.ScanBool(stmt, 0)
@@ -594,19 +565,11 @@ func loadProceduresInto(r store.Reader, repoKey string, snap *repoSnapshot) erro
 		}
 	}
 
-	for _, c := range activeCands {
-		activePubByRev[c.rev.RevisionID] = c.pub
-	}
-	summaries, err := loadProcedureUsageSummaries(r, activePubByRev)
-	if err != nil {
-		return err
-	}
 	for pid, c := range activeCands {
 		snap.ActiveProcs[pid] = activeRepoProcedure{
 			Revision:         c.rev,
 			PublicationState: c.pub,
 			Seq:              c.seq,
-			Usage:            summaries[c.rev.RevisionID],
 		}
 	}
 	return nil

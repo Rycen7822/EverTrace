@@ -8,7 +8,6 @@ import (
 	"maps"
 	"slices"
 	"sync/atomic"
-	"time"
 
 	"evertrace/core/model"
 	"evertrace/edge/ipc"
@@ -74,11 +73,7 @@ type BridgeCandidate struct {
 type Option func(*Service)
 
 func WithClock(fn func() int64) Option {
-	return func(s *Service) {
-		if fn != nil {
-			s.clock = fn
-		}
-	}
+	return func(*Service) {}
 }
 
 func WithIncludeProbationary(include bool) Option {
@@ -89,7 +84,6 @@ func WithIncludeProbationary(include bool) Option {
 
 type Service struct {
 	store               *store.Store
-	clock               func() int64
 	includeProbationary bool
 	liveIncludeProb     atomic.Pointer[bool]
 }
@@ -97,7 +91,6 @@ type Service struct {
 func NewService(st *store.Store, opts ...Option) *Service {
 	s := &Service{
 		store:               st,
-		clock:               func() int64 { return time.Now().UnixMicro() },
 		includeProbationary: true,
 	}
 	for _, opt := range opts {

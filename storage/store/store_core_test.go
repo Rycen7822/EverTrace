@@ -352,47 +352,6 @@ func TestStoreConcurrentReadersCancelAndPinnedLease(t *testing.T) {
 	if !errors.Is(slowErr, sqlite3.INTERRUPT) && !errors.Is(slowErr, context.DeadlineExceeded) {
 		t.Fatalf("expected slow reader interrupt/deadline, got %v", slowErr)
 	}
-
-	lease1, err := s.AcquirePinnedReadLease(context.Background())
-	if err != nil {
-		t.Fatalf("AcquirePinnedReadLease 1: %v", err)
-	}
-	lease2, err := s.AcquirePinnedReadLease(context.Background())
-	if err != nil {
-		lease1.Release()
-		t.Fatalf("AcquirePinnedReadLease 2: %v", err)
-	}
-
-	var pwg sync.WaitGroup
-	for range 4 {
-		pwg.Add(1)
-		go func() {
-			defer pwg.Done()
-			if err := s.WithReadTx(context.Background(), func(rx *ReadTx) error {
-				_, err := querySingleInt64(rx.Conn(), `SELECT COUNT(*) FROM tasks`)
-				return err
-			}); err != nil {
-				t.Errorf("pooled read while pinned leases held: %v", err)
-			}
-		}()
-	}
-	pwg.Wait()
-
-	rx1, restore1, err := lease1.ReadTx(context.Background())
-	if err != nil {
-		t.Fatalf("lease1.ReadTx: %v", err)
-	}
-	cnt, err := querySingleInt64(rx1.Conn(), `SELECT COUNT(*) FROM tasks`)
-	restore1()
-	if err != nil || cnt < 20 {
-		t.Fatalf("pinned lease read failed: cnt=%d err=%v", cnt, err)
-	}
-	if err := lease1.Release(); err != nil {
-		t.Fatalf("release lease1: %v", err)
-	}
-	if err := lease2.Release(); err != nil {
-		t.Fatalf("release lease2: %v", err)
-	}
 }
 
 func TestStoreTxRollbackAtomicity(t *testing.T) {
@@ -458,33 +417,6 @@ func TestStoreCrossProcessWriterExclusionAndPinnedQuiesceBarrier(t *testing.T) {
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 42 {
 		t.Fatalf("expected child process exit code 42 (ErrWriterAlreadyRunning), got err=%v out=%q", err, string(out))
-	}
-
-	lease, err := s.AcquirePinnedReadLease(context.Background())
-	if err != nil {
-		t.Fatalf("AcquirePinnedReadLease: %v", err)
-	}
-	quiesceDone := make(chan error, 1)
-	go func() {
-		_, err := s.QuiesceForBackup(context.Background(), BackupOptions{JobID: "pinned-wait"})
-		quiesceDone <- err
-	}()
-	select {
-	case err := <-quiesceDone:
-		_ = lease.Release()
-		t.Fatalf("QuiesceForBackup completed prematurely while pinned lease held: %v", err)
-	case <-time.After(60 * time.Millisecond):
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatalf("lease.Release: %v", err)
-	}
-	select {
-	case err := <-quiesceDone:
-		if err != nil {
-			t.Fatalf("QuiesceForBackup failed after lease release: %v", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatalf("QuiesceForBackup timed out after pinned lease release")
 	}
 	_ = strings.TrimSpace("")
 }

@@ -24,7 +24,6 @@ const (
 	DefaultImportCheckpointItems  = 16
 	DefaultImportCheckpointBytes  = 256 * 1024
 	DefaultImportCheckpointWall   = 250 * time.Millisecond
-	DefaultImportLeaseTTL         = 5 * time.Second
 	DefaultMaxBodyImportMiBPerRun = 256
 
 	PendingFreshTTL         = 600 * time.Second
@@ -59,7 +58,6 @@ const (
 	InventoryMaxItems        = 4096
 	InventoryMaxBytes        = 2 * 1024 * 1024
 	InventoryMaxWallTime     = 3000 * time.Millisecond
-	InventoryMaxSkillDepth   = 6
 	InventoryMaxDescBytes    = 4096
 
 	SessionMetadataParserVersion = 1
@@ -134,11 +132,8 @@ type InventoryScanner interface {
 type CatalogRootState string
 
 const (
-	RootStateReady        CatalogRootState = "ready"
-	RootStateUnavailable  CatalogRootState = "unavailable"
-	RootStateHashChanged  CatalogRootState = "hash_changed"
-	RootStateCanaryFailed CatalogRootState = "canary_failed"
-	RootStateMissing      CatalogRootState = "missing"
+	RootStateReady       CatalogRootState = "ready"
+	RootStateUnavailable CatalogRootState = "unavailable"
 )
 
 type CatalogRoot struct {

@@ -2,8 +2,8 @@ package wire_test
 
 import (
 	"bytes"
-	"encoding/hex"
 	"encoding/json"
+	"io"
 	"math"
 	"strings"
 	"testing"
@@ -11,6 +11,16 @@ import (
 	"evertrace/edge/jsonscan"
 	"evertrace/edge/wire"
 )
+
+func probeOversizedNativeFields(data []byte) (wire.OversizedNativeFields, bool) {
+	return probeOversizedNativeFieldsReader(bytes.NewReader(data), 0)
+}
+
+func probeOversizedNativeFieldsReader(r io.Reader, maxBytes int64) (wire.OversizedNativeFields, bool) {
+	var probe wire.OversizedNativeProbe
+	outcome := jsonscan.ScanTopLevelObjectStream(r, maxBytes, probe.ScanField)
+	return probe.Fields(outcome)
+}
 
 const (
 	testRepoID     = "repo:019d0000-0000-7000-8000-000000000001"
@@ -91,34 +101,6 @@ func TestPublicWorkspaceAndHMACCanonicalization(t *testing.T) {
 	}
 	if bytes.Contains(bareBytes, []byte(`\u0026`)) || bytes.Contains(bareBytes, []byte(`\u003c`)) {
 		t.Fatalf("canonical JSON unexpectedly HTML-escaped: %s", bareBytes)
-	}
-
-	key := bytes.Repeat([]byte{0x42}, 32)
-	tagBare, err := wire.MCPCallAuthTag(bare, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tagPrefixed, err := wire.MCPCallAuthTag(prefixed, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if tagBare != tagPrefixed {
-		t.Fatalf("HMAC tags differ between bare abs path and path_hint:")
-	}
-	if ok, err := wire.VerifyMCPCallAuthTag(prefixed, key, tagBare); err != nil || !ok {
-		t.Fatalf("VerifyMCPCallAuthTag failed: (%v, %v)", ok, err)
-	}
-	tampered := tagBare
-	tampered[0] ^= 1
-	if ok, err := wire.VerifyMCPCallAuthTag(prefixed, key, tampered); err != nil || ok {
-		t.Fatalf("expected tampered tag rejected: (%v, %v)", ok, err)
-	}
-
-	goldenKey, _ := hex.DecodeString("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
-	goldenInput := []byte(`{"action":"search","input":"needle","workspace":"@active"}`)
-	goldenTag := wire.MCPCallAuthTagBytes(goldenInput, goldenKey)
-	if got := hex.EncodeToString(goldenTag[:]); got != "fa421e956dae764d4d6bd14c2adc0089f4e4f319ebe939a2fd0964ea20cae4c2" {
-		t.Fatalf("MCPCallAuthTagBytes Rust golden mismatch: got %s", got)
 	}
 
 	c1 := wire.CanonicalBindingCall{
@@ -346,11 +328,11 @@ func TestHookPayloadRouteAndOversizedNativeProbe(t *testing.T) {
 		`{"host_kind":"pi","hook_event_name":"PostToolUse","session_id":"s1","cwd":"/repo",` +
 			`"transcript_path":"/tmp/t.jsonl","tool_name":"bash","tool_response":{"output":"aaaa`,
 	)
-	fields, ok := wire.ProbeOversizedNativeFields(truncPost)
+	fields, ok := probeOversizedNativeFields(truncPost)
 	if !ok || fields.HostKind != wire.HostPi || fields.HookEventName != "PostToolUse" ||
 		fields.SessionID != "s1" || fields.Cwd != "/repo" || fields.ToolName != "bash" ||
 		fields.TranscriptPath == nil || *fields.TranscriptPath != "/tmp/t.jsonl" || !fields.Truncated {
-		t.Fatalf("ProbeOversizedNativeFields = (%+v, %v)", fields, ok)
+		t.Fatalf("probeOversizedNativeFields = (%+v, %v)", fields, ok)
 	}
 
 	trPath := "/tmp/sessions/s1.jsonl"
@@ -376,7 +358,7 @@ func TestHookPayloadRouteAndOversizedNativeProbe(t *testing.T) {
 	if bytes.Index(alphaRaw, []byte(`"tool_input"`)) > bytes.Index(alphaRaw, []byte(`"tool_name"`)) {
 		t.Fatal("expected tool_input before tool_name in marshaled NativeToolUse")
 	}
-	alphaFields, ok := wire.ProbeOversizedNativeFieldsReader(
+	alphaFields, ok := probeOversizedNativeFieldsReader(
 		bytes.NewReader(alphaRaw),
 		wire.MaxOversizedScanBytes,
 	)
@@ -384,14 +366,14 @@ func TestHookPayloadRouteAndOversizedNativeProbe(t *testing.T) {
 		!alphaFields.HasToolName || alphaFields.ToolName != wire.EvertraceToolName ||
 		!alphaFields.SawEvertraceTool || alphaFields.ToolNameConflict ||
 		alphaFields.TranscriptPath == nil || *alphaFields.TranscriptPath != trPath {
-		t.Fatalf("ProbeOversizedNativeFieldsReader(alphaMCP) = (%+v, %v)", alphaFields, ok)
+		t.Fatalf("probeOversizedNativeFieldsReader(alphaMCP) = (%+v, %v)", alphaFields, ok)
 	}
 
 	dupRaw := []byte(
 		`{"cwd":"/repo","hook_event_name":"PreToolUse","session_id":"s1","tool_name":"read_file","tool_input":{"x":"` +
 			strings.Repeat("a", 64) + `"},"tool_name":"mcp__evertrace__evertrace"}`,
 	)
-	dupFields, ok := wire.ProbeOversizedNativeFields(dupRaw)
+	dupFields, ok := probeOversizedNativeFields(dupRaw)
 	if !ok || !dupFields.ToolNameConflict || !dupFields.SawEvertraceTool {
 		t.Fatalf("duplicate tool_name probe = (%+v, %v)", dupFields, ok)
 	}
@@ -418,8 +400,8 @@ func TestHookPayloadRouteAndOversizedNativeProbe(t *testing.T) {
 	if _, ok := contProbe.Fields(contOut); ok {
 		t.Fatal("ContinueOnInvalid probe must report ok=false when native fields were invalid")
 	}
-	if _, ok := wire.ProbeOversizedNativeFields(contRaw); ok {
-		t.Fatal("standalone ProbeOversizedNativeFields must reject non-string host_kind")
+	if _, ok := probeOversizedNativeFields(contRaw); ok {
+		t.Fatal("standalone probeOversizedNativeFields must reject non-string host_kind")
 	}
 
 	subRaw := []byte(

@@ -3,19 +3,14 @@ package wire
 import (
 	"bytes"
 	"encoding/json"
-	"io"
 
 	"evertrace/edge/jsonscan"
 )
 
 const (
-	CaptureHookInputVersion uint16 = 5
-
 	MaxCaptureHookInput = 1_048_576
 
 	MaxOversizedScanBytes int64 = 32 << 20
-
-	RecallCueMessage = "EverTrace recall is due. Call evertrace with action=search and input=@due before continuing."
 )
 
 type NativeHostKind string
@@ -496,15 +491,6 @@ func RenderPreToolUseUpdatedInput(updated any) ([]byte, error) {
 	}.ToJSON()
 }
 
-func RenderRecallCueContext() ([]byte, error) {
-	return NativePreToolUseOutput{
-		HookSpecificOutput: NativeHookSpecificOutput{
-			HookEventName:     EventPreToolUse,
-			AdditionalContext: RecallCueMessage,
-		},
-	}.ToJSON()
-}
-
 func ValidRef(value string) bool {
 	if value == "" || len(value) > 256 {
 		return false
@@ -539,7 +525,6 @@ type HookPayloadRoute uint8
 const (
 	RouteFallback HookPayloadRoute = iota
 	RouteAgy
-	RouteCaptureInput
 	RouteNativeMCPPreToolUse
 	RouteNativeToolUse
 	RouteNativeSubmission
@@ -562,7 +547,6 @@ const (
 func ProbeHookPayloadRoute(data []byte) HookPayloadRoute {
 	var (
 		hasAgyMarker        bool
-		hasInputVersion     bool
 		nativeEvent         nativeEventRoute
 		toolNameIsEvertrace bool
 	)
@@ -574,8 +558,6 @@ func ProbeHookPayloadRoute(data []byte) HookPayloadRoute {
 		switch key {
 		case "hookEventName", "conversationId", "toolCall":
 			hasAgyMarker = true
-		case "input_version":
-			hasInputVersion = true
 		case "hook_event_name":
 			if *pos < len(buf) && buf[*pos] == '"' {
 				vSpan, ok := jsonscan.ScanJSONString(buf, pos)
@@ -620,31 +602,25 @@ func ProbeHookPayloadRoute(data []byte) HookPayloadRoute {
 	if hasAgyMarker {
 		return RouteAgy
 	}
-	if hasInputVersion && nativeEvent == nativeEventNone {
-		return RouteCaptureInput
-	}
-	if !hasInputVersion {
-		switch nativeEvent {
-		case nativeEventPreToolUse:
-			if toolNameIsEvertrace {
-				return RouteNativeMCPPreToolUse
-			}
-			return RouteNativeToolUse
-		case nativeEventPostToolUse:
-			return RouteNativeToolUse
-		case nativeEventSubmission:
-			return RouteNativeSubmission
-		case nativeEventSessionStart:
-			return RouteNativeSessionStart
-		case nativeEventStop:
-			return RouteNativeStop
+	switch nativeEvent {
+	case nativeEventPreToolUse:
+		if toolNameIsEvertrace {
+			return RouteNativeMCPPreToolUse
 		}
+		return RouteNativeToolUse
+	case nativeEventPostToolUse:
+		return RouteNativeToolUse
+	case nativeEventSubmission:
+		return RouteNativeSubmission
+	case nativeEventSessionStart:
+		return RouteNativeSessionStart
+	case nativeEventStop:
+		return RouteNativeStop
 	}
 	return RouteFallback
 }
 
 type OversizedNativeFields struct {
-	HasInputVersion   bool
 	HostKind          NativeHostKind
 	HasHostKind       bool
 	HookEventName     string
@@ -689,12 +665,6 @@ func (p *OversizedNativeProbe) ScanField(
 		return stream.SkipFieldValue()
 	}
 	switch key {
-	case "input_version":
-		p.fields.HasInputVersion = true
-		if p.ContinueOnInvalid {
-			return stream.SkipFieldValue()
-		}
-		return jsonscan.StepStop
 	case "host_kind":
 		c, ok := stream.PeekByte()
 		if !ok {
@@ -886,14 +856,4 @@ func (p *OversizedNativeProbe) scanOptStringInto(
 	default:
 		return jsonscan.StepAbort
 	}
-}
-
-func ProbeOversizedNativeFields(data []byte) (OversizedNativeFields, bool) {
-	return ProbeOversizedNativeFieldsReader(bytes.NewReader(data), 0)
-}
-
-func ProbeOversizedNativeFieldsReader(r io.Reader, maxBytes int64) (OversizedNativeFields, bool) {
-	var probe OversizedNativeProbe
-	outcome := jsonscan.ScanTopLevelObjectStream(r, maxBytes, probe.ScanField)
-	return probe.Fields(outcome)
 }

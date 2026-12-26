@@ -8,14 +8,9 @@ import (
 type SemanticDigestTrigger string
 
 const (
-	DigestTriggerPhaseTransition    SemanticDigestTrigger = "phase_transition"
-	DigestTriggerStrategyPivot      SemanticDigestTrigger = "strategy_pivot"
-	DigestTriggerVerifierTransition SemanticDigestTrigger = "verifier_transition"
-	DigestTriggerAdoptedDecision    SemanticDigestTrigger = "adopted_decision"
-	DigestTriggerExperimentTerminal SemanticDigestTrigger = "experiment_terminal"
-	DigestTriggerBudgetBackstop     SemanticDigestTrigger = "budget_backstop"
-	DigestTriggerEpisodeFinal       SemanticDigestTrigger = "episode_finalization"
-	DigestTriggerSourceMessages     SemanticDigestTrigger = "source_messages"
+	DigestTriggerBudgetBackstop SemanticDigestTrigger = "budget_backstop"
+	DigestTriggerEpisodeFinal   SemanticDigestTrigger = "episode_finalization"
+	DigestTriggerSourceMessages SemanticDigestTrigger = "source_messages"
 )
 
 type SemanticDigestStatus string

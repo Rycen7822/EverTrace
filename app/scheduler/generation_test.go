@@ -32,7 +32,7 @@ func assertFailedStaleGeneration(t *testing.T, job *store.Job, label string) {
 	if job.State != "failed" {
 		t.Fatalf("%s: expected state=failed, got state=%q (gen=%d)", label, job.State, job.TargetGeneration)
 	}
-	audit, ok := DecodeTerminalAudit(job.TerminalJSON)
+	audit, ok := store.DecodeTerminalAudit(job.TerminalJSON)
 	if !ok || audit.Outcome != "failed" || audit.Reason != "stale_generation" {
 		t.Fatalf("%s: expected terminal failed/stale_generation, got raw=%v audit=%+v", label, job.TerminalJSON, audit)
 	}
@@ -58,8 +58,8 @@ func TestClaimJob_SupersedesOlderGenerationWhenNewerClaimedOrSucceeded(t *testin
 		t.Fatalf("New scheduler: %v", err)
 	}
 
-	j1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:k2", "obs:1", 5, 1, 1, cfgHash, nil, "")
-	j2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:k2", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	j1 := makeQueuedJob(JobKindPhysicalNormalization, "norm:k2", "obs:1", 5, 1, 1, cfgHash, nil, "")
+	j2 := makeQueuedJob(JobKindPhysicalNormalization, "norm:k2", "obs:2", 5, 2, 2, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		if err := tx.UpsertJob(j1); err != nil {
 			return err
@@ -69,7 +69,7 @@ func TestClaimJob_SupersedesOlderGenerationWhenNewerClaimedOrSucceeded(t *testin
 		t.Fatalf("seed j1/j2: %v", err)
 	}
 
-	selected, err := SelectJobs([]store.Job{j1, j2}, CaptureNormal, false, clk.NowUS())
+	selected, err := SelectJobs([]store.Job{j1, j2}, clk.NowUS())
 	if err != nil || len(selected) != 1 || selected[0].Job.JobID != j2.JobID {
 		t.Fatalf("expected SelectJobs to choose gen=2 (%s), got %+v err=%v", j2.JobID, selected, err)
 	}
@@ -89,8 +89,8 @@ func TestClaimJob_SupersedesOlderGenerationWhenNewerClaimedOrSucceeded(t *testin
 	assertFailedStaleGeneration(t, mustGetJob(t, st, j1.JobID), "j1 after j2 leased")
 
 	extLeaseUntil := clk.NowUS() + 5_000_000
-	extJ1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:ext-leased", "obs:1", 5, 1, 1, cfgHash, nil, "")
-	extJ2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:ext-leased", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	extJ1 := makeQueuedJob(JobKindPhysicalNormalization, "norm:ext-leased", "obs:1", 5, 1, 1, cfgHash, nil, "")
+	extJ2 := makeQueuedJob(JobKindPhysicalNormalization, "norm:ext-leased", "obs:2", 5, 2, 2, cfgHash, nil, "")
 	extJ2.State = "leased"
 	extJ2.LeaseUntilUS = &extLeaseUntil
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
@@ -107,9 +107,9 @@ func TestClaimJob_SupersedesOlderGenerationWhenNewerClaimedOrSucceeded(t *testin
 	}
 	assertFailedStaleGeneration(t, mustGetJob(t, st, extJ1.JobID), "extJ1 behind leased extJ2")
 
-	doneTerm := EncodeTerminalAudit("succeeded", "completed", nil)
-	succJ1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:succeeded", "obs:1", 5, 1, 1, cfgHash, nil, "")
-	succJ2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:succeeded", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	doneTerm := store.EncodeTerminalAudit("succeeded", "completed", nil)
+	succJ1 := makeQueuedJob(JobKindPhysicalNormalization, "norm:succeeded", "obs:1", 5, 1, 1, cfgHash, nil, "")
+	succJ2 := makeQueuedJob(JobKindPhysicalNormalization, "norm:succeeded", "obs:2", 5, 2, 2, cfgHash, nil, "")
 	succJ2.State = "succeeded"
 	succJ2.TerminalJSON = &doneTerm
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
@@ -126,8 +126,8 @@ func TestClaimJob_SupersedesOlderGenerationWhenNewerClaimedOrSucceeded(t *testin
 	}
 	assertFailedStaleGeneration(t, mustGetJob(t, st, succJ1.JobID), "succJ1 behind succeeded succJ2")
 
-	dirJ1 := makeQueuedJob(JobKindSupportClosure, "sc:direct", "sc:1", 1, 1, 1, cfgHash, nil, "")
-	dirJ2 := makeQueuedJob(JobKindSupportClosure, "sc:direct", "sc:2", 1, 2, 2, cfgHash, nil, "")
+	dirJ1 := makeQueuedJob(JobKindCoreAutomatic, "core:direct", "core:1", 1, 1, 1, cfgHash, nil, "")
+	dirJ2 := makeQueuedJob(JobKindCoreAutomatic, "core:direct", "core:2", 1, 2, 2, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		if err := tx.UpsertJob(dirJ1); err != nil {
 			return err
@@ -173,13 +173,8 @@ func TestClaimJob_AllJobKindsRejectSupersededGenerationAndScopeByKind(t *testing
 		target  string
 		modelID *string
 	}{
-		{kind: JobKindCaptureReconciliation, target: "obs:1"},
-		{kind: JobKindSupportClosure, target: "sc:1"},
 		{kind: JobKindCoreAutomatic, target: "core:1"},
-		{kind: JobKindObjectsProjection, target: "proj:1"},
 		{kind: JobKindPhysicalNormalization, target: "norm:1"},
-		{kind: JobKindProcedurePromotion, target: model.NewRevisionID().String()},
-		{kind: JobKindProcedureUsage, target: "proc:1"},
 		{kind: JobKindSessionImport, target: "src:1"},
 		{kind: JobKindCapabilityInventory, target: repoID + "@1"},
 		{kind: JobKindRepoScopePurge, target: repoID},
@@ -193,9 +188,6 @@ func TestClaimJob_AllJobKindsRejectSupersededGenerationAndScopeByKind(t *testing
 			newJob := makeQueuedJob(tc.kind, idem, tc.target, 1, 2, 2, cfgHash, tc.modelID, "")
 			newJob.State = "leased"
 			newJob.LeaseUntilUS = &leaseUntil
-			if tc.kind == JobKindObjectsProjection {
-				oldJob.ConfigHash = [32]byte{0xFF}
-			}
 
 			if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 				if err := tx.UpsertJob(oldJob); err != nil {
@@ -218,10 +210,10 @@ func TestClaimJob_AllJobKindsRejectSupersededGenerationAndScopeByKind(t *testing
 	}
 
 	sharedIdem := "cross-kind:same-key"
-	otherKindGen2 := makeQueuedJob(JobKindSupportClosure, sharedIdem, "t1", 1, 2, 2, cfgHash, nil, "")
+	otherKindGen2 := makeQueuedJob(JobKindCoreAutomatic, sharedIdem, "t1", 1, 2, 2, cfgHash, nil, "")
 	otherKindGen2.State = "leased"
 	otherKindGen2.LeaseUntilUS = &leaseUntil
-	thisKindGen1 := makeQueuedJob(JobKindCaptureReconciliation, sharedIdem, "t1", 1, 1, 1, cfgHash, nil, "")
+	thisKindGen1 := makeQueuedJob(JobKindPhysicalNormalization, sharedIdem, "t1", 1, 1, 1, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		if err := tx.UpsertJob(otherKindGen2); err != nil {
 			return err
@@ -253,7 +245,7 @@ func TestClaimJob_FailedHigherGenBlocksOlderGenButAllowsRetryAndNewerGen(t *test
 		t.Fatalf("New scheduler: %v", err)
 	}
 
-	j1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:fail-then-recover", "obs:1", 5, 1, 1, cfgHash, nil, "")
+	j1 := makeQueuedJob(JobKindPhysicalNormalization, "norm:fail-then-recover", "obs:1", 5, 1, 1, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(j1)
 	}); err != nil {
@@ -264,7 +256,7 @@ func TestClaimJob_FailedHigherGenBlocksOlderGenButAllowsRetryAndNewerGen(t *test
 		t.Fatalf("expected initial j1 claimed, got (%+v, %v)", claimed1, err)
 	}
 
-	j2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:fail-then-recover", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	j2 := makeQueuedJob(JobKindPhysicalNormalization, "norm:fail-then-recover", "obs:2", 5, 2, 2, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(j2)
 	}); err != nil {
@@ -289,7 +281,7 @@ func TestClaimJob_FailedHigherGenBlocksOlderGenButAllowsRetryAndNewerGen(t *test
 		t.Fatalf("superseded expired j1 attempt changed: got %d want %d", recoveredJ1.Attempt, claimed1.Attempt)
 	}
 
-	queuedOlderJ1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:fail-then-recover", "obs:1b", 5, 1, 1, cfgHash, nil, "")
+	queuedOlderJ1 := makeQueuedJob(JobKindPhysicalNormalization, "norm:fail-then-recover", "obs:1b", 5, 1, 1, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(queuedOlderJ1)
 	}); err != nil {
@@ -322,7 +314,7 @@ func TestClaimJob_FailedHigherGenBlocksOlderGenButAllowsRetryAndNewerGen(t *test
 		t.Fatalf("FinishJob(retryJ2 failed): %v", err)
 	}
 
-	j3 := makeQueuedJob(JobKindCaptureReconciliation, "cap:fail-then-recover", "obs:3", 5, 3, 3, cfgHash, nil, "")
+	j3 := makeQueuedJob(JobKindPhysicalNormalization, "norm:fail-then-recover", "obs:3", 5, 3, 3, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(j3)
 	}); err != nil {
@@ -340,8 +332,8 @@ func TestRunOnce_MultiGenerationNeverExecutesSupersededJob(t *testing.T) {
 	effCfg := config.DefaultEffectiveConfig()
 	cfgHash := effCfg.Hash()
 
-	j1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:runonce", "obs:1", 5, 1, 1, cfgHash, nil, "")
-	j2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:runonce", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	j1 := makeQueuedJob(JobKindPhysicalNormalization, "norm:runonce", "obs:1", 5, 1, 1, cfgHash, nil, "")
+	j2 := makeQueuedJob(JobKindPhysicalNormalization, "norm:runonce", "obs:2", 5, 2, 2, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		if err := tx.UpsertJob(j1); err != nil {
 			return err
@@ -362,7 +354,7 @@ func TestRunOnce_MultiGenerationNeverExecutesSupersededJob(t *testing.T) {
 		Config: effCfg,
 		Clock:  clk,
 		CustomHandlers: map[string]JobExecutor{
-			JobKindCaptureReconciliation: func(ctx context.Context, job store.Job) (Progress, error) {
+			JobKindPhysicalNormalization: func(ctx context.Context, job store.Job) (Progress, error) {
 				mu.Lock()
 				executed = append(executed, job.TargetGeneration)
 				mu.Unlock()
@@ -392,7 +384,7 @@ func TestRunOnce_MultiGenerationNeverExecutesSupersededJob(t *testing.T) {
 		t.Fatalf("expected j2 succeeded, got %q", got.State)
 	}
 
-	lateJ1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:runonce", "obs:late", 5, 1, 1, cfgHash, nil, "")
+	lateJ1 := makeQueuedJob(JobKindPhysicalNormalization, "norm:runonce", "obs:late", 5, 1, 1, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(lateJ1)
 	}); err != nil {
@@ -419,10 +411,10 @@ func TestSelectJobs_FiltersOlderGenerationAgainstNonQueuedAndBackedOffRows(t *te
 
 	for _, state := range []string{"leased", "succeeded", "failed"} {
 		t.Run("higher_gen_"+state, func(t *testing.T) {
-			j1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:sel", "obs:1", 5, 1, 1, cfgHash, nil, "")
-			j2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:sel", "obs:2", 5, 2, 2, cfgHash, nil, "")
+			j1 := makeQueuedJob(JobKindPhysicalNormalization, "norm:sel", "obs:1", 5, 1, 1, cfgHash, nil, "")
+			j2 := makeQueuedJob(JobKindPhysicalNormalization, "norm:sel", "obs:2", 5, 2, 2, cfgHash, nil, "")
 			j2.State = state
-			selected, err := SelectJobs([]store.Job{j1, j2}, CaptureNormal, false, nowUS)
+			selected, err := SelectJobs([]store.Job{j1, j2}, nowUS)
 			if err != nil {
 				t.Fatalf("SelectJobs: %v", err)
 			}
@@ -435,7 +427,7 @@ func TestSelectJobs_FiltersOlderGenerationAgainstNonQueuedAndBackedOffRows(t *te
 	llm1 := makeQueuedJob(JobKindSemanticSynthesis, "syn:backoff", "rev:1", 0, 1, 1, cfgHash, &m, "")
 	llm2 := makeQueuedJob(JobKindSemanticSynthesis, "syn:backoff", "rev:2", 0, 2, 2, cfgHash, &m, "")
 	llm2.BackoffUntilUS = &futureBackoff
-	selected, err := SelectJobs([]store.Job{llm1, llm2}, CaptureNormal, false, nowUS)
+	selected, err := SelectJobs([]store.Job{llm1, llm2}, nowUS)
 	if err != nil {
 		t.Fatalf("SelectJobs(backed-off gen=2): %v", err)
 	}
@@ -443,18 +435,18 @@ func TestSelectJobs_FiltersOlderGenerationAgainstNonQueuedAndBackedOffRows(t *te
 		t.Fatalf("expected 0 selected while gen=2 is queued in backoff, got %+v", selected)
 	}
 
-	failed2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:retry", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	failed2 := makeQueuedJob(JobKindPhysicalNormalization, "norm:retry", "obs:2", 5, 2, 2, cfgHash, nil, "")
 	failed2.State = "failed"
-	retry2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:retry", "obs:2", 5, 2, 2, cfgHash, nil, "")
-	selected, err = SelectJobs([]store.Job{failed2, retry2}, CaptureNormal, false, nowUS)
+	retry2 := makeQueuedJob(JobKindPhysicalNormalization, "norm:retry", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	selected, err = SelectJobs([]store.Job{failed2, retry2}, nowUS)
 	if err != nil || len(selected) != 1 || selected[0].Job.JobID != retry2.JobID {
 		t.Fatalf("expected retry at gen=2 selected alongside failed gen=2, got (%+v, %v)", selected, err)
 	}
 
-	newer3 := makeQueuedJob(JobKindCaptureReconciliation, "cap:newer", "obs:3", 5, 3, 3, cfgHash, nil, "")
-	failed2b := makeQueuedJob(JobKindCaptureReconciliation, "cap:newer", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	newer3 := makeQueuedJob(JobKindPhysicalNormalization, "norm:newer", "obs:3", 5, 3, 3, cfgHash, nil, "")
+	failed2b := makeQueuedJob(JobKindPhysicalNormalization, "norm:newer", "obs:2", 5, 2, 2, cfgHash, nil, "")
 	failed2b.State = "failed"
-	selected, err = SelectJobs([]store.Job{failed2b, newer3}, CaptureNormal, false, nowUS)
+	selected, err = SelectJobs([]store.Job{failed2b, newer3}, nowUS)
 	if err != nil || len(selected) != 1 || selected[0].Job.JobID != newer3.JobID {
 		t.Fatalf("expected newer gen=3 selected alongside failed gen=2, got (%+v, %v)", selected, err)
 	}
@@ -468,12 +460,12 @@ func TestRecoverExpiredLeases_MarksSupersededGenerationFailedStale(t *testing.T)
 
 	expiredAt := clk.NowUS() - 1_000_000
 
-	j1 := makeQueuedJob(JobKindCaptureReconciliation, "cap:r2-027", "obs:1", 5, 1, 1, cfgHash, nil, "")
+	j1 := makeQueuedJob(JobKindPhysicalNormalization, "norm:r2-027", "obs:1", 5, 1, 1, cfgHash, nil, "")
 	j1.State = "leased"
 	j1.Attempt = 1
 	j1.LeaseUntilUS = &expiredAt
 
-	j2 := makeQueuedJob(JobKindCaptureReconciliation, "cap:r2-027", "obs:2", 5, 2, 2, cfgHash, nil, "")
+	j2 := makeQueuedJob(JobKindPhysicalNormalization, "norm:r2-027", "obs:2", 5, 2, 2, cfgHash, nil, "")
 	j2.State = "leased"
 	j2.Attempt = 2
 	j2.LeaseUntilUS = &expiredAt
@@ -516,23 +508,23 @@ func TestRecoverExpiredLeases_MarksSupersededGenerationFailedStale(t *testing.T)
 	activeLease := clk.NowUS() + 30_000_000
 	for _, newerState := range []string{"queued", "leased", "succeeded", "failed"} {
 		t.Run("newer_"+newerState, func(t *testing.T) {
-			idem := "cap:r2-027-" + newerState
-			oldExpired := makeQueuedJob(JobKindCaptureReconciliation, idem, "obs:old", 5, 1, 1, cfgHash, nil, "")
+			idem := "norm:r2-027-" + newerState
+			oldExpired := makeQueuedJob(JobKindPhysicalNormalization, idem, "obs:old", 5, 1, 1, cfgHash, nil, "")
 			oldExpired.State = "leased"
 			oldExpired.Attempt = 2
 			oldExpired.LeaseUntilUS = &expiredAt
 
-			newer := makeQueuedJob(JobKindCaptureReconciliation, idem, "obs:new", 5, 2, 2, cfgHash, nil, "")
+			newer := makeQueuedJob(JobKindPhysicalNormalization, idem, "obs:new", 5, 2, 2, cfgHash, nil, "")
 			newer.State = newerState
 			if newerState == "leased" {
 				newer.LeaseUntilUS = &activeLease
 			}
 			if newerState == "succeeded" {
-				term := EncodeTerminalAudit("succeeded", "completed", nil)
+				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
 				newer.TerminalJSON = &term
 			}
 			if newerState == "failed" {
-				term := EncodeTerminalAudit("failed", "source_unavailable", nil)
+				term := store.EncodeTerminalAudit("failed", "source_unavailable", nil)
 				newer.TerminalJSON = &term
 			}
 
@@ -564,8 +556,8 @@ func TestRecoverExpiredLeases_MarksSupersededGenerationFailedStale(t *testing.T)
 	}
 
 	crossIdem := "shared:r2-027-cross-kind"
-	otherKindGen2 := makeQueuedJob(JobKindSupportClosure, crossIdem, "sc:2", 1, 2, 2, cfgHash, nil, "")
-	thisKindGen1 := makeQueuedJob(JobKindCaptureReconciliation, crossIdem, "obs:1", 5, 1, 1, cfgHash, nil, "")
+	otherKindGen2 := makeQueuedJob(JobKindCoreAutomatic, crossIdem, "core:2", 1, 2, 2, cfgHash, nil, "")
+	thisKindGen1 := makeQueuedJob(JobKindPhysicalNormalization, crossIdem, "obs:1", 5, 1, 1, cfgHash, nil, "")
 	thisKindGen1.State = "leased"
 	thisKindGen1.Attempt = 2
 	thisKindGen1.LeaseUntilUS = &expiredAt

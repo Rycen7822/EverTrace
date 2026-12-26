@@ -430,11 +430,6 @@ func TestManagerDualLockAdmissionPinningAndRaceStress(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 
-	pinned, release := mgr.Pin()
-	if pinned.Hash() != initial.Hash() {
-		t.Fatal("unexpected pinned hash")
-	}
-
 	nextCfg := initial.Config()
 	nextCfg.Search.GetTokenBudget = 777
 	nextEff, _ := NewEffectiveConfig(nextCfg)
@@ -442,30 +437,11 @@ func TestManagerDualLockAdmissionPinningAndRaceStress(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(nextTOML), 0o600); err != nil {
 		t.Fatalf("write next: %v", err)
 	}
-
-	done := make(chan error, 1)
-	go func() {
-		_, err := mgr.Reload(ctx, ReloadSourceCli)
-		done <- err
-	}()
-
-	select {
-	case err := <-done:
-		t.Fatalf("Reload completed while admission read lock was pinned (err=%v)", err)
-	case <-time.After(25 * time.Millisecond):
-	}
-
-	release()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("Reload after Pin release failed: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Reload did not unblock after Pin release")
+	if _, err := mgr.Reload(ctx, ReloadSourceCli); err != nil {
+		t.Fatalf("Reload failed: %v", err)
 	}
 	if mgr.Admit().Hash() != nextEff.Hash() {
-		t.Fatal("active config did not swap after Pin release")
+		t.Fatal("active config did not swap after Reload")
 	}
 
 	var wg sync.WaitGroup

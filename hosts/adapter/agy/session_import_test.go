@@ -132,20 +132,6 @@ func TestDualTranscriptCanonicalizationWitnessAndWalkPage(t *testing.T) {
 		}
 	}
 
-	w, err := NamespaceFromTranscript(testConvA, "", full, 11, 22, 512)
-	if err != nil {
-		t.Fatalf("NamespaceFromTranscript valid: %v", err)
-	}
-	if w.RootSession != testConvA || w.TranscriptPath != full || w.MetadataLength != 1 {
-		t.Fatalf("unexpected witness: %+v", w)
-	}
-	if _, err := NamespaceFromTranscript(testConvA, "", full, 11, 22, 1); err == nil {
-		t.Fatal("expected fileLength==1 witness to fail")
-	}
-	if _, err := NamespaceFromTranscript(testConvB, "", full, 11, 22, 512); err == nil {
-		t.Fatal("expected mismatched sessionID witness to fail")
-	}
-
 	base := t.TempDir()
 	mkdir700(t, base)
 	brain := filepath.Join(base, ".gemini", "antigravity", "brain")
@@ -542,46 +528,5 @@ func TestSanitizeForSurfaceCompactionRedactionAndAdversarialJSON(t *testing.T) {
 				t.Fatalf("got tool_calls=%+v, want single name %q", out.ToolCalls, tc.wantName)
 			}
 		})
-	}
-}
-
-func TestStepIndexRewindAndCorruptLineGaps(t *testing.T) {
-	transcript := strings.Join([]string{
-		`{"step_index":0,"type":"USER_INPUT","created_at":"2026-12-08T09:00:00Z","content":"<USER_REQUEST>Initial prompt</USER_REQUEST>"}`,
-		`{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:01Z","content":"Initial reply","thinking":"secret1"}`,
-		`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:00:02Z","tool_calls":[{"name":"read_file"}]}`,
-		`{corrupt json line mid-stream`,
-		`{"step_index":1,"type":"USER_INPUT","created_at":"2026-12-08T09:05:00Z","content":"<USER_REQUEST>Rewind prompt</USER_REQUEST>"}`,
-		`{"step_index":2,"type":"PLANNER_RESPONSE","created_at":"2026-12-08T09:05:01Z","content":"Rewind reply","thinking":"secret2"}`,
-	}, "\n") + "\n"
-
-	var recs []StreamedRecord
-	seenIDs := make(map[string]struct{})
-	err := StreamTranscript(strings.NewReader(transcript), StreamOptions{
-		BuildSurface: true,
-	}, func(r StreamedRecord) error {
-		recs = append(recs, r)
-		if _, dup := seenIDs[r.RecordIdentity]; dup {
-			t.Fatalf("duplicate RecordIdentity on step_index rewind: %s", r.RecordIdentity)
-		}
-		seenIDs[r.RecordIdentity] = struct{}{}
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("StreamTranscript: %v", err)
-	}
-	if len(recs) != 6 {
-		t.Fatalf("expected 6 records, got %d", len(recs))
-	}
-	if !recs[3].Classified.CorruptGap || recs[3].Classified.UnsupportedReason != adapter.UnsupportedCorruptJSON {
-		t.Fatalf("expected corrupt line gap at index 3, got %+v", recs[3])
-	}
-	for _, r := range recs {
-		if strings.Contains(string(r.Surface), "secret1") || strings.Contains(string(r.Surface), "secret2") {
-			t.Fatalf("thinking leaked in surface: %s", r.Surface)
-		}
-	}
-	if !strings.Contains(string(recs[4].Surface), "Rewind prompt") || !strings.Contains(string(recs[5].Surface), "Rewind reply") {
-		t.Fatalf("expected rewound surfaces preserved, got %q and %q", recs[4].Surface, recs[5].Surface)
 	}
 }

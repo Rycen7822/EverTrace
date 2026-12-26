@@ -123,7 +123,7 @@ func ResolveVerifiedShebangRuntime(executable, canonical string) (string, bool) 
 		cur = next
 	}
 	for _, candidate := range candidates {
-		if resolved, err := ValidateHostExecutable(candidate); err == nil {
+		if resolved, err := adapter.ValidateHostExecutable(candidate); err == nil {
 			return resolved, true
 		}
 	}
@@ -135,7 +135,7 @@ func (*Adapter) ProbeHost(ctx context.Context, exe, configDir string) (adapter.H
 	if err != nil {
 		return adapter.HostProbe{}, err
 	}
-	canonical, err := ValidateHostExecutable(normalized)
+	canonical, err := adapter.ValidateHostExecutable(normalized)
 	if err != nil {
 		return adapter.HostProbe{}, err
 	}
@@ -143,7 +143,7 @@ func (*Adapter) ProbeHost(ctx context.Context, exe, configDir string) (adapter.H
 		return adapter.HostProbe{}, adapter.ErrInstallInvalidType
 	}
 	if configDir != "" {
-		if err := ValidateOptionalUserDir(configDir); err != nil {
+		if err := adapter.ValidateOptionalUserDir(configDir); err != nil {
 			return adapter.HostProbe{}, err
 		}
 	}
@@ -189,33 +189,6 @@ func (*Adapter) ProbeHost(ctx context.Context, exe, configDir string) (adapter.H
 		HooksEnabled:   true,
 		Capabilities:   caps,
 	}, nil
-}
-
-func InventoryProfileVersion(ctx context.Context, pinnedExecutable string) bool {
-	probeCtx, cancel := withBoundedProbeTimeout(ctx)
-	defer cancel()
-	status, out, err := runBoundedCommand(probeCtx, pinnedExecutable, []string{"--version"}, nil)
-	return err == nil && status == 0 && ValidVersion(strings.TrimSpace(out))
-}
-
-func InventoryProfileVersionWithRuntime(ctx context.Context, runtimePath, scriptPath string) bool {
-	probeCtx, cancel := withBoundedProbeTimeout(ctx)
-	defer cancel()
-	status, out, err := runBoundedCommand(probeCtx, runtimePath, []string{scriptPath, "--version"}, nil)
-	return err == nil && status == 0 && ValidVersion(strings.TrimSpace(out))
-}
-
-func ValidateHostExecutable(path string) (string, error) {
-	return adapter.ValidateHostExecutable(path)
-}
-
-func ValidatePackageBinary(path string) error {
-	_, err := adapter.ValidatePackageBinary(path)
-	return err
-}
-
-func ValidateOptionalUserDir(dir string) error {
-	return adapter.ValidateOptionalUserDir(dir)
 }
 
 func envJSRuntimeFromScript(path string) (string, bool) {

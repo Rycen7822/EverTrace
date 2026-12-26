@@ -24,8 +24,6 @@ import (
 	"evertrace/storage/vector"
 )
 
-type BackfillAuthorizer func(ctx context.Context, rx *store.ReadTx, docs []store.SearchDoc) (blockedDocIDs map[string]struct{}, err error)
-
 type cachedBackfillAuth struct {
 	frontier          int64
 	suppressedHashes  map[string]struct{}
@@ -40,7 +38,6 @@ type embeddingSweepKey struct {
 	frontier   int64
 	model      string
 	dimensions uint32
-	reportTag  string
 }
 
 type backfillCandidate struct {
@@ -64,20 +61,11 @@ type EmbeddingBackfillCoordinator struct {
 	authCache        *cachedBackfillAuth
 
 	authLoadCount   atomic.Int64
-	embedCallCnt    atomic.Int64
 	BeforeEmbedHook func(batchDocIDs []string)
 }
 
 func NewEmbeddingBackfillCoordinator() *EmbeddingBackfillCoordinator {
 	return &EmbeddingBackfillCoordinator{}
-}
-
-func (c *EmbeddingBackfillCoordinator) AuthLoadCount() int64 {
-	return c.authLoadCount.Load()
-}
-
-func (c *EmbeddingBackfillCoordinator) EmbedCallCount() int64 {
-	return c.embedCallCnt.Load()
 }
 
 func (c *EmbeddingBackfillCoordinator) Cursor() string {
@@ -233,8 +221,6 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 	cfg config.EmbeddingConfig,
 	st *store.Store,
 	client llm.EmbeddingClient,
-	reportTagFn func() string,
-	extraAuth BackfillAuthorizer,
 	nowUS int64,
 ) (Progress, error) {
 	if !cfg.Enabled || st == nil || client == nil {
@@ -250,11 +236,6 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 	dimensions := client.Dimensions()
 	if modelName == "" || dimensions == 0 {
 		return Progress{}, nil
-	}
-
-	reportBefore := ""
-	if reportTagFn != nil {
-		reportBefore = reportTagFn()
 	}
 
 	batchLimit := max(int(client.BatchSize()), 1)
@@ -281,7 +262,6 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 		frontier:   currentFrontier,
 		model:      modelName,
 		dimensions: dimensions,
-		reportTag:  reportBefore,
 	}
 	cursor, shouldRun := c.beginSweep(sweepKey)
 	if !shouldRun {
@@ -343,7 +323,7 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 		return Progress{}, err
 	}
 	candidates, authFrontier, err := c.authorizeDocs(
-		ctx, st, staleDocs, staleHashes, authView, extraAuth,
+		ctx, st, staleDocs, staleHashes, authView,
 	)
 	if err != nil {
 		return Progress{}, err
@@ -357,7 +337,6 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 			frontier:   authFrontier,
 			model:      modelName,
 			dimensions: dimensions,
-			reportTag:  reportBefore,
 		}
 		retryable := c.finishPage(nextCur, sweepKey, catchup, authFrontier == currentFrontier, true)
 		return Progress{Completed: 0, Retryable: retryable}, nil
@@ -402,16 +381,10 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 		texts[i] = batch[i].text
 	}
 
-	c.embedCallCnt.Add(1)
 	vectors, err := client.EmbedBatch(ctx, texts)
 	if err != nil || len(vectors) != len(batch) {
 		c.clearAuthCache()
 		return Progress{}, nil
-	}
-
-	reportAfter := ""
-	if reportTagFn != nil {
-		reportAfter = reportTagFn()
 	}
 
 	var freshFrontier int64
@@ -431,8 +404,7 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 		upsertEntries  []vector.UpsertEntry
 	)
 
-	if freshFrontier == currentFrontier && authFrontier == currentFrontier &&
-		reportAfter == reportBefore {
+	if freshFrontier == currentFrontier && authFrontier == currentFrontier {
 		commitFrontier = freshFrontier
 		upsertEntries = make([]vector.UpsertEntry, len(batch))
 		for i, cand := range batch {
@@ -452,7 +424,7 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 			selectedIDs[i] = batch[i].docID
 		}
 		stillAuth, effFrontier, err := c.reauthorizeBatchPostHTTP(
-			ctx, st, selectedIDs, modelName, dimensions, extraAuth,
+			ctx, st, selectedIDs, modelName, dimensions,
 		)
 		if err != nil {
 			return Progress{}, err
@@ -503,7 +475,7 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 		}
 	}
 
-	sameGen := commitFrontier == currentFrontier && authFrontier == currentFrontier && reportAfter == reportBefore
+	sameGen := commitFrontier == currentFrontier && authFrontier == currentFrontier
 	nextCur := ""
 	if hasMoreInPage {
 		nextCur = batchLastDocID
@@ -514,7 +486,6 @@ func (c *EmbeddingBackfillCoordinator) RunOnce(
 		frontier:   commitFrontier,
 		model:      modelName,
 		dimensions: dimensions,
-		reportTag:  reportAfter,
 	}
 	retryable := c.finishPage(nextCur, sweepKey, catchup, sameGen, remainingBudget > 0)
 	completed := 0
@@ -644,7 +615,6 @@ func (c *EmbeddingBackfillCoordinator) reauthorizeBatchPostHTTP(
 	docIDs []string,
 	modelName string,
 	dimensions uint32,
-	extraAuth BackfillAuthorizer,
 ) ([]backfillCandidate, int64, error) {
 	var (
 		stillAuth   []backfillCandidate
@@ -680,7 +650,7 @@ func (c *EmbeddingBackfillCoordinator) reauthorizeBatchPostHTTP(
 				freshHashes[doc.DocID] = EmbeddingContentHash(modelName, dimensions, doc.Text)
 			}
 		}
-		stillAuth, err = authorizeDocsTx(ctx, rx, freshDocs, freshHashes, auth, extraAuth)
+		stillAuth, err = authorizeDocsTx(ctx, rx, freshDocs, freshHashes, auth)
 		return err
 	})
 	return stillAuth, effFrontier, err
@@ -692,7 +662,6 @@ func (c *EmbeddingBackfillCoordinator) authorizeDocs(
 	docs []store.SearchDoc,
 	hashes map[string]string,
 	auth *cachedBackfillAuth,
-	extraAuth BackfillAuthorizer,
 ) ([]backfillCandidate, int64, error) {
 	if len(docs) == 0 {
 		if auth != nil {
@@ -721,7 +690,7 @@ func (c *EmbeddingBackfillCoordinator) authorizeDocs(
 			c.mu.Unlock()
 		}
 		effFrontier = activeAuth.frontier
-		out, err = authorizeDocsTx(ctx, rx, docs, hashes, activeAuth, extraAuth)
+		out, err = authorizeDocsTx(ctx, rx, docs, hashes, activeAuth)
 		return err
 	})
 	return out, effFrontier, err
@@ -733,7 +702,6 @@ func authorizeDocsTx(
 	docs []store.SearchDoc,
 	hashes map[string]string,
 	auth *cachedBackfillAuth,
-	extraAuth BackfillAuthorizer,
 ) ([]backfillCandidate, error) {
 	if len(docs) == 0 {
 		return nil, nil
@@ -817,19 +785,8 @@ func authorizeDocsTx(
 		return nil, nil
 	}
 
-	var extraBlocked map[string]struct{}
-	if extraAuth != nil {
-		extraBlocked, err = extraAuth(ctx, rx, closureSurviving)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	out := make([]backfillCandidate, 0, len(closureSurviving))
 	for _, doc := range closureSurviving {
-		if _, blocked := extraBlocked[doc.DocID]; blocked {
-			continue
-		}
 		out = append(out, backfillCandidate{
 			docID:       doc.DocID,
 			contentHash: hashes[doc.DocID],

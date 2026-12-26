@@ -108,10 +108,6 @@ func dispatchToWithTail(
 	}
 
 	switch wire.ProbeHookPayloadRoute(data) {
-	case wire.RouteCaptureInput:
-		if input, ok := parseCaptureHookInput(data); ok {
-			return dispatchCaptureInput(snap, input, started, out)
-		}
 	case wire.RouteNativeMCPPreToolUse:
 		return bindingRewrite(snap, data, started, out)
 	case wire.RouteNativeToolUse:
@@ -146,16 +142,11 @@ func dispatchToWithTail(
 
 	var (
 		matches     int
-		capInput    *captureHookInput
 		nativeTool  *wire.NativeToolUse
 		nativeSub   *wire.NativeInputSubmission
 		nativeStart *wire.NativeSessionStart
 		nativeStop  *wire.NativeStop
 	)
-	if v, ok := parseCaptureHookInput(data); ok {
-		capInput = v
-		matches++
-	}
 	if v, err := wire.ParseNativeToolUse(data); err == nil {
 		nativeTool = v
 		matches++
@@ -176,8 +167,6 @@ func dispatchToWithTail(
 		return errors.New("unrecognized hook payload")
 	}
 	switch {
-	case capInput != nil:
-		return dispatchCaptureInput(snap, capInput, started, out)
 	case nativeTool != nil:
 		return handleNativeToolUse(snap, nativeTool, data, started, out)
 	case nativeSub != nil:
@@ -202,7 +191,7 @@ func dispatchOversizedReader(
 	); handled {
 		return writeAndFlush(out, rendered)
 	}
-	if !ok || fields.HasInputVersion {
+	if !ok {
 		return errors.New("invalid oversized native payload")
 	}
 	return dispatchOversizedNativeFields(snap, fields, started, out)

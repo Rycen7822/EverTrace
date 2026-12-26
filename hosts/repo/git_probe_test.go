@@ -47,9 +47,9 @@ func mustOid(t *testing.T, ch string) GitOid {
 	return oid
 }
 
-func TestArgvAuditOnlyAllowlistedReadOnly16Ops(t *testing.T) {
+func TestArgvAuditOnlyAllowlistedReadOnlyOps(t *testing.T) {
 	allowedSubcommands := []string{
-		"rev-parse", "status", "merge-base", "cat-file", "diff", "ls-files", "ls-tree",
+		"rev-parse", "status", "merge-base", "cat-file", "diff", "ls-files",
 	}
 	forbidden := []string{
 		"add", "am", "apply", "bisect", "branch", "checkout", "cherry-pick",
@@ -58,28 +58,20 @@ func TestArgvAuditOnlyAllowlistedReadOnly16Ops(t *testing.T) {
 		"repair", "reset", "restore", "revert", "rm", "stash", "submodule",
 		"switch", "tag", "update-ref", "write-tree", "hash-object", "config-set",
 	}
-	validPath, err := ParseValidatedRelativeGitPath("tracked.txt")
-	if err != nil {
-		t.Fatalf("ParseValidatedRelativeGitPath: %v", err)
-	}
 	ops := []GitProbeOp{
 		{Kind: OpRevParseIdentity},
-		{Kind: OpRevParseAdminDirs},
 		{Kind: OpStatusPorcelainV2Branch},
 		{Kind: OpStatusPorcelainV2},
 		{Kind: OpMergeBase, Previous: mustOid(t, "a"), Current: mustOid(t, "b")},
 		{Kind: OpCatFileBatchCheck, Oid: mustOid(t, "e")},
 		{Kind: OpLsFilesStage},
-		{Kind: OpLsFilesStagePath, Path: validPath},
-		{Kind: OpLsTreeHeadPath, Path: validPath},
 		{Kind: OpLsFilesOthersStandard},
 		{Kind: OpLsFilesOthersIncludingIgnored},
-		{Kind: OpLsFilesOthersIgnoredOnly},
 		{Kind: OpDiffBinary},
 		{Kind: OpDiffCachedBinary},
 	}
-	if len(ops) != 14 {
-		t.Fatalf("expected exactly 14 closed probe ops, got %d", len(ops))
+	if len(ops) != 10 {
+		t.Fatalf("expected exactly 10 closed probe ops, got %d", len(ops))
 	}
 
 	seenKinds := make(map[GitProbeOpKind]struct{}, len(ops))
@@ -123,8 +115,8 @@ func TestArgvAuditOnlyAllowlistedReadOnly16Ops(t *testing.T) {
 			}
 		}
 	}
-	if len(seenKinds) != 14 {
-		t.Fatalf("expected 14 distinct op kinds, got %d", len(seenKinds))
+	if len(seenKinds) != 10 {
+		t.Fatalf("expected 10 distinct op kinds, got %d", len(seenKinds))
 	}
 }
 
@@ -171,28 +163,6 @@ func TestGitOidAndRelativePathRejectInjection(t *testing.T) {
 	} {
 		if _, err := ParseGitOid(bad); err == nil {
 			t.Fatalf("expected GitOid rejection for %q", bad)
-		}
-	}
-
-	if _, err := ParseValidatedRelativeGitPath("dir/file.go"); err != nil {
-		t.Fatalf("valid path rejected: %v", err)
-	}
-	for _, bad := range []string{
-		"",
-		"/abs/path",
-		"../escape",
-		"dir/../escape",
-		".",
-		".git",
-		".git/config",
-		"sub/.git/config",
-		"a//b",
-		"a/",
-		"bad\nname",
-		"bad\x00name",
-	} {
-		if _, err := ParseValidatedRelativeGitPath(bad); err == nil {
-			t.Fatalf("expected ValidatedRelativeGitPath rejection for %q", bad)
 		}
 	}
 }
@@ -477,58 +447,6 @@ func TestPinnedDirImmuneToABADirectorySwap(t *testing.T) {
 
 	if _, err := OpenPinnedDir(root, FilesystemIdentity{Device: id.Device, Inode: id.Inode + 1}); err == nil {
 		t.Fatalf("expected OpenPinnedDir to reject mismatched inode")
-	}
-}
-
-func TestAffectedPathGitProofPathLocalAndDetectsTargetChange(t *testing.T) {
-	root := filepath.Join(makePrivateTempDir(t), "repo")
-	if err := os.Mkdir(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "init", "-q", "--initial-branch=main")
-	if err := os.WriteFile(filepath.Join(root, "target.txt"), []byte("target\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "other.txt"), []byte("other\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "add", ".")
-	runGit(t, root, "commit", "-q", "-m", "base")
-
-	id, perr := filesystemIdentity(root)
-	if perr != nil {
-		t.Fatal(perr)
-	}
-	pinned, err := OpenPinnedDir(root, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pinned.Close()
-
-	lim := DefaultProbeLimits()
-	lim.MaxRecords = 1
-	before, err := ProbeAffectedPathGitProofPinned(context.Background(), pinned, "target.txt", lim)
-	if err != nil || before == nil {
-		t.Fatalf("expected git proof, got (%+v, %v)", before, err)
-	}
-
-	if err := os.WriteFile(filepath.Join(root, "other.txt"), []byte("changed\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "add", "other.txt")
-	runGit(t, root, "commit", "-q", "-m", "unrelated")
-	afterUnrelated, err := ProbeAffectedPathGitProofPinned(context.Background(), pinned, "target.txt", lim)
-	if err != nil || afterUnrelated == nil || *before != *afterUnrelated {
-		t.Fatalf("unrelated commit changed target proof: before=%+v after=%+v err=%v", before, afterUnrelated, err)
-	}
-
-	if err := os.WriteFile(filepath.Join(root, "target.txt"), []byte("mutated\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "add", "target.txt")
-	afterTarget, err := ProbeAffectedPathGitProofPinned(context.Background(), pinned, "target.txt", lim)
-	if err != nil || afterTarget == nil || *before == *afterTarget {
-		t.Fatalf("staging target.txt must change proof")
 	}
 }
 

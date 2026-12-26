@@ -82,7 +82,7 @@ func TestPi64KiBClassifierVs256KiBTransportBudgetSplit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(bsPayload) <= pi.MaxCommandBytes || len(bsPayload) > pi.MaxActiveBashBytes {
+	if len(bsPayload) <= pi.MaxCommandBytes || len(bsPayload) > 256*1024 {
 		t.Fatalf("expected escaped payload between 64 KiB and 256 KiB, got %d", len(bsPayload))
 	}
 	if got := pi.CheckBashCommandBudget(string(bsPayload)); got != pi.BashInputClassifiable {
@@ -103,7 +103,7 @@ func TestPi64KiBClassifierVs256KiBTransportBudgetSplit(t *testing.T) {
 	if got := pi.CheckBashCommandBudget(string(bigPayload)); got != pi.BashInputExceedsClassifierBudget {
 		t.Fatalf("70 KiB command budget check = %v, want BashInputExceedsClassifierBudget", got)
 	}
-	denyJSON, err := pi.RenderPreToolUseDeny(pi.DenyReasonCommandTooLarge)
+	denyJSON, err := pi.RenderPreToolUseDeny("command_too_large")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,14 +168,6 @@ func TestPiReadOnlyAllowlistCustomToolsAndSubdirPretool(t *testing.T) {
 	pre := pi.ClassifyPretoolCandidate(string(customPayload), "/repo/sub")
 	if pre.DetectionStatus != wire.DetectionMatched || pre.DestructiveClass != wire.ClassUnclassifiedToolMutation {
 		t.Fatalf("custom pretool = %+v", pre)
-	}
-	auth := pi.ClassifyCustomTool("deploy_patch", "/repo/sub", "/repo")
-	if auth.DetectionStatus != wire.DetectionMatched || auth.TargetWorktree != "/repo" {
-		t.Fatalf("custom auth = %+v", auth)
-	}
-	outside := pi.ClassifyCustomTool("deploy_patch", "/other", "/repo")
-	if outside.DetectionStatus != wire.DetectionUnknown {
-		t.Fatalf("custom outside = %+v", outside)
 	}
 
 	if got := string(pi.RenderPreToolUseAllow()); got != `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}` {
@@ -341,8 +333,8 @@ for (const [id, toolName, input] of cases) {
 		if !ok {
 			t.Fatalf("missing captured hook payload for %s", tc.id)
 		}
-		if len(rawInput) > pi.MaxToolInputBytes {
-			t.Errorf("%s: serialized tool_input len=%d exceeds %d", tc.id, len(rawInput), pi.MaxToolInputBytes)
+		if len(rawInput) > 16*1024 {
+			t.Errorf("%s: serialized tool_input len=%d exceeds %d", tc.id, len(rawInput), 16*1024)
 		}
 		gotTrunc := pi.IsTruncatedToolInput(rawInput)
 		if gotTrunc != tc.wantTruncate {

@@ -519,12 +519,6 @@ func mapSafeErrToSummaryErr(err error) error {
 	}
 }
 
-// ResolveSummaryWorkspacePaths falls back to projects/<project_id>.json when AGY
-// workspace_uris is empty or only ephemeral worktrees, returning ephemeral paths last.
-func ResolveSummaryWorkspacePaths(summary ConversationSummary, geminiConfigDir string) []string {
-	return ResolveSummaryWorkspacePathsCached(summary, geminiConfigDir, nil)
-}
-
 func ResolveSummaryWorkspacePathsCached(
 	summary ConversationSummary,
 	geminiConfigDir string,

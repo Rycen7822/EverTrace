@@ -177,7 +177,7 @@ func TestLLMPool_FourWayConcurrencyAndSameTargetSerialization(t *testing.T) {
 				done := job
 				done.State = "succeeded"
 				done.LeaseUntilUS = nil
-				term := EncodeTerminalAudit("succeeded", "completed", nil)
+				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
 				done.TerminalJSON = &term
 				return tx.UpsertJob(done)
 			})
@@ -390,7 +390,7 @@ func TestDeferLLMBudget_800d3a56_InFlightLeasedNeverParksToMidnight(t *testing.T
 		doneA := *claimedA
 		doneA.State = "succeeded"
 		doneA.LeaseUntilUS = nil
-		term := EncodeTerminalAudit("succeeded", "completed", nil)
+		term := store.EncodeTerminalAudit("succeeded", "completed", nil)
 		doneA.TerminalJSON = &term
 		return tx.UpsertJob(doneA)
 	}); err != nil {
@@ -421,7 +421,7 @@ func TestDeferLLMBudget_800d3a56_InFlightLeasedNeverParksToMidnight(t *testing.T
 		doneB := *claimedB
 		doneB.State = "succeeded"
 		doneB.LeaseUntilUS = nil
-		term := EncodeTerminalAudit("succeeded", "completed", nil)
+		term := store.EncodeTerminalAudit("succeeded", "completed", nil)
 		doneB.TerminalJSON = &term
 		return tx.UpsertJob(doneB)
 	}); err != nil {
@@ -476,7 +476,7 @@ func TestNonSynthesisClaimSettlement_NoLeakNoDoubleCount(t *testing.T) {
 
 	extJob := makeQueuedJob(JobKindAssetExtraction, "ext:1", "rev:1", 2, 1, 1, cfgHash, &m, string(bBytes))
 	extJob.State = "succeeded"
-	termOK := EncodeTerminalAudit("succeeded", "completed", nil)
+	termOK := store.EncodeTerminalAudit("succeeded", "completed", nil)
 	extJob.TerminalJSON = &termOK
 	extJob.OccurredAtUS = clk.NowUS()
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
@@ -497,7 +497,7 @@ func TestNonSynthesisClaimSettlement_NoLeakNoDoubleCount(t *testing.T) {
 
 	failJob := makeQueuedJob(JobKindProcedureDistillation, "distill:fail", "repo:1", 3, 1, 1, cfgHash, &m, string(bBytes))
 	failJob.State = "failed"
-	termFail := EncodeTerminalAudit("failed", "source_unavailable", nil)
+	termFail := store.EncodeTerminalAudit("failed", "source_unavailable", nil)
 	failJob.TerminalJSON = &termFail
 	failJob.OccurredAtUS = clk.NowUS()
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
@@ -633,7 +633,7 @@ func TestCircuitBreaker_642e259f_QuotaExhaustionAntiSpikeAndFlatMemory(t *testin
 			}
 
 			capBackoff := clk.NowUS() + 5_000_000
-			capJob := makeQueuedJob(JobKindCaptureReconciliation, "cap:live", "obs:live", 0, 1, 1, cfgHash, nil, "")
+			capJob := makeQueuedJob(JobKindPhysicalNormalization, "norm:live", "obs:live", 0, 1, 1, cfgHash, nil, "")
 			capJob.BackoffUntilUS = &capBackoff
 			if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 				return tx.UpsertJob(capJob)
@@ -779,7 +779,7 @@ func TestPlanIncompatibleJobs_ConfigReloadEvictionAndImmediateWakeup(t *testing.
 				t.Fatalf("evicted jobs must NOT hold a lease / increment attempt: dd=%d ext=%d imp=%d",
 					ddCur.Attempt, extCur.Attempt, impCur.Attempt)
 			}
-			if audit, ok := DecodeTerminalAudit(ddCur.TerminalJSON); !ok || audit.Reason != "unsupported" {
+			if audit, ok := store.DecodeTerminalAudit(ddCur.TerminalJSON); !ok || audit.Reason != "unsupported" {
 				t.Fatalf("expected failed/unsupported audit on ddOld, got %+v", audit)
 			}
 			if elapsed := time.Since(reloadStart); elapsed > 1500*time.Millisecond {
@@ -849,7 +849,7 @@ func TestScheduler_ManualDeepDreamBypassAndForgettingWhenLLMDisabled(t *testing.
 				done := job
 				done.State = "succeeded"
 				done.LeaseUntilUS = nil
-				term := EncodeTerminalAudit("succeeded", "completed", nil)
+				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
 				done.TerminalJSON = &term
 				return tx.UpsertJob(done)
 			})
@@ -965,7 +965,7 @@ func TestDeferLLMBudget_800d3a56_SameTickConcurrentSettle(t *testing.T) {
 				done := job
 				done.State = "succeeded"
 				done.LeaseUntilUS = nil
-				term := EncodeTerminalAudit("succeeded", "completed", nil)
+				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
 				done.TerminalJSON = &term
 				return tx.UpsertJob(done)
 			})

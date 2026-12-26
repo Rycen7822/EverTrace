@@ -43,26 +43,6 @@ func OpenNoSymlinkDir(absPath string) (int, unix.Stat_t, error) {
 	return curFD, st, nil
 }
 
-func OpenRegularNoFollow(path string) (*os.File, FileIdentity, error) {
-	if path == "" || strings.IndexByte(path, 0) >= 0 {
-		return nil, FileIdentity{}, ErrInvalidPath
-	}
-	fd, err := OpenNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, FileIdentity{}, mapOpenError(err)
-	}
-	var st unix.Stat_t
-	if err := FstatNoEINTR(fd, &st); err != nil {
-		_ = unix.Close(fd)
-		return nil, FileIdentity{}, ErrIO
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = unix.Close(fd)
-		return nil, FileIdentity{}, ErrUnsupportedType
-	}
-	return os.NewFile(uintptr(fd), path), FileIdentityFromStat(&st), nil
-}
-
 // ReadRegularNoFollowBounded reads <=maxBytes via O_NOFOLLOW|O_NONBLOCK,
 // returning *os.PathError (raw errno), ErrUnsupportedType, or ErrLimitExceeded.
 func ReadRegularNoFollowBounded(path string, maxBytes int64) ([]byte, error) {

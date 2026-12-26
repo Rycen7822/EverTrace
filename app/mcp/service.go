@@ -34,10 +34,8 @@ type Request struct {
 	PeerCred     *ipc.PeerCredentials
 }
 
-// CallOutcome pairs the bounded envelope with a ProcedureDeliveryAck (populated only on Search when 1..2 tracked cards survive).
 type CallOutcome struct {
-	Envelope    *ipc.McpResultEnvelope
-	DeliveryAck *ProcedureDeliveryAck
+	Envelope *ipc.McpResultEnvelope
 }
 
 type ServiceConfig struct {
@@ -227,10 +225,6 @@ func (s *Service) Handle(ctx context.Context, req Request) (*CallOutcome, error)
 	if err != nil {
 		return s.finalizeOutcome(req.Action, scopeUnresolvedEnvelope(reqID), AddOrganizeTargetBytes), nil
 	}
-	effectiveCwd := binding.EffectiveCwd(req.ClientCwd)
-	if binding.Mechanism == ScopeExactClaim && binding.HostReport != nil {
-		s.bindings.RetainInventoryReport(req.ConnectionID, effectiveCwd, binding)
-	}
 
 	cfg, cfgHash := s.configSnapshot()
 	liveAuth := s.buildLiveAuthorizer(binding, cfg)
@@ -318,12 +312,8 @@ func (s *Service) buildSearchService(cfg config.Config, liveAuth *liveReadAuthor
 		Vitality:         vitOverlay,
 		VitalityRecorder: vitRecorder,
 		ProcedureRouter: &procedureRouterAdapter{
-			store:               s.store,
-			procSvc:             s.procSvc,
-			auth:                liveAuth,
-			includeProbationary: cfg.Procedure.IncludeProbationary,
-			fallbackWorktreeID:  clonePtr(fallbackWtID),
-			clock:               s.clock,
+			procSvc:            s.procSvc,
+			fallbackWorktreeID: clonePtr(fallbackWtID),
 		},
 		Authorizer: liveAuth,
 		Clock:      serviceClock{fn: s.clock},
@@ -518,10 +508,8 @@ func (s *Service) handleOrganize(
 
 func (s *Service) finalizeOutcome(action model.McpAction, env *ipc.McpResultEnvelope, targetBytes int) *CallOutcome {
 	PresentResult(env, action, targetBytes)
-	ack := ExtractProcedureDeliveryAck(action, env)
 	return &CallOutcome{
-		Envelope:    env,
-		DeliveryAck: ack,
+		Envelope: env,
 	}
 }
 
@@ -670,8 +658,6 @@ func mapSearchStatus(st search.ServiceStatus) ipc.McpStatus {
 		return ipc.McpStatusOk
 	case search.StatusNoMatch:
 		return ipc.McpStatusNoMatch
-	case search.StatusNoRecallNeeded:
-		return ipc.McpStatusNoRecallNeeded
 	case search.StatusPartial:
 		return ipc.McpStatusPartial
 	case search.StatusDegradedIndex:

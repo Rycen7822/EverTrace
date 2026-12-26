@@ -213,14 +213,4 @@ func TestCorruptGitObjectsAmbiguousAndRemoteURLCredentialOmissionAndPortNormaliz
 	if len(evCred.RemoteFingerprints) != 0 {
 		t.Fatalf("credentialed remote URL must be omitted from RemoteFingerprints, got %+v", evCred.RemoteFingerprints)
 	}
-
-	if repo.LifecycleSuccessorAllowed(repo.LifecycleRemoved, repo.LifecycleActive) {
-		t.Fatalf("removed worktree must never revive to active")
-	}
-	if repo.LifecycleSuccessorAllowed(repo.LifecyclePruned, repo.LifecycleActive) {
-		t.Fatalf("pruned worktree must never revive to active")
-	}
-	if !repo.LifecycleSuccessorAllowed(repo.LifecycleMissing, repo.LifecycleActive) {
-		t.Fatalf("missing worktree (transient unmount/absence) must be allowed to return to active")
-	}
 }

@@ -211,12 +211,8 @@ func storeReadTxFromReader(r store.Reader) *store.ReadTx {
 }
 
 type procedureRouterAdapter struct {
-	store               *store.Store
-	procSvc             *procedure.Service
-	auth                search.ReadAuthorizer
-	includeProbationary bool
-	fallbackWorktreeID  *model.WorktreeID
-	clock               func() time.Time
+	procSvc            *procedure.Service
+	fallbackWorktreeID *model.WorktreeID
 }
 
 var _ search.ProcedureRouter = (*procedureRouterAdapter)(nil)

@@ -108,9 +108,6 @@ func TestCapabilitiesVersionAgentDirAndHostProbe(t *testing.T) {
 	if _, err := a.ProbeHost(ctx, realPi+"/.", agent); !errors.Is(err, adapter.ErrInstallInvalidType) {
 		t.Fatalf("expected ErrInstallInvalidType for trailing /., got %v", err)
 	}
-	if !pi.InventoryProfileVersion(ctx, realPi) {
-		t.Fatal("InventoryProfileVersion should succeed")
-	}
 
 	codexBin := filepath.Join(bin, "codex")
 	writeExec0700(t, codexBin, []byte("#!/bin/sh\necho 'codex-cli 0.154.0'\n"))
@@ -166,9 +163,6 @@ func TestProbeHostResolvesVerifiedSiblingJSRuntimeWithoutPATH(t *testing.T) {
 	}
 	if probe.Version != "1.9.2" || probe.Capabilities["js_runtime"] != fakeNode {
 		t.Fatalf("unexpected probe: %+v", probe)
-	}
-	if !pi.InventoryProfileVersionWithRuntime(context.Background(), fakeNode, cliJS) {
-		t.Fatal("InventoryProfileVersionWithRuntime should succeed")
 	}
 }
 

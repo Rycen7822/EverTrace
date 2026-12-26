@@ -10,11 +10,9 @@ import (
 	"evertrace/core/model"
 	"evertrace/hosts/adapter"
 	"evertrace/hosts/repo"
-
-	"golang.org/x/sys/unix"
 )
 
-func TestTrustPolicyReadbackAndPrivateOwnerAncestor(t *testing.T) {
+func TestTrustPolicyReadback(t *testing.T) {
 	t.Parallel()
 
 	tmp := t.TempDir()
@@ -22,42 +20,11 @@ func TestTrustPolicyReadbackAndPrivateOwnerAncestor(t *testing.T) {
 		t.Fatal(err)
 	}
 	codexHome := filepath.Join(tmp, "codex")
-	sessions := filepath.Join(codexHome, "sessions")
 	repoPath := filepath.Join(tmp, "repo")
-	for _, d := range []string{sessions, repoPath} {
+	for _, d := range []string{codexHome, repoPath} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.Chmod(codexHome, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(sessions, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	uid := uint32(os.Geteuid())
-	if !HasPrivateOwnerAncestor(sessions, uid) {
-		t.Fatal("expected HasPrivateOwnerAncestor true for 0755 dir inside 0700 ancestor")
-	}
-
-	var st unix.Stat_t
-	if err := unix.Fstatat(unix.AT_FDCWD, sessions, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		t.Fatal(err)
-	}
-	q, err := QualifySessionRoot(sessions, LayoutRevision, st.Dev, st.Ino)
-	if err != nil {
-		t.Fatalf("QualifySessionRoot failed: %v", err)
-	}
-	if err := q.Revalidate(); err != nil {
-		t.Fatalf("Revalidate failed: %v", err)
-	}
-
-	link := filepath.Join(tmp, "sessions-link")
-	if err := os.Symlink(sessions, link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := QualifySessionRoot(link, LayoutRevision, st.Dev, st.Ino); err != ErrUnsafeRoot {
-		t.Fatalf("expected ErrUnsafeRoot for symlink root, got %v", err)
 	}
 
 	cfgPath := filepath.Join(codexHome, "config.toml")
@@ -102,16 +69,6 @@ func TestTrustPolicyReadbackAndPrivateOwnerAncestor(t *testing.T) {
 	ev = repo.ReadCodexRepositoryTrustAt(context.Background(), codexHome, repoPath)
 	if ev.State != model.TrustUnknown {
 		t.Fatalf("expected symlinked config.toml to fail closed to TrustUnknown, got %+v", ev)
-	}
-
-	if err := os.Rename(sessions, filepath.Join(tmp, "old-sessions")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(sessions, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.Revalidate(); err != ErrUnsafeRoot {
-		t.Fatalf("expected ErrUnsafeRoot after directory replacement, got %v", err)
 	}
 }
 

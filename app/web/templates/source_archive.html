@@ -25,19 +25,6 @@
 <h2>原始对话</h2>
 <details class="compact-meta">
   <summary>按序号筛选与同步状态</summary>
-  {{- with .Progress}}
-  <section class="reading-note" aria-label="归档同步状态" data-archive-progress="{{.Status}}">
-    <h3>{{.Label}}</h3>
-    {{- range .Notes}}<p>{{.}}</p>{{end}}
-  </section>
-  {{- if .CaptureGaps}}
-  <section class="reading-note" data-capture-gap-evidence="{{.CaptureGaps}}">
-    <h3>记录缺口提示</h3>
-    {{- if or (eq .CaptureGaps "unresolved") (eq .CaptureGaps "both")}}<p>此版本存在尚未补齐的记录缺口。</p>{{end}}
-    {{- if or (eq .CaptureGaps "reconciled") (eq .CaptureGaps "both")}}<p>此版本曾有记录缺口，已完成核对。</p>{{end}}
-  </section>
-  {{- end}}
-  {{- end}}
   <form id="archive-range" class="archive-range-form">
     <label>起始序号<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
       value="{{.FromSequence}}"></label>

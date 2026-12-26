@@ -1,9 +1,7 @@
 package fuzz_test
 
 import (
-	"bytes"
 	"encoding/json"
-	"errors"
 	"math"
 	"strconv"
 	"strings"
@@ -127,18 +125,6 @@ func FuzzHostwireJsonscan(f *testing.F) {
 			t.Fatalf("SkipJSONValue pos out of bounds: %d->%d len=%d", pos, skipPos, len(data))
 		}
 
-		optPos := pos
-		if optVal, isNull, ok := jsonscan.ScanOptStringField(data, &optPos); ok {
-			if optPos <= pos || optPos > len(data) {
-				t.Fatalf("ScanOptStringField pos out of bounds: %d->%d len=%d", pos, optPos, len(data))
-			}
-			if !isNull && !utf8.ValidString(optVal) {
-				t.Fatalf("ScanOptStringField produced invalid UTF-8: %x", optVal)
-			}
-		} else if optPos < pos || optPos > len(data) {
-			t.Fatalf("ScanOptStringField failure pos out of bounds: %d->%d len=%d", pos, optPos, len(data))
-		}
-
 		outcome := jsonscan.ScanTopLevelObject(data, func(key jsonscan.RawStr, b []byte, p *int) jsonscan.FieldStep {
 			if key.Start < 0 || key.End < key.Start || key.End > len(b) {
 				t.Fatalf("ScanTopLevelObject invalid key span %+v for len %d", key, len(b))
@@ -218,21 +204,5 @@ func FuzzHostwireJsonscan(f *testing.F) {
 				t.Fatalf("ParseLenientInt64(%q)=%d disagrees with strconv (%d, %v)", trimmed, n, parsed, err)
 			}
 		}
-
-		if err := jsonscan.ScanJSONL(bytes.NewReader(data), 0, func([]byte) error { return nil }); !errors.Is(err, jsonscan.ErrLineTooLong) {
-			t.Fatalf("ScanJSONL(max=0) = %v, want ErrLineTooLong", err)
-		}
-		lineLimit := maxBytes
-		if lineLimit <= 0 {
-			lineLimit = 64
-		} else if lineLimit > 8192 {
-			lineLimit = (lineLimit % 8192) + 1
-		}
-		_ = jsonscan.ScanJSONL(bytes.NewReader(data), lineLimit, func(line []byte) error {
-			if len(line) > lineLimit {
-				t.Fatalf("ScanJSONL delivered line len=%d > limit=%d", len(line), lineLimit)
-			}
-			return nil
-		})
 	})
 }

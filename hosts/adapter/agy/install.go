@@ -229,14 +229,6 @@ func InstalledWiringTargets(dataRoot, configPath, hostConfig string) (InstalledW
 	}, nil
 }
 
-func RegisteredCanaryHostCandidates(dataRoot, configPath, hostConfig string) ([]string, error) {
-	detail, err := InstalledWiringTargets(dataRoot, configPath, hostConfig)
-	if err != nil {
-		return nil, err
-	}
-	return detail.HostCandidates, nil
-}
-
 func HasServiceManagedWiring(dataRoot, configPath, hostConfig string) bool {
 	layout, err := resolveManagedPluginLayout(hostConfig)
 	if err != nil {

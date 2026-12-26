@@ -222,10 +222,7 @@ func TestSiblingWriterLockExclusivityRootSwapAndPathHardening(t *testing.T) {
 
 	badLockData := filepath.Join(root, "badlock-data")
 	testkit.Mkdir700(t, badLockData)
-	lockPath, err := store.SiblingLockPath(badLockData)
-	if err != nil {
-		t.Fatalf("SiblingLockPath: %v", err)
-	}
+	lockPath := badLockData + ".writer.lock"
 	if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
 		t.Fatalf("write bad lock: %v", err)
 	}

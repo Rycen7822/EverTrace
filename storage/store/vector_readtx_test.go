@@ -308,7 +308,7 @@ func TestStoreOldPinnedReadTxRacingWithWriteTxNeverClobbersArena(t *testing.T) {
 
 	<-pinnedB
 	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
-		return tx.DeleteVectors([]string{"doc:del2"})
+		return vecIdx.DeleteTx(ctx, tx.Conn(), []string{"doc:del2"})
 	}); err != nil {
 		close(resumeB)
 		t.Fatalf("Case B WriteTx delete: %v", err)

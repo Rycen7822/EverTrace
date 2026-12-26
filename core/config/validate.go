@@ -383,10 +383,6 @@ func (c SessionImportConfig) AllowsOptionalWorkspacePathWithHome(workspace *stri
 	return c.AllowsWorkspacePathWithHome(*workspace, home)
 }
 
-func (c SessionImportConfig) AllowsAutoTrack(workspace *string) bool {
-	return c.AutoTrackActive && c.AllowsOptionalWorkspacePath(workspace)
-}
-
 func normalizePolicyPath(value, home string) ([]string, bool) {
 	if value == "" || !utf8.ValidString(value) || hasControlRune(value) {
 		return nil, false

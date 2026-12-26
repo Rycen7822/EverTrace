@@ -161,8 +161,6 @@ func NewManager(configPath string, initial *EffectiveConfig, hooks ManagerHooks,
 	return m, nil
 }
 
-func (m *Manager) ConfigPath() string { return m.configPath }
-
 func (m *Manager) OnReload(cb ReloadCallback) {
 	if cb == nil {
 		return
@@ -181,17 +179,6 @@ func (m *Manager) Admit() *EffectiveConfig {
 	return cfg
 }
 
-func (m *Manager) Pin() (*EffectiveConfig, func()) {
-	m.admission.RLock()
-	m.stateMu.Lock()
-	cfg := m.active
-	m.stateMu.Unlock()
-	var once sync.Once
-	return cfg, func() {
-		once.Do(m.admission.RUnlock)
-	}
-}
-
 func (m *Manager) Status() ([32]byte, *[32]byte) {
 	m.stateMu.Lock()
 	defer m.stateMu.Unlock()
@@ -202,12 +189,6 @@ func (m *Manager) Status() ([32]byte, *[32]byte) {
 		pending = &cp
 	}
 	return activeHash, pending
-}
-
-func (m *Manager) RunSerialized(fn func() error) error {
-	m.serial.Lock()
-	defer m.serial.Unlock()
-	return fn()
 }
 
 func (m *Manager) Initialize(ctx context.Context, previousHash *[32]byte) error {

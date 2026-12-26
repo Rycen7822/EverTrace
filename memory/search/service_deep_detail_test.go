@@ -55,10 +55,8 @@ type stubProcedureRouter struct {
 	mu             sync.Mutex
 	bridged        []string
 	lastBridgeRefs map[string]struct{}
-	tracked        []RoutedProcedureItem
 	untracked      []model.ProcedureRevision
 	bridgeN        atomic.Int32
-	trackedN       atomic.Int32
 	untrackN       atomic.Int32
 }
 
@@ -74,11 +72,6 @@ func (r *stubProcedureRouter) BridgeFromDigests(_ context.Context, _ *store.Read
 		return r.bridged[:limit], nil
 	}
 	return r.bridged, nil
-}
-
-func (r *stubProcedureRouter) RouteTracked(_ context.Context, _ TrackedRouteRequest) ([]RoutedProcedureItem, error) {
-	r.trackedN.Add(1)
-	return r.tracked, nil
 }
 
 func (r *stubProcedureRouter) MatchUntracked(_ context.Context, _ UntrackedMatchRequest) ([]model.ProcedureRevision, error) {
@@ -1094,11 +1087,6 @@ func TestSearchProcedureRoutingAndConcurrentRace(t *testing.T) {
 		untracked: []model.ProcedureRevision{{
 			ProcedureID: procID, RevisionID: procRevID, RevisionGeneration: 1,
 			Draft: procDraft, SourceWatermark: 1, CreatedAtUS: 1_700_000_000_000_000,
-		}},
-		tracked: []RoutedProcedureItem{{
-			ProcedureID: procID, RevisionID: procRevID, Decision: "APPLY", Reason: "applicable",
-			UsageTracked: true, Draft: &procDraft, UpdatedAtUS: 1_700_000_000_000_000,
-			Actions: &procDraft.Actions, Done: &procDraft.Done,
 		}},
 	}
 	svc := &Service{Store: st, ProcedureRouter: router}

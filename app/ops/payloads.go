@@ -256,21 +256,6 @@ type govTaskPayloadJSON struct {
 	SourceObservationRefs []string `json:"source_observation_refs"`
 }
 
-type govWorkAttemptPayloadJSON struct {
-	TaskID               string   `json:"task_id"`
-	WorkstreamID         string   `json:"workstream_id"`
-	EpisodeID            *string  `json:"episode_id"`
-	RepositoryInstanceID *string  `json:"repository_instance_id"`
-	RepositoryID         *string  `json:"repository_id"`
-	WorktreeInstanceID   *string  `json:"worktree_instance_id"`
-	WorktreeID           *string  `json:"worktree_id"`
-	ResumesFromAttemptID *string  `json:"resumes_from_attempt_id"`
-	EvidenceRefs         []string `json:"evidence_refs"`
-	SourceObservationRef []string `json:"source_observation_refs"`
-	ResultEvidenceIDs    []string `json:"result_evidence_ids"`
-	WorkArtifactRefs     []string `json:"work_artifact_refs"`
-}
-
 type govWorkArtifactPayloadJSON struct {
 	TaskID                *string  `json:"task_id"`
 	EpisodeID             *string  `json:"episode_id"`

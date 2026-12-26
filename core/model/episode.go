@@ -65,12 +65,7 @@ func (v CheckpointVerifierState) Valid() bool {
 type CheckpointReason string
 
 const (
-	CheckpointStop           CheckpointReason = "stop"
-	CheckpointSessionEnd     CheckpointReason = "session_end"
-	CheckpointCompact        CheckpointReason = "compact"
-	CheckpointIdle           CheckpointReason = "idle"
-	CheckpointPhaseCandidate CheckpointReason = "phase_candidate"
-	CheckpointManual         CheckpointReason = "manual"
+	CheckpointManual CheckpointReason = "manual"
 )
 
 type PhaseContract struct {
@@ -126,37 +121,8 @@ type BoundaryStatus string
 
 const (
 	BoundaryProvisional BoundaryStatus = "provisional"
-	BoundaryCandidate   BoundaryStatus = "candidate"
 	BoundaryConfirmed   BoundaryStatus = "confirmed"
 )
-
-type BoundaryCandidateKind string
-
-const (
-	BoundaryCandidateStructuredSurprise BoundaryCandidateKind = "structured_surprise"
-	BoundaryCandidateObjective          BoundaryCandidateKind = "objective"
-)
-
-type BoundaryCandidateState struct {
-	CandidatePhaseKind *PhaseKind                             `json:"candidate_phase_kind"`
-	CandidateWatermark uint64                                 `json:"candidate_watermark"`
-	EvidenceRefs       codec.NonNilSlice[SourceObservationID] `json:"evidence_refs"`
-	Kind               BoundaryCandidateKind                  `json:"kind"`
-	RefinementProgress uint8                                  `json:"refinement_progress"`
-}
-
-func (b BoundaryCandidateState) Validate() error {
-	if b.CandidateWatermark == 0 || len(b.EvidenceRefs) == 0 || len(b.EvidenceRefs) > MaxEpisodeRefs ||
-		!strictlySortedStrings(b.EvidenceRefs) || b.RefinementProgress > 8 {
-		return NewError(ErrorInvalidInput, "invalid boundary candidate state")
-	}
-	for _, id := range b.EvidenceRefs {
-		if err := id.Validate(); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
 type PendingDeltaStats struct {
 	SelectedTokenCount   uint32 `json:"selected_token_count"`
@@ -259,7 +225,6 @@ type WorkEpisode struct {
 	CaptureOutageRefs              codec.NonNilSlice[CaptureOutageIntervalID] `json:"capture_outage_refs"`
 	PendingDeltaStats              PendingDeltaStats                          `json:"pending_delta_stats"`
 	PendingSemanticDelta           *PendingSemanticInterval                   `json:"pending_semantic_delta"`
-	BoundaryCandidate              *BoundaryCandidateState                    `json:"boundary_candidate"`
 	CaptureSummary                 CaptureSummary                             `json:"capture_summary"`
 	SegmentationCorrectionRefs     codec.NonNilSlice[RevisionID]              `json:"segmentation_correction_refs"`
 	WorkArtifactRefs               codec.NonNilSlice[WorkArtifactID]          `json:"work_artifact_refs"`
@@ -303,14 +268,6 @@ func (e WorkEpisode) Validate() error {
 		}
 	} else if e.SemanticWatermark != e.SourceWatermark {
 		return NewError(ErrorInvalidInput, "missing pending_semantic_delta when semantic_watermark < source_watermark")
-	}
-	if (e.BoundaryStatus == BoundaryCandidate) != (e.BoundaryCandidate != nil) {
-		return NewError(ErrorInvalidInput, "boundary_candidate must be set iff boundary_status == candidate")
-	}
-	if e.BoundaryCandidate != nil {
-		if err := e.BoundaryCandidate.Validate(); err != nil || e.BoundaryCandidate.CandidateWatermark > e.SourceWatermark {
-			return NewError(ErrorInvalidInput, "invalid boundary_candidate")
-		}
 	}
 	if len(e.WorkArtifactRefs) != 0 {
 		return NewError(ErrorInvalidInput, "episode work_artifact_refs must be empty")

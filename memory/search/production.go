@@ -13,10 +13,7 @@ import (
 )
 
 type ProductionSearch struct {
-	ProcedureRevisions         map[string]struct{}
-	MethodProposalRevisions    map[string]struct{}
 	ReadableRefs               map[string]struct{}
-	ExpectedFrontier           *int64
 	StateRevisions             map[string]struct{}
 	IncludeRawSources          bool
 	GlobalOnly                 bool
@@ -81,10 +78,6 @@ func (p *ProductionSearch) SearchWithEmbedding(
 	}
 	projectionFrontier := meta.SeqCounter
 	authoritativeFrontier := meta.SeqCounter
-
-	if p.ExpectedFrontier != nil && (*p.ExpectedFrontier != projectionFrontier || *p.ExpectedFrontier != authoritativeFrontier) {
-		return emptyUnknownEngineResult(sctx, projectionFrontier, authoritativeFrontier, "search_projection_stale"), nil
-	}
 
 	degraded := make(map[string]struct{})
 	if projectionFrontier < authoritativeFrontier {
@@ -544,8 +537,6 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		ReadableRefs:               readableRefs,
 		ConditionLiterals:          sctx.QueryFacets.ConditionLiterals,
 		ExcludedIdentifiers:        sctx.QueryFacets.ExplicitExclusions,
-		ProcedureRevisions:         p.ProcedureRevisions,
-		MethodProposalRevisions:    p.MethodProposalRevisions,
 		RequestedObjectKind:        reqKind,
 		StateRevisions:             p.StateRevisions,
 		TaskID:                     taskID,

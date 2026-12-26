@@ -13,21 +13,13 @@ import (
 	"evertrace/memory/pipeline/distill"
 	"evertrace/memory/pipeline/dream"
 	"evertrace/memory/pipeline/extract"
-	"evertrace/memory/pipeline/segment"
-	"evertrace/memory/pipeline/synthesis"
 	"evertrace/storage/store"
 )
 
 const (
-	JobKindSupportClosure        = "support_closure"
-	JobKindCaptureReconciliation = "capture_reconciliation"
-	JobKindCaptureArtifact       = "capture_artifact_reconciliation_v1"
-	JobKindCoreAutomatic         = "core_automatic_v1"
+	JobKindCoreAutomatic = "core_automatic_v1"
 
-	JobKindObjectsProjection     = "objects_projection"
 	JobKindPhysicalNormalization = "physical_normalization"
-	JobKindProcedurePromotion    = "procedure_cohort_promotion_v1"
-	JobKindProcedureUsage        = "procedure_usage_evaluation_v1"
 
 	JobKindSessionImport = importer.JobKindSessionImport
 
@@ -58,7 +50,6 @@ const (
 	RetryDelay                 = 5 * time.Second
 	ObservationDebounceRecheck = 1 * time.Second
 	ActiveSessionPollInterval  = 20 * time.Second
-	ArtifactPollInterval       = 30 * time.Second
 
 	MaxLLMAttempts   int64  = 6
 	NonLLMMaxLeaseMs uint64 = 5_000
@@ -99,16 +90,6 @@ func (l Lane) String() string {
 	}
 }
 
-type CaptureAdmissionState uint8
-
-const (
-	CaptureNormal CaptureAdmissionState = iota
-	CaptureRecovering
-	CaptureUnavailable
-)
-
-type CaptureAdmissionFunc func(ctx context.Context) (state CaptureAdmissionState, ordinaryPending bool)
-
 type ScheduledJob struct {
 	Lane Lane
 	Job  store.Job
@@ -133,17 +114,6 @@ type JobExecutor func(ctx context.Context, job store.Job) (Progress, error)
 type CoreAutoHandler func(ctx context.Context, job store.Job) (resultRef string, terminalState string, reason string, err error)
 
 type LLMJobHook func(ctx context.Context, job store.Job, cfg config.Config, cfgHash [32]byte, maxWall time.Duration, nowUS int64) (Progress, error)
-
-type CaptureArtifactDescriptor struct {
-	Target          string
-	TargetWatermark int64
-	ManifestMissing bool
-}
-
-type CaptureArtifactHandler interface {
-	ListPending(ctx context.Context, cursor uint64, limit int) ([]CaptureArtifactDescriptor, error)
-	ReconcileOne(ctx context.Context, target string, watermark int64) (remaining bool, manifestMissing bool, retryReason string, err error)
-}
 
 type MaintenanceHooks struct {
 	QuiesceRecovery         func(ctx context.Context) error
@@ -171,15 +141,7 @@ type Options struct {
 	Catalog    importer.CatalogSyncer
 	Importer   importer.SessionImporter
 	Inventory  importer.InventoryScanner
-	CAS        segment.CASReader
 
-	CaptureAdmission   CaptureAdmissionFunc
-	AccessChecker      segment.AccessChecker
-	SynthesisAdmission synthesis.AdmissionCheckFunc
-	ExtractAdmission   extract.RefsAdmissionFunc
-	BackfillAuthorizer BackfillAuthorizer
-	BackfillReportTag  func() string
-	CaptureArtifacts   CaptureArtifactHandler
 	CoreAutoHandler    CoreAutoHandler
 	MaintenanceBarrier *MaintenanceBarrier
 	MaintenanceHooks   MaintenanceHooks

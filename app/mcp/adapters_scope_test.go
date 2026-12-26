@@ -344,15 +344,9 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 			outDormant.Envelope.Items.Procedures)
 	}
 
-	liveAuth := newLiveReadAuthorizer(env.st, env.svc.readAuthority, env.clk.Now)
-	countingAuth := &countingBridgeAuthorizer{inner: liveAuth}
 	adapter := &procedureRouterAdapter{
-		store:               env.st,
-		procSvc:             procSvc,
-		auth:                countingAuth,
-		includeProbationary: true,
-		fallbackWorktreeID:  &env.wtA,
-		clock:               env.clk.Now,
+		procSvc:            procSvc,
+		fallbackWorktreeID: &env.wtA,
 	}
 	if err := env.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		refs := map[string]struct{}{sdigID: {}, sharedObs: {}}
@@ -364,9 +358,6 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 		if err != nil || len(gotFast) != 1 || gotFast[0] != revActive.String() {
 			t.Fatalf("non-empty authRevs fast path = %v err=%v, want [%s]", gotFast, err, revActive)
 		}
-		if countingAuth.objCalls != 0 {
-			t.Fatalf("non-empty authRevs must skip duplicate AuthorizeObject, got %d calls", countingAuth.objCalls)
-		}
 		gotNil, err := adapter.BridgeFromDigests(ctx, rx, nil, refs, 4)
 		if err != nil || len(gotNil) != 0 {
 			t.Fatalf("nil authRevs must fail closed, got %v err=%v", gotNil, err)
@@ -375,31 +366,6 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 	}); err != nil {
 		t.Fatalf("WithReadTx direct adapter check: %v", err)
 	}
-}
-
-type countingBridgeAuthorizer struct {
-	inner    search.ReadAuthorizer
-	objCalls int
-}
-
-func (c *countingBridgeAuthorizer) BlockedRepositories(
-	ctx context.Context, r *store.ReadTx, repoIDs []model.RepositoryID,
-) (map[model.RepositoryID]struct{}, error) {
-	return c.inner.BlockedRepositories(ctx, r, repoIDs)
-}
-
-func (c *countingBridgeAuthorizer) AuthorizeCandidates(
-	ctx context.Context, r *store.ReadTx, repoCtx *model.RepositoryID, candidates []search.SearchCandidate,
-) ([]search.SearchCandidate, map[string]struct{}, error) {
-	return c.inner.AuthorizeCandidates(ctx, r, repoCtx, candidates)
-}
-
-func (c *countingBridgeAuthorizer) AuthorizeObject(
-	ctx context.Context, r *store.ReadTx, repoCtx *model.RepositoryID,
-	objectKind, objectID, revisionID string, docRepoID *string,
-) (bool, error) {
-	c.objCalls++
-	return c.inner.AuthorizeObject(ctx, r, repoCtx, objectKind, objectID, revisionID, docRepoID)
 }
 
 func TestLiveReadAuthorizerNullRepoTaskAndWorktreeClosure(t *testing.T) {

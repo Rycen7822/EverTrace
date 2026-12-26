@@ -15,8 +15,6 @@ const (
 	CanonicalizationVersion uint32 = 1
 
 	ArchiveModeExternalIndexed = "external_indexed"
-	ArchiveModeExact           = "exact"
-	ArchiveModeRedacted        = "redacted"
 
 	DefaultInlinePayloadBytes = 32 * 1024
 	DefaultPreviewBytes       = 8 * 1024

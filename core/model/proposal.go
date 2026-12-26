@@ -680,7 +680,6 @@ type AcceptedProposalTarget struct {
 	MembershipRevisionID RevisionID                 `json:"membership_revision_id,omitempty"`
 	ProcedureID          ProcedureID                `json:"procedure_id,omitempty"`
 	ProcedureRevisionID  RevisionID                 `json:"procedure_revision_id,omitempty"`
-	AutoFullAudit        *ProcedureAutoFullAudit    `json:"auto_full_audit,omitempty"`
 }
 
 type ProposalAcceptance struct {

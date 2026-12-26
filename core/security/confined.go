@@ -79,14 +79,6 @@ func FileIdentityFromStat(st *unix.Stat_t) FileIdentity {
 	}
 }
 
-func (id FileIdentity) MtimeNs() int64 {
-	return id.MtimeSec*1_000_000_000 + id.MtimeNsec
-}
-
-func (id FileIdentity) CtimeNs() int64 {
-	return id.CtimeSec*1_000_000_000 + id.CtimeNsec
-}
-
 func (id FileIdentity) SameFile(other FileIdentity) bool {
 	return id.Dev == other.Dev && id.Ino == other.Ino
 }
@@ -321,8 +313,6 @@ func (r *ConfinedRoot) Path() string { return r.locator }
 func (r *ConfinedRoot) Mode() ConfineMode { return r.mode }
 
 func (r *ConfinedRoot) Identity() FileIdentity { return r.identity }
-
-func (r *ConfinedRoot) Owner() uint32 { return r.owner }
 
 func (r *ConfinedRoot) Close() error {
 	r.mu.Lock()
@@ -564,13 +554,6 @@ func (r *ConfinedRoot) ReadFileBounded(ctx context.Context, rel string, maxBytes
 		limits.SingleFileRemaining = maxBytes
 	}
 	return r.ReadFile(ctx, rel, limits)
-}
-
-func (r *ConfinedRoot) ReadFileAfterOwnedMutation(ctx context.Context, rel string, limits ReadLimits) ([]byte, FileIdentity, error) {
-	if r.mode == ConfineExternalSource {
-		return nil, FileIdentity{}, ErrUnsupportedType
-	}
-	return r.readFileImpl(ctx, rel, limits, false, nil)
 }
 
 func (r *ConfinedRoot) readFileImpl(
@@ -821,25 +804,6 @@ func (r *ConfinedRoot) OpenRegularFile(rel string) (*os.File, FileIdentity, erro
 		return nil, FileIdentity{}, err
 	}
 	return os.NewFile(uintptr(fd), filepath.Join(r.locator, rel)), id, nil
-}
-
-func (r *ConfinedRoot) ReadRangeAt(ctx context.Context, rel string, offset int64, maxBytes int, expect FileIdentity) ([]byte, error) {
-	if maxBytes <= 0 || offset < 0 {
-		return nil, ErrInvalidPath
-	}
-	reader, err := r.OpenRangeReader(ctx, rel, expect)
-	if err != nil {
-		return nil, err
-	}
-	defer reader.Close()
-	chunk, _, err := reader.ReadRange(ctx, offset, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	if err := reader.Revalidate(ctx); err != nil {
-		return nil, err
-	}
-	return chunk, nil
 }
 
 func (r *ConfinedRoot) ReadFirstRecord(

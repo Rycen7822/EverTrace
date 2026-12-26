@@ -16,8 +16,6 @@ import (
 	"github.com/ncruces/go-sqlite3"
 )
 
-var _ Service = (*Engine)(nil)
-
 type Option func(*Engine)
 
 func WithClock(clock Clock) Option {
@@ -785,7 +783,7 @@ func loadClosedWorktreeTimestamps(conn *sqlite3.Conn) (map[string]int64, error) 
 	return out, err
 }
 
-func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]ProbationaryUsageSummary, map[string]struct{}, error) {
+func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]store.Procedure, map[string]struct{}, error) {
 	allProcs, err := sqlite.QueryAll(conn, `
 		SELECT p.revision_id, p.procedure_id, p.is_current, p.scope_kind, p.repository_id, p.worktree_id,
 		       COALESCE(
@@ -825,15 +823,7 @@ func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]Probationary
 			searchable[p.ProcedureID] = struct{}{}
 		}
 	}
-	if len(probList) == 0 {
-		return nil, searchable, nil
-	}
-
-	out := make([]ProbationaryUsageSummary, 0, len(probList))
-	for _, p := range probList {
-		out = append(out, ProbationaryUsageSummary{Procedure: p})
-	}
-	return out, searchable, nil
+	return probList, searchable, nil
 }
 
 func loadAllMemoryVitality(conn *sqlite3.Conn) (map[Key]store.MemoryVitality, error) {

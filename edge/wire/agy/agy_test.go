@@ -9,10 +9,27 @@ import (
 	"strings"
 	"testing"
 
+	"evertrace/edge/jsonscan"
 	"evertrace/edge/shelllex"
 	"evertrace/edge/wire"
 	"evertrace/edge/wire/agy"
 )
+
+func detectEventNameReader(r io.Reader, maxBytes int64, oversized bool) (string, bool) {
+	var probe agy.TopLevelEventProbe
+	jsonscan.ScanTopLevelObjectStream(r, maxBytes, probe.ConsumeField)
+	return probe.EventName(oversized)
+}
+
+func detectEventName(data []byte, oversized bool) (string, bool) {
+	return detectEventNameReader(bytes.NewReader(data), 0, oversized)
+}
+
+func renderFallbackOutputReader(recoveryActive bool, r io.Reader, maxBytes int64, oversized bool) ([]byte, bool) {
+	var probe agy.TopLevelEventProbe
+	jsonscan.ScanTopLevelObjectStream(r, maxBytes, probe.ConsumeField)
+	return probe.RenderFallbackOutput(recoveryActive, oversized)
+}
 
 const (
 	testConvID = "1ef42da6-2578-4c43-856c-b2f85c301c23"
@@ -186,10 +203,6 @@ func TestLazyShallowMergeVsEagerToolSummaryStripAndStopOutput(t *testing.T) {
 	if got := string(agy.RenderEmptyOutput()); got != `{}` {
 		t.Fatalf("RenderEmptyOutput = %q", got)
 	}
-	preInv, err := agy.RenderPreInvocationOutput("Recall due")
-	if err != nil || string(preInv) != `{"injectSteps":[{"systemMessage":{"systemMessage":"Recall due"}}]}` {
-		t.Fatalf("RenderPreInvocationOutput = (%s, %v)", preInv, err)
-	}
 
 	stopRaw, _ := json.Marshal(map[string]any{
 		"hookEventName":      "Stop",
@@ -240,13 +253,13 @@ func TestAgyZeroDOMFallbackAndRecoveryRules(t *testing.T) {
 		t.Fatalf("expected ErrNotAgyEvent, got %v", err)
 	}
 	nestedInPi := []byte(`{"hook_event_name":"PreToolUse","tool_input":{"content":"\"hookEventName\":\"PreToolUse\"","nested":{"hookEventName":"PreToolUse"}}}`)
-	if ev, ok := agy.DetectEventName(nestedInPi, true); ok {
+	if ev, ok := detectEventName(nestedInPi, true); ok {
 		t.Fatalf("nested AGY string inside Pi payload falsely detected as %q", ev)
 	}
 
 	truncated := []byte(`{"toolCall":{"id":"c1","name":"write_file","args":{"Content":"aaaa`)
-	if ev, ok := agy.DetectEventName(truncated, true); !ok || ev != "PreToolUse" {
-		t.Fatalf("DetectEventName(truncated) = (%q, %v)", ev, ok)
+	if ev, ok := detectEventName(truncated, true); !ok || ev != "PreToolUse" {
+		t.Fatalf("detectEventName(truncated) = (%q, %v)", ev, ok)
 	}
 	if out, ok := agy.RenderFallbackOutput(true, truncated, true); !ok || !bytes.Contains(out, []byte(`"decision":"deny"`)) {
 		t.Fatalf("active fallback = (%s, %v), want deny", out, ok)
@@ -354,13 +367,13 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 			`"hookEventName":"PostToolUse","result":"ok","conversationId":%q,"cwd":"/work"}`,
 		bigPad, testConvID,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLate), wire.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
-		t.Fatalf("DetectEventNameReader(postLate) = (%q, %v), want (PostToolUse, true)", ev, ok)
+	if ev, ok := detectEventNameReader(strings.NewReader(postLate), wire.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
+		t.Fatalf("detectEventNameReader(postLate) = (%q, %v), want (PostToolUse, true)", ev, ok)
 	}
 	for _, active := range []bool{true, false} {
-		out, ok := agy.RenderFallbackOutputReader(active, strings.NewReader(postLate), wire.MaxOversizedScanBytes, true)
+		out, ok := renderFallbackOutputReader(active, strings.NewReader(postLate), wire.MaxOversizedScanBytes, true)
 		if !ok || string(out) != `{}` {
-			t.Fatalf("RenderFallbackOutputReader(postLate, active=%v) = (%q, %v), want {}", active, out, ok)
+			t.Fatalf("renderFallbackOutputReader(postLate, active=%v) = (%q, %v), want {}", active, out, ok)
 		}
 	}
 
@@ -368,15 +381,15 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 		`{"toolCall":{"id":"c1","name":"write_file","args":{"Content":%q}},"result":"ok"}`,
 		bigPad,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLateResultNoEvent), wire.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
-		t.Fatalf("DetectEventNameReader(postLateResultNoEvent) = (%q, %v), want PostToolUse", ev, ok)
+	if ev, ok := detectEventNameReader(strings.NewReader(postLateResultNoEvent), wire.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
+		t.Fatalf("detectEventNameReader(postLateResultNoEvent) = (%q, %v), want PostToolUse", ev, ok)
 	}
 	postLateErrorNoEvent := fmt.Sprintf(
 		`{"toolCall":{"id":"c1","name":"write_file","args":{"Content":%q}},"error":"boom"}`,
 		bigPad,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(postLateErrorNoEvent), wire.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
-		t.Fatalf("DetectEventNameReader(postLateErrorNoEvent) = (%q, %v), want PostToolUse", ev, ok)
+	if ev, ok := detectEventNameReader(strings.NewReader(postLateErrorNoEvent), wire.MaxOversizedScanBytes, true); !ok || ev != "PostToolUse" {
+		t.Fatalf("detectEventNameReader(postLateErrorNoEvent) = (%q, %v), want PostToolUse", ev, ok)
 	}
 
 	stopLate := fmt.Sprintf(
@@ -384,9 +397,9 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 		bigPad, testConvID,
 	)
 	for _, active := range []bool{true, false} {
-		out, ok := agy.RenderFallbackOutputReader(active, strings.NewReader(stopLate), wire.MaxOversizedScanBytes, true)
+		out, ok := renderFallbackOutputReader(active, strings.NewReader(stopLate), wire.MaxOversizedScanBytes, true)
 		if !ok || string(out) != `{"decision":""}` {
-			t.Fatalf("RenderFallbackOutputReader(stopLate, active=%v) = (%q, %v), want stop json", active, out, ok)
+			t.Fatalf("renderFallbackOutputReader(stopLate, active=%v) = (%q, %v), want stop json", active, out, ok)
 		}
 	}
 
@@ -395,21 +408,21 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 			`"toolCall":{"id":"c1","name":"write_file","args":{}}}`,
 		bigPad, testConvID,
 	)
-	if out, ok := agy.RenderFallbackOutputReader(true, strings.NewReader(preLate), wire.MaxOversizedScanBytes, true); !ok ||
+	if out, ok := renderFallbackOutputReader(true, strings.NewReader(preLate), wire.MaxOversizedScanBytes, true); !ok ||
 		!bytes.Contains(out, []byte(`"decision":"deny"`)) || !bytes.Contains(out, []byte(agy.OversizedDenyReason)) {
-		t.Fatalf("RenderFallbackOutputReader(preLate, active) = (%q, %v), want deny", out, ok)
+		t.Fatalf("renderFallbackOutputReader(preLate, active) = (%q, %v), want deny", out, ok)
 	}
-	if out, ok := agy.RenderFallbackOutputReader(false, strings.NewReader(preLate), wire.MaxOversizedScanBytes, true); !ok ||
+	if out, ok := renderFallbackOutputReader(false, strings.NewReader(preLate), wire.MaxOversizedScanBytes, true); !ok ||
 		string(out) != `{"decision":"allow"}` {
-		t.Fatalf("RenderFallbackOutputReader(preLate, disabled) = (%q, %v), want allow", out, ok)
+		t.Fatalf("renderFallbackOutputReader(preLate, disabled) = (%q, %v), want allow", out, ok)
 	}
 
 	dupPrePost := fmt.Sprintf(
 		`{"hookEventName":"PreToolUse","toolCall":{"id":"c1","name":"write_file","args":{"x":%q}},"hookEventName":"PostToolUse"}`,
 		bigPad,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(dupPrePost), wire.MaxOversizedScanBytes, true); !ok || ev != "PreToolUse" {
-		t.Fatalf("DetectEventNameReader(dupPrePost) = (%q, %v), want PreToolUse", ev, ok)
+	if ev, ok := detectEventNameReader(strings.NewReader(dupPrePost), wire.MaxOversizedScanBytes, true); !ok || ev != "PreToolUse" {
+		t.Fatalf("detectEventNameReader(dupPrePost) = (%q, %v), want PreToolUse", ev, ok)
 	}
 
 	foreignOversized := fmt.Sprintf(
@@ -417,7 +430,7 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 			`"tool_input":{"pad":%q,"hookEventName":"PostToolUse"},"tool_name":"mcp__evertrace__evertrace","error":"x"}`,
 		bigPad,
 	)
-	if ev, ok := agy.DetectEventNameReader(strings.NewReader(foreignOversized), wire.MaxOversizedScanBytes, true); ok {
+	if ev, ok := detectEventNameReader(strings.NewReader(foreignOversized), wire.MaxOversizedScanBytes, true); ok {
 		t.Fatalf("foreign oversized payload falsely detected as AGY %q", ev)
 	}
 
@@ -460,29 +473,29 @@ func TestOversizedAgyStreamingKeyOrderAndBoundedMemory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			huge := &repeatByteReader{b: 'A', remaining: 100 << 20}
 			r := io.MultiReader(strings.NewReader(tc.prefix), huge, strings.NewReader(tc.suffix))
-			ev, ok := agy.DetectEventNameReader(r, wire.MaxOversizedScanBytes, true)
+			ev, ok := detectEventNameReader(r, wire.MaxOversizedScanBytes, true)
 			if !ok || ev != tc.wantEvent {
-				t.Fatalf("DetectEventNameReader(%s) = (%q, %v), want %q", tc.name, ev, ok, tc.wantEvent)
+				t.Fatalf("detectEventNameReader(%s) = (%q, %v), want %q", tc.name, ev, ok, tc.wantEvent)
 			}
 			if huge.readTotal > wire.MaxOversizedScanBytes {
-				t.Fatalf("DetectEventNameReader(%s) read %d bytes, exceeding cap %d", tc.name, huge.readTotal, wire.MaxOversizedScanBytes)
+				t.Fatalf("detectEventNameReader(%s) read %d bytes, exceeding cap %d", tc.name, huge.readTotal, wire.MaxOversizedScanBytes)
 			}
 
 			huge2 := &repeatByteReader{b: 'A', remaining: 100 << 20}
 			r2 := io.MultiReader(strings.NewReader(tc.prefix), huge2, strings.NewReader(tc.suffix))
-			out, ok := agy.RenderFallbackOutputReader(tc.active, r2, wire.MaxOversizedScanBytes, true)
+			out, ok := renderFallbackOutputReader(tc.active, r2, wire.MaxOversizedScanBytes, true)
 			if !ok {
-				t.Fatalf("RenderFallbackOutputReader(%s) returned ok=false", tc.name)
+				t.Fatalf("renderFallbackOutputReader(%s) returned ok=false", tc.name)
 			}
 			if tc.wantExactMatch {
 				if string(out) != tc.wantOutSubstr {
-					t.Fatalf("RenderFallbackOutputReader(%s) = %q, want %q", tc.name, out, tc.wantOutSubstr)
+					t.Fatalf("renderFallbackOutputReader(%s) = %q, want %q", tc.name, out, tc.wantOutSubstr)
 				}
 			} else if !strings.Contains(string(out), tc.wantOutSubstr) {
-				t.Fatalf("RenderFallbackOutputReader(%s) = %q, want substring %q", tc.name, out, tc.wantOutSubstr)
+				t.Fatalf("renderFallbackOutputReader(%s) = %q, want substring %q", tc.name, out, tc.wantOutSubstr)
 			}
 			if huge2.readTotal > wire.MaxOversizedScanBytes {
-				t.Fatalf("RenderFallbackOutputReader(%s) read %d bytes, exceeding cap %d", tc.name, huge2.readTotal, wire.MaxOversizedScanBytes)
+				t.Fatalf("renderFallbackOutputReader(%s) read %d bytes, exceeding cap %d", tc.name, huge2.readTotal, wire.MaxOversizedScanBytes)
 			}
 		})
 	}

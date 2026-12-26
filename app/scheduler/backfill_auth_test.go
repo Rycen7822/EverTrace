@@ -385,7 +385,7 @@ func TestEmbeddingBackfill_NullRepoClosureBlocksAllSixTablesAndProvenance(t *tes
 	client := &recordingEmbeddingClient{model: "embed-auth", dim: 32, batchSize: 16}
 
 	for i := 0; i < 5; i++ {
-		prog, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, nowUS)
+		prog, err := coord.RunOnce(ctx, embCfg, st, client, nowUS)
 		if err != nil {
 			t.Fatalf("blocked-only RunOnce %d: %v", i, err)
 		}
@@ -394,9 +394,8 @@ func TestEmbeddingBackfill_NullRepoClosureBlocksAllSixTablesAndProvenance(t *tes
 		}
 	}
 	calls, texts := client.snapshot()
-	if calls != 0 || coord.EmbedCallCount() != 0 || len(texts) != 0 {
-		t.Fatalf("blocked null-repo docs exfiltrated to EmbedBatch: calls=%d coordCalls=%d texts=%v",
-			calls, coord.EmbedCallCount(), texts)
+	if calls != 0 || len(texts) != 0 {
+		t.Fatalf("blocked null-repo docs exfiltrated to EmbedBatch: calls=%d texts=%v", calls, texts)
 	}
 	var gotHashes map[string]string
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -421,7 +420,7 @@ func TestEmbeddingBackfill_NullRepoClosureBlocksAllSixTablesAndProvenance(t *tes
 	}
 
 	for i := 0; i < 10; i++ {
-		prog, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, nowUS)
+		prog, err := coord.RunOnce(ctx, embCfg, st, client, nowUS)
 		if err != nil {
 			t.Fatalf("mixed RunOnce %d: %v", i, err)
 		}
@@ -544,7 +543,7 @@ func TestEmbeddingBackfill_PostHTTPReAuthBlocksMidFlightNullRepoMutations(t *tes
 	embCfg.DailyCallBudget = 100
 	client := &recordingEmbeddingClient{model: "embed-mid", dim: 32, batchSize: 16}
 
-	if _, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, nowUS); err != nil {
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, nowUS); err != nil {
 		t.Fatalf("RunOnce mid-flight: %v", err)
 	}
 
@@ -599,21 +598,21 @@ func TestEmbeddingBackfill_MonotonicUTCDayRejectsStalePreMidnightRollback(t *tes
 	embCfg.DailyCallBudget = 1
 	client := &recordingEmbeddingClient{model: "embed-day", dim: 32, batchSize: 1}
 
-	if _, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, dayDPlus1.UnixMicro()); err != nil {
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, dayDPlus1.UnixMicro()); err != nil {
 		t.Fatalf("Day D+1 RunOnce: %v", err)
 	}
 	if calls, _ := client.snapshot(); calls != 1 {
 		t.Fatalf("expected 1 call on Day D+1, got %d", calls)
 	}
 
-	if _, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, dayD.UnixMicro()); err != nil {
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, dayD.UnixMicro()); err != nil {
 		t.Fatalf("stale Day D RunOnce: %v", err)
 	}
 	if calls, _ := client.snapshot(); calls != 1 {
 		t.Fatalf("stale Day D rolled dailyDay backwards and made extra call: calls=%d", calls)
 	}
 
-	if _, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, dayDPlus1.UnixMicro()+1_000_000); err != nil {
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, dayDPlus1.UnixMicro()+1_000_000); err != nil {
 		t.Fatalf("second Day D+1 RunOnce: %v", err)
 	}
 	if calls, _ := client.snapshot(); calls != 1 {
@@ -632,7 +631,7 @@ func TestEmbeddingBackfill_MonotonicUTCDayRejectsStalePreMidnightRollback(t *tes
 		t.Fatalf("expected curDay still valid with budget=2 after 1 call")
 	}
 
-	if _, err := coord.RunOnce(ctx, embCfg, st, client, nil, nil, dayDPlus2.UnixMicro()); err != nil {
+	if _, err := coord.RunOnce(ctx, embCfg, st, client, dayDPlus2.UnixMicro()); err != nil {
 		t.Fatalf("Day D+2 RunOnce: %v", err)
 	}
 	if calls, _ := client.snapshot(); calls != 2 {

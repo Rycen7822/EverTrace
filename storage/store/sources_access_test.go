@@ -283,15 +283,6 @@ func TestSourceLineageAndAutomaticAcceptanceAccessFiltering(t *testing.T) {
 		if len(autos) != 1 || autos[0].ProposalRevisionID != "prev-auto-active" {
 			t.Fatalf("ListAutomaticAcceptanceRefs leaked non-readable proposals: %+v", autos)
 		}
-
-		inbox, _, err := rx.ListInbox("", 20)
-		if err != nil {
-			return err
-		}
-		if len(inbox) != 3 {
-			t.Fatalf("ListInbox purge-only contract broken: got %d items (want active+disabled+revoked): %+v",
-				len(inbox), inbox)
-		}
 		return nil
 	}); err != nil {
 		t.Fatalf("read tx: %v", err)

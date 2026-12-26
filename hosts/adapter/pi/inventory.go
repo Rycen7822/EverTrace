@@ -70,54 +70,11 @@ type ResourceFlags struct {
 	SelectionsObserved bool
 }
 
-func ParseHostArgs(args []string) ResourceFlags {
-	flags := ResourceFlags{SelectionsObserved: true}
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		switch arg {
-		case "--":
-			return flags
-		case "--no-skills", "-ns":
-			flags.NoSkills = true
-		case "--no-prompt-templates", "-np":
-			flags.NoPrompts = true
-		case "--no-extensions", "-ne":
-			flags.NoExtensions = true
-		case "--no-context-files", "-nc":
-			flags.NoContextFiles = true
-		case "-e", "--extension", "--skill", "--prompt-template",
-			"--system-prompt", "--append-system-prompt",
-			"--session-dir", "--agent-dir":
-			flags.SelectionsObserved = false
-			i++
-		default:
-			for _, prefix := range []string{
-				"--extension=", "--skill=", "--prompt-template=",
-				"--system-prompt=", "--append-system-prompt=",
-				"--session-dir=", "--agent-dir=",
-			} {
-				if strings.HasPrefix(arg, prefix) {
-					flags.SelectionsObserved = false
-					break
-				}
-			}
-		}
-	}
-	return flags
-}
-
 type ResourceSelectorSet struct {
 	ExtraPaths    []string
 	Excludes      []string
 	ForceIncludes []string
 	ForceExcludes []string
-}
-
-func (s ResourceSelectorSet) IsEmpty() bool {
-	return len(s.ExtraPaths) == 0 &&
-		len(s.Excludes) == 0 &&
-		len(s.ForceIncludes) == 0 &&
-		len(s.ForceExcludes) == 0
 }
 
 // PathEnabled evaluates Pi's `isEnabledByOverrides` precedence:
@@ -228,7 +185,7 @@ type SourceSelection struct {
 func NewSourceSelection(
 	global *SettingsLayer,
 	project *SettingsLayer,
-	trust ProjectTrustEvidence,
+	trust repo.PiProjectTrustEvidence,
 	flags ResourceFlags,
 ) SourceSelection {
 	projectTrusted := trust.Decision.IsTrusted()
@@ -585,7 +542,7 @@ func PlanInventoryWithFlags(
 		return nil
 	}
 
-	trustStore, trustID, trustBytes, err := ReadTrustStore(normAgent)
+	trustStore, trustID, trustBytes, err := repo.ReadPiTrustStore(normAgent)
 	if err != nil {
 		return adapter.FiniteAssetPlan{}, err
 	}
@@ -597,8 +554,8 @@ func PlanInventoryWithFlags(
 		return adapter.FiniteAssetPlan{}, err
 	}
 	if req.TrustEvidence.State == model.TrustUntrusted && trustEvidence.Decision.IsTrusted() {
-		trustEvidence = ProjectTrustEvidence{
-			Decision:    TrustExplicitFalse,
+		trustEvidence = repo.PiProjectTrustEvidence{
+			Decision:    repo.PiExplicitFalse,
 			MatchedPath: normCwd,
 		}
 	}

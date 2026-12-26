@@ -338,21 +338,6 @@ func TestTaskControllingRepoClosureAndReadAccess(t *testing.T) {
 				t.Fatalf("ListOverviewReviewPage leaked blocked task item: %+v", it)
 			}
 		}
-
-		inbox, _, err := rx.ListInbox("", 100)
-		if err != nil {
-			return err
-		}
-		seen := make(map[string]bool, len(inbox))
-		for _, it := range inbox {
-			seen[it.ObjectID] = true
-		}
-		if !seen["proposal:pend-01"] || !seen["proposal:pend-02"] || !seen["proposal:pend-03"] {
-			t.Fatalf("ListInbox purge-only contract broken: missing active/revoked/disabled proposals: %v", seen)
-		}
-		if seen["proposal:pend-10"] {
-			t.Fatalf("ListInbox leaked scope-purged task items: %v", seen)
-		}
 		return nil
 	}); err != nil {
 		t.Fatalf("read tx: %v", err)

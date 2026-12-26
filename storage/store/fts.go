@@ -340,39 +340,30 @@ func (tx *Tx) UpsertSearchDoc(doc SearchDoc) (int64, error) {
 }
 
 func (tx *Tx) DeleteSearchDoc(docID string) error {
-	return tx.DeleteSearchDocs([]string{docID})
-}
-
-func (tx *Tx) DeleteSearchDocs(docIDs []string) error {
-	if len(docIDs) == 0 {
+	if docID == "" {
 		return nil
 	}
-	for _, docID := range docIDs {
-		if docID == "" {
-			continue
-		}
-		rowID, found, err := lookupSearchDocRowID(tx.conn, docID)
-		if err != nil {
-			return err
-		}
-		if !found {
-			continue
-		}
-		if err := deleteSearchFTSByRowID(tx.conn, rowID); err != nil {
-			return err
-		}
-		stmt, _, err := tx.conn.Prepare(`DELETE FROM search_docs WHERE doc_id = ?`)
-		if err != nil {
-			return fmt.Errorf("store: prepare delete search_docs: %w", err)
-		}
-		stmt.BindText(1, docID)
-		delErr := stmt.Exec()
-		stmt.Close()
-		if delErr != nil {
-			return fmt.Errorf("store: delete search_docs %q: %w", docID, delErr)
-		}
-		tx.MarkVectorsDirty()
+	rowID, found, err := lookupSearchDocRowID(tx.conn, docID)
+	if err != nil {
+		return err
 	}
+	if !found {
+		return nil
+	}
+	if err := deleteSearchFTSByRowID(tx.conn, rowID); err != nil {
+		return err
+	}
+	stmt, _, err := tx.conn.Prepare(`DELETE FROM search_docs WHERE doc_id = ?`)
+	if err != nil {
+		return fmt.Errorf("store: prepare delete search_docs: %w", err)
+	}
+	stmt.BindText(1, docID)
+	delErr := stmt.Exec()
+	stmt.Close()
+	if delErr != nil {
+		return fmt.Errorf("store: delete search_docs %q: %w", docID, delErr)
+	}
+	tx.MarkVectorsDirty()
 	return nil
 }
 
@@ -582,34 +573,6 @@ func runFTSSearchQuery(conn *sqlite3.Conn, querySQL string, args []any) ([]FTSSe
 		return nil, fmt.Errorf("store: step fts search: %w", err)
 	}
 	return hits, nil
-}
-
-func (s *Store) Optimize(ctx context.Context) error {
-	return s.runWriterMaintenance(ctx, false, func(ctx context.Context) error {
-		oldCtx := s.writer.SetInterrupt(ctx)
-		defer func() {
-			if s.writer != nil {
-				s.writer.SetInterrupt(oldCtx)
-			}
-		}()
-
-		execErr := s.writer.Exec(`INSERT INTO search_fts(search_fts) VALUES('optimize'); PRAGMA optimize;`)
-		// Clear interrupt before housekeeping/rollback so caller cancellation never poisons the store.
-		s.writer.SetInterrupt(context.Background())
-		s.writeEpoch.Add(1)
-		if execErr != nil {
-			if !s.writer.GetAutocommit() {
-				if rbErr := s.writer.Exec(`ROLLBACK`); rbErr != nil {
-					return s.poisonWriterLocked(fmt.Errorf("rollback after optimize failed: %v (orig: %v)", rbErr, execErr))
-				}
-			}
-			if errors.Is(execErr, sqlite3.INTERRUPT) && ctx.Err() != nil {
-				return fmt.Errorf("store: optimize: %w (%w)", ctx.Err(), execErr)
-			}
-			return fmt.Errorf("store: optimize: %w", execErr)
-		}
-		return s.checkDataVersionLocked()
-	})
 }
 
 func (s *Store) Compact(ctx context.Context) error {

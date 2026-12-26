@@ -661,3 +661,79 @@ func insertBoundedToolCalls(out map[string]any, outLen *int, calls [][]byte, max
 		*outLen = used
 	}
 }
+
+func buildCompactFromStreamed(
+	recordType string,
+	stepIndexRaw []byte,
+	source, status, createdAt string,
+	contentStr string,
+	contentTruncated bool,
+	errStr string,
+	errTruncated bool,
+	toolCalls [][]byte,
+	maxBytes int,
+) ([]byte, bool) {
+	out := make(map[string]any, 8)
+	out["type"] = recordType
+	if isValidJSONNumberBytes(stepIndexRaw) {
+		out["step_index"] = rawBytesJSON(stepIndexRaw)
+	}
+	if len(source) > 0 && len(source) <= 128 {
+		out["source"] = source
+	}
+	if len(status) > 0 && len(status) <= 128 {
+		out["status"] = status
+	}
+	if len(createdAt) > 0 && len(createdAt) <= 128 {
+		out["created_at"] = createdAt
+	}
+
+	baseBytes, err := jsonscan.MarshalCompactNoEscape(out)
+	if err != nil || len(baseBytes) > maxBytes {
+		return nil, false
+	}
+	outLen := len(baseBytes)
+	baseLen := outLen
+
+	hasContent := strings.TrimSpace(contentStr) != ""
+	hasError := strings.TrimSpace(errStr) != ""
+	hasToolCalls := len(toolCalls) > 0
+
+	remAfterBase := maxBytes - baseLen
+	errorBudget := 0
+	if hasError {
+		if hasContent || hasToolCalls {
+			errorBudget = min(remAfterBase, 1024)
+		} else {
+			errorBudget = remAfterBase
+		}
+	}
+	toolsBudget := 0
+	if hasToolCalls {
+		rem := max(remAfterBase-errorBudget, 0)
+		if hasContent {
+			toolsBudget = min(rem, 2048)
+		} else {
+			toolsBudget = rem
+		}
+	}
+
+	if hasError {
+		insertBoundedJSONString(out, &outLen, "error", errStr, errTruncated, baseLen+errorBudget)
+	}
+	if hasToolCalls {
+		insertBoundedToolCalls(out, &outLen, toolCalls, min(outLen+toolsBudget, maxBytes))
+	}
+	if hasContent {
+		insertBoundedJSONString(out, &outLen, "content", contentStr, contentTruncated, maxBytes)
+	}
+	finalBytes, err := jsonscan.MarshalCompactNoEscape(out)
+	if err != nil || len(finalBytes) > maxBytes {
+		return nil, false
+	}
+	return finalBytes, true
+}
+
+type rawBytesJSON []byte
+
+func (r rawBytesJSON) MarshalJSON() ([]byte, error) { return r, nil }

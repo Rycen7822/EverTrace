@@ -39,7 +39,6 @@ type EvidenceSourceKind string
 
 const (
 	EvidenceSourceCodexHook         EvidenceSourceKind = "codex_hook"
-	EvidenceSourceCodexExecJSONL    EvidenceSourceKind = "codex_exec_jsonl"
 	EvidenceSourceCodexSessionJSONL EvidenceSourceKind = "codex_session_jsonl"
 	EvidenceSourcePiHook            EvidenceSourceKind = "pi_hook"
 	EvidenceSourcePiSessionJSONL    EvidenceSourceKind = "pi_session_jsonl"
@@ -47,10 +46,6 @@ const (
 	EvidenceSourceAgySessionJSONL   EvidenceSourceKind = "agy_session_jsonl"
 	EvidenceSourceOther             EvidenceSourceKind = "other"
 )
-
-func (k EvidenceSourceKind) IsSessionTranscript() bool {
-	return k == EvidenceSourceCodexSessionJSONL || k == EvidenceSourcePiSessionJSONL || k == EvidenceSourceAgySessionJSONL
-}
 
 func (k EvidenceSourceKind) IsHostHook() bool {
 	return k == EvidenceSourceCodexHook || k == EvidenceSourcePiHook || k == EvidenceSourceAgyHook

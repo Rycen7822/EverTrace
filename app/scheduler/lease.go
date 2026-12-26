@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"math"
 	"slices"
@@ -182,9 +181,7 @@ func isJobIncompatible(job store.Job, cfg config.Config, activeConfigHash [32]by
 	case JobKindSessionImport:
 		return !importJobIsCurrent(job, activeConfigHash)
 
-	case JobKindProcedurePromotion,
-		JobKindProcedureUsage,
-		JobKindDeepDream,
+	case JobKindDeepDream,
 		JobKindAssetExtraction,
 		JobKindProcedureDistillation:
 		return job.State == "queued" && job.ConfigHash != activeConfigHash
@@ -216,7 +213,7 @@ func isJobIncompatible(job store.Job, cfg config.Config, activeConfigHash [32]by
 		return false
 
 	default:
-		if job.State == "queued" && job.Kind != JobKindObjectsProjection && job.ConfigHash != activeConfigHash {
+		if job.State == "queued" && job.ConfigHash != activeConfigHash {
 			return true
 		}
 		return false
@@ -280,7 +277,7 @@ func (s *Scheduler) ClaimJob(
 		}
 		targetCurrent = cur
 		if cur && j.Kind == JobKindSessionSegmentation {
-			if buf, bErr := segment.DeriveSessionBuffer(rx, s.cas, j.TargetRevision, cfg.Segmentation); bErr == nil && buf != nil {
+			if buf, bErr := segment.DeriveSessionBuffer(rx, nil, j.TargetRevision, cfg.Segmentation); bErr == nil && buf != nil {
 				forcedFallback = segment.ForcesDeterministicFallback(buf, cfg.Segmentation)
 			}
 		}
@@ -614,7 +611,7 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 	if IsRetiredJobKind(job.Kind) {
 		return false, nil
 	}
-	if job.Kind != JobKindObjectsProjection && job.ConfigHash != activeConfigHash {
+	if job.ConfigHash != activeConfigHash {
 		return false, nil
 	}
 	superseded, err := hasNewerJobGeneration(rx.Conn(), job)
@@ -711,18 +708,13 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 		return true, nil
 
 	case JobKindSessionSegmentation:
-		return segment.JobTargetIsCurrent(rx, s.cas, job, cfg.Segmentation, activeConfigHash)
+		return segment.JobTargetIsCurrent(rx, nil, job, cfg.Segmentation, activeConfigHash)
 
 	case JobKindQuiescedBackup:
 		return job.TargetRevision == job.JobID && job.AlgorithmRevision == BackupAlgorithmRevision, nil
 
 	case JobKindQuiescedBackupVer:
 		return job.TargetRevision != "" && job.AlgorithmRevision == BackupAlgorithmRevision, nil
-
-	case JobKindCaptureArtifact:
-		return job.AlgorithmRevision == JobKindCaptureArtifact &&
-			job.ModelID == nil &&
-			job.IdempotencyKey == fmt.Sprintf("%s:%s", JobKindCaptureArtifact, job.TargetRevision), nil
 
 	default:
 		return true, nil

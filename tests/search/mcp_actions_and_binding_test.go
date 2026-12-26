@@ -228,11 +228,11 @@ func TestMcpAddRepoScopedWithoutTaskClassificationRedactionAndLiveTrustRecheck(t
 
 	var pendingCount int
 	if err := h.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		items, _, err := rx.ListInbox("", 20)
+		rev, err := rx.ListOverviewReviewPage(store.OverviewReviewQuery{SelectionKind: "all", Limit: 20})
 		if err != nil {
 			return err
 		}
-		for _, it := range items {
+		for _, it := range rev.Items {
 			if it.ItemKind == "proposal" && strings.Contains(it.PayloadJSON, `"target_kind":"atom"`) && strings.Contains(it.PayloadJSON, `"status":"pending"`) {
 				pendingCount++
 			}
@@ -306,12 +306,21 @@ func TestMcpAddRepoScopedWithoutTaskClassificationRedactionAndLiveTrustRecheck(t
 	}
 
 	if err := h.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		items, _, err := rx.ListInbox("", 20)
+		stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM proposals WHERE is_current = 1 AND status = 'pending'`)
 		if err != nil {
 			return err
 		}
-		if len(items) != 1 {
-			t.Fatalf("revoked Add must write 0 new proposals, got %d total", len(items))
+		var total int64
+		if stmt.Step() {
+			total = stmt.ColumnInt64(0)
+		}
+		stmtErr := stmt.Err()
+		stmt.Close()
+		if stmtErr != nil {
+			return stmtErr
+		}
+		if total != 1 {
+			t.Fatalf("revoked Add must write 0 new proposals, got %d total", total)
 		}
 		repoRow, err := rx.GetRepository(h.repoA.String())
 		if err != nil {

@@ -25,8 +25,6 @@ const (
 	OwnedWiringBegin = "# BEGIN EverTrace managed wiring v1\n"
 
 	OwnedWiringEnd = "# END EverTrace managed wiring v1\n"
-
-	SnapshotRelativePath = wire.SnapshotRelPath
 )
 
 var (

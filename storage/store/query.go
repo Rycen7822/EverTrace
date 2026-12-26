@@ -124,5 +124,3 @@ func ScanSearchDoc(stmt *sqlite3.Stmt, off int) SearchDoc {
 		UpdatedSeq:            stmt.ColumnInt64(off + 24),
 	}
 }
-
-func scanSearchDoc(stmt *sqlite3.Stmt, off int) SearchDoc { return ScanSearchDoc(stmt, off) }

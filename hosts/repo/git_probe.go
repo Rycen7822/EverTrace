@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -77,48 +76,17 @@ func ParseGitOid(value string) (GitOid, error) {
 func (o GitOid) String() string { return o.value }
 func (o GitOid) IsZero() bool   { return o.value == "" }
 
-type ValidatedRelativeGitPath struct {
-	value string
-}
-
-func ParseValidatedRelativeGitPath(rel string) (ValidatedRelativeGitPath, error) {
-	if rel == "" || len(rel) > maxLocatorBytes || rel[0] == '/' || rel[len(rel)-1] == '/' || strings.Contains(rel, "//") {
-		return ValidatedRelativeGitPath{}, ErrInvalidInput
-	}
-	if !utf8.ValidString(rel) {
-		return ValidatedRelativeGitPath{}, ErrInvalidInput
-	}
-	for _, r := range rel {
-		if unicode.IsControl(r) {
-			return ValidatedRelativeGitPath{}, ErrInvalidInput
-		}
-	}
-	for _, seg := range strings.Split(rel, "/") {
-		if seg == "" || seg == "." || seg == ".." || seg == ".git" {
-			return ValidatedRelativeGitPath{}, ErrInvalidInput
-		}
-	}
-	return ValidatedRelativeGitPath{value: rel}, nil
-}
-
-func (p ValidatedRelativeGitPath) String() string { return p.value }
-func (p ValidatedRelativeGitPath) IsZero() bool   { return p.value == "" }
-
 type GitProbeOpKind uint8
 
 const (
 	OpRevParseIdentity GitProbeOpKind = iota + 1
-	OpRevParseAdminDirs
 	OpStatusPorcelainV2Branch
 	OpStatusPorcelainV2
 	OpMergeBase
 	OpCatFileBatchCheck
 	OpLsFilesStage
-	OpLsFilesStagePath
-	OpLsTreeHeadPath
 	OpLsFilesOthersStandard
 	OpLsFilesOthersIncludingIgnored
-	OpLsFilesOthersIgnoredOnly
 	OpDiffBinary
 	OpDiffCachedBinary
 )
@@ -128,7 +96,6 @@ type GitProbeOp struct {
 	Previous GitOid
 	Current  GitOid
 	Oid      GitOid
-	Path     ValidatedRelativeGitPath
 }
 
 func (op GitProbeOp) Argv() ([]string, error) {
@@ -138,8 +105,6 @@ func (op GitProbeOp) Argv() ([]string, error) {
 			"--no-pager", "rev-parse",
 			"--is-inside-work-tree", "--show-toplevel", "--git-dir", "--git-common-dir", "--show-object-format",
 		}, nil
-	case OpRevParseAdminDirs:
-		return []string{"--no-pager", "rev-parse", "--git-dir", "--git-common-dir"}, nil
 	case OpStatusPorcelainV2Branch:
 		return []string{"--no-pager", "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"}, nil
 	case OpStatusPorcelainV2:
@@ -156,22 +121,10 @@ func (op GitProbeOp) Argv() ([]string, error) {
 		return []string{"--no-pager", "cat-file", "--batch-check"}, nil
 	case OpLsFilesStage:
 		return []string{"--no-pager", "ls-files", "--stage", "-z"}, nil
-	case OpLsFilesStagePath:
-		if op.Path.IsZero() {
-			return nil, ErrInvalidInput
-		}
-		return []string{"--no-pager", "ls-files", "--stage", "-z", "--", op.Path.String()}, nil
-	case OpLsTreeHeadPath:
-		if op.Path.IsZero() {
-			return nil, ErrInvalidInput
-		}
-		return []string{"--no-pager", "ls-tree", "-z", "HEAD", "--", op.Path.String()}, nil
 	case OpLsFilesOthersStandard:
 		return []string{"--no-pager", "ls-files", "--others", "-z", "--exclude-standard"}, nil
 	case OpLsFilesOthersIncludingIgnored:
 		return []string{"--no-pager", "ls-files", "--others", "-z"}, nil
-	case OpLsFilesOthersIgnoredOnly:
-		return []string{"--no-pager", "ls-files", "--others", "--ignored", "-z", "--exclude-standard"}, nil
 	case OpDiffBinary:
 		return []string{"--no-pager", "diff", "--binary", "--no-ext-diff", "--no-textconv"}, nil
 	case OpDiffCachedBinary:
@@ -351,33 +304,6 @@ type RecoveryGitCaptureEvidence struct {
 	HasIndexEntry  bool
 	UntrackedPaths [][]byte
 	Omissions      []RecoveryGitCaptureOmission
-}
-
-type GitAdminIdentity struct {
-	Filesystem FilesystemIdentity
-	Owner      uint32
-	Mode       uint32
-}
-
-type GitTreeEntryProof struct {
-	Mode       string
-	ObjectKind string
-	Oid        GitOid
-}
-
-type GitIndexEntryProof struct {
-	Mode  string
-	Oid   GitOid
-	Stage uint8
-}
-
-type AffectedPathGitProof struct {
-	HeadEntry         GitTreeEntryProof
-	IndexEntry        GitIndexEntryProof
-	GitDir            string
-	GitDirIdentity    GitAdminIdentity
-	CommonDir         string
-	CommonDirIdentity GitAdminIdentity
 }
 
 type PinnedDir struct {
@@ -1053,8 +979,6 @@ func probeRecoveryCaptureAt(
 	switch scope {
 	case UntrackedStandardAndIgnored:
 		lsOp = GitProbeOp{Kind: OpLsFilesOthersIncludingIgnored}
-	case UntrackedIgnoredOnly:
-		lsOp = GitProbeOp{Kind: OpLsFilesOthersIgnoredOnly}
 	default:
 		scope = UntrackedStandard
 		lsOp = GitProbeOp{Kind: OpLsFilesOthersStandard}
@@ -1149,182 +1073,6 @@ func captureRecoveryOp(
 	}
 	*omissions = append(*omissions, RecoveryGitCaptureOmission{Item: item, Reason: reason})
 	return nil, false
-}
-
-func ProbeAffectedPathGitProofPinned(
-	ctx context.Context,
-	pinned *PinnedDir,
-	relativePath string,
-	limits ProbeLimits,
-) (*AffectedPathGitProof, error) {
-	if err := limits.Validate(); err != nil {
-		return nil, err
-	}
-	if err := pinned.Validate(); err != nil {
-		return nil, ErrInvalidInput
-	}
-	validPath, err := ParseValidatedRelativeGitPath(relativePath)
-	if err != nil {
-		return nil, err
-	}
-	runCtx, cancel := effectiveContext(ctx, limits.MaxDuration)
-	defer cancel()
-
-	cwd := pinned.ProcPath()
-	adminOut, ok := requiredProbeOutput(runCtx, cwd, GitProbeOp{Kind: OpRevParseAdminDirs}, limits)
-	if !ok || !utf8.Valid(adminOut) {
-		return nil, nil
-	}
-	adminLines := splitLines(string(adminOut))
-	if len(adminLines) < 2 {
-		return nil, nil
-	}
-	indexOut, ok := requiredProbeOutput(runCtx, cwd, GitProbeOp{Kind: OpLsFilesStagePath, Path: validPath}, limits)
-	if !ok {
-		return nil, nil
-	}
-	treeOut, ok := requiredProbeOutput(runCtx, cwd, GitProbeOp{Kind: OpLsTreeHeadPath, Path: validPath}, limits)
-	if !ok {
-		return nil, nil
-	}
-	pathBytes := []byte(validPath.String())
-	indexEntry, ok := parseExactIndexEntry(indexOut, pathBytes, limits.MaxRecords)
-	if !ok {
-		return nil, nil
-	}
-	headEntry, ok := parseExactTreeEntry(treeOut, pathBytes, limits.MaxRecords)
-	if !ok {
-		return nil, nil
-	}
-	gitDirPath := pinnedAbsolutize(cwd, cwd, adminLines[0])
-	commonDirPath := pinnedAbsolutize(cwd, cwd, adminLines[1])
-	gitDirID, ok := readAdminIdentity(gitDirPath)
-	if !ok {
-		return nil, nil
-	}
-	commonDirID, ok := readAdminIdentity(commonDirPath)
-	if !ok {
-		return nil, nil
-	}
-	return &AffectedPathGitProof{
-		HeadEntry:         headEntry,
-		IndexEntry:        indexEntry,
-		GitDir:            gitDirPath,
-		GitDirIdentity:    gitDirID,
-		CommonDir:         commonDirPath,
-		CommonDirIdentity: commonDirID,
-	}, nil
-}
-
-func requiredProbeOutput(ctx context.Context, cwd string, op GitProbeOp, limits ProbeLimits) ([]byte, bool) {
-	out, perr := runOp(ctx, cwd, op, limits)
-	if perr != nil || !out.hasCode || out.code != 0 || out.truncated || out.timedOut {
-		return nil, false
-	}
-	return out.stdout, true
-}
-
-func exactNulRecordMetadata(output, pathBytes []byte, maxRecords int) (string, bool) {
-	var records [][]byte
-	for _, rec := range bytes.Split(output, []byte{0}) {
-		if len(rec) > 0 {
-			records = append(records, rec)
-		}
-	}
-	if len(records) > maxRecords {
-		return "", false
-	}
-	var match []byte
-	matchCount := 0
-	for _, rec := range records {
-		tab := bytes.IndexByte(rec, '\t')
-		if tab < 0 {
-			continue
-		}
-		if bytes.Equal(rec[tab+1:], pathBytes) {
-			match = rec[:tab]
-			matchCount++
-		}
-	}
-	if matchCount != 1 || !utf8.Valid(match) {
-		return "", false
-	}
-	return string(match), true
-}
-
-func validOctalMode(mode string) bool {
-	if len(mode) != 6 {
-		return false
-	}
-	for i := 0; i < 6; i++ {
-		if mode[i] < '0' || mode[i] > '7' {
-			return false
-		}
-	}
-	return true
-}
-
-func parseExactIndexEntry(output, pathBytes []byte, maxRecords int) (GitIndexEntryProof, bool) {
-	meta, ok := exactNulRecordMetadata(output, pathBytes, maxRecords)
-	if !ok {
-		return GitIndexEntryProof{}, false
-	}
-	fields := strings.Split(meta, " ")
-	if len(fields) != 3 || !validOctalMode(fields[0]) {
-		return GitIndexEntryProof{}, false
-	}
-	oid, err := ParseGitOid(fields[1])
-	if err != nil {
-		return GitIndexEntryProof{}, false
-	}
-	stage, err := strconv.ParseUint(fields[2], 10, 8)
-	if err != nil || stage != 0 {
-		return GitIndexEntryProof{}, false
-	}
-	return GitIndexEntryProof{
-		Mode:  fields[0],
-		Oid:   oid,
-		Stage: uint8(stage),
-	}, true
-}
-
-func parseExactTreeEntry(output, pathBytes []byte, maxRecords int) (GitTreeEntryProof, bool) {
-	meta, ok := exactNulRecordMetadata(output, pathBytes, maxRecords)
-	if !ok {
-		return GitTreeEntryProof{}, false
-	}
-	fields := strings.Split(meta, " ")
-	if len(fields) != 3 || !validOctalMode(fields[0]) || fields[1] != "blob" {
-		return GitTreeEntryProof{}, false
-	}
-	oid, err := ParseGitOid(fields[2])
-	if err != nil {
-		return GitTreeEntryProof{}, false
-	}
-	return GitTreeEntryProof{
-		Mode:       fields[0],
-		ObjectKind: fields[1],
-		Oid:        oid,
-	}, true
-}
-
-func readAdminIdentity(path string) (GitAdminIdentity, bool) {
-	var st unix.Stat_t
-	var err error
-	for {
-		err = unix.Lstat(path, &st)
-		if !errors.Is(err, unix.EINTR) {
-			break
-		}
-	}
-	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return GitAdminIdentity{}, false
-	}
-	return GitAdminIdentity{
-		Filesystem: FilesystemIdentity{Device: st.Dev, Inode: st.Ino},
-		Owner:      st.Uid,
-		Mode:       st.Mode,
-	}, true
 }
 
 func pinnedAbsolutize(cwd, logicalRoot, value string) string {

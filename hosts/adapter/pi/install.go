@@ -18,7 +18,6 @@ import (
 )
 
 const (
-	maxConfigBytes      = adapter.MaxInstallFileBytes
 	maxDescriptionChars = 250
 )
 
@@ -152,7 +151,7 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 	if !ok || !wire.ValidLexicalAbsolutePath(cliPath) {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
-	if err := ValidatePackageBinary(cliPath); err != nil {
+	if _, err := adapter.ValidatePackageBinary(cliPath); err != nil {
 		return WiringDetails{}, err
 	}
 
@@ -170,7 +169,7 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 		if err != nil {
 			return WiringDetails{}, err
 		}
-		if _, err := ValidateHostExecutable(normalizedExe); err != nil {
+		if _, err := adapter.ValidateHostExecutable(normalizedExe); err != nil {
 			return WiringDetails{}, err
 		}
 		hostExe = normalizedExe
@@ -190,7 +189,7 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 	if err != nil || extMeta.RuntimeSnapshot != expectedSnapshot {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
-	if err := ValidatePackageBinary(extMeta.HookExecutable); err != nil {
+	if _, err := adapter.ValidatePackageBinary(extMeta.HookExecutable); err != nil {
 		return WiringDetails{}, err
 	}
 

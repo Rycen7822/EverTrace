@@ -235,32 +235,6 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 			clusteredProcs[p.ProcedureID] = struct{}{}
 		}
 	}
-	unhealthyProcs := make([]model.ProcedureRevision, 0, MaxActiveClusterItems)
-	for _, entry := range activeProcList {
-		if len(unhealthyProcs) >= MaxActiveClusterItems {
-			break
-		}
-		if _, already := clusteredProcs[entry.item.ProcedureID]; already {
-			continue
-		}
-		active, ok := snap.ActiveProcs[entry.item.ProcedureID]
-		if !ok || active.Usage == nil {
-			continue
-		}
-		if active.Usage.HasActiveNegativeSignal() && active.Usage.LatestNegativeSeq > snap.LastRunSeq {
-			unhealthyProcs = append(unhealthyProcs, entry.item)
-			clusteredProcs[entry.item.ProcedureID] = struct{}{}
-		}
-	}
-	if len(unhealthyProcs) > 0 {
-		clusters = append(clusters, prioritizedActiveCluster{
-			priority: MaxActiveClusterItems + 1,
-			cluster: activeCluster{
-				TargetKind: model.ProposalTargetProcedure,
-				Procedures: unhealthyProcs,
-			},
-		})
-	}
 
 	if hasNewDigests {
 		if staleProcs := selectStaleActiveItems(
@@ -356,8 +330,9 @@ func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCa
 			}
 			pc := procedureContentFromDraft(proc.Draft)
 			var usageFB *llm.ProcedureUsageFeedback
-			if active, ok := snap.ActiveProcs[proc.ProcedureID]; ok && active.Usage != nil {
-				usageFB = active.Usage.ToLLMFeedback()
+			if active, ok := snap.ActiveProcs[proc.ProcedureID]; ok && active.PublicationState != "" {
+				pub := string(active.PublicationState)
+				usageFB = &llm.ProcedureUsageFeedback{PublicationState: &pub}
 			}
 			items[i] = llm.DeepDreamActiveAssetItem{
 				ID:           proc.ProcedureID.String(),

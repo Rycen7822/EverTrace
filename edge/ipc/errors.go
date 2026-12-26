@@ -28,8 +28,6 @@ const (
 
 	MaxPendingMcpReturns = 64
 
-	HumanPageLimit uint16 = 64
-
 	MaxRecoveryBarrierTargetPaths = 256
 
 	SocketFilename = "evertraced-v1.sock"

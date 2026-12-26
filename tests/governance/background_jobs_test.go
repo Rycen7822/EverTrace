@@ -45,21 +45,21 @@ func TestSchedulerFiveLanePriorityBackpressureAndRoundRobin(t *testing.T) {
 		makeQueuedJob(scheduler.JobKindDeepDream, "deep_dream_v1:repo:2:12", "repo:2", dream.ScheduledPriority, 12, 1, cfgHash, &m, "", nowUS),
 		makeQueuedJob(scheduler.JobKindSessionImport, "session_import:s1", "src:1", 1, 5, 1, cfgHash, nil, "", nowUS),
 		makeQueuedJob(scheduler.JobKindPhysicalNormalization, "norm:1", "obs:1", 2, 5, 1, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindProcedureUsage, "usage:same", "t1", 0, 5, 1, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindProcedureUsage, "usage:same", "t1", 0, 9, 2, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindCaptureArtifact, "capture_artifact_reconciliation_v1:art1", "art1", 0, 5, 1, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindSupportClosure, "support:1", "sc:1", 1, 5, 1, cfgHash, nil, "", nowUS),
+		makeQueuedJob(scheduler.JobKindPhysicalNormalization, "norm:same", "t1", 0, 5, 1, cfgHash, nil, "", nowUS),
+		makeQueuedJob(scheduler.JobKindPhysicalNormalization, "norm:same", "t1", 0, 9, 2, cfgHash, nil, "", nowUS),
+		makeQueuedJob(scheduler.JobKindCoreAutomatic, "core:1", "core:1", 0, 5, 1, cfgHash, nil, "", nowUS),
+		makeQueuedJob(scheduler.JobKindCoreAutomatic, "core:2", "core:2", 1, 5, 1, cfgHash, nil, "", nowUS),
 	}
 
-	selected, err := scheduler.SelectJobs(jobs, scheduler.CaptureNormal, false, nowUS)
+	selected, err := scheduler.SelectJobs(jobs, nowUS)
 	if err != nil {
 		t.Fatalf("SelectJobs: %v", err)
 	}
-	if selected[0].Lane != scheduler.LaneCritical || selected[0].Job.Kind != scheduler.JobKindCaptureArtifact {
-		t.Fatalf("expected LaneCritical capture_artifact first, got %+v", selected[0])
+	if selected[0].Lane != scheduler.LaneCritical || selected[0].Job.IdempotencyKey != "core:1" {
+		t.Fatalf("expected LaneCritical core:1 first, got %+v", selected[0])
 	}
-	if selected[1].Lane != scheduler.LaneCritical || selected[1].Job.Kind != scheduler.JobKindSupportClosure {
-		t.Fatalf("expected LaneCritical support_closure second, got %+v", selected[1])
+	if selected[1].Lane != scheduler.LaneCritical || selected[1].Job.IdempotencyKey != "core:2" {
+		t.Fatalf("expected LaneCritical core:2 second, got %+v", selected[1])
 	}
 	dedupCount := 0
 	var synthJobs []store.Job
@@ -67,7 +67,7 @@ func TestSchedulerFiveLanePriorityBackpressureAndRoundRobin(t *testing.T) {
 		if scheduler.IsRetiredJobKind(s.Job.Kind) {
 			t.Fatalf("retired job %q leaked into selection", s.Job.Kind)
 		}
-		if s.Job.IdempotencyKey == "usage:same" {
+		if s.Job.IdempotencyKey == "norm:same" {
 			dedupCount++
 			if s.Job.TargetGeneration != 2 {
 				t.Fatalf("generation dedup kept gen=%d, want 2", s.Job.TargetGeneration)
@@ -86,35 +86,11 @@ func TestSchedulerFiveLanePriorityBackpressureAndRoundRobin(t *testing.T) {
 	}
 
 	dupJobs := []store.Job{
-		makeQueuedJob(scheduler.JobKindSupportClosure, "dup:k", "t1", 0, 1, 3, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindSupportClosure, "dup:k", "t1", 0, 1, 3, cfgHash, nil, "", nowUS),
+		makeQueuedJob(scheduler.JobKindCoreAutomatic, "dup:k", "t1", 0, 1, 3, cfgHash, nil, "", nowUS),
+		makeQueuedJob(scheduler.JobKindCoreAutomatic, "dup:k", "t1", 0, 1, 3, cfgHash, nil, "", nowUS),
 	}
-	if _, err := scheduler.SelectJobs(dupJobs, scheduler.CaptureNormal, false, nowUS); err != scheduler.ErrStoreCorrupt {
+	if _, err := scheduler.SelectJobs(dupJobs, nowUS); err != scheduler.ErrStoreCorrupt {
 		t.Fatalf("expected ErrStoreCorrupt on duplicate generation, got %v", err)
-	}
-
-	pressureJobs := []store.Job{
-		makeQueuedJob(scheduler.JobKindSupportClosure, "sc:p", "t1", 0, 1, 1, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindCaptureReconciliation, "cap:p", "t2", 0, 1, 1, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindPhysicalNormalization, "norm:p", "t3", 0, 1, 1, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindSessionImport, "imp:p", "t4", 0, 1, 1, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindSemanticSynthesis, "syn:p", "t5", 0, 1, 1, cfgHash, &m, "", nowUS),
-		makeQueuedJob(scheduler.JobKindRepoScopePurge, "purge:p", "t6", 0, 1, 1, cfgHash, nil, "", nowUS),
-		makeQueuedJob(scheduler.JobKindQuiescedBackup, "bk:p", "t7", 0, 1, 1, cfgHash, nil, "", nowUS),
-	}
-	underPressure, err := scheduler.SelectJobs(pressureJobs, scheduler.CaptureRecovering, true, nowUS)
-	if err != nil {
-		t.Fatalf("SelectJobs under pressure: %v", err)
-	}
-	for _, s := range underPressure {
-		switch s.Job.Kind {
-		case scheduler.JobKindSupportClosure, scheduler.JobKindCaptureReconciliation, scheduler.JobKindQuiescedBackup:
-		default:
-			t.Fatalf("optional job %q ran under spool pressure", s.Job.Kind)
-		}
-	}
-	if len(underPressure) != 3 {
-		t.Fatalf("expected exactly 3 critical/backup jobs under pressure, got %d", len(underPressure))
 	}
 
 	var rrJobs []store.Job
@@ -127,7 +103,7 @@ func TestSchedulerFiveLanePriorityBackpressureAndRoundRobin(t *testing.T) {
 		makeQueuedJob(scheduler.JobKindDeepDream, "dream:1", "repo:1", 4, 12, 1, cfgHash, &m, "", nowUS),
 		makeQueuedJob(scheduler.JobKindSessionSegmentation, "seg:1", "sess:1", 8, 13, 1, cfgHash, &m, "", nowUS),
 	)
-	rrSel, err := scheduler.SelectJobs(rrJobs, scheduler.CaptureNormal, false, nowUS)
+	rrSel, err := scheduler.SelectJobs(rrJobs, nowUS)
 	if err != nil {
 		t.Fatalf("SelectJobs round-robin: %v", err)
 	}
@@ -267,7 +243,7 @@ func TestLLMPoolFourConcurrencySameTargetSerializationAndLiveResize(t *testing.T
 				done := job
 				done.State = "succeeded"
 				done.LeaseUntilUS = nil
-				term := scheduler.EncodeTerminalAudit("succeeded", "completed", nil)
+				term := store.EncodeTerminalAudit("succeeded", "completed", nil)
 				done.TerminalJSON = &term
 				return tx.UpsertJob(done)
 			})
@@ -438,7 +414,7 @@ func TestDeferLLMBudget800d3a56InFlightLeasedAndNonSynthesisQuotaRelease(t *test
 			done := j
 			done.State = "succeeded"
 			done.LeaseUntilUS = nil
-			term := scheduler.EncodeTerminalAudit("succeeded", "completed", nil)
+			term := store.EncodeTerminalAudit("succeeded", "completed", nil)
 			done.TerminalJSON = &term
 			return tx.UpsertJob(done)
 		}); err != nil {
@@ -475,7 +451,7 @@ func TestDeferLLMBudget800d3a56InFlightLeasedAndNonSynthesisQuotaRelease(t *test
 	reserved := llm.ClaimReservation(nonSynBudget)
 	extJob := makeQueuedJob(scheduler.JobKindAssetExtraction, "ext:rel", "rev:1", 2, 1, 1, cfgHash, &m, string(bBytes), h.clk.NowUS())
 	extJob.State = "succeeded"
-	termOK := scheduler.EncodeTerminalAudit("succeeded", "completed", nil)
+	termOK := store.EncodeTerminalAudit("succeeded", "completed", nil)
 	extJob.TerminalJSON = &termOK
 	if err := h.st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(extJob) }); err != nil {
 		t.Fatal(err)
@@ -603,7 +579,7 @@ func TestCircuitBreaker642e259fZeroRetryStormFlatRSSAndCaptureLiveness(t *testin
 			}
 
 			capBackoff := h.clk.NowUS() + 5_000_000
-			capJob := makeQueuedJob(scheduler.JobKindCaptureReconciliation, "cap:live", "obs:live", 0, 1, 1, cfgHash, nil, "", h.clk.NowUS())
+			capJob := makeQueuedJob(scheduler.JobKindPhysicalNormalization, "norm:live", "obs:live", 0, 1, 1, cfgHash, nil, "", h.clk.NowUS())
 			capJob.BackoffUntilUS = &capBackoff
 			if err := h.st.WithWriteTx(ctx, func(tx *store.Tx) error { return tx.UpsertJob(capJob) }); err != nil {
 				t.Fatal(err)
@@ -728,7 +704,7 @@ func TestPlanIncompatibleJobsEvictionRestartBackoffZeroTasksAndSurfaceOnlySynthe
 			if j.State != "failed" || j.Attempt != 1 {
 				t.Fatalf("job %s (%s) must be failed without leasing (attempt==1), got state=%q attempt=%d", j.JobID, j.Kind, j.State, j.Attempt)
 			}
-			audit, ok := scheduler.DecodeTerminalAudit(j.TerminalJSON)
+			audit, ok := store.DecodeTerminalAudit(j.TerminalJSON)
 			if !ok || audit.Reason != "unsupported" {
 				t.Fatalf("job %s expected failed(unsupported) audit, got %+v", j.JobID, audit)
 			}

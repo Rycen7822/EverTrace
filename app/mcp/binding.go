@@ -3,7 +3,6 @@ package mcp
 import (
 	"errors"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -19,8 +18,6 @@ const (
 	ClientCwdTTL = 30 * time.Second
 
 	BindingCapacity = 256
-
-	MaxInventoryCwdsPerConnection = 16
 )
 
 var (
@@ -91,10 +88,6 @@ func (r *ObservedHostReport) HasTrustRoots() bool {
 		len(r.ObservedRoots.BrainAgyConfigRoots) > 0
 }
 
-func (r *ObservedHostReport) HasInventoryHost() bool {
-	return r != nil && r.HostKind != "" && r.Home != "" && r.ConfigRoot != "" && r.Cwd != ""
-}
-
 func (r *ObservedHostReport) Authority() *repo.ReadAuthority {
 	if !r.HasTrustRoots() {
 		return nil
@@ -116,22 +109,6 @@ func cloneHostReport(r *ObservedHostReport) *ObservedHostReport {
 	return &cp
 }
 
-func hostReportsEqual(a, b *ObservedHostReport) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.HostKind == b.HostKind &&
-		a.Home == b.Home &&
-		a.ConfigRoot == b.ConfigRoot &&
-		a.Cwd == b.Cwd &&
-		a.Profile == b.Profile &&
-		a.SelectionsObserved == b.SelectionsObserved &&
-		slices.Equal(a.ObservedRoots.CodexConfigRoots, b.ObservedRoots.CodexConfigRoots) &&
-		slices.Equal(a.ObservedRoots.PiConfigRoots, b.ObservedRoots.PiConfigRoots) &&
-		slices.Equal(a.ObservedRoots.VerifiedAgyConfigRoots, b.ObservedRoots.VerifiedAgyConfigRoots) &&
-		slices.Equal(a.ObservedRoots.BrainAgyConfigRoots, b.ObservedRoots.BrainAgyConfigRoots)
-}
-
 type ResolvedScope struct {
 	Workspace  wire.PublicWorkspace
 	Anchor     *wire.BindingAnchor
@@ -147,23 +124,6 @@ func (s ResolvedScope) EffectiveCwd(clientCwd string) string {
 		return *s.BoundCwd
 	}
 	return clientCwd
-}
-
-type InventorySlot struct {
-	Cwd          string
-	SessionID    string
-	HostReport   *ObservedHostReport
-	Pending      bool
-	PendingToken uint64
-	LastSeen     time.Time
-}
-
-type PendingInventoryContext struct {
-	ConnectionID string
-	Cwd          string
-	Token        uint64
-	SessionID    string
-	HostReport   *ObservedHostReport
 }
 
 type BindingOption func(*BindingAuthority)
@@ -185,53 +145,18 @@ type mcpClaim struct {
 	hostReport *ObservedHostReport
 }
 
-type mcpInventorySlot struct {
-	sessionID    string
-	hostReport   *ObservedHostReport
-	pending      bool
-	pendingToken uint64
-	lastSeen     time.Time
-}
-
 type mcpPinnedCwd struct {
-	path           string
-	expiresAt      time.Time
-	inventorySlots map[string]*mcpInventorySlot
-}
-
-func (p *mcpPinnedCwd) slotFor(cwd string, now time.Time) *mcpInventorySlot {
-	if slot, ok := p.inventorySlots[cwd]; ok {
-		slot.lastSeen = now
-		return slot
-	}
-	if len(p.inventorySlots) >= MaxInventoryCwdsPerConnection {
-		var oldestKey string
-		var oldestTime time.Time
-		first := true
-		for k, s := range p.inventorySlots {
-			if first || s.lastSeen.Before(oldestTime) || (s.lastSeen.Equal(oldestTime) && k < oldestKey) {
-				oldestKey = k
-				oldestTime = s.lastSeen
-				first = false
-			}
-		}
-		if !first {
-			delete(p.inventorySlots, oldestKey)
-		}
-	}
-	slot := &mcpInventorySlot{lastSeen: now}
-	p.inventorySlots[cwd] = slot
-	return slot
+	path      string
+	expiresAt time.Time
 }
 
 type BindingAuthority struct {
 	deviceKey *security.DeviceKey
 	clock     func() time.Time
 
-	mu                 sync.Mutex
-	claims             map[string]mcpClaim
-	clientCwds         map[string]*mcpPinnedCwd
-	nextInventoryToken uint64
+	mu         sync.Mutex
+	claims     map[string]mcpClaim
+	clientCwds map[string]*mcpPinnedCwd
 }
 
 func NewBindingAuthority(deviceKey *security.DeviceKey, opts ...BindingOption) (*BindingAuthority, error) {
@@ -421,137 +346,10 @@ func (a *BindingAuthority) PinClientCwd(connectionID, clientCwd string) error {
 		return ErrScopeUnresolved
 	}
 	a.clientCwds[connectionID] = &mcpPinnedCwd{
-		path:           clientCwd,
-		expiresAt:      now.Add(ClientCwdTTL),
-		inventorySlots: make(map[string]*mcpInventorySlot),
+		path:      clientCwd,
+		expiresAt: now.Add(ClientCwdTTL),
 	}
 	return nil
-}
-
-// RetainInventoryReport stores an ExactClaim host report in an isolated per-cwd slot without altering pinned client_cwd.
-func (a *BindingAuthority) RetainInventoryReport(connectionID, effectiveCwd string, scope ResolvedScope) {
-	if a == nil || scope.Mechanism != ScopeExactClaim || !wire.ValidLexicalAbsolutePath(effectiveCwd) {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	now := a.clock()
-	entry, ok := a.clientCwds[connectionID]
-	if !ok {
-		return
-	}
-	slot := entry.slotFor(effectiveCwd, now)
-	var sessionID string
-	if scope.Anchor != nil {
-		sessionID = scope.Anchor.SessionID
-	}
-	var report *ObservedHostReport
-	if scope.HostReport != nil && scope.HostReport.HasInventoryHost() {
-		report = cloneHostReport(scope.HostReport)
-	}
-	if slot.sessionID != sessionID || !hostReportsEqual(slot.hostReport, report) {
-		slot.pending = report != nil
-		if slot.pending {
-			slot.pendingToken = a.nextTokenLocked()
-		}
-	}
-	slot.sessionID = sessionID
-	slot.hostReport = report
-}
-
-func (a *BindingAuthority) PendingInventoryContexts(limit int) []PendingInventoryContext {
-	if a == nil || limit <= 0 {
-		return nil
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	connIDs := make([]string, 0, len(a.clientCwds))
-	for id := range a.clientCwds {
-		connIDs = append(connIDs, id)
-	}
-	sort.Strings(connIDs)
-
-	var out []PendingInventoryContext
-	for _, connID := range connIDs {
-		entry := a.clientCwds[connID]
-		cwds := make([]string, 0, len(entry.inventorySlots))
-		for cwd := range entry.inventorySlots {
-			cwds = append(cwds, cwd)
-		}
-		sort.Strings(cwds)
-		for _, cwd := range cwds {
-			slot := entry.inventorySlots[cwd]
-			if !slot.pending || slot.hostReport == nil {
-				continue
-			}
-			out = append(out, PendingInventoryContext{
-				ConnectionID: connID,
-				Cwd:          cwd,
-				Token:        slot.pendingToken,
-				SessionID:    slot.sessionID,
-				HostReport:   cloneHostReport(slot.hostReport),
-			})
-			if len(out) >= limit {
-				return out
-			}
-		}
-	}
-	return out
-}
-
-// AdmitInventoryContext marks a pending per-cwd inventory observation as admitted
-// ONLY if token matches the slot's current pendingToken (stale tokens are ignored).
-func (a *BindingAuthority) AdmitInventoryContext(connectionID, cwd string, token uint64) {
-	if a == nil {
-		return
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	entry, ok := a.clientCwds[connectionID]
-	if !ok {
-		return
-	}
-	slot, ok := entry.inventorySlots[cwd]
-	if !ok {
-		return
-	}
-	if slot.pending && slot.pendingToken == token {
-		slot.pending = false
-	}
-}
-
-func (a *BindingAuthority) ActiveInventorySlots(connectionID string) []InventorySlot {
-	if a == nil {
-		return nil
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	entry, ok := a.clientCwds[connectionID]
-	if !ok {
-		return nil
-	}
-	cwds := make([]string, 0, len(entry.inventorySlots))
-	for cwd := range entry.inventorySlots {
-		cwds = append(cwds, cwd)
-	}
-	sort.Strings(cwds)
-	out := make([]InventorySlot, 0, len(cwds))
-	for _, cwd := range cwds {
-		slot := entry.inventorySlots[cwd]
-		out = append(out, InventorySlot{
-			Cwd:          cwd,
-			SessionID:    slot.sessionID,
-			HostReport:   cloneHostReport(slot.hostReport),
-			Pending:      slot.pending,
-			PendingToken: slot.pendingToken,
-			LastSeen:     slot.lastSeen,
-		})
-	}
-	return out
 }
 
 func (a *BindingAuthority) ActiveClaimCount() int {
@@ -575,12 +373,4 @@ func (a *BindingAuthority) cleanLocked(now time.Time) {
 			delete(a.clientCwds, connID)
 		}
 	}
-}
-
-func (a *BindingAuthority) nextTokenLocked() uint64 {
-	a.nextInventoryToken++
-	if a.nextInventoryToken == 0 {
-		a.nextInventoryToken = 1
-	}
-	return a.nextInventoryToken
 }

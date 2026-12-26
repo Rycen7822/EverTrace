@@ -208,16 +208,6 @@ func collectAllRepoActivity(
 	}
 	prStmt.Close()
 
-	activePubByRev := make(map[model.RevisionID]model.ProcedurePublicationState)
-	for _, pr := range latestProcs {
-		if pr.pub == model.ProcedureActiveProbationary || pr.pub == model.ProcedureActiveStable {
-			activePubByRev[pr.rev.RevisionID] = pr.pub
-		}
-	}
-	usageSummaries, err := loadProcedureUsageSummaries(r, activePubByRev)
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	for _, pr := range latestProcs {
 		if pr.pub != model.ProcedureActiveProbationary && pr.pub != model.ProcedureActiveStable {
 			continue
@@ -231,9 +221,6 @@ func collectAllRepoActivity(
 			seq = 1
 		}
 		record(rid, seq)
-		if sum := usageSummaries[pr.rev.RevisionID]; sum != nil && sum.HasActiveNegativeSignal() && sum.LatestNegativeSeq > seq {
-			record(rid, sum.LatestNegativeSeq)
-		}
 	}
 
 	propStmt, _, err := conn.Prepare(`

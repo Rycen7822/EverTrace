@@ -411,8 +411,8 @@ func TestBuiltinAndAbsoluteExecWrapperComplexShellAndCWDInvalidation(t *testing.
 		"popd && git reset --hard",
 		"command cd /wt-other && rm a.txt",
 	} {
-		if targets := shelllex.ExtractMatchedSegmentTargets(cmd, "/repo", []string{"/repo", "/wt-other"}); len(targets) != 0 {
-			t.Errorf("ExtractMatchedSegmentTargets(%q) = %v, want empty (unknown CWD)", cmd, targets)
+		if targets := shelllex.ExtractShellChainTargets(cmd, "/repo", []string{"/repo", "/wt-other"}).Targets; len(targets) != 0 {
+			t.Errorf("ExtractShellChainTargets(%q) = %v, want empty (unknown CWD)", cmd, targets)
 		}
 	}
 
@@ -451,13 +451,13 @@ func TestComplexShellAndUnknownRMTargetExtractionAndWorktreeResolution(t *testin
 		"mv /admitted-repo/a.txt /admitted-repo/b.txt",
 		"git -C /admitted-repo reset --hard",
 	} {
-		targets := shelllex.ExtractMatchedSegmentTargets(cmd, "/tmp", admittedOnly)
+		targets := shelllex.ExtractShellChainTargets(cmd, "/tmp", admittedOnly).Targets
 		if len(targets) == 0 {
-			t.Errorf("ExtractMatchedSegmentTargets(%q, /tmp) = empty, want /admitted-repo target", cmd)
+			t.Errorf("ExtractShellChainTargets(%q, /tmp) = empty, want /admitted-repo target", cmd)
 		}
 		for _, target := range targets {
 			if !wire.PathHasPrefix(target, "/admitted-repo") {
-				t.Errorf("ExtractMatchedSegmentTargets(%q, /tmp) emitted %q outside /admitted-repo", cmd, target)
+				t.Errorf("ExtractShellChainTargets(%q, /tmp) emitted %q outside /admitted-repo", cmd, target)
 			}
 		}
 		dec := shelllex.ResolveShellChainWorktree(cmd, "/tmp", "/tmp", admittedOnly, nil)

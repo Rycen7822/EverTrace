@@ -179,7 +179,6 @@ type (
 	CaptureReceiptID            string
 	CaptureOutageIntervalID     string
 	OperationID                 string
-	ScopeEffectID               string
 	WorkBindingRevisionID       string
 	ProcedureUsageID            string
 	ProcedureNegativeEvidenceID string
@@ -189,10 +188,8 @@ type (
 	WorktreeID                  string
 	WorktreeSnapshotID          string
 	WorktreeTransitionID        string
-	IntegrationEventID          string
 	RecoveryCaptureRequestID    string
 	RecoveryBundleID            string
-	RecoveryApplicationID       string
 	TaskID                      string
 	WorkstreamID                string
 	ExecutionLaneID             string
@@ -206,8 +203,6 @@ type (
 	RevisionProposalID          string
 	CoreMembershipID            string
 	WorkArtifactID              string
-	DuplicateGroupID            string
-	RecallNeedID                string
 	PresentationAttemptID       string
 )
 
@@ -250,13 +245,6 @@ func (id OperationID) Validate() error               { return validID(id, "op") 
 func (id OperationID) String() string                { return string(id) }
 func (id OperationID) MarshalText() ([]byte, error)  { return marshalID(id, "op") }
 func (id *OperationID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "op") }
-
-func NewScopeEffectID() ScopeEffectID                    { return newID[ScopeEffectID]("se") }
-func ParseScopeEffectID(s string) (ScopeEffectID, error) { return parseID[ScopeEffectID](s, "se") }
-func (id ScopeEffectID) Validate() error                 { return validID(id, "se") }
-func (id ScopeEffectID) String() string                  { return string(id) }
-func (id ScopeEffectID) MarshalText() ([]byte, error)    { return marshalID(id, "se") }
-func (id *ScopeEffectID) UnmarshalText(b []byte) error   { return unmarshalID(id, b, "se") }
 
 func NewWorkBindingRevisionID() WorkBindingRevisionID { return newID[WorkBindingRevisionID]("wb") }
 func ParseWorkBindingRevisionID(s string) (WorkBindingRevisionID, error) {
@@ -343,15 +331,6 @@ func (id WorktreeTransitionID) String() string                { return string(id
 func (id WorktreeTransitionID) MarshalText() ([]byte, error)  { return marshalID(id, "wtt") }
 func (id *WorktreeTransitionID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "wtt") }
 
-func NewIntegrationEventID() IntegrationEventID { return newID[IntegrationEventID]("int") }
-func ParseIntegrationEventID(s string) (IntegrationEventID, error) {
-	return parseID[IntegrationEventID](s, "int")
-}
-func (id IntegrationEventID) Validate() error               { return validID(id, "int") }
-func (id IntegrationEventID) String() string                { return string(id) }
-func (id IntegrationEventID) MarshalText() ([]byte, error)  { return marshalID(id, "int") }
-func (id *IntegrationEventID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "int") }
-
 func NewRecoveryCaptureRequestID() RecoveryCaptureRequestID {
 	return newID[RecoveryCaptureRequestID]("recreq")
 }
@@ -373,15 +352,6 @@ func (id RecoveryBundleID) Validate() error               { return validID(id, "
 func (id RecoveryBundleID) String() string                { return string(id) }
 func (id RecoveryBundleID) MarshalText() ([]byte, error)  { return marshalID(id, "rec") }
 func (id *RecoveryBundleID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "rec") }
-
-func NewRecoveryApplicationID() RecoveryApplicationID { return newID[RecoveryApplicationID]("recapp") }
-func ParseRecoveryApplicationID(s string) (RecoveryApplicationID, error) {
-	return parseID[RecoveryApplicationID](s, "recapp")
-}
-func (id RecoveryApplicationID) Validate() error               { return validID(id, "recapp") }
-func (id RecoveryApplicationID) String() string                { return string(id) }
-func (id RecoveryApplicationID) MarshalText() ([]byte, error)  { return marshalID(id, "recapp") }
-func (id *RecoveryApplicationID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "recapp") }
 
 func NewTaskID() TaskID                          { return newID[TaskID]("task") }
 func ParseTaskID(s string) (TaskID, error)       { return parseID[TaskID](s, "task") }
@@ -499,22 +469,6 @@ func (id WorkArtifactID) Validate() error                  { return validID(id, 
 func (id WorkArtifactID) String() string                   { return string(id) }
 func (id WorkArtifactID) MarshalText() ([]byte, error)     { return marshalID(id, "art") }
 func (id *WorkArtifactID) UnmarshalText(b []byte) error    { return unmarshalID(id, b, "art") }
-
-func NewDuplicateGroupID() DuplicateGroupID { return newID[DuplicateGroupID]("dup") }
-func ParseDuplicateGroupID(s string) (DuplicateGroupID, error) {
-	return parseID[DuplicateGroupID](s, "dup")
-}
-func (id DuplicateGroupID) Validate() error               { return validID(id, "dup") }
-func (id DuplicateGroupID) String() string                { return string(id) }
-func (id DuplicateGroupID) MarshalText() ([]byte, error)  { return marshalID(id, "dup") }
-func (id *DuplicateGroupID) UnmarshalText(b []byte) error { return unmarshalID(id, b, "dup") }
-
-func NewRecallNeedID() RecallNeedID                    { return newID[RecallNeedID]("need") }
-func ParseRecallNeedID(s string) (RecallNeedID, error) { return parseID[RecallNeedID](s, "need") }
-func (id RecallNeedID) Validate() error                { return validID(id, "need") }
-func (id RecallNeedID) String() string                 { return string(id) }
-func (id RecallNeedID) MarshalText() ([]byte, error)   { return marshalID(id, "need") }
-func (id *RecallNeedID) UnmarshalText(b []byte) error  { return unmarshalID(id, b, "need") }
 
 func NewPresentationAttemptID() PresentationAttemptID { return newID[PresentationAttemptID]("present") }
 func ParsePresentationAttemptID(s string) (PresentationAttemptID, error) {
@@ -666,18 +620,6 @@ func ParseOperationRevision(s string) (OperationID, uint32, error) {
 	return ParseNumberedRevision(s, ParseOperationID)
 }
 
-func ParseHostOccurrenceRevision(s string) (HostOccurrenceID, uint32, error) {
-	return ParseNumberedRevision(s, ParseHostOccurrenceID)
-}
-
-func ParseLaneRevision(s string) (ExecutionLaneID, uint32, error) {
-	return ParseNumberedRevision(s, ParseExecutionLaneID)
-}
-
-func ParseWorktreeRevision(s string) (WorktreeID, uint32, error) {
-	return ParseNumberedRevision(s, ParseWorktreeID)
-}
-
 func ParseTransitionRevision(s string) (WorktreeTransitionID, uint32, error) {
 	return ParseNumberedRevision(s, ParseWorktreeTransitionID)
 }
@@ -720,63 +662,6 @@ func ParseEvidenceCandidateRef(value string) (EvidenceCandidateRef, error) {
 		CanonicalizationVersion: uint32(ver64),
 		SpanHash:                spanHash,
 	}, nil
-}
-
-type SemanticJobTarget struct {
-	EpisodeRevision    *RevisionID
-	FirstObservationID SourceObservationID
-	LastObservationID  SourceObservationID
-}
-
-func (t SemanticJobTarget) IsSource() bool { return t.EpisodeRevision == nil }
-
-func (t SemanticJobTarget) Encode() (string, error) {
-	if t.EpisodeRevision != nil {
-		if err := t.EpisodeRevision.Validate(); err != nil {
-			return "", err
-		}
-		return t.EpisodeRevision.String(), nil
-	}
-	if err := t.FirstObservationID.Validate(); err != nil {
-		return "", err
-	}
-	if err := t.LastObservationID.Validate(); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("source:v1:%s/%s", t.FirstObservationID, t.LastObservationID), nil
-}
-
-func ParseSemanticJobTarget(value string) (SemanticJobTarget, error) {
-	if len(value) > 256 {
-		return SemanticJobTarget{}, ErrInvalidComposite
-	}
-	var out SemanticJobTarget
-	if rest, ok := strings.CutPrefix(value, "source:v1:"); ok {
-		firstStr, lastStr, ok := strings.Cut(rest, "/")
-		if !ok {
-			return SemanticJobTarget{}, ErrInvalidComposite
-		}
-		first, err := ParseSourceObservationID(firstStr)
-		if err != nil {
-			return SemanticJobTarget{}, ErrInvalidComposite
-		}
-		last, err := ParseSourceObservationID(lastStr)
-		if err != nil {
-			return SemanticJobTarget{}, ErrInvalidComposite
-		}
-		out = SemanticJobTarget{FirstObservationID: first, LastObservationID: last}
-	} else {
-		rev, err := ParseRevisionID(value)
-		if err != nil {
-			return SemanticJobTarget{}, ErrInvalidComposite
-		}
-		out = SemanticJobTarget{EpisodeRevision: &rev}
-	}
-	encoded, err := out.Encode()
-	if err != nil || encoded != value {
-		return SemanticJobTarget{}, ErrInvalidComposite
-	}
-	return out, nil
 }
 
 func ValidObjectReference(value string) bool {

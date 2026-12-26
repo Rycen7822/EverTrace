@@ -767,50 +767,6 @@ func TestStoreCallerCancelNeverPoisonsWriter(t *testing.T) {
 		assertHealthy(t, s, "writetx-sweep")
 	})
 
-	t.Run("optimize", func(t *testing.T) {
-		s := openTestStore(t)
-		if err := s.WithWriteTx(bg, func(tx *Tx) error {
-			for i := range 80 {
-				if _, err := tx.UpsertSearchDoc(SearchDoc{
-					DocID:                fmt.Sprintf("doc:opt-seed-%03d", i),
-					RowVariant:           "object",
-					InstructionAuthority: "none",
-					Text:                 fmt.Sprintf("optimize fts corpus token%03d alpha beta gamma delta", i),
-				}); err != nil {
-					return err
-				}
-			}
-			return nil
-		}); err != nil {
-			t.Fatalf("seed optimize corpus: %v", err)
-		}
-
-		for i := range 40 {
-			if i%5 == 0 {
-				if err := s.WithWriteTx(bg, func(tx *Tx) error {
-					_, err := tx.UpsertSearchDoc(SearchDoc{
-						DocID:                fmt.Sprintf("doc:opt-extra-%03d", i),
-						RowVariant:           "object",
-						InstructionAuthority: "none",
-						Text:                 fmt.Sprintf("extra segment merge doc%03d epsilon zeta", i),
-					})
-					return err
-				}); err != nil {
-					t.Fatalf("iter %d seed extra doc: %v", i, err)
-				}
-			}
-
-			dur := time.Duration((i%15)+1) * 100 * time.Microsecond
-			cctx, cancel := context.WithTimeout(bg, dur)
-			err := s.Optimize(cctx)
-			cancel()
-			if errors.Is(err, ErrStoreCorrupt) || s.Poisoned() {
-				t.Fatalf("iter %d (timeout %v): Optimize poisoned store: err=%v poisoned=%v", i, dur, err, s.Poisoned())
-			}
-		}
-		assertHealthy(t, s, "optimize-sweep")
-	})
-
 	t.Run("compact", func(t *testing.T) {
 		s := openTestStore(t)
 		if err := s.WithWriteTx(bg, func(tx *Tx) error {
@@ -829,10 +785,17 @@ func TestStoreCallerCancelNeverPoisonsWriter(t *testing.T) {
 			t.Fatalf("seed compact corpus: %v", err)
 		}
 
-		lease, err := s.AcquirePinnedReadLease(bg)
-		if err != nil {
-			t.Fatalf("AcquirePinnedReadLease: %v", err)
-		}
+		readStarted := make(chan struct{})
+		releaseRead := make(chan struct{})
+		readDone := make(chan error, 1)
+		go func() {
+			readDone <- s.WithReadTx(bg, func(rx *ReadTx) error {
+				close(readStarted)
+				<-releaseRead
+				return nil
+			})
+		}()
+		<-readStarted
 		cctxWait, cancelWait := context.WithTimeout(bg, 25*time.Millisecond)
 		defer cancelWait()
 		compactWaitDone := make(chan error, 1)
@@ -840,8 +803,9 @@ func TestStoreCallerCancelNeverPoisonsWriter(t *testing.T) {
 			compactWaitDone <- s.Compact(cctxWait)
 		}()
 		time.Sleep(50 * time.Millisecond)
-		if err := lease.Release(); err != nil {
-			t.Fatalf("lease.Release: %v", err)
+		close(releaseRead)
+		if err := <-readDone; err != nil {
+			t.Fatalf("WithReadTx hold: %v", err)
 		}
 		if err := <-compactWaitDone; !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected context.DeadlineExceeded after fence wait, got %v", err)
@@ -866,323 +830,6 @@ func TestStoreCallerCancelNeverPoisonsWriter(t *testing.T) {
 			t.Logf("note: tight-timeout Compact sweep completed all iterations before deadline")
 		}
 	})
-}
-
-func TestStorePinnedReadLeaseSnapshotIsolation(t *testing.T) {
-	t.Parallel()
-	s := openTestStore(t)
-	ctx := context.Background()
-
-	lease, err := s.AcquirePinnedReadLease(ctx)
-	if err != nil {
-		t.Fatalf("AcquirePinnedReadLease: %v", err)
-	}
-	defer func() { _ = lease.Release() }()
-
-	if lease.Conn().GetAutocommit() {
-		t.Fatalf("expected PinnedReadLease conn inside active read tx, got autocommit=true")
-	}
-
-	rx1, restore1, err := lease.ReadTx(ctx)
-	if err != nil {
-		t.Fatalf("lease.ReadTx #1: %v", err)
-	}
-	docs1, err := querySingleInt64(rx1.Conn(), `SELECT COUNT(*) FROM search_docs`)
-	if err != nil {
-		restore1()
-		t.Fatalf("query 1 search_docs count: %v", err)
-	}
-	if docs1 != 0 {
-		restore1()
-		t.Fatalf("query 1 search_docs count = %d, want 0", docs1)
-	}
-	restore1()
-
-	if lease.Conn().GetAutocommit() {
-		t.Fatalf("restore() rolled back PinnedReadLease tx unexpectedly")
-	}
-
-	writeDone := make(chan error, 1)
-	go func() {
-		writeDone <- s.WithWriteTx(ctx, func(tx *Tx) error {
-			_, err := tx.UpsertSearchDoc(SearchDoc{
-				DocID:                "doc:pinned-snap-1",
-				RowVariant:           "object",
-				InstructionAuthority: "none",
-				Text:                 "concurrent write during pinned lease snapshot",
-			})
-			return err
-		})
-	}()
-	if err := <-writeDone; err != nil {
-		t.Fatalf("concurrent WithWriteTx: %v", err)
-	}
-
-	rx2, restore2, err := lease.ReadTx(ctx)
-	if err != nil {
-		t.Fatalf("lease.ReadTx #2: %v", err)
-	}
-	ftsDocSize2, err := querySingleInt64(rx2.Conn(), `SELECT COUNT(*) FROM search_fts_docsize`)
-	if err != nil {
-		restore2()
-		t.Fatalf("query 2 search_fts_docsize count: %v", err)
-	}
-	if ftsDocSize2 != 0 {
-		restore2()
-		t.Fatalf("torn snapshot: query 1 search_docs=%d, query 2 search_fts_docsize=%d",
-			docs1, ftsDocSize2)
-	}
-	pDocs, pFTS, ok, err := rx2.CheckFTSParity()
-	restore2()
-	if err != nil {
-		t.Fatalf("CheckFTSParity on PinnedReadLease: %v", err)
-	}
-	if !ok || pDocs != 0 || pFTS != 0 {
-		t.Fatalf("torn snapshot: CheckFTSParity=(%d,%d,%v), want (0,0,true)", pDocs, pFTS, ok)
-	}
-
-	leasePreQuery, err := s.AcquirePinnedReadLease(ctx)
-	if err != nil {
-		t.Fatalf("AcquirePinnedReadLease pre-query: %v", err)
-	}
-	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
-		_, err := tx.UpsertSearchDoc(SearchDoc{
-			DocID:                "doc:pinned-snap-2",
-			RowVariant:           "object",
-			InstructionAuthority: "none",
-			Text:                 "committed before first query on second pinned lease",
-		})
-		return err
-	}); err != nil {
-		_ = leasePreQuery.Release()
-		t.Fatalf("second concurrent WithWriteTx: %v", err)
-	}
-	rxPre, restorePre, err := leasePreQuery.ReadTx(ctx)
-	if err != nil {
-		_ = leasePreQuery.Release()
-		t.Fatalf("leasePreQuery.ReadTx: %v", err)
-	}
-	preCnt, err := querySingleInt64(rxPre.Conn(), `SELECT COUNT(*) FROM search_docs`)
-	restorePre()
-	if err != nil {
-		_ = leasePreQuery.Release()
-		t.Fatalf("leasePreQuery search_docs count: %v", err)
-	}
-	if preCnt != 1 {
-		_ = leasePreQuery.Release()
-		t.Fatalf("pre-query pinned lease saw %d docs, want 1 (snapshot at Acquire time)", preCnt)
-	}
-	if err := leasePreQuery.Release(); err != nil {
-		t.Fatalf("leasePreQuery.Release: %v", err)
-	}
-
-	if err := lease.Release(); err != nil {
-		t.Fatalf("lease.Release: %v", err)
-	}
-	if err := lease.Release(); err != nil {
-		t.Fatalf("second lease.Release: %v", err)
-	}
-
-	s.writerMu.Lock()
-	busy, cpErr := checkpointWALTruncate(s.writer)
-	s.writerMu.Unlock()
-	if cpErr != nil || busy != 0 {
-		t.Fatalf("checkpointWALTruncate after Release: busy=%d err=%v, want busy=0 nil",
-			busy, cpErr)
-	}
-
-	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
-		docs, fts, ok, err := rx.CheckFTSParity()
-		if err != nil {
-			return err
-		}
-		if !ok || docs != 2 || fts != 2 {
-			return fmt.Errorf("post-release CheckFTSParity=(%d,%d,%v), want (2,2,true)",
-				docs, fts, ok)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("post-release WithReadTx: %v", err)
-	}
-}
-
-func TestStorePinnedReadLeaseFTS5IntegrityAndWALCheckpointRelease(t *testing.T) {
-	t.Parallel()
-	s := openTestStore(t)
-	ctx := context.Background()
-
-	runIntegrityCheck := func(rx *ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`PRAGMA integrity_check`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		var rows []string
-		for stmt.Step() {
-			rows = append(rows, stmt.ColumnText(0))
-		}
-		if err := stmt.Err(); err != nil {
-			return err
-		}
-		if len(rows) != 1 || rows[0] != "ok" {
-			return fmt.Errorf("PRAGMA integrity_check = %v, want [ok]", rows)
-		}
-		return nil
-	}
-
-	if err := s.WithWriteTx(ctx, func(tx *Tx) error {
-		_, err := tx.UpsertSearchDoc(SearchDoc{
-			DocID:                "doc:pinned-fts-seed",
-			RowVariant:           "object",
-			InstructionAuthority: "none",
-			Text:                 "pinned fts baseline alpha token",
-		})
-		return err
-	}); err != nil {
-		t.Fatalf("seed FTS5 doc: %v", err)
-	}
-
-	lease, err := s.AcquirePinnedReadLease(ctx)
-	if err != nil {
-		t.Fatalf("AcquirePinnedReadLease: %v", err)
-	}
-	defer func() { _ = lease.Release() }()
-
-	rx1, restore1, err := lease.ReadTx(ctx)
-	if err != nil {
-		t.Fatalf("lease.ReadTx #1: %v", err)
-	}
-	hits1, err := rx1.SearchFTS(FTSSearchRequest{Query: "pinned fts", Limit: 10})
-	restore1()
-	if err != nil {
-		t.Fatalf("SearchFTS before concurrent write: %v", err)
-	}
-	if len(hits1) != 1 || hits1[0].Doc.DocID != "doc:pinned-fts-seed" {
-		t.Fatalf("SearchFTS before write = %v, want [doc:pinned-fts-seed]", hits1)
-	}
-
-	writeErrCh := make(chan error, 1)
-	go func() {
-		writeErrCh <- s.WithWriteTx(ctx, func(tx *Tx) error {
-			if _, err := tx.UpsertSearchDoc(SearchDoc{
-				DocID:                "doc:pinned-fts-concurrent",
-				RowVariant:           "object",
-				InstructionAuthority: "none",
-				Text:                 "pinned fts concurrent beta token",
-			}); err != nil {
-				return err
-			}
-			_, err := tx.UpsertSearchDoc(SearchDoc{
-				DocID:                "doc:pinned-fts-seed",
-				RowVariant:           "object",
-				InstructionAuthority: "none",
-				Text:                 "pinned fts mutated alpha gamma token",
-			})
-			return err
-		})
-	}()
-	if err := <-writeErrCh; err != nil {
-		t.Fatalf("concurrent FTS5 WithWriteTx: %v", err)
-	}
-
-	s.writerMu.Lock()
-	busyHeld, cpHeldErr := checkpointWALTruncate(s.writer)
-	s.writerMu.Unlock()
-	if cpHeldErr != nil {
-		t.Fatalf("checkpointWALTruncate while lease held: %v", cpHeldErr)
-	}
-	if busyHeld == 0 {
-		t.Fatalf("expected WAL TRUNCATE checkpoint to be blocked while pinned lease holds snapshot")
-	}
-
-	rx2, restore2, err := lease.ReadTx(ctx)
-	if err != nil {
-		t.Fatalf("lease.ReadTx #2: %v", err)
-	}
-	if err := runIntegrityCheck(rx2); err != nil {
-		restore2()
-		t.Fatalf("PRAGMA integrity_check on PinnedReadLease after FTS5 write: %v", err)
-	}
-	hits2, err := rx2.SearchFTS(FTSSearchRequest{Query: "pinned fts", Limit: 10})
-	if err != nil {
-		restore2()
-		t.Fatalf("SearchFTS on PinnedReadLease after FTS5 write: %v", err)
-	}
-	if len(hits2) != 1 || hits2[0].Doc.DocID != "doc:pinned-fts-seed" {
-		restore2()
-		t.Fatalf("SearchFTS after write on pinned lease = %v, want [doc:pinned-fts-seed]", hits2)
-	}
-	betaHits, err := rx2.SearchFTS(FTSSearchRequest{Query: "beta", Limit: 10})
-	restore2()
-	if err != nil {
-		t.Fatalf("SearchFTS(beta) on PinnedReadLease: %v", err)
-	}
-	if len(betaHits) != 0 {
-		t.Fatalf("pinned lease saw concurrently committed FTS5 doc: %v", betaHits)
-	}
-
-	intCtx, cancelInt := context.WithCancel(ctx)
-	rxInt, restoreInt, err := lease.ReadTx(intCtx)
-	if err != nil {
-		cancelInt()
-		t.Fatalf("lease.ReadTx interrupted: %v", err)
-	}
-	cancelInt()
-	intErr := rxInt.Conn().Exec(
-		`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT sum(x) FROM c`,
-	)
-	restoreInt()
-	if intErr == nil {
-		t.Fatalf("expected interrupted recursive query to fail")
-	}
-
-	rx3, restore3, err := lease.ReadTx(ctx)
-	if err != nil {
-		t.Fatalf("lease.ReadTx #3 after interrupt: %v", err)
-	}
-	if err := runIntegrityCheck(rx3); err != nil {
-		restore3()
-		t.Fatalf("PRAGMA integrity_check after interrupted ReadTx: %v", err)
-	}
-
-	if err := lease.Release(); err != nil {
-		restore3()
-		t.Fatalf("lease.Release: %v", err)
-	}
-	restore3()
-
-	s.writerMu.Lock()
-	busyAfter, cpAfterErr := checkpointWALTruncate(s.writer)
-	s.writerMu.Unlock()
-	if cpAfterErr != nil || busyAfter != 0 {
-		t.Fatalf("checkpointWALTruncate after Release: busy=%d err=%v, want busy=0 nil",
-			busyAfter, cpAfterErr)
-	}
-
-	if err := s.WithReadTx(ctx, func(rx *ReadTx) error {
-		if err := runIntegrityCheck(rx); err != nil {
-			return err
-		}
-		hits, err := rx.SearchFTS(FTSSearchRequest{Query: "pinned fts", Limit: 10})
-		if err != nil {
-			return err
-		}
-		if len(hits) != 2 {
-			return fmt.Errorf("post-release SearchFTS hits = %d, want 2", len(hits))
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("post-release WithReadTx: %v", err)
-	}
-
-	canceledCtx, cancelNow := context.WithCancel(ctx)
-	cancelNow()
-	if _, err := s.AcquirePinnedReadLease(canceledCtx); !errors.Is(err, context.Canceled) {
-		t.Fatalf("AcquirePinnedReadLease(canceled) = %v, want context.Canceled", err)
-	}
-	if err := s.Compact(ctx); err != nil {
-		t.Fatalf("Compact after canceled AcquirePinnedReadLease: %v", err)
-	}
 }
 
 func strPtr(s string) *string { return &s }

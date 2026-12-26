@@ -1,13 +1,11 @@
 package wire
 
 import (
-	"crypto/hmac"
 	"errors"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
-	"evertrace/core/canonical"
 	"evertrace/edge/jsonscan"
 )
 
@@ -27,9 +25,6 @@ const (
 	MaxBindingRefs = 32
 
 	MaxBindingRefBytes = 512
-
-	mcpCanonicalCallTag     = "evertrace.mcp_canonical_call"
-	mcpCanonicalCallVersion = 1
 )
 
 var (
@@ -249,32 +244,6 @@ func (c CanonicalBindingCall) CanonicalBytes() ([]byte, error) {
 		return nil, ErrInvalidCall
 	}
 	return out, nil
-}
-
-func MCPCallAuthTag(call CanonicalBindingCall, key []byte) ([32]byte, error) {
-	canonical, err := call.CanonicalBytes()
-	if err != nil {
-		return [32]byte{}, err
-	}
-	return MCPCallAuthTagBytes(canonical, key), nil
-}
-
-func VerifyMCPCallAuthTag(call CanonicalBindingCall, key []byte, provided [32]byte) (bool, error) {
-	expected, err := MCPCallAuthTag(call, key)
-	if err != nil {
-		return false, err
-	}
-	return hmac.Equal(expected[:], provided[:]), nil
-}
-
-func MCPCallAuthTagBytes(canonicalBytes, key []byte) [32]byte {
-	tag, _ := canonical.HMACSHA256(
-		key,
-		mcpCanonicalCallTag,
-		mcpCanonicalCallVersion,
-		canonical.Bytes(canonicalBytes),
-	)
-	return tag
 }
 
 func ValidatedBoundWorkspace(call CanonicalBindingCall, issuedWorkspace string) (string, error) {

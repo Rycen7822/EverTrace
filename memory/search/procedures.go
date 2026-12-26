@@ -21,7 +21,6 @@ func (s *Service) routeOrMatchProcedures(
 	scopedRepo *model.RepositoryID,
 	scopeBoundary *ScopeBoundary,
 	intent SearchIntent,
-	protectedQuery string,
 	scopeLabel string,
 	cfg config.Config,
 	procRevSet map[string]struct{},
@@ -30,8 +29,7 @@ func (s *Service) routeOrMatchProcedures(
 	vitalitySnap VitalityOverlaySnapshot,
 	suppression SuppressionSnapshot,
 	auth ReadAuthorizer,
-	requestID string,
-) ([]ServiceItem, map[string]struct{}, bool, VitalityOverlaySnapshot, SuppressionSnapshot) {
+) ([]ServiceItem, map[string]struct{}, VitalityOverlaySnapshot, SuppressionSnapshot) {
 	omitted := make(map[string]struct{})
 	callCtx, cancel := contextWithClockDeadline(ctx, deadline, s.clock())
 	defer cancel()
@@ -134,11 +132,11 @@ func (s *Service) routeOrMatchProcedures(
 		return nil
 	})
 	if rxErr != nil {
-		return nil, omitted, false, vitalitySnap, suppression
+		return nil, omitted, vitalitySnap, suppression
 	}
 
 	if len(procRevSet) == 0 {
-		return nil, omitted, false, vitalitySnap, suppression
+		return nil, omitted, vitalitySnap, suppression
 	}
 	revList := sortedSetKeys(procRevSet)
 	for _, id := range revList {
@@ -155,7 +153,7 @@ func (s *Service) routeOrMatchProcedures(
 		IncludeProbationary: cfg.Procedure.IncludeProbationary,
 	})
 	if err != nil {
-		return nil, omitted, false, vitalitySnap, suppression
+		return nil, omitted, vitalitySnap, suppression
 	}
 	if len(matched) > 2 {
 		matched = matched[:2]
@@ -187,7 +185,7 @@ func (s *Service) routeOrMatchProcedures(
 			Text:                 RedactOutputText(text, s.DeviceKey),
 		})
 	}
-	return items, omitted, false, vitalitySnap, suppression
+	return items, omitted, vitalitySnap, suppression
 }
 
 func hasInSet(m map[string]struct{}, key string) bool {

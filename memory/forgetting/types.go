@@ -1,11 +1,8 @@
 package forgetting
 
 import (
-	"context"
 	"errors"
 	"time"
-
-	"evertrace/core/config"
 )
 
 const (
@@ -26,13 +23,9 @@ const (
 	StateFading  = "fading"
 	StateDormant = "dormant"
 
-	ReasonIdleExpired            = "idle_expired"
-	ReasonScopeClosed            = "scope_closed"
-	ReasonProbationaryIdle       = "probationary_idle"
-	ReasonProbationaryNoPositive = "probationary_no_positive"
-
-	ProbationaryExtraPenaltyStepBps uint16 = 500
-	ProbationaryExtraPenaltyCapBps  uint16 = 1_500
+	ReasonIdleExpired      = "idle_expired"
+	ReasonScopeClosed      = "scope_closed"
+	ReasonProbationaryIdle = "probationary_idle"
 )
 
 var (
@@ -64,19 +57,6 @@ func (o Overlay) IsDormant(id string) bool {
 	return ok
 }
 
-func (o Overlay) FadeBpsFor(id string) uint16 {
-	if len(o.FadeBps) == 0 {
-		return FullFadeBps
-	}
-	if bps, ok := o.FadeBps[id]; ok {
-		if bps > FullFadeBps {
-			return FullFadeBps
-		}
-		return bps
-	}
-	return FullFadeBps
-}
-
 type ProposalAuditInfo struct {
 	IgnoreCount      int64
 	RecurrenceCount  int64
@@ -104,15 +84,6 @@ type SweepReport struct {
 	PrunedAudits        int
 	PrunedNegativePairs int
 	Sweep               SweepStats
-}
-
-type Service interface {
-	EvaluateAndApply(ctx context.Context, cfg config.DreamingConfig, nowUS int64) (SweepReport, error)
-	OverlaySnapshot() Overlay
-	RecordWeakHits(ctx context.Context, kind string, ids []string, nowUS int64) error
-	RecordStrongUse(ctx context.Context, kind, id string, wakeDormant bool, nowUS int64) error
-	RecordCorroboration(ctx context.Context, kind, id string, nowUS int64) error
-	WakeManual(ctx context.Context, kind, id string, nowUS int64) error
 }
 
 func validObjectKind(kind string) bool {

@@ -256,12 +256,12 @@ func (s *Scheduler) runParallelSynthesisJob(
 			s.store,
 			s.llmClient,
 			s.quota,
-			s.cas,
+			nil,
 			cfg,
 			job,
 			cfgHash,
 			nowUS,
-			s.synthesisAdmission,
+			nil,
 		)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
@@ -334,7 +334,7 @@ func (s *Scheduler) runAssetExtraction(
 	budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
 	reserved := llm.ClaimReservation(budget)
 
-	out, err := s.extract.Execute(ctx, job, cfg, nowUS, s.extractAdmission)
+	out, err := s.extract.Execute(ctx, job, cfg, nowUS, nil)
 	if err != nil {
 		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
 		reason := classifyNonSynthesisErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
@@ -386,12 +386,12 @@ func (s *Scheduler) runSerialSynthesisJob(
 			s.store,
 			s.llmClient,
 			s.quota,
-			s.cas,
+			nil,
 			cfg,
 			job,
 			cfgHash,
 			nowUS,
-			s.accessChecker,
+			nil,
 		)
 		if err != nil {
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded)
@@ -416,7 +416,7 @@ func (s *Scheduler) runSerialSynthesisJob(
 			cleanupCancel()
 			return Progress{Completed: 1}, nil
 		}
-		out, err := s.distill.Execute(jobCtx, job, cfg, nowUS, s.extractAdmission)
+		out, err := s.distill.Execute(jobCtx, job, cfg, nowUS, nil)
 		if err != nil {
 			timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(jobCtx.Err(), context.DeadlineExceeded)
 			reason := classifyNonSynthesisErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)

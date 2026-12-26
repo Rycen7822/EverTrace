@@ -48,7 +48,6 @@ type rawCaptureItem struct {
 	kind       BundleItemKind
 	bytes      []byte
 	rawRelPath []byte
-	critical   bool
 }
 
 func validateProtectedTargets(

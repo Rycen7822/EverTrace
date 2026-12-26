@@ -204,14 +204,6 @@ func (c *LocalClient) Call(ctx context.Context, reqID model.RequestID, cmd Comma
 	}
 }
 
-func (c *LocalClient) ReadNotification(ctx context.Context) (ServerEnvelope, error) {
-	var env ServerEnvelope
-	if err := ReadFrameAfterIdle(ctx, c.conn, c.negotiatedMax, c.frameTimeout, &env); err != nil {
-		return ServerEnvelope{}, err
-	}
-	return env, nil
-}
-
 func (c *LocalClient) HealthAnyMode(ctx context.Context) (HealthResponse, error) {
 	resp, err := c.Call(ctx, model.NewRequestID(), Command{Kind: CommandHealth})
 	if err != nil {

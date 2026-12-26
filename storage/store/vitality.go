@@ -72,36 +72,6 @@ func ScanMemoryVitality(stmt *sqlite3.Stmt) MemoryVitality {
 	}
 }
 
-func (tx *Tx) RecordWeakHit(objectKind, objectID string, nowUS, maxStreak int64) (*MemoryVitality, error) {
-	if maxStreak <= 0 {
-		maxStreak = 3
-	}
-	cur, err := tx.GetMemoryVitality(objectKind, objectID)
-	if err != nil && err != ErrNotFound {
-		return nil, err
-	}
-	if cur == nil {
-		cur = &MemoryVitality{
-			ObjectKind:        objectKind,
-			ObjectID:          objectID,
-			State:             "active",
-			FadeMultiplierBPS: 10000,
-		}
-	}
-	if cur.State == "dormant" {
-		return cur, nil
-	}
-	cur.LastWeakHitAtUS = nowUS
-	if cur.WeakStreak < maxStreak {
-		cur.WeakStreak++
-	}
-	cur.UpdatedAtUS = nowUS
-	if err := tx.UpsertMemoryVitality(*cur); err != nil {
-		return nil, err
-	}
-	return cur, nil
-}
-
 func (tx *Tx) RecordStrongUse(objectKind, objectID string, nowUS int64, incrementCount, manualWake bool) (*MemoryVitality, error) {
 	cur, err := tx.GetMemoryVitality(objectKind, objectID)
 	if err != nil && err != ErrNotFound {

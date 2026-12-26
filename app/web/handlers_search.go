@@ -255,10 +255,6 @@ func buildSearchFormData() SearchFormData {
 	return searchFormData
 }
 
-func validSearchOption(key, val string) bool {
-	return searchOptionAllowed[key][val]
-}
-
 func splitSearchLines(v string) ([]string, error) {
 	if v == "" {
 		return nil, nil

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -59,15 +58,7 @@ func TestETC1EffectiveConfigRoundTripAndDeterminism(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseTOML(ToTOML): %v", err)
 	}
-	enc1, err := def.CanonicalEncode()
-	if err != nil {
-		t.Fatalf("CanonicalEncode(def): %v", err)
-	}
-	enc2, err := reparsed.CanonicalEncode()
-	if err != nil {
-		t.Fatalf("CanonicalEncode(reparsed): %v", err)
-	}
-	if hex.EncodeToString(enc1) != hex.EncodeToString(enc2) || def.HashHex() != reparsed.HashHex() {
+	if def.HashHex() != reparsed.HashHex() {
 		t.Fatalf("canonical config hash mismatch across round-trip")
 	}
 }
@@ -759,12 +750,6 @@ func TestSessionImportPathLimitsAndOptInPolicy(t *testing.T) {
 	}
 	if !(SessionImportConfig{OptInOnly: false}).AllowsOptionalWorkspacePathWithHome(nil, home) {
 		t.Fatal("expected nil workspace allowed when opt_in_only=false")
-	}
-	ws := "/home/tester/work/app"
-	optInDisabled := optIn
-	optInDisabled.AutoTrackActive = false
-	if optInDisabled.AllowsAutoTrack(&ws) {
-		t.Fatal("expected AllowsAutoTrack false when AutoTrackActive=false")
 	}
 }
 

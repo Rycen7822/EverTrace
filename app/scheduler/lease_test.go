@@ -30,7 +30,7 @@ func TestFinishJob_AttemptAndLeaseFencingPreventsStaleWorkerClobber(t *testing.T
 		t.Fatalf("New scheduler: %v", err)
 	}
 
-	job := makeQueuedJob(JobKindCaptureReconciliation, "cap:fence-reclaim", "obs:1", 5, 1, 1, cfgHash, nil, "")
+	job := makeQueuedJob(JobKindPhysicalNormalization, "norm:fence-reclaim", "obs:1", 5, 1, 1, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(job)
 	}); err != nil {
@@ -80,7 +80,7 @@ func TestFinishJob_AttemptAndLeaseFencingPreventsStaleWorkerClobber(t *testing.T
 		t.Fatalf("expected Worker B succeeded terminal row, got %+v", done)
 	}
 
-	job2 := makeQueuedJob(JobKindSupportClosure, "sc:fence-token", "sc:2", 1, 1, 1, cfgHash, nil, "")
+	job2 := makeQueuedJob(JobKindCoreAutomatic, "core:fence-token", "core:2", 1, 1, 1, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(job2)
 	}); err != nil {
@@ -99,7 +99,7 @@ func TestFinishJob_AttemptAndLeaseFencingPreventsStaleWorkerClobber(t *testing.T
 			return err
 		}
 		var err error
-		claim2B, err = tx.LeaseNextJob(clk.NowUS(), newLeaseUntil, []string{JobKindSupportClosure})
+		claim2B, err = tx.LeaseNextJob(clk.NowUS(), newLeaseUntil, []string{JobKindCoreAutomatic})
 		return err
 	}); err != nil {
 		t.Fatalf("reset + re-lease job2: %v", err)
@@ -116,7 +116,7 @@ func TestFinishJob_AttemptAndLeaseFencingPreventsStaleWorkerClobber(t *testing.T
 		t.Fatalf("stale worker with mismatched lease_until_us clobbered live lease: %+v", live2)
 	}
 
-	job3 := makeQueuedJob(JobKindCaptureReconciliation, "cap:queued-race", "obs:3", 5, 1, 1, cfgHash, nil, "")
+	job3 := makeQueuedJob(JobKindPhysicalNormalization, "norm:queued-race", "obs:3", 5, 1, 1, cfgHash, nil, "")
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(job3)
 	}); err != nil {

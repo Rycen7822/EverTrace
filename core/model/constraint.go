@@ -285,8 +285,6 @@ func TruthFromBool(b bool) ConstraintTruth {
 	return TruthFalse
 }
 
-func (t ConstraintTruth) AllowsEnforcement() bool { return t == TruthTrue }
-
 func (t ConstraintTruth) And(other ConstraintTruth) ConstraintTruth {
 	if t == TruthFalse || other == TruthFalse {
 		return TruthFalse
@@ -345,9 +343,6 @@ type ConstraintExpr struct {
 func ConstraintAll(terms ...ConstraintExpr) ConstraintExpr {
 	return ConstraintExpr{Op: OpAll, Terms: terms}
 }
-func ConstraintAny(terms ...ConstraintExpr) ConstraintExpr {
-	return ConstraintExpr{Op: OpAny, Terms: terms}
-}
 func ConstraintNot(term ConstraintExpr) ConstraintExpr { return ConstraintExpr{Op: OpNot, Term: &term} }
 func ConstraintEq(field ConstraintField, value ConstraintValue) ConstraintExpr {
 	return ConstraintExpr{Op: OpEq, Field: field, Value: value}
@@ -357,12 +352,6 @@ func ConstraintIn(field ConstraintField, values ...ConstraintValue) ConstraintEx
 }
 func ConstraintExists(field ConstraintField) ConstraintExpr {
 	return ConstraintExpr{Op: OpExists, Field: field}
-}
-func ConstraintChanged(field ConstraintField) ConstraintExpr {
-	return ConstraintExpr{Op: OpChanged, Field: field}
-}
-func ConstraintTransitioned(field ConstraintField, from, to ConstraintValue) ConstraintExpr {
-	return ConstraintExpr{Op: OpTransitioned, Field: field, From: from, To: to}
 }
 
 func (e ConstraintExpr) Equal(other ConstraintExpr) bool {

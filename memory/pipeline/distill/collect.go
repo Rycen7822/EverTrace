@@ -366,19 +366,6 @@ func CollectExistingProcedures(
 		return nil, err
 	}
 
-	var usageSummaries map[string]*store.ProcedureUsageSummary
-	if withUsage && len(procs) > 0 {
-		revIDs := make([]string, len(procs))
-		for i := range procs {
-			revIDs[i] = procs[i].rev.RevisionID.String()
-		}
-		var uErr error
-		usageSummaries, uErr = store.LoadProcedureUsageSummaries(r, revIDs)
-		if uErr != nil {
-			return nil, uErr
-		}
-	}
-
 	for i := range procs {
 		pr := procs[i]
 		procBlocked, err := extract.RefsBlockedInDB(r, nil, extract.CollectProcedureRefs(pr.rev))
@@ -390,7 +377,9 @@ func CollectExistingProcedures(
 		}
 		var usage *llm.ProcedureUsageFeedback
 		if withUsage {
-			usage = procedureUsageFeedbackFromSummary(usageSummaries[pr.rev.RevisionID.String()], pr.pubState)
+			if ps := strings.TrimSpace(pr.pubState); ps != "" {
+				usage = &llm.ProcedureUsageFeedback{PublicationState: &ps}
+			}
 		}
 		revCopy := pr.rev
 		out = append(out, ExistingProcedureEntry{
@@ -470,24 +459,4 @@ func CollectExistingProcedures(
 	}
 
 	return out, nil
-}
-
-func procedureUsageFeedbackFromSummary(
-	sum *store.ProcedureUsageSummary,
-	rowPubState string,
-) *llm.ProcedureUsageFeedback {
-	var summary llm.ProcedureUsageFeedback
-	if sum != nil && sum.PublicationState != nil {
-		ps := *sum.PublicationState
-		summary.PublicationState = &ps
-	}
-	if summary.PublicationState == nil {
-		if ps := strings.TrimSpace(rowPubState); ps != "" {
-			summary.PublicationState = &ps
-		}
-	}
-	if summary.PublicationState == nil {
-		return nil
-	}
-	return &summary
 }
