@@ -420,7 +420,8 @@ func (s *ReviewService) CorrectAtom(ctx context.Context, req CorrectAtomReq) (*R
 		return nil, err
 	}
 
-	return s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "correct_atom", "atom",
+	var updatedVitality *store.MemoryVitality
+	res, err := s.revRunAuthoredProposalTx(ctx, req.RequestID, req.ExpectedFrontier, "correct_atom", "atom",
 		func(saved revAuthoringAuditPayload) bool {
 			return saved.AtomID == req.AtomID.String() &&
 				saved.BaseRevisionID == req.BaseRevisionID.String() &&
@@ -511,12 +512,20 @@ func (s *ReviewService) CorrectAtom(ctx context.Context, req CorrectAtomReq) (*R
 				},
 				// Contract (§4.2 row 15 / webui-api §2.2): CorrectAtom records strong use in memory_vitality!
 				afterSubmit: func(tx *store.Tx, atUS int64) error {
-					_, err := tx.RecordStrongUse("atom", base.AtomID.String(), atUS, true, false)
-					return err
+					v, err := tx.RecordStrongUse("atom", base.AtomID.String(), atUS, true, false)
+					if err != nil {
+						return err
+					}
+					updatedVitality = v
+					return nil
 				},
 			}, nil, nowUS, auditID, nil
 		},
 	)
+	if err == nil && res != nil && res.Status == ReviewStatusApplied && updatedVitality != nil {
+		s.notifyVitalitySync(*updatedVitality)
+	}
+	return res, err
 }
 
 // CreateProcedureSeed creates a User-authored, repository-scoped Seeded Runbook /

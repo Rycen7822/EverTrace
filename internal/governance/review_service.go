@@ -206,6 +206,14 @@ func WithReviewAccessChecker(ac ReviewAccessChecker) ReviewOption {
 	}
 }
 
+// WithReviewVitalitySyncHook attaches an optional post-commit callback invoked
+// after CorrectAtom commits a memory_vitality update (never inside WriteTx).
+func WithReviewVitalitySyncHook(fn func(store.MemoryVitality)) ReviewOption {
+	return func(s *ReviewService) {
+		s.SetVitalitySyncHook(fn)
+	}
+}
+
 type reviewLiveConfig struct {
 	configHash      [32]byte
 	globalPromotion config.GlobalPromotionConfig
@@ -216,13 +224,14 @@ type reviewLiveConfig struct {
 // authoring, MCP add/organize, live core_memberships & support_contracts, and
 // normative/descriptive resolvers backed directly by internal/store.
 type ReviewService struct {
-	store           *store.Store
-	clock           func() time.Time
-	deviceKey       *security.DeviceKey
-	configHash      [32]byte
-	globalPromotion config.GlobalPromotionConfig
-	liveCfg         atomic.Pointer[reviewLiveConfig]
-	access          ReviewAccessChecker
+	store            *store.Store
+	clock            func() time.Time
+	deviceKey        *security.DeviceKey
+	configHash       [32]byte
+	globalPromotion  config.GlobalPromotionConfig
+	liveCfg          atomic.Pointer[reviewLiveConfig]
+	access           ReviewAccessChecker
+	vitalitySyncHook atomic.Pointer[func(store.MemoryVitality)]
 
 	// Test hook invoked right before entering WithWriteTx on each optimistic
 	// concurrency attempt to deterministically test MaxFrontierRetries=3.
@@ -288,6 +297,28 @@ func (s *ReviewService) LiveConfigHash() [32]byte {
 // LiveGlobalPromotion returns the active global promotion policy snapshot.
 func (s *ReviewService) LiveGlobalPromotion() config.GlobalPromotionConfig {
 	return s.liveGlobalPromotion()
+}
+
+// SetVitalitySyncHook updates the optional post-commit callback invoked after
+// CorrectAtom commits a memory_vitality update (never inside WriteTx).
+func (s *ReviewService) SetVitalitySyncHook(fn func(store.MemoryVitality)) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.vitalitySyncHook.Store(nil)
+		return
+	}
+	s.vitalitySyncHook.Store(&fn)
+}
+
+func (s *ReviewService) notifyVitalitySync(v store.MemoryVitality) {
+	if s == nil {
+		return
+	}
+	if p := s.vitalitySyncHook.Load(); p != nil && *p != nil {
+		(*p)(v)
+	}
 }
 
 func (s *ReviewService) revNowUS() int64 {

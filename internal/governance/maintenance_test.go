@@ -644,6 +644,24 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 	opsAssertDomainErr(t, err, model.ErrorInvalidInput)
 
 	// 1-click wake dormant atom & procedure -> active, fade=10000, weak_streak=0, strong_use_count UNCHANGED (3)!
+	var syncedVitalities []store.MemoryVitality
+	env.svc.SetVitalitySyncHook(func(v store.MemoryVitality) {
+		// Opening WithReadTx inside the hook proves it runs strictly post-commit (outside WriteTx).
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			persisted, err := rx.GetMemoryVitality(v.ObjectKind, v.ObjectID)
+			if err != nil {
+				return err
+			}
+			if persisted.State != "active" || persisted.ManualWakeAtUS != v.ManualWakeAtUS {
+				t.Errorf("hook observed uncommitted vitality: hook=%+v db=%+v", v, persisted)
+			}
+			return nil
+		}); err != nil {
+			t.Errorf("post-commit ReadTx inside VitalitySyncHook failed: %v", err)
+		}
+		syncedVitalities = append(syncedVitalities, v)
+	})
+
 	targets := []struct {
 		kind   string
 		id     string
@@ -652,12 +670,17 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 		{"atom", atomID.String(), model.ObjectDeletionTarget{Kind: model.ProposalTargetAtom, AtomID: atomID}},
 		{"procedure", procID.String(), model.ObjectDeletionTarget{Kind: model.ProposalTargetProcedure, ProcedureID: procID}},
 	}
-	for _, tc := range targets {
-		wRes, err := env.svc.WakeMemory(ctx, WakeMemoryRequest{
+	var firstWakeReq WakeMemoryRequest
+	for i, tc := range targets {
+		wReq := WakeMemoryRequest{
 			Target:           tc.target,
 			ExpectedFrontier: env.frontier(),
 			RequestID:        opsMustRequestID(t),
-		})
+		}
+		if i == 0 {
+			firstWakeReq = wReq
+		}
+		wRes, err := env.svc.WakeMemory(ctx, wReq)
 		if err != nil || wRes.Status != ipc.HumanActionApplied {
 			t.Fatalf("WakeMemory(%s) failed: (%+v, %v)", tc.kind, wRes, err)
 		}
@@ -673,6 +696,18 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("check woken vitality: %v", err)
 		}
+	}
+	if len(syncedVitalities) != 2 ||
+		syncedVitalities[0].ObjectID != atomID.String() || syncedVitalities[0].StrongUseCount != 3 ||
+		syncedVitalities[1].ObjectID != procID.String() || syncedVitalities[1].StrongUseCount != 3 {
+		t.Fatalf("expected 2 post-commit vitality sync callbacks, got %+v", syncedVitalities)
+	}
+	// Idempotent replay MUST NOT re-invoke VitalitySyncHook.
+	if replayRes, err := env.svc.WakeMemory(ctx, firstWakeReq); err != nil || replayRes.Status != ipc.HumanActionApplied {
+		t.Fatalf("WakeMemory replay failed: (%+v, %v)", replayRes, err)
+	}
+	if len(syncedVitalities) != 2 {
+		t.Fatalf("expected VitalitySyncHook NOT called on idempotent replay, got %d calls", len(syncedVitalities))
 	}
 
 	// Waking a forgotten atom MUST return Unavailable ("memory_forgotten").
@@ -697,6 +732,9 @@ func TestMaintenanceWakeMemoryAndMaintenanceJobEnqueue(t *testing.T) {
 	})
 	if err != nil || wakeForgotten.Status != ipc.HumanActionUnavailable {
 		t.Fatalf("expected Unavailable waking forgotten atom, got (%+v, %v)", wakeForgotten, err)
+	}
+	if len(syncedVitalities) != 2 {
+		t.Fatalf("expected VitalitySyncHook NOT called for forgotten atom, got %d calls", len(syncedVitalities))
 	}
 
 	// Maintenance job enqueueing: create_backup, verify_backup (requires backup_job_id), collect_garbage, compact.

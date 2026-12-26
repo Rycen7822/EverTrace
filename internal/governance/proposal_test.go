@@ -1252,7 +1252,7 @@ func TestUpdatePendingProposalEnforcesSubmissionInvariants(t *testing.T) {
 		if err != nil || updated == nil {
 			t.Fatalf("fresh cohort update should succeed: got=%+v err=%v", updated, err)
 		}
-		if ComputeSuppressionKey(*updated).Equal(ComputeSuppressionKey(*subA.Proposal)) {
+		if updated.SuppressionKey() == subA.Proposal.SuppressionKey() {
 			t.Fatalf("updated proposal with fresh cohort must have distinct suppression_key")
 		}
 	})

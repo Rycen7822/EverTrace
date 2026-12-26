@@ -182,9 +182,31 @@ func TestCorrectAtomAuthoringAndVitality(t *testing.T) {
 			Predicate: "uses",
 		},
 	}
+	var syncedVitalities []store.MemoryVitality
+	env.svc.SetVitalitySyncHook(func(v store.MemoryVitality) {
+		// ReadTx inside the hook confirms execution is strictly post-commit (outside WriteTx).
+		if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+			persisted, err := rx.GetMemoryVitality(v.ObjectKind, v.ObjectID)
+			if err != nil {
+				return err
+			}
+			if persisted.StrongUseCount != v.StrongUseCount {
+				t.Errorf("hook saw uncommitted vitality: hook=%+v db=%+v", v, persisted)
+			}
+			return nil
+		}); err != nil {
+			t.Errorf("post-commit ReadTx inside VitalitySyncHook failed: %v", err)
+		}
+		syncedVitalities = append(syncedVitalities, v)
+	})
+
 	res, err := env.svc.CorrectAtom(ctx, corrReq)
 	if err != nil || res.Status != ReviewStatusApplied {
 		t.Fatalf("CorrectAtom failed: %+v err=%v", res, err)
+	}
+	if len(syncedVitalities) != 1 || syncedVitalities[0].ObjectKind != "atom" ||
+		syncedVitalities[0].ObjectID != atom.AtomID.String() || syncedVitalities[0].StrongUseCount != 1 {
+		t.Fatalf("expected 1 post-commit vitality sync callback for CorrectAtom, got %+v", syncedVitalities)
 	}
 
 	// Verify strong use was recorded in memory_vitality!
@@ -208,13 +230,16 @@ func TestCorrectAtomAuthoringAndVitality(t *testing.T) {
 		t.Fatalf("expected strong_use_count >= 1, got %d", strongUses)
 	}
 
-	// Idempotent replay -> NoDelta!
+	// Idempotent replay -> NoDelta (MUST NOT re-invoke VitalitySyncHook)!
 	replay, err := env.svc.CorrectAtom(ctx, corrReq)
 	if err != nil || replay.Status != ReviewStatusNoDelta || replay.CurrentRevisionRef != res.CurrentRevisionRef {
 		t.Fatalf("expected CorrectAtom replay NoDelta, got %+v err=%v", replay, err)
 	}
+	if len(syncedVitalities) != 1 {
+		t.Fatalf("expected VitalitySyncHook NOT called on CorrectAtom replay, got %d calls", len(syncedVitalities))
+	}
 
-	// Global atom cannot be directly corrected via CorrectAtom.
+	// Global atom cannot be directly corrected via CorrectAtom (MUST NOT invoke VitalitySyncHook).
 	globalDraft := env.atomDraft(model.AtomKindConstraint, model.GlobalScope(), "global_rule", "requires", "Global rule.", obs)
 	globalDraft.SupportsRevisionRefs = []model.RevisionID{atom.RevisionID}
 	globalAtom, _ := env.submitAndAcceptAtom(globalDraft)
@@ -227,6 +252,9 @@ func TestCorrectAtomAuthoringAndVitality(t *testing.T) {
 	})
 	if err != nil || badGlobal.Status != ReviewStatusConflict || badGlobal.Reason != "atom_not_correctable" {
 		t.Fatalf("expected atom_not_correctable for Global atom, got %+v err=%v", badGlobal, err)
+	}
+	if len(syncedVitalities) != 1 {
+		t.Fatalf("expected VitalitySyncHook NOT called on rejected CorrectAtom, got %d calls", len(syncedVitalities))
 	}
 }
 

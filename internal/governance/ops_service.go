@@ -49,10 +49,11 @@ type OpsServiceOptions struct {
 	SchedulerPaused bool
 	RegisteredHosts []ipc.RegisteredHostInfo
 	HostCanary      *ipc.HostCanaryDiagnostic
-	SearchBackend   SearchBackend
-	RerankFunc      RerankFunc
-	CASReader       ExportCASReader
-	Clock           func() time.Time
+	SearchBackend    SearchBackend
+	RerankFunc       RerankFunc
+	CASReader        ExportCASReader
+	VitalitySyncHook func(store.MemoryVitality)
+	Clock            func() time.Time
 }
 
 // OpsService owns Governance Shard G2 operations:
@@ -64,17 +65,18 @@ type OpsService struct {
 	store *store.Store
 	clock func() time.Time
 
-	mu              sync.RWMutex
-	cfg             *config.EffectiveConfig
-	cfgMgr          *config.Manager
-	runtimeSnapshot *hostwire.RuntimeSnapshot
-	authority       *repo.ReadAuthority
-	schedulerPaused bool
-	registeredHosts []ipc.RegisteredHostInfo
-	hostCanary      *ipc.HostCanaryDiagnostic
-	searchBackend   SearchBackend
-	rerankFunc      RerankFunc
-	casReader       ExportCASReader
+	mu               sync.RWMutex
+	cfg              *config.EffectiveConfig
+	cfgMgr           *config.Manager
+	runtimeSnapshot  *hostwire.RuntimeSnapshot
+	authority        *repo.ReadAuthority
+	schedulerPaused  bool
+	registeredHosts  []ipc.RegisteredHostInfo
+	hostCanary       *ipc.HostCanaryDiagnostic
+	searchBackend    SearchBackend
+	rerankFunc       RerankFunc
+	casReader        ExportCASReader
+	vitalitySyncHook func(store.MemoryVitality)
 }
 
 // NewOpsService constructs a thread-safe OpsService bound to st.
@@ -112,9 +114,10 @@ func NewOpsService(st *store.Store, opts OpsServiceOptions) (*OpsService, error)
 		schedulerPaused: opts.SchedulerPaused,
 		registeredHosts: hosts,
 		hostCanary:      canary,
-		searchBackend:   opts.SearchBackend,
-		rerankFunc:      opts.RerankFunc,
-		casReader:       opts.CASReader,
+		searchBackend:    opts.SearchBackend,
+		rerankFunc:       opts.RerankFunc,
+		casReader:        opts.CASReader,
+		vitalitySyncHook: opts.VitalitySyncHook,
 	}, nil
 }
 
@@ -200,6 +203,23 @@ func (s *OpsService) SetRerankFunc(fn RerankFunc) {
 	s.mu.Lock()
 	s.rerankFunc = fn
 	s.mu.Unlock()
+}
+
+// SetVitalitySyncHook wires an optional post-commit callback invoked after
+// WakeMemory commits a memory_vitality row (never called inside WriteTx).
+func (s *OpsService) SetVitalitySyncHook(fn func(store.MemoryVitality)) {
+	s.mu.Lock()
+	s.vitalitySyncHook = fn
+	s.mu.Unlock()
+}
+
+func (s *OpsService) notifyVitalitySync(v store.MemoryVitality) {
+	s.mu.RLock()
+	fn := s.vitalitySyncHook
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(v)
+	}
 }
 
 // ConfigStatus returns the active config hash, optional pending restart hash,

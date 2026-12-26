@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 	"strings"
@@ -19,9 +20,8 @@ import (
 )
 
 const (
-	diagDayUS            int64 = 86_400 * 1_000_000
-	diagMetadataMaxItems       = 256
-	diagMetadataTimeout        = 2 * time.Second
+	diagMetadataMaxItems = 256
+	diagMetadataTimeout  = 2 * time.Second
 )
 
 // DiagnosticsJobSummary summarizes background job queue counts, folding
@@ -478,12 +478,13 @@ func (s *OpsService) collectDiagStoreStats(ctx context.Context, observedAtUS int
 		stats.purgeCurrentCount = opsUint64(purgeCnt)
 		stats.objectDeletionCount = opsUint64(delCnt)
 
-		// Daily LLM quota usage for the current UTC day.
-		if observedAtUS >= 0 {
-			usage, err := diagDailyLLMUsage(rx, observedAtUS)
-			if err != nil {
-				return err
-			}
+		// Daily LLM quota usage for the current UTC day (observed actual spend).
+		usage, err := diagDailyLLMUsage(rx, observedAtUS)
+		if errors.Is(err, store.ErrStoreCorrupt) {
+			stats.dailyUsageAvailable = false
+		} else if err != nil {
+			return err
+		} else {
 			stats.dailyUsage = usage
 			stats.dailyUsageAvailable = true
 		}
@@ -582,22 +583,14 @@ func diagTerminalCompleted(termJSON string) bool {
 	return parsed.Reason == "completed"
 }
 
+// diagDailyLLMUsage aggregates observed actual UTC-day LLM spend for WebUI
+// diagnostics (derivation_runs actual usage + completed/terminal non-synthesis
+// jobs' terminal_json). This is intentionally distinct from store.ReadDailyLLMUsage,
+// which includes worst-case leased/failed job budget reservations for admission.
 func diagDailyLLMUsage(rx *store.ReadTx, observedAtUS int64) (model.DerivationQuotaUsage, error) {
-	day := observedAtUS / diagDayUS
-	dayStartUS := day * diagDayUS
-	dayEndUS := dayStartUS + diagDayUS
+	dayStartUS, dayEndUS := store.UTCDayBoundsUS(observedAtUS)
 
 	var total model.DerivationQuotaUsage
-	addUsage := func(u model.DerivationQuotaUsage) {
-		total.InputTokens = govSaturatingAddU64(total.InputTokens, u.InputTokens)
-		total.OutputTokens = govSaturatingAddU64(total.OutputTokens, u.OutputTokens)
-		if uint64(total.Calls)+uint64(u.Calls) > math.MaxUint32 {
-			total.Calls = math.MaxUint32
-		} else {
-			total.Calls += u.Calls
-		}
-		total.WallTimeUS = govSaturatingAddU64(total.WallTimeUS, u.WallTimeUS)
-	}
 
 	// 1. Primary source: derivation_runs recorded on the current UTC day.
 	if err := govForEachRow(rx.Conn(), `
@@ -605,12 +598,13 @@ func diagDailyLLMUsage(rx *store.ReadTx, observedAtUS int64) (model.DerivationQu
 		WHERE created_at_us >= ? AND created_at_us < ?
 	`, func(stmt *sqlite3.Stmt) error {
 		var u model.DerivationQuotaUsage
-		if json.Unmarshal([]byte(stmt.ColumnText(0)), &u) == nil {
-			addUsage(u)
+		if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &u); err != nil {
+			return fmt.Errorf("%w: decode derivation_runs usage_json: %v", store.ErrStoreCorrupt, err)
 		}
+		total = store.AddQuotaUsage(total, u)
 		return nil
 	}, dayStartUS, dayEndUS); err != nil {
-		return total, err
+		return model.DerivationQuotaUsage{}, err
 	}
 
 	// 2. Non-synthesis LLM jobs (deep_dream_v1, asset_extraction_v1,
@@ -618,7 +612,7 @@ func diagDailyLLMUsage(rx *store.ReadTx, observedAtUS int64) (model.DerivationQu
 	//    recorded quota usage in jobs.terminal_json on the same UTC day.
 	budgetJobs, err := rx.ListDailyBudgetJobs(dayStartUS)
 	if err != nil {
-		return total, err
+		return model.DerivationQuotaUsage{}, err
 	}
 	for _, j := range budgetJobs {
 		if j.Kind == "semantic_synthesis_v1" || j.OccurredAtUS >= dayEndUS || j.TerminalJSON == nil {
@@ -630,9 +624,9 @@ func diagDailyLLMUsage(rx *store.ReadTx, observedAtUS int64) (model.DerivationQu
 		}
 		if json.Unmarshal([]byte(*j.TerminalJSON), &env) == nil {
 			if env.QuotaUsage != nil {
-				addUsage(*env.QuotaUsage)
+				total = store.AddQuotaUsage(total, *env.QuotaUsage)
 			} else if env.Usage != nil {
-				addUsage(*env.Usage)
+				total = store.AddQuotaUsage(total, *env.Usage)
 			}
 		}
 	}

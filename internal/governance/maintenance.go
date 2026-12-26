@@ -712,9 +712,12 @@ func (s *OpsService) PurgeRepository(ctx context.Context, req PurgeRepositoryReq
 // ============================================================================
 
 // WakeMemory restores a dormant or fading atom/procedure to active vitality
-// (fade_multiplier_bps=10000, weak_streak=0, manual_wake_at_us=now).
-// Rejects core_membership targets with ErrorInvalidInput, and refuses to wake
-// forgotten memories (Unavailable: "memory_forgotten").
+// (fade_multiplier_bps=10000, weak_streak=0, manual_wake_at_us=now) while
+// leaving strong_use_count unchanged (incrementCount=false, matching the
+// 1-click manual wake contract). Rejects core_membership targets with
+// ErrorInvalidInput, and refuses to wake forgotten memories (Unavailable:
+// "memory_forgotten"). Any configured VitalitySyncHook is invoked strictly
+// post-commit after WithWriteTx returns nil.
 func (s *OpsService) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ipc.HumanActionResult, error) {
 	if err := req.RequestID.Validate(); err != nil {
 		return nil, model.NewError(model.ErrorInvalidInput, "invalid request_id")
@@ -728,7 +731,8 @@ func (s *OpsService) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ip
 
 	targetKind := req.Target.KindName()
 	targetID := req.Target.ObjectRef()
-	return s.opsRunAuditedTx(ctx, req.RequestID, req.Actor, "wake", targetKind, targetID, map[string]any{
+	var updatedVitality *store.MemoryVitality
+	res, err := s.opsRunAuditedTx(ctx, req.RequestID, req.Actor, "wake", targetKind, targetID, map[string]any{
 		"target_kind":       targetKind,
 		"target_id":         targetID,
 		"expected_frontier": req.ExpectedFrontier,
@@ -770,11 +774,17 @@ func (s *OpsService) WakeMemory(ctx context.Context, req WakeMemoryRequest) (*ip
 			return "", &opsNoopRollback{outcome: maintUnavailable("memory_forgotten")}
 		}
 
-		if _, err := tx.RecordStrongUse(targetKind, targetID, nowUS, false, true); err != nil {
+		v, err := tx.RecordStrongUse(targetKind, targetID, nowUS, false, true)
+		if err != nil {
 			return "", err
 		}
+		updatedVitality = v
 		return currentRevID, nil
 	})
+	if err == nil && res != nil && res.Status == ipc.HumanActionApplied && updatedVitality != nil {
+		s.notifyVitalitySync(*updatedVitality)
+	}
+	return res, err
 }
 
 func opsIsScopePurgedTx(tx *store.Tx, repoID, wtID, taskID *string) (bool, error) {

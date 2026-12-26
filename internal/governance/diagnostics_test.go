@@ -2,6 +2,8 @@ package governance
 
 import (
 	"context"
+	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -371,6 +373,73 @@ func TestDiagnosticsDailyLLMUsageAndBudgets(t *testing.T) {
 	}
 	if rep2.DailyLLM.CallsState != ipc.HumanDiagExhausted || rep2.DailyLLM.InputState != ipc.HumanDiagExhausted || rep2.DailyLLM.OutputState != ipc.HumanDiagExhausted {
 		t.Fatalf("expected Exhausted budgets, got %+v", rep2.DailyLLM)
+	}
+
+	// In-flight leased LLM job budget reservations MUST NOT inflate observed-actual spend in Diagnostics.
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertJob(store.Job{
+			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-dream-leased", Kind: "deep_dream_v1",
+			TargetRevision: "global", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
+			ModelID: opsPtr("test-model"), State: "leased", Attempt: 1, ConfigHash: cfgHash,
+			BudgetJSON:   `{"max_calls":9,"max_input_tokens":50000,"max_output_tokens":4096,"max_wall_time_ms":30000}`,
+			OccurredAtUS: nowUS,
+		})
+	}); err != nil {
+		t.Fatalf("seed leased llm job: %v", err)
+	}
+	repLeased, err := env.svc.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics with leased job: %v", err)
+	}
+	if repLeased.DailyLLM.Calls != 5 || repLeased.DailyLLM.InputTokens != 1100 || repLeased.DailyLLM.OutputTokens != 550 {
+		t.Fatalf("leased reservation leaked into observed-actual diagnostics spend: %+v", repLeased.DailyLLM)
+	}
+
+	// Negative and MaxInt64 timestamps must compute safe UTC day bounds without wrap/overflow.
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		if _, err := diagDailyLLMUsage(rx, -1); err != nil {
+			return err
+		}
+		if _, err := diagDailyLLMUsage(rx, math.MaxInt64); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("diagDailyLLMUsage edge timestamps failed: %v", err)
+	}
+
+	// Corrupt derivation_runs.usage_json must surface ErrStoreCorrupt and degrade Diagnostics LLM checks to Unavailable.
+	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		return tx.UpsertDerivationRun(store.DerivationRun{
+			DerivationRunID: "drun:corrupt",
+			ToWatermark:     1,
+			Status:          "completed",
+			CreatedAtUS:     nowUS,
+			UsageJSON:       `{corrupt`,
+			PayloadJSON:     `{}`,
+		})
+	}); err != nil {
+		t.Fatalf("seed corrupt derivation_run: %v", err)
+	}
+	if err := env.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		_, uErr := diagDailyLLMUsage(rx, nowUS)
+		if !errors.Is(uErr, store.ErrStoreCorrupt) {
+			t.Fatalf("expected ErrStoreCorrupt on corrupt usage_json, got %v", uErr)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("check corrupt usage_json: %v", err)
+	}
+	repCorrupt, err := env.svc.Diagnostics(ctx)
+	if err != nil {
+		t.Fatalf("Diagnostics should degrade cleanly on corrupt usage_json, got err=%v", err)
+	}
+	for _, checkName := range []string{
+		"llm_daily_calls", "llm_daily_input_tokens", "llm_daily_output_tokens", "llm_daily_wall_time_us",
+	} {
+		if c := opsFindCheck(t, repCorrupt.Diagnostics.Checks, checkName); c.State != ipc.HumanDiagUnavailable {
+			t.Fatalf("expected %s=unavailable on corrupt usage_json, got %+v", checkName, c)
+		}
 	}
 }
 

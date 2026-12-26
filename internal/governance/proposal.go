@@ -2,7 +2,6 @@ package governance
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -14,42 +13,25 @@ import (
 	"github.com/ncruces/go-sqlite3"
 )
 
-// ProposalSuppressionKey permanently suppresses re-emission of a rejected proposal
-// matching Rust RevisionProposal::suppression_key() = (fingerprint, source_cohort_hash, base_revision_id).
-type ProposalSuppressionKey struct {
-	Fingerprint      [32]byte          `json:"fingerprint"`
-	SourceCohortHash [32]byte          `json:"source_cohort_hash"`
-	BaseRevisionID   *model.RevisionID `json:"base_revision_id,omitempty"`
-}
+// ProposalSuppressionKey wraps model.ProposalSuppressionKey for compatibility
+// with external tests (dream/snapshot_test.go) until Wave 2/3 migrates them
+// directly to model.RevisionProposal.SuppressionKey.
+type ProposalSuppressionKey model.ProposalSuppressionKey
 
-// ComputeSuppressionKey derives the permanent suppression key for a sealed proposal.
+// ComputeSuppressionKey derives the permanent suppression key for a sealed
+// proposal by delegating to model.RevisionProposal.SuppressionKey.
 func ComputeSuppressionKey(p model.RevisionProposal) ProposalSuppressionKey {
-	var base *model.RevisionID
-	if p.BaseRevisionID != nil {
-		v := *p.BaseRevisionID
-		base = &v
-	}
-	return ProposalSuppressionKey{
-		Fingerprint:      p.Fingerprint,
-		SourceCohortHash: p.SourceCohortHash,
-		BaseRevisionID:   base,
-	}
+	return ProposalSuppressionKey(p.SuppressionKey())
 }
 
 // Equal reports exact suppression key equality.
 func (k ProposalSuppressionKey) Equal(other ProposalSuppressionKey) bool {
-	return k.Fingerprint == other.Fingerprint &&
-		k.SourceCohortHash == other.SourceCohortHash &&
-		govOptEqual(k.BaseRevisionID, other.BaseRevisionID)
+	return k == other
 }
 
-// String returns a deterministic hex representation of the suppression key.
+// String returns the canonical "v2:<fp>:<ch>:<base|none>" representation.
 func (k ProposalSuppressionKey) String() string {
-	base := "none"
-	if k.BaseRevisionID != nil {
-		base = k.BaseRevisionID.String()
-	}
-	return hex.EncodeToString(k.Fingerprint[:]) + ":" + hex.EncodeToString(k.SourceCohortHash[:]) + ":" + base
+	return model.ProposalSuppressionKey(k).String()
 }
 
 // IsUserImmuneReason reports whether a review_reason belongs to an automated
@@ -211,13 +193,13 @@ func (s *ReviewService) SubmitProposalTx(tx *store.Tx, req SubmitProposalRequest
 		return nil, err
 	}
 
-	candSuppKey := ComputeSuppressionKey(candidate)
+	candSuppKey := candidate.SuppressionKey()
 	var acceptedMatches int
 	var openMatches []model.RevisionProposal
 	for _, p := range existing {
 		switch p.Status {
 		case model.ProposalStatusRejected:
-			if ComputeSuppressionKey(p).Equal(candSuppKey) {
+			if p.SuppressionKey() == candSuppKey {
 				return &SubmitProposalOutcome{Kind: SubmitOutcomeNoDelta}, nil
 			}
 		case model.ProposalStatusAccepted:
@@ -415,7 +397,7 @@ func (s *ReviewService) UpdatePendingProposal(ctx context.Context, req UpdatePen
 		if err != nil {
 			return err
 		}
-		nextSuppKey := ComputeSuppressionKey(next)
+		nextSuppKey := next.SuppressionKey()
 		var rejectedMatch, acceptedMatch, openMatch bool
 		for _, p := range existing {
 			if p.ProposalID == next.ProposalID {
@@ -423,7 +405,7 @@ func (s *ReviewService) UpdatePendingProposal(ctx context.Context, req UpdatePen
 			}
 			switch p.Status {
 			case model.ProposalStatusRejected:
-				if ComputeSuppressionKey(p).Equal(nextSuppKey) {
+				if p.SuppressionKey() == nextSuppKey {
 					rejectedMatch = true
 				}
 			case model.ProposalStatusAccepted:
