@@ -272,6 +272,9 @@ func unwrapTagPair(input, openTag, closeTag string) string {
 // JSON still exceeds maxBytes (typically 16 KiB), compacts it into a strictly bounded
 // JSON projection within maxBytes without splitting UTF-8 or [REDACTED] tokens.
 //
+// Deprecated: production AGY sanitization uses zero-DOM internal/adapter/agy.SanitizeForSurface.
+// Retained temporarily only until tests/fuzz/security_protect_fuzz_test.go migrates in Wave 2/3.
+//
 // Return contract (surface, changed):
 //   - On invalid JSON or impossible maxBytes budget: returns (nil, false).
 //   - On clean records already within budget (with 1024B fast-path headroom): returns (protected, false).

@@ -3,14 +3,18 @@ package sqliteutil
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
+	"evertrace/internal/security"
+
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
+	"golang.org/x/sys/unix"
 )
 
 func createWALTestDB(t *testing.T, dir string) (string, *sqlite3.Conn) {
@@ -683,5 +687,104 @@ func TestOpenReadOnlyNoFollowAndPooledROTightenPrivateSidecars(t *testing.T) {
 		if perm := fi.Mode().Perm(); perm != 0o644 {
 			t.Fatalf("expected non-0700 dir sidecar %s to keep mode 0644, got %#o", suf, perm)
 		}
+	}
+}
+
+func TestTightenPrivateSidecars0600AtAndMultiPoolLRU(t *testing.T) {
+	base := t.TempDir()
+	privDir := filepath.Join(base, "priv")
+	if err := os.MkdirAll(privDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	walPath := filepath.Join(privDir, "store.sqlite-wal")
+	shmPath := filepath.Join(privDir, "store.sqlite-shm")
+	if err := os.WriteFile(walPath, []byte("w"), 0o640); err != nil {
+		t.Fatalf("write wal: %v", err)
+	}
+	if err := os.WriteFile(shmPath, []byte("s"), 0o644); err != nil {
+		t.Fatalf("write shm: %v", err)
+	}
+	_ = os.Chmod(walPath, 0o640)
+	_ = os.Chmod(shmPath, 0o644)
+
+	dirFD, _, err := security.OpenNoSymlinkDir(privDir)
+	if err != nil {
+		t.Fatalf("OpenNoSymlinkDir: %v", err)
+	}
+	defer unix.Close(dirFD)
+
+	if err := TightenPrivateSidecars0600At(dirFD, "store.sqlite"); err != nil {
+		t.Fatalf("TightenPrivateSidecars0600At: %v", err)
+	}
+	for _, p := range []string{walPath, shmPath} {
+		fi, err := os.Lstat(p)
+		if err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 on %s, got err=%v perm=%#o", p, err, fi.Mode().Perm())
+		}
+	}
+
+	// mode&0o022 != 0 MUST be rejected before chmod, leaving original bits intact.
+	_ = os.Chmod(walPath, 0o660)
+	if err := TightenPrivateSidecars0600At(dirFD, "store.sqlite"); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("expected ErrUnsafePath on 0660 sidecar, got %v", err)
+	}
+	if fi, err := os.Lstat(walPath); err != nil || fi.Mode().Perm() != 0o660 {
+		t.Fatalf("0660 sidecar was mutated: err=%v perm=%#o", err, fi.Mode().Perm())
+	}
+
+	// Bounded LRU MultiPool (cap=2): touching db1 makes db2 LRU, so db3 evicts db2.
+	dbDirs := make([]string, 3)
+	dbPaths := make([]string, 3)
+	for i := range 3 {
+		dbDirs[i] = filepath.Join(base, fmt.Sprintf("db%d", i))
+		if err := os.MkdirAll(dbDirs[i], 0o700); err != nil {
+			t.Fatalf("mkdir db%d: %v", i, err)
+		}
+		p, w := createWALTestDB(t, dbDirs[i])
+		defer w.Close()
+		dbPaths[i] = p
+	}
+
+	mp := NewMultiPool(2, 100)
+	defer mp.Close()
+
+	p0, err := mp.Get(dbPaths[0])
+	if err != nil {
+		t.Fatalf("Get(db0): %v", err)
+	}
+	p1, err := mp.Get(dbPaths[1])
+	if err != nil {
+		t.Fatalf("Get(db1): %v", err)
+	}
+	// Touch db0 -> db1 becomes LRU.
+	p0Again, err := mp.Get(dbPaths[0])
+	if err != nil || p0Again != p0 {
+		t.Fatalf("Get(db0) hit failed: same=%v err=%v", p0Again == p0, err)
+	}
+	// Insert db2 -> evicts and closes p1, retains p0.
+	p2, err := mp.Get(dbPaths[2])
+	if err != nil {
+		t.Fatalf("Get(db2): %v", err)
+	}
+	if err := p1.WithConn(context.Background(), func(*sqlite3.Conn) error { return nil }); !errors.Is(err, ErrPoolClosed) {
+		t.Fatalf("expected evicted LRU pool p1 to be closed, got %v", err)
+	}
+	var cnt int64
+	if err := p0.WithConn(context.Background(), func(c *sqlite3.Conn) error {
+		var qErr error
+		cnt, qErr = QuerySingleInt64(c, `SELECT COUNT(*) FROM items`)
+		return qErr
+	}); err != nil || cnt != 1 {
+		t.Fatalf("MRU p0 should remain usable: cnt=%d err=%v", cnt, err)
+	}
+	mp.Evict(dbPaths[2])
+	if err := p2.WithConn(context.Background(), func(*sqlite3.Conn) error { return nil }); !errors.Is(err, ErrPoolClosed) {
+		t.Fatalf("expected Evict(db2) to close p2, got %v", err)
+	}
+	if err := mp.Close(); err != nil {
+		t.Fatalf("MultiPool.Close: %v", err)
+	}
+	if _, err := mp.Get(dbPaths[0]); !errors.Is(err, ErrPoolClosed) {
+		t.Fatalf("expected ErrPoolClosed after Close, got %v", err)
 	}
 }

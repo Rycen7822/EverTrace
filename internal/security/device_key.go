@@ -217,7 +217,7 @@ func (s *DeviceKeyStore) LoadOrCreate() (*DeviceKey, error) {
 	if err := s.publish(dirFD, created, false); err != nil {
 		return nil, err
 	}
-	if err := fsyncFD(dirFD); err != nil {
+	if err := FsyncFD(dirFD); err != nil {
 		return nil, ErrKeyIO
 	}
 	return s.loadUnlocked(dirFD)
@@ -278,7 +278,7 @@ func (s *DeviceKeyStore) Rotate() (*DeviceKey, error) {
 	if err := s.publish(dirFD, next, true); err != nil {
 		return nil, err
 	}
-	if err := fsyncFD(dirFD); err != nil {
+	if err := FsyncFD(dirFD); err != nil {
 		return nil, ErrKeyIO
 	}
 	return s.loadUnlocked(dirFD)
@@ -286,7 +286,7 @@ func (s *DeviceKeyStore) Rotate() (*DeviceKey, error) {
 
 func (s *DeviceKeyStore) ensureDirectory() error {
 	var st unix.Stat_t
-	err := lstatNoEINTR(s.directory, &st)
+	err := LstatNoEINTR(s.directory, &st)
 	if err == nil {
 		return s.validateDirectoryStat(&st)
 	}
@@ -301,7 +301,7 @@ func (s *DeviceKeyStore) ensureDirectory() error {
 
 func (s *DeviceKeyStore) validateDirectory() error {
 	var st unix.Stat_t
-	if err := lstatNoEINTR(s.directory, &st); err != nil {
+	if err := LstatNoEINTR(s.directory, &st); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return ErrKeyMissing
 		}
@@ -324,7 +324,7 @@ func (s *DeviceKeyStore) validateDirectoryStat(st *unix.Stat_t) error {
 }
 
 func (s *DeviceKeyStore) lockDirectory(how int) (int, error) {
-	fd, err := openNoEINTR(s.directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := OpenNoEINTR(s.directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return -1, ErrKeyMissing
@@ -335,7 +335,7 @@ func (s *DeviceKeyStore) lockDirectory(how int) (int, error) {
 		return -1, ErrKeyIO
 	}
 	var st unix.Stat_t
-	if err := fstatNoEINTR(fd, &st); err != nil {
+	if err := FstatNoEINTR(fd, &st); err != nil {
 		_ = unix.Close(fd)
 		return -1, ErrKeyIO
 	}
@@ -358,7 +358,7 @@ func (s *DeviceKeyStore) lockDirectory(how int) (int, error) {
 
 func (s *DeviceKeyStore) loadUnlocked(dirFD int) (*DeviceKey, error) {
 	var before unix.Stat_t
-	if err := fstatatNoEINTR(dirFD, ActiveKeyFilename, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := FstatatNoEINTR(dirFD, ActiveKeyFilename, &before, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, ErrKeyMissing
 		}
@@ -374,7 +374,7 @@ func (s *DeviceKeyStore) loadUnlocked(dirFD int) (*DeviceKey, error) {
 		return nil, ErrKeyWrongPermissions
 	}
 
-	fd, err := openatNoEINTR(dirFD, ActiveKeyFilename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := OpenatNoEINTR(dirFD, ActiveKeyFilename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ELOOP) {
 			return nil, ErrKeyInvalidType
@@ -384,7 +384,7 @@ func (s *DeviceKeyStore) loadUnlocked(dirFD int) (*DeviceKey, error) {
 	defer unix.Close(fd)
 
 	var opened unix.Stat_t
-	if err := fstatNoEINTR(fd, &opened); err != nil {
+	if err := FstatNoEINTR(fd, &opened); err != nil {
 		return nil, ErrKeyIO
 	}
 	if opened.Mode&unix.S_IFMT != unix.S_IFREG || before.Dev != opened.Dev || before.Ino != opened.Ino {
@@ -400,7 +400,7 @@ func (s *DeviceKeyStore) loadUnlocked(dirFD int) (*DeviceKey, error) {
 	var buf [DeviceKeyFileLength + 1]byte
 	total := 0
 	for total < len(buf) {
-		n, err := readNoEINTR(fd, buf[total:])
+		n, err := ReadNoEINTR(fd, buf[total:])
 		if err != nil {
 			return nil, ErrKeyIO
 		}
@@ -427,7 +427,7 @@ func (s *DeviceKeyStore) loadUnlocked(dirFD int) (*DeviceKey, error) {
 func (s *DeviceKeyStore) publish(dirFD int, key *DeviceKey, replace bool) error {
 	if !replace {
 		var st unix.Stat_t
-		if err := fstatatNoEINTR(dirFD, ActiveKeyFilename, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		if err := FstatatNoEINTR(dirFD, ActiveKeyFilename, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
 			return ErrKeyAlreadyExists
 		} else if !errors.Is(err, unix.ENOENT) {
 			return ErrKeyIO
@@ -445,7 +445,7 @@ func (s *DeviceKeyStore) publish(dirFD int, key *DeviceKey, replace bool) error 
 			return ErrKeyRandomUnavailable
 		}
 		name := fmt.Sprintf(".active.key.tmp-%d-%s", attempt, hex.EncodeToString(suffix[:]))
-		fd, err := openatNoEINTR(dirFD, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+		fd, err := OpenatNoEINTR(dirFD, name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 		if err != nil {
 			if errors.Is(err, unix.EEXIST) {
 				continue
@@ -455,15 +455,15 @@ func (s *DeviceKeyStore) publish(dirFD int, key *DeviceKey, replace bool) error 
 
 		pubErr := func() error {
 			// Enforce exact 0600 regardless of process umask.
-			if err := fchmodNoEINTR(fd, 0o600); err != nil {
+			if err := FchmodNoEINTR(fd, 0o600); err != nil {
 				_ = unix.Close(fd)
 				return ErrKeyIO
 			}
-			if err := writeAllFD(fd, encoded[:]); err != nil {
+			if err := WriteAllFD(fd, encoded[:]); err != nil {
 				_ = unix.Close(fd)
 				return ErrKeyIO
 			}
-			if err := fsyncFD(fd); err != nil {
+			if err := FsyncFD(fd); err != nil {
 				_ = unix.Close(fd)
 				return ErrKeyIO
 			}
@@ -471,14 +471,14 @@ func (s *DeviceKeyStore) publish(dirFD int, key *DeviceKey, replace bool) error 
 				return ErrKeyIO
 			}
 			if !replace {
-				if err := renameat2NoEINTR(dirFD, name, dirFD, ActiveKeyFilename, unix.RENAME_NOREPLACE); err != nil {
+				if err := Renameat2NoEINTR(dirFD, name, dirFD, ActiveKeyFilename, unix.RENAME_NOREPLACE); err != nil {
 					if errors.Is(err, unix.EEXIST) {
 						return ErrKeyAlreadyExists
 					}
 					return ErrKeyIO
 				}
 			} else {
-				if err := renameatNoEINTR(dirFD, name, dirFD, ActiveKeyFilename); err != nil {
+				if err := RenameatNoEINTR(dirFD, name, dirFD, ActiveKeyFilename); err != nil {
 					return ErrKeyIO
 				}
 			}

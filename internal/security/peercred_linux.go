@@ -90,33 +90,54 @@ func ReadPeerCred(conn *net.UnixConn) (PeerCred, error) {
 	}, nil
 }
 
+func inspectVerifiedPeer(conn *net.UnixConn, expectedUID uint32) (PeerCred, *ProcessInfo, *ProcessInfo, error) {
+	cred, err := ReadPeerCred(conn)
+	if err != nil {
+		return PeerCred{}, nil, nil, err
+	}
+	if cred.PID <= 0 || cred.UID != expectedUID {
+		return PeerCred{}, nil, nil, ErrPeerUnauthorized
+	}
+	selfProc, err := InspectProcess(int32(os.Getpid()))
+	if err != nil {
+		return PeerCred{}, nil, nil, err
+	}
+	peerProc, err := InspectProcess(cred.PID)
+	if err != nil {
+		_ = selfProc.Close()
+		return PeerCred{}, nil, nil, err
+	}
+	if peerProc.uid != cred.UID || peerProc.gid != cred.GID || peerProc.namespaces != selfProc.namespaces {
+		_ = peerProc.Close()
+		_ = selfProc.Close()
+		return PeerCred{}, nil, nil, ErrPeerUnauthorized
+	}
+	return cred, selfProc, peerProc, nil
+}
+
+func (p *ProcessInfo) toPeerIdentity(cred PeerCred, cmdline []string) PeerIdentity {
+	return PeerIdentity{
+		Cred:       cred,
+		PPID:       p.ppid,
+		StartTime:  p.startTime,
+		Exe:        p.exe,
+		ExePath:    p.exePath,
+		Namespaces: p.namespaces,
+		Cmdline:    cmdline,
+	}
+}
+
 // VerifyPeerCred validates a UnixConn peer via SO_PEERCRED, verifies expectedUID,
 // enforces identical (pid, user, mnt) namespaces with the current process, captures
 // executable identity and cmdline, and revalidates against PID reuse.
 func VerifyPeerCred(conn *net.UnixConn, expectedUID uint32) (PeerIdentity, error) {
-	cred, err := ReadPeerCred(conn)
-	if err != nil {
-		return PeerIdentity{}, err
-	}
-	if cred.PID <= 0 || cred.UID != expectedUID {
-		return PeerIdentity{}, ErrPeerUnauthorized
-	}
-
-	selfProc, err := InspectProcess(int32(os.Getpid()))
+	cred, selfProc, peerProc, err := inspectVerifiedPeer(conn, expectedUID)
 	if err != nil {
 		return PeerIdentity{}, err
 	}
 	defer selfProc.Close()
-
-	peerProc, err := InspectProcess(cred.PID)
-	if err != nil {
-		return PeerIdentity{}, err
-	}
 	defer peerProc.Close()
 
-	if peerProc.uid != cred.UID || peerProc.gid != cred.GID || peerProc.namespaces != selfProc.namespaces {
-		return PeerIdentity{}, ErrPeerUnauthorized
-	}
 	cmdline, err := peerProc.ReadCmdline()
 	if err != nil {
 		return PeerIdentity{}, err
@@ -124,50 +145,27 @@ func VerifyPeerCred(conn *net.UnixConn, expectedUID uint32) (PeerIdentity, error
 	if err := peerProc.Revalidate(); err != nil {
 		return PeerIdentity{}, err
 	}
-	return PeerIdentity{
-		Cred:       cred,
-		PPID:       peerProc.ppid,
-		StartTime:  peerProc.startTime,
-		Exe:        peerProc.exe,
-		ExePath:    peerProc.exePath,
-		Namespaces: peerProc.namespaces,
-		Cmdline:    cmdline,
-	}, nil
+	return peerProc.toPeerIdentity(cred, cmdline), nil
 }
 
 // InspectPeerAndParent verifies a UnixConn peer and also inspects and revalidates
 // its direct parent process (same UID/GID and namespaces).
 func InspectPeerAndParent(conn *net.UnixConn, expectedUID uint32) (PeerIdentity, PeerIdentity, error) {
-	cred, err := ReadPeerCred(conn)
-	if err != nil {
-		return PeerIdentity{}, PeerIdentity{}, err
-	}
-	if cred.PID <= 0 || cred.UID != expectedUID {
-		return PeerIdentity{}, PeerIdentity{}, ErrPeerUnauthorized
-	}
-
-	selfProc, err := InspectProcess(int32(os.Getpid()))
+	cred, selfProc, childProc, err := inspectVerifiedPeer(conn, expectedUID)
 	if err != nil {
 		return PeerIdentity{}, PeerIdentity{}, err
 	}
 	defer selfProc.Close()
-
-	childProc, err := InspectProcess(cred.PID)
-	if err != nil {
-		return PeerIdentity{}, PeerIdentity{}, err
-	}
 	defer childProc.Close()
 
-	if childProc.uid != cred.UID || childProc.gid != cred.GID || childProc.namespaces != selfProc.namespaces {
-		return PeerIdentity{}, PeerIdentity{}, ErrPeerUnauthorized
-	}
 	parentProc, err := childProc.InspectParent()
 	if err != nil {
 		return PeerIdentity{}, PeerIdentity{}, err
 	}
 	defer parentProc.Close()
 
-	if parentProc.uid != childProc.uid || parentProc.gid != childProc.gid || parentProc.namespaces != selfProc.namespaces {
+	if parentProc.uid != childProc.uid || parentProc.gid != childProc.gid ||
+		parentProc.namespaces != selfProc.namespaces {
 		return PeerIdentity{}, PeerIdentity{}, ErrPeerUnauthorized
 	}
 
@@ -185,26 +183,8 @@ func InspectPeerAndParent(conn *net.UnixConn, expectedUID uint32) (PeerIdentity,
 	if err := parentProc.Revalidate(); err != nil {
 		return PeerIdentity{}, PeerIdentity{}, err
 	}
-
-	child := PeerIdentity{
-		Cred:       cred,
-		PPID:       childProc.ppid,
-		StartTime:  childProc.startTime,
-		Exe:        childProc.exe,
-		ExePath:    childProc.exePath,
-		Namespaces: childProc.namespaces,
-		Cmdline:    childCmdline,
-	}
-	parent := PeerIdentity{
-		Cred:       PeerCred{PID: parentProc.pid, UID: parentProc.uid, GID: parentProc.gid},
-		PPID:       parentProc.ppid,
-		StartTime:  parentProc.startTime,
-		Exe:        parentProc.exe,
-		ExePath:    parentProc.exePath,
-		Namespaces: parentProc.namespaces,
-		Cmdline:    parentCmdline,
-	}
-	return child, parent, nil
+	parentCred := PeerCred{PID: parentProc.pid, UID: parentProc.uid, GID: parentProc.gid}
+	return childProc.toPeerIdentity(cred, childCmdline), parentProc.toPeerIdentity(parentCred, parentCmdline), nil
 }
 
 // InspectProcess pins /proc/<pid> and captures its UID/GID, PPID, start_time,
@@ -214,12 +194,12 @@ func InspectProcess(pid int32) (*ProcessInfo, error) {
 		return nil, ErrProcInspect
 	}
 	dirPath := fmt.Sprintf("/proc/%d", pid)
-	dirFD, err := openNoEINTR(dirPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	dirFD, err := OpenNoEINTR(dirPath, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, ErrProcInspect
 	}
 	var dirSt unix.Stat_t
-	if err := fstatNoEINTR(dirFD, &dirSt); err != nil {
+	if err := FstatNoEINTR(dirFD, &dirSt); err != nil {
 		_ = unix.Close(dirFD)
 		return nil, ErrProcInspect
 	}
@@ -235,13 +215,13 @@ func InspectProcess(pid int32) (*ProcessInfo, error) {
 		return nil, ErrProcInspect
 	}
 
-	exeFD, err := openatNoEINTR(dirFD, "exe", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	exeFD, err := OpenatNoEINTR(dirFD, "exe", unix.O_RDONLY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		_ = unix.Close(dirFD)
 		return nil, ErrProcInspect
 	}
 	var exeSt unix.Stat_t
-	exeErr := fstatNoEINTR(exeFD, &exeSt)
+	exeErr := FstatNoEINTR(exeFD, &exeSt)
 	_ = unix.Close(exeFD)
 	if exeErr != nil {
 		_ = unix.Close(dirFD)
@@ -253,7 +233,7 @@ func InspectProcess(pid int32) (*ProcessInfo, error) {
 		return nil, ErrProcInspect
 	}
 
-	nsFD, err := openatNoEINTR(dirFD, "ns", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	nsFD, err := OpenatNoEINTR(dirFD, "ns", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		_ = unix.Close(dirFD)
 		return nil, ErrProcInspect
@@ -357,7 +337,7 @@ func (p *ProcessInfo) Revalidate() error {
 	defer cur.Close()
 
 	var pinnedSt unix.Stat_t
-	if err := fstatNoEINTR(p.dirFD, &pinnedSt); err != nil {
+	if err := FstatNoEINTR(p.dirFD, &pinnedSt); err != nil {
 		return ErrProcChanged
 	}
 	if pinnedSt.Dev != cur.dirDev ||
@@ -468,7 +448,7 @@ func LookupEnvValue(environ []byte, key string) (string, bool, error) {
 }
 
 func readProcFileAt(dirFD int, name string, maxBytes int) ([]byte, error) {
-	fd, err := openatNoEINTR(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := OpenatNoEINTR(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -477,7 +457,7 @@ func readProcFileAt(dirFD int, name string, maxBytes int) ([]byte, error) {
 	var out []byte
 	var buf [4096]byte
 	for {
-		n, err := readNoEINTR(fd, buf[:])
+		n, err := ReadNoEINTR(fd, buf[:])
 		if err != nil {
 			return nil, err
 		}

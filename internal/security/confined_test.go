@@ -64,9 +64,6 @@ func TestConfinedRootSymlinkFIFOAncestorTOCTOU(t *testing.T) {
 	if err := extRoot.Revalidate(); err != nil {
 		t.Fatalf("external root Revalidate should ignore root mtime/ctime change, got %v", err)
 	}
-	if extRoot.OSRoot() == nil {
-		t.Fatalf("expected non-nil os.Root handle")
-	}
 
 	// Loosening the sole private ancestor from 0700 -> 0755 MUST fail Revalidate closed.
 	if err := os.Chmod(privDir, 0o755); err != nil {
@@ -82,15 +79,12 @@ func TestConfinedRootSymlinkFIFOAncestorTOCTOU(t *testing.T) {
 		t.Fatalf("Revalidate after restoring 0700: %v", err)
 	}
 
-	// ConfineBasic opens via canonical path + os.Root and enforces relative confinement.
+	// ConfineBasic opens via canonical path and enforces relative confinement.
 	basicRoot, err := OpenConfinedBasic(extRootPath)
 	if err != nil {
 		t.Fatalf("OpenConfinedBasic: %v", err)
 	}
 	defer basicRoot.Close()
-	if basicRoot.OSRoot() == nil {
-		t.Fatalf("expected non-nil os.Root on basicRoot")
-	}
 	if _, _, err := basicRoot.ReadFileBounded(context.Background(), "../secret.txt", 64, LimitSingleFile); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("expected ErrInvalidPath on basicRoot escape, got %v", err)
 	}
@@ -669,5 +663,84 @@ func TestExternalSourceSubdirSiblingMutationAndABADirSwap(t *testing.T) {
 	}
 	if err := rrOwned.Revalidate(ctx); !errors.Is(err, ErrChanged) {
 		t.Fatalf("ConfineOwnedPrivate rr.Revalidate after subdir mtime change: got %v, want ErrChanged", err)
+	}
+}
+
+func TestOpenNoSymlinkDirAndReadRegularNoFollowBounded(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	mkdirMode(t, realDir, 0o700)
+	symDir := filepath.Join(base, "symdir")
+	if err := os.Symlink(realDir, symDir); err != nil {
+		t.Fatalf("symlink dir: %v", err)
+	}
+
+	fd, st, err := OpenNoSymlinkDir(realDir)
+	if err != nil {
+		t.Fatalf("OpenNoSymlinkDir(realDir): %v", err)
+	}
+	_ = unix.Close(fd)
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		t.Fatalf("expected S_IFDIR, got %#o", st.Mode)
+	}
+	if err := FsyncDir(realDir); err != nil {
+		t.Fatalf("FsyncDir(realDir): %v", err)
+	}
+
+	if badFD, _, err := OpenNoSymlinkDir(symDir); !errors.Is(err, unix.ELOOP) && !errors.Is(err, unix.ENOTDIR) {
+		if badFD >= 0 {
+			_ = unix.Close(badFD)
+		}
+		t.Fatalf("OpenNoSymlinkDir(symDir) got %v, want ELOOP/ENOTDIR", err)
+	}
+	if badFD, _, err := OpenNoSymlinkDir(filepath.Join(base, "missing")); !errors.Is(err, unix.ENOENT) {
+		if badFD >= 0 {
+			_ = unix.Close(badFD)
+		}
+		t.Fatalf("OpenNoSymlinkDir(missing) got %v, want ENOENT", err)
+	}
+	if badFD, _, err := OpenNoSymlinkDir("relative/path"); !errors.Is(err, ErrInvalidPath) {
+		if badFD >= 0 {
+			_ = unix.Close(badFD)
+		}
+		t.Fatalf("OpenNoSymlinkDir(relative) got %v, want ErrInvalidPath", err)
+	}
+
+	filePath := filepath.Join(realDir, "ok.txt")
+	if err := os.WriteFile(filePath, []byte("hello"), 0o600); err != nil {
+		t.Fatalf("write ok.txt: %v", err)
+	}
+	got, err := ReadRegularNoFollowBounded(filePath, 5)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("ReadRegularNoFollowBounded exact = (%q, %v)", got, err)
+	}
+	if _, err := ReadRegularNoFollowBounded(filePath, 4); !errors.Is(err, ErrLimitExceeded) {
+		t.Fatalf("ReadRegularNoFollowBounded oversized got %v, want ErrLimitExceeded", err)
+	}
+	if _, err := ReadRegularNoFollowBounded(realDir, 64); !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("ReadRegularNoFollowBounded dir got %v, want ErrUnsupportedType", err)
+	}
+
+	symFile := filepath.Join(realDir, "link.txt")
+	if err := os.Symlink(filePath, symFile); err != nil {
+		t.Fatalf("symlink file: %v", err)
+	}
+	if _, err := ReadRegularNoFollowBounded(symFile, 64); !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("ReadRegularNoFollowBounded symlink got %v, want ELOOP", err)
+	}
+
+	missingPath := filepath.Join(realDir, "missing.txt")
+	_, missingErr := ReadRegularNoFollowBounded(missingPath, 64)
+	var pe *os.PathError
+	if !errors.Is(missingErr, os.ErrNotExist) || !errors.As(missingErr, &pe) {
+		t.Fatalf("ReadRegularNoFollowBounded missing got %T (%v), want *os.PathError wrapping os.ErrNotExist", missingErr, missingErr)
+	}
+
+	fifoPath := filepath.Join(realDir, "pipe.fifo")
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	if _, err := ReadRegularNoFollowBounded(fifoPath, 64); !errors.Is(err, ErrUnsupportedType) {
+		t.Fatalf("ReadRegularNoFollowBounded fifo got %v, want ErrUnsupportedType", err)
 	}
 }

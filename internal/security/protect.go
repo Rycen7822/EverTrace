@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -117,11 +116,6 @@ func (r ProtectResult) String() string {
 // GoString formats only metadata and never leaks payload bytes.
 func (r ProtectResult) GoString() string {
 	return r.String()
-}
-
-// SupportsRevisions reports whether detector and redaction revisions match v2.
-func SupportsRevisions(detector, redaction uint32) bool {
-	return detector == DetectorRevision && redaction == RedactionRevision
 }
 
 // Protect scans raw bytes (including arbitrary non-UTF-8 byte slices) using the
@@ -591,38 +585,15 @@ func mapJSONOffsets(raw []byte, candidates []candidate, offset int) bool {
 				var rawWidth, decWidth int
 				b := raw[cursor]
 				if b == '\\' {
-					if cursor+1 >= len(raw) {
+					r, rawW, ok := scanJSONEscape(raw[cursor:])
+					if !ok {
 						return false
 					}
-					if raw[cursor+1] == 'u' {
-						if cursor+6 > len(raw) {
-							return false
-						}
-						unit, ok := parseHex4(raw[cursor+2 : cursor+6])
-						if !ok {
-							return false
-						}
-						if unit >= 0xD800 && unit <= 0xDBFF {
-							if cursor+12 > len(raw) || raw[cursor+6] != '\\' || raw[cursor+7] != 'u' {
-								return false
-							}
-							low, ok := parseHex4(raw[cursor+8 : cursor+12])
-							if !ok || low < 0xDC00 || low > 0xDFFF {
-								return false
-							}
-							rawWidth, decWidth = 12, 4
-						} else if unit >= 0xDC00 && unit <= 0xDFFF {
-							return false
-						} else {
-							rLen := utf8.RuneLen(rune(unit))
-							if rLen < 0 {
-								return false
-							}
-							rawWidth, decWidth = 6, rLen
-						}
-					} else {
-						rawWidth, decWidth = 2, 1
+					decW := utf8.RuneLen(r)
+					if decW < 0 {
+						return false
 					}
+					rawWidth, decWidth = rawW, decW
 				} else {
 					r, w := utf8.DecodeRune(raw[cursor:])
 					if r == utf8.RuneError && w == 1 {
@@ -982,37 +953,11 @@ func scanJSONString(input []byte, pos int) (int, bool) {
 			return 0, false
 		}
 		if b == '\\' {
-			pos++
-			if pos >= len(input) {
+			_, w, ok := scanJSONEscape(input[pos:])
+			if !ok {
 				return 0, false
 			}
-			switch input[pos] {
-			case '"', '\\', '/', 'b', 'f', 'n', 'r', 't':
-				pos++
-			case 'u':
-				if pos+5 > len(input) {
-					return 0, false
-				}
-				unit, ok := parseHex4(input[pos+1 : pos+5])
-				if !ok {
-					return 0, false
-				}
-				pos += 5
-				if unit >= 0xD800 && unit <= 0xDBFF {
-					if pos+6 > len(input) || input[pos] != '\\' || input[pos+1] != 'u' {
-						return 0, false
-					}
-					low, ok := parseHex4(input[pos+2 : pos+6])
-					if !ok || low < 0xDC00 || low > 0xDFFF {
-						return 0, false
-					}
-					pos += 6
-				} else if unit >= 0xDC00 && unit <= 0xDFFF {
-					return 0, false
-				}
-			default:
-				return 0, false
-			}
+			pos += w
 			continue
 		}
 		if b < 0x80 {
@@ -1082,62 +1027,12 @@ func decodeJSONString(rawWithQuotes []byte) (string, bool) {
 			return "", false
 		}
 		if b == '\\' {
-			i++
-			if i >= len(inner) {
+			r, w, ok := scanJSONEscape(inner[i:])
+			if !ok {
 				return "", false
 			}
-			switch inner[i] {
-			case '"':
-				out.WriteByte('"')
-				i++
-			case '\\':
-				out.WriteByte('\\')
-				i++
-			case '/':
-				out.WriteByte('/')
-				i++
-			case 'b':
-				out.WriteByte('\b')
-				i++
-			case 'f':
-				out.WriteByte('\f')
-				i++
-			case 'n':
-				out.WriteByte('\n')
-				i++
-			case 'r':
-				out.WriteByte('\r')
-				i++
-			case 't':
-				out.WriteByte('\t')
-				i++
-			case 'u':
-				if i+5 > len(inner) {
-					return "", false
-				}
-				unit, ok := parseHex4(inner[i+1 : i+5])
-				if !ok {
-					return "", false
-				}
-				i += 5
-				if unit >= 0xD800 && unit <= 0xDBFF {
-					if i+6 > len(inner) || inner[i] != '\\' || inner[i+1] != 'u' {
-						return "", false
-					}
-					low, ok := parseHex4(inner[i+2 : i+6])
-					if !ok || low < 0xDC00 || low > 0xDFFF {
-						return "", false
-					}
-					i += 6
-					out.WriteRune(utf16.DecodeRune(rune(unit), rune(low)))
-				} else if unit >= 0xDC00 && unit <= 0xDFFF {
-					return "", false
-				} else {
-					out.WriteRune(rune(unit))
-				}
-			default:
-				return "", false
-			}
+			out.WriteRune(r)
+			i += w
 			continue
 		}
 		if b < 0x80 {
@@ -1155,15 +1050,75 @@ func decodeJSONString(rawWithQuotes []byte) (string, bool) {
 	return out.String(), true
 }
 
+func scanJSONEscape(b []byte) (rune, int, bool) {
+	if len(b) < 2 || b[0] != '\\' {
+		return 0, 0, false
+	}
+	switch b[1] {
+	case '"':
+		return '"', 2, true
+	case '\\':
+		return '\\', 2, true
+	case '/':
+		return '/', 2, true
+	case 'b':
+		return '\b', 2, true
+	case 'f':
+		return '\f', 2, true
+	case 'n':
+		return '\n', 2, true
+	case 'r':
+		return '\r', 2, true
+	case 't':
+		return '\t', 2, true
+	case 'u':
+		if len(b) < 6 {
+			return 0, 0, false
+		}
+		unit, ok := parseHex4(b[2:6])
+		if !ok {
+			return 0, 0, false
+		}
+		if unit >= 0xD800 && unit <= 0xDBFF {
+			if len(b) < 12 || b[6] != '\\' || b[7] != 'u' {
+				return 0, 0, false
+			}
+			low, ok := parseHex4(b[8:12])
+			if !ok || low < 0xDC00 || low > 0xDFFF {
+				return 0, 0, false
+			}
+			return utf16.DecodeRune(rune(unit), rune(low)), 12, true
+		}
+		if unit >= 0xDC00 && unit <= 0xDFFF {
+			return 0, 0, false
+		}
+		return rune(unit), 6, true
+	default:
+		return 0, 0, false
+	}
+}
+
 func parseHex4(b []byte) (uint16, bool) {
 	if len(b) != 4 {
 		return 0, false
 	}
-	v, err := strconv.ParseUint(string(b), 16, 16)
-	if err != nil {
-		return 0, false
+	var v uint16
+	for i := range 4 {
+		c := b[i]
+		var d uint16
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
 	}
-	return uint16(v), true
+	return v, true
 }
 
 // ---- ASCII byte helpers ----

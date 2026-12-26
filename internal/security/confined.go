@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
@@ -22,7 +21,7 @@ import (
 type ConfineMode uint8
 
 const (
-	// ConfineBasic canonicalizes the root, pins its directory fd and os.Root,
+	// ConfineBasic canonicalizes the root, pins its directory fd,
 	// and enforces strict relative no-follow traversal underneath.
 	ConfineBasic ConfineMode = iota
 	// ConfineOwnedPrivate requires a lexically canonical absolute path with no
@@ -90,28 +89,6 @@ func FileIdentityFromStat(st *unix.Stat_t) FileIdentity {
 		UID:       st.Uid,
 		Mode:      st.Mode,
 	}
-}
-
-// FileIdentityFromFileInfo extracts a FileIdentity from os.FileInfo on Unix.
-func FileIdentityFromFileInfo(fi os.FileInfo) (FileIdentity, bool) {
-	if fi == nil {
-		return FileIdentity{}, false
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok || st == nil {
-		return FileIdentity{}, false
-	}
-	return FileIdentity{
-		Dev:       st.Dev,
-		Ino:       st.Ino,
-		Size:      st.Size,
-		MtimeSec:  int64(st.Mtim.Sec),
-		MtimeNsec: int64(st.Mtim.Nsec),
-		CtimeSec:  int64(st.Ctim.Sec),
-		CtimeNsec: int64(st.Ctim.Nsec),
-		UID:       st.Uid,
-		Mode:      st.Mode,
-	}, true
 }
 
 // MtimeNs returns the modification time in nanoseconds since the Unix epoch.
@@ -197,13 +174,12 @@ type ancestorStamp struct {
 	identity FileIdentity
 }
 
-// ConfinedRoot combines Go's os.Root with an O_NOFOLLOW-pinned Unix directory fd,
-// ancestor-chain validation, O_NONBLOCK FIFO safety, and pre/post TOCTOU checks.
+// ConfinedRoot pins an O_NOFOLLOW Unix directory fd with ancestor-chain
+// validation, O_NONBLOCK FIFO safety, and pre/post TOCTOU checks.
 type ConfinedRoot struct {
 	mu        sync.RWMutex
 	closed    bool
 	fd        int
-	osRoot    *os.Root
 	locator   string
 	mode      ConfineMode
 	identity  FileIdentity
@@ -253,12 +229,12 @@ func openConfinedBasic(root string) (*ConfinedRoot, error) {
 	if err != nil {
 		return nil, ErrIO
 	}
-	fd, err := openNoEINTR(locator, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	fd, err := OpenNoEINTR(locator, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, mapOpenError(err)
 	}
 	var st unix.Stat_t
-	if err := fstatNoEINTR(fd, &st); err != nil {
+	if err := FstatNoEINTR(fd, &st); err != nil {
 		_ = unix.Close(fd)
 		return nil, ErrIO
 	}
@@ -266,14 +242,8 @@ func openConfinedBasic(root string) (*ConfinedRoot, error) {
 		_ = unix.Close(fd)
 		return nil, ErrUnsupportedType
 	}
-	osRoot, err := openVerifiedOSRoot(locator, FileIdentityFromStat(&st))
-	if err != nil {
-		_ = unix.Close(fd)
-		return nil, err
-	}
 	return &ConfinedRoot{
 		fd:       fd,
-		osRoot:   osRoot,
 		locator:  locator,
 		mode:     ConfineBasic,
 		identity: FileIdentityFromStat(&st),
@@ -290,14 +260,14 @@ func openConfinedOwned(root string, mode ConfineMode) (*ConfinedRoot, error) {
 	euid := uint32(os.Geteuid())
 	external := mode == ConfineExternalSource
 
-	curFD, err := openNoEINTR("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	curFD, err := OpenNoEINTR("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, ErrIO
 	}
 	private := false
 	if external {
 		var rootSt unix.Stat_t
-		if err := fstatNoEINTR(curFD, &rootSt); err != nil {
+		if err := FstatNoEINTR(curFD, &rootSt); err != nil {
 			_ = unix.Close(curFD)
 			return nil, ErrIO
 		}
@@ -309,13 +279,13 @@ func openConfinedOwned(root string, mode ConfineMode) (*ConfinedRoot, error) {
 
 	ancestors := make([]ancestorStamp, 0, len(components))
 	for _, comp := range components {
-		nextFD, err := openatNoEINTR(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		nextFD, err := OpenatNoEINTR(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		_ = unix.Close(curFD)
 		if err != nil {
 			return nil, mapOpenError(err)
 		}
 		var st unix.Stat_t
-		if err := fstatNoEINTR(nextFD, &st); err != nil {
+		if err := FstatNoEINTR(nextFD, &st); err != nil {
 			_ = unix.Close(nextFD)
 			return nil, ErrIO
 		}
@@ -337,7 +307,7 @@ func openConfinedOwned(root string, mode ConfineMode) (*ConfinedRoot, error) {
 	}
 
 	var opened unix.Stat_t
-	if err := fstatNoEINTR(curFD, &opened); err != nil {
+	if err := FstatNoEINTR(curFD, &opened); err != nil {
 		_ = unix.Close(curFD)
 		return nil, ErrIO
 	}
@@ -349,26 +319,18 @@ func openConfinedOwned(root string, mode ConfineMode) (*ConfinedRoot, error) {
 		return nil, ErrUnsupportedType
 	}
 
-	rootID := FileIdentityFromStat(&opened)
-	osRoot, err := openVerifiedOSRoot(root, rootID)
-	if err != nil {
-		_ = unix.Close(curFD)
-		return nil, err
-	}
-
 	r := &ConfinedRoot{
 		fd:        curFD,
-		osRoot:    osRoot,
 		locator:   root,
 		mode:      mode,
-		identity:  rootID,
+		identity:  FileIdentityFromStat(&opened),
 		owner:     opened.Uid,
 		rootMode:  opened.Mode,
 		ancestors: ancestors,
 	}
 	if external {
 		var curSt unix.Stat_t
-		if err := lstatNoEINTR(r.locator, &curSt); err != nil {
+		if err := LstatNoEINTR(r.locator, &curSt); err != nil {
 			_ = r.Close()
 			return nil, ErrIO
 		}
@@ -378,24 +340,6 @@ func openConfinedOwned(root string, mode ConfineMode) (*ConfinedRoot, error) {
 		}
 	}
 	return r, nil
-}
-
-func openVerifiedOSRoot(locator string, expected FileIdentity) (*os.Root, error) {
-	osRoot, err := os.OpenRoot(locator)
-	if err != nil {
-		return nil, ErrIO
-	}
-	fi, err := osRoot.Stat(".")
-	if err != nil {
-		_ = osRoot.Close()
-		return nil, ErrIO
-	}
-	got, ok := FileIdentityFromFileInfo(fi)
-	if !ok || !got.SameFile(expected) {
-		_ = osRoot.Close()
-		return nil, ErrChanged
-	}
-	return osRoot, nil
 }
 
 // Path returns the root directory path.
@@ -410,17 +354,7 @@ func (r *ConfinedRoot) Identity() FileIdentity { return r.identity }
 // Owner returns the root directory UID.
 func (r *ConfinedRoot) Owner() uint32 { return r.owner }
 
-// OSRoot returns the pinned Go os.Root handle.
-func (r *ConfinedRoot) OSRoot() *os.Root {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if r.closed {
-		return nil
-	}
-	return r.osRoot
-}
-
-// Close releases the pinned directory fd and os.Root handle.
+// Close releases the pinned directory fd.
 func (r *ConfinedRoot) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -428,20 +362,12 @@ func (r *ConfinedRoot) Close() error {
 		return nil
 	}
 	r.closed = true
-	var firstErr error
-	if r.osRoot != nil {
-		if err := r.osRoot.Close(); err != nil {
-			firstErr = err
-		}
-		r.osRoot = nil
-	}
 	if r.fd >= 0 {
-		if err := unix.Close(r.fd); err != nil && firstErr == nil {
-			firstErr = err
-		}
+		fd := r.fd
 		r.fd = -1
+		return unix.Close(fd)
 	}
-	return firstErr
+	return nil
 }
 
 // Revalidate verifies the ancestor chain, root path, and pinned root fd.
@@ -453,7 +379,7 @@ func (r *ConfinedRoot) Revalidate() error {
 	if r.closed {
 		return ErrClosed
 	}
-	return r.revalidateLocked()
+	return r.revalidateRootLocked(true)
 }
 
 // RevalidateStable verifies the ancestor chain and root (dev, ino, uid, mode)
@@ -464,38 +390,25 @@ func (r *ConfinedRoot) RevalidateStable() error {
 	if r.closed {
 		return ErrClosed
 	}
-	return r.revalidateStableLocked()
+	return r.revalidateRootLocked(false)
 }
 
-func (r *ConfinedRoot) revalidateLocked() error {
+func (r *ConfinedRoot) revalidateRootLocked(strict bool) error {
 	if err := r.revalidateAncestorsLocked(); err != nil {
 		return err
 	}
 	var current, opened unix.Stat_t
-	if err := lstatNoEINTR(r.locator, &current); err != nil {
+	if err := LstatNoEINTR(r.locator, &current); err != nil {
 		return ErrIO
 	}
-	if err := fstatNoEINTR(r.fd, &opened); err != nil {
+	if err := FstatNoEINTR(r.fd, &opened); err != nil {
 		return ErrIO
 	}
-	if !r.matchesOriginalRoot(&current) || !r.matchesOriginalRoot(&opened) {
-		return ErrChanged
+	match := r.matchesRoot
+	if strict {
+		match = r.matchesOriginalRoot
 	}
-	return nil
-}
-
-func (r *ConfinedRoot) revalidateStableLocked() error {
-	if err := r.revalidateAncestorsLocked(); err != nil {
-		return err
-	}
-	var current, opened unix.Stat_t
-	if err := lstatNoEINTR(r.locator, &current); err != nil {
-		return ErrIO
-	}
-	if err := fstatNoEINTR(r.fd, &opened); err != nil {
-		return ErrIO
-	}
-	if !r.matchesRoot(&current) || !r.matchesRoot(&opened) {
+	if !match(&current) || !match(&opened) {
 		return ErrChanged
 	}
 	return nil
@@ -506,7 +419,7 @@ func (r *ConfinedRoot) revalidateAncestorsLocked() error {
 		return nil
 	}
 	external := r.mode == ConfineExternalSource
-	curFD, err := openNoEINTR("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	curFD, err := OpenNoEINTR("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return ErrIO
 	}
@@ -518,7 +431,7 @@ func (r *ConfinedRoot) revalidateAncestorsLocked() error {
 	private := false
 	if external {
 		var rootSt unix.Stat_t
-		if err := fstatNoEINTR(curFD, &rootSt); err != nil {
+		if err := FstatNoEINTR(curFD, &rootSt); err != nil {
 			return ErrIO
 		}
 		if err := validateExternalAncestor(&rootSt, r.owner, &private); err != nil {
@@ -526,7 +439,7 @@ func (r *ConfinedRoot) revalidateAncestorsLocked() error {
 		}
 	}
 	for _, anc := range r.ancestors {
-		nextFD, err := openatNoEINTR(curFD, anc.name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		nextFD, err := OpenatNoEINTR(curFD, anc.name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		_ = unix.Close(curFD)
 		curFD = -1
 		if err != nil {
@@ -534,7 +447,7 @@ func (r *ConfinedRoot) revalidateAncestorsLocked() error {
 		}
 		curFD = nextFD
 		var st unix.Stat_t
-		if err := fstatNoEINTR(curFD, &st); err != nil {
+		if err := FstatNoEINTR(curFD, &st); err != nil {
 			return ErrIO
 		}
 		if external {
@@ -602,7 +515,7 @@ func (r *ConfinedRoot) ProbeRegularFile(ctx context.Context, rel string) (*FileI
 	if r.closed {
 		return nil, ErrClosed
 	}
-	if err := r.revalidateLocked(); err != nil {
+	if err := r.revalidateRootLocked(true); err != nil {
 		return nil, err
 	}
 	components, err := ValidateStrictRelativePath(rel)
@@ -621,7 +534,7 @@ func (r *ConfinedRoot) ProbeRegularFile(ctx context.Context, rel string) (*FileI
 	}
 	defer unix.Close(parentFD)
 
-	fd, err := openatNoEINTR(parentFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := OpenatNoEINTR(parentFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			if err := r.confirmMissingLocked(ctx, parentFD, leaf, parents, parentIDs); err != nil {
@@ -634,7 +547,7 @@ func (r *ConfinedRoot) ProbeRegularFile(ctx context.Context, rel string) (*FileI
 	defer unix.Close(fd)
 
 	var opened unix.Stat_t
-	if err := fstatNoEINTR(fd, &opened); err != nil {
+	if err := FstatNoEINTR(fd, &opened); err != nil {
 		return nil, ErrIO
 	}
 	if err := r.validateExternalEntry(&opened); err != nil {
@@ -644,7 +557,7 @@ func (r *ConfinedRoot) ProbeRegularFile(ctx context.Context, rel string) (*FileI
 		return nil, ErrUnsupportedType
 	}
 	var entry unix.Stat_t
-	if err := fstatatNoEINTR(parentFD, leaf, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := FstatatNoEINTR(parentFD, leaf, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, ErrIO
 	}
 	if err := r.validateExternalEntry(&entry); err != nil {
@@ -657,7 +570,7 @@ func (r *ConfinedRoot) ProbeRegularFile(ctx context.Context, rel string) (*FileI
 	if err := r.validateDirectoryChainLocked(ctx, parents, parentIDs); err != nil {
 		return nil, err
 	}
-	if err := r.revalidateLocked(); err != nil {
+	if err := r.revalidateRootLocked(true); err != nil {
 		return nil, err
 	}
 	if err := checkContext(ctx); err != nil {
@@ -717,7 +630,7 @@ func (r *ConfinedRoot) readFileImpl(
 		return nil, FileIdentity{}, ErrClosed
 	}
 	if r.mode == ConfineExternalSource {
-		if err := r.revalidateStableLocked(); err != nil {
+		if err := r.revalidateRootLocked(false); err != nil {
 			return nil, FileIdentity{}, err
 		}
 	}
@@ -741,12 +654,12 @@ func (r *ConfinedRoot) readFileImpl(
 		if err := checkContext(ctx); err != nil {
 			return nil, FileIdentity{}, err
 		}
-		pfd, err := openatNoEINTR(parentFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		pfd, err := OpenatNoEINTR(parentFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return nil, FileIdentity{}, mapOpenError(err)
 		}
 		var st unix.Stat_t
-		if err := fstatNoEINTR(pfd, &st); err != nil {
+		if err := FstatNoEINTR(pfd, &st); err != nil {
 			_ = unix.Close(pfd)
 			return nil, FileIdentity{}, ErrIO
 		}
@@ -763,14 +676,14 @@ func (r *ConfinedRoot) readFileImpl(
 		parentFD = pfd
 	}
 
-	fd, err := openatNoEINTR(parentFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := OpenatNoEINTR(parentFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, FileIdentity{}, mapOpenError(err)
 	}
 	defer unix.Close(fd)
 
 	var before unix.Stat_t
-	if err := fstatNoEINTR(fd, &before); err != nil {
+	if err := FstatNoEINTR(fd, &before); err != nil {
 		return nil, FileIdentity{}, ErrIO
 	}
 	if err := r.validateExternalEntry(&before); err != nil {
@@ -815,7 +728,7 @@ func (r *ConfinedRoot) readFileImpl(
 		if remaining < int64(wanted) {
 			wanted = int(remaining)
 		}
-		n, err := readNoEINTR(fd, chunk[:wanted])
+		n, err := ReadNoEINTR(fd, chunk[:wanted])
 		if err != nil {
 			return nil, FileIdentity{}, ErrIO
 		}
@@ -836,10 +749,10 @@ func (r *ConfinedRoot) readFileImpl(
 	}
 
 	var after, entry unix.Stat_t
-	if err := fstatNoEINTR(fd, &after); err != nil {
+	if err := FstatNoEINTR(fd, &after); err != nil {
 		return nil, FileIdentity{}, ErrIO
 	}
-	if err := fstatatNoEINTR(parentFD, leaf, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := FstatatNoEINTR(parentFD, leaf, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return nil, FileIdentity{}, ErrIO
 	}
 	if err := r.validateExternalEntry(&after); err != nil {
@@ -858,10 +771,10 @@ func (r *ConfinedRoot) readFileImpl(
 			containing = ownedParents[i-1]
 		}
 		var entSt, openSt unix.Stat_t
-		if err := fstatatNoEINTR(containing, comp, &entSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if err := FstatatNoEINTR(containing, comp, &entSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			return nil, FileIdentity{}, ErrIO
 		}
-		if err := fstatNoEINTR(ownedParents[i], &openSt); err != nil {
+		if err := FstatNoEINTR(ownedParents[i], &openSt); err != nil {
 			return nil, FileIdentity{}, ErrIO
 		}
 		if err := r.validateExternalEntry(&entSt); err != nil {
@@ -879,14 +792,8 @@ func (r *ConfinedRoot) readFileImpl(
 		}
 	}
 
-	if strictRoot {
-		if err := r.revalidateLocked(); err != nil {
-			return nil, FileIdentity{}, err
-		}
-	} else {
-		if err := r.revalidateStableLocked(); err != nil {
-			return nil, FileIdentity{}, err
-		}
+	if err := r.revalidateRootLocked(strictRoot); err != nil {
+		return nil, FileIdentity{}, err
 	}
 	return data, beforeID, nil
 }
@@ -914,12 +821,12 @@ func (r *ConfinedRoot) OpenRegularFile(rel string) (*os.File, FileIdentity, erro
 	}
 	defer unix.Close(parentFD)
 
-	fd, err := openatNoEINTR(parentFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := OpenatNoEINTR(parentFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, FileIdentity{}, mapOpenError(err)
 	}
 	var opened unix.Stat_t
-	if err := fstatNoEINTR(fd, &opened); err != nil {
+	if err := FstatNoEINTR(fd, &opened); err != nil {
 		_ = unix.Close(fd)
 		return nil, FileIdentity{}, ErrIO
 	}
@@ -934,7 +841,7 @@ func (r *ConfinedRoot) OpenRegularFile(rel string) (*os.File, FileIdentity, erro
 	id := FileIdentityFromStat(&opened)
 	if r.mode == ConfineExternalSource {
 		var entry unix.Stat_t
-		if err := fstatatNoEINTR(parentFD, leaf, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if err := FstatatNoEINTR(parentFD, leaf, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			_ = unix.Close(fd)
 			return nil, FileIdentity{}, ErrIO
 		}
@@ -951,7 +858,7 @@ func (r *ConfinedRoot) OpenRegularFile(rel string) (*os.File, FileIdentity, erro
 		_ = unix.Close(fd)
 		return nil, FileIdentity{}, err
 	}
-	if err := r.revalidateStableLocked(); err != nil {
+	if err := r.revalidateRootLocked(false); err != nil {
 		_ = unix.Close(fd)
 		return nil, FileIdentity{}, err
 	}
@@ -1015,13 +922,13 @@ func (r *ConfinedRoot) OpenRangeReader(ctx context.Context, rel string, expect F
 	if !exists {
 		return nil, ErrIO
 	}
-	fd, err := openatNoEINTR(parentFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := OpenatNoEINTR(parentFD, leaf, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		_ = unix.Close(parentFD)
 		return nil, mapOpenError(err)
 	}
 	var before unix.Stat_t
-	if err := fstatNoEINTR(fd, &before); err != nil {
+	if err := FstatNoEINTR(fd, &before); err != nil {
 		_ = unix.Close(fd)
 		_ = unix.Close(parentFD)
 		return nil, ErrIO
@@ -1075,7 +982,7 @@ func (rr *ConfinedRangeReader) ReadRange(ctx context.Context, offset int64, maxB
 		want = remaining
 	}
 	buf := make([]byte, int(want))
-	n, err := preadNoEINTR(rr.fd, buf, offset)
+	n, err := PreadNoEINTR(rr.fd, buf, offset)
 	if err != nil {
 		return nil, false, ErrIO
 	}
@@ -1112,15 +1019,15 @@ func (rr *ConfinedRangeReader) Revalidate(ctx context.Context) error {
 	if err := rr.root.validateDirectoryChainLocked(ctx, rr.parents, rr.parentIDs); err != nil {
 		return err
 	}
-	return rr.root.revalidateLocked()
+	return rr.root.revalidateRootLocked(true)
 }
 
 func (rr *ConfinedRangeReader) checkOpenFile() error {
 	var after, entry unix.Stat_t
-	if err := fstatNoEINTR(rr.fd, &after); err != nil {
+	if err := FstatNoEINTR(rr.fd, &after); err != nil {
 		return ErrIO
 	}
-	if err := fstatatNoEINTR(rr.parentFD, rr.leaf, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := FstatatNoEINTR(rr.parentFD, rr.leaf, &entry, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return ErrIO
 	}
 	if err := rr.root.validateExternalEntry(&after); err != nil {
@@ -1251,12 +1158,12 @@ func (r *ConfinedRoot) ListDirectory(ctx context.Context, rel string, maxEntries
 	defer unix.Close(dirFD)
 
 	var beforeSt unix.Stat_t
-	if err := fstatNoEINTR(dirFD, &beforeSt); err != nil {
+	if err := FstatNoEINTR(dirFD, &beforeSt); err != nil {
 		return nil, ErrIO
 	}
 	beforeID := FileIdentityFromStat(&beforeSt)
 
-	names, err := readAllDirNames(ctx, dirFD, maxEntries+1, nil, "")
+	names, err := readAllDirNames(ctx, dirFD, maxEntries+1)
 	if err != nil {
 		return nil, err
 	}
@@ -1274,7 +1181,7 @@ func (r *ConfinedRoot) ListDirectory(ctx context.Context, rel string, maxEntries
 			return nil, ErrInvalidPath
 		}
 		var st unix.Stat_t
-		if err := fstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if err := FstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			return nil, ErrIO
 		}
 		if err := r.validateExternalEntry(&st); err != nil {
@@ -1340,7 +1247,7 @@ func (r *ConfinedRoot) ListDirectoryWindow(
 	defer unix.Close(dirFD)
 
 	var beforeSt unix.Stat_t
-	if err := fstatNoEINTR(dirFD, &beforeSt); err != nil {
+	if err := FstatNoEINTR(dirFD, &beforeSt); err != nil {
 		return nil, false, ErrIO
 	}
 	beforeID := FileIdentityFromStat(&beforeSt)
@@ -1356,7 +1263,7 @@ func (r *ConfinedRoot) ListDirectoryWindow(
 			return nil, false, err
 		}
 		var st unix.Stat_t
-		if err := fstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if err := FstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 			return nil, false, ErrIO
 		}
 		et := EntryUnsupported
@@ -1394,7 +1301,7 @@ func (r *ConfinedRoot) finishDirectoryListingLocked(
 				return err
 			}
 			var st unix.Stat_t
-			if err := fstatatNoEINTR(dirFD, entry.Name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+			if err := FstatatNoEINTR(dirFD, entry.Name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 				return ErrIO
 			}
 			if entry.Type != EntryUnsupported {
@@ -1408,7 +1315,7 @@ func (r *ConfinedRoot) finishDirectoryListingLocked(
 		}
 	}
 	var afterSt unix.Stat_t
-	if err := fstatNoEINTR(dirFD, &afterSt); err != nil {
+	if err := FstatNoEINTR(dirFD, &afterSt); err != nil {
 		return ErrIO
 	}
 	if !FileIdentityFromStat(&afterSt).SameStamp(beforeID) {
@@ -1420,7 +1327,7 @@ func (r *ConfinedRoot) finishDirectoryListingLocked(
 	if err := r.validateDirectoryChainLocked(ctx, components, parentIDs); err != nil {
 		return err
 	}
-	return r.revalidateLocked()
+	return r.revalidateRootLocked(true)
 }
 
 // PublishDirectoryNoReplace atomically renames a sibling private directory under r
@@ -1448,20 +1355,20 @@ func (r *ConfinedRoot) PublishDirectoryNoReplace(source *ConfinedRoot, destinati
 	if r.closed || source.closed {
 		return ErrClosed
 	}
-	if err := r.revalidateStableLocked(); err != nil {
+	if err := r.revalidateRootLocked(false); err != nil {
 		return err
 	}
-	if err := source.revalidateStableLocked(); err != nil {
+	if err := source.revalidateRootLocked(false); err != nil {
 		return err
 	}
-	if err := renameat2NoEINTR(r.fd, srcName, r.fd, destination, unix.RENAME_NOREPLACE); err != nil {
+	if err := Renameat2NoEINTR(r.fd, srcName, r.fd, destination, unix.RENAME_NOREPLACE); err != nil {
 		return ErrIO
 	}
-	if err := r.revalidateStableLocked(); err != nil {
+	if err := r.revalidateRootLocked(false); err != nil {
 		return err
 	}
 	var published unix.Stat_t
-	if err := fstatatNoEINTR(r.fd, destination, &published, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	if err := FstatatNoEINTR(r.fd, destination, &published, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return ErrIO
 	}
 	if !source.matchesRoot(&published) {
@@ -1475,11 +1382,11 @@ func (r *ConfinedRoot) openDirectoryChainIfExistsLocked(
 	components []string,
 ) (int, []FileIdentity, bool, error) {
 	if r.mode == ConfineExternalSource {
-		if err := r.revalidateStableLocked(); err != nil {
+		if err := r.revalidateRootLocked(false); err != nil {
 			return -1, nil, false, err
 		}
 	}
-	curFD, err := openatNoEINTR(r.fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	curFD, err := OpenatNoEINTR(r.fd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, nil, false, ErrIO
 	}
@@ -1489,7 +1396,7 @@ func (r *ConfinedRoot) openDirectoryChainIfExistsLocked(
 			_ = unix.Close(curFD)
 			return -1, nil, false, err
 		}
-		nextFD, err := openatNoEINTR(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		nextFD, err := OpenatNoEINTR(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
 				confirmErr := r.confirmMissingLocked(ctx, curFD, comp, components[:i], identities)
@@ -1504,7 +1411,7 @@ func (r *ConfinedRoot) openDirectoryChainIfExistsLocked(
 		}
 		_ = unix.Close(curFD)
 		var st unix.Stat_t
-		if err := fstatNoEINTR(nextFD, &st); err != nil {
+		if err := FstatNoEINTR(nextFD, &st); err != nil {
 			_ = unix.Close(nextFD)
 			return -1, nil, false, ErrIO
 		}
@@ -1526,14 +1433,14 @@ func (r *ConfinedRoot) confirmMissingLocked(
 	parentIDs []FileIdentity,
 ) error {
 	var st unix.Stat_t
-	err := fstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
+	err := FstatatNoEINTR(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW)
 	if !errors.Is(err, unix.ENOENT) {
 		return ErrChanged
 	}
 	if err := r.validateDirectoryChainLocked(ctx, parents, parentIDs); err != nil {
 		return err
 	}
-	if err := r.revalidateLocked(); err != nil {
+	if err := r.revalidateRootLocked(true); err != nil {
 		return err
 	}
 	return checkContext(ctx)
@@ -1555,13 +1462,13 @@ func (r *ConfinedRoot) validateDirectoryChainLocked(
 		if err := checkContext(ctx); err != nil {
 			return err
 		}
-		nextFD, err := openatNoEINTR(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		nextFD, err := OpenatNoEINTR(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
 			return mapOpenError(err)
 		}
 		opened = append(opened, nextFD)
 		var st unix.Stat_t
-		if err := fstatNoEINTR(nextFD, &st); err != nil {
+		if err := FstatNoEINTR(nextFD, &st); err != nil {
 			return ErrIO
 		}
 		if err := r.validateExternalEntry(&st); err != nil {
@@ -1578,18 +1485,51 @@ func (r *ConfinedRoot) validateDirectoryChainLocked(
 	return nil
 }
 
+// OpenNoSymlinkDir walks absPath from "/" to the target directory using
+// O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC with EINTR retry, returning the pinned
+// directory fd and its stat metadata. Open/stat errors return raw errno so
+// callers enforce their own ownership/mode policies and error sentinels.
+func OpenNoSymlinkDir(absPath string) (int, unix.Stat_t, error) {
+	components, err := ValidateLexicalAbsolutePath(absPath)
+	if err != nil {
+		return -1, unix.Stat_t{}, err
+	}
+	curFD, err := OpenNoEINTR("/", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return -1, unix.Stat_t{}, err
+	}
+	for _, comp := range components {
+		nextFD, err := OpenatNoEINTR(curFD, comp, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		_ = unix.Close(curFD)
+		if err != nil {
+			return -1, unix.Stat_t{}, err
+		}
+		curFD = nextFD
+	}
+	var st unix.Stat_t
+	if err := FstatNoEINTR(curFD, &st); err != nil {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, err
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		_ = unix.Close(curFD)
+		return -1, unix.Stat_t{}, unix.ENOTDIR
+	}
+	return curFD, st, nil
+}
+
 // OpenRegularNoFollow opens one regular file without following a final symlink
 // and without blocking on a FIFO.
 func OpenRegularNoFollow(path string) (*os.File, FileIdentity, error) {
 	if path == "" || strings.IndexByte(path, 0) >= 0 {
 		return nil, FileIdentity{}, ErrInvalidPath
 	}
-	fd, err := openNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := OpenNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, FileIdentity{}, mapOpenError(err)
 	}
 	var st unix.Stat_t
-	if err := fstatNoEINTR(fd, &st); err != nil {
+	if err := FstatNoEINTR(fd, &st); err != nil {
 		_ = unix.Close(fd)
 		return nil, FileIdentity{}, ErrIO
 	}
@@ -1598,6 +1538,54 @@ func OpenRegularNoFollow(path string) (*os.File, FileIdentity, error) {
 		return nil, FileIdentity{}, ErrUnsupportedType
 	}
 	return os.NewFile(uintptr(fd), path), FileIdentityFromStat(&st), nil
+}
+
+// ReadRegularNoFollowBounded opens path with O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC
+// (EINTR-safe), verifies via fstat that the fd is a regular file within
+// maxBytes, and reads at most maxBytes bytes. Open/stat/read errors preserve
+// raw errno wrapped in *os.PathError (preserving os.ErrNotExist and ELOOP);
+// non-regular files return ErrUnsupportedType and oversized files return
+// ErrLimitExceeded.
+func ReadRegularNoFollowBounded(path string, maxBytes int64) ([]byte, error) {
+	if maxBytes < 0 || maxBytes == math.MaxInt64 {
+		return nil, ErrArithmetic
+	}
+	fd, err := OpenNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer unix.Close(fd)
+
+	var st unix.Stat_t
+	if err := FstatNoEINTR(fd, &st); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, ErrUnsupportedType
+	}
+	if st.Size < 0 || st.Size > maxBytes {
+		return nil, &LimitExceededError{Kind: LimitSingleFile, Identity: FileIdentityFromStat(&st)}
+	}
+
+	capHint := int(st.Size)
+	if capHint > 64*1024 {
+		capHint = 64 * 1024
+	}
+	out := make([]byte, 0, capHint)
+	var buf [4096]byte
+	for {
+		n, readErr := ReadNoEINTR(fd, buf[:])
+		if readErr != nil {
+			return nil, &os.PathError{Op: "read", Path: path, Err: readErr}
+		}
+		if n == 0 {
+			return out, nil
+		}
+		if int64(len(out))+int64(n) > maxBytes {
+			return nil, &LimitExceededError{Kind: LimitSingleFile, Identity: FileIdentityFromStat(&st)}
+		}
+		out = append(out, buf[:n]...)
+	}
 }
 
 // ValidateStrictRelativePath checks that rel is a clean relative path with no empty
@@ -1702,8 +1690,8 @@ func mapOpenError(err error) error {
 	return ErrIO
 }
 
-func readAllDirNames(ctx context.Context, dirFD int, capNames int, include func(string) bool, after string) ([]string, error) {
-	scanFD, err := openatNoEINTR(dirFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+func readAllDirNames(ctx context.Context, dirFD int, capNames int) ([]string, error) {
+	scanFD, err := OpenatNoEINTR(dirFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, ErrIO
 	}
@@ -1718,12 +1706,6 @@ func readAllDirNames(ctx context.Context, dirFD int, capNames int, include func(
 		batch, err := f.Readdirnames(256)
 		for _, name := range batch {
 			if name == "." || name == ".." {
-				continue
-			}
-			if include != nil && !include(name) {
-				continue
-			}
-			if after != "" && name <= after {
 				continue
 			}
 			out = append(out, name)
@@ -1747,7 +1729,7 @@ func readWindowDirNames(
 	maxWindow int,
 	include func(string) bool,
 ) ([]string, bool, error) {
-	scanFD, err := openatNoEINTR(dirFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	scanFD, err := OpenatNoEINTR(dirFD, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, false, ErrIO
 	}
@@ -1807,9 +1789,10 @@ func readWindowDirNames(
 	}
 }
 
-// EINTR-safe Unix syscall wrappers shared across internal/security.
+// EINTR-safe Unix syscall wrappers exported for confinement callers.
 
-func openNoEINTR(path string, flags int, mode uint32) (int, error) {
+// OpenNoEINTR calls unix.Open retrying on EINTR.
+func OpenNoEINTR(path string, flags int, mode uint32) (int, error) {
 	for {
 		fd, err := unix.Open(path, flags, mode)
 		if !errors.Is(err, unix.EINTR) {
@@ -1818,7 +1801,8 @@ func openNoEINTR(path string, flags int, mode uint32) (int, error) {
 	}
 }
 
-func openatNoEINTR(dirFD int, path string, flags int, mode uint32) (int, error) {
+// OpenatNoEINTR calls unix.Openat retrying on EINTR.
+func OpenatNoEINTR(dirFD int, path string, flags int, mode uint32) (int, error) {
 	for {
 		fd, err := unix.Openat(dirFD, path, flags, mode)
 		if !errors.Is(err, unix.EINTR) {
@@ -1827,7 +1811,8 @@ func openatNoEINTR(dirFD int, path string, flags int, mode uint32) (int, error) 
 	}
 }
 
-func fstatNoEINTR(fd int, st *unix.Stat_t) error {
+// FstatNoEINTR calls unix.Fstat retrying on EINTR.
+func FstatNoEINTR(fd int, st *unix.Stat_t) error {
 	for {
 		err := unix.Fstat(fd, st)
 		if !errors.Is(err, unix.EINTR) {
@@ -1836,7 +1821,8 @@ func fstatNoEINTR(fd int, st *unix.Stat_t) error {
 	}
 }
 
-func fstatatNoEINTR(dirFD int, path string, st *unix.Stat_t, flags int) error {
+// FstatatNoEINTR calls unix.Fstatat retrying on EINTR.
+func FstatatNoEINTR(dirFD int, path string, st *unix.Stat_t, flags int) error {
 	for {
 		err := unix.Fstatat(dirFD, path, st, flags)
 		if !errors.Is(err, unix.EINTR) {
@@ -1845,11 +1831,13 @@ func fstatatNoEINTR(dirFD int, path string, st *unix.Stat_t, flags int) error {
 	}
 }
 
-func lstatNoEINTR(path string, st *unix.Stat_t) error {
-	return fstatatNoEINTR(unix.AT_FDCWD, path, st, unix.AT_SYMLINK_NOFOLLOW)
+// LstatNoEINTR calls FstatatNoEINTR with AT_FDCWD and AT_SYMLINK_NOFOLLOW.
+func LstatNoEINTR(path string, st *unix.Stat_t) error {
+	return FstatatNoEINTR(unix.AT_FDCWD, path, st, unix.AT_SYMLINK_NOFOLLOW)
 }
 
-func readNoEINTR(fd int, buf []byte) (int, error) {
+// ReadNoEINTR calls unix.Read retrying on EINTR.
+func ReadNoEINTR(fd int, buf []byte) (int, error) {
 	for {
 		n, err := unix.Read(fd, buf)
 		if !errors.Is(err, unix.EINTR) {
@@ -1858,7 +1846,8 @@ func readNoEINTR(fd int, buf []byte) (int, error) {
 	}
 }
 
-func preadNoEINTR(fd int, buf []byte, offset int64) (int, error) {
+// PreadNoEINTR calls unix.Pread retrying on EINTR.
+func PreadNoEINTR(fd int, buf []byte, offset int64) (int, error) {
 	for {
 		n, err := unix.Pread(fd, buf, offset)
 		if !errors.Is(err, unix.EINTR) {
@@ -1867,7 +1856,8 @@ func preadNoEINTR(fd int, buf []byte, offset int64) (int, error) {
 	}
 }
 
-func writeAllFD(fd int, buf []byte) error {
+// WriteAllFD writes the entire buffer to fd retrying on EINTR and short writes.
+func WriteAllFD(fd int, buf []byte) error {
 	for len(buf) > 0 {
 		n, err := unix.Write(fd, buf)
 		if errors.Is(err, unix.EINTR) {
@@ -1881,7 +1871,8 @@ func writeAllFD(fd int, buf []byte) error {
 	return nil
 }
 
-func fsyncFD(fd int) error {
+// FsyncFD calls unix.Fsync retrying on EINTR.
+func FsyncFD(fd int) error {
 	for {
 		err := unix.Fsync(fd)
 		if !errors.Is(err, unix.EINTR) {
@@ -1890,7 +1881,22 @@ func fsyncFD(fd int) error {
 	}
 }
 
-func fchmodNoEINTR(fd int, mode uint32) error {
+// FsyncDir opens path without following symlinks and fsyncs its directory fd.
+func FsyncDir(path string) error {
+	fd, err := OpenNoEINTR(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	syncErr := FsyncFD(fd)
+	closeErr := unix.Close(fd)
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
+}
+
+// FchmodNoEINTR calls unix.Fchmod retrying on EINTR.
+func FchmodNoEINTR(fd int, mode uint32) error {
 	for {
 		err := unix.Fchmod(fd, mode)
 		if !errors.Is(err, unix.EINTR) {
@@ -1899,7 +1905,8 @@ func fchmodNoEINTR(fd int, mode uint32) error {
 	}
 }
 
-func renameatNoEINTR(oldDirFD int, oldPath string, newDirFD int, newPath string) error {
+// RenameatNoEINTR calls unix.Renameat retrying on EINTR.
+func RenameatNoEINTR(oldDirFD int, oldPath string, newDirFD int, newPath string) error {
 	for {
 		err := unix.Renameat(oldDirFD, oldPath, newDirFD, newPath)
 		if !errors.Is(err, unix.EINTR) {
@@ -1908,7 +1915,8 @@ func renameatNoEINTR(oldDirFD int, oldPath string, newDirFD int, newPath string)
 	}
 }
 
-func renameat2NoEINTR(oldDirFD int, oldPath string, newDirFD int, newPath string, flags uint) error {
+// Renameat2NoEINTR calls unix.Renameat2 retrying on EINTR.
+func Renameat2NoEINTR(oldDirFD int, oldPath string, newDirFD int, newPath string, flags uint) error {
 	for {
 		err := unix.Renameat2(oldDirFD, oldPath, newDirFD, newPath, flags)
 		if !errors.Is(err, unix.EINTR) {
