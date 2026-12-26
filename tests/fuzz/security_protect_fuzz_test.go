@@ -13,14 +13,13 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"evertrace/internal/adapter/agy"
-	"evertrace/internal/security"
+	"evertrace/core/security"
+	"evertrace/hosts/adapter/agy"
 )
 
 func FuzzSecurityProtect(f *testing.F) {
 	key, keyHex := mustTestDeviceKey(f)
 
-	// Set up a single read-only ConfinedRoot fixture in TempDir with an outside canary file and symlink traps.
 	tmpBase := f.TempDir()
 	const outsideCanary = "OUTSIDE_CONFINED_CANARY_DO_NOT_LEAK"
 	outsideFile := filepath.Join(tmpBase, "outside.txt")
@@ -48,7 +47,6 @@ func FuzzSecurityProtect(f *testing.F) {
 		_ = confined.Close()
 	})
 
-	// Seed from capture/s04 and parity/fts5_cjk_and_protect_golden.json fixtures.
 	for _, s := range loadS04Inputs(f) {
 		f.Add([]byte(s), "allowed.txt", 16)
 	}
@@ -60,7 +58,6 @@ func FuzzSecurityProtect(f *testing.F) {
 		f.Add([]byte(title), "dir-link/outside.txt", 32)
 	}
 
-	// Hostile & boundary seeds.
 	bs40k := repeatBackslashes(40000)
 	seeds := []struct {
 		raw   []byte
@@ -93,7 +90,6 @@ func FuzzSecurityProtect(f *testing.F) {
 	ctx := context.Background()
 
 	f.Fuzz(func(t *testing.T, raw []byte, pathInput string, previewLimit int) {
-		// 1. Protect with and without DeviceKey.
 		res := security.Protect(raw, key)
 		resNoKey := security.Protect(raw, nil)
 
@@ -113,7 +109,6 @@ func FuzzSecurityProtect(f *testing.F) {
 			t.Fatalf("VerifyRedactionIntegrity failed: %v", err)
 		}
 
-		// Span ordering, bounds, non-overlap, and mode invariants.
 		prevEnd := 0
 		for i, sp := range res.Spans {
 			if sp.Start < 0 || sp.End <= sp.Start || sp.End > len(raw) {
@@ -137,15 +132,12 @@ func FuzzSecurityProtect(f *testing.F) {
 			}
 		}
 
-		// Metadata formatters must never leak key material.
 		for _, meta := range []string{res.String(), res.GoString()} {
 			if strings.Contains(meta, keyHex) {
 				t.Fatalf("ProtectResult leaked key hex")
 			}
 		}
 
-		// 2. TruncatePreviewSafe and BuildProtectedPresentation MUST never panic,
-		//    never split UTF-8, and NEVER bisect [REDACTED].
 		if utf8.Valid(res.Protected) {
 			protStr := string(res.Protected)
 			checkTruncate := func(limit int) {
@@ -182,7 +174,6 @@ func FuzzSecurityProtect(f *testing.F) {
 			}
 
 			checkTruncate(previewLimit)
-			// Actively torture-test cut points inside the first and last [REDACTED] occurrences.
 			if idx := strings.Index(protStr, security.RedactionToken); idx >= 0 {
 				checkTruncate(idx + 1)
 				checkTruncate(idx + 5)
@@ -200,7 +191,6 @@ func FuzzSecurityProtect(f *testing.F) {
 			}
 		}
 
-		// 3. SanitizeMetadataTitle invariants.
 		title := security.SanitizeMetadataTitle(string(raw))
 		if !utf8.ValidString(title) {
 			t.Fatalf("SanitizeMetadataTitle returned invalid UTF-8")
@@ -222,7 +212,6 @@ func FuzzSecurityProtect(f *testing.F) {
 			}
 		}
 
-		// 4. Surface sanitizers (Pi + AGY).
 		_ = security.NormalizeAGYUserInput(string(raw))
 		surfLimit := previewLimit
 		if surfLimit > security.MaxEvidenceSurfaceBytes {
@@ -242,7 +231,6 @@ func FuzzSecurityProtect(f *testing.F) {
 			}
 		}
 
-		// 5. ConfinedRoot path validation & confinement invariants.
 		checkConfinedPath := func(p string) {
 			relParts, relErr := security.ValidateStrictRelativePath(p)
 			if relErr == nil {

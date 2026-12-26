@@ -7,7 +7,7 @@ GOCACHE     ?= $(HOME)/.cache/go-build
 export GOTOOLCHAIN GOPATH GOMODCACHE GOCACHE
 
 BUILD_ID    ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo dev)
-LDFLAGS     := -s -w -X evertrace/internal/buildinfo.BuildID=$(BUILD_ID)
+LDFLAGS     := -s -w -X evertrace/core/buildinfo.BuildID=$(BUILD_ID)
 BIN_DIR     ?= bin
 
 .PHONY: build test test-race vet check-deps
@@ -31,11 +31,11 @@ vet:
 check-deps:
 	@set -eu; \
 	forbid_sql='^(github\.com/ncruces/go-sqlite3|modernc\.org/sqlite|github\.com/mattn/go-sqlite3)(/|$$)|^database/sql$$|(^|/)[^/]*sqlite[^/]*(/|$$)'; \
-	forbid_net_int='^(net/http|evertrace/internal/(store|sqliteutil|adapter|vector|llm|web))(/|$$)'; \
+	forbid_net_int='^(net/http|evertrace/(storage|hosts|memory|app))(/|$$)'; \
 	forbidden="$$forbid_sql|$$forbid_net_int"; \
 	failed=0; \
 	checked=0; \
-	for target in cmd/evertrace-hook cmd/evertrace-mcp internal/hostwire; do \
+	for target in cmd/evertrace-hook cmd/evertrace-mcp edge; do \
 		if [ ! -d "$$target" ] || ! find "$$target" -name '*.go' ! -name '*_test.go' | grep -q .; then \
 			echo "check-deps: skipping $$target (no non-test Go packages yet)"; \
 			continue; \

@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/internal/buildinfo"
-	"evertrace/internal/hostwire"
-	"evertrace/internal/testkit"
+	"evertrace/core/buildinfo"
+	"evertrace/edge/wire"
+	"evertrace/tests/testkit"
 )
 
 var depBoundForbiddenRe = regexp.MustCompile(
@@ -27,7 +27,7 @@ var depBoundForbiddenRe = regexp.MustCompile(
 		`|^database/sql$` +
 		`|(^|/)[^/]*sqlite[^/]*(/|$)` +
 		`|^net/http(/|$)` +
-		`|^evertrace/internal/(store|sqliteutil|adapter|vector|llm|web)(/|$)`,
+		`|^evertrace/(storage|hosts|memory|app)(/|$)`,
 )
 
 func depBoundStaticGoEnv() []string {
@@ -91,11 +91,12 @@ func depBoundAssertNoForbiddenDeps(t *testing.T, pkgPattern string) {
 
 func TestHookZeroDBDependency(t *testing.T) {
 	depBoundAssertNoForbiddenDeps(t, "./cmd/evertrace-hook")
-	depBoundAssertNoForbiddenDeps(t, "./internal/hostwire/...")
+	depBoundAssertNoForbiddenDeps(t, "./edge/...")
 }
 
 func TestMcpZeroDBDependency(t *testing.T) {
 	depBoundAssertNoForbiddenDeps(t, "./cmd/evertrace-mcp")
+	depBoundAssertNoForbiddenDeps(t, "./edge/mcpstdio/...")
 }
 
 func TestAllFourStaticELFBinaries(t *testing.T) {
@@ -124,7 +125,6 @@ func TestAllFourStaticELFBinaries(t *testing.T) {
 				t.Fatalf("static build ./cmd/%s failed: %v\n%s", name, err, string(out))
 			}
 
-			// 1. Regular non-symlink executable file (T-40).
 			st, err := os.Lstat(binPath)
 			if err != nil {
 				t.Fatalf("lstat %s: %v", binPath, err)
@@ -139,7 +139,6 @@ func TestAllFourStaticELFBinaries(t *testing.T) {
 				t.Fatalf("%s is not executable, mode=%o", binPath, st.Mode().Perm())
 			}
 
-			// 2. ELF header magic.
 			f, err := os.Open(binPath)
 			if err != nil {
 				t.Fatalf("open %s: %v", binPath, err)
@@ -151,7 +150,6 @@ func TestAllFourStaticELFBinaries(t *testing.T) {
 				t.Fatalf("%s is not an ELF binary: magic=%x err=%v", binPath, magic, readErr)
 			}
 
-			// 3. `file` confirms static stripped ELF.
 			if fileExe, lookErr := exec.LookPath("file"); lookErr == nil {
 				fileOut, err := exec.Command(fileExe, "-b", binPath).CombinedOutput()
 				if err != nil {
@@ -166,7 +164,6 @@ func TestAllFourStaticELFBinaries(t *testing.T) {
 				t.Logf("%s: size=%d bytes (%.2f MiB)", name, st.Size(), float64(st.Size())/(1024*1024))
 			}
 
-			// 4. `ldd` confirms not a dynamic executable.
 			if lddExe, lookErr := exec.LookPath("ldd"); lookErr == nil {
 				lddOut, _ := exec.Command(lddExe, binPath).CombinedOutput()
 				lddText := strings.TrimSpace(string(lddOut))
@@ -175,7 +172,6 @@ func TestAllFourStaticELFBinaries(t *testing.T) {
 				}
 			}
 
-			// 5. `--version` succeeds cleanly with zero stderr noise.
 			verCmd := exec.Command(binPath, "--version")
 			verCmd.Env = []string{}
 			var stdout, stderr bytes.Buffer
@@ -201,10 +197,9 @@ func TestHookColdStartLatencyP95Under5ms(t *testing.T) {
 	env := testkit.NewEnv(t)
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
 		Generation:   1,
-		RecoveryGate: hostwire.RecoveryGateDisabled,
+		RecoveryGate: wire.RecoveryGateDisabled,
 	})
 
-	// Realistic non-EverTrace Codex PreToolUse payload (fast-path 0-IPC exit).
 	payload, err := json.Marshal(map[string]any{
 		"cwd":             env.Root,
 		"hook_event_name": "PreToolUse",
@@ -226,7 +221,6 @@ func TestHookColdStartLatencyP95Under5ms(t *testing.T) {
 		SnapshotPath: env.SnapshotPath,
 	}
 
-	// Warm up page cache with 2 runs before measuring 50 cold-start invocations.
 	for i := 0; i < 2; i++ {
 		res := harness.Invoke(context.Background(), payload)
 		if res.Err != nil || res.ExitCode != 0 || res.Stdout != "" || res.Stderr != "" {

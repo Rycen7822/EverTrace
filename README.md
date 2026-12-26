@@ -8,11 +8,9 @@ EverTrace retains permitted activity as traceable evidence, produces background 
 
 **Status: source-build preview for controlled local trials, not a fully validated turnkey release.** The local implementation has automated test coverage; compatibility with your actual host and the quality of your chosen model must still be checked.
 
-The current source uses embedded SQLite (with FTS5 lexical search) for the authoritative journal and current/runtime/relation/search projections, optional lazy embedded Zvec for vector search, and CAS for protected payloads.
+The current source is a pure-Go (`CGO_ENABLED=0`) implementation using embedded SQLite (`evertrace.sqlite` with FTS5 lexical search, in-process SQ8 quantized vector search, and unified vitality/recovery tables) with a single daemon writer and an embedded local WebUI served on demand by `evertraced` / `evertrace --web`.
 
 Use the four-program package below and the guarded maintenance commands; do not manually edit live database files.
-
-This describes the code, not completed real-data migration or release qualification.
 
 ## What it does
 
@@ -37,70 +35,62 @@ The guides are bilingual; command blocks are shared between Chinese and English 
 | [Operations and privacy](docs/operations.md) | Data handling, backup, restore, upgrade, uninstall |
 | [Troubleshooting](docs/troubleshooting.md) | Missing memory, disabled gates, service and build failures |
 | [Architecture and limitations](docs/architecture.md) | Component responsibilities and actual capability boundaries |
-| [Development](docs/development.md) | Resource-conscious builds, checks and contribution guidance |
+| [Development](docs/development.md) | Builds, boundary checks, testing and contribution guidance |
 
 ## Quick start
 
-The current implementation targets Linux, including suitable WSL2 Linux environments. Use the exact Rust toolchain **1.97.1**. Native build prerequisites and systemd caveats are in [Getting started](docs/getting-started.md).
+The current implementation targets Linux, including suitable WSL2 Linux environments. Native build prerequisites and systemd caveats are in [Getting started](docs/getting-started.md).
 
-From the repository root:
+From the repository root (Go 1.27+):
 
 ```sh
-CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo +1.97.1 build --locked -p evertrace-cli -p evertraced -p evertrace-hook
-./target/debug/evertrace --help
-./target/debug/evertrace --config docs/examples/evertrace.local.toml --config-check
+make build
+./bin/evertrace --help
+./bin/evertrace --config docs/examples/evertrace.local.toml --config-check
 ```
 
-Copy the [LLM-off trial configuration](docs/examples/evertrace.local.toml) to your own configuration directory before starting a daemon. Do not overwrite an existing configuration. That example uses a separate `evertrace-trial` data directory.
+Copy the [LLM-off trial configuration](docs/examples/evertrace.local.toml) to your own configuration directory before starting a daemon. Do not overwrite an existing configuration. That example uses a separate trial data directory.
 
 ```sh
 umask 077
 mkdir -p "$HOME/.evertrace"
 cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
-./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --config-show
+./bin/evertrace --config "$HOME/.evertrace/config.toml" --config-show
 ```
 
 Check that LLM processing is disabled; an existing file was not replaced. Then start the daemon:
 
 ```sh
-./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --daemon
+./bin/evertrace --config "$HOME/.evertrace/config.toml" --daemon
 ```
 
-In a second terminal, run `./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --doctor` or `--web`.
+In a second terminal, run `./bin/evertrace --config "$HOME/.evertrace/config.toml" --doctor` or `./bin/evertrace --config "$HOME/.evertrace/config.toml" --web`.
 
-The legacy TUI and embedded Rust Web page layer have been retired. `--web` starts the independent Python management application when its matching optional component has been explicitly assembled, while Rust retains the authoritative backend and single writer.
-
-Follow the [host setup and first-memory walkthrough](docs/getting-started.md) for the retained core workflow.
+Follow the [host setup and first-memory walkthrough](docs/getting-started.md) for the full workflow.
 
 ### Web architecture
 
-Web uses an independent optional Python management application and service component, not embedded Rust HTTP or page assets. Rust retains the business backend and single writer.
-
-Templates/static assets and Python Web edits do not require Cargo; only explicit `--web` starts Python, and opening Web never installs dependencies.
-
-Without Web, core CLI/MCP/daemon do not preload Web resources or start its worker/sessions/pollers, and work with the Web component absent.
-
-See [development assembly](docs/development.md#独立-web-工程迁移中--independent-web-component-migration) for the explicit optional-component build.
+The local WebUI is built into `evertraced` using Go `net/http` and `embed.FS` templates/static assets (`app/web`), with no separate Python runtime or external web package to assemble. The HTTP listener is **lease-gated**: it only binds loopback on demand when `evertrace --web` acquires a lease, and automatically closes the port when `--web` exits.
 
 ### Installation package
 
-The Rust core build above produces four executables in `target/debug/` (not a completed optional Python Web package):
+`make build` produces four zero-CGO statically linked ELF executables in `bin/`:
 
 | Program | Purpose |
 |---|---|
-| `evertrace` | General CLI, diagnostics, administration and `--web` launcher; also provides the `--mcp` mode. |
-| `evertrace-mcp` | Dedicated stdio MCP transport used by new managed host wiring; accepts the `--mcp` mode only. |
-| `evertraced` | Daemon and sole runtime writer. |
-| `evertrace-hook` | Synchronous host capture entry point. |
+| `evertrace` | General CLI, diagnostics, administration, `--migrate-v2`, and `--web` launcher; also provides `--mcp`. |
+| `evertrace-mcp` | Dedicated zero-DB stdio MCP transport used by managed host wiring; accepts `--mcp` only. |
+| `evertraced` | Daemon, sole SQLite writer, background pipeline scheduler, and on-demand WebUI host. |
+| `evertrace-hook` | Synchronous, zero-DB host capture and recovery-barrier entry point. |
 
-Keep **all four** from the same build in the same directory; current installation and candidate-package checks require every executable. The thin transport is not a general CLI; use `evertrace --help` for command help. Do not substitute executables in managed host wiring by hand.
+Keep **all four** from the same build in the same directory; installation and candidate-package checks require every executable. The thin transports (`evertrace-mcp`, `evertrace-hook`) are isolated from SQLite and `net/http` (enforced by `make check-deps`).
 
-For a **first installation only**, use a stable user-owned directory that is not already an installed package; include the fourth executable omitted by older three-program copy examples:
+For a **first installation only**, use a stable user-owned directory that is not already an installed package:
 
 ```sh
 mkdir -p "$HOME/.evertrace/bin"
-install -m 755 target/debug/evertrace target/debug/evertrace-mcp \
-  target/debug/evertraced target/debug/evertrace-hook "$HOME/.evertrace/bin/"
+install -m 755 bin/evertrace bin/evertrace-mcp \
+  bin/evertraced bin/evertrace-hook "$HOME/.evertrace/bin/"
 ```
 
 This only copies programs; it does not configure the host or start a service.
@@ -129,10 +119,16 @@ Use a non-sensitive test project first. Do not treat recovery bundles as your on
 
 ## Development and repository layout
 
-`crates/` contains the Rust workspace; `config/` contains the full configuration example; `packaging/` contains managed integration templates; `fixtures/` contains test inputs; `docs/` contains public user and contributor guides.
+- `cmd/` — thin entrypoints for the four executables (`evertrace`, `evertraced`, `evertrace-mcp`, `evertrace-hook`).
+- `core/` — zero-external-layer foundations (`buildinfo`, `canonical`, `codec`, `config`, `model`, `security`).
+- `edge/` — zero-DB, zero-HTTP thin edge (`jsonscan`, `semver`, `shelllex`, `wire/{agy,codex,pi}`, `ipc`, `hook`, `mcpstdio`).
+- `storage/` — SQLite wrapper, single-writer store, SQ8 vector index, and offline migrator (`sqlite`, `store`, `vector`, `migrate`).
+- `hosts/` — host adapters, Git identity/trust, ingestion, importing, and recovery barrier (`repo`, `adapter/{agy,codex,pi}`, `ingest`, `importer`, `recovery`).
+- `memory/` — LLM client, 5-stage derivation pipeline, forgetting, procedures, recall, and hybrid search (`llm`, `pipeline/{segment,synthesis,extract,distill,dream,textguard}`, `forgetting`, `procedure`, `recall`, `search`).
+- `app/` — application services, daemon, embedded WebUI, and CLI (`governance`, `ops`, `mcp`, `scheduler`, `web`, `daemon`, `cli`).
+- `tests/` — shared `testkit` harness plus smoke, e2e, fuzz, integration, and stress suites.
+- `config/` — full configuration example; `packaging/` — managed integration templates; `fixtures/` — test inputs & golden parity vectors; `docs/` — public user and contributor guides.
 
-Local design archives under `docs/baseline/`, orchestration records under `.work/`, and agent instruction/state files are intentionally ignored. They are not prerequisites for following these public guides. Do not force-add private notes, model credentials or runtime data.
+Local design archives under `docs/baseline/`, orchestration records under `.work/`, and agent instruction/state files are intentionally ignored. Do not force-add private notes, model credentials or runtime data.
 
-See [Development](docs/development.md) for checks and resource limits. Report reproducible failures with the commit, platform, command and sanitized error; never attach raw session archives or credentials.
-
-The workspace package metadata declares `Apache-2.0`; see [Cargo.toml](Cargo.toml). Dependency and externally collected content rights remain separate.
+See [Development](docs/development.md) for build/test commands and boundary checks. Report reproducible failures with the commit, platform, command and sanitized error; never attach raw session archives or credentials.

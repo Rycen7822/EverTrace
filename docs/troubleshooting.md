@@ -23,7 +23,7 @@ Effective-config output reads disk; doctor health/current diagnostics come from 
 
 | 现象 / Symptom | 检查与处理 / Check and action |
 |---|---|
-| `evertrace: command not found` | 构建后用 `./target/debug/evertrace`，或使用已安装的绝对路径；编译不会自动添加 PATH。 / Use the built relative path or installed absolute path; building does not install into PATH. |
+| `evertrace: command not found` | 构建后用 `./bin/evertrace`，或使用已安装的绝对路径；编译不会自动添加 PATH。 / Use the built relative path or installed absolute path; building does not install into PATH. |
 | 配置不存在 / Missing config | 核对 `--config`、`EVERTRACE_CONFIG`、`$HOME/.evertrace/config.toml`；默认不使用 XDG。CLI 的 `--config` 放在子命令前。 / Check precedence, HOME and argument order; the default does not use XDG. |
 | `configuration invalid` | 检查 `config_version=1`、未知字段、单位、范围和字段关系；不要删除校验或改依赖。 / Check version, fields, units, ranges and relationships; do not weaken validation. |
 | daemon unavailable / socket 失败 | 核对同一配置/data_dir、服务状态和运行用户；先看日志，不删 socket/lock。 / Check config/data root, service and user; inspect logs before touching socket/lock. |
@@ -44,25 +44,25 @@ Effective-config output reads disk; doctor health/current diagnostics come from 
 
 ## 编译、内存与磁盘 / Builds, RAM and disk
 
-离线或定制构建若需指定本地 `libzvec_c_api.so`，设置 `ZVEC_LIB_DIR` 并配合 `ZVEC_AUTO_BUILD=0`；不要借此随意升级 `Cargo.lock`。编译器/linker 被 kill 或 WSL 崩溃时，先看系统 OOM 记录和可用资源，再用单 job、禁用 incremental 和串行测试。不能把“再试一次”当成资源修复。
+纯 Go 零-CGO 构建通常仅需数秒；若跑全量 `-race` 测试内存紧张，可降低并发（如 `go test -p 2 -race`）。
 
-For offline or custom builds supplying a local `libzvec_c_api.so`, set `ZVEC_LIB_DIR` with `ZVEC_AUTO_BUILD=0`; do not update `Cargo.lock` as a workaround. If compilation/linking is killed or WSL crashes, inspect OOM/resource evidence first, then use one build job, no incremental compilation and serial tests. A retry alone is not a resource fix.
+Pure-Go zero-CGO builds typically finish in seconds; on memory-constrained machines lower test parallelism (for example `go test -p 2 -race`).
 
 ```sh
 free -h
 df -h .
-du -sh target
+du -sh "$(go env GOCACHE)"
 ```
 
-`du` 对大 target 也需要时间。不要运行第二个 Cargo 来“加速”第一个，不创建多份大型 target/数据备份；清理前检查安装服务是否引用待删二进制。具体命令见[开发指南](development.md)。数据根损坏时不要用 `cargo clean` 或手工删除 `store/` 元数据试图修数据库。
+清理 Go 构建缓存可使用 `go clean -cache -testcache`；数据根损坏时不要手工删除 `store/` 元数据试图修数据库。
 
-Even `du` can take time on a large target. Do not run a second Cargo to accelerate the first or duplicate large targets/backups. Check installed binary references before cleanup. See [Development](development.md). Neither `cargo clean` nor deleting store metadata files repairs a damaged database.
+Use `go clean -cache -testcache` to clear compiler caches; never delete `store/` metadata files to repair a damaged database.
 
 ## 如何提交问题 / Reporting an issue
 
-提供：Git commit、系统/WSL 情况、Rust 版本（构建问题）、精确命令、退出码、脱敏错误、是否使用用户服务、问题发生在哪个阶段。模型问题可提供 provider 类型和 model 名，不提供 key。注明来自真实环境还是测试环境。
+提供：Git commit、系统/WSL 情况、Go 版本（构建问题）、精确命令、退出码、脱敏错误、是否使用用户服务、问题发生在哪个阶段。模型问题可提供 provider 类型和 model 名，不提供 key。注明来自真实环境还是测试环境。
 
-Include the commit, OS/WSL, Rust version for builds, exact command, exit code, sanitized error, service mode and failing stage. For model issues include provider type/model name, never the key. Distinguish real use from tests.
+Include the commit, OS/WSL, Go version for builds, exact command, exit code, sanitized error, service mode and failing stage. For model issues include provider type/model name, never the key. Distinguish real use from tests.
 
 不要上传 `.work/`、原始 session/transcript、CAS、数据库、完整备份、凭据环境或未经检查的 exports。若一条错误中的路径/正文敏感，先脱敏；不要为了复现自动开启真实 canary、扩大模型预算或放宽信任。
 

@@ -12,14 +12,13 @@ import (
 	"path/filepath"
 	"strings"
 
-	"evertrace/internal/buildinfo"
-	"evertrace/internal/cli"
-	"evertrace/internal/migrate"
+	"evertrace/app/cli"
+	"evertrace/core/buildinfo"
+	"evertrace/storage/migrate"
 )
 
 func main() {
-	// Keep stdout strictly free of background library logs across all CLI modes
-	// (especially --mcp JSON-RPC stdio and JSON-emitting operational commands).
+
 	log.SetOutput(io.Discard)
 	slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 
@@ -30,11 +29,6 @@ func run(ctx context.Context, args []string, deps cli.Deps) int {
 	return cli.Run(ctx, args, deps)
 }
 
-// newProductionDeps wires all real EverTrace v2 CLI dependencies:
-//   - MigrateRunner -> internal/migrate (read-only Rust v4-v8 -> Go v2)
-//   - Built-in internal/cli modes -> online+offline export, MCP stdio with
-//     SIGPIPE->EPIPE safety, all 3 host adapters (codex, pi, agy), store,
-//     config, ipc, hostwire, systemd, companion version probe, buildinfo.Version
 func newProductionDeps(stdin io.Reader, stdout, stderr io.Writer) cli.Deps {
 	return newProductionDepsWithEnv(stdin, stdout, stderr, buildinfo.Version, os.LookupEnv)
 }

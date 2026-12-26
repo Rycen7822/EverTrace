@@ -8,6 +8,8 @@ EverTrace 将获准采集的活动保存为可追溯的证据，在后台生成�
 
 **当前状态：适合受控本地试用的源码预览版，不是已经完成真实环境验证的开箱即用正式版。** 本地实现已有自动化测试，但你的实际宿主兼容性和所选模型的记忆质量仍需试用确认。
 
+当前实现为纯 Go（`CGO_ENABLED=0`）架构：嵌入式 SQLite（`evertrace.sqlite` 统一承载权威状态、FTS5 词法检索、SQ8 量化向量与活力/恢复表），单 daemon 写者，并通过内嵌的 Go `net/http`（按 `--web` 租约按需监听本机端口）提供本机 WebUI，无需独立 Python 运行时或外部 Web 装配。
+
 ## 能做什么
 
 - 采集受支持的宿主事件，导入获准读取的会话记录，保存在本地。
@@ -31,44 +33,51 @@ EverTrace 将获准采集的活动保存为可追溯的证据，在后台生成�
 | [运维与隐私](docs/operations.md) | 数据处理、备份、恢复、升级、卸载 |
 | [故障排查](docs/troubleshooting.md) | 没有记忆、能力关闭、服务和编译错误 |
 | [架构与能力边界](docs/architecture.md) | 模块职责、证据含义与未交付能力 |
-| [开发指南](docs/development.md) | 资源可控的编译、验证和贡献方式 |
+| [开发指南](docs/development.md) | 构建、依赖边界校验、测试与贡献方式 |
 
 ## 快速开始
 
-当前实现以 Linux 为目标，也可在满足条件的 WSL2 Linux 环境中试用。精确 Rust 工具链为 **1.97.1**。原生编译依赖和 systemd 注意事项见[安装指南](docs/getting-started.md)。
+当前实现以 Linux 为目标，也可在满足条件的 WSL2 Linux 环境中试用。环境要求和 systemd 注意事项见[安装指南](docs/getting-started.md)。
 
-在仓库根目录执行：
+在仓库根目录执行（Go 1.27+）：
 
 ```sh
-CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo +1.97.1 build --locked -p evertrace-cli -p evertraced -p evertrace-hook
-./target/debug/evertrace --help
-./target/debug/evertrace --config docs/examples/evertrace.local.toml --config-check
+make build
+./bin/evertrace --help
+./bin/evertrace --config docs/examples/evertrace.local.toml --config-check
 ```
 
-将 [LLM 关闭版试用配置](docs/examples/evertrace.local.toml) 复制到自己的配置目录，再启动 daemon。不要覆盖已有配置；该示例使用独立的 `evertrace-trial` 数据目录。
+将 [LLM 关闭版试用配置](docs/examples/evertrace.local.toml) 复制到自己的配置目录，再启动 daemon。不要覆盖已有配置；该示例使用独立的试用数据目录。
 
 ```sh
 umask 077
 mkdir -p "$HOME/.evertrace"
 cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
-./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --config-show
+./bin/evertrace --config "$HOME/.evertrace/config.toml" --config-show
 ```
 
 确认 LLM 已关闭；已有文件不会被替换。然后启动 daemon：
 
 ```sh
-./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --daemon
+./bin/evertrace --config "$HOME/.evertrace/config.toml" --daemon
 ```
 
-另开终端执行 `./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --doctor` 或 `--web`。旧 TUI 与旧 Rust Web 页面层均已退役，当前 `--web` 在显式装配匹配组件后启动独立 Python 服务，Rust 内核继续持有业务后端与单 writer。未启动 Web 时，核心 CLI、MCP 与 daemon 不预加载 Web 资源，也不建立 Web worker、会话或轮询；Web 组件缺失时核心功能仍可正常运行。核心工作流仍按[宿主接入和第一条记忆验证](docs/getting-started.md)操作。
+另开终端执行 `./bin/evertrace --config "$HOME/.evertrace/config.toml" --doctor` 或 `./bin/evertrace --config "$HOME/.evertrace/config.toml" --web`。核心工作流按[宿主接入和第一条记忆验证](docs/getting-started.md)操作。
 
 ### Web 架构说明
 
-网页采用独立、可选的 Python 管理应用与服务组件，不内嵌 Rust HTTP 或页面资源，领域后端与单 writer 仍归 Rust。Python、模板和静态资源修改不要求 Cargo；只有显式 `--web` 才启动 Python，打开 Web 不会自动安装依赖。已验证的显式组件组装见[开发说明](docs/development.md#独立-web-工程迁移中--independent-web-component-migration)。
+本机 WebUI 内嵌于 `evertraced`（基于 Go `net/http` 与 `embed.FS` 模板和静态资源，见 `app/web`），不需要独立 Python 环境或额外组件装配。HTTP 监听受**租约门控**：平时不监听任何端口，只有显式运行 `evertrace --web` 时才按需开启本机回环监听，`--web` 退出后自动释放端口。
 
-不要以 root 身份运行安装命令。安装会修改受管宿主配置并可能启用用户服务，属于单独一步；
-接入 Antigravity 时使用 `--install --host agy`，仅写入 `~/.gemini/config/plugins/evertrace/` 原生插件，
-不修改 `config.json`（详见[安装指南](docs/getting-started.md)）。
+### 四程序安装包
+
+`make build` 在 `bin/` 下产出四个零-CGO 静态链接 ELF 可执行文件：
+
+- `evertrace`：统一 CLI、诊断、管理、`--migrate-v2` 与 `--web` 入口（也支持 `--mcp`）；
+- `evertrace-mcp`：专用零数据库 stdio MCP 传输程序，供受管宿主接线使用；
+- `evertraced`：常驻 daemon、唯一 SQLite 写者、后台调度器与按需 WebUI 宿主；
+- `evertrace-hook`：同步、零数据库的宿主 Hook 与恢复屏障入口。
+
+不要以 root 身份运行安装命令。安装会修改受管宿主配置并可能启用用户服务，属于单独一步；接入 Antigravity 时使用 `--install --host agy`，仅写入 `~/.gemini/config/plugins/evertrace/` 原生插件，不修改 `config.json`（详见[安装指南](docs/getting-started.md)）。
 
 ## “可用”不意味着所有能力都已验证
 
@@ -86,10 +95,16 @@ cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
 
 ## 开发与仓库结构
 
-`crates/` 是 Rust workspace；`config/` 提供完整配置示例；`packaging/` 包含受管接入模板；`fixtures/` 是测试输入；`docs/` 是公开的使用与开发指南。
+- `cmd/`：四个可执行程序的薄入口（`evertrace`、`evertraced`、`evertrace-mcp`、`evertrace-hook`）；
+- `core/`：基础领域层（`buildinfo`、`canonical`、`codec`、`config`、`model`、`security`）；
+- `edge/`：零数据库、零 HTTP 瘦边缘层（`jsonscan`、`semver`、`shelllex`、`wire/{agy,codex,pi}`、`ipc`、`hook`、`mcpstdio`）；
+- `storage/`：SQLite 存储、SQ8 向量与离线迁移层（`sqlite`、`store`、`vector`、`migrate`）；
+- `hosts/`：宿主接入与工作区安全层（`repo`、`adapter/{agy,codex,pi}`、`ingest`、`importer`、`recovery`）；
+- `memory/`：记忆推导、动态演化与检索层（`llm`、`pipeline/{segment,synthesis,extract,distill,dream,textguard}`、`forgetting`、`procedure`、`recall`、`search`）；
+- `app/`：应用服务、调度、内嵌 WebUI、Daemon 与 CLI（`governance`、`ops`、`mcp`、`scheduler`、`web`、`daemon`、`cli`）；
+- `tests/`：共享测试夹具（`testkit`）与烟雾、端到端、Fuzz、集成、压测套件；
+- `config/` 提供完整配置示例；`packaging/` 包含受管接入模板；`fixtures/` 是测试输入与黄金差分向量；`docs/` 是公开的使用与开发指南。
 
 `docs/baseline/` 下的本地设计归档、`.work/` 下的编排记录以及 agent 指令和状态文件有意被 Git 忽略。使用公开指南不依赖这些文件；不要强制添加私有笔记、模型凭据或运行数据。
 
-验证命令与资源控制见[开发指南](docs/development.md)。反馈问题时提供提交版本、平台、复现命令和脱敏错误，不要附原始会话归档或凭据。
-
-Workspace 包元数据声明为 `Apache-2.0`，见 [Cargo.toml](Cargo.toml)；依赖及外部采集内容的权利需分别处理。
+验证命令与边界检查见[开发指南](docs/development.md)。反馈问题时提供提交版本、平台、复现命令和脱敏错误，不要附原始会话归档或凭据。

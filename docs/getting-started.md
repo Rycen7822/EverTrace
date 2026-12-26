@@ -14,64 +14,29 @@ Native Windows/macOS support is not claimed here.
 
 Run as your normal user; do not place the data root on cloud-sync/network storage or share it between writers.
 
-源码编译需要 Git、Rust 1.97.1、C/C++ 编译工具、`cmake`、`pkg-config`。
+源码编译只需要 Git 与 Go 1.27+（零 CGO，不需要 C/C++ 工具链、`cmake` 或独立 Python 环境）。运行已编译程序也不依赖 Python/Conda。本机 WebUI 已内嵌在 `evertraced` 中，由 `evertrace --web` 按租约按需启动。
 
-只安装 Rust 不够。
-
-Debian/Ubuntu 中对应的常见包名为 `git build-essential cmake pkg-config`。
-
-按自己的发行版安装。
-
-运行已编译的非 Web 核心程序不需要 Conda/Python。
-
-旧 Rust Web 已回撤，`--web` 已接入按需 exec。
-
-独立 `webui/` Python 包已有开发态只读竖切，且正式入口/隔离组装已验证，完整生命周期/资源验收仍未完成。
-
-仅 `--web` 按需使用隔离 Python 环境，不把 Python 变成核心入口依赖，不自动安装 Web 依赖。
-
-A source build needs Git, Rust 1.97.1, a C/C++ toolchain, `cmake` and `pkg-config`.
-
-Common Debian/Ubuntu package names are `git build-essential cmake pkg-config`; install the equivalents for your distribution.
-
-Non-Web core binaries do not require Conda/Python.
-
-The old Rust Web has been rolled back; the new `--web` exec launcher and independent Python read-only component have verified isolated assembly; full lifecycle/resource acceptance remains unfinished.
-
-Only `--web` will start its isolated Python runtime, without making Python a core-mode dependency or silently installing Web dependencies.
+A source build requires only Git and Go 1.27+ (`CGO_ENABLED=0`; no C/C++ toolchain, `cmake`, or Python runtime is needed). The local WebUI is embedded inside `evertraced` and started on demand by `evertrace --web`.
 
 ```sh
 git --version
-cc --version
-c++ --version
-cmake --version
-pkg-config --version
-rustup toolchain install 1.97.1 --profile minimal --component rustfmt --component clippy
-rustc +1.97.1 --version
+go version
 ```
 
-构建可能消耗较多内存和磁盘。并发设为 1 仍不是内存硬上限；资源紧张或 WSL 曾崩溃时先看[构建资源控制](development.md)。以下步骤不会安装系统依赖，也不会修改宿主源码。
+以下步骤不会安装系统依赖，也不会修改宿主源码。 / The steps below do not install system dependencies or modify host source code.
 
-Builds can use substantial RAM and disk. One build job is not a hard memory limit; see [resource controls](development.md) on constrained machines. The steps below do not install system dependencies or modify host source code.
-
-## 2. 编译四个 Rust 核心程序 / Build the four Rust core binaries
+## 2. 编译四个纯 Go 程序 / Build the four pure-Go binaries
 
 ```sh
 git clone https://github.com/Rycen7822/EverTrace.git
 cd EverTrace
-CARGO_BUILD_JOBS=1 CARGO_INCREMENTAL=0 cargo +1.97.1 build --locked -p evertrace-cli -p evertraced -p evertrace-hook
-./target/debug/evertrace --help
+make build
+./bin/evertrace --help
 ```
 
-得到 `evertrace`（统一 CLI）、`evertrace-mcp`（独立 MCP transport）、`evertraced`（daemon）和 `evertrace-hook`（同步采集）。当前示例使用 debug 构建，不等同于经过发布验证的二进制包。安装器从 CLI 所在目录读取另外三个程序，因此四者必须来自同一构建并位于同一目录。
+得到 `bin/` 下的四个零-CGO 静态可执行文件：`evertrace`（统一 CLI）、`evertrace-mcp`（零数据库 MCP transport）、`evertraced`（daemon 与按需 WebUI 宿主）和 `evertrace-hook`（同步零数据库采集与恢复屏障入口）。安装器从 CLI 所在目录读取另外三个程序，因此四者必须来自同一构建并位于同一目录。
 
-The outputs are `evertrace` (unified CLI), `evertrace-mcp` (dedicated MCP transport), `evertraced` (daemon), and `evertrace-hook` (synchronous capture).
-
-This guide uses a debug build, not a qualified release package.
-
-The installer resolves the other binaries beside the CLI; keep all four from the same build in one directory.
-
-这四个 Rust 程序的构建不代表可选 Python Web 已装配；新的 Web entry、隔离环境与精确 uv 命令须在迁移实测后提供，不先给出未经验证的安装流程。 / Building these four Rust binaries does not assemble the optional Python Web component. Its entry, isolated environment and exact uv commands are documented after migration verification, not invented in advance.
+The outputs in `bin/` are four static zero-CGO executables: `evertrace` (unified CLI), `evertrace-mcp` (zero-DB MCP transport), `evertraced` (daemon and on-demand WebUI host), and `evertrace-hook` (synchronous zero-DB capture/recovery hook). Keep all four from the same build in one directory.
 
 ## 3. 创建安全的试用配置 / Create a safe trial configuration
 
@@ -83,8 +48,8 @@ Check for an existing destination first. Inspect/reuse it or choose a separate p
 umask 077
 mkdir -p "$HOME/.evertrace"
 cp -n docs/examples/evertrace.local.toml "$HOME/.evertrace/config.toml"
-./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --config-check
-./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --config-show
+./bin/evertrace --config "$HOME/.evertrace/config.toml" --config-check
+./bin/evertrace --config "$HOME/.evertrace/config.toml" --config-show
 ```
 
 确认 `llm.enabled = false`。试用数据目录是 `~/.evertrace/data-trial`；不要与已有实例混用。`--config-check` 只证明配置合法，不测试模型、宿主或后台任务。
@@ -94,32 +59,26 @@ Confirm `llm.enabled = false`. The trial data directory is `~/.evertrace/data-tr
 ## 4. 首次前台启动 / Start in the foreground
 
 ```sh
-./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --daemon
+./bin/evertrace --config "$HOME/.evertrace/config.toml" --daemon
 ```
 
 另开终端，在仓库根目录执行： / In a second terminal, from the repository root:
 
 ```sh
-./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --doctor
+./bin/evertrace --config "$HOME/.evertrace/config.toml" --doctor
 ```
 
 daemon 启动后，空数据和 `host_canary=not_run` 是正常现象，此时尚未接入宿主。在原终端按 Ctrl-C 停止 daemon；同一数据目录只运行一个 writer。
 
 An empty instance and `host_canary=not_run` are expected before host integration. Ctrl-C in the original terminal stops the daemon. Run one writer per data directory.
 
-Web 是可选组件，须先显式完成[同包隔离组装](development.md#独立-web-工程迁移中--independent-web-component-migration)，再运行以下入口。仅 Cargo build 不会安装 Python Web；缺组件会明确失败，不影响非 Web 模式。
-
-Explicitly assemble the optional same-package Python component before this entry. Cargo build alone does not install it; missing Web does not affect core modes:
+打开本机 WebUI（按需租约启动，退出即释放端口）： / Open the embedded local WebUI (lease-gated on demand; closes port on exit):
 
 ```sh
-./target/debug/evertrace --config "$HOME/.evertrace/config.toml" --web
+./bin/evertrace --config "$HOME/.evertrace/config.toml" --web
 ```
 
 使用打印的一次性本机链接，不要分享该凭据。入口、安全边界和会话期限见[使用方法](usage.md#本机网页--local-webui)。
-
-网页已接入记忆、来源及多类工作记录的只读浏览、原修订分段和历史导航。来源正文每次重查权限，写操作和其余页面仍在接入。具体入口、分页和时间口径见[使用方法](usage.md#本机网页--local-webui)。
-
-The Web component reads memories, sources and multiple work records, with exact-revision ranges and history navigation. Writes and remaining pages are in progress. See [Usage](usage.md#本机网页--local-webui) for filters, paging and content controls.
 
 ## 5. 启用后台模型 / Enable background model processing
 
@@ -162,8 +121,8 @@ For a first installation only, when this directory is not already an installatio
 
 ```sh
 mkdir -p "$HOME/.evertrace/bin"
-install -m 755 target/debug/evertrace target/debug/evertrace-mcp \
-  target/debug/evertraced target/debug/evertrace-hook "$HOME/.evertrace/bin/"
+install -m 755 bin/evertrace bin/evertrace-mcp \
+  bin/evertraced bin/evertrace-hook "$HOME/.evertrace/bin/"
 export PATH="$HOME/.evertrace/bin:$PATH"
 ```
 

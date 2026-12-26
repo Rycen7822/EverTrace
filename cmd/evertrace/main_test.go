@@ -16,12 +16,12 @@ import (
 	"strings"
 	"testing"
 
-	"evertrace/internal/codec"
-	"evertrace/internal/config"
-	"evertrace/internal/ipc"
-	"evertrace/internal/migrate"
-	"evertrace/internal/model"
-	"evertrace/internal/store"
+	"evertrace/core/codec"
+	"evertrace/core/config"
+	"evertrace/core/model"
+	"evertrace/edge/ipc"
+	"evertrace/storage/migrate"
+	"evertrace/storage/store"
 
 	"github.com/ncruces/go-sqlite3"
 	"github.com/ncruces/go-sqlite3/ext/fts5"
@@ -46,7 +46,7 @@ func writeValidConfig(t *testing.T, dir, dataDir string) string {
 	cfg := config.DefaultConfig()
 	cfg.Runtime.DataDir = dataDir
 	cfg.Llm.Enabled = false
-	cfg.Llm.DailyCallBudget = 4294967295 // u32::MAX production parity
+	cfg.Llm.DailyCallBudget = 4294967295
 	eff, err := config.NewEffectiveConfig(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -83,10 +83,6 @@ func wrapLegacyEnvelope(kind string, val any) string {
 	return string(b)
 }
 
-// buildSyntheticLegacyV8Fixture creates a realistic Rust v8 EVSJ legacy data
-// directory with 0x02 raw-dictionary zstd payloads, an active atom, a pending
-// proposal, a rejected proposal (requiring Go v2 ETC1 suppression_key recompute),
-// a repository/worktree, dormant scenario/wiki_page rows to skip, and keys/active.key.
 func buildSyntheticLegacyV8Fixture(t *testing.T) (dataDir string, dbPath string) {
 	t.Helper()
 	sqlite3.AutoExtension(fts5.Register)
@@ -263,7 +259,6 @@ func buildSyntheticLegacyV8Fixture(t *testing.T) (dataDir string, dbPath string)
 		t.Fatal(err)
 	}
 
-	// 1. Repository & Worktree
 	insertObj(
 		"object:work:repository:"+repoID.String(), "object", "work", "repository", repoID.String(), "", "", "",
 		wrapLegacyEnvelope("repository_instance_recorded", map[string]any{
@@ -292,7 +287,6 @@ func buildSyntheticLegacyV8Fixture(t *testing.T) (dataDir string, dbPath string)
 		nextSeq(),
 	)
 
-	// 2. Active Atom
 	insertObj(
 		"object:atom:atom_revision:"+atomRev.String(), "object", "atom", "atom_revision", atomID.String(), atomRev.String(), "active", repoID.String(),
 		wrapLegacyEnvelope("atom_recorded", map[string]any{
@@ -316,7 +310,6 @@ func buildSyntheticLegacyV8Fixture(t *testing.T) (dataDir string, dbPath string)
 		nextSeq(),
 	)
 
-	// 3. Pending Proposal & Rejected Proposal
 	makeAtomDraft := func(text string) model.AtomDraft {
 		return model.AtomDraft{
 			Kind:            model.AtomKindFact,
@@ -402,11 +395,9 @@ func buildSyntheticLegacyV8Fixture(t *testing.T) (dataDir string, dbPath string)
 		nextSeq(),
 	)
 
-	// 4. Dormant scenario + wiki_page (must be skipped cleanly and counted)
 	insertObj("object:work:scenario:scn:1", "object", "work", "scenario", "scn:1", "", "active", repoID.String(), `{"kind":"scenario","value":{}}`, nextSeq())
 	insertObj("projection:wiki:wiki:1", "projection", "", "wiki_page", "wiki:1", "", "active", repoID.String(), `{"kind":"wiki_page","value":{}}`, nextSeq())
 
-	// Seal store_meta with final frontier.
 	fb := migrate.EncodeSeqBlob(seq)
 	var zero32 [32]byte
 	metaStmt, _, err := conn.Prepare(`
@@ -522,7 +513,6 @@ func TestCLIMigrateV2DryRunAndLiveOnSyntheticFixture(t *testing.T) {
 	outRoot := shortTempDir(t)
 	dryReportPath := filepath.Join(outRoot, "dry-report.json")
 
-	// 1. --migrate-v2 --dry-run --report-json succeeds (exit 0) and leaves source unchanged.
 	var stdout, stderr bytes.Buffer
 	code := run(context.Background(), []string{
 		"--migrate-v2",
@@ -569,7 +559,6 @@ func TestCLIMigrateV2DryRunAndLiveOnSyntheticFixture(t *testing.T) {
 		t.Fatalf("expected 0600 report json, got mode=%v err=%v", info.Mode(), err)
 	}
 
-	// 2. Live migration without --target fails cleanly with exit code 2.
 	stdout.Reset()
 	stderr.Reset()
 	code = run(context.Background(), []string{"--migrate-v2", "--source", srcDir}, newProductionDeps(strings.NewReader(""), &stdout, &stderr))
@@ -577,7 +566,6 @@ func TestCLIMigrateV2DryRunAndLiveOnSyntheticFixture(t *testing.T) {
 		t.Fatalf("live migrate without --target got code=%d stderr=%q", code, stderr.String())
 	}
 
-	// 3. Live migration with --target publishes target v2 DB and copies keys/active.key.
 	targetDir := filepath.Join(outRoot, "v2-data")
 	stdout.Reset()
 	stderr.Reset()
@@ -620,7 +608,6 @@ func TestCLIExportOfflineOpsServiceAndOnlineUDSRetainsPath(t *testing.T) {
 		return "", false
 	}
 
-	// 1. Offline CLI export via internal/governance.OpsService MUST retain local result.Path!
 	var stdout, stderr bytes.Buffer
 	code := run(context.Background(), []string{
 		"--config", cfgPath,
@@ -648,7 +635,6 @@ func TestCLIExportOfflineOpsServiceAndOnlineUDSRetainsPath(t *testing.T) {
 		t.Fatalf("expected 0600 %s, err=%v", mdPath, err)
 	}
 
-	// 2. Offline CLI export of atom in disabled repo MUST deny and exit 2.
 	stdout.Reset()
 	stderr.Reset()
 	code = run(context.Background(), []string{
@@ -662,7 +648,6 @@ func TestCLIExportOfflineOpsServiceAndOnlineUDSRetainsPath(t *testing.T) {
 		t.Fatalf("expected denied JSON on stdout, got %q", stdout.String())
 	}
 
-	// 3. Online UDS path: when daemon listens on evertraced-v1.sock, CLI uses UDS instead of opening writer lock.
 	srv, err := ipc.BindServer(dataDir, ipc.DefaultServerOptions(testVer))
 	if err != nil {
 		t.Fatalf("BindServer: %v", err)
@@ -730,7 +715,6 @@ func TestCLIExitCodesZeroOneAndTwo(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Exit 1 propagated from --daemon child exec.
 	var stdout, stderr bytes.Buffer
 	deps := newProductionDepsWithEnv(strings.NewReader(""), &stdout, &stderr, testVer, nil)
 	deps.ExecutablePath = func() (string, error) { return cliBin, nil }
@@ -739,7 +723,6 @@ func TestCLIExitCodesZeroOneAndTwo(t *testing.T) {
 		t.Fatalf("--daemon child exit 1 returned %d, want 1 (stderr=%q)", code, stderr.String())
 	}
 
-	// Exit 2 on bare migrate-v2 subcommand.
 	stdout.Reset()
 	stderr.Reset()
 	if code := run(context.Background(), []string{"migrate-v2"}, newProductionDeps(strings.NewReader(""), &stdout, &stderr)); code != 2 {
@@ -755,14 +738,13 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 	}
 	repoRoot := filepath.Clean(filepath.Join(workDir, "..", ".."))
 
-	// 1. Verify cmd/evertrace does NOT transitively import internal/web or internal/daemon.
 	depsCmd := exec.Command("go", "list", "-deps", "./cmd/evertrace")
 	depsCmd.Dir = repoRoot
 	depsOut, err := depsCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("go list -deps ./cmd/evertrace: %v\n%s", err, depsOut)
 	}
-	for _, forbidden := range []string{"evertrace/internal/web", "evertrace/internal/daemon"} {
+	for _, forbidden := range []string{"evertrace/app/web", "evertrace/app/daemon"} {
 		for _, line := range strings.Split(string(depsOut), "\n") {
 			if strings.TrimSpace(line) == forbidden || strings.HasPrefix(strings.TrimSpace(line), forbidden+"/") {
 				t.Fatalf("cmd/evertrace transitively imports forbidden package %s", line)
@@ -770,12 +752,11 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 		}
 	}
 
-	// 2. Build static CGO_ENABLED=0 ELF binary into disposable temp dir (never committed).
 	buildDir := shortTempDir(t)
 	binPath := filepath.Join(buildDir, "evertrace")
 	buildCmd := exec.Command(
 		"go", "build", "-trimpath",
-		"-ldflags", "-s -w -X evertrace/internal/buildinfo.Version="+testVer,
+		"-ldflags", "-s -w -X evertrace/core/buildinfo.Version="+testVer,
 		"-o", binPath, "./cmd/evertrace",
 	)
 	buildCmd.Dir = repoRoot
@@ -784,7 +765,6 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 		t.Fatalf("static build ./cmd/evertrace failed: %v\n%s", err, out)
 	}
 
-	// Verify regular non-symlink ELF binary.
 	info, err := os.Lstat(binPath)
 	if err != nil || !info.Mode().IsRegular() {
 		t.Fatalf("built binary is not a regular non-symlink file: err=%v mode=%v", err, info.Mode())
@@ -800,7 +780,6 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 		t.Fatalf("built binary missing ELF magic: %x err=%v", hdr, readErr)
 	}
 
-	// Verify ldd reports static ELF (no dynamic shared library dependencies).
 	if lddPath, err := exec.LookPath("ldd"); err == nil {
 		lddOut, _ := exec.Command(lddPath, binPath).CombinedOutput()
 		lddText := strings.ToLower(string(lddOut))
@@ -827,12 +806,10 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 		return code, outBuf.String(), errBuf.String()
 	}
 
-	// 3. --version
 	if code, out, errStr := runBin("--version"); code != 0 || out != "evertrace "+testVer+"\n" || errStr != "" {
 		t.Fatalf("--version: code=%d out=%q err=%q", code, out, errStr)
 	}
 
-	// 4. --help and no-args
 	for _, argv := range [][]string{{"--help"}, {}} {
 		code, out, errStr := runBin(argv...)
 		if code != 0 || errStr != "" || !strings.Contains(out, "--migrate-v2") || !strings.Contains(out, "--web") || strings.Contains(out, "--tui") {
@@ -840,7 +817,6 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 		}
 	}
 
-	// 5. --config-check (valid u32::MAX config -> 0; invalid config -> 2)
 	cfgRoot := shortTempDir(t)
 	dataDir := filepath.Join(cfgRoot, "data")
 	cfgPath := writeValidConfig(t, cfgRoot, dataDir)
@@ -855,14 +831,12 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 		t.Fatalf("--config-check invalid: code=%d err=%q", code, errStr)
 	}
 
-	// 6. Bare `migrate-v2` (non-flag subcommand) MUST exit 2!
 	for _, bare := range [][]string{{"migrate-v2"}, {"migrate-v2", "--source", "/tmp/old"}} {
 		if code, out, errStr := runBin(bare...); code != 2 || out != "" || !strings.HasPrefix(errStr, "evertrace: ") {
 			t.Fatalf("bare %v: code=%d out=%q err=%q", bare, code, out, errStr)
 		}
 	}
 
-	// 7. --migrate-v2 --dry-run on synthetic legacy fixture DB via compiled binary!
 	srcDir, srcDB := buildSyntheticLegacyV8Fixture(t)
 	shaBefore := sha256File(t, srcDB)
 	repPath := filepath.Join(cfgRoot, "bin-dry-report.json")
@@ -885,7 +859,6 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 		t.Fatalf("binary dry-run mutated source DB")
 	}
 
-	// 8. --export via compiled binary (offline OpsService fallback retaining local result.Path)
 	globalAtom, _, _ := seedV2StoreWithAtoms(t, dataDir)
 	code, out, errStr = runBin("--config", cfgPath, "--export", globalAtom.String())
 	if code != 0 {
@@ -902,7 +875,6 @@ func TestCompiledStaticBinarySmoke(t *testing.T) {
 		t.Fatalf("missing exported 01-object.md at %s: %v", *expRes.Path, err)
 	}
 
-	// 9. --mcp stdio smoke (pure JSON-RPC 2.0 on stdout, single closed `evertrace` tool <1000B)
 	mcpCmd := exec.Command(binPath, "--config", cfgPath, "--mcp")
 	mcpCmd.Stdin = strings.NewReader(
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"cli-smoke","version":"1"}}}` + "\n" +

@@ -20,20 +20,20 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/internal/codec"
-	"evertrace/internal/config"
-	"evertrace/internal/daemon"
-	"evertrace/internal/hostwire"
-	"evertrace/internal/ipc"
-	"evertrace/internal/llm"
-	"evertrace/internal/mcpsvc"
-	"evertrace/internal/model"
-	"evertrace/internal/recall"
-	"evertrace/internal/scheduler"
-	"evertrace/internal/security"
-	"evertrace/internal/sqliteutil"
-	"evertrace/internal/store"
-	"evertrace/internal/testkit"
+	"evertrace/app/daemon"
+	"evertrace/app/mcp"
+	"evertrace/app/scheduler"
+	"evertrace/core/codec"
+	"evertrace/core/config"
+	"evertrace/core/model"
+	"evertrace/core/security"
+	"evertrace/edge/ipc"
+	"evertrace/edge/wire"
+	"evertrace/memory/llm"
+	"evertrace/memory/recall"
+	"evertrace/storage/sqlite"
+	"evertrace/storage/store"
+	"evertrace/tests/testkit"
 )
 
 func stressIsSQLiteBusy(err error) bool {
@@ -180,10 +180,6 @@ func stressSeedRepoAndAtom(t testing.TB, st *store.Store, repoDir string) (model
 	return repoID, wtID, atomID, atomRev
 }
 
-// Stress Suite #1:
-// Simultaneous UDS MCP + 4-way LLM pool + WebUI/OpsService RO readers +
-// background Codex/Pi importer + QuiesceForBackup + WAL-pinned non-fatal busy +
-// 0 SQLITE_BUSY + 0 goroutine leaks!
 func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T) {
 	runtime.GC()
 	baselineGoroutines := runtime.NumGoroutine()
@@ -226,7 +222,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		serveDone <- d.Serve(context.Background())
 	}()
 
-	// Wait until UDS accepts connections.
 	readyDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(readyDeadline) {
 		c, cErr := ipc.Connect(context.Background(), d.SocketPath(), "stress-v2", ipc.ClientCLI, time.Second)
@@ -253,7 +248,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	loadCtx, cancelLoad := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancelLoad()
 
-	// Workload A: 6 concurrent UDS MCP callers issuing search/get calls on persistent connections.
 	for worker := 0; worker < 6; worker++ {
 		wg.Add(1)
 		go func(id int) {
@@ -285,7 +279,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 				})
 				if rErr != nil {
 					recordErr(rErr)
-					// MaintenanceMode is expected transiently while QuiesceForBackup holds the barrier!
 					continue
 				}
 				if resp.Kind == ipc.ResponseMcpResult && resp.McpResult != nil {
@@ -295,7 +288,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		}(worker)
 	}
 
-	// Workload B: 6 concurrent WebUI / OpsService readers hammering pooled RO SQLite connections.
 	for reader := 0; reader < 6; reader++ {
 		wg.Add(1)
 		go func() {
@@ -321,7 +313,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		}()
 	}
 
-	// Workload C: Concurrent background importer observing Codex + Pi transcripts via UDS ClientHook.
 	now := time.Now().UTC().Add(-time.Minute)
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
@@ -365,7 +356,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		}(i)
 	}
 
-	// Workload D: Concurrent 4-way LLM worker pool executing against local httptest stub.
 	var (
 		llmMu       sync.Mutex
 		llmActive   int
@@ -421,7 +411,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		llmWG.Wait()
 	}()
 
-	// Workload E: Execute QuiesceForBackup right in the middle of live concurrent traffic!
 	time.Sleep(15 * time.Millisecond)
 	bkJobID := model.NewJobID().String()
 	bkRes, bkErr := d.Barrier().RunQuiescedBackup(
@@ -429,8 +418,8 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		d.Store(),
 		store.BackupOptions{
 			JobID:                   bkJobID,
-			SanitizeRuntimeSnapshot: hostwire.SanitizeSnapshotBytes,
-			ValidateRuntimeSnapshot: hostwire.ValidateSnapshotBytes,
+			SanitizeRuntimeSnapshot: wire.SanitizeSnapshotBytes,
+			ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
 			NowUS:                   time.Now().UTC().UnixMicro(),
 		},
 		scheduler.MaintenanceHooks{},
@@ -440,7 +429,7 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		t.Fatalf("QuiesceForBackup failed under concurrent load: %v", bkErr)
 	}
 	if _, err := store.VerifyBackup(bkRes.BackupDir, store.VerifyBackupOptions{
-		ValidateRuntimeSnapshot: hostwire.ValidateSnapshotBytes,
+		ValidateRuntimeSnapshot: wire.ValidateSnapshotBytes,
 	}); err != nil {
 		t.Fatalf("VerifyBackup failed: %v", err)
 	}
@@ -458,10 +447,8 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		t.Fatalf("4-way LLM pool anomaly: calls=%d peak=%d inUse=%d", llmCalls.Load(), llmPeak, llmSem.InUse())
 	}
 
-	// Workload F: External RO reader holding WAL transaction -> non-fatal ErrBackupWALBusy,
-	// zero leftover .staging-* dirs, and writer stays 100% healthy!
 	dbPath := filepath.Join(env.StoreDir, "evertrace.sqlite")
-	extRO, err := sqliteutil.OpenReadOnlyNoFollow(dbPath, 1000)
+	extRO, err := sqlite.OpenReadOnlyNoFollow(dbPath, 1000)
 	if err != nil {
 		t.Fatalf("open external RO: %v", err)
 	}
@@ -476,7 +463,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	}
 	_ = stmt.Step()
 	_ = stmt.Close()
-	// Perform one write so WAL has uncheckpointed frames pinned by extRO.
 	if err := d.Store().WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertWorkCheckpoint(store.WorkCheckpoint{
 			CheckpointKey:     "stress-wal-pin-" + model.NewRevisionID().String(),
@@ -496,7 +482,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	if !errors.Is(walBusyErr, store.ErrBackupWALBusy) {
 		t.Fatalf("expected ErrBackupWALBusy while external RO pins WAL, got %v", walBusyErr)
 	}
-	// Verify 0 leftover .staging-* directories and writer stays healthy.
 	if entries, err := os.ReadDir(filepath.Join(env.DataDir, "backups")); err == nil {
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), ".staging-") {
@@ -514,7 +499,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 		t.Fatalf("writer unhealthy after ErrBackupWALBusy: %v", err)
 	}
 
-	// Clean SIGTERM shutdown + 0 goroutine leaks!
 	sigCh <- syscall.SIGTERM
 	select {
 	case err := <-serveDone:
@@ -528,9 +512,6 @@ func TestStressConcurrentUDSMcpWebUIReadersImporterAndQuiesceBackup(t *testing.T
 	stressWaitGoroutinesSettled(t, baselineGoroutines, 2, 3*time.Second)
 }
 
-// Stress Suite #2:
-// Subprocess compiled `evertraced` under concurrent UDS traffic receives SIGTERM ->
-// clean exit, socket unlinked, integrity_check + FK + FTS5 parity clean, restart succeeds!
 func TestStressSIGTERMSubprocessRestartRecoveryAndIntegrity(t *testing.T) {
 	env := testkit.NewEnv(t)
 	env.WriteConfig(t, "[llm]\nenabled = false\n")
@@ -543,7 +524,6 @@ func TestStressSIGTERMSubprocessRestartRecoveryAndIntegrity(t *testing.T) {
 	testkit.WriteFile600(t, filepath.Join(codexRoot.CodexHome, "config.toml"),
 		[]byte(fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", repoDir)))
 
-	// Seed repo + atom before starting subprocess daemon.
 	st, err := store.OpenWriter(env.DataDir)
 	if err != nil {
 		t.Fatal(err)
@@ -565,7 +545,6 @@ func TestStressSIGTERMSubprocessRestartRecoveryAndIntegrity(t *testing.T) {
 		Env: []string{"CODEX_HOME=" + codexRoot.CodexHome},
 	})
 
-	// Hammer the live compiled daemon with concurrent MCP + CLI + Hook calls, then SIGTERM mid-flight!
 	stopTraffic := make(chan struct{})
 	var trafficWG sync.WaitGroup
 	for i := 0; i < 4; i++ {
@@ -602,7 +581,6 @@ func TestStressSIGTERMSubprocessRestartRecoveryAndIntegrity(t *testing.T) {
 		}(i)
 	}
 
-	// Trigger session observation while MCP traffic is running.
 	if hc, err := dp.Dial(context.Background(), ipc.ClientHook); err == nil {
 		_, _ = hc.ObserveSessionSource(context.Background(), ipc.ObserveSessionSourceCommand{
 			SessionID:      rollout.ThreadID,
@@ -625,9 +603,8 @@ func TestStressSIGTERMSubprocessRestartRecoveryAndIntegrity(t *testing.T) {
 		t.Fatalf("socket not unlinked on SIGTERM: %v", err)
 	}
 
-	// Verify SQLite integrity, FK integrity, and FTS5 parity offline!
 	dbPath := filepath.Join(env.StoreDir, "evertrace.sqlite")
-	conn, err := sqliteutil.OpenReadOnlyNoFollow(dbPath, 1000)
+	conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 1000)
 	if err != nil {
 		t.Fatalf("open DB after SIGTERM: %v", err)
 	}
@@ -672,7 +649,6 @@ func TestStressSIGTERMSubprocessRestartRecoveryAndIntegrity(t *testing.T) {
 		t.Fatalf("FTS5 parity mismatch after SIGTERM: search_docs=%d search_fts_docsize=%d", docsCnt, ftsCnt)
 	}
 
-	// Restart fresh compiled `evertraced` on same data_dir and verify healthy serving!
 	dp2 := testkit.StartDaemon(t, env, testkit.DaemonOptions{
 		Env: []string{"CODEX_HOME=" + codexRoot.CodexHome},
 	})
@@ -700,8 +676,6 @@ func TestStressSIGTERMSubprocessRestartRecoveryAndIntegrity(t *testing.T) {
 	}
 }
 
-// Stress Suite #3:
-// Quota-exhaustion HTTP 401/402/403/429 zero-retry-storm & flat-RSS check (`runtime.MemStats`, commit 642e259f)!
 func TestStressQuotaExhaustion401402403429ZeroRetryStormAndFlatRSS(t *testing.T) {
 	statuses := []struct {
 		code       int
@@ -781,7 +755,6 @@ func TestStressQuotaExhaustion401402403429ZeroRetryStormAndFlatRSS(t *testing.T)
 				t.Fatalf("scheduler.New: %v", err)
 			}
 
-			// First provider call trips circuit IMMEDIATELY on single 401/402/403/429!
 			probeItems := []llm.ToolPreCompressItem{{Idx: 0, Role: "tool", Text: "ping"}}
 			_, _, callErr := client.CompressToolChunk(context.Background(), probeItems, nil)
 			if callErr == nil {
@@ -798,7 +771,6 @@ func TestStressQuotaExhaustion401402403429ZeroRetryStormAndFlatRSS(t *testing.T)
 				t.Fatalf("HTTP %d cooldown=%v < min %v", tc.code, rem, tc.minCool)
 			}
 
-			// Seed 12 queued LLM jobs to verify scheduler does ZERO retries and holds flat RSS across 25 ticks!
 			cfgHash := effCfg.Hash()
 			modelName := cfg.Llm.Model
 			if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
@@ -827,26 +799,22 @@ func TestStressQuotaExhaustion401402403429ZeroRetryStormAndFlatRSS(t *testing.T)
 				t.Fatal(err)
 			}
 
-			// Baseline heap allocation before repeated cooldown ticks.
 			runtime.GC()
 			var mBefore runtime.MemStats
 			runtime.ReadMemStats(&mBefore)
 
 			for tick := 0; tick < 25; tick++ {
 				clk.Advance(2 * time.Second)
-				// Direct client calls during cooldown MUST fail fast without touching HTTP!
 				_, _, _ = client.CompressToolChunk(context.Background(), probeItems, nil)
 				if _, err := sched.RunOnce(context.Background()); err != nil {
 					t.Fatalf("tick %d RunOnce: %v", tick, err)
 				}
 			}
 
-			// ZERO retry storm: HTTP request count MUST STILL BE 1!
 			if got := stub.RequestCount(); got != 1 {
 				t.Fatalf("HTTP %d RETRY STORM: expected 1 total HTTP call during cooldown, got %d", tc.code, got)
 			}
 
-			// Flat-RSS check: HeapAlloc growth must stay tiny (< 16 MiB, zero 300MB+ snapshot leak!).
 			runtime.GC()
 			var mAfter runtime.MemStats
 			runtime.ReadMemStats(&mAfter)
@@ -859,7 +827,6 @@ func TestStressQuotaExhaustion401402403429ZeroRetryStormAndFlatRSS(t *testing.T)
 				t.Fatalf("HTTP %d RSS/HeapAlloc grew by %d bytes (> %d ceiling)", tc.code, deltaBytes, maxHeapDelta)
 			}
 
-			// Config hot-reload clears breaker immediately so recovery succeeds when quota returns!
 			failMode.Store(false)
 			sched.OnConfigReload(effCfg)
 			if cb.EntryCount() != 0 {
@@ -876,12 +843,7 @@ func TestStressQuotaExhaustion401402403429ZeroRetryStormAndFlatRSS(t *testing.T)
 	}
 }
 
-// Stress Suite #4:
-// Concurrent single-use `@bound:v1:` claim race (24 goroutines -> 1 winner),
-// concurrent `CueAuthorize` race (16 goroutines -> 1 winner, 0 SQLITE_BUSY),
-// concurrent `DeviceKeyStore.LoadOrCreate` convergence (16 goroutines -> identical key)!
 func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) {
-	// A. Concurrent DeviceKeyStore.LoadOrCreate convergence (16 goroutines).
 	t.Run("DeviceKeyLoadOrCreateRace", func(t *testing.T) {
 		keyDir := filepath.Join(testkit.TempDir(t), "keys")
 		ks := security.NewDeviceKeyStore(keyDir)
@@ -918,7 +880,6 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 		}
 	})
 
-	// B. Concurrent single-use `@bound:v1:` claim race (24 goroutines -> strictly 1 winner).
 	t.Run("SingleUseBoundClaimRace", func(t *testing.T) {
 		keyDir := filepath.Join(testkit.TempDir(t), "keys")
 		key, err := security.NewDeviceKeyStore(keyDir).LoadOrCreate()
@@ -926,12 +887,12 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 			t.Fatal(err)
 		}
 		clk := testkit.NewFakeClock(time.Unix(1_700_000_000, 0).UTC())
-		auth, err := mcpsvc.NewBindingAuthority(key, mcpsvc.WithBindingClock(clk.Now))
+		auth, err := mcp.NewBindingAuthority(key, mcp.WithBindingClock(clk.Now))
 		if err != nil {
 			t.Fatal(err)
 		}
 		ref := "atom:019c0000-0000-7000-8000-000000000001"
-		grant, err := auth.Issue(mcpsvc.BindingIssue{
+		grant, err := auth.Issue(mcp.BindingIssue{
 			SessionID:                "stress-sess",
 			TurnID:                   "turn-1",
 			ToolUseID:                "tool-1",
@@ -939,14 +900,14 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 			Workspace:                "@active",
 			Input:                    "concurrent-needle",
 			Refs:                     []string{ref},
-			LauncherProtocolRevision: hostwire.BindingProtocolRevision,
+			LauncherProtocolRevision: wire.BindingProtocolRevision,
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 
 		const workers = 24
-		call := hostwire.CanonicalBindingCall{
+		call := wire.CanonicalBindingCall{
 			Action:    "search",
 			Workspace: grant.BoundWorkspace,
 			Input:     "concurrent-needle",
@@ -974,7 +935,6 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 		}
 	})
 
-	// C. Concurrent CueAuthorize race (16 goroutines -> strictly 1 winner, 0 SQLITE_BUSY).
 	t.Run("CueAuthorizeSingleWinnerRace", func(t *testing.T) {
 		env := testkit.NewEnv(t)
 		st, err := store.OpenWriter(env.DataDir)
@@ -1036,7 +996,6 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 			AlgorithmRevision:     1,
 		}
 
-		// Seed execution context + contract + active RecallNeed.
 		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 			tStr, wsStr, epStr, rStr, wStr := taskID.String(), wsID.String(), epID.String(), repoID.String(), wtID.String()
 			laneJSON, _ := json.Marshal(recall.LaneRecord{
@@ -1102,8 +1061,8 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 
 		snap := env.PublishSnapshot(t, testkit.SnapshotOptions{
 			Generation:                 1,
-			RecoveryGate:               hostwire.RecoveryGateDisabled,
-			RecallCueGate:              hostwire.RecallCueGateActive,
+			RecoveryGate:               wire.RecoveryGateDisabled,
+			RecallCueGate:              wire.RecallCueGateActive,
 			RecallCueAdapterManifestID: manifest,
 		})
 		worker, err := recall.NewWorker(recall.WorkerConfig{
@@ -1118,18 +1077,18 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 		if err := worker.ProcessBatch(context.Background(), false); err != nil {
 			t.Fatalf("worker.ProcessBatch: %v", err)
 		}
-		pubSnap, err := hostwire.LoadRuntimeSnapshot(env.SnapshotPath)
+		pubSnap, err := wire.LoadRuntimeSnapshot(env.SnapshotPath)
 		if err != nil || len(pubSnap.RecallCues) != 1 {
 			t.Fatalf("expected 1 published recall cue, got %+v err=%v", pubSnap, err)
 		}
-		modelCue, err := recall.FromHostwireCue(pubSnap.RecallCues[0])
+		modelCue, err := recall.FromWireCue(pubSnap.RecallCues[0])
 		if err != nil {
-			t.Fatalf("FromHostwireCue: %v", err)
+			t.Fatalf("FromWireCue: %v", err)
 		}
 
 		cueSvc := recall.NewCueService(recall.CueServiceConfig{
 			Store:             st,
-			Gate:              hostwire.RecallCueGateActive,
+			Gate:              wire.RecallCueGateActive,
 			AdapterManifestID: manifest,
 			RuntimeGeneration: 1,
 			DataDir:           env.DataDir,
@@ -1168,8 +1127,6 @@ func TestStressConcurrentSingleUseBindingCueAuthorizeAndDeviceKey(t *testing.T) 
 	})
 }
 
-// Stress Suite #5:
-// UDS Slowloris partial-frame timeout vs healthy concurrent clients + idle interactive survival + 0 goroutine leaks!
 func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 	runtime.GC()
 	baselineGoroutines := runtime.NumGoroutine()
@@ -1205,14 +1162,12 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 		})
 	}()
 
-	// 1. Open 1 interactive CLI connection that stays IDLE across >2 * FrameTimeout!
 	idleClient, err := ipc.Connect(context.Background(), env.SocketPath, "stress-uds", ipc.ClientCLI, time.Second)
 	if err != nil {
 		t.Fatalf("connect idle client: %v", err)
 	}
 	defer idleClient.Close()
 
-	// 2. Launch 4 slowloris connections that complete handshake, send 1 byte of frame length, and stall!
 	var slowWG sync.WaitGroup
 	var slowClosed atomic.Int32
 	for i := 0; i < 4; i++ {
@@ -1240,11 +1195,9 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 			if err := ipc.ReadFrameDeadline(conn, ipc.MaxFrameBytes, time.Second, &ack); err != nil {
 				return
 			}
-			// Send only 1 byte of a 4-byte length prefix and stall!
 			_, _ = conn.Write([]byte{0x00})
 			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			buf := make([]byte, 256)
-			// Server MUST time out the started partial frame and close the connection cleanly.
 			for {
 				_, rErr := conn.Read(buf)
 				if rErr != nil {
@@ -1255,7 +1208,6 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 		}()
 	}
 
-	// 3. Concurrently run 8 healthy clients doing 25 Health RPCs each (200 total)!
 	var (
 		healthyWG sync.WaitGroup
 		healthyOK atomic.Int32
@@ -1277,7 +1229,6 @@ func TestStressUDSSlowlorisPartialFrameTimeoutAndIdleIsolation(t *testing.T) {
 		}()
 	}
 
-	// Wait >2 * FrameTimeout to confirm idle interactive connection survives while slowloris connections close!
 	time.Sleep(350 * time.Millisecond)
 	healthyWG.Wait()
 	slowWG.Wait()

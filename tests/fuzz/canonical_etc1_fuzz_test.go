@@ -15,8 +15,8 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"evertrace/internal/canonical"
-	"evertrace/internal/codec"
+	"evertrace/core/canonical"
+	"evertrace/core/codec"
 )
 
 type strictFuzzInner struct {
@@ -37,7 +37,6 @@ type strictFuzzPayload struct {
 }
 
 func FuzzCanonicalETC1(f *testing.F) {
-	// Seed from fixtures/parity/etc1_canonical_vectors.json & uds_wire_golden.json & s04.
 	tags, versions, payloads, jsonValues := loadETC1Seeds(f)
 	for i := range tags {
 		var p []byte
@@ -87,7 +86,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 	twoPow127 := new(big.Int).Lsh(big.NewInt(1), 127)
 
 	f.Fuzz(func(t *testing.T, schemaTag string, schemaVersion uint32, payload []byte, rawJSON []byte, intStr string) {
-		// 1. ParseInt128 + two's-complement round-trip against math/big.
 		if parsed, err := canonical.ParseInt128(intStr); err == nil {
 			b := parsed.Bytes()
 			gotBig := new(big.Int).SetBytes(b[:])
@@ -103,7 +101,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 			}
 		}
 
-		// 2. ETC1 encode determinism, header framing, map key ordering invariance, SHA256 & HMAC parity.
 		treeVal := buildFuzzCanonicalValue(payload, 0)
 		if schemaTag == "" {
 			if _, err := canonical.Encode(schemaTag, schemaVersion, treeVal); !errors.Is(err, canonical.ErrEmptySchemaTag) {
@@ -118,7 +115,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 			if err != nil || !bytes.Equal(enc1, enc2) {
 				t.Fatalf("canonical.Encode nondeterministic: err=%v", err)
 			}
-			// Verify ETC1 header prefix: "ETC1" || u64be(len(tag)) || tag || u32be(ver).
 			hdrLen := 4 + 8 + len(schemaTag) + 4
 			if len(enc1) < hdrLen || string(enc1[:4]) != "ETC1" {
 				t.Fatalf("invalid ETC1 header len=%d", len(enc1))
@@ -133,7 +129,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 				t.Fatalf("header version=%d want %d", gotVer, schemaVersion)
 			}
 
-			// SHA256 and HMACSHA256 parity.
 			gotSHA, err := canonical.SHA256(schemaTag, schemaVersion, treeVal)
 			if err != nil {
 				t.Fatalf("canonical.SHA256 failed: %v", err)
@@ -153,7 +148,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 				t.Fatalf("HMACSHA256 mismatch: got %x want %x", gotHMAC, wantHMAC)
 			}
 
-			// Duplicate map key rejection and invalid ValueKind rejection.
 			dupMap := canonical.Map(canonical.Entry(schemaTag, canonical.Null()), canonical.Entry(schemaTag, canonical.Bool(true)))
 			if _, err := canonical.Encode(schemaTag, schemaVersion, dupMap); !errors.Is(err, canonical.ErrDuplicateMapKey) {
 				t.Fatalf("duplicate map key got %v, want ErrDuplicateMapKey", err)
@@ -162,7 +156,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 				t.Fatalf("invalid ValueKind got %v, want ErrInvalidValue", err)
 			}
 
-			// 3. BytesHasher streaming vs one-shot parity AND map entry permutation invariance.
 			i128Val, err := canonical.ParseInt128(intStr)
 			if err != nil {
 				i128Val = canonical.FromInt64(int64(schemaVersion))
@@ -185,7 +178,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 			if err != nil {
 				t.Fatalf("one-shot SHA256 failed: %v", err)
 			}
-			// Reversed map order MUST produce identical bytes and digest.
 			revEntries := slices.Clone(oneShotEntries)
 			slices.Reverse(revEntries)
 			revDigest, err := canonical.SHA256(schemaTag, schemaVersion, canonical.Map(revEntries...))
@@ -193,12 +185,10 @@ func FuzzCanonicalETC1(f *testing.F) {
 				t.Fatalf("map key permutation changed digest: err=%v %x vs %x", err, revDigest, directDigest)
 			}
 
-			// Stream payload in fuzzed variable chunk sizes (including 0-byte chunks).
 			h, err := canonical.NewBytesHasher(schemaTag, schemaVersion, streamEntries, "protected_payload", uint64(len(payload)))
 			if err != nil {
 				t.Fatalf("NewBytesHasher failed: %v", err)
 			}
-			// Always exercise a zero-length update before/between chunks.
 			if err := h.Update(nil); err != nil {
 				t.Fatalf("Update(nil) failed: %v", err)
 			}
@@ -220,7 +210,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 				}
 				rem = rem[n:]
 				if chunkStep > 64 {
-					// Drain remainder in one chunk to keep fuzz iterations O(n).
 					if err := h.Update(rem); err != nil {
 						t.Fatalf("Update(drain=%d) failed: %v", len(rem), err)
 					}
@@ -234,14 +223,12 @@ func FuzzCanonicalETC1(f *testing.F) {
 			if streamDigest != directDigest {
 				t.Fatalf("BytesHasher streaming != one-shot:\nstream: %x\ndirect: %x", streamDigest, directDigest)
 			}
-			// Post-finish misuse MUST fail closed.
 			if err := h.Update([]byte{0}); !errors.Is(err, canonical.ErrInvalidByteStream) {
 				t.Fatalf("post-finish Update got %v, want ErrInvalidByteStream", err)
 			}
 			if _, err := h.Finish(); !errors.Is(err, canonical.ErrInvalidByteStream) {
 				t.Fatalf("second Finish got %v, want ErrInvalidByteStream", err)
 			}
-			// Excess byte overflow MUST fail closed.
 			hOver, err := canonical.NewBytesHasher(schemaTag, schemaVersion, streamEntries, "protected_payload", uint64(len(payload)))
 			if err != nil {
 				t.Fatalf("NewBytesHasher(over) failed: %v", err)
@@ -249,7 +236,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 			if err := hOver.Update(append(slices.Clone(payload), 0xaa)); !errors.Is(err, canonical.ErrInvalidByteStream) {
 				t.Fatalf("excess Update got %v, want ErrInvalidByteStream", err)
 			}
-			// Incomplete stream MUST fail closed when length > 0.
 			if len(payload) > 0 {
 				hShort, err := canonical.NewBytesHasher(schemaTag, schemaVersion, streamEntries, "protected_payload", uint64(len(payload)))
 				if err != nil {
@@ -264,7 +250,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 			}
 		}
 
-		// 4. codec.UnmarshalStrict + MarshalCanonical + PeekTag + UnmarshalAdjacent invariants.
 		var typed strictFuzzPayload
 		typedErr := codec.UnmarshalStrict(rawJSON, &typed)
 		var generic any
@@ -302,7 +287,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 			if err := codec.UnmarshalStrict(canon, &roundTripped); err != nil {
 				t.Fatalf("UnmarshalStrict failed on MarshalCanonical output %s: %v", canon, err)
 			}
-			// Normalize nil vs empty NonNilSlice (omitted slice unmarshals nil, canonicalizes to []).
 			wantTyped := typed
 			if wantTyped.Items == nil {
 				wantTyped.Items = codec.NonNilSlice[string]{}
@@ -314,7 +298,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 			if err != nil || !bytes.Equal(canon, canon2) {
 				t.Fatalf("non-idempotent MarshalCanonical: err=%v %s vs %s", err, canon, canon2)
 			}
-			// Appending a trailing token MUST be rejected by UnmarshalStrict.
 			withTrail := append(append([]byte(nil), rawJSON...), ' ', '1')
 			var trailDst strictFuzzPayload
 			if err := codec.UnmarshalStrict(withTrail, &trailDst); !errors.Is(err, codec.ErrTrailingData) {
@@ -349,8 +332,6 @@ func FuzzCanonicalETC1(f *testing.F) {
 	})
 }
 
-// buildFuzzCanonicalValue constructs a bounded canonical.Value tree driven by fuzz bytes
-// to cover all 7 ETC1 kinds (Null, Bool, Int128, String, Bytes, Seq, Map) without unbounded recursion.
 func buildFuzzCanonicalValue(src []byte, depth int) canonical.Value {
 	if len(src) == 0 || depth >= 4 {
 		return canonical.Bytes(src)

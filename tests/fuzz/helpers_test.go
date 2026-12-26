@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"evertrace/internal/security"
+	"evertrace/core/security"
 )
 
 func fixturePath(relParts ...string) string {

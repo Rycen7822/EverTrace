@@ -1,0 +1,349 @@
+package repo
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"evertrace/core/config"
+	"evertrace/core/model"
+)
+
+func writeFile600(t *testing.T, path string, data []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatalf("chmod %s: %v", path, err)
+	}
+}
+
+func mkdir700(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(path, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	if err := os.Chmod(path, 0o700); err != nil {
+		t.Fatalf("chmod %s: %v", path, err)
+	}
+}
+
+func TestThreeStageAuthorityMatrixAndUntrustedDominance(t *testing.T) {
+	ResetTrustCaches()
+	dir := makePrivateTempDir(t)
+	codexDir := filepath.Join(dir, "codex")
+	piDir := filepath.Join(dir, "pi")
+	geminiDir := filepath.Join(dir, "gemini")
+	agyCLI := filepath.Join(geminiDir, "antigravity-cli")
+	agyCfg := filepath.Join(geminiDir, "config")
+	agyProj := filepath.Join(agyCfg, "projects")
+	for _, p := range []string{codexDir, piDir, geminiDir, agyCLI, agyCfg, agyProj} {
+		mkdir700(t, p)
+	}
+
+	repoCLI := "/tmp/example-agy-cli-repo"
+	repoProj := "/tmp/example-agy-proj-repo"
+	unlisted := "/tmp/unlisted-repo"
+
+	writeFile600(t, filepath.Join(agyCLI, "settings.json"),
+		fmt.Appendf(nil, `{"trustedWorkspaces":[%q]}`+"\n", repoCLI))
+	writeFile600(t, filepath.Join(agyProj, "proj-a.json"),
+		fmt.Appendf(nil, `{"projectResources":{"resources":[{"gitFolder":{"folderUri":"file://%s"}}]}}`+"\n", repoProj))
+
+	ctx := context.Background()
+
+	unavail := NewUnavailableAuthority()
+	if got := unavail.EvaluateTrust(ctx, unlisted); got != model.TrustUnknown {
+		t.Fatalf("Unavailable authority must fail closed, got %s", got)
+	}
+
+	auth := NewCurrentConfigAuthority(codexDir, piDir, agyCfg)
+	if got := auth.EvaluateTrust(ctx, repoCLI); got != model.TrustTrusted {
+		t.Fatalf("expected AGY CLI repo trusted, got %s", got)
+	}
+	if got := auth.EvaluateTrust(ctx, repoProj); got != model.TrustTrusted {
+		t.Fatalf("expected AGY project repo trusted, got %s", got)
+	}
+	if got := auth.EvaluateTrust(ctx, unlisted); got != model.TrustTrusted {
+		t.Fatalf("expected unlisted repo default-trusted, got %s", got)
+	}
+
+	gatedOptIn := auth.WithConfigPolicy(&config.SessionImportConfig{
+		OptInOnly:    true,
+		IncludePaths: []string{repoCLI},
+	})
+	if got := gatedOptIn.EvaluateTrust(ctx, repoCLI); got != model.TrustTrusted {
+		t.Fatalf("included repo should be trusted, got %s", got)
+	}
+	if got := gatedOptIn.EvaluateTrust(ctx, unlisted); got != model.TrustUnknown {
+		t.Fatalf("opt_in_only non-included repo must return Unknown, got %s", got)
+	}
+	gatedExclude := auth.WithConfigPolicy(&config.SessionImportConfig{
+		ExcludePaths: []string{repoCLI},
+	})
+	if got := gatedExclude.EvaluateTrust(ctx, repoCLI); got != model.TrustUnknown {
+		t.Fatalf("excluded repo must return Unknown even if AGY trusts it, got %s", got)
+	}
+	if got := gatedExclude.EvaluateTrust(ctx, repoCLI+"-other"); got != model.TrustTrusted {
+		t.Fatalf("exclude_paths must respect component boundaries, got %s", got)
+	}
+
+	writeFile600(t, filepath.Join(piDir, "trust.json"), fmt.Appendf(nil, `{%q: false}`+"\n", repoCLI))
+	if got := auth.EvaluateTrust(ctx, repoCLI); got != model.TrustUntrusted {
+		t.Fatalf("Pi explicit false must override AGY trusted, got %s", got)
+	}
+
+	writeFile600(t, filepath.Join(codexDir, "config.toml"),
+		fmt.Appendf(nil, "[projects.%q]\ntrust_level = \"untrusted\"\n", repoProj))
+	if got := auth.EvaluateTrust(ctx, repoProj); got != model.TrustUntrusted {
+		t.Fatalf("Codex untrusted must override AGY trusted, got %s", got)
+	}
+}
+
+func TestAgyOverrideDoesNotInheritBrainRootsAndStampCacheInvalidates(t *testing.T) {
+	ResetTrustCaches()
+	dir := makePrivateTempDir(t)
+	defaultGemini := filepath.Join(dir, "default-gemini")
+	overrideGemini := filepath.Join(dir, "override-gemini")
+	for _, g := range []string{defaultGemini, overrideGemini} {
+		mkdir700(t, filepath.Join(g, "antigravity-cli"))
+		mkdir700(t, filepath.Join(g, "config", "projects"))
+	}
+
+	repo := "/tmp/brain-only-repo"
+	writeFile600(t, filepath.Join(defaultGemini, "antigravity-cli", "settings.json"),
+		fmt.Appendf(nil, `{"trustedWorkspaces":[%q]}`+"\n", repo))
+	writeFile600(t, filepath.Join(overrideGemini, "antigravity-cli", "settings.json"),
+		[]byte(`{"trustedWorkspaces":["/tmp/other-override"]}`+"\n"))
+
+	obs := NewObservedAuthority(ObservedTrustRoots{
+		VerifiedAgyConfigRoots: []string{filepath.Join(overrideGemini, "config")},
+		BrainAgyConfigRoots:    []string{filepath.Join(defaultGemini, "config")},
+	})
+	ev := ReadAgyRepositoryTrustAt(context.Background(), filepath.Join(overrideGemini, "config"), repo)
+	if ev.State != model.TrustUnknown {
+		t.Fatalf("override config should not trust brain-only repo, got %s", ev.State)
+	}
+	fullEv := obs.EvaluateTrustEvidence(context.Background(), "/tmp/other-override")
+	if fullEv.State != model.TrustTrusted || len(fullEv.EvidenceRefs) == 0 {
+		t.Fatalf("expected override AGY evidence refs, got %+v", fullEv)
+	}
+	defaultSt, _ := os.Stat(filepath.Join(defaultGemini, "antigravity-cli", "settings.json"))
+	defaultRef := fmt.Sprintf("agy_trust_settings:%d:%d", 0, 0)
+	_ = defaultSt
+	_ = defaultRef
+	for _, r := range obs.EvaluateTrustEvidence(context.Background(), repo).EvidenceRefs {
+		if r == ReadAgyRepositoryTrustAt(context.Background(), filepath.Join(defaultGemini, "config"), repo).EvidenceRefs[0] {
+			t.Fatalf("verified AGY override leaked default brain root trust ref %q", r)
+		}
+	}
+
+	ctx := context.Background()
+	settingsPath := filepath.Join(overrideGemini, "antigravity-cli", "settings.json")
+	if got := ReadAgyRepositoryTrustAt(ctx, filepath.Join(overrideGemini, "config"), "/tmp/other-override").State; got != model.TrustTrusted {
+		t.Fatalf("expected cached trust hit Trusted, got %s", got)
+	}
+	writeFile600(t, settingsPath, []byte(`{"trustedWorkspaces":["/tmp/completely-different-path"]}`+"\n"))
+	if got := ReadAgyRepositoryTrustAt(ctx, filepath.Join(overrideGemini, "config"), "/tmp/other-override").State; got != model.TrustUnknown {
+		t.Fatalf("StampCache failed to invalidate after editing settings.json! got %s", got)
+	}
+	if got := ReadAgyRepositoryTrustAt(ctx, filepath.Join(overrideGemini, "config"), "/tmp/completely-different-path").State; got != model.TrustTrusted {
+		t.Fatalf("expected new path Trusted after edit, got %s", got)
+	}
+
+	moved := filepath.Join(dir, "moved-real-gemini")
+	if err := os.Rename(overrideGemini, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, overrideGemini); err != nil {
+		t.Fatal(err)
+	}
+	if got := ReadAgyRepositoryTrustAt(ctx, filepath.Join(overrideGemini, "config"), "/tmp/completely-different-path").State; got != model.TrustUnknown {
+		t.Fatalf("symlink-replaced .gemini MUST invalidate cache and fail closed, got %s", got)
+	}
+}
+
+func TestPiTrustStoreNearestAncestorNullDeferralAndBOM(t *testing.T) {
+	bom := append([]byte{0xEF, 0xBB, 0xBF}, []byte(`{
+		"/work": true,
+		"/work/denied": false,
+		"/work/inherited/": null,
+		"/solo-null": null
+	}`)...)
+	store, err := ParsePiTrustStore(bom)
+	if err != nil {
+		t.Fatalf("ParsePiTrustStore: %v", err)
+	}
+
+	cases := []struct {
+		path    string
+		want    PiTrustDecision
+		matched string
+	}{
+		{"/work", PiExplicitTrue, "/work"},
+		{"/work/repo/sub", PiExplicitTrue, "/work"},
+		{"/work/denied/nested", PiExplicitFalse, "/work/denied"},
+		{"/work/inherited", PiExplicitTrue, "/work"},
+		{"/solo-null/sub", PiExplicitNull, "/solo-null"},
+		{"/other/repo", PiAbsent, ""},
+	}
+	for _, tc := range cases {
+		ev, err := store.Lookup(tc.path)
+		if err != nil || ev.Decision != tc.want || ev.MatchedPath != tc.matched {
+			t.Fatalf("Lookup(%q): got (%+v, %v), want (%v, %q)", tc.path, ev, err, tc.want, tc.matched)
+		}
+	}
+
+	for _, bad := range [][]byte{
+		[]byte(`[]`),
+		[]byte(`{"/repo": "yes"}`),
+		[]byte(`{"relative/repo": true}`),
+		[]byte(`{"/repo/../escape": true}`),
+		[]byte(`{"/repo": true, "/repo/": false}`),
+		[]byte(`{invalid`),
+	} {
+		if _, err := ParsePiTrustStore(bad); err == nil {
+			t.Fatalf("expected error parsing invalid Pi trust.json: %s", bad)
+		}
+	}
+}
+
+type memGateStore struct {
+	mu     sync.Mutex
+	states map[model.RepositoryID]RepositoryGateState
+}
+
+func (m *memGateStore) LoadRepositoryGateState(_ context.Context, ids []model.RepositoryID) (map[model.RepositoryID]RepositoryGateState, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[model.RepositoryID]RepositoryGateState, len(ids))
+	for _, id := range ids {
+		if st, ok := m.states[id]; ok {
+			out[id] = st
+		}
+	}
+	return out, nil
+}
+
+func (m *memGateStore) MarkTrustRevoked(_ context.Context, repoID model.RepositoryID, recordedAtUs int64) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.states[repoID]
+	if !ok {
+		return ErrInvalidInput
+	}
+	if st.Repository.CapabilityState == nil {
+		st.Repository.CapabilityState = &RepositoryCapabilityState{}
+	}
+	st.Repository.CapabilityState.TrustRevoked = true
+	st.Repository.RecordedAtUs = recordedAtUs
+	m.states[repoID] = st
+	return nil
+}
+
+func TestStickyTrustRevokedAndReadGates(t *testing.T) {
+	ResetTrustCaches()
+	dir := makePrivateTempDir(t)
+	codexDir := filepath.Join(dir, "codex")
+	mkdir700(t, codexDir)
+
+	repoPath := "/tmp/sticky-repo"
+	repoID := model.NewRepositoryID()
+	store := &memGateStore{
+		states: map[model.RepositoryID]RepositoryGateState{
+			repoID: {
+				Repository: RepositoryInstance{
+					RepositoryID:       repoID,
+					RepositoryRevision: 1,
+					CurrentPath:        repoPath,
+				},
+			},
+		},
+	}
+	auth := NewCurrentConfigAuthority(codexDir, "", "")
+	ctx := context.Background()
+	checkReadGate := func(id model.RepositoryID) (bool, error) {
+		blocked, toRevoke, err := AssessRepositoryReads(ctx, store, []model.RepositoryID{id}, auth, nil)
+		if err != nil {
+			return false, err
+		}
+		if _, err := RecordTrustRevocations(ctx, store, toRevoke, 0); err != nil {
+			return false, err
+		}
+		_, isBlocked := blocked[id]
+		return !isBlocked, nil
+	}
+
+	ok, err := checkReadGate(repoID)
+	if err != nil || !ok {
+		t.Fatalf("expected initially allowed, got (%v, %v)", ok, err)
+	}
+
+	cfgPath := filepath.Join(codexDir, "config.toml")
+	writeFile600(t, cfgPath, fmt.Appendf(nil, "[projects.%q]\ntrust_level = \"untrusted\"\n", repoPath))
+	ok, err = checkReadGate(repoID)
+	if err != nil || ok {
+		t.Fatalf("expected untrusted repo blocked, got (%v, %v)", ok, err)
+	}
+	if st := store.states[repoID]; st.Repository.CapabilityState == nil || !st.Repository.CapabilityState.TrustRevoked {
+		t.Fatalf("expected sticky trust_revoked=true to be persisted")
+	}
+
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	ok, err = checkReadGate(repoID)
+	if err != nil || ok {
+		t.Fatalf("sticky trust_revoked must keep repo blocked even after config removal, got (%v, %v)", ok, err)
+	}
+
+	writeFile600(t, cfgPath, fmt.Appendf(nil, "[projects.%q]\ntrust_level = \"trusted\"\n", repoPath))
+	purgedID := model.NewRepositoryID()
+	disabledID := model.NewRepositoryID()
+	store.states[purgedID] = RepositoryGateState{
+		Repository: RepositoryInstance{RepositoryID: purgedID, CurrentPath: repoPath},
+		Purged:     true,
+	}
+	store.states[disabledID] = RepositoryGateState{
+		Repository: RepositoryInstance{RepositoryID: disabledID, CurrentPath: repoPath, UserDisabled: true},
+	}
+	if ok, err := checkReadGate(purgedID); err != nil || ok {
+		t.Fatalf("purged repo must stay blocked")
+	}
+	if ok, err := checkReadGate(disabledID); err != nil || ok {
+		t.Fatalf("user_disabled repo must stay blocked")
+	}
+}
+
+func TestNewRetainedAuthorityWithEnvExpandsPiTildeAndFailsClosed(t *testing.T) {
+	ResetTrustCaches()
+	dir := makePrivateTempDir(t)
+	customPi := filepath.Join(dir, "custom-pi")
+	mkdir700(t, customPi)
+	repoPath := "/tmp/env-pi-untrusted"
+	writeFile600(t, filepath.Join(customPi, "trust.json"), fmt.Appendf(nil, "{%q: false}\n", repoPath))
+
+	env := map[string]string{
+		"HOME":                dir,
+		"PI_CODING_AGENT_DIR": "~/custom-pi",
+	}
+	auth := NewRetainedAuthorityWithEnv(func(k string) (string, bool) {
+		v, ok := env[k]
+		return v, ok
+	})
+	if !auth.Available() {
+		t.Fatalf("expected available authority")
+	}
+	if got := auth.EvaluateTrust(context.Background(), repoPath); got != model.TrustUntrusted {
+		t.Fatalf("expected Pi ~/custom-pi trust.json Untrusted, got %s", got)
+	}
+
+	emptyAuth := NewRetainedAuthorityWithEnv(func(string) (string, bool) { return "", false })
+	if emptyAuth.Available() {
+		t.Fatalf("empty env must produce unavailable authority")
+	}
+}

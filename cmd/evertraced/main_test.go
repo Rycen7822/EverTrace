@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/internal/buildinfo"
-	"evertrace/internal/daemon"
-	"evertrace/internal/ipc"
-	"evertrace/internal/model"
+	"evertrace/app/daemon"
+	"evertrace/core/buildinfo"
+	"evertrace/core/model"
+	"evertrace/edge/ipc"
 )
 
 func TestMainVersionAndInvalidFlags(t *testing.T) {
@@ -101,7 +101,6 @@ func TestMainRealWebLeaseHTTPAndImmediateEOFTeardown(t *testing.T) {
 
 	activeHash := d.ConfigManager().Admit().HashHex()
 
-	// Acquire real embedded WebUI lease via UDS ClientWeb.
 	webClient, err := ipc.Connect(context.Background(), d.SocketPath(), buildinfo.Version, ipc.ClientWeb, 2*time.Second)
 	if err != nil {
 		t.Fatalf("Connect ClientWeb: %v", err)
@@ -116,7 +115,6 @@ func TestMainRealWebLeaseHTTPAndImmediateEOFTeardown(t *testing.T) {
 	boundURL := resp.WebLeaseReady.URL
 	boundAddr := fmt.Sprintf("127.0.0.1:%d", resp.WebLeaseReady.Port)
 
-	// 1. Real HTTP GET / returns 200 HTML shell.
 	httpClient := &http.Client{Timeout: 2 * time.Second}
 	getResp, err := httpClient.Get(boundURL)
 	if err != nil {
@@ -128,7 +126,6 @@ func TestMainRealWebLeaseHTTPAndImmediateEOFTeardown(t *testing.T) {
 		t.Fatalf("GET / status=%d body_len=%d", getResp.StatusCode, len(body))
 	}
 
-	// 2. Real HTTP GET /api/session mints session cookie + CSRF token, then GET /api/status returns daemon health/config status.
 	sessReq, err := http.NewRequest(http.MethodGet, boundURL+"api/session", nil)
 	if err != nil {
 		t.Fatalf("NewRequest(/api/session): %v", err)
@@ -169,7 +166,6 @@ func TestMainRealWebLeaseHTTPAndImmediateEOFTeardown(t *testing.T) {
 		t.Fatalf("/api/status payload = %+v, want mode=normal config_hash=%s", payload, activeHash)
 	}
 
-	// 3. Close UDS WebLease connection -> embedded HTTP TCP listener MUST close immediately!
 	_ = webClient.Close()
 	httpClient.CloseIdleConnections()
 
@@ -208,7 +204,6 @@ func TestMainSubprocessSmokeModesAndSIGTERM(t *testing.T) {
 		t.Fatalf("go build ./cmd/evertraced failed: %v\n%s", err, out)
 	}
 
-	// 1. --version check
 	verOut, err := exec.Command(binPath, "--version").Output()
 	if err != nil {
 		t.Fatalf("evertraced --version failed: %v", err)

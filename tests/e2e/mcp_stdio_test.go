@@ -18,16 +18,16 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/internal/buildinfo"
-	"evertrace/internal/codec"
-	"evertrace/internal/hostwire"
-	"evertrace/internal/ipc"
-	"evertrace/internal/mcp"
-	"evertrace/internal/model"
-	"evertrace/internal/procedure"
-	"evertrace/internal/sqliteutil"
-	"evertrace/internal/store"
-	"evertrace/internal/testkit"
+	"evertrace/core/buildinfo"
+	"evertrace/core/codec"
+	"evertrace/core/model"
+	"evertrace/edge/ipc"
+	"evertrace/edge/mcpstdio"
+	"evertrace/edge/wire"
+	"evertrace/memory/procedure"
+	"evertrace/storage/sqlite"
+	"evertrace/storage/store"
+	"evertrace/tests/testkit"
 )
 
 const (
@@ -218,8 +218,6 @@ func mcpStdioErrorCode(t testing.TB, msg any) int {
 	return int(codeF)
 }
 
-// Port #1 of evertrace-cli/tests/mcp_stdio.rs:
-// stdio_mcp_lifecycle_lists_exactly_one_tool_and_rejects_unknown
 func TestMcpStdioLifecycleListsExactlyOneToolAndRejectsUnknown(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	for _, target := range []string{"evertrace", "evertrace-mcp"} {
@@ -240,11 +238,9 @@ func TestMcpStdioLifecycleListsExactlyOneToolAndRejectsUnknown(t *testing.T) {
 			if len(msgs) != 6 {
 				t.Fatalf("expected 6 responses, got %d: %v", len(msgs), msgs)
 			}
-			// State 1 (AwaitInitialize): tools/list rejected with -32002
 			if got := mcpStdioErrorCode(t, msgs[0]); got != -32002 {
 				t.Fatalf("pre-init tools/list code=%d, want -32002", got)
 			}
-			// initialize negotiates latest supported version and tools-only capability
 			initRes := mcpStdioAsMap(t, mcpStdioAsMap(t, msgs[1])["result"])
 			if initRes["protocolVersion"] != "2025-11-25" {
 				t.Fatalf("protocolVersion=%v, want 2025-11-25", initRes["protocolVersion"])
@@ -253,11 +249,9 @@ func TestMcpStdioLifecycleListsExactlyOneToolAndRejectsUnknown(t *testing.T) {
 			if len(caps) != 1 || caps["tools"] == nil {
 				t.Fatalf("capabilities=%v, want {\"tools\":{}}", caps)
 			}
-			// State 2 (AwaitInitialized): tools/list rejected with -32002
 			if got := mcpStdioErrorCode(t, msgs[2]); got != -32002 {
 				t.Fatalf("pre-initialized tools/list code=%d, want -32002", got)
 			}
-			// State 3 (Ready): tools/list returns exact 1 tool "evertrace"
 			listRes := mcpStdioAsMap(t, mcpStdioAsMap(t, msgs[3])["result"])
 			tools := mcpStdioAsSlice(t, listRes["tools"])
 			if len(tools) != 1 {
@@ -267,11 +261,9 @@ func TestMcpStdioLifecycleListsExactlyOneToolAndRejectsUnknown(t *testing.T) {
 			if tool0["name"] != "evertrace" {
 				t.Fatalf("tool name=%v, want evertrace", tool0["name"])
 			}
-			// Unknown method returns -32601
 			if got := mcpStdioErrorCode(t, msgs[4]); got != -32601 {
 				t.Fatalf("resources/list code=%d, want -32601", got)
 			}
-			// Duplicate initialize in Ready state returns -32600
 			if got := mcpStdioErrorCode(t, msgs[5]); got != -32600 {
 				t.Fatalf("duplicate initialize code=%d, want -32600", got)
 			}
@@ -279,8 +271,6 @@ func TestMcpStdioLifecycleListsExactlyOneToolAndRejectsUnknown(t *testing.T) {
 	}
 }
 
-// Port #2 of evertrace-cli/tests/mcp_stdio.rs:
-// stdio_mcp_negotiates_supported_protocol_version
 func TestMcpStdioNegotiatesSupportedProtocolVersions(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	mcpBin := bins.Require(t, "evertrace-mcp")
@@ -310,14 +300,12 @@ func TestMcpStdioNegotiatesSupportedProtocolVersions(t *testing.T) {
 	}
 }
 
-// Port #3 of evertrace-cli/tests/mcp_stdio.rs:
-// stdio_mcp_2025_03_26_supports_jsonrpc_batches (+ 256-item batch cap enforcement)
 func TestMcpStdio20250326SupportsJSONRPCBatchesAnd256Cap(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	mcpBin := bins.Require(t, "evertrace-mcp")
 	env := testkit.NewEnv(t)
 
-	overBatch := make([]any, mcp.MaxBatchItems+2)
+	overBatch := make([]any, mcpstdio.MaxBatchItems+2)
 	for i := range overBatch {
 		overBatch[i] = map[string]any{"jsonrpc": "2.0", "id": 1000 + i, "method": "ping"}
 	}
@@ -359,39 +347,33 @@ func TestMcpStdio20250326SupportsJSONRPCBatchesAnd256Cap(t *testing.T) {
 		t.Fatalf("batch[1]=%v, want id=3 result={}", b1)
 	}
 
-	// Empty batch `[]` -> -32600
 	if got := mcpStdioErrorCode(t, msgs[2]); got != -32600 {
 		t.Fatalf("empty batch code=%d, want -32600", got)
 	}
 
-	// Single ping after empty batch succeeds
 	ping4 := mcpStdioAsMap(t, msgs[3])
 	if int(ping4["id"].(float64)) != 4 || len(mcpStdioAsMap(t, ping4["result"])) != 0 {
 		t.Fatalf("ping4=%v", ping4)
 	}
 
-	// 258-item batch: first 256 succeed, items 257-258 return -32600
 	overResp := mcpStdioAsSlice(t, msgs[4])
-	if len(overResp) != mcp.MaxBatchItems+2 {
-		t.Fatalf("overResp len=%d, want %d", len(overResp), mcp.MaxBatchItems+2)
+	if len(overResp) != mcpstdio.MaxBatchItems+2 {
+		t.Fatalf("overResp len=%d, want %d", len(overResp), mcpstdio.MaxBatchItems+2)
 	}
-	for i := 0; i < mcp.MaxBatchItems; i++ {
+	for i := 0; i < mcpstdio.MaxBatchItems; i++ {
 		item := mcpStdioAsMap(t, overResp[i])
 		if item["result"] == nil {
 			t.Fatalf("overResp[%d] expected result, got %v", i, item)
 		}
 	}
-	for i := mcp.MaxBatchItems; i < len(overResp); i++ {
+	for i := mcpstdio.MaxBatchItems; i < len(overResp); i++ {
 		if code := mcpStdioErrorCode(t, overResp[i]); code != -32600 {
 			t.Fatalf("overResp[%d] code=%d, want -32600", i, code)
 		}
 	}
 }
 
-// Port #4 of evertrace-cli/tests/mcp_stdio.rs:
-// stdio_tool_call_uses_one_persistent_mcp_uds_connection
 func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.T) {
-	// Wire contract: client MUST NOT be able to supply `revisions` inside mcp_returned.
 	badWire := fmt.Sprintf(`{"kind":"mcp_returned","body":{"request_id":%q,"revisions":[]}}`, model.NewRequestID().String())
 	var badCmd ipc.Command
 	if err := codec.UnmarshalStrict([]byte(badWire), &badCmd); err == nil {
@@ -530,7 +512,6 @@ func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.
 			}
 			mu.Unlock()
 
-			// Broken stdout pipe test: process exits non-zero and NEVER sends McpReturned!
 			cmd := exec.Command(bin, "--config", env.ConfigPath, "--mcp")
 			cmd.Dir = env.Root
 			cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + env.HomeDir}
@@ -556,7 +537,6 @@ func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.
 			if err != nil || strings.TrimSpace(firstLine) == "" {
 				t.Fatalf("failed reading init line: %q err=%v", firstLine, err)
 			}
-			// Break stdout pipe BEFORE issuing tools/call!
 			_ = stdoutPipe.Close()
 
 			notiLine, _ := codec.MarshalCanonical(mcpStdioJSONRPCInitialized())
@@ -580,7 +560,6 @@ func TestMcpStdioToolCallUsesOnePersistentUDSConnectionAndBrokenPipe(t *testing.
 				t.Fatalf("broken stdout pipe MUST NOT advance McpReturned (want 1, got %d)", gotConfirms)
 			}
 
-			// Direct UDS fencing checks: cross-connection, wrong request_id, duplicate McpReturned rejected!
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			first, err := ipc.Connect(ctx, env.SocketPath, "s25-return", ipc.ClientMCP, 2*time.Second)
@@ -712,8 +691,6 @@ func mcpStdioRunBatchConfirmCase(t *testing.T, label string, objectRef *string, 
 	return append([]mcpStdioBatchConfirm(nil), confirms...)
 }
 
-// Port #5 of evertrace-cli/tests/mcp_stdio.rs:
-// stdio_mcp_batch_confirms_every_procedure_bearing_search
 func TestMcpStdioBatchConfirmsEveryProcedureBearingSearch(t *testing.T) {
 	confirmed := mcpStdioRunBatchConfirmCase(t, "batch-ack", nil, []any{
 		mcpStdioJSONRPCToolCall(2, "search", "first", nil),
@@ -725,8 +702,6 @@ func TestMcpStdioBatchConfirmsEveryProcedureBearingSearch(t *testing.T) {
 	}
 }
 
-// Port #6 of evertrace-cli/tests/mcp_stdio.rs:
-// stdio_mcp_batch_confirms_duplicate_procedure_with_different_revisions
 func TestMcpStdioBatchConfirmsDuplicateProcedureWithDifferentRevisions(t *testing.T) {
 	confirmed := mcpStdioRunBatchConfirmCase(t, "batch-revs", mcpStdioStrPtr(mcpStdioProcRef), []any{
 		mcpStdioJSONRPCToolCall(2, "search", "first", nil),
@@ -740,8 +715,6 @@ func TestMcpStdioBatchConfirmsDuplicateProcedureWithDifferentRevisions(t *testin
 	}
 }
 
-// Port #7 of evertrace-cli/tests/mcp_stdio.rs:
-// stdio_mcp_batch_allows_more_than_64_non_search_calls_and_bounds_searches
 func TestMcpStdioBatchAllowsMoreThan64NonSearchCallsAndBoundsSearches(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	mcpBin := bins.Require(t, "evertrace-mcp")
@@ -860,8 +833,6 @@ func TestMcpStdioBatchAllowsMoreThan64NonSearchCallsAndBoundsSearches(t *testing
 	}
 }
 
-// Port #8 of evertrace-cli/tests/mcp_stdio.rs:
-// stdio_mcp_batch_wire_error_on_return_keeps_connection_and_confirms_next
 func TestMcpStdioBatchWireErrorOnReturnKeepsConnectionAndConfirmsNext(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	mcpBin := bins.Require(t, "evertrace-mcp")
@@ -950,7 +921,6 @@ func TestMcpStdioBatchWireErrorOnReturnKeepsConnectionAndConfirmsNext(t *testing
 	}
 }
 
-// Invalid CLI flags on compiled evertrace-mcp MUST exit with code 2 and empty stdout.
 func TestMcpStdioInvalidFlagsExit2(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	mcpBin := bins.Require(t, "evertrace-mcp")
@@ -986,23 +956,18 @@ func TestMcpStdioInvalidFlagsExit2(t *testing.T) {
 			if stdout.Len() != 0 {
 				t.Fatalf("args=%v: expected empty stdout on error, got %q", args, stdout.String())
 			}
-			if !strings.Contains(stderr.String(), mcp.OnlyMCPModeMessage) {
-				t.Fatalf("args=%v: stderr=%q missing %q", args, stderr.String(), mcp.OnlyMCPModeMessage)
+			if !strings.Contains(stderr.String(), mcpstdio.OnlyMCPModeMessage) {
+				t.Fatalf("args=%v: stderr=%q missing %q", args, stderr.String(), mcpstdio.OnlyMCPModeMessage)
 			}
 		})
 	}
 }
 
-// End-to-end black-box test driving compiled `evertrace-mcp --mcp` + compiled `evertrace-hook`
-// against REAL compiled `evertraced` — verifying version negotiation, search/get, post-stdout
-// `McpReturned` advancing SQLite `procedure_usages` from `routed` -> `returned`, AND broken
-// stdout pipe leaving SQLite `procedure_usages` at `routed`!
 func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	env := testkit.NewEnv(t)
 	env.WriteConfig(t, "[llm]\nenabled = false\n")
 
-	// Seed a real git workspace trusted in Codex config.toml.
 	repoDir := filepath.Join(env.Root, "ws-repo")
 	gitRepo := testkit.InitGitRepo(t, repoDir)
 	gitRepo.CommitFile(t, "README.md", []byte("# real mcp stdio e2e\n"), "init")
@@ -1011,8 +976,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 	codexCfgPath := filepath.Join(codexRoot.CodexHome, "config.toml")
 	testkit.WriteFile600(t, codexCfgPath, []byte(fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", repoDir)))
 
-	// Seed SQLite directly (before starting compiled evertraced) with a repository,
-	// worktree, active work chain, active attempt, atom, and tracked procedure.
 	st, err := store.OpenWriter(env.DataDir)
 	if err != nil {
 		t.Fatalf("store.OpenWriter: %v", err)
@@ -1429,13 +1392,11 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		t.Fatalf("close seeded store: %v", err)
 	}
 
-	// Boot REAL compiled static `evertraced` against our seeded SQLite store!
 	daemonProc := testkit.StartDaemon(t, env, testkit.DaemonOptions{
 		Env: []string{"CODEX_HOME=" + codexRoot.CodexHome},
 	})
 	defer func() { _ = daemonProc.Stop(3 * time.Second) }()
 
-	// Helper: issue a real @bound:v1: workspace via compiled `evertrace-hook` -> real `evertraced`!
 	hookHarness := testkit.NewHookHarness(t, env)
 	issueBoundWorkspace := func(toolUseID, action, input string) string {
 		t.Helper()
@@ -1452,7 +1413,7 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 				"input":     input,
 				"refs":      []string{},
 			},
-			"tool_name":       hostwire.EvertraceToolName,
+			"tool_name":       wire.EvertraceToolName,
 			"tool_use_id":     toolUseID,
 			"transcript_path": nil,
 			"turn_id":         "turn-real-1",
@@ -1478,7 +1439,7 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 
 	readUsageStages := func() []model.ProcedureUsageStage {
 		t.Helper()
-		conn, err := sqliteutil.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 1000)
+		conn, err := sqlite.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 1000)
 		if err != nil {
 			t.Fatalf("OpenReadOnlyNoFollow: %v", err)
 		}
@@ -1503,8 +1464,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		return stages
 	}
 
-	// Phase A: Broken stdout pipe against REAL compiled `evertraced` ->
-	// `evertrace-mcp` exits non-zero, procedure usage stays at `routed` (NEVER `returned`)!
 	boundBroken := issueBoundWorkspace("tool-broken-pipe", "search", canaryToken)
 	{
 		cmd := exec.Command(bins.Require(t, "evertrace-mcp"), "--config", env.ConfigPath, "--mcp")
@@ -1527,7 +1486,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		if _, err := r.ReadString('\n'); err != nil {
 			t.Fatalf("read init: %v", err)
 		}
-		// Break stdout before sending tools/call.
 		_ = stdoutPipe.Close()
 
 		notiLine, _ := codec.MarshalCanonical(mcpStdioJSONRPCInitialized())
@@ -1559,8 +1517,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 			stagesAfterBroken, model.UsageStageRouted)
 	}
 
-	// Phase B: Healthy stdout flush against REAL compiled `evertraced` ->
-	// `evertrace-mcp` flushes stdout AND sends `McpReturned`, advancing stage to `returned`!
 	boundOK := issueBoundWorkspace("tool-healthy-flush", "search", canaryToken)
 	boundGet := issueBoundWorkspace("tool-healthy-get", "get", atomID.String())
 	drv := testkit.StartMcpStdioDriver(t, env, testkit.McpDriverOptions{
@@ -1610,7 +1566,6 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		t.Fatalf("evertrace-mcp exit failed: %v stderr=%q", err, drv.Stderr())
 	}
 
-	// Verify `get` returned our seeded atom cleanly.
 	var getBody struct {
 		StructuredContent ipc.McpResultEnvelope `json:"structuredContent"`
 		IsError           bool                  `json:"isError"`
@@ -1622,14 +1577,12 @@ func TestMcpStdioRealCompiledDaemonPostStdoutReturnedAndBrokenPipe(t *testing.T)
 		t.Fatalf("unexpected get envelope: %+v", getBody.StructuredContent)
 	}
 
-	// Verify real `evertraced` advanced the single current procedure_usages row from `routed` -> `returned`.
 	stagesAfterFlush := readUsageStages()
 	if len(stagesAfterFlush) != 1 || stagesAfterFlush[0] != model.UsageStageReturned {
 		t.Fatalf("after healthy stdout flush, procedure_usages stages=%v, want [%s]",
 			stagesAfterFlush, model.UsageStageReturned)
 	}
 
-	// Verify daemon stays healthy and prints clean build version.
 	health, err := daemonProc.Health(context.Background())
 	if err != nil || !health.Validate() {
 		t.Fatalf("daemon health after MCP E2E: health=%+v err=%v", health, err)

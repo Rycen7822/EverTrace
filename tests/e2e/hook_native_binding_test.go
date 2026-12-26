@@ -15,13 +15,13 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/internal/codec"
-	"evertrace/internal/hostwire"
-	"evertrace/internal/ipc"
-	"evertrace/internal/model"
-	"evertrace/internal/sqliteutil"
-	"evertrace/internal/store"
-	"evertrace/internal/testkit"
+	"evertrace/core/codec"
+	"evertrace/core/model"
+	"evertrace/edge/ipc"
+	"evertrace/edge/wire"
+	"evertrace/storage/sqlite"
+	"evertrace/storage/store"
+	"evertrace/tests/testkit"
 )
 
 func hookBindAssertZeroSpoolAndCASFiles(t testing.TB, env *testkit.TestEnv) {
@@ -55,15 +55,13 @@ func hookBindAssertZeroSpoolAndCASFiles(t testing.TB, env *testkit.TestEnv) {
 	}
 }
 
-// Port #1 of evertrace-hook/tests/native_binding.rs:
-// stable_launcher_performs_native_pretooluse_uds_issue_and_exact_rewrite
 func TestHookNativeStableLauncherPreToolUseUDSIssueAndExactRewrite(t *testing.T) {
 	env := testkit.NewEnv(t)
 	snap := env.PublishSnapshot(t, testkit.SnapshotOptions{
 		Generation:                 1,
-		RecoveryGate:               hostwire.RecoveryGateDisabled,
+		RecoveryGate:               wire.RecoveryGateDisabled,
 		RecoveryPreflightTimeoutMs: 250,
-		RecallCueGate:              hostwire.RecallCueGateDisabled,
+		RecallCueGate:              wire.RecallCueGateDisabled,
 	})
 	if limits, err := snap.SpoolLimits(); err != nil ||
 		limits.HighWatermarkBytes != 256*1024 ||
@@ -110,7 +108,7 @@ func TestHookNativeStableLauncherPreToolUseUDSIssueAndExactRewrite(t *testing.T)
 	harness := testkit.NewHookHarness(t, env)
 	native := fmt.Sprintf(
 		`{"agent_id":"agent-native","cwd":"/workspace/project","hook_event_name":"PreToolUse","model":"gpt-5","permission_mode":"default","session_id":"session-native","tool_input":{"action":"search","workspace":"@active","input":"needle","refs":["atom:a"]},"tool_name":%q,"tool_use_id":"tool-native","transcript_path":null,"turn_id":"turn-native"}`,
-		hostwire.EvertraceToolName,
+		wire.EvertraceToolName,
 	)
 
 	res := harness.Invoke(context.Background(), []byte(native))
@@ -129,12 +127,11 @@ func TestHookNativeStableLauncherPreToolUseUDSIssueAndExactRewrite(t *testing.T)
 		t.Fatalf("expected 1 IssueMcpBinding RPC, got %d", gotCalls)
 	}
 
-	// Shut down mock server so socket is offline for unchanged/error fallback checks.
 	_ = srv.Close()
 
 	for i, unchanged := range []string{
-		strings.Replace(native, hostwire.EvertraceToolName, "mcp__other__evertrace", 1),
-		native, // daemon offline -> silent pass-through
+		strings.Replace(native, wire.EvertraceToolName, "mcp__other__evertrace", 1),
+		native,
 		strings.Replace(native, "{", `{"unknown":true,`, 1),
 	} {
 		out := harness.Invoke(context.Background(), []byte(unchanged))
@@ -146,8 +143,6 @@ func TestHookNativeStableLauncherPreToolUseUDSIssueAndExactRewrite(t *testing.T)
 	hookBindAssertZeroSpoolAndCASFiles(t, env)
 }
 
-// Port #2 of evertrace-hook/tests/native_binding.rs:
-// pi_hooks_bind_nested_codemode_skip_recall_cue_and_notify_without_spool
 func TestHookNativePiHooksBindNestedCodemodeSkipRecallCueAndNotifyWithoutSpool(t *testing.T) {
 	env := testkit.NewEnv(t)
 	projectSessions := filepath.Join(env.Root, "sessions", "--workspace-project--")
@@ -160,11 +155,11 @@ func TestHookNativePiHooksBindNestedCodemodeSkipRecallCueAndNotifyWithoutSpool(t
 		sessionID,
 	)))
 
-	var needHash hostwire.Digest32
+	var needHash wire.Digest32
 	for i := range needHash {
 		needHash[i] = 8
 	}
-	cue := hostwire.RecallCueSnapshot{
+	cue := wire.RecallCueSnapshot{
 		SessionID:             sessionID,
 		ExecutionLaneID:       model.NewExecutionLaneID().String(),
 		HostLaneKey:           "lane:pi",
@@ -178,11 +173,11 @@ func TestHookNativePiHooksBindNestedCodemodeSkipRecallCueAndNotifyWithoutSpool(t
 
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
 		Generation:                 1,
-		RecoveryGate:               hostwire.RecoveryGateDisabled,
+		RecoveryGate:               wire.RecoveryGateDisabled,
 		RecoveryPreflightTimeoutMs: 250,
-		RecallCueGate:              hostwire.RecallCueGateActive,
+		RecallCueGate:              wire.RecallCueGateActive,
 		RecallCueAdapterManifestID: "native-hook-v1-generation-1",
-		RecallCues:                 []hostwire.RecallCueSnapshot{cue},
+		RecallCues:                 []wire.RecallCueSnapshot{cue},
 	})
 
 	var (
@@ -264,14 +259,13 @@ func TestHookNativePiHooksBindNestedCodemodeSkipRecallCueAndNotifyWithoutSpool(t
 
 	preEvertrace := fmt.Sprintf(
 		`{"host_kind":"pi","cwd":"/workspace/project","hook_event_name":"PreToolUse","model":"claude-sonnet-4-5","permission_mode":"default","session_id":%q,"tool_input":{"action":"search","workspace":"@active","input":"needle","refs":[]},"tool_name":%q,"tool_use_id":"call_1/0","transcript_path":%q,"turn_id":"turn-1"}`,
-		sessionID, hostwire.EvertraceToolName, transcript,
+		sessionID, wire.EvertraceToolName, transcript,
 	)
 	wantBound := `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"action":"search","workspace":"@bound:v1:01234567890123456789012345678901","input":"needle","refs":[]}}}`
 	if out := invoke(preEvertrace); out != wantBound {
 		t.Fatalf("PreToolUse evertrace stdout=%q, want %q", out, wantBound)
 	}
 
-	// Non-evertrace PreToolUse with recovery Disabled -> 0 IPC, empty stdout.
 	preBash := fmt.Sprintf(
 		`{"host_kind":"pi","cwd":"/workspace/project","hook_event_name":"PreToolUse","model":"claude-sonnet-4-5","permission_mode":"default","session_id":%q,"tool_input":{"command":"echo ok"},"tool_name":"bash","tool_use_id":"call_1/0","transcript_path":%q,"turn_id":"turn-1"}`,
 		sessionID, transcript,
@@ -306,8 +300,6 @@ func TestHookNativePiHooksBindNestedCodemodeSkipRecallCueAndNotifyWithoutSpool(t
 	hookBindAssertZeroSpoolAndCASFiles(t, env)
 }
 
-// Port #3 of evertrace-hook/tests/native_binding.rs:
-// pi_bash_recovery_barrier_allows_complete_blocks_fail_closed_and_skips_complex_shell
 func TestHookNativePiBashRecoveryBarrierAllowsCompleteBlocksFailClosedAndSkipsComplexShell(t *testing.T) {
 	env := testkit.NewEnv(t)
 	worktree := filepath.Join(env.Root, "repo")
@@ -316,10 +308,10 @@ func TestHookNativePiBashRecoveryBarrierAllowsCompleteBlocksFailClosedAndSkipsCo
 
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
 		Generation:                 1,
-		RecoveryGate:               hostwire.RecoveryGateActive,
+		RecoveryGate:               wire.RecoveryGateActive,
 		RecoveryAdapterManifestID:  "native-hook-v1-generation-1",
 		RecoveryPreflightTimeoutMs: 1_000,
-		RecallCueGate:              hostwire.RecallCueGateDisabled,
+		RecallCueGate:              wire.RecallCueGateDisabled,
 		ConfigHashByte:             2,
 	})
 
@@ -343,10 +335,8 @@ func TestHookNativePiBashRecoveryBarrierAllowsCompleteBlocksFailClosedAndSkipsCo
 
 			switch cur {
 			case 2:
-				// NotAdmitted -> hook returns explicit allow.
 				return ipc.Response{}, model.NewError(model.ErrorUntrusted, "not admitted")
 			case 3:
-				// Probe Internal error -> hook MUST fail-closed deny.
 				return ipc.Response{}, model.NewError(model.ErrorInternal, "probe error")
 			case 0, 4:
 				bid := model.NewRecoveryBundleID()
@@ -401,28 +391,23 @@ func TestHookNativePiBashRecoveryBarrierAllowsCompleteBlocksFailClosedAndSkipsCo
 		return res.Stdout
 	}
 
-	// Step 0: matched destructive command with Complete snapshot -> explicit allow JSON.
 	if out := invokeBashAt(worktree, "call_1", "git reset --hard"); !strings.Contains(out, `"permissionDecision":"allow"`) {
 		t.Fatalf("step 0 expected allow, got %q", out)
 	}
 
-	// Step 1: chained destructive command with Failed snapshot -> fail-closed deny.
 	out1 := invokeBashAt(worktree, "call_2", "cd sub && git reset --hard")
 	if !strings.Contains(out1, `"permissionDecision":"deny"`) || !strings.Contains(out1, "Blocked by EverTrace recovery barrier") {
 		t.Fatalf("step 1 expected fail-closed deny, got %q", out1)
 	}
 
-	// Step 2: benign rm of untracked file -> NotAdmitted (ErrorUntrusted) -> explicit allow.
 	if out := invokeBashAt(worktree, "call_2b", "rm untracked.txt"); !strings.Contains(out, `"permissionDecision":"allow"`) {
 		t.Fatalf("step 2 expected allow after NotAdmitted, got %q", out)
 	}
 
-	// Step 3: daemon probe Internal error -> fail-closed deny (NOT allow).
 	if out := invokeBashAt(worktree, "call_2c", "git reset --hard"); !strings.Contains(out, `"permissionDecision":"deny"`) {
 		t.Fatalf("step 3 expected fail-closed deny on Internal error, got %q", out)
 	}
 
-	// Step 4: non-read-only Pi custom tool triggers RecoveryBarrier -> allow on Complete.
 	customPayload := map[string]any{
 		"host_kind":       "pi",
 		"cwd":             worktree,
@@ -447,15 +432,12 @@ func TestHookNativePiBashRecoveryBarrierAllowsCompleteBlocksFailClosedAndSkipsCo
 		t.Fatalf("expected 5 RecoveryBarrier steps, got %d", gotSteps)
 	}
 
-	// Close mock daemon so socket is now unreachable.
 	_ = srv.Close()
 
-	// Offline custom Pi tool -> fail-closed deny.
 	if res := harness.InvokeJSON(context.Background(), customPayload); !strings.Contains(res.Stdout, `"permissionDecision":"deny"`) {
 		t.Fatalf("offline custom tool expected fail-closed deny, got %+v", res)
 	}
 
-	// Truncated bash tool_input (`{_truncated: true}`) under Active mode -> fail-closed deny.
 	truncRes := harness.InvokeJSON(context.Background(), map[string]any{
 		"host_kind":       "pi",
 		"cwd":             worktree,
@@ -473,7 +455,6 @@ func TestHookNativePiBashRecoveryBarrierAllowsCompleteBlocksFailClosedAndSkipsCo
 		t.Fatalf("truncated bash expected fail-closed deny, got %+v", truncRes)
 	}
 
-	// Complex shell ($VAR, leading complex segment, pipe into rm) stays Unknown -> allow without barrier RPC.
 	for _, tc := range []struct {
 		id  string
 		cmd string
@@ -487,7 +468,6 @@ func TestHookNativePiBashRecoveryBarrierAllowsCompleteBlocksFailClosedAndSkipsCo
 		}
 	}
 
-	// Matched destructive commands (incl. trailing pipe and parent-dir cd from subdir) deny when daemon unreachable.
 	for _, tc := range []struct {
 		cwd string
 		id  string
@@ -502,22 +482,18 @@ func TestHookNativePiBashRecoveryBarrierAllowsCompleteBlocksFailClosedAndSkipsCo
 		}
 	}
 
-	// Zero-spool Go v2 invariant: 0 spool/CAS files created across the entire barrier suite!
 	hookBindAssertZeroSpoolAndCASFiles(t, env)
 }
 
-// Port #4 of evertrace-hook/tests/native_binding.rs:
-// pi_extension_respects_snapshot_recovery_timeout_and_fails_closed_on_hook_error
-// Drives REAL Node.js executing unmodified internal/hostwire/pi/assets/evertrace_pi_extension.ts!
 func TestHookNativePiExtensionNodeJSRespectsSnapshotTimeoutFailClosedAndBudgets(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	realHook := bins.Require(t, "evertrace-hook")
 	env := testkit.NewEnv(t)
 
-	publishGate := func(gate hostwire.RecoveryGateMode, timeoutMs uint32) {
+	publishGate := func(gate wire.RecoveryGateMode, timeoutMs uint32) {
 		t.Helper()
 		manifest := ""
-		if gate == hostwire.RecoveryGateActive {
+		if gate == wire.RecoveryGateActive {
 			manifest = "native-hook-v1-generation-1"
 		}
 		env.PublishSnapshot(t, testkit.SnapshotOptions{
@@ -525,11 +501,11 @@ func TestHookNativePiExtensionNodeJSRespectsSnapshotTimeoutFailClosedAndBudgets(
 			RecoveryGate:               gate,
 			RecoveryAdapterManifestID:  manifest,
 			RecoveryPreflightTimeoutMs: timeoutMs,
-			RecallCueGate:              hostwire.RecallCueGateDisabled,
+			RecallCueGate:              wire.RecallCueGateDisabled,
 			ConfigHashByte:             3,
 		})
 	}
-	publishGate(hostwire.RecoveryGateActive, 500)
+	publishGate(wire.RecoveryGateActive, 500)
 
 	allowJSON := `#!/bin/sh
 printf '%s' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'
@@ -547,13 +523,11 @@ exit 0
 		SessionID: "sid-1",
 	}
 
-	// Active recovery + healthy allow hook -> allowed (Blocked=false).
 	okRunner := testkit.NewPiExtensionRunner(t, okHook, env.SnapshotPath)
 	if res := okRunner.RunToolCall(t, baseCtx, "bash", "tc1", map[string]any{"command": "git reset --hard"}); res.Blocked {
 		t.Fatalf("healthy allow hook unexpectedly blocked: %+v", res)
 	}
 
-	// Active recovery + silent exit-0 / exit-1 / missing executable / timeout -> fail-closed block!
 	for _, stub := range []struct {
 		name string
 		path string
@@ -570,8 +544,7 @@ exit 0
 		}
 	}
 
-	// Active recovery with 25s timeout (>15s) allows a 1s slow hook emitting allow JSON.
-	publishGate(hostwire.RecoveryGateActive, 25_000)
+	publishGate(wire.RecoveryGateActive, 25_000)
 	slowOkHook := testkit.WriteStubHookScript(t, stubsDir, "hook-slow-ok.sh",
 		"#!/bin/sh\nsleep 1\nprintf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\"}}'\nexit 0\n")
 	slowOkRunner := testkit.NewPiExtensionRunner(t, slowOkHook, env.SnapshotPath)
@@ -579,8 +552,7 @@ exit 0
 		t.Fatalf("25s timeout with 1s slow allow hook unexpectedly blocked: %+v", res)
 	}
 
-	// Disabled recovery + failing/silent hooks -> NEVER blocks user bash commands.
-	publishGate(hostwire.RecoveryGateDisabled, 500)
+	publishGate(wire.RecoveryGateDisabled, 500)
 	for _, stubPath := range []string{failHook, silentExit0Hook} {
 		runner := testkit.NewPiExtensionRunner(t, stubPath, env.SnapshotPath)
 		if res := runner.RunToolCall(t, baseCtx, "bash", "tc1", map[string]any{"command": "git reset --hard"}); res.Blocked {
@@ -588,11 +560,7 @@ exit 0
 		}
 	}
 
-	// R3-2 + R4-1: Real Node.js extension -> REAL compiled `evertrace-hook` size budget split!
-	// - r1: 40-KiB bash with 40,000 backslashes (serializes >64 KiB, <=256 KiB) -> intact to evertrace-hook -> denied (offline daemon)
-	// - r2: >256 KiB serialized bash -> blocked directly by extension ("exceeds preflight size limit")
-	// - r3: 70-KiB raw command (<=256 KiB transport, >64 KiB classifier) -> denied by evertrace-hook ("exceeds classifier budget" / command_too_large)
-	publishGate(hostwire.RecoveryGateActive, 500)
+	publishGate(wire.RecoveryGateActive, 500)
 	realRunner := testkit.NewPiExtensionRunner(t, realHook, env.SnapshotPath)
 	escapedCmd := `git reset --hard && printf '` + strings.Repeat(`\`, 40_000) + `'`
 	hugeCmd := "echo " + strings.Repeat("a", 270_000)
@@ -621,8 +589,7 @@ exit 0
 		t.Fatalf("r3 (70 KiB > 64 KiB classifier) expected command_too_large block, got %s", r3)
 	}
 
-	// Disabled mode MUST NOT block any of r1, r2, r3!
-	publishGate(hostwire.RecoveryGateDisabled, 500)
+	publishGate(wire.RecoveryGateDisabled, 500)
 	disabledRes := realRunner.Run(t, bsCtx, budgetSteps)
 	for i, s := range disabledRes.Steps {
 		if string(s.Result) != "null" {
@@ -630,8 +597,7 @@ exit 0
 		}
 	}
 
-	// R3-5: Turn-1 `pendingFresh` early confirmation on `message_start` right after lazy JSONL creation!
-	publishGate(hostwire.RecoveryGateActive, 500)
+	publishGate(wire.RecoveryGateActive, 500)
 	logFile := filepath.Join(env.Root, "fresh-events.log")
 	logHook := testkit.WriteStubHookScript(t, stubsDir, "hook-log.sh", fmt.Sprintf(
 		"#!/bin/sh\ncat >> %q\nprintf '\\n' >> %q\nexit 0\n",
@@ -696,14 +662,11 @@ exit 0
 	hookBindAssertZeroSpoolAndCASFiles(t, env)
 }
 
-// Full-stack E2E: REAL Node.js executing unmodified `evertrace_pi_extension.ts` ->
-// REAL compiled `evertrace-hook` -> REAL compiled `evertraced` -> REAL compiled `evertrace-mcp --mcp`!
 func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	env := testkit.NewEnv(t)
 	env.WriteConfig(t, "[llm]\nenabled = false\n")
 
-	// Prepare git repo trusted in Pi's trust.json.
 	repoDir := filepath.Join(env.Root, "pi-ws")
 	gitRepo := testkit.InitGitRepo(t, repoDir)
 	gitRepo.CommitFile(t, "main.go", []byte("package main\n"), "init")
@@ -711,14 +674,12 @@ func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T)
 	piRoot := testkit.NewPiFixtureRoot(t, env.HomeDir)
 	piRoot.WriteTrustJSON(t, map[string]*bool{repoDir: testkit.BoolPtr(true)})
 
-	// Start REAL compiled static `evertraced`.
 	daemonProc := testkit.StartDaemon(t, env, testkit.DaemonOptions{
 		Env: []string{"PI_CODING_AGENT_DIR=" + piRoot.AgentDir},
 	})
 	defer func() { _ = daemonProc.Stop(3 * time.Second) }()
 
-	// Verify real daemon published ETRUN001 v4 snapshot.
-	if _, err := hostwire.LoadRuntimeSnapshot(env.SnapshotPath); err != nil {
+	if _, err := wire.LoadRuntimeSnapshot(env.SnapshotPath); err != nil {
 		t.Fatalf("daemon did not publish valid ETRUN001 v4 snapshot: %v", err)
 	}
 
@@ -741,15 +702,13 @@ func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T)
 		ModelID:       "claude-sonnet-4-5",
 	}
 
-	// Execute full Turn-1 lazy lifecycle + MCP PreToolUse `@bound:v1:` in-place rewrite
-	// through REAL Node.js -> REAL compiled `evertrace-hook` -> REAL compiled `evertraced`!
 	runRes := runner.Run(t, ctxSpec, []testkit.PiEventStep{
 		{Event: "session_start", Payload: map[string]any{"reason": "startup"}},
 		{Event: "before_agent_start", Payload: map[string]any{"messageType": "user", "prompt": "hello pi e2e"}},
 		{Event: "create_file", FilePath: lazySession, FileContent: headerLine},
 		{Event: "message_start", Payload: map[string]any{}},
 		{Event: "tool_call", Payload: map[string]any{
-			"toolName":   hostwire.EvertraceToolName,
+			"toolName":   wire.EvertraceToolName,
 			"toolCallId": "pi-call-1",
 			"input": map[string]any{
 				"action":    "search",
@@ -764,17 +723,15 @@ func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T)
 		t.Fatalf("expected 6 steps, got %d", len(runRes.Steps))
 	}
 
-	// Verify `event.input.workspace` was rewritten in-place to `@bound:v1:...` by real daemon!
 	var mutated map[string]any
 	if err := json.Unmarshal(runRes.Steps[4].MutatedInput, &mutated); err != nil {
 		t.Fatalf("unmarshal mutated_input (%s): %v", string(runRes.Steps[4].MutatedInput), err)
 	}
 	boundWS, _ := mutated["workspace"].(string)
-	if !strings.HasPrefix(boundWS, hostwire.BoundWorkspacePrefix) {
+	if !strings.HasPrefix(boundWS, wire.BoundWorkspacePrefix) {
 		t.Fatalf("expected Node Pi extension to rewrite workspace to @bound:v1:, got %q (mutated=%v)", boundWS, mutated)
 	}
 
-	// Consume the real daemon-issued `@bound:v1:` token via REAL compiled `evertrace-mcp --mcp`!
 	mcpDrv := testkit.StartMcpStdioDriver(t, env, testkit.McpDriverOptions{
 		Binary:     bins.Require(t, "evertrace-mcp"),
 		ConfigPath: env.ConfigPath,
@@ -807,11 +764,10 @@ func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T)
 		t.Fatalf("mcp Close: %v", err)
 	}
 
-	// Verify real `evertraced` recorded the Pi Turn-1 session in SQLite `sessions`!
 	deadline := time.Now().Add(5 * time.Second)
 	observedInSQLite := false
 	for time.Now().Before(deadline) {
-		conn, err := sqliteutil.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 500)
+		conn, err := sqlite.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 500)
 		if err == nil {
 			stmt, _, pErr := conn.Prepare(`SELECT COUNT(*) FROM sessions WHERE session_id = ?`)
 			if pErr == nil {
@@ -832,10 +788,9 @@ func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T)
 		t.Fatalf("expected real evertraced to record lazy Turn-1 Pi session %s in SQLite sessions table", sessionID)
 	}
 
-	// Also verify Active recovery barrier deny (70-KiB command_too_large) against real daemon snapshot.
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
 		Generation:                 2,
-		RecoveryGate:               hostwire.RecoveryGateActive,
+		RecoveryGate:               wire.RecoveryGateActive,
 		RecoveryAdapterManifestID:  "native-hook-v1-generation-2",
 		RecoveryPreflightTimeoutMs: 500,
 	})
@@ -849,10 +804,6 @@ func TestHookNativeNodeJSPiExtensionEndToEndWithRealCompiledDaemon(t *testing.T)
 	hookBindAssertZeroSpoolAndCASFiles(t, env)
 }
 
-// Regression test for BUG-004: evertrace_pi_extension.ts must honor
-// permissionDecision=deny (and fail closed on >1 MiB oversized payloads) for
-// mcp__evertrace__evertrace tool_call events while keeping @bound:v1: rewrite
-// intact when allowed.
 func TestHookNativePiExtensionDeniesEvertraceMCPOnPermissionDecisionDenyAndOversized(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	realHook := bins.Require(t, "evertrace-hook")
@@ -863,26 +814,24 @@ func TestHookNativePiExtensionDeniesEvertraceMCPOnPermissionDecisionDenyAndOvers
 		SessionID: "sid-pi-mcp-deny",
 	}
 
-	// 1. Real Node.js extension + real compiled evertrace-hook on oversized (>1 MiB) MCP call
-	// MUST block regardless of RecoveryGate (Disabled or Active) and even on multi-MiB EPIPE stdin.
 	realRunner := testkit.NewPiExtensionRunner(t, realHook, env.SnapshotPath)
 	for _, tc := range []struct {
 		name     string
-		gate     hostwire.RecoveryGateMode
+		gate     wire.RecoveryGateMode
 		manifest string
 		padBytes int
 	}{
-		{"disabled_1MiB_plus", hostwire.RecoveryGateDisabled, "", hostwire.MaxCaptureHookInput + 1024},
-		{"active_2MiB_epipe", hostwire.RecoveryGateActive, "native-hook-v1-generation-1", 2 * hostwire.MaxCaptureHookInput},
+		{"disabled_1MiB_plus", wire.RecoveryGateDisabled, "", wire.MaxCaptureHookInput + 1024},
+		{"active_2MiB_epipe", wire.RecoveryGateActive, "native-hook-v1-generation-1", 2 * wire.MaxCaptureHookInput},
 	} {
 		env.PublishSnapshot(t, testkit.SnapshotOptions{
 			Generation:                 1,
 			RecoveryGate:               tc.gate,
 			RecoveryAdapterManifestID:  tc.manifest,
 			RecoveryPreflightTimeoutMs: 500,
-			RecallCueGate:              hostwire.RecallCueGateDisabled,
+			RecallCueGate:              wire.RecallCueGateDisabled,
 		})
-		res := realRunner.RunToolCall(t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-"+tc.name, map[string]any{
+		res := realRunner.RunToolCall(t, ctxSpec, wire.EvertraceToolName, "tc-mcp-"+tc.name, map[string]any{
 			"action":    "search",
 			"workspace": "@active",
 			"input":     strings.Repeat("Z", tc.padBytes),
@@ -896,9 +845,7 @@ func TestHookNativePiExtensionDeniesEvertraceMCPOnPermissionDecisionDenyAndOvers
 		}
 	}
 
-	// 2. Normal-sized MCP call with real evertrace-hook while daemon is offline (empty stdout)
-	// remains fail-open (not blocked, workspace unchanged).
-	offlineRes := realRunner.RunToolCall(t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-offline", map[string]any{
+	offlineRes := realRunner.RunToolCall(t, ctxSpec, wire.EvertraceToolName, "tc-mcp-offline", map[string]any{
 		"action":    "search",
 		"workspace": "@active",
 		"input":     "needle",
@@ -911,8 +858,6 @@ func TestHookNativePiExtensionDeniesEvertraceMCPOnPermissionDecisionDenyAndOvers
 		t.Fatalf("offline normal-sized MCP call mutated workspace: %q", gotWS)
 	}
 
-	// 3. Explicit permissionDecision=deny (with and without reason, and even with updatedInput)
-	// MUST block and must NOT mutate workspace.
 	stubsDir := filepath.Join(env.Root, "stubs")
 	denyWithReason := testkit.WriteStubHookScript(t, stubsDir, "hook-mcp-deny-reason.sh",
 		"#!/bin/sh\nprintf '%s' '"+
@@ -933,7 +878,7 @@ exit 0
 	missingHook := filepath.Join(stubsDir, "hook-missing.sh")
 
 	denyRes := testkit.NewPiExtensionRunner(t, denyWithReason, env.SnapshotPath).RunToolCall(
-		t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-deny-reason", map[string]any{
+		t, ctxSpec, wire.EvertraceToolName, "tc-mcp-deny-reason", map[string]any{
 			"action": "search", "workspace": "@active", "input": "needle", "refs": []string{},
 		},
 	)
@@ -945,7 +890,7 @@ exit 0
 	}
 
 	denyDefRes := testkit.NewPiExtensionRunner(t, denyNoReason, env.SnapshotPath).RunToolCall(
-		t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-deny-default", map[string]any{
+		t, ctxSpec, wire.EvertraceToolName, "tc-mcp-deny-default", map[string]any{
 			"action": "search", "workspace": "@active", "input": "needle", "refs": []string{},
 		},
 	)
@@ -953,19 +898,17 @@ exit 0
 		t.Fatalf("expected deny with fallback reason, got %+v", denyDefRes)
 	}
 
-	// 4. Oversized (>1 MiB) MCP call still fails closed when hook executable is missing.
 	missingOverRes := testkit.NewPiExtensionRunner(t, missingHook, env.SnapshotPath).RunToolCall(
-		t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-missing-oversized", map[string]any{
-			"action": "search", "workspace": "@active", "input": strings.Repeat("Q", hostwire.MaxCaptureHookInput+1024), "refs": []string{},
+		t, ctxSpec, wire.EvertraceToolName, "tc-mcp-missing-oversized", map[string]any{
+			"action": "search", "workspace": "@active", "input": strings.Repeat("Q", wire.MaxCaptureHookInput+1024), "refs": []string{},
 		},
 	)
 	if !missingOverRes.Blocked || !strings.Contains(missingOverRes.Reason, "exceeded size limit") {
 		t.Fatalf("oversized MCP call with missing hook expected fail-closed block, got %+v", missingOverRes)
 	}
 
-	// 5. Allowed MCP call with updatedInput.workspace still rewrites workspace in-place.
 	allowRes := testkit.NewPiExtensionRunner(t, allowRewrite, env.SnapshotPath).RunToolCall(
-		t, ctxSpec, hostwire.EvertraceToolName, "tc-mcp-allow-rewrite", map[string]any{
+		t, ctxSpec, wire.EvertraceToolName, "tc-mcp-allow-rewrite", map[string]any{
 			"action": "search", "workspace": "@active", "input": "needle", "refs": []string{},
 		},
 	)
@@ -979,11 +922,6 @@ exit 0
 	hookBindAssertZeroSpoolAndCASFiles(t, env)
 }
 
-// Regression test for R2-BUG-037: Pi file-mutation tools (`write`, `edit`,
-// `write_file`, `edit_file`) with >16 KiB content/oldText/newText must preserve
-// their target path fields under Active recovery (capturing a recovery bundle
-// and allowing execution), while still failing closed as `_truncated: true`
-// when the target path is missing/empty or exceeds 16 KiB, or for non-file tools.
 func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	env := testkit.NewEnv(t)
@@ -1038,13 +976,12 @@ func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *tes
 	}
 	_ = st.Close()
 
-	// Seed Active recovery snapshot so real compiled `evertraced` boots with RecoveryGateActive.
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
 		Generation:                 1,
-		RecoveryGate:               hostwire.RecoveryGateActive,
+		RecoveryGate:               wire.RecoveryGateActive,
 		RecoveryAdapterManifestID:  "pi_local_v1",
 		RecoveryPreflightTimeoutMs: 5000,
-		RecallCueGate:              hostwire.RecallCueGateDisabled,
+		RecallCueGate:              wire.RecallCueGateDisabled,
 	})
 
 	piRoot := testkit.NewPiFixtureRoot(t, env.HomeDir)
@@ -1054,14 +991,14 @@ func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *tes
 	})
 	defer func() { _ = daemonProc.Stop(3 * time.Second) }()
 
-	snap, err := hostwire.LoadRuntimeSnapshot(env.SnapshotPath)
-	if err != nil || snap.RecoveryGate != hostwire.RecoveryGateActive {
+	snap, err := wire.LoadRuntimeSnapshot(env.SnapshotPath)
+	if err != nil || snap.RecoveryGate != wire.RecoveryGateActive {
 		t.Fatalf("expected daemon to keep RecoveryGateActive, got snap=%+v err=%v", snap, err)
 	}
 
 	countCompleteBundles := func() int {
 		t.Helper()
-		conn, err := sqliteutil.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 500)
+		conn, err := sqlite.OpenReadOnlyNoFollow(filepath.Join(env.StoreDir, "evertrace.sqlite"), 500)
 		if err != nil {
 			t.Fatalf("open sqlite readonly: %v", err)
 		}
@@ -1086,8 +1023,6 @@ func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *tes
 	bigContent := strings.Repeat("W", 24*1024)
 	admittedBigFile := filepath.Join(admittedRepo, "big.txt")
 
-	// 1. >16 KiB `write` targeting admitted repo (even from unadmitted cwd!) MUST capture a
-	// recovery bundle for the admitted worktree and ALLOW without mutating `event.input`.
 	fromOutsideCtx := testkit.PiContextSpec{Cwd: unadmittedDir, SessionID: "sid-pi-big-write"}
 	writeRes := runner.RunToolCall(t, fromOutsideCtx, "write", "tc-write-24k", map[string]any{
 		"path":    admittedBigFile,
@@ -1104,8 +1039,6 @@ func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *tes
 		t.Fatalf("expected >= 1 complete recovery bundle captured for 24 KiB write, got %d", afterWriteBundles)
 	}
 
-	// 2. >16 KiB `write` targeting unadmitted dir from admitted cwd MUST allow and MUST NOT
-	// capture an unrelated bundle on the admitted worktree (proves projected path routed target).
 	fromAdmittedCtx := testkit.PiContextSpec{Cwd: admittedRepo, SessionID: "sid-pi-big-write"}
 	unadmittedRes := runner.RunToolCall(t, fromAdmittedCtx, "write", "tc-write-unadmitted-24k", map[string]any{
 		"path":    filepath.Join(unadmittedDir, "big.txt"),
@@ -1118,7 +1051,6 @@ func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *tes
 		t.Fatalf("write to unadmitted dir captured unexpected bundle on admitted repo: got=%d want=%d", got, afterWriteBundles)
 	}
 
-	// 3. >16 KiB `edit`, `write_file` (`Path`), `edit_file` (`file_path`), and `target_path` all ALLOW.
 	for _, tc := range []struct {
 		name     string
 		toolName string
@@ -1164,8 +1096,6 @@ func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *tes
 		}
 	}
 
-	// 4. Fail-closed invariants preserved: missing/empty path >16 KiB, >16 KiB path itself,
-	// and >16 KiB non-file custom tool MUST still emit `_truncated: true` and block!
 	for _, tc := range []struct {
 		name     string
 		toolName string
@@ -1201,17 +1131,13 @@ func TestHookNativePiExtensionOversizedFileMutationPreflightPreservesPath(t *tes
 	hookBindAssertZeroSpoolAndCASFiles(t, env)
 }
 
-// Regression test for R2-BUG-038: Pi extension `pendingFresh` must track
-// `source === "fork"` (preserving pending source & sessionId) and must NOT
-// clear `pendingFresh` until `invokeHook(...).ok` is true so transient hook
-// failures retry on the next `message_start`/`tool_call`.
 func TestHookNativePiExtensionPendingFreshForkAndRetryOnHookFailure(t *testing.T) {
 	env := testkit.NewEnv(t)
 	env.PublishSnapshot(t, testkit.SnapshotOptions{
 		Generation:                 1,
-		RecoveryGate:               hostwire.RecoveryGateDisabled,
+		RecoveryGate:               wire.RecoveryGateDisabled,
 		RecoveryPreflightTimeoutMs: 500,
-		RecallCueGate:              hostwire.RecallCueGateDisabled,
+		RecallCueGate:              wire.RecallCueGateDisabled,
 	})
 
 	type loggedHookEvent struct {
@@ -1242,11 +1168,6 @@ func TestHookNativePiExtensionPendingFreshForkAndRetryOnHookFailure(t *testing.T
 
 	stubsDir := filepath.Join(env.Root, "stubs")
 
-	// 1. Lazy `"fork"` session file creation + transient failed first confirmation hook:
-	// - Call 1 (`session_start` before file exists): exits 0
-	// - Call 2 (`message_start` after `create_file`): exits 1 (transient failure -> MUST keep pendingFresh!)
-	// - Call 3 (`tool_call` retry): exits 0 (succeeds -> clears pendingFresh!)
-	// - Subsequent `message_start` / `tool_call`: 0 further SessionStart calls.
 	lazyLog := filepath.Join(env.Root, "fork-lazy.log")
 	lazyCount := filepath.Join(env.Root, "fork-lazy.count")
 	flakyConfirmHook := testkit.WriteStubHookScript(t, stubsDir, "hook-fork-flaky-confirm.sh", fmt.Sprintf(
@@ -1297,8 +1218,6 @@ func TestHookNativePiExtensionPendingFreshForkAndRetryOnHookFailure(t *testing.T
 		}
 	}
 
-	// 2. Existing `"fork"` session file where initial `session_start` hook fails transiently (`exit 1`)
-	// MUST retry on the subsequent `message_start` and stop once `invokeHook(...).ok` is true.
 	initFailLog := filepath.Join(env.Root, "fork-init-fail.log")
 	initFailCount := filepath.Join(env.Root, "fork-init-fail.count")
 	flakyInitHook := testkit.WriteStubHookScript(t, stubsDir, "hook-fork-flaky-init.sh", fmt.Sprintf(

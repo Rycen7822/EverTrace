@@ -14,13 +14,9 @@ Summaries require supported records with body permission. Record existence, queu
 
 ## 本机网页 / Local WebUI
 
-**当前状态：开发中。** 旧 Rust Web 已回撤，正式 `--web` exec 与显式隔离组件装配已通过真实 daemon/浏览器验证。使用前先装配匹配的可选组件。
+本机 WebUI 内嵌于 `evertraced`（Go `net/http` + `embed.FS`），按需通过 `evertrace --web` 租约开启回环监听，支持记忆、来源、审核、检索与系统运维视图。
 
-已接入的只读功能见下文。生产搜索、管理写操作、完整关联、部分内容表示及最终资源/桌面验收尚未完成。
-
-**Current status: in development.** Rust Web was rolled back. Formal CLI exec, isolated assembly and basic Python reads have real daemon/browser evidence. Assemble the matching optional component first.
-
-The sections below describe the connected memory/source reads. Production search, governance/management, complete associations, some representations and final functionality/resource/desktop acceptance remain unfinished. Old logs are not new acceptance.
+The local WebUI is embedded inside `evertraced` (Go `net/http` + `embed.FS`), started on demand via a lease from `evertrace --web`, and provides Memory, Sources, Review, Search, and System views.
 
 先启动同一构建的 daemon，再在另一终端运行：
 
@@ -36,25 +32,13 @@ evertrace --config /absolute/config.toml --web --port 4173
 
 打开终端打印的 `http://127.0.0.1:PORT/#bootstrap=...` 链接。它是两分钟内有效的一次性登录凭据，请勿分享或写进日志。
 
-服务只监听本机，不自动启动 daemon，也不安装宿主接线。Ctrl-C 关闭前台 Web 服务，不停止 daemon。
-
-旧 Rust 实现已回撤，独立 Python 基础只读包已建立，正式启动器已用 Unix exec 对接。Python、模板和资源修改不需 Cargo。基础启动链已验证：没有 `--web` 时不访问 Python 或页面资源，缺失组件不影响核心入口。这不替代完整功能接入后的最终资源复验。
+服务只监听本机，不自动启动 daemon，也不安装宿主接线。Ctrl-C 关闭前台 Web 租约后，daemon 自动停止 HTTP 监听并释放端口，不停止 daemon 本身。
 
 Open the printed loopback URL. Its fragment is a single-use login credential valid for two minutes: do not share or log it.
 
-The service is loopback-only. It does not start a daemon or install host wiring, and Ctrl-C stops Web without stopping the daemon.
+The service is loopback-only. It does not start a daemon or install host wiring; Ctrl-C releases the Web lease and closes the HTTP port without stopping the daemon.
 
-The Rust Web implementation was rolled back.
-
-The independent Python read-only package and Unix-exec launcher are now connected.
-
-Python, templates and assets can be edited without Cargo.
-
-Basic lazy-start checks show no Python or Web-resource access without `--web`, and a missing optional component does not break core modes.
-
-Final resource acceptance after full integration remains pending.
-
-当前 Python 网页默认只列每个对象的当前版本，不混入历史修订。权限允许时显示已有标题和短摘录；这些字段由原生后端在原修订、来源和删除门检查后提供，不为列表调用模型。
+本机网页默认只列每个对象的当前版本，不混入历史修订。权限允许时显示已有标题和短摘录；这些字段由后端在原修订、来源和删除门检查后提供，不为列表调用模型。
 
 Core 规则摘录来自 membership 指定的原 Atom 修订。提案始终标为参考，不把草案展示成正式方法。确定性汇总、模型整理、生成结果未通过检查和普通已有内容摘录分别标明；真值、权威、生命周期、发布和支持状态独立呈现。
 
@@ -122,7 +106,7 @@ Task 视图列出该任务及其声明关联的仓库/工作树资产。仓库/�
 
 正文按文本显示，不将记忆写入 localStorage、IndexedDB 或离线缓存。网页会话空闲 15 分钟或满 8 小时后失效，也可用侧栏按钮提前结束。这里是本机 HTTP，不提供 TLS，也不防护同一 OS 用户下的恶意进程。
 
-The independent Python package provides native current-only metadata browsing, kind/Atom-axis filters, recording-order pages/counts and windows on the current revision's native event or ingestion time.
+The embedded WebUI provides current-only metadata browsing, kind/Atom-axis filters, recording-order pages/counts and windows on the current revision's event or ingestion time.
 
 These are not source-message or generated times.
 

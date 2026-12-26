@@ -22,11 +22,11 @@ Use private configuration/data permissions; do not share the daemon socket or co
 
 ## 运行目录和服务 / Runtime directories and service
 
-在 `runtime.data_dir` 下，`store/` 保存数据库、`cas/` 保存受保护内容、`spool/` 保存待摄入采集、`runtime/` 保存 socket/运行快照，其他目录由具体维护功能创建。不要直接编辑 `store/` 下的 SQLite 或 Zvec 原生文件，也不要复制正在写入的整个数据根来冒充一致备份。
+在 `runtime.data_dir` 下，`store/` 保存权威 SQLite 数据库（`evertrace.sqlite`）、`runtime/` 保存 socket 与 `hook-runtime-v1.json` 运行快照，其他目录由具体维护与导出功能按需创建。不要直接编辑 `store/` 下的 SQLite 原生文件，也不要复制正在写入的整个数据根来冒充一致备份。
 
-Within `runtime.data_dir`, `store/` holds the database, `cas/` protected content, `spool/` pending capture and `runtime/` the socket/runtime snapshot. Maintenance creates other directories as needed.
+Within `runtime.data_dir`, `store/` holds the authoritative SQLite database (`evertrace.sqlite`) and `runtime/` holds the socket and runtime snapshot. Maintenance/export creates other directories as needed.
 
-Do not edit native SQLite/Zvec files under `store/` directly, or treat a copy of a live data root as a consistent backup.
+Do not edit native SQLite files under `store/` directly, or treat a copy of a live data root as a consistent backup.
 
 使用受管用户服务时： / For a managed user service:
 
@@ -93,13 +93,11 @@ evertrace --config /absolute/config.toml --upgrade --check /absolute/candidate-p
 evertrace --config /absolute/config.toml --upgrade /absolute/candidate-package --live-host /absolute/path/to/codex
 ```
 
-执行前停止原实例并阅读输出要求；candidate package 包含同一构建的四个 Rust 核心程序；这不代表可选 Python Web 已完成装配。独立 Web 正在迁移，后续须显式组装并校验同包版本，普通 Host 安装/升级不得暗中安装 Web 依赖或启动 Web。`--check` 不是零写入的轻量 dry-run，会准备与验证候选；不带 live host 的检查不能代替实际发布资格。包升级不是修改 Cargo 依赖或自动下载 GitHub release。真实宿主验证的费用和第三方副作用边界见[安装指南](getting-started.md)。
+执行前停止原实例并阅读输出要求；candidate package 包含同一构建的四个纯 Go 静态程序（已内嵌 WebUI，无需额外 Python 组件）。`--check` 不是零写入的轻量 dry-run，会准备与验证候选；不带 live host 的检查不能代替实际发布资格。包升级不是自动下载 GitHub release。真实宿主验证的费用和第三方副作用边界见[安装指南](getting-started.md)。
 
-Stop the existing instance and follow reported prerequisites. A core candidate package contains all four matching Rust binaries; this does not establish optional Python Web packaging.
+Stop the existing instance and follow reported prerequisites. A candidate package contains all four matching static Go binaries (WebUI is embedded; no separate Python component is needed).
 
-Web migration is in progress; explicitly assemble/version-check its component. Host installation/upgrade must not silently install or start Web.
-
-`--check` is not a zero-write cheap dry run; it prepares and verifies candidates. A check without live host cannot establish publication eligibility. Package upgrade is not dependency editing or automatic release downloading; see [live-host precautions](getting-started.md).
+`--check` is not a zero-write cheap dry run; it prepares and verifies candidates. A check without live host cannot establish publication eligibility. Package upgrade is not automatic release downloading; see [live-host precautions](getting-started.md).
 
 ## Forget、purge、GC 与导出 / Forget, purge, GC and export
 

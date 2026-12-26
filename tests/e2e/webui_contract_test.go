@@ -25,21 +25,17 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/internal/codec"
-	"evertrace/internal/forgetting"
-	"evertrace/internal/governance"
-	"evertrace/internal/ipc"
-	"evertrace/internal/model"
-	"evertrace/internal/store"
-	"evertrace/internal/testkit"
-	"evertrace/internal/web"
+	"evertrace/app/governance"
+	"evertrace/app/web"
+	"evertrace/core/codec"
+	"evertrace/core/model"
+	"evertrace/edge/ipc"
+	"evertrace/memory/forgetting"
+	"evertrace/storage/store"
+	"evertrace/tests/testkit"
 
 	"github.com/google/uuid"
 )
-
-// ============================================================================
-// WebUI Black-Box E2E Harness (Real Static evertraced + evertrace --web)
-// ============================================================================
 
 type webuiSeed struct {
 	RepoAlphaID      string
@@ -359,7 +355,6 @@ func (c *webuiHTTPClient) login() {
 	if err := json.Unmarshal(body, &out); err != nil || len(out.CSRF) != 64 {
 		c.t.Fatalf("unexpected /api/session body: %s", string(body))
 	}
-	// Verify cookie name and flags.
 	wantCookie := fmt.Sprintf("evertrace_web_%d", c.port)
 	var found bool
 	for _, ck := range resp.Cookies() {
@@ -575,8 +570,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 	t.Helper()
 	ctx := context.Background()
 
-	// Initialize real hermetic git repositories & write host trust config so all
-	// 3 stages of ReadAuthority trust our seeded repos cleanly.
 	alphaRepo := testkit.InitGitRepo(t, filepath.Join(env.Root, "repos", "demo-alpha"))
 	betaRepo := testkit.InitGitRepo(t, filepath.Join(env.Root, "repos", "demo-beta"))
 	purgeRepo := testkit.InitGitRepo(t, filepath.Join(env.Root, "repos", "demo-purge"))
@@ -588,8 +581,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 		purgeRepo.Dir: testkit.BoolPtr(true),
 	})
 
-	// Also create a real Codex rollout file on disk for the not_imported session
-	// so session_import_admin has real paths if inspected.
 	codexRoot := testkit.NewCodexFixtureRoot(t, env.HomeDir)
 	importRollout := codexRoot.WriteRollout(t, testkit.CodexRolloutSpec{
 		ThreadID:  "019d0000-0000-7000-8000-000000009901",
@@ -600,7 +591,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 		},
 	})
 
-	// Deterministic ordered UUIDv7 IDs for explicit sorting checks.
 	seed := &webuiSeed{
 		RepoAlphaID:      "repo:019d0000-0000-7000-8000-000000000010",
 		RepoAlphaPath:    alphaRepo.Dir,
@@ -647,7 +637,7 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 		AtomOlderRecRev2: "019d0000-0000-7000-8000-000000000212",
 		AtomNewerRecID:   "atom:019d0000-0000-7000-8000-000000000202",
 		AtomNewerRecRev:  "019d0000-0000-7000-8000-000000000213",
-		AtomNewerLongTxt: strings.Repeat("中文回环验证分块内容测试。", 350), // ~13.6 KiB UTF-8 (> 8 KiB chunk)
+		AtomNewerLongTxt: strings.Repeat("中文回环验证分块内容测试。", 350),
 		AtomDormantID:    "atom:019d0000-0000-7000-8000-000000000203",
 		AtomDormantRev:   "019d0000-0000-7000-8000-000000000214",
 		AtomGlobalID:     "atom:019d0000-0000-7000-8000-000000000204",
@@ -707,7 +697,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 	baseUS := int64(1_760_000_000_000_000)
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		// 1. Repositories, Worktrees, Capability Inventories, Tasks, Workstreams
 		for _, r := range []store.Repository{
 			{
 				RepositoryID: seed.RepoPurgeID, RepositoryRevision: 1, ObjectFormat: "sha1",
@@ -757,7 +746,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			}
 		}
 
-		// Inventory refs on RepoAlpha (old then new -> overview must list InvJobNewID before InvJobOldID).
 		for _, inv := range []store.CapabilityInventory{
 			{
 				JobID: seed.InvJobOldID, RepositoryID: seed.RepoAlphaID, WorktreeID: seed.WTAlphaID,
@@ -809,7 +797,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			}
 		}
 
-		// 2. All 3 Hosts Sessions (Codex newest, Pi middle, AGY oldest) + Subagent + ImportTarget
 		tAgy := baseUS + 100_000_000
 		tPi := baseUS + 200_000_000
 		tCodex := baseUS + 300_000_000
@@ -855,7 +842,7 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 				MetadataState: "indexed", BodyState: "imported",
 				WorkspaceResolutionKind: "repository", WorkspaceHint: webuiStrPtr(seed.RepoAlphaPath),
 				ResolvedRepositoryID: webuiStrPtr(seed.RepoAlphaID),
-				FileSize: 1024, FileMtimeUS: tSub, StartedAtUS: &tSub, EndedAtUS: &tSub, UpdatedAtUS: tSub, MetadataJSON: `{}`,
+				FileSize:             1024, FileMtimeUS: tSub, StartedAtUS: &tSub, EndedAtUS: &tSub, UpdatedAtUS: tSub, MetadataJSON: `{}`,
 			},
 			{
 				SourceKey: seed.ImportInstID, SessionID: seed.ImportSessionID, SourceInstanceID: webuiStrPtr(seed.ImportInstID),
@@ -873,7 +860,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			}
 		}
 
-		// Watermarks & Source Records across Codex, Pi, and AGY
 		for _, wm := range []store.SourceWatermark{
 			{SourceInstanceID: seed.CodexInstID, SourceRevision: seed.CodexSrcRev, SourceSequence: 33},
 			{SourceInstanceID: seed.PiInstID, SourceRevision: seed.PiSrcRev, SourceSequence: 2},
@@ -932,7 +918,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			}
 		}
 
-		// 3. Work Episodes (3 on Codex session: wm 10, 20, 30) + Semantic Digests
 		epSpecs := []struct {
 			id, rev, digestID, label, goal, insight string
 			wm                                      int64
@@ -1013,12 +998,9 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			}
 		}
 
-		// 4. Atoms (initial rev1 in main tx; rev2, newer atom, and proposals split into
-		// separate write txs below so store_meta.seq_counter and updated_seq stay strictly consistent!)
 		scopeAlpha := model.RepositoryScope(model.RepositoryID(seed.RepoAlphaID))
 		scopeGlobal := model.GlobalScope()
 
-		// AtomOlderRec Rev1 (historical)
 		aOld1 := webuiSampleAtomModel(seed.AtomOlderRecID, seed.AtomOlderRecRev1, "AtomOlderRecorded", "uses", "Initial older revision text", scopeAlpha, seed.CodexObsID, baseUS+500_000_000)
 		rawOld1, _ := codec.MarshalCanonical(aOld1)
 		if err := tx.UpsertAtom(store.Atom{
@@ -1032,7 +1014,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// Dedicated atom for Core Membership so CoreMembership never shadows AtomOlderRecorded in list sorting assertions.
 		aCore := webuiSampleAtomModel(seed.AtomCoreID, seed.AtomCoreRev, "DedicatedCoreRuleAtom", "enforces", "Strict loopback binding core rule", scopeAlpha, seed.CodexObsID, baseUS+250_000_000)
 		rawCore, _ := codec.MarshalCanonical(aCore)
 		if err := tx.UpsertAtom(store.Atom{
@@ -1046,7 +1027,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// Dormant atom for /api/wake-memory
 		aDorm := webuiSampleAtomModel(seed.AtomDormantID, seed.AtomDormantRev, "AtomDormantItem", "tracks", "Dormant memory awaiting manual wake", scopeAlpha, seed.CodexObsID, baseUS+50_000_000)
 		rawDorm, _ := codec.MarshalCanonical(aDorm)
 		if err := tx.UpsertAtom(store.Atom{
@@ -1072,7 +1052,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// Global atom
 		aGlob := webuiSampleAtomModel(seed.AtomGlobalID, seed.AtomGlobalRev, "GlobalPreference", "prefers", "Light color scheme with zero dark media query", scopeGlobal, seed.CodexObsID, baseUS+60_000_000)
 		rawGlob, _ := codec.MarshalCanonical(aGlob)
 		if err := tx.UpsertAtom(store.Atom{
@@ -1086,7 +1065,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// Atom for inline correction (/api/proposal-correction)
 		aCorr := webuiSampleAtomModel(seed.AtomCorrectID, seed.AtomCorrectRev, "CorrectionTarget", "expects", "Before correction text", scopeAlpha, seed.CodexObsID, baseUS+70_000_000)
 		rawCorr, _ := codec.MarshalCanonical(aCorr)
 		if err := tx.UpsertAtom(store.Atom{
@@ -1100,7 +1078,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// Core Membership on AtomCoreRev (for forget_preview + forget-object)
 		cm := governance.ReviewCoreMembership{
 			CoreMembershipID:       model.CoreMembershipID(seed.CoreMemID),
 			MembershipRevisionID:   model.RevisionID(seed.CoreMemRev),
@@ -1120,7 +1097,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// SearchDoc for /api/search
 		if _, err := tx.UpsertSearchDoc(store.SearchDoc{
 			DocID: "doc:" + seed.AtomOlderRecRev2, RowVariant: "object",
 			CandidateID: webuiStrPtr(seed.AtomOlderRecRev2), SourceRef: webuiStrPtr(seed.AtomOlderRecID),
@@ -1136,7 +1112,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// 5. Procedures + Negative Evidence
 		for _, ps := range []struct {
 			id, rev, title, summary string
 		}{
@@ -1186,16 +1161,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			}
 		}
 
-		// 6. Proposals:
-		//  - PropExplicitID (older updated_seq, ProvenanceAgentClaimed -> pinned FIRST in pending inbox!)
-		//  - PropLlmID (newer updated_seq, ProvenanceLlmDerived -> AFTER PropExplicitID!)
-		//  - PropEditAtomID (pending atom edit + accept)
-		//  - PropEditProcID (pending procedure edit + accept)
-		//  - PropMergeProcID (pending procedure merge of ProcARev + ProcBRev)
-		//  - PropDeferID (pending defer)
-		//  - PropRejectID (pending reject)
-		//  - PropAutoAccID (accepted automatic DeepDreamDescriptive -> visible in view="automatic")
-		//  - PropHistRejID (historical rejected)
 		seedAtomProposal := func(propID, propRev, subj, text string, prov model.AtomProvenance, status model.ProposalStatus, elig model.ProposalEligibility, createdBy model.ProposalCreatedBy, reason *string, acc *model.ProposalAcceptance, updatedSeq int64) error {
 			draft := model.AtomDraft{
 				Kind:              model.AtomKindConstraint,
@@ -1251,7 +1216,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			})
 		}
 
-		// Older explicit_add seeded in tx 1 (lower seq); newer LLM proposal seeded in a later tx!
 		if err := seedAtomProposal(
 			seed.PropExplicitID, seed.PropExplicitRev,
 			"PinnedExplicitAddSubject", "Agent explicitly added durable constraint",
@@ -1285,7 +1249,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// Automatic accepted proposal (DeepDreamDescriptive)
 		ddMerged := "deep_dream_merged"
 		if err := seedAtomProposal(
 			seed.PropAutoAccID, seed.PropAutoAccRev,
@@ -1312,7 +1275,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// Historical rejected proposal
 		if err := seedAtomProposal(
 			seed.PropHistRejID, seed.PropHistRejRev,
 			"HistoricalRejectedSubject", "Previously rejected draft",
@@ -1322,7 +1284,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// Procedure Create proposal (for proposal_procedure_edit)
 		procEditDraft := webuiSampleProcDraft(seed.RepoAlphaID, "Editable Procedure Draft", "Summary before edit", []string{seed.CodexObsID})
 		procEditProp := model.RevisionProposal{
 			ProposalID:         model.RevisionProposalID(seed.PropEditProcID),
@@ -1351,7 +1312,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// Procedure Merge proposal (ProcARev + ProcBRev)
 		mergedDraft := webuiSampleProcDraft(seed.RepoAlphaID, "Merged Unified Build Procedure", "Unified build steps A+B", []string{seed.CodexObsID})
 		mergeTarget := model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: model.ProcedureID(seed.ProcAID)}
 		mergeReason := "deep_dream_v1:merged duplicate build procedures"
@@ -1390,7 +1350,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 			return err
 		}
 
-		// 7. Background Jobs (primary old/new, backup with summary, failed historical, 2x physical_normalization)
 		backupTerm := `{"reason":"completed","result_ref":"backup:e2e-01","result":{"kind":"backup","frontier":12,"file_count":3,"total_bytes":4096,"required_space_bytes":4096,"available_space_bytes_at_preflight":1048576,"verify_job":false}}`
 		failedTerm := `{"reason":"provider_unavailable"}`
 		okTerm := `{"reason":"completed"}`
@@ -1443,10 +1402,6 @@ func webuiSeedRichStore(t testing.TB, env *testkit.TestEnv) *webuiSeed {
 		t.Fatalf("webuiSeedRichStore tx1: %v", err)
 	}
 
-	// Subsequent ordered write transactions so store_meta.seq_counter increments naturally:
-	// tx2: AtomOlderRecRev2 (seq 2, supersedes Rev1 seq 1)
-	// tx3: AtomNewerRec (seq 3, higher updated_seq than AtomOlderRecRev2, lower occurred_at_us)
-	// tx4: PropLlmID (seq 4, strictly newer than PropExplicitID seq 1, proving explicit_add pins first!)
 	scopeAlpha := model.RepositoryScope(model.RepositoryID(seed.RepoAlphaID))
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		aOld2 := webuiSampleAtomModel(seed.AtomOlderRecID, seed.AtomOlderRecRev2, "AtomOlderRecorded", "uses", "Higher event time atom with unique_search_token_alpha", scopeAlpha, seed.CodexObsID, baseUS+500_000_000)
@@ -1540,10 +1495,6 @@ func webuiExtractAttr(t testing.TB, htmlStr, attrName string) string {
 	return m[1]
 }
 
-// ============================================================================
-// Test 1: All 29 HTTP Routes + All 20 /api/read Kinds + Verbatim Assets + Security
-// ============================================================================
-
 func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	env := testkit.NewEnv(t)
@@ -1559,7 +1510,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	wp := webuiStartWebLease(t, bins, env, &ephemeralPort)
 	cli := webuiNewHTTPClient(t, wp)
 
-	// --- Routes 1-4: Shell HTML + Verbatim Static Assets (app.js, styles.css, favicon.svg) ---
 	repoRoot, err := testkit.RepoRoot()
 	if err != nil {
 		t.Fatalf("RepoRoot: %v", err)
@@ -1592,9 +1542,9 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		relFile string
 		wantCT  string
 	}{
-		{"/app.js", "internal/web/static/app.js", "text/javascript"},
-		{"/styles.css", "internal/web/static/styles.css", "text/css"},
-		{"/favicon.svg", "internal/web/static/favicon.svg", "image/svg+xml"},
+		{"/app.js", "app/web/static/app.js", "text/javascript"},
+		{"/styles.css", "app/web/static/styles.css", "text/css"},
+		{"/favicon.svg", "app/web/static/favicon.svg", "image/svg+xml"},
 	} {
 		wantBytes, err := os.ReadFile(filepath.Join(repoRoot, asset.relFile))
 		if err != nil {
@@ -1617,22 +1567,18 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		}
 	}
 
-	// --- Security Guards over Real Loopback TCP ---
 	{
-		// Missing X-EverTrace-Web header on /api/session -> 403
 		r, _ := cli.doRaw(http.MethodGet, "/api/session", nil, nil)
 		if r.StatusCode != http.StatusForbidden {
 			t.Errorf("missing X-EverTrace-Web expected 403, got %d", r.StatusCode)
 		}
 		webuiAssertSecurityHeaders(t, r.Header, "403 missing web header")
 
-		// Unauthenticated /api/status -> 401
 		r, _ = cli.doRaw(http.MethodGet, "/api/status", map[string]string{"X-EverTrace-Web": "1"}, nil)
 		if r.StatusCode != http.StatusUnauthorized {
 			t.Errorf("unauthenticated /api/status expected 401, got %d", r.StatusCode)
 		}
 
-		// Wrong Origin on GET -> 403
 		r, _ = cli.doRaw(http.MethodGet, "/api/session", map[string]string{
 			"X-EverTrace-Web": "1",
 			"Origin":          "http://evil.example",
@@ -1641,7 +1587,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 			t.Errorf("wrong Origin expected 403, got %d", r.StatusCode)
 		}
 
-		// Wrong Host header over raw HTTP request -> 403
 		badHostReq, _ := http.NewRequest(http.MethodGet, cli.baseURL+"/api/session", nil)
 		badHostReq.Host = "evil.local:" + strconv.Itoa(int(wp.port))
 		badHostReq.Header.Set("X-EverTrace-Web", "1")
@@ -1654,7 +1599,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 			t.Errorf("wrong Host expected 403, got %d", badHostResp.StatusCode)
 		}
 
-		// Duplicate sensitive header -> 400
 		dupReq, _ := http.NewRequest(http.MethodGet, cli.baseURL+"/api/session", nil)
 		dupReq.Header.Add("X-EverTrace-Web", "1")
 		dupReq.Header.Add("X-EverTrace-Web", "1")
@@ -1668,10 +1612,8 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		}
 	}
 
-	// --- Route 5: GET /api/session ---
 	cli.login()
 
-	// Post-login security guards: wrong method (405), wrong CSRF (403), wrong Content-Type (403), oversized body (413)
 	{
 		r, _ := cli.doRaw(http.MethodDelete, "/api/status", map[string]string{"X-EverTrace-Web": "1"}, nil)
 		if r.StatusCode != http.StatusMethodNotAllowed {
@@ -1709,22 +1651,18 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		if r.StatusCode != http.StatusRequestEntityTooLarge {
 			t.Errorf("oversized >8KiB non-edit /api/read expected 413, got %d", r.StatusCode)
 		}
-		// Non-empty /api/logout -> 400
 		cBadLogout, _, _, _ := cli.postJSON("/api/logout", map[string]any{"extra": 1})
 		if cBadLogout != http.StatusBadRequest {
 			t.Errorf("non-empty /api/logout expected 400, got %d", cBadLogout)
 		}
 	}
 
-	// --- Route 6: GET /api/status ---
 	stCode, stResp, stHTTP, _ := cli.getAPI("/api/status")
 	if stCode != http.StatusOK || stResp["mode"] != "normal" || len(stResp["config_hash"].(string)) != 64 {
 		t.Fatalf("GET /api/status unexpected: code=%d resp=%#v", stCode, stResp)
 	}
 	webuiAssertSecurityHeaders(t, stHTTP.Header, "GET /api/status")
 
-	// --- Route 8: POST /api/read — ALL 20 kinds! ---
-	// Kind 1: list
 	listResp := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})
 	webuiAssertNoTemplateLeak(t, "read:list", listResp["html"].(string))
 	webuiAssertDecimalString(t, listResp, "frontier", "read:list")
@@ -1732,19 +1670,16 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	webuiAssertDecimalString(t, listResp, "matching_count", "read:list")
 	frontier := listResp["frontier"].(string)
 
-	// Kind 2: overview
 	ovResp := cli.mustPostOK("/api/read", map[string]any{"kind": "overview", "query": map[string]any{}})
 	webuiAssertNoTemplateLeak(t, "read:overview", ovResp["html"].(string))
 	webuiAssertDecimalString(t, ovResp, "observed_at_us", "read:overview")
 
-	// Kind 3: jobs
 	jobsResp := cli.mustPostOK("/api/read", map[string]any{"kind": "jobs"})
 	webuiAssertNoTemplateLeak(t, "read:jobs", jobsResp["html"].(string))
 	if !strings.Contains(jobsResp["html"].(string), "后台格式整理任务") {
 		t.Errorf("read:jobs missing physical_normalization fold")
 	}
 
-	// Kind 4: job
 	jobResp := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "job", "job_id": seed.JobBackupID, "frontier": frontier,
 	})
@@ -1753,7 +1688,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("read:job missing backup result summary")
 	}
 
-	// Kind 5: inbox (pending + automatic)
 	inboxResp := cli.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})
 	webuiAssertNoTemplateLeak(t, "read:inbox:pending", inboxResp["html"].(string))
 	if inboxResp["degraded"] != true {
@@ -1765,7 +1699,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("read:inbox automatic missing accepted DeepDream proposal")
 	}
 
-	// Kind 6: source_archive (revisions + records)
 	archRevs := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "source_archive",
 		"query": map[string]any{
@@ -1784,7 +1717,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	if !strings.Contains(archRecs["html"].(string), "18473") {
 		t.Errorf("read:source_archive:records missing Codex transcript preview")
 	}
-	// Verify Pi and AGY host transcripts also render safely (AGY strips outer ADDITIONAL_METADATA while keeping literal inside USER_REQUEST).
 	archPi := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "source_archive",
 		"query": map[string]any{
@@ -1810,7 +1742,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("AGY source_archive missing USER_REQUEST content")
 	}
 
-	// Kind 7: source_catalog
 	catResp := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "source_catalog",
 		"query": map[string]any{
@@ -1822,7 +1753,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	webuiAssertNoTemplateLeak(t, "read:source_catalog_detail", catResp["detail_html"].(string))
 	webuiAssertDecimalString(t, catResp, "matching_count", "read:source_catalog")
 
-	// Kind 8: session_episodes
 	epResp := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "session_episodes", "session_id": seed.CodexSessionID,
 		"source_instance_id": seed.CodexInstID, "limit": 12, "start_index": 3, "descending": true,
@@ -1830,7 +1760,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	webuiAssertNoTemplateLeak(t, "read:session_episodes", epResp["html"].(string))
 	webuiAssertDecimalString(t, epResp, "matching_count", "read:session_episodes")
 
-	// Kind 9: scopes
 	scopesResp := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "scopes", "query": map[string]any{"parent": nil, "name": ""},
 	})
@@ -1839,7 +1768,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("read:scopes missing demo-alpha repository")
 	}
 
-	// Kind 10: content (8 KiB UTF-8 chunk pagination forward & backward!)
 	cnt1 := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "content", "reference": seed.AtomNewerRecID, "revision": seed.AtomNewerRecRev,
 		"frontier": frontier, "representation": "text", "after": nil,
@@ -1856,19 +1784,16 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("read:content UTF-8 reassembled chunks mismatch")
 	}
 
-	// Kind 11: sources
 	srcsResp := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "sources", "reference": seed.AtomOlderRecID, "revision": seed.AtomOlderRecRev2, "frontier": frontier,
 	})
 	webuiAssertNoTemplateLeak(t, "read:sources", srcsResp["html"].(string))
 
-	// Kind 12: revisions
 	revsResp := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "revisions", "reference": seed.AtomOlderRecID, "revision": seed.AtomOlderRecRev2, "frontier": frontier,
 	})
 	webuiAssertNoTemplateLeak(t, "read:revisions", revsResp["html"].(string))
 
-	// Kind 17: detail across all semantic & source object kinds (Atom, Procedure, CoreMembership, WorkEpisode, SemanticDigest, SourceObservation, Proposal)
 	for _, dt := range []struct {
 		ref, rev, kind, want string
 	}{
@@ -1897,7 +1822,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	explicitDigest := webuiExtractAttr(t, propDetail["html"].(string), "data-review-digest")
 	explicitFrontier := webuiExtractAttr(t, propDetail["html"].(string), "data-frontier")
 
-	// Kind 13: proposal_confirmation (recheck: match + mismatch)
 	confOK := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "proposal_confirmation", "proposal_id": seed.PropExplicitID,
 		"revision": seed.PropExplicitRev, "frontier": explicitFrontier, "review_digest": explicitDigest,
@@ -1913,7 +1837,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("read:proposal_confirmation bad digest expected conflict, got %#v", confBad)
 	}
 
-	// Kind 14: proposal_creation_form
 	createForm := cli.mustPostOK("/api/read", map[string]any{
 		"kind":     "proposal_creation_form",
 		"scope":    map[string]any{"kind": "repository", "repository_instance_id": seed.RepoAlphaID},
@@ -1924,7 +1847,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("read:proposal_creation_form missing procedure_seed option")
 	}
 
-	// Kind 15: proposal_atom_edit
 	editAtomDet := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "detail", "reference": seed.PropEditAtomID, "revision": seed.PropEditAtomRev,
 		"frontier": frontier, "surface": "inbox", "object_kind": "revision_proposal_revision",
@@ -1946,7 +1868,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	editedAtomDigest := webuiExtractAttr(t, atomEditPrev["html"].(string), "data-review-digest")
 	editedAtomFrontier := webuiExtractAttr(t, atomEditPrev["html"].(string), "data-frontier")
 
-	// Kind 16: proposal_procedure_edit
 	editProcDet := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "detail", "reference": seed.PropEditProcID, "revision": seed.PropEditProcRev,
 		"frontier": frontier, "surface": "inbox", "object_kind": "revision_proposal_revision",
@@ -1970,7 +1891,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	})
 	webuiAssertNoTemplateLeak(t, "read:proposal_procedure_edit", procEditPrev["html"].(string))
 
-	// Kind 18: system_diagnostics
 	sysDiag := cli.mustPostOK("/api/read", map[string]any{"kind": "system_diagnostics"})
 	sysDiagHTML := sysDiag["html"].(string)
 	webuiAssertNoTemplateLeak(t, "read:system_diagnostics", sysDiagHTML)
@@ -1981,7 +1901,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	}
 	initialCfgSource := string(rawCfgBytes)
 
-	// Kind 19: forget_preview
 	fpResp := cli.mustPostOK("/api/read", map[string]any{
 		"kind":   "forget_preview",
 		"target": map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
@@ -1990,7 +1909,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("read:forget_preview unexpected: %#v", fpResp)
 	}
 
-	// Kind 20: purge_preview
 	ppResp := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "purge_preview", "repository_id": seed.RepoPurgeID, "repository_revision": 1,
 	})
@@ -1998,7 +1916,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("read:purge_preview unexpected: %#v", ppResp)
 	}
 
-	// --- Route 9: POST /api/search ---
 	srResp := cli.mustPostOK("/api/search", map[string]any{
 		"text":      "unique_search_token_alpha",
 		"selection": map[string]any{"kind": "repository", "repository_id": seed.RepoAlphaID},
@@ -2007,7 +1924,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	})
 	webuiAssertNoTemplateLeak(t, "POST /api/search", srResp["html"].(string))
 
-	// --- Route 10: POST /api/proposal-accept (plain accept + edit accept + merge accept!) ---
 	accPlain := cli.mustPostOK("/api/proposal-accept", map[string]any{
 		"request_id": webuiNewUUIDv7(t), "proposal_id": seed.PropExplicitID,
 		"revision": seed.PropExplicitRev, "frontier": explicitFrontier, "review_digest": explicitDigest,
@@ -2025,7 +1941,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("edit proposal-accept failed: %#v", accEdit)
 	}
 
-	// Refresh frontier before reading merge proposal detail (work around review.go Frontier/Digest mismatch bug reported to @coordinator while still exercising merge accept).
 	freshMergeFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})["frontier"].(string)
 	mergeDet := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "detail", "reference": seed.PropMergeProcID, "revision": seed.PropMergeProcRev,
@@ -2041,7 +1956,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("merge proposal-accept failed: %#v", accMerge)
 	}
 
-	// --- Route 11: POST /api/proposal-disposition (defer + reject!) ---
 	freshDeferFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})["frontier"].(string)
 	deferDet := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "detail", "reference": seed.PropDeferID, "revision": seed.PropDeferRev,
@@ -2076,10 +1990,8 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("proposal reject failed: %#v", rejRes)
 	}
 
-	// Refresh latest frontier via list
 	curFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 
-	// --- Route 12: POST /api/negative-revision ---
 	negRevDet := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "detail", "reference": seed.NegEvRevisionID, "revision": seed.NegEvRevisionID,
 		"frontier": curFrontier, "surface": "explorer", "object_kind": "procedure_negative_evidence",
@@ -2110,7 +2022,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("negative-revision failed: %#v", negRevRes)
 	}
 
-	// --- Route 13: POST /api/negative-review ---
 	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	negReviewDet := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "detail", "reference": seed.NegEvReviewID, "revision": seed.NegEvReviewID,
@@ -2144,7 +2055,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("negative-review failed: %#v", negReviewRes)
 	}
 
-	// --- Route 14: POST /api/procedure-suspend ---
 	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	suspRes := cli.mustPostOK("/api/procedure-suspend", map[string]any{
 		"request_id": webuiNewUUIDv7(t),
@@ -2155,7 +2065,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("procedure-suspend failed: %#v", suspRes)
 	}
 
-	// --- Route 15: POST /api/proposal-correction ---
 	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	corrRes := cli.mustPostOK("/api/proposal-correction", map[string]any{
 		"request_id":       webuiNewUUIDv7(t),
@@ -2173,7 +2082,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("proposal-correction failed: %#v", corrRes)
 	}
 
-	// --- Route 16: POST /api/proposal-creation (constraint + procedure_seed) ---
 	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	createAtomRes := cli.mustPostOK("/api/proposal-creation", map[string]any{
 		"request_id": webuiNewUUIDv7(t),
@@ -2206,7 +2114,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("proposal-creation (procedure_seed) failed: %#v", createSeedRes)
 	}
 
-	// --- Route 17: POST /api/session-import-admin ---
 	impQueueRes := cli.mustPostOK("/api/session-import-admin", map[string]any{
 		"request_id": webuiNewUUIDv7(t),
 		"session_id": seed.ImportSessionID,
@@ -2224,7 +2131,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("session-import-admin revoke_access unexpected: %#v", impRevokeRes)
 	}
 
-	// --- Route 18: POST /api/repository-access (disable + enable on RepoBeta) ---
 	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	repoDis := cli.mustPostOK("/api/repository-access", map[string]any{
 		"request_id":          webuiNewUUIDv7(t),
@@ -2249,7 +2155,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("repository-access enable failed: %#v", repoEn)
 	}
 
-	// --- Route 19: POST /api/forget-object ---
 	fpFresh := cli.mustPostOK("/api/read", map[string]any{
 		"kind":   "forget_preview",
 		"target": map[string]any{"kind": "core_membership", "core_membership_id": seed.CoreMemID},
@@ -2266,7 +2171,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("forget-object failed: %#v", forgetRes)
 	}
 
-	// --- Route 20: POST /api/wake-memory (rejects core_membership 400, wakes dormant atom 200) ---
 	cWakeBad, _, _, _ := cli.postJSON("/api/wake-memory", map[string]any{
 		"request_id": webuiNewUUIDv7(t),
 		"frontier":   fpFresh["frontier"],
@@ -2284,12 +2188,10 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("wake-memory atom failed: %#v", wakeRes)
 	}
 
-	// --- Route 21: POST /api/purge-repository (on disposable RepoPurgeID) ---
 	ppFresh := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "purge_preview", "repository_id": seed.RepoPurgeID, "repository_revision": 1,
 	})
 	ppPrev := ppFresh["preview"].(map[string]any)
-	// Mismatched confirmation -> 400
 	cPurgeBad, _, _, _ := cli.postJSON("/api/purge-repository", map[string]any{
 		"request_id":                   webuiNewUUIDv7(t),
 		"frontier":                     ppFresh["frontier"],
@@ -2313,7 +2215,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("purge-repository failed: %#v", purgeRes)
 	}
 
-	// --- Route 22: POST /api/maintenance-job ---
 	curFrontier = cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	maintRes := cli.mustPostOK("/api/maintenance-job", map[string]any{
 		"request_id": webuiNewUUIDv7(t),
@@ -2324,7 +2225,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("maintenance-job collect_garbage unexpected: %#v", maintRes)
 	}
 
-	// --- Route 23: POST /api/config-precheck ---
 	preBad := cli.mustPostOK("/api/config-precheck", map[string]any{"source": "config_version = 2\n"})
 	if preBad["valid"] != false || preBad["authoritative"] != false {
 		t.Fatalf("config-precheck invalid version unexpected: %#v", preBad)
@@ -2335,7 +2235,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("config-precheck valid TOML unexpected: %#v", preGood)
 	}
 
-	// --- Route 24: POST /api/config-write (409 on stale hash + 200 applied optimistic edit!) ---
 	cStaleCfg, staleCfgResp, _, _ := cli.postJSON("/api/config-write", map[string]any{
 		"request_id":         webuiNewUUIDv7(t),
 		"source":             updatedCfgSrc,
@@ -2356,7 +2255,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("expected config-write to return new file_hash")
 	}
 
-	// --- Route 25: POST /api/config-reload ---
 	cfgReloadRes := cli.mustPostOK("/api/config-reload", map[string]any{
 		"request_id": webuiNewUUIDv7(t),
 	})
@@ -2364,7 +2262,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("config-reload unexpected: %#v", cfgReloadRes)
 	}
 
-	// --- Route 26: POST /api/export (strict path redaction: result.Path == nil!) ---
 	expResp := cli.mustPostOK("/api/export", map[string]any{
 		"selections": []map[string]any{
 			{"object_ref": seed.AtomOlderRecID, "expected_revision_ref": seed.AtomOlderRecRev2},
@@ -2388,7 +2285,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("export files not sorted lexicographically: %q, %q", f0, f1)
 	}
 
-	// --- Route 27: POST /api/export-download (streaming + chunk-0 preflight 404) ---
 	dlCode, _, dlHTTP, dlBytes := cli.postJSON("/api/export-download", map[string]any{
 		"export_id": exportID,
 		"file_name": f0,
@@ -2403,7 +2299,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	if !strings.Contains(string(dlBytes), "AtomOlderRecorded") && !strings.Contains(string(dlBytes), "AtomNewerRecorded") {
 		t.Errorf("downloaded export content missing expected atom body")
 	}
-	// Missing file -> chunk-0 preflight returns clean JSON 404 (never 200 stream)
 	missCode, missErr, _, _ := cli.postJSON("/api/export-download", map[string]any{
 		"export_id": exportID,
 		"file_name": "64-object.md",
@@ -2412,7 +2307,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Errorf("missing export file expected 404 not_found, got %d %#v", missCode, missErr)
 	}
 
-	// --- Route 28: POST /api/host-check ---
 	badHostCode, _, _, _ := cli.postJSON("/api/host-check", map[string]any{"host_id": "invalid_host"})
 	if badHostCode != http.StatusBadRequest {
 		t.Errorf("invalid host_id expected 400, got %d", badHostCode)
@@ -2422,7 +2316,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("host-check unexpected: %#v", hostCheckRes)
 	}
 
-	// --- Route 29: POST /api/trigger-deep-dream ---
 	badDDCode, _, _, _ := cli.postJSON("/api/trigger-deep-dream", map[string]any{"repository_id": "repo:bad"})
 	if badDDCode != http.StatusBadRequest {
 		t.Errorf("invalid trigger-deep-dream repo expected 400, got %d", badDDCode)
@@ -2432,7 +2325,6 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 		t.Fatalf("trigger-deep-dream unexpected status: %#v", ddRes)
 	}
 
-	// --- Route 7: POST /api/logout ---
 	logoutRes := cli.mustPostOK("/api/logout", map[string]any{})
 	if logoutRes["closed"] != true {
 		t.Fatalf("POST /api/logout expected closed=true, got %#v", logoutRes)
@@ -2443,16 +2335,10 @@ func TestWebUILiveAll29RoutesAnd20ReadKindsAndSecurity(t *testing.T) {
 	}
 }
 
-// ============================================================================
-// Test 2: All 6+3 Time-Descending Sorting Contracts + Anti-Flicker + Manual Deep Dream Queueing
-// ============================================================================
-
 func TestWebUILiveAll6Plus3SortingAntiFlickerAndDeepDreamQueue(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	env := testkit.NewEnv(t)
 
-	// Enable [llm] in config while running daemon in --browse-only so manual
-	// Deep Dream trigger queues a real deep_dream_v1 job deterministically!
 	env.WriteConfig(t, `
 [llm]
 enabled = true
@@ -2474,7 +2360,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 	cli := webuiNewHTTPClient(t, wp)
 	cli.login()
 
-	// 1. Memories sorting (recorded_newest default vs recorded_oldest vs event_newest vs event_oldest)
 	assertOrder := func(label, htmlStr, first, second string) {
 		t.Helper()
 		i1 := strings.Index(htmlStr, first)
@@ -2498,7 +2383,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 	})["html"].(string)
 	assertOrder("Sort #1 (memories event_oldest)", memEvOld, "AtomNewerRecorded", "AtomOlderRecorded")
 
-	// 2. Overview sorting + Anti-Flicker byte-identical overview.html across repeated polls!
 	ov1 := cli.mustPostOK("/api/read", map[string]any{"kind": "overview", "query": map[string]any{}})
 	ov1HTML := ov1["html"].(string)
 	assertOrder("Sort #2 (overview recorded)", ov1HTML, "AtomNewerRecorded", "AtomOlderRecorded")
@@ -2518,7 +2402,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 	})["html"].(string)
 	assertOrder("Sort #2 (overview event basis)", ovEv, "AtomOlderRecorded", "AtomNewerRecorded")
 
-	// 3. Source Catalog sorting (3 hosts: Codex newest -> Pi middle -> AGY oldest; subagent hidden by default!)
 	catDef := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "source_catalog", "query": map[string]any{"selection": map[string]any{"kind": "all"}},
 	})["html"].(string)
@@ -2541,7 +2424,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 		t.Errorf("Sort #3 (source_catalog): subagent should appear when include_subagents=true")
 	}
 
-	// 4. Session Episodes sorting (default descending=true -> #3 Ep3, #2 Ep2, #1 Ep1; asc toggles reverse!)
 	epDesc := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "session_episodes", "session_id": seed.CodexSessionID,
 		"source_instance_id": seed.CodexInstID, "limit": 12, "start_index": 3, "descending": true,
@@ -2559,7 +2441,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 		t.Errorf("Sort #4 (session_episodes asc): expected Ep10 -> Ep20 -> Ep30")
 	}
 
-	// 5. Review Inbox sorting: explicit_add (older updated_seq) MUST pin BEFORE newer LLM proposal!
 	inboxPending := cli.mustPostOK("/api/read", map[string]any{"kind": "inbox", "view": "pending"})
 	inHTML := inboxPending["html"].(string)
 	idxPin := strings.Index(inHTML, "PinnedExplicitAddSubject")
@@ -2571,7 +2452,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 		t.Errorf("Sort #5 (review inbox): missing 主动添加 badge")
 	}
 
-	// 6. Background Jobs sorting: primary jobs DESC (JobPrimaryNew before JobPrimaryOld) + physical_normalization folded in <details>!
 	jobsHTML := cli.mustPostOK("/api/read", map[string]any{"kind": "jobs"})["html"].(string)
 	idxJobNew := strings.Index(jobsHTML, seed.JobPrimaryNewID)
 	idxJobOld := strings.Index(jobsHTML, seed.JobPrimaryOldID)
@@ -2585,7 +2465,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 		t.Errorf("Sort #6 (jobs): expected physical_normalization jobs folded inside <details> beneath primary jobs")
 	}
 
-	// Aux 7. Revision History sorting (source_event_seq DESC -> Rev2 before Rev1)
 	curFrontier := cli.mustPostOK("/api/read", map[string]any{"kind": "list"})["frontier"].(string)
 	revsHTML := cli.mustPostOK("/api/read", map[string]any{
 		"kind": "revisions", "reference": seed.AtomOlderRecID, "revision": seed.AtomOlderRecRev2, "frontier": curFrontier,
@@ -2594,7 +2473,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 		t.Errorf("Sort #7 (revisions): expected newer rev2 before older rev1")
 	}
 
-	// Aux 8. Repositories, Worktrees & Latest Inventory Refs DESC in system_diagnostics!
 	sysHTML := cli.mustPostOK("/api/read", map[string]any{"kind": "system_diagnostics"})["html"].(string)
 	if strings.Index(sysHTML, seed.RepoBetaID) >= strings.Index(sysHTML, seed.RepoAlphaID) {
 		t.Errorf("Sort #8 (repositories): expected repo_id DESC (RepoBeta before RepoAlpha)")
@@ -2606,7 +2484,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 		t.Errorf("Sort #8 (inventory refs): expected InvJobNewID before InvJobOldID")
 	}
 
-	// Aux 9. Export Files sorted lexicographically (01-object.md, 02-object.md)
 	expResp := cli.mustPostOK("/api/export", map[string]any{
 		"selections": []map[string]any{
 			{"object_ref": seed.AtomOlderRecID},
@@ -2618,7 +2495,6 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 		t.Errorf("Sort #9 (export files): expected 01-object.md, 02-object.md, got %#v", files)
 	}
 
-	// Manual Deep Dream trigger with LLM enabled -> queues real deep_dream_v1 job!
 	ddQueued := cli.mustPostOK("/api/trigger-deep-dream", map[string]any{"repository_id": seed.RepoAlphaID})
 	if ddQueued["status"] != "queued" {
 		t.Fatalf("manual Deep Dream with llm.enabled=true expected queued, got %#v", ddQueued)
@@ -2633,13 +2509,7 @@ api_key_env = "EVERTRACE_TEST_LLM_KEY"
 	}
 }
 
-// ============================================================================
-// Test 3: Default Port 18473 + Single-Lease Mutex + Immediate Teardown (<2s)
-//         on SIGINT / SIGTERM / SIGKILL while evertraced stays healthy on UDS!
-// ============================================================================
-
 func TestWebUIDefaultPort18473AndImmediateTeardownOnSignal(t *testing.T) {
-	// Guard against another host process already holding 18473.
 	if conn, err := net.DialTimeout("tcp", "127.0.0.1:18473", 200*time.Millisecond); err == nil {
 		_ = conn.Close()
 		t.Fatalf("port 127.0.0.1:18473 is unexpectedly occupied before test start")
@@ -2654,7 +2524,6 @@ func TestWebUIDefaultPort18473AndImmediateTeardownOnSignal(t *testing.T) {
 		BrowseOnly: true,
 	})
 
-	// 1. Daemon alone must open ZERO TCP listeners on 18473!
 	if conn, err := net.DialTimeout("tcp", "127.0.0.1:18473", 250*time.Millisecond); err == nil {
 		_ = conn.Close()
 		t.Fatalf("evertraced must NOT listen on 127.0.0.1:18473 before evertrace --web acquires lease")
@@ -2687,7 +2556,6 @@ func TestWebUIDefaultPort18473AndImmediateTeardownOnSignal(t *testing.T) {
 		}
 	}
 
-	// 2. Start `evertrace --web` with NO --port flag -> MUST default to exact 127.0.0.1:18473!
 	wp1 := webuiStartWebLease(t, bins, env, nil)
 	if wp1.port != 18473 || wp1.urlStr != "http://127.0.0.1:18473/" {
 		t.Fatalf("default --web port mismatch: port=%d url=%q want 18473", wp1.port, wp1.urlStr)
@@ -2699,7 +2567,6 @@ func TestWebUIDefaultPort18473AndImmediateTeardownOnSignal(t *testing.T) {
 		t.Fatalf("GET http://127.0.0.1:18473/ failed: status=%d", r1.StatusCode)
 	}
 
-	// 3. Single-active WebLease mutex: second concurrent `--web` must fail cleanly with exit 2!
 	dupCmd := exec.Command(bins.Require(t, "evertrace"), "--config", env.ConfigPath, "--web", "--port", "0")
 	dupCmd.Env = webuiChildEnv(env.HomeDir)
 	dupOut, dupErr := dupCmd.CombinedOutput()
@@ -2711,7 +2578,6 @@ func TestWebUIDefaultPort18473AndImmediateTeardownOnSignal(t *testing.T) {
 		t.Errorf("second concurrent --web expected exit code 2, got err=%v output=%s", dupErr, string(dupOut))
 	}
 
-	// 4. SIGINT -> clean exit + immediate TCP teardown (<2s) + daemon stays healthy on UDS!
 	if err := wp1.Signal(syscall.SIGINT); err != nil {
 		t.Fatalf("SIGINT evertrace --web: %v", err)
 	}
@@ -2726,7 +2592,6 @@ func TestWebUIDefaultPort18473AndImmediateTeardownOnSignal(t *testing.T) {
 	assertPortClosedWithin("127.0.0.1:18473", 2*time.Second, "after SIGINT")
 	assertDaemonHealthy("after SIGINT")
 
-	// 5. Re-acquire explicit `--port 18473` -> SIGTERM -> immediate TCP teardown (<2s) + daemon healthy!
 	p18473 := uint16(18473)
 	wp2 := webuiStartWebLease(t, bins, env, &p18473)
 	cli2 := webuiNewHTTPClient(t, wp2)
@@ -2745,7 +2610,6 @@ func TestWebUIDefaultPort18473AndImmediateTeardownOnSignal(t *testing.T) {
 	assertPortClosedWithin("127.0.0.1:18473", 2*time.Second, "after SIGTERM")
 	assertDaemonHealthy("after SIGTERM")
 
-	// 6. Re-acquire explicit `--port 18473` -> SIGKILL (hard crash) -> kernel closes UDS -> immediate teardown (<2s)!
 	wp3 := webuiStartWebLease(t, bins, env, &p18473)
 	cli3 := webuiNewHTTPClient(t, wp3)
 	cli3.login()

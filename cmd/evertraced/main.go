@@ -9,16 +9,16 @@ import (
 	"log"
 	"os"
 
-	"evertrace/internal/buildinfo"
-	"evertrace/internal/config"
-	"evertrace/internal/daemon"
-	"evertrace/internal/ipc"
-	"evertrace/internal/model"
-	"evertrace/internal/web"
+	"evertrace/app/daemon"
+	"evertrace/app/web"
+	"evertrace/core/buildinfo"
+	"evertrace/core/config"
+	"evertrace/core/model"
+	"evertrace/edge/ipc"
 )
 
 func main() {
-	// Keep stdout clean for `--version`; all operational logs go to stderr.
+
 	log.SetOutput(os.Stderr)
 	os.Exit(run(context.Background(), os.Args[1:], os.Stdout, os.Stderr))
 }
@@ -49,9 +49,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// newWebLeaseStarter plugs the real embedded internal/web.Server into
-// internal/daemon's WebLeaseStarter seam without coupling internal/daemon
-// to net/http or internal/web.
 func newWebLeaseStarter(d *daemon.Daemon) daemon.WebLeaseStarter {
 	return daemon.WebLeaseStarterFunc(func(_ context.Context, port uint16) (string, func(context.Context) error, error) {
 		srv, err := web.NewServer(web.Options{

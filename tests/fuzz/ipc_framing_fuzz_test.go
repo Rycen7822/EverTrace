@@ -10,13 +10,12 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"evertrace/internal/codec"
-	"evertrace/internal/ipc"
-	"evertrace/internal/model"
+	"evertrace/core/codec"
+	"evertrace/core/model"
+	"evertrace/edge/ipc"
 )
 
 func FuzzIPCFraming(f *testing.F) {
-	// Seed all 31 byte-exact golden frames & raw JSON payloads from fixtures/parity/uds_wire_golden.json.
 	goldenFramed, goldenRaw := loadUDSGoldenVectors(f)
 	for _, b := range goldenFramed {
 		f.Add(b, ipc.MaxFrameBytes)
@@ -25,7 +24,6 @@ func FuzzIPCFraming(f *testing.F) {
 		f.Add(b, ipc.MaxFrameBytes)
 	}
 
-	// Seed rich valid ClientEnvelope & ServerEnvelope commands/responses.
 	reqID := model.NewRequestID()
 	repoID := model.NewRepositoryID()
 	jobID := model.NewJobID()
@@ -62,7 +60,6 @@ func FuzzIPCFraming(f *testing.F) {
 		}
 	}
 
-	// Hostile framing & strict-JSON seeds.
 	bs40k := repeatBackslashes(40000)
 	makePrefixed := func(prefix uint32, body []byte) []byte {
 		out := make([]byte, 4+len(body))
@@ -110,7 +107,6 @@ func FuzzIPCFraming(f *testing.F) {
 		if decErr != nil {
 			return
 		}
-		// DecodeFrame == nil => ReadFrame MUST succeed with identical decoded value.
 		var env2 ipc.ClientEnvelope
 		if err := ipc.ReadFrame(bytes.NewReader(wire), limit, &env2); err != nil {
 			t.Fatalf("ReadFrame failed after DecodeFrame succeeded: %v", err)
@@ -119,7 +115,6 @@ func FuzzIPCFraming(f *testing.F) {
 			t.Fatalf("ReadFrame != DecodeFrame:\ngot:  %#v\nwant: %#v", env2, env)
 		}
 
-		// Exercise protocol helpers without panicking.
 		canRoundTrip := false
 		switch env.Kind {
 		case ipc.ClientEnvelopeHandshake:
@@ -278,17 +273,14 @@ func FuzzIPCFraming(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte, maxPayload int) {
-		// Map fuzzed maxPayload into realistic protocol limits (0..MaxFrameBytes).
 		decodeLimit := ipc.MaxFrameBytes
 		if maxPayload <= 0 {
 			decodeLimit = 0
 		} else if maxPayload < ipc.MaxFrameBytes {
 			decodeLimit = maxPayload
 		}
-		// Cap ReadFrame allocation budget to 64 KiB so hostile large headers fail closed immediately.
 		readLimit := min(decodeLimit, 64*1024)
 
-		// Path A: treat data directly as a raw 4B-BE wire frame.
 		if len(data) < 4 {
 			var cEnv ipc.ClientEnvelope
 			if err := ipc.DecodeFrame(data, decodeLimit, &cEnv); !errors.Is(err, ipc.ErrFrameClosed) {
@@ -317,7 +309,6 @@ func FuzzIPCFraming(f *testing.F) {
 			exerciseServerEnv(t, data, decodeLimit)
 		}
 
-		// Path B: auto-frame data as a complete 4B-BE payload so mutations reach deep envelope decoders.
 		if len(data) <= ipc.MaxFrameBytes {
 			autoFramed := make([]byte, 4+len(data))
 			binary.BigEndian.PutUint32(autoFramed[:4], uint32(len(data)))
@@ -339,7 +330,6 @@ func FuzzIPCFraming(f *testing.F) {
 			}
 		}
 
-		// Also exercise strict decoding of standalone Command/Response unions.
 		var cmd ipc.Command
 		if err := codec.UnmarshalStrict(data, &cmd); err == nil {
 			_ = cmd.Validate()

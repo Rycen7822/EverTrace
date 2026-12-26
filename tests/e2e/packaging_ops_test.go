@@ -17,21 +17,21 @@ import (
 	"testing"
 	"time"
 
-	"evertrace/internal/adapter"
-	"evertrace/internal/adapter/agy"
-	"evertrace/internal/adapter/codex"
-	"evertrace/internal/adapter/pi"
-	"evertrace/internal/buildinfo"
-	"evertrace/internal/cli"
-	"evertrace/internal/codec"
-	"evertrace/internal/config"
-	"evertrace/internal/hostwire"
-	"evertrace/internal/ipc"
-	"evertrace/internal/model"
-	"evertrace/internal/scheduler"
-	"evertrace/internal/sqliteutil"
-	"evertrace/internal/store"
-	"evertrace/internal/testkit"
+	"evertrace/app/cli"
+	"evertrace/app/scheduler"
+	"evertrace/core/buildinfo"
+	"evertrace/core/codec"
+	"evertrace/core/config"
+	"evertrace/core/model"
+	"evertrace/edge/ipc"
+	"evertrace/edge/wire"
+	"evertrace/hosts/adapter"
+	"evertrace/hosts/adapter/agy"
+	"evertrace/hosts/adapter/codex"
+	"evertrace/hosts/adapter/pi"
+	"evertrace/storage/sqlite"
+	"evertrace/storage/store"
+	"evertrace/tests/testkit"
 )
 
 type pkgOpsFixture struct {
@@ -167,7 +167,7 @@ func pkgOpsRunBin(bin string, args []string, env []string, cwd string, stdin str
 
 func pkgOpsQueryJobState(t testing.TB, dbPath, jobID string) (state string, termReason string, resultRef string, found bool) {
 	t.Helper()
-	conn, err := sqliteutil.OpenReadOnlyNoFollow(dbPath, 1000)
+	conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 1000)
 	if err != nil {
 		return "", "", "", false
 	}
@@ -194,8 +194,6 @@ func pkgOpsQueryJobState(t testing.TB, dbPath, jobID string) (state string, term
 	return state, termReason, resultRef, true
 }
 
-// Packaging Test #1 (`packaging.rs:52`):
-// cli_help_succeeds_without_config_or_daemon_and_lists_available_commands
 func TestPackaging01CLIHelpSucceedsWithoutConfigOrDaemonAndListsCommands(t *testing.T) {
 	bins := testkit.BuildBinaries(t)
 	cliBin := bins.Require(t, "evertrace")
@@ -255,8 +253,6 @@ func TestPackaging01CLIHelpSucceedsWithoutConfigOrDaemonAndListsCommands(t *test
 	}
 }
 
-// Packaging Test #2 (`packaging.rs:105`):
-// default_config_uses_home_dot_evertrace_and_preserves_explicit_overrides
 func TestPackaging02DefaultConfigUsesHomeDotEvertraceAndPreservesOverrides(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	cfgDir := filepath.Join(fx.env.HomeDir, ".evertrace")
@@ -267,7 +263,6 @@ func TestPackaging02DefaultConfigUsesHomeDotEvertraceAndPreservesOverrides(t *te
 		fx.env.DataDir,
 	)))
 
-	// Invalid XDG config MUST be ignored!
 	xdgDir := filepath.Join(fx.env.Root, "xdg")
 	testkit.WriteFile600(t, filepath.Join(xdgDir, "evertrace", "config.toml"), []byte("invalid = [\n"))
 
@@ -280,20 +275,17 @@ func TestPackaging02DefaultConfigUsesHomeDotEvertraceAndPreservesOverrides(t *te
 		t.Fatalf("default HOME/.evertrace config-check failed: code=%d stderr=%q", code, stderr)
 	}
 
-	// Explicit EVERTRACE_CONFIG override must be honored (and fail on missing file).
 	overrideEnv := append(append([]string(nil), baseEnv...), "EVERTRACE_CONFIG="+filepath.Join(fx.env.Root, "missing.toml"))
 	if code, _, _, _ := pkgOpsRunBin(fx.bins.Evertrace, []string{"--config-check"}, overrideEnv, fx.env.Root, ""); code == 0 {
 		t.Fatal("explicit EVERTRACE_CONFIG pointing to missing file must fail")
 	}
 
-	// Explicit --config overrides EVERTRACE_CONFIG.
 	if code, _, stderr, _ := pkgOpsRunBin(fx.bins.Evertrace, []string{"--config", fx.env.ConfigPath, "--config-check"}, overrideEnv, fx.env.Root, ""); code != 0 {
 		t.Fatalf("--config override failed: code=%d stderr=%q", code, stderr)
 	}
 
-	// Compiled `evertraced` boots healthy using HOME/.evertrace/config.toml while ignoring bad XDG_CONFIG_HOME.
 	dp := testkit.StartDaemon(t, fx.env, testkit.DaemonOptions{
-		ConfigPath: "", // rely on HOME/.evertrace/config.toml
+		ConfigPath: "",
 		Env:        []string{"XDG_CONFIG_HOME=" + xdgDir},
 	})
 	defer func() { _ = dp.Stop(3 * time.Second) }()
@@ -302,8 +294,6 @@ func TestPackaging02DefaultConfigUsesHomeDotEvertraceAndPreservesOverrides(t *te
 	}
 }
 
-// Packaging Test #3 (`packaging.rs:172`):
-// cli_backup_queues_real_daemon_jobs_and_reports_completion_separately
 func TestPackaging03CLIBackupQueuesRealDaemonJobsAndReportsCompletionSeparately(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	absentRoot := filepath.Join(fx.env.Root, "offline-absent")
@@ -311,7 +301,6 @@ func TestPackaging03CLIBackupQueuesRealDaemonJobsAndReportsCompletionSeparately(
 	testkit.WriteFile600(t, offlineCfg, []byte(fmt.Sprintf("config_version = 1\n[runtime]\ndata_dir = %q\n", absentRoot)))
 	missingBackupID := model.NewJobID().String()
 
-	// Offline CLI must fail with empty stdout and NEVER open/create data_dir.
 	for _, args := range [][]string{
 		{"--config", offlineCfg, "--backup", "create"},
 		{"--config", offlineCfg, "--backup", "verify", missingBackupID},
@@ -410,8 +399,6 @@ func TestPackaging03CLIBackupQueuesRealDaemonJobsAndReportsCompletionSeparately(
 	}
 }
 
-// Packaging Test #4 (`packaging.rs:351`):
-// protected_export_cli_and_system_publish_complete_cas (Go v2 SQLite protected export)
 func TestPackaging04ProtectedExportCLIAndSystemPublishCompleteContent(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\npreview_bytes = 256\ninline_payload_bytes = 1024\n")
@@ -419,7 +406,6 @@ func TestPackaging04ProtectedExportCLIAndSystemPublishCompleteContent(t *testing
 	const canarySecret = "sk-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv"
 	scanner := testkit.NewCanaryScanner(canarySecret)
 
-	// Seed a trusted repo + large (>64 KiB) redacted protected atom in SQLite.
 	repoDir := filepath.Join(fx.env.Root, "export-repo")
 	testkit.InitGitRepo(t, repoDir).CommitFile(t, "a.txt", []byte("a\n"), "init")
 	testkit.WriteFile600(t, filepath.Join(fx.codexHome, "config.toml"), []byte(fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", repoDir)))
@@ -501,7 +487,6 @@ func TestPackaging04ProtectedExportCLIAndSystemPublishCompleteContent(t *testing
 	})
 	defer func() { _ = dp.Stop(3 * time.Second) }()
 
-	// 1. CLI --export publishes confined 0700/0600 export directory containing full >64 KiB text.
 	code, stdout, stderr, _ := pkgOpsRunBin(
 		fx.bins.Evertrace,
 		[]string{"--config", fx.env.ConfigPath, "--export", atomID.String()},
@@ -549,7 +534,6 @@ func TestPackaging04ProtectedExportCLIAndSystemPublishCompleteContent(t *testing
 	}
 	verifyExport(cliResult)
 
-	// 2. Direct UDS ClientCLI Export publishes a second distinct export directory.
 	client, err := dp.Dial(context.Background(), ipc.ClientCLI)
 	if err != nil {
 		t.Fatal(err)
@@ -574,7 +558,6 @@ func TestPackaging04ProtectedExportCLIAndSystemPublishCompleteContent(t *testing
 	}
 	verifyExport(daemonRes)
 
-	// 3. Exporting non-existent ref fails cleanly without creating an extra published directory.
 	missingResp, err := client.Call(context.Background(), model.NewRequestID(), ipc.Command{
 		Kind: ipc.CommandHumanGovernance,
 		HumanGovernance: &ipc.HumanGovernanceRequest{
@@ -596,8 +579,6 @@ func TestPackaging04ProtectedExportCLIAndSystemPublishCompleteContent(t *testing
 	}
 }
 
-// Packaging Test #5 (`packaging.rs:550`):
-// strict_reload_keeps_last_good_and_withdraws_whole_pending_config
 func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	def := config.DefaultEffectiveConfig()
@@ -617,7 +598,7 @@ func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testin
 	dp := testkit.StartDaemon(t, fx.env, testkit.DaemonOptions{})
 	defer func() { _ = dp.Stop(3 * time.Second) }()
 
-	startupSnap, err := hostwire.LoadRuntimeSnapshot(fx.env.SnapshotPath)
+	startupSnap, err := wire.LoadRuntimeSnapshot(fx.env.SnapshotPath)
 	if err != nil {
 		t.Fatalf("LoadRuntimeSnapshot startup: %v", err)
 	}
@@ -627,7 +608,6 @@ func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testin
 	}
 	defer client.Close()
 
-	// 1. Hot reload (`get_token_budget = 17`) -> Applied, updates ETRUN001 hash preserving generation.
 	hot := strings.Replace(source, "get_token_budget = 1200", "get_token_budget = 17", 1)
 	if hot == source {
 		t.Fatal("expected get_token_budget = 1200 in rendered TOML")
@@ -637,7 +617,7 @@ func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testin
 	if err != nil || applied.Outcome != ipc.ConfigReloadApplied || applied.ActiveHash == initial.Hash() {
 		t.Fatalf("hot reload failed: applied=%+v err=%v", applied, err)
 	}
-	afterHotSnap, err := hostwire.LoadRuntimeSnapshot(fx.env.SnapshotPath)
+	afterHotSnap, err := wire.LoadRuntimeSnapshot(fx.env.SnapshotPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -646,7 +626,6 @@ func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testin
 			afterHotSnap.Generation, startupSnap.Generation, afterHotSnap.EffectiveConfigHash != applied.ActiveHash)
 	}
 
-	// 2. Restart-required change (`data_dir`) -> RestartRequired, active stays applied, pending non-nil.
 	mixed := strings.Replace(hot, fx.env.DataDir, filepath.Join(fx.env.DataDir, "other"), 1)
 	testkit.WriteFile600(t, fx.env.ConfigPath, []byte(mixed))
 	pending, err := dp.TriggerConfigReload(context.Background())
@@ -654,21 +633,18 @@ func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testin
 		t.Fatalf("restart-required reload failed: pending=%+v err=%v", pending, err)
 	}
 
-	// 3. Invalid TOML -> Rejected, withdraws whole pending hash (`PendingHash == nil`), active unchanged.
 	testkit.WriteFile600(t, fx.env.ConfigPath, []byte("invalid["))
 	rejected, err := dp.TriggerConfigReload(context.Background())
 	if err != nil || rejected.Outcome != ipc.ConfigReloadRejected || rejected.ActiveHash != applied.ActiveHash || rejected.PendingHash != nil {
 		t.Fatalf("rejected reload failed: rejected=%+v err=%v", rejected, err)
 	}
 
-	// 4. Restore original source -> Applied back to initial hash.
 	testkit.WriteFile600(t, fx.env.ConfigPath, []byte(source))
 	restored, err := dp.TriggerConfigReload(context.Background())
 	if err != nil || restored.Outcome != ipc.ConfigReloadApplied || restored.ActiveHash != initial.Hash() {
 		t.Fatalf("restore reload failed: restored=%+v err=%v", restored, err)
 	}
 
-	// 5. Optimistic ConfigWrite rejects stale file_hash without clobbering concurrent external edit!
 	readResp, err := client.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
 	if err != nil || readResp.ConfigDocument == nil {
 		t.Fatalf("ConfigRead failed: %+v err=%v", readResp, err)
@@ -689,7 +665,6 @@ func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testin
 		t.Fatalf("concurrent owner edit was clobbered: %q", string(disk))
 	}
 
-	// Fresh file_hash succeeds!
 	freshRead, err := client.Call(context.Background(), model.NewRequestID(), ipc.Command{Kind: ipc.CommandConfigRead})
 	if err != nil || freshRead.ConfigDocument == nil {
 		t.Fatalf("fresh ConfigRead failed: %v", err)
@@ -710,8 +685,6 @@ func TestPackaging05StrictReloadKeepsLastGoodAndWithdrawsPendingConfig(t *testin
 	}
 }
 
-// Packaging Test #6 (`packaging.rs:639`):
-// strict_reload_config_transport_and_dynamic_log_callsite
 func TestPackaging06StrictReloadConfigTransportAndDynamicLogCallsite(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	def := config.DefaultEffectiveConfig()
@@ -755,7 +728,6 @@ func TestPackaging06StrictReloadConfigTransportAndDynamicLogCallsite(t *testing.
 		}
 	}
 
-	// Invalid config via CLI `--config-reload --socket` exits non-zero and prints `Rejected`.
 	testkit.WriteFile600(t, fx.env.ConfigPath, []byte("invalid["))
 	code, stdout, _, _ := pkgOpsRunBin(
 		fx.bins.Evertrace,
@@ -768,13 +740,11 @@ func TestPackaging06StrictReloadConfigTransportAndDynamicLogCallsite(t *testing.
 		t.Fatalf("CLI --config-reload on invalid config: code=%d stdout=%q", code, stdout)
 	}
 
-	// Restore valid config & trigger reload, then switch back to info logging and test watch deduplication.
 	testkit.WriteFile600(t, fx.env.ConfigPath, []byte(source))
 	if res, err := dp.TriggerConfigReload(context.Background()); err != nil || res.Outcome != ipc.ConfigReloadApplied {
 		t.Fatalf("restore ConfigReload failed: %+v err=%v", res, err)
 	}
 
-	// Write invalid config and wait for daemon's 1s config watch to log rejection cleanly (deduped across >2s!).
 	testkit.WriteFile600(t, fx.env.ConfigPath, []byte("invalid["))
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -795,8 +765,6 @@ func TestPackaging06StrictReloadConfigTransportAndDynamicLogCallsite(t *testing.
 	}
 }
 
-// Packaging Test #7 (`packaging.rs:751`):
-// mcp_output_budgets_are_consumed_by_the_running_daemon
 func TestPackaging07McpOutputBudgetsConsumedByRunningDaemon(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	repoDir := filepath.Join(fx.env.Root, "budget-repo")
@@ -1006,7 +974,6 @@ func TestPackaging07McpOutputBudgetsConsumedByRunningDaemon(t *testing.T) {
 		}
 		lengths = append(lengths, [2]int{len(sBytes), len(gBytes)})
 
-		// On last pair, flip Codex trust_level to "untrusted" -> live denial!
 		if bp.search == 1200 && bp.get == 2400 {
 			writeTrust("untrusted")
 			deniedS, deniedG := runMCP()
@@ -1031,8 +998,6 @@ func TestPackaging07McpOutputBudgetsConsumedByRunningDaemon(t *testing.T) {
 	}
 }
 
-// Packaging Test #8 (`packaging.rs:1162`):
-// daemon_routes_root_and_child_session_source_locators_to_their_own_transcripts
 func TestPackaging08DaemonRoutesRootAndChildSessionSourceLocators(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
@@ -1071,9 +1036,6 @@ func TestPackaging08DaemonRoutesRootAndChildSessionSourceLocators(t *testing.T) 
 	}
 	_ = dp.Stop(3 * time.Second)
 
-	// Restart daemon, then write child rollout (matching Rust packaging.rs:1299:
-	// header has id=childThread, session_id=rootThread without subagent suppression)
-	// and observe with session_id=rootThread + agent_id=childThread.
 	dp2 := testkit.StartDaemon(t, fx.env, testkit.DaemonOptions{
 		Env: []string{"CODEX_HOME=" + codexRoot.CodexHome},
 	})
@@ -1109,8 +1071,7 @@ func TestPackaging08DaemonRoutesRootAndChildSessionSourceLocators(t *testing.T) 
 	}
 	_ = dp2.Stop(3 * time.Second)
 
-	// Verify SQLite `sessions` recorded BOTH root and child under their own distinct transcripts.
-	conn, err := sqliteutil.OpenReadOnlyNoFollow(filepath.Join(fx.env.StoreDir, "evertrace.sqlite"), 1000)
+	conn, err := sqlite.OpenReadOnlyNoFollow(filepath.Join(fx.env.StoreDir, "evertrace.sqlite"), 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1143,13 +1104,10 @@ func TestPackaging08DaemonRoutesRootAndChildSessionSourceLocators(t *testing.T) 
 	}
 }
 
-// Packaging Test #9 (`packaging.rs:1368`):
-// ordinary_daemon_keeps_explorer_and_doctor_readable_with_unowned_spool_faults
 func TestPackaging09OrdinaryDaemonKeepsExplorerAndDoctorReadableWithUnownedSpoolFaults(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 
-	// Seed a preserved memory row in SQLite.
 	repoID := model.NewRepositoryID()
 	atomID := model.NewAtomID()
 	atomRev := model.NewRevisionID()
@@ -1171,8 +1129,8 @@ func TestPackaging09OrdinaryDaemonKeepsExplorerAndDoctorReadableWithUnownedSpool
 		atomRec := model.Atom{
 			AtomID: atomID, RevisionID: atomRev, Kind: model.AtomKindFact, EpistemicStatus: model.EpistemicUnverified,
 			Authority: model.AuthorityUserExplicit, LifecycleStatus: model.AtomLifecycleActive,
-			Value:                   model.AtomValue{Text: "echo preserved memory", Subject: "fault", Predicate: "survives", Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{}, CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{}},
-			Scope:                   model.RepositoryScope(repoID), ApplicabilityExpr: model.ApplicabilityAlways(),
+			Value: model.AtomValue{Text: "echo preserved memory", Subject: "fault", Predicate: "survives", Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{}, CriticalRevisionRefs: codec.NonNilSlice[model.RevisionID]{}},
+			Scope: model.RepositoryScope(repoID), ApplicabilityExpr: model.ApplicabilityAlways(),
 			ValidityInterval:        model.ValidityInterval{ValidFromUS: nowUS - 1000},
 			Provenance:              codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceUserAsserted},
 			SourceObservationRefs:   codec.NonNilSlice[model.SourceObservationID]{obsID},
@@ -1197,10 +1155,8 @@ func TestPackaging09OrdinaryDaemonKeepsExplorerAndDoctorReadableWithUnownedSpool
 	}
 	_ = st.Close()
 
-	// Inject corrupted/torn spool files into spool/main/active.open (simulating unowned spool faults).
 	testkit.WriteFile600(t, filepath.Join(fx.env.SpoolDir, "main", "active.open"), []byte("EV\x00corrupt-tail"))
 
-	// Across 2 consecutive daemon boots, daemon stays healthy, memory stays readable, and --doctor succeeds!
 	for boot := 0; boot < 2; boot++ {
 		dp := testkit.StartDaemon(t, fx.env, testkit.DaemonOptions{})
 		code, stdout, stderr, _ := pkgOpsRunBin(
@@ -1218,8 +1174,7 @@ func TestPackaging09OrdinaryDaemonKeepsExplorerAndDoctorReadableWithUnownedSpool
 			_ = dp.Stop(2 * time.Second)
 			t.Fatalf("boot %d unexpected --doctor output:\n%s", boot, stdout)
 		}
-		// Verify preserved memory stays intact via read-only SQLite inspection while daemon is live.
-		conn, err := sqliteutil.OpenReadOnlyNoFollow(filepath.Join(fx.env.StoreDir, "evertrace.sqlite"), 1000)
+		conn, err := sqlite.OpenReadOnlyNoFollow(filepath.Join(fx.env.StoreDir, "evertrace.sqlite"), 1000)
 		if err != nil {
 			_ = dp.Stop(2 * time.Second)
 			t.Fatal(err)
@@ -1243,10 +1198,6 @@ func TestPackaging09OrdinaryDaemonKeepsExplorerAndDoctorReadableWithUnownedSpool
 	}
 }
 
-// Packaging Test #10 (`packaging.rs:1594`):
-// ordinary_daemon_imports_offline_active_and_replay_but_never_acks_bad_cas
-// (Go v2: real daemon imports transcript, hot reloads, creates backup, handles SIGTERM cleanly,
-// replays idempotently without duplicating records, and rejects corrupted backup verification.)
 func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSIGTERM(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\npreview_bytes = 256\ninline_payload_bytes = 1024\n")
@@ -1271,7 +1222,7 @@ func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSI
 
 	dbPath := filepath.Join(fx.env.StoreDir, "evertrace.sqlite")
 	countMatchingRecords := func(token string) int64 {
-		conn, err := sqliteutil.OpenReadOnlyNoFollow(dbPath, 500)
+		conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 500)
 		if err != nil {
 			return 0
 		}
@@ -1288,7 +1239,6 @@ func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSI
 		return 0
 	}
 
-	// Boot 1: observe + import + hot-reload + backup + graceful SIGTERM exit 0.
 	dp := testkit.StartDaemon(t, fx.env, testkit.DaemonOptions{
 		Env: []string{"CODEX_HOME=" + codexRoot.CodexHome},
 	})
@@ -1305,7 +1255,6 @@ func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSI
 	}
 	_ = hc.Close()
 
-	// Explicitly queue session import so deterministic scheduler imports immediately.
 	_, _, _, _ = pkgOpsRunBin(
 		fx.bins.Evertrace,
 		[]string{"--config", fx.env.ConfigPath, "--admin", "session", "queue", rollout.ThreadID},
@@ -1325,13 +1274,11 @@ func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSI
 		t.Fatalf("boot 1 expected 1 imported record for token 1, got %d", c)
 	}
 
-	// Hot reload preview_bytes -> Applied.
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\npreview_bytes = 512\ninline_payload_bytes = 2048\n")
 	if res, err := dp.TriggerConfigReload(context.Background()); err != nil || res.Outcome != ipc.ConfigReloadApplied {
 		t.Fatalf("boot 1 ConfigReload failed: %+v err=%v", res, err)
 	}
 
-	// Queue real backup via CLI (retrying briefly if background import advances frontier) & wait for manifest.json.
 	var (
 		code           int
 		stdout, stderr string
@@ -1370,7 +1317,6 @@ func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSI
 		t.Fatalf("backup manifest not created: %v", err)
 	}
 
-	// Graceful SIGTERM must exit 0!
 	if err := dp.Signal(syscall.SIGTERM); err != nil {
 		t.Fatal(err)
 	}
@@ -1378,7 +1324,6 @@ func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSI
 		t.Fatalf("evertraced did not exit cleanly on SIGTERM: %v\nstderr=%s", err, dp.Stderr())
 	}
 
-	// Tamper backup SQLite and verify store.VerifyBackup fails closed (never accepts corrupted backup!).
 	bkDB := filepath.Join(fx.env.DataDir, "backups", "backup-"+bk.JobID, "store", "evertrace.sqlite")
 	if err := os.WriteFile(bkDB, []byte("corrupt-backup-db"), 0o600); err != nil {
 		t.Fatal(err)
@@ -1387,13 +1332,11 @@ func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSI
 		t.Fatal("VerifyBackup must reject tampered backup SQLite")
 	}
 
-	// Boot 2: idempotent replay produces 0 duplicate records; appending line 3 imports cleanly!
 	dp2 := testkit.StartDaemon(t, fx.env, testkit.DaemonOptions{
 		Env: []string{"CODEX_HOME=" + codexRoot.CodexHome},
 	})
 	defer func() { _ = dp2.Stop(3 * time.Second) }()
 
-	// Append new user message to transcript and notify daemon.
 	f, err := os.OpenFile(rollout.AbsPath, os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatal(err)
@@ -1426,8 +1369,6 @@ func TestPackaging10OrdinaryDaemonImportsReloadsBackupsAndRecoversCleanlyAfterSI
 	}
 }
 
-// Packaging Test #11 (`packaging.rs:1900`):
-// submitted_inputs_are_weak_independent_and_visible_after_automatic_ingest
 func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLeak(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n[capture]\ninline_payload_bytes = 131072\n")
@@ -1435,7 +1376,6 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	const canary = "sk-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuv"
 	scanner := testkit.NewCanaryScanner(canary)
 
-	// 1. NativeInputSubmission parser rejects `source_local_evidence` injection and non-string prompt!
 	baseSub := map[string]any{
 		"cwd":             fx.env.Root,
 		"hook_event_name": "UserPromptSubmit",
@@ -1452,7 +1392,7 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	}
 	injected["source_local_evidence"] = map[string]any{"namespace": "invented"}
 	injectedBytes, _ := json.Marshal(injected)
-	if _, err := hostwire.ParseNativeInputSubmission(injectedBytes); err == nil {
+	if _, err := wire.ParseNativeInputSubmission(injectedBytes); err == nil {
 		t.Fatal("ParseNativeInputSubmission must reject source_local_evidence injection")
 	}
 	badPrompt := map[string]any{}
@@ -1461,11 +1401,10 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	}
 	badPrompt["prompt"] = 7
 	badPromptBytes, _ := json.Marshal(badPrompt)
-	if _, err := hostwire.ParseNativeInputSubmission(badPromptBytes); err == nil {
+	if _, err := wire.ParseNativeInputSubmission(badPromptBytes); err == nil {
 		t.Fatal("ParseNativeInputSubmission must reject non-string prompt")
 	}
 
-	// 2. Real compiled daemon + real compiled hook + rollout import with secret canary -> 0 canary leaks anywhere in DataDir!
 	workspace := filepath.Join(fx.env.Root, "sub-ws")
 	gitRepo := testkit.InitGitRepo(t, workspace)
 	head := gitRepo.CommitFile(t, "README.md", []byte("sub test\n"), "init")
@@ -1489,7 +1428,6 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	})
 	defer func() { _ = dp.Stop(3 * time.Second) }()
 
-	// Invoke compiled `evertrace-hook` with UserPromptSubmit -> 0 spool files created, triggers observation.
 	baseSub["cwd"] = workspace
 	baseSub["session_id"] = rollout.ThreadID
 	baseSub["transcript_path"] = rollout.AbsPath
@@ -1511,7 +1449,7 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	deadline := time.Now().Add(15 * time.Second)
 	var importedSurface string
 	for time.Now().Before(deadline) {
-		conn, err := sqliteutil.OpenReadOnlyNoFollow(dbPath, 500)
+		conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 500)
 		if err == nil {
 			stmt, _, pErr := conn.Prepare(`SELECT COALESCE(surface_text,'') FROM source_records WHERE surface_text LIKE '%SUB_VISIBLE_MARKER%'`)
 			if pErr == nil {
@@ -1533,7 +1471,6 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	if !strings.Contains(importedSurface, "[REDACTED]") {
 		t.Fatalf("expected secret redaction in imported surface: %q", importedSurface)
 	}
-	// Stop daemon and scan ENTIRE DataDir + daemon logs for zero canary leaks!
 	_ = dp.Stop(3 * time.Second)
 	scanner.AssertNoLeaksInDir(t, fx.env.DataDir)
 	scanner.AssertNoLeaksInStrings(t, map[string]string{
@@ -1543,8 +1480,6 @@ func TestPackaging11SubmittedInputsAreWeakIndependentAndRedactedWithoutCanaryLea
 	})
 }
 
-// Packaging Test #12 (`packaging.rs:2232`):
-// submitted_sources_bootstrap_work_through_managed_mcp
 func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
@@ -1556,7 +1491,6 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 	testkit.InitGitRepo(t, repoDir).CommitFile(t, "README.md", []byte("work bootstrap\n"), "init")
 	testkit.WriteFile600(t, filepath.Join(fx.codexHome, "config.toml"), []byte(fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", repoDir)))
 
-	// Seed observed source_records for `work-session` and `other-session` into SQLite.
 	repoID := model.NewRepositoryID()
 	wtID := model.NewWorktreeID()
 	obsWork, _ := model.DeriveSourceObservationID("src:work-1", "rev:1", "work-session")
@@ -1585,12 +1519,12 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 			return err
 		}
 		for _, item := range []struct {
-			obsID   model.SourceObservationID
-			sess    string
-			text    string
-			instID  string
-			recID   string
-			seq     int64
+			obsID  model.SourceObservationID
+			sess   string
+			text   string
+			instID string
+			recID  string
+			seq    int64
 		}{
 			{obsWork, "work-session", "organize the submitted workneedle", "src:work-1", "rec:work-1", 1},
 			{obsOther, "other-session", "continue worknext", "src:other-1", "rec:other-1", 2},
@@ -1632,7 +1566,6 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 	})
 	defer func() { _ = dp.Stop(3 * time.Second) }()
 
-	// Helper: real compiled `evertrace-hook` -> `@bound:v1:` -> real compiled `evertrace-mcp --mcp` -> real compiled `evertraced`!
 	hookHarness := testkit.NewHookHarness(t, fx.env)
 	callBound := func(session, action, input string, refs []string) ipc.McpResultEnvelope {
 		t.Helper()
@@ -1648,7 +1581,7 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 			"turn_id":         "work-turn",
 			"tool_use_id":     model.NewRequestID().String(),
 			"transcript_path": nil,
-			"tool_name":       hostwire.EvertraceToolName,
+			"tool_name":       wire.EvertraceToolName,
 			"tool_input": map[string]any{
 				"action":    action,
 				"workspace": "@active",
@@ -1720,7 +1653,6 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 	}
 	declBytes, _ := codec.MarshalCanonical(decl)
 
-	// 1. Root work_annotation creates Task + Workstream and redacts planCanary!
 	res := callBound("work-session", "add", string(declBytes), []string{ref})
 	if res.Status != ipc.McpStatusPartial || len(res.Items.Evidence) != 2 {
 		t.Fatalf("root work_annotation failed: %+v", res)
@@ -1732,18 +1664,15 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 	}
 	rev1 := *res.Items.Evidence[0].ObjectRevisionRef
 
-	// 2. Duplicate work_annotation is idempotent (returns same revision).
 	dup := callBound("work-session", "add", string(declBytes), []string{ref})
 	if len(dup.Items.Evidence) == 0 || dup.Items.Evidence[0].ObjectRevisionRef == nil || *dup.Items.Evidence[0].ObjectRevisionRef != rev1 {
 		t.Fatalf("duplicate work_annotation expected same revision %q, got %+v", rev1, dup)
 	}
 
-	// 3. Cross-session `add` referencing work-session's observation is rejected (`invalid_input`).
 	if cross := callBound("other-session", "add", string(declBytes), []string{ref}); cross.Status != ipc.McpStatusInvalidInput {
 		t.Fatalf("cross-session work_annotation expected invalid_input, got %+v", cross)
 	}
 
-	// 4. Fork without phase_contract -> annotation_only + missing_phase_contract!
 	childWS := model.NewWorkstreamID()
 	partial := map[string]any{
 		"kind":    "work_annotation",
@@ -1763,7 +1692,6 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 		t.Fatalf("partial fork expected annotation_only+missing_phase_contract, got %s", string(pendJSON))
 	}
 
-	// 5. Fork with full phase_contract + expected_task_revision succeeds!
 	partial["expected_task_revision"] = rev1
 	fullChildWS := map[string]any{
 		"workstream_id":                childWS.String(),
@@ -1781,7 +1709,6 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 		t.Fatalf("forked child workstream failed: %+v", forked)
 	}
 
-	// 6. Goal refinement without expected_task_revision -> conflict; with expected_task_revision -> new revision!
 	changed := map[string]any{
 		"kind":    "work_annotation",
 		"choice":  "root",
@@ -1799,7 +1726,6 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 		t.Fatalf("revised task expected new revision, got %+v", revised)
 	}
 
-	// 7. `@due` without cue -> scope_unresolved; `add` with missing ref -> invalid_input.
 	if due := callBound("work-session", "search", "@due", nil); due.Status != ipc.McpStatusScopeUnresolved {
 		t.Fatalf("@due without cue expected scope_unresolved, got %+v", due)
 	}
@@ -1809,7 +1735,6 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 		t.Fatalf("missing source ref expected invalid_input, got %+v", badRef)
 	}
 
-	// 8. Continue from a Completed task creates a new continuation TaskId without mutating the closed task!
 	_ = dp.Stop(3 * time.Second)
 	st2, err := store.OpenWriter(fx.env.DataDir)
 	if err != nil {
@@ -1860,17 +1785,13 @@ func TestPackaging12SubmittedSourcesBootstrapWorkThroughManagedMCP(t *testing.T)
 	scanner.AssertNoLeaksInDir(t, fx.env.DataDir)
 }
 
-// Packaging Test #13 (`packaging.rs:2741`):
-// installed_native_capture_is_weak_durable_and_replay_safe
-// (Go v2: zero-spool native hook invariant + oversized/mixed input rejection + HostCanary lifecycle!)
 func TestPackaging13InstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 
-	// Publish generation 3 snapshot before offline install -> install preserves existing valid snapshot generation!
 	fx.env.PublishSnapshot(t, testkit.SnapshotOptions{
 		Generation:   3,
-		RecoveryGate: hostwire.RecoveryGateDisabled,
+		RecoveryGate: wire.RecoveryGateDisabled,
 	})
 	res, err := cli.InstallHostOffline(context.Background(), fx.installEnv(), cli.HostCodex, fx.hostCodexExe)
 	if err != nil {
@@ -1879,19 +1800,17 @@ func TestPackaging13InstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *tes
 	if res.ServiceAvailable {
 		t.Fatal("expected service_available=false when systemctl absent")
 	}
-	snap, err := hostwire.LoadRuntimeSnapshot(fx.env.SnapshotPath)
-	if err != nil || snap.Generation != 3 || snap.RecoveryGate != hostwire.RecoveryGateDisabled {
+	snap, err := wire.LoadRuntimeSnapshot(fx.env.SnapshotPath)
+	if err != nil || snap.Generation != 3 || snap.RecoveryGate != wire.RecoveryGateDisabled {
 		t.Fatalf("snapshot mismatch after install: snap=%+v err=%v", snap, err)
 	}
 
-	// Raw native PreToolUse, PostToolUse, mixed input_version=5, and oversized (>MaxCaptureHookInput)
-	// ALL produce 0 spool/CAS files!
 	harness := testkit.NewHookHarness(t, fx.env)
 	for i, payload := range [][]byte{
 		[]byte(fmt.Sprintf(`{"cwd":%q,"hook_event_name":"PreToolUse","model":"test","permission_mode":"default","session_id":"installed-session","tool_input":{"command":"echo protected-native-input"},"tool_name":"Bash","tool_use_id":"tool-1","transcript_path":null,"turn_id":"turn-1"}`, fx.env.DataDir)),
 		[]byte(fmt.Sprintf(`{"cwd":%q,"hook_event_name":"PostToolUse","model":"test","permission_mode":"default","session_id":"installed-session","tool_input":{"command":"echo ok"},"tool_response":{"output":"updated"},"tool_name":"apply_patch","tool_use_id":"tool-1","transcript_path":null,"turn_id":"turn-1"}`, fx.env.DataDir)),
 		[]byte(fmt.Sprintf(`{"input_version":5,"cwd":%q,"hook_event_name":"PostToolUse","model":"test","permission_mode":"default","session_id":"installed-session","tool_input":{},"tool_response":{},"tool_name":"apply_patch","tool_use_id":"tool-1","transcript_path":null,"turn_id":"turn-1"}`, fx.env.DataDir)),
-		bytes.Repeat([]byte("x"), hostwire.MaxCaptureHookInput+1),
+		bytes.Repeat([]byte("x"), wire.MaxCaptureHookInput+1),
 	} {
 		out := harness.Invoke(context.Background(), payload)
 		if out.Err != nil || out.ExitCode != 0 || out.Stdout != "" {
@@ -1900,7 +1819,6 @@ func TestPackaging13InstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *tes
 	}
 	hookBindAssertZeroSpoolAndCASFiles(t, fx.env)
 
-	// HostCanary lifecycle against REAL compiled `evertraced`: Observed -> unsupported -> Unavailable, 0 leaked smoke dirs!
 	dp := testkit.StartDaemon(t, fx.env, testkit.DaemonOptions{
 		Env: []string{"CODEX_HOME=" + fx.codexHome},
 	})
@@ -1924,7 +1842,6 @@ func TestPackaging13InstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *tes
 		t.Fatalf("expected Observed host canary, got resp=%+v err=%v", canaryResp, err)
 	}
 
-	// Replace host executable with unsupported binary -> Unavailable!
 	testkit.WriteStubHookScript(t, filepath.Dir(fx.hostCodexExe), filepath.Base(fx.hostCodexExe), "#!/bin/sh\necho unsupported\nexit 1\n")
 	failResp, err := cliConn.Call(context.Background(), model.NewRequestID(), ipc.Command{
 		Kind: ipc.CommandRunHostCanary,
@@ -1937,7 +1854,6 @@ func TestPackaging13InstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *tes
 		t.Fatalf("expected Unavailable host canary, got resp=%+v err=%v", failResp, err)
 	}
 
-	// Verify zero leaked canary-*/smoke-* workspaces in runtime/.
 	entries, err := os.ReadDir(fx.env.RuntimeDir)
 	if err != nil {
 		t.Fatal(err)
@@ -1949,8 +1865,6 @@ func TestPackaging13InstalledNativeCaptureZeroSpoolAndHostCanaryLifecycle(t *tes
 	}
 }
 
-// Packaging Test #14 (`packaging.rs:2963`):
-// owned_merge_idempotence_uninstall_and_unknown_owner
 func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.writeFakeSystemctl(t, "exit 0")
@@ -1981,7 +1895,6 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 	}
 	origHash := info.WiringHash
 
-	// Tampered MCP binary path -> rejected without clobbering!
 	unknownCmd := strings.Replace(installedText, fx.bins.EvertraceMCP, "/tmp/unknown-evertrace-mcp", 1)
 	testkit.WriteFile600(t, codexCfg, []byte(unknownCmd))
 	if _, err := cli.InstallHostOffline(context.Background(), fx.installEnv(), cli.HostCodex, fx.hostCodexExe); err == nil {
@@ -1991,7 +1904,6 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 		t.Fatal("rejected install clobbered host_config")
 	}
 
-	// Tampered --config path -> rejected without clobbering!
 	tamperedArgs := strings.Replace(installedText, fx.env.ConfigPath, "/tmp/other-evertrace.toml", 1)
 	testkit.WriteFile600(t, codexCfg, []byte(tamperedArgs))
 	if _, err := cli.InstallHostOffline(context.Background(), fx.installEnv(), cli.HostCodex, fx.hostCodexExe); err == nil {
@@ -2001,13 +1913,11 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 		t.Fatal("rejected tampered args clobbered host_config")
 	}
 
-	// Trailing user comment does not change canonical wiring hash.
 	testkit.WriteFile600(t, codexCfg, append(append([]byte(nil), installed...), []byte("\n# unrelated user setting\n")...))
 	if info2, err := codex.InstalledWiringTargets(fx.env.DataDir, fx.env.ConfigPath, codexCfg); err != nil || info2.WiringHash != origHash {
 		t.Fatalf("comment changed wiring hash: %+v err=%v", info2, err)
 	}
 
-	// Idempotent reinstall emits 0 backups and leaves file byte-identical.
 	testkit.WriteFile600(t, codexCfg, installed)
 	reinstall, err := cli.InstallHostOffline(context.Background(), fx.installEnv(), cli.HostCodex, fx.hostCodexExe)
 	if err != nil || len(reinstall.Backups) != 0 {
@@ -2017,7 +1927,6 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 		t.Fatal("idempotent reinstall altered host_config bytes")
 	}
 
-	// Host-written state INSIDE managed markers MUST be ignored by wiring hash and preserved across reinstall AND uninstall!
 	hostState := "\n[hooks.state.\"private:pre_tool_use:0:0\"]\ntrusted_hash = 'sha256:review-state' # keep exact\n[projects.\"/private/work\"]\ntrust_level = 'trusted'\n[mcp_servers.evertrace.tools.evertrace]\napproval_mode = 'approve'\n"
 	withState := strings.Replace(installedText, "# END EverTrace managed wiring v1", hostState+"# END EverTrace managed wiring v1", 1)
 	testkit.WriteFile600(t, codexCfg, []byte(withState))
@@ -2038,7 +1947,6 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 		t.Fatalf("uninstall did not preserve host state cleanly:\n%s", string(uninstalled))
 	}
 
-	// Reinstall preserves host state and restores identical wiring hash.
 	if _, err := cli.InstallHostOffline(context.Background(), fx.installEnv(), cli.HostCodex, fx.hostCodexExe); err != nil {
 		t.Fatalf("reinstall after uninstall: %v", err)
 	}
@@ -2049,7 +1957,6 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 		t.Fatalf("restored wiring hash mismatch: %+v err=%v", info4, err)
 	}
 
-	// Duplicate BEGIN marker rejected without clobbering.
 	ambiguous := withState + "# BEGIN EverTrace managed wiring v1\n"
 	testkit.WriteFile600(t, codexCfg, []byte(ambiguous))
 	if _, err := cli.InstallHostOffline(context.Background(), fx.installEnv(), cli.HostCodex, fx.hostCodexExe); err == nil {
@@ -2059,7 +1966,6 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 		t.Fatal("ambiguous rejection clobbered host_config")
 	}
 
-	// Clean uninstall restores original user content, preserves data_root/user-data, deletes unit.
 	testkit.WriteFile600(t, codexCfg, installed)
 	userData := filepath.Join(fx.env.DataDir, "user-data")
 	testkit.WriteFile600(t, userData, []byte("keep"))
@@ -2077,7 +1983,6 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 		t.Fatalf("unit should be deleted after uninstall, err=%v", err)
 	}
 
-	// Unknown user-owned [mcp_servers.evertrace] and foreign systemd unit rejected without clobbering!
 	testkit.WriteFile600(t, codexCfg, []byte("[mcp_servers.evertrace]\ncommand='user-owned'\n"))
 	if _, err := cli.InstallHostOffline(context.Background(), fx.installEnv(), cli.HostCodex, fx.hostCodexExe); err == nil {
 		t.Fatal("user-owned [mcp_servers.evertrace] must be rejected")
@@ -2095,8 +2000,6 @@ func TestPackaging14OwnedMergeIdempotenceUninstallAndUnknownOwner(t *testing.T) 
 	}
 }
 
-// Packaging Test #15 (`packaging.rs:3121`):
-// doctor_reads_current_state_and_only_cli_refresh_runs_the_selected_host
 func TestPackaging15DoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
@@ -2129,7 +2032,6 @@ func TestPackaging15DoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *
 		return code, out, errOut
 	}
 
-	// 1. Plain --doctor succeeds, reports current state, NEVER executes host executable!
 	code, readText, errOut := runDoctor(false)
 	if code != 0 {
 		t.Fatalf("plain --doctor failed: code=%d stdout=%q stderr=%q", code, readText, errOut)
@@ -2150,7 +2052,6 @@ func TestPackaging15DoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *
 		t.Fatal("plain --doctor MUST NOT execute host executable")
 	}
 
-	// 2. ClientKind::Hook calling RunHostCanary MUST be rejected without running host executable!
 	hookClient, err := dp.Dial(context.Background(), ipc.ClientHook)
 	if err != nil {
 		t.Fatal(err)
@@ -2170,7 +2071,6 @@ func TestPackaging15DoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *
 		t.Fatal("rejected Hook RunHostCanary must not execute host executable")
 	}
 
-	// 3. Explicit --doctor --refresh-host DOES execute host executable and records Unavailable.
 	code, refreshOut, errOut := runDoctor(true)
 	if code != 0 || !strings.Contains(refreshOut, "Unavailable") {
 		t.Fatalf("--doctor --refresh-host failed: code=%d stdout=%q stderr=%q", code, refreshOut, errOut)
@@ -2178,13 +2078,11 @@ func TestPackaging15DoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *
 	if _, err := os.Lstat(marker); err != nil {
 		t.Fatalf("expected --refresh-host to execute host executable: %v", err)
 	}
-	// Subsequent plain --doctor reflects the cached Unavailable result.
 	code, curOut, _ := runDoctor(false)
 	if code != 0 || !strings.Contains(curOut, "Unavailable") {
 		t.Fatalf("subsequent plain --doctor missing cached Unavailable: code=%d stdout=%q", code, curOut)
 	}
 
-	// 4. Stop daemon: non-private cas/spool (0770) reported without auto-chmod!
 	_ = dp.Stop(3 * time.Second)
 	for _, name := range []string{"cas", "spool"} {
 		dir := filepath.Join(fx.env.DataDir, name)
@@ -2211,7 +2109,6 @@ func TestPackaging15DoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *
 		t.Fatalf("down daemon --doctor unexpected output: code=%d out=%q", code, downOut)
 	}
 
-	// 5. Invalid TOML containing secret marker -> config=invalid_or_unreadable, ZERO secret leaked, file untouched!
 	const badTOML = "not valid = [toml\nDOCTOR_SECRET_MARKER"
 	testkit.WriteFile600(t, fx.env.ConfigPath, []byte(badTOML))
 	code, badOut, badErr := runDoctor(false)
@@ -2230,8 +2127,6 @@ func TestPackaging15DoctorReadsCurrentStateAndOnlyCLIRefreshRunsSelectedHost(t *
 	}
 }
 
-// Packaging Test #16 (`packaging.rs:3318`):
-// failed_owned_service_uninstalls_without_restart_on_rollback
 func TestPackaging16FailedOwnedServiceUninstallsWithoutRestartOnRollback(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.writeFakeSystemctl(t, "exit 0")
@@ -2265,7 +2160,6 @@ func TestPackaging16FailedOwnedServiceUninstallsWithoutRestartOnRollback(t *test
 		t.Fatal("CRITICAL: rollback MUST NEVER restart a previously failed systemd unit!")
 	}
 
-	// Now let daemon-reload succeed -> clean uninstall without ever calling start!
 	testkit.WriteStubHookScript(t, fx.env.Root, "systemctl", strings.ReplaceAll(failedScript, "then exit 1; fi", "then exit 0; fi"))
 	if code, _, stderr := fx.runCLIWithFakeSystemctl([]string{"--config", fx.env.ConfigPath, "--uninstall", "--host", "codex"}); code != 0 {
 		t.Fatalf("clean uninstall failed: code=%d stderr=%q", code, stderr)
@@ -2281,8 +2175,6 @@ func TestPackaging16FailedOwnedServiceUninstallsWithoutRestartOnRollback(t *test
 	}
 }
 
-// Packaging Test #17 (`packaging.rs:3356`):
-// service_failure_rolls_back_but_never_overwrites_concurrent_user_edit
 func TestPackaging17ServiceFailureRollsBackNeverOverwritesConcurrentUserEdit(t *testing.T) {
 	for _, concurrent := range []bool{false, true} {
 		fx := newPkgOpsFixture(t)
@@ -2319,7 +2211,6 @@ func TestPackaging17ServiceFailureRollsBackNeverOverwritesConcurrentUserEdit(t *
 		}
 	}
 
-	// Pre-write TOCTOU: concurrent edit during `systemctl show` aborts BEFORE writing wiring or unit!
 	fx := newPkgOpsFixture(t)
 	codexCfg := filepath.Join(fx.codexHome, "config.toml")
 	testkit.WriteFile600(t, codexCfg, []byte("# before\n"))
@@ -2335,8 +2226,6 @@ func TestPackaging17ServiceFailureRollsBackNeverOverwritesConcurrentUserEdit(t *
 	}
 }
 
-// Packaging Test #18 (`packaging.rs:3402`):
-// unsupported_host_and_bounded_service_probe_never_publish_wiring
 func TestPackaging18UnsupportedHostAndBoundedServiceProbeNeverPublishWiring(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	testkit.WriteStubHookScript(t, filepath.Dir(fx.hostCodexExe), filepath.Base(fx.hostCodexExe), "#!/bin/sh\necho unsupported\n")
@@ -2366,19 +2255,15 @@ func TestPackaging18UnsupportedHostAndBoundedServiceProbeNeverPublishWiring(t *t
 	}
 }
 
-// Packaging Test #19 (`packaging.rs:3421`):
-// multi_host_codex_and_pi_install_uninstall_coexistence_and_pi_canary (+ AGY coexistence!)
 func TestPackaging19MultiHostCodexPiAgyInstallUninstallCoexistenceAndCanaries(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 	fx.writeFakeSystemctl(t, "exit 0")
 
-	// 1. Install Codex via CLI with fake systemctl.
 	if code, out, errOut := fx.runCLIWithFakeSystemctl([]string{"--config", fx.env.ConfigPath, "--install", "--host", "codex", fx.hostCodexExe}); code != 0 || !strings.Contains(out, "systemd_available=true") {
 		t.Fatalf("codex install failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// 2. Install Pi via a managed symlink launcher (like ~/.local/bin/pi).
 	piTargetDir := filepath.Join(fx.piAgentDir, "bin")
 	piTarget := testkit.WriteStubHookScript(t, piTargetDir, "pi", "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '0.42.0'; exit 0; fi\nexit 1\n")
 	piSymlink := filepath.Join(fx.env.Root, "hostbins", "pi-link")
@@ -2389,7 +2274,6 @@ func TestPackaging19MultiHostCodexPiAgyInstallUninstallCoexistenceAndCanaries(t 
 		t.Fatalf("pi install failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 
-	// 3. Install AGY alongside Codex and Pi!
 	if code, out, errOut := fx.runCLIWithFakeSystemctl([]string{"--config", fx.env.ConfigPath, "--install", "--host", "agy", fx.hostAgyExe}); code != 0 || !strings.Contains(out, "host=agy") {
 		t.Fatalf("agy install failed: code=%d out=%q err=%q", code, out, errOut)
 	}
@@ -2418,7 +2302,6 @@ func TestPackaging19MultiHostCodexPiAgyInstallUninstallCoexistenceAndCanaries(t 
 		t.Fatalf("AGY wiring verification failed: %v", err)
 	}
 
-	// 4. Boot REAL compiled `evertraced` and verify all 3 registered hosts + independent Codex/Pi/AGY canaries!
 	dp := testkit.StartDaemon(t, fx.env, testkit.DaemonOptions{
 		Env: []string{
 			"CODEX_HOME=" + fx.codexHome,
@@ -2449,14 +2332,12 @@ func TestPackaging19MultiHostCodexPiAgyInstallUninstallCoexistenceAndCanaries(t 
 			t.Fatalf("expected %s wiring_verified=true, got %+v", id, diagResp.HumanGovernance.RegisteredHosts)
 		}
 	}
-	// Unknown registered host rejected.
 	if _, err := client.Call(context.Background(), model.NewRequestID(), ipc.Command{
 		Kind:                    ipc.CommandRunRegisteredHostCanary,
 		RunRegisteredHostCanary: &ipc.RunRegisteredHostCanaryCommand{HostID: "unknown_host"},
 	}); err == nil {
 		t.Fatal("unknown_host registered canary must fail")
 	}
-	// Run Codex, Pi, and AGY registered canaries -> all Observed!
 	for _, id := range []string{"codex_installed", "pi_installed", "agy_installed"} {
 		cResp, err := client.Call(context.Background(), model.NewRequestID(), ipc.Command{
 			Kind:                    ipc.CommandRunRegisteredHostCanary,
@@ -2469,7 +2350,6 @@ func TestPackaging19MultiHostCodexPiAgyInstallUninstallCoexistenceAndCanaries(t 
 	_ = client.Close()
 	_ = dp.Stop(3 * time.Second)
 
-	// 5. Selective uninstall order: AGY -> shared unit stays; Pi -> shared unit stays; Codex (last!) -> shared unit removed!
 	if code, out, errOut := fx.runCLIWithFakeSystemctl([]string{"--config", fx.env.ConfigPath, "--uninstall", "--host", "agy"}); code != 0 || !strings.Contains(out, "service_preserved=true") {
 		t.Fatalf("uninstall agy failed: code=%d out=%q err=%q", code, out, errOut)
 	}
@@ -2498,14 +2378,11 @@ func TestPackaging19MultiHostCodexPiAgyInstallUninstallCoexistenceAndCanaries(t 
 	}
 }
 
-// Packaging Test #20 (`packaging.rs:3575`):
-// pi_flat_session_dir_and_fresh_first_turn_work_on_fresh_daemon_via_real_hook
 func TestPackaging20PiFlatSessionDirAndFreshFirstTurnWorkOnFreshDaemonViaRealHook(t *testing.T) {
 	fx := newPkgOpsFixture(t)
 	fx.env.WriteConfig(t, "[llm]\nenabled = false\n")
 	fx.writeFakeSystemctl(t, "exit 0")
 
-	// Workspace git repo trusted ONLY in Pi's `trust.json` (no Codex config.toml trust!).
 	workspace := filepath.Join(fx.env.Root, "pi-flat-ws")
 	testkit.InitGitRepo(t, workspace).CommitFile(t, "README.md", []byte("pi flat e2e\n"), "pi flat hook e2e")
 	if resolved, err := filepath.EvalSymlinks(workspace); err == nil {
@@ -2515,18 +2392,15 @@ func TestPackaging20PiFlatSessionDirAndFreshFirstTurnWorkOnFreshDaemonViaRealHoo
 	piRoot := testkit.NewPiFixtureRoot(t, fx.env.HomeDir)
 	piRoot.WriteTrustJSON(t, map[string]*bool{workspace: testkit.BoolPtr(true)})
 
-	// Install Pi offline under custom PI_CODING_AGENT_DIR.
 	if _, err := cli.InstallHostOffline(context.Background(), fx.installEnv(), cli.HostPi, fx.hostPiExe); err != nil {
 		t.Fatalf("install pi: %v", err)
 	}
 
-	// Custom flat `--session-dir` completely outside `pi-agent/sessions/`.
 	flatDir := filepath.Join(fx.env.Root, "custom-flat-sessions")
 	testkit.Mkdir700(t, flatDir)
 	sessionID := "019d0000-0000-7000-8000-00000000f201"
 	flatTranscript := filepath.Join(flatDir, fmt.Sprintf("2026-10-18T12-34-56-789Z_%s.jsonl", sessionID))
 
-	// Start a brand-new compiled `evertraced`!
 	dp := testkit.StartDaemon(t, fx.env, testkit.DaemonOptions{
 		Env: []string{"PI_CODING_AGENT_DIR=" + piRoot.AgentDir},
 	})
@@ -2535,7 +2409,6 @@ func TestPackaging20PiFlatSessionDirAndFreshFirstTurnWorkOnFreshDaemonViaRealHoo
 	harness := testkit.NewHookHarness(t, fx.env)
 	hookEnv := []string{"HOME=" + fx.env.HomeDir, "PI_CODING_AGENT_DIR=" + piRoot.AgentDir}
 
-	// 1. SessionStart fires BEFORE Pi creates the flat `.jsonl` file!
 	if out := harness.InvokeJSON(context.Background(), map[string]any{
 		"host_kind":       "pi",
 		"cwd":             workspace,
@@ -2549,7 +2422,6 @@ func TestPackaging20PiFlatSessionDirAndFreshFirstTurnWorkOnFreshDaemonViaRealHoo
 		t.Fatalf("SessionStart hook failed: %+v", out)
 	}
 
-	// 2. Pi lazily creates the flat `.jsonl` on Turn 1 and fires Stop.
 	lines := []string{
 		fmt.Sprintf(`{"type":"session","version":3,"id":%q,"timestamp":"2026-10-18T12:34:56.789Z","cwd":%q}`, sessionID, workspace),
 		`{"type":"message","id":"u1","parentId":null,"timestamp":"2026-10-18T12:35:00.000Z","message":{"role":"user","content":[{"type":"text","text":"FLAT_TURN_1_PROMPT"}]}}`,
@@ -2571,12 +2443,11 @@ func TestPackaging20PiFlatSessionDirAndFreshFirstTurnWorkOnFreshDaemonViaRealHoo
 		t.Fatalf("Stop hook failed: %+v", out)
 	}
 
-	// Poll SQLite until the running daemon's scheduler imports Turn 1 automatically!
 	dbPath := filepath.Join(fx.env.StoreDir, "evertrace.sqlite")
 	deadline := time.Now().Add(15 * time.Second)
 	importedTurn1 := false
 	for time.Now().Before(deadline) {
-		conn, err := sqliteutil.OpenReadOnlyNoFollow(dbPath, 500)
+		conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 500)
 		if err == nil {
 			stmt, _, pErr := conn.Prepare(`SELECT COUNT(*) FROM source_records WHERE surface_text LIKE '%FLAT_TURN_1_PROMPT%'`)
 			if pErr == nil {
@@ -2598,8 +2469,7 @@ func TestPackaging20PiFlatSessionDirAndFreshFirstTurnWorkOnFreshDaemonViaRealHoo
 		t.Fatalf("expected fresh daemon to resolve Pi trust.json for flat --session-dir and import Turn 1\ndaemon stderr:\n%s", dp.Stderr())
 	}
 
-	// Verify sessions table recorded prospective_origin with observed_end == 0.
-	conn, err := sqliteutil.OpenReadOnlyNoFollow(dbPath, 1000)
+	conn, err := sqlite.OpenReadOnlyNoFollow(dbPath, 1000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2617,7 +2487,6 @@ func TestPackaging20PiFlatSessionDirAndFreshFirstTurnWorkOnFreshDaemonViaRealHoo
 	if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &sessPayload); err != nil {
 		t.Fatalf("decode session payload: %v", err)
 	}
-	// Check prospective_origin observed_end == 0 (whether nested under metadata or top-level).
 	origin := sessPayload["prospective_origin"]
 	if origin == nil {
 		if meta, ok := sessPayload["metadata"].(map[string]any); ok {
