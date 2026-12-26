@@ -1756,3 +1756,110 @@ func TestPurgedRepoObjectsNeverResurrectVitality(t *testing.T) {
 		t.Fatalf("scope_purges vitality calls bumped seq_counter: before=%d after=%d", seqBeforeStale, got)
 	}
 }
+
+func TestSyncVitalityOverlayAndTaskWorktreePurgeClosure(t *testing.T) {
+	ctx := context.Background()
+	t0 := 100 * dayUS
+	clk := newFakeClock(t0)
+	st, eng, _ := openTestStoreAndEngine(t, clk)
+
+	repoPurged := model.NewRepositoryID()
+	wtPurged := model.NewWorktreeID()
+	taskPurged := model.NewTaskID()
+	wtAtom := makeAtomRow(model.AtomKindFact, model.AuthorityAgentInferred, model.WorktreeScope(repoPurged, wtPurged), t0)
+	wtAtom.RepositoryID = nil
+	taskAtom := makeAtomRow(model.AtomKindFact, model.AuthorityAgentInferred, model.TaskScope(taskPurged), t0)
+	liveAtom := makeAtomRow(model.AtomKindFact, model.AuthorityAgentInferred, model.GlobalScope(), t0)
+
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		if err := tx.UpsertRepository(store.Repository{
+			RepositoryID: repoPurged.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
+			CommonDirDev: 1, CommonDirIno: 99, CurrentPath: "/workspace/repo-purged",
+			RecordedAtUS: t0, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertWorktree(store.Worktree{
+			WorktreeID: wtPurged.String(), WorktreeRevision: 1, IsCurrent: true,
+			RepositoryID: repoPurged.String(), Kind: "linked", Lifecycle: "active", RecordedAtUS: t0, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		if err := tx.UpsertTask(store.Task{
+			RevisionID: model.NewRevisionID().String(), TaskID: taskPurged.String(), IsCurrent: true,
+			Lifecycle: "open", CreatedAtUS: t0, OccurredAtUS: t0, IngestedAtUS: t0,
+			PayloadJSON: `{"scope_memberships":[{"repository_id":"` + repoPurged.String() + `"}]}`,
+		}); err != nil {
+			return err
+		}
+		for _, a := range []store.Atom{wtAtom, taskAtom, liveAtom} {
+			if err := tx.UpsertAtom(a); err != nil {
+				return err
+			}
+		}
+		if err := tx.UpsertScopePurge(store.ScopePurge{
+			RepositoryID: repoPurged.String(), RepositoryRevision: 1, Stage: "purged",
+			DeletionGeneration: 1, PurgeJobID: model.NewJobID().String(),
+			RecordedAtUS: t0, PayloadJSON: `{}`,
+		}); err != nil {
+			return err
+		}
+		dormAt := t0 + dayUS
+		return tx.UpsertMemoryVitality(store.MemoryVitality{
+			ObjectKind: forgetting.ObjectKindAtom, ObjectID: liveAtom.AtomID,
+			State: forgetting.StateDormant, DormantAtUS: &dormAt,
+			FadeMultiplierBPS: 5000, UpdatedAtUS: dormAt,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Worktree-only and 6-table task-linked purged atoms MUST fail closed with ErrMemoryForgotten.
+	for _, tc := range []struct {
+		name string
+		id   string
+	}{
+		{"worktree_purged", wtAtom.AtomID},
+		{"task_closure_purged", taskAtom.AtomID},
+	} {
+		if err := eng.WakeManual(ctx, forgetting.ObjectKindAtom, tc.id, t0+2*dayUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
+			t.Fatalf("%s WakeManual = %v, want ErrMemoryForgotten", tc.name, err)
+		}
+		if err := eng.RecordStrongUse(ctx, forgetting.ObjectKindAtom, tc.id, true, t0+2*dayUS); !errors.Is(err, forgetting.ErrMemoryForgotten) {
+			t.Fatalf("%s RecordStrongUse = %v, want ErrMemoryForgotten", tc.name, err)
+		}
+	}
+
+	// 2. SyncVitalityOverlay updates RAM cache with ZERO SQLite tx (seq_counter unchanged)
+	//    and never resurrects a forgotten tombstone.
+	if !eng.Overlay().IsDormant(liveAtom.AtomID) {
+		t.Fatalf("expected liveAtom dormant before SyncVitalityOverlay")
+	}
+	seqBefore := readSeqCounter(t, st)
+	eng.SyncVitalityOverlay(store.MemoryVitality{
+		ObjectKind: forgetting.ObjectKindAtom, ObjectID: liveAtom.AtomID,
+		State: forgetting.StateActive, StrongUseCount: 1,
+		FadeMultiplierBPS: int64(forgetting.FullFadeBps), UpdatedAtUS: t0 + 3*dayUS,
+	})
+	if got := readSeqCounter(t, st); got != seqBefore {
+		t.Fatalf("SyncVitalityOverlay bumped seq_counter: before=%d after=%d", seqBefore, got)
+	}
+	if eng.Overlay().IsDormant(liveAtom.AtomID) || eng.Overlay().FadeBps(liveAtom.AtomID) != forgetting.FullFadeBps {
+		t.Fatalf("SyncVitalityOverlay did not update RAM overlay: dormant=%v fade=%d",
+			eng.Overlay().IsDormant(liveAtom.AtomID), eng.Overlay().FadeBps(liveAtom.AtomID))
+	}
+	eng.Overlay().MarkForgotten(forgetting.ObjectKindAtom, liveAtom.AtomID, nil, nil)
+	eng.SyncVitalityOverlay(store.MemoryVitality{
+		ObjectKind: forgetting.ObjectKindAtom, ObjectID: liveAtom.AtomID,
+		State: forgetting.StateActive, FadeMultiplierBPS: int64(forgetting.FullFadeBps),
+	})
+	if !eng.Overlay().IsSuppressed(liveAtom.AtomID) {
+		t.Fatalf("SyncVitalityOverlay must preserve Forget > Wake suppression")
+	}
+	if _, ok := eng.Overlay().Entry(forgetting.ObjectKindAtom, liveAtom.AtomID); ok {
+		t.Fatalf("SyncVitalityOverlay must not re-insert forgotten entry")
+	}
+}

@@ -534,18 +534,15 @@ func shouldPersistVitality(prev *store.MemoryVitality, next store.MemoryVitality
 	}
 	return prev.State != next.State ||
 		prev.FadeMultiplierBPS != next.FadeMultiplierBPS ||
-		!equalStringPtr(prev.DormantReason, next.DormantReason) ||
+		!equalPtr(prev.DormantReason, next.DormantReason) ||
 		prev.LastStrongUseAtUS != next.LastStrongUseAtUS ||
 		prev.StrongUseCount != next.StrongUseCount ||
 		prev.WeakStreak != next.WeakStreak
 }
 
-func equalStringPtr(a, b *string) bool {
-	if a == nil && b == nil {
-		return true
-	}
+func equalPtr[T comparable](a, b *T) bool {
 	if a == nil || b == nil {
-		return false
+		return a == b
 	}
 	return *a == *b
 }

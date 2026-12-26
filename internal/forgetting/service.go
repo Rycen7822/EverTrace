@@ -10,6 +10,7 @@ import (
 
 	"evertrace/internal/config"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"github.com/google/uuid"
 	"github.com/ncruces/go-sqlite3"
@@ -30,23 +31,14 @@ func WithClock(clock Clock) Option {
 	}
 }
 
-// WithMaxWeakStreak sets the weak-hit refresh streak cap used by RecordWeakHits (default 3).
-func WithMaxWeakStreak(maxStreak uint8) Option {
-	return func(e *Engine) {
-		e.maxWeakStreak = maxStreak
-		e.maxWeakStreakSet = true
-	}
-}
-
 // Engine executes deterministic mechanical forgetting and vitality updates directly
 // against unified evertrace.sqlite via *store.Store while keeping VitalityOverlay synced.
 type Engine struct {
-	store            *store.Store
-	clock            Clock
-	overlay          *VitalityOverlay
-	writeMu          sync.Mutex // serializes Engine write-tx + overlay sync in exact commit order
-	maxWeakStreak    uint8
-	maxWeakStreakSet bool
+	store         *store.Store
+	clock         Clock
+	overlay       *VitalityOverlay
+	writeMu       sync.Mutex // serializes Engine write-tx + overlay sync in exact commit order
+	maxWeakStreak uint8
 }
 
 // New constructs a forgetting Engine and loads the initial VitalityOverlay from st.
@@ -102,6 +94,17 @@ func (e *Engine) Sync(ctx context.Context) error {
 	})
 }
 
+// SyncVitalityOverlay synchronizes an already-committed memory_vitality row into
+// the in-memory VitalityOverlay without opening a SQLite transaction. Intended for
+// post-commit governance hooks (e.g. OpsService.WakeMemory, ReviewService.CorrectAtom)
+// while preserving Forget > Wake overlay immutability.
+func (e *Engine) SyncVitalityOverlay(v store.MemoryVitality) {
+	if e == nil || e.overlay == nil || !validObjectKind(v.ObjectKind) || v.ObjectID == "" {
+		return
+	}
+	e.overlay.upsertEntry(v)
+}
+
 // ShouldSweep reports whether forgetting is enabled and the sweep interval has elapsed.
 func (e *Engine) ShouldSweep(cfg config.DreamingConfig, nowUS int64) bool {
 	if !cfg.ForgettingEnabled {
@@ -150,9 +153,7 @@ func (e *Engine) EvaluateAndApply(ctx context.Context, cfg config.DreamingConfig
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
 
-	if !e.maxWeakStreakSet {
-		e.maxWeakStreak = cfg.ForgettingWeakRefreshMaxStreak
-	}
+	e.maxWeakStreak = cfg.ForgettingWeakRefreshMaxStreak
 
 	var (
 		report       SweepReport
@@ -165,7 +166,7 @@ func (e *Engine) EvaluateAndApply(ctx context.Context, cfg config.DreamingConfig
 
 	err := e.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		conn := tx.Conn()
-		snap, deletions, suppHashes, prevLastSweep, err := loadSnapshotInput(tx)
+		snap, deletions, suppHashes, prevLastSweep, err := loadSnapshotInput(tx.ReadTx)
 		if err != nil {
 			return err
 		}
@@ -300,10 +301,13 @@ func (e *Engine) EvaluateAndApply(ctx context.Context, cfg config.DreamingConfig
 var errNoVitalityMutation = errors.New("forgetting: no vitality mutation")
 
 // verifyLiveObject checks that (kind, id) currently exists in atoms/procedures
-// and that its repository (if any) is not permanently tombstoned in scope_purges.
-func verifyLiveObject(rx *store.ReadTx, kind, id string) error {
+// and that none of its controlling repositories (direct repository_id, worktree
+// owner via worktrees, or 6-table task scope closure) are tombstoned in scope_purges.
+func verifyLiveObject(ctx context.Context, rx *store.ReadTx, kind, id string) error {
 	var (
 		repoID *string
+		wtID   *string
+		taskID *string
 		err    error
 	)
 	switch kind {
@@ -312,12 +316,15 @@ func verifyLiveObject(rx *store.ReadTx, kind, id string) error {
 			err = e
 		} else {
 			repoID = atom.RepositoryID
+			wtID = atom.WorktreeID
+			taskID = atom.TaskID
 		}
 	case ObjectKindProcedure:
 		if proc, e := rx.GetCurrentProcedure(id); e != nil {
 			err = e
 		} else {
 			repoID = proc.RepositoryID
+			wtID = proc.WorktreeID
 		}
 	}
 	if errors.Is(err, store.ErrNotFound) {
@@ -326,10 +333,34 @@ func verifyLiveObject(rx *store.ReadTx, kind, id string) error {
 	if err != nil {
 		return err
 	}
-	if repoID != nil {
-		purged, err := rx.IsRepositoryPurged(*repoID)
-		if err != nil {
-			return err
+	if repoID != nil && *repoID != "" {
+		purged, pErr := rx.IsRepositoryPurged(*repoID)
+		if pErr != nil {
+			return pErr
+		}
+		if purged {
+			return ErrMemoryForgotten
+		}
+	}
+	if wtID != nil && *wtID != "" {
+		byWt, wErr := store.ResolveWorktreeReposBatch(ctx, rx, []string{*wtID})
+		if wErr != nil {
+			return wErr
+		}
+		for _, rid := range byWt[*wtID] {
+			purged, pErr := rx.IsRepositoryPurged(rid)
+			if pErr != nil {
+				return pErr
+			}
+			if purged {
+				return ErrMemoryForgotten
+			}
+		}
+	}
+	if taskID != nil && *taskID != "" {
+		purged, tErr := rx.IsTaskPurged(*taskID)
+		if tErr != nil {
+			return tErr
 		}
 		if purged {
 			return ErrMemoryForgotten
@@ -380,7 +411,7 @@ func (e *Engine) RecordWeakHitsWithCap(ctx context.Context, kind string, ids []s
 			}
 			seen[id] = struct{}{}
 
-			isForgotten, err := hasObjectDeletion(tx.Conn(), kind, id)
+			isForgotten, err := store.IsObjectDeleted(tx, kind, id)
 			if err != nil {
 				return err
 			}
@@ -389,7 +420,7 @@ func (e *Engine) RecordWeakHitsWithCap(ctx context.Context, kind string, ids []s
 				continue
 			}
 
-			if err := verifyLiveObject(tx.ReadTx, kind, id); err != nil {
+			if err := verifyLiveObject(ctx, tx.ReadTx, kind, id); err != nil {
 				switch {
 				case errors.Is(err, ErrMemoryForgotten):
 					forgotten = append(forgotten, id)
@@ -485,14 +516,14 @@ func (e *Engine) mutateVitality(
 
 	var updated *store.MemoryVitality
 	err := e.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		del, err := hasObjectDeletion(tx.Conn(), kind, id)
+		del, err := store.IsObjectDeleted(tx, kind, id)
 		if err != nil {
 			return err
 		}
 		if del {
 			return ErrMemoryForgotten
 		}
-		if err := verifyLiveObject(tx.ReadTx, kind, id); err != nil {
+		if err := verifyLiveObject(ctx, tx.ReadTx, kind, id); err != nil {
 			return err
 		}
 		cur, err := loadOrFreshVitality(tx, kind, id, atUS)
@@ -603,7 +634,7 @@ func (e *Engine) mutateProposalAudit(
 		}
 		ret = apply(cur, existed, atUS)
 		cur.UpdatedAtUS = max(cur.UpdatedAtUS, atUS)
-		if err := upsertProposalAuditSQL(tx.Conn(), *cur); err != nil {
+		if err := tx.UpsertProposalAuditRaw(*cur); err != nil {
 			return err
 		}
 		rec = *cur
@@ -688,30 +719,8 @@ func (e *Engine) IsNegativePair(ctx context.Context, scopeKind, idA, revA, idB, 
 // Direct Unified SQLite Helpers (evertrace.sqlite, zero vitality.sqlite sidecar)
 // ============================================================================
 
-type tombstoneReader interface {
-	ListObjectDeletions() ([]store.ObjectDeletion, error)
-	ListScopePurges() ([]store.ScopePurge, error)
-	ListSuppressionHashes() ([]store.SuppressionHash, error)
-}
-
-func loadSuppressionHashes(r store.Reader) ([]string, error) {
-	rows, err := r.(tombstoneReader).ListSuppressionHashes()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, len(rows))
-	for i, row := range rows {
-		out[i] = row.RefHash
-	}
-	return out, nil
-}
-
-func loadObjectDeletions(r store.Reader) ([]store.ObjectDeletion, error) {
-	return r.(tombstoneReader).ListObjectDeletions()
-}
-
-func loadSnapshotInput(tx *store.Tx) (SnapshotInput, []store.ObjectDeletion, []string, int64, error) {
-	conn := tx.Conn()
+func loadSnapshotInput(rx *store.ReadTx) (SnapshotInput, []store.ObjectDeletion, []string, int64, error) {
+	conn := rx.Conn()
 	proposals, err := loadCurrentProposals(conn)
 	if err != nil {
 		return SnapshotInput{}, nil, nil, 0, err
@@ -724,13 +733,16 @@ func loadSnapshotInput(tx *store.Tx) (SnapshotInput, []store.ObjectDeletion, []s
 	if err != nil {
 		return SnapshotInput{}, nil, nil, 0, err
 	}
-	activeCoreAtoms, err := queryStringSet(conn, `
+	activeCoreAtoms := make(map[string]struct{})
+	if err := sqliteutil.ForEach(conn, `
 		SELECT DISTINCT a.atom_id
 		FROM core_memberships cm
 		JOIN atoms a ON a.revision_id = cm.atom_revision_id AND a.is_current = 1
 		WHERE cm.is_current = 1 AND cm.active = 1
-	`)
-	if err != nil {
+	`, func(stmt *sqlite3.Stmt) error {
+		activeCoreAtoms[stmt.ColumnText(0)] = struct{}{}
+		return nil
+	}); err != nil {
 		return SnapshotInput{}, nil, nil, 0, err
 	}
 	terminalTasks, err := loadTerminalTaskClosedAt(conn)
@@ -745,15 +757,19 @@ func loadSnapshotInput(tx *store.Tx) (SnapshotInput, []store.ObjectDeletion, []s
 	if err != nil {
 		return SnapshotInput{}, nil, nil, 0, err
 	}
-	deletions, err := tx.ListObjectDeletions()
+	deletions, err := rx.ListObjectDeletions()
 	if err != nil {
 		return SnapshotInput{}, nil, nil, 0, err
 	}
-	suppHashes, err := loadSuppressionHashes(tx)
+	suppRows, err := rx.ListSuppressionHashes()
 	if err != nil {
 		return SnapshotInput{}, nil, nil, 0, err
 	}
-	scopePurges, err := tx.ListScopePurges()
+	suppHashes := make([]string, len(suppRows))
+	for i, row := range suppRows {
+		suppHashes[i] = row.RefHash
+	}
+	scopePurges, err := rx.ListScopePurges()
 	if err != nil {
 		return SnapshotInput{}, nil, nil, 0, err
 	}
@@ -803,48 +819,8 @@ func loadSnapshotInput(tx *store.Tx) (SnapshotInput, []store.ObjectDeletion, []s
 	return in, deletions, suppHashes, lastSweep, nil
 }
 
-func forEachRow(conn *sqlite3.Conn, q string, fn func(*sqlite3.Stmt)) error {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for stmt.Step() {
-		fn(stmt)
-	}
-	return stmt.Err()
-}
-
-func querySlice[T any](conn *sqlite3.Conn, q string, scan func(*sqlite3.Stmt) T) ([]T, error) {
-	out := make([]T, 0)
-	err := forEachRow(conn, q, func(stmt *sqlite3.Stmt) {
-		out = append(out, scan(stmt))
-	})
-	return out, err
-}
-
-func queryStringSet(conn *sqlite3.Conn, q string) (map[string]struct{}, error) {
-	out := make(map[string]struct{})
-	err := forEachRow(conn, q, func(stmt *sqlite3.Stmt) {
-		out[stmt.ColumnText(0)] = struct{}{}
-	})
-	return out, err
-}
-
-func execText(conn *sqlite3.Conn, q string, args ...string) error {
-	stmt, _, err := conn.Prepare(q)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for i, arg := range args {
-		stmt.BindText(i+1, arg)
-	}
-	return stmt.Exec()
-}
-
 func loadCurrentProposals(conn *sqlite3.Conn) ([]store.Proposal, error) {
-	return querySlice(conn, `
+	return sqliteutil.QueryAll(conn, `
 		SELECT proposal_revision_id, proposal_id, is_current, target_kind, target_id,
 		       base_revision_id, operation, status, created_by, acceptance_authority,
 		       review_reason, scope_kind, repository_id, worktree_id, task_id,
@@ -852,96 +828,90 @@ func loadCurrentProposals(conn *sqlite3.Conn) ([]store.Proposal, error) {
 		FROM proposals
 		WHERE is_current = 1
 		ORDER BY proposal_id ASC
-	`, func(stmt *sqlite3.Stmt) store.Proposal {
+	`, func(stmt *sqlite3.Stmt) (store.Proposal, error) {
 		return store.Proposal{
 			ProposalRevisionID:  stmt.ColumnText(0),
 			ProposalID:          stmt.ColumnText(1),
-			IsCurrent:           stmt.ColumnInt64(2) != 0,
+			IsCurrent:           sqliteutil.ScanBool(stmt, 2),
 			TargetKind:          stmt.ColumnText(3),
-			TargetID:            colNullText(stmt, 4),
-			BaseRevisionID:      colNullText(stmt, 5),
+			TargetID:            sqliteutil.ScanNullText(stmt, 4),
+			BaseRevisionID:      sqliteutil.ScanNullText(stmt, 5),
 			Operation:           stmt.ColumnText(6),
 			Status:              stmt.ColumnText(7),
 			CreatedBy:           stmt.ColumnText(8),
-			AcceptanceAuthority: colNullText(stmt, 9),
-			ReviewReason:        colNullText(stmt, 10),
-			ScopeKind:           colNullText(stmt, 11),
-			RepositoryID:        colNullText(stmt, 12),
-			WorktreeID:          colNullText(stmt, 13),
-			TaskID:              colNullText(stmt, 14),
+			AcceptanceAuthority: sqliteutil.ScanNullText(stmt, 9),
+			ReviewReason:        sqliteutil.ScanNullText(stmt, 10),
+			ScopeKind:           sqliteutil.ScanNullText(stmt, 11),
+			RepositoryID:        sqliteutil.ScanNullText(stmt, 12),
+			WorktreeID:          sqliteutil.ScanNullText(stmt, 13),
+			TaskID:              sqliteutil.ScanNullText(stmt, 14),
 			CreatedAtUS:         stmt.ColumnInt64(15),
 			OccurredAtUS:        stmt.ColumnInt64(16),
 			IngestedAtUS:        stmt.ColumnInt64(17),
 			UpdatedSeq:          stmt.ColumnInt64(18),
 			PayloadJSON:         stmt.ColumnText(19),
-		}
+		}, nil
 	})
 }
 
 func loadDeferredProposalTimestamps(conn *sqlite3.Conn) (map[string]map[string]int64, error) {
 	out := make(map[string]map[string]int64)
-	err := forEachRow(conn, `SELECT proposal_id, proposal_revision_id, created_at_us FROM proposals WHERE status = 'deferred'`, func(stmt *sqlite3.Stmt) {
-		propID := stmt.ColumnText(0)
-		revs := out[propID]
-		if revs == nil {
-			revs = make(map[string]int64)
-			out[propID] = revs
-		}
-		revs[stmt.ColumnText(1)] = stmt.ColumnInt64(2)
-	})
+	err := sqliteutil.ForEach(conn,
+		`SELECT proposal_id, proposal_revision_id, created_at_us FROM proposals WHERE status = 'deferred'`,
+		func(stmt *sqlite3.Stmt) error {
+			propID := stmt.ColumnText(0)
+			revs := out[propID]
+			if revs == nil {
+				revs = make(map[string]int64)
+				out[propID] = revs
+			}
+			revs[stmt.ColumnText(1)] = stmt.ColumnInt64(2)
+			return nil
+		})
 	return out, err
 }
 
+// loadCurrentAtoms projects only the narrow metadata columns needed by Evaluate
+// (skipping subject, predicate, text, and payload_json blobs).
 func loadCurrentAtoms(conn *sqlite3.Conn) ([]store.Atom, error) {
-	return querySlice(conn, `
-		SELECT revision_id, atom_id, is_current, parent_revision_id, kind, scope_kind,
-		       repository_id, worktree_id, task_id, lifecycle_status, epistemic_status,
-		       authority, support_state, subject, predicate, text,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
+	return sqliteutil.QueryAll(conn, `
+		SELECT revision_id, atom_id, is_current, kind, scope_kind,
+		       repository_id, worktree_id, task_id, lifecycle_status, authority, created_at_us
 		FROM atoms
 		WHERE is_current = 1
 		ORDER BY atom_id ASC
-	`, func(stmt *sqlite3.Stmt) store.Atom {
+	`, func(stmt *sqlite3.Stmt) (store.Atom, error) {
 		return store.Atom{
-			RevisionID:       stmt.ColumnText(0),
-			AtomID:           stmt.ColumnText(1),
-			IsCurrent:        stmt.ColumnInt64(2) != 0,
-			ParentRevisionID: colNullText(stmt, 3),
-			Kind:             stmt.ColumnText(4),
-			ScopeKind:        stmt.ColumnText(5),
-			RepositoryID:     colNullText(stmt, 6),
-			WorktreeID:       colNullText(stmt, 7),
-			TaskID:           colNullText(stmt, 8),
-			LifecycleStatus:  stmt.ColumnText(9),
-			EpistemicStatus:  stmt.ColumnText(10),
-			Authority:        stmt.ColumnText(11),
-			SupportState:     colNullText(stmt, 12),
-			Subject:          stmt.ColumnText(13),
-			Predicate:        stmt.ColumnText(14),
-			Text:             stmt.ColumnText(15),
-			CreatedAtUS:      stmt.ColumnInt64(16),
-			OccurredAtUS:     stmt.ColumnInt64(17),
-			IngestedAtUS:     stmt.ColumnInt64(18),
-			UpdatedSeq:       stmt.ColumnInt64(19),
-			PayloadJSON:      stmt.ColumnText(20),
-		}
+			RevisionID:      stmt.ColumnText(0),
+			AtomID:          stmt.ColumnText(1),
+			IsCurrent:       sqliteutil.ScanBool(stmt, 2),
+			Kind:            stmt.ColumnText(3),
+			ScopeKind:       stmt.ColumnText(4),
+			RepositoryID:    sqliteutil.ScanNullText(stmt, 5),
+			WorktreeID:      sqliteutil.ScanNullText(stmt, 6),
+			TaskID:          sqliteutil.ScanNullText(stmt, 7),
+			LifecycleStatus: stmt.ColumnText(8),
+			Authority:       stmt.ColumnText(9),
+			CreatedAtUS:     stmt.ColumnInt64(10),
+		}, nil
 	})
 }
 
 func loadTerminalTaskClosedAt(conn *sqlite3.Conn) (map[string]int64, error) {
 	out := make(map[string]int64)
-	err := forEachRow(conn, `
+	err := sqliteutil.ForEach(conn, `
 		SELECT task_id, lifecycle, created_at_us, occurred_at_us, payload_json
 		FROM tasks
 		WHERE is_current = 1
 		  AND lifecycle IN ('completed', 'abandoned', 'superseded')
-	`, func(stmt *sqlite3.Stmt) {
+	`, func(stmt *sqlite3.Stmt) error {
 		if !isTerminalTaskLifecycle(stmt.ColumnText(1)) {
-			return
+			return nil
 		}
 		if closedAt, ok := extractTaskClosedAt(stmt.ColumnText(4), stmt.ColumnInt64(3), stmt.ColumnInt64(2)); ok {
 			out[stmt.ColumnText(0)] = closedAt
 		}
+		return nil
 	})
 	return out, err
 }
@@ -970,21 +940,24 @@ func extractTaskClosedAt(payloadJSON string, occurredAtUS, createdAtUS int64) (i
 
 func loadClosedWorktreeTimestamps(conn *sqlite3.Conn) (map[string]int64, error) {
 	out := make(map[string]int64)
-	err := forEachRow(conn, `
+	err := sqliteutil.ForEach(conn, `
 		SELECT worktree_id, lifecycle, recorded_at_us
 		FROM worktrees
 		WHERE is_current = 1
 		  AND lifecycle IN ('archived', 'removed', 'pruned')
-	`, func(stmt *sqlite3.Stmt) {
+	`, func(stmt *sqlite3.Stmt) error {
 		if isClosedWorktreeLifecycle(stmt.ColumnText(1)) {
 			out[stmt.ColumnText(0)] = stmt.ColumnInt64(2)
 		}
+		return nil
 	})
 	return out, err
 }
 
+// loadProbationaryAndSearchableProcedures projects only narrow procedure columns
+// needed by Evaluate (skipping title, summary, and payload_json blobs).
 func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]ProbationaryUsageSummary, map[string]struct{}, error) {
-	allProcs, err := querySlice(conn, `
+	allProcs, err := sqliteutil.QueryAll(conn, `
 		SELECT p.revision_id, p.procedure_id, p.is_current, p.scope_kind, p.repository_id, p.worktree_id,
 		       COALESCE(
 		         (SELECT pse.to_state FROM procedure_state_events pse
@@ -992,29 +965,21 @@ func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]Probationary
 		          ORDER BY pse.updated_seq DESC LIMIT 1),
 		         p.publication_state
 		       ) AS effective_state,
-		       p.support_state, p.title, p.summary,
-		       p.created_at_us, p.occurred_at_us, p.ingested_at_us, p.updated_seq, p.payload_json
+		       p.created_at_us
 		FROM procedures p
 		WHERE p.is_current = 1
 		ORDER BY p.procedure_id ASC
-	`, func(stmt *sqlite3.Stmt) store.Procedure {
+	`, func(stmt *sqlite3.Stmt) (store.Procedure, error) {
 		return store.Procedure{
 			RevisionID:       stmt.ColumnText(0),
 			ProcedureID:      stmt.ColumnText(1),
-			IsCurrent:        stmt.ColumnInt64(2) != 0,
+			IsCurrent:        sqliteutil.ScanBool(stmt, 2),
 			ScopeKind:        stmt.ColumnText(3),
-			RepositoryID:     colNullText(stmt, 4),
-			WorktreeID:       colNullText(stmt, 5),
+			RepositoryID:     sqliteutil.ScanNullText(stmt, 4),
+			WorktreeID:       sqliteutil.ScanNullText(stmt, 5),
 			PublicationState: stmt.ColumnText(6),
-			SupportState:     colNullText(stmt, 7),
-			Title:            stmt.ColumnText(8),
-			Summary:          stmt.ColumnText(9),
-			CreatedAtUS:      stmt.ColumnInt64(10),
-			OccurredAtUS:     stmt.ColumnInt64(11),
-			IngestedAtUS:     stmt.ColumnInt64(12),
-			UpdatedSeq:       stmt.ColumnInt64(13),
-			PayloadJSON:      stmt.ColumnText(14),
-		}
+			CreatedAtUS:      stmt.ColumnInt64(7),
+		}, nil
 	})
 	if err != nil {
 		return nil, nil, err
@@ -1043,30 +1008,33 @@ func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]Probationary
 		positiveCount uint32
 	}
 	aggs := make(map[string]*usageAgg)
-	err = forEachRow(conn, `SELECT procedure_revision_id, outcome_supported, payload_json FROM procedure_usages WHERE is_current = 1`, func(stmt *sqlite3.Stmt) {
-		procRevID := stmt.ColumnText(0)
-		outcomeCol := stmt.ColumnText(1)
-		var parsed struct {
-			Stage            model.ProcedureUsageStage `json:"stage"`
-			OutcomeSupported model.ProcedureTruth      `json:"outcome_supported"`
-			CreatedAtUS      int64                     `json:"created_at_us"`
-		}
-		_ = json.Unmarshal([]byte(stmt.ColumnText(2)), &parsed)
+	err = sqliteutil.ForEach(conn,
+		`SELECT procedure_revision_id, outcome_supported, payload_json FROM procedure_usages WHERE is_current = 1`,
+		func(stmt *sqlite3.Stmt) error {
+			procRevID := stmt.ColumnText(0)
+			outcomeCol := stmt.ColumnText(1)
+			var parsed struct {
+				Stage            model.ProcedureUsageStage `json:"stage"`
+				OutcomeSupported model.ProcedureTruth      `json:"outcome_supported"`
+				CreatedAtUS      int64                     `json:"created_at_us"`
+			}
+			_ = json.Unmarshal([]byte(stmt.ColumnText(2)), &parsed)
 
-		agg := aggs[procRevID]
-		if agg == nil {
-			agg = &usageAgg{}
-			aggs[procRevID] = agg
-		}
-		if parsed.Stage.Rank() >= model.UsageStageAction.Rank() {
-			agg.executedCount++
-			agg.lastExecUS = max(agg.lastExecUS, parsed.CreatedAtUS)
-		}
-		if outcomeCol == string(model.ProcTruthTrue) || parsed.OutcomeSupported == model.ProcTruthTrue {
-			agg.positiveCount++
-			agg.lastExecUS = max(agg.lastExecUS, parsed.CreatedAtUS)
-		}
-	})
+			agg := aggs[procRevID]
+			if agg == nil {
+				agg = &usageAgg{}
+				aggs[procRevID] = agg
+			}
+			if parsed.Stage.Rank() >= model.UsageStageAction.Rank() {
+				agg.executedCount++
+				agg.lastExecUS = max(agg.lastExecUS, parsed.CreatedAtUS)
+			}
+			if outcomeCol == string(model.ProcTruthTrue) || parsed.OutcomeSupported == model.ProcTruthTrue {
+				agg.positiveCount++
+				agg.lastExecUS = max(agg.lastExecUS, parsed.CreatedAtUS)
+			}
+			return nil
+		})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1086,121 +1054,60 @@ func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]Probationary
 
 func loadAllMemoryVitality(conn *sqlite3.Conn) (map[Key]store.MemoryVitality, error) {
 	out := make(map[Key]store.MemoryVitality)
-	err := forEachRow(conn, `
+	err := sqliteutil.ForEach(conn, `
 		SELECT object_kind, object_id, state, last_strong_use_at_us, strong_use_count,
 		       last_weak_hit_at_us, weak_streak, last_corroborated_at_us, manual_wake_at_us,
 		       dormant_at_us, dormant_reason, fade_multiplier_bps, updated_at_us
 		FROM memory_vitality
-	`, func(stmt *sqlite3.Stmt) {
-		v := store.MemoryVitality{
-			ObjectKind:           stmt.ColumnText(0),
-			ObjectID:             stmt.ColumnText(1),
-			State:                stmt.ColumnText(2),
-			LastStrongUseAtUS:    stmt.ColumnInt64(3),
-			StrongUseCount:       stmt.ColumnInt64(4),
-			LastWeakHitAtUS:      stmt.ColumnInt64(5),
-			WeakStreak:           stmt.ColumnInt64(6),
-			LastCorroboratedAtUS: stmt.ColumnInt64(7),
-			ManualWakeAtUS:       stmt.ColumnInt64(8),
-			DormantAtUS:          colNullInt64(stmt, 9),
-			DormantReason:        colNullText(stmt, 10),
-			FadeMultiplierBPS:    stmt.ColumnInt64(11),
-			UpdatedAtUS:          stmt.ColumnInt64(12),
-		}
+	`, func(stmt *sqlite3.Stmt) error {
+		v := store.ScanMemoryVitality(stmt)
 		out[Key{ObjectKind: v.ObjectKind, ObjectID: v.ObjectID}] = v
+		return nil
 	})
 	return out, err
 }
 
 func loadAllProposalAudits(conn *sqlite3.Conn) (map[string]store.ProposalAudit, error) {
 	out := make(map[string]store.ProposalAudit)
-	err := forEachRow(conn, `
+	err := sqliteutil.ForEach(conn, `
 		SELECT proposal_id, proposal_revision_id, deep_dream_ignore_count,
 		       recurrence_count, last_recurred_at_us, updated_at_us
 		FROM proposal_audits
-	`, func(stmt *sqlite3.Stmt) {
-		a := store.ProposalAudit{
-			ProposalID:           stmt.ColumnText(0),
-			ProposalRevisionID:   stmt.ColumnText(1),
-			DeepDreamIgnoreCount: stmt.ColumnInt64(2),
-			RecurrenceCount:      stmt.ColumnInt64(3),
-			LastRecurredAtUS:     stmt.ColumnInt64(4),
-			UpdatedAtUS:          stmt.ColumnInt64(5),
-		}
+	`, func(stmt *sqlite3.Stmt) error {
+		a := store.ScanProposalAudit(stmt)
 		out[a.ProposalID] = a
+		return nil
 	})
 	return out, err
 }
 
 func loadLastVitalitySweepAt(conn *sqlite3.Conn) (int64, error) {
-	stmt, _, err := conn.Prepare(`SELECT last_vitality_sweep_at_us FROM store_meta WHERE id = 1`)
-	if err != nil {
-		return 0, err
+	val, err := sqliteutil.QuerySingleInt64(conn, `SELECT last_vitality_sweep_at_us FROM store_meta WHERE id = 1`)
+	if errors.Is(err, sqliteutil.ErrNotFound) {
+		return 0, nil
 	}
-	defer stmt.Close()
-	if !stmt.Step() {
-		return 0, stmt.Err()
-	}
-	return stmt.ColumnInt64(0), nil
-}
-
-func hasObjectDeletion(conn *sqlite3.Conn, kind, objectID string) (bool, error) {
-	stmt, _, err := conn.Prepare(`SELECT 1 FROM object_deletions WHERE target_kind = ? AND target_id = ? LIMIT 1`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, kind)
-	stmt.BindText(2, objectID)
-	if !stmt.Step() {
-		return false, stmt.Err()
-	}
-	return true, nil
+	return val, err
 }
 
 func deleteMemoryVitality(conn *sqlite3.Conn, kind, objectID string) error {
-	return execText(conn, `DELETE FROM memory_vitality WHERE object_kind = ? AND object_id = ?`, kind, objectID)
+	return sqliteutil.Exec(conn, `DELETE FROM memory_vitality WHERE object_kind = ? AND object_id = ?`, kind, objectID)
 }
 
 func deleteProposalAudit(conn *sqlite3.Conn, proposalID string) error {
-	return execText(conn, `DELETE FROM proposal_audits WHERE proposal_id = ?`, proposalID)
-}
-
-func upsertProposalAuditSQL(conn *sqlite3.Conn, a store.ProposalAudit) error {
-	stmt, _, err := conn.Prepare(`
-		INSERT INTO proposal_audits (
-			proposal_id, proposal_revision_id, deep_dream_ignore_count,
-			recurrence_count, last_recurred_at_us, updated_at_us
-		) VALUES (?, ?, ?, ?, ?, ?)
-		ON CONFLICT(proposal_id) DO UPDATE SET
-			proposal_revision_id    = excluded.proposal_revision_id,
-			deep_dream_ignore_count = excluded.deep_dream_ignore_count,
-			recurrence_count        = excluded.recurrence_count,
-			last_recurred_at_us     = excluded.last_recurred_at_us,
-			updated_at_us           = excluded.updated_at_us
-	`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, a.ProposalID)
-	stmt.BindText(2, a.ProposalRevisionID)
-	stmt.BindInt64(3, a.DeepDreamIgnoreCount)
-	stmt.BindInt64(4, a.RecurrenceCount)
-	stmt.BindInt64(5, a.LastRecurredAtUS)
-	stmt.BindInt64(6, a.UpdatedAtUS)
-	return stmt.Exec()
+	return sqliteutil.Exec(conn, `DELETE FROM proposal_audits WHERE proposal_id = ?`, proposalID)
 }
 
 func pruneNegativePairsNotIn(conn *sqlite3.Conn, liveIDs map[string]struct{}) (int, error) {
 	var staleKeys []string
-	err := forEachRow(conn, `SELECT pair_key, left_id, right_id FROM deep_dream_negative_pairs`, func(stmt *sqlite3.Stmt) {
-		_, leftLive := liveIDs[stmt.ColumnText(1)]
-		_, rightLive := liveIDs[stmt.ColumnText(2)]
-		if !leftLive || !rightLive {
-			staleKeys = append(staleKeys, stmt.ColumnText(0))
-		}
-	})
+	err := sqliteutil.ForEach(conn, `SELECT pair_key, left_id, right_id FROM deep_dream_negative_pairs`,
+		func(stmt *sqlite3.Stmt) error {
+			_, leftLive := liveIDs[stmt.ColumnText(1)]
+			_, rightLive := liveIDs[stmt.ColumnText(2)]
+			if !leftLive || !rightLive {
+				staleKeys = append(staleKeys, stmt.ColumnText(0))
+			}
+			return nil
+		})
 	if err != nil || len(staleKeys) == 0 {
 		return 0, err
 	}
@@ -1219,20 +1126,4 @@ func pruneNegativePairsNotIn(conn *sqlite3.Conn, liveIDs map[string]struct{}) (i
 		}
 	}
 	return len(staleKeys), nil
-}
-
-func colNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	s := stmt.ColumnText(col)
-	return &s
-}
-
-func colNullInt64(stmt *sqlite3.Stmt, col int) *int64 {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnInt64(col)
-	return &v
 }

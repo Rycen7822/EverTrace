@@ -98,15 +98,6 @@ func (o Overlay) FadeBpsFor(id string) uint16 {
 	return FullFadeBps
 }
 
-// IsSuppressed reports whether id is a forgotten object/revision ID or suppression ref hash.
-func (o Overlay) IsSuppressed(id string) bool {
-	if len(o.SuppressedIDs) == 0 {
-		return false
-	}
-	_, ok := o.SuppressedIDs[id]
-	return ok
-}
-
 // ProposalAuditInfo summarizes proposal ignore and recurrence counters for a given revision.
 type ProposalAuditInfo struct {
 	IgnoreCount      int64

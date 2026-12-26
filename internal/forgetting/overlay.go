@@ -69,14 +69,6 @@ func (o *VitalityOverlay) IsSuppressed(id string) bool {
 	return ok
 }
 
-// IsForgotten reports whether (kind, id) has a tombstone in object_deletions.
-func (o *VitalityOverlay) IsForgotten(kind, id string) bool {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-	_, ok := o.forgottenByKey[Key{ObjectKind: kind, ObjectID: id}]
-	return ok
-}
-
 // Entry returns a copy of the cached memory_vitality record for (kind, id), if present.
 func (o *VitalityOverlay) Entry(kind, id string) (store.MemoryVitality, bool) {
 	o.mu.RLock()
@@ -172,24 +164,28 @@ func (o *VitalityOverlay) markForgottenLocked(kind, id string, revisionIDs []str
 }
 
 // SyncFromReader reloads the full in-memory overlay from unified evertrace.sqlite tables.
-func (o *VitalityOverlay) SyncFromReader(r store.Reader) error {
-	entries, err := loadAllMemoryVitality(r.Conn())
+func (o *VitalityOverlay) SyncFromReader(rx *store.ReadTx) error {
+	entries, err := loadAllMemoryVitality(rx.Conn())
 	if err != nil {
 		return err
 	}
-	audits, err := loadAllProposalAudits(r.Conn())
+	audits, err := loadAllProposalAudits(rx.Conn())
 	if err != nil {
 		return err
 	}
-	deletions, err := loadObjectDeletions(r)
+	deletions, err := rx.ListObjectDeletions()
 	if err != nil {
 		return err
 	}
-	suppHashes, err := loadSuppressionHashes(r)
+	suppRows, err := rx.ListSuppressionHashes()
 	if err != nil {
 		return err
 	}
-	lastSweep, err := loadLastVitalitySweepAt(r.Conn())
+	suppHashes := make([]string, len(suppRows))
+	for i, row := range suppRows {
+		suppHashes[i] = row.RefHash
+	}
+	lastSweep, err := loadLastVitalitySweepAt(rx.Conn())
 	if err != nil {
 		return err
 	}
