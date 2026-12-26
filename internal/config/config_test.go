@@ -942,10 +942,27 @@ func TestConfigDiscoveryPrecedenceAndResolveDataDir(t *testing.T) {
 			t.Fatalf("ResolveDataDirWithEnv(%q) = (%q, %v), want %q", tc.raw, got, err, tc.want)
 		}
 	}
-	for _, bad := range []string{"", "relative", "$REL/data", "$MISSING/data", "${ROOT}bad", "~/data\x00"} {
+	for _, bad := range []string{
+		"", "relative", "$REL/data", "$MISSING/data", "${ROOT}bad", "${1BAD}/data",
+		"~/data\x00", "/abs/\nbad", "/abs/\x7fbad",
+	} {
 		if _, err := ResolveDataDirWithEnv(bad, "/home/alice", envLookup); !errors.Is(err, ErrUnresolvedDataDir) {
 			t.Fatalf("ResolveDataDirWithEnv(%q) got %v, want ErrUnresolvedDataDir", bad, err)
 		}
+	}
+	// Stricter ipc.ResolveDataDir parity: relative/control home, control env, nil lookupEnv.
+	if _, err := ResolveDataDirWithEnv("~/data", "relative/home", envLookup); !errors.Is(err, ErrUnresolvedDataDir) {
+		t.Fatalf("relative home got %v, want ErrUnresolvedDataDir", err)
+	}
+	if _, err := ResolveDataDirWithEnv("~", "/home/ali\nce", envLookup); !errors.Is(err, ErrUnresolvedDataDir) {
+		t.Fatalf("control home got %v, want ErrUnresolvedDataDir", err)
+	}
+	envVars["CTRL"] = "/var/\tevertrace"
+	if _, err := ResolveDataDirWithEnv("$CTRL/data", "/home/alice", envLookup); !errors.Is(err, ErrUnresolvedDataDir) {
+		t.Fatalf("control env got %v, want ErrUnresolvedDataDir", err)
+	}
+	if _, err := ResolveDataDirWithEnv("$ROOT/data", "/home/alice", nil); !errors.Is(err, ErrUnresolvedDataDir) {
+		t.Fatalf("nil lookupEnv got %v, want ErrUnresolvedDataDir", err)
 	}
 }
 

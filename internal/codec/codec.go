@@ -107,10 +107,6 @@ type Opt[T any] struct {
 	Value T
 }
 
-func OptNone[T any]() Opt[T]    { return Opt[T]{} }
-func OptNull[T any]() Opt[T]    { return Opt[T]{Set: true} }
-func OptSome[T any](v T) Opt[T] { return Opt[T]{Set: true, Valid: true, Value: v} }
-
 // IsZero allows encoding/json `omitzero` to omit unset PATCH fields.
 func (o Opt[T]) IsZero() bool { return !o.Set }
 
@@ -214,22 +210,6 @@ func PeekTag(data []byte, tagField string) (string, error) {
 	return tagVal, nil
 }
 
-// UnmarshalTagged performs two-step decoding for internally tagged enums:
-// step 1 extracts tagField; step 2 dispatches to the variant decoder (which
-// should decode into a concrete struct via UnmarshalStrict).
-func UnmarshalTagged[T any](data []byte, tagField string, handlers map[string]func([]byte) (T, error)) (T, error) {
-	var zero T
-	tag, err := PeekTag(data, tagField)
-	if err != nil {
-		return zero, err
-	}
-	fn, ok := handlers[tag]
-	if !ok {
-		return zero, fmt.Errorf("%w: %s=%q", ErrUnknownDiscriminator, tagField, tag)
-	}
-	return fn(data)
-}
-
 // UnmarshalAdjacent strictly decodes an adjacently tagged JSON object
 // (`{tagField: "...", [contentField: ...]}`), rejecting unknown fields,
 // duplicate keys, invalid UTF-8, case-mismatched keys, and trailing tokens.
@@ -313,4 +293,81 @@ func MarshalAdjacent(tagField, tagValue, contentField string, content any, inclu
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
+
+// MarshalExternalVariant encodes an externally tagged enum variant `{"<key>":<payload>}`
+// canonically without HTML/JS escaping or a trailing newline.
+func MarshalExternalVariant(key string, payload any) ([]byte, error) {
+	raw, err := MarshalCanonical(payload)
+	if err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	enc := jsontext.NewEncoder(&buf, jsontext.EscapeForHTML(false), jsontext.EscapeForJS(false))
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return nil, err
+	}
+	if err := enc.WriteToken(jsontext.String(key)); err != nil {
+		return nil, err
+	}
+	if err := enc.WriteValue(raw); err != nil {
+		return nil, err
+	}
+	if err := enc.WriteToken(jsontext.EndObject); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte{'\n'}), nil
+}
+
+// UnmarshalExternalEnum strictly decodes an externally tagged Rust-style enum:
+// either a JSON string unit variant (`"health"`) or a single-key JSON object
+// (`{"variant":<body JSON>}`), enforcing valid UTF-8, no duplicate keys, and no
+// trailing tokens.
+func UnmarshalExternalEnum(data []byte) (variant string, body jsonv1.RawMessage, isUnit bool, err error) {
+	if !utf8.Valid(data) {
+		return "", nil, false, ErrInvalidUTF8
+	}
+	dec := jsontext.NewDecoder(bytes.NewReader(data), strictSyntaxOpts)
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return "", nil, false, wrapDecodeError(err)
+	}
+	switch tok.Kind() {
+	case '"':
+		variant = tok.String()
+		if extra, err := dec.ReadToken(); err == nil {
+			return "", nil, false, fmt.Errorf("%w: unexpected %v", ErrTrailingData, extra.Kind())
+		} else if !errors.Is(err, io.EOF) {
+			return "", nil, false, fmt.Errorf("%w: %v", ErrTrailingData, err)
+		}
+		return variant, nil, true, nil
+	case '{':
+		if dec.PeekKind() == '}' {
+			return "", nil, false, fmt.Errorf("%w: empty enum object", ErrMissingDiscriminator)
+		}
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return "", nil, false, wrapDecodeError(err)
+		}
+		key := keyTok.String()
+		valRaw, err := dec.ReadValue()
+		if err != nil {
+			return "", nil, false, wrapDecodeError(err)
+		}
+		valCopy := append(jsonv1.RawMessage(nil), valRaw...)
+		if dec.PeekKind() != '}' {
+			return "", nil, false, fmt.Errorf("%w: external enum must have exactly one key", ErrUnknownField)
+		}
+		if _, err := dec.ReadToken(); err != nil {
+			return "", nil, false, wrapDecodeError(err)
+		}
+		if extra, err := dec.ReadToken(); err == nil {
+			return "", nil, false, fmt.Errorf("%w: unexpected %v", ErrTrailingData, extra.Kind())
+		} else if !errors.Is(err, io.EOF) {
+			return "", nil, false, fmt.Errorf("%w: %v", ErrTrailingData, err)
+		}
+		return key, valCopy, false, nil
+	default:
+		return "", nil, false, fmt.Errorf("%w: expected string or object enum", ErrMissingDiscriminator)
+	}
 }

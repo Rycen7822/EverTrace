@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/netip"
 	"net/url"
@@ -15,8 +14,9 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"evertrace/internal/security"
+
 	toml "github.com/pelletier/go-toml/v2"
-	"golang.org/x/sys/unix"
 )
 
 // ConfigVersionV1 is the only supported configuration schema version.
@@ -176,6 +176,27 @@ type LlmConfig struct {
 	UnlimitedTokenBudget   bool              `toml:"unlimited_token_budget"`
 }
 
+type validatableStringEnum interface {
+	~string
+	Valid() bool
+}
+
+func marshalStringEnum[T validatableStringEnum](v T, field string) ([]byte, error) {
+	if !v.Valid() {
+		return nil, fieldError(ErrInvalidField, field)
+	}
+	return []byte(v), nil
+}
+
+func unmarshalStringEnum[T validatableStringEnum](dst *T, text []byte, field string) error {
+	v := T(text)
+	if !v.Valid() {
+		return fieldError(ErrInvalidField, field)
+	}
+	*dst = v
+	return nil
+}
+
 // LogLevel is the closed set of runtime logging levels.
 type LogLevel string
 
@@ -196,21 +217,8 @@ func (l LogLevel) Valid() bool {
 	}
 }
 
-func (l LogLevel) MarshalText() ([]byte, error) {
-	if !l.Valid() {
-		return nil, fieldError(ErrInvalidField, "runtime.log_level")
-	}
-	return []byte(l), nil
-}
-
-func (l *LogLevel) UnmarshalText(text []byte) error {
-	v := LogLevel(text)
-	if !v.Valid() {
-		return fieldError(ErrInvalidField, "runtime.log_level")
-	}
-	*l = v
-	return nil
-}
+func (l LogLevel) MarshalText() ([]byte, error)   { return marshalStringEnum(l, "runtime.log_level") }
+func (l *LogLevel) UnmarshalText(b []byte) error  { return unmarshalStringEnum(l, b, "runtime.log_level") }
 
 // PromotionLevel is the closed set of global promotion policies.
 type PromotionLevel string
@@ -230,21 +238,8 @@ func (p PromotionLevel) Valid() bool {
 	}
 }
 
-func (p PromotionLevel) MarshalText() ([]byte, error) {
-	if !p.Valid() {
-		return nil, fieldError(ErrInvalidField, "global_promotion")
-	}
-	return []byte(p), nil
-}
-
-func (p *PromotionLevel) UnmarshalText(text []byte) error {
-	v := PromotionLevel(text)
-	if !v.Valid() {
-		return fieldError(ErrInvalidField, "global_promotion")
-	}
-	*p = v
-	return nil
-}
+func (p PromotionLevel) MarshalText() ([]byte, error)  { return marshalStringEnum(p, "global_promotion") }
+func (p *PromotionLevel) UnmarshalText(b []byte) error { return unmarshalStringEnum(p, b, "global_promotion") }
 
 // EpisodeEnrichment is the closed set of episode enrichment policies.
 type EpisodeEnrichment string
@@ -259,19 +254,10 @@ func (e EpisodeEnrichment) Valid() bool {
 }
 
 func (e EpisodeEnrichment) MarshalText() ([]byte, error) {
-	if !e.Valid() {
-		return nil, fieldError(ErrInvalidField, "llm.episode_enrichment")
-	}
-	return []byte(e), nil
+	return marshalStringEnum(e, "llm.episode_enrichment")
 }
-
-func (e *EpisodeEnrichment) UnmarshalText(text []byte) error {
-	v := EpisodeEnrichment(text)
-	if !v.Valid() {
-		return fieldError(ErrInvalidField, "llm.episode_enrichment")
-	}
-	*e = v
-	return nil
+func (e *EpisodeEnrichment) UnmarshalText(b []byte) error {
+	return unmarshalStringEnum(e, b, "llm.episode_enrichment")
 }
 
 // ReasoningEffort is the closed set of optional LLM reasoning effort values.
@@ -305,19 +291,10 @@ func (r ReasoningEffort) Valid() bool {
 func (r ReasoningEffort) String() string { return string(r) }
 
 func (r ReasoningEffort) MarshalText() ([]byte, error) {
-	if !r.Valid() {
-		return nil, fieldError(ErrInvalidField, "llm.reasoning_effort")
-	}
-	return []byte(r), nil
+	return marshalStringEnum(r, "llm.reasoning_effort")
 }
-
-func (r *ReasoningEffort) UnmarshalText(text []byte) error {
-	v := ReasoningEffort(text)
-	if !v.Valid() {
-		return fieldError(ErrInvalidField, "llm.reasoning_effort")
-	}
-	*r = v
-	return nil
+func (r *ReasoningEffort) UnmarshalText(b []byte) error {
+	return unmarshalStringEnum(r, b, "llm.reasoning_effort")
 }
 
 // SearchMode is the closed set of default search modes.
@@ -332,21 +309,8 @@ func (m SearchMode) Valid() bool {
 	return m == SearchModeFast || m == SearchModeDeep
 }
 
-func (m SearchMode) MarshalText() ([]byte, error) {
-	if !m.Valid() {
-		return nil, fieldError(ErrInvalidField, "search.default_mode")
-	}
-	return []byte(m), nil
-}
-
-func (m *SearchMode) UnmarshalText(text []byte) error {
-	v := SearchMode(text)
-	if !v.Valid() {
-		return fieldError(ErrInvalidField, "search.default_mode")
-	}
-	*m = v
-	return nil
-}
+func (m SearchMode) MarshalText() ([]byte, error)  { return marshalStringEnum(m, "search.default_mode") }
+func (m *SearchMode) UnmarshalText(b []byte) error { return unmarshalStringEnum(m, b, "search.default_mode") }
 
 // ProcedureDistillationMode is the closed set of procedure distillation strategies.
 type ProcedureDistillationMode string
@@ -367,19 +331,10 @@ func (m ProcedureDistillationMode) Valid() bool {
 }
 
 func (m ProcedureDistillationMode) MarshalText() ([]byte, error) {
-	if !m.Valid() {
-		return nil, fieldError(ErrInvalidField, "dreaming.procedure_distillation_mode")
-	}
-	return []byte(m), nil
+	return marshalStringEnum(m, "dreaming.procedure_distillation_mode")
 }
-
-func (m *ProcedureDistillationMode) UnmarshalText(text []byte) error {
-	v := ProcedureDistillationMode(text)
-	if !v.Valid() {
-		return fieldError(ErrInvalidField, "dreaming.procedure_distillation_mode")
-	}
-	*m = v
-	return nil
+func (m *ProcedureDistillationMode) UnmarshalText(b []byte) error {
+	return unmarshalStringEnum(m, b, "dreaming.procedure_distillation_mode")
 }
 
 // DurationValue is a strictly positive duration expressed in whole seconds.
@@ -848,14 +803,9 @@ var (
 	ErrUnresolvedDataDir = errors.New("config: cannot resolve runtime.data_dir to an absolute path")
 )
 
-// DiscoverPath resolves the EverTrace configuration file path using strict precedence:
+// DiscoverPathWithEnv resolves the configuration file path using strict precedence:
 // explicit (--config) > EVERTRACE_CONFIG > $HOME/.evertrace/config.toml.
 // XDG_CONFIG_HOME is explicitly ignored.
-func DiscoverPath(explicit string) (string, error) {
-	return DiscoverPathWithEnv(explicit, os.LookupEnv)
-}
-
-// DiscoverPathWithEnv resolves the configuration file path using an injected env lookup.
 func DiscoverPathWithEnv(explicit string, lookupEnv func(string) (string, bool)) (string, error) {
 	if explicit != "" {
 		return explicit, nil
@@ -883,47 +833,15 @@ func ReadConfinedFile(path string, maxBytes int64) ([]byte, error) {
 	if maxBytes < 0 || maxBytes == math.MaxInt64 {
 		return nil, ErrInvalidToml
 	}
-	var fd int
-	var err error
-	for {
-		fd, err = unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-		if err != unix.EINTR {
-			break
+	data, err := security.ReadRegularNoFollowBounded(path, maxBytes)
+	if err != nil {
+		if errors.Is(err, security.ErrUnsupportedType) {
+			return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidToml, path)
 		}
-	}
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-
-	var st unix.Stat_t
-	for {
-		err = unix.Fstat(fd, &st)
-		if err != unix.EINTR {
-			break
+		if errors.Is(err, security.ErrLimitExceeded) {
+			return nil, fmt.Errorf("%w: %s exceeds %d byte limit", ErrInvalidToml, path, maxBytes)
 		}
-	}
-	if err != nil {
-		_ = unix.Close(fd)
-		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		_ = unix.Close(fd)
-		return nil, fmt.Errorf("%w: %s is not a regular file", ErrInvalidToml, path)
-	}
-	if st.Size < 0 || st.Size > maxBytes {
-		_ = unix.Close(fd)
-		return nil, fmt.Errorf("%w: %s exceeds %d byte limit", ErrInvalidToml, path, maxBytes)
-	}
-
-	f := os.NewFile(uintptr(fd), path)
-	defer func() { _ = f.Close() }()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if err != nil {
 		return nil, err
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("%w: %s exceeds %d byte limit", ErrInvalidToml, path, maxBytes)
 	}
 	if !utf8.Valid(data) {
 		return nil, fmt.Errorf("%w: %s is not valid UTF-8", ErrInvalidToml, path)
@@ -947,23 +865,23 @@ func ResolveDataDir(raw string) (string, error) {
 	return ResolveDataDirWithEnv(raw, home, os.LookupEnv)
 }
 
-// ResolveDataDirWithEnv resolves runtime.data_dir to an absolute path using explicit home and env lookup.
+// ResolveDataDirWithEnv resolves runtime.data_dir to an absolute path free of
+// control characters using explicit home and env lookup.
 func ResolveDataDirWithEnv(raw, home string, lookupEnv func(string) (string, bool)) (string, error) {
-	if raw == "" || strings.IndexByte(raw, 0) >= 0 {
+	if raw == "" || hasControlRune(raw) {
 		return "", ErrUnresolvedDataDir
 	}
 	var expanded string
 	switch {
-	case raw == "~":
-		if home == "" {
+	case raw == "~" || strings.HasPrefix(raw, "~/"):
+		if home == "" || !filepath.IsAbs(home) || hasControlRune(home) {
 			return "", ErrUnresolvedDataDir
 		}
-		expanded = home
-	case strings.HasPrefix(raw, "~/"):
-		if home == "" {
-			return "", ErrUnresolvedDataDir
+		if raw == "~" {
+			expanded = home
+		} else {
+			expanded = filepath.Join(home, raw[2:])
 		}
-		expanded = filepath.Join(home, raw[2:])
 	case strings.HasPrefix(raw, "${"):
 		rest := raw[2:]
 		end := strings.IndexByte(rest, '}')
@@ -1000,15 +918,18 @@ func ResolveDataDirWithEnv(raw, home string, lookupEnv func(string) (string, boo
 	default:
 		expanded = raw
 	}
-	if !filepath.IsAbs(expanded) {
+	if !filepath.IsAbs(expanded) || hasControlRune(expanded) {
 		return "", ErrUnresolvedDataDir
 	}
 	return expanded, nil
 }
 
 func appendEnvPath(name, suffix string, lookupEnv func(string) (string, bool)) (string, error) {
+	if lookupEnv == nil {
+		return "", ErrUnresolvedDataDir
+	}
 	base, ok := lookupEnv(name)
-	if !ok || base == "" || !filepath.IsAbs(base) {
+	if !ok || base == "" || !filepath.IsAbs(base) || hasControlRune(base) {
 		return "", ErrUnresolvedDataDir
 	}
 	trimmed := strings.TrimLeft(suffix, "/")

@@ -197,33 +197,16 @@ func TestNonNilSlice(t *testing.T) {
 	}
 }
 
-func TestTaggedAndAdjacentHelpers(t *testing.T) {
-	type alpha struct {
-		Kind string `json:"kind"`
-		A    int    `json:"a"`
+func TestTaggedAdjacentAndExternalHelpers(t *testing.T) {
+	tag, err := PeekTag([]byte(`{"kind":"alpha","a":7}`), "kind")
+	if err != nil || tag != "alpha" {
+		t.Fatalf("PeekTag = (%q, %v)", tag, err)
 	}
-	handlers := map[string]func([]byte) (int, error){
-		"alpha": func(data []byte) (int, error) {
-			var v alpha
-			if err := UnmarshalStrict(data, &v); err != nil {
-				return 0, err
-			}
-			return v.A, nil
-		},
-	}
-
-	got, err := UnmarshalTagged([]byte(`{"kind":"alpha","a":7}`), "kind", handlers)
-	if err != nil || got != 7 {
-		t.Fatalf("UnmarshalTagged = (%d, %v)", got, err)
-	}
-	if _, err := UnmarshalTagged([]byte(`{"kind":"alpha","a":7,"unknown":true}`), "kind", handlers); !errors.Is(err, ErrUnknownField) {
-		t.Fatalf("want ErrUnknownField, got %v", err)
-	}
-	if _, err := UnmarshalTagged([]byte(`{"kind":"beta"}`), "kind", handlers); !errors.Is(err, ErrUnknownDiscriminator) {
-		t.Fatalf("want ErrUnknownDiscriminator, got %v", err)
-	}
-	if _, err := UnmarshalTagged([]byte(`{"a":7}`), "kind", handlers); !errors.Is(err, ErrMissingDiscriminator) {
+	if _, err := PeekTag([]byte(`{"a":7}`), "kind"); !errors.Is(err, ErrMissingDiscriminator) {
 		t.Fatalf("want ErrMissingDiscriminator, got %v", err)
+	}
+	if _, err := PeekTag([]byte(`{"kind":"a","kind":"b"}`), "kind"); !errors.Is(err, ErrDuplicateKey) {
+		t.Fatalf("want ErrDuplicateKey, got %v", err)
 	}
 
 	tag, raw, hasContent, err := UnmarshalAdjacent([]byte(`{"kind":"text","value":"hi"}`), "kind", "value")
@@ -248,5 +231,33 @@ func TestTaggedAndAdjacentHelpers(t *testing.T) {
 	var check json.RawMessage
 	if err := UnmarshalStrict(adjBytes, &check); err != nil {
 		t.Fatalf("strict re-parse failed: %v", err)
+	}
+
+	// External enum marshal/unmarshal parity with ipc/protocol.go.
+	extBytes, err := MarshalExternalVariant("ping", struct {
+		Text string `json:"text"`
+	}{Text: "a<&>b"})
+	if err != nil || string(extBytes) != `{"ping":{"text":"a<&>b"}}` {
+		t.Fatalf("MarshalExternalVariant = (%s, %v)", extBytes, err)
+	}
+	variant, body, isUnit, err := UnmarshalExternalEnum(extBytes)
+	if err != nil || variant != "ping" || isUnit || string(body) != `{"text":"a<&>b"}` {
+		t.Fatalf("UnmarshalExternalEnum object = (%q, %s, %v, %v)", variant, body, isUnit, err)
+	}
+	variant, body, isUnit, err = UnmarshalExternalEnum([]byte(`"health"`))
+	if err != nil || variant != "health" || !isUnit || body != nil {
+		t.Fatalf("UnmarshalExternalEnum unit = (%q, %s, %v, %v)", variant, body, isUnit, err)
+	}
+	if _, _, _, err := UnmarshalExternalEnum([]byte(`{}`)); !errors.Is(err, ErrMissingDiscriminator) {
+		t.Fatalf("empty object got %v, want ErrMissingDiscriminator", err)
+	}
+	if _, _, _, err := UnmarshalExternalEnum([]byte(`{"a":1,"b":2}`)); !errors.Is(err, ErrUnknownField) {
+		t.Fatalf("multi-key got %v, want ErrUnknownField", err)
+	}
+	if _, _, _, err := UnmarshalExternalEnum([]byte(`"health" trailing`)); !errors.Is(err, ErrTrailingData) {
+		t.Fatalf("trailing unit got %v, want ErrTrailingData", err)
+	}
+	if _, _, _, err := UnmarshalExternalEnum([]byte(`123`)); !errors.Is(err, ErrMissingDiscriminator) {
+		t.Fatalf("non-string/object got %v, want ErrMissingDiscriminator", err)
 	}
 }

@@ -16,7 +16,6 @@ const formatMagic = "ETC1"
 var (
 	ErrEmptySchemaTag    = errors.New("canonical: schema tag must not be empty")
 	ErrDuplicateMapKey   = errors.New("canonical: map contains a duplicate key")
-	ErrLengthOverflow    = errors.New("canonical: value length exceeds supported encoding")
 	ErrInvalidByteStream = errors.New("canonical: byte stream is invalid, incomplete or excessive")
 	ErrInvalidValue      = errors.New("canonical: invalid value kind")
 )

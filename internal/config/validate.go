@@ -164,7 +164,7 @@ func Validate(cfg *ConfigFile) error {
 			return err
 		}
 	}
-	if err := validateExtraHeaders(cfg.Embedding.ExtraHeaders, "embedding.extra_headers"); err != nil {
+	if err := ValidateExtraHeaders(cfg.Embedding.ExtraHeaders, "embedding.extra_headers"); err != nil {
 		return err
 	}
 	if err := rangeU64(uint64(cfg.Embedding.Dimensions), 64, 4_096, "embedding.dimensions"); err != nil {
@@ -192,7 +192,7 @@ func Validate(cfg *ConfigFile) error {
 			return err
 		}
 	}
-	if err := validateExtraHeaders(cfg.Rerank.ExtraHeaders, "rerank.extra_headers"); err != nil {
+	if err := ValidateExtraHeaders(cfg.Rerank.ExtraHeaders, "rerank.extra_headers"); err != nil {
 		return err
 	}
 	if err := rangeDuration(cfg.Rerank.Timeout, 1, 30, "rerank.timeout"); err != nil {
@@ -215,7 +215,7 @@ func Validate(cfg *ConfigFile) error {
 	if cfg.Llm.ReasoningEffort != nil && !cfg.Llm.ReasoningEffort.Valid() {
 		return fieldError(ErrInvalidField, "llm.reasoning_effort")
 	}
-	if err := validateExtraHeaders(cfg.Llm.ExtraHeaders, "llm.extra_headers"); err != nil {
+	if err := ValidateExtraHeaders(cfg.Llm.ExtraHeaders, "llm.extra_headers"); err != nil {
 		return err
 	}
 	if err := validateEnvName(cfg.Llm.APIKeyEnv, "llm.api_key_env"); err != nil {
@@ -368,13 +368,6 @@ func hasParentDirSegment(p string) bool {
 	return false
 }
 
-// AllowsWorkspacePath evaluates include/exclude/opt-in path-segment policy using $HOME.
-// Empty or invalid workspace paths, or any invalid exclude rule, fail closed (false).
-func (c SessionImportConfig) AllowsWorkspacePath(workspace string) bool {
-	home, _ := os.LookupEnv("HOME")
-	return c.AllowsWorkspacePathWithHome(workspace, home)
-}
-
 // AllowsWorkspacePathWithHome evaluates path-segment workspace policy against an explicit home directory.
 // Segment matching ensures /home/u/proj excludes /home/u/proj/a but does NOT exclude /home/u/project.
 // Any invalid exclude rule fails closed and returns false.
@@ -504,7 +497,10 @@ func isValidEnvName(value string) bool {
 	return true
 }
 
-func validateExtraHeaders(headers map[string]string, field string) error {
+// ValidateExtraHeaders enforces EverTrace's strict extra_headers policy:
+// max 16 headers, key <= 64 RFC token bytes (case-insensitive unique), value
+// <= 256 trimmed printable ASCII bytes, and forbids all 11 protected headers.
+func ValidateExtraHeaders(headers map[string]string, field string) error {
 	if len(headers) > 16 {
 		return fieldError(ErrOutOfRange, field)
 	}
