@@ -967,6 +967,22 @@ func (tx *Tx) UpsertWorkBinding(wb WorkBinding) error {
 		wb.RepositoryID, wb.WorktreeID, wb.ResolutionState, wb.RecordedAtUS, seq, wb.PayloadJSON)
 }
 
+// InsertPendingRecoveryBundle removes any stale pending bundle row for the
+// same request_id (with a different bundle_id) and upserts b atomically.
+func (tx *Tx) InsertPendingRecoveryBundle(b RecoveryBundle) error {
+	if b.BundleID == "" || b.RequestID == "" {
+		return fmt.Errorf("%w: recovery_bundle requires bundle_id and request_id", ErrInvalidInput)
+	}
+	if err := execSQL(
+		tx.conn,
+		`DELETE FROM recovery_bundles WHERE request_id = ? AND status = 'pending' AND bundle_id <> ?`,
+		b.RequestID, b.BundleID,
+	); err != nil {
+		return err
+	}
+	return tx.UpsertRecoveryBundle(b)
+}
+
 func (tx *Tx) UpsertRecoveryBundle(b RecoveryBundle) error {
 	if b.BundleID == "" || b.RequestID == "" {
 		return fmt.Errorf("%w: recovery_bundle requires bundle_id and request_id", ErrInvalidInput)

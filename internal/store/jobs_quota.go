@@ -19,12 +19,32 @@ const (
 	dailyUsageKindSynthesis          = "semantic_synthesis_v1"
 )
 
+// UTCDayBoundsUS returns the inclusive start and exclusive end microsecond
+// timestamps of the UTC calendar day containing nowUS, guarding against
+// negative timestamps and int64 overflow.
+func UTCDayBoundsUS(nowUS int64) (start, end int64) {
+	day := nowUS / dailyUsageUTCDayUS
+	if nowUS%dailyUsageUTCDayUS < 0 {
+		day--
+	}
+	start = day * dailyUsageUTCDayUS
+	end = int64(math.MaxInt64)
+	if day < math.MaxInt64/dailyUsageUTCDayUS {
+		end = (day + 1) * dailyUsageUTCDayUS
+	}
+	return start, end
+}
+
 // ReadDailyLLMUsage aggregates the SQLite main ledger for the UTC day of nowUS:
 // derivation_runs actual usage + leased LLM job reservations (including cross-midnight
 // carry-over) + unsettled failed non-synthesis LLM jobs (Commit 800d3a56).
 // When excludeJobID is non-empty, a leased row matching excludeJobID is excluded
 // from both total and hasInFlightLeased so an already-leased job checking its own
 // remaining daily budget does not double-count its own worst-case claim reservation.
+//
+// Note: this computes reservation-inclusive quota admission spend; callers
+// reporting observed actual spend (e.g. diagnostics) should reuse UTCDayBoundsUS
+// and AddQuotaUsage rather than substituting ReadDailyLLMUsage.
 func ReadDailyLLMUsage(
 	ctx context.Context,
 	conn *sqlite3.Conn,
@@ -42,15 +62,7 @@ func ReadDailyLLMUsage(
 		defer conn.SetInterrupt(old)
 	}
 
-	day := nowUS / dailyUsageUTCDayUS
-	if nowUS%dailyUsageUTCDayUS < 0 {
-		day--
-	}
-	dayStart := day * dailyUsageUTCDayUS
-	dayEnd := int64(math.MaxInt64)
-	if day < math.MaxInt64/dailyUsageUTCDayUS {
-		dayEnd = (day + 1) * dailyUsageUTCDayUS
-	}
+	dayStart, dayEnd := UTCDayBoundsUS(nowUS)
 
 	var total model.DerivationQuotaUsage
 	if err := sqliteutil.ForEach(conn,
@@ -60,7 +72,7 @@ func ReadDailyLLMUsage(
 			if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &u); err != nil {
 				return fmt.Errorf("store: decode derivation_runs usage_json: %w", err)
 			}
-			total = addQuotaUsage(total, u)
+			total = AddQuotaUsage(total, u)
 			return nil
 		},
 		dayStart, dayEnd,
@@ -94,7 +106,7 @@ func ReadDailyLLMUsage(
 			if err != nil {
 				return err
 			}
-			total = addQuotaUsage(total, res)
+			total = AddQuotaUsage(total, res)
 			return nil
 		},
 		dayStart, dayEnd,
@@ -160,7 +172,8 @@ func jobTerminalReasonReleasesClaim(raw string) bool {
 		(term.Reason == "stale_generation" || term.Reason == "unsupported")
 }
 
-func addQuotaUsage(a, b model.DerivationQuotaUsage) model.DerivationQuotaUsage {
+// AddQuotaUsage returns the saturating sum of two DerivationQuotaUsage values.
+func AddQuotaUsage(a, b model.DerivationQuotaUsage) model.DerivationQuotaUsage {
 	sat64 := func(x, y uint64) uint64 {
 		if math.MaxUint64-x < y {
 			return math.MaxUint64
