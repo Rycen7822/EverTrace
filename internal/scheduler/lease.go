@@ -452,9 +452,8 @@ func (s *Scheduler) deferLLMBudgetLocked(
 		hasInFlightLeased bool
 	)
 	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		raw, inFlight, rErr := rx.ReadDailyLLMUsage(ctx, nowUS, current.JobID)
-		persisted = llm.UsageFromDerivationQuota(raw)
-		hasInFlightLeased = inFlight
+		var rErr error
+		persisted, hasInFlightLeased, rErr = rx.ReadDailyLLMUsage(ctx, nowUS, current.JobID)
 		return rErr
 	}); err != nil {
 		return false, err

@@ -242,7 +242,7 @@ func TestRunOnce_RetriesFailedTransientNonSynthesisLLMJobs(t *testing.T) {
 				t.Fatalf("NewSemanticClient: %v", err)
 			}
 
-			extSvc := extract.NewService(st, client, nil, nil, clk)
+			extSvc := extract.NewService(st, client, nil, clk)
 			distSvc := distill.NewService(st, client, nil, clk)
 			dreamSvc := dream.NewService(st, client, dream.Options{Clock: clk})
 

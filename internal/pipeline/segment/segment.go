@@ -578,7 +578,7 @@ func PlanJobs(
 			if err != nil {
 				return fmt.Errorf("%w: read daily usage: %v", ErrStore, err)
 			}
-			dailyUsage = llm.UsageFromDerivationQuota(persisted)
+			dailyUsage = persisted
 			if ledger != nil {
 				dailyUsage = llm.AddUsage(dailyUsage, ledger.InteractiveUsage(nowUS))
 			}

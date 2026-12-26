@@ -13,6 +13,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"evertrace/internal/adapter/agy"
 	"evertrace/internal/security"
 )
 
@@ -232,9 +233,9 @@ func FuzzSecurityProtect(f *testing.F) {
 				t.Fatalf("SanitizePiSurface contract violated: len=%d limit=%d validJSON=%v", len(surf), surfLimit, json.Valid(surf))
 			}
 		}
-		if surf, changed := security.SanitizeAGYSurfaceBounded(res.Protected, surfLimit); surf != nil {
+		if surf, changed := agy.SanitizeForSurface(res.Protected, surfLimit); surf != nil {
 			if surfLimit <= 0 || len(surf) > surfLimit || !utf8.Valid(surf) || !json.Valid(surf) {
-				t.Fatalf("SanitizeAGYSurfaceBounded contract violated: len=%d limit=%d validJSON=%v", len(surf), surfLimit, json.Valid(surf))
+				t.Fatalf("agy.SanitizeForSurface contract violated: len=%d limit=%d validJSON=%v", len(surf), surfLimit, json.Valid(surf))
 			}
 			if changed {
 				verifyAGYSurfaceNoRedactionBisect(t, res.Protected, surf)
@@ -329,7 +330,7 @@ func verifyAGYSurfaceNoRedactionBisect(t *testing.T, origProtected, compacted []
 		}
 		if prefix, ok := strings.CutSuffix(compStr, "..."); ok && strings.HasPrefix(origStr, prefix) {
 			if endsMidRedactionToken(origStr, len(prefix)) {
-				t.Fatalf("SanitizeAGYSurfaceBounded bisected %s in %s: %q", security.RedactionToken, field, compStr)
+				t.Fatalf("agy.SanitizeForSurface bisected %s in %s: %q", security.RedactionToken, field, compStr)
 			}
 		}
 	}

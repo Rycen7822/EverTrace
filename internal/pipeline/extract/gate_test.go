@@ -218,7 +218,7 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 						}, llm.Usage{Calls: 1}, nil
 					},
 				}
-				svc := extract.NewService(st, client, embClient, nil, fixedClock(20_000))
+				svc := extract.NewService(st, client, embClient, fixedClock(20_000))
 
 				// Plan a job BEFORE blocking so we also prove pre-queued jobs fail IsCurrent & Execute with 0 HTTP calls.
 				plannedBefore, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
@@ -312,7 +312,7 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 					}, llm.Usage{InputTokens: 50, OutputTokens: 10, Calls: 1}, nil
 				},
 			}
-			svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+			svc := extract.NewService(st, client, nil, fixedClock(20_000))
 			jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
 			if err != nil || len(jobs) != 1 {
 				t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
@@ -374,7 +374,7 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 			},
 		}
 		client := &fakeSemanticClient{}
-		svc := extract.NewService(st, client, embClient, nil, fixedClock(20_000))
+		svc := extract.NewService(st, client, embClient, fixedClock(20_000))
 		jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
@@ -416,7 +416,7 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 		}
 
 		client := &fakeSemanticClient{}
-		svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+		svc := extract.NewService(st, client, nil, fixedClock(20_000))
 		jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
@@ -466,7 +466,7 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 		}
 
 		client := &fakeSemanticClient{}
-		svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+		svc := extract.NewService(st, client, nil, fixedClock(20_000))
 		jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("PlanJobs before receipt suppression: len=%d err=%v", len(jobs), err)
@@ -583,7 +583,7 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 			},
 		}
 
-		svc := extract.NewService(st, client, embClient, nil, fixedClock(25_000))
+		svc := extract.NewService(st, client, embClient, fixedClock(25_000))
 		jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 10, 25_000)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("expected exactly 1 job (clean digest only), got len=%d err=%v", len(jobs), err)

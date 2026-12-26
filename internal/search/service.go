@@ -734,7 +734,7 @@ func (s *Service) expandDeepRound2(
 	clk := s.clock()
 	var usageSrc llm.DailyUsageSource
 	if s.QuotaLedger != nil && s.Store != nil {
-		usageSrc = storeDailyUsageAdapter{store: s.Store}
+		usageSrc = llm.DailyUsageFunc(s.Store.ReadDailyLLMUsage)
 	}
 
 	rewrittenQueries := RewriteDeepQueries(
@@ -2191,15 +2191,6 @@ func resolveTaskScopeOwnership(
 }
 
 // --- Result Assembly & Helpers ---
-
-type storeDailyUsageAdapter struct {
-	store *store.Store
-}
-
-func (a storeDailyUsageAdapter) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (llm.Usage, bool, error) {
-	raw, has, err := a.store.ReadDailyLLMUsage(ctx, nowUS, excludeJobID)
-	return llm.UsageFromDerivationQuota(raw), has, err
-}
 
 func candidateToServiceItem(c SearchCandidate, scopeLabel string, key *security.DeviceKey) ServiceItem {
 	kind := c.ObjectKind

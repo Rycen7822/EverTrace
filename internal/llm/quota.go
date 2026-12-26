@@ -17,7 +17,6 @@ import (
 
 	"evertrace/internal/codec"
 	"evertrace/internal/config"
-	"evertrace/internal/model"
 )
 
 const interactiveLLMQuotaFilename = "interactive_llm_daily_usage.json"
@@ -279,21 +278,6 @@ type DailyUsageFunc func(ctx context.Context, nowUS int64, excludeJobID string) 
 // DailyLLMUsage invokes f.
 func (f DailyUsageFunc) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID string) (Usage, bool, error) {
 	return f(ctx, nowUS, excludeJobID)
-}
-
-// NewDerivationDailyUsageSource adapts a storage reader returning Layer-0
-// model.DerivationQuotaUsage (such as (*store.Store).ReadDailyLLMUsage) into a
-// DailyUsageSource without coupling internal/llm to SQLite.
-func NewDerivationDailyUsageSource(
-	fn func(ctx context.Context, nowUS int64, excludeJobID string) (model.DerivationQuotaUsage, bool, error),
-) DailyUsageSource {
-	if fn == nil {
-		return nil
-	}
-	return DailyUsageFunc(func(ctx context.Context, nowUS int64, excludeJobID string) (Usage, bool, error) {
-		u, has, err := fn(ctx, nowUS, excludeJobID)
-		return UsageFromDerivationQuota(u), has, err
-	})
 }
 
 // --- Sidecar Interactive & Extra Daily Ledger ---

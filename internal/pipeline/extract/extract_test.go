@@ -1023,7 +1023,7 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 
 	// 1. PlanJobs finds exactly 1 job for the v2 digest.
 	client := &fakeSemanticClient{}
-	svc := extract.NewService(st, client, embClient, vecIdx, fixedClock(20_000))
+	svc := extract.NewService(st, client, embClient, fixedClock(20_000))
 	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
@@ -1279,7 +1279,7 @@ func TestExecuteConcurrentRaceSafety(t *testing.T) {
 	}
 
 	client := &fakeSemanticClient{}
-	svc := extract.NewService(st, client, nil, nil, fixedClock(30_000))
+	svc := extract.NewService(st, client, nil, fixedClock(30_000))
 	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 30_000)
 	if err != nil || len(jobs) != 2 {
 		t.Fatalf("expected 2 jobs across 2 repos, got %d err=%v", len(jobs), err)
@@ -1386,7 +1386,7 @@ func TestExecuteLegacyV1AndPendingSkipCorroboration(t *testing.T) {
 		},
 	}
 
-	svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+	svc := extract.NewService(st, client, nil, fixedClock(20_000))
 	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("PlanJobs legacy v1: len=%d err=%v", len(jobs), err)
@@ -1447,7 +1447,7 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		svc := extract.NewService(st, &fakeSemanticClient{}, nil, nil, fixedClock(20_000))
+		svc := extract.NewService(st, &fakeSemanticClient{}, nil, fixedClock(20_000))
 		jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
 		if err != nil || len(jobs) != 1 {
 			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
@@ -1478,7 +1478,7 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 					return llm.AssetReconcileOutput{}, llm.Usage{}, llm.ErrTimeout
 				},
 			}
-			svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+			svc := extract.NewService(st, client, nil, fixedClock(20_000))
 			_, err := svc.Execute(callCtx, job, cfg, 21_000, nil)
 			if !errors.Is(err, wantErr) {
 				t.Fatalf("expected %v, got %v", wantErr, err)
@@ -1500,7 +1500,7 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 				return llm.AssetReconcileOutput{Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}}}, llm.Usage{Calls: 1}, nil
 			},
 		}
-		svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+		svc := extract.NewService(st, client, nil, fixedClock(20_000))
 		_, err := svc.Execute(callCtx, job, cfg, 21_000, func(ctx context.Context, _ []string) error { return ctx.Err() })
 		if !errors.Is(err, context.Canceled) || errors.Is(err, extract.ErrBaseConflict) {
 			t.Fatalf("expected raw context.Canceled on post-HTTP admission, got %v", err)
@@ -1538,7 +1538,7 @@ func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
 				}, llm.Usage{InputTokens: 80, OutputTokens: 20, Calls: 1}, nil
 			},
 		}
-		svc := extract.NewService(st, client, nil, nil, fixedClock(20_000))
+		svc := extract.NewService(st, client, nil, fixedClock(20_000))
 		_, err := svc.Execute(context.Background(), workerA, cfg, 21_000, nil)
 		if !errors.Is(err, extract.ErrBaseConflict) {
 			t.Fatalf("expected ErrBaseConflict for stale worker A, got %v", err)

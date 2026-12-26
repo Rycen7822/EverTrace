@@ -328,23 +328,16 @@ type Service struct {
 	store     *store.Store
 	client    llm.SemanticClient
 	embClient llm.EmbeddingClient
-	vecIdx    vector.Index
 	clock     llm.Clock
 }
 
-// NewService constructs an extraction Service. vecIdx defaults to st.VectorIndex() and clock to SystemClock.
+// NewService constructs an extraction Service. clock defaults to SystemClock.
 func NewService(
 	st *store.Store,
 	client llm.SemanticClient,
 	embClient llm.EmbeddingClient,
-	vecIdx vector.Index,
 	clock llm.Clock,
 ) *Service {
-	if vecIdx == nil && st != nil {
-		if idx := st.VectorIndex(); idx != nil {
-			vecIdx = idx
-		}
-	}
 	if clock == nil {
 		clock = llm.SystemClock{}
 	}
@@ -352,7 +345,6 @@ func NewService(
 		store:     st,
 		client:    client,
 		embClient: embClient,
-		vecIdx:    vecIdx,
 		clock:     clock,
 	}
 }
@@ -856,12 +848,7 @@ func (s *Service) semanticCandidateRanks(
 		filter := vector.ScopeFilter{RepoID: repoID.String()}
 		embModel := s.embClient.Model()
 		for idx, vec := range vectors {
-			var hits []vector.Hit
-			if s.vecIdx != nil {
-				hits, err = s.vecIdx.Search(ctx, rx.Conn(), embModel, vec, filter, SemanticSearchTopK)
-			} else {
-				hits, err = rx.SearchVectors(ctx, embModel, vec, filter, SemanticSearchTopK)
-			}
+			hits, err := rx.SearchVectors(ctx, embModel, vec, filter, SemanticSearchTopK)
 			if err != nil {
 				continue
 			}

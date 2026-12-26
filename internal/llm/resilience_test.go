@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"evertrace/internal/config"
-	"evertrace/internal/model"
 )
 
 type fakeClock struct {
@@ -260,9 +259,9 @@ func TestQuotaLedgerDualSQLiteAtomic0600RAIIAndDeferFix(t *testing.T) {
 
 	// Storage-decoupled DailyUsageSource adapter (SQLite aggregation tested in internal/store).
 	// Represents run:today (10k/1k/1/2s) + leased_peer (100k/8192/1/60s) + ext_fail (16384/4096/2/30s).
-	src := NewDerivationDailyUsageSource(func(_ context.Context, _ int64, excludeJobID string) (model.DerivationQuotaUsage, bool, error) {
+	src := DailyUsageFunc(func(_ context.Context, _ int64, excludeJobID string) (Usage, bool, error) {
 		hasLeased := excludeJobID != "job:leased_peer"
-		return model.DerivationQuotaUsage{
+		return Usage{
 			InputTokens:  126_384,
 			OutputTokens: 13_288,
 			Calls:        4,

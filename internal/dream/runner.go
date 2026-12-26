@@ -445,11 +445,10 @@ func (s *Service) checkDailyQuotaInReadTx(
 	llmCfg config.LlmConfig,
 	nowUS int64,
 ) (allowed bool, remainingCalls uint32, hasOtherInFlight bool, err error) {
-	rawUsage, otherInFlight, err := rx.ReadDailyLLMUsage(ctx, nowUS, job.JobID)
+	otherSQLiteUsage, otherInFlight, err := rx.ReadDailyLLMUsage(ctx, nowUS, job.JobID)
 	if err != nil {
 		return false, 0, false, err
 	}
-	otherSQLiteUsage := llm.UsageFromDerivationQuota(rawUsage)
 
 	needOne := llm.Usage{Calls: 1}
 	var currentOther llm.Usage

@@ -535,7 +535,7 @@ func (s *Scheduler) remainingDailyWallTime(ctx context.Context, llmCfg config.Ll
 	_ = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		u, _, err := rx.ReadDailyLLMUsage(ctx, nowUS, excludeJobID)
 		if err == nil {
-			used = llm.UsageFromDerivationQuota(u)
+			used = u
 		}
 		return nil
 	})

@@ -363,7 +363,7 @@ func Open(ctx context.Context, opts Options) (_ *Daemon, retErr error) {
 		procedure.WithIncludeProbationary(cfg.Procedure.IncludeProbationary),
 		procedure.WithStableMinOutcomeSupported(cfg.Procedure.StableMinOutcomeSupported),
 	)
-	d.extractSvc = extract.NewService(d.store, d.semanticClient, d.embeddingClient, d.vecIdx, clk)
+	d.extractSvc = extract.NewService(d.store, d.semanticClient, d.embeddingClient, clk)
 	d.distillSvc = distill.NewService(d.store, d.semanticClient, d.embeddingClient, clk)
 	d.dreamSvc = dream.NewService(d.store, d.semanticClient, dream.Options{
 		Clock:      clk,

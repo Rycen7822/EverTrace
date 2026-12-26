@@ -78,34 +78,7 @@ func resolveClock(c Clock) Clock {
 }
 
 // Usage records token, call, and wall-time consumption for LLM operations.
-type Usage struct {
-	InputTokens  uint64 `json:"input_tokens"`
-	OutputTokens uint64 `json:"output_tokens"`
-	Calls        uint32 `json:"calls"`
-	WallTimeUS   uint64 `json:"wall_time_us"`
-}
-
-func (u Usage) IsZero() bool {
-	return u.InputTokens == 0 && u.OutputTokens == 0 && u.Calls == 0 && u.WallTimeUS == 0
-}
-
-func (u Usage) ToDerivationQuotaUsage() model.DerivationQuotaUsage {
-	return model.DerivationQuotaUsage{
-		InputTokens:  u.InputTokens,
-		OutputTokens: u.OutputTokens,
-		Calls:        u.Calls,
-		WallTimeUS:   u.WallTimeUS,
-	}
-}
-
-func UsageFromDerivationQuota(u model.DerivationQuotaUsage) Usage {
-	return Usage{
-		InputTokens:  u.InputTokens,
-		OutputTokens: u.OutputTokens,
-		Calls:        u.Calls,
-		WallTimeUS:   u.WallTimeUS,
-	}
-}
+type Usage = model.DerivationQuotaUsage
 
 // AdmissionFunc runs after acquiring a DynamicSemaphore permit and immediately
 // before sending an outbound HTTP request, preventing stale/deleted targets
@@ -182,77 +155,17 @@ type extraHeader struct {
 	value string
 }
 
-// validateExtraHeaders enforces EverTrace's strict extra_headers policy:
-// max 16 headers, key <= 64 RFC token bytes (case-insensitive unique), value
-// <= 256 trimmed printable ASCII bytes, and forbids all 11 protected headers.
+// validateExtraHeaders enforces EverTrace's strict extra_headers policy via
+// config.ValidateExtraHeaders and converts valid headers into a slice for HTTP egress.
 func validateExtraHeaders(headers map[string]string) ([]extraHeader, error) {
-	if len(headers) > 16 {
-		return nil, fmt.Errorf("%w: extra_headers exceeds max 16", ErrInvalidConfig)
+	if err := config.ValidateExtraHeaders(headers, "extra_headers"); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
-	seen := make(map[string]struct{}, len(headers))
 	out := make([]extraHeader, 0, len(headers))
 	for name, value := range headers {
-		if len(name) == 0 || len(name) > 64 || !allHTTPHeaderTokens(name) {
-			return nil, fmt.Errorf("%w: invalid extra header name %q", ErrInvalidConfig, name)
-		}
-		if len(value) == 0 || len(value) > 256 || strings.TrimSpace(value) != value || !allPrintableASCII(value) {
-			return nil, fmt.Errorf("%w: invalid extra header value for %q", ErrInvalidConfig, name)
-		}
-		lower := strings.ToLower(name)
-		if isForbiddenExtraHeader(lower) {
-			return nil, fmt.Errorf("%w: forbidden extra header %q", ErrInvalidConfig, name)
-		}
-		if _, dup := seen[lower]; dup {
-			return nil, fmt.Errorf("%w: duplicate extra header %q", ErrInvalidConfig, name)
-		}
-		seen[lower] = struct{}{}
 		out = append(out, extraHeader{name: name, value: value})
 	}
 	return out, nil
-}
-
-func isForbiddenExtraHeader(lower string) bool {
-	switch lower {
-	case "authorization",
-		"proxy-authorization",
-		"x-api-key",
-		"api-key",
-		"cookie",
-		"host",
-		"content-type",
-		"content-length",
-		"transfer-encoding",
-		"connection",
-		"anthropic-version":
-		return true
-	default:
-		return false
-	}
-}
-
-func allHTTPHeaderTokens(s string) bool {
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-			continue
-		}
-		switch b {
-		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
-			continue
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func allPrintableASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < 0x20 || s[i] > 0x7E {
-			return false
-		}
-	}
-	return true
 }
 
 // AppendEndpointSuffix appends suffix (e.g. "/embeddings" or "/rerank") to baseURL

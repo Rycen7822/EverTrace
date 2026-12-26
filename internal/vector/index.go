@@ -63,18 +63,6 @@ type Stats struct {
 	LastAccess time.Time
 }
 
-// Index defines the zero-CGO SQ8 vector engine contract backed by SQLite
-// search_vectors + store_meta.{vector_model, vector_dimension}.
-type Index interface {
-	UpsertTx(ctx context.Context, conn *sqlite3.Conn, model string, dim uint32, entries []UpsertEntry, nowUS int64) error
-	DeleteTx(ctx context.Context, conn *sqlite3.Conn, docIDs []string) error
-	ExistingHashes(ctx context.Context, conn *sqlite3.Conn, model string, dim uint32, docIDs []string) (map[string]string, error)
-	Search(ctx context.Context, conn *sqlite3.Conn, model string, query []float32, filter ScopeFilter, topK int) ([]Hit, error)
-	EvictIdle(maxIdle time.Duration)
-	Close() error
-	Stats() Stats
-}
-
 // Option configures an SQ8Index instance.
 type Option func(*SQ8Index)
 
@@ -169,8 +157,6 @@ func (idx *SQ8Index) IdleTimeout() time.Duration {
 	}
 	return DefaultIdleEvictTimeout
 }
-
-var _ Index = (*SQ8Index)(nil)
 
 type txSyncState struct {
 	preDV           int64

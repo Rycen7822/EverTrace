@@ -794,7 +794,7 @@ func loadSynthesisState(
 		if err != nil {
 			return fmt.Errorf("%w: %v", ErrStore, err)
 		}
-		state.dailyUsage = llm.UsageFromDerivationQuota(persisted)
+		state.dailyUsage = persisted
 		if ledger != nil {
 			state.dailyUsage = llm.AddUsage(state.dailyUsage, ledger.InteractiveUsage(nowUS))
 		}
@@ -1344,7 +1344,7 @@ func buildDerivationRun(
 		SelectedDirectRefs:  refs,
 		JobFingerprint:      fingerprint,
 		Status:              status,
-		QuotaUsage:          usage.ToDerivationQuotaUsage(),
+		QuotaUsage:          usage,
 		ModelID:             modelID,
 		PromptHash:          promptHash,
 		SchemaVersion:       SingleHopSchemaVersion,
