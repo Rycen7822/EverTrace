@@ -52,11 +52,13 @@ func TestDecodeFileURIAndTrustParsersParity(t *testing.T) {
 		t.Fatalf("null trustedWorkspaces should return empty, got (%v, %v)", r, err)
 	}
 
-	projRoots, err := parseAgyProjectJSON([]byte(`{"projectResources":{"resources":[{"folderUri":"file:///p1"},{"gitFolder":{"folderUri":"file:///p2"}},"skip-me"]}}`))
+	projJSON := []byte(`{"projectResources":{"resources":[{"folderUri":"file:///p1"},` +
+		`{"gitFolder":{"folderUri":"file:///p2"}},"skip-me"]}}`)
+	projRoots, err := ParseAgyProjectJSON(projJSON)
 	if err != nil || len(projRoots) != 2 || projRoots[0] != "/p1" || projRoots[1] != "/p2" {
-		t.Fatalf("parseAgyProjectJSON: got (%v, %v)", projRoots, err)
+		t.Fatalf("ParseAgyProjectJSON: got (%v, %v)", projRoots, err)
 	}
-	if _, err := parseAgyProjectJSON([]byte(`{"projectResources":{"resources":"not-array"}}`)); err == nil {
+	if _, err := ParseAgyProjectJSON([]byte(`{"projectResources":{"resources":"not-array"}}`)); err == nil {
 		t.Fatalf("expected error on non-array resources")
 	}
 

@@ -409,3 +409,126 @@ func TestInventoryFiniteAssetPlanExclusionsFailClosedAndBudget(t *testing.T) {
 		t.Fatalf("expected ErrPlanBudget, got %v", err)
 	}
 }
+
+func TestPlanInventoryWalksDirectoryRootsConcreteFilesAndFailClosedSymlinks(t *testing.T) {
+	base := t.TempDir()
+	mkdir700(t, base)
+	gemini := filepath.Join(base, ".gemini")
+	cfg := filepath.Join(gemini, "config")
+	repoDir := filepath.Join(base, "repo")
+	for _, d := range []string{
+		gemini, cfg,
+		filepath.Join(cfg, "rules"),
+		filepath.Join(cfg, "rules", "nested"),
+		filepath.Join(cfg, "rules", ".hidden"),
+		filepath.Join(cfg, "rules", "node_modules"),
+		filepath.Join(cfg, "skills", "global-skill"),
+		repoDir,
+		filepath.Join(repoDir, ".agents", "skills", "my-skill"),
+		filepath.Join(repoDir, ".agents", "rules"),
+		filepath.Join(repoDir, "manifest-skills", "deep", "sub-skill"),
+		filepath.Join(repoDir, "manifest-skills", "disabled-plugin", "skills", "blocked"),
+	} {
+		mkdir700(t, d)
+	}
+
+	globalRule := filepath.Join(cfg, "rules", "custom.md")
+	nestedRule := filepath.Join(cfg, "rules", "nested", "extra.md")
+	hiddenRule := filepath.Join(cfg, "rules", ".hidden", "skip.md")
+	globalSkill := filepath.Join(cfg, "skills", "global-skill", "SKILL.md")
+	repoSkill := filepath.Join(repoDir, ".agents", "skills", "my-skill", "SKILL.md")
+	repoRule := filepath.Join(repoDir, ".agents", "rules", "repo-rule.md")
+	manifestSkill := filepath.Join(repoDir, "manifest-skills", "deep", "sub-skill", "SKILL.md")
+	blockedSkill := filepath.Join(repoDir, "manifest-skills", "disabled-plugin", "skills", "blocked", "SKILL.md")
+
+	write600(t, globalRule, []byte("# Global custom rule\n"))
+	write600(t, nestedRule, []byte("# Nested rule\n"))
+	write600(t, hiddenRule, []byte("# Hidden rule must be skipped\n"))
+	write600(t, globalSkill, []byte("---\nname: global-skill\ndescription: global\n---\n"))
+	write600(t, repoSkill, []byte("---\nname: my-skill\ndescription: repo\n---\n"))
+	write600(t, repoRule, []byte("# Repo rule\n"))
+	write600(t, manifestSkill, []byte("---\nname: sub-skill\ndescription: manifest\n---\n"))
+	write600(t, filepath.Join(repoDir, "manifest-skills", "disabled-plugin", "plugin.json"), []byte(`{"disabled":true}`))
+	write600(t, blockedSkill, []byte("---\nname: blocked\ndescription: blocked\n---\n"))
+	write600(t, filepath.Join(repoDir, ".agents", "skills.json"), []byte(`{"entries":[{"path":"manifest-skills"}]}`))
+
+	// Symlink inside skipped node_modules must NOT trip fail-closed.
+	if err := os.Symlink(globalRule, filepath.Join(cfg, "rules", "node_modules", "ignored-link.md")); err != nil {
+		t.Fatalf("symlink node_modules: %v", err)
+	}
+
+	a := New()
+	defer a.Close()
+
+	plan, err := a.PlanInventory(context.Background(), adapter.InventoryPlanReq{
+		HostKind:      adapter.HostAgy,
+		HostConfigDir: cfg,
+		WorktreeRoot:  repoDir,
+		Cwd:           repoDir,
+	}, &adapter.PlanBudget{MaxItems: 2048, MaxBytes: 2 * 1024 * 1024, Deadline: time.Now().Add(5 * time.Second)})
+	if err != nil {
+		t.Fatalf("PlanInventory: %v", err)
+	}
+	if !plan.SelectionsObserved {
+		t.Fatal("expected SelectionsObserved == true")
+	}
+
+	gotAssets := make(map[string]adapter.PlannedAsset)
+	for _, asset := range plan.Assets {
+		if asset.RelPath == "." || asset.RelPath == "" {
+			t.Fatalf("PlanInventory emitted directory placeholder asset: %+v", asset)
+		}
+		gotAssets[filepath.Join(asset.RootDir, asset.RelPath)] = asset
+	}
+
+	wantConcrete := map[string]struct {
+		kind  adapter.AssetKind
+		scope string
+	}{
+		globalRule:    {kind: adapter.AssetKindRule, scope: "global"},
+		nestedRule:    {kind: adapter.AssetKindRule, scope: "global"},
+		globalSkill:   {kind: adapter.AssetKindSkill, scope: "global"},
+		repoSkill:     {kind: adapter.AssetKindSkill, scope: "repository"},
+		repoRule:      {kind: adapter.AssetKindRule, scope: "repository"},
+		manifestSkill: {kind: adapter.AssetKindSkill, scope: "repository"},
+	}
+	for absPath, want := range wantConcrete {
+		got, ok := gotAssets[absPath]
+		if !ok {
+			t.Fatalf("missing concrete asset %s; got=%v", absPath, gotAssets)
+		}
+		if got.Kind != want.kind || got.Scope != want.scope || got.Optional {
+			t.Fatalf("asset %s = %+v, want kind=%s scope=%s optional=false", absPath, got, want.kind, want.scope)
+		}
+	}
+	for _, excluded := range []string{hiddenRule, blockedSkill} {
+		if _, found := gotAssets[excluded]; found {
+			t.Fatalf("excluded asset %s must not be emitted", excluded)
+		}
+	}
+
+	// Symlinked rule file fails closed (SelectionsObserved = false) and is not emitted.
+	outside := filepath.Join(base, "outside.md")
+	write600(t, outside, []byte("# Outside\n"))
+	symRule := filepath.Join(cfg, "rules", "link.md")
+	if err := os.Symlink(outside, symRule); err != nil {
+		t.Fatalf("symlink rule: %v", err)
+	}
+	symPlan, err := a.PlanInventory(context.Background(), adapter.InventoryPlanReq{
+		HostKind:      adapter.HostAgy,
+		HostConfigDir: cfg,
+		WorktreeRoot:  repoDir,
+		Cwd:           repoDir,
+	}, &adapter.PlanBudget{MaxItems: 2048, MaxBytes: 2 * 1024 * 1024, Deadline: time.Now().Add(5 * time.Second)})
+	if err != nil {
+		t.Fatalf("PlanInventory with symlink rule: %v", err)
+	}
+	if symPlan.SelectionsObserved {
+		t.Fatal("expected symlinked rule to force SelectionsObserved = false")
+	}
+	for _, asset := range symPlan.Assets {
+		if filepath.Join(asset.RootDir, asset.RelPath) == symRule {
+			t.Fatalf("symlinked rule %s must not be emitted", symRule)
+		}
+	}
+}

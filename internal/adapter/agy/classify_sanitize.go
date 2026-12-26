@@ -909,11 +909,11 @@ func insertBoundedToolCalls(out map[string]any, outLen *int, calls [][]byte, max
 			sep = 1
 		}
 		fitLen := -1
-		if encoded, err := marshalCompactNoEscape(entry); err == nil && used+sep+len(encoded) <= maxTotalBytes {
+		if encoded, err := jsonscan.MarshalCompactNoEscape(entry); err == nil && used+sep+len(encoded) <= maxTotalBytes {
 			fitLen = len(encoded)
 		} else if _, hadArgs := entry["args"]; hadArgs {
 			delete(entry, "args")
-			if encoded, err := marshalCompactNoEscape(entry); err == nil && used+sep+len(encoded) <= maxTotalBytes {
+			if encoded, err := jsonscan.MarshalCompactNoEscape(entry); err == nil && used+sep+len(encoded) <= maxTotalBytes {
 				fitLen = len(encoded)
 			}
 		}
@@ -927,8 +927,4 @@ func insertBoundedToolCalls(out map[string]any, outLen *int, calls [][]byte, max
 		out["tool_calls"] = entries
 		*outLen = used
 	}
-}
-
-func marshalCompactNoEscape(v any) ([]byte, error) {
-	return jsonscan.MarshalCompactNoEscape(v)
 }

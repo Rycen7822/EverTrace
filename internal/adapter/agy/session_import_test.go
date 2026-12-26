@@ -8,8 +8,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"evertrace/internal/adapter"
+	"evertrace/internal/hostwire/jsonscan"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
 )
@@ -489,6 +491,72 @@ func TestSanitizeForSurfaceCompactionRedactionAndAdversarialJSON(t *testing.T) {
 	var tagMap map[string]any
 	if !changed || json.Unmarshal(sanTags, &tagMap) != nil || tagMap["content"] != "Hi" {
 		t.Fatalf("escaped tags USER_INPUT failed: changed=%v %s", changed, sanTags)
+	}
+
+	// 6. Tight-budget 128B reproducer & tool_calls[].name UTF-8 / [REDACTED]-straddle vectors (A09).
+	repro := []byte(`{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file"}],"content":"` + strings.Repeat("x", 200) + `"}`)
+	gotRepro, reproChanged := SanitizeForSurface(repro, 128)
+	if !reproChanged || gotRepro == nil || len(gotRepro) > 128 {
+		t.Fatalf("tight-budget 128B reproducer failed: changed=%v len=%d (%q)", reproChanged, len(gotRepro), gotRepro)
+	}
+	if !json.Valid(gotRepro) || !utf8.Valid(gotRepro) {
+		t.Fatalf("tight-budget 128B reproducer produced invalid JSON/UTF-8: %q", gotRepro)
+	}
+	var parsedRepro struct {
+		Type      string `json:"type"`
+		ToolCalls []struct {
+			Name string `json:"name"`
+		} `json:"tool_calls"`
+	}
+	if err := json.Unmarshal(gotRepro, &parsedRepro); err != nil {
+		t.Fatalf("unmarshal compacted reproducer: %v", err)
+	}
+	if parsedRepro.Type != "PLANNER_RESPONSE" || len(parsedRepro.ToolCalls) != 1 || parsedRepro.ToolCalls[0].Name != "read_file" {
+		t.Fatalf("unexpected compacted reproducer payload: %+v (%s)", parsedRepro, gotRepro)
+	}
+
+	toolNameCases := []struct {
+		name     string
+		toolName string
+		wantName string
+	}{
+		{name: "len_1", toolName: "x", wantName: "x"},
+		{name: "len_127", toolName: strings.Repeat("a", 127), wantName: strings.Repeat("a", 127)},
+		{name: "len_128", toolName: strings.Repeat("a", 128), wantName: strings.Repeat("a", 128)},
+		{name: "len_129", toolName: strings.Repeat("a", 129), wantName: strings.Repeat("a", 128)},
+		{name: "utf8_cjk_straddle_128", toolName: strings.Repeat("a", 127) + "界z", wantName: strings.Repeat("a", 127)},
+		{name: "utf8_emoji_straddle_128", toolName: strings.Repeat("a", 126) + "😀z", wantName: strings.Repeat("a", 126)},
+		{name: "redacted_straddle_128", toolName: strings.Repeat("a", 124) + "[REDACTED]z", wantName: strings.Repeat("a", 124)},
+	}
+	for _, tc := range toolNameCases {
+		t.Run("tool_name/"+tc.name, func(t *testing.T) {
+			raw, err := jsonscan.MarshalCompactNoEscape(map[string]any{
+				"type":       "PLANNER_RESPONSE",
+				"tool_calls": []map[string]any{{"name": tc.toolName}},
+				"content":    strings.Repeat("c", 600),
+			})
+			if err != nil {
+				t.Fatalf("marshal test input: %v", err)
+			}
+			compacted, compChanged := SanitizeForSurface(raw, 384)
+			if !compChanged || compacted == nil || len(compacted) > 384 {
+				t.Fatalf("compaction failed: changed=%v len=%d", compChanged, len(compacted))
+			}
+			if !json.Valid(compacted) || !utf8.Valid(compacted) {
+				t.Fatalf("invalid compacted output: %q", compacted)
+			}
+			var out struct {
+				ToolCalls []struct {
+					Name string `json:"name"`
+				} `json:"tool_calls"`
+			}
+			if err := json.Unmarshal(compacted, &out); err != nil {
+				t.Fatalf("unmarshal compacted output: %v", err)
+			}
+			if len(out.ToolCalls) != 1 || out.ToolCalls[0].Name != tc.wantName {
+				t.Fatalf("got tool_calls=%+v, want single name %q", out.ToolCalls, tc.wantName)
+			}
+		})
 	}
 }
 

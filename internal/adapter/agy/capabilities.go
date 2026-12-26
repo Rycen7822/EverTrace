@@ -1,12 +1,9 @@
 package agy
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,9 +12,6 @@ import (
 	"evertrace/internal/adapter"
 	"evertrace/internal/hostwire/codex"
 	"evertrace/internal/hostwire/semver"
-	"evertrace/internal/security"
-
-	"golang.org/x/sys/unix"
 )
 
 const (
@@ -80,12 +74,12 @@ func ProbeAgyHost(ctx context.Context, exe, configDir string) (AgyHostProbe, err
 		defer cancel()
 	}
 
-	canonical, err := validateHostExecutable(exe)
+	canonical, err := adapter.ValidateHostExecutable(exe)
 	if err != nil {
 		return AgyHostProbe{}, err
 	}
 	if configDir != "" {
-		if err := validateOptionalUserDir(configDir); err != nil {
+		if err := adapter.ValidateOptionalUserDir(configDir); err != nil {
 			return AgyHostProbe{}, err
 		}
 	}
@@ -296,115 +290,6 @@ func mapSafeErrToInstallErr(err error) error {
 	}
 }
 
-func validateOptionalUserDir(dir string) error {
-	norm, ok := codex.NormalizeLexicalAbsolute(dir)
-	if !ok {
-		return adapter.ErrInstallInvalidType
-	}
-	uid := currentUID()
-	cur := norm
-	for {
-		st, err := lstatNoFollow(cur)
-		if err == nil {
-			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-				return adapter.ErrInstallInvalidType
-			}
-			if cur == norm && (st.Uid != uid || st.Mode&0o022 != 0) {
-				return adapter.ErrInstallInvalidPermissions
-			}
-		} else if !errors.Is(err, errSafeNotFound) {
-			return adapter.ErrInstallIO
-		}
-		if cur == "/" {
-			return nil
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return nil
-		}
-		cur = parent
-	}
-}
-
-func packageMetadata(path string) (security.FileIdentity, error) {
-	norm, ok := codex.NormalizeLexicalAbsolute(path)
-	if !ok {
-		return security.FileIdentity{}, adapter.ErrInstallInvalidType
-	}
-	parent := filepath.Dir(norm)
-	if parent == "" || parent == norm {
-		return security.FileIdentity{}, adapter.ErrInstallInvalidType
-	}
-	realAnc, err := ancestorsAreRealDirs(parent, false)
-	if err != nil {
-		return security.FileIdentity{}, adapter.ErrInstallIO
-	}
-	if !realAnc {
-		return security.FileIdentity{}, adapter.ErrInstallInvalidType
-	}
-	uid := currentUID()
-	allowed := []uint32{0, uid}
-
-	st, err := lstatNoFollow(norm)
-	if err != nil {
-		return security.FileIdentity{}, mapSafeErrToInstallErr(err)
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG ||
-		!uidAllowed(st.Uid, allowed) ||
-		st.Mode&0o022 != 0 ||
-		st.Mode&0o111 == 0 {
-		return security.FileIdentity{}, adapter.ErrInstallInvalidType
-	}
-	if _, err := safeCheckDir(parent, allowed); err != nil {
-		return security.FileIdentity{}, mapSafeErrToInstallErr(err)
-	}
-	return security.FileIdentityFromStat(&st), nil
-}
-
-func validateHostExecutable(path string) (string, error) {
-	norm, ok := codex.NormalizeLexicalAbsolute(path)
-	if !ok {
-		return "", adapter.ErrInstallInvalidType
-	}
-	parent := filepath.Dir(norm)
-	if parent == "" || parent == norm {
-		return "", adapter.ErrInstallInvalidType
-	}
-	realAnc, err := ancestorsAreRealDirs(parent, false)
-	if err != nil {
-		return "", adapter.ErrInstallIO
-	}
-	if !realAnc {
-		return "", adapter.ErrInstallInvalidType
-	}
-	uid := currentUID()
-	allowed := []uint32{0, uid}
-	if _, err := safeCheckDir(parent, allowed); err != nil {
-		return "", mapSafeErrToInstallErr(err)
-	}
-	st, err := lstatNoFollow(norm)
-	if err != nil {
-		return "", mapSafeErrToInstallErr(err)
-	}
-	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-		if !uidAllowed(st.Uid, allowed) {
-			return "", adapter.ErrInstallInvalidPermissions
-		}
-		canonical, err := filepath.EvalSymlinks(norm)
-		if err != nil {
-			return "", adapter.ErrInstallIO
-		}
-		if _, err := packageMetadata(canonical); err != nil {
-			return "", err
-		}
-		return canonical, nil
-	}
-	if _, err := packageMetadata(norm); err != nil {
-		return "", err
-	}
-	return norm, nil
-}
-
 func isLanguageServerName(path string) bool {
 	return filepath.Base(path) == "language_server"
 }
@@ -448,44 +333,12 @@ func hasLanguageServerHelpMarker(output string) bool {
 		(strings.Contains(output, "antigravity") || strings.Contains(output, "GeminiDir"))
 }
 
-type limitedWriter struct {
-	buf      bytes.Buffer
-	limit    int
-	overflow bool
-}
-
-func (w *limitedWriter) Write(p []byte) (int, error) {
-	rem := w.limit - w.buf.Len()
-	if rem > 0 {
-		n := min(len(p), rem)
-		_, _ = w.buf.Write(p[:n])
-	}
-	if len(p) > rem {
-		w.overflow = true
-	}
-	// Always consume without blocking the child pipe so Wait completes cleanly.
-	return len(p), nil
-}
-
 func boundedCommand(ctx context.Context, exe string, args []string, maxBytes int, combineStderr bool) (int, string, error) {
-	cmd := exec.CommandContext(ctx, exe, args...)
-	out := &limitedWriter{limit: maxBytes}
-	cmd.Stdout = out
-	if combineStderr {
-		cmd.Stderr = out
-	} else {
-		cmd.Stderr = io.Discard
-	}
-	err := cmd.Run()
-	if ctx.Err() != nil {
-		return -1, "", adapter.ErrInstallIO
-	}
-	if err != nil {
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			return exitErr.ExitCode(), out.buf.String(), nil
-		}
-		return -1, "", adapter.ErrInstallIO
-	}
-	return 0, out.buf.String(), nil
+	return adapter.RunBoundedProbeCommand(ctx, exe, args, adapter.ProbeCommandOpts{
+		Timeout:        defaultProbeTimeout,
+		MaxBytes:       maxBytes,
+		CombineStderr:  combineStderr,
+		FailOnOverflow: false,
+		TimeoutErr:     adapter.ErrInstallIO,
+	})
 }

@@ -217,7 +217,9 @@ func parseAgySettingsJSON(raw []byte) ([]string, error) {
 	return roots, nil
 }
 
-func parseAgyProjectJSON(raw []byte) ([]string, error) {
+// ParseAgyProjectJSON parses local workspace paths from a bounded AGY
+// `config/projects/<id>.json` payload (`folderUri` / `gitFolder.folderUri`).
+func ParseAgyProjectJSON(raw []byte) ([]string, error) {
 	body, err := prepareTrustJSONBytes(raw, maxHostTrustJSONBytes)
 	if err != nil {
 		return nil, err
@@ -437,7 +439,7 @@ func ReadAgyTrustStore(ctx context.Context, cliDir, configDir string) (*AgyTrust
 			return addParsed(settingsPath, false, parseAgySettingsJSON)
 		},
 		onProjectFile: func(_, fullPath string) error {
-			return addParsed(fullPath, true, parseAgyProjectJSON)
+			return addParsed(fullPath, true, ParseAgyProjectJSON)
 		},
 	})
 	if err != nil {

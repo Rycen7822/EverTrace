@@ -129,37 +129,29 @@ func (a *Adapter) PlanInventory(
 		configDir = filepath.Join(gemini, "config")
 	}
 
-	b := planBudgetState{
-		remainingItems: 8192,
-		remainingBytes: 32 * 1024 * 1024,
-	}
-	if budget != nil {
-		if budget.MaxItems > 0 {
-			b.remainingItems = budget.MaxItems
-		}
-		if budget.MaxBytes > 0 {
-			b.remainingBytes = budget.MaxBytes
-		}
-		b.deadline = budget.Deadline
-	}
-
-	detailed, err := buildFiniteAssetPlan(ctx, configDir, req.WorktreeRoot, req.Cwd, &b)
+	hasItemCap := budget != nil && budget.MaxItems > 0
+	hasByteCap := budget != nil && budget.MaxBytes > 0
+	detailed, err := BuildFiniteAssetPlan(ctx, configDir, req.WorktreeRoot, req.Cwd, budget)
 	if err != nil {
 		return adapter.FiniteAssetPlan{}, err
 	}
 	if req.DynamicCLIFlag {
 		detailed.SelectionsObserved = false
 	}
-	if budget != nil {
-		if budget.MaxItems > 0 {
-			budget.MaxItems = b.remainingItems
-		}
-		if budget.MaxBytes > 0 {
-			budget.MaxBytes = b.remainingBytes
-		}
-	}
 
-	return projectToAdapterPlan(detailed, req.WorktreeRoot), nil
+	b := initPlanBudget(budget)
+	if hasItemCap {
+		b.remainingItems = budget.MaxItems
+	}
+	if hasByteCap {
+		b.remainingBytes = budget.MaxBytes
+	}
+	plan, err := projectToAdapterPlan(ctx, detailed, req.WorktreeRoot, &b)
+	if err != nil {
+		return adapter.FiniteAssetPlan{}, err
+	}
+	writeBackPlanBudget(budget, b)
+	return plan, nil
 }
 
 // BuildFiniteAssetPlan runs the full bounded AGY customization planner and
@@ -170,6 +162,16 @@ func BuildFiniteAssetPlan(
 	configDir, worktreeRoot, cwd string,
 	budget *adapter.PlanBudget,
 ) (DetailedAssetPlan, error) {
+	b := initPlanBudget(budget)
+	detailed, err := buildFiniteAssetPlan(ctx, configDir, worktreeRoot, cwd, &b)
+	if err != nil {
+		return DetailedAssetPlan{}, err
+	}
+	writeBackPlanBudget(budget, b)
+	return detailed, nil
+}
+
+func initPlanBudget(budget *adapter.PlanBudget) planBudgetState {
 	b := planBudgetState{
 		remainingItems: 8192,
 		remainingBytes: 32 * 1024 * 1024,
@@ -183,38 +185,77 @@ func BuildFiniteAssetPlan(
 		}
 		b.deadline = budget.Deadline
 	}
-	detailed, err := buildFiniteAssetPlan(ctx, configDir, worktreeRoot, cwd, &b)
-	if err != nil {
-		return DetailedAssetPlan{}, err
-	}
-	if budget != nil {
-		if budget.MaxItems > 0 {
-			budget.MaxItems = b.remainingItems
-		}
-		if budget.MaxBytes > 0 {
-			budget.MaxBytes = b.remainingBytes
-		}
-	}
-	return detailed, nil
+	return b
 }
 
-func projectToAdapterPlan(d DetailedAssetPlan, worktreeRoot string) adapter.FiniteAssetPlan {
+func writeBackPlanBudget(budget *adapter.PlanBudget, b planBudgetState) {
+	if budget == nil {
+		return
+	}
+	if budget.MaxItems > 0 {
+		budget.MaxItems = b.remainingItems
+	}
+	if budget.MaxBytes > 0 {
+		budget.MaxBytes = b.remainingBytes
+	}
+}
+
+type assetDedupKey struct {
+	kind    adapter.AssetKind
+	absPath string
+}
+
+func toAdapterScope(scope string) string {
+	if scope == "global" || strings.HasPrefix(scope, "plugin:") {
+		return "global"
+	}
+	return "repository"
+}
+
+func isExcludedPluginPath(path string, excluded []string) bool {
+	for _, ex := range excluded {
+		if path == ex || strings.HasPrefix(path, ex+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func projectToAdapterPlan(
+	ctx context.Context,
+	d DetailedAssetPlan,
+	worktreeRoot string,
+	b *planBudgetState,
+) (adapter.FiniteAssetPlan, error) {
 	plan := adapter.FiniteAssetPlan{
 		HostKind:           adapter.HostAgy,
 		SelectionsObserved: d.SelectionsObserved,
 		Assets:             make([]adapter.PlannedAsset, 0, len(d.InstructionFiles)+len(d.SkillFiles)+len(d.Roots)),
-		MarkerProofs:       make([]adapter.MarkerProofSpec, 0, len(d.InspectedFiles)+len(d.InspectedDirs)+1),
+		MarkerProofs:       make([]adapter.MarkerProofSpec, 0, len(d.InspectedFiles)+len(d.InspectedDirs)+len(d.Roots)+1),
 	}
-
-	toAdapterScope := func(scope string) string {
-		if scope == "global" || strings.HasPrefix(scope, "plugin:") {
-			return "global"
+	seenAssets := make(map[assetDedupKey]struct{}, len(d.InstructionFiles)+len(d.SkillFiles))
+	seenProofs := make(map[string]struct{}, len(d.InspectedFiles)+len(d.InspectedDirs)+len(d.Roots)+1)
+	addProof := func(path string, devInoOnly bool) {
+		if _, dup := seenProofs[path]; dup {
+			return
 		}
-		return "repository"
+		seenProofs[path] = struct{}{}
+		plan.MarkerProofs = append(plan.MarkerProofs, adapter.MarkerProofSpec{
+			Path:       path,
+			DevInoOnly: devInoOnly,
+		})
+	}
+	addAsset := func(asset adapter.PlannedAsset) {
+		key := assetDedupKey{kind: asset.Kind, absPath: filepath.Join(asset.RootDir, asset.RelPath)}
+		if _, dup := seenAssets[key]; dup {
+			return
+		}
+		seenAssets[key] = struct{}{}
+		plan.Assets = append(plan.Assets, asset)
 	}
 
 	for _, f := range d.InstructionFiles {
-		plan.Assets = append(plan.Assets, adapter.PlannedAsset{
+		addAsset(adapter.PlannedAsset{
 			Kind:     adapter.AssetKindContextDoc,
 			RootDir:  filepath.Dir(f.Path),
 			RelPath:  filepath.Base(f.Path),
@@ -223,7 +264,7 @@ func projectToAdapterPlan(d DetailedAssetPlan, worktreeRoot string) adapter.Fini
 		})
 	}
 	for _, f := range d.SkillFiles {
-		plan.Assets = append(plan.Assets, adapter.PlannedAsset{
+		addAsset(adapter.PlannedAsset{
 			Kind:     adapter.AssetKindSkill,
 			RootDir:  filepath.Dir(f.Path),
 			RelPath:  filepath.Base(f.Path),
@@ -231,30 +272,216 @@ func projectToAdapterPlan(d DetailedAssetPlan, worktreeRoot string) adapter.Fini
 			Optional: false,
 		})
 	}
-	for _, r := range d.Roots {
-		plan.Assets = append(plan.Assets, adapter.PlannedAsset{
-			Kind:     r.AssetKind,
-			RootDir:  r.Root,
-			RelPath:  ".",
-			Scope:    toAdapterScope(r.Scope),
-			Optional: true,
-		})
+
+	allowedUIDs := []uint32{currentUID()}
+	walkCtx := ctx
+	if walkCtx == nil {
+		walkCtx = context.Background()
 	}
+	var cancel context.CancelFunc
+	if !b.deadline.IsZero() {
+		walkCtx, cancel = context.WithDeadline(walkCtx, b.deadline)
+		defer cancel()
+	}
+
+	for _, r := range d.Roots {
+		if err := b.checkTime(walkCtx); err != nil {
+			return adapter.FiniteAssetPlan{}, err
+		}
+		if isExcludedPluginPath(r.Root, d.ExcludedPluginDirs) {
+			continue
+		}
+		if _, err := safeCheckDir(r.Root, allowedUIDs); err != nil {
+			if errors.Is(err, errSafeNotFound) {
+				addProof(r.Root, false)
+			} else {
+				plan.SelectionsObserved = false
+			}
+			continue
+		}
+		addProof(r.Root, false)
+
+		root, err := security.OpenExternalSource(r.Root)
+		if err != nil {
+			plan.SelectionsObserved = false
+			continue
+		}
+		walkErr := walkRootAssets(walkCtx, root, r, d, b, &plan, addAsset)
+		_ = root.Close()
+		if walkErr != nil {
+			return adapter.FiniteAssetPlan{}, walkErr
+		}
+	}
+
 	if worktreeRoot != "" {
 		if normWT, ok := codex.NormalizeLexicalAbsolute(worktreeRoot); ok {
-			plan.MarkerProofs = append(plan.MarkerProofs, adapter.MarkerProofSpec{
-				Path:       filepath.Join(normWT, ".git"),
-				DevInoOnly: true,
-			})
+			addProof(filepath.Join(normWT, ".git"), true)
 		}
 	}
 	for _, f := range d.InspectedFiles {
-		plan.MarkerProofs = append(plan.MarkerProofs, adapter.MarkerProofSpec{Path: f.Path})
+		addProof(f.Path, false)
 	}
 	for _, dir := range d.InspectedDirs {
-		plan.MarkerProofs = append(plan.MarkerProofs, adapter.MarkerProofSpec{Path: dir.Path})
+		addProof(dir.Path, false)
 	}
-	return plan
+	return plan, nil
+}
+
+func walkRootAssets(
+	ctx context.Context,
+	root *security.ConfinedRoot,
+	r AssetRootDescriptor,
+	d DetailedAssetPlan,
+	b *planBudgetState,
+	plan *adapter.FiniteAssetPlan,
+	addAsset func(adapter.PlannedAsset),
+) error {
+	effectiveScope := func(absDir string) string {
+		scope := r.Scope
+		if r.ResourceKind == ResourceManifestSkills && len(d.PluginDirScopes) > 0 {
+			for cur := absDir; ; {
+				if pid, ok := d.PluginDirScopes[cur]; ok {
+					scope = "plugin:" + pid
+					break
+				}
+				if cur == r.Root || cur == "/" {
+					break
+				}
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					break
+				}
+				cur = parent
+			}
+		}
+		return toAdapterScope(scope)
+	}
+
+	include := func(name string) bool { return !IsSkippedScanEntryName(name) }
+	type walkFrame struct {
+		rel   string
+		depth int
+	}
+	stack := []walkFrame{{rel: "", depth: 0}}
+
+	for len(stack) > 0 {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		var childDirs []string
+		after := ""
+		for {
+			if err := b.checkTime(ctx); err != nil {
+				return err
+			}
+			winLimit := min(256, max(1, b.remainingItems))
+			entries, hasMore, err := root.ListDirectoryWindow(ctx, cur.rel, after, winLimit, include)
+			if err != nil {
+				if errors.Is(err, security.ErrDeadline) {
+					return ErrPlanBudget
+				}
+				plan.SelectionsObserved = false
+				return nil
+			}
+			for _, e := range entries {
+				if err := b.consumeItem(ctx); err != nil {
+					return err
+				}
+				childRel := e.Name
+				if cur.rel != "" {
+					childRel = cur.rel + "/" + e.Name
+				}
+				childAbs := filepath.Join(r.Root, childRel)
+				if isExcludedPluginPath(childAbs, d.ExcludedPluginDirs) {
+					continue
+				}
+				if !utf8.ValidString(e.Name) || e.Type == security.EntryUnsupported {
+					plan.SelectionsObserved = false
+					continue
+				}
+				switch r.ResourceKind {
+				case ResourceRules:
+					switch e.Type {
+					case security.EntryFile:
+						if err := b.consumeBytes(e.Identity.Size); err != nil {
+							return err
+						}
+						addAsset(adapter.PlannedAsset{
+							Kind:     adapter.AssetKindRule,
+							RootDir:  r.Root,
+							RelPath:  childRel,
+							Scope:    effectiveScope(filepath.Dir(childAbs)),
+							Optional: false,
+						})
+					case security.EntryDirectory:
+						if cur.depth >= maxSkillSubtreeDepth {
+							return ErrPlanBudget
+						}
+						childDirs = append(childDirs, childRel)
+					}
+				case ResourceSkills:
+					if e.Type != security.EntryDirectory {
+						continue
+					}
+					if err := b.consumeItem(ctx); err != nil {
+						return err
+					}
+					skillRel := childRel + "/SKILL.md"
+					id, pErr := root.ProbeRegularFile(ctx, skillRel)
+					if pErr != nil {
+						if errors.Is(pErr, security.ErrDeadline) {
+							return ErrPlanBudget
+						}
+						plan.SelectionsObserved = false
+						continue
+					}
+					if id != nil {
+						if err := b.consumeBytes(id.Size); err != nil {
+							return err
+						}
+						addAsset(adapter.PlannedAsset{
+							Kind:     adapter.AssetKindSkill,
+							RootDir:  r.Root,
+							RelPath:  skillRel,
+							Scope:    effectiveScope(childAbs),
+							Optional: false,
+						})
+					}
+				case ResourceManifestSkills:
+					switch e.Type {
+					case security.EntryFile:
+						if e.Name != "SKILL.md" {
+							continue
+						}
+						if err := b.consumeBytes(e.Identity.Size); err != nil {
+							return err
+						}
+						addAsset(adapter.PlannedAsset{
+							Kind:     adapter.AssetKindSkill,
+							RootDir:  r.Root,
+							RelPath:  childRel,
+							Scope:    effectiveScope(filepath.Dir(childAbs)),
+							Optional: false,
+						})
+					case security.EntryDirectory:
+						if cur.depth >= maxSkillSubtreeDepth {
+							return ErrPlanBudget
+						}
+						childDirs = append(childDirs, childRel)
+					}
+				}
+			}
+			if !hasMore || len(entries) == 0 {
+				break
+			}
+			after = entries[len(entries)-1].Name
+		}
+
+		for i := len(childDirs) - 1; i >= 0; i-- {
+			stack = append(stack, walkFrame{rel: childDirs[i], depth: cur.depth + 1})
+		}
+	}
+	return nil
 }
 
 type planBudgetState struct {

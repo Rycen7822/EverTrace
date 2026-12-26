@@ -2,8 +2,6 @@ package agy
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -101,22 +99,15 @@ func NamespaceFromTranscript(
 
 // SessionSourceFingerprint computes the deterministic SHA-256 fingerprint over
 // full kernel stat identity `(dev:ino:size:mtimeSec:mtimeNsec:ctimeSec:ctimeNsec)`.
+// TODO(wave2b/3): remove after importer/catalog migrates to adapter.SessionSourceFingerprint.
 func SessionSourceFingerprint(id security.FileIdentity) string {
-	raw := fmt.Sprintf("%d:%d:%d:%d:%d:%d:%d",
-		id.Dev, id.Ino, id.Size,
-		id.MtimeSec, id.MtimeNsec,
-		id.CtimeSec, id.CtimeNsec,
-	)
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
+	return adapter.SessionSourceFingerprint(id)
 }
 
-// SessionSourceRevision computes the deterministic SHA-256 revision key over
-// `(dev:ino)`.
+// SessionSourceRevision computes the deterministic SHA-256 revision key over `(dev:ino)`.
+// TODO(wave2b/3): remove after importer/catalog migrates to adapter.SessionSourceRevision.
 func SessionSourceRevision(id security.FileIdentity) string {
-	raw := fmt.Sprintf("%d:%d", id.Dev, id.Ino)
-	sum := sha256.Sum256([]byte(raw))
-	return hex.EncodeToString(sum[:])
+	return adapter.SessionSourceRevision(id)
 }
 
 // RecordIdentityForRange formats the canonical byte-range record identity used

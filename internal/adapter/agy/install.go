@@ -11,11 +11,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"evertrace/internal/adapter"
 	"evertrace/internal/buildinfo"
-	"evertrace/internal/hostwire"
 	"evertrace/internal/hostwire/codex"
 )
 
@@ -231,7 +229,7 @@ func InstalledWiringTargets(dataRoot, configPath, hostConfig string) (InstalledW
 	if err != nil {
 		return InstalledWiringDetail{}, err
 	}
-	if _, err := packageMetadata(hookExe); err != nil {
+	if _, err := adapter.ValidatePackageBinary(hookExe); err != nil {
 		return InstalledWiringDetail{}, err
 	}
 	if err := validateManagedRuleBytes(rulesBytes); err != nil {
@@ -501,7 +499,7 @@ func ExecuteInstall(
 	if err != nil {
 		return nil, err
 	}
-	return applyInstallPlan(plan, postPublish, nil)
+	return adapter.ApplyInstallPlan(plan, postPublish)
 }
 
 // ExecuteUninstall performs full transactional 4-file AGY plugin removal via
@@ -521,46 +519,12 @@ func ExecuteUninstall(
 	if err != nil {
 		return nil, err
 	}
-	cleanup := func() {
-		_ = os.Remove(layout.rulesDir)
-		_ = os.Remove(layout.pluginDir)
-	}
-	return applyInstallPlan(plan, postPublish, cleanup)
-}
-
-func applyInstallPlan(
-	plan *adapter.InstallPlan,
-	postPublish func() error,
-	onSuccess func(),
-) (*adapter.TxResult, error) {
-	tx := adapter.NewTx()
-	defer tx.Close()
-
-	for _, pf := range plan.Files {
-		var (
-			f   *adapter.InstallFile
-			err error
-		)
-		if pf.Delete {
-			f, err = tx.StageDelete(pf.Path)
-		} else {
-			f, err = tx.Stage(pf.Path, pf.Content)
-		}
-		if err != nil {
-			return nil, err
-		}
-		if pf.Mode != 0 {
-			f.SetMode(pf.Mode)
-		}
-	}
-
-	res, err := tx.Commit(postPublish)
+	res, err := adapter.ApplyInstallPlan(plan, postPublish)
 	if err != nil {
 		return nil, err
 	}
-	if onSuccess != nil {
-		onSuccess()
-	}
+	_ = os.Remove(layout.rulesDir)
+	_ = os.Remove(layout.pluginDir)
 	return res, nil
 }
 
@@ -616,7 +580,7 @@ func renderPluginJSON() ([]byte, error) {
 		Description:      pluginDescription,
 		SuggestedPrompts: pluginSuggestedPrompts,
 	}
-	return renderPrettyJSON(payload)
+	return adapter.MarshalPrettyJSON(payload)
 }
 
 func renderMCPConfigJSON(paths adapter.ManagedInstallPaths, hostConfig string) ([]byte, error) {
@@ -626,11 +590,9 @@ func renderMCPConfigJSON(paths adapter.ManagedInstallPaths, hostConfig string) (
 		!validLexAbs(hostConfig) {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	args := []string{
-		"--config", paths.ConfigPath,
-		"--mcp",
-		"--host-executable", paths.HostExecutable,
-		"--host-config", hostConfig,
+	args, err := adapter.FormatMCPLocatorArgs(paths.ConfigPath, paths.HostExecutable, hostConfig)
+	if err != nil {
+		return nil, err
 	}
 	payload := map[string]any{
 		"mcpServers": map[string]any{
@@ -640,7 +602,7 @@ func renderMCPConfigJSON(paths adapter.ManagedInstallPaths, hostConfig string) (
 			},
 		},
 	}
-	return renderPrettyJSON(payload)
+	return adapter.MarshalPrettyJSON(payload)
 }
 
 // FormatHookCommand formats `<hook_abs> --runtime-snapshot <data_root>/runtime/hook-runtime-v1.json`
@@ -649,56 +611,13 @@ func FormatHookCommand(hookExe, dataRoot string) (string, error) {
 	if !validLexAbs(hookExe) || !validLexAbs(dataRoot) {
 		return "", adapter.ErrInstallInvalidType
 	}
-	qHook, err := adapter.ShellQuotePath(hookExe)
-	if err != nil {
-		return "", err
-	}
-	snapPath := filepath.Join(dataRoot, hostwire.SnapshotRelPath)
-	qSnap, err := adapter.ShellQuotePath(snapPath)
-	if err != nil {
-		return "", err
-	}
-	return qHook + " --runtime-snapshot " + qSnap, nil
+	return adapter.FormatHookCommand(hookExe, dataRoot)
 }
 
 // ParseHookCommand validates and extracts the hook binary path from a managed
 // hook command string wired to `<dataRoot>/runtime/hook-runtime-v1.json`.
 func ParseHookCommand(command, dataRoot string) (string, error) {
-	snapPath := filepath.Join(dataRoot, hostwire.SnapshotRelPath)
-	qSnap, err := adapter.ShellQuotePath(snapPath)
-	if err != nil {
-		return "", err
-	}
-	rawSuffix := " --runtime-snapshot " + qSnap
-	quoted, ok := strings.CutSuffix(command, rawSuffix)
-	if !ok {
-		normRoot, valid := codex.NormalizeLexicalAbsolute(dataRoot)
-		if !valid {
-			return "", adapter.ErrInstallInvalidType
-		}
-		qNorm, err := adapter.ShellQuotePath(filepath.Join(normRoot, hostwire.SnapshotRelPath))
-		if err != nil {
-			return "", err
-		}
-		quoted, ok = strings.CutSuffix(command, " --runtime-snapshot "+qNorm)
-		if !ok {
-			return "", adapter.ErrInstallInvalidType
-		}
-	}
-	if !strings.HasPrefix(quoted, "'") || !strings.HasSuffix(quoted, "'") || len(quoted) < 2 {
-		return "", adapter.ErrInstallInvalidType
-	}
-	inner := quoted[1 : len(quoted)-1]
-	raw := strings.ReplaceAll(inner, `'\''`, "'")
-	norm, valid := codex.NormalizeLexicalAbsolute(raw)
-	if !valid {
-		return "", adapter.ErrInstallInvalidType
-	}
-	reQuoted, err := adapter.ShellQuotePath(raw)
-	if err != nil || reQuoted != quoted {
-		return "", adapter.ErrInstallInvalidType
-	}
-	return norm, nil
+	return adapter.ParseHookCommand(command, dataRoot)
 }
 
 func renderHooksJSON(hookExe, dataRoot string) ([]byte, error) {
@@ -721,24 +640,9 @@ func renderHooksJSON(hookExe, dataRoot string) ([]byte, error) {
 			"hooks":   []any{handler},
 		},
 	}
-	return renderPrettyJSON(map[string]any{
+	return adapter.MarshalPrettyJSON(map[string]any{
 		ManagedHookKey: group,
 	})
-}
-
-func renderPrettyJSON(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(v); err != nil {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	out := buf.Bytes()
-	if int64(len(out)) > adapter.MaxInstallFileBytes {
-		return nil, adapter.ErrInstallResourceExhausted
-	}
-	return out, nil
 }
 
 func unmarshalStrictSingle(raw []byte, dst any) error {
@@ -802,36 +706,30 @@ func parseManagedMCPConfig(raw []byte, expectedConfig, expectedHostConfig string
 		return "", "", adapter.ErrInstallInvalidType
 	}
 	entry, ok := parsed.MCPServers[MCPServerKey]
-	if !ok || entry.Command == nil || len(entry.Args) != 7 {
+	if !ok || entry.Command == nil {
 		return "", "", adapter.ErrInstallInvalidType
 	}
 	cmdNorm, ok := codex.NormalizeLexicalAbsolute(*entry.Command)
 	if !ok {
 		return "", "", adapter.ErrInstallInvalidType
 	}
-	if entry.Args[0] != "--config" ||
-		entry.Args[2] != "--mcp" ||
-		entry.Args[3] != "--host-executable" ||
-		entry.Args[5] != "--host-config" {
-		return "", "", adapter.ErrInstallInvalidType
-	}
-	cfgNorm, ok1 := codex.NormalizeLexicalAbsolute(entry.Args[1])
-	exeNorm, ok2 := codex.NormalizeLexicalAbsolute(entry.Args[4])
-	hostCfgNorm, ok3 := codex.NormalizeLexicalAbsolute(entry.Args[6])
-	if !ok1 || !ok2 || !ok3 {
-		return "", "", adapter.ErrInstallInvalidType
-	}
+	expCfgNorm := ""
 	if expectedConfig != "" {
-		expCfgNorm, ok := codex.NormalizeLexicalAbsolute(expectedConfig)
-		if !ok || expCfgNorm != cfgNorm {
+		expCfgNorm, ok = codex.NormalizeLexicalAbsolute(expectedConfig)
+		if !ok {
 			return "", "", adapter.ErrInstallInvalidType
 		}
 	}
+	expHostNorm := ""
 	if expectedHostConfig != "" {
-		expHostNorm, ok := codex.NormalizeLexicalAbsolute(expectedHostConfig)
-		if !ok || expHostNorm != hostCfgNorm {
+		expHostNorm, ok = codex.NormalizeLexicalAbsolute(expectedHostConfig)
+		if !ok {
 			return "", "", adapter.ErrInstallInvalidType
 		}
+	}
+	_, exeNorm, _, hasHost, err := adapter.ParseMCPLocatorArgs(entry.Args, expCfgNorm, expHostNorm, false)
+	if err != nil || !hasHost {
+		return "", "", adapter.ErrInstallInvalidType
 	}
 	return cmdNorm, exeNorm, nil
 }
@@ -841,7 +739,7 @@ func verifyManagedMCPCommand(command string) error {
 	if base != "evertrace-mcp" && base != "evertrace" {
 		return adapter.ErrInstallInvalidType
 	}
-	_, err := packageMetadata(command)
+	_, err := adapter.ValidatePackageBinary(command)
 	return err
 }
 
@@ -950,7 +848,7 @@ func isVerifiedEvertraceHook(hook string) bool {
 	if filepath.Base(hook) != "evertrace-hook" {
 		return false
 	}
-	_, err := packageMetadata(hook)
+	_, err := adapter.ValidatePackageBinary(hook)
 	return err == nil
 }
 
@@ -1033,7 +931,7 @@ func resolveInstalledHostCandidates(pinned string) ([]string, error) {
 		_, err := lstatNoFollow(pinned)
 		switch {
 		case err == nil:
-			canonical, err := validateHostExecutable(pinned)
+			canonical, err := adapter.ValidateHostExecutable(pinned)
 			if err != nil {
 				return nil, err
 			}
@@ -1048,7 +946,7 @@ func resolveInstalledHostCandidates(pinned string) ([]string, error) {
 			all := ResolveManagedLanguageServers(pinned, uid)
 			candidates := make([]string, 0, len(all))
 			for _, cand := range all {
-				if canonical, err := validateHostExecutable(cand); err == nil && canonical == cand {
+				if canonical, err := adapter.ValidateHostExecutable(cand); err == nil && canonical == cand {
 					candidates = append(candidates, cand)
 				}
 			}
@@ -1060,7 +958,7 @@ func resolveInstalledHostCandidates(pinned string) ([]string, error) {
 			return nil, adapter.ErrInstallIO
 		}
 	}
-	if _, err := validateHostExecutable(pinned); err != nil {
+	if _, err := adapter.ValidateHostExecutable(pinned); err != nil {
 		return nil, err
 	}
 	return []string{pinned}, nil

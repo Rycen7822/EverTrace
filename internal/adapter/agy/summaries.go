@@ -10,11 +10,11 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 
 	"evertrace/internal/adapter"
 	hwagy "evertrace/internal/hostwire/agy"
 	"evertrace/internal/hostwire/codex"
+	"evertrace/internal/repo"
 	"evertrace/internal/security"
 	"evertrace/internal/sqliteutil"
 
@@ -62,18 +62,10 @@ func (s ConversationSummary) HasParentSession() bool {
 	return s.ParentConversationID != "" || s.NestingDepth > 0
 }
 
-type summaryPoolEntry struct {
-	dbPath string
-	pool   *sqliteutil.PooledRO
-}
-
 // SummaryPool manages a bounded LRU pool of validated read-only
 // `sqliteutil.PooledRO` handles for AGY `conversation_summaries.db` files.
 type SummaryPool struct {
-	mu      sync.Mutex
-	maxDBs  int
-	closed  bool
-	entries []*summaryPoolEntry // most-recently-used at the back
+	pools *sqliteutil.MultiPool
 }
 
 // NewSummaryPool creates a bounded summary database pool (capacity defaults to 4).
@@ -82,77 +74,16 @@ func NewSummaryPool(capacity int) *SummaryPool {
 		capacity = DefaultSummaryPoolCapacity
 	}
 	return &SummaryPool{
-		maxDBs:  capacity,
-		entries: make([]*summaryPoolEntry, 0, capacity),
+		pools: sqliteutil.NewMultiPool(capacity, summaryBusyTimeoutMs),
 	}
 }
 
 // Close closes all pooled SQLite read-only handles.
 func (p *SummaryPool) Close() error {
-	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
+	if p == nil || p.pools == nil {
 		return nil
 	}
-	p.closed = true
-	entries := p.entries
-	p.entries = nil
-	p.mu.Unlock()
-
-	var firstErr error
-	for _, e := range entries {
-		if err := e.pool.Close(); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	return firstErr
-}
-
-func (p *SummaryPool) getOrCreate(dbPath string) (*sqliteutil.PooledRO, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.closed {
-		return nil, sqliteutil.ErrPoolClosed
-	}
-	for i, e := range p.entries {
-		if e.dbPath == dbPath {
-			// Move to back (MRU).
-			if i != len(p.entries)-1 {
-				copy(p.entries[i:], p.entries[i+1:])
-				p.entries[len(p.entries)-1] = e
-			}
-			return e.pool, nil
-		}
-	}
-	pool, err := sqliteutil.OpenPooledRO(dbPath, p.maxDBs, summaryBusyTimeoutMs)
-	if err != nil {
-		return nil, err
-	}
-	if len(p.entries) >= p.maxDBs {
-		evicted := p.entries[0]
-		copy(p.entries, p.entries[1:])
-		p.entries = p.entries[:len(p.entries)-1]
-		_ = evicted.pool.Close()
-	}
-	p.entries = append(p.entries, &summaryPoolEntry{dbPath: dbPath, pool: pool})
-	return pool, nil
-}
-
-func (p *SummaryPool) evict(dbPath string) {
-	p.mu.Lock()
-	var evicted *sqliteutil.PooledRO
-	for i, e := range p.entries {
-		if e.dbPath == dbPath {
-			evicted = e.pool
-			copy(p.entries[i:], p.entries[i+1:])
-			p.entries = p.entries[:len(p.entries)-1]
-			break
-		}
-	}
-	p.mu.Unlock()
-	if evicted != nil {
-		_ = evicted.Close()
-	}
+	return p.pools.Close()
 }
 
 // SummaryDBPathForBrainRoot returns `<brain_root>/../conversation_summaries.db`.
@@ -203,7 +134,7 @@ func (p *SummaryPool) Fetch(
 	// Pre-validate DB existence and safety via sqliteutil.WALSHMStamp so missing
 	// DB cleanly returns (nil, nil) and evicts any stale handle.
 	if _, err := sqliteutil.WALSHMStamp(norm); err != nil {
-		p.evict(norm)
+		p.pools.Evict(norm)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
 		}
@@ -214,12 +145,9 @@ func (p *SummaryPool) Fetch(
 	}
 
 	runOnce := func() (map[string]ConversationSummary, error) {
-		pool, err := p.getOrCreate(norm)
+		pool, err := p.pools.Get(norm)
 		if err != nil {
-			if errors.Is(err, sqliteutil.ErrUnsafePath) {
-				return nil, ErrSummaryUnsafePath
-			}
-			return nil, fmt.Errorf("%w: %v", ErrSummaryDatabase, err)
+			return nil, err
 		}
 		var out map[string]ConversationSummary
 		err = pool.WithConn(ctx, func(conn *sqlite3.Conn) error {
@@ -233,39 +161,30 @@ func (p *SummaryPool) Fetch(
 		return out, nil
 	}
 
-	res, err := runOnce()
-	if err == nil {
-		return res, nil
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		res, err := runOnce()
+		if err == nil {
+			return res, nil
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			p.pools.Evict(norm)
+			return nil, nil
+		}
+		if errors.Is(err, sqliteutil.ErrUnsafePath) {
+			p.pools.Evict(norm)
+			return nil, ErrSummaryUnsafePath
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		lastErr = err
+		if attempt == 0 {
+			// Retry once on transient/stale SQLite DB error after evicting the pool entry.
+			p.pools.Evict(norm)
+		}
 	}
-	if errors.Is(err, os.ErrNotExist) {
-		p.evict(norm)
-		return nil, nil
-	}
-	if errors.Is(err, sqliteutil.ErrUnsafePath) {
-		p.evict(norm)
-		return nil, ErrSummaryUnsafePath
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	// Retry once on transient/stale SQLite DB error after evicting the pool entry.
-	p.evict(norm)
-	res, err = runOnce()
-	if err == nil {
-		return res, nil
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		p.evict(norm)
-		return nil, nil
-	}
-	if errors.Is(err, sqliteutil.ErrUnsafePath) {
-		p.evict(norm)
-		return nil, ErrSummaryUnsafePath
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	return nil, fmt.Errorf("%w: %v", ErrSummaryDatabase, err)
+	return nil, fmt.Errorf("%w: %v", ErrSummaryDatabase, lastErr)
 }
 
 type summaryColumns struct {
@@ -611,7 +530,7 @@ func ResolveProjectFolderURIs(geminiConfigDir, projectID string) ([]string, erro
 	if !exists {
 		return nil, nil
 	}
-	paths, err := parseProjectJSONPaths(raw)
+	paths, err := repo.ParseAgyProjectJSON(raw)
 	if err != nil {
 		return nil, ErrSummaryInvalidFormat
 	}
@@ -645,7 +564,7 @@ func ResolveSummaryWorkspacePathsCached(
 	nonEphemeral := make(map[string]struct{})
 	ephemeral := make(map[string]struct{})
 	for _, rawURI := range summary.WorkspaceURIs {
-		p, ok := DecodeFileURI(rawURI)
+		p, ok := repo.DecodeFileURI(rawURI)
 		if !ok {
 			p, ok = codex.NormalizeLexicalAbsolute(rawURI)
 		}

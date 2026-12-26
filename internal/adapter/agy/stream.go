@@ -500,7 +500,7 @@ func buildCompactFromStreamed(
 		out["created_at"] = createdAt
 	}
 
-	baseBytes, err := marshalCompactNoEscape(out)
+	baseBytes, err := jsonscan.MarshalCompactNoEscape(out)
 	if err != nil || len(baseBytes) > maxBytes {
 		return nil, false
 	}
@@ -539,7 +539,7 @@ func buildCompactFromStreamed(
 	if hasContent {
 		insertBoundedJSONString(out, &outLen, "content", contentStr, contentTruncated, maxBytes)
 	}
-	finalBytes, err := marshalCompactNoEscape(out)
+	finalBytes, err := jsonscan.MarshalCompactNoEscape(out)
 	if err != nil || len(finalBytes) > maxBytes {
 		return nil, false
 	}
@@ -995,6 +995,19 @@ func (p *streamJSONParser) readHex4() (uint16, bool, error) {
 	return v, true, nil
 }
 
+func hexNibble(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
 func (p *streamJSONParser) readToolCallsBounded(maxCalls int) (nonEmpty bool, calls [][]byte, ok bool, err error) {
 	b, done, err := p.peek()
 	if err != nil || done {
@@ -1084,7 +1097,7 @@ func (p *streamJSONParser) readSingleToolCall() ([]byte, bool, error) {
 			if hasArgs && len(argsBytes) <= 256 {
 				entry["args"] = rawBytesJSON(argsBytes)
 			}
-			raw, err := marshalCompactNoEscape(entry)
+			raw, err := jsonscan.MarshalCompactNoEscape(entry)
 			if err != nil {
 				return nil, true, nil
 			}
@@ -1152,8 +1165,8 @@ func (p *streamJSONParser) readSingleToolCall() ([]byte, bool, error) {
 }
 
 // captureOrSkipValue validates and captures a JSON value compactly into bw if
-// it fits within bw.limit; if it exceeds bw.limit, it cleanly skips the rest
-// without allocating.
+// bw != nil and it fits within bw.limit; when bw == nil or the value exceeds
+// bw.limit, it cleanly validates and skips the rest without allocating.
 func (p *streamJSONParser) captureOrSkipValue(bw *boundedBuf, depth int) (fit, ok bool, err error) {
 	if depth > maxStreamNestingDepth {
 		return false, false, nil
@@ -1164,6 +1177,10 @@ func (p *streamJSONParser) captureOrSkipValue(bw *boundedBuf, depth int) (fit, o
 	}
 	switch b {
 	case '"':
+		if bw == nil {
+			_, _, _, ok, err := p.readJSONStringTracked(0)
+			return false, ok, err
+		}
 		s, trunc, ok, err := p.readJSONString(bw.limit)
 		if err != nil || !ok {
 			return false, false, err
@@ -1174,7 +1191,7 @@ func (p *streamJSONParser) captureOrSkipValue(bw *boundedBuf, depth int) (fit, o
 		return bw.writeJSONString(s), true, nil
 	case '{':
 		_, _, _ = p.next()
-		stillFit := bw.writeByte('{')
+		stillFit := bw != nil && bw.writeByte('{')
 		expectComma := false
 		for {
 			if err := p.skipWS(); err != nil {
@@ -1207,16 +1224,16 @@ func (p *streamJSONParser) captureOrSkipValue(bw *boundedBuf, depth int) (fit, o
 					stillFit = bw.writeByte(',')
 				}
 			}
-			kLimit := 0
 			if stillFit {
-				kLimit = bw.limit
-			}
-			k, kTrunc, ok, err := p.readJSONString(kLimit)
-			if err != nil || !ok {
-				return false, false, err
-			}
-			if stillFit {
+				k, kTrunc, ok, err := p.readJSONString(bw.limit)
+				if err != nil || !ok {
+					return false, false, err
+				}
 				stillFit = !kTrunc && bw.writeJSONString(k)
+			} else {
+				if _, _, _, ok, err := p.readJSONStringTracked(0); err != nil || !ok {
+					return false, false, err
+				}
 			}
 			if err := p.skipWS(); err != nil {
 				return false, false, err
@@ -1231,23 +1248,20 @@ func (p *streamJSONParser) captureOrSkipValue(bw *boundedBuf, depth int) (fit, o
 			if err := p.skipWS(); err != nil {
 				return false, false, err
 			}
-			if stillFit {
-				vFit, ok, err := p.captureOrSkipValue(bw, depth+1)
-				if err != nil || !ok {
-					return false, false, err
-				}
-				stillFit = vFit
-			} else {
-				ok, err := p.skipValue(depth + 1)
-				if err != nil || !ok {
-					return false, false, err
-				}
+			childBuf := bw
+			if !stillFit {
+				childBuf = nil
 			}
+			vFit, ok, err := p.captureOrSkipValue(childBuf, depth+1)
+			if err != nil || !ok {
+				return false, false, err
+			}
+			stillFit = stillFit && vFit
 			expectComma = true
 		}
 	case '[':
 		_, _, _ = p.next()
-		stillFit := bw.writeByte('[')
+		stillFit := bw != nil && bw.writeByte('[')
 		expectComma := false
 		for {
 			if err := p.skipWS(); err != nil {
@@ -1280,18 +1294,15 @@ func (p *streamJSONParser) captureOrSkipValue(bw *boundedBuf, depth int) (fit, o
 					stillFit = bw.writeByte(',')
 				}
 			}
-			if stillFit {
-				vFit, ok, err := p.captureOrSkipValue(bw, depth+1)
-				if err != nil || !ok {
-					return false, false, err
-				}
-				stillFit = vFit
-			} else {
-				ok, err := p.skipValue(depth + 1)
-				if err != nil || !ok {
-					return false, false, err
-				}
+			childBuf := bw
+			if !stillFit {
+				childBuf = nil
 			}
+			vFit, ok, err := p.captureOrSkipValue(childBuf, depth+1)
+			if err != nil || !ok {
+				return false, false, err
+			}
+			stillFit = stillFit && vFit
 			expectComma = true
 		}
 	case 't':
@@ -1299,20 +1310,24 @@ func (p *streamJSONParser) captureOrSkipValue(bw *boundedBuf, depth int) (fit, o
 		if err != nil || !ok {
 			return false, false, err
 		}
-		return bw.writeBytes([]byte("true")), true, nil
+		return bw != nil && bw.writeBytes([]byte("true")), true, nil
 	case 'f':
 		ok, err := p.expectLiteral("false")
 		if err != nil || !ok {
 			return false, false, err
 		}
-		return bw.writeBytes([]byte("false")), true, nil
+		return bw != nil && bw.writeBytes([]byte("false")), true, nil
 	case 'n':
 		ok, err := p.expectLiteral("null")
 		if err != nil || !ok {
 			return false, false, err
 		}
-		return bw.writeBytes([]byte("null")), true, nil
+		return bw != nil && bw.writeBytes([]byte("null")), true, nil
 	default:
+		if bw == nil {
+			ok, err := p.scanNumber(nil, 0)
+			return false, ok, err
+		}
 		var num []byte
 		ok, err := p.scanNumber(&num, bw.limit)
 		if err != nil || !ok {
@@ -1326,105 +1341,8 @@ func (p *streamJSONParser) captureOrSkipValue(bw *boundedBuf, depth int) (fit, o
 }
 
 func (p *streamJSONParser) skipValue(depth int) (bool, error) {
-	if depth > maxStreamNestingDepth {
-		return false, nil
-	}
-	b, done, err := p.peek()
-	if err != nil || done {
-		return false, err
-	}
-	switch b {
-	case '"':
-		_, _, _, ok, err := p.readJSONStringTracked(0)
-		return ok, err
-	case '{':
-		_, _, _ = p.next()
-		expectComma := false
-		for {
-			if err := p.skipWS(); err != nil {
-				return false, err
-			}
-			nb, done, err := p.peek()
-			if err != nil || done {
-				return false, err
-			}
-			if nb == '}' {
-				_, _, _ = p.next()
-				return true, nil
-			}
-			if expectComma {
-				if nb != ',' {
-					return false, nil
-				}
-				_, _, _ = p.next()
-				if err := p.skipWS(); err != nil {
-					return false, err
-				}
-				ab, done, err := p.peek()
-				if err != nil || done || ab == '}' {
-					return false, err
-				}
-			}
-			if _, _, _, ok, err := p.readJSONStringTracked(0); err != nil || !ok {
-				return false, err
-			}
-			if err := p.skipWS(); err != nil {
-				return false, err
-			}
-			colon, done, err := p.next()
-			if err != nil || done || colon != ':' {
-				return false, err
-			}
-			if err := p.skipWS(); err != nil {
-				return false, err
-			}
-			if ok, err := p.skipValue(depth + 1); err != nil || !ok {
-				return false, err
-			}
-			expectComma = true
-		}
-	case '[':
-		_, _, _ = p.next()
-		expectComma := false
-		for {
-			if err := p.skipWS(); err != nil {
-				return false, err
-			}
-			nb, done, err := p.peek()
-			if err != nil || done {
-				return false, err
-			}
-			if nb == ']' {
-				_, _, _ = p.next()
-				return true, nil
-			}
-			if expectComma {
-				if nb != ',' {
-					return false, nil
-				}
-				_, _, _ = p.next()
-				if err := p.skipWS(); err != nil {
-					return false, err
-				}
-				ab, done, err := p.peek()
-				if err != nil || done || ab == ']' {
-					return false, err
-				}
-			}
-			if ok, err := p.skipValue(depth + 1); err != nil || !ok {
-				return false, err
-			}
-			expectComma = true
-		}
-	case 't':
-		return p.expectLiteral("true")
-	case 'f':
-		return p.expectLiteral("false")
-	case 'n':
-		return p.expectLiteral("null")
-	default:
-		return p.scanNumber(nil, 0)
-	}
+	_, ok, err := p.captureOrSkipValue(nil, depth)
+	return ok, err
 }
 
 func (p *streamJSONParser) expectLiteral(lit string) (bool, error) {
@@ -1437,22 +1355,43 @@ func (p *streamJSONParser) expectLiteral(lit string) (bool, error) {
 	return true, nil
 }
 
-func (p *streamJSONParser) scanNumber(dst *[]byte, maxCap int) (bool, error) {
-	rec := func(c byte) {
-		if dst != nil && len(*dst) < maxCap {
-			*dst = append(*dst, c)
-		} else if dst != nil {
-			*dst = (*dst)[:0]
-			maxCap = 0
-		}
+func recordNumByte(dst *[]byte, maxCap *int, c byte) {
+	if dst == nil {
+		return
 	}
+	if len(*dst) < *maxCap {
+		*dst = append(*dst, c)
+	} else {
+		*dst = (*dst)[:0]
+		*maxCap = 0
+	}
+}
+
+func (p *streamJSONParser) scanDigits(dst *[]byte, maxCap *int, required bool) (bool, error) {
+	count := 0
+	for {
+		d, done, err := p.peek()
+		if err != nil {
+			return false, err
+		}
+		if done || d < '0' || d > '9' {
+			break
+		}
+		_, _, _ = p.next()
+		recordNumByte(dst, maxCap, d)
+		count++
+	}
+	return !required || count > 0, nil
+}
+
+func (p *streamJSONParser) scanNumber(dst *[]byte, maxCap int) (bool, error) {
 	b, done, err := p.peek()
 	if err != nil || done {
 		return false, err
 	}
 	if b == '-' {
 		_, _, _ = p.next()
-		rec('-')
+		recordNumByte(dst, &maxCap, '-')
 		b, done, err = p.peek()
 		if err != nil || done {
 			return false, err
@@ -1461,20 +1400,12 @@ func (p *streamJSONParser) scanNumber(dst *[]byte, maxCap int) (bool, error) {
 	switch {
 	case b == '0':
 		_, _, _ = p.next()
-		rec('0')
+		recordNumByte(dst, &maxCap, '0')
 	case b >= '1' && b <= '9':
 		_, _, _ = p.next()
-		rec(b)
-		for {
-			nb, done, err := p.peek()
-			if err != nil {
-				return false, err
-			}
-			if done || nb < '0' || nb > '9' {
-				break
-			}
-			_, _, _ = p.next()
-			rec(nb)
+		recordNumByte(dst, &maxCap, b)
+		if ok, err := p.scanDigits(dst, &maxCap, false); err != nil || !ok {
+			return false, err
 		}
 	default:
 		return false, nil
@@ -1485,21 +1416,9 @@ func (p *streamJSONParser) scanNumber(dst *[]byte, maxCap int) (bool, error) {
 	}
 	if !done && nb == '.' {
 		_, _, _ = p.next()
-		rec('.')
-		d, done, err := p.peek()
-		if err != nil || done || d < '0' || d > '9' {
+		recordNumByte(dst, &maxCap, '.')
+		if ok, err := p.scanDigits(dst, &maxCap, true); err != nil || !ok {
 			return false, err
-		}
-		for {
-			d, done, err := p.peek()
-			if err != nil {
-				return false, err
-			}
-			if done || d < '0' || d > '9' {
-				break
-			}
-			_, _, _ = p.next()
-			rec(d)
 		}
 	}
 	nb, done, err = p.peek()
@@ -1508,29 +1427,17 @@ func (p *streamJSONParser) scanNumber(dst *[]byte, maxCap int) (bool, error) {
 	}
 	if !done && (nb == 'e' || nb == 'E') {
 		_, _, _ = p.next()
-		rec(nb)
+		recordNumByte(dst, &maxCap, nb)
 		s, done, err := p.peek()
 		if err != nil || done {
 			return false, err
 		}
 		if s == '+' || s == '-' {
 			_, _, _ = p.next()
-			rec(s)
+			recordNumByte(dst, &maxCap, s)
 		}
-		d, done, err := p.peek()
-		if err != nil || done || d < '0' || d > '9' {
+		if ok, err := p.scanDigits(dst, &maxCap, true); err != nil || !ok {
 			return false, err
-		}
-		for {
-			d, done, err := p.peek()
-			if err != nil {
-				return false, err
-			}
-			if done || d < '0' || d > '9' {
-				break
-			}
-			_, _, _ = p.next()
-			rec(d)
 		}
 	}
 	return true, nil
