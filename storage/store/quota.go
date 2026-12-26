@@ -16,17 +16,21 @@ const (
 	dailyUsageUTCDayUS        int64  = 86_400_000_000
 	dailyUsageMaxInputTokens  uint64 = 100_000
 	dailyUsageMaxOutputTokens uint64 = 8_192
-	dailyUsageKindSynthesis          = "semantic_synthesis_v1"
 
 	llmBudgetJobKindsSQL = `'semantic_synthesis_v1', 'session_episode_segmentation_v1', ` +
-		`'asset_extraction_v1', 'procedure_distillation_v1', 'deep_dream_v1'`
+		`'procedure_distillation_v1', 'deep_dream_v1'`
 )
 
-func UTCDayBoundsUS(nowUS int64) (start, end int64) {
+func UTCDay(nowUS int64) int64 {
 	day := nowUS / dailyUsageUTCDayUS
 	if nowUS%dailyUsageUTCDayUS < 0 {
 		day--
 	}
+	return day
+}
+
+func UTCDayBoundsUS(nowUS int64) (start, end int64) {
+	day := UTCDay(nowUS)
 	start = day * dailyUsageUTCDayUS
 	end = int64(math.MaxInt64)
 	if day < math.MaxInt64/dailyUsageUTCDayUS {
@@ -35,8 +39,8 @@ func UTCDayBoundsUS(nowUS int64) (start, end int64) {
 	return start, end
 }
 
-// ReadDailyLLMUsage returns reservation-inclusive UTC-day quota admission spend and whether another leased LLM job is in flight.
-// A non-empty excludeJobID omits that leased job from both the usage sum and the in-flight flag.
+// ReadDailyLLMUsage returns reservation-inclusive UTC-day quota spend (derivation_runs + leased jobs)
+// and whether another leased LLM job is in flight. A non-empty excludeJobID omits that leased job.
 func (r *ReadTx) ReadDailyLLMUsage(
 	ctx context.Context,
 	nowUS int64,
@@ -58,7 +62,6 @@ func (r *ReadTx) ReadDailyLLMUsage(
 	}
 
 	dayStart, dayEnd := UTCDayBoundsUS(nowUS)
-
 	var total model.DerivationQuotaUsage
 	if err := sqlite.ForEach(conn,
 		`SELECT usage_json FROM derivation_runs WHERE created_at_us >= ? AND created_at_us < ?`,
@@ -77,31 +80,21 @@ func (r *ReadTx) ReadDailyLLMUsage(
 
 	hasInFlightLeased := false
 	if err := sqlite.ForEach(conn, `
-		SELECT job_id, kind, state, budget_json, terminal_json, occurred_at_us
-		FROM jobs
-		WHERE model_id IS NOT NULL
-		  AND kind IN (`+llmBudgetJobKindsSQL+`)
-		  AND (state = 'leased' OR (occurred_at_us >= ? AND occurred_at_us < ?))`,
+		SELECT job_id, budget_json FROM jobs
+		WHERE model_id IS NOT NULL AND state = 'leased'
+		  AND kind IN (`+llmBudgetJobKindsSQL+`)`,
 		func(stmt *sqlite3.Stmt) error {
-			jobID, kind, state, budgetJSON := stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2), stmt.ColumnText(3)
-			terminalJSON, occurredAt := sqlite.ScanNullText(stmt, 4), stmt.ColumnInt64(5)
-			if state == "leased" {
-				if excludeJobID != "" && jobID == excludeJobID {
-					return nil
-				}
-				hasInFlightLeased = true
-			} else if occurredAt < dayStart || occurredAt >= dayEnd || state != "failed" ||
-				kind == dailyUsageKindSynthesis || (terminalJSON != nil && jobTerminalReasonReleasesClaim(*terminalJSON)) {
+			if excludeJobID != "" && stmt.ColumnText(0) == excludeJobID {
 				return nil
 			}
-			res, err := decodeClaimReservation(budgetJSON)
+			hasInFlightLeased = true
+			res, err := decodeClaimReservation(stmt.ColumnText(1))
 			if err != nil {
 				return err
 			}
 			total = AddQuotaUsage(total, res)
 			return nil
 		},
-		dayStart, dayEnd,
 	); err != nil {
 		return model.DerivationQuotaUsage{}, false, fmt.Errorf("store: jobs daily usage: %w", err)
 	}
@@ -119,6 +112,97 @@ func (s *Store) ReadDailyLLMUsage(ctx context.Context, nowUS int64, excludeJobID
 		return rErr
 	})
 	return usage, inFlight, err
+}
+
+func (r *ReadTx) ReadDailyExtraLLMUsage(nowUS int64) (model.DerivationQuotaUsage, error) {
+	if r == nil || r.conn == nil {
+		return model.DerivationQuotaUsage{}, errors.New("store: nil sqlite connection")
+	}
+	type row struct {
+		day int64
+		u   model.DerivationQuotaUsage
+	}
+	got, err := sqlite.QueryOne(r.conn, `
+		SELECT quota_utc_day, quota_input_tokens, quota_output_tokens, quota_calls, quota_wall_time_us
+		FROM store_meta WHERE id = 1
+	`, func(stmt *sqlite3.Stmt) (row, error) {
+		return row{
+			day: stmt.ColumnInt64(0),
+			u: model.DerivationQuotaUsage{
+				InputTokens:  uint64(max(stmt.ColumnInt64(1), 0)),
+				OutputTokens: uint64(max(stmt.ColumnInt64(2), 0)),
+				Calls:        uint32(max(stmt.ColumnInt64(3), 0)),
+				WallTimeUS:   uint64(max(stmt.ColumnInt64(4), 0)),
+			},
+		}, nil
+	})
+	if errors.Is(err, sqlite.ErrNotFound) || (err == nil && got.day != UTCDay(nowUS)) {
+		return model.DerivationQuotaUsage{}, nil
+	}
+	return got.u, err
+}
+
+func (s *Store) ReadDailyExtraLLMUsage(ctx context.Context, nowUS int64) (model.DerivationQuotaUsage, error) {
+	var u model.DerivationQuotaUsage
+	err := s.WithReadTx(ctx, func(rx *ReadTx) error {
+		var rErr error
+		u, rErr = rx.ReadDailyExtraLLMUsage(nowUS)
+		return rErr
+	})
+	return u, err
+}
+
+func (tx *Tx) AddDailyExtraLLMUsage(nowUS int64, delta model.DerivationQuotaUsage) error {
+	if delta.IsZero() {
+		return nil
+	}
+	day := UTCDay(nowUS)
+	type row struct {
+		day int64
+		u   model.DerivationQuotaUsage
+	}
+	cur, err := sqlite.QueryOne(tx.conn, `
+		SELECT quota_utc_day, quota_input_tokens, quota_output_tokens, quota_calls, quota_wall_time_us
+		FROM store_meta WHERE id = 1
+	`, func(stmt *sqlite3.Stmt) (row, error) {
+		return row{
+			day: stmt.ColumnInt64(0),
+			u: model.DerivationQuotaUsage{
+				InputTokens:  uint64(max(stmt.ColumnInt64(1), 0)),
+				OutputTokens: uint64(max(stmt.ColumnInt64(2), 0)),
+				Calls:        uint32(max(stmt.ColumnInt64(3), 0)),
+				WallTimeUS:   uint64(max(stmt.ColumnInt64(4), 0)),
+			},
+		}, nil
+	})
+	if err != nil {
+		return err
+	}
+	if cur.day > 0 && day < cur.day {
+		return nil
+	}
+	next := delta
+	if day == cur.day {
+		next = AddQuotaUsage(cur.u, delta)
+	}
+	return execSQL(tx.conn, `
+		UPDATE store_meta SET
+			quota_utc_day = ?, quota_input_tokens = ?, quota_output_tokens = ?,
+			quota_calls = ?, quota_wall_time_us = ?
+		WHERE id = 1
+	`, day, int64(min(next.InputTokens, uint64(math.MaxInt64))),
+		int64(min(next.OutputTokens, uint64(math.MaxInt64))),
+		int64(next.Calls),
+		int64(min(next.WallTimeUS, uint64(math.MaxInt64))))
+}
+
+func (s *Store) AddDailyExtraLLMUsage(ctx context.Context, nowUS int64, delta model.DerivationQuotaUsage) error {
+	if delta.IsZero() {
+		return nil
+	}
+	return s.WithWriteTx(ctx, func(tx *Tx) error {
+		return tx.AddDailyExtraLLMUsage(nowUS, delta)
+	})
 }
 
 func decodeClaimReservation(raw string) (model.DerivationQuotaUsage, error) {
@@ -145,14 +229,6 @@ func decodeClaimReservation(raw string) (model.DerivationQuotaUsage, error) {
 		u.WallTimeUS = b.MaxWallTimeMs * 1_000
 	}
 	return u, nil
-}
-
-func jobTerminalReasonReleasesClaim(raw string) bool {
-	var term struct {
-		Reason string `json:"reason"`
-	}
-	return raw != "" && json.Unmarshal([]byte(raw), &term) == nil &&
-		(term.Reason == "stale_generation" || term.Reason == "unsupported")
 }
 
 func AddQuotaUsage(a, b model.DerivationQuotaUsage) model.DerivationQuotaUsage {

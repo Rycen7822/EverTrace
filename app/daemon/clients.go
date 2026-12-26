@@ -4,7 +4,6 @@ package daemon
 
 import (
 	"context"
-	"maps"
 	"sync/atomic"
 	"time"
 
@@ -317,21 +316,11 @@ type dreamForgettingBridge struct {
 	engine *forgetting.Engine
 }
 
-var (
-	_ dream.ForgettingBridge   = (*dreamForgettingBridge)(nil)
-	_ dream.VitalityNotifyHook = (*dreamForgettingBridge)(nil)
-)
+var _ dream.ForgettingBridge = (*dreamForgettingBridge)(nil)
 
-func (b *dreamForgettingBridge) DormantIDs(_ context.Context) (map[string]struct{}, error) {
+func (b *dreamForgettingBridge) DormantIDs(ctx context.Context) (map[string]struct{}, error) {
 	if b == nil || b.engine == nil {
 		return nil, nil
 	}
-	return maps.Clone(b.engine.OverlaySnapshot().DormantIDs), nil
-}
-
-func (b *dreamForgettingBridge) OnDreamCommitted(ctx context.Context, _ dream.ExecOutcome, _ int64) error {
-	if b == nil || b.engine == nil {
-		return nil
-	}
-	return b.engine.Sync(ctx)
+	return b.engine.DormantIDs(ctx)
 }

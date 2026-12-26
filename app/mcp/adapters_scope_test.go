@@ -323,9 +323,6 @@ func TestDigestBridgeFiltersDormantDeletedSuppressedAndCrossRepoProcedures(t *te
 	}); err != nil {
 		t.Fatalf("mark procActive dormant: %v", err)
 	}
-	if err := fgEngine.Sync(ctx); err != nil {
-		t.Fatalf("fgEngine.Sync: %v", err)
-	}
 
 	outDormant, err := mcpSvc.Handle(ctx, Request{
 		ConnectionID: "conn-bridge-guard",

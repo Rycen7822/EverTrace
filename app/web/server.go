@@ -35,13 +35,13 @@ type Options struct {
 
 	Port uint16
 
-	HealthStatus            func(ctx context.Context) (mode string, configHash string, err error)
-	TriggerDeepDream        func(ctx context.Context, repoID *model.RepositoryID) (*ipc.DeepDreamTriggerResponse, error)
+	HealthStatus          func(ctx context.Context) (mode string, configHash string, err error)
+	TriggerDeepDream      func(ctx context.Context, repoID *model.RepositoryID) (*ipc.DeepDreamTriggerResponse, error)
 	QueueSessionImport    func(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error)
 	RevokeSessionAccess   func(ctx context.Context, requestID, sessionID string) (*ipc.SessionImportAdminResponse, error)
 	ConfigRead            func(ctx context.Context) (*ipc.ConfigDocumentResponse, error)
-	ConfigWriteOptimistic   func(ctx context.Context, requestID, source, expectedFileHash string) (*ipc.ConfigReloadResponse, error)
-	ConfigReload            func(ctx context.Context, requestID string) (*ipc.ConfigReloadResponse, error)
+	ConfigWriteOptimistic func(ctx context.Context, requestID, source, expectedFileHash string) (*ipc.ConfigReloadResponse, error)
+	ConfigReload          func(ctx context.Context, requestID string) (*ipc.ConfigReloadResponse, error)
 }
 
 type Server struct {
@@ -122,19 +122,6 @@ func NewServer(opts Options) (*Server, error) {
 		configReload:          opts.ConfigReload,
 	}
 	s.setPortLocked(port)
-	if s.forgetting != nil {
-		syncVitality := func(v store.MemoryVitality) {
-			if s.forgetting != nil {
-				s.forgetting.SyncVitalityOverlay(v)
-			}
-		}
-		if s.ops != nil {
-			s.ops.SetVitalitySyncHook(syncVitality)
-		}
-		if s.review != nil {
-			s.review.SetVitalitySyncHook(syncVitality)
-		}
-	}
 	return s, nil
 }
 

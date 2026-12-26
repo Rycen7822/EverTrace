@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 
 	"evertrace/core/security"
@@ -64,9 +63,7 @@ func NewSummaryPool(capacity int) *SummaryPool {
 	if capacity <= 0 {
 		capacity = DefaultSummaryPoolCapacity
 	}
-	return &SummaryPool{
-		pools: sqlite.NewMultiPool(capacity, summaryBusyTimeoutMs),
-	}
+	return &SummaryPool{pools: sqlite.NewMultiPool(capacity, summaryBusyTimeoutMs)}
 }
 
 func (p *SummaryPool) Close() error {
@@ -116,37 +113,29 @@ func (p *SummaryPool) Fetch(
 
 	if err := sqlite.CheckRegularPrivateDB(norm); err != nil {
 		p.pools.Evict(norm)
-		if errors.Is(err, os.ErrNotExist) {
+		switch {
+		case errors.Is(err, os.ErrNotExist):
 			return nil, nil
-		}
-		if errors.Is(err, sqlite.ErrUnsafePath) {
+		case errors.Is(err, sqlite.ErrUnsafePath):
 			return nil, ErrSummaryUnsafePath
+		default:
+			return nil, fmt.Errorf("%w: %v", ErrSummaryIO, err)
 		}
-		return nil, fmt.Errorf("%w: %v", ErrSummaryIO, err)
-	}
-
-	runOnce := func() (map[string]ConversationSummary, error) {
-		pool, err := p.pools.Get(norm)
-		if err != nil {
-			return nil, err
-		}
-		var out map[string]ConversationSummary
-		err = pool.WithConn(ctx, func(conn *sqlite3.Conn) error {
-			var qErr error
-			out, qErr = querySummariesOnConn(conn, conversationIDs)
-			return qErr
-		})
-		if err != nil {
-			return nil, err
-		}
-		return out, nil
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < 2; attempt++ {
-		res, err := runOnce()
+	for attempt := range 2 {
+		pool, err := p.pools.Get(norm)
+		var out map[string]ConversationSummary
 		if err == nil {
-			return res, nil
+			err = pool.WithConn(ctx, func(conn *sqlite3.Conn) error {
+				var qErr error
+				out, qErr = querySummariesOnConn(conn, conversationIDs)
+				return qErr
+			})
+		}
+		if err == nil {
+			return out, nil
 		}
 		if errors.Is(err, os.ErrNotExist) {
 			p.pools.Evict(norm)
@@ -167,23 +156,8 @@ func (p *SummaryPool) Fetch(
 	return nil, fmt.Errorf("%w: %v", ErrSummaryDatabase, lastErr)
 }
 
-type summaryColumns struct {
-	hasTitle     bool
-	hasPreview   bool
-	hasAgentName bool
-}
-
-func probeSummaryColumns(conn *sqlite3.Conn) summaryColumns {
-	c := adapter.ProbeTableColumns(conn, "conversation_summaries")
-	return summaryColumns{
-		hasTitle:     c["title"],
-		hasPreview:   c["preview"],
-		hasAgentName: c["agent_name"],
-	}
-}
-
 func querySummariesOnConn(conn *sqlite3.Conn, conversationIDs []string) (map[string]ConversationSummary, error) {
-	cols := probeSummaryColumns(conn)
+	cols := adapter.ProbeTableColumns(conn, "conversation_summaries")
 	results, err := fetchSummariesRaw(conn, cols, conversationIDs)
 	if err != nil {
 		return nil, err
@@ -196,41 +170,32 @@ func querySummariesOnConn(conn *sqlite3.Conn, conversationIDs []string) (map[str
 
 func fetchSummariesRaw(
 	conn *sqlite3.Conn,
-	cols summaryColumns,
+	cols map[string]bool,
 	conversationIDs []string,
 ) (map[string]ConversationSummary, error) {
 	results := make(map[string]ConversationSummary)
 	if len(conversationIDs) == 0 {
 		return results, nil
 	}
-	seen := make(map[string]struct{}, len(conversationIDs))
 	validIDs := make([]string, 0, len(conversationIDs))
 	for _, id := range conversationIDs {
-		if !hwagy.ValidConversationUUID(id) {
-			continue
+		if hwagy.ValidConversationUUID(id) {
+			validIDs = append(validIDs, id)
 		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		validIDs = append(validIDs, id)
 	}
-	sort.Strings(validIDs)
+	slices.Sort(validIDs)
+	validIDs = slices.Compact(validIDs)
 
-	titleCol, previewCol, agentCol := "''", "''", "''"
-	if cols.hasTitle {
-		titleCol = "title"
+	colOrEmpty := func(name string) string {
+		if cols[name] {
+			return name
+		}
+		return "''"
 	}
-	if cols.hasPreview {
-		previewCol = "preview"
-	}
-	if cols.hasAgentName {
-		agentCol = "agent_name"
-	}
+	titleCol, previewCol, agentCol := colOrEmpty("title"), colOrEmpty("preview"), colOrEmpty("agent_name")
 	err := adapter.QueryStringIDBatch(conn, validIDs, summaryBatchSize, func(placeholders string) string {
 		return fmt.Sprintf(
-			"SELECT conversation_id, workspace_uris, project_id, "+
-				"parent_conversation_id, nesting_depth, %s, %s, %s "+
+			"SELECT conversation_id, workspace_uris, project_id, parent_conversation_id, nesting_depth, %s, %s, %s "+
 				"FROM conversation_summaries WHERE conversation_id IN (%s)",
 			titleCol, previewCol, agentCol, placeholders,
 		)
@@ -263,40 +228,31 @@ func colOptText(stmt *sqlite3.Stmt, col int) string {
 	return stmt.ColumnText(col)
 }
 
-func resolveAncestorTitles(
-	conn *sqlite3.Conn,
-	cols summaryColumns,
-	results map[string]ConversationSummary,
-) error {
-	ancestors := make(map[string]ConversationSummary)
-	frontier := make(map[string]struct{})
-	for _, item := range results {
+func resolveAncestorTitles(conn *sqlite3.Conn, cols map[string]bool, results map[string]ConversationSummary) error {
+	all := make(map[string]ConversationSummary, len(results))
+	var frontier []string
+	for id, item := range results {
+		all[id] = item
 		if item.ParentConversationID != "" {
 			if _, ok := results[item.ParentConversationID]; !ok {
-				frontier[item.ParentConversationID] = struct{}{}
+				frontier = append(frontier, item.ParentConversationID)
 			}
 		}
 	}
 
 	for hop := 0; hop < MaxAncestorHops && len(frontier) > 0; hop++ {
-		ids := make([]string, 0, len(frontier))
-		for id := range frontier {
-			ids = append(ids, id)
-		}
-		fetched, err := fetchSummariesRaw(conn, cols, ids)
+		fetched, err := fetchSummariesRaw(conn, cols, frontier)
 		if err != nil {
 			return err
 		}
-		clear(frontier)
+		frontier = frontier[:0]
 		for cid, summary := range fetched {
+			all[cid] = summary
 			if p := summary.ParentConversationID; p != "" && p != cid {
-				_, inRes := results[p]
-				_, inAnc := ancestors[p]
-				if !inRes && !inAnc {
-					frontier[p] = struct{}{}
+				if _, seen := all[p]; !seen {
+					frontier = append(frontier, p)
 				}
 			}
-			ancestors[cid] = summary
 		}
 	}
 
@@ -306,7 +262,6 @@ func resolveAncestorTitles(
 			results[cid] = item
 			continue
 		}
-
 		cur := item.ParentConversationID
 		rootTitle := ""
 		visited := map[string]struct{}{cid: {}}
@@ -315,19 +270,15 @@ func resolveAncestorTitles(
 				break
 			}
 			visited[cur] = struct{}{}
-			node, ok := results[cur]
+			node, ok := all[cur]
 			if !ok {
-				node, ok = ancestors[cur]
-				if !ok {
-					break
-				}
+				break
 			}
 			if t := firstNonEmpty(node.Title, node.Preview); t != "" {
 				rootTitle = t
 			}
 			cur = node.ParentConversationID
 		}
-
 		switch {
 		case rootTitle != "" && item.AgentName != "":
 			item.ResolvedTitle = rootTitle + " · " + item.AgentName
@@ -351,13 +302,9 @@ func firstNonEmpty(a, b string) string {
 }
 
 func parseWorkspaceURIsJSON(raw string) []string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
-	}
 	var out []string
-	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
-		return nil
+	if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		_ = json.Unmarshal([]byte(trimmed), &out)
 	}
 	return out
 }
@@ -378,9 +325,7 @@ func ValidProjectID(value string) bool {
 func IsEphemeralWorktreePath(path string) bool {
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	for i := 0; i+2 < len(parts); i++ {
-		if parts[i] == ".gemini" &&
-			slices.Contains(worktreeAppDirs[:], parts[i+1]) &&
-			parts[i+2] == "worktrees" {
+		if parts[i] == ".gemini" && slices.Contains(worktreeAppDirs[:], parts[i+1]) && parts[i+2] == "worktrees" {
 			return true
 		}
 	}
@@ -395,8 +340,7 @@ func ResolveProjectFolderURIs(geminiConfigDir, projectID string) ([]string, erro
 	if !ok {
 		return nil, ErrSummaryUnsafePath
 	}
-	uid := currentUID()
-	allowed := []uint32{uid}
+	allowed := []uint32{currentUID()}
 	projectsDir := filepath.Join(cfgNorm, "projects")
 	for _, dir := range []string{cfgNorm, projectsDir} {
 		id, err := adapter.CheckOptionalDir(dir, allowed)
@@ -407,8 +351,7 @@ func ResolveProjectFolderURIs(geminiConfigDir, projectID string) ([]string, erro
 			return nil, nil
 		}
 	}
-	projectFile := filepath.Join(projectsDir, projectID+".json")
-	raw, _, exists, err := adapter.ReadOptionalBoundedFile(projectFile, allowed, maxProjectFileBytes)
+	raw, _, exists, err := adapter.ReadOptionalBoundedFile(filepath.Join(projectsDir, projectID+".json"), allowed, maxProjectFileBytes)
 	if err != nil {
 		return nil, mapSafeErrToSummaryErr(err)
 	}
@@ -437,8 +380,7 @@ func ResolveSummaryWorkspacePathsCached(
 	geminiConfigDir string,
 	projectCache map[string][]string,
 ) []string {
-	nonEphemeral := make(map[string]struct{})
-	ephemeral := make(map[string]struct{})
+	var nonEphemeral, ephemeral []string
 	for _, rawURI := range summary.WorkspaceURIs {
 		p, ok := repo.DecodeFileURI(rawURI)
 		if !ok {
@@ -448,13 +390,13 @@ func ResolveSummaryWorkspacePathsCached(
 			continue
 		}
 		if IsEphemeralWorktreePath(p) {
-			ephemeral[p] = struct{}{}
+			ephemeral = append(ephemeral, p)
 		} else {
-			nonEphemeral[p] = struct{}{}
+			nonEphemeral = append(nonEphemeral, p)
 		}
 	}
 	if len(nonEphemeral) > 0 {
-		return sortedKeys(nonEphemeral)
+		return sortUnique(nonEphemeral)
 	}
 
 	if geminiConfigDir != "" && summary.ProjectID != "" {
@@ -464,41 +406,27 @@ func ResolveSummaryWorkspacePathsCached(
 					return slices.Clone(cached)
 				}
 			} else if fallback, err := ResolveProjectFolderURIs(geminiConfigDir, summary.ProjectID); err == nil {
-				deduped := dedupeSorted(fallback)
+				deduped := sortUnique(fallback)
 				projectCache[summary.ProjectID] = deduped
 				if len(deduped) > 0 {
 					return slices.Clone(deduped)
 				}
 			}
 		} else if fallback, err := ResolveProjectFolderURIs(geminiConfigDir, summary.ProjectID); err == nil && len(fallback) > 0 {
-			return dedupeSorted(fallback)
+			return sortUnique(fallback)
 		}
 	}
 
-	return sortedKeys(ephemeral)
+	return sortUnique(ephemeral)
 }
 
-func sortedKeys(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	sort.Strings(out)
-	return out
-}
-
-func dedupeSorted(in []string) []string {
+func sortUnique(in []string) []string {
 	if len(in) == 0 {
 		return nil
 	}
-	set := make(map[string]struct{}, len(in))
-	for _, s := range in {
-		set[s] = struct{}{}
-	}
-	return sortedKeys(set)
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func (a *Adapter) EnrichBatch(ctx context.Context, rootPath string, batch []adapter.SessionCandidate) {
@@ -516,9 +444,7 @@ func (a *Adapter) EnrichBatch(ctx context.Context, rootPath string, batch []adap
 
 	configDir := a.opts.ConfigDirOverride
 	if configDir == "" {
-		if inferred, ok := ConfigDirFromBrainRoot(rootPath); ok {
-			configDir = inferred
-		}
+		configDir, _ = ConfigDirFromBrainRoot(rootPath)
 	}
 	projectCache := make(map[string][]string)
 

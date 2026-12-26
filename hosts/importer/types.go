@@ -29,8 +29,6 @@ const (
 	PendingFreshTTL         = 600 * time.Second
 	MaxPendingFreshSessions = 64
 
-	MaxLiveTailProbes        = 64
-	TailScanChunkBytes       = 64 * 1024
 	MaxActiveRefreshSessions = 64
 	ActiveRefreshBudget      = 250 * time.Millisecond
 
@@ -44,8 +42,6 @@ const (
 	AdminBatchDeadline   = 2 * time.Second
 
 	MaxOversizedPiRecordBytes int64 = 16 * 1024 * 1024
-	MaxEOFOversizedScans            = 64
-	OversizedTailAnchorBytes        = 64
 
 	MaxForkParentScanBytes int64 = 8 * 1024 * 1024
 	MaxForkParentEntryIDs        = 16_384

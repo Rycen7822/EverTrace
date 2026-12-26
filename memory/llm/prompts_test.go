@@ -41,9 +41,9 @@ func TestEmbeddedPromptsMatchManifestSHA256AndCanonicalHashes(t *testing.T) {
 		{
 			name:         "procedure_distillation.txt",
 			content:      PromptProcedureDistillation,
-			wantBytes:    6668,
-			wantRawHex:   "cd8e76ee1a51e2920d6766aa346e85fcea9cc97a3cc43970a882f4d2617dc421",
-			wantCanonHex: "d2da5aeb4ba8f8426471741df673d3515a6677ed54bb01d60676de35cd4374a0",
+			wantBytes:    6203,
+			wantRawHex:   "567add5c27cd9d59b6a4bb4855210da20c30781d53502224e7107152a4ab4729",
+			wantCanonHex: "5c0f9f07f30b917d2229b92b0af0c47613506a3fd2a1a5c66d2b1f26a86dae4d",
 		},
 		{
 			name:         "deep_dream_cleanup.txt",
@@ -96,8 +96,8 @@ func TestEmbeddedPromptsMatchManifestSHA256AndCanonicalHashes(t *testing.T) {
 			t.Errorf("%s: canonical hash=%s, want %s", tc.name, got, tc.wantCanonHex)
 		}
 	}
-	if totalBytes != 28546 {
-		t.Errorf("total embedded prompt bytes=%d, want 28546", totalBytes)
+	if totalBytes != 28081 {
+		t.Errorf("total embedded prompt bytes=%d, want 28081", totalBytes)
 	}
 
 	epHash := EpisodeSummaryPromptHash()

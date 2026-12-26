@@ -2,7 +2,6 @@ package segment
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -220,99 +219,6 @@ func SessionHWMs(
 	return hwm, committed, nil
 }
 
-type CompatibleContainers struct {
-	TaskID             model.TaskID
-	WorkstreamID       model.WorkstreamID
-	ExistingTask       *store.Task
-	ExistingTaskBody   *TaskPayload
-	ExistingWorkstream *store.Workstream
-	ExistingWSBody     *WorkstreamPayload
-}
-
-func LoadCompatibleContainers(
-	r store.Reader,
-	sessionID string,
-	repositoryID model.RepositoryID,
-) (*CompatibleContainers, bool, error) {
-	taskID, err := DeterministicSessionTaskID(sessionID)
-	if err != nil {
-		return nil, false, err
-	}
-	wsID, err := DeterministicSessionWorkstreamID(sessionID)
-	if err != nil {
-		return nil, false, err
-	}
-
-	out := &CompatibleContainers{
-		TaskID:       taskID,
-		WorkstreamID: wsID,
-	}
-
-	existingTask, err := queryCurrentTask(r.Conn(), taskID.String())
-	if err != nil {
-		return nil, false, err
-	}
-	if existingTask != nil {
-		if isTerminalTaskLifecycle(existingTask.Lifecycle) {
-			return nil, false, nil
-		}
-		var body TaskPayload
-		if existingTask.PayloadJSON != "" && existingTask.PayloadJSON != "{}" && json.Unmarshal([]byte(existingTask.PayloadJSON), &body) == nil {
-			if len(body.ScopeMemberships) > 0 {
-				matchedRepo := false
-				for _, m := range body.ScopeMemberships {
-					if m.RepositoryInstanceID != nil && *m.RepositoryInstanceID == repositoryID {
-						matchedRepo = true
-						break
-					}
-				}
-				if !matchedRepo {
-					return nil, false, nil
-				}
-			}
-			out.ExistingTaskBody = &body
-		}
-		out.ExistingTask = existingTask
-	}
-
-	existingWS, err := queryCurrentWorkstream(r.Conn(), wsID.String())
-	if err != nil {
-		return nil, false, err
-	}
-	if existingWS != nil {
-		if isTerminalWorkstreamStatus(existingWS.Status) ||
-			existingWS.TaskID != taskID.String() ||
-			existingWS.RepositoryID == nil || *existingWS.RepositoryID != repositoryID.String() {
-			return nil, false, nil
-		}
-		var body WorkstreamPayload
-		if existingWS.PayloadJSON != "" && existingWS.PayloadJSON != "{}" && json.Unmarshal([]byte(existingWS.PayloadJSON), &body) == nil {
-			out.ExistingWSBody = &body
-		}
-		out.ExistingWorkstream = existingWS
-	}
-
-	return out, true, nil
-}
-
-func isTerminalTaskLifecycle(lifecycle string) bool {
-	switch lifecycle {
-	case "completed", "abandoned", "superseded", "merged", "canceled", "closed":
-		return true
-	default:
-		return false
-	}
-}
-
-func isTerminalWorkstreamStatus(status string) bool {
-	switch status {
-	case "completed", "abandoned", "superseded", "canceled", "closed":
-		return true
-	default:
-		return false
-	}
-}
-
 func DeriveSessionBuffer(
 	r store.Reader,
 	sessionID string,
@@ -387,7 +293,6 @@ func DeriveSessionBuffer(
 	var items []BufferItem
 	var hasRepo bool
 	var repoID model.RepositoryID
-	worktreeSet := make(map[model.WorktreeID]struct{})
 	var latestRecordedAtUS int64
 
 	for _, rec := range candidates {
@@ -422,7 +327,6 @@ func DeriveSessionBuffer(
 		if !ok {
 			continue
 		}
-		worktreeSet[parsedWT] = struct{}{}
 		if rec.RecordedAtUS > latestRecordedAtUS {
 			latestRecordedAtUS = rec.RecordedAtUS
 		}
@@ -450,14 +354,6 @@ func DeriveSessionBuffer(
 		return nil, err
 	}
 	if blocked {
-		return nil, nil
-	}
-
-	_, compatible, err := LoadCompatibleContainers(r, sessionID, repoID)
-	if err != nil {
-		return nil, err
-	}
-	if !compatible {
 		return nil, nil
 	}
 
@@ -525,17 +421,10 @@ func DeriveSessionBuffer(
 			maxSourceSeq = items[i].SourceSequence
 		}
 	}
-	worktreeIDs := make([]model.WorktreeID, 0, len(worktreeSet))
-	for wt := range worktreeSet {
-		worktreeIDs = append(worktreeIDs, wt)
-	}
-	slices.Sort(worktreeIDs)
-
 	return &UncutBuffer{
 		SessionID:            sessionID,
 		RepositoryID:         repoID,
 		WorktreeID:           worktreeID,
-		WorktreeIDs:          worktreeIDs,
 		Items:                items,
 		BoundaryMessages:     boundaryMessages,
 		CanonicalMessageObs:  canonicalObs,
@@ -694,59 +583,4 @@ func listDistinctReceiptSessions(conn *sqlite3.Conn) ([]string, error) {
 		return nil, fmt.Errorf("%w: list sessions: %v", ErrStore, err)
 	}
 	return sessions, nil
-}
-
-func queryCurrentTask(conn *sqlite3.Conn, taskID string) (*store.Task, error) {
-	t, err := sqlite.QueryOne(conn, `
-		SELECT revision_id, task_id, is_current, lifecycle, canonical_goal,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM tasks WHERE task_id = ? AND is_current = 1
-	`, func(stmt *sqlite3.Stmt) (store.Task, error) {
-		return store.Task{
-			RevisionID:    stmt.ColumnText(0),
-			TaskID:        stmt.ColumnText(1),
-			IsCurrent:     sqlite.ScanBool(stmt, 2),
-			Lifecycle:     stmt.ColumnText(3),
-			CanonicalGoal: stmt.ColumnText(4),
-			CreatedAtUS:   stmt.ColumnInt64(5),
-			OccurredAtUS:  stmt.ColumnInt64(6),
-			IngestedAtUS:  stmt.ColumnInt64(7),
-			UpdatedSeq:    stmt.ColumnInt64(8),
-			PayloadJSON:   stmt.ColumnText(9),
-		}, nil
-	}, taskID)
-	if err != nil {
-		if errors.Is(err, sqlite.ErrNotFound) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("%w: query current task: %v", ErrStore, err)
-	}
-	return &t, nil
-}
-
-func queryCurrentWorkstream(conn *sqlite3.Conn, wsID string) (*store.Workstream, error) {
-	ws, err := sqlite.QueryOne(conn, `
-		SELECT revision_id, workstream_id, is_current, task_id, repository_id, worktree_id,
-		       lifecycle_status, updated_seq, payload_json
-		FROM work_episodes WHERE episode_id = ? AND is_current = 1 AND boundary_status = 'workstream'
-	`, func(stmt *sqlite3.Stmt) (store.Workstream, error) {
-		return store.Workstream{
-			RevisionID:   stmt.ColumnText(0),
-			WorkstreamID: stmt.ColumnText(1),
-			IsCurrent:    sqlite.ScanBool(stmt, 2),
-			TaskID:       stmt.ColumnText(3),
-			RepositoryID: sqlite.ScanNullText(stmt, 4),
-			WorktreeID:   sqlite.ScanNullText(stmt, 5),
-			Status:       stmt.ColumnText(6),
-			UpdatedSeq:   stmt.ColumnInt64(7),
-			PayloadJSON:  stmt.ColumnText(8),
-		}, nil
-	}, wsID)
-	if err != nil {
-		if errors.Is(err, sqlite.ErrNotFound) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("%w: query current workstream: %v", ErrStore, err)
-	}
-	return &ws, nil
 }

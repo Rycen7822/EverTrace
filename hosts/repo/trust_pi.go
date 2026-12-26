@@ -3,9 +3,7 @@ package repo
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
-	"io"
+	jsonv2 "encoding/json/v2"
 
 	"evertrace/core/model"
 	"evertrace/core/security"
@@ -39,40 +37,16 @@ func ParsePiTrustStore(raw []byte) (*PiTrustStore, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	dec := json.NewDecoder(bytes.NewReader(body))
-	tok, err := dec.Token()
-	if err != nil {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return nil, ErrTrustInvalidFormat
 	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+	var rawEntries map[string]*bool
+	if err := jsonv2.Unmarshal(trimmed, &rawEntries); err != nil {
 		return nil, ErrTrustInvalidFormat
 	}
-
-	entries := make(map[string]*bool)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil, ErrTrustInvalidFormat
-		}
-		rawKey, ok := keyTok.(string)
-		if !ok {
-			return nil, ErrTrustInvalidFormat
-		}
-		valTok, err := dec.Token()
-		if err != nil {
-			return nil, ErrTrustInvalidFormat
-		}
-		var decision *bool
-		switch v := valTok.(type) {
-		case bool:
-			b := v
-			decision = &b
-		case nil:
-			decision = nil
-		default:
-			return nil, ErrTrustInvalidFormat
-		}
+	entries := make(map[string]*bool, len(rawEntries))
+	for rawKey, decision := range rawEntries {
 		normKey, ok := wire.NormalizeLexicalAbsolute(rawKey)
 		if !ok {
 			return nil, ErrTrustInvalidFormat
@@ -81,16 +55,6 @@ func ParsePiTrustStore(raw []byte) (*PiTrustStore, error) {
 			return nil, ErrTrustInvalidFormat
 		}
 		entries[normKey] = decision
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, ErrTrustInvalidFormat
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, ErrTrustInvalidFormat
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, ErrTrustInvalidFormat
 	}
 	return &PiTrustStore{entries: entries}, nil
 }

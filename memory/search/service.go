@@ -11,6 +11,7 @@ import (
 	"evertrace/core/model"
 	"evertrace/core/security"
 	"evertrace/memory/llm"
+	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
 	"github.com/ncruces/go-sqlite3"
 )
@@ -321,18 +322,6 @@ func (s *Service) loadSearchScope(ctx context.Context, e *searchExec) (*SearchRe
 			return nil
 		}
 
-		supp, sErr := LoadCurrentSuppression(rx)
-		if sErr != nil {
-			return sErr
-		}
-		e.suppression = supp
-
-		vSnap, vErr := LoadVitalityOverlayFromDB(rx)
-		if vErr != nil {
-			return vErr
-		}
-		e.vitalitySnap = vSnap
-
 		if !e.filters.HasNarrowingFilters() && len(e.req.Refs) == 0 &&
 			!model.ValidTargetReference(strings.TrimSpace(e.parsed.QueryText)) {
 			rctx := CurrentRuleContext(
@@ -419,49 +408,33 @@ func (s *Service) runFastRecallPhase(ctx context.Context, e *searchExec) (*Searc
 	setEngineVitalityOverlay(e.engine, e.vitalitySnap)
 
 	auth := s.authorizer()
-	var round1AuthTimedOut bool
-	r1Ctx, cancelR1 := contextWithClockDeadline(ctx, e.deadline, e.clk)
-	err := s.Store.WithReadTx(r1Ctx, func(rx *store.ReadTx) error {
-		p3Supp, suppErr := LoadCurrentSuppression(rx)
-		if suppErr != nil {
-			return suppErr
-		}
-		e.suppression = p3Supp
-		e.searchCtx.Suppression = p3Supp
-
-		p3Vitality, vErr := LoadVitalityOverlayFromDB(rx)
-		if vErr != nil {
-			return vErr
-		}
-		e.vitalitySnap = p3Vitality
-		setEngineVitalityOverlay(e.engine, e.vitalitySnap)
-
-		var sErr error
-		e.found, sErr = e.engine.SearchWithEmbedding(r1Ctx, rx, e.searchCtx, e.cfg.Embedding.Model, e.queryEmbedding)
-		if sErr != nil {
-			return sErr
-		}
-		if len(e.found.Candidates) == 0 {
-			return nil
-		}
-		authCands, blocked, aErr := auth.AuthorizeCandidates(r1Ctx, rx, e.scopedRepo, e.found.Candidates)
-		if aErr != nil {
-			if errors.Is(aErr, ErrDeadlineExhausted) {
-				round1AuthTimedOut = true
+	var (
+		round1AuthTimedOut bool
+		err                error
+	)
+	e.found, e.suppression, e.vitalitySnap, err = runEngineRetrievalTx(
+		ctx, s.Store, e.engine, &e.searchCtx, e.cfg.Embedding.Model, e.queryEmbedding, nil, e.deadline, e.clk,
+		func(r1Ctx context.Context, rx *store.ReadTx, found *EngineResult) error {
+			if len(found.Candidates) == 0 {
 				return nil
 			}
-			return aErr
-		}
-		e.authorized = authCands
-		for id := range blocked {
-			e.blockedCandidates[id] = struct{}{}
-		}
-		return nil
-	})
-	r1CtxErr := r1Ctx.Err()
-	cancelR1()
+			authCands, blocked, aErr := auth.AuthorizeCandidates(r1Ctx, rx, e.scopedRepo, found.Candidates)
+			if aErr != nil {
+				if errors.Is(aErr, ErrDeadlineExhausted) {
+					round1AuthTimedOut = true
+					return nil
+				}
+				return aErr
+			}
+			e.authorized = authCands
+			for id := range blocked {
+				e.blockedCandidates[id] = struct{}{}
+			}
+			return nil
+		},
+	)
 	if err != nil {
-		if isSearchDeadlineErr(ctx, r1CtxErr, err) {
+		if errors.Is(err, ErrDeadlineExhausted) {
 			return e.empty(StatusPartial, CompletenessPartial, "search_deadline_exhausted"), nil
 		}
 		return nil, err
@@ -629,13 +602,9 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) {
 			)
 			callCtx, cancel := contextWithClockDeadline(ctx, e.deadline, e.clk)
 			rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
-				r2Supp, sErr := LoadCurrentSuppression(rx)
-				if sErr != nil {
-					return sErr
-				}
-				r2Vit, vErr := LoadVitalityOverlayFromDB(rx)
-				if vErr != nil {
-					return vErr
+				r2Supp, r2Vit, lErr := loadSuppressionAndVitality(rx, nil)
+				if lErr != nil {
+					return lErr
 				}
 				nextSupp, nextVit = r2Supp, r2Vit
 				nextR1 = filterLiveCandidates(rx, e.authorized, r2Vit, r2Supp)
@@ -689,18 +658,12 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) {
 		)
 		callCtx, cancel := contextWithClockDeadline(ctx, e.deadline, e.clk)
 		rErr := s.Store.WithReadTx(callCtx, func(rx *store.ReadTx) error {
-			var sErr error
-			r2Supp, sErr = LoadCurrentSuppression(rx)
-			if sErr != nil {
-				return sErr
+			var lErr error
+			r2Supp, r2Vit, lErr = loadSuppressionAndVitality(rx, nil)
+			if lErr != nil {
+				return lErr
 			}
 			r2Ctx.Suppression = r2Supp
-
-			var vErr error
-			r2Vit, vErr = LoadVitalityOverlayFromDB(rx)
-			if vErr != nil {
-				return vErr
-			}
 			r2Engine := e.engine.Clone()
 			setEngineVitalityOverlay(r2Engine, r2Vit)
 
@@ -777,6 +740,73 @@ func (s *Service) expandDeepRound2(ctx context.Context, e *searchExec) {
 	}
 }
 
+func runEngineRetrievalTx(
+	ctx context.Context,
+	st *store.Store,
+	engine *ProductionSearch,
+	sctx *SearchContext,
+	embModel string,
+	queryEmbedding []float32,
+	extraSuppressed []string,
+	deadline time.Time,
+	clk Clock,
+	afterSearch func(txCtx context.Context, rx *store.ReadTx, found *EngineResult) error,
+) (*EngineResult, SuppressionSnapshot, VitalityOverlaySnapshot, error) {
+	var (
+		found *EngineResult
+		supp  SuppressionSnapshot
+		vSnap VitalityOverlaySnapshot
+	)
+	readCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
+	err := st.WithReadTx(readCtx, func(rx *store.ReadTx) error {
+		var lErr error
+		supp, vSnap, lErr = loadSuppressionAndVitality(rx, extraSuppressed)
+		if lErr != nil {
+			return lErr
+		}
+		sctx.Suppression = supp
+		setEngineVitalityOverlay(engine, vSnap)
+		var sErr error
+		found, sErr = engine.SearchWithEmbedding(readCtx, rx, *sctx, embModel, queryEmbedding)
+		if sErr != nil {
+			return sErr
+		}
+		if afterSearch != nil {
+			return afterSearch(readCtx, rx, found)
+		}
+		return nil
+	})
+	readCtxErr := readCtx.Err()
+	cancel()
+	if err != nil {
+		if isSearchDeadlineErr(ctx, readCtxErr, err) {
+			return nil, supp, vSnap, ErrDeadlineExhausted
+		}
+		return nil, supp, vSnap, err
+	}
+	return found, supp, vSnap, nil
+}
+
+func loadSuppressionAndVitality(
+	rx *store.ReadTx,
+	extraSuppressed []string,
+) (SuppressionSnapshot, VitalityOverlaySnapshot, error) {
+	supp, err := LoadCurrentSuppression(rx)
+	if err != nil {
+		return SuppressionSnapshot{}, VitalityOverlaySnapshot{}, err
+	}
+	for _, h := range extraSuppressed {
+		if h != "" {
+			supp.RefHashes[h] = struct{}{}
+		}
+	}
+	vSnap, err := LoadVitalityOverlayFromDB(rx)
+	if err != nil {
+		return SuppressionSnapshot{}, VitalityOverlaySnapshot{}, err
+	}
+	return supp, vSnap, nil
+}
+
 func setEngineVitalityOverlay(engine *ProductionSearch, snap VitalityOverlaySnapshot) {
 	if engine == nil {
 		return
@@ -802,33 +832,18 @@ func (ec exclusionChecker) isDormantOrSuppressedRef(ref string) bool {
 	if ref == "" {
 		return false
 	}
-	if _, dormant := ec.vitality.DormantIDs[ref]; dormant {
-		return true
-	}
-	if _, sup := ec.suppression.RefHashes[ref]; sup {
-		return true
-	}
-	return false
+	return hasInSet(ec.vitality.DormantIDs, ref) || hasInSet(ec.suppression.RefHashes, ref)
 }
 
 func (ec exclusionChecker) isCandidateExcluded(rx *store.ReadTx, c SearchCandidate) bool {
 	if ec.isDormantOrSuppressedRef(c.SourceRef) ||
 		ec.isDormantOrSuppressedRef(c.CandidateID) ||
-		ec.isDormantOrSuppressedRef(c.DocID) {
+		ec.isDormantOrSuppressedRef(c.DocID) ||
+		hasInSet(ec.suppression.RefHashes, c.SuppressionRefHash) {
 		return true
 	}
-	if c.SuppressionRefHash != "" {
-		if _, sup := ec.suppression.RefHashes[c.SuppressionRefHash]; sup {
-			return true
-		}
-	}
-	if rx != nil {
-		if isObjectDeleted(rx, c.ObjectKind, c.SourceRef) ||
-			isObjectSuppressedInDB(rx.Conn(), c.ObjectKind, c.SourceRef, c.CandidateID) {
-			return true
-		}
-	}
-	return false
+	return rx != nil && (isObjectDeleted(rx, c.ObjectKind, c.SourceRef) ||
+		isObjectSuppressedInDB(rx.Conn(), c.ObjectKind, c.SourceRef, c.CandidateID))
 }
 
 func (ec exclusionChecker) isProcedureExcluded(rx *store.ReadTx, procID, revID string, checkDB bool) bool {
@@ -837,24 +852,12 @@ func (ec exclusionChecker) isProcedureExcluded(rx *store.ReadTx, procID, revID s
 		hasInSet(ec.suppressedProcIDs, procID) || hasInSet(ec.suppressedProcIDs, revID) {
 		return true
 	}
-	if checkDB && rx != nil {
-		if (procID != "" && isObjectDeleted(rx, "procedure", procID)) ||
-			(revID != "" && isObjectDeleted(rx, "procedure", revID)) ||
-			isObjectSuppressedInDB(rx.Conn(), "procedure", procID, revID) {
-			return true
-		}
-	}
-	return false
-}
-
-func (ec exclusionChecker) isHashSuppressed(rx *store.ReadTx, hash *string) bool {
-	if hash == nil || *hash == "" {
+	if !checkDB || rx == nil {
 		return false
 	}
-	if _, sup := ec.suppression.RefHashes[*hash]; sup {
-		return true
-	}
-	return rx != nil && isSuppressionHashPresent(rx.Conn(), *hash)
+	return isObjectDeleted(rx, "procedure", procID) ||
+		isObjectDeleted(rx, "procedure", revID) ||
+		isObjectSuppressedInDB(rx.Conn(), "procedure", procID, revID)
 }
 
 func filterLiveCandidates(
@@ -869,10 +872,9 @@ func filterLiveCandidates(
 	ex := exclusionChecker{vitality: vitalitySnap, suppression: suppression}
 	kept := make([]SearchCandidate, 0, len(cands))
 	for _, c := range cands {
-		if ex.isCandidateExcluded(rx, c) {
-			continue
+		if !ex.isCandidateExcluded(rx, c) {
+			kept = append(kept, c)
 		}
-		kept = append(kept, c)
 	}
 	return kept
 }
@@ -896,48 +898,25 @@ func isObjectSuppressedInDB(conn *sqlite3.Conn, objectKind, objectID, revID stri
 	if conn == nil {
 		return false
 	}
-	var targetKind string
-	switch objectKind {
-	case "atom_revision", "atom":
-		targetKind = "atom"
-	case "procedure_revision", "procedure":
-		targetKind = "procedure"
-	case "core_membership":
-		targetKind = "core_membership"
-	}
-	if targetKind != "" && objectID != "" {
-		stmt, _, err := conn.Prepare(
+	found := false
+	if targetKind := deletionTargetKind(objectKind); targetKind != "" && objectID != "" {
+		_ = sqlite.ForEach(conn,
 			`SELECT 1 FROM suppression_hashes WHERE target_kind = ? AND target_id = ? LIMIT 1`,
-		)
-		if err == nil {
-			stmt.BindText(1, targetKind)
-			stmt.BindText(2, objectID)
-			found := stmt.Step()
-			stmt.Close()
-			if found {
-				return true
-			}
+			func(*sqlite3.Stmt) error { found = true; return nil }, targetKind, objectID)
+		if found {
+			return true
 		}
 	}
 	if objectID != "" || revID != "" {
-		stmt, _, err := conn.Prepare(`
+		_ = sqlite.ForEach(conn, `
 			SELECT 1 FROM search_docs sd
 			WHERE (sd.candidate_id = ? OR sd.source_ref = ?)
 			  AND sd.suppression_ref_hash IS NOT NULL
 			  AND EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sd.suppression_ref_hash)
-			LIMIT 1
-		`)
-		if err == nil {
-			stmt.BindText(1, revID)
-			stmt.BindText(2, objectID)
-			found := stmt.Step()
-			stmt.Close()
-			if found {
-				return true
-			}
-		}
+			LIMIT 1`,
+			func(*sqlite3.Stmt) error { found = true; return nil }, revID, objectID)
 	}
-	return false
+	return found
 }
 
 func loadDeletedAndSuppressedProcIDs(conn *sqlite3.Conn) (map[string]struct{}, map[string]struct{}, error) {
@@ -946,42 +925,31 @@ func loadDeletedAndSuppressedProcIDs(conn *sqlite3.Conn) (map[string]struct{}, m
 	if conn == nil {
 		return deleted, suppressed, nil
 	}
-	delStmt, _, err := conn.Prepare(
+	err := sqlite.ForEach(conn,
 		`SELECT target_id, exact_revision_ids_json FROM object_deletions WHERE target_kind = 'procedure'`,
-	)
-	if err != nil {
-		return nil, nil, err
-	}
-	for delStmt.Step() {
-		deleted[delStmt.ColumnText(0)] = struct{}{}
-		var exactRevs []string
-		if json.Unmarshal([]byte(delStmt.ColumnText(1)), &exactRevs) == nil {
-			for _, rev := range exactRevs {
-				if rev != "" {
-					deleted[rev] = struct{}{}
+		func(stmt *sqlite3.Stmt) error {
+			deleted[stmt.ColumnText(0)] = struct{}{}
+			var exactRevs []string
+			if json.Unmarshal([]byte(stmt.ColumnText(1)), &exactRevs) == nil {
+				for _, rev := range exactRevs {
+					if rev != "" {
+						deleted[rev] = struct{}{}
+					}
 				}
 			}
-		}
-	}
-	delErr := delStmt.Err()
-	delStmt.Close()
-	if delErr != nil {
-		return nil, nil, delErr
-	}
-
-	supStmt, _, err := conn.Prepare(
-		`SELECT target_id FROM suppression_hashes WHERE target_kind = 'procedure'`,
-	)
+			return nil
+		})
 	if err != nil {
 		return nil, nil, err
 	}
-	for supStmt.Step() {
-		suppressed[supStmt.ColumnText(0)] = struct{}{}
-	}
-	supErr := supStmt.Err()
-	supStmt.Close()
-	if supErr != nil {
-		return nil, nil, supErr
+	err = sqlite.ForEach(conn,
+		`SELECT target_id FROM suppression_hashes WHERE target_kind = 'procedure'`,
+		func(stmt *sqlite3.Stmt) error {
+			suppressed[stmt.ColumnText(0)] = struct{}{}
+			return nil
+		})
+	if err != nil {
+		return nil, nil, err
 	}
 	return deleted, suppressed, nil
 }

@@ -99,33 +99,136 @@ func sortedRepoIDKeys(m map[model.RepositoryID]struct{}) []model.RepositoryID {
 	return out
 }
 
-func addToStrSet(dst map[string]struct{}, val string) {
-	if val != "" {
-		dst[val] = struct{}{}
+type scopeHintSets struct {
+	repos, wts, tasks map[string]struct{}
+}
+
+func newScopeHintSets() scopeHintSets {
+	return scopeHintSets{
+		repos: make(map[string]struct{}, 1),
+		wts:   make(map[string]struct{}, 1),
+		tasks: make(map[string]struct{}, 1),
 	}
 }
 
-func addOptStrToSet(dst map[string]struct{}, val *string) {
-	if val != nil && *val != "" {
-		dst[*val] = struct{}{}
+func (h *scopeHintSets) add(repo, wt, task string) {
+	if repo != "" {
+		h.repos[repo] = struct{}{}
+	}
+	if wt != "" {
+		h.wts[wt] = struct{}{}
+	}
+	if task != "" {
+		h.tasks[task] = struct{}{}
 	}
 }
 
-func addRefPrefixScope(
-	objectKind, ref string,
-	repoSet, wtSet, taskSet map[string]struct{},
-) {
+func (h *scopeHintSets) addSlices(repos, wts, tasks []string) {
+	for _, r := range repos {
+		h.add(r, "", "")
+	}
+	for _, w := range wts {
+		h.add("", w, "")
+	}
+	for _, t := range tasks {
+		h.add("", "", t)
+	}
+}
+
+func (h *scopeHintSets) addRefPrefix(objectKind, ref string) {
 	if ref == "" {
 		return
 	}
 	switch {
 	case objectKind == "task" || strings.HasPrefix(ref, "task:"):
-		taskSet[ref] = struct{}{}
+		h.tasks[ref] = struct{}{}
 	case objectKind == "worktree" || strings.HasPrefix(ref, "wt:"):
-		wtSet[ref] = struct{}{}
+		h.wts[ref] = struct{}{}
 	case objectKind == "repository" || strings.HasPrefix(ref, "repo:"):
-		repoSet[ref] = struct{}{}
+		h.repos[ref] = struct{}{}
 	}
+}
+
+func resolveHintBatch(ctx context.Context, rx *store.ReadTx, hints []scopeHintSets) ([]ScopeClosure, error) {
+	allWts := make(map[string]struct{})
+	allTasks := make(map[string]struct{})
+	for i := range hints {
+		for w := range hints[i].wts {
+			allWts[w] = struct{}{}
+		}
+		for t := range hints[i].tasks {
+			allTasks[t] = struct{}{}
+		}
+	}
+
+	var (
+		reposByWt    map[string][]model.RepositoryID
+		invalidWt    map[string]bool
+		taskClosures map[string]ScopeClosure
+		err          error
+	)
+	if rx != nil {
+		if len(allWts) > 0 {
+			if reposByWt, invalidWt, err = resolveWorktreeRepoIDs(ctx, rx, sortedSetKeys(allWts)); err != nil {
+				return nil, err
+			}
+		}
+		if len(allTasks) > 0 {
+			if taskClosures, err = ResolveTaskScopeClosure(ctx, rx, sortedSetKeys(allTasks)); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	closures := make([]ScopeClosure, len(hints))
+	for i, h := range hints {
+		var cl ScopeClosure
+		for rStr := range h.repos {
+			if rid, pErr := model.ParseRepositoryID(rStr); pErr != nil {
+				cl.InvalidRepo = true
+			} else {
+				cl.addDirectRepo(rid)
+			}
+		}
+		for wStr := range h.wts {
+			if wid, pErr := model.ParseWorktreeID(wStr); pErr == nil {
+				cl.addWorktree(wid)
+			}
+			if rx == nil {
+				continue
+			}
+			if invalidWt[wStr] {
+				cl.InvalidRepo = true
+			}
+			rids := reposByWt[wStr]
+			if len(rids) == 0 && len(h.repos) == 0 {
+				cl.HasUnresolvedWorktree = true
+			}
+			for _, rid := range rids {
+				cl.addDirectRepo(rid)
+			}
+		}
+		for tStr := range h.tasks {
+			tc, ok := taskClosures[tStr]
+			if !ok {
+				continue
+			}
+			if tc.InvalidRepo {
+				cl.InvalidRepo = true
+			}
+			if tc.HasUnresolvedWorktree && len(cl.DirectRepos) == 0 {
+				cl.HasUnresolvedWorktree = true
+			}
+			for rid := range tc.AllRepos {
+				cl.addAllRepo(rid)
+			}
+			for wid := range tc.Worktrees {
+				cl.addWorktree(wid)
+			}
+		}
+		closures[i] = cl
+	}
+	return closures, nil
 }
 
 func resolveWorktreeRepoIDs(
@@ -145,12 +248,11 @@ func resolveWorktreeRepoIDs(
 	}
 	for wtID, rawRepos := range rawByWt {
 		for _, rStr := range rawRepos {
-			rid, pErr := model.ParseRepositoryID(rStr)
-			if pErr != nil {
+			if rid, pErr := model.ParseRepositoryID(rStr); pErr != nil {
 				invalidWt[wtID] = true
-				continue
+			} else {
+				reposByWt[wtID] = append(reposByWt[wtID], rid)
 			}
-			reposByWt[wtID] = append(reposByWt[wtID], rid)
 		}
 	}
 	return reposByWt, invalidWt, nil
@@ -179,12 +281,11 @@ func ResolveTaskScopeClosure(
 	for tid, raw := range rawClosures {
 		var cl ScopeClosure
 		for _, rStr := range raw.Repos {
-			rid, pErr := model.ParseRepositoryID(rStr)
-			if pErr != nil {
+			if rid, pErr := model.ParseRepositoryID(rStr); pErr != nil {
 				cl.InvalidRepo = true
-				continue
+			} else {
+				cl.addAllRepo(rid)
 			}
-			cl.addAllRepo(rid)
 		}
 		for _, wStr := range raw.Worktrees {
 			if wid, pErr := model.ParseWorktreeID(wStr); pErr == nil {
@@ -204,74 +305,16 @@ func ResolveScopeClosure(
 	rx *store.ReadTx,
 	repoStrs, wtStrs, taskStrs []string,
 ) (ScopeClosure, error) {
-	var cl ScopeClosure
 	if ctx != nil && ctx.Err() != nil {
-		return cl, ErrDeadlineExhausted
+		return ScopeClosure{}, ErrDeadlineExhausted
 	}
-	cleanRepos := codec.DedupSortedStrings(repoStrs)
-	cleanWts := codec.DedupSortedStrings(wtStrs)
-	cleanTasks := codec.DedupSortedStrings(taskStrs)
-
-	for _, rStr := range cleanRepos {
-		rid, pErr := model.ParseRepositoryID(rStr)
-		if pErr != nil {
-			cl.InvalidRepo = true
-			continue
-		}
-		cl.addDirectRepo(rid)
+	hints := newScopeHintSets()
+	hints.addSlices(repoStrs, wtStrs, taskStrs)
+	res, err := resolveHintBatch(ctx, rx, []scopeHintSets{hints})
+	if err != nil {
+		return ScopeClosure{}, err
 	}
-	for _, wStr := range cleanWts {
-		if wid, pErr := model.ParseWorktreeID(wStr); pErr == nil {
-			cl.addWorktree(wid)
-		}
-	}
-	if rx == nil {
-		return cl, nil
-	}
-
-	if len(cleanWts) > 0 {
-		reposByWt, invalidWt, err := resolveWorktreeRepoIDs(ctx, rx, cleanWts)
-		if err != nil {
-			return ScopeClosure{}, err
-		}
-		for _, wStr := range cleanWts {
-			if invalidWt[wStr] {
-				cl.InvalidRepo = true
-			}
-			rids := reposByWt[wStr]
-			if len(rids) == 0 && len(cleanRepos) == 0 {
-				cl.HasUnresolvedWorktree = true
-			}
-			for _, rid := range rids {
-				cl.addDirectRepo(rid)
-			}
-		}
-	}
-	if len(cleanTasks) > 0 {
-		taskClosures, err := ResolveTaskScopeClosure(ctx, rx, cleanTasks)
-		if err != nil {
-			return ScopeClosure{}, err
-		}
-		for _, tStr := range cleanTasks {
-			tc, ok := taskClosures[tStr]
-			if !ok {
-				continue
-			}
-			if tc.InvalidRepo {
-				cl.InvalidRepo = true
-			}
-			if tc.HasUnresolvedWorktree && len(cl.DirectRepos) == 0 {
-				cl.HasUnresolvedWorktree = true
-			}
-			for rid := range tc.AllRepos {
-				cl.addAllRepo(rid)
-			}
-			for wid := range tc.Worktrees {
-				cl.addWorktree(wid)
-			}
-		}
-	}
-	return cl, nil
+	return res[0], nil
 }
 
 func ResolveCandidateClosures(
@@ -286,135 +329,32 @@ func ResolveCandidateClosures(
 		return nil, ErrDeadlineExhausted
 	}
 
-	n := len(candidates)
-	repoSets := make([]map[string]struct{}, n)
-	wtSets := make([]map[string]struct{}, n)
-	taskSets := make([]map[string]struct{}, n)
-
+	hints := make([]scopeHintSets, len(candidates))
 	for i, c := range candidates {
-		repoSets[i] = make(map[string]struct{}, 1)
-		wtSets[i] = make(map[string]struct{}, 1)
-		taskSets[i] = make(map[string]struct{}, 1)
-		addToStrSet(repoSets[i], c.RepositoryID)
-		addToStrSet(wtSets[i], c.WorktreeID)
-		addToStrSet(taskSets[i], c.TaskID)
-		addRefPrefixScope(c.ObjectKind, c.SourceRef, repoSets[i], wtSets[i], taskSets[i])
-		addRefPrefixScope(c.ObjectKind, c.CandidateID, repoSets[i], wtSets[i], taskSets[i])
+		h := newScopeHintSets()
+		h.add(c.RepositoryID, c.WorktreeID, c.TaskID)
+		h.addRefPrefix(c.ObjectKind, c.SourceRef)
+		h.addRefPrefix(c.ObjectKind, c.CandidateID)
+		hints[i] = h
 	}
 
 	if rx != nil {
 		conn := rx.Conn()
-		if err := enrichCandidatesFromSearchDocs(
-			ctx, conn, candidates, repoSets, wtSets, taskSets,
-		); err != nil {
+		if err := enrichCandidatesFromSearchDocs(ctx, conn, candidates, hints); err != nil {
 			return nil, err
 		}
 		for i, c := range candidates {
-			if len(repoSets[i]) > 0 {
+			if len(hints[i].repos) > 0 {
 				continue
 			}
-			rHints, wHints, tHints, err := lookupObjectScopeHints(
-				ctx, conn, c.ObjectKind, c.SourceRef, c.CandidateID,
-			)
+			rHints, wHints, tHints, err := lookupObjectScopeHints(ctx, conn, c.ObjectKind, c.SourceRef, c.CandidateID)
 			if err != nil {
 				return nil, err
 			}
-			for _, r := range rHints {
-				addToStrSet(repoSets[i], r)
-			}
-			for _, w := range wHints {
-				addToStrSet(wtSets[i], w)
-			}
-			for _, t := range tHints {
-				addToStrSet(taskSets[i], t)
-			}
+			hints[i].addSlices(rHints, wHints, tHints)
 		}
 	}
-
-	allWtSet := make(map[string]struct{})
-	allTaskSet := make(map[string]struct{})
-	for i := range candidates {
-		for w := range wtSets[i] {
-			allWtSet[w] = struct{}{}
-		}
-		for t := range taskSets[i] {
-			allTaskSet[t] = struct{}{}
-		}
-	}
-
-	var (
-		reposByWt    map[string][]model.RepositoryID
-		invalidWt    map[string]bool
-		taskClosures map[string]ScopeClosure
-	)
-	if rx != nil {
-		var err error
-		if len(allWtSet) > 0 {
-			reposByWt, invalidWt, err = resolveWorktreeRepoIDs(
-				ctx, rx, sortedSetKeys(allWtSet),
-			)
-			if err != nil {
-				return nil, err
-			}
-		}
-		if len(allTaskSet) > 0 {
-			taskClosures, err = ResolveTaskScopeClosure(ctx, rx, sortedSetKeys(allTaskSet))
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-
-	closures := make([]ScopeClosure, n)
-	for i := range candidates {
-		var cl ScopeClosure
-		for rStr := range repoSets[i] {
-			rid, pErr := model.ParseRepositoryID(rStr)
-			if pErr != nil {
-				cl.InvalidRepo = true
-				continue
-			}
-			cl.addDirectRepo(rid)
-		}
-		for wStr := range wtSets[i] {
-			if wid, pErr := model.ParseWorktreeID(wStr); pErr == nil {
-				cl.addWorktree(wid)
-			}
-			if rx == nil {
-				continue
-			}
-			if invalidWt[wStr] {
-				cl.InvalidRepo = true
-			}
-			rids := reposByWt[wStr]
-			if len(rids) == 0 && len(repoSets[i]) == 0 {
-				cl.HasUnresolvedWorktree = true
-			}
-			for _, rid := range rids {
-				cl.addDirectRepo(rid)
-			}
-		}
-		for tStr := range taskSets[i] {
-			tc, ok := taskClosures[tStr]
-			if !ok {
-				continue
-			}
-			if tc.InvalidRepo {
-				cl.InvalidRepo = true
-			}
-			if tc.HasUnresolvedWorktree && len(cl.DirectRepos) == 0 {
-				cl.HasUnresolvedWorktree = true
-			}
-			for rid := range tc.AllRepos {
-				cl.addAllRepo(rid)
-			}
-			for wid := range tc.Worktrees {
-				cl.addWorktree(wid)
-			}
-		}
-		closures[i] = cl
-	}
-	return closures, nil
+	return resolveHintBatch(ctx, rx, hints)
 }
 
 func ResolveObjectClosure(
@@ -426,184 +366,140 @@ func ResolveObjectClosure(
 	if ctx != nil && ctx.Err() != nil {
 		return ScopeClosure{}, ErrDeadlineExhausted
 	}
-	repoSet := make(map[string]struct{}, 2)
-	wtSet := make(map[string]struct{}, 2)
-	taskSet := make(map[string]struct{}, 2)
-
-	addOptStrToSet(repoSet, docRepoID)
-	addRefPrefixScope(objectKind, objectID, repoSet, wtSet, taskSet)
-	addRefPrefixScope(objectKind, revisionID, repoSet, wtSet, taskSet)
+	hints := newScopeHintSets()
+	hints.add(derefStr(docRepoID), "", "")
+	hints.addRefPrefix(objectKind, objectID)
+	hints.addRefPrefix(objectKind, revisionID)
 
 	if rx != nil {
 		conn := rx.Conn()
-		rHints, wHints, tHints, err := lookupObjectScopeHints(
-			ctx, conn, objectKind, objectID, revisionID,
-		)
+		rHints, wHints, tHints, err := lookupObjectScopeHints(ctx, conn, objectKind, objectID, revisionID)
 		if err != nil {
 			return ScopeClosure{}, err
 		}
-		for _, r := range rHints {
-			addToStrSet(repoSet, r)
-		}
-		for _, w := range wHints {
-			addToStrSet(wtSet, w)
-		}
-		for _, t := range tHints {
-			addToStrSet(taskSet, t)
-		}
-		if len(repoSet) == 0 && len(wtSet) == 0 && len(taskSet) == 0 {
+		hints.addSlices(rHints, wHints, tHints)
+		if len(hints.repos) == 0 && len(hints.wts) == 0 && len(hints.tasks) == 0 {
 			sr, sw, st, sErr := lookupSearchDocScopeHints(ctx, conn, objectID, revisionID)
 			if sErr != nil {
 				return ScopeClosure{}, sErr
 			}
-			for _, r := range sr {
-				addToStrSet(repoSet, r)
-			}
-			for _, w := range sw {
-				addToStrSet(wtSet, w)
-			}
-			for _, t := range st {
-				addToStrSet(taskSet, t)
-			}
+			hints.addSlices(sr, sw, st)
 		}
 	}
-
-	return ResolveScopeClosure(
-		ctx, rx,
-		sortedSetKeys(repoSet),
-		sortedSetKeys(wtSet),
-		sortedSetKeys(taskSet),
-	)
-}
-
-type docScopeRow struct {
-	repoID *string
-	wtID   *string
-	taskID *string
+	res, err := resolveHintBatch(ctx, rx, []scopeHintSets{hints})
+	if err != nil {
+		return ScopeClosure{}, err
+	}
+	return res[0], nil
 }
 
 func enrichCandidatesFromSearchDocs(
 	ctx context.Context,
 	conn *sqlite3.Conn,
 	candidates []SearchCandidate,
-	repoSets, wtSets, taskSets []map[string]struct{},
+	hints []scopeHintSets,
 ) error {
-	needIdx := make([]int, 0, len(candidates))
+	keyToIdxs := make(map[string][]int)
+	var keys []string
+	addKey := func(k string, idx int) {
+		if k == "" {
+			return
+		}
+		if _, seen := keyToIdxs[k]; !seen {
+			keys = append(keys, k)
+		}
+		keyToIdxs[k] = append(keyToIdxs[k], idx)
+	}
 	for i, c := range candidates {
-		if c.RepositoryID == "" || (c.WorktreeID == "" && c.TaskID == "") {
-			needIdx = append(needIdx, i)
+		if c.RepositoryID != "" && (c.WorktreeID != "" || c.TaskID != "") {
+			continue
+		}
+		addKey(c.DocID, i)
+		if c.CandidateID != c.DocID {
+			addKey(c.CandidateID, i)
+		}
+		if c.SourceRef != c.DocID && c.SourceRef != c.CandidateID {
+			addKey(c.SourceRef, i)
 		}
 	}
-	if len(needIdx) == 0 {
-		return nil
-	}
-
-	queryByCol := func(col string, idxs []int, keyFn func(SearchCandidate) string) ([]int, error) {
-		keyToIdxs := make(map[string][]int, len(idxs))
-		keys := make([]string, 0, len(idxs))
-		for _, i := range idxs {
-			k := keyFn(candidates[i])
-			if k == "" {
-				continue
-			}
-			if _, seen := keyToIdxs[k]; !seen {
-				keys = append(keys, k)
-			}
-			keyToIdxs[k] = append(keyToIdxs[k], i)
+	for start := 0; start < len(keys); start += closureBatchSize {
+		if ctx != nil && ctx.Err() != nil {
+			return ErrDeadlineExhausted
 		}
-		if len(keys) == 0 {
-			return idxs, nil
+		batch := keys[start:min(start+closureBatchSize, len(keys))]
+		ph := sqlite.Placeholders(len(batch))
+		q := `SELECT doc_id, candidate_id, source_ref, repository_id, worktree_id, task_id ` +
+			`FROM search_docs WHERE doc_id IN (` + ph + `) OR candidate_id IN (` + ph + `) OR source_ref IN (` + ph + `)`
+		args := make([]any, 0, len(batch)*3)
+		for range 3 {
+			for _, k := range batch {
+				args = append(args, k)
+			}
 		}
-		matched := make(map[int]struct{}, len(idxs))
-		for start := 0; start < len(keys); start += closureBatchSize {
-			if ctx != nil && ctx.Err() != nil {
-				return nil, ErrDeadlineExhausted
-			}
-			end := min(start+closureBatchSize, len(keys))
-			batch := keys[start:end]
-			q := `SELECT ` + col + `, repository_id, worktree_id, task_id FROM search_docs WHERE ` +
-				col + ` IN (` + sqlite.Placeholders(len(batch)) + `)`
-			stmt, _, err := conn.Prepare(q)
-			if err != nil {
-				return nil, checkClosureCtx(ctx, err)
-			}
-			for j, k := range batch {
-				stmt.BindText(j+1, k)
-			}
-			for stmt.Step() {
-				k := stmt.ColumnText(0)
-				r := docScopeRow{
-					repoID: sqlite.ScanNullText(stmt, 1),
-					wtID:   sqlite.ScanNullText(stmt, 2),
-					taskID: sqlite.ScanNullText(stmt, 3),
-				}
-				for _, i := range keyToIdxs[k] {
-					matched[i] = struct{}{}
-					addOptStrToSet(repoSets[i], r.repoID)
-					addOptStrToSet(wtSets[i], r.wtID)
-					addOptStrToSet(taskSets[i], r.taskID)
+		if err := sqlite.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
+			rID := derefStr(sqlite.ScanNullText(stmt, 3))
+			wID := derefStr(sqlite.ScanNullText(stmt, 4))
+			tID := derefStr(sqlite.ScanNullText(stmt, 5))
+			for col := range 3 {
+				for _, idx := range keyToIdxs[derefStr(sqlite.ScanNullText(stmt, col))] {
+					hints[idx].add(rID, wID, tID)
 				}
 			}
-			stepErr := stmt.Err()
-			stmt.Close()
-			if stepErr != nil {
-				return nil, checkClosureCtx(ctx, stepErr)
-			}
+			return nil
+		}, args...); err != nil {
+			return checkClosureCtx(ctx, err)
 		}
-		rem := make([]int, 0, len(idxs))
-		for _, i := range idxs {
-			if _, ok := matched[i]; !ok {
-				rem = append(rem, i)
-			}
-		}
-		return rem, nil
 	}
-
-	rem, err := queryByCol("doc_id", needIdx, func(c SearchCandidate) string { return c.DocID })
-	if err != nil || len(rem) == 0 {
-		return err
-	}
-	rem, err = queryByCol("candidate_id", rem, func(c SearchCandidate) string { return c.CandidateID })
-	if err != nil || len(rem) == 0 {
-		return err
-	}
-	_, err = queryByCol("source_ref", rem, func(c SearchCandidate) string { return c.SourceRef })
-	return err
+	return nil
 }
 
 func queryScopeTriple(
 	ctx context.Context,
 	conn *sqlite3.Conn,
 	sqlStr string,
-	args ...string,
+	args ...any,
 ) (repos, wts, tasks []string, found bool, err error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil, nil, false, ErrDeadlineExhausted
 	}
-	stmt, _, err := conn.Prepare(sqlStr)
+	err = sqlite.ForEach(conn, sqlStr, func(stmt *sqlite3.Stmt) error {
+		found = true
+		if r := derefStr(sqlite.ScanNullText(stmt, 0)); r != "" {
+			repos = append(repos, r)
+		}
+		if w := derefStr(sqlite.ScanNullText(stmt, 1)); w != "" {
+			wts = append(wts, w)
+		}
+		if t := derefStr(sqlite.ScanNullText(stmt, 2)); t != "" {
+			tasks = append(tasks, t)
+		}
+		return nil
+	}, args...)
 	if err != nil {
 		return nil, nil, nil, false, checkClosureCtx(ctx, err)
 	}
-	defer stmt.Close()
-	for i, a := range args {
-		stmt.BindText(i+1, a)
-	}
-	for stmt.Step() {
-		found = true
-		if r := sqlite.ScanNullText(stmt, 0); r != nil && *r != "" {
-			repos = append(repos, *r)
-		}
-		if w := sqlite.ScanNullText(stmt, 1); w != nil && *w != "" {
-			wts = append(wts, *w)
-		}
-		if t := sqlite.ScanNullText(stmt, 2); t != nil && *t != "" {
-			tasks = append(tasks, *t)
-		}
-	}
-	if sErr := stmt.Err(); sErr != nil {
-		return nil, nil, nil, false, checkClosureCtx(ctx, sErr)
-	}
 	return repos, wts, tasks, found, nil
+}
+
+type scopeHintSpec struct {
+	cols, table, revCol, objWhere string
+}
+
+var objectScopeSpecs = map[string]scopeHintSpec{
+	"atom_revision":              {"repository_id, worktree_id, task_id", "atoms", "revision_id", "atom_id = ? AND is_current = 1"},
+	"atom":                       {"repository_id, worktree_id, task_id", "atoms", "revision_id", "atom_id = ? AND is_current = 1"},
+	"procedure_revision":         {"repository_id, worktree_id, NULL", "procedures", "revision_id", "procedure_id = ? AND is_current = 1"},
+	"procedure":                  {"repository_id, worktree_id, NULL", "procedures", "revision_id", "procedure_id = ? AND is_current = 1"},
+	"work_episode":               {"repository_id, worktree_id, task_id", "work_episodes", "revision_id", "episode_id = ? AND is_current = 1"},
+	"workstream": {
+		"repository_id, worktree_id, task_id", "work_episodes", "revision_id",
+		"episode_id = ? AND is_current = 1 AND boundary_status = 'workstream'",
+	},
+	"revision_proposal_revision": {"repository_id, worktree_id, task_id", "proposals", "proposal_revision_id", "proposal_id = ? AND is_current = 1"},
+	"proposal":                   {"repository_id, worktree_id, task_id", "proposals", "proposal_revision_id", "proposal_id = ? AND is_current = 1"},
+	"core_membership": {
+		"repository_id, NULL, NULL", "core_memberships", "membership_revision_id", "core_membership_id = ? AND is_current = 1",
+	},
 }
 
 func lookupObjectScopeHints(
@@ -614,115 +510,45 @@ func lookupObjectScopeHints(
 	if conn == nil || (objectID == "" && revisionID == "") {
 		return nil, nil, nil, nil
 	}
-	lookupRevOrObj := func(revSQL, objSQL string) (bool, error) {
+	if sp, ok := objectScopeSpecs[objectKind]; ok {
+		base := `SELECT ` + sp.cols + ` FROM ` + sp.table + ` WHERE `
 		if revisionID != "" {
-			r, w, t, ok, qErr := queryScopeTriple(ctx, conn, revSQL, revisionID)
-			if qErr != nil || ok {
-				repos, wts, tasks = r, w, t
-				return ok, qErr
+			r, w, t, found, qErr := queryScopeTriple(ctx, conn, base+sp.revCol+` = ?`, revisionID)
+			if qErr != nil || found {
+				return r, w, t, qErr
 			}
 		}
 		if objectID != "" {
-			r, w, t, ok, qErr := queryScopeTriple(ctx, conn, objSQL, objectID)
-			if qErr != nil || ok {
-				repos, wts, tasks = r, w, t
-				return ok, qErr
-			}
+			r, w, t, _, qErr := queryScopeTriple(ctx, conn, base+sp.objWhere, objectID)
+			return r, w, t, qErr
 		}
-		return false, nil
+		return nil, nil, nil, nil
 	}
 
 	switch objectKind {
-	case "atom_revision", "atom":
-		_, err = lookupRevOrObj(
-			`SELECT repository_id, worktree_id, task_id FROM atoms WHERE revision_id = ?`,
-			`SELECT repository_id, worktree_id, task_id FROM atoms WHERE atom_id = ? AND is_current = 1`,
-		)
-		return repos, wts, tasks, err
-
-	case "procedure_revision", "procedure":
-		_, err = lookupRevOrObj(
-			`SELECT repository_id, worktree_id, NULL FROM procedures WHERE revision_id = ?`,
-			`SELECT repository_id, worktree_id, NULL FROM procedures WHERE procedure_id = ? AND is_current = 1`,
-		)
-		return repos, wts, tasks, err
-
 	case "semantic_digest":
-		ref := objectID
-		if ref == "" {
-			ref = revisionID
-		}
-		r, w, t, _, qErr := queryScopeTriple(
-			ctx, conn,
-			`SELECT repository_id, worktree_id, task_id FROM semantic_digests WHERE semantic_digest_id = ?`,
-			ref,
-		)
+		ref := firstNonEmpty(objectID, revisionID)
+		r, w, t, _, qErr := queryScopeTriple(ctx, conn,
+			`SELECT repository_id, worktree_id, task_id FROM semantic_digests WHERE semantic_digest_id = ?`, ref)
 		return r, w, t, qErr
-
 	case SearchEvidenceSurface, "source_observation", "source_receipt":
-		lookup := objectID
-		if lookup == "" {
-			lookup = revisionID
-		}
+		lookup := firstNonEmpty(objectID, revisionID)
 		if cand, pErr := model.ParseEvidenceCandidateRef(lookup); pErr == nil {
 			lookup = cand.ObservationID.String()
 		}
-		r, w, t, _, qErr := queryScopeTriple(
-			ctx, conn,
-			`SELECT repository_id, worktree_id, task_id FROM source_records `+
-				`WHERE source_observation_id = ? OR source_receipt_id = ?`,
-			lookup, lookup,
-		)
+		r, w, t, _, qErr := queryScopeTriple(ctx, conn,
+			`SELECT repository_id, worktree_id, task_id FROM source_records WHERE source_observation_id = ? OR source_receipt_id = ?`,
+			lookup, lookup)
 		return r, w, t, qErr
-
-	case "work_episode":
-		_, err = lookupRevOrObj(
-			`SELECT repository_id, worktree_id, task_id FROM work_episodes WHERE revision_id = ?`,
-			`SELECT repository_id, worktree_id, task_id FROM work_episodes WHERE episode_id = ? AND is_current = 1`,
-		)
-		return repos, wts, tasks, err
-
-	case "workstream":
-		_, err = lookupRevOrObj(
-			`SELECT repository_id, worktree_id, task_id FROM work_episodes WHERE revision_id = ?`,
-			`SELECT repository_id, worktree_id, task_id FROM work_episodes WHERE episode_id = ? AND is_current = 1 AND boundary_status = 'workstream'`,
-		)
-		return repos, wts, tasks, err
-
 	case "work_binding", "operation", "scope_effect":
-		ref := revisionID
-		if ref == "" {
-			ref = objectID
-		}
-		r, w, t, _, qErr := queryScopeTriple(
-			ctx, conn,
-			`SELECT repository_id, worktree_id, primary_task_id FROM work_bindings `+
-				`WHERE record_id = ? OR revision_id = ? OR (object_id = ? AND is_current = 1)`,
-			ref, ref, objectID,
-		)
+		ref := firstNonEmpty(revisionID, objectID)
+		q := `SELECT repository_id, worktree_id, primary_task_id FROM work_bindings ` +
+			`WHERE record_id = ? OR revision_id = ? OR (object_id = ? AND is_current = 1)`
+		r, w, t, _, qErr := queryScopeTriple(ctx, conn, q, ref, ref, objectID)
 		return r, w, t, qErr
-
-	case "revision_proposal_revision", "proposal":
-		_, err = lookupRevOrObj(
-			`SELECT repository_id, worktree_id, task_id FROM proposals WHERE proposal_revision_id = ?`,
-			`SELECT repository_id, worktree_id, task_id FROM proposals WHERE proposal_id = ? AND is_current = 1`,
-		)
-		return repos, wts, tasks, err
-
-	case "core_membership":
-		_, err = lookupRevOrObj(
-			`SELECT repository_id, NULL, NULL FROM core_memberships WHERE membership_revision_id = ?`,
-			`SELECT repository_id, NULL, NULL FROM core_memberships WHERE core_membership_id = ? AND is_current = 1`,
-		)
-		return repos, wts, tasks, err
-
 	case "task":
 		if revisionID != "" && !strings.HasPrefix(revisionID, "task:") {
-			_, _, t, _, qErr := queryScopeTriple(
-				ctx, conn,
-				`SELECT NULL, NULL, task_id FROM tasks WHERE revision_id = ?`,
-				revisionID,
-			)
+			_, _, t, _, qErr := queryScopeTriple(ctx, conn, `SELECT NULL, NULL, task_id FROM tasks WHERE revision_id = ?`, revisionID)
 			return nil, nil, t, qErr
 		}
 	}
@@ -738,22 +564,25 @@ func lookupSearchDocScopeHints(
 		return nil, nil, nil, nil
 	}
 	if revisionID != "" {
-		r, w, t, ok, qErr := queryScopeTriple(
-			ctx, conn,
+		r, w, t, found, qErr := queryScopeTriple(ctx, conn,
 			`SELECT repository_id, worktree_id, task_id FROM search_docs WHERE doc_id = ? OR candidate_id = ?`,
-			revisionID, revisionID,
-		)
-		if qErr != nil || ok {
+			revisionID, revisionID)
+		if qErr != nil || found {
 			return r, w, t, qErr
 		}
 	}
 	if objectID != "" {
-		r, w, t, _, qErr := queryScopeTriple(
-			ctx, conn,
+		r, w, t, _, qErr := queryScopeTriple(ctx, conn,
 			`SELECT repository_id, worktree_id, task_id FROM search_docs WHERE doc_id = ? OR source_ref = ?`,
-			objectID, objectID,
-		)
+			objectID, objectID)
 		return r, w, t, qErr
 	}
 	return nil, nil, nil, nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

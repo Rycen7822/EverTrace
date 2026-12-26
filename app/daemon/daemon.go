@@ -39,7 +39,6 @@ import (
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/distill"
 	"evertrace/memory/pipeline/dream"
-	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/procedure"
 	"evertrace/storage/store"
 	"evertrace/storage/vector"
@@ -82,13 +81,12 @@ type Daemon struct {
 	readAuthority *repo.ReadAuthority
 	ingestSvc     *ingest.Service
 	importerDeps  *importer.Dependencies
-	catalogSvc   *importer.CatalogService
-	importWorker *importer.ImportWorker
-	importAdmin  *importer.Admin
+	catalogSvc    *importer.CatalogService
+	importWorker  *importer.ImportWorker
+	importAdmin   *importer.Admin
 
 	forgetting   *forgetting.Engine
 	procedureSvc *procedure.Service
-	extractSvc   *extract.Service
 	distillSvc   *distill.Service
 	dreamSvc     *dream.Service
 	reviewSvc    *governance.ReviewService
@@ -280,11 +278,7 @@ func (d *Daemon) initStorage(ctx context.Context, opts Options, clkFn func() tim
 func (d *Daemon) initLLM(cfg config.Config, clk llm.FuncClock) error {
 	d.circuit = llm.NewCircuitBreaker(clk)
 	d.sem = llm.NewDynamicSemaphore(cfg.Llm.MaxConcurrency)
-	quotaLedger, err := llm.NewQuotaLedger(d.dataDir)
-	if err != nil {
-		return formatStartupErr("open llm quota ledger", err)
-	}
-	d.quota = quotaLedger
+	d.quota = llm.NewStoreQuotaLedger(d.store, llm.WithQuotaClock(clk))
 	d.semanticClient = newDynamicSemanticClient(cfg.Llm, d.circuit, d.sem, clk, d.lookupEnv)
 	d.embeddingClient = newDynamicEmbeddingClient(cfg.Embedding, d.lookupEnv)
 	d.rerankClient = newDynamicRerankClient(cfg.Rerank, d.lookupEnv)
@@ -346,7 +340,6 @@ func (d *Daemon) initServices(
 		d.store,
 		procedure.WithIncludeProbationary(cfg.Procedure.IncludeProbationary),
 	)
-	d.extractSvc = extract.NewService(d.store, d.semanticClient, d.embeddingClient, clk)
 	d.distillSvc = distill.NewService(d.store, d.semanticClient, d.embeddingClient, clk)
 	d.dreamSvc = dream.NewService(d.store, d.semanticClient, dream.Options{
 		Clock:      clk,
@@ -360,7 +353,6 @@ func (d *Daemon) initServices(
 		governance.WithReviewDeviceKey(d.deviceKey),
 		governance.WithReviewConfigHash(initialCfg.Hash()),
 		governance.WithReviewGlobalPromotion(cfg.GlobalPromotion),
-		governance.WithReviewVitalitySyncHook(d.forgetting.SyncVitalityOverlay),
 	)
 
 	cfgMgr, err := config.NewManager(d.configPath, initialCfg, config.ManagerHooks{
@@ -377,14 +369,13 @@ func (d *Daemon) initServices(
 	d.cfgMgr = cfgMgr
 
 	opsSvc, err := ops.NewService(d.store, ops.Options{
-		Config:           initialCfg,
-		ConfigManager:    d.cfgMgr,
-		ReadAuthority:    d.readAuthority,
-		SchedulerPaused:  opts.Paused || opts.Maintenance,
-		RegisteredHosts:  d.hostRegistry.RegisteredHosts(),
-		RerankFunc:       governanceRerankFunc(d.rerankClient, d.cfgMgr, clkFn),
-		VitalitySyncHook: d.forgetting.SyncVitalityOverlay,
-		Clock:            clkFn,
+		Config:          initialCfg,
+		ConfigManager:   d.cfgMgr,
+		ReadAuthority:   d.readAuthority,
+		SchedulerPaused: opts.Paused || opts.Maintenance,
+		RegisteredHosts: d.hostRegistry.RegisteredHosts(),
+		RerankFunc:      governanceRerankFunc(d.rerankClient, d.cfgMgr, clkFn),
+		Clock:           clkFn,
 	})
 	if err != nil {
 		return formatStartupErr("init governance ops service", err)
@@ -448,7 +439,6 @@ func (d *Daemon) initScheduler(
 		QuotaLedger:        d.quota,
 		Forgetting:         d.forgetting,
 		Dream:              d.dreamSvc,
-		Extract:            d.extractSvc,
 		Distill:            d.distillSvc,
 		Catalog:            d.catalogSvc,
 		Importer:           d.importWorker,

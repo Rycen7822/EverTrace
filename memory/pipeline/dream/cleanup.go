@@ -1,7 +1,6 @@
 package dream
 
 import (
-	"encoding/json"
 	"log/slog"
 	"slices"
 	"sort"
@@ -36,7 +35,7 @@ type dreamMutation struct {
 }
 
 type cleanupApplyCtx struct {
-	Snap         *repoSnapshot
+	DB           *repoDB
 	Job          store.Job
 	Dreaming     config.DreamingConfig
 	RepoID       model.RepositoryID
@@ -50,9 +49,9 @@ type cleanupRunState struct {
 	NegativePairs    []NegativePair
 }
 
-func pendingMemberToPrompt(snap *repoSnapshot, m pendingMember) llm.DeepDreamPendingProposalItem {
+func pendingMemberToPrompt(m pendingMember) llm.DeepDreamPendingProposalItem {
 	p := m.Proposal
-	recurrence := snap.ProposalRecurrenceCount(p.ProposalID.String())
+	recurrence := m.RecurrenceCount
 	if len(m.RecurredDigestRefs) > 0 && recurrence < 0xFFFF {
 		recurrence++
 	}
@@ -115,7 +114,7 @@ func pendingMemberToPrompt(snap *repoSnapshot, m pendingMember) llm.DeepDreamPen
 	}
 }
 
-func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAllowed bool) preparedCleanupCall {
+func prepareCleanupCall(db *repoDB, cluster pendingCluster, autoAcceptAllowed bool) preparedCleanupCall {
 	clusterFeatures := make(map[string]struct{})
 	citedRefs := make(map[string]struct{})
 	for _, m := range cluster.Members {
@@ -133,7 +132,7 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 		}
 	}
 
-	digests, snippets, obsRefs := collectGroundedDigestsAndSnippets(snap, citedRefs, clusterFeatures, snap.RepoID)
+	digests, snippets, obsRefs := collectGroundedDigestsAndSnippets(db, citedRefs, clusterFeatures, db.RepoID)
 
 	targetKindStr := "atom"
 	if cluster.TargetKind == model.ProposalTargetProcedure {
@@ -149,15 +148,10 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 	var relatedScored []scoredActive
 	switch cluster.TargetKind {
 	case model.ProposalTargetAtom:
-		for _, atom := range snap.Atoms {
-			if atom.LifecycleStatus != model.AtomLifecycleActive {
-				continue
-			}
+		for _, row := range db.listActiveAtoms() {
+			atom := row.Atom
 			aRepo, _, ok := scopeRepoAndWorktree(atom.Scope)
-			if !ok || aRepo != snap.RepoID {
-				continue
-			}
-			if isAtomExfilBlocked(snap, atom) {
+			if !ok || aRepo != db.RepoID || isAtomExfilBlocked(db, atom) {
 				continue
 			}
 			sim := textguard.LexicalSimilarity(clusterFeatures, textguard.FeatureSet(textguard.AtomSearchText(atom.Value)))
@@ -180,8 +174,8 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 			}
 		}
 	case model.ProposalTargetProcedure:
-		for _, active := range snap.ActiveProcs {
-			if isProcExfilBlocked(snap, active.Revision) {
+		for _, active := range db.listActiveProcs() {
+			if isProcExfilBlocked(db, active.Revision) {
 				continue
 			}
 			d := active.Revision.Draft
@@ -222,7 +216,7 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 	relatedActive := make([]llm.DeepDreamActiveContextItem, len(relatedScored))
 	for i, s := range relatedScored {
 		relatedActive[i] = s.item
-		appendAdmissionSourceRefsWithDigests(snap, obsRefSet, s.citedRefs)
+		appendAdmissionSourceRefsWithDigests(db, obsRefSet, s.citedRefs)
 	}
 	mergedObsRefs := make([]string, 0, len(obsRefSet))
 	for r := range obsRefSet {
@@ -246,13 +240,13 @@ func prepareCleanupCall(snap *repoSnapshot, cluster pendingCluster, autoAcceptAl
 
 	promptProposals := make([]llm.DeepDreamPendingProposalItem, len(cluster.Members))
 	for i, m := range cluster.Members {
-		promptProposals[i] = pendingMemberToPrompt(snap, m)
+		promptProposals[i] = pendingMemberToPrompt(m)
 	}
 
 	return preparedCleanupCall{
 		Cluster: cluster,
 		Input: llm.DeepDreamCleanupInput{
-			RepositoryName:    snap.RepoDisplayName,
+			RepositoryName:    db.RepoDisplayName,
 			TargetKind:        targetKindStr,
 			Proposals:         promptProposals,
 			RelatedActive:     relatedActive,
@@ -447,7 +441,7 @@ func collectCorroboratingRefs(
 
 	for ref := range candSet {
 		if digID, err := model.ParseSemanticDigestID(ref); err == nil {
-			entry, ok := ctx.Snap.Digests[digID]
+			entry, ok := ctx.DB.getDigest(digID)
 			if !ok {
 				continue
 			}
@@ -455,16 +449,16 @@ func collectCorroboratingRefs(
 			if d.Status == model.DigestStatusRejectedInvalid || d.RepositoryID == nil || *d.RepositoryID != ctx.RepoID {
 				continue
 			}
-			if !DigestHasSuppressedDirectRef(ctx.Snap, d) {
+			if !DigestHasSuppressedDirectRef(ctx.DB, d) {
 				validDigests[ref] = struct{}{}
 			}
 			continue
 		}
 		if _, err := model.ParseSourceObservationID(ref); err == nil {
-			if ctx.Snap.IsDirectRefExfilBlocked(ref) {
+			if ctx.DB.IsDirectRefExfilBlocked(ref) {
 				continue
 			}
-			rec, ok := ctx.Snap.SourceByObs[ref]
+			rec, ok := ctx.DB.getSourceByObs(ref)
 			if !ok || rec.RepositoryID == nil || *rec.RepositoryID != ctx.RepoID {
 				continue
 			}
@@ -508,55 +502,6 @@ func collectCorroboratingRefs(
 	return nil, false
 }
 
-func evidenceExistsInSnapshot(snap *repoSnapshot, ref string) bool {
-	if _, err := model.ParseSourceReceiptID(ref); err == nil {
-		_, ok := snap.SourceByReceipt[ref]
-		return ok
-	}
-	if _, err := model.ParseSourceObservationID(ref); err == nil {
-		_, ok := snap.SourceByObs[ref]
-		return ok
-	}
-	if digID, err := model.ParseSemanticDigestID(ref); err == nil {
-		_, ok := snap.Digests[digID]
-		return ok
-	}
-	if revID, err := model.ParseRevisionID(ref); err == nil {
-		_, ok := snap.AtomRevisions[revID]
-		return ok
-	}
-	return false
-}
-
-func objectiveEvidenceExistsInSnapshot(snap *repoSnapshot, ref string) bool {
-	obsIsObjective := func(obsID string) bool {
-		rec, ok := snap.SourceByObs[obsID]
-		if !ok || rec.ObservationJSON == "" {
-			return false
-		}
-		var obs struct {
-			SourceRole   model.SourceRole   `json:"source_role"`
-			ContentTrust model.ContentTrust `json:"content_trust"`
-		}
-		if json.Unmarshal([]byte(rec.ObservationJSON), &obs) != nil {
-			return false
-		}
-		return (obs.SourceRole == model.SourceRoleTool || obs.SourceRole == model.SourceRoleHost) &&
-			obs.ContentTrust == model.ContentTrustObserved
-	}
-
-	if _, err := model.ParseSourceReceiptID(ref); err == nil {
-		if obsID, ok := snap.SourceByReceipt[ref]; ok {
-			return obsIsObjective(obsID)
-		}
-		return false
-	}
-	if _, err := model.ParseSourceObservationID(ref); err == nil {
-		return obsIsObjective(ref)
-	}
-	return false
-}
-
 func tryAutoAcceptDescriptive(
 	ctx *cleanupApplyCtx,
 	proposal model.RevisionProposal,
@@ -594,24 +539,24 @@ func tryAutoAcceptDescriptive(
 	}
 
 	for _, obsID := range draft.SourceObservationRefs {
-		if _, exists := ctx.Snap.SourceByObs[obsID.String()]; !exists {
+		if _, exists := ctx.DB.getSourceByObs(obsID.String()); !exists {
 			return nil, false
 		}
 	}
 	for _, ref := range draft.EvidenceRefs {
-		if !evidenceExistsInSnapshot(ctx.Snap, ref) {
+		if !ctx.DB.evidenceExists(ref) {
 			return nil, false
 		}
 	}
 	for _, rev := range slices.Concat(draft.SupportsRevisionRefs, draft.SupersedesRevisionRefs, draft.ContradictsRevisionRefs) {
-		if _, exists := ctx.Snap.AtomRevisions[rev]; !exists {
+		if _, exists := ctx.DB.getAtomRev(rev); !exists {
 			return nil, false
 		}
 	}
 
 	validPropRefs := make([]string, 0, len(proposal.EvidenceRefs))
 	for _, ref := range proposal.EvidenceRefs {
-		if evidenceExistsInSnapshot(ctx.Snap, ref) {
+		if ctx.DB.evidenceExists(ref) {
 			validPropRefs = append(validPropRefs, ref)
 		}
 	}
@@ -622,7 +567,7 @@ func tryAutoAcceptDescriptive(
 	if draft.EpistemicStatus == model.EpistemicSupported {
 		hasObjective := false
 		for _, ref := range atomEvidenceRefs {
-			if objectiveEvidenceExistsInSnapshot(ctx.Snap, ref) {
+			if ctx.DB.objectiveEvidenceExists(ref) {
 				hasObjective = true
 				break
 			}
@@ -632,7 +577,7 @@ func tryAutoAcceptDescriptive(
 		}
 	}
 
-	if classifyProposalDeletion(ctx.Snap, proposal) != deletionClear || isProposalExfilBlocked(ctx.Snap, proposal) {
+	if classifyProposalDeletion(ctx.DB, proposal) != deletionClear || isProposalExfilBlocked(ctx.DB, proposal) {
 		return nil, false
 	}
 
@@ -641,8 +586,8 @@ func tryAutoAcceptDescriptive(
 		return nil, false
 	}
 
-	for _, existing := range ctx.Snap.Atoms {
-		if DeepDreamAtomConflicts(draft, existing) {
+	for _, row := range ctx.DB.listActiveAtoms() {
+		if DeepDreamAtomConflicts(draft, row.Atom) {
 			return nil, false
 		}
 	}
@@ -734,7 +679,7 @@ func tryAutoAcceptDescriptive(
 }
 
 func admitPendingSuccessor(ctx *cleanupApplyCtx, next *model.RevisionProposal) bool {
-	switch classifyProposalDeletion(ctx.Snap, *next) {
+	switch classifyProposalDeletion(ctx.DB, *next) {
 	case deletionClear:
 		return true
 	case deletionFixedSuppression:
@@ -747,8 +692,8 @@ func admitPendingSuccessor(ctx *cleanupApplyCtx, next *model.RevisionProposal) b
 	}
 }
 
-func currentUnchangedAgent(snap *repoSnapshot, m pendingMember) (model.RevisionProposal, bool) {
-	live, ok := snap.Proposals[m.Proposal.ProposalID]
+func currentUnchangedAgent(db *repoDB, m pendingMember) (model.RevisionProposal, bool) {
+	live, ok := db.getCurrentProposal(m.Proposal.ProposalID)
 	if !ok {
 		return model.RevisionProposal{}, false
 	}
@@ -757,7 +702,7 @@ func currentUnchangedAgent(snap *repoSnapshot, m pendingMember) (model.RevisionP
 		live.CreatedBy != model.ProposalCreatedByAgent {
 		return model.RevisionProposal{}, false
 	}
-	if isProposalExfilBlocked(snap, live) {
+	if isProposalExfilBlocked(db, live) {
 		return model.RevisionProposal{}, false
 	}
 	return live, true
@@ -834,7 +779,7 @@ func (b *cleanupBatch) applyMerge(
 		if loserMember.Proposal.TargetKind != live.TargetKind || !member.Scope.contains(loserMember.Scope) {
 			continue
 		}
-		if loserLive, ok := currentUnchangedAgent(b.ctx.Snap, loserMember); ok {
+		if loserLive, ok := currentUnchangedAgent(b.ctx.DB, loserMember); ok {
 			losers = append(losers, loserLive)
 		}
 	}
@@ -957,7 +902,7 @@ func applyCleanupDecisions(
 		if !ok {
 			continue
 		}
-		live, ok := currentUnchangedAgent(ctx.Snap, member)
+		live, ok := currentUnchangedAgent(ctx.DB, member)
 		if !ok {
 			continue
 		}

@@ -6,8 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -21,85 +19,31 @@ import (
 	"evertrace/core/model"
 	"evertrace/core/security"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/pipetest"
 	"evertrace/memory/pipeline/segment"
 	"evertrace/memory/pipeline/synthesis"
 	"evertrace/memory/search"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 )
 
-func openTestStore(t *testing.T) *store.Store {
-	t.Helper()
-	dir := filepath.Join(t.TempDir(), "data")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatalf("mkdir store dir: %v", err)
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatalf("chmod store dir: %v", err)
-	}
-	st, err := store.Open(dir)
-	if err != nil {
-		t.Fatalf("open store: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
-}
+var (
+	openTestStore     = func(t *testing.T) *store.Store { return pipetest.OpenStore(t) }
+	strPtr            = memtest.StrPtr
+	i64Ptr            = memtest.Int64Ptr
+	mustJSON          = pipetest.MustJSON
+	leaseTestJob      = pipetest.LeaseJob
+	leaseJobAt        = pipetest.LeaseJobAt
+	deriveObs         = pipetest.DeriveObsAndReceipt
+	codexUserJSON     = pipetest.CodexUserJSON
+	codexAgentJSON    = pipetest.CodexAgentJSON
+	codexToolCallJSON = pipetest.CodexToolCallJSON
+	codexToolOutJSON  = pipetest.CodexToolOutJSON
+	writeChatJSON     = pipetest.WriteChatJSON
+)
 
-func strPtr(s string) *string { return &s }
-func i64Ptr(v int64) *int64   { return &v }
-
-func mustJSON(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
-}
-
-func leaseTestJob(t *testing.T, st *store.Store, job store.Job) store.Job {
-	t.Helper()
-	job.State = "leased"
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(job) }); err != nil {
-		t.Fatalf("leaseTestJob(%s): %v", job.JobID, err)
-	}
-	return job
-}
-
-func leaseJobAt(t *testing.T, st *store.Store, job store.Job, attempt int64, leaseUntil int64) store.Job {
-	t.Helper()
-	job.State = "leased"
-	if attempt > 0 {
-		job.Attempt = attempt
-	}
-	job.LeaseUntilUS = &leaseUntil
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(job) }); err != nil {
-		t.Fatalf("leaseJobAt(%s): %v", job.JobID, err)
-	}
-	return job
-}
-
-func deriveObs(t *testing.T, inst, rev, ident string) (model.SourceObservationID, model.SourceReceiptID) {
-	t.Helper()
-	obs, err := model.DeriveSourceObservationID(inst, rev, ident)
-	if err != nil {
-		t.Fatal(err)
-	}
-	src, err := model.DeriveSourceReceiptID(inst, rev, ident)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return obs, src
-}
-
-func codexUserJSON(text string) string {
-	return mustJSON(map[string]any{"type": "event_msg", "payload": map[string]any{"type": "user_message", "message": text}})
-}
-func codexAgentJSON(text string) string {
-	return mustJSON(map[string]any{"type": "event_msg", "payload": map[string]any{"type": "agent_message", "message": text}})
-}
-func codexToolCallJSON(name, args string) string {
-	return mustJSON(map[string]any{"type": "response_item", "payload": map[string]any{
-		"type": "function_call", "name": name, "arguments": args,
-	}})
-}
-func codexToolOutJSON(out string) string {
-	return mustJSON(map[string]any{"type": "response_item", "payload": map[string]any{"type": "function_call_output", "output": out}})
+func newMockLLMClient(t *testing.T, handler func(w http.ResponseWriter, r *http.Request)) (llm.SemanticClient, config.Config) {
+	return pipetest.NewMockLLMClient(t, "mock-synth-model", handler)
 }
 
 func seedNullableRecord(
@@ -234,40 +178,6 @@ func seedRichEpisode(t *testing.T, st *store.Store, sess, inst, prompt, label, g
 		t.Fatalf("seed rich episode: %v", err)
 	}
 	return ep
-}
-
-func newMockLLMClient(t *testing.T, handler func(w http.ResponseWriter, r *http.Request)) (llm.SemanticClient, config.Config) {
-	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(handler))
-	t.Cleanup(srv.Close)
-
-	cfg := config.DefaultConfig()
-	baseURL, err := config.ParseBaseURL(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.Llm.Enabled, cfg.Llm.Provider, cfg.Llm.BaseURL = true, "openai_compatible", baseURL
-	cfg.Llm.Model, cfg.Llm.APIKeyEnv = "mock-synth-model", "MOCK_SYNTH_KEY"
-	cfg.Llm.MaxConcurrency, cfg.Llm.UnlimitedTokenBudget, cfg.Llm.DailyCallBudget = 4, true, 100
-
-	client, err := llm.NewSemanticClient(cfg.Llm, llm.WithEnvLookup(func(k string) (string, bool) {
-		if k == "MOCK_SYNTH_KEY" {
-			return "secret-token", true
-		}
-		return "", false
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return client, cfg
-}
-
-func writeChatJSON(w http.ResponseWriter, contentJSON string, inTok, outTok int) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"choices": []map[string]any{{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": contentJSON}}},
-		"usage":   map[string]any{"prompt_tokens": inTok, "completion_tokens": outTok},
-	})
 }
 
 func TestMicroEpisodeZeroLLMSkip(t *testing.T) {

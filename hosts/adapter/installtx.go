@@ -44,11 +44,6 @@ func nextInstallNonce() string {
 
 type InstallFile struct {
 	path string
-	base string
-
-	parentFD  int
-	parentDev uint64
-	parentIno uint64
 
 	hasOriginal   bool
 	originalID    security.FileIdentity
@@ -60,18 +55,29 @@ type InstallFile struct {
 	hasDesired   bool
 	desiredBytes []byte
 
-	backupName string
 	backupPath string
-	hasBackup  bool
-	backupID   security.FileIdentity
-
-	tempName string
-	tempPath string
-	hasTemp  bool
+	tempPath   string
 
 	changed bool
 	mode    uint32
 	closed  bool
+}
+
+func mapSafeErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, ErrSafeInvalidPerms):
+		return ErrInstallInvalidPermissions
+	case errors.Is(err, ErrSafeInvalidType):
+		return ErrInstallInvalidType
+	case errors.Is(err, ErrSafeOversize):
+		return ErrInstallResourceExhausted
+	case errors.Is(err, ErrSafeChanged):
+		return ErrInstallConcurrentEdit
+	default:
+		return ErrInstallIO
+	}
 }
 
 func OpenInstallFile(path string) (*InstallFile, error) {
@@ -79,72 +85,47 @@ func OpenInstallFile(path string) (*InstallFile, error) {
 	if err != nil || len(parts) == 0 {
 		return nil, ErrInstallInvalidType
 	}
-	uid := uint32(os.Geteuid())
-
-	parentFD, parentSt, err := openNoSymlinkParentDir(filepath.Dir(path))
+	uid := []uint32{uint32(os.Geteuid())}
+	parent := filepath.Dir(path)
+	realDirs, err := AncestorsAreRealDirs(parent, false)
 	if err != nil {
-		return nil, err
+		return nil, mapSafeErr(err)
 	}
-	if parentSt.Mode&unix.S_IFMT != unix.S_IFDIR {
-		_ = unix.Close(parentFD)
+	if !realDirs {
 		return nil, ErrInstallInvalidType
 	}
-	if parentSt.Uid != uid || parentSt.Mode&0o022 != 0 {
-		_ = unix.Close(parentFD)
-		return nil, ErrInstallInvalidPermissions
+	if _, err := CheckDir(parent, uid); err != nil {
+		return nil, mapSafeErr(err)
 	}
 
-	base := parts[len(parts)-1]
-	f := &InstallFile{
-		path:      path,
-		base:      base,
-		parentFD:  parentFD,
-		parentDev: parentSt.Dev,
-		parentIno: parentSt.Ino,
-		mode:      0o600,
-	}
-
-	var st unix.Stat_t
-	err = security.FstatatNoEINTR(parentFD, base, &st, unix.AT_SYMLINK_NOFOLLOW)
+	f := &InstallFile{path: path, mode: 0o600}
+	st, err := LstatNoFollow(path)
 	if err == nil {
-		if st.Mode&unix.S_IFMT != unix.S_IFREG {
-			_ = f.Close()
-			return nil, ErrInstallInvalidType
-		}
-		if st.Uid != uid || st.Mode&0o022 != 0 {
-			_ = f.Close()
-			return nil, ErrInstallInvalidPermissions
+		if err := ValidateSafeStat(&st, unix.S_IFREG, uid); err != nil {
+			return nil, mapSafeErr(err)
 		}
 		if st.Size < 0 || st.Size > MaxInstallFileBytes {
-			_ = f.Close()
 			return nil, ErrInstallResourceExhausted
 		}
-		beforeID := security.FileIdentityFromStat(&st)
-		content, err := readExactAt(parentFD, base, beforeID)
+		content, err := os.ReadFile(path)
 		if err != nil {
-			_ = f.Close()
-			return nil, err
+			return nil, ErrInstallIO
+		}
+		if int64(len(content)) > MaxInstallFileBytes {
+			return nil, ErrInstallResourceExhausted
 		}
 		f.hasOriginal = true
-		f.originalID = beforeID
+		f.originalID = security.FileIdentityFromStat(&st)
 		f.originalBytes = content
-	} else if !errors.Is(err, unix.ENOENT) {
-		_ = f.Close()
-		return nil, ErrInstallIO
+	} else if !errors.Is(err, ErrSafeNotFound) {
+		return nil, mapSafeErr(err)
 	}
-
 	return f, nil
 }
 
 func (f *InstallFile) Close() error {
-	if f == nil || f.closed {
-		return nil
-	}
-	f.closed = true
-	if f.parentFD >= 0 {
-		err := unix.Close(f.parentFD)
-		f.parentFD = -1
-		return err
+	if f != nil {
+		f.closed = true
 	}
 	return nil
 }
@@ -155,9 +136,7 @@ func (f *InstallFile) Original() ([]byte, bool) {
 	if !f.hasOriginal {
 		return nil, false
 	}
-	out := make([]byte, len(f.originalBytes))
-	copy(out, f.originalBytes)
-	return out, true
+	return append([]byte(nil), f.originalBytes...), true
 }
 
 func (f *InstallFile) OriginalIdentity() (security.FileIdentity, bool) {
@@ -172,14 +151,10 @@ func (f *InstallFile) BackupPath() string { return f.backupPath }
 func (f *InstallFile) TempPath() string   { return f.tempPath }
 func (f *InstallFile) IsChanged() bool    { return f.changed }
 
-func (f *InstallFile) SetMode(mode uint32) {
-	f.mode = mode & 0o777
-}
+func (f *InstallFile) SetMode(mode uint32) { f.mode = mode & 0o777 }
 
 func (f *InstallFile) SetDesired(content []byte) {
-	cp := make([]byte, len(content))
-	copy(cp, content)
-	f.desiredBytes = cp
+	f.desiredBytes = append([]byte(nil), content...)
 	f.hasDesired = true
 }
 
@@ -192,10 +167,7 @@ func (f *InstallFile) IsUnchangedFromOriginal() bool {
 	if f.hasOriginal != f.hasDesired {
 		return false
 	}
-	if !f.hasOriginal {
-		return true
-	}
-	return bytes.Equal(f.originalBytes, f.desiredBytes)
+	return !f.hasOriginal || bytes.Equal(f.originalBytes, f.desiredBytes)
 }
 
 func (f *InstallFile) originalIDPtr() *security.FileIdentity {
@@ -215,41 +187,46 @@ func (f *InstallFile) publishedIDPtr() *security.FileIdentity {
 }
 
 func (f *InstallFile) Revalidate(expected *security.FileIdentity) error {
-	if f.closed || f.parentFD < 0 {
+	if f.closed {
 		return ErrInstallIO
 	}
-	parentPath := filepath.Dir(f.path)
-	var curParent, heldParent unix.Stat_t
-	if err := security.FstatatNoEINTR(unix.AT_FDCWD, parentPath, &curParent, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return ErrInstallIO
-	}
-	if err := security.FstatNoEINTR(f.parentFD, &heldParent); err != nil {
-		return ErrInstallIO
-	}
-	if curParent.Mode&unix.S_IFMT != unix.S_IFDIR ||
-		heldParent.Dev != curParent.Dev ||
-		heldParent.Ino != curParent.Ino ||
-		heldParent.Dev != f.parentDev ||
-		heldParent.Ino != f.parentIno {
-		return ErrInstallConcurrentEdit
-	}
-
-	var cur unix.Stat_t
-	err := security.FstatatNoEINTR(f.parentFD, f.base, &cur, unix.AT_SYMLINK_NOFOLLOW)
+	st, err := LstatNoFollow(f.path)
 	if expected == nil {
-		if errors.Is(err, unix.ENOENT) {
+		if errors.Is(err, ErrSafeNotFound) {
 			return nil
 		}
 		return ErrInstallConcurrentEdit
 	}
 	if err != nil {
-		if errors.Is(err, unix.ENOENT) {
+		if errors.Is(err, ErrSafeNotFound) {
 			return ErrInstallConcurrentEdit
 		}
 		return ErrInstallIO
 	}
-	if cur.Mode&unix.S_IFMT != unix.S_IFREG || !security.FileIdentityFromStat(&cur).SameStamp(*expected) {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || !security.FileIdentityFromStat(&st).SameStamp(*expected) {
 		return ErrInstallConcurrentEdit
+	}
+	return nil
+}
+
+func writePrivateFile(path string, data []byte, mode os.FileMode) error {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return ErrInstallIO
+	}
+	_, wErr := file.Write(data)
+	var chErr error
+	if wErr == nil && mode != 0o600 {
+		chErr = file.Chmod(mode)
+	}
+	var syncErr error
+	if wErr == nil && chErr == nil {
+		syncErr = file.Sync()
+	}
+	cErr := file.Close()
+	if wErr != nil || chErr != nil || syncErr != nil || cErr != nil {
+		_ = os.Remove(path)
+		return ErrInstallIO
 	}
 	return nil
 }
@@ -270,139 +247,43 @@ func (f *InstallFile) Publish() error {
 		}
 	}
 
+	parent := filepath.Dir(f.path)
 	if f.hasOriginal {
-		if err := f.writeBackup(); err != nil {
+		backupPath := filepath.Join(parent, ".evertrace-backup-"+nextInstallNonce())
+		if err := writePrivateFile(backupPath, f.originalBytes, 0o600); err != nil {
 			return err
 		}
-	}
-	if err := f.Revalidate(f.originalIDPtr()); err != nil {
-		return err
+		f.backupPath = backupPath
 	}
 
-	if f.hasDesired {
-		return f.publishReplacement()
-	}
-	if err := unix.Unlinkat(f.parentFD, f.base, 0); err != nil {
-		return ErrInstallIO
-	}
-	f.changed = true
-	f.hasPublished = false
-	if err := security.FsyncFD(f.parentFD); err != nil {
-		return ErrInstallIO
-	}
-	return nil
-}
-
-func (f *InstallFile) writeBackup() error {
-	backupName := ".evertrace-backup-" + nextInstallNonce()
-	backupPath := filepath.Join(filepath.Dir(f.path), backupName)
-	fd, err := security.OpenatNoEINTR(f.parentFD, backupName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err != nil {
-		return ErrInstallIO
-	}
-	f.backupName = backupName
-	f.backupPath = backupPath
-	f.hasBackup = true
-
-	writeErr := func() error {
-		if err := security.FchmodNoEINTR(fd, 0o600); err != nil {
-			return ErrInstallIO
-		}
-		if err := security.WriteAllFD(fd, f.originalBytes); err != nil {
-			return ErrInstallIO
-		}
-		if err := security.FsyncFD(fd); err != nil {
-			return ErrInstallIO
-		}
-		var st unix.Stat_t
-		if err := security.FstatNoEINTR(fd, &st); err != nil {
-			return ErrInstallIO
-		}
-		f.backupID = security.FileIdentityFromStat(&st)
-		return nil
-	}()
-	closeErr := unix.Close(fd)
-	if writeErr != nil {
-		return writeErr
-	}
-	if closeErr != nil {
-		return ErrInstallIO
-	}
-	if err := security.FsyncFD(f.parentFD); err != nil {
-		return ErrInstallIO
-	}
-	return nil
-}
-
-func (f *InstallFile) publishReplacement() error {
-	tmpName := ".evertrace-install-" + nextInstallNonce()
-	tmpPath := filepath.Join(filepath.Dir(f.path), tmpName)
-	fd, err := security.OpenatNoEINTR(f.parentFD, tmpName, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err != nil {
-		return ErrInstallIO
-	}
-	f.tempName = tmpName
-	f.tempPath = tmpPath
-	f.hasTemp = true
-
-	var heldTmpID security.FileIdentity
-	var hasHeldTmp bool
-
-	pubErr := func() error {
-		if err := security.WriteAllFD(fd, f.desiredBytes); err != nil {
-			return ErrInstallIO
-		}
-		if err := security.FchmodNoEINTR(fd, f.mode); err != nil {
-			return ErrInstallIO
-		}
-		if err := security.FsyncFD(fd); err != nil {
-			return ErrInstallIO
-		}
-		var st unix.Stat_t
-		if err := security.FstatNoEINTR(fd, &st); err != nil {
-			return ErrInstallIO
-		}
-		heldTmpID = security.FileIdentityFromStat(&st)
-		hasHeldTmp = true
-
-		if err := f.Revalidate(f.originalIDPtr()); err != nil {
-			return err
-		}
-		if err := security.RenameatNoEINTR(f.parentFD, tmpName, f.parentFD, f.base); err != nil {
+	if !f.hasDesired {
+		if err := os.Remove(f.path); err != nil {
 			return ErrInstallIO
 		}
 		f.changed = true
-		f.hasTemp = false
-		f.tempName = ""
-		f.tempPath = ""
-
-		// Re-stat the held fd after rename so publishedID reflects any post-rename ctime update.
-		var postSt unix.Stat_t
-		if err := security.FstatNoEINTR(fd, &postSt); err != nil {
-			return ErrInstallIO
-		}
-		f.publishedID = security.FileIdentityFromStat(&postSt)
-		f.hasPublished = true
-		if err := security.FsyncFD(f.parentFD); err != nil {
-			return ErrInstallIO
-		}
+		f.hasPublished = false
 		return nil
-	}()
-
-	if f.hasTemp && hasHeldTmp {
-		var curTmp unix.Stat_t
-		if err := security.FstatatNoEINTR(f.parentFD, tmpName, &curTmp, unix.AT_SYMLINK_NOFOLLOW); err == nil &&
-			curTmp.Mode&unix.S_IFMT == unix.S_IFREG &&
-			security.FileIdentityFromStat(&curTmp).SameStamp(heldTmpID) {
-			if unix.Unlinkat(f.parentFD, tmpName, 0) == nil {
-				f.hasTemp = false
-				f.tempName = ""
-				f.tempPath = ""
-			}
-		}
 	}
-	_ = unix.Close(fd)
-	return pubErr
+
+	tmpPath := filepath.Join(parent, ".evertrace-install-"+nextInstallNonce())
+	if err := writePrivateFile(tmpPath, f.desiredBytes, os.FileMode(f.mode)); err != nil {
+		return err
+	}
+	f.tempPath = tmpPath
+	if err := os.Rename(tmpPath, f.path); err != nil {
+		_ = os.Remove(tmpPath)
+		return ErrInstallIO
+	}
+	f.tempPath = ""
+	f.changed = true
+
+	st, err := LstatNoFollow(f.path)
+	if err != nil {
+		return ErrInstallIO
+	}
+	f.publishedID = security.FileIdentityFromStat(&st)
+	f.hasPublished = true
+	return nil
 }
 
 // Rollback restores the backup only if Revalidate proves no concurrent edit since Publish.
@@ -413,47 +294,26 @@ func (f *InstallFile) Rollback() error {
 	if err := f.Revalidate(f.publishedIDPtr()); err != nil {
 		return err
 	}
-
 	if f.hasOriginal {
-		if !f.hasBackup || f.backupName == "" {
+		if f.backupPath == "" {
 			return ErrInstallIO
-		}
-		uid := uint32(os.Geteuid())
-		var st unix.Stat_t
-		if err := security.FstatatNoEINTR(f.parentFD, f.backupName, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return ErrInstallIO
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFREG ||
-			st.Uid != uid ||
-			st.Mode&0o777 != 0o600 ||
-			!security.FileIdentityFromStat(&st).SameStamp(f.backupID) {
-			return ErrInstallConcurrentEdit
-		}
-		content, err := readExactAt(f.parentFD, f.backupName, f.backupID)
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(content, f.originalBytes) {
-			return ErrInstallConcurrentEdit
 		}
 		restoreMode := f.originalID.Mode & 0o777
 		if restoreMode == 0 || restoreMode&0o022 != 0 {
 			restoreMode = f.mode
 		}
-		if err := chmodAtRegular(f.parentFD, f.backupName, f.backupID, restoreMode); err != nil {
-			return err
-		}
-		if err := security.RenameatNoEINTR(f.parentFD, f.backupName, f.parentFD, f.base); err != nil {
+		if err := os.Chmod(f.backupPath, os.FileMode(restoreMode)); err != nil {
 			return ErrInstallIO
 		}
-	} else if f.hasPublished {
-		if err := unix.Unlinkat(f.parentFD, f.base, 0); err != nil {
+		if err := os.Rename(f.backupPath, f.path); err != nil {
 			return ErrInstallIO
 		}
+		return nil
 	}
-
-	if err := security.FsyncFD(f.parentFD); err != nil {
-		return ErrInstallIO
+	if f.hasPublished {
+		if err := os.Remove(f.path); err != nil {
+			return ErrInstallIO
+		}
 	}
 	return nil
 }
@@ -465,53 +325,49 @@ func EnsureInstallParent(dir string) error {
 	}
 	cur := "/"
 	for _, part := range parts {
-		next := filepath.Join(cur, part)
-		var st unix.Stat_t
-		err := unix.Fstatat(unix.AT_FDCWD, next, &st, unix.AT_SYMLINK_NOFOLLOW)
+		cur = filepath.Join(cur, part)
+		st, err := LstatNoFollow(cur)
 		if err == nil {
 			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 				return ErrInstallInvalidType
 			}
-			cur = next
 			continue
 		}
-		if !errors.Is(err, unix.ENOENT) {
+		if !errors.Is(err, ErrSafeNotFound) {
 			return ErrInstallIO
 		}
-		if err := unix.Mkdir(next, 0o700); err != nil && !errors.Is(err, unix.EEXIST) {
+		if err := os.Mkdir(cur, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 			return ErrInstallIO
 		}
-		if err := unix.Fstatat(unix.AT_FDCWD, next, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if st, err := LstatNoFollow(cur); err != nil {
 			return ErrInstallIO
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		} else if st.Mode&unix.S_IFMT != unix.S_IFDIR {
 			return ErrInstallInvalidType
 		}
-		cur = next
 	}
 	return nil
 }
 
 func DirExistsNoSymlink(dir string) (bool, error) {
-	parts, err := security.ValidateLexicalAbsolutePath(dir)
-	if err != nil {
+	if _, err := security.ValidateLexicalAbsolutePath(dir); err != nil {
 		return false, ErrInstallInvalidType
 	}
-	cur := "/"
-	for _, part := range parts {
-		cur = filepath.Join(cur, part)
-		var st unix.Stat_t
-		err := security.FstatatNoEINTR(unix.AT_FDCWD, cur, &st, unix.AT_SYMLINK_NOFOLLOW)
-		if err == nil {
-			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-				return false, ErrInstallInvalidType
-			}
-			continue
-		}
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
+	realDirs, err := AncestorsAreRealDirs(dir, true)
+	if err != nil {
 		return false, ErrInstallIO
+	}
+	if !realDirs {
+		return false, ErrInstallInvalidType
+	}
+	st, err := LstatNoFollow(dir)
+	if errors.Is(err, ErrSafeNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, ErrInstallIO
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return false, ErrInstallInvalidType
 	}
 	return true, nil
 }
@@ -526,53 +382,4 @@ func ShellQuotePath(path string) (string, error) {
 		}
 	}
 	return "'" + strings.ReplaceAll(path, "'", `'\''`) + "'", nil
-}
-
-func openNoSymlinkParentDir(parentPath string) (int, unix.Stat_t, error) {
-	fd, st, err := security.OpenNoSymlinkDir(parentPath)
-	if err != nil {
-		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, security.ErrInvalidPath) {
-			return -1, unix.Stat_t{}, ErrInstallInvalidType
-		}
-		return -1, unix.Stat_t{}, ErrInstallIO
-	}
-	return fd, st, nil
-}
-
-func readExactAt(parentFD int, name string, expected security.FileIdentity) ([]byte, error) {
-	buf, _, exists, err := ReadRegularNoFollowAt(parentFD, name, expected.Size, nil, &expected, true)
-	if err != nil {
-		switch {
-		case errors.Is(err, ErrSafeInvalidType):
-			return nil, ErrInstallInvalidType
-		case errors.Is(err, ErrSafeChanged), errors.Is(err, ErrSafeOversize):
-			return nil, ErrInstallConcurrentEdit
-		default:
-			return nil, ErrInstallIO
-		}
-	}
-	if !exists {
-		return nil, ErrInstallIO
-	}
-	return buf, nil
-}
-
-func chmodAtRegular(parentFD int, name string, expected security.FileIdentity, mode uint32) error {
-	fd, err := security.OpenatNoEINTR(parentFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return ErrInstallIO
-	}
-	defer unix.Close(fd)
-
-	var st unix.Stat_t
-	if err := security.FstatNoEINTR(fd, &st); err != nil {
-		return ErrInstallIO
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || !security.FileIdentityFromStat(&st).SameStamp(expected) {
-		return ErrInstallConcurrentEdit
-	}
-	if err := security.FchmodNoEINTR(fd, mode); err != nil {
-		return ErrInstallIO
-	}
-	return nil
 }

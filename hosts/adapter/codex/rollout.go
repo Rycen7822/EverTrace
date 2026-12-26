@@ -310,32 +310,11 @@ func (*Adapter) WalkPage(
 	if limit <= 0 {
 		return adapter.WalkPageResult{Exhausted: true}, nil
 	}
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if !budget.Deadline.IsZero() {
-		ctx, cancel = context.WithDeadline(ctx, budget.Deadline)
-		defer cancel()
-	}
-	maxEntries := budget.MaxEntries
-	if maxEntries <= 0 {
-		maxEntries = 4096
-	}
-	seenEntries := 0
-	listDir := func(rel string) ([]security.DirectoryEntry, error) {
-		remaining := maxEntries - seenEntries
-		if remaining <= 0 {
-			return nil, security.ErrLimitExceeded
-		}
-		entries, err := root.ListDirectory(ctx, rel, remaining)
-		if err != nil {
-			return nil, err
-		}
-		seenEntries += len(entries)
-		return entries, nil
-	}
+	pager := adapter.NewWalkPager(root, budget, 4096)
+	defer pager.Close()
 
 	var res adapter.WalkPageResult
-	years, err := listDir("")
+	years, err := pager.ListDir("", security.ErrLimitExceeded)
 	if err != nil {
 		return res, err
 	}
@@ -346,7 +325,7 @@ func (*Adapter) WalkPage(
 		if adapter.CompletedDirectory(year.Name, after) {
 			continue
 		}
-		months, err := listDir(year.Name)
+		months, err := pager.ListDir(year.Name, security.ErrLimitExceeded)
 		if err != nil {
 			return res, err
 		}
@@ -358,7 +337,7 @@ func (*Adapter) WalkPage(
 			if adapter.CompletedDirectory(monthPath, after) {
 				continue
 			}
-			days, err := listDir(monthPath)
+			days, err := pager.ListDir(monthPath, security.ErrLimitExceeded)
 			if err != nil {
 				return res, err
 			}
@@ -370,7 +349,7 @@ func (*Adapter) WalkPage(
 				if adapter.CompletedDirectory(dayPath, after) {
 					continue
 				}
-				files, err := listDir(dayPath)
+				files, err := pager.ListDir(dayPath, security.ErrLimitExceeded)
 				if err != nil {
 					return res, err
 				}

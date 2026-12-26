@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 
-	"evertrace/core/canonical"
 	"evertrace/storage/store"
 )
 
@@ -19,36 +18,7 @@ func SuppressionRefHashForObservation(obsID string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func ConfirmedPrefixDigest(
-	sourceInstance string,
-	sourceRevision string,
-	start int64,
-	end int64,
-	previous *string,
-	casRef string,
-) (string, error) {
-	if sourceInstance == "" || sourceRevision == "" || casRef == "" || start < 0 || end <= start {
-		return "", ErrInvalidRecord
-	}
-	prevVal := canonical.Null()
-	if previous != nil {
-		prevVal = canonical.String(*previous)
-	}
-	d, err := canonical.SHA256(ConfirmedPrefixTag, 1, canonical.Seq(
-		canonical.String(sourceInstance),
-		canonical.String(sourceRevision),
-		canonical.Int64(start),
-		canonical.Int64(end),
-		prevVal,
-		canonical.String(casRef),
-	))
-	if err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidRecord, err)
-	}
-	return hex.EncodeToString(d[:]), nil
-}
-
-type ConfirmedPrefixState struct {
+type watermarkState struct {
 	sourceInstance   string
 	sourceRevision   string
 	previousRevision *string
@@ -56,21 +26,18 @@ type ConfirmedPrefixState struct {
 	admissionSeq     int64
 	originFence      *int64
 
-	localEnd     int64
-	localDigest  *string
-	prefixEnd    int64
-	prefixDigest *string
+	localEnd  int64
+	prefixEnd int64
 }
 
-func NewConfirmedPrefixState(
+func newWatermarkState(
 	existing *store.SourceWatermark,
-	sourceInstance string,
-	sourceRevision string,
+	sourceInstance, sourceRevision string,
 	previousRevision *string,
 	revisionMode string,
 	originFence *int64,
 	admissionSeq int64,
-) (*ConfirmedPrefixState, error) {
+) (*watermarkState, error) {
 	if sourceInstance == "" || sourceRevision == "" {
 		return nil, ErrInvalidRecord
 	}
@@ -78,25 +45,22 @@ func NewConfirmedPrefixState(
 		revisionMode = "append"
 	}
 	if existing == nil {
-		var fenceCopy *int64
-		localStart := int64(0)
-		if originFence != nil {
-			if *originFence < 0 {
-				return nil, ErrInvalidRecord
-			}
-			v := *originFence
-			fenceCopy = &v
-			localStart = v
-		}
-		return &ConfirmedPrefixState{
+		st := &watermarkState{
 			sourceInstance:   sourceInstance,
 			sourceRevision:   sourceRevision,
 			previousRevision: cloneOptStr(previousRevision),
 			revisionMode:     revisionMode,
 			admissionSeq:     admissionSeq,
-			originFence:      fenceCopy,
-			localEnd:         localStart,
-		}, nil
+		}
+		if originFence != nil {
+			if *originFence < 0 {
+				return nil, ErrInvalidRecord
+			}
+			f := *originFence
+			st.originFence = &f
+			st.localEnd = f
+		}
+		return st, nil
 	}
 
 	if existing.SourceInstanceID != sourceInstance || existing.SourceRevision != sourceRevision {
@@ -108,74 +72,45 @@ func NewConfirmedPrefixState(
 		if originFence != nil && *existing.EarlierFenceByte != *originFence {
 			return nil, ErrStoreCorrupt
 		}
-		v := *existing.EarlierFenceByte
-		fence = &v
+		f := *existing.EarlierFenceByte
+		fence = &f
 	} else if originFence != nil {
-		v := *originFence
-		fence = &v
+		f := *originFence
+		fence = &f
 	}
 
-	var (
-		localEnd     int64
-		localDigest  *string
-		prefixEnd    int64
-		prefixDigest *string
-	)
+	var prefixEnd int64
 	if fence != nil {
-		if existing.EarlierFenceByte == nil || existing.EarlierThroughByte == nil {
+		if existing.EarlierFenceByte == nil || existing.EarlierThroughByte == nil || existing.SourceSequence < *fence {
 			return nil, ErrStoreCorrupt
-		}
-		f := *fence
-		if existing.ConfirmedPrefixDigest != nil {
-			if existing.SourceSequence <= f {
-				return nil, ErrStoreCorrupt
-			}
-			localEnd = existing.SourceSequence
-			localDigest = cloneOptStr(existing.ConfirmedPrefixDigest)
-		} else {
-			if existing.SourceSequence != f {
-				return nil, ErrStoreCorrupt
-			}
-			localEnd = f
 		}
 		prefixEnd = *existing.EarlierThroughByte
-		prefixDigest = cloneOptStr(existing.EarlierPrefixDigest)
-	} else {
-		if existing.EarlierFenceByte != nil || (existing.SourceSequence > 0 && existing.ConfirmedPrefixDigest == nil) {
-			return nil, ErrStoreCorrupt
-		}
-		localEnd = existing.SourceSequence
-		localDigest = cloneOptStr(existing.ConfirmedPrefixDigest)
 	}
 
 	prevRev := cloneOptStr(existing.PreviousRevision)
 	if prevRev == nil {
 		prevRev = cloneOptStr(previousRevision)
 	}
-	revMode := existing.RevisionMode
-	if revMode == "" {
-		revMode = revisionMode
+	if existing.RevisionMode != "" {
+		revisionMode = existing.RevisionMode
 	}
-	admSeq := existing.AdmissionSeq
-	if admSeq == 0 {
-		admSeq = admissionSeq
+	if existing.AdmissionSeq != 0 {
+		admissionSeq = existing.AdmissionSeq
 	}
 
-	return &ConfirmedPrefixState{
+	return &watermarkState{
 		sourceInstance:   sourceInstance,
 		sourceRevision:   sourceRevision,
 		previousRevision: prevRev,
-		revisionMode:     revMode,
-		admissionSeq:     admSeq,
+		revisionMode:     revisionMode,
+		admissionSeq:     admissionSeq,
 		originFence:      fence,
-		localEnd:         localEnd,
-		localDigest:      localDigest,
+		localEnd:         existing.SourceSequence,
 		prefixEnd:        prefixEnd,
-		prefixDigest:     prefixDigest,
 	}, nil
 }
 
-func (s *ConfirmedPrefixState) Covers(start, end int64) bool {
+func (s *watermarkState) Covers(start, end int64) bool {
 	if s == nil || start < 0 || end <= start {
 		return false
 	}
@@ -189,56 +124,40 @@ func (s *ConfirmedPrefixState) Covers(start, end int64) bool {
 	return end <= s.localEnd
 }
 
-func (s *ConfirmedPrefixState) Advance(start, end int64, casRef string) (store.SourceWatermark, error) {
-	if start < 0 || end <= start || casRef == "" {
+func (s *watermarkState) Advance(start, end int64) (store.SourceWatermark, error) {
+	if start < 0 || end <= start {
 		return store.SourceWatermark{}, ErrInvalidRecord
 	}
 	if s.originFence != nil && start < *s.originFence && end > *s.originFence {
 		return store.SourceWatermark{}, ErrInvalidRecord
 	}
 
-	var (
-		cursor *int64
-		prev   **string
-	)
+	cursor := &s.localEnd
 	if s.originFence != nil && end <= *s.originFence {
 		cursor = &s.prefixEnd
-		prev = &s.prefixDigest
-	} else {
-		cursor = &s.localEnd
-		prev = &s.localDigest
 	}
 	if start != *cursor {
 		return store.SourceWatermark{}, fmt.Errorf("%w: non-contiguous byte range [%d,%d) expected start %d", ErrInvalidRecord, start, end, *cursor)
 	}
-
-	digest, err := ConfirmedPrefixDigest(s.sourceInstance, s.sourceRevision, start, end, *prev, casRef)
-	if err != nil {
-		return store.SourceWatermark{}, err
-	}
 	*cursor = end
-	*prev = &digest
-
 	return s.Watermark(0), nil
 }
 
-func (s *ConfirmedPrefixState) Watermark(updatedSeq int64) store.SourceWatermark {
+func (s *watermarkState) Watermark(updatedSeq int64) store.SourceWatermark {
 	wm := store.SourceWatermark{
-		SourceInstanceID:      s.sourceInstance,
-		SourceRevision:        s.sourceRevision,
-		PreviousRevision:      cloneOptStr(s.previousRevision),
-		RevisionMode:          s.revisionMode,
-		AdmissionSeq:          s.admissionSeq,
-		SourceSequence:        s.localEnd,
-		ConfirmedPrefixDigest: cloneOptStr(s.localDigest),
-		UpdatedSeq:            updatedSeq,
+		SourceInstanceID: s.sourceInstance,
+		SourceRevision:   s.sourceRevision,
+		PreviousRevision: cloneOptStr(s.previousRevision),
+		RevisionMode:     s.revisionMode,
+		AdmissionSeq:     s.admissionSeq,
+		SourceSequence:   s.localEnd,
+		UpdatedSeq:       updatedSeq,
 	}
 	if s.originFence != nil {
 		f := *s.originFence
 		t := s.prefixEnd
 		wm.EarlierFenceByte = &f
 		wm.EarlierThroughByte = &t
-		wm.EarlierPrefixDigest = cloneOptStr(s.prefixDigest)
 	}
 	return wm
 }

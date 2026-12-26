@@ -2,7 +2,6 @@ package dream
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -49,12 +48,6 @@ func (s *Service) ExecuteWithOptions(
 	started := s.clock.Now()
 	nowUS := s.clock.NowUS()
 
-	var jobBudget llm.JobBudget
-	if job.BudgetJSON != "" {
-		_ = json.Unmarshal([]byte(job.BudgetJSON), &jobBudget)
-	}
-	selfReserved := llm.ClaimReservation(jobBudget)
-
 	var (
 		stage1Prompts    []preparedCleanupCall
 		stage2Prompts    []preparedActiveCall
@@ -90,25 +83,25 @@ func (s *Service) ExecuteWithOptions(
 			maxClusters = int(*opts.RemainingCalls)
 		}
 
-		snap, err := loadRepoSnapshot(ctx, rx, repoID, s.forgetting)
+		db, err := openRepoDB(ctx, rx, repoID, s.forgetting)
 		if err != nil {
 			return err
 		}
-		if snap.RepoBlocked {
+		if db.RepoBlocked {
 			return ErrBaseConflict
 		}
 
-		stage1Clusters := buildPendingClusters(snap, maxClusters)
+		stage1Clusters := buildPendingClusters(db, maxClusters)
 		stage1Prompts = make([]preparedCleanupCall, 0, len(stage1Clusters))
 		for _, cl := range stage1Clusters {
-			stage1Prompts = append(stage1Prompts, prepareCleanupCall(snap, cl, cfg.Dreaming.DeepAutoAcceptDescriptive))
+			stage1Prompts = append(stage1Prompts, prepareCleanupCall(db, cl, cfg.Dreaming.DeepAutoAcceptDescriptive))
 		}
 
 		remAfterStage1 := maxClusters - len(stage1Prompts)
 		if remAfterStage1 < 0 {
 			remAfterStage1 = 0
 		}
-		stage2Prompts = prepareActiveCalls(snap, remAfterStage1)
+		stage2Prompts = prepareActiveCalls(db, remAfterStage1)
 
 		obsSet := make(map[string]struct{})
 		for _, call := range stage1Prompts {
@@ -235,157 +228,152 @@ func (s *Service) ExecuteWithOptions(
 
 	var (
 		outcome    ExecOutcome
-		commitAtUS int64
-	)
-
-	err = s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		commitAtUS = s.clock.NowUS()
-		if job.LeaseUntilUS == nil || commitAtUS >= *job.LeaseUntilUS {
-			return ErrLeaseExpired
-		}
-		leaseOK, err := tx.JobLeaseMatches(job)
-		if err != nil {
-			return err
-		}
-		if !leaseOK {
-			return ErrLeaseExpired
-		}
-		cur, err := isCurrentInReader(tx, job)
-		if err != nil {
-			return err
-		}
-		if !cur {
-			return ErrBaseConflict
-		}
-		if len(allPromptObsRefs) > 0 {
-			if _, err := checkRefsAdmissionInReader(tx, repoID, allPromptObsRefs); err != nil {
-				return err
+	)
+	if job.LeaseUntilUS == nil || commitAtUS >= *job.LeaseUntilUS {
+		return ExecOutcome{Usage: spent}, ErrLeaseExpired
+	}
+
+	err = extract.CommitGuardedJob(
+		ctx, s.store, job, isCurrentInReader,
+		extract.AccessCheckInput{RepoIDs: []model.RepositoryID{repoID}},
+		commitAtUS,
+		func(tx *store.Tx) (string, error) {
+			if len(allPromptObsRefs) > 0 {
+				if _, err := checkRefsAdmissionInReader(tx, repoID, allPromptObsRefs); err != nil {
+					return "", err
+				}
 			}
-		}
 
-		freshSnap, err := loadRepoSnapshot(ctx, tx, repoID, s.forgetting)
-		if err != nil {
-			return err
-		}
-		if freshSnap.RepoBlocked {
-			return ErrBaseConflict
-		}
+			freshDB, err := openRepoDB(ctx, tx, repoID, s.forgetting)
+			if err != nil {
+				return "", err
+			}
+			if freshDB.RepoBlocked {
+				return "", ErrBaseConflict
+			}
 
-		var mutations []dreamMutation
-		applied := 0
-		cleanupRun := &cleanupRunState{}
-		cleanupCtx := &cleanupApplyCtx{
-			Snap:         freshSnap,
-			Job:          job,
-			Dreaming:     cfg.Dreaming,
-			RepoID:       repoID,
-			OccurredAtUS: commitAtUS,
-		}
-		for _, res := range stage1Results {
-			muts, cnt := applyCleanupDecisions(cleanupCtx, res.cluster, res.output, cleanupRun)
-			mutations = append(mutations, muts...)
-			applied += cnt
-		}
+			var stage1Muts []dreamMutation
+			applied := 0
+			cleanupRun := &cleanupRunState{}
+			cleanupCtx := &cleanupApplyCtx{
+				DB:           freshDB,
+				Job:          job,
+				Dreaming:     cfg.Dreaming,
+				RepoID:       repoID,
+				OccurredAtUS: commitAtUS,
+			}
+			for _, res := range stage1Results {
+				muts, cnt := applyCleanupDecisions(cleanupCtx, res.cluster, res.output, cleanupRun)
+				stage1Muts = append(stage1Muts, muts...)
+				applied += cnt
+			}
 
-		activeRun := newActiveRunState()
-		activeCtx := &activeApplyCtx{
-			Snap:         freshSnap,
-			Job:          job,
-			RepoID:       repoID,
-			OccurredAtUS: commitAtUS,
-		}
-		for _, res := range stage2Results {
-			muts, cnt := applyActiveOps(activeCtx, res.cluster, res.output, activeRun)
-			mutations = append(mutations, muts...)
-			applied += cnt
-		}
-
-		for _, m := range mutations {
-			switch m.Kind {
-			case mutationProposal:
-				if m.Proposal == nil {
-					continue
-				}
-				var fallback *model.Scope
-				if sc, ok := proposalResolvedScope(freshSnap, *m.Proposal); ok {
-					fallback = &sc
-				}
-				row, err := store.ProposalRowFromModel(*m.Proposal, fallback, true, commitAtUS)
-				if err != nil {
-					return err
-				}
-				if err := tx.UpsertProposal(row); err != nil {
-					return err
-				}
-			case mutationAtom:
-				if m.Atom == nil {
-					continue
-				}
-				row, err := store.AtomRowFromModel(*m.Atom, true, commitAtUS)
-				if err != nil {
-					return err
-				}
-				if err := tx.UpsertAtom(row); err != nil {
-					return err
-				}
-				if _, err := tx.UpsertSearchDoc(store.AtomSearchDocFromModel(*m.Atom, commitAtUS)); err != nil {
-					return err
-				}
-				for _, obsID := range m.Atom.SourceObservationRefs {
-					if err := tx.UpsertRelation(store.Relation{
-						RelationKind: "atom_from_source_observation",
-						SourceID:     m.Atom.RevisionID.String(),
-						TargetID:     obsID.String(),
-					}); err != nil {
-						return err
+			for _, m := range stage1Muts {
+				switch m.Kind {
+				case mutationProposal:
+					if m.Proposal == nil {
+						continue
+					}
+					var fallback *model.Scope
+					if sc, ok := proposalResolvedScope(freshDB, *m.Proposal); ok {
+						fallback = &sc
+					}
+					row, err := store.ProposalRowFromModel(*m.Proposal, fallback, true, commitAtUS)
+					if err != nil {
+						return "", err
+					}
+					if err := tx.UpsertProposal(row); err != nil {
+						return "", err
+					}
+				case mutationAtom:
+					if m.Atom == nil {
+						continue
+					}
+					row, err := store.AtomRowFromModel(*m.Atom, true, commitAtUS)
+					if err != nil {
+						return "", err
+					}
+					if err := tx.UpsertAtom(row); err != nil {
+						return "", err
+					}
+					if _, err := tx.UpsertSearchDoc(store.AtomSearchDocFromModel(*m.Atom, commitAtUS)); err != nil {
+						return "", err
+					}
+					for _, obsID := range m.Atom.SourceObservationRefs {
+						if err := tx.UpsertRelation(store.Relation{
+							RelationKind: "atom_from_source_observation",
+							SourceID:     m.Atom.RevisionID.String(),
+							TargetID:     obsID.String(),
+						}); err != nil {
+							return "", err
+						}
 					}
 				}
 			}
-		}
 
-		resultRef := fmt.Sprintf("%s:%d:%d", repoID, commitAtUS, applied)
-		if err := extract.UpsertSucceededJob(tx, job, commitAtUS, resultRef); err != nil {
-			return err
-		}
+			activeRun := newActiveRunState()
+			activeCtx := &activeApplyCtx{
+				DB:           freshDB,
+				Emitter:      extract.NewProposalEmitter(tx, nil, commitAtUS, Kind, nil),
+				Job:          job,
+				RepoID:       repoID,
+				OccurredAtUS: commitAtUS,
+			}
+			for _, res := range stage2Results {
+				cnt, err := applyActiveOps(activeCtx, res.cluster, res.output, activeRun)
+				if err != nil {
+					return "", err
+				}
+				applied += cnt
+			}
 
-		for _, ref := range cleanupRun.IgnoredProposals {
-			if _, err := tx.RecordProposalAudit(ref.ProposalID.String(), ref.RevisionID.String(), 1, 0, commitAtUS); err != nil {
-				return err
+			for _, ref := range cleanupRun.IgnoredProposals {
+				if _, err := tx.RecordProposalAudit(ref.ProposalID.String(), ref.RevisionID.String(), 1, 0, commitAtUS); err != nil {
+					return "", err
+				}
 			}
-		}
-		for _, ref := range cleanupRun.RevivedProposals {
-			if _, err := tx.RecordProposalAudit(ref.ProposalID.String(), ref.RevisionID.String(), 0, 1, commitAtUS); err != nil {
-				return err
+			for _, ref := range cleanupRun.RevivedProposals {
+				if _, err := tx.RecordProposalAudit(ref.ProposalID.String(), ref.RevisionID.String(), 0, 1, commitAtUS); err != nil {
+					return "", err
+				}
 			}
-		}
-		allPairs := make([]NegativePair, 0, len(cleanupRun.NegativePairs)+len(activeRun.NegativePairs))
-		allPairs = append(allPairs, cleanupRun.NegativePairs...)
-		allPairs = append(allPairs, activeRun.NegativePairs...)
-		for _, pair := range allPairs {
-			if err := tx.UpsertNegativePair(pair.ScopeKind, pair.LeftID, pair.LeftRev, pair.RightID, pair.RightRev, commitAtUS); err != nil {
-				return err
+			allPairs := make([]NegativePair, 0, len(cleanupRun.NegativePairs)+len(activeRun.NegativePairs))
+			allPairs = append(allPairs, cleanupRun.NegativePairs...)
+			allPairs = append(allPairs, activeRun.NegativePairs...)
+			for _, pair := range allPairs {
+				if err := tx.UpsertNegativePair(pair.ScopeKind, pair.LeftID, pair.LeftRev, pair.RightID, pair.RightRev, commitAtUS); err != nil {
+					return "", err
+				}
 			}
-		}
 
-		acceptedIDs := make([]model.AtomID, len(cleanupRun.AcceptedAtoms))
-		for i, a := range cleanupRun.AcceptedAtoms {
-			acceptedIDs[i] = a.AtomID
-		}
-		outcome = ExecOutcome{
-			Applied:           applied,
-			Stage1Clusters:    len(stage1Prompts),
-			Stage2Clusters:    len(stage2Prompts),
-			AutoAcceptedAtoms: acceptedIDs,
-			IgnoredProposals:  cleanupRun.IgnoredProposals,
-			RevivedProposals:  cleanupRun.RevivedProposals,
-			NegativePairs:     allPairs,
-			ResultRef:         resultRef,
-		}
-		return nil
-	})
+			acceptedIDs := make([]model.AtomID, len(cleanupRun.AcceptedAtoms))
+			for i, a := range cleanupRun.AcceptedAtoms {
+				acceptedIDs[i] = a.AtomID
+			}
+			resultRef := fmt.Sprintf("%s:%d:%d", repoID, commitAtUS, applied)
+			outcome = ExecOutcome{
+				Applied:           applied,
+				Stage1Clusters:    len(stage1Prompts),
+				Stage2Clusters:    len(stage2Prompts),
+				AutoAcceptedAtoms: acceptedIDs,
+				IgnoredProposals:  cleanupRun.IgnoredProposals,
+				RevivedProposals:  cleanupRun.RevivedProposals,
+				NegativePairs:     allPairs,
+				ResultRef:         resultRef,
+			}
+			return resultRef, nil
+		},
+	)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ExecOutcome{Usage: spent}, ctxErr
+		}
+		if errors.Is(err, extract.ErrLeaseExpired) {
+			return ExecOutcome{Usage: spent}, ErrLeaseExpired
+		}
+		if errors.Is(err, extract.ErrBaseConflict) {
+			return ExecOutcome{Usage: spent}, ErrBaseConflict
 		}
 		return ExecOutcome{Usage: spent}, err
 	}
@@ -400,13 +388,8 @@ func (s *Service) ExecuteWithOptions(
 	outcome.Usage = spent
 
 	if s.quota != nil && !spent.IsZero() {
-		if err := llm.SettleNonSynthesisUsage(ctx, s.quota, Kind, "succeeded", "completed", spent, selfReserved, commitAtUS); err != nil {
+		if err := s.quota.RecordExtraUsage(ctx, spent, commitAtUS); err != nil {
 			slog.Warn("failed to record deep dream llm usage", "job_id", job.JobID, "err", err)
-		}
-	}
-	if hook, ok := s.forgetting.(VitalityNotifyHook); ok {
-		if err := hook.OnDreamCommitted(ctx, outcome, commitAtUS); err != nil {
-			slog.Warn("forgetting bridge post-commit hook failed", "job_id", job.JobID, "err", err)
 		}
 	}
 	return outcome, nil

@@ -366,24 +366,20 @@ func (f QueryFacetSet) PermitsEvidenceSurfaces() bool {
 	return f.RecordStates == nil
 }
 
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
 func (f QueryFacetSet) Clone() QueryFacetSet {
 	out := f
-	if f.CaptureCompleteness != nil {
-		v := *f.CaptureCompleteness
-		out.CaptureCompleteness = &v
-	}
-	if f.ScopeBoundary != nil {
-		v := *f.ScopeBoundary
-		out.ScopeBoundary = &v
-	}
-	if f.SourceBoundary != nil {
-		v := *f.SourceBoundary
-		out.SourceBoundary = &v
-	}
-	if f.AnswerShape != nil {
-		v := *f.AnswerShape
-		out.AnswerShape = &v
-	}
+	out.CaptureCompleteness = clonePtr(f.CaptureCompleteness)
+	out.ScopeBoundary = clonePtr(f.ScopeBoundary)
+	out.SourceBoundary = clonePtr(f.SourceBoundary)
+	out.AnswerShape = clonePtr(f.AnswerShape)
 	out.TargetAnchors = append([]string(nil), f.TargetAnchors...)
 	out.ExactIdentifiers = append([]string(nil), f.ExactIdentifiers...)
 	out.ConditionLiterals = append([]string(nil), f.ConditionLiterals...)
@@ -655,18 +651,6 @@ type GetRequest struct {
 	Workspace string
 	Input     string
 	Anchor    QueryAnchor
-}
-
-type GetResult struct {
-	RequestID    string                `json:"request_id"`
-	Status       ServiceStatus         `json:"status"`
-	Scope        string                `json:"scope"`
-	Freshness    string                `json:"freshness"`
-	Completeness RetrievalCompleteness `json:"completeness"`
-	Items        []ServiceItem         `json:"items"`
-	Warnings     []string              `json:"warnings"`
-	Truncated    bool                  `json:"truncated"`
-	NextRefs     []string              `json:"next_refs"`
 }
 
 type VitalityOverlaySnapshot struct {

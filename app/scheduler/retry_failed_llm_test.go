@@ -37,13 +37,6 @@ func TestRunOnce_RetriesFailedTransientNonSynthesisLLMJobs(t *testing.T) {
 		okJSON         string
 	}{
 		{
-			name:           "asset_extraction_v1_503_then_200",
-			kind:           JobKindAssetExtraction,
-			deepEnabled:    true,
-			maxTasksPerRun: 8,
-			okJSON:         `{"ops":[{"draft_idx":0,"action":"add","target_id":null,"merged_value":null,"reason":"distinct"}]}`,
-		},
-		{
 			name:           "procedure_distillation_v1_503_then_200",
 			kind:           JobKindProcedureDistillation,
 			deepEnabled:    true,
@@ -211,7 +204,6 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 	repoDistOK := model.NewRepositoryID().String()
 
 	segOK := makeFailed(JobKindSessionSegmentation, "seg:ok", "sess:1", 1, 2, cfgHash, &modelID, &pastBackoff, termTransient)
-	extOK := makeFailed(JobKindAssetExtraction, "ext:ok", "rev:1", 1, 2, cfgHash, &modelID, &pastBackoff, termTransient)
 	distOK := makeFailed(JobKindProcedureDistillation, "dist:ok", repoDistOK, 1, 2, cfgHash, &modelID, &pastBackoff, termTransient)
 	dreamManOK := makeFailed(
 		JobKindDeepDream, dream.ManualKeyPrefix+repoManual+":r1", repoManual,
@@ -219,38 +211,38 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 	)
 
 	dreamSchedDisabled := makeFailed(JobKindDeepDream, "deep_dream_v1:sched:1", repoSched, 1, 2, cfgHash, &modelID, &pastBackoff, termTransient)
-	exhausted := makeFailed(JobKindAssetExtraction, "ext:exhausted", "rev:2", 1, MaxLLMAttempts, cfgHash, &modelID, &pastBackoff, termTransient)
-	unsupported := makeFailed(JobKindAssetExtraction, "ext:unsupported", "rev:3", 1, 2, cfgHash, &modelID, &pastBackoff, termUnsupported)
-	staleHash := makeFailed(JobKindAssetExtraction, "ext:stale-hash", "rev:4", 1, 2, otherHash, &modelID, &pastBackoff, termTransient)
-	wrongModel := makeFailed(JobKindAssetExtraction, "ext:wrong-model", "rev:5", 1, 2, cfgHash, &otherModel, &pastBackoff, termTransient)
-	supOld := makeFailed(JobKindAssetExtraction, "ext:sup", "rev:6", 1, 2, cfgHash, &modelID, &pastBackoff, termTransient)
-	supNew := makeSucceeded(JobKindAssetExtraction, "ext:sup", "rev:6b", 2)
+	exhausted := makeFailed(JobKindSessionSegmentation, "seg:exhausted", "sess:2", 1, MaxLLMAttempts, cfgHash, &modelID, &pastBackoff, termTransient)
+	unsupported := makeFailed(JobKindSessionSegmentation, "seg:unsupported", "sess:3", 1, 2, cfgHash, &modelID, &pastBackoff, termUnsupported)
+	staleHash := makeFailed(JobKindSessionSegmentation, "seg:stale-hash", "sess:4", 1, 2, otherHash, &modelID, &pastBackoff, termTransient)
+	wrongModel := makeFailed(JobKindSessionSegmentation, "seg:wrong-model", "sess:5", 1, 2, cfgHash, &otherModel, &pastBackoff, termTransient)
+	supOld := makeFailed(JobKindSessionSegmentation, "seg:sup", "sess:6", 1, 2, cfgHash, &modelID, &pastBackoff, termTransient)
+	supNew := makeSucceeded(JobKindSessionSegmentation, "seg:sup", "sess:6b", 2)
 	distBusyActive := makeQueuedJob(JobKindProcedureDistillation, "dist:busy:new", repoBusy, 2, 2, 1, cfgHash, &modelID, `{"max_wall_time_ms":60000}`)
 	distBusyFailed := makeFailed(JobKindProcedureDistillation, "dist:busy:old", repoBusy, 1, 2, cfgHash, &modelID, &pastBackoff, termTransient)
 
 	upsertBatch(st,
-		segOK, extOK, distOK, dreamManOK,
+		segOK, distOK, dreamManOK,
 		dreamSchedDisabled, exhausted, unsupported, staleHash, wrongModel,
 		supOld, supNew, distBusyActive, distBusyFailed,
 	)
-	prevSeqExt := mustGetJob(t, st, extOK.JobID).UpdatedSeq
+	prevSeqSeg := mustGetJob(t, st, segOK.JobID).UpdatedSeq
 
 	n, err := retryFailedNonSynthesisLLMJobs(context.Background(), st, cfg, cfgHash, nowUS, PerLaneLimit)
 	if err != nil {
 		t.Fatalf("retryFailedNonSynthesisLLMJobs: %v", err)
 	}
-	if n != 4 {
-		t.Fatalf("expected exactly 4 eligible jobs retried, got %d", n)
+	if n != 3 {
+		t.Fatalf("expected exactly 3 eligible jobs retried, got %d", n)
 	}
 
-	for _, id := range []string{segOK.JobID, extOK.JobID, distOK.JobID, dreamManOK.JobID} {
+	for _, id := range []string{segOK.JobID, distOK.JobID, dreamManOK.JobID} {
 		got := mustGetJob(t, st, id)
 		if got.State != "queued" || got.Attempt != 3 || got.BackoffUntilUS != nil || got.TerminalJSON != nil {
 			t.Fatalf("expected job %s requeued cleanly, got %+v", id, got)
 		}
 	}
-	if got := mustGetJob(t, st, extOK.JobID); got.UpdatedSeq <= prevSeqExt {
-		t.Fatalf("expected updated_seq to advance on requeue: prev=%d got=%d", prevSeqExt, got.UpdatedSeq)
+	if got := mustGetJob(t, st, segOK.JobID); got.UpdatedSeq <= prevSeqSeg {
+		t.Fatalf("expected updated_seq to advance on requeue: prev=%d got=%d", prevSeqSeg, got.UpdatedSeq)
 	}
 
 	for _, id := range []string{
@@ -276,10 +268,10 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 
 	upsertBatch(stWake,
 		makeFailed(JobKindDeepDream, "dd:sched:fut", repoSched, 1, 2, cfgHash, &modelID, &futureBackoff, termTransient),
-		makeFailed(JobKindAssetExtraction, "ext:exh:fut", "rev:f1", 1, MaxLLMAttempts, cfgHash, &modelID, &futureBackoff, termTransient),
-		makeFailed(JobKindAssetExtraction, "ext:unsup:fut", "rev:f2", 1, 2, cfgHash, &modelID, &futureBackoff, termUnsupported),
-		makeFailed(JobKindAssetExtraction, "ext:sup:fut", "rev:f3", 1, 2, cfgHash, &modelID, &futureBackoff, termTransient),
-		makeSucceeded(JobKindAssetExtraction, "ext:sup:fut", "rev:f3b", 2),
+		makeFailed(JobKindSessionSegmentation, "seg:exh:fut", "sess:f1", 1, MaxLLMAttempts, cfgHash, &modelID, &futureBackoff, termTransient),
+		makeFailed(JobKindSessionSegmentation, "seg:unsup:fut", "sess:f2", 1, 2, cfgHash, &modelID, &futureBackoff, termUnsupported),
+		makeFailed(JobKindSessionSegmentation, "seg:sup:fut", "sess:f3", 1, 2, cfgHash, &modelID, &futureBackoff, termTransient),
+		makeSucceeded(JobKindSessionSegmentation, "seg:sup:fut", "sess:f3b", 2),
 	)
 
 	wakeNone, err := sched.ComputeNextWakeAt(context.Background(), false)
@@ -291,7 +283,7 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 	}
 
 	upsertBatch(stWake,
-		makeFailed(JobKindAssetExtraction, "ext:ok:fut", "rev:f4", 1, 2, cfgHash, &modelID, &futureBackoff, termTransient),
+		makeFailed(JobKindSessionSegmentation, "seg:ok:fut", "sess:f4", 1, 2, cfgHash, &modelID, &futureBackoff, termTransient),
 	)
 
 	wakeEligible, err := sched.ComputeNextWakeAt(context.Background(), false)
@@ -299,7 +291,7 @@ func TestRetryFailedNonSynthesisLLMJobs_GuardsAndComputeNextWakeAt(t *testing.T)
 		t.Fatalf("ComputeNextWakeAt(eligible): %v", err)
 	}
 	if d := wakeEligible.Sub(clk.Now()); d < 14*time.Second || d > 16*time.Second {
-		t.Fatalf("expected ~15s wake for retryable failed asset_extraction_v1, got %v", d)
+		t.Fatalf("expected ~15s wake for retryable failed session_segmentation, got %v", d)
 	}
 
 	endpoint, _ := llm.LLMEndpointForConfig(cfg.Llm)

@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"slices"
@@ -273,4 +274,53 @@ func HasControlChars(s string) bool {
 		}
 	}
 	return false
+}
+
+// WalkPager tracks shared context deadline and entry-count budgets across host WalkPage implementations.
+type WalkPager struct {
+	root       *security.ConfinedRoot
+	ctx        context.Context
+	cancel     context.CancelFunc
+	maxEntries int
+	seen       int
+}
+
+func NewWalkPager(root *security.ConfinedRoot, budget WalkBudget, defaultMax int) *WalkPager {
+	ctx := context.Background()
+	var cancel context.CancelFunc
+	if !budget.Deadline.IsZero() {
+		ctx, cancel = context.WithDeadline(ctx, budget.Deadline)
+	}
+	maxEntries := budget.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = defaultMax
+	}
+	return &WalkPager{root: root, ctx: ctx, cancel: cancel, maxEntries: maxEntries}
+}
+
+func (p *WalkPager) Close() {
+	if p.cancel != nil {
+		p.cancel()
+	}
+}
+
+func (p *WalkPager) Context() context.Context { return p.ctx }
+func (p *WalkPager) Remaining() int           { return p.maxEntries - p.seen }
+func (p *WalkPager) Consume(n int)            { p.seen += n }
+
+func (p *WalkPager) ListDir(rel string, budgetErr error) ([]security.DirectoryEntry, error) {
+	rem := p.Remaining()
+	if rem <= 0 {
+		return nil, budgetErr
+	}
+	entries, err := p.root.ListDirectory(p.ctx, rel, rem)
+	if err != nil {
+		var limErr *security.LimitExceededError
+		if errors.As(err, &limErr) {
+			return nil, budgetErr
+		}
+		return nil, err
+	}
+	p.seen += len(entries)
+	return entries, nil
 }

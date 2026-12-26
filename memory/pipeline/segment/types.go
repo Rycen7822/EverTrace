@@ -6,7 +6,6 @@ import (
 	"github.com/google/uuid"
 
 	"evertrace/core/canonical"
-	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
 	"evertrace/storage/store"
@@ -115,7 +114,6 @@ type UncutBuffer struct {
 	SessionID            string
 	RepositoryID         model.RepositoryID
 	WorktreeID           model.WorktreeID
-	WorktreeIDs          []model.WorktreeID
 	Items                []BufferItem
 	BoundaryMessages     []llm.BoundaryMessageInput
 	CanonicalMessageObs  []model.SourceObservationID
@@ -146,43 +144,6 @@ type CutSlice struct {
 	WorktreeID            model.WorktreeID
 	StartedAtUS           int64
 	EndedAtUS             int64
-}
-
-type TaskScopeMembership struct {
-	RepositoryInstanceID *model.RepositoryID                 `json:"repository_instance_id"`
-	WorktreeInstanceIDs  codec.NonNilSlice[model.WorktreeID] `json:"worktree_instance_ids"`
-}
-
-type TaskPayload struct {
-	TaskID                model.TaskID                           `json:"task_id"`
-	RevisionID            model.RevisionID                       `json:"revision_id"`
-	PredecessorRevisionID *model.RevisionID                      `json:"predecessor_revision_id"`
-	RequestRootRefs       codec.NonNilSlice[string]              `json:"request_root_refs"`
-	CanonicalGoal         string                                 `json:"canonical_goal"`
-	ScopeMemberships      codec.NonNilSlice[TaskScopeMembership] `json:"scope_memberships"`
-	IdentityConfidence    string                                 `json:"identity_confidence"`
-	Lifecycle             string                                 `json:"lifecycle"`
-	CreatedAtUS           int64                                  `json:"created_at_us"`
-	ClosedAtUS            *int64                                 `json:"closed_at_us"`
-	SourceWatermark       uint64                                 `json:"source_watermark"`
-}
-
-type WorkstreamPayload struct {
-	WorkstreamID              model.WorkstreamID                  `json:"workstream_id"`
-	RevisionID                model.RevisionID                    `json:"revision_id"`
-	PredecessorRevisionID     *model.RevisionID                   `json:"predecessor_revision_id"`
-	TaskID                    model.TaskID                        `json:"task_id"`
-	RepositoryInstanceID      *model.RepositoryID                 `json:"repository_instance_id"`
-	WorktreeInstanceIDs       codec.NonNilSlice[model.WorktreeID] `json:"worktree_instance_ids"`
-	ActiveWorktreeInstanceID  *model.WorktreeID                   `json:"active_worktree_instance_id"`
-	Status                    string                              `json:"status"`
-	RootGoal                  string                              `json:"root_goal"`
-	WorkstreamGoal            string                              `json:"workstream_goal"`
-	TargetFamily              string                              `json:"target_family"`
-	HypothesisOrFailureFamily string                              `json:"hypothesis_or_failure_family"`
-	AcceptanceBoundary        string                              `json:"acceptance_boundary"`
-	PhaseContract             model.PhaseContract                 `json:"phase_contract"`
-	SourceWatermark           uint64                              `json:"source_watermark"`
 }
 
 type ExecuteOutcome struct {

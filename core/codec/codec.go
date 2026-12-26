@@ -19,7 +19,6 @@ var (
 	ErrTrailingData         = errors.New("codec: trailing tokens after json value")
 	ErrDuplicateKey         = errors.New("codec: duplicate json object key")
 	ErrUnknownField         = errors.New("codec: unknown json field")
-	ErrMissingDiscriminator = errors.New("codec: missing discriminator field")
 	ErrUnknownDiscriminator = errors.New("codec: unknown discriminator value")
 )
 
@@ -193,50 +192,4 @@ func (s *NonNilSlice[T]) UnmarshalJSON(data []byte) error {
 	}
 	*s = NonNilSlice[T](raw)
 	return nil
-}
-
-func PeekTag(data []byte, tagField string) (string, error) {
-	if !utf8.Valid(data) {
-		return "", ErrInvalidUTF8
-	}
-	dec := jsontext.NewDecoder(bytes.NewReader(data), strictSyntaxOpts)
-	tok, err := dec.ReadToken()
-	if err != nil {
-		return "", wrapDecodeError(err)
-	}
-	if tok.Kind() != '{' {
-		return "", fmt.Errorf("%w: expected json object for %q", ErrMissingDiscriminator, tagField)
-	}
-
-	var found bool
-	var tagVal string
-	for dec.PeekKind() != '}' {
-		keyTok, err := dec.ReadToken()
-		if err != nil {
-			return "", wrapDecodeError(err)
-		}
-		key := keyTok.String()
-		valRaw, err := dec.ReadValue()
-		if err != nil {
-			return "", wrapDecodeError(err)
-		}
-		if key == tagField {
-			if err := UnmarshalStrict(valRaw, &tagVal); err != nil {
-				return "", fmt.Errorf("%w: field %q must be string: %v", ErrMissingDiscriminator, tagField, err)
-			}
-			found = true
-		}
-	}
-	if _, err := dec.ReadToken(); err != nil {
-		return "", wrapDecodeError(err)
-	}
-	if extra, err := dec.ReadToken(); err == nil {
-		return "", fmt.Errorf("%w: unexpected %v", ErrTrailingData, extra.Kind())
-	} else if !errors.Is(err, io.EOF) {
-		return "", fmt.Errorf("%w: %v", ErrTrailingData, err)
-	}
-	if !found {
-		return "", fmt.Errorf("%w: %q", ErrMissingDiscriminator, tagField)
-	}
-	return tagVal, nil
 }

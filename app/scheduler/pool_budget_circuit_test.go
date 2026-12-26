@@ -91,13 +91,12 @@ func TestLLMPool_FourWayConcurrencyAndSameTargetSerialization(t *testing.T) {
 			}
 		}
 
-		extJob := makeQueuedJob(
-			JobKindAssetExtraction,
-			"asset_extraction_v1:"+model.NewSemanticDigestID().String(),
+		return tx.UpsertJob(makeQueuedJob(
+			JobKindSemanticSynthesis,
+			fmt.Sprintf("semantic_synthesis_v1:%s:second", eps[0].RevisionID),
 			eps[0].RevisionID.String(),
-			2, 1, 1, cfgHash, &m, string(budgetBytes),
-		)
-		return tx.UpsertJob(extJob)
+			0, 1, 1, cfgHash, &m, string(budgetBytes),
+		))
 	}); err != nil {
 		t.Fatalf("seed pool jobs: %v", err)
 	}
@@ -113,20 +112,6 @@ func TestLLMPool_FourWayConcurrencyAndSameTargetSerialization(t *testing.T) {
 		fourWayOnce         sync.Once
 		completedCount      atomic.Int32
 	)
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		if err := tx.Conn().Exec(`DELETE FROM jobs WHERE kind = 'asset_extraction_v1'`); err != nil {
-			return err
-		}
-		return tx.UpsertJob(makeQueuedJob(
-			JobKindSemanticSynthesis,
-			fmt.Sprintf("semantic_synthesis_v1:%s:second", eps[0].RevisionID),
-			eps[0].RevisionID.String(),
-			0, 1, 1, cfgHash, &m, string(budgetBytes),
-		))
-	}); err != nil {
-		t.Fatalf("replace same-target job: %v", err)
-	}
 
 	sched, err := New(Options{
 		Store:     st,
@@ -306,10 +291,7 @@ func TestDeferLLMBudget_800d3a56_InFlightLeasedNeverParksToMidnight(t *testing.T
 	}
 	cfgHash := effCfg.Hash()
 
-	ledger, err := llm.NewQuotaLedger(st.DataDir(), llm.WithQuotaClock(clk))
-	if err != nil {
-		t.Fatalf("NewQuotaLedger: %v", err)
-	}
+	ledger := llm.NewStoreQuotaLedger(st, llm.WithQuotaClock(clk))
 
 	repoID := model.NewRepositoryID()
 	wtID := model.NewWorktreeID()
@@ -447,10 +429,7 @@ func TestDeferLLMBudget_800d3a56_InFlightLeasedNeverParksToMidnight(t *testing.T
 func TestNonSynthesisClaimSettlement_NoLeakNoDoubleCount(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 12, 25, 13, 0, 0, 0, time.UTC))
 	st := openTestStore(t, clk)
-	ledger, err := llm.NewQuotaLedger(st.DataDir(), llm.WithQuotaClock(clk))
-	if err != nil {
-		t.Fatalf("NewQuotaLedger: %v", err)
-	}
+	ledger := llm.NewStoreQuotaLedger(st, llm.WithQuotaClock(clk))
 
 	cfg := config.DefaultConfig().Llm
 	cfg.DailyInputTokenBudget = 120_000
@@ -462,56 +441,29 @@ func TestNonSynthesisClaimSettlement_NoLeakNoDoubleCount(t *testing.T) {
 	outMax := uint64(4_096)
 	calls := uint32(2)
 	bBytes, _ := codec.MarshalCanonical(llm.JobBudget{
-		MaxInputTokens:  &inMax,
-		MaxOutputTokens: &outMax,
-		MaxCalls:        &calls,
-		MaxWallTimeMs:   30_000,
+		MaxInputTokens: &inMax, MaxOutputTokens: &outMax, MaxCalls: &calls, MaxWallTimeMs: 30_000,
 	})
 	reserved := llm.ClaimReservation(llm.JobBudget{
-		MaxInputTokens:  &inMax,
-		MaxOutputTokens: &outMax,
-		MaxCalls:        &calls,
-		MaxWallTimeMs:   30_000,
+		MaxInputTokens: &inMax, MaxOutputTokens: &outMax, MaxCalls: &calls, MaxWallTimeMs: 30_000,
 	})
 
-	extJob := makeQueuedJob(JobKindAssetExtraction, "ext:1", "rev:1", 2, 1, 1, cfgHash, &m, string(bBytes))
-	extJob.State = "succeeded"
+	distillJob := makeQueuedJob(JobKindProcedureDistillation, "distill:1", "rev:1", 2, 1, 1, cfgHash, &m, string(bBytes))
+	distillJob.State = "succeeded"
 	termOK := store.EncodeTerminalAudit("succeeded", "completed", nil)
-	extJob.TerminalJSON = &termOK
-	extJob.OccurredAtUS = clk.NowUS()
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(extJob)
-	}); err != nil {
-		t.Fatalf("upsert ext job: %v", err)
+	distillJob.TerminalJSON = &termOK
+	distillJob.OccurredAtUS = clk.NowUS()
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(distillJob) }); err != nil {
+		t.Fatal(err)
 	}
 	spent := llm.Usage{InputTokens: 1_500, OutputTokens: 300, Calls: 1, WallTimeUS: 50_000}
-	if err := llm.SettleNonSynthesisUsage(context.Background(), ledger, JobKindAssetExtraction, "succeeded", "completed", spent, reserved, clk.NowUS()); err != nil {
-		t.Fatalf("settle succeeded: %v", err)
+	if err := ledger.RecordExtraUsage(context.Background(), spent, clk.NowUS()); err != nil {
+		t.Fatalf("RecordExtraUsage: %v", err)
 	}
 
 	dailySrc := llm.DailyUsageFunc(st.ReadDailyLLMUsage)
-	allowed, hasLeased, err := ledger.CanAdmitLocked(context.Background(), dailySrc, cfg, reserved, clk.NowUS())
+	allowed, hasLeased, err := ledger.CanAdmitJobLocked(context.Background(), dailySrc, cfg, reserved, clk.NowUS(), "")
 	if err != nil || !allowed || hasLeased {
-		t.Fatalf("expected non-synthesis succeeded claim released (allowed=true, hasLeased=false), got (%v, %v, %v)", allowed, hasLeased, err)
-	}
-
-	failJob := makeQueuedJob(JobKindProcedureDistillation, "distill:fail", "repo:1", 3, 1, 1, cfgHash, &m, string(bBytes))
-	failJob.State = "failed"
-	termFail := store.EncodeTerminalAudit("failed", "source_unavailable", nil)
-	failJob.TerminalJSON = &termFail
-	failJob.OccurredAtUS = clk.NowUS()
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertJob(failJob)
-	}); err != nil {
-		t.Fatalf("upsert fail job: %v", err)
-	}
-	beforeInteractive := ledger.InteractiveUsage(clk.NowUS())
-	if err := llm.SettleNonSynthesisUsage(context.Background(), ledger, JobKindProcedureDistillation, "failed", "source_unavailable", spent, reserved, clk.NowUS()); err != nil {
-		t.Fatalf("settle failed: %v", err)
-	}
-	afterInteractive := ledger.InteractiveUsage(clk.NowUS())
-	if afterInteractive != beforeInteractive {
-		t.Fatalf("double-count regression: interactive usage changed from %+v to %+v when claim remained charged", beforeInteractive, afterInteractive)
+		t.Fatalf("expected non-synthesis succeeded claim released, got (%v, %v, %v)", allowed, hasLeased, err)
 	}
 }
 
@@ -677,12 +629,12 @@ func TestPlanIncompatibleJobs_ConfigReloadEvictionAndImmediateWakeup(t *testing.
 	futureBackoff := clk.NowUS() + 3_600_000_000
 	ddOld := makeQueuedJob(JobKindDeepDream, "deep_dream_v1:repo:old:1", model.NewRepositoryID().String(), 4, 1, 1, oldHash, &m1, "")
 	ddOld.BackoffUntilUS = &futureBackoff
-	extOld := makeQueuedJob(JobKindAssetExtraction, "asset_extraction_v1:old", model.NewRevisionID().String(), 2, 1, 1, oldHash, &m1, "")
+	distOld := makeQueuedJob(JobKindProcedureDistillation, "procedure_distillation_v1:old", model.NewRepositoryID().String(), 2, 1, 1, oldHash, &m1, "")
 	impOld := makeQueuedJob(JobKindSessionImport, "session_import:codex:reload-test", "src:r1", 1, 1, 1, oldHash, nil, `{"max_items":16,"max_bytes":262144,"max_wall_time_ms":250}`)
 	impOld.AlgorithmRevision = "session_import_v2"
 
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for _, j := range []store.Job{ddOld, extOld, impOld} {
+		for _, j := range []store.Job{ddOld, distOld, impOld} {
 			if err := tx.UpsertJob(j); err != nil {
 				return err
 			}
@@ -744,21 +696,21 @@ func TestPlanIncompatibleJobs_ConfigReloadEvictionAndImmediateWakeup(t *testing.
 
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		var ddCur, extCur, impCur, impLatest *store.Job
+		var ddCur, distCur, impCur, impLatest *store.Job
 		_ = st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
 			ddCur, _ = rx.GetJob(ddOld.JobID)
-			extCur, _ = rx.GetJob(extOld.JobID)
+			distCur, _ = rx.GetJob(distOld.JobID)
 			impCur, _ = rx.GetJob(impOld.JobID)
 			impLatest, _ = rx.LatestJobByIdempotencyKey(JobKindSessionImport, impOld.IdempotencyKey)
 			return nil
 		})
 		if ddCur != nil && ddCur.State == "failed" &&
-			extCur != nil && extCur.State == "failed" &&
+			distCur != nil && distCur.State == "failed" &&
 			impCur != nil && impCur.State == "failed" &&
 			impLatest != nil && impLatest.JobID != impOld.JobID && impLatest.ConfigHash == eff2.Hash() {
-			if ddCur.Attempt != 1 || extCur.Attempt != 1 || impCur.Attempt != 1 {
-				t.Fatalf("evicted jobs must NOT hold a lease / increment attempt: dd=%d ext=%d imp=%d",
-					ddCur.Attempt, extCur.Attempt, impCur.Attempt)
+			if ddCur.Attempt != 1 || distCur.Attempt != 1 || impCur.Attempt != 1 {
+				t.Fatalf("evicted jobs must NOT hold a lease / increment attempt: dd=%d dist=%d imp=%d",
+					ddCur.Attempt, distCur.Attempt, impCur.Attempt)
 			}
 			if audit, ok := store.DecodeTerminalAudit(ddCur.TerminalJSON); !ok || audit.Reason != "unsupported" {
 				t.Fatalf("expected failed/unsupported audit on ddOld, got %+v", audit)
@@ -769,8 +721,8 @@ func TestPlanIncompatibleJobs_ConfigReloadEvictionAndImmediateWakeup(t *testing.
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for immediate config-reload eviction (dd=%+v ext=%+v imp=%+v latest=%+v)",
-				ddCur, extCur, impCur, impLatest)
+			t.Fatalf("timed out waiting for immediate config-reload eviction (dd=%+v dist=%+v imp=%+v latest=%+v)",
+				ddCur, distCur, impCur, impLatest)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
@@ -870,7 +822,7 @@ func TestScheduler_ManualDeepDreamBypassAndForgettingWhenLLMDisabled(t *testing.
 	if _, err := schedNoLLM.RunOnce(context.Background()); err != nil {
 		t.Fatalf("RunOnce forgetting with llm disabled: %v", err)
 	}
-	if got := forgEngine.Overlay().LastSweepAtUS(); got != clk.NowUS() {
+	if got := forgEngine.LastSweepAtUS(); got != clk.NowUS() {
 		t.Fatalf("expected mechanical forgetting sweep at %d with llm.enabled=false, got %d", clk.NowUS(), got)
 	}
 }
@@ -894,10 +846,7 @@ func TestDeferLLMBudget_800d3a56_SameTickConcurrentSettle(t *testing.T) {
 	}
 	cfgHash := effCfg.Hash()
 
-	ledger, err := llm.NewQuotaLedger(st.DataDir(), llm.WithQuotaClock(clk))
-	if err != nil {
-		t.Fatalf("NewQuotaLedger: %v", err)
-	}
+	ledger := llm.NewStoreQuotaLedger(st, llm.WithQuotaClock(clk))
 
 	repoID := model.NewRepositoryID()
 	wtID := model.NewWorktreeID()

@@ -328,7 +328,7 @@ func TestDiagnosticsDailyLLMUsageAndBudgets(t *testing.T) {
 
 	if err := env.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		return tx.UpsertJob(store.Job{
-			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-dream-2", Kind: "asset_extraction_v1",
+			JobID: opsMustJobID(t).String(), IdempotencyKey: "k-dream-2", Kind: "procedure_distillation_v1",
 			TargetRevision: "ep:9", TargetWatermark: 1, TargetGeneration: 1, AlgorithmRevision: "v1",
 			State: "succeeded", Attempt: 1, ConfigHash: cfgHash, BudgetJSON: `{}`,
 			TerminalJSON: opsPtr(`{"outcome":"completed","usage":{"calls":2,"input_tokens":600,"output_tokens":300}}`),

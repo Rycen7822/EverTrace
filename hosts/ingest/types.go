@@ -10,8 +10,6 @@ import (
 const (
 	MaxBatchRows = 200
 
-	ConfirmedPrefixTag = "session_import_confirmed_prefix"
-
 	CanonicalizationVersion uint32 = 1
 
 	ArchiveModeExternalIndexed = "external_indexed"

@@ -12,7 +12,6 @@ import (
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/distill"
 	"evertrace/memory/pipeline/dream"
-	"evertrace/memory/pipeline/extract"
 	"evertrace/storage/store"
 )
 
@@ -23,7 +22,6 @@ const (
 
 	JobKindSemanticSynthesis     = llm.JobKindSemanticSynthesis
 	JobKindDeepDream             = llm.JobKindDeepDream
-	JobKindAssetExtraction       = llm.JobKindAssetExtraction
 	JobKindProcedureDistillation = llm.JobKindProcedureDistillation
 	JobKindSessionSegmentation   = llm.JobKindSessionSegmentation
 
@@ -126,10 +124,9 @@ type Options struct {
 
 	Forgetting *forgetting.Engine
 	Dream      *dream.Service
-	Extract    *extract.Service
 	Distill    *distill.Service
-	Catalog  importer.CatalogSyncer
-	Importer importer.SessionImporter
+	Catalog    importer.CatalogSyncer
+	Importer   importer.SessionImporter
 
 	CoreAutoHandler    CoreAutoHandler
 	MaintenanceBarrier *MaintenanceBarrier

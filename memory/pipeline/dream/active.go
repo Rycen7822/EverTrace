@@ -9,6 +9,7 @@ import (
 	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/store"
 )
@@ -26,7 +27,8 @@ type preparedActiveCall struct {
 }
 
 type activeApplyCtx struct {
-	Snap         *repoSnapshot
+	DB           *repoDB
+	Emitter      *extract.ProposalEmitter
 	Job          store.Job
 	RepoID       model.RepositoryID
 	OccurredAtUS int64
@@ -78,7 +80,7 @@ func appendOverlappingClusters[T any](
 	entries []activeItemEntry[T],
 	scopeKind string,
 	hasNewDigests bool,
-	snap *repoSnapshot,
+	db *repoDB,
 	overlap func(a, b activeItemEntry[T]) bool,
 	idRev func(T) (string, string),
 	buildCluster func([]T) activeCluster,
@@ -89,7 +91,7 @@ func appendOverlappingClusters[T any](
 		}
 		idA, revA := idRev(a.item)
 		idB, revB := idRev(b.item)
-		return !snap.IsNegativePair(scopeKind, idA, revA, idB, revB)
+		return !db.IsNegativePair(scopeKind, idA, revA, idB, revB)
 	}) {
 		if len(idxs) < 2 {
 			continue
@@ -97,7 +99,7 @@ func appendOverlappingClusters[T any](
 		fresh := hasNewDigests
 		if !fresh {
 			for _, idx := range idxs {
-				if entries[idx].seq > snap.LastRunSeq {
+				if entries[idx].seq > db.LastRunSeq {
 					fresh = true
 					break
 				}
@@ -142,17 +144,17 @@ func selectStaleActiveItems[T any, ID comparable](
 	return stale
 }
 
-func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiveCall {
-	if remainingBudget <= 0 || snap == nil {
+func prepareActiveCalls(db *repoDB, remainingBudget int) []preparedActiveCall {
+	if remainingBudget <= 0 || db == nil {
 		return nil
 	}
 
 	newDigests := make([]activeDigestFeats, 0)
-	for _, entry := range snap.Digests {
-		if entry.Seq <= snap.LastRunSeq {
+	for _, entry := range db.listRepoDigests() {
+		if entry.Seq <= db.LastRunSeq {
 			continue
 		}
-		if DigestHasSuppressedDirectRef(snap, entry.Digest) {
+		if DigestHasSuppressedDirectRef(db, entry.Digest) {
 			continue
 		}
 		newDigests = append(newDigests, activeDigestFeats{
@@ -163,23 +165,21 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 	hasNewDigests := len(newDigests) > 0
 
 	activeAtoms := make([]activeItemEntry[model.Atom], 0)
-	for _, atom := range snap.Atoms {
-		if atom.LifecycleStatus != model.AtomLifecycleActive {
-			continue
-		}
+	for _, row := range db.listActiveAtoms() {
+		atom := row.Atom
 		aRepo, _, ok := scopeRepoAndWorktree(atom.Scope)
-		if !ok || aRepo != snap.RepoID {
+		if !ok || aRepo != db.RepoID {
 			continue
 		}
-		if isAtomExfilBlocked(snap, atom) || snap.IsDormant(atom.AtomID.String()) {
+		if isAtomExfilBlocked(db, atom) || db.IsDormant(atom.AtomID.String()) {
 			continue
 		}
-		if hasOpenAtomProposal(snap, atom) {
+		if db.hasOpenAtomProposal(atom) {
 			continue
 		}
 		activeAtoms = append(activeAtoms, activeItemEntry[model.Atom]{
 			item:  atom,
-			seq:   snap.AtomSeqs[atom.RevisionID],
+			seq:   row.Seq,
 			feats: textguard.FeatureSet(textguard.AtomSearchText(atom.Value)),
 		})
 	}
@@ -188,11 +188,11 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 	})
 
 	activeProcList := make([]activeItemEntry[model.ProcedureRevision], 0)
-	for _, active := range snap.ActiveProcs {
-		if isProcExfilBlocked(snap, active.Revision) || snap.IsDormant(active.Revision.ProcedureID.String()) {
+	for _, active := range db.listActiveProcs() {
+		if isProcExfilBlocked(db, active.Revision) || db.IsDormant(active.Revision.ProcedureID.String()) {
 			continue
 		}
-		if hasOpenProcedureProposal(snap, active.Revision) {
+		if db.hasOpenProcedureProposal(active.Revision) {
 			continue
 		}
 		activeProcList = append(activeProcList, activeItemEntry[model.ProcedureRevision]{
@@ -208,7 +208,7 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 	var clusters []prioritizedActiveCluster
 
 	appendOverlappingClusters(
-		&clusters, activeAtoms, "active_atom", hasNewDigests, snap,
+		&clusters, activeAtoms, "active_atom", hasNewDigests, db,
 		func(a, b activeItemEntry[model.Atom]) bool {
 			return atomsOverlap(a.item, a.feats, b.item, b.feats)
 		},
@@ -219,7 +219,7 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 	)
 
 	appendOverlappingClusters(
-		&clusters, activeProcList, "active_procedure", hasNewDigests, snap,
+		&clusters, activeProcList, "active_procedure", hasNewDigests, db,
 		func(a, b activeItemEntry[model.ProcedureRevision]) bool {
 			return procsOverlap(a.item, a.feats, b.item, b.feats)
 		},
@@ -281,12 +281,12 @@ func prepareActiveCalls(snap *repoSnapshot, remainingBudget int) []preparedActiv
 
 	calls := make([]preparedActiveCall, len(clusters))
 	for i, c := range clusters {
-		calls[i] = buildActiveCall(snap, c.cluster)
+		calls[i] = buildActiveCall(db, c.cluster)
 	}
 	return calls
 }
 
-func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCall {
+func buildActiveCall(db *repoDB, cluster activeCluster) preparedActiveCall {
 	clusterFeatures := make(map[string]struct{})
 	citedRefs := make(map[string]struct{})
 
@@ -320,6 +320,10 @@ func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCa
 		}
 	case model.ProposalTargetProcedure:
 		targetKind = "procedure"
+		pubByProc := make(map[model.ProcedureID]model.ProcedurePublicationState)
+		for _, ap := range db.listActiveProcs() {
+			pubByProc[ap.Revision.ProcedureID] = ap.PublicationState
+		}
 		items = make([]llm.DeepDreamActiveAssetItem, len(cluster.Procedures))
 		for i, proc := range cluster.Procedures {
 			for k := range textguard.FeatureSet(textguard.ProcedureSearchText(proc.Draft)) {
@@ -330,8 +334,8 @@ func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCa
 			}
 			pc := procedureContentFromDraft(proc.Draft)
 			var usageFB *llm.ProcedureUsageFeedback
-			if active, ok := snap.ActiveProcs[proc.ProcedureID]; ok && active.PublicationState != "" {
-				pub := string(active.PublicationState)
+			if pubState := pubByProc[proc.ProcedureID]; pubState != "" {
+				pub := string(pubState)
 				usageFB = &llm.ProcedureUsageFeedback{PublicationState: &pub}
 			}
 			items[i] = llm.DeepDreamActiveAssetItem{
@@ -350,7 +354,7 @@ func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCa
 		}
 	}
 
-	recentDigests, snippets, obsRefs := collectGroundedDigestsAndSnippets(snap, citedRefs, clusterFeatures, snap.RepoID)
+	recentDigests, snippets, obsRefs := collectGroundedDigestsAndSnippets(db, citedRefs, clusterFeatures, db.RepoID)
 
 	var latestEvidenceTimeUS int64
 	for _, summary := range recentDigests {
@@ -358,11 +362,11 @@ func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCa
 		if err != nil {
 			continue
 		}
-		entry, ok := snap.Digests[digID]
+		entry, ok := db.getDigest(digID)
 		if !ok {
 			continue
 		}
-		t := episodeEventTimeUS(snap, entry.Digest, entry.Digest.CreatedAtUS)
+		t := episodeEventTimeUS(db, entry.Digest, entry.Digest.CreatedAtUS)
 		if t > latestEvidenceTimeUS {
 			latestEvidenceTimeUS = t
 		}
@@ -374,7 +378,7 @@ func buildActiveCall(snap *repoSnapshot, cluster activeCluster) preparedActiveCa
 	return preparedActiveCall{
 		Cluster: cluster,
 		Input: llm.DeepDreamActiveInput{
-			RepositoryName:       snap.RepoDisplayName,
+			RepositoryName:       db.RepoDisplayName,
 			TargetKind:           targetKind,
 			Items:                items,
 			RecentDigests:        recentDigests,
@@ -400,20 +404,20 @@ func selectOpEvidence(
 		if err != nil {
 			continue
 		}
-		entry, exists := ctx.Snap.Digests[digID]
+		entry, exists := ctx.DB.getDigest(digID)
 		if !exists {
 			continue
 		}
-		if DigestHasSuppressedDirectRef(ctx.Snap, entry.Digest) {
+		if DigestHasSuppressedDirectRef(ctx.DB, entry.Digest) {
 			continue
 		}
 		digestIDs = append(digestIDs, raw)
-		t := episodeEventTimeUS(ctx.Snap, entry.Digest, entry.Digest.CreatedAtUS)
+		t := episodeEventTimeUS(ctx.DB, entry.Digest, entry.Digest.CreatedAtUS)
 		if t > maxTimeUS {
 			maxTimeUS = t
 		}
 		for i, direct := range entry.Digest.SelectedDirectRefs {
-			if ctx.Snap.IsDirectRefExfilBlocked(direct) {
+			if ctx.DB.IsDirectRefExfilBlocked(direct) {
 				continue
 			}
 			validDirectRefs[direct] = struct{}{}
@@ -430,14 +434,14 @@ func selectOpEvidence(
 	cleanFallback := make([]string, 0, len(fallbackRefs))
 	fallbackSet := make(map[string]struct{}, len(fallbackRefs))
 	for _, r := range fallbackRefs {
-		if ctx.Snap.IsDirectRefExfilBlocked(r) {
+		if ctx.DB.IsDirectRefExfilBlocked(r) {
 			continue
 		}
 		if digID, err := model.ParseSemanticDigestID(r); err == nil {
-			if ctx.Snap.IsDigestSecondaryBlocked(digID) {
+			if ctx.DB.IsDigestSecondaryBlocked(digID) {
 				continue
 			}
-			if dEntry, exists := ctx.Snap.Digests[digID]; exists && DigestHasSuppressedDirectRef(ctx.Snap, dEntry.Digest) {
+			if dEntry, exists := ctx.DB.getDigest(digID); exists && DigestHasSuppressedDirectRef(ctx.DB, dEntry.Digest) {
 				continue
 			}
 		}
@@ -445,10 +449,10 @@ func selectOpEvidence(
 		fallbackSet[r] = struct{}{}
 	}
 	for _, r := range op.SupportingRefs {
-		if ctx.Snap.IsDirectRefExfilBlocked(r) {
+		if ctx.DB.IsDirectRefExfilBlocked(r) {
 			continue
 		}
-		t, hasRepoTime := sourceRefEventTimeInRepo(ctx.Snap, ctx.RepoID, r)
+		t, hasRepoTime := sourceRefEventTimeInRepo(ctx.DB, ctx.RepoID, r)
 		_, inValidDirect := validDirectRefs[r]
 		_, inFallback := fallbackSet[r]
 		if inValidDirect || inFallback || hasRepoTime {
@@ -468,7 +472,7 @@ func selectOpEvidence(
 			fallbackDirect = fallbackDirect[:MaxProposalSourceRefs]
 		}
 		for _, r := range fallbackDirect {
-			if t, hasRepoTime := sourceRefEventTimeInRepo(ctx.Snap, ctx.RepoID, r); hasRepoTime && t > maxTimeUS {
+			if t, hasRepoTime := sourceRefEventTimeInRepo(ctx.DB, ctx.RepoID, r); hasRepoTime && t > maxTimeUS {
 				maxTimeUS = t
 			}
 		}
@@ -501,82 +505,33 @@ func validatedDeprecateReason(op llm.DeepDreamActiveOp, citedTimeUS, liveCreated
 }
 
 func (ctx *activeApplyCtx) emitActiveProposal(
-	mutations *[]dreamMutation,
 	evidenceRefs []string,
 	sourceRefs []string,
 	targetID model.ProposalTargetID,
 	baseRevID model.RevisionID,
 	payload model.ProposalPayload,
-) bool {
-	prop := model.RevisionProposal{
-		ProposalID:               model.NewRevisionProposalID(),
-		ProposalRevisionID:       model.NewRevisionID(),
-		ParentProposalRevisionID: nil,
-		TargetKind:               payload.Kind,
-		TargetID:                 &targetID,
-		BaseRevisionID:           &baseRevID,
-		Operation:                payload.Operation(),
-		Payload:                  payload,
-		EvidenceRefs:             sortedUniqueStrings(evidenceRefs),
-		SourceCohortRefs:         sortedUniqueStrings(sourceRefs),
-		Eligibility:              model.EligibilityManualRequired,
-		Status:                   model.ProposalStatusPending,
-		WaitingOn:                codec.NonNilSlice[model.ProposalWaitingOn]{},
-		ReviewReason:             nil,
-		CreatedBy:                model.ProposalCreatedByAgent,
-		Acceptance:               nil,
-		CreatedAtUS:              ctx.OccurredAtUS,
-		ReviewedAtUS:             nil,
+) (bool, error) {
+	evRefs := []string(sortedUniqueStrings(evidenceRefs))
+	if len(evRefs) > MaxDomainRefs {
+		evRefs = evRefs[:MaxDomainRefs]
 	}
-	if len(prop.EvidenceRefs) > MaxDomainRefs {
-		prop.EvidenceRefs = prop.EvidenceRefs[:MaxDomainRefs]
+	cohortRefs := []string(sortedUniqueStrings(sourceRefs))
+	if len(cohortRefs) > MaxDomainRefs {
+		cohortRefs = cohortRefs[:MaxDomainRefs]
 	}
-	if len(prop.SourceCohortRefs) > MaxDomainRefs {
-		prop.SourceCohortRefs = prop.SourceCohortRefs[:MaxDomainRefs]
+	probe := model.RevisionProposal{
+		TargetKind:       payload.Kind,
+		TargetID:         &targetID,
+		BaseRevisionID:   &baseRevID,
+		Operation:        payload.Operation(),
+		Payload:          payload,
+		EvidenceRefs:     codec.NonNilSlice[string](evRefs),
+		SourceCohortRefs: codec.NonNilSlice[string](cohortRefs),
 	}
-	if err := prop.Seal(); err != nil {
-		return false
+	if classifyProposalDeletion(ctx.DB, probe) == deletionFixedSuppression || isProposalExfilBlocked(ctx.DB, probe) {
+		return false, nil
 	}
-	if err := prop.Validate(); err != nil {
-		return false
-	}
-	if _, rejected := ctx.Snap.RejectedProposalKeys[prop.SuppressionKey()]; rejected {
-		return false
-	}
-	if _, accepted := ctx.Snap.AcceptedProposalFPs[prop.Fingerprint]; accepted {
-		return false
-	}
-	if _, dupFP := ctx.Snap.OpenProposalFPs[prop.Fingerprint]; dupFP {
-		return false
-	}
-	if classifyProposalDeletion(ctx.Snap, prop) == deletionFixedSuppression || isProposalExfilBlocked(ctx.Snap, prop) {
-		return false
-	}
-	if ctx.Snap.OpenProposalFPs == nil {
-		ctx.Snap.OpenProposalFPs = make(map[[32]byte]struct{})
-	}
-	ctx.Snap.OpenProposalFPs[prop.Fingerprint] = struct{}{}
-	cp := prop
-	*mutations = append(*mutations, dreamMutation{Kind: mutationProposal, Proposal: &cp})
-	return true
-}
-
-func hasOpenAtomProposal(snap *repoSnapshot, atom model.Atom) bool {
-	for _, p := range snap.Proposals {
-		if proposalAlreadyOpenForAtom(p, atom) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasOpenProcedureProposal(snap *repoSnapshot, proc model.ProcedureRevision) bool {
-	for _, p := range snap.Proposals {
-		if proposalAlreadyOpenForProcedure(p, proc) {
-			return true
-		}
-	}
-	return false
+	return ctx.Emitter.SubmitProposal(evRefs, cohortRefs, payload.Kind, &targetID, &baseRevID, payload.Operation(), payload)
 }
 
 type activeTargetSpec[ID comparable, T any] struct {
@@ -588,9 +543,9 @@ type activeTargetSpec[ID comparable, T any] struct {
 	createdAtUS      func(T) int64
 	evidenceRefs     func(T) []string
 	targetID         func(ID) model.ProposalTargetID
-	lookupLive       func(*repoSnapshot, ID) (T, bool)
-	isEligibleLive   func(*repoSnapshot, T, T) bool
-	hasOpenProposal  func(*repoSnapshot, T) bool
+	lookupLive       func(*repoDB, ID) (T, bool)
+	isEligibleLive   func(*repoDB, T, T) bool
+	hasOpenProposal  func(*repoDB, T) bool
 	mergeCompatible  func(live, other T) bool
 	buildReplace     func(live T, op llm.DeepDreamActiveOp, evidenceRefs, sourceRefs []string) (model.ProposalPayload, []string, bool)
 	buildMerge       func(
@@ -610,8 +565,7 @@ func applyActiveTargetOps[ID comparable, T any](
 	targeted map[ID]struct{},
 	negPairs *[]NegativePair,
 	spec activeTargetSpec[ID, T],
-) ([]dreamMutation, int) {
-	var mutations []dreamMutation
+) (int, error) {
 	applied := 0
 	attemptedMerges := make(map[ID]struct{})
 	byID := make(map[ID]T, len(clusterItems))
@@ -639,8 +593,8 @@ func applyActiveTargetOps[ID comparable, T any](
 			continue
 		}
 		snapItem, inCluster := byID[itemID]
-		live, liveExists := spec.lookupLive(ctx.Snap, itemID)
-		if !inCluster || !liveExists || !spec.isEligibleLive(ctx.Snap, live, snapItem) || spec.hasOpenProposal(ctx.Snap, live) {
+		live, liveExists := spec.lookupLive(ctx.DB, itemID)
+		if !inCluster || !liveExists || !spec.isEligibleLive(ctx.DB, live, snapItem) || spec.hasOpenProposal(ctx.DB, live) {
 			continue
 		}
 
@@ -656,11 +610,14 @@ func applyActiveTargetOps[ID comparable, T any](
 				continue
 			}
 			pl, emitEv, ok := spec.buildReplace(live, op, evidenceRefs, sourceRefs)
-			if !ok {
+			if !ok || pl.Validate(spec.targetKind) != nil {
 				continue
 			}
-			if pl.Validate(spec.targetKind) == nil &&
-				ctx.emitActiveProposal(&mutations, emitEv, sourceRefs, target, spec.revOf(live), pl) {
+			emitted, err := ctx.emitActiveProposal(emitEv, sourceRefs, target, spec.revOf(live), pl)
+			if err != nil {
+				return applied, err
+			}
+			if emitted {
 				targeted[itemID] = struct{}{}
 				applied++
 			}
@@ -681,11 +638,11 @@ func applyActiveTargetOps[ID comparable, T any](
 				}
 				seen[otherID] = struct{}{}
 				snapOther, inC := byID[otherID]
-				liveOther, exists := spec.lookupLive(ctx.Snap, otherID)
+				liveOther, exists := spec.lookupLive(ctx.DB, otherID)
 				if !inC || !exists ||
-					!spec.isEligibleLive(ctx.Snap, liveOther, snapOther) ||
+					!spec.isEligibleLive(ctx.DB, liveOther, snapOther) ||
 					!spec.mergeCompatible(live, liveOther) ||
-					spec.hasOpenProposal(ctx.Snap, liveOther) {
+					spec.hasOpenProposal(ctx.DB, liveOther) {
 					continue
 				}
 				inputs = append(inputs, liveOther)
@@ -701,12 +658,15 @@ func applyActiveTargetOps[ID comparable, T any](
 			}
 			mergedRevRefs := sortedUniqueRevisions(revs)
 			pl, ok := spec.buildMerge(live, inputs, op, mergedRevRefs, mergedEv)
-			if !ok {
+			if !ok || pl.Validate(spec.targetKind) != nil {
 				continue
 			}
 			combinedEv := mergeBoundedRefs(mergedEv, evidenceRefs, MaxDomainRefs)
-			if pl.Validate(spec.targetKind) == nil &&
-				ctx.emitActiveProposal(&mutations, combinedEv, sourceRefs, target, spec.revOf(live), pl) {
+			emitted, err := ctx.emitActiveProposal(combinedEv, sourceRefs, target, spec.revOf(live), pl)
+			if err != nil {
+				return applied, err
+			}
+			if emitted {
 				for _, item := range inputs {
 					targeted[spec.idOf(item)] = struct{}{}
 				}
@@ -719,8 +679,14 @@ func applyActiveTargetOps[ID comparable, T any](
 				continue
 			}
 			pl := spec.buildDeprecate(reason)
-			if pl.Validate(spec.targetKind) == nil &&
-				ctx.emitActiveProposal(&mutations, evidenceRefs, sourceRefs, target, spec.revOf(live), pl) {
+			if pl.Validate(spec.targetKind) != nil {
+				continue
+			}
+			emitted, err := ctx.emitActiveProposal(evidenceRefs, sourceRefs, target, spec.revOf(live), pl)
+			if err != nil {
+				return applied, err
+			}
+			if emitted {
 				targeted[itemID] = struct{}{}
 				applied++
 			}
@@ -741,7 +707,7 @@ func applyActiveTargetOps[ID comparable, T any](
 			if _, attempted := attemptedMerges[id]; attempted {
 				continue
 			}
-			if live, ok := spec.lookupLive(ctx.Snap, id); ok && spec.revOf(live) == spec.revOf(item) {
+			if live, ok := spec.lookupLive(ctx.DB, id); ok && spec.revOf(live) == spec.revOf(item) {
 				untouched = append(untouched, untouchedItem{
 					item:  item,
 					feats: spec.features(item),
@@ -757,7 +723,7 @@ func applyActiveTargetOps[ID comparable, T any](
 		)
 	}
 
-	return mutations, applied
+	return applied, nil
 }
 
 var activeAtomSpec = activeTargetSpec[model.AtomID, model.Atom]{
@@ -771,16 +737,15 @@ var activeAtomSpec = activeTargetSpec[model.AtomID, model.Atom]{
 	targetID: func(id model.AtomID) model.ProposalTargetID {
 		return model.ProposalTargetID{Kind: model.ProposalTargetAtom, AtomID: id}
 	},
-	lookupLive: func(snap *repoSnapshot, id model.AtomID) (model.Atom, bool) {
-		a, ok := snap.Atoms[id]
-		return a, ok
+	lookupLive: func(db *repoDB, id model.AtomID) (model.Atom, bool) {
+		return db.getCurrentAtom(id)
 	},
-	isEligibleLive: func(snap *repoSnapshot, live, snapItem model.Atom) bool {
+	isEligibleLive: func(db *repoDB, live, snapItem model.Atom) bool {
 		return live.RevisionID == snapItem.RevisionID &&
 			live.LifecycleStatus == model.AtomLifecycleActive &&
-			!isAtomExfilBlocked(snap, live)
+			!isAtomExfilBlocked(db, live)
 	},
-	hasOpenProposal: hasOpenAtomProposal,
+	hasOpenProposal: func(db *repoDB, a model.Atom) bool { return db.hasOpenAtomProposal(a) },
 	mergeCompatible: func(live, other model.Atom) bool {
 		return other.Kind == live.Kind && other.Scope.Contains(live.Scope)
 	},
@@ -860,14 +825,14 @@ var activeProcedureSpec = activeTargetSpec[model.ProcedureID, model.ProcedureRev
 	targetID: func(id model.ProcedureID) model.ProposalTargetID {
 		return model.ProposalTargetID{Kind: model.ProposalTargetProcedure, ProcedureID: id}
 	},
-	lookupLive: func(snap *repoSnapshot, id model.ProcedureID) (model.ProcedureRevision, bool) {
-		entry, ok := snap.ActiveProcs[id]
+	lookupLive: func(db *repoDB, id model.ProcedureID) (model.ProcedureRevision, bool) {
+		entry, ok := db.getCurrentActiveProc(id)
 		return entry.Revision, ok
 	},
-	isEligibleLive: func(snap *repoSnapshot, live, snapItem model.ProcedureRevision) bool {
-		return live.RevisionID == snapItem.RevisionID && !isProcExfilBlocked(snap, live)
+	isEligibleLive: func(db *repoDB, live, snapItem model.ProcedureRevision) bool {
+		return live.RevisionID == snapItem.RevisionID && !isProcExfilBlocked(db, live)
 	},
-	hasOpenProposal: hasOpenProcedureProposal,
+	hasOpenProposal: func(db *repoDB, p model.ProcedureRevision) bool { return db.hasOpenProcedureProposal(p) },
 	mergeCompatible: func(live, other model.ProcedureRevision) bool {
 		return other.Draft.Kind == live.Draft.Kind && other.Draft.Scope.Contains(live.Draft.Scope)
 	},
@@ -945,7 +910,7 @@ func applyActiveOps(
 	cluster activeCluster,
 	output llm.DeepDreamActiveOutput,
 	run *activeRunState,
-) ([]dreamMutation, int) {
+) (int, error) {
 	ops := output.Ops
 	if len(ops) > MaxActiveOpsPerCluster {
 		ops = ops[:MaxActiveOpsPerCluster]
@@ -956,6 +921,6 @@ func applyActiveOps(
 	case model.ProposalTargetProcedure:
 		return applyActiveTargetOps(ctx, cluster.Procedures, ops, run.TargetedProcs, &run.NegativePairs, activeProcedureSpec)
 	default:
-		return nil, 0
+		return 0, nil
 	}
 }

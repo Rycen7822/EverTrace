@@ -22,15 +22,11 @@ import (
 )
 
 const (
-	Kind = llm.JobKindAssetExtraction
+	// Kind is retained as the review_reason tag on single-hop reconciled atom proposals.
+	Kind = "asset_extraction_v1"
 
-	Priority int64 = 2
-
-	MaxJobBytes              uint64 = 128 * 1024
-	MaxInputTokens           uint64 = 16_384
 	MaxOutputTokens          uint64 = 4_096
 	ReconcileMaxOutputTokens uint64 = 1_536
-	MaxCalls                 uint32 = 2
 	MaxAtomsPerEpisode              = 2
 	MaxPrimaryTargets               = 16
 	AdmissionChunkSize              = 64
@@ -40,10 +36,9 @@ const (
 
 var (
 	ErrBaseConflict = errors.New("extract: base conflict or retryable failure")
-
+	ErrLeaseExpired = fmt.Errorf("%w: job lease expired", ErrBaseConflict)
 	ErrInvalidInput = errors.New("extract: invalid input or schema failure")
-
-	errDecodeJSON = errors.New("extract: decode payload_json")
+	errDecodeJSON   = errors.New("extract: decode payload_json")
 )
 
 type RefsAdmissionFunc func(ctx context.Context, refs []string) error
@@ -53,12 +48,14 @@ type CorroboratedProposal struct {
 	RevisionID model.RevisionID
 }
 
-type Outcome struct {
-	Usage                 llm.Usage
-	CreatedProposals      int
-	CorroboratedAtoms     []model.AtomID
-	CorroboratedProposals []CorroboratedProposal
-	ResultRef             string
+// SingleHopPlan holds the pre-commit inputs for inline single-hop atom reconciliation inside synthesis.
+type SingleHopPlan struct {
+	Drafts          []PreparedDraft
+	Offered         [][]RankedCandidate
+	Ops             []llm.AssetReconcileOp
+	ReconcileFailed bool
+	EpisodeTimeUS   int64
+	Usage           llm.Usage
 }
 
 func DigestBaseEligible(digest model.SemanticDigest, episode model.WorkEpisode) bool {
@@ -120,32 +117,6 @@ func CappedWallTimeMs(cfg config.LlmConfig, maxWallTime time.Duration) (uint64, 
 	return ms, nil
 }
 
-func JobBudget(cfg config.LlmConfig, maxWallTime time.Duration) (llm.JobBudget, error) {
-	budget, err := llm.BuildLLMJobBudget(
-		cfg, maxWallTime, 1, MaxJobBytes, MaxInputTokens, MaxOutputTokens, MaxCalls,
-	)
-	if err != nil {
-		return llm.JobBudget{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
-	}
-	return budget, nil
-}
-
-func IdempotencyKey(digestID model.SemanticDigestID) string {
-	return Kind + ":" + digestID.String()
-}
-
-func ParseDigestID(job store.Job) (model.SemanticDigestID, bool) {
-	tail, ok := strings.CutPrefix(job.IdempotencyKey, Kind+":")
-	if !ok {
-		return "", false
-	}
-	id, err := model.ParseSemanticDigestID(tail)
-	if err != nil {
-		return "", false
-	}
-	return id, true
-}
-
 func CheckRefsChunked(ctx context.Context, refs []string, admit RefsAdmissionFunc) error {
 	return CheckRefsChunkedWithSize(ctx, refs, AdmissionChunkSize, admit)
 }
@@ -164,8 +135,7 @@ func CheckRefsChunkedWithSize(ctx context.Context, refs []string, chunkSize int,
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		end := min(start+chunkSize, len(refs))
-		chunk := slices.Clone(refs[start:end])
+		chunk := slices.Clone(refs[start:min(start+chunkSize, len(refs))])
 		if err := admit(ctx, chunk); err != nil {
 			return err
 		}
@@ -191,10 +161,7 @@ func PrepareSingleHopDrafts(digest model.SemanticDigest) []PreparedDraft {
 		if err := normalized.ValidateUnprivileged(); err != nil {
 			continue
 		}
-		prepared = append(prepared, PreparedDraft{
-			Draft:      normalized,
-			SourceRefs: sourceRefs,
-		})
+		prepared = append(prepared, PreparedDraft{Draft: normalized, SourceRefs: sourceRefs})
 	}
 	return prepared
 }
@@ -210,11 +177,10 @@ func EpisodeEventTimeUS(r store.Reader, digest model.SemanticDigest, occurredAtU
 	found := false
 	for start := 0; start < len(obsIDs); start += 64 {
 		chunk := obsIDs[start:min(start+64, len(obsIDs))]
-		args := StringsToAny(chunk)
 		val, err := sqlite.QueryOne(r.Conn(),
 			`SELECT MAX(event_time_us) FROM source_records WHERE source_observation_id IN (`+sqlite.Placeholders(len(chunk))+`)`,
 			func(stmt *sqlite3.Stmt) (*int64, error) { return sqlite.ScanNullInt64(stmt, 0), nil },
-			args...,
+			StringsToAny(chunk)...,
 		)
 		if err == nil && val != nil && (!found || *val > maxTime) {
 			maxTime = *val
@@ -227,334 +193,150 @@ func EpisodeEventTimeUS(r store.Reader, digest model.SemanticDigest, occurredAtU
 	return min(digest.CreatedAtUS, occurredAtUS)
 }
 
-type Service struct {
-	store     *store.Store
-	client    llm.SemanticClient
-	embClient llm.EmbeddingClient
-	clock     llm.Clock
-}
-
-func NewService(
+// PrepareSingleHopReconcile performs candidate collection, optional vector ranking, and LLM
+// reconciliation for single-hop atom drafts emitted during episode synthesis.
+func PrepareSingleHopReconcile(
+	ctx context.Context,
 	st *store.Store,
 	client llm.SemanticClient,
 	embClient llm.EmbeddingClient,
-	clock llm.Clock,
-) *Service {
-	if clock == nil {
-		clock = llm.SystemClock{}
-	}
-	return &Service{
-		store:     st,
-		client:    client,
-		embClient: embClient,
-		clock:     clock,
-	}
-}
-
-func (s *Service) PlanJobs(
-	ctx context.Context,
-	cfg config.Config,
-	effectiveConfigHash [32]byte,
-	maxWallTime time.Duration,
-	limit int,
-	nowUS int64,
-) ([]store.Job, error) {
-	if limit <= 0 || !cfg.Llm.Enabled || s.client == nil {
-		return nil, nil
-	}
-	var planned []store.Job
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var txErr error
-		planned, txErr = PlanJobsTx(rx, cfg, effectiveConfigHash, maxWallTime, limit, nowUS)
-		return txErr
-	})
-	return planned, err
-}
-
-func PlanJobsTx(
-	r store.Reader,
-	cfg config.Config,
-	effectiveConfigHash [32]byte,
-	maxWallTime time.Duration,
-	limit int,
-	nowUS int64,
-) ([]store.Job, error) {
-	if limit <= 0 || !cfg.Llm.Enabled {
-		return nil, nil
-	}
-	budget, err := JobBudget(cfg.Llm, maxWallTime)
-	if err != nil {
-		return nil, nil
-	}
-	budgetBytes, err := json.Marshal(budget)
-	if err != nil {
-		return nil, err
-	}
-	budgetJSON := string(budgetBytes)
-
-	episodes, err := loadCurrentClosedEpisodes(r)
-	if err != nil {
-		return nil, err
-	}
-	if len(episodes) == 0 {
-		return nil, nil
-	}
-	digests, err := loadSemanticDigestsMap(r)
-	if err != nil {
-		return nil, err
-	}
-	covered, err := LoadCoveredJobKeys(r, Kind, effectiveConfigHash)
-	if err != nil {
-		return nil, err
-	}
-
-	modelID := cfg.Llm.Model
-	planned := make([]store.Job, 0, min(limit, len(episodes)))
-	for _, ep := range episodes {
-		if len(ep.SemanticDigestRefs) == 0 {
-			continue
-		}
-		for _, digestRef := range ep.SemanticDigestRefs {
-			digestID, err := model.ParseSemanticDigestID(digestRef)
-			if err != nil {
-				continue
-			}
-			digest, ok := digests[digestID]
-			if !ok {
-				continue
-			}
-			if !DigestEligibleForAtomReconcile(digest, ep) {
-				continue
-			}
-			blocked, err := DigestBlockedInDB(r, ep, digest)
-			if err != nil {
-				return nil, err
-			}
-			if blocked {
-				continue
-			}
-			key := IdempotencyKey(digestID)
-			if _, exists := covered[key]; exists {
-				continue
-			}
-			covered[key] = struct{}{}
-			wm := ep.SourceWatermark
-			if wm == 0 {
-				wm = 1
-			}
-			planned = append(planned, NewQueuedJob(
-				key, Kind, ep.RevisionID.String(), int64(wm), int64(ep.RevisionGeneration),
-				Priority, modelID, effectiveConfigHash, budgetJSON, nowUS,
-			))
-			if len(planned) >= limit {
-				return planned, nil
-			}
-		}
-	}
-	return planned, nil
-}
-
-func (s *Service) IsCurrent(ctx context.Context, job store.Job) (bool, error) {
-	var cur bool
-	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var txErr error
-		cur, txErr = IsCurrentTx(rx, job)
-		return txErr
-	})
-	return cur, err
-}
-
-func IsCurrentTx(r store.Reader, job store.Job) (bool, error) {
-	if job.Kind != Kind || job.AlgorithmRevision != Kind {
-		return false, nil
-	}
-	_, _, _, ok, err := resolveTargetTx(r, job)
-	return ok, err
-}
-
-func (s *Service) Execute(
-	ctx context.Context,
-	job store.Job,
-	cfg config.Config,
+	embCfg config.EmbeddingConfig,
+	episode model.WorkEpisode,
+	digest model.SemanticDigest,
+	repositoryName *string,
+	maxOut uint64,
 	occurredAtUS int64,
 	admit RefsAdmissionFunc,
-) (Outcome, error) {
-	if s.client == nil {
-		return Outcome{}, ErrInvalidInput
+) (SingleHopPlan, error) {
+	if !DigestEligibleForAtomReconcile(digest, episode) || episode.RepositoryInstanceID == nil {
+		return SingleHopPlan{}, nil
 	}
-	if occurredAtUS == 0 {
-		occurredAtUS = s.clock.NowUS()
+	drafts := PrepareSingleHopDrafts(digest)
+	if len(drafts) == 0 {
+		return SingleHopPlan{}, nil
 	}
 
+	repoID := *episode.RepositoryInstanceID
+	baseAccess := DigestAccessInput(episode, digest)
 	var (
-		digestID       model.SemanticDigestID
-		episode        model.WorkEpisode
-		digest         model.SemanticDigest
-		episodeTimeUS  int64
-		repositoryName *string
-		found          bool
+		pool          []CandidateEntry
+		episodeTimeUS int64
+		blocked       bool
 	)
-	if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		digestID, episode, digest, found, err = resolveTargetTx(rx, job)
-		if err != nil || !found {
+		blocked, err = AccessBlockedInDB(rx, baseAccess)
+		if err != nil || blocked {
 			return err
 		}
 		episodeTimeUS = EpisodeEventTimeUS(rx, digest, occurredAtUS)
-		if episode.RepositoryInstanceID != nil {
-			repositoryName = store.RepositoryDisplayName(rx, episode.RepositoryInstanceID.String())
-		}
-		return nil
+		pool, err = CollectRepoCandidates(rx, repoID)
+		return err
 	}); err != nil {
-		return Outcome{}, err
+		return SingleHopPlan{}, err
 	}
-	if !found {
-		return Outcome{}, ErrBaseConflict
+	if blocked {
+		return SingleHopPlan{}, ErrBaseConflict
 	}
 
-	baseAccess := DigestAccessInput(episode, digest)
+	plan := SingleHopPlan{
+		Drafts:        drafts,
+		Offered:       make([][]RankedCandidate, len(drafts)),
+		EpisodeTimeUS: episodeTimeUS,
+	}
+	if len(pool) == 0 || client == nil {
+		return plan, nil
+	}
+
 	checkAll := func(callCtx context.Context) error {
-		return CheckAccess(callCtx, s.store, baseAccess, admit)
+		return CheckAccess(callCtx, st, baseAccess, admit)
 	}
-	maxOut := llm.BudgetMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
-
-	var totalUsage llm.Usage
-	preparedDrafts := PrepareSingleHopDrafts(digest)
-
-	var (
-		offered         [][]RankedCandidate
-		reconcileOps    []llm.AssetReconcileOp
-		reconcileFailed bool
-	)
-	if len(preparedDrafts) > 0 && episode.RepositoryInstanceID != nil {
-		repoID := *episode.RepositoryInstanceID
-
-		var pool []CandidateEntry
-		var blocked bool
-		if err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-			var err error
-			blocked, err = AccessBlockedInDB(rx, baseAccess)
-			if err != nil || blocked {
-				return err
-			}
-			pool, err = CollectRepoCandidates(rx, repoID)
-			return err
-		}); err != nil {
-			return Outcome{Usage: totalUsage}, err
-		}
-		if blocked {
-			return Outcome{Usage: totalUsage}, ErrBaseConflict
-		}
-
-		semanticRankMaps, err := s.semanticCandidateRanks(ctx, cfg.Embedding, repoID, preparedDrafts, pool, checkAll)
-		if err != nil {
-			return Outcome{Usage: totalUsage}, ClassifyGateError(ctx, err)
-		}
-		if err := ctx.Err(); err != nil {
-			return Outcome{Usage: totalUsage}, err
-		}
-
-		groups := make([]llm.AssetReconcileDraftGroup, 0, len(preparedDrafts))
-		offered = make([][]RankedCandidate, len(preparedDrafts))
-		for idx, draft := range preparedDrafts {
-			ranked := RankCandidates(draft, pool, semanticRankMaps[idx])
-			offered[idx] = ranked
-			if len(ranked) > 0 {
-				cands := make([]llm.AssetReconcileCandidate, len(ranked))
-				for i, rc := range ranked {
-					cands[i] = rc.Entry.ToReconcileCandidate(episodeTimeUS)
-				}
-				groups = append(groups, llm.AssetReconcileDraftGroup{
-					Draft:      draft.ToReconcileDraft(idx, episodeTimeUS),
-					Candidates: cands,
-				})
-			}
-		}
-
-		if len(groups) > 0 {
-			reconcileAccess := extendAccessWithCandidates(baseAccess, offered)
-			checkReconcile := func(callCtx context.Context) error {
-				return CheckAccess(callCtx, s.store, reconcileAccess, admit)
-			}
-			if err := checkReconcile(ctx); err != nil {
-				return Outcome{Usage: totalUsage}, ClassifyGateError(ctx, err)
-			}
-			recMaxOut := min(maxOut, ReconcileMaxOutputTokens)
-			recOut, recUsage, err := s.client.ReconcileAssets(ctx, llm.AssetReconcileInput{
-				RepositoryName: repositoryName,
-				Groups:         groups,
-			}, recMaxOut, checkReconcile)
-			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return Outcome{Usage: totalUsage}, err
-				}
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return Outcome{Usage: totalUsage}, ctxErr
-				}
-				if !errors.Is(err, llm.ErrSchema) {
-					slog.Warn("asset reconcile failed with retryable error; aborting write to prevent duplicates",
-						"digest", digestID, "error", err)
-					return Outcome{Usage: totalUsage}, WrapBaseConflict(err)
-				}
-				reconcileFailed = true
-				slog.Warn("asset reconcile returned invalid schema; using conservative fallback",
-					"digest", digestID, "error", err)
-			} else {
-				totalUsage = llm.AddUsage(totalUsage, recUsage)
-				reconcileOps = recOut.Ops
-			}
-		}
+	semanticRankMaps, err := semanticCandidateRanks(ctx, st, embClient, embCfg, repoID, drafts, pool, checkAll)
+	if err != nil {
+		return plan, ClassifyGateError(ctx, err)
 	}
-
 	if err := ctx.Err(); err != nil {
-		return Outcome{Usage: totalUsage}, err
-	}
-	if err := checkAll(ctx); err != nil {
-		return Outcome{Usage: totalUsage}, ClassifyGateError(ctx, err)
+		return plan, err
 	}
 
-	var (
-		createdProposals      int
-		corroboratedAtoms     []model.AtomID
-		corroboratedProposals []CorroboratedProposal
-		resultRef             string
-	)
-	if err := CommitGuardedJob(ctx, s.store, job, IsCurrentTx, baseAccess, occurredAtUS, func(tx *store.Tx) (string, error) {
-		if len(preparedDrafts) > 0 {
-			candRefSet := make(map[string]struct{})
-			for _, d := range preparedDrafts {
-				for _, r := range d.SourceRefs {
-					candRefSet[r] = struct{}{}
-				}
+	groups := make([]llm.AssetReconcileDraftGroup, 0, len(drafts))
+	for idx, draft := range drafts {
+		ranked := RankCandidates(draft, pool, semanticRankMaps[idx])
+		plan.Offered[idx] = ranked
+		if len(ranked) > 0 {
+			cands := make([]llm.AssetReconcileCandidate, len(ranked))
+			for i, rc := range ranked {
+				cands[i] = rc.Entry.ToReconcileCandidate(episodeTimeUS)
 			}
-			candRefs := slices.Sorted(maps.Keys(candRefSet))
-			delAdmission, err := LoadDeletionAdmission(tx, candRefs)
-			if err != nil {
-				return "", err
-			}
-			emitter := NewProposalEmitter(tx, delAdmission, occurredAtUS, Kind, []string{digestID.String()})
-			planRes, err := ApplyReconcilePlan(emitter, preparedDrafts, offered, reconcileOps, reconcileFailed, episodeTimeUS)
-			if err != nil {
-				return "", err
-			}
-			createdProposals = planRes.AppliedCount
-			corroboratedAtoms = planRes.CorroboratedAtoms
-			corroboratedProposals = planRes.CorroboratedProposals
+			groups = append(groups, llm.AssetReconcileDraftGroup{
+				Draft:      draft.ToReconcileDraft(idx, episodeTimeUS),
+				Candidates: cands,
+			})
 		}
-
-		resultRef = fmt.Sprintf("%s:%d", digestID, createdProposals)
-		return resultRef, nil
-	}); err != nil {
-		return Outcome{Usage: totalUsage}, err
+	}
+	if len(groups) == 0 {
+		return plan, nil
 	}
 
-	return Outcome{
-		Usage:                 totalUsage,
-		CreatedProposals:      createdProposals,
-		CorroboratedAtoms:     corroboratedAtoms,
-		CorroboratedProposals: corroboratedProposals,
-		ResultRef:             resultRef,
-	}, nil
+	reconcileAccess := extendAccessWithCandidates(baseAccess, plan.Offered)
+	checkReconcile := func(callCtx context.Context) error {
+		return CheckAccess(callCtx, st, reconcileAccess, admit)
+	}
+	if err := checkReconcile(ctx); err != nil {
+		return plan, ClassifyGateError(ctx, err)
+	}
+	recMaxOut := min(maxOut, ReconcileMaxOutputTokens)
+	if recMaxOut == 0 {
+		recMaxOut = ReconcileMaxOutputTokens
+	}
+	recOut, recUsage, err := client.ReconcileAssets(ctx, llm.AssetReconcileInput{
+		RepositoryName: repositoryName,
+		Groups:         groups,
+	}, recMaxOut, checkReconcile)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return plan, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return plan, ctxErr
+		}
+		if !errors.Is(err, llm.ErrSchema) {
+			slog.Warn("asset reconcile failed with retryable error; aborting write to prevent duplicates",
+				"digest", digest.SemanticDigestID, "error", err)
+			return plan, WrapBaseConflict(err)
+		}
+		plan.ReconcileFailed = true
+		slog.Warn("asset reconcile returned invalid schema; using conservative fallback",
+			"digest", digest.SemanticDigestID, "error", err)
+		return plan, nil
+	}
+	plan.Usage = recUsage
+	plan.Ops = recOut.Ops
+	return plan, nil
+}
+
+// ApplySingleHopReconcileTx writes reconciled atom proposals inside the synthesis commit transaction.
+func ApplySingleHopReconcileTx(
+	tx *store.Tx,
+	digestID model.SemanticDigestID,
+	plan SingleHopPlan,
+	occurredAtUS int64,
+) (ReconcilePlanResult, error) {
+	if len(plan.Drafts) == 0 {
+		return ReconcilePlanResult{}, nil
+	}
+	candRefSet := make(map[string]struct{})
+	for _, d := range plan.Drafts {
+		for _, r := range d.SourceRefs {
+			candRefSet[r] = struct{}{}
+		}
+	}
+	delAdmission, err := LoadDeletionAdmission(tx, slices.Sorted(maps.Keys(candRefSet)))
+	if err != nil {
+		return ReconcilePlanResult{}, err
+	}
+	emitter := NewProposalEmitter(tx, delAdmission, occurredAtUS, Kind, []string{digestID.String()})
+	return ApplyReconcilePlan(emitter, plan.Drafts, plan.Offered, plan.Ops, plan.ReconcileFailed, plan.EpisodeTimeUS)
 }
 
 func extendAccessWithCandidates(base AccessCheckInput, offered [][]RankedCandidate) AccessCheckInput {
@@ -611,7 +393,7 @@ func CommitGuardedJob(
 			return err
 		}
 		if !leaseOK {
-			return ErrBaseConflict
+			return ErrLeaseExpired
 		}
 		stillCurrent, err := isCurrent(tx, job)
 		if err != nil {
@@ -662,8 +444,10 @@ func NewQueuedJob(
 	}
 }
 
-func (s *Service) semanticCandidateRanks(
+func semanticCandidateRanks(
 	ctx context.Context,
+	st *store.Store,
+	embClient llm.EmbeddingClient,
 	embCfg config.EmbeddingConfig,
 	repoID model.RepositoryID,
 	drafts []PreparedDraft,
@@ -671,7 +455,7 @@ func (s *Service) semanticCandidateRanks(
 	checkAdmit func(context.Context) error,
 ) ([]map[string]int, error) {
 	out := make([]map[string]int, len(drafts))
-	if !embCfg.Enabled || s.embClient == nil || len(drafts) == 0 || len(pool) == 0 {
+	if !embCfg.Enabled || embClient == nil || len(drafts) == 0 || len(pool) == 0 {
 		return out, nil
 	}
 	if checkAdmit != nil {
@@ -679,10 +463,9 @@ func (s *Service) semanticCandidateRanks(
 			return nil, err
 		}
 	}
-	batchCap := max(int(s.embClient.BatchSize()), 1)
-	queryCount := min(len(drafts), batchCap)
+	queryCount := min(len(drafts), max(int(embClient.BatchSize()), 1))
 	queries := make([]string, queryCount)
-	for i := 0; i < queryCount; i++ {
+	for i := range queryCount {
 		queries[i] = drafts[i].SearchText()
 	}
 
@@ -691,7 +474,7 @@ func (s *Service) semanticCandidateRanks(
 		budget = SemanticSearchTimeoutCap
 	}
 	embedCtx, cancel := context.WithTimeout(ctx, budget)
-	vectors, err := s.embClient.EmbedBatch(embedCtx, queries)
+	vectors, err := embClient.EmbedBatch(embedCtx, queries)
 	cancel()
 	if err != nil || len(vectors) != queryCount {
 		return out, nil
@@ -701,14 +484,13 @@ func (s *Service) semanticCandidateRanks(
 	for _, c := range pool {
 		poolIDs[c.CandidateID] = struct{}{}
 	}
-
-	_ = s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+	_ = st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		docToCandidate, err := loadRepoCandidateDocMap(rx, repoID)
 		if err != nil {
 			return err
 		}
 		filter := vector.ScopeFilter{RepoID: repoID.String()}
-		embModel := s.embClient.Model()
+		embModel := embClient.Model()
 		for idx, vec := range vectors {
 			hits, err := rx.SearchVectors(ctx, embModel, vec, filter, SemanticSearchTopK)
 			if err != nil {
@@ -722,15 +504,13 @@ func (s *Service) semanticCandidateRanks(
 				cid, ok := docToCandidate[hit.DocID]
 				if !ok {
 					if _, direct := poolIDs[hit.DocID]; direct {
-						cid = hit.DocID
-						ok = true
+						cid, ok = hit.DocID, true
 					}
 				}
-				if !ok {
-					continue
-				}
-				if _, exists := ranks[cid]; !exists {
-					ranks[cid] = rank
+				if ok {
+					if _, exists := ranks[cid]; !exists {
+						ranks[cid] = rank
+					}
 				}
 			}
 			if len(ranks) > 0 {
@@ -747,10 +527,8 @@ func loadRepoCandidateDocMap(r store.Reader, repoID model.RepositoryID) (map[str
 	err := sqlite.ForEach(r.Conn(), `
 		SELECT doc_id, source_ref, candidate_id
 		FROM search_docs
-		WHERE repository_id = ?
-		  AND object_kind IN ('atom_revision', 'revision_proposal_revision')
+		WHERE repository_id = ? AND object_kind IN ('atom_revision', 'revision_proposal_revision')
 	`, func(stmt *sqlite3.Stmt) error {
-		docID := stmt.ColumnText(0)
 		var cid string
 		if s := sqlite.ScanNullText(stmt, 1); s != nil {
 			cid = *s
@@ -758,59 +536,11 @@ func loadRepoCandidateDocMap(r store.Reader, repoID model.RepositoryID) (map[str
 			cid = *c
 		}
 		if cid != "" {
-			out[docID] = cid
+			out[stmt.ColumnText(0)] = cid
 		}
 		return nil
 	}, repoID.String())
 	return out, err
-}
-
-func resolveTargetTx(r store.Reader, job store.Job) (model.SemanticDigestID, model.WorkEpisode, model.SemanticDigest, bool, error) {
-	digestID, ok := ParseDigestID(job)
-	if !ok {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
-	}
-	if _, err := model.ParseRevisionID(job.TargetRevision); err != nil {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
-	}
-
-	ep, err := loadJSONOne[model.WorkEpisode](r, `
-		SELECT e.payload_json
-		FROM work_episodes e
-		WHERE e.revision_id = ? AND e.is_current = 1
-		  AND `+NullableRepoAllowedSQL("e.repository_id"), job.TargetRevision)
-	if err != nil {
-		if errors.Is(err, errDecodeJSON) {
-			return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
-		}
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, err
-	}
-	if ep == nil || int64(ep.RevisionGeneration) != job.TargetGeneration {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
-	}
-
-	digest, err := loadJSONOne[model.SemanticDigest](r, `
-		SELECT d.payload_json
-		FROM semantic_digests d
-		WHERE d.semantic_digest_id = ?
-		  AND `+NullableRepoAllowedSQL("d.repository_id"), digestID.String())
-	if err != nil {
-		if errors.Is(err, errDecodeJSON) {
-			return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
-		}
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, err
-	}
-	if digest == nil || !DigestEligibleForAtomReconcile(*digest, *ep) {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
-	}
-	blocked, err := DigestBlockedInDB(r, *ep, *digest)
-	if err != nil {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, err
-	}
-	if blocked {
-		return "", model.WorkEpisode{}, model.SemanticDigest{}, false, nil
-	}
-	return digestID, *ep, *digest, true, nil
 }
 
 type DigestWithSeq struct {
@@ -844,26 +574,7 @@ func LoadEnrichedDigestsWithSeq(r store.Reader, extraWhere string, args ...any) 
 		}
 		return nil
 	}, args...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func loadCurrentClosedEpisodes(r store.Reader) ([]model.WorkEpisode, error) {
-	return LoadAllowedEpisodes(r, ` AND e.lifecycle_status = 'closed'`)
-}
-
-func loadSemanticDigestsMap(r store.Reader) (map[model.SemanticDigestID]model.SemanticDigest, error) {
-	rows, err := LoadEnrichedDigestsWithSeq(r, "")
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[model.SemanticDigestID]model.SemanticDigest, len(rows))
-	for id, ds := range rows {
-		out[id] = ds.Digest
-	}
-	return out, nil
+	return out, err
 }
 
 func LoadCoveredJobKeys(r store.Reader, kind string, cfgHash [32]byte) (map[string]struct{}, error) {
@@ -873,9 +584,7 @@ func LoadCoveredJobKeys(r store.Reader, kind string, cfgHash [32]byte) (map[stri
 		func(stmt *sqlite3.Stmt) error {
 			out[stmt.ColumnText(0)] = struct{}{}
 			return nil
-		},
-		kind, cfgHash[:],
-	)
+		}, kind, cfgHash[:])
 	return out, err
 }
 
@@ -908,9 +617,7 @@ func loadJSONRows[T any](r store.Reader, query string, args ...any) ([]T, error)
 	return out, err
 }
 
-func SortedUniqueStrings(in []string) []string {
-	return codec.DedupSortedStrings(in)
-}
+func SortedUniqueStrings(in []string) []string { return codec.DedupSortedStrings(in) }
 
 func StringsToAny(in []string) []any {
 	out := make([]any, len(in))

@@ -46,6 +46,7 @@ type pendingMember struct {
 	Scope              scopedTarget
 	KindLabel          string
 	Seq                int64
+	RecurrenceCount    uint16
 	Features           map[string]struct{}
 	Refs               map[string]struct{}
 	AuditedUnchanged   bool
@@ -57,8 +58,8 @@ type pendingCluster struct {
 	Members    []pendingMember
 }
 
-func proposalScopedTarget(snap *repoSnapshot, p model.RevisionProposal) (scopedTarget, bool) {
-	sc, ok := proposalResolvedScope(snap, p)
+func proposalScopedTarget(db *repoDB, p model.RevisionProposal) (scopedTarget, bool) {
+	sc, ok := proposalResolvedScope(db, p)
 	if !ok {
 		return scopedTarget{}, false
 	}
@@ -69,7 +70,7 @@ func proposalScopedTarget(snap *repoSnapshot, p model.RevisionProposal) (scopedT
 	return scopedTarget{RepoID: repoID, WorktreeID: wtID}, true
 }
 
-func proposalFeaturesAndKind(snap *repoSnapshot, p model.RevisionProposal) (string, map[string]struct{}) {
+func proposalFeaturesAndKind(db *repoDB, p model.RevisionProposal) (string, map[string]struct{}) {
 	switch p.Payload.Kind {
 	case model.ProposalTargetAtom:
 		if p.Payload.Atom == nil {
@@ -84,7 +85,7 @@ func proposalFeaturesAndKind(snap *repoSnapshot, p model.RevisionProposal) (stri
 		case model.ProposalOpDeprecate:
 			text := pl.Reason
 			if p.BaseRevisionID != nil {
-				if atom, ok := snap.AtomRevisions[*p.BaseRevisionID]; ok {
+				if atom, ok := db.getAtomRev(*p.BaseRevisionID); ok {
 					text = textguard.AtomSearchText(atom.Value) + " " + pl.Reason
 				}
 			}
@@ -102,7 +103,7 @@ func proposalFeaturesAndKind(snap *repoSnapshot, p model.RevisionProposal) (stri
 		}
 		text := pl.Reason
 		if p.BaseRevisionID != nil {
-			if proc, ok := snap.AllProcRevisions[*p.BaseRevisionID]; ok {
+			if proc, ok := db.getProcRev(*p.BaseRevisionID); ok {
 				text = textguard.ProcedureSearchText(proc.Draft) + " " + pl.Reason
 			}
 		}
@@ -111,7 +112,7 @@ func proposalFeaturesAndKind(snap *repoSnapshot, p model.RevisionProposal) (stri
 	return "", nil
 }
 
-func wasAlreadyAuditedUnchanged(snap *repoSnapshot, p model.RevisionProposal, seq, lastRunSeq int64) bool {
+func wasAlreadyAuditedUnchanged(db *repoDB, p model.RevisionProposal, seq, lastRunSeq int64) bool {
 	if lastRunSeq > 0 && seq <= lastRunSeq {
 		return true
 	}
@@ -120,7 +121,7 @@ func wasAlreadyAuditedUnchanged(snap *repoSnapshot, p model.RevisionProposal, se
 	}
 	cursor := p.ParentProposalRevisionID
 	for depth := 0; cursor != nil && depth < 64; depth++ {
-		parent, ok := snap.ProposalRevisions[*cursor]
+		parent, ok := db.getProposalRev(*cursor)
 		if !ok {
 			break
 		}
@@ -149,8 +150,8 @@ func setsIntersect(a, b map[string]struct{}) bool {
 	return false
 }
 
-func buildPendingClusters(snap *repoSnapshot, maxClusters int) []pendingCluster {
-	if maxClusters <= 0 || snap == nil {
+func buildPendingClusters(db *repoDB, maxClusters int) []pendingCluster {
+	if maxClusters <= 0 || db == nil {
 		return nil
 	}
 
@@ -160,11 +161,11 @@ func buildPendingClusters(snap *repoSnapshot, maxClusters int) []pendingCluster 
 		feats map[string]struct{}
 	}
 	newDigests := make([]digestEntry, 0)
-	for _, entry := range snap.Digests {
-		if entry.Seq <= snap.LastRunSeq {
+	for _, entry := range db.listRepoDigests() {
+		if entry.Seq <= db.LastRunSeq {
 			continue
 		}
-		if DigestHasSuppressedDirectRef(snap, entry.Digest) {
+		if DigestHasSuppressedDirectRef(db, entry.Digest) {
 			continue
 		}
 		newDigests = append(newDigests, digestEntry{
@@ -175,7 +176,8 @@ func buildPendingClusters(snap *repoSnapshot, maxClusters int) []pendingCluster 
 	}
 
 	members := make([]pendingMember, 0)
-	for _, p := range snap.Proposals {
+	for _, row := range db.listOpenAgentProposals() {
+		p := row.Proposal
 		if p.CreatedBy != model.ProposalCreatedByAgent {
 			continue
 		}
@@ -186,15 +188,15 @@ func buildPendingClusters(snap *repoSnapshot, maxClusters int) []pendingCluster 
 		if p.TargetKind != model.ProposalTargetAtom && p.TargetKind != model.ProposalTargetProcedure {
 			continue
 		}
-		sc, ok := proposalScopedTarget(snap, p)
-		if !ok || sc.RepoID != snap.RepoID {
+		sc, ok := proposalScopedTarget(db, p)
+		if !ok || sc.RepoID != db.RepoID {
 			continue
 		}
-		if isProposalExfilBlocked(snap, p) {
+		if isProposalExfilBlocked(db, p) {
 			continue
 		}
-		seq := snap.ProposalSeqs[p.ProposalRevisionID]
-		kindLabel, features := proposalFeaturesAndKind(snap, p)
+		seq := row.Seq
+		kindLabel, features := proposalFeaturesAndKind(db, p)
 		refs := make(map[string]struct{}, len(p.EvidenceRefs)+len(p.SourceCohortRefs))
 		for _, r := range p.EvidenceRefs {
 			refs[r] = struct{}{}
@@ -238,13 +240,14 @@ func buildPendingClusters(snap *repoSnapshot, maxClusters int) []pendingCluster 
 		}
 
 		auditedUnchanged := len(recurredDigestRefs) == 0 &&
-			wasAlreadyAuditedUnchanged(snap, p, seq, snap.LastRunSeq)
+			wasAlreadyAuditedUnchanged(db, p, seq, db.LastRunSeq)
 
 		members = append(members, pendingMember{
 			Proposal:           p,
 			Scope:              sc,
 			KindLabel:          kindLabel,
 			Seq:                seq,
+			RecurrenceCount:    row.RecurrenceCount,
 			Features:           features,
 			Refs:               refs,
 			AuditedUnchanged:   auditedUnchanged,
@@ -265,7 +268,7 @@ func buildPendingClusters(snap *repoSnapshot, maxClusters int) []pendingCluster 
 			return false
 		}
 		if len(a.RecurredDigestRefs) == 0 && len(b.RecurredDigestRefs) == 0 &&
-			snap.IsNegativePair(
+			db.IsNegativePair(
 				"proposal",
 				a.Proposal.ProposalID.String(),
 				a.Proposal.ProposalRevisionID.String(),

@@ -12,7 +12,6 @@ import (
 
 	"evertrace/core/model"
 	"evertrace/core/security"
-	"evertrace/edge/jsonscan"
 	"evertrace/edge/wire"
 	"evertrace/hosts/adapter"
 )
@@ -46,10 +45,7 @@ type SessionHeader struct {
 
 func ValidSessionID(value string) bool {
 	n := len(value)
-	if n == 0 || n > MaxSessionIDBytes {
-		return false
-	}
-	if !isASCIIAlnum(value[0]) || !isASCIIAlnum(value[n-1]) {
+	if n == 0 || n > MaxSessionIDBytes || !isASCIIAlnum(value[0]) || !isASCIIAlnum(value[n-1]) {
 		return false
 	}
 	for i := 0; i < n; i++ {
@@ -79,10 +75,7 @@ func ValidEncodedCwdDir(name string) bool {
 
 func SessionIDFromName(name string) (string, error) {
 	core, ok := strings.CutSuffix(name, ".jsonl")
-	if !ok || len(core) < 26 {
-		return "", ErrInvalidSessionMetadata
-	}
-	if !validFilenameTimestamp(core[:24]) || core[24] != '_' {
+	if !ok || len(core) < 26 || !validFilenameTimestamp(core[:24]) || core[24] != '_' {
 		return "", ErrInvalidSessionMetadata
 	}
 	id := core[25:]
@@ -145,16 +138,10 @@ func ParseSessionHeader(fileName string, raw []byte) (SessionHeader, error) {
 		return SessionHeader{}, err
 	}
 	var hdr SessionHeader
-	if err := json.Unmarshal(raw, &hdr); err != nil {
-		return SessionHeader{}, ErrInvalidSessionMetadata
-	}
-	if hdr.RecordType != "session" {
+	if err := json.Unmarshal(raw, &hdr); err != nil || hdr.RecordType != "session" || hdr.ID != expectedID {
 		return SessionHeader{}, ErrInvalidSessionMetadata
 	}
 	if hdr.Version != nil && (*hdr.Version < 1 || *hdr.Version > 3) {
-		return SessionHeader{}, ErrInvalidSessionMetadata
-	}
-	if hdr.ID != expectedID {
 		return SessionHeader{}, ErrInvalidSessionMetadata
 	}
 	if hdr.Timestamp == "" || len(hdr.Timestamp) > MaxTimestampBytes || hasControlChars(hdr.Timestamp) {
@@ -181,8 +168,7 @@ func ParentSessionIsSubagent(rootPath, relPath, parentSession string) bool {
 	if parentDir == "" || parentDir == "." {
 		return false
 	}
-	sessionDir := filepath.Dir(filepath.Join(rootPath, relPath))
-	return sessionDir != parentDir
+	return filepath.Dir(filepath.Join(rootPath, relPath)) != parentDir
 }
 
 func (*Adapter) WalkPage(
@@ -198,36 +184,10 @@ func (*Adapter) WalkPage(
 	if limit <= 0 {
 		return adapter.WalkPageResult{Exhausted: true}, nil
 	}
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if !budget.Deadline.IsZero() {
-		ctx, cancel = context.WithDeadline(ctx, budget.Deadline)
-		defer cancel()
-	}
-	maxEntries := budget.MaxEntries
-	if maxEntries <= 0 {
-		maxEntries = defaultWalkMaxEntries
-	}
-	seenEntries := 0
+	pager := adapter.NewWalkPager(root, budget, defaultWalkMaxEntries)
+	defer pager.Close()
 
-	listDir := func(rel string) ([]security.DirectoryEntry, error) {
-		remaining := maxEntries - seenEntries
-		if remaining <= 0 {
-			return nil, ErrBudget
-		}
-		entries, err := root.ListDirectory(ctx, rel, remaining)
-		if err != nil {
-			var limErr *security.LimitExceededError
-			if errors.As(err, &limErr) {
-				return nil, ErrBudget
-			}
-			return nil, err
-		}
-		seenEntries += len(entries)
-		return entries, nil
-	}
-
-	topEntries, err := listDir("")
+	topEntries, err := pager.ListDir("", ErrBudget)
 	if err != nil {
 		return adapter.WalkPageResult{}, err
 	}
@@ -249,7 +209,7 @@ func (*Adapter) WalkPage(
 			if adapter.CompletedDirectory(entry.Name, after) {
 				continue
 			}
-			children, err := listDir(entry.Name)
+			children, err := pager.ListDir(entry.Name, ErrBudget)
 			if err != nil {
 				return adapter.WalkPageResult{}, err
 			}
@@ -269,17 +229,13 @@ func (*Adapter) WalkPage(
 					res.Unavailable = true
 					continue
 				}
-				res.Entries = append(res.Entries, adapter.WalkEntry{
-					RelPath: rel,
-					FileID:  child.Identity,
-				})
+				res.Entries = append(res.Entries, adapter.WalkEntry{RelPath: rel, FileID: child.Identity})
 				if len(res.Entries) == limit {
 					if i == len(children)-1 {
 						res.NextCursor = entry.Name + "/"
 					} else {
 						res.NextCursor = rel
 					}
-					res.Exhausted = false
 					return res, nil
 				}
 			}
@@ -294,13 +250,9 @@ func (*Adapter) WalkPage(
 				res.Unavailable = true
 				continue
 			}
-			res.Entries = append(res.Entries, adapter.WalkEntry{
-				RelPath: rel,
-				FileID:  entry.Identity,
-			})
+			res.Entries = append(res.Entries, adapter.WalkEntry{RelPath: rel, FileID: entry.Identity})
 			if len(res.Entries) == limit {
 				res.NextCursor = rel
-				res.Exhausted = false
 				return res, nil
 			}
 
@@ -346,20 +298,16 @@ func (*Adapter) ReadHeader(
 		return adapter.SessionCandidate{}, err
 	}
 
-	afterHeaderOffset := int64(len(headerLine)) + 1
-	title := readBoundedSessionTitle(ctx, root, relPath, id, afterHeaderOffset, &budget)
+	title := readBoundedSessionTitle(ctx, root, relPath, id, int64(len(headerLine))+1, &budget)
 
 	var startedAtUS *int64
 	if ts, ok := wire.SourceTimeUs(header.Timestamp); ok {
 		startedAtUS = &ts
 	}
-
 	var parentSession string
-	hasParent := header.ParentSession != nil
 	if header.ParentSession != nil {
 		parentSession = *header.ParentSession
 	}
-	isSubagent := ParentSessionIsSubagent(rootPath, relPath, parentSession)
 
 	return adapter.SessionCandidate{
 		SessionID:        header.ID,
@@ -375,8 +323,8 @@ func (*Adapter) ReadHeader(
 		Title:            title,
 		ParentSession:    parentSession,
 		StartedAtUS:      startedAtUS,
-		IsSubagent:       isSubagent,
-		HasParentSession: hasParent,
+		IsSubagent:       ParentSessionIsSubagent(rootPath, relPath, parentSession),
+		HasParentSession: header.ParentSession != nil,
 	}, nil
 }
 
@@ -411,10 +359,7 @@ func readBoundedSessionTitle(
 	finalName := headName
 	if headEnd < id.Size && *remainingBudget > 0 {
 		tailCap := min(*remainingBudget, TitleTailBytes)
-		tailOffset := id.Size - int64(tailCap)
-		if tailOffset < headEnd {
-			tailOffset = headEnd
-		}
+		tailOffset := max(id.Size-int64(tailCap), headEnd)
 		readOffset := tailOffset
 		hasGuardByte := false
 		if tailOffset > afterHeaderOffset && tailCap < *remainingBudget {
@@ -445,7 +390,6 @@ func readBoundedSessionTitle(
 	if err := rr.Revalidate(ctx); err != nil {
 		return ""
 	}
-
 	rawTitle := finalName
 	if rawTitle == "" {
 		rawTitle = firstUser
@@ -462,17 +406,11 @@ var (
 )
 
 func ParseTitleFromJSONLChunk(data []byte) (string, string) {
-	var (
-		sessionInfoName string
-		firstUserText   string
-	)
+	var sessionInfoName, firstUserText string
 	for len(data) > 0 {
-		var rawLine []byte
-		if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
-			rawLine = data[:nl]
-			data = data[nl+1:]
-		} else {
-			rawLine = data
+		rawLine, rest, found := bytes.Cut(data, []byte{'\n'})
+		data = rest
+		if !found {
 			data = nil
 		}
 		line := bytes.TrimSuffix(rawLine, []byte{'\r'})
@@ -484,144 +422,55 @@ func ParseTitleFromJSONLChunk(data []byte) (string, string) {
 		if !maybeInfo && !maybeUser {
 			continue
 		}
-		recType, nameVal, userText := scanPiTitleLine(line, firstUserText == "")
-		switch recType {
+		var row struct {
+			Type    string `json:"type"`
+			Name    string `json:"name"`
+			Message struct {
+				Role    string          `json:"role"`
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal(line, &row); err != nil {
+			continue
+		}
+		switch row.Type {
 		case "session_info":
-			if trimmed := strings.TrimSpace(nameVal); trimmed != "" {
+			if trimmed := strings.TrimSpace(row.Name); trimmed != "" {
 				sessionInfoName = trimmed
 			}
 		case "message":
-			if firstUserText == "" && userText != "" {
-				firstUserText = userText
+			if firstUserText == "" && row.Message.Role == "user" {
+				firstUserText = extractUserContentText(row.Message.Content)
 			}
 		}
 	}
 	return sessionInfoName, firstUserText
 }
 
-func scanPiTitleLine(line []byte, wantUser bool) (recType, nameVal, userText string) {
-	var (
-		gotType string
-		gotName string
-		rawMsg  []byte
-	)
-	err := jsonscan.ScanRootFieldsStrict(line, func(key jsonscan.RawStr, val []byte) error {
-		switch {
-		case rawKeyEquals(line, key, "type"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				gotType = s
-			} else {
-				gotType = ""
-			}
-		case rawKeyEquals(line, key, "name"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				gotName = s
-			} else {
-				gotName = ""
-			}
-		case wantUser && rawKeyEquals(line, key, "message"):
-			rawMsg = val
-		}
-		return nil
-	})
-	if err != nil {
-		return "", "", ""
-	}
-	if gotType == "session_info" {
-		return gotType, gotName, ""
-	}
-	if gotType == "message" && wantUser && len(rawMsg) > 0 {
-		return gotType, "", extractUserMessageText(rawMsg)
-	}
-	return gotType, "", ""
-}
-
-func extractUserMessageText(rawMsg []byte) string {
-	var (
-		role       string
-		rawContent []byte
-	)
-	if err := jsonscan.ScanRootFieldsStrict(rawMsg, func(key jsonscan.RawStr, val []byte) error {
-		switch {
-		case rawKeyEquals(rawMsg, key, "role"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				role = s
-			} else {
-				role = ""
-			}
-		case rawKeyEquals(rawMsg, key, "content"):
-			rawContent = val
-		}
-		return nil
-	}); err != nil || role != "user" || len(rawContent) == 0 {
+func extractUserContentText(raw json.RawMessage) string {
+	if len(raw) == 0 {
 		return ""
 	}
-	if s, ok := jsonscan.ParseLenientString(rawContent); ok {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
 		return strings.TrimSpace(s)
 	}
-	return extractFirstArrayText(rawContent)
-}
-
-func extractFirstArrayText(rawArray []byte) string {
-	pos := 0
-	jsonscan.SkipWS(rawArray, &pos)
-	if pos >= len(rawArray) || rawArray[pos] != '[' {
+	var blocks []struct {
+		Type *string `json:"type"`
+		Text string  `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
 		return ""
 	}
-	pos++
-	for {
-		jsonscan.SkipWS(rawArray, &pos)
-		if pos >= len(rawArray) || rawArray[pos] == ']' {
-			return ""
-		}
-		elemStart := pos
-		if !jsonscan.SkipJSONValue(rawArray, &pos) {
-			return ""
-		}
-		elem := rawArray[elemStart:pos]
-		if text := extractTextItem(elem); text != "" {
-			return text
-		}
-		jsonscan.SkipWS(rawArray, &pos)
-		if pos < len(rawArray) && rawArray[pos] == ',' {
-			pos++
+	for _, b := range blocks {
+		if b.Type != nil && *b.Type != "text" && *b.Type != "input_text" {
 			continue
 		}
-		return ""
-	}
-}
-
-func extractTextItem(elem []byte) string {
-	var (
-		hasType bool
-		kind    string
-		text    string
-	)
-	if err := jsonscan.ScanRootFieldsStrict(elem, func(key jsonscan.RawStr, val []byte) error {
-		switch {
-		case rawKeyEquals(elem, key, "type"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				hasType = true
-				kind = s
-			} else {
-				hasType = true
-				kind = "\x00"
-			}
-		case rawKeyEquals(elem, key, "text"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				text = s
-			} else {
-				text = ""
-			}
+		if t := strings.TrimSpace(b.Text); t != "" {
+			return t
 		}
-		return nil
-	}); err != nil {
-		return ""
 	}
-	if hasType && kind != "text" && kind != "input_text" {
-		return ""
-	}
-	return strings.TrimSpace(text)
+	return ""
 }
 
 func (*Adapter) ExtractEntryID(line []byte) (string, bool) {
@@ -632,40 +481,18 @@ func ExtractEntryID(line []byte) (string, bool) {
 	if len(line) == 0 {
 		return "", false
 	}
-	var (
-		hasType bool
-		recType string
-		hasID   bool
-		entryID string
-	)
-	err := jsonscan.ScanRootFieldsStrict(line, func(key jsonscan.RawStr, val []byte) error {
-		switch {
-		case rawKeyEquals(line, key, "type"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				hasType = true
-				recType = s
-			} else {
-				hasType = false
-				recType = ""
-			}
-		case rawKeyEquals(line, key, "id"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				hasID = true
-				entryID = s
-			} else {
-				hasID = false
-				entryID = ""
-			}
-		}
-		return nil
-	})
-	if err != nil || !hasType || recType == "session" || !hasID {
+	var env struct {
+		Type *string `json:"type"`
+		ID   *string `json:"id"`
+	}
+	if err := json.Unmarshal(line, &env); err != nil || env.Type == nil || *env.Type == "session" || env.ID == nil {
 		return "", false
 	}
-	if entryID == "" || len(entryID) > MaxSessionIDBytes || hasControlChars(entryID) {
+	id := *env.ID
+	if id == "" || len(id) > MaxSessionIDBytes || hasControlChars(id) {
 		return "", false
 	}
-	return entryID, true
+	return id, true
 }
 
 func (*Adapter) ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
@@ -676,66 +503,36 @@ func ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 	if len(line) == 0 {
 		return corruptGapRecord(), nil
 	}
-	var (
-		hasType         bool
-		recType         string
-		hasID           bool
-		entryID         string
-		hasRootTS       bool
-		rootTS          string
-		summaryNonEmpty bool
-		hasContent      bool
-		contentSummary  piContentSummary
-		hasMessage      bool
-		msgProbe        piMessageProbe
-	)
-
-	err := jsonscan.ScanRootFieldsStrict(line, func(key jsonscan.RawStr, val []byte) error {
-		switch {
-		case rawKeyEquals(line, key, "type"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				hasType = true
-				recType = s
-			} else {
-				hasType = false
-				recType = ""
-			}
-		case rawKeyEquals(line, key, "id"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				hasID = true
-				entryID = s
-			} else {
-				hasID = false
-				entryID = ""
-			}
-		case rawKeyEquals(line, key, "timestamp"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				hasRootTS = true
-				rootTS = s
-			} else {
-				hasRootTS = false
-				rootTS = ""
-			}
-		case rawKeyEquals(line, key, "summary"):
-			summaryNonEmpty = jsonscan.HasNonEmptyString(val)
-		case rawKeyEquals(line, key, "content"):
-			hasContent = true
-			contentSummary = scanPiContentSummary(val)
-		case rawKeyEquals(line, key, "message"):
-			hasMessage = true
-			msgProbe = scanPiMessageProbe(val)
-		}
-		return nil
-	})
-	if err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(line, &raw); err != nil || raw == nil {
 		return corruptGapRecord(), nil
 	}
-	if !hasType {
+
+	var recType string
+	if tRaw, ok := raw["type"]; !ok || json.Unmarshal(tRaw, &recType) != nil {
 		return adapter.ClassifiedRecord{}, ErrUnsupported
 	}
 
+	var (
+		entryID string
+		rootTS  string
+		summary string
+	)
+	_ = unmarshalOptionalString(raw["id"], &entryID)
+	_ = unmarshalOptionalString(raw["timestamp"], &rootTS)
+	_ = unmarshalOptionalString(raw["summary"], &summary)
+
+	var (
+		msgProbe   piMessageProbe
+		hasMessage bool
+	)
+	if msgRaw, ok := raw["message"]; ok {
+		hasMessage = true
+		msgProbe = decodePiMessageProbe(msgRaw)
+	}
+
 	var parsedTime *wire.ParsedSourceTime
-	if hasRootTS {
+	if rootTS != "" {
 		if pt, ok := wire.ParseSourceTime(rootTS); ok {
 			parsedTime = &pt
 		}
@@ -750,35 +547,27 @@ func ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 	switch recType {
 	case "session", "model_change", "thinking_level_change", "usage", "label",
 		"session_info", "compaction", "context_edit", "custom", "system":
-		rec = adapter.ClassifiedRecord{
-			Role:            model.ObservationRoleStateProbe,
-			SourceRole:      model.SourceRoleHost,
-			SurfaceEligible: false,
-		}
+		rec = adapter.ClassifiedRecord{Role: model.ObservationRoleStateProbe, SourceRole: model.SourceRoleHost}
 	case "branch_summary":
 		rec = adapter.ClassifiedRecord{
 			Role:            model.ObservationRoleOther,
 			SourceRole:      model.SourceRoleHost,
-			SurfaceEligible: summaryNonEmpty,
+			SurfaceEligible: strings.TrimSpace(summary) != "",
 		}
 	case "custom_message":
+		cs := inspectPiContent(raw["content"])
 		rec = adapter.ClassifiedRecord{
 			Role:            model.ObservationRoleOther,
 			SourceRole:      model.SourceRoleHost,
-			SurfaceEligible: hasContent && contentSummary.hasNonEmptyText(),
+			SurfaceEligible: len(raw["content"]) > 0 && cs.hasNonEmptyText(),
 		}
 	case "message":
 		rec = classifyPiMessageProbe(hasMessage, msgProbe)
 	default:
-		rec = adapter.ClassifiedRecord{
-			Role:              model.ObservationRoleOther,
-			SourceRole:        model.SourceRoleImported,
-			Unsupported:       true,
-			UnsupportedReason: adapter.UnsupportedUnknownRecordType,
-		}
+		rec = unsupportedRecord(model.SourceRoleImported, adapter.UnsupportedUnknownRecordType)
 	}
 
-	if recType != "session" && hasID && entryID != "" && len(entryID) <= MaxSessionIDBytes && !hasControlChars(entryID) {
+	if recType != "session" && entryID != "" && len(entryID) <= MaxSessionIDBytes && !hasControlChars(entryID) {
 		rec.EntryID = entryID
 	}
 	if parsedTime != nil {
@@ -793,13 +582,25 @@ func ClassifyRecord(line []byte) (adapter.ClassifiedRecord, error) {
 	return rec, nil
 }
 
+func unmarshalOptionalString(raw json.RawMessage, dst *string) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	return json.Unmarshal(raw, dst) == nil
+}
+
 func corruptGapRecord() adapter.ClassifiedRecord {
+	r := unsupportedRecord(model.SourceRoleImported, adapter.UnsupportedCorruptJSON)
+	r.CorruptGap = true
+	return r
+}
+
+func unsupportedRecord(src model.SourceRole, reason adapter.UnsupportedRecordReason) adapter.ClassifiedRecord {
 	return adapter.ClassifiedRecord{
 		Role:              model.ObservationRoleOther,
-		SourceRole:        model.SourceRoleImported,
+		SourceRole:        src,
 		Unsupported:       true,
-		UnsupportedReason: adapter.UnsupportedCorruptJSON,
-		CorruptGap:        true,
+		UnsupportedReason: reason,
 	}
 }
 
@@ -827,34 +628,26 @@ type piMessageProbe struct {
 	timestampMS        int64
 }
 
-func scanPiContentSummary(val []byte) piContentSummary {
-	pos := 0
-	jsonscan.SkipWS(val, &pos)
-	if pos >= len(val) {
+func inspectPiContent(raw json.RawMessage) piContentSummary {
+	if len(raw) == 0 {
 		return piContentSummary{}
 	}
-	if val[pos] == '"' {
-		return piContentSummary{isNonEmptyStr: jsonscan.HasNonEmptyString(val)}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return piContentSummary{isNonEmptyStr: strings.TrimSpace(s) != ""}
 	}
-	if val[pos] != '[' {
+	var blocks []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) != nil {
 		return piContentSummary{}
 	}
 	summary := piContentSummary{isArray: true}
-	pos++
-	for {
-		jsonscan.SkipWS(val, &pos)
-		if pos >= len(val) || val[pos] == ']' {
-			return summary
-		}
-		elemStart := pos
-		if !jsonscan.SkipJSONValue(val, &pos) {
-			return summary
-		}
-		elem := val[elemStart:pos]
-		kind, hasText := scanPiContentBlock(elem)
-		switch kind {
+	for _, b := range blocks {
+		switch b.Type {
 		case "text":
-			if hasText {
+			if strings.TrimSpace(b.Text) != "" {
 				summary.hasArrayText = true
 			}
 		case "toolCall":
@@ -862,82 +655,43 @@ func scanPiContentSummary(val []byte) piContentSummary {
 		case "thinking":
 			summary.hasThinking = true
 		}
-		jsonscan.SkipWS(val, &pos)
-		if pos < len(val) && val[pos] == ',' {
-			pos++
-			continue
-		}
-		return summary
 	}
+	return summary
 }
 
-func scanPiContentBlock(elem []byte) (kind string, hasNonEmptyText bool) {
-	_ = jsonscan.ScanRootFieldsStrict(elem, func(key jsonscan.RawStr, val []byte) error {
-		switch {
-		case rawKeyEquals(elem, key, "type"):
-			if s, ok := jsonscan.ParseLenientString(val); ok {
-				kind = s
-			} else {
-				kind = ""
-			}
-		case rawKeyEquals(elem, key, "text"):
-			hasNonEmptyText = jsonscan.HasNonEmptyString(val)
-		}
-		return nil
-	})
-	return kind, hasNonEmptyText
-}
-
-func scanPiMessageProbe(val []byte) piMessageProbe {
-	var probe piMessageProbe
-	err := jsonscan.ScanRootFieldsStrict(val, func(key jsonscan.RawStr, fieldVal []byte) error {
-		probe.isObject = true
-		switch {
-		case rawKeyEquals(val, key, "role"):
-			if s, ok := jsonscan.ParseLenientString(fieldVal); ok {
-				probe.hasRole = true
-				probe.role = s
-			} else {
-				probe.hasRole = false
-				probe.role = ""
-			}
-		case rawKeyEquals(val, key, "excludeFromContext"):
-			if b, ok := jsonscan.ParseLenientBool(fieldVal); ok {
-				probe.excludeFromContext = b
-			} else {
-				probe.excludeFromContext = false
-			}
-		case rawKeyEquals(val, key, "summary"):
-			probe.summaryNonEmpty = jsonscan.HasNonEmptyString(fieldVal)
-		case rawKeyEquals(val, key, "content"):
-			probe.hasContent = true
-			probe.content = scanPiContentSummary(fieldVal)
-		case rawKeyEquals(val, key, "timestamp"):
-			if n, ok := jsonscan.ParseLenientInt64(fieldVal); ok {
-				probe.hasTimestampMS = true
-				probe.timestampMS = n
-			} else {
-				probe.hasTimestampMS = false
-				probe.timestampMS = 0
-			}
-		}
-		return nil
-	})
-	if err != nil {
+func decodePiMessageProbe(raw json.RawMessage) piMessageProbe {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
 		return piMessageProbe{}
 	}
-	probe.isObject = true
+	probe := piMessageProbe{isObject: true}
+	if unmarshalOptionalString(fields["role"], &probe.role) {
+		probe.hasRole = true
+	}
+	if exRaw, ok := fields["excludeFromContext"]; ok {
+		_ = json.Unmarshal(exRaw, &probe.excludeFromContext)
+	}
+	var sumStr string
+	if unmarshalOptionalString(fields["summary"], &sumStr) {
+		probe.summaryNonEmpty = strings.TrimSpace(sumStr) != ""
+	}
+	if contentRaw, ok := fields["content"]; ok {
+		probe.hasContent = true
+		probe.content = inspectPiContent(contentRaw)
+	}
+	if tsRaw, ok := fields["timestamp"]; ok {
+		var ts int64
+		if json.Unmarshal(tsRaw, &ts) == nil {
+			probe.hasTimestampMS = true
+			probe.timestampMS = ts
+		}
+	}
 	return probe
 }
 
 func classifyPiMessageProbe(hasMsg bool, msg piMessageProbe) adapter.ClassifiedRecord {
 	if !hasMsg || !msg.isObject || !msg.hasRole {
-		return adapter.ClassifiedRecord{
-			Role:              model.ObservationRoleOther,
-			SourceRole:        model.SourceRoleImported,
-			Unsupported:       true,
-			UnsupportedReason: adapter.UnsupportedUnknownRecordType,
-		}
+		return unsupportedRecord(model.SourceRoleImported, adapter.UnsupportedUnknownRecordType)
 	}
 	switch msg.role {
 	case "user":
@@ -947,25 +701,25 @@ func classifyPiMessageProbe(hasMsg bool, msg piMessageProbe) adapter.ClassifiedR
 			SurfaceEligible: msg.hasContent && msg.content.hasNonEmptyText(),
 		}
 	case "assistant":
-		return classifyPiAssistantContent(msg.hasContent, msg.content)
+		if !msg.hasContent {
+			return unsupportedRecord(model.SourceRoleAssistant, adapter.UnsupportedUnknownRecordType)
+		}
+		switch {
+		case msg.content.isNonEmptyStr || (msg.content.isArray && msg.content.hasArrayText):
+			return adapter.ClassifiedRecord{Role: model.ObservationRoleMessage, SourceRole: model.SourceRoleAssistant, SurfaceEligible: true}
+		case msg.content.isArray && msg.content.hasToolCall:
+			return adapter.ClassifiedRecord{Role: model.ObservationRoleIntent, SourceRole: model.SourceRoleAssistant, SurfaceEligible: true}
+		case msg.content.isArray && msg.content.hasThinking:
+			return unsupportedRecord(model.SourceRoleAssistant, adapter.UnsupportedReasoning)
+		default:
+			return unsupportedRecord(model.SourceRoleAssistant, adapter.UnsupportedUnknownRecordType)
+		}
 	case "toolResult":
-		return adapter.ClassifiedRecord{
-			Role:            model.ObservationRoleResult,
-			SourceRole:      model.SourceRoleTool,
-			SurfaceEligible: true,
-		}
+		return adapter.ClassifiedRecord{Role: model.ObservationRoleResult, SourceRole: model.SourceRoleTool, SurfaceEligible: true}
 	case "bashExecution":
-		return adapter.ClassifiedRecord{
-			Role:            model.ObservationRoleResult,
-			SourceRole:      model.SourceRoleTool,
-			SurfaceEligible: !msg.excludeFromContext,
-		}
+		return adapter.ClassifiedRecord{Role: model.ObservationRoleResult, SourceRole: model.SourceRoleTool, SurfaceEligible: !msg.excludeFromContext}
 	case "branchSummary":
-		return adapter.ClassifiedRecord{
-			Role:            model.ObservationRoleOther,
-			SourceRole:      model.SourceRoleHost,
-			SurfaceEligible: msg.summaryNonEmpty,
-		}
+		return adapter.ClassifiedRecord{Role: model.ObservationRoleOther, SourceRole: model.SourceRoleHost, SurfaceEligible: msg.summaryNonEmpty}
 	case "custom":
 		return adapter.ClassifiedRecord{
 			Role:            model.ObservationRoleOther,
@@ -973,81 +727,10 @@ func classifyPiMessageProbe(hasMsg bool, msg piMessageProbe) adapter.ClassifiedR
 			SurfaceEligible: msg.hasContent && msg.content.hasNonEmptyText(),
 		}
 	case "compactionSummary", "system":
-		return adapter.ClassifiedRecord{
-			Role:            model.ObservationRoleStateProbe,
-			SourceRole:      model.SourceRoleHost,
-			SurfaceEligible: false,
-		}
+		return adapter.ClassifiedRecord{Role: model.ObservationRoleStateProbe, SourceRole: model.SourceRoleHost}
 	default:
-		return adapter.ClassifiedRecord{
-			Role:              model.ObservationRoleOther,
-			SourceRole:        model.SourceRoleImported,
-			Unsupported:       true,
-			UnsupportedReason: adapter.UnsupportedUnknownRecordType,
-		}
+		return unsupportedRecord(model.SourceRoleImported, adapter.UnsupportedUnknownRecordType)
 	}
-}
-
-func classifyPiAssistantContent(hasContent bool, content piContentSummary) adapter.ClassifiedRecord {
-	if !hasContent {
-		return adapter.ClassifiedRecord{
-			Role:              model.ObservationRoleOther,
-			SourceRole:        model.SourceRoleAssistant,
-			Unsupported:       true,
-			UnsupportedReason: adapter.UnsupportedUnknownRecordType,
-		}
-	}
-	if content.isNonEmptyStr {
-		return adapter.ClassifiedRecord{
-			Role:            model.ObservationRoleMessage,
-			SourceRole:      model.SourceRoleAssistant,
-			SurfaceEligible: true,
-		}
-	}
-	if !content.isArray {
-		return adapter.ClassifiedRecord{
-			Role:              model.ObservationRoleOther,
-			SourceRole:        model.SourceRoleAssistant,
-			Unsupported:       true,
-			UnsupportedReason: adapter.UnsupportedUnknownRecordType,
-		}
-	}
-	if content.hasArrayText {
-		return adapter.ClassifiedRecord{
-			Role:            model.ObservationRoleMessage,
-			SourceRole:      model.SourceRoleAssistant,
-			SurfaceEligible: true,
-		}
-	}
-	if content.hasToolCall {
-		return adapter.ClassifiedRecord{
-			Role:            model.ObservationRoleIntent,
-			SourceRole:      model.SourceRoleAssistant,
-			SurfaceEligible: true,
-		}
-	}
-	if content.hasThinking {
-		return adapter.ClassifiedRecord{
-			Role:              model.ObservationRoleOther,
-			SourceRole:        model.SourceRoleAssistant,
-			Unsupported:       true,
-			UnsupportedReason: adapter.UnsupportedReasoning,
-		}
-	}
-	return adapter.ClassifiedRecord{
-		Role:              model.ObservationRoleOther,
-		SourceRole:        model.SourceRoleAssistant,
-		Unsupported:       true,
-		UnsupportedReason: adapter.UnsupportedUnknownRecordType,
-	}
-}
-
-func rawKeyEquals(data []byte, key jsonscan.RawStr, target string) bool {
-	if !key.Escaped {
-		return string(data[key.Start:key.End]) == target
-	}
-	decoded, ok := jsonscan.DecodeStringBounded(data, key, len(target)+4)
-	return ok && decoded == target
 }
 
 func validFilenameTimestamp(value string) bool {
@@ -1075,13 +758,10 @@ func validFilenameTimestamp(value string) bool {
 			}
 		}
 	}
-	year := parseDigits(value[0:4])
-	month := parseDigits(value[5:7])
-	day := parseDigits(value[8:10])
-	hour := parseDigits(value[11:13])
-	minute := parseDigits(value[14:16])
-	second := parseDigits(value[17:19])
-	return adapter.ValidCalendarDateTime(year, month, day, hour, minute, second)
+	return adapter.ValidCalendarDateTime(
+		parseDigits(value[0:4]), parseDigits(value[5:7]), parseDigits(value[8:10]),
+		parseDigits(value[11:13]), parseDigits(value[14:16]), parseDigits(value[17:19]),
+	)
 }
 
 func parseDigits(s string) int {

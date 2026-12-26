@@ -8,11 +8,7 @@ import (
 )
 
 func ComputeFadeBps(effectiveIdleUS, fadeAfterUS, dormantAfterUS int64, maxPenaltyPct uint8) uint16 {
-	cappedPct := maxPenaltyPct
-	if cappedPct > MaxFadePenaltyPct {
-		cappedPct = MaxFadePenaltyPct
-	}
-	maxPenaltyBps := uint16(cappedPct) * 100
+	maxPenaltyBps := uint16(min(maxPenaltyPct, MaxFadePenaltyPct)) * 100
 	if maxPenaltyBps == 0 || effectiveIdleUS <= fadeAfterUS {
 		return FullFadeBps
 	}
@@ -23,42 +19,27 @@ func ComputeFadeBps(effectiveIdleUS, fadeAfterUS, dormantAfterUS int64, maxPenal
 	elapsed := uint64(effectiveIdleUS - fadeAfterUS)
 	hi, lo := bits.Mul64(elapsed, uint64(maxPenaltyBps))
 	quo, _ := bits.Div64(hi, lo, uint64(span))
-	if quo > uint64(maxPenaltyBps) {
-		quo = uint64(maxPenaltyBps)
-	}
-	return satSubU16(FullFadeBps, uint16(quo))
+	return satSubU16(FullFadeBps, uint16(min(quo, uint64(maxPenaltyBps))))
 }
 
 func FadePenaltyPct(fadeBps uint16) uint8 {
 	if fadeBps >= FullFadeBps {
 		return 0
 	}
-	diff := uint32(FullFadeBps - fadeBps)
-	pct := (diff + 50) / 100
-	if pct > uint32(MaxFadePenaltyPct) {
-		return MaxFadePenaltyPct
-	}
-	return uint8(pct)
+	pct := (uint32(FullFadeBps-fadeBps) + 50) / 100
+	return uint8(min(pct, uint32(MaxFadePenaltyPct)))
 }
 
 func minPenaltyBpsForPct(maxPenaltyPct uint8) uint16 {
-	cappedPct := maxPenaltyPct
-	if cappedPct > MaxFadePenaltyPct {
-		cappedPct = MaxFadePenaltyPct
-	}
-	return satSubU16(FullFadeBps, uint16(cappedPct)*100)
+	return satSubU16(FullFadeBps, uint16(min(maxPenaltyPct, MaxFadePenaltyPct))*100)
 }
 
 func durationToUS(d config.DurationValue) int64 {
-	return secsToUS(d.Seconds())
-}
-
-func secsToUS(seconds uint64) int64 {
 	const maxSecs = uint64(math.MaxInt64) / 1_000_000
-	if seconds >= maxSecs {
-		return math.MaxInt64
+	if secs := d.Seconds(); secs < maxSecs {
+		return int64(secs * 1_000_000)
 	}
-	return int64(seconds * 1_000_000)
+	return math.MaxInt64
 }
 
 func satSubInt64(a, b int64) int64 {
@@ -93,14 +74,4 @@ func satSubU16(a, b uint16) uint16 {
 		return 0
 	}
 	return a - b
-}
-
-func clampFadeBps(v int64) uint16 {
-	if v <= 0 {
-		return 0
-	}
-	if v >= int64(FullFadeBps) {
-		return FullFadeBps
-	}
-	return uint16(v)
 }

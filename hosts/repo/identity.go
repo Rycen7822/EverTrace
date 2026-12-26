@@ -12,7 +12,6 @@ type ResolutionKind string
 const (
 	ResolutionCreate      ResolutionKind = "create"
 	ResolutionSuccessor   ResolutionKind = "successor"
-	ResolutionCorrection  ResolutionKind = "correction"
 	ResolutionAmbiguous   ResolutionKind = "ambiguous"
 	ResolutionNoDelta     ResolutionKind = "no_delta"
 	ResolutionUnavailable ResolutionKind = "unavailable"
@@ -34,26 +33,32 @@ type RepositoryResolution struct {
 	Snapshots    []WorktreeSnapshot
 }
 
-func emptyResolution(kind ResolutionKind, detail string) RepositoryResolution {
-	return RepositoryResolution{Kind: kind, Detail: detail}
-}
-
-func unavailableResolution(reason ProbeUnavailableReason, evidence *GitProbeEvidence) RepositoryResolution {
-	return RepositoryResolution{
-		Kind: ResolutionUnavailable,
-		PathHint: &PathHint{
-			Path:         evidence.CandidatePath,
-			Reason:       reason,
-			EvidenceRefs: slices.Clone(evidence.EvidenceRefs),
-			OccurredAtUs: evidence.OccurredAtUs,
-		},
-	}
-}
-
 type RepositoryResolveInput struct {
 	View            *RepositoryCurrentView
 	Evidence        *GitProbeEvidence
 	DerivedFromHint *model.RepositoryID
+}
+
+// ResolveMainRepositoryRoot returns the main checkout root for ev when present,
+// otherwise the fallback path (existingPath if commonDir matches, else WorktreeRoot).
+func ResolveMainRepositoryRoot(ev *GitProbeEvidence, existingCommonDir, existingPath string) string {
+	if ev == nil || ev.WorktreeRoot == nil {
+		return existingPath
+	}
+	if equalPtr(ev.GitDir, ev.CommonDir) {
+		return *ev.WorktreeRoot
+	}
+	if ev.CommonDir != nil {
+		for _, entry := range ev.WorktreeEntries {
+			if !entry.Prunable && entry.GitDir != nil && *entry.GitDir == *ev.CommonDir && entry.Path != "" {
+				return entry.Path
+			}
+		}
+		if existingCommonDir != "" && existingCommonDir == *ev.CommonDir && existingPath != "" {
+			return existingPath
+		}
+	}
+	return *ev.WorktreeRoot
 }
 
 func ResolveRepository(input RepositoryResolveInput) (RepositoryResolution, error) {
@@ -65,894 +70,292 @@ func ResolveRepository(input RepositoryResolveInput) (RepositoryResolution, erro
 		return RepositoryResolution{}, ErrInvalidEvidence
 	}
 	if ev.UnavailableReason != nil {
-		return resolveUnavailable(input, *ev.UnavailableReason), nil
+		return resolveUnavailable(input.View, ev, *ev.UnavailableReason), nil
 	}
-	return resolveEstablished(input)
+	if ev.WorktreeRoot == nil || ev.CommonDir == nil || ev.GitDir == nil {
+		return RepositoryResolution{}, ErrInvalidEvidence
+	}
+	if ev.CommonDirFilesystem == nil || !ev.ObjectFormat.Valid() {
+		return RepositoryResolution{Kind: ResolutionAmbiguous, Detail: "identity_evidence_incomplete"}, nil
+	}
+
+	fs := *ev.CommonDirFilesystem
+	var matches []RepositoryInstance
+	for _, r := range input.View.Repositories {
+		if r.CommonDirFilesystem != nil && *r.CommonDirFilesystem == fs {
+			matches = append(matches, r)
+		}
+	}
+	slices.SortFunc(matches, func(a, b RepositoryInstance) int {
+		return strings.Compare(a.RepositoryID.String(), b.RepositoryID.String())
+	})
+	for _, r := range matches {
+		if r.ObjectFormat != ev.ObjectFormat {
+			return RepositoryResolution{Kind: ResolutionAmbiguous, Detail: "object_format_contradiction"}, nil
+		}
+	}
+
+	switch len(matches) {
+	case 0:
+		return createRepository(input, *ev.WorktreeRoot), nil
+	case 1:
+		return resolveExistingRepository(input.View, matches[0], ev), nil
+	default:
+		return RepositoryResolution{Kind: ResolutionAmbiguous, Detail: "multiple_identity_claimants"}, nil
+	}
 }
 
-func resolveUnavailable(input RepositoryResolveInput, reason ProbeUnavailableReason) RepositoryResolution {
-	ev := input.Evidence
+func resolveUnavailable(view *RepositoryCurrentView, ev *GitProbeEvidence, reason ProbeUnavailableReason) RepositoryResolution {
 	var knownWT *WorktreeInstance
-	for _, wt := range input.View.Worktrees {
+	for _, wt := range view.Worktrees {
 		if !wt.Lifecycle.IsTerminal() && wt.CurrentPath != nil && *wt.CurrentPath == ev.CandidatePath {
 			cp := wt
 			knownWT = &cp
 			break
 		}
 	}
+	unavail := RepositoryResolution{
+		Kind: ResolutionUnavailable,
+		PathHint: &PathHint{
+			Path:         ev.CandidatePath,
+			Reason:       reason,
+			EvidenceRefs: slices.Clone(ev.EvidenceRefs),
+			OccurredAtUs: ev.OccurredAtUs,
+		},
+	}
 	switch reason {
 	case ReasonTrustDenied:
 		if knownWT != nil {
-			return emptyResolution(ResolutionNoDelta, "trust_denied")
+			return RepositoryResolution{Kind: ResolutionNoDelta, Detail: "trust_denied"}
 		}
-		return unavailableResolution(reason, ev)
+		return unavail
 	case ReasonPathMissing:
 		if knownWT == nil {
-			return unavailableResolution(reason, ev)
+			return unavail
 		}
 		if knownWT.Lifecycle == LifecycleMissing {
-			return emptyResolution(ResolutionNoDelta, "path_missing")
+			return RepositoryResolution{Kind: ResolutionNoDelta, Detail: "path_missing"}
 		}
-		res := emptyResolution(ResolutionSuccessor, "")
-		succ := worktreeSuccessor(
-			*knownWT,
-			LifecycleMissing,
-			knownWT.CurrentPath,
-			knownWT.GitAdminPathHistory,
-			registrationForMissing(*knownWT),
-			knownWT.CurrentSnapshotID,
-			nil,
-			ev,
-		)
-		res.Worktrees = append(res.Worktrees, succ)
-		return res
+		prev := knownWT.WorktreeRevision
+		succ := *knownWT
+		succ.WorktreeRevision = prev + 1
+		succ.PredecessorRevision = &prev
+		succ.Lifecycle = LifecycleMissing
+		succ.RecordedAtUs = ev.OccurredAtUs
+		return RepositoryResolution{Kind: ResolutionSuccessor, Worktrees: []WorktreeInstance{succ}}
 	default:
 		if knownWT != nil {
-			return emptyResolution(ResolutionAmbiguous, "identity_unavailable")
+			return RepositoryResolution{Kind: ResolutionAmbiguous, Detail: "identity_unavailable"}
 		}
-		return unavailableResolution(reason, ev)
+		return unavail
 	}
 }
 
-func resolveEstablished(input RepositoryResolveInput) (RepositoryResolution, error) {
+func createRepository(input RepositoryResolveInput, root string) RepositoryResolution {
 	ev := input.Evidence
-	view := input.View
-	if ev.WorktreeRoot == nil {
-		return RepositoryResolution{}, ErrInvalidEvidence
-	}
-	root := *ev.WorktreeRoot
-	if ev.CommonDirFilesystem == nil || !ev.ObjectFormat.Valid() {
-		return emptyResolution(ResolutionAmbiguous, "identity_evidence_incomplete"), nil
-	}
-	fs := *ev.CommonDirFilesystem
-
-	var identityMatches []RepositoryInstance
-	for _, r := range view.Repositories {
-		if r.CommonDirFilesystem != nil && *r.CommonDirFilesystem == fs {
-			identityMatches = append(identityMatches, r)
-		}
-	}
-	slices.SortFunc(identityMatches, func(a, b RepositoryInstance) int {
-		return strings.Compare(a.RepositoryID.String(), b.RepositoryID.String())
-	})
-	for _, r := range identityMatches {
-		if r.ObjectFormat != ev.ObjectFormat {
-			return emptyResolution(ResolutionAmbiguous, "object_format_contradiction"), nil
-		}
-	}
-
-	if len(identityMatches) == 0 {
-		repoRoot, ok := resolveMainRepositoryRoot(ev, root)
-		if !ok {
-			repoRoot = root
-		}
-		var pathMatches []RepositoryInstance
-		for _, r := range view.Repositories {
-			if r.CurrentPath == repoRoot {
-				pathMatches = append(pathMatches, r)
-			}
-		}
-		if len(pathMatches) > 1 {
-			return emptyResolution(ResolutionAmbiguous, "multiple_identity_claimants"), nil
-		}
-		if len(pathMatches) == 1 {
-			id := pathMatches[0].RepositoryID
-			return createRepository(input, root, &id)
-		}
-		var hint *model.RepositoryID
-		if input.DerivedFromHint != nil {
-			if _, ok := view.Repositories[*input.DerivedFromHint]; ok {
-				h := *input.DerivedFromHint
-				hint = &h
-			}
-		}
-		return createRepository(input, root, hint)
-	}
-
-	complete := continuityProbeComplete(ev)
-	var positive []RepositoryInstance
-	if complete {
-		for _, r := range identityMatches {
-			if candidateContinuityPositive(input, r) {
-				positive = append(positive, r)
-			}
-		}
-	}
-
-	switch len(positive) {
-	case 1:
-		return resolveExistingRepository(input, positive[0], root)
-	case 0:
-		if !complete {
-			return emptyResolution(ResolutionAmbiguous, "continuity_evidence_incomplete"), nil
-		}
-		var derivedFrom *model.RepositoryID
-		if len(identityMatches) == 1 {
-			id := identityMatches[0].RepositoryID
+	mainRoot := ResolveMainRepositoryRoot(ev, "", "")
+	var derivedFrom *model.RepositoryID
+	for _, r := range input.View.Repositories {
+		if r.CurrentPath == mainRoot {
+			id := r.RepositoryID
 			derivedFrom = &id
-		} else if input.DerivedFromHint != nil {
-			if _, ok := view.Repositories[*input.DerivedFromHint]; ok {
-				h := *input.DerivedFromHint
-				derivedFrom = &h
-			}
-		}
-		return createRepository(input, root, derivedFrom)
-	default:
-		return emptyResolution(ResolutionAmbiguous, "multiple_identity_claimants"), nil
-	}
-}
-
-func continuityProbeComplete(ev *GitProbeEvidence) bool {
-	for _, om := range ev.Omissions {
-		if om.Field == ProbeFieldRefTips || om.Field == ProbeFieldContinuityAncestry {
-			return false
+			break
 		}
 	}
-	return true
-}
-
-func (v *RepositoryCurrentView) MatchesEvidenceContinuity(repoID model.RepositoryID, ev *GitProbeEvidence) bool {
-	if v == nil || ev == nil {
-		return false
-	}
-	knownHeads := knownRepositoryHeads(v, repoID)
-	if ev.HeadOid != nil {
-		if _, ok := knownHeads[ev.HeadOid.String()]; ok {
-			return true
-		}
-		for _, oid := range ev.HeadAncestors {
-			if _, ok := knownHeads[oid.String()]; ok {
-				return true
-			}
-		}
-		for _, oid := range ev.HeadDescendants {
-			if _, ok := knownHeads[oid.String()]; ok {
-				return true
-			}
-		}
-		for _, tip := range ev.RefTips {
-			if _, ok := knownHeads[tip.Oid.String()]; ok {
-				return true
-			}
-		}
-		return len(knownHeads) == 0 && hasUnbornWorktreeSnapshot(v, repoID)
-	}
-	if len(ev.RefTips) > 0 || len(knownHeads) > 0 {
-		return false
-	}
-	return hasUnbornWorktreeSnapshot(v, repoID)
-}
-
-func candidateContinuityPositive(input RepositoryResolveInput, repository RepositoryInstance) bool {
-	return input.View.MatchesEvidenceContinuity(repository.RepositoryID, input.Evidence)
-}
-
-func hasUnbornWorktreeSnapshot(view *RepositoryCurrentView, repoID model.RepositoryID) bool {
-	for _, wt := range view.Worktrees {
-		if wt.RepositoryInstanceID != repoID || wt.CurrentSnapshotID == nil {
-			continue
-		}
-		if snap, ok := view.Snapshots[*wt.CurrentSnapshotID]; ok && snap.HeadOid == nil {
-			return true
-		}
-	}
-	return false
-}
-
-func knownRepositoryHeads(view *RepositoryCurrentView, repoID model.RepositoryID) map[string]struct{} {
-	heads := make(map[string]struct{})
-	for _, snap := range view.Snapshots {
-		if snap.HeadOid == nil {
-			continue
-		}
-		wt, ok := view.Worktrees[snap.WorktreeInstanceID]
-		if ok && wt.RepositoryInstanceID == repoID {
-			heads[*snap.HeadOid] = struct{}{}
-		}
-	}
-	return heads
-}
-
-func resolveExistingRepository(
-	input RepositoryResolveInput,
-	repository RepositoryInstance,
-	root string,
-) (RepositoryResolution, error) {
-	ev := input.Evidence
-	res := emptyResolution(ResolutionNoDelta, "")
-
-	repoRoot, ok := resolveMainRepositoryRoot(ev, root)
-	if !ok {
-		if ev.CommonDir != nil && repository.GitCommonDirPath == *ev.CommonDir {
-			repoRoot = repository.CurrentPath
-		} else {
-			return RepositoryResolution{}, ErrInvalidEvidence
+	if derivedFrom == nil && input.DerivedFromHint != nil {
+		if _, ok := input.View.Repositories[*input.DerivedFromHint]; ok {
+			h := *input.DerivedFromHint
+			derivedFrom = &h
 		}
 	}
 
-	if !continuityProbeComplete(ev) {
-		return emptyResolution(ResolutionAmbiguous, "continuity_evidence_incomplete"), nil
-	}
-	if !candidateContinuityPositive(input, repository) {
-		id := repository.RepositoryID
-		return createRepository(input, root, &id)
-	}
-
-	moved := repository.CurrentPath != repoRoot
-	remotesChanged := !slices.Equal(repository.RemoteFingerprints, ev.RemoteFingerprints)
-
-	if moved {
-		history := append(slices.Clone(repository.PathHistory), pathObservation(repoRoot, ev))
-		prev := repository.RepositoryRevision
-		commonDir := repository.GitCommonDirPath
-		if ev.CommonDir != nil {
-			commonDir = *ev.CommonDir
-		}
-		succ := repository
-		succ.RepositoryRevision = repository.RepositoryRevision + 1
-		succ.PredecessorRevision = &prev
-		succ.CurrentPath = repoRoot
-		succ.PathHistory = history
-		succ.GitCommonDirPath = commonDir
-		succ.IdentityEvidenceRefs = unionRefs(repository.IdentityEvidenceRefs, ev.EvidenceRefs)
-		succ.RemoteFingerprints = slices.Clone(ev.RemoteFingerprints)
-		succ.RecordedAtUs = ev.OccurredAtUs
-		if err := succ.Validate(); err != nil {
-			return RepositoryResolution{}, err
-		}
-		res.Repositories = append(res.Repositories, succ)
-		res.Kind = ResolutionSuccessor
-		res.Detail = "repository_moved"
-
-		if err := reconcileWorktrees(input, repository.RepositoryID, true, &res); err != nil {
-			return RepositoryResolution{}, err
-		}
-	} else if remotesChanged {
-		prev := repository.RepositoryRevision
-		succ := repository
-		succ.RepositoryRevision = repository.RepositoryRevision + 1
-		succ.PredecessorRevision = &prev
-		succ.RemoteFingerprints = slices.Clone(ev.RemoteFingerprints)
-		succ.IdentityEvidenceRefs = unionRefs(repository.IdentityEvidenceRefs, ev.EvidenceRefs)
-		succ.RecordedAtUs = ev.OccurredAtUs
-		if err := succ.Validate(); err != nil {
-			return RepositoryResolution{}, err
-		}
-		res.Repositories = append(res.Repositories, succ)
-		res.Kind = ResolutionSuccessor
-		if err := reconcileWorktrees(input, repository.RepositoryID, false, &res); err != nil {
-			return RepositoryResolution{}, err
-		}
-	} else {
-		if err := reconcileWorktrees(input, repository.RepositoryID, false, &res); err != nil {
-			return RepositoryResolution{}, err
-		}
-	}
-	finalizeResolutionKind(&res)
-	return res, nil
-}
-
-func createRepository(
-	input RepositoryResolveInput,
-	root string,
-	derivedFrom *model.RepositoryID,
-) (RepositoryResolution, error) {
-	ev := input.Evidence
-	if ev.CommonDirFilesystem == nil || !ev.ObjectFormat.Valid() || ev.CommonDir == nil {
-		return RepositoryResolution{}, ErrInvalidEvidence
-	}
-	repoRoot, ok := resolveMainRepositoryRoot(ev, root)
-	if !ok {
-		repoRoot = root
-	}
 	repoID := model.NewRepositoryID()
 	fsCopy := *ev.CommonDirFilesystem
 	repository := RepositoryInstance{
 		RepositoryID:         repoID,
 		RepositoryRevision:   1,
-		CurrentPath:          repoRoot,
-		PathHistory:          []PathObservation{pathObservation(repoRoot, ev)},
+		CurrentPath:          mainRoot,
+		PathHistory:          []PathObservation{newPathObs(mainRoot, ev)},
 		GitCommonDirPath:     *ev.CommonDir,
 		CommonDirFilesystem:  &fsCopy,
 		ObjectFormat:         ev.ObjectFormat,
-		RemoteFingerprints:   slices.Clone(ev.RemoteFingerprints),
 		DerivedFrom:          derivedFrom,
 		IdentityEvidenceRefs: slices.Clone(ev.EvidenceRefs),
 		RecordedAtUs:         ev.OccurredAtUs,
 	}
-	if err := repository.Validate(); err != nil {
-		return RepositoryResolution{}, err
+
+	res := RepositoryResolution{
+		Kind:         ResolutionCreate,
+		Repositories: []RepositoryInstance{repository},
 	}
-	res := emptyResolution(ResolutionCreate, "")
-	res.Repositories = append(res.Repositories, repository)
-	ce, err := candidateEntry(ev, root)
-	if err != nil {
-		return RepositoryResolution{}, err
-	}
-	if _, err := createWorktree(&res, input, repoID, *ce, nil); err != nil {
-		return RepositoryResolution{}, err
-	}
+	seenGitDirs := make(map[string]struct{}, len(ev.WorktreeEntries)+1)
 	for _, entry := range ev.WorktreeEntries {
-		if entry.Path == ce.Path || entry.GitDir == nil {
+		if entry.GitDir == nil || entry.Path == "" {
 			continue
 		}
-		if _, err := createWorktree(&res, input, repoID, entry, recreatedFrom(input.View, entry)); err != nil {
-			return RepositoryResolution{}, err
+		if _, dup := seenGitDirs[*entry.GitDir]; dup {
+			continue
 		}
+		seenGitDirs[*entry.GitDir] = struct{}{}
+		res.Worktrees = append(res.Worktrees, newWorktreeInstance(repoID, entry, ev))
 	}
-	finalizeResolutionKind(&res)
-	return res, nil
+	if _, seen := seenGitDirs[*ev.GitDir]; !seen {
+		g := *ev.GitDir
+		res.Worktrees = append(res.Worktrees, newWorktreeInstance(repoID, WorktreeAdminEntry{
+			Path:   root,
+			GitDir: &g,
+			Head:   ev.HeadOid,
+		}, ev))
+	}
+	return res
 }
 
-func reconcileWorktrees(
-	input RepositoryResolveInput,
-	repoID model.RepositoryID,
-	repoMoved bool,
-	res *RepositoryResolution,
-) error {
-	ev := input.Evidence
-	view := input.View
-	if ev.WorktreeRoot == nil {
-		return ErrInvalidEvidence
-	}
-	root := *ev.WorktreeRoot
-	ce, err := candidateEntry(ev, root)
-	if err != nil || ce.GitDir == nil {
-		return ErrInvalidEvidence
+func resolveExistingRepository(view *RepositoryCurrentView, existing RepositoryInstance, ev *GitProbeEvidence) RepositoryResolution {
+	res := RepositoryResolution{Kind: ResolutionNoDelta}
+	mainRoot := ResolveMainRepositoryRoot(ev, existing.GitCommonDirPath, existing.CurrentPath)
+	oldCommon := existing.GitCommonDirPath
+	newCommon := *ev.CommonDir
+
+	if existing.CurrentPath != mainRoot {
+		prev := existing.RepositoryRevision
+		succ := existing
+		succ.RepositoryRevision = prev + 1
+		succ.PredecessorRevision = &prev
+		succ.CurrentPath = mainRoot
+		succ.PathHistory = append(slices.Clone(existing.PathHistory), newPathObs(mainRoot, ev))
+		succ.GitCommonDirPath = newCommon
+		succ.RecordedAtUs = ev.OccurredAtUs
+		res.Repositories = append(res.Repositories, succ)
+		res.Kind = ResolutionSuccessor
+		res.Detail = "repository_moved"
 	}
 
-	var known []WorktreeInstance
+	byGitDir := make(map[string]WorktreeInstance)
 	for _, wt := range view.Worktrees {
-		if wt.RepositoryInstanceID == repoID {
-			known = append(known, wt)
-		}
-	}
-	slices.SortFunc(known, func(a, b WorktreeInstance) int {
-		return strings.Compare(a.WorktreeInstanceID.String(), b.WorktreeInstanceID.String())
-	})
-
-	matchedAdminPaths := make(map[string]struct{})
-	candAdmin := *ce.GitDir
-
-	var candMatch *WorktreeInstance
-	for i := range known {
-		if !known[i].Lifecycle.IsTerminal() && adminMatches(known[i], candAdmin, view, repoID, ev) {
-			candMatch = &known[i]
-			break
-		}
-	}
-	var candID model.WorktreeID
-	if candMatch != nil {
-		candID = candMatch.WorktreeInstanceID
-		matchedAdminPaths[candAdmin] = struct{}{}
-		if err := reconcileExistingWorktree(input, *candMatch, *ce, res); err != nil {
-			return err
-		}
-	} else {
-		if _, err := createWorktree(res, input, repoID, *ce, recreatedFrom(view, *ce)); err != nil {
-			return err
-		}
-	}
-
-	for _, wt := range known {
-		if wt.Lifecycle.IsTerminal() || wt.WorktreeInstanceID == candID || len(wt.GitAdminPathHistory) == 0 {
+		if wt.RepositoryInstanceID != existing.RepositoryID || wt.Lifecycle.IsTerminal() {
 			continue
 		}
-		admin := wt.GitAdminPathHistory[len(wt.GitAdminPathHistory)-1].Path
-		var expectedAdmin *string
-		if repoMoved {
-			if ev.CommonDir != nil {
-				rebased := rebaseAdminPath(admin, view, repoID, *ev.CommonDir)
-				expectedAdmin = &rebased
+		if gd := wt.ActiveGitDir(); gd != "" {
+			byGitDir[gd] = wt
+			if oldCommon != "" && oldCommon != newCommon {
+				if rest, ok := strings.CutPrefix(gd, oldCommon); ok {
+					byGitDir[newCommon+rest] = wt
+				}
 			}
-		} else {
-			a := admin
-			expectedAdmin = &a
 		}
+	}
 
-		var entry *WorktreeAdminEntry
-		if expectedAdmin != nil {
-			for i := range ev.WorktreeEntries {
-				if ev.WorktreeEntries[i].GitDir != nil && *ev.WorktreeEntries[i].GitDir == *expectedAdmin {
-					entry = &ev.WorktreeEntries[i]
-					break
-				}
-			}
+	matchedIDs := make(map[model.WorktreeID]struct{})
+	for _, entry := range ev.WorktreeEntries {
+		if entry.GitDir == nil || entry.Path == "" {
+			continue
 		}
-		if entry == nil && !repoMoved && wt.CurrentPath != nil {
-			for i := range ev.WorktreeEntries {
-				if ev.WorktreeEntries[i].Prunable && ev.WorktreeEntries[i].Path == *wt.CurrentPath {
-					entry = &ev.WorktreeEntries[i]
-					break
-				}
+		gd := *entry.GitDir
+		wt, ok := byGitDir[gd]
+		if !ok {
+			if !entry.Prunable {
+				res.Worktrees = append(res.Worktrees, newWorktreeInstance(existing.RepositoryID, entry, ev))
 			}
+			continue
 		}
+		matchedIDs[wt.WorktreeInstanceID] = struct{}{}
+		wantLife := LifecycleActive
+		if entry.Prunable {
+			wantLife = LifecycleMissing
+		}
+		var wantHead *string
+		if entry.Head != nil {
+			h := entry.Head.String()
+			wantHead = &h
+		}
+		pathChanged := wt.CurrentPath == nil || *wt.CurrentPath != entry.Path
+		gitDirChanged := wt.ActiveGitDir() != gd
+		headChanged := !equalPtr(wt.HeadOid, wantHead)
+		if wt.Lifecycle != wantLife || pathChanged || gitDirChanged || headChanged {
+			prev := wt.WorktreeRevision
+			p := entry.Path
+			succ := wt
+			succ.WorktreeRevision = prev + 1
+			succ.PredecessorRevision = &prev
+			succ.Lifecycle = wantLife
+			succ.CurrentPath = &p
+			succ.GitDir = gd
+			succ.HeadOid = wantHead
+			if pathChanged {
+				succ.PathHistory = append(slices.Clone(wt.PathHistory), newPathObs(entry.Path, ev))
+			}
+			if gitDirChanged {
+				succ.GitAdminPathHistory = append(slices.Clone(wt.GitAdminPathHistory), newPathObs(gd, ev))
+			}
+			succ.RecordedAtUs = ev.OccurredAtUs
+			res.Worktrees = append(res.Worktrees, succ)
+		}
+	}
 
-		if entry != nil {
-			if entry.GitDir != nil {
-				matchedAdminPaths[*entry.GitDir] = struct{}{}
-			}
-			if entry.Prunable {
-				if wt.Lifecycle == LifecycleActive {
-					succ := worktreeSuccessor(
-						wt,
-						LifecycleMissing,
-						wt.CurrentPath,
-						wt.GitAdminPathHistory,
-						RegistrationPrunable,
-						wt.CurrentSnapshotID,
-						nil,
-						ev,
-					)
-					res.Worktrees = append(res.Worktrees, succ)
-				}
-			} else if wt.CurrentPath == nil || entry.Path != *wt.CurrentPath {
-				adminHist := slices.Clone(wt.GitAdminPathHistory)
-				if expectedAdmin != nil && *expectedAdmin != admin {
-					adminHist = append(adminHist, pathObservation(*expectedAdmin, ev))
-				}
-				pathHist := append(slices.Clone(wt.PathHistory), pathObservation(entry.Path, ev))
-				prev := wt.WorktreeRevision
-				p := entry.Path
-				succ := cloneWorktree(wt)
-				succ.WorktreeRevision = wt.WorktreeRevision + 1
-				succ.PredecessorRevision = &prev
-				succ.Lifecycle = LifecycleActive
-				succ.CurrentPath = &p
-				succ.PathHistory = pathHist
-				succ.GitAdminPathHistory = adminHist
-				succ.GitRegistrationState = registrationOf(*entry)
-				succ.RecordedAtUs = ev.OccurredAtUs
-				if err := succ.Validate(); err != nil {
-					return err
-				}
-				res.Worktrees = append(res.Worktrees, succ)
-			}
-		} else {
-			if !ev.WorktreeListComplete || expectedAdmin == nil {
+	if ev.WorktreeListComplete {
+		for _, wt := range view.Worktrees {
+			if wt.RepositoryInstanceID != existing.RepositoryID || wt.Lifecycle.IsTerminal() {
 				continue
 			}
-			var adminProbe *AdminPathProbe
-			for i := range ev.AdminPathProbes {
-				if ev.AdminPathProbes[i].Path == *expectedAdmin {
-					adminProbe = &ev.AdminPathProbes[i]
-					break
-				}
+			if _, matched := matchedIDs[wt.WorktreeInstanceID]; matched {
+				continue
 			}
-			if adminProbe != nil && !adminProbe.Present {
-				terminal := LifecycleRemoved
-				if wt.GitRegistrationState == RegistrationPrunable {
-					terminal = LifecyclePruned
-				}
-				termRef := ev.EvidenceRefs[0]
-				succ := worktreeSuccessor(
-					wt,
-					terminal,
-					nil,
-					wt.GitAdminPathHistory,
-					RegistrationAbsent,
-					wt.CurrentSnapshotID,
-					&termRef,
-					ev,
-				)
-				res.Worktrees = append(res.Worktrees, succ)
-			}
+			prev := wt.WorktreeRevision
+			termRef := ev.EvidenceRefs[0]
+			succ := wt
+			succ.WorktreeRevision = prev + 1
+			succ.PredecessorRevision = &prev
+			succ.Lifecycle = LifecycleRemoved
+			succ.CurrentPath = nil
+			succ.TerminalEventRef = &termRef
+			succ.RecordedAtUs = ev.OccurredAtUs
+			res.Worktrees = append(res.Worktrees, succ)
 		}
 	}
 
-	for _, entry := range ev.WorktreeEntries {
-		if entry.GitDir == nil || entry.Path == root {
-			continue
-		}
-		if _, matched := matchedAdminPaths[*entry.GitDir]; matched {
-			continue
-		}
-		alreadyKnown := false
-		for _, wt := range known {
-			if !wt.Lifecycle.IsTerminal() && len(wt.GitAdminPathHistory) > 0 &&
-				wt.GitAdminPathHistory[len(wt.GitAdminPathHistory)-1].Path == *entry.GitDir {
-				alreadyKnown = true
-				break
-			}
-		}
-		if alreadyKnown {
-			continue
-		}
-		if prevTerminal := recreatedFrom(view, entry); prevTerminal != nil {
-			if _, err := createWorktree(res, input, repoID, entry, prevTerminal); err != nil {
-				return err
-			}
-		}
+	if (len(res.Repositories) > 0 || len(res.Worktrees) > 0) && res.Kind == ResolutionNoDelta {
+		res.Kind = ResolutionSuccessor
 	}
-	return nil
+	return res
 }
 
-func reconcileExistingWorktree(
-	input RepositoryResolveInput,
-	current WorktreeInstance,
-	entry WorktreeAdminEntry,
-	res *RepositoryResolution,
-) error {
-	ev := input.Evidence
-	view := input.View
-	currentAdmin := ""
-	if len(current.GitAdminPathHistory) > 0 {
-		currentAdmin = current.GitAdminPathHistory[len(current.GitAdminPathHistory)-1].Path
-	}
-	entryAdmin := ""
-	if entry.GitDir != nil {
-		entryAdmin = *entry.GitDir
-	}
-	pathChanged := current.CurrentPath == nil || *current.CurrentPath != entry.Path
-	adminChanged := currentAdmin != entryAdmin
-	reg := registrationOf(entry)
-
-	var successor *WorktreeInstance
-	if current.Lifecycle == LifecycleMissing || pathChanged || adminChanged || current.GitRegistrationState != reg {
-		pathHist := slices.Clone(current.PathHistory)
-		if pathChanged {
-			pathHist = append(pathHist, pathObservation(entry.Path, ev))
-		}
-		adminHist := slices.Clone(current.GitAdminPathHistory)
-		if adminChanged {
-			adminHist = append(adminHist, pathObservation(entryAdmin, ev))
-		}
-		prev := current.WorktreeRevision
-		p := entry.Path
-		val := cloneWorktree(current)
-		val.WorktreeRevision = current.WorktreeRevision + 1
-		val.PredecessorRevision = &prev
-		val.Lifecycle = LifecycleActive
-		val.CurrentPath = &p
-		val.PathHistory = pathHist
-		val.GitAdminPathHistory = adminHist
-		val.GitRegistrationState = reg
-		val.RecordedAtUs = ev.OccurredAtUs
-		if err := val.Validate(); err != nil {
-			return err
-		}
-		successor = &val
-	}
-
-	var curSnap *WorktreeSnapshot
-	if current.CurrentSnapshotID != nil {
-		if s, ok := view.Snapshots[*current.CurrentSnapshotID]; ok {
-			curSnap = &s
-		}
-	}
-	stateChanged := curSnap == nil ||
-		!equalOptStrOid(curSnap.HeadOid, ev.HeadOid) ||
-		!equalPtr(curSnap.BranchRef, ev.BranchRef) ||
-		ev.DetachedHead == nil || curSnap.DetachedHead != *ev.DetachedHead ||
-		!equalPtr(curSnap.TrackedDiffDigest, ev.TrackedDiffDigest) ||
-		!equalPtr(curSnap.IndexDigest, ev.IndexDigest) ||
-		!equalPtr(curSnap.UntrackedManifestDigest, ev.UntrackedManifestDigest) ||
-		curSnap.GitOperation != ev.GitOperation
-
-	var snap *WorktreeSnapshot
-	if stateChanged {
-		s, err := snapshotFromEvidence(current.WorktreeInstanceID, ev)
-		if err != nil {
-			return err
-		}
-		snap = &s
-	}
-
-	if snap != nil {
-		updated := cloneWorktree(current)
-		if successor != nil {
-			updated = cloneWorktree(*successor)
-		} else {
-			prev := current.WorktreeRevision
-			updated.WorktreeRevision = current.WorktreeRevision + 1
-			updated.PredecessorRevision = &prev
-			updated.RecordedAtUs = ev.OccurredAtUs
-		}
-		sid := snap.WorktreeSnapshotID
-		updated.CurrentSnapshotID = &sid
-		if err := updated.Validate(); err != nil {
-			return err
-		}
-		res.Snapshots = append(res.Snapshots, *snap)
-		res.Worktrees = append(res.Worktrees, updated)
-	} else if successor != nil {
-		res.Worktrees = append(res.Worktrees, *successor)
-	}
-	return nil
-}
-
-func createWorktree(
-	res *RepositoryResolution,
-	input RepositoryResolveInput,
-	repoID model.RepositoryID,
-	entry WorktreeAdminEntry,
-	recreatedFromID *model.WorktreeID,
-) (*WorktreeInstance, error) {
-	ev := input.Evidence
-	if entry.GitDir == nil {
-		return nil, nil
-	}
-	gitDir := *entry.GitDir
+func newWorktreeInstance(repoID model.RepositoryID, entry WorktreeAdminEntry, ev *GitProbeEvidence) WorktreeInstance {
+	gd := *entry.GitDir
 	kind := WorktreeLinked
-	if ev.CommonDir != nil && *ev.CommonDir == gitDir {
+	if ev.CommonDir != nil && *ev.CommonDir == gd {
 		kind = WorktreeMain
 	}
-	wtID := model.NewWorktreeID()
-	var snap *WorktreeSnapshot
-	if ev.WorktreeRoot != nil && *ev.WorktreeRoot == entry.Path {
-		s, err := snapshotFromEvidence(wtID, ev)
-		if err != nil {
-			return nil, err
-		}
-		snap = &s
+	life := LifecycleActive
+	if entry.Prunable {
+		life = LifecycleMissing
 	}
 	p := entry.Path
-	var snapID *model.WorktreeSnapshotID
-	if snap != nil {
-		id := snap.WorktreeSnapshotID
-		snapID = &id
-	}
-	wt := WorktreeInstance{
-		WorktreeInstanceID:              wtID,
-		WorktreeRevision:                1,
-		RepositoryInstanceID:            repoID,
-		Kind:                            kind,
-		Lifecycle:                       LifecycleActive,
-		CurrentPath:                     &p,
-		PathHistory:                     []PathObservation{pathObservation(entry.Path, ev)},
-		GitAdminPathHistory:             []PathObservation{pathObservation(gitDir, ev)},
-		GitRegistrationState:            registrationOf(entry),
-		CurrentSnapshotID:               snapID,
-		CreatedEventRef:                 ev.EvidenceRefs[0],
-		RecreatedFromWorktreeInstanceID: recreatedFromID,
-		RecordedAtUs:                    ev.OccurredAtUs,
-	}
-	if err := wt.Validate(); err != nil {
-		return nil, err
-	}
-	if snap != nil {
-		res.Snapshots = append(res.Snapshots, *snap)
-	}
-	res.Worktrees = append(res.Worktrees, wt)
-	return &wt, nil
-}
-
-func recreatedFrom(view *RepositoryCurrentView, entry WorktreeAdminEntry) *model.WorktreeID {
-	for _, wt := range view.Worktrees {
-		if wt.Lifecycle.IsTerminal() && len(wt.PathHistory) > 0 &&
-			wt.PathHistory[len(wt.PathHistory)-1].Path == entry.Path {
-			id := wt.WorktreeInstanceID
-			return &id
-		}
-	}
-	return nil
-}
-
-func adminMatches(wt WorktreeInstance, candidateAdmin string, view *RepositoryCurrentView, repoID model.RepositoryID, ev *GitProbeEvidence) bool {
-	if len(wt.GitAdminPathHistory) == 0 {
-		return false
-	}
-	last := wt.GitAdminPathHistory[len(wt.GitAdminPathHistory)-1].Path
-	if last == candidateAdmin {
-		return true
-	}
-	if ev.CommonDir == nil {
-		return false
-	}
-	return rebaseAdminPath(last, view, repoID, *ev.CommonDir) == candidateAdmin
-}
-
-func rebaseAdminPath(admin string, view *RepositoryCurrentView, repoID model.RepositoryID, newCommon string) string {
-	r, ok := view.Repositories[repoID]
-	if !ok || r.GitCommonDirPath == "" {
-		return admin
-	}
-	if rest, has := strings.CutPrefix(admin, r.GitCommonDirPath); has {
-		return newCommon + rest
-	}
-	return admin
-}
-
-func resolveMainRepositoryRoot(ev *GitProbeEvidence, worktreeRoot string) (string, bool) {
-	if equalPtr(ev.GitDir, ev.CommonDir) {
-		return worktreeRoot, true
-	}
-	if ev.CommonDir != nil {
-		for _, entry := range ev.WorktreeEntries {
-			if !entry.Prunable && entry.GitDir != nil && *entry.GitDir == *ev.CommonDir && entry.Path != "" {
-				return entry.Path, true
-			}
-		}
-	}
-	return "", false
-}
-
-func candidateEntry(ev *GitProbeEvidence, root string) (*WorktreeAdminEntry, error) {
-	for i := range ev.WorktreeEntries {
-		if ev.WorktreeEntries[i].Path == root {
-			return &ev.WorktreeEntries[i], nil
-		}
-	}
-	return nil, ErrInvalidEvidence
-}
-
-func registrationOf(entry WorktreeAdminEntry) GitRegistrationState {
-	if entry.Prunable {
-		return RegistrationPrunable
-	}
-	if entry.Locked {
-		return RegistrationLocked
-	}
-	return RegistrationRegistered
-}
-
-func registrationForMissing(wt WorktreeInstance) GitRegistrationState {
-	if wt.GitRegistrationState == RegistrationLocked {
-		return RegistrationLocked
-	}
-	return RegistrationUnknown
-}
-
-func snapshotFromEvidence(wtID model.WorktreeID, ev *GitProbeEvidence) (WorktreeSnapshot, error) {
-	omMap := make(map[SnapshotField]ProbeUnavailableReason)
-	var omOrder []SnapshotField
-	for _, om := range ev.Omissions {
-		sf, ok := om.Field.SnapshotField()
-		if !ok {
-			continue
-		}
-		if _, exists := omMap[sf]; !exists {
-			omOrder = append(omOrder, sf)
-		}
-		omMap[sf] = om.Reason
-	}
-	omissions := make([]SnapshotOmission, 0, len(omOrder))
-	for _, sf := range omOrder {
-		omissions = append(omissions, SnapshotOmission{Field: sf, Reason: omMap[sf]})
-	}
-	status := SnapshotComplete
-	if ev.UnavailableReason != nil {
-		status = SnapshotUnavailable
-	} else if len(omissions) > 0 {
-		status = SnapshotPartial
-	}
 	var headStr *string
-	if ev.HeadOid != nil {
-		s := ev.HeadOid.String()
-		headStr = &s
+	if entry.Head != nil {
+		h := entry.Head.String()
+		headStr = &h
 	}
-	detached := ev.DetachedHead != nil && *ev.DetachedHead
-	snap := WorktreeSnapshot{
-		WorktreeSnapshotID:      model.NewWorktreeSnapshotID(),
-		WorktreeInstanceID:      wtID,
-		HeadOid:                 headStr,
-		BranchRef:               cloneOptStr(ev.BranchRef),
-		DetachedHead:            detached,
-		TrackedDiffDigest:       cloneOptStr(ev.TrackedDiffDigest),
-		IndexDigest:             cloneOptStr(ev.IndexDigest),
-		UntrackedManifestDigest: cloneOptStr(ev.UntrackedManifestDigest),
-		GitOperation:            ev.GitOperation,
-		CapturedAtUs:            ev.OccurredAtUs,
-		EvidenceRefs:            slices.Clone(ev.EvidenceRefs),
-		CaptureStatus:           status,
-		OmissionReasons:         omissions,
+	return WorktreeInstance{
+		WorktreeInstanceID:   model.NewWorktreeID(),
+		WorktreeRevision:     1,
+		RepositoryInstanceID: repoID,
+		Kind:                 kind,
+		Lifecycle:            life,
+		CurrentPath:          &p,
+		GitDir:               gd,
+		HeadOid:              headStr,
+		PathHistory:          []PathObservation{newPathObs(entry.Path, ev)},
+		GitAdminPathHistory:  []PathObservation{newPathObs(gd, ev)},
+		CreatedEventRef:      ev.EvidenceRefs[0],
+		RecordedAtUs:         ev.OccurredAtUs,
 	}
-	if err := snap.Validate(); err != nil {
-		return WorktreeSnapshot{}, err
-	}
-	return snap, nil
 }
 
-func worktreeSuccessor(
-	current WorktreeInstance,
-	lifecycle WorktreeLifecycle,
-	currentPath *string,
-	adminHistory []PathObservation,
-	registration GitRegistrationState,
-	currentSnapshotID *model.WorktreeSnapshotID,
-	terminalEventRef *string,
-	ev *GitProbeEvidence,
-) WorktreeInstance {
-	prev := current.WorktreeRevision
-	succ := cloneWorktree(current)
-	succ.WorktreeRevision = current.WorktreeRevision + 1
-	succ.PredecessorRevision = &prev
-	succ.Lifecycle = lifecycle
-	succ.CurrentPath = cloneOptStr(currentPath)
-	succ.GitAdminPathHistory = slices.Clone(adminHistory)
-	succ.GitRegistrationState = registration
-	succ.CurrentSnapshotID = cloneOptSnapID(currentSnapshotID)
-	succ.TerminalEventRef = cloneOptStr(terminalEventRef)
-	succ.RecordedAtUs = ev.OccurredAtUs
-	return succ
-}
-
-func pathObservation(p string, ev *GitProbeEvidence) PathObservation {
+func newPathObs(p string, ev *GitProbeEvidence) PathObservation {
 	return PathObservation{
 		Path:              p,
 		FirstObservedAtUs: ev.OccurredAtUs,
 		LastObservedAtUs:  ev.OccurredAtUs,
 		EvidenceRefs:      slices.Clone(ev.EvidenceRefs),
 	}
-}
-
-func unionRefs(a, b []string) []string {
-	set := make(map[string]struct{}, len(a)+len(b))
-	for _, r := range a {
-		set[r] = struct{}{}
-	}
-	for _, r := range b {
-		set[r] = struct{}{}
-	}
-	out := make([]string, 0, len(set))
-	for r := range set {
-		out = append(out, r)
-	}
-	slices.Sort(out)
-	return out
-}
-
-func finalizeResolutionKind(res *RepositoryResolution) {
-	hasPayloads := len(res.Repositories) > 0 ||
-		len(res.Worktrees) > 0 ||
-		len(res.Snapshots) > 0
-	if hasPayloads && res.Kind == ResolutionNoDelta {
-		res.Kind = ResolutionSuccessor
-	}
-}
-
-func cloneWorktree(w WorktreeInstance) WorktreeInstance {
-	cp := w
-	cp.CurrentPath = cloneOptStr(w.CurrentPath)
-	cp.PathHistory = slices.Clone(w.PathHistory)
-	cp.GitAdminPathHistory = slices.Clone(w.GitAdminPathHistory)
-	cp.CurrentSnapshotID = cloneOptSnapID(w.CurrentSnapshotID)
-	cp.TerminalEventRef = cloneOptStr(w.TerminalEventRef)
-	return cp
-}
-
-func cloneOptStr(s *string) *string {
-	if s == nil {
-		return nil
-	}
-	v := *s
-	return &v
-}
-
-func cloneOptSnapID(id *model.WorktreeSnapshotID) *model.WorktreeSnapshotID {
-	if id == nil {
-		return nil
-	}
-	v := *id
-	return &v
-}
-
-func equalOptStrOid(a *string, b *GitOid) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == b.String()
 }

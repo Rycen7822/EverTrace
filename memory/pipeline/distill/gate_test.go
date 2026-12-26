@@ -2,130 +2,43 @@ package distill_test
 
 import (
 	"context"
-	"encoding/hex"
 	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"evertrace/core/codec"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/distill"
-	"evertrace/storage/sqlite"
+	"evertrace/memory/pipeline/pipetest"
 	"evertrace/storage/store"
 )
 
 func seedRepoRow(t *testing.T, tx *store.Tx, repo model.RepositoryID, ino int64, disabled, revoked bool) {
-	t.Helper()
-	if err := tx.UpsertRepository(store.Repository{
-		RepositoryID: repo.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
-		CommonDirDev: 1, CommonDirIno: ino, CurrentPath: "/workspace/repo-" + repo.String(),
-		UserDisabled: disabled, TrustRevoked: revoked, RecordedAtUS: 1_000, PayloadJSON: `{}`,
-	}); err != nil {
-		t.Fatalf("UpsertRepository: %v", err)
-	}
+	pipetest.SeedRepoTx(t, tx, repo, "", ino, disabled, revoked, 1_000)
 }
 
 func seedSourceRecord(
 	t *testing.T, tx *store.Tx, obsID model.SourceObservationID, seed uint16,
 	repoID model.RepositoryID, eventTimeUS int64, text string, suppHash *string,
 ) {
-	t.Helper()
 	var rd [32]byte
 	rd[0], rd[30], rd[31] = 0x55, byte(seed>>8), byte(seed&0xff)
-	recID := model.SourceReceiptIDFromDigest(rd)
-
-	span, err := model.DeriveEvidenceSpanHash(obsID, 1, text)
-	if err != nil {
-		t.Fatalf("DeriveEvidenceSpanHash: %v", err)
-	}
-	spanHex := hex.EncodeToString(span[:])
-	surf := model.EvidenceSurface{
-		SourceObservationRef: obsID, CanonicalizationVersion: 1, ProjectionGeneration: 1,
-		ContentTrust: model.ContentTrustUserStatement, InstructionAuthority: model.InstructionAuthorityNone,
-		SourceSequence: 1, CaptureCompleteness: model.CaptureCompletenessComplete,
-		EventTimeUS: eventTimeUS, RecordedAtUS: eventTimeUS, SpanHash: spanHex, ProtectedText: text,
-	}
-	surfBytes, err := codec.MarshalCanonical(surf)
-	if err != nil {
-		t.Fatalf("MarshalCanonical: %v", err)
-	}
-	surfJSON, repoStr := string(surfBytes), repoID.String()
-	if err := tx.UpsertSourceRecord(store.SourceRecord{
-		SourceObservationID: obsID.String(), SourceReceiptID: recID.String(), SourceInstanceID: "si-1",
-		SourceRevision: "rev-1", SourceRecordIdentity: obsID.String(), SourceSessionRef: "sess-1",
-		SourceKind: "codex_session_jsonl", ObservationRole: "message", ArchiveMode: "external_indexed",
-		SourceSequence: 1, CasRef: "cas:0000000000000000000000000000000000000000000000000000000000000001",
-		ProtectedLength: int64(len(text)), OriginalLength: int64(len(text)),
-		EventTimeUS: eventTimeUS, RecordedAtUS: eventTimeUS, RepositoryID: &repoStr,
-		SurfaceText: &text, SurfaceSpanHash: &spanHex, SuppressionRefHash: suppHash,
-		ReceiptJSON: `{}`, ObservationJSON: `{}`, SurfaceJSON: &surfJSON,
-	}); err != nil {
-		t.Fatalf("UpsertSourceRecord: %v", err)
-	}
+	pipetest.SeedSourceSurfaceTx(t, tx, obsID, model.SourceReceiptIDFromDigest(rd), repoID, eventTimeUS, text, suppHash)
 }
 
 func seedScopePurgeRow(t *testing.T, tx *store.Tx, repo model.RepositoryID, gen int64) {
-	t.Helper()
-	if err := sqlite.Exec(tx.Conn(),
-		`INSERT INTO scope_purges (
-			repository_id, repository_revision, stage, confirmation_frontier,
-			deletion_generation, next_ordinal, purge_job_id, recorded_at_us, updated_seq, payload_json
-		) VALUES (?, 1, 'purged', 1, ?, 0, 'job-purge', 5000, 1, '{}')`,
-		repo.String(), gen,
-	); err != nil {
-		t.Fatalf("insert scope_purges: %v", err)
-	}
+	pipetest.SeedScopePurgeTx(t, tx, repo, gen, 5_000)
 }
 
-func seedSuppressionHash(t *testing.T, tx *store.Tx, refHash, targetKind, targetID string) {
-	t.Helper()
-	if err := sqlite.Exec(tx.Conn(),
-		`INSERT OR IGNORE INTO suppression_hashes (ref_hash, target_kind, target_id) VALUES (?, ?, ?)`,
-		refHash, targetKind, targetID,
-	); err != nil {
-		t.Fatalf("insert suppression_hashes: %v", err)
-	}
-}
+var (
+	seedSuppressionHash = pipetest.SeedSuppressionHashTx
+	makeConstEmbed      = pipetest.ConstEmbedder
+)
 
 func countProposals(t *testing.T, st *store.Store) int {
-	t.Helper()
-	var n int
-	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM proposals`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		if stmt.Step() {
-			n = int(stmt.ColumnInt64(0))
-		}
-		return stmt.Err()
-	}); err != nil {
-		t.Fatalf("count proposals: %v", err)
-	}
-	return n
-}
-
-func makeConstEmbed(calls *atomic.Int32, before func(texts []string)) *fakeEmbeddingClient {
-	return &fakeEmbeddingClient{
-		model: "embed-test", dim: 4,
-		fn: func(_ context.Context, texts []string) ([][]float32, error) {
-			if calls != nil {
-				calls.Add(1)
-			}
-			if before != nil {
-				before(texts)
-			}
-			out := make([][]float32, len(texts))
-			for i := range texts {
-				out[i] = []float32{1, 0, 0, 0}
-			}
-			return out, nil
-		},
-	}
+	return pipetest.CountRows(t, st, "proposals")
 }
 
 func seedStagingCluster(

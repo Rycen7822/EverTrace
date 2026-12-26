@@ -7,95 +7,12 @@ import (
 	"slices"
 	"strings"
 
-	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/textguard"
 )
-
-func ApplyProcedurePatchOps(
-	base model.ProcedureDraft,
-	ops []llm.ProcedurePatchOp,
-	evidenceRefs []string,
-) (model.ProcedureDraft, bool) {
-	if len(ops) == 0 {
-		return model.ProcedureDraft{}, false
-	}
-	next := base.Clone()
-	for _, op := range ops {
-		switch op.Op {
-		case llm.PatchOpSetDescription:
-			if s := strings.TrimSpace(op.Summary); s != "" {
-				next.Summary = s
-			}
-		case llm.PatchOpAddWhenGoal:
-			pushUniqueCapped(&next.When.Goals, op.Value, 8)
-		case llm.PatchOpAddWhenSignal:
-			pushUniqueCapped(&next.When.Signals, op.Value, 8)
-		case llm.PatchOpAddWhenTarget:
-			pushUniqueCapped(&next.When.Targets, op.Value, 8)
-		case llm.PatchOpAddWhenRequire:
-			pushUniqueCapped(&next.When.Requires, op.Value, 8)
-		case llm.PatchOpAddWhenExclude:
-			pushUniqueCapped(&next.When.Excludes, op.Value, 8)
-		case llm.PatchOpReplaceStage:
-			if op.Index >= 0 && op.Index < len(next.Actions.Stages) {
-				if s := strings.TrimSpace(op.Stage); s != "" {
-					next.Actions.Stages[op.Index] = s
-				}
-			} else {
-				slog.Debug("skipped out-of-range replace_stage patch op",
-					"index", op.Index, "stages_len", len(next.Actions.Stages))
-			}
-		case llm.PatchOpAppendStage:
-			pushUniqueCapped(&next.Actions.Stages, op.Stage, 5)
-		case llm.PatchOpAppendPitfall:
-			pushUniqueCapped(&next.Pitfalls, op.Pitfall, 4)
-		case llm.PatchOpAppendAvoid:
-			pushUniqueCapped(&next.Actions.Avoid, op.Item, 8)
-		case llm.PatchOpUpsertBranch:
-			cleanLabel := strings.TrimSpace(op.Label)
-			cleanStages := make(codec.NonNilSlice[string], 0, min(len(op.Stages), 5))
-			for _, s := range op.Stages {
-				if t := strings.TrimSpace(s); t != "" {
-					cleanStages = append(cleanStages, t)
-					if len(cleanStages) >= 5 {
-						break
-					}
-				}
-			}
-			if cleanLabel == "" || len(cleanStages) == 0 {
-				continue
-			}
-			updated := false
-			for i := range next.Actions.Branches {
-				if next.Actions.Branches[i].Label == cleanLabel {
-					next.Actions.Branches[i].Stages = cleanStages
-					updated = true
-					break
-				}
-			}
-			if !updated && len(next.Actions.Branches) < 8 {
-				next.Actions.Branches = append(next.Actions.Branches, model.ProcedureBranch{
-					Label:     cleanLabel,
-					Condition: model.DefaultProcedureConstraintExpr(true),
-					Stages:    cleanStages,
-				})
-			}
-		}
-	}
-	next.EvidenceRefs = codec.NonNilSlice[string](extract.SortedUniqueStrings(evidenceRefs))
-	textguard.NormalizeProcedureDraft(&next)
-	if next.Equal(base) || !textguard.ValidateProcedureContentQuality(next) {
-		return model.ProcedureDraft{}, false
-	}
-	if err := next.Validate(); err != nil {
-		return model.ProcedureDraft{}, false
-	}
-	return next, true
-}
 
 func BuildValidatedProcedureDraft(
 	scope model.Scope,
@@ -602,18 +519,13 @@ func ApplyDistillationOpsWithTargets(
 			sourceRefs := SelectOpSourceRefs(digests, op.SupportingRefs, digestMap)
 			mergedRefs := extract.MergeBoundedRefs(existing.Draft.EvidenceRefs, sourceRefs, MaxDomainRefs)
 
-			var (
-				draft   model.ProcedureDraft
-				draftOK bool
-			)
-			if len(op.PatchOps) > 0 {
-				draft, draftOK = ApplyProcedurePatchOps(existing.Draft, op.PatchOps, mergedRefs)
-			} else if op.Procedure != nil {
-				draft, draftOK = BuildValidatedProcedureDraft(existing.Draft.Scope, *op.Procedure, mergedRefs)
-				if draftOK && textguard.ProcedureRewriteCollapsesContent(existing.Draft, draft) {
-					slog.Warn("blocked collapsing procedure full rewrite", "repo", repoID, "target", tid)
-					draftOK = false
-				}
+			if op.Procedure == nil {
+				continue
+			}
+			draft, draftOK := BuildValidatedProcedureDraft(existing.Draft.Scope, *op.Procedure, mergedRefs)
+			if draftOK && textguard.ProcedureRewriteCollapsesContent(existing.Draft, draft) {
+				slog.Warn("blocked collapsing procedure full rewrite", "repo", repoID, "target", tid)
+				draftOK = false
 			}
 			if !draftOK {
 				continue

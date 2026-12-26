@@ -25,68 +25,9 @@ type PendingFreshSession struct {
 	RegisteredAt     time.Time
 }
 
-type recoveryObservation struct {
-	unique      *adapter.SessionCandidate
-	conflicting bool
-}
-
-func (o *recoveryObservation) observe(cand adapter.SessionCandidate) {
-	if o.conflicting {
-		return
-	}
-	if o.unique == nil {
-		cp := cand
-		o.unique = &cp
-		return
-	}
-	if o.unique.RelPath != cand.RelPath {
-		o.unique = nil
-		o.conflicting = true
-	}
-}
-
 type rootCatalogCursorKey struct {
 	kind     adapter.HostKind
 	rootPath string
-}
-
-type rootCatalogCursor struct {
-	after      string
-	rootID     security.FileIdentity
-	inRound    bool
-	roundValid bool
-	recovery   map[string]*recoveryObservation
-}
-
-func (c *rootCatalogCursor) beginRound(kind adapter.HostKind, existing map[string]store.Session, rootID security.FileIdentity) {
-	if c.inRound && c.rootID.SameFile(rootID) {
-		return
-	}
-	c.inRound = true
-	c.roundValid = true
-	c.rootID = rootID
-	c.recovery = make(map[string]*recoveryObservation)
-	for key, sess := range existing {
-		sk, ok := hostKindForFormat(sess.SourceFormat)
-		if !ok || sk != kind {
-			continue
-		}
-		if sess.WorkspaceResolutionKind == WorkspaceResolutionUnavailable {
-			c.recovery[key] = &recoveryObservation{}
-		}
-	}
-}
-
-func (c *rootCatalogCursor) invalidate() {
-	c.roundValid = false
-	c.recovery = nil
-}
-
-func (c *rootCatalogCursor) finishRound() {
-	c.inRound = false
-	c.after = ""
-	c.roundValid = false
-	c.recovery = nil
 }
 
 type CatalogService struct {
@@ -95,10 +36,9 @@ type CatalogService struct {
 	opMu         sync.Mutex
 	pendingMu    sync.Mutex
 	pending      map[pendingFreshKey]PendingFreshSession
-	rootsCursor  map[rootCatalogCursorKey]*rootCatalogCursor
+	rootsAfter   map[rootCatalogCursorKey]string
 	liveAfter    string
 	missingAfter string
-	tailProbes   *NewlineProbeCache
 	wsCache      *WorkspaceLocationCache
 	wsGen        uint64
 
@@ -111,8 +51,7 @@ func NewCatalogService(deps *Dependencies) *CatalogService {
 	return &CatalogService{
 		deps:          deps,
 		pending:       make(map[pendingFreshKey]PendingFreshSession),
-		rootsCursor:   make(map[rootCatalogCursorKey]*rootCatalogCursor),
-		tailProbes:    NewNewlineProbeCache(MaxLiveTailProbes),
+		rootsAfter:    make(map[rootCatalogCursorKey]string),
 		wsCache:       NewWorkspaceLocationCache(MaxWorkspaceLocationCache),
 		WalkPageLimit: 256,
 	}
@@ -247,11 +186,7 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 		}
 	}
 
-	sourceKey := cand.SourceInstanceID
-	if sourceKey == "" {
-		sourceKey = cand.SessionID
-	}
-
+	sourceKey := candidateSourceKey(cand)
 	var (
 		oldSess *store.Session
 		oldWM   *store.SourceWatermark
@@ -264,8 +199,7 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 			return err
 		}
 		if oldSess != nil {
-			oldWM, err = loadWatermarkForSession(rx.Conn(), *oldSess)
-			if err != nil {
+			if oldWM, err = loadWatermarkForSession(rx.Conn(), *oldSess); err != nil {
 				return err
 			}
 		}
@@ -275,16 +209,13 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 		return ObserveSourceResult{}, err
 	}
 
+	var oldMeta *SessionMetadataBlob
 	if oldSess != nil {
 		ReconcileSourceRevision(*oldSess, &cand)
-	}
-
-	if oldSess != nil && !oldSess.SourceMissing && oldSess.SourceFingerprint == cand.Fingerprint {
-		oldMeta := decodeSessionMetadata(oldSess.MetadataJSON)
-		isShortCircuitable := oldSess.IsSubagent ||
-			oldSess.BodyState == BodyStateBlockedUntrusted ||
-			(oldSess.AccessDecision != nil && *oldSess.AccessDecision == AccessDecisionRevoked)
-		if oldMeta.ProspectiveOrigin == nil && isShortCircuitable {
+		m := decodeSessionMetadata(oldSess.MetadataJSON)
+		oldMeta = &m
+		if !oldSess.SourceMissing && oldSess.SourceFingerprint == cand.Fingerprint && oldMeta.ProspectiveOrigin == nil &&
+			(oldSess.IsSubagent || oldSess.BodyState == BodyStateBlockedUntrusted || isSessionRevoked(*oldSess)) {
 			return ObserveSourceResult{
 				Status:          ObserveShortCircuit,
 				SourceKey:       sourceKey,
@@ -295,84 +226,55 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 		}
 	}
 
+	passiveResult := func(status ObserveStatus, bodyState, reason string, disc *workspaceDiscoveryResult) (ObserveSourceResult, error) {
+		saved, err := c.persistPassiveSession(ctx, cand, oldSess, oldMeta, loc.RootDir, bodyState, reason, view, disc)
+		if err != nil {
+			return ObserveSourceResult{}, err
+		}
+		wsKind := ""
+		if disc != nil {
+			wsKind = disc.Kind
+		}
+		return ObserveSourceResult{
+			Status:          status,
+			SourceKey:       sourceKey,
+			ObservedPassive: true,
+			WorkspaceKind:   wsKind,
+			BodyState:       saved,
+		}, nil
+	}
+
 	if req.HostKind == adapter.HostAgy && !cand.IsSubagent {
 		checkErr := c.ensureAGYRootSession(ctx, hostAdapter, loc.RootDir, cand.SessionID)
 		if errors.Is(checkErr, ErrStaleFrontier) {
 			cand.IsSubagent = true
 			cand.HasParentSession = true
-			bodyState, err := c.persistPassiveSession(ctx, cand, oldSess, loc.RootDir, BodyStateNotImported, "agy_subagent", view, nil)
+			res, err := passiveResult(ObserveRejected, BodyStateNotImported, "agy_subagent", nil)
 			if err != nil {
 				return ObserveSourceResult{}, err
 			}
-			return ObserveSourceResult{
-				Status:          ObserveRejected,
-				SourceKey:       sourceKey,
-				ObservedPassive: true,
-				BodyState:       bodyState,
-			}, ErrStaleFrontier
+			return res, ErrStaleFrontier
 		} else if checkErr != nil {
 			return ObserveSourceResult{}, checkErr
 		}
 	}
 
 	if cand.IsSubagent {
-		bodyState, err := c.persistPassiveSession(ctx, cand, oldSess, loc.RootDir, BodyStateNotImported, "subagent_suppressed", view, nil)
-		if err != nil {
-			return ObserveSourceResult{}, err
-		}
-		return ObserveSourceResult{
-			Status:          ObservePassive,
-			SourceKey:       sourceKey,
-			ObservedPassive: true,
-			BodyState:       bodyState,
-		}, nil
+		return passiveResult(ObservePassive, BodyStateNotImported, "subagent_suppressed", nil)
 	}
-
-	if oldSess != nil && oldSess.AccessDecision != nil && *oldSess.AccessDecision == AccessDecisionRevoked {
-		bodyState, err := c.persistPassiveSession(ctx, cand, oldSess, loc.RootDir, BodyStateBlockedUnapproved, "revoked", view, nil)
-		if err != nil {
-			return ObserveSourceResult{}, err
-		}
-		return ObserveSourceResult{
-			Status:          ObservePassive,
-			SourceKey:       sourceKey,
-			ObservedPassive: true,
-			BodyState:       bodyState,
-		}, nil
+	if oldSess != nil && isSessionRevoked(*oldSess) {
+		return passiveResult(ObservePassive, BodyStateBlockedUnapproved, "revoked", nil)
 	}
 
 	pol := c.deps.livePolicy()
-	var wsPtr *string
-	if cand.WorkspaceHint != "" {
-		wsPtr = &cand.WorkspaceHint
-	}
-	if !pol.AutoTrackActive || !pol.AllowsOptionalWorkspacePathWithHome(wsPtr, c.deps.HomeDir) {
-		bodyState, err := c.persistPassiveSession(ctx, cand, oldSess, loc.RootDir, BodyStateNotImported, "policy_excluded", view, nil)
-		if err != nil {
-			return ObserveSourceResult{}, err
-		}
-		return ObserveSourceResult{
-			Status:          ObservePassive,
-			SourceKey:       sourceKey,
-			ObservedPassive: true,
-			BodyState:       bodyState,
-		}, nil
-	}
-
-	var oldMeta *SessionMetadataBlob
-	if oldSess != nil {
-		m := decodeSessionMetadata(oldSess.MetadataJSON)
-		oldMeta = &m
+	if !pol.AutoTrackActive || !pol.AllowsOptionalWorkspacePathWithHome(strPtr(cand.WorkspaceHint), c.deps.HomeDir) {
+		return passiveResult(ObservePassive, BodyStateNotImported, "policy_excluded", nil)
 	}
 
 	var result ObserveSourceResult
 	retryErr := retryOnStaleRepoView(ctx, func(attempt int) error {
 		if attempt > 0 {
-			if err := c.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-				var rerr error
-				view, rerr = loadRepositoryCurrentView(rx.Conn())
-				return rerr
-			}); err != nil {
+			if err := c.reloadRepoView(ctx, view); err != nil {
 				return err
 			}
 		}
@@ -392,34 +294,12 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 					markRepoTrustRevokedInView(view, *disc.RevokeRepoID, nowUS)
 				}
 			}
-			bodyState, err := c.persistPassiveSession(ctx, cand, oldSess, loc.RootDir, BodyStateBlockedUntrusted, "untrusted", view, &disc)
-			if err != nil {
-				return err
-			}
-			result = ObserveSourceResult{
-				Status:          ObservePassive,
-				SourceKey:       sourceKey,
-				ObservedPassive: true,
-				WorkspaceKind:   disc.Kind,
-				BodyState:       bodyState,
-			}
-			return nil
+			result, err = passiveResult(ObservePassive, BodyStateBlockedUntrusted, "untrusted", &disc)
+			return err
 		}
 		if disc.Kind == WorkspaceResolutionUnavailable || disc.Kind == WorkspaceResolutionAmbiguous {
-			bodyState, err := c.persistPassiveSession(
-				ctx, cand, oldSess, loc.RootDir, BodyStateBlockedScopeUnresolved, "scope_unresolved", view, &disc,
-			)
-			if err != nil {
-				return err
-			}
-			result = ObserveSourceResult{
-				Status:          ObservePassive,
-				SourceKey:       sourceKey,
-				ObservedPassive: true,
-				WorkspaceKind:   disc.Kind,
-				BodyState:       bodyState,
-			}
-			return nil
+			result, err = passiveResult(ObservePassive, BodyStateBlockedScopeUnresolved, "scope_unresolved", &disc)
+			return err
 		}
 
 		recheckID, err := root.ProbeRegularFile(ctx, loc.RelPath)
@@ -430,40 +310,14 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 			return ErrChanged
 		}
 
-		baseMeta := SessionMetadataBlob{
-			ParserVersion:    SessionMetadataParserVersion,
-			RootDir:          loc.RootDir,
-			GitCommitHash:    cand.GitCommitHash,
-			GitBranch:        cand.GitBranch,
-			GitRepositoryURL: cand.GitRepositoryURL,
-			ParentSession:    cand.ParentSession,
-			HasParentSession: cand.HasParentSession,
-			ProspectiveOrigin: &ProspectiveOrigin{
-				SnapshotRef: disc.SnapshotID,
-				ObservedEnd: 0,
-				RecordStart: int64Ptr(0),
-				Closed:      false,
-			},
-		}
-		if oldMeta != nil && oldMeta.ProspectiveOrigin != nil {
-			baseMeta.ProspectiveOrigin = cloneProspectiveOrigin(oldMeta.ProspectiveOrigin)
-		}
-		if err := RetainReadRestrictions(&baseMeta, oldMeta, cand.WorkspaceHint, disc.RepositoryID, view, disc.GitLocation); err != nil {
-			return err
-		}
-
-		probeSess := buildSessionRow(cand, oldSess, disc.Kind, disc.RepositoryID, disc.WorktreeID, baseMeta, false)
-		hasComplete, err := HasCompleteAppendedRecord(
-			ctx, root, loc.RelPath, *recheckID, probeSess, baseMeta,
-			oldWM, hostAdapter.TailScanCap(), c.tailProbes, c.deps.now(),
-		)
+		hasComplete, err := hasCompleteAppendedRecord(ctx, root, loc.RelPath, *recheckID, oldWM, hostAdapter.TailScanCap())
 		if err != nil {
 			hasComplete = false
 		}
 
 		nowUS := c.deps.nowUS()
 		becamePassive := false
-		rmwRes, txErr := c.runSessionWriteRMW(ctx, sessionRMWParams{
+		rmwRes, txErr := c.writeSessionRMW(ctx, sessionWriteOpt{
 			sourceKey:        sourceKey,
 			cand:             cand,
 			oldSess:          oldSess,
@@ -472,12 +326,11 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 			view:             view,
 			disc:             &disc,
 			persistDiscovery: true,
-			preserveNonRepo:  true,
-			revokedFallback:  "revoked",
 			nowUS:            nowUS,
 		}, func(st *sessionRMWState) (bool, error) {
-			wsKind := st.disc.Kind
-			if st.disc.Untrusted || wsKind == WorkspaceResolutionUnavailable || wsKind == WorkspaceResolutionAmbiguous {
+			if st.disc.Untrusted ||
+				st.disc.Kind == WorkspaceResolutionUnavailable ||
+				st.disc.Kind == WorkspaceResolutionAmbiguous {
 				becamePassive = true
 				if !st.revoked {
 					if st.disc.Untrusted {
@@ -494,18 +347,18 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 				becamePassive = true
 				return false, nil
 			}
-			if err := checkRepoRestrictionsNotPurgedTx(st.tx, st.meta.RepositoryReadRestrictions); err != nil {
+			if err := checkReposNotPurgedTx(st.tx, nil, st.meta.RepositoryReadRestrictions); err != nil {
 				return false, err
 			}
 			if st.meta.ProspectiveOrigin == nil {
 				st.meta.ProspectiveOrigin = &ProspectiveOrigin{
-					SnapshotRef: cloneStringPtr(st.disc.SnapshotID),
+					SnapshotRef: clonePtr(st.disc.SnapshotID),
 					ObservedEnd: 0,
 					RecordStart: int64Ptr(0),
 					Closed:      false,
 				}
-				st.sess.ProspectiveRepositoryID = cloneStringPtr(st.disc.RepositoryID)
-				st.sess.ProspectiveWorktreeID = cloneStringPtr(st.disc.WorktreeID)
+				st.sess.ProspectiveRepositoryID = clonePtr(st.disc.RepositoryID)
+				st.sess.ProspectiveWorktreeID = clonePtr(st.disc.WorktreeID)
 			}
 			st.sess.ProspectiveOriginClosed = boolPtr(st.meta.ProspectiveOrigin.Closed)
 
@@ -519,7 +372,6 @@ func (c *CatalogService) ObserveSource(ctx context.Context, req ObserveSourceReq
 				st.meta.BodyStateReason = "auto_track_awaiting_newline"
 				return false, nil
 			}
-
 			if st.revRotated {
 				st.sess.BodyState = BodyStateSourceReplaced
 				st.meta.BodyStateReason = "source_revision_rotated"
@@ -576,12 +428,10 @@ func (c *CatalogService) ensureAGYRootSession(
 	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
 		deadline = d
 	}
-
 	verifier, ok := hostAdapter.(adapter.RootSessionVerifier)
 	if !ok {
 		return ErrUnavailable
 	}
-
 	for {
 		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			return ErrUnavailable
@@ -596,11 +446,7 @@ func (c *CatalogService) ensureAGYRootSession(
 			if rem <= 0 {
 				return ErrUnavailable
 			}
-			sleepDur := AgyLockRetryInterval
-			if rem < sleepDur {
-				sleepDur = rem
-			}
-			timer := time.NewTimer(sleepDur)
+			timer := time.NewTimer(min(rem, AgyLockRetryInterval))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -620,15 +466,8 @@ func (c *CatalogService) observePendingFresh(
 		return ObserveSourceResult{}, ErrUnavailable
 	}
 	pol := c.deps.livePolicy()
-	var wsPtr *string
-	if req.Cwd != "" {
-		wsPtr = &req.Cwd
-	}
-	if !pol.AutoTrackActive || !pol.AllowsOptionalWorkspacePathWithHome(wsPtr, c.deps.HomeDir) {
-		return ObserveSourceResult{
-			Status:          ObservePassive,
-			ObservedPassive: true,
-		}, nil
+	if !pol.AutoTrackActive || !pol.AllowsOptionalWorkspacePathWithHome(strPtr(req.Cwd), c.deps.HomeDir) {
+		return ObserveSourceResult{Status: ObservePassive, ObservedPassive: true}, nil
 	}
 	c.registerPendingFresh(req.HostKind, sessionID, canonicalAbs, req.Cwd, req.HasParentSession)
 	return ObserveSourceResult{Status: ObservePendingFresh}, nil
@@ -638,61 +477,40 @@ func (c *CatalogService) persistPassiveSession(
 	ctx context.Context,
 	cand adapter.SessionCandidate,
 	oldSess *store.Session,
+	oldMeta *SessionMetadataBlob,
 	rootDir string,
 	bodyState string,
 	reason string,
 	view *repo.RepositoryCurrentView,
 	disc *workspaceDiscoveryResult,
 ) (string, error) {
-	var oldMeta *SessionMetadataBlob
-	if oldSess != nil {
-		m := decodeSessionMetadata(oldSess.MetadataJSON)
-		oldMeta = &m
-	}
 	wsKind := WorkspaceResolutionUnavailable
 	var repoID, wtID *string
 	var loc *repo.WorkspaceGitLocation
 	if disc != nil {
-		wsKind = disc.Kind
-		repoID = disc.RepositoryID
-		wtID = disc.WorktreeID
-		loc = disc.GitLocation
+		wsKind, repoID, wtID, loc = disc.Kind, disc.RepositoryID, disc.WorktreeID, disc.GitLocation
 	} else if oldSess != nil {
-		wsKind = oldSess.WorkspaceResolutionKind
-		repoID = oldSess.ResolvedRepositoryID
-		wtID = oldSess.ResolvedWorktreeID
+		wsKind, repoID, wtID = oldSess.WorkspaceResolutionKind, oldSess.ResolvedRepositoryID, oldSess.ResolvedWorktreeID
 	}
 	var baseMeta SessionMetadataBlob
 	_ = RetainReadRestrictions(&baseMeta, oldMeta, cand.WorkspaceHint, repoID, view, loc)
 
-	sourceKey := cand.SourceInstanceID
-	if sourceKey == "" {
-		sourceKey = cand.SessionID
-	}
-
-	res, err := c.runSessionWriteRMW(ctx, sessionRMWParams{
-		sourceKey:         sourceKey,
-		cand:              cand,
-		oldSess:           oldSess,
-		oldMeta:           oldMeta,
-		rootDir:           rootDir,
-		fallbackKind:      wsKind,
-		fallbackRepoID:    repoID,
-		fallbackWTID:      wtID,
-		inheritLiveScope:  disc == nil,
-		preserveNonRepo:   disc != nil,
-		extraRestrictions: baseMeta.RepositoryReadRestrictions,
-		revokedFallback:   "revoked",
+	res, err := c.writeSessionRMW(ctx, sessionWriteOpt{
+		sourceKey:        candidateSourceKey(cand),
+		cand:             cand,
+		oldSess:          oldSess,
+		oldMeta:          oldMeta,
+		rootDir:          rootDir,
+		fallbackKind:     wsKind,
+		fallbackRepoID:   repoID,
+		fallbackWTID:     wtID,
+		inheritLiveScope: disc == nil,
+		extraRestrict:    baseMeta.RepositoryReadRestrictions,
 	}, func(st *sessionRMWState) (bool, error) {
-		if st.live == nil {
-			st.sess.BodyState = bodyState
-			st.meta.BodyStateReason = reason
+		if st.live != nil && st.revoked {
 			return false, nil
 		}
-		if st.revoked {
-			return false, nil
-		}
-		if bodyState == BodyStateNotImported && st.live.BodyState != BodyStateNotImported {
+		if st.live != nil && bodyState == BodyStateNotImported && st.live.BodyState != BodyStateNotImported {
 			st.sess.BodyState = st.live.BodyState
 			st.meta.BodyStateReason = st.liveMeta.BodyStateReason
 			return false, nil
@@ -705,4 +523,155 @@ func (c *CatalogService) persistPassiveSession(
 		return bodyState, err
 	}
 	return res.sess.BodyState, nil
+}
+
+type sessionWriteOpt struct {
+	sourceKey        string
+	cand             adapter.SessionCandidate
+	oldSess          *store.Session
+	oldMeta          *SessionMetadataBlob
+	rootDir          string
+	view             *repo.RepositoryCurrentView
+	disc             *workspaceDiscoveryResult
+	persistDiscovery bool
+	fallbackKind     string
+	fallbackRepoID   *string
+	fallbackWTID     *string
+	inheritLiveScope bool
+	extraRestrict    []string
+	nowUS            int64
+}
+
+type sessionRMWState struct {
+	tx         *store.Tx
+	live       *store.Session
+	liveMeta   SessionMetadataBlob
+	meta       SessionMetadataBlob
+	sess       store.Session
+	rec        liveFileReconcile
+	disc       workspaceDiscoveryResult
+	liveView   *repo.RepositoryCurrentView
+	didRestore bool
+	revoked    bool
+	revRotated bool
+}
+
+type sessionRMWResult struct {
+	sess     store.Session
+	queued   bool
+	restored bool
+	liveView *repo.RepositoryCurrentView
+	disc     workspaceDiscoveryResult
+}
+
+func (c *CatalogService) writeSessionRMW(
+	ctx context.Context,
+	opt sessionWriteOpt,
+	decide func(st *sessionRMWState) (shouldQueue bool, err error),
+) (sessionRMWResult, error) {
+	var out sessionRMWResult
+	err := c.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		st := sessionRMWState{tx: tx}
+		if opt.persistDiscovery && opt.disc != nil {
+			st.disc = *opt.disc
+			if st.disc.Untrusted && st.disc.RevokeRepoID != nil {
+				if _, err := tx.MarkRepositoryTrustRevoked(*st.disc.RevokeRepoID, opt.nowUS); err != nil {
+					return err
+				}
+			}
+			liveView, err := persistDiscoveryResolutionTx(tx, &st.disc)
+			if err != nil {
+				return err
+			}
+			st.liveView = liveView
+		}
+
+		live, err := getLiveSessionTx(tx, opt.sourceKey)
+		if err != nil {
+			return err
+		}
+		st.live = live
+		if live != nil {
+			st.liveMeta = decodeSessionMetadata(live.MetadataJSON)
+		}
+
+		st.meta = newSessionMetaFromCand(opt.cand, opt.rootDir)
+		var wsKind string
+		var repoID, wtID *string
+		if opt.persistDiscovery && opt.disc != nil {
+			if opt.oldMeta != nil {
+				st.meta.RepositoryReadRestrictions = append(st.meta.RepositoryReadRestrictions, opt.oldMeta.RepositoryReadRestrictions...)
+			}
+			if live != nil {
+				st.meta.RepositoryReadRestrictions = mergeRepositoryReadRestrictions(
+					st.meta.RepositoryReadRestrictions, st.liveMeta.RepositoryReadRestrictions,
+				)
+			}
+			restrView := st.liveView
+			if restrView == nil {
+				restrView = opt.view
+			}
+			if err := RetainReadRestrictions(&st.meta, nil, opt.cand.WorkspaceHint, st.disc.RepositoryID, restrView, st.disc.GitLocation); err != nil {
+				return err
+			}
+			wsKind, repoID, wtID = st.disc.Kind, st.disc.RepositoryID, st.disc.WorktreeID
+		} else {
+			st.meta.RepositoryReadRestrictions = append([]string(nil), opt.extraRestrict...)
+			wsKind, repoID, wtID = opt.fallbackKind, opt.fallbackRepoID, opt.fallbackWTID
+			if live != nil {
+				st.meta.RepositoryReadRestrictions = mergeRepositoryReadRestrictions(
+					st.meta.RepositoryReadRestrictions, st.liveMeta.RepositoryReadRestrictions,
+				)
+				if opt.inheritLiveScope {
+					wsKind, repoID, wtID = live.WorkspaceResolutionKind, live.ResolvedRepositoryID, live.ResolvedWorktreeID
+				}
+			}
+		}
+
+		if live == nil {
+			st.sess = buildSessionRow(opt.cand, nil, wsKind, repoID, wtID, st.meta, false)
+		} else {
+			st.didRestore = live.SourceMissing
+			st.meta.ProspectiveOrigin = cloneProspectiveOrigin(st.liveMeta.ProspectiveOrigin)
+			st.meta.BodyStateReason = st.liveMeta.BodyStateReason
+			preserveNonRepo := opt.persistDiscovery || !opt.inheritLiveScope && wsKind == WorkspaceResolutionRepository
+			st.sess, st.rec = reconcileExistingSession(live, opt.oldSess, opt.cand, wsKind, repoID, wtID, &st.meta, preserveNonRepo)
+			st.revoked = isSessionRevoked(*live)
+			st.revRotated = st.rec.revRotated && live.BodyState != BodyStateNotImported
+			if st.revoked {
+				freezeRevokedSession(&st.sess, *live, &st.meta)
+			}
+		}
+
+		shouldQueue, err := decide(&st)
+		if err != nil {
+			return err
+		}
+		queued, err := commitSessionTx(tx, &st.sess, st.meta, shouldQueue, c.deps.liveConfigHash(), opt.nowUS)
+		if err != nil {
+			return err
+		}
+		out = sessionRMWResult{
+			sess:     st.sess,
+			queued:   queued,
+			restored: st.didRestore,
+			liveView: st.liveView,
+			disc:     st.disc,
+		}
+		return nil
+	})
+	return out, err
+}
+
+func (c *CatalogService) reloadRepoView(ctx context.Context, dst *repo.RepositoryCurrentView) error {
+	var fresh *repo.RepositoryCurrentView
+	if err := c.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		var err error
+		fresh, err = loadRepositoryCurrentView(rx.Conn())
+		return err
+	}); err != nil {
+		return err
+	}
+	syncRepositoryView(dst, fresh)
+	return nil
 }

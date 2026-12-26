@@ -91,7 +91,7 @@ func (a *DefaultReadAuthorizer) BlockedRepositories(
 			return nil, ErrDeadlineExhausted
 		}
 		st := states[rid.String()]
-		if st.Purged || st.Repository == nil || st.Repository.UserDisabled || st.Repository.TrustRevoked {
+		if st.Blocked() {
 			blocked[rid] = struct{}{}
 			continue
 		}
@@ -211,19 +211,22 @@ func (a *DefaultReadAuthorizer) AuthorizeObject(
 	return true, nil
 }
 
-func isObjectDeleted(r store.Reader, objectKind, objectID string) bool {
-	if r == nil || objectID == "" {
-		return false
-	}
-	var targetKind string
+func deletionTargetKind(objectKind string) string {
 	switch objectKind {
 	case "atom_revision", "atom":
-		targetKind = "atom"
+		return "atom"
 	case "procedure_revision", "procedure":
-		targetKind = "procedure"
+		return "procedure"
 	case "core_membership":
-		targetKind = "core_membership"
+		return "core_membership"
 	default:
+		return ""
+	}
+}
+
+func isObjectDeleted(r store.Reader, objectKind, objectID string) bool {
+	targetKind := deletionTargetKind(objectKind)
+	if r == nil || objectID == "" || targetKind == "" {
 		return false
 	}
 	deleted, err := store.IsObjectDeleted(r, targetKind, objectID)
@@ -234,13 +237,12 @@ func isSuppressionHashPresent(conn *sqlite3.Conn, hash string) bool {
 	if conn == nil || hash == "" {
 		return false
 	}
-	stmt, _, err := conn.Prepare(`SELECT 1 FROM suppression_hashes WHERE ref_hash = ? LIMIT 1`)
-	if err != nil {
-		return false
-	}
-	defer stmt.Close()
-	stmt.BindText(1, hash)
-	return stmt.Step()
+	found := false
+	_ = sqlite.ForEach(conn, `SELECT 1 FROM suppression_hashes WHERE ref_hash = ? LIMIT 1`, func(*sqlite3.Stmt) error {
+		found = true
+		return nil
+	}, hash)
+	return found
 }
 
 var codeEditMarkers = []string{
@@ -333,105 +335,60 @@ func collectCodeEvolutionChain(
 	}
 	seenObs := make(map[string]struct{})
 	var raw []rawStep
+	scanSteps := func(q string, args []any) error {
+		return sqlite.ForEach(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
+			obsRef := stmt.ColumnText(0)
+			if _, dup := seenObs[obsRef]; dup {
+				return nil
+			}
+			text := stmt.ColumnText(5)
+			if !IsSuccessfulEditSurface(text, queryLower) {
+				return nil
+			}
+			seenObs[obsRef] = struct{}{}
+			raw = append(raw, rawStep{
+				eventTimeUS: stmt.ColumnInt64(1),
+				sourceSeq:   stmt.ColumnInt64(2),
+				worktreeID:  derefStr(sqlite.ScanNullText(stmt, 3)),
+				obsRef:      obsRef,
+				repoID:      sqlite.ScanNullText(stmt, 4),
+				text:        text,
+			})
+			return nil
+		}, args...)
+	}
 
-	conds := []string{
-		`sr.surface_text IS NOT NULL`,
-		`(sr.suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sr.suppression_ref_hash))`,
-		`(sr.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = sr.repository_id))`,
-	}
-	var args []any
+	var repoFilterArgs []any
+	srRepoCond, sdRepoCond := "", ""
 	if repoID != nil {
-		conds = append(conds, `sr.repository_id = ?`)
-		args = append(args, repoID.String())
+		srRepoCond = ` AND sr.repository_id = ?`
+		sdRepoCond = ` AND s.repository_id = ?`
+		repoFilterArgs = []any{repoID.String()}
 	}
-	stmt, _, err := rx.Conn().Prepare(`
+	if err := scanSteps(`
 		SELECT sr.source_observation_id, sr.event_time_us, sr.source_sequence,
 		       sr.worktree_id, sr.repository_id, sr.surface_text
 		FROM source_records sr
-		WHERE ` + strings.Join(conds, ` AND `) + `
+		WHERE sr.surface_text IS NOT NULL
+		  AND (sr.suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = sr.suppression_ref_hash))
+		  AND (sr.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = sr.repository_id))`+
+		srRepoCond+`
 		ORDER BY sr.event_time_us ASC, sr.source_sequence ASC, sr.source_observation_id ASC
-	`)
-	if err != nil {
+	`, repoFilterArgs); err != nil {
 		return nil, err
 	}
-	if err := sqlite.BindArgs(stmt, args...); err != nil {
-		stmt.Close()
-		return nil, err
-	}
-	for stmt.Step() {
-		obsRef := stmt.ColumnText(0)
-		evTime := stmt.ColumnInt64(1)
-		srcSeq := stmt.ColumnInt64(2)
-		wtID := derefStr(sqlite.ScanNullText(stmt, 3))
-		rID := sqlite.ScanNullText(stmt, 4)
-		text := stmt.ColumnText(5)
-		if !IsSuccessfulEditSurface(text, queryLower) {
-			continue
-		}
-		seenObs[obsRef] = struct{}{}
-		raw = append(raw, rawStep{
-			eventTimeUS: evTime,
-			sourceSeq:   srcSeq,
-			worktreeID:  wtID,
-			obsRef:      obsRef,
-			repoID:      rID,
-			text:        text,
-		})
-	}
-	if err := stmt.Err(); err != nil {
-		stmt.Close()
-		return nil, err
-	}
-	stmt.Close()
-
-	sdConds := []string{
-		`s.row_variant = 'evidence_surface'`,
-		`(s.suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = s.suppression_ref_hash))`,
-		`(s.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = s.repository_id))`,
-	}
-	var sdArgs []any
-	if repoID != nil {
-		sdConds = append(sdConds, `s.repository_id = ?`)
-		sdArgs = append(sdArgs, repoID.String())
-	}
-	sdStmt, _, err := rx.Conn().Prepare(`
+	if err := scanSteps(`
 		SELECT COALESCE(s.source_ref, s.doc_id), s.event_time_us, s.source_sequence,
 		       s.worktree_id, s.repository_id, s.text
 		FROM search_docs s
-		WHERE ` + strings.Join(sdConds, ` AND `) + `
+		WHERE s.row_variant = 'evidence_surface'
+		  AND (s.suppression_ref_hash IS NULL OR NOT EXISTS (SELECT 1 FROM suppression_hashes sh WHERE sh.ref_hash = s.suppression_ref_hash))
+		  AND (s.repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = s.repository_id))`+
+		sdRepoCond+`
 		ORDER BY s.event_time_us ASC, s.source_sequence ASC, s.doc_id ASC
-	`)
-	if err != nil {
+	`, repoFilterArgs); err != nil {
 		return nil, err
 	}
-	if err := sqlite.BindArgs(sdStmt, sdArgs...); err != nil {
-		sdStmt.Close()
-		return nil, err
-	}
-	for sdStmt.Step() {
-		obsRef := sdStmt.ColumnText(0)
-		if _, dup := seenObs[obsRef]; dup {
-			continue
-		}
-		text := sdStmt.ColumnText(5)
-		if !IsSuccessfulEditSurface(text, queryLower) {
-			continue
-		}
-		seenObs[obsRef] = struct{}{}
-		raw = append(raw, rawStep{
-			eventTimeUS: sdStmt.ColumnInt64(1),
-			sourceSeq:   sdStmt.ColumnInt64(2),
-			worktreeID:  derefStr(sqlite.ScanNullText(sdStmt, 3)),
-			obsRef:      obsRef,
-			repoID:      sqlite.ScanNullText(sdStmt, 4),
-			text:        text,
-		})
-	}
-	if err := sdStmt.Err(); err != nil {
-		sdStmt.Close()
-		return nil, err
-	}
-	sdStmt.Close()
 
 	authorized := make([]rawStep, 0, len(raw))
 	for _, r := range raw {
@@ -476,11 +433,11 @@ func collectCodeEvolutionChain(
 	return steps, nil
 }
 
-func extractAnchorObsFromAtom(atom model.Atom) ([]model.SourceObservationID, []string) {
+func collectAnchorObsRefs(rawRefs []string) ([]model.SourceObservationID, []string) {
 	var obsIDs []model.SourceObservationID
-	seen := make(map[model.SourceObservationID]struct{})
+	seen := make(map[model.SourceObservationID]struct{}, len(rawRefs))
 	var extra []string
-	push := func(raw string) {
+	for _, raw := range rawRefs {
 		if obs, err := model.ParseSourceObservationID(raw); err == nil {
 			if _, dup := seen[obs]; !dup {
 				seen[obs] = struct{}{}
@@ -489,49 +446,32 @@ func extractAnchorObsFromAtom(atom model.Atom) ([]model.SourceObservationID, []s
 		} else if strings.HasPrefix(raw, "sdig:") || strings.HasPrefix(raw, "obs:") {
 			extra = append(extra, raw)
 		}
-	}
-	for _, obs := range atom.SourceObservationRefs {
-		push(obs.String())
-	}
-	for _, r := range atom.EvidenceRefs {
-		push(r)
 	}
 	return obsIDs, extra
 }
 
-func extractAnchorObsFromDigest(digest model.SemanticDigest) ([]model.SourceObservationID, []string) {
-	var obsIDs []model.SourceObservationID
-	seen := make(map[model.SourceObservationID]struct{})
-	var extra []string
-	push := func(raw string) {
-		if obs, err := model.ParseSourceObservationID(raw); err == nil {
-			if _, dup := seen[obs]; !dup {
-				seen[obs] = struct{}{}
-				obsIDs = append(obsIDs, obs)
-			}
-		} else if strings.HasPrefix(raw, "sdig:") || strings.HasPrefix(raw, "obs:") {
-			extra = append(extra, raw)
-		}
+func extractAnchorObsFromAtom(atom model.Atom) ([]model.SourceObservationID, []string) {
+	raw := make([]string, 0, len(atom.SourceObservationRefs)+len(atom.EvidenceRefs))
+	for _, obs := range atom.SourceObservationRefs {
+		raw = append(raw, obs.String())
 	}
+	raw = append(raw, atom.EvidenceRefs...)
+	return collectAnchorObsRefs(raw)
+}
+
+func extractAnchorObsFromDigest(digest model.SemanticDigest) ([]model.SourceObservationID, []string) {
+	var raw []string
 	app := digest.Application
 	for _, list := range [][]model.SemanticStructuredDelta{
 		app.DecisionDelta, app.FailedRoutes, app.OutcomeDelta,
 		app.ResolvedItems, app.OpenLoops, app.ProgressDelta,
 	} {
 		for _, delta := range list {
-			for _, r := range delta.DirectRefs {
-				push(r)
-			}
+			raw = append(raw, delta.DirectRefs...)
 		}
 	}
-	limit := len(digest.SelectedDirectRefs)
-	if limit > 8 {
-		limit = 8
-	}
-	for i := 0; i < limit; i++ {
-		push(digest.SelectedDirectRefs[i])
-	}
-	return obsIDs, extra
+	raw = append(raw, digest.SelectedDirectRefs[:min(len(digest.SelectedDirectRefs), 8)]...)
+	return collectAnchorObsRefs(raw)
 }
 
 func expandGroundedEvidenceWindow(
@@ -572,40 +512,39 @@ func expandGroundedEvidenceWindow(
 	streams := make(map[streamKey][2]int64)
 	surfacesByObs := make(map[string]surfaceRec)
 
+	recordSurface := func(obsID string, rID *string, seq int64, role, surfText string, suppHash *string) {
+		if _, exists := surfacesByObs[obsID]; exists {
+			return
+		}
+		surfacesByObs[obsID] = surfaceRec{
+			obsID:        obsID,
+			repoID:       rID,
+			seq:          seq,
+			role:         role,
+			surfaceText:  surfText,
+			contentTrust: string(model.ContentTrustObserved),
+			completeness: "complete",
+			suppressed:   suppHash != nil && isSuppressionHashPresent(rx.Conn(), *suppHash),
+		}
+	}
+
 	anchorIDs := make([]string, len(anchorObs))
 	for i, id := range anchorObs {
 		anchorIDs[i] = id.String()
 	}
 
-	aStmt, _, err := rx.Conn().Prepare(`
+	if err := sqlite.ForEach(rx.Conn(), `
 		SELECT sr.source_observation_id, sr.source_instance_id, sr.source_revision,
 		       sr.source_sequence, sr.observation_role, sr.repository_id,
 		       sr.surface_text, sr.suppression_ref_hash
 		FROM source_records sr
-		WHERE sr.source_observation_id IN (` + sqlite.Placeholders(len(anchorIDs)) + `)
-	`)
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := sqlite.BindArgs(aStmt, stringsToAny(anchorIDs)...); err != nil {
-		aStmt.Close()
-		return nil, nil, err
-	}
-	for aStmt.Step() {
-		obsID := aStmt.ColumnText(0)
-		inst := aStmt.ColumnText(1)
-		rev := aStmt.ColumnText(2)
-		seq := aStmt.ColumnInt64(3)
-		role := aStmt.ColumnText(4)
-		rID := sqlite.ScanNullText(aStmt, 5)
-		surfText := sqlite.ScanNullText(aStmt, 6)
-		suppHash := sqlite.ScanNullText(aStmt, 7)
+		WHERE sr.source_observation_id IN (`+sqlite.Placeholders(len(anchorIDs))+`)
+	`, func(stmt *sqlite3.Stmt) error {
+		obsID, inst, rev := stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2)
+		seq, role := stmt.ColumnInt64(3), stmt.ColumnText(4)
+		rID, surfText, suppHash := sqlite.ScanNullText(stmt, 5), sqlite.ScanNullText(stmt, 6), sqlite.ScanNullText(stmt, 7)
 
-		lo := seq - GetEvidenceWindowRadius
-		if lo < 0 {
-			lo = 0
-		}
-		hi := seq + GetEvidenceWindowRadius
+		lo, hi := max(seq-GetEvidenceWindowRadius, 0), seq+GetEvidenceWindowRadius
 		for s := lo; s <= hi; s++ {
 			targetSlots[seqSlot{inst: inst, rev: rev, seq: s}] = struct{}{}
 		}
@@ -613,34 +552,15 @@ func expandGroundedEvidenceWindow(
 		if cur, exists := streams[sk]; !exists {
 			streams[sk] = [2]int64{lo, hi}
 		} else {
-			if lo < cur[0] {
-				cur[0] = lo
-			}
-			if hi > cur[1] {
-				cur[1] = hi
-			}
-			streams[sk] = cur
+			streams[sk] = [2]int64{min(lo, cur[0]), max(hi, cur[1])}
 		}
-
 		if surfText != nil && rID != nil && *rID == repoID.String() {
-			sup := suppHash != nil && isSuppressionHashPresent(rx.Conn(), *suppHash)
-			surfacesByObs[obsID] = surfaceRec{
-				obsID:        obsID,
-				repoID:       rID,
-				seq:          seq,
-				role:         role,
-				surfaceText:  *surfText,
-				contentTrust: string(model.ContentTrustObserved),
-				completeness: "complete",
-				suppressed:   sup,
-			}
+			recordSurface(obsID, rID, seq, role, *surfText, suppHash)
 		}
-	}
-	if err := aStmt.Err(); err != nil {
-		aStmt.Close()
+		return nil
+	}, stringsToAny(anchorIDs)...); err != nil {
 		return nil, nil, err
 	}
-	aStmt.Close()
 
 	type neighborCandidate struct {
 		seq   int64
@@ -648,57 +568,28 @@ func expandGroundedEvidenceWindow(
 	}
 	var neighbors []neighborCandidate
 	for sk, bounds := range streams {
-		nStmt, _, err := rx.Conn().Prepare(`
+		if err := sqlite.ForEach(rx.Conn(), `
 			SELECT sr.source_observation_id, sr.source_sequence, sr.observation_role,
 			       sr.repository_id, sr.surface_text, sr.suppression_ref_hash
 			FROM source_records sr
-			WHERE sr.source_instance_id = ?
-			  AND sr.source_revision = ?
-			  AND sr.source_sequence >= ?
-			  AND sr.source_sequence <= ?
-			  AND sr.surface_text IS NOT NULL
-			  AND sr.repository_id = ?
+			WHERE sr.source_instance_id = ? AND sr.source_revision = ?
+			  AND sr.source_sequence >= ? AND sr.source_sequence <= ?
+			  AND sr.surface_text IS NOT NULL AND sr.repository_id = ?
 			ORDER BY sr.source_sequence ASC, sr.source_observation_id ASC
-		`)
-		if err != nil {
-			return nil, nil, err
-		}
-		if err := sqlite.BindArgs(nStmt, sk.inst, sk.rev, bounds[0], bounds[1], repoID.String()); err != nil {
-			nStmt.Close()
-			return nil, nil, err
-		}
-		for nStmt.Step() {
-			obsID := nStmt.ColumnText(0)
-			seq := nStmt.ColumnInt64(1)
-			role := nStmt.ColumnText(2)
-			rID := sqlite.ScanNullText(nStmt, 3)
-			surfText := nStmt.ColumnText(4)
-			suppHash := sqlite.ScanNullText(nStmt, 5)
+		`, func(stmt *sqlite3.Stmt) error {
+			obsID, seq, role := stmt.ColumnText(0), stmt.ColumnInt64(1), stmt.ColumnText(2)
+			rID, surfText, suppHash := sqlite.ScanNullText(stmt, 3), stmt.ColumnText(4), sqlite.ScanNullText(stmt, 5)
 			if _, wanted := targetSlots[seqSlot{inst: sk.inst, rev: sk.rev, seq: seq}]; !wanted {
-				continue
+				return nil
 			}
-			sup := suppHash != nil && isSuppressionHashPresent(rx.Conn(), *suppHash)
-			if _, exists := surfacesByObs[obsID]; !exists {
-				surfacesByObs[obsID] = surfaceRec{
-					obsID:        obsID,
-					repoID:       rID,
-					seq:          seq,
-					role:         role,
-					surfaceText:  surfText,
-					contentTrust: string(model.ContentTrustObserved),
-					completeness: "complete",
-					suppressed:   sup,
-				}
-			}
+			recordSurface(obsID, rID, seq, role, surfText, suppHash)
 			if role == string(model.ObservationRoleMessage) {
 				neighbors = append(neighbors, neighborCandidate{seq: seq, obsID: obsID})
 			}
-		}
-		if err := nStmt.Err(); err != nil {
-			nStmt.Close()
+			return nil
+		}, sk.inst, sk.rev, bounds[0], bounds[1], repoID.String()); err != nil {
 			return nil, nil, err
 		}
-		nStmt.Close()
 	}
 
 	orderedObs := make([]string, 0, len(anchorObs)+len(neighbors))
@@ -876,267 +767,203 @@ func resolveGetObject(rx *store.ReadTx, identifier string) (*resolvedObject, err
 	if rx == nil || identifier == "" {
 		return nil, store.ErrNotFound
 	}
-	conn := rx.Conn()
-
-	if a, err := rx.GetAtomByRef(identifier); err == nil {
-		return atomRowToResolved(*a), nil
-	}
-
-	if p, err := rx.GetProcedureByRef(identifier); err == nil {
-		return procedureRowToResolved(*p), nil
-	}
-
-	if d, err := rx.GetSemanticDigestByID(identifier); err == nil {
-		return digestRowToResolved(*d), nil
-	}
-
-	if ep, err := rx.GetWorkEpisodeByRef(identifier); err == nil {
-		tid := ep.TaskID
-		var taskPtr *string
-		if tid != "" {
-			taskPtr = &tid
-		}
-		return &resolvedObject{
-			kind:         "work_episode",
-			partition:    PartitionEvidence,
-			objectRef:    ep.EpisodeID,
-			revisionRef:  ep.RevisionID,
-			repoID:       ep.RepositoryID,
-			wtID:         ep.WorktreeID,
-			taskID:       taskPtr,
-			contentTrust: model.ContentTrustObserved,
-			completeness: "complete",
-			payloadText:  ep.PayloadJSON,
-		}, nil
-	}
-
-	obsLookup := identifier
-	if cand, err := model.ParseEvidenceCandidateRef(identifier); err == nil {
-		obsLookup = cand.ObservationID.String()
-	}
-	if sr, err := rx.GetSourceRecordByRef(obsLookup, obsLookup); err == nil {
-		text := sr.ObservationJSON
-		kind := "source_observation"
-		if strings.HasPrefix(identifier, "src:") {
-			kind = "source_receipt"
-			text = sr.ReceiptJSON
-		} else if sr.SurfaceText != nil && *sr.SurfaceText != "" {
-			kind = SearchEvidenceSurface
-			text = *sr.SurfaceText
-		}
-		return &resolvedObject{
-			kind:         kind,
-			partition:    PartitionEvidence,
-			objectRef:    sr.SourceObservationID,
-			revisionRef:  sr.SourceObservationID,
-			sourceRevRef: sr.SourceReceiptID,
-			repoID:       sr.RepositoryID,
-			wtID:         sr.WorktreeID,
-			taskID:       sr.TaskID,
-			contentTrust: model.ContentTrustObserved,
-			completeness: "complete",
-			payloadText:  text,
-			suppressionH: sr.SuppressionRefHash,
-		}, nil
-	}
-
-	if strings.HasPrefix(identifier, "task:") {
-		if t, err := rx.GetCurrentTask(identifier); err == nil {
-			tid := t.TaskID
-			return &resolvedObject{
-				kind:         "task",
-				partition:    PartitionEvidence,
-				objectRef:    t.TaskID,
-				revisionRef:  t.RevisionID,
-				taskID:       &tid,
-				contentTrust: model.ContentTrustObserved,
-				completeness: "complete",
-				payloadText:  t.PayloadJSON,
-			}, nil
-		}
-	}
-	if obj, err := getExtraEntityByRef(rx, identifier); err == nil {
+	if obj := dispatchGetObject(rx, identifier); obj != nil {
 		return obj, nil
 	}
-
-	if doc, err := getSearchDocByAnyRef(conn, identifier); err == nil {
-		kind := derefStr(doc.ObjectKind)
-		if kind == "" {
-			kind = doc.RowVariant
-		}
-		part := partitionForKind(kind)
-		objRef := derefStr(doc.SourceRef)
-		if objRef == "" {
-			objRef = doc.DocID
-		}
-		revRef := derefStr(doc.CandidateID)
-		if revRef == "" {
-			revRef = doc.DocID
-		}
+	if doc, err := getSearchDocByAnyRef(rx.Conn(), identifier); err == nil {
+		kind := firstNonEmpty(derefStr(doc.ObjectKind), doc.RowVariant)
+		objRef := firstNonEmpty(derefStr(doc.SourceRef), doc.DocID)
+		revRef := firstNonEmpty(derefStr(doc.CandidateID), doc.DocID)
 		trust := model.ContentTrust(derefStr(doc.ContentTrust))
 		if trust == "" {
 			trust = model.ContentTrustObserved
 		}
 		return &resolvedObject{
-			kind:         kind,
-			partition:    part,
-			objectRef:    objRef,
-			revisionRef:  revRef,
-			sourceRevRef: objRef,
-			repoID:       doc.RepositoryID,
-			wtID:         doc.WorktreeID,
-			taskID:       doc.TaskID,
-			authority:    derefStr(doc.Authority),
-			contentTrust: trust,
-			completeness: derefStr(doc.CaptureCompleteness),
-			payloadText:  doc.Text,
+			kind: kind, partition: partitionForKind(kind),
+			objectRef: objRef, revisionRef: revRef, sourceRevRef: objRef,
+			repoID: doc.RepositoryID, wtID: doc.WorktreeID, taskID: doc.TaskID,
+			authority: derefStr(doc.Authority), contentTrust: trust,
+			completeness: derefStr(doc.CaptureCompleteness), payloadText: doc.Text,
 			suppressionH: doc.SuppressionRefHash,
 		}, nil
 	}
-
 	return nil, store.ErrNotFound
 }
 
-func atomRowToResolved(a store.Atom) *resolvedObject {
+func dispatchGetObject(rx *store.ReadTx, identifier string) *resolvedObject {
+	family, _, hasColon := strings.Cut(identifier, ":")
+	if hasColon {
+		switch family {
+		case "atom":
+			return resolveAtomByRef(rx, identifier)
+		case "proc":
+			return resolveProcedureByRef(rx, identifier)
+		case "sdig":
+			return resolveDigestByRef(rx, identifier)
+		case "ep", "ws":
+			return resolveEpisodeByRef(rx, identifier)
+		case "obs", "src", "ev":
+			return resolveSourceByRef(rx, identifier)
+		case "task":
+			if t, err := rx.GetCurrentTask(identifier); err == nil {
+				tid := t.TaskID
+				return newResolved("task", PartitionEvidence, t.TaskID, t.RevisionID, nil, nil, &tid, model.ContentTrustObserved, t.PayloadJSON)
+			}
+			return nil
+		case "proposal":
+			return resolveProposalByRef(rx, identifier)
+		case "coremem":
+			return resolveCoreMembershipByRef(rx, identifier)
+		}
+	}
+	for _, fn := range []func(*store.ReadTx, string) *resolvedObject{
+		resolveAtomByRef,
+		resolveProcedureByRef,
+		resolveDigestByRef,
+		resolveEpisodeByRef,
+		resolveSourceByRef,
+		resolveProposalByRef,
+		resolveCoreMembershipByRef,
+	} {
+		if obj := fn(rx, identifier); obj != nil {
+			return obj
+		}
+	}
+	return nil
+}
+
+func newResolved(
+	kind string, part ItemPartition, objRef, revRef string,
+	repoID, wtID, taskID *string, trust model.ContentTrust, payload string,
+) *resolvedObject {
+	return &resolvedObject{
+		kind: kind, partition: part, objectRef: objRef, revisionRef: revRef,
+		repoID: repoID, wtID: wtID, taskID: taskID,
+		contentTrust: trust, completeness: "complete", payloadText: payload,
+	}
+}
+
+func resolveAtomByRef(rx *store.ReadTx, ref string) *resolvedObject {
+	a, err := rx.GetAtomByRef(ref)
+	if err != nil {
+		return nil
+	}
 	text := a.PayloadJSON
 	if text == "" || text == "{}" {
 		text = a.Text
 	}
-	var atomPtr *model.Atom
-	if parsed, ok := decodeAtomPayload(a); ok {
-		atomPtr = &parsed
+	obj := newResolved("atom_revision", PartitionMemory, a.AtomID, a.RevisionID,
+		a.RepositoryID, a.WorktreeID, a.TaskID, trustForAuthority(a.Authority), text)
+	obj.authority = a.Authority
+	if parsed, ok := decodeAtomPayload(*a); ok {
+		obj.atomObj = &parsed
 	}
-	return &resolvedObject{
-		kind:         "atom_revision",
-		partition:    PartitionMemory,
-		objectRef:    a.AtomID,
-		revisionRef:  a.RevisionID,
-		repoID:       a.RepositoryID,
-		wtID:         a.WorktreeID,
-		taskID:       a.TaskID,
-		authority:    a.Authority,
-		contentTrust: trustForAuthority(a.Authority),
-		completeness: "complete",
-		payloadText:  text,
-		atomObj:      atomPtr,
-	}
+	return obj
 }
 
-func procedureRowToResolved(p store.Procedure) *resolvedObject {
+func resolveProcedureByRef(rx *store.ReadTx, ref string) *resolvedObject {
+	p, err := rx.GetProcedureByRef(ref)
+	if err != nil {
+		return nil
+	}
 	text := p.PayloadJSON
 	if text == "" || text == "{}" {
 		text = p.Title + "\n" + p.Summary
 	}
-	return &resolvedObject{
-		kind:         "procedure_revision",
-		partition:    PartitionProcedure,
-		objectRef:    p.ProcedureID,
-		revisionRef:  p.RevisionID,
-		repoID:       p.RepositoryID,
-		wtID:         p.WorktreeID,
-		authority:    "none",
-		contentTrust: model.ContentTrustUntrustedSourceContent,
-		completeness: "complete",
-		payloadText:  text,
-	}
+	obj := newResolved("procedure_revision", PartitionProcedure, p.ProcedureID, p.RevisionID,
+		p.RepositoryID, p.WorktreeID, nil, model.ContentTrustUntrustedSourceContent, text)
+	obj.authority = "none"
+	return obj
 }
 
-func digestRowToResolved(d store.SemanticDigest) *resolvedObject {
-	var digPtr *model.SemanticDigest
+func resolveDigestByRef(rx *store.ReadTx, ref string) *resolvedObject {
+	d, err := rx.GetSemanticDigestByID(ref)
+	if err != nil {
+		return nil
+	}
+	obj := newResolved("semantic_digest", PartitionMemory, d.SemanticDigestID, d.SemanticDigestID,
+		d.RepositoryID, d.WorktreeID, d.TaskID, model.ContentTrustObserved, d.PayloadJSON)
 	if d.PayloadJSON != "" && d.PayloadJSON != "{}" {
 		var parsed model.SemanticDigest
 		if err := json.Unmarshal([]byte(d.PayloadJSON), &parsed); err == nil && parsed.SemanticDigestID != "" {
-			digPtr = &parsed
+			obj.digestObj = &parsed
 		}
 	}
-	return &resolvedObject{
-		kind:         "semantic_digest",
-		partition:    PartitionMemory,
-		objectRef:    d.SemanticDigestID,
-		revisionRef:  d.SemanticDigestID,
-		repoID:       d.RepositoryID,
-		wtID:         d.WorktreeID,
-		taskID:       d.TaskID,
-		contentTrust: model.ContentTrustObserved,
-		completeness: "complete",
-		payloadText:  d.PayloadJSON,
-		digestObj:    digPtr,
-	}
+	return obj
 }
 
-func getExtraEntityByRef(rx *store.ReadTx, ref string) (*resolvedObject, error) {
-	conn := rx.Conn()
-	if strings.HasPrefix(ref, "ws:") {
-		stmt, _, err := conn.Prepare(
-			`SELECT workstream_id, revision_id, repository_id, worktree_id, task_id, payload_json ` +
-				`FROM work_episodes WHERE episode_id = ? AND is_current = 1 AND boundary_status = 'workstream' LIMIT 1`,
-		)
-		if err == nil {
-			stmt.BindText(1, ref)
-			if stmt.Step() {
-				res := &resolvedObject{
-					kind:         "workstream",
-					partition:    PartitionEvidence,
-					objectRef:    stmt.ColumnText(0),
-					revisionRef:  stmt.ColumnText(1),
-					repoID:       sqlite.ScanNullText(stmt, 2),
-					wtID:         sqlite.ScanNullText(stmt, 3),
-					taskID:       sqlite.ScanNullText(stmt, 4),
-					contentTrust: model.ContentTrustObserved,
-					completeness: "complete",
-					payloadText:  stmt.ColumnText(5),
-				}
-				stmt.Close()
-				return res, nil
-			}
-			stmt.Close()
-		}
+func resolveEpisodeByRef(rx *store.ReadTx, ref string) *resolvedObject {
+	ep, err := rx.GetWorkEpisodeByRef(ref)
+	if err != nil {
+		return nil
 	}
-	if strings.HasPrefix(ref, "proposal:") {
-		if p, err := rx.GetProposalByRef(ref); err == nil {
-			return &resolvedObject{
-				kind: "revision_proposal_revision", partition: PartitionMemory,
-				objectRef: p.ProposalID, revisionRef: p.ProposalRevisionID,
-				repoID: p.RepositoryID, wtID: p.WorktreeID, taskID: p.TaskID,
-				contentTrust: model.ContentTrustAgentClaim, completeness: "complete", payloadText: p.PayloadJSON,
-			}, nil
-		}
+	var taskPtr *string
+	if ep.TaskID != "" {
+		tid := ep.TaskID
+		taskPtr = &tid
 	}
-	if strings.HasPrefix(ref, "coremem:") {
-		if cm, err := rx.GetCoreMembershipByRef(ref); err == nil {
-			return &resolvedObject{
-				kind: "core_membership", partition: PartitionMemory,
-				objectRef: cm.CoreMembershipID, revisionRef: cm.MembershipRevisionID,
-				repoID: cm.RepositoryID, contentTrust: model.ContentTrustUserStatement,
-				completeness: "complete", payloadText: cm.PayloadJSON,
-			}, nil
-		}
+	kind, objRef := "work_episode", ep.EpisodeID
+	if ep.BoundaryStatus == "workstream" {
+		kind = "workstream"
+		objRef = firstNonEmpty(ep.WorkstreamID, ep.EpisodeID)
 	}
-	return nil, store.ErrNotFound
+	return newResolved(kind, PartitionEvidence, objRef, ep.RevisionID,
+		ep.RepositoryID, ep.WorktreeID, taskPtr, model.ContentTrustObserved, ep.PayloadJSON)
+}
+
+func resolveSourceByRef(rx *store.ReadTx, identifier string) *resolvedObject {
+	obsLookup := identifier
+	if cand, err := model.ParseEvidenceCandidateRef(identifier); err == nil {
+		obsLookup = cand.ObservationID.String()
+	}
+	sr, err := rx.GetSourceRecordByRef(obsLookup, obsLookup)
+	if err != nil {
+		return nil
+	}
+	kind, text := "source_observation", sr.ObservationJSON
+	if strings.HasPrefix(identifier, "src:") {
+		kind, text = "source_receipt", sr.ReceiptJSON
+	} else if sr.SurfaceText != nil && *sr.SurfaceText != "" {
+		kind, text = SearchEvidenceSurface, *sr.SurfaceText
+	}
+	obj := newResolved(kind, PartitionEvidence, sr.SourceObservationID, sr.SourceObservationID,
+		sr.RepositoryID, sr.WorktreeID, sr.TaskID, model.ContentTrustObserved, text)
+	obj.sourceRevRef = sr.SourceReceiptID
+	obj.suppressionH = sr.SuppressionRefHash
+	return obj
+}
+
+func resolveProposalByRef(rx *store.ReadTx, ref string) *resolvedObject {
+	p, err := rx.GetProposalByRef(ref)
+	if err != nil {
+		return nil
+	}
+	return newResolved("revision_proposal_revision", PartitionMemory, p.ProposalID, p.ProposalRevisionID,
+		p.RepositoryID, p.WorktreeID, p.TaskID, model.ContentTrustAgentClaim, p.PayloadJSON)
+}
+
+func resolveCoreMembershipByRef(rx *store.ReadTx, ref string) *resolvedObject {
+	cm, err := rx.GetCoreMembershipByRef(ref)
+	if err != nil {
+		return nil
+	}
+	return newResolved("core_membership", PartitionMemory, cm.CoreMembershipID, cm.MembershipRevisionID,
+		cm.RepositoryID, nil, nil, model.ContentTrustUserStatement, cm.PayloadJSON)
 }
 
 func getSearchDocByAnyRef(conn *sqlite3.Conn, ref string) (*store.SearchDoc, error) {
-	stmt, _, err := conn.Prepare(`SELECT ` + searchDocSelectCols + `
+	docs, err := querySearchDocs(conn, `SELECT `+searchDocSelectCols+`
 		FROM search_docs s
 		WHERE s.doc_id = ? OR s.candidate_id = ? OR s.source_ref = ?
 		ORDER BY s.currentness = 'current' DESC, s.updated_seq DESC, s.doc_id ASC
-		LIMIT 1
-	`)
+		LIMIT 1`, []any{ref, ref, ref})
 	if err != nil {
 		return nil, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, ref)
-	stmt.BindText(2, ref)
-	stmt.BindText(3, ref)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
+	if len(docs) == 0 {
 		return nil, store.ErrNotFound
 	}
-	doc := store.ScanSearchDoc(stmt, 0)
-	return &doc, nil
+	return &docs[0], nil
 }
 
 func partitionForKind(kind string) ItemPartition {

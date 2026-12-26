@@ -12,23 +12,34 @@ import (
 	"evertrace/hosts/adapter"
 )
 
-func TestEmbeddedTemplatesMatchPackagingByteForByte(t *testing.T) {
+func TestRenderedWiringMatchesPackagingTemplates(t *testing.T) {
 	t.Parallel()
 
 	hooksDisk, err := os.ReadFile(filepath.Join("..", "..", "..", "packaging", "codex", "hooks.v1.template.json"))
 	if err != nil {
 		t.Fatalf("read packaging hooks template: %v", err)
 	}
-	if !bytes.Equal(hooksV1TemplateJSON, hooksDisk) {
-		t.Fatalf("embedded hooks.v1.template.json drifted from packaging/codex/hooks.v1.template.json")
+	var hooksDoc struct {
+		Hooks map[string][]struct {
+			Matcher string `json:"matcher"`
+			Hooks   []struct {
+				Type    string `json:"type"`
+				Timeout int64  `json:"timeout"`
+			} `json:"hooks"`
+		} `json:"hooks"`
 	}
-
-	mcpDisk, err := os.ReadFile(filepath.Join("..", "..", "..", "packaging", "codex", "mcp.v1.template.toml"))
-	if err != nil {
-		t.Fatalf("read packaging mcp template: %v", err)
+	if err := json.Unmarshal(hooksDisk, &hooksDoc); err != nil {
+		t.Fatalf("parse packaging hooks template: %v", err)
 	}
-	if !bytes.Equal(mcpV1TemplateTOML, mcpDisk) {
-		t.Fatalf("embedded mcp.v1.template.toml drifted from packaging/codex/mcp.v1.template.toml")
+	if len(hooksDoc.Hooks) != len(managedHookSpecs) {
+		t.Fatalf("hook spec count mismatch: got %d want %d", len(managedHookSpecs), len(hooksDoc.Hooks))
+	}
+	for _, spec := range managedHookSpecs {
+		entries := hooksDoc.Hooks[spec.Event]
+		if len(entries) != 1 || len(entries[0].Hooks) != 1 ||
+			entries[0].Matcher != spec.Matcher || entries[0].Hooks[0].Timeout != spec.Timeout || entries[0].Hooks[0].Type != "command" {
+			t.Fatalf("managedHookSpecs drifted from packaging template for %s", spec.Event)
+		}
 	}
 }
 

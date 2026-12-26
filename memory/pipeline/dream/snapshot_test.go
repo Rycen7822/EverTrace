@@ -69,86 +69,87 @@ func TestDreamDeletionGuardsMatchForgetObjectAndReviewService(t *testing.T) {
 		}
 	}
 
-	snap := h.loadSnap()
 	wantProcG, err := model.DeriveProcedureDeletionGuards(procRev.ProcedureID, procDraft, []string{oOrig.String()})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var foundAtomRow, foundProcRow bool
-	for _, del := range snap.Deletions {
-		if del.TargetKind == "atom" && del.TargetID == atom.AtomID.String() {
-			foundAtomRow = true
-			if del.SemanticKindHash != dreamAtomG.SemanticKindHash || del.CanonicalPayloadHash != dreamAtomG.CanonicalPayloadHash ||
-				del.ScopeIdentityHash != dreamAtomG.ScopeIdentityHash || del.SourceDerivationGuardHash != dreamAtomG.SourceDerivationGuardHash {
-				t.Fatalf("stored ForgetObject atom tombstone != model.DeriveAtomDeletionGuards:\n  row=%+v\ndream=%+v", del, dreamAtomG)
+	h.withRepoDB(func(db *repoDB) {
+		var foundAtomRow, foundProcRow bool
+		for _, del := range db.Deletions {
+			if del.TargetKind == "atom" && del.TargetID == atom.AtomID.String() {
+				foundAtomRow = true
+				if del.SemanticKindHash != dreamAtomG.SemanticKindHash || del.CanonicalPayloadHash != dreamAtomG.CanonicalPayloadHash ||
+					del.ScopeIdentityHash != dreamAtomG.ScopeIdentityHash || del.SourceDerivationGuardHash != dreamAtomG.SourceDerivationGuardHash {
+					t.Fatalf("stored ForgetObject atom tombstone != model.DeriveAtomDeletionGuards:\n  row=%+v\ndream=%+v", del, dreamAtomG)
+				}
+			}
+			if del.TargetKind == "procedure" && del.TargetID == procRev.ProcedureID.String() {
+				foundProcRow = true
+				if del.SemanticKindHash != wantProcG.SemanticKindHash || del.CanonicalPayloadHash != wantProcG.CanonicalPayloadHash ||
+					del.ScopeIdentityHash != wantProcG.ScopeIdentityHash || del.SourceDerivationGuardHash != wantProcG.SourceDerivationGuardHash {
+					t.Fatalf("stored ForgetObject proc tombstone != model.DeriveProcedureDeletionGuards:\n row=%+v\nwant=%+v", del, wantProcG)
+				}
 			}
 		}
-		if del.TargetKind == "procedure" && del.TargetID == procRev.ProcedureID.String() {
-			foundProcRow = true
-			if del.SemanticKindHash != wantProcG.SemanticKindHash || del.CanonicalPayloadHash != wantProcG.CanonicalPayloadHash ||
-				del.ScopeIdentityHash != wantProcG.ScopeIdentityHash || del.SourceDerivationGuardHash != wantProcG.SourceDerivationGuardHash {
-				t.Fatalf("stored ForgetObject proc tombstone != model.DeriveProcedureDeletionGuards:\n row=%+v\nwant=%+v", del, wantProcG)
+		if !foundAtomRow || !foundProcRow {
+			t.Fatalf("expected both atom and procedure deletions in repoDB: atom=%v proc=%v", foundAtomRow, foundProcRow)
+		}
+
+		atomProp := func(d model.AtomDraft, cohort string) model.RevisionProposal {
+			return model.RevisionProposal{
+				TargetKind: model.ProposalTargetAtom, Operation: model.ProposalOpCreate,
+				Payload: model.ProposalPayload{
+					Kind: model.ProposalTargetAtom,
+					Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d},
+				},
+				SourceCohortRefs: codec.NonNilSlice[string]{cohort},
 			}
 		}
-	}
-	if !foundAtomRow || !foundProcRow {
-		t.Fatalf("expected both atom and procedure deletions in snapshot: atom=%v proc=%v", foundAtomRow, foundProcRow)
-	}
-
-	atomProp := func(d model.AtomDraft, cohort string) model.RevisionProposal {
-		return model.RevisionProposal{
-			TargetKind: model.ProposalTargetAtom, Operation: model.ProposalOpCreate,
-			Payload: model.ProposalPayload{
-				Kind: model.ProposalTargetAtom,
-				Atom: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &d},
-			},
-			SourceCohortRefs: codec.NonNilSlice[string]{cohort},
+		procProp := func(d model.ProcedureDraft, cohort string) model.RevisionProposal {
+			return model.RevisionProposal{
+				TargetKind: model.ProposalTargetProcedure, Operation: model.ProposalOpCreate,
+				Payload: model.ProposalPayload{
+					Kind:      model.ProposalTargetProcedure,
+					Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &d},
+				},
+				SourceCohortRefs: codec.NonNilSlice[string]{cohort},
+			}
 		}
-	}
-	procProp := func(d model.ProcedureDraft, cohort string) model.RevisionProposal {
-		return model.RevisionProposal{
-			TargetKind: model.ProposalTargetProcedure, Operation: model.ProposalOpCreate,
-			Payload: model.ProposalPayload{
-				Kind:      model.ProposalTargetProcedure,
-				Procedure: &model.ProcedureProposalPayload{Operation: model.ProposalOpCreate, Draft: &d},
-			},
-			SourceCohortRefs: codec.NonNilSlice[string]{cohort},
-		}
-	}
 
-	sameAtom := makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, rs,
-		"dream_guard_target", "uses", "Dream guard canonical memory payload.",
-		[]model.SourceObservationID{oFresh}, []string{oFresh.String()})
-	sameAtom.ValidityInterval.ValidFromUS = ts + 10_000
+		sameAtom := makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, rs,
+			"dream_guard_target", "uses", "Dream guard canonical memory payload.",
+			[]model.SourceObservationID{oFresh}, []string{oFresh.String()})
+		sameAtom.ValidityInterval.ValidFromUS = ts + 10_000
 
-	for _, tc := range []struct {
-		name string
-		prop model.RevisionProposal
-		want deletionAdmissionKind
-	}{
-		{"atom_exact_payload", atomProp(sameAtom, oFresh.String()), deletionFixedSuppression},
-		{"atom_same_cohort", atomProp(makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, rs,
-			"reworded_target", "uses", "Different text from forgotten source cohort.",
-			[]model.SourceObservationID{oOrig}, []string{oOrig.String()}), oOrig.String()), deletionFixedSuppression},
-		{"atom_historical_conflict", atomProp(makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, rs,
-			"unrelated_target", "uses", "Fresh unrelated claim in same kind+scope.",
-			[]model.SourceObservationID{oFresh}, []string{oFresh.String()}), oFresh.String()), deletionHistoricalConflict},
-		{"atom_different_kind", atomProp(makeAtomDraft(model.AtomKindFact, model.EpistemicUnverified, rs,
-			"unrelated_target", "uses", "Fresh fact of different kind.",
-			[]model.SourceObservationID{oFresh}, []string{oFresh.String()}), oFresh.String()), deletionClear},
-		{"proc_exact_payload", procProp(makeDreamTestProcDraft(rs, model.ProcedureKindWorkflow, "Dream Guard Workflow",
-			"Canonical dream workflow summary", oFresh.String()), oFresh.String()), deletionFixedSuppression},
-		{"proc_same_cohort", procProp(makeDreamTestProcDraft(rs, model.ProcedureKindWorkflow, "Restated Workflow",
-			"Reworded from same source", oOrig.String()), oOrig.String()), deletionFixedSuppression},
-		{"proc_historical_conflict", procProp(makeDreamTestProcDraft(rs, model.ProcedureKindWorkflow, "Brand New Workflow",
-			"Unrelated workflow in same kind+scope", oFresh.String()), oFresh.String()), deletionHistoricalConflict},
-		{"proc_different_kind", procProp(makeDreamTestProcDraft(rs, model.ProcedureKindDiagnostic, "Diag Workflow",
-			"Different kind", oFresh.String()), oFresh.String()), deletionClear},
-	} {
-		if got := classifyProposalDeletion(snap, tc.prop); got != tc.want {
-			t.Fatalf("%s: got %v want %v", tc.name, got, tc.want)
+		for _, tc := range []struct {
+			name string
+			prop model.RevisionProposal
+			want deletionAdmissionKind
+		}{
+			{"atom_exact_payload", atomProp(sameAtom, oFresh.String()), deletionFixedSuppression},
+			{"atom_same_cohort", atomProp(makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, rs,
+				"reworded_target", "uses", "Different text from forgotten source cohort.",
+				[]model.SourceObservationID{oOrig}, []string{oOrig.String()}), oOrig.String()), deletionFixedSuppression},
+			{"atom_historical_conflict", atomProp(makeAtomDraft(model.AtomKindClaim, model.EpistemicUnverified, rs,
+				"unrelated_target", "uses", "Fresh unrelated claim in same kind+scope.",
+				[]model.SourceObservationID{oFresh}, []string{oFresh.String()}), oFresh.String()), deletionHistoricalConflict},
+			{"atom_different_kind", atomProp(makeAtomDraft(model.AtomKindFact, model.EpistemicUnverified, rs,
+				"unrelated_target", "uses", "Fresh fact of different kind.",
+				[]model.SourceObservationID{oFresh}, []string{oFresh.String()}), oFresh.String()), deletionClear},
+			{"proc_exact_payload", procProp(makeDreamTestProcDraft(rs, model.ProcedureKindWorkflow, "Dream Guard Workflow",
+				"Canonical dream workflow summary", oFresh.String()), oFresh.String()), deletionFixedSuppression},
+			{"proc_same_cohort", procProp(makeDreamTestProcDraft(rs, model.ProcedureKindWorkflow, "Restated Workflow",
+				"Reworded from same source", oOrig.String()), oOrig.String()), deletionFixedSuppression},
+			{"proc_historical_conflict", procProp(makeDreamTestProcDraft(rs, model.ProcedureKindWorkflow, "Brand New Workflow",
+				"Unrelated workflow in same kind+scope", oFresh.String()), oFresh.String()), deletionHistoricalConflict},
+			{"proc_different_kind", procProp(makeDreamTestProcDraft(rs, model.ProcedureKindDiagnostic, "Diag Workflow",
+				"Different kind", oFresh.String()), oFresh.String()), deletionClear},
+		} {
+			if got := classifyProposalDeletion(db, tc.prop); got != tc.want {
+				t.Fatalf("%s: got %v want %v", tc.name, got, tc.want)
+			}
 		}
-	}
+	})
 }
 
 func TestProposalSuppressionKeyDistinction(t *testing.T) {

@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	"evertrace/core/security"
-	"evertrace/edge/wire"
 	"golang.org/x/sys/unix"
 )
 
@@ -22,7 +21,7 @@ const (
 )
 
 func ValidatePackageBinary(path string) (unix.Stat_t, error) {
-	uid, st, err := validateExecAncestors(path)
+	uid, st, err := validateExecTarget(path)
 	if err != nil {
 		return unix.Stat_t{}, err
 	}
@@ -36,7 +35,7 @@ func ValidatePackageBinary(path string) (unix.Stat_t, error) {
 }
 
 func ValidateHostExecutable(path string) (string, error) {
-	uid, st, err := validateExecAncestors(path)
+	uid, st, err := validateExecTarget(path)
 	if err != nil {
 		return "", err
 	}
@@ -59,64 +58,33 @@ func ValidateHostExecutable(path string) (string, error) {
 	return path, nil
 }
 
-func validateExecAncestors(path string) (uint32, unix.Stat_t, error) {
+func validateExecTarget(path string) (uint32, unix.Stat_t, error) {
 	parts, err := security.ValidateLexicalAbsolutePath(path)
 	if err != nil || len(parts) == 0 {
 		return 0, unix.Stat_t{}, ErrInstallInvalidType
 	}
 	uid := uint32(os.Geteuid())
-	cur := "/"
-	for _, comp := range parts[:len(parts)-1] {
-		cur = filepath.Join(cur, comp)
-		var st unix.Stat_t
-		if err := security.FstatatNoEINTR(unix.AT_FDCWD, cur, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			return 0, unix.Stat_t{}, ErrInstallIO
-		}
-		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-			return 0, unix.Stat_t{}, ErrInstallInvalidType
-		}
+	parent := filepath.Dir(path)
+	realDirs, err := AncestorsAreRealDirs(parent, false)
+	if err != nil {
+		return 0, unix.Stat_t{}, mapSafeErr(err)
 	}
-	var parentSt unix.Stat_t
-	if err := security.FstatatNoEINTR(unix.AT_FDCWD, filepath.Dir(path), &parentSt, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		return 0, unix.Stat_t{}, ErrInstallIO
+	if !realDirs {
+		return 0, unix.Stat_t{}, ErrInstallInvalidType
 	}
-	if (parentSt.Uid != 0 && parentSt.Uid != uid) || parentSt.Mode&0o022 != 0 {
-		return 0, unix.Stat_t{}, ErrInstallInvalidPermissions
+	if _, err := CheckDir(parent, []uint32{0, uid}); err != nil {
+		return 0, unix.Stat_t{}, mapSafeErr(err)
 	}
-	var st unix.Stat_t
-	if err := security.FstatatNoEINTR(unix.AT_FDCWD, path, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+	st, err := LstatNoFollow(path)
+	if err != nil {
 		return 0, unix.Stat_t{}, ErrInstallIO
 	}
 	return uid, st, nil
 }
 
 func ValidateOptionalUserDir(dir string) error {
-	normalized, ok := wire.NormalizeLexicalAbsolute(dir)
-	if !ok {
-		return ErrInstallInvalidType
-	}
-	uid := uint32(os.Geteuid())
-	cur := normalized
-	for {
-		var st unix.Stat_t
-		err := security.FstatatNoEINTR(unix.AT_FDCWD, cur, &st, unix.AT_SYMLINK_NOFOLLOW)
-		if err == nil {
-			if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-				return ErrInstallInvalidType
-			}
-			if cur == normalized && (st.Uid != uid || st.Mode&0o022 != 0) {
-				return ErrInstallInvalidPermissions
-			}
-		} else if !errors.Is(err, unix.ENOENT) {
-			return ErrInstallIO
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			break
-		}
-		cur = parent
-	}
-	return nil
+	_, err := CheckOptionalDir(dir, []uint32{uint32(os.Geteuid())})
+	return mapSafeErr(err)
 }
 
 type ProbeCommandOpts struct {
@@ -127,21 +95,6 @@ type ProbeCommandOpts struct {
 	FailOnOverflow bool // kill child and return ErrInstallResourceExhausted when output > MaxBytes
 	RequireUTF8    bool
 	TimeoutErr     error // error returned on context timeout/cancel (defaults to ErrInstallResourceExhausted)
-}
-
-type boundedDrainWriter struct {
-	buf   bytes.Buffer
-	limit int
-}
-
-func (w *boundedDrainWriter) Write(p []byte) (int, error) {
-	rem := w.limit - w.buf.Len()
-	if rem > 0 {
-		n := min(len(p), rem)
-		_, _ = w.buf.Write(p[:n])
-	}
-	// Drain excess bytes without blocking the child pipe so Wait completes cleanly.
-	return len(p), nil
 }
 
 func RunBoundedProbeCommand(ctx context.Context, exe string, args []string, opts ProbeCommandOpts) (int, string, error) {
@@ -174,53 +127,40 @@ func RunBoundedProbeCommand(ctx context.Context, exe string, args []string, opts
 		cmd.Env = append(os.Environ(), opts.ExtraEnv...)
 	}
 
-	var (
-		outBytes []byte
-		waitErr  error
-	)
-	if !opts.FailOnOverflow {
-		out := &boundedDrainWriter{limit: maxBytes}
-		cmd.Stdout = out
-		if opts.CombineStderr {
-			cmd.Stderr = out
-		} else {
-			cmd.Stderr = io.Discard
-		}
-		waitErr = cmd.Run()
-		if runCtx.Err() != nil {
-			return -1, "", timeoutErr
-		}
-		outBytes = out.buf.Bytes()
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return -1, "", ErrInstallIO
+	}
+	if opts.CombineStderr {
+		cmd.Stderr = cmd.Stdout
 	} else {
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			return -1, "", ErrInstallIO
-		}
-		if opts.CombineStderr {
-			cmd.Stderr = cmd.Stdout
-		} else {
-			cmd.Stderr = io.Discard
-		}
-		if err := cmd.Start(); err != nil {
-			return -1, "", ErrInstallIO
-		}
-		var buf bytes.Buffer
-		n, readErr := buf.ReadFrom(io.LimitReader(stdout, int64(maxBytes)+1))
-		if n > int64(maxBytes) {
+		cmd.Stderr = io.Discard
+	}
+	if err := cmd.Start(); err != nil {
+		return -1, "", ErrInstallIO
+	}
+
+	var buf bytes.Buffer
+	n, readErr := buf.ReadFrom(io.LimitReader(stdout, int64(maxBytes)+1))
+	if n > int64(maxBytes) {
+		if opts.FailOnOverflow {
 			_ = cmd.Process.Kill()
 			_ = cmd.Wait()
 			return -1, "", ErrInstallResourceExhausted
 		}
-		waitErr = cmd.Wait()
-		if runCtx.Err() != nil {
-			return -1, "", timeoutErr
-		}
-		if readErr != nil {
-			return -1, "", ErrInstallIO
-		}
-		outBytes = buf.Bytes()
+		_, _ = io.Copy(io.Discard, stdout)
+		buf.Truncate(maxBytes)
 	}
 
+	waitErr := cmd.Wait()
+	if runCtx.Err() != nil {
+		return -1, "", timeoutErr
+	}
+	if readErr != nil {
+		return -1, "", ErrInstallIO
+	}
+
+	outBytes := buf.Bytes()
 	if opts.RequireUTF8 && !utf8.Valid(outBytes) {
 		return -1, "", ErrInstallInvalidType
 	}

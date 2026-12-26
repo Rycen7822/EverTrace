@@ -128,9 +128,6 @@ type DailyUsageSource interface {
 }
 
 type QuotaLedger interface {
-	CanAdmitLocked(
-		ctx context.Context, src DailyUsageSource, cfg config.LlmConfig, need Usage, nowUS int64,
-	) (allowed bool, hasInFlightLeased bool, err error)
 	CanAdmitJobLocked(
 		ctx context.Context, src DailyUsageSource, cfg config.LlmConfig, need Usage, nowUS int64, excludeJobID string,
 	) (allowed bool, hasInFlightLeased bool, err error)
@@ -138,7 +135,6 @@ type QuotaLedger interface {
 		ctx context.Context, src DailyUsageSource, cfg config.LlmConfig, need Usage, reserveDeadline time.Time,
 	) (*DeepSearchReservation, error)
 	RecordExtraUsage(ctx context.Context, used Usage, nowUS int64) error
-	ReloadDayIfNeeded(nowUS int64) error
 	InteractiveUsage(nowUS int64) Usage
 }
 

@@ -57,24 +57,14 @@ func (a *Adapter) WalkPage(
 	if limit <= 0 {
 		limit = 64
 	}
-	maxEntries := budget.MaxEntries
-	if maxEntries <= 0 {
-		maxEntries = 1024
-	}
-
-	ctx := context.Background()
-	var cancel context.CancelFunc
-	if !budget.Deadline.IsZero() {
-		ctx, cancel = context.WithDeadline(ctx, budget.Deadline)
-		defer cancel()
-	}
+	pager := adapter.NewWalkPager(root, budget, 1024)
+	defer pager.Close()
 
 	var (
 		out           []adapter.WalkEntry
 		lastScanned   string
 		unavailable   bool
 		moreAfterPage bool
-		seenEntries   int
 	)
 
 	windowAfter := ""
@@ -83,7 +73,7 @@ func (a *Adapter) WalkPage(
 	}
 
 	for len(out) < limit {
-		remaining := maxEntries - seenEntries
+		remaining := pager.Remaining()
 		if remaining < 2 {
 			if len(out) == 0 && lastScanned == "" {
 				return adapter.WalkPageResult{}, ErrWalkBudgetExceeded
@@ -91,25 +81,15 @@ func (a *Adapter) WalkPage(
 			moreAfterPage = true
 			break
 		}
-		needed := (limit - len(out)) + 1
-		windowLimit := remaining / 2
-		if windowLimit < 1 {
-			windowLimit = 1
-		}
-		if needed < windowLimit {
-			windowLimit = needed
-		}
-		if windowLimit > 256 {
-			windowLimit = 256
-		}
+		windowLimit := min(max(remaining/2, 1), (limit-len(out))+1, 256)
 
 		entries, windowHasMore, err := root.ListDirectoryWindow(
-			ctx, "", windowAfter, windowLimit, hwagy.ValidConversationUUID,
+			pager.Context(), "", windowAfter, windowLimit, hwagy.ValidConversationUUID,
 		)
 		if err != nil {
 			return adapter.WalkPageResult{}, err
 		}
-		seenEntries += len(entries)
+		pager.Consume(len(entries))
 
 		var lastWindowName string
 		if len(entries) > 0 {
@@ -129,14 +109,14 @@ func (a *Adapter) WalkPage(
 			if after != "" && rel <= after {
 				continue
 			}
-			if seenEntries >= maxEntries {
+			if pager.Remaining() <= 0 {
 				moreAfterPage = true
 				brokeEarly = true
 				break
 			}
-			seenEntries++
+			pager.Consume(1)
 
-			id, err := root.ProbeRegularFile(ctx, rel)
+			id, err := root.ProbeRegularFile(pager.Context(), rel)
 			if err != nil {
 				if errors.Is(err, security.ErrUnsupportedType) {
 					lastScanned = rel
@@ -149,15 +129,7 @@ func (a *Adapter) WalkPage(
 				lastScanned = rel
 				continue
 			}
-			if len(out) == limit {
-				moreAfterPage = true
-				brokeEarly = true
-				break
-			}
-			out = append(out, adapter.WalkEntry{
-				RelPath: rel,
-				FileID:  *id,
-			})
+			out = append(out, adapter.WalkEntry{RelPath: rel, FileID: *id})
 			lastScanned = rel
 			if len(out) == limit {
 				if i+1 < len(entries) || windowHasMore {
@@ -167,11 +139,7 @@ func (a *Adapter) WalkPage(
 				break
 			}
 		}
-
-		if brokeEarly {
-			break
-		}
-		if !windowHasMore || lastWindowName == "" {
+		if brokeEarly || !windowHasMore || lastWindowName == "" {
 			break
 		}
 		windowAfter = lastWindowName

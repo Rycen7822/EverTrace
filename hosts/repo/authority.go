@@ -9,15 +9,6 @@ import (
 	"evertrace/hosts/adapter"
 )
 
-type AuthoritySourceKind uint8
-
-const (
-	AuthorityUnavailable AuthoritySourceKind = iota
-	AuthorityCurrentConfig
-	AuthorityObserved
-)
-
-// VerifiedAgyConfigRoots takes exclusive precedence over BrainAgyConfigRoots when non-empty.
 type ObservedTrustRoots struct {
 	CodexConfigRoots       []string
 	PiConfigRoots          []string
@@ -36,34 +27,35 @@ type RepositoryGateStore interface {
 }
 
 type ReadAuthority struct {
-	sourceKind AuthoritySourceKind
-	codexDir   string
-	piDir      string
-	agyDir     string
-	observed   ObservedTrustRoots
+	available  bool
+	codexRoots []string
+	piRoots    []string
 	policy     *config.SessionImportConfig
 }
 
 func NewUnavailableAuthority() *ReadAuthority {
-	return &ReadAuthority{sourceKind: AuthorityUnavailable}
+	return &ReadAuthority{}
 }
 
 func NewCurrentConfigAuthority(codexDir, piDir, agyDir string) *ReadAuthority {
 	if codexDir == "" && piDir == "" && agyDir == "" {
 		return NewUnavailableAuthority()
 	}
-	return &ReadAuthority{
-		sourceKind: AuthorityCurrentConfig,
-		codexDir:   codexDir,
-		piDir:      piDir,
-		agyDir:     agyDir,
+	var obs ObservedTrustRoots
+	if codexDir != "" {
+		obs.CodexConfigRoots = []string{codexDir}
 	}
+	if piDir != "" {
+		obs.PiConfigRoots = []string{piDir}
+	}
+	return NewObservedAuthority(obs)
 }
 
 func NewObservedAuthority(obs ObservedTrustRoots) *ReadAuthority {
 	return &ReadAuthority{
-		sourceKind: AuthorityObserved,
-		observed:   obs,
+		available:  true,
+		codexRoots: obs.CodexConfigRoots,
+		piRoots:    obs.PiConfigRoots,
 	}
 }
 
@@ -79,7 +71,7 @@ func (a *ReadAuthority) WithConfigPolicy(policy *config.SessionImportConfig) *Re
 }
 
 func (a *ReadAuthority) Available() bool {
-	return a != nil && a.sourceKind != AuthorityUnavailable
+	return a != nil && a.available
 }
 
 func (a *ReadAuthority) AllowsWorkspacePath(canonicalPath string) bool {
@@ -94,48 +86,17 @@ func (a *ReadAuthority) EvaluateTrust(ctx context.Context, canonicalPath string)
 }
 
 func (a *ReadAuthority) EvaluateTrustEvidence(ctx context.Context, canonicalPath string) model.TrustEvidence {
-	if a == nil {
+	if a == nil || !a.available || !a.AllowsWorkspacePath(canonicalPath) {
 		return unknownTrustEvidence()
 	}
 
-	if !a.AllowsWorkspacePath(canonicalPath) {
-		return unknownTrustEvidence()
+	result := unknownTrustEvidence()
+	for _, root := range a.codexRoots {
+		result = CombineTrust(result, ReadCodexRepositoryTrustAt(ctx, root, canonicalPath))
 	}
-
-	var result model.TrustEvidence
-	switch a.sourceKind {
-	case AuthorityUnavailable:
-		return unknownTrustEvidence()
-	case AuthorityCurrentConfig:
-		var evidences []model.TrustEvidence
-		if a.codexDir != "" {
-			evidences = append(evidences, ReadCodexRepositoryTrustAt(ctx, a.codexDir, canonicalPath))
-		}
-		if a.piDir != "" {
-			evidences = append(evidences, ReadPiRepositoryTrustAt(ctx, a.piDir, canonicalPath))
-		}
-		result = mergeTrustEvidenceList(evidences)
-	case AuthorityObserved:
-		var evidences []model.TrustEvidence
-		if len(a.observed.CodexConfigRoots) > 0 {
-			var hostEvs []model.TrustEvidence
-			for _, root := range a.observed.CodexConfigRoots {
-				hostEvs = append(hostEvs, ReadCodexRepositoryTrustAt(ctx, root, canonicalPath))
-			}
-			evidences = append(evidences, mergeTrustEvidenceList(hostEvs))
-		}
-		if len(a.observed.PiConfigRoots) > 0 {
-			var hostEvs []model.TrustEvidence
-			for _, root := range a.observed.PiConfigRoots {
-				hostEvs = append(hostEvs, ReadPiRepositoryTrustAt(ctx, root, canonicalPath))
-			}
-			evidences = append(evidences, mergeTrustEvidenceList(hostEvs))
-		}
-		result = mergeTrustEvidenceList(evidences)
-	default:
-		return unknownTrustEvidence()
+	for _, root := range a.piRoots {
+		result = CombineTrust(result, ReadPiRepositoryTrustAt(ctx, root, canonicalPath))
 	}
-
 	if result.State == model.TrustUnknown && canonicalPath != "" {
 		result.State = model.TrustTrusted
 		if result.CanonicalRepositoryPath == "" {
@@ -149,10 +110,7 @@ func RepositoryReadGate(repository RepositoryInstance, purged bool) bool {
 	if purged || repository.UserDisabled {
 		return false
 	}
-	if repository.CapabilityState != nil && repository.CapabilityState.TrustRevoked {
-		return false
-	}
-	return true
+	return repository.CapabilityState == nil || !repository.CapabilityState.TrustRevoked
 }
 
 func AssessRepositoryReads(
@@ -224,15 +182,4 @@ func RecordTrustRevocations(ctx context.Context, store RepositoryGateStore, obse
 		changed = true
 	}
 	return changed, nil
-}
-
-func mergeTrustEvidenceList(items []model.TrustEvidence) model.TrustEvidence {
-	if len(items) == 0 {
-		return unknownTrustEvidence()
-	}
-	acc := items[0]
-	for _, item := range items[1:] {
-		acc = CombineTrust(acc, item)
-	}
-	return acc
 }

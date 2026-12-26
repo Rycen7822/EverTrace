@@ -554,140 +554,12 @@ func (a ProcedureDistillationAction) Valid() bool {
 	return a == DistillActionAdd || a == DistillActionSkip || a == DistillActionUpdate
 }
 
-type ProcedurePatchOpKind string
-
-const (
-	PatchOpSetDescription ProcedurePatchOpKind = "set_description"
-	PatchOpAddWhenGoal    ProcedurePatchOpKind = "add_when_goal"
-	PatchOpAddWhenSignal  ProcedurePatchOpKind = "add_when_signal"
-	PatchOpAddWhenTarget  ProcedurePatchOpKind = "add_when_target"
-	PatchOpAddWhenRequire ProcedurePatchOpKind = "add_when_require"
-	PatchOpAddWhenExclude ProcedurePatchOpKind = "add_when_exclude"
-	PatchOpReplaceStage   ProcedurePatchOpKind = "replace_stage"
-	PatchOpAppendStage    ProcedurePatchOpKind = "append_stage"
-	PatchOpAppendPitfall  ProcedurePatchOpKind = "append_pitfall"
-	PatchOpAppendAvoid    ProcedurePatchOpKind = "append_avoid"
-	PatchOpUpsertBranch   ProcedurePatchOpKind = "upsert_branch"
-)
-
-type ProcedurePatchOp struct {
-	Op      ProcedurePatchOpKind `json:"op"`
-	Summary string               `json:"summary,omitempty"`
-	Value   string               `json:"value,omitempty"`
-	Index   int                  `json:"index,omitempty"`
-	Stage   string               `json:"stage,omitempty"`
-	Pitfall string               `json:"pitfall,omitempty"`
-	Item    string               `json:"item,omitempty"`
-	Label   string               `json:"label,omitempty"`
-	Stages  []string             `json:"stages,omitempty"`
-}
-
-func (p *ProcedurePatchOp) UnmarshalJSON(data []byte) error {
-	tag, err := codec.PeekTag(data, "op")
-	if err != nil {
-		return err
-	}
-	switch ProcedurePatchOpKind(tag) {
-	case PatchOpSetDescription:
-		var v struct {
-			Op      ProcedurePatchOpKind `json:"op"`
-			Summary *string              `json:"summary"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		if v.Summary == nil {
-			return fmt.Errorf("%w: set_description requires summary", ErrSchema)
-		}
-		*p = ProcedurePatchOp{Op: v.Op, Summary: *v.Summary}
-	case PatchOpAddWhenGoal, PatchOpAddWhenSignal, PatchOpAddWhenTarget,
-		PatchOpAddWhenRequire, PatchOpAddWhenExclude:
-		var v struct {
-			Op    ProcedurePatchOpKind `json:"op"`
-			Value *string              `json:"value"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		if v.Value == nil {
-			return fmt.Errorf("%w: %s requires value", ErrSchema, v.Op)
-		}
-		*p = ProcedurePatchOp{Op: v.Op, Value: *v.Value}
-	case PatchOpReplaceStage:
-		var v struct {
-			Op    ProcedurePatchOpKind `json:"op"`
-			Index *uint                `json:"index"`
-			Stage *string              `json:"stage"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		if v.Index == nil || v.Stage == nil {
-			return fmt.Errorf("%w: replace_stage requires index and stage", ErrSchema)
-		}
-		*p = ProcedurePatchOp{Op: v.Op, Index: int(*v.Index), Stage: *v.Stage}
-	case PatchOpAppendStage:
-		var v struct {
-			Op    ProcedurePatchOpKind `json:"op"`
-			Stage *string              `json:"stage"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		if v.Stage == nil {
-			return fmt.Errorf("%w: append_stage requires stage", ErrSchema)
-		}
-		*p = ProcedurePatchOp{Op: v.Op, Stage: *v.Stage}
-	case PatchOpAppendPitfall:
-		var v struct {
-			Op      ProcedurePatchOpKind `json:"op"`
-			Pitfall *string              `json:"pitfall"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		if v.Pitfall == nil {
-			return fmt.Errorf("%w: append_pitfall requires pitfall", ErrSchema)
-		}
-		*p = ProcedurePatchOp{Op: v.Op, Pitfall: *v.Pitfall}
-	case PatchOpAppendAvoid:
-		var v struct {
-			Op   ProcedurePatchOpKind `json:"op"`
-			Item *string              `json:"item"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		if v.Item == nil {
-			return fmt.Errorf("%w: append_avoid requires item", ErrSchema)
-		}
-		*p = ProcedurePatchOp{Op: v.Op, Item: *v.Item}
-	case PatchOpUpsertBranch:
-		var v struct {
-			Op     ProcedurePatchOpKind `json:"op"`
-			Label  *string              `json:"label"`
-			Stages *[]string            `json:"stages"`
-		}
-		if err := codec.UnmarshalStrict(data, &v); err != nil {
-			return err
-		}
-		if v.Label == nil || v.Stages == nil {
-			return fmt.Errorf("%w: upsert_branch requires label and stages", ErrSchema)
-		}
-		*p = ProcedurePatchOp{Op: v.Op, Label: *v.Label, Stages: nonNilSlice(*v.Stages)}
-	default:
-		return fmt.Errorf("%w: unknown procedure patch op %q", ErrSchema, tag)
-	}
-	return nil
-}
-
 type ProcedureDistillationOp struct {
 	Action            ProcedureDistillationAction `json:"action"`
 	TargetID          *string                     `json:"target_id"`
 	SupportingDigests []string                    `json:"supporting_digests"`
 	SupportingRefs    []string                    `json:"supporting_refs"`
 	Procedure         *ProviderProcedureContent   `json:"procedure"`
-	PatchOps          []ProcedurePatchOp          `json:"patch_ops"`
 	Reason            *string                     `json:"reason"`
 }
 
@@ -702,7 +574,6 @@ func (op *ProcedureDistillationOp) UnmarshalJSON(data []byte) error {
 	}
 	out.SupportingDigests = nonNilSlice(out.SupportingDigests)
 	out.SupportingRefs = nonNilSlice(out.SupportingRefs)
-	out.PatchOps = nonNilSlice(out.PatchOps)
 	*op = ProcedureDistillationOp(out)
 	return nil
 }

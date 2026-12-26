@@ -19,7 +19,6 @@ type ImportWorker struct {
 	deps *Dependencies
 
 	mu          sync.Mutex
-	oversized   *OversizedScanTracker
 	piForkCache *PiForkPrefixCache
 
 	CheckpointMaxBytes int
@@ -32,13 +31,8 @@ var _ SessionImporter = (*ImportWorker)(nil)
 func NewImportWorker(deps *Dependencies) *ImportWorker {
 	return &ImportWorker{
 		deps:        deps,
-		oversized:   NewOversizedScanTracker(),
 		piForkCache: NewPiForkPrefixCache(),
 	}
-}
-
-func (w *ImportWorker) OversizedTracker() *OversizedScanTracker {
-	return w.oversized
 }
 
 func (w *ImportWorker) HasRunnableJob(ctx context.Context) (bool, error) {
@@ -48,74 +42,15 @@ func (w *ImportWorker) HasRunnableJob(ctx context.Context) (bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
 	var queued []store.Job
 	if err := w.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		queued, err = rx.ListQueuedJobsByKind(JobKindSessionImport, w.deps.nowUS(), 128)
+		queued, err = rx.ListQueuedJobsByKind(JobKindSessionImport, w.deps.nowUS(), 1)
 		return err
 	}); err != nil {
 		return false, err
 	}
-	if len(queued) == 0 {
-		return false, nil
-	}
-
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.oversized.HasActive() {
-		return true, nil
-	}
-
-	var eofQueued []store.Job
-	for _, j := range queued {
-		key := sourceKeyFromImportJob(j)
-		if !w.oversized.IsSessionWaitingAtEOF(key) {
-			return true, nil
-		}
-		eofQueued = append(eofQueued, j)
-	}
-
-	for _, j := range eofQueued {
-		key := sourceKeyFromImportJob(j)
-		if w.eofSessionChangedOnDiskLocked(ctx, key) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
-func (w *ImportWorker) eofSessionChangedOnDiskLocked(ctx context.Context, sourceKey string) bool {
-	var sess *store.Session
-	_ = w.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var err error
-		sess, err = getSessionOpt(rx, sourceKey)
-		return err
-	})
-	if sess == nil {
-		return true
-	}
-	meta := decodeSessionMetadata(sess.MetadataJSON)
-	rootDir := w.resolveRootDir(*sess, meta)
-	if rootDir == "" {
-		return false
-	}
-	root, err := security.OpenExternalSource(rootDir)
-	if err != nil {
-		return false
-	}
-	defer root.Close()
-	id, err := root.ProbeRegularFile(ctx, sess.SourcePath)
-	if err != nil || id == nil {
-		return true
-	}
-	for _, cand := range w.oversized.EOFCandidates() {
-		if cand.Key == sourceKey && !cand.State.Identity.SameStamp(*id) {
-			return true
-		}
-	}
-	return false
+	return len(queued) > 0, nil
 }
 
 func (w *ImportWorker) ProcessQueuedOnce(ctx context.Context, limit int) (int, error) {
@@ -132,62 +67,13 @@ func (w *ImportWorker) ProcessQueuedOnce(ctx context.Context, limit int) (int, e
 	var queued []store.Job
 	if err := w.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		var err error
-		queued, err = rx.ListQueuedJobsByKind(JobKindSessionImport, w.deps.nowUS(), 256)
+		queued, err = rx.ListQueuedJobsByKind(JobKindSessionImport, w.deps.nowUS(), limit)
 		return err
 	}); err != nil {
 		return 0, err
 	}
 	if len(queued) == 0 {
 		return 0, nil
-	}
-
-	w.mu.Lock()
-	activeCap := limit - 1
-	if activeCap < 0 {
-		activeCap = 0
-	}
-	var (
-		activeJobs   []store.Job
-		ordinaryJobs []store.Job
-		wokenEOFJobs []store.Job
-	)
-	for _, j := range queued {
-		sKey := sourceKeyFromImportJob(j)
-		if w.oversized.IsSessionActive(sKey) {
-			activeJobs = append(activeJobs, j)
-		} else if w.oversized.IsSessionWaitingAtEOF(sKey) {
-			if w.eofSessionChangedOnDiskLocked(ctx, sKey) {
-				wokenEOFJobs = append(wokenEOFJobs, j)
-			}
-		} else {
-			ordinaryJobs = append(ordinaryJobs, j)
-		}
-	}
-	w.mu.Unlock()
-
-	selected := make([]store.Job, 0, limit)
-	activeTaken := 0
-	for _, j := range activeJobs {
-		if activeTaken >= activeCap {
-			break
-		}
-		selected = append(selected, j)
-		activeTaken++
-	}
-	for _, j := range ordinaryJobs {
-		if len(selected) >= limit {
-			break
-		}
-		selected = append(selected, j)
-	}
-	for _, j := range wokenEOFJobs {
-		if len(selected) >= limit {
-			break
-		}
-		selected = append(selected, j)
-	}
-	for i := activeTaken; i < len(activeJobs) && len(selected) < limit; i++ {
-		selected = append(selected, activeJobs[i])
 	}
 
 	maxRunMiB := int64(w.deps.livePolicy().MaxBodyImportMiBPerRun)
@@ -198,14 +84,14 @@ func (w *ImportWorker) ProcessQueuedOnce(ctx context.Context, limit int) (int, e
 
 	processed := 0
 	var runBytes int64
-	for _, job := range selected {
+	for _, job := range queued {
 		if ctx.Err() != nil {
 			return processed, ctx.Err()
 		}
 		if runBytes >= maxRunBytes {
 			break
 		}
-		consumed, didWork, err := w.processOneJob(ctx, job, maxRunBytes-runBytes, activeCap)
+		consumed, didWork, err := w.processOneJob(ctx, job, maxRunBytes-runBytes)
 		runBytes += int64(consumed)
 		if didWork {
 			processed++
@@ -226,7 +112,6 @@ func (w *ImportWorker) processOneJob(
 	ctx context.Context,
 	job store.Job,
 	remainingRunBytes int64,
-	activeOversizedCap int,
 ) (consumedBytes int, didWork bool, retErr error) {
 	sourceKey := sourceKeyFromImportJob(job)
 
@@ -241,15 +126,10 @@ func (w *ImportWorker) processOneJob(
 		if err != nil || sess == nil {
 			return err
 		}
-		wm, err = loadWatermarkForSession(rx.Conn(), *sess)
-		if err != nil {
+		if wm, err = loadWatermarkForSession(rx.Conn(), *sess); err != nil {
 			return err
 		}
-		instID := derefStr(sess.SourceInstanceID)
-		if instID == "" {
-			instID = sess.SourceKey
-		}
-		prevRev, err = loadPreviousWatermarkRevision(rx.Conn(), instID, sess.SourceRevision)
+		prevRev, err = loadPreviousWatermarkRevision(rx.Conn(), sessionInstanceID(*sess), sess.SourceRevision)
 		return err
 	}); err != nil {
 		return 0, false, err
@@ -314,25 +194,17 @@ func (w *ImportWorker) processOneJob(
 	}
 	ReconcileSourceRevision(*sess, &cand)
 	if cand.SourceRevision != sess.SourceRevision {
-		_ = w.markSourceReplaced(ctx, job, *sess, meta, *fileID)
+		_ = w.markSourceReplaced(ctx, job, *sess, *fileID)
 		return 0, true, nil
 	}
 
-	ranges := pendingImportRanges(*sess, meta, wm, fileID.Size)
+	ranges := pendingImportRanges(wm, fileID.Size)
 	if len(ranges) == 0 {
-		_ = w.completeSessionEmptyRange(ctx, job, *sess, meta, *fileID)
+		_ = w.completeSessionEmptyRange(ctx, job, *sess, *fileID)
 		return 0, true, nil
 	}
 	chosen := ranges[0]
-	scanKey := sourceKey
 	offset := chosen.start
-
-	w.mu.Lock()
-	waitingEOF := w.oversized.IsWaitingAtEOF(scanKey, *sess, *fileID, offset, chosen.end)
-	w.mu.Unlock()
-	if waitingEOF {
-		return 0, false, nil
-	}
 
 	reader, err := root.OpenRangeReader(ctx, sess.SourcePath, *fileID)
 	if err != nil {
@@ -346,25 +218,15 @@ func (w *ImportWorker) processOneJob(
 			return 0, false, mapConfinedErr(err)
 		}
 		if len(boundary) != 1 || boundary[0] != '\n' {
-			_ = w.markSourceReplaced(ctx, job, *sess, meta, *fileID)
+			_ = w.markSourceReplaced(ctx, job, *sess, *fileID)
 			return 0, true, nil
 		}
-	}
-
-	resumedState, resumedKind, err := w.revalidateResumedOversized(ctx, scanKey, *sess, reader, *fileID, offset, chosen.end)
-	if err != nil {
-		if errors.Is(err, ErrChanged) {
-			_ = w.markSourceReplaced(ctx, job, *sess, meta, *fileID)
-			return 0, true, nil
-		}
-		return 0, false, err
-	}
-	if resumedKind == ResumedWaitingAtEOF {
-		return 0, false, nil
 	}
 
 	w.mu.Lock()
-	forkState := LoadPiForkPrefixState(ctx, w.deps, hostAdapter, *sess, meta, root, rootDir, sess.SourcePath, reader, *fileID, scanKey, offset, w.piForkCache)
+	forkState := LoadPiForkPrefixState(
+		ctx, w.deps, hostAdapter, *sess, meta, root, rootDir, sess.SourcePath, reader, *fileID, sourceKey, offset, w.piForkCache,
+	)
 	w.mu.Unlock()
 
 	maxBytes := w.CheckpointMaxBytes
@@ -375,34 +237,20 @@ func (w *ImportWorker) processOneJob(
 		maxBytes = int(remainingRunBytes)
 	}
 	maxItems := w.CheckpointMaxItems
-	if maxItems <= 0 {
-		maxItems = ImportBatchMaxRows
-	}
-	if maxItems > ImportBatchMaxRows {
+	if maxItems <= 0 || maxItems > ImportBatchMaxRows {
 		maxItems = ImportBatchMaxRows
 	}
 	maxWall := w.CheckpointMaxWall
 	if maxWall <= 0 {
 		maxWall = DefaultImportCheckpointWall
 	}
-	deadline := w.deps.now().Add(maxWall)
 
 	scanRes, err := w.scanCheckpoint(
-		ctx,
-		hostAdapter,
-		*sess,
-		reader,
-		*fileID,
-		chosen,
-		resumedState,
-		forkState,
-		maxBytes,
-		maxItems,
-		deadline,
+		ctx, hostAdapter, *sess, reader, chosen, forkState, maxBytes, maxItems, w.deps.now().Add(maxWall),
 	)
 	if err != nil {
 		if errors.Is(err, ErrChanged) {
-			_ = w.markSourceReplaced(ctx, job, *sess, meta, *fileID)
+			_ = w.markSourceReplaced(ctx, job, *sess, *fileID)
 			return scanRes.consumed, true, nil
 		}
 		if errors.Is(err, ErrUnsupported) {
@@ -413,38 +261,16 @@ func (w *ImportWorker) processOneJob(
 		return scanRes.consumed, false, err
 	}
 
-	w.mu.Lock()
-	if scanRes.pausedOversized != nil {
-		capSlots := activeOversizedCap
-		if capSlots < 1 {
-			capSlots = 1
-		}
-		w.oversized.SaveActive(scanKey, *scanRes.pausedOversized, capSlots)
-	} else if scanRes.eofOversized != nil {
-		w.oversized.SaveEOF(scanKey, *scanRes.eofOversized)
-	} else {
-		w.oversized.Remove(scanKey)
-	}
-	w.mu.Unlock()
-
 	if len(scanRes.records) == 0 {
-		if scanRes.eofOversized != nil {
-			return scanRes.consumed, false, nil
-		}
-		return scanRes.consumed, scanRes.consumed > 0, nil
+		return scanRes.consumed, false, nil
 	}
 
-	instID := derefStr(sess.SourceInstanceID)
-	if instID == "" {
-		instID = sess.SourceKey
-	}
 	revMode := "append"
 	if wm == nil && prevRev != nil {
 		revMode = "replacement"
 	}
-
 	batch := ingest.ExternalBatch{
-		SourceInstanceID: instID,
+		SourceInstanceID: sessionInstanceID(*sess),
 		SourceRevision:   sess.SourceRevision,
 		PreviousRevision: prevRev,
 		RevisionMode:     revMode,
@@ -455,7 +281,7 @@ func (w *ImportWorker) processOneJob(
 
 	if err := reader.Revalidate(ctx); err != nil {
 		if errors.Is(err, security.ErrChanged) {
-			_ = w.markSourceReplaced(ctx, job, *sess, meta, *fileID)
+			_ = w.markSourceReplaced(ctx, job, *sess, *fileID)
 			return scanRes.consumed, true, nil
 		}
 		return scanRes.consumed, false, mapConfinedErr(err)
@@ -518,12 +344,8 @@ func (w *ImportWorker) processOneJob(
 		}
 		committedWM = adv.Watermark
 
-		targetSize := fileID.Size
-		if live.FileSize > targetSize {
-			targetSize = live.FileSize
-		}
-		nextRanges := pendingImportRanges(*live, liveMeta, &committedWM, targetSize)
-		allComplete := len(nextRanges) == 0 && scanRes.pausedOversized == nil && scanRes.eofOversized == nil
+		targetSize := max(fileID.Size, live.FileSize)
+		allComplete := len(pendingImportRanges(&committedWM, targetSize)) == 0 && !scanRes.incompleteAtEOF
 
 		if fileID.Size >= live.FileSize {
 			live.FileSize = fileID.Size
@@ -578,7 +400,7 @@ func (w *ImportWorker) processOneJob(
 	if forkState != nil {
 		verified := forkState.VerifiedUntil
 		w.mu.Lock()
-		w.piForkCache.RecordProgress(scanKey, committedWM.SourceSequence, &verified, forkState.ExitedAt, w.deps.now())
+		w.piForkCache.RecordProgress(sourceKey, committedWM.SourceSequence, &verified, forkState.ExitedAt, w.deps.now())
 		w.mu.Unlock()
 	}
 
@@ -607,8 +429,7 @@ func (s *spanAccum) extend(start, end int64) {
 type checkpointScanResult struct {
 	records         []ingest.ExternalRecord
 	consumed        int
-	pausedOversized *OversizedScanState
-	eofOversized    *OversizedScanState
+	incompleteAtEOF bool
 }
 
 func (w *ImportWorker) scanCheckpoint(
@@ -616,9 +437,7 @@ func (w *ImportWorker) scanCheckpoint(
 	hostAdapter adapter.HostAdapter,
 	sess store.Session,
 	reader *security.ConfinedRangeReader,
-	id security.FileIdentity,
 	rng importByteRange,
-	resumed *OversizedScanState,
 	forkState *PiForkPrefixState,
 	maxBytes int,
 	maxItems int,
@@ -638,6 +457,15 @@ func (w *ImportWorker) scanCheckpoint(
 	oversizedCap := hostAdapter.OversizedRecordCap()
 	nowUS := w.deps.nowUS()
 
+	exitForkPrefix := func(at int64) {
+		if forkState != nil && forkState.InPrefix {
+			if forkState.ExitedAt == nil {
+				forkState.ExitedAt = int64Ptr(at)
+			}
+			forkState.InPrefix = false
+		}
+	}
+
 	pushRecord := func(raw []byte, start, end int64, cls adapter.ClassifiedRecord) {
 		evTime := nowUS
 		if cls.EventTimeUS != nil {
@@ -651,7 +479,7 @@ func (w *ImportWorker) scanCheckpoint(
 		if srcRole == "" {
 			srcRole = model.SourceRoleImported
 		}
-		rec := ingest.ExternalRecord{
+		res.records = append(res.records, ingest.ExternalRecord{
 			SourceSessionRef:  sess.SessionID,
 			SourceKind:        srcKind,
 			SourceFormat:      sess.SourceFormat,
@@ -669,8 +497,7 @@ func (w *ImportWorker) scanCheckpoint(
 			Unsupported:       cls.Unsupported,
 			UnsupportedReason: string(cls.UnsupportedReason),
 			HasLifecycle:      role == model.ObservationRoleLifecycle,
-		}
-		res.records = append(res.records, rec)
+		})
 	}
 
 	pushGap := func(start, end int64, gapKind string, reason adapter.UnsupportedRecordReason) {
@@ -703,37 +530,7 @@ func (w *ImportWorker) scanCheckpoint(
 		return len(res.records) >= maxItems
 	}
 
-	if resumed != nil {
-		if forkState != nil && forkState.InPrefix {
-			if forkState.ExitedAt == nil {
-				v := resumed.LineStart
-				forkState.ExitedAt = &v
-			}
-			forkState.InPrefix = false
-		}
-		scanOut, err := ScanOversizedLineEnd(
-			ctx,
-			reader,
-			resumed.LineStart,
-			resumed.ScannedBytes,
-			resumed.NextCursor,
-			rng.end,
-			oversizedCap,
-			resumed.TailAnchor,
-			&res.consumed,
-			maxBytes,
-			deadline,
-			w.deps.now,
-		)
-		if err != nil {
-			return res, err
-		}
-		if w.applyOversizedScanOutcome(sess, id, resumed.LineStart, scanOut, &res, pushGap, &pending, &pendingStart, &cursor) {
-			return res, nil
-		}
-	}
-
-	for res.pausedOversized == nil && res.eofOversized == nil && len(res.records) < maxItems &&
+	for !res.incompleteAtEOF && len(res.records) < maxItems &&
 		((res.consumed < maxBytes && cursor < rng.end) || bytes.IndexByte(pending, '\n') >= 0) {
 
 		if !w.deps.now().Before(deadline) {
@@ -745,13 +542,7 @@ func (w *ImportWorker) scanCheckpoint(
 			if remBudget <= 0 || cursor >= rng.end {
 				break
 			}
-			want := ChunkReadBytes
-			if remBudget < want {
-				want = remBudget
-			}
-			if remFile := rng.end - cursor; remFile < int64(want) {
-				want = int(remFile)
-			}
+			want := int(min(int64(min(ChunkReadBytes, remBudget)), rng.end-cursor))
 			chunk, eof, err := reader.ReadRange(ctx, cursor, want)
 			if err != nil {
 				return res, mapConfinedErr(err)
@@ -775,19 +566,12 @@ func (w *ImportWorker) scanCheckpoint(
 			}
 			lineStart := pendingStart + int64(used)
 			lineEnd := lineStart + int64(nl+1)
-			lineLen := nl
 
-			if lineLen > MaxRecordBytes {
-				if oversizedCap > 0 && int64(lineLen+1) > oversizedCap {
+			if nl > MaxRecordBytes {
+				if oversizedCap > 0 && int64(nl+1) > oversizedCap {
 					return res, ErrUnsupported
 				}
-				if forkState != nil && forkState.InPrefix {
-					if forkState.ExitedAt == nil {
-						v := lineStart
-						forkState.ExitedAt = &v
-					}
-					forkState.InPrefix = false
-				}
+				exitForkPrefix(lineStart)
 				if flushSpan(&skippedForkSpan, "fork_prefix_dedup") || flushSpan(&noiseSpan, "indexed_noise_span") {
 					break
 				}
@@ -797,7 +581,6 @@ func (w *ImportWorker) scanCheckpoint(
 			}
 
 			line := pending[used : used+nl]
-
 			if lineStart > 0 && forkState != nil && forkState.InPrefix {
 				if eid, ok := hostAdapter.ExtractEntryID(line); ok {
 					if _, inParent := forkState.ParentIDs[eid]; inParent {
@@ -810,18 +593,14 @@ func (w *ImportWorker) scanCheckpoint(
 						continue
 					}
 				}
-				forkState.InPrefix = false
-				if forkState.ExitedAt == nil {
-					v := lineStart
-					forkState.ExitedAt = &v
-				}
+				exitForkPrefix(lineStart)
 				if flushSpan(&skippedForkSpan, "fork_prefix_dedup") {
 					break
 				}
 			}
 
 			cls, clsErr := hostAdapter.ClassifyRecord(line)
-			if clsErr != nil {
+			if clsErr != nil || cls.CorruptGap {
 				if allowCorruptGaps && lineStart > 0 {
 					if flushSpan(&noiseSpan, "indexed_noise_span") {
 						break
@@ -830,16 +609,9 @@ func (w *ImportWorker) scanCheckpoint(
 					used += nl + 1
 					continue
 				}
-				return res, ErrUnsupported
-			}
-
-			if cls.CorruptGap && allowCorruptGaps && lineStart > 0 {
-				if flushSpan(&noiseSpan, "indexed_noise_span") {
-					break
+				if clsErr != nil {
+					return res, ErrUnsupported
 				}
-				pushGap(lineStart, lineEnd, "corrupt_record", adapter.UnsupportedUnknownRecordType)
-				used += nl + 1
-				continue
 			}
 
 			if isCoalesceableSessionNoise(hostAdapter.Kind(), cls) {
@@ -852,10 +624,8 @@ func (w *ImportWorker) scanCheckpoint(
 				break
 			}
 			pushRecord(line, lineStart, lineEnd, cls)
-			if lineStart == 0 && forkState != nil && forkState.InPrefix {
-				if lineEnd > forkState.VerifiedUntil {
-					forkState.VerifiedUntil = lineEnd
-				}
+			if lineStart == 0 && forkState != nil && forkState.InPrefix && lineEnd > forkState.VerifiedUntil {
+				forkState.VerifiedUntil = lineEnd
 			}
 			used += nl + 1
 		}
@@ -866,52 +636,26 @@ func (w *ImportWorker) scanCheckpoint(
 		}
 
 		if len(pending) > MaxRecordBytes && bytes.IndexByte(pending, '\n') < 0 {
-			if forkState != nil && forkState.InPrefix {
-				if forkState.ExitedAt == nil {
-					v := pendingStart
-					forkState.ExitedAt = &v
-				}
-				forkState.InPrefix = false
-			}
-			if flushSpan(&skippedForkSpan, "fork_prefix_dedup") || flushSpan(&noiseSpan, "indexed_noise_span") {
+			exitForkPrefix(pendingStart)
+			if flushSpan(&skippedForkSpan, "fork_prefix_dedup") || flushSpan(&noiseSpan, "indexed_noise_span") || len(res.records) > 0 {
 				break
 			}
-			if len(res.records) > 0 {
-				break
-			}
-			anchor := TailAnchorSlice(pending)
-			scanOut, err := ScanOversizedLineEnd(
-				ctx,
-				reader,
-				pendingStart,
-				int64(len(pending)),
-				cursor,
-				rng.end,
-				oversizedCap,
-				anchor,
-				&res.consumed,
-				maxBytes,
-				deadline,
-				w.deps.now,
+			lineEnd, leftover, nextCursor, found, err := scanOversizedLineEnd(
+				ctx, reader, pendingStart, int64(len(pending)), cursor, rng.end, oversizedCap, &res.consumed,
 			)
 			if err != nil {
 				return res, err
 			}
-			w.applyOversizedScanOutcome(sess, id, pendingStart, scanOut, &res, pushGap, &pending, &pendingStart, &cursor)
-		} else if len(pending) > 0 && cursor == rng.end && bytes.IndexByte(pending, '\n') < 0 {
-			if len(res.records) == 0 && !skippedForkSpan.active && !noiseSpan.active {
-				res.eofOversized = &OversizedScanState{
-					SourceInstanceID: derefStr(sess.SourceInstanceID),
-					SourceRevision:   sess.SourceRevision,
-					Identity:         id,
-					LineStart:        pendingStart,
-					NextCursor:       cursor,
-					ScannedBytes:     int64(len(pending)),
-					TailAnchor:       TailAnchorSlice(pending),
-					TouchedAt:        w.deps.now(),
-					IsOversized:      false,
-				}
+			if !found {
+				res.incompleteAtEOF = true
+				break
 			}
+			pushGap(pendingStart, lineEnd, "oversized_record", adapter.UnsupportedOversized)
+			pending = leftover
+			pendingStart = lineEnd
+			cursor = nextCursor
+		} else if len(pending) > 0 && cursor == rng.end && bytes.IndexByte(pending, '\n') < 0 {
+			res.incompleteAtEOF = true
 			break
 		}
 	}
@@ -925,46 +669,56 @@ func (w *ImportWorker) scanCheckpoint(
 	return res, nil
 }
 
-func (w *ImportWorker) applyOversizedScanOutcome(
-	sess store.Session,
-	id security.FileIdentity,
+func scanOversizedLineEnd(
+	ctx context.Context,
+	reader *security.ConfinedRangeReader,
 	lineStart int64,
-	scanOut OversizedLineScanResult,
-	res *checkpointScanResult,
-	pushGap func(start, end int64, gapKind string, reason adapter.UnsupportedRecordReason),
-	pending *[]byte,
-	pendingStart *int64,
-	cursor *int64,
-) bool {
-	makeState := func() *OversizedScanState {
-		return &OversizedScanState{
-			SourceInstanceID: derefStr(sess.SourceInstanceID),
-			SourceRevision:   sess.SourceRevision,
-			Identity:         id,
-			LineStart:        lineStart,
-			NextCursor:       scanOut.NextCursor,
-			ScannedBytes:     scanOut.ScannedBytes,
-			TailAnchor:       scanOut.TailAnchor,
-			TouchedAt:        w.deps.now(),
-			IsOversized:      true,
+	bufferedLen int64,
+	cursor int64,
+	rangeEnd int64,
+	maxRecordBytes int64,
+	consumed *int,
+) (lineEnd int64, leftover []byte, nextCursor int64, found bool, err error) {
+	totalLen := bufferedLen
+	if maxRecordBytes > 0 && totalLen > maxRecordBytes {
+		return 0, nil, cursor, false, ErrUnsupported
+	}
+	for cursor < rangeEnd {
+		if ctx != nil && ctx.Err() != nil {
+			return 0, nil, cursor, false, ctx.Err()
+		}
+		want := int(min(int64(ChunkReadBytes), rangeEnd-cursor))
+		chunkStart := cursor
+		chunk, eof, rerr := reader.ReadRange(ctx, cursor, want)
+		if rerr != nil {
+			return 0, nil, cursor, false, mapConfinedErr(rerr)
+		}
+		if len(chunk) == 0 && !eof {
+			return 0, nil, cursor, false, ErrChanged
+		}
+		*consumed += len(chunk)
+		if nl := bytes.IndexByte(chunk, '\n'); nl >= 0 {
+			end := chunkStart + int64(nl+1)
+			if maxRecordBytes > 0 && end-lineStart > maxRecordBytes {
+				return 0, nil, cursor, false, ErrUnsupported
+			}
+			if rerr := reader.Revalidate(ctx); rerr != nil {
+				return 0, nil, cursor, false, mapConfinedErr(rerr)
+			}
+			rem := make([]byte, len(chunk)-(nl+1))
+			copy(rem, chunk[nl+1:])
+			return end, rem, chunkStart + int64(len(chunk)), true, nil
+		}
+		totalLen += int64(len(chunk))
+		if maxRecordBytes > 0 && totalLen > maxRecordBytes {
+			return 0, nil, cursor, false, ErrUnsupported
+		}
+		cursor = chunkStart + int64(len(chunk))
+		if eof && cursor < rangeEnd {
+			return 0, nil, cursor, false, ErrChanged
 		}
 	}
-	switch scanOut.Outcome {
-	case OversizedFound:
-		pushGap(lineStart, scanOut.LineEnd, "oversized_record", adapter.UnsupportedOversized)
-		*pending = scanOut.Leftover
-		*pendingStart = scanOut.LineEnd
-		*cursor = scanOut.NextCursor
-		return false
-	case OversizedPaused:
-		res.pausedOversized = makeState()
-		return true
-	case OversizedIncompleteAtEOF:
-		res.eofOversized = makeState()
-		return true
-	default:
-		return false
-	}
+	return 0, nil, cursor, false, nil
 }
 
 func validateLiveImportTargetTx(
@@ -987,35 +741,29 @@ func validateLiveImportTargetTx(
 	fail := func(reason string) (*store.Session, *store.Job, bool, error) {
 		return nil, liveJob, false, failJobIfActiveTx(tx, job, reason)
 	}
-	if live == nil {
+	switch {
+	case live == nil:
 		return fail("session_deleted")
-	}
-	if isSessionRevoked(*live) {
+	case isSessionRevoked(*live):
 		return fail("revoked")
-	}
-	if live.SourceMissing {
+	case live.SourceMissing:
 		return fail("source_missing")
-	}
-	if live.SourceRevision != expectedRevision || live.BodyState == BodyStateSourceReplaced {
+	case live.SourceRevision != expectedRevision || live.BodyState == BodyStateSourceReplaced:
 		return fail("source_replaced")
-	}
-	if live.BodyState == BodyStateBlockedUntrusted ||
+	case live.BodyState == BodyStateBlockedUntrusted ||
 		live.BodyState == BodyStateBlockedUnapproved ||
-		live.BodyState == BodyStateBlockedScopeUnresolved {
+		live.BodyState == BodyStateBlockedScopeUnresolved:
 		return fail("read_not_allowed")
-	}
-	if live.WorkspaceResolutionKind == WorkspaceResolutionUnavailable ||
-		live.WorkspaceResolutionKind == WorkspaceResolutionAmbiguous {
+	case live.WorkspaceResolutionKind == WorkspaceResolutionUnavailable ||
+		live.WorkspaceResolutionKind == WorkspaceResolutionAmbiguous:
 		return fail("scope_unresolved")
+	default:
+		return live, liveJob, true, nil
 	}
-	return live, liveJob, true, nil
 }
 
 func isCoalesceableSessionNoise(hostKind adapter.HostKind, cls adapter.ClassifiedRecord) bool {
-	if hostKind == adapter.HostAgy && cls.SurfaceEligible {
-		return false
-	}
-	if cls.Unsupported {
+	if (hostKind == adapter.HostAgy && cls.SurfaceEligible) || cls.Unsupported {
 		return false
 	}
 	switch cls.Role {
@@ -1026,49 +774,10 @@ func isCoalesceableSessionNoise(hostKind adapter.HostKind, cls adapter.Classifie
 	}
 }
 
-func (w *ImportWorker) revalidateResumedOversized(
-	ctx context.Context,
-	scanKey string,
-	sess store.Session,
-	reader *security.ConfinedRangeReader,
-	id security.FileIdentity,
-	offset int64,
-	rangeEnd int64,
-) (*OversizedScanState, ResumedOversizedKind, error) {
-	w.mu.Lock()
-	state, fromEOF, found := w.oversized.LookupMatchingCandidate(scanKey, sess, offset, rangeEnd)
-	w.mu.Unlock()
-	if !found {
-		return nil, ResumedNone, nil
-	}
-
-	if !state.Identity.SameStamp(id) {
-		if !state.Identity.SameFile(id) || id.Size < state.NextCursor {
-			w.mu.Lock()
-			w.oversized.RemoveFrom(scanKey, fromEOF)
-			w.mu.Unlock()
-			return nil, ResumedNone, nil
-		}
-		if err := VerifyTailAnchor(ctx, reader, state); err != nil {
-			return nil, ResumedNone, err
-		}
-		state.Identity = id
-		state.TouchedAt = w.deps.now()
-		if fromEOF && state.NextCursor == rangeEnd {
-			w.mu.Lock()
-			w.oversized.SaveEOF(scanKey, state)
-			w.mu.Unlock()
-			return nil, ResumedWaitingAtEOF, nil
-		}
-	}
-	return &state, ResumedActive, nil
-}
-
 func (w *ImportWorker) markSourceReplaced(
 	ctx context.Context,
 	job store.Job,
 	sess store.Session,
-	_ SessionMetadataBlob,
 	id security.FileIdentity,
 ) error {
 	w.clearSessionCaches(sess.SourceKey)
@@ -1146,7 +855,6 @@ func (w *ImportWorker) completeSessionEmptyRange(
 	ctx context.Context,
 	job store.Job,
 	sess store.Session,
-	_ SessionMetadataBlob,
 	id security.FileIdentity,
 ) error {
 	return w.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
@@ -1154,17 +862,11 @@ func (w *ImportWorker) completeSessionEmptyRange(
 		if err != nil || !ok {
 			return err
 		}
-
-		liveMeta := decodeSessionMetadata(live.MetadataJSON)
 		liveWM, err := loadWatermarkForSession(tx.Conn(), *live)
 		if err != nil {
 			return err
 		}
-		targetSize := id.Size
-		if live.FileSize > targetSize {
-			targetSize = live.FileSize
-		}
-		if len(pendingImportRanges(*live, liveMeta, liveWM, targetSize)) > 0 {
+		if len(pendingImportRanges(liveWM, max(id.Size, live.FileSize))) > 0 {
 			return nil
 		}
 
@@ -1173,6 +875,7 @@ func (w *ImportWorker) completeSessionEmptyRange(
 			live.FileMtimeUS = identityMtimeUS(id)
 			live.UpdatedAtUS = store.ComputeSessionUpdatedAtUS(live.StartedAtUS, live.EndedAtUS, live.FileMtimeUS)
 		}
+		liveMeta := decodeSessionMetadata(live.MetadataJSON)
 		live.BodyState = BodyStateImported
 		live.Revision++
 		liveMeta.BodyStateReason = "completed"
@@ -1197,7 +900,6 @@ func (w *ImportWorker) completeSessionEmptyRange(
 
 func (w *ImportWorker) clearSessionCaches(sourceKey string) {
 	w.mu.Lock()
-	w.oversized.ClearSession(sourceKey)
 	w.piForkCache.ClearSession(sourceKey)
 	w.mu.Unlock()
 }
@@ -1221,11 +923,8 @@ func (w *ImportWorker) resolveRootDir(sess store.Session, meta SessionMetadataBl
 	return ""
 }
 
-func pendingImportRanges(_ store.Session, _ SessionMetadataBlob, wm *store.SourceWatermark, fileSize int64) []importByteRange {
-	start := int64(0)
-	if wm != nil {
-		start = wm.SourceSequence
-	}
+func pendingImportRanges(wm *store.SourceWatermark, fileSize int64) []importByteRange {
+	start := durableWatermarkEnd(wm)
 	if start >= fileSize {
 		return nil
 	}

@@ -1,6 +1,7 @@
 package search
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"sort"
@@ -84,16 +85,13 @@ func (p *ProductionSearch) SearchWithEmbedding(
 	}
 
 	resultLimit := effectiveCandidateLimit(sctx)
-	fetchLimit := resultLimit * MaxFetchMultiplier
-	if fetchLimit < MinFetchLimit {
-		fetchLimit = MinFetchLimit
-	}
-	if fetchLimit > MaxFetchLimit {
-		fetchLimit = MaxFetchLimit
-	}
+	fetchLimit := clampInt(resultLimit*MaxFetchMultiplier, MinFetchLimit, MaxFetchLimit)
 
-	objectFilter := p.buildFilter(sctx, true)
-	evidenceFilter, hasEvFilter := p.buildEvidenceFilter(sctx)
+	filter := p.buildFilter(sctx)
+	laneLimit := fetchLimit
+	if filter.IncludeEvidence && !filter.ObjectOnly && !filter.EvidenceOnly {
+		laneLimit = fetchLimit * 2
+	}
 
 	exactIDs := collectExactIdentifiers(sctx)
 	var exactRows []store.SearchDoc
@@ -102,18 +100,11 @@ func (p *ProductionSearch) SearchWithEmbedding(
 			sctx.Budget.LatencyUSRemaining = 0
 			return emptyUnknownEngineResult(sctx, projectionFrontier, authoritativeFrontier, "search_deadline_exhausted"), nil
 		}
-		rows, err := QueryStructured(rx, exactIDs, objectFilter, fetchLimit)
+		rows, err := QueryStructured(rx, exactIDs, filter, laneLimit)
 		if err != nil {
 			return nil, err
 		}
-		exactRows = append(exactRows, rows...)
-		if hasEvFilter && clk.Now().Before(deadline) {
-			evRows, err := QueryStructured(rx, exactIDs, evidenceFilter, fetchLimit)
-			if err != nil {
-				return nil, err
-			}
-			exactRows = append(exactRows, evRows...)
-		}
+		exactRows = rows
 	}
 
 	queryText := strings.TrimSpace(sctx.ProtectedQuery)
@@ -123,21 +114,13 @@ func (p *ProductionSearch) SearchWithEmbedding(
 			sctx.Budget.LatencyUSRemaining = 0
 			return emptyUnknownEngineResult(sctx, projectionFrontier, authoritativeFrontier, "fts_deadline_exhausted"), nil
 		}
-		hits, err := QueryFTS(rx, queryText, objectFilter, fetchLimit)
+		hits, err := QueryFTS(rx, queryText, filter, laneLimit)
 		if err != nil {
 			return nil, err
 		}
-		for _, h := range hits {
-			ftsRows = append(ftsRows, h.Doc)
-		}
-		if hasEvFilter && clk.Now().Before(deadline) {
-			evHits, err := QueryFTS(rx, queryText, evidenceFilter, fetchLimit)
-			if err != nil {
-				return nil, err
-			}
-			for _, h := range evHits {
-				ftsRows = append(ftsRows, h.Doc)
-			}
+		ftsRows = make([]store.SearchDoc, len(hits))
+		for i, h := range hits {
+			ftsRows[i] = h.Doc
 		}
 	}
 
@@ -145,7 +128,7 @@ func (p *ProductionSearch) SearchWithEmbedding(
 	var extraVectorRows []store.SearchDoc
 	if embeddingModel != "" && len(queryEmbedding) > 0 && clk.Now().Before(deadline) {
 		vecCtx, cancel := contextWithClockDeadline(ctx, deadline, clk)
-		hits, vecErr := rx.SearchVectors(vecCtx, embeddingModel, queryEmbedding, objectFilter.ToVectorScopeFilter(), fetchLimit)
+		hits, vecErr := rx.SearchVectors(vecCtx, embeddingModel, queryEmbedding, filter.ToVectorScopeFilter(), fetchLimit)
 		cancel()
 		if vecErr == nil && len(hits) > 0 {
 			existingDocIDs := make(map[string]struct{}, len(exactRows)+len(ftsRows))
@@ -163,13 +146,8 @@ func (p *ProductionSearch) SearchWithEmbedding(
 				}
 			}
 			if len(missingDocIDs) > 0 && clk.Now().Before(deadline) {
-				if rows, err := QueryByDocIDs(rx, missingDocIDs, objectFilter, fetchLimit); err == nil {
-					extraVectorRows = append(extraVectorRows, rows...)
-				}
-				if hasEvFilter && clk.Now().Before(deadline) {
-					if rows, err := QueryByDocIDs(rx, missingDocIDs, evidenceFilter, fetchLimit); err == nil {
-						extraVectorRows = append(extraVectorRows, rows...)
-					}
+				if rows, err := QueryByDocIDs(rx, missingDocIDs, filter, laneLimit); err == nil {
+					extraVectorRows = rows
 				}
 			}
 		}
@@ -240,7 +218,7 @@ func (p *ProductionSearch) SearchWithEmbedding(
 				degraded["retrieval_budget_exhausted"] = struct{}{}
 			}
 			if len(exp.NeighborRefs) > 0 && clk.Now().Before(deadline) {
-				if relRows, err := QueryStructured(rx, exp.NeighborRefs, objectFilter, fetchLimit); err == nil {
+				if relRows, err := QueryStructured(rx, exp.NeighborRefs, filter.WithObjectOnly(), fetchLimit); err == nil {
 					seen := make(map[string]struct{}, len(merged))
 					for _, m := range merged {
 						if cid := derefStr(m.Doc.CandidateID); cid != "" {
@@ -274,12 +252,6 @@ func (p *ProductionSearch) SearchWithEmbedding(
 	}
 	paired := make([]candWithDoc, 0, len(merged))
 	for _, m := range merged {
-		if isRowSuppressed(m.Doc, sctx.Suppression.RefHashes) || isRowExcluded(m.Doc, sctx) {
-			continue
-		}
-		if !matchesConditionLiterals(m.Doc, sctx) {
-			continue
-		}
 		if cand, ok := p.docToCandidate(m.Doc, m.Origins); ok {
 			paired = append(paired, candWithDoc{doc: m.Doc, cand: cand})
 		}
@@ -405,15 +377,14 @@ func (p *ProductionSearch) SearchWithEmbedding(
 	}, nil
 }
 
-func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) HardFilter {
+func (p *ProductionSearch) buildFilter(sctx SearchContext) HardFilter {
 	sourceRole, authority := sourceFilter(sctx.QueryFacets.SourceBoundary)
 
-	var taskID, repoID, wtID string
-	var boundRepoID, boundWtID string
-	if sctx.QueryFacets.ScopeBoundary != nil {
-		switch sctx.QueryFacets.ScopeBoundary.Kind {
+	var taskID, repoID, wtID, boundRepoID, boundWtID string
+	if sb := sctx.QueryFacets.ScopeBoundary; sb != nil {
+		switch sb.Kind {
 		case ScopeBoundaryTask:
-			taskID = sctx.QueryFacets.ScopeBoundary.TaskID.String()
+			taskID = sb.TaskID.String()
 			if sctx.RepositoryID != nil {
 				boundRepoID = sctx.RepositoryID.String()
 			}
@@ -421,9 +392,9 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 				boundWtID = sctx.WorktreeID.String()
 			}
 		case ScopeBoundaryRepository:
-			repoID = sctx.QueryFacets.ScopeBoundary.RepositoryID.String()
+			repoID = sb.RepositoryID.String()
 		case ScopeBoundaryWorktree:
-			wtID = sctx.QueryFacets.ScopeBoundary.WorktreeID.String()
+			wtID = sb.WorktreeID.String()
 			if sctx.RepositoryID != nil {
 				boundRepoID = sctx.RepositoryID.String()
 			}
@@ -440,20 +411,37 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		}
 	}
 
-	unsatisfiable := objectOnly && sctx.QueryFacets.ObjectKind == SearchEvidenceSurface
+	includeEvidence := p.IncludeRawSources && allowsRawSources(sctx)
+	var evSourceRole string
+	if includeEvidence && sctx.QueryFacets.SourceBoundary != nil {
+		switch *sctx.QueryFacets.SourceBoundary {
+		case SourceBoundaryProjectPolicy, SourceBoundaryObjectiveEvidence:
+			includeEvidence = false
+		default:
+			if _, label, ok := EvidenceSourceRole(*sctx.QueryFacets.SourceBoundary); ok {
+				evSourceRole = label
+			}
+		}
+	}
 
 	reqKind := sctx.QueryFacets.ObjectKind
+	evidenceOnly := false
+	unsatisfiable := false
 	if reqKind == SearchEvidenceSurface {
 		reqKind = ""
+		if includeEvidence {
+			evidenceOnly = true
+		} else {
+			unsatisfiable = true
+		}
 	}
+
 	var lifecycle string
 	switch sctx.QueryFacets.LifecycleBoundary {
 	case LifecycleActive:
 		lifecycle = "active"
 	case LifecycleTerminal:
 		lifecycle = "terminal"
-	case LifecycleAny:
-		lifecycle = ""
 	}
 	var captureLabel string
 	if sctx.QueryFacets.CaptureCompleteness != nil {
@@ -461,48 +449,40 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 	}
 
 	var (
-		eventAsOf       *int64
-		eventBefore     *int64
-		eventAfter      *int64
-		eventInterval   *[2]int64
-		seqAtMost       *uint64
-		seqBefore       *uint64
-		seqAfter        *uint64
-		valAsOf         *int64
-		valStartsBefore *int64
-		valStartsAfter  *int64
-		valInterval     *[2]int64
+		eventAsOf, eventBefore, eventAfter        *int64
+		eventInterval, valInterval                *[2]int64
+		seqAtMost, seqBefore, seqAfter            *uint64
+		valAsOf, valStartsBefore, valStartsAfter  *int64
 	)
 	for _, q := range sctx.QueryFacets.TemporalQualifiers {
 		switch q.Kind {
 		case QualifierEventTimeAsOf:
-			minInt64Ptr(&eventAsOf, q.AtUS)
+			updateMinPtr(&eventAsOf, q.AtUS)
 		case QualifierEventTimeBefore:
-			minInt64Ptr(&eventBefore, q.AtUS)
+			updateMinPtr(&eventBefore, q.AtUS)
 		case QualifierEventTimeAfter:
-			maxInt64Ptr(&eventAfter, q.AtUS)
+			updateMaxPtr(&eventAfter, q.AtUS)
 		case QualifierEventTimeInterval:
 			if !intersectInterval(&eventInterval, q.StartUS, q.EndUS) {
 				unsatisfiable = true
 			}
 		case QualifierSourceSeqAtMost:
-			minUint64Ptr(&seqAtMost, q.Sequence)
+			updateMinPtr(&seqAtMost, q.Sequence)
 		case QualifierSourceSeqBefore:
-			minUint64Ptr(&seqBefore, q.Sequence)
+			updateMinPtr(&seqBefore, q.Sequence)
 		case QualifierSourceSeqAfter:
-			maxUint64Ptr(&seqAfter, q.Sequence)
+			updateMaxPtr(&seqAfter, q.Sequence)
 		case QualifierValidityAsOf:
 			v := q.AtUS
 			valAsOf = &v
 		case QualifierValidityStartsBefore:
-			minInt64Ptr(&valStartsBefore, q.AtUS)
+			updateMinPtr(&valStartsBefore, q.AtUS)
 		case QualifierValidityStartsAfter:
-			maxInt64Ptr(&valStartsAfter, q.AtUS)
+			updateMaxPtr(&valStartsAfter, q.AtUS)
 		case QualifierValidityInterval:
 			if !intersectInterval(&valInterval, q.StartUS, q.EndUS) {
 				unsatisfiable = true
 			}
-		case QualifierOrderBy:
 		}
 	}
 	currentOnly := requiresCurrentObjects(sctx)
@@ -524,13 +504,16 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		BoundWorktreeID:            boundWtID,
 		InheritedGlobalConstraints: p.InheritedGlobalConstraints,
 		SourceRole:                 sourceRole,
+		EvidenceSourceRole:         evSourceRole,
 		CaptureCompleteness:        captureLabel,
 		Authority:                  authority,
 		Lifecycle:                  lifecycle,
-		ObjectOnly:                 objectOnly,
+		ObjectOnly:                 !includeEvidence,
+		EvidenceOnly:               evidenceOnly,
+		IncludeEvidence:            includeEvidence,
 		GlobalOnly:                 p.GlobalOnly,
 		CurrentOnly:                currentOnly,
-		ExcludeOpenWorkEpisodes:    objectOnly,
+		ExcludeOpenWorkEpisodes:    true,
 		SuppressedHashes:           sctx.Suppression.RefHashes,
 		SuppressedRefs:             sctx.Suppression.RefHashes,
 		ExcludeSuppressedDB:        true,
@@ -546,32 +529,6 @@ func (p *ProductionSearch) buildFilter(sctx SearchContext, objectOnly bool) Hard
 		ValidityStartsAfter:        valStartsAfter,
 		ValidityInterval:           valInterval,
 	}
-}
-
-func (p *ProductionSearch) buildEvidenceFilter(sctx SearchContext) (HardFilter, bool) {
-	if !p.IncludeRawSources || !allowsRawSources(sctx) {
-		return HardFilter{}, false
-	}
-	if sctx.QueryFacets.SourceBoundary != nil {
-		switch *sctx.QueryFacets.SourceBoundary {
-		case SourceBoundaryProjectPolicy, SourceBoundaryObjectiveEvidence:
-			return HardFilter{}, false
-		}
-	}
-	f := p.buildFilter(sctx, false)
-	f.CurrentOnly = false
-	f.Lifecycle = ""
-	f.Authority = ""
-	f.RequestedObjectKind = ""
-	f.ExcludeOpenWorkEpisodes = false
-	f.EvidenceOnly = true
-	f.SourceRole = ""
-	if sctx.QueryFacets.SourceBoundary != nil {
-		if _, label, ok := EvidenceSourceRole(*sctx.QueryFacets.SourceBoundary); ok {
-			f.SourceRole = label
-		}
-	}
-	return f, true
 }
 
 func (p *ProductionSearch) docToCandidate(doc store.SearchDoc, origins map[string]struct{}) (SearchCandidate, bool) {
@@ -745,28 +702,14 @@ func hasExplicitSourceTarget(sctx SearchContext) bool {
 	return false
 }
 
-func minInt64Ptr(dst **int64, val int64) {
+func updateMinPtr[T cmp.Ordered](dst **T, val T) {
 	if *dst == nil || val < **dst {
 		v := val
 		*dst = &v
 	}
 }
 
-func maxInt64Ptr(dst **int64, val int64) {
-	if *dst == nil || val > **dst {
-		v := val
-		*dst = &v
-	}
-}
-
-func minUint64Ptr(dst **uint64, val uint64) {
-	if *dst == nil || val < **dst {
-		v := val
-		*dst = &v
-	}
-}
-
-func maxUint64Ptr(dst **uint64, val uint64) {
+func updateMaxPtr[T cmp.Ordered](dst **T, val T) {
 	if *dst == nil || val > **dst {
 		v := val
 		*dst = &v
@@ -1005,61 +948,6 @@ func sourceFilter(boundary *SourceBoundary) (sourceRole string, authority string
 	default:
 		return "", ""
 	}
-}
-
-func isRowSuppressed(doc store.SearchDoc, suppressed map[string]struct{}) bool {
-	if len(suppressed) == 0 {
-		return false
-	}
-	if cid := derefStr(doc.CandidateID); cid != "" {
-		if _, ok := suppressed[cid]; ok {
-			return true
-		}
-	}
-	if ref := derefStr(doc.SourceRef); ref != "" {
-		if _, ok := suppressed[ref]; ok {
-			return true
-		}
-	}
-	if h := derefStr(doc.SuppressionRefHash); h != "" {
-		if _, ok := suppressed[h]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-func isRowExcluded(doc store.SearchDoc, sctx SearchContext) bool {
-	if len(sctx.QueryFacets.ExplicitExclusions) == 0 {
-		return false
-	}
-	lowerText := strings.ToLower(doc.Text)
-	cid := derefStr(doc.CandidateID)
-	ref := derefStr(doc.SourceRef)
-	for _, ex := range sctx.QueryFacets.ExplicitExclusions {
-		if ex == "" {
-			continue
-		}
-		if cid == ex || ref == ex || strings.Contains(lowerText, strings.ToLower(ex)) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchesConditionLiterals(doc store.SearchDoc, sctx SearchContext) bool {
-	if len(sctx.QueryFacets.ConditionLiterals) == 0 {
-		return true
-	}
-	for _, lit := range sctx.QueryFacets.ConditionLiterals {
-		if lit == "" {
-			continue
-		}
-		if !strings.Contains(doc.Text, lit) {
-			return false
-		}
-	}
-	return true
 }
 
 func emptyUnknownEngineResult(sctx SearchContext, projFrontier, authFrontier int64, reasons ...string) *EngineResult {

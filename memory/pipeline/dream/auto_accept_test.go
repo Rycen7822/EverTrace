@@ -231,7 +231,6 @@ func TestAutoAccept_10CaseNegativeMatrix(t *testing.T) {
 		}
 	}
 
-	snap := h.loadSnap()
 	nowUS := h.clk.NowUS()
 	validLease, expiredLease := nowUS+60_000_000, nowUS-1
 	pValid := seedNeg(model.AtomKindClaim, model.EpistemicUnverified, repoScope,
@@ -239,28 +238,30 @@ func TestAutoAccept_10CaseNegativeMatrix(t *testing.T) {
 	disabledCfg := h.cfg.Dreaming
 	disabledCfg.DeepAutoAcceptDescriptive = false
 
-	for _, tc := range []struct {
-		name  string
-		prop  model.RevisionProposal
-		lease int64
-		cfg   config.DreamingConfig
-	}{
-		{"Direct_Global", pCase3, validLease, h.cfg.Dreaming},
-		{"Direct_Task", pCase4, validLease, h.cfg.Dreaming},
-		{"Direct_User", pCase9User, validLease, h.cfg.Dreaming},
-		{"Case10c_ExpiredLease", pValid, expiredLease, h.cfg.Dreaming},
-		{"Case10d_ConfigDisabled", pValid, validLease, disabledCfg},
-	} {
-		var acc []model.Atom
-		l := tc.lease
-		ctxObj := &cleanupApplyCtx{
-			Snap: snap, Job: store.Job{JobID: model.NewJobID().String(), LeaseUntilUS: &l},
-			Dreaming: tc.cfg, RepoID: h.repoID, OccurredAtUS: nowUS,
+	h.withRepoDB(func(db *repoDB) {
+		for _, tc := range []struct {
+			name  string
+			prop  model.RevisionProposal
+			lease int64
+			cfg   config.DreamingConfig
+		}{
+			{"Direct_Global", pCase3, validLease, h.cfg.Dreaming},
+			{"Direct_Task", pCase4, validLease, h.cfg.Dreaming},
+			{"Direct_User", pCase9User, validLease, h.cfg.Dreaming},
+			{"Case10c_ExpiredLease", pValid, expiredLease, h.cfg.Dreaming},
+			{"Case10d_ConfigDisabled", pValid, validLease, disabledCfg},
+		} {
+			var acc []model.Atom
+			l := tc.lease
+			ctxObj := &cleanupApplyCtx{
+				DB: db, Job: store.Job{JobID: model.NewJobID().String(), LeaseUntilUS: &l},
+				Dreaming: tc.cfg, RepoID: h.repoID, OccurredAtUS: nowUS,
+			}
+			if _, ok := tryAutoAcceptDescriptive(ctxObj, tc.prop, &acc); ok {
+				t.Errorf("%s: tryAutoAcceptDescriptive must return false", tc.name)
+			}
 		}
-		if _, ok := tryAutoAcceptDescriptive(ctxObj, tc.prop, &acc); ok {
-			t.Errorf("%s: tryAutoAcceptDescriptive must return false", tc.name)
-		}
-	}
+	})
 
 	t.Run("Case10a_TombstonedAndSuppressed", func(t *testing.T) {
 		ht := newDreamHarness(t)
@@ -435,15 +436,16 @@ func TestSelectedDirectRefs_FullScanSuppressionPastIndex4(t *testing.T) {
 		}
 	}
 
-	snap := h.loadSnap()
-	if !DigestHasSuppressedDirectRef(snap, dTailSuppressed) || DigestHasSuppressedDirectRef(snap, dClean) {
-		t.Fatalf("DigestHasSuppressedDirectRef mismatch for tail suppressed / clean digests")
-	}
 	refsWithRev := []string{o0.ObsID.String(), o1.ObsID.String(), o2.ObsID.String(), o3.ObsID.String(), doomedAtom.RevisionID.String()}
 	slices.Sort(refsWithRev)
 	dRevTail := h.seedDigest(h.repoID, "Digest referencing tombstoned revision", "checked rev",
 		refsWithRev, t0+2500, model.DigestStatusLLMEnriched)
-	if !DigestHasSuppressedDirectRef(snap, dRevTail) {
-		t.Fatalf("DigestHasSuppressedDirectRef MUST catch tombstoned RevisionID anywhere in SelectedDirectRefs")
-	}
+	h.withRepoDB(func(db *repoDB) {
+		if !DigestHasSuppressedDirectRef(db, dTailSuppressed) || DigestHasSuppressedDirectRef(db, dClean) {
+			t.Fatalf("DigestHasSuppressedDirectRef mismatch for tail suppressed / clean digests")
+		}
+		if !DigestHasSuppressedDirectRef(db, dRevTail) {
+			t.Fatalf("DigestHasSuppressedDirectRef MUST catch tombstoned RevisionID anywhere in SelectedDirectRefs")
+		}
+	})
 }

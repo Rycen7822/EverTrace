@@ -3,7 +3,6 @@ package repo
 import (
 	"context"
 	"errors"
-	"strings"
 
 	"evertrace/core/model"
 )
@@ -11,28 +10,17 @@ import (
 const (
 	GitProbeSchemaVersion uint32 = 1
 
-	RemoteFingerprintPrefix = "s11-remote-fp-v1:"
-
-	remoteFingerprintTag = "s11_remote_fingerprint_v1"
-	trackedDiffDigestTag = "worktree_tracked_diff_v1"
-	indexDigestTag       = "worktree_index_v1"
-	untrackedDigestTag   = "worktree_untracked_manifest_v1"
-
 	maxLocatorBytes = 4096
-	maxRefBytes     = 256
-	maxDigestHex    = 64
 )
 
 type TrustState = model.TrustState
 
 var (
-	ErrInvalidInput         = errors.New("repo: invalid input")
-	ErrHeadChanged          = errors.New("repo: HEAD changed during git probe")
-	ErrInvalidEvidence      = errors.New("repo: probe evidence is invalid for resolution")
-	ErrDomainValidation     = errors.New("repo: domain validation failed")
-	ErrStoreCorrupt         = errors.New("repo: store scope metadata is corrupt")
-	ErrInvalidRemoteLocator = errors.New("repo: remote locator is invalid or contains credentials")
-	ErrProbeUnavailable     = errors.New("repo: git probe unavailable")
+	ErrInvalidInput     = errors.New("repo: invalid input")
+	ErrInvalidEvidence  = errors.New("repo: probe evidence is invalid for resolution")
+	ErrDomainValidation = errors.New("repo: domain validation failed")
+	ErrStoreCorrupt     = errors.New("repo: store scope metadata is corrupt")
+	ErrProbeUnavailable = errors.New("repo: git probe unavailable")
 )
 
 type ProbeUnavailableError struct {
@@ -95,13 +83,6 @@ func (d HostTrustDecision) PermitsContentProbe() bool {
 	return d == HostTrustTrusted
 }
 
-type UntrackedCaptureScope string
-
-const (
-	UntrackedStandard           UntrackedCaptureScope = "standard"
-	UntrackedStandardAndIgnored UntrackedCaptureScope = "standard_and_ignored"
-)
-
 type WorktreeKind string
 
 const (
@@ -123,46 +104,6 @@ func (l WorktreeLifecycle) IsTerminal() bool {
 	return l == LifecycleRemoved || l == LifecyclePruned
 }
 
-type GitRegistrationState string
-
-const (
-	RegistrationRegistered GitRegistrationState = "registered"
-	RegistrationLocked     GitRegistrationState = "locked"
-	RegistrationPrunable   GitRegistrationState = "prunable"
-	RegistrationAbsent     GitRegistrationState = "absent"
-	RegistrationUnknown    GitRegistrationState = "unknown"
-)
-
-type GitOperation string
-
-const (
-	GitOpNone       GitOperation = "none"
-	GitOpMerge      GitOperation = "merge"
-	GitOpRebase     GitOperation = "rebase"
-	GitOpCherryPick GitOperation = "cherry_pick"
-	GitOpRevert     GitOperation = "revert"
-	GitOpBisect     GitOperation = "bisect"
-	GitOpOther      GitOperation = "other"
-)
-
-type SnapshotCaptureStatus string
-
-const (
-	SnapshotComplete    SnapshotCaptureStatus = "complete"
-	SnapshotPartial     SnapshotCaptureStatus = "partial"
-	SnapshotUnavailable SnapshotCaptureStatus = "unavailable"
-)
-
-type SnapshotField string
-
-const (
-	FieldHeadOid                 SnapshotField = "head_oid"
-	FieldBranchRef               SnapshotField = "branch_ref"
-	FieldTrackedDiffDigest       SnapshotField = "tracked_diff_digest"
-	FieldIndexDigest             SnapshotField = "index_digest"
-	FieldUntrackedManifestDigest SnapshotField = "untracked_manifest_digest"
-)
-
 type FilesystemIdentity struct {
 	Device uint64 `json:"device"`
 	Inode  uint64 `json:"inode"`
@@ -172,27 +113,7 @@ type PathObservation struct {
 	Path              string   `json:"path"`
 	FirstObservedAtUs int64    `json:"first_observed_at_us"`
 	LastObservedAtUs  int64    `json:"last_observed_at_us"`
-	EvidenceRefs      []string `json:"evidence_refs"`
-}
-
-func (p PathObservation) Validate() error {
-	if err := validLocator(p.Path); err != nil {
-		return err
-	}
-	if p.FirstObservedAtUs < 0 || p.LastObservedAtUs < p.FirstObservedAtUs || len(p.EvidenceRefs) == 0 {
-		return ErrDomainValidation
-	}
-	for _, ref := range p.EvidenceRefs {
-		if err := validRef(ref); err != nil {
-			return err
-		}
-	}
-	return requireUniqueStrings(p.EvidenceRefs)
-}
-
-type SnapshotOmission struct {
-	Field  SnapshotField          `json:"field"`
-	Reason ProbeUnavailableReason `json:"reason"`
+	EvidenceRefs      []string `json:"evidence_refs,omitempty"`
 }
 
 type RepositoryCapabilityState struct {
@@ -204,51 +125,15 @@ type RepositoryInstance struct {
 	RepositoryRevision   uint32                     `json:"repository_revision"`
 	PredecessorRevision  *uint32                    `json:"predecessor_revision,omitempty"`
 	CurrentPath          string                     `json:"current_path"`
-	PathHistory          []PathObservation          `json:"path_history"`
+	PathHistory          []PathObservation          `json:"path_history,omitempty"`
 	GitCommonDirPath     string                     `json:"git_common_dir_path,omitempty"`
 	CommonDirFilesystem  *FilesystemIdentity        `json:"common_dir_filesystem,omitempty"`
 	ObjectFormat         GitObjectFormat            `json:"object_format,omitempty"`
-	RemoteFingerprints   []string                   `json:"remote_fingerprints"`
 	DerivedFrom          *model.RepositoryID        `json:"derived_from,omitempty"`
-	IdentityEvidenceRefs []string                   `json:"identity_evidence_refs"`
+	IdentityEvidenceRefs []string                   `json:"identity_evidence_refs,omitempty"`
 	RecordedAtUs         int64                      `json:"recorded_at_us"`
 	UserDisabled         bool                       `json:"user_disabled,omitempty"`
 	CapabilityState      *RepositoryCapabilityState `json:"capability_state,omitempty"`
-}
-
-func (r RepositoryInstance) Validate() error {
-	if !validRevisionChain(r.RepositoryRevision, r.PredecessorRevision) ||
-		(r.DerivedFrom != nil && *r.DerivedFrom == r.RepositoryID) ||
-		r.RecordedAtUs < 0 ||
-		r.RepositoryID.Validate() != nil {
-		return ErrDomainValidation
-	}
-	if err := validLocator(r.CurrentPath); err != nil {
-		return err
-	}
-	if err := validPathHistory(r.PathHistory, r.CurrentPath); err != nil {
-		return err
-	}
-	if r.GitCommonDirPath == "" || r.CommonDirFilesystem == nil || !r.ObjectFormat.Valid() || len(r.IdentityEvidenceRefs) == 0 {
-		return ErrDomainValidation
-	}
-	if err := validLocator(r.GitCommonDirPath); err != nil {
-		return err
-	}
-	for _, fp := range r.RemoteFingerprints {
-		if !ValidRemoteFingerprint(fp) {
-			return ErrDomainValidation
-		}
-	}
-	if err := requireUniqueStrings(r.RemoteFingerprints); err != nil {
-		return err
-	}
-	for _, ref := range r.IdentityEvidenceRefs {
-		if err := validRef(ref); err != nil {
-			return err
-		}
-	}
-	return requireUniqueStrings(r.IdentityEvidenceRefs)
 }
 
 type WorktreeInstance struct {
@@ -259,142 +144,31 @@ type WorktreeInstance struct {
 	Kind                            WorktreeKind              `json:"kind"`
 	Lifecycle                       WorktreeLifecycle         `json:"lifecycle"`
 	CurrentPath                     *string                   `json:"current_path,omitempty"`
-	PathHistory                     []PathObservation         `json:"path_history"`
-	GitAdminPathHistory             []PathObservation         `json:"git_admin_path_history"`
-	GitRegistrationState            GitRegistrationState      `json:"git_registration_state"`
+	GitDir                          string                    `json:"git_dir,omitempty"`
+	HeadOid                         *string                   `json:"head_oid,omitempty"`
+	PathHistory                     []PathObservation         `json:"path_history,omitempty"`
+	GitAdminPathHistory             []PathObservation         `json:"git_admin_path_history,omitempty"`
 	CurrentSnapshotID               *model.WorktreeSnapshotID `json:"current_snapshot_id,omitempty"`
-	CreatedEventRef                 string                    `json:"created_event_ref"`
+	CreatedEventRef                 string                    `json:"created_event_ref,omitempty"`
 	TerminalEventRef                *string                   `json:"terminal_event_ref,omitempty"`
 	RecreatedFromWorktreeInstanceID *model.WorktreeID         `json:"recreated_from_worktree_instance_id,omitempty"`
 	RecordedAtUs                    int64                     `json:"recorded_at_us"`
 }
 
-func (w WorktreeInstance) Validate() error {
-	if !validRevisionChain(w.WorktreeRevision, w.PredecessorRevision) ||
-		(w.RecreatedFromWorktreeInstanceID != nil && *w.RecreatedFromWorktreeInstanceID == w.WorktreeInstanceID) ||
-		w.RecordedAtUs < 0 ||
-		w.WorktreeInstanceID.Validate() != nil ||
-		w.RepositoryInstanceID.Validate() != nil {
-		return ErrDomainValidation
+func (w WorktreeInstance) ActiveGitDir() string {
+	if w.GitDir != "" {
+		return w.GitDir
 	}
-	if len(w.PathHistory) == 0 || len(w.GitAdminPathHistory) == 0 {
-		return ErrDomainValidation
+	if len(w.GitAdminPathHistory) > 0 {
+		return w.GitAdminPathHistory[len(w.GitAdminPathHistory)-1].Path
 	}
-	for _, obs := range w.PathHistory {
-		if err := obs.Validate(); err != nil {
-			return err
-		}
-	}
-	for _, obs := range w.GitAdminPathHistory {
-		if err := obs.Validate(); err != nil {
-			return err
-		}
-	}
-	if err := validRef(w.CreatedEventRef); err != nil {
-		return err
-	}
-	if w.TerminalEventRef != nil {
-		if err := validRef(*w.TerminalEventRef); err != nil {
-			return err
-		}
-	}
-	switch w.Lifecycle {
-	case LifecycleActive, LifecycleMissing:
-		if w.CurrentPath == nil || validLocator(*w.CurrentPath) != nil || w.TerminalEventRef != nil {
-			return ErrDomainValidation
-		}
-		if w.PathHistory[len(w.PathHistory)-1].Path != *w.CurrentPath {
-			return ErrDomainValidation
-		}
-	case LifecycleRemoved, LifecyclePruned:
-		if w.TerminalEventRef == nil || w.CurrentPath != nil {
-			return ErrDomainValidation
-		}
-	case LifecycleArchived:
-		if w.CurrentPath == nil || validLocator(*w.CurrentPath) != nil {
-			return ErrDomainValidation
-		}
-	default:
-		return ErrDomainValidation
-	}
-	return nil
+	return ""
 }
 
 type WorktreeSnapshot struct {
-	WorktreeSnapshotID      model.WorktreeSnapshotID `json:"worktree_snapshot_id"`
-	WorktreeInstanceID      model.WorktreeID         `json:"worktree_instance_id"`
-	HeadOid                 *string                  `json:"head_oid,omitempty"`
-	BranchRef               *string                  `json:"branch_ref,omitempty"`
-	DetachedHead            bool                     `json:"detached_head"`
-	TrackedDiffDigest       *string                  `json:"tracked_diff_digest,omitempty"`
-	IndexDigest             *string                  `json:"index_digest,omitempty"`
-	UntrackedManifestDigest *string                  `json:"untracked_manifest_digest,omitempty"`
-	GitOperation            GitOperation             `json:"git_operation"`
-	CapturedAtUs            int64                    `json:"captured_at_us"`
-	EvidenceRefs            []string                 `json:"evidence_refs"`
-	CaptureStatus           SnapshotCaptureStatus    `json:"capture_status"`
-	OmissionReasons         []SnapshotOmission       `json:"omission_reasons"`
-}
-
-func (s WorktreeSnapshot) Validate() error {
-	if s.CapturedAtUs < 0 || s.WorktreeSnapshotID.Validate() != nil || s.WorktreeInstanceID.Validate() != nil {
-		return ErrDomainValidation
-	}
-	if s.HeadOid != nil {
-		if _, err := ParseGitOid(*s.HeadOid); err != nil {
-			return ErrDomainValidation
-		}
-	}
-	if s.BranchRef != nil {
-		if !strings.HasPrefix(*s.BranchRef, "refs/") || validRef(*s.BranchRef) != nil {
-			return ErrDomainValidation
-		}
-	}
-	if s.DetachedHead != (s.HeadOid != nil && s.BranchRef == nil) {
-		return ErrDomainValidation
-	}
-	for _, digest := range []*string{s.TrackedDiffDigest, s.IndexDigest, s.UntrackedManifestDigest} {
-		if digest != nil && !isLowerHex64(*digest) {
-			return ErrDomainValidation
-		}
-	}
-	if len(s.EvidenceRefs) == 0 {
-		return ErrDomainValidation
-	}
-	for _, ref := range s.EvidenceRefs {
-		if err := validRef(ref); err != nil {
-			return err
-		}
-	}
-	if err := requireUniqueStrings(s.EvidenceRefs); err != nil {
-		return err
-	}
-	seenFields := make(map[SnapshotField]struct{}, len(s.OmissionReasons))
-	for _, om := range s.OmissionReasons {
-		if _, dup := seenFields[om.Field]; dup {
-			return ErrDomainValidation
-		}
-		seenFields[om.Field] = struct{}{}
-	}
-	switch s.CaptureStatus {
-	case SnapshotComplete:
-		if len(s.OmissionReasons) > 0 {
-			return ErrDomainValidation
-		}
-	case SnapshotPartial:
-		if len(s.OmissionReasons) == 0 {
-			return ErrDomainValidation
-		}
-	case SnapshotUnavailable:
-		if len(s.OmissionReasons) == 0 ||
-			s.HeadOid != nil || s.BranchRef != nil ||
-			s.TrackedDiffDigest != nil || s.IndexDigest != nil || s.UntrackedManifestDigest != nil {
-			return ErrDomainValidation
-		}
-	default:
-		return ErrDomainValidation
-	}
-	return nil
+	WorktreeSnapshotID model.WorktreeSnapshotID `json:"worktree_snapshot_id"`
+	WorktreeInstanceID model.WorktreeID         `json:"worktree_instance_id"`
+	HeadOid            *string                  `json:"head_oid,omitempty"`
 }
 
 type RepositoryCurrentView struct {
@@ -412,128 +186,6 @@ func NewRepositoryCurrentView() *RepositoryCurrentView {
 	}
 }
 
-func (v *RepositoryCurrentView) KnownAdminPaths() []string {
-	if v == nil {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	var out []string
-	for _, wt := range v.Worktrees {
-		if wt.Lifecycle.IsTerminal() || len(wt.GitAdminPathHistory) == 0 {
-			continue
-		}
-		p := wt.GitAdminPathHistory[len(wt.GitAdminPathHistory)-1].Path
-		if _, dup := seen[p]; !dup {
-			seen[p] = struct{}{}
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
-func (v *RepositoryCurrentView) KnownHeadOids() []GitOid {
-	if v == nil {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	var out []GitOid
-	for _, snap := range v.Snapshots {
-		if snap.HeadOid == nil {
-			continue
-		}
-		oid, err := ParseGitOid(*snap.HeadOid)
-		if err != nil {
-			continue
-		}
-		if _, dup := seen[oid.String()]; !dup {
-			seen[oid.String()] = struct{}{}
-			out = append(out, oid)
-		}
-	}
-	return out
-}
-
 type GitProbe interface {
 	LocateWorkspace(ctx context.Context, cwd string) (WorkspaceGitLocation, error)
-}
-
-func validRevisionChain(revision uint32, predecessor *uint32) bool {
-	if revision == 0 {
-		return false
-	}
-	if revision == 1 {
-		return predecessor == nil
-	}
-	return predecessor != nil && *predecessor == revision-1
-}
-
-func validLocator(value string) error {
-	if value == "" || len(value) > maxLocatorBytes || value[0] != '/' || hasASCIIControlOrNUL(value) {
-		return ErrDomainValidation
-	}
-	return nil
-}
-
-func validRef(value string) error {
-	if value == "" || len(value) > maxRefBytes || hasASCIIControlOrNUL(value) {
-		return ErrDomainValidation
-	}
-	return nil
-}
-
-func hasASCIIControlOrNUL(s string) bool {
-	for i := 0; i < len(s); i++ {
-		b := s[i]
-		if b < 0x20 || b == 0x7f {
-			return true
-		}
-	}
-	return false
-}
-
-func isLowerHex64(s string) bool {
-	if len(s) != maxDigestHex {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
-func validPathHistory(history []PathObservation, current string) error {
-	if len(history) == 0 {
-		return ErrDomainValidation
-	}
-	var prevFirst int64 = -1
-	for _, obs := range history {
-		if err := obs.Validate(); err != nil {
-			return err
-		}
-		if prevFirst >= 0 && obs.FirstObservedAtUs < prevFirst {
-			return ErrDomainValidation
-		}
-		prevFirst = obs.FirstObservedAtUs
-	}
-	if history[len(history)-1].Path != current {
-		return ErrDomainValidation
-	}
-	return nil
-}
-
-func requireUniqueStrings(values []string) error {
-	if len(values) <= 1 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(values))
-	for _, v := range values {
-		if _, dup := seen[v]; dup {
-			return ErrDomainValidation
-		}
-		seen[v] = struct{}{}
-	}
-	return nil
 }

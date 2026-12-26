@@ -14,6 +14,7 @@ import (
 	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
+	"evertrace/memory/pipeline/pipetest"
 	"evertrace/memory/pipeline/synthesis"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
@@ -32,14 +33,7 @@ func (k repoBlockKind) String() string {
 }
 
 func seedRepoRow(t *testing.T, tx *store.Tx, repoID model.RepositoryID, disabled, revoked bool, nowUS int64) {
-	t.Helper()
-	if err := tx.UpsertRepository(store.Repository{
-		RepositoryID: repoID.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
-		CommonDirDev: 1, CommonDirIno: 100, CurrentPath: "/tmp/repo/" + repoID.String(),
-		UserDisabled: disabled, TrustRevoked: revoked, RecordedAtUS: nowUS, PayloadJSON: `{}`,
-	}); err != nil {
-		t.Fatalf("upsert repository: %v", err)
-	}
+	pipetest.SeedRepoTx(t, tx, repoID, "/tmp/repo/"+repoID.String(), 100, disabled, revoked, nowUS)
 }
 
 func applyRepoBlockTx(t *testing.T, tx *store.Tx, repoID model.RepositoryID, kind repoBlockKind, nowUS int64) {
@@ -51,29 +45,11 @@ func applyRepoBlockTx(t *testing.T, tx *store.Tx, repoID model.RepositoryID, kin
 		seedRepoRow(t, tx, repoID, false, true, nowUS)
 	case blockPurged:
 		seedRepoRow(t, tx, repoID, false, false, nowUS)
-		jobID := model.NewJobID().String()
-		if err := sqlite.Exec(tx.Conn(), `
-			INSERT OR REPLACE INTO scope_purges (
-				repository_id, repository_revision, stage, confirmation_frontier,
-				deletion_generation, next_ordinal, purge_job_id, terminal_audit_ref,
-				recorded_at_us, updated_seq, payload_json
-			) VALUES (?, 1, 'purged', 1, ?, 0, ?, ?, ?, ?, '{}')`,
-			repoID.String(), tx.Seq()+1000, jobID, jobID, nowUS, tx.Seq(),
-		); err != nil {
-			t.Fatalf("insert scope_purges: %v", err)
-		}
+		pipetest.SeedScopePurgeTx(t, tx, repoID, tx.Seq()+1000, nowUS)
 	}
 }
 
-func seedWorktreeRow(t *testing.T, tx *store.Tx, wtID model.WorktreeID, repoID model.RepositoryID, nowUS int64) {
-	t.Helper()
-	if err := tx.UpsertWorktree(store.Worktree{
-		WorktreeID: wtID.String(), WorktreeRevision: 1, IsCurrent: true,
-		RepositoryID: repoID.String(), Kind: "main", Lifecycle: "active", RecordedAtUS: nowUS, PayloadJSON: `{}`,
-	}); err != nil {
-		t.Fatalf("upsert worktree: %v", err)
-	}
-}
+var seedWorktreeRow = pipetest.SeedWorktreeTx
 
 func seedRichObsTx(
 	t *testing.T, tx *store.Tx, sess, inst, prompt string,

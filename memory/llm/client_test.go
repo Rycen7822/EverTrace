@@ -836,7 +836,7 @@ func TestSemanticClientAllRemainingMethodsRoundTrip(t *testing.T) {
 		case 3:
 			content = `{"ops":[{"draft_idx":0,"action":"add","target_id":null,"merged_value":null,"reason":"distinct"}]}`
 		case 4:
-			content = `{"ops":[{"action":"skip","target_id":"proc:1","supporting_digests":["sdig:1"],"supporting_refs":[],"procedure":null,"patch_ops":[],"reason":"covered"}]}`
+			content = `{"ops":[{"action":"skip","target_id":"proc:1","supporting_digests":["sdig:1"],"supporting_refs":[],"procedure":null,"reason":"covered"}]}`
 		case 5:
 			content = `{"decisions":[{"action":"keep","proposal_id":"prop:1","auto_accept_recommended":true}]}`
 		case 6:

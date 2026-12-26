@@ -35,32 +35,20 @@ func CombineTrust(left, right model.TrustEvidence) model.TrustEvidence {
 	if canonPath == "" {
 		canonPath = right.CanonicalRepositoryPath
 	}
-	if left.State == model.TrustUntrusted || right.State == model.TrustUntrusted {
-		var refs []string
-		if left.State == model.TrustUntrusted {
-			refs = append(refs, left.EvidenceRefs...)
-		}
-		if right.State == model.TrustUntrusted {
-			refs = append(refs, right.EvidenceRefs...)
-		}
-		return model.TrustEvidence{
-			State:                   model.TrustUntrusted,
-			CanonicalRepositoryPath: canonPath,
-			EvidenceRefs:            refs,
-		}
-	}
-	if left.State == model.TrustTrusted || right.State == model.TrustTrusted {
-		var refs []string
-		if left.State == model.TrustTrusted {
-			refs = append(refs, left.EvidenceRefs...)
-		}
-		if right.State == model.TrustTrusted {
-			refs = append(refs, right.EvidenceRefs...)
-		}
-		return model.TrustEvidence{
-			State:                   model.TrustTrusted,
-			CanonicalRepositoryPath: canonPath,
-			EvidenceRefs:            refs,
+	for _, priority := range []model.TrustState{model.TrustUntrusted, model.TrustTrusted} {
+		if left.State == priority || right.State == priority {
+			var refs []string
+			if left.State == priority {
+				refs = append(refs, left.EvidenceRefs...)
+			}
+			if right.State == priority {
+				refs = append(refs, right.EvidenceRefs...)
+			}
+			return model.TrustEvidence{
+				State:                   priority,
+				CanonicalRepositoryPath: canonPath,
+				EvidenceRefs:            refs,
+			}
 		}
 	}
 	refs := make([]string, 0, len(left.EvidenceRefs)+len(right.EvidenceRefs))
@@ -77,91 +65,39 @@ func unknownTrustEvidence() model.TrustEvidence {
 	return model.TrustEvidence{State: model.TrustUnknown}
 }
 
-type StampCache[K comparable, S any, V any] struct {
-	mu      sync.Mutex
-	maxSize int
-	equal   func(a, b S) bool
-	entries map[K]stampCacheEntry[S, V]
-}
-
-type stampCacheEntry[S any, V any] struct {
-	stamp S
-	value V
-}
-
-func NewStampCache[K comparable, S any, V any](maxSize int, equal func(a, b S) bool) *StampCache[K, S, V] {
-	if maxSize <= 0 {
-		maxSize = maxTrustCacheEntries
-	}
-	return &StampCache[K, S, V]{
-		maxSize: maxSize,
-		equal:   equal,
-		entries: make(map[K]stampCacheEntry[S, V], maxSize),
-	}
-}
-
-func (c *StampCache[K, S, V]) GetIfFresh(key K, stamp S) (V, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	ent, ok := c.entries[key]
-	if !ok || !c.equal(ent.stamp, stamp) {
-		var zero V
-		return zero, false
-	}
-	return ent.value, true
-}
-
-func (c *StampCache[K, S, V]) Insert(key K, stamp S, value V) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxSize {
-		clear(c.entries)
-	}
-	c.entries[key] = stampCacheEntry[S, V]{stamp: stamp, value: value}
-}
-
-func (c *StampCache[K, S, V]) Evict(key K) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	delete(c.entries, key)
-}
-
-func (c *StampCache[K, S, V]) Clear() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	clear(c.entries)
-}
-
 type trustFileCacheKey struct {
 	root string
 	name string
 }
 
 type trustFileStamp struct {
-	rootDev   uint64
-	rootIno   uint64
-	rootMode  uint32
-	fileDev   uint64
-	fileIno   uint64
-	fileSize  int64
-	mtimeSec  int64
-	mtimeNsec int64
-	fileMode  uint32
-	fileUID   uint32
+	rootDev  uint64
+	rootIno  uint64
+	rootMode uint32
+	file     security.FileIdentity
 }
 
 type cachedTrustFile struct {
+	stamp    trustFileStamp
 	bytes    []byte
 	identity security.FileIdentity
 }
 
-var globalTrustFileCache = NewStampCache[trustFileCacheKey, trustFileStamp, cachedTrustFile](
-	maxTrustCacheEntries,
-	func(a, b trustFileStamp) bool { return a == b },
-)
+var trustCache struct {
+	mu      sync.Mutex
+	entries map[trustFileCacheKey]cachedTrustFile
+}
 
 func ResetTrustCaches() {
-	globalTrustFileCache.Clear()
+	trustCache.mu.Lock()
+	clear(trustCache.entries)
+	trustCache.mu.Unlock()
+}
+
+func evictTrustCache(key trustFileCacheKey) {
+	trustCache.mu.Lock()
+	delete(trustCache.entries, key)
+	trustCache.mu.Unlock()
 }
 
 func ancestorsAreRealDirs(path string, allowMissing bool) bool {
@@ -169,93 +105,53 @@ func ancestorsAreRealDirs(path string, allowMissing bool) bool {
 	return err == nil && ok
 }
 
-func readConfinedOwnerFile(ctx context.Context, adapterRoot, fileName string) (cachedTrustFile, bool) {
+func readCachedOwnedTrustFile(ctx context.Context, adapterRoot, fileName string) ([]byte, security.FileIdentity, bool) {
 	if ctx != nil && ctx.Err() != nil {
-		return cachedTrustFile{}, false
+		return nil, security.FileIdentity{}, false
 	}
-	key := trustFileCacheKey{root: adapterRoot, name: fileName}
-	if _, ok := wire.NormalizeLexicalAbsolute(adapterRoot); !ok || !ancestorsAreRealDirs(adapterRoot, false) {
-		globalTrustFileCache.Evict(key)
-		return cachedTrustFile{}, false
+	normDir, ok := wire.NormalizeLexicalAbsolute(adapterRoot)
+	key := trustFileCacheKey{root: normDir, name: fileName}
+	if !ok || !ancestorsAreRealDirs(normDir, false) {
+		evictTrustCache(key)
+		return nil, security.FileIdentity{}, false
 	}
 	var rootSt, fileSt unix.Stat_t
-	if err := security.LstatNoEINTR(adapterRoot, &rootSt); err != nil {
-		globalTrustFileCache.Evict(key)
-		return cachedTrustFile{}, false
-	}
-	filePath := filepath.Join(adapterRoot, fileName)
-	if err := security.LstatNoEINTR(filePath, &fileSt); err != nil {
-		globalTrustFileCache.Evict(key)
-		return cachedTrustFile{}, false
-	}
 	euid := uint32(os.Geteuid())
-	if rootSt.Mode&unix.S_IFMT != unix.S_IFDIR ||
-		fileSt.Mode&unix.S_IFMT != unix.S_IFREG ||
-		fileSt.Uid != euid ||
-		fileSt.Mode&0o022 != 0 {
-		globalTrustFileCache.Evict(key)
-		return cachedTrustFile{}, false
+	if security.LstatNoEINTR(normDir, &rootSt) != nil ||
+		!isSafeOwnedStat(&rootSt, unix.S_IFDIR, euid) ||
+		security.LstatNoEINTR(filepath.Join(normDir, fileName), &fileSt) != nil ||
+		!isSafeOwnedStat(&fileSt, unix.S_IFREG, euid) {
+		evictTrustCache(key)
+		return nil, security.FileIdentity{}, false
 	}
 
 	stamp := trustFileStamp{
-		rootDev:   rootSt.Dev,
-		rootIno:   rootSt.Ino,
-		rootMode:  rootSt.Mode,
-		fileDev:   fileSt.Dev,
-		fileIno:   fileSt.Ino,
-		fileSize:  fileSt.Size,
-		mtimeSec:  int64(fileSt.Mtim.Sec),
-		mtimeNsec: int64(fileSt.Mtim.Nsec),
-		fileMode:  fileSt.Mode,
-		fileUID:   fileSt.Uid,
+		rootDev:  rootSt.Dev,
+		rootIno:  rootSt.Ino,
+		rootMode: rootSt.Mode,
+		file:     security.FileIdentityFromStat(&fileSt),
 	}
-	if hit, ok := globalTrustFileCache.GetIfFresh(key, stamp); ok {
-		return hit, true
+	trustCache.mu.Lock()
+	if hit, found := trustCache.entries[key]; found && hit.stamp == stamp {
+		trustCache.mu.Unlock()
+		return hit.bytes, hit.identity, true
 	}
+	trustCache.mu.Unlock()
 
-	confined, err := security.OpenExternalSource(adapterRoot)
-	if err != nil {
-		globalTrustFileCache.Evict(key)
-		return cachedTrustFile{}, false
+	data, id, exists, err := ReadSafeOptionalOwnedFile(normDir, fileName, maxConfinedTrustFileSize)
+	if err != nil || !exists {
+		evictTrustCache(key)
+		return nil, security.FileIdentity{}, false
 	}
-	defer confined.Close()
-
-	data, id, err := confined.ReadFile(ctx, fileName, security.ReadLimits{
-		SingleFileRemaining:     maxConfinedTrustFileSize,
-		UntrackedTotalRemaining: maxConfinedTrustFileSize,
-		BundleRemaining:         maxConfinedTrustFileSize,
-	})
-	if err != nil {
-		globalTrustFileCache.Evict(key)
-		return cachedTrustFile{}, false
+	stamp.file = id
+	trustCache.mu.Lock()
+	if trustCache.entries == nil {
+		trustCache.entries = make(map[trustFileCacheKey]cachedTrustFile, maxTrustCacheEntries)
 	}
-
-	var afterSt unix.Stat_t
-	if err := security.LstatNoEINTR(filePath, &afterSt); err != nil ||
-		afterSt.Mode&unix.S_IFMT != unix.S_IFREG ||
-		afterSt.Uid != euid ||
-		afterSt.Mode&0o022 != 0 ||
-		afterSt.Dev != id.Dev ||
-		afterSt.Ino != id.Ino ||
-		afterSt.Size != id.Size ||
-		confined.Revalidate() != nil {
-		globalTrustFileCache.Evict(key)
-		return cachedTrustFile{}, false
+	if _, exists := trustCache.entries[key]; !exists && len(trustCache.entries) >= maxTrustCacheEntries {
+		clear(trustCache.entries)
 	}
-
-	afterStamp := trustFileStamp{
-		rootDev:   rootSt.Dev,
-		rootIno:   rootSt.Ino,
-		rootMode:  rootSt.Mode,
-		fileDev:   afterSt.Dev,
-		fileIno:   afterSt.Ino,
-		fileSize:  afterSt.Size,
-		mtimeSec:  int64(afterSt.Mtim.Sec),
-		mtimeNsec: int64(afterSt.Mtim.Nsec),
-		fileMode:  afterSt.Mode,
-		fileUID:   afterSt.Uid,
-	}
-	res := cachedTrustFile{bytes: data, identity: id}
-	globalTrustFileCache.Insert(key, afterStamp, res)
-	return res, true
+	trustCache.entries[key] = cachedTrustFile{stamp: stamp, bytes: data, identity: id}
+	trustCache.mu.Unlock()
+	return data, id, true
 }

@@ -156,7 +156,7 @@ func TestLenientJSONNormalizersAll6(t *testing.T) {
 		}
 	})
 
-	t.Run("6_procedure_constraint_ir_unwrapping_and_all_11_patch_ops", func(t *testing.T) {
+	t.Run("6_procedure_constraint_ir_unwrapping", func(t *testing.T) {
 		raw := "```json\n" + `{
 			"ops": [
 				{
@@ -196,19 +196,15 @@ func TestLenientJSONNormalizersAll6(t *testing.T) {
 					"action": "update",
 					"target_id": "proc:1",
 					"supporting_digests": ["sdig:3"],
-					"patch_ops": [
-						{"op":"set_description","summary":"Updated routing description"},
-						{"op":"add_when_goal","value":"g1"},
-						{"op":"add_when_signal","value":"s1"},
-						{"op":"add_when_target","value":"t1"},
-						{"op":"add_when_require","value":"r1"},
-						{"op":"add_when_exclude","value":"e1"},
-						{"op":"replace_stage","index":1,"stage":"Verify strictly"},
-						{"op":"append_stage","stage":"Cleanup"},
-						{"op":"append_pitfall","pitfall":"Never overwrite in place"},
-						{"op":"append_avoid","item":"Skip verify"},
-						{"op":"upsert_branch","label":"alt","stages":["Step A"]}
-					]
+					"procedure": {
+						"title": "Artifact staging replacement",
+						"summary": "Updated routing description",
+						"procedure_kind": "guardrail",
+						"when": {"goals": ["g1"], "targets": ["t1"], "signals": ["s1"], "stage": "deliver", "requires": ["r1"], "excludes": ["e1"]},
+						"actions": {"stages": ["Rebuild in staging", "Verify strictly", "Cleanup"], "branches": [{"label": "alt", "stages": ["Step A"]}], "avoid": ["Skip verify"]},
+						"done": {"success": ["All checks pass"], "abort": ["Check fails"], "verify": ["Verify sha256"]},
+						"pitfalls": ["Never overwrite in place"]
+					}
 				},
 				{
 					"action": "invalid_action_dropped_leniently",
@@ -254,8 +250,8 @@ func TestLenientJSONNormalizersAll6(t *testing.T) {
 				t.Fatalf("branch[%d] condition=%+v, want revision_active==true", i, br.Condition)
 			}
 		}
-		if len(out.Ops[1].PatchOps) != 11 {
-			t.Fatalf("expected all 11 patch_ops, got %d", len(out.Ops[1].PatchOps))
+		if out.Ops[1].Procedure == nil || out.Ops[1].Procedure.Summary != "Updated routing description" {
+			t.Fatalf("expected updated procedure content, got %+v", out.Ops[1].Procedure)
 		}
 
 		if _, err := ParseProcedureDistillationOutput(`{"ops":[],"authority":"user_explicit"}`); !errors.Is(err, ErrSchema) {

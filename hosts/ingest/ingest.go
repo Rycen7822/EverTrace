@@ -57,32 +57,23 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 	if len(batch.Records) > MaxBatchRows {
 		return WatermarkAdvance{}, fmt.Errorf("%w: got %d > %d", ErrBatchTooLarge, len(batch.Records), MaxBatchRows)
 	}
-	if len(batch.Records) == 0 {
-		existing, err := LoadSourceWatermark(tx.Conn(), batch.SourceInstanceID, batch.SourceRevision)
-		if err != nil {
-			return WatermarkAdvance{}, err
-		}
-		if existing != nil {
-			return WatermarkAdvance{Watermark: *existing, LastSequence: existing.SourceSequence}, nil
-		}
-		return WatermarkAdvance{}, nil
-	}
-
-	if batch.RepositoryID != nil && *batch.RepositoryID != "" {
-		purged, err := tx.IsRepositoryPurged(*batch.RepositoryID)
-		if err != nil {
-			return WatermarkAdvance{}, err
-		}
-		if purged {
-			return WatermarkAdvance{}, ErrSourcePurged
-		}
-	}
 
 	existingWM, err := LoadSourceWatermark(tx.Conn(), batch.SourceInstanceID, batch.SourceRevision)
 	if err != nil {
 		return WatermarkAdvance{}, err
 	}
-	prefixState, err := NewConfirmedPrefixState(
+	if len(batch.Records) == 0 {
+		if existingWM != nil {
+			return WatermarkAdvance{Watermark: *existingWM, LastSequence: existingWM.SourceSequence}, nil
+		}
+		return WatermarkAdvance{}, nil
+	}
+
+	if err := checkRepoNotPurged(tx, batch.RepositoryID); err != nil {
+		return WatermarkAdvance{}, err
+	}
+
+	wmState, err := newWatermarkState(
 		existingWM,
 		batch.SourceInstanceID,
 		batch.SourceRevision,
@@ -95,9 +86,11 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 		return WatermarkAdvance{}, err
 	}
 
-	var adv WatermarkAdvance
-	nowUS := s.clock().UnixMicro()
-	advancedAny := false
+	var (
+		adv         WatermarkAdvance
+		nowUS       = s.clock().UnixMicro()
+		advancedAny bool
+	)
 
 	for _, rec := range batch.Records {
 		if ctx != nil && ctx.Err() != nil {
@@ -106,25 +99,12 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 		if rec.ByteStart < 0 || rec.ByteEnd <= rec.ByteStart {
 			return WatermarkAdvance{}, ErrInvalidRecord
 		}
-		repoID := rec.RepositoryID
-		if repoID == nil {
-			repoID = batch.RepositoryID
-		}
-		wtID := rec.WorktreeID
-		if wtID == nil {
-			wtID = batch.WorktreeID
-		}
-		taskID := rec.TaskID
-		if taskID == nil {
-			taskID = batch.TaskID
-		}
+		repoID := coalescePtr(rec.RepositoryID, batch.RepositoryID)
+		wtID := coalescePtr(rec.WorktreeID, batch.WorktreeID)
+		taskID := coalescePtr(rec.TaskID, batch.TaskID)
 		if repoID != nil && *repoID != "" && (batch.RepositoryID == nil || *repoID != *batch.RepositoryID) {
-			purged, err := tx.IsRepositoryPurged(*repoID)
-			if err != nil {
+			if err := checkRepoNotPurged(tx, repoID); err != nil {
 				return WatermarkAdvance{}, err
-			}
-			if purged {
-				return WatermarkAdvance{}, ErrSourcePurged
 			}
 		}
 
@@ -134,12 +114,13 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 		}
 		casRef := CasDigestForProtectedBytes(prot.Protected)
 
-		if prefixState.Covers(rec.ByteStart, rec.ByteEnd) {
-			recIdent := recordIdentityFor(rec)
-			obsID, err := model.DeriveSourceObservationID(batch.SourceInstanceID, batch.SourceRevision, recIdent)
-			if err != nil {
-				return WatermarkAdvance{}, fmt.Errorf("%w: %v", ErrInvalidRecord, err)
-			}
+		recIdent := recordIdentityFor(rec)
+		obsID, err := model.DeriveSourceObservationID(batch.SourceInstanceID, batch.SourceRevision, recIdent)
+		if err != nil {
+			return WatermarkAdvance{}, fmt.Errorf("%w: %v", ErrInvalidRecord, err)
+		}
+
+		if wmState.Covers(rec.ByteStart, rec.ByteEnd) {
 			existingCAS, found, err := lookupSourceRecordCAS(tx.Conn(), obsID.String())
 			if err != nil {
 				return WatermarkAdvance{}, err
@@ -151,17 +132,12 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 			continue
 		}
 
-		wm, err := prefixState.Advance(rec.ByteStart, rec.ByteEnd, casRef)
+		wm, err := wmState.Advance(rec.ByteStart, rec.ByteEnd)
 		if err != nil {
 			return WatermarkAdvance{}, err
 		}
 		advancedAny = true
 
-		recIdent := recordIdentityFor(rec)
-		obsID, err := model.DeriveSourceObservationID(batch.SourceInstanceID, batch.SourceRevision, recIdent)
-		if err != nil {
-			return WatermarkAdvance{}, fmt.Errorf("%w: %v", ErrInvalidRecord, err)
-		}
 		receiptID, err := model.DeriveSourceReceiptID(batch.SourceInstanceID, batch.SourceRevision, recIdent)
 		if err != nil {
 			return WatermarkAdvance{}, fmt.Errorf("%w: %v", ErrInvalidRecord, err)
@@ -194,14 +170,12 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 		if srcKind == "" {
 			srcKind = model.EvidenceSourceOther
 		}
-
 		suppHash := SuppressionRefHashForObservation(obsID.String())
 
 		var (
 			surfaceText     *string
 			surfaceSpanHash *string
 			surfaceSeq      *int64
-			surfaceJSON     *string
 			sanitized       bool
 		)
 		if rec.SurfaceEligible && !rec.Unsupported {
@@ -216,26 +190,9 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 				if spanDigest, err := model.DeriveEvidenceSpanHash(obsID, CanonicalizationVersion, text); err == nil {
 					spanHex := hex.EncodeToString(spanDigest[:])
 					seqVal := tx.Seq()
-					surfObj := model.EvidenceSurface{
-						SourceObservationRef:    obsID,
-						CanonicalizationVersion: CanonicalizationVersion,
-						ProjectionGeneration:    uint64(seqVal),
-						ContentTrust:            contentTrustForRole(srcRole),
-						InstructionAuthority:    model.InstructionAuthorityNone,
-						SourceSequence:          uint64(rec.ByteEnd),
-						CaptureCompleteness:     model.CaptureCompletenessComplete,
-						EventTimeUS:             eventTime,
-						RecordedAtUS:            recordedAt,
-						SpanHash:                spanHex,
-						ProtectedText:           text,
-					}
-					if rawSurf, err := json.Marshal(surfObj); err == nil {
-						sJSON := string(rawSurf)
-						surfaceText = &text
-						surfaceSpanHash = &spanHex
-						surfaceSeq = &seqVal
-						surfaceJSON = &sJSON
-					}
+					surfaceText = &text
+					surfaceSpanHash = &spanHex
+					surfaceSeq = &seqVal
 				}
 			}
 		}
@@ -250,42 +207,25 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 			presentation = &pres
 		}
 
-		receiptJSON, err := marshalReceiptJSON(
-			receiptID.String(),
-			batch.SourceInstanceID,
-			batch.SourceRevision,
-			recIdent,
-			rec,
-			casRef,
-			prot,
-			eventTime,
-			recordedAt,
-			presentation,
-		)
+		receiptJSON, err := marshalCompactJSON(receiptMeta{
+			SourceFormat:          rec.SourceFormat,
+			RedactionCount:        len(prot.Spans),
+			EventTimeProvenance:   rec.EventTimeProv,
+			ProtectedPresentation: presentation,
+		})
 		if err != nil {
 			return WatermarkAdvance{}, err
 		}
-		obsJSON, err := marshalObservationJSON(
-			obsID.String(),
-			receiptID.String(),
-			batch.SourceInstanceID,
-			batch.SourceRevision,
-			rec,
-			obsRole,
-			srcRole,
-			srcKind,
-			eventTime,
-			recordedAt,
-			repoID,
-			wtID,
-			taskID,
-		)
+		obsJSON, err := marshalCompactJSON(obsMeta{
+			SourceRole:        srcRole,
+			ContentTrust:      contentTrustForRole(srcRole),
+			UnsupportedReason: rec.UnsupportedReason,
+		})
 		if err != nil {
 			return WatermarkAdvance{}, err
 		}
 
-		byteStart := rec.ByteStart
-		byteEnd := rec.ByteEnd
+		byteStart, byteEnd := rec.ByteStart, rec.ByteEnd
 		sr := store.SourceRecord{
 			SourceObservationID:  obsID.String(),
 			SourceReceiptID:      receiptID.String(),
@@ -317,7 +257,6 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 			UpdatedSeq:           tx.Seq(),
 			ReceiptJSON:          receiptJSON,
 			ObservationJSON:      obsJSON,
-			SurfaceJSON:          surfaceJSON,
 		}
 		if err := tx.UpsertSourceRecord(sr); err != nil {
 			return WatermarkAdvance{}, err
@@ -325,45 +264,11 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 		adv.InsertedRecords++
 
 		if surfaceText != nil {
-			candID := obsID.String()
-			srcRef := rec.SourceSessionRef
-			skStr := string(srcKind)
-			okStr := "evidence_surface"
-			curStr := "current"
-			lifeStr := "active"
-			srStr := string(srcRole)
-			ctStr := string(contentTrustForRole(srcRole))
-			compStr := string(model.CaptureCompletenessComplete)
-			timeDom := "recorded_at"
-			if rec.EventTimeProv != nil && rec.EventTimeProv.Kind == model.EventTimeSourceTimestamp {
-				timeDom = "source_timestamp"
-			}
-			doc := store.SearchDoc{
-				DocID:                 "surf:" + obsID.String(),
-				RowVariant:            "evidence_surface",
-				CandidateID:           &candID,
-				SourceRef:             &srcRef,
-				SourceKind:            &skStr,
-				ObjectKind:            &okStr,
-				Currentness:           &curStr,
-				Lifecycle:             &lifeStr,
-				InstructionAuthority:  string(model.InstructionAuthorityNone),
-				SourceRole:            &srStr,
-				ContentTrust:          &ctStr,
-				CaptureCompleteness:   &compStr,
-				TaskID:                taskID,
-				RepositoryID:          repoID,
-				WorktreeID:            wtID,
-				EventTimeUS:           eventTime,
-				RecordedAtUS:          recordedAt,
-				SourceSequence:        rec.ByteEnd,
-				TimeDomain:            timeDom,
-				RetrievalCompleteness: "complete",
-				SuppressionRefHash:    &suppHash,
-				Text:                  *surfaceText,
-				UpdatedSeq:            tx.Seq(),
-			}
-			if _, err := tx.UpsertSearchDoc(doc); err != nil {
+			err := upsertSurfaceSearchDoc(
+				tx, obsID.String(), rec, srcKind, srcRole,
+				repoID, wtID, taskID, eventTime, recordedAt, suppHash, *surfaceText,
+			)
+			if err != nil {
 				return WatermarkAdvance{}, err
 			}
 			adv.InsertedSearchDocs++
@@ -373,20 +278,87 @@ func (s *Service) CommitExternalBatch(ctx context.Context, tx *store.Tx, batch E
 		adv.LastSequence = wm.SourceSequence
 	}
 
+	wm := wmState.Watermark(0)
 	if advancedAny {
-		wm := prefixState.Watermark(tx.Seq())
+		wm = wmState.Watermark(tx.Seq())
 		if err := tx.UpsertSourceWatermark(wm); err != nil {
 			return WatermarkAdvance{}, err
 		}
-		adv.Watermark = wm
-		adv.LastSequence = wm.SourceSequence
-	} else {
-		wm := prefixState.Watermark(0)
-		adv.Watermark = wm
-		adv.LastSequence = wm.SourceSequence
 	}
-
+	adv.Watermark = wm
+	adv.LastSequence = wm.SourceSequence
 	return adv, nil
+}
+
+func upsertSurfaceSearchDoc(
+	tx *store.Tx,
+	obsID string,
+	rec ExternalRecord,
+	srcKind model.EvidenceSourceKind,
+	srcRole model.SourceRole,
+	repoID, wtID, taskID *string,
+	eventTime, recordedAt int64,
+	suppHash, surfaceText string,
+) error {
+	srcRef := rec.SourceSessionRef
+	skStr := string(srcKind)
+	okStr := "evidence_surface"
+	curStr := "current"
+	lifeStr := "active"
+	srStr := string(srcRole)
+	ctStr := string(contentTrustForRole(srcRole))
+	compStr := string(model.CaptureCompletenessComplete)
+	timeDom := "recorded_at"
+	if rec.EventTimeProv != nil && rec.EventTimeProv.Kind == model.EventTimeSourceTimestamp {
+		timeDom = "source_timestamp"
+	}
+	_, err := tx.UpsertSearchDoc(store.SearchDoc{
+		DocID:                 "surf:" + obsID,
+		RowVariant:            "evidence_surface",
+		CandidateID:           &obsID,
+		SourceRef:             &srcRef,
+		SourceKind:            &skStr,
+		ObjectKind:            &okStr,
+		Currentness:           &curStr,
+		Lifecycle:             &lifeStr,
+		InstructionAuthority:  string(model.InstructionAuthorityNone),
+		SourceRole:            &srStr,
+		ContentTrust:          &ctStr,
+		CaptureCompleteness:   &compStr,
+		TaskID:                taskID,
+		RepositoryID:          repoID,
+		WorktreeID:            wtID,
+		EventTimeUS:           eventTime,
+		RecordedAtUS:          recordedAt,
+		SourceSequence:        rec.ByteEnd,
+		TimeDomain:            timeDom,
+		RetrievalCompleteness: "complete",
+		SuppressionRefHash:    &suppHash,
+		Text:                  surfaceText,
+		UpdatedSeq:            tx.Seq(),
+	})
+	return err
+}
+
+func checkRepoNotPurged(tx *store.Tx, repoID *string) error {
+	if repoID == nil || *repoID == "" {
+		return nil
+	}
+	purged, err := tx.IsRepositoryPurged(*repoID)
+	if err != nil {
+		return err
+	}
+	if purged {
+		return ErrSourcePurged
+	}
+	return nil
+}
+
+func coalescePtr(a, b *string) *string {
+	if a != nil {
+		return a
+	}
+	return b
 }
 
 func LoadSourceWatermark(conn *sqlite3.Conn, sourceInstanceID, sourceRevision string) (*store.SourceWatermark, error) {
@@ -404,12 +376,9 @@ func LoadSourceWatermark(conn *sqlite3.Conn, sourceInstanceID, sourceRevision st
 	stmt.BindText(1, sourceInstanceID)
 	stmt.BindText(2, sourceRevision)
 	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return nil, stmt.Err()
 	}
-	wm := store.SourceWatermark{
+	return &store.SourceWatermark{
 		SourceInstanceID:      stmt.ColumnText(0),
 		SourceRevision:        stmt.ColumnText(1),
 		PreviousRevision:      sqlite.ScanNullText(stmt, 2),
@@ -421,8 +390,7 @@ func LoadSourceWatermark(conn *sqlite3.Conn, sourceInstanceID, sourceRevision st
 		EarlierThroughByte:    sqlite.ScanNullInt64(stmt, 8),
 		EarlierPrefixDigest:   sqlite.ScanNullText(stmt, 9),
 		UpdatedSeq:            stmt.ColumnInt64(10),
-	}
-	return &wm, nil
+	}, nil
 }
 
 func lookupSourceRecordCAS(conn *sqlite3.Conn, obsID string) (string, bool, error) {
@@ -433,10 +401,7 @@ func lookupSourceRecordCAS(conn *sqlite3.Conn, obsID string) (string, bool, erro
 	defer stmt.Close()
 	stmt.BindText(1, obsID)
 	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return "", false, err
-		}
-		return "", false, nil
+		return "", false, stmt.Err()
 	}
 	return stmt.ColumnText(0), true, nil
 }
@@ -476,117 +441,21 @@ func toModelPresentation(p security.ProtectedPresentation) model.ProtectedPresen
 	}
 }
 
-func marshalReceiptJSON(
-	receiptID string,
-	sourceInstanceID string,
-	sourceRevision string,
-	recordIdentity string,
-	rec ExternalRecord,
-	casRef string,
-	prot security.ProtectResult,
-	eventTimeUS int64,
-	recordedAtUS int64,
-	presentation *model.ProtectedPresentation,
-) (string, error) {
-	type receiptDoc struct {
-		SourceReceiptID       string                       `json:"source_receipt_id"`
-		SourceInstanceID      string                       `json:"source_instance_id"`
-		SourceRevision        string                       `json:"source_revision"`
-		SourceRecordIdentity  string                       `json:"source_record_identity"`
-		SourceSessionRef      string                       `json:"source_session_ref"`
-		SourceFormat          string                       `json:"source_format,omitempty"`
-		ArchiveMode           string                       `json:"archive_mode"`
-		ByteStart             int64                        `json:"byte_start"`
-		ByteEnd               int64                        `json:"byte_end"`
-		CasRef                string                       `json:"cas_ref"`
-		OriginalLength        int64                        `json:"original_length"`
-		ProtectedLength       int64                        `json:"protected_length"`
-		RedactionCount        int                          `json:"redaction_count"`
-		DetectorRevision      uint32                       `json:"detector_revision"`
-		RedactionRevision     uint32                       `json:"redaction_revision"`
-		EventTimeUS           int64                        `json:"event_time_us"`
-		RecordedAtUS          int64                        `json:"recorded_at_us"`
-		EventTimeProvenance   *model.EventTimeProvenance   `json:"event_time_provenance,omitempty"`
-		ProtectedPresentation *model.ProtectedPresentation `json:"protected_presentation,omitempty"`
-	}
-	b, err := json.Marshal(receiptDoc{
-		SourceReceiptID:       receiptID,
-		SourceInstanceID:      sourceInstanceID,
-		SourceRevision:        sourceRevision,
-		SourceRecordIdentity:  recordIdentity,
-		SourceSessionRef:      rec.SourceSessionRef,
-		SourceFormat:          rec.SourceFormat,
-		ArchiveMode:           ArchiveModeExternalIndexed,
-		ByteStart:             rec.ByteStart,
-		ByteEnd:               rec.ByteEnd,
-		CasRef:                casRef,
-		OriginalLength:        prot.RawLength,
-		ProtectedLength:       int64(len(prot.Protected)),
-		RedactionCount:        len(prot.Spans),
-		DetectorRevision:      prot.DetectorRevision,
-		RedactionRevision:     prot.RedactionRevision,
-		EventTimeUS:           eventTimeUS,
-		RecordedAtUS:          recordedAtUS,
-		EventTimeProvenance:   rec.EventTimeProv,
-		ProtectedPresentation: presentation,
-	})
-	if err != nil {
-		return "", err
-	}
-	return string(b), nil
+type receiptMeta struct {
+	SourceFormat          string                       `json:"source_format,omitempty"`
+	RedactionCount        int                          `json:"redaction_count,omitempty"`
+	EventTimeProvenance   *model.EventTimeProvenance   `json:"event_time_provenance,omitempty"`
+	ProtectedPresentation *model.ProtectedPresentation `json:"protected_presentation,omitempty"`
 }
 
-func marshalObservationJSON(
-	obsID string,
-	receiptID string,
-	sourceInstanceID string,
-	sourceRevision string,
-	rec ExternalRecord,
-	obsRole model.ObservationRole,
-	srcRole model.SourceRole,
-	srcKind model.EvidenceSourceKind,
-	eventTimeUS int64,
-	recordedAtUS int64,
-	repoID *string,
-	wtID *string,
-	taskID *string,
-) (string, error) {
-	type obsDoc struct {
-		SourceObservationID string                   `json:"source_observation_id"`
-		SourceReceiptID     string                   `json:"source_receipt_id"`
-		SourceInstanceID    string                   `json:"source_instance_id"`
-		SourceRevision      string                   `json:"source_revision"`
-		SourceSessionRef    string                   `json:"source_session_ref"`
-		SourceKind          model.EvidenceSourceKind `json:"source_kind"`
-		ObservationRole     model.ObservationRole    `json:"observation_role"`
-		SourceRole          model.SourceRole         `json:"source_role"`
-		Unsupported         bool                     `json:"unsupported,omitempty"`
-		UnsupportedReason   string                   `json:"unsupported_reason,omitempty"`
-		HasLifecycle        bool                     `json:"has_lifecycle,omitempty"`
-		RepositoryID        *string                  `json:"repository_id,omitempty"`
-		WorktreeID          *string                  `json:"worktree_id,omitempty"`
-		TaskID              *string                  `json:"task_id,omitempty"`
-		EventTimeUS         int64                    `json:"event_time_us"`
-		RecordedAtUS        int64                    `json:"recorded_at_us"`
-	}
-	b, err := json.Marshal(obsDoc{
-		SourceObservationID: obsID,
-		SourceReceiptID:     receiptID,
-		SourceInstanceID:    sourceInstanceID,
-		SourceRevision:      sourceRevision,
-		SourceSessionRef:    rec.SourceSessionRef,
-		SourceKind:          srcKind,
-		ObservationRole:     obsRole,
-		SourceRole:          srcRole,
-		Unsupported:         rec.Unsupported,
-		UnsupportedReason:   rec.UnsupportedReason,
-		HasLifecycle:        rec.HasLifecycle,
-		RepositoryID:        repoID,
-		WorktreeID:          wtID,
-		TaskID:              taskID,
-		EventTimeUS:         eventTimeUS,
-		RecordedAtUS:        recordedAtUS,
-	})
+type obsMeta struct {
+	SourceRole        model.SourceRole   `json:"source_role,omitempty"`
+	ContentTrust      model.ContentTrust `json:"content_trust,omitempty"`
+	UnsupportedReason string             `json:"unsupported_reason,omitempty"`
+}
+
+func marshalCompactJSON(v any) (string, error) {
+	b, err := json.Marshal(v)
 	if err != nil {
 		return "", err
 	}

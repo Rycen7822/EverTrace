@@ -25,10 +25,8 @@ var InjectedWrapperTags = []string{
 func StripInjectedTransportWrappers(raw string) string {
 	out := raw
 	for _, tag := range InjectedWrapperTags {
-		openPrefix := "<" + tag
-		closeTag := "</" + tag + ">"
-		searchFrom := 0
-		for searchFrom < len(out) {
+		openPrefix, closeTag := "<"+tag, "</"+tag+">"
+		for searchFrom := 0; searchFrom < len(out); {
 			relStart := strings.Index(out[searchFrom:], openPrefix)
 			if relStart < 0 {
 				break
@@ -38,9 +36,7 @@ func StripInjectedTransportWrappers(raw string) string {
 			if afterName >= len(out) {
 				break
 			}
-			nextByte := out[afterName]
-			validOpen := nextByte == '>' || nextByte == ' ' || nextByte == '\t' || nextByte == '\n' || nextByte == '\r' || nextByte == '\f' || nextByte == '\v'
-			if !validOpen {
+			if b := out[afterName]; b != '>' && b != ' ' && b != '\t' && b != '\n' && b != '\r' && b != '\f' && b != '\v' {
 				searchFrom = afterName
 				continue
 			}
@@ -53,8 +49,7 @@ func StripInjectedTransportWrappers(raw string) string {
 			if closeRel < 0 {
 				break
 			}
-			closeEnd := bodyStart + closeRel + len(closeTag)
-			out = out[:start] + out[closeEnd:]
+			out = out[:start] + out[bodyStart+closeRel+len(closeTag):]
 			searchFrom = start
 		}
 	}
@@ -63,8 +58,7 @@ func StripInjectedTransportWrappers(raw string) string {
 
 func BoundedProtectedTextWithLimit(protectedText string, maxBytes int) (string, bool) {
 	const omittedMarker = " ... [omitted middle] ... "
-	clean := textguard.CleanSingleLine(protectedText)
-	return textguard.BoundedHeadTail(clean, omittedMarker, maxBytes, 2, (maxBytes-len(omittedMarker))/2)
+	return textguard.BoundedHeadTail(textguard.CleanSingleLine(protectedText), omittedMarker, maxBytes, 2, (maxBytes-len(omittedMarker))/2)
 }
 
 type ParsedRecordContent struct {
@@ -91,56 +85,41 @@ type surfaceOrObsMetaJSON struct {
 	ProtectedText string             `json:"protected_text"`
 }
 
+func unmarshalNonEmptyJSON(raw string, dst any) bool {
+	return raw != "" && raw != "{}" && json.Unmarshal([]byte(raw), dst) == nil
+}
+
 func RecordHasFinalMarker(rec store.SourceRecord) bool {
 	if rec.CloseWatermark != nil {
 		return true
 	}
-	if !rec.HasLifecycle && rec.ReceiptJSON == "" {
-		return false
-	}
-	if rec.ReceiptJSON == "" || rec.ReceiptJSON == "{}" {
-		return false
-	}
 	var meta receiptMetaJSON
-	if err := json.Unmarshal([]byte(rec.ReceiptJSON), &meta); err != nil || meta.Lifecycle == nil {
+	if !unmarshalNonEmptyJSON(rec.ReceiptJSON, &meta) || meta.Lifecycle == nil {
 		return false
 	}
 	lc := meta.Lifecycle
-	return lc.TerminalEventRef != nil ||
-		lc.TerminalKind != nil ||
-		lc.SourceCloseRef != nil ||
-		lc.ParentSessionEndRef != nil ||
-		lc.HostFinalReturn
+	return lc.TerminalEventRef != nil || lc.TerminalKind != nil ||
+		lc.SourceCloseRef != nil || lc.ParentSessionEndRef != nil || lc.HostFinalReturn
 }
 
 func RecordSourceRole(rec store.SourceRecord) model.SourceRole {
-	if rec.SurfaceJSON != nil && *rec.SurfaceJSON != "" && *rec.SurfaceJSON != "{}" {
-		var m surfaceOrObsMetaJSON
-		if json.Unmarshal([]byte(*rec.SurfaceJSON), &m) == nil && m.SourceRole != "" {
-			return m.SourceRole
-		}
+	var m surfaceOrObsMetaJSON
+	if rec.SurfaceJSON != nil && unmarshalNonEmptyJSON(*rec.SurfaceJSON, &m) && m.SourceRole != "" {
+		return m.SourceRole
 	}
-	if rec.ObservationJSON != "" && rec.ObservationJSON != "{}" {
-		var m surfaceOrObsMetaJSON
-		if json.Unmarshal([]byte(rec.ObservationJSON), &m) == nil && m.SourceRole != "" {
-			return m.SourceRole
-		}
+	if unmarshalNonEmptyJSON(rec.ObservationJSON, &m) && m.SourceRole != "" {
+		return m.SourceRole
 	}
 	return ""
 }
 
 func RecordContentTrust(rec store.SourceRecord) model.ContentTrust {
-	if rec.ObservationJSON != "" && rec.ObservationJSON != "{}" {
-		var m surfaceOrObsMetaJSON
-		if json.Unmarshal([]byte(rec.ObservationJSON), &m) == nil && m.ContentTrust != "" {
-			return m.ContentTrust
-		}
+	var m surfaceOrObsMetaJSON
+	if unmarshalNonEmptyJSON(rec.ObservationJSON, &m) && m.ContentTrust != "" {
+		return m.ContentTrust
 	}
-	if rec.SurfaceJSON != nil && *rec.SurfaceJSON != "" && *rec.SurfaceJSON != "{}" {
-		var m surfaceOrObsMetaJSON
-		if json.Unmarshal([]byte(*rec.SurfaceJSON), &m) == nil && m.ContentTrust != "" {
-			return m.ContentTrust
-		}
+	if rec.SurfaceJSON != nil && unmarshalNonEmptyJSON(*rec.SurfaceJSON, &m) && m.ContentTrust != "" {
+		return m.ContentTrust
 	}
 	return ""
 }
@@ -149,25 +128,15 @@ func ReadRecordTextWithOrigin(rec store.SourceRecord) (text string, fromSurface 
 	if rec.SurfaceText != nil {
 		return *rec.SurfaceText, true, true
 	}
-	if rec.SurfaceJSON != nil && *rec.SurfaceJSON != "" && *rec.SurfaceJSON != "{}" {
-		var m surfaceOrObsMetaJSON
-		if json.Unmarshal([]byte(*rec.SurfaceJSON), &m) == nil && m.ProtectedText != "" {
-			return m.ProtectedText, true, true
+	var m surfaceOrObsMetaJSON
+	if rec.SurfaceJSON != nil && unmarshalNonEmptyJSON(*rec.SurfaceJSON, &m) && m.ProtectedText != "" {
+		return m.ProtectedText, true, true
+	}
+	var meta receiptMetaJSON
+	if unmarshalNonEmptyJSON(rec.ReceiptJSON, &meta) && meta.ProtectedPresentation != nil {
+		if k := meta.ProtectedPresentation.Kind; k == model.PresentationInline || k == model.PresentationPreview {
+			return meta.ProtectedPresentation.Text, false, true
 		}
-	}
-
-	var pres *model.ProtectedPresentation
-	if rec.ReceiptJSON != "" && rec.ReceiptJSON != "{}" {
-		var meta receiptMetaJSON
-		if json.Unmarshal([]byte(rec.ReceiptJSON), &meta) == nil {
-			pres = meta.ProtectedPresentation
-		}
-	}
-	if pres != nil && pres.Kind == model.PresentationInline {
-		return pres.Text, false, true
-	}
-	if pres != nil && pres.Kind == model.PresentationPreview {
-		return pres.Text, false, true
 	}
 	return "", false, false
 }
@@ -189,54 +158,48 @@ func ExtractSynthesisEntry(rec store.SourceRecord) (SynthesisRole, string, bool)
 		return 0, "", false
 	}
 	if parsed.IsMessage {
-		var synthRole SynthesisRole
+		role := RoleContext
 		switch parsed.Role {
 		case "user":
-			synthRole = RoleUser
+			role = RoleUser
 		case "assistant":
-			synthRole = RoleAssistant
-		default:
-			synthRole = RoleContext
+			role = RoleAssistant
 		}
 		text := parsed.Text
-		if synthRole == RoleUser || synthRole == RoleContext {
+		if role != RoleAssistant {
 			text = StripInjectedTransportWrappers(text)
 		}
 		if strings.TrimSpace(text) == "" {
 			return 0, "", false
 		}
-		return synthRole, text, true
+		return role, text, true
 	}
-
 	if !parsed.HasText {
 		return 0, "", false
 	}
 	text := parsed.Text
-	var synthRole SynthesisRole
 	switch {
 	case strings.HasPrefix(text, "[tool_call:"):
-		synthRole = RoleToolCall
+		return RoleToolCall, text, true
 	case strings.HasPrefix(text, "[tool_output") || strings.HasPrefix(text, "[bash "):
-		synthRole = RoleToolResult
+		return RoleToolResult, text, true
 	case strings.HasPrefix(text, "[context]"):
-		synthRole = RoleContext
-		cleanedBody := StripInjectedTransportWrappers(strings.TrimPrefix(text, "[context]"))
-		if cleanedBody == "" {
+		cleaned := StripInjectedTransportWrappers(strings.TrimPrefix(text, "[context]"))
+		if cleaned == "" {
 			return 0, "", false
 		}
-		text = "[context] " + cleanedBody
+		return RoleContext, "[context] " + cleaned, true
 	case strings.HasPrefix(text, "[branch_abandoned]"):
-		synthRole = RoleContext
 		text = StripInjectedTransportWrappers(text)
 		if strings.TrimSpace(text) == "" {
 			return 0, "", false
 		}
+		return RoleContext, text, true
 	case model.ObservationRole(rec.ObservationRole) == model.ObservationRoleIntent:
-		synthRole = RoleToolCall
+		return RoleToolCall, text, true
 	default:
-		synthRole = RoleToolResult
+		return RoleToolResult, text, true
 	}
-	return synthRole, text, true
 }
 
 func classifyRecordItem(rec store.SourceRecord) (BufferItemKind, bool) {
@@ -244,22 +207,37 @@ func classifyRecordItem(rec store.SourceRecord) (BufferItemKind, bool) {
 	if !ok {
 		return BufferItemKind{}, false
 	}
-	if parsed.IsMessage {
-		text := parsed.Text
-		if parsed.Role != "assistant" {
-			text = StripInjectedTransportWrappers(text)
-		}
-		bounded, _ := BoundedProtectedTextWithLimit(text, MaxBoundaryMessageBytes)
-		if strings.TrimSpace(bounded) == "" {
-			return BufferItemKind{}, false
-		}
-		return BufferItemKind{
-			IsMessage: true,
-			Role:      parsed.Role,
-			Text:      bounded,
-		}, true
+	if !parsed.IsMessage {
+		return BufferItemKind{IsMessage: false}, true
 	}
-	return BufferItemKind{IsMessage: false}, true
+	text := parsed.Text
+	if parsed.Role != "assistant" {
+		text = StripInjectedTransportWrappers(text)
+	}
+	bounded, _ := BoundedProtectedTextWithLimit(text, MaxBoundaryMessageBytes)
+	if strings.TrimSpace(bounded) == "" {
+		return BufferItemKind{}, false
+	}
+	return BufferItemKind{IsMessage: true, Role: parsed.Role, Text: bounded}, true
+}
+
+// --- Concise typed decoders for Codex, Pi, and AGY transcripts ---
+
+type codexEnvelope struct {
+	Type    string `json:"type"`
+	Payload struct {
+		Type      string          `json:"type"`
+		Role      string          `json:"role"`
+		Name      string          `json:"name"`
+		Arguments string          `json:"arguments"`
+		Output    string          `json:"output"`
+		Message   *string         `json:"message"`
+		Content   json.RawMessage `json:"content"`
+		Item      *struct {
+			Type    string          `json:"type"`
+			Content json.RawMessage `json:"content"`
+		} `json:"item"`
+	} `json:"payload"`
 }
 
 func parseCodexRecordContent(rec store.SourceRecord, needToolText bool) (ParsedRecordContent, bool) {
@@ -271,7 +249,7 @@ func parseCodexRecordContent(rec store.SourceRecord, needToolText bool) (ParsedR
 		if !ok {
 			return ParsedRecordContent{}, false
 		}
-		role, text, ok := extractMessageFull(surfaceRole, raw)
+		role, text, ok := extractCodexMessage(surfaceRole, raw, nil)
 		if !ok {
 			return ParsedRecordContent{}, false
 		}
@@ -282,79 +260,58 @@ func parseCodexRecordContent(rec store.SourceRecord, needToolText bool) (ParsedR
 			return ParsedRecordContent{IsMessage: false}, true
 		}
 		raw, _, ok := ReadRecordTextWithOrigin(rec)
-		if !ok {
+		if !ok || strings.TrimSpace(raw) == "" {
 			return ParsedRecordContent{}, false
 		}
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			return ParsedRecordContent{}, false
-		}
-		return ParsedRecordContent{IsMessage: false, Text: trimmed, HasText: true}, true
+		return ParsedRecordContent{IsMessage: false, Text: strings.TrimSpace(raw), HasText: true}, true
 
 	case model.ObservationRoleOther:
 		raw, _, ok := ReadRecordTextWithOrigin(rec)
-		if ok {
-			if obj, parsedOK := parseJSONObject(raw); parsedOK && jsonStringField(obj, "type") == "response_item" {
-				payload, payloadOK := jsonObjectField(obj, "payload")
-				if !payloadOK {
+		var env codexEnvelope
+		if ok && json.Unmarshal([]byte(raw), &env) == nil && env.Type == "response_item" {
+			p := env.Payload
+			switch p.Type {
+			case "reasoning":
+				return ParsedRecordContent{}, false
+			case "function_call":
+				if !needToolText {
+					return ParsedRecordContent{IsMessage: false}, true
+				}
+				name := p.Name
+				if name == "" {
+					name = "tool"
+				}
+				txt := fmt.Sprintf("[tool_call:%s]", name)
+				if strings.TrimSpace(p.Arguments) != "" {
+					txt += " " + p.Arguments
+				}
+				return ParsedRecordContent{IsMessage: false, Text: txt, HasText: true}, true
+			case "function_call_output":
+				if !needToolText {
+					return ParsedRecordContent{IsMessage: false}, true
+				}
+				if strings.TrimSpace(p.Output) == "" {
 					return ParsedRecordContent{}, false
 				}
-				switch jsonStringField(payload, "type") {
-				case "reasoning":
-					return ParsedRecordContent{}, false
-				case "function_call":
+				return ParsedRecordContent{IsMessage: false, Text: "[tool_output] " + p.Output, HasText: true}, true
+			case "message":
+				if p.Role == "developer" || p.Role == "system" {
 					if !needToolText {
 						return ParsedRecordContent{IsMessage: false}, true
 					}
-					name := jsonStringField(payload, "name")
-					if name == "" {
-						name = "tool"
-					}
-					args := jsonStringField(payload, "arguments")
-					var text string
-					if strings.TrimSpace(args) == "" {
-						text = fmt.Sprintf("[tool_call:%s]", name)
-					} else {
-						text = fmt.Sprintf("[tool_call:%s] %s", name, args)
-					}
-					return ParsedRecordContent{IsMessage: false, Text: text, HasText: true}, true
-				case "function_call_output":
-					if !needToolText {
-						return ParsedRecordContent{IsMessage: false}, true
-					}
-					output := jsonStringField(payload, "output")
-					if strings.TrimSpace(output) == "" {
-						return ParsedRecordContent{}, false
-					}
-					return ParsedRecordContent{
-						IsMessage: false,
-						Text:      fmt.Sprintf("[tool_output] %s", output),
-						HasText:   true,
-					}, true
-				case "message":
-					role := jsonStringField(payload, "role")
-					if role == "developer" || role == "system" {
-						if !needToolText {
-							return ParsedRecordContent{IsMessage: false}, true
-						}
-						_, extracted, extOK := extractMessageFromJSON(surfaceRole, raw, obj)
-						if !extOK {
-							return ParsedRecordContent{}, false
-						}
-						return ParsedRecordContent{
-							IsMessage: false,
-							Text:      fmt.Sprintf("[context] %s", extracted),
-							HasText:   true,
-						}, true
-					}
-					mappedRole, text, extOK := extractMessageFromJSON(surfaceRole, raw, obj)
+					_, txt, extOK := extractCodexMessage(surfaceRole, raw, &env)
 					if !extOK {
 						return ParsedRecordContent{}, false
 					}
-					return ParsedRecordContent{IsMessage: true, Role: mappedRole, Text: text, HasText: true}, true
-				default:
+					return ParsedRecordContent{IsMessage: false, Text: "[context] " + txt, HasText: true}, true
+				}
+				role, txt, extOK := extractCodexMessage(surfaceRole, raw, &env)
+				if !extOK {
 					return ParsedRecordContent{}, false
 				}
+				return ParsedRecordContent{IsMessage: true, Role: role, Text: txt, HasText: true}, true
+			default:
+				return ParsedRecordContent{}, false
 			}
 		}
 		if hasSurface {
@@ -373,209 +330,261 @@ func parseCodexRecordContent(rec store.SourceRecord, needToolText bool) (ParsedR
 	}
 }
 
+func extractCodexMessage(surfaceRole model.SourceRole, raw string, parsed *codexEnvelope) (string, string, bool) {
+	role := "message"
+	switch surfaceRole {
+	case model.SourceRoleUser:
+		role = "user"
+	case model.SourceRoleAssistant:
+		role = "assistant"
+	}
+	if parsed == nil {
+		var env codexEnvelope
+		if json.Unmarshal([]byte(raw), &env) == nil && env.Type != "" {
+			parsed = &env
+		}
+	}
+	extracted := raw
+	if parsed != nil {
+		p := parsed.Payload
+		switch parsed.Type {
+		case "event_msg":
+			switch p.Type {
+			case "user_message":
+				role = "user"
+				if p.Message != nil {
+					extracted = *p.Message
+				}
+			case "agent_message":
+				role = "assistant"
+				if p.Message != nil {
+					extracted = *p.Message
+				}
+			case "item_completed":
+				if p.Item != nil {
+					if p.Item.Type == "UserMessage" {
+						role = "user"
+					} else if p.Item.Type == "AgentMessage" {
+						role = "assistant"
+					}
+					if txt, ok := decodeTextBlocks(p.Item.Content, "", " "); ok {
+						extracted = txt
+					}
+				}
+			}
+		case "response_item":
+			if p.Role == "user" || p.Role == "assistant" {
+				role = p.Role
+			}
+			if txt, ok := decodeTextBlocks(p.Content, "", " "); ok {
+				extracted = txt
+			}
+		}
+	}
+	if strings.TrimSpace(extracted) == "" {
+		return "", "", false
+	}
+	return role, extracted, true
+}
+
+type piEnvelope struct {
+	Type    string          `json:"type"`
+	Summary string          `json:"summary"`
+	Content json.RawMessage `json:"content"`
+	Message *struct {
+		Role               string          `json:"role"`
+		Content            json.RawMessage `json:"content"`
+		ToolName           string          `json:"toolName"`
+		IsError            bool            `json:"isError"`
+		ExcludeFromContext bool            `json:"excludeFromContext"`
+		Command            string          `json:"command"`
+		Output             string          `json:"output"`
+		ExitCode           *int64          `json:"exitCode"`
+		Summary            string          `json:"summary"`
+	} `json:"message"`
+}
+
 func parsePiRecordContent(rec store.SourceRecord, needToolText bool) (ParsedRecordContent, bool) {
-	role := model.ObservationRole(rec.ObservationRole)
-	if role == model.ObservationRoleStateProbe || role == model.ObservationRoleLifecycle || rec.HasUnsupportedClass {
+	if r := model.ObservationRole(rec.ObservationRole); r == model.ObservationRoleStateProbe || r == model.ObservationRoleLifecycle || rec.HasUnsupportedClass {
 		return ParsedRecordContent{}, false
 	}
 	raw, _, ok := ReadRecordTextWithOrigin(rec)
 	if !ok {
 		return ParsedRecordContent{}, false
 	}
-	obj, ok := parseJSONObject(raw)
-	if !ok {
+	var env piEnvelope
+	if json.Unmarshal([]byte(raw), &env) != nil {
 		return ParsedRecordContent{}, false
 	}
-	switch jsonStringField(obj, "type") {
+	switch env.Type {
 	case "branch_summary":
-		summary := strings.TrimSpace(jsonStringField(obj, "summary"))
-		if summary == "" {
-			return ParsedRecordContent{}, false
-		}
-		res := ParsedRecordContent{IsMessage: false}
-		if needToolText {
-			res.Text = fmt.Sprintf("[branch_abandoned] %s", summary)
-			res.HasText = true
-		}
-		return res, true
-
+		return taggedNonMessage("[branch_abandoned] ", strings.TrimSpace(env.Summary), needToolText)
 	case "custom_message":
-		text, textOK := extractPiTextOnly(obj["content"])
-		if !textOK {
+		txt, ok := decodeTextBlocks(env.Content, "text", "\n")
+		if !ok {
 			return ParsedRecordContent{}, false
 		}
-		res := ParsedRecordContent{IsMessage: false}
-		if needToolText {
-			res.Text = fmt.Sprintf("[context] %s", text)
-			res.HasText = true
-		}
-		return res, true
-
+		return taggedNonMessage("[context] ", txt, needToolText)
 	case "message":
-		msgObj, msgOK := jsonObjectField(obj, "message")
-		if !msgOK {
+		if env.Message == nil {
 			return ParsedRecordContent{}, false
 		}
-		switch jsonStringField(msgObj, "role") {
+		m := env.Message
+		switch m.Role {
 		case "user":
-			text, textOK := extractPiTextOnly(msgObj["content"])
-			if !textOK {
+			txt, ok := decodeTextBlocks(m.Content, "text", "\n")
+			if !ok {
 				return ParsedRecordContent{}, false
 			}
-			return ParsedRecordContent{IsMessage: true, Role: "user", Text: text, HasText: true}, true
-
+			return ParsedRecordContent{IsMessage: true, Role: "user", Text: txt, HasText: true}, true
 		case "assistant":
-			contentRaw, exists := msgObj["content"]
-			if !exists {
+			if len(bytes.TrimSpace(m.Content)) == 0 {
 				return ParsedRecordContent{}, false
 			}
-			text, hasText := extractPiTextOnly(contentRaw)
-			toolCalls := extractPiToolCalls(contentRaw)
-			return composeAssistantContent(text, hasText, toolCalls, needToolText)
-
+			txt, hasText := decodeTextBlocks(m.Content, "text", "\n")
+			return composeAssistantContent(txt, hasText, decodePiToolCalls(m.Content), needToolText)
 		case "toolResult":
-			toolName := strings.TrimSpace(jsonStringField(msgObj, "toolName"))
-			if toolName == "" {
-				toolName = "tool"
+			name := strings.TrimSpace(m.ToolName)
+			if name == "" {
+				name = "tool"
 			}
-			isErr := jsonBoolField(msgObj, "isError")
 			suffix := ""
-			if isErr {
+			if m.IsError {
 				suffix = ":err"
 			}
 			res := ParsedRecordContent{IsMessage: false}
 			if needToolText {
-				body, _ := extractPiTextOnly(msgObj["content"])
-				if body == "" {
-					res.Text = fmt.Sprintf("[tool_output:%s%s]", toolName, suffix)
-				} else {
-					res.Text = fmt.Sprintf("[tool_output:%s%s] %s", toolName, suffix, body)
+				body, _ := decodeTextBlocks(m.Content, "text", "\n")
+				res.Text = fmt.Sprintf("[tool_output:%s%s]", name, suffix)
+				if body != "" {
+					res.Text += " " + body
 				}
 				res.HasText = true
 			}
 			return res, true
-
 		case "bashExecution":
-			if jsonBoolField(msgObj, "excludeFromContext") {
+			if m.ExcludeFromContext {
 				return ParsedRecordContent{}, false
 			}
 			res := ParsedRecordContent{IsMessage: false}
 			if needToolText {
-				cmd := strings.TrimSpace(jsonStringField(msgObj, "command"))
-				output := strings.TrimSpace(jsonStringField(msgObj, "output"))
 				exitStr := "?"
-				if code, hasCode := jsonInt64Field(msgObj, "exitCode"); hasCode {
-					exitStr = strconv.FormatInt(code, 10)
+				if m.ExitCode != nil {
+					exitStr = strconv.FormatInt(*m.ExitCode, 10)
 				}
-				if output == "" {
-					res.Text = fmt.Sprintf("[bash exit=%s] $ %s", exitStr, cmd)
-				} else {
-					res.Text = fmt.Sprintf("[bash exit=%s] $ %s\n%s", exitStr, cmd, output)
+				res.Text = fmt.Sprintf("[bash exit=%s] $ %s", exitStr, strings.TrimSpace(m.Command))
+				if out := strings.TrimSpace(m.Output); out != "" {
+					res.Text += "\n" + out
 				}
 				res.HasText = true
 			}
 			return res, true
-
 		case "branchSummary":
-			summary := strings.TrimSpace(jsonStringField(msgObj, "summary"))
-			if summary == "" {
-				return ParsedRecordContent{}, false
-			}
-			res := ParsedRecordContent{IsMessage: false}
-			if needToolText {
-				res.Text = fmt.Sprintf("[branch_abandoned] %s", summary)
-				res.HasText = true
-			}
-			return res, true
-
+			return taggedNonMessage("[branch_abandoned] ", strings.TrimSpace(m.Summary), needToolText)
 		case "custom":
-			text, textOK := extractPiTextOnly(msgObj["content"])
-			if !textOK {
+			txt, ok := decodeTextBlocks(m.Content, "text", "\n")
+			if !ok {
 				return ParsedRecordContent{}, false
 			}
-			res := ParsedRecordContent{IsMessage: false}
-			if needToolText {
-				res.Text = fmt.Sprintf("[context] %s", text)
-				res.HasText = true
-			}
-			return res, true
-
-		default:
-			return ParsedRecordContent{}, false
+			return taggedNonMessage("[context] ", txt, needToolText)
 		}
-	default:
-		return ParsedRecordContent{}, false
 	}
+	return ParsedRecordContent{}, false
+}
+
+type agyEnvelope struct {
+	Type      string          `json:"type"`
+	Content   *string         `json:"content"`
+	Error     string          `json:"error"`
+	ToolCalls []toolCallBlock `json:"tool_calls"`
+}
+
+type toolCallBlock struct {
+	Type      string          `json:"type"`
+	Name      string          `json:"name"`
+	Text      string          `json:"text"`
+	Arguments json.RawMessage `json:"arguments"`
+	Args      json.RawMessage `json:"args"`
 }
 
 func parseAgyRecordContent(rec store.SourceRecord, needToolText bool) (ParsedRecordContent, bool) {
-	role := model.ObservationRole(rec.ObservationRole)
-	if role == model.ObservationRoleStateProbe || role == model.ObservationRoleLifecycle || rec.HasUnsupportedClass {
+	if r := model.ObservationRole(rec.ObservationRole); r == model.ObservationRoleStateProbe || r == model.ObservationRoleLifecycle || rec.HasUnsupportedClass {
 		return ParsedRecordContent{}, false
 	}
 	raw, fromSurface, ok := ReadRecordTextWithOrigin(rec)
 	if !ok {
 		return ParsedRecordContent{}, false
 	}
-	obj, ok := parseJSONObject(raw)
-	if !ok {
+	var env agyEnvelope
+	if json.Unmarshal([]byte(raw), &env) != nil {
 		return ParsedRecordContent{}, false
 	}
-	switch jsonStringField(obj, "type") {
+	switch env.Type {
 	case "USER_INPUT":
-		content, hasContent := jsonStringFieldOK(obj, "content")
-		if !hasContent {
+		if env.Content == nil {
 			return ParsedRecordContent{}, false
 		}
+		content := *env.Content
 		if !fromSurface {
 			content = security.NormalizeAGYUserInput(content)
 		}
-		trimmed := strings.TrimSpace(content)
-		if trimmed == "" {
-			return ParsedRecordContent{}, false
+		if trimmed := strings.TrimSpace(content); trimmed != "" {
+			return ParsedRecordContent{IsMessage: true, Role: "user", Text: trimmed, HasText: true}, true
 		}
-		return ParsedRecordContent{IsMessage: true, Role: "user", Text: trimmed, HasText: true}, true
-
 	case "PLANNER_RESPONSE":
-		text := strings.TrimSpace(jsonStringField(obj, "content"))
-		hasText := text != ""
-		toolCalls := extractAgyToolCalls(obj["tool_calls"])
-		return composeAssistantContent(text, hasText, toolCalls, needToolText)
-
+		txt := ""
+		if env.Content != nil {
+			txt = strings.TrimSpace(*env.Content)
+		}
+		calls := make([]string, 0, len(env.ToolCalls))
+		for _, tc := range env.ToolCalls {
+			calls = append(calls, formatToolCall(tc.Name, tc.Args))
+		}
+		return composeAssistantContent(txt, txt != "", calls, needToolText)
 	case "GENERIC":
-		errStr := strings.TrimSpace(jsonStringField(obj, "error"))
+		errStr := strings.TrimSpace(env.Error)
 		suffix := ""
 		if errStr != "" {
 			suffix = ":err"
 		}
 		res := ParsedRecordContent{IsMessage: false}
 		if needToolText {
-			rawBody := strings.TrimSpace(stripAgyGenericTimestamps(jsonStringField(obj, "content")))
-			body := rawBody
+			body := ""
+			if env.Content != nil {
+				body = strings.TrimSpace(stripAgyGenericTimestamps(*env.Content))
+			}
 			if body == "" {
 				body = errStr
 			}
-			if body == "" {
-				res.Text = fmt.Sprintf("[tool_output%s]", suffix)
-			} else {
-				res.Text = fmt.Sprintf("[tool_output%s] %s", suffix, body)
+			res.Text = fmt.Sprintf("[tool_output%s]", suffix)
+			if body != "" {
+				res.Text += " " + body
 			}
 			res.HasText = true
 		}
 		return res, true
+	}
+	return ParsedRecordContent{}, false
+}
 
-	default:
+func taggedNonMessage(prefix, body string, needToolText bool) (ParsedRecordContent, bool) {
+	if body == "" {
 		return ParsedRecordContent{}, false
 	}
+	res := ParsedRecordContent{IsMessage: false}
+	if needToolText {
+		res.Text = prefix + body
+		res.HasText = true
+	}
+	return res, true
 }
 
 func composeAssistantContent(text string, hasText bool, toolCalls []string, needToolText bool) (ParsedRecordContent, bool) {
 	if hasText {
-		out := text
 		if needToolText && len(toolCalls) > 0 {
-			out = out + "\n" + strings.Join(toolCalls, "\n")
+			text += "\n" + strings.Join(toolCalls, "\n")
 		}
-		return ParsedRecordContent{IsMessage: true, Role: "assistant", Text: out, HasText: true}, true
+		return ParsedRecordContent{IsMessage: true, Role: "assistant", Text: text, HasText: true}, true
 	}
 	if len(toolCalls) > 0 {
 		res := ParsedRecordContent{IsMessage: false}
@@ -588,7 +597,7 @@ func composeAssistantContent(text string, hasText bool, toolCalls []string, need
 	return ParsedRecordContent{}, false
 }
 
-func extractPiTextOnly(raw json.RawMessage) (string, bool) {
+func decodeTextBlocks(raw json.RawMessage, filterType, sep string) (string, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return "", false
@@ -596,8 +605,10 @@ func extractPiTextOnly(raw json.RawMessage) (string, bool) {
 	if trimmed[0] == '"' {
 		var s string
 		if json.Unmarshal(trimmed, &s) == nil {
-			s = strings.TrimSpace(s)
-			if s != "" {
+			if filterType != "" {
+				s = strings.TrimSpace(s)
+			}
+			if strings.TrimSpace(s) != "" {
 				return s, true
 			}
 		}
@@ -606,198 +617,19 @@ func extractPiTextOnly(raw json.RawMessage) (string, bool) {
 	if trimmed[0] != '[' {
 		return "", false
 	}
-	var blocks []json.RawMessage
+	var blocks []toolCallBlock
 	if json.Unmarshal(trimmed, &blocks) != nil {
 		return "", false
 	}
 	parts := make([]string, 0, len(blocks))
-	for _, blkRaw := range blocks {
-		blk, ok := parseJSONObjectBytes(blkRaw)
-		if !ok || jsonStringField(blk, "type") != "text" {
+	for _, b := range blocks {
+		if filterType != "" && b.Type != filterType {
 			continue
 		}
-		t := strings.TrimSpace(jsonStringField(blk, "text"))
-		if t != "" {
-			parts = append(parts, t)
+		t := b.Text
+		if filterType != "" {
+			t = strings.TrimSpace(t)
 		}
-	}
-	if len(parts) == 0 {
-		return "", false
-	}
-	return strings.Join(parts, "\n"), true
-}
-
-func extractPiToolCalls(raw json.RawMessage) []string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return nil
-	}
-	var blocks []json.RawMessage
-	if json.Unmarshal(trimmed, &blocks) != nil {
-		return nil
-	}
-	var out []string
-	for _, blkRaw := range blocks {
-		blk, ok := parseJSONObjectBytes(blkRaw)
-		if !ok || jsonStringField(blk, "type") != "toolCall" {
-			continue
-		}
-		out = append(out, formatToolCallEntry(blk, "arguments"))
-	}
-	return out
-}
-
-func extractAgyToolCalls(raw json.RawMessage) []string {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return nil
-	}
-	var calls []json.RawMessage
-	if json.Unmarshal(trimmed, &calls) != nil {
-		return nil
-	}
-	var out []string
-	for _, callRaw := range calls {
-		call, ok := parseJSONObjectBytes(callRaw)
-		if !ok {
-			continue
-		}
-		out = append(out, formatToolCallEntry(call, "args"))
-	}
-	return out
-}
-
-func formatToolCallEntry(obj map[string]json.RawMessage, argsKey string) string {
-	name := strings.TrimSpace(jsonStringField(obj, "name"))
-	if name == "" {
-		name = "tool"
-	}
-	var argsStr string
-	if rawArgs, exists := obj[argsKey]; exists {
-		var compact bytes.Buffer
-		if json.Compact(&compact, rawArgs) == nil {
-			s := compact.String()
-			if s != "{}" && s != "null" {
-				argsStr = s
-			}
-		}
-	}
-	if argsStr == "" {
-		return fmt.Sprintf("[tool_call:%s]", name)
-	}
-	return fmt.Sprintf("[tool_call:%s] %s", name, argsStr)
-}
-
-func stripAgyGenericTimestamps(raw string) string {
-	cur := raw
-	for {
-		trimmed := strings.TrimLeft(cur, "\r\n")
-		if strings.HasPrefix(trimmed, "Created At:") || strings.HasPrefix(trimmed, "Completed At:") {
-			idx := strings.IndexByte(trimmed, '\n')
-			if idx < 0 {
-				return ""
-			}
-			cur = trimmed[idx+1:]
-		} else {
-			return trimmed
-		}
-	}
-}
-
-func extractMessageFull(surfaceRole model.SourceRole, raw string) (string, string, bool) {
-	obj, ok := parseJSONObject(raw)
-	if !ok {
-		return extractMessageFromJSON(surfaceRole, raw, nil)
-	}
-	return extractMessageFromJSON(surfaceRole, raw, obj)
-}
-
-func extractMessageFromJSON(surfaceRole model.SourceRole, raw string, obj map[string]json.RawMessage) (string, string, bool) {
-	defaultRole := "message"
-	switch surfaceRole {
-	case model.SourceRoleUser:
-		defaultRole = "user"
-	case model.SourceRoleAssistant:
-		defaultRole = "assistant"
-	}
-
-	role := defaultRole
-	extracted := raw
-	if obj != nil {
-		switch jsonStringField(obj, "type") {
-		case "event_msg":
-			if payload, ok := jsonObjectField(obj, "payload"); ok {
-				switch jsonStringField(payload, "type") {
-				case "user_message":
-					role = "user"
-					if m, ok := jsonStringFieldOK(payload, "message"); ok {
-						extracted = m
-					}
-				case "agent_message":
-					role = "assistant"
-					if m, ok := jsonStringFieldOK(payload, "message"); ok {
-						extracted = m
-					}
-				case "item_completed":
-					if item, ok := jsonObjectField(payload, "item"); ok {
-						switch jsonStringField(item, "type") {
-						case "UserMessage":
-							role = "user"
-						case "AgentMessage":
-							role = "assistant"
-						}
-						if text, ok := extractCodexContentText(item["content"]); ok {
-							extracted = text
-						}
-					}
-				}
-			}
-		case "response_item":
-			if payload, ok := jsonObjectField(obj, "payload"); ok {
-				switch jsonStringField(payload, "role") {
-				case "user":
-					role = "user"
-				case "assistant":
-					role = "assistant"
-				}
-				if text, ok := extractCodexContentText(payload["content"]); ok {
-					extracted = text
-				}
-			}
-		}
-	}
-	if strings.TrimSpace(extracted) == "" {
-		return "", "", false
-	}
-	return role, extracted, true
-}
-
-func extractCodexContentText(raw json.RawMessage) (string, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return "", false
-	}
-	if trimmed[0] == '"' {
-		var s string
-		if json.Unmarshal(trimmed, &s) == nil && strings.TrimSpace(s) != "" {
-			return s, true
-		}
-		return "", false
-	}
-	if trimmed[0] != '[' {
-		return "", false
-	}
-	var items []json.RawMessage
-	if json.Unmarshal(trimmed, &items) != nil {
-		return "", false
-	}
-	parts := make([]string, 0, len(items))
-	for _, itRaw := range items {
-		it, ok := parseJSONObjectBytes(itRaw)
-		if !ok {
-			continue
-		}
-		t := jsonStringField(it, "text")
 		if strings.TrimSpace(t) != "" {
 			parts = append(parts, t)
 		}
@@ -805,70 +637,51 @@ func extractCodexContentText(raw json.RawMessage) (string, bool) {
 	if len(parts) == 0 {
 		return "", false
 	}
-	return strings.Join(parts, " "), true
+	return strings.Join(parts, sep), true
 }
 
-func parseJSONObject(raw string) (map[string]json.RawMessage, bool) {
-	return parseJSONObjectBytes([]byte(raw))
+func decodePiToolCalls(raw json.RawMessage) []string {
+	if trimmed := bytes.TrimSpace(raw); len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil
+	}
+	var blocks []toolCallBlock
+	if json.Unmarshal(raw, &blocks) != nil {
+		return nil
+	}
+	var out []string
+	for _, b := range blocks {
+		if b.Type == "toolCall" {
+			out = append(out, formatToolCall(b.Name, b.Arguments))
+		}
+	}
+	return out
 }
 
-func parseJSONObjectBytes(raw []byte) (map[string]json.RawMessage, bool) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return nil, false
+func formatToolCall(name string, rawArgs json.RawMessage) string {
+	if name = strings.TrimSpace(name); name == "" {
+		name = "tool"
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
-		return nil, false
+	if len(rawArgs) > 0 {
+		var compact bytes.Buffer
+		if json.Compact(&compact, rawArgs) == nil {
+			if s := compact.String(); s != "{}" && s != "null" {
+				return fmt.Sprintf("[tool_call:%s] %s", name, s)
+			}
+		}
 	}
-	return obj, true
+	return fmt.Sprintf("[tool_call:%s]", name)
 }
 
-func jsonObjectField(obj map[string]json.RawMessage, key string) (map[string]json.RawMessage, bool) {
-	raw, exists := obj[key]
-	if !exists {
-		return nil, false
+func stripAgyGenericTimestamps(raw string) string {
+	for {
+		trimmed := strings.TrimLeft(raw, "\r\n")
+		if !strings.HasPrefix(trimmed, "Created At:") && !strings.HasPrefix(trimmed, "Completed At:") {
+			return trimmed
+		}
+		idx := strings.IndexByte(trimmed, '\n')
+		if idx < 0 {
+			return ""
+		}
+		raw = trimmed[idx+1:]
 	}
-	return parseJSONObjectBytes(raw)
-}
-
-func jsonStringField(obj map[string]json.RawMessage, key string) string {
-	s, _ := jsonStringFieldOK(obj, key)
-	return s
-}
-
-func jsonStringFieldOK(obj map[string]json.RawMessage, key string) (string, bool) {
-	raw, exists := obj[key]
-	if !exists {
-		return "", false
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return "", false
-	}
-	return s, true
-}
-
-func jsonBoolField(obj map[string]json.RawMessage, key string) bool {
-	raw, exists := obj[key]
-	if !exists {
-		return false
-	}
-	var b bool
-	if err := json.Unmarshal(raw, &b); err != nil {
-		return false
-	}
-	return b
-}
-
-func jsonInt64Field(obj map[string]json.RawMessage, key string) (int64, bool) {
-	raw, exists := obj[key]
-	if !exists {
-		return 0, false
-	}
-	var n int64
-	if err := json.Unmarshal(raw, &n); err != nil {
-		return 0, false
-	}
-	return n, true
 }

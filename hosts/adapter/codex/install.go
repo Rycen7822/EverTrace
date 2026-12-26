@@ -3,13 +3,10 @@ package codex
 import (
 	"bytes"
 	"crypto/sha256"
-	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 
@@ -18,22 +15,26 @@ import (
 	"evertrace/hosts/adapter"
 
 	"github.com/pelletier/go-toml/v2"
-	"github.com/pelletier/go-toml/v2/unstable"
 )
 
 const (
 	OwnedWiringBegin = "# BEGIN EverTrace managed wiring v1\n"
-
-	OwnedWiringEnd = "# END EverTrace managed wiring v1\n"
+	OwnedWiringEnd   = "# END EverTrace managed wiring v1\n"
 )
 
-var (
-	//go:embed templates/hooks.v1.template.json
-	hooksV1TemplateJSON []byte
+type hookEventSpec struct {
+	Event   string
+	Matcher string
+	Timeout int64
+}
 
-	//go:embed templates/mcp.v1.template.toml
-	mcpV1TemplateTOML []byte
-)
+var managedHookSpecs = []hookEventSpec{
+	{Event: "PostToolUse", Matcher: ".*", Timeout: 3},
+	{Event: "PreToolUse", Matcher: "^mcp__evertrace__evertrace$", Timeout: 3},
+	{Event: "SessionStart", Matcher: "startup", Timeout: 3},
+	{Event: "Stop", Timeout: 3},
+	{Event: "UserPromptSubmit", Timeout: 3},
+}
 
 var managedHookEvents = []string{
 	"PostToolUse",
@@ -60,29 +61,14 @@ type InstalledWiringInfo struct {
 	FileID         security.FileIdentity
 }
 
-type templateHookCommand struct {
-	Type    string `json:"type"`
-	Command string `json:"command"`
-	Timeout int64  `json:"timeout"`
-}
-
-type templateHookEntry struct {
-	Matcher string                `json:"matcher,omitempty"`
-	Hooks   []templateHookCommand `json:"hooks"`
-}
-
-type templateHooksDoc struct {
-	Hooks map[string][]templateHookEntry `json:"hooks"`
-}
-
-type templateMCPServer struct {
-	Command      string   `toml:"command"`
-	Args         []string `toml:"args"`
-	EnabledTools []string `toml:"enabled_tools"`
-}
-
-type templateMCPDoc struct {
-	MCPServers map[string]templateMCPServer `toml:"mcp_servers"`
+type managedBlockData struct {
+	canonical      []byte
+	mcpCommand     string
+	mcpArgs        []string
+	preToolHookCmd string
+	preservedExtra string
+	beginStart     int
+	endEnd         int
 }
 
 func RenderManagedWiring(dataRoot, hookBin, mcpBin, configPath, hostExe, hostConfig string) ([]byte, error) {
@@ -97,108 +83,41 @@ func RenderManagedWiring(dataRoot, hookBin, mcpBin, configPath, hostExe, hostCon
 	if err != nil {
 		return nil, err
 	}
-
-	var mcpDoc templateMCPDoc
-	if err := toml.Unmarshal(mcpV1TemplateTOML, &mcpDoc); err != nil {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	srv, ok := mcpDoc.MCPServers["evertrace"]
-	if !ok || len(srv.EnabledTools) == 0 {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	srv.Command = mcpBin
-	srv.Args = mcpArgs
-
-	var hooksDoc templateHooksDoc
-	if err := json.Unmarshal(hooksV1TemplateJSON, &hooksDoc); err != nil {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	for _, ev := range managedHookEvents {
-		entries := hooksDoc.Hooks[ev]
-		if len(entries) != 1 || len(entries[0].Hooks) != 1 {
-			return nil, adapter.ErrInstallInvalidType
-		}
-		entries[0].Hooks[0].Command = hookCmd
-		hooksDoc.Hooks[ev] = entries
-	}
-	return formatCanonicalWiringBlock(hooksDoc.Hooks, srv)
+	return formatCanonicalWiringBlock(hookCmd, mcpBin, mcpArgs, []string{"evertrace"}), nil
 }
 
-func formatCanonicalWiringBlock(hooks map[string][]templateHookEntry, srv templateMCPServer) ([]byte, error) {
+func formatCanonicalWiringBlock(hookCmd, mcpBin string, mcpArgs, enabledTools []string) []byte {
 	var b strings.Builder
 	b.WriteString(OwnedWiringBegin)
-	for _, ev := range managedHookEvents {
-		entries := hooks[ev]
-		if len(entries) != 1 || len(entries[0].Hooks) != 1 {
-			return nil, adapter.ErrInstallInvalidType
-		}
-		entry := entries[0]
-		cmd := entry.Hooks[0]
+	for _, spec := range managedHookSpecs {
 		b.WriteString("[[hooks.")
-		b.WriteString(ev)
+		b.WriteString(spec.Event)
 		b.WriteString("]]\n")
-		if entry.Matcher != "" {
+		if spec.Matcher != "" {
 			b.WriteString("matcher = ")
-			b.WriteString(formatTOMLString(entry.Matcher))
+			b.WriteString(strconv.Quote(spec.Matcher))
 			b.WriteByte('\n')
 		}
-		b.WriteByte('\n')
-		b.WriteString("[[hooks.")
-		b.WriteString(ev)
+		b.WriteString("\n[[hooks.")
+		b.WriteString(spec.Event)
 		b.WriteString(".hooks]]\n")
 		b.WriteString("command = ")
-		b.WriteString(formatTOMLString(cmd.Command))
+		b.WriteString(strconv.Quote(hookCmd))
 		b.WriteByte('\n')
 		b.WriteString("timeout = ")
-		b.WriteString(strconv.FormatInt(cmd.Timeout, 10))
-		b.WriteByte('\n')
-		b.WriteString("type = ")
-		b.WriteString(formatTOMLString(cmd.Type))
-		b.WriteString("\n\n")
+		b.WriteString(strconv.FormatInt(spec.Timeout, 10))
+		b.WriteString("\ntype = \"command\"\n\n")
 	}
 	b.WriteString("[mcp_servers.evertrace]\n")
 	b.WriteString("args = ")
-	b.WriteString(formatTOMLStringArray(srv.Args))
-	b.WriteByte('\n')
-	b.WriteString("command = ")
-	b.WriteString(formatTOMLString(srv.Command))
-	b.WriteByte('\n')
-	b.WriteString("enabled_tools = ")
-	b.WriteString(formatTOMLStringArray(srv.EnabledTools))
+	b.WriteString(formatTOMLStringArray(mcpArgs))
+	b.WriteString("\ncommand = ")
+	b.WriteString(strconv.Quote(mcpBin))
+	b.WriteString("\nenabled_tools = ")
+	b.WriteString(formatTOMLStringArray(enabledTools))
 	b.WriteByte('\n')
 	b.WriteString(OwnedWiringEnd)
-	return []byte(b.String()), nil
-}
-
-func formatTOMLString(s string) string {
-	var b strings.Builder
-	b.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '\\':
-			b.WriteString(`\\`)
-		case '"':
-			b.WriteString(`\"`)
-		case '\b':
-			b.WriteString(`\b`)
-		case '\t':
-			b.WriteString(`\t`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\f':
-			b.WriteString(`\f`)
-		case '\r':
-			b.WriteString(`\r`)
-		default:
-			if r < 0x20 || r == 0x7f {
-				fmt.Fprintf(&b, `\u%04x`, r)
-			} else {
-				b.WriteRune(r)
-			}
-		}
-	}
-	b.WriteByte('"')
-	return b.String()
+	return []byte(b.String())
 }
 
 func formatTOMLStringArray(items []string) string {
@@ -208,347 +127,152 @@ func formatTOMLStringArray(items []string) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(formatTOMLString(item))
+		b.WriteString(strconv.Quote(item))
 	}
 	b.WriteByte(']')
 	return b.String()
 }
 
-type byteSpan struct {
-	start int
-	end   int
-}
-
-type valueSpan struct {
-	span  byteSpan
-	value any
-	toml  string
-}
-
-type wiringDeclarations struct {
-	canonical []byte
-	unowned   map[string]any
-	values    map[string]valueSpan
-	removals  []byteSpan
-}
-
-func findWiringMarkers(text string) (beginSpan, endSpan byteSpan, err error) {
-	start := strings.Index(text, OwnedWiringBegin)
-	if start < 0 {
-		return byteSpan{}, byteSpan{}, adapter.ErrInstallInvalidType
+func findWiringMarkers(text string) (beginStart, beginEnd, endStart, endEnd int, err error) {
+	beginStart = strings.Index(text, OwnedWiringBegin)
+	if beginStart < 0 {
+		return 0, 0, 0, 0, adapter.ErrInstallInvalidType
 	}
-	afterBegin := start + len(OwnedWiringBegin)
-	relEnd := strings.Index(text[afterBegin:], OwnedWiringEnd)
+	beginEnd = beginStart + len(OwnedWiringBegin)
+	relEnd := strings.Index(text[beginEnd:], OwnedWiringEnd)
 	if relEnd < 0 {
-		return byteSpan{}, byteSpan{}, adapter.ErrInstallInvalidType
+		return 0, 0, 0, 0, adapter.ErrInstallInvalidType
 	}
-	endStart := afterBegin + relEnd
-	endEnd := endStart + len(OwnedWiringEnd)
-
-	if strings.Contains(text[:start], OwnedWiringEnd) ||
-		strings.Contains(text[afterBegin:endStart], OwnedWiringBegin) ||
+	endStart = beginEnd + relEnd
+	endEnd = endStart + len(OwnedWiringEnd)
+	if strings.Contains(text[:beginStart], OwnedWiringEnd) ||
+		strings.Contains(text[beginEnd:endStart], OwnedWiringBegin) ||
 		strings.Contains(text[endEnd:], OwnedWiringBegin) ||
 		strings.Contains(text[endEnd:], OwnedWiringEnd) {
-		return byteSpan{}, byteSpan{}, adapter.ErrInstallInvalidType
+		return 0, 0, 0, 0, adapter.ErrInstallInvalidType
 	}
-	return byteSpan{start: start, end: afterBegin}, byteSpan{start: endStart, end: endEnd}, nil
+	return beginStart, beginEnd, endStart, endEnd, nil
 }
 
-func parseWiringDeclarations(data []byte) (*wiringDeclarations, error) {
+func isManagedSectionHeader(trimmedLine string) bool {
+	hdr := trimmedLine
+	if idx := strings.IndexByte(hdr, '#'); idx >= 0 {
+		hdr = strings.TrimSpace(hdr[:idx])
+	}
+	if hdr == "[mcp_servers.evertrace]" {
+		return true
+	}
+	if strings.HasPrefix(hdr, "[[hooks.") && strings.HasSuffix(hdr, "]]") {
+		inner := hdr[len("[[hooks.") : len(hdr)-2]
+		if isManagedHookEvent(inner) {
+			return true
+		}
+		if strings.HasSuffix(inner, ".hooks") && isManagedHookEvent(strings.TrimSuffix(inner, ".hooks")) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitManagedBlock separates EverTrace-managed TOML sections from Codex-appended tables
+// (e.g. [hooks.state.*], [projects.*], [mcp_servers.evertrace.tools.*]) inside the markers.
+func splitManagedBlock(block string) (managedPart, extraPart string) {
+	var managed, extra strings.Builder
+	inManaged := true
+	for len(block) > 0 {
+		nl := strings.IndexByte(block, '\n')
+		var line string
+		if nl >= 0 {
+			line = block[:nl+1]
+			block = block[nl+1:]
+		} else {
+			line = block
+			block = ""
+		}
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") {
+			inManaged = isManagedSectionHeader(trim)
+		}
+		if inManaged {
+			managed.WriteString(line)
+		} else {
+			extra.WriteString(line)
+		}
+	}
+	return managed.String(), extra.String()
+}
+
+func parseManagedBlock(data []byte) (*managedBlockData, error) {
 	text := string(data)
-	begin, end, err := findWiringMarkers(text)
+	bStart, bEnd, eStart, eEnd, err := findWiringMarkers(text)
 	if err != nil {
 		return nil, err
 	}
-	within := func(sp byteSpan) bool {
-		return sp.start >= begin.end && sp.end <= end.start
-	}
 
-	var unowned map[string]any
-	if err := toml.Unmarshal(data, &unowned); err != nil {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	if unowned == nil {
-		unowned = make(map[string]any)
-	}
-
-	var p unstable.Parser
-	p.KeepComments = true
-	p.Reset(data)
-
-	type ownedEventState struct {
-		arrayIdx          int
-		seen              bool
-		headerSpan        byteSpan
-		hasMatcher        bool
-		matcherVal        string
-		matcherSpan       byteSpan
-		matcherLine       byteSpan
-		hookSubCount      int
-		hookSubHeaderSpan byteSpan
-		hookInline        bool
-		hookFields        map[string]valueSpan
-		hookLines         []byteSpan
-	}
-	events := make(map[string]*ownedEventState, len(managedHookEvents))
-	eventArrayCounts := make(map[string]int, len(managedHookEvents))
-
-	type mcpState struct {
-		seen          bool
-		headerSpan    byteSpan
-		hasInlineTool bool
-		fields        map[string]valueSpan
-		lines         []byteSpan
-	}
-	mcp := &mcpState{fields: make(map[string]valueSpan)}
-
-	var (
-		curSection        []string
-		curOwnedEvent     string
-		curOwnedEventSub  bool
-		curOwnedMCP       bool
-		curMCPTools       bool
-		curMCPToolsDirect bool
-	)
-
-	for p.NextExpression() {
-		expr := p.Expression()
-		switch expr.Kind {
-		case unstable.Comment:
-			continue
-		case unstable.Table, unstable.ArrayTable:
-			keys := collectKeys(expr.Key())
-			hdrSpan, ok := computeTableHeaderLineSpan(data, expr)
-			if !ok {
-				return nil, adapter.ErrInstallInvalidType
-			}
-			curSection = keys
-			curOwnedEvent = ""
-			curOwnedEventSub = false
-			curOwnedMCP = false
-			curMCPTools = false
-			curMCPToolsDirect = false
-
-			inOwned := within(hdrSpan)
-
-			if expr.Kind == unstable.ArrayTable && len(keys) == 2 && keys[0] == "hooks" && isManagedHookEvent(keys[1]) {
-				ev := keys[1]
-				idx := eventArrayCounts[ev]
-				eventArrayCounts[ev] = idx + 1
-				if inOwned {
-					if events[ev] != nil {
-						return nil, adapter.ErrInstallInvalidType
-					}
-					events[ev] = &ownedEventState{
-						arrayIdx:   idx,
-						seen:       true,
-						headerSpan: hdrSpan,
-						hookFields: make(map[string]valueSpan),
-					}
-					curOwnedEvent = ev
-				}
-			} else if expr.Kind == unstable.ArrayTable && len(keys) == 3 && keys[0] == "hooks" && isManagedHookEvent(keys[1]) && keys[2] == "hooks" {
-				ev := keys[1]
-				st := events[ev]
-				if inOwned {
-					if st == nil || eventArrayCounts[ev]-1 != st.arrayIdx {
-						return nil, adapter.ErrInstallInvalidType
-					}
-					st.hookSubCount++
-					if st.hookSubCount > 1 {
-						return nil, adapter.ErrInstallInvalidType
-					}
-					st.hookSubHeaderSpan = hdrSpan
-					curOwnedEvent = ev
-					curOwnedEventSub = true
-				} else if st != nil && eventArrayCounts[ev]-1 == st.arrayIdx {
-					return nil, adapter.ErrInstallInvalidType
-				}
-			} else if expr.Kind == unstable.Table && len(keys) == 2 && keys[0] == "mcp_servers" && keys[1] == "evertrace" {
-				if !inOwned || mcp.seen {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				mcp.seen = true
-				mcp.headerSpan = hdrSpan
-				curOwnedMCP = true
-			} else if expr.Kind == unstable.Table && len(keys) >= 3 && keys[0] == "mcp_servers" && keys[1] == "evertrace" {
-				if keys[2] != "tools" {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				curMCPTools = true
-			}
-
-		case unstable.KeyValue:
-			keys := collectKeys(expr.Key())
-			kvLine, valSpan, ok := computeKeyValueSpans(data, expr)
-			if !ok {
-				return nil, adapter.ErrInstallInvalidType
-			}
-			inOwned := within(kvLine)
-
-			switch {
-			case curOwnedEvent != "" && !curOwnedEventSub:
-				if !inOwned {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				st := events[curOwnedEvent]
-				if len(keys) != 1 {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				switch keys[0] {
-				case "matcher":
-					s, err := decodeTOMLStringValue(data[valSpan.start:valSpan.end])
-					if err != nil || st.hasMatcher {
-						return nil, adapter.ErrInstallInvalidType
-					}
-					st.hasMatcher = true
-					st.matcherVal = s
-					st.matcherSpan = valSpan
-					st.matcherLine = kvLine
-				default:
-					return nil, adapter.ErrInstallInvalidType
-				}
-
-			case curOwnedEvent != "" && curOwnedEventSub:
-				if !inOwned {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				st := events[curOwnedEvent]
-				if len(keys) != 1 {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				k := keys[0]
-				if k != "type" && k != "command" && k != "timeout" {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				if _, dup := st.hookFields[k]; dup {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				val, err := decodeTOMLScalarOrArray(data[valSpan.start:valSpan.end])
-				if err != nil {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				st.hookFields[k] = valueSpan{
-					span:  valSpan,
-					value: val,
-					toml:  string(data[valSpan.start:valSpan.end]),
-				}
-				st.hookLines = append(st.hookLines, kvLine)
-
-			case curOwnedMCP:
-				if !inOwned {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				if len(keys) >= 1 && keys[0] == "tools" {
-					mcp.hasInlineTool = true
-					curMCPToolsDirect = true
-					continue
-				}
-				if len(keys) != 1 {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				k := keys[0]
-				if k != "command" && k != "args" && k != "enabled_tools" {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				if _, dup := mcp.fields[k]; dup {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				val, err := decodeTOMLScalarOrArray(data[valSpan.start:valSpan.end])
-				if err != nil {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				mcp.fields[k] = valueSpan{
-					span:  valSpan,
-					value: val,
-					toml:  string(data[valSpan.start:valSpan.end]),
-				}
-				mcp.lines = append(mcp.lines, kvLine)
-
-			case curMCPTools || curMCPToolsDirect:
-			default:
-				if len(curSection) == 0 && len(keys) >= 2 && keys[0] == "mcp_servers" && keys[1] == "evertrace" {
-					if len(keys) < 3 || keys[2] != "tools" {
-						return nil, adapter.ErrInstallInvalidType
-					}
-				}
-			}
-		}
-	}
-	if err := p.Error(); err != nil {
+	var fullDoc map[string]any
+	if err := toml.Unmarshal(data, &fullDoc); err != nil {
 		return nil, adapter.ErrInstallInvalidType
 	}
 
-	if !mcp.seen {
+	managedPart, extraPart := splitManagedBlock(text[bEnd:eStart])
+	var doc map[string]any
+	if err := toml.Unmarshal([]byte(managedPart), &doc); err != nil || doc == nil {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	values := make(map[string]valueSpan)
-	removals := []byteSpan{begin, end}
-
-	extractedHooks := make(map[string][]templateHookEntry, len(managedHookEvents))
-	hooksMap, _ := unowned["hooks"].(map[string]any)
-	if hooksMap == nil {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	for _, ev := range managedHookEvents {
-		st := events[ev]
-		if st == nil || !st.seen || st.hookSubCount != 1 {
+	for k := range doc {
+		if k != "hooks" && k != "mcp_servers" {
 			return nil, adapter.ErrInstallInvalidType
 		}
-		typeField, okT := st.hookFields["type"]
-		cmdField, okC := st.hookFields["command"]
-		toField, okTo := st.hookFields["timeout"]
-		if !okT || !okC || !okTo || len(st.hookFields) != 3 {
-			return nil, adapter.ErrInstallInvalidType
-		}
-		typeStr, ok1 := typeField.value.(string)
-		cmdStr, ok2 := cmdField.value.(string)
-		timeoutVal, ok3 := toField.value.(int64)
-		if !ok1 || !ok2 || !ok3 {
-			return nil, adapter.ErrInstallInvalidType
-		}
-
-		evSlice, ok := hooksMap[ev].([]any)
-		if !ok || st.arrayIdx < 0 || st.arrayIdx >= len(evSlice) {
-			return nil, adapter.ErrInstallInvalidType
-		}
-		evSlice = append(evSlice[:st.arrayIdx], evSlice[st.arrayIdx+1:]...)
-		if len(evSlice) == 0 {
-			delete(hooksMap, ev)
-		} else {
-			hooksMap[ev] = evSlice
-		}
-
-		extractedHooks[ev] = []templateHookEntry{{
-			Matcher: st.matcherVal,
-			Hooks: []templateHookCommand{{
-				Type:    typeStr,
-				Command: cmdStr,
-				Timeout: timeoutVal,
-			}},
-		}}
-
-		removals = append(removals, st.headerSpan, st.hookSubHeaderSpan)
-		if st.hasMatcher {
-			removals = append(removals, st.matcherLine)
-			values[ev+".matcher"] = valueSpan{
-				span:  st.matcherSpan,
-				value: st.matcherVal,
-				toml:  formatTOMLString(st.matcherVal),
-			}
-		}
-		removals = append(removals, st.hookLines...)
-		values[ev+".type"] = valueSpan{span: typeField.span, value: typeStr, toml: formatTOMLString(typeStr)}
-		values[ev+".command"] = valueSpan{span: cmdField.span, value: cmdStr, toml: formatTOMLString(cmdStr)}
-		values[ev+".timeout"] = valueSpan{span: toField.span, value: timeoutVal, toml: strconv.FormatInt(timeoutVal, 10)}
 	}
 
-	serversMap, _ := unowned["mcp_servers"].(map[string]any)
-	evertraceMap, _ := serversMap["evertrace"].(map[string]any)
-	if evertraceMap == nil {
+	hooksMap, ok := doc["hooks"].(map[string]any)
+	if !ok || len(hooksMap) != len(managedHookSpecs) {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	for k, v := range evertraceMap {
+	var hookCmd string
+	for _, spec := range managedHookSpecs {
+		arr, ok := hooksMap[spec.Event].([]any)
+		if !ok || len(arr) != 1 {
+			return nil, adapter.ErrInstallInvalidType
+		}
+		entry, ok := arr[0].(map[string]any)
+		if !ok {
+			return nil, adapter.ErrInstallInvalidType
+		}
+		matcher, _ := entry["matcher"].(string)
+		if matcher != spec.Matcher {
+			return nil, adapter.ErrInstallInvalidType
+		}
+		sub, ok := entry["hooks"].([]any)
+		if !ok || len(sub) != 1 {
+			return nil, adapter.ErrInstallInvalidType
+		}
+		cmdObj, ok := sub[0].(map[string]any)
+		if !ok || len(cmdObj) != 3 {
+			return nil, adapter.ErrInstallInvalidType
+		}
+		tStr, ok1 := cmdObj["type"].(string)
+		cStr, ok2 := cmdObj["command"].(string)
+		toVal, ok3 := cmdObj["timeout"].(int64)
+		if !ok1 || !ok2 || !ok3 || tStr != "command" || toVal != spec.Timeout {
+			return nil, adapter.ErrInstallInvalidType
+		}
+		if hookCmd == "" {
+			hookCmd = cStr
+		} else if hookCmd != cStr {
+			return nil, adapter.ErrInstallInvalidType
+		}
+	}
+
+	servers, ok := doc["mcp_servers"].(map[string]any)
+	if !ok || len(servers) != 1 {
+		return nil, adapter.ErrInstallInvalidType
+	}
+	et, ok := servers["evertrace"].(map[string]any)
+	if !ok {
+		return nil, adapter.ErrInstallInvalidType
+	}
+	for k, v := range et {
 		if k == "tools" {
 			if err := validateMCPApprovalState(v); err != nil {
 				return nil, err
@@ -559,194 +283,55 @@ func parseWiringDeclarations(data []byte) (*wiringDeclarations, error) {
 			return nil, adapter.ErrInstallInvalidType
 		}
 	}
-	cmdF, okCmd := mcp.fields["command"]
-	argsF, okArgs := mcp.fields["args"]
-	toolsF, okTools := mcp.fields["enabled_tools"]
-	if !okCmd || !okArgs || !okTools {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	mcpCmd, ok1 := cmdF.value.(string)
-	mcpArgs, ok2 := argsF.value.([]string)
-	mcpTools, ok3 := toolsF.value.([]string)
+	mcpCmd, ok1 := et["command"].(string)
+	mcpArgs, ok2 := toStringSlice(et["args"])
+	mcpTools, ok3 := toStringSlice(et["enabled_tools"])
 	if !ok1 || !ok2 || !ok3 {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	if !mcp.hasInlineTool {
-		removals = append(removals, mcp.headerSpan)
-	}
-	removals = append(removals, mcp.lines...)
-	values["mcp.command"] = valueSpan{span: cmdF.span, value: mcpCmd, toml: formatTOMLString(mcpCmd)}
-	values["mcp.args"] = valueSpan{span: argsF.span, value: mcpArgs, toml: formatTOMLStringArray(mcpArgs)}
-	values["mcp.enabled_tools"] = valueSpan{span: toolsF.span, value: mcpTools, toml: formatTOMLStringArray(mcpTools)}
 
-	delete(evertraceMap, "command")
-	delete(evertraceMap, "args")
-	delete(evertraceMap, "enabled_tools")
-	trimEmptyWiringTables(unowned)
-
-	for _, sp := range removals[2:] {
-		if !within(sp) {
+	if extraPart != "" {
+		var extraDoc map[string]any
+		if err := toml.Unmarshal([]byte(extraPart), &extraDoc); err != nil {
 			return nil, adapter.ErrInstallInvalidType
+		}
+		if s, ok := extraDoc["mcp_servers"].(map[string]any); ok {
+			if e, ok := s["evertrace"].(map[string]any); ok {
+				if len(e) != 1 {
+					return nil, adapter.ErrInstallInvalidType
+				}
+				if err := validateMCPApprovalState(e["tools"]); err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 
-	canonical, err := formatCanonicalWiringBlock(extractedHooks, templateMCPServer{
-		Command:      mcpCmd,
-		Args:         mcpArgs,
-		EnabledTools: mcpTools,
-	})
-	if err != nil {
-		return nil, err
-	}
-	return &wiringDeclarations{
-		canonical: canonical,
-		unowned:   unowned,
-		values:    values,
-		removals:  removals,
+	return &managedBlockData{
+		canonical:      formatCanonicalWiringBlock(hookCmd, mcpCmd, mcpArgs, mcpTools),
+		mcpCommand:     mcpCmd,
+		mcpArgs:        mcpArgs,
+		preToolHookCmd: hookCmd,
+		preservedExtra: extraPart,
+		beginStart:     bStart,
+		endEnd:         eEnd,
 	}, nil
 }
 
-func collectKeys(it unstable.Iterator) []string {
-	var keys []string
-	for it.Next() {
-		keys = append(keys, string(it.Node().Data))
+func toStringSlice(v any) ([]string, bool) {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, false
 	}
-	return keys
-}
-
-func computeTableHeaderLineSpan(data []byte, expr *unstable.Node) (byteSpan, bool) {
-	it := expr.Key()
-	if !it.Next() {
-		return byteSpan{}, false
-	}
-	first := it.Node().Raw
-	last := first
-	for it.Next() {
-		last = it.Node().Raw
-	}
-	brackets := 1
-	if expr.Kind == unstable.ArrayTable {
-		brackets = 2
-	}
-	start := int(first.Offset)
-	for start > 0 && (data[start-1] == ' ' || data[start-1] == '\t') {
-		start--
-	}
-	if start < brackets {
-		return byteSpan{}, false
-	}
-	for i := 0; i < brackets; i++ {
-		start--
-		if data[start] != '[' {
-			return byteSpan{}, false
+	out := make([]string, len(arr))
+	for i, item := range arr {
+		s, ok := item.(string)
+		if !ok {
+			return nil, false
 		}
+		out[i] = s
 	}
-	lineStart := start
-	for lineStart > 0 && (data[lineStart-1] == ' ' || data[lineStart-1] == '\t') {
-		lineStart--
-	}
-	if lineStart > 0 && data[lineStart-1] != '\n' {
-		return byteSpan{}, false
-	}
-
-	end := int(last.Offset + last.Length)
-	for end < len(data) && (data[end] == ' ' || data[end] == '\t') {
-		end++
-	}
-	for i := 0; i < brackets; i++ {
-		if end >= len(data) || data[end] != ']' {
-			return byteSpan{}, false
-		}
-		end++
-	}
-	for end < len(data) && (data[end] == ' ' || data[end] == '\t') {
-		end++
-	}
-	// Do not swallow trailing inline comment on header; consume EOL only if clean.
-	if end < len(data) && data[end] == '\r' && end+1 < len(data) && data[end+1] == '\n' {
-		end += 2
-	} else if end < len(data) && data[end] == '\n' {
-		end++
-	}
-	return byteSpan{start: lineStart, end: end}, true
-}
-
-func computeKeyValueSpans(data []byte, expr *unstable.Node) (lineSpan, valSpan byteSpan, ok bool) {
-	rawStart := int(expr.Raw.Offset)
-	rawEnd := int(expr.Raw.Offset + expr.Raw.Length)
-	if rawStart < 0 || rawEnd <= rawStart || rawEnd > len(data) {
-		return byteSpan{}, byteSpan{}, false
-	}
-	it := expr.Key()
-	if !it.Next() {
-		return byteSpan{}, byteSpan{}, false
-	}
-	lastKey := it.Node().Raw
-	for it.Next() {
-		lastKey = it.Node().Raw
-	}
-	eqPos := int(lastKey.Offset + lastKey.Length)
-	for eqPos < rawEnd && (data[eqPos] == ' ' || data[eqPos] == '\t') {
-		eqPos++
-	}
-	if eqPos >= rawEnd || data[eqPos] != '=' {
-		return byteSpan{}, byteSpan{}, false
-	}
-	valStart := eqPos + 1
-	for valStart < rawEnd && (data[valStart] == ' ' || data[valStart] == '\t') {
-		valStart++
-	}
-	if valStart >= rawEnd {
-		return byteSpan{}, byteSpan{}, false
-	}
-	valSpan = byteSpan{start: valStart, end: rawEnd}
-
-	lineStart := rawStart
-	for lineStart > 0 && (data[lineStart-1] == ' ' || data[lineStart-1] == '\t') {
-		lineStart--
-	}
-	lineEnd := rawEnd
-	for lineEnd < len(data) && (data[lineEnd] == ' ' || data[lineEnd] == '\t') {
-		lineEnd++
-	}
-	if lineEnd < len(data) && data[lineEnd] == '\r' && lineEnd+1 < len(data) && data[lineEnd+1] == '\n' {
-		lineEnd += 2
-	} else if lineEnd < len(data) && data[lineEnd] == '\n' {
-		lineEnd++
-	}
-	return byteSpan{start: lineStart, end: lineEnd}, valSpan, true
-}
-
-func decodeTOMLStringValue(raw []byte) (string, error) {
-	var wrapper struct {
-		V string `toml:"v"`
-	}
-	buf := append([]byte("v = "), raw...)
-	if err := toml.Unmarshal(buf, &wrapper); err != nil {
-		return "", err
-	}
-	return wrapper.V, nil
-}
-
-func decodeTOMLScalarOrArray(raw []byte) (any, error) {
-	var m map[string]any
-	buf := append([]byte("v = "), raw...)
-	if err := toml.Unmarshal(buf, &m); err != nil {
-		return nil, err
-	}
-	v := m["v"]
-	if slice, ok := v.([]any); ok {
-		strs := make([]string, len(slice))
-		for i, item := range slice {
-			s, ok := item.(string)
-			if !ok {
-				return nil, adapter.ErrInstallInvalidType
-			}
-			strs[i] = s
-		}
-		return strs, nil
-	}
-	return v, nil
+	return out, true
 }
 
 func validateMCPApprovalState(v any) error {
@@ -764,72 +349,49 @@ func validateMCPApprovalState(v any) error {
 	return nil
 }
 
-func trimEmptyWiringTables(doc map[string]any) {
-	if servers, ok := doc["mcp_servers"].(map[string]any); ok {
-		if et, ok := servers["evertrace"].(map[string]any); ok && len(et) == 0 {
-			delete(servers, "evertrace")
-		}
-		if len(servers) == 0 {
-			delete(doc, "mcp_servers")
-		}
-	}
-	if hooks, ok := doc["hooks"].(map[string]any); ok && len(hooks) == 0 {
-		delete(doc, "hooks")
-	}
-}
-
-type spanEdit struct {
-	span        byteSpan
-	replacement string
-}
-
-// ReplaceWiring edits managed TOML spans (or removes them when replacement == nil),
-// preserving user comments and Codex-written [hooks.state.*], [projects.*], and approval_mode.
+// ReplaceWiring replaces or removes the marker-delimited EverTrace managed TOML block,
+// preserving user config, comments, and Codex-written [hooks.state.*], [projects.*], and approval_mode.
 func ReplaceWiring(original, expected, replacement []byte) ([]byte, error) {
 	text := string(original)
 	var parsed map[string]any
 	if err := toml.Unmarshal(original, &parsed); err != nil {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	if parsed == nil {
-		parsed = make(map[string]any)
-	}
-	expectedDecls, err := parseWiringDeclarations(expected)
+	expectedBlock, err := parseManagedBlock(expected)
 	if err != nil {
 		return nil, err
 	}
 
-	var (
-		edits   []spanEdit
-		unowned map[string]any
-	)
+	var result string
 	if strings.Contains(text, OwnedWiringBegin) {
-		actual, err := parseWiringDeclarations(original)
+		actual, err := parseManagedBlock(original)
 		if err != nil {
 			return nil, err
 		}
-		if !bytes.Equal(actual.canonical, expectedDecls.canonical) {
+		if !bytes.Equal(actual.canonical, expectedBlock.canonical) {
 			return nil, adapter.ErrInstallInvalidType
 		}
-		unowned = actual.unowned
 		if replacement != nil {
-			target, err := parseWiringDeclarations(replacement)
+			target, err := parseManagedBlock(replacement)
 			if err != nil {
 				return nil, err
 			}
-			for key, cur := range actual.values {
-				desired, ok := target.values[key]
-				if !ok {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				if !reflect.DeepEqual(cur.value, desired.value) {
-					edits = append(edits, spanEdit{span: cur.span, replacement: desired.toml})
-				}
+			if bytes.Equal(actual.canonical, target.canonical) {
+				return append([]byte(nil), original...), nil
 			}
+			var block strings.Builder
+			block.Write(replacement)
+			if actual.preservedExtra != "" {
+				block.WriteByte('\n')
+				block.WriteString(actual.preservedExtra)
+			}
+			result = text[:actual.beginStart] + block.String() + text[actual.endEnd:]
 		} else {
-			for _, sp := range actual.removals {
-				edits = append(edits, spanEdit{span: sp, replacement: ""})
+			var extra string
+			if actual.preservedExtra != "" {
+				extra = "\n" + actual.preservedExtra
 			}
+			result = text[:actual.beginStart] + extra + text[actual.endEnd:]
 		}
 	} else {
 		if strings.Contains(text, OwnedWiringEnd) {
@@ -846,62 +408,23 @@ func ReplaceWiring(original, expected, replacement []byte) ([]byte, error) {
 				}
 			}
 		}
-		trimEmptyWiringTables(parsed)
-		unowned = parsed
+		result = text
 		if replacement != nil {
-			edits = append(edits, spanEdit{
-				span:        byteSpan{start: len(text), end: len(text)},
-				replacement: "\n" + string(replacement),
-			})
+			result = text + "\n" + string(replacement)
 		}
 	}
 
-	sort.Slice(edits, func(i, j int) bool {
-		if edits[i].span.start != edits[j].span.start {
-			return edits[i].span.start < edits[j].span.start
-		}
-		return edits[i].span.end < edits[j].span.end
-	})
-	for i := 1; i < len(edits); i++ {
-		if edits[i-1].span.end > edits[i].span.start {
-			return nil, adapter.ErrInstallInvalidType
-		}
-	}
-
-	result := text
-	for i := len(edits) - 1; i >= 0; i-- {
-		e := edits[i]
-		result = result[:e.span.start] + e.replacement + result[e.span.end:]
-	}
 	if int64(len(result)) > adapter.MaxInstallFileBytes {
 		return nil, adapter.ErrInstallResourceExhausted
 	}
-
-	var remaining map[string]any
-	if replacement != nil {
-		after, err := parseWiringDeclarations([]byte(result))
-		if err != nil {
-			return nil, err
-		}
-		target, err := parseWiringDeclarations(replacement)
-		if err != nil {
-			return nil, err
-		}
-		if !bytes.Equal(after.canonical, target.canonical) {
-			return nil, adapter.ErrInstallInvalidType
-		}
-		remaining = after.unowned
-	} else {
-		if err := toml.Unmarshal([]byte(result), &remaining); err != nil {
-			return nil, adapter.ErrInstallInvalidType
-		}
-		if remaining == nil {
-			remaining = make(map[string]any)
-		}
-		trimEmptyWiringTables(remaining)
+	var roundTrip map[string]any
+	if err := toml.Unmarshal([]byte(result), &roundTrip); err != nil {
+		return nil, fmt.Errorf("%w: %v", adapter.ErrInstallInvalidType, err)
 	}
-	if !reflect.DeepEqual(remaining, unowned) {
-		return nil, adapter.ErrInstallInvalidType
+	if replacement != nil {
+		if _, err := parseManagedBlock([]byte(result)); err != nil {
+			return nil, err
+		}
 	}
 	return []byte(result), nil
 }
@@ -921,10 +444,8 @@ func MergeManagedHooksJSON(existing []byte, hookBin, dataRoot string, uninstall 
 			return nil, nil
 		}
 		root = make(map[string]any)
-	} else {
-		if err := json.Unmarshal(existing, &root); err != nil || root == nil {
-			return nil, adapter.ErrInstallInvalidType
-		}
+	} else if err := json.Unmarshal(existing, &root); err != nil || root == nil {
+		return nil, adapter.ErrInstallInvalidType
 	}
 
 	var hooksMap map[string]any
@@ -937,11 +458,6 @@ func MergeManagedHooksJSON(existing []byte, hookBin, dataRoot string, uninstall 
 	} else if !uninstall {
 		hooksMap = make(map[string]any)
 		root["hooks"] = hooksMap
-	}
-
-	var tmpl templateHooksDoc
-	if err := json.Unmarshal(hooksV1TemplateJSON, &tmpl); err != nil {
-		return nil, adapter.ErrInstallInvalidType
 	}
 
 	isManagedEntry := func(raw any) bool {
@@ -966,9 +482,9 @@ func MergeManagedHooksJSON(existing []byte, hookBin, dataRoot string, uninstall 
 	}
 
 	if hooksMap != nil {
-		for _, ev := range managedHookEvents {
+		for _, spec := range managedHookSpecs {
 			var kept []any
-			if rawEv, ok := hooksMap[ev]; ok {
+			if rawEv, ok := hooksMap[spec.Event]; ok {
 				arr, ok := rawEv.([]any)
 				if !ok {
 					return nil, adapter.ErrInstallInvalidType
@@ -980,25 +496,24 @@ func MergeManagedHooksJSON(existing []byte, hookBin, dataRoot string, uninstall 
 				}
 			}
 			if !uninstall {
-				entry := tmpl.Hooks[ev][0]
 				entryObj := map[string]any{
 					"hooks": []any{
 						map[string]any{
-							"type":    entry.Hooks[0].Type,
+							"type":    "command",
 							"command": hookCmd,
-							"timeout": entry.Hooks[0].Timeout,
+							"timeout": spec.Timeout,
 						},
 					},
 				}
-				if entry.Matcher != "" {
-					entryObj["matcher"] = entry.Matcher
+				if spec.Matcher != "" {
+					entryObj["matcher"] = spec.Matcher
 				}
 				kept = append(kept, entryObj)
 			}
 			if len(kept) == 0 {
-				delete(hooksMap, ev)
+				delete(hooksMap, spec.Event)
 			} else {
-				hooksMap[ev] = kept
+				hooksMap[spec.Event] = kept
 			}
 		}
 		if len(hooksMap) == 0 {
@@ -1023,45 +538,38 @@ func InstalledWiringTargets(dataRoot, configPath, hostConfig string) (InstalledW
 	if !exists || !strings.Contains(string(raw), OwnedWiringBegin) {
 		return InstalledWiringInfo{}, adapter.ErrInstallInvalidType
 	}
-	decls, err := parseWiringDeclarations(raw)
+	blk, err := parseManagedBlock(raw)
 	if err != nil {
 		return InstalledWiringInfo{}, err
 	}
-	cli, ok1 := decls.values["mcp.command"].value.(string)
-	args, ok2 := decls.values["mcp.args"].value.([]string)
-	hookCmd, ok3 := decls.values["PreToolUse.command"].value.(string)
-	if !ok1 || !ok2 || !ok3 {
-		return InstalledWiringInfo{}, adapter.ErrInstallInvalidType
-	}
-	hookPath, err := adapter.ParseHookCommand(hookCmd, dataRoot)
+	hookPath, err := adapter.ParseHookCommand(blk.preToolHookCmd, dataRoot)
 	if err != nil {
 		return InstalledWiringInfo{}, err
 	}
-	if _, err := adapter.ValidatePackageBinary(cli); err != nil {
+	if _, err := adapter.ValidatePackageBinary(blk.mcpCommand); err != nil {
 		return InstalledWiringInfo{}, err
 	}
 	if _, err := adapter.ValidatePackageBinary(hookPath); err != nil {
 		return InstalledWiringInfo{}, err
 	}
-	_, hostExe, locHostCfg, _, err := adapter.ParseMCPLocatorArgs(args, configPath, hostConfig, false)
+	_, hostExe, locHostCfg, _, err := adapter.ParseMCPLocatorArgs(blk.mcpArgs, configPath, hostConfig, false)
 	if err != nil {
 		return InstalledWiringInfo{}, err
 	}
-	expected, err := RenderManagedWiring(dataRoot, hookPath, cli, configPath, hostExe, locHostCfg)
+	expected, err := RenderManagedWiring(dataRoot, hookPath, blk.mcpCommand, configPath, hostExe, locHostCfg)
 	if err != nil {
 		return InstalledWiringInfo{}, err
 	}
-	roundTripped, err := ReplaceWiring(raw, expected, expected)
-	if err != nil || !bytes.Equal(roundTripped, raw) {
+	if !bytes.Equal(blk.canonical, expected) {
 		return InstalledWiringInfo{}, adapter.ErrInstallInvalidType
 	}
 	origID, _ := f.OriginalIdentity()
 	if err := f.Revalidate(&origID); err != nil {
 		return InstalledWiringInfo{}, err
 	}
-	sum := sha256.Sum256(decls.canonical)
+	sum := sha256.Sum256(blk.canonical)
 	return InstalledWiringInfo{
-		CLI:            cli,
+		CLI:            blk.mcpCommand,
 		Hook:           hookPath,
 		HostExecutable: hostExe,
 		WiringHash:     hex.EncodeToString(sum[:]),
@@ -1134,35 +642,24 @@ func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (
 	}
 
 	var prevHostExe, prevHostCfg string
-	expectedMCP := paths.McpBinary
 	if strings.Contains(string(originalBytes), OwnedWiringBegin) {
-		decls, err := parseWiringDeclarations(originalBytes)
+		blk, err := parseManagedBlock(originalBytes)
 		if err != nil {
 			return nil, err
 		}
-		if cmd, ok := decls.values["mcp.command"].value.(string); ok {
-			if cmd == paths.McpBinary {
-				expectedMCP = paths.McpBinary
-			} else {
-				return nil, adapter.ErrInstallInvalidType
-			}
-		} else {
+		if blk.mcpCommand != paths.McpBinary {
 			return nil, adapter.ErrInstallInvalidType
 		}
-		if args, ok := decls.values["mcp.args"].value.([]string); ok {
-			_, prevHostExe, prevHostCfg, _, err = adapter.ParseMCPLocatorArgs(args, "", "", false)
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			return nil, adapter.ErrInstallInvalidType
+		_, prevHostExe, prevHostCfg, _, err = adapter.ParseMCPLocatorArgs(blk.mcpArgs, "", "", false)
+		if err != nil {
+			return nil, err
 		}
 	}
 
 	expected, err := RenderManagedWiring(
 		paths.DataRoot,
 		paths.HookBinary,
-		expectedMCP,
+		paths.McpBinary,
 		paths.ConfigPath,
 		prevHostExe,
 		prevHostCfg,
@@ -1211,29 +708,28 @@ func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (
 	hooksJSONPath := filepath.Join(paths.HostConfigDir, "hooks.json")
 	if dirExists {
 		hf, err := adapter.OpenInstallFile(hooksJSONPath)
-		if err == nil {
-			hOrig, hExists := hf.Original()
-			_ = hf.Close()
-			if hExists {
-				hMerged, err := MergeManagedHooksJSON(hOrig, paths.HookBinary, paths.DataRoot, uninstall)
-				if err != nil {
-					return nil, err
-				}
-				if hMerged == nil {
-					plan.Files = append(plan.Files, adapter.InstallPlanFile{
-						Path:   hooksJSONPath,
-						Delete: true,
-					})
-				} else {
-					plan.Files = append(plan.Files, adapter.InstallPlanFile{
-						Path:    hooksJSONPath,
-						Mode:    0o600,
-						Content: hMerged,
-					})
-				}
-			}
-		} else {
+		if err != nil {
 			return nil, err
+		}
+		hOrig, hExists := hf.Original()
+		_ = hf.Close()
+		if hExists {
+			hMerged, err := MergeManagedHooksJSON(hOrig, paths.HookBinary, paths.DataRoot, uninstall)
+			if err != nil {
+				return nil, err
+			}
+			if hMerged == nil {
+				plan.Files = append(plan.Files, adapter.InstallPlanFile{
+					Path:   hooksJSONPath,
+					Delete: true,
+				})
+			} else {
+				plan.Files = append(plan.Files, adapter.InstallPlanFile{
+					Path:    hooksJSONPath,
+					Mode:    0o600,
+					Content: hMerged,
+				})
+			}
 		}
 	}
 

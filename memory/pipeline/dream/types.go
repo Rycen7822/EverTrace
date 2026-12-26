@@ -78,10 +78,6 @@ type ForgettingBridge interface {
 	DormantIDs(ctx context.Context) (map[string]struct{}, error)
 }
 
-type VitalityNotifyHook interface {
-	OnDreamCommitted(ctx context.Context, outcome ExecOutcome, nowUS int64) error
-}
-
 type BlockedReposFunc func(ctx context.Context, repoIDs []model.RepositoryID) (map[model.RepositoryID]struct{}, error)
 
 type AdmissionFunc func(ctx context.Context, obsRefs []string) error

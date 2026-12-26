@@ -411,25 +411,6 @@ func TestSanitizeForSurfaceCompactionRedactionAndAdversarialJSON(t *testing.T) {
 		t.Fatalf("bisected [REDACTED]: got %q, want %q", gotRedacted, wantRedacted)
 	}
 
-	var floatArr strings.Builder
-	floatArr.WriteString(`{"type":"PLANNER_RESPONSE","nums":[`)
-	for floatArr.Len() < 16000 {
-		floatArr.WriteString("1e1,")
-	}
-	floatArr.WriteString(`1e1],"content":"ok"}`)
-	floatBytes := []byte(floatArr.String())
-	if len(floatBytes) < 16020 || len(floatBytes) > 16025 {
-		t.Fatalf("unexpected float array len %d", len(floatBytes))
-	}
-	sanFloat, changed := SanitizeForSurface(floatBytes, 16*1024)
-	if !changed || len(sanFloat) > 16*1024 {
-		t.Fatalf("near-16k float expansion failed: changed=%v len=%d", changed, len(sanFloat))
-	}
-	var fMap map[string]any
-	if err := json.Unmarshal(sanFloat, &fMap); err != nil || fMap["content"] != "ok" || fMap["nums"] != nil {
-		t.Fatalf("expected compacted float record without nums, got %s", sanFloat)
-	}
-
 	small := []byte(`{"type":"PLANNER_RESPONSE","content":"hi"}`)
 	same, changed := SanitizeForSurface(small, math.MaxInt)
 	if changed || string(same) != string(small) {

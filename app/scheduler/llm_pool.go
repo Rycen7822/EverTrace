@@ -257,10 +257,11 @@ func (s *Scheduler) runParallelSynthesisJob(
 
 	switch job.Kind {
 	case JobKindSemanticSynthesis:
-		out, err := synthesis.ExecuteJob(
+		out, err := synthesis.ExecuteJobWithEmbedder(
 			ctx,
 			s.store,
 			s.llmClient,
+			s.embClient,
 			s.quota,
 			cfg,
 			job,
@@ -302,51 +303,18 @@ func (s *Scheduler) runParallelSynthesisJob(
 			s.finishJobCleanup(job, "failed", "source_unavailable", backoff, finishNowUS)
 			return Progress{Retryable: true}, false, nil
 		}
-		_ = out
+		if s.forgetting != nil && len(out.CorroboratedAtoms) > 0 {
+			corrobAt := s.clock.NowUS()
+			for _, atomID := range out.CorroboratedAtoms {
+				_ = s.forgetting.RecordCorroboration(ctx, forgetting.ObjectKindAtom, atomID.String(), corrobAt)
+			}
+		}
 		return Progress{Completed: 1}, false, nil
-
-	case JobKindAssetExtraction:
-		return s.runAssetExtraction(ctx, job, cfg, nowUS)
 
 	default:
 		s.finishJobCleanup(job, "failed", "unsupported", nil, s.clock.NowUS())
 		return Progress{Completed: 1}, false, nil
 	}
-}
-
-func (s *Scheduler) runAssetExtraction(
-	ctx context.Context,
-	job store.Job,
-	cfg config.Config,
-	nowUS int64,
-) (Progress, bool, error) {
-	if s.extract == nil {
-		s.finishJobCleanup(job, "failed", "unsupported", nil, s.clock.NowUS())
-		return Progress{Completed: 1}, false, nil
-	}
-	budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
-	reserved := llm.ClaimReservation(budget)
-
-	out, err := s.extract.Execute(ctx, job, cfg, nowUS, nil)
-	if err != nil {
-		timedOut := errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)
-		reason := classifyLLMJobErr(err, timedOut, s.llmCooldown(cfg.Llm) > 0)
-		prog, to := s.finishNonSynthesisJobErr(ctx, job, out.Usage, reserved, timedOut, reason, err, 1, true)
-		return prog, to, nil
-	}
-
-	cleanupCtx, cancel := leaseCleanupCtx()
-	if err := llm.SettleNonSynthesisUsage(cleanupCtx, s.quota, job.Kind, "succeeded", "completed", out.Usage, reserved, s.clock.NowUS()); err != nil {
-		slog.Warn("failed to settle asset_extraction_v1 llm usage", "job_id", job.JobID, "err", err)
-	}
-	cancel()
-	if s.forgetting != nil && len(out.CorroboratedAtoms) > 0 {
-		corrobAt := s.clock.NowUS()
-		for _, atomID := range out.CorroboratedAtoms {
-			_ = s.forgetting.RecordCorroboration(ctx, forgetting.ObjectKindAtom, atomID.String(), corrobAt)
-		}
-	}
-	return Progress{Completed: 1}, false, nil
 }
 
 func (s *Scheduler) runSerialSynthesisJob(
@@ -413,8 +381,10 @@ func (s *Scheduler) runSerialSynthesisJob(
 			return prog, nil
 		}
 		cleanupCtx, cleanupCancel := leaseCleanupCtx()
-		if err := llm.SettleNonSynthesisUsage(cleanupCtx, s.quota, job.Kind, "succeeded", "completed", out.Usage, reserved, s.clock.NowUS()); err != nil {
-			slog.Warn("failed to settle procedure_distillation_v1 llm usage", "job_id", job.JobID, "err", err)
+		if s.quota != nil && !out.Usage.IsZero() {
+			if err := s.quota.RecordExtraUsage(cleanupCtx, out.Usage, s.clock.NowUS()); err != nil {
+				slog.Warn("failed to record procedure_distillation_v1 llm usage", "job_id", job.JobID, "err", err)
+			}
 		}
 		cleanupCancel()
 		return Progress{Completed: 1}, nil
@@ -435,9 +405,6 @@ func (s *Scheduler) runSerialSynthesisJob(
 			reason := classifyLLMJobErr(err, timedOut, false)
 			prog, _ := s.finishNonSynthesisJobErr(jobCtx, job, out.Usage, reserved, timedOut, reason, err, 1, true)
 			return prog, nil
-		}
-		if s.forgetting != nil {
-			_ = s.forgetting.Sync(ctx)
 		}
 		return Progress{Completed: 1}, nil
 
@@ -475,10 +442,8 @@ func (s *Scheduler) finishNonSynthesisJobErr(
 	}
 	cleanupCtx, cancel := leaseCleanupCtx()
 	_ = s.FinishJob(cleanupCtx, job, "failed", reason, backoff, finishNowUS)
-	if settleFailed && !usage.IsZero() {
-		_ = llm.SettleNonSynthesisUsage(
-			cleanupCtx, s.quota, job.Kind, "failed", reason, usage, reserved, finishNowUS,
-		)
+	if settleFailed && !usage.IsZero() && s.quota != nil {
+		_ = s.quota.RecordExtraUsage(cleanupCtx, usage, finishNowUS)
 	}
 	cancel()
 	return Progress{Completed: completedOnErr, Retryable: timedOut}, timedOut

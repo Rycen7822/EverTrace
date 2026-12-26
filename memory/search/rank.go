@@ -1,6 +1,7 @@
 package search
 
 import (
+	"math"
 	"sort"
 	"strings"
 
@@ -94,110 +95,51 @@ func MergeAndRank(
 	}
 
 	entries := make(map[string]*entry, len(exactRows)+len(ftsRows)+len(extraVectorRows))
-
-	for idx, row := range exactRows {
-		id := derefStr(row.CandidateID)
-		if id == "" {
-			continue
-		}
-		origin := "exact"
-		if row.RowVariant == SearchEvidenceSurface {
-			origin = "evidence_exact"
-		}
-		vr, hasVec := vectorRanks[row.DocID]
-		if existing, ok := entries[id]; ok {
-			existing.isExact = true
-			if idx < existing.exactRank {
-				existing.exactRank = idx
+	addLane := func(rows []store.SearchDoc, lane string) {
+		for idx, row := range rows {
+			id := derefStr(row.CandidateID)
+			if id == "" {
+				continue
 			}
-			if !existing.hasVec && hasVec {
-				existing.hasVec = true
-				existing.vecRank = vr
+			origin := lane
+			if row.RowVariant == SearchEvidenceSurface && (lane == "exact" || lane == "fts") {
+				origin = "evidence_" + lane
 			}
-			existing.origins[origin] = struct{}{}
+			vr, hasVec := vectorRanks[row.DocID]
+			e, ok := entries[id]
+			if !ok {
+				e = &entry{
+					doc:       row,
+					exactRank: math.MaxInt,
+					origins:   make(map[string]struct{}, 2),
+				}
+				entries[id] = e
+			}
+			switch lane {
+			case "exact":
+				e.isExact = true
+				if idx < e.exactRank {
+					e.exactRank = idx
+				}
+			case "fts":
+				if !e.hasFTS || idx < e.ftsRank {
+					e.hasFTS = true
+					e.ftsRank = idx
+				}
+			}
+			if !e.hasVec && hasVec {
+				e.hasVec = true
+				e.vecRank = vr
+			}
+			e.origins[origin] = struct{}{}
 			if hasVec {
-				existing.origins["vector"] = struct{}{}
-			}
-		} else {
-			origins := map[string]struct{}{origin: {}}
-			if hasVec {
-				origins["vector"] = struct{}{}
-			}
-			entries[id] = &entry{
-				doc:       row,
-				isExact:   true,
-				exactRank: idx,
-				hasVec:    hasVec,
-				vecRank:   vr,
-				origins:   origins,
+				e.origins["vector"] = struct{}{}
 			}
 		}
 	}
-
-	for idx, row := range ftsRows {
-		id := derefStr(row.CandidateID)
-		if id == "" {
-			continue
-		}
-		origin := "fts"
-		if row.RowVariant == SearchEvidenceSurface {
-			origin = "evidence_fts"
-		}
-		vr, hasVec := vectorRanks[row.DocID]
-		if existing, ok := entries[id]; ok {
-			if !existing.hasFTS || idx < existing.ftsRank {
-				existing.hasFTS = true
-				existing.ftsRank = idx
-			}
-			if !existing.hasVec && hasVec {
-				existing.hasVec = true
-				existing.vecRank = vr
-			}
-			existing.origins[origin] = struct{}{}
-			if hasVec {
-				existing.origins["vector"] = struct{}{}
-			}
-		} else {
-			origins := map[string]struct{}{origin: {}}
-			if hasVec {
-				origins["vector"] = struct{}{}
-			}
-			entries[id] = &entry{
-				doc:       row,
-				isExact:   false,
-				exactRank: int(^uint(0) >> 1),
-				hasFTS:    true,
-				ftsRank:   idx,
-				hasVec:    hasVec,
-				vecRank:   vr,
-				origins:   origins,
-			}
-		}
-	}
-
-	for _, row := range extraVectorRows {
-		id := derefStr(row.CandidateID)
-		if id == "" {
-			continue
-		}
-		vr, hasVec := vectorRanks[row.DocID]
-		if existing, ok := entries[id]; ok {
-			if !existing.hasVec && hasVec {
-				existing.hasVec = true
-				existing.vecRank = vr
-			}
-			existing.origins["vector"] = struct{}{}
-		} else {
-			entries[id] = &entry{
-				doc:       row,
-				isExact:   false,
-				exactRank: int(^uint(0) >> 1),
-				hasVec:    hasVec,
-				vecRank:   vr,
-				origins:   map[string]struct{}{"vector": {}},
-			}
-		}
-	}
+	addLane(exactRows, "exact")
+	addLane(ftsRows, "fts")
+	addLane(extraVectorRows, "vector")
 
 	ranked := make([]*entry, 0, len(entries))
 	for _, e := range entries {
@@ -392,6 +334,51 @@ func setsOverlap(a, b map[string]struct{}) bool {
 	return false
 }
 
+func reserveBucketedIndices(
+	cands []SearchCandidate,
+	limit int,
+	allExact bool,
+	includeWorkBucket bool,
+) []int {
+	order := make([]int, 0, len(cands))
+	seen := make([]bool, len(cands))
+	reserve := func(pred func(SearchCandidate) bool) {
+		if len(order) >= limit {
+			return
+		}
+		for i, c := range cands {
+			if !seen[i] && pred(c) {
+				seen[i] = true
+				order = append(order, i)
+				return
+			}
+		}
+	}
+	if allExact {
+		for i, c := range cands {
+			if c.IsExact() {
+				seen[i] = true
+				order = append(order, i)
+			}
+		}
+	} else {
+		reserve(func(c SearchCandidate) bool { return c.IsExact() })
+	}
+	reserve(func(c SearchCandidate) bool { return c.ObjectKind == "atom_revision" })
+	reserve(func(c SearchCandidate) bool { return c.ObjectKind == "procedure_revision" })
+	if includeWorkBucket && limit >= 3 {
+		reserve(func(c SearchCandidate) bool {
+			return c.ObjectKind == "semantic_digest" || c.ObjectKind == "work_episode"
+		})
+	}
+	for i, used := range seen {
+		if !used {
+			order = append(order, i)
+		}
+	}
+	return order
+}
+
 func SelectBucketedCandidates(
 	filtered []SearchCandidate,
 	resultLimit int,
@@ -413,38 +400,7 @@ func SelectBucketedCandidates(
 			order[i] = i
 		}
 	} else {
-		order = make([]int, 0, len(filtered))
-		seen := make([]bool, len(filtered))
-		for i, c := range filtered {
-			if c.IsExact() {
-				seen[i] = true
-				order = append(order, i)
-			}
-		}
-		reserveFirst := func(pred func(SearchCandidate) bool) {
-			if len(order) >= resultLimit {
-				return
-			}
-			for i, c := range filtered {
-				if !seen[i] && pred(c) {
-					seen[i] = true
-					order = append(order, i)
-					return
-				}
-			}
-		}
-		reserveFirst(func(c SearchCandidate) bool { return c.ObjectKind == "atom_revision" })
-		reserveFirst(func(c SearchCandidate) bool { return c.ObjectKind == "procedure_revision" })
-		if resultLimit >= 3 {
-			reserveFirst(func(c SearchCandidate) bool {
-				return c.ObjectKind == "semantic_digest" || c.ObjectKind == "work_episode"
-			})
-		}
-		for i, used := range seen {
-			if !used {
-				order = append(order, i)
-			}
-		}
+		order = reserveBucketedIndices(filtered, resultLimit, true, true)
 	}
 
 	selected = make([]SearchCandidate, 0, min(resultLimit, len(filtered)))
@@ -480,34 +436,8 @@ func TrimAuthorizedBucketed(
 		return authorized
 	}
 
-	picked := make([]int, 0, keep)
-	seen := make([]bool, len(authorized))
-	reserve := func(pred func(SearchCandidate) bool) {
-		if len(picked) >= keep {
-			return
-		}
-		for i, c := range authorized {
-			if !seen[i] && pred(c) {
-				seen[i] = true
-				picked = append(picked, i)
-				return
-			}
-		}
-	}
-	reserve(func(c SearchCandidate) bool { return c.IsExact() })
-	reserve(func(c SearchCandidate) bool { return c.ObjectKind == "atom_revision" })
-	reserve(func(c SearchCandidate) bool { return c.ObjectKind == "procedure_revision" })
-
-	for i, used := range seen {
-		if len(picked) >= keep {
-			break
-		}
-		if !used {
-			picked = append(picked, i)
-		}
-	}
+	picked := reserveBucketedIndices(authorized, keep, false, false)[:keep]
 	sort.Ints(picked)
-
 	keepSet := make(map[int]struct{}, len(picked))
 	for _, i := range picked {
 		keepSet[i] = struct{}{}

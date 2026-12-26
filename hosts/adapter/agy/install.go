@@ -56,15 +56,11 @@ func resolveManagedPluginLayout(hostConfig string) (managedPluginLayout, error) 
 		return managedPluginLayout{}, adapter.ErrInstallInvalidType
 	}
 	pluginDir := filepath.Dir(norm)
-	if filepath.Base(pluginDir) != PluginName {
-		return managedPluginLayout{}, adapter.ErrInstallInvalidType
-	}
 	pluginsDir := filepath.Dir(pluginDir)
-	if filepath.Base(pluginsDir) != "plugins" {
-		return managedPluginLayout{}, adapter.ErrInstallInvalidType
-	}
 	configDir := filepath.Dir(pluginsDir)
-	if configDir == "/" || configDir == pluginsDir || filepath.Base(configDir) == "" {
+	if filepath.Base(pluginDir) != PluginName ||
+		filepath.Base(pluginsDir) != "plugins" ||
+		configDir == "/" || configDir == pluginsDir || filepath.Base(configDir) == "" {
 		return managedPluginLayout{}, adapter.ErrInstallInvalidType
 	}
 	rulesDir := filepath.Join(pluginDir, "rules")
@@ -106,11 +102,10 @@ func (a *Adapter) VerifyWiring(dataRoot, configPath, hostConfig string) (adapter
 	if err != nil {
 		return adapter.WiringTargets{}, err
 	}
-	sessionRoots := discoverSessionRootsForConfigDir(detail.ConfigDir)
 	return adapter.WiringTargets{
 		HostKind:       adapter.HostAgy,
 		ConfigDir:      detail.ConfigDir,
-		SessionRoots:   sessionRoots,
+		SessionRoots:   discoverSessionRootsForConfigDir(detail.ConfigDir),
 		HostExecutable: detail.HostExecutable,
 		WiringHash:     detail.WiringHash,
 		HostCandidates: detail.HostCandidates,
@@ -146,68 +141,63 @@ func InstalledWiringTargets(dataRoot, configPath, hostConfig string) (InstalledW
 		return InstalledWiringDetail{}, adapter.ErrInstallInvalidType
 	}
 
-	pluginFile, err := openRequiredInstallFile(layout.pluginJSON)
-	if err != nil {
-		return InstalledWiringDetail{}, err
+	paths := [4]string{layout.pluginJSON, layout.mcpConfig, layout.hooksJSON, layout.rulesAgents}
+	var (
+		openFiles [4]*adapter.InstallFile
+		raws      [4][]byte
+	)
+	defer func() {
+		for _, f := range openFiles {
+			if f != nil {
+				_ = f.Close()
+			}
+		}
+	}()
+	for i, p := range paths {
+		f, err := adapter.OpenInstallFile(p)
+		if err != nil {
+			return InstalledWiringDetail{}, err
+		}
+		openFiles[i] = f
+		raw, exists := f.Original()
+		if !exists {
+			return InstalledWiringDetail{}, adapter.ErrInstallInvalidType
+		}
+		raws[i] = raw
 	}
-	defer pluginFile.Close()
-	mcpFile, err := openRequiredInstallFile(layout.mcpConfig)
-	if err != nil {
-		return InstalledWiringDetail{}, err
-	}
-	defer mcpFile.Close()
-	hooksFile, err := openRequiredInstallFile(layout.hooksJSON)
-	if err != nil {
-		return InstalledWiringDetail{}, err
-	}
-	defer hooksFile.Close()
-	rulesFile, err := openRequiredInstallFile(layout.rulesAgents)
-	if err != nil {
-		return InstalledWiringDetail{}, err
-	}
-	defer rulesFile.Close()
 
-	pluginBytes, _ := pluginFile.Original()
-	mcpBytes, _ := mcpFile.Original()
-	hooksBytes, _ := hooksFile.Original()
-	rulesBytes, _ := rulesFile.Original()
-
-	if err := validateManagedPluginJSON(pluginBytes); err != nil {
+	if err := validateManagedPluginJSON(raws[0]); err != nil {
 		return InstalledWiringDetail{}, err
 	}
-	cli, pinnedHostExe, err := parseManagedMCPConfig(mcpBytes, configPath, layout.mcpConfig)
-	if err != nil {
-		return InstalledWiringDetail{}, err
-	}
-	if err := verifyManagedMCPCommand(cli); err != nil {
-		return InstalledWiringDetail{}, err
+	cli, pinnedHostExe, err := parseManagedMCPConfig(raws[1], configPath, layout.mcpConfig)
+	if err != nil || verifyManagedMCPCommand(cli) != nil {
+		if err != nil {
+			return InstalledWiringDetail{}, err
+		}
+		return InstalledWiringDetail{}, adapter.ErrInstallInvalidType
 	}
 	hostCandidates, err := resolveInstalledHostCandidates(pinnedHostExe)
 	if err != nil {
 		return InstalledWiringDetail{}, err
 	}
-	hookExe, err := parseManagedHooksJSON(hooksBytes, dataRoot)
+	hookExe, err := parseManagedHooksJSON(raws[2], dataRoot)
 	if err != nil {
 		return InstalledWiringDetail{}, err
 	}
 	if _, err := adapter.ValidatePackageBinary(hookExe); err != nil {
 		return InstalledWiringDetail{}, err
 	}
-	if err := validateManagedRuleBytes(rulesBytes); err != nil {
+	if err := validateManagedRuleBytes(raws[3]); err != nil {
 		return InstalledWiringDetail{}, err
 	}
 
-	wiringHash := computeWiringHash(pluginBytes, mcpBytes, hooksBytes, rulesBytes)
-
-	openFiles := []*adapter.InstallFile{pluginFile, mcpFile, hooksFile, rulesFile}
 	targets := make([]adapter.WiringTarget, 0, 4)
 	for _, f := range openFiles {
 		id, ok := f.OriginalIdentity()
 		if !ok {
 			return InstalledWiringDetail{}, adapter.ErrInstallInvalidType
 		}
-		idCopy := id
-		if err := f.Revalidate(&idCopy); err != nil {
+		if err := f.Revalidate(&id); err != nil {
 			return InstalledWiringDetail{}, err
 		}
 		targets = append(targets, adapter.WiringTarget{
@@ -224,7 +214,7 @@ func InstalledWiringTargets(dataRoot, configPath, hostConfig string) (InstalledW
 		Hook:           hookExe,
 		HostExecutable: hostCandidates[0],
 		HostCandidates: hostCandidates,
-		WiringHash:     wiringHash,
+		WiringHash:     computeWiringHash(raws[0], raws[1], raws[2], raws[3]),
 		Files:          targets,
 	}, nil
 }
@@ -234,30 +224,24 @@ func HasServiceManagedWiring(dataRoot, configPath, hostConfig string) bool {
 	if err != nil {
 		return false
 	}
-	if f, err := adapter.OpenInstallFile(layout.mcpConfig); err == nil {
-		raw, exists := f.Original()
-		_ = f.Close()
-		if exists {
-			if cli, _, err := parseManagedMCPConfig(raw, configPath, layout.mcpConfig); err == nil {
-				if verifyManagedMCPCommand(cli) == nil {
+	if raw, ok := readExistingInstallBytes(layout.mcpConfig); ok {
+		if cli, _, err := parseManagedMCPConfig(raw, configPath, layout.mcpConfig); err == nil && verifyManagedMCPCommand(cli) == nil {
+			return true
+		}
+	}
+	if raw, ok := readExistingInstallBytes(layout.hooksJSON); ok {
+		for _, exe := range collectManagedHookBinaries(raw, dataRoot) {
+			if filepath.Base(exe) == "evertrace-hook" {
+				if _, err := adapter.ValidatePackageBinary(exe); err == nil {
 					return true
 				}
 			}
 		}
 	}
-	if f, err := adapter.OpenInstallFile(layout.hooksJSON); err == nil {
-		raw, exists := f.Original()
-		_ = f.Close()
-		if exists && hasAnyManagedHookBinary(raw, dataRoot) {
-			return true
-		}
-	}
 	return false
 }
 
-func (a *Adapter) HasRemovableManagedWiring(dataRoot, configPath, hostConfig string) bool {
-	_ = dataRoot
-	_ = configPath
+func (a *Adapter) HasRemovableManagedWiring(_, _, hostConfig string) bool {
 	return HasRemovableManagedFiles(hostConfig)
 }
 
@@ -283,7 +267,10 @@ func (a *Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool)
 }
 
 func PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (*adapter.InstallPlan, error) {
-	hostConfig := resolveHostConfigPath(paths.HostConfigDir)
+	hostConfig := paths.HostConfigDir
+	if filepath.Base(hostConfig) != "mcp_config.json" {
+		hostConfig = ManagedMCPConfigPath(hostConfig)
+	}
 	layout, err := resolveManagedPluginLayout(hostConfig)
 	if err != nil {
 		return nil, err
@@ -292,56 +279,52 @@ func PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (*adapter.In
 		return nil, adapter.ErrInstallInvalidType
 	}
 
+	type managedSpec struct {
+		path      string
+		needRules bool
+		validate  func([]byte) error
+	}
+	specs := []managedSpec{
+		{path: layout.pluginJSON, validate: validateManagedPluginJSON},
+		{path: layout.mcpConfig, validate: func(b []byte) error { return verifyOwnedMCPConfig(b, paths, layout.mcpConfig) }},
+		{path: layout.hooksJSON, validate: func(b []byte) error { return verifyOwnedHooksJSON(b, paths) }},
+		{path: layout.rulesAgents, needRules: true, validate: validateManagedRuleBytes},
+	}
+
+	dirExists, err := adapter.DirExistsNoSymlink(layout.pluginDir)
+	if err != nil {
+		return nil, err
+	}
+	var rulesExists bool
+	if dirExists {
+		rulesExists, err = adapter.DirExistsNoSymlink(layout.rulesDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if uninstall {
-		dirExists, err := adapter.DirExistsNoSymlink(layout.pluginDir)
-		if err != nil {
-			return nil, err
-		}
-		if !dirExists {
-			return &adapter.InstallPlan{HostKind: adapter.HostAgy}, nil
-		}
 		plan := &adapter.InstallPlan{HostKind: adapter.HostAgy}
-		addDelete := func(p string, validate func([]byte) error) error {
-			f, err := adapter.OpenInstallFile(p)
+		if !dirExists {
+			return plan, nil
+		}
+		for _, sp := range specs {
+			if sp.needRules && !rulesExists {
+				continue
+			}
+			f, err := adapter.OpenInstallFile(sp.path)
 			if err != nil {
-				return err
-			}
-			defer f.Close()
-			orig, exists := f.Original()
-			if !exists {
-				return nil
-			}
-			if err := validate(orig); err != nil {
-				return err
-			}
-			plan.Files = append(plan.Files, adapter.InstallPlanFile{
-				Path:   p,
-				Mode:   0o600,
-				Delete: true,
-			})
-			return nil
-		}
-		if err := addDelete(layout.pluginJSON, validateManagedPluginJSON); err != nil {
-			return nil, err
-		}
-		if err := addDelete(layout.mcpConfig, func(b []byte) error {
-			return verifyOwnedMCPConfig(b, paths, layout.mcpConfig)
-		}); err != nil {
-			return nil, err
-		}
-		if err := addDelete(layout.hooksJSON, func(b []byte) error {
-			return verifyOwnedHooksJSON(b, paths)
-		}); err != nil {
-			return nil, err
-		}
-		rulesExists, err := adapter.DirExistsNoSymlink(layout.rulesDir)
-		if err != nil {
-			return nil, err
-		}
-		if rulesExists {
-			if err := addDelete(layout.rulesAgents, validateManagedRuleBytes); err != nil {
 				return nil, err
 			}
+			orig, exists := f.Original()
+			_ = f.Close()
+			if !exists {
+				continue
+			}
+			if err := sp.validate(orig); err != nil {
+				return nil, err
+			}
+			plan.Files = append(plan.Files, adapter.InstallPlanFile{Path: sp.path, Mode: 0o600, Delete: true})
 		}
 		return plan, nil
 	}
@@ -358,29 +341,22 @@ func PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (*adapter.In
 	if err != nil {
 		return nil, err
 	}
-	ruleBytes := []byte(managedRuleAgentsMD)
 
-	if dirExists, err := adapter.DirExistsNoSymlink(layout.pluginDir); err != nil {
-		return nil, err
-	} else if dirExists {
-		if err := verifyExistingIfPresent(layout.pluginJSON, validateManagedPluginJSON); err != nil {
-			return nil, err
-		}
-		if err := verifyExistingIfPresent(layout.mcpConfig, func(b []byte) error {
-			return verifyOwnedMCPConfig(b, paths, layout.mcpConfig)
-		}); err != nil {
-			return nil, err
-		}
-		if err := verifyExistingIfPresent(layout.hooksJSON, func(b []byte) error {
-			return verifyOwnedHooksJSON(b, paths)
-		}); err != nil {
-			return nil, err
-		}
-		if rulesExists, err := adapter.DirExistsNoSymlink(layout.rulesDir); err != nil {
-			return nil, err
-		} else if rulesExists {
-			if err := verifyExistingIfPresent(layout.rulesAgents, validateManagedRuleBytes); err != nil {
+	if dirExists {
+		for _, sp := range specs {
+			if sp.needRules && !rulesExists {
+				continue
+			}
+			f, err := adapter.OpenInstallFile(sp.path)
+			if err != nil {
 				return nil, err
+			}
+			orig, exists := f.Original()
+			_ = f.Close()
+			if exists {
+				if err := sp.validate(orig); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -391,41 +367,18 @@ func PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (*adapter.In
 			{Path: layout.pluginJSON, Mode: 0o600, Content: pluginBytes},
 			{Path: layout.mcpConfig, Mode: 0o600, Content: mcpBytes},
 			{Path: layout.hooksJSON, Mode: 0o600, Content: hooksBytes},
-			{Path: layout.rulesAgents, Mode: 0o600, Content: ruleBytes},
+			{Path: layout.rulesAgents, Mode: 0o600, Content: []byte(managedRuleAgentsMD)},
 		},
 	}, nil
 }
 
-func resolveHostConfigPath(hostConfigOrDir string) string {
-	if filepath.Base(hostConfigOrDir) == "mcp_config.json" {
-		return hostConfigOrDir
-	}
-	return ManagedMCPConfigPath(hostConfigOrDir)
-}
-
-func openRequiredInstallFile(path string) (*adapter.InstallFile, error) {
+func readExistingInstallBytes(path string) ([]byte, bool) {
 	f, err := adapter.OpenInstallFile(path)
 	if err != nil {
-		return nil, err
-	}
-	if _, exists := f.Original(); !exists {
-		_ = f.Close()
-		return nil, adapter.ErrInstallInvalidType
-	}
-	return f, nil
-}
-
-func verifyExistingIfPresent(path string, validate func([]byte) error) error {
-	f, err := adapter.OpenInstallFile(path)
-	if err != nil {
-		return err
+		return nil, false
 	}
 	defer f.Close()
-	orig, exists := f.Original()
-	if !exists {
-		return nil
-	}
-	return validate(orig)
+	return f.Original()
 }
 
 func renderPluginJSON() ([]byte, error) {
@@ -433,44 +386,30 @@ func renderPluginJSON() ([]byte, error) {
 	if !ValidVersion(version) {
 		version = "0.0.0"
 	}
-	payload := struct {
-		Schema           string    `json:"$schema"`
-		Name             string    `json:"name"`
-		DisplayName      string    `json:"displayName"`
-		Version          string    `json:"version"`
-		Description      string    `json:"description"`
-		SuggestedPrompts [3]string `json:"suggestedPrompts"`
-	}{
+	return adapter.MarshalPrettyJSON(managedPluginJSON{
 		Schema:           pluginSchemaURL,
 		Name:             PluginName,
 		DisplayName:      pluginDisplayName,
 		Version:          version,
 		Description:      pluginDescription,
-		SuggestedPrompts: pluginSuggestedPrompts,
-	}
-	return adapter.MarshalPrettyJSON(payload)
+		SuggestedPrompts: pluginSuggestedPrompts[:],
+	})
 }
 
 func renderMCPConfigJSON(paths adapter.ManagedInstallPaths, hostConfig string) ([]byte, error) {
-	if !validLexAbs(paths.McpBinary) ||
-		!validLexAbs(paths.ConfigPath) ||
-		!validLexAbs(paths.HostExecutable) ||
-		!validLexAbs(hostConfig) {
+	if !validLexAbs(paths.McpBinary) || !validLexAbs(paths.ConfigPath) ||
+		!validLexAbs(paths.HostExecutable) || !validLexAbs(hostConfig) {
 		return nil, adapter.ErrInstallInvalidType
 	}
 	args, err := adapter.FormatMCPLocatorArgs(paths.ConfigPath, paths.HostExecutable, hostConfig)
 	if err != nil {
 		return nil, err
 	}
-	payload := map[string]any{
+	return adapter.MarshalPrettyJSON(map[string]any{
 		"mcpServers": map[string]any{
-			MCPServerKey: map[string]any{
-				"command": paths.McpBinary,
-				"args":    args,
-			},
+			MCPServerKey: map[string]any{"command": paths.McpBinary, "args": args},
 		},
-	}
-	return adapter.MarshalPrettyJSON(payload)
+	})
 }
 
 func renderHooksJSON(hookExe, dataRoot string) ([]byte, error) {
@@ -481,24 +420,13 @@ func renderHooksJSON(hookExe, dataRoot string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	handler := map[string]any{
-		"type":    "command",
-		"command": cmd,
-		"timeout": hookTimeoutSecs,
-	}
+	handler := map[string]any{"type": "command", "command": cmd, "timeout": hookTimeoutSecs}
 	group := make(map[string]any, len(flatHookEvents)+1)
 	for _, ev := range flatHookEvents {
 		group[ev] = []any{handler}
 	}
-	group["PreToolUse"] = []any{
-		map[string]any{
-			"matcher": PreToolUseMatcher,
-			"hooks":   []any{handler},
-		},
-	}
-	return adapter.MarshalPrettyJSON(map[string]any{
-		ManagedHookKey: group,
-	})
+	group["PreToolUse"] = []any{map[string]any{"matcher": PreToolUseMatcher, "hooks": []any{handler}}}
+	return adapter.MarshalPrettyJSON(map[string]any{ManagedHookKey: group})
 }
 
 func unmarshalStrictSingle(raw []byte, dst any) error {
@@ -515,11 +443,11 @@ func unmarshalStrictSingle(raw []byte, dst any) error {
 }
 
 type managedPluginJSON struct {
-	Schema           *string  `json:"$schema"`
-	Name             *string  `json:"name"`
-	DisplayName      *string  `json:"displayName"`
-	Version          *string  `json:"version"`
-	Description      *string  `json:"description"`
+	Schema           string   `json:"$schema"`
+	Name             string   `json:"name"`
+	DisplayName      string   `json:"displayName"`
+	Version          string   `json:"version"`
+	Description      string   `json:"description"`
 	SuggestedPrompts []string `json:"suggestedPrompts"`
 }
 
@@ -528,12 +456,9 @@ func validateManagedPluginJSON(raw []byte) error {
 	if err := unmarshalStrictSingle(raw, &parsed); err != nil {
 		return err
 	}
-	if parsed.Schema == nil || *parsed.Schema != pluginSchemaURL ||
-		parsed.Name == nil || *parsed.Name != PluginName ||
-		parsed.DisplayName == nil || *parsed.DisplayName != pluginDisplayName ||
-		parsed.Description == nil || *parsed.Description != pluginDescription ||
-		parsed.Version == nil || !ValidVersion(*parsed.Version) ||
-		len(parsed.SuggestedPrompts) != len(pluginSuggestedPrompts) {
+	if parsed.Schema != pluginSchemaURL || parsed.Name != PluginName ||
+		parsed.DisplayName != pluginDisplayName || parsed.Description != pluginDescription ||
+		!ValidVersion(parsed.Version) || len(parsed.SuggestedPrompts) != len(pluginSuggestedPrompts) {
 		return adapter.ErrInstallInvalidType
 	}
 	for i, exp := range pluginSuggestedPrompts {
@@ -545,41 +470,33 @@ func validateManagedPluginJSON(raw []byte) error {
 }
 
 type managedMCPConfigJSON struct {
-	MCPServers map[string]managedMCPEntryJSON `json:"mcpServers"`
-}
-
-type managedMCPEntryJSON struct {
-	Command *string  `json:"command"`
-	Args    []string `json:"args"`
+	MCPServers map[string]struct {
+		Command string   `json:"command"`
+		Args    []string `json:"args"`
+	} `json:"mcpServers"`
 }
 
 func parseManagedMCPConfig(raw []byte, expectedConfig, expectedHostConfig string) (command, hostExe string, err error) {
 	var parsed managedMCPConfigJSON
-	if err := unmarshalStrictSingle(raw, &parsed); err != nil {
-		return "", "", err
-	}
-	if len(parsed.MCPServers) != 1 {
+	if err := unmarshalStrictSingle(raw, &parsed); err != nil || len(parsed.MCPServers) != 1 {
 		return "", "", adapter.ErrInstallInvalidType
 	}
 	entry, ok := parsed.MCPServers[MCPServerKey]
-	if !ok || entry.Command == nil {
+	if !ok || entry.Command == "" {
 		return "", "", adapter.ErrInstallInvalidType
 	}
-	cmdNorm, ok := wire.NormalizeLexicalAbsolute(*entry.Command)
+	cmdNorm, ok := wire.NormalizeLexicalAbsolute(entry.Command)
 	if !ok {
 		return "", "", adapter.ErrInstallInvalidType
 	}
-	expCfgNorm := ""
+	expCfgNorm, expHostNorm := "", ""
 	if expectedConfig != "" {
-		expCfgNorm, ok = wire.NormalizeLexicalAbsolute(expectedConfig)
-		if !ok {
+		if expCfgNorm, ok = wire.NormalizeLexicalAbsolute(expectedConfig); !ok {
 			return "", "", adapter.ErrInstallInvalidType
 		}
 	}
-	expHostNorm := ""
 	if expectedHostConfig != "" {
-		expHostNorm, ok = wire.NormalizeLexicalAbsolute(expectedHostConfig)
-		if !ok {
+		if expHostNorm, ok = wire.NormalizeLexicalAbsolute(expectedHostConfig); !ok {
 			return "", "", adapter.ErrInstallInvalidType
 		}
 	}
@@ -591,8 +508,7 @@ func parseManagedMCPConfig(raw []byte, expectedConfig, expectedHostConfig string
 }
 
 func verifyManagedMCPCommand(command string) error {
-	base := filepath.Base(command)
-	if base != "evertrace-mcp" && base != "evertrace" {
+	if base := filepath.Base(command); base != "evertrace-mcp" && base != "evertrace" {
 		return adapter.ErrInstallInvalidType
 	}
 	_, err := adapter.ValidatePackageBinary(command)
@@ -604,34 +520,29 @@ func verifyOwnedMCPConfig(raw []byte, paths adapter.ManagedInstallPaths, hostCon
 	if err != nil {
 		return err
 	}
-	mcpNorm, okMcp := wire.NormalizeLexicalAbsolute(paths.McpBinary)
-	if okMcp && command == mcpNorm {
-		return nil
-	}
-	if okMcp && filepath.Dir(command) == filepath.Dir(mcpNorm) && filepath.Base(command) == "evertrace" {
+	mcpNorm, ok := wire.NormalizeLexicalAbsolute(paths.McpBinary)
+	if ok && (command == mcpNorm || (filepath.Dir(command) == filepath.Dir(mcpNorm) && filepath.Base(command) == "evertrace")) {
 		return nil
 	}
 	return adapter.ErrInstallInvalidType
 }
 
 type managedHookHandlerJSON struct {
-	Type    *string `json:"type"`
-	Command *string `json:"command"`
-	Timeout *uint64 `json:"timeout"`
+	Type    string `json:"type"`
+	Command string `json:"command"`
+	Timeout uint64 `json:"timeout"`
 }
 
 type managedPreToolUseEntryJSON struct {
-	Matcher *string                  `json:"matcher"`
+	Matcher string                   `json:"matcher"`
 	Hooks   []managedHookHandlerJSON `json:"hooks"`
 }
 
 func parseHookHandler(h managedHookHandlerJSON, dataRoot string) (string, error) {
-	if h.Type == nil || *h.Type != "command" ||
-		h.Command == nil ||
-		h.Timeout == nil || *h.Timeout != hookTimeoutSecs {
+	if h.Type != "command" || h.Command == "" || h.Timeout != hookTimeoutSecs {
 		return "", adapter.ErrInstallInvalidType
 	}
-	return adapter.ParseHookCommand(*h.Command, dataRoot)
+	return adapter.ParseHookCommand(h.Command, dataRoot)
 }
 
 func parseManagedHooksJSON(raw []byte, dataRoot string) (string, error) {
@@ -639,27 +550,16 @@ func parseManagedHooksJSON(raw []byte, dataRoot string) (string, error) {
 	if !ok || len(root) != 1 {
 		return "", adapter.ErrInstallInvalidType
 	}
-	groupRaw, ok := root[ManagedHookKey]
-	if !ok {
-		return "", adapter.ErrInstallInvalidType
-	}
-	group, ok := parseJSONObjectBytes(groupRaw)
+	group, ok := parseJSONObjectBytes(root[ManagedHookKey])
 	if !ok || len(group) != len(flatHookEvents)+1 {
 		return "", adapter.ErrInstallInvalidType
 	}
 
-	preRaw, ok := group["PreToolUse"]
-	if !ok {
-		return "", adapter.ErrInstallInvalidType
-	}
 	var preEntries []managedPreToolUseEntryJSON
-	if err := unmarshalStrictSingle(preRaw, &preEntries); err != nil {
+	if err := unmarshalStrictSingle(group["PreToolUse"], &preEntries); err != nil {
 		return "", err
 	}
-	if len(preEntries) != 1 ||
-		preEntries[0].Matcher == nil ||
-		*preEntries[0].Matcher != PreToolUseMatcher ||
-		len(preEntries[0].Hooks) != 1 {
+	if len(preEntries) != 1 || preEntries[0].Matcher != PreToolUseMatcher || len(preEntries[0].Hooks) != 1 {
 		return "", adapter.ErrInstallInvalidType
 	}
 	hookExe, err := parseHookHandler(preEntries[0].Hooks[0], dataRoot)
@@ -668,23 +568,49 @@ func parseManagedHooksJSON(raw []byte, dataRoot string) (string, error) {
 	}
 
 	for _, ev := range flatHookEvents {
-		evRaw, ok := group[ev]
-		if !ok {
-			return "", adapter.ErrInstallInvalidType
-		}
 		var handlers []managedHookHandlerJSON
-		if err := unmarshalStrictSingle(evRaw, &handlers); err != nil {
-			return "", err
-		}
-		if len(handlers) != 1 {
+		if err := unmarshalStrictSingle(group[ev], &handlers); err != nil || len(handlers) != 1 {
 			return "", adapter.ErrInstallInvalidType
 		}
-		evHook, err := parseHookHandler(handlers[0], dataRoot)
-		if err != nil || evHook != hookExe {
+		if evHook, err := parseHookHandler(handlers[0], dataRoot); err != nil || evHook != hookExe {
 			return "", adapter.ErrInstallInvalidType
 		}
 	}
 	return hookExe, nil
+}
+
+func collectManagedHookBinaries(raw []byte, dataRoot string) []string {
+	root, ok := parseJSONObjectBytes(raw)
+	if !ok {
+		return nil
+	}
+	group, ok := parseJSONObjectBytes(root[ManagedHookKey])
+	if !ok {
+		return nil
+	}
+	var out []string
+	check := func(h managedHookHandlerJSON) {
+		if exe, err := parseHookHandler(h, dataRoot); err == nil {
+			out = append(out, exe)
+		}
+	}
+	for _, ev := range flatHookEvents {
+		var handlers []managedHookHandlerJSON
+		if json.Unmarshal(group[ev], &handlers) == nil {
+			for _, h := range handlers {
+				check(h)
+			}
+		}
+	}
+	var preEntries []managedPreToolUseEntryJSON
+	if json.Unmarshal(group["PreToolUse"], &preEntries) == nil {
+		for _, e := range preEntries {
+			for _, h := range e.Hooks {
+				check(h)
+			}
+		}
+	}
+	return out
 }
 
 func verifyOwnedHooksJSON(raw []byte, paths adapter.ManagedInstallPaths) error {
@@ -697,76 +623,6 @@ func verifyOwnedHooksJSON(raw []byte, paths adapter.ManagedInstallPaths) error {
 		return adapter.ErrInstallInvalidType
 	}
 	return nil
-}
-
-func isVerifiedEvertraceHook(hook string) bool {
-	if filepath.Base(hook) != "evertrace-hook" {
-		return false
-	}
-	_, err := adapter.ValidatePackageBinary(hook)
-	return err == nil
-}
-
-func hasAnyManagedHookBinary(raw []byte, dataRoot string) bool {
-	root, ok := parseJSONObjectBytes(raw)
-	if !ok {
-		return false
-	}
-	groupRaw, ok := root[ManagedHookKey]
-	if !ok {
-		return false
-	}
-	group, ok := parseJSONObjectBytes(groupRaw)
-	if !ok {
-		return false
-	}
-	matchesHandler := func(hRaw json.RawMessage) bool {
-		var h managedHookHandlerJSON
-		if err := unmarshalStrictSingle(hRaw, &h); err != nil {
-			return false
-		}
-		exe, err := parseHookHandler(h, dataRoot)
-		return err == nil && isVerifiedEvertraceHook(exe)
-	}
-
-	for _, ev := range flatHookEvents {
-		evRaw, exists := group[ev]
-		if !exists {
-			continue
-		}
-		var arr []json.RawMessage
-		if json.Unmarshal(evRaw, &arr) == nil {
-			for _, item := range arr {
-				if matchesHandler(item) {
-					return true
-				}
-			}
-		}
-	}
-	if preRaw, exists := group["PreToolUse"]; exists {
-		var entries []json.RawMessage
-		if json.Unmarshal(preRaw, &entries) == nil {
-			for _, entryRaw := range entries {
-				obj, ok := parseJSONObjectBytes(entryRaw)
-				if !ok {
-					continue
-				}
-				hooksRaw, exists := obj["hooks"]
-				if !exists {
-					continue
-				}
-				var hooks []json.RawMessage
-				if json.Unmarshal(hooksRaw, &hooks) == nil {
-					for _, h := range hooks {
-						if matchesHandler(h) {
-							return true
-						}
-					}
-				}
-			}
-		}
-	}
-	return false
 }
 
 func validateManagedRuleBytes(raw []byte) error {
@@ -815,11 +671,11 @@ func resolveInstalledHostCandidates(pinned string) ([]string, error) {
 	return []string{pinned}, nil
 }
 
-func computeWiringHash(pluginBytes, mcpBytes, hooksBytes, rulesBytes []byte) string {
+func computeWiringHash(parts ...[]byte) string {
 	h := sha256.New()
 	h.Write([]byte("evertrace-agy-wiring-v1\x00"))
 	var lenBuf [8]byte
-	for _, part := range [][]byte{pluginBytes, mcpBytes, hooksBytes, rulesBytes} {
+	for _, part := range parts {
 		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(part)))
 		h.Write(lenBuf[:])
 		h.Write(part)

@@ -227,11 +227,11 @@ func TestEndToEndPipelineHybridSearchAndPurgeZeroResidue(t *testing.T) {
 	impDeps := &importer.Dependencies{
 		Store: st, DeviceKey: devKey, Ingest: ingest.NewService(st, devKey, ingest.WithClock(clk.Now)),
 		Authority: readAuth, Policy: cfg.SessionImport, ConfigHash: effCfg.Hash(),
-		Adapters:      map[adapter.HostKind]adapter.HostAdapter{adapter.HostCodex: adaptercodex.New()},
+		Adapters: map[adapter.HostKind]adapter.HostAdapter{adapter.HostCodex: adaptercodex.New()},
 		RootsProvider: func() []importer.CatalogRoot {
 			return []importer.CatalogRoot{{HostKind: adapter.HostCodex, RootPath: sessionsRoot, State: importer.RootStateReady}}
 		},
-		Clock:         clk.Now, HomeDir: env.HomeDir,
+		Clock: clk.Now, HomeDir: env.HomeDir,
 	}
 	catalogSvc, importWorker, importAdmin := importer.NewCatalogService(impDeps), importer.NewImportWorker(impDeps), importer.NewAdmin(impDeps)
 	if stats, err := catalogSvc.Refresh(ctx); err != nil || stats.Scanned != 2 {
@@ -269,10 +269,7 @@ func TestEndToEndPipelineHybridSearchAndPurgeZeroResidue(t *testing.T) {
 	}
 
 	circuit, sem := llm.NewCircuitBreaker(clk), llm.NewDynamicSemaphore(cfg.Llm.MaxConcurrency)
-	quota, err := llm.NewQuotaLedger(env.DataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	quota := llm.NewStoreQuotaLedger(st, llm.WithQuotaClock(clk))
 	semClient, _ := llm.NewSemanticClient(
 		cfg.Llm, llm.WithClock(clk), llm.WithCircuitBreaker(circuit),
 		llm.WithSemaphore(sem), llm.WithEnvLookup(testEnvLookup),

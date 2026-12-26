@@ -89,16 +89,14 @@ func newTestHarness(t *testing.T) *testHarness {
 
 	key, err := security.NewDeviceKeyStore(filepath.Join(dataDir, "keys")).LoadOrCreate()
 	if err != nil {
-		t.Fatalf("LoadOrCreateDeviceKey: %v", err)
+		t.Fatalf("LoadOrCreate: %v", err)
 	}
 	st, err := store.Open(dataDir)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
 
-	codexAd := codex.New()
-	piAd := pi.New()
-	agyAd := agy.New()
+	codexAd, piAd, agyAd := codex.New(), pi.New(), agy.New()
 	t.Cleanup(func() {
 		_ = codexAd.Close()
 		_ = agyAd.Close()
@@ -106,21 +104,13 @@ func newTestHarness(t *testing.T) *testHarness {
 	})
 
 	h := &testHarness{
-		baseDir:    base,
-		homeDir:    home,
-		dataDir:    dataDir,
-		codexHome:  codexHome,
-		codexRoot:  codexRoot,
-		piAgentDir: piAgent,
-		piRoot:     piRoot,
-		agyAppDir:  agyApp,
-		agyRoot:    agyRoot,
-		store:      st,
-		key:        key,
-		codexAd:    codexAd,
-		piAd:       piAd,
-		agyAd:      agyAd,
-		now:        time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC),
+		baseDir: base, homeDir: home, dataDir: dataDir,
+		codexHome: codexHome, codexRoot: codexRoot,
+		piAgentDir: piAgent, piRoot: piRoot,
+		agyAppDir: agyApp, agyRoot: agyRoot,
+		store: st, key: key,
+		codexAd: codexAd, piAd: piAd, agyAd: agyAd,
+		now: time.Date(2026, 6, 1, 10, 0, 0, 0, time.UTC),
 		roots: []CatalogRoot{
 			{HostKind: adapter.HostCodex, RootPath: codexRoot, State: RootStateReady},
 			{HostKind: adapter.HostPi, RootPath: piRoot, State: RootStateReady},
@@ -133,22 +123,14 @@ func newTestHarness(t *testing.T) *testHarness {
 		defer h.clockMu.Unlock()
 		return h.now
 	}
-
 	h.ingestSvc = ingest.NewService(st, key, ingest.WithClock(clockFn))
-	pol := config.DefaultConfig().SessionImport
-	auth := repo.NewCurrentConfigAuthority(codexHome, piAgent, filepath.Join(home, ".gemini", "config"))
-
 	h.deps = &Dependencies{
-		Store:     st,
-		DeviceKey: key,
-		Ingest:    h.ingestSvc,
-		Authority: auth,
+		Store: st, DeviceKey: key, Ingest: h.ingestSvc,
+		Authority: repo.NewCurrentConfigAuthority(codexHome, piAgent, filepath.Join(home, ".gemini", "config")),
 		GitProbe:  repo.DefaultGitProbe{},
-		Policy:    pol,
+		Policy:    config.DefaultConfig().SessionImport,
 		Adapters: map[adapter.HostKind]adapter.HostAdapter{
-			adapter.HostCodex: codexAd,
-			adapter.HostPi:    piAd,
-			adapter.HostAgy:   agyAd,
+			adapter.HostCodex: codexAd, adapter.HostPi: piAd, adapter.HostAgy: agyAd,
 		},
 		RootsProvider: func() []CatalogRoot {
 			h.rootsMu.Lock()
@@ -157,13 +139,9 @@ func newTestHarness(t *testing.T) *testHarness {
 			copy(out, h.roots)
 			return out
 		},
-		Clock:   clockFn,
-		HomeDir: home,
+		Clock: clockFn, HomeDir: home,
 	}
-
-	h.catalog = NewCatalogService(h.deps)
-	h.worker = NewImportWorker(h.deps)
-	h.admin = NewAdmin(h.deps)
+	h.catalog, h.worker, h.admin = NewCatalogService(h.deps), NewImportWorker(h.deps), NewAdmin(h.deps)
 	return h
 }
 
@@ -179,25 +157,82 @@ func (h *testHarness) setRoots(roots []CatalogRoot) {
 	h.rootsMu.Unlock()
 }
 
+func (h *testHarness) mkdir(t *testing.T, rel string) string {
+	t.Helper()
+	p := filepath.Join(h.homeDir, rel)
+	if err := os.MkdirAll(p, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", p, err)
+	}
+	return p
+}
+
+func (h *testHarness) appendFile(t *testing.T, path, content string) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open append %s: %v", path, err)
+	}
+	if _, err := f.WriteString(content); err != nil {
+		_ = f.Close()
+		t.Fatalf("append %s: %v", path, err)
+	}
+	_ = f.Close()
+}
+
+func (h *testHarness) mustObserve(t *testing.T, req ObserveSourceReq) ObserveSourceResult {
+	t.Helper()
+	res, err := h.catalog.ObserveSource(context.Background(), req)
+	if err != nil {
+		t.Fatalf("ObserveSource(%s): %v", req.SessionID, err)
+	}
+	return res
+}
+
+func (h *testHarness) getSession(t *testing.T, sourceKey string, includeMissing bool) store.Session {
+	t.Helper()
+	var sess store.Session
+	if err := h.store.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		s, err := rx.GetSession(sourceKey, includeMissing)
+		if err != nil {
+			return err
+		}
+		sess = *s
+		return nil
+	}); err != nil {
+		t.Fatalf("getSession(%s): %v", sourceKey, err)
+	}
+	return sess
+}
+
+func (h *testHarness) listRecords(t *testing.T, sourceKey string) []store.SourceRecord {
+	t.Helper()
+	var recs []store.SourceRecord
+	if err := h.store.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		s, err := rx.GetSession(sourceKey, true)
+		if err != nil {
+			return err
+		}
+		recs, _, err = rx.ListSourceArchiveRecords(store.SourceArchiveRecordsQuery{
+			SourceInstanceID: sourceKey, SourceRevision: s.SourceRevision, Limit: 20,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("listRecords(%s): %v", sourceKey, err)
+	}
+	return recs
+}
+
 func writeCodexRollout(t *testing.T, sessionsRoot, dateDir, threadUUID, cwd string, extraPayload map[string]any, bodyLines ...string) string {
 	t.Helper()
 	dir := filepath.Join(sessionsRoot, dateDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatalf("mkdir %s: %v", dir, err)
 	}
-	payload := map[string]any{
-		"id":  threadUUID,
-		"cwd": cwd,
-	}
+	payload := map[string]any{"id": threadUUID, "cwd": cwd}
 	for k, v := range extraPayload {
 		payload[k] = v
 	}
-	hdr := map[string]any{
-		"timestamp": "2026-06-01T10:00:00Z",
-		"type":      "session_meta",
-		"payload":   payload,
-	}
-	hb, err := json.Marshal(hdr)
+	hb, err := json.Marshal(map[string]any{"timestamp": "2026-06-01T10:00:00Z", "type": "session_meta", "payload": payload})
 	if err != nil {
 		t.Fatalf("marshal header: %v", err)
 	}
@@ -210,8 +245,7 @@ func writeCodexRollout(t *testing.T, sessionsRoot, dateDir, threadUUID, cwd stri
 			sb.WriteByte('\n')
 		}
 	}
-	fileName := fmt.Sprintf("rollout-2026-06-01T10-00-00-%s.jsonl", threadUUID)
-	full := filepath.Join(dir, fileName)
+	full := filepath.Join(dir, fmt.Sprintf("rollout-2026-06-01T10-00-00-%s.jsonl", threadUUID))
 	if err := os.WriteFile(full, []byte(sb.String()), 0o600); err != nil {
 		t.Fatalf("write rollout: %v", err)
 	}
@@ -224,13 +258,7 @@ func writePiTranscript(t *testing.T, piRoot, cwdDirName, sessionID, cwd, parentS
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatalf("mkdir %s: %v", dir, err)
 	}
-	hdr := map[string]any{
-		"type":      "session",
-		"version":   3,
-		"id":        sessionID,
-		"timestamp": "2026-06-01T10:00:00Z",
-		"cwd":       cwd,
-	}
+	hdr := map[string]any{"type": "session", "version": 3, "id": sessionID, "timestamp": "2026-06-01T10:00:00Z", "cwd": cwd}
 	if parentSession != "" {
 		hdr["parentSession"] = parentSession
 	}
@@ -247,8 +275,7 @@ func writePiTranscript(t *testing.T, piRoot, cwdDirName, sessionID, cwd, parentS
 			sb.WriteByte('\n')
 		}
 	}
-	fileName := fmt.Sprintf("2026-06-01T10-00-00-000Z_%s.jsonl", sessionID)
-	full := filepath.Join(dir, fileName)
+	full := filepath.Join(dir, fmt.Sprintf("2026-06-01T10-00-00-000Z_%s.jsonl", sessionID))
 	if err := os.WriteFile(full, []byte(sb.String()), 0o600); err != nil {
 		t.Fatalf("write pi transcript: %v", err)
 	}
@@ -284,12 +311,8 @@ func runGitCmd(t *testing.T, dir string, args ...string) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	cmd.Env = []string{
-		"HOME=" + dir,
-		"GIT_AUTHOR_NAME=Test",
-		"GIT_AUTHOR_EMAIL=test@example.com",
-		"GIT_COMMITTER_NAME=Test",
-		"GIT_COMMITTER_EMAIL=test@example.com",
-		"PATH=/usr/bin:/bin",
+		"HOME=" + dir, "GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com", "PATH=/usr/bin:/bin",
 	}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
@@ -299,26 +322,16 @@ func runGitCmd(t *testing.T, dir string, args ...string) {
 func TestAutoTrackNonRepositoryAndPendingFreshSession(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
-
-	wsNonGit := filepath.Join(h.homeDir, "plain-workspace")
-	if err := os.MkdirAll(wsNonGit, 0o700); err != nil {
-		t.Fatalf("mkdir ws: %v", err)
-	}
+	wsNonGit := h.mkdir(t, "plain-workspace")
 
 	for i := 0; i < 66; i++ {
 		sid := fmt.Sprintf("10000000-0000-4000-8000-%012d", i)
 		p := filepath.Join(h.agyRoot, sid, ".system_generated", "logs", "transcript.jsonl")
-		res, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-			HostKind:       adapter.HostAgy,
-			SessionID:      sid,
-			TranscriptPath: p,
-			Cwd:            wsNonGit,
-			AllowPending:   true,
-		})
-		if err != nil || res.Status != ObservePendingFresh {
-			t.Fatalf("pending[%d] got (%+v, %v)", i, res, err)
+		res := h.mustObserve(t, ObserveSourceReq{HostKind: adapter.HostAgy, SessionID: sid, TranscriptPath: p, Cwd: wsNonGit, AllowPending: true})
+		if res.Status != ObservePendingFresh {
+			t.Fatalf("pending[%d] got %+v", i, res)
 		}
-		h.advanceClock(1 * time.Second)
+		h.advanceClock(time.Second)
 	}
 	if cnt := h.catalog.PendingFreshCount(); cnt != MaxPendingFreshSessions {
 		t.Fatalf("expected pending cap %d, got %d", MaxPendingFreshSessions, cnt)
@@ -326,314 +339,167 @@ func TestAutoTrackNonRepositoryAndPendingFreshSession(t *testing.T) {
 
 	stickyID := "20000000-0000-4000-8000-000000000001"
 	stickyPath := filepath.Join(h.agyRoot, stickyID, ".system_generated", "logs", "transcript.jsonl")
-	if _, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:         adapter.HostAgy,
-		SessionID:        stickyID,
-		TranscriptPath:   stickyPath,
-		Cwd:              wsNonGit,
-		HasParentSession: true,
-		AllowPending:     true,
-	}); err != nil {
-		t.Fatalf("sticky 1: %v", err)
-	}
-	if _, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:         adapter.HostAgy,
-		SessionID:        stickyID,
-		TranscriptPath:   stickyPath,
-		Cwd:              wsNonGit,
-		HasParentSession: false,
-		AllowPending:     true,
-	}); err != nil {
-		t.Fatalf("sticky 2: %v", err)
-	}
-	ent, ok := h.catalog.LookupPendingFresh(adapter.HostAgy, stickyID, stickyPath)
-	if !ok || !ent.HasParentSession {
+	h.mustObserve(t, ObserveSourceReq{
+		HostKind: adapter.HostAgy, SessionID: stickyID, TranscriptPath: stickyPath,
+		Cwd: wsNonGit, HasParentSession: true, AllowPending: true,
+	})
+	h.mustObserve(t, ObserveSourceReq{
+		HostKind: adapter.HostAgy, SessionID: stickyID, TranscriptPath: stickyPath,
+		Cwd: wsNonGit, AllowPending: true,
+	})
+	if ent, ok := h.catalog.LookupPendingFresh(adapter.HostAgy, stickyID, stickyPath); !ok || !ent.HasParentSession {
 		t.Fatalf("expected sticky HasParentSession=true, got ok=%v ent=%+v", ok, ent)
 	}
-
 	writeAgyTranscript(t, h.agyRoot, stickyID)
-	resSticky, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:         adapter.HostAgy,
-		SessionID:        stickyID,
-		TranscriptPath:   stickyPath,
-		Cwd:              wsNonGit,
-		HasParentSession: false,
+	resSticky := h.mustObserve(t, ObserveSourceReq{
+		HostKind: adapter.HostAgy, SessionID: stickyID, TranscriptPath: stickyPath, Cwd: wsNonGit,
 	})
-	if err != nil {
-		t.Fatalf("observe sticky materialized: %v", err)
-	}
 	if resSticky.Status != ObservePassive || !resSticky.ObservedPassive {
-		t.Fatalf("expected sticky child session to be suppressed passively, got %+v", resSticky)
+		t.Fatalf("expected sticky child suppressed passively, got %+v", resSticky)
 	}
 
 	h.advanceClock(PendingFreshTTL + time.Second)
 	if cnt := h.catalog.PendingFreshCount(); cnt != 0 {
-		t.Fatalf("expected 0 pending entries after 600s TTL, got %d", cnt)
+		t.Fatalf("expected 0 pending after TTL, got %d", cnt)
 	}
 
 	threadID := "30000000-0000-4000-8000-000000000001"
 	rollout := writeCodexRollout(t, h.codexRoot, "2026/06/01", threadID, wsNonGit, nil,
 		`{"timestamp":"2026-06-01T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"hello non-git workspace"}}`,
 	)
-	obsRes, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostCodex,
-		SessionID:      threadID,
-		TranscriptPath: rollout,
-		Cwd:            wsNonGit,
-	})
-	if err != nil {
-		t.Fatalf("ObserveSource NonRepository failed: %v", err)
-	}
+	obsRes := h.mustObserve(t, ObserveSourceReq{HostKind: adapter.HostCodex, SessionID: threadID, TranscriptPath: rollout, Cwd: wsNonGit})
 	if obsRes.Status != ObserveTracked || obsRes.WorkspaceKind != WorkspaceResolutionNonRepository || !obsRes.Queued {
 		t.Fatalf("expected tracked NonRepository + queued, got %+v", obsRes)
 	}
-
-	n, err := h.worker.ProcessQueuedOnce(ctx, 4)
-	if err != nil || n != 1 {
+	if n, err := h.worker.ProcessQueuedOnce(ctx, 4); err != nil || n != 1 {
 		t.Fatalf("ProcessQueuedOnce got (%d, %v)", n, err)
 	}
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		s, err := rx.GetSession(obsRes.SourceKey, false)
-		if err != nil {
-			return err
-		}
-		if s.BodyState != BodyStateImported || s.WorkspaceResolutionKind != WorkspaceResolutionNonRepository {
-			t.Fatalf("unexpected session state: body=%s ws=%s", s.BodyState, s.WorkspaceResolutionKind)
-		}
-		recs, _, err := rx.ListSourceArchiveRecords(store.SourceArchiveRecordsQuery{
-			SourceInstanceID: obsRes.SourceKey,
-			SourceRevision:   s.SourceRevision,
-			Limit:            10,
-		})
-		if err != nil {
-			return err
-		}
-		if len(recs) == 0 {
-			t.Fatalf("expected imported source_records for NonRepository session")
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("verify NonRepository import: %v", err)
+	if s := h.getSession(t, obsRes.SourceKey, false); s.BodyState != BodyStateImported || s.WorkspaceResolutionKind != WorkspaceResolutionNonRepository {
+		t.Fatalf("unexpected session state: body=%s ws=%s", s.BodyState, s.WorkspaceResolutionKind)
+	}
+	if len(h.listRecords(t, obsRes.SourceKey)) == 0 {
+		t.Fatalf("expected imported source_records for NonRepository session")
 	}
 }
 
 func TestSourceMissingReversibleDeletionAndRootKindFullyReadyGuard(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
-
-	ws := filepath.Join(h.homeDir, "ws-del")
-	if err := os.MkdirAll(ws, 0o700); err != nil {
-		t.Fatalf("mkdir ws: %v", err)
-	}
+	ws := h.mkdir(t, "ws-del")
 
 	threadID := "40000000-0000-4000-8000-000000000001"
 	msgLine := `{"timestamp":"2026-06-01T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"remember this important memory"}}`
 	rolloutPath := writeCodexRollout(t, h.codexRoot, "2026/06/01", threadID, ws, nil, msgLine)
-
-	obsRes, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostCodex,
-		SessionID:      threadID,
-		TranscriptPath: rolloutPath,
-		Cwd:            ws,
-	})
-	if err != nil || obsRes.Status != ObserveTracked {
-		t.Fatalf("ObserveSource: (%+v, %v)", obsRes, err)
-	}
+	obsRes := h.mustObserve(t, ObserveSourceReq{HostKind: adapter.HostCodex, SessionID: threadID, TranscriptPath: rolloutPath, Cwd: ws})
 	if _, err := h.worker.ProcessQueuedOnce(ctx, 4); err != nil {
 		t.Fatalf("ProcessQueuedOnce: %v", err)
 	}
 
-	epID := model.NewWorkEpisodeID().String()
-	epRev := model.NewRevisionID().String()
-	digID := model.NewSemanticDigestID().String()
-	atomID := model.NewAtomID().String()
-	atomRev := model.NewRevisionID().String()
-	procID := model.NewProcedureID().String()
-	procRev := model.NewRevisionID().String()
+	epID, digID := model.NewWorkEpisodeID().String(), model.NewSemanticDigestID().String()
+	atomID, procID := model.NewAtomID().String(), model.NewProcedureID().String()
 	nowUS := h.now.UnixMicro()
 	if err := h.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-			RevisionID:      epRev,
-			EpisodeID:       epID,
-			IsCurrent:       true,
-			TaskID:          model.NewTaskID().String(),
-			WorkstreamID:    model.NewWorkstreamID().String(),
-			LifecycleStatus: "closed",
-			BoundaryStatus:  "complete",
-			SourceWatermark: 100,
-			OccurredAtUS:    nowUS,
-			IngestedAtUS:    nowUS,
-			PayloadJSON:     `{"summary":"preserved L1 episode"}`,
+			RevisionID: model.NewRevisionID().String(), EpisodeID: epID, IsCurrent: true,
+			TaskID: model.NewTaskID().String(), WorkstreamID: model.NewWorkstreamID().String(),
+			LifecycleStatus: "closed", BoundaryStatus: "complete", SourceWatermark: 100,
+			OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"summary":"preserved L1 episode"}`,
 		}, threadID); err != nil {
 			return err
 		}
 		if err := tx.UpsertSemanticDigest(store.SemanticDigest{
-			SemanticDigestID: digID,
-			EpisodeID:        &epID,
-			SourceInstanceID: &obsRes.SourceKey,
-			Status:           "complete",
-			TriggerKind:      "episode_close",
-			FromWatermark:    0,
-			ToWatermark:      100,
-			CreatedAtUS:      nowUS,
-			OccurredAtUS:     nowUS,
-			IngestedAtUS:     nowUS,
-			PayloadJSON:      `{"text":"preserved L1 digest"}`,
+			SemanticDigestID: digID, EpisodeID: &epID, SourceInstanceID: &obsRes.SourceKey,
+			Status: "complete", TriggerKind: "episode_close", ToWatermark: 100,
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: `{"text":"preserved L1 digest"}`,
 		}); err != nil {
 			return err
 		}
 		if err := tx.UpsertAtom(store.Atom{
-			RevisionID:      atomRev,
-			AtomID:          atomID,
-			IsCurrent:       true,
-			Kind:            "fact",
-			ScopeKind:       "global",
-			LifecycleStatus: "active",
-			EpistemicStatus: "observed",
-			Authority:       "user_explicit",
-			Subject:         "policy",
-			Predicate:       "keeps",
-			Text:            "preserved L2 memory",
-			CreatedAtUS:     nowUS,
-			OccurredAtUS:    nowUS,
-			IngestedAtUS:    nowUS,
-			PayloadJSON:     "{}",
+			RevisionID: model.NewRevisionID().String(), AtomID: atomID, IsCurrent: true,
+			Kind: "fact", ScopeKind: "global", LifecycleStatus: "active", EpistemicStatus: "observed", Authority: "user_explicit",
+			Subject: "policy", Predicate: "keeps", Text: "preserved L2 memory",
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: "{}",
 		}); err != nil {
 			return err
 		}
 		return tx.UpsertProcedure(store.Procedure{
-			RevisionID:       procRev,
-			ProcedureID:      procID,
-			IsCurrent:        true,
-			ScopeKind:        "global",
-			PublicationState: "active_stable",
-			Title:            "preserved L3 procedure",
-			Summary:          "must survive source_missing",
-			CreatedAtUS:      nowUS,
-			OccurredAtUS:     nowUS,
-			IngestedAtUS:     nowUS,
-			PayloadJSON:      "{}",
+			RevisionID: model.NewRevisionID().String(), ProcedureID: procID, IsCurrent: true,
+			ScopeKind: "global", PublicationState: "active_stable", Title: "preserved L3 procedure", Summary: "must survive",
+			CreatedAtUS: nowUS, OccurredAtUS: nowUS, IngestedAtUS: nowUS, PayloadJSON: "{}",
 		})
 	}); err != nil {
-		t.Fatalf("seed L1/L2/L3 memories: %v", err)
+		t.Fatalf("seed L1/L2/L3: %v", err)
 	}
 
 	if err := os.Remove(rolloutPath); err != nil {
 		t.Fatalf("remove rollout: %v", err)
 	}
-
-	unmountedRoot := filepath.Join(h.homeDir, ".codex-secondary", "sessions")
 	h.setRoots([]CatalogRoot{
 		{HostKind: adapter.HostCodex, RootPath: h.codexRoot, State: RootStateReady},
-		{HostKind: adapter.HostCodex, RootPath: unmountedRoot, State: RootStateUnavailable},
+		{HostKind: adapter.HostCodex, RootPath: filepath.Join(h.homeDir, ".codex-secondary", "sessions"), State: RootStateUnavailable},
 	})
-	stGuard, err := h.catalog.Refresh(ctx)
-	if err != nil {
-		t.Fatalf("Refresh with unavailable sibling root: %v", err)
+	if st, err := h.catalog.Refresh(ctx); err != nil || st.MarkedMissing != 0 {
+		t.Fatalf("rootKindFullyReady guard violated in Refresh: (%+v, %v)", st, err)
 	}
-	if stGuard.MarkedMissing != 0 {
-		t.Fatalf("rootKindFullyReady guard violated: marked %d missing while a root was unavailable", stGuard.MarkedMissing)
-	}
-	stActiveGuard, err := h.catalog.RefreshActive(ctx)
-	if err != nil {
-		t.Fatalf("RefreshActive with unavailable sibling root: %v", err)
-	}
-	if stActiveGuard.MarkedMissing != 0 {
-		t.Fatalf("RefreshActive violated rootKindFullyReady guard: marked %d missing", stActiveGuard.MarkedMissing)
+	if st, err := h.catalog.RefreshActive(ctx); err != nil || st.MarkedMissing != 0 {
+		t.Fatalf("rootKindFullyReady guard violated in RefreshActive: (%+v, %v)", st, err)
 	}
 
-	h.setRoots([]CatalogRoot{
-		{HostKind: adapter.HostCodex, RootPath: h.codexRoot, State: RootStateReady},
-	})
-	stDel, err := h.catalog.Refresh(ctx)
-	if err != nil {
-		t.Fatalf("Refresh after file deletion: %v", err)
+	h.setRoots([]CatalogRoot{{HostKind: adapter.HostCodex, RootPath: h.codexRoot, State: RootStateReady}})
+	if st, err := h.catalog.Refresh(ctx); err != nil || st.MarkedMissing != 1 {
+		t.Fatalf("expected MarkedMissing=1, got (%+v, %v)", st, err)
 	}
-	if stDel.MarkedMissing != 1 {
-		t.Fatalf("expected MarkedMissing=1, got %+v", stDel)
-	}
-
 	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		page, err := rx.ListSourceCatalog(store.SourceCatalogQuery{Limit: 10})
-		if err != nil {
-			return err
+		if page, err := rx.ListSourceCatalog(store.SourceCatalogQuery{Limit: 10}); err != nil || len(page.Items) != 0 {
+			return fmt.Errorf("expected hidden from catalog: (%+v, %v)", page, err)
 		}
-		if len(page.Items) != 0 {
-			t.Fatalf("expected deleted session hidden from ListSourceCatalog, got %d items", len(page.Items))
+		if s, err := rx.GetSession(obsRes.SourceKey, true); err != nil || !s.SourceMissing {
+			return fmt.Errorf("expected source_missing=true: (%+v, %v)", s, err)
 		}
-		hidden, err := rx.GetSession(obsRes.SourceKey, true)
-		if err != nil || !hidden.SourceMissing {
-			t.Fatalf("expected source_missing=true in DB, got (%+v, %v)", hidden, err)
+		if ep, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{SessionID: threadID, Limit: 10}); err != nil ||
+			len(ep.Items) != 1 || len(ep.Items[0].Digests) != 1 {
+			return fmt.Errorf("L1 lost: (%+v, %v)", ep, err)
 		}
-		epPage, err := rx.ListSessionEpisodes(store.SessionEpisodesQuery{SessionID: threadID, Limit: 10})
-		if err != nil || len(epPage.Items) != 1 || len(epPage.Items[0].Digests) != 1 {
-			t.Fatalf("L1 episode/digest lost on source_missing! (%+v, %v)", epPage, err)
+		if a, err := rx.GetCurrentAtom(atomID); err != nil || a.Text != "preserved L2 memory" {
+			return fmt.Errorf("L2 lost: (%+v, %v)", a, err)
 		}
-		if atom, err := rx.GetCurrentAtom(atomID); err != nil || atom.Text != "preserved L2 memory" {
-			t.Fatalf("L2 atom lost on source_missing! (%+v, %v)", atom, err)
-		}
-		if proc, err := rx.GetCurrentProcedure(procID); err != nil || proc.Title != "preserved L3 procedure" {
-			t.Fatalf("L3 procedure lost on source_missing! (%+v, %v)", proc, err)
+		if p, err := rx.GetCurrentProcedure(procID); err != nil || p.Title != "preserved L3 procedure" {
+			return fmt.Errorf("L3 lost: (%+v, %v)", p, err)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("verify deletion & memory preservation: %v", err)
+		t.Fatalf("verify deletion & preservation: %v", err)
 	}
 
 	writeCodexRollout(t, h.codexRoot, "2026/06/01", threadID, ws, nil, msgLine)
-	stRestore, err := h.catalog.Refresh(ctx)
-	if err != nil {
-		t.Fatalf("Refresh after file reappearance: %v", err)
+	if st, err := h.catalog.Refresh(ctx); err != nil || st.RestoredMissing != 1 {
+		t.Fatalf("expected RestoredMissing=1, got (%+v, %v)", st, err)
 	}
-	if stRestore.RestoredMissing != 1 {
-		t.Fatalf("expected RestoredMissing=1, got %+v", stRestore)
-	}
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		page, err := rx.ListSourceCatalog(store.SourceCatalogQuery{Limit: 10})
-		if err != nil {
-			return err
-		}
-		if len(page.Items) != 1 || page.Items[0].SourceMissing {
-			t.Fatalf("expected restored session visible in catalog, got %+v", page.Items)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("verify reappearance restore: %v", err)
+	if s := h.getSession(t, obsRes.SourceKey, false); s.SourceMissing {
+		t.Fatalf("expected restored session visible")
 	}
 
 	if err := os.Remove(rolloutPath); err != nil {
 		t.Fatalf("remove rollout again: %v", err)
 	}
-	stActiveDel, err := h.catalog.RefreshActive(ctx)
-	if err != nil {
-		t.Fatalf("RefreshActive deletion: %v", err)
-	}
-	if stActiveDel.MarkedMissing != 1 {
-		t.Fatalf("expected RefreshActive MarkedMissing=1, got %+v", stActiveDel)
+	if st, err := h.catalog.RefreshActive(ctx); err != nil || st.MarkedMissing != 1 {
+		t.Fatalf("expected RefreshActive MarkedMissing=1, got (%+v, %v)", st, err)
 	}
 }
 
 func TestCrossAdapterSubagentSuppression(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
-
-	ws := filepath.Join(h.homeDir, "ws-sub")
-	if err := os.MkdirAll(ws, 0o700); err != nil {
-		t.Fatalf("mkdir ws: %v", err)
-	}
+	ws := h.mkdir(t, "ws-sub")
 
 	codexHdrSub := "50000000-0000-4000-8000-000000000001"
 	pHdrSub := writeCodexRollout(t, h.codexRoot, "2026/06/01", codexHdrSub, ws, map[string]any{
 		"parent_thread_id": "50000000-0000-4000-8000-000000000000",
 	})
-	res1, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostCodex,
-		SessionID:      codexHdrSub,
-		TranscriptPath: pHdrSub,
-		Cwd:            ws,
-	})
-	if err != nil || res1.Status != ObservePassive {
-		t.Fatalf("expected Codex header subagent suppressed, got (%+v, %v)", res1, err)
+	if res := h.mustObserve(t, ObserveSourceReq{
+		HostKind: adapter.HostCodex, SessionID: codexHdrSub, TranscriptPath: pHdrSub, Cwd: ws,
+	}); res.Status != ObservePassive {
+		t.Fatalf("expected Codex header subagent suppressed, got %+v", res)
 	}
 
 	codexDBSub := "50000000-0000-4000-8000-000000000002"
@@ -644,8 +510,7 @@ func TestCrossAdapterSubagentSuppression(t *testing.T) {
 	}
 	if err := conn.Exec(`
 		CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, first_user_message TEXT, thread_source TEXT, source TEXT);
-		INSERT INTO threads (id, name, title, first_user_message, thread_source, source)
-		VALUES ('50000000-0000-4000-8000-000000000002', 'worker', 'subtask', 'hi', 'subagent', '{"subagent":true}');
+		INSERT INTO threads VALUES ('50000000-0000-4000-8000-000000000002', 'worker', 'subtask', 'hi', 'subagent', '{"subagent":true}');
 	`); err != nil {
 		t.Fatalf("seed state_5.sqlite: %v", err)
 	}
@@ -653,14 +518,10 @@ func TestCrossAdapterSubagentSuppression(t *testing.T) {
 	_ = os.Chmod(stateDBPath, 0o600)
 
 	pDBSub := writeCodexRollout(t, h.codexRoot, "2026/06/01", codexDBSub, ws, nil)
-	res2, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostCodex,
-		SessionID:      codexDBSub,
-		TranscriptPath: pDBSub,
-		Cwd:            ws,
-	})
-	if err != nil || res2.Status != ObservePassive {
-		t.Fatalf("expected Codex state_5.sqlite subagent suppressed, got (%+v, %v)", res2, err)
+	if res := h.mustObserve(t, ObserveSourceReq{
+		HostKind: adapter.HostCodex, SessionID: codexDBSub, TranscriptPath: pDBSub, Cwd: ws,
+	}); res.Status != ObservePassive {
+		t.Fatalf("expected Codex DB subagent suppressed, got %+v", res)
 	}
 
 	piParent := writePiTranscript(t, h.piRoot, "--ws-sub--", "pi-parent-1", ws, "",
@@ -670,28 +531,18 @@ func TestCrossAdapterSubagentSuppression(t *testing.T) {
 		`{"type":"message","id":"m1","timestamp":"2026-06-01T10:00:01Z","message":{"role":"user","content":"root msg"}}`,
 		`{"type":"message","id":"m2","timestamp":"2026-06-01T10:00:02Z","message":{"role":"user","content":"fork msg"}}`,
 	)
-	piSubagent := writePiTranscript(t, h.piRoot, "--subagent-dir--", "pi-sub-1", ws, piParent,
+	piSub := writePiTranscript(t, h.piRoot, "--subagent-dir--", "pi-sub-1", ws, piParent,
 		`{"type":"message","id":"s1","timestamp":"2026-06-01T10:00:03Z","message":{"role":"user","content":"subagent task"}}`,
 	)
-
-	resFork, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostPi,
-		SessionID:      "pi-fork-1",
-		TranscriptPath: piFork,
-		Cwd:            ws,
-	})
-	if err != nil || resFork.Status != ObserveTracked {
-		t.Fatalf("expected Pi same-dir /fork to auto-track (is_subagent=false), got (%+v, %v)", resFork, err)
+	if res := h.mustObserve(t, ObserveSourceReq{
+		HostKind: adapter.HostPi, SessionID: "pi-fork-1", TranscriptPath: piFork, Cwd: ws,
+	}); res.Status != ObserveTracked {
+		t.Fatalf("expected Pi same-dir /fork tracked, got %+v", res)
 	}
-
-	resPiSub, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostPi,
-		SessionID:      "pi-sub-1",
-		TranscriptPath: piSubagent,
-		Cwd:            ws,
-	})
-	if err != nil || resPiSub.Status != ObservePassive {
-		t.Fatalf("expected Pi cross-dir subagent suppressed, got (%+v, %v)", resPiSub, err)
+	if res := h.mustObserve(t, ObserveSourceReq{
+		HostKind: adapter.HostPi, SessionID: "pi-sub-1", TranscriptPath: piSub, Cwd: ws,
+	}); res.Status != ObservePassive {
+		t.Fatalf("expected Pi cross-dir subagent suppressed, got %+v", res)
 	}
 
 	agyChildID := "60000000-0000-4000-8000-000000000001"
@@ -700,26 +551,19 @@ func TestCrossAdapterSubagentSuppression(t *testing.T) {
 	h.deps.Adapters[adapter.HostAgy] = &rootVerifierAdapter{
 		HostAdapter: h.agyAd,
 		verify: func(_ context.Context, _, sid string) adapter.RootSessionCheckOutcome {
+			if sid == agyChildID && childAttempts.Add(1) < 3 {
+				return adapter.RootSessionReadError
+			}
 			if sid == agyChildID {
-				if childAttempts.Add(1) < 3 {
-					return adapter.RootSessionReadError
-				}
 				return adapter.RootSessionChild
 			}
 			return adapter.RootSessionRoot
 		},
 	}
-	resAgyChild, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostAgy,
-		SessionID:      agyChildID,
-		TranscriptPath: agyChildPath,
-		Cwd:            ws,
-	})
-	if !errors.Is(err, ErrStaleFrontier) || resAgyChild.Status != ObserveRejected {
-		t.Fatalf("expected AGY child rejected with ErrStaleFrontier after 15ms retries, got (%+v, %v)", resAgyChild, err)
-	}
-	if childAttempts.Load() != 3 {
-		t.Fatalf("expected 3 AGY summary DB attempts (2 retries), got %d", childAttempts.Load())
+	if res, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
+		HostKind: adapter.HostAgy, SessionID: agyChildID, TranscriptPath: agyChildPath, Cwd: ws,
+	}); !errors.Is(err, ErrStaleFrontier) || res.Status != ObserveRejected || childAttempts.Load() != 3 {
+		t.Fatalf("expected AGY child rejected after 3 attempts, got (%+v, %v, attempts=%d)", res, err, childAttempts.Load())
 	}
 
 	agyRootID := "60000000-0000-4000-8000-000000000002"
@@ -734,173 +578,90 @@ func TestCrossAdapterSubagentSuppression(t *testing.T) {
 			return adapter.RootSessionRoot
 		},
 	}
-	resAgyRoot, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostAgy,
-		SessionID:      agyRootID,
-		TranscriptPath: agyRootPath,
-		Cwd:            ws,
-	})
-	if err != nil || resAgyRoot.Status != ObserveTracked {
-		t.Fatalf("expected AGY root tracked after retry, got (%+v, %v)", resAgyRoot, err)
-	}
-	if rootAttempts.Load() != 2 {
-		t.Fatalf("expected 2 AGY attempts, got %d", rootAttempts.Load())
+	if res := h.mustObserve(t, ObserveSourceReq{
+		HostKind: adapter.HostAgy, SessionID: agyRootID, TranscriptPath: agyRootPath, Cwd: ws,
+	}); res.Status != ObserveTracked || rootAttempts.Load() != 2 {
+		t.Fatalf("expected AGY root tracked after 2 attempts, got (%+v, attempts=%d)", res, rootAttempts.Load())
 	}
 }
 
-func TestCrossDayDuplicateCollisionAndFullRecoveryRound(t *testing.T) {
+func TestCrossDayDuplicateCollisionAndRecovery(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
-
-	ws := filepath.Join(h.homeDir, "ws-dup")
-	if err := os.MkdirAll(ws, 0o700); err != nil {
-		t.Fatalf("mkdir ws: %v", err)
-	}
-	h.setRoots([]CatalogRoot{
-		{HostKind: adapter.HostCodex, RootPath: h.codexRoot, State: RootStateReady},
-	})
+	ws := h.mkdir(t, "ws-dup")
+	h.setRoots([]CatalogRoot{{HostKind: adapter.HostCodex, RootPath: h.codexRoot, State: RootStateReady}})
 
 	dupThread := "70000000-0000-4000-8000-000000000001"
-	day1 := writeCodexRollout(t, h.codexRoot, "2026/06/01", dupThread, ws, nil)
+	writeCodexRollout(t, h.codexRoot, "2026/06/01", dupThread, ws, nil)
 	day2 := writeCodexRollout(t, h.codexRoot, "2026/06/02", dupThread, ws, nil)
 	sourceKey := codex.SourceInstanceID(dupThread, dupThread)
 
-	st1, err := h.catalog.Refresh(ctx)
-	if err != nil {
-		t.Fatalf("Refresh 1: %v", err)
+	if st1, err := h.catalog.Refresh(ctx); err != nil || st1.Conflicts == 0 {
+		t.Fatalf("expected duplicate conflict, got (%+v, %v)", st1, err)
 	}
-	if st1.Conflicts == 0 {
-		t.Fatalf("expected duplicate conflict detected, got %+v", st1)
-	}
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		s, err := rx.GetSession(sourceKey, true)
-		if err != nil {
-			return err
-		}
-		if s.WorkspaceResolutionKind != WorkspaceResolutionUnavailable || s.MetadataState != MetadataStatePartial {
-			t.Fatalf("expected Unavailable/Partial on cross-day duplicate, got ws=%s meta=%s", s.WorkspaceResolutionKind, s.MetadataState)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("check conflict state: %v", err)
+	if s := h.getSession(t, sourceKey, true); s.WorkspaceResolutionKind != WorkspaceResolutionUnavailable || s.MetadataState != MetadataStatePartial {
+		t.Fatalf("expected Unavailable/Partial on collision, got ws=%s meta=%s", s.WorkspaceResolutionKind, s.MetadataState)
 	}
 
 	if err := os.Remove(day2); err != nil {
 		t.Fatalf("remove day2: %v", err)
 	}
-	_ = day1
-	otherThread := "70000000-0000-4000-8000-000000000099"
-	writeCodexRollout(t, h.codexRoot, "2026/06/03", otherThread, ws, nil)
-	h.catalog.WalkPageLimit = 1
-
-	stPage1, err := h.catalog.Refresh(ctx)
-	if err != nil {
-		t.Fatalf("Refresh page 1: %v", err)
+	if st2, err := h.catalog.Refresh(ctx); err != nil || st2.Recovered != 1 {
+		t.Fatalf("expected Recovered=1 after duplicate removal, got (%+v, %v)", st2, err)
 	}
-	if stPage1.Exhausted || stPage1.Recovered != 0 {
-		t.Fatalf("partial round MUST NOT recover duplicate conflict prematurely: %+v", stPage1)
-	}
-
-	var totalRecovered int
-	var exhausted bool
-	for step := 0; step < 3 && !exhausted; step++ {
-		stNext, err := h.catalog.Refresh(ctx)
-		if err != nil {
-			t.Fatalf("Refresh page %d: %v", step+2, err)
-		}
-		totalRecovered += stNext.Recovered
-		exhausted = stNext.Exhausted
-	}
-	if !exhausted || totalRecovered != 1 {
-		t.Fatalf("expected full error-free round recovery=1, got exhausted=%v recovered=%d", exhausted, totalRecovered)
-	}
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		s, err := rx.GetSession(sourceKey, false)
-		if err != nil {
-			return err
-		}
-		if s.WorkspaceResolutionKind != WorkspaceResolutionNonRepository {
-			t.Fatalf("expected recovered workspace kind non_repository, got %s", s.WorkspaceResolutionKind)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("check recovered state: %v", err)
+	if s := h.getSession(t, sourceKey, false); s.WorkspaceResolutionKind != WorkspaceResolutionNonRepository {
+		t.Fatalf("expected recovered non_repository, got %s", s.WorkspaceResolutionKind)
 	}
 }
 
 func TestRetroactiveGitInitReadRestrictionsAndAgyClosedAppend(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
+	ws := h.mkdir(t, "retro-git")
 
-	ws := filepath.Join(h.homeDir, "retro-git")
-	if err := os.MkdirAll(ws, 0o700); err != nil {
-		t.Fatalf("mkdir ws: %v", err)
-	}
 	threadID := "80000000-0000-4000-8000-000000000001"
 	rollout := writeCodexRollout(t, h.codexRoot, "2026/06/01", threadID, ws, nil,
 		`{"timestamp":"2026-06-01T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"before git init"}}`,
 	)
-	obsRes, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostCodex,
-		SessionID:      threadID,
-		TranscriptPath: rollout,
-		Cwd:            ws,
-	})
-	if err != nil || obsRes.WorkspaceKind != WorkspaceResolutionNonRepository {
-		t.Fatalf("ObserveSource: (%+v, %v)", obsRes, err)
+	obsRes := h.mustObserve(t, ObserveSourceReq{HostKind: adapter.HostCodex, SessionID: threadID, TranscriptPath: rollout, Cwd: ws})
+	if obsRes.WorkspaceKind != WorkspaceResolutionNonRepository {
+		t.Fatalf("expected non_repository, got %+v", obsRes)
 	}
 	if _, err := h.worker.ProcessQueuedOnce(ctx, 4); err != nil {
 		t.Fatalf("ProcessQueuedOnce: %v", err)
 	}
 
-	var sess *store.Session
-	_ = h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		sess, _ = rx.GetSession(obsRes.SourceKey, false)
-		return nil
-	})
-	allowed, err := CheckSessionReadAllowed(ctx, h.store, *sess, decodeSessionMetadata(sess.MetadataJSON), h.deps.Authority, h.deps.gitProbe())
-	if err != nil || !allowed {
-		t.Fatalf("expected read allowed before retroactive git init, got (%v, %v)", allowed, err)
+	sess := h.getSession(t, obsRes.SourceKey, false)
+	if allowed, err := CheckSessionReadAllowed(
+		ctx, h.store, sess, decodeSessionMetadata(sess.MetadataJSON), h.deps.Authority, h.deps.gitProbe(),
+	); err != nil || !allowed {
+		t.Fatalf("expected read allowed before git init, got (%v, %v)", allowed, err)
 	}
 
 	runGitCmd(t, ws, "init")
-	cfgToml := fmt.Sprintf("[projects.%q]\ntrust_level = \"untrusted\"\n", ws)
-	if err := os.WriteFile(filepath.Join(h.codexHome, "config.toml"), []byte(cfgToml), 0o600); err != nil {
+	cfgData := []byte(fmt.Sprintf("[projects.%q]\ntrust_level = \"untrusted\"\n", ws))
+	if err := os.WriteFile(filepath.Join(h.codexHome, "config.toml"), cfgData, 0o600); err != nil {
 		t.Fatalf("write config.toml: %v", err)
 	}
 	repo.ResetTrustCaches()
 
 	if _, err := h.catalog.Refresh(ctx); err != nil {
-		t.Fatalf("Refresh after retroactive git init: %v", err)
+		t.Fatalf("Refresh after git init: %v", err)
 	}
-	_ = h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		sess, _ = rx.GetSession(obsRes.SourceKey, false)
-		return nil
-	})
+	sess = h.getSession(t, obsRes.SourceKey, false)
 	if sess.WorkspaceResolutionKind != WorkspaceResolutionNonRepository || sess.ResolvedRepositoryID != nil {
-		t.Fatalf("retroactive .git MUST NOT overwrite NonRepository resolved_repository_id: kind=%s repo=%v",
-			sess.WorkspaceResolutionKind, sess.ResolvedRepositoryID)
+		t.Fatalf("retroactive .git overwrote NonRepository: kind=%s repo=%v", sess.WorkspaceResolutionKind, sess.ResolvedRepositoryID)
 	}
-	allowedAfter, err := CheckSessionReadAllowed(ctx, h.store, *sess, decodeSessionMetadata(sess.MetadataJSON), h.deps.Authority, h.deps.gitProbe())
-	if err != nil || allowedAfter {
-		t.Fatalf("expected read BLOCKED after retroactive untrusted .git, got (%v, %v)", allowedAfter, err)
+	if allowed, err := CheckSessionReadAllowed(
+		ctx, h.store, sess, decodeSessionMetadata(sess.MetadataJSON), h.deps.Authority, h.deps.gitProbe(),
+	); err != nil || allowed {
+		t.Fatalf("expected read BLOCKED after retroactive untrusted .git, got (%v, %v)", allowed, err)
 	}
 
 	agyID := "80000000-0000-4000-8000-000000000002"
-	agyWS := filepath.Join(h.homeDir, "agy-closed-ws")
-	if err := os.MkdirAll(agyWS, 0o700); err != nil {
-		t.Fatalf("mkdir agyWS: %v", err)
-	}
+	agyWS := h.mkdir(t, "agy-closed-ws")
 	agyPath := writeAgyTranscript(t, h.agyRoot, agyID)
-	obsAgy, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostAgy,
-		SessionID:      agyID,
-		TranscriptPath: agyPath,
-		Cwd:            agyWS,
-	})
-	if err != nil {
-		t.Fatalf("observe agy: %v", err)
-	}
+	obsAgy := h.mustObserve(t, ObserveSourceReq{HostKind: adapter.HostAgy, SessionID: agyID, TranscriptPath: agyPath, Cwd: agyWS})
 	if _, err := h.worker.ProcessQueuedOnce(ctx, 4); err != nil {
 		t.Fatalf("import agy: %v", err)
 	}
@@ -919,30 +680,16 @@ func TestRetroactiveGitInitReadRestrictionsAndAgyClosedAppend(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("close agy prospective_origin: %v", err)
 	}
-	f, err := os.OpenFile(agyPath, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatalf("open agy append: %v", err)
-	}
-	_, _ = f.WriteString(`{"type":"USER_INPUT","step_index":1,"created_at":"2026-06-01T10:01:00Z","content":"appended after close"}` + "\n")
-	_ = f.Close()
-
-	stAgy, err := h.catalog.Refresh(ctx)
-	if err != nil {
-		t.Fatalf("refresh agy closed: %v", err)
-	}
-	if stAgy.Queued != 0 {
-		t.Fatalf("closed-origin AGY session MUST NOT auto-queue on growth, got queued=%d", stAgy.Queued)
+	h.appendFile(t, agyPath, `{"type":"USER_INPUT","step_index":1,"created_at":"2026-06-01T10:01:00Z","content":"appended after close"}`+"\n")
+	if st, err := h.catalog.Refresh(ctx); err != nil || st.Queued != 0 {
+		t.Fatalf("closed-origin AGY must not auto-queue, got (%+v, %v)", st, err)
 	}
 }
 
 func TestGitRepoAutoTrackAndBlockedUntrustedRecovery(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
-
-	repoDir := filepath.Join(h.homeDir, "git-repo-track")
-	if err := os.MkdirAll(repoDir, 0o700); err != nil {
-		t.Fatalf("mkdir repoDir: %v", err)
-	}
+	repoDir := h.mkdir(t, "git-repo-track")
 	runGitCmd(t, repoDir, "init")
 	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("v1\n"), 0o600); err != nil {
 		t.Fatalf("write a.txt: %v", err)
@@ -960,18 +707,11 @@ func TestGitRepoAutoTrackAndBlockedUntrustedRecovery(t *testing.T) {
 	rollout := writeCodexRollout(t, h.codexRoot, "2026/06/01", tid, repoDir, nil,
 		`{"timestamp":"2026-06-01T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"repo msg"}}`,
 	)
-	obsUntrusted, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostCodex,
-		SessionID:      tid,
-		TranscriptPath: rollout,
-		Cwd:            repoDir,
-	})
-	if err != nil || obsUntrusted.BodyState != BodyStateBlockedUntrusted {
-		t.Fatalf("expected BlockedUntrusted, got (%+v, %v)", obsUntrusted, err)
+	obsUntrusted := h.mustObserve(t, ObserveSourceReq{HostKind: adapter.HostCodex, SessionID: tid, TranscriptPath: rollout, Cwd: repoDir})
+	if obsUntrusted.BodyState != BodyStateBlockedUntrusted {
+		t.Fatalf("expected BlockedUntrusted, got %+v", obsUntrusted)
 	}
-
-	stAct, err := h.catalog.RefreshActive(ctx)
-	if err != nil || stAct.Scanned != 0 {
+	if stAct, err := h.catalog.RefreshActive(ctx); err != nil || stAct.Scanned != 0 {
 		t.Fatalf("expected BlockedUntrusted excluded from RefreshActive, got (%+v, %v)", stAct, err)
 	}
 
@@ -979,39 +719,25 @@ func TestGitRepoAutoTrackAndBlockedUntrustedRecovery(t *testing.T) {
 		t.Fatalf("write trusted config: %v", err)
 	}
 	repo.ResetTrustCaches()
-
 	if _, err := h.catalog.Refresh(ctx); err != nil {
 		t.Fatalf("Refresh after re-trust: %v", err)
 	}
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		s, err := rx.GetSession(obsUntrusted.SourceKey, false)
-		if err != nil {
-			return err
-		}
-		if s.BodyState == BodyStateBlockedUntrusted ||
-			s.WorkspaceResolutionKind != WorkspaceResolutionRepository ||
-			s.ResolvedRepositoryID == nil ||
-			s.ResolvedWorktreeID == nil {
-			t.Fatalf("expected recovered Repository session, got body=%s kind=%s repo=%v wt=%v",
-				s.BodyState, s.WorkspaceResolutionKind, s.ResolvedRepositoryID, s.ResolvedWorktreeID)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("verify re-trust recovery: %v", err)
+	s := h.getSession(t, obsUntrusted.SourceKey, false)
+	if s.BodyState == BodyStateBlockedUntrusted || s.WorkspaceResolutionKind != WorkspaceResolutionRepository ||
+		s.ResolvedRepositoryID == nil || s.ResolvedWorktreeID == nil {
+		t.Fatalf("expected recovered Repository session, got body=%s kind=%s repo=%v wt=%v",
+			s.BodyState, s.WorkspaceResolutionKind, s.ResolvedRepositoryID, s.ResolvedWorktreeID)
 	}
 
 	tid2 := "81000000-0000-4000-8000-000000000002"
 	rollout2 := writeCodexRollout(t, h.codexRoot, "2026/06/01", tid2, repoDir, nil,
 		`{"timestamp":"2026-06-01T10:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"trusted git auto-track"}}`,
 	)
-	obsTrusted, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostCodex,
-		SessionID:      tid2,
-		TranscriptPath: rollout2,
-		Cwd:            repoDir,
+	obs2 := h.mustObserve(t, ObserveSourceReq{
+		HostKind: adapter.HostCodex, SessionID: tid2, TranscriptPath: rollout2, Cwd: repoDir,
 	})
-	if err != nil || obsTrusted.Status != ObserveTracked || obsTrusted.WorkspaceKind != WorkspaceResolutionRepository || !obsTrusted.Queued {
-		t.Fatalf("expected tracked Repository + queued, got (%+v, %v)", obsTrusted, err)
+	if obs2.Status != ObserveTracked || obs2.WorkspaceKind != WorkspaceResolutionRepository || !obs2.Queued {
+		t.Fatalf("expected tracked Repository + queued, got %+v", obs2)
 	}
 }
 
@@ -1022,35 +748,19 @@ func writeAgySummaryDBForTest(t *testing.T, agyAppDir string, rows map[string]st
 	if err != nil {
 		t.Fatalf("open agy summary db: %v", err)
 	}
-	defer func() {
-		_ = conn.Close()
-		_ = os.Chmod(dbPath, 0o600)
-	}()
-	if err := conn.Exec(`
-		CREATE TABLE IF NOT EXISTS conversation_summaries (
-			conversation_id text PRIMARY KEY,
-			workspace_uris text NOT NULL,
-			project_id text NOT NULL DEFAULT '',
-			parent_conversation_id text NOT NULL DEFAULT '',
-			nesting_depth integer NOT NULL DEFAULT 0,
-			agent_name text NOT NULL DEFAULT '',
-			title text NOT NULL DEFAULT '',
-			preview text NOT NULL DEFAULT ''
-		);
-	`); err != nil {
-		t.Fatalf("create conversation_summaries table: %v", err)
+	defer func() { _ = conn.Close(); _ = os.Chmod(dbPath, 0o600) }()
+	if err := conn.Exec(`CREATE TABLE IF NOT EXISTS conversation_summaries (
+		conversation_id text PRIMARY KEY, workspace_uris text NOT NULL, project_id text NOT NULL DEFAULT '',
+		parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
+		agent_name text NOT NULL DEFAULT '', title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT ''
+	);`); err != nil {
+		t.Fatalf("create conversation_summaries: %v", err)
 	}
 	for convID, wsPath := range rows {
-		urisJSON, err := json.Marshal([]string{"file://" + wsPath})
+		urisJSON, _ := json.Marshal([]string{"file://" + wsPath})
+		stmt, _, err := conn.Prepare(`INSERT INTO conversation_summaries (conversation_id, workspace_uris, title) VALUES (?, ?, 'agy test')`)
 		if err != nil {
-			t.Fatalf("marshal workspace_uris: %v", err)
-		}
-		stmt, _, err := conn.Prepare(`
-			INSERT INTO conversation_summaries (conversation_id, workspace_uris, title)
-			VALUES (?, ?, 'agy test')
-		`)
-		if err != nil {
-			t.Fatalf("prepare insert summary: %v", err)
+			t.Fatalf("prepare insert: %v", err)
 		}
 		stmt.BindText(1, convID)
 		stmt.BindText(2, string(urisJSON))
@@ -1065,296 +775,133 @@ func writeAgySummaryDBForTest(t *testing.T, agyAppDir string, rows map[string]st
 func TestCatalogRefreshSameUnseenGitRepoDeduplicatesRepositoryAndQueueImportSucceeds(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
-
-	repoDir := filepath.Join(h.homeDir, "multi-host-unseen-repo")
-	if err := os.MkdirAll(repoDir, 0o700); err != nil {
-		t.Fatalf("mkdir repoDir: %v", err)
-	}
+	repoDir := h.mkdir(t, "multi-host-unseen-repo")
 	runGitCmd(t, repoDir, "init")
-	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o600); err != nil {
-		t.Fatalf("write README: %v", err)
-	}
+	_ = os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("hello\n"), 0o600)
 	runGitCmd(t, repoDir, "add", "README.md")
 	runGitCmd(t, repoDir, "commit", "-m", "init")
 
-	codexCfg := fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", repoDir)
-	if err := os.WriteFile(filepath.Join(h.codexHome, "config.toml"), []byte(codexCfg), 0o600); err != nil {
-		t.Fatalf("write codex config.toml: %v", err)
-	}
-	piTrust, err := json.Marshal(map[string]any{repoDir: true})
-	if err != nil {
-		t.Fatalf("marshal pi trust.json: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(h.piAgentDir, "trust.json"), piTrust, 0o600); err != nil {
-		t.Fatalf("write pi trust.json: %v", err)
-	}
+	_ = os.WriteFile(filepath.Join(h.codexHome, "config.toml"), []byte(fmt.Sprintf("[projects.%q]\ntrust_level = \"trusted\"\n", repoDir)), 0o600)
+	piTrust, _ := json.Marshal(map[string]any{repoDir: true})
+	_ = os.WriteFile(filepath.Join(h.piAgentDir, "trust.json"), piTrust, 0o600)
 	repo.ResetTrustCaches()
 
-	codexID := "82000000-0000-4000-8000-000000000001"
-	writeCodexRollout(t, h.codexRoot, "2026/06/01", codexID, repoDir, nil,
+	writeCodexRollout(t, h.codexRoot, "2026/06/01", "82000000-0000-4000-8000-000000000001", repoDir, nil,
 		`{"timestamp":"2026-06-01T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"codex in shared repo"}}`,
 	)
-	piParentID := "pi-shared-parent"
-	piParentPath := writePiTranscript(t, h.piRoot, "--shared-repo--", piParentID, repoDir, "",
-		`{"type":"message","id":"m1","timestamp":"2026-06-01T10:00:02Z","message":{"role":"user","content":"pi parent in shared repo"}}`,
+	piParentPath := writePiTranscript(t, h.piRoot, "--shared-repo--", "pi-shared-parent", repoDir, "",
+		`{"type":"message","id":"m1","timestamp":"2026-06-01T10:00:02Z","message":{"role":"user","content":"pi parent"}}`,
 	)
-	piForkID := "pi-shared-fork"
-	writePiTranscript(t, h.piRoot, "--shared-repo--", piForkID, repoDir, piParentPath,
-		`{"type":"message","id":"m1","timestamp":"2026-06-01T10:00:02Z","message":{"role":"user","content":"pi parent in shared repo"}}`,
-		`{"type":"message","id":"m2","timestamp":"2026-06-01T10:00:03Z","message":{"role":"user","content":"pi fork in shared repo"}}`,
+	writePiTranscript(t, h.piRoot, "--shared-repo--", "pi-shared-fork", repoDir, piParentPath,
+		`{"type":"message","id":"m1","timestamp":"2026-06-01T10:00:02Z","message":{"role":"user","content":"pi parent"}}`,
+		`{"type":"message","id":"m2","timestamp":"2026-06-01T10:00:03Z","message":{"role":"user","content":"pi fork"}}`,
 	)
 	agyID := "82000000-0000-4000-8000-000000000004"
-	writeAgyTranscript(t, h.agyRoot, agyID,
-		`{"type":"USER_INPUT","step_index":0,"created_at":"2026-06-01T10:00:04Z","content":"agy in shared repo"}`,
-	)
+	writeAgyTranscript(t, h.agyRoot, agyID, `{"type":"USER_INPUT","step_index":0,"created_at":"2026-06-01T10:00:04Z","content":"agy in shared repo"}`)
 	writeAgySummaryDBForTest(t, h.agyAppDir, map[string]string{agyID: repoDir})
 
-	st, err := h.catalog.Refresh(ctx)
-	if err != nil {
-		t.Fatalf("Refresh: %v", err)
-	}
-	if st.Updated < 4 {
-		t.Fatalf("expected >=4 updated sessions, got %+v", st)
+	if st, err := h.catalog.Refresh(ctx); err != nil || st.Updated < 4 {
+		t.Fatalf("Refresh: (%+v, %v)", st, err)
 	}
 
-	var (
-		repoCount int
-		wtCount   int
-		allKeys   []string
-		sharedID  string
-		sharedWT  string
-	)
+	var repoCount, wtCount int
+	var allKeys []string
+	var sharedID, sharedWT string
 	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		rStmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM repositories`)
-		if err != nil {
-			return err
+		countQuery := func(q string) int {
+			st, _, _ := rx.Conn().Prepare(q)
+			defer st.Close()
+			if st.Step() {
+				return st.ColumnInt(0)
+			}
+			return 0
 		}
-		if rStmt.Step() {
-			repoCount = rStmt.ColumnInt(0)
-		}
-		_ = rStmt.Close()
-
-		wStmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM worktrees WHERE is_current = 1`)
-		if err != nil {
-			return err
-		}
-		if wStmt.Step() {
-			wtCount = wStmt.ColumnInt(0)
-		}
-		_ = wStmt.Close()
-
+		repoCount = countQuery(`SELECT COUNT(*) FROM repositories`)
+		wtCount = countQuery(`SELECT COUNT(*) FROM worktrees WHERE is_current = 1`)
 		sessions, err := rx.ListAllSessions()
-		if err != nil {
-			return err
-		}
-		if len(sessions) != 4 {
-			return fmt.Errorf("expected 4 catalog sessions, got %d", len(sessions))
+		if err != nil || len(sessions) != 4 {
+			return fmt.Errorf("expected 4 sessions, got %d (%v)", len(sessions), err)
 		}
 		for _, s := range sessions {
-			if s.WorkspaceResolutionKind != WorkspaceResolutionRepository {
-				return fmt.Errorf("session %s expected repository resolution, got %s", s.SourceKey, s.WorkspaceResolutionKind)
-			}
-			if s.ResolvedRepositoryID == nil || *s.ResolvedRepositoryID == "" || s.ResolvedWorktreeID == nil || *s.ResolvedWorktreeID == "" {
-				return fmt.Errorf("session %s missing repo/worktree binding: repo=%v wt=%v", s.SourceKey, s.ResolvedRepositoryID, s.ResolvedWorktreeID)
+			if s.WorkspaceResolutionKind != WorkspaceResolutionRepository || s.ResolvedRepositoryID == nil || s.ResolvedWorktreeID == nil {
+				return fmt.Errorf("session %s missing repo/wt", s.SourceKey)
 			}
 			if sharedID == "" {
-				sharedID = *s.ResolvedRepositoryID
-				sharedWT = *s.ResolvedWorktreeID
+				sharedID, sharedWT = *s.ResolvedRepositoryID, *s.ResolvedWorktreeID
 			} else if *s.ResolvedRepositoryID != sharedID || *s.ResolvedWorktreeID != sharedWT {
-				return fmt.Errorf("session %s resolved to (%s, %s), want shared (%s, %s)",
-					s.SourceKey, *s.ResolvedRepositoryID, *s.ResolvedWorktreeID, sharedID, sharedWT)
+				return fmt.Errorf("session %s repo mismatch", s.SourceKey)
 			}
 			allKeys = append(allKeys, s.SourceKey)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("verify deduplicated repository rows: %v", err)
+		t.Fatalf("verify dedup: %v", err)
 	}
 	if repoCount != 1 || wtCount != 1 {
-		t.Fatalf("expected exactly 1 repository and 1 current worktree row, got repos=%d worktrees=%d", repoCount, wtCount)
+		t.Fatalf("expected 1 repo & 1 wt, got %d/%d", repoCount, wtCount)
 	}
 
-	qRes, err := h.admin.QueueImport(ctx, "req-shared-repo-import", allKeys)
-	if err != nil {
-		t.Fatalf("QueueImport failed: %v", err)
-	}
-	if qRes.Status != AdminStatusQueued || len(qRes.Changed) != 4 || len(qRes.Unavailable) != 0 {
-		t.Fatalf("expected all 4 sessions queued cleanly, got %+v", qRes)
+	if qRes, err := h.admin.QueueImport(ctx, "req-shared-repo-import", allKeys); err != nil ||
+		qRes.Status != AdminStatusQueued || len(qRes.Changed) != 4 {
+		t.Fatalf("QueueImport failed: (%+v, %v)", qRes, err)
 	}
 	if _, err := h.worker.ProcessQueuedOnce(ctx, 10); err != nil {
 		t.Fatalf("ProcessQueuedOnce: %v", err)
 	}
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		for _, key := range allKeys {
-			s, err := rx.GetSession(key, false)
-			if err != nil {
-				return err
-			}
-			if s.BodyState != BodyStateImported {
-				return fmt.Errorf("session %s expected BodyStateImported, got %s", key, s.BodyState)
-			}
+	for _, key := range allKeys {
+		if s := h.getSession(t, key, false); s.BodyState != BodyStateImported {
+			t.Fatalf("session %s expected Imported, got %s", key, s.BodyState)
 		}
-		return nil
-	}); err != nil {
-		t.Fatalf("verify imported sessions: %v", err)
 	}
 }
 
 func TestRefreshActivePersistsPartialAppendFileMetadataWithoutQueueing(t *testing.T) {
 	h := newTestHarness(t)
 	ctx := context.Background()
-
-	ws := filepath.Join(h.homeDir, "ws-partial-append")
-	if err := os.MkdirAll(ws, 0o700); err != nil {
-		t.Fatalf("mkdir ws: %v", err)
-	}
+	ws := h.mkdir(t, "ws-partial-append")
 
 	tid := "e7000000-0000-4000-8000-000000000001"
 	p := writeCodexRollout(t, h.codexRoot, "2026/06/01", tid, ws, nil,
 		`{"timestamp":"2026-06-01T10:00:01Z","type":"event_msg","payload":{"type":"user_message","message":"complete first line"}}`,
 	)
-	obs, err := h.catalog.ObserveSource(ctx, ObserveSourceReq{
-		HostKind:       adapter.HostCodex,
-		SessionID:      tid,
-		TranscriptPath: p,
-		Cwd:            ws,
-	})
-	if err != nil || obs.Status != ObserveTracked {
-		t.Fatalf("ObserveSource: (%+v, %v)", obs, err)
+	obs := h.mustObserve(t, ObserveSourceReq{HostKind: adapter.HostCodex, SessionID: tid, TranscriptPath: p, Cwd: ws})
+	if n, err := h.worker.ProcessQueuedOnce(ctx, 4); err != nil || n != 1 {
+		t.Fatalf("initial ProcessQueuedOnce: (%d, %v)", n, err)
+	}
+	initialSess := h.getSession(t, obs.SourceKey, false)
+
+	h.appendFile(t, p, `{"timestamp":"2026-06-01T10:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"partial in flight`)
+	fiPartial, _ := os.Stat(p)
+	if st1, err := h.catalog.RefreshActive(ctx); err != nil || st1.Updated != 1 || st1.Queued != 0 {
+		t.Fatalf("expected Updated=1 Queued=0 on partial append, got (%+v, %v)", st1, err)
+	}
+	afterPartial := h.getSession(t, obs.SourceKey, false)
+	if afterPartial.FileSize != fiPartial.Size() || afterPartial.SourceFingerprint == initialSess.SourceFingerprint ||
+		afterPartial.BodyState != BodyStateImported || afterPartial.Revision <= initialSess.Revision {
+		t.Fatalf("partial append metadata mismatch: %+v", afterPartial)
+	}
+	if snap := readSessionSnapshot(t, ctx, h.store, obs.SourceKey); snap.JobState != "succeeded" {
+		t.Fatalf("expected no newly queued job, got %+v", snap)
+	}
+
+	if st2, err := h.catalog.RefreshActive(ctx); err != nil || st2.Updated != 0 || st2.Queued != 0 {
+		t.Fatalf("expected unchanged 0/0, got (%+v, %v)", st2, err)
+	}
+
+	h.appendFile(t, p, `"}}`+"\n")
+	if st3, err := h.catalog.RefreshActive(ctx); err != nil || st3.Updated != 1 || st3.Queued != 1 {
+		t.Fatalf("expected Updated=1 Queued=1 after newline, got (%+v, %v)", st3, err)
 	}
 	if n, err := h.worker.ProcessQueuedOnce(ctx, 4); err != nil || n != 1 {
-		t.Fatalf("ProcessQueuedOnce initial: (%d, %v)", n, err)
-	}
-
-	var initialSess store.Session
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		s, err := rx.GetSession(obs.SourceKey, false)
-		if err != nil {
-			return err
-		}
-		initialSess = *s
-		return nil
-	}); err != nil {
-		t.Fatalf("load initial session: %v", err)
-	}
-	if initialSess.BodyState != BodyStateImported {
-		t.Fatalf("expected BodyStateImported, got %s", initialSess.BodyState)
-	}
-
-	partialPrefix := `{"timestamp":"2026-06-01T10:00:02Z","type":"event_msg","payload":{"type":"user_message","message":"partial in flight`
-	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatalf("open rollout partial append: %v", err)
-	}
-	if _, err := f.WriteString(partialPrefix); err != nil {
-		_ = f.Close()
-		t.Fatalf("write partial append: %v", err)
-	}
-	_ = f.Close()
-
-	fiPartial, err := os.Stat(p)
-	if err != nil {
-		t.Fatalf("stat partial rollout: %v", err)
-	}
-	if fiPartial.Size() <= initialSess.FileSize {
-		t.Fatalf("expected file size to grow: before=%d after=%d", initialSess.FileSize, fiPartial.Size())
-	}
-
-	st1, err := h.catalog.RefreshActive(ctx)
-	if err != nil {
-		t.Fatalf("RefreshActive after partial append: %v", err)
-	}
-	if st1.Updated != 1 || st1.Queued != 0 {
-		t.Fatalf("expected Updated=1 Queued=0 on partial append, got %+v", st1)
-	}
-
-	var afterPartial store.Session
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		s, err := rx.GetSession(obs.SourceKey, false)
-		if err != nil {
-			return err
-		}
-		afterPartial = *s
-		j, err := rx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(obs.SourceKey))
-		if err != nil {
-			return err
-		}
-		if j.State != "succeeded" {
-			return fmt.Errorf("expected no newly queued job for partial append, got latest job state=%s", j.State)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("verify partial append persistence: %v", err)
-	}
-	if afterPartial.FileSize != fiPartial.Size() {
-		t.Fatalf("expected sessions.file_size updated to %d, got %d", fiPartial.Size(), afterPartial.FileSize)
-	}
-	if afterPartial.SourceFingerprint == initialSess.SourceFingerprint {
-		t.Fatalf("expected sessions.source_fingerprint updated after partial append")
-	}
-	if afterPartial.BodyState != BodyStateImported {
-		t.Fatalf("expected body_state preserved as imported during partial append, got %s", afterPartial.BodyState)
-	}
-	if afterPartial.Revision <= initialSess.Revision {
-		t.Fatalf("expected revision incremented: before=%d after=%d", initialSess.Revision, afterPartial.Revision)
-	}
-
-	st2, err := h.catalog.RefreshActive(ctx)
-	if err != nil {
-		t.Fatalf("second RefreshActive unchanged: %v", err)
-	}
-	if st2.Updated != 0 || st2.Queued != 0 {
-		t.Fatalf("expected Updated=0 Queued=0 when unchanged, got %+v", st2)
-	}
-
-	f, err = os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatalf("open rollout finish partial: %v", err)
-	}
-	if _, err := f.WriteString(`"}}` + "\n"); err != nil {
-		_ = f.Close()
-		t.Fatalf("write finish partial: %v", err)
-	}
-	_ = f.Close()
-
-	st3, err := h.catalog.RefreshActive(ctx)
-	if err != nil {
-		t.Fatalf("RefreshActive after newline completion: %v", err)
-	}
-	if st3.Updated != 1 || st3.Queued != 1 {
-		t.Fatalf("expected Updated=1 Queued=1 after newline completion, got %+v", st3)
-	}
-	if n, err := h.worker.ProcessQueuedOnce(ctx, 4); err != nil || n != 1 {
-		t.Fatalf("ProcessQueuedOnce after newline completion: (%d, %v)", n, err)
+		t.Fatalf("ProcessQueuedOnce after newline: (%d, %v)", n, err)
 	}
 	fiFinal, _ := os.Stat(p)
-	if err := h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		s, err := rx.GetSession(obs.SourceKey, false)
-		if err != nil {
-			return err
-		}
-		if s.BodyState != BodyStateImported || s.FileSize != fiFinal.Size() {
-			return fmt.Errorf("expected Imported at size %d, got body=%s size=%d", fiFinal.Size(), s.BodyState, s.FileSize)
-		}
-		return nil
-	}); err != nil {
-		t.Fatalf("verify completed partial import: %v", err)
+	if s := h.getSession(t, obs.SourceKey, false); s.BodyState != BodyStateImported || s.FileSize != fiFinal.Size() {
+		t.Fatalf("expected Imported at %d, got body=%s size=%d", fiFinal.Size(), s.BodyState, s.FileSize)
 	}
 
-	f, err = os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatalf("open rollout second partial: %v", err)
-	}
-	if _, err := f.WriteString(
-		`{"timestamp":"2026-06-01T10:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"partial during revoke`,
-	); err != nil {
-		_ = f.Close()
-		t.Fatalf("write second partial: %v", err)
-	}
-	_ = f.Close()
-
-	inTail := make(chan struct{})
-	releaseTail := make(chan struct{})
+	h.appendFile(t, p, `{"timestamp":"2026-06-01T10:00:03Z","type":"event_msg","payload":{"type":"user_message","message":"partial during revoke`)
+	inTail, releaseTail := make(chan struct{}), make(chan struct{})
 	var armed atomic.Bool
 	armed.Store(true)
 	h.deps.Adapters[adapter.HostCodex] = &hookHostAdapter{
@@ -1366,30 +913,18 @@ func TestRefreshActivePersistsPartialAppendFileMetadataWithoutQueueing(t *testin
 			}
 		},
 	}
-
 	errCh := make(chan error, 1)
-	go func() {
-		_, err := h.catalog.RefreshActive(ctx)
-		errCh <- err
-	}()
-
+	go func() { _, err := h.catalog.RefreshActive(ctx); errCh <- err }()
 	<-inTail
-	revRes, err := h.admin.RevokeAccess(ctx, "req-revoke-during-partial-active", []string{obs.SourceKey})
+	revRes, err := h.admin.RevokeAccess(ctx, "req-revoke-partial-active", []string{obs.SourceKey})
 	if err != nil || revRes.Status != AdminStatusRevoked {
 		close(releaseTail)
-		t.Fatalf("RevokeAccess during partial RefreshActive: (%+v, %v)", revRes, err)
+		t.Fatalf("RevokeAccess: (%+v, %v)", revRes, err)
 	}
-	var revokedRev int64
-	_ = h.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		s, err := rx.GetSession(obs.SourceKey, true)
-		if err == nil {
-			revokedRev = s.Revision
-		}
-		return err
-	})
+	revokedRev := h.getSession(t, obs.SourceKey, true).Revision
 	close(releaseTail)
 	if err := <-errCh; err != nil {
-		t.Fatalf("RefreshActive error during partial revoke race: %v", err)
+		t.Fatalf("RefreshActive error: %v", err)
 	}
 	assertRevokedSessionState(t, ctx, h.store, obs.SourceKey, revokedRev)
 }

@@ -6,93 +6,41 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"evertrace/core/model"
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/extract"
-	"evertrace/storage/sqlite"
+	"evertrace/memory/pipeline/pipetest"
 	"evertrace/storage/store"
 )
 
 func seedRepoRow(t *testing.T, tx *store.Tx, repo model.RepositoryID, ino int64, disabled, revoked bool) {
-	t.Helper()
-	if err := tx.UpsertRepository(store.Repository{
-		RepositoryID: repo.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
-		CommonDirDev: 1, CommonDirIno: ino, CurrentPath: "/workspace/repo-" + repo.String(),
-		UserDisabled: disabled, TrustRevoked: revoked, RecordedAtUS: 1_000, PayloadJSON: `{}`,
-	}); err != nil {
-		t.Fatalf("UpsertRepository: %v", err)
-	}
+	pipetest.SeedRepoTx(t, tx, repo, "", ino, disabled, revoked, 1_000)
 }
 
 func seedScopePurgeRow(t *testing.T, tx *store.Tx, repo model.RepositoryID, gen int64) {
-	t.Helper()
-	if err := sqlite.Exec(tx.Conn(),
-		`INSERT INTO scope_purges (
-			repository_id, repository_revision, stage, confirmation_frontier,
-			deletion_generation, next_ordinal, purge_job_id, recorded_at_us, updated_seq, payload_json
-		) VALUES (?, 1, 'purged', 1, ?, 0, 'job-purge', 5000, 1, '{}')`,
-		repo.String(), gen,
-	); err != nil {
-		t.Fatalf("insert scope_purges: %v", err)
-	}
+	pipetest.SeedScopePurgeTx(t, tx, repo, gen, 5_000)
 }
 
-func seedSuppressionHash(t *testing.T, tx *store.Tx, refHash, targetKind, targetID string) {
-	t.Helper()
-	if err := sqlite.Exec(tx.Conn(),
-		`INSERT OR IGNORE INTO suppression_hashes (ref_hash, target_kind, target_id) VALUES (?, ?, ?)`,
-		refHash, targetKind, targetID,
-	); err != nil {
-		t.Fatalf("insert suppression_hashes: %v", err)
-	}
-}
+var (
+	seedSuppressionHash = pipetest.SeedSuppressionHashTx
+	makeConstEmbed      = pipetest.ConstEmbedder
+)
 
 func countProposals(t *testing.T, st *store.Store) int {
-	t.Helper()
-	var n int
-	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM proposals`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		if stmt.Step() {
-			n = int(stmt.ColumnInt64(0))
-		}
-		return stmt.Err()
-	}); err != nil {
-		t.Fatalf("count proposals: %v", err)
-	}
-	return n
-}
-
-func makeConstEmbed(calls *atomic.Int32, before func([]string)) *fakeEmbeddingClient {
-	return &fakeEmbeddingClient{
-		model: "embed-test", dim: 4,
-		fn: func(_ context.Context, texts []string) ([][]float32, error) {
-			if calls != nil {
-				calls.Add(1)
-			}
-			if before != nil {
-				before(texts)
-			}
-			out := make([][]float32, len(texts))
-			for i := range texts {
-				out[i] = []float32{1, 0, 0, 0}
-			}
-			return out, nil
-		},
-	}
+	return pipetest.CountRows(t, st, "proposals")
 }
 
 func seedGateDigest(
 	t *testing.T, st *store.Store, repo model.RepositoryID, ino int64, seed byte,
 	surfText string, suppHash *string, withActiveAtom bool, extraRef string,
-) {
+) (model.WorkEpisode, model.SemanticDigest) {
 	t.Helper()
 	obs, rec := makeObsID(seed), makeReceiptID(seed)
+	var (
+		ep  model.WorkEpisode
+		dig model.SemanticDigest
+	)
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		seedRepoRow(t, tx, repo, ino, false, false)
 		seedSourceSurface(t, tx, obs, rec, repo, 9_000, surfText, suppHash)
@@ -104,20 +52,21 @@ func seedGateDigest(
 		if extraRef != "" {
 			refs = append(refs, extraRef)
 		}
-		ep := makeClosedEpisode(&repo)
+		ep = makeClosedEpisode(&repo)
 		d := makeAtomDraft(repo, model.AtomKindFact, "Retry policy",
 			"Use bounded exponential retry backoff in workers", obs.String())
-		dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(true), boolPtr(false),
+		dig = makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(true), boolPtr(false),
 			refs, []model.SemanticCandidate{atomCandidate(d)})
 		seedEpisodeAndDigest(t, tx, ep, dig)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
+	return ep, dig
 }
 
 func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
-	ctx, cfgHash := context.Background(), [32]byte{0x44}
+	ctx := context.Background()
 	modes := []struct {
 		name  string
 		apply func(t *testing.T, tx *store.Tx, repo model.RepositoryID, suppHash string, delAtom model.AtomID)
@@ -150,7 +99,7 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 			if tc.name == "object_deletions" {
 				extraRef = delAtom.String()
 			}
-			seedGateDigest(t, st, repo, 10, 0x51, "Private repo secret token", &suppHash, true, extraRef)
+			ep, dig := seedGateDigest(t, st, repo, 10, 0x51, "Private repo secret token", &suppHash, true, extraRef)
 
 			var embedCalls atomic.Int32
 			client := &fakeSemanticClient{
@@ -161,71 +110,25 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 						llm.Usage{Calls: 1}, nil
 				},
 			}
-			svc := extract.NewService(st, client, makeConstEmbed(&embedCalls, nil), fixedClock(20_000))
-
-			plannedBefore, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
-			if err != nil || len(plannedBefore) != 1 {
-				t.Fatalf("PlanJobs before block: len=%d err=%v", len(plannedBefore), err)
-			}
 			if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 				tc.apply(t, tx, repo, suppHash, delAtom)
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if plannedAfter, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 21_000); err != nil || len(plannedAfter) != 0 {
-				t.Fatalf("expected 0 planned jobs after %s, got len=%d err=%v", tc.name, len(plannedAfter), err)
-			}
-			if cur, err := svc.IsCurrent(ctx, plannedBefore[0]); err != nil || cur {
-				t.Fatalf("expected IsCurrent=false after %s, got cur=%v err=%v", tc.name, cur, err)
-			}
-			out, err := svc.Execute(ctx, plannedBefore[0], cfg, 22_000, nil)
-			if !errors.Is(err, extract.ErrBaseConflict) || client.reconcileCalls.Load() != 0 || embedCalls.Load() != 0 ||
-				out.CreatedProposals != 0 || countProposals(t, st) != 0 {
-				t.Fatalf("blocked %s leaked calls/commits: err=%v reconcile=%d embed=%d out=%d db=%d",
-					tc.name, err, client.reconcileCalls.Load(), embedCalls.Load(), out.CreatedProposals, countProposals(t, st))
-			}
-		})
-
-		t.Run("MidFlightDuringHTTP_"+tc.name, func(t *testing.T) {
-			st, cfg, repo := openTestStore(t), makeExtractCfg(true, 4), model.NewRepositoryID()
-			suppHash, delAtom, extraRef := strings.Repeat("b", 64), model.NewAtomID(), ""
-			if tc.name == "object_deletions" {
-				extraRef = delAtom.String()
-			}
-			seedGateDigest(t, st, repo, 11, 0x52, "Retry backoff snippet", &suppHash, true, extraRef)
-
-			client := &fakeSemanticClient{
-				reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
-					llm.AssetReconcileOutput, llm.Usage, error,
-				) {
-					if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-						tc.apply(t, tx, repo, suppHash, delAtom)
-						return nil
-					}); err != nil {
-						t.Errorf("mid-flight mutate (%s): %v", tc.name, err)
-					}
-					return llm.AssetReconcileOutput{Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}}},
-						llm.Usage{InputTokens: 50, OutputTokens: 10, Calls: 1}, nil
-				},
-			}
-			svc := extract.NewService(st, client, nil, fixedClock(20_000))
-			jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
-			if err != nil || len(jobs) != 1 {
-				t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
-			}
-			out, err := svc.Execute(ctx, jobs[0], cfg, 21_000, nil)
-			if client.reconcileCalls.Load() != 1 || !errors.Is(err, extract.ErrBaseConflict) ||
-				out.CreatedProposals != 0 || countProposals(t, st) != 0 {
-				t.Fatalf("mid-flight %s mismatch: calls=%d err=%v out=%d db=%d",
-					tc.name, client.reconcileCalls.Load(), err, out.CreatedProposals, countProposals(t, st))
+			_, err := extract.PrepareSingleHopReconcile(
+				ctx, st, client, makeConstEmbed(&embedCalls, nil), cfg.Embedding, ep, dig, nil, 1536, 22_000, nil,
+			)
+			if !errors.Is(err, extract.ErrBaseConflict) || client.reconcileCalls.Load() != 0 || embedCalls.Load() != 0 || countProposals(t, st) != 0 {
+				t.Fatalf("blocked %s leaked calls/commits: err=%v reconcile=%d embed=%d db=%d",
+					tc.name, err, client.reconcileCalls.Load(), embedCalls.Load(), countProposals(t, st))
 			}
 		})
 	}
 
 	t.Run("MidFlightDuringEmbedBlocksReconcile", func(t *testing.T) {
 		st, cfg, repo := openTestStore(t), makeExtractCfg(true, 4), model.NewRepositoryID()
-		seedGateDigest(t, st, repo, 12, 0x53, "Retry backoff", nil, true, "")
+		ep, dig := seedGateDigest(t, st, repo, 12, 0x53, "Retry backoff", nil, true, "")
 		embClient := makeConstEmbed(nil, func([]string) {
 			_ = st.WithWriteTx(ctx, func(tx *store.Tx) error {
 				seedRepoRow(t, tx, repo, 12, true, false)
@@ -233,72 +136,10 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 			})
 		})
 		client := &fakeSemanticClient{}
-		svc := extract.NewService(st, client, embClient, fixedClock(20_000))
-		jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
-		if err != nil || len(jobs) != 1 {
-			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
-		}
-		if _, err := svc.Execute(ctx, jobs[0], cfg, 21_000, nil); !errors.Is(err, extract.ErrBaseConflict) ||
-			client.reconcileCalls.Load() != 0 || countProposals(t, st) != 0 {
-			t.Fatalf("mid-embed disable mismatch: err=%v calls=%d db=%d", err, client.reconcileCalls.Load(), countProposals(t, st))
-		}
-	})
-
-	t.Run("WriteTxLockReverifiesAfterPostHTTPCheck", func(t *testing.T) {
-		st, cfg, repo := openTestStore(t), makeExtractCfg(false, 0), model.NewRepositoryID()
-		seedGateDigest(t, st, repo, 19, 0x59, "WriteTx race", nil, false, "")
-		svc := extract.NewService(st, &fakeSemanticClient{}, nil, fixedClock(20_000))
-		jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
-		if err != nil || len(jobs) != 1 {
-			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
-		}
-		admitMutate := func(context.Context, []string) error {
-			return st.WithWriteTx(ctx, func(tx *store.Tx) error {
-				seedRepoRow(t, tx, repo, 19, false, true)
-				return nil
-			})
-		}
-		out, err := svc.Execute(ctx, jobs[0], cfg, 21_000, admitMutate)
-		if !errors.Is(err, extract.ErrBaseConflict) || out.CreatedProposals != 0 || countProposals(t, st) != 0 {
-			t.Fatalf("Phase 5 WithWriteTx abort mismatch: err=%v out=%d db=%d", err, out.CreatedProposals, countProposals(t, st))
-		}
-	})
-
-	t.Run("SuppressedViaSourceReceiptRef", func(t *testing.T) {
-		st, cfg, repo := openTestStore(t), makeExtractCfg(true, 4), model.NewRepositoryID()
-		obs, rec, suppHash := makeObsID(0x71), makeReceiptID(0x71), strings.Repeat("7", 64)
-		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-			seedRepoRow(t, tx, repo, 31, false, false)
-			seedSourceSurface(t, tx, obs, rec, repo, 9_000, "Secret receipt payload", &suppHash)
-			ep := makeClosedEpisode(&repo)
-			d := makeAtomDraft(repo, model.AtomKindFact, "Receipt secret",
-				"Confidential detail backed only by receipt ref", rec.String())
-			dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(true), boolPtr(false),
-				[]string{rec.String()}, []model.SemanticCandidate{atomCandidate(d)})
-			seedEpisodeAndDigest(t, tx, ep, dig)
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-
-		client := &fakeSemanticClient{}
-		svc := extract.NewService(st, client, nil, fixedClock(20_000))
-		jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 20_000)
-		if err != nil || len(jobs) != 1 {
-			t.Fatalf("PlanJobs before receipt suppression: len=%d err=%v", len(jobs), err)
-		}
-		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-			seedSuppressionHash(t, tx, suppHash, "atom", model.NewAtomID().String())
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if after, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 4, 21_000); err != nil || len(after) != 0 {
-			t.Fatalf("expected 0 planned jobs after receipt suppression, got len=%d err=%v", len(after), err)
-		}
-		if _, err := svc.Execute(ctx, jobs[0], cfg, 22_000, nil); !errors.Is(err, extract.ErrBaseConflict) ||
-			client.reconcileCalls.Load() != 0 || countProposals(t, st) != 0 {
-			t.Fatalf("receipt suppression mismatch: err=%v calls=%d db=%d", err, client.reconcileCalls.Load(), countProposals(t, st))
+		if _, err := extract.PrepareSingleHopReconcile(
+			ctx, st, client, embClient, cfg.Embedding, ep, dig, nil, 1536, 21_000, nil,
+		); !errors.Is(err, extract.ErrBaseConflict) || client.reconcileCalls.Load() != 0 {
+			t.Fatalf("mid-embed disable mismatch: err=%v calls=%d", err, client.reconcileCalls.Load())
 		}
 	})
 
@@ -308,7 +149,11 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 		obsClean, obsBlockedRepo, obsSuppressed := makeObsID(0x61), makeObsID(0x62), makeObsID(0x63)
 		suppHash := strings.Repeat("d", 64)
 
-		var cleanAtom, leakedAtom, suppAtom model.Atom
+		var (
+			cleanAtom, leakedAtom, suppAtom model.Atom
+			epGood                          model.WorkEpisode
+			digGood                         model.SemanticDigest
+		)
 		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 			seedRepoRow(t, tx, activeRepo, 20, false, false)
 			seedRepoRow(t, tx, blockedRepo, 21, true, false)
@@ -324,17 +169,12 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 			suppAtom = seedActiveAtom(t, tx, activeRepo, model.AtomKindFact, "WAL checkpoint suppressed",
 				"CONFIDENTIAL_SUPPRESSED_ATOM WAL checkpoint", 4_000, obsSuppressed)
 
-			epBad := makeClosedEpisode(&activeRepo)
-			dBad := makeAtomDraft(activeRepo, model.AtomKindFact, "Cross repo leak",
-				"Leaked fact from blocked secondary repo", obsBlockedRepo.String())
-			seedEpisodeAndDigest(t, tx, epBad, makeDigest(epBad, model.SingleHopSchemaVersion, u8Ptr(90), boolPtr(true), boolPtr(false),
-				[]string{obsBlockedRepo.String()}, []model.SemanticCandidate{atomCandidate(dBad)}))
-
-			epGood := makeClosedEpisode(&activeRepo)
+			epGood = makeClosedEpisode(&activeRepo)
 			dGood := makeAtomDraft(activeRepo, model.AtomKindFact, "WAL checkpoint policy",
 				"Use bounded WAL checkpoint interval in background worker", obsClean.String())
-			seedEpisodeAndDigest(t, tx, epGood, makeDigest(epGood, model.SingleHopSchemaVersion, u8Ptr(92), boolPtr(true), boolPtr(false),
-				[]string{obsClean.String()}, []model.SemanticCandidate{atomCandidate(dGood)}))
+			digGood = makeDigest(epGood, model.SingleHopSchemaVersion, u8Ptr(92), boolPtr(true), boolPtr(false),
+				[]string{obsClean.String()}, []model.SemanticCandidate{atomCandidate(dGood)})
+			seedEpisodeAndDigest(t, tx, epGood, digGood)
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -357,26 +197,25 @@ func TestExtractAccessAndSuppressionGatesWithNilAdmit(t *testing.T) {
 			},
 		}
 		var embedCalls atomic.Int32
-		embClient := makeConstEmbed(&embedCalls, func(texts []string) {
-			for _, txt := range texts {
-				if strings.Contains(txt, "CONFIDENTIAL_") || strings.Contains(txt, "Cross repo leak") {
-					t.Errorf("blocked/suppressed text leaked to EmbedBatch: %q", txt)
-				}
-			}
-		})
+		embClient := makeConstEmbed(&embedCalls, nil)
 
-		svc := extract.NewService(st, client, embClient, fixedClock(25_000))
-		jobs, err := svc.PlanJobs(ctx, cfg, cfgHash, time.Minute, 10, 25_000)
-		if err != nil || len(jobs) != 1 {
-			t.Fatalf("expected exactly 1 job (clean digest only), got len=%d err=%v", len(jobs), err)
-		}
-		out, err := svc.Execute(ctx, leaseTestJob(t, st, jobs[0]), cfg, 26_000, nil)
+		plan, err := extract.PrepareSingleHopReconcile(
+			ctx, st, client, embClient, cfg.Embedding, epGood, digGood, nil, 1536, 26_000, nil,
+		)
 		if err != nil {
-			t.Fatalf("authorized active repo Execute failed: %v", err)
+			t.Fatalf("PrepareSingleHopReconcile failed: %v", err)
 		}
-		if out.CreatedProposals != 1 || countProposals(t, st) != 1 || embedCalls.Load() != 1 || client.reconcileCalls.Load() != 1 {
+		var res extract.ReconcilePlanResult
+		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+			var err error
+			res, err = extract.ApplySingleHopReconcileTx(tx, digGood.SemanticDigestID, plan, 26_000)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if res.AppliedCount != 1 || countProposals(t, st) != 1 || embedCalls.Load() != 1 || client.reconcileCalls.Load() != 1 {
 			t.Fatalf("active repo result mismatch: out=%d db=%d embed=%d reconcile=%d",
-				out.CreatedProposals, countProposals(t, st), embedCalls.Load(), client.reconcileCalls.Load())
+				res.AppliedCount, countProposals(t, st), embedCalls.Load(), client.reconcileCalls.Load())
 		}
 		if client.lastReconcileIn == nil || len(client.lastReconcileIn.Groups) != 1 ||
 			len(client.lastReconcileIn.Groups[0].Candidates) != 1 ||

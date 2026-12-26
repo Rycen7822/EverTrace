@@ -17,7 +17,6 @@ import (
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/distill"
 	"evertrace/memory/pipeline/dream"
-	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/segment"
 	"evertrace/memory/pipeline/synthesis"
 	"evertrace/storage/store"
@@ -33,7 +32,6 @@ type llmPoolHarness struct {
 	cb       *llm.CircuitBreaker
 	sem      *llm.DynamicSemaphore
 	client   llm.SemanticClient
-	extSvc   *extract.Service
 	distSvc  *distill.Service
 	dreamSvc *dream.Service
 	sched    *Scheduler
@@ -99,7 +97,6 @@ func newLLMPoolHarness(
 		t.Fatalf("NewSemanticClient: %v", err)
 	}
 
-	extSvc := extract.NewService(st, client, nil, clk)
 	distSvc := distill.NewService(st, client, nil, clk)
 	dreamSvc := dream.NewService(st, client, dream.Options{Clock: clk})
 	sched, err := New(Options{
@@ -109,7 +106,6 @@ func newLLMPoolHarness(
 		LLMClient:      client,
 		CircuitBreaker: cb,
 		Semaphore:      sem,
-		Extract:        extSvc,
 		Distill:        distSvc,
 		Dream:          dreamSvc,
 	})
@@ -120,7 +116,7 @@ func newLLMPoolHarness(
 	return &llmPoolHarness{
 		t: t, clk: clk, st: st, effCfg: effCfg, cfg: cfg, cfgHash: cfgHash,
 		cb: cb, sem: sem, client: client,
-		extSvc: extSvc, distSvc: distSvc, dreamSvc: dreamSvc, sched: sched,
+		distSvc: distSvc, dreamSvc: dreamSvc, sched: sched,
 	}
 }
 
@@ -135,8 +131,6 @@ func (h *llmPoolHarness) seedJob(kind, tag string, manualDream bool) store.Job {
 			h.t.Fatalf("synthesis.PlanJobs: len=%d err=%v", len(planned), err)
 		}
 		return upsertPlannedJob(h.t, h.st, planned[0], false)
-	case JobKindAssetExtraction:
-		return seedExtractFixtureJob(h.t, h.st, h.extSvc, h.cfg, h.cfgHash, nowUS)
 	case JobKindProcedureDistillation:
 		return seedDistillFixtureJob(h.t, h.st, h.distSvc, h.cfg, h.cfgHash, nowUS)
 	case JobKindDeepDream:
@@ -443,83 +437,6 @@ func seedRichSynthesisEpisode(
 	return ep
 }
 
-func seedExtractFixtureJob(
-	t *testing.T,
-	st *store.Store,
-	svc *extract.Service,
-	cfg config.Config,
-	cfgHash [32]byte,
-	nowUS int64,
-) store.Job {
-	t.Helper()
-	repo, wt := model.NewRepositoryID(), model.NewWorktreeID()
-	obs1, obs2 := newTestObsID("ext-atom-1"), newTestObsID("ext-dig-2")
-	repoStr, wtStr := repo.String(), wt.String()
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		d1 := makeTestAtomDraft(
-			repo, obs1, model.AtomKindFact, "retry policy",
-			"Use bounded exponential retry backoff for timed out LLM workers", nowUS-20_000_000,
-		)
-		atom := model.Atom{
-			AtomID: model.NewAtomID(), RevisionID: model.NewRevisionID(),
-			Kind: d1.Kind, EpistemicStatus: d1.EpistemicStatus,
-			LifecycleStatus: model.AtomLifecycleActive, Authority: model.AuthorityAgentInferred,
-			Value: d1.Value, Scope: d1.Scope, ConditionIRVersion: 1,
-			ApplicabilityExpr: d1.ApplicabilityExpr, ValidityInterval: d1.ValidityInterval,
-			Provenance: d1.Provenance, SourceObservationRefs: d1.SourceObservationRefs,
-			EvidenceRefs: d1.EvidenceRefs, SupersedesRevisionRefs: d1.SupersedesRevisionRefs,
-			SupportsRevisionRefs: d1.SupportsRevisionRefs, ContradictsRevisionRefs: d1.ContradictsRevisionRefs,
-			CreatedAtUS: nowUS - 20_000_000,
-		}
-		rawAtom, err := codec.MarshalCanonical(atom)
-		if err != nil {
-			return err
-		}
-		if err := tx.UpsertAtom(store.Atom{
-			RevisionID: atom.RevisionID.String(), AtomID: atom.AtomID.String(), IsCurrent: true,
-			Kind: string(atom.Kind), ScopeKind: string(atom.Scope.Kind), RepositoryID: &repoStr,
-			LifecycleStatus: string(atom.LifecycleStatus), EpistemicStatus: string(atom.EpistemicStatus),
-			Authority: string(atom.Authority), Subject: atom.Value.Subject,
-			Predicate: atom.Value.Predicate, Text: atom.Value.Text,
-			CreatedAtUS: atom.CreatedAtUS, OccurredAtUS: atom.CreatedAtUS,
-			IngestedAtUS: atom.CreatedAtUS, PayloadJSON: string(rawAtom),
-		}); err != nil {
-			return err
-		}
-
-		candDraft := makeTestAtomDraft(
-			repo, obs2, model.AtomKindFact, "retry policy",
-			"Use bounded exponential retry backoff for timed out LLM workers in llm_pool", nowUS-5_000_000,
-		)
-		ep := makeClosedEpisode(
-			repo, wt, []model.SourceObservationID{obs2}, nil, 5, 5, nil,
-			"Implement bounded retry backoff", "retry-policy",
-			"internal/scheduler/llm_pool.go", "Verified", "Done",
-		)
-		dig := makeEnrichedDigest(
-			ep, repo, wt, obs2, cfg.Llm.Model, cfgHash, 5, nowUS-5_000_000, nil, nil,
-			[]model.SemanticCandidate{{
-				Kind:        model.CandidateKindAtomProposal,
-				AtomPayload: &model.AtomProposalPayload{Operation: model.ProposalOpCreate, Draft: &candDraft},
-			}},
-		)
-		ep.SemanticDigestRefs = codec.NonNilSlice[string]{dig.SemanticDigestID.String()}
-		if err := upsertTestWorkEpisode(tx, ep, repoStr, wtStr, nowUS-10_000_000); err != nil {
-			return err
-		}
-		return upsertTestSemanticDigest(tx, dig, repoStr, wtStr)
-	}); err != nil {
-		t.Fatalf("seed extract fixture: %v", err)
-	}
-
-	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, nowUS)
-	if err != nil || len(jobs) != 1 {
-		t.Fatalf("extract.PlanJobs: len=%d err=%v", len(jobs), err)
-	}
-	return upsertPlannedJob(t, st, jobs[0], false)
-}
-
 func seedDistillFixtureJob(
 	t *testing.T,
 	st *store.Store,
@@ -697,7 +614,6 @@ func seedSegmentationFixtureJob(t *testing.T, st *store.Store, cfg config.Config
 
 var allLLMPoolKinds = []string{
 	JobKindSemanticSynthesis,
-	JobKindAssetExtraction,
 	JobKindProcedureDistillation,
 	JobKindDeepDream,
 	JobKindSessionSegmentation,

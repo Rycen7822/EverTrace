@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"evertrace/core/model"
@@ -17,44 +16,14 @@ import (
 	"github.com/google/uuid"
 )
 
-var errAuditRequestExists = errors.New("importer: governance audit request_id already exists")
-
 type Admin struct {
 	deps *Dependencies
-
-	mu       sync.Mutex
-	results  map[string]adminCachedResult
-	inflight map[string]*adminInflightCall
 }
-
-type adminCachedResult struct {
-	action     string
-	sourceKeys []string
-	result     AdminBatchResult
-}
-
-type adminInflightCall struct {
-	done chan struct{}
-}
-
-type adminStoreFlightKey struct {
-	st        *store.Store
-	requestID string
-}
-
-var (
-	adminStoreFlightsMu sync.Mutex
-	adminStoreFlights   = make(map[adminStoreFlightKey]*adminInflightCall)
-)
 
 var _ AdminService = (*Admin)(nil)
 
 func NewAdmin(deps *Dependencies) *Admin {
-	return &Admin{
-		deps:     deps,
-		results:  make(map[string]adminCachedResult),
-		inflight: make(map[string]*adminInflightCall),
-	}
+	return &Admin{deps: deps}
 }
 
 func (a *Admin) QueueImport(ctx context.Context, requestID string, sourceKeys []string) (AdminBatchResult, error) {
@@ -63,6 +32,20 @@ func (a *Admin) QueueImport(ctx context.Context, requestID string, sourceKeys []
 
 func (a *Admin) RevokeAccess(ctx context.Context, requestID string, sourceKeys []string) (AdminBatchResult, error) {
 	return a.runBatch(ctx, "revoke_access", requestID, sourceKeys)
+}
+
+type adminAuditPayload struct {
+	SourceKeys []string         `json:"source_keys"`
+	Result     AdminBatchResult `json:"result"`
+}
+
+type queuedKeyProbe struct {
+	key          string
+	wsHint       string
+	disc         *workspaceDiscoveryResult
+	revokeRepoID *string
+	unavailable  bool
+	noop         bool
 }
 
 func (a *Admin) runBatch(ctx context.Context, action, requestID string, rawKeys []string) (AdminBatchResult, error) {
@@ -75,301 +58,229 @@ func (a *Admin) runBatch(ctx context.Context, action, requestID string, rawKeys 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-
 	keys := dedupeOrderedStrings(rawKeys)
 	if len(keys) == 0 {
 		return AdminBatchResult{}, ErrInvalidCommand
 	}
 
-	flight, cached, hit, err := a.acquireFlight(ctx, action, requestID, keys)
+	limit := min(len(keys), MaxAdminBatchSources)
+	toProcess := keys[:limit]
+	baseRemaining := keys[limit:]
+
+	var finalRes AdminBatchResult
+	err := retryOnStaleRepoView(ctx, func(_ int) error {
+		remaining := append([]string(nil), baseRemaining...)
+		var (
+			probed []queuedKeyProbe
+			view   *repo.RepositoryCurrentView
+		)
+		if action == "queue_import" {
+			var replayed *AdminBatchResult
+			var err error
+			probed, remaining, view, replayed, err = a.probeQueueKeys(ctx, action, requestID, keys, toProcess, remaining)
+			if err != nil {
+				return err
+			}
+			if replayed != nil {
+				finalRes = *replayed
+				return nil
+			}
+		}
+
+		nowUS := a.deps.nowUS()
+		return a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
+			if ev, err := tx.GetGovernanceAuditByRequestID(requestID); err == nil && ev != nil {
+				persisted, derr := decodePersistedAuditResult(ev, action, keys)
+				if derr != nil {
+					return derr
+				}
+				persisted.Replayed = true
+				finalRes = persisted
+				return nil
+			} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+
+			changed, unavailable := []string{}, []string{}
+			persistedByWS := make(map[string]workspaceDiscoveryResult)
+			applyItem := func(key string, fn func() (bool, error)) error {
+				didChange, err := fn()
+				if errors.Is(err, ErrUnavailable) || errors.Is(err, store.ErrNotFound) {
+					unavailable = append(unavailable, key)
+					return nil
+				}
+				if err != nil {
+					return err
+				}
+				if didChange {
+					changed = append(changed, key)
+				}
+				return nil
+			}
+
+			if action == "queue_import" {
+				for _, p := range probed {
+					if p.revokeRepoID != nil {
+						if _, err := tx.MarkRepositoryTrustRevoked(*p.revokeRepoID, nowUS); err != nil {
+							return err
+						}
+					}
+					if p.unavailable {
+						unavailable = append(unavailable, p.key)
+						continue
+					}
+					if p.noop {
+						continue
+					}
+					if err := applyItem(p.key, func() (bool, error) {
+						return a.queueOneTx(tx, view, p, persistedByWS, nowUS)
+					}); err != nil {
+						return err
+					}
+				}
+			} else {
+				for _, key := range toProcess {
+					if err := applyItem(key, func() (bool, error) { return revokeOneTx(tx, key) }); err != nil {
+						return err
+					}
+				}
+			}
+
+			res := AdminBatchResult{Changed: changed, Unavailable: unavailable, Remaining: nonNilStrings(remaining)}
+			switch {
+			case len(unavailable) > 0 || len(remaining) > 0:
+				res.Status = AdminStatusPartial
+			case len(changed) == 0:
+				res.Status = AdminStatusNoDelta
+			case action == "queue_import":
+				res.Status = AdminStatusQueued
+			default:
+				res.Status = AdminStatusRevoked
+			}
+			if err := insertAdminAuditTx(tx, action, requestID, keys, res, nowUS); err != nil {
+				return err
+			}
+			finalRes = res
+			return nil
+		})
+	})
 	if err != nil {
 		return AdminBatchResult{}, err
 	}
-	if hit {
-		return cached, nil
+	return finalRes, nil
+}
+
+func (a *Admin) probeQueueKeys(
+	ctx context.Context,
+	action, requestID string,
+	allKeys, toProcess, remaining []string,
+) ([]queuedKeyProbe, []string, *repo.RepositoryCurrentView, *AdminBatchResult, error) {
+	type seedRow struct {
+		sess *store.Session
+		wm   *store.SourceWatermark
+		job  *store.Job
 	}
-	defer a.releaseFlight(requestID, flight)
-
-	storeFlight, err := acquireAdminStoreFlight(ctx, a.deps.Store, requestID)
-	if err != nil {
-		return AdminBatchResult{}, err
-	}
-	defer releaseAdminStoreFlight(a.deps.Store, requestID, storeFlight)
-
-	if persisted, found, err := a.lookupPersistedResult(ctx, action, requestID, keys); err != nil {
-		return AdminBatchResult{}, err
-	} else if found {
-		a.cacheResult(requestID, action, keys, persisted)
-		return cloneReplayedAdminBatchResult(persisted), nil
-	}
-
-	deadline := time.Now().Add(AdminBatchDeadline)
-	processLimit := min(len(keys), MaxAdminBatchSources)
-	toProcess := keys[:processLimit]
-	remaining := append([]string(nil), keys[processLimit:]...)
-
+	seeds := make(map[string]seedRow, len(toProcess))
 	var (
-		changed     []string
-		unavailable []string
+		view     *repo.RepositoryCurrentView
+		existing *store.GovernanceAuditEvent
 	)
+	if err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		ev, err := rx.GetGovernanceAuditByRequestID(requestID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if ev != nil {
+			existing = ev
+			return nil
+		}
+		for _, key := range toProcess {
+			sess, err := getSessionOpt(rx, key)
+			if err != nil || sess == nil {
+				if err != nil {
+					return err
+				}
+				continue
+			}
+			wm, err := loadWatermarkForSession(rx.Conn(), *sess)
+			if err != nil {
+				return err
+			}
+			job, err := rx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(key))
+			if err != nil && !errors.Is(err, store.ErrNotFound) {
+				return err
+			}
+			seeds[key] = seedRow{sess: sess, wm: wm, job: job}
+		}
+		view, err = loadRepositoryCurrentView(rx.Conn())
+		return err
+	}); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if existing != nil {
+		res, err := decodePersistedAuditResult(existing, action, allKeys)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		res.Replayed = true
+		return nil, nil, nil, &res, nil
+	}
 
+	pol := a.deps.livePolicy()
+	deadline := time.Now().Add(AdminBatchDeadline)
+	probed := make([]queuedKeyProbe, 0, len(toProcess))
 	for i, key := range toProcess {
 		if ctx.Err() != nil {
-			return AdminBatchResult{}, ctx.Err()
+			return nil, nil, nil, nil, ctx.Err()
 		}
 		if i > 0 && !time.Now().Before(deadline) {
 			remaining = append(append([]string(nil), toProcess[i:]...), remaining...)
 			break
 		}
-
-		var (
-			didChange bool
-			err       error
-		)
-		if action == "queue_import" {
-			didChange, err = a.queueOne(ctx, requestID, key)
-		} else {
-			didChange, err = a.revokeOne(ctx, requestID, key)
+		seed, ok := seeds[key]
+		if !ok || seed.sess == nil || seed.sess.SourceMissing {
+			probed = append(probed, queuedKeyProbe{key: key, unavailable: true})
+			continue
 		}
+		sess := *seed.sess
+		meta := decodeSessionMetadata(sess.MetadataJSON)
+		if isActiveJob(seed.job) || (sess.BodyState == BodyStateImported && durableWatermarkEnd(seed.wm) >= sess.FileSize) {
+			probed = append(probed, queuedKeyProbe{key: key, noop: true})
+			continue
+		}
+		wsHint := derefStr(sess.WorkspaceHint)
+		if (wsHint != "" && !pol.AllowsWorkspacePathWithHome(wsHint, a.deps.HomeDir)) || (wsHint == "" && pol.OptInOnly) {
+			probed = append(probed, queuedKeyProbe{key: key, unavailable: true})
+			continue
+		}
+		p, err := a.probeQueueWorkspace(ctx, view, sess, meta, wsHint)
 		if err != nil {
-			if errors.Is(err, errAuditRequestExists) {
-				if len(changed) == 0 {
-					if persisted, found, lerr := a.lookupPersistedResult(ctx, action, requestID, keys); lerr != nil {
-						return AdminBatchResult{}, lerr
-					} else if found {
-						a.cacheResult(requestID, action, keys, persisted)
-						return cloneReplayedAdminBatchResult(persisted), nil
-					}
-				}
-				return AdminBatchResult{}, ErrConflict
-			}
-			if errors.Is(err, ErrUnavailable) || errors.Is(err, store.ErrNotFound) {
-				unavailable = append(unavailable, key)
-				continue
-			}
-			return AdminBatchResult{}, err
+			return nil, nil, nil, nil, err
 		}
-		if didChange {
-			changed = append(changed, key)
-		}
+		probed = append(probed, p)
 	}
-
-	res := AdminBatchResult{
-		Changed:     nonNilStrings(changed),
-		Unavailable: nonNilStrings(unavailable),
-		Remaining:   nonNilStrings(remaining),
-	}
-	switch {
-	case len(unavailable) > 0 || len(remaining) > 0:
-		res.Status = AdminStatusPartial
-	case len(changed) == 0:
-		res.Status = AdminStatusNoDelta
-	case action == "queue_import":
-		res.Status = AdminStatusQueued
-	default:
-		res.Status = AdminStatusRevoked
-	}
-
-	if err := a.persistResult(ctx, action, requestID, keys, res); err != nil {
-		if errors.Is(err, ErrConflict) && len(changed) == 0 {
-			if persisted, found, lerr := a.lookupPersistedResult(ctx, action, requestID, keys); lerr == nil && found {
-				a.cacheResult(requestID, action, keys, persisted)
-				return cloneReplayedAdminBatchResult(persisted), nil
-			}
-		}
-		return AdminBatchResult{}, err
-	}
-
-	a.cacheResult(requestID, action, keys, res)
-	return cloneAdminBatchResult(res), nil
+	return probed, remaining, view, nil, nil
 }
 
-func (a *Admin) acquireFlight(
+func (a *Admin) probeQueueWorkspace(
 	ctx context.Context,
-	action, requestID string,
-	keys []string,
-) (*adminInflightCall, AdminBatchResult, bool, error) {
-	for {
-		a.mu.Lock()
-		if cached, ok := a.results[requestID]; ok {
-			a.mu.Unlock()
-			if cached.action != action || !slices.Equal(cached.sourceKeys, keys) {
-				return nil, AdminBatchResult{}, false, ErrConflict
-			}
-			return nil, cloneReplayedAdminBatchResult(cached.result), true, nil
-		}
-		if existing, ok := a.inflight[requestID]; ok {
-			a.mu.Unlock()
-			select {
-			case <-existing.done:
-				continue
-			case <-ctx.Done():
-				return nil, AdminBatchResult{}, false, ctx.Err()
-			}
-		}
-		if a.inflight == nil {
-			a.inflight = make(map[string]*adminInflightCall)
-		}
-		flight := &adminInflightCall{done: make(chan struct{})}
-		a.inflight[requestID] = flight
-		a.mu.Unlock()
-		return flight, AdminBatchResult{}, false, nil
-	}
-}
-
-func (a *Admin) releaseFlight(requestID string, flight *adminInflightCall) {
-	a.mu.Lock()
-	if a.inflight[requestID] == flight {
-		delete(a.inflight, requestID)
-	}
-	a.mu.Unlock()
-	close(flight.done)
-}
-
-func (a *Admin) cacheResult(requestID, action string, keys []string, res AdminBatchResult) {
-	stored := cloneAdminBatchResult(res)
-	stored.Replayed = false
-	a.mu.Lock()
-	if a.results == nil {
-		a.results = make(map[string]adminCachedResult)
-	}
-	a.results[requestID] = adminCachedResult{
-		action:     action,
-		sourceKeys: append([]string(nil), keys...),
-		result:     stored,
-	}
-	a.mu.Unlock()
-}
-
-func acquireAdminStoreFlight(ctx context.Context, st *store.Store, requestID string) (*adminInflightCall, error) {
-	key := adminStoreFlightKey{st: st, requestID: requestID}
-	for {
-		adminStoreFlightsMu.Lock()
-		if existing, ok := adminStoreFlights[key]; ok {
-			adminStoreFlightsMu.Unlock()
-			select {
-			case <-existing.done:
-				continue
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
-		}
-		flight := &adminInflightCall{done: make(chan struct{})}
-		adminStoreFlights[key] = flight
-		adminStoreFlightsMu.Unlock()
-		return flight, nil
-	}
-}
-
-func releaseAdminStoreFlight(st *store.Store, requestID string, flight *adminInflightCall) {
-	key := adminStoreFlightKey{st: st, requestID: requestID}
-	adminStoreFlightsMu.Lock()
-	if adminStoreFlights[key] == flight {
-		delete(adminStoreFlights, key)
-	}
-	adminStoreFlightsMu.Unlock()
-	close(flight.done)
-}
-
-func (a *Admin) queueOne(ctx context.Context, requestID, sourceKey string) (bool, error) {
-	var didChange bool
-	err := retryOnStaleRepoView(ctx, func(_ int) error {
-		var err error
-		didChange, err = a.queueOneOnce(ctx, requestID, sourceKey)
-		return err
-	})
-	return didChange, err
-}
-
-func allowsClosedProspectiveManualQueue(deps *Dependencies, sess store.Session, meta SessionMetadataBlob) bool {
-	if meta.ProspectiveOrigin == nil || !meta.ProspectiveOrigin.Closed {
-		return true
-	}
-	if sess.WorkspaceResolutionKind == WorkspaceResolutionNonRepository {
-		return true
-	}
-	return deps.isAgySourceFormat(sess.SourceFormat) &&
-		sess.WorkspaceResolutionKind == WorkspaceResolutionRepository &&
-		sess.MetadataState == MetadataStateIndexed
-}
-
-func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (bool, error) {
-	var (
-		sess *store.Session
-		wm   *store.SourceWatermark
-		job  *store.Job
-		view *repo.RepositoryCurrentView
-	)
-	if err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var err error
-		sess, err = rx.GetSession(sourceKey, true)
-		if err != nil {
-			return err
-		}
-		wm, err = loadWatermarkForSession(rx.Conn(), *sess)
-		if err != nil {
-			return err
-		}
-		j, err := rx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(sourceKey))
-		if err != nil && err != store.ErrNotFound {
-			return err
-		}
-		job = j
-		view, err = loadRepositoryCurrentView(rx.Conn())
-		return err
-	}); err != nil {
-		return false, err
-	}
-
-	if sess.SourceMissing {
-		return false, ErrUnavailable
-	}
-
-	meta := decodeSessionMetadata(sess.MetadataJSON)
-
-	if job != nil && (job.State == "queued" || job.State == "leased") {
-		return false, nil
-	}
-
-	if sess.BodyState == BodyStateImported && isDurablyImportedThrough(meta, wm, sess.FileSize) {
-		return false, nil
-	}
-
-	pol := a.deps.livePolicy()
-	wsHint := derefStr(sess.WorkspaceHint)
+	view *repo.RepositoryCurrentView,
+	sess store.Session,
+	meta SessionMetadataBlob,
+	wsHint string,
+) (queuedKeyProbe, error) {
+	p := queuedKeyProbe{key: sess.SourceKey, wsHint: wsHint}
+	preCheckSess, preCheckMeta := sess, meta
 	if wsHint != "" {
-		if !pol.AllowsWorkspacePathWithHome(wsHint, a.deps.HomeDir) {
-			return false, ErrUnavailable
-		}
-	} else if pol.OptInOnly {
-		return false, ErrUnavailable
-	}
-
-	preCheckSess := *sess
-	preCheckMeta := meta
-	var disc *workspaceDiscoveryResult
-	if wsHint != "" {
-		evRef := derefStr(sess.SourceInstanceID)
-		if evRef == "" {
-			evRef = sess.SourceKey
-		}
-		d, err := discoverWorkspace(ctx, a.deps, view, wsHint, evRef, nil, 0)
+		d, err := discoverWorkspace(ctx, a.deps, view, wsHint, sessionInstanceID(sess), nil, 0)
 		if err != nil {
-			return false, err
+			return p, err
 		}
-		disc = &d
-		if d.Untrusted {
-			if d.RevokeRepoID != nil {
-				_ = a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-					_, err := tx.MarkRepositoryTrustRevoked(*d.RevokeRepoID, a.deps.nowUS())
-					return err
-				})
-			}
-			return false, ErrUnavailable
+		if d.Untrusted || d.Kind == WorkspaceResolutionUnavailable || d.Kind == WorkspaceResolutionAmbiguous {
+			p.unavailable, p.revokeRepoID = true, d.RevokeRepoID
+			return p, nil
 		}
-		if d.Kind == WorkspaceResolutionUnavailable || d.Kind == WorkspaceResolutionAmbiguous {
-			return false, ErrUnavailable
-		}
+		p.disc = &d
 		var persistedRepoID *string
 		if d.RepositoryID != nil && *d.RepositoryID != "" && view != nil {
 			if _, exists := view.Repositories[model.RepositoryID(*d.RepositoryID)]; exists {
@@ -377,216 +288,158 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 			}
 		}
 		if err := RetainReadRestrictions(&preCheckMeta, &preCheckMeta, wsHint, persistedRepoID, view, d.GitLocation); err != nil {
-			return false, ErrUnavailable
+			p.unavailable = true
+			return p, nil
 		}
 		if sess.WorkspaceResolutionKind != WorkspaceResolutionNonRepository && d.RepositoryID != nil {
-			sess.WorkspaceResolutionKind = d.Kind
-			sess.ResolvedRepositoryID = d.RepositoryID
-			sess.ResolvedWorktreeID = d.WorktreeID
+			sess.WorkspaceResolutionKind, sess.ResolvedRepositoryID, sess.ResolvedWorktreeID = d.Kind, d.RepositoryID, d.WorktreeID
 			if persistedRepoID != nil {
-				preCheckSess.WorkspaceResolutionKind = d.Kind
-				preCheckSess.ResolvedRepositoryID = persistedRepoID
-				preCheckSess.ResolvedWorktreeID = d.WorktreeID
+				preCheckSess.WorkspaceResolutionKind, preCheckSess.ResolvedRepositoryID, preCheckSess.ResolvedWorktreeID = d.Kind, persistedRepoID, d.WorktreeID
 			}
 		}
 	}
-
 	if (preCheckSess.ResolvedRepositoryID != nil && *preCheckSess.ResolvedRepositoryID != "") ||
 		len(preCheckMeta.RepositoryReadRestrictions) > 0 {
-		allowed, err := CheckSessionReadAllowed(ctx, a.deps.Store, preCheckSess, preCheckMeta, a.deps.Authority, a.deps.gitProbe())
+		allowed, err := CheckSessionReadAllowed(
+			ctx, a.deps.Store, preCheckSess, preCheckMeta, a.deps.Authority, a.deps.gitProbe(),
+		)
 		if err != nil || !allowed {
+			p.unavailable = true
+			return p, nil
+		}
+	}
+	if !allowsClosedProspectiveManualQueue(a.deps, sess, meta) {
+		p.unavailable = true
+	}
+	return p, nil
+}
+
+func (a *Admin) queueOneTx(
+	tx *store.Tx,
+	view *repo.RepositoryCurrentView,
+	p queuedKeyProbe,
+	persistedByWS map[string]workspaceDiscoveryResult,
+	nowUS int64,
+) (bool, error) {
+	live, err := getLiveSessionTx(tx, p.key)
+	if err != nil || live == nil {
+		if err != nil {
+			return false, err
+		}
+		return false, store.ErrNotFound
+	}
+	if live.SourceMissing {
+		return false, ErrUnavailable
+	}
+	latestJob, err := tx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(p.key))
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return false, err
+	}
+	if isActiveJob(latestJob) {
+		return false, nil
+	}
+	liveMeta := decodeSessionMetadata(live.MetadataJSON)
+	liveWM, err := loadWatermarkForSession(tx.Conn(), *live)
+	if err != nil {
+		return false, err
+	}
+	if live.BodyState == BodyStateImported && durableWatermarkEnd(liveWM) >= live.FileSize {
+		return false, nil
+	}
+
+	if p.disc != nil {
+		localDisc, ok := persistedByWS[p.wsHint]
+		var liveView *repo.RepositoryCurrentView
+		if !ok {
+			localDisc = *p.disc
+			liveView, err = persistDiscoveryResolutionTx(tx, &localDisc)
+			if err != nil {
+				return false, err
+			}
+			persistedByWS[p.wsHint] = localDisc
+		}
+		if localDisc.Untrusted || localDisc.Kind == WorkspaceResolutionUnavailable || localDisc.Kind == WorkspaceResolutionAmbiguous {
 			return false, ErrUnavailable
+		}
+		restrView := liveView
+		if restrView == nil {
+			restrView = view
+		}
+		if err := RetainReadRestrictions(&liveMeta, &liveMeta, p.wsHint, localDisc.RepositoryID, restrView, localDisc.GitLocation); err != nil {
+			return false, ErrUnavailable
+		}
+		if live.WorkspaceResolutionKind != WorkspaceResolutionNonRepository && localDisc.RepositoryID != nil {
+			live.WorkspaceResolutionKind, live.ResolvedRepositoryID, live.ResolvedWorktreeID = localDisc.Kind, localDisc.RepositoryID, localDisc.WorktreeID
 		}
 	}
 
-	if !allowsClosedProspectiveManualQueue(a.deps, *sess, meta) {
+	if (live.ResolvedRepositoryID != nil && *live.ResolvedRepositoryID != "" && isSessionRevoked(*live)) ||
+		!allowsClosedProspectiveManualQueue(a.deps, *live, liveMeta) {
+		return false, ErrUnavailable
+	}
+	if _, blocked, err := checkLiveSessionRepoBlockTx(tx, *live, liveMeta); err != nil {
+		return false, err
+	} else if blocked {
 		return false, ErrUnavailable
 	}
 
-	nowUS := a.deps.nowUS()
-	didChange := false
-	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if exists, err := auditRequestExistsTx(tx, requestID); err != nil {
-			return err
-		} else if exists {
-			return errAuditRequestExists
-		}
-		live, err := getLiveSessionTx(tx, sourceKey)
+	approved := AccessDecisionApproved
+	live.AccessDecision = &approved
+	live.BodyState = BodyStateQueued
+	live.Revision++
+	liveMeta.BodyStateReason = "manual_queue"
+	_, err = commitSessionTx(tx, live, liveMeta, true, a.deps.liveConfigHash(), nowUS)
+	return err == nil, err
+}
+
+func revokeOneTx(tx *store.Tx, sourceKey string) (bool, error) {
+	live, err := getLiveSessionTx(tx, sourceKey)
+	if err != nil || live == nil {
 		if err != nil {
-			return err
+			return false, err
 		}
-		if live == nil {
-			return store.ErrNotFound
-		}
-		if live.SourceMissing {
-			return ErrUnavailable
-		}
-
-		latestJob, err := tx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(sourceKey))
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		if latestJob != nil && (latestJob.State == "queued" || latestJob.State == "leased") {
-			return nil
-		}
-
-		liveMeta := decodeSessionMetadata(live.MetadataJSON)
-		liveWM, err := loadWatermarkForSession(tx.Conn(), *live)
-		if err != nil {
-			return err
-		}
-		if live.BodyState == BodyStateImported && isDurablyImportedThrough(liveMeta, liveWM, live.FileSize) {
-			return nil
-		}
-
-		var (
-			localDisc *workspaceDiscoveryResult
-			liveView  *repo.RepositoryCurrentView
-		)
-		if disc != nil {
-			cp := *disc
-			localDisc = &cp
-			liveView, err = persistDiscoveryResolutionTx(tx, localDisc)
-			if err != nil {
-				return err
-			}
-			if localDisc.Untrusted ||
-				localDisc.Kind == WorkspaceResolutionUnavailable ||
-				localDisc.Kind == WorkspaceResolutionAmbiguous {
-				return ErrUnavailable
-			}
-			restrView := liveView
-			if restrView == nil {
-				restrView = view
-			}
-			if err := RetainReadRestrictions(&liveMeta, &liveMeta, wsHint, localDisc.RepositoryID, restrView, localDisc.GitLocation); err != nil {
-				return ErrUnavailable
-			}
-			if live.WorkspaceResolutionKind != WorkspaceResolutionNonRepository && localDisc.RepositoryID != nil {
-				live.WorkspaceResolutionKind = localDisc.Kind
-				live.ResolvedRepositoryID = localDisc.RepositoryID
-				live.ResolvedWorktreeID = localDisc.WorktreeID
-			}
-		}
-
-		if live.ResolvedRepositoryID != nil && *live.ResolvedRepositoryID != "" && isSessionRevoked(*live) {
-			return ErrUnavailable
-		}
-		if _, blocked, err := checkLiveSessionRepoBlockTx(tx, *live, liveMeta); err != nil {
-			return err
-		} else if blocked {
-			return ErrUnavailable
-		}
-
-		if !allowsClosedProspectiveManualQueue(a.deps, *live, liveMeta) {
-			return ErrUnavailable
-		}
-
-		approved := AccessDecisionApproved
-		live.AccessDecision = &approved
-		live.BodyState = BodyStateQueued
-		live.Revision++
-		liveMeta.BodyStateReason = "manual_queue"
-		live.MetadataJSON = encodeSessionMetadata(liveMeta)
-		live.UpdatedSeq = tx.Seq()
-		if err := tx.UpsertSession(*live); err != nil {
-			return err
-		}
-		if _, err := enqueueSessionImportJob(
-			tx, live.SourceKey, live.SourceRevision, live.FileSize, a.deps.liveConfigHash(), nowUS,
-		); err != nil {
-			return err
-		}
-		didChange = true
-		return nil
-	})
+		return false, store.ErrNotFound
+	}
+	hasWM, err := hasAnyWatermark(tx.Conn(), sessionInstanceID(*live))
 	if err != nil {
 		return false, err
 	}
-	return didChange, nil
-}
-
-func (a *Admin) revokeOne(ctx context.Context, requestID, sourceKey string) (bool, error) {
-	didChange := false
-	err := a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		if exists, err := auditRequestExistsTx(tx, requestID); err != nil {
-			return err
-		} else if exists {
-			return errAuditRequestExists
-		}
-		live, err := getLiveSessionTx(tx, sourceKey)
-		if err != nil {
-			return err
-		}
-		if live == nil {
-			return store.ErrNotFound
-		}
-		instID := derefStr(live.SourceInstanceID)
-		if instID == "" {
-			instID = live.SourceKey
-		}
-		hasWM, err := hasAnyWatermark(tx.Conn(), instID)
-		if err != nil {
-			return err
-		}
-		j, err := tx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(sourceKey))
-		if err != nil && !errors.Is(err, store.ErrNotFound) {
-			return err
-		}
-		activeJob := j != nil && (j.State == "queued" || j.State == "leased")
-
-		meta := decodeSessionMetadata(live.MetadataJSON)
-		hasPriorAdmission := live.AccessDecision != nil || meta.ProspectiveOrigin != nil || hasWM
-		if !hasPriorAdmission {
-			return ErrUnavailable
-		}
-
-		alreadyRevoked := isSessionRevoked(*live) &&
-			live.BodyState == BodyStateBlockedUnapproved && !activeJob
-		if alreadyRevoked {
-			return nil
-		}
-
-		revoked := AccessDecisionRevoked
-		live.AccessDecision = &revoked
-		live.BodyState = normalizeRevokedBodyState(live.BodyState)
-		if meta.ProspectiveOrigin != nil {
-			meta.ProspectiveOrigin.Closed = true
-			live.ProspectiveOriginClosed = boolPtr(true)
-		}
-		meta.BodyStateReason = "revoked"
-		live.Revision++
-		live.MetadataJSON = encodeSessionMetadata(meta)
-		live.UpdatedSeq = tx.Seq()
-		if err := tx.UpsertSession(*live); err != nil {
-			return err
-		}
-		if _, err := failActiveSessionImportJobs(tx, live.SourceKey, "revoked"); err != nil {
-			return err
-		}
-		didChange = true
-		return nil
-	})
-	if err != nil {
+	j, err := tx.LatestJobByIdempotencyKey(JobKindSessionImport, sessionImportIdempotencyKey(sourceKey))
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return false, err
 	}
-	return didChange, nil
-}
-
-type adminAuditPayload struct {
-	SourceKeys []string         `json:"source_keys"`
-	Result     AdminBatchResult `json:"result"`
-}
-
-func auditRequestExistsTx(tx *store.Tx, requestID string) (bool, error) {
-	_, err := tx.GetGovernanceAuditByRequestID(requestID)
-	if errors.Is(err, store.ErrNotFound) {
+	meta := decodeSessionMetadata(live.MetadataJSON)
+	if live.AccessDecision == nil && meta.ProspectiveOrigin == nil && !hasWM {
+		return false, ErrUnavailable
+	}
+	if isSessionRevoked(*live) && live.BodyState == BodyStateBlockedUnapproved && !isActiveJob(j) {
 		return false, nil
 	}
-	if err != nil {
+
+	revoked := AccessDecisionRevoked
+	live.AccessDecision = &revoked
+	live.BodyState = normalizeRevokedBodyState(live.BodyState)
+	if meta.ProspectiveOrigin != nil {
+		meta.ProspectiveOrigin.Closed = true
+		live.ProspectiveOriginClosed = boolPtr(true)
+	}
+	meta.BodyStateReason = "revoked"
+	live.Revision++
+	if _, err := commitSessionTx(tx, live, meta, false, [32]byte{}, 0); err != nil {
 		return false, err
 	}
-	return true, nil
+	_, err = failActiveSessionImportJobs(tx, live.SourceKey, "revoked")
+	return err == nil, err
+}
+
+func allowsClosedProspectiveManualQueue(deps *Dependencies, sess store.Session, meta SessionMetadataBlob) bool {
+	if meta.ProspectiveOrigin == nil || !meta.ProspectiveOrigin.Closed ||
+		sess.WorkspaceResolutionKind == WorkspaceResolutionNonRepository {
+		return true
+	}
+	return deps.isAgySourceFormat(sess.SourceFormat) &&
+		sess.WorkspaceResolutionKind == WorkspaceResolutionRepository &&
+		sess.MetadataState == MetadataStateIndexed
 }
 
 func adminAuditTargetID(keys []string) string {
@@ -596,44 +449,25 @@ func adminAuditTargetID(keys []string) string {
 	return "batch"
 }
 
-func (a *Admin) lookupPersistedResult(
-	ctx context.Context,
-	action, requestID string,
-	keys []string,
-) (AdminBatchResult, bool, error) {
-	var ev *store.GovernanceAuditEvent
-	err := a.deps.Store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		var rerr error
-		ev, rerr = rx.GetGovernanceAuditByRequestID(requestID)
-		if errors.Is(rerr, store.ErrNotFound) {
-			return nil
-		}
-		return rerr
-	})
-	if err != nil || ev == nil {
-		return AdminBatchResult{}, false, err
-	}
+func decodePersistedAuditResult(ev *store.GovernanceAuditEvent, action string, keys []string) (AdminBatchResult, error) {
 	if ev.Action != action || ev.TargetKind != "session" || ev.TargetID != adminAuditTargetID(keys) {
-		return AdminBatchResult{}, false, ErrConflict
+		return AdminBatchResult{}, ErrConflict
 	}
 	var doc adminAuditPayload
 	if err := json.Unmarshal([]byte(ev.PayloadJSON), &doc); err != nil {
-		return AdminBatchResult{}, false, ErrCorrupt
+		return AdminBatchResult{}, ErrCorrupt
 	}
 	if !slices.Equal(doc.SourceKeys, keys) {
-		return AdminBatchResult{}, false, ErrConflict
+		return AdminBatchResult{}, ErrConflict
 	}
 	doc.Result.Changed = nonNilStrings(doc.Result.Changed)
 	doc.Result.Unavailable = nonNilStrings(doc.Result.Unavailable)
 	doc.Result.Remaining = nonNilStrings(doc.Result.Remaining)
-	return doc.Result, true, nil
+	return doc.Result, nil
 }
 
-func (a *Admin) persistResult(ctx context.Context, action, requestID string, keys []string, res AdminBatchResult) error {
-	payloadBytes, err := json.Marshal(adminAuditPayload{
-		SourceKeys: keys,
-		Result:     res,
-	})
+func insertAdminAuditTx(tx *store.Tx, action, requestID string, keys []string, res AdminBatchResult, nowUS int64) error {
+	payloadBytes, err := json.Marshal(adminAuditPayload{SourceKeys: keys, Result: res})
 	if err != nil {
 		return err
 	}
@@ -641,49 +475,15 @@ func (a *Admin) persistResult(ctx context.Context, action, requestID string, key
 	if err != nil {
 		return err
 	}
-	targetID := adminAuditTargetID(keys)
-	return a.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		_, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-			AuditID:      "audit:" + u.String(),
-			RequestID:    requestID,
-			Actor:        "cli_admin",
-			Action:       action,
-			TargetKind:   "session",
-			TargetID:     targetID,
-			OccurredAtUS: a.deps.nowUS(),
-			UpdatedSeq:   tx.Seq(),
-			PayloadJSON:  string(payloadBytes),
-		})
-		if errors.Is(err, store.ErrConflict) {
-			return fmt.Errorf("%w: %v", ErrConflict, err)
-		}
-		return err
+	_, err = tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
+		AuditID: "audit:" + u.String(), RequestID: requestID, Actor: "cli_admin",
+		Action: action, TargetKind: "session", TargetID: adminAuditTargetID(keys),
+		OccurredAtUS: nowUS, UpdatedSeq: tx.Seq(), PayloadJSON: string(payloadBytes),
 	})
-}
-
-func cloneAdminBatchResult(res AdminBatchResult) AdminBatchResult {
-	return AdminBatchResult{
-		Status:      res.Status,
-		Changed:     cloneStringsNonNil(res.Changed),
-		Unavailable: cloneStringsNonNil(res.Unavailable),
-		Remaining:   cloneStringsNonNil(res.Remaining),
-		Replayed:    res.Replayed,
+	if errors.Is(err, store.ErrConflict) {
+		return fmt.Errorf("%w: %v", ErrConflict, err)
 	}
-}
-
-func cloneReplayedAdminBatchResult(res AdminBatchResult) AdminBatchResult {
-	out := cloneAdminBatchResult(res)
-	out.Replayed = true
-	return out
-}
-
-func cloneStringsNonNil(in []string) []string {
-	if len(in) == 0 {
-		return []string{}
-	}
-	out := make([]string, len(in))
-	copy(out, in)
-	return out
+	return err
 }
 
 func dedupeOrderedStrings(in []string) []string {
@@ -693,11 +493,10 @@ func dedupeOrderedStrings(in []string) []string {
 		if s == "" {
 			continue
 		}
-		if _, dup := seen[s]; dup {
-			continue
+		if _, dup := seen[s]; !dup {
+			seen[s] = struct{}{}
+			out = append(out, s)
 		}
-		seen[s] = struct{}{}
-		out = append(out, s)
 	}
 	return out
 }

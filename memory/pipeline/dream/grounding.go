@@ -58,21 +58,21 @@ func digestToSummary(d model.SemanticDigest) llm.DeepDreamDigestSummary {
 	}
 }
 
-func DigestHasSuppressedDirectRef(snap *repoSnapshot, digest model.SemanticDigest) bool {
-	if snap == nil {
+func DigestHasSuppressedDirectRef(db *repoDB, digest model.SemanticDigest) bool {
+	if db == nil {
 		return false
 	}
-	if digest.RepositoryID != nil && snap.IsRepoBlocked(*digest.RepositoryID) {
+	if digest.RepositoryID != nil && db.IsRepoBlocked(*digest.RepositoryID) {
 		return true
 	}
-	if digest.WorktreeID != nil && snap.IsWorktreeBlocked(digest.WorktreeID.String()) {
+	if digest.WorktreeID != nil && db.IsWorktreeBlocked(digest.WorktreeID.String()) {
 		return true
 	}
-	if digest.TaskID != nil && snap.IsTaskBlocked(digest.TaskID.String()) {
+	if digest.TaskID != nil && db.IsTaskBlocked(digest.TaskID.String()) {
 		return true
 	}
 	for _, direct := range digest.SelectedDirectRefs {
-		if snap.IsDirectRefExfilBlocked(direct) {
+		if db.IsDirectRefExfilBlocked(direct) {
 			return true
 		}
 	}
@@ -102,14 +102,14 @@ func appendAdmissionSourceRefs(dst map[string]struct{}, refs []string) {
 	}
 }
 
-func appendAdmissionSourceRefsWithDigests(snap *repoSnapshot, dst map[string]struct{}, refs []string) {
+func appendAdmissionSourceRefsWithDigests(db *repoDB, dst map[string]struct{}, refs []string) {
 	for _, r := range refs {
 		appendAdmissionSourceRef(dst, r)
-		if snap == nil {
+		if db == nil {
 			continue
 		}
 		if digID, err := model.ParseSemanticDigestID(r); err == nil {
-			if entry, ok := snap.Digests[digID]; ok && !DigestHasSuppressedDirectRef(snap, entry.Digest) {
+			if entry, ok := db.getDigest(digID); ok && !DigestHasSuppressedDirectRef(db, entry.Digest) {
 				appendAdmissionSourceRefs(dst, entry.Digest.SelectedDirectRefs)
 			}
 		}
@@ -117,7 +117,7 @@ func appendAdmissionSourceRefsWithDigests(snap *repoSnapshot, dst map[string]str
 }
 
 func collectGroundedDigestsAndSnippets(
-	snap *repoSnapshot,
+	db *repoDB,
 	citedRefs map[string]struct{},
 	clusterFeatures map[string]struct{},
 	repoID model.RepositoryID,
@@ -129,13 +129,14 @@ func collectGroundedDigestsAndSnippets(
 		digest model.SemanticDigest
 	}
 
-	ranked := make([]rankedDigest, 0, len(snap.Digests))
-	for _, entry := range snap.Digests {
+	digests := db.listRepoDigests()
+	ranked := make([]rankedDigest, 0, len(digests))
+	for _, entry := range digests {
 		d := entry.Digest
 		hasDeletedRev := false
 		for _, direct := range d.SelectedDirectRefs {
 			if rev, err := model.ParseRevisionID(direct); err == nil {
-				if _, del := snap.DeletedExactRevs[rev]; del {
+				if _, del := db.DeletedExactRevs[rev]; del {
 					hasDeletedRev = true
 					break
 				}
@@ -180,11 +181,11 @@ func collectGroundedDigestsAndSnippets(
 	for _, r := range citedList {
 		appendAdmissionSourceRef(admittedRefSet, r)
 		if digID, err := model.ParseSemanticDigestID(r); err == nil {
-			if entry, ok := snap.Digests[digID]; ok && !DigestHasSuppressedDirectRef(snap, entry.Digest) {
+			if entry, ok := db.getDigest(digID); ok && !DigestHasSuppressedDirectRef(db, entry.Digest) {
 				appendAdmissionSourceRefs(admittedRefSet, entry.Digest.SelectedDirectRefs)
 			}
 		}
-		if obsID, ok := snap.ResolveDirectObsRef(r); ok {
+		if obsID, ok := db.ResolveDirectObsRef(r); ok {
 			if _, seen := seenCandidates[obsID]; !seen {
 				seenCandidates[obsID] = struct{}{}
 				snippetCandidates = append(snippetCandidates, obsID)
@@ -194,7 +195,7 @@ func collectGroundedDigestsAndSnippets(
 
 	selectedDigests := make([]llm.DeepDreamDigestSummary, 0, MaxDigestsPerPrompt)
 	for _, item := range ranked {
-		if DigestHasSuppressedDirectRef(snap, item.digest) {
+		if DigestHasSuppressedDirectRef(db, item.digest) {
 			continue
 		}
 		selectedDigests = append(selectedDigests, digestToSummary(item.digest))
@@ -203,7 +204,7 @@ func collectGroundedDigestsAndSnippets(
 			if i >= 4 {
 				continue
 			}
-			if obsID, ok := snap.ResolveDirectObsRef(direct); ok {
+			if obsID, ok := db.ResolveDirectObsRef(direct); ok {
 				if _, seen := seenCandidates[obsID]; !seen {
 					seenCandidates[obsID] = struct{}{}
 					snippetCandidates = append(snippetCandidates, obsID)
@@ -217,10 +218,10 @@ func collectGroundedDigestsAndSnippets(
 
 	snippets := make([]llm.DeepDreamEvidenceSnippet, 0, MaxSnippetsPerPrompt)
 	for _, obsRef := range snippetCandidates {
-		if snap.IsDirectRefExfilBlocked(obsRef) {
+		if db.IsDirectRefExfilBlocked(obsRef) {
 			continue
 		}
-		rec, ok := snap.SourceByObs[obsRef]
+		rec, ok := db.getSourceByObs(obsRef)
 		if !ok || rec.RepositoryID == nil || *rec.RepositoryID != repoID {
 			continue
 		}
@@ -260,15 +261,15 @@ func validatedSurfaceText(rec sourceRecordInfo) (string, bool) {
 	return "", false
 }
 
-func episodeEventTimeUS(snap *repoSnapshot, digest model.SemanticDigest, fallbackUS int64) int64 {
+func episodeEventTimeUS(db *repoDB, digest model.SemanticDigest, fallbackUS int64) int64 {
 	var maxTime int64
 	found := false
 	for _, ref := range digest.SelectedDirectRefs {
-		obsID, ok := snap.ResolveDirectObsRef(ref)
+		obsID, ok := db.ResolveDirectObsRef(ref)
 		if !ok {
 			continue
 		}
-		if rec, ok := snap.SourceByObs[obsID]; ok {
+		if rec, ok := db.getSourceByObs(obsID); ok {
 			if !found || rec.EventTimeUS > maxTime {
 				maxTime = rec.EventTimeUS
 				found = true
@@ -284,16 +285,16 @@ func episodeEventTimeUS(snap *repoSnapshot, digest model.SemanticDigest, fallbac
 	return fallbackUS
 }
 
-func sourceRefEventTimeInRepo(snap *repoSnapshot, repoID model.RepositoryID, ref string) (int64, bool) {
-	if snap.IsDirectRefExfilBlocked(ref) {
+func sourceRefEventTimeInRepo(db *repoDB, repoID model.RepositoryID, ref string) (int64, bool) {
+	if db.IsDirectRefExfilBlocked(ref) {
 		return 0, false
 	}
-	obsID, ok := snap.ResolveDirectObsRef(ref)
+	obsID, ok := db.ResolveDirectObsRef(ref)
 	if !ok {
 		return 0, false
 	}
-	rec, ok := snap.SourceByObs[obsID]
-	if !ok || rec.RepositoryID == nil || *rec.RepositoryID != repoID || snap.IsSourceRecordBlocked(rec) {
+	rec, ok := db.getSourceByObs(obsID)
+	if !ok || rec.RepositoryID == nil || *rec.RepositoryID != repoID || db.IsSourceRecordBlocked(rec) {
 		return 0, false
 	}
 	return rec.EventTimeUS, true

@@ -833,8 +833,7 @@ func ExecuteJob(
 	}
 
 	if !usage.IsZero() && ledger != nil {
-		budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
-		_ = llm.SettleNonSynthesisUsage(ctx, ledger, JobKind, "succeeded", "completed", usage, llm.ClaimReservation(budget), nowUS)
+		_ = ledger.RecordExtraUsage(ctx, usage, nowUS)
 	}
 
 	return ExecuteOutcome{
@@ -857,195 +856,21 @@ func PersistSessionEpisodesTx(
 	if buf == nil || len(slicesOut) == 0 || occurredAtUS < 0 {
 		return nil, ErrInvalidInput
 	}
-	containers, compatible, err := LoadCompatibleContainers(tx, buf.SessionID, buf.RepositoryID)
+	taskID, err := DeterministicSessionTaskID(buf.SessionID)
 	if err != nil {
 		return nil, err
 	}
-	if !compatible {
-		return nil, ErrInvalidInput
+	wsID, err := DeterministicSessionWorkstreamID(buf.SessionID)
+	if err != nil {
+		return nil, err
 	}
-
-	minWM := slicesOut[0].SourceWatermark
-	maxWM := slicesOut[0].SourceWatermark
-	for _, s := range slicesOut[1:] {
-		if s.SourceWatermark < minWM {
-			minWM = s.SourceWatermark
-		}
-		if s.SourceWatermark > maxWM {
-			maxWM = s.SourceWatermark
+	for _, s := range slicesOut {
+		if s.SourceWatermark == 0 {
+			return nil, ErrInvalidInput
 		}
 	}
-	if minWM == 0 || maxWM == 0 {
-		return nil, ErrInvalidInput
-	}
-	firstGoal := slicesOut[0].LocalGoal
 	repoID := buf.RepositoryID
 	repoStr := repoID.String()
-
-	if containers.ExistingTask != nil {
-		if containers.ExistingTaskBody != nil {
-			updated := *containers.ExistingTaskBody
-			changed := false
-			for i := range updated.ScopeMemberships {
-				m := &updated.ScopeMemberships[i]
-				if m.RepositoryInstanceID != nil && *m.RepositoryInstanceID == repoID {
-					for _, wt := range buf.WorktreeIDs {
-						if !slices.Contains(m.WorktreeInstanceIDs, wt) {
-							m.WorktreeInstanceIDs = append(m.WorktreeInstanceIDs, wt)
-							changed = true
-						}
-					}
-					if changed {
-						slices.Sort(m.WorktreeInstanceIDs)
-					}
-				}
-			}
-			if changed {
-				prevRev := updated.RevisionID
-				updated.RevisionID = model.NewRevisionID()
-				updated.PredecessorRevisionID = &prevRev
-				updated.SourceWatermark = max(updated.SourceWatermark, maxWM) + 1
-				raw, err := codec.MarshalCanonical(updated)
-				if err != nil {
-					return nil, err
-				}
-				if err := tx.UpsertTask(store.Task{
-					RevisionID:    updated.RevisionID.String(),
-					TaskID:        updated.TaskID.String(),
-					IsCurrent:     true,
-					Lifecycle:     updated.Lifecycle,
-					CanonicalGoal: updated.CanonicalGoal,
-					CreatedAtUS:   updated.CreatedAtUS,
-					OccurredAtUS:  occurredAtUS,
-					IngestedAtUS:  occurredAtUS,
-					PayloadJSON:   string(raw),
-				}); err != nil {
-					return nil, err
-				}
-			}
-		}
-	} else {
-		rootRef := slicesOut[0].SourceObservationRefs[0].String()
-		wts := make(codec.NonNilSlice[model.WorktreeID], len(buf.WorktreeIDs))
-		copy(wts, buf.WorktreeIDs)
-		taskBody := TaskPayload{
-			TaskID:          containers.TaskID,
-			RevisionID:      model.NewRevisionID(),
-			RequestRootRefs: codec.NonNilSlice[string]{rootRef},
-			CanonicalGoal:   firstGoal,
-			ScopeMemberships: codec.NonNilSlice[TaskScopeMembership]{
-				{
-					RepositoryInstanceID: &repoID,
-					WorktreeInstanceIDs:  wts,
-				},
-			},
-			IdentityConfidence: "provisional",
-			Lifecycle:          "active",
-			CreatedAtUS:        occurredAtUS,
-			SourceWatermark:    minWM,
-		}
-		raw, err := codec.MarshalCanonical(taskBody)
-		if err != nil {
-			return nil, err
-		}
-		if err := tx.UpsertTask(store.Task{
-			RevisionID:    taskBody.RevisionID.String(),
-			TaskID:        taskBody.TaskID.String(),
-			IsCurrent:     true,
-			Lifecycle:     taskBody.Lifecycle,
-			CanonicalGoal: taskBody.CanonicalGoal,
-			CreatedAtUS:   occurredAtUS,
-			OccurredAtUS:  occurredAtUS,
-			IngestedAtUS:  occurredAtUS,
-			PayloadJSON:   string(raw),
-		}); err != nil {
-			return nil, err
-		}
-	}
-
-	if containers.ExistingWorkstream != nil {
-		if containers.ExistingWSBody != nil {
-			updated := *containers.ExistingWSBody
-			changed := false
-			for _, wt := range buf.WorktreeIDs {
-				if !slices.Contains(updated.WorktreeInstanceIDs, wt) {
-					updated.WorktreeInstanceIDs = append(updated.WorktreeInstanceIDs, wt)
-					changed = true
-				}
-			}
-			if changed {
-				slices.Sort(updated.WorktreeInstanceIDs)
-				activeWT := buf.WorktreeID
-				prevRev := updated.RevisionID
-				updated.ActiveWorktreeInstanceID = &activeWT
-				updated.RevisionID = model.NewRevisionID()
-				updated.PredecessorRevisionID = &prevRev
-				updated.SourceWatermark = max(updated.SourceWatermark, maxWM) + 1
-				raw, err := codec.MarshalCanonical(updated)
-				if err != nil {
-					return nil, err
-				}
-				wtStr := activeWT.String()
-				if err := tx.UpsertWorkstream(store.Workstream{
-					RevisionID:   updated.RevisionID.String(),
-					WorkstreamID: updated.WorkstreamID.String(),
-					IsCurrent:    true,
-					TaskID:       updated.TaskID.String(),
-					RepositoryID: &repoStr,
-					WorktreeID:   &wtStr,
-					Status:       updated.Status,
-					PayloadJSON:  string(raw),
-				}); err != nil {
-					return nil, err
-				}
-			}
-		}
-	} else {
-		wts := make(codec.NonNilSlice[model.WorktreeID], len(buf.WorktreeIDs))
-		copy(wts, buf.WorktreeIDs)
-		activeWT := buf.WorktreeID
-		wsBody := WorkstreamPayload{
-			WorkstreamID:              containers.WorkstreamID,
-			RevisionID:                model.NewRevisionID(),
-			TaskID:                    containers.TaskID,
-			RepositoryInstanceID:      &repoID,
-			WorktreeInstanceIDs:       wts,
-			ActiveWorktreeInstanceID:  &activeWT,
-			Status:                    "active",
-			RootGoal:                  firstGoal,
-			WorkstreamGoal:            firstGoal,
-			TargetFamily:              "session_work",
-			HypothesisOrFailureFamily: "session_execution",
-			AcceptanceBoundary:        "Bounded session workstream",
-			PhaseContract: model.PhaseContract{
-				LocalGoal:               slicesOut[0].LocalGoal,
-				PhaseKind:               slicesOut[0].PhaseKind,
-				PhaseLabel:              slicesOut[0].PhaseLabel,
-				PrimaryTargets:          codec.NonNilSlice[string]{},
-				EntryConditions:         codec.NonNilSlice[string]{},
-				AcceptanceBoundary:      "Session segment boundary",
-				ExpectedStateTransition: "Segment closed for semantic digest",
-			},
-			SourceWatermark: minWM,
-		}
-		raw, err := codec.MarshalCanonical(wsBody)
-		if err != nil {
-			return nil, err
-		}
-		wtStr := activeWT.String()
-		if err := tx.UpsertWorkstream(store.Workstream{
-			RevisionID:   wsBody.RevisionID.String(),
-			WorkstreamID: wsBody.WorkstreamID.String(),
-			IsCurrent:    true,
-			TaskID:       wsBody.TaskID.String(),
-			RepositoryID: &repoStr,
-			WorktreeID:   &wtStr,
-			Status:       wsBody.Status,
-			PayloadJSON:  string(raw),
-		}); err != nil {
-			return nil, err
-		}
-	}
 
 	episodes := make([]model.WorkEpisode, 0, len(slicesOut))
 	for _, sl := range slicesOut {
@@ -1066,8 +891,8 @@ func PersistSessionEpisodesTx(
 			EpisodeID:            epID,
 			RevisionID:           model.NewRevisionID(),
 			RevisionGeneration:   1,
-			TaskID:               containers.TaskID,
-			WorkstreamID:         containers.WorkstreamID,
+			TaskID:               taskID,
+			WorkstreamID:         wsID,
 			RepositoryInstanceID: &repoID,
 			WorktreeInstanceID:   &wt,
 			PhaseContract: model.PhaseContract{
@@ -1212,8 +1037,7 @@ func finishFailedJob(
 		return ExecuteOutcome{}, ErrStaleTarget
 	}
 	if !usage.IsZero() && ledger != nil {
-		budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
-		_ = llm.SettleNonSynthesisUsage(ctx, ledger, JobKind, "failed", reason, usage, llm.ClaimReservation(budget), nowUS)
+		_ = ledger.RecordExtraUsage(ctx, usage, nowUS)
 	}
 	return ExecuteOutcome{
 		Job:            terminal,

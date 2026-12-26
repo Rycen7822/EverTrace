@@ -71,11 +71,11 @@ func readConfinedHostTrust(
 	if repoPath == "" {
 		return unknownTrustEvidence()
 	}
-	file, ok := readConfinedOwnerFile(ctx, adapterRoot, fileName)
+	data, id, ok := readCachedOwnedTrustFile(ctx, adapterRoot, fileName)
 	if !ok {
 		return unknownTrustEvidence()
 	}
-	state, err := parseState(file.bytes)
+	state, err := parseState(data)
 	if err != nil {
 		return unknownTrustEvidence()
 	}
@@ -83,7 +83,7 @@ func readConfinedHostTrust(
 		State:                   state,
 		CanonicalRepositoryPath: repoPath,
 		HostKind:                hostKind,
-		EvidenceRefs:            []string{fmt.Sprintf("%s:%d:%d", refPrefix, file.identity.Dev, file.identity.Ino)},
+		EvidenceRefs:            []string{fmt.Sprintf("%s:%d:%d", refPrefix, id.Dev, id.Ino)},
 	}
 }
 
@@ -91,17 +91,12 @@ func isSafeOwnedStat(st *unix.Stat_t, wantType uint32, euid uint32) bool {
 	return st.Mode&unix.S_IFMT == wantType && st.Uid == euid && st.Mode&0o022 == 0
 }
 
-func mapTrustSafeReadErr(err error, changedAsUnsafe bool) error {
+func mapTrustSafeReadErr(err error) error {
 	switch {
 	case errors.Is(err, adapter.ErrSafeOversize):
 		return ErrTrustOversize
 	case errors.Is(err, adapter.ErrSafeInvalidType), errors.Is(err, adapter.ErrSafeInvalidPerms):
 		return ErrTrustUnsafePath
-	case errors.Is(err, adapter.ErrSafeChanged):
-		if changedAsUnsafe {
-			return ErrTrustUnsafePath
-		}
-		return ErrTrustIO
 	default:
 		return ErrTrustIO
 	}
@@ -156,7 +151,7 @@ func ReadSafeOptionalOwnedFile(dir, fileName string, maxBytes int64) ([]byte, se
 	preID := security.FileIdentityFromStat(&preSt)
 	buf, id, exists, err := adapter.ReadRegularNoFollowAt(dirFD, fileName, maxBytes, []uint32{uid}, &preID, false)
 	if err != nil {
-		return nil, security.FileIdentity{}, false, mapTrustSafeReadErr(err, false)
+		return nil, security.FileIdentity{}, false, mapTrustSafeReadErr(err)
 	}
 	if !exists {
 		return nil, security.FileIdentity{}, false, ErrTrustIO

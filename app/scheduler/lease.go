@@ -18,7 +18,6 @@ import (
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/distill"
 	"evertrace/memory/pipeline/dream"
-	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/segment"
 	"evertrace/memory/pipeline/synthesis"
 	"evertrace/storage/sqlite"
@@ -179,7 +178,6 @@ func isJobIncompatible(job store.Job, cfg config.Config, activeConfigHash [32]by
 		return !importJobIsCurrent(job, activeConfigHash)
 
 	case JobKindDeepDream,
-		JobKindAssetExtraction,
 		JobKindProcedureDistillation:
 		return job.State == "queued" && job.ConfigHash != activeConfigHash
 
@@ -650,17 +648,6 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 		}
 		return true, nil
 
-	case JobKindAssetExtraction:
-		ok, err := extract.IsCurrentTx(rx, job)
-		if err != nil || !ok {
-			return ok, err
-		}
-		blocked, err := isAssetExtractionJobBlockedInReader(rx, job)
-		if err != nil || blocked {
-			return false, err
-		}
-		return true, nil
-
 	case JobKindProcedureDistillation:
 		if job.AlgorithmRevision != distill.Kind {
 			return false, nil
@@ -716,7 +703,6 @@ func (s *Scheduler) jobTargetIsCurrentInReader(
 
 var nonSynthesisLLMRetryKinds = [...]string{
 	JobKindSessionSegmentation,
-	JobKindAssetExtraction,
 	JobKindProcedureDistillation,
 	JobKindDeepDream,
 }
@@ -732,7 +718,7 @@ func isFailedNonSynthesisLLMJobEligible(job store.Job, cfg config.Config, active
 		return false
 	}
 	switch job.Kind {
-	case JobKindSessionSegmentation, JobKindAssetExtraction:
+	case JobKindSessionSegmentation:
 	case JobKindProcedureDistillation:
 		if cfg.Dreaming.ProcedureDistillationMode == config.ProcedureDistillationOff {
 			return false
@@ -977,96 +963,6 @@ func satMulI64(a, b int64) int64 {
 		return math.MaxInt64
 	}
 	return a * b
-}
-
-func isAssetExtractionJobBlockedInReader(rx *store.ReadTx, job store.Job) (bool, error) {
-	conn := rx.Conn()
-	type epRow struct {
-		repo, wt, task *string
-		payload        string
-	}
-	row, err := sqlite.QueryOne(conn,
-		`SELECT repository_id, worktree_id, task_id, payload_json `+
-			`FROM work_episodes WHERE revision_id = ? AND is_current = 1 LIMIT 1`,
-		func(stmt *sqlite3.Stmt) (epRow, error) {
-			return epRow{
-				repo:    sqlite.ScanNullText(stmt, 0),
-				wt:      sqlite.ScanNullText(stmt, 1),
-				task:    sqlite.ScanNullText(stmt, 2),
-				payload: stmt.ColumnText(3),
-			}, nil
-		},
-		job.TargetRevision,
-	)
-	if err != nil {
-		if errors.Is(err, sqlite.ErrNotFound) {
-			return true, nil
-		}
-		return false, err
-	}
-
-	var ep model.WorkEpisode
-	if json.Unmarshal([]byte(row.payload), &ep) != nil {
-		return true, nil
-	}
-	var extraRepos, extraWts, extraTasks, extraRefs, extraInsts []string
-	if row.repo != nil && *row.repo != "" {
-		extraRepos = append(extraRepos, *row.repo)
-	}
-	if row.wt != nil && *row.wt != "" {
-		extraWts = append(extraWts, *row.wt)
-	}
-	if row.task != nil && *row.task != "" {
-		extraTasks = append(extraTasks, *row.task)
-	}
-
-	if digestID, ok := extract.ParseDigestID(job); ok {
-		type digRow struct {
-			repo, wt, task, inst *string
-			payload              string
-		}
-		dr, dErr := sqlite.QueryOne(conn,
-			`SELECT repository_id, worktree_id, task_id, source_instance_id, payload_json `+
-				`FROM semantic_digests WHERE semantic_digest_id = ? LIMIT 1`,
-			func(stmt *sqlite3.Stmt) (digRow, error) {
-				return digRow{
-					repo:    sqlite.ScanNullText(stmt, 0),
-					wt:      sqlite.ScanNullText(stmt, 1),
-					task:    sqlite.ScanNullText(stmt, 2),
-					inst:    sqlite.ScanNullText(stmt, 3),
-					payload: stmt.ColumnText(4),
-				}, nil
-			},
-			digestID.String(),
-		)
-		if dErr != nil && !errors.Is(dErr, sqlite.ErrNotFound) {
-			return false, dErr
-		}
-		if dErr == nil {
-			if dr.repo != nil && *dr.repo != "" {
-				extraRepos = append(extraRepos, *dr.repo)
-			}
-			if dr.wt != nil && *dr.wt != "" {
-				extraWts = append(extraWts, *dr.wt)
-			}
-			if dr.task != nil && *dr.task != "" {
-				extraTasks = append(extraTasks, *dr.task)
-			}
-			if dr.inst != nil && *dr.inst != "" {
-				extraInsts = append(extraInsts, *dr.inst)
-			}
-			var dp struct {
-				SelectedDirectRefs []string `json:"selected_direct_refs"`
-			}
-			if json.Unmarshal([]byte(dr.payload), &dp) == nil {
-				extraRefs = append(extraRefs, dp.SelectedDirectRefs...)
-			}
-		}
-	}
-
-	return isEpisodeScopeOrSourceBlockedInReader(
-		rx, ep, extraRefs, extraRepos, extraWts, extraTasks, extraInsts,
-	)
 }
 
 func isEpisodeScopeOrSourceBlockedInReader(

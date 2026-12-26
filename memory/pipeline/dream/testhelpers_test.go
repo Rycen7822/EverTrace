@@ -2,12 +2,8 @@ package dream
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -17,14 +13,16 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/pipetest"
 	"evertrace/storage/sqlite"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 )
 
-func sha256Hex(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:])
-}
+var (
+	sha256Hex = memtest.SHA256Hex
+	strRef    = memtest.StrPtr
+)
 
 func newTestObsID(seed string) model.SourceObservationID {
 	return model.SourceObservationID("obs:" + sha256Hex("obs:"+seed))
@@ -34,8 +32,6 @@ func newTestReceiptID(seed string) model.SourceReceiptID {
 	return model.SourceReceiptID("src:" + sha256Hex("src:"+seed))
 }
 
-func strRef(s string) *string { return &s }
-
 func refinedAtom(kind model.AtomKind, subject, predicate, text string) *llm.DeepDreamRefinedAtom {
 	return &llm.DeepDreamRefinedAtom{
 		AtomKind: kind,
@@ -43,35 +39,13 @@ func refinedAtom(kind model.AtomKind, subject, predicate, text string) *llm.Deep
 	}
 }
 
-type fakeClock struct {
-	mu  sync.Mutex
-	now time.Time
-}
+type fakeClock = pipetest.FakeClock
 
-func newFakeClock(t time.Time) *fakeClock { return &fakeClock{now: t.UTC()} }
-func (c *fakeClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-func (c *fakeClock) NowUS() int64 { return c.Now().UnixMicro() }
-func (c *fakeClock) Advance(d time.Duration) {
-	c.mu.Lock()
-	c.now = c.now.Add(d)
-	c.mu.Unlock()
-}
-func (c *fakeClock) Set(t time.Time) {
-	c.mu.Lock()
-	c.now = t.UTC()
-	c.mu.Unlock()
-}
+var newFakeClock = pipetest.NewFakeClock
 
 type fakeForgettingBridge struct {
-	mu           sync.Mutex
-	dormant      map[string]struct{}
-	commitCalls  int
-	lastOutcome  ExecOutcome
-	lastCommitUS int64
+	mu      sync.Mutex
+	dormant map[string]struct{}
 }
 
 func (b *fakeForgettingBridge) DormantIDs(_ context.Context) (map[string]struct{}, error) {
@@ -82,15 +56,6 @@ func (b *fakeForgettingBridge) DormantIDs(_ context.Context) (map[string]struct{
 		cp[k] = struct{}{}
 	}
 	return cp, nil
-}
-
-func (b *fakeForgettingBridge) OnDreamCommitted(_ context.Context, outcome ExecOutcome, nowUS int64) error {
-	b.mu.Lock()
-	b.commitCalls++
-	b.lastOutcome = outcome
-	b.lastCommitUS = nowUS
-	b.mu.Unlock()
-	return nil
 }
 
 type fakeSemanticClient struct {
@@ -169,7 +134,7 @@ type dreamHarness struct {
 	dataDir string
 	st      *store.Store
 	clk     *fakeClock
-	quota   *llm.FileQuotaLedger
+	quota   *llm.QuotaTracker
 	client  *fakeSemanticClient
 	svc     *Service
 	cfg     config.Config
@@ -181,20 +146,9 @@ type dreamHarness struct {
 
 func newDreamHarness(t *testing.T, opts ...func(*Options)) *dreamHarness {
 	t.Helper()
-	dataDir := filepath.Join(t.TempDir(), "data")
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		t.Fatalf("MkdirAll: %v", err)
-	}
 	clk := newFakeClock(time.Date(2026, 6, 15, 10, 0, 0, 0, time.UTC))
-	st, err := store.Open(dataDir, store.WithClock(clk.Now))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	quota, err := llm.NewQuotaLedger(dataDir, llm.WithQuotaClock(clk))
-	if err != nil {
-		t.Fatalf("llm.NewQuotaLedger: %v", err)
-	}
+	st := pipetest.OpenStore(t, store.WithClock(clk.Now))
+	quota := llm.NewStoreQuotaLedger(st, llm.WithQuotaClock(clk))
 
 	client := &fakeSemanticClient{}
 	svcOpts := Options{Clock: clk, Quota: quota}
@@ -210,7 +164,7 @@ func newDreamHarness(t *testing.T, opts ...func(*Options)) *dreamHarness {
 	var cfgHash [32]byte
 	cfgHash[0], cfgHash[31] = 0x42, 0x99
 	h := &dreamHarness{
-		t: t, dataDir: dataDir, st: st, clk: clk, quota: quota, client: client,
+		t: t, dataDir: st.DataDir(), st: st, clk: clk, quota: quota, client: client,
 		svc: NewService(st, client, svcOpts), cfg: cfg, cfgHash: cfgHash,
 		repoID: model.NewRepositoryID(), wtID: model.NewWorktreeID(),
 	}
@@ -223,11 +177,8 @@ func (h *dreamHarness) repoScope() model.Scope { return model.RepositoryScope(h.
 func (h *dreamHarness) seedRepository(repoID model.RepositoryID, repoPath string, userDisabled, trustRevoked bool) {
 	h.t.Helper()
 	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertRepository(store.Repository{
-			RepositoryID: repoID.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
-			CommonDirDev: 1, CommonDirIno: 100, CurrentPath: repoPath,
-			UserDisabled: userDisabled, TrustRevoked: trustRevoked, RecordedAtUS: h.clk.NowUS(), PayloadJSON: "{}",
-		})
+		pipetest.SeedRepoTx(h.t, tx, repoID, repoPath, 100, userDisabled, trustRevoked, h.clk.NowUS())
+		return nil
 	}); err != nil {
 		h.t.Fatalf("seedRepository: %v", err)
 	}
@@ -236,10 +187,8 @@ func (h *dreamHarness) seedRepository(repoID model.RepositoryID, repoPath string
 func (h *dreamHarness) seedWorktreeRow(wtID model.WorktreeID, repoID model.RepositoryID) {
 	h.t.Helper()
 	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertWorktree(store.Worktree{
-			WorktreeID: wtID.String(), WorktreeRevision: 1, IsCurrent: true,
-			RepositoryID: repoID.String(), Kind: "main", Lifecycle: "active", RecordedAtUS: h.clk.NowUS(), PayloadJSON: "{}",
-		})
+		pipetest.SeedWorktreeTx(h.t, tx, wtID, repoID, h.clk.NowUS())
+		return nil
 	}); err != nil {
 		h.t.Fatalf("seedWorktreeRow: %v", err)
 	}
@@ -248,13 +197,8 @@ func (h *dreamHarness) seedWorktreeRow(wtID model.WorktreeID, repoID model.Repos
 func (h *dreamHarness) seedScopePurge(repoID model.RepositoryID, gen int64) {
 	h.t.Helper()
 	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return sqlite.Exec(tx.Conn(), `
-			INSERT INTO scope_purges (
-				repository_id, repository_revision, stage, confirmation_frontier,
-				deletion_generation, next_ordinal, purge_job_id, recorded_at_us, updated_seq, payload_json
-			) VALUES (?, 1, 'purged', 1, ?, 0, ?, 100, 1, '{}')`,
-			repoID.String(), gen, fmt.Sprintf("purge-%d", gen),
-		)
+		pipetest.SeedScopePurgeTx(h.t, tx, repoID, gen, 100)
+		return nil
 	}); err != nil {
 		h.t.Fatalf("seedScopePurge: %v", err)
 	}
@@ -263,10 +207,8 @@ func (h *dreamHarness) seedScopePurge(repoID model.RepositoryID, gen int64) {
 func (h *dreamHarness) seedSuppressionHash(refHash, targetKind, targetID string) {
 	h.t.Helper()
 	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return sqlite.Exec(tx.Conn(),
-			`INSERT OR IGNORE INTO suppression_hashes (ref_hash, target_kind, target_id) VALUES (?, ?, ?)`,
-			refHash, targetKind, targetID,
-		)
+		pipetest.SeedSuppressionHashTx(h.t, tx, refHash, targetKind, targetID)
+		return nil
 	}); err != nil {
 		h.t.Fatalf("seedSuppressionHash: %v", err)
 	}
@@ -663,17 +605,18 @@ func (h *dreamHarness) makeManualLeasedJob(repoID model.RepositoryID) store.Job 
 	return h.leaseJob(outcome.Jobs[0])
 }
 
-func (h *dreamHarness) loadSnap() *repoSnapshot {
+func (h *dreamHarness) withRepoDB(fn func(*repoDB)) {
 	h.t.Helper()
-	var snap *repoSnapshot
 	if err := h.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		var err error
-		snap, err = loadRepoSnapshot(context.Background(), rx, h.repoID, nil)
-		return err
+		db, err := openRepoDB(context.Background(), rx, h.repoID, nil)
+		if err != nil {
+			return err
+		}
+		fn(db)
+		return nil
 	}); err != nil {
-		h.t.Fatalf("loadRepoSnapshot: %v", err)
+		h.t.Fatalf("openRepoDB: %v", err)
 	}
-	return snap
 }
 
 func (h *dreamHarness) keepAllCleanup(autoAccept bool) {
@@ -759,22 +702,7 @@ func (h *dreamHarness) allCurrentAtoms() []model.Atom {
 }
 
 func (h *dreamHarness) countNegativePairs() int {
-	h.t.Helper()
-	var cnt int
-	if err := h.st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		stmt, _, err := rx.Conn().Prepare(`SELECT COUNT(*) FROM deep_dream_negative_pairs`)
-		if err != nil {
-			return err
-		}
-		defer stmt.Close()
-		if stmt.Step() {
-			cnt = int(stmt.ColumnInt64(0))
-		}
-		return stmt.Err()
-	}); err != nil {
-		h.t.Fatalf("countNegativePairs: %v", err)
-	}
-	return cnt
+	return pipetest.CountRows(h.t, h.st, "deep_dream_negative_pairs")
 }
 
 func (h *dreamHarness) proposalAudit(propID model.RevisionProposalID) (store.ProposalAudit, bool) {

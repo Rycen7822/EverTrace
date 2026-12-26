@@ -7,8 +7,6 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -233,136 +231,59 @@ func TestDynamicSemaphoreHotResizeUnderRace(t *testing.T) {
 	}
 }
 
-func TestQuotaLedgerDualSQLiteAtomic0600RAIIAndDeferFix(t *testing.T) {
+func TestQuotaLedgerSQLiteAdmissionAndRAII(t *testing.T) {
 	t.Parallel()
 
 	day1 := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
 	clk := newFakeClock(day1)
-	dataDir := t.TempDir()
-
-	ledger, err := NewQuotaLedger(dataDir, WithQuotaClock(clk))
-	if err != nil {
-		t.Fatalf("NewQuotaLedger: %v", err)
-	}
+	st := openQuotaTestStore(t, clk)
+	ledger := NewStoreQuotaLedger(st, WithQuotaClock(clk))
 
 	src := DailyUsageFunc(func(_ context.Context, _ int64, excludeJobID string) (Usage, bool, error) {
-		hasLeased := excludeJobID != "job:leased_peer"
-		return Usage{
-			InputTokens:  126_384,
-			OutputTokens: 13_288,
-			Calls:        4,
-			WallTimeUS:   92_000_000,
-		}, hasLeased, nil
+		return Usage{InputTokens: 126_384, OutputTokens: 13_288, Calls: 4, WallTimeUS: 92_000_000}, excludeJobID != "job:leased_peer", nil
 	})
-
-	sqlUsage, hasLeased, err := src.DailyLLMUsage(context.Background(), clk.NowUS(), "job:candidate")
-	if err != nil {
-		t.Fatalf("DailyLLMUsage: %v", err)
-	}
-	if !hasLeased {
-		t.Fatalf("expected hasInFlightLeased=true for leased peer job")
-	}
-	if sqlUsage.InputTokens != 126_384 || sqlUsage.OutputTokens != 13_288 || sqlUsage.Calls != 4 || sqlUsage.WallTimeUS != 92_000_000 {
-		t.Fatalf("unexpected daily usage: %+v", sqlUsage)
-	}
 
 	cfg := config.DefaultConfig().Llm
 	cfg.DailyInputTokenBudget = 150_000
 	cfg.DailyCallBudget = math.MaxUint32
 	allowed, peerLeased, err := ledger.CanAdmitJobLocked(context.Background(), src, cfg, Usage{InputTokens: 100_000, Calls: 1}, clk.NowUS(), "job:candidate")
-	if err != nil {
-		t.Fatalf("CanAdmitJobLocked: %v", err)
-	}
-	if allowed || !peerLeased {
-		t.Fatalf("expected (allowed=false, hasInFlightLeased=true), got (%v, %v)", allowed, peerLeased)
-	}
-
-	if !QuotaAllowsAdditional(cfg, Usage{Calls: 1}, Usage{Calls: 1}) {
-		t.Fatalf("MaxUint32 DailyCallBudget must allow 1+1")
-	}
-	if QuotaAllowsAdditional(cfg, Usage{Calls: math.MaxUint32}, Usage{Calls: 1}) {
-		t.Fatalf("MaxUint32 + 1 must NOT wrap around and succeed")
-	}
-	unlimCfg := cfg
-	unlimCfg.UnlimitedTokenBudget = true
-	unlimCfg.DailyCallBudget = 5
-	if !QuotaAllowsAdditional(unlimCfg, Usage{InputTokens: 1_000_000, Calls: 4}, Usage{InputTokens: 1_000_000, Calls: 1}) {
-		t.Fatalf("UnlimitedTokenBudget should skip token limit")
-	}
-	if QuotaAllowsAdditional(unlimCfg, Usage{Calls: 5}, Usage{Calls: 1}) {
-		t.Fatalf("UnlimitedTokenBudget must still enforce DailyCallBudget")
+	if err != nil || allowed || !peerLeased {
+		t.Fatalf("CanAdmitJobLocked = (%v, %v, %v), want (false, true, nil)", allowed, peerLeased, err)
 	}
 
 	cfg.DailyInputTokenBudget = 500_000
 	res1, err := ledger.ReserveDeepSearch(context.Background(), src, cfg, Usage{InputTokens: 4000, OutputTokens: 512, Calls: 1, WallTimeUS: 5_000_000}, clk.Now().Add(2*time.Second))
-	if err != nil {
-		t.Fatalf("ReserveDeepSearch res1: %v", err)
+	if err != nil || res1.Reserved().WallTimeUS != 2_000_000 {
+		t.Fatalf("ReserveDeepSearch res1 = (%+v, %v)", res1, err)
 	}
-	if res1.Reserved().WallTimeUS != 2_000_000 {
-		t.Fatalf("expected WallTimeUS capped to deadline 2s, got %d", res1.Reserved().WallTimeUS)
-	}
-	dirInfo, err := os.Stat(filepath.Dir(ledger.QuotaPath()))
-	if err != nil || dirInfo.Mode().Perm() != 0o700 {
-		t.Fatalf("runtime dir mode=%v err=%v, want 0700", dirInfo.Mode().Perm(), err)
-	}
-	fileInfo, err := os.Stat(ledger.QuotaPath())
-	if err != nil || fileInfo.Mode().Perm() != 0o600 {
-		t.Fatalf("quota file mode=%v err=%v, want 0600", fileInfo.Mode().Perm(), err)
-	}
-
 	if err := res1.Finish(Usage{InputTokens: 1200, OutputTokens: 150, Calls: 1, WallTimeUS: 400_000}); err != nil {
-		t.Fatalf("res1.Finish: %v", err)
+		t.Fatal(err)
 	}
 	_ = res1.AbortIfUnsettled()
 
 	res2, err := ledger.ReserveDeepSearch(context.Background(), src, cfg, Usage{InputTokens: 3000, OutputTokens: 400, Calls: 1, WallTimeUS: 5_000_000}, time.Time{})
 	if err != nil {
-		t.Fatalf("ReserveDeepSearch res2: %v", err)
+		t.Fatal(err)
 	}
 	clk.Advance(250 * time.Millisecond)
 	if err := res2.AbortIfUnsettled(); err != nil {
-		t.Fatalf("res2.AbortIfUnsettled: %v", err)
+		t.Fatal(err)
+	}
+	if err := ledger.RecordExtraUsage(context.Background(), Usage{InputTokens: 500, OutputTokens: 100, Calls: 1, WallTimeUS: 100_000}, clk.NowUS()); err != nil {
+		t.Fatal(err)
 	}
 
-	if err := SettleNonSynthesisUsage(context.Background(), ledger, JobKindDeepDream, "succeeded", "", Usage{InputTokens: 500, OutputTokens: 100, Calls: 1, WallTimeUS: 100_000}, Usage{InputTokens: 24_576, OutputTokens: 4_096, Calls: 1}, clk.NowUS()); err != nil {
-		t.Fatalf("SettleNonSynthesisUsage released: %v", err)
+	got := ledger.InteractiveUsage(clk.NowUS())
+	if got.InputTokens != 4700 || got.OutputTokens != 650 || got.Calls != 3 || got.WallTimeUS != 750_000 {
+		t.Fatalf("unexpected interactive usage: %+v", got)
 	}
-	if err := SettleNonSynthesisUsage(context.Background(), ledger, JobKindDeepDream, "failed", "source_unavailable", Usage{InputTokens: 500, OutputTokens: 100, Calls: 1, WallTimeUS: 100_000}, Usage{InputTokens: 24_576, OutputTokens: 4_096, Calls: 1, WallTimeUS: 1_000_000}, clk.NowUS()); err != nil {
-		t.Fatalf("SettleNonSynthesisUsage unreleased: %v", err)
+	reloaded := NewStoreQuotaLedger(st, WithQuotaClock(clk))
+	if u := reloaded.InteractiveUsage(clk.NowUS()); u != got {
+		t.Fatalf("reloaded usage=%+v, want %+v", u, got)
 	}
-
-	gotInteractive := ledger.InteractiveUsage(clk.NowUS())
-	if gotInteractive.InputTokens != 4700 || gotInteractive.OutputTokens != 650 || gotInteractive.Calls != 3 || gotInteractive.WallTimeUS != 750_000 {
-		t.Fatalf("unexpected interactive usage: %+v", gotInteractive)
-	}
-
-	reloaded, err := NewQuotaLedger(dataDir, WithQuotaClock(clk))
-	if err != nil {
-		t.Fatalf("NewQuotaLedger reload: %v", err)
-	}
-	if u := reloaded.InteractiveUsage(clk.NowUS()); u != gotInteractive {
-		t.Fatalf("reloaded usage=%+v, want %+v", u, gotInteractive)
-	}
-
 	clk.Advance(24 * time.Hour)
 	if u := reloaded.InteractiveUsage(clk.NowUS()); !u.IsZero() {
-		t.Fatalf("expected zero usage after UTC day rollover, got %+v", u)
-	}
-
-	symDir := t.TempDir()
-	_ = os.MkdirAll(filepath.Join(symDir, "runtime"), 0o700)
-	target := filepath.Join(symDir, "outside.json")
-	_ = os.WriteFile(target, []byte("untouched"), 0o600)
-	_ = os.Symlink(target, filepath.Join(symDir, "runtime", interactiveLLMQuotaFilename))
-	symLedger, err := NewQuotaLedger(symDir, WithQuotaClock(clk))
-	if err != nil {
-		t.Fatalf("NewQuotaLedger symlink dir: %v", err)
-	}
-	if err := symLedger.RecordExtraUsage(context.Background(), Usage{InputTokens: 10, Calls: 1}, clk.NowUS()); err == nil {
-		t.Fatalf("expected error refusing to overwrite symlink quota file")
-	}
-	if raw, _ := os.ReadFile(target); string(raw) != "untouched" {
-		t.Fatalf("symlink target was modified!")
+		t.Fatalf("expected zero after UTC day rollover, got %+v", u)
 	}
 }
 

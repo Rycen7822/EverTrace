@@ -126,8 +126,8 @@ func TestStage2_ActiveMerge_LossyNoNegativePairPollution_AndDormantSkip(t *testi
 		}}}, llm.Usage{InputTokens: 180, OutputTokens: 60, Calls: 1}, nil
 	}
 	if out1, err := h.svc.Execute(context.Background(), h.makeManualLeasedJob(h.repoID), h.cfg); err != nil ||
-		out1.Applied != 0 || h.countNegativePairs() != 0 || bridge.commitCalls != 1 {
-		t.Fatalf("lossy Stage 2 merge mismatch: out=%+v pairs=%d bridgeCalls=%d err=%v", out1, h.countNegativePairs(), bridge.commitCalls, err)
+		out1.Applied != 0 || h.countNegativePairs() != 0 {
+		t.Fatalf("lossy Stage 2 merge mismatch: out=%+v pairs=%d err=%v", out1, h.countNegativePairs(), err)
 	}
 
 	h.clk.Advance(time.Minute)
@@ -313,9 +313,9 @@ func TestPlanScheduled_AndManualBypass_WithDailyQuotaEnforcement(t *testing.T) {
 	otherModel, otherLease := "test-model-v1", h.clk.NowUS()+int64(5*time.Minute/time.Microsecond)
 	if err := h.st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertJob(store.Job{
-			JobID: model.NewJobID().String(), IdempotencyKey: "asset_extraction_v1:other-test",
-			Kind: llm.JobKindAssetExtraction, TargetRevision: h.repoID.String(), TargetWatermark: 1, TargetGeneration: 1,
-			AlgorithmRevision: llm.JobKindAssetExtraction, ModelID: &otherModel, Priority: 3, State: "leased", Attempt: 1,
+			JobID: model.NewJobID().String(), IdempotencyKey: "procedure_distillation_v1:other-test",
+			Kind: llm.JobKindProcedureDistillation, TargetRevision: h.repoID.String(), TargetWatermark: 1, TargetGeneration: 1,
+			AlgorithmRevision: llm.JobKindProcedureDistillation, ModelID: &otherModel, Priority: 3, State: "leased", Attempt: 1,
 			ConfigHash: h.cfgHash, BudgetJSON: `{"max_calls":1,"max_wall_time_ms":60000}`,
 			LeaseUntilUS: &otherLease, OccurredAtUS: h.clk.NowUS(),
 		})
@@ -1020,7 +1020,9 @@ func TestExecute_TerminalAndDeferredUpdatedSeqPreventsSelfRetrigger(t *testing.T
 
 		var gotJob *store.Job
 		var maxWrittenSeq, lastRunSeq int64
-		var snap *repoSnapshot
+		var stage2Prop *model.RevisionProposal
+		var auditedUnchanged bool
+		var pendingClusters int
 		if err := h.st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 			var err error
 			if gotJob, err = rx.GetJob(claimedJob.JobID); err != nil {
@@ -1047,8 +1049,20 @@ func TestExecute_TerminalAndDeferredUpdatedSeqPreventsSelfRetrigger(t *testing.T
 			if lastRunSeq, _, err = repoLastSucceededRun(rx.Conn(), h.repoID.String()); err != nil {
 				return err
 			}
-			snap, err = loadRepoSnapshot(ctx, rx, h.repoID, nil)
-			return err
+			db, err := openRepoDB(ctx, rx, h.repoID, nil)
+			if err != nil {
+				return err
+			}
+			for _, row := range db.listOpenAgentProposals() {
+				if row.Proposal.Status == model.ProposalStatusPending && row.Proposal.Operation == model.ProposalOpReplace {
+					pCopy := row.Proposal
+					stage2Prop = &pCopy
+					auditedUnchanged = wasAlreadyAuditedUnchanged(db, row.Proposal, row.Seq, db.LastRunSeq)
+					break
+				}
+			}
+			pendingClusters = len(buildPendingClusters(db, 8))
+			return nil
 		}); err != nil {
 			t.Fatalf("verify persisted state: %v", err)
 		}
@@ -1062,17 +1076,7 @@ func TestExecute_TerminalAndDeferredUpdatedSeqPreventsSelfRetrigger(t *testing.T
 		if retriggered, err := h.svc.PlanScheduled(ctx, h.cfg, h.cfgHash, h.clk.NowUS(), 4); err != nil || len(retriggered) != 0 {
 			t.Fatalf("PlanScheduled self-retriggered: len=%d err=%v", len(retriggered), err)
 		}
-		var stage2Prop *model.RevisionProposal
-		for _, p := range snap.Proposals {
-			if p.Status == model.ProposalStatusPending && p.Operation == model.ProposalOpReplace {
-				pCopy := p
-				stage2Prop = &pCopy
-				break
-			}
-		}
-		if stage2Prop == nil || stage2Prop.ReviewReason != nil ||
-			!wasAlreadyAuditedUnchanged(snap, *stage2Prop, snap.ProposalSeqs[stage2Prop.ProposalRevisionID], snap.LastRunSeq) ||
-			len(buildPendingClusters(snap, 8)) != 0 {
+		if stage2Prop == nil || stage2Prop.ReviewReason != nil || !auditedUnchanged || pendingClusters != 0 {
 			t.Fatalf("Stage 2 self-reaudit invariant failed: stage2Prop=%+v", stage2Prop)
 		}
 	})

@@ -1,29 +1,42 @@
 package importer
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 
+	"evertrace/core/security"
 	"evertrace/hosts/adapter"
 	"evertrace/hosts/ingest"
 	"evertrace/storage/store"
+
 	"github.com/ncruces/go-sqlite3"
 )
 
-func durableWatermarkEnd(wm *store.SourceWatermark, _ SessionMetadataBlob) int64 {
+func durableWatermarkEnd(wm *store.SourceWatermark) int64 {
 	if wm == nil {
 		return 0
 	}
 	return wm.SourceSequence
 }
 
-func loadWatermarkForSession(conn *sqlite3.Conn, sess store.Session) (*store.SourceWatermark, error) {
-	instID := derefStr(sess.SourceInstanceID)
-	if instID == "" {
-		instID = sess.SourceKey
+func sessionInstanceID(sess store.Session) string {
+	if id := derefStr(sess.SourceInstanceID); id != "" {
+		return id
 	}
-	return ingest.LoadSourceWatermark(conn, instID, sess.SourceRevision)
+	return sess.SourceKey
+}
+
+func candidateSourceKey(cand adapter.SessionCandidate) string {
+	if cand.SourceInstanceID != "" {
+		return cand.SourceInstanceID
+	}
+	return cand.SessionID
+}
+
+func loadWatermarkForSession(conn *sqlite3.Conn, sess store.Session) (*store.SourceWatermark, error) {
+	return ingest.LoadSourceWatermark(conn, sessionInstanceID(sess), sess.SourceRevision)
 }
 
 func getLiveSessionTx(tx *store.Tx, sourceKey string) (*store.Session, error) {
@@ -32,13 +45,14 @@ func getLiveSessionTx(tx *store.Tx, sourceKey string) (*store.Session, error) {
 
 func getLiveJobTx(tx *store.Tx, jobID string) (*store.Job, error) {
 	j, err := tx.GetJob(jobID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return nil, nil
-		}
-		return nil, err
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
 	}
-	return j, nil
+	return j, err
+}
+
+func isActiveJob(j *store.Job) bool {
+	return j != nil && (j.State == "queued" || j.State == "leased")
 }
 
 func isTerminalJobState(state string) bool {
@@ -46,21 +60,16 @@ func isTerminalJobState(state string) bool {
 }
 
 func failJobIfActiveTx(tx *store.Tx, job store.Job, reason string) error {
-	liveJob, err := getLiveJobTx(tx, job.JobID)
-	if err != nil {
+	if liveJob, err := getLiveJobTx(tx, job.JobID); err != nil {
 		return err
-	}
-	if liveJob != nil {
+	} else if liveJob != nil {
 		if isTerminalJobState(liveJob.State) {
 			return nil
 		}
 		job = *liveJob
 	}
 	term := fmt.Sprintf(`{"outcome":"failed","reason":%q,"result_ref":%q}`, reason, job.IdempotencyKey)
-	job.State = "failed"
-	job.LeaseUntilUS = nil
-	job.TerminalJSON = &term
-	job.UpdatedSeq = tx.Seq()
+	job.State, job.LeaseUntilUS, job.TerminalJSON, job.UpdatedSeq = "failed", nil, &term, tx.Seq()
 	return tx.UpsertJob(job)
 }
 
@@ -81,19 +90,7 @@ func normalizeRevokedBodyState(bodyState string) string {
 	}
 }
 
-func isDurablyImportedThrough(meta SessionMetadataBlob, wm *store.SourceWatermark, fileSize int64) bool {
-	return durableWatermarkEnd(wm, meta) >= fileSize
-}
-
-func cloneStringPtr(p *string) *string {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-func cloneBoolPtr(p *bool) *bool {
+func clonePtr[T any](p *T) *T {
 	if p == nil {
 		return nil
 	}
@@ -106,11 +103,8 @@ func cloneProspectiveOrigin(p *ProspectiveOrigin) *ProspectiveOrigin {
 		return nil
 	}
 	cp := *p
-	cp.SnapshotRef = cloneStringPtr(p.SnapshotRef)
-	if p.RecordStart != nil {
-		v := *p.RecordStart
-		cp.RecordStart = &v
-	}
+	cp.SnapshotRef = clonePtr(p.SnapshotRef)
+	cp.RecordStart = clonePtr(p.RecordStart)
 	return &cp
 }
 
@@ -119,14 +113,11 @@ func mergeRepositoryReadRestrictions(a, b []string) []string {
 		return nil
 	}
 	set := make(map[string]struct{}, len(a)+len(b))
-	for _, s := range a {
-		if s != "" {
-			set[s] = struct{}{}
-		}
-	}
-	for _, s := range b {
-		if s != "" {
-			set[s] = struct{}{}
+	for _, list := range [][]string{a, b} {
+		for _, s := range list {
+			if s != "" {
+				set[s] = struct{}{}
+			}
 		}
 	}
 	if len(set) == 0 {
@@ -147,67 +138,36 @@ type liveFileReconcile struct {
 	fileMtimeUS       int64
 	sourcePath        string
 	revRotated        bool
-	staleProbe        bool
 }
 
 func reconcileCandWithLive(old *store.Session, live store.Session, cand adapter.SessionCandidate) liveFileReconcile {
 	candMtimeUS := identityMtimeUS(cand.FileID)
-
+	keepLive := liveFileReconcile{
+		sourceRevision: live.SourceRevision, sourceFingerprint: live.SourceFingerprint,
+		fileSize: live.FileSize, fileMtimeUS: live.FileMtimeUS, sourcePath: live.SourcePath,
+	}
 	if old != nil &&
-		live.SourceRevision == old.SourceRevision &&
-		live.SourceFingerprint == old.SourceFingerprint &&
-		live.FileSize == old.FileSize &&
-		live.FileMtimeUS == old.FileMtimeUS &&
-		live.SourcePath == old.SourcePath {
+		live.SourceRevision == old.SourceRevision && live.SourceFingerprint == old.SourceFingerprint &&
+		live.FileSize == old.FileSize && live.FileMtimeUS == old.FileMtimeUS && live.SourcePath == old.SourcePath {
 		return liveFileReconcile{
-			sourceRevision:    cand.SourceRevision,
-			sourceFingerprint: cand.Fingerprint,
-			fileSize:          cand.FileID.Size,
-			fileMtimeUS:       candMtimeUS,
-			sourcePath:        cand.RelPath,
-			revRotated:        cand.SourceRevision != live.SourceRevision,
+			sourceRevision: cand.SourceRevision, sourceFingerprint: cand.Fingerprint,
+			fileSize: cand.FileID.Size, fileMtimeUS: candMtimeUS, sourcePath: cand.RelPath,
+			revRotated: cand.SourceRevision != live.SourceRevision,
 		}
 	}
-
-	if cand.Fingerprint == live.SourceFingerprint && cand.RelPath == live.SourcePath {
-		return liveFileReconcile{
-			sourceRevision:    live.SourceRevision,
-			sourceFingerprint: live.SourceFingerprint,
-			fileSize:          live.FileSize,
-			fileMtimeUS:       live.FileMtimeUS,
-			sourcePath:        live.SourcePath,
-		}
+	if (cand.Fingerprint == live.SourceFingerprint && cand.RelPath == live.SourcePath) ||
+		(candMtimeUS <= live.FileMtimeUS && (cand.FileID.Size < live.FileSize ||
+			(cand.FileID.Size == live.FileSize && cand.Fingerprint != live.SourceFingerprint) ||
+			(old != nil && live.SourceRevision != old.SourceRevision && cand.FileID.Size <= live.FileSize))) {
+		return keepLive
 	}
-
-	stale := false
-	if cand.FileID.Size < live.FileSize && candMtimeUS <= live.FileMtimeUS {
-		stale = true
-	} else if cand.FileID.Size == live.FileSize && cand.Fingerprint != live.SourceFingerprint && candMtimeUS <= live.FileMtimeUS {
-		stale = true
-	} else if old != nil && live.SourceRevision != old.SourceRevision && candMtimeUS <= live.FileMtimeUS && cand.FileID.Size <= live.FileSize {
-		stale = true
-	}
-	if stale {
-		return liveFileReconcile{
-			sourceRevision:    live.SourceRevision,
-			sourceFingerprint: live.SourceFingerprint,
-			fileSize:          live.FileSize,
-			fileMtimeUS:       live.FileMtimeUS,
-			sourcePath:        live.SourcePath,
-			staleProbe:        true,
-		}
-	}
-
 	reconciled := cand
 	reconciled.SourceRevision = adapter.SessionSourceRevision(cand.FileID)
 	ReconcileSourceRevision(live, &reconciled)
 	return liveFileReconcile{
-		sourceRevision:    reconciled.SourceRevision,
-		sourceFingerprint: reconciled.Fingerprint,
-		fileSize:          reconciled.FileID.Size,
-		fileMtimeUS:       candMtimeUS,
-		sourcePath:        reconciled.RelPath,
-		revRotated:        reconciled.SourceRevision != live.SourceRevision,
+		sourceRevision: reconciled.SourceRevision, sourceFingerprint: reconciled.Fingerprint,
+		fileSize: reconciled.FileID.Size, fileMtimeUS: candMtimeUS, sourcePath: reconciled.RelPath,
+		revRotated: reconciled.SourceRevision != live.SourceRevision,
 	}
 }
 
@@ -220,52 +180,45 @@ func applyLiveFileReconcile(sess *store.Session, rec liveFileReconcile) {
 	sess.UpdatedAtUS = store.ComputeSessionUpdatedAtUS(sess.StartedAtUS, sess.EndedAtUS, sess.FileMtimeUS)
 }
 
-func checkLiveSessionRepoBlockTx(tx *store.Tx, live store.Session, liveMeta SessionMetadataBlob) (purged bool, blocked bool, err error) {
-	seen := make(map[string]struct{}, 1+len(liveMeta.RepositoryReadRestrictions))
-	checkID := func(id string) error {
+func checkLiveSessionRepoBlockTx(tx *store.Tx, live store.Session, liveMeta SessionMetadataBlob) (purged, blocked bool, err error) {
+	ids := make([]string, 0, 1+len(liveMeta.RepositoryReadRestrictions))
+	if live.ResolvedRepositoryID != nil && *live.ResolvedRepositoryID != "" {
+		ids = append(ids, *live.ResolvedRepositoryID)
+	}
+	ids = append(ids, liveMeta.RepositoryReadRestrictions...)
+
+	seen := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
 		if id == "" {
-			return nil
+			continue
 		}
 		if _, dup := seen[id]; dup {
-			return nil
+			continue
 		}
 		seen[id] = struct{}{}
-		isPurged, err := tx.IsRepositoryPurged(id)
-		if err != nil {
-			return err
+		if isPurged, err := tx.IsRepositoryPurged(id); err != nil {
+			return false, false, err
+		} else if isPurged {
+			return true, true, nil
 		}
-		if isPurged {
-			purged = true
-			blocked = true
-			return nil
-		}
-		repoRow, err := tx.GetRepository(id)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return nil
-			}
-			return err
-		}
-		if repoRow != nil && (repoRow.UserDisabled || repoRow.TrustRevoked) {
+		if repoRow, err := tx.GetRepository(id); err != nil && !errors.Is(err, store.ErrNotFound) {
+			return false, false, err
+		} else if repoRow != nil && (repoRow.UserDisabled || repoRow.TrustRevoked) {
 			blocked = true
 		}
+	}
+	return false, blocked, nil
+}
+
+func mapConfinedErr(err error) error {
+	switch {
+	case err == nil:
 		return nil
+	case errors.Is(err, security.ErrChanged):
+		return ErrChanged
+	case errors.Is(err, security.ErrDeadline), errors.Is(err, security.ErrLimitExceeded), errors.Is(err, context.DeadlineExceeded):
+		return ErrBudget
+	default:
+		return ErrUnavailable
 	}
-	if live.ResolvedRepositoryID != nil {
-		if err := checkID(*live.ResolvedRepositoryID); err != nil {
-			return false, false, err
-		}
-		if purged {
-			return true, true, nil
-		}
-	}
-	for _, id := range liveMeta.RepositoryReadRestrictions {
-		if err := checkID(id); err != nil {
-			return false, false, err
-		}
-		if purged {
-			return true, true, nil
-		}
-	}
-	return purged, blocked, nil
 }

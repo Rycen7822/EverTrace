@@ -3,8 +3,6 @@ package procedure_test
 import (
 	"context"
 	"encoding/json"
-	"os"
-	"path/filepath"
 	"sync"
 	"testing"
 
@@ -13,35 +11,16 @@ import (
 	"evertrace/edge/ipc"
 	"evertrace/memory/procedure"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 )
-
-func openTestStore(t *testing.T) *store.Store {
-	t.Helper()
-	dir := filepath.Join(t.TempDir(), "data")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.OpenWriter(dir)
-	if err != nil {
-		t.Fatalf("OpenWriter: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
-}
 
 func makeRev(scope model.Scope, title string, createdAtUS int64) model.ProcedureRevision {
 	draft := model.ProcedureDraft{
-		Scope:   scope,
-		Title:   title,
-		Summary: "Deterministic procedure summary for testing",
-		Kind:    model.ProcedureKindWorkflow,
+		Scope: scope, Title: title, Summary: "Deterministic procedure summary for testing", Kind: model.ProcedureKindWorkflow,
 		When: model.ProcedureWhen{
-			Goals:    codec.NonNilSlice[string]{"fix bug"},
-			Targets:  codec.NonNilSlice[string]{"memory/procedure"},
-			Signals:  codec.NonNilSlice[string]{"test failure"},
-			Stage:    "implement",
-			Requires: codec.NonNilSlice[string]{"go toolchain"},
-			Excludes: codec.NonNilSlice[string]{"dry-run only"},
+			Goals: codec.NonNilSlice[string]{"fix bug"}, Targets: codec.NonNilSlice[string]{"memory/procedure"},
+			Signals: codec.NonNilSlice[string]{"test failure"}, Stage: "implement",
+			Requires: codec.NonNilSlice[string]{"go toolchain"}, Excludes: codec.NonNilSlice[string]{"dry-run only"},
 		},
 		ConditionIRVersion: 1,
 		ApplicabilityExpr:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
@@ -49,13 +28,11 @@ func makeRev(scope model.Scope, title string, createdAtUS int64) model.Procedure
 		CompletionExpr:     model.ConstraintEq(model.FieldPhaseKind, model.TextValue(string(model.PhaseDeliver))),
 		Actions: model.ProcedureActions{
 			Stages:   codec.NonNilSlice[string]{"run first stage", "run second stage"},
-			Branches: codec.NonNilSlice[model.ProcedureBranch]{},
-			Avoid:    codec.NonNilSlice[string]{"skip verification"},
+			Branches: codec.NonNilSlice[model.ProcedureBranch]{}, Avoid: codec.NonNilSlice[string]{"skip verification"},
 		},
 		Done: model.ProcedureDone{
-			Success: codec.NonNilSlice[string]{"all tests pass"},
-			Abort:   codec.NonNilSlice[string]{"stop on corruption"},
-			Verify:  codec.NonNilSlice[string]{"go test -race"},
+			Success: codec.NonNilSlice[string]{"all tests pass"}, Abort: codec.NonNilSlice[string]{"stop on corruption"},
+			Verify: codec.NonNilSlice[string]{"go test -race"},
 		},
 		Pitfalls:            codec.NonNilSlice[string]{"do not skip verification"},
 		EvidenceRefs:        codec.NonNilSlice[string]{"sdig:019c0000-0000-7000-8000-000000000001"},
@@ -65,12 +42,8 @@ func makeRev(scope model.Scope, title string, createdAtUS int64) model.Procedure
 		draft.SupportRevisionRefs = codec.NonNilSlice[model.RevisionID]{model.NewRevisionID()}
 	}
 	return model.ProcedureRevision{
-		ProcedureID:        model.NewProcedureID(),
-		RevisionID:         model.NewRevisionID(),
-		RevisionGeneration: 1,
-		Draft:              draft,
-		SourceWatermark:    1,
-		CreatedAtUS:        createdAtUS,
+		ProcedureID: model.NewProcedureID(), RevisionID: model.NewRevisionID(),
+		RevisionGeneration: 1, Draft: draft, SourceWatermark: 1, CreatedAtUS: createdAtUS,
 	}
 }
 
@@ -82,29 +55,19 @@ func seedProcedure(t *testing.T, st *store.Store, rev model.ProcedureRevision, p
 	}
 	var repoID, wtID *string
 	if rev.Draft.Scope.RepositoryID != "" {
-		v := rev.Draft.Scope.RepositoryID.String()
-		repoID = &v
+		repoID = memtest.StrPtr(rev.Draft.Scope.RepositoryID.String())
 	}
 	if rev.Draft.Scope.WorktreeID != "" {
-		v := rev.Draft.Scope.WorktreeID.String()
-		wtID = &v
+		wtID = memtest.StrPtr(rev.Draft.Scope.WorktreeID.String())
 	}
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		return tx.UpsertProcedure(store.Procedure{
-			RevisionID:       rev.RevisionID.String(),
-			ProcedureID:      rev.ProcedureID.String(),
-			IsCurrent:        true,
-			ScopeKind:        string(rev.Draft.Scope.Kind),
-			RepositoryID:     repoID,
-			WorktreeID:       wtID,
-			PublicationState: string(pub),
-			SupportState:     support,
-			Title:            rev.Draft.Title,
-			Summary:          rev.Draft.Summary,
-			CreatedAtUS:      rev.CreatedAtUS,
-			OccurredAtUS:     rev.CreatedAtUS,
-			IngestedAtUS:     rev.CreatedAtUS,
-			PayloadJSON:      string(raw),
+			RevisionID: rev.RevisionID.String(), ProcedureID: rev.ProcedureID.String(), IsCurrent: true,
+			ScopeKind: string(rev.Draft.Scope.Kind), RepositoryID: repoID, WorktreeID: wtID,
+			PublicationState: string(pub), SupportState: support,
+			Title: rev.Draft.Title, Summary: rev.Draft.Summary,
+			CreatedAtUS: rev.CreatedAtUS, OccurredAtUS: rev.CreatedAtUS, IngestedAtUS: rev.CreatedAtUS,
+			PayloadJSON: string(raw),
 		})
 	}); err != nil {
 		t.Fatalf("seedProcedure: %v", err)
@@ -112,24 +75,12 @@ func seedProcedure(t *testing.T, st *store.Store, rev model.ProcedureRevision, p
 }
 
 func TestMatchUntrackedBridgeAndCompactCard(t *testing.T) {
-	repoID := model.NewRepositoryID()
-	otherRepo := model.NewRepositoryID()
+	ctx := context.Background()
+	st := memtest.OpenWriter(t, t.TempDir())
+	svc := procedure.NewService(st, procedure.WithIncludeProbationary(true))
+	repoID, otherRepo := model.NewRepositoryID(), model.NewRepositoryID()
 	scope := model.RepositoryScope(repoID)
-	ctx := procedure.RouteContext{
-		Intent:       procedure.IntentStageAssistance,
-		RepositoryID: &repoID,
-	}
 
-	histCtx := ctx
-	histCtx.Intent = procedure.IntentHistoryLookup
-	if got := procedure.MatchUntrackedCandidates(histCtx, []procedure.UntrackedCandidate{{
-		Revision: makeRev(scope, "ignored", 100), Publication: model.ProcedureActiveStable,
-	}}); len(got) != 0 {
-		t.Fatalf("history_lookup must bypass untracked matching, got %d", len(got))
-	}
-
-	validSup := procedure.GlobalSupportValid
-	invalidSup := procedure.GlobalSupportInvalidated
 	prob := makeRev(scope, "probationary", 100)
 	stable := makeRev(scope, "stable", 100)
 	globalOK := makeRev(model.GlobalScope(), "global valid", 100)
@@ -138,59 +89,62 @@ func TestMatchUntrackedBridgeAndCompactCard(t *testing.T) {
 	suspended := makeRev(scope, "suspended", 100)
 	avoidTrue := makeRev(scope, "avoided", 100)
 	avoidTrue.Draft.AvoidExpr = model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true))
-
-	got := procedure.MatchUntrackedCandidates(ctx, []procedure.UntrackedCandidate{
-		{Revision: prob, Publication: model.ProcedureActiveProbationary, LexicalRank: 0},
-		{Revision: stable, Publication: model.ProcedureActiveStable, LexicalRank: 2},
-		{Revision: globalOK, Publication: model.ProcedureActiveStable, GlobalSupport: &validSup, LexicalRank: 1},
-		{Revision: globalBad, Publication: model.ProcedureActiveStable, GlobalSupport: &invalidSup, LexicalRank: 0},
-		{Revision: wrongScope, Publication: model.ProcedureActiveStable, LexicalRank: 0},
-		{Revision: suspended, Publication: model.ProcedureSuspended, LexicalRank: 0},
-		{Revision: avoidTrue, Publication: model.ProcedureActiveStable, LexicalRank: 0},
-	})
-	if len(got) != procedure.MaxUntrackedDeliveries {
-		t.Fatalf("expected %d untracked matches, got %d", procedure.MaxUntrackedDeliveries, len(got))
-	}
-	if got[0].RevisionID != globalOK.RevisionID || got[1].RevisionID != stable.RevisionID {
-		t.Fatalf("unexpected ranking: got %s then %s", got[0].RevisionID, got[1].RevisionID)
-	}
-
 	stable.Draft.EvidenceRefs = codec.NonNilSlice[string]{"sdig:1", "obs:a"}
 	prob.Draft.EvidenceRefs = codec.NonNilSlice[string]{"sdig:1"}
-	authRevs := map[string]struct{}{
-		stable.RevisionID.String(): {},
-		prob.RevisionID.String():   {},
+
+	seedProcedure(t, st, prob, model.ProcedureActiveProbationary, nil)
+	seedProcedure(t, st, stable, model.ProcedureActiveStable, nil)
+	seedProcedure(t, st, globalOK, model.ProcedureActiveStable, memtest.StrPtr("valid"))
+	seedProcedure(t, st, globalBad, model.ProcedureActiveStable, memtest.StrPtr("invalidated"))
+	seedProcedure(t, st, wrongScope, model.ProcedureActiveStable, nil)
+	seedProcedure(t, st, suspended, model.ProcedureSuspended, nil)
+	seedProcedure(t, st, avoidTrue, model.ProcedureActiveStable, nil)
+
+	cands := []string{
+		prob.RevisionID.String(), globalOK.RevisionID.String(), stable.RevisionID.String(),
+		globalBad.RevisionID.String(), wrongScope.RevisionID.String(), suspended.RevisionID.String(), avoidTrue.RevisionID.String(),
 	}
+	if got, err := svc.MatchUntracked(ctx, procedure.UntrackedMatchRequest{
+		Context: procedure.RouteContext{Intent: procedure.IntentHistoryLookup, RepositoryID: &repoID}, CandidateRevisions: cands,
+	}); err != nil || len(got) != 0 {
+		t.Fatalf("history_lookup must bypass untracked matching, got (%d, %v)", len(got), err)
+	}
+
+	got, err := svc.MatchUntracked(ctx, procedure.UntrackedMatchRequest{
+		Context: procedure.RouteContext{Intent: procedure.IntentStageAssistance, RepositoryID: &repoID}, CandidateRevisions: cands,
+	})
+	if err != nil || len(got) != procedure.MaxUntrackedDeliveries ||
+		got[0].RevisionID != globalOK.RevisionID || got[1].RevisionID != stable.RevisionID {
+		t.Fatalf("MatchUntracked ranking mismatch: got=%+v err=%v", got, err)
+	}
+
+	authRevs := map[string]struct{}{stable.RevisionID.String(): {}, prob.RevisionID.String(): {}}
 	digestRefs := map[string]struct{}{"sdig:1": {}, "obs:a": {}}
-	bridged := procedure.BridgeFromDigests([]procedure.BridgeCandidate{
-		{Revision: prob, Publication: model.ProcedureActiveProbationary},
-		{Revision: stable, Publication: model.ProcedureActiveStable},
-	}, authRevs, digestRefs, 1)
-	if len(bridged) != 1 || bridged[0] != stable.RevisionID.String() {
-		t.Fatalf("BridgeFromDigests = %v, want [%s]", bridged, stable.RevisionID)
+	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		bridged, err := svc.BridgeFromDigestsTx(rx, authRevs, digestRefs, 1)
+		if err != nil || len(bridged) != 1 || bridged[0] != stable.RevisionID.String() {
+			t.Fatalf("BridgeFromDigestsTx = (%v, %v), want [%s]", bridged, err, stable.RevisionID)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	rawCard, _ := json.Marshal(map[string]any{
-		"title":         "t",
-		"description":   "d",
-		"kind":          "workflow",
-		"usage_tracked": false,
-		"actions":       map[string]any{"stages": []string{"step 1", "step 2", "step 3", "step 4"}},
-		"done":          map[string]any{"verify": []string{"go test ./..."}},
+		"title": "t", "description": "d", "kind": "workflow", "usage_tracked": false,
+		"actions": map[string]any{"stages": []string{"step 1", "step 2", "step 3", "step 4"}},
+		"done":    map[string]any{"verify": []string{"go test ./..."}},
 	})
 	txt := string(rawCard)
 	card := ipc.McpItem{Text: &txt}
-	if !procedure.CompactProcedureCard(&card) {
-		t.Fatal("expected CompactProcedureCard to shrink oversized card")
-	}
-	if procedure.CompactProcedureCard(&card) {
-		t.Fatal("second CompactProcedureCard call must return false")
+	if !procedure.CompactProcedureCard(&card) || procedure.CompactProcedureCard(&card) {
+		t.Fatal("CompactProcedureCard idempotency failed")
 	}
 }
 
 func TestServiceLiveConfigAndSearchDocSync(t *testing.T) {
 	ctx := context.Background()
-	st := openTestStore(t)
+	st := memtest.OpenWriter(t, t.TempDir())
 	repoID := model.NewRepositoryID()
 	scope := model.RepositoryScope(repoID)
 	svc := procedure.NewService(st, procedure.WithIncludeProbationary(true))
@@ -229,11 +183,7 @@ func TestServiceLiveConfigAndSearchDocSync(t *testing.T) {
 	wg.Wait()
 
 	rev2 := makeRev(scope, "revised skill", 2000)
-	rev2.ProcedureID = rev1.ProcedureID
-	parent := rev1.RevisionID
-	rev2.ParentRevisionID = &parent
-	rev2.RevisionGeneration = 2
-
+	rev2.ProcedureID, rev2.ParentRevisionID, rev2.RevisionGeneration = rev1.ProcedureID, &rev1.RevisionID, 2
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		if err := procedure.SyncProcedureSearchDocTx(tx, rev1, model.ProcedureActiveProbationary, true, 1000); err != nil {
 			return err
@@ -245,18 +195,12 @@ func TestServiceLiveConfigAndSearchDocSync(t *testing.T) {
 
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		d1, err := rx.GetSearchDoc(rev1.RevisionID.String())
-		if err != nil {
-			return err
-		}
-		if d1.Currentness == nil || *d1.Currentness != "historical" {
-			t.Fatalf("parent doc currentness = %v, want historical", d1.Currentness)
+		if err != nil || d1.Currentness == nil || *d1.Currentness != "historical" {
+			t.Fatalf("parent doc mismatch: %+v err=%v", d1, err)
 		}
 		d2, err := rx.GetSearchDoc(rev2.RevisionID.String())
-		if err != nil {
-			return err
-		}
-		if d2.Currentness == nil || *d2.Currentness != "current" || d2.Lifecycle == nil || *d2.Lifecycle != "terminal" {
-			t.Fatalf("child doc mismatch: currentness=%v lifecycle=%v", d2.Currentness, d2.Lifecycle)
+		if err != nil || d2.Currentness == nil || *d2.Currentness != "current" || d2.Lifecycle == nil || *d2.Lifecycle != "terminal" {
+			t.Fatalf("child doc mismatch: %+v err=%v", d2, err)
 		}
 		return nil
 	}); err != nil {

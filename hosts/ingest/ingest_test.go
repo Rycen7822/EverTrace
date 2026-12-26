@@ -111,8 +111,8 @@ func TestCommitExternalBatchZeroCASAndPrefixDigestChain(t *testing.T) {
 	if adv1.InsertedRecords != 1 || adv1.InsertedSearchDocs != 1 {
 		t.Fatalf("unexpected adv1 counts: %+v", adv1)
 	}
-	if adv1.Watermark.ConfirmedPrefixDigest == nil || len(*adv1.Watermark.ConfirmedPrefixDigest) != 64 {
-		t.Fatalf("expected 64-hex confirmed_prefix_digest, got %v", adv1.Watermark.ConfirmedPrefixDigest)
+	if adv1.LastSequence != int64(len(line1)+1) {
+		t.Fatalf("unexpected adv1 sequence: %d", adv1.LastSequence)
 	}
 
 	for _, forbidden := range []string{"cas", "spool"} {
@@ -156,19 +156,15 @@ func TestCommitExternalBatchZeroCASAndPrefixDigestChain(t *testing.T) {
 		t.Fatalf("unexpected last sequence: %d", adv2.LastSequence)
 	}
 
-	prot1 := security.Protect(line1, nil)
-	prot2 := security.Protect(line2, nil)
-	d1, err := ConfirmedPrefixDigest(batch1.SourceInstanceID, batch1.SourceRevision, 0, int64(len(line1)+1), nil, CasDigestForProtectedBytes(prot1.Protected))
-	if err != nil {
-		t.Fatalf("ConfirmedPrefixDigest 1: %v", err)
-	}
-	d2, err := ConfirmedPrefixDigest(batch1.SourceInstanceID, batch1.SourceRevision, int64(len(line1)+1), int64(len(line1)+1+len(line2)+1), &d1, CasDigestForProtectedBytes(prot2.Protected))
-	if err != nil {
-		t.Fatalf("ConfirmedPrefixDigest 2: %v", err)
-	}
-	if *adv1.Watermark.ConfirmedPrefixDigest != d1 || *adv2.Watermark.ConfirmedPrefixDigest != d2 {
-		t.Fatalf("prefix digest mismatch: got (%s, %s), want (%s, %s)",
-			*adv1.Watermark.ConfirmedPrefixDigest, *adv2.Watermark.ConfirmedPrefixDigest, d1, d2)
+	// Tampered replay must fail with ErrStoreCorrupt (cas_ref mismatch).
+	tampered := batch1
+	tampered.Records = []ExternalRecord{batch1.Records[0]}
+	tampered.Records[0].RawBytes = []byte(`{"type":"user_message","text":"tampered"}`)
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
+		_, err := svc.CommitExternalBatch(ctx, tx, tampered)
+		return err
+	}); !errors.Is(err, ErrStoreCorrupt) {
+		t.Fatalf("expected ErrStoreCorrupt on replay cas_ref mismatch, got %v", err)
 	}
 
 	if err := st.WithReadTx(ctx, func(rx *store.ReadTx) error {
@@ -232,11 +228,10 @@ func TestCommitExternalBatchZeroCASAndPrefixDigestChain(t *testing.T) {
 			},
 		},
 	}
-	err = st.WithWriteTx(ctx, func(tx *store.Tx) error {
+	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		_, err := svc.CommitExternalBatch(ctx, tx, gapBatch)
 		return err
-	})
-	if !errors.Is(err, ErrInvalidRecord) {
+	}); !errors.Is(err, ErrInvalidRecord) {
 		t.Fatalf("expected ErrInvalidRecord on non-contiguous gap, got %v", err)
 	}
 }
@@ -396,141 +391,42 @@ func TestPurgedRepositoryBlocksLateIngest(t *testing.T) {
 	}
 }
 
-func TestConfirmedPrefixStateCovers(t *testing.T) {
-	var nilState *ConfirmedPrefixState
+func TestWatermarkStateCoversAndFence(t *testing.T) {
+	var nilState *watermarkState
 	if nilState.Covers(0, 10) {
-		t.Fatalf("nil ConfirmedPrefixState must not cover any range")
+		t.Fatalf("nil watermarkState must not cover any range")
 	}
 
 	inst := "session-codex:covers-test"
 	rev := strings.Repeat("a", 64)
-	cas := CasDigestForProtectedBytes([]byte(`{"msg":"sample"}`))
+	fence := int64(100)
+	st, err := newWatermarkState(nil, inst, rev, nil, "append", &fence, 1)
+	if err != nil {
+		t.Fatalf("newWatermarkState: %v", err)
+	}
+	if _, err := st.Advance(100, 200); err != nil {
+		t.Fatalf("Advance [100,200): %v", err)
+	}
+	if !st.Covers(100, 200) || st.Covers(50, 150) || st.Covers(0, 50) || st.Covers(150, 201) || st.Covers(50, 50) || st.Covers(-1, 10) {
+		t.Fatalf("unexpected fenced Covers result")
+	}
+	if _, err := st.Advance(0, 100); err != nil {
+		t.Fatalf("Advance [0,100): %v", err)
+	}
+	if !st.Covers(0, 100) || st.Covers(99, 101) {
+		t.Fatalf("unexpected full-prefix Covers result")
+	}
 
-	t.Run("fenced stream rejects fence-straddling and invalid ranges", func(t *testing.T) {
-		fence := int64(100)
-		st, err := NewConfirmedPrefixState(nil, inst, rev, nil, "append", &fence, 1)
-		if err != nil {
-			t.Fatalf("NewConfirmedPrefixState: %v", err)
-		}
-		if _, err := st.Advance(100, 200, cas); err != nil {
-			t.Fatalf("Advance [100,200): %v", err)
-		}
-
-		cases := []struct {
-			name  string
-			start int64
-			end   int64
-			want  bool
-		}{
-			{"fence-straddling [50,150)", 50, 150, false},
-			{"fence-straddling [0,101)", 0, 101, false},
-			{"fence-straddling [99,101)", 99, 101, false},
-			{"unimported pre-fence [0,50)", 0, 50, false},
-			{"unimported pre-fence [0,100)", 0, 100, false},
-			{"covered post-fence [100,150)", 100, 150, true},
-			{"covered post-fence [100,200)", 100, 200, true},
-			{"covered post-fence [150,200)", 150, 200, true},
-			{"beyond localEnd [150,201)", 150, 201, false},
-			{"next contiguous [200,250)", 200, 250, false},
-			{"negative start [-10,50)", -10, 50, false},
-			{"zero-length [0,0)", 0, 0, false},
-			{"zero-length [50,50)", 50, 50, false},
-			{"zero-length [100,100)", 100, 100, false},
-			{"zero-length [150,150)", 150, 150, false},
-			{"inverted [150,50)", 150, 50, false},
-		}
-		for _, tc := range cases {
-			if got := st.Covers(tc.start, tc.end); got != tc.want {
-				t.Errorf("%s: Covers(%d,%d) = %v, want %v", tc.name, tc.start, tc.end, got, tc.want)
-			}
-		}
-
-		if _, err := st.Advance(0, 60, cas); err != nil {
-			t.Fatalf("Advance [0,60): %v", err)
-		}
-		partialCases := []struct {
-			start, end int64
-			want       bool
-		}{
-			{0, 60, true},
-			{20, 60, true},
-			{60, 100, false},
-			{50, 70, false},
-			{50, 150, false},
-			{100, 200, true},
-		}
-		for _, tc := range partialCases {
-			if got := st.Covers(tc.start, tc.end); got != tc.want {
-				t.Errorf("partial prefix Covers(%d,%d) = %v, want %v", tc.start, tc.end, got, tc.want)
-			}
-		}
-
-		if _, err := st.Advance(60, 100, cas); err != nil {
-			t.Fatalf("Advance [60,100): %v", err)
-		}
-		fullCases := []struct {
-			start, end int64
-			want       bool
-		}{
-			{0, 100, true},
-			{100, 200, true},
-			{50, 150, false},
-			{99, 101, false},
-		}
-		for _, tc := range fullCases {
-			if got := st.Covers(tc.start, tc.end); got != tc.want {
-				t.Errorf("full prefix Covers(%d,%d) = %v, want %v", tc.start, tc.end, got, tc.want)
-			}
-		}
-	})
-
-	t.Run("zero origin fence", func(t *testing.T) {
-		fence := int64(0)
-		st, err := NewConfirmedPrefixState(nil, inst, rev, nil, "append", &fence, 1)
-		if err != nil {
-			t.Fatalf("NewConfirmedPrefixState: %v", err)
-		}
-		if _, err := st.Advance(0, 50, cas); err != nil {
-			t.Fatalf("Advance [0,50): %v", err)
-		}
-		if !st.Covers(0, 50) {
-			t.Errorf("expected Covers(0,50) == true")
-		}
-		if st.Covers(0, 51) || st.Covers(0, 0) || st.Covers(-1, 10) {
-			t.Errorf("unexpected Covers == true on out-of-range/invalid bounds")
-		}
-	})
-
-	t.Run("unfenced stream", func(t *testing.T) {
-		st, err := NewConfirmedPrefixState(nil, inst, rev, nil, "append", nil, 1)
-		if err != nil {
-			t.Fatalf("NewConfirmedPrefixState: %v", err)
-		}
-		if st.Covers(0, 0) || st.Covers(0, 1) {
-			t.Errorf("fresh unfenced state must not cover any range")
-		}
-		if _, err := st.Advance(0, 100, cas); err != nil {
-			t.Fatalf("Advance [0,100): %v", err)
-		}
-		unfencedCases := []struct {
-			start, end int64
-			want       bool
-		}{
-			{0, 100, true},
-			{25, 75, true},
-			{50, 101, false},
-			{100, 120, false},
-			{-1, 10, false},
-			{0, 0, false},
-			{50, 50, false},
-			{80, 20, false},
-		}
-		for _, tc := range unfencedCases {
-			if got := st.Covers(tc.start, tc.end); got != tc.want {
-				t.Errorf("unfenced Covers(%d,%d) = %v, want %v", tc.start, tc.end, got, tc.want)
-			}
-		}
-	})
+	unfenced, err := newWatermarkState(nil, inst, rev, nil, "append", nil, 1)
+	if err != nil {
+		t.Fatalf("newWatermarkState unfenced: %v", err)
+	}
+	if _, err := unfenced.Advance(0, 100); err != nil {
+		t.Fatalf("Advance unfenced: %v", err)
+	}
+	if !unfenced.Covers(0, 100) || !unfenced.Covers(25, 75) || unfenced.Covers(50, 101) || unfenced.Covers(80, 20) {
+		t.Fatalf("unexpected unfenced Covers result")
+	}
 }
 
 func TestCommitExternalBatchFenceStraddlingRejectedAsInvalidRecord(t *testing.T) {

@@ -192,8 +192,6 @@ func TestSelectJobs_SynthesisRoundRobinAntiStarvationAndSerialBeforeParallel(t *
 		))
 	}
 	jobs = append(jobs,
-		makeQueuedJob(JobKindAssetExtraction, "ext:1", "rev:e1", 2, 10, 1, cfgHash, &m, ""),
-		makeQueuedJob(JobKindAssetExtraction, "ext:2", "rev:e2", 2, 11, 1, cfgHash, &m, ""),
 		makeQueuedJob(JobKindProcedureDistillation, "distill:1", "repo:1", 3, 12, 1, cfgHash, &m, ""),
 		makeQueuedJob(JobKindDeepDream, "dream:1", "repo:1", 4, 13, 1, cfgHash, &m, ""),
 		makeQueuedJob(JobKindSessionSegmentation, "seg:1", "sess:1", 8, 14, 1, cfgHash, &m, ""),
@@ -222,7 +220,6 @@ func TestSelectJobs_SynthesisRoundRobinAntiStarvationAndSerialBeforeParallel(t *
 
 	for _, k := range []string{
 		JobKindSemanticSynthesis,
-		JobKindAssetExtraction,
 		JobKindProcedureDistillation,
 		JobKindDeepDream,
 		JobKindSessionSegmentation,

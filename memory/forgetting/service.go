@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/storage/sqlite"
@@ -29,7 +32,6 @@ func WithClock(clock Clock) Option {
 type Engine struct {
 	store         *store.Store
 	clock         Clock
-	overlay       *VitalityOverlay
 	writeMu       sync.Mutex
 	maxWeakStreak uint8
 }
@@ -41,7 +43,6 @@ func New(st *store.Store, opts ...Option) (*Engine, error) {
 	e := &Engine{
 		store:         st,
 		clock:         time.Now,
-		overlay:       NewVitalityOverlay(),
 		maxWeakStreak: DefaultWeakRefreshMaxStreak,
 	}
 	for _, opt := range opts {
@@ -49,23 +50,10 @@ func New(st *store.Store, opts ...Option) (*Engine, error) {
 			opt(e)
 		}
 	}
-	if err := e.Sync(context.Background()); err != nil {
-		return nil, err
-	}
 	return e, nil
 }
 
-func (e *Engine) Overlay() *VitalityOverlay {
-	return e.overlay
-}
-
-func (e *Engine) OverlaySnapshot() Overlay {
-	return e.overlay.Snapshot()
-}
-
-func (e *Engine) NowUS() int64 {
-	return e.clock().UnixMicro()
-}
+func (e *Engine) NowUS() int64 { return e.clock().UnixMicro() }
 
 func (e *Engine) resolveNowUS(nowUS int64) int64 {
 	if nowUS > 0 {
@@ -74,21 +62,19 @@ func (e *Engine) resolveNowUS(nowUS int64) int64 {
 	return e.NowUS()
 }
 
-func (e *Engine) Sync(ctx context.Context) error {
-	e.writeMu.Lock()
-	defer e.writeMu.Unlock()
-	return e.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		return e.overlay.SyncFromReader(rx)
-	})
-}
-
-// SyncVitalityOverlay applies an already-committed memory_vitality row to the in-memory overlay
-// without opening a SQLite transaction, ignoring objects already tombstoned as forgotten.
-func (e *Engine) SyncVitalityOverlay(v store.MemoryVitality) {
-	if e == nil || e.overlay == nil || !validObjectKind(v.ObjectKind) || v.ObjectID == "" {
-		return
+func (e *Engine) LastSweepAtUS() int64 {
+	if e == nil || e.store == nil {
+		return 0
 	}
-	e.overlay.upsertEntry(v)
+	var ts int64
+	_ = e.store.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
+		v, err := loadLastVitalitySweepAt(rx.Conn())
+		if err == nil {
+			ts = v
+		}
+		return err
+	})
+	return ts
 }
 
 func (e *Engine) ShouldSweep(cfg config.DreamingConfig, nowUS int64) bool {
@@ -96,13 +82,74 @@ func (e *Engine) ShouldSweep(cfg config.DreamingConfig, nowUS int64) bool {
 		return false
 	}
 	at := e.resolveNowUS(nowUS)
-	intervalUS := durationToUS(cfg.ForgettingSweepInterval)
-	return satSubNonNegInt64(at, e.overlay.LastSweepAtUS()) >= intervalUS
+	return satSubNonNegInt64(at, e.LastSweepAtUS()) >= durationToUS(cfg.ForgettingSweepInterval)
+}
+
+func (e *Engine) DormantIDs(ctx context.Context) (map[string]struct{}, error) {
+	out := make(map[string]struct{})
+	if e == nil || e.store == nil {
+		return out, nil
+	}
+	err := e.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		return sqlite.ForEach(rx.Conn(), `
+			SELECT atom_id FROM atoms
+			WHERE is_current = 1 AND vitality_state = 'dormant' AND vitality_updated_at_us > 0
+			  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'atom' AND od.target_id = atoms.atom_id)
+			UNION ALL
+			SELECT procedure_id FROM procedures
+			WHERE is_current = 1 AND vitality_state = 'dormant' AND vitality_updated_at_us > 0
+			  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'procedure' AND od.target_id = procedures.procedure_id)
+		`, func(stmt *sqlite3.Stmt) error {
+			out[stmt.ColumnText(0)] = struct{}{}
+			return nil
+		})
+	})
+	return out, err
+}
+
+func (e *Engine) GetVitality(ctx context.Context, kind, id string) (store.MemoryVitality, bool, error) {
+	if e == nil || e.store == nil || !validObjectKind(kind) || id == "" {
+		return store.MemoryVitality{}, false, nil
+	}
+	var (
+		got store.MemoryVitality
+		ok  bool
+	)
+	err := e.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
+		del, err := store.IsObjectDeleted(rx, kind, id)
+		if err != nil || del {
+			return err
+		}
+		v, err := rx.GetMemoryVitality(kind, id)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		got, ok = *v, true
+		return nil
+	})
+	return got, ok, err
 }
 
 func (e *Engine) Sweep(ctx context.Context, cfg config.DreamingConfig) (SweepReport, error) {
 	return e.EvaluateAndApply(ctx, cfg, e.NowUS())
 }
+
+const (
+	governedAtomPredicate = `
+		is_current = 1 AND lifecycle_status = 'active' AND authority = 'agent_inferred'
+		AND scope_kind != 'global' AND kind IN ('fact', 'failure', 'claim', 'annotation')
+		AND NOT EXISTS (SELECT 1 FROM core_memberships cm WHERE cm.atom_revision_id = atoms.revision_id AND cm.is_current = 1 AND cm.active = 1)
+		AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'atom' AND od.target_id = atoms.atom_id)
+		AND (repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = atoms.repository_id))`
+
+	governedProcPredicate = `
+		is_current = 1 AND publication_state = 'active_probationary'
+		AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'procedure' AND od.target_id = procedures.procedure_id)
+		AND (repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = procedures.repository_id))`
+)
 
 func (e *Engine) EvaluateAndApply(ctx context.Context, cfg config.DreamingConfig, nowUS int64) (SweepReport, error) {
 	if !cfg.ForgettingEnabled {
@@ -112,128 +159,63 @@ func (e *Engine) EvaluateAndApply(ctx context.Context, cfg config.DreamingConfig
 
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
-
 	e.maxWeakStreak = cfg.ForgettingWeakRefreshMaxStreak
 
-	var (
-		report       SweepReport
-		newEntries   map[Key]store.MemoryVitality
-		newAudits    map[string]store.ProposalAudit
-		newDeletions []store.ObjectDeletion
-		newSupp      []string
-		newLastSweep int64
-	)
-
+	var report SweepReport
 	err := e.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		conn := tx.Conn()
-		snap, deletions, suppHashes, prevLastSweep, err := loadSnapshotInput(tx.ReadTx)
+
+		expiredCount, err := expireProposalsTx(tx, cfg, atUS)
 		if err != nil {
 			return err
 		}
 
-		plan := Evaluate(snap, cfg, atUS)
-
-		for _, exp := range plan.ProposalExpirations {
-			if err := tx.UpsertProposal(exp.Rejected); err != nil {
-				return err
-			}
-			auditUUID, err := uuid.NewV7()
-			if err != nil {
-				return err
-			}
-			auditPayload, err := json.Marshal(struct {
-				ProposalRevisionID string `json:"proposal_revision_id"`
-				Reason             string `json:"reason"`
-			}{
-				ProposalRevisionID: exp.Rejected.ProposalRevisionID,
-				Reason:             exp.Reason,
-			})
-			if err != nil {
-				return err
-			}
-			if _, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
-				AuditID:      "audit:" + auditUUID.String(),
-				RequestID:    "mechanical_forgetting:" + exp.Rejected.ProposalRevisionID,
-				Actor:        "mechanical_forgetting",
-				Action:       "reject",
-				TargetKind:   "proposal",
-				TargetID:     exp.Rejected.ProposalID,
-				OccurredAtUS: atUS,
-				PayloadJSON:  string(auditPayload),
-			}); err != nil {
-				return err
-			}
-		}
-
-		for _, v := range plan.VitalityUpdates {
-			if err := tx.UpsertMemoryVitality(v); err != nil {
-				return err
-			}
-		}
-		for _, key := range plan.VitalityPrune {
-			if err := deleteMemoryVitality(conn, key.ObjectKind, key.ObjectID); err != nil {
-				return err
-			}
-		}
-
-		for _, propID := range plan.ProposalAuditPrune {
-			if err := deleteProposalAudit(conn, propID); err != nil {
-				return err
-			}
-		}
-
-		prunedPairs, err := pruneNegativePairsNotIn(conn, plan.LiveNegativePairIDs)
+		updatedCount, err := evaluateGovernedVitalityTx(tx, cfg, atUS)
 		if err != nil {
 			return err
 		}
 
-		lastSweep := max(prevLastSweep, atUS)
-		if err := tx.UpdateLastVitalitySweepAt(lastSweep); err != nil {
+		prunedVitality, err := pruneNonGovernedVitalityTx(conn)
+		if err != nil {
 			return err
 		}
 
-		updatedEntries := make(map[Key]store.MemoryVitality, len(snap.ExistingVitality))
-		for k, v := range snap.ExistingVitality {
-			updatedEntries[k] = cloneVitality(v)
+		if err := sqlite.Exec(conn, `
+			UPDATE proposals SET
+				deep_dream_ignore_count = 0, recurrence_count = 0,
+				last_recurred_at_us = 0, audit_updated_at_us = 0
+			WHERE is_current = 1 AND audit_updated_at_us > 0
+			  AND status NOT IN ('pending', 'validating', 'deferred')
+		`); err != nil {
+			return err
 		}
-		for _, v := range plan.VitalityUpdates {
-			updatedEntries[Key{ObjectKind: v.ObjectKind, ObjectID: v.ObjectID}] = cloneVitality(v)
-		}
-		for _, k := range plan.VitalityPrune {
-			delete(updatedEntries, k)
+		prunedAudits := expiredCount + int(conn.Changes())
+
+		prunedPairs, err := pruneStaleNegativePairsTx(conn)
+		if err != nil {
+			return err
 		}
 
-		updatedAudits := make(map[string]store.ProposalAudit, len(snap.ExistingAudits))
-		for id, a := range snap.ExistingAudits {
-			updatedAudits[id] = a
+		prevLastSweep, err := loadLastVitalitySweepAt(conn)
+		if err != nil {
+			return err
 		}
-		for _, propID := range plan.ProposalAuditPrune {
-			delete(updatedAudits, propID)
-		}
-
-		var dormantTotal, fadingTotal int
-		for _, v := range updatedEntries {
-			switch v.State {
-			case StateDormant:
-				dormantTotal++
-			case StateFading:
-				fadingTotal++
-			}
+		if err := tx.UpdateLastVitalitySweepAt(max(prevLastSweep, atUS)); err != nil {
+			return err
 		}
 
-		newEntries = updatedEntries
-		newAudits = updatedAudits
-		newDeletions = deletions
-		newSupp = suppHashes
-		newLastSweep = lastSweep
+		dormantTotal, fadingTotal, err := countVitalityStatesTx(conn)
+		if err != nil {
+			return err
+		}
 
 		report = SweepReport{
-			ExpiredProposals:    len(plan.ProposalExpirations),
-			PrunedAudits:        len(plan.ProposalAuditPrune),
+			ExpiredProposals:    expiredCount,
+			PrunedAudits:        prunedAudits,
 			PrunedNegativePairs: prunedPairs,
 			Sweep: SweepStats{
-				Updated:      len(plan.VitalityUpdates),
-				Pruned:       len(plan.VitalityPrune),
+				Updated:      updatedCount,
+				Pruned:       prunedVitality,
 				DormantTotal: dormantTotal,
 				FadingTotal:  fadingTotal,
 			},
@@ -243,37 +225,379 @@ func (e *Engine) EvaluateAndApply(ctx context.Context, cfg config.DreamingConfig
 	if err != nil {
 		return SweepReport{}, err
 	}
-
-	e.overlay.mu.Lock()
-	e.overlay.replaceLocked(newEntries, newAudits, newDeletions, newSupp, newLastSweep)
-	e.overlay.mu.Unlock()
 	return report, nil
+}
+
+func expireProposalsTx(tx *store.Tx, cfg config.DreamingConfig, atUS int64) (int, error) {
+	conn := tx.Conn()
+	deferredTS := make(map[string][]int64)
+	if err := sqlite.ForEach(conn,
+		`SELECT proposal_id, created_at_us FROM proposals WHERE status = 'deferred'`,
+		func(stmt *sqlite3.Stmt) error {
+			pid := stmt.ColumnText(0)
+			deferredTS[pid] = append(deferredTS[pid], stmt.ColumnInt64(1))
+			return nil
+		}); err != nil {
+		return 0, err
+	}
+
+	type propCand struct {
+		prop           store.Proposal
+		ignoreCount    int64
+		lastRecurredUS int64
+	}
+	cands, err := sqlite.QueryAll(conn, `
+		SELECT proposal_revision_id, proposal_id, is_current, target_kind, target_id,
+		       base_revision_id, operation, status, created_by, acceptance_authority,
+		       review_reason, scope_kind, repository_id, worktree_id, task_id,
+		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json,
+		       deep_dream_ignore_count, last_recurred_at_us
+		FROM proposals
+		WHERE is_current = 1 AND created_by = 'agent' AND status IN ('pending', 'deferred')
+		  AND (repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = proposals.repository_id))
+		ORDER BY proposal_id ASC
+	`, func(stmt *sqlite3.Stmt) (propCand, error) {
+		return propCand{
+			prop: store.Proposal{
+				ProposalRevisionID:  stmt.ColumnText(0),
+				ProposalID:          stmt.ColumnText(1),
+				IsCurrent:           sqlite.ScanBool(stmt, 2),
+				TargetKind:          stmt.ColumnText(3),
+				TargetID:            sqlite.ScanNullText(stmt, 4),
+				BaseRevisionID:      sqlite.ScanNullText(stmt, 5),
+				Operation:           stmt.ColumnText(6),
+				Status:              stmt.ColumnText(7),
+				CreatedBy:           stmt.ColumnText(8),
+				AcceptanceAuthority: sqlite.ScanNullText(stmt, 9),
+				ReviewReason:        sqlite.ScanNullText(stmt, 10),
+				ScopeKind:           sqlite.ScanNullText(stmt, 11),
+				RepositoryID:        sqlite.ScanNullText(stmt, 12),
+				WorktreeID:          sqlite.ScanNullText(stmt, 13),
+				TaskID:              sqlite.ScanNullText(stmt, 14),
+				CreatedAtUS:         stmt.ColumnInt64(15),
+				OccurredAtUS:        stmt.ColumnInt64(16),
+				IngestedAtUS:        stmt.ColumnInt64(17),
+				UpdatedSeq:          stmt.ColumnInt64(18),
+				PayloadJSON:         stmt.ColumnText(19),
+			},
+			ignoreCount:    stmt.ColumnInt64(20),
+			lastRecurredUS: stmt.ColumnInt64(21),
+		}, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	maxDefers := int64(cfg.ForgettingProposalMaxDefers)
+	expireAfterUS := durationToUS(cfg.ForgettingProposalExpireAfter)
+	expired := 0
+
+	for _, c := range cands {
+		if expired >= MaxProposalExpirationsPerSweep {
+			break
+		}
+		if isExplicitAgentAdd(c.prop) {
+			continue
+		}
+		var deferredTimes int64
+		for _, ts := range deferredTS[c.prop.ProposalID] {
+			if ts > c.lastRecurredUS {
+				deferredTimes++
+			}
+		}
+		ageUS := satSubNonNegInt64(atUS, max(c.prop.CreatedAtUS, c.lastRecurredUS))
+		var reason string
+		if deferredTimes >= maxDefers || c.ignoreCount >= maxDefers {
+			reason = model.MechanicalForgettingDeferredLimitReason
+		} else if ageUS >= expireAfterUS {
+			reason = model.MechanicalForgettingExpiredReason
+		}
+		if reason == "" {
+			continue
+		}
+		closed, ok := buildMechanicalRejectSuccessor(c.prop, reason, atUS)
+		if !ok {
+			continue
+		}
+		if err := tx.UpsertProposal(closed); err != nil {
+			return expired, err
+		}
+		if err := sqlite.Exec(conn, `
+			UPDATE proposals SET deep_dream_ignore_count = 0, recurrence_count = 0,
+				last_recurred_at_us = 0, audit_updated_at_us = 0
+			WHERE proposal_id = ?`, closed.ProposalID); err != nil {
+			return expired, err
+		}
+		auditUUID, err := uuid.NewV7()
+		if err != nil {
+			return expired, err
+		}
+		auditPayload, err := json.Marshal(struct {
+			ProposalRevisionID string `json:"proposal_revision_id"`
+			Reason             string `json:"reason"`
+		}{ProposalRevisionID: closed.ProposalRevisionID, Reason: reason})
+		if err != nil {
+			return expired, err
+		}
+		if _, err := tx.InsertGovernanceAuditEvent(store.GovernanceAuditEvent{
+			AuditID:      "audit:" + auditUUID.String(),
+			RequestID:    "mechanical_forgetting:" + closed.ProposalRevisionID,
+			Actor:        "mechanical_forgetting",
+			Action:       "reject",
+			TargetKind:   "proposal",
+			TargetID:     closed.ProposalID,
+			OccurredAtUS: atUS,
+			PayloadJSON:  string(auditPayload),
+		}); err != nil {
+			return expired, err
+		}
+		expired++
+	}
+	return expired, nil
+}
+
+func evaluateGovernedVitalityTx(tx *store.Tx, cfg config.DreamingConfig, atUS int64) (int, error) {
+	conn := tx.Conn()
+	terminalTasks, err := loadTerminalTaskClosedAt(conn)
+	if err != nil {
+		return 0, err
+	}
+	closedWorktrees, err := loadClosedWorktreeTimestamps(conn)
+	if err != nil {
+		return 0, err
+	}
+
+	ephemeralDormantUS := durationToUS(cfg.ForgettingEphemeralDormantAfter)
+	fadeAfterUS := durationToUS(cfg.ForgettingAtomFadeAfter)
+	atomDormantUS := durationToUS(cfg.ForgettingAtomDormantAfter)
+	extendedDormantUS := durationToUS(cfg.ForgettingAtomExtendedDormantAfter)
+	probDormantUS := durationToUS(cfg.ForgettingProbationaryDormantAfter)
+	weakBonusUS := durationToUS(cfg.ForgettingWeakRefreshBonus)
+	maxStreak := int64(cfg.ForgettingWeakRefreshMaxStreak)
+	maxPenaltyPct := cfg.ForgettingFadeMaxPenaltyPct
+	minPenaltyBps := minPenaltyBpsForPct(maxPenaltyPct)
+
+	type atomRow struct {
+		scopeKind   string
+		taskID      *string
+		worktreeID  *string
+		createdAtUS int64
+		vit         store.MemoryVitality
+	}
+	atoms, err := sqlite.QueryAll(conn, `
+		SELECT 'atom', atom_id, vitality_state, last_strong_use_at_us, strong_use_count,
+		       last_weak_hit_at_us, weak_streak, last_corroborated_at_us, manual_wake_at_us,
+		       dormant_at_us, dormant_reason, fade_multiplier_bps, vitality_updated_at_us,
+		       scope_kind, task_id, worktree_id, created_at_us
+		FROM atoms
+		WHERE `+governedAtomPredicate+`
+		ORDER BY atom_id ASC
+	`, func(stmt *sqlite3.Stmt) (atomRow, error) {
+		return atomRow{
+			vit:         store.ScanMemoryVitality(stmt),
+			scopeKind:   stmt.ColumnText(13),
+			taskID:      sqlite.ScanNullText(stmt, 14),
+			worktreeID:  sqlite.ScanNullText(stmt, 15),
+			createdAtUS: stmt.ColumnInt64(16),
+		}, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	var updates []store.MemoryVitality
+	for _, row := range atoms {
+		hasPrev := row.vit.UpdatedAtUS > 0
+		base := row.vit
+		if !hasPrev {
+			base = freshActiveVitality(ObjectKindAtom, row.vit.ObjectID, atUS)
+		}
+		var (
+			closedAt       int64
+			hasClosedScope bool
+		)
+		switch row.scopeKind {
+		case string(model.ScopeTask):
+			if row.taskID != nil {
+				closedAt, hasClosedScope = terminalTasks[*row.taskID]
+			}
+		case string(model.ScopeWorktree):
+			if row.worktreeID != nil {
+				closedAt, hasClosedScope = closedWorktrees[*row.worktreeID]
+			}
+		}
+
+		var next store.MemoryVitality
+		if hasClosedScope {
+			anchor := max(row.createdAtUS, closedAt, base.LastStrongUseAtUS, base.LastCorroboratedAtUS, base.ManualWakeAtUS)
+			if satSubNonNegInt64(atUS, anchor) >= ephemeralDormantUS {
+				next = transitionEntry(base, StateDormant, minPenaltyBps, ReasonScopeClosed, atUS)
+			} else {
+				next = transitionEntry(base, StateActive, FullFadeBps, "", atUS)
+			}
+		} else {
+			effectiveIdle := computeEffectiveIdle(atUS, row.createdAtUS, base, maxStreak, weakBonusUS)
+			dormantThreshold := atomDormantUS
+			if base.StrongUseCount >= int64(cfg.ForgettingAtomExtensionMinStrongUses) {
+				dormantThreshold = extendedDormantUS
+			}
+			next = evaluateIdleTransition(base, effectiveIdle, fadeAfterUS, dormantThreshold, maxPenaltyPct, minPenaltyBps, ReasonIdleExpired, atUS)
+		}
+		if shouldPersistVitality(hasPrev, row.vit, next) {
+			updates = append(updates, next)
+		}
+	}
+
+	type procRow struct {
+		createdAtUS int64
+		vit         store.MemoryVitality
+	}
+	procs, err := sqlite.QueryAll(conn, `
+		SELECT 'procedure', procedure_id, vitality_state, last_strong_use_at_us, strong_use_count,
+		       last_weak_hit_at_us, weak_streak, last_corroborated_at_us, manual_wake_at_us,
+		       dormant_at_us, dormant_reason, fade_multiplier_bps, vitality_updated_at_us,
+		       created_at_us
+		FROM procedures
+		WHERE `+governedProcPredicate+`
+		ORDER BY procedure_id ASC
+	`, func(stmt *sqlite3.Stmt) (procRow, error) {
+		return procRow{vit: store.ScanMemoryVitality(stmt), createdAtUS: stmt.ColumnInt64(13)}, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	for _, row := range procs {
+		hasPrev := row.vit.UpdatedAtUS > 0
+		base := row.vit
+		if !hasPrev {
+			base = freshActiveVitality(ObjectKindProcedure, row.vit.ObjectID, atUS)
+		}
+		effectiveIdle := computeEffectiveIdle(atUS, row.createdAtUS, base, maxStreak, weakBonusUS)
+		next := evaluateIdleTransition(base, effectiveIdle, fadeAfterUS, probDormantUS, maxPenaltyPct, minPenaltyBps, ReasonProbationaryIdle, atUS)
+		if shouldPersistVitality(hasPrev, row.vit, next) {
+			updates = append(updates, next)
+		}
+	}
+
+	for _, v := range updates {
+		if err := tx.UpsertMemoryVitality(v); err != nil {
+			return 0, err
+		}
+	}
+	return len(updates), nil
+}
+
+func computeEffectiveIdle(atUS, createdAtUS int64, base store.MemoryVitality, maxStreak, weakBonusUS int64) int64 {
+	anchor := max(createdAtUS, base.LastStrongUseAtUS, base.LastCorroboratedAtUS, base.ManualWakeAtUS)
+	var weakCredit int64
+	if base.State != StateDormant && maxStreak > 0 && base.WeakStreak > 0 {
+		weakCredit = satMulInt64(min(base.WeakStreak, maxStreak), weakBonusUS)
+	}
+	return satSubNonNegInt64(satSubNonNegInt64(atUS, anchor), weakCredit)
+}
+
+func evaluateIdleTransition(
+	base store.MemoryVitality,
+	effectiveIdle, fadeAfterUS, dormantThreshold int64,
+	maxPenaltyPct uint8,
+	minPenaltyBps uint16,
+	dormantReason string,
+	atUS int64,
+) store.MemoryVitality {
+	if effectiveIdle >= dormantThreshold {
+		return transitionEntry(base, StateDormant, minPenaltyBps, dormantReason, atUS)
+	}
+	if effectiveIdle >= fadeAfterUS {
+		bps := max(ComputeFadeBps(effectiveIdle, fadeAfterUS, dormantThreshold, maxPenaltyPct), minPenaltyBps)
+		return transitionEntry(base, StateFading, bps, "", atUS)
+	}
+	return transitionEntry(base, StateActive, FullFadeBps, "", atUS)
+}
+
+func pruneNonGovernedVitalityTx(conn *sqlite3.Conn) (int, error) {
+	const resetCols = `
+		vitality_state = 'active', last_strong_use_at_us = 0, strong_use_count = 0,
+		last_weak_hit_at_us = 0, weak_streak = 0, last_corroborated_at_us = 0,
+		manual_wake_at_us = 0, dormant_at_us = NULL, dormant_reason = NULL,
+		fade_multiplier_bps = 10000, vitality_updated_at_us = 0`
+	if err := sqlite.Exec(conn, `
+		UPDATE atoms SET `+resetCols+`
+		WHERE is_current = 1 AND vitality_updated_at_us > 0 AND NOT (`+governedAtomPredicate+`)
+	`); err != nil {
+		return 0, err
+	}
+	pruned := int(conn.Changes())
+	if err := sqlite.Exec(conn, `
+		UPDATE procedures SET `+resetCols+`
+		WHERE is_current = 1 AND vitality_updated_at_us > 0 AND NOT (`+governedProcPredicate+`)
+	`); err != nil {
+		return pruned, err
+	}
+	return pruned + int(conn.Changes()), nil
+}
+
+func pruneStaleNegativePairsTx(conn *sqlite3.Conn) (int, error) {
+	const liveIDsSQL = `
+		SELECT proposal_id FROM proposals
+		WHERE is_current = 1 AND status IN ('pending', 'validating', 'deferred')
+		  AND (repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = proposals.repository_id))
+		UNION
+		SELECT atom_id FROM atoms
+		WHERE is_current = 1 AND lifecycle_status = 'active'
+		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'atom' AND od.target_id = atoms.atom_id)
+		  AND (repository_id IS NULL OR NOT EXISTS (SELECT 1 FROM scope_purges sp WHERE sp.repository_id = atoms.repository_id))
+		UNION
+		SELECT procedure_id FROM procedures
+		WHERE is_current = 1 AND publication_state IN ('active_probationary', 'active_stable')
+		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'procedure' AND od.target_id = procedures.procedure_id)
+	`
+	if err := sqlite.Exec(conn, `
+		WITH live(id) AS (`+liveIDsSQL+`)
+		DELETE FROM deep_dream_negative_pairs
+		WHERE left_id NOT IN (SELECT id FROM live) OR right_id NOT IN (SELECT id FROM live)
+	`); err != nil {
+		return 0, err
+	}
+	return int(conn.Changes()), nil
+}
+
+func countVitalityStatesTx(conn *sqlite3.Conn) (dormant, fading int, err error) {
+	err = sqlite.ForEach(conn, `
+		SELECT vitality_state FROM atoms WHERE is_current = 1 AND vitality_updated_at_us > 0 AND vitality_state IN ('dormant', 'fading')
+		UNION ALL
+		SELECT vitality_state FROM procedures WHERE is_current = 1 AND vitality_updated_at_us > 0 AND vitality_state IN ('dormant', 'fading')
+	`, func(stmt *sqlite3.Stmt) error {
+		switch stmt.ColumnText(0) {
+		case StateDormant:
+			dormant++
+		case StateFading:
+			fading++
+		}
+		return nil
+	})
+	return dormant, fading, err
 }
 
 var errNoVitalityMutation = errors.New("forgetting: no vitality mutation")
 
 func verifyLiveObject(ctx context.Context, rx *store.ReadTx, kind, id string) error {
 	var (
-		repoID *string
-		wtID   *string
-		taskID *string
-		err    error
+		repoID, wtID, taskID *string
+		err                  error
 	)
 	switch kind {
 	case ObjectKindAtom:
 		if atom, e := rx.GetCurrentAtom(id); e != nil {
 			err = e
 		} else {
-			repoID = atom.RepositoryID
-			wtID = atom.WorktreeID
-			taskID = atom.TaskID
+			repoID, wtID, taskID = atom.RepositoryID, atom.WorktreeID, atom.TaskID
 		}
 	case ObjectKindProcedure:
 		if proc, e := rx.GetCurrentProcedure(id); e != nil {
 			err = e
 		} else {
-			repoID = proc.RepositoryID
-			wtID = proc.WorktreeID
+			repoID, wtID = proc.RepositoryID, proc.WorktreeID
 		}
 	}
 	if errors.Is(err, store.ErrNotFound) {
@@ -283,11 +607,10 @@ func verifyLiveObject(ctx context.Context, rx *store.ReadTx, kind, id string) er
 		return err
 	}
 	if repoID != nil && *repoID != "" {
-		purged, pErr := rx.IsRepositoryPurged(*repoID)
-		if pErr != nil {
-			return pErr
-		}
-		if purged {
+		if purged, pErr := rx.IsRepositoryPurged(*repoID); pErr != nil || purged {
+			if pErr != nil {
+				return pErr
+			}
 			return ErrMemoryForgotten
 		}
 	}
@@ -297,21 +620,19 @@ func verifyLiveObject(ctx context.Context, rx *store.ReadTx, kind, id string) er
 			return wErr
 		}
 		for _, rid := range byWt[*wtID] {
-			purged, pErr := rx.IsRepositoryPurged(rid)
-			if pErr != nil {
-				return pErr
-			}
-			if purged {
+			if purged, pErr := rx.IsRepositoryPurged(rid); pErr != nil || purged {
+				if pErr != nil {
+					return pErr
+				}
 				return ErrMemoryForgotten
 			}
 		}
 	}
 	if taskID != nil && *taskID != "" {
-		purged, tErr := rx.IsTaskPurged(*taskID)
-		if tErr != nil {
-			return tErr
-		}
-		if purged {
+		if purged, tErr := rx.IsTaskPurged(*taskID); tErr != nil || purged {
+			if tErr != nil {
+				return tErr
+			}
 			return ErrMemoryForgotten
 		}
 	}
@@ -339,13 +660,9 @@ func (e *Engine) RecordWeakHitsWithCap(ctx context.Context, kind string, ids []s
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
 
-	var (
-		updated   []store.MemoryVitality
-		forgotten []string
-		missing   []string
-	)
 	err := e.store.WithWriteTx(ctx, func(tx *store.Tx) error {
 		seen := make(map[string]struct{}, len(ids))
+		updated := 0
 		for _, id := range ids {
 			if id == "" {
 				continue
@@ -360,23 +677,14 @@ func (e *Engine) RecordWeakHitsWithCap(ctx context.Context, kind string, ids []s
 				return err
 			}
 			if isForgotten {
-				forgotten = append(forgotten, id)
 				continue
 			}
-
 			if err := verifyLiveObject(ctx, tx.ReadTx, kind, id); err != nil {
-				switch {
-				case errors.Is(err, ErrMemoryForgotten):
-					forgotten = append(forgotten, id)
+				if errors.Is(err, ErrMemoryForgotten) || errors.Is(err, ErrMemoryNotFound) {
 					continue
-				case errors.Is(err, ErrMemoryNotFound):
-					missing = append(missing, id)
-					continue
-				default:
-					return err
 				}
+				return err
 			}
-
 			cur, err := loadOrFreshVitality(tx, kind, id, atUS)
 			if err != nil {
 				return err
@@ -392,30 +700,79 @@ func (e *Engine) RecordWeakHitsWithCap(ctx context.Context, kind string, ids []s
 			if err := tx.UpsertMemoryVitality(*cur); err != nil {
 				return err
 			}
-			updated = append(updated, cloneVitality(*cur))
+			updated++
 		}
-		if len(updated) == 0 {
+		if updated == 0 {
 			return errNoVitalityMutation
 		}
 		return nil
 	})
 	if errors.Is(err, errNoVitalityMutation) {
-		err = nil
+		return nil
 	}
-	if err != nil {
-		return err
-	}
+	return err
+}
 
-	if len(forgotten) > 0 || len(missing) > 0 {
-		e.overlay.mu.Lock()
-		for _, id := range forgotten {
-			e.overlay.markForgottenLocked(kind, id, nil, nil)
-		}
-		e.overlay.deleteEntriesLocked(kind, missing)
-		e.overlay.mu.Unlock()
+func (e *Engine) mutateVitality(
+	ctx context.Context,
+	kind, id string,
+	nowUS int64,
+	apply func(cur *store.MemoryVitality, atUS int64) bool,
+) error {
+	if !validObjectKind(kind) {
+		return fmt.Errorf("%w: %q", ErrInvalidObjectKind, kind)
 	}
-	e.overlay.upsertEntries(updated)
-	return nil
+	if id == "" {
+		return fmt.Errorf("%w: empty object_id", store.ErrInvalidInput)
+	}
+	atUS := e.resolveNowUS(nowUS)
+
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
+
+	err := e.store.WithWriteTx(ctx, func(tx *store.Tx) error {
+		del, err := store.IsObjectDeleted(tx, kind, id)
+		if err != nil {
+			return err
+		}
+		if del {
+			return ErrMemoryForgotten
+		}
+		if err := verifyLiveObject(ctx, tx.ReadTx, kind, id); err != nil {
+			return err
+		}
+		cur, err := loadOrFreshVitality(tx, kind, id, atUS)
+		if err != nil {
+			return err
+		}
+		if !apply(cur, atUS) {
+			return errNoVitalityMutation
+		}
+		return tx.UpsertMemoryVitality(*cur)
+	})
+	if errors.Is(err, errNoVitalityMutation) {
+		return nil
+	}
+	return err
+}
+
+func (e *Engine) RecordStrongUse(ctx context.Context, kind, id string, wakeDormant bool, nowUS int64) error {
+	return e.mutateVitality(ctx, kind, id, nowUS, func(cur *store.MemoryVitality, atUS int64) bool {
+		if cur.State == StateDormant && !wakeDormant {
+			return false
+		}
+		activateVitality(cur, atUS)
+		cur.LastStrongUseAtUS = max(cur.LastStrongUseAtUS, atUS)
+		return true
+	})
+}
+
+func (e *Engine) RecordCorroboration(ctx context.Context, kind, id string, nowUS int64) error {
+	return e.mutateVitality(ctx, kind, id, nowUS, func(cur *store.MemoryVitality, atUS int64) bool {
+		activateVitality(cur, atUS)
+		cur.LastCorroboratedAtUS = max(cur.LastCorroboratedAtUS, atUS)
+		return true
+	})
 }
 
 func loadOrFreshVitality(tx *store.Tx, kind, id string, atUS int64) (*store.MemoryVitality, error) {
@@ -440,391 +797,161 @@ func activateVitality(cur *store.MemoryVitality, atUS int64) {
 	cur.UpdatedAtUS = max(cur.UpdatedAtUS, atUS)
 }
 
-func (e *Engine) mutateVitality(
-	ctx context.Context,
-	kind, id string,
-	nowUS int64,
-	apply func(cur *store.MemoryVitality, atUS int64) bool,
-) error {
-	if !validObjectKind(kind) {
-		return fmt.Errorf("%w: %q", ErrInvalidObjectKind, kind)
+func freshActiveVitality(kind, objectID string, nowUS int64) store.MemoryVitality {
+	return store.MemoryVitality{
+		ObjectKind: kind, ObjectID: objectID, State: StateActive,
+		FadeMultiplierBPS: int64(FullFadeBps), UpdatedAtUS: nowUS,
 	}
-	if id == "" {
-		return fmt.Errorf("%w: empty object_id", store.ErrInvalidInput)
-	}
-	atUS := e.resolveNowUS(nowUS)
-
-	e.writeMu.Lock()
-	defer e.writeMu.Unlock()
-
-	var updated *store.MemoryVitality
-	err := e.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		del, err := store.IsObjectDeleted(tx, kind, id)
-		if err != nil {
-			return err
-		}
-		if del {
-			return ErrMemoryForgotten
-		}
-		if err := verifyLiveObject(ctx, tx.ReadTx, kind, id); err != nil {
-			return err
-		}
-		cur, err := loadOrFreshVitality(tx, kind, id, atUS)
-		if err != nil {
-			return err
-		}
-		if !apply(cur, atUS) {
-			return errNoVitalityMutation
-		}
-		if err := tx.UpsertMemoryVitality(*cur); err != nil {
-			return err
-		}
-		c := cloneVitality(*cur)
-		updated = &c
-		return nil
-	})
-	if errors.Is(err, errNoVitalityMutation) {
-		return nil
-	}
-	if errors.Is(err, ErrMemoryForgotten) {
-		e.overlay.MarkForgotten(kind, id, nil, nil)
-		return ErrMemoryForgotten
-	}
-	if errors.Is(err, ErrMemoryNotFound) {
-		e.overlay.deleteEntry(kind, id)
-		return ErrMemoryNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if updated != nil {
-		e.overlay.upsertEntry(*updated)
-	}
-	return nil
 }
 
-// RecordStrongUse returns ErrMemoryForgotten if forgotten or repo-purged, ErrMemoryNotFound if absent,
-// and leaves dormant state unchanged when wakeDormant is false.
-func (e *Engine) RecordStrongUse(ctx context.Context, kind, id string, wakeDormant bool, nowUS int64) error {
-	return e.mutateVitality(ctx, kind, id, nowUS, func(cur *store.MemoryVitality, atUS int64) bool {
-		if cur.State == StateDormant && !wakeDormant {
-			return false
+func transitionEntry(entry store.MemoryVitality, state string, fadeBps uint16, dormantReason string, nowUS int64) store.MemoryVitality {
+	out := entry
+	if entry.DormantAtUS != nil {
+		d := *entry.DormantAtUS
+		out.DormantAtUS = &d
+	}
+	if entry.DormantReason != nil {
+		r := *entry.DormantReason
+		out.DormantReason = &r
+	}
+	if state == StateDormant {
+		if out.State != StateDormant {
+			ts := nowUS
+			out.DormantAtUS = &ts
 		}
-		activateVitality(cur, atUS)
-		cur.LastStrongUseAtUS = max(cur.LastStrongUseAtUS, atUS)
-		return true
-	})
-}
-
-// RecordCorroboration wakes dormant objects; returns ErrMemoryForgotten if forgotten or repo-purged
-// and ErrMemoryNotFound if absent.
-func (e *Engine) RecordCorroboration(ctx context.Context, kind, id string, nowUS int64) error {
-	return e.mutateVitality(ctx, kind, id, nowUS, func(cur *store.MemoryVitality, atUS int64) bool {
-		activateVitality(cur, atUS)
-		cur.LastCorroboratedAtUS = max(cur.LastCorroboratedAtUS, atUS)
-		return true
-	})
-}
-
-func loadSnapshotInput(rx *store.ReadTx) (SnapshotInput, []store.ObjectDeletion, []string, int64, error) {
-	conn := rx.Conn()
-	proposals, err := loadCurrentProposals(conn)
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	deferredTS, err := loadDeferredProposalTimestamps(conn)
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	atoms, err := loadCurrentAtoms(conn)
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	activeCoreAtoms := make(map[string]struct{})
-	if err := sqlite.ForEach(conn, `
-		SELECT DISTINCT a.atom_id
-		FROM core_memberships cm
-		JOIN atoms a ON a.revision_id = cm.atom_revision_id AND a.is_current = 1
-		WHERE cm.is_current = 1 AND cm.active = 1
-	`, func(stmt *sqlite3.Stmt) error {
-		activeCoreAtoms[stmt.ColumnText(0)] = struct{}{}
-		return nil
-	}); err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	terminalTasks, err := loadTerminalTaskClosedAt(conn)
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	closedWorktrees, err := loadClosedWorktreeTimestamps(conn)
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	probProcs, searchableProcIDs, err := loadProbationaryAndSearchableProcedures(conn)
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	deletions, err := rx.ListObjectDeletions()
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	suppRows, err := rx.ListSuppressionHashes()
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	suppHashes := make([]string, len(suppRows))
-	for i, row := range suppRows {
-		suppHashes[i] = row.RefHash
-	}
-	scopePurges, err := rx.ListScopePurges()
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	purgedRepos := make(map[string]struct{}, len(scopePurges))
-	for _, sp := range scopePurges {
-		purgedRepos[sp.RepositoryID] = struct{}{}
-	}
-	existingVitality, err := loadAllMemoryVitality(conn)
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	existingAudits, err := loadAllProposalAudits(conn)
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-	lastSweep, err := loadLastVitalitySweepAt(conn)
-	if err != nil {
-		return SnapshotInput{}, nil, nil, 0, err
-	}
-
-	deletedAtoms := make(map[string]struct{})
-	deletedProcs := make(map[string]struct{})
-	for _, d := range deletions {
-		switch d.TargetKind {
-		case ObjectKindAtom:
-			deletedAtoms[d.TargetID] = struct{}{}
-		case ObjectKindProcedure:
-			deletedProcs[d.TargetID] = struct{}{}
+		if dormantReason != "" {
+			r := dormantReason
+			out.DormantReason = &r
 		}
+	} else {
+		out.DormantAtUS = nil
+		out.DormantReason = nil
 	}
+	out.State = state
+	out.FadeMultiplierBPS = int64(fadeBps)
+	out.UpdatedAtUS = nowUS
+	return out
+}
 
-	in := SnapshotInput{
-		Proposals:          proposals,
-		DeferredTimestamps: deferredTS,
-		Atoms:              atoms,
-		ActiveCoreAtoms:    activeCoreAtoms,
-		TerminalTasks:      terminalTasks,
-		ClosedWorktrees:    closedWorktrees,
-		ProbationaryProcs:  probProcs,
-		SearchableProcIDs:  searchableProcIDs,
-		DeletedAtoms:       deletedAtoms,
-		DeletedProcedures:  deletedProcs,
-		PurgedRepositories: purgedRepos,
-		ExistingVitality:   existingVitality,
-		ExistingAudits:     existingAudits,
+func shouldPersistVitality(hasPrev bool, prev, next store.MemoryVitality) bool {
+	if !hasPrev {
+		return next.State != StateActive || next.FadeMultiplierBPS != int64(FullFadeBps) ||
+			next.StrongUseCount > 0 || next.LastStrongUseAtUS > 0
 	}
-	return in, deletions, suppHashes, lastSweep, nil
+	sameReason := (prev.DormantReason == nil && next.DormantReason == nil) ||
+		(prev.DormantReason != nil && next.DormantReason != nil && *prev.DormantReason == *next.DormantReason)
+	return prev.State != next.State || prev.FadeMultiplierBPS != next.FadeMultiplierBPS ||
+		!sameReason || prev.LastStrongUseAtUS != next.LastStrongUseAtUS ||
+		prev.StrongUseCount != next.StrongUseCount || prev.WeakStreak != next.WeakStreak
 }
 
-func loadCurrentProposals(conn *sqlite3.Conn) ([]store.Proposal, error) {
-	return sqlite.QueryAll(conn, `
-		SELECT proposal_revision_id, proposal_id, is_current, target_kind, target_id,
-		       base_revision_id, operation, status, created_by, acceptance_authority,
-		       review_reason, scope_kind, repository_id, worktree_id, task_id,
-		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
-		FROM proposals
-		WHERE is_current = 1
-		ORDER BY proposal_id ASC
-	`, func(stmt *sqlite3.Stmt) (store.Proposal, error) {
-		return store.Proposal{
-			ProposalRevisionID:  stmt.ColumnText(0),
-			ProposalID:          stmt.ColumnText(1),
-			IsCurrent:           sqlite.ScanBool(stmt, 2),
-			TargetKind:          stmt.ColumnText(3),
-			TargetID:            sqlite.ScanNullText(stmt, 4),
-			BaseRevisionID:      sqlite.ScanNullText(stmt, 5),
-			Operation:           stmt.ColumnText(6),
-			Status:              stmt.ColumnText(7),
-			CreatedBy:           stmt.ColumnText(8),
-			AcceptanceAuthority: sqlite.ScanNullText(stmt, 9),
-			ReviewReason:        sqlite.ScanNullText(stmt, 10),
-			ScopeKind:           sqlite.ScanNullText(stmt, 11),
-			RepositoryID:        sqlite.ScanNullText(stmt, 12),
-			WorktreeID:          sqlite.ScanNullText(stmt, 13),
-			TaskID:              sqlite.ScanNullText(stmt, 14),
-			CreatedAtUS:         stmt.ColumnInt64(15),
-			OccurredAtUS:        stmt.ColumnInt64(16),
-			IngestedAtUS:        stmt.ColumnInt64(17),
-			UpdatedSeq:          stmt.ColumnInt64(18),
-			PayloadJSON:         stmt.ColumnText(19),
-		}, nil
-	})
+func isAgentClaimedAtomCreate(ap *model.AtomProposalPayload) bool {
+	return ap != nil && ap.Operation == model.ProposalOpCreate &&
+		ap.Draft != nil && slices.Contains(ap.Draft.Provenance, model.ProvenanceAgentClaimed)
 }
 
-func loadDeferredProposalTimestamps(conn *sqlite3.Conn) (map[string]map[string]int64, error) {
-	out := make(map[string]map[string]int64)
-	err := sqlite.ForEach(conn,
-		`SELECT proposal_id, proposal_revision_id, created_at_us FROM proposals WHERE status = 'deferred'`,
-		func(stmt *sqlite3.Stmt) error {
-			propID := stmt.ColumnText(0)
-			revs := out[propID]
-			if revs == nil {
-				revs = make(map[string]int64)
-				out[propID] = revs
-			}
-			revs[stmt.ColumnText(1)] = stmt.ColumnInt64(2)
-			return nil
-		})
-	return out, err
+func isExplicitAgentAdd(prop store.Proposal) bool {
+	if prop.TargetKind != string(model.ProposalTargetAtom) || prop.Operation != string(model.ProposalOpCreate) {
+		return false
+	}
+	raw := strings.TrimSpace(prop.PayloadJSON)
+	if raw == "" || raw == "{}" {
+		return false
+	}
+	var full model.RevisionProposal
+	if json.Unmarshal([]byte(raw), &full) == nil && full.Payload.Kind == model.ProposalTargetAtom {
+		return isAgentClaimedAtomCreate(full.Payload.Atom)
+	}
+	var payload model.ProposalPayload
+	if json.Unmarshal([]byte(raw), &payload) == nil && payload.Kind == model.ProposalTargetAtom {
+		return isAgentClaimedAtomCreate(payload.Atom)
+	}
+	var atomPayload model.AtomProposalPayload
+	if json.Unmarshal([]byte(raw), &atomPayload) == nil {
+		return isAgentClaimedAtomCreate(&atomPayload)
+	}
+	return false
 }
 
-func loadCurrentAtoms(conn *sqlite3.Conn) ([]store.Atom, error) {
-	return sqlite.QueryAll(conn, `
-		SELECT revision_id, atom_id, is_current, kind, scope_kind,
-		       repository_id, worktree_id, task_id, lifecycle_status, authority, created_at_us
-		FROM atoms
-		WHERE is_current = 1
-		ORDER BY atom_id ASC
-	`, func(stmt *sqlite3.Stmt) (store.Atom, error) {
-		return store.Atom{
-			RevisionID:      stmt.ColumnText(0),
-			AtomID:          stmt.ColumnText(1),
-			IsCurrent:       sqlite.ScanBool(stmt, 2),
-			Kind:            stmt.ColumnText(3),
-			ScopeKind:       stmt.ColumnText(4),
-			RepositoryID:    sqlite.ScanNullText(stmt, 5),
-			WorktreeID:      sqlite.ScanNullText(stmt, 6),
-			TaskID:          sqlite.ScanNullText(stmt, 7),
-			LifecycleStatus: stmt.ColumnText(8),
-			Authority:       stmt.ColumnText(9),
-			CreatedAtUS:     stmt.ColumnInt64(10),
-		}, nil
-	})
+func buildMechanicalRejectSuccessor(prop store.Proposal, reason string, nowUS int64) (store.Proposal, bool) {
+	if prop.CreatedBy != string(model.ProposalCreatedByAgent) {
+		return store.Proposal{}, false
+	}
+	raw := strings.TrimSpace(prop.PayloadJSON)
+	if raw == "" || raw == "{}" {
+		return store.Proposal{}, false
+	}
+	var orig model.RevisionProposal
+	if err := json.Unmarshal([]byte(raw), &orig); err != nil || orig.ProposalID == "" {
+		return store.Proposal{}, false
+	}
+	newRevID := model.NewRevisionID()
+	reviewedAt := max(nowUS, prop.CreatedAtUS)
+	reasonCopy := reason
+	parentRev := orig.ProposalRevisionID
+	closed := orig
+	closed.ProposalRevisionID = newRevID
+	closed.ParentProposalRevisionID = &parentRev
+	closed.Status = model.ProposalStatusRejected
+	closed.WaitingOn = make(codec.NonNilSlice[model.ProposalWaitingOn], 0)
+	closed.Acceptance = nil
+	closed.ReviewReason = &reasonCopy
+	closed.ReviewedAtUS = &reviewedAt
+	if err := orig.ValidateSuccessor(closed); err != nil {
+		return store.Proposal{}, false
+	}
+	encoded, err := codec.MarshalCanonical(closed)
+	if err != nil {
+		return store.Proposal{}, false
+	}
+	out := prop
+	out.ProposalRevisionID = newRevID.String()
+	out.IsCurrent = true
+	out.Status = string(model.ProposalStatusRejected)
+	out.AcceptanceAuthority = nil
+	out.ReviewReason = &reasonCopy
+	out.OccurredAtUS = max(nowUS, prop.OccurredAtUS)
+	out.IngestedAtUS = nowUS
+	out.UpdatedSeq = 0
+	out.PayloadJSON = string(encoded)
+	return out, true
 }
 
 func loadTerminalTaskClosedAt(conn *sqlite3.Conn) (map[string]int64, error) {
 	out := make(map[string]int64)
 	err := sqlite.ForEach(conn, `
-		SELECT task_id, lifecycle, created_at_us, occurred_at_us, payload_json
-		FROM tasks
-		WHERE is_current = 1
-		  AND lifecycle IN ('completed', 'abandoned', 'superseded')
+		SELECT task_id, created_at_us, occurred_at_us, payload_json
+		FROM tasks WHERE is_current = 1 AND lifecycle IN ('completed', 'abandoned', 'superseded')
 	`, func(stmt *sqlite3.Stmt) error {
-		if !isTerminalTaskLifecycle(stmt.ColumnText(1)) {
-			return nil
+		var raw map[string]json.RawMessage
+		if json.Unmarshal([]byte(stmt.ColumnText(3)), &raw) == nil {
+			if field, ok := raw["closed_at_us"]; ok {
+				var closedPtr *int64
+				if json.Unmarshal(field, &closedPtr) == nil {
+					if closedPtr != nil {
+						out[stmt.ColumnText(0)] = *closedPtr
+					}
+					return nil
+				}
+			}
 		}
-		if closedAt, ok := extractTaskClosedAt(stmt.ColumnText(4), stmt.ColumnInt64(3), stmt.ColumnInt64(2)); ok {
-			out[stmt.ColumnText(0)] = closedAt
+		if ts := stmt.ColumnInt64(2); ts > 0 {
+			out[stmt.ColumnText(0)] = ts
+		} else if ts := stmt.ColumnInt64(1); ts > 0 {
+			out[stmt.ColumnText(0)] = ts
 		}
 		return nil
 	})
 	return out, err
-}
-
-func extractTaskClosedAt(payloadJSON string, occurredAtUS, createdAtUS int64) (int64, bool) {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(payloadJSON), &raw); err == nil {
-		if field, hasKey := raw["closed_at_us"]; hasKey {
-			var closedPtr *int64
-			if err := json.Unmarshal(field, &closedPtr); err == nil {
-				if closedPtr == nil {
-					return 0, false
-				}
-				return *closedPtr, true
-			}
-		}
-	}
-	if occurredAtUS > 0 {
-		return occurredAtUS, true
-	}
-	if createdAtUS > 0 {
-		return createdAtUS, true
-	}
-	return 0, false
 }
 
 func loadClosedWorktreeTimestamps(conn *sqlite3.Conn) (map[string]int64, error) {
 	out := make(map[string]int64)
 	err := sqlite.ForEach(conn, `
-		SELECT worktree_id, lifecycle, recorded_at_us
-		FROM worktrees
-		WHERE is_current = 1
-		  AND lifecycle IN ('archived', 'removed', 'pruned')
+		SELECT worktree_id, recorded_at_us
+		FROM worktrees WHERE is_current = 1 AND lifecycle IN ('archived', 'removed', 'pruned')
 	`, func(stmt *sqlite3.Stmt) error {
-		if isClosedWorktreeLifecycle(stmt.ColumnText(1)) {
-			out[stmt.ColumnText(0)] = stmt.ColumnInt64(2)
-		}
-		return nil
-	})
-	return out, err
-}
-
-func loadProbationaryAndSearchableProcedures(conn *sqlite3.Conn) ([]store.Procedure, map[string]struct{}, error) {
-	allProcs, err := sqlite.QueryAll(conn, `
-		SELECT p.revision_id, p.procedure_id, p.is_current, p.scope_kind, p.repository_id, p.worktree_id,
-		       p.publication_state, p.created_at_us
-		FROM procedures p
-		WHERE p.is_current = 1
-		ORDER BY p.procedure_id ASC
-	`, func(stmt *sqlite3.Stmt) (store.Procedure, error) {
-		return store.Procedure{
-			RevisionID:       stmt.ColumnText(0),
-			ProcedureID:      stmt.ColumnText(1),
-			IsCurrent:        sqlite.ScanBool(stmt, 2),
-			ScopeKind:        stmt.ColumnText(3),
-			RepositoryID:     sqlite.ScanNullText(stmt, 4),
-			WorktreeID:       sqlite.ScanNullText(stmt, 5),
-			PublicationState: stmt.ColumnText(6),
-			CreatedAtUS:      stmt.ColumnInt64(7),
-		}, nil
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	var probList []store.Procedure
-	searchable := make(map[string]struct{})
-	for _, p := range allProcs {
-		switch p.PublicationState {
-		case string(model.ProcedureActiveProbationary):
-			probList = append(probList, p)
-			searchable[p.ProcedureID] = struct{}{}
-		case string(model.ProcedureActiveStable):
-			searchable[p.ProcedureID] = struct{}{}
-		}
-	}
-	return probList, searchable, nil
-}
-
-func loadAllMemoryVitality(conn *sqlite3.Conn) (map[Key]store.MemoryVitality, error) {
-	out := make(map[Key]store.MemoryVitality)
-	err := sqlite.ForEach(conn, `
-		SELECT 'atom', atom_id, vitality_state, last_strong_use_at_us, strong_use_count,
-		       last_weak_hit_at_us, weak_streak, last_corroborated_at_us, manual_wake_at_us,
-		       dormant_at_us, dormant_reason, fade_multiplier_bps, vitality_updated_at_us
-		FROM atoms WHERE is_current = 1 AND vitality_updated_at_us > 0
-		UNION ALL
-		SELECT 'procedure', procedure_id, vitality_state, last_strong_use_at_us, strong_use_count,
-		       last_weak_hit_at_us, weak_streak, last_corroborated_at_us, manual_wake_at_us,
-		       dormant_at_us, dormant_reason, fade_multiplier_bps, vitality_updated_at_us
-		FROM procedures WHERE is_current = 1 AND vitality_updated_at_us > 0
-	`, func(stmt *sqlite3.Stmt) error {
-		v := store.ScanMemoryVitality(stmt)
-		out[Key{ObjectKind: v.ObjectKind, ObjectID: v.ObjectID}] = v
-		return nil
-	})
-	return out, err
-}
-
-func loadAllProposalAudits(conn *sqlite3.Conn) (map[string]store.ProposalAudit, error) {
-	out := make(map[string]store.ProposalAudit)
-	err := sqlite.ForEach(conn, `
-		SELECT proposal_id, proposal_revision_id, deep_dream_ignore_count,
-		       recurrence_count, last_recurred_at_us, audit_updated_at_us
-		FROM proposals WHERE is_current = 1 AND audit_updated_at_us > 0
-	`, func(stmt *sqlite3.Stmt) error {
-		a := store.ScanProposalAudit(stmt)
-		out[a.ProposalID] = a
+		out[stmt.ColumnText(0)] = stmt.ColumnInt64(1)
 		return nil
 	})
 	return out, err
@@ -836,59 +963,4 @@ func loadLastVitalitySweepAt(conn *sqlite3.Conn) (int64, error) {
 		return 0, nil
 	}
 	return val, err
-}
-
-func deleteMemoryVitality(conn *sqlite3.Conn, kind, objectID string) error {
-	tbl, idCol := "atoms", "atom_id"
-	if kind == "procedure" {
-		tbl, idCol = "procedures", "procedure_id"
-	}
-	return sqlite.Exec(conn, `
-		UPDATE `+tbl+` SET
-			vitality_state = 'active', last_strong_use_at_us = 0, strong_use_count = 0,
-			last_weak_hit_at_us = 0, weak_streak = 0, last_corroborated_at_us = 0,
-			manual_wake_at_us = 0, dormant_at_us = NULL, dormant_reason = NULL,
-			fade_multiplier_bps = 10000, vitality_updated_at_us = 0
-		WHERE `+idCol+` = ?
-	`, objectID)
-}
-
-func deleteProposalAudit(conn *sqlite3.Conn, proposalID string) error {
-	return sqlite.Exec(conn, `
-		UPDATE proposals SET
-			deep_dream_ignore_count = 0, recurrence_count = 0,
-			last_recurred_at_us = 0, audit_updated_at_us = 0
-		WHERE proposal_id = ?
-	`, proposalID)
-}
-
-func pruneNegativePairsNotIn(conn *sqlite3.Conn, liveIDs map[string]struct{}) (int, error) {
-	var staleKeys []string
-	err := sqlite.ForEach(conn, `SELECT pair_key, left_id, right_id FROM deep_dream_negative_pairs`,
-		func(stmt *sqlite3.Stmt) error {
-			_, leftLive := liveIDs[stmt.ColumnText(1)]
-			_, rightLive := liveIDs[stmt.ColumnText(2)]
-			if !leftLive || !rightLive {
-				staleKeys = append(staleKeys, stmt.ColumnText(0))
-			}
-			return nil
-		})
-	if err != nil || len(staleKeys) == 0 {
-		return 0, err
-	}
-	del, _, err := conn.Prepare(`DELETE FROM deep_dream_negative_pairs WHERE pair_key = ?`)
-	if err != nil {
-		return 0, err
-	}
-	defer del.Close()
-	for _, key := range staleKeys {
-		del.BindText(1, key)
-		if err := del.Exec(); err != nil {
-			return 0, err
-		}
-		if err := del.Reset(); err != nil {
-			return 0, err
-		}
-	}
-	return len(staleKeys), nil
 }

@@ -17,120 +17,10 @@ import (
 	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
-	"evertrace/core/security"
 	"evertrace/memory/llm"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 )
-
-type staticVitality struct {
-	mu       sync.Mutex
-	weakHits []string
-	strong   []string
-}
-
-func (v *staticVitality) RecordWeakHits(_ context.Context, kind string, ids []string, _ int64) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	for _, id := range ids {
-		v.weakHits = append(v.weakHits, kind+":"+id)
-	}
-	return nil
-}
-
-func (v *staticVitality) RecordStrongUse(_ context.Context, kind, id string, _ bool, _ int64) error {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	v.strong = append(v.strong, kind+":"+id)
-	return nil
-}
-
-type stubProcedureRouter struct {
-	mu             sync.Mutex
-	bridged        []string
-	lastBridgeRefs map[string]struct{}
-	untracked      []model.ProcedureRevision
-	bridgeN        atomic.Int32
-	untrackN       atomic.Int32
-}
-
-func (r *stubProcedureRouter) BridgeFromDigests(_ context.Context, _ *store.ReadTx, _, digestRefs map[string]struct{}, limit int) ([]string, error) {
-	r.bridgeN.Add(1)
-	r.mu.Lock()
-	r.lastBridgeRefs = make(map[string]struct{}, len(digestRefs))
-	for k := range digestRefs {
-		r.lastBridgeRefs[k] = struct{}{}
-	}
-	r.mu.Unlock()
-	if len(r.bridged) > limit {
-		return r.bridged[:limit], nil
-	}
-	return r.bridged, nil
-}
-
-func (r *stubProcedureRouter) MatchUntracked(_ context.Context, _ UntrackedMatchRequest) ([]model.ProcedureRevision, error) {
-	r.untrackN.Add(1)
-	return r.untracked, nil
-}
-
-func seedRepo(t *testing.T, st *store.Store, id model.RepositoryID, disabled, revoked bool) {
-	t.Helper()
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		return tx.UpsertRepository(store.Repository{
-			RepositoryID: id.String(), RepositoryRevision: 1, ObjectFormat: "sha1",
-			CurrentPath: "/tmp/" + id.String(), UserDisabled: disabled, TrustRevoked: revoked,
-			RecordedAtUS: 1_000, PayloadJSON: `{}`,
-		})
-	}); err != nil {
-		t.Fatalf("seedRepo: %v", err)
-	}
-}
-
-func seedSourceTurn(
-	tx *store.Tx, obsID model.SourceObservationID, recID model.SourceReceiptID, casRef string,
-	inst, rev, ident, sess, role string, seq, tsUS int64, repoStr, surf string,
-) error {
-	return tx.UpsertSourceRecord(store.SourceRecord{
-		SourceObservationID: obsID.String(), SourceReceiptID: recID.String(),
-		SourceInstanceID: inst, SourceRevision: rev, SourceRecordIdentity: ident, SourceSessionRef: sess,
-		SourceKind: "codex_session_jsonl", ObservationRole: role, ArchiveMode: "exact", SourceSequence: seq,
-		CasRef: casRef, ProtectedLength: int64(len(surf)), OriginalLength: int64(len(surf)),
-		EventTimeUS: tsUS, RecordedAtUS: tsUS, RepositoryID: &repoStr, SurfaceText: &surf,
-		ReceiptJSON: `{}`, ObservationJSON: `{}`,
-	})
-}
-
-func makeTestProcDraft(repoID model.RepositoryID, title, summary string, stages, evRefs []string) model.ProcedureDraft {
-	return model.ProcedureDraft{
-		Scope: model.RepositoryScope(repoID), Title: title, Summary: summary, Kind: model.ProcedureKindWorkflow,
-		When: model.ProcedureWhen{Stage: "implement"}, ConditionIRVersion: 1,
-		ApplicabilityExpr: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
-		AvoidExpr:         model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
-		CompletionExpr:    model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
-		Actions:           model.ProcedureActions{Stages: codec.NonNilSlice[string](stages)},
-		Done: model.ProcedureDone{
-			Success: codec.NonNilSlice[string]{"ok"}, Abort: codec.NonNilSlice[string]{"abort"}, Verify: codec.NonNilSlice[string]{"verify"},
-		},
-		EvidenceRefs: codec.NonNilSlice[string](evRefs),
-	}
-}
-
-func mustTestBaseURL(t *testing.T, raw string) config.ValidatedBaseUrl {
-	t.Helper()
-	u, err := config.ParseBaseURL(raw)
-	if err != nil {
-		t.Fatalf("ParseBaseURL(%q): %v", raw, err)
-	}
-	return u
-}
-
-func mustTestDuration(t *testing.T, s string) config.DurationValue {
-	t.Helper()
-	d, err := config.ParseDuration(s)
-	if err != nil {
-		t.Fatalf("ParseDuration(%q): %v", s, err)
-	}
-	return d
-}
 
 func TestHangingEmbeddingFallsBackToFTS5WithZeroFalseSourceReadRestricted(t *testing.T) {
 	st, _ := openTestStore(t)
@@ -141,7 +31,7 @@ func TestHangingEmbeddingFallsBackToFTS5WithZeroFalseSourceReadRestricted(t *tes
 	oomRev, oomAtom := model.NewRevisionID().String(), model.NewAtomID().String()
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
 		doc := makeSearchDoc(oomRev, "atom_revision", "CUDA out of memory during batch_size=64", &repoStr, nil)
-		doc.SourceRef = strPtr(oomAtom)
+		doc.SourceRef = memtest.StrPtr(oomAtom)
 		_, err := tx.UpsertSearchDoc(doc)
 		return err
 	}); err != nil {
@@ -150,7 +40,7 @@ func TestHangingEmbeddingFallsBackToFTS5WithZeroFalseSourceReadRestricted(t *tes
 
 	var embedHits atomic.Int32
 	stopCh := make(chan struct{})
-	hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		embedHits.Add(1)
 		select {
 		case <-stopCh:
@@ -164,8 +54,8 @@ func TestHangingEmbeddingFallsBackToFTS5WithZeroFalseSourceReadRestricted(t *tes
 	}()
 
 	cfg := config.DefaultConfig()
-	cfg.Embedding.Enabled, cfg.Embedding.BaseURL = true, mustTestBaseURL(t, hangSrv.URL+"/v1")
-	cfg.Embedding.APIKeyEnv, cfg.Embedding.Dimensions, cfg.Embedding.Timeout = "", 64, mustTestDuration(t, "15s")
+	cfg.Embedding.Enabled, cfg.Embedding.BaseURL = true, memtest.MustBaseURL(t, hangSrv.URL+"/v1")
+	cfg.Embedding.APIKeyEnv, cfg.Embedding.Dimensions, cfg.Embedding.Timeout = "", 64, memtest.MustDurationSec(t, 15)
 	cfg.Rerank.Enabled = false
 
 	embedClient, err := llm.NewEmbeddingClient(cfg.Embedding)
@@ -268,10 +158,8 @@ func TestPostAuthDeepRound2AndRerankIsolationAndRound2TimeoutImmunity(t *testing
 				}
 				return
 			}
-			vec := make([]float32, 64)
-			vec[0] = 1.0
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"index": 0, "embedding": vec}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"index": 0, "embedding": memtest.UnitVec(64, 0)}}})
 		}
 	}))
 	defer func() {
@@ -279,14 +167,14 @@ func TestPostAuthDeepRound2AndRerankIsolationAndRound2TimeoutImmunity(t *testing
 		srv.Close()
 	}()
 
-	baseURL := mustTestBaseURL(t, srv.URL+"/v1")
+	baseURL := memtest.MustBaseURL(t, srv.URL+"/v1")
 	cfg := config.DefaultConfig()
 	cfg.Llm.Enabled, cfg.Llm.Provider, cfg.Llm.BaseURL = true, "openai_compatible", baseURL
-	cfg.Llm.Model, cfg.Llm.APIKeyEnv, cfg.Llm.Timeout = "test-model", "TEST_KEY", mustTestDuration(t, "2s")
+	cfg.Llm.Model, cfg.Llm.APIKeyEnv, cfg.Llm.Timeout = "test-model", "TEST_KEY", memtest.MustDurationSec(t, 2)
 	cfg.Rerank.Enabled, cfg.Rerank.BaseURL, cfg.Rerank.Model = true, baseURL, "test-rerank"
-	cfg.Rerank.APIKeyEnv, cfg.Rerank.TopN, cfg.Rerank.Timeout = "", 6, mustTestDuration(t, "2s")
+	cfg.Rerank.APIKeyEnv, cfg.Rerank.TopN, cfg.Rerank.Timeout = "", 6, memtest.MustDurationSec(t, 2)
 	cfg.Embedding.Enabled, cfg.Embedding.BaseURL, cfg.Embedding.Model = true, baseURL, "test-embed"
-	cfg.Embedding.APIKeyEnv, cfg.Embedding.Dimensions, cfg.Embedding.Timeout = "", 64, mustTestDuration(t, "1s")
+	cfg.Embedding.APIKeyEnv, cfg.Embedding.Dimensions, cfg.Embedding.Timeout = "", 64, memtest.MustDurationSec(t, 1)
 	cfg.Search.DeepMaxRounds, cfg.Search.DeepCandidateLimit = 2, 6
 
 	semClient, err := llm.NewSemanticClient(cfg.Llm, llm.WithEnvLookup(func(string) (string, bool) { return "test-secret-key", true }))
@@ -390,8 +278,8 @@ func TestDeepSearchAdmissionGatedDailyQuota(t *testing.T) {
 	defer srv.Close()
 
 	llmCfg := config.DefaultConfig().Llm
-	llmCfg.Enabled, llmCfg.Provider, llmCfg.BaseURL = true, "openai_compatible", mustTestBaseURL(t, srv.URL+"/v1")
-	llmCfg.Model, llmCfg.APIKeyEnv, llmCfg.Timeout = "test-model", "TEST_DEEP_KEY", mustTestDuration(t, "2s")
+	llmCfg.Enabled, llmCfg.Provider, llmCfg.BaseURL = true, "openai_compatible", memtest.MustBaseURL(t, srv.URL+"/v1")
+	llmCfg.Model, llmCfg.APIKeyEnv, llmCfg.Timeout = "test-model", "TEST_DEEP_KEY", memtest.MustDurationSec(t, 2)
 	llmCfg.DailyCallBudget, llmCfg.MaxConcurrency = 2, 1
 
 	searchCfg := config.DefaultConfig().Search
@@ -461,19 +349,15 @@ func TestZeroHitOnlyDormantFallbackAndVitalityRecording(t *testing.T) {
 
 	dormantIDs := make(map[string]struct{})
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		for i := 0; i < 5; i++ {
+		for i := range 5 {
 			rev, atomID := model.NewRevisionID().String(), model.NewAtomID().String()
 			dormantIDs[atomID] = struct{}{}
-			if err := tx.UpsertAtom(store.Atom{
-				RevisionID: rev, AtomID: atomID, IsCurrent: true, Kind: "fact", ScopeKind: "repository",
-				RepositoryID: &repoStr, LifecycleStatus: "active", EpistemicStatus: "supported",
-				Authority: "user_explicit", Subject: "s", Predicate: "p", Text: fmt.Sprintf("dormant memory item %d archive", i),
-				CreatedAtUS: 1_000, OccurredAtUS: 1_000, IngestedAtUS: 1_000, PayloadJSON: `{}`,
-			}); err != nil {
+			txt := fmt.Sprintf("dormant memory item %d archive", i)
+			if err := seedAtomRow(tx, atomID, rev, "repository", &repoStr, nil, nil, "s", txt); err != nil {
 				return err
 			}
-			d := makeSearchDoc(rev, "atom_revision", fmt.Sprintf("dormant memory item %d archive", i), &repoStr, nil)
-			d.SourceRef = strPtr(atomID)
+			d := makeSearchDoc(rev, "atom_revision", txt, &repoStr, nil)
+			d.SourceRef = memtest.StrPtr(atomID)
 			if _, err := tx.UpsertSearchDoc(d); err != nil {
 				return err
 			}
@@ -484,9 +368,10 @@ func TestZeroHitOnlyDormantFallbackAndVitalityRecording(t *testing.T) {
 			}
 		}
 		_, err := tx.UpsertSearchDoc(store.SearchDoc{
-			DocID: "ev:1", RowVariant: SearchEvidenceSurface, CandidateID: strPtr("ev:1"),
-			SourceRef: strPtr(model.SourceObservationIDFromDigest([32]byte{0x44}).String()), SourceKind: strPtr(SearchEvidenceSurface),
-			InstructionAuthority: "none", ContentTrust: strPtr("observed"), CaptureCompleteness: strPtr("complete"),
+			DocID: "ev:1", RowVariant: SearchEvidenceSurface, CandidateID: memtest.StrPtr("ev:1"),
+			SourceRef: memtest.StrPtr(model.SourceObservationIDFromDigest([32]byte{0x44}).String()),
+			SourceKind: memtest.StrPtr(SearchEvidenceSurface), InstructionAuthority: "none",
+			ContentTrust: memtest.StrPtr("observed"), CaptureCompleteness: memtest.StrPtr("complete"),
 			RepositoryID: &repoStr, Text: "unrelated raw evidence turn", TimeDomain: "recorded", RetrievalCompleteness: "complete",
 		})
 		return err
@@ -500,7 +385,8 @@ func TestZeroHitOnlyDormantFallbackAndVitalityRecording(t *testing.T) {
 	svc := &Service{Store: st, Config: &cfg, VitalityRecorder: vit}
 
 	res, err := svc.Search(ctx, SearchRequest{RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "dormant memory item"})
-	if err != nil || len(res.Items) != DormantFallbackMaxItems || !slices.Contains(res.Warnings, "dormant_fallback_results") || len(vit.weakHits) != 0 {
+	if err != nil || len(res.Items) != DormantFallbackMaxItems || !slices.Contains(res.Warnings, "dormant_fallback_results") ||
+		len(vit.weakHits) != 0 {
 		t.Fatalf("dormant fallback mismatch: res=%+v weakHits=%v err=%v", res, vit.weakHits, err)
 	}
 	for _, it := range res.Items {
@@ -521,22 +407,13 @@ func TestHistoryCodeEvolutionChainAndGetGroundedEvidenceWindow(t *testing.T) {
 	repoStr := repoID.String()
 	seedRepo(t, st, repoID, false, false)
 
-	var rawKey [security.DeviceKeyLength]byte
-	rawKey[0] = 2
-	key, err := security.DeviceKeyFromBytes(2, rawKey)
-	if err != nil {
-		t.Fatalf("DeviceKeyFromBytes: %v", err)
-	}
-
 	var obsIDs [10]model.SourceObservationID
 	for i := range obsIDs {
-		var d [32]byte
-		d[0] = byte(i + 1)
-		obsIDs[i] = model.SourceObservationIDFromDigest(d)
+		obsIDs[i] = model.SourceObservationIDFromDigest([32]byte{byte(i + 1)})
 	}
 	atomID := model.NewAtomID()
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		for i := 0; i < 14; i++ {
+		for i := range 14 {
 			d := [32]byte{0xa0, byte(i + 1)}
 			surf := fmt.Sprintf("edit_file internal/router.go step %d change api_key=super_secret_key_999999999", i+1)
 			ts := int64(1_700_000_000_000_000 + i*1_000_000)
@@ -574,10 +451,7 @@ func TestHistoryCodeEvolutionChainAndGetGroundedEvidenceWindow(t *testing.T) {
 			ValidityInterval: model.ValidityInterval{ValidFromUS: 1}, Provenance: codec.NonNilSlice[model.AtomProvenance]{model.ProvenanceAgentClaimed},
 			SourceObservationRefs: srcObs, EvidenceRefs: codec.NonNilSlice[string]{"sdig:0194b838-1b7c-7000-8000-000000000001"}, CreatedAtUS: 100,
 		}
-		payloadBytes, err := json.Marshal(atomObj)
-		if err != nil {
-			return err
-		}
+		payloadBytes, _ := json.Marshal(atomObj)
 		return tx.UpsertAtom(store.Atom{
 			RevisionID: revID.String(), AtomID: atomID.String(), IsCurrent: true, Kind: "fact", ScopeKind: "repository",
 			RepositoryID: &repoStr, LifecycleStatus: "active", EpistemicStatus: "unverified", Authority: "agent_inferred",
@@ -589,7 +463,7 @@ func TestHistoryCodeEvolutionChainAndGetGroundedEvidenceWindow(t *testing.T) {
 	}
 
 	vit := &staticVitality{}
-	svc := &Service{Store: st, DeviceKey: key, VitalityRecorder: vit}
+	svc := &Service{Store: st, DeviceKey: mustTestDeviceKey(t, 2), VitalityRecorder: vit}
 
 	histRes, err := svc.Get(ctx, GetRequest{RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "history:router.go"})
 	if err != nil || histRes.Status != StatusOk || len(histRes.Items) != 1 || histRes.Items[0].Kind != "code_evolution_chain" ||
@@ -676,22 +550,21 @@ func TestNormativeResolutionPrecedenceAndSupersessionAndCore(t *testing.T) {
 			tx.UpsertRelation(store.Relation{RelationKind: AtomSupersedesRel, SourceID: newRuleRev.String(), TargetID: oldRuleRev.String()}),
 			upsert(coreRev, model.AtomKindConstraint, model.AuthorityUserExplicit, model.GlobalScope(),
 				"security", "forbid", "Never log secrets", nil, nil, nil),
+			tx.UpsertSupportContract(store.SupportContract{
+				SupportContractRevisionID: scRev.String(), SuccessorRef: coreRev.String(),
+				ValidationState: memtest.StrPtr("valid"), ContractJSON: `{}`,
+			}),
+			tx.UpsertCoreMembership(store.CoreMembership{
+				MembershipRevisionID: model.NewRevisionID().String(), CoreMembershipID: model.NewCoreMembershipID().String(),
+				IsCurrent: true, ScopeKind: "global", AtomRevisionID: coreRev.String(), SupportContractRef: scRev.String(),
+				Active: true, PayloadJSON: `{}`,
+			}),
 		} {
 			if err != nil {
 				return err
 			}
 		}
-		validState := "valid"
-		if err := tx.UpsertSupportContract(store.SupportContract{
-			SupportContractRevisionID: scRev.String(), SuccessorRef: coreRev.String(), ValidationState: &validState, ContractJSON: `{}`,
-		}); err != nil {
-			return err
-		}
-		return tx.UpsertCoreMembership(store.CoreMembership{
-			MembershipRevisionID: model.NewRevisionID().String(), CoreMembershipID: model.NewCoreMembershipID().String(),
-			IsCurrent: true, ScopeKind: "global", AtomRevisionID: coreRev.String(), SupportContractRef: scRev.String(),
-			Active: true, PayloadJSON: `{}`,
-		})
+		return nil
 	}); err != nil {
 		t.Fatalf("seed normative: %v", err)
 	}
@@ -733,7 +606,7 @@ func TestSearchProcedureRoutingAndConcurrentRace(t *testing.T) {
 			return err
 		}
 		procDoc := makeSearchDoc(procRevID.String(), "procedure_revision", "WAL recovery procedure runbook", &repoStr, nil)
-		procDoc.SourceRef = strPtr(procID.String())
+		procDoc.SourceRef = memtest.StrPtr(procID.String())
 		_, err := tx.UpsertSearchDoc(procDoc)
 		return err
 	}); err != nil {
@@ -764,11 +637,11 @@ func TestSearchProcedureRoutingAndConcurrentRace(t *testing.T) {
 	}
 
 	var wg sync.WaitGroup
-	for g := 0; g < 6; g++ {
+	for range 6 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for iter := 0; iter < 5; iter++ {
+			for range 5 {
 				_, _ = svc.Search(ctx, SearchRequest{RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: "WAL rule"})
 				_, _ = svc.Get(ctx, GetRequest{RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: srcRevID.String()})
 			}
@@ -782,13 +655,6 @@ func TestServicePaginationProtectedFilterMismatchAndDigestBridgeAndDigestGet(t *
 	ctx, repoID := context.Background(), model.NewRepositoryID()
 	repoStr := repoID.String()
 	seedRepo(t, st, repoID, false, false)
-
-	var rawKey [security.DeviceKeyLength]byte
-	rawKey[0] = 7
-	key, err := security.DeviceKeyFromBytes(7, rawKey)
-	if err != nil {
-		t.Fatalf("DeviceKeyFromBytes: %v", err)
-	}
 
 	var obs [3]model.SourceObservationID
 	for i := range obs {
@@ -804,18 +670,19 @@ func TestServicePaginationProtectedFilterMismatchAndDigestBridgeAndDigestGet(t *
 	procDraft := makeTestProcDraft(repoID, "Bridged Backoff Procedure", "Triggered via digest bridge",
 		[]string{"Apply exponential backoff"}, []string{sdigID.String()})
 	procRev := model.ProcedureRevision{
-		ProcedureID: procID, RevisionID: procRevID, RevisionGeneration: 1, Draft: procDraft, SourceWatermark: 1, CreatedAtUS: 1_700_000_000_000_000,
+		ProcedureID: procID, RevisionID: procRevID, RevisionGeneration: 1, Draft: procDraft,
+		SourceWatermark: 1, CreatedAtUS: 1_700_000_000_000_000,
 	}
 	procJSON, _ := json.Marshal(procRev)
 
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		for i := 0; i < 4; i++ {
+		for i := range 4 {
 			if _, err := tx.UpsertSearchDoc(makeSearchDoc(model.NewRevisionID().String(), "atom_revision",
 				fmt.Sprintf("pagination canary item %d", i), &repoStr, nil)); err != nil {
 				return err
 			}
 		}
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			d := [32]byte{0x55, byte(i + 1)}
 			if err := seedSourceTurn(tx, obs[i], model.SourceReceiptIDFromDigest(d), fmt.Sprintf("cas:%x", d),
 				"digest-stream", "rev1", fmt.Sprintf("dig-rec-%d", i), "sess-dig", string(model.ObservationRoleMessage),
@@ -831,7 +698,7 @@ func TestServicePaginationProtectedFilterMismatchAndDigestBridgeAndDigestGet(t *
 			return err
 		}
 		sdigDoc := makeSearchDoc(sdigID.String(), "semantic_digest", "bridge digest summary for retry backoff", &repoStr, nil)
-		sdigDoc.SourceRef = strPtr(sdigID.String())
+		sdigDoc.SourceRef = memtest.StrPtr(sdigID.String())
 		if _, err := tx.UpsertSearchDoc(sdigDoc); err != nil {
 			return err
 		}
@@ -848,7 +715,7 @@ func TestServicePaginationProtectedFilterMismatchAndDigestBridgeAndDigestGet(t *
 	router := &stubProcedureRouter{bridged: []string{procRevID.String()}, untracked: []model.ProcedureRevision{procRev}}
 	cfg := config.DefaultConfig()
 	cfg.Search.FastCandidateLimit = 10
-	svc := &Service{Store: st, Config: &cfg, DeviceKey: key, ProcedureRouter: router}
+	svc := &Service{Store: st, Config: &cfg, DeviceKey: mustTestDeviceKey(t, 7), ProcedureRouter: router}
 
 	if unverifiable, err := svc.Search(ctx, SearchRequest{
 		RequestID: model.NewRequestID().String(), Workspace: repoStr, Input: `find api_key="sk_live_secret_000111222; filter source=user`,

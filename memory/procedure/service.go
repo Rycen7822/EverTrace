@@ -7,6 +7,7 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strings"
 	"sync/atomic"
 
 	"evertrace/core/model"
@@ -17,16 +18,11 @@ import (
 )
 
 const (
-	MaxUntrackedDeliveries      = 2
-	MaxDigestBridgeDirectRefs   = 12
-	ReasonScopeMatchedUntracked = "scope_matched_untracked"
-	procQueryBatchSize          = 64
+	MaxUntrackedDeliveries = 2
+	procQueryBatchSize     = 64
 )
 
-var (
-	ErrInvalidInput = errors.New("procedure: invalid input")
-	ErrStoreCorrupt = errors.New("procedure: store corrupt")
-)
+var ErrInvalidInput = errors.New("procedure: invalid input")
 
 type SearchIntent string
 
@@ -35,15 +31,6 @@ const (
 	IntentHistoryLookup   SearchIntent = "history_lookup"
 	IntentFailureRecovery SearchIntent = "failure_recovery"
 	IntentRuleLookup      SearchIntent = "rule_lookup"
-)
-
-type GlobalSupportState string
-
-const (
-	GlobalSupportValid               GlobalSupportState = "valid"
-	GlobalSupportRevalidationPending GlobalSupportState = "revalidation_pending"
-	GlobalSupportInsufficient        GlobalSupportState = "insufficient"
-	GlobalSupportInvalidated         GlobalSupportState = "invalidated"
 )
 
 type RouteContext struct {
@@ -58,37 +45,20 @@ type UntrackedMatchRequest struct {
 	CandidateRevisions []string
 }
 
-type UntrackedCandidate struct {
-	Revision      model.ProcedureRevision
-	Publication   model.ProcedurePublicationState
-	GlobalSupport *GlobalSupportState
-	LexicalRank   uint32
-}
-
-type BridgeCandidate struct {
-	Revision    model.ProcedureRevision
-	Publication model.ProcedurePublicationState
-}
-
 type Option func(*Service)
 
 func WithIncludeProbationary(include bool) Option {
-	return func(s *Service) {
-		s.includeProbationary = include
-	}
+	return func(s *Service) { s.includeProb.Store(include) }
 }
 
 type Service struct {
-	store               *store.Store
-	includeProbationary bool
-	liveIncludeProb     atomic.Pointer[bool]
+	store       *store.Store
+	includeProb atomic.Bool
 }
 
 func NewService(st *store.Store, opts ...Option) *Service {
-	s := &Service{
-		store:               st,
-		includeProbationary: true,
-	}
+	s := &Service{store: st}
+	s.includeProb.Store(true)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -98,21 +68,13 @@ func NewService(st *store.Store, opts ...Option) *Service {
 }
 
 func (s *Service) UpdateLiveConfig(includeProbationary bool) {
-	if s == nil {
-		return
+	if s != nil {
+		s.includeProb.Store(includeProbationary)
 	}
-	v := includeProbationary
-	s.liveIncludeProb.Store(&v)
 }
 
 func (s *Service) LiveIncludeProbationary() bool {
-	if s == nil {
-		return false
-	}
-	if p := s.liveIncludeProb.Load(); p != nil {
-		return *p
-	}
-	return s.includeProbationary
+	return s != nil && s.includeProb.Load()
 }
 
 func (s *Service) MatchUntracked(ctx context.Context, req UntrackedMatchRequest) ([]model.ProcedureRevision, error) {
@@ -122,83 +84,78 @@ func (s *Service) MatchUntracked(ctx context.Context, req UntrackedMatchRequest)
 	if s.store == nil {
 		return nil, ErrInvalidInput
 	}
-	var out []model.ProcedureRevision
+	type procRow struct {
+		pub     model.ProcedurePublicationState
+		support *string
+		rev     model.ProcedureRevision
+	}
+	rows := make(map[string]procRow, len(req.CandidateRevisions))
+	unique := make([]string, 0, len(req.CandidateRevisions))
+	for _, id := range req.CandidateRevisions {
+		if id != "" && !slices.Contains(unique, id) {
+			unique = append(unique, id)
+		}
+	}
 	err := s.store.WithReadTx(ctx, func(rx *store.ReadTx) error {
-		procs, err := loadCurrentProceduresByRevIDs(rx, req.CandidateRevisions)
-		if err != nil {
-			return err
+		for start := 0; start < len(unique); start += procQueryBatchSize {
+			chunk := unique[start:min(start+procQueryBatchSize, len(unique))]
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			q := `SELECT revision_id, publication_state, support_state, payload_json FROM procedures ` +
+				`WHERE is_current = 1 AND revision_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
+			if err := sqlite.ForEach(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
+				var rev model.ProcedureRevision
+				if err := json.Unmarshal([]byte(stmt.ColumnText(3)), &rev); err != nil {
+					return store.ErrStoreCorrupt
+				}
+				rows[stmt.ColumnText(0)] = procRow{
+					pub:     model.ProcedurePublicationState(stmt.ColumnText(1)),
+					support: sqlite.ScanNullText(stmt, 2),
+					rev:     rev,
+				}
+				return nil
+			}, args...); err != nil {
+				return err
+			}
 		}
-		includeProbationary := s.LiveIncludeProbationary()
-		cands := make([]UntrackedCandidate, 0, len(req.CandidateRevisions))
-		for rank, revStr := range req.CandidateRevisions {
-			row, ok := procs[revStr]
-			if !ok {
-				continue
-			}
-			pub := model.ProcedurePublicationState(row.PublicationState)
-			if !includeProbationary && pub == model.ProcedureActiveProbationary {
-				continue
-			}
-			var rev model.ProcedureRevision
-			if err := json.Unmarshal([]byte(row.PayloadJSON), &rev); err != nil {
-				return ErrStoreCorrupt
-			}
-			var gs *GlobalSupportState
-			if row.SupportState != nil {
-				v := GlobalSupportState(*row.SupportState)
-				gs = &v
-			}
-			cands = append(cands, UntrackedCandidate{
-				Revision:      rev,
-				Publication:   pub,
-				GlobalSupport: gs,
-				LexicalRank:   uint32(rank),
-			})
-		}
-		out = MatchUntrackedCandidates(req.Context, cands)
 		return nil
 	})
-	return out, err
-}
-
-func MatchUntrackedCandidates(ctx RouteContext, candidates []UntrackedCandidate) []model.ProcedureRevision {
-	if ctx.Intent == IntentHistoryLookup || len(candidates) == 0 {
-		return nil
+	if err != nil {
+		return nil, err
 	}
+
+	includeProb := s.LiveIncludeProbationary()
 	baseline := model.ConstraintState{
-		Bindings: []model.ConstraintBinding{
-			{Field: model.FieldRevisionActive, Value: model.BoolValue(true)},
-		},
+		Bindings: []model.ConstraintBinding{{Field: model.FieldRevisionActive, Value: model.BoolValue(true)}},
 	}
 	type ranked struct {
 		stability int
-		lexRank   uint32
+		lexRank   int
 		rev       model.ProcedureRevision
 	}
-	matched := make([]ranked, 0, len(candidates))
-	for _, cand := range candidates {
-		if cand.Publication != model.ProcedureActiveProbationary && cand.Publication != model.ProcedureActiveStable {
+	matched := make([]ranked, 0, len(req.CandidateRevisions))
+	for rank, revStr := range req.CandidateRevisions {
+		row, ok := rows[revStr]
+		if !ok {
 			continue
 		}
-		if !scopeMatches(cand.Revision.Draft.Scope, ctx) {
+		if row.pub != model.ProcedureActiveStable && (!includeProb || row.pub != model.ProcedureActiveProbationary) {
 			continue
 		}
-		if cand.Revision.Draft.Scope.Kind == model.ScopeGlobal {
-			if cand.GlobalSupport == nil || *cand.GlobalSupport != GlobalSupportValid {
-				continue
-			}
-		}
-		app := cand.Revision.Draft.ApplicabilityExpr.Evaluate(baseline, nil)
-		avoid := cand.Revision.Draft.AvoidExpr.Evaluate(baseline, nil)
-		done := cand.Revision.Draft.CompletionExpr.Evaluate(baseline, nil)
-		if app == model.TruthFalse || avoid == model.TruthTrue || done == model.TruthTrue {
+		if !scopeMatches(row.rev.Draft.Scope, req.Context) {
 			continue
 		}
-		matched = append(matched, ranked{
-			stability: pubRank(cand.Publication),
-			lexRank:   cand.LexicalRank,
-			rev:       cand.Revision,
-		})
+		if row.rev.Draft.Scope.Kind == model.ScopeGlobal && (row.support == nil || *row.support != "valid") {
+			continue
+		}
+		if row.rev.Draft.ApplicabilityExpr.Evaluate(baseline, nil) == model.TruthFalse ||
+			row.rev.Draft.AvoidExpr.Evaluate(baseline, nil) == model.TruthTrue ||
+			row.rev.Draft.CompletionExpr.Evaluate(baseline, nil) == model.TruthTrue {
+			continue
+		}
+		matched = append(matched, ranked{stability: pubRank(row.pub), lexRank: rank, rev: row.rev})
 	}
 	slices.SortFunc(matched, func(a, b ranked) int {
 		if c := cmp.Compare(a.stability, b.stability); c != 0 {
@@ -216,39 +173,53 @@ func MatchUntrackedCandidates(ctx RouteContext, candidates []UntrackedCandidate)
 	for i, m := range matched {
 		out[i] = m.rev
 	}
-	return out
+	return out, nil
 }
 
-func BridgeFromDigests(candidates []BridgeCandidate, authRevs, digestRefs map[string]struct{}, limit int) []string {
-	if limit <= 0 || len(authRevs) == 0 || len(digestRefs) == 0 {
-		return nil
+func (s *Service) BridgeFromDigestsTx(
+	rx *store.ReadTx,
+	authRevs, digestRefs map[string]struct{},
+	limit int,
+) ([]string, error) {
+	if s == nil || rx == nil || limit <= 0 || len(authRevs) == 0 || len(digestRefs) == 0 {
+		return nil, nil
 	}
 	type hit struct {
 		overlap   int
 		stability int
 		revID     string
 	}
-	hits := make([]hit, 0)
-	for _, cand := range candidates {
-		revStr := cand.Revision.RevisionID.String()
-		if _, authorized := authRevs[revStr]; !authorized {
-			continue
+	var hits []hit
+	revIDs := slices.Sorted(maps.Keys(authRevs))
+	for start := 0; start < len(revIDs); start += procQueryBatchSize {
+		chunk := revIDs[start:min(start+procQueryBatchSize, len(revIDs))]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
 		}
-		if cand.Publication != model.ProcedureActiveProbationary && cand.Publication != model.ProcedureActiveStable {
-			continue
-		}
-		overlap := 0
-		for _, r := range cand.Revision.Draft.EvidenceRefs {
-			if _, ok := digestRefs[r]; ok {
-				overlap++
+		q := `SELECT revision_id, publication_state, payload_json FROM procedures ` +
+			`WHERE revision_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
+		if err := sqlite.ForEach(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
+			pub := model.ProcedurePublicationState(stmt.ColumnText(1))
+			if pub != model.ProcedureActiveProbationary && pub != model.ProcedureActiveStable {
+				return nil
 			}
-		}
-		if overlap > 0 {
-			hits = append(hits, hit{
-				overlap:   overlap,
-				stability: pubRank(cand.Publication),
-				revID:     revStr,
-			})
+			var rev model.ProcedureRevision
+			if json.Unmarshal([]byte(stmt.ColumnText(2)), &rev) != nil {
+				return nil
+			}
+			overlap := 0
+			for _, r := range rev.Draft.EvidenceRefs {
+				if _, ok := digestRefs[r]; ok {
+					overlap++
+				}
+			}
+			if overlap > 0 {
+				hits = append(hits, hit{overlap: overlap, stability: pubRank(pub), revID: rev.RevisionID.String()})
+			}
+			return nil
+		}, args...); err != nil {
+			return nil, err
 		}
 	}
 	slices.SortFunc(hits, func(a, b hit) int {
@@ -267,43 +238,7 @@ func BridgeFromDigests(candidates []BridgeCandidate, authRevs, digestRefs map[st
 	for i, h := range hits {
 		out[i] = h.revID
 	}
-	return out
-}
-
-func (s *Service) BridgeFromDigestsTx(
-	rx *store.ReadTx,
-	authRevs, digestRefs map[string]struct{},
-	limit int,
-) ([]string, error) {
-	if s == nil || rx == nil || limit <= 0 || len(authRevs) == 0 || len(digestRefs) == 0 {
-		return nil, nil
-	}
-	revIDs := slices.Sorted(maps.Keys(authRevs))
-	cands := make([]BridgeCandidate, 0, len(revIDs))
-	for start := 0; start < len(revIDs); start += procQueryBatchSize {
-		chunk := revIDs[start:min(start+procQueryBatchSize, len(revIDs))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		q := `SELECT revision_id, publication_state, payload_json FROM procedures ` +
-			`WHERE revision_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
-		if err := sqlite.ForEach(rx.Conn(), q, func(stmt *sqlite3.Stmt) error {
-			pub := model.ProcedurePublicationState(stmt.ColumnText(1))
-			var rev model.ProcedureRevision
-			if json.Unmarshal([]byte(stmt.ColumnText(2)), &rev) != nil {
-				return nil
-			}
-			cands = append(cands, BridgeCandidate{Revision: rev, Publication: pub})
-			return nil
-		}, args...); err != nil {
-			return nil, err
-		}
-	}
-	if len(cands) == 0 {
-		return nil, nil
-	}
-	return BridgeFromDigests(cands, authRevs, digestRefs, limit), nil
+	return out, nil
 }
 
 func CompactProcedureCard(card *ipc.McpItem) bool {
@@ -340,6 +275,55 @@ func CompactProcedureCard(card *ipc.McpItem) bool {
 	return true
 }
 
+func SyncProcedureSearchDocTx(
+	tx *store.Tx,
+	rev model.ProcedureRevision,
+	pubState model.ProcedurePublicationState,
+	isCurrent bool,
+	occurredAtUS int64,
+) error {
+	if tx == nil {
+		return ErrInvalidInput
+	}
+	if isCurrent && rev.ParentRevisionID != nil {
+		if err := tx.MarkParentSearchDocsHistorical(rev.ParentRevisionID.String()); err != nil {
+			return err
+		}
+	}
+	revID, procID := rev.RevisionID.String(), rev.ProcedureID.String()
+	objKind, cur, lifecycle := "procedure_revision", "historical", "active"
+	if isCurrent {
+		cur = "current"
+	}
+	switch pubState {
+	case model.ProcedureSuperseded, model.ProcedureRolledBack, model.ProcedureSuspended:
+		lifecycle = "terminal"
+	}
+	var repoID, wtID *string
+	if rev.Draft.Scope.RepositoryID != "" {
+		v := rev.Draft.Scope.RepositoryID.String()
+		repoID = &v
+	}
+	if rev.Draft.Scope.WorktreeID != "" {
+		v := rev.Draft.Scope.WorktreeID.String()
+		wtID = &v
+	}
+	ts := rev.CreatedAtUS
+	if occurredAtUS > 0 {
+		ts = occurredAtUS
+	}
+	parts := append([]string{rev.Draft.Title, rev.Draft.Summary}, rev.Draft.Actions.Stages...)
+	parts = append(parts, rev.Draft.When.Goals...)
+	return tx.UpsertRevisionSearchDoc(store.SearchDoc{
+		DocID: revID, RowVariant: "object", CandidateID: &revID, SourceRef: &procID,
+		ObjectKind: &objKind, Currentness: &cur, Lifecycle: &lifecycle,
+		InstructionAuthority: string(model.InstructionAuthorityNone),
+		RepositoryID:         repoID, WorktreeID: wtID,
+		EventTimeUS: ts, RecordedAtUS: ts, TimeDomain: "recorded",
+		RetrievalCompleteness: "complete", Text: strings.Join(parts, "\n"), UpdatedSeq: tx.Seq(),
+	})
+}
+
 func pubRank(p model.ProcedurePublicationState) int {
 	if p == model.ProcedureActiveStable {
 		return 0
@@ -359,58 +343,4 @@ func scopeMatches(scope model.Scope, ctx RouteContext) bool {
 	default:
 		return false
 	}
-}
-
-func loadCurrentProceduresByRevIDs(r *store.ReadTx, revIDs []string) (map[string]store.Procedure, error) {
-	out := make(map[string]store.Procedure, len(revIDs))
-	if len(revIDs) == 0 {
-		return out, nil
-	}
-	unique := make([]string, 0, len(revIDs))
-	seen := make(map[string]struct{}, len(revIDs))
-	for _, id := range revIDs {
-		if id == "" {
-			continue
-		}
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		unique = append(unique, id)
-	}
-	for start := 0; start < len(unique); start += procQueryBatchSize {
-		chunk := unique[start:min(start+procQueryBatchSize, len(unique))]
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		q := `SELECT revision_id, procedure_id, is_current, scope_kind, repository_id, worktree_id, ` +
-			`publication_state, support_state, title, summary, ` +
-			`created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json ` +
-			`FROM procedures WHERE is_current = 1 AND revision_id IN (` + sqlite.Placeholders(len(chunk)) + `)`
-		if err := sqlite.ForEach(r.Conn(), q, func(stmt *sqlite3.Stmt) error {
-			row := store.Procedure{
-				RevisionID:       stmt.ColumnText(0),
-				ProcedureID:      stmt.ColumnText(1),
-				IsCurrent:        stmt.ColumnInt64(2) != 0,
-				ScopeKind:        stmt.ColumnText(3),
-				RepositoryID:     sqlite.ScanNullText(stmt, 4),
-				WorktreeID:       sqlite.ScanNullText(stmt, 5),
-				PublicationState: stmt.ColumnText(6),
-				SupportState:     sqlite.ScanNullText(stmt, 7),
-				Title:            stmt.ColumnText(8),
-				Summary:          stmt.ColumnText(9),
-				CreatedAtUS:      stmt.ColumnInt64(10),
-				OccurredAtUS:     stmt.ColumnInt64(11),
-				IngestedAtUS:     stmt.ColumnInt64(12),
-				UpdatedSeq:       stmt.ColumnInt64(13),
-				PayloadJSON:      stmt.ColumnText(14),
-			}
-			out[row.RevisionID] = row
-			return nil
-		}, args...); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
 }

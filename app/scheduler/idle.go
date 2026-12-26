@@ -286,7 +286,7 @@ func (t *IdleTracker) JobReady(job store.Job, cfg config.DreamingConfig, nowUS i
 		}
 		return t.repoIdle(job.TargetRevision, cfg, nowUS)
 	}
-	if job.Kind == JobKindSemanticSynthesis || job.Kind == JobKindAssetExtraction {
+	if job.Kind == JobKindSemanticSynthesis {
 		t.mu.RLock()
 		ep, ok := t.episodesByRv[job.TargetRevision]
 		if !ok {

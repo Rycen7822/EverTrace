@@ -332,7 +332,7 @@ func (s *Service) handleSearch(
 		return nil, err
 	}
 
-	env := mapQueryResultToEnvelope(reqID, scopeLabel, res.Status, res.Freshness, res.Completeness, res.Items, res.Warnings, res.Truncated, res.NextRefs)
+	env := mapQueryResultToEnvelope(reqID, scopeLabel, res)
 	return s.finalizeOutcome(model.McpActionSearch, env, targetBytesForAction(model.McpActionSearch, cfg)), nil
 }
 
@@ -359,7 +359,7 @@ func (s *Service) handleGet(
 		return nil, err
 	}
 
-	env := mapQueryResultToEnvelope(reqID, scopeLabel, res.Status, res.Freshness, res.Completeness, res.Items, res.Warnings, res.Truncated, res.NextRefs)
+	env := mapQueryResultToEnvelope(reqID, scopeLabel, res)
 	return s.finalizeOutcome(model.McpActionGet, env, targetBytesForAction(model.McpActionGet, cfg)), nil
 }
 
@@ -500,28 +500,18 @@ func workspaceForSearchService(ws wire.PublicWorkspace) string {
 	}
 }
 
-func mapQueryResultToEnvelope(
-	reqID model.RequestID,
-	scopeLabel string,
-	status search.ServiceStatus,
-	freshness string,
-	completeness search.RetrievalCompleteness,
-	items []search.ServiceItem,
-	warnings []string,
-	truncated bool,
-	nextRefs []string,
-) *ipc.McpResultEnvelope {
+func mapQueryResultToEnvelope(reqID model.RequestID, scopeLabel string, res *search.SearchResult) *ipc.McpResultEnvelope {
 	env := &ipc.McpResultEnvelope{
 		SchemaVersion: EnvelopeSchemaVersion,
 		RequestID:     reqID,
-		Status:        mapMcpStatus(string(status)),
+		Status:        mapMcpStatus(string(res.Status)),
 		Scope:         scopeLabel,
-		Freshness:     defaultStr(freshness, "current"),
-		Completeness:  defaultStr(string(completeness), "unknown"),
-		Items:         mapServiceItems(items),
-		Warnings:      codec.NonNilSlice[string](slices.Clone(warnings)),
-		Truncated:     truncated,
-		NextRefs:      codec.NonNilSlice[string](slices.Clone(nextRefs)),
+		Freshness:     defaultStr(res.Freshness, "current"),
+		Completeness:  defaultStr(string(res.Completeness), "unknown"),
+		Items:         mapServiceItems(res.Items),
+		Warnings:      codec.NonNilSlice[string](slices.Clone(res.Warnings)),
+		Truncated:     res.Truncated,
+		NextRefs:      codec.NonNilSlice[string](slices.Clone(res.NextRefs)),
 		AuditRef:      nil,
 	}
 	normalizeEnvelopeSlices(env)

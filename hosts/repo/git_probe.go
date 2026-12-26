@@ -1,15 +1,14 @@
 package repo
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -39,28 +38,21 @@ func DefaultProbeLimits() ProbeLimits {
 }
 
 func (l ProbeLimits) Validate() error {
-	if l.MaxStdoutBytes <= 0 ||
-		l.MaxStderrBytes <= 0 ||
-		l.MaxRecords <= 0 ||
-		l.MaxUntrackedPaths <= 0 ||
-		l.MaxDiffBytes <= 0 ||
-		l.MaxDuration <= 0 {
+	if l.MaxStdoutBytes <= 0 || l.MaxStderrBytes <= 0 || l.MaxRecords <= 0 ||
+		l.MaxUntrackedPaths <= 0 || l.MaxDiffBytes <= 0 || l.MaxDuration <= 0 {
 		return ErrInvalidInput
 	}
 	return nil
 }
 
-type GitOid struct {
-	value string
-}
+type GitOid struct{ value string }
 
 func ParseGitOid(value string) (GitOid, error) {
 	if len(value) != 40 && len(value) != 64 {
 		return GitOid{}, ErrInvalidInput
 	}
 	for i := 0; i < len(value); i++ {
-		c := value[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if c := value[i]; !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return GitOid{}, ErrInvalidInput
 		}
 	}
@@ -70,27 +62,19 @@ func ParseGitOid(value string) (GitOid, error) {
 func (o GitOid) String() string { return o.value }
 func (o GitOid) IsZero() bool   { return o.value == "" }
 
+func isAllZeroOid(value string) bool {
+	return (len(value) == 40 || len(value) == 64) && strings.Trim(value, "0") == ""
+}
+
 type GitProbeOpKind uint8
 
 const (
 	OpRevParseIdentity GitProbeOpKind = iota + 1
-	OpStatusPorcelainV2Branch
-	OpStatusPorcelainV2
-	OpMergeBase
-	OpCatFileBatchCheck
-	OpLsFilesStage
-	OpLsFilesOthersStandard
-	OpLsFilesOthersIncludingIgnored
-	OpDiffBinary
-	OpDiffCachedBinary
+	OpWorktreeListPorcelain
+	OpConfigCoreWorktree
 )
 
-type GitProbeOp struct {
-	Kind     GitProbeOpKind
-	Previous GitOid
-	Current  GitOid
-	Oid      GitOid
-}
+type GitProbeOp struct{ Kind GitProbeOpKind }
 
 func (op GitProbeOp) Argv() ([]string, error) {
 	switch op.Kind {
@@ -99,49 +83,13 @@ func (op GitProbeOp) Argv() ([]string, error) {
 			"--no-pager", "rev-parse",
 			"--is-inside-work-tree", "--show-toplevel", "--git-dir", "--git-common-dir", "--show-object-format",
 		}, nil
-	case OpStatusPorcelainV2Branch:
-		return []string{"--no-pager", "status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all"}, nil
-	case OpStatusPorcelainV2:
-		return []string{"--no-pager", "status", "--porcelain=v2", "-z", "--untracked-files=all"}, nil
-	case OpMergeBase:
-		if op.Previous.IsZero() || op.Current.IsZero() {
-			return nil, ErrInvalidInput
-		}
-		return []string{"--no-pager", "merge-base", op.Previous.String(), op.Current.String()}, nil
-	case OpCatFileBatchCheck:
-		if op.Oid.IsZero() {
-			return nil, ErrInvalidInput
-		}
-		return []string{"--no-pager", "cat-file", "--batch-check"}, nil
-	case OpLsFilesStage:
-		return []string{"--no-pager", "ls-files", "--stage", "-z"}, nil
-	case OpLsFilesOthersStandard:
-		return []string{"--no-pager", "ls-files", "--others", "-z", "--exclude-standard"}, nil
-	case OpLsFilesOthersIncludingIgnored:
-		return []string{"--no-pager", "ls-files", "--others", "-z"}, nil
-	case OpDiffBinary:
-		return []string{"--no-pager", "diff", "--binary", "--no-ext-diff", "--no-textconv"}, nil
-	case OpDiffCachedBinary:
-		return []string{"--no-pager", "diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv"}, nil
+	case OpWorktreeListPorcelain:
+		return []string{"--no-pager", "worktree", "list", "--porcelain", "-z"}, nil
+	case OpConfigCoreWorktree:
+		return []string{"--no-pager", "config", "--local", "--get", "core.worktree"}, nil
 	default:
 		return nil, ErrInvalidInput
 	}
-}
-
-func (op GitProbeOp) stdoutLimit(limits ProbeLimits) int {
-	switch op.Kind {
-	case OpDiffBinary, OpDiffCachedBinary:
-		return limits.MaxDiffBytes
-	default:
-		return limits.MaxStdoutBytes
-	}
-}
-
-func (op GitProbeOp) stdinBytes() []byte {
-	if op.Kind == OpCatFileBatchCheck && !op.Oid.IsZero() {
-		return []byte(op.Oid.String() + "\n")
-	}
-	return nil
 }
 
 func HermeticGitEnv() []string {
@@ -163,54 +111,11 @@ func HermeticGitEnv() []string {
 
 func resolveHermeticGitBinary() (string, error) {
 	for _, candidate := range []string{"/usr/bin/git", "/bin/git"} {
-		st, err := os.Stat(candidate)
-		if err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+		if st, err := os.Stat(candidate); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
 			return candidate, nil
 		}
 	}
 	return "", &ProbeUnavailableError{Reason: ReasonSpawnFailed}
-}
-
-type ProbeField string
-
-const (
-	ProbeFieldHeadOid             ProbeField = "head_oid"
-	ProbeFieldBranchRef           ProbeField = "branch_ref"
-	ProbeFieldTrackedDiff         ProbeField = "tracked_diff"
-	ProbeFieldIndex               ProbeField = "index"
-	ProbeFieldUntrackedManifest   ProbeField = "untracked_manifest"
-	ProbeFieldRefTips             ProbeField = "ref_tips"
-	ProbeFieldWorktreeList        ProbeField = "worktree_list"
-	ProbeFieldRemoteFingerprints  ProbeField = "remote_fingerprints"
-	ProbeFieldCommonDirFilesystem ProbeField = "common_dir_filesystem"
-	ProbeFieldContinuityAncestry  ProbeField = "continuity_ancestry"
-)
-
-func (f ProbeField) SnapshotField() (SnapshotField, bool) {
-	switch f {
-	case ProbeFieldHeadOid:
-		return FieldHeadOid, true
-	case ProbeFieldBranchRef:
-		return FieldBranchRef, true
-	case ProbeFieldTrackedDiff:
-		return FieldTrackedDiffDigest, true
-	case ProbeFieldIndex:
-		return FieldIndexDigest, true
-	case ProbeFieldUntrackedManifest:
-		return FieldUntrackedManifestDigest, true
-	default:
-		return "", false
-	}
-}
-
-type ProbeOmission struct {
-	Field  ProbeField
-	Reason ProbeUnavailableReason
-}
-
-type RefTip struct {
-	Name string
-	Oid  GitOid
 }
 
 type WorktreeAdminEntry struct {
@@ -223,38 +128,22 @@ type WorktreeAdminEntry struct {
 	Prunable bool
 }
 
-type AdminPathProbe struct {
-	Path    string
-	Present bool
-}
-
 type GitProbeEvidence struct {
-	ProbeSchemaVersion      uint32
-	CandidatePath           string
-	OccurredAtUs            int64
-	EvidenceRefs            []string
-	UnavailableReason       *ProbeUnavailableReason
-	WorktreeRoot            *string
-	WorktreeRootFilesystem  *FilesystemIdentity
-	GitDir                  *string
-	CommonDir               *string
-	CommonDirFilesystem     *FilesystemIdentity
-	ObjectFormat            GitObjectFormat
-	HeadOid                 *GitOid
-	HeadAncestors           []GitOid
-	HeadDescendants         []GitOid
-	BranchRef               *string
-	DetachedHead            *bool
-	TrackedDiffDigest       *string
-	IndexDigest             *string
-	UntrackedManifestDigest *string
-	RefTips                 []RefTip
-	WorktreeEntries         []WorktreeAdminEntry
-	WorktreeListComplete    bool
-	RemoteFingerprints      []string
-	GitOperation            GitOperation
-	AdminPathProbes         []AdminPathProbe
-	Omissions               []ProbeOmission
+	ProbeSchemaVersion   uint32
+	CandidatePath        string
+	OccurredAtUs         int64
+	EvidenceRefs         []string
+	UnavailableReason    *ProbeUnavailableReason
+	WorktreeRoot         *string
+	GitDir               *string
+	CommonDir            *string
+	CommonDirFilesystem  *FilesystemIdentity
+	ObjectFormat         GitObjectFormat
+	HeadOid              *GitOid
+	BranchRef            *string
+	DetachedHead         *bool
+	WorktreeEntries      []WorktreeAdminEntry
+	WorktreeListComplete bool
 }
 
 func unavailableEvidence(candidatePath string, occurredAtUs int64, refs []string, reason ProbeUnavailableReason) GitProbeEvidence {
@@ -265,7 +154,6 @@ func unavailableEvidence(candidatePath string, occurredAtUs int64, refs []string
 		OccurredAtUs:       occurredAtUs,
 		EvidenceRefs:       slices.Clone(refs),
 		UnavailableReason:  &r,
-		GitOperation:       GitOpNone,
 	}
 }
 
@@ -277,11 +165,30 @@ type commandOutput struct {
 	timedOut  bool
 }
 
-func effectiveContext(ctx context.Context, maxDuration time.Duration) (context.Context, context.CancelFunc) {
-	if ctx == nil {
-		ctx = context.Background()
+type limitWriter struct {
+	buf       bytes.Buffer
+	limit     int
+	keep      bool
+	truncated *atomic.Bool
+	onExceed  func()
+}
+
+func (w *limitWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.limit {
+		if w.keep {
+			if rem := w.limit - w.buf.Len(); rem > 0 {
+				w.buf.Write(p[:rem])
+			}
+		}
+		if w.truncated.CompareAndSwap(false, true) && w.onExceed != nil {
+			w.onExceed()
+		}
+		return len(p), nil
 	}
-	return context.WithTimeout(ctx, maxDuration)
+	if w.keep {
+		w.buf.Write(p)
+	}
+	return len(p), nil
 }
 
 func runOp(ctx context.Context, cwd string, op GitProbeOp, limits ProbeLimits) (commandOutput, *ProbeUnavailableError) {
@@ -295,255 +202,65 @@ func runOp(ctx context.Context, cwd string, op GitProbeOp, limits ProbeLimits) (
 	if err != nil {
 		return commandOutput{}, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
 	}
-	gitBin, binErr := resolveHermeticGitBinary()
-	if binErr != nil {
+	gitBin, err := resolveHermeticGitBinary()
+	if err != nil {
 		return commandOutput{}, &ProbeUnavailableError{Reason: ReasonSpawnFailed}
 	}
 
-	runCtx, cancel := effectiveContext(ctx, limits.MaxDuration)
+	runCtx, cancel := context.WithTimeout(ctx, limits.MaxDuration)
 	defer cancel()
-	if runCtx.Err() != nil {
-		return commandOutput{}, &ProbeUnavailableError{Reason: ReasonTimeout}
-	}
 
-	cmd := exec.Command(gitBin, argv...)
+	cmd := exec.CommandContext(runCtx, gitBin, argv...)
 	cmd.Dir = cwd
 	cmd.Env = HermeticGitEnv()
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return commandOutput{}, &ProbeUnavailableError{Reason: ReasonSpawnFailed}
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return commandOutput{}, &ProbeUnavailableError{Reason: ReasonSpawnFailed}
-	}
-	stdinData := op.stdinBytes()
-	var stdinPipe io.WriteCloser
-	if stdinData != nil {
-		stdinPipe, err = cmd.StdinPipe()
-		if err != nil {
-			return commandOutput{}, &ProbeUnavailableError{Reason: ReasonSpawnFailed}
-		}
-	}
-
-	if err := cmd.Start(); err != nil {
-		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EACCES) || errors.Is(err, syscall.EPERM) {
-			return commandOutput{}, &ProbeUnavailableError{Reason: ReasonPermissionDenied}
-		}
-		return commandOutput{}, &ProbeUnavailableError{Reason: ReasonSpawnFailed}
-	}
-
-	pid := cmd.Process.Pid
 	killGroup := func() {
-		if pid > 0 {
-			_ = unix.Kill(-pid, unix.SIGKILL)
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			_ = unix.Kill(-cmd.Process.Pid, unix.SIGKILL)
+			_ = cmd.Process.Kill()
 		}
-		_ = cmd.Process.Kill()
 	}
-
-	var (
-		truncated atomic.Bool
-		timedOut  atomic.Bool
-		done      = make(chan struct{})
-	)
-	go func() {
-		select {
-		case <-runCtx.Done():
-			timedOut.Store(true)
-			killGroup()
-		case <-done:
-		}
-	}()
-
-	var (
-		stdoutBytes []byte
-		wg          sync.WaitGroup
-	)
-	stdoutLimit := op.stdoutLimit(limits)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		stdoutBytes = readBoundedPipe(stdoutPipe, stdoutLimit, &truncated, killGroup)
-	}()
-	go func() {
-		defer wg.Done()
-		_ = readBoundedPipe(stderrPipe, limits.MaxStderrBytes, &truncated, killGroup)
-	}()
-
-	stdinErrCh := make(chan error, 1)
-	if stdinPipe != nil {
-		go func() {
-			_, werr := stdinPipe.Write(stdinData)
-			cerr := stdinPipe.Close()
-			if werr != nil {
-				stdinErrCh <- werr
-				return
-			}
-			stdinErrCh <- cerr
-		}()
-	} else {
-		stdinErrCh <- nil
-	}
-
-	stdinErr := <-stdinErrCh
-	if stdinErr != nil && !truncated.Load() && !timedOut.Load() {
+	cmd.Cancel = func() error {
 		killGroup()
+		return nil
 	}
 
-	wg.Wait()
-	waitErr := cmd.Wait()
-	close(done)
+	var truncated atomic.Bool
+	stdoutW := &limitWriter{limit: limits.MaxStdoutBytes, keep: true, truncated: &truncated, onExceed: killGroup}
+	stderrW := &limitWriter{limit: limits.MaxStderrBytes, keep: false, truncated: &truncated, onExceed: killGroup}
+	cmd.Stdout = stdoutW
+	cmd.Stderr = stderrW
 
+	runErr := cmd.Run()
 	out := commandOutput{
-		stdout:    stdoutBytes,
+		stdout:    stdoutW.buf.Bytes(),
 		truncated: truncated.Load(),
-		timedOut:  timedOut.Load(),
+		timedOut:  runCtx.Err() != nil,
 	}
-	if waitErr == nil {
+	if runErr == nil {
 		out.code = 0
 		out.hasCode = true
-	} else {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Exited() {
-				out.code = ws.ExitStatus()
-				out.hasCode = true
-			}
-		} else if !out.truncated && !out.timedOut {
-			return commandOutput{}, &ProbeUnavailableError{Reason: ReasonSpawnFailed}
+		return out, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Exited() {
+			out.code = ws.ExitStatus()
+			out.hasCode = true
 		}
+		return out, nil
 	}
-	if stdinErr != nil && !out.truncated && !out.timedOut && (!out.hasCode || out.code == 0) {
-		return commandOutput{}, &ProbeUnavailableError{Reason: ReasonSpawnFailed}
+	if out.truncated || out.timedOut {
+		return out, nil
 	}
-	return out, nil
-}
-
-func readBoundedPipe(r io.Reader, limit int, truncated *atomic.Bool, onTruncate func()) []byte {
-	var out []byte
-	buf := make([]byte, 8192)
-	for {
-		n, err := r.Read(buf)
-		if n > 0 {
-			rem := limit - len(out)
-			if n > rem {
-				if rem > 0 {
-					out = append(out, buf[:rem]...)
-				}
-				if truncated.CompareAndSwap(false, true) && onTruncate != nil {
-					onTruncate()
-				}
-				_, _ = io.Copy(io.Discard, r)
-				return out
-			}
-			out = append(out, buf[:n]...)
-		}
-		if err != nil {
-			return out
-		}
+	if errors.Is(runErr, os.ErrPermission) || errors.Is(runErr, syscall.EACCES) || errors.Is(runErr, syscall.EPERM) {
+		return commandOutput{}, &ProbeUnavailableError{Reason: ReasonPermissionDenied}
 	}
-}
-
-type batchCheckPresence uint8
-
-const (
-	batchMissing batchCheckPresence = iota + 1
-	batchCommit
-	batchNonCommit
-)
-
-func parseBatchCheckPresence(stdout []byte, oid GitOid) (batchCheckPresence, bool) {
-	if !utf8.Valid(stdout) {
-		return 0, false
-	}
-	text := string(stdout)
-	text = strings.TrimSuffix(text, "\n")
-	if text == "" || strings.ContainsRune(text, '\n') || strings.ContainsRune(text, '\r') {
-		return 0, false
-	}
-	fields := strings.Split(text, " ")
-	if len(fields) < 2 || fields[0] != oid.String() {
-		return 0, false
-	}
-	if fields[1] == "missing" {
-		if len(fields) != 2 {
-			return 0, false
-		}
-		return batchMissing, true
-	}
-	if len(fields) != 3 || fields[2] == "" {
-		return 0, false
-	}
-	for i := 0; i < len(fields[2]); i++ {
-		if fields[2][i] < '0' || fields[2][i] > '9' {
-			return 0, false
-		}
-	}
-	if fields[1] == "commit" {
-		return batchCommit, true
-	}
-	return batchNonCommit, true
-}
-
-func classifyBatchCheckOutput(out commandOutput, oid GitOid) (batchCheckPresence, *ProbeUnavailableError) {
-	if out.timedOut {
-		return 0, &ProbeUnavailableError{Reason: ReasonTimeout}
-	}
-	if out.truncated {
-		return 0, &ProbeUnavailableError{Reason: ReasonOutputLimitExceeded}
-	}
-	if !out.hasCode || out.code != 0 {
-		return 0, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
-	presence, ok := parseBatchCheckPresence(out.stdout, oid)
-	if !ok {
-		return 0, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
-	return presence, nil
-}
-
-func classifyContinuityBase(out commandOutput) (*GitOid, *ProbeUnavailableError) {
-	if out.timedOut {
-		return nil, &ProbeUnavailableError{Reason: ReasonTimeout}
-	}
-	if out.truncated {
-		return nil, &ProbeUnavailableError{Reason: ReasonOutputLimitExceeded}
-	}
-	if !out.hasCode {
-		return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
-	switch out.code {
-	case 0:
-		text := strings.TrimSuffix(string(out.stdout), "\n")
-		if len(text) == len(out.stdout) {
-			return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-		}
-		oid, err := ParseGitOid(text)
-		if err != nil {
-			return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-		}
-		return &oid, nil
-	case 1:
-		if len(out.stdout) == 0 {
-			return nil, nil
-		}
-		return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	default:
-		return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
+	return commandOutput{}, &ProbeUnavailableError{Reason: ReasonSpawnFailed}
 }
 
 func ProbeRepository(
-	ctx context.Context,
-	candidatePath string,
-	trust HostTrustDecision,
-	evidenceRefs []string,
-	occurredAtUs int64,
-	limits ProbeLimits,
-	knownAdminPaths []string,
-	knownHeadOids []GitOid,
+	ctx context.Context, candidatePath string, trust HostTrustDecision, evidenceRefs []string, occurredAtUs int64, limits ProbeLimits,
 ) (GitProbeEvidence, error) {
 	if err := limits.Validate(); err != nil {
 		return GitProbeEvidence{}, err
@@ -551,276 +268,265 @@ func ProbeRepository(
 	if occurredAtUs < 0 || len(evidenceRefs) == 0 || !filepath.IsAbs(candidatePath) {
 		return GitProbeEvidence{}, ErrInvalidInput
 	}
-	runCtx, cancel := effectiveContext(ctx, limits.MaxDuration)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(ctx, limits.MaxDuration)
 	defer cancel()
 
-	if !trust.PermitsContentProbe() {
-		return unavailableEvidence(candidatePath, occurredAtUs, evidenceRefs, ReasonTrustDenied), nil
+	unavail := func(r ProbeUnavailableReason) (GitProbeEvidence, error) {
+		return unavailableEvidence(candidatePath, occurredAtUs, evidenceRefs, r), nil
 	}
-
+	if !trust.PermitsContentProbe() {
+		return unavail(ReasonTrustDenied)
+	}
 	fi, err := os.Lstat(candidatePath)
 	if err != nil {
-		return unavailableEvidence(candidatePath, occurredAtUs, evidenceRefs, mapFSError(err)), nil
+		return unavail(mapFSError(err))
 	}
 	if !fi.IsDir() {
-		return unavailableEvidence(candidatePath, occurredAtUs, evidenceRefs, ReasonNonGit), nil
+		return unavail(ReasonNonGit)
 	}
-
 	commandCwd, err := filepath.EvalSymlinks(candidatePath)
 	if err != nil {
-		return unavailableEvidence(candidatePath, occurredAtUs, evidenceRefs, mapFSError(err)), nil
+		return unavail(mapFSError(err))
 	}
 
-	adminProbes := make([]AdminPathProbe, 0, len(knownAdminPaths))
-	for _, p := range knownAdminPaths {
-		_, statErr := os.Stat(p)
-		adminProbes = append(adminProbes, AdminPathProbe{
-			Path:    p,
-			Present: statErr == nil,
-		})
+	idOut, idErr := runOp(runCtx, commandCwd, GitProbeOp{Kind: OpRevParseIdentity}, limits)
+	if idErr != nil {
+		return unavail(idErr.Reason)
 	}
+	if idOut.timedOut {
+		return unavail(ReasonTimeout)
+	}
+	if idOut.truncated {
+		return unavail(ReasonCorruptAdminMetadata)
+	}
+	if !idOut.hasCode || idOut.code != 0 {
+		hasSigns, signErr := WorkspaceHasGitSigns(runCtx, commandCwd)
+		if signErr != nil {
+			var pue *ProbeUnavailableError
+			if errors.As(signErr, &pue) {
+				return unavail(pue.Reason)
+			}
+			return unavail(ReasonCorruptAdminMetadata)
+		}
+		if !hasSigns && idOut.hasCode && idOut.code == 128 {
+			return unavail(ReasonNonGit)
+		}
+		return unavail(ReasonCorruptAdminMetadata)
+	}
+	if !utf8.Valid(idOut.stdout) {
+		return unavail(ReasonCorruptAdminMetadata)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(idOut.stdout), "\n"), "\n")
+	if len(lines) != 5 || lines[0] != "true" {
+		return unavail(ReasonCorruptAdminMetadata)
+	}
+
+	canon := func(p string) string {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return resolved
+		}
+		return p
+	}
+	wtRoot := canon(lines[1])
+	gitDirPath := canon(absolutizePath(commandCwd, lines[2]))
+	commonDirPath := canon(absolutizePath(commandCwd, lines[3]))
+	objFmt, err := ParseGitObjectFormat(lines[4])
+	if err != nil {
+		return unavail(ReasonCorruptAdminMetadata)
+	}
+	commonFS, fsErr := filesystemIdentity(commonDirPath)
+	if fsErr != nil {
+		return unavail(fsErr.Reason)
+	}
+
 	evidence := GitProbeEvidence{
 		ProbeSchemaVersion:   GitProbeSchemaVersion,
 		CandidatePath:        candidatePath,
 		OccurredAtUs:         occurredAtUs,
 		EvidenceRefs:         slices.Clone(evidenceRefs),
+		WorktreeRoot:         &wtRoot,
+		GitDir:               &gitDirPath,
+		CommonDir:            &commonDirPath,
+		CommonDirFilesystem:  &commonFS,
+		ObjectFormat:         objFmt,
 		WorktreeListComplete: true,
-		GitOperation:         GitOpNone,
-		AdminPathProbes:      adminProbes,
 	}
 
-	idOut, idErr := runOp(runCtx, commandCwd, GitProbeOp{Kind: OpRevParseIdentity}, limits)
-	if idErr != nil {
-		r := idErr.Reason
-		evidence.UnavailableReason = &r
-		return evidence, nil
-	}
-	if idOut.timedOut {
-		r := ReasonTimeout
-		evidence.UnavailableReason = &r
-		return evidence, nil
-	}
-	if idOut.truncated {
-		r := ReasonCorruptAdminMetadata
-		evidence.UnavailableReason = &r
-		return evidence, nil
-	}
-	if !idOut.hasCode || idOut.code != 0 {
-		hasSigns, signErr := WorkspaceHasGitSigns(runCtx, commandCwd)
-		var r ProbeUnavailableReason
-		if signErr != nil {
-			var pue *ProbeUnavailableError
-			if errors.As(signErr, &pue) {
-				r = pue.Reason
-			} else {
-				r = ReasonCorruptAdminMetadata
-			}
-		} else if !hasSigns && idOut.hasCode && idOut.code == 128 {
-			r = ReasonNonGit
-		} else {
-			r = ReasonCorruptAdminMetadata
+	wtOut, wtErr := runOp(runCtx, commandCwd, GitProbeOp{Kind: OpWorktreeListPorcelain}, limits)
+	if wtErr == nil && !wtOut.timedOut && !wtOut.truncated && wtOut.hasCode && wtOut.code == 0 {
+		entries := parseWorktreeListPorcelain(runCtx, wtOut.stdout, commonDirPath, wtRoot, gitDirPath, limits)
+		if len(entries) > limits.MaxRecords {
+			evidence.WorktreeListComplete = false
+			entries = entries[:limits.MaxRecords]
 		}
-		evidence.UnavailableReason = &r
-		return evidence, nil
-	}
-
-	if !utf8.Valid(idOut.stdout) {
-		r := ReasonCorruptAdminMetadata
-		evidence.UnavailableReason = &r
-		return evidence, nil
-	}
-	lines := splitLines(string(idOut.stdout))
-	if len(lines) != 5 || lines[0] != "true" {
-		r := ReasonCorruptAdminMetadata
-		evidence.UnavailableReason = &r
-		return evidence, nil
-	}
-
-	wtRoot := lines[1]
-	evidence.WorktreeRoot = &wtRoot
-	wtFS, fsErr := filesystemIdentity(wtRoot)
-	if fsErr != nil {
-		r := ReasonPathMissing
-		evidence.UnavailableReason = &r
-		return evidence, nil
-	}
-	evidence.WorktreeRootFilesystem = &wtFS
-
-	gitDirPath := pinnedAbsolutize(commandCwd, "", lines[2])
-	commonDirPath := pinnedAbsolutize(commandCwd, "", lines[3])
-	if canon, err := filepath.EvalSymlinks(gitDirPath); err == nil {
-		gitDirPath = canon
-	}
-	if canon, err := filepath.EvalSymlinks(commonDirPath); err == nil {
-		commonDirPath = canon
-	}
-	evidence.GitDir = &gitDirPath
-	evidence.CommonDir = &commonDirPath
-
-	objFmt, err := ParseGitObjectFormat(lines[4])
-	if err != nil {
-		r := ReasonCorruptAdminMetadata
-		evidence.UnavailableReason = &r
-		return evidence, nil
-	}
-	evidence.ObjectFormat = objFmt
-
-	if commonFS, err := filesystemIdentity(commonDirPath); err != nil {
-		evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-			Field:  ProbeFieldCommonDirFilesystem,
-			Reason: err.Reason,
-		})
+		evidence.WorktreeEntries = entries
 	} else {
-		evidence.CommonDirFilesystem = &commonFS
+		evidence.WorktreeListComplete = false
 	}
 
-	refMap := readRefsFromDisk(commonDirPath, limits, &evidence)
-	head, headErr := readHeadFromDisk(gitDirPath, refMap)
-	if headErr != nil {
-		r := headErr.Reason
-		evidence.UnavailableReason = &r
-		return evidence, nil
-	}
-	evidence.HeadOid = head.oid
-	evidence.BranchRef = head.branch
-	detached := head.detached
-	evidence.DetachedHead = &detached
-
-	gitCfg := readGitConfigOnDisk(commonDirPath, limits)
-	applyRemoteConfigToEvidence(gitCfg, &evidence)
-	readWorktreesFromDisk(commonDirPath, gitDirPath, true, refMap, gitCfg, limits, &evidence)
-
-	if err := probeStatusAndVerifyHead(runCtx, commandCwd, limits, &evidence); err != nil {
-		return GitProbeEvidence{}, err
-	}
-	probeGitOperation(runCtx, commandCwd, limits, &evidence)
-	probeContinuity(runCtx, commandCwd, limits, &evidence, knownHeadOids)
-	return evidence, nil
-}
-
-func probeContinuity(
-	ctx context.Context,
-	cwd string,
-	limits ProbeLimits,
-	evidence *GitProbeEvidence,
-	knownHeadOids []GitOid,
-) {
-	if evidence.HeadOid == nil {
-		return
-	}
-	head := *evidence.HeadOid
-	known := make([]GitOid, 0, len(knownHeadOids))
-	seen := make(map[string]struct{}, len(knownHeadOids))
-	for _, k := range knownHeadOids {
-		if k.IsZero() {
-			continue
-		}
-		if _, dup := seen[k.String()]; !dup {
-			seen[k.String()] = struct{}{}
-			known = append(known, k)
-		}
-	}
-	slices.SortFunc(known, func(a, b GitOid) int { return strings.Compare(a.String(), b.String()) })
-	if len(known) > limits.MaxRecords {
-		evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-			Field:  ProbeFieldContinuityAncestry,
-			Reason: ReasonOutputLimitExceeded,
-		})
-		known = known[:limits.MaxRecords]
-	}
-
-	headVerifiedByStatus := true
-	for _, om := range evidence.Omissions {
-		if om.Field == ProbeFieldTrackedDiff || om.Field == ProbeFieldIndex {
-			headVerifiedByStatus = false
+	hasCandidate := false
+	for i := range evidence.WorktreeEntries {
+		e := &evidence.WorktreeEntries[i]
+		if e.Path == wtRoot {
+			hasCandidate = true
+			if e.GitDir == nil {
+				g := gitDirPath
+				e.GitDir = &g
+			}
+			evidence.HeadOid, evidence.BranchRef = e.Head, e.Branch
+			d := e.Detached
+			evidence.DetachedHead = &d
 			break
 		}
 	}
-
-	var ancestors, descendants []GitOid
-	for _, knownHead := range known {
-		if headVerifiedByStatus && knownHead == head {
-			ancestors = append(ancestors, knownHead)
-			continue
-		}
-		out, perr := runOp(ctx, cwd, GitProbeOp{Kind: OpCatFileBatchCheck, Oid: knownHead}, limits)
-		if perr != nil {
-			evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-				Field:  ProbeFieldContinuityAncestry,
-				Reason: perr.Reason,
-			})
-			continue
-		}
-		presence, cerr := classifyBatchCheckOutput(out, knownHead)
-		if cerr != nil {
-			evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-				Field:  ProbeFieldContinuityAncestry,
-				Reason: cerr.Reason,
-			})
-			continue
-		}
-		switch presence {
-		case batchMissing:
-		case batchNonCommit:
-			evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-				Field:  ProbeFieldContinuityAncestry,
-				Reason: ReasonCorruptAdminMetadata,
-			})
-		case batchCommit:
-			mbOut, mbErr := runOp(ctx, cwd, GitProbeOp{
-				Kind:     OpMergeBase,
-				Previous: knownHead,
-				Current:  head,
-			}, limits)
-			if mbErr != nil {
-				evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-					Field:  ProbeFieldContinuityAncestry,
-					Reason: mbErr.Reason,
-				})
-				continue
-			}
-			base, bErr := classifyContinuityBase(mbOut)
-			if bErr != nil {
-				evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-					Field:  ProbeFieldContinuityAncestry,
-					Reason: bErr.Reason,
-				})
-				continue
-			}
-			if base != nil {
-				if *base == knownHead {
-					ancestors = append(ancestors, knownHead)
-				} else if *base == head {
-					descendants = append(descendants, knownHead)
-				}
-			}
-		}
+	if !hasCandidate {
+		g := gitDirPath
+		evidence.WorktreeEntries = append(evidence.WorktreeEntries, WorktreeAdminEntry{Path: wtRoot, GitDir: &g})
 	}
-	evidence.HeadAncestors = ancestors
-	evidence.HeadDescendants = descendants
+	return evidence, nil
 }
 
-func pinnedAbsolutize(cwd, logicalRoot, value string) string {
+func parseWorktreeListPorcelain(
+	ctx context.Context, raw []byte, commonDir, candRoot, candGitDir string, limits ProbeLimits,
+) []WorktreeAdminEntry {
+	linkedGitDirs := loadLinkedWorktreeGitDirs(commonDir)
+	var (
+		entries       []WorktreeAdminEntry
+		cur           WorktreeAdminEntry
+		hasPath, bare bool
+		idx           int
+	)
+	flush := func() {
+		if !hasPath {
+			return
+		}
+		isMain := idx == 0
+		idx++
+		reset := func() { hasPath, bare, cur = false, false, WorktreeAdminEntry{} }
+		if bare {
+			reset()
+			return
+		}
+		if canon, err := filepath.EvalSymlinks(cur.Path); err == nil {
+			cur.Path = canon
+		}
+		if isMain && cur.Path == commonDir {
+			wtPath, ok := resolveCoreWorktree(ctx, commonDir, limits)
+			if !ok {
+				reset()
+				return
+			}
+			cur.Path = wtPath
+		}
+		switch {
+		case cur.Path == candRoot:
+			g := candGitDir
+			cur.GitDir = &g
+		case isMain:
+			g := commonDir
+			cur.GitDir = &g
+		default:
+			if g, ok := linkedGitDirs[cur.Path]; ok {
+				cp := g
+				cur.GitDir = &cp
+			}
+		}
+		entries = append(entries, cur)
+		reset()
+	}
+
+	for _, field := range bytes.Split(raw, []byte{0}) {
+		if len(field) == 0 {
+			flush()
+			if len(entries) > limits.MaxRecords {
+				return entries
+			}
+			continue
+		}
+		line := string(field)
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			cur.Path = strings.TrimPrefix(line, "worktree ")
+			hasPath = true
+		case strings.HasPrefix(line, "HEAD "):
+			if h := strings.TrimPrefix(line, "HEAD "); !isAllZeroOid(h) {
+				if oid, err := ParseGitOid(h); err == nil {
+					cur.Head = &oid
+				}
+			}
+		case strings.HasPrefix(line, "branch "):
+			b := strings.TrimPrefix(line, "branch ")
+			cur.Branch = &b
+		case line == "detached":
+			cur.Detached = true
+		case line == "bare":
+			bare = true
+		case line == "locked" || strings.HasPrefix(line, "locked "):
+			cur.Locked = true
+		case line == "prunable" || strings.HasPrefix(line, "prunable "):
+			cur.Prunable = true
+		}
+	}
+	flush()
+	return entries
+}
+
+func resolveCoreWorktree(ctx context.Context, commonDir string, limits ProbeLimits) (string, bool) {
+	out, err := runOp(ctx, commonDir, GitProbeOp{Kind: OpConfigCoreWorktree}, limits)
+	if err != nil || out.timedOut || out.truncated || !out.hasCode || out.code != 0 || !utf8.Valid(out.stdout) {
+		return "", false
+	}
+	val := strings.TrimRight(string(out.stdout), "\r\n")
+	if val == "" {
+		return "", false
+	}
+	p := absolutizePath(commonDir, val)
+	if canon, err := filepath.EvalSymlinks(p); err == nil {
+		p = canon
+	}
+	return p, true
+}
+
+func loadLinkedWorktreeGitDirs(commonDir string) map[string]string {
+	wtRoot := filepath.Join(commonDir, "worktrees")
+	dirEntries, err := os.ReadDir(wtRoot)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]string, len(dirEntries))
+	for _, de := range dirEntries {
+		if !de.IsDir() {
+			continue
+		}
+		adminDir := filepath.Join(wtRoot, de.Name())
+		raw, err := os.ReadFile(filepath.Join(adminDir, "gitdir"))
+		if err != nil {
+			continue
+		}
+		target := strings.TrimRight(string(raw), "\r\n")
+		if target == "" {
+			continue
+		}
+		wtPath := filepath.Clean(filepath.Dir(absolutizePath(adminDir, target)))
+		if canon, err := filepath.EvalSymlinks(wtPath); err == nil {
+			wtPath = canon
+		}
+		if canon, err := filepath.EvalSymlinks(adminDir); err == nil {
+			adminDir = canon
+		}
+		out[wtPath] = adminDir
+	}
+	return out
+}
+
+func absolutizePath(cwd, value string) string {
 	if filepath.IsAbs(value) {
 		return filepath.Clean(value)
 	}
-	base := cwd
-	if logicalRoot != "" {
-		base = logicalRoot
-	}
-	return filepath.Join(base, value)
-}
-
-func splitLines(text string) []string {
-	text = strings.TrimSuffix(text, "\n")
-	if text == "" {
-		return nil
-	}
-	lines := strings.Split(text, "\n")
-	for i := range lines {
-		lines[i] = strings.TrimSuffix(lines[i], "\r")
-	}
-	return lines
+	return filepath.Join(cwd, value)
 }
 
 type DefaultGitProbe struct{}

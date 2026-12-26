@@ -38,277 +38,59 @@ func makePrivateTempDir(t *testing.T) string {
 	return dir
 }
 
-func mustOid(t *testing.T, ch string) GitOid {
-	t.Helper()
-	oid, err := ParseGitOid(strings.Repeat(ch, 40))
-	if err != nil {
-		t.Fatalf("ParseGitOid: %v", err)
-	}
-	return oid
-}
-
-func TestArgvAuditOnlyAllowlistedReadOnlyOps(t *testing.T) {
-	allowedSubcommands := []string{
-		"rev-parse", "status", "merge-base", "cat-file", "diff", "ls-files",
-	}
-	forbidden := []string{
-		"add", "am", "apply", "bisect", "branch", "checkout", "cherry-pick",
-		"clean", "clone", "commit", "fetch", "gc", "init", "merge", "mv",
-		"prune", "pull", "push", "rebase", "reflog", "remote", "remove",
-		"repair", "reset", "restore", "revert", "rm", "stash", "submodule",
-		"switch", "tag", "update-ref", "write-tree", "hash-object", "config-set",
-	}
+func TestArgvAuditAndHermeticGitEnv(t *testing.T) {
+	allowed := []string{"rev-parse", "worktree", "config"}
 	ops := []GitProbeOp{
 		{Kind: OpRevParseIdentity},
-		{Kind: OpStatusPorcelainV2Branch},
-		{Kind: OpStatusPorcelainV2},
-		{Kind: OpMergeBase, Previous: mustOid(t, "a"), Current: mustOid(t, "b")},
-		{Kind: OpCatFileBatchCheck, Oid: mustOid(t, "e")},
-		{Kind: OpLsFilesStage},
-		{Kind: OpLsFilesOthersStandard},
-		{Kind: OpLsFilesOthersIncludingIgnored},
-		{Kind: OpDiffBinary},
-		{Kind: OpDiffCachedBinary},
+		{Kind: OpWorktreeListPorcelain},
+		{Kind: OpConfigCoreWorktree},
 	}
-	if len(ops) != 10 {
-		t.Fatalf("expected exactly 10 closed probe ops, got %d", len(ops))
-	}
-
-	seenKinds := make(map[GitProbeOpKind]struct{}, len(ops))
 	for _, op := range ops {
-		seenKinds[op.Kind] = struct{}{}
 		argv, err := op.Argv()
 		if err != nil {
 			t.Fatalf("op %d Argv() failed: %v", op.Kind, err)
 		}
-		if len(argv) < 2 || argv[0] != "--no-pager" {
-			t.Fatalf("op %d missing --no-pager prefix: %v", op.Kind, argv)
-		}
-		sub := argv[1]
-		if !slices.Contains(allowedSubcommands, sub) {
-			t.Fatalf("op %d uses non-allowlisted subcommand %q: %v", op.Kind, sub, argv)
-		}
-		for _, arg := range argv {
-			if slices.Contains(forbidden, arg) {
-				t.Fatalf("op %d contains forbidden mutating arg %q: %v", op.Kind, arg, argv)
-			}
-		}
-		switch sub {
-		case "status":
-			if !slices.Contains(argv, "--porcelain=v2") {
-				t.Fatalf("status op missing --porcelain=v2: %v", argv)
-			}
-		case "diff":
-			if !slices.Contains(argv, "--no-ext-diff") || !slices.Contains(argv, "--no-textconv") {
-				t.Fatalf("diff op must enforce --no-ext-diff --no-textconv: %v", argv)
-			}
-			if !slices.Contains(argv, "--raw") && !slices.Contains(argv, "--binary") {
-				t.Fatalf("diff op must be --raw or --binary: %v", argv)
-			}
-		case "cat-file":
-			want := []string{"--no-pager", "cat-file", "--batch-check"}
-			if !slices.Equal(argv, want) {
-				t.Fatalf("cat-file argv mismatch: got %v want %v", argv, want)
-			}
-			if string(op.stdinBytes()) != mustOid(t, "e").String()+"\n" {
-				t.Fatalf("cat-file must pass single OID over stdin")
-			}
+		if len(argv) < 2 || argv[0] != "--no-pager" || !slices.Contains(allowed, argv[1]) {
+			t.Fatalf("unexpected argv for op %d: %v", op.Kind, argv)
 		}
 	}
-	if len(seenKinds) != 10 {
-		t.Fatalf("expected 10 distinct op kinds, got %d", len(seenKinds))
+	if _, err := (GitProbeOp{Kind: 99}).Argv(); err == nil {
+		t.Fatalf("expected error for unknown op kind")
 	}
-}
 
-func TestHermeticGitEnvComplete(t *testing.T) {
 	env := HermeticGitEnv()
-	required := []string{
+	for _, want := range []string{
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_CONFIG_SYSTEM=/dev/null",
 		"GIT_OPTIONAL_LOCKS=0",
 		"GIT_NO_LAZY_FETCH=1",
 		"GIT_ALLOW_PROTOCOL=",
-		"GIT_PAGER=cat",
 		"HOME=/nonexistent",
-		"PAGER=cat",
 		"LC_ALL=C",
-		"PATH=/usr/bin:/bin",
-		"XDG_CONFIG_HOME=/nonexistent",
-	}
-	if len(env) != len(required) {
-		t.Fatalf("expected %d hermetic env vars, got %d: %v", len(required), len(env), env)
-	}
-	for _, want := range required {
+	} {
 		if !slices.Contains(env, want) {
 			t.Fatalf("missing required hermetic env var %q in %v", want, env)
 		}
 	}
 }
 
-func TestGitOidAndRelativePathRejectInjection(t *testing.T) {
+func TestGitOidRejectsInvalidInputs(t *testing.T) {
 	if _, err := ParseGitOid(strings.Repeat("a", 40)); err != nil {
 		t.Fatalf("valid sha1 rejected: %v", err)
 	}
 	if _, err := ParseGitOid(strings.Repeat("0123456789abcdef", 4)); err != nil {
 		t.Fatalf("valid sha256 rejected: %v", err)
 	}
-	for _, bad := range []string{
-		"--upload-pack=evil",
-		strings.Repeat("A", 40),
-		strings.Repeat("g", 40),
-		strings.Repeat("a", 39),
-		strings.Repeat("a", 63),
-		"",
-	} {
+	for _, bad := range []string{"--upload-pack=evil", strings.Repeat("A", 40), strings.Repeat("g", 40), strings.Repeat("a", 39), ""} {
 		if _, err := ParseGitOid(bad); err == nil {
 			t.Fatalf("expected GitOid rejection for %q", bad)
 		}
 	}
 }
 
-func TestContinuityMergeBaseExit128FailsClosed(t *testing.T) {
-	oid := mustOid(t, "a")
-	got, cerr := classifyContinuityBase(commandOutput{code: 0, hasCode: true, stdout: []byte(oid.String() + "\n")})
-	if cerr != nil || got == nil || *got != oid {
-		t.Fatalf("exit 0: got (%v, %v), want (%s, nil)", got, cerr, oid)
-	}
-	got, cerr = classifyContinuityBase(commandOutput{code: 1, hasCode: true})
-	if cerr != nil || got != nil {
-		t.Fatalf("exit 1 empty stdout: got (%v, %v), want (nil, nil)", got, cerr)
-	}
-	for _, tc := range []struct {
-		name string
-		out  commandOutput
-		want ProbeUnavailableReason
-	}{
-		{"exit128", commandOutput{code: 128, hasCode: true}, ReasonCorruptAdminMetadata},
-		{"exit2", commandOutput{code: 2, hasCode: true}, ReasonCorruptAdminMetadata},
-		{"noCode", commandOutput{hasCode: false}, ReasonCorruptAdminMetadata},
-		{"timeout", commandOutput{code: 0, hasCode: true, timedOut: true}, ReasonTimeout},
-		{"truncated", commandOutput{code: 0, hasCode: true, truncated: true}, ReasonOutputLimitExceeded},
-	} {
-		got, cerr := classifyContinuityBase(tc.out)
-		if cerr == nil || cerr.Reason != tc.want || got != nil {
-			t.Fatalf("%s: got (%v, %v), want error(%s)", tc.name, got, cerr, tc.want)
-		}
-	}
-}
-
-func TestBatchCheckParsingFailsClosed(t *testing.T) {
-	queried := mustOid(t, "a")
-	foreign := mustOid(t, "b")
-
-	if p, ok := parseBatchCheckPresence([]byte(queried.String()+" missing\n"), queried); !ok || p != batchMissing {
-		t.Fatalf("expected missing, got (%v, %v)", p, ok)
-	}
-	if p, ok := parseBatchCheckPresence([]byte(queried.String()+" commit 231\n"), queried); !ok || p != batchCommit {
-		t.Fatalf("expected commit, got (%v, %v)", p, ok)
-	}
-	if p, ok := parseBatchCheckPresence([]byte(queried.String()+" tag 184\n"), queried); !ok || p != batchNonCommit {
-		t.Fatalf("expected non-commit, got (%v, %v)", p, ok)
-	}
-	for _, malformed := range [][]byte{
-		[]byte(foreign.String() + " missing\n"),
-		[]byte(queried.String() + " missing extra\n"),
-		[]byte(queried.String() + " commit\n"),
-		[]byte(queried.String() + " commit abc\n"),
-		[]byte(queried.String() + " commit 12 trailing\n"),
-		[]byte(queried.String() + " commit 1\n" + queried.String() + " commit 2\n"),
-		[]byte(""),
-		{0xff, 0xfe, '\n'},
-	} {
-		if _, ok := parseBatchCheckPresence(malformed, queried); ok {
-			t.Fatalf("expected malformed rejection for %q", malformed)
-		}
-	}
-}
-
-func TestRemoteFingerprintsFailClosedOnPasswordsAndNormalizePorts(t *testing.T) {
-	for _, cred := range []string{
-		"https://user:secret@example.com/repo",
-		"https://user:secret@example.com/org/repo.git",
-		"https://user:@example.com/org/repo.git",
-		"user:secret@example.com:org/repo.git",
-		"user:p/ass@github.com:org/repo.git",
-		"user:p/a/s@github.com:org/repo@v2.git",
-		"user:p@ss/word@github.com:org/repo.git",
-		"alice@corp:p/ass@github.com:org/repo.git",
-		"user:@github.com:org/repo.git",
-		"https://example.com/bad\nline",
-		"not a url with spaces",
-	} {
-		if norm, ok := NormalizeRemoteLocator(cred); ok || norm != "" {
-			t.Fatalf("NormalizeRemoteLocator must fail closed for %q, got (%q, %v)", cred, norm, ok)
-		}
-		fp, err := RemoteFingerprint(cred)
-		if err == nil || fp != "" {
-			t.Fatalf("expected fail-closed error for %q, got (%q, %v)", cred, fp, err)
-		}
-		if strings.Contains(err.Error(), "secret") || strings.Contains(err.Error(), "p/ass") || strings.Contains(err.Error(), "example.com") {
-			t.Fatalf("error leaked sensitive remote input: %v", err)
-		}
-	}
-
-	scp, err := RemoteFingerprint("git@Example.COM:org/repo.git")
-	if err != nil || !ValidRemoteFingerprint(scp) {
-		t.Fatalf("scp fingerprint failed: (%q, %v)", scp, err)
-	}
-	sshURL, err := RemoteFingerprint("ssh://example.com/org/repo.git")
-	if err != nil || scp != sshURL {
-		t.Fatalf("SCP must match ssh:// URL: %q vs %q (%v)", scp, sshURL, err)
-	}
-	if strings.Contains(scp, "example.com") {
-		t.Fatalf("fingerprint leaked host: %q", scp)
-	}
-	for _, tc := range []struct {
-		raw  string
-		want string
-	}{
-		{"git@example.com:org/repo@v2.git", "ssh://example.com/org/repo@v2.git"},
-		{"git@example.com:org/a:b.git", "ssh://example.com/org/a:b.git"},
-		{"/abs/repo/", "file:///abs/repo"},
-		{"/abs/repo///", "file:///abs/repo"},
-		{"file:///abs/repo/", "file:///abs/repo"},
-		{"/", "file:///"},
-	} {
-		got, ok := NormalizeRemoteLocator(tc.raw)
-		if !ok || got != tc.want {
-			t.Fatalf("NormalizeRemoteLocator(%q) = (%q, %v), want (%q, true)", tc.raw, got, ok, tc.want)
-		}
-	}
-
-	httpsDefaultPort, err := RemoteFingerprint("https://user@Example.COM:443/org/repo.git/")
-	if err != nil {
-		t.Fatalf("https:443 failed: %v", err)
-	}
-	httpsPlain, err := RemoteFingerprint("https://example.com/org/repo.git")
-	if err != nil || httpsDefaultPort != httpsPlain {
-		t.Fatalf("https:443 must strip default port: %q vs %q", httpsDefaultPort, httpsPlain)
-	}
-	httpsCustomPort, err := RemoteFingerprint("https://user@Example.COM:8443/org/repo.git/")
-	if err != nil || httpsCustomPort == httpsPlain {
-		t.Fatalf("https:8443 must preserve port: %q vs %q", httpsCustomPort, httpsPlain)
-	}
-	sshPort22, err := RemoteFingerprint("ssh://git@example.com:22/org/repo.git")
-	if err != nil || sshPort22 == sshURL {
-		t.Fatalf("ssh:22 must preserve port for Rust url::Url parity: %q vs %q", sshPort22, sshURL)
-	}
-	localFP, err := RemoteFingerprint("/srv/repos/a.git")
-	if err != nil || !ValidRemoteFingerprint(localFP) {
-		t.Fatalf("local path fingerprint failed: (%q, %v)", localFP, err)
-	}
-	localSlashFP, err := RemoteFingerprint("/srv/repos/a.git/")
-	if err != nil || localSlashFP != localFP {
-		t.Fatalf("local trailing slash must match bare path: %q vs %q (%v)", localSlashFP, localFP, err)
-	}
-	fileSlashFP, err := RemoteFingerprint("file:///srv/repos/a.git/")
-	if err != nil || fileSlashFP != localSlashFP {
-		t.Fatalf("file:/// trailing slash must match /abs/path/: %q vs %q (%v)", fileSlashFP, localSlashFP, err)
-	}
-}
-
 func TestWorkspaceLocationAndProbeIdentitySeparatePlainUnbornBareCorrupt(t *testing.T) {
+	var _ GitProbe = DefaultGitProbe{}
 	temp := makePrivateTempDir(t)
 	plain := filepath.Join(temp, "plain")
 	nested := filepath.Join(plain, "nested")
@@ -323,26 +105,24 @@ func TestWorkspaceLocationAndProbeIdentitySeparatePlainUnbornBareCorrupt(t *test
 	lim := DefaultProbeLimits()
 	refs := []string{"session_import_preflight:test"}
 
-	hasSigns, err := WorkspaceHasGitSigns(ctx, nested)
-	if err != nil || hasSigns {
+	if hasSigns, err := WorkspaceHasGitSigns(ctx, nested); err != nil || hasSigns {
 		t.Fatalf("plain dir with fake HEAD+objects must not have git signs: (%v, %v)", hasSigns, err)
 	}
-	plainEv, err := ProbeRepository(ctx, nested, HostTrustTrusted, refs, 1, lim, nil, nil)
+	plainEv, err := ProbeRepository(ctx, nested, HostTrustTrusted, refs, 1, lim)
 	if err != nil || plainEv.UnavailableReason == nil || *plainEv.UnavailableReason != ReasonNonGit {
 		t.Fatalf("expected NonGit for plain dir, got (%+v, %v)", plainEv.UnavailableReason, err)
 	}
 
 	runGit(t, plain, "init", "-q", "--initial-branch=main")
-	hasSigns, err = WorkspaceHasGitSigns(ctx, nested)
-	if err != nil || !hasSigns {
+	if hasSigns, err := WorkspaceHasGitSigns(ctx, nested); err != nil || !hasSigns {
 		t.Fatalf("unborn repo should have git signs: (%v, %v)", hasSigns, err)
 	}
-	unbornFull, err := ProbeRepository(ctx, nested, HostTrustTrusted, refs, 1, lim, nil, nil)
-	if err != nil || unbornFull.UnavailableReason != nil || unbornFull.HeadOid != nil || unbornFull.CommonDirFilesystem == nil {
-		t.Fatalf("full unborn probe failed: %+v, err=%v", unbornFull, err)
+	unbornEv, err := ProbeRepository(ctx, nested, HostTrustTrusted, refs, 1, lim)
+	if err != nil || unbornEv.UnavailableReason != nil || unbornEv.HeadOid != nil || unbornEv.CommonDirFilesystem == nil {
+		t.Fatalf("unborn probe failed: %+v, err=%v", unbornEv, err)
 	}
-	if unbornFull.TrackedDiffDigest == nil || unbornFull.IndexDigest == nil || unbornFull.UntrackedManifestDigest == nil {
-		t.Fatalf("full unborn probe missing status digests")
+	if _, err := os.Stat(filepath.Join(plain, ".git", "index.lock")); !os.IsNotExist(err) {
+		t.Fatalf("read-only git probe must never create .git/index.lock")
 	}
 
 	broken := filepath.Join(temp, "broken")
@@ -355,7 +135,7 @@ func TestWorkspaceLocationAndProbeIdentitySeparatePlainUnbornBareCorrupt(t *test
 	if _, err := WorkspaceHasGitSigns(ctx, broken); err == nil {
 		t.Fatalf("expected error for corrupt .git pointer")
 	}
-	brokenEv, err := ProbeRepository(ctx, broken, HostTrustTrusted, refs, 1, lim, nil, nil)
+	brokenEv, err := ProbeRepository(ctx, broken, HostTrustTrusted, refs, 1, lim)
 	if err != nil || brokenEv.UnavailableReason == nil || *brokenEv.UnavailableReason == ReasonNonGit {
 		t.Fatalf("corrupt .git pointer must not be NonGit: %+v", brokenEv.UnavailableReason)
 	}
@@ -365,7 +145,7 @@ func TestWorkspaceLocationAndProbeIdentitySeparatePlainUnbornBareCorrupt(t *test
 	if _, err := WorkspaceHasGitSigns(expiredCtx, nested); !errors.Is(err, ErrProbeUnavailable) {
 		t.Fatalf("expected timeout error on expired ctx, got %v", err)
 	}
-	timeoutEv, err := ProbeRepository(expiredCtx, nested, HostTrustTrusted, refs, 1, lim, nil, nil)
+	timeoutEv, err := ProbeRepository(expiredCtx, nested, HostTrustTrusted, refs, 1, lim)
 	if err != nil || timeoutEv.UnavailableReason == nil || *timeoutEv.UnavailableReason != ReasonTimeout {
 		t.Fatalf("expected ReasonTimeout, got (%+v, %v)", timeoutEv.UnavailableReason, err)
 	}
@@ -375,161 +155,20 @@ func TestWorkspaceLocationAndProbeIdentitySeparatePlainUnbornBareCorrupt(t *test
 		t.Fatal(err)
 	}
 	runGit(t, bare, "init", "-q", "--bare")
-	hasSigns, err = WorkspaceHasGitSigns(ctx, bare)
-	if err != nil || !hasSigns {
+	if hasSigns, err := WorkspaceHasGitSigns(ctx, bare); err != nil || !hasSigns {
 		t.Fatalf("bare repo must have git signs: (%v, %v)", hasSigns, err)
 	}
-	bareEv, err := ProbeRepository(ctx, bare, HostTrustTrusted, refs, 1, lim, nil, nil)
+	bareEv, err := ProbeRepository(ctx, bare, HostTrustTrusted, refs, 1, lim)
 	if err != nil || bareEv.UnavailableReason == nil || *bareEv.UnavailableReason == ReasonNonGit {
 		t.Fatalf("bare repo probe must not classify as NonGit: %+v", bareEv.UnavailableReason)
 	}
 }
 
-func TestProbeStatusHeadChangedAndDiskReaders(t *testing.T) {
-	root := filepath.Join(makePrivateTempDir(t), "repo")
-	if err := os.Mkdir(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "init", "-q", "--initial-branch=main")
-	if err := os.WriteFile(filepath.Join(root, "f.txt"), []byte("v1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "add", ".")
-	runGit(t, root, "commit", "-q", "-m", "c1")
-	runGit(t, root, "remote", "add", "origin", "git@Example.COM:org/repo.git")
-	runGit(t, root, "remote", "add", "secret", "https://u:p@example.com/secret.git")
-	runGit(t, root, "pack-refs", "--all")
-
-	ev, err := ProbeRepository(context.Background(), root, HostTrustTrusted, []string{"probe:1"}, 100, DefaultProbeLimits(), nil, nil)
-	if err != nil || ev.UnavailableReason != nil {
-		t.Fatalf("probe failed: %+v, err=%v", ev, err)
-	}
-	wantOriginFP, _ := RemoteFingerprint("ssh://example.com/org/repo.git")
-	if !slices.Equal(ev.RemoteFingerprints, []string{wantOriginFP}) {
-		t.Fatalf("expected only credential-free origin fp, got %v", ev.RemoteFingerprints)
-	}
-	hasRemoteOmission := false
-	for _, om := range ev.Omissions {
-		if om.Field == ProbeFieldRemoteFingerprints {
-			hasRemoteOmission = true
-		}
-	}
-	if !hasRemoteOmission {
-		t.Fatalf("expected RemoteFingerprints omission for dropped credentialed URL")
-	}
-	if len(ev.RefTips) == 0 {
-		t.Fatalf("expected packed-refs to populate RefTips")
-	}
-
-	staleOid := mustOid(t, "0")
-	ev.HeadOid = &staleOid
-	if err := probeStatusAndVerifyHead(context.Background(), root, DefaultProbeLimits(), &ev); !errors.Is(err, ErrHeadChanged) {
-		t.Fatalf("expected ErrHeadChanged on HEAD mismatch, got %v", err)
-	}
-}
-
-func containsByteSlice(list [][]byte, target []byte) bool {
-	for _, item := range list {
-		if string(item) == string(target) {
-			return true
-		}
-	}
-	return false
-}
-
-func TestGitOperationsAndHermeticReadOnlyIsolation(t *testing.T) {
-	var _ GitProbe = DefaultGitProbe{}
-
-	root := filepath.Join(makePrivateTempDir(t), "repo")
-	if err := os.Mkdir(root, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "init", "-q", "--initial-branch=main")
-	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("base\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, root, "add", ".")
-	runGit(t, root, "commit", "-q", "-m", "base")
-	tipA, _ := ParseGitOid(runGit(t, root, "rev-parse", "HEAD"))
-
+func TestProbeWorktreeResolvesSubmoduleAndSeparateGitDir(t *testing.T) {
 	ctx := context.Background()
 	lim := DefaultProbeLimits()
 
-	t.Setenv("GIT_CONFIG_GLOBAL", "/does/not/exist/or/hostile")
-	t.Setenv("GIT_PAGER", "/bin/false")
-	t.Setenv("GIT_EXTERNAL_DIFF", "/bin/false")
-
-	gitDir := filepath.Join(root, ".git")
-	mergeHeadPath := filepath.Join(gitDir, "MERGE_HEAD")
-	if err := os.WriteFile(mergeHeadPath, []byte(tipA.String()+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ev, err := ProbeRepository(ctx, root, HostTrustTrusted, []string{"probe:merge"}, 100, lim, nil, nil)
-	if err != nil || ev.GitOperation != GitOpMerge {
-		t.Fatalf("expected GitOpMerge, got (%s, %v)", ev.GitOperation, err)
-	}
-	if err := os.WriteFile(mergeHeadPath, []byte("not-a-valid-oid\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ev, err = ProbeRepository(ctx, root, HostTrustTrusted, []string{"probe:corrupt-merge"}, 101, lim, nil, nil)
-	if err != nil || ev.GitOperation != GitOpOther {
-		t.Fatalf("expected GitOpOther on corrupt MERGE_HEAD, got (%s, %v)", ev.GitOperation, err)
-	}
-	_ = os.Remove(mergeHeadPath)
-	if err := exec.Command("mkfifo", mergeHeadPath).Run(); err != nil {
-		t.Fatalf("mkfifo: %v", err)
-	}
-	ev, err = ProbeRepository(ctx, root, HostTrustTrusted, []string{"probe:fifo-merge"}, 102, lim, nil, nil)
-	_ = os.Remove(mergeHeadPath)
-	if err != nil || ev.GitOperation != GitOpOther {
-		t.Fatalf("expected GitOpOther without hanging on FIFO MERGE_HEAD, got (%s, %v)", ev.GitOperation, err)
-	}
-
-	if _, err := os.Stat(filepath.Join(gitDir, "index.lock")); !os.IsNotExist(err) {
-		t.Fatalf("read-only git probe must never create .git/index.lock")
-	}
-}
-
-func TestReadGitConfigOnDiskHandlesQuotesCommentsAndSections(t *testing.T) {
-	dir := makePrivateTempDir(t)
-	cfgPath := filepath.Join(dir, "config")
-	content := strings.Join([]string{
-		"[other]",
-		"\tbare = true",
-		"\tworktree = /wrong/section",
-		"[core \"subsection\"]",
-		"\tworktree = /wrong/subsection",
-		"[CORE] # comment after header",
-		"\tbare = false ; inline comment",
-		"\tworktree = \"/tmp/dir #1; semi/sub\" # trailing comment",
-		"[remote \"origin\"] # comment",
-		"\tworktree = /wrong/after",
-		"\turl = \"https://github.com/org/repo.git\" ; trailing comment",
-	}, "\n") + "\n"
-	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cfg := readGitConfigOnDisk(dir, DefaultProbeLimits())
-	if cfg.bare {
-		t.Fatalf("expected bare=false, got true")
-	}
-	if cfg.worktree != "/tmp/dir #1; semi/sub" {
-		t.Fatalf("unexpected core.worktree: got %q", cfg.worktree)
-	}
-	wantFP, err := RemoteFingerprint("https://github.com/org/repo.git")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(cfg.remoteFPs) != 1 || cfg.remoteFPs[0] != wantFP || cfg.remotesOmitted {
-		t.Fatalf("unexpected remote config parse: fps=%v omitted=%v want=%s", cfg.remoteFPs, cfg.remotesOmitted, wantFP)
-	}
-}
-
-func TestReadWorktreesResolvesCoreWorktreeForSubmoduleAndSeparateGitDir(t *testing.T) {
-	ctx := context.Background()
-	lim := DefaultProbeLimits()
-
-	t.Run("submodule_relative_core_worktree", func(t *testing.T) {
+	t.Run("submodule_linked_worktree", func(t *testing.T) {
 		base := makePrivateTempDir(t)
 		srcSub := filepath.Join(base, "src-sub")
 		superDir := filepath.Join(base, "super")
@@ -539,7 +178,6 @@ func TestReadWorktreesResolvesCoreWorktreeForSubmoduleAndSeparateGitDir(t *testi
 				t.Fatal(err)
 			}
 		}
-
 		runGit(t, srcSub, "init", "-q", "--initial-branch=main")
 		if err := os.WriteFile(filepath.Join(srcSub, "s.txt"), []byte("sub\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -554,165 +192,48 @@ func TestReadWorktreesResolvesCoreWorktreeForSubmoduleAndSeparateGitDir(t *testi
 		subMain := filepath.Join(superDir, "sub")
 		runGit(t, subMain, "worktree", "add", "-q", "-b", "sub-feat", subWT)
 
-		canonSubMain, err := filepath.EvalSymlinks(subMain)
-		if err != nil {
-			t.Fatal(err)
+		canonSubMain, _ := filepath.EvalSymlinks(subMain)
+		ev, err := ProbeRepository(ctx, subWT, HostTrustTrusted, []string{"probe:sub-wt"}, 100, lim)
+		if err != nil || ev.UnavailableReason != nil {
+			t.Fatalf("ProbeRepository(subWT) failed: %+v, err=%v", ev, err)
 		}
-		canonSubWT, err := filepath.EvalSymlinks(subWT)
-		if err != nil {
-			t.Fatal(err)
-		}
-		canonModulesDir, err := filepath.EvalSymlinks(filepath.Join(superDir, ".git", "modules"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		canonCommonDir, err := filepath.EvalSymlinks(filepath.Join(superDir, ".git", "modules", "sub"))
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		evUnpinned, err := ProbeRepository(ctx, subWT, HostTrustTrusted, []string{"probe:sub-wt"}, 100, lim, nil, nil)
-		if err != nil || evUnpinned.UnavailableReason != nil {
-			t.Fatalf("ProbeRepository(subWT) failed: %+v, err=%v", evUnpinned, err)
-		}
-		var sawMain, sawLinked bool
-		for _, entry := range evUnpinned.WorktreeEntries {
-			if entry.Path == canonModulesDir {
-				t.Fatalf("ProbeRepository emitted bogus .git/modules worktree entry: %+v", evUnpinned.WorktreeEntries)
-			}
-			if entry.Path == canonSubMain && entry.GitDir != nil && *entry.GitDir == canonCommonDir {
-				sawMain = true
-			}
-			if entry.Path == canonSubWT && entry.GitDir != nil {
-				sawLinked = true
-			}
-		}
-		if !sawMain || !sawLinked {
-			t.Fatalf("ProbeRepository(subWT) missing main=%v or linked=%v: %+v", sawMain, sawLinked, evUnpinned.WorktreeEntries)
-		}
-
 		view := NewRepositoryCurrentView()
-		resCreate, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evUnpinned})
-		if err != nil || resCreate.Kind != ResolutionCreate || len(resCreate.Repositories) != 1 {
-			t.Fatalf("ResolveRepository(subWT) failed: kind=%s repos=%d err=%v",
-				resCreate.Kind, len(resCreate.Repositories), err)
+		res, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev})
+		if err != nil || res.Kind != ResolutionCreate || len(res.Repositories) != 1 {
+			t.Fatalf("ResolveRepository(subWT) failed: kind=%s repos=%d err=%v", res.Kind, len(res.Repositories), err)
 		}
-		if resCreate.Repositories[0].CurrentPath != canonSubMain {
-			t.Fatalf("expected CurrentPath=%q, got %q", canonSubMain, resCreate.Repositories[0].CurrentPath)
-		}
-		applyResolutionToView(view, resCreate)
-
-		evMain, err := ProbeRepository(ctx, subMain, HostTrustTrusted, []string{"probe:sub-main"}, 200, lim,
-			view.KnownAdminPaths(), view.KnownHeadOids())
-		if err != nil || evMain.UnavailableReason != nil {
-			t.Fatalf("ProbeRepository(subMain) failed: %+v, err=%v", evMain, err)
-		}
-		resMain, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evMain})
-		if err != nil {
-			t.Fatalf("ResolveRepository(subMain) failed: %v", err)
-		}
-		if len(resMain.Repositories) != 0 {
-			t.Fatalf("probing submodule main checkout unexpectedly mutated repository: %+v", resMain.Repositories)
-		}
-
-		runGit(t, subMain, "config", "--unset", "core.worktree")
-		evNoWT, err := ProbeRepository(ctx, subWT, HostTrustTrusted, []string{"probe:sub-nowt"}, 400, lim, nil, nil)
-		if err != nil || evNoWT.UnavailableReason != nil {
-			t.Fatalf("ProbeRepository(subWT without core.worktree) failed: %+v, err=%v", evNoWT, err)
-		}
-		for _, entry := range evNoWT.WorktreeEntries {
-			if entry.Path == canonModulesDir {
-				t.Fatalf("fabricated bogus .git/modules entry when core.worktree absent: %+v", evNoWT.WorktreeEntries)
-			}
+		if res.Repositories[0].CurrentPath != canonSubMain {
+			t.Fatalf("expected CurrentPath=%q, got %q", canonSubMain, res.Repositories[0].CurrentPath)
 		}
 	})
 
-	for _, tc := range []struct {
-		name     string
-		relative bool
-	}{
-		{name: "separate_git_dir_abs_core_worktree", relative: false},
-		{name: "separate_git_dir_rel_core_worktree", relative: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			base := makePrivateTempDir(t)
-			extGitDir := filepath.Join(base, "ext-gitdir")
-			workMain := filepath.Join(base, "work-main")
-			sepWT := filepath.Join(base, "sep-wt")
+	t.Run("separate_git_dir", func(t *testing.T) {
+		base := makePrivateTempDir(t)
+		extGitDir := filepath.Join(base, "ext-gitdir")
+		workMain := filepath.Join(base, "work-main")
+		sepWT := filepath.Join(base, "sep-wt")
 
-			runGit(t, base, "init", "-q", "--initial-branch=main", "--separate-git-dir="+extGitDir, workMain)
-			wtCfgVal := workMain
-			if tc.relative {
-				wtCfgVal = "../work-main"
-			}
-			runGit(t, workMain, "config", "core.worktree", wtCfgVal)
-			if err := os.WriteFile(filepath.Join(workMain, "a.txt"), []byte("sep\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			runGit(t, workMain, "add", ".")
-			runGit(t, workMain, "commit", "-q", "-m", "sep-init")
-			runGit(t, workMain, "worktree", "add", "-q", "-b", "sep-feat", sepWT)
+		runGit(t, base, "init", "-q", "--initial-branch=main", "--separate-git-dir="+extGitDir, workMain)
+		runGit(t, workMain, "config", "core.worktree", "../work-main")
+		if err := os.WriteFile(filepath.Join(workMain, "a.txt"), []byte("sep\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		runGit(t, workMain, "add", ".")
+		runGit(t, workMain, "commit", "-q", "-m", "sep-init")
+		runGit(t, workMain, "worktree", "add", "-q", "-b", "sep-feat", sepWT)
 
-			canonBase, err := filepath.EvalSymlinks(base)
-			if err != nil {
-				t.Fatal(err)
-			}
-			canonWorkMain, err := filepath.EvalSymlinks(workMain)
-			if err != nil {
-				t.Fatal(err)
-			}
-			canonSepWT, err := filepath.EvalSymlinks(sepWT)
-			if err != nil {
-				t.Fatal(err)
-			}
-			canonExtGitDir, err := filepath.EvalSymlinks(extGitDir)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			evUnpinned, err := ProbeRepository(ctx, sepWT, HostTrustTrusted, []string{"probe:sep-wt"}, 100, lim, nil, nil)
-			if err != nil || evUnpinned.UnavailableReason != nil {
-				t.Fatalf("ProbeRepository(sepWT) failed: %+v, err=%v", evUnpinned, err)
-			}
-			var sawMain, sawLinked bool
-			for _, entry := range evUnpinned.WorktreeEntries {
-				if entry.Path == canonBase {
-					t.Fatalf("ProbeRepository emitted bogus parent dir of external gitdir: %+v", evUnpinned.WorktreeEntries)
-				}
-				if entry.Path == canonWorkMain && entry.GitDir != nil && *entry.GitDir == canonExtGitDir {
-					sawMain = true
-				}
-				if entry.Path == canonSepWT && entry.GitDir != nil {
-					sawLinked = true
-				}
-			}
-			if !sawMain || !sawLinked {
-				t.Fatalf("ProbeRepository(sepWT) missing main=%v or linked=%v: %+v", sawMain, sawLinked, evUnpinned.WorktreeEntries)
-			}
-
-			view := NewRepositoryCurrentView()
-			resCreate, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evUnpinned})
-			if err != nil || resCreate.Kind != ResolutionCreate || len(resCreate.Repositories) != 1 {
-				t.Fatalf("ResolveRepository(sepWT) failed: kind=%s repos=%d err=%v",
-					resCreate.Kind, len(resCreate.Repositories), err)
-			}
-			if resCreate.Repositories[0].CurrentPath != canonWorkMain {
-				t.Fatalf("expected CurrentPath=%q, got %q", canonWorkMain, resCreate.Repositories[0].CurrentPath)
-			}
-			applyResolutionToView(view, resCreate)
-
-			evMain, err := ProbeRepository(ctx, workMain, HostTrustTrusted, []string{"probe:sep-main"}, 200, lim,
-				view.KnownAdminPaths(), view.KnownHeadOids())
-			if err != nil || evMain.UnavailableReason != nil {
-				t.Fatalf("ProbeRepository(workMain) failed: %+v, err=%v", evMain, err)
-			}
-			resMain, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evMain})
-			if err != nil {
-				t.Fatalf("ResolveRepository(workMain) failed: %v", err)
-			}
-			if len(resMain.Repositories) != 0 {
-				t.Fatalf("probing work-main after sep-wt unexpectedly mutated repository: %+v", resMain.Repositories)
-			}
-		})
-	}
+		canonWorkMain, _ := filepath.EvalSymlinks(workMain)
+		ev, err := ProbeRepository(ctx, sepWT, HostTrustTrusted, []string{"probe:sep-wt"}, 100, lim)
+		if err != nil || ev.UnavailableReason != nil {
+			t.Fatalf("ProbeRepository(sepWT) failed: %+v, err=%v", ev, err)
+		}
+		view := NewRepositoryCurrentView()
+		res, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev})
+		if err != nil || res.Kind != ResolutionCreate || len(res.Repositories) != 1 {
+			t.Fatalf("ResolveRepository(sepWT) failed: kind=%s repos=%d err=%v", res.Kind, len(res.Repositories), err)
+		}
+		if res.Repositories[0].CurrentPath != canonWorkMain {
+			t.Fatalf("expected CurrentPath=%q, got %q", canonWorkMain, res.Repositories[0].CurrentPath)
+		}
+	})
 }

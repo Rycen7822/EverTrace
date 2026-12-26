@@ -3,39 +3,29 @@ package llm
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
-	"golang.org/x/sys/unix"
-
 	"evertrace/core/codec"
 	"evertrace/core/config"
+	"evertrace/storage/store"
 )
-
-const interactiveLLMQuotaFilename = "interactive_llm_daily_usage.json"
 
 const (
 	JobKindSemanticSynthesis     = "semantic_synthesis_v1"
 	JobKindSessionSegmentation   = "session_episode_segmentation_v1"
-	JobKindAssetExtraction       = "asset_extraction_v1"
 	JobKindProcedureDistillation = "procedure_distillation_v1"
 	JobKindDeepDream             = "deep_dream_v1"
 )
 
 func IsLLMJobKind(kind string) bool {
 	switch kind {
-	case JobKindSemanticSynthesis,
-		JobKindSessionSegmentation,
-		JobKindAssetExtraction,
-		JobKindProcedureDistillation,
-		JobKindDeepDream:
+	case JobKindSemanticSynthesis, JobKindSessionSegmentation,
+		JobKindProcedureDistillation, JobKindDeepDream:
 		return true
 	default:
 		return false
@@ -70,26 +60,19 @@ func BuildLLMJobBudget(
 	maxWallTime time.Duration,
 	maxItems uint32,
 	maxBytes uint64,
-	maxInCap uint64,
-	maxOutCap uint64,
+	maxInCap, maxOutCap uint64,
 	maxCalls uint32,
 ) (JobBudget, error) {
 	maxWallMs, err := CappedWallTimeMs(cfg, maxWallTime)
 	if err != nil {
 		return JobBudget{}, err
 	}
-	items := maxItems
-	bytes := maxBytes
 	inTok := clampU64(cfg.DailyInputTokenBudget, 1, maxInCap)
 	outTok := clampU64(cfg.DailyOutputTokenBudget, 1, maxOutCap)
-	calls := maxCalls
 	return JobBudget{
-		MaxItems:        &items,
-		MaxBytes:        &bytes,
-		MaxInputTokens:  &inTok,
-		MaxOutputTokens: &outTok,
-		MaxCalls:        &calls,
-		MaxWallTimeMs:   maxWallMs,
+		MaxItems: &maxItems, MaxBytes: &maxBytes,
+		MaxInputTokens: &inTok, MaxOutputTokens: &outTok,
+		MaxCalls: &maxCalls, MaxWallTimeMs: maxWallMs,
 	}, nil
 }
 
@@ -105,9 +88,6 @@ func DecodeJobBudget(raw string) (JobBudget, error) {
 }
 
 func BudgetMaxOutputTokens(budgetJSON string, fallback uint64) uint64 {
-	if budgetJSON == "" {
-		return fallback
-	}
 	if b, err := DecodeJobBudget(budgetJSON); err == nil && b.MaxOutputTokens != nil && *b.MaxOutputTokens > 0 {
 		return *b.MaxOutputTokens
 	}
@@ -115,69 +95,30 @@ func BudgetMaxOutputTokens(budgetJSON string, fallback uint64) uint64 {
 }
 
 func ClaimReservation(budget JobBudget) Usage {
-	var inTok uint64
-	if budget.MaxInputTokens != nil {
-		inTok = minU64(*budget.MaxInputTokens, SynthesisJobMaxInputTokens)
-	}
-	var outTok uint64
-	if budget.MaxOutputTokens != nil {
-		outTok = minU64(*budget.MaxOutputTokens, SynthesisJobMaxOutputTokens)
-	}
+	var inTok, outTok uint64
 	var calls uint32
+	if budget.MaxInputTokens != nil {
+		inTok = min(*budget.MaxInputTokens, SynthesisJobMaxInputTokens)
+	}
+	if budget.MaxOutputTokens != nil {
+		outTok = min(*budget.MaxOutputTokens, SynthesisJobMaxOutputTokens)
+	}
 	if budget.MaxCalls != nil {
 		calls = *budget.MaxCalls
 	}
 	return Usage{
-		InputTokens:  inTok,
-		OutputTokens: outTok,
-		Calls:        calls,
-		WallTimeUS:   satMulU64(budget.MaxWallTimeMs, 1_000),
+		InputTokens: inTok, OutputTokens: outTok,
+		Calls: calls, WallTimeUS: satMulU64(budget.MaxWallTimeMs, 1_000),
 	}
 }
 
-func JobTerminalReleasesClaim(kind, state, terminalReason string) bool {
-	if !IsLLMJobKind(kind) {
-		return false
-	}
-	if state == "succeeded" && kind != JobKindSemanticSynthesis {
-		return true
-	}
-	if state == "failed" && (terminalReason == "stale_generation" || terminalReason == "unsupported") {
-		return true
-	}
-	return false
-}
-
-func SettleNonSynthesisUsage(
-	ctx context.Context,
-	ledger QuotaLedger,
-	kind, state, terminalReason string,
-	spent, reserved Usage,
-	nowUS int64,
-) error {
-	if ledger == nil {
-		return nil
-	}
-	toRecord := spent
-	if !JobTerminalReleasesClaim(kind, state, terminalReason) {
-		toRecord = SubUsage(spent, reserved)
-	}
-	if toRecord.IsZero() {
-		return nil
-	}
-	return ledger.RecordExtraUsage(ctx, toRecord, nowUS)
-}
-
-func UTCDay(nowUS int64) int64 {
-	return divEuclid(nowUS, UTCDayUS)
-}
+func UTCDay(nowUS int64) int64 { return divEuclid(nowUS, UTCDayUS) }
 
 func NextUTCMidnightUS(nowUS int64) int64 {
-	day := UTCDay(nowUS)
-	if day >= math.MaxInt64/UTCDayUS {
-		return math.MaxInt64
+	if day := UTCDay(nowUS); day < math.MaxInt64/UTCDayUS {
+		return (day + 1) * UTCDayUS
 	}
-	return (day + 1) * UTCDayUS
+	return math.MaxInt64
 }
 
 func DailyWallTimeBudgetUS(cfg config.LlmConfig) uint64 {
@@ -213,15 +154,10 @@ func QuotaAllowsAdditional(cfg config.LlmConfig, current, reserve Usage) bool {
 	if cfg.UnlimitedTokenBudget {
 		return true
 	}
-	if math.MaxUint64-current.InputTokens < reserve.InputTokens ||
-		current.InputTokens+reserve.InputTokens > cfg.DailyInputTokenBudget {
-		return false
-	}
-	if math.MaxUint64-current.OutputTokens < reserve.OutputTokens ||
-		current.OutputTokens+reserve.OutputTokens > cfg.DailyOutputTokenBudget {
-		return false
-	}
-	return true
+	return math.MaxUint64-current.InputTokens >= reserve.InputTokens &&
+		current.InputTokens+reserve.InputTokens <= cfg.DailyInputTokenBudget &&
+		math.MaxUint64-current.OutputTokens >= reserve.OutputTokens &&
+		current.OutputTokens+reserve.OutputTokens <= cfg.DailyOutputTokenBudget
 }
 
 func QuotaHasPreCallCapacity(cfg config.LlmConfig, current Usage, estimatedInput uint64) bool {
@@ -241,212 +177,128 @@ func (f DailyUsageFunc) DailyLLMUsage(ctx context.Context, nowUS int64, excludeJ
 	return f(ctx, nowUS, excludeJobID)
 }
 
-type persistedInteractiveUsage struct {
-	UTCDay       int64  `json:"utc_day"`
-	InputTokens  uint64 `json:"input_tokens"`
-	OutputTokens uint64 `json:"output_tokens"`
-	Calls        uint32 `json:"calls"`
-	WallTimeUS   uint64 `json:"wall_time_us"`
-}
-
-type QuotaOption func(*FileQuotaLedger)
+type QuotaOption func(*QuotaTracker)
 
 func WithQuotaClock(c Clock) QuotaOption {
-	return func(l *FileQuotaLedger) {
+	return func(t *QuotaTracker) {
 		if c != nil {
-			l.clock = c
+			t.clock = c
 		}
 	}
 }
 
-type FileQuotaLedger struct {
-	admissionMu    sync.Mutex
-	stateMu        sync.Mutex
-	clock          Clock
-	quotaPath      string
-	dayInitialized bool
-	utcDay         int64
-	committed      Usage
-	reserved       Usage
+type quotaBackend interface {
+	readExtra(ctx context.Context, nowUS int64) (Usage, error)
+	addExtra(ctx context.Context, nowUS int64, delta Usage) error
 }
 
-var _ QuotaLedger = (*FileQuotaLedger)(nil)
+type sqliteQuotaBackend struct{ st *store.Store }
 
-func NewQuotaLedger(dataDir string, opts ...QuotaOption) (*FileQuotaLedger, error) {
-	if dataDir == "" {
-		return nil, fmt.Errorf("%w: empty dataDir for QuotaLedger", ErrInvalidConfig)
+func (b sqliteQuotaBackend) readExtra(ctx context.Context, nowUS int64) (Usage, error) {
+	return b.st.ReadDailyExtraLLMUsage(ctx, nowUS)
+}
+
+func (b sqliteQuotaBackend) addExtra(ctx context.Context, nowUS int64, delta Usage) error {
+	return b.st.AddDailyExtraLLMUsage(ctx, nowUS, delta)
+}
+
+type fileQuotaBackend struct{ path string }
+
+type fileQuotaRec struct {
+	Day int64 `json:"utc_day"`
+	Usage
+}
+
+func (b fileQuotaBackend) readExtra(_ context.Context, nowUS int64) (Usage, error) {
+	raw, err := os.ReadFile(b.path)
+	if err != nil {
+		return Usage{}, nil
 	}
-	l := &FileQuotaLedger{
-		clock:     SystemClock{},
-		quotaPath: filepath.Join(dataDir, "runtime", interactiveLLMQuotaFilename),
+	var rec fileQuotaRec
+	if json.Unmarshal(raw, &rec) != nil || rec.Day != UTCDay(nowUS) {
+		return Usage{}, nil
+	}
+	return rec.Usage, nil
+}
+
+func (b fileQuotaBackend) addExtra(ctx context.Context, nowUS int64, delta Usage) error {
+	cur, _ := b.readExtra(ctx, nowUS)
+	rec := fileQuotaRec{Day: UTCDay(nowUS), Usage: AddUsage(cur, delta)}
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(b.path), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(b.path, raw, 0o600)
+}
+
+type QuotaTracker struct {
+	admissionMu sync.Mutex
+	stateMu     sync.Mutex
+	clock       Clock
+	backend     quotaBackend
+	reservedDay int64
+	reserved    Usage
+}
+
+var _ QuotaLedger = (*QuotaTracker)(nil)
+
+func NewStoreQuotaLedger(st *store.Store, opts ...QuotaOption) *QuotaTracker {
+	t := &QuotaTracker{clock: SystemClock{}}
+	if st != nil {
+		t.backend = sqliteQuotaBackend{st: st}
 	}
 	for _, opt := range opts {
 		if opt != nil {
-			opt(l)
+			opt(t)
 		}
 	}
-	l.loadExisting()
-	return l, nil
+	return t
 }
 
-func (l *FileQuotaLedger) QuotaPath() string { return l.quotaPath }
-
-func (l *FileQuotaLedger) loadExisting() {
-	info, err := os.Lstat(l.quotaPath)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return
+// NewQuotaLedger keeps a minimal dir-backed compatibility shim for standalone tests without a *store.Store.
+func NewQuotaLedger(dataDir string, opts ...QuotaOption) (*QuotaTracker, error) {
+	if dataDir == "" {
+		return nil, fmt.Errorf("%w: empty dataDir for QuotaLedger", ErrInvalidConfig)
 	}
-	fd, err := unix.Open(l.quotaPath, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return
+	t := &QuotaTracker{
+		clock:   SystemClock{},
+		backend: fileQuotaBackend{path: filepath.Join(dataDir, "runtime", "interactive_llm_daily_usage.json")},
 	}
-	f := os.NewFile(uintptr(fd), l.quotaPath)
-	defer f.Close()
-
-	data, err := io.ReadAll(io.LimitReader(f, 64*1024))
-	if err != nil {
-		return
-	}
-	var persisted persistedInteractiveUsage
-	if err := codec.UnmarshalStrict(data, &persisted); err != nil {
-		return
-	}
-	l.utcDay = persisted.UTCDay
-	l.dayInitialized = true
-	l.committed = Usage{
-		InputTokens:  persisted.InputTokens,
-		OutputTokens: persisted.OutputTokens,
-		Calls:        persisted.Calls,
-		WallTimeUS:   persisted.WallTimeUS,
-	}
-}
-
-func (l *FileQuotaLedger) syncDayLocked(utcDay int64) bool {
-	if !l.dayInitialized {
-		l.utcDay = utcDay
-		l.dayInitialized = true
-		l.committed = Usage{}
-		l.reserved = Usage{}
-		return true
-	}
-	if utcDay < l.utcDay {
-		return false
-	}
-	if utcDay > l.utcDay {
-		l.utcDay = utcDay
-		l.committed = Usage{}
-		l.reserved = Usage{}
-	}
-	return true
-}
-
-func dayStartUS(day int64) int64 {
-	if day > math.MaxInt64/UTCDayUS {
-		return math.MaxInt64
-	}
-	if day < math.MinInt64/UTCDayUS {
-		return math.MinInt64
-	}
-	return day * UTCDayUS
-}
-
-func (l *FileQuotaLedger) persistLocked() error {
-	parent := filepath.Dir(l.quotaPath)
-	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return err
-	}
-	_ = os.Chmod(parent, 0o700)
-
-	if pInfo, err := os.Lstat(parent); err != nil || pInfo.Mode()&os.ModeSymlink != 0 || !pInfo.IsDir() {
-		return errors.New("llm: runtime directory is symlink or invalid")
-	}
-	if info, err := os.Lstat(l.quotaPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("llm: refusing to overwrite symlink quota file")
-	}
-
-	total := AddUsage(l.committed, l.reserved)
-	payload := persistedInteractiveUsage{
-		UTCDay:       l.utcDay,
-		InputTokens:  total.InputTokens,
-		OutputTokens: total.OutputTokens,
-		Calls:        total.Calls,
-		WallTimeUS:   total.WallTimeUS,
-	}
-	data, err := codec.MarshalCanonical(payload)
-	if err != nil {
-		return err
-	}
-
-	tmpID, err := uuid.NewV7()
-	if err != nil {
-		tmpID = uuid.New()
-	}
-	tmpPath := filepath.Join(parent, "."+interactiveLLMQuotaFilename+"."+tmpID.String()+".tmp")
-	fd, err := unix.Open(tmpPath, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err != nil {
-		return err
-	}
-	f := os.NewFile(uintptr(fd), tmpPath)
-
-	writeErr := func() error {
-		if _, err := f.Write(data); err != nil {
-			return err
+	for _, opt := range opts {
+		if opt != nil {
+			opt(t)
 		}
-		if err := f.Chmod(0o600); err != nil {
-			return err
-		}
-		return f.Sync()
-	}()
-	closeErr := f.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = os.Remove(tmpPath)
-		if writeErr != nil {
-			return writeErr
-		}
-		return closeErr
 	}
-	if err := os.Rename(tmpPath, l.quotaPath); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
+	return t, nil
 }
 
-func (l *FileQuotaLedger) ReloadDayIfNeeded(nowUS int64) error {
-	day := UTCDay(nowUS)
-	l.stateMu.Lock()
-	l.syncDayLocked(day)
-	l.stateMu.Unlock()
-	return nil
-}
-
-func (l *FileQuotaLedger) InteractiveUsage(nowUS int64) Usage {
-	day := UTCDay(nowUS)
-	l.stateMu.Lock()
-	defer l.stateMu.Unlock()
-	if !l.syncDayLocked(day) {
-		return Usage{}
-	}
-	return AddUsage(l.committed, l.reserved)
-}
-
-func (l *FileQuotaLedger) WithAdmissionLock(fn func() error) error {
-	l.admissionMu.Lock()
-	defer l.admissionMu.Unlock()
+func (t *QuotaTracker) WithAdmissionLock(fn func() error) error {
+	t.admissionMu.Lock()
+	defer t.admissionMu.Unlock()
 	return fn()
 }
 
-func (l *FileQuotaLedger) CanAdmitLocked(
-	ctx context.Context,
-	src DailyUsageSource,
-	cfg config.LlmConfig,
-	need Usage,
-	nowUS int64,
-) (bool, bool, error) {
-	return l.CanAdmitJobLocked(ctx, src, cfg, need, nowUS, "")
+func (t *QuotaTracker) InteractiveUsage(nowUS int64) Usage {
+	day := UTCDay(nowUS)
+	var committed Usage
+	if t.backend != nil {
+		if u, err := t.backend.readExtra(context.Background(), nowUS); err == nil {
+			committed = u
+		}
+	}
+	t.stateMu.Lock()
+	res := Usage{}
+	if t.reservedDay == day {
+		res = t.reserved
+	}
+	t.stateMu.Unlock()
+	return AddUsage(committed, res)
 }
 
-func (l *FileQuotaLedger) CanAdmitJobLocked(
+func (t *QuotaTracker) CanAdmitJobLocked(
 	ctx context.Context,
 	src DailyUsageSource,
 	cfg config.LlmConfig,
@@ -454,8 +306,8 @@ func (l *FileQuotaLedger) CanAdmitJobLocked(
 	nowUS int64,
 	excludeJobID string,
 ) (bool, bool, error) {
-	l.admissionMu.Lock()
-	defer l.admissionMu.Unlock()
+	t.admissionMu.Lock()
+	defer t.admissionMu.Unlock()
 
 	var persisted Usage
 	var hasInFlightLeased bool
@@ -466,24 +318,32 @@ func (l *FileQuotaLedger) CanAdmitJobLocked(
 			return false, false, err
 		}
 	}
-
-	interactive := l.InteractiveUsage(nowUS)
-	current := AddUsage(persisted, interactive)
-	allowed := QuotaAllowsAdditional(cfg, current, need)
-	return allowed, hasInFlightLeased, nil
+	current := AddUsage(persisted, t.InteractiveUsage(nowUS))
+	return QuotaAllowsAdditional(cfg, current, need), hasInFlightLeased, nil
 }
 
-// ReserveDeepSearch holds quota until settled; callers must defer res.AbortIfUnsettled() and call res.Finish.
-// Non-zero reserveDeadline caps need.WallTimeUS to min(remaining, cfg.Timeout).
-func (l *FileQuotaLedger) ReserveDeepSearch(
+func (t *QuotaTracker) RecordExtraUsage(ctx context.Context, used Usage, nowUS int64) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	if used.IsZero() || t.backend == nil {
+		return nil
+	}
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	return t.backend.addExtra(ctx, nowUS, used)
+}
+
+func (t *QuotaTracker) ReserveDeepSearch(
 	ctx context.Context,
 	src DailyUsageSource,
 	cfg config.LlmConfig,
 	need Usage,
 	reserveDeadline time.Time,
 ) (*DeepSearchReservation, error) {
-	now := l.clock.Now()
-
+	now := t.clock.Now()
 	if !reserveDeadline.IsZero() {
 		rem := reserveDeadline.Sub(now)
 		if rem <= 0 {
@@ -499,86 +359,48 @@ func (l *FileQuotaLedger) ReserveDeepSearch(
 		}
 	}
 
-	l.admissionMu.Lock()
-	defer l.admissionMu.Unlock()
+	t.admissionMu.Lock()
+	defer t.admissionMu.Unlock()
 
-	nowUS := l.clock.NowUS()
+	nowUS := t.clock.NowUS()
 	day := UTCDay(nowUS)
 
-	for {
-		l.stateMu.Lock()
-		if l.dayInitialized && day < l.utcDay {
-			day = l.utcDay
-			nowUS = dayStartUS(day)
-		}
-		l.stateMu.Unlock()
-
-		var persisted Usage
-		if src != nil {
-			var err error
-			persisted, _, err = src.DailyLLMUsage(ctx, nowUS, "")
-			if err != nil {
-				return nil, err
-			}
-		}
-
-		l.stateMu.Lock()
-		if !l.syncDayLocked(day) {
-			day = l.utcDay
-			nowUS = dayStartUS(day)
-			l.stateMu.Unlock()
-			if ctx != nil {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			continue
-		}
-		current := AddUsage(persisted, AddUsage(l.committed, l.reserved))
-		if !QuotaAllowsAdditional(cfg, current, need) {
-			l.stateMu.Unlock()
-			return nil, ErrBudgetExhausted
-		}
-		l.reserved = AddUsage(l.reserved, need)
-		if err := l.persistLocked(); err != nil {
-			l.reserved = SubUsage(l.reserved, need)
-			l.stateMu.Unlock()
+	var persisted Usage
+	if src != nil {
+		var err error
+		persisted, _, err = src.DailyLLMUsage(ctx, nowUS, "")
+		if err != nil {
 			return nil, err
 		}
-		l.stateMu.Unlock()
-
-		return &DeepSearchReservation{
-			ledger:   l,
-			utcDay:   day,
-			reserved: need,
-			started:  now,
-		}, nil
 	}
-}
-
-func (l *FileQuotaLedger) RecordExtraUsage(ctx context.Context, used Usage, nowUS int64) error {
-	if ctx != nil {
-		if err := ctx.Err(); err != nil {
-			return err
+	var committed Usage
+	if t.backend != nil {
+		var err error
+		committed, err = t.backend.readExtra(ctx, nowUS)
+		if err != nil {
+			return nil, err
 		}
 	}
-	if used.IsZero() {
-		return nil
+
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	if t.reservedDay != day {
+		t.reservedDay = day
+		t.reserved = Usage{}
 	}
-	day := UTCDay(nowUS)
-	l.stateMu.Lock()
-	defer l.stateMu.Unlock()
-	if !l.syncDayLocked(day) {
-		return nil
+	current := AddUsage(persisted, AddUsage(committed, t.reserved))
+	if !QuotaAllowsAdditional(cfg, current, need) {
+		return nil, ErrBudgetExhausted
 	}
-	l.committed = AddUsage(l.committed, used)
-	return l.persistLocked()
+	t.reserved = AddUsage(t.reserved, need)
+	return &DeepSearchReservation{tracker: t, utcDay: day, nowUS: nowUS, reserved: need, started: now}, nil
 }
 
 type DeepSearchReservation struct {
 	mu       sync.Mutex
-	ledger   *FileQuotaLedger
+	tracker  *QuotaTracker
 	utcDay   int64
+	nowUS    int64
 	reserved Usage
 	started  time.Time
 	settled  bool
@@ -602,14 +424,12 @@ func (r *DeepSearchReservation) Finish(actual Usage) error {
 	}
 	r.settled = true
 	r.mu.Unlock()
-
 	if actual.Calls == 0 {
 		actual.Calls = 1
 	}
 	return r.settle(actual)
 }
 
-// AbortIfUnsettled conservatively charges reserved tokens and elapsed wall time if Finish was not called.
 func (r *DeepSearchReservation) AbortIfUnsettled() error {
 	if r == nil {
 		return nil
@@ -621,34 +441,29 @@ func (r *DeepSearchReservation) AbortIfUnsettled() error {
 	}
 	r.settled = true
 	r.mu.Unlock()
-
-	elapsed := r.ledger.clock.Now().Sub(r.started)
+	elapsed := r.tracker.clock.Now().Sub(r.started)
 	var elapsedUS uint64
 	if elapsed > 0 {
 		elapsedUS = uint64(elapsed / time.Microsecond)
 	}
-	calls := r.reserved.Calls
-	if calls == 0 {
-		calls = 1
-	}
+	calls := max(r.reserved.Calls, 1)
 	return r.settle(Usage{
-		InputTokens:  r.reserved.InputTokens,
-		OutputTokens: r.reserved.OutputTokens,
-		Calls:        calls,
-		WallTimeUS:   elapsedUS,
+		InputTokens: r.reserved.InputTokens, OutputTokens: r.reserved.OutputTokens,
+		Calls: calls, WallTimeUS: elapsedUS,
 	})
 }
 
 func (r *DeepSearchReservation) settle(actual Usage) error {
-	l := r.ledger
-	l.stateMu.Lock()
-	defer l.stateMu.Unlock()
-	if !l.dayInitialized || l.utcDay != r.utcDay {
-		return nil
+	t := r.tracker
+	t.stateMu.Lock()
+	defer t.stateMu.Unlock()
+	if t.reservedDay == r.utcDay {
+		t.reserved = SubUsage(t.reserved, r.reserved)
 	}
-	l.reserved = SubUsage(l.reserved, r.reserved)
-	l.committed = AddUsage(l.committed, actual)
-	return l.persistLocked()
+	if t.backend != nil && !actual.IsZero() {
+		return t.backend.addExtra(context.Background(), r.nowUS, actual)
+	}
+	return nil
 }
 
 func satSubU64(a, b uint64) uint64 {
@@ -682,6 +497,4 @@ func satSubU32(a, b uint32) uint32 {
 	return a - b
 }
 
-func clampU64(v, lo, hi uint64) uint64 {
-	return min(max(v, lo), hi)
-}
+func clampU64(v, lo, hi uint64) uint64 { return min(max(v, lo), hi) }

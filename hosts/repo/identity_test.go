@@ -5,8 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-
-	"evertrace/core/model"
 )
 
 func applyResolutionToView(view *RepositoryCurrentView, res RepositoryResolution) {
@@ -16,91 +14,38 @@ func applyResolutionToView(view *RepositoryCurrentView, res RepositoryResolution
 	for _, w := range res.Worktrees {
 		view.Worktrees[w.WorktreeInstanceID] = w
 	}
-	for _, s := range res.Snapshots {
-		view.Snapshots[s.WorktreeSnapshotID] = s
-	}
 	view.Frontier++
 }
 
-func TestLinkedWorktreeNeverTriggersRepositoryMoved(t *testing.T) {
-	base := makePrivateTempDir(t)
-	mainDir := filepath.Join(base, "main-repo")
-	linkedDir := filepath.Join(base, "linked-wt")
-	if err := os.Mkdir(mainDir, 0o700); err != nil {
+func initCommittedRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, mainDir, "init", "-q", "--initial-branch=main")
-	if err := os.WriteFile(filepath.Join(mainDir, "a.txt"), []byte("hello\n"), 0o600); err != nil {
+	runGit(t, dir, "init", "-q", "--initial-branch=main")
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, mainDir, "add", ".")
-	runGit(t, mainDir, "commit", "-q", "-m", "initial")
-	runGit(t, mainDir, "worktree", "add", "-q", "-b", "feat", linkedDir)
-
-	ctx := context.Background()
-	lim := DefaultProbeLimits()
-	view := NewRepositoryCurrentView()
-
-	evMain, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:main"}, 100, lim, nil, nil)
-	if err != nil || evMain.UnavailableReason != nil {
-		t.Fatalf("probe main failed: %+v, %v", evMain, err)
-	}
-	resMain, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evMain})
-	if err != nil || resMain.Kind != ResolutionCreate || len(resMain.Repositories) != 1 {
-		t.Fatalf("resolve main failed: kind=%s repos=%d err=%v", resMain.Kind, len(resMain.Repositories), err)
-	}
-	applyResolutionToView(view, resMain)
-	origRepoID := resMain.Repositories[0].RepositoryID
-	origMainPath := resMain.Repositories[0].CurrentPath
-
-	evLinked, err := ProbeRepository(ctx, linkedDir, HostTrustTrusted, []string{"probe:linked"}, 200, lim, view.KnownAdminPaths(), view.KnownHeadOids())
-	if err != nil || evLinked.UnavailableReason != nil {
-		t.Fatalf("probe linked failed: %+v, %v", evLinked, err)
-	}
-	resLinked, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evLinked})
-	if err != nil {
-		t.Fatalf("resolve linked failed: %v", err)
-	}
-	if len(resLinked.Repositories) != 0 {
-		t.Fatalf("probing linked worktree must not create/move repository: %+v", resLinked.Repositories)
-	}
-	applyResolutionToView(view, resLinked)
-	if view.Repositories[origRepoID].CurrentPath != origMainPath {
-		t.Fatalf("main repository path changed unexpectedly")
-	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-q", "-m", "initial")
 }
 
-func TestLinkedWorktreeProbedFirstResolvesMainRootWithoutSpuriousMove(t *testing.T) {
+func TestLinkedWorktreeProbedFirstAndMainNeverTriggersSpuriousMove(t *testing.T) {
 	ctx := context.Background()
 	lim := DefaultProbeLimits()
 
-	t.Run("normal_main_checkout", func(t *testing.T) {
+	t.Run("normal_and_detached_main", func(t *testing.T) {
 		base := makePrivateTempDir(t)
 		mainDir := filepath.Join(base, "repo-main")
 		linkedDir := filepath.Join(base, "repo-wt-1")
-		if err := os.Mkdir(mainDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		runGit(t, mainDir, "init", "-q", "--initial-branch=main")
-		if err := os.WriteFile(filepath.Join(mainDir, "a.txt"), []byte("hello\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		runGit(t, mainDir, "add", ".")
-		runGit(t, mainDir, "commit", "-q", "-m", "initial")
+		initCommittedRepo(t, mainDir)
 		runGit(t, mainDir, "worktree", "add", "-q", "-b", "feat", linkedDir)
+		runGit(t, mainDir, "checkout", "-q", "--detach")
 
-		canonMain, err := filepath.EvalSymlinks(mainDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		canonLinked, err := filepath.EvalSymlinks(linkedDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-
+		canonMain, _ := filepath.EvalSymlinks(mainDir)
 		view := NewRepositoryCurrentView()
 
-		evFirst, err := ProbeRepository(ctx, linkedDir, HostTrustTrusted, []string{"probe:linked-1"}, 100, lim, nil, nil)
+		evFirst, err := ProbeRepository(ctx, linkedDir, HostTrustTrusted, []string{"probe:linked-1"}, 100, lim)
 		if err != nil || evFirst.UnavailableReason != nil {
 			t.Fatalf("probe linked first failed: %+v, %v", evFirst, err)
 		}
@@ -108,103 +53,27 @@ func TestLinkedWorktreeProbedFirstResolvesMainRootWithoutSpuriousMove(t *testing
 		if err != nil || resFirst.Kind != ResolutionCreate || len(resFirst.Repositories) != 1 {
 			t.Fatalf("resolve linked first failed: kind=%s repos=%d err=%v", resFirst.Kind, len(resFirst.Repositories), err)
 		}
-		repo := resFirst.Repositories[0]
-		if repo.CurrentPath != canonMain {
-			t.Fatalf("expected CurrentPath=%q (main checkout), got %q", canonMain, repo.CurrentPath)
-		}
-		if len(repo.PathHistory) != 1 || repo.PathHistory[0].Path != canonMain {
-			t.Fatalf("expected PathHistory=[%q], got %+v", canonMain, repo.PathHistory)
-		}
-		var sawMainWT, sawLinkedWT bool
-		for _, wt := range resFirst.Worktrees {
-			if wt.Kind == WorktreeMain && wt.CurrentPath != nil && *wt.CurrentPath == canonMain {
-				sawMainWT = true
-			}
-			if wt.Kind == WorktreeLinked && wt.CurrentPath != nil && *wt.CurrentPath == canonLinked && wt.CurrentSnapshotID != nil {
-				sawLinkedWT = true
-			}
-		}
-		if !sawMainWT || !sawLinkedWT {
-			t.Fatalf("expected both main and linked worktrees on first probe, got %+v", resFirst.Worktrees)
+		if resFirst.Repositories[0].CurrentPath != canonMain {
+			t.Fatalf("expected CurrentPath=%q, got %q", canonMain, resFirst.Repositories[0].CurrentPath)
 		}
 		applyResolutionToView(view, resFirst)
 
-		evSecond, err := ProbeRepository(
-			ctx, linkedDir, HostTrustTrusted, []string{"probe:linked-2"},
-			200, lim, view.KnownAdminPaths(), view.KnownHeadOids(),
-		)
+		evSecond, err := ProbeRepository(ctx, linkedDir, HostTrustTrusted, []string{"probe:linked-2"}, 200, lim)
 		if err != nil || evSecond.UnavailableReason != nil {
 			t.Fatalf("probe linked second failed: %+v, %v", evSecond, err)
 		}
 		resSecond, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evSecond})
-		if err != nil {
-			t.Fatalf("resolve linked second failed: %v", err)
+		if err != nil || resSecond.Kind != ResolutionNoDelta {
+			t.Fatalf("expected NoDelta on second probe, got kind=%s err=%v", resSecond.Kind, err)
 		}
-		if resSecond.Kind != ResolutionNoDelta || len(resSecond.Repositories) != 0 {
-			t.Fatalf("expected NoDelta with no repo updates on second probe, got kind=%s repos=%d",
-				resSecond.Kind, len(resSecond.Repositories))
-		}
-		applyResolutionToView(view, resSecond)
 
-		evMain, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:main"}, 300, lim, view.KnownAdminPaths(), view.KnownHeadOids())
+		evMain, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:main"}, 300, lim)
 		if err != nil || evMain.UnavailableReason != nil {
 			t.Fatalf("probe main failed: %+v, %v", evMain, err)
 		}
 		resMain, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evMain})
-		if err != nil {
-			t.Fatalf("resolve main failed: %v", err)
-		}
-		if len(resMain.Repositories) != 0 {
-			t.Fatalf("probing main after linked must not update/create repository: %+v", resMain.Repositories)
-		}
-		applyResolutionToView(view, resMain)
-		if got := view.Repositories[repo.RepositoryID].CurrentPath; got != canonMain {
-			t.Fatalf("repository CurrentPath drifted to %q, want %q", got, canonMain)
-		}
-	})
-
-	t.Run("detached_main_head", func(t *testing.T) {
-		base := makePrivateTempDir(t)
-		mainDir := filepath.Join(base, "repo-main")
-		linkedDir := filepath.Join(base, "repo-wt-1")
-		if err := os.Mkdir(mainDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		runGit(t, mainDir, "init", "-q", "--initial-branch=main")
-		if err := os.WriteFile(filepath.Join(mainDir, "a.txt"), []byte("hello\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		runGit(t, mainDir, "add", ".")
-		runGit(t, mainDir, "commit", "-q", "-m", "initial")
-		runGit(t, mainDir, "worktree", "add", "-q", "-b", "feat", linkedDir)
-		runGit(t, mainDir, "checkout", "-q", "--detach")
-
-		canonMain, err := filepath.EvalSymlinks(mainDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		view := NewRepositoryCurrentView()
-
-		ev1, err := ProbeRepository(ctx, linkedDir, HostTrustTrusted, []string{"probe:1"}, 100, lim, nil, nil)
-		if err != nil || ev1.UnavailableReason != nil {
-			t.Fatalf("probe 1 failed: %+v, %v", ev1, err)
-		}
-		res1, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev1})
-		if err != nil || res1.Kind != ResolutionCreate || len(res1.Repositories) != 1 {
-			t.Fatalf("resolve 1 failed: kind=%s repos=%d err=%v", res1.Kind, len(res1.Repositories), err)
-		}
-		if res1.Repositories[0].CurrentPath != canonMain {
-			t.Fatalf("detached main checkout: expected CurrentPath=%q, got %q", canonMain, res1.Repositories[0].CurrentPath)
-		}
-		applyResolutionToView(view, res1)
-
-		ev2, err := ProbeRepository(ctx, linkedDir, HostTrustTrusted, []string{"probe:2"}, 200, lim, view.KnownAdminPaths(), view.KnownHeadOids())
-		if err != nil || ev2.UnavailableReason != nil {
-			t.Fatalf("probe 2 failed: %+v, %v", ev2, err)
-		}
-		res2, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev2})
-		if err != nil || res2.Kind != ResolutionNoDelta {
-			t.Fatalf("expected NoDelta on second probe, got kind=%s err=%v", res2.Kind, err)
+		if err != nil || len(resMain.Repositories) != 0 {
+			t.Fatalf("probing main after linked must not mutate repo: %+v, err=%v", resMain.Repositories, err)
 		}
 	})
 
@@ -222,269 +91,83 @@ func TestLinkedWorktreeProbedFirstResolvesMainRootWithoutSpuriousMove(t *testing
 		runGit(t, linked1, "commit", "-q", "-m", "initial")
 		runGit(t, bareDir, "worktree", "add", "-q", "-b", "feat", linked2, "main")
 
-		canonLinked1, err := filepath.EvalSymlinks(linked1)
-		if err != nil {
-			t.Fatal(err)
-		}
+		canonLinked1, _ := filepath.EvalSymlinks(linked1)
 		view := NewRepositoryCurrentView()
 
-		ev1, err := ProbeRepository(ctx, linked1, HostTrustTrusted, []string{"probe:bare-1"}, 100, lim, nil, nil)
+		ev1, err := ProbeRepository(ctx, linked1, HostTrustTrusted, []string{"probe:bare-1"}, 100, lim)
 		if err != nil || ev1.UnavailableReason != nil {
 			t.Fatalf("probe bare linked 1 failed: %+v, %v", ev1, err)
 		}
 		res1, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev1})
-		if err != nil || res1.Kind != ResolutionCreate || len(res1.Repositories) != 1 {
-			t.Fatalf("resolve bare linked 1 failed: kind=%s repos=%d err=%v", res1.Kind, len(res1.Repositories), err)
-		}
-		if res1.Repositories[0].CurrentPath != canonLinked1 {
-			t.Fatalf("bare repo linked worktree: expected fallback CurrentPath=%q, got %q", canonLinked1, res1.Repositories[0].CurrentPath)
+		if err != nil || res1.Kind != ResolutionCreate || res1.Repositories[0].CurrentPath != canonLinked1 {
+			t.Fatalf("resolve bare linked 1 failed: %+v, err=%v", res1, err)
 		}
 		applyResolutionToView(view, res1)
 
-		for _, tc := range []struct {
-			path string
-			ref  string
-			at   int64
-		}{
-			{linked1, "probe:bare-1-again", 200},
-			{linked2, "probe:bare-2", 300},
-		} {
-			ev, err := ProbeRepository(ctx, tc.path, HostTrustTrusted, []string{tc.ref}, tc.at, lim, view.KnownAdminPaths(), view.KnownHeadOids())
-			if err != nil || ev.UnavailableReason != nil {
-				t.Fatalf("probe %s failed: %+v, %v", tc.ref, ev, err)
-			}
-			res, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev})
-			if err != nil {
-				t.Fatalf("resolve %s failed: %v", tc.ref, err)
-			}
-			if len(res.Repositories) != 0 {
-				t.Fatalf("%s unexpectedly mutated repository: %+v", tc.ref, res.Repositories)
-			}
-			applyResolutionToView(view, res)
+		ev2, err := ProbeRepository(ctx, linked2, HostTrustTrusted, []string{"probe:bare-2"}, 200, lim)
+		if err != nil || ev2.UnavailableReason != nil {
+			t.Fatalf("probe bare linked 2 failed: %+v, %v", ev2, err)
 		}
-	})
-
-	t.Run("missing_main_entry_fallback", func(t *testing.T) {
-		base := makePrivateTempDir(t)
-		mainDir := filepath.Join(base, "repo-main")
-		linkedDir := filepath.Join(base, "repo-wt-1")
-		if err := os.Mkdir(mainDir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		runGit(t, mainDir, "init", "-q", "--initial-branch=main")
-		if err := os.WriteFile(filepath.Join(mainDir, "a.txt"), []byte("hello\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		runGit(t, mainDir, "add", ".")
-		runGit(t, mainDir, "commit", "-q", "-m", "initial")
-		runGit(t, mainDir, "worktree", "add", "-q", "-b", "feat", linkedDir)
-
-		canonLinked, err := filepath.EvalSymlinks(linkedDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ev1, err := ProbeRepository(ctx, linkedDir, HostTrustTrusted, []string{"probe:missing-main-1"}, 100, lim, nil, nil)
-		if err != nil || ev1.UnavailableReason != nil {
-			t.Fatalf("probe failed: %+v, %v", ev1, err)
-		}
-		var onlyLinked []WorktreeAdminEntry
-		for _, entry := range ev1.WorktreeEntries {
-			if entry.Path == canonLinked {
-				onlyLinked = append(onlyLinked, entry)
-			}
-		}
-		ev1.WorktreeEntries = onlyLinked
-
-		view := NewRepositoryCurrentView()
-		res1, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev1})
-		if err != nil || res1.Kind != ResolutionCreate || len(res1.Repositories) != 1 {
-			t.Fatalf("resolve 1 failed: kind=%s repos=%d err=%v", res1.Kind, len(res1.Repositories), err)
-		}
-		if res1.Repositories[0].CurrentPath != canonLinked {
-			t.Fatalf("expected fallback CurrentPath=%q, got %q", canonLinked, res1.Repositories[0].CurrentPath)
-		}
-		applyResolutionToView(view, res1)
-
-		ev2 := ev1
-		ev2.OccurredAtUs = 200
-		ev2.EvidenceRefs = []string{"probe:missing-main-2"}
 		res2, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev2})
-		if err != nil || res2.Kind != ResolutionNoDelta {
-			t.Fatalf("expected NoDelta on second probe without main entry, got kind=%s err=%v", res2.Kind, err)
+		if err != nil || len(res2.Repositories) != 0 {
+			t.Fatalf("linked2 unexpectedly mutated repository: %+v, err=%v", res2.Repositories, err)
 		}
 	})
 }
 
-func TestReinitSameInodeCreatesNewRepositoryWithDerivedFrom(t *testing.T) {
+func TestUnbornRepositoryFirstCommitAndWorktreeRemoval(t *testing.T) {
 	base := makePrivateTempDir(t)
-	repoDir := filepath.Join(base, "repo")
-	if err := os.Mkdir(repoDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, repoDir, "init", "-q", "--initial-branch=main")
-	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("v1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, repoDir, "add", ".")
-	runGit(t, repoDir, "commit", "-q", "-m", "old-history")
-
-	ctx := context.Background()
-	lim := DefaultProbeLimits()
-	view := NewRepositoryCurrentView()
-
-	ev1, err := ProbeRepository(ctx, repoDir, HostTrustTrusted, []string{"probe:1"}, 100, lim, nil, nil)
-	if err != nil || ev1.UnavailableReason != nil {
-		t.Fatalf("probe 1 failed: %+v, %v", ev1, err)
-	}
-	res1, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev1})
-	if err != nil || res1.Kind != ResolutionCreate {
-		t.Fatalf("resolve 1 failed: %+v, %v", res1, err)
-	}
-	applyResolutionToView(view, res1)
-	oldRepoID := res1.Repositories[0].RepositoryID
-	oldFS := *ev1.CommonDirFilesystem
-
-	if err := os.RemoveAll(filepath.Join(repoDir, ".git")); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, repoDir, "init", "-q", "--initial-branch=main")
-	if err := os.WriteFile(filepath.Join(repoDir, "b.txt"), []byte("brand-new\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, repoDir, "add", ".")
-	runGit(t, repoDir, "commit", "-q", "-m", "new-unrelated-history")
-
-	ev2, err := ProbeRepository(ctx, repoDir, HostTrustTrusted, []string{"probe:2"}, 200, lim, view.KnownAdminPaths(), view.KnownHeadOids())
-	if err != nil || ev2.UnavailableReason != nil {
-		t.Fatalf("probe 2 failed: %+v, %v", ev2, err)
-	}
-	ev2.CommonDirFilesystem = &oldFS
-
-	res2, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev2})
-	if err != nil {
-		t.Fatalf("resolve 2 failed: %v", err)
-	}
-	if res2.Kind != ResolutionCreate || len(res2.Repositories) != 1 {
-		t.Fatalf("same inode with negative continuity MUST create a new repository, got kind=%s repos=%d", res2.Kind, len(res2.Repositories))
-	}
-	newRepo := res2.Repositories[0]
-	if newRepo.RepositoryID == oldRepoID {
-		t.Fatalf("re-initialized repo merged with old repo ID %s", oldRepoID)
-	}
-	if newRepo.DerivedFrom == nil || *newRepo.DerivedFrom != oldRepoID {
-		t.Fatalf("expected DerivedFrom=%s, got %v", oldRepoID, newRepo.DerivedFrom)
-	}
-}
-
-func TestUnbornRepositoryFirstCommitAdvancesSameRepositoryWithoutSplit(t *testing.T) {
-	base := makePrivateTempDir(t)
-	repoDir := filepath.Join(base, "unborn-repo")
-	if err := os.Mkdir(repoDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, repoDir, "init", "-q", "--initial-branch=main")
-
-	ctx := context.Background()
-	lim := DefaultProbeLimits()
-	view := NewRepositoryCurrentView()
-
-	evUnborn, err := ProbeRepository(ctx, repoDir, HostTrustTrusted, []string{"probe:unborn"}, 100, lim, nil, nil)
-	if err != nil || evUnborn.UnavailableReason != nil || evUnborn.HeadOid != nil {
-		t.Fatalf("probe unborn failed: %+v, err=%v", evUnborn, err)
-	}
-	resUnborn, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evUnborn})
-	if err != nil || resUnborn.Kind != ResolutionCreate || len(resUnborn.Repositories) != 1 {
-		t.Fatalf("resolve unborn failed: kind=%s repos=%d err=%v", resUnborn.Kind, len(resUnborn.Repositories), err)
-	}
-	applyResolutionToView(view, resUnborn)
-	repoID := resUnborn.Repositories[0].RepositoryID
-	wtID := resUnborn.Worktrees[0].WorktreeInstanceID
-
-	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("first\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, repoDir, "add", ".")
-	runGit(t, repoDir, "commit", "-q", "-m", "initial")
-	c1 := runGit(t, repoDir, "rev-parse", "HEAD")
-
-	evFirst, err := ProbeRepository(
-		ctx, repoDir, HostTrustTrusted, []string{"probe:first-commit"},
-		200, lim, view.KnownAdminPaths(), view.KnownHeadOids(),
-	)
-	if err != nil || evFirst.UnavailableReason != nil || evFirst.HeadOid == nil {
-		t.Fatalf("probe first commit failed: %+v, err=%v", evFirst, err)
-	}
-
-	resFirst, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evFirst})
-	if err != nil {
-		t.Fatalf("resolve first commit failed: %v", err)
-	}
-	if resFirst.Kind != ResolutionSuccessor {
-		t.Fatalf("expected ResolutionSuccessor on first commit, got %s (repos=%+v)", resFirst.Kind, resFirst.Repositories)
-	}
-	if len(resFirst.Repositories) != 0 {
-		t.Fatalf("first commit on unborn repo must not create/split repository: %+v", resFirst.Repositories)
-	}
-	if len(resFirst.Worktrees) != 1 || resFirst.Worktrees[0].WorktreeInstanceID != wtID ||
-		resFirst.Worktrees[0].RepositoryInstanceID != repoID || resFirst.Worktrees[0].WorktreeRevision != 2 {
-		t.Fatalf("expected existing worktree to advance to rev 2 on %s, got %+v", repoID, resFirst.Worktrees)
-	}
-	if len(resFirst.Snapshots) != 1 || resFirst.Snapshots[0].HeadOid == nil || *resFirst.Snapshots[0].HeadOid != c1 {
-		t.Fatalf("expected snapshot with HeadOid=%s, got %+v", c1, resFirst.Snapshots)
-	}
-	applyResolutionToView(view, resFirst)
-	if len(view.Repositories) != 1 {
-		t.Fatalf("expected exactly 1 repository in view after first commit, got %d", len(view.Repositories))
-	}
-
-	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("second\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, repoDir, "add", ".")
-	runGit(t, repoDir, "commit", "-q", "-m", "second")
-	evSecond, err := ProbeRepository(
-		ctx, repoDir, HostTrustTrusted, []string{"probe:second-commit"},
-		300, lim, view.KnownAdminPaths(), view.KnownHeadOids(),
-	)
-	if err != nil || evSecond.UnavailableReason != nil {
-		t.Fatalf("probe second commit failed: %+v, err=%v", evSecond, err)
-	}
-	resSecond, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evSecond})
-	if err != nil || resSecond.Kind != ResolutionSuccessor || len(resSecond.Repositories) != 0 {
-		t.Fatalf("resolve second commit failed: kind=%s repos=%d err=%v",
-			resSecond.Kind, len(resSecond.Repositories), err)
-	}
-}
-
-func TestWorktreeMissingRepairAndPositiveEvidenceRemoval(t *testing.T) {
-	base := makePrivateTempDir(t)
-	mainDir := filepath.Join(base, "main")
+	mainDir := filepath.Join(base, "repo")
 	linkedDir := filepath.Join(base, "linked")
 	if err := os.Mkdir(mainDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	runGit(t, mainDir, "init", "-q", "--initial-branch=main")
-	if err := os.WriteFile(filepath.Join(mainDir, "a.txt"), []byte("x\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, mainDir, "add", ".")
-	runGit(t, mainDir, "commit", "-q", "-m", "init")
-	runGit(t, mainDir, "worktree", "add", "-q", "-b", "wt1", linkedDir)
-	runGit(t, mainDir, "worktree", "lock", linkedDir)
 
 	ctx := context.Background()
 	lim := DefaultProbeLimits()
 	view := NewRepositoryCurrentView()
 
-	ev1, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:1"}, 100, lim, nil, nil)
+	evUnborn, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:unborn"}, 100, lim)
+	if err != nil || evUnborn.UnavailableReason != nil || evUnborn.HeadOid != nil {
+		t.Fatalf("probe unborn failed: %+v, err=%v", evUnborn, err)
+	}
+	resUnborn, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evUnborn})
+	if err != nil || resUnborn.Kind != ResolutionCreate || len(resUnborn.Repositories) != 1 {
+		t.Fatalf("resolve unborn failed: %+v, err=%v", resUnborn, err)
+	}
+	applyResolutionToView(view, resUnborn)
+	wtID := resUnborn.Worktrees[0].WorktreeInstanceID
+
+	if err := os.WriteFile(filepath.Join(mainDir, "a.txt"), []byte("first\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, mainDir, "add", ".")
+	runGit(t, mainDir, "commit", "-q", "-m", "initial")
+
+	evFirst, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:first"}, 200, lim)
+	if err != nil || evFirst.HeadOid == nil {
+		t.Fatalf("probe first commit failed: %+v, err=%v", evFirst, err)
+	}
+	resFirst, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evFirst})
+	if err != nil || resFirst.Kind != ResolutionSuccessor || len(resFirst.Repositories) != 0 {
+		t.Fatalf("first commit must advance same repo: %+v, err=%v", resFirst, err)
+	}
+	if len(resFirst.Worktrees) != 1 || resFirst.Worktrees[0].WorktreeInstanceID != wtID || resFirst.Worktrees[0].WorktreeRevision != 2 {
+		t.Fatalf("expected existing worktree rev 2, got %+v", resFirst.Worktrees)
+	}
+	applyResolutionToView(view, resFirst)
+
+	runGit(t, mainDir, "worktree", "add", "-q", "-b", "wt1", linkedDir)
+	evAdd, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:add"}, 300, lim)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res1, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &ev1})
+	resAdd, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evAdd})
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyResolutionToView(view, res1)
+	applyResolutionToView(view, resAdd)
 
 	var linkedWT WorktreeInstance
 	for _, wt := range view.Worktrees {
@@ -492,88 +175,43 @@ func TestWorktreeMissingRepairAndPositiveEvidenceRemoval(t *testing.T) {
 			linkedWT = wt
 		}
 	}
-	if linkedWT.WorktreeInstanceID == "" || linkedWT.GitRegistrationState != RegistrationLocked {
-		t.Fatalf("expected locked linked worktree, got %+v", linkedWT)
+	if linkedWT.WorktreeInstanceID == "" {
+		t.Fatalf("expected linked worktree in view")
 	}
 
-	missingReason := ReasonPathMissing
-	missingEv := GitProbeEvidence{
-		ProbeSchemaVersion: GitProbeSchemaVersion,
-		CandidatePath:      *linkedWT.CurrentPath,
-		OccurredAtUs:       150,
-		EvidenceRefs:       []string{"probe:missing"},
-		UnavailableReason:  &missingReason,
-	}
-	resMissing, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &missingEv})
-	if err != nil || len(resMissing.Worktrees) != 1 {
-		t.Fatalf("resolve missing failed: %+v, %v", resMissing, err)
-	}
-	if resMissing.Worktrees[0].Lifecycle != LifecycleMissing || resMissing.Worktrees[0].GitRegistrationState != RegistrationLocked {
-		t.Fatalf("expected Missing+Locked, got %+v", resMissing.Worktrees[0])
-	}
-	applyResolutionToView(view, resMissing)
-
-	evIncomplete := ev1
-	evIncomplete.OccurredAtUs = 200
-	evIncomplete.EvidenceRefs = []string{"probe:incomplete"}
-	evIncomplete.WorktreeListComplete = false
-	evIncomplete.WorktreeEntries = ev1.WorktreeEntries[:1]
-	evIncomplete.AdminPathProbes = []AdminPathProbe{{
-		Path:    linkedWT.GitAdminPathHistory[len(linkedWT.GitAdminPathHistory)-1].Path,
-		Present: false,
-	}}
-	resInc, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evIncomplete})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, wt := range resInc.Worktrees {
-		if wt.WorktreeInstanceID == linkedWT.WorktreeInstanceID && wt.Lifecycle.IsTerminal() {
-			t.Fatalf("incomplete worktree list must not terminate worktree")
-		}
-	}
-
-	runGit(t, mainDir, "worktree", "unlock", linkedDir)
 	runGit(t, mainDir, "worktree", "remove", linkedDir)
-	evAfterRemove, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:removed"}, 300, lim, view.KnownAdminPaths(), view.KnownHeadOids())
+	evRem, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:rem"}, 400, lim)
 	if err != nil {
 		t.Fatal(err)
 	}
-	resRemoved, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evAfterRemove})
+	resRem, err := ResolveRepository(RepositoryResolveInput{View: view, Evidence: &evRem})
 	if err != nil {
 		t.Fatal(err)
 	}
 	foundRemoved := false
-	for _, wt := range resRemoved.Worktrees {
+	for _, wt := range resRem.Worktrees {
 		if wt.WorktreeInstanceID == linkedWT.WorktreeInstanceID && wt.Lifecycle == LifecycleRemoved {
 			foundRemoved = true
 		}
 	}
 	if !foundRemoved {
-		t.Fatalf("expected positive-evidence Removed transition for linked worktree, got %+v", resRemoved.Worktrees)
+		t.Fatalf("expected LifecycleRemoved for removed linked worktree, got %+v", resRem.Worktrees)
 	}
 }
 
-func TestMainRepoMoveUpdatesPathAndRebasesLinkedAdminPaths(t *testing.T) {
+func TestMainRepoMoveUpdatesPathAndRebasesLinkedWorktree(t *testing.T) {
 	base := makePrivateTempDir(t)
 	mainDir := filepath.Join(base, "main-v1")
 	movedDir := filepath.Join(base, "main-v2")
 	linkedDir := filepath.Join(base, "linked-wt")
-	if err := os.Mkdir(mainDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, mainDir, "init", "-q", "--initial-branch=main")
-	if err := os.WriteFile(filepath.Join(mainDir, "a.txt"), []byte("hello\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, mainDir, "add", ".")
-	runGit(t, mainDir, "commit", "-q", "-m", "init")
+	initCommittedRepo(t, mainDir)
 	runGit(t, mainDir, "worktree", "add", "-q", "-b", "feat", linkedDir)
 
 	ctx := context.Background()
 	lim := DefaultProbeLimits()
 	view := NewRepositoryCurrentView()
 
-	ev1, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:1"}, 100, lim, nil, nil)
+	ev1, err := ProbeRepository(ctx, mainDir, HostTrustTrusted, []string{"probe:1"}, 100, lim)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -589,7 +227,7 @@ func TestMainRepoMoveUpdatesPathAndRebasesLinkedAdminPaths(t *testing.T) {
 	}
 	runGit(t, movedDir, "worktree", "repair", linkedDir)
 
-	evMoved, err := ProbeRepository(ctx, movedDir, HostTrustTrusted, []string{"probe:moved"}, 200, lim, view.KnownAdminPaths(), view.KnownHeadOids())
+	evMoved, err := ProbeRepository(ctx, movedDir, HostTrustTrusted, []string{"probe:moved"}, 200, lim)
 	if err != nil || evMoved.UnavailableReason != nil {
 		t.Fatalf("probe moved failed: %+v, %v", evMoved, err)
 	}
@@ -597,47 +235,8 @@ func TestMainRepoMoveUpdatesPathAndRebasesLinkedAdminPaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve moved failed: %v", err)
 	}
-	if len(resMoved.Repositories) != 1 || resMoved.Repositories[0].RepositoryID != repoID || resMoved.Repositories[0].CurrentPath != movedDir {
-		t.Fatalf("expected same repo moved to %s, got %+v", movedDir, resMoved.Repositories)
-	}
-	if resMoved.Detail != "repository_moved" {
-		t.Fatalf("expected Detail=repository_moved, got %q", resMoved.Detail)
-	}
-}
-
-func TestRepositoryCurrentViewMatchesEvidenceContinuityUnbornFirstCommit(t *testing.T) {
-	view := NewRepositoryCurrentView()
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	snapID := model.NewWorktreeSnapshotID()
-	wtPath := "/repo/unborn"
-	view.Worktrees[wtID] = WorktreeInstance{
-		WorktreeInstanceID:   wtID,
-		WorktreeRevision:     1,
-		RepositoryInstanceID: repoID,
-		Kind:                 WorktreeMain,
-		Lifecycle:            LifecycleActive,
-		CurrentPath:          &wtPath,
-		CurrentSnapshotID:    &snapID,
-		CreatedEventRef:      "ref:1",
-	}
-	view.Snapshots[snapID] = WorktreeSnapshot{
-		WorktreeSnapshotID: snapID,
-		WorktreeInstanceID: wtID,
-		GitOperation:       GitOpNone,
-		CapturedAtUs:       10,
-		EvidenceRefs:       []string{"ref:1"},
-		CaptureStatus:      SnapshotComplete,
-	}
-
-	firstCommit := mustOid(t, "1")
-	if !view.MatchesEvidenceContinuity(repoID, &GitProbeEvidence{HeadOid: &firstCommit}) {
-		t.Fatalf("expected unborn repository to match its first commit")
-	}
-	if !view.MatchesEvidenceContinuity(repoID, &GitProbeEvidence{}) {
-		t.Fatalf("expected unborn repository to match unborn evidence")
-	}
-	if view.MatchesEvidenceContinuity(repoID, &GitProbeEvidence{RefTips: []RefTip{{Name: "refs/heads/main", Oid: firstCommit}}}) {
-		t.Fatalf("unborn evidence with non-empty ref tips must not match unborn repository")
+	if len(resMoved.Repositories) != 1 || resMoved.Repositories[0].RepositoryID != repoID ||
+		resMoved.Repositories[0].CurrentPath != movedDir || resMoved.Detail != "repository_moved" {
+		t.Fatalf("expected same repo moved to %s, got %+v", movedDir, resMoved)
 	}
 }

@@ -1,7 +1,6 @@
 package agy
 
 import (
-	"bytes"
 	"errors"
 	"strings"
 
@@ -13,11 +12,6 @@ import (
 )
 
 var ErrInvalidTranscriptRecord = errors.New("agy: invalid transcript record")
-
-const (
-	// SurfaceFastPathMargin reserves headroom so near-cap float/escape expansion still triggers compaction.
-	SurfaceFastPathMargin = 1024
-)
 
 func NormalizeUserInput(raw string) string {
 	return security.NormalizeAGYUserInput(raw)
@@ -168,12 +162,8 @@ const (
 	fieldCreatedAt
 	fieldContent
 	fieldThinking
-	fieldMedia
 	fieldError
 	fieldToolCalls
-	fieldStepIndex
-	fieldSource
-	fieldStatus
 )
 
 func matchRootFieldKey(data []byte, key jsonscan.RawStr) rootFieldTag {
@@ -197,31 +187,11 @@ func classifyFieldName(name string) rootFieldTag {
 		return fieldContent
 	case "thinking":
 		return fieldThinking
-	case "media":
-		return fieldMedia
 	case "error":
 		return fieldError
 	case "tool_calls":
 		return fieldToolCalls
-	case "step_index":
-		return fieldStepIndex
-	case "source":
-		return fieldSource
-	case "status":
-		return fieldStatus
 	default:
 		return fieldOther
 	}
-}
-
-func rawJSONStringHasAGYTags(val []byte) bool {
-	if len(val) < 2 || val[0] != '"' || val[len(val)-1] != '"' {
-		return false
-	}
-	inner := val[1 : len(val)-1]
-	if bytes.IndexByte(inner, '<') < 0 && bytes.IndexByte(inner, '\\') < 0 {
-		return false
-	}
-	s, ok := jsonscan.ParseLenientString(val)
-	return ok && security.NormalizeAGYUserInput(s) != s
 }

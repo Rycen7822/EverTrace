@@ -14,22 +14,18 @@ import (
 	"evertrace/memory/procedure"
 	"evertrace/memory/search"
 	"evertrace/storage/store"
+	"evertrace/tests/memtest"
 )
 
 type spyRealProcedureRouter struct {
-	procSvc *procedure.Service
-
+	procSvc          *procedure.Service
 	mu               sync.Mutex
 	lastAuthRevs     map[string]struct{}
 	lastUntrackedReq *search.UntrackedMatchRequest
 }
 
 func (r *spyRealProcedureRouter) BridgeFromDigests(
-	_ context.Context,
-	rx *store.ReadTx,
-	authRevs map[string]struct{},
-	digestRefs map[string]struct{},
-	limit int,
+	_ context.Context, rx *store.ReadTx, authRevs map[string]struct{}, digestRefs map[string]struct{}, limit int,
 ) ([]string, error) {
 	r.mu.Lock()
 	r.lastAuthRevs = make(map[string]struct{}, len(authRevs))
@@ -41,8 +37,7 @@ func (r *spyRealProcedureRouter) BridgeFromDigests(
 }
 
 func (r *spyRealProcedureRouter) MatchUntracked(
-	ctx context.Context,
-	req search.UntrackedMatchRequest,
+	ctx context.Context, req search.UntrackedMatchRequest,
 ) ([]model.ProcedureRevision, error) {
 	r.mu.Lock()
 	cp := req
@@ -60,191 +55,98 @@ func (r *spyRealProcedureRouter) MatchUntracked(
 }
 
 func makeScopeTestProcedure(
-	scope model.Scope,
-	title string,
-	evidenceRefs []string,
+	scope model.Scope, title string, evidenceRefs []string,
 ) (model.ProcedureID, model.RevisionID, model.ProcedureRevision, string) {
-	pid := model.NewProcedureID()
-	rid := model.NewRevisionID()
+	pid, rid := model.NewProcedureID(), model.NewRevisionID()
 	var supportRefs codec.NonNilSlice[model.RevisionID]
 	if scope.Kind == model.ScopeGlobal {
 		supportRefs = codec.NonNilSlice[model.RevisionID]{model.NewRevisionID()}
 	}
-	draft := model.ProcedureDraft{
-		Scope:              scope,
-		Title:              title,
-		Summary:            "Runbook " + title,
-		Kind:               model.ProcedureKindWorkflow,
-		When:               model.ProcedureWhen{Stage: "implement"},
-		ConditionIRVersion: 1,
-		ApplicabilityExpr:  model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
-		AvoidExpr:          model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
-		CompletionExpr:     model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
-		Actions:            model.ProcedureActions{Stages: codec.NonNilSlice[string]{"step 1"}},
-		Done: model.ProcedureDone{
-			Success: codec.NonNilSlice[string]{"ok"},
-			Abort:   codec.NonNilSlice[string]{"abort"},
-			Verify:  codec.NonNilSlice[string]{"verify"},
-		},
-		EvidenceRefs:        codec.NonNilSlice[string](evidenceRefs),
-		SupportRevisionRefs: supportRefs,
-	}
 	rev := model.ProcedureRevision{
-		ProcedureID:        pid,
-		RevisionID:         rid,
-		RevisionGeneration: 1,
-		Draft:              draft,
-		SourceWatermark:    1,
-		CreatedAtUS:        10_000,
+		ProcedureID: pid, RevisionID: rid, RevisionGeneration: 1, SourceWatermark: 1, CreatedAtUS: 10_000,
+		Draft: model.ProcedureDraft{
+			Scope: scope, Title: title, Summary: "Runbook " + title, Kind: model.ProcedureKindWorkflow,
+			When: model.ProcedureWhen{Stage: "implement"}, ConditionIRVersion: 1,
+			ApplicabilityExpr: model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(true)),
+			AvoidExpr:         model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+			CompletionExpr:    model.ConstraintEq(model.FieldRevisionActive, model.BoolValue(false)),
+			Actions:           model.ProcedureActions{Stages: codec.NonNilSlice[string]{"step 1"}},
+			Done: model.ProcedureDone{
+				Success: codec.NonNilSlice[string]{"ok"}, Abort: codec.NonNilSlice[string]{"abort"}, Verify: codec.NonNilSlice[string]{"verify"},
+			},
+			EvidenceRefs: codec.NonNilSlice[string](evidenceRefs), SupportRevisionRefs: supportRefs,
+		},
 	}
 	raw, _ := json.Marshal(rev)
 	return pid, rid, rev, string(raw)
 }
 
-func seedScopeTestProcedure(
-	t *testing.T,
-	tx *store.Tx,
-	rev model.ProcedureRevision,
-	rawJSON string,
-	searchText string,
-	ts int64,
-) {
+func seedScopeTestProcedure(t *testing.T, tx *store.Tx, rev model.ProcedureRevision, rawJSON, searchText string, ts int64) {
 	t.Helper()
 	var repoPtr, wtPtr, supPtr *string
 	switch rev.Draft.Scope.Kind {
 	case model.ScopeGlobal:
-		valid := "valid"
-		supPtr = &valid
+		supPtr = memtest.StrPtr("valid")
 	case model.ScopeRepository:
-		r := rev.Draft.Scope.RepositoryID.String()
-		repoPtr = &r
+		repoPtr = memtest.StrPtr(rev.Draft.Scope.RepositoryID.String())
 	case model.ScopeWorktree:
-		r := rev.Draft.Scope.RepositoryID.String()
-		w := rev.Draft.Scope.WorktreeID.String()
-		repoPtr = &r
-		wtPtr = &w
+		repoPtr = memtest.StrPtr(rev.Draft.Scope.RepositoryID.String())
+		wtPtr = memtest.StrPtr(rev.Draft.Scope.WorktreeID.String())
 	}
 	if err := tx.UpsertProcedure(store.Procedure{
-		RevisionID:       rev.RevisionID.String(),
-		ProcedureID:      rev.ProcedureID.String(),
-		IsCurrent:        true,
-		ScopeKind:        string(rev.Draft.Scope.Kind),
-		RepositoryID:     repoPtr,
-		WorktreeID:       wtPtr,
-		PublicationState: string(model.ProcedureActiveStable),
-		SupportState:     supPtr,
-		Title:            rev.Draft.Title,
-		Summary:          rev.Draft.Summary,
-		CreatedAtUS:      ts,
-		OccurredAtUS:     ts,
-		IngestedAtUS:     ts,
-		PayloadJSON:      rawJSON,
+		RevisionID: rev.RevisionID.String(), ProcedureID: rev.ProcedureID.String(), IsCurrent: true,
+		ScopeKind: string(rev.Draft.Scope.Kind), RepositoryID: repoPtr, WorktreeID: wtPtr,
+		PublicationState: string(model.ProcedureActiveStable), SupportState: supPtr,
+		Title: rev.Draft.Title, Summary: rev.Draft.Summary,
+		CreatedAtUS: ts, OccurredAtUS: ts, IngestedAtUS: ts, PayloadJSON: rawJSON,
 	}); err != nil {
 		t.Fatalf("UpsertProcedure(%s): %v", rev.Draft.Title, err)
 	}
 	if searchText == "" {
 		return
 	}
-	revStr := rev.RevisionID.String()
-	pidStr := rev.ProcedureID.String()
-	kind := "procedure_revision"
-	cur := "current"
-	life := "active"
-	trust := string(model.ContentTrustUntrustedSourceContent)
-	comp := "complete"
-	auth := "none"
+	revStr, pidStr := rev.RevisionID.String(), rev.ProcedureID.String()
 	if _, err := tx.UpsertSearchDoc(store.SearchDoc{
-		DocID:                revStr,
-		RowVariant:           "object",
-		CandidateID:          &revStr,
-		ObjectKind:           &kind,
-		Currentness:          &cur,
-		SourceRef:            &pidStr,
-		RepositoryID:         repoPtr,
-		WorktreeID:           wtPtr,
-		ContentTrust:         &trust,
-		CaptureCompleteness:  &comp,
-		Authority:            &auth,
-		Lifecycle:            &life,
-		InstructionAuthority: string(model.InstructionAuthorityNone),
-		Text:                 searchText,
-		EventTimeUS:          ts,
-		RecordedAtUS:         ts,
+		DocID: revStr, RowVariant: "object", CandidateID: &revStr, ObjectKind: memtest.StrPtr("procedure_revision"),
+		Currentness: memtest.StrPtr("current"), SourceRef: &pidStr, RepositoryID: repoPtr, WorktreeID: wtPtr,
+		ContentTrust: memtest.StrPtr(string(model.ContentTrustUntrustedSourceContent)),
+		CaptureCompleteness: memtest.StrPtr("complete"), Authority: memtest.StrPtr("none"), Lifecycle: memtest.StrPtr("active"),
+		InstructionAuthority: string(model.InstructionAuthorityNone), Text: searchText, EventTimeUS: ts, RecordedAtUS: ts,
 	}); err != nil {
 		t.Fatalf("UpsertSearchDoc(%s): %v", rev.Draft.Title, err)
 	}
 }
 
 func seedScopeTestDigest(
-	t *testing.T,
-	tx *store.Tx,
-	sdigID string,
-	repoID *model.RepositoryID,
-	wtID *model.WorktreeID,
-	taskID *model.TaskID,
-	text string,
-	ts int64,
+	t *testing.T, tx *store.Tx, sdigID string, repoID *model.RepositoryID, wtID *model.WorktreeID, taskID *model.TaskID, text string, ts int64,
 ) {
 	t.Helper()
 	var rPtr, wPtr, tPtr *string
 	if repoID != nil {
-		s := repoID.String()
-		rPtr = &s
+		rPtr = memtest.StrPtr(repoID.String())
 	}
 	if wtID != nil {
-		s := wtID.String()
-		wPtr = &s
+		wPtr = memtest.StrPtr(wtID.String())
 	}
 	if taskID != nil {
-		s := taskID.String()
-		tPtr = &s
+		tPtr = memtest.StrPtr(taskID.String())
 	}
-	digObj := model.SemanticDigest{
-		SemanticDigestID:   model.SemanticDigestID(sdigID),
-		RepositoryID:       repoID,
-		CreatedAtUS:        ts,
-		Status:             model.DigestStatusDeterministicOnly,
-		SelectedDirectRefs: codec.NonNilSlice[string]{},
-	}
-	raw, _ := json.Marshal(digObj)
+	raw, _ := json.Marshal(model.SemanticDigest{
+		SemanticDigestID: model.SemanticDigestID(sdigID), RepositoryID: repoID, CreatedAtUS: ts,
+		Status: model.DigestStatusDeterministicOnly, SelectedDirectRefs: codec.NonNilSlice[string]{},
+	})
 	if err := tx.UpsertSemanticDigest(store.SemanticDigest{
-		SemanticDigestID: sdigID,
-		Status:           "current",
-		TriggerKind:      "episode_closed",
-		FromWatermark:    1,
-		ToWatermark:      2,
-		RepositoryID:     rPtr,
-		WorktreeID:       wPtr,
-		TaskID:           tPtr,
-		CreatedAtUS:      ts,
-		OccurredAtUS:     ts,
-		IngestedAtUS:     ts,
-		PayloadJSON:      string(raw),
+		SemanticDigestID: sdigID, Status: "current", TriggerKind: "episode_closed", FromWatermark: 1, ToWatermark: 2,
+		RepositoryID: rPtr, WorktreeID: wPtr, TaskID: tPtr, CreatedAtUS: ts, OccurredAtUS: ts, IngestedAtUS: ts, PayloadJSON: string(raw),
 	}); err != nil {
 		t.Fatalf("UpsertSemanticDigest(%s): %v", sdigID, err)
 	}
-	kind := "semantic_digest"
-	cur := "current"
-	life := "active"
-	trust := string(model.ContentTrustObserved)
-	comp := "complete"
 	if _, err := tx.UpsertSearchDoc(store.SearchDoc{
-		DocID:                sdigID,
-		RowVariant:           "object",
-		CandidateID:          &sdigID,
-		ObjectKind:           &kind,
-		Currentness:          &cur,
-		SourceRef:            &sdigID,
-		RepositoryID:         rPtr,
-		WorktreeID:           wPtr,
-		TaskID:               tPtr,
-		ContentTrust:         &trust,
-		CaptureCompleteness:  &comp,
-		Lifecycle:            &life,
-		InstructionAuthority: string(model.InstructionAuthorityNone),
-		Text:                 text,
-		EventTimeUS:          ts,
-		RecordedAtUS:         ts,
+		DocID: sdigID, RowVariant: "object", CandidateID: &sdigID, ObjectKind: memtest.StrPtr("semantic_digest"),
+		Currentness: memtest.StrPtr("current"), SourceRef: &sdigID, RepositoryID: rPtr, WorktreeID: wPtr, TaskID: tPtr,
+		ContentTrust: memtest.StrPtr(string(model.ContentTrustObserved)), CaptureCompleteness: memtest.StrPtr("complete"),
+		Lifecycle: memtest.StrPtr("active"), InstructionAuthority: string(model.InstructionAuthorityNone),
+		Text: text, EventTimeUS: ts, RecordedAtUS: ts,
 	}); err != nil {
 		t.Fatalf("UpsertSearchDoc(%s): %v", sdigID, err)
 	}
@@ -252,90 +154,46 @@ func seedScopeTestDigest(
 
 func TestSearchPhase6ProcedureScopeEnforcementAndEffectiveScope(t *testing.T) {
 	ctx := context.Background()
-	st, err := store.Open(filepath.Join(t.TempDir(), "evertrace.sqlite"))
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
+	st := memtest.OpenStore(t, filepath.Join(t.TempDir(), "evertrace.sqlite"))
 
-	repo0 := model.NewRepositoryID()
-	repo1 := model.NewRepositoryID()
-	wt0 := model.NewWorktreeID()
-	wt1 := model.NewWorktreeID()
-	wt2 := model.NewWorktreeID()
-	task0 := model.NewTaskID()
-	wsID := model.NewWorkstreamID()
+	repo0, repo1 := model.NewRepositoryID(), model.NewRepositoryID()
+	wt0, wt1, wt2 := model.NewWorktreeID(), model.NewWorktreeID(), model.NewWorktreeID()
+	task0, wsID := model.NewTaskID(), model.NewWorkstreamID()
 
 	sdigWt0 := "sdig:" + model.NewRevisionID().String()[4:]
 	sdigGlobal := "sdig:" + model.NewRevisionID().String()[4:]
 	sdigTask0 := "sdig:" + model.NewRevisionID().String()[4:]
 
 	procGlobalID, procGlobalRevID, procGlobalRev, procGlobalJSON := makeScopeTestProcedure(
-		model.GlobalScope(), "GLOBAL_PROC", []string{sdigGlobal},
-	)
+		model.GlobalScope(), "GLOBAL_PROC", []string{sdigGlobal})
 	procRepo0ID, procRepo0RevID, procRepo0Rev, procRepo0JSON := makeScopeTestProcedure(
-		model.RepositoryScope(repo0), "REPO0_PROC", []string{sdigGlobal},
-	)
+		model.RepositoryScope(repo0), "REPO0_PROC", []string{sdigGlobal})
 	procRepo1ID, procRepo1RevID, procRepo1Rev, procRepo1JSON := makeScopeTestProcedure(
-		model.RepositoryScope(repo1), "REPO1_PROC", []string{sdigGlobal, sdigWt0, sdigTask0},
-	)
+		model.RepositoryScope(repo1), "REPO1_PROC", []string{sdigGlobal, sdigWt0, sdigTask0})
 	procWt0ID, procWt0RevID, procWt0Rev, procWt0JSON := makeScopeTestProcedure(
-		model.WorktreeScope(repo0, wt0), "WT0_PROC", []string{sdigWt0, sdigTask0},
-	)
+		model.WorktreeScope(repo0, wt0), "WT0_PROC", []string{sdigWt0, sdigTask0})
 	procWt1ID, procWt1RevID, procWt1Rev, procWt1JSON := makeScopeTestProcedure(
-		model.WorktreeScope(repo0, wt1), "WT1_PROC", []string{sdigWt0, sdigGlobal, sdigTask0},
-	)
+		model.WorktreeScope(repo0, wt1), "WT1_PROC", []string{sdigWt0, sdigGlobal, sdigTask0})
 
-	r0, r1 := repo0.String(), repo1.String()
-	w0, w1, w2 := wt0.String(), wt1.String(), wt2.String()
-	t0 := task0.String()
+	memtest.SeedRepository(t, st, repo0, "/tmp/"+repo0.String(), 1, 1_000)
+	memtest.SeedRepository(t, st, repo1, "/tmp/"+repo1.String(), 2, 1_000)
+	memtest.SeedWorktree(t, st, wt0, repo0, "/tmp/wt0", 1_000)
+	memtest.SeedWorktree(t, st, wt1, repo0, "/tmp/wt1", 1_000)
+	memtest.SeedWorktree(t, st, wt2, repo1, "/tmp/wt2", 1_000)
 
+	r0, w0, t0 := repo0.String(), wt0.String(), task0.String()
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		for _, r := range []string{r0, r1} {
-			if err := tx.UpsertRepository(store.Repository{
-				RepositoryID:       r,
-				RepositoryRevision: 1,
-				ObjectFormat:       "sha1",
-				CurrentPath:        "/tmp/" + r,
-				RecordedAtUS:       1_000,
-				PayloadJSON:        `{}`,
-			}); err != nil {
-				return err
-			}
-		}
-		for _, pair := range [][2]string{{w0, r0}, {w1, r0}, {w2, r1}} {
-			if err := tx.UpsertWorktree(store.Worktree{
-				WorktreeID:       pair[0],
-				WorktreeRevision: 1,
-				IsCurrent:        true,
-				RepositoryID:     pair[1],
-				Kind:             "main",
-				Lifecycle:        "active",
-				RecordedAtUS:     1_000,
-				PayloadJSON:      `{}`,
-			}); err != nil {
-				return err
-			}
-		}
 		if err := tx.UpsertWorkstream(store.Workstream{
-			WorkstreamID: wsID.String(),
-			RevisionID:   model.NewRevisionID().String(),
-			IsCurrent:    true,
-			TaskID:       t0,
-			RepositoryID: &r0,
-			WorktreeID:   &w0,
-			Status:       "active",
-			PayloadJSON:  `{}`,
+			WorkstreamID: wsID.String(), RevisionID: model.NewRevisionID().String(), IsCurrent: true,
+			TaskID: t0, RepositoryID: &r0, WorktreeID: &w0, Status: "active", PayloadJSON: `{}`,
 		}); err != nil {
 			return err
 		}
-
 		seedScopeTestProcedure(t, tx, procGlobalRev, procGlobalJSON, "r4_proc_global_direct_canary", 10_000)
 		seedScopeTestProcedure(t, tx, procRepo0Rev, procRepo0JSON, "r4_proc_repo0_direct_canary", 10_001)
 		seedScopeTestProcedure(t, tx, procRepo1Rev, procRepo1JSON, "r4_proc_repo0_direct_canary", 10_002)
 		seedScopeTestProcedure(t, tx, procWt0Rev, procWt0JSON, "r4_proc_wt0_direct_canary", 10_003)
 		seedScopeTestProcedure(t, tx, procWt1Rev, procWt1JSON, "r4_proc_wt1_only_canary", 10_004)
-
 		seedScopeTestDigest(t, tx, sdigWt0, &repo0, &wt0, &task0, "r4_sdig_wt0_bridge_canary", 10_005)
 		seedScopeTestDigest(t, tx, sdigGlobal, nil, nil, nil, "r4_sdig_global_bridge_canary", 10_006)
 		seedScopeTestDigest(t, tx, sdigTask0, &repo0, &wt0, &task0, "r4_sdig_task0_bridge_canary", 10_007)
@@ -344,15 +202,10 @@ func TestSearchPhase6ProcedureScopeEnforcementAndEffectiveScope(t *testing.T) {
 		t.Fatalf("seed scope procedure fixture: %v", err)
 	}
 
-	procSvc := procedure.NewService(st, procedure.WithIncludeProbationary(true))
-	router := &spyRealProcedureRouter{procSvc: procSvc}
+	router := &spyRealProcedureRouter{procSvc: procedure.NewService(st, procedure.WithIncludeProbationary(true))}
 	cfg := config.DefaultConfig()
 	cfg.Search.FastCandidateLimit = 10
-	svc := &search.Service{
-		Store:           st,
-		Config:          &cfg,
-		ProcedureRouter: router,
-	}
+	svc := &search.Service{Store: st, Config: &cfg, ProcedureRouter: router}
 
 	hasProc := func(items []search.ServiceItem, wantID model.ProcedureID) bool {
 		for _, it := range items {
@@ -363,150 +216,89 @@ func TestSearchPhase6ProcedureScopeEnforcementAndEffectiveScope(t *testing.T) {
 		return false
 	}
 
-	t.Run("unbound_active_filter_scope_repo0", func(t *testing.T) {
-		res, err := svc.Search(ctx, search.SearchRequest{
-			RequestID: model.NewRequestID().String(),
-			Workspace: "@active",
-			Input:     "r4_proc_repo0_direct_canary; filter scope=" + repo0.String(),
-		})
-		if err != nil {
-			t.Fatalf("Search err: %v", err)
-		}
-		if res.Status != search.StatusOk || !hasProc(res.Items, procRepo0ID) {
-			t.Fatalf("expected procRepo0 (%s) in results, got status=%s items=%+v",
-				procRepo0ID, res.Status, res.Items)
-		}
-		if hasProc(res.Items, procRepo1ID) {
-			t.Fatalf("procRepo1 leaked into scope=repo0: %+v", res.Items)
-		}
-		router.mu.Lock()
-		uReq := router.lastUntrackedReq
-		router.mu.Unlock()
-		if uReq == nil || uReq.RepositoryID == nil || *uReq.RepositoryID != repo0 || uReq.WorktreeID != nil {
-			t.Fatalf("MatchUntracked received wrong scope: %+v", uReq)
-		}
-	})
+	cases := []struct {
+		name              string
+		ws                string
+		anchor            search.QueryAnchor
+		input             string
+		wantProc          model.ProcedureID
+		forbidProcs       []model.ProcedureID
+		wantAuthRevs      []model.RevisionID
+		forbidAuthRevs    []model.RevisionID
+		checkUntracked    bool
+		wantUntrackedRepo *model.RepositoryID
+		wantUntrackedWt   *model.WorktreeID
+	}{
+		{
+			name: "unbound_active_filter_scope_repo0", ws: "@active",
+			input: "r4_proc_repo0_direct_canary; filter scope=" + repo0.String(),
+			wantProc: procRepo0ID, forbidProcs: []model.ProcedureID{procRepo1ID},
+			checkUntracked: true, wantUntrackedRepo: &repo0,
+		},
+		{
+			name: "workspace_repo0_filter_scope_wt0", ws: repo0.String(),
+			input: "r4_proc_wt0_direct_canary; filter scope=" + wt0.String(),
+			wantProc: procWt0ID, forbidProcs: []model.ProcedureID{procWt1ID},
+			checkUntracked: true, wantUntrackedRepo: &repo0, wantUntrackedWt: &wt0,
+		},
+		{
+			name: "anchor_wt1_task0_filter_scope_wt0_no_wt1_leak", ws: "@active",
+			anchor: search.QueryAnchor{Strength: search.BindingExactClaim, RepositoryID: &repo0, WorktreeID: &wt1, TaskID: &task0},
+			input:  "r4_sdig_wt0_bridge_canary; filter scope=" + wt0.String(),
+			wantProc: procWt0ID, forbidProcs: []model.ProcedureID{procWt1ID, procRepo1ID},
+			wantAuthRevs: []model.RevisionID{procWt0RevID}, forbidAuthRevs: []model.RevisionID{procWt1RevID},
+			checkUntracked: true, wantUntrackedRepo: &repo0, wantUntrackedWt: &wt0,
+		},
+		{
+			name: "unbound_active_global_only_excludes_local_procedures", ws: "@active",
+			input: "r4_sdig_global_bridge_canary",
+			wantProc: procGlobalID, forbidProcs: []model.ProcedureID{procRepo0ID, procRepo1ID, procWt0ID, procWt1ID},
+			wantAuthRevs:   []model.RevisionID{procGlobalRevID},
+			forbidAuthRevs: []model.RevisionID{procRepo0RevID, procRepo1RevID, procWt0RevID, procWt1RevID},
+		},
+		{
+			name: "filter_scope_task0_enforces_task_repo_and_wt_consistency", ws: "@active",
+			input: "r4_sdig_task0_bridge_canary; filter scope=" + task0.String(),
+			wantProc: procWt0ID, forbidProcs: []model.ProcedureID{procWt1ID, procRepo1ID},
+			forbidAuthRevs: []model.RevisionID{procWt1RevID, procRepo1RevID},
+		},
+	}
 
-	t.Run("workspace_repo0_filter_scope_wt0", func(t *testing.T) {
-		res, err := svc.Search(ctx, search.SearchRequest{
-			RequestID: model.NewRequestID().String(),
-			Workspace: repo0.String(),
-			Input:     "r4_proc_wt0_direct_canary; filter scope=" + wt0.String(),
-		})
-		if err != nil {
-			t.Fatalf("Search err: %v", err)
-		}
-		if res.Status != search.StatusOk || !hasProc(res.Items, procWt0ID) {
-			t.Fatalf("expected procWt0 (%s) in results, got status=%s items=%+v",
-				procWt0ID, res.Status, res.Items)
-		}
-		if hasProc(res.Items, procWt1ID) {
-			t.Fatalf("procWt1 leaked into scope=wt0: %+v", res.Items)
-		}
-		router.mu.Lock()
-		uReq := router.lastUntrackedReq
-		router.mu.Unlock()
-		if uReq == nil || uReq.RepositoryID == nil || *uReq.RepositoryID != repo0 ||
-			uReq.WorktreeID == nil || *uReq.WorktreeID != wt0 {
-			t.Fatalf("MatchUntracked received wrong scope: %+v", uReq)
-		}
-	})
-
-	t.Run("anchor_wt1_task0_filter_scope_wt0_no_wt1_leak", func(t *testing.T) {
-		res, err := svc.Search(ctx, search.SearchRequest{
-			RequestID: model.NewRequestID().String(),
-			Workspace: "@active",
-			Anchor: search.QueryAnchor{
-				Strength:     search.BindingExactClaim,
-				RepositoryID: &repo0,
-				WorktreeID:   &wt1,
-				TaskID:       &task0,
-			},
-			Input: "r4_sdig_wt0_bridge_canary; filter scope=" + wt0.String(),
-		})
-		if err != nil {
-			t.Fatalf("Search err: %v", err)
-		}
-		if res.Status != search.StatusOk || !hasProc(res.Items, procWt0ID) {
-			t.Fatalf("expected bridged procWt0 (%s) in results, got status=%s items=%+v",
-				procWt0ID, res.Status, res.Items)
-		}
-		if hasProc(res.Items, procWt1ID) {
-			t.Fatalf("cross-worktree procWt1 leaked into scope=wt0: %+v", res.Items)
-		}
-		if hasProc(res.Items, procRepo1ID) {
-			t.Fatalf("cross-repo procRepo1 leaked into scope=wt0: %+v", res.Items)
-		}
-		router.mu.Lock()
-		authRevs := router.lastAuthRevs
-		uReq := router.lastUntrackedReq
-		router.mu.Unlock()
-		if _, leaked := authRevs[procWt1RevID.String()]; leaked {
-			t.Fatalf("loadAuthorizedBridgeProcedureRevs authorized procWt1 under scope=wt0: %v", authRevs)
-		}
-		if _, ok := authRevs[procWt0RevID.String()]; !ok {
-			t.Fatalf("loadAuthorizedBridgeProcedureRevs omitted procWt0 under scope=wt0: %v", authRevs)
-		}
-		if uReq == nil || uReq.RepositoryID == nil || *uReq.RepositoryID != repo0 ||
-			uReq.WorktreeID == nil || *uReq.WorktreeID != wt0 {
-			t.Fatalf("MatchUntracked received wrong effective scope: %+v", uReq)
-		}
-	})
-
-	t.Run("unbound_active_global_only_excludes_local_procedures", func(t *testing.T) {
-		res, err := svc.Search(ctx, search.SearchRequest{
-			RequestID: model.NewRequestID().String(),
-			Workspace: "@active",
-			Input:     "r4_sdig_global_bridge_canary",
-		})
-		if err != nil {
-			t.Fatalf("Search err: %v", err)
-		}
-		if res.Status != search.StatusOk || !hasProc(res.Items, procGlobalID) {
-			t.Fatalf("expected global procedure (%s), got status=%s items=%+v",
-				procGlobalID, res.Status, res.Items)
-		}
-		for _, localID := range []model.ProcedureID{procRepo0ID, procRepo1ID, procWt0ID, procWt1ID} {
-			if hasProc(res.Items, localID) {
-				t.Fatalf("local procedure %s leaked into unbound global search: %+v", localID, res.Items)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := svc.Search(ctx, search.SearchRequest{
+				RequestID: model.NewRequestID().String(), Workspace: tc.ws, Anchor: tc.anchor, Input: tc.input,
+			})
+			if err != nil || res.Status != search.StatusOk || !hasProc(res.Items, tc.wantProc) {
+				t.Fatalf("expected proc %s, got status=%s items=%+v err=%v", tc.wantProc, res.Status, res.Items, err)
 			}
-		}
-		router.mu.Lock()
-		authRevs := router.lastAuthRevs
-		router.mu.Unlock()
-		if _, ok := authRevs[procGlobalRevID.String()]; !ok {
-			t.Fatalf("expected global rev in authRevs, got %v", authRevs)
-		}
-		for _, localRev := range []model.RevisionID{procRepo0RevID, procRepo1RevID, procWt0RevID, procWt1RevID} {
-			if _, leaked := authRevs[localRev.String()]; leaked {
-				t.Fatalf("local rev %s authorized for unbound global bridge: %v", localRev, authRevs)
+			for _, fp := range tc.forbidProcs {
+				if hasProc(res.Items, fp) {
+					t.Fatalf("forbidden proc %s leaked into %+v", fp, res.Items)
+				}
 			}
-		}
-	})
-
-	t.Run("filter_scope_task0_enforces_task_repo_and_wt_consistency", func(t *testing.T) {
-		res, err := svc.Search(ctx, search.SearchRequest{
-			RequestID: model.NewRequestID().String(),
-			Workspace: "@active",
-			Input:     "r4_sdig_task0_bridge_canary; filter scope=" + task0.String(),
+			router.mu.Lock()
+			authRevs, uReq := router.lastAuthRevs, router.lastUntrackedReq
+			router.mu.Unlock()
+			for _, wr := range tc.wantAuthRevs {
+				if _, ok := authRevs[wr.String()]; !ok {
+					t.Fatalf("expected rev %s in authRevs %v", wr, authRevs)
+				}
+			}
+			for _, fr := range tc.forbidAuthRevs {
+				if _, leaked := authRevs[fr.String()]; leaked {
+					t.Fatalf("forbidden rev %s authorized in %v", fr, authRevs)
+				}
+			}
+			if tc.checkUntracked {
+				repoOK := (tc.wantUntrackedRepo == nil && uReq.RepositoryID == nil) ||
+					(tc.wantUntrackedRepo != nil && uReq.RepositoryID != nil && *tc.wantUntrackedRepo == *uReq.RepositoryID)
+				wtOK := (tc.wantUntrackedWt == nil && uReq.WorktreeID == nil) ||
+					(tc.wantUntrackedWt != nil && uReq.WorktreeID != nil && *tc.wantUntrackedWt == *uReq.WorktreeID)
+				if uReq == nil || !repoOK || !wtOK {
+					t.Fatalf("MatchUntracked received wrong scope: %+v", uReq)
+				}
+			}
 		})
-		if err != nil {
-			t.Fatalf("Search err: %v", err)
-		}
-		if res.Status != search.StatusOk || !hasProc(res.Items, procWt0ID) {
-			t.Fatalf("expected procWt0 under scope=task0, got status=%s items=%+v", res.Status, res.Items)
-		}
-		if hasProc(res.Items, procWt1ID) || hasProc(res.Items, procRepo1ID) {
-			t.Fatalf("out-of-task procedure leaked under scope=task0: %+v", res.Items)
-		}
-		router.mu.Lock()
-		authRevs := router.lastAuthRevs
-		router.mu.Unlock()
-		if _, leaked := authRevs[procWt1RevID.String()]; leaked {
-			t.Fatalf("non-task worktree procWt1 authorized under scope=task0: %v", authRevs)
-		}
-		if _, leaked := authRevs[procRepo1RevID.String()]; leaked {
-			t.Fatalf("other-repo procRepo1 authorized under scope=task0: %v", authRevs)
-		}
-	})
+	}
 }

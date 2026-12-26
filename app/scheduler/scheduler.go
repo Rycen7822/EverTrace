@@ -14,7 +14,6 @@ import (
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/distill"
 	"evertrace/memory/pipeline/dream"
-	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/segment"
 	"evertrace/memory/pipeline/synthesis"
 	"evertrace/storage/store"
@@ -34,7 +33,6 @@ type Scheduler struct {
 
 	forgetting *forgetting.Engine
 	dream      *dream.Service
-	extract    *extract.Service
 	distill    *distill.Service
 	catalog    importer.CatalogSyncer
 	importer   importer.SessionImporter
@@ -99,7 +97,6 @@ func New(opts Options) (*Scheduler, error) {
 		quota:           opts.QuotaLedger,
 		forgetting:      opts.Forgetting,
 		dream:           opts.Dream,
-		extract:         opts.Extract,
 		distill:         opts.Distill,
 		catalog:         opts.Catalog,
 		importer:        opts.Importer,
@@ -608,12 +605,6 @@ func (s *Scheduler) planLLMJobs(
 		}
 	}
 
-	if s.extract != nil && cfg.Llm.Enabled {
-		if extJobs, err := s.extract.PlanJobs(ctx, cfg, cfgHash, maxWall, PerLaneLimit, nowUS); err == nil {
-			planned = append(planned, extJobs...)
-		}
-	}
-
 	if s.distill != nil && cfg.Llm.Enabled {
 		if distJobs, err := s.distill.PlanJobs(ctx, cfg, cfgHash, maxWall, PerLaneLimit, nowUS); err == nil {
 			planned = append(planned, distJobs...)
@@ -897,7 +888,7 @@ func (s *Scheduler) ComputeNextWakeAt(ctx context.Context, retryable bool) (time
 
 	if cfg.Dreaming.ForgettingEnabled && s.forgetting != nil {
 		intervalUS := int64(cfg.Dreaming.ForgettingSweepInterval.Seconds()) * 1_000_000
-		dueUS := satAddI64(s.forgetting.Overlay().LastSweepAtUS(), intervalUS)
+		dueUS := satAddI64(s.forgetting.LastSweepAtUS(), intervalUS)
 		remUS := max(dueUS-nowUS, int64(0))
 		minTime(now.Add(time.Duration(remUS) * time.Microsecond))
 	}

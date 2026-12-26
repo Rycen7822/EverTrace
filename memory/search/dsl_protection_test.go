@@ -1,6 +1,7 @@
 package search
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -10,34 +11,21 @@ import (
 )
 
 func TestExplicitSearchFiltersDSL(t *testing.T) {
-	repoID := model.NewRepositoryID()
-	wtID := model.NewWorktreeID()
-	taskID := model.NewTaskID()
+	repoID, wtID, taskID := model.NewRepositoryID(), model.NewWorktreeID(), model.NewTaskID()
 
 	q, f, err := ParseExplicitSearchFilters("deadlock fix; filter mode=deep")
-	if err != nil {
-		t.Fatalf("unexpected err: %v", err)
-	}
-	if q != "deadlock fix" || f == nil || f.Mode == nil || *f.Mode != config.SearchModeDeep {
-		t.Fatalf("unexpected parse: q=%q f=%+v", q, f)
-	}
-	if f.HasNarrowingFilters() {
-		t.Fatalf("mode=deep alone must NOT count as a narrowing filter")
+	if err != nil || q != "deadlock fix" || f == nil || f.Mode == nil || *f.Mode != config.SearchModeDeep || f.HasNarrowingFilters() {
+		t.Fatalf("mode=deep parse mismatch: q=%q f=%+v err=%v", q, f, err)
 	}
 
 	raw := "mutex panic; mode=fast source=user scope=" + repoID.String() + " lifecycle=terminal statement=observed_symptom capture=complete"
 	q, f, err = ParseExplicitSearchFilters(raw)
-	if err != nil {
-		t.Fatalf("shorthand filter failed: %v", err)
-	}
-	if q != "mutex panic" || f == nil || !f.HasNarrowingFilters() {
-		t.Fatalf("unexpected shorthand parse: q=%q f=%+v", q, f)
-	}
-	if *f.Mode != config.SearchModeFast || *f.Source != SourceBoundaryUser ||
+	if err != nil || q != "mutex panic" || f == nil || !f.HasNarrowingFilters() ||
+		*f.Mode != config.SearchModeFast || *f.Source != SourceBoundaryUser ||
 		f.Scope.Kind != ScopeBoundaryRepository || f.Scope.RepositoryID != repoID ||
 		*f.Lifecycle != LifecycleTerminal || *f.Statement != StatementObservedSymptom ||
 		*f.CaptureCompleteness != model.CaptureCompletenessComplete {
-		t.Fatalf("unexpected filter values: %+v", f)
+		t.Fatalf("shorthand filter parse mismatch: q=%q f=%+v err=%v", q, f, err)
 	}
 
 	for _, tc := range []struct {
@@ -47,34 +35,23 @@ func TestExplicitSearchFiltersDSL(t *testing.T) {
 		{"q; filter scope=" + wtID.String(), ScopeBoundaryWorktree},
 		{"q; filter scope=" + taskID.String(), ScopeBoundaryTask},
 	} {
-		_, parsed, err := ParseExplicitSearchFilters(tc.clause)
-		if err != nil || parsed == nil || parsed.Scope == nil || parsed.Scope.Kind != tc.kind {
+		if _, parsed, err := ParseExplicitSearchFilters(tc.clause); err != nil || parsed == nil ||
+			parsed.Scope == nil || parsed.Scope.Kind != tc.kind {
 			t.Fatalf("scope parse %q failed: parsed=%+v err=%v", tc.clause, parsed, err)
 		}
 	}
 
-	q, f, err = ParseExplicitSearchFilters("int a = 0; x=1; return a")
-	if err != nil || f != nil || q != "int a = 0; x=1; return a" {
+	if q, f, err := ParseExplicitSearchFilters("int a = 0; x=1; return a"); err != nil || f != nil || q != "int a = 0; x=1; return a" {
 		t.Fatalf("code snippet hijacked: q=%q f=%+v err=%v", q, f, err)
 	}
 
-	invalids := []string{
-		"q; filter",
-		"q; filter ",
-		"; filter mode=fast",
-		"q; filter mode=turbo",
-		"q; filter mode=fast mode=deep",
-		"q; mode=fast mode=deep",
-		"q; mode=turbo",
-		"q; filter unknown=1",
-		"q; filter source=bogus",
-		"q; filter scope=mem:1234",
-		"q; filter lifecycle=deleted",
-		"q; filter capture=full",
-		"q; filter statement=madeup",
+	for _, bad := range []string{
+		"q; filter", "q; filter ", "; filter mode=fast", "q; filter mode=turbo",
+		"q; filter mode=fast mode=deep", "q; mode=fast mode=deep", "q; mode=turbo",
+		"q; filter unknown=1", "q; filter source=bogus", "q; filter scope=mem:1234",
+		"q; filter lifecycle=deleted", "q; filter capture=full", "q; filter statement=madeup",
 		"q; filter mode=fast source=user source=tool",
-	}
-	for _, bad := range invalids {
+	} {
 		if _, _, err := ParseExplicitSearchFilters(bad); err == nil {
 			t.Errorf("expected ErrInvalidQuery for %q, got nil", bad)
 		}
@@ -82,16 +59,14 @@ func TestExplicitSearchFiltersDSL(t *testing.T) {
 }
 
 func TestExactSlotsRelationsTemporalCountAndEntityDSL(t *testing.T) {
-	atomID := model.NewAtomID()
-	rev1 := model.NewRevisionID()
-	rev2 := model.NewRevisionID()
-	taskID := model.NewTaskID()
-	wsID := model.NewWorkstreamID()
-	obs1 := model.SourceObservationIDFromDigest([32]byte{0x11})
-	obs2 := model.SourceObservationIDFromDigest([32]byte{0x22})
+	atomID, rev1, rev2 := model.NewAtomID(), model.NewRevisionID(), model.NewRevisionID()
+	taskID, wsID := model.NewTaskID(), model.NewWorkstreamID()
+	obs1, obs2 := model.SourceObservationIDFromDigest([32]byte{0x11}), model.SourceObservationIDFromDigest([32]byte{0x22})
 
-	slots := ExplicitExactSlots("find lock; exact `S19_CANARY`; exact `"+atomID.String()+"`; exact `S19_CANARY`", []string{atomID.String()})
-	if len(slots) != 2 || slots[0] != "S19_CANARY" || slots[1] != atomID.String() {
+	slots := ExplicitExactSlots(
+		"find lock; exact `S19_CANARY`; exact `"+atomID.String()+"`; exact `S19_CANARY`", []string{atomID.String()},
+	)
+	if !slices.Equal(slots, []string{"S19_CANARY", atomID.String()}) {
 		t.Fatalf("unexpected exact slots: %v", slots)
 	}
 	if tooMany := ExplicitExactSlots("q; exact `a1`; exact `a2`; exact `a3`; exact `a4`", []string{"t"}); tooMany != nil {
@@ -101,99 +76,86 @@ func TestExactSlotsRelationsTemporalCountAndEntityDSL(t *testing.T) {
 		t.Fatalf("expected nil for non-alnum exact slot, got %v", noAlnum)
 	}
 
-	op, kind, ok := ExplicitAtomRelation("what contradicts?", []string{atomID.String()})
-	if !ok || op != atomID.String() || kind != AtomContradictsRelation {
-		t.Fatalf("unexpected atom contradicts: ok=%v op=%q kind=%q", ok, op, kind)
-	}
-	op, kind, ok = ExplicitAtomRelation("trace atom support "+rev1.String(), nil)
-	if !ok || op != rev1.String() || kind != AtomSupportsRelation {
-		t.Fatalf("unexpected atom support: ok=%v op=%q kind=%q", ok, op, kind)
-	}
-	if _, _, ok := ExplicitAtomRelation("trace atom predecessors", []string{atomID.String()}); ok {
-		t.Fatalf("predecessors must reject AtomID")
-	}
-	if _, kind, ok := ExplicitAtomRelation("trace atom predecessors", []string{rev1.String()}); !ok || kind != AtomSupersedesRel {
-		t.Fatalf("expected atom_supersedes for RevisionID")
+	for _, tc := range []struct {
+		input   string
+		targets []string
+		wantOK  bool
+		wantOp  string
+		wantRel string
+	}{
+		{"what contradicts?", []string{atomID.String()}, true, atomID.String(), AtomContradictsRelation},
+		{"trace atom support " + rev1.String(), nil, true, rev1.String(), AtomSupportsRelation},
+		{"trace atom predecessors", []string{atomID.String()}, false, "", ""},
+		{"trace atom predecessors", []string{rev1.String()}, true, rev1.String(), AtomSupersedesRel},
+	} {
+		op, kind, ok := ExplicitAtomRelation(tc.input, tc.targets)
+		if ok != tc.wantOK || (tc.wantOK && (op != tc.wantOp || kind != tc.wantRel)) {
+			t.Fatalf("ExplicitAtomRelation(%q) = (%q,%q,%v), want (%q,%q,%v)", tc.input, op, kind, ok, tc.wantOp, tc.wantRel, tc.wantOK)
+		}
 	}
 
-	workCases := []struct {
+	for _, tc := range []struct {
 		input   string
 		targets []string
 		want    []string
 	}{
 		{"trace task workstreams", []string{taskID.String()}, []string{TaskWorkstreamRelation}},
 		{"trace workstream episode", []string{wsID.String()}, []string{WorkstreamEpisodeRelation}},
-	}
-	for _, tc := range workCases {
+	} {
 		rel, err := ParseWorkRelation(tc.input, tc.targets)
-		if err != nil || rel == nil {
-			t.Fatalf("ParseWorkRelation(%q) failed: rel=%v err=%v", tc.input, rel, err)
-		}
-		got := rel.Kinds()
-		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
-			t.Fatalf("ParseWorkRelation(%q) kinds=%v want=%v", tc.input, got, tc.want)
+		if err != nil || rel == nil || !slices.Equal(rel.Kinds(), tc.want) {
+			t.Fatalf("ParseWorkRelation(%q) = %v err=%v, want %v", tc.input, rel, err, tc.want)
 		}
 	}
 
-	tq, err := ParseExplicitTemporalQuery("source sequence at most 42", []string{obs1.String()})
-	if err != nil || tq == nil || tq.Mode != TemporalSequence || tq.Qualifier.Sequence != 42 {
+	if tq, err := ParseExplicitTemporalQuery("source sequence at most 42", []string{obs1.String()}); err != nil || tq == nil ||
+		tq.Mode != TemporalSequence || tq.Qualifier.Sequence != 42 {
 		t.Fatalf("source sequence parse failed: %+v err=%v", tq, err)
 	}
-	tq, err = ParseExplicitTemporalQuery("event time between 2026-01-01T00:00:00Z 2026-01-02T00:00:00Z", []string{obs1.String()})
-	if err != nil || tq == nil || tq.Mode != TemporalInterval || tq.Qualifier.StartUS >= tq.Qualifier.EndUS {
+	if tq, err := ParseExplicitTemporalQuery("event time between 2026-01-01T00:00:00Z 2026-01-02T00:00:00Z", []string{obs1.String()}); err != nil ||
+		tq == nil || tq.Mode != TemporalInterval || tq.Qualifier.StartUS >= tq.Qualifier.EndUS {
 		t.Fatalf("event time between failed: %+v err=%v", tq, err)
 	}
 	if _, err := ParseExplicitTemporalQuery("event time between 2026-01-02T00:00:00Z 2026-01-01T00:00:00Z", []string{obs1.String()}); err == nil {
 		t.Fatalf("expected error when start >= end")
 	}
-	tq, err = ParseExplicitTemporalQuery("valid as of 2026-01-01T00:00:00Z", []string{rev1.String()})
-	if err != nil || tq == nil || tq.Qualifier.Kind != QualifierValidityAsOf {
+	if tq, err := ParseExplicitTemporalQuery("valid as of 2026-01-01T00:00:00Z", []string{rev1.String()}); err != nil || tq == nil ||
+		tq.Qualifier.Kind != QualifierValidityAsOf {
 		t.Fatalf("valid as of failed: %+v err=%v", tq, err)
 	}
-	tq, err = ParseExplicitTemporalQuery("compare by validity start", []string{rev1.String(), rev2.String()})
-	if err != nil || tq == nil || tq.Shape != AnswerTemporalComparison || tq.Qualifier.Domain != OrderByValidityStart {
+	if tq, err := ParseExplicitTemporalQuery("compare by validity start", []string{rev1.String(), rev2.String()}); err != nil || tq == nil ||
+		tq.Shape != AnswerTemporalComparison || tq.Qualifier.Domain != OrderByValidityStart {
 		t.Fatalf("compare by validity start failed: %+v err=%v", tq, err)
 	}
 	if _, err := ParseExplicitTemporalQuery("compare by validity start", []string{rev1.String(), rev1.String()}); err == nil {
 		t.Fatalf("compare with duplicate targets must fail")
 	}
-	tq, err = ParseExplicitTemporalQuery("timeline by source sequence", []string{obs1.String(), obs2.String()})
-	if err != nil || tq == nil || tq.Shape != AnswerTimeline || tq.Qualifier.Domain != OrderBySourceSequence {
+	if tq, err := ParseExplicitTemporalQuery("timeline by source sequence", []string{obs1.String(), obs2.String()}); err != nil || tq == nil ||
+		tq.Shape != AnswerTimeline || tq.Qualifier.Domain != OrderBySourceSequence {
 		t.Fatalf("timeline by source sequence failed: %+v err=%v", tq, err)
 	}
 
-	cu, err := ParseExplicitCountUnit("count referenced source observations", []string{obs1.String()})
-	if err != nil || cu == nil || *cu != CountSourceObservation {
+	if cu, err := ParseExplicitCountUnit("count referenced source observations", []string{obs1.String()}); err != nil ||
+		cu == nil || *cu != CountSourceObservation {
 		t.Fatalf("count observations failed: %v err=%v", cu, err)
 	}
-	cu, err = ParseExplicitCountUnit("count referenced atom revisions", []string{atomID.String(), rev1.String()})
-	if err != nil || cu == nil || *cu != CountObjectRevision {
+	if cu, err := ParseExplicitCountUnit("count referenced atom revisions", []string{atomID.String(), rev1.String()}); err != nil ||
+		cu == nil || *cu != CountObjectRevision {
 		t.Fatalf("count atom revisions failed: %v err=%v", cu, err)
 	}
-
 	if file, ok := ParseHistoryQuery("history:internal/search/rank.go"); !ok || file != "internal/search/rank.go" {
 		t.Fatalf("ParseHistoryQuery failed: %q %v", file, ok)
 	}
-	ws, err := ParseWorkspaceSpec("@active")
-	if err != nil || ws.Kind != WorkspaceActive {
+	if ws, err := ParseWorkspaceSpec("@active"); err != nil || ws.Kind != WorkspaceActive {
 		t.Fatalf("@active workspace failed: %+v err=%v", ws, err)
 	}
-	if !model.ValidTargetReference(atomID.String()) {
-		t.Fatalf("atom: prefix must be valid")
-	}
-	if model.ValidTargetReference("mem:0194b838-1b7c-7000-8000-000000000001") {
-		t.Fatalf("mem: prefix MUST NOT be valid (EverTrace uses atom:)")
+	if !model.ValidTargetReference(atomID.String()) || model.ValidTargetReference("mem:0194b838-1b7c-7000-8000-000000000001") {
+		t.Fatalf("ValidTargetReference prefix contract mismatch")
 	}
 }
 
 func TestQueryRedactionAndVerifyProtectedFilters(t *testing.T) {
-	var rawKey [security.DeviceKeyLength]byte
-	rawKey[0] = 1
-	key, err := security.DeviceKeyFromBytes(1, rawKey)
-	if err != nil {
-		t.Fatalf("DeviceKeyFromBytes: %v", err)
-	}
-
+	key := mustTestDeviceKey(t, 1)
 	secret := "sk_live_topsecret_987654321"
 	raw := "debug api_key=" + secret + " and repeated token " + secret + " in logs"
 	facets := DefaultQueryFacetSet()
@@ -204,32 +166,17 @@ func TestQueryRedactionAndVerifyProtectedFilters(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareProtectedQuery: %v", err)
 	}
-	if strings.Contains(prep.Text, secret) {
-		t.Fatalf("secret leaked into protected query: %q", prep.Text)
-	}
-	if strings.Count(prep.Text, security.RedactionToken) < 2 {
-		t.Fatalf("whole-token repeat of secret must also be redacted: %q", prep.Text)
-	}
-	if len(prep.Facets.ExactIdentifiers) != 1 || prep.Facets.ExactIdentifiers[0] != "keep_safe" {
-		t.Fatalf("secret facet was not stripped cleanly: %v", prep.Facets.ExactIdentifiers)
-	}
-	if len(prep.Facets.ConditionLiterals) != 0 {
-		t.Fatalf("secret condition literal should be stripped: %v", prep.Facets.ConditionLiterals)
-	}
-	if prep.Facets.ParseStatus != FacetParsePartial {
-		t.Fatalf("expected ParseStatus=partial when facets protected, got %s", prep.Facets.ParseStatus)
-	}
-	if len(prep.ProtectedFacets) != 2 {
-		t.Fatalf("expected 2 protected facet records, got %+v", prep.ProtectedFacets)
+	if strings.Contains(prep.Text, secret) || strings.Count(prep.Text, security.RedactionToken) < 2 ||
+		!slices.Equal(prep.Facets.ExactIdentifiers, []string{"keep_safe"}) ||
+		len(prep.Facets.ConditionLiterals) != 0 || prep.Facets.ParseStatus != FacetParsePartial || len(prep.ProtectedFacets) != 2 {
+		t.Fatalf("PrepareProtectedQuery mismatch: %+v", prep)
 	}
 
 	badFacets := DefaultQueryFacetSet()
 	badFacets.RecordStates = &RecordStateFilter{
 		ApplicabilityContext: &SearchApplicabilityContext{
 			Current: model.ConstraintState{
-				Bindings: []model.ConstraintBinding{
-					{Field: model.FieldPhase, Value: model.TextValue("api_key=" + secret)},
-				},
+				Bindings: []model.ConstraintBinding{{Field: model.FieldPhase, Value: model.TextValue("api_key=" + secret)}},
 			},
 		},
 	}
@@ -239,13 +186,9 @@ func TestQueryRedactionAndVerifyProtectedFilters(t *testing.T) {
 
 	inputOK := "api_key=" + secret + "; filter mode=deep source=user"
 	_, declared, err := ParseExplicitSearchFilters(inputOK)
-	if err != nil {
-		t.Fatalf("parse inputOK: %v", err)
+	if err != nil || !VerifyProtectedFilters(inputOK, declared, key) {
+		t.Fatalf("VerifyProtectedFilters should pass when filter clause is intact after redaction: err=%v", err)
 	}
-	if !VerifyProtectedFilters(inputOK, declared, key) {
-		t.Fatalf("VerifyProtectedFilters should pass when filter clause is intact after redaction")
-	}
-
 	wrongMode := config.SearchModeFast
 	if VerifyProtectedFilters(inputOK, &ExplicitSearchFilters{Mode: &wrongMode}, key) {
 		t.Fatalf("VerifyProtectedFilters must fail closed when declared filter differs")

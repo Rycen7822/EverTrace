@@ -198,18 +198,7 @@ func TestNonNilSlice(t *testing.T) {
 	}
 }
 
-func TestPeekTagAndCanonicalHashing(t *testing.T) {
-	tag, err := PeekTag([]byte(`{"kind":"alpha","a":7}`), "kind")
-	if err != nil || tag != "alpha" {
-		t.Fatalf("PeekTag = (%q, %v)", tag, err)
-	}
-	if _, err := PeekTag([]byte(`{"a":7}`), "kind"); !errors.Is(err, ErrMissingDiscriminator) {
-		t.Fatalf("want ErrMissingDiscriminator, got %v", err)
-	}
-	if _, err := PeekTag([]byte(`{"kind":"a","kind":"b"}`), "kind"); !errors.Is(err, ErrDuplicateKey) {
-		t.Fatalf("want ErrDuplicateKey, got %v", err)
-	}
-
+func TestCanonicalHashing(t *testing.T) {
 	if _, err := SHA256Canonical("", 1, "x"); err == nil {
 		t.Fatal("empty schemaTag must fail")
 	}

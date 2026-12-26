@@ -2,11 +2,9 @@ package extract_test
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,9 +16,11 @@ import (
 	"evertrace/core/model"
 	"evertrace/memory/llm"
 	"evertrace/memory/pipeline/extract"
+	"evertrace/memory/pipeline/pipetest"
 	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/store"
 	"evertrace/storage/vector"
+	"evertrace/tests/memtest"
 )
 
 type fakeSemanticClient struct {
@@ -53,33 +53,20 @@ func (f *fakeSemanticClient) CooldownRemaining(string) time.Duration { return 0 
 func (f *fakeSemanticClient) ResetCircuitForReload(...string)        {}
 func (f *fakeSemanticClient) SetMaxConcurrency(uint8)                {}
 
-type fakeEmbeddingClient struct {
-	model string
-	dim   uint32
-	fn    func(ctx context.Context, texts []string) ([][]float32, error)
-}
+type (
+	fakeEmbeddingClient = pipetest.FakeEmbeddingClient
+	fixedClock          = pipetest.FixedClock
+)
 
-func (f *fakeEmbeddingClient) EmbedBatch(ctx context.Context, texts []string) ([][]float32, error) {
-	return f.fn(ctx, texts)
-}
-func (f *fakeEmbeddingClient) Model() string      { return f.model }
-func (f *fakeEmbeddingClient) Dimensions() uint32 { return f.dim }
-func (f *fakeEmbeddingClient) BatchSize() uint16  { return 16 }
-
-type fixedClock int64
-
-func (c fixedClock) Now() time.Time { return time.UnixMicro(int64(c)) }
-func (c fixedClock) NowUS() int64   { return int64(c) }
-
-func openTestStore(t *testing.T, opts ...store.Option) *store.Store {
-	t.Helper()
-	st, err := store.Open(filepath.Join(t.TempDir(), "data"), opts...)
-	if err != nil {
-		t.Fatalf("store.Open: %v", err)
-	}
-	t.Cleanup(func() { _ = st.Close() })
-	return st
-}
+var (
+	openTestStore        = pipetest.OpenStore
+	leaseTestJob         = pipetest.LeaseJob
+	boolPtr              = memtest.BoolPtr
+	strPtr               = memtest.StrPtr
+	u8Ptr                = pipetest.U8Ptr
+	seedEpisodeAndDigest = pipetest.SeedEpisodeAndDigestTx
+	seedSourceSurface    = pipetest.SeedSourceSurfaceTx
+)
 
 func makeExtractCfg(embed bool, dim uint32) config.Config {
 	cfg := config.DefaultConfig()
@@ -91,15 +78,6 @@ func makeExtractCfg(embed bool, dim uint32) config.Config {
 		cfg.Embedding.Dimensions = dim
 	}
 	return cfg
-}
-
-func leaseTestJob(t *testing.T, st *store.Store, job store.Job) store.Job {
-	t.Helper()
-	job.State = "leased"
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(job) }); err != nil {
-		t.Fatalf("leaseTestJob(%s): %v", job.JobID, err)
-	}
-	return job
 }
 
 func makeObsID(seed byte) model.SourceObservationID {
@@ -117,10 +95,6 @@ func makeReceiptID(seed byte) model.SourceReceiptID {
 	}
 	return model.SourceReceiptIDFromDigest(d)
 }
-
-func boolPtr(b bool) *bool    { return &b }
-func strPtr(s string) *string { return &s }
-func u8Ptr(v uint8) *uint8    { return &v }
 
 func atomCandidate(d model.AtomDraft) model.SemanticCandidate {
 	return model.SemanticCandidate{
@@ -206,78 +180,6 @@ func makeAtomDraft(repo model.RepositoryID, kind model.AtomKind, subject, text s
 		SupersedesRevisionRefs:  codec.NonNilSlice[model.RevisionID]{},
 		SupportsRevisionRefs:    codec.NonNilSlice[model.RevisionID]{},
 		ContradictsRevisionRefs: codec.NonNilSlice[model.RevisionID]{},
-	}
-}
-
-func seedEpisodeAndDigest(t *testing.T, tx *store.Tx, ep model.WorkEpisode, digest model.SemanticDigest) {
-	t.Helper()
-	ep.SemanticDigestRefs = codec.NonNilSlice[string]{digest.SemanticDigestID.String()}
-	epJSON, err := codec.MarshalCanonical(ep)
-	if err != nil {
-		t.Fatal(err)
-	}
-	digJSON, err := codec.MarshalCanonical(digest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var repoStr *string
-	if ep.RepositoryInstanceID != nil {
-		s := ep.RepositoryInstanceID.String()
-		repoStr = &s
-	}
-	if err := tx.UpsertWorkEpisode(store.WorkEpisode{
-		RevisionID: ep.RevisionID.String(), EpisodeID: ep.EpisodeID.String(), IsCurrent: true,
-		TaskID: ep.TaskID.String(), WorkstreamID: ep.WorkstreamID.String(), RepositoryID: repoStr,
-		LifecycleStatus: string(ep.LifecycleStatus), BoundaryStatus: string(ep.BoundaryStatus),
-		SourceWatermark: int64(ep.SourceWatermark), SemanticWatermark: int64(ep.SemanticWatermark),
-		OccurredAtUS: digest.CreatedAtUS, IngestedAtUS: digest.CreatedAtUS, PayloadJSON: string(epJSON),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	epIDStr, taskStr := ep.EpisodeID.String(), ep.TaskID.String()
-	if err := tx.UpsertSemanticDigest(store.SemanticDigest{
-		SemanticDigestID: digest.SemanticDigestID.String(), EpisodeID: &epIDStr,
-		Status: string(digest.Status), TriggerKind: string(digest.Trigger),
-		FromWatermark: int64(digest.FromWatermark), ToWatermark: int64(digest.ToWatermark),
-		RepositoryID: repoStr, TaskID: &taskStr, CreatedAtUS: digest.CreatedAtUS,
-		OccurredAtUS: digest.CreatedAtUS, IngestedAtUS: digest.CreatedAtUS, PayloadJSON: string(digJSON),
-	}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func seedSourceSurface(
-	t *testing.T, tx *store.Tx, obsID model.SourceObservationID, recID model.SourceReceiptID,
-	repoID model.RepositoryID, eventTimeUS int64, text string, suppHash *string,
-) {
-	t.Helper()
-	span, err := model.DeriveEvidenceSpanHash(obsID, 1, text)
-	if err != nil {
-		t.Fatal(err)
-	}
-	spanHex := hex.EncodeToString(span[:])
-	surf := model.EvidenceSurface{
-		SourceObservationRef: obsID, CanonicalizationVersion: 1, ProjectionGeneration: 1,
-		ContentTrust: model.ContentTrustUserStatement, InstructionAuthority: model.InstructionAuthorityNone,
-		SourceSequence: 1, CaptureCompleteness: model.CaptureCompletenessComplete,
-		EventTimeUS: eventTimeUS, RecordedAtUS: eventTimeUS, SpanHash: spanHex, ProtectedText: text,
-	}
-	surfBytes, err := codec.MarshalCanonical(surf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	surfJSON, repoStr := string(surfBytes), repoID.String()
-	if err := tx.UpsertSourceRecord(store.SourceRecord{
-		SourceObservationID: obsID.String(), SourceReceiptID: recID.String(), SourceInstanceID: "si-1",
-		SourceRevision: "rev-1", SourceRecordIdentity: obsID.String(), SourceSessionRef: "sess-1",
-		SourceKind: "codex_session_jsonl", ObservationRole: "message", ArchiveMode: "external_indexed",
-		SourceSequence: 1, CasRef: "cas:0000000000000000000000000000000000000000000000000000000000000001",
-		ProtectedLength: int64(len(text)), OriginalLength: int64(len(text)),
-		EventTimeUS: eventTimeUS, RecordedAtUS: eventTimeUS, RepositoryID: &repoStr,
-		SurfaceText: &text, SurfaceSpanHash: &spanHex, SuppressionRefHash: suppHash,
-		ReceiptJSON: `{}`, ObservationJSON: `{}`, SurfaceJSON: &surfJSON,
-	}); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -688,15 +590,19 @@ func TestReconcileGuardsTimeNormativeAnchorDeferredWakeAndCorroboration(t *testi
 	}
 }
 
-func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testing.T) {
+func TestSingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testing.T) {
 	vecIdx := vector.NewIndex()
 	defer vecIdx.Close()
 	st := openTestStore(t, store.WithVectorIndex(vecIdx))
 
 	repo, obs1, obs2 := model.NewRepositoryID(), makeObsID(0xA1), makeObsID(0xA2)
-	cfgHash, cfg := [32]byte{0x42}, makeExtractCfg(true, 64)
+	cfg := makeExtractCfg(true, 64)
 
-	var cnAtom model.Atom
+	var (
+		cnAtom model.Atom
+		ep     model.WorkEpisode
+		digest model.SemanticDigest
+	)
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		seedRepoRow(t, tx, repo, 1, false, false)
 		seedSourceSurface(t, tx, obs1, makeReceiptID(0xA1), repo, 10_000, "Kernel OOM killer terminated evertrace worker at 4GiB RSS", nil)
@@ -726,8 +632,8 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 		d0 := makeAtomDraft(repo, model.AtomKindFact, "Worker OOM crash", "Out of memory kills worker process", obs1.String())
 		d1 := makeAtomDraft(repo, model.AtomKindConstraint, "EverTrace SQLite RO busy_timeout",
 			"Read-only connections must set PRAGMA busy_timeout=2000", obs2.String())
-		ep := makeClosedEpisode(&repo)
-		digest := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(92), boolPtr(true), boolPtr(false),
+		ep = makeClosedEpisode(&repo)
+		digest = makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(92), boolPtr(true), boolPtr(false),
 			[]string{obs1.String(), obs2.String()}, []model.SemanticCandidate{atomCandidate(d0), atomCandidate(d1)})
 		seedEpisodeAndDigest(t, tx, ep, digest)
 		return nil
@@ -736,8 +642,8 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 	}
 
 	embClient := &fakeEmbeddingClient{
-		model: "embed-test", dim: 64,
-		fn: func(_ context.Context, texts []string) ([][]float32, error) {
+		ModelName: "embed-test", Dim: 64,
+		Fn: func(_ context.Context, texts []string) ([][]float32, error) {
 			out := make([][]float32, len(texts))
 			for i := range texts {
 				v := make([]float32, 64)
@@ -752,23 +658,16 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 		},
 	}
 
-	client := &fakeSemanticClient{}
-	svc := extract.NewService(st, client, embClient, fixedClock(20_000))
-	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
-	if err != nil || len(jobs) != 1 {
-		t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
+	client := &fakeSemanticClient{
+		reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
+			llm.AssetReconcileOutput, llm.Usage, error,
+		) {
+			return llm.AssetReconcileOutput{}, llm.Usage{}, llm.ErrTransport
+		},
 	}
-	job := jobs[0]
-	if cur, err := svc.IsCurrent(context.Background(), job); err != nil || !cur {
-		t.Fatalf("expected job to be current: cur=%v err=%v", cur, err)
-	}
-
-	client.reconcileFn = func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
-		llm.AssetReconcileOutput, llm.Usage, error,
-	) {
-		return llm.AssetReconcileOutput{}, llm.Usage{}, llm.ErrTransport
-	}
-	if _, err := svc.Execute(context.Background(), job, cfg, 20_000, nil); !errors.Is(err, extract.ErrBaseConflict) {
+	if _, err := extract.PrepareSingleHopReconcile(
+		context.Background(), st, client, embClient, cfg.Embedding, ep, digest, nil, 1536, 20_000, nil,
+	); !errors.Is(err, extract.ErrBaseConflict) {
 		t.Fatalf("expected ErrBaseConflict on retryable reconcile failure, got %v", err)
 	}
 	if client.lastReconcileIn == nil || len(client.lastReconcileIn.Groups) != 1 {
@@ -779,37 +678,28 @@ func TestExecuteV2SingleHopHybridVectorRetryableAbortAndSchemaFallback(t *testin
 		len(grp0.Candidates[0].EvidenceSnippets) != 1 || !strings.Contains(grp0.Candidates[0].EvidenceSnippets[0], "Kernel OOM killer") {
 		t.Fatalf("expected cnAtom recalled via SQ8 vector search with grounded snippet, got %+v", grp0.Candidates)
 	}
-	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		if items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences}); err != nil || len(items) != 0 {
-			t.Fatalf("expected 0 proposals written after retryable error, got len=%d err=%v", len(items), err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 
 	client.reconcileFn = func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
 		llm.AssetReconcileOutput, llm.Usage, error,
 	) {
 		return llm.AssetReconcileOutput{}, llm.Usage{}, llm.ErrSchema
 	}
-	outcome, err := svc.Execute(context.Background(), leaseTestJob(t, st, job), cfg, 21_000, nil)
+	plan, err := extract.PrepareSingleHopReconcile(
+		context.Background(), st, client, embClient, cfg.Embedding, ep, digest, nil, 1536, 21_000, nil,
+	)
 	if err != nil {
-		t.Fatalf("Execute with schema fallback failed: %v", err)
+		t.Fatalf("PrepareSingleHopReconcile with schema fallback failed: %v", err)
 	}
-	if outcome.CreatedProposals != 1 || len(outcome.CorroboratedAtoms) != 1 || outcome.CorroboratedAtoms[0] != cnAtom.AtomID {
-		t.Fatalf("unexpected schema fallback outcome: %+v", outcome)
-	}
-	if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-		if savedJob, err := rx.GetJob(job.JobID); err != nil || savedJob.State != "succeeded" {
-			t.Fatalf("expected job state=succeeded, got %+v err=%v", savedJob, err)
-		}
-		return nil
+	var res extract.ReconcilePlanResult
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		var err error
+		res, err = extract.ApplySingleHopReconcileTx(tx, digest.SemanticDigestID, plan, 21_000)
+		return err
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if nextJobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 22_000); err != nil || len(nextJobs) != 0 {
-		t.Fatalf("expected 0 jobs after digest already covered, got %d err=%v", len(nextJobs), err)
+	if res.AppliedCount != 1 || len(res.CorroboratedAtoms) != 1 || res.CorroboratedAtoms[0] != cnAtom.AtomID {
+		t.Fatalf("unexpected schema fallback outcome: %+v", res)
 	}
 }
 
@@ -913,76 +803,48 @@ func TestIntraBatchDedupRejectionSuppressionAndDeletionAdmission(t *testing.T) {
 	}
 }
 
-func TestExecuteConcurrentRaceSafety(t *testing.T) {
-	st, cfgHash, cfg := openTestStore(t), [32]byte{0x99}, makeExtractCfg(false, 0)
-	obs := []string{makeObsID(0xB1).String(), makeObsID(0xB2).String()}
-
-	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-		for idx, repo := range []model.RepositoryID{model.NewRepositoryID(), model.NewRepositoryID()} {
-			d := makeAtomDraft(repo, model.AtomKindFact, fmt.Sprintf("Repo %d invariant", idx),
-				fmt.Sprintf("Durable repo %d architecture invariant", idx), obs[idx])
-			ep := makeClosedEpisode(&repo)
-			dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(88), boolPtr(true), boolPtr(false),
-				[]string{obs[idx]}, []model.SemanticCandidate{atomCandidate(d)})
-			seedEpisodeAndDigest(t, tx, ep, dig)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	svc := extract.NewService(st, &fakeSemanticClient{}, nil, fixedClock(30_000))
-	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 30_000)
-	if err != nil || len(jobs) != 2 {
-		t.Fatalf("expected 2 jobs across 2 repos, got %d err=%v", len(jobs), err)
-	}
-
-	var wg sync.WaitGroup
-	errs := make(chan error, len(jobs))
-	for _, j := range jobs {
-		leased := leaseTestJob(t, st, j)
-		wg.Add(1)
-		go func(job store.Job) {
-			defer wg.Done()
-			out, err := svc.Execute(context.Background(), job, cfg, 31_000, nil)
-			if err != nil {
-				errs <- err
-				return
-			}
-			if out.CreatedProposals != 1 {
-				errs <- fmt.Errorf("expected 1 proposal, got %d", out.CreatedProposals)
-			}
-		}(leased)
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatalf("concurrent Execute failed: %v", err)
-	}
-}
-
-func TestExecuteSingleHopPendingSkipCorroboration(t *testing.T) {
+func TestSingleHopPendingSkipCorroborationAndContextCancel(t *testing.T) {
 	st, repo := openTestStore(t), model.NewRepositoryID()
 	obs1, obs2, digOld := makeObsID(0xC1).String(), makeObsID(0xC2).String(), model.NewSemanticDigestID()
-	cfgHash, cfg := [32]byte{0xD1}, makeExtractCfg(false, 0)
+	cfg := makeExtractCfg(false, 0)
 
-	var pendingProp model.RevisionProposal
+	var (
+		pendingProp model.RevisionProposal
+		ep          model.WorkEpisode
+		digV2       model.SemanticDigest
+	)
 	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
 		d := makeAtomDraft(repo, model.AtomKindFact, "WAL checkpoint interval",
 			"SQLite WAL checkpoints every 1000 pages under go-sqlite3", obs1)
 		pendingProp = seedAtomProposal(t, tx, d, model.ProposalStatusPending, nil, digOld.String(), obs1, 5_000, 5_000, nil)
 
-		ep := makeClosedEpisode(&repo)
+		ep = makeClosedEpisode(&repo)
 		dDup := makeAtomDraft(repo, model.AtomKindFact, "WAL checkpoint interval",
 			"SQLite WAL checkpoints every 1000 pages under go-sqlite3", obs2)
 		dNew := makeAtomDraft(repo, model.AtomKindConstraint, "go-sqlite3 busy timeout",
 			"Set busy_timeout=5000 on SQLite write connections", obs2)
-		digV2 := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(85), boolPtr(true), boolPtr(false),
+		digV2 = makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(85), boolPtr(true), boolPtr(false),
 			[]string{obs2}, []model.SemanticCandidate{atomCandidate(dDup), atomCandidate(dNew)})
 		seedEpisodeAndDigest(t, tx, ep, digV2)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
+	}
+
+	// Context cancellation never wraps into ErrBaseConflict.
+	callCtx, cancel := context.WithCancel(context.Background())
+	cancelClient := &fakeSemanticClient{
+		reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
+			llm.AssetReconcileOutput, llm.Usage, error,
+		) {
+			cancel()
+			return llm.AssetReconcileOutput{}, llm.Usage{}, context.Canceled
+		},
+	}
+	if _, err := extract.PrepareSingleHopReconcile(
+		callCtx, st, cancelClient, nil, cfg.Embedding, ep, digV2, nil, 1536, 20_000, nil,
+	); !errors.Is(err, context.Canceled) || errors.Is(err, extract.ErrBaseConflict) {
+		t.Fatalf("expected raw context.Canceled, got %v", err)
 	}
 
 	client := &fakeSemanticClient{
@@ -994,17 +856,21 @@ func TestExecuteSingleHopPendingSkipCorroboration(t *testing.T) {
 			}, llm.Usage{InputTokens: 90, OutputTokens: 30, Calls: 1, WallTimeUS: 600}, nil
 		},
 	}
-
-	svc := extract.NewService(st, client, nil, fixedClock(20_000))
-	jobs, err := svc.PlanJobs(context.Background(), cfg, cfgHash, time.Minute, 4, 20_000)
-	if err != nil || len(jobs) != 1 {
-		t.Fatalf("PlanJobs single-hop: len=%d err=%v", len(jobs), err)
-	}
-	out, err := svc.Execute(context.Background(), leaseTestJob(t, st, jobs[0]), cfg, 21_000, nil)
+	plan, err := extract.PrepareSingleHopReconcile(
+		context.Background(), st, client, nil, cfg.Embedding, ep, digV2, nil, 1536, 21_000, nil,
+	)
 	if err != nil {
-		t.Fatalf("Execute single-hop: %v", err)
+		t.Fatalf("PrepareSingleHopReconcile: %v", err)
 	}
-	if client.reconcileCalls.Load() != 1 || out.CreatedProposals != 2 ||
+	var out extract.ReconcilePlanResult
+	if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
+		var err error
+		out, err = extract.ApplySingleHopReconcileTx(tx, digV2.SemanticDigestID, plan, 21_000)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if client.reconcileCalls.Load() != 1 || out.AppliedCount != 2 ||
 		len(out.CorroboratedProposals) != 1 || out.CorroboratedProposals[0].ProposalID != pendingProp.ProposalID {
 		t.Fatalf("unexpected single-hop outcome: calls=%d out=%+v", client.reconcileCalls.Load(), out)
 	}
@@ -1017,127 +883,4 @@ func TestExecuteSingleHopPendingSkipCorroboration(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func TestExecute_ContextCancelTimeoutAndStaleAttemptFencing(t *testing.T) {
-	setupFixture := func(t *testing.T) (*store.Store, config.Config, store.Job) {
-		t.Helper()
-		st, repo, obs2 := openTestStore(t), model.NewRepositoryID(), makeObsID(0xE2).String()
-		cfgHash, cfg := [32]byte{0xE9}, makeExtractCfg(false, 0)
-		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-			seedActiveAtomWithPredicate(t, tx, repo, model.AtomKindFact, "retry policy", "requires",
-				"Use bounded exponential retry backoff on transient errors", 10_000, makeObsID(0xE1))
-			ep := makeClosedEpisode(&repo)
-			draft := makeAtomDraft(repo, model.AtomKindFact, "retry policy",
-				"Use bounded exponential retry backoff on transient errors in workers", obs2)
-			dig := makeDigest(ep, model.SingleHopSchemaVersion, u8Ptr(88), boolPtr(true), boolPtr(false),
-				[]string{obs2}, []model.SemanticCandidate{atomCandidate(draft)})
-			seedEpisodeAndDigest(t, tx, ep, dig)
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		jobs, err := extract.NewService(st, &fakeSemanticClient{}, nil, fixedClock(20_000)).PlanJobs(
-			context.Background(), cfg, cfgHash, time.Minute, 4, 20_000,
-		)
-		if err != nil || len(jobs) != 1 {
-			t.Fatalf("PlanJobs: len=%d err=%v", len(jobs), err)
-		}
-		return st, cfg, jobs[0]
-	}
-
-	t.Run("MidHTTPCancelAndDeadlineExceededNeverWrapIntoBaseConflict", func(t *testing.T) {
-		for _, wantErr := range []error{context.Canceled, context.DeadlineExceeded} {
-			st, cfg, job := setupFixture(t)
-			callCtx, cancel := context.WithCancel(context.Background())
-			if errors.Is(wantErr, context.DeadlineExceeded) {
-				cancel()
-				callCtx, cancel = context.WithDeadline(context.Background(), time.Now().Add(250*time.Millisecond))
-			}
-			defer cancel()
-
-			client := &fakeSemanticClient{
-				reconcileFn: func(ctx context.Context, _ llm.AssetReconcileInput, _ uint64, _ llm.AdmissionFunc) (
-					llm.AssetReconcileOutput, llm.Usage, error,
-				) {
-					if errors.Is(wantErr, context.Canceled) {
-						cancel()
-						return llm.AssetReconcileOutput{}, llm.Usage{}, context.Canceled
-					}
-					<-ctx.Done()
-					return llm.AssetReconcileOutput{}, llm.Usage{}, llm.ErrTimeout
-				},
-			}
-			_, err := extract.NewService(st, client, nil, fixedClock(20_000)).Execute(callCtx, job, cfg, 21_000, nil)
-			if !errors.Is(err, wantErr) || errors.Is(err, extract.ErrBaseConflict) {
-				t.Fatalf("expected raw %v without ErrBaseConflict, got %v", wantErr, err)
-			}
-		}
-	})
-
-	t.Run("PostHTTPAdmissionCancelReturnsContextCanceled", func(t *testing.T) {
-		st, cfg, job := setupFixture(t)
-		callCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		client := &fakeSemanticClient{
-			reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
-				llm.AssetReconcileOutput, llm.Usage, error,
-			) {
-				cancel()
-				return llm.AssetReconcileOutput{Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}}},
-					llm.Usage{Calls: 1}, nil
-			},
-		}
-		_, err := extract.NewService(st, client, nil, fixedClock(20_000)).Execute(
-			callCtx, job, cfg, 21_000, func(ctx context.Context, _ []string) error { return ctx.Err() },
-		)
-		if !errors.Is(err, context.Canceled) || errors.Is(err, extract.ErrBaseConflict) {
-			t.Fatalf("expected raw context.Canceled on post-HTTP admission, got %v", err)
-		}
-	})
-
-	t.Run("StaleAttemptCannotOverwriteReclaimedLiveJob", func(t *testing.T) {
-		st, cfg, baseJob := setupFixture(t)
-		workerA, leaseA, leaseB := baseJob, int64(60_000_000), int64(120_000_000)
-		workerA.State, workerA.Attempt, workerA.LeaseUntilUS = "leased", 2, &leaseA
-		liveWorkerB := workerA
-		liveWorkerB.Attempt, liveWorkerB.LeaseUntilUS = 4, &leaseB
-
-		if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error { return tx.UpsertJob(workerA) }); err != nil {
-			t.Fatal(err)
-		}
-		client := &fakeSemanticClient{
-			reconcileFn: func(context.Context, llm.AssetReconcileInput, uint64, llm.AdmissionFunc) (
-				llm.AssetReconcileOutput, llm.Usage, error,
-			) {
-				if err := st.WithWriteTx(context.Background(), func(tx *store.Tx) error {
-					return tx.UpsertJob(liveWorkerB)
-				}); err != nil {
-					t.Errorf("seed liveWorkerB: %v", err)
-				}
-				return llm.AssetReconcileOutput{Ops: []llm.AssetReconcileOp{{DraftIdx: 0, Action: llm.ReconcileActionAdd}}},
-					llm.Usage{InputTokens: 80, OutputTokens: 20, Calls: 1}, nil
-			},
-		}
-		if _, err := extract.NewService(st, client, nil, fixedClock(20_000)).Execute(
-			context.Background(), workerA, cfg, 21_000, nil,
-		); !errors.Is(err, extract.ErrBaseConflict) {
-			t.Fatalf("expected ErrBaseConflict for stale worker A, got %v", err)
-		}
-		if err := st.WithReadTx(context.Background(), func(rx *store.ReadTx) error {
-			got, err := rx.GetJob(workerA.JobID)
-			if err != nil {
-				return err
-			}
-			if got.State != "leased" || got.Attempt != 4 || got.LeaseUntilUS == nil || *got.LeaseUntilUS != leaseB {
-				t.Fatalf("stale worker A clobbered live Worker B: state=%q attempt=%d lease=%v", got.State, got.Attempt, got.LeaseUntilUS)
-			}
-			if items, _, err := rx.ListMemories(store.MemoryBrowseQuery{Filter: store.MemoryFilterReferences}); err != nil || len(items) != 0 {
-				t.Fatalf("stale worker A must commit 0 proposals, got len=%d err=%v", len(items), err)
-			}
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-	})
 }

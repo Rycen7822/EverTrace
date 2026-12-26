@@ -24,7 +24,6 @@ func JobLane(kind string) (Lane, bool) {
 
 	case JobKindSemanticSynthesis,
 		JobKindDeepDream,
-		JobKindAssetExtraction,
 		JobKindProcedureDistillation,
 		JobKindSessionSegmentation:
 		return LaneSynthesis, true
@@ -43,7 +42,7 @@ func IsSynthesisLLMJobKind(kind string) bool {
 }
 
 func IsParallelSynthesisJob(job store.Job) bool {
-	return job.Kind == JobKindSemanticSynthesis || job.Kind == JobKindAssetExtraction
+	return job.Kind == JobKindSemanticSynthesis
 }
 
 type jobDedupKey struct {

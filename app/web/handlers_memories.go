@@ -313,17 +313,6 @@ func (s *Server) lookupVitality(rx *store.ReadTx, objKind, objID string) (state 
 	if objKind != "atom" && objKind != "procedure" {
 		return "", "", 0
 	}
-	if s.forgetting != nil {
-		if ov := s.forgetting.Overlay(); ov != nil {
-			if rec, ok := ov.Entry(objKind, objID); ok {
-				r := ""
-				if rec.DormantReason != nil {
-					r = *rec.DormantReason
-				}
-				return rec.State, r, int(forgetting.FadePenaltyPct(uint16(rec.FadeMultiplierBPS)))
-			}
-		}
-	}
 	if rx != nil {
 		mv, err := rx.GetMemoryVitality(objKind, objID)
 		if err == nil && mv != nil {

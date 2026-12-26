@@ -3,8 +3,8 @@ package codex
 import (
 	"testing"
 
-	"evertrace/hosts/adapter"
 	"evertrace/core/model"
+	"evertrace/hosts/adapter"
 )
 
 func TestClassifyRecordClosedMatrix(t *testing.T) {
@@ -52,37 +52,16 @@ func TestClassifyRecordClosedMatrix(t *testing.T) {
 			wantSurface: true,
 		},
 		{
-			name:        "item_completed UserMessage lowercase text valid",
+			name:        "item_completed UserMessage valid",
 			line:        `{"type":"event_msg","payload":{"type":"item_completed","thread_id":"t1","turn_id":"u1","item":{"type":"UserMessage","id":"m1","content":[{"type":"text","text":"hello","text_elements":[{"byte_range":{"start":0,"end":5},"placeholder":null}]}]}}}`,
 			wantRole:    model.ObservationRoleMessage,
 			wantSurface: true,
 		},
 		{
-			name:        "item_completed UserMessage rejects capital Text",
-			line:        `{"type":"event_msg","payload":{"type":"item_completed","thread_id":"t1","turn_id":"u1","item":{"type":"UserMessage","id":"m1","content":[{"type":"Text","text":"hello"}]}}}`,
-			wantRole:    model.ObservationRoleOther,
-			wantSurface: false,
-			wantUnsup:   adapter.UnsupportedUnknownRecordType,
-		},
-		{
-			name:        "item_completed AgentMessage capital Text valid with optional fields",
-			line:        `{"type":"event_msg","payload":{"type":"item_completed","thread_id":"t1","turn_id":"u1","completed_at_ms":1000,"item":{"type":"AgentMessage","id":"a1","content":[{"type":"Text","text":"done"}],"phase":"final_answer","delivery":"async","memory_citation":{"entries":[{"path":"a.go","lineStart":1,"lineEnd":5,"note":"ok"}],"rolloutIds":["r1"]},"questions":[{"title":"Next?","options":["a","b"]}]}}}`,
+			name:        "item_completed AgentMessage valid with optional and forward-compat fields",
+			line:        `{"type":"event_msg","payload":{"type":"item_completed","thread_id":"t1","turn_id":"u1","completed_at_ms":1000,"item":{"type":"AgentMessage","id":"a1","content":[{"type":"Text","text":"done"}],"phase":"final_answer","delivery":"async","future_field":true}}}`,
 			wantRole:    model.ObservationRoleMessage,
 			wantSurface: true,
-		},
-		{
-			name:        "item_completed AgentMessage rejects lowercase text",
-			line:        `{"type":"event_msg","payload":{"type":"item_completed","thread_id":"t1","turn_id":"u1","item":{"type":"AgentMessage","id":"a1","content":[{"type":"text","text":"done"}]}}}`,
-			wantRole:    model.ObservationRoleOther,
-			wantSurface: false,
-			wantUnsup:   adapter.UnsupportedUnknownRecordType,
-		},
-		{
-			name:        "item_completed AgentMessage rejects text_elements",
-			line:        `{"type":"event_msg","payload":{"type":"item_completed","thread_id":"t1","turn_id":"u1","item":{"type":"AgentMessage","id":"a1","content":[{"type":"Text","text":"done","text_elements":[]}]}}}`,
-			wantRole:    model.ObservationRoleOther,
-			wantSurface: false,
-			wantUnsup:   adapter.UnsupportedUnknownRecordType,
 		},
 		{
 			name:        "item_completed CommandExecution valid",

@@ -12,7 +12,12 @@ CREATE TABLE store_meta (
   vector_model               TEXT NOT NULL DEFAULT '',
   vector_dimension           INTEGER NOT NULL DEFAULT 0 CHECK (vector_dimension >= 0),
   config_current_json        TEXT,
-  config_attempt_json        TEXT
+  config_attempt_json        TEXT,
+  quota_utc_day              INTEGER NOT NULL DEFAULT 0,
+  quota_input_tokens         INTEGER NOT NULL DEFAULT 0,
+  quota_output_tokens        INTEGER NOT NULL DEFAULT 0,
+  quota_calls                INTEGER NOT NULL DEFAULT 0,
+  quota_wall_time_us         INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 
 CREATE TABLE repositories (
@@ -507,7 +512,7 @@ CREATE INDEX idx_jobs_kind_state ON jobs (kind, state);
 CREATE INDEX idx_jobs_idem_gen   ON jobs (kind, idempotency_key, target_generation DESC);
 CREATE INDEX idx_jobs_day_budget ON jobs (occurred_at_us) WHERE kind IN (
   'semantic_synthesis_v1', 'session_episode_segmentation_v1',
-  'asset_extraction_v1', 'procedure_distillation_v1', 'deep_dream_v1'
+  'procedure_distillation_v1', 'deep_dream_v1'
 );
 
 CREATE TABLE object_deletions (

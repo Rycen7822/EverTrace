@@ -6,6 +6,7 @@ import (
 
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/segment"
 	"evertrace/storage/store"
 )
@@ -98,14 +99,17 @@ func (p *PreparedEpisode) IsTrivialMicroEpisode() bool {
 type AdmissionCheckFunc func(ctx context.Context, obsRefs []string) error
 
 type ExecuteOutcome struct {
-	Digest             *model.SemanticDigest
-	Run                *model.SemanticDerivationRun
-	Successor          *model.WorkEpisode
-	Job                store.Job
-	TotalUsage         llm.Usage
-	DeterministicMicro bool
-	NoDelta            bool
-	PreCompressed      bool
-	ScaleTrimmed       bool
-	TerminalReason     string
+	Digest                *model.SemanticDigest
+	Run                   *model.SemanticDerivationRun
+	Successor             *model.WorkEpisode
+	Job                   store.Job
+	TotalUsage            llm.Usage
+	CreatedProposals      int
+	CorroboratedAtoms     []model.AtomID
+	CorroboratedProposals []extract.CorroboratedProposal
+	DeterministicMicro    bool
+	NoDelta               bool
+	PreCompressed         bool
+	ScaleTrimmed          bool
+	TerminalReason        string
 }

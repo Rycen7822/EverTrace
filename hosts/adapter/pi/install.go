@@ -15,9 +15,7 @@ import (
 	"evertrace/hosts/adapter"
 )
 
-const (
-	maxDescriptionChars = 250
-)
+const maxDescriptionChars = 250
 
 type MCPExposure uint8
 
@@ -60,10 +58,7 @@ type WiringDetails struct {
 }
 
 func ManagedExtensionPath(hostConfig string) (string, error) {
-	if _, ok := wire.NormalizeLexicalAbsolute(hostConfig); !ok {
-		return "", adapter.ErrInstallInvalidType
-	}
-	if filepath.Base(hostConfig) != "mcp.json" {
+	if _, ok := wire.NormalizeLexicalAbsolute(hostConfig); !ok || filepath.Base(hostConfig) != "mcp.json" {
 		return "", adapter.ErrInstallInvalidType
 	}
 	agentDir := filepath.Dir(hostConfig)
@@ -77,23 +72,11 @@ func InspectMCPExposure(hostConfig string) (MCPExposure, error) {
 	if _, err := ManagedExtensionPath(hostConfig); err != nil {
 		return 0, err
 	}
-	f, err := adapter.OpenInstallFile(hostConfig)
+	f, entry, err := openEvertraceMCPEntry(hostConfig)
 	if err != nil {
 		return 0, err
 	}
-	defer f.Close()
-	orig, ok := f.Original()
-	if !ok {
-		return 0, adapter.ErrInstallInvalidType
-	}
-	root, err := decodeJSONObject(orig)
-	if err != nil {
-		return 0, adapter.ErrInstallInvalidType
-	}
-	entry, ok := lookupEvertraceEntry(root)
-	if !ok {
-		return 0, adapter.ErrInstallInvalidType
-	}
+	_ = f.Close()
 	return classifyEntryExposure(entry)
 }
 
@@ -110,30 +93,16 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 	if err != nil {
 		return WiringDetails{}, err
 	}
-	if _, ok := wire.NormalizeLexicalAbsolute(dataRoot); !ok {
-		return WiringDetails{}, adapter.ErrInstallInvalidType
-	}
-	if _, ok := wire.NormalizeLexicalAbsolute(configPath); !ok {
+	if !validAbs(dataRoot) || !validAbs(configPath) {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
 
-	mcpFile, err := adapter.OpenInstallFile(hostConfig)
+	mcpFile, entry, err := openEvertraceMCPEntry(hostConfig)
 	if err != nil {
 		return WiringDetails{}, err
 	}
 	defer mcpFile.Close()
-	mcpBytes, ok := mcpFile.Original()
-	if !ok {
-		return WiringDetails{}, adapter.ErrInstallInvalidType
-	}
-	root, err := decodeJSONObject(mcpBytes)
-	if err != nil {
-		return WiringDetails{}, adapter.ErrInstallInvalidType
-	}
-	entry, ok := lookupEvertraceEntry(root)
-	if !ok {
-		return WiringDetails{}, adapter.ErrInstallInvalidType
-	}
+
 	if _, hasURL := entry["url"]; hasURL {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
@@ -182,9 +151,8 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 	if !ok {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
-	expectedSnapshot := filepath.Join(dataRoot, wire.SnapshotRelPath)
 	extMeta, err := hwpi.ParseManagedExtension(extBytes)
-	if err != nil || extMeta.RuntimeSnapshot != expectedSnapshot {
+	if err != nil || extMeta.RuntimeSnapshot != filepath.Join(dataRoot, wire.SnapshotRelPath) {
 		return WiringDetails{}, adapter.ErrInstallInvalidType
 	}
 	if _, err := adapter.ValidatePackageBinary(extMeta.HookExecutable); err != nil {
@@ -210,26 +178,25 @@ func VerifyWiringDetailed(dataRoot, configPath, hostConfig string) (WiringDetail
 	if hostExe != "" {
 		candidates = []string{hostExe}
 	}
-	targets := adapter.WiringTargets{
-		HostKind:       adapter.HostPi,
-		ConfigDir:      agentDir,
-		SessionRoots:   []string{filepath.Join(agentDir, "sessions")},
-		HostExecutable: hostExe,
-		WiringHash:     wiringHash,
-		HostCandidates: candidates,
-		Files: []adapter.WiringTarget{
-			{Path: hostConfig, Mode: mcpID.Mode & 0o777, Exists: true, FileID: mcpID},
-			{Path: extPath, Mode: extID.Mode & 0o777, Exists: true, FileID: extID},
-		},
-		Verified: true,
-	}
 	return WiringDetails{
 		CLI:            cliPath,
 		Hook:           extMeta.HookExecutable,
 		HostExecutable: hostExe,
 		WiringHash:     wiringHash,
 		Exposure:       exposure,
-		Targets:        targets,
+		Targets: adapter.WiringTargets{
+			HostKind:       adapter.HostPi,
+			ConfigDir:      agentDir,
+			SessionRoots:   []string{filepath.Join(agentDir, "sessions")},
+			HostExecutable: hostExe,
+			WiringHash:     wiringHash,
+			HostCandidates: candidates,
+			Files: []adapter.WiringTarget{
+				{Path: hostConfig, Mode: mcpID.Mode & 0o777, Exists: true, FileID: mcpID},
+				{Path: extPath, Mode: extID.Mode & 0o777, Exists: true, FileID: extID},
+			},
+			Verified: true,
+		},
 	}, nil
 }
 
@@ -239,19 +206,12 @@ func (*Adapter) HasRemovableManagedWiring(dataRoot, configPath, hostConfig strin
 	if err != nil {
 		return false
 	}
-	if f, err := adapter.OpenInstallFile(mcpPath); err == nil {
-		orig, ok := f.Original()
+	if f, entry, err := openEvertraceMCPEntry(mcpPath); err == nil {
 		_ = f.Close()
-		if ok {
-			if root, err := decodeJSONObject(orig); err == nil {
-				if entry, ok := lookupEvertraceEntry(root); ok {
-					if _, hasURL := entry["url"]; !hasURL {
-						if args, ok := stringSliceField(entry, "args"); ok {
-							if _, _, _, _, err := adapter.ParseMCPLocatorArgs(args, configPath, mcpPath, true); err == nil {
-								return true
-							}
-						}
-					}
+		if _, hasURL := entry["url"]; !hasURL {
+			if args, ok := stringSliceField(entry, "args"); ok {
+				if _, _, _, _, err := adapter.ParseMCPLocatorArgs(args, configPath, mcpPath, true); err == nil {
+					return true
 				}
 			}
 		}
@@ -272,134 +232,113 @@ func (*Adapter) HasRemovableManagedWiring(dataRoot, configPath, hostConfig strin
 }
 
 func (*Adapter) PlanInstall(paths adapter.ManagedInstallPaths, uninstall bool) (*adapter.InstallPlan, error) {
-	if _, ok := wire.NormalizeLexicalAbsolute(paths.DataRoot); !ok {
+	if !validAbs(paths.DataRoot) || !validAbs(paths.ConfigPath) ||
+		!validAbs(paths.HookBinary) || !validAbs(paths.McpBinary) {
 		return nil, adapter.ErrInstallInvalidType
 	}
-	if _, ok := wire.NormalizeLexicalAbsolute(paths.ConfigPath); !ok {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	if _, ok := wire.NormalizeLexicalAbsolute(paths.HookBinary); !ok {
-		return nil, adapter.ErrInstallInvalidType
-	}
-	if _, ok := wire.NormalizeLexicalAbsolute(paths.McpBinary); !ok {
-		return nil, adapter.ErrInstallInvalidType
-	}
-
 	mcpPath := resolveMCPConfigPath(paths.HostConfigDir)
 	extPath, err := ManagedExtensionPath(mcpPath)
 	if err != nil {
 		return nil, err
 	}
-	agentDir := filepath.Dir(mcpPath)
-	extDir := filepath.Dir(extPath)
 	snapshotPath := filepath.Join(paths.DataRoot, wire.SnapshotRelPath)
-
 	plan := &adapter.InstallPlan{HostKind: adapter.HostPi}
 
-	agentExists, err := adapter.DirExistsNoSymlink(agentDir)
+	origMCP, hasOrigMCP, err := readOptionalInstallFile(filepath.Dir(mcpPath), mcpPath)
 	if err != nil {
 		return nil, err
 	}
-	if !uninstall || agentExists {
-		var origMCP []byte
-		var hasOrigMCP bool
-		if agentExists {
-			f, err := adapter.OpenInstallFile(mcpPath)
+	if uninstall {
+		if hasOrigMCP {
+			updated, err := removeFromMCPJSON(origMCP, paths, mcpPath)
 			if err != nil {
 				return nil, err
 			}
-			origMCP, hasOrigMCP = f.Original()
-			_ = f.Close()
+			plan.Files = append(plan.Files, adapter.InstallPlanFile{Path: mcpPath, Mode: 0o600, Content: updated})
 		}
-		if uninstall {
-			if hasOrigMCP {
-				updated, err := removeFromMCPJSON(origMCP, paths, mcpPath)
-				if err != nil {
-					return nil, err
-				}
-				plan.Files = append(plan.Files, adapter.InstallPlanFile{
-					Path:    mcpPath,
-					Mode:    0o600,
-					Content: updated,
-				})
-			}
-		} else {
-			var origPtr []byte
-			if hasOrigMCP {
-				origPtr = origMCP
-			}
-			merged, err := mergeMCPJSON(origPtr, paths, mcpPath)
-			if err != nil {
-				return nil, err
-			}
-			plan.Files = append(plan.Files, adapter.InstallPlanFile{
-				Path:    mcpPath,
-				Mode:    0o600,
-				Content: merged,
-			})
+	} else {
+		merged, err := mergeMCPJSON(origMCP, paths, mcpPath)
+		if err != nil {
+			return nil, err
 		}
+		plan.Files = append(plan.Files, adapter.InstallPlanFile{Path: mcpPath, Mode: 0o600, Content: merged})
 	}
 
-	extDirExists, err := adapter.DirExistsNoSymlink(extDir)
+	origExt, hasOrigExt, err := readOptionalInstallFile(filepath.Dir(extPath), extPath)
 	if err != nil {
 		return nil, err
 	}
-	if !uninstall || extDirExists {
-		var origExt []byte
-		var hasOrigExt bool
-		if extDirExists {
-			f, err := adapter.OpenInstallFile(extPath)
-			if err != nil {
-				return nil, err
-			}
-			origExt, hasOrigExt = f.Original()
-			_ = f.Close()
-		}
-		if uninstall {
-			if hasOrigExt {
-				if !hwpi.HasManagedExtensionMarker(origExt) {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				if _, err := hwpi.VerifyManagedExtension(origExt, paths.HookBinary, snapshotPath); err != nil {
-					return nil, adapter.ErrInstallInvalidType
-				}
-				plan.Files = append(plan.Files, adapter.InstallPlanFile{
-					Path:   extPath,
-					Mode:   0o600,
-					Delete: true,
-				})
-			}
-		} else {
-			if hasOrigExt {
-				if _, err := hwpi.ParseManagedExtension(origExt); err != nil {
-					return nil, adapter.ErrInstallInvalidType
-				}
-			}
-			rendered, err := hwpi.RenderManagedExtension(paths.HookBinary, snapshotPath)
-			if err != nil {
+	if uninstall {
+		if hasOrigExt {
+			if !hwpi.HasManagedExtensionMarker(origExt) {
 				return nil, adapter.ErrInstallInvalidType
 			}
-			plan.Files = append(plan.Files, adapter.InstallPlanFile{
-				Path:    extPath,
-				Mode:    0o600,
-				Content: rendered,
-			})
+			if _, err := hwpi.VerifyManagedExtension(origExt, paths.HookBinary, snapshotPath); err != nil {
+				return nil, adapter.ErrInstallInvalidType
+			}
+			plan.Files = append(plan.Files, adapter.InstallPlanFile{Path: extPath, Mode: 0o600, Delete: true})
 		}
+	} else {
+		if hasOrigExt {
+			if _, err := hwpi.ParseManagedExtension(origExt); err != nil {
+				return nil, adapter.ErrInstallInvalidType
+			}
+		}
+		rendered, err := hwpi.RenderManagedExtension(paths.HookBinary, snapshotPath)
+		if err != nil {
+			return nil, adapter.ErrInstallInvalidType
+		}
+		plan.Files = append(plan.Files, adapter.InstallPlanFile{Path: extPath, Mode: 0o600, Content: rendered})
 	}
 
 	return plan, nil
 }
 
+func readOptionalInstallFile(dir, path string) ([]byte, bool, error) {
+	dirExists, err := adapter.DirExistsNoSymlink(dir)
+	if err != nil || !dirExists {
+		return nil, false, err
+	}
+	f, err := adapter.OpenInstallFile(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	orig, exists := f.Original()
+	return orig, exists, nil
+}
+
+func openEvertraceMCPEntry(mcpPath string) (*adapter.InstallFile, map[string]any, error) {
+	f, err := adapter.OpenInstallFile(mcpPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	orig, ok := f.Original()
+	if !ok {
+		_ = f.Close()
+		return nil, nil, adapter.ErrInstallInvalidType
+	}
+	root, err := decodeJSONObject(orig)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, adapter.ErrInstallInvalidType
+	}
+	entry, ok := lookupEvertraceEntry(root)
+	if !ok {
+		_ = f.Close()
+		return nil, nil, adapter.ErrInstallInvalidType
+	}
+	return f, entry, nil
+}
+
 func mergeMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPath string) ([]byte, error) {
-	var root map[string]any
+	root := make(map[string]any)
 	if len(bytes.TrimSpace(original)) > 0 {
 		parsed, err := decodeJSONObject(original)
 		if err != nil {
 			return nil, adapter.ErrInstallInvalidType
 		}
 		root = parsed
-	} else {
-		root = make(map[string]any)
 	}
 
 	var servers map[string]any
@@ -414,7 +353,7 @@ func mergeMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPath st
 		root["mcpServers"] = servers
 	}
 
-	var entry map[string]any
+	entry := map[string]any{"exposure": DefaultMCPExposure}
 	if rawExisting, exists := servers["evertrace"]; exists {
 		m, ok := rawExisting.(map[string]any)
 		if !ok {
@@ -430,10 +369,6 @@ func mergeMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPath st
 			return nil, err
 		}
 		entry = m
-	} else {
-		entry = map[string]any{
-			"exposure": DefaultMCPExposure,
-		}
 	}
 
 	normalizedHostExe, err := NormalizeExecutablePath(paths.HostExecutable)
@@ -444,19 +379,13 @@ func mergeMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPath st
 	if err != nil {
 		return nil, err
 	}
-
 	entry["command"] = paths.McpBinary
 	entry["args"] = formattedArgs
 	if _, hasDesc := entry["description"]; !hasDesc {
 		entry["description"] = MCPServerDescription
 	}
 	servers["evertrace"] = entry
-
-	rendered, err := adapter.MarshalPrettyJSON(root)
-	if err != nil {
-		return nil, err
-	}
-	return rendered, nil
+	return adapter.MarshalPrettyJSON(root)
 }
 
 func removeFromMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPath string) ([]byte, error) {
@@ -487,11 +416,7 @@ func removeFromMCPJSON(original []byte, paths adapter.ManagedInstallPaths, mcpPa
 		return nil, err
 	}
 	delete(servers, "evertrace")
-	rendered, err := adapter.MarshalPrettyJSON(root)
-	if err != nil {
-		return nil, err
-	}
-	return rendered, nil
+	return adapter.MarshalPrettyJSON(root)
 }
 
 func verifyOwnedMCPEntry(entry map[string]any, paths adapter.ManagedInstallPaths, mcpPath string) error {
@@ -510,10 +435,8 @@ func verifyOwnedMCPEntry(entry map[string]any, paths adapter.ManagedInstallPaths
 	if !ok {
 		return adapter.ErrInstallInvalidType
 	}
-	if _, _, _, _, err := adapter.ParseMCPLocatorArgs(args, paths.ConfigPath, mcpPath, true); err != nil {
-		return err
-	}
-	return nil
+	_, _, _, _, err := adapter.ParseMCPLocatorArgs(args, paths.ConfigPath, mcpPath, true)
+	return err
 }
 
 func parseExposureStr(value string) (MCPExposure, error) {
@@ -548,11 +471,10 @@ func classifyEntryExposure(entry map[string]any) (MCPExposure, error) {
 		if !ok {
 			return 0, adapter.ErrInstallInvalidType
 		}
-		parsed, err := parseExposureStr(s)
-		if err != nil {
+		var err error
+		if exposure, err = parseExposureStr(s); err != nil {
 			return 0, err
 		}
-		exposure = parsed
 	}
 
 	if rawOverrides, exists := entry["toolExposure"]; exists {
@@ -621,11 +543,7 @@ func lookupEvertraceEntry(root map[string]any) (map[string]any, bool) {
 }
 
 func stringSliceField(obj map[string]any, key string) ([]string, bool) {
-	raw, exists := obj[key]
-	if !exists {
-		return nil, false
-	}
-	arr, ok := raw.([]any)
+	arr, ok := obj[key].([]any)
 	if !ok {
 		return nil, false
 	}
@@ -656,4 +574,9 @@ func decodeJSONObject(data []byte) (map[string]any, error) {
 		obj[k] = v
 	}
 	return obj, nil
+}
+
+func validAbs(p string) bool {
+	_, ok := wire.NormalizeLexicalAbsolute(p)
+	return ok
 }

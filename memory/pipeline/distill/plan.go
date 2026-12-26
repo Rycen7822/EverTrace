@@ -6,10 +6,8 @@ import (
 	"maps"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
-	"evertrace/core/codec"
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
@@ -265,12 +263,4 @@ func collectSourceRefs(groups ...[]RepoDigestEntry) []string {
 		}
 	}
 	return slices.Sorted(maps.Keys(set))
-}
-
-func pushUniqueCapped(list *codec.NonNilSlice[string], value string, capN int) {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" || len(*list) >= capN || slices.Contains(*list, trimmed) {
-		return
-	}
-	*list = append(*list, trimmed)
 }

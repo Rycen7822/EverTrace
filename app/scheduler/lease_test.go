@@ -11,7 +11,6 @@ import (
 	"evertrace/core/model"
 	"evertrace/memory/pipeline/distill"
 	"evertrace/memory/pipeline/dream"
-	"evertrace/memory/pipeline/extract"
 	"evertrace/storage/store"
 )
 
@@ -399,31 +398,6 @@ func TestLeaseCurrency_BlocksDisabledRevokedPurgedAndSuppressedTargets(t *testin
 
 		repoSupExt := model.NewRepositoryID()
 		seedBackfillRepo(t, tx, repoSupExt.String(), 305, false, false, nowUS)
-		for _, tc := range []struct {
-			name      string
-			repo      *model.RepositoryID
-			obs       *model.SourceObservationID
-			wantAllow bool
-		}{
-			{"extract/user_disabled", &repoDisabled, &obsClean, false},
-			{"extract/trust_revoked", &repoRevoked, &obsClean, false},
-			{"extract/scope_purges", &repoPurged, &obsClean, false},
-			{"extract/suppressed_obs", &repoSupExt, &obsSuppressed, false},
-			{"extract/active_ok", &repoActive, &obsClean, true},
-		} {
-			ep, dig := seedLeaseTestEpisodeAndDigest(
-				t, tx, tc.repo, nil, model.NewTaskID(), tc.obs, model.EpisodeClosed, 1, nowUS,
-			)
-			j := makeQueuedJob(
-				JobKindAssetExtraction, extract.IdempotencyKey(dig.SemanticDigestID),
-				ep.RevisionID.String(), 1, 1, 1, cfgHash, &modelName, `{"max_wall_time_ms":60000}`,
-			)
-			if err := tx.UpsertJob(j); err != nil {
-				return err
-			}
-			cases = append(cases, jobCase{name: tc.name, job: j, wantAllow: tc.wantAllow})
-		}
-
 		repoSupDist := model.NewRepositoryID()
 		seedBackfillRepo(t, tx, repoSupDist.String(), 306, false, false, nowUS)
 		for i := 0; i < distill.MinNewDigestsInitial; i++ {

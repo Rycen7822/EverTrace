@@ -342,9 +342,6 @@ timeout = "5s"
 	}); err != nil {
 		t.Fatalf("seed daemon search fixtures: %v", err)
 	}
-	if err := d.forgetting.Sync(ctx); err != nil {
-		t.Fatalf("forgetting.Sync: %v", err)
-	}
 
 	zhPage, err := d.OpsService().Search(ctx, ops.HumanSearchRequest{
 		Text: "显存爆了",

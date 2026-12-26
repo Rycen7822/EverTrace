@@ -234,19 +234,20 @@ func TestStage1_ActiveContext_OmitsBlockedRelatedActiveAtomsAndProcs(t *testing.
 		supProc.ProcedureID.String(): true, secProc.ProcedureID.String(): true, delProc.ProcedureID.String(): true,
 	})
 
-	snap := h.loadSnap()
-	snap.LastRunSeq = 0
 	foundRelObs := false
-	for _, cl := range buildPendingClusters(snap, 8) {
-		if cl.TargetKind != model.ProposalTargetAtom {
-			continue
-		}
-		for _, r := range prepareCleanupCall(snap, cl, false).ObsRefs {
-			if r == oCleanRelNoSurf.ObsID.String() {
-				foundRelObs = true
+	h.withRepoDB(func(db *repoDB) {
+		db.LastRunSeq = 0
+		for _, cl := range buildPendingClusters(db, 8) {
+			if cl.TargetKind != model.ProposalTargetAtom {
+				continue
+			}
+			for _, r := range prepareCleanupCall(db, cl, false).ObsRefs {
+				if r == oCleanRelNoSurf.ObsID.String() {
+					foundRelObs = true
+				}
 			}
 		}
-	}
+	})
 	if !foundRelObs {
 		t.Fatalf("expected relatedActive no-surface obs %s preserved in call.ObsRefs", oCleanRelNoSurf.ObsID)
 	}
@@ -456,19 +457,21 @@ func TestAdmissionGate_PreHTTPAndPhase3BlocksSrcReceiptSecondaryRepoWorktreeSess
 		oSup := h.seedObservationOpts(&h.repoID, nil, "sel-sup", "inst-sel-sup", nil, t0+100, supH)
 		h.seedSuppressionHash(supH, "atom", "atom:sel-dead")
 
-		actx := &activeApplyCtx{Snap: h.loadSnap(), RepoID: h.repoID, OccurredAtUS: h.clk.NowUS()}
-		evRefs, srcRefs, _, ok := selectOpEvidence(
-			actx,
-			llm.DeepDreamActiveOp{SupportingRefs: []string{oSup.ObsID.String(), oClean.ObsID.String()}},
-			[]string{oSup.ObsID.String()},
-		)
-		if !ok {
-			t.Fatal("expected selectOpEvidence ok with clean ref present")
-		}
-		for _, r := range append(evRefs, srcRefs...) {
-			if r == oSup.ObsID.String() {
-				t.Fatalf("selectOpEvidence leaked suppressed obs %s into output refs", oSup.ObsID)
+		h.withRepoDB(func(db *repoDB) {
+			actx := &activeApplyCtx{DB: db, RepoID: h.repoID, OccurredAtUS: h.clk.NowUS()}
+			evRefs, srcRefs, _, ok := selectOpEvidence(
+				actx,
+				llm.DeepDreamActiveOp{SupportingRefs: []string{oSup.ObsID.String(), oClean.ObsID.String()}},
+				[]string{oSup.ObsID.String()},
+			)
+			if !ok {
+				t.Fatal("expected selectOpEvidence ok with clean ref present")
 			}
-		}
+			for _, r := range append(evRefs, srcRefs...) {
+				if r == oSup.ObsID.String() {
+					t.Fatalf("selectOpEvidence leaked suppressed obs %s into output refs", oSup.ObsID)
+				}
+			}
+		})
 	})
 }

@@ -13,6 +13,7 @@ import (
 	"evertrace/core/config"
 	"evertrace/core/model"
 	"evertrace/memory/llm"
+	"evertrace/memory/pipeline/extract"
 	"evertrace/memory/pipeline/textguard"
 	"evertrace/storage/store"
 )
@@ -21,6 +22,21 @@ func ExecuteJob(
 	ctx context.Context,
 	st *store.Store,
 	client llm.SemanticClient,
+	ledger llm.QuotaLedger,
+	cfg config.Config,
+	job store.Job,
+	effectiveConfigHash [32]byte,
+	nowUS int64,
+	admitCheck AdmissionCheckFunc,
+) (ExecuteOutcome, error) {
+	return ExecuteJobWithEmbedder(ctx, st, client, nil, ledger, cfg, job, effectiveConfigHash, nowUS, admitCheck)
+}
+
+func ExecuteJobWithEmbedder(
+	ctx context.Context,
+	st *store.Store,
+	client llm.SemanticClient,
+	embClient llm.EmbeddingClient,
 	ledger llm.QuotaLedger,
 	cfg config.Config,
 	job store.Job,
@@ -153,8 +169,55 @@ func ExecuteJob(
 
 	inputOmission := buildInputBudgetOmission(truncatedRefs, preCompressed, scaleTrimmed)
 
+	app := MaterializeEpisodeSummary(
+		summaryOut, episode, prepared.Entries, prepared.SelectedDirectRefs,
+		prepared.UserMessageCount, prepared.ToolCallRounds, nowUS, inputOmission,
+	)
+	digest := buildDigest(episode, state.trigger, prepared.SelectedDirectRefs, app,
+		model.DigestStatusLLMEnriched, cfg.Llm.Model, promptHash,
+		job.AlgorithmRevision, job.ConfigHash, fingerprint, nowUS)
+	if err := digest.Validate(); err != nil {
+		slog.Warn("materialized episode digest failed domain validation",
+			"episode_id", episode.EpisodeID.String(), "error", err)
+		return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
+			promptHash, fingerprint, model.DerivationSchemaRejected, totalUsage, nowUS)
+	}
+
+	var reconcilePlan extract.SingleHopPlan
+	if extract.DigestEligibleForAtomReconcile(digest, episode) {
+		maxOut := llm.BudgetMaxOutputTokens(job.BudgetJSON, extract.MaxOutputTokens)
+		var recAdmit extract.RefsAdmissionFunc
+		if admitCheck != nil {
+			recAdmit = extract.RefsAdmissionFunc(admitCheck)
+		}
+		var recErr error
+		reconcilePlan, recErr = extract.PrepareSingleHopReconcile(
+			ctx, st, client, embClient, cfg.Embedding, episode, digest,
+			state.repositoryName, maxOut, nowUS, recAdmit,
+		)
+		if recErr != nil {
+			if errors.Is(recErr, context.Canceled) || errors.Is(recErr, context.DeadlineExceeded) {
+				return ExecuteOutcome{}, recErr
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ExecuteOutcome{}, ctxErr
+			}
+			if errors.Is(recErr, extract.ErrBaseConflict) {
+				return ExecuteOutcome{}, ErrBaseConflict
+			}
+			return auditProviderErrorDirect(ctx, st, cfg, job, episode, prepared.SelectedDirectRefs,
+				promptHash, fingerprint, model.DerivationProviderFailed, totalUsage, nowUS)
+		}
+		if !reconcilePlan.Usage.IsZero() {
+			totalUsage = llm.AddUsage(totalUsage, reconcilePlan.Usage)
+			if totalUsage.Calls > model.MaxDerivationCalls {
+				totalUsage.Calls = model.MaxDerivationCalls
+			}
+		}
+	}
+
 	return commitSynthesisResult(
-		ctx, st, cfg, job, state, promptHash, summaryOut, inputOmission, totalUsage, preCompressed, scaleTrimmed, nowUS,
+		ctx, st, cfg, job, state, promptHash, digest, reconcilePlan, totalUsage, preCompressed, scaleTrimmed, nowUS,
 	)
 }
 
@@ -406,8 +469,8 @@ func commitSynthesisResult(
 	job store.Job,
 	state *synthesisLoadState,
 	promptHash [32]byte,
-	summaryOut llm.EpisodeSummary,
-	inputOmission *model.SemanticOmission,
+	digest model.SemanticDigest,
+	reconcilePlan extract.SingleHopPlan,
 	totalUsage llm.Usage,
 	preCompressed, scaleTrimmed bool,
 	nowUS int64,
@@ -417,7 +480,7 @@ func commitSynthesisResult(
 		committedRun       model.SemanticDerivationRun
 		committedSuccessor model.WorkEpisode
 		terminalJob        store.Job
-		schemaInvalid      bool
+		reconcileRes       extract.ReconcilePlanResult
 		conflictOnCommit   bool
 	)
 
@@ -447,20 +510,6 @@ func commitSynthesisResult(
 			return nil
 		}
 
-		app := MaterializeEpisodeSummary(
-			summaryOut, liveEp, state.prepared.Entries, state.prepared.SelectedDirectRefs,
-			state.prepared.UserMessageCount, state.prepared.ToolCallRounds, nowUS, inputOmission,
-		)
-		digest := buildDigest(liveEp, state.trigger, state.prepared.SelectedDirectRefs, app,
-			model.DigestStatusLLMEnriched, cfg.Llm.Model, promptHash,
-			job.AlgorithmRevision, job.ConfigHash, state.fingerprint, nowUS)
-		if err := digest.Validate(); err != nil {
-			slog.Warn("materialized episode digest failed domain validation",
-				"episode_id", liveEp.EpisodeID.String(), "error", err)
-			schemaInvalid = true
-			return nil
-		}
-
 		run, err := buildDerivationRun(liveEp, state.prepared.SelectedDirectRefs, model.DerivationSucceeded, totalUsage,
 			cfg.Llm.Model, promptHash, job.AlgorithmRevision, job.ConfigHash, state.fingerprint, nowUS)
 		if err != nil {
@@ -480,6 +529,12 @@ func commitSynthesisResult(
 		}
 		if err := persistEpisodeSuccessorTx(tx, liveEp, successor, digest, nowUS); err != nil {
 			return err
+		}
+		if len(reconcilePlan.Drafts) > 0 {
+			reconcileRes, err = extract.ApplySingleHopReconcileTx(tx, digest.SemanticDigestID, reconcilePlan, nowUS)
+			if err != nil {
+				return err
+			}
 		}
 
 		digRef := digest.SemanticDigestID.String()
@@ -503,20 +558,19 @@ func commitSynthesisResult(
 	if conflictOnCommit {
 		return ExecuteOutcome{}, ErrBaseConflict
 	}
-	if schemaInvalid {
-		return auditProviderErrorDirect(ctx, st, cfg, job, state.episode, state.prepared.SelectedDirectRefs,
-			promptHash, state.fingerprint, model.DerivationSchemaRejected, totalUsage, nowUS)
-	}
 
 	return ExecuteOutcome{
-		Digest:         &committedDigest,
-		Run:            &committedRun,
-		Successor:      &committedSuccessor,
-		Job:            terminalJob,
-		TotalUsage:     totalUsage,
-		PreCompressed:  preCompressed,
-		ScaleTrimmed:   scaleTrimmed,
-		TerminalReason: "completed",
+		Digest:                &committedDigest,
+		Run:                   &committedRun,
+		Successor:             &committedSuccessor,
+		Job:                   terminalJob,
+		TotalUsage:            totalUsage,
+		CreatedProposals:      reconcileRes.AppliedCount,
+		CorroboratedAtoms:     reconcileRes.CorroboratedAtoms,
+		CorroboratedProposals: reconcileRes.CorroboratedProposals,
+		PreCompressed:         preCompressed,
+		ScaleTrimmed:          scaleTrimmed,
+		TerminalReason:        "completed",
 	}, nil
 }
 
