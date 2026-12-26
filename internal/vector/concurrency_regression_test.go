@@ -7,7 +7,9 @@ import (
 	"math/rand/v2"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ncruces/go-sqlite3"
 )
@@ -306,7 +308,9 @@ func TestSQ8IndexEvictIdleAndAutocommitUpsertRacingWithSearchNeverReturnsStale(t
 	writer, reader, dbPath := openWALPair(t)
 	reader2 := openExtraReader(t, dbPath)
 	ctx := context.Background()
-	idx := NewIndex()
+	var clockNS atomic.Int64
+	clockNS.Store(time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC).UnixNano())
+	idx := NewIndex(WithClock(func() time.Time { return time.Unix(0, clockNS.Load()) }))
 	defer idx.Close()
 
 	insertSearchDocs(t, writer, "v0", "v1", "v2", "v3", "v4")
@@ -320,10 +324,11 @@ func TestSQ8IndexEvictIdleAndAutocommitUpsertRacingWithSearchNeverReturnsStale(t
 		t.Fatalf("seed upsert: %v", err)
 	}
 
-	// Hydrate, then evict to nil slab (0 B RAM).
+	// Hydrate, then advance past idle timeout and evict to nil slab (0 B RAM).
 	if _, err := idx.Search(ctx, reader, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 5); err != nil {
 		t.Fatalf("initial hydrate: %v", err)
 	}
+	clockNS.Add(int64(DefaultIdleEvictTimeout))
 	idx.EvictIdle(0)
 	if st := idx.Stats(); st.Loaded || st.ArenaBytes != 0 {
 		t.Fatalf("expected unloaded slab after EvictIdle(0), got %+v", st)
@@ -380,6 +385,7 @@ func TestSQ8IndexEvictIdleAndAutocommitUpsertRacingWithSearchNeverReturnsStale(t
 	// Subtest B: isolate hole #2 (txMutationEpoch bump + slabDirty when idx.slab == nil).
 	// Autocommit UpsertTx + DeleteTx commit AFTER postDV already matched snapDV,
 	// right BEFORE syncAndEnsureLoaded acquires idx.mu.Lock().
+	clockNS.Add(int64(DefaultIdleEvictTimeout))
 	idx.EvictIdle(0)
 	if idx.Stats().Loaded {
 		t.Fatalf("expected unloaded slab before subtest B")
@@ -564,7 +570,13 @@ func TestSQ8IndexConcurrentStressExactParityRace(t *testing.T) {
 	writer, reader0, dbPath := openWALPair(t)
 	reader1 := openExtraReader(t, dbPath)
 	ctx := context.Background()
-	idx := NewIndex(WithMaxWorkers(2))
+	baseTime := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	var tick atomic.Int64
+	idx := NewIndex(
+		WithMaxWorkers(2),
+		WithIdleTimeout(time.Second),
+		WithClock(func() time.Time { return baseTime.Add(time.Duration(tick.Add(1)) * time.Second) }),
+	)
 	defer idx.Close()
 
 	const (

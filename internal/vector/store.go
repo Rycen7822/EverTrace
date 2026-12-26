@@ -4,9 +4,10 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/ncruces/go-sqlite3"
+
+	"evertrace/internal/sqliteutil"
 )
 
 const sqlBatchChunkSize = 256
@@ -181,14 +182,20 @@ func connDBPath(conn *sqlite3.Conn) string {
 	return fn.String()
 }
 
-func scanVectorDigest(conn *sqlite3.Conn, model string, dim uint32) (vectorDigest, int64, error) {
+func scanVectorRows(
+	conn *sqlite3.Conn,
+	op string,
+	model string,
+	dim uint32,
+	dst *arena,
+) (vectorDigest, int64, error) {
 	stmt, _, err := conn.Prepare(
 		`SELECT doc_id, object_kind, repository_id, worktree_id, task_id, scale_f32, vec_sq8
 		 FROM search_vectors
 		 WHERE model = ? AND dimension = ?`,
 	)
 	if err != nil {
-		return vectorDigest{}, 0, fmt.Errorf("vector: prepare digest search_vectors: %w", err)
+		return vectorDigest{}, 0, fmt.Errorf("vector: prepare %s search_vectors: %w", op, err)
 	}
 	defer stmt.Close()
 	stmt.BindText(1, model)
@@ -204,19 +211,30 @@ func scanVectorDigest(conn *sqlite3.Conn, model string, dim uint32) (vectorDiges
 		wtID := stmt.ColumnText(3)
 		taskID := stmt.ColumnText(4)
 		scale64 := stmt.ColumnFloat(5)
+		if scale64 <= 0 || math.IsNaN(scale64) || math.IsInf(scale64, 0) {
+			return vectorDigest{}, 0, fmt.Errorf("%w: doc_id=%q invalid scale_f32=%v", ErrCorruptVector, docID, scale64)
+		}
 		rawVec := stmt.ColumnRawBlob(6)
 		if len(rawVec) != dimInt {
 			return vectorDigest{}, 0, fmt.Errorf("%w: doc_id=%q vec_sq8 len=%d want=%d", ErrCorruptVector, docID, len(rawVec), dimInt)
 		}
-		z1, z2 := rowDigest(docID, objectKind, repoID, wtID, taskID, float32(scale64), rawVec)
+		scale32 := float32(scale64)
+		z1, z2 := rowDigest(docID, objectKind, repoID, wtID, taskID, scale32, rawVec)
 		d.sum1 += z1
 		d.sum2 += z2
+		if dst != nil {
+			dst.appendRaw(docID, objectKind, repoID, wtID, taskID, scale32, rawVec)
+		}
 		n++
 	}
 	if err := stmt.Err(); err != nil {
-		return vectorDigest{}, 0, fmt.Errorf("vector: step digest search_vectors: %w", err)
+		return vectorDigest{}, 0, fmt.Errorf("vector: step %s search_vectors: %w", op, err)
 	}
 	return d, n, nil
+}
+
+func scanVectorDigest(conn *sqlite3.Conn, model string, dim uint32) (vectorDigest, int64, error) {
+	return scanVectorRows(conn, "digest", model, dim, nil)
 }
 
 // probeLiveSnapshot verifies whether a pinned TXN_READ snapshot still matches
@@ -401,48 +419,10 @@ func loadArena(
 		}, nil
 	}
 
-	dimInt := int(dim)
-	a := newArena(model, dimInt, int(n64), meta.objDelGen, meta.scopePurgeGen)
-
-	stmt, _, err := conn.Prepare(
-		`SELECT doc_id, object_kind, repository_id, worktree_id, task_id, scale_f32, vec_sq8
-		 FROM search_vectors
-		 WHERE model = ? AND dimension = ?`,
-	)
+	a := newArena(model, int(dim), int(n64), meta.objDelGen, meta.scopePurgeGen)
+	digest, _, err := scanVectorRows(conn, "load", model, dim, a)
 	if err != nil {
-		retErr = fmt.Errorf("vector: prepare load search_vectors: %w", err)
-		return arenaSnapshot{}, retErr
-	}
-	defer stmt.Close()
-
-	stmt.BindText(1, model)
-	stmt.BindInt64(2, int64(dim))
-
-	var digest vectorDigest
-	for stmt.Step() {
-		docID := stmt.ColumnText(0)
-		objectKind := stmt.ColumnText(1)
-		repoID := stmt.ColumnText(2)
-		wtID := stmt.ColumnText(3)
-		taskID := stmt.ColumnText(4)
-		scale64 := stmt.ColumnFloat(5)
-		if scale64 <= 0 || math.IsNaN(scale64) || math.IsInf(scale64, 0) {
-			retErr = fmt.Errorf("%w: doc_id=%q invalid scale_f32=%v", ErrCorruptVector, docID, scale64)
-			return arenaSnapshot{}, retErr
-		}
-		rawVec := stmt.ColumnRawBlob(6)
-		if len(rawVec) != dimInt {
-			retErr = fmt.Errorf("%w: doc_id=%q vec_sq8 len=%d want=%d", ErrCorruptVector, docID, len(rawVec), dimInt)
-			return arenaSnapshot{}, retErr
-		}
-		scale32 := float32(scale64)
-		z1, z2 := rowDigest(docID, objectKind, repoID, wtID, taskID, scale32, rawVec)
-		digest.sum1 += z1
-		digest.sum2 += z2
-		a.appendRaw(docID, objectKind, repoID, wtID, taskID, scale32, rawVec)
-	}
-	if err := stmt.Err(); err != nil {
-		retErr = fmt.Errorf("vector: step load search_vectors: %w", err)
+		retErr = err
 		return arenaSnapshot{}, retErr
 	}
 	if afterReadHook != nil {
@@ -597,7 +577,7 @@ func deleteSQLite(ctx context.Context, conn *sqlite3.Conn, docIDs []string) (was
 				end = len(docIDs)
 			}
 			chunk := docIDs[start:end]
-			sql := "DELETE FROM search_vectors WHERE doc_id IN (" + placeholders(len(chunk)) + ")"
+			sql := "DELETE FROM search_vectors WHERE doc_id IN (" + sqliteutil.Placeholders(len(chunk)) + ")"
 			stmt, _, err := conn.Prepare(sql)
 			if err != nil {
 				return fmt.Errorf("vector: prepare delete search_vectors: %w", err)
@@ -648,7 +628,7 @@ func existingHashesSQLite(
 		}
 		chunk := docIDs[start:end]
 		sql := "SELECT doc_id, content_hash FROM search_vectors WHERE model = ? AND dimension = ? AND doc_id IN (" +
-			placeholders(len(chunk)) + ")"
+			sqliteutil.Placeholders(len(chunk)) + ")"
 		stmt, _, err := conn.Prepare(sql)
 		if err != nil {
 			return nil, fmt.Errorf("vector: prepare existing_hashes: %w", err)
@@ -668,17 +648,4 @@ func existingHashesSQLite(
 		}
 	}
 	return out, nil
-}
-
-func placeholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(n*2 - 1)
-	b.WriteByte('?')
-	for i := 1; i < n; i++ {
-		b.WriteString(",?")
-	}
-	return b.String()
 }

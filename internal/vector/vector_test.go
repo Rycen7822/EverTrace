@@ -314,11 +314,18 @@ func TestSQ8IndexLazyZeroIdleRAMAndIdleEviction(t *testing.T) {
 		t.Fatalf("expected loaded stats, got %+v", st)
 	}
 
-	// EvictIdle before 15 minutes keeps arena warm.
+	// Default IdleTimeout reports DefaultIdleEvictTimeout.
+	if got := idx.IdleTimeout(); got != DefaultIdleEvictTimeout {
+		t.Fatalf("default IdleTimeout()=%v, want %v", got, DefaultIdleEvictTimeout)
+	}
+
+	// EvictIdle before 15 minutes keeps arena warm (both explicit and <=0 default).
 	clockMu.Lock()
 	curTime = now.Add(14*time.Minute + 59*time.Second)
 	clockMu.Unlock()
 	idx.EvictIdle(DefaultIdleEvictTimeout)
+	idx.EvictIdle(0)
+	idx.EvictIdle(-1)
 	if !idx.Stats().Loaded {
 		t.Fatalf("arena evicted prematurely before 15m")
 	}
@@ -327,7 +334,7 @@ func TestSQ8IndexLazyZeroIdleRAMAndIdleEviction(t *testing.T) {
 	clockMu.Lock()
 	curTime = now.Add(15 * time.Minute)
 	clockMu.Unlock()
-	idx.EvictIdle(DefaultIdleEvictTimeout)
+	idx.EvictIdle(0)
 	if st := idx.Stats(); st.Loaded || st.ArenaBytes != 0 || st.DocCount != 0 {
 		t.Fatalf("expected 0 B after 15m idle eviction, got %+v", st)
 	}
@@ -339,6 +346,37 @@ func TestSQ8IndexLazyZeroIdleRAMAndIdleEviction(t *testing.T) {
 	}
 	if !idx.Stats().Loaded {
 		t.Fatalf("expected rehydrated arena")
+	}
+
+	// WithIdleTimeout configures the threshold honored by EvictIdle(0).
+	customIdx := NewIndex(
+		WithIdleTimeout(5*time.Minute),
+		WithClock(func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curTime
+		}),
+	)
+	defer customIdx.Close()
+	if got := customIdx.IdleTimeout(); got != 5*time.Minute {
+		t.Fatalf("custom IdleTimeout()=%v, want 5m", got)
+	}
+	if _, err := customIdx.Search(ctx, conn, "embed-v1", []float32{1, 0, 0, 0}, ScopeFilter{}, 1); err != nil {
+		t.Fatalf("custom hydrate: %v", err)
+	}
+	clockMu.Lock()
+	curTime = curTime.Add(4*time.Minute + 59*time.Second)
+	clockMu.Unlock()
+	customIdx.EvictIdle(0)
+	if !customIdx.Stats().Loaded {
+		t.Fatalf("custom WithIdleTimeout arena evicted prematurely before 5m")
+	}
+	clockMu.Lock()
+	curTime = curTime.Add(time.Second)
+	clockMu.Unlock()
+	customIdx.EvictIdle(0)
+	if st := customIdx.Stats(); st.Loaded || st.ArenaBytes != 0 {
+		t.Fatalf("expected custom WithIdleTimeout arena evicted at 5m, got %+v", st)
 	}
 
 	// Close releases arena back to 0 B RAM.
@@ -942,7 +980,13 @@ func TestSQ8IndexMemoryBudget100k1024d(t *testing.T) {
 
 func TestSQ8IndexConcurrentSearchAndUpsertRace(t *testing.T) {
 	writer, _, dbPath := openWALPair(t)
-	idx := NewIndex(WithMaxWorkers(4))
+	baseTime := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	var tick atomic.Int64
+	idx := NewIndex(
+		WithMaxWorkers(4),
+		WithIdleTimeout(time.Second),
+		WithClock(func() time.Time { return baseTime.Add(time.Duration(tick.Add(1)) * time.Second) }),
+	)
 	defer idx.Close()
 	ctx := context.Background()
 
@@ -1170,9 +1214,12 @@ func TestSQ8IndexBatchChunkingDuplicateUpsertAndEdgeErrors(t *testing.T) {
 		t.Fatalf("post chunked delete expected 20 hits, got len=%d err=%v", len(hits), err)
 	}
 
-	// Corrupt persisted scale_f32 <= 0 must return ErrCorruptVector on reload.
+	// Corrupt persisted scale_f32 <= 0 must return ErrCorruptVector on both reload and digest scan.
 	if err := conn.Exec(`UPDATE search_vectors SET scale_f32 = 0.0 WHERE doc_id = 'doc:0319'`); err != nil {
 		t.Fatalf("corrupt scale_f32: %v", err)
+	}
+	if _, _, err := scanVectorDigest(conn, "embed-batch", 4); !errors.Is(err, ErrCorruptVector) {
+		t.Fatalf("expected scanVectorDigest ErrCorruptVector on non-positive scale_f32, got %v", err)
 	}
 	idx.Invalidate()
 	if _, err := idx.Search(ctx, conn, "embed-batch", []float32{1, 0, 0, 0}, ScopeFilter{}, 5); !errors.Is(err, ErrCorruptVector) {
