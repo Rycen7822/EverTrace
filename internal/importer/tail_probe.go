@@ -77,10 +77,6 @@ func NewNewlineProbeCache(maxEntries int) *NewlineProbeCache {
 	}
 }
 
-func (c *NewlineProbeCache) Clear() {
-	clear(c.entries)
-}
-
 func (c *NewlineProbeCache) Remove(key string) {
 	delete(c.entries, key)
 }
@@ -118,23 +114,9 @@ func (c *NewlineProbeCache) Save(
 	scannedTo int64,
 	now time.Time,
 ) {
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxEntries {
-		var (
-			oldestKey string
-			oldestAt  time.Time
-			first     = true
-		)
-		for k, v := range c.entries {
-			if first || v.touchedAt.Before(oldestAt) {
-				oldestKey = k
-				oldestAt = v.touchedAt
-				first = false
-			}
-		}
-		if !first {
-			delete(c.entries, oldestKey)
-		}
-	}
+	evictOldestIfFull(c.entries, c.maxEntries, key, func(v newlineProbeEntry) time.Time {
+		return v.touchedAt
+	})
 	c.entries[key] = newlineProbeEntry{
 		sourceInstanceID: sourceInstanceID,
 		sourceRevision:   sourceRevision,

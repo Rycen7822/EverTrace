@@ -103,23 +103,9 @@ func (c *PiForkPrefixCache) RecordProgress(
 
 func (c *PiForkPrefixCache) insert(key OversizedScanKey, ent piForkCacheEntry, now time.Time) {
 	ent.touchedAt = now
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= MaxPiForkCacheEntries {
-		var (
-			oldestKey OversizedScanKey
-			oldestAt  time.Time
-			first     = true
-		)
-		for k, v := range c.entries {
-			if first || v.touchedAt.Before(oldestAt) {
-				oldestKey = k
-				oldestAt = v.touchedAt
-				first = false
-			}
-		}
-		if !first {
-			delete(c.entries, oldestKey)
-		}
-	}
+	evictOldestIfFull(c.entries, MaxPiForkCacheEntries, key, func(v piForkCacheEntry) time.Time {
+		return v.touchedAt
+	})
 	c.entries[key] = ent
 }
 
@@ -361,6 +347,63 @@ func durableParentImportRanges(wm *store.SourceWatermark, fileSize int64) []byte
 	return out
 }
 
+func scanConfinedLines(
+	ctx context.Context,
+	reader *security.ConfinedRangeReader,
+	start int64,
+	end int64,
+	maxBytes int64,
+	onLine func(lineStart int64, line []byte) bool,
+) (scanned int64, stopped bool, ok bool) {
+	cursor := start
+	var pending []byte
+	pendingStart := cursor
+	for cursor < end {
+		if maxBytes > 0 && scanned >= maxBytes {
+			break
+		}
+		want := ChunkReadBytes
+		if rem := end - cursor; rem < int64(want) {
+			want = int(rem)
+		}
+		if maxBytes > 0 {
+			if rem := maxBytes - scanned; rem < int64(want) {
+				want = int(rem)
+			}
+		}
+		if want <= 0 {
+			break
+		}
+		chunk, eof, err := reader.ReadRange(ctx, cursor, want)
+		if err != nil {
+			return scanned, false, false
+		}
+		scanned += int64(len(chunk))
+		pending = append(pending, chunk...)
+		cursor += int64(len(chunk))
+
+		used := 0
+		for {
+			nl := bytes.IndexByte(pending[used:], '\n')
+			if nl < 0 {
+				break
+			}
+			lineStart := pendingStart + int64(used)
+			line := pending[used : used+nl]
+			used += nl + 1
+			if !onLine(lineStart, line) {
+				return scanned, true, true
+			}
+		}
+		pending = pending[used:]
+		pendingStart += int64(used)
+		if eof {
+			break
+		}
+	}
+	return scanned, false, true
+}
+
 func scanPiParentEntryIDs(
 	ctx context.Context,
 	piAdapter adapter.SessionAdapter,
@@ -378,56 +421,28 @@ func scanPiParentEntryIDs(
 	ids := make(map[string]struct{})
 	var scannedBytes int64
 	for _, rng := range ranges {
-		cursor := rng.start
-		var pending []byte
-		pendingStart := cursor
-		for cursor < rng.end {
-			if scannedBytes >= MaxForkParentScanBytes || len(ids) >= MaxForkParentEntryIDs {
-				break
-			}
-			want := ChunkReadBytes
-			if rem := rng.end - cursor; rem < int64(want) {
-				want = int(rem)
-			}
-			if rem := MaxForkParentScanBytes - scannedBytes; rem < int64(want) {
-				want = int(rem)
-			}
-			if want <= 0 {
-				break
-			}
-			chunk, eof, err := reader.ReadRange(ctx, cursor, want)
-			if err != nil {
-				return nil, false
-			}
-			scannedBytes += int64(len(chunk))
-			pending = append(pending, chunk...)
-			cursor += int64(len(chunk))
-
-			used := 0
-			for {
-				nl := bytes.IndexByte(pending[used:], '\n')
-				if nl < 0 {
-					break
-				}
-				lineStart := pendingStart + int64(used)
-				line := pending[used : used+nl]
-				used += nl + 1
+		if scannedBytes >= MaxForkParentScanBytes || len(ids) >= MaxForkParentEntryIDs {
+			break
+		}
+		n, _, ok := scanConfinedLines(
+			ctx, reader, rng.start, rng.end, MaxForkParentScanBytes-scannedBytes,
+			func(lineStart int64, line []byte) bool {
 				if lineStart == 0 || len(line) > MaxRecordBytes {
-					continue
+					return true
 				}
 				if eid, ok := piAdapter.ExtractEntryID(line); ok {
 					ids[eid] = struct{}{}
 					if len(ids) >= MaxForkParentEntryIDs {
-						break
+						return false
 					}
 				}
-			}
-			pending = pending[used:]
-			pendingStart += int64(used)
-			if eof {
-				break
-			}
+				return true
+			},
+		)
+		if !ok {
+			return nil, false
 		}
+		scannedBytes += n
 	}
 	if err := reader.Revalidate(ctx); err != nil {
 		return nil, false
@@ -446,48 +461,30 @@ func piChildPrefixMatchesParent(
 	if from >= until {
 		return true, 0, true
 	}
-	cursor := from
-	var pending []byte
-	pendingStart := cursor
-	for cursor < until {
-		want := ChunkReadBytes
-		if rem := until - cursor; rem < int64(want) {
-			want = int(rem)
+	_, stopped, ok := scanConfinedLines(ctx, reader, from, until, 0, func(lineStart int64, line []byte) bool {
+		if lineStart == 0 {
+			return true
 		}
-		chunk, eof, err := reader.ReadRange(ctx, cursor, want)
-		if err != nil {
-			return false, 0, false
+		if len(line) > MaxRecordBytes {
+			mismatchAt = lineStart
+			return false
 		}
-		pending = append(pending, chunk...)
-		cursor += int64(len(chunk))
-		used := 0
-		for {
-			nl := bytes.IndexByte(pending[used:], '\n')
-			if nl < 0 {
-				break
-			}
-			lineStart := pendingStart + int64(used)
-			line := pending[used : used+nl]
-			used += nl + 1
-			if lineStart == 0 {
-				continue
-			}
-			if len(line) > MaxRecordBytes {
-				return false, lineStart, true
-			}
-			eid, hasID := piAdapter.ExtractEntryID(line)
-			if !hasID {
-				return false, lineStart, true
-			}
-			if _, inParent := parentIDs[eid]; !inParent {
-				return false, lineStart, true
-			}
+		eid, hasID := piAdapter.ExtractEntryID(line)
+		if !hasID {
+			mismatchAt = lineStart
+			return false
 		}
-		pending = pending[used:]
-		pendingStart += int64(used)
-		if eof {
-			break
+		if _, inParent := parentIDs[eid]; !inParent {
+			mismatchAt = lineStart
+			return false
 		}
+		return true
+	})
+	if !ok {
+		return false, 0, false
+	}
+	if stopped {
+		return false, mismatchAt, true
 	}
 	if err := reader.Revalidate(ctx); err != nil {
 		return false, 0, false

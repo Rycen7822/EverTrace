@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"evertrace/internal/adapter"
 	"evertrace/internal/model"
 	"evertrace/internal/repo"
 	"evertrace/internal/store"
@@ -287,17 +286,25 @@ func releaseAdminStoreFlight(st *store.Store, requestID string, flight *adminInf
 }
 
 func (a *Admin) queueOne(ctx context.Context, requestID, sourceKey string) (bool, error) {
-	for attempt := 0; attempt < maxRepoViewRetries; attempt++ {
-		if ctx.Err() != nil {
-			return false, ctx.Err()
-		}
-		didChange, err := a.queueOneOnce(ctx, requestID, sourceKey)
-		if errors.Is(err, errRepoViewStale) {
-			continue
-		}
-		return didChange, err
+	var didChange bool
+	err := retryOnStaleRepoView(ctx, func(_ int) error {
+		var err error
+		didChange, err = a.queueOneOnce(ctx, requestID, sourceKey)
+		return err
+	})
+	return didChange, err
+}
+
+func allowsClosedProspectiveManualQueue(deps *Dependencies, sess store.Session, meta SessionMetadataBlob) bool {
+	if meta.ProspectiveOrigin == nil || !meta.ProspectiveOrigin.Closed {
+		return true
 	}
-	return false, ErrUnavailable
+	if sess.WorkspaceResolutionKind == WorkspaceResolutionNonRepository {
+		return true
+	}
+	return deps.isAgySourceFormat(sess.SourceFormat) &&
+		sess.WorkspaceResolutionKind == WorkspaceResolutionRepository &&
+		sess.MetadataState == MetadataStateIndexed
 }
 
 func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (bool, error) {
@@ -339,11 +346,8 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 		return false, nil
 	}
 
-	durableEnd := durableWatermarkEnd(wm, meta)
 	// Skip if already fully imported up to file size (and no unfinished half-fence prefix).
-	hasUnfinishedPrefix := meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.RecordStart != nil &&
-		*meta.ProspectiveOrigin.RecordStart > 0 && durablePrefixEnd(wm, *meta.ProspectiveOrigin.RecordStart) < *meta.ProspectiveOrigin.RecordStart
-	if sess.BodyState == BodyStateImported && sess.FileSize <= durableEnd && !hasUnfinishedPrefix {
+	if sess.BodyState == BodyStateImported && isDurablyImportedThrough(meta, wm, sess.FileSize) {
 		return false, nil
 	}
 
@@ -419,15 +423,8 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 
 	// ADR-0001 #2: closed prospective origin manual QueueImport is permitted only
 	// for NonRepository OR (AGY + Repository + Indexed + Approved).
-	if meta.ProspectiveOrigin != nil && meta.ProspectiveOrigin.Closed {
-		isAgy := a.deps.isAgySourceFormat(sess.SourceFormat)
-		isNonRepo := sess.WorkspaceResolutionKind == WorkspaceResolutionNonRepository
-		isAllowedAgyClosed := isAgy &&
-			sess.WorkspaceResolutionKind == WorkspaceResolutionRepository &&
-			sess.MetadataState == MetadataStateIndexed
-		if !isNonRepo && !isAllowedAgyClosed {
-			return false, ErrUnavailable
-		}
+	if !allowsClosedProspectiveManualQueue(a.deps, *sess, meta) {
+		return false, ErrUnavailable
 	}
 
 	nowUS := a.deps.nowUS()
@@ -508,15 +505,8 @@ func (a *Admin) queueOneOnce(ctx context.Context, requestID, sourceKey string) (
 		}
 
 		// Re-check ADR-0001 #2 against live prospective_origin state.
-		if liveMeta.ProspectiveOrigin != nil && liveMeta.ProspectiveOrigin.Closed {
-			isAgy := a.deps.isAgySourceFormat(live.SourceFormat)
-			isNonRepo := live.WorkspaceResolutionKind == WorkspaceResolutionNonRepository
-			isAllowedAgyClosed := isAgy &&
-				live.WorkspaceResolutionKind == WorkspaceResolutionRepository &&
-				live.MetadataState == MetadataStateIndexed
-			if !isNonRepo && !isAllowedAgyClosed {
-				return ErrUnavailable
-			}
+		if !allowsClosedProspectiveManualQueue(a.deps, *live, liveMeta) {
+			return ErrUnavailable
 		}
 
 		approved := AccessDecisionApproved
@@ -745,7 +735,3 @@ func nonNilStrings(in []string) []string {
 	}
 	return in
 }
-
-// Helper for compile-time verification of model usage.
-var _ = model.TrustTrusted
-var _ = adapter.HostCodex

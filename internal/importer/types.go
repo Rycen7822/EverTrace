@@ -462,3 +462,32 @@ func boolPtr(b bool) *bool {
 func int64Ptr(v int64) *int64 {
 	return &v
 }
+
+// evictOldestIfFull evicts the single entry with the earliest timestamp when m
+// is at or above maxEntries and incoming is not already present.
+func evictOldestIfFull[K comparable, V any](
+	m map[K]V,
+	maxEntries int,
+	incoming K,
+	ts func(V) time.Time,
+) {
+	if _, exists := m[incoming]; exists || len(m) < maxEntries {
+		return
+	}
+	var (
+		oldestKey K
+		oldestAt  time.Time
+		first     = true
+	)
+	for k, v := range m {
+		t := ts(v)
+		if first || t.Before(oldestAt) {
+			oldestKey = k
+			oldestAt = t
+			first = false
+		}
+	}
+	if !first {
+		delete(m, oldestKey)
+	}
+}

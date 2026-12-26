@@ -85,10 +85,6 @@ func (t *OversizedScanTracker) HasActive() bool {
 	return len(t.active) > 0
 }
 
-func (t *OversizedScanTracker) ActiveCount() int {
-	return len(t.active)
-}
-
 func (t *OversizedScanTracker) WaitingEOFCount() int {
 	return len(t.waitingEOF)
 }
@@ -117,26 +113,6 @@ func (t *OversizedScanTracker) IsSessionWaitingAtEOF(sessionKey string) bool {
 		}
 	}
 	return false
-}
-
-// ActiveSessionKeys returns up to limit distinct session keys with active scans.
-func (t *OversizedScanTracker) ActiveSessionKeys(limit int) []string {
-	if limit <= 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(t.active))
-	out := make([]string, 0, min(limit, len(t.active)))
-	for k := range t.active {
-		if _, dup := seen[k.SessionKey]; dup {
-			continue
-		}
-		seen[k.SessionKey] = struct{}{}
-		out = append(out, k.SessionKey)
-		if len(out) >= limit {
-			break
-		}
-	}
-	return out
 }
 
 // EOFCandidates returns a snapshot of all waiting_eof entries so HasRunnableJob
@@ -225,23 +201,9 @@ func (t *OversizedScanTracker) SaveActive(key OversizedScanKey, st OversizedScan
 // SaveEOF moves a scan to waiting_eof, evicting the oldest touched entry when full (cap 64).
 func (t *OversizedScanTracker) SaveEOF(key OversizedScanKey, st OversizedScanState) {
 	delete(t.active, key)
-	if _, exists := t.waitingEOF[key]; !exists && len(t.waitingEOF) >= MaxEOFOversizedScans {
-		var (
-			oldestKey OversizedScanKey
-			oldestAt  time.Time
-			first     = true
-		)
-		for k, v := range t.waitingEOF {
-			if first || v.TouchedAt.Before(oldestAt) {
-				oldestKey = k
-				oldestAt = v.TouchedAt
-				first = false
-			}
-		}
-		if !first {
-			delete(t.waitingEOF, oldestKey)
-		}
-	}
+	evictOldestIfFull(t.waitingEOF, MaxEOFOversizedScans, key, func(v OversizedScanState) time.Time {
+		return v.TouchedAt
+	})
 	t.waitingEOF[key] = st
 }
 

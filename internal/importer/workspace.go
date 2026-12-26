@@ -342,6 +342,20 @@ const maxRepoViewRetries = 4
 
 var errRepoViewStale = errors.New("importer: repository view changed concurrently; retry probe")
 
+func retryOnStaleRepoView(ctx context.Context, fn func(attempt int) error) error {
+	for attempt := 0; attempt < maxRepoViewRetries; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		err := fn(attempt)
+		if errors.Is(err, errRepoViewStale) {
+			continue
+		}
+		return err
+	}
+	return ErrUnavailable
+}
+
 // workspaceDiscoveryResult holds the resolved workspace classification and any
 // newly discovered repository/worktree/snapshot IDs to bind to a session.
 type workspaceDiscoveryResult struct {

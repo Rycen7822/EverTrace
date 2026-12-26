@@ -429,7 +429,7 @@ func (w *ImportWorker) processOneJob(
 	if maxWall <= 0 {
 		maxWall = DefaultImportCheckpointWall
 	}
-	deadline := time.Now().Add(maxWall)
+	deadline := w.deps.now().Add(maxWall)
 
 	// Scan lines into an ExternalBatch.
 	scanRes, err := w.scanCheckpoint(
@@ -525,50 +525,14 @@ func (w *ImportWorker) processOneJob(
 		clearCaches bool
 	)
 	err = w.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		live, err := getLiveSessionTx(tx, sourceKey)
+		live, liveJob, ok, err := validateLiveImportTargetTx(tx, job, sess.SourceRevision, sourceKey)
 		if err != nil {
 			return err
 		}
-		liveJob, err := getLiveJobTx(tx, job.JobID)
-		if err != nil {
-			return err
-		}
-		if liveJob != nil && isTerminalJobState(liveJob.State) {
+		if !ok {
 			aborted = true
 			clearCaches = true
 			return nil
-		}
-		if live == nil {
-			aborted = true
-			clearCaches = true
-			return failJobIfActiveTx(tx, job, "session_deleted")
-		}
-		if isSessionRevoked(*live) {
-			aborted = true
-			clearCaches = true
-			return failJobIfActiveTx(tx, job, "revoked")
-		}
-		if live.SourceMissing {
-			aborted = true
-			clearCaches = true
-			return failJobIfActiveTx(tx, job, "source_missing")
-		}
-		if live.SourceRevision != sess.SourceRevision || live.BodyState == BodyStateSourceReplaced {
-			aborted = true
-			clearCaches = true
-			return failJobIfActiveTx(tx, job, "source_replaced")
-		}
-		if live.BodyState == BodyStateBlockedUntrusted ||
-			live.BodyState == BodyStateBlockedUnapproved ||
-			live.BodyState == BodyStateBlockedScopeUnresolved {
-			aborted = true
-			clearCaches = true
-			return failJobIfActiveTx(tx, job, "read_not_allowed")
-		}
-		if live.WorkspaceResolutionKind == WorkspaceResolutionUnavailable || live.WorkspaceResolutionKind == WorkspaceResolutionAmbiguous {
-			aborted = true
-			clearCaches = true
-			return failJobIfActiveTx(tx, job, "scope_unresolved")
 		}
 
 		liveMeta := decodeSessionMetadata(live.MetadataJSON)
@@ -850,42 +814,12 @@ func (w *ImportWorker) scanCheckpoint(
 			&res.consumed,
 			maxBytes,
 			deadline,
-			time.Now,
+			w.deps.now,
 		)
 		if err != nil {
 			return res, err
 		}
-		switch scanOut.Outcome {
-		case OversizedFound:
-			pushGap(resumed.LineStart, scanOut.LineEnd, "oversized_record", adapter.UnsupportedOversized)
-			pending = scanOut.Leftover
-			pendingStart = scanOut.LineEnd
-			cursor = scanOut.NextCursor
-		case OversizedPaused:
-			res.pausedOversized = &OversizedScanState{
-				SourceInstanceID: derefStr(sess.SourceInstanceID),
-				SourceRevision:   sess.SourceRevision,
-				Identity:         id,
-				LineStart:        resumed.LineStart,
-				NextCursor:       scanOut.NextCursor,
-				ScannedBytes:     scanOut.ScannedBytes,
-				TailAnchor:       scanOut.TailAnchor,
-				TouchedAt:        w.deps.now(),
-				IsOversized:      true,
-			}
-			return res, nil
-		case OversizedIncompleteAtEOF:
-			res.eofOversized = &OversizedScanState{
-				SourceInstanceID: derefStr(sess.SourceInstanceID),
-				SourceRevision:   sess.SourceRevision,
-				Identity:         id,
-				LineStart:        resumed.LineStart,
-				NextCursor:       scanOut.NextCursor,
-				ScannedBytes:     scanOut.ScannedBytes,
-				TailAnchor:       scanOut.TailAnchor,
-				TouchedAt:        w.deps.now(),
-				IsOversized:      true,
-			}
+		if w.applyOversizedScanOutcome(sess, id, resumed.LineStart, scanOut, &res, pushGap, &pending, &pendingStart, &cursor) {
 			return res, nil
 		}
 	}
@@ -894,7 +828,7 @@ func (w *ImportWorker) scanCheckpoint(
 	for res.pausedOversized == nil && res.eofOversized == nil && len(res.records) < maxItems &&
 		((res.consumed < maxBytes && cursor < rng.end) || bytes.IndexByte(pending, '\n') >= 0) {
 
-		if !time.Now().Before(deadline) {
+		if !w.deps.now().Before(deadline) {
 			break
 		}
 
@@ -1059,37 +993,7 @@ func (w *ImportWorker) scanCheckpoint(
 			if err != nil {
 				return res, err
 			}
-			switch scanOut.Outcome {
-			case OversizedFound:
-				pushGap(pendingStart, scanOut.LineEnd, "oversized_record", adapter.UnsupportedOversized)
-				pending = scanOut.Leftover
-				pendingStart = scanOut.LineEnd
-				cursor = scanOut.NextCursor
-			case OversizedPaused:
-				res.pausedOversized = &OversizedScanState{
-					SourceInstanceID: derefStr(sess.SourceInstanceID),
-					SourceRevision:   sess.SourceRevision,
-					Identity:         id,
-					LineStart:        pendingStart,
-					NextCursor:       scanOut.NextCursor,
-					ScannedBytes:     scanOut.ScannedBytes,
-					TailAnchor:       scanOut.TailAnchor,
-					TouchedAt:        w.deps.now(),
-					IsOversized:      true,
-				}
-			case OversizedIncompleteAtEOF:
-				res.eofOversized = &OversizedScanState{
-					SourceInstanceID: derefStr(sess.SourceInstanceID),
-					SourceRevision:   sess.SourceRevision,
-					Identity:         id,
-					LineStart:        pendingStart,
-					NextCursor:       scanOut.NextCursor,
-					ScannedBytes:     scanOut.ScannedBytes,
-					TailAnchor:       scanOut.TailAnchor,
-					TouchedAt:        w.deps.now(),
-					IsOversized:      true,
-				}
-			}
+			w.applyOversizedScanOutcome(sess, id, pendingStart, scanOut, &res, pushGap, &pending, &pendingStart, &cursor)
 		} else if len(pending) > 0 && cursor == rng.end && bytes.IndexByte(pending, '\n') < 0 {
 			// Ordinary incomplete trailing line at EOF (<= 64 KiB): park in waiting_eof
 			// only if we didn't emit any complete records in this turn.
@@ -1118,6 +1022,92 @@ func (w *ImportWorker) scanCheckpoint(
 		_ = flushSpan(&noiseSpan, "indexed_noise_span")
 	}
 	return res, nil
+}
+
+func (w *ImportWorker) applyOversizedScanOutcome(
+	sess store.Session,
+	id security.FileIdentity,
+	lineStart int64,
+	scanOut OversizedLineScanResult,
+	res *checkpointScanResult,
+	pushGap func(start, end int64, gapKind string, reason adapter.UnsupportedRecordReason),
+	pending *[]byte,
+	pendingStart *int64,
+	cursor *int64,
+) bool {
+	makeState := func() *OversizedScanState {
+		return &OversizedScanState{
+			SourceInstanceID: derefStr(sess.SourceInstanceID),
+			SourceRevision:   sess.SourceRevision,
+			Identity:         id,
+			LineStart:        lineStart,
+			NextCursor:       scanOut.NextCursor,
+			ScannedBytes:     scanOut.ScannedBytes,
+			TailAnchor:       scanOut.TailAnchor,
+			TouchedAt:        w.deps.now(),
+			IsOversized:      true,
+		}
+	}
+	switch scanOut.Outcome {
+	case OversizedFound:
+		pushGap(lineStart, scanOut.LineEnd, "oversized_record", adapter.UnsupportedOversized)
+		*pending = scanOut.Leftover
+		*pendingStart = scanOut.LineEnd
+		*cursor = scanOut.NextCursor
+		return false
+	case OversizedPaused:
+		res.pausedOversized = makeState()
+		return true
+	case OversizedIncompleteAtEOF:
+		res.eofOversized = makeState()
+		return true
+	default:
+		return false
+	}
+}
+
+func validateLiveImportTargetTx(
+	tx *store.Tx,
+	job store.Job,
+	expectedRevision string,
+	sourceKey string,
+) (*store.Session, *store.Job, bool, error) {
+	live, err := getLiveSessionTx(tx, sourceKey)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	liveJob, err := getLiveJobTx(tx, job.JobID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	if liveJob != nil && isTerminalJobState(liveJob.State) {
+		return nil, liveJob, false, nil
+	}
+	fail := func(reason string) (*store.Session, *store.Job, bool, error) {
+		return nil, liveJob, false, failJobIfActiveTx(tx, job, reason)
+	}
+	if live == nil {
+		return fail("session_deleted")
+	}
+	if isSessionRevoked(*live) {
+		return fail("revoked")
+	}
+	if live.SourceMissing {
+		return fail("source_missing")
+	}
+	if live.SourceRevision != expectedRevision || live.BodyState == BodyStateSourceReplaced {
+		return fail("source_replaced")
+	}
+	if live.BodyState == BodyStateBlockedUntrusted ||
+		live.BodyState == BodyStateBlockedUnapproved ||
+		live.BodyState == BodyStateBlockedScopeUnresolved {
+		return fail("read_not_allowed")
+	}
+	if live.WorkspaceResolutionKind == WorkspaceResolutionUnavailable ||
+		live.WorkspaceResolutionKind == WorkspaceResolutionAmbiguous {
+		return fail("scope_unresolved")
+	}
+	return live, liveJob, true, nil
 }
 
 // isCoalesceableSessionNoise matches Rust classify.rs:949-959 exactly:
@@ -1311,36 +1301,9 @@ func (w *ImportWorker) completeSessionEmptyRange(
 	id security.FileIdentity,
 ) error {
 	return w.deps.Store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		live, err := getLiveSessionTx(tx, sess.SourceKey)
-		if err != nil {
+		live, liveJob, ok, err := validateLiveImportTargetTx(tx, job, sess.SourceRevision, sess.SourceKey)
+		if err != nil || !ok {
 			return err
-		}
-		liveJob, err := getLiveJobTx(tx, job.JobID)
-		if err != nil {
-			return err
-		}
-		if liveJob != nil && isTerminalJobState(liveJob.State) {
-			return nil
-		}
-		if live == nil {
-			return failJobIfActiveTx(tx, job, "session_deleted")
-		}
-		if isSessionRevoked(*live) {
-			return failJobIfActiveTx(tx, job, "revoked")
-		}
-		if live.SourceMissing {
-			return failJobIfActiveTx(tx, job, "source_missing")
-		}
-		if live.SourceRevision != sess.SourceRevision || live.BodyState == BodyStateSourceReplaced {
-			return failJobIfActiveTx(tx, job, "source_replaced")
-		}
-		if live.BodyState == BodyStateBlockedUntrusted ||
-			live.BodyState == BodyStateBlockedUnapproved ||
-			live.BodyState == BodyStateBlockedScopeUnresolved {
-			return failJobIfActiveTx(tx, job, "read_not_allowed")
-		}
-		if live.WorkspaceResolutionKind == WorkspaceResolutionUnavailable || live.WorkspaceResolutionKind == WorkspaceResolutionAmbiguous {
-			return failJobIfActiveTx(tx, job, "scope_unresolved")
 		}
 
 		liveMeta := decodeSessionMetadata(live.MetadataJSON)
