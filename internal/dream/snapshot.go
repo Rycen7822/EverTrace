@@ -633,15 +633,12 @@ func repoIsPurged(conn *sqlite3.Conn, repoKey string) (bool, error) {
 }
 
 func parseSucceededAtUS(job store.Job) *int64 {
-	if job.TerminalJSON != nil && *job.TerminalJSON != "" {
-		var term JobTerminalAudit
-		if json.Unmarshal([]byte(*job.TerminalJSON), &term) == nil && term.ResultRef != nil {
-			prefix := job.TargetRevision + ":"
-			if rest, ok := strings.CutPrefix(*term.ResultRef, prefix); ok {
-				if tsStr, _, ok := strings.Cut(rest, ":"); ok {
-					if ts, err := strconv.ParseInt(tsStr, 10, 64); err == nil {
-						return &ts
-					}
+	if term, ok := store.DecodeTerminalAudit(job.TerminalJSON); ok && term.ResultRef != nil {
+		prefix := job.TargetRevision + ":"
+		if rest, ok := strings.CutPrefix(*term.ResultRef, prefix); ok {
+			if tsStr, _, ok := strings.Cut(rest, ":"); ok {
+				if ts, err := strconv.ParseInt(tsStr, 10, 64); err == nil {
+					return &ts
 				}
 			}
 		}

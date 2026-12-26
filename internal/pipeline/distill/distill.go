@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,8 +18,10 @@ import (
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/pipeline/extract"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 	"evertrace/internal/textguard"
+	"github.com/ncruces/go-sqlite3"
 )
 
 const (
@@ -55,12 +58,6 @@ var (
 	// ErrInvalidInput signals a non-retryable schema, validation, or configuration error.
 	ErrInvalidInput = extract.ErrInvalidInput
 )
-
-type jobTerminalAudit struct {
-	Outcome   string  `json:"outcome"`
-	Reason    string  `json:"reason"`
-	ResultRef *string `json:"result_ref,omitempty"`
-}
 
 // RepoDigestEntry pairs a distillation-eligible digest with its parent episode,
 // monotonic store sequence, failure-only classification, and lexical feature set.
@@ -209,7 +206,8 @@ func ProcedureFeatures(draft model.ProcedureDraft) map[string]struct{} {
 // CollectRepoDigests groups all distillation-signal digests by repository,
 // strictly using extract.DigestHasDistillationSignal (Commit 24281f95 decoupling!).
 func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntry, error) {
-	epStmt, _, err := r.Conn().Prepare(`
+	var episodes []model.WorkEpisode
+	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT e.payload_json
 		FROM work_episodes e
 		WHERE e.is_current = 1
@@ -233,29 +231,22 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 		        AND (r.user_disabled = 1 OR r.trust_revoked = 1)
 		    )
 		  ))
-	`)
-	if err != nil {
-		return nil, err
-	}
-	var episodes []model.WorkEpisode
-	for epStmt.Step() {
+	`, func(stmt *sqlite3.Stmt) error {
 		var ep model.WorkEpisode
-		if err := json.Unmarshal([]byte(epStmt.ColumnText(0)), &ep); err != nil {
-			continue
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &ep) == nil {
+			episodes = append(episodes, ep)
 		}
-		episodes = append(episodes, ep)
-	}
-	if err := epStmt.Err(); err != nil {
-		epStmt.Close()
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	epStmt.Close()
 
 	type digestWithSeq struct {
 		digest model.SemanticDigest
 		seq    uint64
 	}
-	digStmt, _, err := r.Conn().Prepare(`
+	digests := make(map[model.SemanticDigestID]digestWithSeq)
+	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT d.updated_seq, d.payload_json
 		FROM semantic_digests d
 		WHERE d.repository_id IS NULL
@@ -267,24 +258,16 @@ func CollectRepoDigests(r store.Reader) (map[model.RepositoryID][]RepoDigestEntr
 		         AND (r.user_disabled = 1 OR r.trust_revoked = 1)
 		     )
 		   )
-	`)
-	if err != nil {
-		return nil, err
-	}
-	digests := make(map[model.SemanticDigestID]digestWithSeq)
-	for digStmt.Step() {
-		seq := uint64(max(digStmt.ColumnInt64(0), 0))
+	`, func(stmt *sqlite3.Stmt) error {
+		seq := uint64(max(stmt.ColumnInt64(0), 0))
 		var d model.SemanticDigest
-		if err := json.Unmarshal([]byte(digStmt.ColumnText(1)), &d); err != nil {
-			continue
+		if json.Unmarshal([]byte(stmt.ColumnText(1)), &d) == nil {
+			digests[d.SemanticDigestID] = digestWithSeq{digest: d, seq: seq}
 		}
-		digests[d.SemanticDigestID] = digestWithSeq{digest: d, seq: seq}
-	}
-	if err := digStmt.Err(); err != nil {
-		digStmt.Close()
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	digStmt.Close()
 
 	repoBlockedCache := make(map[model.RepositoryID]bool)
 	byRepo := make(map[model.RepositoryID][]RepoDigestEntry)
@@ -363,7 +346,12 @@ func CollectExistingProcedures(
 	out := make([]ExistingProcedureEntry, 0)
 
 	// 1. Current repository procedures.
-	procStmt, _, err := r.Conn().Prepare(`
+	type procRow struct {
+		pubState string
+		rev      model.ProcedureRevision
+	}
+	var procs []procRow
+	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT p.publication_state, p.payload_json
 		FROM procedures p
 		WHERE p.is_current = 1
@@ -376,32 +364,20 @@ func CollectExistingProcedures(
 		  )
 		  AND NOT EXISTS (SELECT 1 FROM object_deletions od WHERE od.target_kind = 'procedure' AND od.target_id = p.procedure_id)
 		ORDER BY p.procedure_id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	procStmt.BindText(1, repoID.String())
-	type procRow struct {
-		pubState string
-		rev      model.ProcedureRevision
-	}
-	var procs []procRow
-	for procStmt.Step() {
-		pubState := procStmt.ColumnText(0)
+	`, func(stmt *sqlite3.Stmt) error {
+		pubState := stmt.ColumnText(0)
 		var rev model.ProcedureRevision
-		if err := json.Unmarshal([]byte(procStmt.ColumnText(1)), &rev); err != nil {
-			continue
+		if json.Unmarshal([]byte(stmt.ColumnText(1)), &rev) != nil {
+			return nil
 		}
 		if rID, ok := extract.ProcedureScopeRepo(rev.Draft.Scope); !ok || rID != repoID {
-			continue
+			return nil
 		}
 		procs = append(procs, procRow{pubState: pubState, rev: rev})
-	}
-	if err := procStmt.Err(); err != nil {
-		procStmt.Close()
+		return nil
+	}, repoID.String()); err != nil {
 		return nil, err
 	}
-	procStmt.Close()
 
 	for i := range procs {
 		pr := procs[i]
@@ -435,7 +411,8 @@ func CollectExistingProcedures(
 	}
 
 	// 2. Open/deferred procedure proposals in repoID.
-	propStmt, _, err := r.Conn().Prepare(`
+	var props []model.RevisionProposal
+	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT p.payload_json
 		FROM proposals p
 		WHERE p.is_current = 1
@@ -455,31 +432,23 @@ func CollectExistingProcedures(
 		    WHERE od.target_kind = p.target_kind AND od.target_id = p.target_id
 		  ))
 		ORDER BY p.proposal_id ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	propStmt.BindText(1, repoID.String())
-	var props []model.RevisionProposal
-	for propStmt.Step() {
+	`, func(stmt *sqlite3.Stmt) error {
 		var prop model.RevisionProposal
-		if err := json.Unmarshal([]byte(propStmt.ColumnText(0)), &prop); err != nil {
-			continue
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &prop) != nil {
+			return nil
 		}
 		if prop.Payload.Kind != model.ProposalTargetProcedure || prop.Payload.Procedure == nil || prop.Payload.Procedure.Draft == nil {
-			continue
+			return nil
 		}
 		draft := *prop.Payload.Procedure.Draft
 		if rID, ok := extract.ProcedureScopeRepo(draft.Scope); !ok || rID != repoID {
-			continue
+			return nil
 		}
 		props = append(props, prop)
-	}
-	if err := propStmt.Err(); err != nil {
-		propStmt.Close()
+		return nil
+	}, repoID.String()); err != nil {
 		return nil, err
 	}
-	propStmt.Close()
 
 	for i := range props {
 		prop := props[i]
@@ -631,23 +600,13 @@ func loadProcedureUsageFeedback(
 
 // JobBudget constructs the durable job budget for procedure_distillation_v1.
 func JobBudget(cfg config.LlmConfig, maxWallTime time.Duration) (llm.JobBudget, error) {
-	maxWallMs, err := extract.CappedWallTimeMs(cfg, maxWallTime)
+	budget, err := llm.BuildLLMJobBudget(
+		cfg, maxWallTime, MaxBatchDigests, MaxJobBytes, MaxInputTokens, MaxOutputTokens, MaxCalls,
+	)
 	if err != nil {
-		return llm.JobBudget{}, err
+		return llm.JobBudget{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	maxItems := uint32(MaxBatchDigests)
-	maxBytes := MaxJobBytes
-	maxIn := clampU64(cfg.DailyInputTokenBudget, 1, MaxInputTokens)
-	maxOut := clampU64(cfg.DailyOutputTokenBudget, 1, MaxOutputTokens)
-	maxCalls := MaxCalls
-	return llm.JobBudget{
-		MaxItems:        &maxItems,
-		MaxBytes:        &maxBytes,
-		MaxInputTokens:  &maxIn,
-		MaxOutputTokens: &maxOut,
-		MaxCalls:        &maxCalls,
-		MaxWallTimeMs:   maxWallMs,
-	}, nil
+	return budget, nil
 }
 
 // IdempotencyKey builds the canonical procedure_distillation_v1 idempotency key.
@@ -656,22 +615,14 @@ func IdempotencyKey(repoID model.RepositoryID, watermark uint64) string {
 }
 
 func repoLastSucceededWatermark(r store.Reader, repoKey string, cfgHash [32]byte) (uint64, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	v, err := sqliteutil.QuerySingleInt64(r.Conn(), `
 		SELECT COALESCE(MAX(target_watermark), 0)
 		FROM jobs
 		WHERE kind = ? AND config_hash = ? AND target_revision = ? AND state = 'succeeded'
-	`)
+	`, Kind, cfgHash[:], repoKey)
 	if err != nil {
 		return 0, err
 	}
-	defer stmt.Close()
-	stmt.BindText(1, Kind)
-	stmt.BindBlob(2, cfgHash[:])
-	stmt.BindText(3, repoKey)
-	if !stmt.Step() {
-		return 0, stmt.Err()
-	}
-	v := stmt.ColumnInt64(0)
 	if v < 0 {
 		return 0, nil
 	}
@@ -679,37 +630,23 @@ func repoLastSucceededWatermark(r store.Reader, repoKey string, cfgHash [32]byte
 }
 
 func repoHasActiveJob(r store.Reader, repoKey string, cfgHash [32]byte) (bool, error) {
-	stmt, _, err := r.Conn().Prepare(`
-		SELECT 1 FROM jobs
-		WHERE kind = ? AND config_hash = ? AND target_revision = ? AND state IN ('queued', 'leased')
-		LIMIT 1
-	`)
-	if err != nil {
-		return false, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, Kind)
-	stmt.BindBlob(2, cfgHash[:])
-	stmt.BindText(3, repoKey)
-	if stmt.Step() {
-		return true, nil
-	}
-	return false, stmt.Err()
+	n, err := sqliteutil.QuerySingleInt64(r.Conn(), `
+		SELECT EXISTS (
+			SELECT 1 FROM jobs
+			WHERE kind = ? AND config_hash = ? AND target_revision = ? AND state IN ('queued', 'leased')
+		)
+	`, Kind, cfgHash[:], repoKey)
+	return n != 0, err
 }
 
 func loadCoveredDistillKeys(r store.Reader, cfgHash [32]byte) (map[string]struct{}, error) {
-	stmt, _, err := r.Conn().Prepare(`SELECT idempotency_key FROM jobs WHERE kind = ? AND config_hash = ?`)
-	if err != nil {
-		return nil, err
-	}
-	defer stmt.Close()
-	stmt.BindText(1, Kind)
-	stmt.BindBlob(2, cfgHash[:])
 	out := make(map[string]struct{})
-	for stmt.Step() {
-		out[stmt.ColumnText(0)] = struct{}{}
-	}
-	return out, stmt.Err()
+	err := sqliteutil.ForEach(r.Conn(), `SELECT idempotency_key FROM jobs WHERE kind = ? AND config_hash = ?`,
+		func(stmt *sqlite3.Stmt) error {
+			out[stmt.ColumnText(0)] = struct{}{}
+			return nil
+		}, Kind, cfgHash[:])
+	return out, err
 }
 
 // PlanJobsTx plans up to limit procedure_distillation_v1 jobs enforcing:
@@ -939,7 +876,7 @@ func collectSourceRefs(groups ...[]RepoDigestEntry) []string {
 			}
 		}
 	}
-	return sortedKeys(set)
+	return slices.Sorted(maps.Keys(set))
 }
 
 func pushUniqueCapped(list *codec.NonNilSlice[string], value string, capN int) {
@@ -1416,7 +1353,7 @@ func CollectOpCandidateRefs(
 			}
 		}
 	}
-	return sortedKeys(refs)
+	return slices.Sorted(maps.Keys(refs))
 }
 
 // ApplyDistillationOps executes distillation ops enforcing multi-digest/non-failure Add gates,
@@ -1878,7 +1815,7 @@ func (s *Service) Execute(
 	checkAll := func(callCtx context.Context) error {
 		return extract.CheckAccess(callCtx, s.store, promptAccess, admit)
 	}
-	maxOut := resolveJobMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
+	maxOut := llm.BudgetMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
 
 	// Phase 4: Pre-HTTP direct SQLite gate + LLM DistillProcedures call (outside DB tx).
 	if err := checkAll(ctx); err != nil {
@@ -1931,7 +1868,7 @@ func (s *Service) Execute(
 		resultRef    string
 	)
 	if err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := liveJobLeaseMatches(tx, job)
+		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
 		}
@@ -1989,7 +1926,7 @@ func (s *Service) Execute(
 						candRefSet[r] = struct{}{}
 					}
 				}
-				candRefs := sortedKeys(candRefSet)
+				candRefs := slices.Sorted(maps.Keys(candRefSet))
 
 				if len(candRefs) > 0 && len(candRefs) <= MaxDomainRefs {
 					delAdmission, err := extract.LoadDeletionAdmission(tx, candRefs)
@@ -2053,7 +1990,7 @@ func (s *Service) commitTerminalJob(
 	resultRef string,
 ) error {
 	return s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := liveJobLeaseMatches(tx, job)
+		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
 		}
@@ -2151,42 +2088,9 @@ func wrapBaseConflict(err error) error {
 	return fmt.Errorf("%w: %w", ErrBaseConflict, err)
 }
 
-func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
-	live, err := tx.GetJob(job.JobID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return true, nil
-		}
-		return false, err
-	}
-	if live.State != "leased" {
-		return false, nil
-	}
-	if job.Attempt > 0 && live.Attempt != job.Attempt {
-		return false, nil
-	}
-	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
-		return false, nil
-	}
-	return true, nil
-}
-
 func upsertSucceededJob(tx *store.Tx, job store.Job, occurredAtUS int64, resultRef string) error {
-	termBytes, err := json.Marshal(jobTerminalAudit{
-		Outcome:   "succeeded",
-		Reason:    "completed",
-		ResultRef: &resultRef,
-	})
-	if err != nil {
-		return err
-	}
-	termStr := string(termBytes)
-	terminal := job
-	terminal.State = "succeeded"
-	terminal.LeaseUntilUS = nil
-	terminal.TerminalJSON = &termStr
+	terminal := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
 	terminal.OccurredAtUS = occurredAtUS
-	terminal.UpdatedSeq = 0
 	return tx.UpsertJob(terminal)
 }
 
@@ -2260,27 +2164,6 @@ func (s *Service) embedDistillationTexts(
 	return digestVecs, existingVecs, nil
 }
 
-func resolveJobMaxOutputTokens(budgetJSON string, fallback uint64) uint64 {
-	if budgetJSON == "" {
-		return fallback
-	}
-	var b llm.JobBudget
-	if err := json.Unmarshal([]byte(budgetJSON), &b); err == nil && b.MaxOutputTokens != nil && *b.MaxOutputTokens > 0 {
-		return *b.MaxOutputTokens
-	}
-	return fallback
-}
-
-func clampU64(v, lo, hi uint64) uint64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
 func sortedUniqueStrings(in []string) []string {
 	if len(in) == 0 {
 		return []string{}
@@ -2288,13 +2171,4 @@ func sortedUniqueStrings(in []string) []string {
 	out := slices.Clone(in)
 	slices.Sort(out)
 	return slices.Compact(out)
-}
-
-func sortedKeys(m map[string]struct{}) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
 }

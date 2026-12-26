@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"path/filepath"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/pipeline/segment"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 )
 
@@ -53,30 +55,14 @@ func SynthesisTrigger(ep model.WorkEpisode) (model.SemanticDigestTrigger, bool) 
 
 // SynthesisBudget builds the durable job budget for semantic_synthesis_v1.
 func SynthesisBudget(llmCfg config.LlmConfig, maxWallTime time.Duration) (llm.JobBudget, error) {
-	timeoutMs := satMulU64(llmCfg.Timeout.Seconds(), 1_000)
-	wallMs := uint64(math.MaxUint64)
-	if maxWallTime > 0 {
-		wallMs = uint64(maxWallTime / time.Millisecond)
+	budget, err := llm.BuildLLMJobBudget(
+		llmCfg, maxWallTime, 256, 512*1024,
+		SynthesisJobMaxInputTokens, SynthesisJobMaxOutputTokens, 1,
+	)
+	if err != nil {
+		return llm.JobBudget{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	dailyWallMs := satMulU64(llmCfg.DailyWallTimeBudget.Seconds(), 1_000)
-	maxWallTimeMs := min(timeoutMs, min(wallMs, dailyWallMs))
-	if maxWallTimeMs == 0 {
-		return llm.JobBudget{}, ErrInvalidInput
-	}
-
-	maxItems := uint32(256)
-	maxBytes := uint64(512 * 1024)
-	inTok := clampU64(llmCfg.DailyInputTokenBudget, 1, SynthesisJobMaxInputTokens)
-	outTok := clampU64(llmCfg.DailyOutputTokenBudget, 1, SynthesisJobMaxOutputTokens)
-	maxCalls := uint32(1)
-	return llm.JobBudget{
-		MaxItems:        &maxItems,
-		MaxBytes:        &maxBytes,
-		MaxInputTokens:  &inTok,
-		MaxOutputTokens: &outTok,
-		MaxCalls:        &maxCalls,
-		MaxWallTimeMs:   maxWallTimeMs,
-	}, nil
+	return budget, nil
 }
 
 // RetryNotBeforeUS computes retry backoff for a failed synthesis derivation run:
@@ -121,9 +107,19 @@ func CollectEpisode(
 		}, nil
 	}
 
-	records, err := loadEpisodeSourceRecords(r.Conn(), ep.SourceObservationRefs)
+	obsIDs := make([]string, len(ep.SourceObservationRefs))
+	for i, id := range ep.SourceObservationRefs {
+		obsIDs[i] = id.String()
+	}
+	lister, ok := r.(interface {
+		ListSourceRecordsByObsIDs([]string) ([]store.SourceRecord, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("%w: reader does not support ListSourceRecordsByObsIDs", ErrStore)
+	}
+	records, err := lister.ListSourceRecordsByObsIDs(obsIDs)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: load episode source_records: %v", ErrStore, err)
 	}
 	suppressed, err := segment.SuppressedObservationSet(r.Conn(), records)
 	if err != nil {
@@ -291,34 +287,28 @@ func PlanJobs(
 
 	err = st.WithReadTx(ctx, func(rx *store.ReadTx) error {
 		// Load existing covered synthesis jobs for this config hash.
-		jStmt, _, err := rx.Conn().Prepare(`
+		if err := sqliteutil.ForEach(rx.Conn(), `
 			SELECT idempotency_key, target_generation, config_hash
 			FROM jobs
 			WHERE kind = ?
-		`)
-		if err != nil {
-			return fmt.Errorf("%w: query synthesis jobs: %v", ErrStore, err)
-		}
-		jStmt.BindText(1, JobKind)
-		for jStmt.Step() {
-			cfgBlob := jStmt.ColumnRawBlob(2)
+		`, func(stmt *sqlite3.Stmt) error {
+			cfgBlob := stmt.ColumnRawBlob(2)
 			if len(cfgBlob) == 32 && slices.Equal(cfgBlob, effectiveConfigHash[:]) {
 				covered[coveredKey{
-					idem: jStmt.ColumnText(0),
-					gen:  jStmt.ColumnInt64(1),
+					idem: stmt.ColumnText(0),
+					gen:  stmt.ColumnInt64(1),
 				}] = struct{}{}
 			}
-		}
-		jErr := jStmt.Err()
-		jStmt.Close()
-		if jErr != nil {
-			return fmt.Errorf("%w: scan synthesis jobs: %v", ErrStore, jErr)
+			return nil
+		}, JobKind); err != nil {
+			return fmt.Errorf("%w: query synthesis jobs: %v", ErrStore, err)
 		}
 
 		// Load current episodes with pending semantic delta (semantic_watermark < source_watermark),
 		// excluding purged, disabled, or trust-revoked repositories (full controlling-repo +
 		// suppression closure verified below).
-		epStmt, _, err := rx.Conn().Prepare(`
+		var candidates []model.WorkEpisode
+		if err := sqliteutil.ForEach(rx.Conn(), `
 			SELECT e.payload_json
 			FROM work_episodes e
 			WHERE e.is_current = 1
@@ -333,29 +323,22 @@ func PlanJobs(
 			            AND (r.user_disabled = 1 OR r.trust_revoked = 1)
 			      )
 			  ))
-		`)
-		if err != nil {
-			return fmt.Errorf("%w: query pending episodes: %v", ErrStore, err)
-		}
-		var candidates []model.WorkEpisode
-		for epStmt.Step() {
+		`, func(stmt *sqlite3.Stmt) error {
 			var ep model.WorkEpisode
-			if json.Unmarshal([]byte(epStmt.ColumnText(0)), &ep) != nil {
-				continue
+			if json.Unmarshal([]byte(stmt.ColumnText(0)), &ep) != nil {
+				return nil
 			}
 			if _, ok := SynthesisTrigger(ep); !ok {
-				continue
+				return nil
 			}
 			idem := synthesisIdempotencyKey(ep)
 			if _, seen := covered[coveredKey{idem: idem, gen: int64(ep.RevisionGeneration)}]; seen {
-				continue
+				return nil
 			}
 			candidates = append(candidates, ep)
-		}
-		epErr := epStmt.Err()
-		epStmt.Close()
-		if epErr != nil {
-			return fmt.Errorf("%w: scan pending episodes: %v", ErrStore, epErr)
+			return nil
+		}); err != nil {
+			return fmt.Errorf("%w: query pending episodes: %v", ErrStore, err)
 		}
 		for _, ep := range candidates {
 			blocked, err := episodeAccessBlockedInDB(rx.Conn(), ep)
@@ -450,7 +433,12 @@ func RetryFailedJobs(
 	}
 	expectedBudgetStr := string(expectedBudgetBytes)
 
-	stmt, _, err := r.Conn().Prepare(`
+	type retryCandidate struct {
+		job store.Job
+		ep  model.WorkEpisode
+	}
+	var candidates []retryCandidate
+	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT j.job_id, j.idempotency_key, j.kind, j.target_revision, j.target_watermark, j.target_generation,
 		       j.algorithm_revision, j.model_id, j.priority, j.state, j.attempt, j.lease_until_us, j.backoff_until_us,
 		       j.config_hash, j.budget_json, j.terminal_json, j.occurred_at_us, j.updated_seq,
@@ -469,19 +457,8 @@ func RetryFailedJobs(
 		            AND (r.user_disabled = 1 OR r.trust_revoked = 1)
 		      )
 		  ))
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("%w: query failed synthesis jobs: %v", ErrStore, err)
-	}
-	stmt.BindText(1, JobKind)
-
-	type retryCandidate struct {
-		job store.Job
-		ep  model.WorkEpisode
-	}
-	var candidates []retryCandidate
-	for stmt.Step() {
-		job := scanJobFromStmt(stmt)
+	`, func(stmt *sqlite3.Stmt) error {
+		job := store.ScanJob(stmt)
 		epJSON := stmt.ColumnText(18)
 
 		if job.ConfigHash != effectiveConfigHash ||
@@ -489,14 +466,11 @@ func RetryFailedJobs(
 			job.ModelID == nil || *job.ModelID != cfg.Model ||
 			!strings.HasPrefix(job.IdempotencyKey, JobKind+":") ||
 			job.BudgetJSON != expectedBudgetStr {
-			continue
+			return nil
 		}
 		var reason string
-		if job.TerminalJSON != nil {
-			var audit segment.JobTerminalAudit
-			if json.Unmarshal([]byte(*job.TerminalJSON), &audit) == nil {
-				reason = audit.Reason
-			}
+		if audit, ok := store.DecodeTerminalAudit(job.TerminalJSON); ok {
+			reason = audit.Reason
 		}
 		transientOK := (reason == "source_unavailable" || reason == "budget_exhausted") &&
 			job.Attempt < MaxTransientRetryAttempts &&
@@ -505,28 +479,26 @@ func RetryFailedJobs(
 			job.Attempt <= MaxSchemaRetryAttempts &&
 			(job.BackoffUntilUS == nil || *job.BackoffUntilUS <= nowUS)
 		if !transientOK && !schemaOK {
-			continue
+			return nil
 		}
 
 		var ep model.WorkEpisode
 		if json.Unmarshal([]byte(epJSON), &ep) != nil {
-			continue
+			return nil
 		}
 		if len(ep.SourceObservationRefs) == 0 {
-			continue
+			return nil
 		}
 		if _, ok := SynthesisTrigger(ep); !ok {
-			continue
+			return nil
 		}
 		if job.TargetWatermark != int64(ep.SourceWatermark) || job.TargetGeneration != int64(ep.RevisionGeneration) {
-			continue
+			return nil
 		}
 		candidates = append(candidates, retryCandidate{job: job, ep: ep})
-	}
-	stmtErr := stmt.Err()
-	stmt.Close()
-	if stmtErr != nil {
-		return nil, fmt.Errorf("%w: scan failed synthesis jobs: %v", ErrStore, stmtErr)
+		return nil
+	}, JobKind); err != nil {
+		return nil, fmt.Errorf("%w: query failed synthesis jobs: %v", ErrStore, err)
 	}
 
 	var retries []store.Job
@@ -677,8 +649,8 @@ func ExecuteJob(
 			return fmt.Errorf("%w: %v", ErrStore, err)
 		}
 		dailyUsage = llm.UsageFromDerivationQuota(persisted)
-		if fl, ok := ledger.(*llm.FileQuotaLedger); ok && fl != nil {
-			dailyUsage = llm.AddUsage(dailyUsage, fl.InteractiveUsage(nowUS))
+		if ledger != nil {
+			dailyUsage = llm.AddUsage(dailyUsage, ledger.InteractiveUsage(nowUS))
 		}
 		episodeSuccesses, err = countEpisodeSucceededRuns(rx.Conn(), ep.EpisodeID.String())
 		return err
@@ -696,10 +668,10 @@ func ExecuteJob(
 	// Empty trajectory -> terminal failed/unsupported without LLM calls.
 	if prepared == nil || len(prepared.Entries) == 0 || len(prepared.SelectedDirectRefs) == 0 {
 		ref := job.TargetRevision
-		term := makeTerminalJob(job, "failed", "failed", "unsupported", &ref, nil)
+		term := store.MakeTerminalJob(job, "failed", "failed", "unsupported", &ref, nil)
 		var leaseLost bool
 		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-			ok, err := liveJobLeaseMatches(tx, job)
+			ok, err := tx.JobLeaseMatches(job, true)
 			if err != nil {
 				return err
 			}
@@ -729,10 +701,10 @@ func ExecuteJob(
 	// Idempotent no-delta when identical fingerprint already succeeded.
 	if alreadySucceeded {
 		ref := job.TargetRevision
-		term := makeTerminalJob(job, "succeeded", "succeeded", "completed", &ref, nil)
+		term := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &ref, nil)
 		var leaseLost bool
 		if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-			ok, err := liveJobLeaseMatches(tx, job)
+			ok, err := tx.JobLeaseMatches(job, true)
 			if err != nil {
 				return err
 			}
@@ -963,7 +935,7 @@ func ExecuteJob(
 	)
 
 	err = st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := liveJobLeaseMatches(tx, job)
+		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
 		}
@@ -1030,7 +1002,7 @@ func ExecuteJob(
 		}
 
 		digRef := digest.SemanticDigestID.String()
-		terminalJob = makeTerminalJob(job, "succeeded", "succeeded", "completed", &digRef, nil)
+		terminalJob = store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &digRef, nil)
 		terminalJob.UpdatedSeq = tx.Seq()
 		if err := tx.UpsertJob(terminalJob); err != nil {
 			return err
@@ -1119,7 +1091,7 @@ func commitTrivialMicroEpisode(
 	}
 
 	digRef := digest.SemanticDigestID.String()
-	termJob := makeTerminalJob(job, "succeeded", "succeeded", "completed", &digRef, nil)
+	termJob := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &digRef, nil)
 
 	// Note: intentionally omits derivation_runs row for 0-LLM deterministic micro-episodes
 	// so ReadSQLiteDailyLLMUsage consumes literally 0 calls and 0 tokens while the
@@ -1127,7 +1099,7 @@ func commitTrivialMicroEpisode(
 	// the DeterministicOnly digest & fingerprint idempotently.
 	var conflictOnCommit bool
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := liveJobLeaseMatches(tx, job)
+		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
 		}
@@ -1212,11 +1184,11 @@ func auditProviderErrorDirect(
 	}
 	backoff := RetryNotBeforeUS(status, run.CreatedAtUS, run.QuotaUsage.WallTimeUS, uint32(max(job.Attempt, 1)))
 	runRef := run.DerivationRunID.String()
-	termJob := makeTerminalJob(job, "failed", "failed", reason, &runRef, backoff)
+	termJob := store.MakeTerminalJob(job, "failed", "failed", reason, &runRef, backoff)
 
 	var leaseLost bool
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := liveJobLeaseMatches(tx, job)
+		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
 		}
@@ -1492,20 +1464,12 @@ func persistEpisodeSuccessorTx(
 	}
 	// Preserve started_at_us / ended_at_us from predecessor row if available.
 	var startedAt, endedAt *int64
-	if stmt, _, prepErr := tx.Conn().Prepare(`SELECT started_at_us, ended_at_us FROM work_episodes WHERE revision_id = ?`); prepErr == nil {
-		stmt.BindText(1, prev.RevisionID.String())
-		if stmt.Step() {
-			if stmt.ColumnType(0) != sqlite3.NULL {
-				v := stmt.ColumnInt64(0)
-				startedAt = &v
-			}
-			if stmt.ColumnType(1) != sqlite3.NULL {
-				v := stmt.ColumnInt64(1)
-				endedAt = &v
-			}
-		}
-		stmt.Close()
-	}
+	_, _ = sqliteutil.QueryOne(tx.Conn(), `SELECT started_at_us, ended_at_us FROM work_episodes WHERE revision_id = ?`,
+		func(stmt *sqlite3.Stmt) (struct{}, error) {
+			startedAt = sqliteutil.ScanNullInt64(stmt, 0)
+			endedAt = sqliteutil.ScanNullInt64(stmt, 1)
+			return struct{}{}, nil
+		}, prev.RevisionID.String())
 
 	if err := tx.UpsertWorkEpisode(store.WorkEpisode{
 		RevisionID:        succ.RevisionID.String(),
@@ -1570,7 +1534,7 @@ func persistEpisodeSuccessorTx(
 }
 
 func findPredecessorEpisodeSearchDocIDs(r store.Reader, prevRevID, episodeID, succRevID string) ([]string, error) {
-	stmt, _, err := r.Conn().Prepare(`
+	ids, err := sqliteutil.QueryAll(r.Conn(), `
 		SELECT doc_id
 		FROM search_docs
 		WHERE (doc_id = ?
@@ -1579,22 +1543,11 @@ func findPredecessorEpisodeSearchDocIDs(r store.Reader, prevRevID, episodeID, su
 		  AND doc_id <> ?
 		  AND (candidate_id IS NULL OR candidate_id <> ?)
 		ORDER BY doc_id ASC
-	`)
+	`, func(stmt *sqlite3.Stmt) (string, error) {
+		return stmt.ColumnText(0), nil
+	}, prevRevID, prevRevID, episodeID, succRevID, succRevID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: prepare episode search_docs lookup: %v", ErrStore, err)
-	}
-	defer stmt.Close()
-	stmt.BindText(1, prevRevID)
-	stmt.BindText(2, prevRevID)
-	stmt.BindText(3, episodeID)
-	stmt.BindText(4, succRevID)
-	stmt.BindText(5, succRevID)
-	var ids []string
-	for stmt.Step() {
-		ids = append(ids, stmt.ColumnText(0))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, fmt.Errorf("%w: scan episode search_docs lookup: %v", ErrStore, err)
+		return nil, fmt.Errorf("%w: query episode search_docs lookup: %v", ErrStore, err)
 	}
 	return ids, nil
 }
@@ -1749,7 +1702,7 @@ func episodeAccessBlockedInDB(conn *sqlite3.Conn, ep model.WorkEpisode) (bool, e
 	}
 
 	sessionRevoked, err := collectSessionsScope(
-		conn, sortedSetKeys(sessionSet), sortedSetKeys(sourceInstSet), repoSet, wtSet,
+		conn, slices.Sorted(maps.Keys(sessionSet)), slices.Sorted(maps.Keys(sourceInstSet)), repoSet, wtSet,
 	)
 	if err != nil {
 		return true, err
@@ -1759,16 +1712,16 @@ func episodeAccessBlockedInDB(conn *sqlite3.Conn, ep model.WorkEpisode) (bool, e
 	}
 
 	if err := collectTaskClosureScope(
-		conn, epIDStr, sortedSetKeys(taskSet), sortedSetKeys(wsSet), repoSet, wtSet,
+		conn, epIDStr, slices.Sorted(maps.Keys(taskSet)), slices.Sorted(maps.Keys(wsSet)), repoSet, wtSet,
 	); err != nil {
 		return true, err
 	}
 
-	if err := resolveWorktreesRepos(conn, sortedSetKeys(wtSet), repoSet); err != nil {
+	if err := resolveWorktreesRepos(conn, slices.Sorted(maps.Keys(wtSet)), repoSet); err != nil {
 		return true, err
 	}
 
-	repoBlocked, err := anyRepositoryBlockedInDB(conn, sortedSetKeys(repoSet))
+	repoBlocked, err := anyRepositoryBlockedInDB(conn, slices.Sorted(maps.Keys(repoSet)))
 	if err != nil {
 		return true, err
 	}
@@ -1836,7 +1789,7 @@ func collectSourceRecordScope(
 			SELECT source_receipt_id, source_instance_id, source_session_ref,
 			       repository_id, worktree_id, task_id, suppression_ref_hash
 			FROM source_records
-			WHERE source_observation_id IN (` + sqlPlaceholders(len(chunk)) + `)
+			WHERE source_observation_id IN (` + sqliteutil.Placeholders(len(chunk)) + `)
 		`)
 		if err != nil {
 			return fmt.Errorf("%w: prepare source_records scope: %v", ErrStore, err)
@@ -1860,10 +1813,10 @@ func collectSourceRecordScope(
 		}
 	}
 
-	refs := sortedSetKeys(obsRefSet)
+	refs := slices.Sorted(maps.Keys(obsRefSet))
 	for start := 0; start < len(refs); start += AdmissionChunkSize {
 		chunk := refs[start:min(start+AdmissionChunkSize, len(refs))]
-		ph := sqlPlaceholders(len(chunk))
+		ph := sqliteutil.Placeholders(len(chunk))
 		stmt, _, err := conn.Prepare(`
 			SELECT DISTINCT suppression_ref_hash
 			FROM search_docs
@@ -1900,7 +1853,7 @@ func collectSessionsScope(
 	querySessions := func(col string, vals []string) (bool, error) {
 		for start := 0; start < len(vals); start += AdmissionChunkSize {
 			chunk := vals[start:min(start+AdmissionChunkSize, len(vals))]
-			ph := sqlPlaceholders(len(chunk))
+			ph := sqliteutil.Placeholders(len(chunk))
 			stmt, _, err := conn.Prepare(`
 				SELECT resolved_repository_id, resolved_worktree_id,
 				       prospective_repository_id, prospective_worktree_id,
@@ -1965,7 +1918,7 @@ func collectTaskClosureScope(
 ) error {
 	for start := 0; start < len(taskIDs); start += AdmissionChunkSize {
 		chunk := taskIDs[start:min(start+AdmissionChunkSize, len(taskIDs))]
-		ph := sqlPlaceholders(len(chunk))
+		ph := sqliteutil.Placeholders(len(chunk))
 
 		stmt, _, err := conn.Prepare(`
 			SELECT repository_id, worktree_id FROM workstreams WHERE task_id IN (` + ph + `)
@@ -2031,7 +1984,7 @@ func collectTaskClosureScope(
 
 	for start := 0; start < len(wsIDs); start += AdmissionChunkSize {
 		chunk := wsIDs[start:min(start+AdmissionChunkSize, len(wsIDs))]
-		ph := sqlPlaceholders(len(chunk))
+		ph := sqliteutil.Placeholders(len(chunk))
 		stmt, _, err := conn.Prepare(`
 			SELECT repository_id, worktree_id, payload_json
 			FROM workstreams
@@ -2143,7 +2096,7 @@ func resolveWorktreesRepos(conn *sqlite3.Conn, wtIDs []string, repoSet map[strin
 		stmt, _, err := conn.Prepare(`
 			SELECT DISTINCT repository_id
 			FROM worktrees
-			WHERE worktree_id IN (` + sqlPlaceholders(len(chunk)) + `)
+			WHERE worktree_id IN (` + sqliteutil.Placeholders(len(chunk)) + `)
 		`)
 		if err != nil {
 			return fmt.Errorf("%w: prepare worktrees repo lookup: %v", ErrStore, err)
@@ -2166,7 +2119,7 @@ func resolveWorktreesRepos(conn *sqlite3.Conn, wtIDs []string, repoSet map[strin
 func anyRepositoryBlockedInDB(conn *sqlite3.Conn, repoIDs []string) (bool, error) {
 	for start := 0; start < len(repoIDs); start += AdmissionChunkSize {
 		chunk := repoIDs[start:min(start+AdmissionChunkSize, len(repoIDs))]
-		ph := sqlPlaceholders(len(chunk))
+		ph := sqliteutil.Placeholders(len(chunk))
 
 		pStmt, _, err := conn.Prepare(`
 			SELECT 1 FROM scope_purges WHERE repository_id IN (` + ph + `) LIMIT 1
@@ -2229,11 +2182,11 @@ func anyObservationOrEpisodeSuppressedInDB(
 	addNonEmpty(obsAndEpSet, epIDStr)
 	addNonEmpty(obsAndEpSet, revIDStr)
 
-	allSuppKeys := sortedSetKeys(allSuppSet)
+	allSuppKeys := slices.Sorted(maps.Keys(allSuppSet))
 	for start := 0; start < len(allSuppKeys); start += AdmissionChunkSize {
 		chunk := allSuppKeys[start:min(start+AdmissionChunkSize, len(allSuppKeys))]
 		stmt, _, err := conn.Prepare(`
-			SELECT 1 FROM suppression_hashes WHERE ref_hash IN (` + sqlPlaceholders(len(chunk)) + `) LIMIT 1
+			SELECT 1 FROM suppression_hashes WHERE ref_hash IN (` + sqliteutil.Placeholders(len(chunk)) + `) LIMIT 1
 		`)
 		if err != nil {
 			return true, fmt.Errorf("%w: prepare suppression_hashes ref check: %v", ErrStore, err)
@@ -2252,11 +2205,11 @@ func anyObservationOrEpisodeSuppressedInDB(
 		}
 	}
 
-	obsAndEpKeys := sortedSetKeys(obsAndEpSet)
+	obsAndEpKeys := slices.Sorted(maps.Keys(obsAndEpSet))
 	for start := 0; start < len(obsAndEpKeys); start += AdmissionChunkSize {
 		chunk := obsAndEpKeys[start:min(start+AdmissionChunkSize, len(obsAndEpKeys))]
 		stmt, _, err := conn.Prepare(`
-			SELECT 1 FROM suppression_hashes WHERE target_id IN (` + sqlPlaceholders(len(chunk)) + `) LIMIT 1
+			SELECT 1 FROM suppression_hashes WHERE target_id IN (` + sqliteutil.Placeholders(len(chunk)) + `) LIMIT 1
 		`)
 		if err != nil {
 			return true, fmt.Errorf("%w: prepare suppression_hashes target check: %v", ErrStore, err)
@@ -2348,97 +2301,55 @@ func addNullCol(stmt *sqlite3.Stmt, col int, dst map[string]struct{}) {
 
 // --- SQL Query Helpers ---
 
-func loadEpisodeSourceRecords(conn *sqlite3.Conn, obsRefs []model.SourceObservationID) ([]store.SourceRecord, error) {
-	ids := make([]string, len(obsRefs))
-	for i, id := range obsRefs {
-		ids[i] = id.String()
-	}
-	slices.Sort(ids)
-	ids = slices.Compact(ids)
-
-	out := make([]store.SourceRecord, 0, len(ids))
-	for i := 0; i < len(ids); i += AdmissionChunkSize {
-		end := min(i+AdmissionChunkSize, len(ids))
-		chunk := ids[i:end]
-		stmt, _, err := conn.Prepare(`
-			SELECT source_observation_id, source_receipt_id, source_instance_id, source_revision,
-			       source_record_identity, source_session_ref, source_kind, observation_role, archive_mode,
-			       source_sequence, source_sequence_origin, close_watermark, byte_start, byte_end,
-			       cas_ref, protected_length, original_length, event_time_us, recorded_at_us,
-			       repository_id, worktree_id, task_id,
-			       has_unsupported_class, has_lifecycle, is_weak_session_import,
-			       surface_text, surface_span_hash, suppression_ref_hash, surface_seq,
-			       updated_seq, receipt_json, observation_json, surface_json
-			FROM source_records
-			WHERE source_observation_id IN (` + sqlPlaceholders(len(chunk)) + `)
-		`)
-		if err != nil {
-			return nil, fmt.Errorf("%w: prepare episode source_records: %v", ErrStore, err)
-		}
-		for j, id := range chunk {
-			stmt.BindText(j+1, id)
-		}
-		for stmt.Step() {
-			out = append(out, segment.ScanSourceRecordRow(stmt))
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, fmt.Errorf("%w: scan episode source_records: %v", ErrStore, stepErr)
-		}
-	}
-	return out, nil
-}
-
 func loadEpisodeByRevision(conn *sqlite3.Conn, revID string) (model.WorkEpisode, bool, bool, error) {
-	stmt, _, err := conn.Prepare(`SELECT is_current, payload_json FROM work_episodes WHERE revision_id = ?`)
+	type res struct {
+		ep        model.WorkEpisode
+		isCurrent bool
+	}
+	r, err := sqliteutil.QueryOne(conn, `SELECT is_current, payload_json FROM work_episodes WHERE revision_id = ?`,
+		func(stmt *sqlite3.Stmt) (res, error) {
+			var ep model.WorkEpisode
+			if err := json.Unmarshal([]byte(stmt.ColumnText(1)), &ep); err != nil {
+				return res{}, fmt.Errorf("%w: decode episode payload: %v", ErrStore, err)
+			}
+			return res{ep: ep, isCurrent: sqliteutil.ScanBool(stmt, 0)}, nil
+		}, revID)
 	if err != nil {
+		if errors.Is(err, sqliteutil.ErrNotFound) {
+			return model.WorkEpisode{}, false, false, nil
+		}
+		if errors.Is(err, ErrStore) {
+			return model.WorkEpisode{}, false, false, err
+		}
 		return model.WorkEpisode{}, false, false, fmt.Errorf("%w: query episode revision: %v", ErrStore, err)
 	}
-	defer stmt.Close()
-	stmt.BindText(1, revID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return model.WorkEpisode{}, false, false, fmt.Errorf("%w: scan episode revision: %v", ErrStore, err)
-		}
-		return model.WorkEpisode{}, false, false, nil
-	}
-	isCurrent := stmt.ColumnInt64(0) != 0
-	var ep model.WorkEpisode
-	if err := json.Unmarshal([]byte(stmt.ColumnText(1)), &ep); err != nil {
-		return model.WorkEpisode{}, false, false, fmt.Errorf("%w: decode episode payload: %v", ErrStore, err)
-	}
-	return ep, true, isCurrent, nil
+	return r.ep, true, r.isCurrent, nil
 }
 
 func loadSemanticDigestByID(conn *sqlite3.Conn, digestID string) *model.SemanticDigest {
-	stmt, _, err := conn.Prepare(`SELECT payload_json FROM semantic_digests WHERE semantic_digest_id = ?`)
+	d, err := sqliteutil.QueryOne(conn, `SELECT payload_json FROM semantic_digests WHERE semantic_digest_id = ?`,
+		func(stmt *sqlite3.Stmt) (model.SemanticDigest, error) {
+			var dig model.SemanticDigest
+			if err := json.Unmarshal([]byte(stmt.ColumnText(0)), &dig); err != nil {
+				return dig, err
+			}
+			return dig, nil
+		}, digestID)
 	if err != nil {
-		return nil
-	}
-	defer stmt.Close()
-	stmt.BindText(1, digestID)
-	if !stmt.Step() {
-		return nil
-	}
-	var d model.SemanticDigest
-	if json.Unmarshal([]byte(stmt.ColumnText(0)), &d) != nil {
 		return nil
 	}
 	return &d
 }
 
 func loadRepositoryDisplayName(conn *sqlite3.Conn, repoID string) *string {
-	stmt, _, err := conn.Prepare(`SELECT current_path FROM repositories WHERE repository_id = ?`)
+	rawPath, err := sqliteutil.QueryOne(conn, `SELECT current_path FROM repositories WHERE repository_id = ?`,
+		func(stmt *sqlite3.Stmt) (string, error) {
+			return stmt.ColumnText(0), nil
+		}, repoID)
 	if err != nil {
 		return nil
 	}
-	defer stmt.Close()
-	stmt.BindText(1, repoID)
-	if !stmt.Step() {
-		return nil
-	}
-	rawPath := strings.TrimRight(stmt.ColumnText(0), `/\`)
+	rawPath = strings.TrimRight(rawPath, `/\`)
 	if rawPath == "" {
 		return nil
 	}
@@ -2451,58 +2362,48 @@ func loadRepositoryDisplayName(conn *sqlite3.Conn, repoID string) *string {
 }
 
 func hasSucceededRunOrDigest(conn *sqlite3.Conn, episodeID string, toWatermark uint64, fingerprint [32]byte) (bool, error) {
-	rStmt, _, err := conn.Prepare(`
-		SELECT 1 FROM derivation_runs
-		WHERE status = 'succeeded' AND fingerprint = ?
-		LIMIT 1
-	`)
+	found, err := sqliteutil.QuerySingleInt64(conn, `
+		SELECT EXISTS (
+			SELECT 1 FROM derivation_runs
+			WHERE status = 'succeeded' AND fingerprint = ?
+		)
+	`, fingerprint[:])
 	if err != nil {
 		return false, fmt.Errorf("%w: query derivation_runs fingerprint: %v", ErrStore, err)
 	}
-	rStmt.BindBlob(1, fingerprint[:])
-	found := rStmt.Step()
-	rErr := rStmt.Err()
-	rStmt.Close()
-	if rErr != nil {
-		return false, fmt.Errorf("%w: scan derivation_runs fingerprint: %v", ErrStore, rErr)
-	}
-	if found {
+	if found != 0 {
 		return true, nil
 	}
 
-	dStmt, _, err := conn.Prepare(`
+	matched := false
+	err = sqliteutil.ForEach(conn, `
 		SELECT payload_json FROM semantic_digests
 		WHERE episode_id = ? AND to_watermark = ? AND status IN ('llm_enriched', 'deterministic_only')
-	`)
+	`, func(stmt *sqlite3.Stmt) error {
+		if matched {
+			return nil
+		}
+		var d model.SemanticDigest
+		if json.Unmarshal([]byte(stmt.ColumnText(0)), &d) == nil && d.JobFingerprint == fingerprint {
+			matched = true
+		}
+		return nil
+	}, episodeID, int64(toWatermark))
 	if err != nil {
 		return false, fmt.Errorf("%w: query semantic_digests fingerprint: %v", ErrStore, err)
 	}
-	defer dStmt.Close()
-	dStmt.BindText(1, episodeID)
-	dStmt.BindInt64(2, int64(toWatermark))
-	for dStmt.Step() {
-		var d model.SemanticDigest
-		if json.Unmarshal([]byte(dStmt.ColumnText(0)), &d) == nil && d.JobFingerprint == fingerprint {
-			return true, nil
-		}
-	}
-	return false, dStmt.Err()
+	return matched, nil
 }
 
 func countEpisodeSucceededRuns(conn *sqlite3.Conn, episodeID string) (int, error) {
-	stmt, _, err := conn.Prepare(`
+	n, err := sqliteutil.QuerySingleInt64(conn, `
 		SELECT COUNT(*) FROM derivation_runs
 		WHERE episode_id = ? AND status = 'succeeded'
-	`)
+	`, episodeID)
 	if err != nil {
 		return 0, fmt.Errorf("%w: count episode runs: %v", ErrStore, err)
 	}
-	defer stmt.Close()
-	stmt.BindText(1, episodeID)
-	if !stmt.Step() {
-		return 0, stmt.Err()
-	}
-	return int(stmt.ColumnInt64(0)), nil
+	return int(n), nil
 }
 
 func synthesisIdempotencyKey(ep model.WorkEpisode) string {
@@ -2524,103 +2425,6 @@ func isHighSignalEpisode(ep model.WorkEpisode) bool {
 	default:
 		return false
 	}
-}
-
-func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
-	live, err := tx.GetJob(job.JobID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return true, nil
-		}
-		return false, err
-	}
-	if live.State != "leased" {
-		return false, nil
-	}
-	if job.Attempt > 0 && live.Attempt != job.Attempt {
-		return false, nil
-	}
-	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
-		return false, nil
-	}
-	return true, nil
-}
-
-func makeTerminalJob(job store.Job, state, outcome, reason string, resultRef *string, backoffUntilUS *int64) store.Job {
-	out := job
-	out.State = state
-	out.LeaseUntilUS = nil
-	out.BackoffUntilUS = backoffUntilUS
-	out.UpdatedSeq = 0
-	raw, _ := codec.MarshalCanonical(segment.JobTerminalAudit{
-		Outcome:   outcome,
-		Reason:    reason,
-		ResultRef: resultRef,
-	})
-	s := string(raw)
-	out.TerminalJSON = &s
-	return out
-}
-
-func scanJobFromStmt(stmt *sqlite3.Stmt) store.Job {
-	var j store.Job
-	j.JobID = stmt.ColumnText(0)
-	j.IdempotencyKey = stmt.ColumnText(1)
-	j.Kind = stmt.ColumnText(2)
-	j.TargetRevision = stmt.ColumnText(3)
-	j.TargetWatermark = stmt.ColumnInt64(4)
-	j.TargetGeneration = stmt.ColumnInt64(5)
-	j.AlgorithmRevision = stmt.ColumnText(6)
-	if stmt.ColumnType(7) != sqlite3.NULL {
-		s := stmt.ColumnText(7)
-		j.ModelID = &s
-	}
-	j.Priority = stmt.ColumnInt64(8)
-	j.State = stmt.ColumnText(9)
-	j.Attempt = stmt.ColumnInt64(10)
-	if stmt.ColumnType(11) != sqlite3.NULL {
-		v := stmt.ColumnInt64(11)
-		j.LeaseUntilUS = &v
-	}
-	if stmt.ColumnType(12) != sqlite3.NULL {
-		v := stmt.ColumnInt64(12)
-		j.BackoffUntilUS = &v
-	}
-	cfgBlob := stmt.ColumnRawBlob(13)
-	if len(cfgBlob) == 32 {
-		copy(j.ConfigHash[:], cfgBlob)
-	}
-	j.BudgetJSON = stmt.ColumnText(14)
-	if stmt.ColumnType(15) != sqlite3.NULL {
-		s := stmt.ColumnText(15)
-		j.TerminalJSON = &s
-	}
-	j.OccurredAtUS = stmt.ColumnInt64(16)
-	j.UpdatedSeq = stmt.ColumnInt64(17)
-	return j
-}
-
-func sqlPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(n*2 - 1)
-	b.WriteByte('?')
-	for i := 1; i < n; i++ {
-		b.WriteString(",?")
-	}
-	return b.String()
-}
-
-func satMulU64(a, b uint64) uint64 {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	if a > math.MaxUint64/b {
-		return math.MaxUint64
-	}
-	return a * b
 }
 
 func satAddU64(a, b uint64) uint64 {
@@ -2645,14 +2449,4 @@ func satAddI64(a, b int64) int64 {
 		return math.MinInt64
 	}
 	return a + b
-}
-
-func clampU64(v, lo, hi uint64) uint64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }

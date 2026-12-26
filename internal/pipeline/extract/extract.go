@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -70,12 +70,6 @@ type Outcome struct {
 	CorroboratedAtoms     []model.AtomID
 	CorroboratedProposals []CorroboratedProposal
 	ResultRef             string
-}
-
-type jobTerminalAudit struct {
-	Outcome   string  `json:"outcome"`
-	Reason    string  `json:"reason"`
-	ResultRef *string `json:"result_ref,omitempty"`
 }
 
 // DigestBaseEligible checks the shared baseline eligibility for both Stage 3 (extract)
@@ -150,38 +144,22 @@ func nonEmptyPtr(s *string) bool {
 // CappedWallTimeMs computes the positive millisecond wall-time budget bounded by
 // llm.timeout, caller maxWallTime, and llm.daily_wall_time_budget.
 func CappedWallTimeMs(cfg config.LlmConfig, maxWallTime time.Duration) (uint64, error) {
-	timeoutMs := satMulU64(cfg.Timeout.Seconds(), 1_000)
-	dailyMs := satMulU64(cfg.DailyWallTimeBudget.Seconds(), 1_000)
-	var maxWallMs uint64
-	if maxWallTime > 0 {
-		maxWallMs = uint64(maxWallTime / time.Millisecond)
-	}
-	ms := min(timeoutMs, min(maxWallMs, dailyMs))
-	if ms == 0 {
-		return 0, ErrInvalidInput
+	ms, err := llm.CappedWallTimeMs(cfg, maxWallTime)
+	if err != nil {
+		return 0, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	return ms, nil
 }
 
 // JobBudget builds the durable job budget for asset_extraction_v1.
 func JobBudget(cfg config.LlmConfig, maxWallTime time.Duration) (llm.JobBudget, error) {
-	maxWallMs, err := CappedWallTimeMs(cfg, maxWallTime)
+	budget, err := llm.BuildLLMJobBudget(
+		cfg, maxWallTime, 1, MaxJobBytes, MaxInputTokens, MaxOutputTokens, MaxCalls,
+	)
 	if err != nil {
-		return llm.JobBudget{}, err
+		return llm.JobBudget{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	maxItems := uint32(1)
-	maxBytes := MaxJobBytes
-	maxIn := clampU64(cfg.DailyInputTokenBudget, 1, MaxInputTokens)
-	maxOut := clampU64(cfg.DailyOutputTokenBudget, 1, MaxOutputTokens)
-	maxCalls := MaxCalls
-	return llm.JobBudget{
-		MaxItems:        &maxItems,
-		MaxBytes:        &maxBytes,
-		MaxInputTokens:  &maxIn,
-		MaxOutputTokens: &maxOut,
-		MaxCalls:        &maxCalls,
-		MaxWallTimeMs:   maxWallMs,
-	}, nil
+	return budget, nil
 }
 
 // IdempotencyKey builds the canonical asset_extraction_v1 idempotency key.
@@ -734,7 +712,7 @@ func (s *Service) Execute(
 	checkAll := func(callCtx context.Context) error {
 		return CheckAccess(callCtx, s.store, baseAccess, admit)
 	}
-	maxOut := resolveJobMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
+	maxOut := llm.BudgetMaxOutputTokens(job.BudgetJSON, MaxOutputTokens)
 
 	// Phase 2: Obtain prepared drafts (single-hop v2+ reuses digest candidates; legacy v1
 	// fallback is retained for migrated legacy ~/.evertrace v1 digests where schema_version=1).
@@ -912,7 +890,7 @@ func (s *Service) Execute(
 		resultRef             string
 	)
 	if err := s.store.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := liveJobLeaseMatches(tx, job)
+		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
 		}
@@ -942,7 +920,7 @@ func (s *Service) Execute(
 					candRefSet[r] = struct{}{}
 				}
 			}
-			candRefs := sortedKeys(candRefSet)
+			candRefs := slices.Sorted(maps.Keys(candRefSet))
 			delAdmission, err := LoadDeletionAdmission(tx, candRefs)
 			if err != nil {
 				return err
@@ -958,21 +936,8 @@ func (s *Service) Execute(
 		}
 
 		resultRef = fmt.Sprintf("%s:%d", digestID, createdProposals)
-		termBytes, err := json.Marshal(jobTerminalAudit{
-			Outcome:   "succeeded",
-			Reason:    "completed",
-			ResultRef: &resultRef,
-		})
-		if err != nil {
-			return err
-		}
-		termStr := string(termBytes)
-		terminal := job
-		terminal.State = "succeeded"
-		terminal.LeaseUntilUS = nil
-		terminal.TerminalJSON = &termStr
+		terminal := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
 		terminal.OccurredAtUS = occurredAtUS
-		terminal.UpdatedSeq = 0
 		return tx.UpsertJob(terminal)
 	}); err != nil {
 		return Outcome{Usage: totalUsage}, err
@@ -1277,29 +1242,6 @@ func loadJSONRows[T any](r store.Reader, query string, args ...any) ([]T, error)
 	return out, err
 }
 
-func resolveJobMaxOutputTokens(budgetJSON string, fallback uint64) uint64 {
-	if budgetJSON == "" {
-		return fallback
-	}
-	var b llm.JobBudget
-	if err := json.Unmarshal([]byte(budgetJSON), &b); err == nil && b.MaxOutputTokens != nil && *b.MaxOutputTokens > 0 {
-		return *b.MaxOutputTokens
-	}
-	return fallback
-}
-
-func clampU64(v, lo, hi uint64) uint64 { return min(max(v, lo), hi) }
-
-func satMulU64(a, b uint64) uint64 {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	if a > math.MaxUint64/b {
-		return math.MaxUint64
-	}
-	return a * b
-}
-
 func sortedUniqueStrings(in []string) []string {
 	if len(in) == 0 {
 		return []string{}
@@ -1309,41 +1251,12 @@ func sortedUniqueStrings(in []string) []string {
 	return slices.Compact(out)
 }
 
-func sortedKeys(m map[string]struct{}) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
-}
-
 func stringsToAny(in []string) []any {
 	out := make([]any, len(in))
 	for i, s := range in {
 		out[i] = s
 	}
 	return out
-}
-
-func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
-	live, err := tx.GetJob(job.JobID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return true, nil
-		}
-		return false, err
-	}
-	if live.State != "leased" {
-		return false, nil
-	}
-	if job.Attempt > 0 && live.Attempt != job.Attempt {
-		return false, nil
-	}
-	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
-		return false, nil
-	}
-	return true, nil
 }
 
 func clonePtr[T any](p *T) *T {

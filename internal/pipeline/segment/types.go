@@ -220,14 +220,6 @@ type WorkstreamPayload struct {
 	SourceWatermark            uint64                              `json:"source_watermark"`
 }
 
-// JobTerminalAudit matches the structured terminal_json persisted on jobs rows
-// and read by internal/llm/quota.go (`{"outcome":...,"reason":...,"result_ref":...}`).
-type JobTerminalAudit struct {
-	Outcome   string  `json:"outcome"`
-	Reason    string  `json:"reason"`
-	ResultRef *string `json:"result_ref,omitempty"`
-}
-
 // ExecuteOutcome reports the result of executing one segmentation job.
 type ExecuteOutcome struct {
 	Episodes              []model.WorkEpisode

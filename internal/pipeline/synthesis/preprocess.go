@@ -5,16 +5,20 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
 	"sync"
 	"unicode"
 
+	"github.com/ncruces/go-sqlite3"
+
 	"evertrace/internal/codec"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
 	"evertrace/internal/pipeline/segment"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 )
 
@@ -252,8 +256,8 @@ func ExtractTouchedArtifacts(entries []TrajectoryEntry, ep model.WorkEpisode) *l
 		}
 	}
 
-	branches := sortedSetKeys(branchHints)
-	edited := sortedSetKeys(editedPaths)
+	branches := slices.Sorted(maps.Keys(branchHints))
+	edited := slices.Sorted(maps.Keys(editedPaths))
 	if len(branches) == 0 && len(edited) == 0 && len(verifyCmds) == 0 {
 		return nil
 	}
@@ -352,16 +356,16 @@ func SelectBoundedDirectRefs(entries []TrajectoryEntry, priorityRefs map[string]
 	}
 
 	if len(priorityRefs) > 0 {
-		for _, ref := range sortedSetKeys(priorityRefs) {
+		for _, ref := range slices.Sorted(maps.Keys(priorityRefs)) {
 			if !add(ref) {
-				return sortedSetKeys(chosen)
+				return slices.Sorted(maps.Keys(chosen))
 			}
 		}
 	}
 	for i := range entries {
 		if entries[i].Role.IsMessage() {
 			if !add(entries[i].Reference) {
-				return sortedSetKeys(chosen)
+				return slices.Sorted(maps.Keys(chosen))
 			}
 		}
 	}
@@ -371,16 +375,16 @@ func SelectBoundedDirectRefs(entries []TrajectoryEntry, priorityRefs map[string]
 			!strings.HasPrefix(e.Text, "[action") &&
 			(IsErrorToolResult(e.Text) || e.Role == segment.RoleToolCall) {
 			if !add(e.Reference) {
-				return sortedSetKeys(chosen)
+				return slices.Sorted(maps.Keys(chosen))
 			}
 		}
 	}
 	for i := range entries {
 		if !add(entries[i].Reference) {
-			return sortedSetKeys(chosen)
+			return slices.Sorted(maps.Keys(chosen))
 		}
 	}
-	return sortedSetKeys(chosen)
+	return slices.Sorted(maps.Keys(chosen))
 }
 
 // Step 3 (and Step 5 with scale < 1.0): ApplyRoleAwareTrim clips each entry's
@@ -739,7 +743,8 @@ func CollectPriorContext(
 	cas segment.CASReader,
 	ep model.WorkEpisode,
 ) *llm.EpisodePriorContext {
-	stmt, _, err := r.Conn().Prepare(`
+	var best *model.WorkEpisode
+	err := sqliteutil.ForEach(r.Conn(), `
 		SELECT payload_json
 		FROM work_episodes
 		WHERE is_current = 1
@@ -747,28 +752,18 @@ func CollectPriorContext(
 		  AND episode_id <> ?
 		  AND source_watermark < ?
 		  AND (workstream_id = ? OR task_id = ?)
-	`)
-	if err != nil {
-		return nil
-	}
-	stmt.BindText(1, ep.EpisodeID.String())
-	stmt.BindInt64(2, int64(ep.SourceWatermark))
-	stmt.BindText(3, ep.WorkstreamID.String())
-	stmt.BindText(4, ep.TaskID.String())
-
-	var best *model.WorkEpisode
-	for stmt.Step() {
+	`, func(stmt *sqlite3.Stmt) error {
 		var cand model.WorkEpisode
 		if json.Unmarshal([]byte(stmt.ColumnText(0)), &cand) != nil {
-			continue
+			return nil
 		}
 		if best == nil || isBetterPriorEpisode(&cand, best, ep.WorkstreamID) {
 			cp := cand
 			best = &cp
 		}
-	}
-	stmt.Close()
-	if best == nil {
+		return nil
+	}, ep.EpisodeID.String(), int64(ep.SourceWatermark), ep.WorkstreamID.String(), ep.TaskID.String())
+	if err != nil || best == nil {
 		return nil
 	}
 
@@ -886,16 +881,4 @@ func isBetterPriorEpisode(cand, best *model.WorkEpisode, targetWS model.Workstre
 		return cand.SourceWatermark > best.SourceWatermark
 	}
 	return cand.RevisionGeneration > best.RevisionGeneration
-}
-
-func sortedSetKeys(m map[string]struct{}) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
 }

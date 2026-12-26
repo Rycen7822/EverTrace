@@ -2,7 +2,6 @@ package segment
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -16,6 +15,7 @@ import (
 	"evertrace/internal/config"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 )
 
@@ -31,29 +31,14 @@ func SegmentationBudget(llmCfg config.LlmConfig, maxWallTime time.Duration, useL
 			MaxWallTimeMs: DeterministicWallTimeMs,
 		}, nil
 	}
-
-	timeoutMs := satMulU64(llmCfg.Timeout.Seconds(), 1_000)
-	wallMs := uint64(math.MaxUint64)
-	if maxWallTime > 0 {
-		wallMs = uint64(maxWallTime / time.Millisecond)
+	budget, err := llm.BuildLLMJobBudget(
+		llmCfg, maxWallTime, maxItems, maxBytes,
+		BoundaryMaxInputTokens, BoundaryMaxOutputTokens, 1,
+	)
+	if err != nil {
+		return llm.JobBudget{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	dailyWallMs := satMulU64(llmCfg.DailyWallTimeBudget.Seconds(), 1_000)
-	maxWallTimeMs := min(timeoutMs, min(wallMs, dailyWallMs))
-	if maxWallTimeMs == 0 {
-		return llm.JobBudget{}, ErrInvalidInput
-	}
-
-	inTok := clampU64(llmCfg.DailyInputTokenBudget, 1, BoundaryMaxInputTokens)
-	outTok := clampU64(llmCfg.DailyOutputTokenBudget, 1, BoundaryMaxOutputTokens)
-	maxCalls := uint32(1)
-	return llm.JobBudget{
-		MaxItems:        &maxItems,
-		MaxBytes:        &maxBytes,
-		MaxInputTokens:  &inTok,
-		MaxOutputTokens: &outTok,
-		MaxCalls:        &maxCalls,
-		MaxWallTimeMs:   maxWallTimeMs,
-	}, nil
+	return budget, nil
 }
 
 // ForcesDeterministicFallback reports whether buffer must make deterministic
@@ -388,32 +373,20 @@ func loadCoveredSessionJobs(conn *sqlite3.Conn, effectiveConfigHash [32]byte, no
 		deferredLLMSessions: make(map[string]struct{}),
 		covered:             make(map[coveredKey]struct{}),
 	}
-	stmt, _, err := conn.Prepare(`
+	err := sqliteutil.ForEach(conn, `
 		SELECT idempotency_key, target_revision, target_generation, model_id, state, backoff_until_us, config_hash
 		FROM jobs
 		WHERE kind = ?
-	`)
-	if err != nil {
-		return state, fmt.Errorf("%w: query segmentation jobs: %v", ErrStore, err)
-	}
-	defer stmt.Close()
-	stmt.BindText(1, JobKind)
-
-	for stmt.Step() {
+	`, func(stmt *sqlite3.Stmt) error {
 		idem := stmt.ColumnText(0)
 		targetSession := stmt.ColumnText(1)
 		gen := stmt.ColumnInt64(2)
 		hasModel := stmt.ColumnType(3) != sqlite3.NULL
 		jobState := stmt.ColumnText(4)
-		var hasBackoff bool
-		var backoffUntil int64
-		if stmt.ColumnType(5) != sqlite3.NULL {
-			hasBackoff = true
-			backoffUntil = stmt.ColumnInt64(5)
-		}
+		backoff := sqliteutil.ScanNullInt64(stmt, 5)
 		cfgBlob := stmt.ColumnRawBlob(6)
 
-		isDeferredLLM := jobState == "queued" && hasModel && hasBackoff && backoffUntil > nowUS
+		isDeferredLLM := jobState == "queued" && hasModel && backoff != nil && *backoff > nowUS
 		if isDeferredLLM {
 			state.deferredLLMSessions[targetSession] = struct{}{}
 		} else if jobState == "queued" || jobState == "leased" {
@@ -422,9 +395,10 @@ func loadCoveredSessionJobs(conn *sqlite3.Conn, effectiveConfigHash [32]byte, no
 		if len(cfgBlob) == 32 && slices.Equal(cfgBlob, effectiveConfigHash[:]) {
 			state.covered[coveredKey{idempotencyKey: idem, generation: gen}] = struct{}{}
 		}
-	}
-	if err := stmt.Err(); err != nil {
-		return state, fmt.Errorf("%w: scan segmentation jobs: %v", ErrStore, err)
+		return nil
+	}, JobKind)
+	if err != nil {
+		return state, fmt.Errorf("%w: query segmentation jobs: %v", ErrStore, err)
 	}
 	return state, nil
 }
@@ -605,8 +579,8 @@ func PlanJobs(
 				return fmt.Errorf("%w: read daily usage: %v", ErrStore, err)
 			}
 			dailyUsage = llm.UsageFromDerivationQuota(persisted)
-			if fl, ok := ledger.(*llm.FileQuotaLedger); ok && fl != nil {
-				dailyUsage = llm.AddUsage(dailyUsage, fl.InteractiveUsage(nowUS))
+			if ledger != nil {
+				dailyUsage = llm.AddUsage(dailyUsage, ledger.InteractiveUsage(nowUS))
 			}
 		}
 		return nil
@@ -891,7 +865,7 @@ func ExecuteJob(
 	var leaseLost bool
 
 	err = st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := liveJobLeaseMatches(tx, job)
+		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
 		}
@@ -936,7 +910,7 @@ func ExecuteJob(
 			resultRef = buf.SessionID
 		}
 
-		terminalJob = makeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
+		terminalJob = store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
 		terminalJob.UpdatedSeq = tx.Seq()
 		return tx.UpsertJob(terminalJob)
 	})
@@ -953,8 +927,7 @@ func ExecuteJob(
 	// Settle non-synthesis LLM usage into sidecar ledger (Commit 800d3a56),
 	// including billed HTTP calls whose response failed ErrSchema before fallback.
 	if !usage.IsZero() && ledger != nil {
-		var budget llm.JobBudget
-		_ = json.Unmarshal([]byte(job.BudgetJSON), &budget)
+		budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
 		_ = llm.SettleNonSynthesisUsage(ctx, ledger, JobKind, "succeeded", "completed", usage, llm.ClaimReservation(budget), nowUS)
 	}
 
@@ -1332,26 +1305,6 @@ func upsertClosedEpisodeSearchDoc(tx *store.Tx, ep model.WorkEpisode, occurredAt
 	return err
 }
 
-func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
-	live, err := tx.GetJob(job.JobID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return true, nil
-		}
-		return false, err
-	}
-	if live.State != "leased" {
-		return false, nil
-	}
-	if job.Attempt > 0 && live.Attempt != job.Attempt {
-		return false, nil
-	}
-	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
-		return false, nil
-	}
-	return true, nil
-}
-
 func finishFailedJob(
 	ctx context.Context,
 	st *store.Store,
@@ -1363,10 +1316,10 @@ func finishFailedJob(
 	nowUS int64,
 ) (ExecuteOutcome, error) {
 	ref := job.TargetRevision
-	terminal := makeTerminalJob(job, "failed", "failed", reason, &ref, backoffUntilUS)
+	terminal := store.MakeTerminalJob(job, "failed", "failed", reason, &ref, backoffUntilUS)
 	var leaseLost bool
 	if err := st.WithWriteTx(ctx, func(tx *store.Tx) error {
-		leaseOK, err := liveJobLeaseMatches(tx, job)
+		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
 		}
@@ -1383,8 +1336,7 @@ func finishFailedJob(
 		return ExecuteOutcome{}, ErrStaleTarget
 	}
 	if !usage.IsZero() && ledger != nil {
-		var budget llm.JobBudget
-		_ = json.Unmarshal([]byte(job.BudgetJSON), &budget)
+		budget, _ := llm.DecodeJobBudget(job.BudgetJSON)
 		_ = llm.SettleNonSynthesisUsage(ctx, ledger, JobKind, "failed", reason, usage, llm.ClaimReservation(budget), nowUS)
 	}
 	return ExecuteOutcome{
@@ -1392,42 +1344,6 @@ func finishFailedJob(
 		Usage:          usage,
 		TerminalReason: reason,
 	}, nil
-}
-
-func makeTerminalJob(job store.Job, state, outcome, reason string, resultRef *string, backoffUntilUS *int64) store.Job {
-	out := job
-	out.State = state
-	out.LeaseUntilUS = nil
-	out.BackoffUntilUS = backoffUntilUS
-	out.UpdatedSeq = 0
-	raw, _ := codec.MarshalCanonical(JobTerminalAudit{
-		Outcome:   outcome,
-		Reason:    reason,
-		ResultRef: resultRef,
-	})
-	s := string(raw)
-	out.TerminalJSON = &s
-	return out
-}
-
-func satMulU64(a, b uint64) uint64 {
-	if a == 0 || b == 0 {
-		return 0
-	}
-	if a > math.MaxUint64/b {
-		return math.MaxUint64
-	}
-	return a * b
-}
-
-func clampU64(v, lo, hi uint64) uint64 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
 }
 
 func satAddI64(a, b int64) int64 {

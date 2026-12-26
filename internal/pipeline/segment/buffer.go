@@ -2,6 +2,7 @@ package segment
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"evertrace/internal/config"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
+	"evertrace/internal/sqliteutil"
 	"evertrace/internal/store"
 )
 
@@ -26,36 +28,26 @@ func SessionImportGate(r store.Reader, sessionID string) (ImportGate, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return ImportGate{Rejected: true}, nil
 	}
-	stmt, _, err := r.Conn().Prepare(`
+	imported := false
+	activeRolloutBody := false
+	rejected := false
+	sourceKeys := make(map[string]struct{})
+	err := sqliteutil.ForEach(r.Conn(), `
 		SELECT source_key, body_state, access_decision, prospective_origin_closed
 		FROM sessions
 		WHERE session_id = ?
-	`)
-	if err != nil {
-		return ImportGate{}, fmt.Errorf("%w: query sessions: %v", ErrStore, err)
-	}
-	defer stmt.Close()
-	stmt.BindText(1, sessionID)
-
-	imported := false
-	activeRolloutBody := false
-	sourceKeys := make(map[string]struct{})
-	for stmt.Step() {
+	`, func(stmt *sqlite3.Stmt) error {
 		sourceKey := stmt.ColumnText(0)
 		bodyState := stmt.ColumnText(1)
-		var accessDecision string
-		if stmt.ColumnType(2) != sqlite3.NULL {
-			accessDecision = stmt.ColumnText(2)
+		accessDecision := ""
+		if v := sqliteutil.ScanNullText(stmt, 2); v != nil {
+			accessDecision = *v
 		}
-		var hasOriginClosed bool
-		var originClosed bool
-		if stmt.ColumnType(3) != sqlite3.NULL {
-			hasOriginClosed = true
-			originClosed = stmt.ColumnInt64(3) != 0
-		}
+		originClosed := sqliteutil.ScanNullBool(stmt, 3)
 
 		if isSessionEntryRejected(bodyState, accessDecision) {
-			return ImportGate{Rejected: true, ImportedAndIdle: false}, nil
+			rejected = true
+			return nil
 		}
 		sourceKeys[sourceKey] = struct{}{}
 		if bodyState == "queued" || bodyState == "importing" {
@@ -64,16 +56,20 @@ func SessionImportGate(r store.Reader, sessionID string) (ImportGate, error) {
 		finalBody := false
 		switch bodyState {
 		case "imported":
-			finalBody = !hasOriginClosed || originClosed
+			finalBody = originClosed == nil || *originClosed
 		case "partial":
-			finalBody = hasOriginClosed && originClosed
+			finalBody = originClosed != nil && *originClosed
 		}
 		if finalBody {
 			imported = true
 		}
+		return nil
+	}, sessionID)
+	if err != nil {
+		return ImportGate{}, fmt.Errorf("%w: query sessions: %v", ErrStore, err)
 	}
-	if err := stmt.Err(); err != nil {
-		return ImportGate{}, fmt.Errorf("%w: scan sessions: %v", ErrStore, err)
+	if rejected {
+		return ImportGate{Rejected: true, ImportedAndIdle: false}, nil
 	}
 
 	if activeRolloutBody || !imported {
@@ -91,45 +87,40 @@ func SessionImportGate(r store.Reader, sessionID string) (ImportGate, error) {
 }
 
 func isSessionEntryRejected(bodyState, accessDecision string) bool {
-	switch bodyState {
-	case "blocked_untrusted", "blocked_unapproved", "blocked_scope_unresolved":
-		return true
-	}
-	return accessDecision == "revoked"
+	return store.IsSessionBlocked(bodyState, accessDecision)
 }
 
 func hasActiveSessionImportJob(conn *sqlite3.Conn, sessionID string, sourceKeys map[string]struct{}) (bool, error) {
-	stmt, _, err := conn.Prepare(`
+	rolloutPrefix := "session-rollout:" + sessionID + ":"
+	piKey := "session-pi:" + sessionID
+	agyKey := "session-agy:" + sessionID
+	active := false
+	err := sqliteutil.ForEach(conn, `
 		SELECT idempotency_key
 		FROM jobs
 		WHERE kind = 'session_import_v1'
 		  AND state IN ('queued', 'leased')
-	`)
+	`, func(stmt *sqlite3.Stmt) error {
+		if active {
+			return nil
+		}
+		tail, ok := strings.CutPrefix(stmt.ColumnText(0), "session_import:")
+		if !ok {
+			return nil
+		}
+		if tail == sessionID || tail == piKey || tail == agyKey || strings.HasPrefix(tail, rolloutPrefix) {
+			active = true
+			return nil
+		}
+		if _, found := sourceKeys[tail]; found {
+			active = true
+		}
+		return nil
+	})
 	if err != nil {
 		return false, fmt.Errorf("%w: query session_import_v1 jobs: %v", ErrStore, err)
 	}
-	defer stmt.Close()
-
-	rolloutPrefix := "session-rollout:" + sessionID + ":"
-	piKey := "session-pi:" + sessionID
-	agyKey := "session-agy:" + sessionID
-	for stmt.Step() {
-		idem := stmt.ColumnText(0)
-		tail, ok := strings.CutPrefix(idem, "session_import:")
-		if !ok {
-			continue
-		}
-		if tail == sessionID || tail == piKey || tail == agyKey || strings.HasPrefix(tail, rolloutPrefix) {
-			return true, nil
-		}
-		if _, found := sourceKeys[tail]; found {
-			return true, nil
-		}
-	}
-	if err := stmt.Err(); err != nil {
-		return false, fmt.Errorf("%w: scan session_import_v1 jobs: %v", ErrStore, err)
-	}
-	return false, nil
+	return active, nil
 }
 
 // SessionHWMs computes per-stream (source_instance_id, source_revision) -> max(source_sequence)
@@ -153,41 +144,32 @@ func SessionHWMs(
 	}
 
 	// 1. All non-superseded current work_episodes linked to sessionID.
-	epStmt, _, err := r.Conn().Prepare(`
+	liveEpisodeIDs := make(map[string]struct{})
+	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT e.episode_id, e.payload_json
 		FROM episode_sessions es
 		JOIN work_episodes e ON e.episode_id = es.episode_id AND e.is_current = 1
 		WHERE es.session_id = ?
 		  AND e.lifecycle_status <> 'superseded'
-	`)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: query episode_sessions: %v", ErrStore, err)
-	}
-	epStmt.BindText(1, sessionID)
-
-	liveEpisodeIDs := make(map[string]struct{})
-	for epStmt.Step() {
-		epID := epStmt.ColumnText(0)
-		payloadJSON := epStmt.ColumnText(1)
-		liveEpisodeIDs[epID] = struct{}{}
-
+	`, func(stmt *sqlite3.Stmt) error {
+		liveEpisodeIDs[stmt.ColumnText(0)] = struct{}{}
 		var ep model.WorkEpisode
-		if json.Unmarshal([]byte(payloadJSON), &ep) == nil {
+		if json.Unmarshal([]byte(stmt.ColumnText(1)), &ep) == nil {
 			for _, obsID := range ep.SourceObservationRefs {
 				s := obsID.String()
 				committed[s] = struct{}{}
 				recordHWM(s)
 			}
 		}
+		return nil
+	}, sessionID); err != nil {
+		return nil, nil, fmt.Errorf("%w: query episode_sessions: %v", ErrStore, err)
 	}
-	epErr := epStmt.Err()
-	epStmt.Close()
-	if epErr != nil {
-		return nil, nil, fmt.Errorf("%w: scan episode_sessions: %v", ErrStore, epErr)
-	}
+	_ = liveEpisodeIDs
 
 	// 2. Also inspect resolved work_bindings -> operations whose episode is live.
-	bindStmt, _, err := r.Conn().Prepare(`
+	var opIDs []string
+	if err := sqliteutil.ForEach(r.Conn(), `
 		SELECT wb.episode_id, wb.payload_json
 		FROM work_bindings wb
 		JOIN work_episodes e ON e.episode_id = wb.episode_id AND e.is_current = 1 AND e.lifecycle_status <> 'superseded'
@@ -195,24 +177,16 @@ func SessionHWMs(
 		  AND wb.is_current = 1
 		  AND wb.resolution_state = 'resolved'
 		  AND wb.episode_id IS NOT NULL
-	`)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w: query resolved work_bindings: %v", ErrStore, err)
-	}
-	var opIDs []string
-	for bindStmt.Step() {
-		payloadJSON := bindStmt.ColumnText(1)
+	`, func(stmt *sqlite3.Stmt) error {
 		var bp struct {
 			OperationID string `json:"operation_id"`
 		}
-		if json.Unmarshal([]byte(payloadJSON), &bp) == nil && bp.OperationID != "" {
+		if json.Unmarshal([]byte(stmt.ColumnText(1)), &bp) == nil && bp.OperationID != "" {
 			opIDs = append(opIDs, bp.OperationID)
 		}
-	}
-	bindErr := bindStmt.Err()
-	bindStmt.Close()
-	if bindErr != nil {
-		return nil, nil, fmt.Errorf("%w: scan work_bindings: %v", ErrStore, bindErr)
+		return nil
+	}); err != nil {
+		return nil, nil, fmt.Errorf("%w: query resolved work_bindings: %v", ErrStore, err)
 	}
 
 	if len(opIDs) > 0 {
@@ -221,25 +195,19 @@ func SessionHWMs(
 		for i := 0; i < len(opIDs); i += AdmissionChunkSize {
 			end := min(i+AdmissionChunkSize, len(opIDs))
 			chunk := opIDs[i:end]
-			opStmt, _, err := r.Conn().Prepare(`
-				SELECT payload_json
-				FROM work_bindings
-				WHERE record_kind = 'operation'
-				  AND is_current = 1
-				  AND object_id IN (` + sqlPlaceholders(len(chunk)) + `)
-			`)
-			if err != nil {
-				return nil, nil, fmt.Errorf("%w: query operations: %v", ErrStore, err)
-			}
+			args := make([]any, len(chunk))
 			for j, id := range chunk {
-				opStmt.BindText(j+1, id)
+				args[j] = id
 			}
-			for opStmt.Step() {
+			q := `SELECT payload_json FROM work_bindings
+				WHERE record_kind = 'operation' AND is_current = 1
+				  AND object_id IN (` + sqliteutil.Placeholders(len(chunk)) + `)`
+			if err := sqliteutil.ForEach(r.Conn(), q, func(stmt *sqlite3.Stmt) error {
 				var op struct {
 					InputRefs  []string `json:"input_source_observation_refs"`
 					ResultRefs []string `json:"result_source_observation_refs"`
 				}
-				if json.Unmarshal([]byte(opStmt.ColumnText(0)), &op) == nil {
+				if json.Unmarshal([]byte(stmt.ColumnText(0)), &op) == nil {
 					for _, obsID := range op.InputRefs {
 						if _, ok := recByObs[obsID]; ok {
 							committed[obsID] = struct{}{}
@@ -253,11 +221,9 @@ func SessionHWMs(
 						}
 					}
 				}
-			}
-			opErr := opStmt.Err()
-			opStmt.Close()
-			if opErr != nil {
-				return nil, nil, fmt.Errorf("%w: scan operations: %v", ErrStore, opErr)
+				return nil
+			}, args...); err != nil {
+				return nil, nil, fmt.Errorf("%w: query operations: %v", ErrStore, err)
 			}
 		}
 	}
@@ -383,9 +349,15 @@ func DeriveSessionBuffer(
 		return nil, nil
 	}
 
-	records, err := listSessionSourceRecords(r.Conn(), sessionID)
+	lister, ok := r.(interface {
+		ListSourceRecordsBySession(string) ([]store.SourceRecord, error)
+	})
+	if !ok {
+		return nil, fmt.Errorf("%w: reader does not support ListSourceRecordsBySession", ErrStore)
+	}
+	records, err := lister.ListSourceRecordsBySession(sessionID)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: list session source_records: %v", ErrStore, err)
 	}
 	if len(records) == 0 {
 		return nil, nil
@@ -668,23 +640,18 @@ func SuppressedObservationSet(conn *sqlite3.Conn, recs []store.SourceRecord) (ma
 	for i := 0; i < len(hashes); i += AdmissionChunkSize {
 		end := min(i+AdmissionChunkSize, len(hashes))
 		chunk := hashes[i:end]
-		stmt, _, err := conn.Prepare(`SELECT ref_hash FROM suppression_hashes WHERE ref_hash IN (` + sqlPlaceholders(len(chunk)) + `)`)
-		if err != nil {
-			return nil, fmt.Errorf("%w: query suppression_hashes: %v", ErrStore, err)
-		}
+		args := make([]any, len(chunk))
 		for j, h := range chunk {
-			stmt.BindText(j+1, h)
+			args[j] = h
 		}
-		for stmt.Step() {
-			h := stmt.ColumnText(0)
-			for _, obsID := range hashToObs[h] {
+		q := `SELECT ref_hash FROM suppression_hashes WHERE ref_hash IN (` + sqliteutil.Placeholders(len(chunk)) + `)`
+		if err := sqliteutil.ForEach(conn, q, func(stmt *sqlite3.Stmt) error {
+			for _, obsID := range hashToObs[stmt.ColumnText(0)] {
 				suppressed[obsID] = struct{}{}
 			}
-		}
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return nil, fmt.Errorf("%w: scan suppression_hashes: %v", ErrStore, stepErr)
+			return nil
+		}, args...); err != nil {
+			return nil, fmt.Errorf("%w: query suppression_hashes: %v", ErrStore, err)
 		}
 	}
 	return suppressed, nil
@@ -706,26 +673,20 @@ func AnyObservationSuppressedInDB(conn *sqlite3.Conn, obsIDs []model.SourceObser
 	for i := 0; i < len(uniq); i += AdmissionChunkSize {
 		end := min(i+AdmissionChunkSize, len(uniq))
 		chunk := uniq[i:end]
-		stmt, _, err := conn.Prepare(`
-			SELECT 1
-			FROM source_records sr
+		args := make([]any, len(chunk))
+		for j, id := range chunk {
+			args[j] = id
+		}
+		q := `SELECT EXISTS (
+			SELECT 1 FROM source_records sr
 			JOIN suppression_hashes sh ON sh.ref_hash = sr.suppression_ref_hash
-			WHERE sr.source_observation_id IN (` + sqlPlaceholders(len(chunk)) + `)
-			LIMIT 1
-		`)
+			WHERE sr.source_observation_id IN (` + sqliteutil.Placeholders(len(chunk)) + `)
+		)`
+		hit, err := sqliteutil.QuerySingleInt64(conn, q, args...)
 		if err != nil {
 			return false, fmt.Errorf("%w: query obs suppression: %v", ErrStore, err)
 		}
-		for j, id := range chunk {
-			stmt.BindText(j+1, id)
-		}
-		hit := stmt.Step()
-		stepErr := stmt.Err()
-		stmt.Close()
-		if stepErr != nil {
-			return false, fmt.Errorf("%w: scan obs suppression: %v", ErrStore, stepErr)
-		}
-		if hit {
+		if hit != 0 {
 			return true, nil
 		}
 	}
@@ -737,215 +698,85 @@ func IsRepositoryBlockedInDB(conn *sqlite3.Conn, repoID string) (bool, error) {
 	if repoID == "" {
 		return true, nil
 	}
-	pStmt, _, err := conn.Prepare(`SELECT 1 FROM scope_purges WHERE repository_id = ? LIMIT 1`)
+	n, err := sqliteutil.QuerySingleInt64(conn, `
+		SELECT EXISTS (SELECT 1 FROM scope_purges WHERE repository_id = ?)
+		    OR EXISTS (
+		         SELECT 1 FROM repositories
+		         WHERE repository_id = ? AND (user_disabled = 1 OR trust_revoked = 1)
+		       )
+	`, repoID, repoID)
 	if err != nil {
-		return false, fmt.Errorf("%w: query scope_purges: %v", ErrStore, err)
+		return false, fmt.Errorf("%w: query repository block: %v", ErrStore, err)
 	}
-	pStmt.BindText(1, repoID)
-	purged := pStmt.Step()
-	pErr := pStmt.Err()
-	pStmt.Close()
-	if pErr != nil {
-		return false, fmt.Errorf("%w: scan scope_purges: %v", ErrStore, pErr)
-	}
-	if purged {
-		return true, nil
-	}
-
-	rStmt, _, err := conn.Prepare(`SELECT user_disabled, trust_revoked FROM repositories WHERE repository_id = ?`)
-	if err != nil {
-		return false, fmt.Errorf("%w: query repositories: %v", ErrStore, err)
-	}
-	defer rStmt.Close()
-	rStmt.BindText(1, repoID)
-	if !rStmt.Step() {
-		return false, rStmt.Err()
-	}
-	return rStmt.ColumnInt64(0) != 0 || rStmt.ColumnInt64(1) != 0, nil
+	return n != 0, nil
 }
 
 func listDistinctReceiptSessions(conn *sqlite3.Conn) ([]string, error) {
-	stmt, _, err := conn.Prepare(`
+	sessions, err := sqliteutil.QueryAll(conn, `
 		SELECT DISTINCT source_session_ref
 		FROM source_records
 		WHERE source_session_ref <> ''
 		ORDER BY source_session_ref ASC
-	`)
+	`, func(stmt *sqlite3.Stmt) (string, error) {
+		return stmt.ColumnText(0), nil
+	})
 	if err != nil {
 		return nil, fmt.Errorf("%w: list sessions: %v", ErrStore, err)
-	}
-	defer stmt.Close()
-	var sessions []string
-	for stmt.Step() {
-		sessions = append(sessions, stmt.ColumnText(0))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, fmt.Errorf("%w: scan sessions: %v", ErrStore, err)
 	}
 	return sessions, nil
 }
 
-func listSessionSourceRecords(conn *sqlite3.Conn, sessionID string) ([]store.SourceRecord, error) {
-	stmt, _, err := conn.Prepare(`
-		SELECT source_observation_id, source_receipt_id, source_instance_id, source_revision,
-		       source_record_identity, source_session_ref, source_kind, observation_role, archive_mode,
-		       source_sequence, source_sequence_origin, close_watermark, byte_start, byte_end,
-		       cas_ref, protected_length, original_length, event_time_us, recorded_at_us,
-		       repository_id, worktree_id, task_id,
-		       has_unsupported_class, has_lifecycle, is_weak_session_import,
-		       surface_text, surface_span_hash, suppression_ref_hash, surface_seq,
-		       updated_seq, receipt_json, observation_json, surface_json
-		FROM source_records
-		WHERE source_session_ref = ?
-		ORDER BY updated_seq ASC, source_observation_id ASC
-	`)
-	if err != nil {
-		return nil, fmt.Errorf("%w: prepare session source_records: %v", ErrStore, err)
-	}
-	defer stmt.Close()
-	stmt.BindText(1, sessionID)
-
-	out := make([]store.SourceRecord, 0)
-	for stmt.Step() {
-		out = append(out, scanSourceRecordRow(stmt))
-	}
-	if err := stmt.Err(); err != nil {
-		return nil, fmt.Errorf("%w: scan session source_records: %v", ErrStore, err)
-	}
-	return out, nil
-}
-
-// ScanSourceRecordRow scans all 33 standard columns of source_records.
-func ScanSourceRecordRow(stmt *sqlite3.Stmt) store.SourceRecord {
-	return scanSourceRecordRow(stmt)
-}
-
-func scanSourceRecordRow(stmt *sqlite3.Stmt) store.SourceRecord {
-	return store.SourceRecord{
-		SourceObservationID:  stmt.ColumnText(0),
-		SourceReceiptID:      stmt.ColumnText(1),
-		SourceInstanceID:     stmt.ColumnText(2),
-		SourceRevision:       stmt.ColumnText(3),
-		SourceRecordIdentity: stmt.ColumnText(4),
-		SourceSessionRef:     stmt.ColumnText(5),
-		SourceKind:           stmt.ColumnText(6),
-		ObservationRole:      stmt.ColumnText(7),
-		ArchiveMode:          stmt.ColumnText(8),
-		SourceSequence:       stmt.ColumnInt64(9),
-		SourceSequenceOrigin: colNullInt64(stmt, 10),
-		CloseWatermark:       colNullInt64(stmt, 11),
-		ByteStart:            colNullInt64(stmt, 12),
-		ByteEnd:              colNullInt64(stmt, 13),
-		CasRef:               stmt.ColumnText(14),
-		ProtectedLength:      stmt.ColumnInt64(15),
-		OriginalLength:       stmt.ColumnInt64(16),
-		EventTimeUS:          stmt.ColumnInt64(17),
-		RecordedAtUS:         stmt.ColumnInt64(18),
-		RepositoryID:         colNullText(stmt, 19),
-		WorktreeID:           colNullText(stmt, 20),
-		TaskID:               colNullText(stmt, 21),
-		HasUnsupportedClass:  stmt.ColumnInt64(22) != 0,
-		HasLifecycle:         stmt.ColumnInt64(23) != 0,
-		IsWeakSessionImport:  stmt.ColumnInt64(24) != 0,
-		SurfaceText:          colNullText(stmt, 25),
-		SurfaceSpanHash:      colNullText(stmt, 26),
-		SuppressionRefHash:   colNullText(stmt, 27),
-		SurfaceSeq:           colNullInt64(stmt, 28),
-		UpdatedSeq:           stmt.ColumnInt64(29),
-		ReceiptJSON:          stmt.ColumnText(30),
-		ObservationJSON:      stmt.ColumnText(31),
-		SurfaceJSON:          colNullText(stmt, 32),
-	}
-}
-
 func queryCurrentTask(conn *sqlite3.Conn, taskID string) (*store.Task, error) {
-	stmt, _, err := conn.Prepare(`
+	t, err := sqliteutil.QueryOne(conn, `
 		SELECT revision_id, task_id, is_current, lifecycle, canonical_goal,
 		       created_at_us, occurred_at_us, ingested_at_us, updated_seq, payload_json
 		FROM tasks WHERE task_id = ? AND is_current = 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (store.Task, error) {
+		return store.Task{
+			RevisionID:    stmt.ColumnText(0),
+			TaskID:        stmt.ColumnText(1),
+			IsCurrent:     sqliteutil.ScanBool(stmt, 2),
+			Lifecycle:     stmt.ColumnText(3),
+			CanonicalGoal: stmt.ColumnText(4),
+			CreatedAtUS:   stmt.ColumnInt64(5),
+			OccurredAtUS:  stmt.ColumnInt64(6),
+			IngestedAtUS:  stmt.ColumnInt64(7),
+			UpdatedSeq:    stmt.ColumnInt64(8),
+			PayloadJSON:   stmt.ColumnText(9),
+		}, nil
+	}, taskID)
 	if err != nil {
-		return nil, fmt.Errorf("%w: query current task: %v", ErrStore, err)
-	}
-	defer stmt.Close()
-	stmt.BindText(1, taskID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, fmt.Errorf("%w: scan current task: %v", ErrStore, err)
+		if errors.Is(err, sqliteutil.ErrNotFound) {
+			return nil, nil
 		}
-		return nil, nil
-	}
-	t := store.Task{
-		RevisionID:    stmt.ColumnText(0),
-		TaskID:        stmt.ColumnText(1),
-		IsCurrent:     stmt.ColumnInt64(2) != 0,
-		Lifecycle:     stmt.ColumnText(3),
-		CanonicalGoal: stmt.ColumnText(4),
-		CreatedAtUS:   stmt.ColumnInt64(5),
-		OccurredAtUS:  stmt.ColumnInt64(6),
-		IngestedAtUS:  stmt.ColumnInt64(7),
-		UpdatedSeq:    stmt.ColumnInt64(8),
-		PayloadJSON:   stmt.ColumnText(9),
+		return nil, fmt.Errorf("%w: query current task: %v", ErrStore, err)
 	}
 	return &t, nil
 }
 
 func queryCurrentWorkstream(conn *sqlite3.Conn, wsID string) (*store.Workstream, error) {
-	stmt, _, err := conn.Prepare(`
+	ws, err := sqliteutil.QueryOne(conn, `
 		SELECT revision_id, workstream_id, is_current, task_id, repository_id, worktree_id,
 		       status, updated_seq, payload_json
 		FROM workstreams WHERE workstream_id = ? AND is_current = 1
-	`)
+	`, func(stmt *sqlite3.Stmt) (store.Workstream, error) {
+		return store.Workstream{
+			RevisionID:   stmt.ColumnText(0),
+			WorkstreamID: stmt.ColumnText(1),
+			IsCurrent:    sqliteutil.ScanBool(stmt, 2),
+			TaskID:       stmt.ColumnText(3),
+			RepositoryID: sqliteutil.ScanNullText(stmt, 4),
+			WorktreeID:   sqliteutil.ScanNullText(stmt, 5),
+			Status:       stmt.ColumnText(6),
+			UpdatedSeq:   stmt.ColumnInt64(7),
+			PayloadJSON:  stmt.ColumnText(8),
+		}, nil
+	}, wsID)
 	if err != nil {
+		if errors.Is(err, sqliteutil.ErrNotFound) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("%w: query current workstream: %v", ErrStore, err)
 	}
-	defer stmt.Close()
-	stmt.BindText(1, wsID)
-	if !stmt.Step() {
-		if err := stmt.Err(); err != nil {
-			return nil, fmt.Errorf("%w: scan current workstream: %v", ErrStore, err)
-		}
-		return nil, nil
-	}
-	ws := store.Workstream{
-		RevisionID:   stmt.ColumnText(0),
-		WorkstreamID: stmt.ColumnText(1),
-		IsCurrent:    stmt.ColumnInt64(2) != 0,
-		TaskID:       stmt.ColumnText(3),
-		RepositoryID: colNullText(stmt, 4),
-		WorktreeID:   colNullText(stmt, 5),
-		Status:       stmt.ColumnText(6),
-		UpdatedSeq:   stmt.ColumnInt64(7),
-		PayloadJSON:  stmt.ColumnText(8),
-	}
 	return &ws, nil
-}
-
-func sqlPlaceholders(n int) string {
-	if n <= 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(n*2 - 1)
-	b.WriteByte('?')
-	for i := 1; i < n; i++ {
-		b.WriteString(",?")
-	}
-	return b.String()
-}
-
-func colNullText(stmt *sqlite3.Stmt, col int) *string {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	s := stmt.ColumnText(col)
-	return &s
-}
-
-func colNullInt64(stmt *sqlite3.Stmt, col int) *int64 {
-	if stmt.ColumnType(col) == sqlite3.NULL {
-		return nil
-	}
-	v := stmt.ColumnInt64(col)
-	return &v
 }

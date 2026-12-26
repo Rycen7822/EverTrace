@@ -10,7 +10,6 @@ import (
 
 	"github.com/ncruces/go-sqlite3"
 
-	"evertrace/internal/codec"
 	"evertrace/internal/config"
 	"evertrace/internal/llm"
 	"evertrace/internal/model"
@@ -263,7 +262,7 @@ func (s *Service) ExecuteWithOptions(
 		if job.LeaseUntilUS == nil || commitAtUS >= *job.LeaseUntilUS {
 			return ErrLeaseExpired
 		}
-		leaseOK, err := liveJobLeaseMatches(tx, job)
+		leaseOK, err := tx.JobLeaseMatches(job, true)
 		if err != nil {
 			return err
 		}
@@ -362,20 +361,7 @@ func (s *Service) ExecuteWithOptions(
 
 		// Record Job Succeeded terminal state atomically.
 		resultRef := fmt.Sprintf("%s:%d:%d", repoID, commitAtUS, applied)
-		termBytes, err := codec.MarshalCanonical(JobTerminalAudit{
-			Outcome:   "succeeded",
-			Reason:    "completed",
-			ResultRef: &resultRef,
-		})
-		if err != nil {
-			return err
-		}
-		termStr := string(termBytes)
-		terminalJob := job
-		terminalJob.State = "succeeded"
-		terminalJob.LeaseUntilUS = nil
-		terminalJob.BackoffUntilUS = nil
-		terminalJob.TerminalJSON = &termStr
+		terminalJob := store.MakeTerminalJob(job, "succeeded", "succeeded", "completed", &resultRef, nil)
 		terminalJob.OccurredAtUS = commitAtUS
 		terminalJob.UpdatedSeq = tx.Seq()
 		if err := tx.UpsertJob(terminalJob); err != nil {
@@ -480,10 +466,7 @@ func (s *Service) checkDailyQuotaInReadTx(
 		if !ok {
 			return false, 0, otherInFlight, nil
 		}
-		currentOther = otherSQLiteUsage
-		if reader, ok := s.quota.(interactiveUsageReader); ok {
-			currentOther = llm.AddUsage(otherSQLiteUsage, reader.InteractiveUsage(nowUS))
-		}
+		currentOther = llm.AddUsage(otherSQLiteUsage, s.quota.InteractiveUsage(nowUS))
 	} else {
 		currentOther = otherSQLiteUsage
 		if !llm.QuotaAllowsAdditional(llmCfg, currentOther, needOne) {
@@ -498,26 +481,6 @@ func (s *Service) checkDailyQuotaInReadTx(
 		return false, 0, otherInFlight, nil
 	}
 	return true, llmCfg.DailyCallBudget - currentOther.Calls, otherInFlight, nil
-}
-
-func liveJobLeaseMatches(tx *store.Tx, job store.Job) (bool, error) {
-	live, err := tx.GetJob(job.JobID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			return true, nil
-		}
-		return false, err
-	}
-	if live.State != "leased" {
-		return false, nil
-	}
-	if job.Attempt > 0 && live.Attempt != job.Attempt {
-		return false, nil
-	}
-	if job.LeaseUntilUS != nil && (live.LeaseUntilUS == nil || *live.LeaseUntilUS != *job.LeaseUntilUS) {
-		return false, nil
-	}
-	return true, nil
 }
 
 func (s *Service) deferJobForBudget(

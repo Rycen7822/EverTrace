@@ -209,13 +209,6 @@ func NewService(st *store.Store, client llm.SemanticClient, opts Options) *Servi
 	}
 }
 
-// JobTerminalAudit mirrors the JSON stored in jobs.terminal_json.
-type JobTerminalAudit struct {
-	Outcome   string  `json:"outcome"`
-	Reason    string  `json:"reason"`
-	ResultRef *string `json:"result_ref,omitempty"`
-}
-
 // ProcedureUsageSummary aggregates procedure usage and negative evidence telemetry
 // for Stage 2 active inspection and scheduled repo activity planning.
 type ProcedureUsageSummary struct {
@@ -255,11 +248,6 @@ func (s ProcedureUsageSummary) ToLLMFeedback() *llm.ProcedureUsageFeedback {
 		HarmfulCount:         s.HarmfulCount,
 		QuarantinedContexts:  s.QuarantinedContexts,
 	}
-}
-
-// interactiveUsageReader is an optional capability implemented by *llm.FileQuotaLedger.
-type interactiveUsageReader interface {
-	InteractiveUsage(nowUS int64) llm.Usage
 }
 
 func resolveWallTimeMs(cfg config.Config, override time.Duration) (uint64, error) {

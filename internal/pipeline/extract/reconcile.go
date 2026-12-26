@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -315,7 +316,11 @@ func MergeBoundedRefs(existing, added []string, capN int) []string {
 		}
 		merged[r] = struct{}{}
 	}
-	return sortedKeys(merged)
+	out := slices.Sorted(maps.Keys(merged))
+	if out == nil {
+		return []string{}
+	}
+	return out
 }
 
 // LoadGroundedObsSnippets loads up to maxItems grounded EvidenceSurface snippets (<= maxBytes each)

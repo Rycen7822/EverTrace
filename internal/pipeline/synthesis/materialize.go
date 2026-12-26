@@ -2,6 +2,7 @@ package synthesis
 
 import (
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 
@@ -182,7 +183,7 @@ func MaterializeSingleHopCandidates(
 		userFallback = userFallback[:4]
 	}
 	if len(userFallback) == 0 {
-		allAllowed := sortedSetKeys(allowed)
+		allAllowed := slices.Sorted(maps.Keys(allowed))
 		if len(allAllowed) > 4 {
 			allAllowed = allAllowed[:4]
 		}

@@ -3,6 +3,7 @@ package extract
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"slices"
 	"strings"
 
@@ -449,7 +450,7 @@ func refsBlockedInDBChecked(
 		if err != nil || del {
 			return del, err
 		}
-		revList := sortedKeys(revSet)
+		revList := slices.Sorted(maps.Keys(revSet))
 		if err := collectTableScopesInDB(r, "atoms", "revision_id", revList, repoSet, wtSet); err != nil {
 			return false, err
 		}
@@ -460,7 +461,7 @@ func refsBlockedInDBChecked(
 
 	// 6. Resolve any discovered worktrees -> repository_id and check every secondary repository.
 	if len(wtSet) > 0 {
-		wtRepos, err := resolveWorktreeReposInDB(r, sortedKeys(wtSet))
+		wtRepos, err := resolveWorktreeReposInDB(r, slices.Sorted(maps.Keys(wtSet)))
 		if err != nil {
 			return false, err
 		}
@@ -468,7 +469,7 @@ func refsBlockedInDBChecked(
 			repoSet[rk] = struct{}{}
 		}
 	}
-	for _, repoKey := range sortedKeys(repoSet) {
+	for _, repoKey := range slices.Sorted(maps.Keys(repoSet)) {
 		if _, done := checkedRepos[repoKey]; done {
 			continue
 		}
@@ -667,5 +668,5 @@ func resolveWorktreeReposInDB(r store.Reader, wtIDs []string) ([]string, error) 
 			return nil, err
 		}
 	}
-	return sortedKeys(out), nil
+	return slices.Sorted(maps.Keys(out)), nil
 }
