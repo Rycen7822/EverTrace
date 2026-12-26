@@ -8,6 +8,7 @@ import (
 	"io"
 
 	"evertrace/internal/model"
+	"evertrace/internal/security"
 )
 
 // PiTrustDecision classifies nearest-ancestor lookup in Pi's `trust.json`.
@@ -35,6 +36,11 @@ type PiTrustStore struct {
 	entries map[string]*bool // nil value represents JSON `null`
 }
 
+// IsEmpty reports whether trust.json contained no entries.
+func (s *PiTrustStore) IsEmpty() bool {
+	return s == nil || len(s.entries) == 0
+}
+
 // ParsePiTrustStore parses `<agent_dir>/trust.json` (<=1 MiB, optional UTF-8 BOM,
 // strict lexical absolute path keys, bool/null values only, rejecting conflicts).
 func ParsePiTrustStore(raw []byte) (*PiTrustStore, error) {
@@ -46,25 +52,25 @@ func ParsePiTrustStore(raw []byte) (*PiTrustStore, error) {
 	dec := json.NewDecoder(bytes.NewReader(body))
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, ErrInvalidEvidence
+		return nil, ErrTrustInvalidFormat
 	}
 	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return nil, ErrInvalidEvidence
+		return nil, ErrTrustInvalidFormat
 	}
 
 	entries := make(map[string]*bool)
 	for dec.More() {
 		keyTok, err := dec.Token()
 		if err != nil {
-			return nil, ErrInvalidEvidence
+			return nil, ErrTrustInvalidFormat
 		}
 		rawKey, ok := keyTok.(string)
 		if !ok {
-			return nil, ErrInvalidEvidence
+			return nil, ErrTrustInvalidFormat
 		}
 		valTok, err := dec.Token()
 		if err != nil {
-			return nil, ErrInvalidEvidence
+			return nil, ErrTrustInvalidFormat
 		}
 		var decision *bool
 		switch v := valTok.(type) {
@@ -74,28 +80,50 @@ func ParsePiTrustStore(raw []byte) (*PiTrustStore, error) {
 		case nil:
 			decision = nil
 		default:
-			return nil, ErrInvalidEvidence
+			return nil, ErrTrustInvalidFormat
 		}
 		normKey, ok := normalizeLexicalAbsolute(rawKey)
 		if !ok {
-			return nil, ErrInvalidEvidence
+			return nil, ErrTrustInvalidFormat
 		}
 		if prev, exists := entries[normKey]; exists && !equalPtr(prev, decision) {
-			return nil, ErrInvalidEvidence
+			return nil, ErrTrustInvalidFormat
 		}
 		entries[normKey] = decision
 	}
 	endTok, err := dec.Token()
 	if err != nil {
-		return nil, ErrInvalidEvidence
+		return nil, ErrTrustInvalidFormat
 	}
 	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return nil, ErrInvalidEvidence
+		return nil, ErrTrustInvalidFormat
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, ErrInvalidEvidence
+		return nil, ErrTrustInvalidFormat
 	}
 	return &PiTrustStore{entries: entries}, nil
+}
+
+// ReadPiTrustStore safely reads `<agentDir>/trust.json` without following symlinks,
+// enforcing `uid == euid`, `mode&0o022 == 0`, and `<= 1 MiB`. Missing `<agentDir>`
+// or missing `trust.json` returns an empty PiTrustStore.
+func ReadPiTrustStore(agentDir string) (*PiTrustStore, *security.FileIdentity, []byte, error) {
+	norm, ok := normalizeLexicalAbsolute(agentDir)
+	if !ok {
+		return nil, nil, nil, ErrTrustUnsafePath
+	}
+	data, id, exists, err := ReadSafeOptionalOwnedFile(norm, "trust.json", maxHostTrustJSONBytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !exists {
+		return &PiTrustStore{}, nil, nil, nil
+	}
+	store, err := ParsePiTrustStore(data)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return store, &id, data, nil
 }
 
 // Lookup evaluates Pi's nearest-ancestor lookup:
@@ -107,6 +135,9 @@ func (s *PiTrustStore) Lookup(cwd string) (PiProjectTrustEvidence, error) {
 		nearestNull string
 	)
 	if err := walkPathAncestors(cwd, func(cur string) bool {
+		if s == nil {
+			return true
+		}
 		entry, exists := s.entries[cur]
 		if !exists {
 			return false

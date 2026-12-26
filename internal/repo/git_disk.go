@@ -52,7 +52,7 @@ func LocateWorkspaceGit(ctx context.Context, candidate string) (*WorkspaceGitLoc
 		}
 
 		var st unix.Stat_t
-		err := lstatNoEINTR(cur, &st)
+		err := security.LstatNoEINTR(cur, &st)
 		if err != nil {
 			if errors.Is(err, unix.ENOENT) {
 				parent := filepath.Dir(cur)
@@ -69,7 +69,7 @@ func LocateWorkspaceGit(ctx context.Context, candidate string) (*WorkspaceGitLoc
 		}
 
 		var markerSt unix.Stat_t
-		markerErr := lstatNoEINTR(filepath.Join(cur, ".git"), &markerSt)
+		markerErr := security.LstatNoEINTR(filepath.Join(cur, ".git"), &markerSt)
 		hasMarker := false
 		if markerErr == nil {
 			hasMarker = true
@@ -81,7 +81,7 @@ func LocateWorkspaceGit(ctx context.Context, candidate string) (*WorkspaceGitLoc
 			present := 0
 			for _, name := range []string{"HEAD", "objects", "refs"} {
 				var tmp unix.Stat_t
-				e := lstatNoEINTR(filepath.Join(cur, name), &tmp)
+				e := security.LstatNoEINTR(filepath.Join(cur, name), &tmp)
 				if e == nil {
 					present++
 				} else if !errors.Is(e, unix.ENOENT) {
@@ -307,7 +307,7 @@ func resolveAdminPointer(ctx context.Context, base, value string) (string, *Prob
 			cur = filepath.Join(cur, part)
 		}
 		var st unix.Stat_t
-		if err := lstatNoEINTR(cur, &st); err != nil {
+		if err := security.LstatNoEINTR(cur, &st); err != nil {
 			return "", &ProbeUnavailableError{Reason: mapErrno(err)}
 		}
 		if st.Mode&unix.S_IFMT != unix.S_IFDIR {
@@ -413,7 +413,7 @@ func readRefsFromDisk(commonDir string, limits ProbeLimits, evidence *GitProbeEv
 			}
 			entryPath := filepath.Join(top.dir, name)
 			var st unix.Stat_t
-			if err := lstatNoEINTR(entryPath, &st); err != nil {
+			if err := security.LstatNoEINTR(entryPath, &st); err != nil {
 				continue
 			}
 			fullRef := top.prefix + "/" + name
@@ -461,100 +461,40 @@ func readRefsFromDisk(commonDir string, limits ProbeLimits, evidence *GitProbeEv
 	return refMap
 }
 
-func readRemotesFromDisk(commonDir string, limits ProbeLimits, evidence *GitProbeEvidence) {
-	configPath := filepath.Join(commonDir, "config")
-	var st unix.Stat_t
-	if err := lstatNoEINTR(configPath, &st); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return
-		}
-		evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-			Field:  ProbeFieldRemoteFingerprints,
-			Reason: ReasonCorruptAdminMetadata,
-		})
-		return
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > int64(limits.MaxStdoutBytes) {
-		evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-			Field:  ProbeFieldRemoteFingerprints,
-			Reason: ReasonCorruptAdminMetadata,
-		})
-		return
-	}
-	raw, perr := readRegularNoFollowBounded(configPath, int64(limits.MaxStdoutBytes))
-	if perr != nil || !utf8.Valid(raw) {
-		evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-			Field:  ProbeFieldRemoteFingerprints,
-			Reason: ReasonCorruptAdminMetadata,
-		})
-		return
-	}
-
-	inRemote := false
-	fpSet := make(map[string]struct{})
-	dropped := false
-	for _, rawLine := range strings.Split(string(raw), "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" || line[0] == '#' || line[0] == ';' {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			header := strings.TrimSpace(line[1 : len(line)-1])
-			inRemote = len(header) >= 7 &&
-				strings.EqualFold(header[:7], "remote ") &&
-				strings.ContainsRune(header, '"')
-			continue
-		}
-		if !inRemote {
-			continue
-		}
-		key, val, ok := strings.Cut(line, "=")
-		if !ok || !strings.EqualFold(strings.TrimSpace(key), "url") {
-			continue
-		}
-		trimmed := strings.TrimSpace(val)
-		if len(trimmed) >= 2 && trimmed[0] == '"' && trimmed[len(trimmed)-1] == '"' {
-			trimmed = trimmed[1 : len(trimmed)-1]
-		}
-		fp, err := RemoteFingerprint(trimmed)
-		if err != nil {
-			dropped = true
-		} else {
-			fpSet[fp] = struct{}{}
-		}
-	}
-
-	fps := make([]string, 0, len(fpSet))
-	for fp := range fpSet {
-		fps = append(fps, fp)
-	}
-	slices.Sort(fps)
-	evidence.RemoteFingerprints = fps
-	if dropped {
-		evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-			Field:  ProbeFieldRemoteFingerprints,
-			Reason: ReasonCorruptAdminMetadata,
-		})
-	}
+type gitConfigOnDisk struct {
+	bare           bool
+	worktree       string
+	remoteFPs      []string
+	remotesOmitted bool
 }
 
-type coreConfigOnDisk struct {
-	bare     bool
-	worktree string
-}
-
-func isBareRepositoryOnDisk(commonDir string, limits ProbeLimits) bool {
-	return readCoreConfigOnDisk(commonDir, limits).bare
-}
-
-func readCoreConfigOnDisk(commonDir string, limits ProbeLimits) coreConfigOnDisk {
+// readGitConfigOnDisk reads and parses `<commonDir>/config` in a single pass
+// using full git config section/quoting/comment rules for both `[core]` and
+// `[remote "<name>"]` entries.
+func readGitConfigOnDisk(commonDir string, limits ProbeLimits) gitConfigOnDisk {
 	configPath := filepath.Join(commonDir, "config")
 	raw, perr := readRegularNoFollowBounded(configPath, int64(limits.MaxStdoutBytes))
-	if perr != nil || !utf8.Valid(raw) {
-		return coreConfigOnDisk{}
+	if perr != nil {
+		if perr.Reason == ReasonPathMissing {
+			return gitConfigOnDisk{}
+		}
+		return gitConfigOnDisk{remotesOmitted: true}
 	}
-	var cfg coreConfigOnDisk
-	inCore := false
+	if !utf8.Valid(raw) {
+		return gitConfigOnDisk{remotesOmitted: true}
+	}
+
+	const (
+		sectionNone uint8 = iota
+		sectionCore
+		sectionRemote
+	)
+	var (
+		cfg     gitConfigOnDisk
+		section uint8
+		fpSet   = make(map[string]struct{})
+		dropped bool
+	)
 	for _, rawLine := range strings.Split(string(raw), "\n") {
 		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
 		if line == "" || line[0] == '#' || line[0] == ';' {
@@ -563,51 +503,98 @@ func readCoreConfigOnDisk(commonDir string, limits ProbeLimits) coreConfigOnDisk
 		if line[0] == '[' {
 			header, rest, ok := parseConfigSectionHeader(line)
 			if !ok {
-				inCore = false
+				section = sectionNone
 				continue
 			}
-			inCore = strings.EqualFold(header, "core")
-			if rest == "" || !inCore {
+			switch {
+			case strings.EqualFold(header, "core"):
+				section = sectionCore
+			case len(header) >= 7 && strings.EqualFold(header[:7], "remote ") && strings.ContainsRune(header, '"'):
+				section = sectionRemote
+			default:
+				section = sectionNone
+			}
+			if rest == "" || section == sectionNone {
 				continue
 			}
 			line = rest
 		}
-		if !inCore {
+		if section == sectionNone {
 			continue
 		}
 		key, val, ok := strings.Cut(line, "=")
 		if !ok {
-			bareKey := line
-			if idx := strings.IndexAny(bareKey, "#;"); idx >= 0 {
-				bareKey = bareKey[:idx]
-			}
-			if strings.EqualFold(strings.TrimSpace(bareKey), "bare") {
-				cfg.bare = true
+			if section == sectionCore {
+				bareKey := line
+				if idx := strings.IndexAny(bareKey, "#;"); idx >= 0 {
+					bareKey = bareKey[:idx]
+				}
+				if strings.EqualFold(strings.TrimSpace(bareKey), "bare") {
+					cfg.bare = true
+				}
 			}
 			continue
 		}
 		key = strings.TrimSpace(key)
-		switch {
-		case strings.EqualFold(key, "bare"):
+		switch section {
+		case sectionCore:
+			switch {
+			case strings.EqualFold(key, "bare"):
+				v, valid := parseGitConfigValue(val)
+				if !valid {
+					continue
+				}
+				v = strings.TrimSpace(v)
+				cfg.bare = strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on") || v == "1"
+			case strings.EqualFold(key, "worktree"):
+				v, valid := parseGitConfigValue(val)
+				if !valid {
+					continue
+				}
+				if strings.ContainsAny(v, "\x00\n\r") {
+					cfg.worktree = ""
+					continue
+				}
+				cfg.worktree = v
+			}
+		case sectionRemote:
+			if !strings.EqualFold(key, "url") {
+				continue
+			}
 			v, valid := parseGitConfigValue(val)
 			if !valid {
+				dropped = true
 				continue
 			}
-			v = strings.TrimSpace(v)
-			cfg.bare = strings.EqualFold(v, "true") || strings.EqualFold(v, "yes") || strings.EqualFold(v, "on") || v == "1"
-		case strings.EqualFold(key, "worktree"):
-			v, valid := parseGitConfigValue(val)
-			if !valid {
-				continue
+			fp, err := RemoteFingerprint(strings.TrimSpace(v))
+			if err != nil {
+				dropped = true
+			} else {
+				fpSet[fp] = struct{}{}
 			}
-			if strings.ContainsAny(v, "\x00\n\r") {
-				cfg.worktree = ""
-				continue
-			}
-			cfg.worktree = v
 		}
 	}
+	if len(fpSet) > 0 {
+		cfg.remoteFPs = make([]string, 0, len(fpSet))
+		for fp := range fpSet {
+			cfg.remoteFPs = append(cfg.remoteFPs, fp)
+		}
+		slices.Sort(cfg.remoteFPs)
+	}
+	cfg.remotesOmitted = dropped
 	return cfg
+}
+
+func applyRemoteConfigToEvidence(cfg gitConfigOnDisk, evidence *GitProbeEvidence) {
+	if len(cfg.remoteFPs) > 0 {
+		evidence.RemoteFingerprints = cfg.remoteFPs
+	}
+	if cfg.remotesOmitted {
+		evidence.Omissions = append(evidence.Omissions, ProbeOmission{
+			Field:  ProbeFieldRemoteFingerprints,
+			Reason: ReasonCorruptAdminMetadata,
+		})
+	}
 }
 
 func parseConfigSectionHeader(line string) (header string, rest string, ok bool) {
@@ -734,7 +721,7 @@ func unescapeGitConfigByte(b byte) (byte, bool) {
 	}
 }
 
-func resolveMainRootFromCoreConfig(commonDir string, coreCfg coreConfigOnDisk) (string, bool) {
+func resolveMainRootFromCoreConfig(commonDir string, coreCfg gitConfigOnDisk) (string, bool) {
 	if coreCfg.worktree != "" {
 		mainRoot := coreCfg.worktree
 		if !filepath.IsAbs(mainRoot) {
@@ -762,7 +749,25 @@ func verifyMainWorktreeOnDisk(mainPath, commonDir string, fromCoreWorktree bool)
 		return false
 	}
 	var dotGitSt unix.Stat_t
-	return errors.Is(lstatNoEINTR(filepath.Join(mainPath, ".git"), &dotGitSt), unix.ENOENT)
+	return errors.Is(security.LstatNoEINTR(filepath.Join(mainPath, ".git"), &dotGitSt), unix.ENOENT)
+}
+
+func buildMainWorktreeEntry(mainPath, commonDir string, includeGitDir bool, refMap map[string]GitOid) WorktreeAdminEntry {
+	var mainGitDir *string
+	if includeGitDir {
+		c := commonDir
+		mainGitDir = &c
+	}
+	entry := WorktreeAdminEntry{
+		Path:   mainPath,
+		GitDir: mainGitDir,
+	}
+	if mainHead, err := readHeadFromDisk(commonDir, refMap); err == nil {
+		entry.Head = mainHead.oid
+		entry.Branch = mainHead.branch
+		entry.Detached = mainHead.detached
+	}
+	return entry
 }
 
 func readWorktreesFromDisk(
@@ -770,6 +775,7 @@ func readWorktreesFromDisk(
 	activeGitDir string,
 	includeEntryGitDirs bool,
 	refMap map[string]GitOid,
+	coreCfg gitConfigOnDisk,
 	limits ProbeLimits,
 	evidence *GitProbeEvidence,
 ) {
@@ -778,7 +784,7 @@ func readWorktreesFromDisk(
 		var mainPath string
 		if evidence.WorktreeRoot != nil && *evidence.WorktreeRoot != "" {
 			mainPath = *evidence.WorktreeRoot
-		} else if coreCfg := readCoreConfigOnDisk(commonDir, limits); !coreCfg.bare {
+		} else if !coreCfg.bare {
 			if root, _ := resolveMainRootFromCoreConfig(commonDir, coreCfg); root != "" {
 				mainPath = root
 				if canon, err := filepath.EvalSymlinks(root); err == nil {
@@ -787,42 +793,16 @@ func readWorktreesFromDisk(
 			}
 		}
 		if mainPath != "" && mainPath != commonDir {
-			mainHead, mainHeadErr := readHeadFromDisk(commonDir, refMap)
-			c := commonDir
-			entry := WorktreeAdminEntry{
-				Path:   mainPath,
-				GitDir: &c,
-			}
-			if mainHeadErr == nil {
-				entry.Head = mainHead.oid
-				entry.Branch = mainHead.branch
-				entry.Detached = mainHead.detached
-			}
-			entries = append(entries, entry)
+			entries = append(entries, buildMainWorktreeEntry(mainPath, commonDir, true, refMap))
 		}
-	} else if coreCfg := readCoreConfigOnDisk(commonDir, limits); !coreCfg.bare {
+	} else if !coreCfg.bare {
 		if mainRoot, fromCoreWorktree := resolveMainRootFromCoreConfig(commonDir, coreCfg); mainRoot != "" && mainRoot != commonDir {
 			mainPath := mainRoot
 			if canon, err := filepath.EvalSymlinks(mainRoot); err == nil {
 				mainPath = canon
 			}
 			if mainPath != "" && mainPath != commonDir && verifyMainWorktreeOnDisk(mainPath, commonDir, fromCoreWorktree) {
-				var mainGitDir *string
-				if includeEntryGitDirs {
-					c := commonDir
-					mainGitDir = &c
-				}
-				mainHead, mainHeadErr := readHeadFromDisk(commonDir, refMap)
-				entry := WorktreeAdminEntry{
-					Path:   mainPath,
-					GitDir: mainGitDir,
-				}
-				if mainHeadErr == nil {
-					entry.Head = mainHead.oid
-					entry.Branch = mainHead.branch
-					entry.Detached = mainHead.detached
-				}
-				entries = append(entries, entry)
+				entries = append(entries, buildMainWorktreeEntry(mainPath, commonDir, includeEntryGitDirs, refMap))
 			}
 		}
 	}
@@ -832,7 +812,7 @@ func readWorktreesFromDisk(
 		for _, de := range dirEntries {
 			entryPath := filepath.Join(worktreesDir, de.Name())
 			var st unix.Stat_t
-			if err := lstatNoEINTR(entryPath, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
+			if err := security.LstatNoEINTR(entryPath, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR {
 				continue
 			}
 			adminDir := entryPath
@@ -919,7 +899,7 @@ func readWorktreesFromDisk(
 func readWorktreeGitDirOnDisk(worktreeRoot string) (string, bool) {
 	dotGit := filepath.Join(worktreeRoot, ".git")
 	var st unix.Stat_t
-	if err := lstatNoEINTR(dotGit, &st); err != nil {
+	if err := security.LstatNoEINTR(dotGit, &st); err != nil {
 		return "", false
 	}
 	switch st.Mode & unix.S_IFMT {
@@ -1018,7 +998,7 @@ func probeStatusAndVerifyHead(
 		}
 	}
 
-	if hasStatusOid && !equalOptOid(statusOid, evidence.HeadOid) {
+	if hasStatusOid && !equalPtr(statusOid, evidence.HeadOid) {
 		return ErrHeadChanged
 	}
 	if hasStatusDetached && (evidence.DetachedHead == nil || *evidence.DetachedHead != statusDetached) {
@@ -1142,7 +1122,7 @@ func probeGitOperation(ctx context.Context, cwd string, limits ProbeLimits, evid
 }
 
 func rebaseDirectoryState(path string, required []string, forbidden string) (GitOperation, bool) {
-	fd, err := openNoEINTR(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := security.OpenNoEINTR(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "", false
@@ -1152,23 +1132,23 @@ func rebaseDirectoryState(path string, required []string, forbidden string) (Git
 	defer unix.Close(fd)
 
 	var opened unix.Stat_t
-	if err := fstatNoEINTR(fd, &opened); err != nil {
+	if err := security.FstatNoEINTR(fd, &opened); err != nil {
 		return GitOpOther, true
 	}
 	for _, name := range required {
 		var st unix.Stat_t
-		if err := fstatatNoEINTR(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
+		if err := security.FstatatNoEINTR(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG {
 			return GitOpOther, true
 		}
 	}
 	if forbidden != "" {
 		var st unix.Stat_t
-		if err := fstatatNoEINTR(fd, forbidden, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
+		if err := security.FstatatNoEINTR(fd, forbidden, &st, unix.AT_SYMLINK_NOFOLLOW); !errors.Is(err, unix.ENOENT) {
 			return GitOpOther, true
 		}
 	}
 	var current unix.Stat_t
-	if err := lstatNoEINTR(path, &current); err != nil {
+	if err := security.LstatNoEINTR(path, &current); err != nil {
 		return GitOpOther, true
 	}
 	if opened.Dev != current.Dev || opened.Ino != current.Ino ||
@@ -1186,7 +1166,7 @@ func commitMarkerState(
 	objectFormat GitObjectFormat,
 	limits ProbeLimits,
 ) (GitOperation, bool) {
-	fd, err := openNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := security.OpenNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return "", false
@@ -1196,7 +1176,7 @@ func commitMarkerState(
 	defer unix.Close(fd)
 
 	var opened unix.Stat_t
-	if err := fstatNoEINTR(fd, &opened); err != nil || opened.Mode&unix.S_IFMT != unix.S_IFREG {
+	if err := security.FstatNoEINTR(fd, &opened); err != nil || opened.Mode&unix.S_IFMT != unix.S_IFREG {
 		return GitOpOther, true
 	}
 	width := 0
@@ -1249,7 +1229,7 @@ func commitMarkerState(
 		}
 	}
 	var after unix.Stat_t
-	if err := lstatNoEINTR(path, &after); err != nil {
+	if err := security.LstatNoEINTR(path, &after); err != nil {
 		return GitOpOther, true
 	}
 	if opened.Dev != after.Dev || opened.Ino != after.Ino ||
@@ -1260,66 +1240,31 @@ func commitMarkerState(
 	return operation, true
 }
 
-func equalOptOid(a, b *GitOid) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
-
 func filesystemIdentity(path string) (FilesystemIdentity, *ProbeUnavailableError) {
 	var st unix.Stat_t
-	var err error
-	for {
-		err = unix.Stat(path, &st)
-		if !errors.Is(err, unix.EINTR) {
-			break
-		}
-	}
-	if err != nil {
+	if err := security.FstatatNoEINTR(unix.AT_FDCWD, path, &st, 0); err != nil {
 		return FilesystemIdentity{}, &ProbeUnavailableError{Reason: mapErrno(err)}
 	}
 	return FilesystemIdentity{Device: st.Dev, Inode: st.Ino}, nil
 }
 
 func readRegularNoFollowBounded(path string, maxBytes int64) ([]byte, *ProbeUnavailableError) {
-	fd, err := openNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, &ProbeUnavailableError{Reason: mapErrno(err)}
+	data, err := security.ReadRegularNoFollowBounded(path, maxBytes)
+	if err == nil {
+		return data, nil
 	}
-	defer unix.Close(fd)
-
-	var st unix.Stat_t
-	if err := fstatNoEINTR(fd, &st); err != nil {
-		return nil, &ProbeUnavailableError{Reason: mapErrno(err)}
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && (pathErr.Op == "open" || pathErr.Op == "stat") {
+		return nil, &ProbeUnavailableError{Reason: mapErrno(pathErr.Err)}
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
-	if st.Size < 0 || st.Size > maxBytes {
-		return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
-	data, err := readAllFD(fd, maxBytes+1)
-	if err != nil {
-		return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
-	if int64(len(data)) > maxBytes {
-		return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
-	return data, nil
+	return nil, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
 }
 
 func readAllFD(fd int, limit int64) ([]byte, error) {
 	var out []byte
 	buf := make([]byte, 4096)
 	for {
-		n, err := unix.Read(fd, buf)
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
+		n, err := security.ReadNoEINTR(fd, buf)
 		if err != nil {
 			return nil, err
 		}
@@ -1348,40 +1293,4 @@ func mapErrno(err error) ProbeUnavailableReason {
 		return ReasonCorruptAdminMetadata
 	}
 	return ReasonPermissionDenied
-}
-
-func openNoEINTR(path string, flags int, mode uint32) (int, error) {
-	for {
-		fd, err := unix.Open(path, flags, mode)
-		if !errors.Is(err, unix.EINTR) {
-			return fd, err
-		}
-	}
-}
-
-func fstatNoEINTR(fd int, st *unix.Stat_t) error {
-	for {
-		err := unix.Fstat(fd, st)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
-func fstatatNoEINTR(dirFD int, name string, st *unix.Stat_t, flags int) error {
-	for {
-		err := unix.Fstatat(dirFD, name, st, flags)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
-}
-
-func lstatNoEINTR(path string, st *unix.Stat_t) error {
-	for {
-		err := unix.Lstat(path, st)
-		if !errors.Is(err, unix.EINTR) {
-			return err
-		}
-	}
 }

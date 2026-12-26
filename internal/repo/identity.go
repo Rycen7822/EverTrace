@@ -36,7 +36,6 @@ type RepositoryResolution struct {
 	Worktrees    []WorktreeInstance
 	Snapshots    []WorktreeSnapshot
 	Transitions  []WorktreeTransition
-	Integrations []IntegrationEvent
 }
 
 func emptyResolution(kind ResolutionKind, detail string) RepositoryResolution {
@@ -86,183 +85,13 @@ func ResolveRepositoryWithIncompleteHistory(
 	return resolveEstablished(input, incompleteHistory)
 }
 
-// ResolveRepositorySourceStart records a source's start-time path/snapshot boundary proof.
+// ResolveRepositorySourceStart delegates to ResolveRepository after validating sourceRef.
+// TODO(wave3): remove after tests/ingest_and_import migrates to ResolveRepository.
 func ResolveRepositorySourceStart(input RepositoryResolveInput, sourceRef string) (RepositoryResolution, error) {
-	res, err := ResolveRepository(input)
-	if err != nil {
-		return RepositoryResolution{}, err
-	}
-	return completeRepositorySourceStart(input, sourceRef, res)
-}
-
-func completeRepositorySourceStart(
-	input RepositoryResolveInput,
-	sourceRef string,
-	res RepositoryResolution,
-) (RepositoryResolution, error) {
-	ev := input.Evidence
-	if sourceRef == "" || !slices.Contains(ev.EvidenceRefs, sourceRef) {
+	if input.Evidence == nil || sourceRef == "" || !slices.Contains(input.Evidence.EvidenceRefs, sourceRef) {
 		return RepositoryResolution{}, ErrInvalidEvidence
 	}
-	if ev.UnavailableReason != nil {
-		return RepositoryResolution{}, ErrInsufficientEvidence
-	}
-	if res.Kind != ResolutionCreate && res.Kind != ResolutionSuccessor && res.Kind != ResolutionNoDelta {
-		return RepositoryResolution{}, ErrInsufficientEvidence
-	}
-	var repository *RepositoryInstance
-	if len(res.Repositories) > 0 {
-		repository = &res.Repositories[0]
-	} else {
-		repository = establishedIdentityRepository(input)
-	}
-	if repository == nil {
-		return RepositoryResolution{}, ErrInsufficientEvidence
-	}
-	if !equalOptFS(repository.CommonDirFilesystem, ev.CommonDirFilesystem) ||
-		repository.ObjectFormat != ev.ObjectFormat ||
-		!equalStrOpt(repository.GitCommonDirPath, ev.CommonDir) {
-		return RepositoryResolution{}, ErrInsufficientEvidence
-	}
-	repoID := repository.RepositoryID
-	if ev.WorktreeRoot == nil {
-		return RepositoryResolution{}, ErrInvalidEvidence
-	}
-	root := *ev.WorktreeRoot
-	ce, err := candidateEntry(ev, root)
-	if err != nil || ce.GitDir == nil {
-		return RepositoryResolution{}, ErrInvalidEvidence
-	}
-	admin := *ce.GitDir
-
-	var candidates []WorktreeInstance
-	resWTIDs := make(map[model.WorktreeID]struct{}, len(res.Worktrees))
-	for _, wt := range res.Worktrees {
-		resWTIDs[wt.WorktreeInstanceID] = struct{}{}
-		if wt.RepositoryInstanceID == repoID &&
-			wt.Lifecycle == LifecycleActive &&
-			wt.CurrentPath != nil && *wt.CurrentPath == root &&
-			adminMatches(wt, admin, input.View, repoID, ev) {
-			candidates = append(candidates, wt)
-		}
-	}
-	for _, wt := range input.View.Worktrees {
-		if _, overridden := resWTIDs[wt.WorktreeInstanceID]; overridden {
-			continue
-		}
-		if wt.RepositoryInstanceID == repoID &&
-			wt.Lifecycle == LifecycleActive &&
-			wt.CurrentPath != nil && *wt.CurrentPath == root &&
-			adminMatches(wt, admin, input.View, repoID, ev) {
-			candidates = append(candidates, wt)
-		}
-	}
-	if len(candidates) != 1 {
-		return RepositoryResolution{}, ErrInsufficientEvidence
-	}
-	candidate := candidates[0]
-	candID := candidate.WorktreeInstanceID
-	at := ev.OccurredAtUs
-
-	pathClosed := func(wt WorktreeInstance) bool {
-		for _, obs := range wt.PathHistory {
-			if obs.Path == root &&
-				obs.FirstObservedAtUs <= at &&
-				at <= obs.LastObservedAtUs &&
-				slices.Contains(obs.EvidenceRefs, sourceRef) {
-				return true
-			}
-		}
-		return false
-	}
-	atBoundary := func(snap WorktreeSnapshot) bool {
-		return snap.WorktreeInstanceID == candID &&
-			snap.CapturedAtUs == at &&
-			slices.Contains(snap.EvidenceRefs, sourceRef)
-	}
-
-	var recorded []WorktreeSnapshot
-	for _, snap := range input.View.Snapshots {
-		if atBoundary(snap) {
-			recorded = append(recorded, snap)
-		}
-	}
-	if len(recorded) > 0 {
-		if len(recorded) > 1 || !snapshotMatchesEvidence(recorded[0], ev) {
-			return RepositoryResolution{}, ErrInvalidEvidence
-		}
-		curWT, ok := input.View.Worktrees[candID]
-		if !ok || !pathClosed(curWT) {
-			return RepositoryResolution{}, ErrInsufficientEvidence
-		}
-		return emptyResolution(ResolutionNoDelta, ""), nil
-	}
-	if curWT, ok := input.View.Worktrees[candID]; ok && at < curWT.RecordedAtUs {
-		return RepositoryResolution{}, ErrInsufficientEvidence
-	}
-
-	var snapshotID model.WorktreeSnapshotID
-	foundSnap := false
-	for _, snap := range res.Snapshots {
-		if atBoundary(snap) {
-			if !snapshotMatchesEvidence(snap, ev) {
-				return RepositoryResolution{}, ErrInvalidEvidence
-			}
-			snapshotID = snap.WorktreeSnapshotID
-			foundSnap = true
-			break
-		}
-	}
-	if !foundSnap {
-		snap, err := snapshotFromEvidence(candID, ev)
-		if err != nil {
-			return RepositoryResolution{}, err
-		}
-		snapshotID = snap.WorktreeSnapshotID
-		res.Snapshots = append(res.Snapshots, snap)
-	}
-
-	wtIdx := -1
-	for i := range res.Worktrees {
-		if res.Worktrees[i].WorktreeInstanceID == candID {
-			wtIdx = i
-			break
-		}
-	}
-	if wtIdx < 0 {
-		succ := cloneWorktree(candidate)
-		prev := candidate.WorktreeRevision
-		succ.WorktreeRevision = candidate.WorktreeRevision + 1
-		succ.PredecessorRevision = &prev
-		succ.RecordedAtUs = at
-		res.Worktrees = append(res.Worktrees, succ)
-		wtIdx = len(res.Worktrees) - 1
-	}
-	sid := snapshotID
-	res.Worktrees[wtIdx].CurrentSnapshotID = &sid
-	if !pathClosed(res.Worktrees[wtIdx]) {
-		res.Worktrees[wtIdx].PathHistory = append(res.Worktrees[wtIdx].PathHistory, pathObservation(root, ev))
-	}
-	if err := res.Worktrees[wtIdx].Validate(); err != nil {
-		return RepositoryResolution{}, err
-	}
-	finalizeResolutionKind(&res)
-	return res, nil
-}
-
-func establishedIdentityRepository(input RepositoryResolveInput) *RepositoryInstance {
-	var found *RepositoryInstance
-	for _, r := range input.View.Repositories {
-		if equalOptFS(r.CommonDirFilesystem, input.Evidence.CommonDirFilesystem) &&
-			candidateContinuityPositive(input, r) {
-			if found != nil {
-				return nil
-			}
-			cp := r
-			found = &cp
-		}
-	}
-	return found
+	return ResolveRepository(input)
 }
 
 func resolveUnavailable(input RepositoryResolveInput, reason ProbeUnavailableReason) RepositoryResolution {
@@ -437,9 +266,13 @@ func continuityProbeComplete(ev *GitProbeEvidence) bool {
 	return true
 }
 
-func candidateContinuityPositive(input RepositoryResolveInput, repository RepositoryInstance) bool {
-	ev := input.Evidence
-	knownHeads := knownRepositoryHeads(input.View, repository.RepositoryID)
+// MatchesEvidenceContinuity reports whether ev proves commit-history continuity
+// with repoID in v (including an unborn repository advancing to its first commit).
+func (v *RepositoryCurrentView) MatchesEvidenceContinuity(repoID model.RepositoryID, ev *GitProbeEvidence) bool {
+	if v == nil || ev == nil {
+		return false
+	}
+	knownHeads := knownRepositoryHeads(v, repoID)
 	if ev.HeadOid != nil {
 		if _, ok := knownHeads[ev.HeadOid.String()]; ok {
 			return true
@@ -460,13 +293,17 @@ func candidateContinuityPositive(input RepositoryResolveInput, repository Reposi
 			}
 		}
 		// Existing unborn repo (zero known heads) advances on its very first commit.
-		return len(knownHeads) == 0 && hasUnbornWorktreeSnapshot(input.View, repository.RepositoryID)
+		return len(knownHeads) == 0 && hasUnbornWorktreeSnapshot(v, repoID)
 	}
 	// Unborn repo matches ONLY an existing unborn repo with zero known heads.
 	if len(ev.RefTips) > 0 || len(knownHeads) > 0 {
 		return false
 	}
-	return hasUnbornWorktreeSnapshot(input.View, repository.RepositoryID)
+	return hasUnbornWorktreeSnapshot(v, repoID)
+}
+
+func candidateContinuityPositive(input RepositoryResolveInput, repository RepositoryInstance) bool {
+	return input.View.MatchesEvidenceContinuity(repository.RepositoryID, input.Evidence)
 }
 
 func hasUnbornWorktreeSnapshot(view *RepositoryCurrentView, repoID model.RepositoryID) bool {
@@ -921,11 +758,11 @@ func reconcileExistingWorktree(
 	stateChanged := curSnap == nil ||
 		!equalOptStrOid(curSnap.HeadOid, ev.HeadOid) ||
 		!equalOptStrOid(curSnap.TreeOid, ev.TreeOid) ||
-		!equalOptString(curSnap.BranchRef, ev.BranchRef) ||
+		!equalPtr(curSnap.BranchRef, ev.BranchRef) ||
 		ev.DetachedHead == nil || curSnap.DetachedHead != *ev.DetachedHead ||
-		!equalOptString(curSnap.TrackedDiffDigest, ev.TrackedDiffDigest) ||
-		!equalOptString(curSnap.IndexDigest, ev.IndexDigest) ||
-		!equalOptString(curSnap.UntrackedManifestDigest, ev.UntrackedManifestDigest) ||
+		!equalPtr(curSnap.TrackedDiffDigest, ev.TrackedDiffDigest) ||
+		!equalPtr(curSnap.IndexDigest, ev.IndexDigest) ||
+		!equalPtr(curSnap.UntrackedManifestDigest, ev.UntrackedManifestDigest) ||
 		curSnap.GitOperation != ev.GitOperation
 
 	var snap *WorktreeSnapshot
@@ -1050,159 +887,6 @@ func createWorktree(
 	return &wt, nil
 }
 
-// IntegrationEvidence holds typed evidence for resolving cross-worktree integration.
-type IntegrationEvidence struct {
-	SourceWorktreeInstanceID      model.WorktreeID
-	DestinationWorktreeInstanceID model.WorktreeID
-	SourceSnapshotID              model.WorktreeSnapshotID
-	DestinationSnapshotID         model.WorktreeSnapshotID
-	Kind                          IntegrationKind
-	Ancestry                      *bool
-	AncestryEvidenceRef           string
-	HostEventRef                  string
-	PatchEquivalenceRefs          []string
-	ConflictResolutionDetected    bool
-	RevalidatedAnchorRefs         []string
-	EvidenceRefs                  []string
-	OccurredAtUs                  int64
-}
-
-// ResolveIntegration resolves cross-worktree merge or patch integration lineage.
-func ResolveIntegration(view *RepositoryCurrentView, ev IntegrationEvidence) (RepositoryResolution, error) {
-	if view == nil || len(ev.EvidenceRefs) == 0 || ev.OccurredAtUs < 0 {
-		return RepositoryResolution{}, ErrInvalidEvidence
-	}
-	srcWT, ok := view.Worktrees[ev.SourceWorktreeInstanceID]
-	if !ok {
-		return RepositoryResolution{}, ErrInvalidInput
-	}
-	dstWT, ok := view.Worktrees[ev.DestinationWorktreeInstanceID]
-	if !ok {
-		return RepositoryResolution{}, ErrInvalidInput
-	}
-	srcSnap, ok := view.Snapshots[ev.SourceSnapshotID]
-	if !ok {
-		return RepositoryResolution{}, ErrInvalidInput
-	}
-	dstSnap, ok := view.Snapshots[ev.DestinationSnapshotID]
-	if !ok {
-		return RepositoryResolution{}, ErrInvalidInput
-	}
-	if srcSnap.WorktreeInstanceID != srcWT.WorktreeInstanceID ||
-		dstSnap.WorktreeInstanceID != dstWT.WorktreeInstanceID ||
-		dstWT.CurrentSnapshotID == nil || *dstWT.CurrentSnapshotID != dstSnap.WorktreeSnapshotID {
-		return RepositoryResolution{}, ErrInvalidEvidence
-	}
-
-	crossRepo := srcWT.RepositoryInstanceID != dstWT.RepositoryInstanceID
-	var assessment LineageAssessment
-	if ev.Kind.AncestryBased() {
-		if ev.Ancestry != nil && !*ev.Ancestry {
-			assessment = LineageContradicted
-		} else if ev.Ancestry != nil && *ev.Ancestry && ev.HostEventRef != "" {
-			if srcSnap.HeadOid != nil && dstSnap.HeadOid != nil {
-				if ev.Kind == IntegrationFastForward && *srcSnap.HeadOid != *dstSnap.HeadOid {
-					assessment = LineageContradicted
-				} else {
-					assessment = LineageProven
-				}
-			} else {
-				assessment = LineagePartial
-			}
-		} else if ev.Ancestry != nil && *ev.Ancestry {
-			assessment = LineagePartial
-		} else {
-			assessment = LineageUnknown
-		}
-	} else {
-		if len(ev.PatchEquivalenceRefs) == 0 {
-			return RepositoryResolution{}, ErrInsufficientEvidence
-		}
-		assessment = LineageProven
-	}
-
-	unresolvedConflict := ev.ConflictResolutionDetected && len(ev.RevalidatedAnchorRefs) == 0
-	if assessment == LineageProven && (crossRepo || unresolvedConflict) {
-		assessment = LineagePartial
-	}
-
-	var commitRefs []string
-	if ev.Kind.AncestryBased() {
-		if srcSnap.HeadOid != nil {
-			commitRefs = append(commitRefs, *srcSnap.HeadOid)
-		}
-		if dstSnap.HeadOid != nil && (len(commitRefs) == 0 || commitRefs[0] != *dstSnap.HeadOid) {
-			commitRefs = append(commitRefs, *dstSnap.HeadOid)
-		}
-		slices.Sort(commitRefs)
-		if len(commitRefs) == 0 {
-			return RepositoryResolution{}, ErrInsufficientEvidence
-		}
-	}
-
-	refSet := make(map[string]struct{}, len(ev.EvidenceRefs)+2)
-	for _, r := range ev.EvidenceRefs {
-		refSet[r] = struct{}{}
-	}
-	if ev.AncestryEvidenceRef != "" {
-		refSet[ev.AncestryEvidenceRef] = struct{}{}
-	}
-	if ev.HostEventRef != "" {
-		refSet[ev.HostEventRef] = struct{}{}
-	}
-	refs := make([]string, 0, len(refSet))
-	for r := range refSet {
-		refs = append(refs, r)
-	}
-	slices.Sort(refs)
-
-	event := IntegrationEvent{
-		IntegrationEventID:            model.NewIntegrationEventID(),
-		RepositoryInstanceID:          dstWT.RepositoryInstanceID,
-		SourceWorktreeInstanceID:      srcWT.WorktreeInstanceID,
-		SourceSnapshotID:              srcSnap.WorktreeSnapshotID,
-		DestinationWorktreeInstanceID: dstWT.WorktreeInstanceID,
-		DestinationSnapshotID:         dstSnap.WorktreeSnapshotID,
-		Kind:                          ev.Kind,
-		CommitRefs:                    commitRefs,
-		PatchEquivalenceRefs:          slices.Clone(ev.PatchEquivalenceRefs),
-		ConflictResolutionDetected:    ev.ConflictResolutionDetected,
-		RevalidatedAnchorRefs:         slices.Clone(ev.RevalidatedAnchorRefs),
-		EvidenceRefs:                  refs,
-		Assessment:                    assessment,
-	}
-	if err := event.Validate(); err != nil {
-		return RepositoryResolution{}, err
-	}
-
-	trKind := TransitionPatchTransferred
-	if ev.Kind.AncestryBased() {
-		trKind = TransitionMergeIntegrated
-	}
-	fromSnap := srcSnap.WorktreeSnapshotID
-	toSnap := dstSnap.WorktreeSnapshotID
-	tr := WorktreeTransition{
-		WorktreeTransitionID:   model.NewWorktreeTransitionID(),
-		TransitionRevision:     1,
-		FromWorktreeInstanceID: srcWT.WorktreeInstanceID,
-		FromSnapshotID:         &fromSnap,
-		ToWorktreeInstanceID:   dstWT.WorktreeInstanceID,
-		ToSnapshotID:           &toSnap,
-		Kind:                   trKind,
-		LineageAssessment:      assessment,
-		SourceWatermark:        view.Frontier,
-		EvidenceRefs:           slices.Clone(refs),
-	}
-	if err := tr.Validate(); err != nil {
-		return RepositoryResolution{}, err
-	}
-
-	res := emptyResolution(ResolutionCreate, "")
-	res.Integrations = []IntegrationEvent{event}
-	res.Transitions = []WorktreeTransition{tr}
-	return res, nil
-}
-
 // --- resolver helpers ---
 
 func recreatedFrom(view *RepositoryCurrentView, entry WorktreeAdminEntry) *model.WorktreeID {
@@ -1248,7 +932,7 @@ func rebaseAdminPath(admin string, view *RepositoryCurrentView, repoID model.Rep
 // Returns ("", false) when probing a linked worktree without a resolvable main
 // checkout entry (e.g., bare repo or unavailable main worktree metadata).
 func resolveMainRepositoryRoot(ev *GitProbeEvidence, worktreeRoot string) (string, bool) {
-	if equalOptString(ev.GitDir, ev.CommonDir) {
+	if equalPtr(ev.GitDir, ev.CommonDir) {
 		return worktreeRoot, true
 	}
 	if ev.CommonDir != nil {
@@ -1296,13 +980,13 @@ func stateTransition(
 	if current == nil {
 		return "", "", false
 	}
-	if !equalOptString(current.BranchRef, next.BranchRef) && current.BranchRef != nil && next.BranchRef != nil {
+	if !equalPtr(current.BranchRef, next.BranchRef) && current.BranchRef != nil && next.BranchRef != nil {
 		return TransitionBranchSwitched, assessment, true
 	}
 	if current.DetachedHead != next.DetachedHead || (current.BranchRef != nil) != (next.BranchRef != nil) {
 		return TransitionDetachedOrAttached, assessment, true
 	}
-	if equalOptString(current.HeadOid, next.HeadOid) {
+	if equalPtr(current.HeadOid, next.HeadOid) {
 		return "", "", false
 	}
 	proved := func(oids []GitOid) bool {
@@ -1378,34 +1062,6 @@ func snapshotFromEvidence(wtID model.WorktreeID, ev *GitProbeEvidence) (Worktree
 		return WorktreeSnapshot{}, err
 	}
 	return snap, nil
-}
-
-func snapshotMatchesEvidence(snap WorktreeSnapshot, ev *GitProbeEvidence) bool {
-	detached := ev.DetachedHead != nil && *ev.DetachedHead
-	if !equalOptStrOid(snap.HeadOid, ev.HeadOid) ||
-		!equalOptStrOid(snap.TreeOid, ev.TreeOid) ||
-		!equalOptString(snap.BranchRef, ev.BranchRef) ||
-		snap.DetachedHead != detached ||
-		!equalOptString(snap.TrackedDiffDigest, ev.TrackedDiffDigest) ||
-		!equalOptString(snap.IndexDigest, ev.IndexDigest) ||
-		!equalOptString(snap.UntrackedManifestDigest, ev.UntrackedManifestDigest) ||
-		snap.GitOperation != ev.GitOperation {
-		return false
-	}
-	var expectedOms []SnapshotOmission
-	for _, om := range ev.Omissions {
-		if sf, ok := om.Field.SnapshotField(); ok {
-			expectedOms = append(expectedOms, SnapshotOmission{Field: sf, Reason: om.Reason})
-		}
-	}
-	if !slices.Equal(snap.OmissionReasons, expectedOms) {
-		return false
-	}
-	wantStatus := SnapshotComplete
-	if len(snap.OmissionReasons) > 0 {
-		wantStatus = SnapshotPartial
-	}
-	return snap.CaptureStatus == wantStatus
 }
 
 func worktreeSuccessor(
@@ -1543,8 +1199,7 @@ func finalizeResolutionKind(res *RepositoryResolution) {
 	hasPayloads := len(res.Repositories) > 0 ||
 		len(res.Worktrees) > 0 ||
 		len(res.Snapshots) > 0 ||
-		len(res.Transitions) > 0 ||
-		len(res.Integrations) > 0
+		len(res.Transitions) > 0
 	if hasPayloads && res.Kind == ResolutionNoDelta {
 		res.Kind = ResolutionSuccessor
 	}
@@ -1576,23 +1231,6 @@ func cloneOptSnapID(id *model.WorktreeSnapshotID) *model.WorktreeSnapshotID {
 	return &v
 }
 
-func equalOptString(a, b *string) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
-
-func equalStrOpt(a string, b *string) bool {
-	if b == nil {
-		return a == ""
-	}
-	return a == *b
-}
-
 func equalOptStrOid(a *string, b *GitOid) bool {
 	if a == nil && b == nil {
 		return true
@@ -1601,14 +1239,4 @@ func equalOptStrOid(a *string, b *GitOid) bool {
 		return false
 	}
 	return *a == b.String()
-}
-
-func equalOptFS(a, b *FilesystemIdentity) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
 }

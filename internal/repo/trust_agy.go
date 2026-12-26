@@ -3,6 +3,8 @@ package repo
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"evertrace/internal/model"
+	"evertrace/internal/security"
 )
 
 const maxAgyProjectFiles = 512
@@ -145,6 +148,9 @@ type AgyTrustStore struct {
 func (s *AgyTrustStore) Lookup(cwd string) (model.TrustState, string, error) {
 	matched := ""
 	if err := walkPathAncestors(cwd, func(cur string) bool {
+		if s == nil {
+			return true
+		}
 		if _, found := s.trustedRoots[cur]; found {
 			matched = cur
 			return true
@@ -159,6 +165,30 @@ func (s *AgyTrustStore) Lookup(cwd string) (model.TrustState, string, error) {
 	return model.TrustUnknown, "", nil
 }
 
+// Roots returns the sorted list of trusted workspace roots in s.
+func (s *AgyTrustStore) Roots() []string {
+	if s == nil || len(s.trustedRoots) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(s.trustedRoots))
+	for root := range s.trustedRoots {
+		out = append(out, root)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// Digest returns a deterministic lowercase 64-hex SHA-256 digest of the trusted roots in s.
+func (s *AgyTrustStore) Digest() string {
+	h := sha256.New()
+	h.Write([]byte("evertrace-agy-trust-v1\x00"))
+	for _, root := range s.Roots() {
+		h.Write([]byte(root))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
 func parseAgySettingsJSON(raw []byte) ([]string, error) {
 	body, err := prepareTrustJSONBytes(raw, maxHostTrustJSONBytes)
 	if err != nil {
@@ -166,7 +196,7 @@ func parseAgySettingsJSON(raw []byte) ([]string, error) {
 	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
-		return nil, ErrInvalidEvidence
+		return nil, ErrTrustInvalidFormat
 	}
 	rawList, exists := obj["trustedWorkspaces"]
 	if !exists || bytes.Equal(bytes.TrimSpace(rawList), []byte("null")) {
@@ -174,7 +204,7 @@ func parseAgySettingsJSON(raw []byte) ([]string, error) {
 	}
 	var items []string
 	if err := json.Unmarshal(rawList, &items); err != nil {
-		return nil, ErrInvalidEvidence
+		return nil, ErrTrustInvalidFormat
 	}
 	var roots []string
 	for _, text := range items {
@@ -194,7 +224,7 @@ func parseAgyProjectJSON(raw []byte) ([]string, error) {
 	}
 	var root map[string]json.RawMessage
 	if err := json.Unmarshal(body, &root); err != nil || root == nil {
-		return nil, ErrInvalidEvidence
+		return nil, ErrTrustInvalidFormat
 	}
 	rawPR, exists := root["projectResources"]
 	if !exists {
@@ -210,7 +240,7 @@ func parseAgyProjectJSON(raw []byte) ([]string, error) {
 	}
 	var items []json.RawMessage
 	if err := json.Unmarshal(rawResources, &items); err != nil {
-		return nil, ErrInvalidEvidence
+		return nil, ErrTrustInvalidFormat
 	}
 	var out []string
 	for _, item := range items {
@@ -235,16 +265,18 @@ func parseAgyProjectJSON(raw []byte) ([]string, error) {
 	return out, nil
 }
 
-func agyTrustRootsFromConfig(configRoot string) (cliDir, configDir string) {
+// AgyTrustRootsFromConfig maps a gemini root, `config`, or `antigravity-cli`
+// directory to its paired `(cliDir, configDir)` trust directories.
+func AgyTrustRootsFromConfig(configRoot string) (cliDir, configDir string) {
 	switch filepath.Base(configRoot) {
 	case "config":
-		if parent := filepath.Dir(configRoot); parent != configRoot {
+		if parent := filepath.Dir(configRoot); parent != "/" && parent != configRoot {
 			cliDir = filepath.Join(parent, "antigravity-cli")
 		}
 		configDir = configRoot
 	case "antigravity-cli":
 		cliDir = configRoot
-		if parent := filepath.Dir(configRoot); parent != configRoot {
+		if parent := filepath.Dir(configRoot); parent != "/" && parent != configRoot {
 			configDir = filepath.Join(parent, "config")
 		}
 	default:
@@ -278,7 +310,7 @@ type agyTrustVisitor struct {
 
 func walkAgyTrustRoots(ctx context.Context, cliDir, configDir string, euid uint32, v agyTrustVisitor) error {
 	if ctx != nil && ctx.Err() != nil {
-		return ErrProbeUnavailable
+		return ErrTrustDeadline
 	}
 	if cliDir != "" {
 		dirSt, exists, err := checkSafeOptionalDirBoundary(cliDir, euid)
@@ -349,8 +381,11 @@ func ProbeAgyTrustStamp(ctx context.Context, cliDir, configDir string) (AgyTrust
 		},
 		onProjectFile: func(name, fullPath string) error {
 			fSt, fExists, fErr := checkSafeOptionalStat(fullPath, unix.S_IFREG, euid)
-			if fErr != nil || !fExists {
-				return ErrInvalidEvidence
+			if fErr != nil {
+				return fErr
+			}
+			if !fExists {
+				return ErrTrustIO
 			}
 			stamp.projectFiles = append(stamp.projectFiles, agyNamedFileStamp{
 				name:  name,
@@ -368,15 +403,24 @@ func ProbeAgyTrustStamp(ctx context.Context, cliDir, configDir string) (AgyTrust
 	return stamp, refs, nil
 }
 
-func readAgyTrustStoreFromRoots(ctx context.Context, cliDir, configDir string) (*AgyTrustStore, error) {
+// ReadAgyTrustStore reads read-only AGY workspace trust roots from
+// `cliDir/settings.json` and `configDir/projects/*.json` with owner,
+// permission, symlink, size, and context checks.
+func ReadAgyTrustStore(ctx context.Context, cliDir, configDir string) (*AgyTrustStore, error) {
 	euid := uint32(os.Geteuid())
 	store := &AgyTrustStore{trustedRoots: make(map[string]struct{})}
 	addParsed := func(path string, required bool, parse func([]byte) ([]string, error)) error {
+		if ctx != nil && ctx.Err() != nil {
+			return ErrTrustDeadline
+		}
 		data, found, err := readSafeOptionalBoundedOwnerFile(path, euid, maxHostTrustJSONBytes)
-		if err != nil || (!found && required) {
-			return ErrInvalidEvidence
+		if err != nil {
+			return err
 		}
 		if !found {
+			if required {
+				return ErrTrustIO
+			}
 			return nil
 		}
 		roots, err := parse(data)
@@ -408,7 +452,7 @@ func ReadAgyRepositoryTrustAt(ctx context.Context, adapterRoot, repoPath string)
 	if repoPath == "" || (ctx != nil && ctx.Err() != nil) {
 		return unknownTrustEvidence()
 	}
-	cliDir, configDir := agyTrustRootsFromConfig(adapterRoot)
+	cliDir, configDir := AgyTrustRootsFromConfig(adapterRoot)
 	key := agyCacheKey{cliDir: cliDir, configDir: configDir}
 
 	stampBefore, refs, err := ProbeAgyTrustStamp(ctx, cliDir, configDir)
@@ -418,7 +462,7 @@ func ReadAgyRepositoryTrustAt(ctx context.Context, adapterRoot, repoPath string)
 	}
 	cached, hit := globalAgyTrustCache.GetIfFresh(key, stampBefore)
 	if !hit {
-		store, err := readAgyTrustStoreFromRoots(ctx, cliDir, configDir)
+		store, err := ReadAgyTrustStore(ctx, cliDir, configDir)
 		if err != nil {
 			globalAgyTrustCache.Evict(key)
 			return unknownTrustEvidence()
@@ -444,36 +488,51 @@ func ReadAgyRepositoryTrustAt(ctx context.Context, adapterRoot, repoPath string)
 }
 
 func readSafeOptionalBoundedOwnerFile(path string, euid uint32, maxBytes int64) ([]byte, bool, error) {
-	fd, err := openNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := security.OpenNoEINTR(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, unix.ENOENT) {
 			return nil, false, nil
 		}
-		return nil, false, ErrInvalidEvidence
+		if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+			return nil, false, ErrTrustUnsafePath
+		}
+		return nil, false, ErrTrustIO
 	}
 	defer unix.Close(fd)
 
 	var before unix.Stat_t
-	if err := fstatNoEINTR(fd, &before); err != nil {
-		return nil, false, ErrInvalidEvidence
+	if err := security.FstatNoEINTR(fd, &before); err != nil {
+		return nil, false, ErrTrustIO
 	}
-	if !isSafeOwnedStat(&before, unix.S_IFREG, euid) || before.Size < 0 || before.Size > maxBytes {
-		return nil, false, ErrInvalidEvidence
+	if !isSafeOwnedStat(&before, unix.S_IFREG, euid) {
+		return nil, false, ErrTrustUnsafePath
+	}
+	if before.Size < 0 || before.Size > maxBytes {
+		return nil, false, ErrTrustOversize
 	}
 	data, err := readAllFD(fd, maxBytes+1)
-	if err != nil || int64(len(data)) > maxBytes || int64(len(data)) != before.Size {
-		return nil, false, ErrInvalidEvidence
+	if err != nil {
+		if int64(len(data)) > maxBytes {
+			return nil, false, ErrTrustOversize
+		}
+		return nil, false, ErrTrustIO
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, false, ErrTrustOversize
+	}
+	if int64(len(data)) != before.Size {
+		return nil, false, ErrTrustIO
 	}
 	var afterFD, afterPath unix.Stat_t
-	if err := fstatNoEINTR(fd, &afterFD); err != nil {
-		return nil, false, ErrInvalidEvidence
+	if err := security.FstatNoEINTR(fd, &afterFD); err != nil {
+		return nil, false, ErrTrustIO
 	}
-	if err := lstatNoEINTR(path, &afterPath); err != nil {
-		return nil, false, ErrInvalidEvidence
+	if err := security.LstatNoEINTR(path, &afterPath); err != nil {
+		return nil, false, ErrTrustIO
 	}
 	if !isSafeOwnedStat(&afterPath, unix.S_IFREG, euid) ||
 		!sameStatSnapshot(&before, &afterFD) || !sameStatSnapshot(&before, &afterPath) {
-		return nil, false, ErrInvalidEvidence
+		return nil, false, ErrTrustUnsafePath
 	}
 	return data, true, nil
 }

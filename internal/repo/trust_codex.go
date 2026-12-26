@@ -13,14 +13,14 @@ import (
 // from Codex `config.toml` bytes. Never returns unrelated project entries.
 func ParseCodexRepositoryTrust(configBytes []byte, canonicalRepoPath string) (model.TrustState, error) {
 	if _, ok := normalizeLexicalAbsolute(canonicalRepoPath); !ok {
-		return model.TrustUnknown, ErrInvalidInput
+		return model.TrustUnknown, ErrTrustUnsafePath
 	}
 	if !utf8.Valid(configBytes) {
-		return model.TrustUnknown, ErrInvalidEvidence
+		return model.TrustUnknown, ErrTrustInvalidFormat
 	}
 	var doc map[string]any
 	if err := toml.Unmarshal(configBytes, &doc); err != nil {
-		return model.TrustUnknown, ErrInvalidEvidence
+		return model.TrustUnknown, ErrTrustInvalidFormat
 	}
 	projects, ok := doc["projects"].(map[string]any)
 	if !ok {

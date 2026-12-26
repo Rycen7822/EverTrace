@@ -22,7 +22,6 @@ const (
 	trackedDiffDigestTag = "worktree_tracked_diff_v1"
 	indexDigestTag       = "worktree_index_v1"
 	untrackedDigestTag   = "worktree_untracked_manifest_v1"
-	patchEquivalenceTag  = "worktree_patch_equivalence_v1"
 
 	maxLocatorBytes = 4096
 	maxRefBytes     = 256
@@ -31,9 +30,6 @@ const (
 
 // TrustState aliases Layer 0 model.TrustState per the Go v2 package boundary.
 type TrustState = model.TrustState
-
-// WorktreeProbeResult aliases GitProbeEvidence for the GitProbe interface.
-type WorktreeProbeResult = GitProbeEvidence
 
 var (
 	ErrInvalidInput         = errors.New("repo: invalid input")
@@ -109,15 +105,6 @@ const (
 func (d HostTrustDecision) PermitsContentProbe() bool {
 	return d == HostTrustTrusted
 }
-
-// AncestorStatus is the two-state non-error outcome of `merge-base --is-ancestor`.
-// Exit 128 or any probe failure NEVER maps to StatusNotAncestor; it returns an error.
-type AncestorStatus uint8
-
-const (
-	StatusAncestor AncestorStatus = iota + 1
-	StatusNotAncestor
-)
 
 // UntrackedCaptureScope selects which untracked files `git ls-files --others` enumerates.
 type UntrackedCaptureScope string
@@ -211,9 +198,6 @@ const (
 	FieldTrackedDiffDigest       SnapshotField = "tracked_diff_digest"
 	FieldIndexDigest             SnapshotField = "index_digest"
 	FieldUntrackedManifestDigest SnapshotField = "untracked_manifest_digest"
-	FieldAnchorDigests           SnapshotField = "anchor_digests"
-	FieldDependencyFingerprints  SnapshotField = "dependency_fingerprints"
-	FieldToolchainFingerprint    SnapshotField = "toolchain_fingerprint"
 )
 
 // TransitionKind classifies a WorktreeTransition event.
@@ -245,22 +229,6 @@ const (
 	LineageUnknown      LineageAssessment = "unknown"
 	LineageContradicted LineageAssessment = "contradicted"
 )
-
-// IntegrationKind classifies cross-worktree integration.
-type IntegrationKind string
-
-const (
-	IntegrationFastForward IntegrationKind = "fast_forward"
-	IntegrationMergeCommit IntegrationKind = "merge_commit"
-	IntegrationRebase      IntegrationKind = "rebase"
-	IntegrationCherryPick  IntegrationKind = "cherry_pick"
-	IntegrationSquash      IntegrationKind = "squash"
-	IntegrationManualPatch IntegrationKind = "manual_patch"
-)
-
-func (k IntegrationKind) AncestryBased() bool {
-	return k == IntegrationFastForward || k == IntegrationMergeCommit
-}
 
 // FilesystemIdentity uniquely identifies a directory inode on a mounted filesystem.
 type FilesystemIdentity struct {
@@ -605,69 +573,6 @@ func (t WorktreeTransition) Validate() error {
 	return nil
 }
 
-// IntegrationEvent records cross-worktree merge or patch integration evidence.
-type IntegrationEvent struct {
-	IntegrationEventID            model.IntegrationEventID `json:"integration_event_id"`
-	RepositoryInstanceID          model.RepositoryID       `json:"repository_instance_id"`
-	SourceWorktreeInstanceID      model.WorktreeID         `json:"source_worktree_instance_id"`
-	SourceSnapshotID              model.WorktreeSnapshotID `json:"source_snapshot_id"`
-	DestinationWorktreeInstanceID model.WorktreeID         `json:"destination_worktree_instance_id"`
-	DestinationSnapshotID         model.WorktreeSnapshotID `json:"destination_snapshot_id"`
-	Kind                          IntegrationKind          `json:"kind"`
-	CommitRefs                    []string                 `json:"commit_refs"`
-	PatchEquivalenceRefs          []string                 `json:"patch_equivalence_refs"`
-	ConflictResolutionDetected    bool                     `json:"conflict_resolution_detected"`
-	IntegratedAttemptIDs          []model.AttemptID        `json:"integrated_attempt_ids"`
-	RevalidatedAnchorRefs         []string                 `json:"revalidated_anchor_refs"`
-	EvidenceRefs                  []string                 `json:"evidence_refs"`
-	Assessment                    LineageAssessment        `json:"assessment"`
-}
-
-func (e IntegrationEvent) Validate() error {
-	if len(e.EvidenceRefs) == 0 ||
-		e.IntegrationEventID.Validate() != nil ||
-		e.RepositoryInstanceID.Validate() != nil ||
-		e.SourceWorktreeInstanceID.Validate() != nil ||
-		e.DestinationWorktreeInstanceID.Validate() != nil ||
-		e.SourceSnapshotID.Validate() != nil ||
-		e.DestinationSnapshotID.Validate() != nil {
-		return ErrDomainValidation
-	}
-	seenAttempts := make(map[model.AttemptID]struct{}, len(e.IntegratedAttemptIDs))
-	for _, a := range e.IntegratedAttemptIDs {
-		if _, dup := seenAttempts[a]; dup {
-			return ErrDomainValidation
-		}
-		seenAttempts[a] = struct{}{}
-	}
-	for _, c := range e.CommitRefs {
-		if _, err := ParseGitOid(c); err != nil {
-			return ErrDomainValidation
-		}
-	}
-	if err := requireUniqueStrings(e.CommitRefs); err != nil {
-		return err
-	}
-	for _, list := range [][]string{e.PatchEquivalenceRefs, e.RevalidatedAnchorRefs, e.EvidenceRefs} {
-		for _, ref := range list {
-			if err := validRef(ref); err != nil {
-				return err
-			}
-		}
-		if err := requireUniqueStrings(list); err != nil {
-			return err
-		}
-	}
-	if e.Kind.AncestryBased() != (len(e.CommitRefs) > 0) ||
-		(!e.Kind.AncestryBased() && len(e.PatchEquivalenceRefs) == 0) {
-		return ErrDomainValidation
-	}
-	if e.ConflictResolutionDetected && e.Assessment == LineageProven && len(e.RevalidatedAnchorRefs) == 0 {
-		return ErrDomainValidation
-	}
-	return nil
-}
-
 // RepositoryCurrentView is the store-decoupled in-memory view used by identity resolution.
 type RepositoryCurrentView struct {
 	Repositories map[model.RepositoryID]RepositoryInstance
@@ -727,18 +632,9 @@ func (v *RepositoryCurrentView) KnownHeadOids() []GitOid {
 	return out
 }
 
-// RepositoryReadAuthority evaluates workspace trust and repository read gates.
-type RepositoryReadAuthority interface {
-	EvaluateTrust(ctx context.Context, canonicalPath string) model.TrustState
-	CheckReadGate(ctx context.Context, repoID string) (bool, error)
-}
-
-// GitProbe defines the Layer 2 read-only Git probing interface.
+// GitProbe defines the Layer 2 read-only Git workspace locator seam.
 type GitProbe interface {
 	LocateWorkspace(ctx context.Context, cwd string) (WorkspaceGitLocation, error)
-	ProbeWorktree(ctx context.Context, loc WorkspaceGitLocation, lim ProbeLimits) (WorktreeProbeResult, error)
-	IsAncestor(ctx context.Context, commonDir string, ancestor, descendant GitOid) (AncestorStatus, error)
-	RemoteFingerprint(rawURL string) (string, error)
 }
 
 // --- shared validation helpers ---

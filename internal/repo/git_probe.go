@@ -112,7 +112,7 @@ func ParseValidatedRelativeGitPath(rel string) (ValidatedRelativeGitPath, error)
 func (p ValidatedRelativeGitPath) String() string { return p.value }
 func (p ValidatedRelativeGitPath) IsZero() bool   { return p.value == "" }
 
-// GitProbeOpKind is the closed enumeration of all 16 read-only Git probe ops.
+// GitProbeOpKind is the closed enumeration of all 14 read-only Git probe ops.
 type GitProbeOpKind uint8
 
 const (
@@ -121,9 +121,7 @@ const (
 	OpStatusPorcelainV2Branch
 	OpStatusPorcelainV2
 	OpMergeBase
-	OpMergeBaseIsAncestor
 	OpCatFileBatchCheck
-	OpDiffRawRange
 	OpLsFilesStage
 	OpLsFilesStagePath
 	OpLsTreeHeadPath
@@ -137,15 +135,11 @@ const (
 // GitProbeOp represents one closed, read-only Git invocation.
 // Argv() is the single audited argv builder for the entire package.
 type GitProbeOp struct {
-	Kind       GitProbeOpKind
-	Previous   GitOid
-	Current    GitOid
-	Ancestor   GitOid
-	Descendant GitOid
-	Oid        GitOid
-	Base       GitOid
-	Tip        GitOid
-	Path       ValidatedRelativeGitPath
+	Kind     GitProbeOpKind
+	Previous GitOid
+	Current  GitOid
+	Oid      GitOid
+	Path     ValidatedRelativeGitPath
 }
 
 // Argv builds the exact argument vector for a closed read-only Git operation.
@@ -168,21 +162,11 @@ func (op GitProbeOp) Argv() ([]string, error) {
 			return nil, ErrInvalidInput
 		}
 		return []string{"--no-pager", "merge-base", op.Previous.String(), op.Current.String()}, nil
-	case OpMergeBaseIsAncestor:
-		if op.Ancestor.IsZero() || op.Descendant.IsZero() {
-			return nil, ErrInvalidInput
-		}
-		return []string{"--no-pager", "merge-base", "--is-ancestor", op.Ancestor.String(), op.Descendant.String()}, nil
 	case OpCatFileBatchCheck:
 		if op.Oid.IsZero() {
 			return nil, ErrInvalidInput
 		}
 		return []string{"--no-pager", "cat-file", "--batch-check"}, nil
-	case OpDiffRawRange:
-		if op.Base.IsZero() || op.Tip.IsZero() {
-			return nil, ErrInvalidInput
-		}
-		return []string{"--no-pager", "diff", "--raw", "-z", "--no-ext-diff", "--no-textconv", op.Base.String(), op.Tip.String()}, nil
 	case OpLsFilesStage:
 		return []string{"--no-pager", "ls-files", "--stage", "-z"}, nil
 	case OpLsFilesStagePath:
@@ -212,7 +196,7 @@ func (op GitProbeOp) Argv() ([]string, error) {
 
 func (op GitProbeOp) stdoutLimit(limits ProbeLimits) int {
 	switch op.Kind {
-	case OpDiffRawRange, OpDiffBinary, OpDiffCachedBinary:
+	case OpDiffBinary, OpDiffCachedBinary:
 		return limits.MaxDiffBytes
 	default:
 		return limits.MaxStdoutBytes
@@ -781,29 +765,6 @@ func classifyBatchCheckOutput(out commandOutput, oid GitOid) (batchCheckPresence
 	return presence, nil
 }
 
-// classifyMergeBaseOutput strictly maps exit code 0 -> StatusAncestor,
-// exit code 1 -> StatusNotAncestor, and EVERY other exit code (including 128)
-// or timeout/truncation -> ProbeUnavailableError (NEVER StatusNotAncestor!).
-func classifyMergeBaseOutput(out commandOutput) (AncestorStatus, *ProbeUnavailableError) {
-	if out.timedOut {
-		return 0, &ProbeUnavailableError{Reason: ReasonTimeout}
-	}
-	if out.truncated {
-		return 0, &ProbeUnavailableError{Reason: ReasonOutputLimitExceeded}
-	}
-	if !out.hasCode {
-		return 0, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
-	switch out.code {
-	case 0:
-		return StatusAncestor, nil
-	case 1:
-		return StatusNotAncestor, nil
-	default:
-		return 0, &ProbeUnavailableError{Reason: ReasonCorruptAdminMetadata}
-	}
-}
-
 func classifyContinuityBase(out commandOutput) (*GitOid, *ProbeUnavailableError) {
 	if out.timedOut {
 		return nil, &ProbeUnavailableError{Reason: ReasonTimeout}
@@ -835,73 +796,6 @@ func classifyContinuityBase(out commandOutput) (*GitOid, *ProbeUnavailableError)
 	}
 }
 
-// ProbeIsAncestor executes `git merge-base --is-ancestor` hermetically.
-// Exit 0 -> StatusAncestor; Exit 1 -> StatusNotAncestor; Exit 128 or any error -> error!
-func ProbeIsAncestor(
-	ctx context.Context,
-	repositoryPath string,
-	ancestor GitOid,
-	descendant GitOid,
-	limits ProbeLimits,
-) (AncestorStatus, error) {
-	if err := limits.Validate(); err != nil {
-		return 0, err
-	}
-	if !filepath.IsAbs(repositoryPath) || ancestor.IsZero() || descendant.IsZero() {
-		return 0, ErrInvalidInput
-	}
-	out, perr := runOp(ctx, repositoryPath, GitProbeOp{
-		Kind:       OpMergeBaseIsAncestor,
-		Ancestor:   ancestor,
-		Descendant: descendant,
-	}, limits)
-	if perr != nil {
-		return 0, perr
-	}
-	status, cerr := classifyMergeBaseOutput(out)
-	if cerr != nil {
-		return 0, cerr
-	}
-	return status, nil
-}
-
-// ProbePatchEquivalence compares `diff --raw -z` digests of two commit ranges,
-// returning `("patch:<hex>", true, nil)` when both ranges succeed and match.
-func ProbePatchEquivalence(
-	ctx context.Context,
-	repositoryPath string,
-	baseA, tipA, baseB, tipB GitOid,
-	limits ProbeLimits,
-) (string, bool, error) {
-	if err := limits.Validate(); err != nil {
-		return "", false, err
-	}
-	if !filepath.IsAbs(repositoryPath) || baseA.IsZero() || tipA.IsZero() || baseB.IsZero() || tipB.IsZero() {
-		return "", false, ErrInvalidInput
-	}
-	digestOf := func(base, tip GitOid) (string, bool) {
-		out, perr := runOp(ctx, repositoryPath, GitProbeOp{
-			Kind: OpDiffRawRange,
-			Base: base,
-			Tip:  tip,
-		}, limits)
-		if perr != nil || !out.hasCode || out.code != 0 || out.truncated || out.timedOut {
-			return "", false
-		}
-		d, err := canonical.SHA256(patchEquivalenceTag, 1, canonical.Bytes(out.stdout))
-		if err != nil {
-			return "", false
-		}
-		return hex.EncodeToString(d[:]), true
-	}
-	first, okA := digestOf(baseA, tipA)
-	second, okB := digestOf(baseB, tipB)
-	if okA && okB && first == second {
-		return "patch:" + first, true, nil
-	}
-	return "", false, nil
-}
-
 // ProbeRepository runs the full closed read-only Git probe against candidatePath.
 func ProbeRepository(
 	ctx context.Context,
@@ -913,55 +807,6 @@ func ProbeRepository(
 	knownAdminPaths []string,
 	knownHeadOids []GitOid,
 ) (GitProbeEvidence, error) {
-	return probeRepositoryImpl(ctx, candidatePath, nil, "", trust, evidenceRefs, occurredAtUs, limits, knownAdminPaths, knownHeadOids, false)
-}
-
-// ProbeRepositoryIdentity probes repository identity only (skips working-tree content).
-func ProbeRepositoryIdentity(
-	ctx context.Context,
-	candidatePath string,
-	evidenceRefs []string,
-	occurredAtUs int64,
-	limits ProbeLimits,
-	knownHeadOids []GitOid,
-) (GitProbeEvidence, error) {
-	return probeRepositoryImpl(ctx, candidatePath, nil, "", HostTrustUnknown, evidenceRefs, occurredAtUs, limits, nil, knownHeadOids, true)
-}
-
-// ProbeRepositoryPinned runs the probe anchored at an ABA-immune PinnedDir.
-func ProbeRepositoryPinned(
-	ctx context.Context,
-	pinned *PinnedDir,
-	logicalTargetPath string,
-	trust HostTrustDecision,
-	evidenceRefs []string,
-	occurredAtUs int64,
-	limits ProbeLimits,
-	knownAdminPaths []string,
-	knownHeadOids []GitOid,
-) (GitProbeEvidence, error) {
-	if err := pinned.Validate(); err != nil {
-		return GitProbeEvidence{}, ErrInvalidInput
-	}
-	if !filepath.IsAbs(logicalTargetPath) {
-		return GitProbeEvidence{}, ErrInvalidInput
-	}
-	return probeRepositoryImpl(ctx, pinned.ProcPath(), pinned, logicalTargetPath, trust, evidenceRefs, occurredAtUs, limits, knownAdminPaths, knownHeadOids, false)
-}
-
-func probeRepositoryImpl(
-	ctx context.Context,
-	candidatePath string,
-	pinned *PinnedDir,
-	logicalTargetPath string,
-	trust HostTrustDecision,
-	evidenceRefs []string,
-	occurredAtUs int64,
-	limits ProbeLimits,
-	knownAdminPaths []string,
-	knownHeadOids []GitOid,
-	identityOnly bool,
-) (GitProbeEvidence, error) {
 	if err := limits.Validate(); err != nil {
 		return GitProbeEvidence{}, err
 	}
@@ -971,38 +816,21 @@ func probeRepositoryImpl(
 	runCtx, cancel := effectiveContext(ctx, limits.MaxDuration)
 	defer cancel()
 
-	logicalCandidate := candidatePath
-	if pinned != nil {
-		logicalCandidate = logicalTargetPath
+	if !trust.PermitsContentProbe() {
+		return unavailableEvidence(candidatePath, occurredAtUs, evidenceRefs, ReasonTrustDenied), nil
 	}
 
-	if !identityOnly && !trust.PermitsContentProbe() {
-		return unavailableEvidence(logicalCandidate, occurredAtUs, evidenceRefs, ReasonTrustDenied), nil
-	}
-
-	var (
-		fi  os.FileInfo
-		err error
-	)
-	if pinned != nil {
-		fi, err = os.Stat(candidatePath)
-	} else {
-		fi, err = os.Lstat(candidatePath)
-	}
+	fi, err := os.Lstat(candidatePath)
 	if err != nil {
-		return unavailableEvidence(logicalCandidate, occurredAtUs, evidenceRefs, mapFSError(err)), nil
+		return unavailableEvidence(candidatePath, occurredAtUs, evidenceRefs, mapFSError(err)), nil
 	}
 	if !fi.IsDir() {
-		return unavailableEvidence(logicalCandidate, occurredAtUs, evidenceRefs, ReasonNonGit), nil
+		return unavailableEvidence(candidatePath, occurredAtUs, evidenceRefs, ReasonNonGit), nil
 	}
 
-	commandCwd := candidatePath
-	if pinned == nil {
-		canon, err := filepath.EvalSymlinks(candidatePath)
-		if err != nil {
-			return unavailableEvidence(logicalCandidate, occurredAtUs, evidenceRefs, mapFSError(err)), nil
-		}
-		commandCwd = canon
+	commandCwd, err := filepath.EvalSymlinks(candidatePath)
+	if err != nil {
+		return unavailableEvidence(candidatePath, occurredAtUs, evidenceRefs, mapFSError(err)), nil
 	}
 
 	adminProbes := make([]AdminPathProbe, 0, len(knownAdminPaths))
@@ -1015,7 +843,7 @@ func probeRepositoryImpl(
 	}
 	evidence := GitProbeEvidence{
 		ProbeSchemaVersion:   GitProbeSchemaVersion,
-		CandidatePath:        logicalCandidate,
+		CandidatePath:        candidatePath,
 		OccurredAtUs:         occurredAtUs,
 		EvidenceRefs:         slices.Clone(evidenceRefs),
 		WorktreeListComplete: true,
@@ -1080,12 +908,8 @@ func probeRepositoryImpl(
 	}
 	evidence.WorktreeRootFilesystem = &wtFS
 
-	logicalBase := ""
-	if pinned != nil {
-		logicalBase = logicalTargetPath
-	}
-	gitDirPath := pinnedAbsolutize(commandCwd, logicalBase, lines[2])
-	commonDirPath := pinnedAbsolutize(commandCwd, logicalBase, lines[3])
+	gitDirPath := pinnedAbsolutize(commandCwd, "", lines[2])
+	commonDirPath := pinnedAbsolutize(commandCwd, "", lines[3])
 	if canon, err := filepath.EvalSymlinks(gitDirPath); err == nil {
 		gitDirPath = canon
 	}
@@ -1124,22 +948,14 @@ func probeRepositoryImpl(
 	detached := head.detached
 	evidence.DetachedHead = &detached
 
-	readRemotesFromDisk(commonDirPath, limits, &evidence)
-	readWorktreesFromDisk(commonDirPath, gitDirPath, pinned == nil, refMap, limits, &evidence)
+	gitCfg := readGitConfigOnDisk(commonDirPath, limits)
+	applyRemoteConfigToEvidence(gitCfg, &evidence)
+	readWorktreesFromDisk(commonDirPath, gitDirPath, true, refMap, gitCfg, limits, &evidence)
 
-	if identityOnly {
-		for _, field := range []ProbeField{ProbeFieldTrackedDiff, ProbeFieldIndex, ProbeFieldUntrackedManifest} {
-			evidence.Omissions = append(evidence.Omissions, ProbeOmission{
-				Field:  field,
-				Reason: ReasonTrustDenied,
-			})
-		}
-	} else {
-		if err := probeStatusAndVerifyHead(runCtx, commandCwd, limits, &evidence); err != nil {
-			return GitProbeEvidence{}, err
-		}
-		probeGitOperation(runCtx, commandCwd, limits, &evidence)
+	if err := probeStatusAndVerifyHead(runCtx, commandCwd, limits, &evidence); err != nil {
+		return GitProbeEvidence{}, err
 	}
+	probeGitOperation(runCtx, commandCwd, limits, &evidence)
 	probeContinuity(runCtx, commandCwd, limits, &evidence, knownHeadOids)
 	return evidence, nil
 }
@@ -1591,25 +1407,4 @@ func (DefaultGitProbe) LocateWorkspace(ctx context.Context, cwd string) (Workspa
 		return WorkspaceGitLocation{}, &ProbeUnavailableError{Reason: ReasonNonGit}
 	}
 	return *loc, nil
-}
-
-func (DefaultGitProbe) ProbeWorktree(ctx context.Context, loc WorkspaceGitLocation, lim ProbeLimits) (WorktreeProbeResult, error) {
-	return ProbeRepository(
-		ctx,
-		loc.WorktreePath,
-		HostTrustTrusted,
-		[]string{"git_probe:worktree"},
-		time.Now().UnixMicro(),
-		lim,
-		nil,
-		nil,
-	)
-}
-
-func (DefaultGitProbe) IsAncestor(ctx context.Context, commonDir string, ancestor, descendant GitOid) (AncestorStatus, error) {
-	return ProbeIsAncestor(ctx, commonDir, ancestor, descendant, DefaultProbeLimits())
-}
-
-func (DefaultGitProbe) RemoteFingerprint(rawURL string) (string, error) {
-	return RemoteFingerprint(rawURL)
 }

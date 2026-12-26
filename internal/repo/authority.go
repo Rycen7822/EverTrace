@@ -4,8 +4,9 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 
+	"evertrace/internal/config"
 	"evertrace/internal/model"
 )
 
@@ -42,9 +43,9 @@ type RepositoryGateStore interface {
 	MarkTrustRevoked(ctx context.Context, repoID model.RepositoryID, recordedAtUs int64) error
 }
 
-// ReadAuthority implements EverTrace's exact 3-stage RepositoryReadAuthority:
+// ReadAuthority implements EverTrace's exact 3-stage read authority:
 //
-//	Stage 1: SessionImportPolicy.AllowsWorkspacePath(path) -> false => TrustUnknown (stop)
+//	Stage 1: SessionImportConfig workspace policy -> false => TrustUnknown (stop)
 //	Stage 2: Unavailable => TrustUnknown (fail-closed); else host trust readers
 //	         merged with Untrusted > Trusted > Unknown
 //	Stage 3: Only if Stage 1 passed && Stage 2 != Unavailable && state == Unknown && path != ""
@@ -55,7 +56,7 @@ type ReadAuthority struct {
 	piDir      string
 	agyDir     string
 	observed   ObservedTrustRoots
-	policy     *SessionImportPolicy
+	policy     *config.SessionImportConfig
 	gateStore  RepositoryGateStore
 }
 
@@ -87,50 +88,77 @@ func NewObservedAuthority(obs ObservedTrustRoots) *ReadAuthority {
 	}
 }
 
-// NewRetainedAuthorityFromEnv resolves default host config roots from environment
-// variables (`CODEX_HOME`, `PI_CODING_AGENT_DIR`, `EVERTRACE_AGY_HOME`, `HOME`).
+// NewRetainedAuthorityWithEnv resolves default host config roots from lookupEnv
+// (`CODEX_HOME`, `PI_CODING_AGENT_DIR`, `EVERTRACE_AGY_HOME`, `HOME`).
 // Fails closed to AuthorityUnavailable when none yield a valid lexical absolute path.
-func NewRetainedAuthorityFromEnv() *ReadAuthority {
-	home := os.Getenv("HOME")
+func NewRetainedAuthorityWithEnv(lookupEnv func(string) (string, bool)) *ReadAuthority {
+	if lookupEnv == nil {
+		lookupEnv = os.LookupEnv
+	}
+	get := func(k string) string {
+		v, _ := lookupEnv(k)
+		return v
+	}
+	home := get("HOME")
 
-	codex := os.Getenv("CODEX_HOME")
+	codex := get("CODEX_HOME")
 	if codex == "" && home != "" {
 		codex = filepath.Join(home, ".codex")
 	}
-	if _, ok := normalizeLexicalAbsolute(codex); !ok {
+	if norm, ok := normalizeLexicalAbsolute(codex); ok {
+		codex = norm
+	} else {
 		codex = ""
 	}
 
-	pi := os.Getenv("PI_CODING_AGENT_DIR")
-	if pi == "" && home != "" {
+	pi := get("PI_CODING_AGENT_DIR")
+	switch {
+	case pi == "" && home != "":
 		pi = filepath.Join(home, ".pi", "agent")
+	case pi == "~" && home != "":
+		pi = home
+	case strings.HasPrefix(pi, "~/") && home != "":
+		pi = filepath.Join(home, pi[2:])
 	}
-	if _, ok := normalizeLexicalAbsolute(pi); !ok {
+	if norm, ok := normalizeLexicalAbsolute(pi); ok {
+		pi = norm
+	} else {
 		pi = ""
 	}
 
-	agyBase := os.Getenv("EVERTRACE_AGY_HOME")
+	agyBase := get("EVERTRACE_AGY_HOME")
 	if agyBase == "" && home != "" {
 		agyBase = filepath.Join(home, ".gemini")
 	}
 	agy := ""
 	if agyBase != "" {
-		candidate := filepath.Join(agyBase, "config")
-		if _, ok := normalizeLexicalAbsolute(candidate); ok {
-			agy = candidate
+		if norm, ok := normalizeLexicalAbsolute(filepath.Join(agyBase, "config")); ok {
+			agy = norm
 		}
 	}
 	return NewCurrentConfigAuthority(codex, pi, agy)
 }
 
-// WithPolicy attaches a SessionImportPolicy evaluated in Stage 1.
-func (a *ReadAuthority) WithPolicy(policy *SessionImportPolicy) *ReadAuthority {
+// NewRetainedAuthorityFromEnv resolves default host config roots from the process environment.
+func NewRetainedAuthorityFromEnv() *ReadAuthority {
+	return NewRetainedAuthorityWithEnv(os.LookupEnv)
+}
+
+// WithConfigPolicy attaches a config.SessionImportConfig evaluated in Stage 1.
+func (a *ReadAuthority) WithConfigPolicy(policy *config.SessionImportConfig) *ReadAuthority {
 	cp := *a
 	cp.policy = policy
 	return &cp
 }
 
-// WithGateStore attaches a RepositoryGateStore for CheckReadGate and sticky revocation.
+// WithPolicy attaches a SessionImportPolicy evaluated in Stage 1.
+// TODO(wave2b/3): remove after governance/mcpsvc migrate to WithConfigPolicy.
+func (a *ReadAuthority) WithPolicy(policy *SessionImportPolicy) *ReadAuthority {
+	return a.WithConfigPolicy(policy.asConfig())
+}
+
+// WithGateStore attaches a RepositoryGateStore.
+// TODO(wave2b/3): remove after governance/ops_service stops calling WithGateStore.
 func (a *ReadAuthority) WithGateStore(store RepositoryGateStore) *ReadAuthority {
 	cp := *a
 	cp.gateStore = store
@@ -147,10 +175,10 @@ func (a *ReadAuthority) AllowsWorkspacePath(canonicalPath string) bool {
 	if a == nil || a.policy == nil {
 		return true
 	}
-	return a.policy.AllowsWorkspacePath(canonicalPath)
+	return allowsWorkspacePolicyWithHome(a.policy, canonicalPath, os.Getenv("HOME"))
 }
 
-// EvaluateTrust implements RepositoryReadAuthority.EvaluateTrust.
+// EvaluateTrust evaluates workspace trust across the 3-stage authority pipeline.
 func (a *ReadAuthority) EvaluateTrust(ctx context.Context, canonicalPath string) model.TrustState {
 	return a.EvaluateTrustEvidence(ctx, canonicalPath).State
 }
@@ -227,30 +255,6 @@ func (a *ReadAuthority) EvaluateTrustEvidence(ctx context.Context, canonicalPath
 		}
 	}
 	return result
-}
-
-// CheckReadGate implements RepositoryReadAuthority.CheckReadGate, evaluating
-// sticky repository gates (!purged && !user_disabled && !trust_revoked) AND
-// live 3-stage trust, persisting sticky trust_revoked when Untrusted is observed.
-func (a *ReadAuthority) CheckReadGate(ctx context.Context, repoID string) (bool, error) {
-	if a == nil || a.gateStore == nil {
-		return false, nil
-	}
-	parsedID, err := model.ParseRepositoryID(repoID)
-	if err != nil {
-		return false, ErrInvalidInput
-	}
-	blocked, toRevoke, err := AssessRepositoryReads(ctx, a.gateStore, []model.RepositoryID{parsedID}, a, nil)
-	if err != nil {
-		return false, err
-	}
-	for _, repo := range toRevoke {
-		if err := a.gateStore.MarkTrustRevoked(ctx, repo.RepositoryID, repo.RecordedAtUs); err != nil {
-			return false, err
-		}
-	}
-	_, isBlocked := blocked[parsedID]
-	return !isBlocked, nil
 }
 
 // RepositoryReadGate enforces durable repository read gates:
@@ -339,107 +343,6 @@ func RecordTrustRevocations(ctx context.Context, store RepositoryGateStore, obse
 		changed = true
 	}
 	return changed, nil
-}
-
-// ScopeRow describes a task or worktree row's repository bindings for scope resolution.
-type ScopeRow struct {
-	ObjectKind    string // "task" | "worktree"
-	ObjectID      string
-	RepositoryIDs []model.RepositoryID
-}
-
-// TargetScopeRow describes a persisted row whose controlling repository IDs must be resolved.
-type TargetScopeRow struct {
-	RowID        string
-	ObjectKind   string // e.g. "source_receipt", "evidence_surface", "atom", ...
-	RepositoryID string
-	WorktreeID   string
-	TaskID       string
-}
-
-// ResolveRowRepositoryContexts derives controlling repository IDs for each row
-// while enforcing physical source scope isolation (access.rs:169-230):
-// `source_receipt`/`evidence_surface` rows carrying a direct repository_id or
-// worktree_id NEVER inherit unrelated task_id scopes. Missing or duplicate scope
-// rows fail closed with ErrStoreCorrupt.
-func ResolveRowRepositoryContexts(
-	scopeRows []ScopeRow,
-	targetRows []TargetScopeRow,
-) (map[string][]model.RepositoryID, error) {
-	scopeRefs := func(row TargetScopeRow) (taskRef, wtRef string) {
-		physicalSource := (row.ObjectKind == "source_receipt" || row.ObjectKind == "evidence_surface") &&
-			(row.RepositoryID != "" || row.WorktreeID != "")
-		if !physicalSource {
-			taskRef = row.TaskID
-		}
-		wtRef = row.WorktreeID
-		return taskRef, wtRef
-	}
-
-	requested := make(map[string]struct{})
-	for _, row := range targetRows {
-		tRef, wRef := scopeRefs(row)
-		if tRef != "" {
-			requested[tRef] = struct{}{}
-		}
-		if wRef != "" {
-			requested[wRef] = struct{}{}
-		}
-	}
-
-	scopes := make(map[string][]model.RepositoryID, len(requested))
-	for _, sr := range scopeRows {
-		if sr.ObjectKind != "task" && sr.ObjectKind != "worktree" {
-			continue
-		}
-		if _, needed := requested[sr.ObjectID]; !needed {
-			continue
-		}
-		if sr.ObjectKind == "worktree" && len(sr.RepositoryIDs) != 1 {
-			return nil, ErrStoreCorrupt
-		}
-		for _, rid := range sr.RepositoryIDs {
-			if err := rid.Validate(); err != nil {
-				return nil, ErrStoreCorrupt
-			}
-		}
-		if _, dup := scopes[sr.ObjectID]; dup {
-			return nil, ErrStoreCorrupt
-		}
-		scopes[sr.ObjectID] = slices.Clone(sr.RepositoryIDs)
-	}
-
-	out := make(map[string][]model.RepositoryID, len(targetRows))
-	for _, row := range targetRows {
-		set := make(map[model.RepositoryID]struct{})
-		if row.RepositoryID != "" {
-			rid, err := model.ParseRepositoryID(row.RepositoryID)
-			if err != nil {
-				return nil, ErrStoreCorrupt
-			}
-			set[rid] = struct{}{}
-		}
-		tRef, wRef := scopeRefs(row)
-		for _, ref := range []string{tRef, wRef} {
-			if ref == "" {
-				continue
-			}
-			rids, ok := scopes[ref]
-			if !ok {
-				return nil, ErrStoreCorrupt
-			}
-			for _, rid := range rids {
-				set[rid] = struct{}{}
-			}
-		}
-		list := make([]model.RepositoryID, 0, len(set))
-		for rid := range set {
-			list = append(list, rid)
-		}
-		slices.Sort(list)
-		out[row.RowID] = list
-	}
-	return out, nil
 }
 
 func mergeTrustEvidenceList(items []model.TrustEvidence) model.TrustEvidence {

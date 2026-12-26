@@ -662,88 +662,39 @@ func TestMainRepoMoveUpdatesPathAndRebasesLinkedAdminPaths(t *testing.T) {
 	}
 }
 
-func TestResolveIntegrationAncestryAndPatchEquivalence(t *testing.T) {
+func TestRepositoryCurrentViewMatchesEvidenceContinuityUnbornFirstCommit(t *testing.T) {
 	view := NewRepositoryCurrentView()
 	repoID := model.NewRepositoryID()
-	wtA := model.NewWorktreeID()
-	wtB := model.NewWorktreeID()
-	snapA := model.NewWorktreeSnapshotID()
-	snapB := model.NewWorktreeSnapshotID()
-	headA := mustOid(t, "a").String()
-	headB := mustOid(t, "b").String()
-	branch := "refs/heads/main"
-	pathA, pathB := "/repo/a", "/repo/b"
-
-	view.Worktrees[wtA] = WorktreeInstance{
-		WorktreeInstanceID:   wtA,
+	wtID := model.NewWorktreeID()
+	snapID := model.NewWorktreeSnapshotID()
+	wtPath := "/repo/unborn"
+	view.Worktrees[wtID] = WorktreeInstance{
+		WorktreeInstanceID:   wtID,
 		WorktreeRevision:     1,
 		RepositoryInstanceID: repoID,
 		Kind:                 WorktreeMain,
 		Lifecycle:            LifecycleActive,
-		CurrentPath:          &pathA,
-		CurrentSnapshotID:    &snapA,
+		CurrentPath:          &wtPath,
+		CurrentSnapshotID:    &snapID,
 		CreatedEventRef:      "ref:1",
 	}
-	view.Worktrees[wtB] = WorktreeInstance{
-		WorktreeInstanceID:   wtB,
-		WorktreeRevision:     1,
-		RepositoryInstanceID: repoID,
-		Kind:                 WorktreeLinked,
-		Lifecycle:            LifecycleActive,
-		CurrentPath:          &pathB,
-		CurrentSnapshotID:    &snapB,
-		CreatedEventRef:      "ref:1",
-	}
-	view.Snapshots[snapA] = WorktreeSnapshot{
-		WorktreeSnapshotID: snapA, WorktreeInstanceID: wtA, HeadOid: &headA, BranchRef: &branch,
-		GitOperation: GitOpNone, CapturedAtUs: 10, EvidenceRefs: []string{"ref:a"}, CaptureStatus: SnapshotComplete,
-	}
-	view.Snapshots[snapB] = WorktreeSnapshot{
-		WorktreeSnapshotID: snapB, WorktreeInstanceID: wtB, HeadOid: &headB, BranchRef: &branch,
-		GitOperation: GitOpNone, CapturedAtUs: 20, EvidenceRefs: []string{"ref:b"}, CaptureStatus: SnapshotComplete,
+	view.Snapshots[snapID] = WorktreeSnapshot{
+		WorktreeSnapshotID: snapID,
+		WorktreeInstanceID: wtID,
+		GitOperation:       GitOpNone,
+		CapturedAtUs:       10,
+		EvidenceRefs:       []string{"ref:1"},
+		CaptureStatus:      SnapshotComplete,
 	}
 
-	isAnc := true
-	notAnc := false
-	resProven, err := ResolveIntegration(view, IntegrationEvidence{
-		SourceWorktreeInstanceID:      wtA,
-		DestinationWorktreeInstanceID: wtB,
-		SourceSnapshotID:              snapA,
-		DestinationSnapshotID:         snapB,
-		Kind:                          IntegrationMergeCommit,
-		Ancestry:                      &isAnc,
-		HostEventRef:                  "host:merge",
-		EvidenceRefs:                  []string{"ev:1"},
-		OccurredAtUs:                  30,
-	})
-	if err != nil || resProven.Integrations[0].Assessment != LineageProven {
-		t.Fatalf("expected Proven merge integration, got (%+v, %v)", resProven, err)
+	firstCommit := mustOid(t, "1")
+	if !view.MatchesEvidenceContinuity(repoID, &GitProbeEvidence{HeadOid: &firstCommit}) {
+		t.Fatalf("expected unborn repository to match its first commit")
 	}
-
-	resContra, err := ResolveIntegration(view, IntegrationEvidence{
-		SourceWorktreeInstanceID:      wtA,
-		DestinationWorktreeInstanceID: wtB,
-		SourceSnapshotID:              snapA,
-		DestinationSnapshotID:         snapB,
-		Kind:                          IntegrationMergeCommit,
-		Ancestry:                      &notAnc,
-		EvidenceRefs:                  []string{"ev:2"},
-		OccurredAtUs:                  31,
-	})
-	if err != nil || resContra.Integrations[0].Assessment != LineageContradicted {
-		t.Fatalf("expected Contradicted when ancestry=false, got (%+v, %v)", resContra, err)
+	if !view.MatchesEvidenceContinuity(repoID, &GitProbeEvidence{}) {
+		t.Fatalf("expected unborn repository to match unborn evidence")
 	}
-
-	// Non-ancestry integration without patch equivalence refs fails closed.
-	if _, err := ResolveIntegration(view, IntegrationEvidence{
-		SourceWorktreeInstanceID:      wtA,
-		DestinationWorktreeInstanceID: wtB,
-		SourceSnapshotID:              snapA,
-		DestinationSnapshotID:         snapB,
-		Kind:                          IntegrationCherryPick,
-		EvidenceRefs:                  []string{"ev:3"},
-		OccurredAtUs:                  32,
-	}); err == nil {
-		t.Fatalf("expected InsufficientEvidence for cherry-pick without patch_equivalence_refs")
+	if view.MatchesEvidenceContinuity(repoID, &GitProbeEvidence{RefTips: []RefTip{{Name: "refs/heads/main", Oid: firstCommit}}}) {
+		t.Fatalf("unborn evidence with non-empty ref tips must not match unborn repository")
 	}
 }

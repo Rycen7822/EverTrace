@@ -2,13 +2,13 @@ package repo
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
 
+	"evertrace/internal/config"
 	"evertrace/internal/model"
 )
 
@@ -75,7 +75,7 @@ func TestThreeStageAuthorityMatrixAndUntrustedDominance(t *testing.T) {
 	}
 
 	// Stage 1: Policy exclusions / opt-in-only block BEFORE Stage 3 default-trust!
-	gatedOptIn := auth.WithPolicy(&SessionImportPolicy{
+	gatedOptIn := auth.WithConfigPolicy(&config.SessionImportConfig{
 		OptInOnly:    true,
 		IncludePaths: []string{repoCLI},
 	})
@@ -279,11 +279,22 @@ func TestStickyTrustRevokedAndReadGates(t *testing.T) {
 			},
 		},
 	}
-	auth := NewCurrentConfigAuthority(codexDir, "", "").WithGateStore(store)
+	auth := NewCurrentConfigAuthority(codexDir, "", "")
 	ctx := context.Background()
+	checkReadGate := func(id model.RepositoryID) (bool, error) {
+		blocked, toRevoke, err := AssessRepositoryReads(ctx, store, []model.RepositoryID{id}, auth, nil)
+		if err != nil {
+			return false, err
+		}
+		if _, err := RecordTrustRevocations(ctx, store, toRevoke, 0); err != nil {
+			return false, err
+		}
+		_, isBlocked := blocked[id]
+		return !isBlocked, nil
+	}
 
 	// Initially unlisted -> allowed.
-	ok, err := auth.CheckReadGate(ctx, repoID.String())
+	ok, err := checkReadGate(repoID)
 	if err != nil || !ok {
 		t.Fatalf("expected initially allowed, got (%v, %v)", ok, err)
 	}
@@ -291,7 +302,7 @@ func TestStickyTrustRevokedAndReadGates(t *testing.T) {
 	// Mark untrusted in Codex config -> blocked AND durably sets sticky trust_revoked=true!
 	cfgPath := filepath.Join(codexDir, "config.toml")
 	writeFile600(t, cfgPath, fmt.Appendf(nil, "[projects.%q]\ntrust_level = \"untrusted\"\n", repoPath))
-	ok, err = auth.CheckReadGate(ctx, repoID.String())
+	ok, err = checkReadGate(repoID)
 	if err != nil || ok {
 		t.Fatalf("expected untrusted repo blocked, got (%v, %v)", ok, err)
 	}
@@ -303,7 +314,7 @@ func TestStickyTrustRevokedAndReadGates(t *testing.T) {
 	if err := os.Remove(cfgPath); err != nil {
 		t.Fatal(err)
 	}
-	ok, err = auth.CheckReadGate(ctx, repoID.String())
+	ok, err = checkReadGate(repoID)
 	if err != nil || ok {
 		t.Fatalf("sticky trust_revoked must keep repo blocked even after config removal, got (%v, %v)", ok, err)
 	}
@@ -319,52 +330,39 @@ func TestStickyTrustRevokedAndReadGates(t *testing.T) {
 	store.states[disabledID] = RepositoryGateState{
 		Repository: RepositoryInstance{RepositoryID: disabledID, CurrentPath: repoPath, UserDisabled: true},
 	}
-	if ok, err := auth.CheckReadGate(ctx, purgedID.String()); err != nil || ok {
+	if ok, err := checkReadGate(purgedID); err != nil || ok {
 		t.Fatalf("purged repo must stay blocked")
 	}
-	if ok, err := auth.CheckReadGate(ctx, disabledID.String()); err != nil || ok {
+	if ok, err := checkReadGate(disabledID); err != nil || ok {
 		t.Fatalf("user_disabled repo must stay blocked")
 	}
 }
 
-func TestPhysicalRowScopeIsolation(t *testing.T) {
-	repoA := model.NewRepositoryID()
-	repoB := model.NewRepositoryID()
-	taskID := model.NewTaskID().String()
-	wtID := model.NewWorktreeID().String()
+func TestNewRetainedAuthorityWithEnvExpandsPiTildeAndFailsClosed(t *testing.T) {
+	ResetTrustCaches()
+	dir := makePrivateTempDir(t)
+	customPi := filepath.Join(dir, "custom-pi")
+	mkdir700(t, customPi)
+	repoPath := "/tmp/env-pi-untrusted"
+	writeFile600(t, filepath.Join(customPi, "trust.json"), fmt.Appendf(nil, "{%q: false}\n", repoPath))
 
-	scopes := []ScopeRow{
-		{ObjectKind: "task", ObjectID: taskID, RepositoryIDs: []model.RepositoryID{repoB}},
-		{ObjectKind: "worktree", ObjectID: wtID, RepositoryIDs: []model.RepositoryID{repoA}},
+	env := map[string]string{
+		"HOME":                dir,
+		"PI_CODING_AGENT_DIR": "~/custom-pi",
 	}
-	rows := []TargetScopeRow{
-		// Physical source_receipt carrying direct repository_id MUST NOT inherit task_id's repoB!
-		{RowID: "row-physical-repo", ObjectKind: "source_receipt", RepositoryID: repoA.String(), TaskID: taskID},
-		// Physical evidence_surface carrying direct worktree_id MUST NOT inherit task_id's repoB!
-		{RowID: "row-physical-wt", ObjectKind: "evidence_surface", WorktreeID: wtID, TaskID: taskID},
-		// Non-physical atom DOES inherit both direct repoA and task_id's repoB.
-		{RowID: "row-atom", ObjectKind: "atom", RepositoryID: repoA.String(), TaskID: taskID},
-	}
-
-	got, err := ResolveRowRepositoryContexts(scopes, rows)
-	if err != nil {
-		t.Fatalf("ResolveRowRepositoryContexts: %v", err)
-	}
-	if len(got["row-physical-repo"]) != 1 || got["row-physical-repo"][0] != repoA {
-		t.Fatalf("physical source_receipt leaked task repo: %v", got["row-physical-repo"])
-	}
-	if len(got["row-physical-wt"]) != 1 || got["row-physical-wt"][0] != repoA {
-		t.Fatalf("physical evidence_surface leaked task repo: %v", got["row-physical-wt"])
-	}
-	if len(got["row-atom"]) != 2 {
-		t.Fatalf("atom should inherit both repoA and task repoB, got %v", got["row-atom"])
-	}
-
-	// Missing scope row fails closed with ErrStoreCorrupt.
-	_, err = ResolveRowRepositoryContexts(nil, []TargetScopeRow{
-		{RowID: "row-missing", ObjectKind: "atom", TaskID: taskID},
+	auth := NewRetainedAuthorityWithEnv(func(k string) (string, bool) {
+		v, ok := env[k]
+		return v, ok
 	})
-	if !errors.Is(err, ErrStoreCorrupt) {
-		t.Fatalf("expected ErrStoreCorrupt on missing scope row, got %v", err)
+	if !auth.Available() {
+		t.Fatalf("expected available authority")
+	}
+	if got := auth.EvaluateTrust(context.Background(), repoPath); got != model.TrustUntrusted {
+		t.Fatalf("expected Pi ~/custom-pi trust.json Untrusted, got %s", got)
+	}
+
+	emptyAuth := NewRetainedAuthorityWithEnv(func(string) (string, bool) { return "", false })
+	if emptyAuth.Available() {
+		t.Fatalf("empty env must produce unavailable authority")
 	}
 }

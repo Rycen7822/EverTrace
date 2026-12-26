@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"evertrace/internal/config"
 	"evertrace/internal/model"
 	"evertrace/internal/security"
 )
@@ -22,11 +23,23 @@ const (
 )
 
 // SessionImportPolicy mirrors EverTrace's SessionImportConfig path policy gate
-// evaluated in Stage 1 of RepositoryReadAuthority BEFORE host trust or default trust.
+// evaluated in Stage 1 of ReadAuthority BEFORE host trust or default trust.
+// TODO(wave2b/3): remove after governance/mcpsvc migrate to WithConfigPolicy.
 type SessionImportPolicy struct {
 	OptInOnly    bool
 	IncludePaths []string
 	ExcludePaths []string
+}
+
+func (p *SessionImportPolicy) asConfig() *config.SessionImportConfig {
+	if p == nil {
+		return nil
+	}
+	return &config.SessionImportConfig{
+		OptInOnly:    p.OptInOnly,
+		IncludePaths: p.IncludePaths,
+		ExcludePaths: p.ExcludePaths,
+	}
 }
 
 // AllowsWorkspacePath evaluates the policy using the current process HOME.
@@ -35,82 +48,22 @@ func (p *SessionImportPolicy) AllowsWorkspacePath(workspace string) bool {
 }
 
 // AllowsWorkspacePathWithHome evaluates exclude_paths, opt_in_only, and
-// include_paths on path-component boundaries (matching Rust SessionImportConfig).
+// include_paths on path-component boundaries via config.SessionImportConfig.
 func (p *SessionImportPolicy) AllowsWorkspacePathWithHome(workspace, home string) bool {
 	if p == nil {
 		return true
 	}
-	if workspace == "" {
-		return !p.OptInOnly
-	}
-	normWS, ok := normalizePolicyPath(workspace, home)
-	if !ok {
-		return false
-	}
-	for _, pat := range p.ExcludePaths {
-		normPat, ok := normalizePolicyPath(pat, home)
-		if !ok {
-			return false
-		}
-		if pathHasComponentPrefix(normWS, normPat) {
-			return false
-		}
-	}
-	if !p.OptInOnly {
-		return true
-	}
-	for _, pat := range p.IncludePaths {
-		normPat, ok := normalizePolicyPath(pat, home)
-		if ok && pathHasComponentPrefix(normWS, normPat) {
-			return true
-		}
-	}
-	return false
+	return allowsWorkspacePolicyWithHome(p.asConfig(), workspace, home)
 }
 
-func normalizePolicyPath(value, home string) (string, bool) {
-	if value == "" || !utf8.ValidString(value) {
-		return "", false
+func allowsWorkspacePolicyWithHome(cfg *config.SessionImportConfig, workspace, home string) bool {
+	if cfg == nil {
+		return true
 	}
-	for _, r := range value {
-		if unicode.IsControl(r) {
-			return "", false
-		}
+	if workspace == "" {
+		return cfg.AllowsOptionalWorkspacePathWithHome(nil, home)
 	}
-	var expanded string
-	switch {
-	case value == "~":
-		if home == "" {
-			return "", false
-		}
-		expanded = home
-	case strings.HasPrefix(value, "~/"):
-		if home == "" {
-			return "", false
-		}
-		expanded = filepath.Join(home, value[2:])
-	case strings.HasPrefix(value, "/"):
-		expanded = value
-	default:
-		return "", false
-	}
-	if !strings.HasPrefix(expanded, "/") {
-		return "", false
-	}
-	var parts []string
-	for _, seg := range strings.Split(expanded, "/") {
-		switch seg {
-		case "", ".":
-		case "..":
-			return "", false
-		default:
-			parts = append(parts, seg)
-		}
-	}
-	if len(parts) == 0 {
-		return "/", true
-	}
-	return "/" + strings.Join(parts, "/"), true
+	return cfg.AllowsWorkspacePathWithHome(workspace, home)
 }
 
 func normalizeLexicalAbsolute(raw string) (string, bool) {
@@ -136,16 +89,6 @@ func normalizeLexicalAbsolute(raw string) (string, bool) {
 		return "/", true
 	}
 	return "/" + strings.Join(parts, "/"), true
-}
-
-func pathHasComponentPrefix(path, prefix string) bool {
-	if path == "" || prefix == "" || path[0] != '/' || prefix[0] != '/' {
-		return false
-	}
-	if prefix == "/" || path == prefix {
-		return true
-	}
-	return len(path) > len(prefix) && strings.HasPrefix(path, prefix) && path[len(prefix)] == '/'
 }
 
 // CombineTrust merges two TrustEvidence values with strict precedence:
@@ -295,7 +238,7 @@ func ancestorsAreRealDirs(path string, allowMissing bool) bool {
 	cur := filepath.Clean(path)
 	for {
 		var st unix.Stat_t
-		err := lstatNoEINTR(cur, &st)
+		err := security.LstatNoEINTR(cur, &st)
 		if err != nil {
 			if allowMissing && errors.Is(err, unix.ENOENT) {
 				parent := filepath.Dir(cur)
@@ -328,12 +271,12 @@ func readConfinedOwnerFile(ctx context.Context, adapterRoot, fileName string) (c
 		return cachedTrustFile{}, false
 	}
 	var rootSt, fileSt unix.Stat_t
-	if err := lstatNoEINTR(adapterRoot, &rootSt); err != nil {
+	if err := security.LstatNoEINTR(adapterRoot, &rootSt); err != nil {
 		globalTrustFileCache.Evict(key)
 		return cachedTrustFile{}, false
 	}
 	filePath := filepath.Join(adapterRoot, fileName)
-	if err := lstatNoEINTR(filePath, &fileSt); err != nil {
+	if err := security.LstatNoEINTR(filePath, &fileSt); err != nil {
 		globalTrustFileCache.Evict(key)
 		return cachedTrustFile{}, false
 	}
@@ -380,7 +323,7 @@ func readConfinedOwnerFile(ctx context.Context, adapterRoot, fileName string) (c
 	}
 
 	var afterSt unix.Stat_t
-	if err := lstatNoEINTR(filePath, &afterSt); err != nil ||
+	if err := security.LstatNoEINTR(filePath, &afterSt); err != nil ||
 		afterSt.Mode&unix.S_IFMT != unix.S_IFREG ||
 		afterSt.Uid != euid ||
 		afterSt.Mode&0o022 != 0 ||
