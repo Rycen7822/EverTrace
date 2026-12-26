@@ -1,0 +1,480 @@
+<div
+  class="system-deck"
+  data-system-frontier="{{.Frontier}}"
+  data-repo-count="{{.Metrics.RepoCount}}"
+  data-active-jobs="{{.Metrics.ActiveTabJobs}}"
+  data-scheduler-paused="{{if .Metrics.SchedulerPaused}}1{{else}}0{{end}}"
+>
+  <div class="system-tab-panel" id="sys-panel-overview" role="tabpanel" aria-labelledby="sys-tab-overview" data-system-tab-panel="overview">
+    <section class="system-section" data-system-card="diagnostics">
+      <div class="system-section-head">
+        <div>
+          <h2>运行状态与今日用量</h2>
+          <p class="muted">本地服务状态、客户端接入概况与今日大模型预算使用情况。</p>
+        </div>
+        {{- if .Metrics.ObjectsCountLabel}}
+        <span class="badge" title="当前事件水位 #{{.Frontier}}">已存储 {{.Metrics.ObjectsCountLabel}} 条对象</span>
+        {{- end}}
+      </div>
+
+      <div class="system-summary-strip">
+        <div class="system-metric">
+          <span class="system-metric-label">本地服务</span>
+          <div class="system-metric-value">
+            <span class="status-dot{{if .Metrics.SchedulerPaused}} warn{{end}}" data-system-daemon-dot></span>
+            <span data-system-daemon-mode>{{if .Metrics.SchedulerPaused}}运行中（仅浏览）{{else}}正常运行{{end}}</span>
+          </div>
+          <p class="system-metric-sub" title="完整配置指纹：{{.Diagnostics.ConfigHash}}">
+            {{- if .Metrics.SchedulerPaused -}}
+              后台调度已暂停 · 水位 #{{.Frontier}}
+            {{- else -}}
+              配置 v{{.Diagnostics.ConfigVersion}} · 水位 #{{.Frontier}}
+            {{- end -}}
+          </p>
+        </div>
+
+        <div class="system-metric">
+          <span class="system-metric-label">AI 客户端</span>
+          <div class="system-metric-value">
+            {{.Metrics.ConnectedHostCount}} / {{.Metrics.TotalHostCount}} 已接入
+          </div>
+          <p class="system-metric-sub">
+            {{- if .Metrics.ConnectedHostNames}}
+              {{join .Metrics.ConnectedHostNames "、"}} 已就绪
+            {{- else}}
+              尚未配置本地客户端
+            {{- end}}
+          </p>
+        </div>
+
+        <div class="system-metric">
+          <span class="system-metric-label">今日大模型用量</span>
+          <div class="system-metric-value">
+            {{- if eq .Metrics.LLMState "disabled"}}
+              已关闭
+            {{- else if .Metrics.HasLLMCallsCount}}
+              {{- if .Metrics.LLMCallsUnlimited}}
+                {{.Metrics.LLMCallsCount}} 次（无上限）
+              {{- else}}
+                {{.Metrics.LLMCallsCount}}{{- if .Metrics.LLMCallsLimit}} / {{.Metrics.LLMCallsLimit}}{{end}} 次
+              {{- end}}
+            {{- else}}
+              {{.Metrics.LLMStateLabel}}
+            {{- end}}
+          </div>
+          {{- if .Metrics.LLMCallsPct}}
+          <progress
+            class="usage-meter"
+            value="{{.Metrics.LLMCallsPct}}"
+            max="100"
+            aria-label="今日大模型调用配额使用率 {{.Metrics.LLMCallsPct}}%"
+          ></progress>
+          {{- end}}
+          <p class="system-metric-sub">
+            {{- if .Metrics.LLMWallCount}}
+              耗时 {{.Metrics.LLMWallCount}}{{- if .Metrics.LLMWallLimit}} / {{.Metrics.LLMWallLimit}}{{end}}
+              {{- if .Metrics.LLMTokensSummary}} · {{.Metrics.LLMTokensSummary}}{{end}}
+            {{- else}}
+              暂无今日大模型调用记录
+            {{- end}}
+          </p>
+        </div>
+
+        <div class="system-metric">
+          <span class="system-metric-label">后台任务队列</span>
+          <div class="system-metric-value">
+            {{- if .Metrics.SchedulerPaused}}
+              调度已暂停
+            {{- else if .Metrics.JobsLeased}}
+              执行中 {{.Metrics.JobsLeasedLabel}}{{- if .Metrics.JobsPrimary}} · 待处理 {{.Metrics.JobsPrimaryLabel}}{{end}}
+            {{- else if .Metrics.JobsPrimary}}
+              待处理 {{.Metrics.JobsPrimaryLabel}} 项
+            {{- else if .Metrics.JobsNorm}}
+              待整理 {{.Metrics.JobsNormLabel}} 条消息
+            {{- else}}
+              当前空闲
+            {{- end}}
+          </div>
+          <p class="system-metric-sub">
+            {{- if .Metrics.SchedulerPaused}}
+              {{- if or .Metrics.JobsPrimary .Metrics.JobsNorm}}
+                {{- if .Metrics.JobsPrimary}}待处理 {{.Metrics.JobsPrimaryLabel}} 项{{end -}}
+                {{- if and .Metrics.JobsPrimary .Metrics.JobsNorm}} · {{end -}}
+                {{- if .Metrics.JobsNorm}}格式整理 {{.Metrics.JobsNormLabel}} 条{{end}} ·
+              {{- else}}
+                队列为空 ·
+              {{- end}}
+            {{- else if and (or .Metrics.JobsLeased .Metrics.JobsPrimary) .Metrics.JobsNorm}}
+              另 {{.Metrics.JobsNormLabel}} 条格式整理待处理 ·
+            {{- else if .Metrics.JobsFailed}}
+              历史失败 {{.Metrics.JobsFailedLabel}} 次 ·
+            {{- end}}
+            <button type="button" class="text-button inline-jump" data-jump-system-tab="jobs">查看任务 →</button>
+          </p>
+        </div>
+      </div>
+
+      <details class="compact-meta">
+        <summary>开发者诊断：底层存储与全部指标（{{len .Tables}} 张表 · {{len .Checks}} 项）</summary>
+        <p class="muted system-fold-meta">
+          配置 v{{.Diagnostics.ConfigVersion}} · 算法 v{{.Diagnostics.AlgorithmRevision}} · 指纹
+          <code class="inline-code" title="{{.Diagnostics.ConfigHash}}">{{slicePrefix .Diagnostics.ConfigHash 12}}</code>
+        </p>
+        <div class="system-diag-grid">
+          <div>
+            <h3>存储表检查点</h3>
+            <dl class="system-diag-list">
+              {{- range .Tables}}
+              <div class="system-diag-row">
+                <dt>{{.DisplayName}}</dt>
+                <dd>
+                  {{- if .Version}}v{{.Version}} · {{end -}}
+                  检查点 {{if .Checkpoint}}{{.Checkpoint}}{{else}}未记录{{end}}
+                </dd>
+              </div>
+              {{- end}}
+            </dl>
+          </div>
+          <div>
+            <h3>全部运行与配额指标</h3>
+            <dl class="system-diag-list">
+              {{- range .Checks}}
+              <div class="system-diag-row">
+                <dt title="{{.Name}}">{{.DisplayName}}</dt>
+                <dd>
+                  <span class="status-pill status-pill-{{.StateTone}}">{{.StateLabel}}</span>
+                  {{- if .HasCountLabel}}
+                    <span>{{.CountLabel}}</span>
+                  {{- end}}
+                  {{- if .HasLimitLabel}}
+                    <span class="muted">
+                      / {{.LimitLabel}}{{- if .HasRemainingLabel}}（余 {{.RemainingLabel}}）{{end}}
+                    </span>
+                  {{- end}}
+                </dd>
+              </div>
+              {{- end}}
+            </dl>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <section class="system-section" data-system-card="host">
+      <div class="system-section-head">
+        <div>
+          <h2>AI 客户端接入</h2>
+          <p class="muted">接入本地 AI 编程工具后，EverTrace 会自动记录对话并提炼记忆。</p>
+        </div>
+      </div>
+
+      <div class="system-item-list">
+        {{- range .RegisteredHosts}}
+        <div class="system-item-row">
+          <div class="system-item-info">
+            <div class="system-item-title-row">
+              <strong>{{.DisplayLabel}}</strong>
+              <span class="status-pill {{if .WiringVerified}}status-pill-ok{{else}}status-pill-muted{{end}}">
+                {{if .WiringVerified}}已接入{{else}}未配置{{end}}
+              </span>
+            </div>
+            <p class="muted">
+              {{- if .WiringVerified}}
+                已检测到本地集成配置，可随时运行检测以确认上报通道正常。
+              {{- else}}
+                尚未在客户端完成本地集成配置；完成配置后即可运行连接检测。
+              {{- end}}
+            </p>
+          </div>
+          <div class="system-item-action">
+            <button
+              type="button"
+              class="button"
+              data-run-host-check="{{.HostID}}"
+              {{- if not .WiringVerified}} disabled title="需先在客户端完成本地集成配置"{{end}}
+            >
+              检测连接
+            </button>
+          </div>
+        </div>
+        {{- else}}
+        <p class="system-inline-note">暂无可检测的本地客户端集成。</p>
+        {{- end}}
+      </div>
+
+      {{- with .Metrics.HostDiagnostic}}
+      <p class="system-inline-note{{if .IsOK}} system-inline-note-ok{{end}}" id="host-check-status" role="status">
+        {{- if .SimulatedLocalSmoke}}最近模拟冒烟（非实际宿主投递）{{else}}最近检测{{end}}：{{.StatusLabel}} ·
+        本地通道{{if .NativeOK}}已验证{{else}}未观测{{end}} ·
+        MCP 响应{{if .McpOK}}已验证{{else}}未观测{{end}}
+        {{- if .HasCaptureOK}} · 采集回执{{if .CaptureOK}}已入库{{else}}未观测{{end}}{{end -}}
+        {{- if .SimulatedLocalSmoke}}（实际宿主触发需在新 Antigravity 会话中验证）{{end}}
+      </p>
+      {{- else}}
+      <p class="system-inline-note" id="host-check-status" role="status">
+        本次启动后尚未运行连接检测。检测仅验证本地上报链路，不会触发付费模型调用。
+      </p>
+      {{- end}}
+    </section>
+  </div>
+
+  <div class="system-tab-panel" id="sys-panel-projects" role="tabpanel" aria-labelledby="sys-tab-projects" data-system-tab-panel="projects" hidden>
+    <section class="system-section" data-system-card="repos">
+      <div class="system-section-head">
+        <div>
+          <h2>项目读取权限</h2>
+          <p class="muted">控制 EverTrace 可读取和扫描的本地代码项目；禁用后将停止索引新变更。</p>
+        </div>
+      </div>
+
+      {{- if .Repositories}}
+      <div class="system-item-list">
+        {{- range .Repositories}}
+        <div class="system-repo-row" data-repo-id="{{.RepositoryID}}" data-repo-rev="{{.RepositoryRevision}}">
+          <div class="system-repo-top">
+            <div class="system-item-info">
+              <div class="system-item-title-row">
+                <strong>{{if .DisplayName}}{{.DisplayName}}{{else}}{{shortRef .RepositoryID}}{{end}}</strong>
+                {{- if .Purged}}
+                  <span class="status-pill status-pill-muted">已清空</span>
+                {{- else if .ReadAllowed}}
+                  <span class="status-pill status-pill-ok">允许读取</span>
+                {{- else}}
+                  <span class="status-pill status-pill-warn">已禁用</span>
+                {{- end}}
+                <span class="system-mono-id" title="{{.RepositoryID}}">{{shortRef .RepositoryID}}</span>
+              </div>
+            </div>
+            <div class="system-actions">
+              <button
+                type="button"
+                class="button{{if and (not .ReadAllowed) (not .Purged)}} button-primary{{end}}"
+                data-repo-access="enable"
+                {{- if or .Purged .ReadAllowed (not .Worktrees)}} disabled{{end}}
+                {{- if and .ReadAllowed (not .Purged)}} title="该项目已允许读取；如需更新文件清单请点击「重新扫描」"{{end}}
+              >
+                启用并扫描
+              </button>
+              <button
+                type="button"
+                class="button"
+                data-repo-access="rescan"
+                {{- if or .Purged (not .Worktrees)}} disabled{{end}}
+              >
+                重新扫描
+              </button>
+              <button
+                type="button"
+                class="button button-danger"
+                data-repo-access="disable"
+                {{- if or .Purged (not .ReadAllowed)}} disabled{{end}}
+              >
+                禁用读取
+              </button>
+            </div>
+          </div>
+
+          <div class="system-repo-controls">
+            <label class="inline-field">目标分支
+              <select data-repo-worktree aria-label="目标分支">
+                {{- range .Worktrees}}
+                <option value="{{.WorktreeID}}"{{if not .HasPath}} disabled{{end}}>
+                  {{.DisplayLabel}}
+                </option>
+                {{- end}}
+              </select>
+            </label>
+            <details class="system-inline-details">
+              <summary>快照选择与清空数据</summary>
+              <div class="system-inline-details-body">
+                <label class="inline-field">文件清单快照（可选）
+                  <select data-repo-inventory aria-label="文件清单快照">
+                    <option value="">自动选择最新</option>
+                    {{- range .LatestInventoryRefs}}
+                    <option value="{{.JobID}}">{{shortRef .JobID}} (rev {{.RepositoryRevision}})</option>
+                    {{- end}}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  class="button button-danger"
+                  data-purge-preview="{{.RepositoryID}}"
+                  data-purge-rev="{{.RepositoryRevision}}"
+                  title="先预览删除影响，不会立即清空"
+                  {{- if .Purged}} disabled{{end}}
+                >
+                  清空项目数据…
+                </button>
+              </div>
+            </details>
+          </div>
+          <div class="muted" data-purge-box></div>
+        </div>
+        {{- end}}
+      </div>
+      {{- else}}
+      <div class="empty system-empty">
+        <h3>还没有已登记的本地项目</h3>
+        <p>
+          通过已接入的 AI 客户端在代码仓库中对话，或使用命令行登记项目目录后，项目会出现在这里。
+          届时你可以单独管理读取权限、触发重新扫描，或安全清空单个项目的记忆数据。
+        </p>
+      </div>
+      {{- end}}
+      <p id="repo-access-status" class="system-feedback" role="status"></p>
+    </section>
+  </div>
+
+  <div
+    class="system-tab-panel" id="sys-panel-maintenance" role="tabpanel"
+    aria-labelledby="sys-tab-maintenance" data-system-tab-panel="maintenance" hidden
+  >
+    <section class="system-section" data-system-card="maintenance">
+      <div class="system-section-head">
+        <div>
+          <h2>备份与存储清理</h2>
+          <p class="muted">保护本地记忆数据安全，或回收不再被引用的孤立临时文件。</p>
+        </div>
+      </div>
+
+      <div class="system-item-list">
+        <div class="system-item-row">
+          <div class="system-item-info">
+            <strong>创建本地备份</strong>
+            <p class="muted">
+              为当前数据库与归档创建一致性快照{{- if .Metrics.BackupCount -}}
+                （历史已成功备份 {{.Metrics.BackupCount}} 次{{- if .Metrics.BackupSizeLabel}}，最近 {{.Metrics.BackupSizeLabel}}{{end}}）
+              {{- end}}。提交后可在「后台任务」查看进度。
+            </p>
+          </div>
+          <div class="system-item-action">
+            <button type="button" class="button" id="maintenance-backup-create">创建后台备份</button>
+          </div>
+        </div>
+
+        <div class="system-item-row">
+          <div class="system-item-info">
+            <strong>清理冗余临时文件</strong>
+            <p class="muted">仅回收未被主索引引用的孤立临时文件，不会删除有效记忆或原始对话。</p>
+          </div>
+          <div class="system-item-action">
+            <button type="button" class="button" id="maintenance-gc-collect">清理冗余文件</button>
+          </div>
+        </div>
+
+        <div class="system-item-row">
+          <div class="system-item-info">
+            <strong>校验已有备份</strong>
+            <p class="muted">输入备份任务 ID（可在「后台任务」详情中一键复制），核验备份文件完整性。</p>
+          </div>
+          <div class="system-inline-form">
+            <input
+              id="verify-backup-job-id"
+              type="text"
+              maxlength="36"
+              placeholder="粘贴备份任务 ID"
+              aria-label="备份任务 ID"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <button type="button" class="button" id="maintenance-backup-verify">校验备份</button>
+          </div>
+        </div>
+      </div>
+      <p id="maintenance-feedback" class="system-feedback" role="status"></p>
+    </section>
+
+    <section class="system-section" data-system-card="export">
+      <div class="system-section-head">
+        <div>
+          <h2>选择性数据导出</h2>
+          <p class="muted">在任意详情页点击「加入导出」收集条目，回到此处一键打包下载（最多 64 项）。</p>
+        </div>
+        <span class="badge" id="export-queue-count">已选 0 / 64 项</span>
+      </div>
+
+      <p id="export-empty-hint" class="system-inline-note">
+        当前导出清单为空。打开任意记忆或来源详情页，点击「加入导出」即可添加到此处。
+      </p>
+      <ul id="export-selection-list" class="system-export-list" hidden></ul>
+
+      <div class="system-actions">
+        <button type="button" class="button button-primary" id="export-submit" disabled>生成导出包</button>
+        <button type="button" class="button" id="export-clear-list" disabled>清空列表</button>
+      </div>
+      <div id="export-result" class="system-feedback" role="status"></div>
+
+      <details class="compact-meta">
+        <summary>按对象编号手动添加（高级）</summary>
+        <div class="system-actions">
+          <input
+            id="export-manual-ref"
+            type="text"
+            maxlength="256"
+            placeholder="对象编号（如 atom:...）"
+            aria-label="对象编号"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <input
+            id="export-manual-rev"
+            type="text"
+            maxlength="256"
+            placeholder="版本编号（可选）"
+            aria-label="版本编号"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" class="button" id="export-add-manual">加入列表</button>
+        </div>
+      </details>
+    </section>
+
+    <section class="system-section" data-system-card="config">
+      <div class="system-section-head">
+        <div>
+          <h2>配置文件（高级）</h2>
+          <p class="muted">用于调整大模型配额、深度整理周期与本地存储路径。常规使用无需手动编辑。</p>
+        </div>
+        {{- with .ConfigDoc}}
+        <div class="system-head-badges">
+          <span
+            class="status-pill status-pill-ok"
+            id="config-hashes"
+            title="当前生效配置指纹：{{.ActiveHash}}"
+          >
+            已生效 · {{slicePrefix .ActiveHash 12}}
+          </span>
+          {{- if .PendingHash}}
+          <span class="status-pill status-pill-warn" title="待生效配置指纹：{{.PendingHash}}">
+            待生效 · {{slicePrefix .PendingHash 12}}
+          </span>
+          {{- end}}
+        </div>
+        {{- end}}
+      </div>
+
+      {{- with .ConfigDoc}}
+      <details class="compact-meta">
+        <summary>展开编辑 TOML 配置文件</summary>
+        <p class="muted system-fold-meta">修改后建议先点击「语法预检」确认格式无误，再点击「保存并热加载」。</p>
+        <textarea
+          id="config-toml-editor"
+          rows="14"
+          spellcheck="false"
+          aria-label="TOML 配置文件内容"
+          data-file-hash="{{.FileHash}}"
+        >{{.Source}}</textarea>
+        <div class="system-actions">
+          <button type="button" class="button" id="config-precheck">语法预检</button>
+          <button type="button" class="button button-primary" id="config-write">保存并热加载</button>
+          <button type="button" class="button" id="config-reload">重新读取磁盘配置</button>
+        </div>
+      </details>
+      {{- else}}
+      <p class="system-inline-note">配置文件当前不可读。</p>
+      {{- end}}
+      <p id="config-feedback" class="system-feedback" role="status"></p>
+    </section>
+  </div>
+</div>

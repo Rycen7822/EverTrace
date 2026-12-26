@@ -1,0 +1,83 @@
+{{- define "search_citation" -}}
+{{- if .Link -}}
+  <button type="button" class="button button-sm search-citation" data-search-citation="{{.Ref}}"
+    data-object="{{.Link.Object}}" data-revision="{{.Link.Revision}}" data-kind="{{.Link.Kind}}"
+    {{- if .Link.Projection}} data-projection="{{.Link.Projection}}"{{end}}>{{.Title}}</button>
+{{- else -}}
+  <span class="muted">{{.Title}}（不可定位）</span>
+{{- end -}}
+{{- end -}}
+{{- if .Messages}}
+<ul class="search-messages">
+  {{- range .Messages}}<li data-search-warning="{{.Key}}">{{.Label}}</li>{{end}}
+</ul>
+{{- end}}
+{{- if not .Hits}}
+<p data-search-empty>
+  {{- if and (eq .Status "complete") (not .Messages)}}当前条件没有匹配。
+  {{- else if eq .Status "unknown"}}本次无法确定搜索结果。
+  {{- else}}本次没有可显示的命中，不能判断为无匹配。{{end}}
+</p>
+{{- end}}
+{{- range .Hits}}
+  <article class="search-hit" data-search-hit="{{.CandidateID}}">
+    <div class="item-topline">
+      {{- with .Layer}}<span class="layer-tag layer-tag-{{.Tone}}" title="{{.Desc}}">{{.Code}}</span>{{end}}
+      <span class="type-pill">{{.PillLabel}}</span>
+      {{- if .CleanedBadge}}<span class="badge">{{.CleanedBadge}}</span>{{end}}
+      {{- with .SourceTime}}
+      <span class="muted">
+        {{template "source_time" .}}
+      </span>
+      {{- end}}
+    </div>
+    {{- if .HasCandidate}}
+      <p class="search-snippet">{{.SnippetText}}</p>
+    {{- else}}
+      <p class="muted">此命中未附引文，可点击下方按钮查看原记录。</p>
+    {{- end}}
+    <div class="search-hit-footer">
+      {{template "search_citation" (dict "Ref" .CandidateID "Title" .CitationLabel "Link" .Citation)}}
+      <small class="muted" title="{{.SourceRef}}">{{shortRef .SourceRef}}</small>
+    </div>
+  </article>
+{{- end}}
+{{- with .View}}
+<details class="search-evidence">
+  <summary>详细证据链与缺口</summary>
+  {{- with .CandidateCount}}
+    <p>计数：{{if .Value}}{{.Value}}{{else}}未知{{end}} {{.UnitLabel}}</p>
+  {{- end}}
+  {{- with .EntityList}}
+    <ul>{{- range .Entities}}
+      <li>{{.KindLabel}}：{{.EntityRef}}</li>
+    {{- end}}</ul>
+    {{- if .Truncated}}<p>实体列表已截断。</p>{{end}}
+  {{- end}}
+  {{- with .CandidateLatest}}
+    <p>最新项：{{if .HasStatements}}{{len .Statements}} 条{{else}}未知{{end}} · {{.OrderingLabel}}</p>
+    {{- range .Statements}}
+    <p class="memory-prose">{{.}}</p>
+    {{- end}}
+  {{- end}}
+  {{- with .CandidateComparison}}
+    <p>{{.RelationLabel}} · {{.OrderingLabel}}</p>
+    {{- with .RightMinusLeftUS}}
+    <p>右减左：{{.Minimum}} 到 {{.Maximum}} 微秒</p>
+    {{- end}}
+  {{- end}}
+  {{- range .TraceSteps}}
+    <section class="search-hit">
+      <p class="muted">{{.RoleLabel}}{{- if .Relation}} · {{.Relation}}{{end}}{{- if .OrderingLabel}} · {{.OrderingLabel}}{{end}}</p>
+      <p class="memory-prose">{{.Statement}}</p>
+      {{- range $i, $sr := .SupportRefs}}{{template "search_citation" (dict "Ref" $sr.Ref "Title" (printf "读取证据 %d" (add $i 1)) "Link" $sr.Link)}}{{end}}
+    </section>
+  {{- end}}
+  {{- range .UnresolvedGaps}}<p class="memory-prose">缺少：{{.}}</p>{{end}}
+  {{- range .Conflicts}}<p class="memory-prose">冲突：{{.}}</p>{{end}}
+  {{- if .FollowUpGap}}<p>本次补查：{{.FollowUpGap}}</p>{{end}}
+</details>
+{{- end}}
+<p class="muted search-watermark" title="索引水位 {{.Projection}} · 账本水位 {{.Authority}}">
+  索引进度 #{{.Projection}}{{- if ne .Projection .Authority}} · 账本 #{{.Authority}}{{end}}
+</p>

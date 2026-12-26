@@ -1,0 +1,90 @@
+<section aria-label="提案修订审计" data-proposal-history>
+  <div class="proposal-header-bar">
+    {{- with .Layer}}<span class="layer-tag layer-tag-{{.Tone}}" title="{{.Desc}}">{{.Label}}</span>{{end}}
+    <span class="badge" data-history-status>{{zhEnum .Status}}</span>
+    <span class="badge">{{zhEnum .Operation}} · {{zhEnum .TargetKind}}</span>
+    <span class="badge">历史提案修订</span>
+    <span class="muted proposal-rev-ref" title="{{.ProposalRevisionID}}">{{shortRef .ProposalRevisionID}}</span>
+  </div>
+  {{- if and .DraftContent (eq .PayloadKind "atom")}}
+    {{template "semantic_content.html" .DraftContent}}
+  {{- else if and (eq .PayloadKind "procedure") (eq .Operation "deprecate")}}
+    <h3>弃用理由</h3><div class="memory-prose semantic-body">{{.DeprecateReason}}</div>
+  {{- else if and .DraftContent (eq .PayloadKind "procedure")}}
+    {{- if and (eq .Operation "merge") .MergedRevisionRefs}}
+      {{template "text_list" (dict "Title" "拟合并的精确修订" "Entries" .MergedRevisionRefs "RecordKind" "procedure_revision" "ExactRevision" true)}}
+    {{- end}}
+    {{template "semantic_content.html" .DraftContent}}
+  {{- else}}
+    <h3>记录的候选结构</h3><pre>{{pretty .PayloadValue}}</pre>
+  {{- end}}
+  <details class="compact-meta">
+    <summary>提案审计元数据（{{shortRef .ProposalID}}）</summary>
+    <dl class="observation-facts">
+      <dt>提案</dt><dd>{{.ProposalID}}</dd>
+      <dt>记录状态</dt><dd>{{zhEnum .Status}}</dd>
+      <dt>操作 / 目标类型</dt><dd>{{zhEnum .Operation}} / {{zhEnum .TargetKind}}</dd>
+      <dt>父提案修订</dt><dd>{{template "exact_work_link" (dict "Kind" "revision_proposal_revision" "Ref" .ParentProposalRevisionID)}}</dd>
+      {{- if .BaseRevisionID}}
+        <dt>目标基准</dt><dd>{{template "exact_work_link" (dict "Kind" .TargetBaseKind "Ref" .BaseRevisionID)}}</dd>
+      {{- end}}
+      {{- if .ReviewReasonLabel}}<dt>记录原因</dt><dd>{{.ReviewReasonLabel}}</dd>{{end}}
+    </dl>
+  </details>
+  <details class="compact-meta">
+    <summary>更多原始来源与证据引用（{{.SourceRefTotal}} 项）</summary>
+    {{template "text_list" (dict "Title" "提案来源集合" "Entries" .SourceCohortRefs)}}
+    {{template "text_list" (dict "Title" "提案证据" "Entries" .EvidenceRefs)}}
+    {{- if .WaitingOn}}{{template "text_list" (dict "Title" "原等待条件" "Entries" .WaitingOn)}}{{end}}
+  </details>
+  {{- with .Acceptance}}
+    {{- if eq .BasisKind "core_automatic"}}
+    <section aria-label="Core 自动接受" data-core-automatic-audit>
+      <h3>Core 自动接受</h3>
+      <p>后台只加入已获长期授权的原 Atom；没有改写其正文或授权。</p>
+      <dl class="observation-facts">
+        <dt>治理上限</dt><dd>{{.Ceiling}}</dd>
+        <dt>验证器版本</dt><dd>{{.ValidatorRevision}}</dd>
+        <dt>接受时间（Unix 微秒）</dt><dd>{{.AcceptedAtUS}}</dd>
+        <dt>验证任务 ID</dt><dd><code>{{.ValidatorJobID}}</code>（可在系统页精确回查）</dd>
+        <dt>原待审提案</dt><dd>{{template "exact_work_link" (dict "Kind" "revision_proposal_revision" "Ref" .ReviewedProposalRevisionID)}}</dd>
+        <dt>原 Atom 授权</dt><dd>{{template "exact_work_link" (dict "Kind" "revision_proposal_revision" "Ref" .AtomAcceptanceRevisionID)}}</dd>
+        <dt>接受时的支持验证</dt><dd><code>{{shortRef .SupportValidationRevisionID}}</code></dd>
+        <dt>已发布成员</dt><dd>
+          {{template "exact_work_link" (dict "Kind" "core_membership" "Ref" .AcceptedMembershipRevisionID "Object" .AcceptedCoreMembershipID)}}
+        </dd>
+      </dl>
+      {{- if .GateResults}}
+        <h4>接受时记录的门槛结果</h4>
+        <dl class="observation-facts" data-core-gate-results>
+          <dt>验证账本水位</dt><dd>{{.GateResults.ValidationFrontier}}</dd>
+          {{- range .GateResults.Rows}}
+            <dt>{{.Label}}</dt><dd>{{if .Passed}}通过{{else}}未通过{{end}}</dd>
+          {{- end}}
+          <dt>通过权限与归档验证的来源观察数</dt><dd>{{.GateResults.ProtectedObservationsVerified}}</dd>
+        </dl>
+      {{- else}}
+        <p class="reading-note" data-core-gate-unrecorded>此历史记录未保存逐项门槛结果，不用当前状态补推。</p>
+      {{- end}}
+    </section>
+    {{- else if eq .BasisKind "deep_dream_descriptive"}}
+    <section aria-label="深度整理自动接受" data-deep-dream-automatic-audit>
+      <h3>{{zhEnum .BasisKind}}</h3>
+      <p>深度整理在多来源佐证且无冲突条件下自动采纳了这条描述性记忆；原证据保留供审计。</p>
+      <dl class="observation-facts">
+        <dt>接受方式</dt><dd>{{zhEnum .BasisKind}}</dd>
+        <dt>接受时间</dt><dd title="{{.AcceptedAtUS}}">{{localTimeSec .AcceptedAtUS}}</dd>
+        <dt>整理任务 ID</dt><dd><code>{{.DeepDreamJobID}}</code>（可在系统页精确回查）</dd>
+        <dt>原待审提案</dt><dd>{{template "exact_work_link" (dict "Kind" "revision_proposal_revision" "Ref" .ReviewedProposalRevisionID)}}</dd>
+        {{- if eq .AcceptedTargetKind "atom"}}
+        <dt>已发布记忆</dt><dd>
+          {{template "exact_work_link" (dict "Kind" "atom_revision" "Ref" .AcceptedAtomRevisionID "Object" .AcceptedAtomID)}}
+        </dd>
+        {{- end}}
+      </dl>
+      {{template "text_list" (dict "Title" "佐证依据" "Entries" .CorroboratingRefs)}}
+    </section>
+    {{- end}}
+    <details class="compact-meta"><summary>原接受审计</summary><pre>{{pretty .RawAudit}}</pre></details>
+  {{- end}}
+</section>

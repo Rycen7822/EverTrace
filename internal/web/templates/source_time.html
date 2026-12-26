@@ -1,0 +1,3 @@
+{{- define "source_time" -}}
+<span title="event_time_us={{if .EventTimeUS}}{{.EventTimeUS}}{{else}}None{{end}} recorded_at_us={{if .RecordedAtUS}}{{.RecordedAtUS}}{{else}}None{{end}}">{{localTimeSec .DisplayTimeUS}}</span>
+{{- end -}}

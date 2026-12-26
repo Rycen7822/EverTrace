@@ -1,0 +1,41 @@
+{{- range .Groups}}
+<section class="catalog-session" data-catalog-session="{{.SessionID}}">
+{{- if gt (len .Entries) 1}}
+<div class="catalog-session-head">
+  <p title="{{.SessionID}}">会话 {{slicePrefix .SessionID 8}} · {{len .Entries}} 个文件</p>
+</div>
+{{- end}}
+<div class="catalog-session-entries">
+{{- range .Entries}}
+<button type="button" class="memory-item source-catalog-item" data-catalog-source="{{.SourceInstanceID}}">
+  <div class="source-item-head">
+    <span class="source-item-title" title="{{.RowTitleTooltip}}">{{.RowTitle}}</span>
+    <span class="source-status source-status-{{.BodyTone}}">{{.BodyLabel}}</span>
+  </div>
+  {{- if .UpdatedShort}}
+  <div class="source-item-updated"{{- if and .StartedShort (ne .StartedShort .UpdatedShort)}} title="开始于 {{.StartedShort}} · 最后更新 {{.UpdatedShort}}"{{end}}>更新于 {{.UpdatedShort}}</div>
+  {{- end}}
+  <div class="source-item-sub">
+    <span class="source-item-meta">
+      {{- .HostLabel -}}
+      {{- if .IsSubagent}} · 子会话{{end -}}
+      {{- if and .Title .ProjectName}} · {{.ProjectName}}{{end -}}
+      {{- if .SizeLabel}} · {{.SizeLabel}}{{end -}}
+      {{- if and (eq .WorkspaceResolutionKind "ambiguous") (ne .BodyState "blocked_scope_unresolved")}} · 未归属{{end -}}
+    </span>
+    <span class="source-item-sid" title="{{.SessionID}}">{{.ShortSessionID}}</span>
+  </div>
+  {{- if .SelectionNote}}<p class="muted" data-source-selection-note>{{.SelectionNote}}</p>{{end}}
+</button>
+{{- end}}
+</div>
+</section>
+{{- else -}}
+<div class="empty">
+  {{- if ne .State "ready"}}
+  <h2>所选范围暂不可用</h2><p>当前状态：{{.State}}</p>
+  {{- else}}
+  <h2>暂无匹配会话</h2><p>可清除筛选条件或切换顶部项目范围后重试。</p>
+  {{- end}}
+</div>
+{{- end}}

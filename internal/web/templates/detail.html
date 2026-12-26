@@ -1,0 +1,131 @@
+{{- if not .Item}}
+<p>这份记录已不存在或当前无法读取。</p>
+{{- else}}
+{{- $item := .Item}}
+{{- if not .IsProposalDetail}}
+<div class="detail-title">
+  <div class="badges">
+    {{- with $item.Layer}}
+    <span class="layer-tag layer-tag-{{.Tone}}" title="{{.Desc}}">{{.Label}}</span>
+    {{- end}}
+    {{- range $item.Badges}}<span class="badge">{{.Label}}：{{zhEnum .Value}}</span> {{end}}
+    {{- if or (eq $item.VitalityState "fading") (eq $item.VitalityState "dormant")}}
+      <span class="badge">活跃度：{{zhEnum $item.VitalityState}}{{- if and $item.VitalityFadePct (eq $item.VitalityState "fading")}} (-{{$item.VitalityFadePct}}%){{- end}}</span>
+    {{- end}}
+  </div>
+  {{- if eq $item.VitalityState "dormant"}}
+  <p class="reading-note">该记忆当前已进入休眠冷池（{{zhEnum $item.VitalityReason}}），默认检索已排除，可随时点击下方「唤醒恢复」。</p>
+  {{- end}}
+  <p class="muted" title="{{$item.DisplayRef}}">
+    {{zhEnum $item.ObjectKind}} · {{shortRef $item.DisplayRef}}
+  </p>
+</div>
+{{- end}}
+{{- if not .Detail}}
+  {{- if not $item.IsSourceRecord}}
+  <p class="muted">此记录正文暂未展开。</p>
+  {{- end}}
+{{- else if ne .Detail.State "ready"}}
+  <p>正文状态：{{.Detail.State}}。
+    {{- if eq .Detail.State "too_large"}}
+    语义结构共 {{.Detail.OriginalBytes}} 字节，可按下方按钮分段读取。
+    {{- else}}未用空正文或当前版本代替。{{end}}
+  </p>
+{{- else}}
+  {{- if .ProposalHistory}}
+    {{template "proposal_history.html" .ProposalHistory}}
+  {{- else if .Semantic}}
+    {{template "semantic_content.html" .Semantic}}
+  {{- end}}
+  {{- with .AtomCorrection}}
+    <details class="compact-meta" data-atom-correction>
+      <summary>提出内容修正</summary>
+      <p class="muted">基于修订 {{shortRef .RevisionID}} 提交修正提案，审核通过后生效。</p>
+      <label>修正正文 <textarea name="text" required rows="6">{{.Text}}</textarea></label>
+      <label>主体 <input name="subject" required value="{{.Subject}}"></label>
+      <label>关系 <input name="predicate" required value="{{.Predicate}}"></label>
+      <label>对象 <input name="object" value="{{.Object}}"></label>
+      <button type="button" class="button" data-submit-atom-correction data-atom-id="{{.AtomID}}"
+        data-revision="{{.RevisionID}}" data-frontier="{{.Frontier}}"
+        data-request-id="{{.RequestID}}">提交修正提案</button>
+    </details>
+  {{- end}}
+{{- end}}
+{{- if .ProcedureUsage}}
+{{template "procedure_usage_page" .ProcedureUsage}}
+{{- end}}
+{{- if .Evidence}}
+{{- $ev := .Evidence}}
+<section class="source-reading">
+  <h2>{{if $ev.Parsed}}{{$ev.Parsed.Label}}{{else}}受保护来源记录{{end}}</h2>
+  {{- if $ev.DefaultRetrievalSuppressed}}
+  <p class="reading-note">对象已遗忘，原证保留供审计。</p>
+  {{- end}}
+  {{- with .SourceContext}}
+  <p class="muted">{{template "source_time" .Time}} · 会话 {{shortRef .Session}}</p>
+  {{- end}}
+  {{- if and $ev.Parsed (not $ev.Parsed.IsRaw) $ev.Parsed.Text}}
+  <div class="chat-bubble chat-role-{{$ev.Parsed.Role}} memory-prose">
+    {{- if eq $ev.Parsed.Role "tool"}}{{$ev.Parsed.Text}}{{else}}{{humanProse $ev.Parsed.Text}}{{end -}}
+  </div>
+  {{- end}}
+  {{- if or (eq $ev.PresentationKind "inline") (eq $ev.PresentationKind "preview")}}
+  <details class="compact-meta"{{if $ev.OpenRawDetails}} open{{end}}>
+    <summary>{{if eq $ev.PresentationKind "inline"}}原始受保护正文{{else}}原始受保护预览（截短）{{end}} · {{$ev.ProtectedLength}} 字节</summary>
+    <pre class="memory-prose source-presentation"></pre>
+  </details>
+  {{- else if $ev.PresentationKind}}
+  <p class="muted">该记录没有可阅读的文本正文（类型：{{$ev.PresentationKind}}）。</p>
+  {{- else}}
+  <p class="muted">该记录为结构化操作信号（如工具准备或状态变更），不包含可阅读的对话正文。</p>
+  {{- end}}
+  <details class="compact-meta">
+    <summary>采集与归档技术信息</summary>
+    <p class="muted">来源格式：{{$ev.SourceKind}} · 角色：{{zhEnum $ev.SourceRole}} · 可信度：{{zhEnum $ev.ContentTrust}}</p>
+    <p class="muted">记录类型：{{zhEnum $ev.ObservationRole}} · 完整度：{{zhEnum $ev.CaptureCompleteness}}
+      · 归档方式：{{zhEnum $ev.ArchiveMode}}</p>
+    {{- if and .SourceContext .SourceContext.DirectoryPath}}
+    <p class="muted">目录：{{.SourceContext.DirectoryPath}}</p>
+    {{- end}}
+  </details>
+</section>
+{{- else if $item.IsSourceRecord}}
+<p>来源读取状态：{{.SourceState}}。没有返回旧预览、目录提示或归档字节。</p>
+{{- end}}
+<div class="detail-footer-actions">
+  {{- if .Evidence}}
+  <button class="button" type="button" data-content-open="source_text">查看完整原始记录</button>
+  {{- end}}
+  {{- if .ShowDetailContentButtons}}
+    {{- if eq $item.ObjectKind "atom_revision"}}
+    <button class="button" type="button" data-content-open="text">查看完整正文</button>
+    {{- else if eq $item.ObjectKind "work_episode"}}
+    <button class="button" type="button" data-content-open="text">查看本段目标与遗留问题</button>
+    {{- end}}
+    <button class="button" type="button" data-content-open="semantic_json">查看完整结构化内容</button>
+  {{- end}}
+  <button class="button" type="button" data-sources-open>查看关联对话与记忆</button>
+  {{- if .ShowRevisionsButton}}
+  <button class="button" type="button" data-revisions-open>查看历史版本</button>
+  {{- end}}
+  <button class="button" type="button" data-export-add data-export-ref="{{$item.ExportRef}}"
+    data-export-rev="{{$item.RevisionRef}}">加入导出</button>
+  {{- with .SuspendAction}}
+  <button type="button" class="button button-danger" data-submit-procedure-suspend data-revision="{{.RevisionRef}}"
+    data-frontier="{{.Frontier}}" data-request-id="{{.RequestID}}">停用此方法</button>
+  {{- end}}
+  {{- with .WakeAction}}
+  <button class="button" type="button" data-wake-memory
+    data-wake-kind="{{.Kind}}"
+    data-wake-id="{{.ID}}">唤醒恢复</button>
+  {{- end}}
+  {{- with .ForgetAction}}
+  <button class="button button-danger" type="button" data-forget-preview
+    data-forget-kind="{{.Kind}}"
+    data-forget-id="{{.ID}}">预览遗忘</button>
+  {{- end}}
+</div>
+{{- if .ForgetAction}}
+<div class="muted" data-forget-panel></div>
+{{- end}}
+{{- end}}

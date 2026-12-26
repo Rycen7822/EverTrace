@@ -1,0 +1,131 @@
+{
+  "additional_samples": [
+    {
+      "blob_base64": "AtMCAAAotS/9YNMB5QQAhAUwMTIzNDU2Nzg5YWJjZGVmMDE5NjAwMDAtNzgwYWFiYjk4Mjo3YuS4reaWh+iusOW/huajgOe0oiBFdmVyVCBHbyB2MiBwYSBzYSBbUkVEQUNURURdIn19FwAk5RgD5DhkBgYzJtk04iSmWGS0UQTRQOCiDEsiU+AMkOHFOySNBHaCjeFFnDJgAuyitGeYLyigmdHibIEAgCaA",
+      "blob_hex": "02d302000028b52ffd60d301e5040084053031323334353637383961626364656630313936303030302d373830616162623938323a3762e4b8ade69687e8aeb0e5bf86e6a380e7b4a220457665725420476f207632207061207361205b52454441435445445d227d7d170024e51803e4386406063326d934e224a65864b45104d140e0a20c4b2253e00c90e1c53b248d0476828de1459c326002eca2b467982f28a099d1e26c8100802680",
+      "blob_len": 171,
+      "blob_sha256_hex": "bcd21072e3857d9426aed5c9a3a86d2597a3d3d7b50160263595ba3b606779d6",
+      "codec_name": "TAG_ZSTD_DICT_V1",
+      "codec_tag": 2,
+      "codec_tag_hex": "0x02",
+      "expected_sha256_hex": "4f463c545de51f28bcafc150db5e10f82805fb0f5265e0a1efa07ccd5264fdd7",
+      "expected_utf8": "{\"kind\":\"evidence_surface_recorded\",\"value\":{\"source_observation_revision_ref\":\"obs:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"source_role\":\"imported\",\"content_trust\":\"imported_claim\",\"instruction_authority\":\"none\",\"task_id\":null,\"repository_instance_id\":\"repo:01960000-0000-7000-8000-0000000000aa\",\"worktree_instance_id\":\"wt:01960000-0000-7000-8000-0000000000bb\",\"event_time_us\":1798000000000000,\"recorded_at_us\":1798000000000200,\"source_sequence\":7,\"capture_completeness\":\"complete\",\"canonicalization_version\":1,\"span_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"projection_generation\":1,\"protected_text\":\"中文记忆检索 EverTrace Go v2 parity sample [REDACTED]\"}}",
+      "meta": {
+        "zstd_level": 3
+      },
+      "name": "dict_v1_cjk_evidence_surface",
+      "raw_len": 723,
+      "raw_len_le_hex": "d3020000"
+    },
+    {
+      "blob_base64": "AtYAAAAotS/9INZdAQCgMDEyMzQ1Njc4OWFiY2RlZjQyfX0GADFlD24qm0Azo20oI+Cf8gEAmgAC",
+      "blob_hex": "02d600000028b52ffd20d65d0100a03031323334353637383961626364656634327d7d060031650f6e2a9b4033a36d2823e09ff201009a0002",
+      "blob_len": 57,
+      "blob_sha256_hex": "6e592f60787107d4e5b3a270eadf17df6a581008c6c43095b5f2feeb23f80c04",
+      "codec_name": "TAG_ZSTD_DICT_V1",
+      "codec_tag": 2,
+      "codec_tag_hex": "0x02",
+      "expected_sha256_hex": "029561a695c07ecefbac21fdef05f3148fc3bd982ceffb64b250f55a9f49b30f",
+      "expected_utf8": "{\"kind\":\"dirty_target\",\"value\":{\"target_kind\":\"evidence_surface\",\"target_id\":\"obs:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"algorithm_revision\":\"evidence-surface-v1\",\"source_watermark\":42}}",
+      "meta": {
+        "zstd_level": 3
+      },
+      "name": "dict_v1_dirty_target",
+      "raw_len": 214,
+      "raw_len_le_hex": "d6000000"
+    },
+    {
+      "blob_base64": "AdMCAAAotS/9YNMBnQwAJlhONHBLkg5wAlXhJ/GUf5AADIT2FjZasuXkJ3s3NrT2WyJb2rewuwgqvmu3VkfrFlDvU///LQE9ADwAPACaLLnDmoQ8HBACAgBoMBgFm2dlCWzRdbnXNiM9bN460/igK5Qfn4yc7NzRx67rLCUa4Tpzd1p0KzuuUVwRDwzDMBAQBqNyUejbBh90dXqe6JSdtigw18l3z1mZYpu+ycZkURe65uRKy4ethVF3rfu6x1YfVGlW/vMCEHRiKOujBu1J1txzaWUI775/oMpj6xoXSubkUD5zjwsOG5vrAXEwlGFcr7ToTm6anfh1KfomnJzJPBwBFhZGEBGRIDAgImLgwJJwSWhpRMsrsJylSuijyCLhAgcHEy4eZNhgoUIHCBEuKGDQYOVl8F3Ol32fQnr3BFfwFHJyY+UJzMlyGSIgQAJkiq4ez2PYdgFsLtA0vWkYR5IAnXXRTkc9BErJdzLB1i34efyASgMoALKUrLkMYhIzqj8t5pCLCx3yGwILBL+3XKv4TIBu+xzfz4LANBiHwUFFAQ==",
+      "blob_hex": "01d302000028b52ffd60d3019d0c0026584e34704b920e700255e127f1947f90000c84f616365ab2e5e4277b3736b4f65b225bdab7b0bb082abe6bb75647eb1650ef53ffff2d013d003c003c009a2cb9c39a843c1c10020200683018059b6765096cd175b9d736233d6cde3ad3f8a02b941f9f8c9cecdcd1c7aeeb2c251ae13a73775a742b3bae515c110f0cc330101006a37251e8db061f74757a9ee8949db62830d7c977cf5999629bbec9c6645117bae6e44acb87ad855177adfbbac7561f546956fef30210746228eba306ed49d6dc73696508efbe7fa0ca63eb1a174ae6e4503e738f0b0e1b9beb01713094615cafb4e84e6e9a9df87529fa269c9cc93c1c011616461011912030202262e0c0927049686944cb2bb09ca54ae8a3c822e1020707132e1e64d860a1420708112e2860d060e565f05dce977d9f427af70457f014727263e509ccc9721922204002648aae1ecf63d876016c2ed034bd69184792009d75d14e473d044ac97732c1d62df879fc804a032800b294acb90c621233aa3f2de6908b0b1df21b020b04bfb75cabf84c806efb1cdfcf82c0341887c1414501",
+      "blob_len": 418,
+      "blob_sha256_hex": "a10703e68ce691ead07780f04065d84648a5ff53d6e8298ebc9cb340acc352ec",
+      "codec_name": "TAG_ZSTD_PLAIN",
+      "codec_tag": 1,
+      "codec_tag_hex": "0x01",
+      "expected_sha256_hex": "4f463c545de51f28bcafc150db5e10f82805fb0f5265e0a1efa07ccd5264fdd7",
+      "expected_utf8": "{\"kind\":\"evidence_surface_recorded\",\"value\":{\"source_observation_revision_ref\":\"obs:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"source_role\":\"imported\",\"content_trust\":\"imported_claim\",\"instruction_authority\":\"none\",\"task_id\":null,\"repository_instance_id\":\"repo:01960000-0000-7000-8000-0000000000aa\",\"worktree_instance_id\":\"wt:01960000-0000-7000-8000-0000000000bb\",\"event_time_us\":1798000000000000,\"recorded_at_us\":1798000000000200,\"source_sequence\":7,\"capture_completeness\":\"complete\",\"canonicalization_version\":1,\"span_hash\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"projection_generation\":1,\"protected_text\":\"中文记忆检索 EverTrace Go v2 parity sample [REDACTED]\"}}",
+      "meta": {
+        "zstd_level": 3
+      },
+      "name": "plain_v1_cjk_level3",
+      "raw_len": 723,
+      "raw_len_le_hex": "d3020000"
+    }
+  ],
+  "codec_constants": {
+    "header_len": 5,
+    "max_decompressed_payload_bytes": 33554432,
+    "tag_zstd_dict_v1": 2,
+    "tag_zstd_plain": 1,
+    "zstd_level": 3
+  },
+  "sample_bin": {
+    "blob_base64": "ApQGAAAotS/9YJQFvQcAYgUSF5CnbYCJEb94a21WVYZNtlsSS9Nwd2crZhvzv53eblf1pbgdIa5DMtQgIQEBUIGC8ZRtmzTbTpQzB1PXQOk4EjJWE4+5QtwcPCBAAkKMEZEpH87+TnASAoNsHAAgBheuYIRakI5zpKGO2Ir43k9BXb9TuDtYfQXcWW2mTz4g5U3+Fsr0pmCUjxSkPgmsCyLfM5/XF9x0GIlOEP2+0TAn7Hc8AZqHUSIgPY3q7q2A1qHljgET42fmILwN6NcE0GyXrTuQnDVAPAsSrxEonJndJUBxF2WAdYkE8WGgUVyvFqAS4TCeNqAZbXIfQn1ZoCwRAFBQIA==",
+    "blob_hex": "029406000028b52ffd609405bd07006205121790a76d808911bf786b6d5655864db65b124bd37077672b661bf3bf9dde6e57f5a5b81d21ae4332d420210101508182f1946d9b34db4e94330753d740e938123256138fb942dc1c3c204002428c1191291fcefe4e701202836c1c00200617ae60845a908e73a4a18ed88af8de4f415dbf53b83b587d05dc596da64f3e20e54dfe16caf4a660948f14a43e09ac0b22df339fd717dc7418894e10fdbed13027ec773c019a875122203d8deaeead80d6a1e58e0113e367e620bc0de8d704d06c97ad3b909c35403c0b12af11289c99dd254071176580758904f161a0515caf16a012e1309e36a0196d721f427d59a02c1100505020",
+    "blob_len": 262,
+    "blob_sha256_hex": "b816d36246946ee56f97de3bcdedf20f30c1a84a477d5811f6004e80aabdf8ac",
+    "codec_name": "TAG_ZSTD_DICT_V1",
+    "codec_tag": 2,
+    "codec_tag_hex": "0x02",
+    "expected_sha256_hex": "33be12fab4d7e0120176237b8a87f29df20e61b36d79a17285776aeddd2cd691",
+    "expected_utf8": "{\"kind\":\"source_receipt_recorded\",\"value\":{\"source_receipt_id\":\"src:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"source_observation_id\":\"obs:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\"source_instance_id\":\"session-pi:01960000-0000-7000-8000-000000000001\",\"source_kind\":\"pi_session_jsonl\",\"identity_domain\":\"pi-session-jsonl-v1\",\"source_ref\":\"session:pi-golden\",\"source_session_ref\":\"sess-golden-01\",\"source_revision\":\"rev-1\",\"source_record_identity\":\"bytes:0..512\",\"identity_strength\":\"stable_source_sequence\",\"source_sequence\":42,\"source_sequence_origin\":0,\"task_id\":null,\"repository_instance_id\":\"repo:01960000-0000-7000-8000-0000000000aa\",\"worktree_instance_id\":\"wt:01960000-0000-7000-8000-0000000000bb\",\"source_byte_range\":{\"start\":0,\"end\":512},\"spool_byte_range\":{\"start\":0,\"end\":512},\"source_revision_mode\":\"append\",\"previous_source_revision\":null,\"close_watermark\":null,\"observation_role\":\"state_probe\",\"unsupported_record_classification\":null,\"capture_completeness\":\"complete\",\"archive_mode\":\"external_indexed\",\"cas_ref\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"protected_length\":512,\"protected_presentation\":null,\"original_length\":512,\"protected_secret_digest\":null,\"redaction_spans\":[],\"adapter_revision\":1,\"adapter_manifest_ref\":\"pi-session-import-v1\",\"eligible_event_manifest_ref\":\"pi-session-import-events-v1\",\"parser_revision\":1,\"canonicalization_revision\":1,\"detector_revision\":2,\"redaction_revision\":2,\"protection_key_generation\":1,\"event_time_us\":1798000000000000,\"recorded_at_us\":1798000000000100,\"event_time_provenance\":{\"kind\":\"source_timestamp\",\"source_field\":\"timestamp\"},\"lifecycle\":null}}",
+    "meta": {
+      "zstd_level": 3
+    },
+    "name": "legacy_zstd_dict_v1_sample",
+    "raw_len": 1684,
+    "raw_len_le_hex": "94060000"
+  },
+  "sample_bin_file": "legacy_zstd_dict_v1_sample.bin",
+  "schema_dict_v1": {
+    "byte_len": 3809,
+    "sha256_hex": "6e7b3d8545d68e1588a44dd63dc288f6da9dc392a578e62a045f3e6c869068a1",
+    "utf8": "{\"kind\":\"source_receipt_recorded\",\"value\":{\"source_receipt_id\":\"src:\",\"source_observation_id\":\"obs:\",\"source_instance_id\":\"session-pi:\",\"source_kind\":\"pi_session_jsonl\",\"codex_session_jsonl\",\"pi_hook\",\"codex_hook\",\"identity_domain\":\"pi-session-jsonl-v1\",\"source_ref\":\"session:\",\"source_session_ref\":\"\",\"source_revision\":\"\",\"source_record_identity\":\"bytes:\",\"identity_strength\":\"stable_source_sequence\",\"source_sequence\":0,\"source_sequence_origin\":0,\"task_id\":null,\"repository_instance_id\":\"repo:\",\"worktree_instance_id\":\"wt:\",\"source_byte_range\":{\"start\":0,\"end\":0},\"spool_byte_range\":{\"start\":0,\"end\":0},\"source_revision_mode\":\"append\",\"previous_source_revision\":null,\"close_watermark\":null,\"observation_role\":\"state_probe\",\"intent\",\"result\",\"message\",\"other\",\"unsupported_record_classification\":null,\"capture_completeness\":\"complete\",\"archive_mode\":\"external_indexed\",\"exact\",\"redacted\",\"cas_ref\":\"\",\"protected_length\":0,\"protected_presentation\":null,\"original_length\":0,\"protected_secret_digest\":null,\"redaction_spans\":[],\"adapter_revision\":1,\"adapter_manifest_ref\":\"pi-session-import-v1\",\"codex-session-import-v1\",\"eligible_event_manifest_ref\":\"pi-session-import-events-v1\",\"parser_revision\":1,\"canonicalization_revision\":1,\"detector_revision\":1,\"redaction_revision\":1,\"protection_key_generation\":1,\"event_time_us\":17,\"recorded_at_us\":17,\"event_time_provenance\":{\"kind\":\"source_timestamp\",\"source_field\":\"timestamp\"},\"lifecycle\":null}}{\"kind\":\"source_observation_recorded\",\"value\":{\"source_observation_id\":\"obs:\",\"source_instance_id\":\"session-pi:\",\"source_revision\":\"\",\"source_record_identity\":\"bytes:\",\"observation_role\":\"state_probe\",\"identity_strength\":\"stable_source_sequence\",\"payload_fingerprint\":\"\",\"source_receipt_ref\":\"src:\",\"source_role\":\"imported\",\"host\",\"content_trust\":\"imported_claim\",\"observed\",\"capture_completeness\":\"complete\",\"adapter_revision\":1,\"parser_revision\":1,\"canonicalization_revision\":1,\"detector_revision\":1,\"redaction_revision\":1,\"correlation\":{\"occurrence_schema_version\":1,\"host_instance_id\":null,\"host_trace_lineage_id\":null,\"host_lane_key\":null,\"canonical_event_family\":null,\"native_request_id\":null,\"physical_execution_ordinal\":null,\"pairing_role\":\"state_probe\",\"field_provenance\":[],\"adapter_manifest_ref\":\"pi-session-import-v1\",\"adapter_revision\":1,\"strong_gate_receipt_ref\":null,\"admission\":\"unavailable\",\"partial_correlation_ref\":null,\"possible_duplicate_group_id\":null},\"scope_effect_claims\":[],\"source_local_evidence\":null}}{\"kind\":\"dirty_target\",\"value\":{\"target_kind\":\"evidence_surface\",\"physical_normalization\",\"capture_reconciliation\",\"target_id\":\"obs:\",\"algorithm_revision\":\"evidence-surface-v1\",\"physical-normalization-v1\",\"source_watermark\":}}{\"kind\":\"source_ingest_watermark\",\"value\":{\"source_instance_id\":\"session-pi:\",\"source_revision\":\"\",\"source_sequence\":,\"confirmed_prefix_digest\":\"\",\"earlier_prefix\":null}}{\"kind\":\"evidence_surface_recorded\",\"value\":{\"source_observation_revision_ref\":\"obs:\",\"source_role\":\"imported\",\"content_trust\":\"imported_claim\",\"instruction_authority\":\"none\",\"task_id\":null,\"repository_instance_id\":\"repo:\",\"worktree_instance_id\":\"wt:\",\"event_time_us\":17,\"recorded_at_us\":17,\"source_sequence\":,\"capture_completeness\":\"complete\",\"canonicalization_version\":1,\"span_hash\":\"\",\"projection_generation\":1,\"protected_text\":\"\"}}{\"kind\":\"job_state\",\"value\":{\"job_id\":\"job:\",\"idempotency_key\":\"\",\"target_revision\":\"\",\"target_watermark\":,\"target_generation\":,\"kind\":\"\",\"algorithm_revision\":\"\",\"model_id\":null,\"priority\":0,\"state\":\"succeeded\",\"queued\",\"leased\",\"failed\",\"attempt\":1,\"backoff_until_us\":null,\"config_hash\":\"\",\"budget\":{\"max_items\":,\"max_bytes\":,\"max_input_tokens\":null,\"max_output_tokens\":null,\"max_calls\":null,\"max_wall_time_ms\":},\"terminal\":{\"outcome\":\"succeeded\",\"reason\":\"completed\",\"result_ref\":\"\"},\"lease_until_us\":null}}"
+  },
+  "schema_version": 1,
+  "source_repo_commit": "24281f95",
+  "tag_zstd_plain_sample": {
+    "blob_base64": "AZQGAAAotS/9YJQFJRUAtqhtIVBL2wYYw7DZbrWbzNgeCJOILHMzMw23MQxG3OGpzMysfGkAZQBeAA8RNs3FrdRo7faleCBrjhVS0pecAuScQ4Ccc86AQXKQPqQ5ZT5ftWxuepJEgIBigKDAIBW1vkCsuOa0s9mz4g5cfCklDQoIBhQCAYnkILUKgfAMywYPXF/r1Df106tvulrGMSJcTRcQIs49xiMikSgQrvbebEbLTe+Goijd8G8vrGvAAzPd+zbWtbJ7XzwYY9oCZ+NxEDZl6LqUEEBX7QzDOZ0p2YwIE5rRvs2JRAEAcBC/GwoiTGudQpovImxOWZuDtC/mGIg+tPg2CIJo23yGrtRfdWbZ7fx9iUTB0nqrt0tO5fDVNLFs+3b4G01Qm3ggImR+e5+9xan0ZfqlUrpQ5mQqrfe69xhuDB54xe1L7zO3C5vLvrMhnR1TzDhtvg8PXO3vJSL8cktiARERjDEN4ZlqqC+U4RGBCBe7Lt6SzV+0Vcv2xu07J+lM63icc06BAUGCkJn0RTvt2xmp8YXUnCZcq/fXg7JU2lxLxZuPu715OlOUoey97i3a/IW2XJJ9v1yJB8IBQm75WOV6WqhBnVLIGBkaCWi0SRoDIAJClGJmHhJA0GkmSTQHISES5ZRXVDoGHjzviDoJHGWnlHyjMVXwrIlsMyfOGGrjLrokeJXv9/O4yRBaw7eGAGffoDJ4uPLilhJvJf4xZh3jZ06Rsv9mu8ldbFiSiyrUPHDFN4G8rKj9E0iO79FLouniqFyaXZDnIkQv01kOIDNrVv+KyS34D5hBN2+7aYQkPAgdNQIFwziLEXRukzeWU8WMVY5ldqKRUvPnrphSNlAwvBOMYHQBLGZJACLKasTUJFUWyb1LgAhG+kSOV2hiKhbgsfWbPf0dzyRNFQ==",
+    "blob_hex": "019406000028b52ffd609405251500b6a86d21504bdb0618c3b0d96eb59bccd81e0893882c7333330db7310c46dce1a9ccccac7c690065005e000f1136cdc5add468edf6a578206b8e1552d2979c02e49c43809c73ce804172903ea439653e5fb56c6e7a924480806280a0c02015b5be40acb8e6b4b3d9b3e20e5c7c29250d0a080614020189e420b50a81f00ccb060f5c5febd437f5d3ab6fba5ac631225c4d171022ce3dc62322912810aef6de6c46cb4def86a228ddf06f2fac6bc00333ddfb36d6b5b27b5f3c1863da0267e371103665e8ba94104057ed0cc3399d29d98c08139ad1becd894401007010bf1b0a224c6b9d429a2f226c4e599b83b42fe618883eb4f836088268db7c86aed45f7566d9edfc7d8944c1d27aabb74b4ee5f0d534b16cfb76f81b4d509b782022647e7b9fbdc5a9f465faa552ba50e6642aadf7baf7186e0c1e78c5ed4bef33b70b9bcbbeb3219d1d53cc386dbe0f0f5cedef2522fc724b620111118c310de1996aa82f94e111810817bb2ede92cd5fb455cbf6c6ed3b27e94ceb789c734e810141829099f4453beddb19a9f185d49c265cabf7d783b254da5c4bc59b8fbbbd793a5394a1ecbdee2ddafc85b65c927dbf5c8907c201426ef958e57a5aa8419d52c818191a0968b4491a032002429462661e1240d06926493407212112e59457543a061e3cef883a091c65a7947ca33155f0ac896c3327ce186ae32eba247895eff7f3b8c9105ac3b7860067dfa03278b8f2e296126f25fe31661de3674e91b2ff66bbc95d6c58928b2ad43c70c53781bcaca8fd13488eefd14ba2e9e2a85c9a5d90e722442fd3590e20336b56ff8ac92df80f9841376fbb6984243c081d350205c3388b11746e93379653c58c558e6576a29152f3e7ae9852365030bc138c6074012c66490022ca6ac4d4245516c9bd4b800846fa448e5768622a16e0b1f59b3dfd1dcf244d15",
+    "blob_len": 691,
+    "blob_sha256_hex": "3fb3c390311e856670300320f381a1ae7c0f4a3fdf3a672d887c05d3f2c61403",
+    "codec_name": "TAG_ZSTD_PLAIN",
+    "codec_tag": 1,
+    "codec_tag_hex": "0x01",
+    "expected_sha256_hex": "33be12fab4d7e0120176237b8a87f29df20e61b36d79a17285776aeddd2cd691",
+    "expected_utf8": "{\"kind\":\"source_receipt_recorded\",\"value\":{\"source_receipt_id\":\"src:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"source_observation_id\":\"obs:fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\"source_instance_id\":\"session-pi:01960000-0000-7000-8000-000000000001\",\"source_kind\":\"pi_session_jsonl\",\"identity_domain\":\"pi-session-jsonl-v1\",\"source_ref\":\"session:pi-golden\",\"source_session_ref\":\"sess-golden-01\",\"source_revision\":\"rev-1\",\"source_record_identity\":\"bytes:0..512\",\"identity_strength\":\"stable_source_sequence\",\"source_sequence\":42,\"source_sequence_origin\":0,\"task_id\":null,\"repository_instance_id\":\"repo:01960000-0000-7000-8000-0000000000aa\",\"worktree_instance_id\":\"wt:01960000-0000-7000-8000-0000000000bb\",\"source_byte_range\":{\"start\":0,\"end\":512},\"spool_byte_range\":{\"start\":0,\"end\":512},\"source_revision_mode\":\"append\",\"previous_source_revision\":null,\"close_watermark\":null,\"observation_role\":\"state_probe\",\"unsupported_record_classification\":null,\"capture_completeness\":\"complete\",\"archive_mode\":\"external_indexed\",\"cas_ref\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"protected_length\":512,\"protected_presentation\":null,\"original_length\":512,\"protected_secret_digest\":null,\"redaction_spans\":[],\"adapter_revision\":1,\"adapter_manifest_ref\":\"pi-session-import-v1\",\"eligible_event_manifest_ref\":\"pi-session-import-events-v1\",\"parser_revision\":1,\"canonicalization_revision\":1,\"detector_revision\":2,\"redaction_revision\":2,\"protection_key_generation\":1,\"event_time_us\":1798000000000000,\"recorded_at_us\":1798000000000100,\"event_time_provenance\":{\"kind\":\"source_timestamp\",\"source_field\":\"timestamp\"},\"lifecycle\":null}}",
+    "meta": {
+      "zstd_level": 1
+    },
+    "name": "tag_zstd_plain_receipt",
+    "raw_len": 1684,
+    "raw_len_le_hex": "94060000"
+  },
+  "text_fallback_cases": [
+    {
+      "byte_len": 0,
+      "input_utf8": "",
+      "stored_as": "sqlite_text"
+    },
+    {
+      "byte_len": 2,
+      "input_utf8": "{}",
+      "stored_as": "sqlite_text"
+    },
+    {
+      "byte_len": 4,
+      "input_utf8": "abcd",
+      "stored_as": "sqlite_text"
+    },
+    {
+      "byte_len": 5,
+      "input_utf8": "abcde",
+      "stored_as": "sqlite_text"
+    },
+    {
+      "byte_len": 26,
+      "input_utf8": "{\"k\":\"9xQ!mK2#zP7@vL4$wR\"}",
+      "stored_as": "sqlite_text"
+    }
+  ]
+}

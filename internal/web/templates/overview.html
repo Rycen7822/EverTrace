@@ -1,0 +1,27 @@
+<div class="overview-observation">
+  <p><span data-overview-observed>更新中</span> · <span class="muted" title="事件日志位置 #{{.Frontier}}">同步进度 #{{.Frontier}}</span></p>
+  {{- if not .ScopeAvailable}}
+  <p>所选范围当前不可用，计数未知。</p>
+  {{- else if not .Complete}}
+  <p>部分条目尚未完整读取，请点击具体条目查看。</p>
+  {{- end}}
+</div>
+{{- range .Sections}}
+<section class="overview-section" data-overview-section="{{.Key}}">
+  <h2><span class="overview-section-title"><span class="layer-tag layer-tag-{{.LayerTone}}">{{.LayerCode}}</span> {{.Title}}</span>
+    <small>{{.CountText}}</small>
+  </h2>
+  {{- if .Hint}}<p class="muted">{{.Hint}}</p>{{end}}
+  {{template "list.html" .List}}
+  {{- if .ShowGeneration}}
+  <div class="overview-observation">
+    <h3>当前状态</h3>
+    <ul>{{- range $.Generation.ObservationTexts}}<li>{{.}}</li>{{end}}</ul>
+    {{- with $.Generation.LastRun}}
+    <p>最近记录：{{shortRef .RunID}} · 状态 {{.Status}}</p>
+    <p>时间：{{localTimeSec .CreatedAtUS}}</p>
+    {{- end}}
+  </div>
+  {{- end}}
+</section>
+{{- end}}

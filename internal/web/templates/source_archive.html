@@ -1,0 +1,93 @@
+<div class="source-archive" data-hide-meta="1" data-archive-total-pages="{{.TotalPages}}">
+<div class="archive-topbar">
+  <div class="detail-actions">
+    <button class="button button-sm" type="button" data-archive-up>← 返回会话</button>
+    <button class="button button-sm" type="button" data-archive-first disabled>首页</button>
+    <button class="button button-sm" type="button" data-archive-prev disabled>上一页</button>
+    <span class="page-num" data-archive-page-info>第 1 / {{.TotalPages}} 页</span>
+    {{- if eq .State "ready"}}
+    <button class="button button-sm" type="button" data-archive-next{{if not .NextCursor}} disabled{{end}}>下一页</button>
+    {{- end}}
+  </div>
+  {{- if .MatchingCount}}
+  <span class="badge">共 {{.MatchingCount}} {{if eq .QueryKind "revisions"}}个归档版本{{else}}条记录{{end}}</span>
+  {{- end}}
+</div>
+{{- if eq .QueryKind "revisions"}}
+<h2>历史归档版本</h2>
+{{- range .Revisions}}
+<button class="linked-record" type="button" data-archive-revision="{{.}}"
+  data-archive-source="{{$.SourceInstanceID}}" title="{{.}}">
+  <strong>{{shortRef .}}</strong> <span>查看此版本对话</span>
+</button>
+{{- else}}<p class="muted">暂无已归档版本。</p>{{end}}
+{{- else}}
+<h2>原始对话</h2>
+<details class="compact-meta">
+  <summary>按序号筛选与同步状态</summary>
+  {{- with .Progress}}
+  <section class="reading-note" aria-label="归档同步状态" data-archive-progress="{{.Status}}">
+    <h3>{{.Label}}</h3>
+    {{- range .Notes}}<p>{{.}}</p>{{end}}
+  </section>
+  {{- if .CaptureGaps}}
+  <section class="reading-note" data-capture-gap-evidence="{{.CaptureGaps}}">
+    <h3>记录缺口提示</h3>
+    {{- if or (eq .CaptureGaps "unresolved") (eq .CaptureGaps "both")}}<p>此版本存在尚未补齐的记录缺口。</p>{{end}}
+    {{- if or (eq .CaptureGaps "reconciled") (eq .CaptureGaps "both")}}<p>此版本曾有记录缺口，已完成核对。</p>{{end}}
+  </section>
+  {{- end}}
+  {{- end}}
+  <form id="archive-range" class="archive-range-form">
+    <label>起始序号<input id="archive-from" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
+      value="{{.FromSequence}}"></label>
+    <label>结束序号（不含）<input id="archive-until" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="20"
+      value="{{.UntilSequence}}"></label>
+    <button class="button" type="submit">筛选</button>
+  </form>
+</details>
+{{- if eq .State "ready"}}
+{{- if gt .MetaCount 0}}
+<label class="archive-meta-toggle">
+  <input type="checkbox" data-archive-hide-meta checked> 隐藏系统消息（本页 {{.MetaCount}} 条）
+</label>
+{{- end}}
+<div class="chat-feed">
+{{- range .Rows}}
+<button class="linked-record chat-turn chat-role-{{if .Parsed}}{{.Parsed.Role}}{{else}}raw{{end}}" type="button"
+  data-archive-record{{if and .Parsed .Parsed.IsMeta}} data-archive-meta="1"{{end}} data-link-key="{{.StableKey}}"
+  data-revision="{{.ObservationID}}" data-object="{{.ObservationID}}" data-kind="source_observation">
+  <div class="chat-turn-head">
+    <span class="episode-seq">#{{.Sequence}}</span>
+    <span class="type-pill">{{if .Parsed}}{{.Parsed.Label}}{{else}}{{zhEnum .SourceRole}}{{end}}</span>
+    <span class="muted">{{localTimeSec .DisplayTimeUS}}</span>
+    <span class="muted" title="{{.ObservationID}}">{{shortRef .ObservationID}}</span>
+  </div>
+  {{- if .DefaultRetrievalSuppressed}}
+  <span class="badge">已移出记忆（原记录仍保留）</span>
+  {{- end}}
+  {{- if and .Parsed .Parsed.Text (not .Parsed.IsRaw)}}
+  <div class="chat-turn-body memory-prose">
+    {{- if eq .Parsed.Role "tool"}}{{.Parsed.Text}}{{else}}{{humanProse .Parsed.Text}}{{end -}}
+  </div>
+  {{- else if eq .Presentation "non_text"}}<span class="muted">非文本记录</span>
+  {{- else if .PreviewTruncated}}<span class="muted">长记录预览未含正文，点击查看完整原文</span>
+  {{- else}}<span class="muted">无正文内容，点击查看原始记录</span>{{end}}
+</button>
+{{- else}}<p class="muted">当前范围内没有可显示的记录。</p>{{end}}
+</div>
+{{- end}}
+{{- end}}
+{{- if ne .State "ready"}}
+<p class="reading-note">当前无法读取原始对话（状态：{{.State}}）。</p>
+{{- end}}
+{{- if eq .State "ready"}}
+<div class="archive-footer detail-actions">
+  <button class="button button-sm" type="button" data-archive-up>← 返回会话</button>
+  <button class="button button-sm" type="button" data-archive-first disabled>首页</button>
+  <button class="button button-sm" type="button" data-archive-prev disabled>上一页</button>
+  <span class="page-num" data-archive-page-info>第 1 / {{.TotalPages}} 页</span>
+  <button class="button button-sm" type="button" data-archive-next{{if not .NextCursor}} disabled{{end}}>下一页</button>
+</div>
+{{- end}}
+</div>
