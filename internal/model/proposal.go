@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strings"
@@ -436,6 +437,49 @@ func (p ProposalPayload) Equal(other ProposalPayload) bool {
 	}
 }
 
+// Clone returns a deep copy of p so mutations never alias nested drafts or slices.
+func (p ProposalPayload) Clone() ProposalPayload {
+	out := ProposalPayload{Kind: p.Kind}
+	switch p.Kind {
+	case ProposalTargetAtom:
+		if p.Atom != nil {
+			cp := *p.Atom
+			if p.Atom.Draft != nil {
+				d := p.Atom.Draft.Clone()
+				cp.Draft = &d
+			}
+			if p.Atom.MergedRevisionRefs != nil {
+				cp.MergedRevisionRefs = cloneNonNilSlice(p.Atom.MergedRevisionRefs)
+			}
+			if p.Atom.Drafts != nil {
+				cp.Drafts = make(codec.NonNilSlice[AtomDraft], len(p.Atom.Drafts))
+				for i, d := range p.Atom.Drafts {
+					cp.Drafts[i] = d.Clone()
+				}
+			}
+			out.Atom = &cp
+		}
+	case ProposalTargetProcedure:
+		if p.Procedure != nil {
+			cp := *p.Procedure
+			if p.Procedure.Draft != nil {
+				d := p.Procedure.Draft.Clone()
+				cp.Draft = &d
+			}
+			if p.Procedure.MergedRevisionRefs != nil {
+				cp.MergedRevisionRefs = cloneNonNilSlice(p.Procedure.MergedRevisionRefs)
+			}
+			out.Procedure = &cp
+		}
+	case ProposalTargetCoreMembership:
+		if p.CoreMembership != nil {
+			cp := *p.CoreMembership
+			out.CoreMembership = &cp
+		}
+	}
+	return out
+}
+
 func (p ProposalPayload) Operation() ProposalOperation {
 	switch p.Kind {
 	case ProposalTargetAtom:
@@ -712,6 +756,38 @@ func (p RevisionProposal) RecomputeFingerprint() ([32]byte, error) {
 		canonical.Entry("payload", p.Payload.CanonicalValue()),
 		canonical.Entry("source_cohort_hash", canonical.Bytes(p.SourceCohortHash[:])),
 	))
+}
+
+// ProposalSuppressionKey is the comparable anti-reproposal suppression key
+// for rejected proposals: (Fingerprint, SourceCohortHash, BaseRevisionID).
+// An empty BaseRevisionID denotes no base revision ("none" in String()).
+type ProposalSuppressionKey struct {
+	Fingerprint      [32]byte   `json:"fingerprint"`
+	SourceCohortHash [32]byte   `json:"source_cohort_hash"`
+	BaseRevisionID   RevisionID `json:"base_revision_id,omitempty"`
+}
+
+// String returns the canonical "v2:<fp>:<ch>:<base|none>" encoding.
+func (k ProposalSuppressionKey) String() string {
+	base := "none"
+	if k.BaseRevisionID != "" {
+		base = k.BaseRevisionID.String()
+	}
+	return "v2:" + hex.EncodeToString(k.Fingerprint[:]) + ":" + hex.EncodeToString(k.SourceCohortHash[:]) + ":" + base
+}
+
+// SuppressionKey returns the comparable anti-reproposal suppression key for a
+// sealed RevisionProposal. Call Seal() first if the proposal is not yet sealed.
+func (p RevisionProposal) SuppressionKey() ProposalSuppressionKey {
+	var base RevisionID
+	if p.BaseRevisionID != nil {
+		base = *p.BaseRevisionID
+	}
+	return ProposalSuppressionKey{
+		Fingerprint:      p.Fingerprint,
+		SourceCohortHash: p.SourceCohortHash,
+		BaseRevisionID:   base,
+	}
 }
 
 // Seal populates SourceCohortHash and Fingerprint deterministically.

@@ -715,6 +715,11 @@ type DerivationQuotaUsage struct {
 	WallTimeUS   uint64 `json:"wall_time_us"`
 }
 
+// IsZero reports whether all four quota counters are zero.
+func (u DerivationQuotaUsage) IsZero() bool {
+	return u.InputTokens == 0 && u.OutputTokens == 0 && u.Calls == 0 && u.WallTimeUS == 0
+}
+
 type SemanticDerivationRun struct {
 	DerivationRunID     SemanticDerivationRunID   `json:"derivation_run_id"`
 	EpisodeID           *WorkEpisodeID            `json:"episode_id,omitempty"`

@@ -184,6 +184,72 @@ func (d ProcedureDraft) Equal(other ProcedureDraft) bool {
 	return d.StageAlignment == nil || d.StageAlignment.Equal(*other.StageAlignment)
 }
 
+// Clone returns a deep copy of d so mutations never alias slices, pointers, or AST nodes.
+func (d ProcedureDraft) Clone() ProcedureDraft {
+	out := d
+	out.When = ProcedureWhen{
+		Goals:    cloneNonNilSlice(d.When.Goals),
+		Targets:  cloneNonNilSlice(d.When.Targets),
+		Signals:  cloneNonNilSlice(d.When.Signals),
+		Stage:    d.When.Stage,
+		Requires: cloneNonNilSlice(d.When.Requires),
+		Excludes: cloneNonNilSlice(d.When.Excludes),
+	}
+	out.ApplicabilityExpr = d.ApplicabilityExpr.Clone()
+	out.AvoidExpr = d.AvoidExpr.Clone()
+	out.CompletionExpr = d.CompletionExpr.Clone()
+	if d.StageAlignment != nil {
+		sa := ProcedureStageAlignment{
+			Main:     make(codec.NonNilSlice[ProcedureStepAlignment], len(d.StageAlignment.Main)),
+			Branches: make(codec.NonNilSlice[ProcedureBranchAlignment], len(d.StageAlignment.Branches)),
+		}
+		for i, st := range d.StageAlignment.Main {
+			sa.Main[i] = ProcedureStepAlignment{
+				Entry:     st.Entry.Clone(),
+				Progress:  st.Progress.Clone(),
+				Completed: st.Completed.Clone(),
+			}
+		}
+		for i, br := range d.StageAlignment.Branches {
+			steps := make(codec.NonNilSlice[ProcedureStepAlignment], len(br.Steps))
+			for j, st := range br.Steps {
+				steps[j] = ProcedureStepAlignment{
+					Entry:     st.Entry.Clone(),
+					Progress:  st.Progress.Clone(),
+					Completed: st.Completed.Clone(),
+				}
+			}
+			sa.Branches[i] = ProcedureBranchAlignment{
+				AtMainStep: br.AtMainStep,
+				Steps:      steps,
+			}
+		}
+		out.StageAlignment = &sa
+	}
+	branches := make(codec.NonNilSlice[ProcedureBranch], len(d.Actions.Branches))
+	for i, b := range d.Actions.Branches {
+		branches[i] = ProcedureBranch{
+			Label:     b.Label,
+			Condition: b.Condition.Clone(),
+			Stages:    cloneNonNilSlice(b.Stages),
+		}
+	}
+	out.Actions = ProcedureActions{
+		Stages:   cloneNonNilSlice(d.Actions.Stages),
+		Branches: branches,
+		Avoid:    cloneNonNilSlice(d.Actions.Avoid),
+	}
+	out.Done = ProcedureDone{
+		Success: cloneNonNilSlice(d.Done.Success),
+		Abort:   cloneNonNilSlice(d.Done.Abort),
+		Verify:  cloneNonNilSlice(d.Done.Verify),
+	}
+	out.Pitfalls = cloneNonNilSlice(d.Pitfalls)
+	out.EvidenceRefs = cloneNonNilSlice(d.EvidenceRefs)
+	out.SupportRevisionRefs = cloneNonNilSlice(d.SupportRevisionRefs)
+	return out
+}
+
 func (d ProcedureDraft) Validate() error {
 	if err := d.Scope.ValidateForProcedure(); err != nil {
 		return err

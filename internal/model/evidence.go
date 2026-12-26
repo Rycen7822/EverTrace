@@ -351,14 +351,6 @@ type EvidenceSurface struct {
 	ProtectedText           string               `json:"protected_text"`
 }
 
-func (e EvidenceSurface) CandidateRef() string {
-	return EvidenceCandidateRef{
-		ObservationID:           e.SourceObservationRef,
-		CanonicalizationVersion: e.CanonicalizationVersion,
-		SpanHash:                e.SpanHash,
-	}.String()
-}
-
 func (e EvidenceSurface) Validate() error {
 	if err := e.SourceObservationRef.Validate(); err != nil {
 		return err

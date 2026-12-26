@@ -11,7 +11,6 @@ import (
 
 const (
 	ObjectDeletionLedgerSchemaVersion uint16 = 1
-	ScopePurgeProgressSchemaVersion   uint16 = 1
 	MaxDeletedRevisions                      = 256
 	MaxSuppressionRefs                       = 512
 
@@ -273,106 +272,6 @@ type ObjectReauthorizationRef struct {
 	Target             ObjectDeletionTarget `json:"target"`
 	DeletionGeneration uint64               `json:"deletion_generation"`
 	PurgeJobAuditRef   string               `json:"purge_job_audit_ref"`
-}
-
-type ScopePurgeStage string
-
-const (
-	ScopePurgePending          ScopePurgeStage = "pending"
-	ScopePurgeProjectionClosed ScopePurgeStage = "projection_closed"
-	ScopePurgePhysicalDeleting ScopePurgeStage = "physical_deleting"
-	ScopePurgePurged           ScopePurgeStage = "purged"
-)
-
-func (s ScopePurgeStage) rank() int {
-	switch s {
-	case ScopePurgePending:
-		return 0
-	case ScopePurgeProjectionClosed:
-		return 1
-	case ScopePurgePhysicalDeleting:
-		return 2
-	case ScopePurgePurged:
-		return 3
-	default:
-		return -1
-	}
-}
-
-type ScopePurgeTarget struct {
-	Kind               string       `json:"kind"` // "repository"
-	RepositoryID       RepositoryID `json:"repository_id"`
-	RepositoryRevision uint32       `json:"repository_revision"`
-}
-
-type ScopePurgeProgress struct {
-	SchemaVersion        uint16           `json:"schema_version"`
-	Target               ScopePurgeTarget `json:"target"`
-	ConfirmationFrontier uint64           `json:"confirmation_frontier"`
-	DeletionGeneration   uint64           `json:"deletion_generation"`
-	Stage                ScopePurgeStage  `json:"stage"`
-	NextOrdinal          uint64           `json:"next_ordinal"`
-	PurgeJobID           JobID            `json:"purge_job_id"`
-	RecordedAtUS         int64            `json:"recorded_at_us"`
-	TerminalAuditRef     *JobID           `json:"terminal_audit_ref"`
-}
-
-func (p ScopePurgeProgress) Validate() error {
-	if p.SchemaVersion != ScopePurgeProgressSchemaVersion ||
-		p.Target.Kind != "repository" || p.Target.RepositoryID.Validate() != nil || p.Target.RepositoryRevision == 0 ||
-		p.DeletionGeneration == 0 || p.PurgeJobID.Validate() != nil || p.RecordedAtUS < 0 || p.Stage.rank() < 0 {
-		return NewError(ErrorInvalidInput, "invalid scope purge progress")
-	}
-	switch p.Stage {
-	case ScopePurgePending, ScopePurgeProjectionClosed:
-		if p.NextOrdinal != 0 || p.TerminalAuditRef != nil {
-			return NewError(ErrorInvalidInput, "invalid pending/closed purge progress")
-		}
-	case ScopePurgePhysicalDeleting:
-		if p.TerminalAuditRef != nil {
-			return NewError(ErrorInvalidInput, "physical_deleting cannot set terminal_audit_ref")
-		}
-	case ScopePurgePurged:
-		if p.TerminalAuditRef == nil || *p.TerminalAuditRef != p.PurgeJobID {
-			return NewError(ErrorInvalidInput, "purged requires terminal_audit_ref == purge_job_id")
-		}
-	}
-	return nil
-}
-
-func (p ScopePurgeProgress) ValidateSuccessor(next ScopePurgeProgress) error {
-	if err := p.Validate(); err != nil {
-		return err
-	}
-	if err := next.Validate(); err != nil {
-		return err
-	}
-	if p.Target != next.Target ||
-		p.ConfirmationFrontier != next.ConfirmationFrontier ||
-		p.DeletionGeneration != next.DeletionGeneration ||
-		p.PurgeJobID != next.PurgeJobID ||
-		p.RecordedAtUS > next.RecordedAtUS ||
-		p.Stage == ScopePurgePurged ||
-		next.Stage.rank() < p.Stage.rank() {
-		return NewError(ErrorConflict, "invalid scope purge successor")
-	}
-	var ok bool
-	switch {
-	case p.Stage == ScopePurgePending && next.Stage == ScopePurgeProjectionClosed:
-		ok = next.NextOrdinal == 0
-	case p.Stage == ScopePurgeProjectionClosed && next.Stage == ScopePurgePhysicalDeleting:
-		ok = next.NextOrdinal > 0
-	case p.Stage == ScopePurgeProjectionClosed && next.Stage == ScopePurgePurged:
-		ok = p.NextOrdinal == 0 && next.NextOrdinal == 0
-	case p.Stage == ScopePurgePhysicalDeleting && next.Stage == ScopePurgePhysicalDeleting:
-		ok = next.NextOrdinal > p.NextOrdinal
-	case p.Stage == ScopePurgePhysicalDeleting && next.Stage == ScopePurgePurged:
-		ok = next.NextOrdinal == p.NextOrdinal
-	}
-	if !ok {
-		return NewError(ErrorConflict, "invalid scope purge stage transition")
-	}
-	return nil
 }
 
 // --- Recall & FutureCueContract ---

@@ -37,6 +37,37 @@ const (
 	FieldExperimentState    ConstraintField = "experiment_state"
 )
 
+var constraintFieldOrder = [...]ConstraintField{
+	FieldAgentKind,
+	FieldTaskKind,
+	FieldProjectFamily,
+	FieldToolchain,
+	FieldOperationKind,
+	FieldPhaseKind,
+	FieldArtifactKind,
+	FieldEnvironmentProfile,
+	FieldRevisionActive,
+	FieldVerifierState,
+	FieldPhase,
+	FieldFailureSignature,
+	FieldWorktreeLineage,
+	FieldArtifactVersion,
+	FieldExperimentState,
+}
+
+// ConstraintFieldOrder returns a fresh copy of all 15 ConstraintFields in
+// canonical Rust declaration order (constraint.rs:14-31).
+func ConstraintFieldOrder() []ConstraintField {
+	out := make([]ConstraintField, len(constraintFieldOrder))
+	copy(out, constraintFieldOrder[:])
+	return out
+}
+
+// OrderIndex returns the 0-based canonical declaration index of f, or -1 if invalid.
+func (f ConstraintField) OrderIndex() int {
+	return f.order()
+}
+
 // fieldOrder matches Rust enum declaration order in constraint.rs:14-31.
 func (f ConstraintField) order() int {
 	switch f {
@@ -368,6 +399,58 @@ func (e ConstraintExpr) Equal(other ConstraintExpr) bool {
 	return true
 }
 
+// Clone returns a deep copy of e with no aliased nested terms or value slices.
+func (e ConstraintExpr) Clone() ConstraintExpr {
+	out := e
+	if e.Terms != nil {
+		out.Terms = make([]ConstraintExpr, len(e.Terms))
+		for i := range e.Terms {
+			out.Terms[i] = e.Terms[i].Clone()
+		}
+	}
+	if e.Term != nil {
+		t := e.Term.Clone()
+		out.Term = &t
+	}
+	if e.Values != nil {
+		out.Values = slices.Clone(e.Values)
+	}
+	return out
+}
+
+// ReferencedFields returns the deduplicated, lexicographically sorted valid
+// ConstraintFields referenced recursively by e.
+func (e ConstraintExpr) ReferencedFields() []ConstraintField {
+	set := make(map[ConstraintField]struct{})
+	e.collectReferencedFields(set)
+	if len(set) == 0 {
+		return nil
+	}
+	out := make([]ConstraintField, 0, len(set))
+	for f := range set {
+		out = append(out, f)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (e ConstraintExpr) collectReferencedFields(out map[ConstraintField]struct{}) {
+	switch e.Op {
+	case OpAll, OpAny:
+		for _, term := range e.Terms {
+			term.collectReferencedFields(out)
+		}
+	case OpNot:
+		if e.Term != nil {
+			e.Term.collectReferencedFields(out)
+		}
+	case OpEq, OpIn, OpExists, OpChanged, OpTransitioned:
+		if e.Field.Valid() {
+			out[e.Field] = struct{}{}
+		}
+	}
+}
+
 func (e ConstraintExpr) Validate() error {
 	nodes := 0
 	return e.validateInner(1, &nodes)
@@ -695,6 +778,16 @@ func (a ApplicabilityExpr) Equal(other ApplicabilityExpr) bool {
 		return a.Constraint == other.Constraint
 	}
 	return a.Constraint.Equal(*other.Constraint)
+}
+
+// Clone returns a deep copy of a.
+func (a ApplicabilityExpr) Clone() ApplicabilityExpr {
+	out := a
+	if a.Constraint != nil {
+		c := a.Constraint.Clone()
+		out.Constraint = &c
+	}
+	return out
 }
 
 func (a ApplicabilityExpr) Validate() error {

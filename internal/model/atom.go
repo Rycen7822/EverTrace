@@ -183,6 +183,15 @@ func (v AtomValue) Equal(other AtomValue) bool {
 	return slices.Equal(v.Qualifiers, other.Qualifiers) && slices.Equal(v.CriticalRevisionRefs, other.CriticalRevisionRefs)
 }
 
+// Clone returns a deep copy of v.
+func (v AtomValue) Clone() AtomValue {
+	out := v
+	out.Object = clonePtr(v.Object)
+	out.Qualifiers = cloneNonNilSlice(v.Qualifiers)
+	out.CriticalRevisionRefs = cloneNonNilSlice(v.CriticalRevisionRefs)
+	return out
+}
+
 func (v AtomValue) Validate() error {
 	if len(v.Text) == 0 || len(v.Text) > MaxAtomValueTextBytes || strings.ContainsRune(v.Text, '\x00') {
 		return NewError(ErrorInvalidInput, "invalid atom text")
@@ -322,6 +331,14 @@ func (f FutureCueLifecycleExprs) Equal(other FutureCueLifecycleExprs) bool {
 	return f.SuppressExpr.Equal(other.SuppressExpr) && f.ResolveExpr.Equal(other.ResolveExpr)
 }
 
+// Clone returns a deep copy of f.
+func (f FutureCueLifecycleExprs) Clone() FutureCueLifecycleExprs {
+	return FutureCueLifecycleExprs{
+		SuppressExpr: f.SuppressExpr.Clone(),
+		ResolveExpr:  f.ResolveExpr.Clone(),
+	}
+}
+
 func (f FutureCueLifecycleExprs) Validate() error {
 	if err := f.SuppressExpr.Validate(); err != nil {
 		return err
@@ -371,6 +388,40 @@ func (d AtomDraft) Equal(other AtomDraft) bool {
 		slices.Equal(d.SupersedesRevisionRefs, other.SupersedesRevisionRefs) &&
 		slices.Equal(d.SupportsRevisionRefs, other.SupportsRevisionRefs) &&
 		slices.Equal(d.ContradictsRevisionRefs, other.ContradictsRevisionRefs)
+}
+
+// Clone returns a deep copy of d so mutations never alias pointers or slices.
+func (d AtomDraft) Clone() AtomDraft {
+	out := d
+	out.Value = d.Value.Clone()
+	out.ApplicabilityExpr = d.ApplicabilityExpr.Clone()
+	if d.FutureCueLifecycleExprs != nil {
+		fc := d.FutureCueLifecycleExprs.Clone()
+		out.FutureCueLifecycleExprs = &fc
+	}
+	out.ValidityInterval.ValidUntilUS = clonePtr(d.ValidityInterval.ValidUntilUS)
+	out.Provenance = cloneNonNilSlice(d.Provenance)
+	out.SourceObservationRefs = cloneNonNilSlice(d.SourceObservationRefs)
+	out.EvidenceRefs = cloneNonNilSlice(d.EvidenceRefs)
+	out.SupersedesRevisionRefs = cloneNonNilSlice(d.SupersedesRevisionRefs)
+	out.SupportsRevisionRefs = cloneNonNilSlice(d.SupportsRevisionRefs)
+	out.ContradictsRevisionRefs = cloneNonNilSlice(d.ContradictsRevisionRefs)
+	return out
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneNonNilSlice[T any](in codec.NonNilSlice[T]) codec.NonNilSlice[T] {
+	if len(in) == 0 {
+		return codec.NonNilSlice[T]{}
+	}
+	return codec.NonNilSlice[T](slices.Clone(in))
 }
 
 func (d AtomDraft) ValidateUnprivileged() error {

@@ -85,8 +85,9 @@ func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
 		t.Fatalf("bad variant got %v, want ErrWrongUUIDVariant", err)
 	}
 
-	// 7 prefixed 64-hex digest IDs.
+	// Active + legacy-public prefixed 64-hex digest IDs.
 	d := [32]byte{0xab, 0xcd}
+	hex64 := strings.TrimPrefix(SourceObservationIDFromDigest(d).String(), "obs:")
 	digests := []struct {
 		family string
 		val    string
@@ -95,9 +96,9 @@ func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
 		{"obs", SourceObservationIDFromDigest(d).String(), func(s string) error { _, e := ParseSourceObservationID(s); return e }},
 		{"occ", HostOccurrenceIDFromDigest(d).String(), func(s string) error { _, e := ParseHostOccurrenceID(s); return e }},
 		{"src", SourceReceiptIDFromDigest(d).String(), func(s string) error { _, e := ParseSourceReceiptID(s); return e }},
-		{"wiki", WikiProjectionIDFromDigest(d).String(), func(s string) error { _, e := ParseWikiProjectionID(s); return e }},
-		{"core", CoreProjectionIDFromDigest(d).String(), func(s string) error { _, e := ParseCoreProjectionID(s); return e }},
-		{"scenario", ScenarioIDFromDigest(d).String(), func(s string) error { _, e := ParseScenarioID(s); return e }},
+		{"wiki", "wiki:" + hex64, func(s string) error { _, e := ParseAnyPublicID(s); return e }},
+		{"core", "core:" + hex64, func(s string) error { _, e := ParseAnyPublicID(s); return e }},
+		{"scenario", "scenario:" + hex64, func(s string) error { _, e := ParseAnyPublicID(s); return e }},
 		{"cas", CasIDFromDigest(d).String(), func(s string) error { _, e := ParseCasID(s); return e }},
 	}
 	if len(digests) != 7 {
@@ -115,10 +116,7 @@ func TestAll44IDFamiliesAndStrictValidation(t *testing.T) {
 		}
 	}
 
-	// 4 bare UUIDv7 IDs.
-	if err := NewCommandID().Validate(); err != nil {
-		t.Fatal(err)
-	}
+	// 3 bare UUIDv7 IDs.
 	if err := NewJobID().Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -685,5 +683,152 @@ func TestWorkEpisode2048AndSemanticDigestV2(t *testing.T) {
 	sd.JobFingerprint = fp
 	if err := sd.Validate(); err != nil {
 		t.Fatalf("SemanticDigest v2 Validate: %v", err)
+	}
+}
+
+func TestSuppressionKeyDeepCloneConstraintOrderAndQuotaIsZero(t *testing.T) {
+	// 1. ProposalSuppressionKey comparability and String() format ("v2:<fp>:<ch>:<base|none>").
+	baseRev := NewRevisionID()
+	pNoBase := RevisionProposal{
+		Fingerprint:      [32]byte{0x01},
+		SourceCohortHash: [32]byte{0x02},
+	}
+	pWithBase := pNoBase
+	pWithBase.BaseRevisionID = &baseRev
+	kNone := pNoBase.SuppressionKey()
+	kBase := pWithBase.SuppressionKey()
+	if kNone == kBase {
+		t.Fatal("suppression keys with different BaseRevisionID must differ")
+	}
+	if !strings.HasPrefix(kNone.String(), "v2:01") || !strings.HasSuffix(kNone.String(), ":none") {
+		t.Fatalf("unexpected kNone.String(): %s", kNone.String())
+	}
+	if !strings.HasSuffix(kBase.String(), ":"+baseRev.String()) {
+		t.Fatalf("unexpected kBase.String(): %s", kBase.String())
+	}
+	seen := map[ProposalSuppressionKey]struct{}{kNone: {}, kBase: {}}
+	if len(seen) != 2 {
+		t.Fatalf("expected 2 distinct map keys, got %d", len(seen))
+	}
+
+	// 2. Deep Clone on AtomDraft, ProcedureDraft, and ProposalPayload prevents aliasing.
+	obj := "orig"
+	until := int64(999)
+	atomDraft := AtomDraft{
+		Kind:            AtomKindConstraint,
+		EpistemicStatus: EpistemicNotApplicable,
+		Value: AtomValue{
+			Text:       "orig text",
+			Subject:    "sub",
+			Predicate:  "pred",
+			Object:     &obj,
+			Qualifiers: codec.NonNilSlice[SemanticQualifier]{{Name: "k", Value: "v"}},
+		},
+		ApplicabilityExpr: ApplicabilityConstraint(ConstraintAll(
+			ConstraintIn(FieldPhaseKind, TextValue("plan"), TextValue("verify")),
+			ConstraintNot(ConstraintEq(FieldRevisionActive, BoolValue(false))),
+		)),
+		FutureCueLifecycleExprs: &FutureCueLifecycleExprs{
+			SuppressExpr: ConstraintExists(FieldPhase),
+			ResolveExpr:  ConstraintChanged(FieldVerifierState),
+		},
+		ValidityInterval: ValidityInterval{ValidFromUS: 10, ValidUntilUS: &until},
+		EvidenceRefs:     codec.NonNilSlice[string]{"obs:1"},
+	}
+	atomPayload := ProposalPayload{
+		Kind: ProposalTargetAtom,
+		Atom: &AtomProposalPayload{
+			Operation:          ProposalOpMerge,
+			Draft:              &atomDraft,
+			MergedRevisionRefs: codec.NonNilSlice[RevisionID]{baseRev},
+			Drafts:             codec.NonNilSlice[AtomDraft]{atomDraft},
+		},
+	}
+	clonedAtomPayload := atomPayload.Clone()
+	*clonedAtomPayload.Atom.Draft.Value.Object = "mutated"
+	clonedAtomPayload.Atom.Draft.Value.Qualifiers[0].Value = "mutated"
+	clonedAtomPayload.Atom.Draft.ApplicabilityExpr.Constraint.Terms[0].Values[0] = TextValue("mut")
+	*clonedAtomPayload.Atom.Draft.ValidityInterval.ValidUntilUS = 123
+	clonedAtomPayload.Atom.Draft.EvidenceRefs[0] = "obs:mut"
+	clonedAtomPayload.Atom.Draft.FutureCueLifecycleExprs.SuppressExpr.Field = FieldToolchain
+	if *atomDraft.Value.Object != "orig" || atomDraft.Value.Qualifiers[0].Value != "v" ||
+		atomDraft.ApplicabilityExpr.Constraint.Terms[0].Values[0] != TextValue("plan") ||
+		*atomDraft.ValidityInterval.ValidUntilUS != 999 || atomDraft.EvidenceRefs[0] != "obs:1" ||
+		atomDraft.FutureCueLifecycleExprs.SuppressExpr.Field != FieldPhase {
+		t.Fatalf("AtomDraft/ProposalPayload Clone aliased original: %+v", atomDraft)
+	}
+
+	procDraft := ProcedureDraft{
+		Title: "proc",
+		When: ProcedureWhen{
+			Goals:    codec.NonNilSlice[string]{"g1"},
+			Requires: codec.NonNilSlice[string]{"r1"},
+		},
+		ApplicabilityExpr: ConstraintEq(FieldRevisionActive, BoolValue(true)),
+		StageAlignment: &ProcedureStageAlignment{
+			Main: codec.NonNilSlice[ProcedureStepAlignment]{
+				{Entry: ConstraintExists(FieldPhaseKind), Progress: ConstraintExists(FieldPhase), Completed: ConstraintExists(FieldVerifierState)},
+			},
+			Branches: codec.NonNilSlice[ProcedureBranchAlignment]{
+				{AtMainStep: 0, Steps: codec.NonNilSlice[ProcedureStepAlignment]{{Entry: ConstraintExists(FieldToolchain)}}},
+			},
+		},
+		Actions: ProcedureActions{
+			Stages: codec.NonNilSlice[string]{"s1"},
+			Branches: codec.NonNilSlice[ProcedureBranch]{
+				{Label: "b1", Condition: ConstraintIn(FieldPhaseKind, TextValue("verify")), Stages: codec.NonNilSlice[string]{"bs1"}},
+			},
+		},
+		Done:         ProcedureDone{Success: codec.NonNilSlice[string]{"ok"}},
+		EvidenceRefs: codec.NonNilSlice[string]{"obs:1"},
+	}
+	clonedProc := procDraft.Clone()
+	clonedProc.When.Goals[0] = "mut"
+	clonedProc.Actions.Branches[0].Stages[0] = "mut"
+	clonedProc.Actions.Branches[0].Condition.Values[0] = TextValue("mut")
+	clonedProc.StageAlignment.Main[0].Entry.Field = FieldAgentKind
+	clonedProc.StageAlignment.Branches[0].Steps[0].Entry.Field = FieldAgentKind
+	if procDraft.When.Goals[0] != "g1" || procDraft.Actions.Branches[0].Stages[0] != "bs1" ||
+		procDraft.Actions.Branches[0].Condition.Values[0] != TextValue("verify") ||
+		procDraft.StageAlignment.Main[0].Entry.Field != FieldPhaseKind ||
+		procDraft.StageAlignment.Branches[0].Steps[0].Entry.Field != FieldToolchain {
+		t.Fatalf("ProcedureDraft Clone aliased original: %+v", procDraft)
+	}
+
+	// 3. ConstraintExpr.ReferencedFields + ConstraintFieldOrder + OrderIndex.
+	order := ConstraintFieldOrder()
+	if len(order) != 15 {
+		t.Fatalf("ConstraintFieldOrder len = %d, want 15", len(order))
+	}
+	for i, f := range order {
+		if f.OrderIndex() != i {
+			t.Fatalf("%s.OrderIndex() = %d, want %d", f, f.OrderIndex(), i)
+		}
+	}
+	if ConstraintField("bogus").OrderIndex() != -1 {
+		t.Fatal("invalid ConstraintField must return OrderIndex() == -1")
+	}
+	expr := ConstraintAll(
+		ConstraintEq(FieldVerifierState, TextValue("passed")),
+		ConstraintNot(ConstraintAny(
+			ConstraintExists(FieldAgentKind),
+			ConstraintChanged(FieldVerifierState),
+			ConstraintTransitioned(FieldPhaseKind, TextValue("plan"), TextValue("verify")),
+		)),
+	)
+	gotFields := expr.ReferencedFields()
+	wantFields := []ConstraintField{FieldAgentKind, FieldPhaseKind, FieldVerifierState}
+	if len(gotFields) != len(wantFields) ||
+		gotFields[0] != wantFields[0] || gotFields[1] != wantFields[1] || gotFields[2] != wantFields[2] {
+		t.Fatalf("ReferencedFields = %v, want %v", gotFields, wantFields)
+	}
+
+	// 4. DerivationQuotaUsage.IsZero.
+	if !(DerivationQuotaUsage{}).IsZero() {
+		t.Fatal("zero DerivationQuotaUsage must report IsZero() == true")
+	}
+	if (DerivationQuotaUsage{Calls: 1}).IsZero() || (DerivationQuotaUsage{InputTokens: 1}).IsZero() ||
+		(DerivationQuotaUsage{OutputTokens: 1}).IsZero() || (DerivationQuotaUsage{WallTimeUS: 1}).IsZero() {
+		t.Fatal("non-zero DerivationQuotaUsage must report IsZero() == false")
 	}
 }

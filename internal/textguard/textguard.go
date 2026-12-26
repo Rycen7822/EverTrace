@@ -4,7 +4,9 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
+	"evertrace/internal/codec"
 	"evertrace/internal/model"
 )
 
@@ -93,12 +95,246 @@ var placeholderSet = func() map[string]struct{} {
 	return m
 }()
 
-func isCJK(r rune) bool {
+// IsCJK reports whether r falls in the CJK Unified/Extension/Compatibility,
+// Hiragana/Katakana, or Hangul syllable ranges used by EverTrace lexical indexing.
+func IsCJK(r rune) bool {
 	return (r >= 0x4E00 && r <= 0x9FFF) ||
 		(r >= 0x3400 && r <= 0x4DBF) ||
 		(r >= 0xF900 && r <= 0xFAFF) ||
 		(r >= 0x3040 && r <= 0x30FF) ||
 		(r >= 0xAC00 && r <= 0xD7AF)
+}
+
+func isASCIIWordRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-'
+}
+
+// FeatureSet extracts lowercased ASCII [a-z0-9_-] tokens (len >= 2) and CJK
+// overlapping bigrams (unigram for single-char CJK runs), matching Rust
+// reconcile.rs:feature_set. Kept separate from wordFeatureSet.
+func FeatureSet(text string) map[string]struct{} {
+	out := make(map[string]struct{})
+	var asciiBuf strings.Builder
+	var cjkRun []rune
+
+	flushASCII := func() {
+		if asciiBuf.Len() >= 2 {
+			out[asciiBuf.String()] = struct{}{}
+		}
+		asciiBuf.Reset()
+	}
+	flushCJK := func() {
+		if len(cjkRun) == 1 {
+			out[string(cjkRun[0])] = struct{}{}
+		} else if len(cjkRun) > 1 {
+			for i := 0; i+1 < len(cjkRun); i++ {
+				out[string([]rune{cjkRun[i], cjkRun[i+1]})] = struct{}{}
+			}
+		}
+		cjkRun = cjkRun[:0]
+	}
+
+	for _, r := range text {
+		if isASCIIWordRune(r) {
+			flushCJK()
+			if r >= 'A' && r <= 'Z' {
+				r += 'a' - 'A'
+			}
+			asciiBuf.WriteRune(r)
+		} else if IsCJK(r) {
+			flushASCII()
+			cjkRun = append(cjkRun, r)
+		} else {
+			flushASCII()
+			flushCJK()
+		}
+	}
+	flushASCII()
+	flushCJK()
+	return out
+}
+
+// LexicalSimilarity computes balanced 0.5*Jaccard + 0.5*Overlap coefficient.
+func LexicalSimilarity(left, right map[string]struct{}) float64 {
+	if len(left) == 0 || len(right) == 0 {
+		return 0
+	}
+	small, large := left, right
+	if len(small) > len(large) {
+		small, large = large, small
+	}
+	inter := 0
+	for k := range small {
+		if _, ok := large[k]; ok {
+			inter++
+		}
+	}
+	if inter == 0 {
+		return 0
+	}
+	interF := float64(inter)
+	unionF := float64(len(left) + len(right) - inter)
+	minF := float64(len(small))
+	return 0.5*(interF/unionF) + 0.5*(interF/minF)
+}
+
+// TruncateUTF8 returns the longest prefix of s with byte length <= maxBytes
+// that does not split a multi-byte UTF-8 rune.
+func TruncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || s == "" {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
+// SanitizeSingleLine replaces control runes with spaces, collapses whitespace,
+// and truncates UTF-8 safely to <= maxBytes.
+func SanitizeSingleLine(raw string, maxBytes int) string {
+	if maxBytes <= 0 || raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	compact := strings.Join(strings.Fields(b.String()), " ")
+	if len(compact) <= maxBytes {
+		return compact
+	}
+	return strings.TrimRightFunc(TruncateUTF8(compact, maxBytes), unicode.IsSpace)
+}
+
+// AtomSearchText concatenates subject, predicate, optional object, and text
+// for lexical feature extraction.
+func AtomSearchText(value model.AtomValue) string {
+	obj := ""
+	if value.Object != nil {
+		obj = *value.Object
+	}
+	return value.Subject + " " + value.Predicate + " " + obj + " " + value.Text
+}
+
+// ProcedureSearchText concatenates title, summary, stages, and pitfalls for
+// lexical feature extraction.
+func ProcedureSearchText(draft model.ProcedureDraft) string {
+	return draft.Title + " " + draft.Summary + " " +
+		strings.Join(draft.Actions.Stages, " ") + " " +
+		strings.Join(draft.Pitfalls, " ")
+}
+
+// NormalizeAtomValue sanitizes single-line fields, sorts/deduplicates qualifiers,
+// and initializes nil CriticalRevisionRefs to an empty NonNilSlice.
+func NormalizeAtomValue(v *model.AtomValue) {
+	if v == nil {
+		return
+	}
+	v.Text = SanitizeSingleLine(v.Text, model.MaxAtomValueTextBytes)
+	v.Subject = SanitizeSingleLine(v.Subject, model.MaxAtomShortTextBytes)
+	v.Predicate = SanitizeSingleLine(v.Predicate, model.MaxAtomShortTextBytes)
+	if v.Object != nil {
+		clean := SanitizeSingleLine(*v.Object, model.MaxAtomShortTextBytes)
+		if clean == "" {
+			v.Object = nil
+		} else {
+			v.Object = &clean
+		}
+	}
+	quals := make(codec.NonNilSlice[model.SemanticQualifier], 0, len(v.Qualifiers))
+	for _, q := range v.Qualifiers {
+		name := SanitizeSingleLine(q.Name, model.MaxAtomShortTextBytes)
+		val := SanitizeSingleLine(q.Value, model.MaxAtomShortTextBytes)
+		if name != "" && val != "" {
+			quals = append(quals, model.SemanticQualifier{Name: name, Value: val})
+		}
+	}
+	slices.SortFunc(quals, func(a, b model.SemanticQualifier) int { return a.Compare(b) })
+	quals = slices.Compact(quals)
+	if len(quals) > model.MaxAtomQualifiers {
+		quals = quals[:model.MaxAtomQualifiers]
+	}
+	v.Qualifiers = quals
+	if v.CriticalRevisionRefs == nil {
+		v.CriticalRevisionRefs = codec.NonNilSlice[model.RevisionID]{}
+	}
+}
+
+func normalizeProcedureTextList(items []string, maxBytes int) codec.NonNilSlice[string] {
+	out := make(codec.NonNilSlice[string], 0, len(items))
+	for _, item := range items {
+		clean := SanitizeSingleLine(item, maxBytes)
+		if clean != "" {
+			out = append(out, clean)
+		}
+		if len(out) >= model.MaxProcedureItems {
+			break
+		}
+	}
+	return out
+}
+
+// NormalizeProcedureDraft sanitizes all procedure text fields and branches,
+// enforces the closed LLM constraint IR whitelist, and ensures non-nil
+// EvidenceRefs and SupportRevisionRefs slices.
+func NormalizeProcedureDraft(draft *model.ProcedureDraft) {
+	if draft == nil {
+		return
+	}
+	draft.Title = SanitizeSingleLine(draft.Title, model.MaxProcedureTextBytes)
+	draft.Summary = SanitizeSingleLine(draft.Summary, model.MaxProcedureTextBytes)
+	draft.When.Stage = SanitizeSingleLine(draft.When.Stage, model.MaxProcedureTextBytes)
+	draft.When.Goals = normalizeProcedureTextList(draft.When.Goals, model.MaxProcedureTextBytes)
+	draft.When.Targets = normalizeProcedureTextList(draft.When.Targets, model.MaxProcedureTextBytes)
+	draft.When.Signals = normalizeProcedureTextList(draft.When.Signals, model.MaxProcedureTextBytes)
+	draft.When.Requires = normalizeProcedureTextList(draft.When.Requires, model.MaxProcedureTextBytes)
+	draft.When.Excludes = normalizeProcedureTextList(draft.When.Excludes, model.MaxProcedureTextBytes)
+	draft.Actions.Stages = normalizeProcedureTextList(draft.Actions.Stages, model.MaxProcedureTextBytes)
+	draft.Actions.Avoid = normalizeProcedureTextList(draft.Actions.Avoid, model.MaxProcedureTextBytes)
+
+	branches := make(codec.NonNilSlice[model.ProcedureBranch], 0, len(draft.Actions.Branches))
+	for _, b := range draft.Actions.Branches {
+		label := SanitizeSingleLine(b.Label, model.MaxProcedureTextBytes)
+		stages := normalizeProcedureTextList(b.Stages, model.MaxProcedureTextBytes)
+		if label == "" || len(stages) == 0 {
+			continue
+		}
+		branches = append(branches, model.ProcedureBranch{
+			Label:     label,
+			Condition: model.SanitizeLLMProcedureConstraint(b.Condition, true),
+			Stages:    stages,
+		})
+		if len(branches) >= model.MaxProcedureItems {
+			break
+		}
+	}
+	draft.Actions.Branches = branches
+
+	draft.Done.Success = normalizeProcedureTextList(draft.Done.Success, model.MaxProcedureTextBytes)
+	draft.Done.Abort = normalizeProcedureTextList(draft.Done.Abort, model.MaxProcedureTextBytes)
+	draft.Done.Verify = normalizeProcedureTextList(draft.Done.Verify, model.MaxProcedureTextBytes)
+	draft.Pitfalls = normalizeProcedureTextList(draft.Pitfalls, model.MaxProcedureTextBytes)
+
+	draft.ApplicabilityExpr = model.SanitizeLLMProcedureConstraint(draft.ApplicabilityExpr, true)
+	draft.AvoidExpr = model.SanitizeLLMProcedureConstraint(draft.AvoidExpr, false)
+	draft.CompletionExpr = model.SanitizeLLMProcedureConstraint(draft.CompletionExpr, false)
+
+	if draft.EvidenceRefs == nil {
+		draft.EvidenceRefs = codec.NonNilSlice[string]{}
+	}
+	if draft.SupportRevisionRefs == nil {
+		draft.SupportRevisionRefs = codec.NonNilSlice[model.RevisionID]{}
+	}
 }
 
 func isUnicodeAlnum(r rune) bool {
@@ -123,7 +359,7 @@ func ContentWordCount(text string) int {
 	for _, raw := range strings.Fields(text) {
 		inWord := false
 		for _, r := range raw {
-			if isCJK(r) {
+			if IsCJK(r) {
 				if inWord {
 					count++
 					inWord = false
@@ -148,7 +384,7 @@ func normalizedPhrase(text string) string {
 	out.Grow(len(text))
 	prevSpace := true
 	for _, r := range text {
-		if isUnicodeAlnum(r) || isCJK(r) {
+		if isUnicodeAlnum(r) || IsCJK(r) {
 			out.WriteRune(unicode.ToLower(r))
 			prevSpace = false
 		} else if !prevSpace {
@@ -244,7 +480,7 @@ func normalizeForMatch(text string) string {
 }
 
 func isTokenDelimiter(r rune) bool {
-	if isCJK(r) {
+	if IsCJK(r) {
 		return true
 	}
 	switch r {
@@ -529,7 +765,7 @@ func wordFeatureSet(text string) map[string]struct{} {
 		}
 	}
 	for _, r := range norm {
-		if isCJK(r) {
+		if IsCJK(r) {
 			flush()
 			out[string(r)] = struct{}{}
 		} else if isUnicodeAlnum(r) {

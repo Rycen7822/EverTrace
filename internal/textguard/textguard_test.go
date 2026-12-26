@@ -191,3 +191,91 @@ func TestProcedureRewriteCollapseGuard(t *testing.T) {
 		t.Fatal("expected faithful procedure refinement allowed")
 	}
 }
+
+func TestLexicalFeaturesSanitizationAndNormalization(t *testing.T) {
+	if !IsCJK('汉') || !IsCJK('あ') || !IsCJK('한') || IsCJK('a') {
+		t.Fatal("IsCJK classification mismatch")
+	}
+
+	// FeatureSet: ASCII len>=2 lowercased + CJK bigrams (and unigram for len==1).
+	feats := FeatureSet("A Go_v2 数据库测试 单")
+	if _, ok := feats["a"]; ok {
+		t.Fatalf("single ASCII char must be ignored: %v", feats)
+	}
+	for _, want := range []string{"go_v2", "数据", "据库", "库测", "测试", "单"} {
+		if _, ok := feats[want]; !ok {
+			t.Fatalf("missing feature %q in %v", want, feats)
+		}
+	}
+	if sim := LexicalSimilarity(feats, feats); sim != 1.0 {
+		t.Fatalf("self LexicalSimilarity = %v, want 1.0", sim)
+	}
+	if sim := LexicalSimilarity(feats, FeatureSet("unrelated")); sim != 0 {
+		t.Fatalf("disjoint LexicalSimilarity = %v, want 0", sim)
+	}
+
+	// TruncateUTF8 and SanitizeSingleLine never split multi-byte UTF-8 runes.
+	if got := TruncateUTF8("a界b", 3); got != "a" {
+		t.Fatalf("TruncateUTF8(a界b, 3) = %q, want a", got)
+	}
+	if got := SanitizeSingleLine("  hi\t\nthere\x00world  ", 9); got != "hi there" {
+		t.Fatalf("SanitizeSingleLine(..., 9) = %q, want %q", got, "hi there")
+	}
+	if got := SanitizeSingleLine("  hi\t\nthere\x00world  ", 10); got != "hi there w" {
+		t.Fatalf("SanitizeSingleLine(..., 10) = %q, want %q", got, "hi there w")
+	}
+
+	obj := "  target\nobj  "
+	av := model.AtomValue{
+		Subject:   "sub\t1",
+		Predicate: "pred",
+		Object:    &obj,
+		Text:      "  body\nline  ",
+		Qualifiers: codec.NonNilSlice[model.SemanticQualifier]{
+			{Name: "b", Value: "2"},
+			{Name: "a", Value: "1"},
+			{Name: "a", Value: "1"},
+			{Name: "   ", Value: "drop"},
+		},
+	}
+	NormalizeAtomValue(&av)
+	if av.Subject != "sub 1" || av.Text != "body line" || av.Object == nil || *av.Object != "target obj" {
+		t.Fatalf("NormalizeAtomValue unexpected fields: %+v", av)
+	}
+	if len(av.Qualifiers) != 2 || av.Qualifiers[0].Name != "a" || av.Qualifiers[1].Name != "b" {
+		t.Fatalf("NormalizeAtomValue qualifiers not sorted/deduped: %+v", av.Qualifiers)
+	}
+	if av.CriticalRevisionRefs == nil {
+		t.Fatal("NormalizeAtomValue must initialize non-nil CriticalRevisionRefs")
+	}
+	if got := AtomSearchText(av); got != "sub 1 pred target obj body line" {
+		t.Fatalf("AtomSearchText = %q", got)
+	}
+
+	pd := model.ProcedureDraft{
+		Title:   "  title\n1 ",
+		Summary: "sum\tmary",
+		Actions: model.ProcedureActions{
+			Stages: codec.NonNilSlice[string]{"step 1", "   "},
+			Branches: codec.NonNilSlice[model.ProcedureBranch]{
+				{Label: "br1", Condition: model.ConstraintExists(model.FieldToolchain), Stages: codec.NonNilSlice[string]{"run"}},
+				{Label: "empty", Stages: codec.NonNilSlice[string]{"   "}},
+			},
+		},
+		Pitfalls:          codec.NonNilSlice[string]{"pit 1"},
+		ApplicabilityExpr: model.ConstraintExists(model.FieldToolchain),
+	}
+	NormalizeProcedureDraft(&pd)
+	if pd.Title != "title 1" || pd.Summary != "sum mary" || len(pd.Actions.Stages) != 1 || len(pd.Actions.Branches) != 1 {
+		t.Fatalf("NormalizeProcedureDraft unexpected fields: %+v", pd)
+	}
+	if pd.EvidenceRefs == nil || pd.SupportRevisionRefs == nil {
+		t.Fatal("NormalizeProcedureDraft must initialize non-nil EvidenceRefs and SupportRevisionRefs")
+	}
+	if pd.ApplicabilityExpr.Field != model.FieldRevisionActive {
+		t.Fatalf("expected non-whitelisted ApplicabilityExpr downgraded to revision_active, got %+v", pd.ApplicabilityExpr)
+	}
+	if got := ProcedureSearchText(pd); got != "title 1 sum mary step 1 pit 1" {
+		t.Fatalf("ProcedureSearchText = %q", got)
+	}
+}

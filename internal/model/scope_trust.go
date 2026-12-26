@@ -264,23 +264,6 @@ func (c CoreScopeIdentity) AsScope() Scope {
 	return GlobalScope()
 }
 
-func (c CoreScopeIdentity) ProjectionID() (CoreProjectionID, error) {
-	if err := c.Validate(); err != nil {
-		return "", err
-	}
-	var val canonical.Value
-	if c.Kind == ScopeGlobal {
-		val = canonical.String("global")
-	} else {
-		val = canonical.String(c.RepositoryID.String())
-	}
-	d, err := canonical.SHA256("evertrace.core.scope", 1, val)
-	if err != nil {
-		return "", err
-	}
-	return CoreProjectionIDFromDigest(d), nil
-}
-
 func (c CoreScopeIdentity) MarshalJSON() ([]byte, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
